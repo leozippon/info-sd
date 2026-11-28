@@ -2223,7 +2223,16 @@ def _strip_state_dict_prefix(sd: Mapping[str, torch.Tensor]) -> dict[str, torch.
 
 
 def _normalize_esmc_sdk_keys(raw_sd: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Normalize EvolutionaryScale SDK ESMC key variants (e.g. ``esmc.embed.weight``, ``esm.transformer.blocks.*``)."""
+    """Normalize EvolutionaryScale SDK & TransformerEngine ESMC key variants to canonical SDK keys.
+
+    Handles:
+    - Outer prefixes (``esmc.``, ``esm.``, ``encoder.``) wrapping SDK keys while preserving HF
+      ``EsmcForMaskedLM`` layouts intact.
+    - ``ESMC-6B`` TransformerEngine fused layer suffixes (``attn.layernorm_qkv.layer_norm_{weight,bias}``,
+      ``attn.layernorm_qkv.{weight,bias}``, ``ffn.layer_norm_{weight,bias}``, ``ffn.fc{1,2}_{weight,bias}``),
+      dropping ``*_extra_state`` FP8 metadata buffers.
+    - ``lm_head.{0,2,3}.{weight,bias}`` aliased to ``sequence_head.{0,2,3}.{weight,bias}``.
+    """
     sd = _strip_state_dict_prefix(raw_sd)
     # Strip optional outer ``esmc.`` / ``esm.`` / ``encoder.`` wrapper when wrapping SDK keys
     # (preserve HF keys like ``esmc.embed_tokens.weight`` / ``esmc.layers.*`` intact!)
@@ -2234,19 +2243,40 @@ def _normalize_esmc_sdk_keys(raw_sd: Mapping[str, torch.Tensor]) -> dict[str, to
     if is_hf_layout:
         return sd
 
+    te_suffix_map = (
+        (".attn.layernorm_qkv.layer_norm_weight", ".attn.layernorm_qkv.0.weight"),
+        (".attn.layernorm_qkv.layer_norm_bias", ".attn.layernorm_qkv.0.bias"),
+        (".attn.layernorm_qkv.weight", ".attn.layernorm_qkv.1.weight"),
+        (".attn.layernorm_qkv.bias", ".attn.layernorm_qkv.1.bias"),
+        (".ffn.layer_norm_weight", ".ffn.0.weight"),
+        (".ffn.layer_norm_bias", ".ffn.0.bias"),
+        (".ffn.fc1_weight", ".ffn.1.weight"),
+        (".ffn.fc1_bias", ".ffn.1.bias"),
+        (".ffn.fc2_weight", ".ffn.3.weight"),
+        (".ffn.fc2_bias", ".ffn.3.bias"),
+    )
+
     norm: dict[str, torch.Tensor] = {}
     for k, v in sd.items():
+        if k.endswith("_extra_state"):
+            continue
         nk = k
         for pref in ("esmc.", "esm.", "encoder."):
             if nk.startswith(pref):
                 rest = nk[len(pref) :]
-                if rest.startswith(("embed.", "transformer.", "sequence_head.", "blocks.", "norm.")):
+                if rest.startswith(("embed.", "transformer.", "sequence_head.", "lm_head.", "blocks.", "norm.")):
                     nk = rest
                     break
         if nk.startswith("blocks."):
             nk = "transformer." + nk
         elif nk in ("norm.weight", "norm.bias"):
             nk = "transformer." + nk
+        elif nk.startswith(("lm_head.0.", "lm_head.2.", "lm_head.3.")):
+            nk = "sequence_head." + nk[len("lm_head.") :]
+        for te_suf, sdk_suf in te_suffix_map:
+            if nk.endswith(te_suf):
+                nk = nk[: -len(te_suf)] + sdk_suf
+                break
         norm[nk] = v
     return norm
 

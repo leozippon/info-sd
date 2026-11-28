@@ -453,6 +453,73 @@ def test_esmc_sdk_hf_state_dict_roundtrip():
     d_b, h_b, l_b, int_b = _infer_esmc_dims(bare_hf)
     assert (d_b, h_b, l_b, int_b) == (1152, 18, 36, 3072)
 
+    # Full ESMC-6B TransformerEngine layout (esmc.*, lm_head.{0,2,3}, fused TE suffixes, *_extra_state)
+    te_d, te_mid = 32, 64
+    te_6b: dict[str, torch.Tensor] = {
+        "esmc.embed.weight": torch.randn(64, te_d),
+        "esmc.transformer.norm.weight": torch.randn(te_d),
+        "lm_head.0.weight": torch.randn(te_d, te_d),
+        "lm_head.0.bias": torch.randn(te_d),
+        "lm_head.2.weight": torch.randn(te_d),
+        "lm_head.2.bias": torch.randn(te_d),
+        "lm_head.3.weight": torch.randn(64, te_d),
+        "lm_head.3.bias": torch.randn(64),
+    }
+    for i in range(2):
+        p = f"esmc.transformer.blocks.{i}"
+        te_6b.update(
+            {
+                f"{p}.attn.layernorm_qkv.layer_norm_weight": torch.randn(te_d),
+                f"{p}.attn.layernorm_qkv.layer_norm_bias": torch.randn(te_d),
+                f"{p}.attn.layernorm_qkv.weight": torch.randn(3 * te_d, te_d),
+                f"{p}.attn.layernorm_qkv._extra_state": torch.empty(0, dtype=torch.uint8),
+                f"{p}.attn.q_ln.weight": torch.randn(te_d),
+                f"{p}.attn.k_ln.weight": torch.randn(te_d),
+                f"{p}.attn.out_proj.weight": torch.randn(te_d, te_d),
+                f"{p}.ffn.layer_norm_weight": torch.randn(te_d),
+                f"{p}.ffn.layer_norm_bias": torch.randn(te_d),
+                f"{p}.ffn.fc1_weight": torch.randn(2 * te_mid, te_d),
+                f"{p}.ffn.fc2_weight": torch.randn(te_d, te_mid),
+                f"{p}.ffn._extra_state": torch.empty(0, dtype=torch.uint8),
+            }
+        )
+    assert _infer_esmc_dims(te_6b) == (te_d, 1, 2, te_mid)
+    te_sdk = convert_esmc_hf_state_dict_to_sdk(te_6b)
+    te_hf = convert_esmc_sdk_state_dict_to_hf(te_6b)
+    assert not any(k.endswith("_extra_state") for k in te_sdk)
+    assert not any(k.endswith("_extra_state") for k in te_hf)
+    # Exact key counts: 1 embed + 1 norm + 6 head + 10*2 SDK = 28; 1 embed + 1 norm + 6 head + 13*2 HF = 34
+    assert len(te_sdk) == 28
+    assert len(te_hf) == 34
+    assert torch.allclose(te_hf["esmc.embed_tokens.weight"], te_6b["esmc.embed.weight"])
+    assert torch.allclose(te_hf["esmc.norm.weight"], te_6b["esmc.transformer.norm.weight"])
+    assert torch.allclose(te_hf["lm_head.decoder.weight"], te_6b["lm_head.3.weight"])
+    assert torch.allclose(
+        te_hf["esmc.layers.1.input_layernorm.bias"], te_6b["esmc.transformer.blocks.1.attn.layernorm_qkv.layer_norm_bias"]
+    )
+    assert torch.allclose(
+        torch.cat(
+            [
+                te_hf["esmc.layers.0.self_attn.q_proj.weight"],
+                te_hf["esmc.layers.0.self_attn.k_proj.weight"],
+                te_hf["esmc.layers.0.self_attn.v_proj.weight"],
+            ],
+            dim=0,
+        ),
+        te_6b["esmc.transformer.blocks.0.attn.layernorm_qkv.weight"],
+    )
+    assert torch.allclose(
+        torch.cat(
+            [
+                te_hf["esmc.layers.0.mlp.gate_proj.weight"],
+                te_hf["esmc.layers.0.mlp.up_proj.weight"],
+            ],
+            dim=0,
+        ),
+        te_6b["esmc.transformer.blocks.0.ffn.fc1_weight"],
+    )
+    assert torch.allclose(te_hf["esmc.layers.0.mlp.down_proj.weight"], te_6b["esmc.transformer.blocks.0.ffn.fc2_weight"])
+
 
 def test_esm3_bfloat16_plddt_autocast_consistency(tmp_path: Path):
     """Reproduce esm/models/esm3.py:116 Float average_plddt vs BFloat16 plddt_projection under ESM3OpenEvaluator."""
