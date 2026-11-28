@@ -898,6 +898,44 @@ def _extract_stage2_empirical_demand(
     }
 
 
+def _collect_json_files(p: Path) -> list[Path]:
+    """Collect run/report JSON files from ``p`` (or ``p/runs`` when present), skipping manifests/sidecars."""
+    if p.is_file():
+        return [p]
+    candidates: list[Path] = []
+    runs_sub = p / "runs"
+    search_dirs = [runs_sub] if runs_sub.is_dir() else [p]
+    for d in search_dirs:
+        for f in sorted(d.glob("*.json")):
+            if f.name.endswith(".sha256") or f.name == "bundle_manifest.json":
+                continue
+            candidates.append(f)
+    return candidates
+
+
+def _extract_b_ext_from_open_audit_panel(panel: Mapping[str, Any]) -> float | None:
+    """Extract empirical per-residue external structural supply ``b_ext`` from open-model 3D panel."""
+    if not panel:
+        return None
+    for k in (
+        "b_ext_bits_per_residue",
+        "b_ext_mean_bits_per_residue",
+        "delta_h_bits_per_residue",
+        "mean_b_ext_bits_per_res",
+    ):
+        v = _safe_float(panel.get(k))
+        if v is not None:
+            return v
+    # Check nested readout comparison dicts (e.g. mdm_16_b_ext or seq_vs_struct)
+    for v in panel.values():
+        if isinstance(v, Mapping):
+            for k in ("b_ext_bits_per_residue", "b_ext_mean_bits_per_residue", "mean_b_ext_bits_per_res"):
+                val = _safe_float(v.get(k))
+                if val is not None:
+                    return val
+    return None
+
+
 def _ingest_optional_directory(
     path: Path | str | None,
     *,
@@ -910,7 +948,7 @@ def _ingest_optional_directory(
     if not p.exists():
         return {"status": "pending_sync", "path": str(p), "n_files": 0}
 
-    json_files = [p] if p.is_file() else sorted(f for f in p.glob("*.json") if not f.name.endswith(".sha256"))
+    json_files = _collect_json_files(p)
     if not json_files:
         return {"status": "pending_sync", "path": str(p), "n_files": 0}
 
@@ -936,15 +974,119 @@ def _ingest_optional_directory(
                     "B_total_bits_all": ht_all.get("B_total_bits"),
                     "c_app_bpp_all": ht_all.get("c_app_bits_per_non_emb_param"),
                     "has_3d_panel": bool(panel),
+                    "b_ext_bits_per_res": _extract_b_ext_from_open_audit_panel(panel),
                 }
             )
-        elif kind == "multimodal_3d" and ("b_ext" in json.dumps(doc) or doc.get("suite") == "multimodal_3d" or "run_id" in doc):
+        elif kind == "multimodal_3d" and ("mode" in doc or doc.get("suite") == "multimodal_3d" or "run_id" in doc):
+            ms = doc.get("milestones") or []
+            last = ms[-1] if ms else {}
+            tt_all = last.get("three_tier_bits") or {}
+            tt = tt_all.get("native") or tt_all
+            tc = tt_all.get("temperature_calibration") or {}
+            pc = doc.get("parameter_counts") or {}
+            dcal = tt.get("Delta_cal")
+            if dcal is None:
+                dcal = tc.get("Delta_cal", tc.get("calibration_excess_bits", tc.get("Delta_cal_bits")))
             summaries.append(
                 {
                     "file": jf.name,
                     "run_id": doc.get("run_id"),
+                    "scale_id": doc.get("scale_id"),
+                    "mode": doc.get("mode"),
+                    "objective": _canonical_objective(str(doc.get("objective", ""))) if doc.get("objective") else None,
                     "status": doc.get("status"),
-                    "arm_id": doc.get("arm_id") or (doc.get("run_spec") or {}).get("arm_id"),
+                    "epoch_done": doc.get("epoch_done"),
+                    "n_params_non_embedding": pc.get("n_params_non_embedding", pc.get("non_embedding")),
+                    "final_H_unseen_fold": _safe_float(tt.get("H_unseen_fold")),
+                    "final_H_cal": _safe_float(
+                        tt.get("H_unseen_fold_cal") or tc.get("calibrated_bits_per_tok") or tc.get("H_unseen_fold_calibrated")
+                    ),
+                    "final_Delta_cal": _safe_float(dcal),
+                }
+            )
+        elif kind == "stage2_large_25m":
+            ms = doc.get("milestones") or []
+            last = ms[-1] if ms else {}
+            tt_all = last.get("three_tier_bits") or {}
+            tt = tt_all.get("native") or tt_all
+            tc = tt_all.get("temperature_calibration") or {}
+            pc = doc.get("parameter_counts") or {}
+            dcal = tt.get("Delta_cal")
+            if dcal is None:
+                dcal = tc.get("Delta_cal", tc.get("calibration_excess_bits", tc.get("Delta_cal_bits")))
+            summaries.append(
+                {
+                    "file": jf.name,
+                    "run_id": doc.get("run_id"),
+                    "scale_id": doc.get("scale_id"),
+                    "objective": _canonical_objective(str(doc.get("objective", ""))) if doc.get("objective") else None,
+                    "status": doc.get("status"),
+                    "epoch_done": doc.get("epoch_done"),
+                    "n_params_non_embedding": pc.get("n_params_non_embedding", pc.get("non_embedding")),
+                    "final_H_train": _safe_float(tt.get("H_train")),
+                    "final_H_unseen_fold": _safe_float(tt.get("H_unseen_fold")),
+                    "final_H_cal": _safe_float(
+                        tt.get("H_unseen_fold_cal") or tc.get("calibrated_bits_per_tok") or tc.get("H_unseen_fold_calibrated")
+                    ),
+                    "final_Delta_cal": _safe_float(dcal),
+                }
+            )
+        elif kind == "supply_stage1":
+            par = str(doc.get("paradigm") or doc.get("objective") or "")
+            is_mlm_fixed = par in ("mlm_15", "mlm_30", "mlm_50")
+            pc = doc.get("parameter_counts") or {}
+            p_ne = _safe_float(doc.get("n_params_non_embedding", pc.get("n_params_non_embedding", pc.get("non_embedding"))))
+            p_tot = _safe_float(doc.get("n_params_total", pc.get("n_params_total", pc.get("total"))))
+            exps = doc.get("exposures") or doc.get("trajectory") or doc.get("milestones") or []
+            fe = doc.get("final_eval") or (exps[-1] if exps else {})
+            c_ne = _safe_float(
+                fe.get("pseudo_bits_per_non_emb_param")
+                if is_mlm_fixed and fe.get("pseudo_bits_per_non_emb_param") is not None
+                else fe.get("bits_per_non_emb_param", fe.get("c_eff_bits_per_non_emb_param"))
+            )
+            c_tot = _safe_float(
+                fe.get("pseudo_bits_per_total_param")
+                if is_mlm_fixed and fe.get("pseudo_bits_per_total_param") is not None
+                else fe.get("bits_per_total_param")
+            )
+            if c_tot is None and c_ne is not None and p_ne and p_tot:
+                c_tot = c_ne * (p_ne / p_tot)
+            summaries.append(
+                {
+                    "file": jf.name,
+                    "run_id": doc.get("run_id"),
+                    "track": doc.get("track"),
+                    "paradigm": par,
+                    "optimizer": doc.get("optimizer", "adamw"),
+                    "vocab_mode": doc.get("vocab_mode", "aa20"),
+                    "scale_id": doc.get("scale_id"),
+                    "status": doc.get("status"),
+                    "epoch_done": doc.get("epoch_done"),
+                    "c_non_emb_bpp": c_ne,
+                    "c_total_bpp": c_tot,
+                }
+            )
+        elif kind == "supply_ablations":
+            ms = doc.get("milestones") or []
+            last = ms[-1] if ms else {}
+            tt_all = last.get("three_tier_bits") or {}
+            tt = tt_all.get("native") or tt_all
+            tc = tt_all.get("temperature_calibration") or {}
+            dcal = tt.get("Delta_cal")
+            if dcal is None:
+                dcal = tc.get("Delta_cal", tc.get("calibration_excess_bits", tc.get("Delta_cal_bits")))
+            summaries.append(
+                {
+                    "file": jf.name,
+                    "run_id": doc.get("run_id"),
+                    "arm_id": doc.get("arm_id"),
+                    "scale_id": doc.get("scale_id"),
+                    "objective": _canonical_objective(str(doc.get("objective", ""))) if doc.get("objective") else None,
+                    "optimizer": doc.get("optimizer", "muon"),
+                    "status": doc.get("status"),
+                    "epoch_done": doc.get("epoch_done"),
+                    "final_Delta_cal": _safe_float(dcal),
+                    "final_delta_h_res": _safe_float(tt.get("delta_h_res")),
                 }
             )
         else:
@@ -973,6 +1115,7 @@ def synthesize_production_criteria(
     stage2_large_dir: Path | str | None = None,
     open_model_audit_dir: Path | str | None = None,
     multimodal_3d_dir: Path | str | None = None,
+    supply_stage1_dir: Path | str | None = None,
     supply_ablations_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Assemble the complete Section-IV quantitative production-engineering specification."""
@@ -1088,6 +1231,7 @@ def synthesize_production_criteria(
             "stage2_large_25m": _ingest_optional_directory(stage2_large_dir, kind="stage2_large_25m"),
             "open_model_audit": _ingest_optional_directory(open_model_audit_dir, kind="open_model_audit"),
             "multimodal_3d": _ingest_optional_directory(multimodal_3d_dir, kind="multimodal_3d"),
+            "supply_stage1": _ingest_optional_directory(supply_stage1_dir, kind="supply_stage1"),
             "supply_ablations": _ingest_optional_directory(supply_ablations_dir, kind="supply_ablations"),
         },
     }

@@ -44,8 +44,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--stage2-large-dir",
         type=Path,
-        default=REPO_ROOT / "output/stage2_large_25m_results",
-        help="Optional directory containing 25M Stage-2 large-scale run receipts.",
+        default=REPO_ROOT / "output/stage2_large_25m",
+        help="Optional directory containing 25M Stage-2 large-scale run receipts (checks runs/ subdir).",
     )
     p.add_argument(
         "--open-model-audit-dir",
@@ -57,18 +57,24 @@ def parse_args() -> argparse.Namespace:
         "--multimodal-3d-dir",
         type=Path,
         default=REPO_ROOT / "output/multimodal_3d",
-        help="Optional directory containing Multimodal 3D conditioning receipts.",
+        help="Optional directory containing Multimodal 3D conditioning receipts (checks runs/ subdir).",
+    )
+    p.add_argument(
+        "--supply-stage1-dir",
+        type=Path,
+        default=REPO_ROOT / "output/supply_stage1",
+        help="Optional directory containing Stage-1 supply ablation receipts (Muon/vocab/mask).",
     )
     p.add_argument(
         "--supply-ablations-dir",
         type=Path,
         default=REPO_ROOT / "output/supply_stage2_muon",
-        help="Optional directory containing supply-side Muon/vocab/mask ablation receipts.",
+        help="Optional directory containing Stage-2 Muon supply ablation receipts.",
     )
     p.add_argument(
         "--out",
         type=Path,
-        default=REPO_ROOT / "output/stage2_inversion/section4_production_criteria.json",
+        default=REPO_ROOT / "results/extensions/supply_demand_phase2_20261128/section4_production_criteria.json",
         help="Output JSON path (also writes .sha256 sidecar).",
     )
     return p.parse_args()
@@ -84,6 +90,7 @@ def main() -> None:
         stage2_large_dir=args.stage2_large_dir,
         open_model_audit_dir=args.open_model_audit_dir,
         multimodal_3d_dir=args.multimodal_3d_dir,
+        supply_stage1_dir=args.supply_stage1_dir,
         supply_ablations_dir=args.supply_ablations_dir,
     )
     write_json_with_sha256(args.out, report)
