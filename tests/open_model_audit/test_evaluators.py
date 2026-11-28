@@ -434,6 +434,25 @@ def test_esmc_sdk_hf_state_dict_roundtrip():
         assert clean_k in roundtrip
         assert torch.allclose(roundtrip[clean_k], v, atol=0.0)
 
+    # Also test ESMC-6B prefix variants (esmc.embed.weight, bare embed_tokens.weight, nested _orig_mod)
+    from src.capability.open_model_audit.evaluators import _infer_esmc_dims
+
+    prefixed_6b = {
+        "_orig_mod.esmc.embed.weight": torch.randn(64, 2560),
+        "_orig_mod.esmc.transformer.blocks.79.attn.out_proj.weight": torch.randn(2560, 2560),
+        "_orig_mod.esmc.transformer.blocks.0.ffn.1.weight": torch.randn(13824, 2560),
+    }
+    d6, h6, l6, int6 = _infer_esmc_dims(prefixed_6b)
+    assert (d6, h6, l6, int6) == (2560, 40, 80, 6912)
+
+    bare_hf = {
+        "embed_tokens.weight": torch.randn(64, 1152),
+        "layers.35.self_attn.o_proj.weight": torch.randn(1152, 1152),
+        "layers.0.mlp.gate_proj.weight": torch.randn(3072, 1152),
+    }
+    d_b, h_b, l_b, int_b = _infer_esmc_dims(bare_hf)
+    assert (d_b, h_b, l_b, int_b) == (1152, 18, 36, 3072)
+
 
 def test_esm3_bfloat16_plddt_autocast_consistency(tmp_path: Path):
     """Reproduce esm/models/esm3.py:116 Float average_plddt vs BFloat16 plddt_projection under ESM3OpenEvaluator."""

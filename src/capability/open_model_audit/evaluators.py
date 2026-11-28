@@ -2195,28 +2195,80 @@ def _load_prot_t5(
 
 
 def _strip_state_dict_prefix(sd: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Unwrap nested state_dict containers and strip common ``model.``/``module.`` prefixes."""
-    if "state_dict" in sd and isinstance(sd["state_dict"], Mapping):
-        sd = sd["state_dict"]  # type: ignore[assignment]
-    elif "model" in sd and isinstance(sd["model"], Mapping):
-        sd = sd["model"]  # type: ignore[assignment]
+    """Unwrap nested state_dict containers and strip common wrapper prefixes cleanly."""
+    while isinstance(sd, Mapping):
+        if "state_dict" in sd and isinstance(sd["state_dict"], Mapping):
+            sd = sd["state_dict"]  # type: ignore[assignment]
+        elif "model_state_dict" in sd and isinstance(sd["model_state_dict"], Mapping):
+            sd = sd["model_state_dict"]  # type: ignore[assignment]
+        elif "model" in sd and isinstance(sd["model"], Mapping):
+            sd = sd["model"]  # type: ignore[assignment]
+        else:
+            break
     out: dict[str, torch.Tensor] = {}
+    wrapper_prefixes = ("module.", "_orig_mod.", "base_model.", "model.")
     for k, v in sd.items():
         if not isinstance(v, torch.Tensor):
             continue
         nk = str(k)
-        for pref in ("module.", "model."):
-            if nk.startswith(pref):
-                nk = nk[len(pref) :]
+        changed = True
+        while changed:
+            changed = False
+            for pref in wrapper_prefixes:
+                if nk.startswith(pref):
+                    nk = nk[len(pref) :]
+                    changed = True
         out[nk] = v
     return out
 
 
+def _normalize_esmc_sdk_keys(raw_sd: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Normalize EvolutionaryScale SDK ESMC key variants (e.g. ``esmc.embed.weight``, ``esm.transformer.blocks.*``)."""
+    sd = _strip_state_dict_prefix(raw_sd)
+    # Strip optional outer ``esmc.`` / ``esm.`` / ``encoder.`` wrapper when wrapping SDK keys
+    # (preserve HF keys like ``esmc.embed_tokens.weight`` / ``esmc.layers.*`` intact!)
+    is_hf_layout = any(
+        k in sd or k.startswith("esmc.layers.") or k.startswith("layers.")
+        for k in ("esmc.embed_tokens.weight", "embed_tokens.weight")
+    )
+    if is_hf_layout:
+        return sd
+
+    norm: dict[str, torch.Tensor] = {}
+    for k, v in sd.items():
+        nk = k
+        for pref in ("esmc.", "esm.", "encoder."):
+            if nk.startswith(pref):
+                rest = nk[len(pref) :]
+                if rest.startswith(("embed.", "transformer.", "sequence_head.", "blocks.", "norm.")):
+                    nk = rest
+                    break
+        if nk.startswith("blocks."):
+            nk = "transformer." + nk
+        elif nk in ("norm.weight", "norm.bias"):
+            nk = "transformer." + nk
+        norm[nk] = v
+    return norm
+
+
+def _is_hf_esmc_state_dict(sd: Mapping[str, torch.Tensor]) -> bool:
+    return any(
+        k in sd for k in ("esmc.embed_tokens.weight", "embed_tokens.weight")
+    ) or any(k.startswith(("esmc.layers.", "layers.")) for k in sd)
+
+
 def convert_esmc_sdk_state_dict_to_hf(sdk_sd: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """Convert raw EvolutionaryScale SDK ESMC state_dict keys into HuggingFace ``EsmcForMaskedLM`` keys."""
-    sd = _strip_state_dict_prefix(sdk_sd)
-    if "esmc.embed_tokens.weight" in sd:
-        return dict(sd)
+    sd = _normalize_esmc_sdk_keys(sdk_sd)
+    if _is_hf_esmc_state_dict(sd):
+        # Ensure bare ``embed_tokens.*`` / ``layers.*`` / ``norm.*`` carry the ``esmc.`` prefix
+        out_hf: dict[str, torch.Tensor] = {}
+        for k, v in sd.items():
+            if k.startswith(("embed_tokens.", "layers.", "norm.")):
+                out_hf["esmc." + k] = v
+            else:
+                out_hf[k] = v
+        return out_hf
     hf: dict[str, torch.Tensor] = {}
     if "embed.weight" in sd:
         hf["esmc.embed_tokens.weight"] = sd["embed.weight"]
@@ -2275,9 +2327,14 @@ def convert_esmc_sdk_state_dict_to_hf(sdk_sd: Mapping[str, torch.Tensor]) -> dic
 
 def convert_esmc_hf_state_dict_to_sdk(hf_sd: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """Convert HuggingFace ``EsmcForMaskedLM`` state_dict keys into raw EvolutionaryScale SDK ESMC keys."""
-    sd = _strip_state_dict_prefix(hf_sd)
+    sd = _normalize_esmc_sdk_keys(hf_sd)
     if "embed.weight" in sd:
         return dict(sd)
+    # Normalize bare HF keys to ``esmc.*`` first
+    sd = {
+        ("esmc." + k if k.startswith(("embed_tokens.", "layers.", "norm.")) else k): v
+        for k, v in sd.items()
+    }
     sdk: dict[str, torch.Tensor] = {}
     if "esmc.embed_tokens.weight" in sd:
         sdk["embed.weight"] = sd["esmc.embed_tokens.weight"]
@@ -2360,21 +2417,68 @@ def _load_raw_state_dict_from_dir(ckpt_dir: Path) -> dict[str, torch.Tensor]:
     raise FileNotFoundError(f"No ESMC weight files (.safetensors/.pth/.pt/.bin) found under {ckpt_dir}")
 
 
-def _infer_esmc_dims(sdk_sd: Mapping[str, torch.Tensor]) -> tuple[int, int, int, int]:
-    """Infer ``(d_model, n_heads, n_layers, intermediate_size)`` from SDK ESMC weights."""
-    d_model = int(sdk_sd["embed.weight"].shape[1])
-    n_layers = (
-        max(
-            int(k.split(".")[2])
-            for k in sdk_sd
-            if k.startswith("transformer.blocks.") and len(k.split(".")) > 3 and k.split(".")[2].isdigit()
+def _infer_esmc_dims(
+    sdk_sd: Mapping[str, torch.Tensor],
+    cfg: Mapping[str, Any] | None = None,
+) -> tuple[int, int, int, int]:
+    """Infer ``(d_model, n_heads, n_layers, intermediate_size)`` from SDK/HF ESMC weights or config."""
+    norm_sd = _normalize_esmc_sdk_keys(sdk_sd)
+    if _is_hf_esmc_state_dict(norm_sd):
+        norm_sd = convert_esmc_hf_state_dict_to_sdk(norm_sd)
+
+    d_model: int | None = None
+    for cand_k in (
+        "embed.weight",
+        "esmc.embed_tokens.weight",
+        "embed_tokens.weight",
+        "transformer.norm.weight",
+        "esmc.norm.weight",
+        "transformer.blocks.0.attn.out_proj.weight",
+        "esmc.layers.0.self_attn.o_proj.weight",
+    ):
+        if cand_k in norm_sd:
+            t = norm_sd[cand_k]
+            d_model = int(t.shape[-1])
+            break
+    if d_model is None and cfg and cfg.get("hidden_size"):
+        d_model = int(cfg["hidden_size"])
+    if d_model is None:
+        sample_keys = sorted(norm_sd.keys())[:15]
+        raise KeyError(
+            f"Cannot infer ESMC hidden_size/d_model from state_dict (first keys: {sample_keys})"
         )
-        + 1
-    )
+
+    block_ids = [
+        int(k.split(".")[2])
+        for k in norm_sd
+        if k.startswith(("transformer.blocks.", "esmc.layers."))
+        and len(k.split(".")) > 3
+        and k.split(".")[2].isdigit()
+    ]
+    if block_ids:
+        n_layers = max(block_ids) + 1
+    elif cfg and cfg.get("num_hidden_layers"):
+        n_layers = int(cfg["num_hidden_layers"])
+    else:
+        sample_keys = sorted(norm_sd.keys())[:15]
+        raise KeyError(f"Cannot infer ESMC num_layers from state_dict (first keys: {sample_keys})")
+
     known_heads = {960: 15, 1152: 18, 2560: 40}
-    n_heads = known_heads.get(d_model, max(1, d_model // 64))
+    if cfg and cfg.get("num_attention_heads"):
+        n_heads = int(cfg["num_attention_heads"])
+    else:
+        n_heads = known_heads.get(d_model, max(1, d_model // 64))
+
     ffn1_k = "transformer.blocks.0.ffn.1.weight"
-    intermediate = int(sdk_sd[ffn1_k].shape[0] // 2) if ffn1_k in sdk_sd else int(round(d_model * 8 / 3))
+    gate_k = "esmc.layers.0.mlp.gate_proj.weight"
+    if ffn1_k in norm_sd:
+        intermediate = int(norm_sd[ffn1_k].shape[0] // 2)
+    elif gate_k in norm_sd:
+        intermediate = int(norm_sd[gate_k].shape[0])
+    elif cfg and cfg.get("intermediate_size"):
+        intermediate = int(cfg["intermediate_size"])
+    else:
+        intermediate = int(round(d_model * 8 / 3))
     return d_model, n_heads, n_layers, intermediate
 
 
@@ -2417,11 +2521,11 @@ def _load_esmc_unified(
         except Exception as exc:
             hf_err = exc
 
-    # 2. Load raw state dict (accepts both SDK `ESMC-*` and HF `esmc-*-hf`!)
+    # 2. Load raw state dict (accepts both SDK `ESMC-*` and HF `esmc-*-hf` with any wrapper prefix!)
     raw_sd = _load_raw_state_dict_from_dir(ckpt_dir)
-    sdk_sd = convert_esmc_hf_state_dict_to_sdk(raw_sd) if "esmc.embed_tokens.weight" in raw_sd else raw_sd
-    hf_sd = convert_esmc_sdk_state_dict_to_hf(raw_sd) if "embed.weight" in raw_sd else raw_sd
-    d_model, n_heads, n_layers, intermediate = _infer_esmc_dims(sdk_sd)
+    sdk_sd = convert_esmc_hf_state_dict_to_sdk(raw_sd)
+    hf_sd = convert_esmc_sdk_state_dict_to_hf(raw_sd)
+    d_model, n_heads, n_layers, intermediate = _infer_esmc_dims(sdk_sd, cfg=cfg)
 
     # 2a. Try native transformers>=5 EsmcForMaskedLM with converted HF state_dict
     try:
