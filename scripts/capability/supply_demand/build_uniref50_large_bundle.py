@@ -598,8 +598,8 @@ def main(argv: list[str] | None = None) -> int:
             "stratum_counts": ms_payload["stratum_counts"],
         }
         for dom in ms_payload.get("domains", []):
-            qid = f"ms_{dom['domain_id']}"
-            wt_seq = str(dom["wt_seq"]).strip().upper()
+            qid = f"ms_{dom.get('wt_name') or dom['domain_id']}"
+            wt_seq = str(dom.get("wildtype") or dom["wt_seq"]).strip().upper()
             stratum = str(dom.get("stratum", ""))
             if stratum in ("unseen_fold_natural", "de_novo_design"):
                 strict_30pct_queries.append((qid, wt_seq))
@@ -625,9 +625,9 @@ def main(argv: list[str] | None = None) -> int:
             "stratum_counts": pg_payload["stratum_counts"],
         }
         for assay in pg_payload.get("assays", []):
-            qid = f"pg_{assay['assay_id']}"
-            wt_seq = str(assay["wt_seq"]).strip().upper()
-            stratum = str(assay.get("stratum", ""))
+            qid = f"pg_{assay.get('dms_id') or assay['assay_id']}"
+            wt_seq = str(assay.get("wildtype") or assay["wt_seq"]).strip().upper()
+            stratum = str(assay.get("fold_stratum") or assay.get("stratum", ""))
             if stratum == "unseen_fold":
                 strict_30pct_queries.append((qid, wt_seq))
             else:
