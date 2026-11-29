@@ -555,9 +555,9 @@ def sample_cath_s40_reference_backbones(
             parsed = parse_pdb_backbone_lines(lines)
             if parsed is None:
                 continue
-            seq, coords = parsed
+            seq, coords = parsed[0], parsed[1]
             L = len(seq)
-            if not (int(min_len) <= L <= int(max_len)):
+            if L == 0 or not (int(min_len) <= L <= int(max_len)):
                 continue
             if not bool(np.isfinite(coords).all()):
                 continue

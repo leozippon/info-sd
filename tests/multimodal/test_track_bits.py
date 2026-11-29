@@ -1,10 +1,12 @@
 """Unit tests for multimodal conditional output-track bits Delta h(X | S) = H_0(X) - H_theta(X | S)."""
 from __future__ import annotations
 
+import io
 import json
 import math
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,6 +32,7 @@ from src.capability.multimodal import (
     evaluate_esm3_structure_track,
     evaluate_joint_to_seq_structure_track,
     load_codebook_histogram,
+    sample_cath_s40_reference_backbones,
     save_codebook_histogram,
 )
 from src.capability.open_model_audit.cohort import Paired3DRecord
@@ -395,3 +398,45 @@ def test_esm3_structure_track_mdm_mlm_loo_and_codebook_slicing() -> None:
         assert blk["H_theta_X_given_S_bits"] < 20.0
         assert blk["Delta_cal_X_given_S_bits"] is not None
         assert blk["Delta_cal_X_given_S_bits"] >= 0.0
+
+
+def _make_synthetic_pdb_text(n_residues: int) -> str:
+    lines: list[str] = []
+    atom_serial = 1
+    for res_idx in range(1, n_residues + 1):
+        z = float(res_idx) * 1.5
+        for aname, dx, dy, dz in (
+            ("N", -1.2, 0.0, 0.0),
+            ("CA", 0.0, 0.0, 0.0),
+            ("C", 1.2, 0.4, 0.0),
+            ("O", 1.8, 1.3, 0.2),
+        ):
+            lines.append(
+                f"ATOM  {atom_serial:5d} {aname:^4s} ALA A{res_idx:4d}    "
+                f"{dx:8.3f}{dy:8.3f}{z + dz:8.3f}  1.00 92.50           {aname[0]:>2s}"
+            )
+            atom_serial += 1
+    lines.append("END")
+    return "\n".join(lines) + "\n"
+
+
+def test_sample_cath_s40_reference_backbones_unpacks_three_tuple_from_tgz(tmp_path: Path) -> None:
+    """Regression: parse_pdb_backbone_lines returns (seq, coords, plddt); tgz sampler must unpack cleanly."""
+    tgz_path = tmp_path / "synthetic_cath.pdb.tgz"
+    with tarfile.open(tgz_path, "w:gz") as tf:
+        for name, n_res in (("1abcA00.pdb", 55), ("2xyzB01.pdb", 10), ("empty00.pdb", 0)):
+            payload = _make_synthetic_pdb_text(n_res).encode("utf-8") if n_res > 0 else b"REMARK empty\n"
+            info = tarfile.TarInfo(name=f"dompdb/{name}")
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+
+    sampled = sample_cath_s40_reference_backbones(
+        tgz_path, max_domains=5, min_len=50, max_len=128, seed=20261128
+    )
+    assert len(sampled) == 1
+    dom_id, seq, coords = sampled[0]
+    assert dom_id == "1abcA00"
+    assert seq == "A" * 55
+    assert coords.shape == (55, 4, 3)
+    assert coords.dtype == np.float32
+    assert bool(np.isfinite(coords).all())

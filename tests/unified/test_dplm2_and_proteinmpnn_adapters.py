@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -14,14 +15,18 @@ from transformers import EsmConfig
 from src.capability.core.amino_acids import AA20
 from src.capability.unified.dplm2_adapter import (
     AA_MASK_ID,
+    AA_TYPE,
     DPLM2_SPECS,
     STRUCT_CODEBOOK_SIZE,
     STRUCT_MASK_ID,
+    STRUCT_TYPE,
     STRUCT_VOCAB_OFFSET,
     DPLM2Adapter,
     EsmForDPLM2,
     EsmForDPLM2Bit,
     StructTokenizerEncoder,
+    _ModifiedRotaryEmbedding,
+    _resolve_esm_rotary_base,
     code_indices_to_lfq_bits,
     lfq_bits_to_code_indices,
     resolve_dplm2_dir,
@@ -343,6 +348,57 @@ def test_dplm2_synthetic_both_architectures_and_modes(tmp_path: Path, is_bit: bo
         len(wt), seed=7, steps=4, struct_tokens=st_codes, profile_log_bias=np.zeros((len(wt), 20), dtype=np.float32)
     )
     assert len(inv["sequence"]) == len(wt) and set(inv["sequence"]) <= AA20_SET
+
+
+def test_dplm2_rotary_embedding_transformers_4x_and_5x_shim() -> None:
+    """Rotary shim handles both transformers 4.x RotaryEmbedding and 5.x EsmRotaryEmbedding(config)."""
+    class _Fake4xRotary(torch.nn.Module):
+        def __init__(self, dim: int) -> None:
+            super().__init__()
+            self.dim = dim
+
+    class _Fake5xEsmRotary(torch.nn.Module):
+        def __init__(self, config) -> None:  # transformers 5.x takes EsmConfig, not dim
+            super().__init__()
+            self.config = config
+
+    base_4x = _resolve_esm_rotary_base(SimpleNamespace(RotaryEmbedding=_Fake4xRotary))
+    assert base_4x is _Fake4xRotary
+
+    base_5x = _resolve_esm_rotary_base(SimpleNamespace(EsmRotaryEmbedding=_Fake5xEsmRotary))
+    assert base_5x is not _Fake5xEsmRotary
+    rot_5x = base_5x(dim=16)
+    expected_inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 16, 2, dtype=torch.int64).float() / 16))
+    assert torch.allclose(rot_5x.inv_freq, expected_inv_freq)
+    assert rot_5x._seq_len_cached is None and rot_5x._cos_cached is None and rot_5x._sin_cached is None
+
+    with pytest.raises(ImportError):
+        _resolve_esm_rotary_base(SimpleNamespace())
+
+    class _Modified5xRotary(base_5x):
+        def __init__(self, dim: int) -> None:
+            super().__init__(dim)
+            self.aa_type = AA_TYPE
+            self.struct_type = STRUCT_TYPE
+
+        _update_cos_sin_tables = _ModifiedRotaryEmbedding._update_cos_sin_tables
+        forward = _ModifiedRotaryEmbedding.forward
+
+    rot_ref = _ModifiedRotaryEmbedding(dim=16)
+    rot_shim = _Modified5xRotary(dim=16)
+    q = torch.randn(2, 4, 12, 16)
+    k = torch.randn(2, 4, 12, 16)
+    type_ids = torch.tensor([[STRUCT_TYPE] * 6 + [AA_TYPE] * 6] * 2, dtype=torch.long)
+
+    q_ref_single, k_ref_single = rot_ref(q, k, type_ids=None)
+    q_shim_single, k_shim_single = rot_shim(q, k, type_ids=None)
+    assert torch.allclose(q_ref_single, q_shim_single, atol=1e-6)
+    assert torch.allclose(k_ref_single, k_shim_single, atol=1e-6)
+
+    q_ref_pair, k_ref_pair = rot_ref(q, k, type_ids=type_ids)
+    q_shim_pair, k_shim_pair = rot_shim(q, k, type_ids=type_ids)
+    assert torch.allclose(q_ref_pair, q_shim_pair, atol=1e-6)
+    assert torch.allclose(k_ref_pair, k_shim_pair, atol=1e-6)
 
 
 # --------------------------------------------------------------------------- #

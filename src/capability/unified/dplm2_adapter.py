@@ -43,6 +43,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoConfig
 from transformers.modeling_outputs import BaseModelOutputWithPastAndCrossAttentions, BaseModelOutputWithPoolingAndCrossAttentions
+import transformers.models.esm.modeling_esm as _hf_modeling_esm
 from transformers.models.esm.modeling_esm import (
     EsmAttention,
     EsmContactPredictionHead,
@@ -58,8 +59,6 @@ from transformers.models.esm.modeling_esm import (
     EsmPreTrainedModel,
     EsmSelfAttention,
     EsmSelfOutput,
-    RotaryEmbedding,
-    apply_rotary_pos_emb,
 )
 
 from src.capability.core.amino_acids import AA20
@@ -778,8 +777,55 @@ class StructTokenizerEncoder(nn.Module):
 
 # --------------------------------------------------------------------------- #
 # Pure-PyTorch DPLM-2 & DPLM-2-Bit ESM Backbones (Apache-2.0 — ByteDance 2025)
-# Compatible with transformers 4.57.3 (zero byprot dependency!)
+# Compatible with transformers 4.x and 5.x (zero byprot dependency!)
 # --------------------------------------------------------------------------- #
+
+
+def _resolve_esm_rotary_base(modeling_esm_module: Any) -> type[nn.Module]:
+    """Return transformers 4.x ``RotaryEmbedding`` or a ``dim``-compatible shim for 5.x ``EsmRotaryEmbedding``."""
+    rotary_cls = getattr(modeling_esm_module, "RotaryEmbedding", None)
+    if rotary_cls is not None:
+        return rotary_cls
+
+    esm_rotary_cls = getattr(modeling_esm_module, "EsmRotaryEmbedding", None)
+    if esm_rotary_cls is None:
+        raise ImportError(
+            "transformers.models.esm.modeling_esm defines neither RotaryEmbedding nor EsmRotaryEmbedding"
+        )
+
+    class _CompatEsmRotaryEmbedding(nn.Module):
+        inv_freq: torch.Tensor
+
+        def __init__(
+            self,
+            dim: int,
+            max_position_embeddings: int = 2048,
+            base: int = 10000,
+        ) -> None:
+            super().__init__()
+            del max_position_embeddings
+            inv_freq = 1.0 / (float(base) ** (torch.arange(0, dim, 2, dtype=torch.int64).float() / dim))
+            self.register_buffer("inv_freq", inv_freq)
+            self._seq_len_cached: int | None = None
+            self._cos_cached: torch.Tensor | None = None
+            self._sin_cached: torch.Tensor | None = None
+
+    return _CompatEsmRotaryEmbedding
+
+
+RotaryEmbedding = _resolve_esm_rotary_base(_hf_modeling_esm)
+
+
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    x1, x2 = x.chunk(2, dim=-1)
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def _apply_rotary_pos_emb_single(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Apply cached ``[1, 1, seq, dim]`` rotary tables to a ``[B, H, seq, dim]`` tensor."""
+    cos = cos[:, :, : x.shape[-2], :]
+    sin = sin[:, :, : x.shape[-2], :]
+    return (x * cos) + (_rotate_half(x) * sin)
 
 
 class _ModifiedRotaryEmbedding(RotaryEmbedding):
@@ -807,11 +853,17 @@ class _ModifiedRotaryEmbedding(RotaryEmbedding):
         if both_mods:
             q1, q2 = q.chunk(2, dim=-2)
             k1, k2 = k.chunk(2, dim=-2)
-            q = torch.cat((apply_rotary_pos_emb(q1, cos, sin), apply_rotary_pos_emb(q2, cos, sin)), dim=-2)
-            k = torch.cat((apply_rotary_pos_emb(k1, cos, sin), apply_rotary_pos_emb(k2, cos, sin)), dim=-2)
+            q = torch.cat(
+                (_apply_rotary_pos_emb_single(q1, cos, sin), _apply_rotary_pos_emb_single(q2, cos, sin)),
+                dim=-2,
+            )
+            k = torch.cat(
+                (_apply_rotary_pos_emb_single(k1, cos, sin), _apply_rotary_pos_emb_single(k2, cos, sin)),
+                dim=-2,
+            )
         else:
-            q = apply_rotary_pos_emb(q, cos, sin)
-            k = apply_rotary_pos_emb(k, cos, sin)
+            q = _apply_rotary_pos_emb_single(q, cos, sin)
+            k = _apply_rotary_pos_emb_single(k, cos, sin)
         return q.to(dtype=q.dtype), k.to(dtype=k.dtype)
 
 
