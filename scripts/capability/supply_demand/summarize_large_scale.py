@@ -94,8 +94,8 @@ def summarize_large_scale_suite(
             best = max(valid, key=lambda p: float(p[k]))
             return {"epoch": int(best["epoch"]), "value": best[k]}
 
-        # Pre-blowup empirical K_useful estimate on this 25M-token corpus
-        pre_blowup = [p for p in pos if (p["Delta_cal"] or 0.0) < 0.5]
+        # Pre-blowup empirical K_useful estimate on this 25M-token corpus (require measured Delta_cal < 0.5)
+        pre_blowup = [p for p in pos if p["Delta_cal"] is not None and float(p["Delta_cal"]) < 0.5]
         k_univ_bits = (max(float(p["delta_h_univ"]) for p in pre_blowup if p["delta_h_univ"] is not None) * n_toks) if any(p["delta_h_univ"] is not None for p in pre_blowup) else None
         k_spec_bits = (max(max(0.0, float(p["delta_h_spec"])) for p in pre_blowup if p["delta_h_spec"] is not None) * n_toks) if any(p["delta_h_spec"] is not None for p in pre_blowup) else None
 

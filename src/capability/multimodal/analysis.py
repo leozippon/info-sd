@@ -38,8 +38,10 @@ def analyze_multimodal_run(
 
     for m in milestones:
         ep = int(m.get("epoch", 0))
-        tt = (m.get("three_tier_bits") or {}).get("native") or {}
-        b_diag = (m.get("three_tier_bits") or {}).get("b_ext_diagnostics") or {}
+        tt_all = m.get("three_tier_bits") or {}
+        tt = tt_all.get("native") or {}
+        tcal = tt_all.get("temperature_calibration") if isinstance(tt_all.get("temperature_calibration"), Mapping) else {}
+        b_diag = tt_all.get("b_ext_diagnostics") or {}
         ms = m.get("megascale") or {}
         pg = m.get("proteingym_milestone") or {}
         ct = (m.get("contacts") or {}).get("long_range_sep_ge_24") or {}
@@ -49,10 +51,32 @@ def analyze_multimodal_run(
         dh_s = _safe_float(tt.get("delta_h_spec"))
         dh_r = _safe_float(tt.get("delta_h_res"))
         h_uf = _safe_float(tt.get("H_unseen_fold"))
-        h_uf_cal = _safe_float(tt.get("H_unseen_fold_cal"))
-        d_cal = _safe_float(tt.get("Delta_cal"))
-        if d_cal is None and h_uf is not None:
-            d_cal = max(0.0, h_uf - LOG2_20)
+        h_uf_cal_raw = (
+            tt.get("H_unseen_fold_cal")
+            if tt.get("H_unseen_fold_cal") is not None
+            else (
+                tcal.get("calibrated_bits_per_tok")
+                if tcal.get("calibrated_bits_per_tok") is not None
+                else tcal.get("H_unseen_fold_calibrated")
+            )
+        )
+        h_uf_cal = _safe_float(h_uf_cal_raw)
+        d_cal_raw = (
+            tt.get("Delta_cal")
+            if tt.get("Delta_cal") is not None
+            else (
+                tcal.get("Delta_cal")
+                if tcal.get("Delta_cal") is not None
+                else (
+                    tcal.get("calibration_excess_bits")
+                    if tcal.get("calibration_excess_bits") is not None
+                    else tcal.get("Delta_cal_bits")
+                )
+            )
+        )
+        # Strictly NEVER proxy missing Eq. (3b) Delta_cal with max(0, H_uf - LOG2_20).
+        d_cal = _safe_float(d_cal_raw)
+        ood_excess = max(0.0, h_uf - LOG2_20) if h_uf is not None else None
 
         if ep > 0 and dh_u is not None:
             epochs.append(float(ep))
@@ -66,6 +90,7 @@ def analyze_multimodal_run(
                 "H_unseen_fold": h_uf,
                 "H_unseen_fold_cal": h_uf_cal,
                 "Delta_cal": d_cal,
+                "ood_miscalibration_excess": ood_excess,
                 "delta_h_univ": dh_u,
                 "delta_h_spec": dh_s,
                 "delta_h_res": dh_r,

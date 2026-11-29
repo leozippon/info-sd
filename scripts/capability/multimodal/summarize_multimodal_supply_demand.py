@@ -43,14 +43,78 @@ def _extract_mm_milestone(m: Mapping[str, Any]) -> dict[str, Any]:
     s2s_lr = s2s.get("contact_head_long_range_sep_ge_24") or {}
 
     h_uf = _safe_float(tt.get("H_unseen_fold"))
-    h_uf_cal = _safe_float(tt.get("H_unseen_fold_cal") or tcal.get("calibrated_bits_per_tok"))
-    dcal = _safe_float(
+    h_uf_cal_raw = (
+        tt.get("H_unseen_fold_cal")
+        if tt.get("H_unseen_fold_cal") is not None
+        else (
+            tcal.get("calibrated_bits_per_tok")
+            if tcal.get("calibrated_bits_per_tok") is not None
+            else tcal.get("H_unseen_fold_calibrated")
+        )
+    )
+    h_uf_cal = _safe_float(h_uf_cal_raw)
+    dcal_raw = (
         tt.get("Delta_cal")
         if tt.get("Delta_cal") is not None
-        else (tcal.get("Delta_cal") if tcal.get("Delta_cal") is not None else tcal.get("calibration_excess_bits"))
+        else (
+            tcal.get("Delta_cal")
+            if tcal.get("Delta_cal") is not None
+            else (
+                tcal.get("calibration_excess_bits")
+                if tcal.get("calibration_excess_bits") is not None
+                else tcal.get("Delta_cal_bits")
+            )
+        )
     )
-    if dcal is None and h_uf is not None:
-        dcal = max(0.0, h_uf - LOG2_20)
+    # Strictly NEVER substitute max(0, H_uf - LOG2_20) for missing Eq. (3b) Delta_cal.
+    dcal = _safe_float(dcal_raw)
+
+    # Extract within-model b_ext(Z) diagnostics cleanly across struct_cond & joint_to_seq schemas:
+    #   b_ext_vs_empty    = H(S | Z=empty)    - H(S | Z=real)
+    #   b_ext_vs_shuffled = H(S | Z=shuffled) - H(S | Z=real)
+    b_ext_vs_empty_raw = _safe_float(
+        bext.get("b_ext_vs_empty_bits_per_res")
+        if bext.get("b_ext_vs_empty_bits_per_res") is not None
+        else bext.get("b_ext_conditional_gain_bits_per_res")
+    )
+    if b_ext_vs_empty_raw is None:
+        h_empty = _safe_float(bext.get("H_unseen_fold_Z_empty"))
+        h_real = _safe_float(
+            bext.get("H_unseen_fold_Z_true")
+            if bext.get("H_unseen_fold_Z_true") is not None
+            else bext.get("H_unseen_fold_Z_true_diagnostic")
+        )
+        if h_empty is not None and h_real is not None:
+            b_ext_vs_empty_raw = float(h_empty - h_real)
+
+    b_ext_vs_empty_cal = _safe_float(
+        bext.get("b_ext_vs_empty_cal_bits_per_res")
+        if bext.get("b_ext_vs_empty_cal_bits_per_res") is not None
+        else bext.get("b_ext_conditional_gain_cal_bits_per_res")
+    )
+    if b_ext_vs_empty_cal is None:
+        h_empty_c = _safe_float(bext.get("H_unseen_fold_Z_empty_cal"))
+        h_real_c = _safe_float(
+            bext.get("H_unseen_fold_Z_true_cal")
+            if bext.get("H_unseen_fold_Z_true_cal") is not None
+            else bext.get("H_unseen_fold_Z_true_diagnostic_cal")
+        )
+        if h_empty_c is not None and h_real_c is not None:
+            b_ext_vs_empty_cal = float(h_empty_c - h_real_c)
+
+    b_ext_vs_shuffled_raw = _safe_float(bext.get("b_ext_vs_shuffled_bits_per_res"))
+    if b_ext_vs_shuffled_raw is None:
+        h_shuf = _safe_float(bext.get("H_unseen_fold_Z_shuffled"))
+        h_real = _safe_float(bext.get("H_unseen_fold_Z_true"))
+        if h_shuf is not None and h_real is not None:
+            b_ext_vs_shuffled_raw = float(h_shuf - h_real)
+
+    b_ext_vs_shuffled_cal = _safe_float(bext.get("b_ext_vs_shuffled_cal_bits_per_res"))
+    if b_ext_vs_shuffled_cal is None:
+        h_shuf_c = _safe_float(bext.get("H_unseen_fold_Z_shuffled_cal"))
+        h_real_c = _safe_float(bext.get("H_unseen_fold_Z_true_cal"))
+        if h_shuf_c is not None and h_real_c is not None:
+            b_ext_vs_shuffled_cal = float(h_shuf_c - h_real_c)
 
     return {
         "epoch": int(m.get("epoch", 0)),
@@ -64,8 +128,10 @@ def _extract_mm_milestone(m: Mapping[str, Any]) -> dict[str, Any]:
         "delta_h_univ": _round_opt(_safe_float(tt.get("delta_h_univ"))),
         "delta_h_spec": _round_opt(_safe_float(tt.get("delta_h_spec"))),
         "delta_h_res": _round_opt(_safe_float(tt.get("delta_h_res"))),
-        "b_ext_unseen_fold": _round_opt(_safe_float(bext.get("b_ext_unseen_fold_bits_per_res") or bext.get("b_ext_unseen_fold"))),
-        "b_ext_train": _round_opt(_safe_float(bext.get("b_ext_train_bits_per_res") or bext.get("b_ext_train"))),
+        "b_ext_vs_empty_raw": _round_opt(b_ext_vs_empty_raw),
+        "b_ext_vs_empty_cal": _round_opt(b_ext_vs_empty_cal),
+        "b_ext_vs_shuffled_raw": _round_opt(b_ext_vs_shuffled_raw),
+        "b_ext_vs_shuffled_cal": _round_opt(b_ext_vs_shuffled_cal),
         "megascale_overall": _round_opt(_safe_float(ms.get("overall_spearman_mean"))),
         "megascale_unseen_fold": _round_opt(_safe_float((ms_bs.get("unseen_fold_natural") or {}).get("spearman_mean"))),
         "megascale_de_novo": _round_opt(_safe_float((ms_bs.get("de_novo_design") or {}).get("spearman_mean"))),
@@ -92,7 +158,29 @@ def _delta(a: float | None, b: float | None) -> float | None:
     return round(float(a) - float(b), 5)
 
 
-def summarize_multimodal_suite(runs_dir: Path) -> dict[str, Any]:
+def _extract_filtered_external_eval(doc: Mapping[str, Any]) -> dict[str, Any] | None:
+    ext = doc.get("external_downstream_filtered_eval")
+    if not isinstance(ext, Mapping):
+        return None
+    ms = ext.get("megascale") or {}
+    ms_bs = ms.get("by_stratum") or {}
+    pg = ext.get("proteingym_milestone") or ext.get("proteingym") or {}
+    return {
+        "checkpoint_epoch": ext.get("checkpoint_epoch"),
+        "megascale_n_domains": ms.get("n_domains"),
+        "megascale_overall": _round_opt(_safe_float(ms.get("overall_spearman_mean"))),
+        "megascale_unseen_fold": _round_opt(_safe_float((ms_bs.get("unseen_fold_natural") or {}).get("spearman_mean"))),
+        "megascale_de_novo": _round_opt(_safe_float((ms_bs.get("de_novo_design") or {}).get("spearman_mean"))),
+        "proteingym_n_assays": pg.get("n_assays"),
+        "proteingym_assay": _round_opt(_safe_float(pg.get("assay_mean_spearman"))),
+    }
+
+
+def summarize_multimodal_suite(
+    runs_dir: Path,
+    *,
+    bundle_manifest_path: Path | None = None,
+) -> dict[str, Any]:
     rdir = runs_dir / "runs" if (runs_dir / "runs").is_dir() else runs_dir
     files = sorted(f for f in rdir.glob("*.json") if not f.name.endswith(".sha256"))
     if not files:
@@ -100,6 +188,17 @@ def summarize_multimodal_suite(runs_dir: Path) -> dict[str, Any]:
 
     runs_out: list[dict[str, Any]] = []
     by_cell: dict[tuple[str, str, str], dict[str, Any]] = {}
+    b_ext_cov = {
+        "total_milestones": 0,
+        "struct_cond_milestones": 0,
+        "struct_cond_b_ext_vs_empty_raw_non_null": 0,
+        "struct_cond_b_ext_vs_empty_cal_non_null": 0,
+        "struct_cond_b_ext_vs_shuffled_raw_non_null": 0,
+        "struct_cond_b_ext_vs_shuffled_cal_non_null": 0,
+        "joint_to_seq_milestones": 0,
+        "joint_to_seq_b_ext_vs_empty_raw_non_null": 0,
+        "joint_to_seq_b_ext_vs_empty_cal_non_null": 0,
+    }
 
     for jf in files:
         doc = json.loads(jf.read_text(encoding="utf-8"))
@@ -110,9 +209,40 @@ def summarize_multimodal_suite(runs_dir: Path) -> dict[str, Any]:
         obj = _canonical_objective(str(doc.get("objective") or rs.get("objective") or ""))
         scale = str(doc.get("scale_id") or rs.get("scale_id") or "")
         pcounts = doc.get("parameter_counts") or {}
-        traj = [_extract_mm_milestone(m) for m in doc.get("milestones", []) if isinstance(m, Mapping)]
+        raw_milestones = [m for m in doc.get("milestones", []) if isinstance(m, Mapping)]
+        traj = [_extract_mm_milestone(m) for m in raw_milestones]
         traj.sort(key=lambda x: x["epoch"])
         final = traj[-1] if traj else {}
+
+        for pt in traj:
+            b_ext_cov["total_milestones"] += 1
+            if mode == "struct_cond":
+                b_ext_cov["struct_cond_milestones"] += 1
+                if pt.get("b_ext_vs_empty_raw") is not None:
+                    b_ext_cov["struct_cond_b_ext_vs_empty_raw_non_null"] += 1
+                if pt.get("b_ext_vs_empty_cal") is not None:
+                    b_ext_cov["struct_cond_b_ext_vs_empty_cal_non_null"] += 1
+                if pt.get("b_ext_vs_shuffled_raw") is not None:
+                    b_ext_cov["struct_cond_b_ext_vs_shuffled_raw_non_null"] += 1
+                if pt.get("b_ext_vs_shuffled_cal") is not None:
+                    b_ext_cov["struct_cond_b_ext_vs_shuffled_cal_non_null"] += 1
+            elif mode == "joint_to_seq":
+                b_ext_cov["joint_to_seq_milestones"] += 1
+                if pt.get("b_ext_vs_empty_raw") is not None:
+                    b_ext_cov["joint_to_seq_b_ext_vs_empty_raw_non_null"] += 1
+                if pt.get("b_ext_vs_empty_cal") is not None:
+                    b_ext_cov["joint_to_seq_b_ext_vs_empty_cal_non_null"] += 1
+
+        # Determine whether trajectory external benchmarks (MegaScale/ProteinGym) were run on the filtered bundle
+        has_filtered_traj = any(
+            isinstance(m.get("megascale"), Mapping)
+            and m["megascale"].get("benchmark_scope") == "external_downstream_filtered"
+            for m in raw_milestones
+        )
+        ext_traj_scope = (
+            "external_downstream_filtered" if has_filtered_traj else "external_downstream_legacy_unfiltered"
+        )
+        ext_filtered_final = _extract_filtered_external_eval(doc)
 
         entry = {
             "run_id": str(doc.get("run_id") or jf.stem),
@@ -125,11 +255,17 @@ def summarize_multimodal_suite(runs_dir: Path) -> dict[str, Any]:
             "n_params_non_embedding": int(pcounts.get("n_params_non_embedding", 0)),
             "n_params_struct_io": int(pcounts.get("n_params_struct_io", 0)),
             "n_params_total": int(pcounts.get("n_params_total", 0)),
+            "internal_eval_scope": "internal_foldseek_unseen_fold",
+            "external_downstream_trajectory_scope": ext_traj_scope,
+            "legacy_pre_decontamination_downstream": not has_filtered_traj,
+            "external_downstream_filtered_final": ext_filtered_final,
             "final": final,
             "peaks": {
                 "delta_h_univ": _peak_of(traj, "delta_h_univ"),
                 "H_unseen_fold_min": _peak_of(traj, "H_unseen_fold", minimize=True),
                 "H_unseen_fold_cal_min": _peak_of(traj, "H_unseen_fold_cal", minimize=True),
+                "b_ext_vs_empty_raw": _peak_of(traj, "b_ext_vs_empty_raw"),
+                "b_ext_vs_shuffled_raw": _peak_of(traj, "b_ext_vs_shuffled_raw"),
                 "megascale_unseen_fold": _peak_of(traj, "megascale_unseen_fold"),
                 "megascale_de_novo": _peak_of(traj, "megascale_de_novo"),
                 "proteingym_assay": _peak_of(traj, "proteingym_assay"),
@@ -182,6 +318,12 @@ def summarize_multimodal_suite(runs_dir: Path) -> dict[str, Any]:
                         "at_matched_epoch": {
                             "b_ext_raw_unseen_fold_bits_per_res": b_ext_raw,
                             "b_ext_cal_unseen_fold_bits_per_res": b_ext_cal,
+                            "b_ext_vs_empty_paired_raw": b_ext_raw,
+                            "b_ext_vs_empty_paired_cal": b_ext_cal,
+                            "b_ext_vs_empty_within_model_raw": o_m.get("b_ext_vs_empty_raw"),
+                            "b_ext_vs_empty_within_model_cal": o_m.get("b_ext_vs_empty_cal"),
+                            "b_ext_vs_shuffled_within_model_raw": o_m.get("b_ext_vs_shuffled_raw"),
+                            "b_ext_vs_shuffled_within_model_cal": o_m.get("b_ext_vs_shuffled_cal"),
                             "delta_h_univ_pure_seq": b_m.get("delta_h_univ"),
                             "delta_h_univ_other": o_m.get("delta_h_univ"),
                             "delta_h_res_pure_seq": b_m.get("delta_h_res"),
@@ -203,6 +345,8 @@ def summarize_multimodal_suite(runs_dir: Path) -> dict[str, Any]:
                             "b_ext_peak_delta_h_univ": b_ext_peak_univ,
                             "pure_seq_peak_delta_h_univ": base["peaks"]["delta_h_univ"]["value"],
                             "other_peak_delta_h_univ": other["peaks"]["delta_h_univ"]["value"],
+                            "other_peak_b_ext_vs_empty_raw": other["peaks"]["b_ext_vs_empty_raw"]["value"],
+                            "other_peak_b_ext_vs_shuffled_raw": other["peaks"]["b_ext_vs_shuffled_raw"]["value"],
                             "delta_peak_megascale_uf": _delta(
                                 other["peaks"]["megascale_unseen_fold"]["value"],
                                 base["peaks"]["megascale_unseen_fold"]["value"],
@@ -227,7 +371,38 @@ def summarize_multimodal_suite(runs_dir: Path) -> dict[str, Any]:
         if r["status"] == "complete":
             counts_by_scale[r["scale_id"]]["complete"] += 1
 
-    # Strip full per-epoch trajectories only if needed; 39 runs x 9 milestones is ~150 KB (<500 KB!)
+    internal_uf_meta: dict[str, Any] = {"scope": "internal_foldseek_unseen_fold"}
+    ext_filtered_meta: dict[str, Any] = {
+        "scope": "external_downstream_filtered",
+        "n_runs_with_filtered_trajectory": sum(
+            1 for r in runs_out if not r["legacy_pre_decontamination_downstream"]
+        ),
+        "n_runs_with_legacy_unfiltered_trajectory": sum(
+            1 for r in runs_out if r["legacy_pre_decontamination_downstream"]
+        ),
+        "n_runs_with_filtered_final_rescore": sum(
+            1 for r in runs_out if r["external_downstream_filtered_final"] is not None
+        ),
+    }
+    if bundle_manifest_path is not None and bundle_manifest_path.is_file():
+        bm = json.loads(bundle_manifest_path.read_text(encoding="utf-8"))
+        if isinstance(bm.get("internal_foldseek_unseen_fold"), Mapping):
+            internal_uf_meta = dict(bm["internal_foldseek_unseen_fold"])
+        if isinstance(bm.get("external_downstream_filtered"), Mapping):
+            bm_ext = bm["external_downstream_filtered"]
+            ext_filtered_meta["policy"] = bm_ext.get("policy")
+            ext_filtered_meta["verified_zero_overlap"] = bm_ext.get("verified_zero_overlap")
+            for bname in ("megascale", "proteingym"):
+                if isinstance(bm_ext.get(bname), Mapping):
+                    binfo = bm_ext[bname]
+                    ext_filtered_meta[bname] = {
+                        "n_pre_filter": binfo.get("n_pre_filter"),
+                        "n_post_filter": binfo.get("n_post_filter"),
+                        "n_excluded": binfo.get("n_excluded"),
+                        "excluded_by_reason": binfo.get("excluded_by_reason"),
+                        "excluded_ids": binfo.get("excluded_ids"),
+                    }
+
     report: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
         "generated_utc": datetime.now(timezone.utc).isoformat(),
@@ -236,6 +411,9 @@ def summarize_multimodal_suite(runs_dir: Path) -> dict[str, Any]:
             "n_runs_complete": sum(1 for r in runs_out if r["status"] == "complete"),
             "by_scale": dict(counts_by_scale),
         },
+        "b_ext_extraction_coverage": b_ext_cov,
+        "internal_foldseek_unseen_fold": internal_uf_meta,
+        "external_downstream_filtered": ext_filtered_meta,
         "paired_struct_cond_vs_pure_seq": paired_struct_offloading,
         "paired_joint_to_seq_vs_pure_seq": paired_joint_to_seq,
         "runs": sorted(runs_out, key=lambda r: (SCALE_ORDER.index(r["scale_id"]) if r["scale_id"] in SCALE_ORDER else 99, r["objective"], r["mode"])),
@@ -248,6 +426,11 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--runs-dir", type=Path, default=REPO_ROOT / "output/multimodal_3d")
     p.add_argument(
+        "--bundle-manifest",
+        type=Path,
+        default=REPO_ROOT / "output/multimodal_3d_bundle/bundle_manifest.json",
+    )
+    p.add_argument(
         "--out",
         type=Path,
         default=REPO_ROOT / "results/extensions/supply_demand_phase2_20261128/multimodal_supply_demand_summary.json",
@@ -257,7 +440,10 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    report = summarize_multimodal_suite(args.runs_dir)
+    report = summarize_multimodal_suite(
+        args.runs_dir,
+        bundle_manifest_path=args.bundle_manifest if args.bundle_manifest.is_file() else None,
+    )
     write_json_with_sha256(args.out, report)
     print(
         json.dumps(

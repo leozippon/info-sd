@@ -222,19 +222,44 @@ def summarize_supply_ablations(
         if ar_base is not None:
             ft = ar_base.get("final_three_tier") or {}
             pks = ar_base.get("peaks_and_drops") or {}
+            base_traj = ar_base.get("trajectory") or []
+            # Also extract epoch-matched point when AdamW & Muon share an evaluated epoch
+            mu_ep = mr["epoch_done"]
+            matched_adamw_pt = next(
+                (pt for pt in base_traj if int(pt.get("epoch", -1)) == int(mu_ep)),
+                None,
+            )
             base_summary = {
                 "epoch_done": ar_base.get("epoch_done"),
-                "final_Delta_cal": _round_opt(_safe_float(ft.get("Delta_cal") or ft.get("ood_miscalibration_excess"))),
+                "final_Delta_cal": _round_opt(_safe_float(ft.get("Delta_cal"))),
+                "final_H_unseen_fold_cal": _round_opt(_safe_float(ft.get("H_unseen_fold_cal"))),
+                "final_ood_miscalibration_excess": _round_opt(_safe_float(ft.get("ood_miscalibration_excess"))),
                 "final_delta_h_res": _round_opt(_safe_float(ft.get("delta_h_res"))),
                 "peak_megascale_uf": _round_opt(_safe_float((pks.get("megascale_unseen_fold") or {}).get("peak_value"))),
                 "peak_proteingym": _round_opt(_safe_float((pks.get("proteingym_assay") or {}).get("peak_value"))),
                 "peak_contacts_lr_auroc": _round_opt(_safe_float((pks.get("contacts_lr_auroc") or {}).get("peak_value"))),
+                "matched_epoch": int(mu_ep) if matched_adamw_pt is not None else None,
+                "matched_epoch_Delta_cal": (
+                    _round_opt(_safe_float(matched_adamw_pt.get("Delta_cal")))
+                    if matched_adamw_pt is not None
+                    else None
+                ),
+                "matched_epoch_delta_h_res": (
+                    _round_opt(_safe_float(matched_adamw_pt.get("delta_h_res")))
+                    if matched_adamw_pt is not None
+                    else None
+                ),
             }
         muon_vs_adamw_s2.append(
             {
                 "arm_id": mr["arm_id"],
                 "scale_id": mr["scale_id"],
                 "objective": mr["objective"],
+                "epoch_parity": bool(
+                    ar_base is not None
+                    and ar_base.get("epoch_done") is not None
+                    and int(ar_base["epoch_done"]) == int(mr["epoch_done"])
+                ),
                 "muon": {
                     "status": mr["status"],
                     "epoch_done": mr["epoch_done"],

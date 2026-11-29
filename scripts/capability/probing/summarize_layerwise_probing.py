@@ -209,8 +209,11 @@ def _summarize_trajectory_stages(pts: Sequence[Mapping[str, Any]]) -> dict[str, 
     cnt_peak_ep = max(pos_pts, key=lambda p: float(p["contacts_lr_auroc"]["final_value"] or -1e9))
     ms_peak_ep = max(pos_pts, key=lambda p: float(p["megascale_unseen_fold_spearman"]["final_value"] or -1e9))
 
-    # First epoch where Delta_cal >= 0.25 (H1 takeoff)
-    h1_onset_ep = next((int(p["epoch"]) for p in pos_pts if (p["Delta_cal"] or 0.0) >= 0.25), None)
+    # First epoch where measured Delta_cal >= 0.25 (H1 takeoff)
+    h1_onset_ep = next(
+        (int(p["epoch"]) for p in pos_pts if p["Delta_cal"] is not None and float(p["Delta_cal"]) >= 0.25),
+        None,
+    )
     final_pt = max(pts, key=lambda p: int(p["epoch"]))
     p40 = by_ep.get(40)
 

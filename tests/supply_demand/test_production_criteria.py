@@ -10,7 +10,10 @@ from src.capability.supply_demand.production_criteria import (
     DEFAULT_K_FAM_COUPLED_BITS,
     DEFAULT_K_UNIV_BITS,
     PRODUCTION_CRITERIA_SCHEMA,
+    _collect_json_files,
+    _ingest_optional_directory,
     analyze_probing_erasure,
+    classify_empirical_run_stopping_regime,
     compute_objective_phase_boundary,
     compute_optimal_model_size,
     compute_safe_stopping_horizon,
@@ -154,3 +157,151 @@ def test_monotone_envelope_and_real_repo_synthesis_if_present() -> None:
     dumped = json.dumps(report, allow_nan=False)
     assert PRODUCTION_CRITERIA_SCHEMA in dumped
     assert DEFAULT_K_FAM_COUPLED_BITS == 50_000.0
+
+
+def test_p03_safe_stopping_beyond_calibrated_grid_and_right_censored_classification() -> None:
+    """P0.3: Over-capacity configurations beyond the finite Stage-1 grid must NEVER be labeled under_capacity_safe."""
+    profiles = default_supply_profiles()
+    ar = profiles["ar"]  # c_inf=3.69, max_calibrated_c_mem_bpp=3.361 at E=1500
+    assert ar.max_calibrated_c_mem_bpp < ar.c_inf_bpp
+
+    # Pick K_net / P = 3.50 bpp: strictly between 3.361 (grid max) and 3.69 (c_inf), so eta = 3.69/3.50 > 1.0!
+    p_params = 10_000_000.0
+    k_useful = 35_000_000.0  # target_c_bpp = 3.50
+    res = compute_safe_stopping_horizon(p_params, k_useful, "ar", supply_profiles=profiles)
+    assert res["supply_to_net_demand_ratio"] > 1.0
+    assert res["E_eq4_capacity_match_epochs"] is None
+    assert res["stopping_regime"] == "over_capacity_crossover_beyond_calibrated_grid"
+    assert res["stopping_regime"] != "under_capacity_safe"
+    assert res["E_max_safe_epochs"] is None
+    assert res["E_max_safe_lower_bound_epochs"] == pytest.approx(ar.max_calibrated_epoch)
+
+    # True under-capacity: target_c_bpp = 4.00 > c_inf=3.69 (eta < 1.0)
+    res_under = compute_safe_stopping_horizon(p_params, 40_000_000.0, "ar", supply_profiles=profiles)
+    assert res_under["supply_to_net_demand_ratio"] < 1.0
+    assert res_under["stopping_regime"] == "under_capacity_safe"
+    assert res_under["E_max_safe_lower_bound_epochs"] is None
+
+    # Empirical trajectory classification: eta > 1 stopped pre-crossover MUST be right_censored_pre_crossover
+    emp_rc = classify_empirical_run_stopping_regime(
+        epoch_done=300.0,
+        e_cross_observed=None,
+        n_params_non_emb=10_000_000.0,
+        k_useful_bits=15_000_000.0,  # AR max supply 36.9M > 15M -> eta = 2.46 > 1
+        objective="ar",
+        supply_profiles=profiles,
+    )
+    assert emp_rc["eta_asymptotic"] > 1.0
+    assert emp_rc["empirical_stopping_regime"] == "right_censored_pre_crossover"
+
+    emp_under = classify_empirical_run_stopping_regime(
+        epoch_done=300.0,
+        e_cross_observed=None,
+        n_params_non_emb=2_000_000.0,
+        k_useful_bits=15_000_000.0,  # AR max supply 7.38M < 15M -> eta < 1
+        objective="ar",
+        supply_profiles=profiles,
+    )
+    assert emp_under["empirical_stopping_regime"] == "under_capacity_safe"
+
+    # Edge case 1: exact boundary target_c_bpp == prof.c_inf_bpp (eta == 1.0) vs eta = 1 + 1e-6
+    res_eq = compute_safe_stopping_horizon(
+        p_params, ar.c_inf_bpp * p_params, "ar", supply_profiles=profiles
+    )
+    assert res_eq["supply_to_net_demand_ratio"] == pytest.approx(1.0)
+    assert res_eq["stopping_regime"] == "under_capacity_safe"
+    res_just_over = compute_safe_stopping_horizon(
+        p_params, ar.c_inf_bpp * p_params * (1.0 - 1e-6), "ar", supply_profiles=profiles
+    )
+    assert res_just_over["supply_to_net_demand_ratio"] > 1.0
+    assert res_just_over["stopping_regime"] == "over_capacity_crossover_beyond_calibrated_grid"
+
+    # Edge case 2: safety_fraction != 1.0 — eta > 1.0 must NEVER be labeled under_capacity_safe even if safety_fraction > 1
+    res_sf_high = compute_safe_stopping_horizon(
+        p_params, 30_000_000.0, "ar", supply_profiles=profiles, safety_fraction=1.5
+    )
+    assert res_sf_high["supply_to_net_demand_ratio"] > 1.0
+    assert res_sf_high["stopping_regime"] != "under_capacity_safe"
+    assert res_sf_high["stopping_regime"] == "over_capacity_crossover_beyond_calibrated_grid"
+
+    emp_sf_high = classify_empirical_run_stopping_regime(
+        epoch_done=300.0,
+        e_cross_observed=None,
+        n_params_non_emb=p_params,
+        k_useful_bits=30_000_000.0,
+        objective="ar",
+        supply_profiles=profiles,
+        safety_fraction=1.5,
+    )
+    assert emp_sf_high["eta_asymptotic"] > 1.0
+    assert emp_sf_high["empirical_stopping_regime"] == "right_censored_pre_crossover"
+
+    # Stricter safety_fraction = 0.8 with eta = 0.9: target = 0.8/0.9 * c_inf < c_inf (stricter margin, finite/beyond-grid stop)
+    res_sf_low = compute_safe_stopping_horizon(
+        p_params, (ar.c_inf_bpp * p_params) / 0.9, "ar", supply_profiles=profiles, safety_fraction=0.8
+    )
+    assert res_sf_low["stopping_regime"] != "under_capacity_safe"
+
+    # Edge case 3: b_ext_bits > 0 pushes an otherwise under-capacity model into eta > 1 over-capacity
+    res_bext = compute_safe_stopping_horizon(
+        p_params, 40_000_000.0, "ar", supply_profiles=profiles, b_ext_bits=5_000_000.0
+    )
+    assert res_bext["K_net_bits"] == pytest.approx(35_000_000.0)
+    assert res_bext["supply_to_net_demand_ratio"] > 1.0
+    assert res_bext["stopping_regime"] == "over_capacity_crossover_beyond_calibrated_grid"
+
+    emp_bext = classify_empirical_run_stopping_regime(
+        epoch_done=300.0,
+        e_cross_observed=None,
+        n_params_non_emb=p_params,
+        k_useful_bits=40_000_000.0,
+        objective="ar",
+        supply_profiles=profiles,
+        b_ext_bits=5_000_000.0,
+    )
+    assert emp_bext["eta_asymptotic"] > 1.0
+    assert emp_bext["empirical_stopping_regime"] == "right_censored_pre_crossover"
+
+
+def test_p03_collect_json_files_excludes_summaries_manifests_and_leases(tmp_path: Path) -> None:
+    """P0.3: _collect_json_files & open_model_audit ingestion must skip audit_summary.json & non-model JSONs."""
+    audit_dir = tmp_path / "open_model_audit"
+    audit_dir.mkdir()
+    (audit_dir / "audit_esm2-8m.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "open_model_audit_report_v1",
+                "model": {"model_id": "esm2-8m", "family_kind": "esm2", "primary_readout": "mlm_15", "n_params_non_emb": 7_500_000},
+                "horvitz_thompson_all_uniref50": {"mlm_15": {"B_total_bits": 1e10, "c_app_bits_per_non_emb_param": 1333.0}},
+            }
+        )
+    )
+    # Non-model metadata files that MUST be ignored
+    for skip_name, payload in (
+        ("audit_summary.json", {"n_models": 1, "headlines": []}),
+        ("probe_summary.json", {"n_checkpoints": 43}),
+        ("custom_summary.json", {"foo": "bar"}),
+        ("bundle_manifest.json", {"schema": "v1"}),
+        ("run_manifest.json", {"runs": []}),
+        ("worker.lease.json", {"pid": 123}),
+        ("stray_non_model.json", {"unrelated": True}),
+    ):
+        (audit_dir / skip_name).write_text(json.dumps(payload))
+
+    collected = _collect_json_files(audit_dir)
+    collected_names = {p.name for p in collected}
+    assert "audit_esm2-8m.json" in collected_names
+    for skip_name in (
+        "audit_summary.json",
+        "probe_summary.json",
+        "custom_summary.json",
+        "bundle_manifest.json",
+        "run_manifest.json",
+        "worker.lease.json",
+    ):
+        assert skip_name not in collected_names
+
+    ingested = _ingest_optional_directory(audit_dir, kind="open_model_audit")
+    assert ingested["status"] == "ingested"
+    assert ingested["n_files"] == 1
+    assert [r["model_id"] for r in ingested["records"]] == ["esm2-8m"]

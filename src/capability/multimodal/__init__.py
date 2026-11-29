@@ -7,6 +7,9 @@ from .analysis import (
     summarize_multimodal_campaign,
 )
 from .data import (
+    DEFAULT_EXTERNAL_IDENTITY_THRESHOLD,
+    DEFAULT_EXTERNAL_MIN_ALIGN_LEN,
+    EXTERNAL_DECONTAMINATION_POLICY,
     MULTIMODAL_BUNDLE_SCHEMA,
     Multimodal3DBundle,
     MultimodalDomainRecord,
@@ -14,12 +17,17 @@ from .data import (
     build_fold_disjoint_multimodal_splits,
     compute_backbone_geom_features,
     compute_virtual_cb,
+    decode_packed_aa_records,
     discretize_local_3di_fallback,
     encode_3di_sequence,
     ensure_foldseek_binary,
     extract_foldseek_3di_map,
+    filter_external_benchmark_against_train,
     load_packed_multimodal_npz,
     save_packed_multimodal_npz,
+    search_diamond_homology,
+    search_foldseek_structural_overlap,
+    verify_external_benchmark_decontamination,
 )
 from .evaluation import (
     evaluate_multimodal_megascale,
@@ -58,6 +66,9 @@ from .training import (
 )
 
 __all__ = [
+    "DEFAULT_EXTERNAL_IDENTITY_THRESHOLD",
+    "DEFAULT_EXTERNAL_MIN_ALIGN_LEN",
+    "EXTERNAL_DECONTAMINATION_POLICY",
     "GEOM_FEAT_DIM",
     "MULTIMODAL_ANALYSIS_SCHEMA",
     "MULTIMODAL_BUNDLE_SCHEMA",
@@ -88,6 +99,7 @@ __all__ = [
     "compute_multimodal_batch_loss",
     "compute_virtual_cb",
     "count_multimodal_parameters",
+    "decode_packed_aa_records",
     "discretize_local_3di_fallback",
     "encode_3di_sequence",
     "ensure_foldseek_binary",
@@ -97,8 +109,12 @@ __all__ = [
     "evaluate_sequence_to_structure_readout",
     "execute_multimodal_run",
     "extract_foldseek_3di_map",
+    "filter_external_benchmark_against_train",
     "is_multimodal_run_completed",
     "load_packed_multimodal_npz",
     "save_packed_multimodal_npz",
+    "search_diamond_homology",
+    "search_foldseek_structural_overlap",
     "summarize_multimodal_campaign",
+    "verify_external_benchmark_decontamination",
 ]

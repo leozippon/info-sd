@@ -417,6 +417,7 @@ def evaluate_multimodal_three_tier(
             n_draws=n_draws,
             eval_seed=eval_seed + 202,
             mask_rate=mask_rate,
+            eval_temperature_calibration=eval_temperature_calibration,
         )
         uf_shuf = evaluate_multimodal_split_native(
             model,
@@ -429,6 +430,7 @@ def evaluate_multimodal_three_tier(
             n_draws=n_draws,
             eval_seed=eval_seed + 202,
             mask_rate=mask_rate,
+            eval_temperature_calibration=eval_temperature_calibration,
         )
         h_true = float(splits_native["unseen_fold"]["bits_per_res"])
         h_abs = float(uf_absent["bits_per_res"])
@@ -444,6 +446,20 @@ def evaluate_multimodal_three_tier(
                 "B_ext_unseen_fold_total_bits": float((h_shuf - h_true) * n_res_uf),
             }
         )
+        tcal_true = splits_native["unseen_fold"].get("temperature_calibration")
+        tcal_abs = uf_absent.get("temperature_calibration")
+        tcal_shuf = uf_shuf.get("temperature_calibration")
+        if isinstance(tcal_true, Mapping):
+            h_true_cal = float(tcal_true["calibrated_bits_per_tok"])
+            b_ext_diag["H_unseen_fold_Z_true_cal"] = h_true_cal
+            if isinstance(tcal_abs, Mapping):
+                h_abs_cal = float(tcal_abs["calibrated_bits_per_tok"])
+                b_ext_diag["H_unseen_fold_Z_empty_cal"] = h_abs_cal
+                b_ext_diag["b_ext_vs_empty_cal_bits_per_res"] = float(h_abs_cal - h_true_cal)
+            if isinstance(tcal_shuf, Mapping):
+                h_shuf_cal = float(tcal_shuf["calibrated_bits_per_tok"])
+                b_ext_diag["H_unseen_fold_Z_shuffled_cal"] = h_shuf_cal
+                b_ext_diag["b_ext_vs_shuffled_cal_bits_per_res"] = float(h_shuf_cal - h_true_cal)
     elif mode == "joint_to_seq":
         # Measure both Z=empty (primary!) and Z=true (conditional upper diagnostic)
         uf_cond = evaluate_multimodal_split_native(
@@ -456,6 +472,7 @@ def evaluate_multimodal_three_tier(
             n_draws=n_draws,
             eval_seed=eval_seed + 202,
             mask_rate=mask_rate,
+            eval_temperature_calibration=eval_temperature_calibration,
         )
         h_empty = float(splits_native["unseen_fold"]["bits_per_res"])
         h_cond = float(uf_cond["bits_per_res"])
@@ -466,8 +483,17 @@ def evaluate_multimodal_three_tier(
                 "b_ext_conditional_gain_bits_per_res": float(h_empty - h_cond),
             }
         )
+        tcal_empty = splits_native["unseen_fold"].get("temperature_calibration")
+        tcal_cond = uf_cond.get("temperature_calibration")
+        if isinstance(tcal_empty, Mapping) and isinstance(tcal_cond, Mapping):
+            h_empty_cal = float(tcal_empty["calibrated_bits_per_tok"])
+            h_cond_cal = float(tcal_cond["calibrated_bits_per_tok"])
+            b_ext_diag["H_unseen_fold_Z_empty_cal"] = h_empty_cal
+            b_ext_diag["H_unseen_fold_Z_true_diagnostic_cal"] = h_cond_cal
+            b_ext_diag["b_ext_conditional_gain_cal_bits_per_res"] = float(h_empty_cal - h_cond_cal)
 
     return {
+        "benchmark_scope": "internal_foldseek_unseen_fold",
         "mode": mode,
         "objective": canon_obj,
         "paradigm_display": objective_display_name(canon_obj),
@@ -600,6 +626,25 @@ def evaluate_sequence_to_structure_readout(
     }
 
 
+def _external_benchmark_scope_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
+    decont = payload.get("decontamination")
+    if isinstance(decont, Mapping) and bool(decont.get("verified_zero_overlap", False)):
+        return {
+            "benchmark_scope": "external_downstream_filtered",
+            "decontamination": {
+                "policy": decont.get("policy"),
+                "verified_zero_overlap": True,
+                "n_pre_filter": decont.get("n_pre_filter"),
+                "n_post_filter": decont.get("n_post_filter"),
+                "n_excluded": decont.get("n_excluded"),
+            },
+        }
+    return {
+        "benchmark_scope": "external_downstream_legacy_unfiltered",
+        "decontamination": {"verified_zero_overlap": False},
+    }
+
+
 @torch.no_grad()
 def evaluate_multimodal_megascale(
     model: MultiTrackProteinTransformer,
@@ -612,6 +657,7 @@ def evaluate_multimodal_megascale(
 ) -> dict[str, Any]:
     """Evaluate MegaScale ddG: strictly Z = empty for pure_seq/joint_to_seq, and Z = Z_WT for struct_cond."""
     canon_obj = canonicalize_objective(objective)
+    scope_meta = _external_benchmark_scope_fields(megascale_payload)
     if mode != "struct_cond":
         res = evaluate_megascale_ddg(
             model,
@@ -621,6 +667,7 @@ def evaluate_multimodal_megascale(
             precision=precision,
         )
         res["eval_condition"] = "Z_empty"
+        res.update(scope_meta)
         return res
 
     # Structure-conditioned MegaScale scoring using attached WT 3Di + C_beta geometry
@@ -737,6 +784,7 @@ def evaluate_multimodal_megascale(
         for st, vals in sorted(primary_by_stratum.items())
     }
     return {
+        **scope_meta,
         "eval_condition": "Z_WT_conditioned",
         "n_domains_with_wt_structure": int(n_with_struct),
         "scoring_method": "exact_delta_logp" if canon_obj == "ar" else "masked_marginal",

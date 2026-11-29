@@ -125,11 +125,23 @@ class ObjectiveSupplyProfile:
         c_shared = self.c_inf_bpp * phi_gen
         return float(min(max(c_mem, c_shared), max(self.c_inf_bpp, self.c_max_post_cooldown_bpp)))
 
-    def invert_epoch_for_c_mem(self, target_c_bpp: float) -> float | None:
-        """Return smallest exposure ``E > 0`` where monotone ``c_mem(O, E) >= target_c_bpp``.
+    @property
+    def max_calibrated_epoch(self) -> float | None:
+        return float(self.exposure_epochs[-1]) if self.exposure_epochs else None
 
-        Returns ``None`` when ``target_c_bpp`` exceeds the objective's reachable asymptotic
-        memorization ceiling (meaning the model is capacity-bounded and never crosses ``target_c_bpp``).
+    @property
+    def max_calibrated_c_mem_bpp(self) -> float:
+        if self.c_mem_envelope_bpp:
+            return float(self.c_mem_envelope_bpp[-1])
+        return float(self.c_inf_bpp)
+
+    def invert_epoch_for_c_mem(self, target_c_bpp: float) -> float | None:
+        """Return smallest exposure ``E > 0`` on the calibrated curve where ``c_mem(O, E) >= target_c_bpp``.
+
+        Returns ``None`` either when ``target_c_bpp`` exceeds the asymptotic ceiling (truly
+        under-capacity) OR when ``target_c_bpp`` lies strictly between ``max_calibrated_c_mem_bpp``
+        and ``c_inf_bpp`` (asymptotically over-capacity, crossover beyond the finite Stage-1 grid).
+        Callers must compare ``target_c_bpp`` against ``c_inf_bpp`` to distinguish these two regimes.
         """
         target = float(target_c_bpp)
         if target <= 0.0:
@@ -469,19 +481,37 @@ def compute_safe_stopping_horizon(
     prof = supply_profiles[obj]
     k_net = max(0.0, float(k_useful_bits) - float(b_ext_bits))
     max_supply_bits = prof.c_inf_bpp * p
-    target_c_bpp = (float(safety_fraction) * k_net) / p
+    demand_threshold_bits = float(safety_fraction) * k_net
+    target_c_bpp = demand_threshold_bits / p
 
-    e_eq4 = prof.invert_epoch_for_c_mem(target_c_bpp) if k_net > 0.0 else prof.e_gen_epochs
+    e_eq4: float | None
+    e_max_safe: float | None
+    e_max_safe_lb: float | None = None
     if k_net <= 0.0:
         regime = "externally_satisfied"
-        e_max_safe: float | None = prof.e_gen_epochs
-    elif e_eq4 is None:
+        e_eq4 = prof.e_gen_epochs
+        e_max_safe = prof.e_gen_epochs
+        e_max_safe_lb = prof.e_gen_epochs
+    elif max_supply_bits <= min(k_net, demand_threshold_bits):
+        # True asymptotic under-capacity: eta <= 1.0 AND c_inf(O) * P <= safety_fraction * K_net
         regime = "under_capacity_safe"
+        e_eq4 = None
         e_max_safe = None
+        e_max_safe_lb = None
     else:
-        # In over-capacity regime, stop at or before Eq. (4) balance, floored at E_gen so physics converges
-        e_max_safe = max(prof.e_gen_epochs, float(e_eq4))
-        regime = "over_capacity_early_stop_required" if e_max_safe <= prof.e_mem_epochs * 2.0 else "window_buffered"
+        # Asymptotically over-capacity (eta > 1.0 or eta > safety_fraction): K_res crossover exists at some finite E
+        e_eq4 = prof.invert_epoch_for_c_mem(target_c_bpp)
+        if e_eq4 is None:
+            # Crossover lies beyond the finite calibrated Stage-1 empirical epoch grid (or safety_fraction > 1 with eta > 1).
+            # NEVER mislabel an asymptotically over-capacity configuration as "under_capacity_safe"!
+            regime = "over_capacity_crossover_beyond_calibrated_grid"
+            e_max_safe = None
+            e_max_safe_lb = prof.max_calibrated_epoch
+        else:
+            # In over-capacity regime, stop at or before Eq. (4) balance, floored at E_gen so physics converges
+            e_max_safe = max(prof.e_gen_epochs, float(e_eq4))
+            e_max_safe_lb = e_max_safe
+            regime = "over_capacity_early_stop_required" if e_max_safe <= prof.e_mem_epochs * 2.0 else "window_buffered"
 
     return {
         "objective": obj,
@@ -493,12 +523,70 @@ def compute_safe_stopping_horizon(
         "max_param_supply_bits": float(max_supply_bits),
         "supply_to_net_demand_ratio": float(max_supply_bits / k_net) if k_net > 0.0 else None,
         "target_c_mem_bpp": float(target_c_bpp),
+        "max_calibrated_c_mem_bpp": float(prof.max_calibrated_c_mem_bpp),
+        "max_calibrated_epoch": prof.max_calibrated_epoch,
         "E_gen_min_epochs": float(prof.e_gen_epochs),
         "E_mem_onset_epochs": float(prof.e_mem_epochs),
         "W_window": float(prof.w_window),
         "E_eq4_capacity_match_epochs": float(e_eq4) if e_eq4 is not None else None,
         "E_max_safe_epochs": float(e_max_safe) if e_max_safe is not None else None,
+        "E_max_safe_lower_bound_epochs": float(e_max_safe_lb) if e_max_safe_lb is not None else None,
         "stopping_regime": regime,
+    }
+
+
+def classify_empirical_run_stopping_regime(
+    epoch_done: float,
+    e_cross_observed: float | None,
+    n_params_non_emb: float,
+    k_useful_bits: float | None,
+    objective: str,
+    *,
+    supply_profiles: Mapping[str, ObjectiveSupplyProfile],
+    b_ext_bits: float = 0.0,
+    safety_fraction: float = 1.0,
+) -> dict[str, Any]:
+    """Classify an empirical training trajectory without mislabeling right-censored over-capacity runs.
+
+    Distinguishes:
+      - ``"externally_satisfied"``: ``K_net <= 0``;
+      - ``"crossover_observed"``: empirical crossover ``e_cross_observed`` occurred on ``[0, epoch_done]``;
+      - ``"under_capacity_safe"``: no crossover AND asymptotic ``c_inf(O) * P <= safety_fraction * K_net``;
+      - ``"right_censored_pre_crossover"``: no crossover by ``epoch_done`` YET ``eta > safety_fraction``
+        (asymptotically over-capacity, stopped before ``E_cross``);
+      - ``"unknown_demand"``: empirical ``K_useful`` unavailable.
+    """
+    obj = _canonical_objective(objective)
+    if obj not in supply_profiles:
+        raise KeyError(f"Objective {objective!r} (canonical {obj!r}) not in supply_profiles")
+    prof = supply_profiles[obj]
+    p = float(n_params_non_emb)
+    ep_done = float(epoch_done)
+    max_supply_bits = prof.c_inf_bpp * p if p > 0.0 else 0.0
+    if k_useful_bits is None or not math.isfinite(float(k_useful_bits)):
+        return {
+            "empirical_stopping_regime": "unknown_demand",
+            "epoch_done": ep_done,
+            "e_cross_observed": float(e_cross_observed) if e_cross_observed is not None else None,
+            "eta_asymptotic": None,
+        }
+    k_net = max(0.0, float(k_useful_bits) - float(b_ext_bits))
+    if k_net <= 0.0:
+        regime = "externally_satisfied"
+        eta = None
+    else:
+        eta = float(max_supply_bits / k_net)
+        if e_cross_observed is not None:
+            regime = "crossover_observed"
+        elif max_supply_bits <= min(k_net, float(safety_fraction) * k_net):
+            regime = "under_capacity_safe"
+        else:
+            regime = "right_censored_pre_crossover"
+    return {
+        "empirical_stopping_regime": regime,
+        "epoch_done": ep_done,
+        "e_cross_observed": float(e_cross_observed) if e_cross_observed is not None else None,
+        "eta_asymptotic": eta,
     }
 
 
@@ -855,6 +943,8 @@ def analyze_probing_erasure(probing_dir: Path | str) -> dict[str, Any]:
 def _extract_stage2_empirical_demand(
     stage2_summary_path: Path | str,
     bundle_manifest_path: Path | str | None = None,
+    *,
+    supply_profiles: Mapping[str, ObjectiveSupplyProfile] | None = None,
 ) -> dict[str, Any]:
     s2 = json.loads(Path(stage2_summary_path).read_text(encoding="utf-8"))
     arm_families: dict[str, int] = {}
@@ -871,22 +961,38 @@ def _extract_stage2_empirical_demand(
         if arm.startswith("T"):
             continue
         ds = r.get("demand_and_supply") or {}
+        obj_c = _canonical_objective(str(r.get("objective", "")))
+        p_ne = _safe_float(r.get("n_params_non_embedding"))
+        k_use = _safe_float(ds.get("k_useful_empirical_bits"))
+        e_crit = _safe_float(r.get("e_crit_res"))
+        ep_done = _safe_float(r.get("epoch_done"))
+        emp_regime: str | None = None
+        if supply_profiles is not None and obj_c in supply_profiles and p_ne is not None and ep_done is not None:
+            emp_regime = classify_empirical_run_stopping_regime(
+                ep_done,
+                e_crit,
+                p_ne,
+                k_use,
+                obj_c,
+                supply_profiles=supply_profiles,
+            )["empirical_stopping_regime"]
         natural_arms.append(
             {
                 "run_id": r.get("run_id"),
                 "arm_id": arm,
                 "n_families_M": arm_families.get(arm),
                 "scale_id": r.get("scale_id"),
-                "objective": _canonical_objective(str(r.get("objective", ""))),
+                "objective": obj_c,
                 "n_params_non_embedding": r.get("n_params_non_embedding"),
                 "n_train_unique_tokens": r.get("n_train_unique_tokens"),
                 "epoch_done": r.get("epoch_done"),
                 "K_univ_empirical_bits": _safe_float(ds.get("k_univ_empirical_bits")),
                 "K_spec_empirical_bits": _safe_float(ds.get("k_spec_pre_blowup_bits")),
-                "K_useful_empirical_bits": _safe_float(ds.get("k_useful_empirical_bits")),
+                "K_useful_empirical_bits": k_use,
                 "e_conv_univ": _safe_float(r.get("e_conv_univ")),
-                "e_crit_res": _safe_float(r.get("e_crit_res")),
+                "e_crit_res": e_crit,
                 "predicted_e_star": _safe_float(ds.get("predicted_e_star_from_stage1_supply")),
+                "empirical_stopping_regime": emp_regime,
             }
         )
 
@@ -898,16 +1004,44 @@ def _extract_stage2_empirical_demand(
     }
 
 
+_NON_RUN_METADATA_NAMES: frozenset[str] = frozenset(
+    {
+        "bundle_manifest.json",
+        "audit_summary.json",
+        "probe_summary.json",
+        "summary.json",
+        "manifest.json",
+        "index.json",
+    }
+)
+_NON_RUN_METADATA_SUFFIXES: tuple[str, ...] = (
+    ".sha256",
+    ".lease.json",
+    "_summary.json",
+    "_manifest.json",
+    "_index.json",
+)
+
+
+def _is_non_run_metadata_json(name: str) -> bool:
+    low = str(name).lower()
+    if low in _NON_RUN_METADATA_NAMES:
+        return True
+    if ".lease." in low:
+        return True
+    return any(low.endswith(suf) for suf in _NON_RUN_METADATA_SUFFIXES)
+
+
 def _collect_json_files(p: Path) -> list[Path]:
-    """Collect run/report JSON files from ``p`` (or ``p/runs`` when present), skipping manifests/sidecars."""
+    """Collect run/report JSON files from ``p`` (or ``p/runs`` when present), skipping summaries/manifests/leases."""
     if p.is_file():
-        return [p]
+        return [] if _is_non_run_metadata_json(p.name) else [p]
     candidates: list[Path] = []
     runs_sub = p / "runs"
     search_dirs = [runs_sub] if runs_sub.is_dir() else [p]
     for d in search_dirs:
         for f in sorted(d.glob("*.json")):
-            if f.name.endswith(".sha256") or f.name == "bundle_manifest.json":
+            if _is_non_run_metadata_json(f.name):
                 continue
             candidates.append(f)
     return candidates
@@ -960,8 +1094,12 @@ def _ingest_optional_directory(
             continue
         if not isinstance(doc, Mapping):
             continue
-        if kind == "open_model_audit" and doc.get("schema_version") == "open_model_audit_report_v1":
+        if kind == "open_model_audit":
+            if doc.get("schema_version") != "open_model_audit_report_v1":
+                continue
             mdl = doc.get("model") or {}
+            if not mdl.get("model_id"):
+                continue
             prim = str(mdl.get("primary_readout", ""))
             ht_all = (doc.get("horvitz_thompson_all_uniref50") or {}).get(prim) or {}
             panel = (doc.get("paired_3d_panel") or {}).get("overall") or {}
@@ -977,7 +1115,9 @@ def _ingest_optional_directory(
                     "b_ext_bits_per_res": _extract_b_ext_from_open_audit_panel(panel),
                 }
             )
-        elif kind == "multimodal_3d" and ("mode" in doc or doc.get("suite") == "multimodal_3d" or "run_id" in doc):
+        elif kind == "multimodal_3d":
+            if not ("mode" in doc or doc.get("suite") == "multimodal_3d" or "run_id" in doc):
+                continue
             ms = doc.get("milestones") or []
             last = ms[-1] if ms else {}
             tt_all = last.get("three_tier_bits") or {}
@@ -1218,7 +1358,9 @@ def synthesize_production_criteria(
         "production_scenarios": scenarios,
         "structural_parameter_equivalence_table": b_ext_equiv,
         "stage2_empirical_demand": (
-            _extract_stage2_empirical_demand(stage2_summary_path, stage2_bundle_manifest_path)
+            _extract_stage2_empirical_demand(
+                stage2_summary_path, stage2_bundle_manifest_path, supply_profiles=profiles
+            )
             if stage2_summary_path is not None and Path(stage2_summary_path).is_file()
             else {"status": "not_provided"}
         ),

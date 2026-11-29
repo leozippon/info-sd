@@ -268,6 +268,9 @@ def test_clipped_bits_sustained_takeoff_adiabatic_window_and_temperature_calibra
     ft = b_res["final_three_tier"]
     assert ft["positive_univ_bits"] == pytest.approx(0.0)
     assert ft["ood_miscalibration_excess"] == pytest.approx(24.0, abs=0.05)
+    # P0.2: missing Eq. (3b) temperature calibration MUST leave Delta_cal=None (never proxied by ood_excess!)
+    assert ft["Delta_cal"] is None
+    assert b_res["Delta_cal"] is None
     assert 0.0 <= ft["clipped_memorized_res_bits"] <= 4.33
 
     # 3. Scalar temperature calibration separates logit-norm blowup from representation error

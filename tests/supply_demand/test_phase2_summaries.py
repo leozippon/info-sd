@@ -72,38 +72,74 @@ def test_multimodal_summary_synthetic_b_ext_identity(tmp_path: Path) -> None:
         }
 
     (runs / "mm_pure_seq_ar_2m_e200.json").write_text(json.dumps(_mk_run("pure_seq", 4.10, 4.00, 0.10)))
-    (runs / "mm_struct_cond_ar_2m_e200.json").write_text(json.dumps(_mk_run("struct_cond", 3.20, 3.15, 0.22)))
-    (runs / "mm_joint_to_seq_ar_2m_e200.json").write_text(
-        json.dumps(
-            _mk_run(
-                "joint_to_seq",
-                3.95,
-                3.92,
-                0.15,
-                extra={
-                    "contacts": {"long_range_sep_ge_24": {"auroc": 0.62}},
-                    "seq_to_struct_readout": {
-                        "three_di_accuracy": 0.35,
-                        "contact_head_long_range_sep_ge_24": {"auroc": 0.69},
-                    },
-                },
-            )
-        )
+    sc_run = _mk_run("struct_cond", 3.20, 3.15, 0.22)
+    sc_run["milestones"][0]["three_tier_bits"]["b_ext_diagnostics"] = {
+        "eval_condition": "Z_true",
+        "B_ext_active_at_eval": True,
+        "H_unseen_fold_Z_true": 3.20,
+        "H_unseen_fold_Z_empty": 5.10,
+        "H_unseen_fold_Z_shuffled": 4.40,
+        "b_ext_vs_empty_bits_per_res": 1.90,
+        "b_ext_vs_shuffled_bits_per_res": 1.20,
+        "b_ext_vs_empty_cal_bits_per_res": 0.95,
+        "b_ext_vs_shuffled_cal_bits_per_res": 0.72,
+    }
+    (runs / "mm_struct_cond_ar_2m_e200.json").write_text(json.dumps(sc_run))
+    j2s_run = _mk_run(
+        "joint_to_seq",
+        3.95,
+        3.92,
+        0.15,
+        extra={
+            "contacts": {"long_range_sep_ge_24": {"auroc": 0.62}},
+            "seq_to_struct_readout": {
+                "three_di_accuracy": 0.35,
+                "contact_head_long_range_sep_ge_24": {"auroc": 0.69},
+            },
+        },
     )
+    j2s_run["milestones"][0]["three_tier_bits"]["b_ext_diagnostics"] = {
+        "eval_condition": "Z_empty",
+        "B_ext_active_at_eval": False,
+        "H_unseen_fold_Z_empty": 3.95,
+        "H_unseen_fold_Z_true_diagnostic": 3.10,
+        "b_ext_conditional_gain_bits_per_res": 0.85,
+    }
+    (runs / "mm_joint_to_seq_ar_2m_e200.json").write_text(json.dumps(j2s_run))
 
     rep = summarize_multimodal_suite(tmp_path)
     _assert_clean_rfc8259_and_size(rep)
     assert rep["counts"]["n_runs_total"] == 3
     assert len(rep["paired_struct_cond_vs_pure_seq"]) == 1
     p_sc = rep["paired_struct_cond_vs_pure_seq"][0]["at_matched_epoch"]
-    # Exact b_ext = H_uf(pure_seq) - H_uf(struct_cond)
+    # Exact b_ext = H_uf(pure_seq) - H_uf(struct_cond) AND within-model vs_empty / vs_shuffled
     assert p_sc["b_ext_raw_unseen_fold_bits_per_res"] == pytest.approx(4.10 - 3.20, abs=1e-5)
     assert p_sc["b_ext_cal_unseen_fold_bits_per_res"] == pytest.approx(4.00 - 3.15, abs=1e-5)
+    assert p_sc["b_ext_vs_empty_within_model_raw"] == pytest.approx(1.90, abs=1e-5)
+    assert p_sc["b_ext_vs_empty_within_model_cal"] == pytest.approx(0.95, abs=1e-5)
+    assert p_sc["b_ext_vs_shuffled_within_model_raw"] == pytest.approx(1.20, abs=1e-5)
+    assert p_sc["b_ext_vs_shuffled_within_model_cal"] == pytest.approx(0.72, abs=1e-5)
     assert p_sc["delta_megascale_unseen_fold"] == pytest.approx(0.12, abs=1e-5)
     assert len(rep["paired_joint_to_seq_vs_pure_seq"]) == 1
+    assert rep["paired_joint_to_seq_vs_pure_seq"][0]["at_matched_epoch"]["b_ext_vs_empty_within_model_raw"] == pytest.approx(
+        0.85, abs=1e-5
+    )
     assert rep["paired_joint_to_seq_vs_pure_seq"][0]["at_peak_epoch"]["other_peak_seq2struct_3di_acc"] == pytest.approx(
         0.35, abs=1e-5
     )
+
+    # P0.2: Missing Delta_cal in multimodal runs MUST remain None (never proxied by max(0, H_uf - LOG2_20))
+    no_cal_run = _mk_run("pure_seq", 12.50, 4.10, 0.05)
+    no_cal_run["run_id"] = "mm_pure_seq_ar_8m_e200"
+    no_cal_run["scale_id"] = "8m"
+    no_cal_run["milestones"][0]["three_tier_bits"]["native"].pop("Delta_cal")
+    no_cal_run["milestones"][0]["three_tier_bits"]["native"].pop("H_unseen_fold_cal")
+    no_cal_run["milestones"][0]["three_tier_bits"].pop("temperature_calibration")
+    (runs / "mm_pure_seq_ar_8m_e200.json").write_text(json.dumps(no_cal_run))
+    rep2 = summarize_multimodal_suite(tmp_path)
+    r8 = [r for r in rep2["runs"] if r["scale_id"] == "8m"][0]
+    assert r8["final"]["H_unseen_fold"] == pytest.approx(12.50)
+    assert r8["final"]["Delta_cal"] is None
 
 
 def test_supply_ablations_synthetic_vocab_and_muon_identities(tmp_path: Path) -> None:
@@ -218,10 +254,19 @@ def test_real_synced_phase2_suites_if_present() -> None:
         pytest.skip("Local Stage-1/Phase-2 outputs not staged")
 
     if (REPO_ROOT / "output/multimodal_3d/runs").is_dir():
-        mm = summarize_multimodal_suite(REPO_ROOT / "output/multimodal_3d")
+        mm = summarize_multimodal_suite(
+            REPO_ROOT / "output/multimodal_3d",
+            bundle_manifest_path=REPO_ROOT / "output/multimodal_3d_bundle/bundle_manifest.json",
+        )
         _assert_clean_rfc8259_and_size(mm)
         assert mm["counts"]["n_runs_total"] >= 30
         assert len(mm["paired_struct_cond_vs_pure_seq"]) >= 10
+        cov = mm["b_ext_extraction_coverage"]
+        assert cov["struct_cond_b_ext_vs_empty_raw_non_null"] == cov["struct_cond_milestones"]
+        assert cov["struct_cond_b_ext_vs_shuffled_raw_non_null"] == cov["struct_cond_milestones"]
+        assert cov["joint_to_seq_b_ext_vs_empty_raw_non_null"] == cov["joint_to_seq_milestones"]
+        assert mm["internal_foldseek_unseen_fold"]["n_sequences"] == 2570
+        assert mm["external_downstream_filtered"]["verified_zero_overlap"] is True
 
     if (REPO_ROOT / "output/supply_stage1/runs").is_dir():
         sa = summarize_supply_ablations(
@@ -277,3 +322,6 @@ def test_real_synced_phase2_suites_if_present() -> None:
     assert all(r["final_H_unseen_fold"] is not None for r in pc["optional_suites"]["stage2_large_25m"]["records"])
     assert all(r["final_Delta_cal"] is not None for r in pc["optional_suites"]["supply_ablations"]["records"])
     assert all(r["c_non_emb_bpp"] is not None for r in pc["optional_suites"]["supply_stage1"]["records"])
+    # P0.3: open_model_audit must exclude audit_summary.json and only count genuine open_model_audit_report_v1 models
+    assert all(r.get("model_id") is not None for r in pc["optional_suites"]["open_model_audit"]["records"])
+    assert pc["optional_suites"]["open_model_audit"]["n_files"] == 32

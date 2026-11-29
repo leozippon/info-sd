@@ -6,6 +6,7 @@ import json
 import math
 import signal
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -548,7 +549,7 @@ def execute_multimodal_run(
                     )
                 if include_downstream and proteingym_data is not None and run_spec.mode != "struct_cond":
                     _touch_lease()
-                    rec["proteingym_milestone"] = evaluate_proteingym_substitutions(
+                    pg_res = evaluate_proteingym_substitutions(
                         raw_model,
                         proteingym_data,
                         objective=run_spec.objective,
@@ -556,6 +557,20 @@ def execute_multimodal_run(
                         batch_size=eff_eval_bs,
                         precision=run_spec.precision,
                     )
+                    pg_decont = proteingym_data.get("decontamination") if isinstance(proteingym_data, Mapping) else None
+                    if isinstance(pg_decont, Mapping) and bool(pg_decont.get("verified_zero_overlap", False)):
+                        pg_res["benchmark_scope"] = "external_downstream_filtered"
+                        pg_res["decontamination"] = {
+                            "policy": pg_decont.get("policy"),
+                            "verified_zero_overlap": True,
+                            "n_pre_filter": pg_decont.get("n_pre_filter"),
+                            "n_post_filter": pg_decont.get("n_post_filter"),
+                            "n_excluded": pg_decont.get("n_excluded"),
+                        }
+                    else:
+                        pg_res["benchmark_scope"] = "external_downstream_legacy_unfiltered"
+                        pg_res["decontamination"] = {"verified_zero_overlap": False}
+                    rec["proteingym_milestone"] = pg_res
                 if include_contacts and contact_domains and run_spec.mode != "struct_cond":
                     _touch_lease()
                     rec["contacts"] = evaluate_unseen_fold_contacts(

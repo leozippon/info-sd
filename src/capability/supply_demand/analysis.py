@@ -268,13 +268,31 @@ def _extract_milestone_point(m: Mapping[str, Any]) -> dict[str, Any]:
     )
     ood_excess = max(0.0, h_uf - h0) if h_uf is not None else None
     tcal = tt_all.get("temperature_calibration") if isinstance(tt_all.get("temperature_calibration"), Mapping) else {}
-    h_uf_cal = _safe_float(tt.get("H_unseen_fold_cal") or tcal.get("calibrated_bits_per_tok"))
-    exact_delta_cal = _safe_float(
+    h_uf_cal_raw = (
+        tt.get("H_unseen_fold_cal")
+        if tt.get("H_unseen_fold_cal") is not None
+        else (
+            tcal.get("calibrated_bits_per_tok")
+            if tcal.get("calibrated_bits_per_tok") is not None
+            else tcal.get("H_unseen_fold_calibrated")
+        )
+    )
+    h_uf_cal = _safe_float(h_uf_cal_raw)
+    exact_delta_cal_raw = (
         tt.get("Delta_cal")
         if tt.get("Delta_cal") is not None
-        else (tcal.get("Delta_cal") if tcal.get("Delta_cal") is not None else tcal.get("calibration_excess_bits"))
+        else (
+            tcal.get("Delta_cal")
+            if tcal.get("Delta_cal") is not None
+            else (
+                tcal.get("calibration_excess_bits")
+                if tcal.get("calibration_excess_bits") is not None
+                else tcal.get("Delta_cal_bits")
+            )
+        )
     )
-    delta_cal = exact_delta_cal if exact_delta_cal is not None else ood_excess
+    # Strictly NEVER proxy missing Eq. (3b) Delta_cal with ood_miscalibration_excess.
+    delta_cal = _safe_float(exact_delta_cal_raw)
 
     return {
         "epoch": int(m.get("epoch", 0)),
