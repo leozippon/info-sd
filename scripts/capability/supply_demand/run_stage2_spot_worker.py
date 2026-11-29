@@ -74,7 +74,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-downstream-milestones", action="store_true")
     p.add_argument("--no-contacts-milestones", action="store_true")
     p.add_argument("--no-temp-calibration", action="store_true")
+    p.add_argument(
+        "--save-milestone-epochs",
+        type=str,
+        default="",
+        help="Optional comma-separated milestone epochs to snapshot as <run_id>_eXXXX.pt (e.g. '1,5,10,20').",
+    )
     return p.parse_args()
+
+
+def _parse_milestone_epochs(raw: str) -> tuple[int, ...]:
+    if not raw or not raw.strip():
+        return ()
+    return tuple(sorted({int(tok.strip()) for tok in raw.split(",") if tok.strip()}))
 
 
 def _build_run_queue(args: argparse.Namespace, bundle: Stage2Bundle) -> list[Stage2RunSpec]:
@@ -99,6 +111,7 @@ def _build_run_queue(args: argparse.Namespace, bundle: Stage2Bundle) -> list[Sta
             raise ValueError(f"Unknown scale {sc!r}")
 
     eval_epochs = choose_milestone_epochs(int(args.max_epochs))
+    cli_milestone_ckpts = _parse_milestone_epochs(args.save_milestone_epochs)
     queue: list[Stage2RunSpec] = []
     for scale_id in scales:
         for obj in objectives:
@@ -123,6 +136,7 @@ def _build_run_queue(args: argparse.Namespace, bundle: Stage2Bundle) -> list[Sta
                         grad_accum_steps=int(args.grad_accum_steps),
                         seed=int(args.seed),
                         checkpoint_interval_sec=float(args.checkpoint_interval_sec),
+                        save_milestone_epochs=cli_milestone_ckpts,
                         eval_downstream_at_milestones=not args.no_downstream_milestones,
                         eval_contacts_at_milestones=not args.no_contacts_milestones,
                         eval_temperature_calibration=not args.no_temp_calibration,
@@ -151,6 +165,7 @@ def main() -> None:
     lease_mgr = SharedLeaseManager(leases_dir, stale_after_sec=float(args.stale_lease_sec)) if ctx.rank == 0 else None
     queue = _build_run_queue(args, bundle)
 
+    cli_milestone_ckpts = _parse_milestone_epochs(args.save_milestone_epochs)
     completed_by_me = 0
     try:
         for spec in queue:
@@ -189,6 +204,7 @@ def main() -> None:
                     lease_manager=lease_mgr,
                     active_lease=lease,
                     install_signal_handlers=True,
+                    save_milestone_epochs=cli_milestone_ckpts,
                 )
             finally:
                 if ctx.rank == 0 and lease_mgr is not None and lease is not None:

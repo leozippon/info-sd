@@ -39,6 +39,7 @@ from src.capability.memory_capacity.training import (  # noqa: E402
     DEFAULT_CHECKPOINT_INTERVAL_SEC,
     PREEMPTION_EXIT_CODE,
     execute_run,
+    setup_distributed,
 )
 from src.capability.unified.master_summary import FORBIDDEN_INFRA_RE  # noqa: E402
 
@@ -524,12 +525,120 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_torchrun_ddp_pool(args: argparse.Namespace) -> int:
+    """Drain manifest queue directly under an active torchrun DDP job (WORLD_SIZE > 1)."""
+    ctx = setup_distributed(device=None)
+    specs = load_run_manifest(args.manifest)
+    by_id = {s.run_id: s for s in specs}
+    out_dir = Path(args.out_dir)
+    data_cache_dir = (
+        Path(args.data_cache_dir) if args.data_cache_dir is not None else out_dir / "data_cache"
+    )
+    if ctx.rank == 0:
+        (out_dir / "runs").mkdir(parents=True, exist_ok=True)
+        (out_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
+    torch.distributed.barrier()
+
+    manager = (
+        SharedFSLeaseManager(out_dir, lease_ttl_sec=args.lease_ttl_sec)
+        if ctx.rank == 0
+        else None
+    )
+    ddp_predicate = (
+        (lambda s: True)
+        if args.mode == "ddp"
+        else (lambda s: s.ddp_preferred or args.allow_ddp_on_single_gpu)
+    )
+
+    try:
+        while True:
+            claimed_id: str | None = None
+            lease: LeaseRecord | None = None
+            hb: LeaseHeartbeat | None = None
+            if ctx.rank == 0:
+                assert manager is not None
+                ddp_token = generate_worker_token("ddp_direct")
+                claimed = manager.claim_next(
+                    specs,
+                    worker_id=ddp_token,
+                    mode="ddp",
+                    predicate=ddp_predicate,
+                )
+                if claimed is not None:
+                    spec, lease = claimed
+                    claimed_id = spec.run_id
+                    hb = LeaseHeartbeat(
+                        manager, lease, interval_sec=args.heartbeat_interval_sec
+                    )
+                    hb.start()
+                    print(
+                        f"{_utc_now()} [CLAIM torchrun-ddp] world_size={ctx.world_size} run={claimed_id}",
+                        flush=True,
+                    )
+
+            sync_id: list[str | None] = [claimed_id]
+            torch.distributed.broadcast_object_list(sync_id, src=0)
+            target_id = sync_id[0]
+            if target_id is None:
+                break
+
+            spec = by_id[target_id]
+            t0 = time.monotonic()
+            preempted = False
+            try:
+                execute_run(
+                    spec,
+                    out_dir=out_dir,
+                    checkpoint_dir=out_dir / "checkpoints",
+                    data_cache_dir=data_cache_dir,
+                    device=ctx.device,
+                    use_compile=not args.no_compile,
+                    resume=not args.force,
+                    skip_completed=not args.force,
+                    eval_max_sequences_mlm=args.eval_max_mlm,
+                    checkpoint_interval_sec=args.checkpoint_interval_sec,
+                    cross_eval_epochs=args.cross_eval_epochs,
+                )
+            except SystemExit as exc:
+                if exc.code == PREEMPTION_EXIT_CODE:
+                    preempted = True
+                else:
+                    raise
+            finally:
+                if ctx.rank == 0:
+                    if hb is not None:
+                        hb.stop()
+                    if manager is not None and lease is not None:
+                        manager.release(lease)
+                torch.distributed.barrier()
+
+            elapsed = time.monotonic() - t0
+            if preempted:
+                if ctx.rank == 0:
+                    print(
+                        f"{_utc_now()} [PREEMPTED torchrun-ddp] run={spec.run_id} elapsed={elapsed:.1f}s",
+                        flush=True,
+                    )
+                return PREEMPTION_EXIT_CODE
+            if ctx.rank == 0:
+                print(
+                    f"{_utc_now()} [COMPLETE torchrun-ddp] run={spec.run_id} elapsed={elapsed:.1f}s",
+                    flush=True,
+                )
+    finally:
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     args.cross_eval_epochs = _parse_int_csv(args.cross_eval_epochs)
     if args.single_run_id is not None:
         return _run_manifest_single(args)
+    if int(os.environ.get("WORLD_SIZE", "1")) > 1:
+        return _run_torchrun_ddp_pool(args)
     return _run_spot_pool(args)
 
 

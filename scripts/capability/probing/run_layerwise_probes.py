@@ -330,6 +330,9 @@ def main(argv: list[str] | None = None) -> int:
             f"vs ZS={ms_unf.get('zeroshot_score')} ({doc['total_wall_sec']:.2f}s)",
             flush=True,
         )
+        del loaded
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     if not args.skip_aggregate:
         summary = _aggregate_directory(per_ckpt_dir, summary_path)

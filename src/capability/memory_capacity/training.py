@@ -378,15 +378,23 @@ def setup_distributed(device: torch.device | str | None = None) -> DistributedCo
     if env_world > 1:
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
         rank = int(os.environ.get("RANK", "0"))
-        if not torch.cuda.is_available():
-            raise RuntimeError("Distributed training with WORLD_SIZE > 1 requires CUDA")
-        torch.cuda.set_device(local_rank)
-        dev = torch.device("cuda", local_rank)
-        dist.init_process_group(
-            backend="nccl",
-            device_id=dev,
-            timeout=datetime.timedelta(minutes=60),
+        use_cuda = torch.cuda.is_available() and (
+            device is None or torch.device(device).type == "cuda"
         )
+        if use_cuda:
+            torch.cuda.set_device(local_rank)
+            dev = torch.device("cuda", local_rank)
+            dist.init_process_group(
+                backend="nccl",
+                device_id=dev,
+                timeout=datetime.timedelta(minutes=60),
+            )
+        else:
+            dev = torch.device("cpu")
+            dist.init_process_group(
+                backend="gloo",
+                timeout=datetime.timedelta(minutes=60),
+            )
         return DistributedContext(
             rank=rank,
             local_rank=local_rank,
@@ -1027,8 +1035,8 @@ def execute_run(
             signals_installed = False
 
     try:
-        # Stage deterministic dataset onto GPU memory with zero CPU-GPU DataLoader overhead
-        if ctx.is_distributed and ctx.device.type == "cuda":
+        # Stage deterministic dataset onto device memory with zero CPU-GPU DataLoader overhead
+        if ctx.is_distributed:
             if ctx.rank == 0:
                 data_np = generate_vocab_mode_dataset(
                     run_spec.n_sequences,
@@ -1146,12 +1154,13 @@ def execute_run(
 
         eval_model: nn.Module = torch.compile(raw_model) if use_compile else raw_model
         if ctx.is_distributed:
-            train_model: nn.Module = DDP(
-                eval_model,
-                device_ids=[ctx.local_rank],
-                broadcast_buffers=False,
-                gradient_as_bucket_view=True,
-            )
+            ddp_kwargs: dict[str, Any] = {
+                "broadcast_buffers": False,
+                "gradient_as_bucket_view": True,
+            }
+            if ctx.device.type == "cuda":
+                ddp_kwargs["device_ids"] = [ctx.local_rank]
+            train_model: nn.Module = DDP(eval_model, **ddp_kwargs)
         else:
             train_model = eval_model
 
@@ -1267,8 +1276,8 @@ def execute_run(
             loss_for_ckpt = float(epoch_loss_sum_tensor.item())
             if ctx.is_distributed:
                 avg_loss_t = epoch_loss_sum_tensor.detach().clone()
-                dist.all_reduce(avg_loss_t, op=dist.ReduceOp.AVG)
-                loss_for_ckpt = float(avg_loss_t.item())
+                dist.all_reduce(avg_loss_t, op=dist.ReduceOp.SUM)
+                loss_for_ckpt = float(avg_loss_t.item()) / float(ctx.world_size)
 
                 local_m = (
                     mask_gen_obj.get_state().detach().to(device="cpu", dtype=torch.uint8)
@@ -1520,7 +1529,8 @@ def execute_run(
 
             if is_eval_epoch:
                 if ctx.is_distributed:
-                    dist.all_reduce(epoch_loss_sum, op=dist.ReduceOp.AVG)
+                    dist.all_reduce(epoch_loss_sum, op=dist.ReduceOp.SUM)
+                    epoch_loss_sum.div_(float(ctx.world_size))
                 mean_train_loss_nats = float(epoch_loss_sum.item()) / float(steps_per_epoch)
                 mean_train_loss_bits = mean_train_loss_nats / LN2
 

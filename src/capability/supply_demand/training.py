@@ -8,6 +8,7 @@ import math
 import os
 import signal
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -87,15 +88,23 @@ def setup_distributed(device: torch.device | str | None = None) -> DistributedCo
     if env_world > 1:
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
         rank = int(os.environ.get("RANK", "0"))
-        if not torch.cuda.is_available():
-            raise RuntimeError("Distributed Stage-2 training with WORLD_SIZE > 1 requires CUDA")
-        torch.cuda.set_device(local_rank)
-        dev = torch.device("cuda", local_rank)
-        dist.init_process_group(
-            backend="nccl",
-            device_id=dev,
-            timeout=datetime.timedelta(minutes=60),
+        use_cuda = torch.cuda.is_available() and (
+            device is None or torch.device(device).type == "cuda"
         )
+        if use_cuda:
+            torch.cuda.set_device(local_rank)
+            dev = torch.device("cuda", local_rank)
+            dist.init_process_group(
+                backend="nccl",
+                device_id=dev,
+                timeout=datetime.timedelta(minutes=60),
+            )
+        else:
+            dev = torch.device("cpu")
+            dist.init_process_group(
+                backend="gloo",
+                timeout=datetime.timedelta(minutes=60),
+            )
         return DistributedContext(
             rank=rank,
             local_rank=local_rank,
@@ -429,6 +438,7 @@ def execute_stage2_run(
     active_lease: ActiveLease | None = None,
     install_signal_handlers: bool = True,
     gradient_checkpointing: bool | None = None,
+    save_milestone_epochs: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     """Execute one Stage-2 controlled sampling run with Spot-safe step-level checkpoint/resume and optional torchrun DDP."""
     ctx = setup_distributed(device=device)
@@ -600,12 +610,13 @@ def execute_stage2_run(
 
         compiled_model: nn.Module = torch.compile(raw_model) if use_compile else raw_model
         if ctx.is_distributed:
-            train_model: nn.Module = DDP(
-                compiled_model,
-                device_ids=[ctx.local_rank],
-                broadcast_buffers=False,
-                gradient_as_bucket_view=True,
-            )
+            ddp_kwargs: dict[str, Any] = {
+                "broadcast_buffers": False,
+                "gradient_as_bucket_view": True,
+            }
+            if dev.type == "cuda":
+                ddp_kwargs["device_ids"] = [ctx.local_rank]
+            train_model: nn.Module = DDP(compiled_model, **ddp_kwargs)
             eval_model: nn.Module = compiled_model
         else:
             train_model = compiled_model
@@ -787,6 +798,14 @@ def execute_stage2_run(
             )
 
         eval_epoch_set = set(run_spec.eval_epochs)
+        milestone_ckpt_set = {
+            int(e)
+            for e in (
+                tuple(run_spec.save_milestone_epochs)
+                + tuple(int(x) for x in (save_milestone_epochs or ()))
+            )
+            if 1 <= int(e) <= int(run_spec.max_epochs)
+        }
         last_lr = (
             compute_lr(
                 global_step,
@@ -952,7 +971,8 @@ def execute_stage2_run(
 
             # End of epoch: run milestone evaluation if scheduled
             is_final = epoch == run_spec.max_epochs
-            if epoch in eval_epoch_set or is_final:
+            did_eval = epoch in eval_epoch_set or is_final
+            if did_eval:
                 mean_ep_loss = epoch_loss_sum / float(max(1, epoch_loss_steps))
                 m_rec = _run_milestone_eval(
                     epoch_num=epoch,
@@ -971,6 +991,17 @@ def execute_stage2_run(
                     )
                     atomic_write_json_with_sha256(run_json_path, payload)
 
+            # Persist immutable milestone snapshot (<run_id>_eXXXX.pt) on rank 0 without deleting on advance
+            if epoch in milestone_ckpt_set:
+                milestone_ckpt_path = ckpt_dir / f"{run_spec.run_id}_e{epoch:04d}.pt"
+                _save_checkpoint(
+                    milestone_ckpt_path,
+                    epoch_num=epoch,
+                    step_in_ep=steps_per_epoch,
+                    eval_done=did_eval,
+                )
+
+            if did_eval:
                 if is_final:
                     if run_spec.save_final_checkpoint:
                         _save_checkpoint(
