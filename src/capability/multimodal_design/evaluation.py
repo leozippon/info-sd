@@ -1796,7 +1796,11 @@ def evaluate_layerwise_ridge_probes(
 
     if eval_suite is not None and hasattr(eval_suite, "run_layerwise_probes"):
         n_use_s = min(int(max_probe_seqs), split.n_sequences)
-        idx_s = np.arange(n_use_s, dtype=np.int64)
+        idx_s = (
+            np.linspace(0, split.n_sequences - 1, n_use_s, dtype=np.int64)
+            if split.n_sequences > n_use_s
+            else np.arange(n_use_s, dtype=np.int64)
+        )
         per_layer_batches: list[list[np.ndarray]] = []
         for s_i in range(0, n_use_s, max(1, int(batch_size))):
             b_idx = idx_s[s_i : s_i + int(batch_size)]
@@ -1813,7 +1817,15 @@ def evaluate_layerwise_ridge_probes(
             for l_i, h_t in enumerate(hs):
                 per_layer_batches[l_i].append(h_t[:, : int(split.aa_tokens.shape[1])].float().cpu().numpy())
         hs_4d = np.stack([np.concatenate(chunks, axis=0) for chunks in per_layer_batches], axis=0)
-        res_suite = eval_suite.run_layerwise_probes(hs_4d, split="unseen_family")
+        try:
+            res_suite = eval_suite.run_layerwise_probes(
+                hs_4d,
+                split="unseen_family",
+                max_sequences=int(split.n_sequences),
+                sequence_indices=idx_s,
+            )
+        except TypeError:
+            res_suite = eval_suite.run_layerwise_probes(hs_4d, split="unseen_family")
         if isinstance(res_suite, Mapping):
             return {"applicable": True, **dict(res_suite)}
         if isinstance(res_suite, Sequence) and len(res_suite) > 0:

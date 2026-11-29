@@ -332,3 +332,51 @@ def test_non20_vocab_arms_lease_heartbeat_and_suite_probes(tmp_path: Path) -> No
         if probes:
             assert rv["final_eval"]["layerwise_probes"]["applicable"] is True
             assert rv["final_eval"]["layerwise_probes"]["best_hop3_acc"] == pytest.approx(0.40)
+
+
+def test_real_synthetic_pool_probe_alignment_subsampled() -> None:
+    """Verify 128-seq subsampled probes on 2048-seq synthetic_gt_100m align 1-to-1 (oracle burial R^2 > 0.99)."""
+    from src.capability.multimodal_design.evaluation import (
+        _slice_view_to_split,
+        evaluate_layerwise_ridge_probes,
+    )
+    from src.capability.synthetic_pool import SyntheticEvalSuite, SyntheticPoolStore
+
+    pool_dir = Path("/Data/lzp/plm-capability-boundaries/output/canonical/s1_0_frozen_pools/synthetic_gt_100m")
+    if not (pool_dir / "manifest.json").exists():
+        pytest.skip("Frozen synthetic_gt_100m pool not present locally")
+
+    dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    store = SyntheticPoolStore(pool_dir)
+    suite = SyntheticEvalSuite(pool_dir)
+    unf_split = _slice_view_to_split(store.get_holdout("unseen_family", max_sequences=2048, tracks=("s",)))
+    assert unf_split.n_sequences == 2048
+
+    # Oracle hidden extractor encoding exact true burial at the exact strided indices!
+    idx_128 = np.linspace(0, 2047, 128, dtype=np.int64)
+    true_burial_128 = suite.get_probe_targets(
+        "unseen_family", max_sequences=2048, sequence_indices=idx_128
+    )["burial"]
+    cursor = {"i": 0}
+
+    def _oracle_hs(inp: torch.Tensor, _val: torch.Tensor) -> list[torch.Tensor]:
+        b = int(inp.shape[0])
+        L = int(inp.shape[1])
+        sl = true_burial_128[cursor["i"] : cursor["i"] + b]
+        cursor["i"] += b
+        h = np.zeros((b, L, 8), dtype=np.float32)
+        h[:, :256, 0] = sl * 10.0
+        t = torch.from_numpy(h).to(inp.device)
+        return [t]
+
+    res_mm = evaluate_layerwise_ridge_probes(
+        _oracle_hs,
+        unf_split,
+        objective="oa_uniform",
+        eval_suite=suite,
+        max_probe_seqs=128,
+        batch_size=32,
+        device=dev,
+    )
+    assert res_mm["applicable"] is True
+    assert res_mm["best_burial_r2"] > 0.99, f"Misaligned probe indices! Got R^2={res_mm['best_burial_r2']}"

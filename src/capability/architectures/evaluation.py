@@ -1317,8 +1317,13 @@ def evaluate_synthetic_layerwise_probes(
 
     uf_seqs = pool_slice.unseen_family_sequences
     n_uf = min(len(uf_seqs), int(max_probe_seqs))
-    sub_seqs = uf_seqs[:n_uf]
-    sub_fids = pool_slice.unseen_family_ids[:n_uf]
+    idx_uf = (
+        np.linspace(0, len(uf_seqs) - 1, n_uf, dtype=np.int64)
+        if len(uf_seqs) > n_uf
+        else np.arange(n_uf, dtype=np.int64)
+    )
+    sub_seqs = uf_seqs[idx_uf]
+    sub_fids = pool_slice.unseen_family_ids[idx_uf]
     seq_len = int(sub_seqs.shape[1])
 
     layer_names, hidden_by_seq = extract_architecture_layer_taps(
@@ -1351,10 +1356,19 @@ def evaluate_synthetic_layerwise_probes(
                 [np.stack([hidden_by_seq[i][tap] for i in range(n_uf)], axis=0) for tap in range(n_taps)],
                 axis=0,
             )  # (n_layers, N_eval, L, d_model)
-            suite_metrics = pool_slice.eval_suite.run_layerwise_probes(
-                stacked_4d,
-                split="unseen_family",
-            )
+            try:
+                suite_metrics = pool_slice.eval_suite.run_layerwise_probes(
+                    stacked_4d,
+                    split="unseen_family",
+                    max_sequences=int(len(uf_seqs)),
+                    sequence_indices=idx_uf,
+                )
+            except TypeError:
+                suite_metrics = pool_slice.eval_suite.run_layerwise_probes(
+                    stacked_4d,
+                    split="unseen_family",
+                    max_sequences=int(n_uf),
+                )
             results["official_suite_probes"] = suite_metrics
             if isinstance(suite_metrics, Mapping):
                 mh_suite: dict[str, Any] = {}
@@ -1371,6 +1385,23 @@ def evaluate_synthetic_layerwise_probes(
                     suite_metrics["long_range_contact_auroc"], Sequence
                 ):
                     c_vals = [float(v) for v in suite_metrics["long_range_contact_auroc"]]
+                    results["long_range_contacts"] = {
+                        "auroc_by_layer": c_vals,
+                        **_erasure_summary(c_vals),
+                    }
+            elif isinstance(suite_metrics, Sequence) and len(suite_metrics) > 0 and isinstance(suite_metrics[0], Mapping):
+                mh_list: dict[str, Any] = {}
+                for h_key, s_key in (("1_hop", "hop1_acc"), ("2_hop", "hop2_acc"), ("3_hop", "hop3_acc")):
+                    if s_key in suite_metrics[0]:
+                        vals = [float(row[s_key]) for row in suite_metrics]
+                        mh_list[h_key] = {"accuracy_by_layer": vals, **_erasure_summary(vals)}
+                if mh_list:
+                    results["multihop"] = mh_list
+                if "burial_r2" in suite_metrics[0]:
+                    b_vals = [float(row["burial_r2"]) for row in suite_metrics]
+                    results["burial"] = {"r2_by_layer": b_vals, **_erasure_summary(b_vals)}
+                if "long_range_contact_auroc" in suite_metrics[0]:
+                    c_vals = [float(row["long_range_contact_auroc"]) for row in suite_metrics]
                     results["long_range_contacts"] = {
                         "auroc_by_layer": c_vals,
                         **_erasure_summary(c_vals),

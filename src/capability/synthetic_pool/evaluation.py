@@ -573,6 +573,7 @@ class SyntheticEvalSuite:
         *,
         M_families: int = M_SEEN_FAMILIES,
         max_sequences: int | None = N_HOLDOUT_EVAL,
+        sequence_indices: np.ndarray | None = None,
     ) -> dict[str, np.ndarray]:
         """Return aligned ``burial``, ``contact_probe_pairs``, and ``multihop`` labels for ``split``."""
         canon = HOLDOUT_SPLIT_ALIASES.get(split.strip().lower(), split.strip().lower())
@@ -604,6 +605,14 @@ class SyntheticEvalSuite:
             mh_pos = mh_pos[stride_idx]
             h1, h2, h3 = h1[stride_idx], h2[stride_idx], h3[stride_idx]
 
+        if sequence_indices is not None:
+            sel = np.asarray(sequence_indices, dtype=np.int64)
+            fids = fids[sel]
+            burial = burial[sel]
+            pairs = pairs[sel]
+            mh_pos = mh_pos[sel]
+            h1, h2, h3 = h1[sel], h2[sel], h3[sel]
+
         return {
             "family_ids": fids,
             "burial": burial,
@@ -628,6 +637,7 @@ class SyntheticEvalSuite:
         split: str = "unseen_family",
         M_families: int = M_SEEN_FAMILIES,
         max_sequences: int | None = N_HOLDOUT_EVAL,
+        sequence_indices: np.ndarray | None = None,
         l2_reg: float = 25.0,
     ) -> list[dict[str, float]]:
         """Fit fold-disjoint closed-form ridge probes per layer on ``[n_layers, N, L, d]`` (or ``[N, L, d]``).
@@ -647,7 +657,13 @@ class SyntheticEvalSuite:
         if h_np.ndim != 4:
             raise ValueError(f"Expected hidden_states of shape [L_layers, N, 256, d], got {h_np.shape}")
 
-        targets = self.get_probe_targets(split, M_families=M_families, max_sequences=max_sequences)
+        eff_max = int(h_np.shape[1]) if (sequence_indices is None and max_sequences is not None and h_np.shape[1] < max_sequences) else max_sequences
+        targets = self.get_probe_targets(
+            split,
+            M_families=M_families,
+            max_sequences=eff_max,
+            sequence_indices=sequence_indices,
+        )
         fids = targets["family_ids"]
         n_seq = fids.shape[0]
         if h_np.shape[1] != n_seq:
