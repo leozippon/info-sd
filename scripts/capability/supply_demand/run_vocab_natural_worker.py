@@ -202,6 +202,25 @@ def execute_vocab_natural_run(
     proteingym_data = b_obj.load_proteingym() if run_downstream else None
     contacts_data = b_obj.load_contacts() if run_3d_probes else []
 
+    def _save_final_checkpoint() -> None:
+        if not save_checkpoint:
+            return
+        atomic_torch_save(
+            ckpt_dir / f"{run_id}_final.pt",
+            {
+                "schema": VOCAB_NATURAL_RUN_SCHEMA,
+                "run_id": run_id,
+                "vocab_mode": tokenizer.mode,
+                "tokenizer": tokenizer.to_dict(),
+                "iso_scale_spec": iso_spec.to_dict(),
+                "iso_param_match": iso_meta,
+                "objective": canon_obj,
+                "epoch": int(max_epochs),
+                "model_state_dict": model.state_dict(),
+            },
+        )
+
+    final_ckpt_saved = False
     milestones: list[dict[str, Any]] = []
     global_step = 0
     aa_residues_seen = 0
@@ -259,6 +278,12 @@ def execute_vocab_natural_run(
             optimizer.step()
             ep_loss_sum += step_loss_val
             ep_loss_steps += 1
+
+        if epoch == int(max_epochs) and not final_ckpt_saved:
+            # Persist trained weights BEFORE running final downstream/3D evaluation
+            # so a benchmark error can never discard a completed training run.
+            _save_final_checkpoint()
+            final_ckpt_saved = True
 
         if epoch in eval_ep_set:
             is_final = epoch == int(max_epochs)
@@ -332,21 +357,8 @@ def execute_vocab_natural_run(
                 )
             milestones.append(m_rec)
 
-    if save_checkpoint:
-        atomic_torch_save(
-            ckpt_dir / f"{run_id}_final.pt",
-            {
-                "schema": VOCAB_NATURAL_RUN_SCHEMA,
-                "run_id": run_id,
-                "vocab_mode": tokenizer.mode,
-                "tokenizer": tokenizer.to_dict(),
-                "iso_scale_spec": iso_spec.to_dict(),
-                "iso_param_match": iso_meta,
-                "objective": canon_obj,
-                "epoch": int(max_epochs),
-                "model_state_dict": model.state_dict(),
-            },
-        )
+    if not final_ckpt_saved:
+        _save_final_checkpoint()
 
     payload: dict[str, Any] = {
         "schema": VOCAB_NATURAL_RUN_SCHEMA,

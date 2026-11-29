@@ -1,6 +1,7 @@
 """Tests for P2 Item 9: Natural protein iso-P_total vocabulary & BPE benchmark."""
 from __future__ import annotations
 
+import gzip
 import json
 import math
 from pathlib import Path
@@ -198,3 +199,138 @@ def test_project_subword_hidden_exact_broadcast() -> None:
     np.testing.assert_allclose(h_aa[0], [1.0, 2.0])
     np.testing.assert_allclose(h_aa[1], [1.0, 2.0])
     np.testing.assert_allclose(h_aa[4], [3.0, 4.0])
+
+
+def test_real_stage2_bundle_compact_benchmark_schema_across_vocabs() -> None:
+    """Verify real stage2_bundle compact tuple schemas across aa20, dipeptide400, and bpe1024."""
+    bench_dir = Path("/Data/lzp/plm-capability-boundaries/output/stage2_bundle/benchmarks")
+    ms_path = bench_dir / "megascale_ddg.json.gz"
+    pg_path = bench_dir / "proteingym_substitutions.json.gz"
+    if not (ms_path.is_file() and pg_path.is_file()):
+        pytest.skip(f"Real stage2_bundle benchmarks not present at {bench_dir}")
+
+    with gzip.open(ms_path, "rt", encoding="utf-8") as fh:
+        ms_full = json.load(fh)
+    with gzip.open(pg_path, "rt", encoding="utf-8") as fh:
+        pg_full = json.load(fh)
+
+    ms_slice = {"domains": list(ms_full["domains"][:2])}
+    milestone_assays = [a for a in pg_full["assays"] if a.get("in_milestone_subset")]
+    pg_slice = {"assays": list(milestone_assays[:2])}
+    assert len(ms_slice["domains"]) == 2
+    assert len(pg_slice["assays"]) == 2
+
+    train_corpus = [str(d["wildtype"]) for d in ms_slice["domains"]] + [
+        str(a["wildtype"]) for a in pg_slice["assays"]
+    ]
+    max_aa_len = max(len(s) for s in train_corpus)
+    toks = {
+        "aa20": build_natural_tokenizer("aa20"),
+        "dipeptide400": build_natural_tokenizer("dipeptide400"),
+        "bpe1024": train_protein_bpe_tokenizer(
+            train_corpus * 4, target_vocab_size=96, mode="bpe1024", seed=5
+        ),
+    }
+
+    tiny_spec = ScaleSpec("tiny", 100_000, 2, 32, 2, 64, 1e-3, 16)
+    for mode, tok in toks.items():
+        for obj in ("ar", "oa_uniform"):
+            torch.manual_seed(17)
+            model = VariableLengthProteinTransformer(
+                tiny_spec,
+                obj,
+                max_seq_len=max_aa_len + 16,
+                input_vocab_size=tok.input_vocab_size,
+                output_vocab_size=tok.output_vocab_size,
+            )
+            ms_res = evaluate_subword_megascale_ddg(
+                model,
+                ms_slice,
+                tok,
+                objective=obj,
+                batch_size=8,
+                precision="fp32_strict",
+                max_variants_per_wt=16,
+                mdm_draws=2,
+            )
+            assert ms_res["n_domains_evaluated"] == 2, f"{mode}/{obj}: {ms_res}"
+            assert math.isfinite(ms_res["overall_spearman_mean"])
+
+            pg_res = evaluate_subword_proteingym_substitutions(
+                model,
+                pg_slice,
+                tok,
+                objective=obj,
+                milestone_only=True,
+                batch_size=8,
+                precision="fp32_strict",
+                max_variants_per_assay=16,
+                mdm_draws=2,
+            )
+            assert pg_res["n_assays_evaluated"] == 2, f"{mode}/{obj}: {pg_res}"
+            assert math.isfinite(pg_res["overall_spearman_mean"])
+
+
+def test_vocab_natural_worker_saves_final_checkpoint_before_eval_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Final .pt checkpoint must be persisted before final downstream benchmark evaluation runs."""
+    import scripts.capability.supply_demand.run_vocab_natural_worker as worker_mod
+
+    rng = np.random.default_rng(123)
+    bundle_dir = tmp_path / "bundle"
+    splits_dir = bundle_dir / "splits"
+    bench_dir = bundle_dir / "benchmarks"
+    splits_dir.mkdir(parents=True, exist_ok=True)
+    bench_dir.mkdir(parents=True, exist_ok=True)
+
+    def _make_ann(n: int) -> list[AnnotatedSequence]:
+        out: list[AnnotatedSequence] = []
+        for i in range(n):
+            seq = "".join(AA20[int(c)] for c in rng.integers(0, 20, size=24))
+            out.append(AnnotatedSequence(seq_id=f"s{i}", sequence=seq, cath_h="1.10.8.10", cath_t="1.10.8"))
+        return out
+
+    save_packed_split_npz(splits_dir / "train_M_test.npz", _make_ann(8))
+    save_packed_split_npz(splits_dir / "eval_train_sub_M_test.npz", _make_ann(4))
+    save_packed_split_npz(splits_dir / "eval_unseen_homolog_M_test.npz", _make_ann(4))
+    save_packed_split_npz(splits_dir / "eval_unseen_fold.npz", _make_ann(4))
+    atomic_write_json_with_sha256(
+        bundle_dir / "bundle_manifest.json",
+        {"schema": BUNDLE_SCHEMA, "arms": {"M_test": {"arm_id": "M_test"}}},
+    )
+    atomic_write_gzip_json(
+        bench_dir / "megascale_ddg.json.gz",
+        {"domains": [{"wt_name": "d1", "stratum": "unseen_fold_natural", "wildtype": "A" * 24, "variants": []}]},
+    )
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("simulated downstream eval crash")
+
+    monkeypatch.setattr(worker_mod, "evaluate_subword_megascale_ddg", _boom)
+
+    out_dir = tmp_path / "out"
+    with pytest.raises(RuntimeError, match="simulated downstream eval crash"):
+        execute_vocab_natural_run(
+            bundle=bundle_dir,
+            out_dir=out_dir,
+            arm_id="M_test",
+            vocab_mode="aa20",
+            scale_id="8m",
+            objective="ar",
+            max_epochs=2,
+            batch_size=4,
+            grad_accum_steps=1,
+            precision="fp32_strict",
+            device="cpu",
+            run_downstream=True,
+            run_3d_probes=False,
+            n_eval_draws=1,
+            save_checkpoint=True,
+        )
+
+    expected_ckpt = out_dir / "checkpoints" / "p2_vocab_aa20_m_test_ar_8m_e2_final.pt"
+    assert expected_ckpt.is_file()
+    ckpt = torch.load(expected_ckpt, map_location="cpu", weights_only=False)
+    assert ckpt["epoch"] == 2
+    assert "model_state_dict" in ckpt

@@ -32,6 +32,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .evaluation import (
+    _parse_mut_string,
     _safe_spearman,
     compute_temperature_calibrated_bits,
 )
@@ -1039,16 +1040,39 @@ def score_whole_sequence_log_likelihood(
 def _apply_mutations_to_wt(wt_seq: str, mutation_str: str) -> str:
     """Apply colon-separated 1-based substitution(s) (e.g. 'A12G' or 'A12G:K45R') to wt_seq."""
     chars = list(wt_seq.strip().upper())
-    for tok in str(mutation_str).strip().split(":"):
-        tok = tok.strip()
-        if not tok:
-            continue
-        pos = int(tok[1:-1]) - 1
-        mut_aa = tok[-1].upper()
-        if not (0 <= pos < len(chars)):
-            raise ValueError(f"Mutation {tok!r} out of range for length {len(chars)}")
-        chars[pos] = mut_aa
+    for pos0, _wt_id, mut_id in _parse_mut_string(str(mutation_str)):
+        if not (0 <= pos0 < len(chars)):
+            raise ValueError(f"Mutation position {pos0 + 1} out of range for length {len(chars)}")
+        chars[pos0] = AA20[mut_id]
     return "".join(chars)
+
+
+def _apply_single_substitution(wt_seq: str, pos0: int, mut_aa: str) -> str:
+    """Apply a single 0-indexed amino acid substitution to ``wt_seq`` with bounds check."""
+    chars = list(wt_seq)
+    if not (0 <= pos0 < len(chars)):
+        raise ValueError(f"MegaScale variant position {pos0} out of range for length {len(chars)}")
+    chars[pos0] = str(mut_aa).strip().upper()
+    return "".join(chars)
+
+
+def _extract_wt_seq(record: Mapping[str, Any], *, label: str) -> str:
+    """Extract uppercase wildtype sequence from canonical ('wildtype') or synthetic ('wt_seq') schema."""
+    raw = record.get("wildtype")
+    if not raw:
+        raw = record.get("wt_seq")
+    if not raw:
+        raise KeyError(f"{label} missing 'wildtype'/'wt_seq'")
+    return str(raw).strip().upper()
+
+
+def _subsample_variants(variants: Sequence[Any], max_variants: int | None) -> list[Any]:
+    """Uniformly subsample variants with stride when exceeding max_variants, matching evaluation.py."""
+    items = list(variants)
+    if max_variants is not None and len(items) > int(max_variants):
+        step = max(1, len(items) // int(max_variants))
+        items = items[::step][: int(max_variants)]
+    return items
 
 
 @torch.no_grad()
@@ -1068,25 +1092,27 @@ def evaluate_subword_megascale_ddg(
     all_rhos: list[float] = []
 
     for dom in megascale_data.get("domains", []):
-        wt_seq = str(dom["wt_seq"]).strip().upper()
-        variants = list(dom.get("variants", []))
-        if max_variants_per_wt is not None and len(variants) > int(max_variants_per_wt):
-            variants = variants[: int(max_variants_per_wt)]
+        wt_seq = _extract_wt_seq(dom, label="MegaScale domain")
+        variants = _subsample_variants(dom.get("variants", []), max_variants_per_wt)
         if len(variants) < 3:
             continue
         mut_seqs: list[str] = []
         y_true: list[float] = []
         for var in variants:
-            if "mut_seq" in var and var["mut_seq"]:
-                mseq = str(var["mut_seq"]).strip().upper()
-            elif "pos" in var and "mut" in var:
-                c = list(wt_seq)
-                c[int(var["pos"])] = str(var["mut"]).upper()
-                mseq = "".join(c)
+            if isinstance(var, Mapping):
+                if "mut_seq" in var and var["mut_seq"]:
+                    mseq = str(var["mut_seq"]).strip().upper()
+                elif "pos" in var and "mut" in var:
+                    mseq = _apply_single_substitution(wt_seq, int(var["pos"]), str(var["mut"]))
+                else:
+                    mseq = _apply_mutations_to_wt(wt_seq, str(var["mutant"]))
+                ddg_val = float(var["ddg"])
             else:
-                mseq = _apply_mutations_to_wt(wt_seq, str(var["mutant"]))
+                # Canonical compact 4-tuple schema: [pos_0idx, wt_aa, mut_aa, ddg]
+                mseq = _apply_single_substitution(wt_seq, int(var[0]), str(var[2]))
+                ddg_val = float(var[3])
             mut_seqs.append(mseq)
-            y_true.append(float(var["ddg"]))
+            y_true.append(ddg_val)
 
         ll_all = score_whole_sequence_log_likelihood(
             model,
@@ -1129,31 +1155,42 @@ def evaluate_subword_proteingym_substitutions(
 ) -> dict[str, Any]:
     """Evaluate ProteinGym substitutions via exact whole-sequence ``log P(mut) - log P(wt)``."""
     by_stratum: dict[str, list[float]] = defaultdict(list)
+    cluster_rhos: dict[str, list[float]] = defaultdict(list)
     all_rhos: list[float] = []
 
     for assay in proteingym_data.get("assays", []):
-        if milestone_only and not bool(assay.get("in_milestone", False)):
+        in_milestone = bool(assay.get("in_milestone_subset", assay.get("in_milestone", False)))
+        if milestone_only and not in_milestone:
             continue
-        wt_seq = str(assay["wt_seq"]).strip().upper()
-        variants = list(assay.get("variants", []))
-        if max_variants_per_assay is not None and len(variants) > int(max_variants_per_assay):
-            variants = variants[: int(max_variants_per_assay)]
+        wt_seq = _extract_wt_seq(assay, label="ProteinGym assay")
+        all_vars = list(assay.get("variants", []))
+        if milestone_only and "milestone_variant_indices" in assay:
+            sel_vars = [all_vars[int(i)] for i in assay["milestone_variant_indices"]]
+        else:
+            sel_vars = all_vars
+        variants = _subsample_variants(sel_vars, max_variants_per_assay)
         if len(variants) < 3:
             continue
         mut_seqs: list[str] = []
         y_true: list[float] = []
         for var in variants:
-            if "mut_seq" in var and var["mut_seq"]:
-                mseq = str(var["mut_seq"]).strip().upper()
-            elif "mutant" in var:
-                mseq = _apply_mutations_to_wt(wt_seq, str(var["mutant"]))
+            if isinstance(var, Mapping):
+                if "mut_seq" in var and var["mut_seq"]:
+                    mseq = str(var["mut_seq"]).strip().upper()
+                elif "mutant" in var:
+                    mseq = _apply_mutations_to_wt(wt_seq, str(var["mutant"]))
+                else:
+                    c = list(wt_seq)
+                    for pos, mut_aa in zip(var["positions"], var["mut_aas"]):
+                        c[int(pos)] = str(mut_aa).upper()
+                    mseq = "".join(c)
+                score_val = float(var["score"])
             else:
-                c = list(wt_seq)
-                for pos, mut_aa in zip(var["positions"], var["mut_aas"]):
-                    c[int(pos)] = str(mut_aa).upper()
-                mseq = "".join(c)
+                # Canonical compact 2-tuple schema: [mutant_str, score]
+                mseq = _apply_mutations_to_wt(wt_seq, str(var[0]))
+                score_val = float(var[1])
             mut_seqs.append(mseq)
-            y_true.append(float(var["score"]))
+            y_true.append(score_val)
 
         ll_all = score_whole_sequence_log_likelihood(
             model,
@@ -1168,12 +1205,20 @@ def evaluate_subword_proteingym_substitutions(
         rho = _safe_spearman(delta_ll, np.asarray(y_true, dtype=np.float64))
         if math.isfinite(rho):
             all_rhos.append(rho)
-            by_stratum[str(assay.get("stratum", "unknown"))].append(rho)
+            stratum = str(assay.get("fold_stratum") or assay.get("stratum") or "unknown")
+            cluster = str(assay.get("cluster_id") or assay.get("dms_id") or assay.get("assay_id") or len(all_rhos))
+            by_stratum[stratum].append(rho)
+            cluster_rhos[cluster].append(rho)
 
+    cluster_means = [float(np.mean(v)) for v in cluster_rhos.values() if v]
     return {
         "scoring_protocol": "exact_whole_sequence_delta_log_likelihood",
+        "scope": "milestone_subset" if milestone_only else "full_le384",
         "n_assays_evaluated": len(all_rhos),
+        "n_clusters": len(cluster_means),
         "overall_spearman_mean": float(np.mean(all_rhos)) if all_rhos else float("nan"),
+        "assay_mean_spearman": float(np.mean(all_rhos)) if all_rhos else float("nan"),
+        "cluster_mean_spearman": float(np.mean(cluster_means)) if cluster_means else float("nan"),
         "by_stratum": {
             st: {"n_assays": len(vals), "spearman_mean": float(np.mean(vals))}
             for st, vals in sorted(by_stratum.items())
