@@ -538,33 +538,52 @@ def sample_cath_s40_reference_backbones(
     if not tgz_path.is_file():
         raise FileNotFoundError(f"CATH-S40 PDB tarball not found: {tgz_path}")
 
+    target = int(max_domains)
     rng = np.random.default_rng(int(seed))
-    with tarfile.open(tgz_path, "r:gz") as tf:
-        members = [m for m in tf.getmembers() if m.isfile()]
-        members.sort(key=lambda m: m.name)
-        order = rng.permutation(len(members))
-        out: list[tuple[str, str, np.ndarray]] = []
-        for idx in order:
-            if len(out) >= int(max_domains):
-                break
-            m = members[int(idx)]
-            fh = tf.extractfile(m)
-            if fh is None:
-                continue
-            lines = fh.read().decode("utf-8", errors="ignore").splitlines()
-            parsed = parse_pdb_backbone_lines(lines)
-            if parsed is None:
-                continue
-            seq, coords = parsed[0], parsed[1]
-            L = len(seq)
-            if L == 0 or not (int(min_len) <= L <= int(max_len)):
-                continue
-            if not bool(np.isfinite(coords).all()):
-                continue
-            dom_id = Path(m.name).stem
-            if dom_id.endswith(".pdb"):
-                dom_id = dom_id[:-4]
-            out.append((dom_id, seq, coords.astype(np.float32, copy=False)))
+    out: list[tuple[str, str, np.ndarray]] = []
+    if target > 0:
+        with tarfile.open(tgz_path, "r:gz") as tf:
+            members = [m for m in tf.getmembers() if m.isfile()]
+            members.sort(key=lambda m: m.name)
+            order = rng.permutation(len(members))
+            cursor = 0
+            batch_size = max(target * 2, 1)
+            while len(out) < target and cursor < len(order):
+                needed = target - len(out)
+                take = min(len(order) - cursor, max(batch_size, needed * 2))
+                # Sort the chosen TarInfo entries in ascending archive offset order so
+                # tf.extractfile() only seeks forward instead of rewinding the gzip
+                # stream from byte 0 on every out-of-order member.
+                batch_items = sorted(
+                    ((rank, members[int(order[rank])]) for rank in range(cursor, cursor + take)),
+                    key=lambda item: (item[1].offset_data, item[1].offset),
+                )
+                cursor += take
+
+                parsed_batch: list[tuple[int, str, str, np.ndarray]] = []
+                for rank, m in batch_items:
+                    fh = tf.extractfile(m)
+                    if fh is None:
+                        continue
+                    lines = fh.read().decode("utf-8", errors="ignore").splitlines()
+                    parsed = parse_pdb_backbone_lines(lines)
+                    if parsed is None:
+                        continue
+                    seq, coords = parsed[0], parsed[1]
+                    L = len(seq)
+                    if L == 0 or not (int(min_len) <= L <= int(max_len)):
+                        continue
+                    if not bool(np.isfinite(coords).all()):
+                        continue
+                    dom_id = Path(m.name).stem
+                    if dom_id.endswith(".pdb"):
+                        dom_id = dom_id[:-4]
+                    parsed_batch.append((rank, dom_id, seq, coords.astype(np.float32, copy=False)))
+
+                parsed_batch.sort(key=lambda item: item[0])
+                for _rank, dom_id, seq, coords in parsed_batch[:needed]:
+                    out.append((dom_id, seq, coords))
+                batch_size = max(batch_size * 2, needed * 2)
     if not out:
         raise RuntimeError(f"No valid natural backbones parsed from {tgz_path}")
     return out

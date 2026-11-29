@@ -440,3 +440,54 @@ def test_sample_cath_s40_reference_backbones_unpacks_three_tuple_from_tgz(tmp_pa
     assert coords.shape == (55, 4, 3)
     assert coords.dtype == np.float32
     assert bool(np.isfinite(coords).all())
+
+
+def test_sample_cath_s40_reference_backbones_forward_offset_order_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """extractfile() must seek monotonically forward in archive offset order while preserving rng order."""
+    tgz_path = tmp_path / "multi_cath.pdb.tgz"
+    # Create 24 entries in reverse alphabetical order so name-sort != archive offset order;
+    # 18 are too short (L=10) so the first 2*max_domains batch (size 6) requires fallback.
+    entries = []
+    for i in range(24):
+        name = f"dom{23 - i:02d}A00.pdb"
+        n_res = 60 if (i % 4 == 0) else 10
+        entries.append((name, n_res))
+
+    with tarfile.open(tgz_path, "w:gz") as tf:
+        for name, n_res in entries:
+            payload = _make_synthetic_pdb_text(n_res).encode("utf-8")
+            info = tarfile.TarInfo(name=f"dompdb/{name}")
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+
+    seen_offsets: list[tuple[int, int]] = []
+    orig_extractfile = tarfile.TarFile.extractfile
+
+    def _spy_extractfile(self: tarfile.TarFile, member):
+        if isinstance(member, tarfile.TarInfo):
+            seen_offsets.append((member.offset_data, member.offset))
+        return orig_extractfile(self, member)
+
+    monkeypatch.setattr(tarfile.TarFile, "extractfile", _spy_extractfile)
+
+    sampled = sample_cath_s40_reference_backbones(
+        tgz_path, max_domains=3, min_len=50, max_len=128, seed=12345
+    )
+
+    # Expected exact rng.permutation order over name-sorted members
+    rng = np.random.default_rng(12345)
+    valid_by_name = {Path(name).stem for name, n_res in entries if 50 <= n_res <= 128}
+    sorted_names = sorted(Path(name).stem for name, _ in entries)
+    perm = rng.permutation(len(sorted_names))
+    expected_ids = [sorted_names[int(i)] for i in perm if sorted_names[int(i)] in valid_by_name][:3]
+
+    assert [dom_id for dom_id, _seq, _coords in sampled] == expected_ids
+
+    # Within each batch pass (first batch size 2*3=6, then next batch size 12, ...), offsets are strictly non-decreasing.
+    assert len(seen_offsets) >= 6
+    assert seen_offsets[:6] == sorted(seen_offsets[:6])
+    if len(seen_offsets) > 6:
+        rem = seen_offsets[6:]
+        assert rem[:12] == sorted(rem[:12])
