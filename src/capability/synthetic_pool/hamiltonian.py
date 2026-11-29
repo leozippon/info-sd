@@ -1,0 +1,1372 @@
+"""Exact tractable block-tree protein Hamiltonian (K_univ + K_spec + K_res).
+
+Constructs a zero-burn-in, analytically normalized generative distribution over
+canonical 20-AA sequences of length ``L = 256`` across ``M_seen = 4,096`` training
+families and ``M_unseen = 512`` disjoint held-out families:
+
+1. ``K_univ`` (shared across all 4,608 families):
+   - Local ``3/4/5-mer`` stereochemical grammar on 48 contiguous motif blocks
+     (16 x 3-mer exact 20^3 tables, 16 x 4-mer 5-class stereochemical tables,
+     16 x 5-mer 5-class stereochemical tables; 192 residues total).
+   - Non-local ``3-hop`` compositional pairing rules on 16 disjoint 4-position
+     long-range chords ``(i_0 -> i_1 -> i_2 -> i_3)`` with ``|i_{r+1} - i_r| >= 24``
+     (in fact >= 42), where ``u_1 = g_1(S_{i_0}, S_{i_1})`` and
+     ``u_2 = g_2(u_1, S_{i_2})`` determine the 3-hop target class ``u_3`` biasing
+     ``S_{i_3}`` (64 residues total; ``192 + 64 = 256``).
+
+2. ``K_spec`` (per family ``m in 0..4607``):
+   - Compact 3D ``C_alpha`` fold scaffold ``X_scaffold[m]`` in ``R^{256 x 3}`` with
+     exact ``3.80 A`` virtual bond steps, secondary structure segments, continuous
+     residue burial ``b_i in [0, 1]``, and long-range contact map ``C_{ij}``
+     (``|i - j| >= 24``, ``d_{ij} < 8.5 A``).
+   - Site preferences ``h_i^{(m)}`` combining 3D burial/curvature propensity and
+     sparse family conservation, plus up to ``K_contacts = 20`` disjoint long-range
+     pairwise contact couplings ``J_{ij}^{(m)}`` drawn along ``C_{ij} = 1`` with
+     at most one contact edge incident to each local motif block so every connected
+     component remains an exact low-treewidth block-tree.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any
+
+import numpy as np
+import torch
+
+from ..core.amino_acids import AA20
+
+SEQ_LEN: int = 256
+VOCAB_AA: int = 20
+H0_BITS: float = math.log2(float(VOCAB_AA))
+LN2: float = math.log(2.0)
+
+M_SEEN_FAMILIES: int = 4096
+M_UNSEEN_FAMILIES: int = 512
+M_TOTAL_FAMILIES: int = M_SEEN_FAMILIES + M_UNSEEN_FAMILIES  # 4608
+SEQS_PER_SEEN_FAMILY: int = 96
+N_TRAIN_SEQUENCES: int = M_SEEN_FAMILIES * SEQS_PER_SEEN_FAMILY  # 393,216
+N_HOLDOUT_EVAL: int = 2048
+SEQS_PER_UNSEEN_FAMILY: int = N_HOLDOUT_EVAL // M_UNSEEN_FAMILIES  # 4
+
+CA_BOND_STEP_ANGSTROM: float = 3.80
+CONTACT_MIN_SEQ_SEP: int = 24
+CONTACT_CUTOFF_ANGSTROM: float = 8.50
+MAX_COUPLED_CONTACTS_PER_FAMILY: int = 20
+
+N_MULTIHOP_CHORDS: int = 16
+N_BLOCKS_PER_ORDER: int = 16
+N_LOCAL_BLOCKS: int = 3 * N_BLOCKS_PER_ORDER  # 48
+
+VALID_M_TIERS: tuple[int, ...] = (64, 128, 256, 512, 1024, 2048, 4096)
+VALID_D_TIERS: tuple[int, ...] = (5_000_000, 25_000_000, 100_000_000)
+
+# Balanced 5-class partition of AA20 ("ACDEFGHIKLMNPQRSTVWY"), exactly 4 AAs per class:
+#   0 (Aliphatic): A(0), I(7), L(9), V(17)
+#   1 (Aromatic/S): C(1), F(4), M(10), W(18)
+#   2 (Small/Turn): G(5), P(12), S(15), T(16)
+#   3 (Basic/Amide+): H(6), K(8), N(11), R(14)
+#   4 (Acidic/Polar-): D(2), E(3), Q(13), Y(19)
+AA_TO_CLASS5_NP: np.ndarray = np.array(
+    [0, 1, 4, 4, 1, 2, 3, 0, 3, 0, 1, 3, 2, 4, 3, 2, 2, 0, 1, 4],
+    dtype=np.int64,
+)
+
+# Balanced 4-class partition of AA20, exactly 5 AAs per class (for 3-hop parity circuits):
+#   0 (Hydrophobic core): A(0), I(7), L(9), M(10), V(17)
+#   1 (Ring/Sulfur):      C(1), F(4), P(12), W(18), Y(19)
+#   2 (Polar neutral):    G(5), N(11), Q(13), S(15), T(16)
+#   3 (Ionizable):        D(2), E(3), H(6), K(8), R(14)
+AA_TO_CLASS4_NP: np.ndarray = np.array(
+    [0, 1, 3, 3, 1, 2, 3, 0, 3, 0, 0, 2, 1, 2, 3, 2, 2, 0, 1, 1],
+    dtype=np.int64,
+)
+
+# Continuous 3D physicochemical sidechain coordinates [hydropathy, volume, charge/polarity]
+# in AA20 alphabetical order ("ACDEFGHIKLMNPQRSTVWY"), standardized to zero mean / unit std.
+_RAW_PHYSCHEM_20X3 = np.array(
+    [
+        [1.8, 88.6, 0.0],    # A
+        [2.5, 108.5, 0.1],   # C
+        [-3.5, 111.1, -1.0], # D
+        [-3.5, 138.4, -1.0], # E
+        [2.8, 189.9, 0.0],   # F
+        [-0.4, 60.1, 0.0],   # G
+        [-3.2, 153.2, 0.5],  # H
+        [4.5, 166.7, 0.0],   # I
+        [-3.9, 168.6, 1.0],  # K
+        [3.8, 166.7, 0.0],   # L
+        [1.9, 162.9, 0.0],   # M
+        [-3.5, 114.1, 0.3],  # N
+        [-1.6, 112.7, 0.0],  # P
+        [-3.5, 143.8, 0.3],  # Q
+        [-4.5, 173.4, 1.0],  # R
+        [-0.8, 89.0, 0.2],   # S
+        [-0.7, 116.1, 0.2],  # T
+        [4.2, 140.0, 0.0],   # V
+        [-0.9, 227.8, 0.1],  # W
+        [-1.3, 193.6, 0.2],  # Y
+    ],
+    dtype=np.float32,
+)
+AA_PHYSCHEM_20X3: np.ndarray = (
+    (_RAW_PHYSCHEM_20X3 - _RAW_PHYSCHEM_20X3.mean(axis=0, keepdims=True))
+    / (_RAW_PHYSCHEM_20X3.std(axis=0, keepdims=True) + 1e-8)
+).astype(np.float32)
+
+
+@dataclass(frozen=True)
+class HamiltonianConfig:
+    """Hyperparameters governing the exact synthetic protein Hamiltonian."""
+
+    master_seed: int = 20261129
+    beta_3mer: float = 2.36
+    beta_4mer: float = 2.26
+    beta_5mer: float = 2.21
+    beta_hop1_pair: float = 1.67
+    beta_hop3_target: float = 4.24
+    beta_burial: float = 1.16
+    beta_secondary: float = 0.58
+    beta_site_sparse: float = 2.15
+    site_sparse_prob: float = 0.35
+    beta_contact: float = 1.38
+
+
+@dataclass
+class SyntheticHamiltonian:
+    """Complete frozen parameters of ``K_univ`` and ``K_spec`` across all 4,608 families."""
+
+    config: HamiltonianConfig
+    # Universal topology (partition of 0..255 into 64 chord sites + 48 local motif blocks)
+    multihop_chords: np.ndarray        # int32[16, 4], |i_{r+1} - i_r| >= 24
+    blocks_3mer: np.ndarray            # int32[16, 3]
+    blocks_4mer: np.ndarray            # int32[16, 4]
+    blocks_5mer: np.ndarray            # int32[16, 5]
+    # Universal local n-gram potentials (energies: lower = higher probability)
+    e_3mer: np.ndarray                 # float32[16, 20, 20, 20]
+    e_4mer_c5: np.ndarray              # float32[16, 5, 5, 5, 5]
+    e_5mer_c5: np.ndarray              # float32[16, 5, 5, 5, 5, 5]
+    # Universal 3-hop compositional lookup tables & potentials
+    g1_table: np.ndarray               # uint8[16, 20, 20] -> u1 in 0..3
+    g2_table: np.ndarray               # uint8[16, 4, 20]  -> u2 in 0..3
+    g3_perm: np.ndarray                # uint8[16, 4]      -> u3 in 0..3
+    e_hop1_pair: np.ndarray            # float32[16, 20, 20]
+    e_hop3_target: np.ndarray          # float32[16, 4, 20]  indexed by (q, u2, s_i3)
+    log_z_univ: float                  # exact universal log partition function (float64)
+    # Family-specific 3D scaffolds & Hamiltonians (M_total = 4608: 0..4095 seen, 4096..4607 unseen)
+    scaffolds_xyz: np.ndarray          # float32[4608, 256, 3], exact 3.80 A step
+    burial: np.ndarray                 # float32[4608, 256] in [0, 1]
+    local_geom_mu: np.ndarray          # float32[4608, 256, 3] (centered burial, curvature, torsion)
+    contacts_packed: np.ndarray        # uint8[4608, 256, 32] bit-packed C_{ij} (|i-j| >= 24)
+    site_fields: np.ndarray            # float32[4608, 256, 20] h_i^{(m)}(a)
+    contact_edges: np.ndarray          # int16[4608, 20, 2] (-1, -1) if inactive
+    contact_block_ids: np.ndarray      # int16[4608, 20, 2] block index 0..47 for each endpoint
+    contact_rel_pos: np.ndarray        # int8[4608, 20, 2]  offset inside block
+    contact_couplings: np.ndarray      # float32[4608, 20, 20, 20] J_{ij}^{(m)}(a, b)
+    log_z_families: np.ndarray         # float64[4608] exact analytical log Z^{(m)}
+
+    def to_npz_dict(self) -> dict[str, np.ndarray]:
+        """Serialize all Hamiltonian arrays into a flat NumPy archive dictionary."""
+        cfg_json = np.frombuffer(
+            repr(self.config.__dict__).encode("utf-8"), dtype=np.uint8
+        ).copy()
+        return {
+            "config_Seed_and_betas": np.array(
+                [
+                    float(self.config.master_seed),
+                    self.config.beta_3mer,
+                    self.config.beta_4mer,
+                    self.config.beta_5mer,
+                    self.config.beta_hop1_pair,
+                    self.config.beta_hop3_target,
+                    self.config.beta_burial,
+                    self.config.beta_secondary,
+                    self.config.beta_site_sparse,
+                    self.config.site_sparse_prob,
+                    self.config.beta_contact,
+                ],
+                dtype=np.float64,
+            ),
+            "config_repr_bytes": cfg_json,
+            "multihop_chords": self.multihop_chords,
+            "blocks_3mer": self.blocks_3mer,
+            "blocks_4mer": self.blocks_4mer,
+            "blocks_5mer": self.blocks_5mer,
+            "e_3mer": self.e_3mer,
+            "e_4mer_c5": self.e_4mer_c5,
+            "e_5mer_c5": self.e_5mer_c5,
+            "g1_table": self.g1_table,
+            "g2_table": self.g2_table,
+            "g3_perm": self.g3_perm,
+            "e_hop1_pair": self.e_hop1_pair,
+            "e_hop3_target": self.e_hop3_target,
+            "log_z_univ": np.array([self.log_z_univ], dtype=np.float64),
+            "scaffolds_xyz": self.scaffolds_xyz,
+            "burial": self.burial,
+            "local_geom_mu": self.local_geom_mu,
+            "contacts_packed": self.contacts_packed,
+            "site_fields": self.site_fields,
+            "contact_edges": self.contact_edges,
+            "contact_block_ids": self.contact_block_ids,
+            "contact_rel_pos": self.contact_rel_pos,
+            "contact_couplings": self.contact_couplings,
+            "log_z_families": self.log_z_families,
+        }
+
+    @classmethod
+    def from_npz(cls, path_or_npz: Any) -> SyntheticHamiltonian:
+        """Load frozen ``SyntheticHamiltonian`` from ``hamiltonian_params.npz``."""
+        data = np.load(path_or_npz, allow_pickle=False) if not isinstance(path_or_npz, MappingViewTypes) else path_or_npz
+        arr = data["config_Seed_and_betas"]
+        cfg = HamiltonianConfig(
+            master_seed=int(round(float(arr[0]))),
+            beta_3mer=float(arr[1]),
+            beta_4mer=float(arr[2]),
+            beta_5mer=float(arr[3]),
+            beta_hop1_pair=float(arr[4]),
+            beta_hop3_target=float(arr[5]),
+            beta_burial=float(arr[6]),
+            beta_secondary=float(arr[7]),
+            beta_site_sparse=float(arr[8]),
+            site_sparse_prob=float(arr[9]),
+            beta_contact=float(arr[10]),
+        )
+        return cls(
+            config=cfg,
+            multihop_chords=np.array(data["multihop_chords"], dtype=np.int32),
+            blocks_3mer=np.array(data["blocks_3mer"], dtype=np.int32),
+            blocks_4mer=np.array(data["blocks_4mer"], dtype=np.int32),
+            blocks_5mer=np.array(data["blocks_5mer"], dtype=np.int32),
+            e_3mer=np.array(data["e_3mer"], dtype=np.float32),
+            e_4mer_c5=np.array(data["e_4mer_c5"], dtype=np.float32),
+            e_5mer_c5=np.array(data["e_5mer_c5"], dtype=np.float32),
+            g1_table=np.array(data["g1_table"], dtype=np.uint8),
+            g2_table=np.array(data["g2_table"], dtype=np.uint8),
+            g3_perm=np.array(data["g3_perm"], dtype=np.uint8),
+            e_hop1_pair=np.array(data["e_hop1_pair"], dtype=np.float32),
+            e_hop3_target=np.array(data["e_hop3_target"], dtype=np.float32),
+            log_z_univ=float(np.asarray(data["log_z_univ"]).reshape(-1)[0]),
+            scaffolds_xyz=np.array(data["scaffolds_xyz"], dtype=np.float32),
+            burial=np.array(data["burial"], dtype=np.float32),
+            local_geom_mu=np.array(data["local_geom_mu"], dtype=np.float32),
+            contacts_packed=np.array(data["contacts_packed"], dtype=np.uint8),
+            site_fields=np.array(data["site_fields"], dtype=np.float32),
+            contact_edges=np.array(data["contact_edges"], dtype=np.int16),
+            contact_block_ids=np.array(data["contact_block_ids"], dtype=np.int16),
+            contact_rel_pos=np.array(data["contact_rel_pos"], dtype=np.int8),
+            contact_couplings=np.array(data["contact_couplings"], dtype=np.float32),
+            log_z_families=np.array(data["log_z_families"], dtype=np.float64),
+        )
+
+
+MappingViewTypes = (dict, np.lib.npyio.NpzFile)
+
+
+def _build_universal_topology(rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Partition ``0..255`` into 16 4-pos chords (sep >= 42 >= 24) + 16x(3,4,5)-mer blocks.
+
+    Each of 16 super-cells of width 16 follows the exact layout:
+      ``[chord(1), 3-mer(3), chord(1), 4-mer(4), chord(1), 5-mer(5), chord(1)]`` (sum = 16).
+    Zones 0..3 each span 4 super-cells (64 residues) containing 16 chord slots.
+    Within each group of 4 chord slots, independent permutations connect zones 0->1->2->3
+    so every hop separation satisfies ``|i_{r+1} - i_r| >= 64 - 15 = 49 >= 24`` while
+    preventing constant-offset positional shortcuts.
+    """
+    chord_slots_by_zone: list[list[int]] = [[], [], [], []]
+    blocks_3mer: list[list[int]] = []
+    blocks_4mer: list[list[int]] = []
+    blocks_5mer: list[list[int]] = []
+
+    for sc in range(16):
+        base = sc * 16
+        zone = sc // 4
+        # 1 + 3 + 1 + 4 + 1 + 5 + 1 = 16
+        chord_slots_by_zone[zone].extend([base + 0, base + 4, base + 9, base + 15])
+        blocks_3mer.append([base + 1, base + 2, base + 3])
+        blocks_4mer.append([base + 5, base + 6, base + 7, base + 8])
+        blocks_5mer.append([base + 10, base + 11, base + 12, base + 13, base + 14])
+
+    chords = np.zeros((N_MULTIHOP_CHORDS, 4), dtype=np.int32)
+    chords[:, 0] = np.array(chord_slots_by_zone[0], dtype=np.int32)
+    for hop in (1, 2, 3):
+        perm = np.zeros(N_MULTIHOP_CHORDS, dtype=np.int32)
+        for band in range(4):
+            lo = band * 4
+            perm[lo : lo + 4] = lo + rng.permutation(4)
+        chords[:, hop] = np.array(chord_slots_by_zone[hop], dtype=np.int32)[perm]
+
+    # Hard verification of exact partition & minimum sequence separation >= 24
+    all_positions = np.concatenate(
+        [
+            chords.reshape(-1),
+            np.asarray(blocks_3mer, dtype=np.int32).reshape(-1),
+            np.asarray(blocks_4mer, dtype=np.int32).reshape(-1),
+            np.asarray(blocks_5mer, dtype=np.int32).reshape(-1),
+        ]
+    )
+    if sorted(int(x) for x in all_positions) != list(range(SEQ_LEN)):
+        raise AssertionError("Universal topology failed to partition 0..255 bijectively")
+    diffs = chords[:, 1:] - chords[:, :-1]
+    if int(diffs.min()) < CONTACT_MIN_SEQ_SEP:
+        raise AssertionError(f"Chord hop separation {int(diffs.min())} < {CONTACT_MIN_SEQ_SEP}")
+
+    return (
+        chords,
+        np.asarray(blocks_3mer, dtype=np.int32),
+        np.asarray(blocks_4mer, dtype=np.int32),
+        np.asarray(blocks_5mer, dtype=np.int32),
+    )
+
+
+def _zero_sum_marginalize_nd(table: np.ndarray) -> np.ndarray:
+    """Project an N-D potential to zero-mean along every single-site axis (gauge fixing).
+
+    Making higher-order universal potentials zero-mean on single-residue marginals
+    ensures genuine multi-residue k-mer / multi-hop synergy rather than trivial 1-gram bias.
+    """
+    out = table.astype(np.float64, copy=True)
+    for _ in range(3):
+        out -= out.mean()
+        for ax in range(out.ndim):
+            axes_other = tuple(i for i in range(out.ndim) if i != ax)
+            out -= out.mean(axis=axes_other, keepdims=True)
+    return out.astype(np.float32)
+
+
+def _build_universal_potentials(
+    cfg: HamiltonianConfig,
+    rng: np.random.Generator,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Construct shared local 3/4/5-mer stereochemical potentials and 3-hop chord rules."""
+    # 4 shared stereochemical motif archetypes cycled across the 16 blocks of each order
+    n_arch = 4
+    arch_3mer = np.zeros((n_arch, VOCAB_AA, VOCAB_AA, VOCAB_AA), dtype=np.float32)
+    arch_4mer = np.zeros((n_arch, 5, 5, 5, 5), dtype=np.float32)
+    arch_5mer = np.zeros((n_arch, 5, 5, 5, 5, 5), dtype=np.float32)
+
+    c5 = AA_TO_CLASS5_NP
+    # Stereochemical compatibility + fine-grained 20^3 3-mer motifs (helix cap, turn, beta-bulge, salt-triad)
+    for a in range(n_arch):
+        raw3 = rng.standard_normal((VOCAB_AA, VOCAB_AA, VOCAB_AA)).astype(np.float32) * 0.72
+        # Add structured stereochemical 3-mer rules over (c5[s0], c5[s1], c5[s2])
+        coarse3 = rng.standard_normal((5, 5, 5)).astype(np.float32) * 0.85
+        structured3 = coarse3[c5[:, None, None], c5[None, :, None], c5[None, None, :]]
+        arch_3mer[a] = cfg.beta_3mer * _zero_sum_marginalize_nd(raw3 + structured3)
+
+        # 4-mer: combine 3-mer sub-terms + irreducible 4-mer helix i->i+3 / beta-turn motifs
+        raw4 = rng.standard_normal((5, 5, 5, 5)).astype(np.float32) * 0.80
+        sub3_l = rng.standard_normal((5, 5, 5)).astype(np.float32) * 0.55
+        sub3_r = rng.standard_normal((5, 5, 5)).astype(np.float32) * 0.55
+        comb4 = raw4 + sub3_l[:, :, :, None] + sub3_r[None, :, :, :]
+        arch_4mer[a] = cfg.beta_4mer * _zero_sum_marginalize_nd(comb4)
+
+        # 5-mer: combine 3-mer + 4-mer + irreducible 5-mer alpha-turn i->i+4 / amphipathic period
+        raw5 = rng.standard_normal((5, 5, 5, 5, 5)).astype(np.float32) * 0.78
+        sub4_l = rng.standard_normal((5, 5, 5, 5)).astype(np.float32) * 0.45
+        sub4_r = rng.standard_normal((5, 5, 5, 5)).astype(np.float32) * 0.45
+        # Amphipathic helix i -> i+4 hydrophobic/polar periodicity bonus
+        i_idx = np.arange(5)[:, None, None, None, None]
+        j_idx = np.arange(5)[None, None, None, None, :]
+        amph = np.where(i_idx == j_idx, -0.65, 0.1625).astype(np.float32)
+        comb5 = raw5 + sub4_l[:, :, :, :, None] + sub4_r[None, :, :, :, :] + amph
+        arch_5mer[a] = cfg.beta_5mer * _zero_sum_marginalize_nd(comb5)
+
+    e_3mer = np.stack([arch_3mer[b % n_arch] for b in range(N_BLOCKS_PER_ORDER)], axis=0)
+    e_4mer_c5 = np.stack([arch_4mer[b % n_arch] for b in range(N_BLOCKS_PER_ORDER)], axis=0)
+    e_5mer_c5 = np.stack([arch_5mer[b % n_arch] for b in range(N_BLOCKS_PER_ORDER)], axis=0)
+
+    # Multi-hop (3-hop) Latin-square parity/complementarity tables over 4 balanced AA classes
+    c4 = AA_TO_CLASS4_NP
+    # Base 4x4 non-abelian / Latin-square tables so every row and column is a bijection of 0..3
+    latin_base_1 = np.array(
+        [[0, 1, 2, 3], [1, 0, 3, 2], [2, 3, 1, 0], [3, 2, 0, 1]], dtype=np.uint8
+    )
+    latin_base_2 = np.array(
+        [[0, 2, 3, 1], [2, 0, 1, 3], [3, 1, 2, 0], [1, 3, 0, 2]], dtype=np.uint8
+    )
+
+    g1_table = np.zeros((N_MULTIHOP_CHORDS, VOCAB_AA, VOCAB_AA), dtype=np.uint8)
+    g2_table = np.zeros((N_MULTIHOP_CHORDS, 4, VOCAB_AA), dtype=np.uint8)
+    g3_perm = np.zeros((N_MULTIHOP_CHORDS, 4), dtype=np.uint8)
+    e_hop1_pair = np.zeros((N_MULTIHOP_CHORDS, VOCAB_AA, VOCAB_AA), dtype=np.float32)
+    e_hop3_target = np.zeros((N_MULTIHOP_CHORDS, 4, VOCAB_AA), dtype=np.float32)
+
+    for q in range(N_MULTIHOP_CHORDS):
+        p_out1 = rng.permutation(4).astype(np.uint8)
+        p_out2 = rng.permutation(4).astype(np.uint8)
+        p_out3 = rng.permutation(4).astype(np.uint8)
+        g3_perm[q] = p_out3
+
+        l1 = p_out1[latin_base_1]
+        g1_table[q] = l1[c4[:, None], c4[None, :]]
+
+        l2 = p_out2[latin_base_2]
+        g2_table[q] = l2[:, c4]
+
+        # Symmetric 1-hop pairing preference preserving uniform u1 symmetry across the 4 states:
+        # within each u1 class, favor specific fine-grained within-class residue pairs (salt bridge / packing)
+        within_idx = np.zeros(VOCAB_AA, dtype=np.int64)
+        for cls_id in range(4):
+            members = np.flatnonzero(c4 == cls_id)
+            within_idx[members] = np.arange(5)
+        sub_match = (within_idx[:, None] + within_idx[None, :] + q) % 5 == 0
+        pair_pot = np.where(sub_match, -1.0, 0.25).astype(np.float32)
+        e_hop1_pair[q] = cfg.beta_hop1_pair * pair_pot
+
+        # Strong 3-hop target specificity biasing S_{i_3} toward class u_3 = g3_perm[q, u_2]
+        for u2 in range(4):
+            u3 = int(p_out3[u2])
+            match_c4 = (c4 == u3).astype(np.float32)
+            # Zero-mean across 20 AAs for each u2 so uniform u2 induces uniform S_{i_3} marginal!
+            centered = match_c4 - 0.25  # +0.75 on the 5 target AAs, -0.25 on the 15 others
+            # Add fine-grained preference among the 5 AAs of target class u3 (zero-sum within u3)
+            fine = np.zeros(VOCAB_AA, dtype=np.float32)
+            members = np.flatnonzero(c4 == u3)
+            fine_vals = np.array([-0.45, -0.20, 0.0, 0.25, 0.40], dtype=np.float32)
+            fine[members] = fine_vals[(np.arange(5) + q + u2) % 5]
+            e_hop3_target[q, u2] = cfg.beta_hop3_target * (-centered + 0.12 * fine)
+
+    return (
+        e_3mer,
+        e_4mer_c5,
+        e_5mer_c5,
+        g1_table,
+        g2_table,
+        g3_perm,
+        e_hop1_pair,
+        e_hop3_target,
+    )
+
+
+def generate_compact_3d_scaffolds(
+    n_families: int,
+    *,
+    seed: int,
+    device: torch.device,
+    families_per_fold: int = 8,
+    batch_size: int = 576,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Synthesize ``n_families`` compact 3D ``C_alpha`` scaffolds with exact ``3.80 A`` steps.
+
+    Organizes families into disjoint fold superfamilies of size ``families_per_fold``
+    (``512`` seen folds -> ``4,096`` seen families; ``64`` completely disjoint unseen
+    folds -> ``512`` unseen families). Each fold archetype is optimized on GPU for
+    globular packing and steric clash avoidance, and each member family receives its
+    own smooth internal-torsion structural variation preserving exact ``3.80 A`` steps.
+    """
+    rng = np.random.Generator(np.random.PCG64(seed))
+    n_steps = SEQ_LEN - 1  # 255 bond vectors
+    n_folds = (n_families + families_per_fold - 1) // families_per_fold
+
+    scaffolds = np.empty((n_families, SEQ_LEN, 3), dtype=np.float32)
+    burial_all = np.empty((n_families, SEQ_LEN), dtype=np.float32)
+    geom_mu_all = np.empty((n_families, SEQ_LEN, 3), dtype=np.float32)
+    contacts_packed_all = np.empty((n_families, SEQ_LEN, SEQ_LEN // 8), dtype=np.uint8)
+
+    idx_grid = torch.arange(SEQ_LEN, device=device)
+    sep_mat = (idx_grid[:, None] - idx_grid[None, :]).abs()
+    clash_mask = sep_mat >= 2
+    nonlocal_burial_mask = sep_mat >= 6
+    long_range_mask = sep_mat >= CONTACT_MIN_SEQ_SEP
+
+    fold_theta = np.empty((n_folds, n_steps), dtype=np.float32)
+    fold_phi = np.empty((n_folds, n_steps), dtype=np.float32)
+
+    for start in range(0, n_folds, batch_size):
+        end = min(n_folds, start + batch_size)
+        bsz = end - start
+
+        theta_init = np.zeros((bsz, n_steps), dtype=np.float32)
+        phi_init = np.zeros((bsz, n_steps), dtype=np.float32)
+        anchor_targets = np.zeros((bsz, SEQ_LEN, 3), dtype=np.float32)
+
+        for b in range(bsz):
+            n_sse = int(rng.integers(9, 14))
+            boundaries = np.linspace(0, SEQ_LEN, n_sse + 1, dtype=np.int32)
+            bundle_centers = rng.uniform(-9.5, 9.5, size=(n_sse, 3)).astype(np.float32)
+            main_axis = rng.standard_normal(3).astype(np.float32)
+            main_axis /= np.linalg.norm(main_axis) + 1e-8
+            for s_idx in range(n_sse):
+                t0, t1 = int(boundaries[s_idx]), int(boundaries[s_idx + 1])
+                seg_len = max(1, t1 - t0)
+                direction = main_axis if (s_idx % 2 == 0) else -main_axis
+                perp = rng.standard_normal(3).astype(np.float32)
+                perp -= np.dot(perp, direction) * direction
+                perp /= np.linalg.norm(perp) + 1e-8
+                cross_p = np.cross(direction, perp)
+
+                is_helix = bool(rng.random() < 0.55)
+                rise = 1.52 if is_helix else 3.15
+                rad = 2.30 if is_helix else 0.75
+                ang_step = 1.745 if is_helix else math.pi
+                phase0 = float(rng.uniform(0.0, 2.0 * math.pi))
+
+                local_t = np.arange(seg_len, dtype=np.float32) - 0.5 * (seg_len - 1)
+                pts = (
+                    bundle_centers[s_idx][None, :]
+                    + local_t[:, None] * rise * direction[None, :]
+                    + rad * np.cos(phase0 + local_t * ang_step)[:, None] * perp[None, :]
+                    + rad * np.sin(phase0 + local_t * ang_step)[:, None] * cross_p[None, :]
+                )
+                anchor_targets[b, t0:t1] = pts
+
+            diffs = anchor_targets[b, 1:] - anchor_targets[b, :-1]
+            norms = np.linalg.norm(diffs, axis=-1) + 1e-6
+            u = diffs / norms[:, None]
+            theta_init[b] = np.arccos(np.clip(u[:, 2], -0.999, 0.999))
+            phi_init[b] = np.arctan2(u[:, 1], u[:, 0])
+
+        theta = torch.tensor(theta_init, dtype=torch.float32, device=device, requires_grad=True)
+        phi = torch.tensor(phi_init, dtype=torch.float32, device=device, requires_grad=True)
+        target_t = torch.tensor(anchor_targets, dtype=torch.float32, device=device)
+        target_t = target_t - target_t.mean(dim=1, keepdim=True)
+
+        opt = torch.optim.Adam([theta, phi], lr=0.075)
+        for _ in range(45):
+            opt.zero_grad()
+            sin_th = torch.sin(theta)
+            u_vec = torch.stack(
+                [sin_th * torch.cos(phi), sin_th * torch.sin(phi), torch.cos(theta)],
+                dim=-1,
+            )
+            steps = CA_BOND_STEP_ANGSTROM * u_vec
+            xyz = torch.cat(
+                [torch.zeros((bsz, 1, 3), device=device, dtype=torch.float32), torch.cumsum(steps, dim=1)],
+                dim=1,
+            )
+            xyz_centered = xyz - xyz.mean(dim=1, keepdim=True)
+            loss_template = ((xyz_centered - target_t) ** 2).mean()
+            dmat = torch.cdist(xyz_centered, xyz_centered)
+            clash = torch.relu(4.15 - dmat).masked_fill(~clash_mask[None, :, :], 0.0)
+            loss_clash = (clash ** 2).sum(dim=(1, 2)).mean() * 0.15
+            cos_bond = (u_vec[:, :-1] * u_vec[:, 1:]).sum(dim=-1)
+            loss_angle = (torch.relu(-0.15 - cos_bond) ** 2 + torch.relu(cos_bond - 0.88) ** 2).mean() * 8.0
+            rg = torch.sqrt((xyz_centered ** 2).sum(dim=-1).mean(dim=-1) + 1e-6)
+            loss_rg = ((rg - 15.2) ** 2).mean() * 0.5
+            (loss_template + loss_clash + loss_angle + loss_rg).backward()
+            opt.step()
+
+        fold_theta[start:end] = theta.detach().cpu().numpy()
+        fold_phi[start:end] = phi.detach().cpu().numpy()
+
+    # Expand each fold archetype into individual family scaffolds via smooth low-freq angle drift
+    fam_fold_ids = np.arange(n_families) // families_per_fold
+    freq = np.linspace(0.0, 3.0 * math.pi, n_steps, dtype=np.float32)[None, :]
+    phase_a = rng.uniform(0.0, 2.0 * math.pi, size=(n_families, 1)).astype(np.float32)
+    phase_b = rng.uniform(0.0, 2.0 * math.pi, size=(n_families, 1)).astype(np.float32)
+    # Zero perturbation on member 0, smooth ~0.012 rad internal drift (~0.25 A scaffold RMSD) on homolog clades
+    is_sub = ((np.arange(n_families) % families_per_fold) > 0).astype(np.float32)[:, None]
+    fam_theta_all = fold_theta[fam_fold_ids] + is_sub * 0.011 * np.sin(freq + phase_a)
+    fam_phi_all = fold_phi[fam_fold_ids] + is_sub * 0.011 * np.cos(1.3 * freq + phase_b)
+
+    for start in range(0, n_families, batch_size):
+        end = min(n_families, start + batch_size)
+        bsz = end - start
+        with torch.no_grad():
+            th_t = torch.tensor(fam_theta_all[start:end], dtype=torch.float32, device=device)
+            ph_t = torch.tensor(fam_phi_all[start:end], dtype=torch.float32, device=device)
+            sin_th = torch.sin(th_t)
+            u_vec = torch.stack(
+                [sin_th * torch.cos(ph_t), sin_th * torch.sin(ph_t), torch.cos(th_t)],
+                dim=-1,
+            )
+            steps = CA_BOND_STEP_ANGSTROM * u_vec
+            xyz = torch.cat(
+                [torch.zeros((bsz, 1, 3), device=device, dtype=torch.float32), torch.cumsum(steps, dim=1)],
+                dim=1,
+            )
+            xyz = xyz - xyz.mean(dim=1, keepdim=True)
+
+            dmat = torch.cdist(xyz, xyz)
+            coord_num = (
+                torch.sigmoid((10.5 - dmat) * 0.75)
+                .masked_fill(~nonlocal_burial_mask[None, :, :], 0.0)
+                .sum(dim=-1)
+            )
+            radial_dist = torch.norm(xyz, dim=-1)
+            burial_raw = 0.65 * (coord_num - coord_num.mean(dim=-1, keepdim=True)) / (
+                coord_num.std(dim=-1, keepdim=True) + 1e-5
+            ) - 0.35 * (radial_dist - radial_dist.mean(dim=-1, keepdim=True)) / (
+                radial_dist.std(dim=-1, keepdim=True) + 1e-5
+            )
+            burial_t = torch.sigmoid(1.35 * burial_raw)
+
+            cos_kap = torch.zeros((bsz, SEQ_LEN), device=device, dtype=torch.float32)
+            cos_kap[:, 1:-1] = (u_vec[:, :-1] * u_vec[:, 1:]).sum(dim=-1)
+            n1 = torch.linalg.cross(u_vec[:, :-2], u_vec[:, 1:-1], dim=-1)
+            n2 = torch.linalg.cross(u_vec[:, 1:-1], u_vec[:, 2:], dim=-1)
+            n1 = n1 / (torch.norm(n1, dim=-1, keepdim=True) + 1e-6)
+            n2 = n2 / (torch.norm(n2, dim=-1, keepdim=True) + 1e-6)
+            cos_tau = torch.zeros((bsz, SEQ_LEN), device=device, dtype=torch.float32)
+            sin_tau = torch.zeros((bsz, SEQ_LEN), device=device, dtype=torch.float32)
+            cos_tau[:, 1:-2] = (n1 * n2).sum(dim=-1)
+            sin_tau[:, 1:-2] = (torch.linalg.cross(n1, n2, dim=-1) * u_vec[:, 1:-1]).sum(dim=-1)
+
+            geom_mu = torch.stack(
+                [2.0 * burial_t - 1.0, cos_kap, 0.7 * cos_tau + 0.7 * sin_tau],
+                dim=-1,
+            )
+
+            c_lr = ((dmat < CONTACT_CUTOFF_ANGSTROM) & long_range_mask[None, :, :]).cpu().numpy().astype(np.uint8)
+            scaffolds[start:end] = xyz.cpu().numpy()
+            burial_all[start:end] = burial_t.cpu().numpy()
+            geom_mu_all[start:end] = geom_mu.cpu().numpy()
+            contacts_packed_all[start:end] = np.packbits(c_lr, axis=-1)
+
+    return scaffolds, burial_all, geom_mu_all, contacts_packed_all
+
+
+def unpack_family_contact_maps(contacts_packed: np.ndarray, family_ids: np.ndarray | None = None) -> np.ndarray:
+    """Unpack bit-packed ``uint8[..., 256, 32]`` contact maps into ``uint8[..., 256, 256]``."""
+    sub = contacts_packed if family_ids is None else contacts_packed[family_ids]
+    return np.unpackbits(sub, axis=-1)
+
+
+def _build_family_hamiltonians(
+    cfg: HamiltonianConfig,
+    rng: np.random.Generator,
+    *,
+    blocks_3mer: np.ndarray,
+    blocks_4mer: np.ndarray,
+    blocks_5mer: np.ndarray,
+    scaffolds_xyz: np.ndarray,
+    burial: np.ndarray,
+    local_geom_mu: np.ndarray,
+    contacts_packed: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Construct ``site_fields`` and block-disjoint 3D ``contact_couplings`` across all 4,608 families."""
+    n_fam = scaffolds_xyz.shape[0]
+
+    # Map every sequence position 0..255 to (block_id in 0..47 or -1 for chord, rel_pos)
+    pos_to_block = np.full(SEQ_LEN, -1, dtype=np.int16)
+    pos_to_rel = np.full(SEQ_LEN, -1, dtype=np.int8)
+    all_blocks: list[np.ndarray] = []
+    for b_idx in range(N_BLOCKS_PER_ORDER):
+        all_blocks.append(blocks_3mer[b_idx])
+    for b_idx in range(N_BLOCKS_PER_ORDER):
+        all_blocks.append(blocks_4mer[b_idx])
+    for b_idx in range(N_BLOCKS_PER_ORDER):
+        all_blocks.append(blocks_5mer[b_idx])
+    for blk_id, pos_arr in enumerate(all_blocks):
+        for r_idx, p in enumerate(pos_arr):
+            pos_to_block[int(p)] = blk_id
+            pos_to_rel[int(p)] = r_idx
+
+    # 1) Geometric amino-acid site fields from burial + secondary curvature/torsion (zero-mean across AAs)
+    hydro = AA_PHYSCHEM_20X3[:, 0].copy()
+    hydro -= hydro.mean()
+    vol = AA_PHYSCHEM_20X3[:, 1].copy()
+    vol -= vol.mean()
+    pol = AA_PHYSCHEM_20X3[:, 2].copy()
+    pol -= pol.mean()
+
+    # Helix / turn / strand propensities (zero-mean across 20 AAs)
+    w_geom = np.stack([hydro, 0.65 * vol - 0.45 * pol, 0.55 * pol + 0.35 * hydro], axis=0)  # [3, 20]
+    w_geom -= w_geom.mean(axis=-1, keepdims=True)
+
+    # local_geom_mu[:, :, 0] = 2*burial - 1 (zero-centered across buried/exposed)
+    geom_centered = local_geom_mu - local_geom_mu.mean(axis=(0, 1), keepdims=True)
+    scales = np.array([cfg.beta_burial, cfg.beta_secondary, cfg.beta_secondary], dtype=np.float32)
+    h_geom = -np.einsum("nld,da->nla", geom_centered * scales[None, None, :], w_geom).astype(np.float32)
+
+    # 2) Sparse family-specific evolutionary conservation fields (zero-mean across 20 AAs)
+    active_mask = (rng.random((n_fam, SEQ_LEN)) < cfg.site_sparse_prob).astype(np.float32)
+    raw_sparse = rng.standard_normal((n_fam, SEQ_LEN, VOCAB_AA)).astype(np.float32)
+    raw_sparse -= raw_sparse.mean(axis=-1, keepdims=True)
+    site_fields = h_geom + cfg.beta_site_sparse * active_mask[:, :, None] * raw_sparse
+
+    # 3) Disjoint long-range 3D contact couplings along C_{ij} = 1 (at most 1 edge per local block)
+    # Biophysical pairwise contact potential template (hydrophobic attraction + opposite-charge salt bridges)
+    charge = np.zeros(VOCAB_AA, dtype=np.float32)
+    for ch, val in (("D", -1.0), ("E", -1.0), ("K", 1.0), ("R", 1.0), ("H", 0.4)):
+        charge[AA20.index(ch)] = val
+    base_pair = (
+        -0.55 * np.outer(hydro, hydro)
+        + 0.45 * np.outer(charge, charge)
+        + 0.18 * np.outer(vol, vol)
+    ).astype(np.float32)
+    base_pair = _zero_sum_marginalize_nd(base_pair)
+
+    contact_edges = np.full((n_fam, MAX_COUPLED_CONTACTS_PER_FAMILY, 2), -1, dtype=np.int16)
+    contact_block_ids = np.full((n_fam, MAX_COUPLED_CONTACTS_PER_FAMILY, 2), -1, dtype=np.int16)
+    contact_rel_pos = np.full((n_fam, MAX_COUPLED_CONTACTS_PER_FAMILY, 2), -1, dtype=np.int8)
+    contact_couplings = np.zeros(
+        (n_fam, MAX_COUPLED_CONTACTS_PER_FAMILY, VOCAB_AA, VOCAB_AA), dtype=np.float32
+    )
+
+    non_chord_mask = pos_to_block >= 0
+    ii, jj = np.triu_indices(SEQ_LEN, k=CONTACT_MIN_SEQ_SEP)
+    valid_pair_slots = non_chord_mask[ii] & non_chord_mask[jj] & (pos_to_block[ii] != pos_to_block[jj])
+    cand_i = ii[valid_pair_slots]
+    cand_j = jj[valid_pair_slots]
+
+    for m in range(n_fam):
+        cmap = unpack_family_contact_maps(contacts_packed[m : m + 1])[0]
+        active = cmap[cand_i, cand_j] == 1
+        ai = cand_i[active]
+        aj = cand_j[active]
+        if ai.size == 0:
+            continue
+        # Rank candidate contacts by shortest 3D Euclidean distance
+        diff = scaffolds_xyz[m, ai] - scaffolds_xyz[m, aj]
+        dists = np.linalg.norm(diff, axis=-1)
+        order = np.argsort(dists)
+        used_blocks: set[int] = set()
+        slot = 0
+        for idx_ord in order:
+            pi = int(ai[idx_ord])
+            pj = int(aj[idx_ord])
+            bi = int(pos_to_block[pi])
+            bj = int(pos_to_block[pj])
+            if bi in used_blocks or bj in used_blocks:
+                continue
+            used_blocks.add(bi)
+            used_blocks.add(bj)
+            contact_edges[m, slot, 0] = pi
+            contact_edges[m, slot, 1] = pj
+            contact_block_ids[m, slot, 0] = bi
+            contact_block_ids[m, slot, 1] = bj
+            contact_rel_pos[m, slot, 0] = pos_to_rel[pi]
+            contact_rel_pos[m, slot, 1] = pos_to_rel[pj]
+
+            dist_weight = float(np.clip((CONTACT_CUTOFF_ANGSTROM - dists[idx_ord]) / 3.0 + 0.55, 0.5, 1.45))
+            coev = rng.standard_normal((VOCAB_AA, VOCAB_AA)).astype(np.float32) * 0.42
+            coev = 0.5 * (coev + coev.T)
+            j_mat = cfg.beta_contact * dist_weight * _zero_sum_marginalize_nd(base_pair + coev)
+            contact_couplings[m, slot] = j_mat
+            slot += 1
+            if slot >= MAX_COUPLED_CONTACTS_PER_FAMILY:
+                break
+
+    return site_fields, contact_edges, contact_block_ids, contact_rel_pos, contact_couplings
+
+
+class ExactBlockTreeSolver:
+    """GPU-vectorized exact partition function, exact likelihood, and exact ancestral sampler."""
+
+    def __init__(self, ham: SyntheticHamiltonian, device: torch.device | str = "cpu") -> None:
+        self.ham = ham
+        self.device = torch.device(device)
+
+        self.c5 = torch.tensor(AA_TO_CLASS5_NP, dtype=torch.long, device=self.device)
+        self.c4 = torch.tensor(AA_TO_CLASS4_NP, dtype=torch.long, device=self.device)
+        # Class-5 membership index table [5, 4] (exact 4 AAs per class)
+        c5_members = np.stack([np.flatnonzero(AA_TO_CLASS5_NP == k) for k in range(5)], axis=0)
+        self.c5_members = torch.tensor(c5_members, dtype=torch.long, device=self.device)
+
+        self.chords = torch.tensor(ham.multihop_chords, dtype=torch.long, device=self.device)
+        self.blocks_3mer = torch.tensor(ham.blocks_3mer, dtype=torch.long, device=self.device)
+        self.blocks_4mer = torch.tensor(ham.blocks_4mer, dtype=torch.long, device=self.device)
+        self.blocks_5mer = torch.tensor(ham.blocks_5mer, dtype=torch.long, device=self.device)
+
+        self.e_3mer = torch.tensor(ham.e_3mer, dtype=torch.float64, device=self.device)
+        self.e_4mer_c5 = torch.tensor(ham.e_4mer_c5, dtype=torch.float64, device=self.device)
+        self.e_5mer_c5 = torch.tensor(ham.e_5mer_c5, dtype=torch.float64, device=self.device)
+
+        self.g1_table = torch.tensor(ham.g1_table, dtype=torch.long, device=self.device)
+        self.g2_table = torch.tensor(ham.g2_table, dtype=torch.long, device=self.device)
+        self.g3_perm = torch.tensor(ham.g3_perm, dtype=torch.long, device=self.device)
+        self.e_hop1_pair = torch.tensor(ham.e_hop1_pair, dtype=torch.float64, device=self.device)
+        self.e_hop3_target = torch.tensor(ham.e_hop3_target, dtype=torch.float64, device=self.device)
+
+        # Precompute indicator masks for chord DP: [16, 4_u1, 20, 20] and [16, 4_u2, 4_u1, 20]
+        u_vals = torch.arange(4, device=self.device)
+        self.g1_mask = self.g1_table[:, None, :, :] == u_vals[None, :, None, None]
+        self.g2_mask = self.g2_table[:, None, :, :] == u_vals[None, :, None, None]
+
+        # Precompute flattened coarse tuple grids for 4-mer [625, 4] and 5-mer [3125, 5]
+        g4 = torch.cartesian_prod(*([torch.arange(5, device=self.device)] * 4))
+        g5 = torch.cartesian_prod(*([torch.arange(5, device=self.device)] * 5))
+        self.grid4 = g4  # [625, 4]
+        self.grid5 = g5  # [3125, 5]
+        self.e_4mer_flat = self.e_4mer_c5.reshape(N_BLOCKS_PER_ORDER, 625)
+        self.e_5mer_flat = self.e_5mer_c5.reshape(N_BLOCKS_PER_ORDER, 3125)
+
+    @torch.no_grad()
+    def compute_log_z_from_fields(
+        self,
+        site_fields: torch.Tensor,
+        contact_block_ids: torch.Tensor | None = None,
+        contact_rel_pos: torch.Tensor | None = None,
+        contact_couplings: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Compute exact analytical ``log Z`` in ``float64`` for batch ``B`` of site fields ``[B, 256, 20]``."""
+        h = site_fields.to(device=self.device, dtype=torch.float64)
+        bsz = h.shape[0]
+
+        # 1) Exact 16 x 3-hop chords log Z: sum_{u1, u2} via tree elimination
+        h_c = h[:, self.chords, :]  # [B, 16, 4, 20]
+        # Pair (i_0, i_1) energy: [B, 16, 20, 20]
+        neg_e01 = -(h_c[:, :, 0, :, None] + h_c[:, :, 1, None, :] + self.e_hop1_pair[None, :, :, :])
+        # Group by u1 in 0..3 -> log_w1 [B, 16, 4]
+        masked_01 = torch.where(
+            self.g1_mask[None, :, :, :, :],
+            neg_e01[:, :, None, :, :],
+            torch.full((1,), -1.0e30, dtype=torch.float64, device=self.device),
+        )
+        log_w1 = torch.logsumexp(masked_01.reshape(bsz, N_MULTIHOP_CHORDS, 4, 400), dim=-1)  # [B, 16, 4]
+
+        # Combine u1 with s_{i_2}: [B, 16, 4_u1, 20] -> group by u2 in 0..3 -> log_w2 [B, 16, 4]
+        neg_12 = log_w1[:, :, :, None] - h_c[:, :, 2, None, :]
+        masked_12 = torch.where(
+            self.g2_mask[None, :, :, :, :],
+            neg_12[:, :, None, :, :],
+            torch.full((1,), -1.0e30, dtype=torch.float64, device=self.device),
+        )
+        log_w2 = torch.logsumexp(masked_12.reshape(bsz, N_MULTIHOP_CHORDS, 4, 80), dim=-1)  # [B, 16, 4]
+
+        # Combine u2 with s_{i_3}: [B, 16, 4_u2, 20]
+        neg_23 = log_w2[:, :, :, None] - h_c[:, :, 3, None, :] - self.e_hop3_target[None, :, :, :]
+        log_z_chords = torch.logsumexp(neg_23.reshape(bsz, N_MULTIHOP_CHORDS, 80), dim=-1).sum(dim=-1)  # [B]
+
+        # 2) Compute per-block uncoupled log Z [B, 48] AND per-position marginal log Z_blk(s_r) [B, 48, 5, 20]
+        # Store marginal log Z_A(s_r) padded to max block length 5: [B, 48, 5, 20]
+        block_log_z_marginal = torch.full(
+            (bsz, N_LOCAL_BLOCKS, 5, VOCAB_AA), -1.0e30, dtype=torch.float64, device=self.device
+        )
+        block_log_z = torch.zeros((bsz, N_LOCAL_BLOCKS), dtype=torch.float64, device=self.device)
+
+        # (a) 3-mer blocks (indices 0..15): exact [B, 16, 20, 20, 20]
+        h3 = h[:, self.blocks_3mer, :]  # [B, 16, 3, 20]
+        neg_e3 = -(
+            self.e_3mer[None, :, :, :, :]
+            + h3[:, :, 0, :, None, None]
+            + h3[:, :, 1, None, :, None]
+            + h3[:, :, 2, None, None, :]
+        )
+        block_log_z[:, 0:16] = torch.logsumexp(neg_e3.reshape(bsz, 16, 8000), dim=-1)
+        block_log_z_marginal[:, 0:16, 0, :] = torch.logsumexp(neg_e3, dim=(3, 4))
+        block_log_z_marginal[:, 0:16, 1, :] = torch.logsumexp(neg_e3, dim=(2, 4))
+        block_log_z_marginal[:, 0:16, 2, :] = torch.logsumexp(neg_e3, dim=(2, 3))
+
+        # Helper: log class-5 weights [B, n_blk, len_blk, 5] = log sum_{a in c5(k)} exp(-h[a])
+        h4 = h[:, self.blocks_4mer, :]  # [B, 16, 4, 20]
+        log_c4 = torch.logsumexp(-h4[:, :, :, self.c5_members], dim=-1)  # [B, 16, 4, 5]
+        neg_e4_c = (
+            -self.e_4mer_flat[None, :, :]
+            + log_c4[:, :, 0, self.grid4[:, 0]]
+            + log_c4[:, :, 1, self.grid4[:, 1]]
+            + log_c4[:, :, 2, self.grid4[:, 2]]
+            + log_c4[:, :, 3, self.grid4[:, 3]]
+        )  # [B, 16, 625]
+        block_log_z[:, 16:32] = torch.logsumexp(neg_e4_c, dim=-1)
+        neg_e4_nd = neg_e4_c.reshape(bsz, 16, 5, 5, 5, 5)
+        for r in range(4):
+            sum_dims = tuple(d for d in (2, 3, 4, 5) if d != 2 + r)
+            # Marginal over the other 3 coarse variables -> [B, 16, 5], subtract own log_c4[:, :, r] & add -h4
+            log_env_c = torch.logsumexp(neg_e4_nd, dim=sum_dims) - log_c4[:, :, r, :]
+            block_log_z_marginal[:, 16:32, r, :] = log_env_c[:, :, self.c5] - h4[:, :, r, :]
+
+        # (c) 5-mer blocks (indices 32..47): [B, 16, 3125]
+        h5 = h[:, self.blocks_5mer, :]  # [B, 16, 5, 20]
+        log_c5 = torch.logsumexp(-h5[:, :, :, self.c5_members], dim=-1)  # [B, 16, 5, 5]
+        neg_e5_c = (
+            -self.e_5mer_flat[None, :, :]
+            + log_c5[:, :, 0, self.grid5[:, 0]]
+            + log_c5[:, :, 1, self.grid5[:, 1]]
+            + log_c5[:, :, 2, self.grid5[:, 2]]
+            + log_c5[:, :, 3, self.grid5[:, 3]]
+            + log_c5[:, :, 4, self.grid5[:, 4]]
+        )  # [B, 16, 3125]
+        block_log_z[:, 32:48] = torch.logsumexp(neg_e5_c, dim=-1)
+        neg_e5_nd = neg_e5_c.reshape(bsz, 16, 5, 5, 5, 5, 5)
+        for r in range(5):
+            sum_dims = tuple(d for d in (2, 3, 4, 5, 6) if d != 2 + r)
+            log_env_c = torch.logsumexp(neg_e5_nd, dim=sum_dims) - log_c5[:, :, r, :]
+            block_log_z_marginal[:, 32:48, r, :] = log_env_c[:, :, self.c5] - h5[:, :, r, :]
+
+        total_log_z = log_z_chords + block_log_z.sum(dim=-1)
+        if contact_block_ids is None or contact_rel_pos is None or contact_couplings is None:
+            return total_log_z
+
+        # 3) Exact adjustment for disjoint inter-block contact edges:
+        # Each active edge (A, rA) -- (B, rB) replaces (log Z_A + log Z_B) with
+        # log sum_{a, b} exp(log Z_A(a) + log Z_B(b) - J(a, b)).
+        blk_ids = contact_block_ids.to(device=self.device, dtype=torch.long)  # [B, K, 2]
+        rel_ids = contact_rel_pos.to(device=self.device, dtype=torch.long)    # [B, K, 2]
+        j_coup = contact_couplings.to(device=self.device, dtype=torch.float64)  # [B, K, 20, 20]
+
+        active = blk_ids[:, :, 0] >= 0  # [B, K]
+        safe_blk = blk_ids.clamp(min=0)
+        safe_rel = rel_ids.clamp(min=0)
+
+        b_arange = torch.arange(bsz, device=self.device)[:, None]
+        log_za_vec = block_log_z_marginal[b_arange, safe_blk[:, :, 0], safe_rel[:, :, 0], :]  # [B, K, 20]
+        log_zb_vec = block_log_z_marginal[b_arange, safe_blk[:, :, 1], safe_rel[:, :, 1], :]  # [B, K, 20]
+        log_za_tot = block_log_z[b_arange, safe_blk[:, :, 0]]  # [B, K]
+        log_zb_tot = block_log_z[b_arange, safe_blk[:, :, 1]]  # [B, K]
+
+        joint_pair = log_za_vec[:, :, :, None] + log_zb_vec[:, :, None, :] - j_coup
+        log_z_ab = torch.logsumexp(joint_pair.reshape(bsz, -1, 400), dim=-1)  # [B, K]
+        delta_edge = torch.where(active, log_z_ab - log_za_tot - log_zb_tot, torch.zeros_like(log_z_ab))
+        return total_log_z + delta_edge.sum(dim=-1)
+
+    @torch.no_grad()
+    def compute_universal_energy(self, sequences: torch.Tensor) -> torch.Tensor:
+        """Compute exact universal energy ``E_univ(S)`` in ``float64`` for ``sequences [N, 256]``."""
+        seqs = sequences.to(device=self.device, dtype=torch.long)
+        n_seq = seqs.shape[0]
+        b_idx3 = torch.arange(N_BLOCKS_PER_ORDER, device=self.device)[None, :]
+
+        # 3-mer
+        s3 = seqs[:, self.blocks_3mer]  # [N, 16, 3]
+        e3 = self.e_3mer[b_idx3, s3[:, :, 0], s3[:, :, 1], s3[:, :, 2]].sum(dim=-1)
+
+        # 4-mer
+        s4 = self.c5[seqs[:, self.blocks_4mer]]  # [N, 16, 4]
+        e4 = self.e_4mer_c5[b_idx3, s4[:, :, 0], s4[:, :, 1], s4[:, :, 2], s4[:, :, 3]].sum(dim=-1)
+
+        # 5-mer
+        s5 = self.c5[seqs[:, self.blocks_5mer]]  # [N, 16, 5]
+        e5 = self.e_5mer_c5[
+            b_idx3, s5[:, :, 0], s5[:, :, 1], s5[:, :, 2], s5[:, :, 3], s5[:, :, 4]
+        ].sum(dim=-1)
+
+        # 3-hop chords
+        sc = seqs[:, self.chords]  # [N, 16, 4]
+        q_idx = torch.arange(N_MULTIHOP_CHORDS, device=self.device)[None, :]
+        u1 = self.g1_table[q_idx, sc[:, :, 0], sc[:, :, 1]]
+        u2 = self.g2_table[q_idx, u1, sc[:, :, 2]]
+        e_c = (
+            self.e_hop1_pair[q_idx, sc[:, :, 0], sc[:, :, 1]]
+            + self.e_hop3_target[q_idx, u2, sc[:, :, 3]]
+        ).sum(dim=-1)
+
+        return (e3 + e4 + e5 + e_c).reshape(n_seq)
+
+    @torch.no_grad()
+    def compute_family_energy(
+        self,
+        sequences: torch.Tensor,
+        family_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute exact paired ``E_true^{(m_n)}(S_n)`` for ``sequences [N, 256]`` and ``family_ids [N]``."""
+        seqs = sequences.to(device=self.device, dtype=torch.long)
+        fids = family_ids.to(dtype=torch.long).cpu().numpy()
+        e_univ = self.compute_universal_energy(seqs)
+
+        h_batch = torch.tensor(self.ham.site_fields[fids], dtype=torch.float64, device=self.device)
+        e_sites = h_batch.gather(dim=-1, index=seqs[:, :, None]).squeeze(-1).sum(dim=-1)
+
+        edges = torch.tensor(self.ham.contact_edges[fids], dtype=torch.long, device=self.device)
+        coups = torch.tensor(self.ham.contact_couplings[fids], dtype=torch.float64, device=self.device)
+        active = edges[:, :, 0] >= 0
+        safe_edges = edges.clamp(min=0)
+        si = seqs.gather(dim=1, index=safe_edges[:, :, 0])  # [N, K]
+        sj = seqs.gather(dim=1, index=safe_edges[:, :, 1])  # [N, K]
+        n_arange = torch.arange(seqs.shape[0], device=self.device)[:, None]
+        k_arange = torch.arange(MAX_COUPLED_CONTACTS_PER_FAMILY, device=self.device)[None, :]
+        j_vals = coups[n_arange, k_arange, si, sj]
+        e_contacts = torch.where(active, j_vals, torch.zeros_like(j_vals)).sum(dim=-1)
+
+        return e_univ + e_sites + e_contacts
+
+    @torch.no_grad()
+    def compute_all_families_nll_bits_per_res(
+        self,
+        sequences: torch.Tensor,
+        *,
+        family_range: tuple[int, int] = (0, M_SEEN_FAMILIES),
+        fam_chunk_size: int = 512,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Evaluate exact ``(E_true^{(m)}(S) + log Z^{(m)}) / (L ln 2)`` across ``m in [f_lo, f_hi)``.
+
+        Returns ``(best_nll_bits_per_res, mixture_nll_bits_per_res, best_family_ids)``.
+        """
+        seqs = sequences.to(device=self.device, dtype=torch.long)
+        n_seq = seqs.shape[0]
+        f_lo, f_hi = int(family_range[0]), int(family_range[1])
+        n_fams = f_hi - f_lo
+        if n_fams <= 0:
+            raise ValueError(f"Empty family_range={family_range}")
+
+        e_univ = self.compute_universal_energy(seqs)  # [N]
+        one_hot = torch.nn.functional.one_hot(seqs, num_classes=VOCAB_AA).to(torch.float32)
+        one_hot_flat = one_hot.reshape(n_seq, SEQ_LEN * VOCAB_AA)
+
+        all_nll_nats = torch.empty((n_seq, n_fams), dtype=torch.float64, device=self.device)
+        k_arange = torch.arange(MAX_COUPLED_CONTACTS_PER_FAMILY, device=self.device)[None, :, None]
+
+        for start in range(f_lo, f_hi, fam_chunk_size):
+            end = min(f_hi, start + fam_chunk_size)
+            c_sz = end - start
+            # Fast GEMM for site fields: [N, 5120] @ [5120, c_sz]
+            h_mat = torch.tensor(
+                self.ham.site_fields[start:end].reshape(c_sz, SEQ_LEN * VOCAB_AA).T,
+                dtype=torch.float32,
+                device=self.device,
+            )
+            e_site_chunk = (one_hot_flat @ h_mat).to(torch.float64)  # [N, c_sz]
+
+            # Vectorized gather for up to 20 pairwise contacts per family
+            edges_c = torch.tensor(self.ham.contact_edges[start:end], dtype=torch.long, device=self.device)  # [c_sz, K, 2]
+            coups_c = torch.tensor(
+                self.ham.contact_couplings[start:end], dtype=torch.float32, device=self.device
+            )  # [c_sz, K, 20, 20]
+            active_c = edges_c[:, :, 0] >= 0  # [c_sz, K]
+            safe_e = edges_c.clamp(min=0)
+            # seqs[:, safe_e[:, :, 0]] -> [N, c_sz, K] via flattened gather
+            si = seqs[:, safe_e[:, :, 0].reshape(-1)].reshape(n_seq, c_sz, MAX_COUPLED_CONTACTS_PER_FAMILY)
+            sj = seqs[:, safe_e[:, :, 1].reshape(-1)].reshape(n_seq, c_sz, MAX_COUPLED_CONTACTS_PER_FAMILY)
+            c_arange = torch.arange(c_sz, device=self.device)[:, None, None]
+            # Transpose [N, c_sz, K] -> [c_sz, K, N] for direct indexing into coups_c [c_sz, K, 20, 20]
+            si_t = si.permute(1, 2, 0)
+            sj_t = sj.permute(1, 2, 0)
+            j_val = coups_c[c_arange, k_arange, si_t, sj_t]  # [c_sz, K, N]
+            j_val = torch.where(active_c[:, :, None], j_val, torch.zeros_like(j_val))
+            e_cont_chunk = j_val.sum(dim=1).T.to(torch.float64)  # [N, c_sz]
+
+            log_z_c = torch.tensor(
+                self.ham.log_z_families[start:end], dtype=torch.float64, device=self.device
+            )[None, :]
+            all_nll_nats[:, start - f_lo : end - f_lo] = (
+                e_univ[:, None] + e_site_chunk + e_cont_chunk + log_z_c
+            )
+
+        best_nats, best_rel_idx = all_nll_nats.min(dim=-1)
+        best_family_ids = best_rel_idx + f_lo
+        log_mix_prob = torch.logsumexp(-all_nll_nats, dim=-1) - math.log(float(n_fams))
+        denom = float(SEQ_LEN) * LN2
+        return best_nats / denom, (-log_mix_prob) / denom, best_family_ids
+
+    @torch.no_grad()
+    def sample_equilibrium_sequences(
+        self,
+        family_ids: np.ndarray,
+        *,
+        seed: int,
+        batch_size: int = 4096,
+    ) -> np.ndarray:
+        """Draw exact zero-burn-in equilibrium ancestral samples ``uint8[N, 256]`` on GPU/CPU."""
+        n_total = int(family_ids.shape[0])
+        out = np.empty((n_total, SEQ_LEN), dtype=np.uint8)
+        gen = torch.Generator(device=self.device)
+        gen.manual_seed(int(seed))
+
+        for start in range(0, n_total, batch_size):
+            end = min(n_total, start + batch_size)
+            fids = family_ids[start:end]
+            out[start:end] = self._sample_batch(fids, gen)
+        return out
+
+    def _sample_categorical_2d(self, logits: torch.Tensor, gen: torch.Generator) -> torch.Tensor:
+        """Exact Gumbel-max categorical sampling over last dimension of ``logits [..., C]``."""
+        orig_shape = logits.shape[:-1]
+        n_cat = logits.shape[-1]
+        flat = logits.reshape(-1, n_cat)
+        u = torch.rand(flat.shape, dtype=torch.float64, device=self.device, generator=gen).clamp(
+            1.0e-15, 1.0 - 1.0e-15
+        )
+        gumbel = -torch.log(-torch.log(u))
+        return (flat + gumbel).argmax(dim=-1).reshape(orig_shape)
+
+    @torch.no_grad()
+    def _sample_batch(self, fids: np.ndarray, gen: torch.Generator) -> np.ndarray:
+        bsz = int(fids.shape[0])
+        h = torch.tensor(self.ham.site_fields[fids], dtype=torch.float64, device=self.device)  # [B, 256, 20]
+        seqs = torch.zeros((bsz, SEQ_LEN), dtype=torch.long, device=self.device)
+        b_arange = torch.arange(bsz, device=self.device)
+
+        # 1) Ancestral sampling of 16 x 3-hop chords: sample (u2, s_i3) -> (u1, s_i2) -> (s_i0, s_i1)
+        h_c = h[:, self.chords, :]  # [B, 16, 4, 20]
+        neg_e01 = -(h_c[:, :, 0, :, None] + h_c[:, :, 1, None, :] + self.e_hop1_pair[None, :, :, :])
+        masked_01 = torch.where(
+            self.g1_mask[None, :, :, :, :],
+            neg_e01[:, :, None, :, :],
+            torch.full((1,), -1.0e30, dtype=torch.float64, device=self.device),
+        )  # [B, 16, 4_u1, 20, 20]
+        log_w1 = torch.logsumexp(masked_01.reshape(bsz, N_MULTIHOP_CHORDS, 4, 400), dim=-1)
+
+        neg_12 = log_w1[:, :, :, None] - h_c[:, :, 2, None, :]
+        masked_12 = torch.where(
+            self.g2_mask[None, :, :, :, :],
+            neg_12[:, :, None, :, :],
+            torch.full((1,), -1.0e30, dtype=torch.float64, device=self.device),
+        )  # [B, 16, 4_u2, 4_u1, 20]
+        log_w2 = torch.logsumexp(masked_12.reshape(bsz, N_MULTIHOP_CHORDS, 4, 80), dim=-1)
+
+        neg_23 = log_w2[:, :, :, None] - h_c[:, :, 3, None, :] - self.e_hop3_target[None, :, :, :]
+        idx_23 = self._sample_categorical_2d(neg_23.reshape(bsz, N_MULTIHOP_CHORDS, 80), gen)
+        u2_samp = idx_23 // VOCAB_AA
+        s3_samp = idx_23 % VOCAB_AA
+
+        q_arange = torch.arange(N_MULTIHOP_CHORDS, device=self.device)[None, :]
+        b_grid = b_arange[:, None]
+        logits_12 = masked_12[b_grid, q_arange, u2_samp].reshape(bsz, N_MULTIHOP_CHORDS, 80)
+        idx_12 = self._sample_categorical_2d(logits_12, gen)
+        u1_samp = idx_12 // VOCAB_AA
+        s2_samp = idx_12 % VOCAB_AA
+
+        logits_01 = masked_01[b_grid, q_arange, u1_samp].reshape(bsz, N_MULTIHOP_CHORDS, 400)
+        idx_01 = self._sample_categorical_2d(logits_01, gen)
+        s0_samp = idx_01 // VOCAB_AA
+        s1_samp = idx_01 % VOCAB_AA
+
+        seqs[:, self.chords[:, 0]] = s0_samp
+        seqs[:, self.chords[:, 1]] = s1_samp
+        seqs[:, self.chords[:, 2]] = s2_samp
+        seqs[:, self.chords[:, 3]] = s3_samp
+
+        # 2) Compute per-block marginal log Z_blk(s_r) [B, 48, 5, 20] so coupled contacts sample first
+        block_log_z_marginal = torch.full(
+            (bsz, N_LOCAL_BLOCKS, 5, VOCAB_AA), -1.0e30, dtype=torch.float64, device=self.device
+        )
+
+        h3 = h[:, self.blocks_3mer, :]  # [B, 16, 3, 20]
+        neg_e3 = -(
+            self.e_3mer[None, :, :, :, :]
+            + h3[:, :, 0, :, None, None]
+            + h3[:, :, 1, None, :, None]
+            + h3[:, :, 2, None, None, :]
+        )
+        block_log_z_marginal[:, 0:16, 0, :] = torch.logsumexp(neg_e3, dim=(3, 4))
+        block_log_z_marginal[:, 0:16, 1, :] = torch.logsumexp(neg_e3, dim=(2, 4))
+        block_log_z_marginal[:, 0:16, 2, :] = torch.logsumexp(neg_e3, dim=(2, 3))
+
+        h4 = h[:, self.blocks_4mer, :]
+        log_c4 = torch.logsumexp(-h4[:, :, :, self.c5_members], dim=-1)
+        neg_e4_c = (
+            -self.e_4mer_flat[None, :, :]
+            + log_c4[:, :, 0, self.grid4[:, 0]]
+            + log_c4[:, :, 1, self.grid4[:, 1]]
+            + log_c4[:, :, 2, self.grid4[:, 2]]
+            + log_c4[:, :, 3, self.grid4[:, 3]]
+        )
+        neg_e4_nd = neg_e4_c.reshape(bsz, 16, 5, 5, 5, 5)
+        for r in range(4):
+            sum_dims = tuple(d for d in (2, 3, 4, 5) if d != 2 + r)
+            log_env_c = torch.logsumexp(neg_e4_nd, dim=sum_dims) - log_c4[:, :, r, :]
+            block_log_z_marginal[:, 16:32, r, :] = log_env_c[:, :, self.c5] - h4[:, :, r, :]
+
+        h5 = h[:, self.blocks_5mer, :]
+        log_c5 = torch.logsumexp(-h5[:, :, :, self.c5_members], dim=-1)
+        neg_e5_c = (
+            -self.e_5mer_flat[None, :, :]
+            + log_c5[:, :, 0, self.grid5[:, 0]]
+            + log_c5[:, :, 1, self.grid5[:, 1]]
+            + log_c5[:, :, 2, self.grid5[:, 2]]
+            + log_c5[:, :, 3, self.grid5[:, 3]]
+            + log_c5[:, :, 4, self.grid5[:, 4]]
+        )
+        neg_e5_nd = neg_e5_c.reshape(bsz, 16, 5, 5, 5, 5, 5)
+        for r in range(5):
+            sum_dims = tuple(d for d in (2, 3, 4, 5, 6) if d != 2 + r)
+            log_env_c = torch.logsumexp(neg_e5_nd, dim=sum_dims) - log_c5[:, :, r, :]
+            block_log_z_marginal[:, 32:48, r, :] = log_env_c[:, :, self.c5] - h5[:, :, r, :]
+
+        # 3) Sample coupled contact endpoints (S_i, S_j) jointly from exact 20x20 block-marginal posterior
+        pinned_rel = torch.full((bsz, N_LOCAL_BLOCKS), -1, dtype=torch.long, device=self.device)
+        pinned_aa = torch.full((bsz, N_LOCAL_BLOCKS), -1, dtype=torch.long, device=self.device)
+
+        blk_ids = torch.tensor(self.ham.contact_block_ids[fids], dtype=torch.long, device=self.device)
+        rel_ids = torch.tensor(self.ham.contact_rel_pos[fids], dtype=torch.long, device=self.device)
+        j_coup = torch.tensor(self.ham.contact_couplings[fids], dtype=torch.float64, device=self.device)
+
+        active = blk_ids[:, :, 0] >= 0
+        safe_blk = blk_ids.clamp(min=0)
+        safe_rel = rel_ids.clamp(min=0)
+        log_za_vec = block_log_z_marginal[b_grid, safe_blk[:, :, 0], safe_rel[:, :, 0], :]
+        log_zb_vec = block_log_z_marginal[b_grid, safe_blk[:, :, 1], safe_rel[:, :, 1], :]
+        joint_pair = log_za_vec[:, :, :, None] + log_zb_vec[:, :, None, :] - j_coup
+        pair_idx = self._sample_categorical_2d(
+            joint_pair.reshape(bsz, MAX_COUPLED_CONTACTS_PER_FAMILY, 400), gen
+        )
+        aa_a = pair_idx // VOCAB_AA
+        aa_b = pair_idx % VOCAB_AA
+
+        for k in range(MAX_COUPLED_CONTACTS_PER_FAMILY):
+            act_k = active[:, k]
+            if not bool(act_k.any()):
+                continue
+            rows = b_arange[act_k]
+            ba = safe_blk[act_k, k, 0]
+            bb = safe_blk[act_k, k, 1]
+            pinned_rel[rows, ba] = safe_rel[act_k, k, 0]
+            pinned_aa[rows, ba] = aa_a[act_k, k]
+            pinned_rel[rows, bb] = safe_rel[act_k, k, 1]
+            pinned_aa[rows, bb] = aa_b[act_k, k]
+
+        # 4) Condition each local block on its optional single pinned residue via -1e30 energy mask!
+        # Since pinning (r, aa) simply masks h_block[b, blk, r, != aa] = +1e30, exact sampling is unified!
+        aa_grid = torch.arange(VOCAB_AA, device=self.device)[None, None, None, :]
+
+        # (a) Sample 3-mer blocks (0..15)
+        r3_grid = torch.arange(3, device=self.device)[None, None, :, None]
+        pin_r3 = pinned_rel[:, 0:16, None, None]
+        pin_a3 = pinned_aa[:, 0:16, None, None]
+        mask_pin3 = (pin_r3 >= 0) & (r3_grid == pin_r3) & (aa_grid != pin_a3)
+        h3_cond = torch.where(mask_pin3, torch.full_like(h3, 1.0e25), h3)
+        logits_3 = -(
+            self.e_3mer[None, :, :, :, :]
+            + h3_cond[:, :, 0, :, None, None]
+            + h3_cond[:, :, 1, None, :, None]
+            + h3_cond[:, :, 2, None, None, :]
+        ).reshape(bsz, 16, 8000)
+        idx3 = self._sample_categorical_2d(logits_3, gen)
+        seqs[:, self.blocks_3mer[:, 0]] = idx3 // 400
+        seqs[:, self.blocks_3mer[:, 1]] = (idx3 // 20) % 20
+        seqs[:, self.blocks_3mer[:, 2]] = idx3 % 20
+
+        # (b) Sample 4-mer blocks (16..31): first sample coarse 5^4 tuple, then fine AA within each class
+        r4_grid = torch.arange(4, device=self.device)[None, None, :, None]
+        pin_r4 = pinned_rel[:, 16:32, None, None]
+        pin_a4 = pinned_aa[:, 16:32, None, None]
+        mask_pin4 = (pin_r4 >= 0) & (r4_grid == pin_r4) & (aa_grid != pin_a4)
+        h4_cond = torch.where(mask_pin4, torch.full_like(h4, 1.0e25), h4)
+        log_c4_cond = torch.logsumexp(-h4_cond[:, :, :, self.c5_members], dim=-1)  # [B, 16, 4, 5]
+        logits_4c = (
+            -self.e_4mer_flat[None, :, :]
+            + log_c4_cond[:, :, 0, self.grid4[:, 0]]
+            + log_c4_cond[:, :, 1, self.grid4[:, 1]]
+            + log_c4_cond[:, :, 2, self.grid4[:, 2]]
+            + log_c4_cond[:, :, 3, self.grid4[:, 3]]
+        )
+        idx4_c = self._sample_categorical_2d(logits_4c, gen)  # [B, 16] in 0..624
+        chosen_c4 = self.grid4[idx4_c]  # [B, 16, 4] in 0..4
+        members4 = self.c5_members[chosen_c4]  # [B, 16, 4, 4]
+        fine_logits4 = -h4_cond.gather(dim=-1, index=members4)  # [B, 16, 4, 4]
+        fine_choice4 = self._sample_categorical_2d(fine_logits4, gen)  # [B, 16, 4] in 0..3
+        s4_out = members4.gather(dim=-1, index=fine_choice4[:, :, :, None]).squeeze(-1)
+        for r in range(4):
+            seqs[:, self.blocks_4mer[:, r]] = s4_out[:, :, r]
+
+        # (c) Sample 5-mer blocks (32..47)
+        r5_grid = torch.arange(5, device=self.device)[None, None, :, None]
+        pin_r5 = pinned_rel[:, 32:48, None, None]
+        pin_a5 = pinned_aa[:, 32:48, None, None]
+        mask_pin5 = (pin_r5 >= 0) & (r5_grid == pin_r5) & (aa_grid != pin_a5)
+        h5_cond = torch.where(mask_pin5, torch.full_like(h5, 1.0e25), h5)
+        log_c5_cond = torch.logsumexp(-h5_cond[:, :, :, self.c5_members], dim=-1)
+        logits_5c = (
+            -self.e_5mer_flat[None, :, :]
+            + log_c5_cond[:, :, 0, self.grid5[:, 0]]
+            + log_c5_cond[:, :, 1, self.grid5[:, 1]]
+            + log_c5_cond[:, :, 2, self.grid5[:, 2]]
+            + log_c5_cond[:, :, 3, self.grid5[:, 3]]
+            + log_c5_cond[:, :, 4, self.grid5[:, 4]]
+        )
+        idx5_c = self._sample_categorical_2d(logits_5c, gen)
+        chosen_c5 = self.grid5[idx5_c]  # [B, 16, 5]
+        members5 = self.c5_members[chosen_c5]  # [B, 16, 5, 4]
+        fine_logits5 = -h5_cond.gather(dim=-1, index=members5)
+        fine_choice5 = self._sample_categorical_2d(fine_logits5, gen)
+        s5_out = members5.gather(dim=-1, index=fine_choice5[:, :, :, None]).squeeze(-1)
+        for r in range(5):
+            seqs[:, self.blocks_5mer[:, r]] = s5_out[:, :, r]
+
+        return seqs.cpu().numpy().astype(np.uint8)
+
+
+def compute_multihop_circuit_targets(
+    sequences: np.ndarray,
+    ham: SyntheticHamiltonian,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute exact ground-truth ``1-hop``, ``2-hop``, ``3-hop`` circuit labels.
+
+    Returns:
+      - ``hop1_chord``: ``uint8[N, 16]`` (values ``0..3`` at ``chords[:, 1]``)
+      - ``hop2_chord``: ``uint8[N, 16]`` (values ``0..3`` at ``chords[:, 2]``)
+      - ``hop3_chord``: ``uint8[N, 16]`` (values ``0..3`` at ``chords[:, 3]``)
+      - ``pos_labels``: ``int8[N, 3, 256]`` (``0..3`` at active hop positions, ``-1`` elsewhere)
+    """
+    seqs = np.asarray(sequences, dtype=np.int64)
+    n_seq = seqs.shape[0]
+    sc = seqs[:, ham.multihop_chords]  # [N, 16, 4]
+    q_idx = np.arange(N_MULTIHOP_CHORDS)[None, :]
+    u1 = ham.g1_table[q_idx, sc[:, :, 0], sc[:, :, 1]]  # uint8[N, 16]
+    u2 = ham.g2_table[q_idx, u1, sc[:, :, 2]]           # uint8[N, 16]
+    u3 = ham.g3_perm[q_idx, u2]                         # uint8[N, 16]
+
+    pos_labels = np.full((n_seq, 3, SEQ_LEN), -1, dtype=np.int8)
+    pos_labels[:, 0, ham.multihop_chords[:, 1]] = u1.astype(np.int8)
+    pos_labels[:, 1, ham.multihop_chords[:, 2]] = u2.astype(np.int8)
+    pos_labels[:, 2, ham.multihop_chords[:, 3]] = u3.astype(np.int8)
+    return u1, u2, u3, pos_labels
+
+
+def build_synthetic_hamiltonian(
+    config: HamiltonianConfig | None = None,
+    *,
+    n_families: int = M_TOTAL_FAMILIES,
+    device: torch.device | str = "cpu",
+) -> SyntheticHamiltonian:
+    """Build and analytically normalize the full ``SyntheticHamiltonian``."""
+    cfg = config or HamiltonianConfig()
+    dev = torch.device(device)
+    rng = np.random.Generator(np.random.PCG64(cfg.master_seed))
+
+    chords, b3, b4, b5 = _build_universal_topology(rng)
+    e3, e4, e5, g1, g2, g3, e_h1, e_h3 = _build_universal_potentials(cfg, rng)
+
+    scaffolds, burial, geom_mu, contacts_packed = generate_compact_3d_scaffolds(
+        n_families,
+        seed=cfg.master_seed + 101,
+        device=dev,
+    )
+    site_fields, c_edges, c_blks, c_rels, c_coups = _build_family_hamiltonians(
+        cfg,
+        rng,
+        blocks_3mer=b3,
+        blocks_4mer=b4,
+        blocks_5mer=b5,
+        scaffolds_xyz=scaffolds,
+        burial=burial,
+        local_geom_mu=geom_mu,
+        contacts_packed=contacts_packed,
+    )
+
+    # Instantiate temporary Hamiltonian with placeholder log_z, then solve exact float64 log_z!
+    ham = SyntheticHamiltonian(
+        config=cfg,
+        multihop_chords=chords,
+        blocks_3mer=b3,
+        blocks_4mer=b4,
+        blocks_5mer=b5,
+        e_3mer=e3,
+        e_4mer_c5=e4,
+        e_5mer_c5=e5,
+        g1_table=g1,
+        g2_table=g2,
+        g3_perm=g3,
+        e_hop1_pair=e_h1,
+        e_hop3_target=e_h3,
+        log_z_univ=0.0,
+        scaffolds_xyz=scaffolds,
+        burial=burial,
+        local_geom_mu=geom_mu,
+        contacts_packed=contacts_packed,
+        site_fields=site_fields,
+        contact_edges=c_edges,
+        contact_block_ids=c_blks,
+        contact_rel_pos=c_rels,
+        contact_couplings=c_coups,
+        log_z_families=np.zeros(n_families, dtype=np.float64),
+    )
+
+    solver = ExactBlockTreeSolver(ham, device=dev)
+    zero_field = torch.zeros((1, SEQ_LEN, VOCAB_AA), dtype=torch.float64, device=dev)
+    ham.log_z_univ = float(solver.compute_log_z_from_fields(zero_field).item())
+
+    log_z_fams = np.empty(n_families, dtype=np.float64)
+    chunk = 512
+    for start in range(0, n_families, chunk):
+        end = min(n_families, start + chunk)
+        lz = solver.compute_log_z_from_fields(
+            torch.tensor(site_fields[start:end], dtype=torch.float64, device=dev),
+            torch.tensor(c_blks[start:end], dtype=torch.long, device=dev),
+            torch.tensor(c_rels[start:end], dtype=torch.long, device=dev),
+            torch.tensor(c_coups[start:end], dtype=torch.float64, device=dev),
+        )
+        log_z_fams[start:end] = lz.cpu().numpy()
+    ham.log_z_families = log_z_fams
+    return ham
