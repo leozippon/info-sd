@@ -17,7 +17,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.capability.memory_theory.io_utils import write_json_with_sha256
 from src.capability.supply_demand.analysis import _canonical_objective, _safe_float
-from src.capability.supply_demand.spec import LOG2_20, assert_no_forbidden_infra_strings
+from src.capability.supply_demand.spec import assert_no_forbidden_infra_strings
 
 SCHEMA_VERSION = "multimodal_supply_demand_phase2_summary_v1"
 SCALE_ORDER = ("0.5m", "2m", "8m", "35m", "150m")
@@ -176,10 +176,195 @@ def _extract_filtered_external_eval(doc: Mapping[str, Any]) -> dict[str, Any] | 
     }
 
 
+def _extract_rescore_record(doc: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract compact decontaminated checkpoint rescore metrics (internal + filtered external)."""
+    tt_all = doc.get("three_tier_bits") or {}
+    tt = tt_all.get("native") or {}
+    tcal = tt_all.get("temperature_calibration") or {}
+    bext = tt_all.get("b_ext_diagnostics") or {}
+    ms = doc.get("megascale") or {}
+    ms_bs = ms.get("by_stratum") or {}
+    pg = doc.get("proteingym") or {}
+    ct = doc.get("contacts") or {}
+    ct_lr = ct.get("long_range_sep_ge_24") or {}
+    s2s = doc.get("seq_to_struct_readout") or {}
+    otb = doc.get("output_track_bits") or {}
+    otb_dec = otb.get("decomposition") or {}
+
+    h_uf = _safe_float(tt.get("H_unseen_fold"))
+    h_uf_cal = _safe_float(
+        tt.get("H_unseen_fold_cal")
+        if tt.get("H_unseen_fold_cal") is not None
+        else tcal.get("calibrated_bits_per_tok")
+    )
+    # Strictly NEVER substitute a proxy when Eq. (3b) Delta_cal is absent.
+    dcal = _safe_float(
+        tt.get("Delta_cal")
+        if tt.get("Delta_cal") is not None
+        else (
+            tcal.get("Delta_cal")
+            if tcal.get("Delta_cal") is not None
+            else tcal.get("calibration_excess_bits")
+        )
+    )
+    b_emp_raw = _safe_float(
+        bext.get("b_ext_vs_empty_bits_per_res")
+        if bext.get("b_ext_vs_empty_bits_per_res") is not None
+        else bext.get("b_ext_conditional_gain_bits_per_res")
+    )
+    b_emp_cal = _safe_float(
+        bext.get("b_ext_vs_empty_cal_bits_per_res")
+        if bext.get("b_ext_vs_empty_cal_bits_per_res") is not None
+        else bext.get("b_ext_conditional_gain_cal_bits_per_res")
+    )
+    b_shuf_raw = _safe_float(bext.get("b_ext_vs_shuffled_bits_per_res"))
+    b_shuf_cal = _safe_float(bext.get("b_ext_vs_shuffled_cal_bits_per_res"))
+
+    rec: dict[str, Any] = {
+        "checkpoint_epoch": int(doc.get("epoch", 0)),
+        "internal_scope": str(tt_all.get("benchmark_scope") or "internal_foldseek_unseen_fold"),
+        "H_train": _round_opt(_safe_float(tt.get("H_train"))),
+        "H_unseen_homolog": _round_opt(_safe_float(tt.get("H_unseen_homolog"))),
+        "H_unseen_fold": _round_opt(h_uf),
+        "H_unseen_fold_cal": _round_opt(h_uf_cal),
+        "Delta_cal": _round_opt(dcal),
+        "delta_h_univ": _round_opt(_safe_float(tt.get("delta_h_univ"))),
+        "delta_h_spec": _round_opt(_safe_float(tt.get("delta_h_spec"))),
+        "delta_h_res": _round_opt(_safe_float(tt.get("delta_h_res"))),
+        "b_ext_vs_empty_raw": _round_opt(b_emp_raw),
+        "b_ext_vs_empty_cal": _round_opt(b_emp_cal),
+        "b_ext_vs_shuffled_raw": _round_opt(b_shuf_raw),
+        "b_ext_vs_shuffled_cal": _round_opt(b_shuf_cal),
+        "external_scope": str(ms.get("benchmark_scope") or "external_downstream_filtered"),
+        "megascale_n_domains": ms.get("n_domains"),
+        "megascale_overall": _round_opt(_safe_float(ms.get("overall_spearman_mean"))),
+        "megascale_unseen_fold": _round_opt(_safe_float((ms_bs.get("unseen_fold_natural") or {}).get("spearman_mean"))),
+        "megascale_de_novo": _round_opt(_safe_float((ms_bs.get("de_novo_design") or {}).get("spearman_mean"))),
+        "proteingym_n_assays": pg.get("n_assays"),
+        "proteingym_assay": _round_opt(_safe_float(pg.get("assay_mean_spearman"))),
+    }
+    if ct_lr:
+        rec["contacts_lr_auroc"] = _round_opt(_safe_float(ct_lr.get("auroc")))
+        rec["contacts_lr_p_at_L"] = _round_opt(_safe_float(ct_lr.get("p_at_L")))
+    if s2s:
+        rec["seq2struct_3di_acc"] = _round_opt(_safe_float(s2s.get("three_di_accuracy")))
+    if otb_dec:
+        rec["delta_h_univ_X_given_S"] = _round_opt(_safe_float(otb_dec.get("delta_h_univ_X_given_S")))
+        rec["delta_h_univ_X_given_S_cal"] = _round_opt(_safe_float(otb_dec.get("delta_h_univ_X_given_S_cal")))
+        rec["Delta_cal_X_given_S"] = _round_opt(_safe_float(otb_dec.get("Delta_cal_unseen_fold_X_given_S")))
+    return rec
+
+
+def merge_clean_rescore_into_summary(
+    report: Mapping[str, Any],
+    rescore_dir: Path,
+) -> dict[str, Any]:
+    """Integrate decontaminated checkpoint rescores into a multimodal summary without touching raw run files."""
+    files = sorted(
+        f
+        for f in rescore_dir.glob("rescore_*.json")
+        if f.name != "rescore_summary.json" and not f.name.endswith(".sha256")
+    )
+    if not files:
+        raise FileNotFoundError(f"No rescore_*.json files found in {rescore_dir}")
+
+    merged: dict[str, Any] = json.loads(json.dumps(report))
+    rescore_by_run: dict[str, dict[str, Any]] = {}
+    rescore_by_cell: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    for rf in files:
+        doc = json.loads(rf.read_text(encoding="utf-8"))
+        run_id = str(doc.get("run_id") or rf.stem.removeprefix("rescore_"))
+        mode = str(doc.get("mode") or "")
+        obj = _canonical_objective(str(doc.get("objective") or ""))
+        scale = str(doc.get("scale_id") or "")
+        rec = _extract_rescore_record(doc)
+        rescore_by_run[run_id] = rec
+        rescore_by_cell[(scale, obj, mode)] = {"run_id": run_id, **rec}
+
+    runs_list = list(merged.get("runs") or [])
+    by_run_id = {str(r.get("run_id")): r for r in runs_list}
+    for run_id, rec in rescore_by_run.items():
+        if run_id in by_run_id:
+            by_run_id[run_id]["external_downstream_filtered_final"] = rec
+
+    paired_sc_clean: list[dict[str, Any]] = []
+    paired_j2s_clean: list[dict[str, Any]] = []
+    for sc in SCALE_ORDER:
+        for obj in OBJ_ORDER:
+            base = rescore_by_cell.get((sc, obj, "pure_seq"))
+            if base is None:
+                continue
+            for target_mode, sink in (("struct_cond", paired_sc_clean), ("joint_to_seq", paired_j2s_clean)):
+                other = rescore_by_cell.get((sc, obj, target_mode))
+                if other is None:
+                    continue
+                sink.append(
+                    {
+                        "scale_id": sc,
+                        "objective": obj,
+                        "epoch": other["checkpoint_epoch"],
+                        "b_ext_paired_raw": _delta(base.get("H_unseen_fold"), other.get("H_unseen_fold")),
+                        "b_ext_paired_cal": _delta(base.get("H_unseen_fold_cal"), other.get("H_unseen_fold_cal")),
+                        "b_ext_vs_empty_raw": other.get("b_ext_vs_empty_raw"),
+                        "b_ext_vs_empty_cal": other.get("b_ext_vs_empty_cal"),
+                        "b_ext_vs_shuffled_raw": other.get("b_ext_vs_shuffled_raw"),
+                        "b_ext_vs_shuffled_cal": other.get("b_ext_vs_shuffled_cal"),
+                        "Delta_cal_pure_seq": base.get("Delta_cal"),
+                        "Delta_cal_other": other.get("Delta_cal"),
+                        "delta_Delta_cal": _delta(other.get("Delta_cal"), base.get("Delta_cal")),
+                        "megascale_overall_pure_seq": base.get("megascale_overall"),
+                        "megascale_overall_other": other.get("megascale_overall"),
+                        "delta_megascale_overall": _delta(other.get("megascale_overall"), base.get("megascale_overall")),
+                        "megascale_unseen_fold_pure_seq": base.get("megascale_unseen_fold"),
+                        "megascale_unseen_fold_other": other.get("megascale_unseen_fold"),
+                        "delta_megascale_unseen_fold": _delta(
+                            other.get("megascale_unseen_fold"), base.get("megascale_unseen_fold")
+                        ),
+                        "proteingym_assay_pure_seq": base.get("proteingym_assay"),
+                        "proteingym_assay_other": other.get("proteingym_assay"),
+                        "delta_proteingym_assay": _delta(other.get("proteingym_assay"), base.get("proteingym_assay")),
+                    }
+                )
+
+    ext_meta = dict(merged.get("external_downstream_filtered") or {})
+    ext_meta["n_runs_with_filtered_final_rescore"] = sum(
+        1 for r in runs_list if r.get("external_downstream_filtered_final") is not None
+    )
+    ext_meta["clean_rescore_checkpoints_ingested"] = len(rescore_by_run)
+    merged["external_downstream_filtered"] = ext_meta
+    merged["clean_rescore_e200"] = {
+        "n_checkpoints": len(rescore_by_run),
+        "internal_scope": "internal_foldseek_unseen_fold",
+        "external_scope": "external_downstream_filtered",
+        "megascale_n_domains": 207,
+        "proteingym_n_assays": 20,
+        "b_ext_coverage": {
+            "struct_cond_total": sum(1 for (_, _, m) in rescore_by_cell if m == "struct_cond"),
+            "struct_cond_vs_empty_non_null": sum(
+                1 for (_, _, m), v in rescore_by_cell.items() if m == "struct_cond" and v.get("b_ext_vs_empty_raw") is not None
+            ),
+            "struct_cond_vs_shuffled_non_null": sum(
+                1 for (_, _, m), v in rescore_by_cell.items() if m == "struct_cond" and v.get("b_ext_vs_shuffled_raw") is not None
+            ),
+            "joint_to_seq_total": sum(1 for (_, _, m) in rescore_by_cell if m == "joint_to_seq"),
+            "joint_to_seq_vs_empty_non_null": sum(
+                1 for (_, _, m), v in rescore_by_cell.items() if m == "joint_to_seq" and v.get("b_ext_vs_empty_raw") is not None
+            ),
+        },
+        "paired_struct_cond_vs_pure_seq": paired_sc_clean,
+        "paired_joint_to_seq_vs_pure_seq": paired_j2s_clean,
+    }
+    merged["generated_utc"] = datetime.now(timezone.utc).isoformat()
+    assert_no_forbidden_infra_strings(merged, label="multimodal_supply_demand_summary")
+    return merged
+
+
 def summarize_multimodal_suite(
     runs_dir: Path,
     *,
     bundle_manifest_path: Path | None = None,
+    rescore_dir: Path | None = None,
 ) -> dict[str, Any]:
     rdir = runs_dir / "runs" if (runs_dir / "runs").is_dir() else runs_dir
     files = sorted(f for f in rdir.glob("*.json") if not f.name.endswith(".sha256"))
@@ -418,6 +603,8 @@ def summarize_multimodal_suite(
         "paired_joint_to_seq_vs_pure_seq": paired_joint_to_seq,
         "runs": sorted(runs_out, key=lambda r: (SCALE_ORDER.index(r["scale_id"]) if r["scale_id"] in SCALE_ORDER else 99, r["objective"], r["mode"])),
     }
+    if rescore_dir is not None and rescore_dir.is_dir():
+        report = merge_clean_rescore_into_summary(report, rescore_dir)
     assert_no_forbidden_infra_strings(report, label="multimodal_supply_demand_summary")
     return report
 
@@ -431,6 +618,17 @@ def parse_args() -> argparse.Namespace:
         default=REPO_ROOT / "output/multimodal_3d_bundle/bundle_manifest.json",
     )
     p.add_argument(
+        "--rescore-dir",
+        type=Path,
+        default=REPO_ROOT / "output/multimodal_3d_clean_rescore",
+    )
+    p.add_argument(
+        "--existing-summary",
+        type=Path,
+        default=None,
+        help="Optional existing summary JSON to augment with --rescore-dir without scanning --runs-dir.",
+    )
+    p.add_argument(
         "--out",
         type=Path,
         default=REPO_ROOT / "results/extensions/supply_demand_phase2_20261128/multimodal_supply_demand_summary.json",
@@ -440,10 +638,15 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    report = summarize_multimodal_suite(
-        args.runs_dir,
-        bundle_manifest_path=args.bundle_manifest if args.bundle_manifest.is_file() else None,
-    )
+    if args.existing_summary is not None:
+        base_report = json.loads(args.existing_summary.read_text(encoding="utf-8"))
+        report = merge_clean_rescore_into_summary(base_report, args.rescore_dir)
+    else:
+        report = summarize_multimodal_suite(
+            args.runs_dir,
+            bundle_manifest_path=args.bundle_manifest if args.bundle_manifest.is_file() else None,
+            rescore_dir=args.rescore_dir if args.rescore_dir.is_dir() else None,
+        )
     write_json_with_sha256(args.out, report)
     print(
         json.dumps(
