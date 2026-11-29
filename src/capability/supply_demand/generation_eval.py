@@ -1245,7 +1245,7 @@ def compute_max_train_seq_id(
     threads: int = 8,
     evalue: float = 1e-3,
     max_target_seqs: int = 25,
-    short_seq_sw_max_len: int = 80,
+    short_seq_sw_max_len: int = 29,
     sw_corpus_max_sequences: int = 50_000,
 ) -> list[dict[str, Any]]:
     """Compute per-sequence ``max_train_seq_id`` in ``[0.0, 1.0]`` against ``train_store``.
