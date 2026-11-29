@@ -2739,7 +2739,7 @@ def _load_msa_transformer(
                 gap_id=int(alphabet.get_idx("-")),
                 extra_provenance={"pt_file": pt_files[0].name},
             )
-        except ImportError:
+        except (ImportError, AttributeError):
             from .msa_transformer_model import (
                 MSA_CLS_IDX,
                 MSA_GAP_IDX,

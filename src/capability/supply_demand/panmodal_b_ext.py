@@ -526,9 +526,10 @@ def compute_msa_neff(
                 matches_i = (mat == block[i_rel]).sum(axis=1)
                 neighbor_counts[start + i_rel] = int((matches_i >= min_matches).sum())
 
-    # Every sequence matches itself (neighbor_counts >= 1).
+    # Every sequence matches itself (1 <= neighbor_counts <= m_rows), so sum(weights) >= 1.0
+    # mathematically; clamp float64 rounding (e.g., 7 * (1/7) == 0.9999999999999999) to 1.0.
     weights = 1.0 / np.maximum(neighbor_counts.astype(np.float64), 1.0)
-    return float(weights.sum())
+    return max(1.0, float(weights.sum()))
 
 
 def assign_neff_stratum(neff: float) -> str:
@@ -710,6 +711,15 @@ def load_msa_panel(
     raise FileNotFoundError(f"MSA panel source not found: {src}")
 
 
+def _project_query_msa_worker(
+    args: tuple[str, tuple[str, ...], float],
+) -> tuple[tuple[str, ...], float]:
+    query_seq, raw_h, identity_threshold = args
+    al_h = tuple(project_partner_to_query(query_seq, s) for s in raw_h)
+    neff = compute_msa_neff([query_seq, *al_h], identity_threshold=identity_threshold)
+    return al_h, neff
+
+
 def build_msa_panel_with_diamond(
     queries: Sequence[AuditSequenceRecord | Paired3DRecord],
     *,
@@ -791,12 +801,25 @@ def build_msa_panel_with_diamond(
                 seen_per_q[qid].add(clean_s)
                 hits_by_q[qid].append((float(bscore_s), clean_s))
 
-    records: list[MSARecord] = []
+    work_items: list[tuple[str, tuple[str, ...], float]] = []
+    raw_by_idx: list[tuple[str, ...]] = []
     for q in queries:
         ranked = sorted(hits_by_q.get(q.record_id, ()), key=lambda x: -x[0])[:max_target_seqs]
         raw_h = tuple(s for _, s in ranked)
-        al_h = tuple(project_partner_to_query(q.sequence, s) for s in raw_h)
-        neff = compute_msa_neff([q.sequence, *al_h], identity_threshold=identity_threshold)
+        raw_by_idx.append(raw_h)
+        work_items.append((q.sequence, raw_h, identity_threshold))
+
+    n_workers = max(1, int(threads))
+    if n_workers > 1 and len(work_items) > 1:
+        from concurrent.futures import ProcessPoolExecutor
+
+        with ProcessPoolExecutor(max_workers=min(n_workers, len(work_items))) as pool:
+            projected = list(pool.map(_project_query_msa_worker, work_items, chunksize=4))
+    else:
+        projected = [_project_query_msa_worker(item) for item in work_items]
+
+    records: list[MSARecord] = []
+    for q, raw_h, (al_h, neff) in zip(queries, raw_by_idx, projected):
         records.append(
             MSARecord(
                 record_id=q.record_id,
@@ -3158,6 +3181,22 @@ def build_unified_panmodal_summary(
                                 stratum=str(stratum),
                                 contrast=contrast,
                                 source_file=jf.name,
+                            )
+                        )
+                for psrc, contrast in sorted((results.get("by_panel_source") or {}).items()):
+                    if isinstance(contrast, Mapping):
+                        table_rows.append(
+                            _make_table_row(
+                                modality="env_or_tag",
+                                modality_subtype=subtype,
+                                model_id=model_id,
+                                family_kind=family_kind,
+                                readout=primary_readout,
+                                panel_name=panel_name,
+                                stratum=f"panel_source:{psrc}",
+                                contrast=contrast,
+                                source_file=jf.name,
+                                notes=f"Stratified by panel_source={psrc} (separating post-cutoff unseen_homolog from pre-cutoff Swiss-Prot).",
                             )
                         )
             elif modality == "esm3_non3d_tracks":
