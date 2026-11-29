@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import torch
 from transformers import EsmConfig
+from transformers.models.esm.modeling_esm import EsmLayer, EsmModel, EsmPreTrainedModel
 
 from src.capability.core.amino_acids import AA20
 from src.capability.unified.dplm2_adapter import (
@@ -25,6 +26,7 @@ from src.capability.unified.dplm2_adapter import (
     EsmForDPLM2,
     EsmForDPLM2Bit,
     StructTokenizerEncoder,
+    _ModifiedEsmModel,
     _ModifiedRotaryEmbedding,
     _resolve_esm_rotary_base,
     code_indices_to_lfq_bits,
@@ -399,6 +401,120 @@ def test_dplm2_rotary_embedding_transformers_4x_and_5x_shim() -> None:
     q_shim_pair, k_shim_pair = rot_shim(q, k, type_ids=type_ids)
     assert torch.allclose(q_ref_pair, q_shim_pair, atol=1e-6)
     assert torch.allclose(k_ref_pair, k_shim_pair, atol=1e-6)
+
+
+@pytest.mark.parametrize("is_bit", [False, True])
+def test_dplm2_transformers_5x_removed_helpers_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_bit: bool
+) -> None:
+    """_ModifiedEsmModel.forward and DPLM2Adapter._forward_paired succeed with transformers 5.24.1 removals."""
+    arm_id = "dplm2-bit-650m" if is_bit else "dplm2-150m"
+    ckpt_dir = tmp_path / arm_id
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    cfg = EsmConfig(
+        vocab_size=33 if is_bit else 8229,
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        intermediate_size=64,
+        position_embedding_type="rotary",
+        token_dropout=True,
+        pad_token_id=1,
+        mask_token_id=AA_MASK_ID,
+        tie_word_embeddings=False,
+    )
+    cfg.dplm_type = "dplm2_bit_esm" if is_bit else "dplm2_esm"
+    if is_bit:
+        cfg.codebook_embed_dim = 13
+
+    torch.manual_seed(42)
+    standalone_esm = _ModifiedEsmModel(cfg, add_pooling_layer=False).eval()
+    full_model = (EsmForDPLM2Bit(cfg) if is_bit else EsmForDPLM2(cfg)).eval()
+    full_model.save_pretrained(str(ckpt_dir), safe_serialization=False)
+    cfg_json = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
+    cfg_json["dplm_type"] = cfg.dplm_type
+    if is_bit:
+        cfg_json["codebook_embed_dim"] = 13
+    (ckpt_dir / "config.json").write_text(json.dumps(cfg_json, indent=2), encoding="utf-8")
+
+    dev = _test_device()
+    standalone_esm = standalone_esm.to(dev)
+    adapter = DPLM2Adapter(
+        arm_id,
+        mode="seq_only",
+        model_root=tmp_path,
+        device=dev,
+        dtype="float32",
+        load_struct_tokenizer=False,
+    )
+
+    # Check 2D & 3D extended mask parity against transformers 4.x reference before removing it
+    mask_2d = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]], device=dev, dtype=torch.bool)
+    mask_3d = torch.ones((2, 4, 4), device=dev, dtype=torch.float32)
+    mask_3d[:, :, 3] = 0.0
+    if hasattr(EsmPreTrainedModel, "get_extended_attention_mask"):
+        ref_2d = standalone_esm.get_extended_attention_mask(mask_2d, (2, 4))
+        ref_3d = standalone_esm.get_extended_attention_mask(mask_3d, (2, 4))
+        assert torch.equal(standalone_esm._make_extended_attention_mask(mask_2d, (2, 4)), ref_2d)
+        assert torch.equal(standalone_esm._make_extended_attention_mask(mask_3d, (2, 4)), ref_3d)
+
+    # Reference outputs BEFORE simulating transformers 5.24.1 helper removals
+    input_ids = torch.tensor([[0, 4, 5, 6, 2, 1], [0, 7, 8, 2, 1, 1]], device=dev, dtype=torch.long)
+    attn_2d = input_ids.ne(1).long()
+    attn_3d = attn_2d.unsqueeze(1) & attn_2d.unsqueeze(2)
+    paired_ids, _ = adapter._build_paired_ids([[4, 5, 6, 7], [8, 9, 10, 11]], [[STRUCT_MASK_ID] * 4] * 2)
+    with torch.no_grad():
+        ref_esm_none = standalone_esm(input_ids, output_hidden_states=True)
+        ref_esm_2d = standalone_esm(input_ids, attention_mask=attn_2d, output_hidden_states=True)
+        ref_esm_3d = standalone_esm(input_ids, attention_mask=attn_3d, output_hidden_states=True)
+        ref_paired_single = adapter._forward_paired(paired_ids, single_modality=True, output_hidden_states=True)
+        ref_paired_joint = adapter._forward_paired(paired_ids, single_modality=False, output_hidden_states=True)
+
+    # Simulate transformers 5.24.1 where legacy PreTrainedModel / EsmModel / EsmLayer helpers are absent
+    def _removed_attr(name: str) -> property:
+        def _raiser(_self: object) -> object:
+            raise AttributeError(f"{name!r} removed in simulated transformers 5.24.1")
+
+        return property(_raiser)
+
+    for cls in (EsmPreTrainedModel, EsmModel, _ModifiedEsmModel):
+        for removed in ("get_extended_attention_mask", "get_head_mask", "invert_attention_mask"):
+            monkeypatch.setattr(cls, removed, _removed_attr(removed), raising=False)
+    monkeypatch.setattr(EsmLayer, "feed_forward_chunk", _removed_attr("feed_forward_chunk"), raising=False)
+
+    with pytest.raises(AttributeError):
+        _ = standalone_esm.get_extended_attention_mask
+    with pytest.raises(AttributeError):
+        _ = standalone_esm.get_head_mask
+
+    assert standalone_esm._make_head_mask(None, cfg.num_hidden_layers) == [None] * cfg.num_hidden_layers
+    assert standalone_esm._make_head_mask(torch.ones(cfg.num_attention_heads), cfg.num_hidden_layers).shape == (
+        cfg.num_hidden_layers,
+        1,
+        cfg.num_attention_heads,
+        1,
+        1,
+    )
+
+    with torch.no_grad():
+        got_esm_none = standalone_esm(input_ids, output_hidden_states=True)
+        got_esm_2d = standalone_esm(input_ids, attention_mask=attn_2d, output_hidden_states=True)
+        got_esm_3d = standalone_esm(input_ids, attention_mask=attn_3d, output_hidden_states=True)
+        got_paired_single = adapter._forward_paired(paired_ids, single_modality=True, output_hidden_states=True)
+        got_paired_joint = adapter._forward_paired(paired_ids, single_modality=False, output_hidden_states=True)
+
+    assert torch.equal(got_esm_none.last_hidden_state, ref_esm_none.last_hidden_state)
+    assert torch.equal(got_esm_2d.last_hidden_state, ref_esm_2d.last_hidden_state)
+    assert torch.equal(got_esm_3d.last_hidden_state, ref_esm_3d.last_hidden_state)
+    assert all(torch.equal(a, b) for a, b in zip(got_esm_2d.hidden_states, ref_esm_2d.hidden_states))
+
+    logits_key = "aatype_logits" if is_bit else "logits"
+    assert torch.equal(got_paired_single[logits_key], ref_paired_single[logits_key])
+    assert torch.equal(got_paired_joint[logits_key], ref_paired_joint[logits_key])
+    assert torch.equal(got_paired_single["last_hidden_state"], ref_paired_single["last_hidden_state"])
+    assert all(
+        torch.equal(a, b) for a, b in zip(got_paired_single["all_hidden_states"], ref_paired_single["all_hidden_states"])
+    )
 
 
 # --------------------------------------------------------------------------- #

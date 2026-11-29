@@ -923,6 +923,7 @@ class _ModifiedEsmAttention(EsmAttention):
         self_outputs = self.self(
             self.LayerNorm(hidden_states),
             attention_mask=attention_mask,
+            head_mask=head_mask,
             output_attentions=output_attentions,
             type_ids=type_ids,
         )
@@ -942,8 +943,18 @@ class _ModifiedEsmLayer(EsmLayer):
         self.output = EsmOutput(config)
         self.LayerNorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
 
+    def feed_forward_chunk(self, attention_output: torch.Tensor) -> torch.Tensor:
+        attention_output_ln = self.LayerNorm(attention_output)
+        intermediate_output = self.intermediate(attention_output_ln)
+        return self.output(intermediate_output, attention_output)
+
     def forward(self, hidden_states, attention_mask=None, head_mask=None, encoder_hidden_states=None, encoder_attention_mask=None, past_key_value=None, output_attentions=False, type_ids=None):
-        attn_out = self.attention(hidden_states, attention_mask=attention_mask, type_ids=type_ids)[0]
+        attn_out = self.attention(
+            hidden_states,
+            attention_mask=attention_mask,
+            head_mask=head_mask,
+            type_ids=type_ids,
+        )[0]
         layer_output = self.feed_forward_chunk(attn_out)
         return (layer_output,)
 
@@ -960,14 +971,21 @@ class _ModifiedEsmEncoder(EsmEncoder):
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        head_mask: Sequence[torch.Tensor | None] | torch.Tensor | None = None,
         output_hidden_states: bool = False,
         type_ids: torch.Tensor | None = None,
     ) -> BaseModelOutputWithPastAndCrossAttentions:
         all_hidden_states = () if output_hidden_states else None
-        for layer_module in self.layer:
+        for i, layer_module in enumerate(self.layer):
             if output_hidden_states:
                 all_hidden_states = all_hidden_states + (hidden_states,)  # type: ignore[operator]
-            hidden_states = layer_module(hidden_states, attention_mask=attention_mask, type_ids=type_ids)[0]
+            layer_head_mask = head_mask[i] if head_mask is not None else None
+            hidden_states = layer_module(
+                hidden_states,
+                attention_mask=attention_mask,
+                head_mask=layer_head_mask,
+                type_ids=type_ids,
+            )[0]
         if self.emb_layer_norm_after is not None:
             hidden_states = self.emb_layer_norm_after(hidden_states)
         if output_hidden_states:
@@ -991,24 +1009,79 @@ class _ModifiedEsmModel(EsmModel):
         )
         self.post_init()
 
+    def _model_dtype(self) -> torch.dtype:
+        for param in self.parameters():
+            return param.dtype
+        for buf in self.buffers():
+            return buf.dtype
+        return torch.float32
+
+    def _make_extended_attention_mask(
+        self,
+        attention_mask: torch.Tensor,
+        input_shape: tuple[int, ...] | torch.Size,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """Self-contained replacement for ``PreTrainedModel.get_extended_attention_mask`` (removed in transformers 5.x)."""
+        eff_dtype = self._model_dtype() if dtype is None else dtype
+        if attention_mask.dim() == 4:
+            return attention_mask.to(dtype=eff_dtype)
+        if attention_mask.dim() == 3:
+            extended_attention_mask = attention_mask[:, None, :, :]
+        elif attention_mask.dim() == 2:
+            extended_attention_mask = attention_mask[:, None, None, :]
+        else:
+            raise ValueError(
+                f"Wrong shape for input_ids (shape {tuple(input_shape)}) or attention_mask (shape {tuple(attention_mask.shape)})"
+            )
+        extended_attention_mask = extended_attention_mask.to(dtype=eff_dtype)
+        return (1.0 - extended_attention_mask) * torch.finfo(eff_dtype).min
+
+    def _make_head_mask(
+        self,
+        head_mask: torch.Tensor | None,
+        n_layers: int,
+        dtype: torch.dtype | None = None,
+    ) -> list[torch.Tensor | None] | torch.Tensor:
+        """Self-contained replacement for ``PreTrainedModel.get_head_mask`` (removed in transformers 5.x)."""
+        if head_mask is None:
+            return [None] * n_layers
+        eff_dtype = self._model_dtype() if dtype is None else dtype
+        if head_mask.dim() == 1:
+            head_mask = head_mask.unsqueeze(0).unsqueeze(0).unsqueeze(-1).unsqueeze(-1)
+            head_mask = head_mask.expand(n_layers, -1, -1, -1, -1)
+        elif head_mask.dim() == 2:
+            head_mask = head_mask.unsqueeze(1).unsqueeze(-1).unsqueeze(-1)
+        if head_mask.dim() != 5:
+            raise ValueError(f"Expected 1D, 2D, or 5D head_mask, got shape {tuple(head_mask.shape)}")
+        return head_mask.to(dtype=eff_dtype)
+
     def forward(
         self,
         input_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
+        head_mask: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         output_hidden_states: bool = False,
         type_ids: torch.Tensor | None = None,
     ) -> BaseModelOutputWithPoolingAndCrossAttentions:
+        if input_ids is None and inputs_embeds is None:
+            raise ValueError("You must specify at least one of input_ids or inputs_embeds")
+        ref_tensor = input_ids if input_ids is not None else inputs_embeds
+        assert ref_tensor is not None
         input_shape = input_ids.size() if input_ids is not None else inputs_embeds.size()[:-1]  # type: ignore[union-attr]
         if attention_mask is None:
-            attention_mask = torch.ones(input_shape, device=(input_ids if input_ids is not None else inputs_embeds).device)  # type: ignore[union-attr]
+            attention_mask = torch.ones(input_shape, device=ref_tensor.device)
         if attention_mask.dim() == 4:
             extended_attention_mask = attention_mask
         else:
-            extended_attention_mask = self.get_extended_attention_mask(attention_mask, input_shape)
+            mask_dtype = inputs_embeds.dtype if inputs_embeds is not None else self._model_dtype()
+            extended_attention_mask = self._make_extended_attention_mask(
+                attention_mask, input_shape, dtype=mask_dtype
+            )
 
-        # Match official dplm2_modeling_esm.py line 597 verbatim (compatible with transformers 4.57.3).
+        # Match official dplm2_modeling_esm.py line 597 verbatim (compatible with transformers 4.57.3 and 5.x).
         emb_mask = input_ids.ne(self.config.pad_token_id) if input_ids is not None else None
         embedding_output = self.embeddings(
             input_ids=input_ids,
@@ -1016,9 +1089,13 @@ class _ModifiedEsmModel(EsmModel):
             attention_mask=emb_mask,
             inputs_embeds=inputs_embeds,
         )
+        head_mask_layers = self._make_head_mask(
+            head_mask, self.config.num_hidden_layers, dtype=embedding_output.dtype
+        )
         encoder_outputs = self.encoder(
             embedding_output,
             attention_mask=extended_attention_mask,
+            head_mask=head_mask_layers,
             output_hidden_states=output_hidden_states,
             type_ids=type_ids,
         )
@@ -1334,7 +1411,7 @@ class DPLM2Adapter:
         num_heads = self.model.config.num_attention_heads
 
         # [B, num_heads, 2*half, 2*half] matching dplm2.py:237-256 verbatim
-        attn_bias = self.model.esm.get_extended_attention_mask(input_mask, input_ids.shape).repeat(
+        attn_bias = self.model.esm._make_extended_attention_mask(input_mask, input_ids.shape).repeat(
             1, num_heads, total_len, 1
         )
         if single_modality:
