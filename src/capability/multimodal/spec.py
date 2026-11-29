@@ -96,6 +96,35 @@ def canonicalize_mode(mode: str) -> str:
     return canon
 
 
+def default_struct_drop_prob_for_mode(mode: str) -> float:
+    """Return canonical default structure dropout rate for a multimodal training mode."""
+    canon = canonicalize_mode(mode)
+    return 0.50 if canon == "joint_to_seq" else 0.0
+
+
+def format_multimodal_run_id(
+    mode: str,
+    objective: str,
+    scale_id: str,
+    max_epochs: int,
+    *,
+    struct_drop_prob: float | None = None,
+    include_sdrop_tag: bool = False,
+    prefix: str = "mm",
+) -> str:
+    """Construct a stable, collision-free multimodal run_id."""
+    canon_mode = canonicalize_mode(mode)
+    canon_obj = canonicalize_objective(objective)
+    obj_slug = "mdm" if canon_obj == "oa_uniform" else slugify_token(canon_obj)
+    sc_slug = slugify_token(scale_id)
+    parts = [slugify_token(prefix), slugify_token(canon_mode), obj_slug, sc_slug]
+    if canon_mode == "struct_cond" and (include_sdrop_tag or (struct_drop_prob is not None and float(struct_drop_prob) > 0.0)):
+        eff_p = 0.0 if struct_drop_prob is None else float(struct_drop_prob)
+        parts.append(f"sdrop{int(round(eff_p * 100.0)):02d}")
+    parts.append(f"e{int(max_epochs)}")
+    return "_".join(parts)
+
+
 @dataclass(frozen=True)
 class MultimodalRunSpec:
     """Immutable specification for one controlled multimodal protein transformer run."""
@@ -108,7 +137,7 @@ class MultimodalRunSpec:
     eval_epochs: tuple[int, ...] = ()
     lambda_struct: float = 1.0
     lambda_contact: float = 0.25
-    struct_drop_prob: float = 0.50
+    struct_drop_prob: float | None = None
     struct_mask_prob: float = 0.50
     use_pair_geom: bool = True
     lr_schedule: str = "wsd"
@@ -151,8 +180,14 @@ class MultimodalRunSpec:
         if opt_norm not in OPTIMIZERS:
             raise ValueError(f"Unsupported optimizer {self.optimizer!r}; expected {OPTIMIZERS}")
         object.__setattr__(self, "optimizer", opt_norm)
-        if not (0.0 <= float(self.struct_drop_prob) <= 1.0):
+        eff_sdrop = (
+            default_struct_drop_prob_for_mode(self.mode)
+            if self.struct_drop_prob is None
+            else float(self.struct_drop_prob)
+        )
+        if not (0.0 <= eff_sdrop <= 1.0):
             raise ValueError(f"struct_drop_prob must be in [0, 1], got {self.struct_drop_prob}")
+        object.__setattr__(self, "struct_drop_prob", eff_sdrop)
         if not (0.0 <= float(self.struct_mask_prob) <= 1.0):
             raise ValueError(f"struct_mask_prob must be in [0, 1], got {self.struct_mask_prob}")
         if float(self.lambda_struct) < 0.0 or float(self.lambda_contact) < 0.0:
@@ -227,7 +262,9 @@ class MultimodalRunSpec:
             eval_epochs=tuple(int(e) for e in data.get("eval_epochs", ())),
             lambda_struct=float(data.get("lambda_struct", 1.0)),
             lambda_contact=float(data.get("lambda_contact", 0.25)),
-            struct_drop_prob=float(data.get("struct_drop_prob", 0.50)),
+            struct_drop_prob=(
+                None if data.get("struct_drop_prob") is None else float(data["struct_drop_prob"])
+            ),
             struct_mask_prob=float(data.get("struct_mask_prob", 0.50)),
             use_pair_geom=bool(data.get("use_pair_geom", True)),
             lr_schedule=str(data.get("lr_schedule", "wsd")),
@@ -298,6 +335,8 @@ __all__ = [
     "canonicalize_objective",
     "choose_milestone_epochs",
     "default_mask_rate_for_objective",
+    "default_struct_drop_prob_for_mode",
+    "format_multimodal_run_id",
     "is_fixed_mask_objective",
     "objective_display_name",
     "should_enable_gradient_checkpointing",

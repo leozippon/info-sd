@@ -137,6 +137,7 @@ def analyze_multimodal_run(
         "objective": objective,
         "paradigm_display": objective_display_name(objective),
         "scale_id": str(doc["scale_id"]),
+        "struct_drop_prob": _safe_float((doc.get("run_spec") or {}).get("struct_drop_prob")),
         "status": str(doc.get("status", "unknown")),
         "epoch_done": epoch_done,
         "n_params_non_embedding": int((doc.get("parameter_counts") or {}).get("n_params_non_embedding") or 0),
@@ -178,16 +179,28 @@ def summarize_multimodal_campaign(
         docs.append(d)
 
     per_run = [analyze_multimodal_run(d) for d in docs]
-    by_key: dict[tuple[str, str, str], dict[str, Any]] = {
-        (r["mode"], r["objective"], r["scale_id"]): r for r in per_run
+    pure_by_key: dict[tuple[str, str], dict[str, Any]] = {
+        (r["objective"], r["scale_id"]): r for r in per_run if r["mode"] == "pure_seq"
     }
 
-    # Paired contrasts against matched pure_seq (same objective & scale_id)
+    # Paired contrasts against matched pure_seq (same objective & scale_id), preserving distinct struct_drop_prob runs
     contrasts: list[dict[str, Any]] = []
-    for (mode, obj, sc), r in sorted(by_key.items()):
+    for r in sorted(
+        per_run,
+        key=lambda row: (
+            row["mode"],
+            row["objective"],
+            row["scale_id"],
+            -1.0 if row.get("struct_drop_prob") is None else float(row["struct_drop_prob"]),
+            row["run_id"],
+        ),
+    ):
+        mode = r["mode"]
         if mode == "pure_seq":
             continue
-        base = by_key.get(("pure_seq", obj, sc))
+        obj = r["objective"]
+        sc = r["scale_id"]
+        base = pure_by_key.get((obj, sc))
         if base is None:
             continue
         h_base = base.get("H_unseen_fold_final")
@@ -208,6 +221,7 @@ def summarize_multimodal_campaign(
                 "objective": obj,
                 "paradigm_display": objective_display_name(obj),
                 "scale_id": sc,
+                "struct_drop_prob": r.get("struct_drop_prob"),
                 "pure_seq_run_id": base["run_id"],
                 "target_run_id": r["run_id"],
                 "b_ext_matched_bits_per_res": b_ext_matched,

@@ -119,24 +119,47 @@ def compute_multimodal_batch_loss(
     cb_mask = batch["cb_mask"]
 
     if run_spec.mode == "struct_cond":
-        s_present = torch.ones((bsz,), dtype=torch.bool, device=device)
+        drop_p = float(run_spec.struct_drop_prob)
+        if drop_p <= 0.0:
+            s_present = torch.ones((bsz,), dtype=torch.bool, device=device)
+        elif drop_p >= 1.0:
+            s_present = torch.zeros((bsz,), dtype=torch.bool, device=device)
+        else:
+            drop_draws = torch.rand((bsz,), device=device, generator=generator, dtype=torch.float32)
+            s_present = drop_draws >= drop_p
+        s_input = torch.where(s_present.unsqueeze(1), s_tokens, STRUCT_ABSENT_TOKEN_ID)
+        eff_geom = torch.where(s_present.view(bsz, 1, 1), geom_feats, torch.zeros_like(geom_feats))
+        unwrapped = model.module if isinstance(model, DDP) else model
         with autocast_ctx:
-            aa_logits = model(
-                prepared.input_ids,
-                valid,
-                struct_tokens=s_tokens,
-                geom_feats=geom_feats,
-                cb_coords=cb_coords,
-                cb_mask=cb_mask,
-                struct_present=s_present,
-                right_padded=True,
-            )
+            if isinstance(model, DDP):
+                aa_logits = unwrapped(
+                    prepared.input_ids,
+                    valid,
+                    struct_tokens=s_input,
+                    geom_feats=eff_geom,
+                    cb_coords=cb_coords,
+                    cb_mask=cb_mask,
+                    struct_present=s_present,
+                    right_padded=True,
+                )
+            else:
+                aa_logits = model(
+                    prepared.input_ids,
+                    valid,
+                    struct_tokens=s_input,
+                    geom_feats=eff_geom,
+                    cb_coords=cb_coords,
+                    cb_mask=cb_mask,
+                    struct_present=s_present,
+                    right_padded=True,
+                )
         l_seq = compute_objective_loss(aa_logits, prepared)
         return l_seq, {
             "loss_total": float(l_seq.detach().item()),
             "loss_seq": float(l_seq.detach().item()),
             "loss_struct": 0.0,
             "loss_contact": 0.0,
+            "struct_present_fraction": float(s_present.to(dtype=torch.float32).mean().item()),
         }
 
     # Mode 3: joint_to_seq (ESM-3 paradigm!)
@@ -456,6 +479,7 @@ def execute_multimodal_run(
                     "optimizer": run_spec.optimizer,
                     "gradient_checkpointing": bool(use_grad_ckpt),
                     "precision": run_spec.precision,
+                    "struct_drop_prob": float(run_spec.struct_drop_prob),
                 },
                 "epoch_done": int(epoch_done),
                 "step_in_epoch": int(step_in_epoch),

@@ -407,3 +407,182 @@ def test_ddp_sync_materializes_zero_grads_and_ar_readout_bos_alignment(
     )
     assert readout["three_di_xent_bits_per_res"] == pytest.approx(ref_bos_bits, abs=1e-5)
     assert abs(ref_bos_bits - ref_unshifted_bits) > 1e-4
+
+
+def test_struct_cond_dropout_rates_ddp_safety_and_p2_manifests_rescore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify configurable struct_drop_prob in struct_cond (0/30/50%), DDP safety, P2 manifests, & rescore CLI."""
+    import contextlib
+    from src.capability.multimodal.training import _sync_ddp_grads, compute_multimodal_batch_loss
+
+    # 1. Spec default & serialization parity
+    sp_sc_def = MultimodalRunSpec(
+        run_id="sc_def", mode="struct_cond", objective="mdm", scale_id="8m", max_epochs=200
+    )
+    sp_js_def = MultimodalRunSpec(
+        run_id="js_def", mode="joint_to_seq", objective="mdm", scale_id="8m", max_epochs=200
+    )
+    assert sp_sc_def.struct_drop_prob == 0.0
+    assert sp_js_def.struct_drop_prob == 0.50
+    for p in (0.0, 0.30, 0.50):
+        sp = MultimodalRunSpec(
+            run_id=f"sc_{int(p * 100)}",
+            mode="struct_cond",
+            objective="ar",
+            scale_id="0.5m",
+            max_epochs=2,
+            struct_drop_prob=p,
+        )
+        assert MultimodalRunSpec.from_dict(sp.to_dict()).struct_drop_prob == pytest.approx(p, abs=1e-12)
+
+    # 2. struct_cond respects struct_drop_prob=0.0, 0.50, 1.0 & DDP _sync_ddp_grads handles all-dropped batch
+    bundle_dir = tmp_path / "p2_bundle"
+    bundle = _make_tiny_multimodal_bundle(bundle_dir, seed=31)
+    train_store = bundle.load_splits()["train"]
+    batch = train_store.collate_indices(np.arange(min(16, train_store.n_sequences)), pad_to_multiple=8)
+
+    torch.manual_seed(7)
+    model_sc = MultiTrackProteinTransformer("0.5m", mode="struct_cond", objective="mdm", max_seq_len=64)
+
+    sp0 = MultimodalRunSpec(
+        run_id="sc_p0", mode="struct_cond", objective="mdm", scale_id="0.5m", max_epochs=1, struct_drop_prob=0.0
+    )
+    _, parts0 = compute_multimodal_batch_loss(
+        model_sc, batch, run_spec=sp0, generator=torch.Generator().manual_seed(1), autocast_ctx=contextlib.nullcontext()
+    )
+    assert parts0["struct_present_fraction"] == 1.0
+
+    sp50 = MultimodalRunSpec(
+        run_id="sc_p50", mode="struct_cond", objective="mdm", scale_id="0.5m", max_epochs=1, struct_drop_prob=0.50
+    )
+    _, parts50 = compute_multimodal_batch_loss(
+        model_sc, batch, run_spec=sp50, generator=torch.Generator().manual_seed(1), autocast_ctx=contextlib.nullcontext()
+    )
+    assert 0.0 < parts50["struct_present_fraction"] < 1.0
+
+    sp100 = MultimodalRunSpec(
+        run_id="sc_p100", mode="struct_cond", objective="mdm", scale_id="0.5m", max_epochs=1, struct_drop_prob=1.0
+    )
+    model_sc.zero_grad(set_to_none=True)
+    loss100, parts100 = compute_multimodal_batch_loss(
+        model_sc, batch, run_spec=sp100, generator=torch.Generator().manual_seed(1), autocast_ctx=contextlib.nullcontext()
+    )
+    assert parts100["struct_present_fraction"] == 0.0
+    loss100.backward()
+    assert any(p.requires_grad and p.grad is None for p in model_sc.parameters())
+    seen: list[tuple[int, ...]] = []
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda t, op=None: seen.append(tuple(t.shape)))
+    _sync_ddp_grads(model_sc, world_size=2)
+    req_p = [p for p in model_sc.parameters() if p.requires_grad]
+    assert len(seen) == len(req_p)
+    assert all(p.grad is not None for p in req_p)
+
+    # 3. P2 manifest builder CLI
+    man_dir = tmp_path / "manifests"
+    build_cli = REPO_ROOT / "scripts/capability/multimodal/build_p2_multimodal_manifests.py"
+    subprocess.run(
+        [sys.executable, str(build_cli), "--out-dir", str(man_dir)],
+        cwd=str(REPO_ROOT),
+        check=True,
+    )
+    comp = json.loads((man_dir / "p2_mm_completion_manifest.json").read_text(encoding="utf-8"))
+    sdrop = json.loads((man_dir / "p2_mm_struct_dropout_manifest.json").read_text(encoding="utf-8"))
+    assert comp["n_runs"] == 18  # 9 x 35m e200 + 9 x 150m e60 when no completed runs exist
+    assert all(r["struct_drop_prob"] == 0.0 for r in comp["runs"] if r["mode"] == "struct_cond")
+    assert sdrop["n_runs"] == 9
+    assert sorted({r["struct_drop_prob"] for r in sdrop["runs"]}) == [0.0, 0.3, 0.5]
+    assert len({r["run_id"] for r in sdrop["runs"]}) == 9
+
+    # 4. Clean checkpoint re-scorer CLI: fail-fast on unfiltered bundle, then succeed on verified decontaminated bundle
+    runs_out = tmp_path / "mm_run_out"
+    for mode in ("struct_cond", "joint_to_seq"):
+        sp = MultimodalRunSpec(
+            run_id=f"mm_{mode}_mdm_0p5m_e1",
+            mode=mode,
+            objective="mdm",
+            scale_id="0.5m",
+            max_epochs=1,
+            eval_epochs=(1,),
+            batch_size=8,
+            precision="fp32_strict",
+            struct_drop_prob=0.30 if mode == "struct_cond" else 0.50,
+        )
+        execute_multimodal_run(
+            sp, bundle, runs_out, device="cpu", n_eval_draws=2, loo_probes=2, install_signal_handlers=False
+        )
+
+    rescore_cli = REPO_ROOT / "scripts/capability/multimodal/rescore_multimodal_checkpoints.py"
+    # Fail-fast without decontamination metadata
+    bad = subprocess.run(
+        [
+            sys.executable,
+            str(rescore_cli),
+            "--bundle-dir",
+            str(bundle_dir),
+            "--checkpoints-dir",
+            str(runs_out / "checkpoints"),
+            "--out-dir",
+            str(tmp_path / "rescore_fail"),
+            "--device",
+            "cpu",
+            "--precision",
+            "fp32_strict",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert bad.returncode != 0
+    assert "verified_zero_overlap" in bad.stderr
+
+    # Add verified_zero_overlap decontamination metadata and re-score end-to-end
+    for bname in ("megascale_ddg.json.gz", "proteingym_substitutions.json.gz"):
+        bp = bundle_dir / "benchmarks" / bname
+        import gzip
+        with gzip.open(bp, "rt", encoding="utf-8") as fh:
+            bdoc = json.load(fh)
+        bdoc["decontamination"] = {
+            "policy": "exact+substring+diamond_lt_30pct+foldseek_zero_overlap",
+            "verified_zero_overlap": True,
+            "n_pre_filter": 2,
+            "n_post_filter": 2,
+            "n_excluded": 0,
+        }
+        atomic_write_gzip_json(bp, bdoc)
+
+    rescore_out = tmp_path / "rescore_ok"
+    subprocess.run(
+        [
+            sys.executable,
+            str(rescore_cli),
+            "--bundle-dir",
+            str(bundle_dir),
+            "--checkpoints-dir",
+            str(runs_out / "checkpoints"),
+            "--out-dir",
+            str(rescore_out),
+            "--device",
+            "cpu",
+            "--precision",
+            "fp32_strict",
+            "--batch-size",
+            "8",
+            "--n-eval-draws",
+            "2",
+            "--loo-probes",
+            "2",
+            "--max-train-domains",
+            "16",
+        ],
+        cwd=str(REPO_ROOT),
+        check=True,
+    )
+    rs_sum = json.loads((rescore_out / "rescore_summary.json").read_text(encoding="utf-8"))
+    assert rs_sum["n_checkpoints_scored"] == 2
+    by_mode = {r["mode"]: r for r in rs_sum["runs"]}
+    assert by_mode["struct_cond"]["b_ext_vs_shuffled_cal"] is not None
+    assert by_mode["struct_cond"]["megascale_scope"] == "external_downstream_filtered"
+    assert by_mode["joint_to_seq"]["delta_h_univ_X_given_S"] is not None
+    assert by_mode["joint_to_seq"]["delta_h_S_X_joint_unseen_fold"] is not None
+    assert by_mode["joint_to_seq"]["proteingym_scope"] == "external_downstream_filtered"

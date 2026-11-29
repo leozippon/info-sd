@@ -50,7 +50,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-epochs", type=int, default=80)
     p.add_argument("--lambda-struct", type=float, default=1.0)
     p.add_argument("--lambda-contact", type=float, default=0.25)
-    p.add_argument("--struct-drop-prob", type=float, default=0.50)
+    p.add_argument(
+        "--struct-drop-prob",
+        type=float,
+        default=None,
+        help="Structure dropout probability (default: 0.50 for joint_to_seq, 0.0 for struct_cond/pure_seq).",
+    )
     p.add_argument("--optimizer", type=str, default="adamw", choices=list(OPTIMIZERS))
     p.add_argument("--muon-lr", type=float, default=0.02)
     p.add_argument("--precision", type=str, default="bf16", choices=["bf16", "fp32_strict"])
@@ -91,9 +96,14 @@ def _build_queue(args: argparse.Namespace) -> list[MultimodalRunSpec]:
     for sc in scales:
         for obj in objectives:
             for mode in modes:
+                sdrop_suffix = (
+                    f"_sdrop{int(round(float(args.struct_drop_prob) * 100.0)):02d}"
+                    if (mode == "struct_cond" and args.struct_drop_prob is not None and float(args.struct_drop_prob) > 0.0)
+                    else ""
+                )
                 run_id = (
                     f"mm3d_{slugify_token(mode)}_{slugify_token(obj)}"
-                    f"_{slugify_token(sc)}_e{int(args.max_epochs)}"
+                    f"_{slugify_token(sc)}{sdrop_suffix}_e{int(args.max_epochs)}"
                 )
                 queue.append(
                     MultimodalRunSpec(
@@ -105,7 +115,7 @@ def _build_queue(args: argparse.Namespace) -> list[MultimodalRunSpec]:
                         eval_epochs=eval_epochs,
                         lambda_struct=float(args.lambda_struct),
                         lambda_contact=float(args.lambda_contact),
-                        struct_drop_prob=float(args.struct_drop_prob),
+                        struct_drop_prob=args.struct_drop_prob,
                         optimizer=args.optimizer,
                         muon_lr=float(args.muon_lr),
                         precision=args.precision,

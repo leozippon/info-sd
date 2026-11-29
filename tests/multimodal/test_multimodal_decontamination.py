@@ -146,8 +146,12 @@ def test_normalize_foldseek_id_preserves_pdb_named_queries() -> None:
 
 def test_real_multimodal_3d_bundle_zero_external_overlap_and_scope_separation() -> None:
     bundle_dir = REPO_ROOT / "output/multimodal_3d_bundle"
-    if not (bundle_dir / "bundle_manifest.json").is_file():
-        pytest.skip("Local output/multimodal_3d_bundle not staged")
+    if not ((bundle_dir / "bundle_manifest.json").is_file() and (bundle_dir / "splits/train.npz").is_file()):
+        alt_dir = Path("/Data/lzp/plm-capability-boundaries/output/multimodal_3d_bundle")
+        if (alt_dir / "bundle_manifest.json").is_file() and (alt_dir / "splits/train.npz").is_file():
+            bundle_dir = alt_dir
+        else:
+            pytest.skip("Local output/multimodal_3d_bundle splits not staged")
 
     bundle = Multimodal3DBundle(bundle_dir)
     internal = bundle.internal_foldseek_unseen_fold_metadata()
@@ -191,7 +195,9 @@ def test_real_multimodal_3d_bundle_zero_external_overlap_and_scope_separation() 
         }
     )
 
-    diamond_bin = REPO_ROOT / "external/tools/diamond/diamond"
+    diamond_bin = bundle_dir.parents[1] / "external/tools/diamond/diamond"
+    if not diamond_bin.is_file():
+        diamond_bin = REPO_ROOT / "external/tools/diamond/diamond"
     ver = verify_external_benchmark_decontamination(
         train_store,
         megascale_payload=ms_payload,

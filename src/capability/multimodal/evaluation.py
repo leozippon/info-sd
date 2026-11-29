@@ -452,13 +452,16 @@ def evaluate_multimodal_three_tier(
         if isinstance(tcal_true, Mapping):
             h_true_cal = float(tcal_true["calibrated_bits_per_tok"])
             b_ext_diag["H_unseen_fold_Z_true_cal"] = h_true_cal
+            b_ext_diag["Delta_cal_Z_true"] = float(tcal_true["Delta_cal"])
             if isinstance(tcal_abs, Mapping):
                 h_abs_cal = float(tcal_abs["calibrated_bits_per_tok"])
                 b_ext_diag["H_unseen_fold_Z_empty_cal"] = h_abs_cal
+                b_ext_diag["Delta_cal_Z_empty"] = float(tcal_abs["Delta_cal"])
                 b_ext_diag["b_ext_vs_empty_cal_bits_per_res"] = float(h_abs_cal - h_true_cal)
             if isinstance(tcal_shuf, Mapping):
                 h_shuf_cal = float(tcal_shuf["calibrated_bits_per_tok"])
                 b_ext_diag["H_unseen_fold_Z_shuffled_cal"] = h_shuf_cal
+                b_ext_diag["Delta_cal_Z_shuffled"] = float(tcal_shuf["Delta_cal"])
                 b_ext_diag["b_ext_vs_shuffled_cal_bits_per_res"] = float(h_shuf_cal - h_true_cal)
     elif mode == "joint_to_seq":
         # Measure both Z=empty (primary!) and Z=true (conditional upper diagnostic)
