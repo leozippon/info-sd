@@ -270,3 +270,65 @@ def test_end_to_end_s1_and_s2_smoke_execution(tmp_path: Path) -> None:
     assert rp2["status"] == "complete"
     assert "b_ext_unseen_fold" in rp2["final_eval"]
     assert math.isfinite(float(rp2["final_eval"]["output_chain_rule"]["flow_geometry_recon_rmse"]))
+
+
+def test_non20_vocab_arms_lease_heartbeat_and_suite_probes(tmp_path: Path) -> None:
+    """Verify non-20-AA 1.3 arms (v10, v400, dual_cartesian_400), lease heartbeat, and list probe adapter."""
+    from src.capability.supply_demand.training import SharedLeaseManager
+
+    dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+    mini_bundle = build_mini_synthetic_gt_bundle_in_memory(n_train=32, n_eval=16, seq_len=32, m_families=4)
+
+    class _DummySuite:
+        def run_layerwise_probes(self, hs_4d: np.ndarray, split: str = "unseen_family") -> list[dict]:
+            return [
+                {
+                    "layer": i,
+                    "burial_r2": 0.2 + 0.05 * i,
+                    "long_range_contact_auroc": 0.65,
+                    "hop3_acc": 0.40,
+                }
+                for i in range(int(hs_4d.shape[0]))
+            ]
+
+    mini_bundle.eval_suite = _DummySuite()
+    lm = SharedLeaseManager(tmp_path / "leases", worker_label="test_worker")
+
+    for arm, obj, probes in [
+        ("v10_reduced", "ar", True),
+        ("v400_dipeptide", "oa_uniform", False),
+        ("dual_cartesian_400", "mlm_15", False),
+    ]:
+        run_id = f"reg_{arm}_{obj}"
+        lease = lm.try_claim(run_id)
+        assert lease is not None
+        lm.heartbeat(lease)
+        spec_v = S1MultimodalRunSpec(
+            run_id=run_id,
+            suite="s1_3_vocab_fusion",
+            pool_kind="synthetic_gt_100m",
+            objective=obj,
+            scale_id="8m",
+            max_epochs=1,
+            eval_epochs=(1,),
+            vocab_fusion_arm=arm,
+            batch_size=16,
+            eval_cross_mask_ood=False,
+            eval_downstream=False,
+            eval_layerwise_probes=probes,
+        )
+        rv = execute_s1_multimodal_run(
+            spec_v,
+            mini_bundle,
+            tmp_path / "s1_reg",
+            device=dev,
+            eval_draws=2,
+            lease_manager=lm,
+            active_lease=lease,
+            install_signal_handlers=False,
+        )
+        lm.release(lease)
+        assert rv["status"] == "complete"
+        if probes:
+            assert rv["final_eval"]["layerwise_probes"]["applicable"] is True
+            assert rv["final_eval"]["layerwise_probes"]["best_hop3_acc"] == pytest.approx(0.40)

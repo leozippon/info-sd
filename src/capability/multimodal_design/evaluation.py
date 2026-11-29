@@ -1816,6 +1816,19 @@ def evaluate_layerwise_ridge_probes(
         res_suite = eval_suite.run_layerwise_probes(hs_4d, split="unseen_family")
         if isinstance(res_suite, Mapping):
             return {"applicable": True, **dict(res_suite)}
+        if isinstance(res_suite, Sequence) and len(res_suite) > 0:
+            per_layer_list = [dict(r) for r in res_suite]
+            return {
+                "applicable": True,
+                "n_layers": len(per_layer_list),
+                "per_layer": per_layer_list,
+                "best_burial_r2": max(float(r.get("burial_r2", float("nan"))) for r in per_layer_list),
+                "last_burial_r2": float(per_layer_list[-1].get("burial_r2", float("nan"))),
+                "best_contact_auroc": max(float(r.get("long_range_contact_auroc", float("nan"))) for r in per_layer_list),
+                "last_contact_auroc": float(per_layer_list[-1].get("long_range_contact_auroc", float("nan"))),
+                "best_hop3_acc": max(float(r.get("hop3_acc", float("nan"))) for r in per_layer_list),
+                "last_hop3_acc": float(per_layer_list[-1].get("hop3_acc", float("nan"))),
+            }
 
     has_burial = split.burial_targets is not None
     has_contacts = split.contact_maps is not None

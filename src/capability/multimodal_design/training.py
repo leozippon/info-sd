@@ -272,6 +272,40 @@ def _build_s1_model(
     return model_star, model_star.parameter_breakdown(), None
 
 
+def _compute_generic_objective_loss(
+    logits: torch.Tensor,
+    prepared: PreparedBatch,
+) -> torch.Tensor:
+    """Compute exact fp32 objective loss in nats/token for arbitrary output vocabulary >= 2."""
+    vocab_out = int(logits.shape[-1])
+    if vocab_out < 2:
+        raise ValueError(f"Expected output vocab >= 2, got {vocab_out}")
+
+    safe_targets = torch.where(
+        prepared.loss_mask,
+        prepared.targets,
+        torch.zeros_like(prepared.targets),
+    )
+    tok_ce = F.cross_entropy(
+        logits.float().transpose(1, 2),
+        safe_targets,
+        reduction="none",
+    )
+    masked_ce = torch.where(prepared.loss_mask, tok_ce, torch.zeros_like(tok_ce))
+
+    canon = canonicalize_objective(prepared.objective)
+    if canon in ("oa_uniform", "mdm_cosine"):
+        per_seq = masked_ce.sum(dim=-1) / prepared.n_loss_per_seq.to(dtype=torch.float32)
+        weights = prepared.lengths.to(dtype=torch.float32)
+        return (per_seq * weights).sum() / weights.sum().clamp(min=1.0)
+
+    if canon == "ar" or is_fixed_mask_objective(canon):
+        denom = prepared.loss_mask.sum().to(dtype=torch.float32).clamp(min=1.0)
+        return masked_ce.sum() / denom
+
+    raise ValueError(f"Unsupported objective {prepared.objective!r}")
+
+
 def _compute_s1_step_loss(
     model: nn.Module,
     batch: dict[str, torch.Tensor],
@@ -302,7 +336,7 @@ def _compute_s1_step_loss(
             )
             with autocast_ctx:
                 out = model(prep.input_ids, prep.attention_mask, right_padded=True)
-            loss = compute_objective_loss(out.primary_logits, prep)
+            loss = _compute_generic_objective_loss(out.primary_logits, prep)
             return loss, {"loss_total": float(loss.detach().item())}
 
         if arm == "v10_reduced":
@@ -320,7 +354,7 @@ def _compute_s1_step_loss(
             )
             with autocast_ctx:
                 out10 = model(prep10.input_ids, prep10.attention_mask, right_padded=True)
-            loss10 = compute_objective_loss(out10.primary_logits, prep10)
+            loss10 = _compute_generic_objective_loss(out10.primary_logits, prep10)
             return loss10, {"loss_total": float(loss10.detach().item())}
 
         if arm == "dual_cartesian_400":
@@ -339,7 +373,7 @@ def _compute_s1_step_loss(
             )
             with autocast_ctx:
                 out_c = model(prep_c.input_ids, prep_c.attention_mask, right_padded=True)
-            loss_c = compute_objective_loss(out_c.primary_logits, prep_c)
+            loss_c = _compute_generic_objective_loss(out_c.primary_logits, prep_c)
             return loss_c, {"loss_total": float(loss_c.detach().item())}
 
         # v20_baseline, dual_sum_esm3, dual_concat_2l, recommended_iso_ptotal, recommended_iso_pcore
@@ -513,7 +547,13 @@ def _evaluate_s1_milestone(
             }
             if is_final and spec.eval_layerwise_probes and model.tokenizer is None and model.arm != "dual_cartesian_400":
                 def _vf_hs(inp: torch.Tensor, val: torch.Tensor) -> list[torch.Tensor]:
-                    hs = model(inp, val, right_padded=True, return_hidden_states=True).hidden_states
+                    if model.arm == "v10_reduced":
+                        c_in = map_aa_tokens_to_murphy10(inp.clamp(0, 19))
+                        c_in = torch.where(inp == 22, torch.full_like(c_in, 10), c_in)
+                        c_in = torch.where(val, c_in, torch.full_like(c_in, 12))
+                        hs = model(c_in, val, right_padded=True, return_hidden_states=True).hidden_states
+                    else:
+                        hs = model(inp, val, right_padded=True, return_hidden_states=True).hidden_states
                     assert hs is not None
                     return hs
 
@@ -842,8 +882,10 @@ def execute_s1_multimodal_run(
                 global_step += 1
 
                 if ctx.rank == 0 and lease_manager is not None and active_lease is not None:
-                    if time.perf_counter() - last_ckpt_t >= 60.0:
-                        lease_manager.heartbeat(active_lease, epoch=epoch, step=global_step)
+                    now_hb = time.perf_counter()
+                    if now_hb - last_ckpt_t >= 60.0:
+                        lease_manager.heartbeat(active_lease)
+                        last_ckpt_t = now_hb
 
                 if preempted:
                     break
