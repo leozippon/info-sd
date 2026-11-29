@@ -279,6 +279,7 @@ class Stage2RunSpec:
     max_seq_len: int = DEFAULT_MAX_SEQ_LEN
     checkpoint_interval_sec: float = 300.0
     save_final_checkpoint: bool = True
+    save_milestone_epochs: tuple[int, ...] = ()
     eval_downstream_at_milestones: bool = True
     eval_contacts_at_milestones: bool = True
     eval_full_proteingym_at_final: bool = True
@@ -352,6 +353,10 @@ class Stage2RunSpec:
         else:
             norm = choose_milestone_epochs(self.max_epochs)
         object.__setattr__(self, "eval_epochs", norm)
+        norm_ckpt = tuple(
+            sorted({int(e) for e in self.save_milestone_epochs if 1 <= int(e) <= self.max_epochs})
+        )
+        object.__setattr__(self, "save_milestone_epochs", norm_ckpt)
 
     @property
     def effective_mask_rate(self) -> float:
@@ -388,6 +393,7 @@ class Stage2RunSpec:
             "max_seq_len": int(self.max_seq_len),
             "checkpoint_interval_sec": float(self.checkpoint_interval_sec),
             "save_final_checkpoint": bool(self.save_final_checkpoint),
+            "save_milestone_epochs": [int(e) for e in self.save_milestone_epochs],
             "eval_downstream_at_milestones": bool(self.eval_downstream_at_milestones),
             "eval_contacts_at_milestones": bool(self.eval_contacts_at_milestones),
             "eval_full_proteingym_at_final": bool(self.eval_full_proteingym_at_final),
@@ -430,6 +436,7 @@ class Stage2RunSpec:
             max_seq_len=int(data.get("max_seq_len", DEFAULT_MAX_SEQ_LEN)),
             checkpoint_interval_sec=float(data.get("checkpoint_interval_sec", 300.0)),
             save_final_checkpoint=bool(data.get("save_final_checkpoint", True)),
+            save_milestone_epochs=tuple(int(e) for e in data.get("save_milestone_epochs", ())),
             eval_downstream_at_milestones=bool(
                 data.get("eval_downstream_at_milestones", True)
             ),

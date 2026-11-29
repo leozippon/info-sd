@@ -22,6 +22,7 @@ import torch
 
 from src.capability.supply_demand.corpus import Stage2Bundle
 from src.capability.supply_demand.objectives import PackedSequenceStore
+from src.capability.supply_demand.spec import vram_safe_micro_batch_cap
 
 from .extractor import (
     LoadedCheckpoint,
@@ -193,6 +194,25 @@ def evaluate_checkpoint_probes(
         else load_stage2_checkpoint(checkpoint, device=device)
     )
     b_obj = bundle if isinstance(bundle, Stage2Bundle) else Stage2Bundle(bundle)
+    model_dev = next(loaded.model.parameters()).device
+    total_vram_bytes = (
+        int(torch.cuda.get_device_properties(model_dev).total_memory)
+        if model_dev.type == "cuda"
+        else None
+    )
+    eff_cal_bs = vram_safe_micro_batch_cap(loaded.scale_id, total_vram_bytes, cal_batch_size)
+    eff_contact_bs = vram_safe_micro_batch_cap(loaded.scale_id, total_vram_bytes, contact_batch_size)
+    # 650M MegaScale variants are short (L<=72), so 2x vram cap is safe while preventing 512-batch OOM
+    eff_ms_bs = (
+        min(int(megascale_batch_size), max(4, 2 * eff_cal_bs))
+        if loaded.scale_id in ("650m", "150m") and total_vram_bytes is not None
+        else int(megascale_batch_size)
+    )
+    eff_zs_contact_bs = (
+        min(int(zeroshot_contact_batch_size), max(4, eff_cal_bs))
+        if loaded.scale_id in ("650m", "150m") and total_vram_bytes is not None
+        else int(zeroshot_contact_batch_size)
+    )
 
     # Load eval_unseen_fold for Eq. (3b) temperature calibration
     if preloaded_unseen_fold_store is not None:
@@ -208,7 +228,7 @@ def evaluate_checkpoint_probes(
         loaded.model,
         unseen_store,
         objective=loaded.objective,
-        batch_size=cal_batch_size,
+        batch_size=eff_cal_bs,
         precision=precision,
         n_draws=cal_n_draws,
     )
@@ -224,7 +244,7 @@ def evaluate_checkpoint_probes(
             objective=loaded.objective,
             optimal_temperature=opt_temp,
             max_variants_per_wt=max_variants_per_wt,
-            batch_size=megascale_batch_size,
+            batch_size=eff_ms_bs,
             precision=precision,
             lambdas=lambdas,
             n_cv_folds=n_cv_folds,
@@ -241,7 +261,7 @@ def evaluate_checkpoint_probes(
             loaded.model,
             [str(d["sequence"]) for d in contacts_data],
             objective=loaded.objective,
-            batch_size=contact_batch_size,
+            batch_size=eff_contact_bs,
             precision=precision,
         )
         probe_contacts = evaluate_contact_layerwise_probe(
@@ -249,8 +269,8 @@ def evaluate_checkpoint_probes(
             contacts_data,
             objective=loaded.objective,
             preextracted_hidden=contact_hidden,
-            batch_size=contact_batch_size,
-            zeroshot_batch_size=zeroshot_contact_batch_size,
+            batch_size=eff_contact_bs,
+            zeroshot_batch_size=eff_zs_contact_bs,
             precision=precision,
             n_folds=n_cv_folds,
             lambdas=lambdas,
@@ -261,7 +281,7 @@ def evaluate_checkpoint_probes(
             contacts_data,
             objective=loaded.objective,
             preextracted_hidden=contact_hidden,
-            batch_size=contact_batch_size,
+            batch_size=eff_contact_bs,
             precision=precision,
             n_folds=n_cv_folds,
             lambdas=lambdas,
