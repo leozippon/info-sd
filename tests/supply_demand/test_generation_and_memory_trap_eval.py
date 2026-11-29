@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -576,3 +577,22 @@ def test_memory_trap_refusals_partial_spearman_and_end_to_end_cli(tmp_path: Path
     conc = summary["overall_af3_vs_esmfold2_concordance"]
     assert conc["status"] == "measured"
     assert conc["plddt"]["spearman_rho"] > 0.95
+
+
+@pytest.mark.parametrize(
+    "script_rel",
+    [
+        "scripts/capability/supply_demand/run_controlled_generation_eval.py",
+        "scripts/capability/supply_demand/run_memory_trap_eval.py",
+    ],
+)
+def test_cli_help_exits_zero(script_rel: str) -> None:
+    """Verify CLI --help runs cleanly via subprocess without argparse formatting errors."""
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / script_rel), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "usage:" in proc.stdout

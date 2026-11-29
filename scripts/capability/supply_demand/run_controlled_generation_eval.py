@@ -99,7 +99,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--include-mlm-gibbs-diagnostic",
         action="store_true",
-        help="For MLM-15% checkpoints, also evaluate 20-step 15%-remask Gibbs refinement.",
+        help="For MLM-15%% checkpoints, also evaluate 20-step 15%%-remask Gibbs refinement.",
     )
     p.add_argument("--gibbs-steps", type=int, default=DEFAULT_GIBBS_POLISH_STEPS)
     p.add_argument("--gibbs-remask-rate", type=float, default=DEFAULT_GIBBS_REMASK_RATE)
