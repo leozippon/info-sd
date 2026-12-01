@@ -80,6 +80,7 @@ def is_excluded_from_muon_arch(param_name: str, param: torch.Tensor) -> bool:
         "mhc_",
         "loop_step",
         "loop_gate",
+        "attnres_",
     )
     return any(tok in lname for tok in excluded_substrings)
 
@@ -123,7 +124,8 @@ def build_architecture_optimizer(
         elif opt_key == "muon" and not is_excluded_from_muon_arch(name, param):
             muon_params.append(param)
         elif param.ndim >= 2 and not any(
-            tok in lname for tok in ("mhc_", "loop_step", "loop_gate", "w_router", "router")
+            tok in lname
+            for tok in ("mhc_", "loop_step", "loop_gate", "w_router", "router", "attnres_")
         ):
             adamw_decay_params.append(param)
         else:
@@ -449,11 +451,13 @@ def execute_architecture_run(
         }
         atomic_torch_save(path, payload)
 
+    probe_milestone_set = set(run_spec.probe_milestone_epochs)
+
     def _run_evaluation(epoch_num: int, *, is_final: bool, train_loss_bits: float) -> dict[str, Any]:
         eval_probes = (
-            bool(run_spec.eval_layerwise_probes_at_final)
-            if is_final
-            else bool(run_spec.eval_layerwise_probes_at_milestones)
+            (is_final and bool(run_spec.eval_layerwise_probes_at_final))
+            or bool(run_spec.eval_layerwise_probes_at_milestones)
+            or (int(epoch_num) in probe_milestone_set)
         )
         eval_ds = True if is_final else bool(run_spec.eval_downstream_at_milestones)
 

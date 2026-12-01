@@ -1,6 +1,7 @@
-"""1.7 Residual Anti-Erasure (mHC, Value Residual, Gated Attention) & Fine-Grained SwiGLU MoE."""
+"""1.7 Residual Anti-Erasure (AttnRes, mHC, Value Residual, Gated Attention) & Fine-Grained SwiGLU MoE."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 import math
 from typing import Any
 
@@ -10,6 +11,181 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .spec import MHCConfig
+
+
+def attnres_key_rmsnorm(u: torch.Tensor, *, eps: float = 1e-6) -> torch.Tensor:
+    """Parameter-free float32 key RMSNorm over the feature dimension."""
+    u_f = u.float()
+    inv_rms = torch.rsqrt(u_f.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+    return u_f * inv_rms
+
+
+def attnres_depth_aggregate(
+    query: torch.Tensor,
+    sources: Sequence[torch.Tensor],
+    normed_keys: Sequence[torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute Kimi Attention Residuals softmax depth aggregation in float32.
+
+    Given candidate sources ``[u_0, ..., u_{S-1}]`` (each ``(B, T, d)``), pre-normalized
+    float32 keys ``[u_hat_0, ..., u_hat_{S-1}]``, and pseudo-query ``w_l in R^d``:
+        l_{i -> l} = w_l^T u_hat_i,   alpha_{i -> l} = softmax_i(l_{i -> l}),
+        h_l = sum_i alpha_{i -> l} u_i.
+    Even when ``S == 1``, runs ``logits -> softmax`` so ``query`` stays in the autograd graph
+    with a valid zero gradient tensor for PyTorch DDP ``find_unused_parameters=False``.
+    """
+    if not sources or len(sources) != len(normed_keys):
+        raise ValueError("attnres_depth_aggregate requires matching non-empty sources and normed_keys")
+    q_f = query.float()
+    if len(sources) == 1:
+        logits = torch.einsum("btd,d->bt", normed_keys[0], q_f).unsqueeze(0)
+        alpha = F.softmax(logits, dim=0)
+        out_f = alpha.squeeze(0).unsqueeze(-1) * sources[0].float()
+        return out_f.to(dtype=sources[0].dtype), alpha
+
+    k_stack = torch.stack(list(normed_keys), dim=0)
+    v_stack = torch.stack([u.float() for u in sources], dim=0)
+    logits = torch.einsum("sbtd,d->sbt", k_stack, q_f)
+    alpha = F.softmax(logits, dim=0)
+    out_f = torch.einsum("sbt,sbtd->btd", alpha, v_stack)
+    return out_f.to(dtype=sources[0].dtype), alpha
+
+
+class AttnResEvalAccumulator:
+    """Eval-only accumulator for per-site depth-attention weights and entropies."""
+
+    def __init__(
+        self,
+        *,
+        mode: str,
+        n_blocks: int | None,
+        loop_share_queries: bool,
+        site_labels: Sequence[str],
+        max_batches: int = 16,
+    ) -> None:
+        self.mode = str(mode)
+        self.n_blocks = int(n_blocks) if n_blocks is not None else None
+        self.loop_share_queries = bool(loop_share_queries)
+        self.site_labels = [str(s) for s in site_labels]
+        self.n_sites = len(self.site_labels)
+        self.max_batches = max(1, int(max_batches))
+        self.batches_recorded = 0
+        self.frozen = False
+        self._alpha_sums: list[torch.Tensor | None] = [None] * self.n_sites
+        self._entropy_sums: list[float] = [0.0] * self.n_sites
+        self._token_counts: list[float] = [0.0] * self.n_sites
+
+    def reset(self, *, max_batches: int = 16) -> None:
+        self.max_batches = max(1, int(max_batches))
+        self.batches_recorded = 0
+        self.frozen = False
+        self._alpha_sums = [None] * self.n_sites
+        self._entropy_sums = [0.0] * self.n_sites
+        self._token_counts = [0.0] * self.n_sites
+
+    def freeze(self) -> None:
+        self.frozen = True
+
+    def can_record(self, training: bool) -> bool:
+        return (not training) and (not self.frozen) and (self.batches_recorded < self.max_batches)
+
+    @torch.no_grad()
+    def record_site(
+        self,
+        site_idx: int,
+        alpha: torch.Tensor,
+        valid_token_mask: torch.Tensor | None = None,
+    ) -> None:
+        if not (0 <= site_idx < self.n_sites):
+            return
+        a64 = alpha.detach().to(dtype=torch.float64)
+        # Entropy in bits: -E[sum_i alpha_i log2(alpha_i + 1e-12)], clamped >= 0 for S_l == 1
+        neg_sum = -(a64 * torch.log2((a64 + 1e-12).clamp(max=1.0))).sum(dim=0)
+        tok_ent = neg_sum.clamp(min=0.0)
+        if valid_token_mask is not None:
+            w = valid_token_mask.detach().to(dtype=torch.float64)
+            n_tok = float(w.sum().item())
+            if n_tok <= 0.0:
+                return
+            a_sum = (a64 * w.unsqueeze(0)).sum(dim=(1, 2)).cpu()
+            e_sum = float((tok_ent * w).sum().item())
+        else:
+            n_tok = float(a64.shape[1] * a64.shape[2])
+            if n_tok <= 0.0:
+                return
+            a_sum = a64.sum(dim=(1, 2)).cpu()
+            e_sum = float(tok_ent.sum().item())
+
+        prev = self._alpha_sums[site_idx]
+        self._alpha_sums[site_idx] = a_sum if prev is None else (prev + a_sum)
+        self._entropy_sums[site_idx] += e_sum
+        self._token_counts[site_idx] += n_tok
+
+    def finish_batch(self) -> None:
+        self.batches_recorded += 1
+
+    def export_diagnostics(self) -> dict[str, Any]:
+        unrounded_rows: list[list[float]] = []
+        mean_alpha_matrix: list[list[float]] = []
+        entropy_bits_per_site: list[float] = []
+        effective_depth_per_site: list[float] = []
+        normalized_entropy_per_site: list[float] = []
+
+        has_stats = all(c > 0.0 and a is not None for c, a in zip(self._token_counts, self._alpha_sums))
+        if has_stats:
+            for site_idx in range(self.n_sites):
+                cnt = self._token_counts[site_idx]
+                a_tensor = self._alpha_sums[site_idx]
+                assert a_tensor is not None
+                raw_row = [float(v) for v in (a_tensor / cnt).tolist()]
+                s_l = len(raw_row)
+                h_l = max(0.0, float(self._entropy_sums[site_idx] / cnt))
+                if s_l > 1:
+                    max_h = math.log2(float(s_l))
+                    h_l = min(h_l, max_h)
+                    norm_h = float(h_l / max_h)
+                else:
+                    h_l = 0.0
+                    norm_h = 0.0
+                unrounded_rows.append(raw_row)
+                mean_alpha_matrix.append([round(v, 6) for v in raw_row])
+                entropy_bits_per_site.append(round(h_l, 6))
+                effective_depth_per_site.append(round(float(2.0 ** h_l), 6))
+                normalized_entropy_per_site.append(round(norm_h, 6))
+
+            q_count = max(1, math.ceil(float(self.n_sites) / 4.0))
+            q_start = self.n_sites - q_count
+            lookback_masses: list[float] = []
+            for site_idx in range(q_start, self.n_sites):
+                row = unrounded_rows[site_idx]
+                s_l = len(row)
+                if s_l > 1:
+                    cutoff = math.ceil((2.0 * float(s_l)) / 3.0)
+                    lookback_masses.append(float(sum(row[:cutoff])))
+                else:
+                    lookback_masses.append(0.0)
+            deep_lookback_mass = round(
+                float(sum(lookback_masses) / float(max(1, len(lookback_masses)))),
+                6,
+            )
+            readout_alpha = list(mean_alpha_matrix[-1]) if mean_alpha_matrix else []
+        else:
+            deep_lookback_mass = 0.0
+            readout_alpha = []
+
+        return {
+            "mode": self.mode,
+            "n_blocks": self.n_blocks,
+            "loop_share_queries": self.loop_share_queries,
+            "n_sites": self.n_sites,
+            "site_labels": list(self.site_labels),
+            "mean_alpha_matrix": mean_alpha_matrix,
+            "entropy_bits_per_site": entropy_bits_per_site,
+            "effective_depth_per_site": effective_depth_per_site,
+            "normalized_entropy_per_site": normalized_entropy_per_site,
+            "deep_lookback_early_mid_mass": deep_lookback_mass,
+            "readout_alpha": readout_alpha,
+        }
 
 
 def sinkhorn_knopp_birkhoff(
@@ -286,9 +462,12 @@ class FineGrainedSwiGLUMoE(nn.Module):
 
 
 __all__ = [
+    "AttnResEvalAccumulator",
     "FineGrainedSwiGLUMoE",
     "MHCReadoutPool",
     "MHCSublayerConnector",
     "SwiGLUExpert",
+    "attnres_depth_aggregate",
+    "attnres_key_rmsnorm",
     "sinkhorn_knopp_birkhoff",
 ]

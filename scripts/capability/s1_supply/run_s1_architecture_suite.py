@@ -49,6 +49,7 @@ def build_canonical_s1_architecture_queues(
     synth_d_tokens: int = 25_000_000,
     synth_m_families: int = 4096,
     seed: int = 20261129,
+    include_attnres: bool = False,
 ) -> dict[str, list[ArchitectureRunSpec]]:
     """Construct clean, balanced dual-pool production queues for 1.5, 1.6, and 1.7."""
     queues: dict[str, list[ArchitectureRunSpec]] = {
@@ -187,7 +188,129 @@ def build_canonical_s1_architecture_queues(
                         )
                     )
 
+    if include_attnres:
+        queues["s1_7_residual_routing"].extend(
+            build_s1_7_attnres_expansion_queue(
+                synth_d_tokens=synth_d_tokens,
+                synth_m_families=synth_m_families,
+                seed=seed,
+            )
+        )
+
     return queues
+
+
+def build_s1_7_attnres_expansion_queue(
+    *,
+    synth_d_tokens: int = 25_000_000,
+    synth_m_families: int = 4096,
+    seed: int = 20261129,
+) -> list[ArchitectureRunSpec]:
+    """Build complete 154-run 1.7 Kimi AttnRes & synergy expansion queue (Muon + AdamW + Combos)."""
+
+    def _epochs_for(pool_type: str, obj: str, scale_id: str) -> int:
+        if pool_type == "pure_random":
+            if obj == "ar":
+                return 200 if scale_id in ("8m", "35m") else 150
+            return 1200 if scale_id in ("8m", "35m") else 800
+        if obj == "ar":
+            return 40 if scale_id in ("8m", "35m") else 20
+        return 80 if scale_id in ("8m", "35m") else 40
+
+    def _batch_for(scale_id: str, preset: str) -> tuple[int, int]:
+        if scale_id == "150m":
+            if "looped" in preset or "engram" in preset:
+                return 16, 8
+            return 32, 4
+        return 64, 2
+
+    def _probe_milestones_for(pool_type: str, obj: str, scale_id: str) -> tuple[int, ...]:
+        if pool_type == "synthetic_gt" and obj == "ar":
+            if scale_id == "35m":
+                return (5, 10, 20, 40)
+            if scale_id == "150m":
+                return (5, 10, 20)
+        return ()
+
+    def _make_spec(
+        preset: str,
+        scale_id: str,
+        obj: str,
+        pool_type: str,
+        optimizer: str,
+    ) -> ArchitectureRunSpec:
+        arch = build_architecture_spec(preset, scale_id=scale_id)
+        max_ep = _epochs_for(pool_type, obj, scale_id)
+        bs, ga = _batch_for(scale_id, preset)
+        pool_tag = "synth25m" if pool_type == "synthetic_gt" else "rand1p0x"
+        run_id = (
+            f"s1_7_{slugify_token(preset)}_{slugify_token(pool_tag)}"
+            f"_{slugify_token(obj)}_{slugify_token(scale_id)}_{slugify_token(optimizer)}_e{max_ep}"
+        )
+        return ArchitectureRunSpec(
+            run_id=run_id,
+            pool_type=pool_type,
+            architecture=arch,
+            objective=obj,
+            max_epochs=max_ep,
+            eval_epochs=choose_milestone_epochs(max_ep),
+            probe_milestone_epochs=_probe_milestones_for(pool_type, obj, scale_id),
+            capacity_ratio=1.0,
+            d_tokens=synth_d_tokens,
+            m_families=synth_m_families,
+            optimizer=optimizer,
+            batch_size=bs,
+            grad_accum_steps=ga,
+            seed=seed,
+            eval_layerwise_probes_at_final=(pool_type == "synthetic_gt"),
+            eval_layerwise_probes_at_milestones=False,
+        )
+
+    runs: list[ArchitectureRunSpec] = []
+
+    # 1. Single-Module Muon Full Grid (36 AttnRes + 20 matched Muon baselines = 56 runs)
+    for scale_id in ("8m", "35m", "150m"):
+        for preset in ("attnres_full", "attnres_block"):
+            for obj in ("ar", "mlm_15", "oa_uniform"):
+                for pool_type in ("synthetic_gt", "pure_random"):
+                    runs.append(_make_spec(preset, scale_id, obj, pool_type, "muon"))
+
+    for preset in ("dense", "mhc"):
+        for obj in ("ar", "mlm_15", "oa_uniform"):
+            for pool_type in ("synthetic_gt", "pure_random"):
+                runs.append(_make_spec(preset, "8m", obj, pool_type, "muon"))
+        for scale_id in ("35m", "150m"):
+            for pool_type in ("synthetic_gt", "pure_random"):
+                runs.append(_make_spec(preset, scale_id, "mlm_15", pool_type, "muon"))
+
+    # 2. Single-Module AdamW Full Control Grid across 8m / 35m / 150m x {AR, MLM-15%, MDM} x Dual-Pool (54 runs)
+    for scale_id in ("8m", "35m", "150m"):
+        for preset in ("dense", "attnres_full", "attnres_block"):
+            for obj in ("ar", "mlm_15", "oa_uniform"):
+                for pool_type in ("synthetic_gt", "pure_random"):
+                    runs.append(_make_spec(preset, scale_id, obj, pool_type, "adamw"))
+
+    # 3. Architectural Synergy Combos (40 + 4 = 44 runs)
+    synergy_presets = (
+        "attnres_block_looped_k2_shared",
+        "attnres_block_looped_k2_indep",
+        "attnres_block_engram_4x",
+        "attnres_block_mhc",
+        "attnres_block_engram_4x_looped_k2",
+    )
+    for scale_id in ("35m", "150m"):
+        for preset in synergy_presets:
+            for obj in ("ar", "oa_uniform"):
+                for pool_type in ("synthetic_gt", "pure_random"):
+                    runs.append(_make_spec(preset, scale_id, obj, pool_type, "muon"))
+
+    for obj in ("ar", "oa_uniform"):
+        for pool_type in ("synthetic_gt", "pure_random"):
+            runs.append(
+                _make_spec("attnres_full_engram_4x_looped_k2", "35m", obj, pool_type, "muon")
+            )
+
+    return runs
 
 
 def parse_args() -> argparse.Namespace:
@@ -201,6 +324,12 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=None,
         help="Write canonical s1_5 / s1_6 / s1_7 queue JSONs (+ .sha256) into this directory and exit.",
+    )
+    p.add_argument(
+        "--write-attnres-queue",
+        type=Path,
+        default=None,
+        help="Write 1.7 AttnRes & synergy expansion queue JSON (+ .sha256) to this path and exit.",
     )
     p.add_argument(
         "--out-dir",
@@ -245,11 +374,31 @@ def _load_specs(args: argparse.Namespace) -> list[ArchitectureRunSpec]:
             n_sh = int(args.num_shards)
             specs = [sp for idx, sp in enumerate(specs) if idx % n_sh == s_idx]
         return specs
-    raise ValueError("Provide --spec-json, --queue-json, or --write-canonical-queues")
+    raise ValueError(
+        "Provide --spec-json, --queue-json, --write-canonical-queues, or --write-attnres-queue"
+    )
 
 
 def main() -> None:
     args = parse_args()
+
+    if args.write_attnres_queue is not None:
+        spec_list = build_s1_7_attnres_expansion_queue()
+        rows = [sp.to_dict() for sp in spec_list]
+        out_q = args.write_attnres_queue.resolve()
+        if out_q.is_dir():
+            out_q = out_q / "s1_7_attnres_expansion_queue.json"
+        atomic_write_json_with_sha256(
+            out_q,
+            {
+                "schema": "s1_architecture_queue",
+                "campaign_id": "s1_7_attnres_expansion",
+                "n_runs": len(rows),
+                "runs": rows,
+            },
+        )
+        print(f"[s1-arch] Wrote {out_q} ({len(rows)} AttnRes expansion runs)", flush=True)
+        return
 
     if args.write_canonical_queues is not None:
         target_root = args.write_canonical_queues.resolve()

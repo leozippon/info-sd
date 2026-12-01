@@ -1,6 +1,7 @@
-"""Unified modular Transformer backbone supporting Dense, Engram, Looped, mHC, ValRes, GatedAttn, and MoE."""
+"""Unified modular Transformer backbone supporting Dense, Engram, Looped, AttnRes, mHC, ValRes, GatedAttn, and MoE."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import math
 from typing import Any
 
@@ -11,7 +12,14 @@ from torch.utils.checkpoint import checkpoint as activation_checkpoint
 
 from .engram import ContextGatedEngramBlock
 from .looped import LoopedCoreController
-from .residual_routing import FineGrainedSwiGLUMoE, MHCReadoutPool, MHCSublayerConnector
+from .residual_routing import (
+    AttnResEvalAccumulator,
+    FineGrainedSwiGLUMoE,
+    MHCReadoutPool,
+    MHCSublayerConnector,
+    attnres_depth_aggregate,
+    attnres_key_rmsnorm,
+)
 from .spec import (
     ArchitectureSpec,
     DEFAULT_MAX_SEQ_LEN,
@@ -197,7 +205,7 @@ class SwiGLUFFN(nn.Module):
 
 
 class ModularTransformerBlock(nn.Module):
-    """Pre-LN Transformer block supporting standard or mHC streams, Engram lookup, and SwiGLU/MoE."""
+    """Pre-LN Transformer block supporting standard, AttnRes, or mHC streams, Engram lookup, and SwiGLU/MoE."""
 
     def __init__(
         self,
@@ -212,13 +220,24 @@ class ModularTransformerBlock(nn.Module):
         engram_target_params: int = 0,
         attach_engram: bool = False,
         attach_moe: bool = False,
+        is_loop_core_block: bool = False,
         norm_eps: float = 1e-6,
     ) -> None:
         super().__init__()
         self.layer_idx = int(layer_idx)
         self.use_mhc = bool(arch_spec.routing.mhc.enabled)
+        self.use_attnres = bool(arch_spec.routing.attnres.enabled)
         self.attach_engram = bool(attach_engram)
         self.attach_moe = bool(attach_moe)
+        self.attnres_step_indep = bool(
+            self.use_attnres
+            and is_loop_core_block
+            and arch_spec.looped.enabled
+            and not arch_spec.routing.attnres.loop_share_queries
+        )
+        self.attnres_max_loop_steps = (
+            int(arch_spec.looped.max_loop_steps) if self.attnres_step_indep else 0
+        )
 
         if self.attach_engram:
             self.engram = ContextGatedEngramBlock(
@@ -278,6 +297,76 @@ class ModularTransformerBlock(nn.Module):
         else:
             self.mhc_attn = None
             self.mhc_ffn = None
+
+        if self.use_attnres:
+            if self.attnres_step_indep:
+                if self.attach_engram:
+                    self.attnres_loop_query_engram = nn.Parameter(
+                        torch.zeros(self.attnres_max_loop_steps, d_model, dtype=torch.float32)
+                    )
+                self.attnres_loop_query_attn = nn.Parameter(
+                    torch.zeros(self.attnres_max_loop_steps, d_model, dtype=torch.float32)
+                )
+                self.attnres_loop_query_ffn = nn.Parameter(
+                    torch.zeros(self.attnres_max_loop_steps, d_model, dtype=torch.float32)
+                )
+            else:
+                if self.attach_engram:
+                    self.attnres_query_engram = nn.Parameter(
+                        torch.zeros(d_model, dtype=torch.float32)
+                    )
+                self.attnres_query_attn = nn.Parameter(
+                    torch.zeros(d_model, dtype=torch.float32)
+                )
+                self.attnres_query_ffn = nn.Parameter(
+                    torch.zeros(d_model, dtype=torch.float32)
+                )
+
+    def get_attnres_query(
+        self,
+        kind: str,
+        *,
+        step_idx: int | None,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if self.attnres_step_indep:
+            if step_idx is None:
+                raise ValueError("step_idx is required for step-independent looped AttnRes query")
+            q_mat: torch.Tensor = getattr(self, f"attnres_loop_query_{kind}")
+            one_hot = F.one_hot(
+                torch.tensor(step_idx, device=device, dtype=torch.long),
+                num_classes=self.attnres_max_loop_steps,
+            ).to(dtype=torch.float32)
+            return one_hot @ q_mat
+        return getattr(self, f"attnres_query_{kind}")
+
+    def run_engram_sublayer(
+        self,
+        h_in: torch.Tensor,
+        input_ids: torch.Tensor,
+        valid_token_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        assert self.engram is not None
+        return self.engram(h_in, input_ids, attention_mask=valid_token_mask)
+
+    def run_attn_sublayer(
+        self,
+        h_in: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        sdpa_mask: torch.Tensor | None,
+        v0: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.attn(self.attn_norm(h_in), cos, sin, sdpa_mask=sdpa_mask, v0=v0)
+
+    def run_ffn_sublayer(
+        self,
+        h_in: torch.Tensor,
+        valid_token_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if isinstance(self.ffn, FineGrainedSwiGLUMoE):
+            return self.ffn(self.ffn_norm(h_in), valid_token_mask=valid_token_mask)
+        return self.ffn(self.ffn_norm(h_in))
 
     def forward(
         self,
@@ -357,9 +446,19 @@ class ArchitectureTransformer(nn.Module):
         self.is_causal = canon_obj == "ar"
         self.gradient_checkpointing = bool(gradient_checkpointing)
         self.use_mhc = bool(arch_spec.routing.mhc.enabled)
+        self.use_attnres = bool(arch_spec.routing.attnres.enabled)
 
         n_layers = self.spec.n_layers
         p_core_dense = self.spec.exact_non_embedding_params
+
+        if arch_spec.looped.enabled:
+            self.stem_layers, self.core_layers, self.readout_layers = (
+                arch_spec.looped.resolved_partition(n_layers)
+            )
+        else:
+            self.stem_layers = n_layers
+            self.core_layers = 0
+            self.readout_layers = 0
 
         if arch_spec.engram.enabled:
             engram_layers = set(arch_spec.engram.resolved_inject_layers(n_layers))
@@ -370,6 +469,11 @@ class ArchitectureTransformer(nn.Module):
             per_layer_engram = 0
 
         moe_layers = set(arch_spec.routing.resolved_moe_layers(n_layers))
+        core_layer_set = (
+            set(range(self.stem_layers, self.stem_layers + self.core_layers))
+            if arch_spec.looped.enabled
+            else set()
+        )
 
         self.tok_emb = nn.Embedding(self.input_vocab_size, self.spec.d_model)
         self.blocks = nn.ModuleList(
@@ -385,6 +489,7 @@ class ArchitectureTransformer(nn.Module):
                     engram_target_params=per_layer_engram if idx in engram_layers else 0,
                     attach_engram=(idx in engram_layers),
                     attach_moe=(idx in moe_layers),
+                    is_loop_core_block=(idx in core_layer_set),
                     norm_eps=norm_eps,
                 )
                 for idx in range(n_layers)
@@ -392,17 +497,11 @@ class ArchitectureTransformer(nn.Module):
         )
 
         if arch_spec.looped.enabled:
-            self.stem_layers, self.core_layers, self.readout_layers = (
-                arch_spec.looped.resolved_partition(n_layers)
-            )
             self.loop_controller: LoopedCoreController | None = LoopedCoreController(
                 self.spec.d_model,
                 arch_spec.looped,
             )
         else:
-            self.stem_layers = n_layers
-            self.core_layers = 0
-            self.readout_layers = 0
             self.loop_controller = None
 
         if self.use_mhc:
@@ -411,6 +510,27 @@ class ArchitectureTransformer(nn.Module):
             )
         else:
             self.mhc_readout = None
+
+        if self.use_attnres:
+            self.attnres_readout_query: nn.Parameter | None = nn.Parameter(
+                torch.zeros(self.spec.d_model, dtype=torch.float32)
+            )
+            site_labels, n_exec_sublayers = self._build_attnres_site_labels()
+            attnres_cfg = arch_spec.routing.attnres
+            eff_n_blocks = (
+                min(n_exec_sublayers, attnres_cfg.resolved_n_blocks(n_layers))
+                if attnres_cfg.mode == "block"
+                else None
+            )
+            self._attnres_eval_accum: AttnResEvalAccumulator | None = AttnResEvalAccumulator(
+                mode=attnres_cfg.mode,
+                n_blocks=eff_n_blocks,
+                loop_share_queries=attnres_cfg.loop_share_queries,
+                site_labels=site_labels,
+            )
+        else:
+            self.attnres_readout_query = None
+            self._attnres_eval_accum = None
 
         self.norm_f = RMSNorm(self.spec.d_model, eps=norm_eps)
         self.lm_head = nn.Linear(self.spec.d_model, self.output_vocab_size, bias=False)
@@ -532,6 +652,272 @@ class ArchitectureTransformer(nn.Module):
         assert self.mhc_readout is not None
         return self.mhc_readout(state)
 
+    def _build_attnres_execution_stages(
+        self,
+    ) -> list[tuple[str, str, list[ModularTransformerBlock], int | None]]:
+        """Return ordered execution stages `(tap_name, stage_prefix, blocks, step_idx)`."""
+        blocks_typed = [blk for blk in self.blocks if isinstance(blk, ModularTransformerBlock)]
+        if self.loop_controller is None:
+            return [
+                (f"block_{idx + 1}", f"b{idx + 1}", [blocks_typed[idx]], None)
+                for idx in range(self.spec.n_layers)
+            ]
+        core_start = self.stem_layers
+        core_end = self.stem_layers + self.core_layers
+        core_blks = blocks_typed[core_start:core_end]
+        stages: list[tuple[str, str, list[ModularTransformerBlock], int | None]] = []
+        for idx in range(self.stem_layers):
+            stages.append((f"stem_{idx + 1}", f"stem{idx + 1}", [blocks_typed[idx]], None))
+        for step_idx in range(self.loop_controller.k_loop):
+            stages.append((f"loop_{step_idx + 1}", f"loop{step_idx + 1}", core_blks, step_idx))
+        for r_off, idx in enumerate(range(core_end, self.spec.n_layers)):
+            stages.append((f"readout_{r_off + 1}", f"readout{r_off + 1}", [blocks_typed[idx]], None))
+        return stages
+
+    def _build_attnres_site_labels(self) -> tuple[list[str], int]:
+        stages = self._build_attnres_execution_stages()
+        labels: list[str] = []
+        n_exec = 0
+        for _, prefix, stage_blks, _ in stages:
+            multi = len(stage_blks) > 1
+            for b_off, blk in enumerate(stage_blks):
+                blk_prefix = f"{prefix}_c{b_off + 1}" if multi else prefix
+                if blk.engram is not None:
+                    labels.append(f"{blk_prefix}_engram")
+                    n_exec += 1
+                labels.append(f"{blk_prefix}_attn")
+                labels.append(f"{blk_prefix}_ffn")
+                n_exec += 2
+        labels.append("final_readout")
+        return labels, n_exec
+
+    def reset_attnres_eval_stats(self, max_batches: int = 16) -> None:
+        """Reset eval-only depth-attention weight and entropy accumulators."""
+        if self._attnres_eval_accum is not None:
+            self._attnres_eval_accum.reset(max_batches=max_batches)
+
+    def freeze_attnres_eval_stats(self) -> None:
+        """Freeze eval-only depth-attention statistics so probe passes do not overwrite them."""
+        if self._attnres_eval_accum is not None:
+            self._attnres_eval_accum.freeze()
+
+    def _forward_attnres_with_layer_taps(
+        self,
+        input_ids: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        valid_mask: torch.Tensor | None,
+        sdpa_mask: torch.Tensor | None,
+        *,
+        record_taps: bool,
+    ) -> tuple[torch.Tensor, list[tuple[str, torch.Tensor]]]:
+        attnres_cfg = self.arch_spec.routing.attnres
+        eps = float(attnres_cfg.norm_eps)
+        use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
+
+        emb = self.tok_emb(input_ids)
+        taps: list[tuple[str, torch.Tensor]] = []
+        if record_taps:
+            taps.append(("emb", emb))
+
+        stages = self._build_attnres_execution_stages()
+        n_exec = sum(
+            (3 if blk.engram is not None else 2)
+            for _, _, stage_blks, _ in stages
+            for blk in stage_blks
+        )
+        n_blocks = (
+            min(n_exec, attnres_cfg.resolved_n_blocks(self.spec.n_layers))
+            if attnres_cfg.mode == "block"
+            else n_exec
+        )
+
+        record_stats = (
+            self._attnres_eval_accum is not None
+            and self._attnres_eval_accum.can_record(self.training)
+        )
+
+        bank: list[tuple[torch.Tensor, torch.Tensor]] = []
+        partial: torch.Tensor | None = None
+        mhc_bank: list[torch.Tensor] = []
+        mhc_partial: torch.Tensor | None = None
+        h_streams: torch.Tensor | None = None
+
+        if not self.use_mhc:
+            bank.append((emb, attnres_key_rmsnorm(emb, eps=eps)))
+        else:
+            n_s = self.arch_spec.routing.mhc.n_streams
+            h_streams = emb.unsqueeze(2).expand(-1, -1, n_s, -1).contiguous()
+            mhc_bank.append(h_streams)
+
+        def _aggregate_site(
+            cur_site_idx: int,
+            query_vec: torch.Tensor,
+            mhc_pooler: Callable[[torch.Tensor], torch.Tensor] | None,
+        ) -> torch.Tensor:
+            if not self.use_mhc:
+                if attnres_cfg.mode == "full" or partial is None:
+                    srcs = [pair[0] for pair in bank]
+                    keys = [pair[1] for pair in bank]
+                else:
+                    srcs = [pair[0] for pair in bank] + [partial]
+                    keys = [pair[1] for pair in bank] + [attnres_key_rmsnorm(partial, eps=eps)]
+            else:
+                assert mhc_pooler is not None
+                cand_streams = (
+                    mhc_bank
+                    if (attnres_cfg.mode == "full" or mhc_partial is None)
+                    else (mhc_bank + [mhc_partial])
+                )
+                srcs = [mhc_pooler(u_s) for u_s in cand_streams]
+                keys = [attnres_key_rmsnorm(u, eps=eps) for u in srcs]
+
+            h_agg, alpha = attnres_depth_aggregate(query_vec, srcs, keys)
+            if record_stats and self._attnres_eval_accum is not None:
+                self._attnres_eval_accum.record_site(
+                    cur_site_idx,
+                    alpha,
+                    valid_token_mask=valid_mask,
+                )
+            return h_agg
+
+        v0: torch.Tensor | None = None
+        sublayer_idx = 0
+        site_idx = 0
+        pending_tap_name: str | None = None
+
+        for tap_name, _, stage_blks, step_idx in stages:
+            if step_idx is not None:
+                assert self.loop_controller is not None
+                step_emb, step_gate = self.loop_controller.step_embedding_and_gate(
+                    step_idx,
+                    dtype=emb.dtype,
+                    device=emb.device,
+                )
+            else:
+                step_emb = None
+                step_gate = None
+
+            for block in stage_blks:
+                sublayers: list[tuple[str, MHCSublayerConnector | None]] = []
+                if block.engram is not None:
+                    sublayers.append(("engram", block.mhc_engram))
+                sublayers.append(("attn", block.mhc_attn))
+                sublayers.append(("ffn", block.mhc_ffn))
+
+                for kind, mhc_conn in sublayers:
+                    q_vec = block.get_attnres_query(kind, step_idx=step_idx, device=emb.device)
+                    pooler = mhc_conn.aggregate_input if mhc_conn is not None else None
+                    h_agg = _aggregate_site(site_idx, q_vec, pooler)
+                    site_idx += 1
+
+                    if record_taps and pending_tap_name is not None:
+                        taps.append((pending_tap_name, h_agg))
+                        pending_tap_name = None
+
+                    h_in = (h_agg + step_emb) if step_emb is not None else h_agg
+
+                    if kind == "engram":
+                        if use_ckpt:
+                            branch_out = activation_checkpoint(
+                                block.run_engram_sublayer,
+                                h_in,
+                                input_ids,
+                                valid_mask,
+                                use_reentrant=False,
+                            )
+                        else:
+                            branch_out = block.run_engram_sublayer(h_in, input_ids, valid_mask)
+                    elif kind == "attn":
+                        if use_ckpt:
+                            branch_out, v0 = activation_checkpoint(
+                                block.run_attn_sublayer,
+                                h_in,
+                                cos,
+                                sin,
+                                sdpa_mask,
+                                v0,
+                                use_reentrant=False,
+                            )
+                        else:
+                            branch_out, v0 = block.run_attn_sublayer(
+                                h_in,
+                                cos,
+                                sin,
+                                sdpa_mask,
+                                v0,
+                            )
+                    else:
+                        if use_ckpt:
+                            branch_out = activation_checkpoint(
+                                block.run_ffn_sublayer,
+                                h_in,
+                                valid_mask,
+                                use_reentrant=False,
+                            )
+                        else:
+                            branch_out = block.run_ffn_sublayer(h_in, valid_mask)
+
+                    if step_gate is not None:
+                        branch_out = step_gate * branch_out
+
+                    cur_blk_id = (sublayer_idx * n_blocks) // n_exec
+                    seal_block = (sublayer_idx == n_exec - 1) or (
+                        ((sublayer_idx + 1) * n_blocks) // n_exec != cur_blk_id
+                    )
+
+                    if not self.use_mhc:
+                        if attnres_cfg.mode == "full":
+                            bank.append((branch_out, attnres_key_rmsnorm(branch_out, eps=eps)))
+                        else:
+                            partial = branch_out if partial is None else (partial + branch_out)
+                            if seal_block:
+                                bank.append((partial, attnres_key_rmsnorm(partial, eps=eps)))
+                                partial = None
+                    else:
+                        assert mhc_conn is not None and h_streams is not None
+                        next_h_streams = mhc_conn.mix_and_update(h_streams, branch_out)
+                        delta_streams = next_h_streams - h_streams
+                        h_streams = next_h_streams
+                        if attnres_cfg.mode == "full":
+                            mhc_bank.append(delta_streams)
+                        else:
+                            mhc_partial = (
+                                delta_streams
+                                if mhc_partial is None
+                                else (mhc_partial + delta_streams)
+                            )
+                            if seal_block:
+                                mhc_bank.append(mhc_partial)
+                                mhc_partial = None
+
+                    sublayer_idx += 1
+
+            if record_taps:
+                pending_tap_name = tap_name
+
+        assert self.attnres_readout_query is not None
+        pooled = _aggregate_site(
+            site_idx,
+            self.attnres_readout_query,
+            self.mhc_readout if self.use_mhc else None,
+        )
+        if record_taps and pending_tap_name is not None:
+            taps.append((pending_tap_name, pooled))
+            pending_tap_name = None
+
+        if record_stats and self._attnres_eval_accum is not None:
+            self._attnres_eval_accum.finish_batch()
+
+        h_final = self.norm_f(pooled)
+        if record_taps:
+            taps.append(("norm_f", h_final))
+
+        amp_device = "cuda" if h_final.is_cuda else "cpu"
+        with torch.amp.autocast(amp_device, enabled=False):
+            logits = F.linear(h_final.float(), self.lm_head.weight.float())
+        return logits, taps
+
     def forward_with_layer_taps(
         self,
         input_ids: torch.Tensor,
@@ -545,6 +931,16 @@ class ArchitectureTransformer(nn.Module):
         cos, sin = self._get_rope_tables(cur_seq_len, input_ids.device)
         valid_mask = self._resolve_valid_mask(input_ids, attention_mask)
         sdpa_mask = self._build_sdpa_mask(input_ids, valid_mask, right_padded=right_padded)
+
+        if self.use_attnres:
+            return self._forward_attnres_with_layer_taps(
+                input_ids,
+                cos,
+                sin,
+                valid_mask,
+                sdpa_mask,
+                record_taps=record_taps,
+            )
 
         emb = self.tok_emb(input_ids)
         taps: list[tuple[str, torch.Tensor]] = []
@@ -712,6 +1108,8 @@ class ArchitectureTransformer(nn.Module):
                     "layer0_row_sum_err": float((m0.sum(dim=-1) - 1.0).abs().max().item()),
                     "layer0_col_sum_err": float((m0.sum(dim=-2) - 1.0).abs().max().item()),
                 }
+        if self._attnres_eval_accum is not None:
+            diag["attnres"] = self._attnres_eval_accum.export_diagnostics()
         return diag
 
 

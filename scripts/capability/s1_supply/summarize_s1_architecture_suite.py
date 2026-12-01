@@ -67,17 +67,19 @@ def _estimate_onset_epochs(milestones: list[dict[str, Any]], pool_type: str) -> 
 def summarize_architecture_receipts(receipts: list[dict[str, Any]]) -> dict[str, Any]:
     """Summarize completed architecture receipts and compute matched deltas vs dense baselines."""
     rows: list[dict[str, Any]] = []
-    dense_lookup: dict[tuple[str, str, str], dict[str, Any]] = {}
+    dense_lookup: dict[tuple[str, str, str, str], dict[str, Any]] = {}
 
     for rec in sorted(receipts, key=lambda r: str(r.get("run_id", ""))):
         if rec.get("schema") != ARCH_RUN_RECEIPT_SCHEMA or rec.get("status") != "complete":
             continue
         arch = rec.get("architecture") or {}
+        run_spec = rec.get("run_spec") or {}
         arch_id = str(arch.get("arch_id", "unknown"))
         family = str(arch.get("family", "unknown"))
         scale_id = str(arch.get("scale_id", "unknown"))
         pool_type = str(rec.get("pool_type", "unknown"))
         obj = str(rec.get("objective", "unknown"))
+        optimizer = str(run_spec.get("optimizer", "muon"))
         p_counts = rec.get("parameter_counts") or {}
         fe = rec.get("final_eval") or {}
         ms = list(rec.get("milestones") or [])
@@ -91,6 +93,8 @@ def summarize_architecture_receipts(receipts: list[dict[str, Any]]) -> dict[str,
             or probes.get("long_range_contacts_sep_ge_24")
             or {}
         )
+        arch_diag = fe.get("arch_diagnostics") or {}
+        attnres_diag = arch_diag.get("attnres")
 
         row: dict[str, Any] = {
             "run_id": str(rec["run_id"]),
@@ -99,6 +103,7 @@ def summarize_architecture_receipts(receipts: list[dict[str, Any]]) -> dict[str,
             "arch_id": arch_id,
             "scale_id": scale_id,
             "objective": obj,
+            "optimizer": optimizer,
             "paradigm_display": rec.get("paradigm_display"),
             "epochs_completed": int(rec.get("epochs_completed", 0)),
             "P_core": int(p_counts.get("n_params_core", 0)),
@@ -126,13 +131,30 @@ def summarize_architecture_receipts(receipts: list[dict[str, Any]]) -> dict[str,
             "lr_contact_final_auroc": lr_ct.get("final"),
             "lr_contact_erasure_drop": lr_ct.get("erasure_drop"),
         }
+        if isinstance(attnres_diag, dict):
+            ent_list = attnres_diag.get("entropy_bits_per_site") or []
+            row["attnres_mode"] = attnres_diag.get("mode")
+            row["attnres_mean_entropy_bits"] = (
+                float(sum(float(v) for v in ent_list) / float(len(ent_list)))
+                if ent_list
+                else None
+            )
+            row["attnres_deep_lookback_mass"] = attnres_diag.get("deep_lookback_early_mid_mass")
+            row["attnres_readout_entropy_bits"] = float(ent_list[-1]) if ent_list else None
+
         rows.append(row)
-        if arch_id in ("dense", "looped_k1") and arch_id == "dense":
-            dense_lookup[(pool_type, scale_id, obj)] = row
+        if arch_id == "dense":
+            dense_lookup[(pool_type, scale_id, obj, optimizer)] = row
 
     # Attach matched dense deltas
     for row in rows:
-        ref = dense_lookup.get((row["pool_type"], row["scale_id"], row["objective"]))
+        ref = dense_lookup.get(
+            (row["pool_type"], row["scale_id"], row["objective"], row["optimizer"])
+        )
+        if ref is None:
+            ref = dense_lookup.get(
+                (row["pool_type"], row["scale_id"], row["objective"], "muon")
+            )
         if ref is None:
             continue
         for metric in (

@@ -132,6 +132,7 @@ def evaluate_pure_random_capacity(
     )
 
     try:
+        arch_model.reset_attnres_eval_stats(max_batches=16)
         if canon_obj == "ar":
             n_eval = n_total
             seq_bits_list: list[np.ndarray] = []
@@ -244,6 +245,7 @@ def evaluate_pure_random_capacity(
             std_seq_bits = float(seq_bits_accum.std(ddof=0))
             mc_se_bits = float(std_seq_bits / math.sqrt(max(1, n_eval)))
     finally:
+        arch_model.freeze_attnres_eval_stats()
         if was_training:
             model.train()
 
@@ -1121,18 +1123,22 @@ def evaluate_synthetic_pool(
     uf_store = _fixed_array_to_packed_store(pool_slice.unseen_family_sequences)
 
     # Note: PackedSequenceStore collates with PAD=22; ensure fixed-vocab models work cleanly
-    three_tier = evaluate_three_tier_bits(
-        model,
-        train_sub_store=train_store,
-        unseen_homolog_store=uh_store,
-        unseen_fold_store=uf_store,
-        objective=canon_obj,
-        batch_size=batch_size,
-        precision=precision,
-        loo_probes=2,
-        mask_rate=mask_rate,
-        eval_temperature_calibration=eval_temperature_calibration,
-    )
+    arch_model.reset_attnres_eval_stats(max_batches=16)
+    try:
+        three_tier = evaluate_three_tier_bits(
+            model,
+            train_sub_store=train_store,
+            unseen_homolog_store=uh_store,
+            unseen_fold_store=uf_store,
+            objective=canon_obj,
+            batch_size=batch_size,
+            precision=precision,
+            loo_probes=2,
+            mask_rate=mask_rate,
+            eval_temperature_calibration=eval_temperature_calibration,
+        )
+    finally:
+        arch_model.freeze_attnres_eval_stats()
     nat = three_tier["native"]
     t_opt = float(nat.get("optimal_temperature_unseen_fold") or 1.0)
     if not math.isfinite(t_opt) or t_opt <= 0.0:
@@ -1364,11 +1370,17 @@ def evaluate_synthetic_layerwise_probes(
                     sequence_indices=idx_uf,
                 )
             except TypeError:
-                suite_metrics = pool_slice.eval_suite.run_layerwise_probes(
-                    stacked_4d,
-                    split="unseen_family",
-                    max_sequences=int(n_uf),
-                )
+                try:
+                    suite_metrics = pool_slice.eval_suite.run_layerwise_probes(
+                        stacked_4d,
+                        split="unseen_family",
+                        max_sequences=int(n_uf),
+                    )
+                except TypeError:
+                    suite_metrics = pool_slice.eval_suite.run_layerwise_probes(
+                        stacked_4d,
+                        split="unseen_family",
+                    )
             results["official_suite_probes"] = suite_metrics
             if isinstance(suite_metrics, Mapping):
                 mh_suite: dict[str, Any] = {}
@@ -1837,18 +1849,22 @@ def evaluate_natural_pool(
     uh_store = arm_splits["eval_unseen_homolog"]
     uf_store = arm_splits["eval_unseen_fold"]
 
-    three_tier = evaluate_three_tier_bits(
-        model,
-        train_sub_store=train_eval_store,
-        unseen_homolog_store=uh_store,
-        unseen_fold_store=uf_store,
-        objective=canon_obj,
-        batch_size=batch_size,
-        precision=precision,
-        loo_probes=4,
-        mask_rate=mask_rate,
-        eval_temperature_calibration=eval_temperature_calibration,
-    )
+    arch_model.reset_attnres_eval_stats(max_batches=16)
+    try:
+        three_tier = evaluate_three_tier_bits(
+            model,
+            train_sub_store=train_eval_store,
+            unseen_homolog_store=uh_store,
+            unseen_fold_store=uf_store,
+            objective=canon_obj,
+            batch_size=batch_size,
+            precision=precision,
+            loo_probes=4,
+            mask_rate=mask_rate,
+            eval_temperature_calibration=eval_temperature_calibration,
+        )
+    finally:
+        arch_model.freeze_attnres_eval_stats()
     nat = three_tier["native"]
     h_uf_cal = float(nat.get("H_unseen_fold_cal", nat["H_unseen_fold"]))
 

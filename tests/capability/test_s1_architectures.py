@@ -17,9 +17,14 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.capability.s1_supply.run_s1_architecture_suite import (
     build_canonical_s1_architecture_queues,
+    build_s1_7_attnres_expansion_queue,
 )
 from scripts.capability.s1_supply.summarize_s1_architecture_suite import (
     summarize_architecture_receipts,
+)
+from scripts.capability.s2_demand.run_s2_natural_arch_validation import (
+    build_canonical_s2_natural_arch_queue,
+    build_s2_natural_attnres_queue,
 )
 from src.capability.architectures import (
     BOS_TOKEN_ID,
@@ -29,13 +34,19 @@ from src.capability.architectures import (
     SCALE_SPECS,
     VOCAB_AA,
     ArchitectureRunSpec,
+    ArchitectureSpec,
     ArchitectureTransformer,
+    AttnResConfig,
     EngramConfig,
+    LoopedConfig,
     MultiHeadPrimeEngramLookup,
+    ResidualRoutingConfig,
+    assert_no_forbidden_infra_strings,
     build_architecture_optimizer,
     build_architecture_spec,
     build_mini_synthetic_fixture,
     count_architecture_parameters,
+    default_attnres_blocks,
     evaluate_synthetic_pool,
     execute_architecture_run,
     is_arch_run_completed,
@@ -550,5 +561,372 @@ def test_synthetic_pool_store_and_eval_suite_contract_integration(
     assert ev["layerwise_probes"]["multihop"]["3_hop"]["peak"] > 0.50
     assert ev["layerwise_probes"]["burial"]["peak"] > 0.20
     assert ev["layerwise_probes"]["long_range_contacts"]["peak"] > 0.60
+
+
+# --------------------------------------------------------------------------- #
+# 6. Kimi Attention Residuals (Full & Block AttnRes), Synergies, Diagnostics, & Queues
+# --------------------------------------------------------------------------- #
+
+ATTNRES_PRESETS: tuple[str, ...] = (
+    "attnres_full",
+    "attnres_block",
+    "attnres_block_looped_k2_shared",
+    "attnres_block_looped_k2_indep",
+    "attnres_block_engram_4x",
+    "attnres_block_mhc",
+    "attnres_block_engram_4x_looped_k2",
+    "attnres_full_engram_4x_looped_k2",
+)
+
+
+def test_attnres_backward_compatibility_and_non_attnres_invariance() -> None:
+    """Legacy JSON payloads without `attnres` or `probe_milestone_epochs` must load cleanly."""
+    assert default_attnres_blocks(6) == 4
+    assert default_attnres_blocks(11) == 8
+    assert default_attnres_blocks(21) == 8
+
+    legacy_run_dict = {
+        "run_id": "s1_7_mhc_synth25m_ar_35m_muon_e40",
+        "pool_type": "synthetic_gt",
+        "architecture": {
+            "arch_id": "mhc",
+            "family": "s1_7_residual_routing",
+            "scale_id": "35m",
+            "engram": {"enabled": False},
+            "looped": {"enabled": False, "k_loop": 1, "max_loop_steps": 4},
+            "routing": {
+                "use_value_residual": False,
+                "attn_gate_mode": "none",
+                "mhc": {"enabled": True, "n_streams": 4, "sinkhorn_iters": 5, "diag_init": 3.0},
+                "use_moe": False,
+            },
+        },
+        "objective": "ar",
+        "max_epochs": 40,
+    }
+    loaded = ArchitectureRunSpec.from_dict(legacy_run_dict)
+    assert loaded.architecture.routing.attnres.mode == "none"
+    assert not loaded.architecture.routing.attnres.enabled
+    assert loaded.probe_milestone_epochs == ()
+
+    for non_attnres_preset in ("dense", "engram_1x", "looped_k2", "mhc", "value_residual", "moe_2x"):
+        m = ArchitectureTransformer(non_attnres_preset, "ar", scale_id="0.5m", max_seq_len=16)
+        assert all("attnres_" not in k for k in m.state_dict())
+        assert "attnres" not in m.architecture_diagnostics()
+
+
+def test_attnres_zero_init_uniform_depth_weights_and_block_reduction_invariant() -> None:
+    """Verify exact uniform 1/S_l init weights, normalized_entropy == 1.0, and Block(N=2L) == Full."""
+    inp = torch.randint(0, VOCAB_AA, (3, 16), dtype=torch.long)
+    valid = torch.ones((3, 16), dtype=torch.bool)
+    valid[2, 12:] = False
+
+    # 1) Zero-init uniform depth attention on both Full AttnRes and Block AttnRes
+    for preset in ("attnres_full", "attnres_block"):
+        torch.manual_seed(2026)
+        model = ArchitectureTransformer(preset, "ar", scale_id="8m", max_seq_len=32)
+        model.eval()
+        model.reset_attnres_eval_stats(max_batches=4)
+        with torch.no_grad():
+            _ = model(inp, valid, right_padded=True)
+        model.freeze_attnres_eval_stats()
+        diag = model.architecture_diagnostics()["attnres"]
+
+        if preset == "attnres_block":
+            assert diag["n_blocks"] == 4
+        else:
+            assert diag["n_blocks"] is None
+
+        alpha_mat = diag["mean_alpha_matrix"]
+        norm_ents = diag["normalized_entropy_per_site"]
+        eff_depths = diag["effective_depth_per_site"]
+        assert len(alpha_mat) == diag["n_sites"] == 2 * SCALE_SPECS["8m"].n_layers + 1
+        for site_i, row in enumerate(alpha_mat):
+            s_l = len(row)
+            expected_u = 1.0 / float(s_l)
+            for val in row:
+                assert abs(val - expected_u) < 2e-6
+            assert abs(sum(row) - 1.0) < 1e-5
+            assert abs(eff_depths[site_i] - float(s_l)) < 1e-4
+            if s_l > 1:
+                assert norm_ents[site_i] == pytest.approx(1.0, abs=1e-5)
+            else:
+                assert norm_ents[site_i] == 0.0
+        assert diag["readout_alpha"] == alpha_mat[-1]
+
+    # 2) Mathematical reduction invariant: Block AttnRes with n_blocks = 2 * n_layers == Full AttnRes!
+    n_layers = SCALE_SPECS["8m"].n_layers
+    spec_full = build_architecture_spec("attnres_full", scale_id="8m")
+    spec_block_2l = ArchitectureSpec(
+        arch_id="attnres_block",
+        family="s1_7_residual_routing",
+        scale_id="8m",
+        routing=ResidualRoutingConfig(
+            attnres=AttnResConfig(mode="block", n_blocks=2 * n_layers)
+        ),
+    )
+
+    torch.manual_seed(98765)
+    m_full = ArchitectureTransformer(spec_full, "oa_uniform", max_seq_len=32)
+    torch.manual_seed(98765)
+    m_blk_2l = ArchitectureTransformer(spec_block_2l, "oa_uniform", max_seq_len=32)
+
+    m_full.eval()
+    m_blk_2l.eval()
+    with torch.no_grad():
+        logits_full, taps_full = m_full.forward_with_layer_taps(inp, valid, record_taps=True)
+        logits_blk, taps_blk = m_blk_2l.forward_with_layer_taps(inp, valid, record_taps=True)
+
+    max_diff = float((logits_full - logits_blk).abs().max().item())
+    assert max_diff < 1e-5
+    assert [n for n, _ in taps_full] == [n for n, _ in taps_blk]
+    for (_, t_f), (_, t_b) in zip(taps_full, taps_blk):
+        assert torch.allclose(t_f, t_b, atol=1e-5, rtol=0.0)
+
+
+@pytest.mark.parametrize("preset", ATTNRES_PRESETS)
+@pytest.mark.parametrize("objective", ["ar", "mlm_15", "oa_uniform"])
+def test_attnres_all_presets_forward_backward_grad_ckpt_and_ddp_touch(
+    preset: str,
+    objective: str,
+) -> None:
+    """Verify forward, taps, gradient_checkpointing=True, and DDP-safe gradients across 8x3 grid."""
+    torch.manual_seed(555)
+    spec = build_architecture_spec(preset, scale_id="0.5m")
+    model = ArchitectureTransformer(
+        spec,
+        objective,
+        max_seq_len=32,
+        gradient_checkpointing=True,
+    )
+    model.train()
+
+    tokens = torch.randint(0, VOCAB_AA, (3, 20), dtype=torch.long)
+    lengths = torch.tensor([20, 16, 12], dtype=torch.long)
+    prep = prepare_objective_batch(objective, tokens, lengths)
+
+    logits, taps = model.forward_with_layer_taps(
+        prep.input_ids,
+        prep.attention_mask,
+        right_padded=True,
+        record_taps=True,
+    )
+    assert logits.shape == (3, 20, VOCAB_AA)
+    assert logits.dtype == torch.float32
+    assert torch.isfinite(logits).all()
+
+    tap_names = [n for n, _ in taps]
+    assert tap_names[0] == "emb" and tap_names[-1] == "norm_f"
+    if spec.looped.enabled:
+        assert "loop_1" in tap_names and "loop_2" in tap_names
+    else:
+        assert len(tap_names) == SCALE_SPECS["0.5m"].n_layers + 2
+
+    loss = logits[prep.loss_mask].pow(2).mean()
+    loss.backward()
+
+    attnres_nonzero_grads = 0
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        assert param.grad is not None, f"DDP unsafe None grad on {name} ({preset}, {objective})"
+        assert torch.isfinite(param.grad).all(), f"Non-finite grad on {name}"
+        if "attnres_" in name and float(param.grad.abs().max().item()) > 0.0:
+            attnres_nonzero_grads += 1
+
+    assert attnres_nonzero_grads >= 2
+    assert model.attnres_readout_query is not None
+    assert float(model.attnres_readout_query.grad.abs().max().item()) > 0.0  # type: ignore[union-attr]
+    if model.loop_controller is not None:
+        assert float(model.loop_controller.loop_step_weight.grad.abs().max().item()) > 0.0  # type: ignore[union-attr]
+        assert float(model.loop_controller.loop_gate_logit.grad.abs().max().item()) > 0.0  # type: ignore[union-attr]
+
+
+def test_attnres_looped_step_indep_iso_p_core_and_optimizer_grouping() -> None:
+    """Verify P_core invariance across k_loop for step-indep queries and AdamW wd=0 grouping."""
+    specs = [
+        ArchitectureSpec(
+            arch_id=f"attnres_indep_k{k}",
+            family="s1_7_residual_routing",
+            scale_id="8m",
+            looped=LoopedConfig(enabled=True, k_loop=k, max_loop_steps=4),
+            routing=ResidualRoutingConfig(
+                attnres=AttnResConfig(mode="block", loop_share_queries=False)
+            ),
+        )
+        for k in (1, 2, 4)
+    ]
+    counts = [count_architecture_parameters(ArchitectureTransformer(s, "ar", max_seq_len=16)) for s in specs]
+    assert counts[0]["n_params_core"] == counts[1]["n_params_core"] == counts[2]["n_params_core"]
+
+    # Check both 1D (`attnres_query_*`, `attnres_readout_query`) and 2D (`attnres_loop_query_*`)
+    combo_model = ArchitectureTransformer(
+        "attnres_block_engram_4x_looped_k2",
+        "ar",
+        scale_id="0.5m",
+        max_seq_len=16,
+    )
+    attnres_param_ids = {
+        id(p) for n, p in combo_model.named_parameters() if "attnres_" in n
+    }
+    assert len(attnres_param_ids) > 0
+
+    for opt_name in ("muon", "adamw"):
+        opt, split = build_architecture_optimizer(
+            combo_model,
+            optimizer_name=opt_name,
+            peak_lr=1e-3,
+            weight_decay=0.01,
+            device=torch.device("cpu"),
+        )
+        assert sum(split.values()) == sum(p.numel() for p in combo_model.parameters())
+        found_ids: set[int] = set()
+        for group in opt.param_groups:
+            group_ids = {id(p) for p in group["params"]}
+            overlap = group_ids & attnres_param_ids
+            if overlap:
+                assert not group.get("use_muon", False), f"attnres param placed in Muon under {opt_name}"
+                assert float(group["weight_decay"]) == 0.0, f"attnres param has non-zero wd under {opt_name}"
+                found_ids |= overlap
+        assert found_ids == attnres_param_ids
+
+
+def test_attnres_end_to_end_run_milestone_probes_and_summary(tmp_path: Path) -> None:
+    """Verify end-to-end training, milestone depth-attention diagnostics, probe_milestone_epochs, and summary."""
+    synth_dir = build_mini_synthetic_fixture(
+        tmp_path / "mini_synth_attnres",
+        n_families=16,
+        seqs_per_family=4,
+        seq_len=64,
+    )
+    out_dir = tmp_path / "out_attnres"
+
+    spec_dense_adamw = ArchitectureRunSpec(
+        run_id="s1_7_dense_synth_ar_0p5m_adamw_e3",
+        pool_type="synthetic_gt",
+        architecture=build_architecture_spec("dense", scale_id="0.5m"),
+        objective="ar",
+        max_epochs=3,
+        eval_epochs=(1, 2, 3),
+        d_tokens=64 * 32,
+        m_families=16,
+        max_seq_len=64,
+        batch_size=16,
+        optimizer="adamw",
+        precision="fp32_strict",
+        eval_layerwise_probes_at_final=True,
+        eval_layerwise_probes_at_milestones=False,
+        save_final_checkpoint=False,
+    )
+    spec_attnres_adamw = ArchitectureRunSpec(
+        run_id="s1_7_attnres_block_synth_ar_0p5m_adamw_e3",
+        pool_type="synthetic_gt",
+        architecture=build_architecture_spec("attnres_block", scale_id="0.5m"),
+        objective="ar",
+        max_epochs=3,
+        eval_epochs=(1, 2, 3),
+        probe_milestone_epochs=(2,),
+        d_tokens=64 * 32,
+        m_families=16,
+        max_seq_len=64,
+        batch_size=16,
+        optimizer="adamw",
+        precision="fp32_strict",
+        eval_layerwise_probes_at_final=True,
+        eval_layerwise_probes_at_milestones=False,
+        save_final_checkpoint=False,
+    )
+
+    res_dense = execute_architecture_run(
+        spec_dense_adamw,
+        out_dir,
+        synthetic_pool_dir=synth_dir,
+        device="cpu",
+    )
+    res_attnres = execute_architecture_run(
+        spec_attnres_adamw,
+        out_dir,
+        synthetic_pool_dir=synth_dir,
+        device="cpu",
+    )
+    assert res_dense["status"] == "complete"
+    assert res_attnres["status"] == "complete"
+
+    ms_by_ep = {int(m["epoch"]): m for m in res_attnres["milestones"]}
+    assert set(ms_by_ep.keys()) == {1, 2, 3}
+    # Probe milestone selective scheduling: epoch 1 skipped, epoch 2 ran, epoch 3 (final) ran!
+    assert "layerwise_probes" not in ms_by_ep[1]
+    assert "layerwise_probes" in ms_by_ep[2]
+    assert "layerwise_probes" in ms_by_ep[3]
+
+    for ep, ms in ms_by_ep.items():
+        ar_diag = ms["arch_diagnostics"]["attnres"]
+        assert ar_diag["mode"] == "block"
+        assert ar_diag["n_blocks"] == 4
+        assert len(ar_diag["mean_alpha_matrix"]) == ar_diag["n_sites"]
+        assert len(ar_diag["entropy_bits_per_site"]) == ar_diag["n_sites"]
+        assert math.isfinite(float(ar_diag["deep_lookback_early_mid_mass"]))
+        assert ar_diag["readout_alpha"] == ar_diag["mean_alpha_matrix"][-1], f"ep={ep}"
+
+    summary = summarize_architecture_receipts([res_dense, res_attnres])
+    assert summary["n_completed_runs"] == 2
+    by_id = {r["run_id"]: r for r in summary["runs"]}
+    row_ar = by_id[spec_attnres_adamw.run_id]
+    assert row_ar["optimizer"] == "adamw"
+    assert row_ar["attnres_mode"] == "block"
+    assert row_ar["attnres_mean_entropy_bits"] is not None
+    assert row_ar["attnres_deep_lookback_mass"] is not None
+    assert row_ar["attnres_readout_entropy_bits"] is not None
+    assert "vs_dense_c_eff_core" in row_ar
+    assert "vs_dense_delta_h_univ_cal" in row_ar
+
+
+def test_s1_7_and_s2_attnres_queue_builders_exact_counts_and_uniqueness() -> None:
+    """Verify exact 112 + 154 S1 runs and 42 S2 natural runs with zero duplicates or infra leaks."""
+    base_queues = build_canonical_s1_architecture_queues()
+    base_runs = [sp for q in base_queues.values() for sp in q]
+    assert len(base_runs) == 112
+
+    exp_runs = build_s1_7_attnres_expansion_queue()
+    assert len(exp_runs) == 154
+
+    base_ids = {sp.run_id for sp in base_runs}
+    exp_ids = [sp.run_id for sp in exp_runs]
+    assert len(set(exp_ids)) == 154
+    assert base_ids.isdisjoint(set(exp_ids))
+
+    for sp in exp_runs:
+        assert sp.canonical_campaign_subdir == "s1_7_residual_routing"
+        assert sp.batch_size * sp.grad_accum_steps == 128
+        d = sp.to_dict()
+        assert_no_forbidden_infra_strings(d, label=sp.run_id)
+        reloaded = ArchitectureRunSpec.from_dict(json.loads(json.dumps(d)))
+        assert reloaded.run_id == sp.run_id
+        assert reloaded.probe_milestone_epochs == sp.probe_milestone_epochs
+        if sp.pool_type == "synthetic_gt" and sp.objective == "ar":
+            if sp.architecture.scale_id == "35m":
+                assert sp.probe_milestone_epochs == (5, 10, 20, 40)
+            elif sp.architecture.scale_id == "150m":
+                assert sp.probe_milestone_epochs == (5, 10, 20)
+
+    class _DummyNaturalBundle:
+        arm_ids = ("cath_s40_25m",)
+
+    s2_base = build_canonical_s2_natural_arch_queue(_DummyNaturalBundle())  # type: ignore[arg-type]
+    s2_attnres = build_s2_natural_attnres_queue(_DummyNaturalBundle())  # type: ignore[arg-type]
+    assert len(s2_attnres) == 42
+    s2_ar_ids = [sp.run_id for sp in s2_attnres]
+    assert len(set(s2_ar_ids)) == 42
+    assert {sp.run_id for sp in s2_base}.isdisjoint(set(s2_ar_ids))
+
+    for sp in s2_attnres:
+        assert sp.batch_size * sp.grad_accum_steps == 128
+        assert_no_forbidden_infra_strings(sp.to_dict(), label=sp.run_id)
+        if sp.objective == "ar":
+            expected_ms = (5, 10, 20, 40) if sp.architecture.scale_id == "35m" else (5, 10, 20)
+            assert sp.probe_milestone_epochs == expected_ms
+        else:
+            assert sp.probe_milestone_epochs == ()
+
 
 

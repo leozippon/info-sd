@@ -106,6 +106,69 @@ def build_canonical_s2_natural_arch_queue(
     return specs
 
 
+def build_s2_natural_attnres_queue(
+    bundle: Stage2Bundle,
+    *,
+    arm_id: str | None = None,
+    scales: tuple[str, ...] = ("35m", "150m"),
+    objectives: tuple[str, ...] = ("ar", "mlm_15", "oa_uniform"),
+    seed: int = 20261129,
+) -> list[ArchitectureRunSpec]:
+    """Build 42 natural CATH/UniRef50 validation runs for Kimi AttnRes & synergy combinations."""
+    eff_arm = arm_id if arm_id else str(bundle.arm_ids[0])
+    attnres_presets = (
+        "attnres_full",
+        "attnres_block",
+        "attnres_block_looped_k2_shared",
+        "attnres_block_looped_k2_indep",
+        "attnres_block_engram_4x",
+        "attnres_block_mhc",
+        "attnres_block_engram_4x_looped_k2",
+    )
+
+    specs: list[ArchitectureRunSpec] = []
+    for scale_id in scales:
+        max_ep = 40 if scale_id == "35m" else 20
+        for preset in attnres_presets:
+            arch = build_architecture_spec(preset, scale_id=scale_id)
+            heavy_act = arch.looped.enabled or arch.routing.mhc.enabled
+            if scale_id == "35m":
+                bs, ga = (32, 4) if heavy_act else (64, 2)
+            else:
+                bs, ga = (16, 8) if heavy_act else (32, 4)
+
+            for obj in objectives:
+                probe_ms = (
+                    ((5, 10, 20, 40) if scale_id == "35m" else (5, 10, 20))
+                    if obj == "ar"
+                    else ()
+                )
+                run_id = (
+                    f"s2_1_arch_{slugify_token(preset)}_{slugify_token(eff_arm)}"
+                    f"_{slugify_token(obj)}_{slugify_token(scale_id)}_muon_e{max_ep}"
+                )
+                specs.append(
+                    ArchitectureRunSpec(
+                        run_id=run_id,
+                        pool_type="natural",
+                        architecture=arch,
+                        objective=obj,
+                        arm_id=eff_arm,
+                        max_epochs=max_ep,
+                        eval_epochs=choose_milestone_epochs(max_ep),
+                        probe_milestone_epochs=probe_ms,
+                        optimizer="muon",
+                        batch_size=bs,
+                        grad_accum_steps=ga,
+                        seed=seed,
+                        eval_temperature_calibration=True,
+                        eval_downstream_at_milestones=True,
+                        eval_layerwise_probes_at_final=True,
+                    )
+                )
+    return specs
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="2.1 Natural CATH/UniRef50 Architecture Validation Worker.")
     p.add_argument("--bundle-dir", type=Path, default=DEFAULT_NATURAL_BUNDLE)
@@ -118,6 +181,12 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=None,
         help="Write canonical 2.1 natural architecture validation queue JSON (+ .sha256) and exit.",
+    )
+    p.add_argument(
+        "--write-attnres-queue",
+        type=Path,
+        default=None,
+        help="Write 2.1 natural AttnRes validation queue JSON (+ .sha256) and exit.",
     )
     p.add_argument("--device", type=str, default="cuda:0")
     p.add_argument("--use-compile", action="store_true")
@@ -149,6 +218,28 @@ def main() -> None:
             },
         )
         print(f"[s2-arch] Wrote {out_q} ({len(rows)} natural validation runs)", flush=True)
+        return
+
+    if args.write_attnres_queue is not None:
+        q_specs = build_s2_natural_attnres_queue(
+            bundle,
+            arm_id=args.arm_id.strip() or None,
+        )
+        rows = [sp.to_dict() for sp in q_specs]
+        out_q = args.write_attnres_queue.resolve()
+        if out_q.is_dir():
+            out_q = out_q / "s2_1_attnres_arch_queue.json"
+        atomic_write_json_with_sha256(
+            out_q,
+            {
+                "schema": "s2_1_natural_arch_queue",
+                "campaign_id": "s2_1_attnres_validation",
+                "bundle_dir": str(args.bundle_dir.resolve()),
+                "n_runs": len(rows),
+                "runs": rows,
+            },
+        )
+        print(f"[s2-arch] Wrote {out_q} ({len(rows)} natural AttnRes validation runs)", flush=True)
         return
 
     is_ddp = int(os.environ.get("WORLD_SIZE", "1")) > 1

@@ -52,6 +52,12 @@ ARCH_FAMILIES: tuple[str, ...] = (
     "s1_7_residual_routing",
 )
 ATTN_GATE_MODES: tuple[str, ...] = ("none", "headwise", "elementwise")
+ATTNRES_MODES: tuple[str, ...] = ("none", "full", "block")
+
+
+def default_attnres_blocks(n_layers: int) -> int:
+    """Return default Kimi Block AttnRes block count (4 for n_layers <= 8, else 8)."""
+    return 4 if int(n_layers) <= 8 else 8
 
 
 def validate_engram_orders(orders: tuple[int, ...] | list[int]) -> tuple[int, ...]:
@@ -256,12 +262,64 @@ class MHCConfig:
 
 
 @dataclass(frozen=True)
+class AttnResConfig:
+    """Configuration for 1.7 Kimi Attention Residuals (Full AttnRes & Block AttnRes)."""
+
+    mode: str = "none"
+    n_blocks: int | None = None
+    loop_share_queries: bool = False
+    norm_eps: float = 1e-6
+
+    def __post_init__(self) -> None:
+        canon_mode = str(self.mode).strip().lower()
+        if canon_mode not in ATTNRES_MODES:
+            raise ValueError(f"Unsupported attnres mode {self.mode!r}; expected {ATTNRES_MODES}")
+        object.__setattr__(self, "mode", canon_mode)
+        if self.n_blocks is not None:
+            nb = int(self.n_blocks)
+            if nb < 1:
+                raise ValueError(f"AttnRes n_blocks must be >= 1, got {nb}")
+            object.__setattr__(self, "n_blocks", nb)
+        if float(self.norm_eps) <= 0.0:
+            raise ValueError(f"AttnRes norm_eps must be > 0, got {self.norm_eps}")
+
+    @property
+    def enabled(self) -> bool:
+        return self.mode != "none"
+
+    def resolved_n_blocks(self, n_layers: int) -> int:
+        if self.n_blocks is not None:
+            return int(self.n_blocks)
+        return default_attnres_blocks(n_layers)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "n_blocks": self.n_blocks,
+            "loop_share_queries": bool(self.loop_share_queries),
+            "norm_eps": float(self.norm_eps),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> AttnResConfig:
+        if not data:
+            return cls()
+        return cls(
+            mode=str(data.get("mode", "none")),
+            n_blocks=int(data["n_blocks"]) if data.get("n_blocks") is not None else None,
+            loop_share_queries=bool(data.get("loop_share_queries", False)),
+            norm_eps=float(data.get("norm_eps", 1e-6)),
+        )
+
+
+@dataclass(frozen=True)
 class ResidualRoutingConfig:
     """Configuration for 1.7 Residual Anti-Erasure & Fine-Grained SwiGLU MoE Routing."""
 
     use_value_residual: bool = False
     attn_gate_mode: str = "none"
     mhc: MHCConfig = field(default_factory=MHCConfig)
+    attnres: AttnResConfig = field(default_factory=AttnResConfig)
     use_moe: bool = False
     moe_n_experts: int = 8
     moe_top_k: int = 2
@@ -307,6 +365,7 @@ class ResidualRoutingConfig:
             "use_value_residual": bool(self.use_value_residual),
             "attn_gate_mode": self.attn_gate_mode,
             "mhc": self.mhc.to_dict(),
+            "attnres": self.attnres.to_dict(),
             "use_moe": bool(self.use_moe),
             "moe_n_experts": int(self.moe_n_experts),
             "moe_top_k": int(self.moe_top_k),
@@ -323,6 +382,7 @@ class ResidualRoutingConfig:
             use_value_residual=bool(data.get("use_value_residual", False)),
             attn_gate_mode=str(data.get("attn_gate_mode", "none")),
             mhc=MHCConfig.from_dict(data.get("mhc")),
+            attnres=AttnResConfig.from_dict(data.get("attnres")),
             use_moe=bool(data.get("use_moe", False)),
             moe_n_experts=int(data.get("moe_n_experts", 8)),
             moe_top_k=int(data.get("moe_top_k", 2)),
@@ -397,6 +457,14 @@ ARCHITECTURE_PRESET_NAMES: tuple[str, ...] = (
     "moe_4x",
     "moe_iso_total_150m",
     "moe_2x_engram_2x",
+    "attnres_full",
+    "attnres_block",
+    "attnres_block_looped_k2_shared",
+    "attnres_block_looped_k2_indep",
+    "attnres_block_engram_4x",
+    "attnres_block_mhc",
+    "attnres_block_engram_4x_looped_k2",
+    "attnres_full_engram_4x_looped_k2",
 )
 
 
@@ -546,6 +614,103 @@ def build_architecture_spec(
             ),
         )
 
+    if key == "attnres_full":
+        return ArchitectureSpec(
+            arch_id="attnres_full",
+            family="s1_7_residual_routing",
+            scale_id=scale_id,
+            routing=ResidualRoutingConfig(attnres=AttnResConfig(mode="full")),
+        )
+
+    if key == "attnres_block":
+        return ArchitectureSpec(
+            arch_id="attnres_block",
+            family="s1_7_residual_routing",
+            scale_id=scale_id,
+            routing=ResidualRoutingConfig(attnres=AttnResConfig(mode="block")),
+        )
+
+    if key == "attnres_block_looped_k2_shared":
+        return ArchitectureSpec(
+            arch_id="attnres_block_looped_k2_shared",
+            family="s1_7_residual_routing",
+            scale_id=scale_id,
+            looped=LoopedConfig(enabled=True, k_loop=2, max_loop_steps=4),
+            routing=ResidualRoutingConfig(
+                attnres=AttnResConfig(mode="block", loop_share_queries=True)
+            ),
+        )
+
+    if key == "attnres_block_looped_k2_indep":
+        return ArchitectureSpec(
+            arch_id="attnres_block_looped_k2_indep",
+            family="s1_7_residual_routing",
+            scale_id=scale_id,
+            looped=LoopedConfig(enabled=True, k_loop=2, max_loop_steps=4),
+            routing=ResidualRoutingConfig(
+                attnres=AttnResConfig(mode="block", loop_share_queries=False)
+            ),
+        )
+
+    if key == "attnres_block_engram_4x":
+        return ArchitectureSpec(
+            arch_id="attnres_block_engram_4x",
+            family="s1_7_residual_routing",
+            scale_id=scale_id,
+            engram=EngramConfig(
+                enabled=True,
+                orders=(3, 4, 5, 6) if include_6mer else (3, 4, 5),
+                include_6mer=bool(include_6mer),
+                table_multiplier=4.0,
+            ),
+            routing=ResidualRoutingConfig(attnres=AttnResConfig(mode="block")),
+        )
+
+    if key == "attnres_block_mhc":
+        return ArchitectureSpec(
+            arch_id="attnres_block_mhc",
+            family="s1_7_residual_routing",
+            scale_id=scale_id,
+            routing=ResidualRoutingConfig(
+                mhc=MHCConfig(enabled=True, n_streams=4, sinkhorn_iters=5),
+                attnres=AttnResConfig(mode="block"),
+            ),
+        )
+
+    if key == "attnres_block_engram_4x_looped_k2":
+        return ArchitectureSpec(
+            arch_id="attnres_block_engram_4x_looped_k2",
+            family="s1_7_residual_routing",
+            scale_id=scale_id,
+            engram=EngramConfig(
+                enabled=True,
+                orders=(3, 4, 5, 6) if include_6mer else (3, 4, 5),
+                include_6mer=bool(include_6mer),
+                table_multiplier=4.0,
+            ),
+            looped=LoopedConfig(enabled=True, k_loop=2, max_loop_steps=4),
+            routing=ResidualRoutingConfig(
+                attnres=AttnResConfig(mode="block", loop_share_queries=False)
+            ),
+        )
+
+    if key == "attnres_full_engram_4x_looped_k2":
+        return ArchitectureSpec(
+            arch_id="attnres_full_engram_4x_looped_k2",
+            family="s1_7_residual_routing",
+            scale_id=scale_id,
+            engram=EngramConfig(
+                enabled=True,
+                orders=(3, 4, 5, 6) if include_6mer else (3, 4, 5),
+                include_6mer=bool(include_6mer),
+                table_multiplier=4.0,
+            ),
+            looped=LoopedConfig(enabled=True, k_loop=2, max_loop_steps=4),
+            routing=ResidualRoutingConfig(
+                attnres=AttnResConfig(mode="full", loop_share_queries=False)
+            ),
+        )
+
     raise ValueError(
         f"Unknown architecture preset {preset!r}; expected one of {ARCHITECTURE_PRESET_NAMES}"
     )
@@ -562,6 +727,7 @@ class ArchitectureRunSpec:
     max_epochs: int
     eval_epochs: tuple[int, ...] = ()
     save_milestone_epochs: tuple[int, ...] = ()
+    probe_milestone_epochs: tuple[int, ...] = ()
     # Pool-specific configuration
     capacity_ratio: float = 1.0
     n_sequences_override: int | None = None
@@ -603,10 +769,19 @@ class ArchitectureRunSpec:
         object.__setattr__(self, "objective", canon_obj)
         if self.max_epochs < 1:
             raise ValueError(f"max_epochs must be >= 1, got {self.max_epochs}")
-        resolved_eval = (
+        resolved_probe_ms = tuple(
+            sorted({int(e) for e in self.probe_milestone_epochs if 1 <= int(e) <= self.max_epochs})
+        )
+        object.__setattr__(self, "probe_milestone_epochs", resolved_probe_ms)
+        base_eval = (
             tuple(sorted({int(e) for e in self.eval_epochs if 1 <= int(e) <= self.max_epochs} | {int(self.max_epochs)}))
             if self.eval_epochs
             else choose_milestone_epochs(self.max_epochs)
+        )
+        resolved_eval = (
+            tuple(sorted(set(base_eval) | set(resolved_probe_ms)))
+            if resolved_probe_ms
+            else base_eval
         )
         object.__setattr__(self, "eval_epochs", resolved_eval)
         resolved_save = tuple(
@@ -639,6 +814,8 @@ class ArchitectureRunSpec:
     def canonical_campaign_subdir(self) -> str:
         if self.pool_type == "natural":
             return "s2_1_natural_seq"
+        if self.run_id.startswith("s1_7_"):
+            return "s1_7_residual_routing"
         if self.architecture.family == "s1_5_engram":
             return "s1_5_engram"
         if self.architecture.family == "s1_6_looped":
@@ -656,6 +833,7 @@ class ArchitectureRunSpec:
             "max_epochs": int(self.max_epochs),
             "eval_epochs": list(self.eval_epochs),
             "save_milestone_epochs": list(self.save_milestone_epochs),
+            "probe_milestone_epochs": list(self.probe_milestone_epochs),
             "capacity_ratio": float(self.capacity_ratio),
             "n_sequences_override": self.n_sequences_override,
             "data_seed": int(self.data_seed),
@@ -696,6 +874,7 @@ class ArchitectureRunSpec:
             max_epochs=int(data["max_epochs"]),
             eval_epochs=tuple(int(x) for x in data.get("eval_epochs", ())),
             save_milestone_epochs=tuple(int(x) for x in data.get("save_milestone_epochs", ())),
+            probe_milestone_epochs=tuple(int(x) for x in data.get("probe_milestone_epochs", ())),
             capacity_ratio=float(data.get("capacity_ratio", 1.0)),
             n_sequences_override=(
                 int(data["n_sequences_override"])
@@ -747,9 +926,11 @@ __all__ = [
     "ALL_OBJECTIVES",
     "ARCH_FAMILIES",
     "ARCHITECTURE_PRESET_NAMES",
+    "ATTNRES_MODES",
     "ATTN_GATE_MODES",
     "ArchitectureRunSpec",
     "ArchitectureSpec",
+    "AttnResConfig",
     "BOS_TOKEN_ID",
     "DEFAULT_ENGRAM_D_MEM",
     "DEFAULT_ENGRAM_HEADS",
@@ -783,6 +964,7 @@ __all__ = [
     "build_architecture_spec",
     "canonicalize_objective",
     "choose_milestone_epochs",
+    "default_attnres_blocks",
     "default_engram_inject_layers",
     "default_looped_partition",
     "default_mask_rate_for_objective",
