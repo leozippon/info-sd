@@ -91,19 +91,20 @@ def setup_distributed(device: torch.device | str | None = None) -> DistributedCo
         use_cuda = torch.cuda.is_available() and (
             device is None or torch.device(device).type == "cuda"
         )
+        ddp_timeout_min = max(60, int(os.environ.get("PLM_DDP_TIMEOUT_MINUTES", "240")))
         if use_cuda:
             torch.cuda.set_device(local_rank)
             dev = torch.device("cuda", local_rank)
             dist.init_process_group(
                 backend="nccl",
                 device_id=dev,
-                timeout=datetime.timedelta(minutes=60),
+                timeout=datetime.timedelta(minutes=ddp_timeout_min),
             )
         else:
             dev = torch.device("cpu")
             dist.init_process_group(
                 backend="gloo",
-                timeout=datetime.timedelta(minutes=60),
+                timeout=datetime.timedelta(minutes=ddp_timeout_min),
             )
         return DistributedContext(
             rank=rank,
@@ -469,8 +470,8 @@ def execute_stage2_run(
     unseen_fold_store: PackedSequenceStore = splits["eval_unseen_fold"]
     global_nat_store: PackedSequenceStore | None = splits.get("eval_global_natural")
 
-    megascale_data = b_obj.load_megascale() if ctx.rank == 0 else None
-    proteingym_data = b_obj.load_proteingym() if ctx.rank == 0 else None
+    megascale_data = b_obj.load_megascale()
+    proteingym_data = b_obj.load_proteingym()
     contact_domains = b_obj.load_contacts() if ctx.rank == 0 else []
 
     scale_spec = SCALE_SPECS[run_spec.scale_id]
@@ -743,44 +744,61 @@ def execute_stage2_run(
                     "three_tier_bits": three_tier,
                 }
 
-                if include_downstream and megascale_data is not None:
+            if ctx.is_distributed:
+                dist.barrier()
+
+            if include_downstream and megascale_data is not None:
+                _touch_lease()
+                ms_res = evaluate_megascale_ddg(
+                    eval_model,
+                    megascale_data,
+                    objective=run_spec.objective,
+                    batch_size=eff_eval_bs,
+                    precision=run_spec.precision,
+                    rank=ctx.rank,
+                    world_size=ctx.world_size,
+                )
+                if ctx.rank == 0 and rec is not None:
+                    rec["megascale"] = ms_res
+
+            if include_downstream and proteingym_data is not None:
+                _touch_lease()
+                pg_ms = evaluate_proteingym_substitutions(
+                    eval_model,
+                    proteingym_data,
+                    objective=run_spec.objective,
+                    milestone_only=True,
+                    batch_size=eff_eval_bs,
+                    precision=run_spec.precision,
+                    rank=ctx.rank,
+                    world_size=ctx.world_size,
+                )
+                if ctx.rank == 0 and rec is not None:
+                    rec["proteingym_milestone"] = pg_ms
+                if is_final and run_spec.eval_full_proteingym_at_final:
                     _touch_lease()
-                    rec["megascale"] = evaluate_megascale_ddg(
-                        eval_model,
-                        megascale_data,
-                        objective=run_spec.objective,
-                        batch_size=eff_eval_bs,
-                        precision=run_spec.precision,
-                    )
-                if include_downstream and proteingym_data is not None:
-                    _touch_lease()
-                    rec["proteingym_milestone"] = evaluate_proteingym_substitutions(
+                    pg_full = evaluate_proteingym_substitutions(
                         eval_model,
                         proteingym_data,
                         objective=run_spec.objective,
-                        milestone_only=True,
+                        milestone_only=False,
                         batch_size=eff_eval_bs,
                         precision=run_spec.precision,
+                        rank=ctx.rank,
+                        world_size=ctx.world_size,
                     )
-                    if is_final and run_spec.eval_full_proteingym_at_final:
-                        _touch_lease()
-                        rec["proteingym_full"] = evaluate_proteingym_substitutions(
-                            eval_model,
-                            proteingym_data,
-                            objective=run_spec.objective,
-                            milestone_only=False,
-                            batch_size=eff_eval_bs,
-                            precision=run_spec.precision,
-                        )
-                if include_contacts and contact_domains:
-                    _touch_lease()
-                    rec["contacts"] = evaluate_unseen_fold_contacts(
-                        eval_model,
-                        contact_domains,
-                        objective=run_spec.objective,
-                        batch_size=eff_eval_bs,
-                        precision=run_spec.precision,
-                    )
+                    if ctx.rank == 0 and rec is not None:
+                        rec["proteingym_full"] = pg_full
+
+            if ctx.rank == 0 and include_contacts and contact_domains and rec is not None:
+                _touch_lease()
+                rec["contacts"] = evaluate_unseen_fold_contacts(
+                    eval_model,
+                    contact_domains,
+                    objective=run_spec.objective,
+                    batch_size=eff_eval_bs,
+                    precision=run_spec.precision,
+                )
                 _touch_lease()
             if ctx.is_distributed:
                 dist.barrier()

@@ -520,3 +520,85 @@ def test_end_to_end_training_all_three_objectives_cpu(tmp_path: Path) -> None:
         assert final_m["proteingym_milestone"]["n_assays"] == 2
         assert final_m["proteingym_full"]["n_assays"] == 3
         assert final_m["contacts"]["sep_ge_6"]["n_domains"] == 1
+
+
+@pytest.mark.parametrize("objective", list(OBJECTIVES))
+def test_sharded_downstream_eval_matches_single_rank_exactly(
+    tmp_path: Path, objective: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify multi-rank DDP sharding (including empty shard when world_size > n_items) matches single-rank."""
+    import torch.distributed as dist
+
+    bundle = _make_tiny_bundle(tmp_path / "bundle")
+    torch.manual_seed(31)
+    model = VariableLengthProteinTransformer("0.5m", objective, max_seq_len=64)
+    ms_payload = bundle.load_megascale()
+    pg_payload = bundle.load_proteingym()
+
+    ms_single = evaluate_megascale_ddg(
+        model, ms_payload, objective=objective, batch_size=32, precision="fp32_strict"
+    )
+    pg_single = evaluate_proteingym_substitutions(
+        model,
+        pg_payload,
+        objective=objective,
+        milestone_only=False,
+        batch_size=32,
+        precision="fp32_strict",
+    )
+
+    world_size = 4  # > 3 domains/assays so rank=3 gets an empty shard!
+
+    # Simulate synchronous 4-rank all_gather_object by running ranks 0..3 into a shared buffer
+    def _run_sharded(fn: Any, payload: Any, **kwargs: Any) -> dict[str, Any]:
+        per_rank_objs: list[Any] = [None] * world_size
+        # First pass: capture each rank's local_rows via custom all_gather_object
+        for r in range(world_size):
+            def _capture_gather(out_list: list[Any], obj: Any, _r: int = r) -> None:
+                per_rank_objs[_r] = obj
+                for i in range(world_size):
+                    out_list[i] = []
+                out_list[_r] = obj
+
+            monkeypatch.setattr(dist, "is_initialized", lambda: True)
+            monkeypatch.setattr(dist, "all_gather_object", _capture_gather)
+            fn(model, payload, rank=r, world_size=world_size, **kwargs)
+
+        def _full_gather(out_list: list[Any], _obj: Any) -> None:
+            for i in range(world_size):
+                out_list[i] = per_rank_objs[i]
+
+        monkeypatch.setattr(dist, "all_gather_object", _full_gather)
+        return fn(model, payload, rank=0, world_size=world_size, **kwargs)
+
+    ms_sharded = _run_sharded(
+        evaluate_megascale_ddg,
+        ms_payload,
+        objective=objective,
+        batch_size=32,
+        precision="fp32_strict",
+    )
+    pg_sharded = _run_sharded(
+        evaluate_proteingym_substitutions,
+        pg_payload,
+        objective=objective,
+        milestone_only=False,
+        batch_size=32,
+        precision="fp32_strict",
+    )
+
+    assert ms_sharded["n_domains"] == ms_single["n_domains"] == 3
+    assert math.isclose(
+        ms_sharded["overall_spearman_mean"], ms_single["overall_spearman_mean"], abs_tol=1e-12
+    )
+    assert ms_sharded["by_stratum"] == ms_single["by_stratum"]
+
+    assert pg_sharded["n_assays"] == pg_single["n_assays"] == 3
+    assert math.isclose(
+        pg_sharded["assay_mean_spearman"], pg_single["assay_mean_spearman"], abs_tol=1e-12
+    )
+    assert math.isclose(
+        pg_sharded["cluster_mean_spearman"], pg_single["cluster_mean_spearman"], abs_tol=1e-12
+    )
+    assert pg_sharded["by_stratum"] == pg_single["by_stratum"]
+

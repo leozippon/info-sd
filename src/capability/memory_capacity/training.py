@@ -381,19 +381,20 @@ def setup_distributed(device: torch.device | str | None = None) -> DistributedCo
         use_cuda = torch.cuda.is_available() and (
             device is None or torch.device(device).type == "cuda"
         )
+        ddp_timeout_min = max(60, int(os.environ.get("PLM_DDP_TIMEOUT_MINUTES", "240")))
         if use_cuda:
             torch.cuda.set_device(local_rank)
             dev = torch.device("cuda", local_rank)
             dist.init_process_group(
                 backend="nccl",
                 device_id=dev,
-                timeout=datetime.timedelta(minutes=60),
+                timeout=datetime.timedelta(minutes=ddp_timeout_min),
             )
         else:
             dev = torch.device("cpu")
             dist.init_process_group(
                 backend="gloo",
-                timeout=datetime.timedelta(minutes=60),
+                timeout=datetime.timedelta(minutes=ddp_timeout_min),
             )
         return DistributedContext(
             rank=rank,

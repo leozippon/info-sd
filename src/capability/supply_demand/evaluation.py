@@ -29,6 +29,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from scipy.stats import rankdata, spearmanr
@@ -819,6 +820,8 @@ def evaluate_megascale_ddg(
     batch_size: int = 256,
     precision: str = "bf16",
     max_variants_per_domain: int | None = None,
+    rank: int = 0,
+    world_size: int = 1,
 ) -> dict[str, Any]:
     """Fast GPU-batched MegaScale ddG evaluation overall and per stratum."""
     t0 = time.perf_counter()
@@ -826,13 +829,12 @@ def evaluate_megascale_ddg(
     model.eval()
 
     domains = megascale_payload.get("domains", [])
-    primary_rhos_by_stratum: dict[str, list[float]] = defaultdict(list)
-    wt_marg_rhos_by_stratum: dict[str, list[float]] = defaultdict(list)
-    all_primary_rhos: list[float] = []
-    all_wt_marg_rhos: list[float] = []
+    eff_world = max(1, int(world_size))
+    indexed_domains = list(enumerate(domains))[int(rank) :: eff_world]
+    local_rows: list[tuple[int, str, float, float]] = []
 
     try:
-        for dom in domains:
+        for dom_idx, dom in indexed_domains:
             wt_seq = str(dom["wildtype"])
             wt_enc = encode_aa_sequence(wt_seq)
             variants = dom["variants"]
@@ -857,9 +859,7 @@ def evaluate_megascale_ddg(
                 )
                 scores = nlls[0] - nlls[1:]  # log p(mut) - log p(wt)
                 rho = _safe_spearman(scores, targets)
-                if math.isfinite(rho):
-                    all_primary_rhos.append(rho)
-                    primary_rhos_by_stratum[stratum].append(rho)
+                local_rows.append((dom_idx, stratum, rho, float("nan")))
             else:
                 uniq_pos = np.unique(pos_list)
                 pos_to_idx = {int(p): i for i, p in enumerate(uniq_pos)}
@@ -872,15 +872,29 @@ def evaluate_megascale_ddg(
 
                 rho_mm = _safe_spearman(mm_scores, targets)
                 rho_wm = _safe_spearman(wm_scores, targets)
-                if math.isfinite(rho_mm):
-                    all_primary_rhos.append(rho_mm)
-                    primary_rhos_by_stratum[stratum].append(rho_mm)
-                if math.isfinite(rho_wm):
-                    all_wt_marg_rhos.append(rho_wm)
-                    wt_marg_rhos_by_stratum[stratum].append(rho_wm)
+                local_rows.append((dom_idx, stratum, rho_mm, rho_wm))
     finally:
         if was_training:
             model.train()
+
+    if eff_world > 1 and dist.is_initialized():
+        gathered: list[list[tuple[int, str, float, float]]] = [[] for _ in range(eff_world)]
+        dist.all_gather_object(gathered, local_rows)
+        all_rows = sorted((row for sub in gathered for row in sub), key=lambda r: r[0])
+    else:
+        all_rows = local_rows
+
+    primary_rhos_by_stratum: dict[str, list[float]] = defaultdict(list)
+    wt_marg_rhos_by_stratum: dict[str, list[float]] = defaultdict(list)
+    all_primary_rhos: list[float] = []
+    all_wt_marg_rhos: list[float] = []
+    for _dom_idx, stratum, rho_p, rho_w in all_rows:
+        if math.isfinite(rho_p):
+            all_primary_rhos.append(rho_p)
+            primary_rhos_by_stratum[stratum].append(rho_p)
+        if math.isfinite(rho_w):
+            all_wt_marg_rhos.append(rho_w)
+            wt_marg_rhos_by_stratum[stratum].append(rho_w)
 
     strata_summary: dict[str, Any] = {}
     for st in sorted(primary_rhos_by_stratum.keys()):
@@ -914,6 +928,8 @@ def evaluate_proteingym_substitutions(
     milestone_only: bool = True,
     batch_size: int = 128,
     precision: str = "bf16",
+    rank: int = 0,
+    world_size: int = 1,
 ) -> dict[str, Any]:
     """Fast GPU-batched ProteinGym substitution evaluation (assay-mean & cluster-mean Spearman)."""
     t0 = time.perf_counter()
@@ -924,14 +940,12 @@ def evaluate_proteingym_substitutions(
     if milestone_only:
         assays = [a for a in assays if a.get("in_milestone_subset", False)]
 
-    assay_rhos: list[float] = []
-    wt_marg_assay_rhos: list[float] = []
-    cluster_rhos: dict[str, list[float]] = defaultdict(list)
-    stratum_assay_rhos: dict[str, list[float]] = defaultdict(list)
-    stratum_cluster_rhos: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    eff_world = max(1, int(world_size))
+    indexed_assays = list(enumerate(assays))[int(rank) :: eff_world]
+    local_rows: list[tuple[int, str, str, float, float]] = []
 
     try:
-        for assay in assays:
+        for assay_idx, assay in indexed_assays:
             wt_seq = str(assay["wildtype"])
             wt_enc = encode_aa_sequence(wt_seq)
             all_vars = assay["variants"]
@@ -979,16 +993,31 @@ def evaluate_proteingym_substitutions(
                 rho = _safe_spearman(mm_scores, targets)
                 rho_wm = _safe_spearman(wm_scores, targets)
 
-            if math.isfinite(rho):
-                assay_rhos.append(rho)
-                cluster_rhos[cluster].append(rho)
-                stratum_assay_rhos[stratum].append(rho)
-                stratum_cluster_rhos[stratum][cluster].append(rho)
-            if math.isfinite(rho_wm):
-                wt_marg_assay_rhos.append(rho_wm)
+            local_rows.append((assay_idx, cluster, stratum, rho, rho_wm))
     finally:
         if was_training:
             model.train()
+
+    if eff_world > 1 and dist.is_initialized():
+        gathered: list[list[tuple[int, str, str, float, float]]] = [[] for _ in range(eff_world)]
+        dist.all_gather_object(gathered, local_rows)
+        all_rows = sorted((row for sub in gathered for row in sub), key=lambda r: r[0])
+    else:
+        all_rows = local_rows
+
+    assay_rhos: list[float] = []
+    wt_marg_assay_rhos: list[float] = []
+    cluster_rhos: dict[str, list[float]] = defaultdict(list)
+    stratum_assay_rhos: dict[str, list[float]] = defaultdict(list)
+    stratum_cluster_rhos: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    for _assay_idx, cluster, stratum, rho, rho_wm in all_rows:
+        if math.isfinite(rho):
+            assay_rhos.append(rho)
+            cluster_rhos[cluster].append(rho)
+            stratum_assay_rhos[stratum].append(rho)
+            stratum_cluster_rhos[stratum][cluster].append(rho)
+        if math.isfinite(rho_wm):
+            wt_marg_assay_rhos.append(rho_wm)
 
     by_stratum: dict[str, Any] = {}
     for st in sorted(stratum_assay_rhos.keys()):
