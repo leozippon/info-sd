@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import math
 import os
 import time
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -1355,126 +1358,129 @@ def evaluate_synthetic_layerwise_probes(
         "layer_names": layer_names,
     }
 
-    # Delegate to official SyntheticEvalSuite.run_layerwise_probes when available (#418 contract)
-    if pool_slice.eval_suite is not None and hasattr(pool_slice.eval_suite, "run_layerwise_probes"):
-        try:
-            stacked_4d = np.stack(
-                [np.stack([hidden_by_seq[i][tap] for i in range(n_uf)], axis=0) for tap in range(n_taps)],
-                axis=0,
-            )  # (n_layers, N_eval, L, d_model)
-            try:
-                suite_metrics = pool_slice.eval_suite.run_layerwise_probes(
-                    stacked_4d,
-                    split="unseen_family",
-                    max_sequences=int(len(uf_seqs)),
-                    sequence_indices=idx_uf,
-                )
-            except TypeError:
-                try:
-                    suite_metrics = pool_slice.eval_suite.run_layerwise_probes(
-                        stacked_4d,
-                        split="unseen_family",
-                        max_sequences=int(n_uf),
-                    )
-                except TypeError:
-                    suite_metrics = pool_slice.eval_suite.run_layerwise_probes(
-                        stacked_4d,
-                        split="unseen_family",
-                    )
-            results["official_suite_probes"] = suite_metrics
-            if isinstance(suite_metrics, Mapping):
-                mh_suite: dict[str, Any] = {}
-                for h_key, s_key in (("1_hop", "hop1_acc"), ("2_hop", "hop2_acc"), ("3_hop", "hop3_acc")):
-                    if s_key in suite_metrics and isinstance(suite_metrics[s_key], Sequence):
-                        vals = [float(v) for v in suite_metrics[s_key]]
-                        mh_suite[h_key] = {"accuracy_by_layer": vals, **_erasure_summary(vals)}
-                if mh_suite:
-                    results["multihop"] = mh_suite
-                if "burial_r2" in suite_metrics and isinstance(suite_metrics["burial_r2"], Sequence):
-                    b_vals = [float(v) for v in suite_metrics["burial_r2"]]
-                    results["burial"] = {"r2_by_layer": b_vals, **_erasure_summary(b_vals)}
-                if "long_range_contact_auroc" in suite_metrics and isinstance(
-                    suite_metrics["long_range_contact_auroc"], Sequence
-                ):
-                    c_vals = [float(v) for v in suite_metrics["long_range_contact_auroc"]]
-                    results["long_range_contacts"] = {
-                        "auroc_by_layer": c_vals,
-                        **_erasure_summary(c_vals),
-                    }
-            elif isinstance(suite_metrics, Sequence) and len(suite_metrics) > 0 and isinstance(suite_metrics[0], Mapping):
-                mh_list: dict[str, Any] = {}
-                for h_key, s_key in (("1_hop", "hop1_acc"), ("2_hop", "hop2_acc"), ("3_hop", "hop3_acc")):
-                    if s_key in suite_metrics[0]:
-                        vals = [float(row[s_key]) for row in suite_metrics]
-                        mh_list[h_key] = {"accuracy_by_layer": vals, **_erasure_summary(vals)}
-                if mh_list:
-                    results["multihop"] = mh_list
-                if "burial_r2" in suite_metrics[0]:
-                    b_vals = [float(row["burial_r2"]) for row in suite_metrics]
-                    results["burial"] = {"r2_by_layer": b_vals, **_erasure_summary(b_vals)}
-                if "long_range_contact_auroc" in suite_metrics[0]:
-                    c_vals = [float(row["long_range_contact_auroc"]) for row in suite_metrics]
-                    results["long_range_contacts"] = {
-                        "auroc_by_layer": c_vals,
-                        **_erasure_summary(c_vals),
-                    }
-        except Exception:
-            pass
+    # Resolve the suite's keyword contract before calling it; never retry a runtime error.
+    run_suite = getattr(pool_slice.eval_suite, "run_layerwise_probes", None)
+    suite_kwargs: dict[str, Any] = {"split": "unseen_family"}
+    if run_suite is not None:
+        params = {
+            p.name for p in inspect.signature(run_suite).parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        }
+        if "max_sequences" in params:
+            suite_kwargs["max_sequences"] = len(uf_seqs)
+        if "sequence_indices" in params:
+            suite_kwargs["sequence_indices"] = idx_uf
+        elif n_uf != len(uf_seqs):
+            # The legacy interface is safe only when features are in full split order.
+            warnings.warn(
+                "Skipping official layerwise probes: the suite does not declare sequence_indices "
+                "for subsampled rows; using local probes instead.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            run_suite = None
 
-    # Stack token-level hidden states per tap: (n_uf * seq_len, d_model)
-    tok_x_by_tap = [
-        np.concatenate([hidden_by_seq[i][tap] for i in range(n_uf)], axis=0)
-        for tap in range(n_taps)
-    ]
+    stacked_4d = None
+    if run_suite is not None:
+        stacked_4d = np.stack(
+            [np.stack([hidden_by_seq[i][tap] for i in range(n_uf)], axis=0) for tap in range(n_taps)],
+            axis=0,
+        )  # (n_layers, N_eval, L, d_model)
+        suite_metrics = run_suite(stacked_4d, **suite_kwargs)
+        results["official_suite_probes"] = suite_metrics
+        if isinstance(suite_metrics, Mapping):
+            mh_suite: dict[str, Any] = {}
+            for h_key, s_key in (("1_hop", "hop1_acc"), ("2_hop", "hop2_acc"), ("3_hop", "hop3_acc")):
+                if s_key in suite_metrics and isinstance(suite_metrics[s_key], Sequence):
+                    vals = [float(v) for v in suite_metrics[s_key]]
+                    mh_suite[h_key] = {"accuracy_by_layer": vals, **_erasure_summary(vals)}
+            if mh_suite:
+                results["multihop"] = mh_suite
+            if "burial_r2" in suite_metrics and isinstance(suite_metrics["burial_r2"], Sequence):
+                b_vals = [float(v) for v in suite_metrics["burial_r2"]]
+                results["burial"] = {"r2_by_layer": b_vals, **_erasure_summary(b_vals)}
+            if "long_range_contact_auroc" in suite_metrics and isinstance(
+                suite_metrics["long_range_contact_auroc"], Sequence
+            ):
+                c_vals = [float(v) for v in suite_metrics["long_range_contact_auroc"]]
+                results["long_range_contacts"] = {
+                    "auroc_by_layer": c_vals,
+                    **_erasure_summary(c_vals),
+                }
+        elif isinstance(suite_metrics, Sequence) and len(suite_metrics) > 0 and isinstance(suite_metrics[0], Mapping):
+            mh_list: dict[str, Any] = {}
+            for h_key, s_key in (("1_hop", "hop1_acc"), ("2_hop", "hop2_acc"), ("3_hop", "hop3_acc")):
+                if s_key in suite_metrics[0]:
+                    vals = [float(row[s_key]) for row in suite_metrics]
+                    mh_list[h_key] = {"accuracy_by_layer": vals, **_erasure_summary(vals)}
+            if mh_list:
+                results["multihop"] = mh_list
+            if "burial_r2" in suite_metrics[0]:
+                b_vals = [float(row["burial_r2"]) for row in suite_metrics]
+                results["burial"] = {"r2_by_layer": b_vals, **_erasure_summary(b_vals)}
+            if "long_range_contact_auroc" in suite_metrics[0]:
+                c_vals = [float(row["long_range_contact_auroc"]) for row in suite_metrics]
+                results["long_range_contacts"] = {
+                    "auroc_by_layer": c_vals,
+                    **_erasure_summary(c_vals),
+                }
+
+    @cache
+    def token_features(tap: int) -> np.ndarray:
+        if stacked_4d is not None:
+            return stacked_4d[tap].reshape(n_uf * seq_len, stacked_4d.shape[-1])
+        return np.concatenate([hidden_by_seq[i][tap] for i in range(n_uf)], axis=0)
 
     # 1) Multi-hop (1-hop / 2-hop / 3-hop) circuit probes
-    mh_raw = _pick_first_key(
-        bundle,
-        (
-            "multihop_targets",
-            "unseen_family_multihop_targets",
-            "unseen_family_multihop",
-            "multihop_labels",
-        ),
-    )
-    hop_arrays: dict[str, np.ndarray] = {}
-    if mh_raw is not None:
-        mh_arr = np.asarray(mh_raw)
-        if mh_arr.ndim == 3 and mh_arr.shape[-1] >= 3:
-            hop_arrays["1_hop"] = mh_arr[:n_uf, :, 0].reshape(-1)
-            hop_arrays["2_hop"] = mh_arr[:n_uf, :, 1].reshape(-1)
-            hop_arrays["3_hop"] = mh_arr[:n_uf, :, 2].reshape(-1)
-    for k_idx, key_cands in (
-        ("1_hop", ("hop1_targets", "multihop_1", "unseen_family_hop1")),
-        ("2_hop", ("hop2_targets", "multihop_2", "unseen_family_hop2")),
-        ("3_hop", ("hop3_targets", "multihop_3", "unseen_family_hop3")),
-    ):
-        if k_idx not in hop_arrays:
-            cand = _pick_first_key(bundle, key_cands)
-            if cand is not None:
-                hop_arrays[k_idx] = np.asarray(cand)[:n_uf].reshape(-1)
+    if "multihop" not in results:
+        mh_raw = _pick_first_key(
+            bundle,
+            (
+                "multihop_targets",
+                "unseen_family_multihop_targets",
+                "unseen_family_multihop",
+                "multihop_labels",
+            ),
+        )
+        hop_arrays: dict[str, np.ndarray] = {}
+        if mh_raw is not None:
+            mh_arr = np.asarray(mh_raw)
+            if mh_arr.ndim == 3 and mh_arr.shape[-1] >= 3:
+                mh_arr = mh_arr[idx_uf]
+                hop_arrays["1_hop"] = mh_arr[:, :, 0].reshape(-1)
+                hop_arrays["2_hop"] = mh_arr[:, :, 1].reshape(-1)
+                hop_arrays["3_hop"] = mh_arr[:, :, 2].reshape(-1)
+        for k_idx, key_cands in (
+            ("1_hop", ("hop1_targets", "multihop_1", "unseen_family_hop1")),
+            ("2_hop", ("hop2_targets", "multihop_2", "unseen_family_hop2")),
+            ("3_hop", ("hop3_targets", "multihop_3", "unseen_family_hop3")),
+        ):
+            if k_idx not in hop_arrays:
+                cand = _pick_first_key(bundle, key_cands)
+                if cand is not None:
+                    hop_arrays[k_idx] = np.asarray(cand)[idx_uf].reshape(-1)
 
-    if hop_arrays and "multihop" not in results:
-        mh_res: dict[str, Any] = {}
-        for hop_name, y_hop in hop_arrays.items():
-            if y_hop.size != n_uf * seq_len:
-                continue
-            per_tap = [
-                _fit_oof_multiclass_or_binary_ridge(
-                    tok_x_by_tap[tap],
-                    y_hop,
-                    tok_folds,
-                    n_folds=eff_folds,
-                    device=device,
-                )
-                for tap in range(n_taps)
-            ]
-            accs = [r["accuracy"] for r in per_tap]
-            mh_res[hop_name] = {
-                "accuracy_by_layer": accs,
-                **_erasure_summary(accs),
-            }
-        results["multihop"] = mh_res
+        if hop_arrays:
+            mh_res: dict[str, Any] = {}
+            for hop_name, y_hop in hop_arrays.items():
+                if y_hop.size != n_uf * seq_len:
+                    continue
+                per_tap = [
+                    _fit_oof_multiclass_or_binary_ridge(
+                        token_features(tap),
+                        y_hop,
+                        tok_folds,
+                        n_folds=eff_folds,
+                        device=device,
+                    )
+                    for tap in range(n_taps)
+                ]
+                accs = [r["accuracy"] for r in per_tap]
+                mh_res[hop_name] = {
+                    "accuracy_by_layer": accs,
+                    **_erasure_summary(accs),
+                }
+            results["multihop"] = mh_res
 
     # 2) Residue burial R^2 probe
     burial_raw = _pick_first_key(
@@ -1482,13 +1488,13 @@ def evaluate_synthetic_layerwise_probes(
         ("burial_targets", "unseen_family_burial", "burial", "unseen_fold_burial"),
     )
     if burial_raw is not None and "burial" not in results:
-        b_arr = np.asarray(burial_raw, dtype=np.float64)[:n_uf].reshape(-1)
+        b_arr = np.asarray(burial_raw)[idx_uf].astype(np.float64, copy=False).reshape(-1)
         if b_arr.size == n_uf * seq_len:
             r2_by_layer: list[float] = []
             rho_by_layer: list[float] = []
             for tap in range(n_taps):
                 oof_b = _fit_oof_ridge_per_group(
-                    tok_x_by_tap[tap],
+                    token_features(tap),
                     b_arr,
                     tok_folds,
                     n_folds=eff_folds,
@@ -1515,7 +1521,8 @@ def evaluate_synthetic_layerwise_probes(
     if contacts_raw is not None and "long_range_contacts" not in results:
         c_arr = np.asarray(contacts_raw)
         if c_arr.ndim == 3 and c_arr.shape[1] == seq_len and seq_len > 24:
-            n_c_dom = min(n_uf, c_arr.shape[0], 96)
+            # Work in sampled-row coordinates, including when maps cover only a split prefix.
+            contact_rows = np.flatnonzero(idx_uf < c_arr.shape[0])[:96]
             ii, jj = np.triu_indices(seq_len, k=24)
             # Subsample negative pairs deterministically per domain if needed for speed
             max_pairs_per_dom = 512
@@ -1526,16 +1533,13 @@ def evaluate_synthetic_layerwise_probes(
             else:
                 ii_sub, jj_sub = ii, jj
 
-            pair_folds = np.repeat(seq_folds[:n_c_dom], ii_sub.size)
-            y_pairs = np.concatenate(
-                [c_arr[d_i, ii_sub, jj_sub].astype(np.float64) for d_i in range(n_c_dom)],
-                axis=0,
-            )
+            pair_folds = np.repeat(seq_folds[contact_rows], ii_sub.size)
+            y_pairs = c_arr[idx_uf[contact_rows, None], ii_sub, jj_sub].astype(np.float64).reshape(-1)
             if int(y_pairs.sum()) > 0 and int((1.0 - y_pairs).sum()) > 0:
                 auroc_by_layer: list[float] = []
                 for tap in range(n_taps):
                     phi_parts: list[np.ndarray] = []
-                    for d_i in range(n_c_dom):
+                    for d_i in contact_rows:
                         hd = hidden_by_seq[d_i][tap]
                         hi = hd[ii_sub]
                         hj = hd[jj_sub]
