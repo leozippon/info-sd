@@ -26,12 +26,10 @@ from src.capability.architectures import (  # noqa: E402
     evaluate_synthetic_layerwise_probes,
     load_synthetic_pool_slice,
 )
-from src.capability.multimodal_design.data import (  # noqa: E402
-    DualPoolBenchmarkBundle,
-    load_synthetic_gt_multitrack_bundle,
-)
 from src.capability.multimodal_design.evaluation import (  # noqa: E402
+    DualPoolBenchmarkBundle,
     evaluate_layerwise_ridge_probes,
+    load_synthetic_gt_pool_bundle,
 )
 from src.capability.multimodal_design.spec import (  # noqa: E402
     BOS_TOKEN_ID,
@@ -120,17 +118,17 @@ def evaluate_checkpoints(
             if s1_spec.pool_kind != "synthetic_gt_100m":
                 skipped_non_synthetic.append(ckpt_path.name)
                 continue
-            b_key = (int(s1_spec.n_train_sequences or 390625), int(s1_spec.m_families or 256))
+            b_key = (int(getattr(s1_spec, "d_tokens", 25_000_000) or 25_000_000), int(getattr(s1_spec, "m_families", 4096) or 4096))
             if b_key not in s1_bundle_cache:
                 pool_dir = (
                     Path(synthetic_pool_dir)
                     if synthetic_pool_dir is not None
                     else (DEFAULT_CANONICAL_ROOT / "s1_0_frozen_pools" / "synthetic_gt_100m")
                 )
-                s1_bundle_cache[b_key] = load_synthetic_gt_multitrack_bundle(
+                s1_bundle_cache[b_key] = load_synthetic_gt_pool_bundle(
                     pool_dir,
-                    n_train_sequences=s1_spec.n_train_sequences,
-                    m_families=s1_spec.m_families,
+                    d_tokens=b_key[0],
+                    m_families=b_key[1],
                 )
             s1_bundle = s1_bundle_cache[b_key]
             s1_model, _, _ = _build_s1_model(s1_spec, s1_bundle)
