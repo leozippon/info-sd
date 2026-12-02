@@ -31,23 +31,25 @@ def attnres_depth_aggregate(
     float32 keys ``[u_hat_0, ..., u_hat_{S-1}]``, and pseudo-query ``w_l in R^d``:
         l_{i -> l} = w_l^T u_hat_i,   alpha_{i -> l} = softmax_i(l_{i -> l}),
         h_l = sum_i alpha_{i -> l} u_i.
+    The aggregate is cast to the first source dtype; depth weights stay in float32.
     Even when ``S == 1``, runs ``logits -> softmax`` so ``query`` stays in the autograd graph
     with a valid zero gradient tensor for PyTorch DDP ``find_unused_parameters=False``.
     """
     if not sources or len(sources) != len(normed_keys):
         raise ValueError("attnres_depth_aggregate requires matching non-empty sources and normed_keys")
-    q_f = query.float()
-    if len(sources) == 1:
-        logits = torch.einsum("btd,d->bt", normed_keys[0], q_f).unsqueeze(0)
-        alpha = F.softmax(logits, dim=0)
-        out_f = alpha.squeeze(0).unsqueeze(-1) * sources[0].float()
-        return out_f.to(dtype=sources[0].dtype), alpha
-
-    k_stack = torch.stack(list(normed_keys), dim=0)
-    v_stack = torch.stack([u.float() for u in sources], dim=0)
-    logits = torch.einsum("sbtd,d->sbt", k_stack, q_f)
-    alpha = F.softmax(logits, dim=0)
-    out_f = torch.einsum("sbt,sbtd->btd", alpha, v_stack)
+    # Autocast can downcast both einsums even when their inputs are float32.
+    with torch.autocast(query.device.type, enabled=False):
+        q_f = query.float()
+        if len(sources) == 1:
+            logits = torch.einsum("btd,d->bt", normed_keys[0].float(), q_f).unsqueeze(0)
+            alpha = F.softmax(logits, dim=0)
+            out_f = alpha.squeeze(0).unsqueeze(-1) * sources[0].float()
+        else:
+            k_stack = torch.stack(list(normed_keys), dim=0).float()
+            v_stack = torch.stack([u.float() for u in sources], dim=0)
+            logits = torch.einsum("sbtd,d->sbt", k_stack, q_f)
+            alpha = F.softmax(logits, dim=0)
+            out_f = torch.einsum("sbt,sbtd->btd", alpha, v_stack)
     return out_f.to(dtype=sources[0].dtype), alpha
 
 

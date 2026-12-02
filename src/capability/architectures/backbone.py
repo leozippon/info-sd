@@ -337,7 +337,9 @@ class ModularTransformerBlock(nn.Module):
                 torch.tensor(step_idx, device=device, dtype=torch.long),
                 num_classes=self.attnres_max_loop_steps,
             ).to(dtype=torch.float32)
-            return one_hot @ q_mat
+            # Keep the DDP-safe dense gradient without rounding the selected row.
+            with torch.autocast(q_mat.device.type, enabled=False):
+                return one_hot @ q_mat.float()
         return getattr(self, f"attnres_query_{kind}")
 
     def run_engram_sublayer(
