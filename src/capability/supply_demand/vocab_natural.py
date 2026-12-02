@@ -17,13 +17,10 @@ from __future__ import annotations
 
 import contextlib
 import heapq
-import json
 import math
-import time
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -161,35 +158,7 @@ class NaturalProteinTokenizer:
             )
 
         # BPE greedy merge-rank application preserving exact AA character spans
-        pieces: list[str] = list(seq)
-        spans_bpe: list[tuple[int, int]] = [(i, i + 1) for i in range(n)]
-        merge_ranks = self.merge_ranks
-        if merge_ranks and len(pieces) > 1:
-            while len(pieces) > 1:
-                best_rank: int | None = None
-                for j in range(len(pieces) - 1):
-                    r = merge_ranks.get((pieces[j], pieces[j + 1]))
-                    if r is not None and (best_rank is None or r < best_rank):
-                        best_rank = r
-                if best_rank is None:
-                    break
-                target_pair = self.merges[best_rank]
-                new_pieces: list[str] = []
-                new_spans: list[tuple[int, int]] = []
-                j = 0
-                m = len(pieces)
-                while j < m:
-                    if j + 1 < m and pieces[j] == target_pair[0] and pieces[j + 1] == target_pair[1]:
-                        new_pieces.append(pieces[j] + pieces[j + 1])
-                        new_spans.append((spans_bpe[j][0], spans_bpe[j + 1][1]))
-                        j += 2
-                    else:
-                        new_pieces.append(pieces[j])
-                        new_spans.append(spans_bpe[j])
-                        j += 1
-                pieces = new_pieces
-                spans_bpe = new_spans
-
+        pieces, spans_bpe = _bpe_merge_linked(seq, self.merge_ranks)
         ids_bpe = tuple(self.token_to_id[p] for p in pieces)
         return TokenizedSequence(token_ids=ids_bpe, spans=tuple(spans_bpe), aa_length=n)
 
@@ -226,6 +195,89 @@ class NaturalProteinTokenizer:
             merges=[(str(a), str(b)) for a, b in data.get("merges", ())],
             bpe_train_meta=data.get("bpe_train_meta"),
         )
+
+
+def _bpe_merge_linked(
+    seq: str,
+    merge_ranks: Mapping[tuple[str, str], int],
+) -> tuple[list[str], list[tuple[int, int]]]:
+    """Exact rank-batched O(L log L) BPE merge preserving bit-identical spans and tie-breaking."""
+    n = len(seq)
+    if n == 0:
+        return [], []
+    if n == 1 or not merge_ranks:
+        return list(seq), [(i, i + 1) for i in range(n)]
+
+    tok = list(seq)
+    span_end = [i + 1 for i in range(n)]
+    prv = [i - 1 for i in range(n)]
+    nxt = [i + 1 for i in range(n)]
+    nxt[n - 1] = -1
+    alive = [True] * n
+
+    heap: list[tuple[int, int, int, int, int]] = []
+    for i in range(n - 1):
+        r = merge_ranks.get((tok[i], tok[i + 1]))
+        if r is not None:
+            heap.append((r, i, i + 1, i + 1, i + 2))
+    if not heap:
+        return tok, [(i, i + 1) for i in range(n)]
+    heapq.heapify(heap)
+
+    while heap:
+        best_rank: int | None = None
+        first_valid: tuple[int, int] | None = None
+        while heap:
+            rk, li, le, ri, re_ = heapq.heappop(heap)
+            if alive[li] and alive[ri] and nxt[li] == ri and span_end[li] == le and span_end[ri] == re_:
+                best_rank = rk
+                first_valid = (li, ri)
+                break
+        if best_rank is None or first_valid is None:
+            break
+
+        candidates: list[tuple[int, int]] = [first_valid]
+        while heap and heap[0][0] == best_rank:
+            rk, li, le, ri, re_ = heapq.heappop(heap)
+            if alive[li] and alive[ri] and nxt[li] == ri and span_end[li] == le and span_end[ri] == re_:
+                candidates.append((li, ri))
+
+        merged_lefts: list[int] = []
+        for li, ri in candidates:
+            if not (alive[li] and alive[ri] and nxt[li] == ri):
+                continue
+            tok[li] = tok[li] + tok[ri]
+            span_end[li] = span_end[ri]
+            alive[ri] = False
+            nn = nxt[ri]
+            nxt[li] = nn
+            if nn != -1:
+                prv[nn] = li
+            merged_lefts.append(li)
+
+        merged_set = set(merged_lefts)
+        for li in merged_lefts:
+            if not alive[li]:
+                continue
+            pl = prv[li]
+            if pl != -1 and alive[pl] and pl not in merged_set:
+                r_l = merge_ranks.get((tok[pl], tok[li]))
+                if r_l is not None:
+                    heapq.heappush(heap, (r_l, pl, span_end[pl], li, span_end[li]))
+            nr = nxt[li]
+            if nr != -1 and alive[nr]:
+                r_r = merge_ranks.get((tok[li], tok[nr]))
+                if r_r is not None:
+                    heapq.heappush(heap, (r_r, li, span_end[li], nr, span_end[nr]))
+
+    out_pieces: list[str] = []
+    out_spans: list[tuple[int, int]] = []
+    cur = 0
+    while cur != -1:
+        out_pieces.append(tok[cur])
+        out_spans.append((cur, span_end[cur]))
+        cur = nxt[cur]
+    return out_pieces, out_spans
 
 
 def _build_fixed_kmer_vocab(k: int) -> list[str]:
@@ -321,32 +373,49 @@ def train_protein_bpe_tokenizer(
         dirty_pairs: set[tuple[str, str]] = set()
         for w_idx in affected_words:
             syms = words[w_idx]
-            if len(syms) < 2:
-                continue
-            w_wt = weights[w_idx]
-            # Subtract old pair counts for this word
-            for j in range(len(syms) - 1):
-                p_old = (syms[j], syms[j + 1])
-                pair_counts[p_old] -= w_wt
-                dirty_pairs.add(p_old)
-            # Apply greedy left-to-right merge of (a, b)
-            new_syms: list[str] = []
-            j = 0
             m = len(syms)
+            if m < 2:
+                continue
+            first_j = -1
+            for j in range(m - 1):
+                if syms[j] == a and syms[j + 1] == b:
+                    first_j = j
+                    break
+            if first_j < 0:
+                continue
+
+            w_wt = weights[w_idx]
+            in_merge = [False] * m
+            new_syms: list[str] = syms[:first_j]
+            new_is_merged: list[bool] = [False] * first_j
+            j = first_j
             while j < m:
                 if j + 1 < m and syms[j] == a and syms[j + 1] == b:
+                    in_merge[j] = True
+                    in_merge[j + 1] = True
                     new_syms.append(merged_tok)
+                    new_is_merged.append(True)
                     j += 2
                 else:
                     new_syms.append(syms[j])
+                    new_is_merged.append(False)
                     j += 1
+
+            start_idx = max(0, first_j - 1)
+            for k in range(start_idx, m - 1):
+                if in_merge[k] or in_merge[k + 1]:
+                    p_old = (syms[k], syms[k + 1])
+                    pair_counts[p_old] -= w_wt
+                    dirty_pairs.add(p_old)
+
             words[w_idx] = new_syms
-            # Add new pair counts for this word
-            for j in range(len(new_syms) - 1):
-                p_new = (new_syms[j], new_syms[j + 1])
-                pair_counts[p_new] += w_wt
-                pair_to_words[p_new].add(w_idx)
-                dirty_pairs.add(p_new)
+            nm = len(new_syms)
+            for u in range(start_idx, nm - 1):
+                if new_is_merged[u] or new_is_merged[u + 1]:
+                    p_new = (new_syms[u], new_syms[u + 1])
+                    pair_counts[p_new] += w_wt
+                    pair_to_words[p_new].add(w_idx)
+                    dirty_pairs.add(p_new)
 
         pair_counts[best_pair] = 0
         for dp in dirty_pairs:

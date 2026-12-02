@@ -929,4 +929,238 @@ def test_s1_7_and_s2_attnres_queue_builders_exact_counts_and_uniqueness() -> Non
             assert sp.probe_milestone_epochs == ()
 
 
+def test_architecture_and_multimodal_pre_publish_lease_fencing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Stolen lease MUST prevent publishing <run_id>.json / _final.pt; valid lease owner publishes."""
+    import time
+
+    from src.capability.architectures.training import SharedLeaseManager
+    from src.capability.multimodal_design.evaluation import build_mini_synthetic_gt_bundle_in_memory
+    from src.capability.multimodal_design.spec import S1MultimodalRunSpec
+    from src.capability.multimodal_design.training import execute_s1_multimodal_run
+
+    # 1) Architecture trainer pre-publish fencing gate
+    arch_out = tmp_path / "arch_fenced"
+    arch_leases = SharedLeaseManager(arch_out / "leases", stale_after_sec=0.05)
+    arch_spec = ArchitectureRunSpec(
+        run_id="fenced_arch_run",
+        pool_type="pure_random",
+        architecture=build_architecture_spec("dense", scale_id="0.5m"),
+        objective="ar",
+        max_epochs=1,
+        eval_epochs=(1,),
+        n_sequences_override=16,
+        max_seq_len=32,
+        batch_size=8,
+        optimizer="adamw",
+        precision="fp32_strict",
+        save_final_checkpoint=True,
+    )
+    stale_arch_lease = arch_leases.try_claim(arch_spec.run_id)
+    assert stale_arch_lease is not None
+    time.sleep(0.08)
+    valid_arch_lease = arch_leases.try_claim(arch_spec.run_id)
+    assert valid_arch_lease is not None
+    assert arch_leases.verify_ownership(stale_arch_lease) is False
+
+    res_aborted = execute_architecture_run(
+        arch_spec,
+        arch_out,
+        device="cpu",
+        lease_manager=arch_leases,
+        active_lease=stale_arch_lease,
+    )
+    assert res_aborted["status"] == "aborted_lost_lease"
+    assert not is_arch_run_completed(arch_out / "runs", arch_spec.run_id)
+    assert not (arch_out / "runs" / f"{arch_spec.run_id}.json").exists()
+    assert not (arch_out / "checkpoints" / f"{arch_spec.run_id}_final.pt").exists()
+    assert "Fencing gate aborted publish" in caplog.text
+
+    res_ok = execute_architecture_run(
+        arch_spec,
+        arch_out,
+        device="cpu",
+        lease_manager=arch_leases,
+        active_lease=valid_arch_lease,
+    )
+    assert res_ok["status"] == "complete"
+    assert is_arch_run_completed(arch_out / "runs", arch_spec.run_id)
+    assert (arch_out / "checkpoints" / f"{arch_spec.run_id}_final.pt").is_file()
+
+    # 2) Multimodal S1 trainer pre-publish fencing gate
+    mm_out = tmp_path / "mm_fenced"
+    mm_leases = SharedLeaseManager(mm_out / "leases", stale_after_sec=0.05)
+    mm_bundle = build_mini_synthetic_gt_bundle_in_memory(n_train=16, n_eval=8, seq_len=32, m_families=4)
+    mm_spec = S1MultimodalRunSpec(
+        run_id="fenced_s1_mm_run",
+        suite="s1_1_paradigms",
+        pool_kind="synthetic_gt_100m",
+        objective="ar",
+        scale_id="0.5m",
+        max_epochs=1,
+        eval_epochs=(1,),
+        batch_size=8,
+        precision="fp32_strict",
+        eval_cross_mask_ood=False,
+        eval_downstream=False,
+        eval_layerwise_probes=False,
+        save_final_checkpoint=True,
+    )
+    stale_mm_lease = mm_leases.try_claim(mm_spec.run_id)
+    assert stale_mm_lease is not None
+    time.sleep(0.08)
+    valid_mm_lease = mm_leases.try_claim(mm_spec.run_id)
+    assert valid_mm_lease is not None
+
+    mm_aborted = execute_s1_multimodal_run(
+        mm_spec,
+        mm_bundle,
+        mm_out,
+        device="cpu",
+        eval_draws=2,
+        lease_manager=mm_leases,
+        active_lease=stale_mm_lease,
+        install_signal_handlers=False,
+    )
+    assert mm_aborted["status"] == "aborted_lost_lease"
+    assert not (mm_out / "runs" / f"{mm_spec.run_id}.json").exists()
+    assert not (mm_out / "checkpoints" / f"{mm_spec.run_id}_final.pt").exists()
+
+    mm_ok = execute_s1_multimodal_run(
+        mm_spec,
+        mm_bundle,
+        mm_out,
+        device="cpu",
+        eval_draws=2,
+        lease_manager=mm_leases,
+        active_lease=valid_mm_lease,
+        install_signal_handlers=False,
+    )
+    assert mm_ok["status"] == "complete"
+    assert (mm_out / "runs" / f"{mm_spec.run_id}.json").is_file()
+    assert (mm_out / "checkpoints" / f"{mm_spec.run_id}_final.pt").is_file()
+
+
+def test_unbiased_three_hop_zero_marginal_leakage_oracle_and_checkpoint_eval(tmp_path: Path) -> None:
+    """Verify zero single-site marginal leakage at `emb`, oracle multi-hop sensitivity, and ckpt evaluator."""
+    from scripts.capability.s1_supply.eval_unbiased_multihop_on_checkpoints import (
+        discover_checkpoint_paths,
+        evaluate_checkpoints,
+    )
+    from src.capability.architectures.evaluation import (
+        _fit_oof_residualized_binary_probe,
+        evaluate_synthetic_layerwise_probes,
+    )
+
+    synth_dir = build_mini_synthetic_fixture(
+        tmp_path / "synth_unbiased",
+        n_families=16,
+        seqs_per_family=4,
+        seq_len=64,
+        seed=20261129,
+    )
+    pool_slice = load_synthetic_pool_slice(synth_dir, d_tokens=64 * 32, m_families=16)
+
+    for obj in ("ar", "oa_uniform"):
+        torch.manual_seed(101)
+        model = ArchitectureTransformer("attnres_block", obj, scale_id="0.5m", max_seq_len=64)
+        probes = evaluate_synthetic_layerwise_probes(
+            model,
+            pool_slice,
+            objective=obj,
+            batch_size=16,
+            precision="fp32_strict",
+            max_probe_seqs=32,
+        )
+        mh = probes["multihop"]
+        assert "3_hop" in mh
+        assert "3_hop_unbiased" in mh
+        assert "3_hop_unbiased_xor" in mh
+        unb = mh["3_hop_unbiased"]
+        assert set(unb.keys()) >= {
+            "by_layer",
+            "emb",
+            "peak",
+            "final",
+            "peak_layer",
+            "gain_over_emb",
+            "erasure_drop",
+        }
+        assert len(unb["by_layer"]) == len(probes["layer_names"])
+        # Even though s_{i_3} in mini_synthetic_fixture deterministically encodes u_3 (<10 vs >=10),
+        # `3_hop_unbiased` masks/withholds s_{i_3} and projects out single-site categories -> ~0.50 at `emb`!
+        assert 0.40 <= float(unb["emb"]) <= 0.60
+        assert "masked_multihop" in probes
+        assert "3_hop" in probes["masked_multihop"]
+        assert probes["masked_multihop"]["3_hop"]["random_baseline"] == 0.25
+
+    # Verify `_fit_oof_residualized_binary_probe` rejects pure single-site & additive features (~0.50)
+    # while recovering genuine nonlinear 3-hop parity (`> 0.98`)!
+    rng = np.random.default_rng(17)
+    n_samp = 512
+    tok_0 = rng.integers(0, 20, size=n_samp)
+    tok_1 = rng.integers(0, 20, size=n_samp)
+    tok_2 = rng.integers(0, 20, size=n_samp)
+    tok_loc = rng.integers(0, 20, size=n_samp)
+    y_parity = ((tok_0 % 2) ^ (tok_1 % 2) ^ (tok_2 % 2)).astype(np.int64)
+    folds = np.arange(n_samp, dtype=np.int64) % 4
+
+    # (a) Pure function of local token (even if nonlinearly embedded) -> exact 0 residual -> ~0.50
+    emb_table = rng.standard_normal((20, 32))
+    acc_emb = _fit_oof_residualized_binary_probe(emb_table[tok_loc], y_parity, tok_loc, folds, n_folds=4)
+    assert 0.45 <= acc_emb <= 0.55
+
+    # (b) Purely additive bag-of-hops [oh(tok_0), oh(tok_1), oh(tok_2)] -> ~0.50 on 3-way XOR
+    x_add = np.hstack([np.eye(20)[tok_0], np.eye(20)[tok_1], np.eye(20)[tok_2]])
+    acc_add = _fit_oof_residualized_binary_probe(x_add, y_parity, tok_loc, folds, n_folds=4)
+    assert 0.42 <= acc_add <= 0.58
+
+    # (c) Contextualized multi-hop circuit representation -> > 0.98
+    w_proj = rng.standard_normal((2, 32))
+    x_oracle = emb_table[tok_loc] + np.eye(2)[y_parity] @ w_proj + 0.15 * rng.standard_normal((n_samp, 32))
+    acc_oracle = _fit_oof_residualized_binary_probe(x_oracle, y_parity, tok_loc, folds, n_folds=4)
+    assert acc_oracle > 0.98
+
+    # Verify standalone `eval_unbiased_multihop_on_checkpoints.py` on a saved synthetic `.pt` checkpoint
+    ckpt_run_root = tmp_path / "canonical" / "s1_7_residual_routing"
+    spec_ckpt = ArchitectureRunSpec(
+        run_id="s1_7_attnres_block_synth_ckpt_smoke",
+        pool_type="synthetic_gt",
+        architecture=build_architecture_spec("attnres_block", scale_id="0.5m"),
+        objective="ar",
+        max_epochs=1,
+        eval_epochs=(1,),
+        d_tokens=64 * 32,
+        m_families=16,
+        max_seq_len=64,
+        batch_size=16,
+        optimizer="adamw",
+        precision="fp32_strict",
+        eval_layerwise_probes_at_final=True,
+        save_final_checkpoint=True,
+    )
+    res_ckpt = execute_architecture_run(
+        spec_ckpt,
+        ckpt_run_root,
+        synthetic_pool_dir=synth_dir,
+        device="cpu",
+    )
+    assert res_ckpt["status"] == "complete"
+    discovered = discover_checkpoint_paths(tmp_path / "canonical")
+    assert len(discovered) == 1
+    eval_report = evaluate_checkpoints(
+        discovered,
+        synthetic_pool_dir=synth_dir,
+        device="cpu",
+        batch_size=16,
+        max_probe_seqs=32,
+    )
+    assert eval_report["n_synthetic_evaluated"] == 1
+    entry = eval_report["evaluations"][0]
+    assert entry["run_id"] == spec_ckpt.run_id
+    assert 0.40 <= float(entry["hop3_unbiased"]["emb"]) <= 0.60
+    assert entry["masked_hop3"] is not None
+
+
 

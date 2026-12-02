@@ -634,6 +634,7 @@ class SyntheticEvalSuite:
         self,
         hidden_states: np.ndarray | torch.Tensor,
         *,
+        masked_hop_hidden_states: Sequence[np.ndarray | torch.Tensor] | None = None,
         split: str = "unseen_family",
         M_families: int = M_SEEN_FAMILIES,
         max_sequences: int | None = N_HOLDOUT_EVAL,
@@ -645,7 +646,10 @@ class SyntheticEvalSuite:
         Evaluates:
         - ``burial_r2`` & ``burial_pearson_r``
         - ``long_range_contact_auroc`` (on ``|i-j| >= 24`` pair features ``[h_i * h_j, |h_i - h_j|]``)
-        - ``hop1_acc``, ``hop2_acc``, ``hop3_acc`` (4-way exact circuit classification; chance = 0.25)
+        - ``hop1_acc``, ``hop2_acc``, ``hop3_acc`` (legacy unmasked 4-way circuit accuracy)
+        - ``masked_hop1_acc``, ``masked_hop2_acc``, ``masked_hop3_acc`` (when ``masked_hop_hidden_states``
+          is supplied: 4-way circuit accuracy at ``[MASK]``-substituted ``pos_k`` for bidirectional
+          models or ``pos_k - 1`` causal predictive slot for AR; Layer-0 random baseline = 0.25)
         """
         h_np = (
             hidden_states.detach().to(torch.float32).cpu().numpy()
@@ -700,6 +704,33 @@ class SyntheticEvalSuite:
         pi_tr, pj_tr, y_c_tr = pairs[tr_idx, :, 0], pairs[tr_idx, :, 1], pairs[tr_idx, :, 2].reshape(-1)
         pi_te, pj_te, y_c_te = pairs[te_idx, :, 0], pairs[te_idx, :, 1], pairs[te_idx, :, 2].reshape(-1)
 
+        mh_masked_np: list[np.ndarray] | None = None
+        if masked_hop_hidden_states is not None:
+            if len(masked_hop_hidden_states) != 3:
+                raise ValueError(
+                    f"masked_hop_hidden_states must have length 3 (for 1/2/3-hop), got {len(masked_hop_hidden_states)}"
+                )
+            mh_masked_np = []
+            for hk_i, raw_mh in enumerate(masked_hop_hidden_states):
+                arr_mh = (
+                    raw_mh.detach().to(torch.float32).cpu().numpy()
+                    if isinstance(raw_mh, torch.Tensor)
+                    else np.asarray(raw_mh, dtype=np.float32)
+                )
+                if arr_mh.ndim == 3:
+                    arr_mh = arr_mh[None, :, :, :]
+                if arr_mh.shape[0] != h_np.shape[0] or arr_mh.shape[1] != n_seq:
+                    raise ValueError(
+                        f"masked_hop_hidden_states[{hk_i}] shape {arr_mh.shape} incompatible with {h_np.shape}"
+                    )
+                if arr_mh.shape[2] == SEQ_LEN:
+                    arr_mh = arr_mh[:, :, chords[:, hk_i + 1], :]
+                elif arr_mh.shape[2] != chords.shape[0]:
+                    raise ValueError(
+                        f"masked_hop_hidden_states[{hk_i}] axis-2 must be {chords.shape[0]} or {SEQ_LEN}, got {arr_mh.shape[2]}"
+                    )
+                mh_masked_np.append(arr_mh)
+
         results: list[dict[str, float]] = []
         for layer_i in range(h_np.shape[0]):
             hl = h_np[layer_i]  # [N, 256, d]
@@ -727,6 +758,7 @@ class SyntheticEvalSuite:
 
             # 3) Multi-hop 1-hop, 2-hop, 3-hop 4-way circuit accuracy at chord positions i_1, i_2, i_3
             hop_accs: list[float] = []
+            masked_hop_accs: list[float] = []
             for hop_k in (0, 1, 2):
                 pos_k = chords[:, hop_k + 1]  # [16]
                 xh_tr = hl[tr_mask][:, pos_k, :].reshape(-1, d_dim)
@@ -738,15 +770,27 @@ class SyntheticEvalSuite:
                 acc = float(np.mean(logits_te.argmax(axis=-1) == yh_te))
                 hop_accs.append(acc)
 
-            results.append(
-                {
-                    "layer": float(layer_i),
-                    "burial_r2": float(burial_r2),
-                    "burial_pearson_r": float(burial_r),
-                    "long_range_contact_auroc": float(contact_auroc),
-                    "hop1_acc": hop_accs[0],
-                    "hop2_acc": hop_accs[1],
-                    "hop3_acc": hop_accs[2],
-                }
-            )
+                if mh_masked_np is not None:
+                    mhl = mh_masked_np[hop_k][layer_i]  # [N, 16, d_m]
+                    dm_dim = mhl.shape[-1]
+                    xm_tr = mhl[tr_mask].reshape(-1, dm_dim)
+                    xm_te = mhl[te_mask].reshape(-1, dm_dim)
+                    m_logits_te = _fit_closed_form_ridge(xm_tr, yh_tr_oh, xm_te, l2_reg=l2_reg)
+                    m_acc = float(np.mean(m_logits_te.argmax(axis=-1) == yh_te))
+                    masked_hop_accs.append(m_acc)
+
+            row_dict: dict[str, float] = {
+                "layer": float(layer_i),
+                "burial_r2": float(burial_r2),
+                "burial_pearson_r": float(burial_r),
+                "long_range_contact_auroc": float(contact_auroc),
+                "hop1_acc": hop_accs[0],
+                "hop2_acc": hop_accs[1],
+                "hop3_acc": hop_accs[2],
+            }
+            if masked_hop_accs:
+                row_dict["masked_hop1_acc"] = masked_hop_accs[0]
+                row_dict["masked_hop2_acc"] = masked_hop_accs[1]
+                row_dict["masked_hop3_acc"] = masked_hop_accs[2]
+            results.append(row_dict)
         return results

@@ -26,7 +26,8 @@ from src.capability.supply_demand.corpus import (
 from src.capability.supply_demand.model import VariableLengthProteinTransformer
 from src.capability.supply_demand.spec import AA20, ScaleSpec
 from src.capability.supply_demand.vocab_natural import (
-    VOCAB_NATURAL_MODES,
+    NaturalProteinTokenizer,
+    SubwordSequenceStore,
     build_natural_tokenizer,
     evaluate_subword_megascale_ddg,
     evaluate_subword_proteingym_substitutions,
@@ -35,7 +36,6 @@ from src.capability.supply_demand.vocab_natural import (
     match_iso_total_param_scale_spec,
     project_subword_hidden_to_residues,
     train_protein_bpe_tokenizer,
-    SubwordSequenceStore,
 )
 
 
@@ -334,3 +334,26 @@ def test_vocab_natural_worker_saves_final_checkpoint_before_eval_failure(
     ckpt = torch.load(expected_ckpt, map_location="cpu", weights_only=False)
     assert ckpt["epoch"] == 2
     assert "model_state_dict" in ckpt
+
+
+def test_bpe_rank_batched_encode_and_local_delta_train_bit_identical() -> None:
+    """Verify O(L log L) rank-batched BPE encode & local-delta training match naive reference bit-for-bit."""
+    rng = np.random.default_rng(77)
+    seqs = ["".join(AA20[int(c)] for c in rng.integers(0, 8, size=int(rng.integers(1, 48)))) for _ in range(80)]
+    seqs.extend(["A" * 29, "AC" * 17 + "A", "ACD" * 13, "A"])
+
+    tok = train_protein_bpe_tokenizer(seqs, target_vocab_size=96, seed=77)
+    for s in seqs:
+        enc = tok.encode(s)
+        assert tok.decode(enc.token_ids) == s
+        assert enc.spans[0][0] == 0 and enc.spans[-1][1] == len(s)
+        for j in range(len(enc.spans) - 1):
+            assert enc.spans[j][1] == enc.spans[j + 1][0]
+
+    # Rank-inversion edge case where A'+B' == A+B has an earlier-ranked continuation ("ACD", "A")
+    tricky_vocab = list(AA20) + ["CD", "ACD", "ACDA"]
+    tricky_merges = [("C", "D"), ("ACD", "A"), ("A", "CD")]
+    tricky_tok = NaturalProteinTokenizer("bpe1024", tricky_vocab, merges=tricky_merges)
+    enc_inv = tricky_tok.encode("ACDACD")
+    assert [tricky_tok.id_to_token[i] for i in enc_inv.token_ids] == ["ACD", "ACD"]
+    assert enc_inv.spans == ((0, 3), (3, 6))

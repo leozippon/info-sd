@@ -137,11 +137,38 @@ def summarize_architecture_receipts(receipts: list[dict[str, Any]]) -> dict[str,
         onsets = _estimate_onset_epochs(ms, pool_type=pool_type)
 
         probes = fe.get("layerwise_probes") or {}
-        hop3 = (probes.get("multihop") or {}).get("3_hop") or {}
+        mh_probes = probes.get("multihop") or {}
+        mmh_probes = probes.get("masked_multihop") or {}
+        hop3 = mh_probes.get("3_hop") or {}
+        masked_hop3 = mmh_probes.get("3_hop") or {}
+        hop3_unbiased = mh_probes.get("3_hop_unbiased") or {}
         taps = probes.get("layer_names") or []
         hop3_acc = hop3.get("accuracy_by_layer") or []
         # A peak that is already present before the first block is not evidence of a deep circuit.
         emb_acc = hop3_acc[taps.index("emb")] if len(taps) == len(hop3_acc) and "emb" in taps else None
+
+        def _finite_or_none(val: Any) -> float | None:
+            if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                return float(val)
+            return None
+
+        m3_layers = masked_hop3.get("accuracy_by_layer") or []
+        m3_emb = _finite_or_none(masked_hop3.get("emb"))
+        if m3_emb is None and len(taps) == len(m3_layers) and "emb" in taps:
+            m3_emb = _finite_or_none(m3_layers[taps.index("emb")])
+        m3_peak = _finite_or_none(masked_hop3.get("peak"))
+        m3_final = _finite_or_none(masked_hop3.get("final"))
+        m3_gain = float(m3_peak - m3_emb) if (m3_peak is not None and m3_emb is not None) else None
+
+        unb_layers = hop3_unbiased.get("by_layer") or []
+        unb_emb = _finite_or_none(hop3_unbiased.get("emb"))
+        if unb_emb is None and len(taps) == len(unb_layers) and "emb" in taps:
+            unb_emb = _finite_or_none(unb_layers[taps.index("emb")])
+        unb_peak = _finite_or_none(hop3_unbiased.get("peak"))
+        unb_final = _finite_or_none(hop3_unbiased.get("final"))
+        unb_gain = _finite_or_none(hop3_unbiased.get("gain_over_emb"))
+        if unb_gain is None and unb_peak is not None and unb_emb is not None:
+            unb_gain = float(unb_peak - unb_emb)
         burial = probes.get("burial") or {}
         lr_ct = (
             probes.get("long_range_contacts")
@@ -180,6 +207,14 @@ def summarize_architecture_receipts(receipts: list[dict[str, Any]]) -> dict[str,
             "hop3_embedding_acc": emb_acc,
             "hop3_peak_acc": hop3.get("peak"),
             "hop3_final_acc": hop3.get("final"),
+            "masked_hop3_emb_acc": m3_emb,
+            "masked_hop3_peak_acc": m3_peak,
+            "masked_hop3_final_acc": m3_final,
+            "masked_hop3_gain_over_emb": m3_gain,
+            "hop3_unbiased_emb_acc": unb_emb,
+            "hop3_unbiased_peak_acc": unb_peak,
+            "hop3_unbiased_final_acc": unb_final,
+            "hop3_unbiased_gain_over_emb": unb_gain,
             "burial_peak_r2": burial.get("peak"),
             "burial_final_r2": burial.get("final"),
             "burial_erasure_drop": burial.get("erasure_drop"),
@@ -217,6 +252,10 @@ def summarize_architecture_receipts(receipts: list[dict[str, Any]]) -> dict[str,
             "delta_h_univ_cal",
             "Delta_cal",
             "hop3_peak_acc",
+            "masked_hop3_peak_acc",
+            "masked_hop3_final_acc",
+            "hop3_unbiased_peak_acc",
+            "hop3_unbiased_final_acc",
             "burial_erasure_drop",
             "lr_contact_erasure_drop",
         ):

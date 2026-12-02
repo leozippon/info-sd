@@ -1299,8 +1299,17 @@ def evaluate_subword_vocab_arm_split(
     # Subword horizontal arms (v400_dipeptide, v8000_tripeptide, bpe4096)
     if model.tokenizer is not None:
         tok_obj: NaturalProteinTokenizer = model.tokenizer
-        seqs = split.decode_sequences()
-        store = SubwordSequenceStore.from_sequences(seqs, tok_obj)
+        cache_attr = "_eval_subword_store_cache"
+        store_cache: dict[tuple[int, int], SubwordSequenceStore] | None = getattr(tok_obj, cache_attr, None)
+        if store_cache is None:
+            store_cache = {}
+            object.__setattr__(tok_obj, cache_attr, store_cache)
+        cache_key = (id(split.aa_tokens), int(split.n_sequences))
+        store = store_cache.get(cache_key)
+        if store is None:
+            seqs = split.decode_sequences()
+            store = SubwordSequenceStore.from_sequences(seqs, tok_obj)
+            store_cache[cache_key] = store
         n_seq = store.n_sequences
         total_nll_bits = 0.0
         total_aa = int(store.total_aa_residues)
@@ -1817,20 +1826,51 @@ def evaluate_layerwise_ridge_probes(
             for l_i, h_t in enumerate(hs):
                 per_layer_batches[l_i].append(h_t[:, : int(split.aa_tokens.shape[1])].float().cpu().numpy())
         hs_4d = np.stack([np.concatenate(chunks, axis=0) for chunks in per_layer_batches], axis=0)
+        masked_hop_hs: list[np.ndarray] | None = None
+        suite_bundle = getattr(eval_suite, "bundle", None)
+        if isinstance(suite_bundle, Mapping) and "multihop_chords" in suite_bundle:
+            chords_s1 = np.asarray(suite_bundle["multihop_chords"], dtype=np.int64)
+            if canon == "ar":
+                # In prepare_ar_batch, input_ids[:, pos_k] already holds s_{pos_k - 1} (causal slot before s_{pos_k})
+                masked_hop_hs = [hs_4d[:, :, chords_s1[:, hk + 1], :] for hk in (0, 1, 2)]
+            else:
+                masked_hop_hs = []
+                for hk in (0, 1, 2):
+                    pos_k_t = torch.from_numpy(chords_s1[:, hk + 1]).to(device=device, dtype=torch.long)
+                    mh_batches: list[list[np.ndarray]] = []
+                    for s_i in range(0, n_use_s, max(1, int(batch_size))):
+                        b_idx = idx_s[s_i : s_i + int(batch_size)]
+                        batch = split.collate_indices(b_idx, device=device, pad_to_multiple=8)
+                        tokens = batch["aa_tokens"]
+                        lengths = batch["lengths"]
+                        pos = torch.arange(tokens.shape[1], device=device, dtype=torch.long).unsqueeze(0)
+                        valid = pos < lengths.unsqueeze(1)
+                        inp_m = tokens.clone()
+                        inp_m[:, pos_k_t] = MASK_TOKEN_ID
+                        with autocast_ctx:
+                            hs_m = hidden_extractor_fn(inp_m, valid)
+                        if not mh_batches:
+                            mh_batches = [[] for _ in range(len(hs_m))]
+                        for l_i, h_t in enumerate(hs_m):
+                            mh_batches[l_i].append(h_t[:, pos_k_t, :].float().cpu().numpy())
+                    masked_hop_hs.append(np.stack([np.concatenate(c, axis=0) for c in mh_batches], axis=0))
+
         try:
-            res_suite = eval_suite.run_layerwise_probes(
-                hs_4d,
-                split="unseen_family",
-                max_sequences=int(split.n_sequences),
-                sequence_indices=idx_s,
-            )
+            suite_call_kw: dict[str, Any] = {
+                "split": "unseen_family",
+                "max_sequences": int(split.n_sequences),
+                "sequence_indices": idx_s,
+            }
+            if masked_hop_hs is not None:
+                suite_call_kw["masked_hop_hidden_states"] = masked_hop_hs
+            res_suite = eval_suite.run_layerwise_probes(hs_4d, **suite_call_kw)
         except TypeError:
             res_suite = eval_suite.run_layerwise_probes(hs_4d, split="unseen_family")
         if isinstance(res_suite, Mapping):
             return {"applicable": True, **dict(res_suite)}
         if isinstance(res_suite, Sequence) and len(res_suite) > 0:
             per_layer_list = [dict(r) for r in res_suite]
-            return {
+            out_s1: dict[str, Any] = {
                 "applicable": True,
                 "n_layers": len(per_layer_list),
                 "per_layer": per_layer_list,
@@ -1841,6 +1881,23 @@ def evaluate_layerwise_ridge_probes(
                 "best_hop3_acc": max(float(r.get("hop3_acc", float("nan"))) for r in per_layer_list),
                 "last_hop3_acc": float(per_layer_list[-1].get("hop3_acc", float("nan"))),
             }
+            if "masked_hop3_acc" in per_layer_list[0]:
+                mmh_dict: dict[str, Any] = {}
+                for hk_lbl, col in (("1_hop", "masked_hop1_acc"), ("2_hop", "masked_hop2_acc"), ("3_hop", "masked_hop3_acc")):
+                    if col in per_layer_list[0]:
+                        vals_m = [float(r[col]) for r in per_layer_list]
+                        mmh_dict[hk_lbl] = {
+                            "accuracy_by_layer": vals_m,
+                            "emb": float(vals_m[0]),
+                            "peak": float(max(vals_m)),
+                            "final": float(vals_m[-1]),
+                            "random_baseline": 0.25,
+                        }
+                out_s1["masked_multihop"] = mmh_dict
+                out_s1["emb_masked_hop3_acc"] = float(per_layer_list[0]["masked_hop3_acc"])
+                out_s1["best_masked_hop3_acc"] = max(float(r["masked_hop3_acc"]) for r in per_layer_list)
+                out_s1["last_masked_hop3_acc"] = float(per_layer_list[-1]["masked_hop3_acc"])
+            return out_s1
 
     has_burial = split.burial_targets is not None
     has_contacts = split.contact_maps is not None

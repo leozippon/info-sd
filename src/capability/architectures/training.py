@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import signal
 import time
 from pathlib import Path
@@ -63,6 +64,8 @@ from .spec import (
 
 ARCH_RUN_RECEIPT_SCHEMA = "architecture_suite_run"
 ARCH_CHECKPOINT_SCHEMA = "architecture_suite_ckpt"
+
+logger = logging.getLogger(__name__)
 
 
 def is_excluded_from_muon_arch(param_name: str, param: torch.Tensor) -> bool:
@@ -650,6 +653,26 @@ def execute_architecture_run(
                 _save_ckpt(latest_ckpt_path, epoch + 1, 0)
                 last_ckpt_time = time.perf_counter()
 
+        lease_ok = True
+        if ctx.rank == 0 and lease_manager is not None and active_lease is not None:
+            lease_ok = lease_manager.verify_ownership(active_lease)
+        if ctx.is_distributed:
+            ok_flag = torch.tensor([1 if lease_ok else 0], device=ctx.device, dtype=torch.int64)
+            dist.broadcast(ok_flag, src=0)
+            lease_ok = bool(ok_flag.item() > 0)
+        if not lease_ok:
+            if ctx.rank == 0:
+                logger.warning(
+                    "Fencing gate aborted publish for %s: lease ownership lost (%s).",
+                    run_spec.run_id,
+                    active_lease.path if active_lease is not None else "unknown",
+                )
+            return {
+                "schema": ARCH_RUN_RECEIPT_SCHEMA,
+                "run_id": run_spec.run_id,
+                "status": "aborted_lost_lease",
+            }
+
         if run_spec.save_final_checkpoint:
             _save_ckpt(ckpt_dir / f"{run_spec.run_id}_final.pt", int(run_spec.max_epochs) + 1, 0)
 
@@ -708,6 +731,7 @@ def execute_architecture_run(
 __all__ = [
     "ARCH_CHECKPOINT_SCHEMA",
     "ARCH_RUN_RECEIPT_SCHEMA",
+    "ActiveLease",
     "PREEMPT_EXIT_CODE",
     "SharedLeaseManager",
     "build_architecture_optimizer",

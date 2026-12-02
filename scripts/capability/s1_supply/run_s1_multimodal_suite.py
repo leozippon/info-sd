@@ -700,6 +700,13 @@ def main(argv: list[str] | None = None) -> int:
 
             if res.get("status") == "preempted":
                 return PREEMPT_EXIT_CODE
+            if res.get("status") == "aborted_lost_lease":
+                if ctx.rank == 0:
+                    print(
+                        f"[s1-worker] Aborted publish on {spec.run_id}: lease ownership lost.",
+                        flush=True,
+                    )
+                continue
             completed += 1
             if ctx.rank == 0:
                 tt = (res.get("final_eval") or {}).get("three_tier") or {}

@@ -7,8 +7,10 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -31,7 +33,6 @@ from src.capability.supply_demand.evaluation import (
     evaluate_unseen_fold_contacts,
 )
 from src.capability.supply_demand.model import VariableLengthProteinTransformer
-from src.capability.supply_demand.objectives import PackedSequenceStore
 from src.capability.supply_demand.spec import (
     AA20,
     LOG2_20,
@@ -40,6 +41,7 @@ from src.capability.supply_demand.spec import (
 )
 from src.capability.supply_demand.training import (
     PREEMPT_EXIT_CODE,
+    ActiveLease,
     SharedLeaseManager,
     compute_lr,
     execute_stage2_run,
@@ -314,31 +316,154 @@ def test_shared_lease_manager_exclusivity_and_stale_reclaim(tmp_path: Path) -> N
     mgr = SharedLeaseManager(tmp_path / "leases", stale_after_sec=0.05)
     lease1 = mgr.try_claim("run_a")
     assert lease1 is not None
+    assert bool(lease1.fencing_token)
+    assert mgr.verify_ownership(lease1) is True
+    # Legacy ActiveLease without fencing_token still validates owner_token cleanly
+    legacy_view = ActiveLease(run_id="run_a", path=lease1.path, owner_token=lease1.owner_token)
+    assert mgr.verify_ownership(legacy_view) is True
+    # Mismatched fencing_token MUST fail ownership verification (ABA defense)
+    spoof_fencing = ActiveLease(
+        run_id="run_a",
+        path=lease1.path,
+        owner_token=lease1.owner_token,
+        fencing_token="stale-fencing-token",
+    )
+    assert mgr.verify_ownership(spoof_fencing) is False
     # Second concurrent claim must fail while fresh
     assert mgr.try_claim("run_a") is None
 
-    # After stale_after_sec elapses without heartbeat, another worker can reclaim
+    # After stale_after_sec elapses without heartbeat, concurrent workers race to reclaim:
+    # atomic .reclaim.lock MUST allow at most ONE winner!
     time.sleep(0.08)
-    lease2 = mgr.try_claim("run_a")
-    assert lease2 is not None
+    barrier = threading.Barrier(8)
+    claimed_list: list[ActiveLease | None] = [None] * 8
+
+    def _worker(slot: int) -> None:
+        m_i = SharedLeaseManager(tmp_path / "leases", stale_after_sec=0.05, worker_label=f"w_{slot}")
+        barrier.wait()
+        claimed_list[slot] = m_i.try_claim("run_a")
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    winners = [c for c in claimed_list if c is not None]
+    assert len(winners) == 1
+    lease2 = winners[0]
     assert lease2.owner_token != lease1.owner_token
+    assert lease2.fencing_token != lease1.fencing_token
+    assert not mgr.reclaim_lock_path("run_a").exists()
+    assert mgr.verify_ownership(lease1) is False
+    assert mgr.verify_ownership(lease2) is True
 
-    # Old owner heartbeat MUST NOT clobber stolen lease2
+    # Fresh lock_dir (<30s) blocks concurrent stale reclaim; stale lock_dir (>=30s) is cleaned up
+    time.sleep(0.08)
+    lock_dir = mgr.reclaim_lock_path("run_a")
+    lock_dir.mkdir()
+    assert mgr.try_claim("run_a") is None
+    stale_mtime = time.time() - 45.0
+    os.utime(lock_dir, (stale_mtime, stale_mtime))
+    lease3 = mgr.try_claim("run_a")
+    assert lease3 is not None
+    assert not lock_dir.exists()
+    assert mgr.verify_ownership(lease2) is False
+    assert mgr.verify_ownership(lease3) is True
+
+    # Old owner heartbeat MUST NOT clobber stolen lease3
     assert mgr.heartbeat(lease1) is False
-    cur_doc = json.loads(lease2.path.read_text(encoding="utf-8"))
-    assert cur_doc["owner_token"] == lease2.owner_token
+    cur_doc = json.loads(lease3.path.read_text(encoding="utf-8"))
+    assert cur_doc["owner_token"] == lease3.owner_token
+    assert cur_doc["fencing_token"] == lease3.fencing_token
 
-    # Valid owner heartbeat preserves claimed_epoch_sec
-    assert mgr.heartbeat(lease2) is True
-    cur_doc2 = json.loads(lease2.path.read_text(encoding="utf-8"))
-    assert cur_doc2["owner_token"] == lease2.owner_token
-    assert math.isclose(cur_doc2["claimed_epoch_sec"], lease2.claimed_epoch_sec, rel_tol=1e-9)
+    # Valid owner heartbeat preserves claimed_epoch_sec AND fencing_token
+    assert mgr.heartbeat(lease3) is True
+    cur_doc2 = json.loads(lease3.path.read_text(encoding="utf-8"))
+    assert cur_doc2["owner_token"] == lease3.owner_token
+    assert cur_doc2["fencing_token"] == lease3.fencing_token
+    assert math.isclose(cur_doc2["claimed_epoch_sec"], lease3.claimed_epoch_sec, rel_tol=1e-9)
 
-    # Releasing old lease1 must NOT delete lease2
+    # Releasing old lease1 must NOT delete lease3
     assert mgr.release(lease1) is False
-    assert lease2.path.is_file()
-    assert mgr.release(lease2) is True
-    assert not lease2.path.is_file()
+    assert lease3.path.is_file()
+    assert mgr.release(lease3) is True
+    assert not lease3.path.is_file()
+
+
+def test_stage2_pre_publish_fencing_blocks_stolen_lease_and_allows_valid_owner(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fenced-out worker MUST abort before writing <run_id>.json or _final.pt; valid owner publishes."""
+    bundle = _make_tiny_bundle(tmp_path / "bundle", n_train=16, seed=19)
+    out_dir = tmp_path / "out_fenced"
+    lease_mgr = SharedLeaseManager(out_dir / "leases", stale_after_sec=0.05)
+
+    spec = Stage2RunSpec(
+        run_id="fenced_stage2_run",
+        arm_id="M4",
+        objective="ar",
+        scale_id="0.5m",
+        max_epochs=1,
+        eval_epochs=(1,),
+        batch_size=8,
+        precision="fp32_strict",
+        save_final_checkpoint=True,
+        eval_downstream_at_milestones=False,
+        eval_contacts_at_milestones=False,
+        eval_full_proteingym_at_final=False,
+    )
+    stale_lease = lease_mgr.try_claim(spec.run_id)
+    assert stale_lease is not None
+    time.sleep(0.08)
+    new_owner_lease = lease_mgr.try_claim(spec.run_id)
+    assert new_owner_lease is not None
+    assert lease_mgr.verify_ownership(stale_lease) is False
+    assert lease_mgr.verify_ownership(new_owner_lease) is True
+
+    # 1) Stale worker running with stolen `stale_lease` must abort cleanly without publishing!
+    res_fenced = execute_stage2_run(
+        spec,
+        bundle,
+        out_dir,
+        device="cpu",
+        use_compile=False,
+        resume=False,
+        run_init_eval=False,
+        n_eval_draws=2,
+        loo_probes=2,
+        lease_manager=lease_mgr,
+        active_lease=stale_lease,
+        install_signal_handlers=False,
+    )
+    assert res_fenced["status"] == "aborted_lost_lease"
+    assert res_fenced["run_id"] == spec.run_id
+    assert "Fencing gate aborted publish" in caplog.text
+    assert not (out_dir / "runs" / f"{spec.run_id}.json").exists()
+    assert not (out_dir / "checkpoints" / f"{spec.run_id}_final.pt").exists()
+    # New owner's lease remains intact on disk
+    assert lease_mgr.verify_ownership(new_owner_lease) is True
+
+    # 2) Valid owner (`new_owner_lease`) publishes receipt JSON + _final.pt normally!
+    res_valid = execute_stage2_run(
+        spec,
+        bundle,
+        out_dir,
+        device="cpu",
+        use_compile=False,
+        resume=False,
+        run_init_eval=False,
+        n_eval_draws=2,
+        loo_probes=2,
+        lease_manager=lease_mgr,
+        active_lease=new_owner_lease,
+        install_signal_handlers=False,
+    )
+    assert res_valid["status"] == "complete"
+    receipt_path = out_dir / "runs" / f"{spec.run_id}.json"
+    assert receipt_path.is_file()
+    assert json.loads(receipt_path.read_text(encoding="utf-8"))["status"] == "complete"
+    assert (out_dir / "checkpoints" / f"{spec.run_id}_final.pt").is_file()
 
 
 def test_resume_from_final_step_preemption_completes_eval_and_receipt(tmp_path: Path) -> None:

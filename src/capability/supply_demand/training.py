@@ -4,10 +4,12 @@ from __future__ import annotations
 import contextlib
 import datetime
 import json
+import logging
 import math
 import os
 import signal
 import time
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,6 +52,8 @@ from .spec import (
 RUN_RECEIPT_SCHEMA = "stage2_supply_demand_run"
 CHECKPOINT_SCHEMA = "stage2_supply_demand_ckpt"
 PREEMPT_EXIT_CODE = 143
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -259,14 +263,16 @@ class ActiveLease:
     path: Path
     owner_token: str
     claimed_epoch_sec: float = 0.0
+    fencing_token: str = ""
 
 
 class SharedLeaseManager:
     """Atomic filesystem lease manager for multi-worker Spot GPU concurrency on shared storage.
 
-    Uses ``O_CREAT | O_EXCL`` for race-free claiming, heartbeat timestamps for liveness,
-    owner-verified heartbeat/release so stolen leases are never clobbered, and stale-lease
-    reclamation without persisting forbidden cluster/pod hostnames.
+    Uses ``O_CREAT | O_EXCL`` for race-free claiming, an atomic ``.<run_id>.reclaim.lock``
+    directory lock for serialized stale-lease reclamation, fencing tokens for ABA-proof
+    pre-publish ownership verification, and owner-verified heartbeat/release without
+    persisting forbidden cluster/pod hostnames.
     """
 
     def __init__(
@@ -277,13 +283,21 @@ class SharedLeaseManager:
         worker_label: str = "spot_gpu",
     ) -> None:
         self.lease_dir = Path(lease_dir)
+        self.leases_dir = self.lease_dir
         self.lease_dir.mkdir(parents=True, exist_ok=True)
         self.stale_after_sec = float(stale_after_sec)
         assert_no_forbidden_infra_strings(worker_label, label="worker_label")
         self.worker_label = worker_label
 
+    @staticmethod
+    def _safe_run_id(run_id: str) -> str:
+        return str(run_id).replace("/", "_").replace("\\", "_")
+
     def lease_path(self, run_id: str) -> Path:
-        return self.lease_dir / f"{run_id}.lease.json"
+        return self.lease_dir / f"{self._safe_run_id(run_id)}.lease.json"
+
+    def reclaim_lock_path(self, run_id: str) -> Path:
+        return self.leases_dir / f".{self._safe_run_id(run_id)}.reclaim.lock"
 
     def _is_stale(self, path: Path, now: float) -> bool:
         try:
@@ -296,45 +310,106 @@ class SharedLeaseManager:
             except FileNotFoundError:
                 return False
 
+    @staticmethod
+    def _write_exclusive_lease_file(path: Path, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, sort_keys=True).encode("utf-8")
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        try:
+            os.write(fd, body)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def verify_ownership(self, lease: ActiveLease) -> bool:
+        """Return True iff `lease.path` exists, parses as JSON, and matches owner + fencing tokens."""
+        try:
+            doc = json.loads(lease.path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(doc, dict):
+            return False
+        if doc.get("owner_token") != lease.owner_token:
+            return False
+        if lease.fencing_token and doc.get("fencing_token") != lease.fencing_token:
+            return False
+        return True
+
     def try_claim(self, run_id: str) -> ActiveLease | None:
         """Atomically claim `run_id`; returns ActiveLease if acquired, else None."""
         path = self.lease_path(run_id)
         now = time.time()
         owner_token = f"{self.worker_label}_{os.getpid()}_{time.monotonic_ns()}"
-        payload = {
+        fencing_token = f"{time.time_ns()}-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+        payload: dict[str, Any] = {
             "run_id": run_id,
             "owner_token": owner_token,
+            "fencing_token": fencing_token,
             "claimed_epoch_sec": now,
             "heartbeat_epoch_sec": now,
         }
-        body = json.dumps(payload, sort_keys=True).encode("utf-8")
 
-        for attempt in range(2):
+        try:
+            self._write_exclusive_lease_file(path, payload)
+            return ActiveLease(
+                run_id=run_id,
+                path=path,
+                owner_token=owner_token,
+                claimed_epoch_sec=now,
+                fencing_token=fencing_token,
+            )
+        except FileExistsError:
+            if not self._is_stale(path, now):
+                return None
+
+        # Guard stale eviction with an atomic directory lock so only ONE worker reclaims.
+        lock_dir = self.reclaim_lock_path(run_id)
+        lock_acquired = False
+        for lock_attempt in range(2):
             try:
-                fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-                try:
-                    os.write(fd, body)
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-                return ActiveLease(
-                    run_id=run_id,
-                    path=path,
-                    owner_token=owner_token,
-                    claimed_epoch_sec=now,
-                )
+                os.mkdir(lock_dir)
+                lock_acquired = True
+                break
             except FileExistsError:
-                if attempt == 0 and self._is_stale(path, now):
-                    # Atomically evict stale lease via rename before retrying O_EXCL create
-                    evicted = path.with_name(f".{path.name}.stale-{os.getpid()}-{time.monotonic_ns()}")
+                if lock_attempt == 0:
                     try:
-                        os.replace(path, evicted)
-                        evicted.unlink(missing_ok=True)
+                        lock_age = time.time() - lock_dir.stat().st_mtime
                     except FileNotFoundError:
-                        pass
+                        return None
+                    if lock_age < 30.0:
+                        return None
+                    with contextlib.suppress(FileNotFoundError, OSError):
+                        os.rmdir(lock_dir)
                     continue
                 return None
-        return None
+
+        if not lock_acquired:
+            return None
+
+        try:
+            now_recheck = time.time()
+            if path.exists():
+                if not self._is_stale(path, now_recheck):
+                    return None
+                with contextlib.suppress(FileNotFoundError):
+                    path.unlink()
+
+            now_claim = time.time()
+            payload["claimed_epoch_sec"] = now_claim
+            payload["heartbeat_epoch_sec"] = now_claim
+            try:
+                self._write_exclusive_lease_file(path, payload)
+            except FileExistsError:
+                return None
+            return ActiveLease(
+                run_id=run_id,
+                path=path,
+                owner_token=owner_token,
+                claimed_epoch_sec=now_claim,
+                fencing_token=fencing_token,
+            )
+        finally:
+            with contextlib.suppress(FileNotFoundError, OSError):
+                os.rmdir(lock_dir)
 
     def heartbeat(self, lease: ActiveLease) -> bool:
         """Refresh lease heartbeat atomically ONLY if still owned by this worker.
@@ -345,13 +420,16 @@ class SharedLeaseManager:
             doc = json.loads(lease.path.read_text(encoding="utf-8"))
         except (FileNotFoundError, OSError, json.JSONDecodeError):
             return False
-        if doc.get("owner_token") != lease.owner_token:
+        if not isinstance(doc, dict) or doc.get("owner_token") != lease.owner_token:
+            return False
+        if lease.fencing_token and doc.get("fencing_token") != lease.fencing_token:
             return False
 
         now = time.time()
-        payload = {
+        payload: dict[str, Any] = {
             "run_id": lease.run_id,
             "owner_token": lease.owner_token,
+            "fencing_token": lease.fencing_token or str(doc.get("fencing_token", "")),
             "claimed_epoch_sec": float(doc.get("claimed_epoch_sec", lease.claimed_epoch_sec)),
             "heartbeat_epoch_sec": now,
         }
@@ -361,12 +439,8 @@ class SharedLeaseManager:
                 fh.write(json.dumps(payload, sort_keys=True).encode("utf-8"))
                 fh.flush()
                 os.fsync(fh.fileno())
-            # Re-verify ownership immediately prior to replace
-            try:
-                cur_doc = json.loads(lease.path.read_text(encoding="utf-8"))
-            except (FileNotFoundError, OSError, json.JSONDecodeError):
-                return False
-            if cur_doc.get("owner_token") != lease.owner_token:
+            # Re-verify ownership and fencing token immediately prior to replace
+            if not self.verify_ownership(lease):
                 return False
             os.replace(tmp, lease.path)
             return True
@@ -376,11 +450,7 @@ class SharedLeaseManager:
 
     def release(self, lease: ActiveLease) -> bool:
         """Release lease ONLY if ownership is verified; never unlink another worker's lease."""
-        try:
-            doc = json.loads(lease.path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, OSError, json.JSONDecodeError):
-            return False
-        if doc.get("owner_token") != lease.owner_token:
+        if not self.verify_ownership(lease):
             return False
         try:
             lease.path.unlink()
@@ -704,6 +774,22 @@ def execute_stage2_run(
             if ctx.rank == 0 and lease_manager is not None and active_lease is not None:
                 lease_manager.heartbeat(active_lease)
 
+        def _verify_lease_before_publish() -> bool:
+            ok_local = True
+            if ctx.rank == 0 and lease_manager is not None and active_lease is not None:
+                ok_local = lease_manager.verify_ownership(active_lease)
+            if ctx.is_distributed:
+                ok_t = torch.tensor([1 if ok_local else 0], dtype=torch.int64, device=dev)
+                dist.broadcast(ok_t, src=0)
+                ok_local = bool(ok_t.item() > 0)
+            if not ok_local and ctx.rank == 0:
+                logger.warning(
+                    "Fencing gate aborted publish for %s: lease ownership lost (%s).",
+                    run_spec.run_id,
+                    active_lease.path if active_lease is not None else "unknown",
+                )
+            return ok_local
+
         def _run_milestone_eval(
             *,
             epoch_num: int,
@@ -956,6 +1042,12 @@ def execute_stage2_run(
                         need_periodic = bool(flags[1].item() > 0)
 
                     if need_preempt:
+                        if not _verify_lease_before_publish():
+                            return {
+                                "schema": RUN_RECEIPT_SCHEMA,
+                                "run_id": run_spec.run_id,
+                                "status": "aborted_lost_lease",
+                            }
                         _save_checkpoint(
                             latest_ckpt_path,
                             epoch_num=epoch,
@@ -1000,6 +1092,12 @@ def execute_stage2_run(
                     include_downstream=(is_final or run_spec.eval_downstream_at_milestones),
                     include_contacts=(is_final or run_spec.eval_contacts_at_milestones),
                 )
+                if not _verify_lease_before_publish():
+                    return {
+                        "schema": RUN_RECEIPT_SCHEMA,
+                        "run_id": run_spec.run_id,
+                        "status": "aborted_lost_lease",
+                    }
                 if ctx.rank == 0 and m_rec is not None:
                     milestones.append(m_rec)
                     payload = _build_payload(
@@ -1011,6 +1109,12 @@ def execute_stage2_run(
 
             # Persist immutable milestone snapshot (<run_id>_eXXXX.pt) on rank 0 without deleting on advance
             if epoch in milestone_ckpt_set:
+                if not _verify_lease_before_publish():
+                    return {
+                        "schema": RUN_RECEIPT_SCHEMA,
+                        "run_id": run_spec.run_id,
+                        "status": "aborted_lost_lease",
+                    }
                 milestone_ckpt_path = ckpt_dir / f"{run_spec.run_id}_e{epoch:04d}.pt"
                 _save_checkpoint(
                     milestone_ckpt_path,
@@ -1045,6 +1149,12 @@ def execute_stage2_run(
             # Reset resume offset after finishing resumed epoch
             resume_step_in_epoch = 0
 
+        if not _verify_lease_before_publish():
+            return {
+                "schema": RUN_RECEIPT_SCHEMA,
+                "run_id": run_spec.run_id,
+                "status": "aborted_lost_lease",
+            }
         return _build_payload(
             status="complete",
             epoch_done=run_spec.max_epochs,

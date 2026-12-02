@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import math
 import signal
 import time
@@ -90,6 +91,8 @@ S1_RECEIPT_SCHEMA = "s1_multimodal_design_run"
 S1_CKPT_SCHEMA = "s1_multimodal_design_ckpt"
 S2_PANMODAL_RECEIPT_SCHEMA = "s2_panmodal_star_run"
 S2_PANMODAL_CKPT_SCHEMA = "s2_panmodal_star_ckpt"
+
+logger = logging.getLogger(__name__)
 
 
 def is_design_run_completed(runs_dir: Path, run_id: str, *, expected_schema: str) -> bool:
@@ -549,7 +552,8 @@ def _evaluate_s1_milestone(
                 def _vf_hs(inp: torch.Tensor, val: torch.Tensor) -> list[torch.Tensor]:
                     if model.arm == "v10_reduced":
                         c_in = map_aa_tokens_to_murphy10(inp.clamp(0, 19))
-                        c_in = torch.where(inp == 22, torch.full_like(c_in, 10), c_in)
+                        c_in = torch.where(inp == BOS_TOKEN_ID, torch.full_like(c_in, 10), c_in)
+                        c_in = torch.where(inp == MASK_TOKEN_ID, torch.full_like(c_in, 11), c_in)
                         c_in = torch.where(val, c_in, torch.full_like(c_in, 12))
                         hs = model(c_in, val, right_padded=True, return_hidden_states=True).hidden_states
                     else:
@@ -940,8 +944,28 @@ def execute_s1_multimodal_run(
                 )
                 last_ckpt_t = now_t
 
+        lease_ok = True
+        if ctx.rank == 0 and lease_manager is not None and active_lease is not None:
+            lease_ok = lease_manager.verify_ownership(active_lease)
+        if ctx.is_distributed:
+            ok_flag = torch.tensor([1 if lease_ok else 0], dtype=torch.int64, device=dev)
+            dist.broadcast(ok_flag, src=0)
+            lease_ok = bool(ok_flag.item() > 0)
+        if not lease_ok:
+            if ctx.rank == 0:
+                logger.warning(
+                    "Fencing gate aborted publish for %s: lease ownership lost (%s).",
+                    spec.run_id,
+                    active_lease.path if active_lease is not None else "unknown",
+                )
+            return {
+                "schema": S1_RECEIPT_SCHEMA,
+                "run_id": spec.run_id,
+                "status": "aborted_lost_lease",
+            }
+
         if ctx.rank != 0:
-            return {"status": "complete", "run_id": spec.run_id}
+            return {"schema": S1_RECEIPT_SCHEMA, "status": "complete", "run_id": spec.run_id}
 
         if spec.save_final_checkpoint:
             atomic_torch_save(
@@ -1272,8 +1296,28 @@ def execute_s2_panmodal_run(
                 )
                 last_ckpt_t = now_t
 
+        lease_ok = True
+        if ctx.rank == 0 and lease_manager is not None and active_lease is not None:
+            lease_ok = lease_manager.verify_ownership(active_lease)
+        if ctx.is_distributed:
+            ok_flag = torch.tensor([1 if lease_ok else 0], dtype=torch.int64, device=dev)
+            dist.broadcast(ok_flag, src=0)
+            lease_ok = bool(ok_flag.item() > 0)
+        if not lease_ok:
+            if ctx.rank == 0:
+                logger.warning(
+                    "Fencing gate aborted publish for %s: lease ownership lost (%s).",
+                    spec.run_id,
+                    active_lease.path if active_lease is not None else "unknown",
+                )
+            return {
+                "schema": S2_PANMODAL_RECEIPT_SCHEMA,
+                "run_id": spec.run_id,
+                "status": "aborted_lost_lease",
+            }
+
         if ctx.rank != 0:
-            return {"status": "complete", "run_id": spec.run_id}
+            return {"schema": S2_PANMODAL_RECEIPT_SCHEMA, "status": "complete", "run_id": spec.run_id}
 
         pb = model.parameter_breakdown()
         if spec.save_final_checkpoint:

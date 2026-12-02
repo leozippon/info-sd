@@ -778,6 +778,11 @@ def build_mini_synthetic_fixture(
 
     np.save(root / "train_sequences.npy", train_s)
     np.save(root / "train_family_id.npy", train_fid)
+    extra_mh_npz: dict[str, np.ndarray] = {}
+    if seq_len >= 32:
+        i0_c, i1_c, i2_c, i3_c = 2, min(seq_len - 3, 28), min(seq_len - 2, 54), seq_len - 1
+        extra_mh_npz["multihop_chords"] = np.array([[i0_c, i1_c, i2_c, i3_c]], dtype=np.int32)
+        extra_mh_npz["hop3_chord_unseen_family"] = uf_mh[:, i3_c : i3_c + 1, 2].astype(np.uint8)
     np.savez_compressed(
         root / "eval_bundle.npz",
         train_eval_sequences=train_s[: min(32, len(train_s))],
@@ -801,6 +806,7 @@ def build_mini_synthetic_fixture(
         ddg_unseen_wt_aa=ddg_unseen["wt_aa"],
         ddg_unseen_mut_aa=ddg_unseen["mut_aa"],
         ddg_unseen_values=ddg_unseen["ddg"],
+        **extra_mh_npz,
     )
     (root / "manifest.json").write_text(
         json.dumps(
@@ -1307,6 +1313,175 @@ def _erasure_summary(values: Sequence[float]) -> dict[str, float]:
     }
 
 
+def _unbiased_multihop_summary(
+    values: Sequence[float],
+    layer_names: Sequence[str],
+) -> dict[str, Any]:
+    vals = [float(v) for v in values]
+    emb_val = (
+        float(vals[layer_names.index("emb")])
+        if len(layer_names) == len(vals) and "emb" in layer_names
+        else float("nan")
+    )
+    finite = [(idx, v) for idx, v in enumerate(vals) if math.isfinite(v)]
+    if not finite:
+        return {
+            "by_layer": vals,
+            "emb": emb_val,
+            "peak": float("nan"),
+            "final": float("nan"),
+            "peak_layer": "",
+            "gain_over_emb": float("nan"),
+            "erasure_drop": float("nan"),
+        }
+    peak_idx, peak_val = max(finite, key=lambda item: item[1])
+    final_val = float(vals[-1]) if math.isfinite(float(vals[-1])) else finite[-1][1]
+    peak_layer = str(layer_names[peak_idx]) if 0 <= peak_idx < len(layer_names) else ""
+    gain_over_emb = (
+        float(peak_val - emb_val)
+        if (math.isfinite(peak_val) and math.isfinite(emb_val))
+        else float("nan")
+    )
+    return {
+        "by_layer": vals,
+        "emb": emb_val,
+        "peak": float(peak_val),
+        "final": float(final_val),
+        "peak_layer": peak_layer,
+        "gain_over_emb": gain_over_emb,
+        "erasure_drop": float(peak_val - final_val),
+    }
+
+
+def _fit_oof_residualized_binary_probe(
+    x: np.ndarray,
+    y_bin: np.ndarray,
+    category_ids: np.ndarray,
+    fold_ids: np.ndarray,
+    *,
+    n_folds: int,
+    device: torch.device | None = None,
+) -> float:
+    """Out-of-fold binary Ridge probe after projecting out single-site category means on train folds.
+
+    Guarantees zero single-site marginal leakage: at ``emb`` (where features depend purely on the
+    local input token), residualized features vanish identically on every fold so classification
+    scores are strictly zero and out-of-fold accuracy equals the ~0.50 balanced label prior
+    without leave-one-out majority-vote anti-correlation.
+    """
+    n_samples, feat_dim = int(x.shape[0]), int(x.shape[1])
+    if n_samples < 4 or feat_dim < 1:
+        return float("nan")
+
+    y_bool = np.asarray(y_bin, dtype=np.int64) > 0
+    y_pm = np.where(y_bool, 1.0, -1.0).astype(np.float64)
+    cats = np.asarray(category_ids, dtype=np.int64)
+    n_cats = int(cats.max()) + 1 if cats.size > 0 else 1
+    scores = np.zeros(n_samples, dtype=np.float64)
+
+    for f_out in range(n_folds):
+        val_m = fold_ids == f_out
+        if not bool(np.any(val_m)):
+            continue
+        tr_m = ~val_m
+        if not bool(np.any(tr_m)):
+            tr_m = val_m
+
+        cat_tr = cats[tr_m]
+        x_tr_raw = x[tr_m].astype(np.float64, copy=False)
+        counts = np.bincount(cat_tr, minlength=n_cats)
+        cat_sums = np.zeros((n_cats, feat_dim), dtype=np.float64)
+        np.add.at(cat_sums, cat_tr, x_tr_raw)
+        seen_cat = counts > 0
+        cat_means = np.zeros((n_cats, feat_dim), dtype=np.float64)
+        cat_means[seen_cat] = cat_sums[seen_cat] / counts[seen_cat, None]
+
+        x_tr_res = x_tr_raw - cat_means[cat_tr]
+        if float(np.max(np.abs(x_tr_res))) <= 1.0e-7:
+            scores[val_m] = 0.0
+            continue
+
+        cat_val = cats[val_m]
+        x_val_raw = x[val_m].astype(np.float64, copy=False)
+        x_val_res = np.where(seen_cat[cat_val, None], x_val_raw - cat_means[cat_val], 0.0)
+
+        f_tr = fold_ids[tr_m]
+        inner_folds = [
+            FoldSufficientStats.from_array_fast(
+                x_tr_res[f_tr == f_in].astype(np.float32, copy=False),
+                y_pm[tr_m][f_tr == f_in],
+                device=device,
+            )
+            for f_in in range(n_folds)
+            if f_in != f_out and int(np.sum(f_tr == f_in)) > 0
+        ]
+        if not inner_folds:
+            inner_folds = [
+                FoldSufficientStats.from_array_fast(
+                    x_tr_res.astype(np.float32, copy=False),
+                    y_pm[tr_m],
+                    device=device,
+                )
+            ]
+        fit = fit_ridge_from_stats_cv(inner_folds, lambdas=DEFAULT_RIDGE_LAMBDAS, device=device)
+        scores[val_m] = x_val_res @ fit["weights"]
+
+    return float(np.mean((scores >= 0.0) == y_bool))
+
+
+@torch.no_grad()
+def _extract_masked_chord_endpoint_taps(
+    model: torch.nn.Module,
+    sub_seqs: np.ndarray,
+    endpoint_positions: np.ndarray,
+    *,
+    objective: str,
+    batch_size: int = 64,
+    precision: str = "bf16",
+) -> list[np.ndarray]:
+    """Extract per-tap `(N_seq, N_chords, d_model)` hidden states with `endpoint_positions` masked."""
+    arch_model = _unwrap_arch_model(model)
+    mask_id = (
+        MASK_TOKEN_ID
+        if arch_model.input_vocab_size > MASK_TOKEN_ID
+        else FIXED_SPECIAL_TOKEN_ID
+    )
+    masked = np.array(sub_seqs, dtype=np.int64, copy=True)
+    masked[:, endpoint_positions] = int(mask_id)
+
+    was_training = model.training
+    model.eval()
+    device = next(arch_model.parameters()).device
+    autocast_ctx = _autocast_ctx(device, precision)
+    n_seq, seq_len = int(masked.shape[0]), int(masked.shape[1])
+    ep_idx = np.asarray(endpoint_positions, dtype=np.int64)
+    out_per_tap: list[np.ndarray] = []
+
+    try:
+        for start in range(0, n_seq, max(1, int(batch_size))):
+            end = min(n_seq, start + max(1, int(batch_size)))
+            inp_t = torch.from_numpy(masked[start:end]).to(device=device, dtype=torch.long)
+            valid_t = torch.ones((end - start, seq_len), device=device, dtype=torch.bool)
+            with autocast_ctx:
+                _, taps = arch_model.forward_with_layer_taps(
+                    inp_t, valid_t, right_padded=True, record_taps=True
+                )
+            if not out_per_tap:
+                d_dim = int(taps[0][1].shape[-1])
+                out_per_tap = [
+                    np.empty((n_seq, ep_idx.size, d_dim), dtype=np.float32)
+                    for _ in range(len(taps))
+                ]
+            for tap_i, (_, t_tensor) in enumerate(taps):
+                out_per_tap[tap_i][start:end] = (
+                    t_tensor[:, ep_idx, :].detach().float().cpu().numpy()
+                )
+    finally:
+        if was_training:
+            model.train()
+    return out_per_tap
+
+
 @torch.no_grad()
 def evaluate_synthetic_layerwise_probes(
     model: torch.nn.Module,
@@ -1358,6 +1533,61 @@ def evaluate_synthetic_layerwise_probes(
         "layer_names": layer_names,
     }
 
+    suite_bundle_raw = getattr(pool_slice.eval_suite, "bundle", None)
+    chords_raw = _pick_first_key(bundle, ("multihop_chords",))
+    if chords_raw is None and isinstance(suite_bundle_raw, Mapping):
+        chords_raw = _pick_first_key(suite_bundle_raw, ("multihop_chords",))
+    if chords_raw is None and seq_len >= 32 and _pick_first_key(bundle, ("multihop_targets",)) is not None:
+        chords_raw = np.array(
+            [[2, min(seq_len - 3, 28), min(seq_len - 2, 54), seq_len - 1]],
+            dtype=np.int32,
+        )
+
+    chords_valid_np: np.ndarray | None = None
+    if chords_raw is not None and n_taps > 0:
+        cand_ch = np.asarray(chords_raw, dtype=np.int64)
+        if (
+            cand_ch.ndim == 2
+            and cand_ch.shape[1] >= 4
+            and int(cand_ch.min()) >= 0
+            and int(cand_ch.max()) < seq_len
+            and int(cand_ch[:, 1:].min()) >= 1
+        ):
+            chords_valid_np = cand_ch
+
+    stacked_4d = (
+        np.stack(
+            [np.stack([hidden_by_seq[i][tap] for i in range(n_uf)], axis=0) for tap in range(n_taps)],
+            axis=0,
+        )
+        if n_taps > 0
+        else None
+    )  # (n_layers, N_eval, L, d_model)
+
+    masked_hop_states_3: list[np.ndarray] | None = None
+    if chords_valid_np is not None and stacked_4d is not None:
+        if canon_obj == "ar":
+            # Causal AR: read pos_k - 1 (predicting s_{pos_k} strictly before observing s_{pos_k})
+            masked_hop_states_3 = [
+                stacked_4d[:, :, chords_valid_np[:, hk + 1] - 1, :] for hk in (0, 1, 2)
+            ]
+        elif isinstance(arch_model, ArchitectureTransformer):
+            # Bidirectional MLM/MDM: mask target pos_k = chords[:, hk + 1] -> [MASK] and read hl[:, pos_k, :]
+            masked_hop_states_3 = [
+                np.stack(
+                    _extract_masked_chord_endpoint_taps(
+                        model,
+                        sub_seqs,
+                        chords_valid_np[:, hk + 1],
+                        objective=canon_obj,
+                        batch_size=batch_size,
+                        precision=precision,
+                    ),
+                    axis=0,
+                )
+                for hk in (0, 1, 2)
+            ]
+
     # Resolve the suite's keyword contract before calling it; never retry a runtime error.
     run_suite = getattr(pool_slice.eval_suite, "run_layerwise_probes", None)
     suite_kwargs: dict[str, Any] = {"split": "unseen_family"}
@@ -1379,13 +1609,10 @@ def evaluate_synthetic_layerwise_probes(
                 stacklevel=2,
             )
             run_suite = None
+        if masked_hop_states_3 is not None and "masked_hop_hidden_states" in params:
+            suite_kwargs["masked_hop_hidden_states"] = masked_hop_states_3
 
-    stacked_4d = None
-    if run_suite is not None:
-        stacked_4d = np.stack(
-            [np.stack([hidden_by_seq[i][tap] for i in range(n_uf)], axis=0) for tap in range(n_taps)],
-            axis=0,
-        )  # (n_layers, N_eval, L, d_model)
+    if run_suite is not None and stacked_4d is not None:
         suite_metrics = run_suite(stacked_4d, **suite_kwargs)
         results["official_suite_probes"] = suite_metrics
         if isinstance(suite_metrics, Mapping):
@@ -1396,6 +1623,22 @@ def evaluate_synthetic_layerwise_probes(
                     mh_suite[h_key] = {"accuracy_by_layer": vals, **_erasure_summary(vals)}
             if mh_suite:
                 results["multihop"] = mh_suite
+            mmh_suite: dict[str, Any] = {}
+            for h_key, s_key in (
+                ("1_hop", "masked_hop1_acc"),
+                ("2_hop", "masked_hop2_acc"),
+                ("3_hop", "masked_hop3_acc"),
+            ):
+                if s_key in suite_metrics and isinstance(suite_metrics[s_key], Sequence):
+                    vals = [float(v) for v in suite_metrics[s_key]]
+                    mmh_suite[h_key] = {
+                        "accuracy_by_layer": vals,
+                        "emb": float(vals[0]) if vals else float("nan"),
+                        "random_baseline": 0.25,
+                        **_erasure_summary(vals),
+                    }
+            if mmh_suite:
+                results["masked_multihop"] = mmh_suite
             if "burial_r2" in suite_metrics and isinstance(suite_metrics["burial_r2"], Sequence):
                 b_vals = [float(v) for v in suite_metrics["burial_r2"]]
                 results["burial"] = {"r2_by_layer": b_vals, **_erasure_summary(b_vals)}
@@ -1415,6 +1658,22 @@ def evaluate_synthetic_layerwise_probes(
                     mh_list[h_key] = {"accuracy_by_layer": vals, **_erasure_summary(vals)}
             if mh_list:
                 results["multihop"] = mh_list
+            mmh_list: dict[str, Any] = {}
+            for h_key, s_key in (
+                ("1_hop", "masked_hop1_acc"),
+                ("2_hop", "masked_hop2_acc"),
+                ("3_hop", "masked_hop3_acc"),
+            ):
+                if s_key in suite_metrics[0]:
+                    vals = [float(row[s_key]) for row in suite_metrics]
+                    mmh_list[h_key] = {
+                        "accuracy_by_layer": vals,
+                        "emb": float(vals[0]) if vals else float("nan"),
+                        "random_baseline": 0.25,
+                        **_erasure_summary(vals),
+                    }
+            if mmh_list:
+                results["masked_multihop"] = mmh_list
             if "burial_r2" in suite_metrics[0]:
                 b_vals = [float(row["burial_r2"]) for row in suite_metrics]
                 results["burial"] = {"r2_by_layer": b_vals, **_erasure_summary(b_vals)}
@@ -1481,6 +1740,177 @@ def evaluate_synthetic_layerwise_probes(
                     **_erasure_summary(accs),
                 }
             results["multihop"] = mh_res
+
+    # 1b) Fallback `masked_multihop` (4-class, 25% baseline) + companion `3_hop_unbiased` parity probes
+    if chords_raw is not None and n_taps > 0:
+        chords_np = np.asarray(chords_raw, dtype=np.int64)
+        if (
+            chords_np.ndim == 2
+            and chords_np.shape[1] >= 4
+            and int(chords_np.min()) >= 0
+            and int(chords_np.max()) < seq_len
+            and int(chords_np[:, 3].min()) >= 1
+        ):
+            n_chords = int(chords_np.shape[0])
+            chord_folds = np.repeat(seq_folds, n_chords)
+            chord_ids_flat = np.tile(np.arange(n_chords, dtype=np.int64), n_uf)
+            d_tap = int(hidden_by_seq[0][0].shape[-1])
+
+            if "masked_multihop" not in results and masked_hop_states_3 is not None:
+                mmh_fb: dict[str, Any] = {}
+                mh_fb_arr = _pick_first_key(bundle, ("multihop_targets",))
+                for hk_i, hk_name in ((0, "1_hop"), (1, "2_hop"), (2, "3_hop")):
+                    y_hk_4: np.ndarray | None = None
+                    c_raw_hk = _pick_first_key(
+                        bundle,
+                        (f"hop{hk_i + 1}_chord_unseen_family", f"unseen_family_hop{hk_i + 1}_chord"),
+                    )
+                    if c_raw_hk is None and isinstance(suite_bundle_raw, Mapping):
+                        c_raw_hk = _pick_first_key(
+                            suite_bundle_raw,
+                            (f"hop{hk_i + 1}_chord_unseen_family", f"unseen_family_hop{hk_i + 1}_chord"),
+                        )
+                    if c_raw_hk is not None and np.asarray(c_raw_hk).shape[0] == len(uf_seqs):
+                        y_hk_4 = np.asarray(c_raw_hk)[idx_uf, :n_chords].astype(np.int64).reshape(-1)
+                    elif mh_fb_arr is not None and np.asarray(mh_fb_arr).ndim == 3:
+                        y_hk_4 = (
+                            np.asarray(mh_fb_arr)[idx_uf][:, chords_np[:, hk_i + 1], hk_i]
+                            .astype(np.int64)
+                            .reshape(-1)
+                        )
+                    if y_hk_4 is not None and int(np.unique(y_hk_4).size) >= 2:
+                        accs_4 = [
+                            _fit_oof_multiclass_or_binary_ridge(
+                                masked_hop_states_3[hk_i][t_i].reshape(n_uf * n_chords, d_tap),
+                                y_hk_4,
+                                chord_folds,
+                                n_folds=eff_folds,
+                                device=device,
+                            )["accuracy"]
+                            for t_i in range(n_taps)
+                        ]
+                        mmh_fb[hk_name] = {
+                            "accuracy_by_layer": accs_4,
+                            "emb": float(accs_4[0]) if accs_4 else float("nan"),
+                            "random_baseline": 0.25,
+                            **_erasure_summary(accs_4),
+                        }
+                if mmh_fb:
+                    results["masked_multihop"] = mmh_fb
+
+            # Ground-truth 3-hop circuit parity label u_3 % 2 (with upstream AA parity fallback)
+            hop3_chord_raw = _pick_first_key(
+                bundle,
+                ("hop3_chord_unseen_family", "unseen_family_hop3_chord"),
+            )
+            if hop3_chord_raw is None and isinstance(suite_bundle_raw, Mapping):
+                hop3_chord_raw = _pick_first_key(
+                    suite_bundle_raw,
+                    ("hop3_chord_unseen_family", "unseen_family_hop3_chord"),
+                )
+            if hop3_chord_raw is not None and np.asarray(hop3_chord_raw).shape[0] == len(uf_seqs):
+                y_hop3_unbiased = (np.asarray(hop3_chord_raw)[idx_uf, :n_chords].astype(np.int64) % 2).reshape(-1)
+            else:
+                mh_fallback = _pick_first_key(bundle, ("multihop_targets",))
+                if mh_fallback is not None and np.asarray(mh_fallback).ndim == 3:
+                    y_hop3_unbiased = (
+                        np.asarray(mh_fallback)[idx_uf][:, chords_np[:, 3], 2].astype(np.int64) % 2
+                    ).reshape(-1)
+                else:
+                    y_hop3_unbiased = (
+                        (sub_seqs[:, chords_np[:, 0]].astype(np.int64) % 2)
+                        ^ (sub_seqs[:, chords_np[:, 1]].astype(np.int64) % 2)
+                        ^ (sub_seqs[:, chords_np[:, 2]].astype(np.int64) % 2)
+                    ).reshape(-1)
+
+            def _gather_chord_positions(pos_1d: np.ndarray) -> list[np.ndarray]:
+                out_taps = [np.empty((n_uf * n_chords, d_tap), dtype=np.float32) for _ in range(n_taps)]
+                for s_i in range(n_uf):
+                    lo = s_i * n_chords
+                    hi = lo + n_chords
+                    for tap_i in range(n_taps):
+                        out_taps[tap_i][lo:hi] = hidden_by_seq[s_i][tap_i][pos_1d]
+                return out_taps
+
+            # Masked / causal-predictive endpoint features (zero endpoint s_{i_3} exposure!)
+            ep_feats_by_tap: list[np.ndarray] | None = None
+            ep_cat_ids: np.ndarray | None = None
+            if canon_obj == "ar":
+                pred_pos = chords_np[:, 3] - 1
+                ep_feats_by_tap = _gather_chord_positions(pred_pos)
+                local_tok_ar = sub_seqs[:, pred_pos].astype(np.int64).reshape(-1)
+                ep_cat_ids = chord_ids_flat * 32 + local_tok_ar
+            elif isinstance(arch_model, ArchitectureTransformer):
+                if masked_hop_states_3 is not None:
+                    ep_feats_by_tap = [
+                        masked_hop_states_3[2][t_i].reshape(n_uf * n_chords, d_tap)
+                        for t_i in range(n_taps)
+                    ]
+                else:
+                    masked_taps = _extract_masked_chord_endpoint_taps(
+                        model,
+                        sub_seqs,
+                        chords_np[:, 3],
+                        objective=canon_obj,
+                        batch_size=batch_size,
+                        precision=precision,
+                    )
+                    ep_feats_by_tap = [arr.reshape(n_uf * n_chords, d_tap) for arr in masked_taps]
+                ep_cat_ids = chord_ids_flat
+            else:
+                # Fallback when `model` is a lightweight test stub without `ArchitectureTransformer`:
+                # probe remote parity from origin i_0 with one-hot (chord, s_{i_0}) projected out.
+                orig_pos = chords_np[:, 0]
+                ep_feats_by_tap = _gather_chord_positions(orig_pos)
+                local_tok_orig = sub_seqs[:, orig_pos].astype(np.int64).reshape(-1)
+                ep_cat_ids = chord_ids_flat * 32 + local_tok_orig
+
+            accs_unbiased = [
+                _fit_oof_residualized_binary_probe(
+                    ep_feats_by_tap[tap_i],
+                    y_hop3_unbiased,
+                    ep_cat_ids,
+                    chord_folds,
+                    n_folds=eff_folds,
+                    device=device,
+                )
+                for tap_i in range(n_taps)
+            ]
+            mh_block = results.setdefault("multihop", {})
+            mh_block["3_hop_unbiased"] = _unbiased_multihop_summary(accs_unbiased, layer_names)
+
+            # Companion 3-way token parity XOR probe (`b(s_1) ^ b(s_2) ^ b(s_3)` at i_0 for bidirectional,
+            # `b(s_0) ^ b(s_1) ^ b(s_2)` at causal predictive i_3 - 1 for AR)
+            if canon_obj == "ar":
+                xor_pos = chords_np[:, 3] - 1
+                xor_feats = ep_feats_by_tap
+                xor_cats = ep_cat_ids
+                y_xor_chain = (
+                    (sub_seqs[:, chords_np[:, 0]].astype(np.int64) % 2)
+                    ^ (sub_seqs[:, chords_np[:, 1]].astype(np.int64) % 2)
+                    ^ (sub_seqs[:, chords_np[:, 2]].astype(np.int64) % 2)
+                ).reshape(-1)
+            else:
+                xor_pos = chords_np[:, 0]
+                xor_feats = _gather_chord_positions(xor_pos)
+                xor_cats = chord_ids_flat * 32 + sub_seqs[:, xor_pos].astype(np.int64).reshape(-1)
+                y_xor_chain = (
+                    (sub_seqs[:, chords_np[:, 1]].astype(np.int64) % 2)
+                    ^ (sub_seqs[:, chords_np[:, 2]].astype(np.int64) % 2)
+                    ^ (sub_seqs[:, chords_np[:, 3]].astype(np.int64) % 2)
+                ).reshape(-1)
+            accs_xor = [
+                _fit_oof_residualized_binary_probe(
+                    xor_feats[tap_i],
+                    y_xor_chain,
+                    xor_cats,
+                    chord_folds,
+                    n_folds=eff_folds,
+                    device=device,
+                )
+                for tap_i in range(n_taps)
+            ]
+            mh_block["3_hop_unbiased_xor"] = _unbiased_multihop_summary(accs_xor, layer_names)
 
     # 2) Residue burial R^2 probe
     burial_raw = _pick_first_key(

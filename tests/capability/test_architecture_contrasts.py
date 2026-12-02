@@ -160,6 +160,53 @@ def test_peak_is_reported_alongside_named_embedding_control(specs: SpecPair, tap
     assert row["hop3_peak_acc"] == 0.95 and row["hop3_final_acc"] == 0.4
 
 
+def test_unbiased_three_hop_columns_and_dense_contrasts(specs: SpecPair) -> None:
+    dense, target = specs
+    rec_dense = _receipt(dense, 1.0)
+    rec_target = _receipt(target, 1.2)
+    rec_dense["final_eval"]["layerwise_probes"] = {
+        "layer_names": ["emb", "block_1", "norm_f"],
+        "multihop": {
+            "3_hop": {"accuracy_by_layer": [0.95, 0.90, 0.40], "peak": 0.95, "final": 0.40},
+            "3_hop_unbiased": {
+                "by_layer": [0.50, 0.62, 0.56],
+                "emb": 0.50,
+                "peak": 0.62,
+                "final": 0.56,
+                "peak_layer": "block_1",
+                "gain_over_emb": 0.12,
+                "erasure_drop": 0.06,
+            },
+        },
+    }
+    rec_target["final_eval"]["layerwise_probes"] = {
+        "layer_names": ["emb", "block_1", "norm_f"],
+        "multihop": {
+            "3_hop": {"accuracy_by_layer": [0.95, 0.92, 0.55], "peak": 0.95, "final": 0.55},
+            "3_hop_unbiased": {
+                "by_layer": [0.50, 0.74, 0.70],
+                "emb": 0.50,
+                "peak": 0.74,
+                "final": 0.70,
+                "peak_layer": "block_1",
+                "gain_over_emb": 0.24,
+                "erasure_drop": 0.04,
+            },
+        },
+    }
+    summary = summarize_architecture_receipts([rec_dense, rec_target])
+    row = _row_for(summary, target.run_id)
+    assert row["hop3_embedding_acc"] == pytest.approx(0.95)
+    assert row["hop3_peak_acc"] == pytest.approx(0.95)
+    assert row["hop3_final_acc"] == pytest.approx(0.55)
+    assert row["hop3_unbiased_emb_acc"] == pytest.approx(0.50)
+    assert row["hop3_unbiased_peak_acc"] == pytest.approx(0.74)
+    assert row["hop3_unbiased_final_acc"] == pytest.approx(0.70)
+    assert row["hop3_unbiased_gain_over_emb"] == pytest.approx(0.24)
+    assert row["vs_dense_hop3_unbiased_peak_acc"] == pytest.approx(0.12)
+    assert row["vs_dense_hop3_unbiased_final_acc"] == pytest.approx(0.14)
+
+
 def test_ambiguous_dense_controls_do_not_match(specs: SpecPair) -> None:
     dense, target = specs
     duplicate = replace(dense, run_id="another_dense_control")
