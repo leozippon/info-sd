@@ -3,6 +3,7 @@
 # `git clean -fdX` in a working tree that holds them, and remove only paths
 # identified as disposable.
 /data/
+/output/
 results/
 /archive/
 logs/

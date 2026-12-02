@@ -12,6 +12,12 @@ The results are organised by question, not into a single capability ranking. [`e
 
 These are checkpoint- and protocol-specific findings, not causal effects of protein exposure or model size. An unresolved interval does not establish equivalence or absent information; a failed endpoint qualification is not a model failure. Sequence recognition and predicted fold confidence do not establish measured folding or function. Small conditional increments and their upper bounds, rather than non-significance alone, support the statistical-overlap interpretation.
 
+## Information supply and demand
+
+A separate programme tests whether the information a model can read out predicts *when* it will begin to overfit. Section 6.1 calibrates training objectives and architectures on random and synthetic data; §6.2 compares those forecasts with held-out measurements on natural data; §6.3 compares released checkpoints and evaluators. These sections do not renumber R1–R6. The implementation is in `src/capability/{memory_capacity,architectures,supply_demand,probing,open_model_audit}/`. The specification and experiment registry under `docs/` are maintained on the research host, not distributed with the code.
+
+On the 240M-token validation corpus, the autoregressive models showed the predicted direction of late miscalibration, but the registered equation did not accurately predict the threshold-crossing epoch. The nine completed core runs are not all twelve forecast conditions. A linear probe measures what its readout can recover, not everything in the weights; a predicted structure is not a measurement of folding or function.
+
 ## Legacy storage lanes
 
 Historical storage `results/R1/`–`results/R6/` and historical measurement or campaign labels retain their original identifiers for provenance and operational references. They are separate namespaces from the current scientific modules R1–R6 in [`experiments/`](experiments/README.md), not a numbering of the paper's Results sections. In the historical storage namespace, frozen readouts (`R2`) support current R1, abundance (`R1`) and stability (`R4`) support current R2, and contact qualification (`R3`) is auxiliary to current R3. The table below describes historical storage only; the crosswalk in [`experiments/README.md`](experiments/README.md) changes no code package, path or retained identifier.
@@ -98,6 +104,8 @@ python -m pytest -q
 ## Data, results and models
 
 Datasets, checkpoint weights, run outputs, per-cell receipts and runtime logs are not distributed, and the manuscript evidence derived from them is distributed only as the figure source tables described above. Datasets are staged locally from their upstream releases, and their size and licences do not permit redistribution from this repository. Input declarations and retained outputs identify the support used by each measurement, so a run can be checked against those declarations rather than against a number restated in prose.
+
+On the research host, `output/` contains both live receipts and an index that links to retained results. It is excluded from Git, not disposable. The private `h200/` tree contains the launcher overlay and the historical recipe archive used by `campaigns.py`; it is not a second copy of the scientific package. Moving it requires migrating those consumers and preserving the bytes used by existing snapshots. A clean checkout contains neither tree.
 
 A few retained records and digest-bound historical producers name absolute paths on the authoring host. The oracle inputs in `configs/generation_replication_manifest.json` are one example: those keys are the identity the completed replication was digested against, so they are kept as written and are not expected to resolve on another machine. These historical paths are provenance constraints, not portable defaults; do not silently redirect them to a different input or checkout.
 
