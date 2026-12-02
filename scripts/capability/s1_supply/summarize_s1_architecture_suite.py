@@ -16,6 +16,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.capability.architectures import (
     ARCH_RUN_RECEIPT_SCHEMA,
+    OPTIMIZERS,
     assert_no_forbidden_infra_strings,
 )
 from src.capability.supply_demand.corpus import atomic_write_json_with_sha256
@@ -64,10 +65,60 @@ def _estimate_onset_epochs(milestones: list[dict[str, Any]], pool_type: str) -> 
     return {"E_gen": e_gen, "E_mem": e_mem_s, "generalization_window_W": w_ratio}
 
 
+def _dense_match_key(rec: dict[str, Any]) -> tuple[Any, ...] | None:
+    spec = rec.get("run_spec") or {}
+    geometry = rec.get("training_geometry") or {}
+    pool_type = rec.get("pool_type")
+    optimizer = spec.get("optimizer")
+    if optimizer not in OPTIMIZERS:
+        return None
+
+    if pool_type == "pure_random":
+        # An explicit sequence count overrides the capacity-based selection.
+        selector = (
+            "n_sequences_override" if spec.get("n_sequences_override") is not None else "capacity_ratio"
+        )
+        support = (spec.get("data_seed"), selector, spec.get(selector))
+    elif pool_type == "synthetic_gt":
+        support = (spec.get("d_tokens"), spec.get("m_families"))
+    elif pool_type == "natural":
+        support = (spec.get("arm_id"),)  # Data arm, not an architecture design identifier.
+    else:
+        return None
+
+    # Dense controls can be shared across architecture campaigns. Match the realized budget,
+    # not the microbatch/accumulation/world-size split used to reach it.
+    required = (
+        pool_type,
+        (rec.get("architecture") or {}).get("scale_id"),
+        rec.get("objective"),
+        optimizer,
+        *support,
+        *(spec.get(k) for k in (
+            "max_seq_len", "seed", "max_epochs", "precision", "lr_schedule", "weight_decay",
+            "cooldown_fraction", "min_lr_ratio", "eval_temperature_calibration",
+        )),
+        *(geometry.get(k) for k in (
+            "n_train_sequences", "total_train_residues", "effective_batch_size", "steps_per_epoch",
+            "total_steps", "peak_lr", "warmup_steps",
+        )),
+        rec.get("epochs_completed"),
+        rec.get("global_step"),
+        rec.get("tokens_seen"),
+    )
+    muon_lr_scale = spec.get("muon_lr_scale") if optimizer == "muon" else None
+    if optimizer == "muon" and muon_lr_scale is None:
+        required += (spec.get("muon_lr"),)
+    if any(v is None or v == "" for v in required):
+        return None
+    return (*required, muon_lr_scale, spec.get("mask_rate"))
+
+
 def summarize_architecture_receipts(receipts: list[dict[str, Any]]) -> dict[str, Any]:
-    """Summarize completed architecture receipts and compute matched deltas vs dense baselines."""
+    """Summarize completed architecture receipts and compute deltas vs unique matched dense baselines."""
     rows: list[dict[str, Any]] = []
-    dense_lookup: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    keyed_rows: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    dense_lookup: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
 
     for rec in sorted(receipts, key=lambda r: str(r.get("run_id", ""))):
         if rec.get("schema") != ARCH_RUN_RECEIPT_SCHEMA or rec.get("status") != "complete":
@@ -79,7 +130,7 @@ def summarize_architecture_receipts(receipts: list[dict[str, Any]]) -> dict[str,
         scale_id = str(arch.get("scale_id", "unknown"))
         pool_type = str(rec.get("pool_type", "unknown"))
         obj = str(rec.get("objective", "unknown"))
-        optimizer = str(run_spec.get("optimizer", "muon"))
+        optimizer = run_spec.get("optimizer")
         p_counts = rec.get("parameter_counts") or {}
         fe = rec.get("final_eval") or {}
         ms = list(rec.get("milestones") or [])
@@ -143,20 +194,18 @@ def summarize_architecture_receipts(receipts: list[dict[str, Any]]) -> dict[str,
             row["attnres_readout_entropy_bits"] = float(ent_list[-1]) if ent_list else None
 
         rows.append(row)
-        if arch_id == "dense":
-            dense_lookup[(pool_type, scale_id, obj, optimizer)] = row
+        key = _dense_match_key(rec)
+        if key is not None:
+            keyed_rows.append((key, row))
+            if arch_id == "dense":
+                dense_lookup[key].append(row)
 
-    # Attach matched dense deltas
-    for row in rows:
-        ref = dense_lookup.get(
-            (row["pool_type"], row["scale_id"], row["objective"], row["optimizer"])
-        )
-        if ref is None:
-            ref = dense_lookup.get(
-                (row["pool_type"], row["scale_id"], row["objective"], "muon")
-            )
-        if ref is None:
+    for key, row in keyed_rows:
+        candidates = dense_lookup.get(key, [])
+        if len(candidates) != 1:
             continue
+        ref = candidates[0]
+        row["dense_baseline_run_id"] = ref["run_id"]
         for metric in (
             "c_eff_core",
             "c_eff_total",
