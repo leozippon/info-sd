@@ -160,16 +160,22 @@ def _load_existing_scores(jsonl_path: Path) -> dict[str, dict[str, Any]]:
     cache: dict[str, dict[str, Any]] = {}
     if not jsonl_path.is_file():
         return cache
-    for line in jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line_number, line in enumerate(jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
         if not line.strip():
             continue
         try:
             doc = json.loads(line)
         except json.JSONDecodeError:
-            continue
-        sha = str(doc.get("sequence_sha256") or "").strip().lower()
-        if len(sha) == 64:
-            cache[sha] = doc
+            continue  # An interrupted append can leave an incomplete final line.
+        raw_sha = doc.get("sequence_sha256") if isinstance(doc, dict) else None
+        sha = raw_sha.strip().lower() if isinstance(raw_sha, str) else ""
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            raise ValueError(f"Invalid receipt SHA in {jsonl_path}:{line_number}")
+        for key, upper in (("ptm", 1.0), ("plddt", 100.0)):
+            value = doc.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= upper or not math.isfinite(value):
+                raise ValueError(f"Invalid receipt {key} in {jsonl_path}:{line_number}")
+        cache[sha] = doc
     return cache
 
 
@@ -219,17 +225,49 @@ def run_shard_af3(
     harvested_init: list[dict[str, Any]] = []
     pending: list[tuple[int, int, str, str, str, str]] = []
 
+    # A reused shard directory can contain receipts and raw output from a different
+    # input. Never associate a job name with a different sequence by accident.
+    job_shas: dict[str, set[str]] = {}
+    for sha, rec in existing.items():
+        if rec.get("af3_job_name"):
+            name = sanitize_af3_job_name(str(rec["af3_job_name"]))
+            job_shas.setdefault(name, set()).add(sha)
+
     seen_sha: set[str] = set()
+    shard_items: list[tuple[str, str, str, str]] = []
     for row in items:
         seq = str(row["sequence"]).strip().upper()
-        sha = str(row.get("sequence_sha256") or seq_sha256(seq)).strip().lower()
+        sha = seq_sha256(seq)
+        if "sequence_sha256" in row:
+            supplied_sha = row["sequence_sha256"]
+            if not isinstance(supplied_sha, str) or supplied_sha.strip().lower() != sha:
+                raise ValueError(f"Sequence SHA mismatch in {shard_path} for {row.get('seq_id')!r}")
         if sha in seen_sha:
             continue
         seen_sha.add(sha)
-        if sha in existing:
-            continue
         seq_id = str(row.get("seq_id") or f"s32_{sha[:20]}")
         job_name = sanitize_af3_job_name(str(row.get("af3_job_name") or seq_id))
+        if job_shas.get(job_name, set()) - {sha}:
+            raise ValueError(f"AF3 job name {job_name!r} maps to different sequences in {af3_shard_dir}; use a separate out-dir")
+        job_shas.setdefault(job_name, set()).add(sha)
+        shard_items.append((seq, sha, seq_id, job_name))
+
+    for seq, sha, seq_id, job_name in shard_items:
+        if sha in existing:
+            continue
+        job_dir = raw_out_dir / job_name
+        if job_dir.exists():
+            # AF3 writes its input as <name>_data.json. Without this evidence,
+            # even a seemingly complete raw output cannot safely be attributed.
+            data_path = job_dir / f"{job_name}_data.json"
+            try:
+                data = json.loads(data_path.read_text(encoding="utf-8"))
+                proteins = data["sequences"]
+                raw_seq = proteins[0]["protein"]["sequence"] if len(proteins) == 1 else None
+            except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+                raise ValueError(f"Cannot verify existing AF3 output {job_dir}; use a separate out-dir") from exc
+            if not isinstance(raw_seq, str) or raw_seq.strip().upper() != seq:
+                raise ValueError(f"Existing AF3 output {job_dir} has a different sequence; use a separate out-dir")
         parsed_disk = parse_af3_prediction_dir(raw_out_dir, job_name)
         if parsed_disk is not None:
             rec = {**parsed_disk, "seq_id": seq_id, "sequence_sha256": sha, "length": len(seq)}
@@ -244,13 +282,14 @@ def run_shard_af3(
 
     pending.sort(key=lambda t: (t[0], t[1], t[4]))
     n_total = len(seen_sha)
+    n_scored = len(seen_sha & existing.keys())
     if dry_run or not pending:
         print(
             f"[run_af3_batch] {shard_tag} (gpu={gpu_device}): "
-            f"total={n_total}, cached={len(existing)}, pending={len(pending)} (dry_run={dry_run})",
+            f"total={n_total}, cached={n_scored}, pending={n_total - n_scored} (dry_run={dry_run})",
             flush=True,
         )
-        return {"n_total": n_total, "n_scored": len(existing), "n_pending": len(pending)}
+        return {"n_total": n_total, "n_scored": n_scored, "n_pending": n_total - n_scored}
 
     env = os.environ.copy()
     if gpu_device is not None:
@@ -298,11 +337,15 @@ def run_shard_af3(
         _append_scores_atomic(scores_jsonl, newly_parsed)
         print(
             f"[run_af3_batch] {shard_tag} (gpu={gpu_device}): "
-            f"scored={len(existing)}/{n_total} (+{len(newly_parsed)} in chunk)",
+            f"scored={len(seen_sha & existing.keys())}/{n_total} (+{len(newly_parsed)} in chunk)",
             flush=True,
         )
 
-    return {"n_total": n_total, "n_scored": len(existing), "n_pending": n_total - len(existing)}
+    n_scored = len(seen_sha & existing.keys())
+    n_pending = n_total - n_scored
+    if n_pending:
+        raise RuntimeError(f"AF3 incomplete on {shard_tag}: {n_pending} of {n_total} sequences have no receipt")
+    return {"n_total": n_total, "n_scored": n_scored, "n_pending": n_pending}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
