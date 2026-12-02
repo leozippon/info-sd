@@ -148,6 +148,18 @@ def test_missing_optimizer_or_same_optimizer_baseline_does_not_match(specs: Spec
     _assert_no_contrast(row)
 
 
+@pytest.mark.parametrize("taps,expected", [(["emb", "norm_f"], 0.95), (["block_1", "norm_f"], None)])
+def test_peak_is_reported_alongside_named_embedding_control(specs: SpecPair, taps, expected) -> None:
+    rec = _receipt(specs[0], 1.0)
+    rec["final_eval"]["layerwise_probes"] = {
+        "layer_names": taps,
+        "multihop": {"3_hop": {"accuracy_by_layer": [0.95, 0.4], "peak": 0.95, "final": 0.4}},
+    }
+    row, = summarize_architecture_receipts([rec])["runs"]
+    assert row["hop3_embedding_acc"] == expected
+    assert row["hop3_peak_acc"] == 0.95 and row["hop3_final_acc"] == 0.4
+
+
 def test_ambiguous_dense_controls_do_not_match(specs: SpecPair) -> None:
     dense, target = specs
     duplicate = replace(dense, run_id="another_dense_control")

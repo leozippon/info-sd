@@ -137,7 +137,11 @@ def summarize_architecture_receipts(receipts: list[dict[str, Any]]) -> dict[str,
         onsets = _estimate_onset_epochs(ms, pool_type=pool_type)
 
         probes = fe.get("layerwise_probes") or {}
-        mh = probes.get("multihop") or {}
+        hop3 = (probes.get("multihop") or {}).get("3_hop") or {}
+        taps = probes.get("layer_names") or []
+        hop3_acc = hop3.get("accuracy_by_layer") or []
+        # A peak that is already present before the first block is not evidence of a deep circuit.
+        emb_acc = hop3_acc[taps.index("emb")] if len(taps) == len(hop3_acc) and "emb" in taps else None
         burial = probes.get("burial") or {}
         lr_ct = (
             probes.get("long_range_contacts")
@@ -173,8 +177,9 @@ def summarize_architecture_receipts(receipts: list[dict[str, Any]]) -> dict[str,
             "delta_h_spec": fe.get("delta_h_spec"),
             "delta_h_res": fe.get("delta_h_res"),
             **onsets,
-            "hop3_peak_acc": (mh.get("3_hop") or {}).get("peak"),
-            "hop3_final_acc": (mh.get("3_hop") or {}).get("final"),
+            "hop3_embedding_acc": emb_acc,
+            "hop3_peak_acc": hop3.get("peak"),
+            "hop3_final_acc": hop3.get("final"),
             "burial_peak_r2": burial.get("peak"),
             "burial_final_r2": burial.get("final"),
             "burial_erasure_drop": burial.get("erasure_drop"),
