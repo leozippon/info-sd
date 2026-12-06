@@ -146,11 +146,17 @@ def compute_ground_truth_entropy_decomposition(
     e_uf = solver.compute_family_energy(uf_s_t, uf_f_t).cpu().numpy()
     h_res_unseen_fams = float(np.mean((e_uf + ham.log_z_families[unseen_fold_fids]) / denom))
 
-    # Also compute exact finite-M mixture entropy on unseen_homolog: -1/L log2(1/M sum_m P^(m)(S))
+    # Also compute exact finite-M mixture entropies: -1/L log2(1/M sum_m P^(m)(S))
     _, mix_seen_on_homolog_t, _ = solver.compute_all_families_nll_bits_per_res(
         uh_s_t[:2048], family_range=(0, int(n_seen_families))
     )
     h_unseen_homolog_mixture = float(mix_seen_on_homolog_t.mean().item())
+
+    n_total_families = int(ham.scaffolds_xyz.shape[0])
+    _, mix_unseen_fams_t, _ = solver.compute_all_families_nll_bits_per_res(
+        uf_s_t, family_range=(int(n_seen_families), n_total_families)
+    )
+    h_unseen_family_mixture = float(mix_unseen_fams_t.mean().item())
 
     # 2) Universal cross-entropy on unseen_family:
     # (a) Under universal Hamiltonian alone: (E_univ(S) + log Z_univ) / (L ln 2)
@@ -177,6 +183,8 @@ def compute_ground_truth_entropy_decomposition(
         "H_unseen_fold_univ_potential_bits_per_res": h_unseen_fold_univ_pot,
         "H_unseen_fold_bayes_marginal_bits_per_res": h_unseen_fold_bayes_marginal,
         "H_unseen_homolog_mixture_M4096_bits_per_res": h_unseen_homolog_mixture,
+        "H_unseen_family_mixture_bits_per_res": h_unseen_family_mixture,
+        "I_S_family_unseen_bits_per_res": h_unseen_family_mixture - h_res_unseen_fams,
         "H_res_star_bits_per_res": h_res_star,
         "H_res_seen_families_bits_per_res": h_res_seen_fams,
         "H_res_unseen_families_bits_per_res": h_res_unseen_fams,

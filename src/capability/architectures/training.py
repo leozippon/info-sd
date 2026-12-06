@@ -391,6 +391,9 @@ def execute_architecture_run(
         )
         train_module = DDP(train_module, **ddp_kwargs)
 
+    eval_epoch_set = set(run_spec.eval_epochs)
+    save_milestone_set = set(run_spec.save_milestone_epochs)
+
     # 3. Resume from _latest.pt if present
     latest_ckpt_path = ckpt_dir / f"{run_spec.run_id}_latest.pt"
     start_epoch = 1
@@ -399,6 +402,9 @@ def execute_architecture_run(
     tokens_seen = 0
     elapsed_prev_sec = 0.0
     milestones: list[dict[str, Any]] = []
+    resume_epoch_loss_sum = 0.0
+    resume_epoch_loss_steps = 0
+    last_train_loss_bits: float | None = None
 
     if resume and latest_ckpt_path.is_file():
         ckpt = torch.load(latest_ckpt_path, map_location="cpu", weights_only=False)
@@ -410,9 +416,26 @@ def execute_architecture_run(
         tokens_seen = int(ckpt.get("tokens_seen", 0))
         elapsed_prev_sec = float(ckpt.get("wall_sec", 0.0))
         milestones = list(ckpt.get("milestones", []))
+        resume_epoch_loss_sum = float(ckpt.get("epoch_loss_sum", 0.0))
+        resume_epoch_loss_steps = int(ckpt.get("epoch_loss_steps", 0))
+        if ckpt.get("last_train_loss_bits") is not None:
+            last_train_loss_bits = float(ckpt["last_train_loss_bits"])
+        ckpt_eval_done = bool(ckpt.get("epoch_eval_done", False))
+        ckpt_evaluated_epochs = {int(m["epoch"]) for m in milestones if "epoch" in m}
         if start_step_in_epoch >= steps_per_epoch:
-            start_epoch += 1
-            start_step_in_epoch = 0
+            needs_ep_eval = (
+                not ckpt_eval_done
+                and (start_epoch in eval_epoch_set or start_epoch == int(run_spec.max_epochs))
+                and start_epoch not in ckpt_evaluated_epochs
+            )
+            needs_ms_ckpt = (not ckpt_eval_done) and (start_epoch in save_milestone_set)
+            if needs_ep_eval or needs_ms_ckpt:
+                start_step_in_epoch = steps_per_epoch
+            else:
+                start_epoch += 1
+                start_step_in_epoch = 0
+                resume_epoch_loss_sum = 0.0
+                resume_epoch_loss_steps = 0
 
     preempt_requested = False
     prev_sigterm: Any = None
@@ -436,7 +459,16 @@ def execute_architecture_run(
     last_ckpt_time = t_run_start
     last_heartbeat_time = t_run_start
 
-    def _save_ckpt(path: Path, ep: int, step_ep: int) -> None:
+    def _save_ckpt(
+        path: Path,
+        ep: int,
+        step_ep: int,
+        *,
+        epoch_eval_done: bool = False,
+        ep_loss_sum: float = 0.0,
+        ep_loss_steps: int = 0,
+        last_loss_bits: float | None = None,
+    ) -> None:
         if ctx.rank != 0:
             return
         payload = {
@@ -445,6 +477,11 @@ def execute_architecture_run(
             "run_spec": run_spec.to_dict(),
             "epoch": int(ep),
             "step_in_epoch": int(step_ep),
+            "epoch_done": int(ep - 1),
+            "epoch_eval_done": bool(epoch_eval_done),
+            "epoch_loss_sum": float(ep_loss_sum),
+            "epoch_loss_steps": int(ep_loss_steps),
+            "last_train_loss_bits": None if last_loss_bits is None else float(last_loss_bits),
             "global_step": int(global_step),
             "tokens_seen": int(tokens_seen),
             "wall_sec": float(elapsed_prev_sec + (time.perf_counter() - t_run_start)),
@@ -512,8 +549,6 @@ def execute_architecture_run(
             **ev,
         }
 
-    eval_epoch_set = set(run_spec.eval_epochs)
-    save_milestone_set = set(run_spec.save_milestone_epochs)
     evaluated_epochs = {int(m["epoch"]) for m in milestones if "epoch" in m}
 
     try:
@@ -522,9 +557,14 @@ def execute_architecture_run(
             rng_ep = np.random.Generator(np.random.PCG64([int(run_spec.seed), int(epoch), 0x9E3779B9]))
             perm = rng_ep.permutation(train_store.n_sequences)
 
-            first_step = start_step_in_epoch if epoch == start_epoch else 0
-            epoch_loss_sum = 0.0
-            epoch_loss_steps = 0
+            if epoch == start_epoch and start_step_in_epoch > 0:
+                first_step = start_step_in_epoch
+                epoch_loss_sum = resume_epoch_loss_sum
+                epoch_loss_steps = resume_epoch_loss_steps
+            else:
+                first_step = 0
+                epoch_loss_sum = 0.0
+                epoch_loss_steps = 0
 
             for step_in_ep in range(first_step, steps_per_epoch):
                 global_step += 1
@@ -600,8 +640,10 @@ def execute_architecture_run(
                 else:
                     tokens_seen += step_tokens_local
 
-                epoch_loss_sum += step_loss_accum / LN2
+                step_loss_bits = step_loss_accum / LN2
+                epoch_loss_sum += step_loss_bits
                 epoch_loss_steps += 1
+                last_train_loss_bits = step_loss_bits
 
                 now = time.perf_counter()
                 if ctx.rank == 0 and lease_manager is not None and active_lease is not None:
@@ -610,7 +652,15 @@ def execute_architecture_run(
                         last_heartbeat_time = now
 
                 if (now - last_ckpt_time) >= float(run_spec.checkpoint_interval_sec):
-                    _save_ckpt(latest_ckpt_path, epoch, step_in_ep + 1)
+                    _save_ckpt(
+                        latest_ckpt_path,
+                        epoch,
+                        step_in_ep + 1,
+                        epoch_eval_done=False,
+                        ep_loss_sum=epoch_loss_sum,
+                        ep_loss_steps=epoch_loss_steps,
+                        last_loss_bits=last_train_loss_bits,
+                    )
                     last_ckpt_time = now
 
                 if ctx.is_distributed:
@@ -621,23 +671,34 @@ def execute_architecture_run(
                     preempt_requested = bool(p_flag.item() > 0)
 
                 if preempt_requested:
-                    _save_ckpt(latest_ckpt_path, epoch, step_in_ep + 1)
+                    _save_ckpt(
+                        latest_ckpt_path,
+                        epoch,
+                        step_in_ep + 1,
+                        epoch_eval_done=False,
+                        ep_loss_sum=epoch_loss_sum,
+                        ep_loss_steps=epoch_loss_steps,
+                        last_loss_bits=last_train_loss_bits,
+                    )
                     if ctx.is_distributed:
                         dist.barrier()
                     return {
                         "schema": ARCH_RUN_RECEIPT_SCHEMA,
                         "run_id": run_spec.run_id,
                         "status": "preempted",
-                        "epoch_done": epoch,
+                        "epoch_done": epoch - 1,
                         "step_in_epoch": step_in_ep + 1,
                         "global_step": global_step,
                     }
 
-            mean_ep_loss_bits = epoch_loss_sum / float(max(1, epoch_loss_steps))
+            if epoch_loss_steps > 0:
+                mean_ep_loss_bits = epoch_loss_sum / float(epoch_loss_steps)
+                last_train_loss_bits = mean_ep_loss_bits
+            elif last_train_loss_bits is not None:
+                mean_ep_loss_bits = float(last_train_loss_bits)
+            else:
+                mean_ep_loss_bits = float("nan")
             is_final_ep = epoch == int(run_spec.max_epochs)
-
-            if epoch in save_milestone_set:
-                _save_ckpt(ckpt_dir / f"{run_spec.run_id}_e{epoch:04d}.pt", epoch + 1, 0)
 
             if (epoch in eval_epoch_set or is_final_ep) and epoch not in evaluated_epochs:
                 if ctx.rank == 0:
@@ -650,8 +711,23 @@ def execute_architecture_run(
                     evaluated_epochs.add(epoch)
                 if ctx.is_distributed:
                     dist.barrier()
-                _save_ckpt(latest_ckpt_path, epoch + 1, 0)
+                _save_ckpt(
+                    latest_ckpt_path,
+                    epoch + 1,
+                    0,
+                    epoch_eval_done=True,
+                    last_loss_bits=last_train_loss_bits,
+                )
                 last_ckpt_time = time.perf_counter()
+
+            if epoch in save_milestone_set:
+                _save_ckpt(
+                    ckpt_dir / f"{run_spec.run_id}_e{epoch:04d}.pt",
+                    epoch + 1,
+                    0,
+                    epoch_eval_done=True,
+                    last_loss_bits=last_train_loss_bits,
+                )
 
         lease_ok = True
         if ctx.rank == 0 and lease_manager is not None and active_lease is not None:
@@ -674,7 +750,13 @@ def execute_architecture_run(
             }
 
         if run_spec.save_final_checkpoint:
-            _save_ckpt(ckpt_dir / f"{run_spec.run_id}_final.pt", int(run_spec.max_epochs) + 1, 0)
+            _save_ckpt(
+                ckpt_dir / f"{run_spec.run_id}_final.pt",
+                int(run_spec.max_epochs) + 1,
+                0,
+                epoch_eval_done=True,
+                last_loss_bits=last_train_loss_bits,
+            )
 
         total_wall_sec = float(elapsed_prev_sec + (time.perf_counter() - t_run_start))
         receipt: dict[str, Any] = {}

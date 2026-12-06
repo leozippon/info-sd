@@ -829,7 +829,8 @@ def execute_s1_multimodal_run(
         prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
 
     t_run_start = time.perf_counter()
-    last_ckpt_t = time.perf_counter()
+    last_ckpt_t = t_run_start
+    last_heartbeat_t = t_run_start
     eval_set = set(spec.eval_epochs)
 
     try:
@@ -887,9 +888,9 @@ def execute_s1_multimodal_run(
 
                 if ctx.rank == 0 and lease_manager is not None and active_lease is not None:
                     now_hb = time.perf_counter()
-                    if now_hb - last_ckpt_t >= 60.0:
+                    if now_hb - last_heartbeat_t >= 60.0:
                         lease_manager.heartbeat(active_lease)
-                        last_ckpt_t = now_hb
+                        last_heartbeat_t = now_hb
 
                 if preempted:
                     break
@@ -1102,7 +1103,8 @@ def execute_s2_panmodal_run(
         prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
 
     t_start = time.perf_counter()
-    last_ckpt_t = time.perf_counter()
+    last_ckpt_t = t_start
+    last_heartbeat_t = t_start
     eval_set = set(spec.eval_epochs)
 
     try:
@@ -1201,6 +1203,12 @@ def execute_s2_panmodal_run(
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 global_step += 1
+
+                if ctx.rank == 0 and lease_manager is not None and active_lease is not None:
+                    now_hb = time.perf_counter()
+                    if now_hb - last_heartbeat_t >= 60.0:
+                        lease_manager.heartbeat(active_lease)
+                        last_heartbeat_t = now_hb
 
                 if preempted:
                     break
