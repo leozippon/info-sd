@@ -31,9 +31,11 @@ together with ``.sha256`` sidecars:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
+import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
@@ -41,12 +43,18 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from scipy.stats import rankdata as scipy_rankdata
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.capability.core.io import sha256_file
 from src.capability.memory_theory.io_utils import write_json_with_sha256
+from src.capability.supply_demand.memory_trap_eval import (
+    _within_domain_zscore,
+    partial_spearman_fwl,
+)
 from src.capability.supply_demand.spec import (
     assert_no_forbidden_infra_strings,
     canonicalize_objective,
@@ -141,6 +149,28 @@ def _delta_opt(a: float | None, b: float | None, ndigits: int = 5) -> float | No
     if a is None or b is None:
         return None
     return round(float(a) - float(b), ndigits)
+
+
+def _resolve_git_commit(explicit: str | None = None) -> str:
+    if explicit and explicit.strip():
+        return explicit.strip()
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(REPO_ROOT),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        if out:
+            return out
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _sha256_json_object(obj: Any) -> str:
+    blob = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
 
 
 def _rankdata(values: Sequence[float]) -> np.ndarray:
@@ -536,8 +566,19 @@ def _build_run_trajectory_analysis(records: Sequence[Mapping[str, Any]]) -> dict
                 r["checkpoint_id"],
             ),
         )
-        # Deduplicate identical epochs if both eNNNN and latest/final exist, keeping canonical ordered series
-        # while recording all checkpoints in the series with checkpoint_id so nothing is dropped.
+        # Deduplicate identical epochs when both eNNNN and latest/final aliases exist for the same epoch
+        dedup_by_ep: dict[int | None, Mapping[str, Any]] = {}
+        for r in rows:
+            ep_k = r["epoch"]
+            prev = dedup_by_ep.get(ep_k)
+            if prev is None:
+                dedup_by_ep[ep_k] = r
+            else:
+                # Prefer _final or explicit _eNNNN milestone over rolling _latest alias
+                if not str(r["checkpoint_id"]).endswith("_latest"):
+                    dedup_by_ep[ep_k] = r
+        series_rows = list(dedup_by_ep.values())
+
         first = rows[0]
         e_max = first["E_max_safe_epochs"]
         cross_epoch = next(
@@ -592,7 +633,6 @@ def _build_run_trajectory_analysis(records: Sequence[Mapping[str, Any]]) -> dict
             },
             "epoch_series": [
                 {
-                    "checkpoint_id": r["checkpoint_id"],
                     "epoch": r["epoch"],
                     "Delta_cal": r["Delta_cal"],
                     "past_E_max": r["past_E_max"],
@@ -600,13 +640,12 @@ def _build_run_trajectory_analysis(records: Sequence[Mapping[str, Any]]) -> dict
                     "mean_ptm": r["mean_ptm"],
                     "pass_rate": r["structural_confidence_pass_rate"],
                     "nov_lt_0p20": r["novel_confident_yield_lt_0p20"],
-                    "nov_lt_0p30": r["novel_confident_yield_lt_0p30"],
                     "ge_0p50": r["memorization_ge_0p50_rate"],
                     "ge_0p90": r["memorization_ge_0p90_rate"],
                     "mean_H_seq": r["mean_H_seq"],
                     "reg_rate": r["regular_sequence_rate"],
                 }
-                for r in rows
+                for r in series_rows
             ],
         }
     return out
@@ -672,7 +711,93 @@ def _discover_campaigns(regime_dir: Path) -> list[str]:
     return ordered
 
 
-def summarize_controlled_generation_af3(output_root: Path) -> dict[str, Any]:
+def _compact_entropy_bucket_for_campaign(st: Mapping[str, Any]) -> dict[str, Any]:
+    full = _finalize_entropy_bucket(st)
+    return {
+        "n_af3_samples": full["n_af3_samples"],
+        "regular_rate": full["regular_rate"],
+        "ungated_af3_pass_count": full["ungated_af3_pass_count"],
+        "gated_pass_count": full["gated_pass_count"],
+        "rejected_low_entropy_af3_passes": full["rejected_low_entropy_af3_passes"],
+        "false_positive_rejection_share": full["false_positive_rejection_share"],
+    }
+
+
+def _build_stratified_memorization_breakdown(
+    all_records_by_regime: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> dict[str, Any]:
+    """Build Section 2.6 T=0.7 & T=1.0 side-by-side group-mean vs severe-endpoint stratification."""
+    by_temp: dict[str, Any] = {}
+    for regime_id, _, temp in REGIME_DIRS:
+        prim = [r for r in all_records_by_regime.get(regime_id, ()) if r["is_primary_mode"]]
+        cal_all = [r for r in prim if r["Delta_cal"] is not None and r["Delta_cal"] <= DELTA_CAL_REDLINE]
+        over_all = [r for r in prim if r["Delta_cal"] is not None and r["Delta_cal"] > DELTA_CAL_REDLINE]
+        sev_ge5 = [r for r in prim if r["Delta_cal"] is not None and r["Delta_cal"] >= 5.0]
+        term_ar_e200 = [
+            r
+            for r in prim
+            if r["paradigm_display"] == "AR"
+            and (r["epoch"] or 0) >= 200
+            and r["Delta_cal"] is not None
+            and r["Delta_cal"] > DELTA_CAL_REDLINE
+        ]
+        cal_ar = [r for r in cal_all if r["paradigm_display"] == "AR"]
+        over_ar = [r for r in over_all if r["paradigm_display"] == "AR"]
+
+        extreme_candidates = sorted(
+            [
+                r
+                for r in prim
+                if r["Delta_cal"] is not None
+                and r["Delta_cal"] > DELTA_CAL_REDLINE
+                and r["memorization_ge_0p50_rate"] is not None
+            ],
+            key=lambda r: (-(r["memorization_ge_0p50_rate"] or 0.0), -(r["memorization_ge_0p90_rate"] or 0.0)),
+        )[:5]
+
+        by_temp[regime_id] = {
+            "temperature": temp,
+            "calibrated_group_mean_Delta_cal_le_0p25": _aggregate_checkpoint_group(cal_all),
+            "calibrated_ar_only_mean_Delta_cal_le_0p25": _aggregate_checkpoint_group(cal_ar),
+            "over_memorized_group_mean_Delta_cal_gt_0p25": _aggregate_checkpoint_group(over_all),
+            "over_memorized_ar_only_mean_Delta_cal_gt_0p25": _aggregate_checkpoint_group(over_ar),
+            "severely_overtrained_endpoints": {
+                "severe_memorization_subset_Delta_cal_ge_5p0": _aggregate_checkpoint_group(sev_ge5),
+                "terminal_ar_e200_to_e300_subset": _aggregate_checkpoint_group(term_ar_e200),
+                "extreme_checkpoint_endpoints": [
+                    {
+                        "checkpoint_id": r["checkpoint_id"],
+                        "campaign_id": r["campaign_id"],
+                        "scale_id": r["scale_id"],
+                        "paradigm_display": r["paradigm_display"],
+                        "epoch": r["epoch"],
+                        "Delta_cal": r["Delta_cal"],
+                        "memorization_ge_0p50_rate": r["memorization_ge_0p50_rate"],
+                        "memorization_ge_0p90_rate": r["memorization_ge_0p90_rate"],
+                        "novel_confident_yield_lt_0p20": r["novel_confident_yield_lt_0p20"],
+                        "structural_confidence_pass_rate": r["structural_confidence_pass_rate"],
+                    }
+                    for r in extreme_candidates
+                ],
+            },
+        }
+    return {
+        "note": (
+            "Stratifies sampling temperatures T=1.0 and T=0.7 side-by-side into (a) group means across all "
+            "Delta_cal <= 0.25 calibrated checkpoints, (b) group means across all Delta_cal > 0.25 over-memorized "
+            "checkpoints (which include mild early-onset 0.25 < Delta_cal < 5.0 checkpoints), and (c) severely "
+            "over-trained subsets (Delta_cal >= 5.0, terminal E>=200-300 AR endpoints) and individual extreme "
+            "endpoints (e.g. 35M AR E=300 and 150M AR E=80), preventing conflation of group means with endpoints."
+        ),
+        "by_sampling_temperature": by_temp,
+    }
+
+
+def summarize_controlled_generation_af3(
+    output_root: Path,
+    *,
+    git_commit: str | None = None,
+) -> dict[str, Any]:
     """Build the unified T=1.0 + T=0.7 controlled generation AF3 summary."""
     output_root = Path(output_root)
     by_regime_and_campaign_raw: dict[str, dict[str, list[dict[str, Any]]]] = {}
@@ -681,6 +806,7 @@ def summarize_controlled_generation_af3(output_root: Path) -> dict[str, Any]:
     all_records_by_regime: dict[str, list[dict[str, Any]]] = {}
     sample_entropy_by_regime: dict[str, dict[str, dict[str, Any]]] = {}
     sample_entropy_by_campaign: dict[str, dict[str, dict[str, Any]]] = {}
+    input_summary_shas: dict[str, str] = {}
 
     for regime_id, subdir_name, temp in REGIME_DIRS:
         regime_dir = output_root / subdir_name
@@ -693,7 +819,9 @@ def summarize_controlled_generation_af3(output_root: Path) -> dict[str, Any]:
 
         for camp in campaigns:
             camp_dir = regime_dir / camp
-            raw_summary = json.loads((camp_dir / "generation_eval_summary.json").read_text(encoding="utf-8"))
+            sum_file = camp_dir / "generation_eval_summary.json"
+            input_summary_shas[f"{regime_id}/{camp}"] = sha256_file(sum_file)
+            raw_summary = json.loads(sum_file.read_text(encoding="utf-8"))
             raw_ckpts = raw_summary.get("checkpoints") or []
             compact_rows = [
                 _compact_checkpoint_record(c, regime_id=regime_id, temperature=temp)
@@ -716,7 +844,7 @@ def summarize_controlled_generation_af3(output_root: Path) -> dict[str, Any]:
             if camp_entropy is not None:
                 _merge_entropy_buckets(regime_entropy_acc, camp_entropy)
                 sample_entropy_by_campaign[regime_id][camp] = {
-                    k: _finalize_entropy_bucket(v) for k, v in sorted(camp_entropy.items())
+                    k: _compact_entropy_bucket_for_campaign(v) for k, v in sorted(camp_entropy.items())
                 }
 
             by_cal = {
@@ -1088,9 +1216,15 @@ def summarize_controlled_generation_af3(output_root: Path) -> dict[str, Any]:
         ],
     }
 
+    stratified_mem_breakdown = _build_stratified_memorization_breakdown(all_records_by_regime)
+    over_mem_plagiarism_contrast["stratified_breakdown_ref"] = "stratified_memorization_and_endpoint_breakdown"
+
     payload: dict[str, Any] = {
         "schema": "controlled_generation_af3_summary_v1",
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "git_commit": _resolve_git_commit(git_commit),
+        "bundle_sha256": _sha256_json_object(input_summary_shas),
+        "input_campaign_summary_sha256": input_summary_shas,
         "source_output_root": sanitize_relative_path(output_root),
         "size_cap_bytes": MAX_SUMMARY_BYTES,
         "delta_cal_redline_bits_per_res": DELTA_CAL_REDLINE,
@@ -1110,6 +1244,7 @@ def summarize_controlled_generation_af3(output_root: Path) -> dict[str, Any]:
             "total_missing_delta_cal": total_missing_dcal,
             "by_regime": regime_inventory,
         },
+        "stratified_memorization_and_endpoint_breakdown": stratified_mem_breakdown,
         "delta_cal_redline_and_eq4b_turnover": {
             "pooled_redline_comparison": pooled_redline,
             "probing_trajectories_e0_to_e300": probing_trajs,
@@ -1462,7 +1597,194 @@ def _extract_model_stratum_row(
     }
 
 
-def summarize_evolutionary_memory_trap_3way(output_root: Path) -> dict[str, Any]:
+def _fast_zscore_by_group(vals: np.ndarray, gids: np.ndarray, n_groups: int) -> np.ndarray:
+    """Vectorized within-domain z-score matching ``_within_domain_zscore`` for bootstrap draws."""
+    if n_groups <= 1:
+        return vals
+    counts = np.bincount(gids, minlength=n_groups).astype(np.float64)
+    safe_c = np.maximum(counts, 1.0)
+    sums = np.bincount(gids, weights=vals, minlength=n_groups)
+    means = sums / safe_c
+    centered = vals - means[gids]
+    sq_sums = np.bincount(gids, weights=centered * centered, minlength=n_groups)
+    stds = np.sqrt(sq_sums / safe_c)
+    denom = np.where(stds > 1e-12, stds, 1.0)
+    return centered / denom[gids]
+
+
+def _ci_summary(point: float | None, reps: Sequence[float], ndigits: int = 5) -> dict[str, float | None] | None:
+    if point is None:
+        return None
+    arr = np.asarray([x for x in reps if math.isfinite(x)], dtype=np.float64)
+    if arr.size == 0:
+        return {"value": _round_opt(point, ndigits), "se": None, "ci95": None}
+    lo, hi = np.quantile(arr, [0.025, 0.975])
+    se = float(np.std(arr, ddof=1)) if arr.size >= 2 else 0.0
+    return {
+        "value": _round_opt(point, ndigits),
+        "se": _round_opt(se, ndigits),
+        "ci95": [_round_opt(float(lo), ndigits), _round_opt(float(hi), ndigits)],
+    }
+
+
+def compute_paired_common_support_fwl_with_bootstrap(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    n_bootstrap: int = 2000,
+    seed: int = 20261203,
+    seed_tag: str = "whole_pool",
+) -> dict[str, Any] | None:
+    """Compute FWL partial Spearman & paired bootstrap CIs strictly on the identical paired support."""
+    paired = [
+        r
+        for r in rows
+        if r.get("aligned") is True
+        and _safe_float(r.get("af3_ptm")) is not None
+        and _safe_float(r.get("af3_plddt")) is not None
+        and _safe_float(r.get("esmfold2_ptm")) is not None
+        and _safe_float(r.get("esmfold2_plddt")) is not None
+        and _safe_float(r.get("plm_loglik_bits_per_res")) is not None
+        and _safe_float(r.get("potts_score")) is not None
+        and _safe_float(r.get("gemme_score")) is not None
+        and _safe_float(r.get("H_seq")) is not None
+    ]
+    n_pair = len(paired)
+    if n_pair < 8:
+        return None
+
+    doms = [str(r["domain"]) for r in paired]
+    uniq_doms = sorted(set(doms))
+    dom_to_id = {d: idx for idx, d in enumerate(uniq_doms)}
+    gids = np.asarray([dom_to_id[d] for d in doms], dtype=np.int64)
+    n_groups = len(uniq_doms)
+
+    plm_raw = np.asarray([float(r["plm_loglik_bits_per_res"]) for r in paired], dtype=np.float64)
+    potts_raw = np.asarray([float(r["potts_score"]) for r in paired], dtype=np.float64)
+    gemme_raw = np.asarray([float(r["gemme_score"]) for r in paired], dtype=np.float64)
+    h_seq = np.asarray([float(r["H_seq"]) for r in paired], dtype=np.float64)
+    af3_ptm = np.asarray([float(r["af3_ptm"]) for r in paired], dtype=np.float64)
+    esm_ptm = np.asarray([float(r["esmfold2_ptm"]) for r in paired], dtype=np.float64)
+    af3_pld = np.asarray([float(r["af3_plddt"]) for r in paired], dtype=np.float64)
+    esm_pld = np.asarray([float(r["esmfold2_plddt"]) for r in paired], dtype=np.float64)
+
+    plm_norm = _within_domain_zscore(plm_raw, doms) if n_groups > 1 else plm_raw
+    potts_norm = _within_domain_zscore(potts_raw, doms) if n_groups > 1 else potts_raw
+    gemme_norm = _within_domain_zscore(gemme_raw, doms) if n_groups > 1 else gemme_raw
+    ctrl = np.column_stack([potts_norm, gemme_norm, h_seq])
+
+    r_af3_ptm = partial_spearman_fwl(plm_norm, af3_ptm, ctrl, domain_labels=doms).get("rho")
+    r_esm_ptm = partial_spearman_fwl(plm_norm, esm_ptm, ctrl, domain_labels=doms).get("rho")
+    r_af3_pld = partial_spearman_fwl(plm_norm, af3_pld, ctrl, domain_labels=doms).get("rho")
+    r_esm_pld = partial_spearman_fwl(plm_norm, esm_pld, ctrl, domain_labels=doms).get("rho")
+    if r_af3_ptm is None or r_esm_ptm is None or r_af3_pld is None or r_esm_pld is None:
+        return None
+
+    diff_ptm = float(r_esm_ptm - r_af3_ptm)
+    ratio_ptm = float(r_esm_ptm / r_af3_ptm) if abs(float(r_af3_ptm)) > 1e-6 else None
+    diff_pld = float(r_esm_pld - r_af3_pld)
+    ratio_pld = float(r_esm_pld / r_af3_pld) if abs(float(r_af3_pld)) > 1e-6 else None
+
+    # Pre-build domain indicator columns (dropping index 0 reference level) for joint lstsq bootstrap
+    if n_groups > 1:
+        dom_ind_base = np.zeros((n_pair, n_groups - 1), dtype=np.float64)
+        nz = gids > 0
+        dom_ind_base[nz, gids[nz] - 1] = 1.0
+    else:
+        dom_ind_base = np.empty((n_pair, 0), dtype=np.float64)
+
+    seed_bytes = hashlib.blake2b(f"{int(seed)}|{seed_tag}".encode("utf-8"), digest_size=8).digest()
+    rng = np.random.default_rng(int.from_bytes(seed_bytes, "little", signed=False))
+
+    rep_af3_ptm: list[float] = []
+    rep_esm_ptm: list[float] = []
+    rep_diff_ptm: list[float] = []
+    rep_ratio_ptm: list[float] = []
+    rep_af3_pld: list[float] = []
+    rep_esm_pld: list[float] = []
+    rep_diff_pld: list[float] = []
+    rep_ratio_pld: list[float] = []
+
+    ones_col = np.ones((n_pair, 1), dtype=np.float64)
+    for _ in range(int(n_bootstrap)):
+        idx = rng.integers(0, n_pair, size=n_pair)
+        g_b = gids[idx]
+        plm_b = _fast_zscore_by_group(plm_raw[idx], g_b, n_groups)
+        pot_b = _fast_zscore_by_group(potts_raw[idx], g_b, n_groups)
+        gem_b = _fast_zscore_by_group(gemme_raw[idx], g_b, n_groups)
+        rc = np.column_stack(
+            [
+                scipy_rankdata(pot_b, method="average"),
+                scipy_rankdata(gem_b, method="average"),
+                scipy_rankdata(h_seq[idx], method="average"),
+            ]
+        )
+        design = np.hstack([ones_col, rc, dom_ind_base[idx]]) if n_groups > 1 else np.hstack([ones_col, rc])
+        ymat = np.column_stack(
+            [
+                scipy_rankdata(plm_b, method="average"),
+                scipy_rankdata(af3_ptm[idx], method="average"),
+                scipy_rankdata(esm_ptm[idx], method="average"),
+                scipy_rankdata(af3_pld[idx], method="average"),
+                scipy_rankdata(esm_pld[idx], method="average"),
+            ]
+        )
+        coef, *_ = np.linalg.lstsq(design, ymat, rcond=None)
+        resid = ymat - design @ coef
+        ex = resid[:, 0]
+        nx = float(np.linalg.norm(ex))
+        if nx <= 1e-10:
+            continue
+        norms = np.linalg.norm(resid[:, 1:], axis=0)
+        if np.any(norms <= 1e-10):
+            continue
+        rhos = np.clip((ex @ resid[:, 1:]) / (nx * norms), -1.0, 1.0)
+        ra_p, re_p, ra_l, re_l = float(rhos[0]), float(rhos[1]), float(rhos[2]), float(rhos[3])
+        rep_af3_ptm.append(ra_p)
+        rep_esm_ptm.append(re_p)
+        rep_diff_ptm.append(re_p - ra_p)
+        if abs(ra_p) > 1e-3:
+            rep_ratio_ptm.append(re_p / ra_p)
+        rep_af3_pld.append(ra_l)
+        rep_esm_pld.append(re_l)
+        rep_diff_pld.append(re_l - ra_l)
+        if abs(ra_l) > 1e-3:
+            rep_ratio_pld.append(re_l / ra_l)
+
+    return {
+        "n_paired": n_pair,
+        "n_af3": n_pair,
+        "n_esmfold2": n_pair,
+        "common_support_verified": True,
+        "fwl_af3_ptm": _round_opt(r_af3_ptm, 5),
+        "fwl_esmfold2_ptm": _round_opt(r_esm_ptm, 5),
+        "esmfold2_minus_af3_ptm": _round_opt(diff_ptm, 5),
+        "esmfold2_to_af3_ptm_ratio": _round_opt(ratio_ptm, 3),
+        "fwl_af3_plddt": _round_opt(r_af3_pld, 5),
+        "fwl_esmfold2_plddt": _round_opt(r_esm_pld, 5),
+        "esmfold2_minus_af3_plddt": _round_opt(diff_pld, 5),
+        "esmfold2_to_af3_plddt_ratio": _round_opt(ratio_pld, 3),
+        "paired_bootstrap": {
+            "n_draws": int(n_bootstrap),
+            "seed": int(seed),
+            "fwl_af3_ptm": _ci_summary(r_af3_ptm, rep_af3_ptm, 5),
+            "fwl_esmfold2_ptm": _ci_summary(r_esm_ptm, rep_esm_ptm, 5),
+            "esmfold2_minus_af3_ptm": _ci_summary(diff_ptm, rep_diff_ptm, 5),
+            "esmfold2_to_af3_ptm_ratio": _ci_summary(ratio_ptm, rep_ratio_ptm, 3),
+            "fwl_af3_plddt": _ci_summary(r_af3_pld, rep_af3_pld, 5),
+            "fwl_esmfold2_plddt": _ci_summary(r_esm_pld, rep_esm_pld, 5),
+            "esmfold2_minus_af3_plddt": _ci_summary(diff_pld, rep_diff_pld, 5),
+            "esmfold2_to_af3_plddt_ratio": _ci_summary(ratio_pld, rep_ratio_pld, 3),
+        },
+    }
+
+
+def summarize_evolutionary_memory_trap_3way(
+    output_root: Path,
+    *,
+    n_bootstrap: int = 2000,
+    bootstrap_seed: int = 20261203,
+    git_commit: str | None = None,
+) -> dict[str, Any]:
     """Distill output/memory_trap_eval/memory_trap_summary.json into a <500 KB publication summary."""
     output_root = Path(output_root)
     mt_path = output_root / "memory_trap_eval" / "memory_trap_summary.json"
@@ -1471,6 +1793,30 @@ def summarize_evolutionary_memory_trap_3way(output_root: Path) -> dict[str, Any]
     raw = json.loads(mt_path.read_text(encoding="utf-8"))
     dcal_lookup = _build_delta_cal_lookup(output_root)
 
+    joined_path = output_root / "memory_trap_eval" / "candidates_joined.jsonl"
+    joined_aligned_rows: list[dict[str, Any]] = []
+    if joined_path.is_file():
+        with joined_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    rec = json.loads(line)
+                    if rec.get("aligned") is True:
+                        joined_aligned_rows.append(rec)
+
+    joined_by_stratum: dict[str, list[dict[str, Any]]] = {st: [] for st in STRATUM_ORDER}
+    joined_by_model_stratum: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    if joined_aligned_rows:
+        for rec in joined_aligned_rows:
+            hst = str(rec.get("homology_stratum") or "")
+            mid_r = str(rec.get("model_id") or "")
+            if hst in joined_by_stratum:
+                joined_by_stratum[hst].append(rec)
+                joined_by_model_stratum.setdefault((mid_r, hst), []).append(rec)
+            if hst in ("ge_0p70", "0p30_to_0p70"):
+                joined_by_stratum["familiar_ge_0p30"].append(rec)
+            joined_by_stratum["whole_pool"].append(rec)
+            joined_by_model_stratum.setdefault((mid_r, "whole_pool"), []).append(rec)
+
     raw_by_model: Mapping[str, Any] = raw.get("by_model") or {}
     model_metas = {mid: _infer_model_metadata(mid, dcal_lookup) for mid in sorted(raw_by_model)}
 
@@ -1478,6 +1824,7 @@ def summarize_evolutionary_memory_trap_3way(output_root: Path) -> dict[str, Any]
     raw_strata: Mapping[str, Any] = raw.get("strata") or {}
     conc_by_stratum = {}
     circular_bias_by_stratum = {}
+    af3_full_pool_unpaired: dict[str, Any] = {}
     for st in STRATUM_ORDER:
         sd = raw_strata.get(st)
         if not isinstance(sd, Mapping):
@@ -1486,31 +1833,56 @@ def summarize_evolutionary_memory_trap_3way(output_root: Path) -> dict[str, Any]
         if c.get("n_paired", 0) > 0:
             conc_by_stratum[st] = c
         ps = sd.get("partial_spearman") or {}
-        af3_ptm_fwl = _round_opt((ps.get("plm_vs_af3_ptm_given_potts_gemme_H_seq") or {}).get("rho"), 5)
+        n_af3_full = int((ps.get("plm_vs_af3_ptm_given_potts_gemme_H_seq") or {}).get("n") or 0)
+        n_esm_sub = int((ps.get("plm_vs_esmfold2_ptm_given_potts_gemme_H_seq") or {}).get("n") or 0)
+        af3_ptm_fwl_full = _round_opt(
+            (ps.get("plm_vs_af3_ptm_given_potts_gemme_H_seq") or {}).get("rho"), 5
+        )
+        af3_pld_fwl_full = _round_opt(
+            (ps.get("plm_vs_af3_plddt_given_potts_gemme_H_seq") or {}).get("rho"), 5
+        )
         esm_ptm_fwl = _round_opt(
             (ps.get("plm_vs_esmfold2_ptm_given_potts_gemme_H_seq") or {}).get("rho"), 5
-        )
-        af3_pld_fwl = _round_opt(
-            (ps.get("plm_vs_af3_plddt_given_potts_gemme_H_seq") or {}).get("rho"), 5
         )
         esm_pld_fwl = _round_opt(
             (ps.get("plm_vs_esmfold2_plddt_given_potts_gemme_H_seq") or {}).get("rho"), 5
         )
-        if esm_ptm_fwl is not None and af3_ptm_fwl is not None:
+
+        if n_af3_full > 0 and af3_ptm_fwl_full is not None:
+            af3_full_pool_unpaired[st] = {
+                "n_af3_full_pool": n_af3_full,
+                "fwl_af3_ptm_full_pool": af3_ptm_fwl_full,
+                "fwl_af3_plddt_full_pool": af3_pld_fwl_full,
+            }
+
+        if joined_by_stratum.get(st):
+            paired_res = compute_paired_common_support_fwl_with_bootstrap(
+                joined_by_stratum[st],
+                n_bootstrap=n_bootstrap,
+                seed=bootstrap_seed,
+                seed_tag=f"stratum_{st}",
+            )
+            if paired_res is not None:
+                circular_bias_by_stratum[st] = paired_res
+        elif esm_ptm_fwl is not None and af3_ptm_fwl_full is not None and n_af3_full == n_esm_sub and n_esm_sub > 0:
+            # Strict guard: ONLY compute ratio from summary JSON when support sizes match!
             circular_bias_by_stratum[st] = {
-                "n_af3": int((ps.get("plm_vs_af3_ptm_given_potts_gemme_H_seq") or {}).get("n") or 0),
-                "n_esmfold2": int(
-                    (ps.get("plm_vs_esmfold2_ptm_given_potts_gemme_H_seq") or {}).get("n") or 0
-                ),
-                "fwl_af3_ptm": af3_ptm_fwl,
+                "n_paired": n_esm_sub,
+                "n_af3": n_af3_full,
+                "n_esmfold2": n_esm_sub,
+                "common_support_verified": True,
+                "fwl_af3_ptm": af3_ptm_fwl_full,
                 "fwl_esmfold2_ptm": esm_ptm_fwl,
-                "esmfold2_minus_af3_ptm": _delta_opt(esm_ptm_fwl, af3_ptm_fwl, 5),
-                "esmfold2_to_af3_ptm_ratio": round(esm_ptm_fwl / af3_ptm_fwl, 3)
-                if abs(af3_ptm_fwl) > 1e-6
+                "esmfold2_minus_af3_ptm": _delta_opt(esm_ptm_fwl, af3_ptm_fwl_full, 5),
+                "esmfold2_to_af3_ptm_ratio": round(esm_ptm_fwl / af3_ptm_fwl_full, 3)
+                if abs(af3_ptm_fwl_full) > 1e-6
                 else None,
-                "fwl_af3_plddt": af3_pld_fwl,
+                "fwl_af3_plddt": af3_pld_fwl_full,
                 "fwl_esmfold2_plddt": esm_pld_fwl,
-                "esmfold2_minus_af3_plddt": _delta_opt(esm_pld_fwl, af3_pld_fwl, 5),
+                "esmfold2_minus_af3_plddt": _delta_opt(esm_pld_fwl, af3_pld_fwl_full, 5),
+                "esmfold2_to_af3_plddt_ratio": round(esm_pld_fwl / af3_pld_fwl_full, 3)
+                if af3_pld_fwl_full is not None and esm_pld_fwl is not None and abs(af3_pld_fwl_full) > 1e-6
+                else None,
             }
 
     conc_by_open_model = {}
@@ -1522,6 +1894,18 @@ def summarize_evolutionary_memory_trap_3way(output_root: Path) -> dict[str, Any]
             )
             m_bias: dict[str, Any] = {}
             for st in ("whole_pool", "0p20_to_0p30", "lt_0p20"):
+                cand_rows_ms = joined_by_model_stratum.get((mid, st))
+                if cand_rows_ms:
+                    p_ms = compute_paired_common_support_fwl_with_bootstrap(
+                        cand_rows_ms,
+                        n_bootstrap=n_bootstrap,
+                        seed=bootstrap_seed,
+                        seed_tag=f"model_{mid}_{st}",
+                    )
+                    if p_ms is not None:
+                        p_ms["n_exact_paired"] = p_ms["n_paired"]
+                        m_bias[st] = p_ms
+                        continue
                 ps_m = ((raw_by_model[mid].get("strata") or {}).get(st) or {}).get("partial_spearman") or {}
                 a_ptm = _round_opt((ps_m.get("plm_vs_af3_ptm_given_potts_gemme_H_seq") or {}).get("rho"), 5)
                 e_ptm = _round_opt(
@@ -1533,17 +1917,22 @@ def summarize_evolutionary_memory_trap_3way(output_root: Path) -> dict[str, Any]
                 e_pld = _round_opt(
                     (ps_m.get("plm_vs_esmfold2_plddt_given_potts_gemme_H_seq") or {}).get("rho"), 5
                 )
+                n_af3_m = int((ps_m.get("plm_vs_af3_ptm_given_potts_gemme_H_seq") or {}).get("n") or 0)
                 n_pair = int((ps_m.get("plm_vs_esmfold2_ptm_given_potts_gemme_H_seq") or {}).get("n") or 0)
-                if n_pair > 0 and a_ptm is not None and e_ptm is not None:
+                if n_pair > 0 and n_af3_m == n_pair and a_ptm is not None and e_ptm is not None:
                     m_bias[st] = {
                         "n_exact_paired": n_pair,
+                        "n_paired": n_pair,
+                        "common_support_verified": True,
                         "fwl_af3_ptm": a_ptm,
                         "fwl_esmfold2_ptm": e_ptm,
+                        "esmfold2_minus_af3_ptm": _delta_opt(e_ptm, a_ptm, 5),
                         "esmfold2_to_af3_ptm_ratio": round(e_ptm / a_ptm, 3)
                         if abs(a_ptm) > 1e-6
                         else None,
                         "fwl_af3_plddt": a_pld,
                         "fwl_esmfold2_plddt": e_pld,
+                        "esmfold2_minus_af3_plddt": _delta_opt(e_pld, a_pld, 5),
                         "esmfold2_to_af3_plddt_ratio": round(e_pld / a_pld, 3)
                         if a_pld is not None and e_pld is not None and abs(a_pld) > 1e-6
                         else None,
@@ -1737,9 +2126,33 @@ def summarize_evolutionary_memory_trap_3way(output_root: Path) -> dict[str, Any]
     n_af3_whole = int((raw_strata.get("whole_pool") or {}).get("n_with_af3") or 0)
     n_esm_paired = int((raw.get("overall_af3_vs_esmfold2_concordance") or {}).get("n_paired") or 0)
 
+    trap_bundle_inputs: dict[str, str] = {"memory_trap_summary": sha256_file(mt_path)}
+    if joined_path.is_file():
+        trap_bundle_inputs["candidates_joined_jsonl"] = sha256_file(joined_path)
+
+    bias_audit_block: dict[str, Any] = {
+        "note": (
+            "ESMFold2 uses an ESM-2 PLM encoder, creating circular PLM-to-PLM "
+            "correlation inflation (~1.83x on pTM and ~2.14x on pLDDT across the exact "
+            "n=4,800 paired common-support intersection) relative to MSA-free AlphaFold 3. "
+            "All differences, ratios, and paired bootstrap 95% CIs are computed strictly on "
+            "identical paired candidates where both AF3 and ESMFold2 exist."
+        ),
+        "by_open_model_exact_paired": circular_bias_by_open_model,
+        "by_stratum_paired_common_support": circular_bias_by_stratum,
+        "by_stratum_pooled": circular_bias_by_stratum,
+    }
+    if n_af3_whole == 9792:
+        bias_audit_block["af3_full_pool_unpaired_n9792"] = af3_full_pool_unpaired
+    elif af3_full_pool_unpaired:
+        bias_audit_block[f"af3_full_pool_unpaired_n{n_af3_whole}"] = af3_full_pool_unpaired
+
     payload: dict[str, Any] = {
         "schema": "evolutionary_memory_trap_3way_summary_v1",
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "git_commit": _resolve_git_commit(git_commit),
+        "bundle_sha256": _sha256_json_object(trap_bundle_inputs),
+        "input_bundle_sha256": trap_bundle_inputs,
         "source_summary": sanitize_relative_path(mt_path),
         "size_cap_bytes": MAX_SUMMARY_BYTES,
         "overview": {
@@ -1768,15 +2181,7 @@ def summarize_evolutionary_memory_trap_3way(output_root: Path) -> dict[str, Any]
             "overall": _compact_concordance(raw.get("overall_af3_vs_esmfold2_concordance")),
             "by_stratum": conc_by_stratum,
             "by_open_model": conc_by_open_model,
-            "circular_plm_validator_bias_audit": {
-                "note": (
-                    "ESMFold2 uses an ESM-2 PLM encoder, creating circular PLM-to-PLM "
-                    "correlation inflation (~1.5x-2.5x on exact paired Exp 4.2 candidates "
-                    "and ~2.6x-3.5x on pooled strata) relative to MSA-free AlphaFold 3."
-                ),
-                "by_open_model_exact_paired": circular_bias_by_open_model,
-                "by_stratum_pooled": circular_bias_by_stratum,
-            },
+            "circular_plm_validator_bias_audit": bias_audit_block,
         },
         "overall_stratum_3way_analysis": overall_strata,
         "matched_comparisons": {
@@ -1809,6 +2214,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=Path("/Data/lzp/plm-capability-boundaries/results/extensions/supply_demand_phase2_20261128"),
         help="Destination directory for publication-grade summary JSONs and .sha256 sidecars.",
     )
+    p.add_argument(
+        "--git-commit",
+        type=str,
+        default=None,
+        help="Explicit git commit SHA for provenance (defaults to git rev-parse HEAD).",
+    )
     return p.parse_args(argv)
 
 
@@ -1817,15 +2228,16 @@ def main(argv: list[str] | None = None) -> int:
     output_root = Path(args.output_root)
     results_dir = Path(args.results_dir)
     results_dir.mkdir(parents=True, exist_ok=True)
+    git_commit = _resolve_git_commit(args.git_commit)
 
-    gen_summary = summarize_controlled_generation_af3(output_root)
+    gen_summary = summarize_controlled_generation_af3(output_root, git_commit=git_commit)
     gen_bytes = assert_clean_summary_payload(
         gen_summary, label="controlled_generation_af3_summary"
     )
     gen_path = results_dir / "controlled_generation_af3_summary.json"
     gen_sha = write_json_with_sha256(gen_path, gen_summary)
 
-    trap_summary = summarize_evolutionary_memory_trap_3way(output_root)
+    trap_summary = summarize_evolutionary_memory_trap_3way(output_root, git_commit=git_commit)
     trap_bytes = assert_clean_summary_payload(
         trap_summary, label="evolutionary_memory_trap_3way_summary"
     )

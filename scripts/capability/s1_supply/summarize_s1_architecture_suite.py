@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import subprocess
 import sys
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -25,20 +28,66 @@ SUMMARY_SCHEMA = "s1_architecture_suite_summary"
 DEFAULT_CANONICAL_ROOT = Path("/Data/lzp/plm-capability-boundaries/output/canonical")
 
 
+def _resolve_git_commit(explicit: str | None = None) -> str:
+    if explicit and explicit.strip():
+        return explicit.strip()
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(REPO_ROOT),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        if out:
+            return out
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _compute_receipts_bundle_sha256(receipts: list[dict[str, Any]]) -> str:
+    h = hashlib.sha256()
+    for rec in sorted(receipts, key=lambda r: str(r.get("run_id", ""))):
+        rid = str(rec.get("run_id", ""))
+        st = str(rec.get("status", ""))
+        ep = str(rec.get("epochs_completed", ""))
+        tok = str(rec.get("tokens_seen", ""))
+        h.update(f"{rid}:{st}:{ep}:{tok}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
 def _estimate_onset_epochs(milestones: list[dict[str, Any]], pool_type: str) -> dict[str, float | None]:
-    """Estimate E_gen (50% peak universal bits) and E_mem (residual > 0.05 bits/res) from milestones."""
+    """Estimate E_gen, fixed-threshold E_takeoff_abs005 / W_abs005, and pure-random 5%-asymptote E_mem."""
     if not milestones:
-        return {"E_gen": None, "E_mem": None, "generalization_window_W": None}
+        return {
+            "E_gen": None,
+            "E_mem": None,
+            "E_takeoff_abs005": None,
+            "W_abs005": None,
+        }
 
     sorted_ms = sorted(milestones, key=lambda m: int(m.get("epoch", 0)))
     if pool_type == "pure_random":
-        e_mem: float | None = None
-        for m in sorted_ms:
-            bpp = float(m.get("c_eff_core", 0.0) or 0.0)
+        e_takeoff_abs005: float | None = None
+        bpps = [float(m.get("c_eff_core", 0.0) or 0.0) for m in sorted_ms]
+        for m, bpp in zip(sorted_ms, bpps):
             if bpp >= 0.05:
-                e_mem = float(m["epoch"])
+                e_takeoff_abs005 = float(m["epoch"])
                 break
-        return {"E_gen": None, "E_mem": e_mem, "generalization_window_W": None}
+        c_max = max(bpps) if bpps else 0.0
+        e_mem_rel05: float | None = None
+        if c_max > 0.10:
+            rel_thresh = 0.05 * c_max
+            for m, bpp in zip(sorted_ms, bpps):
+                if bpp >= rel_thresh:
+                    e_mem_rel05 = float(m["epoch"])
+                    break
+        return {
+            "E_gen": None,
+            "E_mem": e_mem_rel05,
+            "E_takeoff_abs005": e_takeoff_abs005,
+            "W_abs005": None,
+        }
 
     peak_univ = max(float(m.get("delta_h_univ_cal", m.get("delta_h_univ", 0.0)) or 0.0) for m in sorted_ms)
     e_gen: float | None = None
@@ -50,19 +99,24 @@ def _estimate_onset_epochs(milestones: list[dict[str, Any]], pool_type: str) -> 
                 e_gen = float(m["epoch"])
                 break
 
-    e_mem_s: float | None = None
+    e_takeoff_s: float | None = None
     for m in sorted_ms:
         dh_res = float(m.get("delta_h_res", 0.0) or 0.0)
         if dh_res >= 0.05:
-            e_mem_s = float(m["epoch"])
+            e_takeoff_s = float(m["epoch"])
             break
 
-    w_ratio = (
-        float(e_mem_s / e_gen)
-        if (e_gen is not None and e_gen > 0.0 and e_mem_s is not None)
+    w_abs005 = (
+        float(e_takeoff_s / e_gen)
+        if (e_gen is not None and e_gen > 0.0 and e_takeoff_s is not None)
         else None
     )
-    return {"E_gen": e_gen, "E_mem": e_mem_s, "generalization_window_W": w_ratio}
+    return {
+        "E_gen": e_gen,
+        "E_mem": None,
+        "E_takeoff_abs005": e_takeoff_s,
+        "W_abs005": w_abs005,
+    }
 
 
 def _dense_match_key(rec: dict[str, Any]) -> tuple[Any, ...] | None:
@@ -114,7 +168,11 @@ def _dense_match_key(rec: dict[str, Any]) -> tuple[Any, ...] | None:
     return (*required, muon_lr_scale, spec.get("mask_rate"))
 
 
-def summarize_architecture_receipts(receipts: list[dict[str, Any]]) -> dict[str, Any]:
+def summarize_architecture_receipts(
+    receipts: list[dict[str, Any]],
+    *,
+    git_commit: str | None = None,
+) -> dict[str, Any]:
     """Summarize completed architecture receipts and compute deltas vs unique matched dense baselines."""
     rows: list[dict[str, Any]] = []
     keyed_rows: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
@@ -271,6 +329,9 @@ def summarize_architecture_receipts(receipts: list[dict[str, Any]]) -> dict[str,
 
     summary = {
         "schema": SUMMARY_SCHEMA,
+        "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "git_commit": _resolve_git_commit(git_commit),
+        "bundle_sha256": _compute_receipts_bundle_sha256(receipts),
         "n_completed_runs": len(rows),
         "counts_by_family": {k: len(v) for k, v in sorted(by_family.items())},
         "runs": rows,
@@ -295,6 +356,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Output summary JSON path (+ .sha256 sidecar).",
     )
+    p.add_argument("--git-commit", type=str, default=None)
     return p.parse_args()
 
 
@@ -323,7 +385,7 @@ def main() -> None:
             if isinstance(doc, dict) and doc.get("schema") == ARCH_RUN_RECEIPT_SCHEMA:
                 receipts.append(doc)
 
-    summary = summarize_architecture_receipts(receipts)
+    summary = summarize_architecture_receipts(receipts, git_commit=args.git_commit)
     out_path = (
         args.out_json.resolve()
         if args.out_json is not None

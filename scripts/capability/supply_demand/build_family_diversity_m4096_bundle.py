@@ -44,12 +44,12 @@ from src.capability.supply_demand.corpus import (  # noqa: E402
     _trim_records_to_token_budget,
     atomic_write_gzip_json,
     atomic_write_json_with_sha256,
+    cath_topology_of,
     iter_uniref50_fasta,
     load_single_cath_mapping_tsv,
     load_swissprot_entry_to_accession,
     package_megascale_benchmark,
     package_proteingym_benchmark,
-    package_unseen_fold_contacts,
     save_packed_split_npz,
     seq_sha256,
 )
@@ -62,6 +62,8 @@ from src.capability.supply_demand.spec import (  # noqa: E402
 
 M_DIVERSITY_ARMS: tuple[int, ...] = (64, 128, 256, 512, 1024, 2048, 4096)
 PFAM_RE = re.compile(r"^PF\d{5}$")
+CATH_T_RE = re.compile(r"^\d+\.\d+\.\d+$")
+HOLDOUT_SPLIT_MODES: tuple[str, ...] = ("unseen_pfam", "true_unseen_fold")
 FAMILY_DIVERSITY_MANIFEST_SCHEMA = "stage2_p2_family_diversity_m4096_manifest_v1"
 FAMILY_DIVERSITY_FIT_SCHEMA = "stage2_p2_family_diversity_scaling_fit_v1"
 
@@ -169,6 +171,61 @@ def load_pfam_table_tsv(path: Path) -> tuple[dict[str, str], set[str]]:
     return {a: p for a, p in acc_to_pf.items() if p is not None}, set(acc_to_pf.keys())
 
 
+def load_accession_to_cath_topology_map(
+    *,
+    cath_parquet: Path | None = None,
+    cath_tsv: Path | None = None,
+) -> dict[str, str]:
+    """Load UniProt accession -> CATH ``C.A.T`` topology mapping for topology-disjoint holdouts.
+
+    Combines ``cath_superfamily.tsv`` (when present) and ``uniref50_cath_l50_384.parquet`` (when present).
+    Accessions mapping to multiple distinct ``C.A.T`` topologies are marked ``"MULTI_TOPOLOGY"`` so
+    multi-domain bridge proteins cannot leak across a ``true_unseen_fold`` boundary.
+    """
+    acc_to_t: dict[str, str] = {}
+
+    def _record(acc: str, topo: str) -> None:
+        if not acc or not CATH_T_RE.match(topo):
+            return
+        prev = acc_to_t.get(acc)
+        if prev is None:
+            acc_to_t[acc] = topo
+        elif prev != topo:
+            acc_to_t[acc] = "MULTI_TOPOLOGY"
+
+    if cath_tsv is not None and cath_tsv.is_file():
+        opener = gzip.open if cath_tsv.suffix == ".gz" else open
+        with opener(cath_tsv, "rt", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) < 2 or parts[0].lower() in ("uniprot", "accession"):
+                    continue
+                sf = parts[1].strip()
+                if sf.count(".") == 3:
+                    try:
+                        _record(parts[0].strip(), cath_topology_of(sf))
+                    except ValueError:
+                        continue
+
+    if cath_parquet is not None and cath_parquet.is_file():
+        import pyarrow.parquet as pq
+
+        tbl = pq.read_table(cath_parquet, columns=["accession", "cath_t", "is_multidomain"])
+        for acc, ct, is_m in zip(
+            tbl["accession"].to_pylist(),
+            tbl["cath_t"].to_pylist(),
+            tbl["is_multidomain"].to_pylist(),
+        ):
+            if not acc:
+                continue
+            if is_m:
+                acc_to_t[str(acc)] = "MULTI_TOPOLOGY"
+            elif ct:
+                _record(str(acc), str(ct))
+
+    return acc_to_t
+
+
 def build_pfam_diversity_splits(
     records: Sequence[AnnotatedSequence],
     *,
@@ -181,12 +238,24 @@ def build_pfam_diversity_splits(
     excluded_seq_hashes: set[str] | None = None,
     seed: int = 20261128,
     rel_tol: float = 0.002,
+    holdout_mode: str = "unseen_pfam",
+    pfam_to_cath_topologies: Mapping[str, set[str]] | None = None,
 ) -> dict[str, Any]:
     """Construct nested iso-token arms ``M in {64, 128, 256, 512, 1024, 2048, 4096}`` with >=500 unseen families.
 
-    Uses ``AnnotatedSequence.cath_h`` to carry the Pfam family ID (and ``cath_t`` for Pfam clan/family)
-    so the resulting bundle is 100% compatible with ``Stage2Bundle``.
+    Supports two explicit holdout regimes via ``holdout_mode``:
+      - ``"unseen_pfam"`` (legacy default): ``AnnotatedSequence.cath_h`` carries the Pfam family ID
+        (and ``cath_t`` carries ``pf`` when CATH topology annotations are not supplied), guaranteeing
+        zero shared Pfam family with training (``eval_unseen_pfam``, stored in ``eval_unseen_fold.npz``
+        for ``Stage2Bundle`` schema compatibility) while permitting distant Pfam families in the same
+        fold/clan to share a CATH ``C.A.T`` topology.
+      - ``"true_unseen_fold"``: additionally enforces strict zero CATH ``C.A.T`` topology overlap
+        between held-out families/sequences and all ``train_eligible_fams[:max_arm_m]`` training
+        families, purging multi-topology bridge proteins and any Pfam family sharing a ``C.A.T``
+        topology with training.
     """
+    if holdout_mode not in HOLDOUT_SPLIT_MODES:
+        raise ValueError(f"Unsupported holdout_mode {holdout_mode!r}; expected one of {HOLDOUT_SPLIT_MODES}")
     rng = np.random.default_rng(int(seed))
     excl = excluded_seq_hashes or set()
 
@@ -215,24 +284,68 @@ def build_pfam_diversity_splits(
     shuffled_fams = list(eligible_fams)
     rng.shuffle(shuffled_fams)
 
-    # Hold out >= min_unseen_families disjoint families for eval_unseen_fold
-    unseen_fams: list[str] = []
-    unseen_pool: list[AnnotatedSequence] = []
-    train_eligible_fams: list[str] = []
-    for fam in shuffled_fams:
-        if len(unseen_fams) < int(min_unseen_families) or len(unseen_pool) < int(n_unseen_eval):
-            # Reserve deep families for training so M=64 can easily reach 5M tokens
-            if len(by_fam[fam]) <= 256 or len(shuffled_fams) - len(train_eligible_fams) <= int(min_unseen_families):
+    if holdout_mode == "true_unseen_fold":
+        fam_topos: dict[str, set[str]] = defaultdict(set)
+        fam_has_multitopo: set[str] = set()
+        if pfam_to_cath_topologies is not None:
+            for pf_k, topos in pfam_to_cath_topologies.items():
+                fam_topos[pf_k].update(t for t in topos if CATH_T_RE.match(t))
+        for fam, recs_f in by_fam.items():
+            for r in recs_f:
+                if r.cath_t == "MULTI_TOPOLOGY":
+                    fam_has_multitopo.add(fam)
+                elif CATH_T_RE.match(r.cath_t):
+                    fam_topos[fam].add(r.cath_t)
+
+        # First lock the top max_arm_m deepest families for nested training arms, then hold out
+        # strictly CATH-T-disjoint single-topology families so zero C.A.T overlap can occur.
+        by_depth = sorted(shuffled_fams, key=lambda f: (-len(by_fam[f]), f))
+        train_eligible_fams = by_depth[:max_arm_m]
+        train_cath_topos: set[str] = set()
+        for fam in train_eligible_fams:
+            train_cath_topos.update(fam_topos.get(fam, set()))
+        locked_train_set = set(train_eligible_fams)
+
+        unseen_fams = []
+        unseen_pool = []
+        for fam in shuffled_fams:
+            if fam in locked_train_set or fam in fam_has_multitopo:
+                continue
+            f_ts = fam_topos.get(fam, set())
+            if f_ts and not f_ts.isdisjoint(train_cath_topos):
+                continue
+            clean_recs = [
+                r
+                for r in by_fam[fam]
+                if r.cath_t != "MULTI_TOPOLOGY"
+                and (not CATH_T_RE.match(r.cath_t) or r.cath_t not in train_cath_topos)
+            ]
+            if len(clean_recs) < 2:
+                continue
+            by_fam[fam] = clean_recs
+            if len(unseen_fams) < int(min_unseen_families) or len(unseen_pool) < int(n_unseen_eval):
                 unseen_fams.append(fam)
-                unseen_pool.extend(by_fam[fam])
+                unseen_pool.extend(clean_recs)
+    else:
+        # Legacy unseen_pfam mode: hold out >= min_unseen_families Pfam-disjoint families
+        unseen_fams = []
+        unseen_pool = []
+        train_eligible_fams = []
+        for fam in shuffled_fams:
+            if len(unseen_fams) < int(min_unseen_families) or len(unseen_pool) < int(n_unseen_eval):
+                # Reserve deep families for training so M=64 can easily reach 5M tokens
+                if len(by_fam[fam]) <= 256 or len(shuffled_fams) - len(train_eligible_fams) <= int(min_unseen_families):
+                    unseen_fams.append(fam)
+                    unseen_pool.extend(by_fam[fam])
+                else:
+                    train_eligible_fams.append(fam)
             else:
                 train_eligible_fams.append(fam)
-        else:
-            train_eligible_fams.append(fam)
 
     if len(unseen_fams) < int(min_unseen_families):
         raise ValueError(
-            f"Could not hold out {min_unseen_families} unseen families (got {len(unseen_fams)})"
+            f"Could not hold out {min_unseen_families} unseen families under holdout_mode={holdout_mode!r} "
+            f"(got {len(unseen_fams)})"
         )
     unseen_fam_set = set(unseen_fams)
 
@@ -342,6 +455,7 @@ def build_pfam_diversity_splits(
         }
 
     return {
+        "holdout_mode": holdout_mode,
         "unseen_families": sorted(unseen_fam_set),
         "eval_unseen_fold": eval_unseen_fold,
         "arms": arms,
@@ -592,6 +706,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--n-unseen-eval", type=int, default=2048)
     p.add_argument("--n-homolog-eval", type=int, default=1024)
     p.add_argument("--seed", type=int, default=20261128)
+    p.add_argument(
+        "--holdout-mode",
+        choices=HOLDOUT_SPLIT_MODES,
+        default="unseen_pfam",
+        help="Holdout isolation mode: legacy Pfam-disjoint 'unseen_pfam' or CATH-T topology-disjoint 'true_unseen_fold'.",
+    )
+    p.add_argument(
+        "--cath-parquet",
+        type=Path,
+        default=None,
+        help="Optional UniRef50 CATH parquet (e.g. output/stage2_cache/uniref50_cath_l50_384.parquet) for CATH C.A.T annotation.",
+    )
     p.add_argument("--reuse-benchmarks-from", type=Path, default=None)
     p.add_argument("--skip-benchmarks", action="store_true")
     p.add_argument("--fit-runs-dir", type=Path, default=None, help="Run M_min & K_spec(M) fitter on completed runs/.")
@@ -659,6 +785,15 @@ def main(argv: list[str] | None = None) -> int:
         for s in pd.read_csv(pg_ref)["target_seq"].dropna():
             excl_hashes.add(seq_sha256(str(s)))
 
+    acc_to_cath_t: dict[str, str] = {}
+    if args.holdout_mode == "true_unseen_fold" or args.cath_parquet is not None:
+        default_parquet = args.cath_parquet or (data_root / "output/stage2_cache/uniref50_cath_l50_384.parquet")
+        default_cath_tsv = data_root / "data/interpro/cath_superfamily.tsv"
+        acc_to_cath_t = load_accession_to_cath_topology_map(
+            cath_parquet=default_parquet if default_parquet.is_file() else None,
+            cath_tsv=default_cath_tsv if default_cath_tsv.is_file() else None,
+        )
+
     rng = np.random.default_rng(int(args.seed))
     fam_res: dict[str, list[AnnotatedSequence]] = defaultdict(list)
     fam_seen: dict[str, int] = defaultdict(int)
@@ -670,7 +805,12 @@ def main(argv: list[str] | None = None) -> int:
             continue
         fam_seen[pf] += 1
         bucket = fam_res[pf]
-        rec = AnnotatedSequence(seq_id=cid, sequence=seq, cath_h=pf, cath_t=pf)
+        # NOTE: In legacy `unseen_pfam` mode (without CATH topology map), `cath_t=pf` stores the Pfam ID
+        # for Stage2Bundle compatibility and only guarantees Pfam-family disjointness (`eval_unseen_pfam`),
+        # NOT CATH C.A.T fold disjointness. When `acc_to_cath_t` is loaded (required for `true_unseen_fold`),
+        # `cath_t` stores the resolved CATH C.A.T topology (or `""` if unannotated / `"MULTI_TOPOLOGY"`).
+        resolved_cath_t = acc_to_cath_t.get(acc, "") if acc_to_cath_t else pf
+        rec = AnnotatedSequence(seq_id=cid, sequence=seq, cath_h=pf, cath_t=resolved_cath_t)
         if len(bucket) < int(args.max_seqs_per_family):
             bucket.append(rec)
         else:
@@ -689,9 +829,21 @@ def main(argv: list[str] | None = None) -> int:
         n_homolog_eval=int(args.n_homolog_eval),
         excluded_seq_hashes=excl_hashes,
         seed=int(args.seed),
+        holdout_mode=str(args.holdout_mode),
     )
 
     unf_meta = save_packed_split_npz(splits_dir / "eval_unseen_fold.npz", splits["eval_unseen_fold"])
+    splits_manifest: dict[str, Any] = {"eval_unseen_fold": unf_meta}
+    if args.holdout_mode == "unseen_pfam":
+        pfam_holdout_meta = save_packed_split_npz(
+            splits_dir / "eval_unseen_pfam.npz", splits["eval_unseen_fold"]
+        )
+        splits_manifest["eval_unseen_pfam"] = pfam_holdout_meta
+    else:
+        true_uf_meta = save_packed_split_npz(
+            splits_dir / "eval_true_unseen_fold.npz", splits["eval_unseen_fold"]
+        )
+        splits_manifest["eval_true_unseen_fold"] = true_uf_meta
     arms_manifest: dict[str, Any] = {}
     for arm_id, arm in splits["arms"].items():
         tr_meta = save_packed_split_npz(splits_dir / f"train_{arm_id}.npz", arm["train"])
@@ -762,13 +914,15 @@ def main(argv: list[str] | None = None) -> int:
     bundle_manifest = {
         "schema": BUNDLE_SCHEMA,
         "knob": "p2_pfam_family_diversity_m64_to_m4096",
+        "holdout_split_mode": str(args.holdout_mode),
         "created_utc": _now_utc(),
         "seed": int(args.seed),
         "target_unique_tokens": int(args.target_tokens),
         "n_unseen_families": len(splits["unseen_families"]),
         "unseen_families": splits["unseen_families"],
-        "fold_disjointness_verified": True,
-        "splits": {"eval_unseen_fold": unf_meta},
+        "pfam_disjointness_verified": True,
+        "fold_disjointness_verified": bool(args.holdout_mode == "true_unseen_fold"),
+        "splits": splits_manifest,
         "arms": arms_manifest,
         "benchmarks": benchmarks_manifest,
         "build_wall_sec": round(time.perf_counter() - t0, 2),

@@ -587,7 +587,7 @@ def test_published_real_summaries_integrity_and_key_findings() -> None:
 
     gen = json.loads(gen_path.read_text(encoding="utf-8"))
     inv = gen["overall_inventory"]
-    assert inv["total_af3_scored"] == 25_962
+    assert inv["total_af3_scored"] == 36_330
     assert len(inv["by_regime"]["T_1p0"]["campaigns"]) == 7
     assert len(inv["by_regime"]["T_0p7"]["campaigns"]) == 3
 

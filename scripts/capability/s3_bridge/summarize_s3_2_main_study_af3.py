@@ -13,6 +13,7 @@ import argparse
 import gzip
 import json
 import math
+import subprocess
 import sys
 import time
 from collections import defaultdict
@@ -28,18 +29,43 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.capability.supply_demand.corpus import atomic_write_json_with_sha256
+from src.capability.supply_demand.corpus import atomic_write_json_with_sha256, sha256_file
 from src.capability.supply_demand.generation_eval import (
     CONFIDENT_MIN_PLDDT,
     CONFIDENT_MIN_PTM,
     REGULAR_SEQUENCE_MIN_H_BITS,
 )
+from src.capability.supply_demand.spec import assert_no_forbidden_infra_strings
 
 S3_2_SUMMARY_SCHEMA = "s3_2_main_study_af3_summary_v1"
 
 
 def _now_utc() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _resolve_git_commit(explicit: str | None = None) -> str:
+    if explicit and explicit.strip():
+        return explicit.strip()
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(REPO_ROOT),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        if out:
+            return out
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _resolve_bundle_sha256(bundle_dir: Path) -> str | None:
+    for cand in (bundle_dir / "manifest.json", bundle_dir / "provenance_index.jsonl.gz"):
+        if cand.is_file():
+            return sha256_file(cand)
+    return None
 
 
 def _safe_corr(x: Sequence[float], y: Sequence[float]) -> tuple[float | None, float | None]:
@@ -55,8 +81,53 @@ def _safe_corr(x: Sequence[float], y: Sequence[float]) -> tuple[float | None, fl
     return (sr if math.isfinite(sr) else None), (pr if math.isfinite(pr) else None)
 
 
+def _ingest_af3_score_record(doc: dict[str, Any], by_sha: dict[str, dict[str, Any]]) -> None:
+    sha = str(doc.get("sequence_sha256") or "").strip().lower()
+    plddt = (
+        doc.get("plddt")
+        if doc.get("plddt") is not None
+        else (doc.get("af3_plddt") if doc.get("af3_plddt") is not None else doc.get("mean_atom_plddt"))
+    )
+    ptm = doc.get("ptm") if doc.get("ptm") is not None else doc.get("af3_ptm")
+    if len(sha) != 64 or plddt is None or ptm is None:
+        return
+    plddt_f = float(plddt)
+    ptm_f = float(ptm)
+    if not (math.isfinite(plddt_f) and math.isfinite(ptm_f)):
+        return
+    mean_ca = doc.get("mean_ca_plddt") if doc.get("mean_ca_plddt") is not None else doc.get("af3_mean_ca_plddt")
+    rank_s = doc.get("ranking_score") if doc.get("ranking_score") is not None else doc.get("af3_ranking_score")
+    frac_d = (
+        doc.get("fraction_disordered")
+        if doc.get("fraction_disordered") is not None
+        else doc.get("af3_fraction_disordered")
+    )
+    has_cl = doc.get("has_clash") if doc.get("has_clash") is not None else doc.get("af3_has_clash")
+    by_sha[sha] = {
+        "plddt": plddt_f,
+        "mean_ca_plddt": float(mean_ca) if mean_ca is not None else plddt_f,
+        "ptm": ptm_f,
+        "ranking_score": float(rank_s) if rank_s is not None else ptm_f,
+        "fraction_disordered": float(frac_d) if frac_d is not None else None,
+        "has_clash": has_cl,
+    }
+
+
 def _load_all_af3_scores_for_bundle(bundle_dir: Path, extra_dirs: Sequence[Path] = ()) -> dict[str, dict[str, Any]]:
     by_sha: dict[str, dict[str, Any]] = {}
+    joined_gz = bundle_dir / "provenance_joined_af3.jsonl.gz"
+    if joined_gz.is_file():
+        with gzip.open(joined_gz, "rt", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    doc = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(doc, dict):
+                    _ingest_af3_score_record(doc, by_sha)
+
     candidates: list[Path] = []
     cached = bundle_dir / "already_scored_af3_cache.jsonl"
     if cached.is_file():
@@ -71,7 +142,8 @@ def _load_all_af3_scores_for_bundle(bundle_dir: Path, extra_dirs: Sequence[Path]
             candidates.extend(sorted(ed.rglob("af3_scores*.jsonl")))
 
     for fp in candidates:
-        with fp.open("r", encoding="utf-8", errors="replace") as fh:
+        opener = gzip.open if fp.name.endswith(".gz") else open
+        with opener(fp, "rt", encoding="utf-8", errors="replace") as fh:  # type: ignore[call-overload]
             for line in fh:
                 if not line.strip():
                     continue
@@ -79,25 +151,8 @@ def _load_all_af3_scores_for_bundle(bundle_dir: Path, extra_dirs: Sequence[Path]
                     doc = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                sha = str(doc.get("sequence_sha256") or "").strip().lower()
-                plddt = doc.get("plddt") if doc.get("plddt") is not None else doc.get("mean_atom_plddt")
-                ptm = doc.get("ptm")
-                if len(sha) != 64 or plddt is None or ptm is None:
-                    continue
-                plddt_f = float(plddt)
-                ptm_f = float(ptm)
-                if not (math.isfinite(plddt_f) and math.isfinite(ptm_f)):
-                    continue
-                by_sha[sha] = {
-                    "plddt": plddt_f,
-                    "mean_ca_plddt": float(doc["mean_ca_plddt"]) if doc.get("mean_ca_plddt") is not None else plddt_f,
-                    "ptm": ptm_f,
-                    "ranking_score": float(doc["ranking_score"]) if doc.get("ranking_score") is not None else ptm_f,
-                    "fraction_disordered": (
-                        float(doc["fraction_disordered"]) if doc.get("fraction_disordered") is not None else None
-                    ),
-                    "has_clash": doc.get("has_clash"),
-                }
+                if isinstance(doc, dict):
+                    _ingest_af3_score_record(doc, by_sha)
     return by_sha
 
 
@@ -180,12 +235,15 @@ def _aggregate_group(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     if both_pass:
         a_pass = np.asarray([a for a, _ in both_pass], dtype=bool)
         e_pass = np.asarray([e for _, e in both_pass], dtype=bool)
+        discordance_rate = float(np.mean(e_pass & (~a_pass)))
+        out["esmfold2_pass_af3_fail_discordance_rate"] = discordance_rate
         out["esmfold2_pass_rate_comparison"] = {
             "n_paired": len(both_pass),
             "af3_pass_rate": float(np.mean(a_pass)),
             "legacy_esmfold2_pass_rate": float(np.mean(e_pass)),
             "exact_agreement_rate": float(np.mean(a_pass == e_pass)),
-            "esmfold2_false_positive_rate_vs_af3": float(np.mean(e_pass & (~a_pass))),
+            "esmfold2_pass_af3_fail_discordance_rate": discordance_rate,
+            "esmfold2_false_positive_rate_vs_af3": discordance_rate,
             "af3_rescued_rate_over_esmfold2": float(np.mean(a_pass & (~e_pass))),
         }
     return out
@@ -198,6 +256,7 @@ def summarize_s3_2_main_study_af3(
     results_out_json: Path | None = None,
     extra_af3_dirs: Sequence[Path] = (),
     write_joined_jsonl_gz: bool = True,
+    git_commit: str | None = None,
 ) -> dict[str, Any]:
     """Join completed AF3 scores onto provenance records and emit full Section 3.2 summary."""
     t0 = time.perf_counter()
@@ -248,6 +307,8 @@ def summarize_s3_2_main_study_af3(
     summary = {
         "schema": S3_2_SUMMARY_SCHEMA,
         "generated_utc": _now_utc(),
+        "git_commit": _resolve_git_commit(git_commit),
+        "bundle_sha256": _resolve_bundle_sha256(bundle_dir),
         "counts": {
             "n_total_records": len(all_rows),
             "n_records_af3_scored": sum(1 for r in all_rows if r["af3_plddt"] is not None),
@@ -262,6 +323,7 @@ def summarize_s3_2_main_study_af3(
         "wall_sec": round(time.perf_counter() - t0, 2),
     }
 
+    assert_no_forbidden_infra_strings(summary, label="s3_2_main_study_af3_summary")
     digest = atomic_write_json_with_sha256(out_json, summary)
     print(
         f"[summarize_s3_2] Done in {summary['wall_sec']:.1f}s: "
@@ -289,6 +351,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--results-out-json", type=Path, default=None)
     p.add_argument("--extra-af3-dir", type=Path, action="append", default=[])
     p.add_argument("--no-joined-jsonl", action="store_true")
+    p.add_argument("--git-commit", type=str, default=None)
     return p.parse_args(argv)
 
 
@@ -300,6 +363,7 @@ def main(argv: list[str] | None = None) -> int:
         results_out_json=args.results_out_json,
         extra_af3_dirs=args.extra_af3_dir,
         write_joined_jsonl_gz=not args.no_joined_jsonl,
+        git_commit=args.git_commit,
     )
     return 0
 

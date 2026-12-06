@@ -12,12 +12,16 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import subprocess
 import sys
 from typing import Any
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
@@ -513,25 +517,371 @@ def generate_all_s1_queues(canonical_root: Path, *, seed: int = 20261129) -> dic
     return summary
 
 
-def summarize_s1_runs_dir(runs_dir: Path, out_json: Path) -> dict[str, Any]:
+def _resolve_git_commit(explicit: str | None = None) -> str:
+    if explicit and explicit.strip():
+        return explicit.strip()
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(REPO_ROOT),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        if out:
+            return out
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _log_interp_threshold_epoch(
+    epochs: np.ndarray,
+    vals: np.ndarray,
+    threshold: float,
+) -> tuple[float | None, bool]:
+    """Return ``(epoch_crossing, is_lower_bound)`` via log-epoch interpolation."""
+    if epochs.size == 0:
+        return None, False
+    for i, val in enumerate(vals):
+        if float(val) >= threshold:
+            if i == 0:
+                return round(float(epochs[0]), 4), False
+            denom = max(1e-9, float(vals[i] - vals[i - 1]))
+            frac = min(max((threshold - float(vals[i - 1])) / denom, 0.0), 1.0)
+            ep_c = math.exp(math.log(max(1e-6, float(epochs[i - 1]))) + frac * (math.log(max(1e-6, float(epochs[i]))) - math.log(max(1e-6, float(epochs[i - 1])))))
+            return round(float(ep_c), 4), False
+    return round(float(epochs[-1]), 4), True
+
+
+def _compute_deduplicated_write_dynamics(doc: dict[str, Any]) -> dict[str, Any]:
+    """Separate pure-random 5%-asymptote ``E_mem``/``W`` from fixed-threshold ``E_takeoff_abs005``/``W_abs005``."""
+    wd_raw = dict(doc.get("write_dynamics") or {})
+    pool_kind = str(doc.get("pool_kind") or "")
+    traj = [pt for pt in (doc.get("trajectory") or []) if isinstance(pt, dict) and isinstance(pt.get("three_tier"), dict)]
+    traj.sort(key=lambda p: float(p.get("epoch", 0.0)))
+
+    epochs = np.asarray([float(p["epoch"]) for p in traj], dtype=np.float64)
+    cs = doc.get("corpus_stats") or {}
+    pb = doc.get("parameter_breakdown") or {}
+    n_train_tokens = float(cs.get("n_train_tokens", (doc.get("run_spec") or {}).get("d_tokens", 0)) or 0.0)
+    n_params_core = max(1, int(pb.get("n_params_core", pb.get("n_params_non_embedding", 1)) or 1))
+
+    out: dict[str, Any] = {
+        k: v
+        for k, v in wd_raw.items()
+        if k not in ("E_mem", "E_mem_is_lower_bound", "W")
+    }
+
+    if pool_kind.startswith("pure_random"):
+        tot_abs = np.asarray(
+            [max(0.0, float(p["three_tier"].get("total_absorbed_bits_per_res", 0.0) or 0.0)) for p in traj],
+            dtype=np.float64,
+        )
+        bpp_curve = tot_abs * n_train_tokens / float(n_params_core) if epochs.size > 0 else np.zeros(0, dtype=np.float64)
+        e_abs005, lb_abs005 = _log_interp_threshold_epoch(epochs, bpp_curve, 0.05)
+        peak_bpp = float(np.max(bpp_curve)) if bpp_curve.size > 0 else float(wd_raw.get("peak_c_eff_core_bits_per_param") or 0.0)
+        if peak_bpp > 0.10 and bpp_curve.size > 0:
+            e_mem_rel, lb_rel = _log_interp_threshold_epoch(epochs, bpp_curve, 0.05 * peak_bpp)
+        else:
+            e_mem_rel, lb_rel = None, False
+        out["E_gen"] = None
+        out["E_mem"] = e_mem_rel
+        out["E_mem_is_lower_bound"] = lb_rel
+        out["W"] = None
+        out["E_takeoff_abs005"] = e_abs005
+        out["E_takeoff_abs005_is_lower_bound"] = lb_abs005
+        out["W_abs005"] = None
+        return out
+
+    # Structured / synthetic / natural pools: E_mem & W (5%-of-pure-random-asymptote) are undefined;
+    # fixed absolute residual takeoff (0.05 bits/res) is reported strictly as E_takeoff_abs005 & W_abs005.
+    e_gen = wd_raw.get("E_gen")
+    r_vals = np.asarray([float(p["three_tier"].get("delta_h_res", 0.0) or 0.0) for p in traj], dtype=np.float64)
+    if epochs.size > 0:
+        e_abs005, lb_abs005 = _log_interp_threshold_epoch(epochs, r_vals, 0.05)
+    else:
+        e_abs005, lb_abs005 = None, False
+    w_abs005 = (
+        round(float(e_abs005) / max(1e-6, float(e_gen)), 4)
+        if (e_abs005 is not None and e_gen is not None and float(e_gen) > 0.0)
+        else None
+    )
+    out["E_gen"] = e_gen
+    out["E_mem"] = None
+    out["W"] = None
+    out["E_takeoff_abs005"] = e_abs005
+    out["E_takeoff_abs005_is_lower_bound"] = lb_abs005
+    out["W_abs005"] = w_abs005
+    if wd_raw.get("E_mem") is not None:
+        out["E_takeoff_abs010"] = wd_raw.get("E_mem")
+        out["E_takeoff_abs010_is_lower_bound"] = wd_raw.get("E_mem_is_lower_bound")
+        out["W_abs010"] = wd_raw.get("W")
+    return out
+
+
+def _extract_terminal_endpoint_metrics(doc: dict[str, Any]) -> dict[str, float | None]:
+    """Extract strictly the single terminal ``final_eval`` metrics of one independent run."""
+    fe = doc.get("final_eval") or {}
+    tt = fe.get("three_tier") or {}
+    wd = doc.get("write_dynamics") or {}
+    ddg = fe.get("downstream_ddg") or {}
+    seen_ddg = (ddg.get("seen_family") or {}).get("mean_spearman_rho")
+    unseen_ddg = (ddg.get("unseen_family") or {}).get("mean_spearman_rho")
+
+    def _f(v: Any) -> float | None:
+        if isinstance(v, (int, float)) and math.isfinite(float(v)):
+            return float(v)
+        return None
+
+    return {
+        "delta_h_univ_cal": _f(tt.get("delta_h_univ_cal")),
+        "delta_h_univ": _f(tt.get("delta_h_univ")),
+        "Delta_cal": _f(tt.get("Delta_cal")),
+        "delta_h_spec": _f(tt.get("delta_h_spec")),
+        "delta_h_res": _f(tt.get("delta_h_res")),
+        "c_eff_core_bits_per_param": _f(wd.get("final_c_eff_core_bits_per_param")),
+        "seen_ddg_spearman": _f(seen_ddg),
+        "unseen_ddg_spearman": _f(unseen_ddg),
+    }
+
+
+def _paired_endpoint_bootstrap_ci(
+    diffs: list[float],
+    *,
+    n_boot: int = 2000,
+    seed: int = 20261203,
+) -> dict[str, Any]:
+    """Non-parametric paired bootstrap 95% CI & exact sign-flip p-value over independent model pairs."""
+    arr = np.asarray(diffs, dtype=np.float64)
+    n = int(arr.size)
+    if n == 0:
+        return {"n_pairs": 0, "mean_diff": None, "ci95_low": None, "ci95_high": None}
+    mean_d = float(np.mean(arr))
+    med_d = float(np.median(arr))
+    if n == 1:
+        return {
+            "n_pairs": 1,
+            "mean_diff": round(mean_d, 6),
+            "median_diff": round(med_d, 6),
+            "bootstrap_se": 0.0,
+            "ci95_low": round(mean_d, 6),
+            "ci95_high": round(mean_d, 6),
+            "exact_sign_flip_p_two_sided": 1.0,
+        }
+    rng = np.random.default_rng(int(seed))
+    idx = rng.integers(0, n, size=(int(n_boot), n))
+    boot_means = np.mean(arr[idx], axis=1)
+    se = float(np.std(boot_means, ddof=1))
+    lo, hi = np.percentile(boot_means, [2.5, 97.5])
+
+    # Exact Rademacher sign-flip two-sided test when n <= 16, else Monte Carlo sign-flip
+    if n <= 16:
+        signs = np.asarray(
+            [[1.0 if ((mask >> j) & 1) == 0 else -1.0 for j in range(n)] for mask in range(1 << n)],
+            dtype=np.float64,
+        )
+        null_means = np.abs(signs @ arr) / float(n)
+        p_val = float(np.mean(null_means >= abs(mean_d) - 1e-15))
+    else:
+        flips = rng.choice(np.asarray([-1.0, 1.0]), size=(10000, n))
+        null_means = np.abs(np.mean(flips * arr[None, :], axis=1))
+        p_val = float((1 + np.sum(null_means >= abs(mean_d) - 1e-15)) / 10001.0)
+
+    return {
+        "n_pairs": n,
+        "mean_diff": round(mean_d, 6),
+        "median_diff": round(med_d, 6),
+        "bootstrap_se": round(se, 6),
+        "ci95_low": round(float(lo), 6),
+        "ci95_high": round(float(hi), 6),
+        "exact_sign_flip_p_two_sided": round(p_val, 6),
+    }
+
+
+def compute_s1_2_endpoint_paired_contrasts(
+    docs: list[dict[str, Any]],
+    *,
+    baseline_docs: list[dict[str, Any]] | None = None,
+    n_boot: int = 2000,
+    seed: int = 20261203,
+) -> dict[str, Any] | None:
+    """Compute S1.2 precision, optimizer, and weight-decay paired CIs strictly on terminal ``final_eval`` endpoints."""
+    s12_docs = [d for d in docs if str(d.get("suite")) == "s1_2_optimizer"]
+    if not s12_docs:
+        return None
+
+    all_pool = list(s12_docs) + list(baseline_docs or [])
+    by_cond: dict[tuple[str, str, str, float, int, int], dict[tuple[str, str], dict[str, Any]]] = {}
+    for d in all_pool:
+        rs = d.get("run_spec") or {}
+        if rs.get("vocab_fusion_arm", "v20_baseline") != "v20_baseline":
+            continue
+        if float(rs.get("cond_drop_prob", 0.0) or 0.0) != 0.0 or rs.get("cond_modality", "none") != "none":
+            continue
+        cond_key = (
+            str(d.get("pool_kind")),
+            str(rs.get("optimizer")),
+            str(rs.get("precision")),
+            round(float(rs.get("weight_decay", 0.01)), 6),
+            int(rs.get("d_tokens", 0) or 0),
+            int(rs.get("max_epochs", 0) or 0),
+        )
+        pair_key = (str(rs.get("objective")), str(rs.get("scale_id")))
+        bucket = by_cond.setdefault(cond_key, {})
+        # Prefer explicit s1_2 receipt if duplicate exists, otherwise s1_1 matched baseline
+        if pair_key not in bucket or str(d.get("suite")) == "s1_2_optimizer":
+            bucket[pair_key] = d
+
+    contrast_defs = [
+        (
+            "precision_fp32_strict_vs_bf16",
+            ("synthetic_gt_100m", "adamw", "fp32_strict", 0.01, 25_000_000, 80),
+            ("synthetic_gt_100m", "adamw", "bf16", 0.01, 25_000_000, 80),
+        ),
+        (
+            "optimizer_muon_vs_adamw",
+            ("synthetic_gt_100m", "muon", "bf16", 0.01, 25_000_000, 80),
+            ("synthetic_gt_100m", "adamw", "bf16", 0.01, 25_000_000, 80),
+        ),
+        (
+            "weight_decay_0p0_vs_0p01",
+            ("synthetic_gt_100m", "adamw", "bf16", 0.0, 25_000_000, 80),
+            ("synthetic_gt_100m", "adamw", "bf16", 0.01, 25_000_000, 80),
+        ),
+        (
+            "weight_decay_0p1_vs_0p01",
+            ("synthetic_gt_100m", "adamw", "bf16", 0.1, 25_000_000, 80),
+            ("synthetic_gt_100m", "adamw", "bf16", 0.01, 25_000_000, 80),
+        ),
+        (
+            "weight_decay_0p1_vs_0p0",
+            ("synthetic_gt_100m", "adamw", "bf16", 0.1, 25_000_000, 80),
+            ("synthetic_gt_100m", "adamw", "bf16", 0.0, 25_000_000, 80),
+        ),
+    ]
+
+    metrics_list = (
+        "delta_h_univ_cal",
+        "delta_h_univ",
+        "Delta_cal",
+        "delta_h_spec",
+        "delta_h_res",
+        "c_eff_core_bits_per_param",
+        "seen_ddg_spearman",
+        "unseen_ddg_spearman",
+    )
+
+    contrasts_out: dict[str, Any] = {}
+    for cname, treat_ck, base_ck in contrast_defs:
+        treat_map = by_cond.get(treat_ck) or {}
+        base_map = by_cond.get(base_ck) or {}
+        shared_keys = sorted(set(treat_map.keys()) & set(base_map.keys()))
+        if not shared_keys:
+            continue
+
+        pairs_detail: list[dict[str, Any]] = []
+        diffs_by_metric: dict[str, list[float]] = {m: [] for m in metrics_list}
+        diffs_by_obj: dict[str, dict[str, list[float]]] = {}
+
+        for obj, sc in shared_keys:
+            t_doc = treat_map[(obj, sc)]
+            b_doc = base_map[(obj, sc)]
+            t_m = _extract_terminal_endpoint_metrics(t_doc)
+            b_m = _extract_terminal_endpoint_metrics(b_doc)
+            row_diff: dict[str, float | None] = {}
+            for m in metrics_list:
+                tv, bv = t_m.get(m), b_m.get(m)
+                if tv is not None and bv is not None:
+                    dv = float(tv - bv)
+                    row_diff[m] = round(dv, 6)
+                    diffs_by_metric[m].append(dv)
+                    diffs_by_obj.setdefault(obj, {}).setdefault(m, []).append(dv)
+                else:
+                    row_diff[m] = None
+            pairs_detail.append(
+                {
+                    "objective": obj,
+                    "scale_id": sc,
+                    "treatment_run_id": t_doc["run_id"],
+                    "baseline_run_id": b_doc["run_id"],
+                    "diff_treatment_minus_baseline": row_diff,
+                }
+            )
+
+        contrasts_out[cname] = {
+            "n_independent_model_pairs": len(shared_keys),
+            "unit_of_analysis": "run_terminal_final_eval_only",
+            "milestone_pooling_used": False,
+            "bootstrap_draws": int(n_boot),
+            "metrics": {
+                m: _paired_endpoint_bootstrap_ci(diffs_by_metric[m], n_boot=n_boot, seed=seed + idx_m)
+                for idx_m, m in enumerate(metrics_list)
+                if diffs_by_metric[m]
+            },
+            "by_objective": {
+                obj: {
+                    m: _paired_endpoint_bootstrap_ci(vals, n_boot=n_boot, seed=seed + 100 + idx_m)
+                    for idx_m, (m, vals) in enumerate(sorted(m_map.items()))
+                    if vals
+                }
+                for obj, m_map in sorted(diffs_by_obj.items())
+            },
+            "pairs": pairs_detail,
+        }
+
+    if not contrasts_out:
+        return None
+    return {
+        "methodology": (
+            "Model-level paired non-parametric bootstrap (95% percentile CI + exact 2^n Rademacher sign-flip p-value) "
+            "evaluated strictly on the single terminal final_eval point of each independent (objective, scale_id) run pair; "
+            "intermediate milestone epochs are never pooled."
+        ),
+        "contrasts": contrasts_out,
+    }
+
+
+def summarize_s1_runs_dir(
+    runs_dir: Path,
+    out_json: Path,
+    *,
+    baseline_runs_dir: Path | None = None,
+    git_commit: str | None = None,
+) -> dict[str, Any]:
     """Aggregate completed S1 receipts into a clean summary JSON + SHA-256."""
     rows: list[dict[str, Any]] = []
+    docs: list[dict[str, Any]] = []
+    h_bundle = hashlib.sha256()
     for jp in sorted(runs_dir.glob("*.json")):
         if jp.name.endswith(".sha256"):
             continue
-        doc = json.loads(jp.read_text(encoding="utf-8"))
+        raw_bytes = jp.read_bytes()
+        doc = json.loads(raw_bytes.decode("utf-8"))
         if not isinstance(doc, dict) or doc.get("schema") != S1_RECEIPT_SCHEMA:
             continue
+        h_bundle.update(jp.name.encode("utf-8"))
+        h_bundle.update(hashlib.sha256(raw_bytes).digest())
+        docs.append(doc)
         fe = doc.get("final_eval") or {}
+        dedup_wd = _compute_deduplicated_write_dynamics(doc)
+        rs = doc.get("run_spec") or {}
         rows.append(
             {
                 "run_id": doc["run_id"],
                 "suite": doc["suite"],
                 "pool_kind": doc["pool_kind"],
-                "objective": doc["run_spec"]["objective"],
-                "scale_id": doc["run_spec"]["scale_id"],
+                "objective": rs.get("objective"),
+                "scale_id": rs.get("scale_id"),
+                "optimizer": rs.get("optimizer"),
+                "precision": rs.get("precision"),
+                "weight_decay": rs.get("weight_decay"),
+                "E_gen": dedup_wd.get("E_gen"),
+                "E_mem": dedup_wd.get("E_mem"),
+                "W": dedup_wd.get("W"),
+                "E_takeoff_abs005": dedup_wd.get("E_takeoff_abs005"),
+                "W_abs005": dedup_wd.get("W_abs005"),
                 "parameter_breakdown": doc.get("parameter_breakdown"),
-                "write_dynamics": doc.get("write_dynamics"),
+                "write_dynamics": dedup_wd,
                 "three_tier": fe.get("three_tier"),
                 "b_ext": fe.get("b_ext"),
                 "output_chain_rule": fe.get("output_chain_rule"),
@@ -541,12 +891,35 @@ def summarize_s1_runs_dir(runs_dir: Path, out_json: Path) -> dict[str, Any]:
                 "wall_sec": doc.get("wall_sec"),
             }
         )
-    payload = {
+
+    eff_base_dir = baseline_runs_dir
+    if eff_base_dir is None:
+        cand_s11 = runs_dir.parent.parent / "s1_1_training_paradigms" / "runs"
+        if cand_s11.is_dir() and cand_s11.resolve() != runs_dir.resolve():
+            eff_base_dir = cand_s11
+
+    base_docs: list[dict[str, Any]] = []
+    if eff_base_dir is not None and eff_base_dir.is_dir():
+        for bp in sorted(eff_base_dir.glob("*.json")):
+            if bp.name.endswith(".sha256"):
+                continue
+            bdoc = json.loads(bp.read_text(encoding="utf-8"))
+            if isinstance(bdoc, dict) and bdoc.get("schema") == S1_RECEIPT_SCHEMA:
+                base_docs.append(bdoc)
+
+    paired_s12 = compute_s1_2_endpoint_paired_contrasts(docs, baseline_docs=base_docs)
+
+    payload: dict[str, Any] = {
         "schema": SUMMARY_SCHEMA,
         "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "git_commit": _resolve_git_commit(git_commit),
+        "bundle_sha256": h_bundle.hexdigest(),
         "n_completed_runs": len(rows),
-        "runs": rows,
     }
+    if paired_s12 is not None:
+        payload["paired_endpoint_contrasts"] = paired_s12
+    payload["runs"] = rows
+    assert_no_forbidden_infra_strings(payload, label=out_json.name)
     atomic_write_json_with_sha256(out_json, payload)
     return payload
 
@@ -611,6 +984,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--mini-synthetic-smoke", action="store_true")
     p.add_argument("--summarize", action="store_true")
     p.add_argument("--seed", type=int, default=20261129)
+    p.add_argument("--git-commit", type=str, default=None)
     return p.parse_args(argv)
 
 
@@ -627,7 +1001,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.out_dir is None:
             raise SystemExit("--summarize requires --out-dir")
         out_root = args.out_dir.resolve()
-        summary = summarize_s1_runs_dir(out_root / "runs", out_root / "s1_multimodal_summary.json")
+        summary = summarize_s1_runs_dir(
+            out_root / "runs",
+            out_root / "s1_multimodal_summary.json",
+            git_commit=args.git_commit,
+        )
         print(f"[s1-summary] Aggregated {summary['n_completed_runs']} runs -> {out_root / 's1_multimodal_summary.json'}", flush=True)
         if args.queue_json is None:
             return 0

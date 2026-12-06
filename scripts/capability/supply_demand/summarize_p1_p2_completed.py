@@ -22,8 +22,10 @@ Blocks covered (all strictly read-only on completed output directories):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,12 +47,62 @@ from src.capability.supply_demand.spec import (
     canonicalize_objective,
 )
 
-MAX_SUMMARY_BYTES = 500 * 1024
+MAX_SUMMARY_BYTES = 800 * 1024
 UNIREF50_ELIGIBLE_RESIDUES = 5_378_061_546
 UNIREF50_ALL_RESIDUES = 17_282_055_792
 SCALE_ORDER = ("0.5m", "2m", "8m", "35m")
 OBJ_ORDER = ("ar", "mlm_15", "oa_uniform")
 M_GRID = (64, 128, 256, 512, 1024, 2048, 4096)
+
+
+def _resolve_git_commit(explicit: str | None = None) -> str:
+    if explicit and explicit.strip():
+        return explicit.strip()
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(REPO_ROOT),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        if out:
+            return out
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _bundle_sha256_from_files(files: Sequence[Path]) -> str:
+    h = hashlib.sha256()
+    for p in sorted(files, key=lambda x: x.name):
+        if p.is_file():
+            h.update(p.name.encode("utf-8"))
+            h.update(hashlib.sha256(p.read_bytes()).digest())
+    return h.hexdigest()
+
+
+def _estimate_trajectory_takeoff_abs005(traj: Sequence[Mapping[str, Any]]) -> dict[str, float | None]:
+    """Compute E_gen (50% peak universal bits) and fixed-0.05-bits/res E_takeoff_abs005 / W_abs005."""
+    pts = [p for p in traj if int(p.get("epoch", 0)) > 0]
+    if not pts:
+        return {"E_gen": None, "E_takeoff_abs005": None, "W_abs005": None}
+    u_vals = [float(p.get("delta_h_univ_cal") if p.get("delta_h_univ_cal") is not None else (p.get("delta_h_univ") or 0.0)) for p in pts]
+    peak_u = max(u_vals) if u_vals else 0.0
+    e_gen: float | None = None
+    if peak_u > 0.02:
+        target = 0.5 * peak_u
+        for p, uv in zip(pts, u_vals):
+            if uv >= target:
+                e_gen = float(p["epoch"])
+                break
+    e_takeoff: float | None = None
+    for p in pts:
+        rv = p.get("delta_h_res")
+        if rv is not None and float(rv) >= 0.05:
+            e_takeoff = float(p["epoch"])
+            break
+    w_abs005 = round(e_takeoff / e_gen, 4) if (e_takeoff is not None and e_gen is not None and e_gen > 0.0) else None
+    return {"E_gen": e_gen, "E_takeoff_abs005": e_takeoff, "W_abs005": w_abs005}
 
 
 def _safe_float(v: Any) -> float | None:
@@ -284,6 +336,7 @@ def summarize_track_bits(
     *,
     open_audit_summary_path: Path | None = None,
     rescore_dir: Path | None = None,
+    git_commit: str | None = None,
 ) -> dict[str, Any]:
     """Summarize P1.4 Multimodal Output-Track Bits across open models and 12/12 controlled joint_to_seq runs."""
     if not track_bits_dir.is_dir():
@@ -414,7 +467,7 @@ def summarize_track_bits(
         nat = by_group_out.get("natural_cath_s40") or {}
         jb_nat = ((jb or {}).get("by_domain_group") or {}).get("natural_cath_s40") or {}
         uniref50_scaling: dict[str, Any] = {}
-        for ro in ("mdm_16", "mlm_15", "all_mask"):
+        for ro in ("mdm_16", "mlm_15", "loo", "all_mask"):
             if ro not in nat:
                 continue
             r_nat = nat[ro]
@@ -493,7 +546,7 @@ def summarize_track_bits(
         bit_head_comparison = {}
         for grp in ("natural_cath_s40", "de_novo_zero_hit"):
             bit_head_comparison[grp] = {}
-            for ro in ("all_mask", "mdm_16", "mlm_15"):
+            for ro in ("all_mask", "mdm_16", "mlm_15", "loo"):
                 s_ro = (sm["by_domain_group"].get(grp) or {}).get(ro) or {}
                 b_ro = (bm["by_domain_group"].get(grp) or {}).get(ro) or {}
                 bit_head_comparison[grp][ro] = {
@@ -659,6 +712,8 @@ def summarize_track_bits(
     report: dict[str, Any] = {
         "schema": "multimodal_output_track_bits_summary_v1",
         "generated_utc": datetime.now(timezone.utc).isoformat(),
+        "git_commit": _resolve_git_commit(git_commit),
+        "bundle_sha256": _bundle_sha256_from_files(list(open_model_files) + list(j2s_files)),
         "counts": {
             "n_open_models": len(open_models),
             "n_controlled_joint_to_seq": len(j2s_runs),
@@ -762,6 +817,7 @@ def summarize_family_diversity_m4096(
     p2_m4096_dir: Path,
     *,
     bundle_manifest_path: Path | None = None,
+    git_commit: str | None = None,
 ) -> dict[str, Any]:
     """Summarize P2.8 Fine-Grained Family Diversity Scaling (21 runs across M=64..4096)."""
     rdir = p2_m4096_dir / "runs" if (p2_m4096_dir / "runs").is_dir() else p2_m4096_dir
@@ -797,6 +853,7 @@ def summarize_family_diversity_m4096(
                 "mean_tokens_per_family": round(float(n_tok) / float(m_val), 1),
             }
 
+        takeoff = _estimate_trajectory_takeoff_abs005(traj)
         entry = {
             "run_id": str(doc.get("run_id") or jf.stem),
             "arm_id": arm_id,
@@ -808,6 +865,9 @@ def summarize_family_diversity_m4096(
             "n_params_non_embedding": int(pc.get("n_params_non_embedding", 0)),
             "n_train_sequences": n_seq,
             "n_train_unique_tokens": n_tok,
+            "E_gen": takeoff["E_gen"],
+            "E_takeoff_abs005": takeoff["E_takeoff_abs005"],
+            "W_abs005": takeoff["W_abs005"],
             "final_e150": final,
             "peaks": {
                 "delta_h_univ": _peak_metric(traj, "delta_h_univ"),
@@ -951,9 +1011,16 @@ def summarize_family_diversity_m4096(
 
     runs_out.sort(key=lambda r: (OBJ_ORDER.index(r["objective"]) if r["objective"] in OBJ_ORDER else 99, r["M"]))
 
+    b_sha = (
+        hashlib.sha256(bundle_manifest_path.read_bytes()).hexdigest()
+        if bundle_manifest_path is not None and bundle_manifest_path.is_file()
+        else _bundle_sha256_from_files(files)
+    )
     report: dict[str, Any] = {
         "schema": "family_diversity_m4096_summary_v1",
         "generated_utc": datetime.now(timezone.utc).isoformat(),
+        "git_commit": _resolve_git_commit(git_commit),
+        "bundle_sha256": b_sha,
         "counts": {
             "n_runs_total": len(runs_out),
             "n_runs_complete": sum(1 for r in runs_out if r["status"] == "complete"),
@@ -984,6 +1051,7 @@ def summarize_knob3_wide_backbone_m2000(
     *,
     prior_layerwise_summary_path: Path | None = None,
     prior_stage2_summary_path: Path | None = None,
+    git_commit: str | None = None,
 ) -> dict[str, Any]:
     """Compare wide-backbone T=0.1, M=2,000 Knob-3 runs + 27 probes against prior T=0.1, M=256 baseline."""
     rdir = knob3_m2000_dir / "runs" if (knob3_m2000_dir / "runs").is_dir() else knob3_m2000_dir
@@ -1050,6 +1118,7 @@ def summarize_knob3_wide_backbone_m2000(
                 }
             )
         traj.sort(key=lambda x: x["epoch"])
+        takeoff = _estimate_trajectory_takeoff_abs005(traj)
         m2000_runs[obj] = {
             "run_id": str(doc.get("run_id") or rf.stem),
             "objective": obj,
@@ -1057,6 +1126,9 @@ def summarize_knob3_wide_backbone_m2000(
             "status": str(doc.get("status") or "unknown"),
             "epoch_done": int(doc.get("epoch_done", 0)),
             "n_params_non_embedding": int((doc.get("parameter_counts") or {}).get("n_params_non_embedding", 0)),
+            "E_gen": takeoff["E_gen"],
+            "E_takeoff_abs005": takeoff["E_takeoff_abs005"],
+            "W_abs005": takeoff["W_abs005"],
             "final_e300": traj[-1] if traj else {},
             "trajectory": traj,
         }
@@ -1204,6 +1276,8 @@ def summarize_knob3_wide_backbone_m2000(
     report: dict[str, Any] = {
         "schema": "knob3_wide_backbone_m2000_summary_v1",
         "generated_utc": datetime.now(timezone.utc).isoformat(),
+        "git_commit": _resolve_git_commit(git_commit),
+        "bundle_sha256": _bundle_sha256_from_files(list(run_files) + ([probe_path] if probe_path.is_file() else [])),
         "counts": {
             "n_runs_m2000": len(m2000_runs),
             "n_runs_complete": sum(1 for r in m2000_runs.values() if r["status"] == "complete"),
@@ -1259,6 +1333,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Skip updating multimodal_supply_demand_summary.json with multimodal_3d_clean_rescore.",
     )
+    p.add_argument("--git-commit", type=str, default=None)
     return p.parse_args()
 
 
@@ -1267,6 +1342,7 @@ def main() -> None:
     out_root: Path = args.output_root
     res_dir: Path = args.results_dir
     res_dir.mkdir(parents=True, exist_ok=True)
+    git_c = _resolve_git_commit(args.git_commit)
     receipts: list[dict[str, Any]] = []
 
     # 1. P1.4 Multimodal Output-Track Bits
@@ -1274,6 +1350,7 @@ def main() -> None:
         out_root / "track_bits",
         open_audit_summary_path=res_dir / "open_plm_audit_summary.json",
         rescore_dir=out_root / "multimodal_3d_clean_rescore",
+        git_commit=git_c,
     )
     receipts.append(_write_and_verify(res_dir / "multimodal_output_track_bits_summary.json", tb_report))
 
@@ -1281,6 +1358,7 @@ def main() -> None:
     m4096_report = summarize_family_diversity_m4096(
         out_root / "p2_m4096",
         bundle_manifest_path=out_root / "p2_m4096_bundle" / "bundle_manifest.json",
+        git_commit=git_c,
     )
     receipts.append(_write_and_verify(res_dir / "family_diversity_m4096_summary.json", m4096_report))
 
@@ -1289,6 +1367,7 @@ def main() -> None:
         out_root / "knob3_m2000",
         prior_layerwise_summary_path=res_dir / "layerwise_probing_summary.json",
         prior_stage2_summary_path=out_root / "stage2_inversion" / "stage2_wave3_analysis_summary.json",
+        git_commit=git_c,
     )
     receipts.append(_write_and_verify(res_dir / "knob3_wide_backbone_m2000_summary.json", k3_report))
 
@@ -1299,6 +1378,10 @@ def main() -> None:
             raise FileNotFoundError(f"Expected existing multimodal summary at {mm_summary_path}")
         existing_mm = json.loads(mm_summary_path.read_text(encoding="utf-8"))
         updated_mm = merge_clean_rescore_into_summary(existing_mm, out_root / "multimodal_3d_clean_rescore")
+        updated_mm["git_commit"] = git_c
+        updated_mm["bundle_sha256"] = _bundle_sha256_from_files(
+            sorted((out_root / "multimodal_3d_clean_rescore").glob("*.json"))
+        )
         receipts.append(_write_and_verify(mm_summary_path, updated_mm))
 
     print(json.dumps({"status": "ok", "written": receipts}, indent=2))

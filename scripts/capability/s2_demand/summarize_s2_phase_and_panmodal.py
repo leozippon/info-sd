@@ -22,9 +22,11 @@ Generates four SHA-256-sealed summary JSON artifacts under
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
+import subprocess
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -35,7 +37,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.capability.supply_demand.corpus import atomic_write_json_with_sha256
+from src.capability.supply_demand.corpus import atomic_write_json_with_sha256, sha256_file
 from src.capability.supply_demand.spec import assert_no_forbidden_infra_strings
 
 LOG2_20 = math.log2(20.0)
@@ -50,6 +52,39 @@ SCHEMA_PHASE63 = "s2_1_phase_diagram_63_summary"
 SCHEMA_PANMODAL = "s2_2_panmodal_star_and_decoupled_summary"
 SCHEMA_VOCAB_NATURAL = "vocab_natural_iso_param_summary"
 SCHEMA_UNIREF50_240M = "uniref50_240m_scaling_summary"
+
+
+def _resolve_git_commit(explicit: str | None = None) -> str:
+    if explicit and explicit.strip():
+        return explicit.strip()
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(REPO_ROOT),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return proc.stdout.strip()
+    except Exception:
+        return "unknown"
+
+
+def _resolve_phase63_bundle_sha256() -> tuple[str | None, dict[str, str]]:
+    paths = {
+        "5M": REPO_ROOT / "output/p2_m4096_bundle/bundle_manifest.json",
+        "25M": REPO_ROOT
+        / "output/canonical/s2_1_natural_seq/phase_diagram_63/d25m_bundle/bundle_manifest.json",
+        "100M": REPO_ROOT
+        / "output/canonical/s2_1_natural_seq/phase_diagram_63/d100m_bundle/bundle_manifest.json",
+    }
+    shas = {k: sha256_file(p) for k, p in paths.items() if p.is_file()}
+    if not shas:
+        return None, {}
+    h = hashlib.sha256()
+    for k in sorted(shas.keys()):
+        h.update(f"{k}:{shas[k]}\n".encode("utf-8"))
+    return h.hexdigest(), shas
 
 
 def _safe_float(val: Any) -> float | None:
@@ -222,8 +257,30 @@ def _load_json_files(directory: Path) -> list[dict[str, Any]]:
 def summarize_phase_diagram_63(
     d5m_runs_dir: Path,
     phase63_runs_dir: Path,
+    *,
+    true_unseen_fold_comparison_path: Path | None = None,
+    git_commit: str | None = None,
+    bundle_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Combine D=5M (21 runs) + D in {25M, 100M} (42 runs) into unified 63-run 2D phase diagram."""
+    comp_doc: dict[str, Any] | None = None
+    comp_by_run_id: dict[str, dict[str, Any]] = {}
+    if true_unseen_fold_comparison_path is not None and true_unseen_fold_comparison_path.is_file():
+        comp_doc = json.loads(true_unseen_fold_comparison_path.read_text(encoding="utf-8"))
+        for c in comp_doc.get("cells") or []:
+            if c.get("run_id"):
+                comp_by_run_id[str(c["run_id"])] = c
+
+    resolved_commit = _resolve_git_commit(git_commit)
+    auto_bundle_sha, source_bundle_shas = _resolve_phase63_bundle_sha256()
+    resolved_bundle_sha = (
+        bundle_sha256
+        or (str(comp_doc["bundle_sha256"]) if comp_doc and comp_doc.get("bundle_sha256") else None)
+        or auto_bundle_sha
+    )
+    if comp_doc and isinstance(comp_doc.get("source_bundle_sha256s"), dict):
+        source_bundle_shas = dict(comp_doc["source_bundle_sha256s"])
+
     raw_receipts: list[tuple[str, dict[str, Any]]] = []
     for rec in _load_json_files(d5m_runs_dir):
         raw_receipts.append(("d5m_m4096", rec))
@@ -269,6 +326,35 @@ def summarize_phase_diagram_63(
         )
 
         regime = _classify_phase_regime(final.get("Delta_cal"), m_fam)
+        unseen_pfam_metrics = {
+            "H_unseen_pfam": final.get("H_unseen_fold"),
+            "H_unseen_pfam_cal": final.get("H_unseen_fold_cal"),
+            "Delta_cal": final.get("Delta_cal"),
+            "delta_h_univ": final.get("delta_h_univ"),
+            "delta_h_univ_cal": final.get("delta_h_univ_cal"),
+            "delta_h_spec": final.get("delta_h_spec"),
+            "PG_full": final.get("PG_full"),
+            "PG_full_cluster": final.get("PG_full_cluster"),
+            "PG_milestone": final.get("PG_milestone"),
+            "MegaScale_overall": final.get("MegaScale_overall"),
+            "MegaScale_unseen_fold": final.get("MegaScale_unseen_fold"),
+            "LR_AUROC": final.get("LR_AUROC"),
+            "LR_P_at_L": final.get("LR_P_at_L"),
+        }
+        comp_cell = comp_by_run_id.get(run_id)
+        ckpt_persisted = (
+            bool(comp_cell["checkpoint_persisted"])
+            if comp_cell is not None and "checkpoint_persisted" in comp_cell
+            else bool(d_bucket == "5M")
+        )
+        overlap_audit = comp_cell.get("holdout_overlap_audit") if comp_cell is not None else None
+        true_uf_metrics = comp_cell.get("true_unseen_fold") if comp_cell is not None else None
+        true_uf_delta = (
+            comp_cell.get("true_unseen_fold_vs_unseen_pfam_delta")
+            if comp_cell is not None
+            else None
+        )
+
         row: dict[str, Any] = {
             "run_id": run_id,
             "source_suite": source_tag,
@@ -285,8 +371,13 @@ def summarize_phase_diagram_63(
             "epoch_done": int(rec.get("epoch_done") or final.get("epoch") or 0),
             "regime": regime,
             "first_epoch_delta_cal_gt_0p25": first_redline_ep,
+            "holdout_split_true_nature": "unseen_pfam_with_partial_cath_t_overlap",
+            "checkpoint_persisted": ckpt_persisted,
+            "holdout_overlap_audit": overlap_audit,
             "H_train": final.get("H_train"),
             "H_unseen_homolog": final.get("H_unseen_homolog"),
+            "H_unseen_pfam": final.get("H_unseen_fold"),
+            "H_unseen_pfam_cal": final.get("H_unseen_fold_cal"),
             "H_unseen_fold": final.get("H_unseen_fold"),
             "H_unseen_fold_cal": final.get("H_unseen_fold_cal"),
             "Delta_cal": final.get("Delta_cal"),
@@ -304,6 +395,10 @@ def summarize_phase_diagram_63(
             "peak_delta_h_univ_cal": peak_dh_univ_cal,
             "peak_PG_full": peak_pg_full,
             "peak_LR_AUROC": peak_lr_auroc,
+            "unseen_pfam_metrics": unseen_pfam_metrics,
+            "true_unseen_fold": true_uf_metrics,
+            "true_unseen_fold_metrics": true_uf_metrics,
+            "true_unseen_fold_vs_unseen_pfam_delta": true_uf_delta,
         }
         runs_out.append(row)
         if m_fam is not None:
@@ -483,14 +578,32 @@ def summarize_phase_diagram_63(
                 rc[r["regime"]] += 1
         regime_counts[obj] = dict(sorted(rc.items()))
 
+    true_uf_summary_block: dict[str, Any] | None = None
+    if comp_doc is not None:
+        true_uf_summary_block = {
+            "audit_manifest_sha256": comp_doc.get("audit_manifest_sha256"),
+            "counts": comp_doc.get("counts"),
+            "overlap_audit_overview": comp_doc.get("overlap_audit_overview"),
+            "d5m_side_by_side_by_objective": comp_doc.get("d5m_side_by_side_by_objective"),
+            "d5m_scaling_fits_comparison": comp_doc.get("d5m_scaling_fits_comparison"),
+        }
+
     report: dict[str, Any] = {
         "schema": SCHEMA_PHASE63,
         "generated_utc": datetime.now(timezone.utc).isoformat(),
+        "git_commit": resolved_commit,
+        "bundle_sha256": resolved_bundle_sha,
+        "source_bundle_sha256s": source_bundle_shas,
+        "holdout_split_true_nature": "unseen_pfam_with_partial_cath_t_overlap",
         "counts": {
             "n_expected": 63,
             "n_runs_total": len(runs_out),
             "n_runs_complete": sum(1 for r in runs_out if r["status"] == "complete"),
             "n_unique_D_M_obj_cells": len(seen_cells),
+            "n_checkpoints_persisted": sum(1 for r in runs_out if r["checkpoint_persisted"]),
+            "n_true_unseen_fold_evaluated": sum(
+                1 for r in runs_out if r["true_unseen_fold"] is not None
+            ),
             "by_D": {
                 d_b: {
                     "total": sum(1 for r in runs_out if r["D_bucket"] == d_b),
@@ -502,6 +615,7 @@ def summarize_phase_diagram_63(
             },
             "regime_counts_by_objective": regime_counts,
         },
+        "true_unseen_fold_evaluation": true_uf_summary_block,
         "critical_boundary_curves": boundary_by_objective,
         "phase_winner_grid": phase_winners,
         "runs": runs_out,
@@ -1201,6 +1315,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=REPO_ROOT / "results/extensions/supply_demand_phase2_20261128",
         help="Output directory for the four summary JSONs (+ .sha256).",
     )
+    p.add_argument(
+        "--true-unseen-fold-comparison-json",
+        type=Path,
+        default=REPO_ROOT
+        / "output/canonical/s2_1_natural_seq/phase_diagram_63/s2_1_true_unseen_fold_comparison_summary.json",
+        help="Optional side-by-side true_unseen_fold comparison summary JSON for s2_1.",
+    )
+    p.add_argument(
+        "--git-commit",
+        type=str,
+        default=None,
+        help="Explicit git commit SHA (defaults to git rev-parse HEAD).",
+    )
+    p.add_argument(
+        "--only-phase63",
+        action="store_true",
+        help="Write only s2_1_phase_diagram_63_summary.json (+ .sha256).",
+    )
     return p.parse_args(argv)
 
 
@@ -1208,21 +1340,30 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    phase63_report = summarize_phase_diagram_63(args.d5m_runs_dir, args.phase63_runs_dir)
-    panmodal_report = summarize_panmodal_star_and_decoupled(args.panmodal_runs_dir)
-    vocab_report = summarize_vocab_natural(args.vocab_natural_runs_dir)
-    prereg_path = args.out_dir / "preregistered_eq4b_uniref50_240m_forecast.json"
-    u50_report = summarize_uniref50_240m(
-        args.uniref50_240m_runs_dir,
-        preregistered_forecast_path=prereg_path if prereg_path.is_file() else None,
+    phase63_report = summarize_phase_diagram_63(
+        args.d5m_runs_dir,
+        args.phase63_runs_dir,
+        true_unseen_fold_comparison_path=args.true_unseen_fold_comparison_json,
+        git_commit=args.git_commit,
     )
-
-    outputs = [
+    outputs: list[tuple[str, dict[str, Any]]] = [
         ("s2_1_phase_diagram_63_summary.json", phase63_report),
-        ("s2_2_panmodal_star_and_decoupled_summary.json", panmodal_report),
-        ("vocab_natural_summary.json", vocab_report),
-        ("uniref50_240m_scaling_summary.json", u50_report),
     ]
+    if not args.only_phase63:
+        panmodal_report = summarize_panmodal_star_and_decoupled(args.panmodal_runs_dir)
+        vocab_report = summarize_vocab_natural(args.vocab_natural_runs_dir)
+        prereg_path = args.out_dir / "preregistered_eq4b_uniref50_240m_forecast.json"
+        u50_report = summarize_uniref50_240m(
+            args.uniref50_240m_runs_dir,
+            preregistered_forecast_path=prereg_path if prereg_path.is_file() else None,
+        )
+        outputs.extend(
+            [
+                ("s2_2_panmodal_star_and_decoupled_summary.json", panmodal_report),
+                ("vocab_natural_summary.json", vocab_report),
+                ("uniref50_240m_scaling_summary.json", u50_report),
+            ]
+        )
     manifest: dict[str, Any] = {}
     for fname, payload in outputs:
         out_path = args.out_dir / fname
