@@ -36,6 +36,7 @@ import os
 import time
 from collections import defaultdict
 from contextlib import nullcontext
+import inspect
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -50,7 +51,9 @@ from .cohort import AuditSequenceRecord, OpenAuditBundle, Paired3DRecord, _now_u
 from .metrics import (
     AA20,
     AA20_INDEX,
-    AA20_SET,
+    BPE_TEMP_GRID,
+    DEFAULT_BOOTSTRAP_DRAWS,
+    DEFAULT_BOOTSTRAP_SEED,
     DEFAULT_LOO_PROBES,
     DEFAULT_MDM_STRATA,
     DEFAULT_MLM15_DRAWS,
@@ -58,64 +61,125 @@ from .metrics import (
     H0_BITS,
     LN2,
     aa20_restricted_logits,
+    apply_bpe_temp_grid_calibration,
     compute_horvitz_thompson_corpus_estimate,
     compute_multitrack_b_ext,
+    compute_paired_b_ext_with_bootstrap,
+    compute_split_cluster_bootstrap,
     compute_temperature_calibrated_bits,
     compute_three_tier_decomposition,
     count_model_parameters,
     deterministic_fixed_rate_mask,
     deterministic_loo_positions,
     deterministic_mdm_stratum_mask,
+    evaluate_aa20_bits_at_temperature,
+    evaluate_full_vocab_seq_bits_on_temp_grid,
+    fit_bpe_temp_grid_calibration,
+    per_position_aa20_bits_at_temperature,
 )
 
 AUDIT_REPORT_SCHEMA = "open_model_audit_report_v1"
 
 DEFAULT_CAUSAL_MODEL_ROOTS: tuple[Path, ...] = (
+    *(Path(p) for p in os.environ.get("PLM_MODEL_ROOTS", "").split(":") if p.strip()),
     Path("/Data/public/models_R2"),
     Path("/home/lzp/models/general_plm_20261120"),
     Path("/Data/lzp/models/general_plm_20261120"),
     Path("/Data/public"),
-    Path("/mnt/c20250608_hs/liuzipeng/models"),
-    Path("/mnt/c20250608_hs/Ming/model"),
-    Path("/mnt/c20250608_hs/Ming/model/ESM-2"),
-    Path("/mnt/c20250608_hs/Ming/model/DPLM"),
-    Path("/mnt/c20250608_hs/Ming/model/Prot-T5"),
-    Path("/mnt/c20250608_hs/Ming/model/ProtGPT3"),
-    Path("/mnt/c20250608/heliang/checkpoint"),
-    Path("/mnt/c20250608/heliang/checkpoint/esm"),
-    Path("/mnt/c20250608/shared/checkpoint"),
-    Path("/mnt/c20250608/shared/checkpoint/esm"),
 )
 
 _CUIHU_MODEL_ALIASES: dict[str, tuple[str, ...]] = {
+    # Masked LMs (15)
     "esm2-8m": ("esm2-8m", "esm2_t6_8M_UR50D"),
     "esm2-35m": ("esm2-35m", "esm2_t12_35M_UR50D"),
     "esm2-150m": ("esm2-150m", "esm2_t30_150M_UR50D"),
-    "esm2-650m": ("esm2-650m", "esm2_t33_650M_UR50D"),
+    "esm2-650m": ("esm2-650m", "esm2_650m", "esm2_t33_650M_UR50D"),
     "esm2-3b": ("esm2-3b", "esm2_t36_3B_UR50D"),
     "esm2-15b": ("esm2-15b", "esm2_t48_15B_UR50D"),
+    "esmc-300m": ("esmc-300m-hf", "ESMC-300M", "ESMC-300M-hf", "esmc-300m", "esmc_300m"),
+    "esmc-600m": ("esmc-600m-hf", "ESMC-600M", "ESMC-600M-hf", "esmc-600m", "esmc_600m"),
+    "esmc-6b": ("esmc-6b-hf", "ESMC-6B", "ESMC-6B-hf", "esmc-6b", "esmc_6b"),
+    "amplify-120m": ("amplify-120m", "AMPLIFY_120M", "AMPLIFY-120M"),
+    "amplify-350m": ("amplify-350m", "AMPLIFY_350M", "AMPLIFY-350M"),
+    "proteinglm-1b-mlm": ("proteinglm-1b-mlm", "ProteinGLM-1B-MLM"),
+    "proteinglm-3b-mlm": ("proteinglm-3b-mlm", "ProteinGLM-3B-MLM"),
+    "proteinglm-10b-mlm": ("proteinglm-10b-mlm", "ProteinGLM-10B-MLM"),
+    "prime-690m": ("Prime_690M", "prime-690m", "Prime-690M", "prime_690m"),
+    # Discrete diffusion (3)
     "dplm-150m": ("dplm-150m", "dplm_150m"),
     "dplm-650m": ("dplm-650m", "dplm_650m"),
     "dplm-3b": ("dplm-3b", "dplm_3b"),
-    "esmc-300m": ("esmc-300m-hf", "ESMC-300M", "ESMC-300M-hf", "esmc-300m"),
-    "esmc-600m": ("esmc-600m-hf", "ESMC-600M", "ESMC-600M-hf", "esmc-600m"),
-    "esmc-6b": ("esmc-6b-hf", "ESMC-6B", "ESMC-6B-hf", "esmc-6b"),
+    # Protein causal AR & alignment pairs (23 + companion)
+    "progen2-small": ("progen2-small", "ProGen2-small"),
+    "progen2-base": ("progen2-base", "ProGen2-base"),
+    "progen2-medium": ("progen2-medium", "ProGen2-medium"),
+    "progen2-large": ("progen2-large", "ProGen2-large"),
+    "progen2-xlarge": ("progen2-xlarge", "ProGen2-xlarge"),
+    "progen2-small-mix7": ("progen2-small-mix7", "ProGen2-small-mix7"),
+    "progen2-small-hugohrban": ("progen2-small-hugohrban", "ProGen2-small-hugohrban"),
+    "progen3-112m": ("progen3-112m", "ProGen3-112M"),
+    "progen3-219m": ("progen3-219m", "ProGen3-219M"),
+    "progen3-339m": ("progen3-339m", "ProGen3-339M"),
+    "progen3-762m": ("progen3-762m", "ProGen3-762M"),
+    "progen3-1b": ("progen3-1b", "ProGen3-1B"),
+    "progen3-3b": ("progen3-3b", "ProGen3-3B"),
+    "protgpt3-112m": ("ProtGPT3-112M", "protgpt3-112m", "ProtGPT3-112M_new"),
+    "protgpt3-112m-new": ("ProtGPT3-112M_new",),
+    "protgpt3-1.3b": ("ProtGPT3-1.3B", "protgpt3-1.3b"),
+    "protgpt3-10b": ("ProtGPT3-10B", "protgpt3-10b"),
+    "protgpt3-112m-dpo": ("ProtGPT3-112M-dpo", "ProtGPT3-112M-DPO", "protgpt3-112m-dpo"),
+    "protgpt3-1.3b-dpo": ("ProtGPT3-1.3B-dpo", "ProtGPT3-1.3B-DPO", "protgpt3-1.3b-dpo"),
+    "protgpt3-10b-dpo": ("ProtGPT3-10B-dpo", "ProtGPT3-10B-DPO", "protgpt3-10b-dpo"),
+    "proteinglm-7b-clm": ("proteinglm-7b-clm", "ProteinGLM-7B-CLM"),
+    "rita-xl": ("RITA_xl", "RITA-XL", "rita-xl"),
+    "dayhoff-170m": ("dayhoff-170m", "Dayhoff-170m-UR50", "Dayhoff-170M"),
+    "protgpt2": ("ProtGPT2", "protgpt2"),
+    "zymctrl": ("ZymCTRL", "zymctrl"),
+    # Multimodal 3D, multi-track & MSA (16)
     "saprot-35m": ("saprot-35m", "SaProt_35M_AF2"),
     "saprot-650m": ("saprot-650m", "SaProt_650M_AF2"),
     "saprot-650m-pdb": ("SaProt_650M_PDB", "saprot-650m-pdb"),
     "saprot-1.3b": ("saprot-1.3b", "SaProt_1.3B_AF2", "SaProt_1.3B_AFDB_OMG_NCBI"),
     "saprot-1.3b-afdb-omg-ncbi": ("SaProt_1.3B_AFDB_OMG_NCBI",),
-    "protgpt3-112m": ("ProtGPT3-112M", "protgpt3-112m"),
-    "protgpt3-112m-new": ("ProtGPT3-112M_new",),
-    "protgpt3-1.3b": ("ProtGPT3-1.3B", "protgpt3-1.3b"),
-    "protgpt3-10b": ("ProtGPT3-10B", "protgpt3-10b"),
-    "progen3-112m": ("progen3-112m", "ProGen3-112M"),
+    "dplm2-150m": ("dplm2-150m", "dplm2_150m"),
+    "dplm2-650m": ("dplm2-650m", "dplm2_650m"),
+    "dplm2-bit-650m": ("dplm2-bit-650m", "dplm2_bit_650m"),
+    "dplm2-3b": ("dplm2-3b", "dplm2_3b"),
+    "dplm2-struct-tokenizer": ("dplm2-struct-tokenizer", "dplm2_struct_tokenizer"),
+    "prodit-321m": ("prodit-321m", "prodit_321m", "prodit"),
+    "prodit-576m": ("prodit-576m", "prodit_576m", "prodit"),
+    "esm3-sm-open-v1": ("esm3-sm-open-v1", "esm3_sm_open_v1", "esm3-1.4b", "esm3"),
+    "esm3-1.4b": ("esm3-sm-open-v1", "esm3_sm_open_v1", "esm3-1.4b", "esm3"),
+    "msa-transformer-100m": ("esm-msa1b-100m", "msa-transformer-100m", "esm_msa1b_t12_100M_UR50S"),
+    "protgpt3-msa": ("protgpt3-msa", "ProtGPT3-MSA"),
+    "dayhoff-3b-msa": ("dayhoff-3b-GR-HM-c", "Dayhoff-3b-GR-HM-c", "dayhoff-3b-msa", "Dayhoff-3b-UR90-SAM"),
+    # Joint science/protein causal & adapted LLMs (7)
+    "galactica-125m": ("galactica-125m", "facebook_galactica-125m"),
+    "galactica-1.3b": ("galactica-1.3b", "facebook_galactica-1.3b"),
+    "galactica-6.7b": ("galactica-6.7b", "facebook_galactica-6.7b"),
+    "galactica-30b": ("galactica-30b", "facebook_galactica-30b"),
+    "instructprotein": ("InstructProtein", "instructprotein"),
+    "prollama-stage-1": ("ProLLaMA_Stage_1", "prollama-stage-1", "ProLLaMA-Stage-1"),
+    "prollama": ("ProLLaMA", "prollama"),
+    # Pure-text causal controls (15)
+    "bygpt5-small-en": ("bygpt5-small-en", "ByGPT5-small-en"),
+    "bygpt5-base-en": ("bygpt5-base-en", "ByGPT5-base-en"),
+    "bygpt5-medium-en": ("bygpt5-medium-en", "ByGPT5-medium-en"),
+    "dialogpt-small": ("DialoGPT-small", "dialogpt-small"),
+    "gpt2": ("gpt2", "gpt2-small"),
+    "gpt2-medium": ("gpt2-medium",),
+    "gpt2-large": ("gpt2-large",),
+    "gpt2-xl": ("gpt2-xl",),
+    "llama-3.2-3b": ("Llama-3.2-3B", "llama-3.2-3b", "Meta-Llama-3.2-3B"),
+    "llama-2-7b": ("Llama-2-7b-hf", "llama-2-7b", "Llama-2-7B-hf"),
+    "qwen2.5-0.5b": ("Qwen2.5-0.5B", "qwen2.5-0.5b"),
+    "qwen2.5-0.5b-instruct": ("Qwen2.5-0.5B-Instruct", "qwen2.5-0.5b-instruct"),
+    "qwen2.5-7b": ("Qwen2.5-7B", "qwen2.5-7b"),
+    "qwen2.5-32b": ("Qwen2.5-32B", "qwen2.5-32b"),
+    "qwen3-8b-base": ("Qwen3-8B-Base", "qwen3-8b-base"),
+    # Optional encoder-decoder diagnostic arms
     "prot-t5-xl": ("prot_t5_xl_uniref50",),
     "prot-t5-xxl": ("prot_t5_xxl_uniref50",),
-    "galactica-125m": ("galactica-125m",),
-    "galactica-1.3b": ("galactica-1.3b",),
-    "galactica-6.7b": ("galactica-6.7b",),
-    "galactica-30b": ("galactica-30b",),
 }
 
 _PROGEN2_NAMES: frozenset[str] = frozenset(
@@ -161,10 +225,19 @@ def _summarize_seq_bits(
     logits_20: np.ndarray | None = None,
     targets_20: np.ndarray | None = None,
     weights: np.ndarray | None = None,
+    records: Sequence[Any] | None = None,
+    per_seq_z20: Sequence[np.ndarray] | None = None,
+    per_seq_y20: Sequence[np.ndarray] | None = None,
+    transferred_temperature: float | None = None,
+    readout_protocol: str = "ar_aa20",
+    bootstrap_draws: int = DEFAULT_BOOTSTRAP_DRAWS,
+    bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
+    seed_tag: str = "split",
 ) -> dict[str, Any]:
-    """Aggregate residue-weighted mean bits/res, SE, and Eq. (3b) temperature calibration."""
+    """Aggregate residue-weighted mean bits/res, SE, Eq. (3b) calibration, and cluster bootstrap."""
     if not seq_bits:
         return {
+            "readout_protocol": readout_protocol,
             "n_sequences": 0,
             "n_residues": 0,
             "bits_per_res": float("nan"),
@@ -181,7 +254,6 @@ def _summarize_seq_bits(
     w_mean = float(np.sum(b_arr * l_arr) / max(tot_res, 1.0))
     seq_mean = float(np.mean(b_arr))
     if len(b_arr) > 1:
-        # Delta-method / ratio-estimator variance for residue-weighted mean sum(L_i * h_i) / sum(L_i)
         resid = l_arr * (b_arr - w_mean)
         n = float(len(b_arr))
         var_w = float((n / (n - 1.0)) * np.sum(resid**2) / (max(tot_res, 1.0) ** 2))
@@ -190,6 +262,7 @@ def _summarize_seq_bits(
         se_w = 0.0
 
     out: dict[str, Any] = {
+        "readout_protocol": readout_protocol,
         "n_sequences": int(len(b_arr)),
         "n_residues": int(tot_res),
         "bits_per_res": w_mean,
@@ -197,16 +270,27 @@ def _summarize_seq_bits(
         "se_bits_per_res": se_w,
         "delta_h_bits_per_res": float(H0_BITS - w_mean),
     }
+
+    seq_cal_total_bits: np.ndarray | None = None
+    eff_t: float | None = None
     if logits_20 is not None and targets_20 is not None and len(targets_20) > 0:
         cal = compute_temperature_calibrated_bits(logits_20, targets_20, weights=weights)
-        out.update(
-            {
-                "raw_calibration_check_bits_per_res": cal["raw_bits_per_res"],
-                "calibrated_bits_per_res": cal["calibrated_bits_per_res"],
-                "optimal_temperature": cal["optimal_temperature"],
-                "delta_cal_bits": cal["delta_cal_bits"],
-            }
-        )
+        in_cohort_t = float(cal["optimal_temperature"])
+        in_cohort_cal = float(cal["calibrated_bits_per_res"])
+        out["raw_calibration_check_bits_per_res"] = float(cal["raw_bits_per_res"])
+        out["in_cohort_optimal_temperature"] = in_cohort_t
+        out["in_cohort_calibrated_bits_per_res"] = in_cohort_cal
+        if transferred_temperature is not None and math.isfinite(float(transferred_temperature)):
+            eff_t = float(transferred_temperature)
+            cal_val = float(evaluate_aa20_bits_at_temperature(logits_20, targets_20, eff_t, weights=weights))
+            out["calibrated_bits_per_res"] = cal_val
+            out["optimal_temperature"] = eff_t
+            out["delta_cal_bits"] = float(w_mean - cal_val)
+        else:
+            eff_t = in_cohort_t
+            out["calibrated_bits_per_res"] = in_cohort_cal
+            out["optimal_temperature"] = in_cohort_t
+            out["delta_cal_bits"] = float(cal["delta_cal_bits"])
     else:
         out.update(
             {
@@ -215,7 +299,119 @@ def _summarize_seq_bits(
                 "delta_cal_bits": float("nan"),
             }
         )
+
+    if (
+        eff_t is not None
+        and math.isfinite(eff_t)
+        and per_seq_z20 is not None
+        and per_seq_y20 is not None
+        and len(per_seq_z20) == len(b_arr)
+    ):
+        seq_cal_rates = np.asarray(
+            [
+                float(per_position_aa20_bits_at_temperature(zk, yk, eff_t).mean())
+                if len(yk) > 0
+                else float(b_arr[idx])
+                for idx, (zk, yk) in enumerate(zip(per_seq_z20, per_seq_y20))
+            ],
+            dtype=np.float64,
+        )
+        seq_cal_total_bits = seq_cal_rates * l_arr
+
+    if records is not None and len(records) == len(b_arr) and bootstrap_draws > 0:
+        boot = compute_split_cluster_bootstrap(
+            records,
+            b_arr * l_arr,
+            l_arr,
+            seq_cal_bits=seq_cal_total_bits,
+            n_draws=bootstrap_draws,
+            seed=bootstrap_seed,
+            seed_tag=seed_tag,
+        )
+        out["n_clusters"] = int(boot["n_clusters"])
+        boot_pub: dict[str, Any] = {"bits_per_res": boot["bits_per_res"]}
+        if "calibrated_bits_per_res" in boot:
+            boot_pub["calibrated_bits_per_res"] = boot["calibrated_bits_per_res"]
+            boot_pub["delta_cal_bits"] = boot["delta_cal_bits"]
+        out["bootstrap"] = boot_pub
+        out["_replicates_raw"] = boot["_replicates_raw"]
+        if "_replicates_cal" in boot:
+            out["_replicates_cal"] = boot["_replicates_cal"]
+        out["_seq_raw_total_bits"] = b_arr * l_arr
+        if seq_cal_total_bits is not None:
+            out["_seq_cal_total_bits"] = seq_cal_total_bits
+        out["_seq_weights"] = l_arr
+
     return out
+
+
+def _finalize_mdm_stratum_curve(
+    stratum_weighted_sum: np.ndarray,
+    stratum_res_sum: np.ndarray,
+    stratum_mask_frac_sum: np.ndarray,
+    *,
+    stratum_cal_buffers: Sequence[_CalibrationBuffer] | None = None,
+    transferred_stratum_temperatures: Sequence[float] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any], list[float]]:
+    """Build standardized 16-stratum raw + per-stratum calibrated $H(r_s)$ curve and OOD jump."""
+    n_strata = int(len(stratum_weighted_sum))
+    curve: list[dict[str, Any]] = []
+    fitted_temps: list[float] = []
+
+    for s in range(n_strata):
+        raw_s = float(stratum_weighted_sum[s] / max(stratum_res_sum[s], 1.0))
+        mask_frac = float(stratum_mask_frac_sum[s] / max(stratum_res_sum[s], 1.0))
+        cal_s = raw_s
+        t_s = 1.0
+        in_t_s = 1.0
+        if stratum_cal_buffers is not None and s < len(stratum_cal_buffers):
+            zs, ys, ws = stratum_cal_buffers[s].finalize()
+            if len(ys) > 0:
+                in_cal = compute_temperature_calibrated_bits(zs, ys, weights=ws)
+                in_t_s = float(in_cal["optimal_temperature"])
+                if (
+                    transferred_stratum_temperatures is not None
+                    and s < len(transferred_stratum_temperatures)
+                    and math.isfinite(float(transferred_stratum_temperatures[s]))
+                ):
+                    t_s = float(transferred_stratum_temperatures[s])
+                    cal_s = float(evaluate_aa20_bits_at_temperature(zs, ys, t_s, weights=ws))
+                else:
+                    t_s = in_t_s
+                    cal_s = float(in_cal["calibrated_bits_per_res"])
+        fitted_temps.append(in_t_s)
+        curve.append(
+            {
+                "stratum": int(s),
+                "stratum_1idx": int(s + 1),
+                "nominal_mask_rate": float((float(s) + 0.5) / float(max(n_strata, 1))),
+                "mean_mask_frac": mask_frac,
+                "bits_per_res": raw_s,
+                "calibrated_bits_per_res": cal_s,
+                "temperature_T_s": t_s,
+                "optimal_temperature": t_s,
+                "delta_cal_bits": float(raw_s - cal_s),
+            }
+        )
+
+    extra: dict[str, Any] = {}
+    if n_strata >= 4:
+        q = max(1, n_strata // 4)
+        low_m = float(np.mean([c["bits_per_res"] for c in curve[:q]]))
+        high_m = float(np.mean([c["bits_per_res"] for c in curve[-q:]]))
+        low_c = float(np.mean([c["calibrated_bits_per_res"] for c in curve[:q]]))
+        high_c = float(np.mean([c["calibrated_bits_per_res"] for c in curve[-q:]]))
+        extra.update(
+            {
+                "low_mask_quartile_bits": low_m,
+                "high_mask_quartile_bits": high_m,
+                "high_mask_ood_jump_bits": float(high_m - low_m),
+                "low_mask_quartile_cal_bits": low_c,
+                "high_mask_quartile_cal_bits": high_c,
+                "high_mask_ood_jump_cal_bits": float(high_c - low_c),
+            }
+        )
+    return curve, extra, fitted_temps
 
 
 # --------------------------------------------------------------------------- #
@@ -224,22 +420,25 @@ def _summarize_seq_bits(
 
 
 class OpenModelAuditEvaluator:
-    """Common interface for all 4 open-model audit families."""
+    """Common interface across all open-model audit families."""
 
     def __init__(
         self,
         *,
         model_id: str,
-        family_kind: str,  # "causal_ar" | "mlm" | "mdm" | "structure_conditioned"
+        family_kind: str,
         primary_readout: str,
         n_params_total: int,
         n_params_emb: int,
         n_params_non_emb: int,
+        n_non_embedding_params_total: int | None = None,
+        n_non_embedding_params_active: int | None = None,
         device: str = "cpu",
         dtype: str = "float32",
         supports_sequence_splits: bool = True,
         supports_3d_panel: bool = False,
         supports_3d_ablation: bool = False,
+        supports_msa_panel: bool = False,
         extra_metadata: Mapping[str, Any] | None = None,
     ) -> None:
         self.model_id = str(model_id)
@@ -248,11 +447,20 @@ class OpenModelAuditEvaluator:
         self.n_params_total = int(n_params_total)
         self.n_params_emb = int(n_params_emb)
         self.n_params_non_emb = int(n_params_non_emb)
+        self.n_non_embedding_params_total = int(
+            n_non_embedding_params_total if n_non_embedding_params_total is not None else n_params_non_emb
+        )
+        self.n_non_embedding_params_active = int(
+            n_non_embedding_params_active
+            if n_non_embedding_params_active is not None
+            else self.n_non_embedding_params_total
+        )
         self.device = str(device)
         self.dtype = str(dtype)
         self.supports_sequence_splits = bool(supports_sequence_splits)
         self.supports_3d_panel = bool(supports_3d_panel)
         self.supports_3d_ablation = bool(supports_3d_ablation)
+        self.supports_msa_panel = bool(supports_msa_panel)
         self.extra_metadata = dict(extra_metadata or {})
 
     def metadata(self) -> dict[str, Any]:
@@ -263,11 +471,14 @@ class OpenModelAuditEvaluator:
             "n_params_total": self.n_params_total,
             "n_params_emb": self.n_params_emb,
             "n_params_non_emb": self.n_params_non_emb,
+            "n_non_embedding_params_total": self.n_non_embedding_params_total,
+            "n_non_embedding_params_active": self.n_non_embedding_params_active,
             "device": self.device,
             "dtype": self.dtype,
             "supports_sequence_splits": self.supports_sequence_splits,
             "supports_3d_panel": self.supports_3d_panel,
             "supports_3d_ablation": self.supports_3d_ablation,
+            "supports_msa_panel": self.supports_msa_panel,
             **self.extra_metadata,
         }
 
@@ -281,6 +492,7 @@ class OpenModelAuditEvaluator:
         n_mdm_strata: int = DEFAULT_MDM_STRATA,
         eval_seed: int = 20261129,
         max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Evaluate a sequence-only split; returns ``{readout_name: summary_dict}``."""
         raise NotImplementedError
@@ -298,6 +510,16 @@ class OpenModelAuditEvaluator:
         seq_reference_bits: float | None = None,
     ) -> dict[str, Any]:
         """Evaluate the 3D paired panel (natural vs de novo) and $b_{\\mathrm{ext}}(Z)$."""
+        raise NotImplementedError
+
+    def evaluate_msa_panel(
+        self,
+        msa_records: Sequence[Any],
+        *,
+        eval_seed: int = 20261129,
+        max_calibration_positions: int = 65_536,
+    ) -> dict[str, Any]:
+        """Evaluate MSA depth sweep $D \\in \\{0, 1, 4, 16, 64\\}$ (empty, col_align=on/off, shuffled)."""
         raise NotImplementedError
 
 
@@ -354,12 +576,12 @@ class _CalibrationBuffer:
 
 
 # --------------------------------------------------------------------------- #
-# 1. Causal AR PLM Evaluator (ProGen2, RITA, ProtGPT3, ProGen3, Dayhoff, HF)
+# 1A. Causal AR PLM Evaluator (ProGen2, RITA, ProtGPT3, ProGen3, Dayhoff, Galactica, InstructProtein)
 # --------------------------------------------------------------------------- #
 
 
 class CausalAROpenEvaluator(OpenModelAuditEvaluator):
-    """Exact AA20-restricted causal NLL + Eq. (3b) temperature scaling."""
+    """Exact AA20-restricted causal NLL + Eq. (3b) temperature scaling (+ optional full-vocab diagnostic)."""
 
     def __init__(
         self,
@@ -372,6 +594,8 @@ class CausalAROpenEvaluator(OpenModelAuditEvaluator):
         reverse_bos_prefix_ids: Sequence[int] | None = None,
         reverse_eos_suffix_ids: Sequence[int] = (),
         score_bidirectional: bool = False,
+        primary_readout: str = "ar_exact",
+        enable_full_vocab_diagnostic: bool = False,
         max_positions: int = 1024,
         device: str = "cpu",
         dtype: str = "float32",
@@ -382,24 +606,31 @@ class CausalAROpenEvaluator(OpenModelAuditEvaluator):
         super().__init__(
             model_id=model_id,
             family_kind="causal_ar",
-            primary_readout="ar_exact",
+            primary_readout=primary_readout,
             n_params_total=pcounts["n_params_total"],
             n_params_emb=pcounts["n_params_emb"],
             n_params_non_emb=pcounts["n_params_non_emb"],
+            n_non_embedding_params_total=pcounts["n_non_embedding_params_total"],
+            n_non_embedding_params_active=pcounts["n_non_embedding_params_active"],
             device=device,
             dtype=dtype,
             supports_sequence_splits=True,
             supports_3d_panel=False,
             supports_3d_ablation=False,
             extra_metadata={
+                "readout_protocol": "ar_aa20",
                 "bos_prefix_ids": [int(x) for x in bos_prefix_ids],
+                "moe_num_experts": pcounts["moe_num_experts"],
+                "moe_num_experts_per_tok": pcounts["moe_num_experts_per_tok"],
                 "score_bidirectional": bool(score_bidirectional and reverse_bos_prefix_ids is not None),
                 **(dict(extra_metadata) if extra_metadata else {}),
             },
         )
         self.model = model
+        first_p = next(model.parameters(), None)
+        self._input_device = first_p.device if first_p is not None else torch.device(self.device)
         self.aa20_ids = [int(x) for x in aa20_ids]
-        self.aa20_ids_t = torch.as_tensor(self.aa20_ids, dtype=torch.long, device=self.device)
+        self.aa20_ids_t = torch.as_tensor(self.aa20_ids, dtype=torch.long, device=self._input_device)
         self.aa_to_id = {aa: tid for aa, tid in zip(AA20, self.aa20_ids)}
         self.bos_prefix_ids = [int(x) for x in bos_prefix_ids]
         self.eos_suffix_ids = [int(x) for x in eos_suffix_ids]
@@ -408,17 +639,21 @@ class CausalAROpenEvaluator(OpenModelAuditEvaluator):
         )
         self.reverse_eos_suffix_ids = [int(x) for x in reverse_eos_suffix_ids]
         self.score_bidirectional = bool(score_bidirectional and self.reverse_bos_prefix_ids is not None)
+        self.enable_full_vocab_diagnostic = bool(enable_full_vocab_diagnostic)
         self.max_positions = int(max_positions)
         self._forward_fn = forward_fn
 
     def _forward_logits(self, input_ids: torch.Tensor) -> torch.Tensor:
         if self._forward_fn is not None:
             return self._forward_fn(input_ids).float()
-        kwargs: dict[str, Any] = {"input_ids": input_ids}
+        attn = torch.ones_like(input_ids)
         try:
-            out = self.model(**kwargs, use_cache=False)
+            out = self.model(input_ids=input_ids, attention_mask=attn, use_cache=False)
         except TypeError:
-            out = self.model(**kwargs)
+            try:
+                out = self.model(input_ids=input_ids, use_cache=False)
+            except TypeError:
+                out = self.model(input_ids=input_ids)
         logits = out.logits if hasattr(out, "logits") else out[0]
         return logits.float()
 
@@ -429,11 +664,18 @@ class CausalAROpenEvaluator(OpenModelAuditEvaluator):
         *,
         reverse: bool = False,
         max_calibration_positions: int = 65_536,
-    ) -> tuple[list[float], list[int], _CalibrationBuffer]:
+        collect_full_vocab: bool = False,
+    ) -> dict[str, Any]:
         bos = self.reverse_bos_prefix_ids if (reverse and self.reverse_bos_prefix_ids is not None) else self.bos_prefix_ids
         eos = self.reverse_eos_suffix_ids if reverse else self.eos_suffix_ids
         seq_bits: list[float] = []
         seq_lens: list[int] = []
+        scored_recs: list[AuditSequenceRecord] = []
+        per_seq_z: list[np.ndarray] = []
+        per_seq_y: list[np.ndarray] = []
+        aa20_mass_sum = 0.0
+        aa20_mass_cnt = 0
+        full_grid_rows: list[np.ndarray] = []
         cal_buf = _CalibrationBuffer(max_positions=max_calibration_positions)
 
         with _precision_ctx(self.device, self.dtype):
@@ -444,25 +686,50 @@ class CausalAROpenEvaluator(OpenModelAuditEvaluator):
                     seq = seq[:max_aa]
                 body_ids = [self.aa_to_id[aa] for aa in seq]
                 target_20 = np.asarray([AA20_INDEX[aa] for aa in seq], dtype=np.int64)
+                target_full = list(body_ids)
                 ids = list(bos) + body_ids + list(eos)
                 start = len(bos)
                 if start < 1:
-                    # No BOS prefix: score residues 1..L-1 conditioned on residue 0
                     start = 1
                     target_20 = target_20[1:]
+                    target_full = target_full[1:]
                 end = len(bos) + len(body_ids)
                 if end <= start:
                     continue
 
-                inp = torch.as_tensor([ids], dtype=torch.long, device=self.device)
+                inp = torch.as_tensor([ids], dtype=torch.long, device=self._input_device)
                 logits = self._forward_logits(inp)[0, start - 1 : end - 1, :]
-                z20 = aa20_restricted_logits(logits, self.aa20_ids_t)
-                y_t = torch.as_tensor(target_20, dtype=torch.long, device=self.device)
+                z20 = aa20_restricted_logits(logits, self.aa20_ids_t.to(logits.device))
+                y_t = torch.as_tensor(target_20, dtype=torch.long, device=z20.device)
                 nll_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
                 seq_bits.append(float(nll_bits.mean().item()))
                 seq_lens.append(int(len(target_20)))
-                cal_buf.add(z20.detach().cpu().numpy(), target_20)
-        return seq_bits, seq_lens, cal_buf
+                scored_recs.append(rec)
+                z_np = z20.detach().cpu().numpy()
+                per_seq_z.append(z_np)
+                per_seq_y.append(target_20)
+                cal_buf.add(z_np, target_20)
+
+                if collect_full_vocab:
+                    lse_20 = torch.logsumexp(z20, dim=-1).to(torch.float64)
+                    lse_full = torch.logsumexp(logits, dim=-1).to(torch.float64)
+                    probs_20 = torch.exp(torch.clamp(lse_20 - lse_full, max=0.0))
+                    aa20_mass_sum += float(probs_20.sum().item())
+                    aa20_mass_cnt += int(probs_20.numel())
+                    full_grid_rows.append(
+                        evaluate_full_vocab_seq_bits_on_temp_grid(logits, target_full)
+                    )
+
+        return {
+            "seq_bits": seq_bits,
+            "seq_lens": seq_lens,
+            "scored_recs": scored_recs,
+            "per_seq_z": per_seq_z,
+            "per_seq_y": per_seq_y,
+            "cal_buf": cal_buf,
+            "mean_aa20_prob_mass": (aa20_mass_sum / float(aa20_mass_cnt)) if aa20_mass_cnt > 0 else None,
+            "full_grid_bits": np.vstack(full_grid_rows) if full_grid_rows else np.zeros((0, len(BPE_TEMP_GRID))),
+        }
 
     def evaluate_sequence_split(
         self,
@@ -474,26 +741,392 @@ class CausalAROpenEvaluator(OpenModelAuditEvaluator):
         n_mdm_strata: int = DEFAULT_MDM_STRATA,
         eval_seed: int = 20261129,
         max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
     ) -> dict[str, dict[str, Any]]:
         del batch_size, n_mlm15_draws, n_loo_probes, n_mdm_strata, eval_seed
-        fwd_bits, fwd_lens, fwd_cal = self._score_one_direction(
-            records, reverse=False, max_calibration_positions=max_calibration_positions
+        fwd = self._score_one_direction(
+            records,
+            reverse=False,
+            max_calibration_positions=max_calibration_positions,
+            collect_full_vocab=self.enable_full_vocab_diagnostic,
         )
-        zf, yf, wf = fwd_cal.finalize()
-        out: dict[str, dict[str, Any]] = {
-            "ar_exact": _summarize_seq_bits(fwd_bits, fwd_lens, logits_20=zf, targets_20=yf, weights=wf)
-        }
+        zf, yf, wf = fwd["cal_buf"].finalize()
+        trans_t = None
+        if calibration_context is not None:
+            trans_t = (calibration_context.get("aa20_temperatures") or {}).get(self.primary_readout)
+        prim_summary = _summarize_seq_bits(
+            fwd["seq_bits"],
+            fwd["seq_lens"],
+            logits_20=zf,
+            targets_20=yf,
+            weights=wf,
+            records=fwd["scored_recs"],
+            per_seq_z20=fwd["per_seq_z"],
+            per_seq_y20=fwd["per_seq_y"],
+            transferred_temperature=trans_t,
+            readout_protocol="ar_aa20",
+            seed_tag=f"{self.model_id}:{self.primary_readout}",
+        )
+        if fwd["mean_aa20_prob_mass"] is not None:
+            prim_summary["aa20_prob_mass"] = float(fwd["mean_aa20_prob_mass"])
+
+        out: dict[str, dict[str, Any]] = {self.primary_readout: prim_summary}
+        if self.primary_readout == "ar_aa20":
+            out["ar_exact"] = dict(prim_summary)
+
+        if self.enable_full_vocab_diagnostic and fwd["full_grid_bits"].shape[0] > 0:
+            grid_arr = fwd["full_grid_bits"]
+            lens_arr = np.asarray(fwd["seq_lens"], dtype=np.float64)
+            tot_aa = float(lens_arr.sum())
+            bpe_trans_t = (
+                calibration_context.get("bpe_temperature") if calibration_context is not None else None
+            )
+            if bpe_trans_t is not None and math.isfinite(float(bpe_trans_t)):
+                cal_info = apply_bpe_temp_grid_calibration(grid_arr, lens_arr, float(bpe_trans_t))
+                raw_seq_tot = cal_info["per_seq_raw_bits"]
+                cal_seq_tot = cal_info["per_seq_cal_bits"]
+                opt_t_fv = float(cal_info["optimal_temperature"])
+                cal_bpr_fv = float(cal_info["calibrated_bits_per_res"])
+                dcal_fv = float(cal_info["delta_cal_bits"])
+            else:
+                fit_info = fit_bpe_temp_grid_calibration(grid_arr, lens_arr)
+                opt_t_fv = float(fit_info["optimal_temperature"])
+                ap_info = apply_bpe_temp_grid_calibration(grid_arr, lens_arr, opt_t_fv)
+                raw_seq_tot = ap_info["per_seq_raw_bits"]
+                cal_seq_tot = ap_info["per_seq_cal_bits"]
+                cal_bpr_fv = float(fit_info["calibrated_bits_per_res"])
+                dcal_fv = float(fit_info["delta_cal_bits"])
+
+            raw_bpr_fv = float(raw_seq_tot.sum() / max(tot_aa, 1.0))
+            boot_fv = compute_split_cluster_bootstrap(
+                fwd["scored_recs"],
+                raw_seq_tot,
+                lens_arr,
+                seq_cal_bits=cal_seq_tot,
+                seed_tag=f"{self.model_id}:bpe_seq_bits_per_aa",
+            )
+            out["bpe_seq_bits_per_aa"] = {
+                "readout_protocol": "bpe_seq_bits_per_aa",
+                "n_sequences": int(len(lens_arr)),
+                "n_residues": int(tot_aa),
+                "n_scored_tokens": int(tot_aa),
+                "mean_tokens_per_aa": 1.0,
+                "native_token_nll_nats": float(raw_bpr_fv * LN2),
+                "bits_per_res": raw_bpr_fv,
+                "seq_mean_bits_per_res": float(np.mean(raw_seq_tot / np.maximum(lens_arr, 1.0))),
+                "se_bits_per_res": float(boot_fv["bits_per_res"]["bootstrap_se"]),
+                "delta_h_bits_per_res": float(H0_BITS - raw_bpr_fv),
+                "calibrated_bits_per_res": cal_bpr_fv,
+                "cal_bits_per_res": cal_bpr_fv,
+                "optimal_temperature": opt_t_fv,
+                "delta_cal_bits": dcal_fv,
+                "delta_cal_bits_per_res": dcal_fv,
+                "aa20_prob_mass": float(fwd["mean_aa20_prob_mass"]) if fwd["mean_aa20_prob_mass"] is not None else None,
+                "n_clusters": int(boot_fv["n_clusters"]),
+                "bootstrap": {
+                    "bits_per_res": boot_fv["bits_per_res"],
+                    "calibrated_bits_per_res": boot_fv["calibrated_bits_per_res"],
+                    "delta_cal_bits": boot_fv["delta_cal_bits"],
+                },
+                "_bpe_fitted_temperature": float(opt_t_fv),
+                "_replicates_raw": boot_fv["_replicates_raw"],
+                "_replicates_cal": boot_fv["_replicates_cal"],
+            }
+
         if self.score_bidirectional:
-            rev_bits, rev_lens, rev_cal = self._score_one_direction(
+            rev = self._score_one_direction(
                 records, reverse=True, max_calibration_positions=max_calibration_positions
             )
-            zr, yr, wr = rev_cal.finalize()
+            zr, yr, wr = rev["cal_buf"].finalize()
             out["ar_c_to_n"] = _summarize_seq_bits(
-                rev_bits, rev_lens, logits_20=zr, targets_20=yr, weights=wr
+                rev["seq_bits"],
+                rev["seq_lens"],
+                logits_20=zr,
+                targets_20=yr,
+                weights=wr,
+                records=rev["scored_recs"],
+                per_seq_z20=rev["per_seq_z"],
+                per_seq_y20=rev["per_seq_y"],
+                readout_protocol="ar_aa20",
+                seed_tag=f"{self.model_id}:ar_c_to_n",
             )
-            bidir_bits = [0.5 * (a + b) for a, b in zip(fwd_bits, rev_bits)]
-            out["ar_bidirectional_avg"] = _summarize_seq_bits(bidir_bits, fwd_lens)
+            bidir_bits = [0.5 * (a + b) for a, b in zip(fwd["seq_bits"], rev["seq_bits"])]
+            out["ar_bidirectional_avg"] = _summarize_seq_bits(
+                bidir_bits,
+                fwd["seq_lens"],
+                records=fwd["scored_recs"],
+                readout_protocol="ar_aa20",
+                seed_tag=f"{self.model_id}:ar_bidirectional_avg",
+            )
         return out
+
+
+# --------------------------------------------------------------------------- #
+# 1B. Subword BPE / SentencePiece / Byte Causal Evaluator (bpe_seq_bits_per_aa)
+# --------------------------------------------------------------------------- #
+
+
+class SubwordBPECausalOpenEvaluator(OpenModelAuditEvaluator):
+    """Exact full-vocabulary causal sequence-likelihood evaluator normalized per amino acid ($L_{\\mathrm{AA}}$).
+
+    Supports:
+      - ``protgpt2``: unscored ``"{eos}\\n"`` prefix + 60-char ``\\n``-wrapped sequence body.
+      - ``prollama-stage-1`` / ``prollama``: unscored ``<s>Seq=<`` prefix + exact contiguous
+        subword token span spelling ``{seq}`` (excluding trailing ``>``).
+      - ``bygpt5-{small,base,medium}-en`` (FP32) & all 12 pure-text BPE LLMs: unscored BOS
+        token (or EOS ``<|endoftext|>`` when ``bos_token_id`` is ``None``) + native BPE/byte
+        tokens spelling ``{seq}``.
+
+    Evaluates exact Eq. (3b) temperature calibration on a memory-safe 65-point log-spaced
+    temperature grid $T \\in [0.20, 5.00]$ (``(n_seq, 65)`` float64, $< 2$ MB for 5,000 seqs),
+    fitting $T^*$ on ``seen_cath_matched`` ($\\Delta_{\\mathrm{cal}} \\ge 0$) and transferring
+    that exact $T^*$ across all other splits.
+    """
+
+    def __init__(
+        self,
+        *,
+        model_id: str,
+        model: nn.Module,
+        tokenizer: Any,
+        format_mode: str = "bos_raw",  # "bos_raw" | "protgpt2_wrapped60" | "prollama_seq_tag"
+        formatting_mode: str | None = None,
+        family_kind: str = "bpe_causal",
+        bos_prefix_ids: Sequence[int] | None = None,
+        max_positions: int = 2048,
+        device: str = "cpu",
+        dtype: str = "float32",
+        forward_fn: Any | None = None,
+        extra_metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        eff_fmt = formatting_mode if formatting_mode is not None else format_mode
+        if eff_fmt not in ("bos_raw", "protgpt2_wrapped60", "prollama_seq_tag"):
+            raise ValueError(f"Unsupported SubwordBPECausalOpenEvaluator format_mode={eff_fmt!r}")
+        pcounts = count_model_parameters(model)
+        super().__init__(
+            model_id=model_id,
+            family_kind=family_kind,
+            primary_readout="bpe_seq_bits_per_aa",
+            n_params_total=pcounts["n_params_total"],
+            n_params_emb=pcounts["n_params_emb"],
+            n_params_non_emb=pcounts["n_params_non_emb"],
+            n_non_embedding_params_total=pcounts["n_non_embedding_params_total"],
+            n_non_embedding_params_active=pcounts["n_non_embedding_params_active"],
+            device=device,
+            dtype=dtype,
+            supports_sequence_splits=True,
+            supports_3d_panel=False,
+            supports_3d_ablation=False,
+            extra_metadata={
+                "readout_protocol": "bpe_seq_bits_per_aa",
+                "format_mode": eff_fmt,
+                "max_positions": int(max_positions),
+                **(dict(extra_metadata) if extra_metadata else {}),
+            },
+        )
+        self.model = model
+        self.tokenizer = tokenizer
+        self.format_mode = eff_fmt
+        first_p = next(model.parameters(), None)
+        self._input_device = first_p.device if first_p is not None else torch.device(self.device)
+        self.max_positions = max(16, int(max_positions))
+        self._forward_fn = forward_fn
+
+        if bos_prefix_ids is not None:
+            self.bos_prefix_ids = [int(x) for x in bos_prefix_ids]
+        else:
+            bos_id = getattr(tokenizer, "bos_token_id", None)
+            if bos_id is None:
+                bos_id = getattr(tokenizer, "eos_token_id", None)
+            if bos_id is None:
+                bos_id = getattr(tokenizer, "pad_token_id", None)
+            self.bos_prefix_ids = [int(bos_id)] if bos_id is not None else []
+
+    def _forward_logits(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self._forward_fn is not None:
+            return self._forward_fn(input_ids).float()
+        attn = torch.ones_like(input_ids)
+        try:
+            out = self.model(input_ids=input_ids, attention_mask=attn, use_cache=False)
+        except TypeError:
+            try:
+                out = self.model(input_ids=input_ids, use_cache=False)
+            except TypeError:
+                out = self.model(input_ids=input_ids)
+        logits = out.logits if hasattr(out, "logits") else out[0]
+        return logits.float()
+
+    def _encode_sequence_span(self, seq: str) -> tuple[list[int], int, int, int]:
+        """Return ``(full_input_ids, target_start, target_end, aa_len_scored)``."""
+        cur_seq = seq
+        while len(cur_seq) >= 2:
+            if self.format_mode == "protgpt2_wrapped60":
+                eos_str = getattr(self.tokenizer, "eos_token", None) or "<|endoftext|>"
+                prefix_text = f"{eos_str}\n"
+                wrapped = "\n".join(cur_seq[i : i + 60] for i in range(0, len(cur_seq), 60))
+                prefix_ids = [int(x) for x in self.tokenizer.encode(prefix_text, add_special_tokens=False)]
+                full_ids = [int(x) for x in self.tokenizer.encode(prefix_text + wrapped, add_special_tokens=False)]
+                if len(prefix_ids) >= 1 and full_ids[: len(prefix_ids)] == prefix_ids:
+                    t_start = len(prefix_ids)
+                else:
+                    body_ids = [int(x) for x in self.tokenizer.encode(wrapped, add_special_tokens=False)]
+                    full_ids = prefix_ids + body_ids
+                    t_start = len(prefix_ids)
+                t_end = len(full_ids)
+            elif self.format_mode == "prollama_seq_tag":
+                from src.capability.models.joint_modes import _spelled_sequence_run
+
+                rendered = f"Seq=<{cur_seq}>"
+                full_ids = [int(x) for x in self.tokenizer.encode(rendered, add_special_tokens=True)]
+                bos_id = getattr(self.tokenizer, "bos_token_id", None)
+                if bos_id is not None and (not full_ids or full_ids[0] != int(bos_id)):
+                    full_ids = [int(bos_id), *full_ids]
+                span_indices = _spelled_sequence_run(self.tokenizer, full_ids, cur_seq)
+                if not span_indices:
+                    raise ValueError(f"{self.model_id}: empty spelled sequence span for ProLLaMA sequence")
+                t_start = int(span_indices[0])
+                t_end = int(span_indices[-1]) + 1
+            else:
+                body_ids = [int(x) for x in self.tokenizer.encode(cur_seq, add_special_tokens=False)]
+                full_ids = list(self.bos_prefix_ids) + body_ids
+                t_start = len(self.bos_prefix_ids)
+                t_end = len(full_ids)
+
+            if t_start < 1 and t_end > 1:
+                t_start = 1
+            if t_end <= self.max_positions and len(full_ids) <= self.max_positions:
+                return full_ids[:t_end], t_start, t_end, len(cur_seq)
+            # Shrink sequence cleanly at AA boundary if subword/byte expansion exceeded context window.
+            next_len = max(2, int(len(cur_seq) * 0.85))
+            if next_len >= len(cur_seq):
+                next_len = len(cur_seq) - 1
+            cur_seq = cur_seq[:next_len]
+
+        raise ValueError(f"{self.model_id}: sequence could not fit inside max_positions={self.max_positions}")
+
+    @torch.no_grad()
+    def evaluate_sequence_split(
+        self,
+        records: Sequence[AuditSequenceRecord],
+        *,
+        batch_size: int = 16,
+        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+        n_loo_probes: int = DEFAULT_LOO_PROBES,
+        n_mdm_strata: int = DEFAULT_MDM_STRATA,
+        eval_seed: int = 20261129,
+        max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        del batch_size, n_mlm15_draws, n_loo_probes, n_mdm_strata, eval_seed, max_calibration_positions
+        if not records:
+            return {
+                "bpe_seq_bits_per_aa": {
+                    "readout_protocol": "bpe_seq_bits_per_aa",
+                    "n_sequences": 0,
+                    "n_residues": 0,
+                    "n_scored_tokens": 0,
+                    "mean_tokens_per_aa": float("nan"),
+                    "native_token_nll_nats": float("nan"),
+                    "bits_per_res": float("nan"),
+                    "calibrated_bits_per_res": float("nan"),
+                    "cal_bits_per_res": float("nan"),
+                    "optimal_temperature": float("nan"),
+                    "delta_cal_bits": float("nan"),
+                    "delta_cal_bits_per_res": float("nan"),
+                }
+            }
+
+        grid_rows: list[np.ndarray] = []
+        aa_lengths: list[int] = []
+        tok_counts: list[int] = []
+        scored_recs: list[AuditSequenceRecord] = []
+
+        with _precision_ctx(self.device, self.dtype):
+            for rec in records:
+                full_ids, t_start, t_end, aa_len = self._encode_sequence_span(rec.sequence)
+                if t_end <= t_start:
+                    continue
+                target_ids = full_ids[t_start:t_end]
+                inp = torch.as_tensor([full_ids], dtype=torch.long, device=self._input_device)
+                step_logits = self._forward_logits(inp)[0, t_start - 1 : t_end - 1, :]
+                seq_grid = evaluate_full_vocab_seq_bits_on_temp_grid(step_logits, target_ids)
+                grid_rows.append(seq_grid)
+                aa_lengths.append(int(aa_len))
+                tok_counts.append(int(len(target_ids)))
+                scored_recs.append(rec)
+
+        grid_arr = np.vstack(grid_rows)
+        aa_arr = np.asarray(aa_lengths, dtype=np.float64)
+        tok_arr = np.asarray(tok_counts, dtype=np.float64)
+        tot_aa = float(aa_arr.sum())
+        tot_toks = float(tok_arr.sum())
+
+        transferred_t = (
+            calibration_context.get("bpe_temperature") if calibration_context is not None else None
+        )
+        in_cohort_fit = fit_bpe_temp_grid_calibration(grid_arr, aa_arr)
+        if transferred_t is not None and math.isfinite(float(transferred_t)):
+            eff_t = float(transferred_t)
+        else:
+            eff_t = float(in_cohort_fit["optimal_temperature"])
+
+        applied = apply_bpe_temp_grid_calibration(grid_arr, aa_arr, eff_t)
+        raw_seq_tot = applied["per_seq_raw_bits"]
+        cal_seq_tot = applied["per_seq_cal_bits"]
+        raw_bpr = float(raw_seq_tot.sum() / max(tot_aa, 1.0))
+        cal_bpr = float(cal_seq_tot.sum() / max(tot_aa, 1.0))
+        delta_cal = float(raw_bpr - cal_bpr)
+        seq_bpr = raw_seq_tot / np.maximum(aa_arr, 1.0)
+
+        if len(seq_bpr) > 1:
+            resid = aa_arr * (seq_bpr - raw_bpr)
+            n_f = float(len(seq_bpr))
+            se_w = math.sqrt(max(0.0, float((n_f / (n_f - 1.0)) * np.sum(resid**2) / (max(tot_aa, 1.0) ** 2))))
+        else:
+            se_w = 0.0
+
+        boot = compute_split_cluster_bootstrap(
+            scored_recs,
+            raw_seq_tot,
+            aa_arr,
+            seq_cal_bits=cal_seq_tot,
+            seed_tag=f"{self.model_id}:bpe_seq_bits_per_aa",
+        )
+        total_nats = float(raw_seq_tot.sum() * LN2)
+        native_nll_nats = total_nats / max(tot_toks, 1.0)
+        mean_tok_per_aa = tot_toks / max(tot_aa, 1.0)
+
+        summary: dict[str, Any] = {
+            "readout_protocol": "bpe_seq_bits_per_aa",
+            "n_sequences": int(len(scored_recs)),
+            "n_residues": int(tot_aa),
+            "n_scored_tokens": int(tot_toks),
+            "mean_tokens_per_aa": float(mean_tok_per_aa),
+            "native_token_nll_nats": float(native_nll_nats),
+            "native_token_bits": float(raw_seq_tot.sum() / max(tot_toks, 1.0)),
+            "bits_per_res": raw_bpr,
+            "seq_mean_bits_per_res": float(np.mean(seq_bpr)),
+            "se_bits_per_res": float(se_w),
+            "delta_h_bits_per_res": float(H0_BITS - raw_bpr),
+            "calibrated_bits_per_res": cal_bpr,
+            "cal_bits_per_res": cal_bpr,
+            "optimal_temperature": eff_t,
+            "delta_cal_bits": delta_cal,
+            "delta_cal_bits_per_res": delta_cal,
+            "in_cohort_optimal_temperature": float(in_cohort_fit["optimal_temperature"]),
+            "in_cohort_calibrated_bits_per_res": float(in_cohort_fit["calibrated_bits_per_res"]),
+            "in_cohort_delta_cal_bits": float(in_cohort_fit["delta_cal_bits"]),
+            "n_clusters": int(boot["n_clusters"]),
+            "bootstrap": {
+                "bits_per_res": boot["bits_per_res"],
+                "calibrated_bits_per_res": boot["calibrated_bits_per_res"],
+                "delta_cal_bits": boot["delta_cal_bits"],
+            },
+            "_bpe_fitted_temperature": float(in_cohort_fit["optimal_temperature"]),
+            "_replicates_raw": boot["_replicates_raw"],
+            "_replicates_cal": boot["_replicates_cal"],
+        }
+        return {"bpe_seq_bits_per_aa": summary}
 
 
 # --------------------------------------------------------------------------- #
@@ -502,7 +1135,7 @@ class CausalAROpenEvaluator(OpenModelAuditEvaluator):
 
 
 class MaskedLMOpenEvaluator(OpenModelAuditEvaluator):
-    """Unified Masked LM & MDM evaluator computing MLM-15%, 16-site LOO, and 16-stratum MDM NELBO."""
+    """Unified Masked LM & MDM evaluator computing MLM-15% (16 draws), 32-site LOO, and 16-stratum MDM NELBO."""
 
     def __init__(
         self,
@@ -531,12 +1164,17 @@ class MaskedLMOpenEvaluator(OpenModelAuditEvaluator):
             n_params_total=pcounts["n_params_total"],
             n_params_emb=pcounts["n_params_emb"],
             n_params_non_emb=pcounts["n_params_non_emb"],
+            n_non_embedding_params_total=pcounts["n_non_embedding_params_total"],
+            n_non_embedding_params_active=pcounts["n_non_embedding_params_active"],
             device=device,
             dtype=dtype,
             supports_sequence_splits=True,
             supports_3d_panel=False,
             supports_3d_ablation=False,
-            extra_metadata=extra_metadata,
+            extra_metadata={
+                "readout_protocol": "mlm_aa20",
+                **(dict(extra_metadata) if extra_metadata else {}),
+            },
         )
         self.model = model
         self.aa20_ids = [int(x) for x in aa20_ids]
@@ -609,11 +1247,15 @@ class MaskedLMOpenEvaluator(OpenModelAuditEvaluator):
         n_draws: int,
         eval_seed: int,
         max_calibration_positions: int,
+        transferred_temperature: float | None = None,
     ) -> dict[str, Any]:
-        # Sort by length for compact padding while preserving original seq_idx for SplitMix64 invariance
+        if not records:
+            return _summarize_seq_bits([], [], readout_protocol="mlm_15_aa20")
         indexed = sorted(enumerate(records), key=lambda kv: len(kv[1].sequence))
         encoded_map = {orig_i: self._encode_aa_tokens(rec.sequence) for orig_i, rec in indexed}
         seq_draw_bits: dict[int, list[float]] = {orig_i: [] for orig_i, _ in indexed}
+        seq_z_parts: dict[int, list[np.ndarray]] = {orig_i: [] for orig_i, _ in indexed}
+        seq_y_parts: dict[int, list[np.ndarray]] = {orig_i: [] for orig_i, _ in indexed}
         seq_lens = {orig_i: min(len(rec.sequence), self.max_residues) for orig_i, rec in indexed}
         cal_buf = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 11)
 
@@ -623,7 +1265,7 @@ class MaskedLMOpenEvaluator(OpenModelAuditEvaluator):
                     chunk = indexed[start : start + max(1, int(batch_size))]
                     batch_items = []
                     masks = []
-                    for orig_i, rec in chunk:
+                    for orig_i, _rec in chunk:
                         ids, offset = encoded_map[orig_i]
                         L = seq_lens[orig_i]
                         m = deterministic_fixed_rate_mask(
@@ -641,14 +1283,31 @@ class MaskedLMOpenEvaluator(OpenModelAuditEvaluator):
                         y_t = torch.as_tensor(y_np, dtype=torch.long, device=self.device)
                         ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
                         seq_draw_bits[orig_i].append(float(ce_bits.mean().item()))
+                        z_np = z20.detach().cpu().numpy()
+                        seq_z_parts[orig_i].append(z_np)
+                        seq_y_parts[orig_i].append(y_np)
                         L_seq = float(seq_lens[orig_i])
                         w_site = np.full(len(pos), L_seq / float(int(n_draws) * len(pos)), dtype=np.float64)
-                        cal_buf.add(z20.detach().cpu().numpy(), y_np, weights=w_site)
+                        cal_buf.add(z_np, y_np, weights=w_site)
 
         final_bits = [float(np.mean(seq_draw_bits[i])) for i in range(len(records))]
         final_lens = [seq_lens[i] for i in range(len(records))]
+        per_seq_z = [np.concatenate(seq_z_parts[i], axis=0) for i in range(len(records))]
+        per_seq_y = [np.concatenate(seq_y_parts[i], axis=0) for i in range(len(records))]
         z, y, w = cal_buf.finalize()
-        summary = _summarize_seq_bits(final_bits, final_lens, logits_20=z, targets_20=y, weights=w)
+        summary = _summarize_seq_bits(
+            final_bits,
+            final_lens,
+            logits_20=z,
+            targets_20=y,
+            weights=w,
+            records=records,
+            per_seq_z20=per_seq_z,
+            per_seq_y20=per_seq_y,
+            transferred_temperature=transferred_temperature,
+            readout_protocol="mlm_15_aa20",
+            seed_tag=f"{self.model_id}:mlm_15",
+        )
         summary["n_draws"] = int(n_draws)
         return summary
 
@@ -661,15 +1320,26 @@ class MaskedLMOpenEvaluator(OpenModelAuditEvaluator):
         n_strata: int,
         eval_seed: int,
         max_calibration_positions: int,
+        transferred_temperature: float | None = None,
+        transferred_stratum_temperatures: Sequence[float] | None = None,
     ) -> dict[str, Any]:
+        if not records:
+            return _summarize_seq_bits([], [], readout_protocol="mdm_16_aa20")
         indexed = sorted(enumerate(records), key=lambda kv: len(kv[1].sequence))
         encoded_map = {orig_i: self._encode_aa_tokens(rec.sequence) for orig_i, rec in indexed}
         seq_lens = {orig_i: min(len(rec.sequence), self.max_residues) for orig_i, rec in indexed}
         seq_stratum_bits: dict[int, list[float]] = {orig_i: [] for orig_i, _ in indexed}
+        seq_stratum_z: dict[int, list[np.ndarray]] = {orig_i: [] for orig_i, _ in indexed}
+        seq_stratum_y: dict[int, list[np.ndarray]] = {orig_i: [] for orig_i, _ in indexed}
         stratum_weighted_sum = np.zeros(int(n_strata), dtype=np.float64)
         stratum_res_sum = np.zeros(int(n_strata), dtype=np.float64)
         stratum_mask_frac_sum = np.zeros(int(n_strata), dtype=np.float64)
         cal_buf = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 29)
+        per_stratum_cap = max(2048, int(max_calibration_positions) // max(1, int(n_strata)))
+        stratum_cal_bufs = [
+            _CalibrationBuffer(max_positions=per_stratum_cap, seed=eval_seed + 200 + s)
+            for s in range(int(n_strata))
+        ]
 
         with _precision_ctx(self.device, self.dtype):
             for s in range(int(n_strata)):
@@ -678,7 +1348,7 @@ class MaskedLMOpenEvaluator(OpenModelAuditEvaluator):
                     batch_items = []
                     masks = []
                     m_counts = []
-                    for orig_i, rec in chunk:
+                    for orig_i, _rec in chunk:
                         ids, offset = encoded_map[orig_i]
                         L = seq_lens[orig_i]
                         m, m_mask, _u = deterministic_mdm_stratum_mask(
@@ -701,34 +1371,75 @@ class MaskedLMOpenEvaluator(OpenModelAuditEvaluator):
                         ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
                         h_s = float(ce_bits.mean().item())
                         seq_stratum_bits[orig_i].append(h_s)
+                        z_np = z20.detach().cpu().numpy()
+                        seq_stratum_z[orig_i].append(z_np)
+                        seq_stratum_y[orig_i].append(y_np)
                         stratum_weighted_sum[s] += h_s * float(L)
                         stratum_res_sum[s] += float(L)
                         stratum_mask_frac_sum[s] += (float(m_mask) / float(L)) * float(L)
-                        # Exact OA-ARDM NELBO weight per masked site: L / (n_strata * m_mask)
                         w_site = np.full(len(pos), float(L) / float(n_strata * m_mask), dtype=np.float64)
-                        cal_buf.add(z20.detach().cpu().numpy(), y_np, weights=w_site)
+                        cal_buf.add(z_np, y_np, weights=w_site)
+                        stratum_cal_bufs[s].add(
+                            z_np, y_np, weights=np.full(len(pos), float(L) / float(m_mask), dtype=np.float64)
+                        )
 
         final_bits = [float(np.mean(seq_stratum_bits[i])) for i in range(len(records))]
         final_lens = [seq_lens[i] for i in range(len(records))]
         z, y, w = cal_buf.finalize()
-        summary = _summarize_seq_bits(final_bits, final_lens, logits_20=z, targets_20=y, weights=w)
-        stratum_curve = [
-            {
-                "stratum": int(s),
-                "mean_mask_frac": float(stratum_mask_frac_sum[s] / max(stratum_res_sum[s], 1.0)),
-                "bits_per_res": float(stratum_weighted_sum[s] / max(stratum_res_sum[s], 1.0)),
+        summary = _summarize_seq_bits(
+            final_bits,
+            final_lens,
+            logits_20=z,
+            targets_20=y,
+            weights=w,
+            transferred_temperature=transferred_temperature,
+            readout_protocol="mdm_16_aa20",
+        )
+        eff_t = float(summary["optimal_temperature"])
+        if math.isfinite(eff_t):
+            seq_cal_rates = np.asarray(
+                [
+                    float(
+                        np.mean(
+                            [
+                                float(per_position_aa20_bits_at_temperature(zk, yk, eff_t).mean())
+                                for zk, yk in zip(seq_stratum_z[i], seq_stratum_y[i])
+                            ]
+                        )
+                    )
+                    for i in range(len(records))
+                ],
+                dtype=np.float64,
+            )
+            l_arr = np.asarray(final_lens, dtype=np.float64)
+            b_arr = np.asarray(final_bits, dtype=np.float64)
+            boot = compute_split_cluster_bootstrap(
+                records,
+                b_arr * l_arr,
+                l_arr,
+                seq_cal_bits=seq_cal_rates * l_arr,
+                seed_tag=f"{self.model_id}:mdm_16",
+            )
+            summary["n_clusters"] = int(boot["n_clusters"])
+            summary["bootstrap"] = {
+                "bits_per_res": boot["bits_per_res"],
+                "calibrated_bits_per_res": boot["calibrated_bits_per_res"],
+                "delta_cal_bits": boot["delta_cal_bits"],
             }
-            for s in range(int(n_strata))
-        ]
+            summary["_replicates_raw"] = boot["_replicates_raw"]
+            summary["_replicates_cal"] = boot["_replicates_cal"]
+
+        stratum_curve, extra_ood, fitted_t_s = _finalize_mdm_stratum_curve(
+            stratum_weighted_sum,
+            stratum_res_sum,
+            stratum_mask_frac_sum,
+            stratum_cal_buffers=stratum_cal_bufs,
+            transferred_stratum_temperatures=transferred_stratum_temperatures,
+        )
         summary["n_strata"] = int(n_strata)
         summary["stratum_curve"] = stratum_curve
-        if int(n_strata) >= 4:
-            q = max(1, int(n_strata) // 4)
-            low_m = float(np.mean([c["bits_per_res"] for c in stratum_curve[:q]]))
-            high_m = float(np.mean([c["bits_per_res"] for c in stratum_curve[-q:]]))
-            summary["low_mask_quartile_bits"] = low_m
-            summary["high_mask_quartile_bits"] = high_m
-            summary["high_mask_ood_jump_bits"] = float(high_m - low_m)
+        summary.update(extra_ood)
+        summary["_stratum_temperatures"] = fitted_t_s
         return summary
 
     @torch.no_grad()
@@ -740,9 +1451,14 @@ class MaskedLMOpenEvaluator(OpenModelAuditEvaluator):
         n_probes: int,
         eval_seed: int,
         max_calibration_positions: int,
+        transferred_temperature: float | None = None,
     ) -> dict[str, Any]:
+        if not records:
+            return _summarize_seq_bits([], [], readout_protocol="loo_aa20")
         seq_bits: list[float] = []
         seq_lens: list[int] = []
+        per_seq_z: list[np.ndarray] = []
+        per_seq_y: list[np.ndarray] = []
         cal_buf = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 53)
         bs = max(1, int(batch_size))
 
@@ -753,6 +1469,8 @@ class MaskedLMOpenEvaluator(OpenModelAuditEvaluator):
                 probes = deterministic_loo_positions(orig_i, L, n_probes=n_probes, eval_seed=eval_seed + 200)
                 row = torch.as_tensor(ids, dtype=torch.long, device=self.device)
                 site_bits: list[float] = []
+                z_chunks: list[np.ndarray] = []
+                y_chunks: list[np.ndarray] = []
                 for start in range(0, len(probes), bs):
                     chunk = probes[start : start + bs]
                     b_inp = row.unsqueeze(0).repeat(len(chunk), 1)
@@ -767,13 +1485,30 @@ class MaskedLMOpenEvaluator(OpenModelAuditEvaluator):
                     y_t = torch.as_tensor(y_np, dtype=torch.long, device=self.device)
                     ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
                     site_bits.extend(ce_bits.detach().cpu().tolist())
+                    z_np = z20.detach().cpu().numpy()
+                    z_chunks.append(z_np)
+                    y_chunks.append(y_np)
                     w_chunk = np.full(len(chunk), float(L) / float(len(probes)), dtype=np.float64)
-                    cal_buf.add(z20.detach().cpu().numpy(), y_np, weights=w_chunk)
+                    cal_buf.add(z_np, y_np, weights=w_chunk)
                 seq_bits.append(float(np.mean(site_bits)))
                 seq_lens.append(int(L))
+                per_seq_z.append(np.concatenate(z_chunks, axis=0))
+                per_seq_y.append(np.concatenate(y_chunks, axis=0))
 
         z, y, w = cal_buf.finalize()
-        summary = _summarize_seq_bits(seq_bits, seq_lens, logits_20=z, targets_20=y, weights=w)
+        summary = _summarize_seq_bits(
+            seq_bits,
+            seq_lens,
+            logits_20=z,
+            targets_20=y,
+            weights=w,
+            records=records,
+            per_seq_z20=per_seq_z,
+            per_seq_y20=per_seq_y,
+            transferred_temperature=transferred_temperature,
+            readout_protocol="loo_aa20",
+            seed_tag=f"{self.model_id}:loo",
+        )
         summary["n_probes_per_seq"] = int(n_probes)
         return summary
 
@@ -787,7 +1522,10 @@ class MaskedLMOpenEvaluator(OpenModelAuditEvaluator):
         n_mdm_strata: int = DEFAULT_MDM_STRATA,
         eval_seed: int = 20261129,
         max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
     ) -> dict[str, dict[str, Any]]:
+        aa20_t = (calibration_context or {}).get("aa20_temperatures") or {}
+        stratum_t = (calibration_context or {}).get("mdm_stratum_temperatures")
         return {
             "mlm_15": self._eval_mlm15(
                 records,
@@ -795,6 +1533,7 @@ class MaskedLMOpenEvaluator(OpenModelAuditEvaluator):
                 n_draws=n_mlm15_draws,
                 eval_seed=eval_seed,
                 max_calibration_positions=max_calibration_positions,
+                transferred_temperature=aa20_t.get("mlm_15"),
             ),
             "loo": self._eval_loo(
                 records,
@@ -802,6 +1541,7 @@ class MaskedLMOpenEvaluator(OpenModelAuditEvaluator):
                 n_probes=n_loo_probes,
                 eval_seed=eval_seed,
                 max_calibration_positions=max_calibration_positions,
+                transferred_temperature=aa20_t.get("loo"),
             ),
             "mdm_16": self._eval_mdm16(
                 records,
@@ -809,6 +1549,8 @@ class MaskedLMOpenEvaluator(OpenModelAuditEvaluator):
                 n_strata=n_mdm_strata,
                 eval_seed=eval_seed,
                 max_calibration_positions=max_calibration_positions,
+                transferred_temperature=aa20_t.get("mdm_16"),
+                transferred_stratum_temperatures=stratum_t,
             ),
         }
 
@@ -823,12 +1565,12 @@ class MDMOpenEvaluator(MaskedLMOpenEvaluator):
 
 
 # --------------------------------------------------------------------------- #
-# 4A. ProteinMPNN Structure-Conditioned Evaluator
+# 4A. ProteinMPNN Structure-Conditioned Evaluator (+ Shuffled Derangement Control)
 # --------------------------------------------------------------------------- #
 
 
 class ProteinMPNNOpenEvaluator(OpenModelAuditEvaluator):
-    """Evaluates ProteinMPNN strictly over canonical AA20 (stripping index 20 ``X``)."""
+    """Evaluates ProteinMPNN strictly over canonical AA20 (stripping index 20 ``X``) with shuffled 3D control."""
 
     def __init__(
         self,
@@ -844,12 +1586,15 @@ class ProteinMPNNOpenEvaluator(OpenModelAuditEvaluator):
             n_params_total=pcounts["n_params_total"],
             n_params_emb=pcounts["n_params_emb"],
             n_params_non_emb=pcounts["n_params_non_emb"],
+            n_non_embedding_params_total=pcounts["n_non_embedding_params_total"],
+            n_non_embedding_params_active=pcounts["n_non_embedding_params_active"],
             device=str(adapter.device),
             dtype=str(adapter.dtype),
             supports_sequence_splits=False,
             supports_3d_panel=True,
             supports_3d_ablation=False,
             extra_metadata={
+                "readout_protocol": "ar_3d_aa20",
                 "variant": adapter.spec.variant,
                 "noise_angstrom": adapter.ckpt_noise_level,
                 "ca_only": adapter.spec.ca_only,
@@ -860,20 +1605,24 @@ class ProteinMPNNOpenEvaluator(OpenModelAuditEvaluator):
         self.n_permutations = int(n_permutations)
 
     @torch.no_grad()
-    def _eval_3d_subset(
+    def _eval_3d_single_condition(
         self,
         records: Sequence[Paired3DRecord],
         coords_by_key: Mapping[str, np.ndarray],
         *,
         n_loo_probes: int,
         eval_seed: int,
-        seq_reference_bits: float | None,
+        tag_suffix: str = "true",
     ) -> dict[str, Any]:
         from src.capability.unified.proteinmpnn_adapter import _canonical_permutations, _encode_mpnn_seq
 
         ar_seq_bits: list[float] = []
         loo_seq_bits: list[float] = []
         seq_lens: list[int] = []
+        ar_seq_z: list[np.ndarray] = []
+        ar_seq_y: list[np.ndarray] = []
+        loo_seq_z: list[np.ndarray] = []
+        loo_seq_y: list[np.ndarray] = []
         ar_cal = _CalibrationBuffer(seed=eval_seed + 1)
         loo_cal = _CalibrationBuffer(seed=eval_seed + 2)
         aa20_t = torch.arange(20, dtype=torch.long, device=self.device)
@@ -911,12 +1660,13 @@ class ProteinMPNNOpenEvaluator(OpenModelAuditEvaluator):
                     / LN2
                 )
                 ar_seq_bits.append(float(ce_ar_bits.mean().item()))
-                ar_cal.add(
-                    z20_ar.reshape(-1, 20).detach().cpu().numpy(),
-                    np.tile(y_np, n_p),
-                )
+                z_ar_np = z20_ar.reshape(-1, 20).detach().cpu().numpy()
+                y_ar_np = np.tile(y_np, n_p)
+                ar_seq_z.append(z_ar_np)
+                ar_seq_y.append(y_ar_np)
+                ar_cal.add(z_ar_np, y_ar_np)
 
-                # 2. Single-site LOO (place each probed position LAST in decoding order)
+                # 2. Single-site LOO (32 probes/seq by default: place each probed position LAST in decoding order)
                 probes = deterministic_loo_positions(idx, L, n_probes=n_loo_probes, eval_seed=eval_seed + 300)
                 base_order = np.arange(L, dtype=np.int64)
                 loo_orders = np.empty((len(probes), L), dtype=np.int64)
@@ -940,28 +1690,83 @@ class ProteinMPNNOpenEvaluator(OpenModelAuditEvaluator):
                 y_loo_t = torch.as_tensor(y_loo_np, dtype=torch.long, device=self.device)
                 ce_loo_bits = F.cross_entropy(z20_loo, y_loo_t, reduction="none").to(torch.float64) / LN2
                 loo_seq_bits.append(float(ce_loo_bits.mean().item()))
+                z_loo_np = z20_loo.detach().cpu().numpy()
+                loo_seq_z.append(z_loo_np)
+                loo_seq_y.append(y_loo_np)
                 w_loo = np.full(len(probes), float(L) / float(len(probes)), dtype=np.float64)
-                loo_cal.add(z20_loo.detach().cpu().numpy(), y_loo_np, weights=w_loo)
+                loo_cal.add(z_loo_np, y_loo_np, weights=w_loo)
                 seq_lens.append(L)
 
         za, ya, wa = ar_cal.finalize()
         zl, yl, wl = loo_cal.finalize()
-        ar_summary = _summarize_seq_bits(ar_seq_bits, seq_lens, logits_20=za, targets_20=ya, weights=wa)
-        loo_summary = _summarize_seq_bits(loo_seq_bits, seq_lens, logits_20=zl, targets_20=yl, weights=wl)
-        return {
-            "ar_3d_perm_avg": ar_summary,
-            "loo_3d": loo_summary,
+        ar_summary = _summarize_seq_bits(
+            ar_seq_bits,
+            seq_lens,
+            logits_20=za,
+            targets_20=ya,
+            weights=wa,
+            records=records,
+            per_seq_z20=ar_seq_z,
+            per_seq_y20=ar_seq_y,
+            readout_protocol="ar_3d_aa20",
+            seed_tag=f"{self.model_id}:ar_3d:{tag_suffix}",
+        )
+        loo_summary = _summarize_seq_bits(
+            loo_seq_bits,
+            seq_lens,
+            logits_20=zl,
+            targets_20=yl,
+            weights=wl,
+            records=records,
+            per_seq_z20=loo_seq_z,
+            per_seq_y20=loo_seq_y,
+            readout_protocol="loo_3d_aa20",
+            seed_tag=f"{self.model_id}:loo_3d:{tag_suffix}",
+        )
+        loo_summary["n_probes_per_seq"] = int(n_loo_probes)
+        return {"ar_3d_perm_avg": ar_summary, "loo_3d": loo_summary}
+
+    def _assemble_mpnn_node(
+        self,
+        records: Sequence[Paired3DRecord],
+        true_cond: Mapping[str, Any],
+        shuf_cond: Mapping[str, Any] | None,
+        *,
+        seq_reference_bits: float | None,
+        scope_tag: str,
+    ) -> dict[str, Any]:
+        ar_true = true_cond["ar_3d_perm_avg"]
+        loo_true = true_cond["loo_3d"]
+        node: dict[str, Any] = {
+            "ar_3d_perm_avg": ar_true,
+            "loo_3d": loo_true,
+            "h_true": {"ar_3d_perm_avg": ar_true, "loo_3d": loo_true},
             "b_ext_ar": compute_multitrack_b_ext(
-                ar_summary["bits_per_res"],
-                h_unconditioned=None,
-                h_seq_reference=seq_reference_bits,
+                ar_true["bits_per_res"], h_unconditioned=None, h_seq_reference=seq_reference_bits
             ),
             "b_ext_loo": compute_multitrack_b_ext(
-                loo_summary["bits_per_res"],
-                h_unconditioned=None,
-                h_seq_reference=seq_reference_bits,
+                loo_true["bits_per_res"], h_unconditioned=None, h_seq_reference=seq_reference_bits
             ),
         }
+        if shuf_cond is not None and len(records) > 0:
+            ar_shuf = shuf_cond["ar_3d_perm_avg"]
+            loo_shuf = shuf_cond["loo_3d"]
+            node["h_shuffled"] = {"ar_3d_perm_avg": ar_shuf, "loo_3d": loo_shuf}
+            b_vs_shuf: dict[str, Any] = {}
+            for r_key in ("ar_3d_perm_avg", "loo_3d"):
+                t_node = true_cond[r_key]
+                s_node = shuf_cond[r_key]
+                b_vs_shuf[r_key] = compute_paired_b_ext_with_bootstrap(
+                    records,
+                    t_node["_seq_raw_total_bits"],
+                    s_node["_seq_raw_total_bits"],
+                    t_node["_seq_weights"],
+                    conditioned_cal_seq_bits=t_node.get("_seq_cal_total_bits"),
+                    baseline_cal_seq_bits=s_node.get("_seq_cal_total_bits"),
+                    seed_tag=f"{self.model_id}:{scope_tag}:{r_key}:vs_shuffled",
+                )
+            node["b_ext_vs_shuffled"] = b_vs_shuf
+        return node
 
     def evaluate_3d_panel(
         self,
@@ -974,40 +1779,72 @@ class ProteinMPNNOpenEvaluator(OpenModelAuditEvaluator):
         n_mdm_strata: int = DEFAULT_MDM_STRATA,
         eval_seed: int = 20261129,
         seq_reference_bits: float | None = None,
+        include_shuffled_control: bool = True,
     ) -> dict[str, Any]:
         del batch_size, n_mlm15_draws, n_mdm_strata
-        by_group: dict[str, list[Paired3DRecord]] = defaultdict(list)
-        for r in records:
-            by_group[r.domain_group].append(r)
+        from src.capability.supply_demand.panmodal_b_ext import build_shuffled_3d_panel
+
+        already_shuffled = bool(records) and all(
+            str(r.source_kind).endswith("_shuffled_control") for r in records
+        )
+        run_shuf = bool(include_shuffled_control and not already_shuffled and len(records) > 0)
+        shuf_records, shuf_coords = (
+            build_shuffled_3d_panel(records, coords_by_key, seed=eval_seed + 777)
+            if run_shuf
+            else ([], {})
+        )
+
+        true_all = self._eval_3d_single_condition(
+            records, coords_by_key, n_loo_probes=n_loo_probes, eval_seed=eval_seed, tag_suffix="true_all"
+        )
+        shuf_all = (
+            self._eval_3d_single_condition(
+                shuf_records, shuf_coords, n_loo_probes=n_loo_probes, eval_seed=eval_seed, tag_suffix="shuf_all"
+            )
+            if run_shuf
+            else None
+        )
+
+        by_group_idx: dict[str, list[int]] = defaultdict(list)
+        for idx, r in enumerate(records):
+            by_group_idx[r.domain_group].append(idx)
 
         out: dict[str, Any] = {
-            "overall": self._eval_3d_subset(
-                records,
-                coords_by_key,
-                n_loo_probes=n_loo_probes,
-                eval_seed=eval_seed,
-                seq_reference_bits=seq_reference_bits,
+            "overall": self._assemble_mpnn_node(
+                records, true_all, shuf_all, seq_reference_bits=seq_reference_bits, scope_tag="overall"
             ),
             "by_domain_group": {},
         }
-        for grp in sorted(by_group.keys()):
-            out["by_domain_group"][grp] = self._eval_3d_subset(
-                by_group[grp],
-                coords_by_key,
-                n_loo_probes=n_loo_probes,
-                eval_seed=eval_seed,
-                seq_reference_bits=seq_reference_bits,
+        for grp in sorted(by_group_idx.keys()):
+            idxs = by_group_idx[grp]
+            g_recs = [records[i] for i in idxs]
+            g_true = self._eval_3d_single_condition(
+                g_recs, coords_by_key, n_loo_probes=n_loo_probes, eval_seed=eval_seed, tag_suffix=f"true_{grp}"
+            )
+            g_shuf = (
+                self._eval_3d_single_condition(
+                    [shuf_records[i] for i in idxs],
+                    shuf_coords,
+                    n_loo_probes=n_loo_probes,
+                    eval_seed=eval_seed,
+                    tag_suffix=f"shuf_{grp}",
+                )
+                if run_shuf
+                else None
+            )
+            out["by_domain_group"][grp] = self._assemble_mpnn_node(
+                g_recs, g_true, g_shuf, seq_reference_bits=seq_reference_bits, scope_tag=grp
             )
         return out
 
 
 # --------------------------------------------------------------------------- #
-# 4B. SaProt Multi-Track (AA + Foldseek 3Di) Evaluator
+# 4B. SaProt Multi-Track (AA + Foldseek 3Di) Evaluator (+ Shuffled 3Di & OOD Curve)
 # --------------------------------------------------------------------------- #
 
 
 class SaProtOpenEvaluator(OpenModelAuditEvaluator):
-    """Evaluates SaProt with BOTH 3Di structure context $Z_{\\mathrm{3D}}$ and `#`-ablated $Z=\\varnothing$."""
+    """Evaluates SaProt across ``#`` (`empty`), ``full_3di``, ``context_only_3di``, and ``shuffled_3di``."""
 
     def __init__(self, adapter: Any) -> None:
         pcounts = count_model_parameters(adapter.model)
@@ -1018,12 +1855,14 @@ class SaProtOpenEvaluator(OpenModelAuditEvaluator):
             n_params_total=pcounts["n_params_total"],
             n_params_emb=pcounts["n_params_emb"],
             n_params_non_emb=pcounts["n_params_non_emb"],
+            n_non_embedding_params_total=pcounts["n_non_embedding_params_total"],
+            n_non_embedding_params_active=pcounts["n_non_embedding_params_active"],
             device=str(adapter.device),
             dtype=str(adapter.dtype),
             supports_sequence_splits=True,
             supports_3d_panel=True,
             supports_3d_ablation=True,
-            extra_metadata={"vocab_kind": "saprot_441_aa_3di"},
+            extra_metadata={"vocab_kind": "saprot_441_aa_3di", "readout_protocol": "mlm_aa20"},
         )
         self.adapter = adapter
         self.pad_id = (
@@ -1031,10 +1870,8 @@ class SaProtOpenEvaluator(OpenModelAuditEvaluator):
             if getattr(adapter.tokenizer, "pad_token_id", None) is not None
             else 1
         )
-        # (20, 21) matrix: for each AA, all 20 lowercase 3Di tokens + the AA# token
         mat_21 = [list(adapter.aa_struct_ids[aa]) + [int(adapter.aa_hash_id[aa])] for aa in AA20]
         self._aa20_21_ids_t = torch.as_tensor(mat_21, dtype=torch.long, device=self.device)
-        # Lookup {3di_char: tensor(20,)} for exact AA+s conditioning
         self._ids_given_3di: dict[str, torch.Tensor] = {}
         for s_char in adapter.struct_chars:
             self._ids_given_3di[s_char] = torch.as_tensor(
@@ -1057,13 +1894,13 @@ class SaProtOpenEvaluator(OpenModelAuditEvaluator):
         """Convert full 446-vocab logits ``(V,)`` to strict 20-AA logits ``(20,)``."""
         if known_3di is not None and known_3di in self._ids_given_3di:
             return row_logits.index_select(0, self._ids_given_3di[known_3di]).float()
-        # Marginalize over all 21 tokens per AA in log-space (strict AA20 simplex, matching causal control)
         full_lp = F.log_softmax(row_logits.float(), dim=-1)
         return torch.logsumexp(full_lp[self._aa20_21_ids_t], dim=-1)
 
     @torch.no_grad()
     def _eval_readouts_generic(
         self,
+        records: Sequence[Any],
         seqs: Sequence[str],
         three_di_list: Sequence[str | None],
         *,
@@ -1074,17 +1911,35 @@ class SaProtOpenEvaluator(OpenModelAuditEvaluator):
         n_mdm_strata: int,
         eval_seed: int,
         max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
+        seed_prefix: str = "saprot",
     ) -> dict[str, dict[str, Any]]:
+        if not seqs:
+            return {
+                "mlm_15": _summarize_seq_bits([], []),
+                "loo": _summarize_seq_bits([], []),
+                "mdm_16": _summarize_seq_bits([], []),
+            }
         encoded = [self._encode(s, s3) for s, s3 in zip(seqs, three_di_list)]
         bs = max(1, int(batch_size))
+        aa20_t = (calibration_context or {}).get("aa20_temperatures") or {}
+        stratum_t = (calibration_context or {}).get("mdm_stratum_temperatures")
 
         def _run_mask_mode(mode: str, n_steps: int) -> dict[str, Any]:
             seq_step_bits: list[list[float]] = [[] for _ in range(len(seqs))]
+            seq_z_parts: list[list[np.ndarray]] = [[] for _ in range(len(seqs))]
+            seq_y_parts: list[list[np.ndarray]] = [[] for _ in range(len(seqs))]
             seq_lens = [len(s) for s in seqs]
             cal_buf = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 7)
             stratum_weighted_sum = np.zeros(n_steps, dtype=np.float64)
             stratum_res_sum = np.zeros(n_steps, dtype=np.float64)
             stratum_mask_frac_sum = np.zeros(n_steps, dtype=np.float64)
+            per_s_cap = max(2048, int(max_calibration_positions) // max(1, n_steps))
+            stratum_cal_bufs = (
+                [_CalibrationBuffer(max_positions=per_s_cap, seed=eval_seed + 300 + s) for s in range(n_steps)]
+                if mode == "mdm_16"
+                else None
+            )
 
             with _precision_ctx(self.device, self.dtype):
                 for step in range(n_steps):
@@ -1105,12 +1960,11 @@ class SaProtOpenEvaluator(OpenModelAuditEvaluator):
                                 m = deterministic_fixed_rate_mask(
                                     seq_i, L, draw_idx=step, mask_rate=0.15, eval_seed=eval_seed + 100
                                 )
-                                pos = np.flatnonzero(m)
                             else:
                                 m, _m_cnt, _u = deterministic_mdm_stratum_mask(
                                     seq_i, L, stratum=step, n_strata=n_steps, eval_seed=eval_seed
                                 )
-                                pos = np.flatnonzero(m)
+                            pos = np.flatnonzero(m)
                             t_ids = torch.as_tensor(ids, dtype=torch.long, device=self.device)
                             known_list: list[str | None] = []
                             for p in pos:
@@ -1148,30 +2002,88 @@ class SaProtOpenEvaluator(OpenModelAuditEvaluator):
                             ce_bits = F.cross_entropy(z_rows, y_t, reduction="none").to(torch.float64) / LN2
                             h_val = float(ce_bits.mean().item())
                             seq_step_bits[seq_i].append(h_val)
-                            if mode == "mdm_16":
+                            z_np = z_rows.detach().cpu().numpy()
+                            seq_z_parts[seq_i].append(z_np)
+                            seq_y_parts[seq_i].append(y_np)
+                            if mode == "mdm_16" and stratum_cal_bufs is not None:
                                 stratum_weighted_sum[step] += h_val * float(L)
                                 stratum_res_sum[step] += float(L)
                                 stratum_mask_frac_sum[step] += (float(len(pos)) / float(L)) * float(L)
+                                stratum_cal_bufs[step].add(
+                                    z_np, y_np, weights=np.full(len(pos), float(L) / float(len(pos)), dtype=np.float64)
+                                )
                             w_site = np.full(len(pos), float(L) / float(n_steps * len(pos)), dtype=np.float64)
-                            cal_buf.add(z_rows.detach().cpu().numpy(), y_np, weights=w_site)
+                            cal_buf.add(z_np, y_np, weights=w_site)
 
             final_bits = [float(np.mean(v)) for v in seq_step_bits]
             z, y, w = cal_buf.finalize()
-            res = _summarize_seq_bits(final_bits, seq_lens, logits_20=z, targets_20=y, weights=w)
-            if mode == "mdm_16":
-                res["stratum_curve"] = [
-                    {
-                        "stratum": int(s),
-                        "mean_mask_frac": float(stratum_mask_frac_sum[s] / max(stratum_res_sum[s], 1.0)),
-                        "bits_per_res": float(stratum_weighted_sum[s] / max(stratum_res_sum[s], 1.0)),
-                    }
-                    for s in range(n_steps)
-                ]
+            res = _summarize_seq_bits(
+                final_bits,
+                seq_lens,
+                logits_20=z,
+                targets_20=y,
+                weights=w,
+                transferred_temperature=aa20_t.get(mode),
+                readout_protocol=f"{mode}_aa20",
+            )
+            eff_t = float(res["optimal_temperature"])
+            if math.isfinite(eff_t):
+                seq_cal_rates = np.asarray(
+                    [
+                        float(
+                            np.mean(
+                                [
+                                    float(per_position_aa20_bits_at_temperature(zk, yk, eff_t).mean())
+                                    for zk, yk in zip(seq_z_parts[i], seq_y_parts[i])
+                                ]
+                            )
+                        )
+                        for i in range(len(seqs))
+                    ],
+                    dtype=np.float64,
+                )
+                l_arr = np.asarray(seq_lens, dtype=np.float64)
+                b_arr = np.asarray(final_bits, dtype=np.float64)
+                boot = compute_split_cluster_bootstrap(
+                    records,
+                    b_arr * l_arr,
+                    l_arr,
+                    seq_cal_bits=seq_cal_rates * l_arr,
+                    seed_tag=f"{self.model_id}:{seed_prefix}:{mode}",
+                )
+                res["n_clusters"] = int(boot["n_clusters"])
+                res["bootstrap"] = {
+                    "bits_per_res": boot["bits_per_res"],
+                    "calibrated_bits_per_res": boot["calibrated_bits_per_res"],
+                    "delta_cal_bits": boot["delta_cal_bits"],
+                }
+                res["_replicates_raw"] = boot["_replicates_raw"]
+                res["_replicates_cal"] = boot["_replicates_cal"]
+                res["_seq_raw_total_bits"] = b_arr * l_arr
+                res["_seq_cal_total_bits"] = seq_cal_rates * l_arr
+                res["_seq_weights"] = l_arr
+
+            if mode == "mdm_16" and stratum_cal_bufs is not None:
+                curve, extra_ood, fitted_t_s = _finalize_mdm_stratum_curve(
+                    stratum_weighted_sum,
+                    stratum_res_sum,
+                    stratum_mask_frac_sum,
+                    stratum_cal_buffers=stratum_cal_bufs,
+                    transferred_stratum_temperatures=stratum_t,
+                )
+                res["n_strata"] = int(n_steps)
+                res["stratum_curve"] = curve
+                res.update(extra_ood)
+                res["_stratum_temperatures"] = fitted_t_s
+            else:
+                res["n_draws"] = int(n_steps)
             return res
 
         # Single-site LOO
         loo_bits: list[float] = []
         loo_lens = [len(s) for s in seqs]
+        loo_z_seq: list[np.ndarray] = []
+        loo_y_seq: list[np.ndarray] = []
         loo_cal = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 19)
         with _precision_ctx(self.device, self.dtype):
             for seq_i, (seq, s3) in enumerate(zip(seqs, three_di_list)):
@@ -1180,6 +2092,8 @@ class SaProtOpenEvaluator(OpenModelAuditEvaluator):
                 probes = deterministic_loo_positions(seq_i, L, n_probes=n_loo_probes, eval_seed=eval_seed + 200)
                 row = torch.as_tensor(ids, dtype=torch.long, device=self.device)
                 site_bits: list[float] = []
+                z_chunks: list[np.ndarray] = []
+                y_chunks: list[np.ndarray] = []
                 for start in range(0, len(probes), bs):
                     chunk = probes[start : start + bs]
                     b_inp = row.unsqueeze(0).repeat(len(chunk), 1)
@@ -1205,14 +2119,33 @@ class SaProtOpenEvaluator(OpenModelAuditEvaluator):
                     y_t = torch.as_tensor(y_np, dtype=torch.long, device=self.device)
                     ce_bits = F.cross_entropy(z_rows, y_t, reduction="none").to(torch.float64) / LN2
                     site_bits.extend(ce_bits.detach().cpu().tolist())
+                    z_np = z_rows.detach().cpu().numpy()
+                    z_chunks.append(z_np)
+                    y_chunks.append(y_np)
                     w_chunk = np.full(len(chunk), float(L) / float(len(probes)), dtype=np.float64)
-                    loo_cal.add(z_rows.detach().cpu().numpy(), y_np, weights=w_chunk)
+                    loo_cal.add(z_np, y_np, weights=w_chunk)
                 loo_bits.append(float(np.mean(site_bits)))
+                loo_z_seq.append(np.concatenate(z_chunks, axis=0))
+                loo_y_seq.append(np.concatenate(y_chunks, axis=0))
 
         zl, yl, wl = loo_cal.finalize()
+        loo_res = _summarize_seq_bits(
+            loo_bits,
+            loo_lens,
+            logits_20=zl,
+            targets_20=yl,
+            weights=wl,
+            records=records,
+            per_seq_z20=loo_z_seq,
+            per_seq_y20=loo_y_seq,
+            transferred_temperature=aa20_t.get("loo"),
+            readout_protocol="loo_aa20",
+            seed_tag=f"{self.model_id}:{seed_prefix}:loo",
+        )
+        loo_res["n_probes_per_seq"] = int(n_loo_probes)
         return {
             "mlm_15": _run_mask_mode("mlm_15", int(n_mlm15_draws)),
-            "loo": _summarize_seq_bits(loo_bits, loo_lens, logits_20=zl, targets_20=yl, weights=wl),
+            "loo": loo_res,
             "mdm_16": _run_mask_mode("mdm_16", int(n_mdm_strata)),
         }
 
@@ -1226,9 +2159,11 @@ class SaProtOpenEvaluator(OpenModelAuditEvaluator):
         n_mdm_strata: int = DEFAULT_MDM_STRATA,
         eval_seed: int = 20261129,
         max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
     ) -> dict[str, dict[str, Any]]:
         seqs = [r.sequence for r in records]
         return self._eval_readouts_generic(
+            records,
             seqs,
             [None] * len(seqs),
             use_target_3di_mask=False,
@@ -1238,21 +2173,46 @@ class SaProtOpenEvaluator(OpenModelAuditEvaluator):
             n_mdm_strata=n_mdm_strata,
             eval_seed=eval_seed,
             max_calibration_positions=max_calibration_positions,
+            calibration_context=calibration_context,
+            seed_prefix="seq_split",
         )
+
+    @staticmethod
+    def _permute_3di_strings(records: Sequence[Paired3DRecord], seed: int) -> list[str]:
+        rng = np.random.default_rng(int(seed))
+        out: list[str] = []
+        for rec in records:
+            chars = list(rec.three_di_seq)
+            if len(chars) > 1:
+                perm = rng.permutation(len(chars))
+                shuf = "".join(chars[i] for i in perm)
+                if shuf == rec.three_di_seq and len(set(chars)) > 1:
+                    for shift in range(1, len(chars)):
+                        cand = rec.three_di_seq[shift:] + rec.three_di_seq[:shift]
+                        if cand != rec.three_di_seq:
+                            shuf = cand
+                            break
+                out.append(shuf)
+            else:
+                out.append(rec.three_di_seq)
+        return out
 
     def _eval_3d_subset(
         self,
         records: Sequence[Paired3DRecord],
         *,
+        shuf_tdis: Sequence[str] | None,
         batch_size: int,
         n_mlm15_draws: int,
         n_loo_probes: int,
         n_mdm_strata: int,
         eval_seed: int,
+        scope_tag: str = "overall",
     ) -> dict[str, Any]:
         seqs = [r.sequence for r in records]
         tdis = [r.three_di_seq for r in records]
         uncond = self._eval_readouts_generic(
+            records,
             seqs,
             [None] * len(seqs),
             use_target_3di_mask=False,
@@ -1261,8 +2221,10 @@ class SaProtOpenEvaluator(OpenModelAuditEvaluator):
             n_loo_probes=n_loo_probes,
             n_mdm_strata=n_mdm_strata,
             eval_seed=eval_seed,
+            seed_prefix=f"{scope_tag}:empty",
         )
         cond_full = self._eval_readouts_generic(
+            records,
             seqs,
             tdis,
             use_target_3di_mask=True,
@@ -1271,8 +2233,10 @@ class SaProtOpenEvaluator(OpenModelAuditEvaluator):
             n_loo_probes=n_loo_probes,
             n_mdm_strata=n_mdm_strata,
             eval_seed=eval_seed,
+            seed_prefix=f"{scope_tag}:full_3di",
         )
         cond_ctx_only = self._eval_readouts_generic(
+            records,
             seqs,
             tdis,
             use_target_3di_mask=False,
@@ -1281,26 +2245,80 @@ class SaProtOpenEvaluator(OpenModelAuditEvaluator):
             n_loo_probes=n_loo_probes,
             n_mdm_strata=n_mdm_strata,
             eval_seed=eval_seed,
+            seed_prefix=f"{scope_tag}:ctx_3di",
         )
-        b_ext_full = {
-            k: compute_multitrack_b_ext(
-                cond_full[k]["bits_per_res"], h_unconditioned=uncond[k]["bits_per_res"]
-            )
-            for k in ("mlm_15", "loo", "mdm_16")
-        }
-        b_ext_ctx_only = {
-            k: compute_multitrack_b_ext(
-                cond_ctx_only[k]["bits_per_res"], h_unconditioned=uncond[k]["bits_per_res"]
-            )
-            for k in ("mlm_15", "loo", "mdm_16")
-        }
-        return {
+
+        def _paired_map(cond_map: Mapping[str, Any], base_map: Mapping[str, Any], label: str) -> dict[str, Any]:
+            res_map: dict[str, Any] = {}
+            for k in ("mlm_15", "loo", "mdm_16"):
+                c_n = cond_map[k]
+                b_n = base_map[k]
+                if "_seq_raw_total_bits" in c_n and "_seq_raw_total_bits" in b_n:
+                    res_map[k] = compute_paired_b_ext_with_bootstrap(
+                        records,
+                        c_n["_seq_raw_total_bits"],
+                        b_n["_seq_raw_total_bits"],
+                        c_n["_seq_weights"],
+                        conditioned_cal_seq_bits=c_n.get("_seq_cal_total_bits"),
+                        baseline_cal_seq_bits=b_n.get("_seq_cal_total_bits"),
+                        seed_tag=f"{self.model_id}:{scope_tag}:{label}:{k}",
+                    )
+                else:
+                    res_map[k] = compute_multitrack_b_ext(c_n["bits_per_res"], h_unconditioned=b_n["bits_per_res"])
+            return res_map
+
+        b_ext_full = _paired_map(cond_full, uncond, "full_vs_empty")
+        b_ext_ctx_only = _paired_map(cond_ctx_only, uncond, "ctx_vs_empty")
+
+        out_node: dict[str, Any] = {
             "unconditioned_null_Z": uncond,
             "conditioned_full_3di": cond_full,
             "conditioned_context_only_3di": cond_ctx_only,
             "b_ext_full_3di": b_ext_full,
             "b_ext_context_only_3di": b_ext_ctx_only,
+            "b_ext_vs_empty": {
+                "full_3di": b_ext_full,
+                "context_only_3di": b_ext_ctx_only,
+            },
         }
+        if shuf_tdis is not None:
+            shuf_full = self._eval_readouts_generic(
+                records,
+                seqs,
+                shuf_tdis,
+                use_target_3di_mask=True,
+                batch_size=batch_size,
+                n_mlm15_draws=n_mlm15_draws,
+                n_loo_probes=n_loo_probes,
+                n_mdm_strata=n_mdm_strata,
+                eval_seed=eval_seed,
+                seed_prefix=f"{scope_tag}:shuf_full_3di",
+            )
+            shuf_ctx = self._eval_readouts_generic(
+                records,
+                seqs,
+                shuf_tdis,
+                use_target_3di_mask=False,
+                batch_size=batch_size,
+                n_mlm15_draws=n_mlm15_draws,
+                n_loo_probes=n_loo_probes,
+                n_mdm_strata=n_mdm_strata,
+                eval_seed=eval_seed,
+                seed_prefix=f"{scope_tag}:shuf_ctx_3di",
+            )
+            b_full_shuf = _paired_map(cond_full, shuf_full, "full_vs_shuf")
+            b_ctx_shuf = _paired_map(cond_ctx_only, shuf_ctx, "ctx_vs_shuf")
+            out_node["shuffled_3di"] = {
+                "full_3di": shuf_full,
+                "context_only_3di": shuf_ctx,
+            }
+            out_node["b_ext_full_3di_vs_shuffled"] = b_full_shuf
+            out_node["b_ext_context_only_3di_vs_shuffled"] = b_ctx_shuf
+            out_node["b_ext_vs_shuffled"] = {
+                "full_3di": b_full_shuf,
+                "context_only_3di": b_ctx_shuf,
+            }
+        return out_node
 
     def evaluate_3d_panel(
         self,
@@ -1313,30 +2331,43 @@ class SaProtOpenEvaluator(OpenModelAuditEvaluator):
         n_mdm_strata: int = DEFAULT_MDM_STRATA,
         eval_seed: int = 20261129,
         seq_reference_bits: float | None = None,
+        include_shuffled_control: bool = True,
     ) -> dict[str, Any]:
         del coords_by_key, seq_reference_bits
-        by_group: dict[str, list[Paired3DRecord]] = defaultdict(list)
-        for r in records:
-            by_group[r.domain_group].append(r)
+        already_shuffled = bool(records) and all(
+            str(r.source_kind).endswith("_shuffled_control") for r in records
+        )
+        run_shuf = bool(include_shuffled_control and not already_shuffled and len(records) > 0)
+        shuf_all_tdis = self._permute_3di_strings(records, eval_seed + 777) if run_shuf else None
+
+        by_group_idx: dict[str, list[int]] = defaultdict(list)
+        for idx, r in enumerate(records):
+            by_group_idx[r.domain_group].append(idx)
+
         out: dict[str, Any] = {
             "overall": self._eval_3d_subset(
                 records,
+                shuf_tdis=shuf_all_tdis,
                 batch_size=batch_size,
                 n_mlm15_draws=n_mlm15_draws,
                 n_loo_probes=n_loo_probes,
                 n_mdm_strata=n_mdm_strata,
                 eval_seed=eval_seed,
+                scope_tag="overall",
             ),
             "by_domain_group": {},
         }
-        for grp in sorted(by_group.keys()):
+        for grp in sorted(by_group_idx.keys()):
+            idxs = by_group_idx[grp]
             out["by_domain_group"][grp] = self._eval_3d_subset(
-                by_group[grp],
+                [records[i] for i in idxs],
+                shuf_tdis=[shuf_all_tdis[i] for i in idxs] if shuf_all_tdis is not None else None,
                 batch_size=batch_size,
                 n_mlm15_draws=n_mlm15_draws,
                 n_loo_probes=n_loo_probes,
                 n_mdm_strata=n_mdm_strata,
                 eval_seed=eval_seed,
+                scope_tag=grp,
             )
         return out
 
@@ -1347,7 +2378,7 @@ class SaProtOpenEvaluator(OpenModelAuditEvaluator):
 
 
 class DPLM2OpenEvaluator(OpenModelAuditEvaluator):
-    """Evaluates DPLM-2 in BOTH ``seq_only`` ($Z=\\varnothing$) and ``struct_conditioned`` ($Z_{\\mathrm{3D}}$)."""
+    """Evaluates DPLM-2 across ``seq_only`` ($Z=\\varnothing$), ``struct_conditioned`` ($Z_{\\mathrm{3D}}$), and ``shuffled_3d``."""
 
     def __init__(self, adapter_seq: Any, adapter_struct: Any | None = None) -> None:
         pcounts = count_model_parameters(adapter_seq.model)
@@ -1358,12 +2389,17 @@ class DPLM2OpenEvaluator(OpenModelAuditEvaluator):
             n_params_total=pcounts["n_params_total"],
             n_params_emb=pcounts["n_params_emb"],
             n_params_non_emb=pcounts["n_params_non_emb"],
+            n_non_embedding_params_total=pcounts["n_non_embedding_params_total"],
+            n_non_embedding_params_active=pcounts["n_non_embedding_params_active"],
             device=str(adapter_seq.device),
             dtype=str(adapter_seq.dtype),
             supports_sequence_splits=True,
             supports_3d_panel=adapter_struct is not None,
             supports_3d_ablation=adapter_struct is not None,
-            extra_metadata={"multitrack_backend": "dplm2_struct_tokenizer"},
+            extra_metadata={
+                "multitrack_backend": "dplm2_struct_tokenizer",
+                "readout_protocol": "mdm_aa20",
+            },
         )
         self.adapter_seq = adapter_seq
         self.adapter_struct = adapter_struct
@@ -1371,6 +2407,7 @@ class DPLM2OpenEvaluator(OpenModelAuditEvaluator):
     @torch.no_grad()
     def _eval_dplm2_records(
         self,
+        records: Sequence[Any],
         adapter: Any,
         seqs: Sequence[str],
         coords_list: Sequence[np.ndarray | None],
@@ -1380,7 +2417,15 @@ class DPLM2OpenEvaluator(OpenModelAuditEvaluator):
         n_mdm_strata: int,
         eval_seed: int,
         max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
+        seed_prefix: str = "dplm2",
     ) -> dict[str, dict[str, Any]]:
+        if not seqs:
+            return {
+                "mlm_15": _summarize_seq_bits([], []),
+                "loo": _summarize_seq_bits([], []),
+                "mdm_16": _summarize_seq_bits([], []),
+            }
         from src.capability.unified.dplm2_adapter import (
             AA_MASK_ID,
             DPLM2_AA20_IDS,
@@ -1395,17 +2440,29 @@ class DPLM2OpenEvaluator(OpenModelAuditEvaluator):
             base_paired, half = adapter._build_paired_ids([aa_ids], [s_ids])
             prepared.append((base_paired, half, bool(single_mod)))
         seq_lens = [len(s) for s in seqs]
+        aa20_temps = (calibration_context or {}).get("aa20_temperatures") or {}
+        stratum_temps = (calibration_context or {}).get("mdm_stratum_temperatures")
 
         def _run_mask_mode(mode: str, n_steps: int) -> dict[str, Any]:
             seq_bits: list[list[float]] = [[] for _ in range(len(seqs))]
+            seq_z_parts: list[list[np.ndarray]] = [[] for _ in range(len(seqs))]
+            seq_y_parts: list[list[np.ndarray]] = [[] for _ in range(len(seqs))]
             cal = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 3)
             stratum_weighted_sum = np.zeros(n_steps, dtype=np.float64)
             stratum_res_sum = np.zeros(n_steps, dtype=np.float64)
             stratum_mask_frac_sum = np.zeros(n_steps, dtype=np.float64)
+            per_s_cap = max(2048, int(max_calibration_positions) // max(1, n_steps))
+            stratum_cal_bufs = (
+                [_CalibrationBuffer(max_positions=per_s_cap, seed=eval_seed + 310 + s) for s in range(n_steps)]
+                if mode == "mdm_16"
+                else None
+            )
 
             with _precision_ctx(self.device, self.dtype):
                 for seq_i, (seq, (base_paired, half, single_mod)) in enumerate(zip(seqs, prepared)):
                     L = len(seq)
+                    pos_per_step: list[np.ndarray] = []
+                    batch = base_paired.expand(n_steps, -1).clone()
                     for step in range(n_steps):
                         if mode == "mlm_15":
                             m = deterministic_fixed_rate_mask(
@@ -1416,54 +2473,139 @@ class DPLM2OpenEvaluator(OpenModelAuditEvaluator):
                                 seq_i, L, stratum=step, n_strata=n_steps, eval_seed=eval_seed
                             )
                         pos = np.flatnonzero(m)
+                        pos_per_step.append(pos)
                         pos_t = torch.as_tensor(pos, dtype=torch.long, device=self.device)
-                        inp = base_paired.clone()
-                        inp[0, half + 1 + pos_t] = AA_MASK_ID
-                        net_out = adapter._forward_paired(inp, single_modality=single_mod)
-                        aa_logits = adapter._extract_aa_logits(net_out, half)[0].float()
-                        z20 = aa20_restricted_logits(aa_logits.index_select(0, 1 + pos_t), aa20_t)
+                        batch[step, half + 1 + pos_t] = AA_MASK_ID
+
+                    net_out = adapter._forward_paired(batch, single_modality=single_mod)
+                    aa_logits_batch = adapter._extract_aa_logits(net_out, half).float()
+
+                    for step, pos in enumerate(pos_per_step):
+                        pos_t = torch.as_tensor(pos, dtype=torch.long, device=self.device)
+                        z20 = aa20_restricted_logits(aa_logits_batch[step].index_select(0, 1 + pos_t), aa20_t)
                         y_np = np.asarray([AA20_INDEX[seq[int(p)]] for p in pos], dtype=np.int64)
                         y_t = torch.as_tensor(y_np, dtype=torch.long, device=self.device)
                         ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
                         h_val = float(ce_bits.mean().item())
                         seq_bits[seq_i].append(h_val)
-                        if mode == "mdm_16":
+                        z_np = z20.detach().cpu().numpy()
+                        seq_z_parts[seq_i].append(z_np)
+                        seq_y_parts[seq_i].append(y_np)
+                        if mode == "mdm_16" and stratum_cal_bufs is not None:
                             stratum_weighted_sum[step] += h_val * float(L)
                             stratum_res_sum[step] += float(L)
                             stratum_mask_frac_sum[step] += (float(len(pos)) / float(L)) * float(L)
+                            stratum_cal_bufs[step].add(
+                                z_np, y_np, weights=np.full(len(pos), float(L) / float(len(pos)), dtype=np.float64)
+                            )
                         w_site = np.full(len(pos), float(L) / float(n_steps * len(pos)), dtype=np.float64)
-                        cal.add(z20.detach().cpu().numpy(), y_np, weights=w_site)
+                        cal.add(z_np, y_np, weights=w_site)
+            final_bits = [float(np.mean(v)) for v in seq_bits]
             z, y, w = cal.finalize()
             res = _summarize_seq_bits(
-                [float(np.mean(v)) for v in seq_bits], seq_lens, logits_20=z, targets_20=y, weights=w
+                final_bits,
+                seq_lens,
+                logits_20=z,
+                targets_20=y,
+                weights=w,
+                transferred_temperature=aa20_temps.get(mode),
+                readout_protocol=f"{mode}_aa20",
             )
-            if mode == "mdm_16":
-                res["stratum_curve"] = [
-                    {
-                        "stratum": int(s),
-                        "mean_mask_frac": float(stratum_mask_frac_sum[s] / max(stratum_res_sum[s], 1.0)),
-                        "bits_per_res": float(stratum_weighted_sum[s] / max(stratum_res_sum[s], 1.0)),
-                    }
-                    for s in range(n_steps)
-                ]
+            eff_t = float(res["optimal_temperature"])
+            if math.isfinite(eff_t):
+                seq_cal_rates = np.asarray(
+                    [
+                        float(
+                            np.mean(
+                                [
+                                    float(per_position_aa20_bits_at_temperature(zk, yk, eff_t).mean())
+                                    for zk, yk in zip(seq_z_parts[i], seq_y_parts[i])
+                                ]
+                            )
+                        )
+                        for i in range(len(seqs))
+                    ],
+                    dtype=np.float64,
+                )
+                l_arr = np.asarray(seq_lens, dtype=np.float64)
+                b_arr = np.asarray(final_bits, dtype=np.float64)
+                boot = compute_split_cluster_bootstrap(
+                    records,
+                    b_arr * l_arr,
+                    l_arr,
+                    seq_cal_bits=seq_cal_rates * l_arr,
+                    seed_tag=f"{self.model_id}:{seed_prefix}:{mode}",
+                )
+                res["n_clusters"] = int(boot["n_clusters"])
+                res["bootstrap"] = {
+                    "bits_per_res": boot["bits_per_res"],
+                    "calibrated_bits_per_res": boot["calibrated_bits_per_res"],
+                    "delta_cal_bits": boot["delta_cal_bits"],
+                }
+                res["_replicates_raw"] = boot["_replicates_raw"]
+                res["_replicates_cal"] = boot["_replicates_cal"]
+                res["_seq_raw_total_bits"] = b_arr * l_arr
+                res["_seq_cal_total_bits"] = seq_cal_rates * l_arr
+                res["_seq_weights"] = l_arr
+
+            if mode == "mdm_16" and stratum_cal_bufs is not None:
+                curve, extra_ood, fitted_t_s = _finalize_mdm_stratum_curve(
+                    stratum_weighted_sum,
+                    stratum_res_sum,
+                    stratum_mask_frac_sum,
+                    stratum_cal_buffers=stratum_cal_bufs,
+                    transferred_stratum_temperatures=stratum_temps,
+                )
+                res["n_strata"] = int(n_steps)
+                res["stratum_curve"] = curve
+                res.update(extra_ood)
+                res["_stratum_temperatures"] = fitted_t_s
+            else:
+                res["n_draws"] = int(n_steps)
             return res
 
         loo_bits: list[float] = []
+        loo_z_seq: list[np.ndarray] = []
+        loo_y_seq: list[np.ndarray] = []
         loo_cal = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 9)
         with _precision_ctx(self.device, self.dtype):
-            for seq_i, (seq, c) in enumerate(zip(seqs, coords_list)):
+            for seq_i, (seq, (base_paired, half, single_mod)) in enumerate(zip(seqs, prepared)):
                 L = len(seq)
                 probes = deterministic_loo_positions(seq_i, L, n_probes=n_loo_probes, eval_seed=eval_seed + 200)
-                lp = adapter.site_conditional_logprobs(seq, positions=probes.tolist(), coords=c)
+                cur = len(probes)
+                batch = base_paired.expand(cur, -1).clone()
+                row_ar = torch.arange(cur, device=self.device, dtype=torch.long)
+                pos_t = torch.as_tensor(probes, device=self.device, dtype=torch.long)
+                batch[row_ar, half + 1 + pos_t] = AA_MASK_ID
+                net_out = adapter._forward_paired(batch, single_modality=single_mod)
+                aa_logits = adapter._extract_aa_logits(net_out, half)
+                site_logits = aa_logits[row_ar, 1 + pos_t, :].index_select(-1, aa20_t).to(dtype=torch.float32)
+                lp = F.log_softmax(site_logits, dim=-1).detach().cpu().numpy()
                 y_np = np.asarray([AA20_INDEX[seq[int(p)]] for p in probes], dtype=np.int64)
                 ce_bits = -lp[np.arange(len(probes)), y_np] / LN2
                 loo_bits.append(float(np.mean(ce_bits)))
+                loo_z_seq.append(np.asarray(lp, dtype=np.float32))
+                loo_y_seq.append(y_np)
                 w_loo = np.full(len(probes), float(L) / float(len(probes)), dtype=np.float64)
                 loo_cal.add(lp, y_np, weights=w_loo)
         zl, yl, wl = loo_cal.finalize()
+        loo_res = _summarize_seq_bits(
+            loo_bits,
+            seq_lens,
+            logits_20=zl,
+            targets_20=yl,
+            weights=wl,
+            records=records,
+            per_seq_z20=loo_z_seq,
+            per_seq_y20=loo_y_seq,
+            transferred_temperature=aa20_temps.get("loo"),
+            readout_protocol="loo_aa20",
+            seed_tag=f"{self.model_id}:{seed_prefix}:loo",
+        )
+        loo_res["n_probes_per_seq"] = int(n_loo_probes)
         return {
             "mlm_15": _run_mask_mode("mlm_15", int(n_mlm15_draws)),
-            "loo": _summarize_seq_bits(loo_bits, seq_lens, logits_20=zl, targets_20=yl, weights=wl),
+            "loo": loo_res,
             "mdm_16": _run_mask_mode("mdm_16", int(n_mdm_strata)),
         }
 
@@ -1477,10 +2619,12 @@ class DPLM2OpenEvaluator(OpenModelAuditEvaluator):
         n_mdm_strata: int = DEFAULT_MDM_STRATA,
         eval_seed: int = 20261129,
         max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
     ) -> dict[str, dict[str, Any]]:
         del batch_size
         seqs = [r.sequence for r in records]
         return self._eval_dplm2_records(
+            records,
             self.adapter_seq,
             seqs,
             [None] * len(seqs),
@@ -1489,6 +2633,8 @@ class DPLM2OpenEvaluator(OpenModelAuditEvaluator):
             n_mdm_strata=n_mdm_strata,
             eval_seed=eval_seed,
             max_calibration_positions=max_calibration_positions,
+            calibration_context=calibration_context,
+            seed_prefix="seq_split",
         )
 
     def evaluate_3d_panel(
@@ -1502,15 +2648,47 @@ class DPLM2OpenEvaluator(OpenModelAuditEvaluator):
         n_mdm_strata: int = DEFAULT_MDM_STRATA,
         eval_seed: int = 20261129,
         seq_reference_bits: float | None = None,
+        include_shuffled_control: bool = True,
     ) -> dict[str, Any]:
         del batch_size, seq_reference_bits
         if self.adapter_struct is None:
             raise RuntimeError(f"{self.model_id}: struct_conditioned adapter not loaded")
+        from src.capability.supply_demand.panmodal_b_ext import build_shuffled_3d_panel
 
-        def _subset(sub: Sequence[Paired3DRecord]) -> dict[str, Any]:
+        already_shuffled = bool(records) and all(
+            str(r.source_kind).endswith("_shuffled_control") for r in records
+        )
+        run_shuf = bool(include_shuffled_control and not already_shuffled and len(records) > 0)
+        shuf_records, shuf_coords = (
+            build_shuffled_3d_panel(records, coords_by_key, seed=eval_seed + 777)
+            if run_shuf
+            else ([], {})
+        )
+
+        def _paired(sub_recs: Sequence[Paired3DRecord], cond_m: Mapping[str, Any], base_m: Mapping[str, Any], label: str) -> dict[str, Any]:
+            out_m: dict[str, Any] = {}
+            for k in ("mlm_15", "loo", "mdm_16"):
+                cn = cond_m[k]
+                bn = base_m[k]
+                if "_seq_raw_total_bits" in cn and "_seq_raw_total_bits" in bn:
+                    out_m[k] = compute_paired_b_ext_with_bootstrap(
+                        sub_recs,
+                        cn["_seq_raw_total_bits"],
+                        bn["_seq_raw_total_bits"],
+                        cn["_seq_weights"],
+                        conditioned_cal_seq_bits=cn.get("_seq_cal_total_bits"),
+                        baseline_cal_seq_bits=bn.get("_seq_cal_total_bits"),
+                        seed_tag=f"{self.model_id}:{label}:{k}",
+                    )
+                else:
+                    out_m[k] = compute_multitrack_b_ext(cn["bits_per_res"], h_unconditioned=bn["bits_per_res"])
+            return out_m
+
+        def _subset(sub: Sequence[Paired3DRecord], shuf_sub: Sequence[Paired3DRecord] | None, scope_tag: str) -> dict[str, Any]:
             seqs = [r.sequence for r in sub]
             coords = [coords_by_key[r.coords_key] for r in sub]
             uncond = self._eval_dplm2_records(
+                sub,
                 self.adapter_seq,
                 seqs,
                 [None] * len(seqs),
@@ -1518,8 +2696,10 @@ class DPLM2OpenEvaluator(OpenModelAuditEvaluator):
                 n_loo_probes=n_loo_probes,
                 n_mdm_strata=n_mdm_strata,
                 eval_seed=eval_seed,
+                seed_prefix=f"{scope_tag}:seq_only",
             )
             cond = self._eval_dplm2_records(
+                sub,
                 self.adapter_struct,
                 seqs,
                 coords,
@@ -1527,35 +2707,888 @@ class DPLM2OpenEvaluator(OpenModelAuditEvaluator):
                 n_loo_probes=n_loo_probes,
                 n_mdm_strata=n_mdm_strata,
                 eval_seed=eval_seed,
+                seed_prefix=f"{scope_tag}:struct_3d",
             )
-            return {
+            b_vs_empty = _paired(sub, cond, uncond, f"{scope_tag}:vs_empty")
+            node: dict[str, Any] = {
                 "unconditioned_null_Z": uncond,
                 "conditioned_3d": cond,
-                "b_ext": {
-                    k: compute_multitrack_b_ext(cond[k]["bits_per_res"], h_unconditioned=uncond[k]["bits_per_res"])
-                    for k in ("mlm_15", "loo", "mdm_16")
-                },
+                "b_ext": b_vs_empty,
+                "b_ext_vs_empty": b_vs_empty,
             }
+            if shuf_sub is not None and len(shuf_sub) == len(sub):
+                s_coords = [shuf_coords[r.coords_key] for r in shuf_sub]
+                shuf_res = self._eval_dplm2_records(
+                    sub,
+                    self.adapter_struct,
+                    seqs,
+                    s_coords,
+                    n_mlm15_draws=n_mlm15_draws,
+                    n_loo_probes=n_loo_probes,
+                    n_mdm_strata=n_mdm_strata,
+                    eval_seed=eval_seed,
+                    seed_prefix=f"{scope_tag}:shuffled_3d",
+                )
+                node["shuffled_3d"] = shuf_res
+                node["b_ext_vs_shuffled"] = _paired(sub, cond, shuf_res, f"{scope_tag}:vs_shuffled")
+            return node
 
-        by_group: dict[str, list[Paired3DRecord]] = defaultdict(list)
-        for r in records:
-            by_group[r.domain_group].append(r)
+        by_group_idx: dict[str, list[int]] = defaultdict(list)
+        for idx, r in enumerate(records):
+            by_group_idx[r.domain_group].append(idx)
         return {
-            "overall": _subset(records),
-            "by_domain_group": {g: _subset(by_group[g]) for g in sorted(by_group.keys())},
+            "overall": _subset(records, shuf_records if run_shuf else None, "overall"),
+            "by_domain_group": {
+                g: _subset(
+                    [records[i] for i in by_group_idx[g]],
+                    [shuf_records[i] for i in by_group_idx[g]] if run_shuf else None,
+                    g,
+                )
+                for g in sorted(by_group_idx.keys())
+            },
         }
 
 
 # --------------------------------------------------------------------------- #
-# 4D. ESM-3 Multi-Track (Optional — requires ``esm`` SDK runtime)
+# 4C-2. ProDiT Continuous-3D + Discrete-Sequence Diffusion Evaluator
+# --------------------------------------------------------------------------- #
+
+PRODIT_RESTYPES: tuple[str, ...] = (
+    "A",
+    "R",
+    "N",
+    "D",
+    "C",
+    "Q",
+    "E",
+    "G",
+    "H",
+    "I",
+    "L",
+    "K",
+    "M",
+    "F",
+    "P",
+    "S",
+    "T",
+    "W",
+    "Y",
+    "V",
+)
+PRODIT_AA_TO_IDX: dict[str, int] = {aa: i for i, aa in enumerate(PRODIT_RESTYPES)}
+PRODIT_MASK_IDX: int = 20
+PRODIT_AA20_INDICES: tuple[int, ...] = tuple(PRODIT_AA_TO_IDX[aa] for aa in AA20)
+
+
+def _prodit_esm_gelu(x: torch.Tensor) -> torch.Tensor:
+    return x * 0.5 * (1.0 + torch.erf(x / math.sqrt(2.0)))
+
+
+def _prodit_rotate_half(x: torch.Tensor) -> torch.Tensor:
+    x1, x2 = x.chunk(2, dim=-1)
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def _prodit_rotary_emb(
+    x: torch.Tensor,
+    pos: torch.Tensor,
+    n_freqs: int,
+    max_period: float = 10000.0,
+    min_period: float = 1.0,
+) -> torch.Tensor:
+    periods = torch.exp(
+        torch.linspace(
+            math.log(min_period),
+            math.log(max_period),
+            n_freqs,
+            device=pos.device,
+            dtype=torch.float32,
+        )
+    )
+    freqs = torch.cat([2.0 * math.pi / periods, 2.0 * math.pi / periods], dim=-1)
+    ang = pos[..., None].float() * freqs
+    cos = torch.cos(ang).to(x.dtype)
+    sin = torch.sin(ang).to(x.dtype)
+    return (x * cos) + (_prodit_rotate_half(x) * sin)
+
+
+def _prodit_sinusoidal_embedding(
+    pos: torch.Tensor,
+    n_freqs: int,
+    max_period: float = 1.0,
+    min_period: float = 0.01,
+) -> torch.Tensor:
+    periods = torch.exp(
+        torch.linspace(
+            math.log(min_period),
+            math.log(max_period),
+            n_freqs,
+            device=pos.device,
+            dtype=torch.float32,
+        )
+    )
+    freqs = 2.0 * math.pi / periods
+    ang = pos[..., None].float() * freqs
+    return torch.cat([torch.cos(ang), torch.sin(ang)], dim=-1)
+
+
+class _ProDiTEsmLMHead(nn.Module):
+    """Exact ESM-style MaskedLM readout head used by ProDiT ``SequenceTrack``."""
+
+    def __init__(self, dim: int, out_dim: int = 21) -> None:
+        super().__init__()
+        self.layer_norm1 = nn.LayerNorm(dim)
+        self.dense = nn.Linear(dim, dim)
+        self.layer_norm2 = nn.LayerNorm(dim)
+        self.decoder = nn.Linear(dim, out_dim, bias=False)
+        self.bias = nn.Parameter(torch.zeros(out_dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.layer_norm1(x)
+        x = _prodit_esm_gelu(self.dense(x))
+        x = self.layer_norm2(x)
+        return self.decoder(x) + self.bias
+
+
+class _ProDiTMHA(nn.Module):
+    """Exact 1D-RoPE Q/K/V attention with QK LayerNorm and optional motif pair bias."""
+
+    def __init__(self, dim: int, heads: int, attn_mask_bins: int = 0) -> None:
+        super().__init__()
+        self.dim = int(dim)
+        self.heads = int(heads)
+        self.attn_mask = (
+            nn.Parameter(torch.zeros(int(attn_mask_bins), int(heads)))
+            if int(attn_mask_bins) > 0
+            else None
+        )
+        self.w_q = nn.Linear(dim, dim, bias=False)
+        self.w_k = nn.Linear(dim, dim, bias=False)
+        self.w_v = nn.Linear(dim, dim, bias=False)
+        self.q_norm = nn.LayerNorm(dim)
+        self.k_norm = nn.LayerNorm(dim)
+        self.w_o = nn.Linear(dim, dim, bias=False)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        z: torch.Tensor,
+        mask: torch.Tensor,
+        idx: torch.Tensor,
+    ) -> torch.Tensor:
+        bsz, seq_len, dim = x.shape
+        q = self.q_norm(self.w_q(x)).view(bsz, seq_len, self.heads, -1).transpose(1, 2)
+        k = self.k_norm(self.w_k(x)).view(bsz, seq_len, self.heads, -1).transpose(1, 2)
+        v = self.w_v(x).view(bsz, seq_len, self.heads, -1).transpose(1, 2)
+
+        n_freqs = q.shape[-1] // 2
+        q = _prodit_rotary_emb(q, idx[:, None], n_freqs, 10000.0, 1.0)
+        k = _prodit_rotary_emb(k, idx[:, None], n_freqs, 10000.0, 1.0)
+        v = _prodit_rotary_emb(v, idx[:, None], n_freqs, 10000.0, 1.0)
+
+        attn = (q.float() @ k.float().mT) / math.sqrt(dim / self.heads)
+        if self.attn_mask is not None:
+            attn = attn + self.attn_mask[z].permute(0, 3, 1, 2).float()
+        attn = torch.where(mask.view(bsz, 1, 1, -1), attn, -float("inf"))
+        attn = torch.softmax(attn, dim=-1).to(v.dtype)
+        out = attn @ v
+        out = _prodit_rotary_emb(out, -idx[:, None], n_freqs, 10000.0, 1.0)
+        out = out.transpose(1, 2).reshape(bsz, seq_len, dim)
+        return self.w_o(out)
+
+
+class _ProDiTFeedForward(nn.Module):
+    def __init__(self, dim: int, ff_dim: int) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList(
+            [nn.LayerNorm(dim), nn.Linear(dim, ff_dim), nn.GELU(), nn.Linear(ff_dim, dim)]
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+
+class _ProDiTBlock(nn.Module):
+    def __init__(self, dim: int, heads: int, ff_dim: int, attn_mask_bins: int = 0) -> None:
+        super().__init__()
+        self.mha = _ProDiTMHA(dim, heads, attn_mask_bins=attn_mask_bins)
+        self.ff = _ProDiTFeedForward(dim, ff_dim)
+        self.mha_norm = nn.LayerNorm(dim, elementwise_affine=False)
+        self.ff_norm = nn.LayerNorm(dim, elementwise_affine=False)
+        self.adaLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(dim, 6 * dim))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        z: torch.Tensor,
+        mask: torch.Tensor,
+        x_cond: torch.Tensor,
+        idx: torch.Tensor,
+    ) -> torch.Tensor:
+        shift_mha, scale_mha, gate_mha, shift_mlp, scale_mlp, gate_mlp = (
+            self.adaLN_modulation(x_cond).chunk(6, dim=-1)
+        )
+        x = x + gate_mha * self.mha(
+            self.mha_norm(x) * (1.0 + scale_mha) + shift_mha, z, mask, idx
+        )
+        x = x + gate_mlp * self.ff(self.ff_norm(x) * (1.0 + scale_mlp) + shift_mlp)
+        return x
+
+
+class _ProDiTGOEmbedding(nn.Module):
+    def __init__(self, num_go_terms: int, dim: int) -> None:
+        super().__init__()
+        self.go_embedding = nn.Embedding(num_go_terms, dim, padding_idx=0)
+
+
+class ProDiTModel(nn.Module):
+    """Self-contained PyTorch module matching ``bjing2016/ProDiT`` (321M & 576M) EMA checkpoints."""
+
+    def __init__(
+        self,
+        *,
+        dim: int = 768,
+        heads: int = 16,
+        n_blocks: int = 30,
+        ff_dim: int | None = None,
+        ntoks: int = 21,
+        attn_mask_bins: int = 0,
+        has_motif: bool = True,
+        has_float_motif: bool = False,
+        has_ligand_cond: bool = False,
+        has_nma: bool = False,
+        num_go_terms: int = 0,
+        num_cath_terms: int = 0,
+        sigma_min: float = 0.05,
+        sigma_max: float = 160.0,
+        sigma_data: float = 15.0,
+        sched_p: float = 7.0,
+    ) -> None:
+        super().__init__()
+        eff_ff = int(ff_dim) if ff_dim is not None else 4 * int(dim)
+        self.dim = int(dim)
+        self.heads = int(heads)
+        self.n_blocks = int(n_blocks)
+        self.ntoks = int(ntoks)
+        self.sigma_min = float(sigma_min)
+        self.sigma_max = float(sigma_max)
+        self.sigma_data = float(sigma_data)
+        self.sched_p = float(sched_p)
+
+        self.blocks = nn.ModuleList(
+            [_ProDiTBlock(self.dim, self.heads, eff_ff, attn_mask_bins) for _ in range(self.n_blocks)]
+        )
+        self.seq_embed = nn.Embedding(self.ntoks, self.dim)
+        self.seq_out = _ProDiTEsmLMHead(self.dim, self.ntoks)
+        self.trans_in = nn.Linear(3, self.dim)
+        self.trans_out = nn.Sequential(nn.LayerNorm(self.dim), nn.Linear(self.dim, 3))
+
+        if has_motif:
+            self.motif_in = nn.Linear(3, self.dim)
+            self.motif_cond = nn.Parameter(torch.zeros(self.dim))
+        if has_float_motif:
+            self.float_motif_in = nn.Linear(3, self.dim)
+            self.float_motif_cond = nn.Parameter(torch.zeros(self.dim))
+        if has_ligand_cond:
+            self.ligand_cond = nn.Parameter(torch.zeros(self.dim))
+        if has_nma:
+            self.nma_in = nn.Linear(3, self.dim)
+        if num_go_terms > 0:
+            self.func_embed = _ProDiTGOEmbedding(int(num_go_terms), self.dim)
+        if num_cath_terms > 0:
+            self.cath_embed = nn.Embedding(int(num_cath_terms), self.dim)
+            self.cath_embed_cond = nn.Embedding(int(num_cath_terms), self.dim)
+
+    @classmethod
+    def from_state_dict(
+        cls,
+        sd: Mapping[str, torch.Tensor],
+        *,
+        heads_default: int = 16,
+        sigma_min: float = 0.05,
+        sigma_max: float = 160.0,
+        sigma_data: float = 15.0,
+        sched_p: float = 7.0,
+    ) -> "ProDiTModel":
+        dim = int(sd["seq_embed.weight"].shape[1])
+        ntoks = int(sd["seq_embed.weight"].shape[0])
+        ff_dim = int(sd["blocks.0.ff.layers.1.weight"].shape[0])
+        n_blocks = max(int(k.split(".")[1]) for k in sd if k.startswith("blocks.")) + 1
+        if "blocks.0.mha.attn_mask" in sd:
+            attn_mask_bins, heads = [int(s) for s in sd["blocks.0.mha.attn_mask"].shape]
+        else:
+            attn_mask_bins, heads = 0, int(heads_default)
+        num_go = (
+            int(sd["func_embed.go_embedding.weight"].shape[0])
+            if "func_embed.go_embedding.weight" in sd
+            else 0
+        )
+        num_cath = int(sd["cath_embed.weight"].shape[0]) if "cath_embed.weight" in sd else 0
+        model = cls(
+            dim=dim,
+            heads=heads,
+            n_blocks=n_blocks,
+            ff_dim=ff_dim,
+            ntoks=ntoks,
+            attn_mask_bins=attn_mask_bins,
+            has_motif="motif_in.weight" in sd,
+            has_float_motif="float_motif_in.weight" in sd,
+            has_ligand_cond="ligand_cond" in sd,
+            has_nma="nma_in.weight" in sd,
+            num_go_terms=num_go,
+            num_cath_terms=num_cath,
+            sigma_min=sigma_min,
+            sigma_max=sigma_max,
+            sigma_data=sigma_data,
+            sched_p=sched_p,
+        )
+        model.load_state_dict(dict(sd), strict=True)
+        return model
+
+    def forward_sequence_logits(
+        self,
+        aatype: torch.Tensor,
+        pad_mask: torch.Tensor,
+        coords_ca: torch.Tensor,
+        struct_noise: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute ``(B, L, ntoks)`` sequence logits under ProDiT's EDM + discrete sequence diffusion."""
+        bsz, seq_len = aatype.shape
+        dev = aatype.device
+        dt = self.seq_embed.weight.dtype
+
+        precond = coords_ca.float() / torch.sqrt(
+            self.sigma_data**2 + struct_noise.float()[..., None] ** 2
+        )
+        x = self.trans_in(precond.to(dt)) + self.seq_embed(aatype)
+        if hasattr(self, "func_embed"):
+            x = x + self.func_embed.go_embedding(
+                torch.zeros((bsz, seq_len), dtype=torch.long, device=dev)
+            )
+        t_emb = (struct_noise.float() ** (1.0 / self.sched_p)) / (
+            self.sigma_max ** (1.0 / self.sched_p)
+        )
+        x_cond = _prodit_sinusoidal_embedding(t_emb, self.dim // 2, 1.0, 0.01).to(dt)
+        z = torch.zeros((bsz, seq_len, seq_len), dtype=torch.long, device=dev)
+        idx = torch.arange(seq_len, device=dev, dtype=torch.float32).unsqueeze(0).expand(bsz, -1)
+        bmask = pad_mask.bool()
+        for blk in self.blocks:
+            x = blk(x, z, bmask, x_cond, idx)
+        return self.seq_out(x).float()
+
+
+def _sanitize_prodit_ca_coords(coords: np.ndarray, seq_len: int) -> np.ndarray:
+    """Extract centered ``(L, 3)`` C-alpha coordinates in Angstroms from ``(L, 4, 3)`` or ``(L, 3)``."""
+    arr = np.asarray(coords, dtype=np.float32)
+    if arr.ndim == 3:
+        ca = arr[:seq_len, 1, :]
+    elif arr.ndim == 2 and arr.shape[-1] == 3:
+        ca = arr[:seq_len, :]
+    else:
+        raise ValueError(f"Unsupported coordinate shape {arr.shape!r} for ProDiT C-alpha extraction")
+    if ca.shape[0] < seq_len:
+        pad = np.repeat(ca[-1:, :], seq_len - ca.shape[0], axis=0) if ca.shape[0] > 0 else np.zeros((seq_len, 3), dtype=np.float32)
+        ca = np.concatenate([ca, pad], axis=0)
+    ca = np.nan_to_num(ca, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32, copy=False)
+    com = ca.mean(axis=0, keepdims=True)
+    return (ca - com).astype(np.float32, copy=False)
+
+
+class ProDiTOpenEvaluator(OpenModelAuditEvaluator):
+    """Evaluates ProDiT (321M / 576M) on identical weights in BOTH unconditional $S$ and continuous-3D $S \\mid Z$ modes."""
+
+    def __init__(
+        self,
+        model: ProDiTModel,
+        *,
+        model_id: str = "prodit-321m",
+        max_residues: int = 1024,
+        max_batch_tokens: int = 8192,
+        device: str = "cpu",
+        dtype: str = "float32",
+        extra_metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        pcounts = count_model_parameters(model)
+        super().__init__(
+            model_id=model_id,
+            family_kind="mdm",
+            primary_readout="mdm_16",
+            n_params_total=pcounts["n_params_total"],
+            n_params_emb=pcounts["n_params_emb"],
+            n_params_non_emb=pcounts["n_params_non_emb"],
+            n_non_embedding_params_total=pcounts["n_non_embedding_params_total"],
+            n_non_embedding_params_active=pcounts["n_non_embedding_params_active"],
+            device=device,
+            dtype=dtype,
+            supports_sequence_splits=True,
+            supports_3d_panel=True,
+            supports_3d_ablation=True,
+            extra_metadata={
+                "multitrack_backend": "prodit_edm_continuous_3d_plus_mdm",
+                "readout_protocol": "mdm_aa20",
+                "sigma_min_angstrom": float(model.sigma_min),
+                "sigma_max_angstrom": float(model.sigma_max),
+                "sigma_data_angstrom": float(model.sigma_data),
+                "edm_sched_p": float(model.sched_p),
+                **(dict(extra_metadata) if extra_metadata else {}),
+            },
+        )
+        self.model = model
+        self.max_residues = int(max_residues)
+        self.max_batch_tokens = max(512, int(max_batch_tokens))
+        self._aa20_in_prodit_t = torch.as_tensor(
+            PRODIT_AA20_INDICES, dtype=torch.long, device=self.device
+        )
+
+    def _prior_struct_batch(
+        self,
+        seq_i: int,
+        steps: Sequence[int],
+        seq_len: int,
+        *,
+        eval_seed: int,
+        mode_offset: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Generate deterministic unconditioned prior structure noise ($B_{\\mathrm{ext}}(Z)=0$)."""
+        rows: list[torch.Tensor] = []
+        sigma_max = float(self.model.sigma_max)
+        for st in steps:
+            seed_val = (
+                int(eval_seed) * 1_000_003
+                + int(mode_offset) * 100_003
+                + int(seq_i) * 1_009
+                + int(st)
+            ) & 0x7FFF_FFFF_FFFF_FFFF
+            gen = torch.Generator(device="cpu").manual_seed(seed_val)
+            rows.append(sigma_max * torch.randn((seq_len, 3), generator=gen, dtype=torch.float32))
+        coords_b = torch.stack(rows, dim=0).to(self.device)
+        noise_b = torch.full((len(steps), seq_len), sigma_max, dtype=torch.float32, device=self.device)
+        return coords_b, noise_b
+
+    def _conditioned_struct_batch(
+        self,
+        ca_centered: np.ndarray,
+        batch_len: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Expand clean centered C-alpha coordinates at ``t_struct=1`` (``struct_noise=sigma_min``)."""
+        seq_len = int(ca_centered.shape[0])
+        ca_t = (
+            torch.from_numpy(ca_centered)
+            .to(device=self.device, dtype=torch.float32)
+            .unsqueeze(0)
+            .expand(batch_len, -1, -1)
+        )
+        noise_b = torch.full(
+            (batch_len, seq_len),
+            float(self.model.sigma_min),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        return ca_t, noise_b
+
+    @torch.no_grad()
+    def _eval_prodit_records(
+        self,
+        records: Sequence[Any],
+        seqs: Sequence[str],
+        coords_list: Sequence[np.ndarray | None],
+        *,
+        batch_size: int = 16,
+        n_mlm15_draws: int,
+        n_loo_probes: int,
+        n_mdm_strata: int,
+        eval_seed: int,
+        max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
+        seed_prefix: str = "prodit",
+    ) -> dict[str, dict[str, Any]]:
+        if not seqs:
+            return {
+                "mlm_15": _summarize_seq_bits([], []),
+                "loo": _summarize_seq_bits([], []),
+                "mdm_16": _summarize_seq_bits([], []),
+            }
+
+        trunc_seqs = [s[: self.max_residues] for s in seqs]
+        seq_lens = [len(s) for s in trunc_seqs]
+        encoded_aa = [
+            torch.as_tensor([PRODIT_AA_TO_IDX[aa] for aa in s], dtype=torch.long, device=self.device)
+            for s in trunc_seqs
+        ]
+        prepared_ca: list[np.ndarray | None] = [
+            None if c is None else _sanitize_prodit_ca_coords(c, len(s))
+            for s, c in zip(trunc_seqs, coords_list)
+        ]
+        aa20_temps = (calibration_context or {}).get("aa20_temperatures") or {}
+        stratum_temps = (calibration_context or {}).get("mdm_stratum_temperatures")
+
+        def _eff_step_chunk(seq_len: int) -> int:
+            by_tok = max(1, self.max_batch_tokens // max(1, seq_len))
+            return max(1, min(int(batch_size), by_tok))
+
+        def _run_mask_mode(mode: str, n_steps: int, mode_offset: int) -> dict[str, Any]:
+            seq_bits: list[list[float]] = [[] for _ in range(len(trunc_seqs))]
+            seq_z_parts: list[list[np.ndarray]] = [[] for _ in range(len(trunc_seqs))]
+            seq_y_parts: list[list[np.ndarray]] = [[] for _ in range(len(trunc_seqs))]
+            cal = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + mode_offset)
+            stratum_weighted_sum = np.zeros(n_steps, dtype=np.float64)
+            stratum_res_sum = np.zeros(n_steps, dtype=np.float64)
+            stratum_mask_frac_sum = np.zeros(n_steps, dtype=np.float64)
+            per_s_cap = max(2048, int(max_calibration_positions) // max(1, n_steps))
+            stratum_cal_bufs = (
+                [_CalibrationBuffer(max_positions=per_s_cap, seed=eval_seed + 370 + s) for s in range(n_steps)]
+                if mode == "mdm_16"
+                else None
+            )
+
+            with _precision_ctx(self.device, self.dtype):
+                for seq_i, (seq, base_aa, ca_np) in enumerate(zip(trunc_seqs, encoded_aa, prepared_ca)):
+                    L = len(seq)
+                    step_bs = _eff_step_chunk(L)
+                    pad_one = torch.ones((1, L), dtype=torch.bool, device=self.device)
+                    for st_start in range(0, n_steps, step_bs):
+                        st_stop = min(st_start + step_bs, n_steps)
+                        steps_now = list(range(st_start, st_stop))
+                        b_cnt = len(steps_now)
+                        aa_b = base_aa.unsqueeze(0).repeat(b_cnt, 1)
+                        pos_list: list[np.ndarray] = []
+                        for off, step in enumerate(steps_now):
+                            if mode == "mlm_15":
+                                m = deterministic_fixed_rate_mask(
+                                    seq_i, L, draw_idx=step, mask_rate=0.15, eval_seed=eval_seed + 100
+                                )
+                            else:
+                                m, _mc, _u = deterministic_mdm_stratum_mask(
+                                    seq_i, L, stratum=step, n_strata=n_steps, eval_seed=eval_seed
+                                )
+                            pos = np.flatnonzero(m)
+                            pos_list.append(pos)
+                            aa_b[off, torch.as_tensor(pos, dtype=torch.long, device=self.device)] = PRODIT_MASK_IDX
+
+                        if ca_np is None:
+                            coords_b, noise_b = self._prior_struct_batch(
+                                seq_i, steps_now, L, eval_seed=eval_seed, mode_offset=mode_offset
+                            )
+                        else:
+                            coords_b, noise_b = self._conditioned_struct_batch(ca_np, b_cnt)
+
+                        logits_b = self.model.forward_sequence_logits(
+                            aa_b, pad_one.expand(b_cnt, -1), coords_b, noise_b
+                        )
+                        for off, (step, pos) in enumerate(zip(steps_now, pos_list)):
+                            pos_t = torch.as_tensor(pos, dtype=torch.long, device=self.device)
+                            z20 = aa20_restricted_logits(
+                                logits_b[off].index_select(0, pos_t), self._aa20_in_prodit_t
+                            )
+                            y_np = np.asarray([AA20_INDEX[seq[int(p)]] for p in pos], dtype=np.int64)
+                            y_t = torch.as_tensor(y_np, dtype=torch.long, device=self.device)
+                            ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
+                            h_val = float(ce_bits.mean().item())
+                            seq_bits[seq_i].append(h_val)
+                            z_np = z20.detach().cpu().numpy()
+                            seq_z_parts[seq_i].append(z_np)
+                            seq_y_parts[seq_i].append(y_np)
+                            if mode == "mdm_16" and stratum_cal_bufs is not None:
+                                stratum_weighted_sum[step] += h_val * float(L)
+                                stratum_res_sum[step] += float(L)
+                                stratum_mask_frac_sum[step] += (float(len(pos)) / float(L)) * float(L)
+                                stratum_cal_bufs[step].add(
+                                    z_np,
+                                    y_np,
+                                    weights=np.full(len(pos), float(L) / float(len(pos)), dtype=np.float64),
+                                )
+                            w_site = np.full(len(pos), float(L) / float(n_steps * len(pos)), dtype=np.float64)
+                            cal.add(z_np, y_np, weights=w_site)
+
+            final_bits = [float(np.mean(v)) for v in seq_bits]
+            z, y, w = cal.finalize()
+            res = _summarize_seq_bits(
+                final_bits,
+                seq_lens,
+                logits_20=z,
+                targets_20=y,
+                weights=w,
+                transferred_temperature=aa20_temps.get(mode),
+                readout_protocol=f"{mode}_aa20",
+            )
+            eff_t = float(res["optimal_temperature"])
+            if math.isfinite(eff_t):
+                seq_cal_rates = np.asarray(
+                    [
+                        float(
+                            np.mean(
+                                [
+                                    float(per_position_aa20_bits_at_temperature(zk, yk, eff_t).mean())
+                                    for zk, yk in zip(seq_z_parts[i], seq_y_parts[i])
+                                ]
+                            )
+                        )
+                        for i in range(len(trunc_seqs))
+                    ],
+                    dtype=np.float64,
+                )
+                l_arr = np.asarray(seq_lens, dtype=np.float64)
+                b_arr = np.asarray(final_bits, dtype=np.float64)
+                boot = compute_split_cluster_bootstrap(
+                    records,
+                    b_arr * l_arr,
+                    l_arr,
+                    seq_cal_bits=seq_cal_rates * l_arr,
+                    seed_tag=f"{self.model_id}:{seed_prefix}:{mode}",
+                )
+                res["n_clusters"] = int(boot["n_clusters"])
+                res["bootstrap"] = {
+                    "bits_per_res": boot["bits_per_res"],
+                    "calibrated_bits_per_res": boot["calibrated_bits_per_res"],
+                    "delta_cal_bits": boot["delta_cal_bits"],
+                }
+                res["_replicates_raw"] = boot["_replicates_raw"]
+                res["_replicates_cal"] = boot["_replicates_cal"]
+                res["_seq_raw_total_bits"] = b_arr * l_arr
+                res["_seq_cal_total_bits"] = seq_cal_rates * l_arr
+                res["_seq_weights"] = l_arr
+
+            if mode == "mdm_16" and stratum_cal_bufs is not None:
+                curve, extra_ood, fitted_t_s = _finalize_mdm_stratum_curve(
+                    stratum_weighted_sum,
+                    stratum_res_sum,
+                    stratum_mask_frac_sum,
+                    stratum_cal_buffers=stratum_cal_bufs,
+                    transferred_stratum_temperatures=stratum_temps,
+                )
+                res["n_strata"] = int(n_steps)
+                res["stratum_curve"] = curve
+                res.update(extra_ood)
+                res["_stratum_temperatures"] = fitted_t_s
+            else:
+                res["n_draws"] = int(n_steps)
+            return res
+
+        # Batched single-site LOO (32 probes/seq by default)
+        loo_bits: list[float] = []
+        loo_z_seq: list[np.ndarray] = []
+        loo_y_seq: list[np.ndarray] = []
+        loo_cal = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 47)
+        with _precision_ctx(self.device, self.dtype):
+            for seq_i, (seq, base_aa, ca_np) in enumerate(zip(trunc_seqs, encoded_aa, prepared_ca)):
+                L = len(seq)
+                probes = deterministic_loo_positions(seq_i, L, n_probes=n_loo_probes, eval_seed=eval_seed + 200)
+                step_bs = _eff_step_chunk(L)
+                pad_one = torch.ones((1, L), dtype=torch.bool, device=self.device)
+                site_bits: list[float] = []
+                z_chunks: list[np.ndarray] = []
+                y_chunks: list[np.ndarray] = []
+                for p_start in range(0, len(probes), step_bs):
+                    chunk = probes[p_start : p_start + step_bs]
+                    b_cnt = len(chunk)
+                    aa_b = base_aa.unsqueeze(0).repeat(b_cnt, 1)
+                    for r_i, p in enumerate(chunk):
+                        aa_b[r_i, int(p)] = PRODIT_MASK_IDX
+                    if ca_np is None:
+                        coords_b, noise_b = self._prior_struct_batch(
+                            seq_i,
+                            list(range(p_start, p_start + b_cnt)),
+                            L,
+                            eval_seed=eval_seed,
+                            mode_offset=31,
+                        )
+                    else:
+                        coords_b, noise_b = self._conditioned_struct_batch(ca_np, b_cnt)
+                    logits_b = self.model.forward_sequence_logits(
+                        aa_b, pad_one.expand(b_cnt, -1), coords_b, noise_b
+                    )
+                    idx_rows = torch.arange(b_cnt, device=self.device)
+                    idx_cols = torch.as_tensor(chunk, dtype=torch.long, device=self.device)
+                    z20 = aa20_restricted_logits(logits_b[idx_rows, idx_cols, :], self._aa20_in_prodit_t)
+                    y_np = np.asarray([AA20_INDEX[seq[int(p)]] for p in chunk], dtype=np.int64)
+                    y_t = torch.as_tensor(y_np, dtype=torch.long, device=self.device)
+                    ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
+                    site_bits.extend(ce_bits.detach().cpu().tolist())
+                    z_np = z20.detach().cpu().numpy()
+                    z_chunks.append(z_np)
+                    y_chunks.append(y_np)
+                    w_chunk = np.full(b_cnt, float(L) / float(len(probes)), dtype=np.float64)
+                    loo_cal.add(z_np, y_np, weights=w_chunk)
+                loo_bits.append(float(np.mean(site_bits)))
+                loo_z_seq.append(np.concatenate(z_chunks, axis=0))
+                loo_y_seq.append(np.concatenate(y_chunks, axis=0))
+
+        zl, yl, wl = loo_cal.finalize()
+        loo_res = _summarize_seq_bits(
+            loo_bits,
+            seq_lens,
+            logits_20=zl,
+            targets_20=yl,
+            weights=wl,
+            records=records,
+            per_seq_z20=loo_z_seq,
+            per_seq_y20=loo_y_seq,
+            transferred_temperature=aa20_temps.get("loo"),
+            readout_protocol="loo_aa20",
+            seed_tag=f"{self.model_id}:{seed_prefix}:loo",
+        )
+        loo_res["n_probes_per_seq"] = int(n_loo_probes)
+        return {
+            "mlm_15": _run_mask_mode("mlm_15", int(n_mlm15_draws), mode_offset=11),
+            "loo": loo_res,
+            "mdm_16": _run_mask_mode("mdm_16", int(n_mdm_strata), mode_offset=23),
+        }
+
+    def evaluate_sequence_split(
+        self,
+        records: Sequence[AuditSequenceRecord],
+        *,
+        batch_size: int = 16,
+        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+        n_loo_probes: int = DEFAULT_LOO_PROBES,
+        n_mdm_strata: int = DEFAULT_MDM_STRATA,
+        eval_seed: int = 20261129,
+        max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        seqs = [r.sequence for r in records]
+        return self._eval_prodit_records(
+            records,
+            seqs,
+            [None] * len(seqs),
+            batch_size=batch_size,
+            n_mlm15_draws=n_mlm15_draws,
+            n_loo_probes=n_loo_probes,
+            n_mdm_strata=n_mdm_strata,
+            eval_seed=eval_seed,
+            max_calibration_positions=max_calibration_positions,
+            calibration_context=calibration_context,
+            seed_prefix="seq_split",
+        )
+
+    def evaluate_3d_panel(
+        self,
+        records: Sequence[Paired3DRecord],
+        coords_by_key: Mapping[str, np.ndarray],
+        *,
+        batch_size: int = 16,
+        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+        n_loo_probes: int = DEFAULT_LOO_PROBES,
+        n_mdm_strata: int = DEFAULT_MDM_STRATA,
+        eval_seed: int = 20261129,
+        seq_reference_bits: float | None = None,
+        include_shuffled_control: bool = True,
+    ) -> dict[str, Any]:
+        del seq_reference_bits
+        from src.capability.supply_demand.panmodal_b_ext import build_shuffled_3d_panel
+
+        already_shuffled = bool(records) and all(
+            str(r.source_kind).endswith("_shuffled_control") for r in records
+        )
+        run_shuf = bool(include_shuffled_control and not already_shuffled and len(records) > 0)
+        shuf_records, shuf_coords = (
+            build_shuffled_3d_panel(records, coords_by_key, seed=eval_seed + 777)
+            if run_shuf
+            else ([], {})
+        )
+
+        def _paired(
+            sub_recs: Sequence[Paired3DRecord],
+            cond_m: Mapping[str, Any],
+            base_m: Mapping[str, Any],
+            label: str,
+        ) -> dict[str, Any]:
+            out_m: dict[str, Any] = {}
+            for k in ("mlm_15", "loo", "mdm_16"):
+                cn = cond_m[k]
+                bn = base_m[k]
+                if "_seq_raw_total_bits" in cn and "_seq_raw_total_bits" in bn:
+                    out_m[k] = compute_paired_b_ext_with_bootstrap(
+                        sub_recs,
+                        cn["_seq_raw_total_bits"],
+                        bn["_seq_raw_total_bits"],
+                        cn["_seq_weights"],
+                        conditioned_cal_seq_bits=cn.get("_seq_cal_total_bits"),
+                        baseline_cal_seq_bits=bn.get("_seq_cal_total_bits"),
+                        seed_tag=f"{self.model_id}:{label}:{k}",
+                    )
+                else:
+                    out_m[k] = compute_multitrack_b_ext(cn["bits_per_res"], h_unconditioned=bn["bits_per_res"])
+            return out_m
+
+        def _subset(
+            sub: Sequence[Paired3DRecord],
+            shuf_sub: Sequence[Paired3DRecord] | None,
+            scope_tag: str,
+        ) -> dict[str, Any]:
+            seqs = [r.sequence for r in sub]
+            coords = [coords_by_key[r.coords_key] for r in sub]
+            uncond = self._eval_prodit_records(
+                sub,
+                seqs,
+                [None] * len(seqs),
+                batch_size=batch_size,
+                n_mlm15_draws=n_mlm15_draws,
+                n_loo_probes=n_loo_probes,
+                n_mdm_strata=n_mdm_strata,
+                eval_seed=eval_seed,
+                seed_prefix=f"{scope_tag}:seq_only",
+            )
+            cond = self._eval_prodit_records(
+                sub,
+                seqs,
+                coords,
+                batch_size=batch_size,
+                n_mlm15_draws=n_mlm15_draws,
+                n_loo_probes=n_loo_probes,
+                n_mdm_strata=n_mdm_strata,
+                eval_seed=eval_seed,
+                seed_prefix=f"{scope_tag}:struct_3d",
+            )
+            b_vs_empty = _paired(sub, cond, uncond, f"{scope_tag}:vs_empty")
+            panel_out: dict[str, Any] = {
+                "unconditioned_null_Z": uncond,
+                "conditioned_3d": cond,
+                "b_ext": b_vs_empty,
+                "b_ext_vs_empty": b_vs_empty,
+            }
+            if shuf_sub is not None and len(shuf_sub) == len(sub):
+                s_coords = [shuf_coords[r.coords_key] for r in shuf_sub]
+                shuf_res = self._eval_prodit_records(
+                    sub,
+                    seqs,
+                    s_coords,
+                    batch_size=batch_size,
+                    n_mlm15_draws=n_mlm15_draws,
+                    n_loo_probes=n_loo_probes,
+                    n_mdm_strata=n_mdm_strata,
+                    eval_seed=eval_seed,
+                    seed_prefix=f"{scope_tag}:shuffled_3d",
+                )
+                panel_out["shuffled_3d"] = shuf_res
+                panel_out["b_ext_vs_shuffled"] = _paired(sub, cond, shuf_res, f"{scope_tag}:vs_shuffled")
+            return panel_out
+
+        by_group_idx: dict[str, list[int]] = defaultdict(list)
+        for idx, r in enumerate(records):
+            by_group_idx[r.domain_group].append(idx)
+        return {
+            "overall": _subset(records, shuf_records if run_shuf else None, "overall"),
+            "by_domain_group": {
+                g: _subset(
+                    [records[i] for i in by_group_idx[g]],
+                    [shuf_records[i] for i in by_group_idx[g]] if run_shuf else None,
+                    g,
+                )
+                for g in sorted(by_group_idx.keys())
+            },
+        }
+
+
+# --------------------------------------------------------------------------- #
+# 4D. ESM-3 Multi-Track (Batched LOO-32, OOD Stratum Curve & Full Track Ablation)
 # --------------------------------------------------------------------------- #
 
 
 class ESM3OpenEvaluator(OpenModelAuditEvaluator):
-    """Evaluates ESM-3 sequence track unconditioned ($Z=\\varnothing$) vs 3D-conditioned ($Z_{\\mathrm{3D}}$).
-
-    Requires the ``esm`` Python package (e.g., ``runtimes/esm3/bin/python``).
-    """
+    """Evaluates ESM-3 sequence track across ``seq_only``, ``3d``, ``ss8``, ``sasa``, ``function``, ``all_tracks``, and ``shuffled_3d``."""
 
     def __init__(self, model: Any, *, model_id: str = "esm3-sm-open-v1", device: str = "cuda:0") -> None:
         pcounts = count_model_parameters(model)
@@ -1568,12 +3601,14 @@ class ESM3OpenEvaluator(OpenModelAuditEvaluator):
             n_params_total=pcounts["n_params_total"],
             n_params_emb=pcounts["n_params_emb"],
             n_params_non_emb=pcounts["n_params_non_emb"],
+            n_non_embedding_params_total=pcounts["n_non_embedding_params_total"],
+            n_non_embedding_params_active=pcounts["n_non_embedding_params_active"],
             device=str(device),
             dtype=realised_dt,
             supports_sequence_splits=True,
             supports_3d_panel=True,
             supports_3d_ablation=True,
-            extra_metadata={"multitrack_backend": "esm3_sdk"},
+            extra_metadata={"multitrack_backend": "esm3_sdk", "readout_protocol": "mlm_aa20"},
         )
         self.model = model
         seq_tok = model.tokenizers.sequence
@@ -1587,6 +3622,13 @@ class ESM3OpenEvaluator(OpenModelAuditEvaluator):
             dtype=torch.long,
             device=self.device,
         )
+        try:
+            sig = inspect.signature(model.forward)
+            self._accepts_all_tracks = "ss8_tokens" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except Exception:
+            self._accepts_all_tracks = False
 
     def _esm3_autocast_ctx(self):
         """Match ESM3 weight dtype during forward/encode (prevents Float vs BFloat16 in plddt_projection)."""
@@ -1601,80 +3643,400 @@ class ESM3OpenEvaluator(OpenModelAuditEvaluator):
             return torch.autocast(device_type=dev_type, dtype=pdt)
         return _precision_ctx(self.device, self.dtype)
 
-    @torch.no_grad()
-    def _eval_esm3_subset(
+    def _forward_esm3_batch(
         self,
-        seqs: Sequence[str],
-        coords_list: Sequence[np.ndarray | None],
+        sequence_tokens: torch.Tensor,
         *,
+        structure_tokens: torch.Tensor | None = None,
+        ss8_tokens: torch.Tensor | None = None,
+        sasa_tokens: torch.Tensor | None = None,
+        function_tokens: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Safe batched forward pass expanding all tracks to ``(B, L, ...)`` (fixes ESM3 B>1 broadcast bug)."""
+        if sequence_tokens.ndim == 1:
+            sequence_tokens = sequence_tokens.unsqueeze(0)
+        bsz, seq_t_len = sequence_tokens.shape
+        dev = sequence_tokens.device
+
+        def _exp_2d(tok: torch.Tensor | None, fill_val: int) -> torch.Tensor:
+            if tok is None:
+                return torch.full((bsz, seq_t_len), fill_val, dtype=torch.long, device=dev)
+            t2 = tok.unsqueeze(0) if tok.ndim == 1 else tok
+            return t2.to(device=dev, dtype=torch.long).expand(bsz, -1)
+
+        if not self._accepts_all_tracks:
+            st_arg = (
+                (structure_tokens.unsqueeze(0) if structure_tokens.ndim == 1 else structure_tokens)
+                .to(device=dev, dtype=torch.long)
+                .expand(bsz, -1)
+                if structure_tokens is not None
+                else None
+            )
+            out = self.model.forward(sequence_tokens=sequence_tokens, structure_tokens=st_arg)
+            return out.sequence_logits.float()
+
+        try:
+            from esm.utils.constants import esm3 as C  # type: ignore
+
+            st_tok = _exp_2d(structure_tokens, int(C.STRUCTURE_MASK_TOKEN))
+            ss8_tok = _exp_2d(ss8_tokens, int(C.SS8_PAD_TOKEN))
+            sasa_tok = _exp_2d(sasa_tokens, int(C.SASA_PAD_TOKEN))
+            if function_tokens is None:
+                fn_tok = torch.full((bsz, seq_t_len, 8), int(C.INTERPRO_PAD_TOKEN), dtype=torch.long, device=dev)
+            else:
+                ft = function_tokens.unsqueeze(0) if function_tokens.ndim == 2 else function_tokens
+                fn_tok = ft.to(device=dev, dtype=torch.long).expand(bsz, -1, -1)
+            res_tok = torch.full((bsz, seq_t_len, 16), int(C.RESIDUE_PAD_TOKEN), dtype=torch.long, device=dev)
+            coords_nan = torch.full((bsz, seq_t_len, 3, 3), float("nan"), dtype=torch.float32, device=dev)
+            per_res = torch.zeros((bsz, seq_t_len), dtype=torch.float32, device=dev)
+            avg_plddt = torch.ones((bsz, seq_t_len), dtype=torch.float32, device=dev)
+            chain_id = torch.zeros((bsz, seq_t_len), dtype=torch.long, device=dev)
+            out = self.model.forward(
+                sequence_tokens=sequence_tokens,
+                structure_tokens=st_tok,
+                ss8_tokens=ss8_tok,
+                sasa_tokens=sasa_tok,
+                function_tokens=fn_tok,
+                residue_annotation_tokens=res_tok,
+                average_plddt=avg_plddt,
+                per_res_plddt=per_res,
+                structure_coords=coords_nan,
+                chain_id=chain_id,
+            )
+            return out.sequence_logits.float()
+        except ImportError:
+            kw: dict[str, Any] = {"sequence_tokens": sequence_tokens}
+            if structure_tokens is not None:
+                kw["structure_tokens"] = _exp_2d(structure_tokens, 0)
+            if ss8_tokens is not None:
+                kw["ss8_tokens"] = _exp_2d(ss8_tokens, 0)
+            if sasa_tokens is not None:
+                kw["sasa_tokens"] = _exp_2d(sasa_tokens, 0)
+            if function_tokens is not None:
+                ft = function_tokens.unsqueeze(0) if function_tokens.ndim == 2 else function_tokens
+                kw["function_tokens"] = ft.to(device=dev, dtype=torch.long).expand(bsz, -1, -1)
+            out = self.model.forward(**kw)
+            return out.sequence_logits.float()
+
+    @torch.no_grad()
+    def _encode_esm3_item(
+        self,
+        seq: str,
+        coords_ncaco: np.ndarray | None,
+        *,
+        include_3d: bool = False,
+        include_ss8: bool = False,
+        include_sasa: bool = False,
+        include_function: bool = False,
+        function_hint: str = "",
+    ) -> dict[str, torch.Tensor | None]:
+        try:
+            from esm.sdk.api import ESMProtein, FunctionAnnotation  # type: ignore
+            from esm.utils.structure.protein_chain import ProteinChain  # type: ignore
+        except ImportError:
+            ESMProtein = None  # type: ignore[assignment]
+            FunctionAnnotation = None  # type: ignore[assignment]
+            ProteinChain = None  # type: ignore[assignment]
+
+        if ESMProtein is None:
+            pt = self.model.encode((seq, coords_ncaco if include_3d else None))
+            return {
+                "sequence": pt.sequence,
+                "structure": getattr(pt, "structure", None) if include_3d else None,
+                "ss8": getattr(pt, "secondary_structure", None) if include_ss8 else None,
+                "sasa": getattr(pt, "sasa", None) if include_sasa else None,
+                "function": getattr(pt, "function", None) if include_function else None,
+            }
+
+        kwargs: dict[str, Any] = {"sequence": seq}
+        if include_3d and coords_ncaco is not None:
+            atom37 = np.full((len(seq), 37, 3), np.nan, dtype=np.float32)
+            atom37[:, 0, :] = coords_ncaco[:, 0, :]
+            atom37[:, 1, :] = coords_ncaco[:, 1, :]
+            atom37[:, 2, :] = coords_ncaco[:, 2, :]
+            atom37[:, 4, :] = coords_ncaco[:, 3, :]
+            kwargs["coordinates"] = torch.from_numpy(atom37)
+
+        if (include_ss8 or include_sasa) and coords_ncaco is not None and ProteinChain is not None:
+            chain = ProteinChain.from_backbone_atom_coordinates(
+                torch.from_numpy(np.asarray(coords_ncaco[:, :3, :], dtype=np.float32)).unsqueeze(0)
+            )
+            if include_ss8:
+                try:
+                    ss8_str = "".join(str(c) for c in chain.dssp())
+                except Exception:
+                    try:
+                        import biotite.structure as bs  # type: ignore
+
+                        sse = bs.annotate_sse(chain.atom_array_no_insertions)
+                        ss_map = {"a": "H", "b": "E", "c": "C"}
+                        ss8_str = "".join(ss_map.get(str(x), "C") for x in sse)
+                    except Exception:
+                        ss8_str = ""
+                if len(ss8_str) == len(seq):
+                    kwargs["secondary_structure"] = ss8_str
+            if include_sasa:
+                try:
+                    sasa_arr = [float(x) if np.isfinite(x) else None for x in chain.sasa()]
+                    if len(sasa_arr) == len(seq):
+                        kwargs["sasa"] = sasa_arr
+                except Exception:
+                    pass
+
+        if include_function and FunctionAnnotation is not None:
+            ftok = getattr(getattr(self.model, "tokenizers", None), "function", None)
+            kw_vocab = set(getattr(ftok, "keyword_to_index", {}).keys()) if ftok is not None else set()
+            ipr_vocab = set(getattr(ftok, "interpro_to_index", {}).keys()) if ftok is not None else set()
+            labels: list[str] = []
+            for token_cand in (function_hint, "3d-structure", "protein"):
+                if not token_cand:
+                    continue
+                if token_cand in ipr_vocab or token_cand in kw_vocab:
+                    labels.append(token_cand)
+                elif token_cand.lower() in kw_vocab:
+                    labels.append(token_cand.lower())
+            if labels:
+                kwargs["function_annotations"] = [
+                    FunctionAnnotation(label=lbl, start=1, end=len(seq)) for lbl in list(dict.fromkeys(labels))[:8]
+                ]
+
+        with self._esm3_autocast_ctx():
+            pt = self.model.encode(ESMProtein(**kwargs))
+        return {
+            "sequence": pt.sequence,
+            "structure": getattr(pt, "structure", None) if include_3d else None,
+            "ss8": getattr(pt, "secondary_structure", None) if include_ss8 else None,
+            "sasa": getattr(pt, "sasa", None) if include_sasa else None,
+            "function": getattr(pt, "function", None) if include_function else None,
+        }
+
+    @torch.no_grad()
+    def _eval_esm3_encoded(
+        self,
+        records: Sequence[Any],
+        seqs: Sequence[str],
+        encoded_items: Sequence[Mapping[str, torch.Tensor | None]],
+        *,
+        batch_size: int = 8,
         n_mlm15_draws: int,
         n_loo_probes: int,
         n_mdm_strata: int,
         eval_seed: int,
+        max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
+        seed_prefix: str = "esm3",
     ) -> dict[str, dict[str, Any]]:
-        try:
-            from esm.sdk.api import ESMProtein  # type: ignore
-        except ImportError:
-            ESMProtein = None  # type: ignore[assignment]
-
-        def _encode_protein(seq: str, coords_ncaco: np.ndarray | None):
-            if ESMProtein is None:
-                return self.model.encode((seq, coords_ncaco))
-            if coords_ncaco is None:
-                prot = ESMProtein(sequence=seq)
-            else:
-                # Expand (L, 4, 3) [N, CA, C, O] -> atom37 (L, 37, 3) with N=0, CA=1, C=2, O=4
-                atom37 = np.full((len(seq), 37, 3), np.nan, dtype=np.float32)
-                atom37[:, 0, :] = coords_ncaco[:, 0, :]
-                atom37[:, 1, :] = coords_ncaco[:, 1, :]
-                atom37[:, 2, :] = coords_ncaco[:, 2, :]
-                atom37[:, 4, :] = coords_ncaco[:, 3, :]
-                prot = ESMProtein(sequence=seq, coordinates=torch.from_numpy(atom37))
-            with self._esm3_autocast_ctx():
-                return self.model.encode(prot)
-
-        encoded = [_encode_protein(s, c) for s, c in zip(seqs, coords_list)]
+        if not seqs:
+            return {
+                "mlm_15": _summarize_seq_bits([], []),
+                "loo": _summarize_seq_bits([], []),
+                "mdm_16": _summarize_seq_bits([], []),
+            }
         seq_lens = [len(s) for s in seqs]
+        bs = max(1, int(batch_size))
+        aa20_temps = (calibration_context or {}).get("aa20_temperatures") or {}
+        stratum_temps = (calibration_context or {}).get("mdm_stratum_temperatures")
 
         def _run_mode(mode: str, n_steps: int) -> dict[str, Any]:
             seq_bits: list[list[float]] = [[] for _ in range(len(seqs))]
-            cal = _CalibrationBuffer(seed=eval_seed + 17)
-            with self._esm3_autocast_ctx():
-                for seq_i, (seq, pt) in enumerate(zip(seqs, encoded)):
-                    L = len(seq)
-                    base_seq = pt.sequence.to(self.device)
-                    struct_toks = pt.structure.to(self.device) if getattr(pt, "structure", None) is not None else None
-                    for step in range(n_steps):
-                        if mode == "mlm_15":
-                            m = deterministic_fixed_rate_mask(
-                                seq_i, L, draw_idx=step, mask_rate=0.15, eval_seed=eval_seed + 100
-                            )
-                        else:
-                            m, _mc, _u = deterministic_mdm_stratum_mask(
-                                seq_i, L, stratum=step, n_strata=n_steps, eval_seed=eval_seed
-                            )
-                        pos = np.flatnonzero(m)
-                        masked_seq = base_seq.clone()
-                        masked_seq[1 + torch.as_tensor(pos, dtype=torch.long, device=self.device)] = self._mask_id
-                        out = self.model.forward(
-                            sequence_tokens=masked_seq.unsqueeze(0),
-                            structure_tokens=struct_toks.unsqueeze(0) if struct_toks is not None else None,
-                        )
-                        logits = out.sequence_logits[0].float()
-                        tok_idx = torch.as_tensor(1 + pos, dtype=torch.long, device=self.device)
-                        z20 = aa20_restricted_logits(logits.index_select(0, tok_idx), self._aa20_ids_t)
-                        y_np = np.asarray([AA20_INDEX[seq[int(p)]] for p in pos], dtype=np.int64)
-                        y_t = torch.as_tensor(y_np, dtype=torch.long, device=self.device)
-                        ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
-                        seq_bits[seq_i].append(float(ce_bits.mean().item()))
-                        w_site = np.full(len(pos), float(L) / float(n_steps * len(pos)), dtype=np.float64)
-                        cal.add(z20.detach().cpu().numpy(), y_np, weights=w_site)
-            z, y, w = cal.finalize()
-            return _summarize_seq_bits([float(np.mean(v)) for v in seq_bits], seq_lens, logits_20=z, targets_20=y, weights=w)
+            seq_z_parts: list[list[np.ndarray]] = [[] for _ in range(len(seqs))]
+            seq_y_parts: list[list[np.ndarray]] = [[] for _ in range(len(seqs))]
+            cal = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 17)
+            stratum_weighted_sum = np.zeros(n_steps, dtype=np.float64)
+            stratum_res_sum = np.zeros(n_steps, dtype=np.float64)
+            stratum_mask_frac_sum = np.zeros(n_steps, dtype=np.float64)
+            per_s_cap = max(2048, int(max_calibration_positions) // max(1, n_steps))
+            stratum_cal_bufs = (
+                [_CalibrationBuffer(max_positions=per_s_cap, seed=eval_seed + 340 + s) for s in range(n_steps)]
+                if mode == "mdm_16"
+                else None
+            )
 
-        del n_loo_probes
+            with self._esm3_autocast_ctx():
+                for seq_i, (seq, item) in enumerate(zip(seqs, encoded_items)):
+                    L = len(seq)
+                    base_seq = item["sequence"].to(self.device)  # type: ignore[union-attr]
+                    st_t = item["structure"].to(self.device) if item.get("structure") is not None else None  # type: ignore[union-attr]
+                    ss8_t = item["ss8"].to(self.device) if item.get("ss8") is not None else None  # type: ignore[union-attr]
+                    sasa_t = item["sasa"].to(self.device) if item.get("sasa") is not None else None  # type: ignore[union-attr]
+                    fn_t = item["function"].to(self.device) if item.get("function") is not None else None  # type: ignore[union-attr]
+
+                    for step_start in range(0, n_steps, bs):
+                        step_stop = min(step_start + bs, n_steps)
+                        b_cnt = step_stop - step_start
+                        masked_batch = base_seq.unsqueeze(0).repeat(b_cnt, 1)
+                        pos_list: list[np.ndarray] = []
+                        for off, step in enumerate(range(step_start, step_stop)):
+                            if mode == "mlm_15":
+                                m = deterministic_fixed_rate_mask(
+                                    seq_i, L, draw_idx=step, mask_rate=0.15, eval_seed=eval_seed + 100
+                                )
+                            else:
+                                m, _mc, _u = deterministic_mdm_stratum_mask(
+                                    seq_i, L, stratum=step, n_strata=n_steps, eval_seed=eval_seed
+                                )
+                            pos = np.flatnonzero(m)
+                            pos_list.append(pos)
+                            masked_batch[off, 1 + torch.as_tensor(pos, dtype=torch.long, device=self.device)] = (
+                                self._mask_id
+                            )
+                        logits_b = self._forward_esm3_batch(
+                            masked_batch,
+                            structure_tokens=st_t,
+                            ss8_tokens=ss8_t,
+                            sasa_tokens=sasa_t,
+                            function_tokens=fn_t,
+                        )
+                        for off, (step, pos) in enumerate(zip(range(step_start, step_stop), pos_list)):
+                            tok_idx = torch.as_tensor(1 + pos, dtype=torch.long, device=self.device)
+                            z20 = aa20_restricted_logits(logits_b[off].index_select(0, tok_idx), self._aa20_ids_t)
+                            y_np = np.asarray([AA20_INDEX[seq[int(p)]] for p in pos], dtype=np.int64)
+                            y_t = torch.as_tensor(y_np, dtype=torch.long, device=self.device)
+                            ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
+                            h_val = float(ce_bits.mean().item())
+                            seq_bits[seq_i].append(h_val)
+                            z_np = z20.detach().cpu().numpy()
+                            seq_z_parts[seq_i].append(z_np)
+                            seq_y_parts[seq_i].append(y_np)
+                            if mode == "mdm_16" and stratum_cal_bufs is not None:
+                                stratum_weighted_sum[step] += h_val * float(L)
+                                stratum_res_sum[step] += float(L)
+                                stratum_mask_frac_sum[step] += (float(len(pos)) / float(L)) * float(L)
+                                stratum_cal_bufs[step].add(
+                                    z_np, y_np, weights=np.full(len(pos), float(L) / float(len(pos)), dtype=np.float64)
+                                )
+                            w_site = np.full(len(pos), float(L) / float(n_steps * len(pos)), dtype=np.float64)
+                            cal.add(z_np, y_np, weights=w_site)
+
+            final_bits = [float(np.mean(v)) for v in seq_bits]
+            z, y, w = cal.finalize()
+            res = _summarize_seq_bits(
+                final_bits,
+                seq_lens,
+                logits_20=z,
+                targets_20=y,
+                weights=w,
+                transferred_temperature=aa20_temps.get(mode),
+                readout_protocol=f"{mode}_aa20",
+            )
+            eff_t = float(res["optimal_temperature"])
+            if math.isfinite(eff_t):
+                seq_cal_rates = np.asarray(
+                    [
+                        float(
+                            np.mean(
+                                [
+                                    float(per_position_aa20_bits_at_temperature(zk, yk, eff_t).mean())
+                                    for zk, yk in zip(seq_z_parts[i], seq_y_parts[i])
+                                ]
+                            )
+                        )
+                        for i in range(len(seqs))
+                    ],
+                    dtype=np.float64,
+                )
+                l_arr = np.asarray(seq_lens, dtype=np.float64)
+                b_arr = np.asarray(final_bits, dtype=np.float64)
+                boot = compute_split_cluster_bootstrap(
+                    records,
+                    b_arr * l_arr,
+                    l_arr,
+                    seq_cal_bits=seq_cal_rates * l_arr,
+                    seed_tag=f"{self.model_id}:{seed_prefix}:{mode}",
+                )
+                res["n_clusters"] = int(boot["n_clusters"])
+                res["bootstrap"] = {
+                    "bits_per_res": boot["bits_per_res"],
+                    "calibrated_bits_per_res": boot["calibrated_bits_per_res"],
+                    "delta_cal_bits": boot["delta_cal_bits"],
+                }
+                res["_replicates_raw"] = boot["_replicates_raw"]
+                res["_replicates_cal"] = boot["_replicates_cal"]
+                res["_seq_raw_total_bits"] = b_arr * l_arr
+                res["_seq_cal_total_bits"] = seq_cal_rates * l_arr
+                res["_seq_weights"] = l_arr
+
+            if mode == "mdm_16" and stratum_cal_bufs is not None:
+                curve, extra_ood, fitted_t_s = _finalize_mdm_stratum_curve(
+                    stratum_weighted_sum,
+                    stratum_res_sum,
+                    stratum_mask_frac_sum,
+                    stratum_cal_buffers=stratum_cal_bufs,
+                    transferred_stratum_temperatures=stratum_temps,
+                )
+                res["n_strata"] = int(n_steps)
+                res["stratum_curve"] = curve
+                res.update(extra_ood)
+                res["_stratum_temperatures"] = fitted_t_s
+            else:
+                res["n_draws"] = int(n_steps)
+            return res
+
+        # Batched single-site LOO (32 probes/seq by default)
+        loo_bits: list[float] = []
+        loo_z_seq: list[np.ndarray] = []
+        loo_y_seq: list[np.ndarray] = []
+        loo_cal = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 41)
+        with self._esm3_autocast_ctx():
+            for seq_i, (seq, item) in enumerate(zip(seqs, encoded_items)):
+                L = len(seq)
+                base_seq = item["sequence"].to(self.device)  # type: ignore[union-attr]
+                st_t = item["structure"].to(self.device) if item.get("structure") is not None else None  # type: ignore[union-attr]
+                ss8_t = item["ss8"].to(self.device) if item.get("ss8") is not None else None  # type: ignore[union-attr]
+                sasa_t = item["sasa"].to(self.device) if item.get("sasa") is not None else None  # type: ignore[union-attr]
+                fn_t = item["function"].to(self.device) if item.get("function") is not None else None  # type: ignore[union-attr]
+                probes = deterministic_loo_positions(seq_i, L, n_probes=n_loo_probes, eval_seed=eval_seed + 200)
+                site_bits: list[float] = []
+                z_chunks: list[np.ndarray] = []
+                y_chunks: list[np.ndarray] = []
+                for start in range(0, len(probes), bs):
+                    chunk = probes[start : start + bs]
+                    b_inp = base_seq.unsqueeze(0).repeat(len(chunk), 1)
+                    for r_i, p in enumerate(chunk):
+                        b_inp[r_i, 1 + int(p)] = self._mask_id
+                    # When structure track is active, also mask the target position's structure token if desired?
+                    # Note: for inverse-folding p(X_seq | Z_3D), Z_3D is observed across all backbone positions.
+                    logits_b = self._forward_esm3_batch(
+                        b_inp,
+                        structure_tokens=st_t,
+                        ss8_tokens=ss8_t,
+                        sasa_tokens=sasa_t,
+                        function_tokens=fn_t,
+                    )
+                    idx_rows = torch.arange(len(chunk), device=self.device)
+                    idx_cols = torch.as_tensor(1 + chunk, dtype=torch.long, device=self.device)
+                    z20 = aa20_restricted_logits(logits_b[idx_rows, idx_cols, :], self._aa20_ids_t)
+                    y_np = np.asarray([AA20_INDEX[seq[int(p)]] for p in chunk], dtype=np.int64)
+                    y_t = torch.as_tensor(y_np, dtype=torch.long, device=self.device)
+                    ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
+                    site_bits.extend(ce_bits.detach().cpu().tolist())
+                    z_np = z20.detach().cpu().numpy()
+                    z_chunks.append(z_np)
+                    y_chunks.append(y_np)
+                    w_chunk = np.full(len(chunk), float(L) / float(len(probes)), dtype=np.float64)
+                    loo_cal.add(z_np, y_np, weights=w_chunk)
+                loo_bits.append(float(np.mean(site_bits)))
+                loo_z_seq.append(np.concatenate(z_chunks, axis=0))
+                loo_y_seq.append(np.concatenate(y_chunks, axis=0))
+
+        zl, yl, wl = loo_cal.finalize()
+        loo_res = _summarize_seq_bits(
+            loo_bits,
+            seq_lens,
+            logits_20=zl,
+            targets_20=yl,
+            weights=wl,
+            records=records,
+            per_seq_z20=loo_z_seq,
+            per_seq_y20=loo_y_seq,
+            transferred_temperature=aa20_temps.get("loo"),
+            readout_protocol="loo_aa20",
+            seed_tag=f"{self.model_id}:{seed_prefix}:loo",
+        )
+        loo_res["n_probes_per_seq"] = int(n_loo_probes)
         return {
             "mlm_15": _run_mode("mlm_15", int(n_mlm15_draws)),
+            "loo": loo_res,
             "mdm_16": _run_mode("mdm_16", int(n_mdm_strata)),
         }
 
@@ -1688,16 +4050,22 @@ class ESM3OpenEvaluator(OpenModelAuditEvaluator):
         n_mdm_strata: int = DEFAULT_MDM_STRATA,
         eval_seed: int = 20261129,
         max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
     ) -> dict[str, dict[str, Any]]:
-        del batch_size, max_calibration_positions
         seqs = [r.sequence for r in records]
-        return self._eval_esm3_subset(
+        enc = [self._encode_esm3_item(s, None) for s in seqs]
+        return self._eval_esm3_encoded(
+            records,
             seqs,
-            [None] * len(seqs),
+            enc,
+            batch_size=batch_size,
             n_mlm15_draws=n_mlm15_draws,
             n_loo_probes=n_loo_probes,
             n_mdm_strata=n_mdm_strata,
             eval_seed=eval_seed,
+            max_calibration_positions=max_calibration_positions,
+            calibration_context=calibration_context,
+            seed_prefix="seq_split",
         )
 
     def evaluate_3d_panel(
@@ -1711,34 +4079,296 @@ class ESM3OpenEvaluator(OpenModelAuditEvaluator):
         n_mdm_strata: int = DEFAULT_MDM_STRATA,
         eval_seed: int = 20261129,
         seq_reference_bits: float | None = None,
+        include_shuffled_control: bool = True,
+        include_full_track_ablation: bool = True,
     ) -> dict[str, Any]:
-        del batch_size, seq_reference_bits
+        del seq_reference_bits
+        from src.capability.supply_demand.panmodal_b_ext import build_shuffled_3d_panel
 
-        def _sub(sub: Sequence[Paired3DRecord]) -> dict[str, Any]:
+        already_shuffled = bool(records) and all(
+            str(r.source_kind).endswith("_shuffled_control") for r in records
+        )
+        run_shuf = bool(include_shuffled_control and not already_shuffled and len(records) > 0)
+        shuf_records, shuf_coords = (
+            build_shuffled_3d_panel(records, coords_by_key, seed=eval_seed + 777)
+            if run_shuf
+            else ([], {})
+        )
+
+        def _paired(sub_recs: Sequence[Paired3DRecord], cond_m: Mapping[str, Any], base_m: Mapping[str, Any], label: str) -> dict[str, Any]:
+            out_m: dict[str, Any] = {}
+            for k in ("mlm_15", "loo", "mdm_16"):
+                cn = cond_m[k]
+                bn = base_m[k]
+                if "_seq_raw_total_bits" in cn and "_seq_raw_total_bits" in bn:
+                    out_m[k] = compute_paired_b_ext_with_bootstrap(
+                        sub_recs,
+                        cn["_seq_raw_total_bits"],
+                        bn["_seq_raw_total_bits"],
+                        cn["_seq_weights"],
+                        conditioned_cal_seq_bits=cn.get("_seq_cal_total_bits"),
+                        baseline_cal_seq_bits=bn.get("_seq_cal_total_bits"),
+                        seed_tag=f"{self.model_id}:{label}:{k}",
+                    )
+                else:
+                    out_m[k] = compute_multitrack_b_ext(cn["bits_per_res"], h_unconditioned=bn["bits_per_res"])
+            return out_m
+
+        def _sub(sub: Sequence[Paired3DRecord], shuf_sub: Sequence[Paired3DRecord] | None, scope_tag: str) -> dict[str, Any]:
             seqs = [r.sequence for r in sub]
             coords = [coords_by_key[r.coords_key] for r in sub]
-            uncond = self._eval_esm3_subset(
-                seqs, [None] * len(seqs), n_mlm15_draws=n_mlm15_draws, n_loo_probes=n_loo_probes, n_mdm_strata=n_mdm_strata, eval_seed=eval_seed
+            enc_seq = [self._encode_esm3_item(s, None) for s in seqs]
+            enc_3d = [self._encode_esm3_item(s, c, include_3d=True) for s, c in zip(seqs, coords)]
+
+            uncond = self._eval_esm3_encoded(
+                sub, seqs, enc_seq, batch_size=batch_size, n_mlm15_draws=n_mlm15_draws,
+                n_loo_probes=n_loo_probes, n_mdm_strata=n_mdm_strata, eval_seed=eval_seed, seed_prefix=f"{scope_tag}:seq_only",
             )
-            cond = self._eval_esm3_subset(
-                seqs, coords, n_mlm15_draws=n_mlm15_draws, n_loo_probes=n_loo_probes, n_mdm_strata=n_mdm_strata, eval_seed=eval_seed
+            cond_3d = self._eval_esm3_encoded(
+                sub, seqs, enc_3d, batch_size=batch_size, n_mlm15_draws=n_mlm15_draws,
+                n_loo_probes=n_loo_probes, n_mdm_strata=n_mdm_strata, eval_seed=eval_seed, seed_prefix=f"{scope_tag}:3d",
             )
-            return {
+            b_3d_empty = _paired(sub, cond_3d, uncond, f"{scope_tag}:3d_vs_empty")
+            node: dict[str, Any] = {
                 "unconditioned_null_Z": uncond,
-                "conditioned_3d": cond,
-                "b_ext": {
-                    k: compute_multitrack_b_ext(cond[k]["bits_per_res"], h_unconditioned=uncond[k]["bits_per_res"])
-                    for k in ("mlm_15", "mdm_16")
-                },
+                "conditioned_3d": cond_3d,
+                "b_ext": b_3d_empty,
+                "b_ext_vs_empty": b_3d_empty,
             }
 
-        by_group: dict[str, list[Paired3DRecord]] = defaultdict(list)
-        for r in records:
-            by_group[r.domain_group].append(r)
+            if shuf_sub is not None and len(shuf_sub) == len(sub):
+                s_coords = [shuf_coords[r.coords_key] for r in shuf_sub]
+                enc_shuf_3d = [self._encode_esm3_item(s, sc, include_3d=True) for s, sc in zip(seqs, s_coords)]
+                shuf_3d_res = self._eval_esm3_encoded(
+                    sub, seqs, enc_shuf_3d, batch_size=batch_size, n_mlm15_draws=n_mlm15_draws,
+                    n_loo_probes=n_loo_probes, n_mdm_strata=n_mdm_strata, eval_seed=eval_seed, seed_prefix=f"{scope_tag}:shuffled_3d",
+                )
+                node["shuffled_3d"] = shuf_3d_res
+                node["b_ext_vs_shuffled"] = _paired(sub, cond_3d, shuf_3d_res, f"{scope_tag}:3d_vs_shuffled")
+
+            if include_full_track_ablation and not already_shuffled and self._accepts_all_tracks:
+                ablation: dict[str, Any] = {
+                    "seq_only": uncond,
+                    "3d": cond_3d,
+                    "b_ext_3d_vs_seq_only": b_3d_empty,
+                }
+                if "shuffled_3d" in node:
+                    ablation["shuffled_3d"] = node["shuffled_3d"]
+                    ablation["b_ext_3d_vs_shuffled_3d"] = node["b_ext_vs_shuffled"]
+                for track_key, kw_flags in (
+                    ("ss8", {"include_ss8": True}),
+                    ("sasa", {"include_sasa": True}),
+                    ("function", {"include_function": True}),
+                    (
+                        "all_tracks",
+                        {"include_3d": True, "include_ss8": True, "include_sasa": True, "include_function": True},
+                    ),
+                ):
+                    enc_tr = [
+                        self._encode_esm3_item(
+                            r.sequence,
+                            c,
+                            function_hint=r.cath_id or r.design_series or "3d-structure",
+                            **kw_flags,
+                        )
+                        for r, c in zip(sub, coords)
+                    ]
+                    tr_res = self._eval_esm3_encoded(
+                        sub, seqs, enc_tr, batch_size=batch_size, n_mlm15_draws=n_mlm15_draws,
+                        n_loo_probes=n_loo_probes, n_mdm_strata=n_mdm_strata, eval_seed=eval_seed,
+                        seed_prefix=f"{scope_tag}:{track_key}",
+                    )
+                    ablation[track_key] = tr_res
+                    ablation[f"b_ext_{track_key}_vs_seq_only"] = _paired(
+                        sub, tr_res, uncond, f"{scope_tag}:{track_key}_vs_seq_only"
+                    )
+                node["modality_ablation"] = ablation
+            return node
+
+        by_group_idx: dict[str, list[int]] = defaultdict(list)
+        for idx, r in enumerate(records):
+            by_group_idx[r.domain_group].append(idx)
         return {
-            "overall": _sub(records),
-            "by_domain_group": {g: _sub(by_group[g]) for g in sorted(by_group.keys())},
+            "overall": _sub(records, shuf_records if run_shuf else None, "overall"),
+            "by_domain_group": {
+                g: _sub(
+                    [records[i] for i in by_group_idx[g]],
+                    [shuf_records[i] for i in by_group_idx[g]] if run_shuf else None,
+                    g,
+                )
+                for g in sorted(by_group_idx.keys())
+            },
         }
+
+
+# --------------------------------------------------------------------------- #
+# 4E-MSA. MSA-Transformer & Causal-MSA Evaluators (M=1 Cohorts + Depth Sweep)
+# --------------------------------------------------------------------------- #
+
+
+class MSATransformerOpenEvaluator(OpenModelAuditEvaluator):
+    """Evaluates ``msa-transformer-100m`` at $M=1$ (query-only) on sequence splits + $D \\in \\{0,1,4,16,64\\}$ on MSA panel."""
+
+    def __init__(self, adapter: Any, *, model_id: str = "msa-transformer-100m", max_msa_depth: int = 65) -> None:
+        pcounts = count_model_parameters(adapter.model)
+        super().__init__(
+            model_id=model_id,
+            family_kind="msa_mlm",
+            primary_readout="mlm_15",
+            n_params_total=pcounts["n_params_total"],
+            n_params_emb=pcounts["n_params_emb"],
+            n_params_non_emb=pcounts["n_params_non_emb"],
+            n_non_embedding_params_total=pcounts["n_non_embedding_params_total"],
+            n_non_embedding_params_active=pcounts["n_non_embedding_params_active"],
+            device=str(adapter.device),
+            dtype=str(adapter.dtype),
+            supports_sequence_splits=True,
+            supports_3d_panel=False,
+            supports_3d_ablation=False,
+            supports_msa_panel=True,
+            extra_metadata={
+                "backend": getattr(adapter, "backend", "unknown"),
+                "readout_protocol": "mlm_aa20_m1_query_only",
+                "max_msa_depth": int(max_msa_depth),
+            },
+        )
+        self.adapter = adapter
+        self.max_msa_depth = max(1, int(max_msa_depth))
+        aa_ids = [int(adapter.aa_to_id[aa]) for aa in AA20]
+        self._aa20_ids_t = torch.as_tensor(aa_ids, dtype=torch.long, device=self.device)
+        # Reuse MaskedLMOpenEvaluator over M=1 (B, 1, L+1) sequences for exact 16/32/16 parity!
+        pad_id = int(getattr(adapter, "pad_id", 1))
+        cls_id = int(getattr(adapter, "cls_id", 0))
+
+        def _m1_fwd(input_ids_2d: torch.Tensor, attention_mask_2d: torch.Tensor) -> torch.Tensor:
+            del attention_mask_2d
+            # Expand 2D (B, T) -> 3D (B, 1, T) single-row MSA tensor and return row-0 logits (B, T, V).
+            logits_4d = adapter._forward_msa_logits(input_ids_2d.unsqueeze(1))
+            return logits_4d[:, 0, :, :].float()
+
+        self._m1_eval = MaskedLMOpenEvaluator(
+            model_id=model_id,
+            model=adapter.model,
+            aa20_ids=aa_ids,
+            mask_id=int(adapter.mask_id),
+            pad_id=pad_id,
+            cls_id=cls_id,
+            eos_id=None,
+            family_kind="msa_mlm",
+            primary_readout="mlm_15",
+            max_residues=1022,
+            device=str(adapter.device),
+            dtype=str(adapter.dtype),
+            forward_fn=_m1_fwd,
+        )
+
+    def evaluate_sequence_split(
+        self,
+        records: Sequence[AuditSequenceRecord],
+        *,
+        batch_size: int = 16,
+        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+        n_loo_probes: int = DEFAULT_LOO_PROBES,
+        n_mdm_strata: int = DEFAULT_MDM_STRATA,
+        eval_seed: int = 20261129,
+        max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        return self._m1_eval.evaluate_sequence_split(
+            records,
+            batch_size=batch_size,
+            n_mlm15_draws=n_mlm15_draws,
+            n_loo_probes=n_loo_probes,
+            n_mdm_strata=n_mdm_strata,
+            eval_seed=eval_seed,
+            max_calibration_positions=max_calibration_positions,
+            calibration_context=calibration_context,
+        )
+
+    def evaluate_msa_panel(
+        self,
+        msa_records: Sequence[Any],
+        *,
+        batch_size: int = 8,
+        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+        eval_seed: int = 20261129,
+        max_calibration_positions: int = 65_536,
+    ) -> dict[str, Any]:
+        from src.capability.supply_demand.panmodal_b_ext import (
+            MSA_DEPTH_SWEEP,
+            MSATransformerBExtEvaluator,
+            evaluate_msa_depth_sweep_panel,
+        )
+
+        msa_ev = MSATransformerBExtEvaluator(
+            self.adapter,
+            model_id=self.model_id,
+            n_mlm15_draws=n_mlm15_draws,
+            max_msa_depth=max(65, self.max_msa_depth),
+            batch_size=batch_size,
+        )
+        return evaluate_msa_depth_sweep_panel(
+            msa_ev,
+            msa_records,
+            depths=MSA_DEPTH_SWEEP,
+            eval_seed=eval_seed,
+            max_calibration_positions=max_calibration_positions,
+        )
+
+
+class CausalMSAOpenEvaluator(CausalAROpenEvaluator):
+    """Evaluates causal-MSA PLMs (``protgpt3-msa``, ``dayhoff-3b-msa``) at $M=1$ on sequence splits + $D \\in \\{0,1,4,16,64\\}$ on MSA panel."""
+
+    def __init__(
+        self,
+        *,
+        msa_b_ext_evaluator: Any,
+        max_positions: int = 4096,
+        extra_metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            model_id=str(msa_b_ext_evaluator.model_id),
+            model=msa_b_ext_evaluator.model,
+            aa20_ids=msa_b_ext_evaluator.aa20_ids,
+            bos_prefix_ids=msa_b_ext_evaluator.bos_prefix_ids,
+            eos_suffix_ids=(),
+            max_positions=max_positions,
+            device=str(msa_b_ext_evaluator.device),
+            dtype=str(msa_b_ext_evaluator.dtype),
+            forward_fn=msa_b_ext_evaluator._forward_fn,
+            extra_metadata={
+                "msa_capable": True,
+                "separator_ids": list(msa_b_ext_evaluator.separator_ids),
+                "gap_token_id": msa_b_ext_evaluator.gap_token_id,
+                **(dict(extra_metadata) if extra_metadata else {}),
+            },
+        )
+        self.family_kind = "causal_msa"
+        self.supports_msa_panel = True
+        self._msa_b_ext = msa_b_ext_evaluator
+
+    def evaluate_msa_panel(
+        self,
+        msa_records: Sequence[Any],
+        *,
+        batch_size: int = 8,
+        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+        eval_seed: int = 20261129,
+        max_calibration_positions: int = 65_536,
+    ) -> dict[str, Any]:
+        del batch_size, n_mlm15_draws
+        from src.capability.supply_demand.panmodal_b_ext import (
+            MSA_DEPTH_SWEEP,
+            evaluate_msa_depth_sweep_panel,
+        )
+
+        return evaluate_msa_depth_sweep_panel(
+            self._msa_b_ext,
+            msa_records,
+            depths=MSA_DEPTH_SWEEP,
+            eval_seed=eval_seed,
+            max_calibration_positions=max_calibration_positions,
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -1783,6 +4413,8 @@ class ProtT5OpenEvaluator(OpenModelAuditEvaluator):
             n_params_total=pcounts["n_params_total"],
             n_params_emb=pcounts["n_params_emb"],
             n_params_non_emb=pcounts["n_params_non_emb"],
+            n_non_embedding_params_total=pcounts["n_non_embedding_params_total"],
+            n_non_embedding_params_active=pcounts["n_non_embedding_params_active"],
             device=device,
             dtype=dtype,
             supports_sequence_splits=True,
@@ -1811,10 +4443,13 @@ class ProtT5OpenEvaluator(OpenModelAuditEvaluator):
         n_mdm_strata: int = DEFAULT_MDM_STRATA,
         eval_seed: int = 20261129,
         max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
     ) -> dict[str, dict[str, Any]]:
         del n_mlm15_draws, n_mdm_strata
         seq_bits: list[float] = []
         seq_lens: list[int] = []
+        per_seq_z: list[np.ndarray] = []
+        per_seq_y: list[np.ndarray] = []
         cal_buf = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 61)
         bs = max(1, int(batch_size))
 
@@ -1828,6 +4463,8 @@ class ProtT5OpenEvaluator(OpenModelAuditEvaluator):
                 row = torch.as_tensor(base_ids, dtype=torch.long, device=self.device)
                 probes = deterministic_loo_positions(orig_i, L, n_probes=n_loo_probes, eval_seed=eval_seed + 200)
                 site_bits: list[float] = []
+                seq_z_chunks: list[np.ndarray] = []
+                seq_y_chunks: list[np.ndarray] = []
                 for start in range(0, len(probes), bs):
                     chunk = probes[start : start + bs]
                     b_inp = row.unsqueeze(0).repeat(len(chunk), 1)
@@ -1847,13 +4484,35 @@ class ProtT5OpenEvaluator(OpenModelAuditEvaluator):
                     y_t = torch.as_tensor(y_np, dtype=torch.long, device=self.device)
                     ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
                     site_bits.extend(ce_bits.detach().cpu().tolist())
+                    z_np = z20.detach().cpu().numpy()
+                    seq_z_chunks.append(z_np)
+                    seq_y_chunks.append(y_np)
                     w_chunk = np.full(len(chunk), float(L) / float(len(probes)), dtype=np.float64)
-                    cal_buf.add(z20.detach().cpu().numpy(), y_np, weights=w_chunk)
+                    cal_buf.add(z_np, y_np, weights=w_chunk)
                 seq_bits.append(float(np.mean(site_bits)))
                 seq_lens.append(L)
+                per_seq_z.append(np.concatenate(seq_z_chunks, axis=0))
+                per_seq_y.append(np.concatenate(seq_y_chunks, axis=0))
 
         z, y, w = cal_buf.finalize()
-        summary = _summarize_seq_bits(seq_bits, seq_lens, logits_20=z, targets_20=y, weights=w)
+        trans_t = (
+            (calibration_context.get("aa20_temperatures") or {}).get("loo")
+            if calibration_context is not None
+            else None
+        )
+        summary = _summarize_seq_bits(
+            seq_bits,
+            seq_lens,
+            logits_20=z,
+            targets_20=y,
+            weights=w,
+            records=records,
+            per_seq_z20=per_seq_z,
+            per_seq_y20=per_seq_y,
+            transferred_temperature=trans_t,
+            readout_protocol="mlm_loo_aa20",
+            seed_tag=f"{self.model_id}:loo",
+        )
         summary["n_probes_per_seq"] = int(n_loo_probes)
         return {"loo": summary}
 
@@ -1876,10 +4535,18 @@ def _resolve_local_dir(name_or_path: str, model_root: Path | str | None = None) 
             roots.append(Path(v).expanduser())
     roots.extend(DEFAULT_CAUSAL_MODEL_ROOTS)
 
-    candidates = [name_or_path]
-    alias_hits = _CUIHU_MODEL_ALIASES.get(name_or_path.lower())
-    if alias_hits:
-        candidates.extend(alias_hits)
+    from src.capability.unified.roster import resolve_open_audit_arm_id
+
+    canon = resolve_open_audit_arm_id(name_or_path)
+    candidates: list[str] = [name_or_path]
+    if canon != name_or_path:
+        candidates.append(canon)
+    for key_cand in (name_or_path.lower(), canon.lower()):
+        alias_hits = _CUIHU_MODEL_ALIASES.get(key_cand)
+        if alias_hits:
+            for hit in alias_hits:
+                if hit not in candidates:
+                    candidates.append(hit)
 
     for root in roots:
         for cand_name in candidates:
@@ -1904,25 +4571,49 @@ def _read_config_json(ckpt_dir: Path) -> dict[str, Any]:
 
 def _detect_family_from_dir(ckpt_dir: Path, model_spec: str) -> str:
     """Infer exact loader route from directory name, files, and ``config.json``."""
+    from src.capability.unified.roster import OPEN_AUDIT_BPE_CAUSAL_MODELS, resolve_open_audit_arm_id
+
     low = f"{model_spec} {ckpt_dir.name}".lower()
     cfg = _read_config_json(ckpt_dir)
     mtype = str(cfg.get("model_type", "")).lower()
     archs = " ".join(str(a).lower() for a in (cfg.get("architectures") or ()))
 
+    canon_spec = resolve_open_audit_arm_id(model_spec)
+    canon_dir = resolve_open_audit_arm_id(ckpt_dir.name)
+    if canon_spec in OPEN_AUDIT_BPE_CAUSAL_MODELS or canon_dir in OPEN_AUDIT_BPE_CAUSAL_MODELS:
+        return "bpe_causal"
+
     if (ckpt_dir / "weight/vanilla_model_weights").is_dir() or "proteinmpnn" in low:
         return "proteinmpnn"
-    if "dplm2" in low or "dplm_2" in low or int(cfg.get("vocab_size", 0)) >= 8000 and "esm" in mtype:
+    if "prodit" in low or (ckpt_dir / "321M.ckpt").is_file() or (ckpt_dir / "576M.ckpt").is_file():
+        return "prodit"
+    if "dplm2" in low or "dplm_2" in low or (int(cfg.get("vocab_size", 0)) >= 8000 and "esm" in mtype):
         return "dplm2"
     if "saprot" in low or (mtype == "esm" and int(cfg.get("vocab_size", 0)) in (441, 446)):
         return "saprot"
     if "esm3" in low:
         return "esm3"
+    if "msa-transformer" in low or "msa_transformer" in low or "msa1b" in low or "esm_msa" in low:
+        return "msa_transformer"
+    if (
+        "protgpt3-msa" in low
+        or "protgpt3_msa" in low
+        or "dayhoff-3b-msa" in low
+        or "dayhoff_3b_msa" in low
+        or "dayhoff-3b-gr-hm" in low
+    ):
+        return "causal_msa"
     if "esmc" in low or mtype == "esmc":
         return "esmc_hf"
     if "amplify" in low or mtype == "amplify":
         return "amplify_mlm"
-    if "proteinglm" in low and ("mlm" in low or "maskedlm" in archs):
-        return "proteinglm_mlm"
+    if "proteinglm" in low:
+        if "clm" in low or "casuallm" in archs or "causallm" in archs or bool(cfg.get("is_causal")):
+            return "proteinglm_clm"
+        if "mlm" in low or "maskedlm" in archs:
+            return "proteinglm_mlm"
+    if "prime" in low or "proprime" in low or "proprime" in mtype:
+        return "esm_mlm"
     if "dplm" in low:
         return "dplm_mdm"
     if "progen3" in low or mtype == "progen3":
@@ -1933,14 +4624,41 @@ def _detect_family_from_dir(ckpt_dir: Path, model_spec: str) -> str:
         return "dayhoff_causal"
     if "galactica" in low:
         return "galactica_causal"
-    if "prot_t5" in low or "prot-t5" in low or mtype == "t5" or "t5for" in archs or "t5encoder" in archs:
+    if "instructprotein" in low:
+        return "instructprotein_causal"
+    if "zymctrl" in low:
+        return "zymctrl_causal"
+    if any(
+        tok in low
+        for tok in (
+            "protgpt2",
+            "prollama",
+            "bygpt5",
+            "dialogpt",
+            "llama-3",
+            "llama-2",
+            "llama_3",
+            "llama_2",
+            "qwen2",
+            "qwen3",
+            "gpt2-medium",
+            "gpt2-large",
+            "gpt2-xl",
+        )
+    ) or ckpt_dir.name.lower() in ("gpt2", "gpt2-small"):
+        return "bpe_causal"
+    if (
+        "prot_t5" in low
+        or "prot-t5" in low
+        or ((mtype == "t5" or "t5for" in archs or "t5encoder" in archs) and "bygpt5" not in low)
+    ):
         return "prot_t5"
     if (
         "progen2" in low
         or mtype == "progen"
         or "rita" in low
         or "causallm" in archs
-        or mtype in ("opt", "gpt2", "llama", "mixtral", "mistral", "qwen2")
+        or mtype in ("opt", "gpt2", "llama", "mixtral", "mistral", "qwen2", "qwen3")
     ):
         return "causal_ar"
     if "esm" in low or mtype == "esm" or "maskedlm" in archs:
@@ -2015,6 +4733,365 @@ def _wrap_general_plm_adapter(
     )
 
 
+def _resolve_dplm2_struct_tokenizer(
+    struct_tokenizer_path: Path | str | None,
+    model_root: Path | str | None,
+    ckpt_dir: Path | None,
+    device: str,
+) -> Any | None:
+    """Auto-resolve ``dplm2-struct-tokenizer`` from explicit flag, sibling dir, or cluster roots."""
+    from src.capability.unified.dplm2_adapter import StructTokenizerEncoder
+
+    candidates: list[Path] = []
+    if struct_tokenizer_path is not None:
+        sp = Path(struct_tokenizer_path).expanduser()
+        candidates.extend([sp, sp / "dplm2-struct-tokenizer"])
+    if ckpt_dir is not None:
+        candidates.extend([ckpt_dir.parent / "dplm2-struct-tokenizer", ckpt_dir.parent])
+    if model_root is not None:
+        mr = Path(model_root).expanduser()
+        candidates.extend([mr / "dplm2-struct-tokenizer", mr])
+    try:
+        resolved_st = _resolve_local_dir("dplm2-struct-tokenizer", model_root=model_root)
+        candidates.append(resolved_st)
+    except FileNotFoundError:
+        pass
+
+    for cand in candidates:
+        if cand.is_file() and cand.name == "dplm2_struct_tokenizer.ckpt":
+            return StructTokenizerEncoder.from_pretrained(cand.parent, device=device)
+        if cand.is_dir() and (cand / "dplm2_struct_tokenizer.ckpt").is_file():
+            return StructTokenizerEncoder.from_pretrained(cand, device=device)
+        if cand.is_dir() and (cand / "dplm2-struct-tokenizer" / "dplm2_struct_tokenizer.ckpt").is_file():
+            return StructTokenizerEncoder.from_pretrained(cand / "dplm2-struct-tokenizer", device=device)
+    return None
+
+
+def _is_large_30b_model(model_spec: str, ckpt_dir: Path) -> bool:
+    low = f"{model_spec} {ckpt_dir.name}".lower()
+    return any(tok in low for tok in ("30b", "32b"))
+
+
+def _infer_safe_causal_max_positions(config: Any, default: int = 2048, cap: int = 4096) -> int:
+    """Read context length without consulting ``config.max_length`` (which is 20 on T5/ByGPT5!)."""
+    for attr in ("n_positions", "max_position_embeddings", "max_seq_len", "seq_length"):
+        val = getattr(config, attr, None)
+        if isinstance(val, int) and val >= 64:
+            return min(int(val), int(cap))
+    return int(default)
+
+
+def _load_bpe_causal_evaluator(
+    model_spec: str,
+    ckpt_dir: Path,
+    *,
+    device: str,
+    dtype: str,
+) -> SubwordBPECausalOpenEvaluator:
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    low = f"{model_spec} {ckpt_dir.name}".lower()
+    is_bygpt5 = "bygpt5" in low
+    is_30b = _is_large_30b_model(model_spec, ckpt_dir)
+
+    if is_bygpt5:
+        # ByGPT5 requires float32 and trust_remote_code=True
+        dtype_name, torch_dt = "float32", torch.float32
+    elif is_30b and device != "cpu" and torch.cuda.is_available() and torch.cuda.device_count() >= 1:
+        dtype_name, torch_dt = "bfloat16", torch.bfloat16
+    else:
+        dtype_name, torch_dt = _resolve_torch_dtype(dtype)
+
+    tokenizer = AutoTokenizer.from_pretrained(str(ckpt_dir), local_files_only=True, trust_remote_code=True)
+    use_auto_map = bool(is_30b and device != "cpu" and torch.cuda.is_available() and torch.cuda.device_count() >= 1)
+    load_kw: dict[str, Any] = {
+        "local_files_only": True,
+        "trust_remote_code": True,
+        "torch_dtype": torch_dt,
+    }
+    if use_auto_map:
+        load_kw["device_map"] = "auto"
+    model = AutoModelForCausalLM.from_pretrained(str(ckpt_dir), **load_kw).eval()
+    if not use_auto_map:
+        model = model.to(device)
+    model.requires_grad_(False)
+
+    if "protgpt2" in low:
+        fmt_mode = "protgpt2_wrapped60"
+        f_kind = "ar"
+    elif "prollama" in low:
+        fmt_mode = "prollama_seq_tag"
+        f_kind = "joint_bpe_ar"
+    else:
+        fmt_mode = "bos_raw"
+        f_kind = "text_bpe_control"
+
+    max_pos = _infer_safe_causal_max_positions(getattr(model, "config", None), default=2048, cap=4096)
+    return SubwordBPECausalOpenEvaluator(
+        model_id=model_spec,
+        model=model,
+        tokenizer=tokenizer,
+        formatting_mode=fmt_mode,
+        family_kind=f_kind,
+        max_positions=max_pos,
+        device=device,
+        dtype=dtype_name,
+        extra_metadata={
+            "checkpoint_dir": str(ckpt_dir),
+            "model_class": type(model).__name__,
+            "device_map_auto": use_auto_map,
+        },
+    )
+
+
+def _load_proteinglm_clm_evaluator(
+    model_spec: str,
+    ckpt_dir: Path,
+    *,
+    device: str,
+    dtype: str,
+) -> CausalAROpenEvaluator:
+    """Load ``proteinglm-7b-clm`` via deepspeed-stripped ``src/capability/models/proteinglm.py`` with prefix ``[29, 32, 34]``."""
+    import inspect
+    from transformers import AutoTokenizer
+    from src.capability.models import proteinglm as pglm
+
+    dtype_name, torch_dt = _resolve_torch_dtype(dtype)
+    if dtype_name == "float32":
+        loaded = pglm.load_pretrained(ckpt_dir, device=device, dtype="float32")
+        model = loaded["model"]
+        tokenizer = loaded["tokenizer"]
+        derived_meta = loaded["derived"]
+    else:
+        config_cls, model_cls, pkg = pglm.load_derived_classes(ckpt_dir)
+        config = config_cls.from_pretrained(str(ckpt_dir), local_files_only=True)
+        pglm.require_serving_config(config)
+        pglm.max_length_compatibility(config)
+        model = model_cls.from_pretrained(
+            str(ckpt_dir),
+            config=config,
+            torch_dtype=torch_dt,
+            local_files_only=True,
+            device_map={"": device},
+        ).eval()
+        model.requires_grad_(False)
+        tokenizer = AutoTokenizer.from_pretrained(str(ckpt_dir), trust_remote_code=True, local_files_only=True)
+        derived_meta = pkg.record()
+
+    res_map = pglm.residue_token_ids(tokenizer)
+    aa20_ids = [int(res_map[aa]) for aa in AA20]
+    enc_pref = tokenizer(pglm.NATIVE_PREFIX, add_special_tokens=False, return_tensors=None)["input_ids"]
+    if isinstance(enc_pref, list) and enc_pref and isinstance(enc_pref[0], list):
+        enc_pref = enc_pref[0]
+    if [int(x) for x in enc_pref] != list(pglm.PREFIX_IDS):
+        raise ValueError(
+            f"{model_spec}: expected ProteinGLM-7B-CLM prefix {pglm.NATIVE_PREFIX!r} -> {list(pglm.PREFIX_IDS)}, got {enc_pref}"
+        )
+
+    accepts_use_cache = True
+    try:
+        sig = inspect.signature(model.forward)
+        accepts_use_cache = "use_cache" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_use_cache = True
+
+    def _pglm_fwd(inp: torch.Tensor) -> torch.Tensor:
+        out = model(input_ids=inp, use_cache=False) if accepts_use_cache else model(input_ids=inp)
+        return (out.logits if hasattr(out, "logits") else out[0]).float()
+
+    return CausalAROpenEvaluator(
+        model_id=model_spec,
+        model=model,
+        aa20_ids=aa20_ids,
+        bos_prefix_ids=list(pglm.PREFIX_IDS),
+        eos_suffix_ids=(),
+        max_positions=int(pglm.CONTEXT_LENGTH),
+        primary_readout="ar_aa20",
+        device=device,
+        dtype=dtype_name,
+        forward_fn=_pglm_fwd,
+        extra_metadata={
+            "checkpoint_dir": str(ckpt_dir),
+            "packing": "proteinglm_gmask_sop_eos",
+            "bos_prefix_ids": list(pglm.PREFIX_IDS),
+            "derived_package": derived_meta.get("package_name"),
+        },
+    )
+
+
+def _load_instructprotein_evaluator(
+    model_spec: str,
+    ckpt_dir: Path,
+    *,
+    device: str,
+    dtype: str,
+) -> CausalAROpenEvaluator:
+    """Load ``instructprotein`` with dedicated tokens ``ƤA..ƤY`` (50267..50286) and unconditioned prefix ``</s><protein>`` (``[2, 50265]``)."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    dtype_name, torch_dt = _resolve_torch_dtype(dtype)
+    tokenizer = AutoTokenizer.from_pretrained(str(ckpt_dir), local_files_only=True, trust_remote_code=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        str(ckpt_dir), local_files_only=True, trust_remote_code=True, torch_dtype=torch_dt
+    ).eval().to(device)
+    model.requires_grad_(False)
+
+    vocab = tokenizer.get_vocab()
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    raw_aa = [vocab.get(f"\u01a4{aa}", tokenizer.convert_tokens_to_ids(f"\u01a4{aa}")) for aa in AA20]
+    aa20_ids = _validate_aa20_ids(raw_aa, unk_id, model_spec)
+    bos_id = tokenizer.convert_tokens_to_ids("</s>")
+    if bos_id is None:
+        bos_id = tokenizer.bos_token_id if tokenizer.bos_token_id is not None else 2
+    prot_id = vocab.get("<protein>", tokenizer.convert_tokens_to_ids("<protein>"))
+    if prot_id is None or (unk_id is not None and int(prot_id) == int(unk_id)):
+        raise ValueError(f"{model_spec}: InstructProtein tokenizer missing <protein> token")
+    bos_prefix = [int(bos_id), int(prot_id)]
+    max_pos = _infer_safe_causal_max_positions(getattr(model, "config", None), default=2048, cap=4096)
+    return CausalAROpenEvaluator(
+        model_id=model_spec,
+        model=model,
+        aa20_ids=aa20_ids,
+        bos_prefix_ids=bos_prefix,
+        eos_suffix_ids=(),
+        max_positions=max_pos,
+        primary_readout="ar_aa20",
+        enable_full_vocab_diagnostic=True,
+        device=device,
+        dtype=dtype_name,
+        extra_metadata={
+            "checkpoint_dir": str(ckpt_dir),
+            "packing": "instructprotein_unconditioned_bos_protein",
+            "bos_prefix_ids": bos_prefix,
+        },
+    )
+
+
+def _load_zymctrl_evaluator(
+    model_spec: str,
+    ckpt_dir: Path,
+    *,
+    device: str,
+    dtype: str,
+) -> CausalAROpenEvaluator:
+    """Load ``zymctrl`` with unconditioned baseline prefix ``<sep><start>``."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    dtype_name, torch_dt = _resolve_torch_dtype(dtype)
+    tokenizer = AutoTokenizer.from_pretrained(str(ckpt_dir), local_files_only=True, trust_remote_code=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        str(ckpt_dir), local_files_only=True, trust_remote_code=True, torch_dtype=torch_dt
+    ).eval().to(device)
+    model.requires_grad_(False)
+    vocab = tokenizer.get_vocab()
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    aa20_ids = _validate_aa20_ids([vocab.get(aa, tokenizer.convert_tokens_to_ids(aa)) for aa in AA20], unk_id, model_spec)
+    sep_id = vocab.get("<sep>", tokenizer.convert_tokens_to_ids("<sep>"))
+    start_id = vocab.get("<start>", tokenizer.convert_tokens_to_ids("<start>"))
+    if sep_id is None or start_id is None:
+        raise ValueError(f"{model_spec}: ZymCTRL tokenizer missing <sep> ({sep_id}) or <start> ({start_id})")
+    bos_prefix = [int(sep_id), int(start_id)]
+    max_pos = _infer_safe_causal_max_positions(getattr(model, "config", None), default=1024, cap=2048)
+    return CausalAROpenEvaluator(
+        model_id=model_spec,
+        model=model,
+        aa20_ids=aa20_ids,
+        bos_prefix_ids=bos_prefix,
+        eos_suffix_ids=(),
+        max_positions=max_pos,
+        primary_readout="ar_aa20",
+        device=device,
+        dtype=dtype_name,
+        extra_metadata={
+            "checkpoint_dir": str(ckpt_dir),
+            "packing": "zymctrl_unconditioned_sep_start",
+            "bos_prefix_ids": bos_prefix,
+        },
+    )
+
+
+def _load_msa_open_evaluator(
+    model_spec: str,
+    ckpt_dir: Path,
+    *,
+    detected_kind: str,
+    device: str,
+    dtype: str,
+) -> OpenModelAuditEvaluator:
+    from src.capability.general_plm.adapters import _load_dayhoff_causal, _load_msa_transformer, _load_protgpt3_causal
+    from src.capability.general_plm.registry import get_spec
+    from src.capability.supply_demand.panmodal_b_ext import MultiSeqCausalBExtEvaluator
+
+    if detected_kind == "msa_transformer":
+        spec = get_spec("msa-transformer-100m")
+        ad = _load_msa_transformer(spec, ckpt_dir, device=device, dtype=dtype)
+        return MSATransformerOpenEvaluator(ad, model_id=model_spec)
+
+    low = f"{model_spec} {ckpt_dir.name}".lower()
+    if "dayhoff" in low:
+        spec = get_spec("dayhoff-3b-msa")
+        ad = _load_dayhoff_causal(spec, ckpt_dir, device=device, dtype=dtype)
+        vocab = ad.tokenizer.get_vocab() if hasattr(ad.tokenizer, "get_vocab") else {}
+        unk_id = getattr(ad.tokenizer, "unk_token_id", None)
+        gap_id = vocab.get("-")
+        if gap_id is not None and gap_id == unk_id:
+            gap_id = None
+        al_sep_id = vocab.get(";")
+        aligned_sep = (
+            [int(al_sep_id)]
+            if (al_sep_id is not None and al_sep_id != unk_id and gap_id is not None)
+            else ad.separator_ids
+        )
+        msa_ev = MultiSeqCausalBExtEvaluator(
+            model_id=model_spec,
+            model=ad.model,
+            aa20_ids=[ad.aa_to_id[aa] for aa in AA20],
+            bos_prefix_ids=ad.bos_prefix_ids,
+            separator_ids=ad.separator_ids,
+            aligned_bos_prefix_ids=ad.bos_prefix_ids,
+            aligned_separator_ids=aligned_sep,
+            gap_token_id=int(gap_id) if gap_id is not None else None,
+            budget_tokens=4096,
+            device=device,
+            dtype=dtype,
+            forward_fn=ad._forward_ids,
+            extra_metadata={"checkpoint_dir": str(ckpt_dir)},
+        )
+        return CausalMSAOpenEvaluator(msa_b_ext_evaluator=msa_ev, max_positions=4096)
+
+    # ProtGPT3-MSA: enforce bfloat16 & native <|bos|> 1 <no_gap> / <|gap|> prefix
+    eff_dt = "bfloat16"
+    spec = get_spec("protgpt3-msa")
+    ad = _load_protgpt3_causal(spec, ckpt_dir, device=device, dtype=eff_dt)
+    vocab = ad.tokenizer.get_vocab() if hasattr(ad.tokenizer, "get_vocab") else {}
+    unk_id = getattr(ad.tokenizer, "unk_token_id", None)
+    gap_id = vocab.get("-")
+    if gap_id is not None and gap_id == unk_id:
+        gap_id = None
+    gap_tag_id = vocab.get("<gap>")
+    aligned_bos = list(ad.bos_prefix_ids)
+    if gap_tag_id is not None and gap_tag_id != unk_id and gap_id is not None:
+        aligned_bos = [*ad.bos_prefix_ids[:2], int(gap_tag_id)]
+    msa_ev = MultiSeqCausalBExtEvaluator(
+        model_id=model_spec,
+        model=ad.model,
+        aa20_ids=[ad.aa_to_id[aa] for aa in AA20],
+        bos_prefix_ids=ad.bos_prefix_ids,
+        separator_ids=ad.separator_ids,
+        aligned_bos_prefix_ids=aligned_bos,
+        aligned_separator_ids=ad.separator_ids,
+        gap_token_id=int(gap_id) if gap_id is not None else None,
+        budget_tokens=4096,
+        device=device,
+        dtype=eff_dt,
+        forward_fn=ad._forward_ids,
+        extra_metadata={"checkpoint_dir": str(ckpt_dir)},
+    )
+    return CausalMSAOpenEvaluator(msa_b_ext_evaluator=msa_ev, max_positions=1022)
+
+
 def _resolve_progen2_or_hf_causal(
     model_spec: str,
     *,
@@ -2027,16 +5104,30 @@ def _resolve_progen2_or_hf_causal(
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     resolved_dir = ckpt_dir if ckpt_dir is not None else _resolve_local_dir(model_spec, model_root=model_root)
-    dtype_name, torch_dt = _resolve_torch_dtype(dtype)
-    model = AutoModelForCausalLM.from_pretrained(
-        str(resolved_dir),
-        local_files_only=True,
-        trust_remote_code=True,
-        torch_dtype=torch_dt,
-    ).eval().to(device)
+    low = f"{model_spec} {resolved_dir.name}".lower()
+    is_30b = _is_large_30b_model(model_spec, resolved_dir)
+    use_auto_map = bool(is_30b and device != "cpu" and torch.cuda.is_available() and torch.cuda.device_count() >= 1)
+    if "rita" in low:
+        # RITA's custom attention computes softmax in float32 without casting back to v.dtype.
+        dtype_name, torch_dt = "float32", torch.float32
+    elif use_auto_map:
+        dtype_name, torch_dt = "bfloat16", torch.bfloat16
+    else:
+        dtype_name, torch_dt = _resolve_torch_dtype(dtype)
+
+    load_kw: dict[str, Any] = {
+        "local_files_only": True,
+        "trust_remote_code": True,
+        "torch_dtype": torch_dt,
+    }
+    if use_auto_map:
+        load_kw["device_map"] = "auto"
+    model = AutoModelForCausalLM.from_pretrained(str(resolved_dir), **load_kw).eval()
+    if not use_auto_map:
+        model = model.to(device)
     model.requires_grad_(False)
 
-    # Support ProGen2 raw tokenizers.Tokenizer JSON without tokenizer_config.json
+    # Support ProGen2 raw tokenizers.Tokenizer JSON without tokenizer_config.json (native N->C "1" prefix, no trailing "2")
     tok_json = resolved_dir / "tokenizer.json"
     is_progen2 = (
         resolved_dir.name.lower() in _PROGEN2_NAMES
@@ -2049,34 +5140,31 @@ def _resolve_progen2_or_hf_causal(
         tok = Tokenizer.from_file(str(tok_json))
         aa20_ids = _validate_aa20_ids([tok.token_to_id(aa) for aa in AA20], None, model_spec)
         id_1 = int(tok.token_to_id("1"))
-        id_2 = int(tok.token_to_id("2"))
+        id_2 = tok.token_to_id("2")
         return CausalAROpenEvaluator(
             model_id=model_spec,
             model=model,
             aa20_ids=aa20_ids,
             bos_prefix_ids=[id_1],
-            eos_suffix_ids=[id_2],
-            reverse_bos_prefix_ids=[id_2],
-            reverse_eos_suffix_ids=[id_1],
+            eos_suffix_ids=(),
+            reverse_bos_prefix_ids=[int(id_2)] if id_2 is not None else None,
+            reverse_eos_suffix_ids=(),
             score_bidirectional=progen2_bidirectional,
-            max_positions=int(getattr(model.config, "n_positions", 1024)),
+            max_positions=_infer_safe_causal_max_positions(getattr(model, "config", None), default=1024, cap=2048),
+            primary_readout="ar_aa20",
             device=device,
             dtype=dtype_name,
-            extra_metadata={"checkpoint_dir": str(resolved_dir), "tokenizer_kind": "progen2_tokenizers_json"},
+            extra_metadata={
+                "checkpoint_dir": str(resolved_dir),
+                "tokenizer_kind": "progen2_tokenizers_json",
+                "packing": "progen2_n_to_c_1_prefix",
+            },
         )
 
     tokenizer = AutoTokenizer.from_pretrained(str(resolved_dir), local_files_only=True, trust_remote_code=True)
     unk_id = getattr(tokenizer, "unk_token_id", None)
-    raw_aa_ids: list[int | None] = []
-    for aa in AA20:
-        tid = tokenizer.convert_tokens_to_ids(aa)
-        if tid is None or (unk_id is not None and int(tid) == int(unk_id)):
-            enc = tokenizer.encode(aa, add_special_tokens=False)
-            tid = int(enc[-1]) if len(enc) == 1 else None
-        raw_aa_ids.append(tid)
-    aa20_ids = _validate_aa20_ids(raw_aa_ids, unk_id, model_spec)
 
-    # Detect Galactica protein mode ([START_AMINO]...[END_AMINO])
+    # Detect Galactica protein mode ([START_AMINO] + SPL1T-TH1S-Pl3A5E verified AA20 IDs)
     start_amino_id = tokenizer.convert_tokens_to_ids("[START_AMINO]")
     end_amino_id = tokenizer.convert_tokens_to_ids("[END_AMINO]")
     has_amino_tags = (
@@ -2084,13 +5172,19 @@ def _resolve_progen2_or_hf_causal(
         and end_amino_id is not None
         and (unk_id is None or (int(start_amino_id) != int(unk_id) and int(end_amino_id) != int(unk_id)))
     )
-    is_galactica = "galactica" in f"{model_spec} {resolved_dir.name}".lower() or has_amino_tags
+    is_galactica = "galactica" in low or has_amino_tags
+    is_rita = "rita" in low or getattr(getattr(model, "config", None), "model_type", "") == "rita"
 
     bos_prefix: list[int] = []
     eos_suffix: list[int] = []
     rev_bos: list[int] | None = None
     rev_eos: list[int] = []
-    extra_meta: dict[str, Any] = {"checkpoint_dir": str(resolved_dir), "model_class": type(model).__name__}
+    enable_fv_diag = False
+    extra_meta: dict[str, Any] = {
+        "checkpoint_dir": str(resolved_dir),
+        "model_class": type(model).__name__,
+        "device_map_auto": use_auto_map,
+    }
 
     if is_galactica:
         if not has_amino_tags:
@@ -2098,27 +5192,60 @@ def _resolve_progen2_or_hf_causal(
                 f"{model_spec}: Galactica checkpoint missing required [START_AMINO] / [END_AMINO] tokens "
                 f"(got start={start_amino_id!r}, end={end_amino_id!r})"
             )
+        escape_marker = "SPL1T-TH1S-Pl3A5E"
+        probe_str = "[START_AMINO]" + "".join(f"{escape_marker}{aa}" for aa in AA20)
+        probe_ids = [int(x) for x in tokenizer.encode(probe_str, add_special_tokens=False)]
+        if len(probe_ids) == 1 + len(AA20) and probe_ids[0] == int(start_amino_id):
+            aa20_ids = _validate_aa20_ids(probe_ids[1:], unk_id, model_spec)
+            extra_meta["galactica_escape_verified"] = True
+        else:
+            # Fallback only for synthetic unit-test tokenizers lacking the Split pretokenizer
+            direct_ids = [tokenizer.convert_tokens_to_ids(aa) for aa in AA20]
+            aa20_ids = _validate_aa20_ids(direct_ids, unk_id, model_spec)
+            extra_meta["galactica_escape_verified"] = False
         bos_prefix = [int(start_amino_id)]
-        eos_suffix = [int(end_amino_id)]
-        extra_meta["packing"] = "galactica_start_end_amino"
-    elif is_progen2:
-        t1 = tokenizer.convert_tokens_to_ids("1")
-        t2 = tokenizer.convert_tokens_to_ids("2")
-        if t1 is not None:
-            bos_prefix = [int(t1)]
-        if t2 is not None:
-            eos_suffix = [int(t2)]
-            rev_bos = [int(t2)]
-            rev_eos = [int(t1)] if t1 is not None else []
-    elif tokenizer.bos_token_id is not None:
-        bos_prefix = [int(tokenizer.bos_token_id)]
-    elif tokenizer.eos_token_id is not None:
-        bos_prefix = [int(tokenizer.eos_token_id)]
+        eos_suffix = []
+        enable_fv_diag = True
+        extra_meta["packing"] = "galactica_start_amino"
+    else:
+        raw_aa_ids: list[int | None] = []
+        for aa in AA20:
+            tid = tokenizer.convert_tokens_to_ids(aa)
+            if tid is None or (unk_id is not None and int(tid) == int(unk_id)):
+                enc = tokenizer.encode(aa, add_special_tokens=False)
+                tid = int(enc[-1]) if len(enc) == 1 else None
+            raw_aa_ids.append(tid)
+        aa20_ids = _validate_aa20_ids(raw_aa_ids, unk_id, model_spec)
 
-    max_pos = int(
-        getattr(model.config, "n_positions", None)
-        or getattr(model.config, "max_position_embeddings", 1024)
-    )
+        if is_progen2:
+            t1 = tokenizer.convert_tokens_to_ids("1")
+            t2 = tokenizer.convert_tokens_to_ids("2")
+            if t1 is None or (unk_id is not None and int(t1) == int(unk_id)):
+                raise ValueError(f"{model_spec}: ProGen2 tokenizer missing N->C '1' token")
+            bos_prefix = [int(t1)]
+            eos_suffix = []
+            if t2 is not None and (unk_id is None or int(t2) != int(unk_id)):
+                rev_bos = [int(t2)]
+            rev_eos = []
+            extra_meta["packing"] = "progen2_n_to_c_1_prefix"
+        elif is_rita:
+            # RITA-XL: <EOS> boundary token is id 2 (never use config eos_token_id=50256 out-of-range!)
+            rita_eos = tokenizer.convert_tokens_to_ids("<EOS>")
+            bos_id_rita = int(rita_eos) if (rita_eos is not None and int(rita_eos) == 2) else 2
+            vocab_sz = getattr(getattr(model, "config", None), "vocab_size", None)
+            if isinstance(vocab_sz, int) and bos_id_rita >= vocab_sz:
+                raise ValueError(f"{model_spec}: RITA bos_id {bos_id_rita} >= vocab_size {vocab_sz}")
+            bos_prefix = [bos_id_rita]
+            eos_suffix = []
+            extra_meta["packing"] = "rita_eos_2_prefix"
+        elif tokenizer.bos_token_id is not None:
+            bos_prefix = [int(tokenizer.bos_token_id)]
+        elif tokenizer.eos_token_id is not None:
+            vocab_sz = getattr(getattr(model, "config", None), "vocab_size", None)
+            if not isinstance(vocab_sz, int) or int(tokenizer.eos_token_id) < vocab_sz:
+                bos_prefix = [int(tokenizer.eos_token_id)]
+
+    max_pos = _infer_safe_causal_max_positions(getattr(model, "config", None), default=1024, cap=4096)
     return CausalAROpenEvaluator(
         model_id=model_spec,
         model=model,
@@ -2129,6 +5256,8 @@ def _resolve_progen2_or_hf_causal(
         reverse_eos_suffix_ids=rev_eos,
         score_bidirectional=progen2_bidirectional and is_progen2,
         max_positions=max_pos,
+        primary_readout="ar_aa20",
+        enable_full_vocab_diagnostic=enable_fv_diag,
         device=device,
         dtype=dtype_name,
         extra_metadata=extra_meta,
@@ -2742,7 +5871,8 @@ def _load_esm3_evaluator(
         state_dict = torch.load(str(wdir / "esm3_sm_open_v1.pth"), map_location=dev)
         esm3_model.load_state_dict(state_dict)
     else:
-        esm3_model = ESM3.from_pretrained(model_spec, device=dev).eval()
+        sdk_name = "esm3_sm_open_v1" if model_spec.lower() in ("esm3-1.4b", "esm3-sm-open-v1", "esm3") else model_spec
+        esm3_model = ESM3.from_pretrained(sdk_name, device=dev).eval()
 
     # Respect requested dtype (bfloat16 on CUDA/CPU or float32)
     if dev.type == "cpu" and torch_dt == torch.float16:
@@ -2752,6 +5882,136 @@ def _load_esm3_evaluator(
     return ESM3OpenEvaluator(esm3_model, model_id=model_spec, device=device)
 
 
+class _ProDiTSafeDummy:
+    """Fallback placeholder when unpickling PyTorch Lightning / OmegaConf metadata without optional packages."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def __setstate__(self, state: Any) -> None:
+        if isinstance(state, dict):
+            self.__dict__.update(state)
+        else:
+            self._state = state
+
+
+def _resolve_prodit_ckpt_path(model_spec: str, model_root: Path | str | None = None) -> tuple[str, Path]:
+    p = Path(model_spec).expanduser()
+    low = model_spec.strip().lower()
+    want_576 = "576" in low
+    ckpt_filename = "576M.ckpt" if want_576 else "321M.ckpt"
+    canon_id = "prodit-576m" if want_576 else "prodit-321m"
+
+    if p.is_file():
+        if "576" in p.name.lower():
+            canon_id = "prodit-576m"
+        elif "321" in p.name.lower():
+            canon_id = "prodit-321m"
+        return canon_id, p.resolve()
+    if p.is_dir():
+        cand = p / ckpt_filename
+        if cand.is_file():
+            return canon_id, cand.resolve()
+        any_ckpts = sorted(p.glob("*.ckpt"))
+        if len(any_ckpts) == 1:
+            return canon_id, any_ckpts[0].resolve()
+
+    roots: list[Path] = []
+    if model_root is not None:
+        mr = Path(model_root).expanduser()
+        roots.extend([mr, mr / "prodit"])
+    for var in ("GENERAL_PLM_MODEL_ROOT", "MODEL_ROOT", "MODEL_BASE_DIR"):
+        v = os.environ.get(var, "").strip()
+        if v:
+            vp = Path(v).expanduser()
+            roots.extend([vp, vp / "prodit"])
+    for r in DEFAULT_CAUSAL_MODEL_ROOTS:
+        roots.extend([r / "prodit", r / canon_id, r])
+
+    for base in roots:
+        cand = base / ckpt_filename
+        if cand.is_file():
+            return canon_id, cand.resolve()
+    raise FileNotFoundError(
+        f"{model_spec}: could not locate ProDiT checkpoint {ckpt_filename!r} across {len(roots)} candidate directories"
+    )
+
+
+def _load_prodit_evaluator(
+    model_spec: str,
+    *,
+    device: str,
+    dtype: str,
+    model_root: Path | str | None = None,
+) -> ProDiTOpenEvaluator:
+    """Load ProDiT (321M or 576M) EMA weights cleanly without requiring pytorch_lightning or omegaconf."""
+    import pickle
+
+    class _SafeUnpickler(pickle.Unpickler):
+        def find_class(self, module: str, name: str) -> Any:
+            try:
+                return super().find_class(module, name)
+            except ModuleNotFoundError:
+                return _ProDiTSafeDummy
+
+    fake_pickle = type(
+        "_ProDiTPickleModule",
+        (),
+        {
+            "Unpickler": _SafeUnpickler,
+            "__name__": "pickle",
+            "loads": pickle.loads,
+            "load": pickle.load,
+        },
+    )
+
+    canon_id, ckpt_path = _resolve_prodit_ckpt_path(model_spec, model_root=model_root)
+    eff_id = model_spec if model_spec.strip().lower().startswith("prodit-") else canon_id
+    dtype_name, torch_dt = _resolve_torch_dtype(dtype)
+    if str(device).startswith("cpu") and torch_dt == torch.float16:
+        dtype_name, torch_dt = "float32", torch.float32
+
+    raw_ckpt = torch.load(
+        str(ckpt_path), map_location="cpu", weights_only=False, pickle_module=fake_pickle
+    )
+    weight_source = "ema"
+    if isinstance(raw_ckpt, Mapping) and isinstance(raw_ckpt.get("ema"), Mapping) and isinstance(
+        raw_ckpt["ema"].get("params"), Mapping
+    ):
+        sd = {str(k): v for k, v in raw_ckpt["ema"]["params"].items() if isinstance(v, torch.Tensor)}
+    elif isinstance(raw_ckpt, Mapping) and isinstance(raw_ckpt.get("state_dict"), Mapping):
+        weight_source = "state_dict"
+        sd = {
+            str(k).removeprefix("model."): v
+            for k, v in raw_ckpt["state_dict"].items()
+            if isinstance(v, torch.Tensor)
+        }
+    elif isinstance(raw_ckpt, Mapping):
+        weight_source = "raw_state_dict"
+        sd = {
+            str(k).removeprefix("model."): v
+            for k, v in raw_ckpt.items()
+            if isinstance(v, torch.Tensor)
+        }
+    else:
+        raise ValueError(f"{model_spec}: unrecognized ProDiT checkpoint container {type(raw_ckpt)!r}")
+
+    model = ProDiTModel.from_state_dict(sd).to(device=device, dtype=torch_dt).eval()
+    model.requires_grad_(False)
+    del raw_ckpt, sd
+    return ProDiTOpenEvaluator(
+        model,
+        model_id=eff_id,
+        device=device,
+        dtype=dtype_name,
+        extra_metadata={
+            "checkpoint_file": ckpt_path.name,
+            "weight_source": weight_source,
+            "global_step_source": "upstream_prodit_release",
+        },
+    )
+
+
 def load_open_audit_evaluator(
     model_spec: str,
     *,
@@ -2759,56 +6019,89 @@ def load_open_audit_evaluator(
     device: str = "auto",
     dtype: str = "float32",
     model_root: Path | str | None = None,
+    struct_tokenizer_path: Path | str | None = None,
     progen2_bidirectional: bool = False,
 ) -> OpenModelAuditEvaluator:
-    """Load any supported open-source PLM checkpoint (short name or direct Cuihu/local path)."""
+    """Load any supported open-source PLM or text-control checkpoint (short name or direct cluster/local path)."""
+    from src.capability.unified.roster import resolve_open_audit_arm_id
+
     eff_dev = _resolve_device(device)
     dtype_name, torch_dt = _resolve_torch_dtype(dtype)
     fam = (family or "auto").strip().lower()
+    canon_id = resolve_open_audit_arm_id(model_spec)
 
     # 1. Exact registered ProteinMPNN arms
     from src.capability.unified.proteinmpnn_adapter import PROTEINMPNN_SPECS, load_proteinmpnn_adapter
 
-    if fam == "proteinmpnn" or model_spec in PROTEINMPNN_SPECS:
-        arm_name = model_spec if model_spec in PROTEINMPNN_SPECS else "proteinmpnn-v-020"
+    if fam == "proteinmpnn" or canon_id in PROTEINMPNN_SPECS:
+        arm_name = canon_id if canon_id in PROTEINMPNN_SPECS else "proteinmpnn-v-020"
         eff_root = model_spec if Path(model_spec).is_dir() else model_root
         adapter = load_proteinmpnn_adapter(arm_name, model_root=eff_root, device=eff_dev, dtype=dtype_name)
         return ProteinMPNNOpenEvaluator(adapter)
 
-    # 2. Exact registered DPLM-2 arms
+    # 2. Exact registered DPLM-2 arms (with automatic sibling/root dplm2-struct-tokenizer resolution)
     from src.capability.unified.dplm2_adapter import DPLM2_SPECS, load_dplm2_adapter
 
-    if fam == "dplm2" or model_spec in DPLM2_SPECS:
-        if model_spec in DPLM2_SPECS:
-            dplm2_arm = model_spec
-            dplm2_root = model_root
+    if fam == "dplm2" or canon_id in DPLM2_SPECS:
+        ckpt_dplm2: Path | None = None
+        if canon_id in DPLM2_SPECS and not Path(model_spec).is_dir():
+            dplm2_arm = canon_id
+            try:
+                ckpt_dplm2 = _resolve_local_dir(dplm2_arm, model_root=model_root)
+                dplm2_root: Path | str | None = ckpt_dplm2.parent
+            except FileNotFoundError:
+                dplm2_root = model_root
         else:
-            p_dir = _resolve_local_dir(model_spec, model_root=model_root)
-            low_n = p_dir.name.lower().replace("_", "-")
+            ckpt_dplm2 = _resolve_local_dir(model_spec, model_root=model_root)
+            low_n = ckpt_dplm2.name.lower().replace("_", "-")
             dplm2_arm = next((k for k in DPLM2_SPECS if k in low_n), "dplm2-150m")
-            dplm2_root = p_dir.parent
-        ad_seq = load_dplm2_adapter(dplm2_arm, mode="seq_only", model_root=dplm2_root, device=eff_dev, dtype=dtype_name)
+            dplm2_root = ckpt_dplm2.parent
+        eff_dt_d2 = "bfloat16" if (dplm2_arm == "dplm2-3b" and dtype.strip().lower() == "auto") else dtype_name
+        ad_seq = load_dplm2_adapter(dplm2_arm, mode="seq_only", model_root=dplm2_root, device=eff_dev, dtype=eff_dt_d2)
         try:
+            shared_st = _resolve_dplm2_struct_tokenizer(
+                struct_tokenizer_path, model_root=model_root, ckpt_dir=ckpt_dplm2, device=eff_dev
+            )
             ad_struct = load_dplm2_adapter(
-                dplm2_arm, mode="struct_conditioned", model_root=dplm2_root, device=eff_dev, dtype=dtype_name
+                dplm2_arm,
+                mode="struct_conditioned",
+                model_root=dplm2_root,
+                device=eff_dev,
+                dtype=eff_dt_d2,
+                struct_tokenizer=shared_st,
             )
         except Exception:
             ad_struct = None
         return DPLM2OpenEvaluator(ad_seq, ad_struct)
 
-    # 2B. ESM-3 multi-track (requires esm SDK runtime)
-    if fam == "esm3" or "esm3" in model_spec.lower():
+    # 2B-ProDiT. ProDiT continuous-3D + discrete-sequence diffusion (prodit-321m, prodit-576m, or .ckpt path)
+    if fam == "prodit" or canon_id in ("prodit-321m", "prodit-576m") or "prodit" in model_spec.lower() or str(model_spec).lower().endswith(
+        ("321m.ckpt", "576m.ckpt")
+    ):
+        return _load_prodit_evaluator(
+            model_spec, device=eff_dev, dtype=dtype_name, model_root=model_root
+        )
+
+    # 2B. ESM-3 multi-track (supports esm3-sm-open-v1 and alias esm3-1.4b)
+    if fam == "esm3" or "esm3" in canon_id.lower() or "esm3" in model_spec.lower():
         return _load_esm3_evaluator(
             model_spec, device=eff_dev, dtype=dtype_name, model_root=model_root
         )
 
-    # 3. Exact registered General-PLM registry arms (with Cuihu search roots included)
+    # 2C. MSA models (msa-transformer-100m, protgpt3-msa, dayhoff-3b-msa): evaluate M=1 + MSA panel
+    if fam in ("msa_transformer", "causal_msa") or canon_id in ("msa-transformer-100m", "protgpt3-msa", "dayhoff-3b-msa"):
+        ckpt_msa = _resolve_local_dir(model_spec, model_root=model_root)
+        det_msa = "msa_transformer" if (fam == "msa_transformer" or canon_id == "msa-transformer-100m") else "causal_msa"
+        return _load_msa_open_evaluator(
+            model_spec, ckpt_msa, detected_kind=det_msa, device=eff_dev, dtype=dtype_name
+        )
+
+    # 3. Exact registered General-PLM registry arms (with Cuihu/H200 search roots included)
     from src.capability.general_plm.adapters import (
         ProGen3CausalAdapter,
         _load_amplify_mlm,
         _load_dayhoff_causal,
         _load_esm_mlm,
-        _load_esmc_hf,
         _load_proteinglm_mlm,
         _load_protgpt3_causal,
         _load_saprot_mlm,
@@ -2816,12 +6109,13 @@ def load_open_audit_evaluator(
     )
     from src.capability.general_plm.registry import GENERAL_PLM_REGISTRY, GeneralPLMSpec
 
-    if model_spec in GENERAL_PLM_REGISTRY:
-        spec = GENERAL_PLM_REGISTRY[model_spec]
-        eff_dt = "bfloat16" if spec.family == "progen3" else dtype_name
+    if canon_id in GENERAL_PLM_REGISTRY and fam in ("auto", "ar", "mlm", "mdm", "saprot", "esmc", "amplify", "proteinglm_mlm", "dplm"):
+        spec = GENERAL_PLM_REGISTRY[canon_id]
+        # Consistent bfloat16 across ProGen3 and ProtGPT3 base/DPO pairs!
+        eff_dt = "bfloat16" if spec.family in ("progen3", "protgpt3") else dtype_name
         try:
             ad = load_general_plm(
-                model_spec,
+                canon_id,
                 device=eff_dev,
                 dtype=eff_dt,
                 model_root=model_root,
@@ -2829,22 +6123,35 @@ def load_open_audit_evaluator(
             )
             return _wrap_general_plm_adapter(ad, model_id=model_spec, family_override=fam, dtype_name=eff_dt, device=eff_dev)
         except FileNotFoundError:
-            # Fall through to Cuihu alias & subdir resolution below
+            # Fall through to Cuihu/H200 alias & subdir resolution below
             pass
         except RuntimeError:
             if spec.family != "esmc":
                 raise
             # Fall through to _load_esmc_unified (SDK <-> HF converter) when transformers<5 or raw SDK weights are staged
 
-    # 4. Resolve local / Cuihu directory & dispatch by architecture/family (handles direct paths & unlisted variants!)
+    # 4. Resolve local / H200 / Cuihu directory & dispatch by architecture/family
     ckpt_dir = _resolve_local_dir(model_spec, model_root=model_root)
-    detected = _detect_family_from_dir(ckpt_dir, model_spec) if fam == "auto" else {
+    explicit_map = {
         "ar": "causal_ar",
+        "causal_ar": "causal_ar",
+        "bpe_causal": "bpe_causal",
         "mlm": "esm_mlm",
+        "esm_mlm": "esm_mlm",
+        "esmc": "esmc_hf",
+        "amplify": "amplify_mlm",
+        "proteinglm_mlm": "proteinglm_mlm",
+        "proteinglm_clm": "proteinglm_clm",
         "mdm": "dplm_mdm",
+        "dplm": "dplm_mdm",
         "saprot": "saprot",
         "prot_t5": "prot_t5",
-    }.get(fam, _detect_family_from_dir(ckpt_dir, model_spec))
+        "msa_transformer": "msa_transformer",
+        "causal_msa": "causal_msa",
+    }
+    detected = _detect_family_from_dir(ckpt_dir, model_spec) if fam == "auto" else explicit_map.get(
+        fam, _detect_family_from_dir(ckpt_dir, model_spec)
+    )
 
     if detected == "proteinmpnn":
         adapter = load_proteinmpnn_adapter("proteinmpnn-v-020", model_root=ckpt_dir, device=eff_dev, dtype=dtype_name)
@@ -2855,8 +6162,16 @@ def load_open_audit_evaluator(
         dplm2_arm = next((k for k in DPLM2_SPECS if k in low_n), "dplm2-150m")
         ad_seq = load_dplm2_adapter(dplm2_arm, mode="seq_only", model_root=ckpt_dir.parent, device=eff_dev, dtype=dtype_name)
         try:
+            shared_st = _resolve_dplm2_struct_tokenizer(
+                struct_tokenizer_path, model_root=model_root, ckpt_dir=ckpt_dir, device=eff_dev
+            )
             ad_struct = load_dplm2_adapter(
-                dplm2_arm, mode="struct_conditioned", model_root=ckpt_dir.parent, device=eff_dev, dtype=dtype_name
+                dplm2_arm,
+                mode="struct_conditioned",
+                model_root=ckpt_dir.parent,
+                device=eff_dev,
+                dtype=dtype_name,
+                struct_tokenizer=shared_st,
             )
         except Exception:
             ad_struct = None
@@ -2869,6 +6184,23 @@ def load_open_audit_evaluator(
         )
         ad = _load_saprot_mlm(synth_spec, ckpt_dir, device=eff_dev, dtype=dtype_name, saprot_mode="foldseek_3di")
         return SaProtOpenEvaluator(ad)
+
+    if detected in ("msa_transformer", "causal_msa"):
+        return _load_msa_open_evaluator(
+            model_spec, ckpt_dir, detected_kind=detected, device=eff_dev, dtype=dtype_name
+        )
+
+    if detected == "bpe_causal":
+        return _load_bpe_causal_evaluator(model_spec, ckpt_dir, device=eff_dev, dtype=dtype_name)
+
+    if detected == "proteinglm_clm":
+        return _load_proteinglm_clm_evaluator(model_spec, ckpt_dir, device=eff_dev, dtype=dtype_name)
+
+    if detected == "instructprotein_causal":
+        return _load_instructprotein_evaluator(model_spec, ckpt_dir, device=eff_dev, dtype=dtype_name)
+
+    if detected == "zymctrl_causal":
+        return _load_zymctrl_evaluator(model_spec, ckpt_dir, device=eff_dev, dtype=dtype_name)
 
     if detected == "dplm_mdm":
         synth_spec = GeneralPLMSpec(
@@ -2908,13 +6240,14 @@ def load_open_audit_evaluator(
         return _wrap_general_plm_adapter(ad, model_id=model_spec, family_override="ar", dtype_name="bfloat16", device=eff_dev)
 
     if detected == "protgpt3_causal":
+        # Explicit bfloat16 + <|bos|>1 prefix across all ProtGPT3 base and DPO pairs!
         fam_pg3 = "protgpt3_msa" if "msa" in ckpt_dir.name.lower() else "protgpt3"
         synth_spec = GeneralPLMSpec(
             arm=model_spec, family=fam_pg3, paradigm="causal_lm", loader_kind="protgpt3_causal",
-            candidate_dirs=(ckpt_dir.name,), hf_repo=ckpt_dir.name, max_residues=1022,
+            candidate_dirs=(ckpt_dir.name,), hf_repo=ckpt_dir.name, default_dtype="bfloat16", max_residues=1022,
         )
-        ad = _load_protgpt3_causal(synth_spec, ckpt_dir, device=eff_dev, dtype=dtype_name)
-        return _wrap_general_plm_adapter(ad, model_id=model_spec, family_override="ar", dtype_name=dtype_name, device=eff_dev)
+        ad = _load_protgpt3_causal(synth_spec, ckpt_dir, device=eff_dev, dtype="bfloat16")
+        return _wrap_general_plm_adapter(ad, model_id=model_spec, family_override="ar", dtype_name="bfloat16", device=eff_dev)
 
     if detected == "dayhoff_causal":
         fam_dh = "dayhoff_msa" if ("msa" in ckpt_dir.name.lower() or "hm" in ckpt_dir.name.lower()) else "dayhoff"
@@ -2986,6 +6319,71 @@ def _slice_records(records: Sequence[Any], limit: int) -> list[Any]:
     return list(records[:limit])
 
 
+def _extract_calibration_context(seen_cath_res: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Extract reference temperatures fitted on ``seen_cath_matched`` for exact out-of-sample transfer."""
+    aa20_temps: dict[str, float] = {}
+    bpe_temp: float | None = None
+    mdm_stratum_temps: list[float] | None = None
+
+    for r_name, st in seen_cath_res.items():
+        if not isinstance(st, Mapping):
+            continue
+        if r_name == "bpe_seq_bits_per_aa":
+            cand_t = st.get("_bpe_fitted_temperature", st.get("optimal_temperature"))
+            if cand_t is not None and math.isfinite(float(cand_t)):
+                bpe_temp = float(cand_t)
+        else:
+            opt_t = st.get("optimal_temperature")
+            if opt_t is not None and math.isfinite(float(opt_t)):
+                aa20_temps[r_name] = float(opt_t)
+        if r_name == "mdm_16":
+            s_temps = st.get("_stratum_temperatures")
+            if isinstance(s_temps, Sequence) and len(s_temps) > 0:
+                mdm_stratum_temps = [float(t) for t in s_temps]
+
+    ctx: dict[str, Any] = {"aa20_temperatures": aa20_temps}
+    if bpe_temp is not None:
+        ctx["bpe_temperature"] = bpe_temp
+    if mdm_stratum_temps is not None:
+        ctx["mdm_stratum_temperatures"] = mdm_stratum_temps
+    return ctx
+
+
+def _strip_private_arrays(obj: Any) -> Any:
+    """Recursively strip transient ``_*`` numpy arrays before JSON serialization."""
+    if isinstance(obj, Mapping):
+        return {str(k): _strip_private_arrays(v) for k, v in obj.items() if not str(k).startswith("_")}
+    if isinstance(obj, list):
+        return [_strip_private_arrays(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_strip_private_arrays(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, (np.floating, float)):
+        f = float(obj)
+        return f if math.isfinite(f) else None
+    if isinstance(obj, np.integer):
+        return int(obj)
+    return obj
+
+
+def _build_population_census_summary(bundle: OpenAuditBundle) -> dict[str, Any]:
+    """Extract dynamic UniRef50 population residue & cluster totals from ``bundle``."""
+    elig_res = sum(int(b.get("total_residues", 0)) for b in bundle.population_buckets_eligible.values())
+    elig_cls = sum(int(b.get("n_clusters", 0)) for b in bundle.population_buckets_eligible.values())
+    all_res = sum(int(b.get("total_residues", 0)) for b in bundle.population_buckets_all.values())
+    all_cls = sum(int(b.get("n_clusters", 0)) for b in bundle.population_buckets_all.values())
+    out: dict[str, Any] = {
+        "eligible_total_residues": int(elig_res),
+        "eligible_total_clusters": int(elig_cls),
+        "all_total_residues": int(all_res),
+        "all_total_clusters": int(all_cls),
+    }
+    if isinstance(bundle.manifest.get("population_census"), Mapping):
+        out["manifest_census"] = dict(bundle.manifest["population_census"])
+    return out
+
+
 def run_audit_for_model(
     evaluator: OpenModelAuditEvaluator,
     bundle: OpenAuditBundle,
@@ -2999,6 +6397,8 @@ def run_audit_for_model(
     max_panel_per_group: int = 0,
     eval_seed: int = 20261129,
     seq_reference_bits: float | None = None,
+    msa_panel_records: Sequence[Any] | None = None,
+    msa_panel_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Execute the full quantitative physical exam for one model on ``bundle``."""
     t0 = time.perf_counter()
@@ -3007,6 +6407,7 @@ def run_audit_for_model(
         "created_utc": _now_utc(),
         "bundle_dir": str(bundle.bundle_dir),
         "bundle_schema_version": bundle.manifest.get("schema_version"),
+        "population_census": _build_population_census_summary(bundle),
         "model": evaluator.metadata(),
         "eval_config": {
             "batch_size": int(batch_size),
@@ -3017,12 +6418,35 @@ def run_audit_for_model(
             "max_seqs_per_split": int(max_seqs_per_split),
             "max_panel_per_group": int(max_panel_per_group),
             "eval_seed": int(eval_seed),
+            "bootstrap_draws": DEFAULT_BOOTSTRAP_DRAWS,
+            "bootstrap_seed": DEFAULT_BOOTSTRAP_SEED,
             "H0_bits_aa20": H0_BITS,
         },
     }
 
     if evaluator.supports_sequence_splits:
-        # 1. Stratified depth buckets for Horvitz-Thompson corpus bits explained & apparent bits/param
+        # 1. Evaluate seen_cath_matched FIRST to fit scalar T* (BPE / AA20) & per-stratum T*_s (MDM-16)
+        seen_cath_recs = _slice_records(bundle.seen_cath_matched, max_seqs_per_split)
+        seen_cath_res = (
+            evaluator.evaluate_sequence_split(
+                seen_cath_recs,
+                batch_size=batch_size,
+                n_mlm15_draws=n_mlm15_draws,
+                n_loo_probes=n_loo_probes,
+                n_mdm_strata=n_mdm_strata,
+                eval_seed=eval_seed + 1,
+                calibration_context=None,
+            )
+            if seen_cath_recs
+            else {}
+        )
+        cal_ctx = _extract_calibration_context(seen_cath_res) if seen_cath_res else None
+        report["calibration_transfer"] = {
+            "source_split": "seen_cath_matched" if seen_cath_res else None,
+            **(cal_ctx or {}),
+        }
+
+        # 2. Stratified depth buckets for Horvitz-Thompson corpus bits explained & apparent bits/param
         buckets_grouped = bundle.seen_by_bucket()
         bucket_eval_by_readout: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
         for b_name in DEPTH_BUCKET_ORDER:
@@ -3036,128 +6460,197 @@ def run_audit_for_model(
                 n_loo_probes=n_loo_probes,
                 n_mdm_strata=n_mdm_strata,
                 eval_seed=eval_seed,
+                calibration_context=cal_ctx,
             )
             for readout_name, stats in res_b.items():
                 bucket_eval_by_readout[readout_name][b_name] = stats
 
-        # 2. Seen CATH-matched, unseen_homolog, unseen_fold (denovo + orphan)
-        seen_cath_recs = _slice_records(bundle.seen_cath_matched, max_seqs_per_split)
+        # 3. Evaluate unseen_homolog (combined + independent temporal_post2025 & validated_nonpretrain sublayers)
         hom_recs = _slice_records(bundle.unseen_homolog, max_seqs_per_split)
-        denovo_recs = _slice_records(
-            [r for r in bundle.unseen_fold if r.sub_stratum == "denovo_zero_hit"], max_seqs_per_split
+        hom_temp_recs = _slice_records(
+            [r for r in bundle.unseen_homolog if r.sub_stratum == "temporal_post2025_homolog"],
+            max_seqs_per_split,
         )
-        orphan_recs = _slice_records(
-            [r for r in bundle.unseen_fold if r.sub_stratum == "orphan_cath_fold"], max_seqs_per_split
-        )
-
-        seen_cath_res = (
-            evaluator.evaluate_sequence_split(
-                seen_cath_recs,
-                batch_size=batch_size,
-                n_mlm15_draws=n_mlm15_draws,
-                n_loo_probes=n_loo_probes,
-                n_mdm_strata=n_mdm_strata,
-                eval_seed=eval_seed + 1,
-            )
-            if seen_cath_recs
-            else {}
-        )
-        hom_res = (
-            evaluator.evaluate_sequence_split(
-                hom_recs,
-                batch_size=batch_size,
-                n_mlm15_draws=n_mlm15_draws,
-                n_loo_probes=n_loo_probes,
-                n_mdm_strata=n_mdm_strata,
-                eval_seed=eval_seed + 2,
-            )
-            if hom_recs
-            else {}
-        )
-        denovo_res = (
-            evaluator.evaluate_sequence_split(
-                denovo_recs,
-                batch_size=batch_size,
-                n_mlm15_draws=n_mlm15_draws,
-                n_loo_probes=n_loo_probes,
-                n_mdm_strata=n_mdm_strata,
-                eval_seed=eval_seed + 3,
-            )
-            if denovo_recs
-            else {}
-        )
-        orphan_res = (
-            evaluator.evaluate_sequence_split(
-                orphan_recs,
-                batch_size=batch_size,
-                n_mlm15_draws=n_mlm15_draws,
-                n_loo_probes=n_loo_probes,
-                n_mdm_strata=n_mdm_strata,
-                eval_seed=eval_seed + 4,
-            )
-            if orphan_recs
-            else {}
+        hom_val_recs = _slice_records(
+            [r for r in bundle.unseen_homolog if r.sub_stratum == "validated_nonpretrain_homolog"],
+            max_seqs_per_split,
         )
 
-        # 3. Horvitz-Thompson corpus estimator & Eq. (3a)-(3b) three-tier decomposition per readout
+        # 4. Evaluate unseen_fold with STRICT separation of primary AF3/de-novo fold split from diagnostic controls!
+        primary_uf_recs = _slice_records(
+            [
+                r
+                for r in bundle.unseen_fold
+                if r.sub_stratum in ("unseen_fold_af3_length_matched", "denovo_zero_hit")
+            ],
+            max_seqs_per_split,
+        )
+        rare_ctrl_recs = _slice_records(
+            [
+                r
+                for r in bundle.unseen_fold
+                if r.sub_stratum in ("rare_seen_topology_control", "orphan_cath_fold")
+            ],
+            max_seqs_per_split,
+        )
+        mega_ctrl_recs = _slice_records(
+            [r for r in bundle.unseen_fold if r.sub_stratum == "unseen_fold_megascale_miniprotein"],
+            max_seqs_per_split,
+        )
+
+        def _eval_opt(sub_recs: list[AuditSequenceRecord], seed_off: int) -> dict[str, dict[str, Any]]:
+            if not sub_recs:
+                return {}
+            return evaluator.evaluate_sequence_split(
+                sub_recs,
+                batch_size=batch_size,
+                n_mlm15_draws=n_mlm15_draws,
+                n_loo_probes=n_loo_probes,
+                n_mdm_strata=n_mdm_strata,
+                eval_seed=eval_seed + seed_off,
+                calibration_context=cal_ctx,
+            )
+
+        hom_res = _eval_opt(hom_recs, 2)
+        hom_temp_res = _eval_opt(hom_temp_recs, 21)
+        hom_val_res = _eval_opt(hom_val_recs, 22)
+        primary_uf_res = _eval_opt(primary_uf_recs, 3)
+        rare_ctrl_res = _eval_opt(rare_ctrl_recs, 4)
+        mega_ctrl_res = _eval_opt(mega_ctrl_recs, 41)
+
+        # 5. Horvitz-Thompson corpus estimator & Eq. (3a)-(3b) three-tier decompositions with B=2,000 bootstrap
         ht_all: dict[str, Any] = {}
         ht_elig: dict[str, Any] = {}
-        three_tier_denovo: dict[str, Any] = {}
-        three_tier_orphan: dict[str, Any] = {}
+        three_tier_primary: dict[str, Any] = {}
+        three_tier_hom_temp: dict[str, Any] = {}
+        three_tier_hom_val: dict[str, Any] = {}
+        three_tier_rare_ctrl: dict[str, Any] = {}
+        three_tier_mega_ctrl: dict[str, Any] = {}
+
+        all_readouts = list(
+            dict.fromkeys(
+                [
+                    *bucket_eval_by_readout.keys(),
+                    *seen_cath_res.keys(),
+                    *hom_res.keys(),
+                    *primary_uf_res.keys(),
+                ]
+            )
+        )
 
         for readout_name, b_map in bucket_eval_by_readout.items():
+            b_boot: dict[str, dict[str, Any]] = {}
+            for b_name, st in b_map.items():
+                if isinstance(st.get("_replicates_raw"), np.ndarray):
+                    entry_b: dict[str, Any] = {"raw": st["_replicates_raw"]}
+                    if isinstance(st.get("_replicates_cal"), np.ndarray):
+                        entry_b["cal"] = st["_replicates_cal"]
+                    b_boot[b_name] = entry_b
             ht_all[readout_name] = compute_horvitz_thompson_corpus_estimate(
                 b_map,
                 bundle.population_buckets_all,
-                n_params_non_emb=evaluator.n_params_non_emb,
+                n_params_non_emb=evaluator.n_non_embedding_params_total,
+                n_non_embedding_params_active=evaluator.n_non_embedding_params_active,
                 n_params_total=evaluator.n_params_total,
+                bucket_bootstrap_replicates=b_boot if b_boot else None,
             )
             ht_elig[readout_name] = compute_horvitz_thompson_corpus_estimate(
                 b_map,
                 bundle.population_buckets_eligible,
-                n_params_non_emb=evaluator.n_params_non_emb,
+                n_params_non_emb=evaluator.n_non_embedding_params_total,
+                n_non_embedding_params_active=evaluator.n_non_embedding_params_active,
                 n_params_total=evaluator.n_params_total,
+                bucket_bootstrap_replicates=b_boot if b_boot else None,
             )
-            h_seen = (
-                seen_cath_res[readout_name]["bits_per_res"]
-                if readout_name in seen_cath_res
-                else ht_all[readout_name]["corpus_weighted_H_bits_per_res"]
-            )
-            h_seen_cal = (
-                seen_cath_res[readout_name].get("calibrated_bits_per_res")
-                if readout_name in seen_cath_res
-                else None
-            )
-            if readout_name in hom_res and readout_name in denovo_res:
-                three_tier_denovo[readout_name] = compute_three_tier_decomposition(
-                    h_seen,
-                    hom_res[readout_name]["bits_per_res"],
-                    denovo_res[readout_name]["bits_per_res"],
-                    h_seen_cal=h_seen_cal,
-                    h_unseen_homolog_cal=hom_res[readout_name].get("calibrated_bits_per_res"),
-                    h_unseen_fold_cal=denovo_res[readout_name].get("calibrated_bits_per_res"),
-                )
-            if readout_name in hom_res and readout_name in orphan_res:
-                three_tier_orphan[readout_name] = compute_three_tier_decomposition(
-                    h_seen,
-                    hom_res[readout_name]["bits_per_res"],
-                    orphan_res[readout_name]["bits_per_res"],
-                    h_seen_cal=h_seen_cal,
-                    h_unseen_homolog_cal=hom_res[readout_name].get("calibrated_bits_per_res"),
-                    h_unseen_fold_cal=orphan_res[readout_name].get("calibrated_bits_per_res"),
-                )
 
-        report["sequence_splits"] = {
+        def _pack_reps(st: Mapping[str, Any] | None) -> dict[str, np.ndarray] | None:
+            if st is None or not isinstance(st.get("_replicates_raw"), np.ndarray):
+                return None
+            d: dict[str, np.ndarray] = {"raw": st["_replicates_raw"]}
+            if isinstance(st.get("_replicates_cal"), np.ndarray):
+                d["cal"] = st["_replicates_cal"]
+            return d
+
+        def _build_3tier_for_pair(
+            r_name: str,
+            h_hom_map: Mapping[str, Mapping[str, Any]],
+            h_uf_map: Mapping[str, Mapping[str, Any]],
+        ) -> dict[str, Any] | None:
+            if r_name not in h_hom_map or r_name not in h_uf_map:
+                return None
+            hom_st = h_hom_map[r_name]
+            uf_st = h_uf_map[r_name]
+            seen_st = seen_cath_res.get(r_name)
+            if seen_st is not None and seen_st.get("bits_per_res") is not None:
+                h_seen = float(seen_st["bits_per_res"])
+                h_seen_cal = seen_st.get("calibrated_bits_per_res")
+                seen_reps = _pack_reps(seen_st)
+            elif r_name in ht_all:
+                h_seen = float(ht_all[r_name]["corpus_weighted_H_bits_per_res"])
+                h_seen_cal = None
+                seen_reps = None
+            else:
+                return None
+            return compute_three_tier_decomposition(
+                h_seen,
+                float(hom_st["bits_per_res"]),
+                float(uf_st["bits_per_res"]),
+                h_seen_cal=h_seen_cal,
+                h_unseen_homolog_cal=hom_st.get("calibrated_bits_per_res"),
+                h_unseen_fold_cal=uf_st.get("calibrated_bits_per_res"),
+                seen_replicates=seen_reps,
+                unseen_homolog_replicates=_pack_reps(hom_st),
+                unseen_fold_replicates=_pack_reps(uf_st),
+            )
+
+        for r_name in all_readouts:
+            t_prim = _build_3tier_for_pair(r_name, hom_res, primary_uf_res)
+            if t_prim is not None:
+                three_tier_primary[r_name] = t_prim
+            t_ht = _build_3tier_for_pair(r_name, hom_temp_res, primary_uf_res)
+            if t_ht is not None:
+                three_tier_hom_temp[r_name] = t_ht
+            t_hv = _build_3tier_for_pair(r_name, hom_val_res, primary_uf_res)
+            if t_hv is not None:
+                three_tier_hom_val[r_name] = t_hv
+            t_rc = _build_3tier_for_pair(r_name, hom_res, rare_ctrl_res)
+            if t_rc is not None:
+                three_tier_rare_ctrl[r_name] = t_rc
+            t_mc = _build_3tier_for_pair(r_name, hom_res, mega_ctrl_res)
+            if t_mc is not None:
+                three_tier_mega_ctrl[r_name] = t_mc
+
+        seq_splits_out: dict[str, Any] = {
             "seen_pretrain_buckets": dict(bucket_eval_by_readout),
             "seen_cath_matched": seen_cath_res,
             "unseen_homolog": hom_res,
-            "unseen_fold_denovo_zero_hit": denovo_res,
-            "unseen_fold_orphan_cath": orphan_res,
+            # Primary unseen_fold + backward-compatible alias pointing to the exact same primary split!
+            "unseen_fold_af3_length_matched": primary_uf_res,
+            "unseen_fold_denovo_zero_hit": primary_uf_res,
+            # Diagnostic controls (NEVER mixed into primary unseen_fold!)
+            "rare_seen_topology_control": rare_ctrl_res,
+            "unseen_fold_orphan_cath": rare_ctrl_res,
         }
+        if hom_temp_res:
+            seq_splits_out["unseen_homolog_temporal_post2025"] = hom_temp_res
+        if hom_val_res:
+            seq_splits_out["unseen_homolog_validated_nonpretrain"] = hom_val_res
+        if mega_ctrl_res:
+            seq_splits_out["unseen_fold_megascale_miniprotein"] = mega_ctrl_res
+
+        report["sequence_splits"] = seq_splits_out
         report["horvitz_thompson_all_uniref50"] = ht_all
         report["horvitz_thompson_eligible_uniref50"] = ht_elig
-        report["three_tier_eq3a_denovo_unseen_fold"] = three_tier_denovo
-        report["three_tier_eq3a_orphan_unseen_fold"] = three_tier_orphan
+        report["three_tier_eq3a_primary"] = three_tier_primary
+        report["three_tier_eq3a_denovo_unseen_fold"] = three_tier_primary
+        report["three_tier_eq3a_rare_seen_topology_control"] = three_tier_rare_ctrl
+        report["three_tier_eq3a_orphan_unseen_fold"] = three_tier_rare_ctrl
+        if three_tier_hom_temp:
+            report["three_tier_eq3a_temporal_post2025_homolog"] = three_tier_hom_temp
+        if three_tier_hom_val:
+            report["three_tier_eq3a_validated_nonpretrain_homolog"] = three_tier_hom_val
+        if three_tier_mega_ctrl:
+            report["three_tier_eq3a_megascale_miniprotein_control"] = three_tier_mega_ctrl
 
     if evaluator.supports_3d_panel and bundle.paired_3d_panel:
         by_grp: dict[str, list[Paired3DRecord]] = defaultdict(list)
@@ -3178,5 +6671,28 @@ def run_audit_for_model(
             seq_reference_bits=seq_reference_bits,
         )
 
+    if evaluator.supports_msa_panel:
+        eff_msa_recs = list(msa_panel_records) if msa_panel_records is not None else []
+        if not eff_msa_recs:
+            cand_msa_paths: list[Path] = []
+            if msa_panel_path is not None:
+                cand_msa_paths.append(Path(msa_panel_path).expanduser())
+            cand_msa_paths.append(bundle.bundle_dir / "splits" / "msa_panel.jsonl")
+            for mp in cand_msa_paths:
+                if mp.is_file():
+                    from src.capability.supply_demand.panmodal_b_ext import load_msa_panel
+
+                    eff_msa_recs = load_msa_panel(mp)
+                    break
+        if eff_msa_recs:
+            if max_panel_per_group > 0:
+                eff_msa_recs = eff_msa_recs[: max(1, int(max_panel_per_group))]
+            report["msa_panel"] = evaluator.evaluate_msa_panel(
+                eff_msa_recs,
+                batch_size=max(1, min(int(batch_size), 16)),
+                n_mlm15_draws=n_mlm15_draws,
+                eval_seed=eval_seed + 7,
+            )
+
     report["wall_seconds"] = round(time.perf_counter() - t0, 3)
-    return report
+    return _strip_private_arrays(report)

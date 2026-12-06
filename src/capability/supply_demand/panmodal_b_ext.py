@@ -80,15 +80,20 @@ from src.capability.open_model_audit.metrics import (
     AA20,
     AA20_INDEX,
     AA20_SET,
+    DEFAULT_BOOTSTRAP_DRAWS,
+    DEFAULT_BOOTSTRAP_SEED,
+    DEFAULT_LOO_PROBES,
     DEFAULT_MDM_STRATA,
     DEFAULT_MLM15_DRAWS,
     H0_BITS,
     LN2,
     aa20_restricted_logits,
+    compute_paired_b_ext_with_bootstrap,
     compute_temperature_calibrated_bits,
     count_model_parameters,
     deterministic_fixed_rate_mask,
     deterministic_mdm_stratum_mask,
+    per_position_aa20_bits_at_temperature,
 )
 from src.capability.supply_demand.spec import assert_no_forbidden_infra_strings
 
@@ -132,12 +137,14 @@ PRIME_690M_ARCHITECTURAL_NOTE = (
     "for Prime-690M and must remain null rather than proxy-filled."
 )
 
+#: Canonical homolog-count sweep $D \in \{0, 1, 4, 16, 64\}$ ($D=0 \iff M=1$ query-only).
+MSA_DEPTH_SWEEP: tuple[int, ...] = (0, 1, 4, 16, 64)
+
 DEFAULT_MODEL_ROOTS: tuple[Path, ...] = (
+    *(Path(p) for p in os.environ.get("PLM_MODEL_ROOTS", "").split(":") if p.strip()),
     Path("/home/lzp/models/general_plm_20261120"),
     Path("/Data/public/models_R2"),
     Path("/Data/lzp/models/general_plm_20261120"),
-    Path("/mnt/c20250608_hs/liuzipeng/models"),
-    Path("/mnt/c20250608/liuzipeng/models"),
 )
 
 _MODEL_DIR_ALIASES: dict[str, tuple[str, ...]] = {
@@ -282,6 +289,7 @@ class ScoredSetResult:
     seq_bits: list[float]
     seq_lengths: list[int]
     summary: dict[str, Any]
+    seq_cal_bits: list[float] | None = None
 
     def public_summary(self) -> dict[str, Any]:
         return dict(self.summary)
@@ -369,6 +377,9 @@ def compute_panmodal_b_ext_contrast(
     *,
     empty: Mapping[str, Any] | ScoredSetResult | None = None,
     shuffled: Mapping[str, Any] | ScoredSetResult | None = None,
+    records: Sequence[Any] | None = None,
+    bootstrap_draws: int = DEFAULT_BOOTSTRAP_DRAWS,
+    bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
     h0_bits: float = H0_BITS,
 ) -> dict[str, Any]:
     """Compute unified raw + Eq. (3b) calibrated $b_{\\mathrm{ext}}^{\\mathrm{vs\\_empty}}$ and $b_{\\mathrm{ext}}^{\\mathrm{vs\\_shuf}}$.
@@ -427,18 +438,86 @@ def compute_panmodal_b_ext_contrast(
     )
 
     se_vs_empty: float | None = None
+    boot_block: dict[str, Any] = {}
     if isinstance(cond, ScoredSetResult) and isinstance(empty, ScoredSetResult):
-        if cond.record_ids == empty.record_ids:
+        if cond.record_ids == empty.record_ids and len(cond.record_ids) > 0:
             se_vs_empty = compute_paired_delta_se(empty.seq_bits, cond.seq_bits, cond.seq_lengths)
+            rec_objs = (
+                list(records)
+                if (records is not None and len(records) == len(cond.record_ids))
+                else [{"record_id": rid} for rid in cond.record_ids]
+            )
+            w_arr = np.asarray(cond.seq_lengths, dtype=np.float64)
+            c_tot = np.asarray(cond.seq_bits, dtype=np.float64) * w_arr
+            e_tot = np.asarray(empty.seq_bits, dtype=np.float64) * w_arr
+            c_cal_tot = (
+                np.asarray(cond.seq_cal_bits, dtype=np.float64) * w_arr
+                if cond.seq_cal_bits is not None
+                else None
+            )
+            e_cal_tot = (
+                np.asarray(empty.seq_cal_bits, dtype=np.float64) * w_arr
+                if empty.seq_cal_bits is not None
+                else None
+            )
+            b_emp = compute_paired_b_ext_with_bootstrap(
+                rec_objs,
+                c_tot,
+                e_tot,
+                w_arr,
+                conditioned_cal_seq_bits=c_cal_tot,
+                baseline_cal_seq_bits=e_cal_tot,
+                h0_bits=h0_bits,
+                n_draws=bootstrap_draws,
+                seed=bootstrap_seed,
+                seed_tag="panmodal_vs_empty",
+            )
+            boot_block["vs_empty"] = b_emp["bootstrap"]
+            if "calibrated" in b_emp and "bootstrap" in b_emp["calibrated"]:
+                boot_block["vs_empty_calibrated"] = b_emp["calibrated"]["bootstrap"]
+
     se_vs_shuf: float | None = None
     if isinstance(cond, ScoredSetResult) and isinstance(shuffled, ScoredSetResult):
-        if cond.record_ids == shuffled.record_ids:
+        if cond.record_ids == shuffled.record_ids and len(cond.record_ids) > 0:
             se_vs_shuf = compute_paired_delta_se(shuffled.seq_bits, cond.seq_bits, cond.seq_lengths)
+            rec_objs = (
+                list(records)
+                if (records is not None and len(records) == len(cond.record_ids))
+                else [{"record_id": rid} for rid in cond.record_ids]
+            )
+            w_arr = np.asarray(cond.seq_lengths, dtype=np.float64)
+            c_tot = np.asarray(cond.seq_bits, dtype=np.float64) * w_arr
+            s_tot = np.asarray(shuffled.seq_bits, dtype=np.float64) * w_arr
+            c_cal_tot = (
+                np.asarray(cond.seq_cal_bits, dtype=np.float64) * w_arr
+                if cond.seq_cal_bits is not None
+                else None
+            )
+            s_cal_tot = (
+                np.asarray(shuffled.seq_cal_bits, dtype=np.float64) * w_arr
+                if shuffled.seq_cal_bits is not None
+                else None
+            )
+            b_shf = compute_paired_b_ext_with_bootstrap(
+                rec_objs,
+                c_tot,
+                s_tot,
+                w_arr,
+                conditioned_cal_seq_bits=c_cal_tot,
+                baseline_cal_seq_bits=s_cal_tot,
+                h0_bits=h0_bits,
+                n_draws=bootstrap_draws,
+                seed=bootstrap_seed,
+                seed_tag="panmodal_vs_shuffled",
+            )
+            boot_block["vs_shuffled"] = b_shf["bootstrap"]
+            if "calibrated" in b_shf and "bootstrap" in b_shf["calibrated"]:
+                boot_block["vs_shuffled_calibrated"] = b_shf["calibrated"]["bootstrap"]
 
     total_exp_raw = nullable_float(h0_bits - h_cond_raw) if h_cond_raw is not None else None
     total_exp_cal = nullable_float(h0_bits - h_cond_cal) if h_cond_cal is not None else None
 
-    return {
+    out = {
         "H_0_bits": float(h0_bits),
         "n_sequences": int(c_sum.get("n_sequences", 0)),
         "n_residues": int(c_sum.get("n_residues", 0)),
@@ -466,6 +545,9 @@ def compute_panmodal_b_ext_contrast(
         "se_b_ext_vs_empty_bits_per_res": se_vs_empty,
         "se_b_ext_vs_shuffled_bits_per_res": se_vs_shuf,
     }
+    if boot_block:
+        out["bootstrap"] = boot_block
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -1067,6 +1149,8 @@ class MSATransformerBExtEvaluator(BaseMSABExtEvaluator):
         aligned_homologs_list: Sequence[Sequence[str]],
         raw_homologs_list: Sequence[Sequence[str]],
         *,
+        col_align: bool = True,
+        max_homologs: int | None = None,
         eval_seed: int = 20261129,
         max_calibration_positions: int = 65_536,
     ) -> ScoredSetResult:
@@ -1074,16 +1158,30 @@ class MSATransformerBExtEvaluator(BaseMSABExtEvaluator):
         seq_bits: list[float] = []
         seq_lens: list[int] = [len(q) for q in queries]
         cal = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 31)
+        per_seq_z: list[np.ndarray] = []
+        per_seq_y: list[np.ndarray] = []
+        hom_cap = max(0, self.max_msa_depth - 1) if max_homologs is None else max(0, min(int(max_homologs), self.max_msa_depth - 1))
 
         with _precision_ctx(self.device, self.dtype):
             for seq_i, (query, al_homologs) in enumerate(zip(queries, aligned_homologs_list)):
                 seq_len = len(query)
-                msa_rows = [query, *list(al_homologs)[: max(0, self.max_msa_depth - 1)]]
+                selected_h = list(al_homologs)[:hom_cap]
+                if not col_align and selected_h:
+                    row_rng = np.random.default_rng(int(eval_seed) + 91_001 + int(seq_i))
+                    selected_h = [
+                        "".join(h_row[p] for p in row_rng.permutation(len(h_row)))
+                        if len(h_row) > 1
+                        else h_row
+                        for h_row in selected_h
+                    ]
+                msa_rows = [query, *selected_h]
                 base_tokens = self.adapter._encode_msa(msa_rows)  # (1, D, L + 1)
                 draw_bits: list[float] = []
+                seq_z_parts: list[np.ndarray] = []
+                seq_y_parts: list[np.ndarray] = []
                 # Batch deterministic mask draws for this query together.
                 for d_start in range(0, self.n_mlm15_draws, self.batch_size):
-                    d_stop = min(d_start + self.n_mlm15_draws, self.n_mlm15_draws)
+                    d_stop = min(d_start + self.batch_size, self.n_mlm15_draws)
                     b_cnt = d_stop - d_start
                     batch = base_tokens.repeat(b_cnt, 1, 1)  # (B, D, L + 1)
                     pos_list: list[np.ndarray] = []
@@ -1104,22 +1202,36 @@ class MSATransformerBExtEvaluator(BaseMSABExtEvaluator):
                         y_t = torch.as_tensor(y_np, dtype=torch.long, device=self.device)
                         ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
                         draw_bits.append(float(ce_bits.mean().item()))
+                        z_np = z20.detach().cpu().numpy()
+                        seq_z_parts.append(z_np)
+                        seq_y_parts.append(y_np)
                         w_site = np.full(
                             len(pos),
                             float(seq_len) / float(self.n_mlm15_draws * len(pos)),
                             dtype=np.float64,
                         )
-                        cal.add(z20.detach().cpu().numpy(), y_np, weights=w_site)
+                        cal.add(z_np, y_np, weights=w_site)
                     del logits
                 seq_bits.append(float(np.mean(draw_bits)))
+                per_seq_z.append(np.concatenate(seq_z_parts, axis=0))
+                per_seq_y.append(np.concatenate(seq_y_parts, axis=0))
 
         z, y, w = cal.finalize()
         summary = summarize_scored_sequences(seq_bits, seq_lens, logits_20=z, targets_20=y, weights=w)
+        summary["col_align"] = bool(col_align)
+        opt_t = summary.get("optimal_temperature")
+        seq_cal_bits: list[float] | None = None
+        if opt_t is not None and math.isfinite(float(opt_t)) and per_seq_z:
+            seq_cal_bits = [
+                float(per_position_aa20_bits_at_temperature(zk, yk, float(opt_t)).mean())
+                for zk, yk in zip(per_seq_z, per_seq_y)
+            ]
         return ScoredSetResult(
             record_ids=list(record_ids),
             seq_bits=seq_bits,
             seq_lengths=seq_lens,
             summary=summary,
+            seq_cal_bits=seq_cal_bits,
         )
 
 
@@ -1134,6 +1246,9 @@ class MultiSeqCausalBExtEvaluator(BaseMSABExtEvaluator):
         aa20_ids: Sequence[int],
         bos_prefix_ids: Sequence[int],
         separator_ids: Sequence[int],
+        aligned_bos_prefix_ids: Sequence[int] | None = None,
+        aligned_separator_ids: Sequence[int] | None = None,
+        gap_token_id: int | None = None,
         budget_tokens: int = 4096,
         device: str = "cpu",
         dtype: str = "float32",
@@ -1151,9 +1266,12 @@ class MultiSeqCausalBExtEvaluator(BaseMSABExtEvaluator):
             device=str(device),
             dtype=str(dtype),
             extra_metadata={
+                "n_non_embedding_params_total": pcounts["n_non_embedding_params_total"],
+                "n_non_embedding_params_active": pcounts["n_non_embedding_params_active"],
                 "budget_tokens": int(budget_tokens),
                 "bos_prefix_ids": [int(x) for x in bos_prefix_ids],
                 "separator_ids": [int(x) for x in separator_ids],
+                "gap_token_id": int(gap_token_id) if gap_token_id is not None else None,
                 **(dict(extra_metadata) if extra_metadata else {}),
             },
         )
@@ -1162,6 +1280,17 @@ class MultiSeqCausalBExtEvaluator(BaseMSABExtEvaluator):
         self.aa_to_id = {aa: tid for aa, tid in zip(AA20, self.aa20_ids)}
         self.bos_prefix_ids = [int(x) for x in bos_prefix_ids]
         self.separator_ids = [int(x) for x in separator_ids]
+        self.aligned_bos_prefix_ids = (
+            [int(x) for x in aligned_bos_prefix_ids]
+            if aligned_bos_prefix_ids is not None
+            else list(self.bos_prefix_ids)
+        )
+        self.aligned_separator_ids = (
+            [int(x) for x in aligned_separator_ids]
+            if aligned_separator_ids is not None
+            else list(self.separator_ids)
+        )
+        self.gap_token_id = int(gap_token_id) if gap_token_id is not None else None
         self.budget_tokens = int(budget_tokens)
         self._forward_fn = forward_fn
         self._aa20_ids_t = torch.as_tensor(self.aa20_ids, dtype=torch.long, device=self.device)
@@ -1182,33 +1311,78 @@ class MultiSeqCausalBExtEvaluator(BaseMSABExtEvaluator):
         self,
         query: str,
         raw_homologs: Sequence[str],
+        *,
+        aligned_homologs: Sequence[str] = (),
+        col_align: bool = True,
+        max_homologs: int | None = None,
+        seq_idx: int = 0,
+        eval_seed: int = 20261129,
     ) -> tuple[list[int], int, int, int]:
         """Pack ``bos_prefix + h_1 + sep + ... + h_k + sep + query`` inside ``budget_tokens``.
 
-        Returns ``(full_ids, query_token_start, query_token_end, k_homologs_packed)``.
-        Every query residue is scored strictly over ``[query_token_start, query_token_end)``,
-        starting at index ``>= 1`` so the first residue of ``query`` is predicted from the
-        preceding BOS or separator token.
+        - When ``col_align=True`` and ``gap_token_id`` is supported, encodes query-aligned
+          homolog rows (preserving explicit ``'-'`` column gaps and aligned prefix tags).
+        - When ``col_align=False``, encodes gap-stripped unaligned homologs (or, if the
+          tokenizer lacks an explicit gap token, permutes residue order within each homolog
+          to ablate positional correspondence while preserving marginal AA composition).
         """
         q_ids = [self.aa_to_id[aa] for aa in query]
-        prefix = list(self.bos_prefix_ids)
+        use_gapped_aligned = bool(col_align and self.gap_token_id is not None and len(aligned_homologs) > 0)
+        prefix = list(self.aligned_bos_prefix_ids if use_gapped_aligned else self.bos_prefix_ids)
+        sep = list(self.aligned_separator_ids if use_gapped_aligned else self.separator_ids)
         remaining = self.budget_tokens - len(prefix) - len(q_ids)
         if remaining < 0:
             raise ValueError(
                 f"{self.model_id}: query length {len(q_ids)} exceeds budget_tokens={self.budget_tokens}"
             )
         k_used = 0
-        for h_seq in raw_homologs:
-            clean = [self.aa_to_id[ch] for ch in h_seq if ch in self.aa_to_id]
-            if not clean:
-                continue
-            chunk = clean + list(self.separator_ids)
-            if len(chunk) > remaining:
-                break
-            prefix.extend(chunk)
-            remaining -= len(chunk)
-            k_used += 1
-        full_ids = prefix + q_ids
+        if use_gapped_aligned:
+            src_list = list(aligned_homologs)
+            if max_homologs is not None:
+                src_list = src_list[: max(0, int(max_homologs))]
+            for h_al in src_list:
+                toks = [
+                    self.aa_to_id[ch] if ch in self.aa_to_id else int(self.gap_token_id)  # type: ignore[arg-type]
+                    for ch in h_al
+                    if (ch in self.aa_to_id or ch == "-")
+                ]
+                if not toks:
+                    continue
+                chunk = toks + sep
+                if len(chunk) > remaining:
+                    break
+                prefix.extend(chunk)
+                remaining -= len(chunk)
+                k_used += 1
+        else:
+            src_list = list(raw_homologs)
+            if not src_list and aligned_homologs:
+                src_list = ["".join(c for c in h if c in self.aa_to_id) for h in aligned_homologs]
+            if max_homologs is not None:
+                src_list = src_list[: max(0, int(max_homologs))]
+            row_rng = (
+                np.random.default_rng(int(eval_seed) + 93_001 + int(seq_idx))
+                if (not col_align and self.gap_token_id is None)
+                else None
+            )
+            for h_seq in src_list:
+                clean = [self.aa_to_id[ch] for ch in h_seq if ch in self.aa_to_id]
+                if not clean:
+                    continue
+                if row_rng is not None and len(clean) > 1:
+                    perm = row_rng.permutation(len(clean))
+                    clean = [clean[p] for p in perm]
+                chunk = clean + sep
+                if len(chunk) > remaining:
+                    break
+                prefix.extend(chunk)
+                remaining -= len(chunk)
+                k_used += 1
+
+        if use_gapped_aligned and len(q_ids) == len(query):
+            full_ids = prefix + q_ids
+        else:
+            full_ids = prefix + q_ids
         q_start = len(prefix)
         q_end = len(prefix) + len(q_ids)
         return full_ids, q_start, q_end, k_used
@@ -1221,20 +1395,32 @@ class MultiSeqCausalBExtEvaluator(BaseMSABExtEvaluator):
         aligned_homologs_list: Sequence[Sequence[str]],
         raw_homologs_list: Sequence[Sequence[str]],
         *,
+        col_align: bool = True,
+        max_homologs: int | None = None,
         eval_seed: int = 20261129,
         max_calibration_positions: int = 65_536,
     ) -> ScoredSetResult:
-        del aligned_homologs_list
         seq_bits: list[float] = []
         seq_lens: list[int] = []
         k_packed_list: list[int] = []
         cal = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 37)
+        per_seq_z: list[np.ndarray] = []
+        per_seq_y: list[np.ndarray] = []
 
         with _precision_ctx(self.device, self.dtype):
-            for query, raw_homologs in zip(queries, raw_homologs_list):
-                full_ids, q_start, q_end, k_used = self._pack_homolog_prompt_and_query(query, raw_homologs)
+            for seq_i, (query, al_homologs, raw_homologs) in enumerate(
+                zip(queries, aligned_homologs_list, raw_homologs_list)
+            ):
+                full_ids, q_start, q_end, k_used = self._pack_homolog_prompt_and_query(
+                    query,
+                    raw_homologs,
+                    aligned_homologs=al_homologs,
+                    col_align=col_align,
+                    max_homologs=max_homologs,
+                    seq_idx=seq_i,
+                    eval_seed=eval_seed,
+                )
                 if q_start == 0:
-                    # No BOS prefix token: first residue has no preceding token; score positions 1..L-1.
                     pred_start = 0
                     target_slice = query[1:]
                 else:
@@ -1250,17 +1436,168 @@ class MultiSeqCausalBExtEvaluator(BaseMSABExtEvaluator):
                 seq_bits.append(float(ce_bits.mean().item()))
                 seq_lens.append(len(target_slice))
                 k_packed_list.append(k_used)
-                cal.add(z20.detach().cpu().numpy(), y_np)
+                z_np = z20.detach().cpu().numpy()
+                per_seq_z.append(z_np)
+                per_seq_y.append(y_np)
+                cal.add(z_np, y_np)
 
         z, y, w = cal.finalize()
         summary = summarize_scored_sequences(seq_bits, seq_lens, logits_20=z, targets_20=y, weights=w)
         summary["mean_homologs_packed"] = nullable_float(float(np.mean(k_packed_list))) if k_packed_list else 0.0
+        summary["col_align"] = bool(col_align)
+        summary["supports_explicit_gap_token"] = bool(self.gap_token_id is not None)
+        opt_t = summary.get("optimal_temperature")
+        seq_cal_bits: list[float] | None = None
+        if opt_t is not None and math.isfinite(float(opt_t)) and per_seq_z:
+            seq_cal_bits = [
+                float(per_position_aa20_bits_at_temperature(zk, yk, float(opt_t)).mean())
+                for zk, yk in zip(per_seq_z, per_seq_y)
+            ]
         return ScoredSetResult(
             record_ids=list(record_ids),
             seq_bits=seq_bits,
             seq_lengths=seq_lens,
             summary=summary,
+            seq_cal_bits=seq_cal_bits,
         )
+
+
+def evaluate_msa_depth_sweep_panel(
+    evaluator: BaseMSABExtEvaluator,
+    records: Sequence[MSARecord],
+    *,
+    depths: Sequence[int] = MSA_DEPTH_SWEEP,
+    eval_seed: int = 20261129,
+    max_calibration_positions: int = 65_536,
+    identity_threshold: float = NEFF_IDENTITY_THRESHOLD,
+    bootstrap_draws: int = DEFAULT_BOOTSTRAP_DRAWS,
+    bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
+) -> dict[str, Any]:
+    """Evaluate MSA context across $D \\in \\{0, 1, 4, 16, 64\\}$ for ``empty (M=1)``, ``col_align=on``, ``col_align=off``, and ``shuffled_cross_family``."""
+    if not records:
+        return {"n_queries": 0, "depths": {}}
+
+    mismatched_pool = build_mismatched_msa_controls(records, seed=eval_seed + 501)
+    rec_ids = [r.record_id for r in records]
+    queries = [r.sequence for r in records]
+
+    empty_res = evaluator.score_queries_with_msa(
+        rec_ids,
+        queries,
+        [() for _ in records],
+        [() for _ in records],
+        col_align=True,
+        max_homologs=0,
+        eval_seed=eval_seed,
+        max_calibration_positions=max_calibration_positions,
+    )
+
+    by_depth: dict[str, Any] = {}
+    for d_raw in depths:
+        d = int(d_raw)
+        d_key = f"D_{d}"
+        if d <= 0:
+            by_depth[d_key] = {
+                "depth_D": 0,
+                "total_rows_M": 1,
+                "mean_realized_homologs": 0.0,
+                "mean_realized_neff": 1.0,
+                "empty_query_only": empty_res.public_summary(),
+                "aligned_col_align_on": compute_panmodal_b_ext_contrast(
+                    empty_res,
+                    empty=empty_res,
+                    shuffled=empty_res,
+                    records=records,
+                    bootstrap_draws=bootstrap_draws,
+                    bootstrap_seed=bootstrap_seed,
+                ),
+            }
+            continue
+
+        al_d = [list(r.homologs_aligned[:d]) for r in records]
+        rw_d = [list(r.homologs_raw[:d]) for r in records]
+        shuf_al_d = [mismatched_pool[r.record_id][0][: len(al)] for r, al in zip(records, al_d)]
+        shuf_rw_d = [mismatched_pool[r.record_id][1][: len(rw)] for r, rw in zip(records, rw_d)]
+        neffs_d = [
+            compute_msa_neff([r.sequence, *al], identity_threshold=identity_threshold)
+            for r, al in zip(records, al_d)
+        ]
+
+        aligned_res = evaluator.score_queries_with_msa(
+            rec_ids,
+            queries,
+            al_d,
+            rw_d,
+            col_align=True,
+            max_homologs=d,
+            eval_seed=eval_seed,
+            max_calibration_positions=max_calibration_positions,
+        )
+        col_off_res = evaluator.score_queries_with_msa(
+            rec_ids,
+            queries,
+            al_d,
+            rw_d,
+            col_align=False,
+            max_homologs=d,
+            eval_seed=eval_seed,
+            max_calibration_positions=max_calibration_positions,
+        )
+        shuf_res = evaluator.score_queries_with_msa(
+            rec_ids,
+            queries,
+            shuf_al_d,
+            shuf_rw_d,
+            col_align=True,
+            max_homologs=d,
+            eval_seed=eval_seed,
+            max_calibration_positions=max_calibration_positions,
+        )
+
+        aligned_contrast = compute_panmodal_b_ext_contrast(
+            aligned_res,
+            empty=empty_res,
+            shuffled=shuf_res,
+            records=records,
+            bootstrap_draws=bootstrap_draws,
+            bootstrap_seed=bootstrap_seed,
+        )
+        col_off_contrast = compute_panmodal_b_ext_contrast(
+            col_off_res,
+            empty=empty_res,
+            shuffled=shuf_res,
+            records=records,
+            bootstrap_draws=bootstrap_draws,
+            bootstrap_seed=bootstrap_seed,
+        )
+        # Direct paired contrast isolating pure column-alignment gain: H(col_align=off) - H(col_align=on)
+        align_gain_contrast = compute_panmodal_b_ext_contrast(
+            aligned_res,
+            empty=col_off_res,
+            shuffled=shuf_res,
+            records=records,
+            bootstrap_draws=bootstrap_draws,
+            bootstrap_seed=bootstrap_seed,
+        )
+        by_depth[d_key] = {
+            "depth_D": d,
+            "total_rows_M": d + 1,
+            "mean_realized_homologs": float(np.mean([len(x) for x in al_d])),
+            "mean_realized_neff": float(np.mean(neffs_d)),
+            "median_realized_neff": float(np.median(neffs_d)),
+            "empty_query_only": empty_res.public_summary(),
+            "aligned_col_align_on": aligned_contrast,
+            "unaligned_col_align_off": col_off_contrast,
+            "shuffled_cross_family_msa": shuf_res.public_summary(),
+            "col_align_on_vs_off_gain": align_gain_contrast,
+        }
+
+    return {
+        "n_queries": len(records),
+        "depths_evaluated": [int(d) for d in depths],
+        "empty_M1_baseline": empty_res.public_summary(),
+        "by_depth": by_depth,
+    }
 
 
 def evaluate_msa_b_ext_panel(
@@ -1444,6 +1781,14 @@ def evaluate_msa_b_ext_panel(
             ladder_out[bin_name] = contrast
         report["controlled_neff_ladder"] = ladder_out
 
+    report["depth_sweep_col_align"] = evaluate_msa_depth_sweep_panel(
+        evaluator,
+        records,
+        depths=MSA_DEPTH_SWEEP,
+        eval_seed=eval_seed,
+        max_calibration_positions=max_calibration_positions,
+        identity_threshold=identity_threshold,
+    )
     return report
 
 
@@ -2215,52 +2560,137 @@ def evaluate_tag_b_ext_panel(
 # --------------------------------------------------------------------------- #
 
 
+def _sanitize_backbone_coords_ncaco(coords: np.ndarray, seq_len: int) -> np.ndarray:
+    """Ensure ``(seq_len, 4, 3)`` float32 finite ``[N, CA, C, O]`` coordinates."""
+    arr = np.asarray(coords, dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[1] < 4 or arr.shape[2] != 3:
+        raise ValueError(f"Expected (L, >=4, 3) backbone coords, got {arr.shape}")
+    arr = arr[:, :4, :].copy()
+    if arr.shape[0] == 0:
+        raise ValueError("Backbone coordinate donor must have length >= 1")
+    if not np.isfinite(arr).all():
+        # Replace any missing/NaN atom coordinates from ideal C-alpha helical offsets so downstream GNNs/VQ-VAEs never hit NaN.
+        offsets = np.array(
+            [[-1.458, 0.0, 0.0], [0.0, 0.0, 0.0], [1.525, 0.0, 0.0], [2.150, 1.060, 0.0]],
+            dtype=np.float32,
+        )
+        for i in range(arr.shape[0]):
+            ca = arr[i, 1]
+            if not np.isfinite(ca).all():
+                ca = np.array([float(i) * 3.8, 0.0, 0.0], dtype=np.float32)
+                arr[i, 1] = ca
+            for a_idx in (0, 2, 3):
+                if not np.isfinite(arr[i, a_idx]).all():
+                    arr[i, a_idx] = ca + offsets[a_idx]
+    if arr.shape[0] >= seq_len:
+        return arr[:seq_len].copy()
+    # Tile non-self donor along its N->C axis (or +3.8A x-step) to reach seq_len without self-overlap.
+    span_vec = arr[-1, 1] - arr[0, 1]
+    norm = float(np.linalg.norm(span_vec))
+    step_vec = (span_vec / norm) * (norm + 3.8) if norm > 1e-3 else np.array([3.8 * arr.shape[0], 0.0, 0.0], dtype=np.float32)
+    n_tiles = int(math.ceil(float(seq_len) / float(arr.shape[0])))
+    tiles = [arr + float(t_idx) * step_vec[None, None, :] for t_idx in range(n_tiles)]
+    return np.concatenate(tiles, axis=0)[:seq_len].astype(np.float32, copy=True)
+
+
+def _strict_derangement_indices(n: int, rng: np.random.Generator) -> list[int]:
+    """Sample a strict derangement ``perm[i] != i`` for all ``i`` when ``n >= 2``."""
+    if n <= 1:
+        return list(range(n))
+    for _ in range(64):
+        perm = rng.permutation(n).tolist()
+        if all(perm[i] != i for i in range(n)):
+            return perm
+    # Deterministic guaranteed derangement fallback via random cyclic shift in 1..n-1 on shuffled order
+    order = rng.permutation(n).tolist()
+    shift = int(rng.integers(1, n))
+    perm_out = [0] * n
+    for pos, idx in enumerate(order):
+        perm_out[idx] = order[(pos + shift) % n]
+    return perm_out
+
+
 def build_shuffled_3d_panel(
     records: Sequence[Paired3DRecord],
     coords_by_key: Mapping[str, np.ndarray],
     *,
     seed: int = 20261129,
 ) -> tuple[list[Paired3DRecord], dict[str, np.ndarray]]:
-    """Create deterministic mismatched/shuffled 3D contexts on ``paired_3d_panel``.
+    """Create deterministic strict-derangement mismatched/shuffled 3D contexts on ``paired_3d_panel``.
 
-    - **3Di strings**: residue-position permutation preserving length and 3Di marginal
-      frequency while destroying native residue-to-3Di correspondence.
-    - **3D backbone coordinates**: paired with a different fold's coordinates of length
-      ``>= L`` sliced to ``[:L]`` (or cyclic-shifted by ``L // 2`` with reversed chain
-      order if no strictly longer donor exists), ensuring finite ``(L, 4, 3)`` geometry
-      from a genuine non-matching backbone.
+    - **3Di strings**: non-identity residue-position permutation preserving length and 3Di
+      marginal frequency while destroying native residue-to-3Di correspondence.
+    - **3D backbone coordinates**: strict cross-protein derangement (`donor_idx != idx` for
+      every record whenever ``len(records) >= 2``), preferring non-homologous donors of
+      length ``>= L`` and tiling/translating the longest non-self donor if ``rec`` is the
+      single longest chain, guaranteeing finite ``(L, 4, 3)`` float32 geometry.
     """
     rng = np.random.default_rng(int(seed))
     n = len(records)
+    fallback_derangement = _strict_derangement_indices(n, rng)
     shuf_records: list[Paired3DRecord] = []
     shuf_coords: dict[str, np.ndarray] = {}
 
     for idx, rec in enumerate(records):
         seq_len = len(rec.sequence)
-        # 1. Deterministic residue-position permutation of 3Di string.
+        # 1. Deterministic residue-position permutation of 3Di string (non-identity when >1 unique symbol).
         t_chars = list(rec.three_di_seq)
         if len(t_chars) > 1:
             perm = rng.permutation(len(t_chars))
             shuf_3di = "".join(t_chars[i] for i in perm)
+            if shuf_3di == rec.three_di_seq and len(set(t_chars)) > 1:
+                for shift in range(1, len(t_chars)):
+                    cand_3di = rec.three_di_seq[shift:] + rec.three_di_seq[:shift]
+                    if cand_3di != rec.three_di_seq:
+                        shuf_3di = cand_3di
+                        break
         else:
             shuf_3di = rec.three_di_seq
 
-        # 2. Mismatched donor backbone coordinates (length >= seq_len from another domain j != idx).
-        eligible_donors = [
-            j for j in range(n) if j != idx and len(records[j].sequence) >= seq_len
-        ]
-        if eligible_donors:
-            d_idx = int(eligible_donors[int(rng.integers(0, len(eligible_donors)))])
-            donor_c = np.asarray(coords_by_key[records[d_idx].coords_key], dtype=np.float32)
-            start_off = int(rng.integers(0, max(1, donor_c.shape[0] - seq_len + 1)))
-            c_shuf = donor_c[start_off : start_off + seq_len].copy()
+        # 2. Strict cross-protein donor selection (d_idx != idx whenever n >= 2).
+        if n >= 2:
+            cross_fold_donors = [
+                j
+                for j in range(n)
+                if j != idx
+                and len(records[j].sequence) >= seq_len
+                and (
+                    not rec.cath_id
+                    or not records[j].cath_id
+                    or records[j].cath_id != rec.cath_id
+                )
+            ]
+            eligible_donors = cross_fold_donors or [
+                j for j in range(n) if j != idx and len(records[j].sequence) >= seq_len
+            ]
+            if eligible_donors:
+                d_idx = int(eligible_donors[int(rng.integers(0, len(eligible_donors)))])
+                donor_raw = np.asarray(coords_by_key[records[d_idx].coords_key], dtype=np.float32)
+                max_off = max(1, int(donor_raw.shape[0]) - seq_len + 1)
+                start_off = int(rng.integers(0, max_off))
+                c_shuf = _sanitize_backbone_coords_ncaco(donor_raw[start_off : start_off + seq_len], seq_len)
+            else:
+                # Strictly non-self donor (never idx!): pick longest j != idx (or derangement partner) and tile.
+                non_self = [j for j in range(n) if j != idx]
+                max_donor_len = max(len(records[j].sequence) for j in non_self)
+                longest_donors = [j for j in non_self if len(records[j].sequence) == max_donor_len]
+                d_idx = (
+                    fallback_derangement[idx]
+                    if fallback_derangement[idx] in longest_donors
+                    else int(longest_donors[int(rng.integers(0, len(longest_donors)))])
+                )
+                assert d_idx != idx
+                donor_raw = np.asarray(coords_by_key[records[d_idx].coords_key], dtype=np.float32)
+                c_shuf = _sanitize_backbone_coords_ncaco(donor_raw, seq_len)
+            donor_id = records[d_idx].record_id
         else:
-            # Longest single chain: cyclic shift + chain reversal so residue-to-3D correspondence is broken.
-            orig = np.asarray(coords_by_key[rec.coords_key], dtype=np.float32)
+            # Single-record degenerate case (n == 1): reverse + cyclic shift.
+            orig = _sanitize_backbone_coords_ncaco(coords_by_key[rec.coords_key], seq_len)
             shift = max(1, seq_len // 2)
             c_shuf = np.roll(orig[::-1].copy(), shift=shift, axis=0)
+            donor_id = f"{rec.record_id}__reversed_self"
 
-        s_key = f"{rec.coords_key}__shuf"
+        s_key = f"{rec.coords_key}__shuf__{donor_id}"
         shuf_coords[s_key] = c_shuf
         shuf_records.append(
             Paired3DRecord(
@@ -2290,6 +2720,7 @@ def evaluate_3d_shuffled_backfill(
     model_root: Path | str | None = None,
     batch_size: int = 16,
     n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+    n_loo_probes: int = DEFAULT_LOO_PROBES,
     n_mdm_strata: int = DEFAULT_MDM_STRATA,
     max_panel_per_group: int = 0,
     eval_seed: int = 20261129,
@@ -2325,7 +2756,7 @@ def evaluate_3d_shuffled_backfill(
         coords_true,
         batch_size=batch_size,
         n_mlm15_draws=n_mlm15_draws,
-        n_loo_probes=4,
+        n_loo_probes=n_loo_probes,
         n_mdm_strata=n_mdm_strata,
         eval_seed=eval_seed,
     )
@@ -2334,7 +2765,7 @@ def evaluate_3d_shuffled_backfill(
         coords_shuf,
         batch_size=batch_size,
         n_mlm15_draws=n_mlm15_draws,
-        n_loo_probes=4,
+        n_loo_probes=n_loo_probes,
         n_mdm_strata=n_mdm_strata,
         eval_seed=eval_seed,
     )
@@ -2389,6 +2820,8 @@ def evaluate_3d_shuffled_backfill(
         eff_subtype = "3d_backbone_inverse_folding"
     elif "saprot" in model_low:
         eff_subtype = "3di_full_3di"
+    elif "prodit" in model_low:
+        eff_subtype = "3d_backbone_continuous_diffusion"
     else:
         eff_subtype = "3d_backbone_tokens"
 
@@ -2459,12 +2892,26 @@ def load_msa_b_ext_evaluator(
 
         spec = get_spec("dayhoff-3b-msa")
         ad = _load_dayhoff_causal(spec, ckpt_dir, device=eff_dev, dtype=dtype_name)
+        vocab = ad.tokenizer.get_vocab() if hasattr(ad.tokenizer, "get_vocab") else {}
+        unk_id = getattr(ad.tokenizer, "unk_token_id", None)
+        gap_id = vocab.get("-")
+        if gap_id is not None and gap_id == unk_id:
+            gap_id = None
+        al_sep_id = vocab.get(";")
+        aligned_sep = (
+            [int(al_sep_id)]
+            if (al_sep_id is not None and al_sep_id != unk_id and gap_id is not None)
+            else ad.separator_ids
+        )
         return MultiSeqCausalBExtEvaluator(
             model_id="dayhoff-3b-msa",
             model=ad.model,
             aa20_ids=[ad.aa_to_id[aa] for aa in AA20],
             bos_prefix_ids=ad.bos_prefix_ids,
             separator_ids=ad.separator_ids,
+            aligned_bos_prefix_ids=ad.bos_prefix_ids,
+            aligned_separator_ids=aligned_sep,
+            gap_token_id=int(gap_id) if gap_id is not None else None,
             budget_tokens=budget_tokens,
             device=eff_dev,
             dtype=dtype_name,
@@ -2478,12 +2925,24 @@ def load_msa_b_ext_evaluator(
 
         spec = get_spec("protgpt3-msa")
         ad = _load_protgpt3_causal(spec, ckpt_dir, device=eff_dev, dtype=dtype_name)
+        vocab = ad.tokenizer.get_vocab() if hasattr(ad.tokenizer, "get_vocab") else {}
+        unk_id = getattr(ad.tokenizer, "unk_token_id", None)
+        gap_id = vocab.get("-")
+        if gap_id is not None and gap_id == unk_id:
+            gap_id = None
+        gap_tag_id = vocab.get("<gap>")
+        aligned_bos = list(ad.bos_prefix_ids)
+        if gap_tag_id is not None and gap_tag_id != unk_id and gap_id is not None:
+            aligned_bos = [*ad.bos_prefix_ids[:2], int(gap_tag_id)]
         return MultiSeqCausalBExtEvaluator(
             model_id="protgpt3-msa",
             model=ad.model,
             aa20_ids=[ad.aa_to_id[aa] for aa in AA20],
             bos_prefix_ids=ad.bos_prefix_ids,
             separator_ids=ad.separator_ids,
+            aligned_bos_prefix_ids=aligned_bos,
+            aligned_separator_ids=ad.separator_ids,
+            gap_token_id=int(gap_id) if gap_id is not None else None,
             budget_tokens=budget_tokens,
             device=eff_dev,
             dtype=dtype_name,
@@ -2886,9 +3345,37 @@ def evaluate_esm3_non3d_tracks(
 # --------------------------------------------------------------------------- #
 
 
+ROW_ORIGIN_OPEN_MODEL_MEASURED = "open_model_measured"
+ROW_ORIGIN_CONTROLLED_REFERENCE = "controlled_reference"
+ROW_ORIGIN_ARCHITECTURALLY_UNDEFINED = "architecturally_undefined_note"
+
+
+def classify_panmodal_row_origin(row: Mapping[str, Any]) -> str:
+    """Deterministically classify each pan-modal row into one of three disjoint provenance classes."""
+    explicit = str(row.get("row_origin") or "").strip()
+    if explicit in (
+        ROW_ORIGIN_OPEN_MODEL_MEASURED,
+        ROW_ORIGIN_CONTROLLED_REFERENCE,
+        ROW_ORIGIN_ARCHITECTURALLY_UNDEFINED,
+    ):
+        return explicit
+    if (
+        str(row.get("model_id", "")).strip().lower() == "prime-690m"
+        or str(row.get("readout", "")).strip() == "architectural_audit"
+        or str(row.get("modality_role", "")).strip() == "output_regression_head_only"
+    ):
+        return ROW_ORIGIN_ARCHITECTURALLY_UNDEFINED
+    if str(row.get("modality_subtype", "")).strip() == "controlled_struct_cond_3di" or str(
+        row.get("model_id", "")
+    ).startswith("controlled-"):
+        return ROW_ORIGIN_CONTROLLED_REFERENCE
+    return ROW_ORIGIN_OPEN_MODEL_MEASURED
+
+
 def build_prime_690m_architectural_row() -> dict[str, Any]:
     """Explicit 0.0-bit architectural negative entry for ``Prime-690M`` (output-head-only OGT)."""
     return {
+        "row_origin": ROW_ORIGIN_ARCHITECTURALLY_UNDEFINED,
         "modality": "env_or_tag",
         "modality_subtype": "env_topt_output_head_only",
         "modality_role": "output_regression_head_only",
@@ -2930,11 +3417,13 @@ def _make_table_row(
     stratum: str,
     contrast: Mapping[str, Any],
     modality_role: str = "input_conditioning",
+    row_origin: str = ROW_ORIGIN_OPEN_MODEL_MEASURED,
     effective_depth_mean_neff: float | None = None,
     source_file: str = "",
     notes: str = "",
 ) -> dict[str, Any]:
     return {
+        "row_origin": str(row_origin),
         "modality": str(modality),
         "modality_subtype": str(modality_subtype),
         "modality_role": str(modality_role),
@@ -2996,7 +3485,10 @@ def ingest_existing_3d_open_audits(
 
                 for scope_name, node in scopes:
                     if "ar_3d_perm_avg" in node:
-                        contrast = compute_panmodal_b_ext_contrast(node["ar_3d_perm_avg"], empty=None, shuffled=None)
+                        shuf_mpnn = (node.get("h_shuffled") or {}).get("ar_3d_perm_avg")
+                        contrast = compute_panmodal_b_ext_contrast(
+                            node["ar_3d_perm_avg"], empty=None, shuffled=shuf_mpnn
+                        )
                         rows.append(
                             _make_table_row(
                                 modality="3d_structure",
@@ -3008,20 +3500,27 @@ def ingest_existing_3d_open_audits(
                                 stratum=scope_name,
                                 contrast=contrast,
                                 source_file=jf.name,
-                                notes="Inverse-folding only (no Z=empty mode); backfill shuffled control for b_ext_vs_shuffled.",
+                                notes=(
+                                    "Inverse-folding paired true vs shuffled 3D control."
+                                    if shuf_mpnn is not None
+                                    else "Inverse-folding only (no Z=empty mode); backfill shuffled control for b_ext_vs_shuffled."
+                                ),
                             )
                         )
                     elif "conditioned_full_3di" in node:
                         uncond = node.get("unconditioned_null_Z") or {}
+                        shuf_3di_map = node.get("shuffled_3di") or {}
                         for vkey, vlabel in (
                             ("conditioned_full_3di", "full_3di"),
                             ("conditioned_context_only_3di", "context_only_3di"),
                         ):
                             c_map = node.get(vkey) or {}
-                            for readout in ("mlm_15", "mdm_16"):
+                            s_map = shuf_3di_map.get(vlabel) or {}
+                            for readout in ("mlm_15", "mdm_16", "loo"):
                                 if readout in c_map:
+                                    shuf_node = s_map.get(readout) if isinstance(s_map, Mapping) else None
                                     contrast = compute_panmodal_b_ext_contrast(
-                                        c_map[readout], empty=uncond.get(readout), shuffled=None
+                                        c_map[readout], empty=uncond.get(readout), shuffled=shuf_node
                                     )
                                     rows.append(
                                         _make_table_row(
@@ -3034,21 +3533,32 @@ def ingest_existing_3d_open_audits(
                                             stratum=scope_name,
                                             contrast=contrast,
                                             source_file=jf.name,
-                                            notes="Ingested from open_model_audit (vs_shuffled pending backfill).",
+                                            notes=(
+                                                "Ingested from open_model_audit (paired true/empty/shuffled 3Di)."
+                                                if shuf_node is not None
+                                                else "Ingested from open_model_audit (vs_shuffled pending backfill)."
+                                            ),
                                         )
                                     )
                     elif "conditioned_3d" in node:
                         uncond = node.get("unconditioned_null_Z") or {}
                         c_map = node.get("conditioned_3d") or {}
-                        for readout in ("mlm_15", "mdm_16"):
+                        shuf_map = node.get("shuffled_3d") or {}
+                        eff_sub = (
+                            "3d_backbone_continuous_diffusion"
+                            if "prodit" in model_id.lower()
+                            else "3d_backbone_tokens"
+                        )
+                        for readout in ("mlm_15", "mdm_16", "loo"):
                             if readout in c_map:
+                                shuf_node = shuf_map.get(readout) if isinstance(shuf_map, Mapping) else None
                                 contrast = compute_panmodal_b_ext_contrast(
-                                    c_map[readout], empty=uncond.get(readout), shuffled=None
+                                    c_map[readout], empty=uncond.get(readout), shuffled=shuf_node
                                 )
                                 rows.append(
                                     _make_table_row(
                                         modality="3d_structure",
-                                        modality_subtype="3d_backbone_tokens",
+                                        modality_subtype=eff_sub,
                                         model_id=model_id,
                                         family_kind=family_kind,
                                         readout=readout,
@@ -3056,7 +3566,11 @@ def ingest_existing_3d_open_audits(
                                         stratum=scope_name,
                                         contrast=contrast,
                                         source_file=jf.name,
-                                        notes="Ingested from open_model_audit (vs_shuffled pending backfill).",
+                                        notes=(
+                                            "Ingested from open_model_audit (paired true/empty/shuffled 3D)."
+                                            if shuf_node is not None
+                                            else "Ingested from open_model_audit (vs_shuffled pending backfill)."
+                                        ),
                                     )
                                 )
 
@@ -3071,6 +3585,7 @@ def ingest_existing_3d_open_audits(
                 ep = int(item.get("epoch", 200))
                 rows.append(
                     {
+                        "row_origin": ROW_ORIGIN_CONTROLLED_REFERENCE,
                         "modality": "3d_structure",
                         "modality_subtype": "controlled_struct_cond_3di",
                         "modality_role": "input_conditioning",
@@ -3103,11 +3618,103 @@ def ingest_existing_3d_open_audits(
     return rows
 
 
+def _resolve_panmodal_git_commit(explicit: str | None = None) -> str:
+    if explicit and explicit.strip():
+        return explicit.strip()
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(Path(__file__).resolve().parents[3]),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        if out:
+            return out
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _resolve_panmodal_bundle_sha256(
+    bundle_dir: Path | str | None,
+    panmodal_out_dir: Path,
+    open_audit_dir: Path | str | None,
+) -> str:
+    if bundle_dir is not None:
+        mpath = Path(bundle_dir).expanduser() / "bundle_manifest.json"
+        if mpath.is_file():
+            return hashlib.sha256(mpath.read_bytes()).hexdigest()
+    for cand in (
+        panmodal_out_dir.parent / "open_audit_bundle" / "bundle_manifest.json",
+        Path(__file__).resolve().parents[3]
+        / "output/canonical/s3_1_open_plm_audit/open_audit_bundle/bundle_manifest.json",
+    ):
+        if cand.is_file():
+            return hashlib.sha256(cand.read_bytes()).hexdigest()
+    h = hashlib.sha256()
+    if panmodal_out_dir.is_dir():
+        for jf in sorted(panmodal_out_dir.glob("panmodal_*.json")):
+            if jf.name != "panmodal_b_ext_summary.json":
+                h.update(jf.name.encode("utf-8"))
+                h.update(hashlib.sha256(jf.read_bytes()).digest())
+    if open_audit_dir is not None and Path(open_audit_dir).expanduser().is_dir():
+        for jf in sorted(Path(open_audit_dir).expanduser().glob("audit_*.json")):
+            if jf.name != "audit_summary.json":
+                h.update(jf.name.encode("utf-8"))
+                h.update(hashlib.sha256(jf.read_bytes()).digest())
+    return h.hexdigest()
+
+
+def _aggregate_panmodal_subset(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Summarize finite b_ext statistics over a specified row subset and per modality."""
+
+    def _finite_stats(vals: Sequence[float | None]) -> dict[str, Any]:
+        arr = [float(v) for v in vals if v is not None and math.isfinite(float(v))]
+        if not arr:
+            return {"n_valid": 0, "mean": None, "median": None, "min": None, "max": None}
+        a = np.asarray(arr, dtype=np.float64)
+        return {
+            "n_valid": int(a.size),
+            "mean": round(float(a.mean()), 5),
+            "median": round(float(np.median(a)), 5),
+            "min": round(float(a.min()), 5),
+            "max": round(float(a.max()), 5),
+        }
+
+    by_mod: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for r in rows:
+        by_mod[str(r["modality"])].append(r)
+
+    mod_summaries: dict[str, Any] = {}
+    for mod, mrows in sorted(by_mod.items()):
+        mod_summaries[mod] = {
+            "n_rows": len(mrows),
+            "n_models_distinct": len({str(r["model_id"]) for r in mrows}),
+            "b_ext_vs_empty_raw": _finite_stats([r.get("b_ext_vs_empty_raw") for r in mrows]),
+            "b_ext_vs_empty_cal": _finite_stats([r.get("b_ext_vs_empty_cal") for r in mrows]),
+            "b_ext_vs_shuffled_raw": _finite_stats([r.get("b_ext_vs_shuffled_raw") for r in mrows]),
+            "b_ext_vs_shuffled_cal": _finite_stats([r.get("b_ext_vs_shuffled_cal") for r in mrows]),
+        }
+
+    return {
+        "n_rows": len(rows),
+        "n_models_distinct": len({str(r["model_id"]) for r in rows}),
+        "modalities_present": sorted(by_mod.keys()),
+        "b_ext_vs_empty_raw": _finite_stats([r.get("b_ext_vs_empty_raw") for r in rows]),
+        "b_ext_vs_empty_cal": _finite_stats([r.get("b_ext_vs_empty_cal") for r in rows]),
+        "b_ext_vs_shuffled_raw": _finite_stats([r.get("b_ext_vs_shuffled_raw") for r in rows]),
+        "b_ext_vs_shuffled_cal": _finite_stats([r.get("b_ext_vs_shuffled_cal") for r in rows]),
+        "by_modality": mod_summaries,
+    }
+
+
 def build_unified_panmodal_summary(
     panmodal_out_dir: Path | str,
     *,
     open_audit_dir: Path | str | None = None,
     multimodal_summary_path: Path | str | None = None,
+    bundle_dir: Path | str | None = None,
+    git_commit: str | None = None,
 ) -> dict[str, Any]:
     """Assemble the unified Pan-Modal $B_{\\mathrm{ext}}(Z)$ table across Modalities A, B, and C."""
     out_dir = Path(panmodal_out_dir).expanduser().resolve()
@@ -3268,6 +3875,9 @@ def build_unified_panmodal_summary(
     if not any(r["model_id"] == "prime-690m" for r in table_rows):
         table_rows.append(build_prime_690m_architectural_row())
 
+    for r in table_rows:
+        r["row_origin"] = classify_panmodal_row_origin(r)
+
     # Sort deterministically by modality -> subtype -> model_id -> readout -> stratum.
     mod_rank = {"3d_structure": 0, "homologous_msa": 1, "env_or_tag": 2}
     table_rows.sort(
@@ -3280,18 +3890,41 @@ def build_unified_panmodal_summary(
         )
     )
 
+    open_measured_rows = [r for r in table_rows if r["row_origin"] == ROW_ORIGIN_OPEN_MODEL_MEASURED]
+    controlled_ref_rows = [r for r in table_rows if r["row_origin"] == ROW_ORIGIN_CONTROLLED_REFERENCE]
+    arch_undef_rows = [r for r in table_rows if r["row_origin"] == ROW_ORIGIN_ARCHITECTURALLY_UNDEFINED]
+    measured_combined_rows = open_measured_rows + controlled_ref_rows
+
+    row_origin_counts = {
+        ROW_ORIGIN_OPEN_MODEL_MEASURED: len(open_measured_rows),
+        ROW_ORIGIN_CONTROLLED_REFERENCE: len(controlled_ref_rows),
+        ROW_ORIGIN_ARCHITECTURALLY_UNDEFINED: len(arch_undef_rows),
+        "total_rows": len(table_rows),
+    }
+
     modalities_present = sorted({r["modality"] for r in table_rows})
     summary: dict[str, Any] = {
         "schema_version": PANMODAL_SUMMARY_SCHEMA,
         "generated_utc": _now_utc(),
+        "git_commit": _resolve_panmodal_git_commit(git_commit),
+        "bundle_sha256": _resolve_panmodal_bundle_sha256(bundle_dir, out_dir, open_audit_dir),
         "H0_bits_aa20": H0_BITS,
         "architectural_notes": {
             "prime-690m": PRIME_690M_ARCHITECTURAL_NOTE,
         },
+        "row_origin_counts": row_origin_counts,
         "counts": {
             "n_rows": len(table_rows),
+            "row_origin_counts": row_origin_counts,
             "modalities_present": modalities_present,
             "n_models_distinct": len({r["model_id"] for r in table_rows}),
+            "n_models_open_measured": len({r["model_id"] for r in open_measured_rows}),
+        },
+        "aggregations": {
+            "open_model_measured": _aggregate_panmodal_subset(open_measured_rows),
+            "controlled_reference": _aggregate_panmodal_subset(controlled_ref_rows),
+            "combined_measured_excl_undefined": _aggregate_panmodal_subset(measured_combined_rows),
+            "combined_all_rows": _aggregate_panmodal_subset(table_rows),
         },
         "rows": table_rows,
     }
@@ -3305,19 +3938,26 @@ def render_panmodal_markdown_table(summary: Mapping[str, Any]) -> str:
         f = nullable_float(val)
         return "null" if f is None else f"{f:.{digits}f}"
 
+    roc = summary.get("row_origin_counts") or {}
     lines = [
         "# Pan-Modal External Supply $B_{\\mathrm{ext}}(Z)$ Table (Strict 20-AA Protocol)",
         "",
         f"Generated UTC: `{summary.get('generated_utc', '')}` | $H_0 = \\log_2 20 = {H0_BITS:.6f}$ bits/res",
+        (
+            f"Row origins: `open_model_measured={roc.get('open_model_measured', 0)}`, "
+            f"`controlled_reference={roc.get('controlled_reference', 0)}`, "
+            f"`architecturally_undefined_note={roc.get('architecturally_undefined_note', 0)}` "
+            f"(`total_rows={roc.get('total_rows', len(summary.get('rows', ())))}`)"
+        ),
         "",
-        "| Modality | Subtype | Role | Model | Readout | Stratum | N | $N_{\\mathrm{eff}}$ | $H_{\\mathrm{cond}}^{\\mathrm{raw}}$ | $H_{\\mathrm{cond}}^{\\mathrm{cal}}$ | $\\Delta_{\\mathrm{cal}}$ | $b_{\\mathrm{ext}}^{\\mathrm{vs\\_empty}}$ (raw / cal) | $b_{\\mathrm{ext}}^{\\mathrm{vs\\_shuf}}$ (raw / cal) |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Origin | Modality | Subtype | Role | Model | Readout | Stratum | N | $N_{\\mathrm{eff}}$ | $H_{\\mathrm{cond}}^{\\mathrm{raw}}$ | $H_{\\mathrm{cond}}^{\\mathrm{cal}}$ | $\\Delta_{\\mathrm{cal}}$ | $b_{\\mathrm{ext}}^{\\mathrm{vs\\_empty}}$ (raw / cal) | $b_{\\mathrm{ext}}^{\\mathrm{vs\\_shuf}}$ (raw / cal) |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in summary.get("rows", ()):
         b_emp = f"{_fmt(r.get('b_ext_vs_empty_raw'))} / {_fmt(r.get('b_ext_vs_empty_cal'))}"
         b_shf = f"{_fmt(r.get('b_ext_vs_shuffled_raw'))} / {_fmt(r.get('b_ext_vs_shuffled_cal'))}"
         lines.append(
-            f"| {r['modality']} | {r['modality_subtype']} | {r.get('modality_role', 'input_conditioning')} | {r['model_id']} | {r['readout']} | "
+            f"| {r.get('row_origin', 'open_model_measured')} | {r['modality']} | {r['modality_subtype']} | {r.get('modality_role', 'input_conditioning')} | {r['model_id']} | {r['readout']} | "
             f"{r['stratum']} | {r['n_sequences']} | {_fmt(r.get('effective_depth_mean_neff'), 1)} | "
             f"{_fmt(r.get('H_cond_raw'))} | {_fmt(r.get('H_cond_cal'))} | {_fmt(r.get('Delta_cal_cond'))} | "
             f"{b_emp} | {b_shf} |"

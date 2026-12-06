@@ -13,7 +13,10 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.capability.open_model_audit.cohort import build_open_audit_bundle  # noqa: E402
+from src.capability.open_model_audit.cohort import (  # noqa: E402
+    build_open_audit_bundle,
+    validate_canonical_open_audit_bundle,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -27,26 +30,31 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--out-dir",
         type=Path,
-        default=REPO_ROOT / "output/open_audit_bundle",
-        help="Output directory for the portable <50 MB audit bundle.",
+        default=REPO_ROOT / "output/canonical/s3_1_open_plm_audit/open_audit_bundle",
+        help="Output directory for the canonical zero-leakage open-model audit bundle.",
     )
-    p.add_argument("--n-per-depth-bucket", type=int, default=256)
-    p.add_argument("--n-seen-cath-matched", type=int, default=256)
-    p.add_argument("--n-unseen-homolog", type=int, default=512)
+    p.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Verify all zero-leakage, exact-UniRef50, and AF3 invariants on an existing canonical bundle.",
+    )
+    p.add_argument("--n-per-depth-bucket", type=int, default=1024)
+    p.add_argument("--n-seen-cath-matched", type=int, default=3072)
+    p.add_argument("--n-unseen-homolog", type=int, default=3200)
     p.add_argument("--n-orphan-cath-fold", type=int, default=512)
-    p.add_argument("--n-panel-natural", type=int, default=64)
-    p.add_argument("--n-panel-denovo", type=int, default=64)
+    p.add_argument("--n-panel-natural", type=int, default=512)
+    p.add_argument("--n-panel-denovo", type=int, default=512)
     p.add_argument("--min-len", type=int, default=50)
     p.add_argument("--max-len", type=int, default=384)
     p.add_argument("--seed", type=int, default=20261128)
     p.add_argument("--skip-xml-dates", action="store_true")
-    p.add_argument("--skip-esmfold", action="store_true")
-    p.add_argument("--fold-device", type=str, default="cuda:2")
+    p.add_argument("--skip-esmfold", action="store_true", default=True)
+    p.add_argument("--fold-device", type=str, default="cpu")
     p.add_argument(
         "--denovo-pdb-cache",
         type=Path,
         default=Path("/tmp/open_model_audit_denovo_pdbs"),
-        help="Reusable local cache directory for ESMFold2-folded de novo PDBs.",
+        help="Local cache directory for pre-folded single-sequence AF3 PDBs/CIFs.",
     )
     p.add_argument(
         "--max-uniref50-records",
@@ -61,6 +69,12 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     t0 = time.perf_counter()
     args = parse_args()
+    if args.verify_only:
+        report = validate_canonical_open_audit_bundle(args.out_dir)
+        report["wall_seconds"] = round(time.perf_counter() - t0, 2)
+        print(json.dumps(report, indent=2), flush=True)
+        return
+
     manifest = build_open_audit_bundle(
         data_root=args.data_root,
         out_dir=args.out_dir,

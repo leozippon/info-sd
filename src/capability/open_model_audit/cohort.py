@@ -29,18 +29,21 @@ from __future__ import annotations
 import csv
 import gzip
 import hashlib
+import heapq
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import tarfile
 import tempfile
-from collections import defaultdict
+from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -109,7 +112,13 @@ def atomic_write_json_with_sha256(path: Path, payload: Any) -> str:
     return digest
 
 
-def atomic_write_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> str:
+def write_sha256_sidecar(path: Path) -> str:
+    digest = sha256_file(path)
+    path.with_name(f"{path.name}.sha256").write_text(f"{digest}  {path.name}\n", encoding="utf-8")
+    return digest
+
+
+def atomic_write_jsonl(path: Path, rows: Sequence[Mapping[str, Any]], *, write_sidecar: bool = False) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
@@ -121,7 +130,113 @@ def atomic_write_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> str:
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
-    return sha256_file(path)
+    return write_sha256_sidecar(path) if write_sidecar else sha256_file(path)
+
+
+def compute_seq_entropy_bits(sequence: str) -> float:
+    """Return single-sequence Shannon amino-acid entropy $H_{\\mathrm{seq}}$ in bits."""
+    n = len(sequence)
+    if n == 0:
+        return 0.0
+    counts = Counter(sequence)
+    return float(-sum((c / n) * math.log2(c / n) for c in counts.values()))
+
+
+def max_kmer_repeat_count(sequence: str, k: int = 5) -> int:
+    """Return maximum multiplicity of any contiguous k-mer in ``sequence``."""
+    if len(sequence) < k or k <= 0:
+        return 0
+    counts = Counter(sequence[i : i + k] for i in range(len(sequence) - k + 1))
+    return int(max(counts.values())) if counts else 0
+
+
+def passes_af3_sequence_hygiene(
+    sequence: str,
+    *,
+    min_len: int = 50,
+    max_len: int = 384,
+    min_entropy_bits: float = 3.0,
+    max_5mer_exclusive: int = 4,
+) -> bool:
+    """Verify strict AA20 alphabet, length bounds, $H_{\\mathrm{seq}} \\ge 3.0$, and max 5-mer count $< 4$."""
+    if not is_valid_aa20(sequence, min_len=min_len, max_len=max_len):
+        return False
+    if compute_seq_entropy_bits(sequence) < float(min_entropy_bits):
+        return False
+    return max_kmer_repeat_count(sequence, k=5) < int(max_5mer_exclusive)
+
+
+def compute_length_quantiles(lengths: Sequence[int]) -> dict[str, float | int]:
+    """Compute canonical length summary (`n_sequences`, `total_residues`, `min, p10, p25, p50, p75, p90, max, mean`)."""
+    if not lengths:
+        return {
+            "n_sequences": 0,
+            "total_residues": 0,
+            "min": 0.0,
+            "p10": 0.0,
+            "p25": 0.0,
+            "p50": 0.0,
+            "p75": 0.0,
+            "p90": 0.0,
+            "max": 0.0,
+            "mean": 0.0,
+        }
+    arr = np.asarray(lengths, dtype=np.float64)
+    return {
+        "n_sequences": int(arr.size),
+        "total_residues": int(arr.sum()),
+        "min": float(arr.min()),
+        "p10": round(float(np.percentile(arr, 10)), 2),
+        "p25": round(float(np.percentile(arr, 25)), 2),
+        "p50": round(float(np.percentile(arr, 50)), 2),
+        "p75": round(float(np.percentile(arr, 75)), 2),
+        "p90": round(float(np.percentile(arr, 90)), 2),
+        "max": float(arr.max()),
+        "mean": round(float(arr.mean()), 2),
+    }
+
+
+def quantile_align_records(
+    candidates: Sequence[Any],
+    target_lengths: Sequence[int],
+    target_count: int,
+    *,
+    len_fn: Callable[[Any], int] | None = None,
+    key_fn: Callable[[Any], str] | None = None,
+) -> list[Any]:
+    """Select ``target_count`` distinct candidates quantile-aligned to ``target_lengths``."""
+    if target_count <= 0 or not candidates or not target_lengths:
+        return []
+    get_len = len_fn or (lambda r: int(r["seq_len"] if isinstance(r, Mapping) else r.seq_len))
+    get_key = key_fn or (lambda r: str(r["seq_sha256"] if isinstance(r, Mapping) else r.seq_sha256))
+
+    # Deduplicate candidates deterministically and sort by (length, key)
+    dedup: list[tuple[int, str, Any]] = []
+    seen_keys: set[str] = set()
+    for c in candidates:
+        k = get_key(c)
+        if k in seen_keys:
+            continue
+        seen_keys.add(k)
+        dedup.append((int(get_len(c)), k, c))
+    dedup.sort(key=lambda t: (t[0], t[1]))
+    if len(dedup) <= target_count:
+        return [t[2] for t in dedup]
+
+    t_sorted = np.sort(np.asarray(target_lengths, dtype=np.float64))
+    quantiles = np.linspace(0.0, 100.0, int(target_count))
+    desired = np.percentile(t_sorted, quantiles)
+
+    used = np.zeros(len(dedup), dtype=np.bool_)
+    cand_lens = np.asarray([t[0] for t in dedup], dtype=np.float64)
+    selected: list[Any] = []
+    for tl in desired:
+        diffs = np.abs(cand_lens - tl)
+        diffs[used] = np.inf
+        best_idx = int(np.argmin(diffs))
+        used[best_idx] = True
+        selected.append(dedup[best_idx][2])
+    return selected
 
 
 def is_valid_aa20(sequence: str, *, min_len: int = 30, max_len: int = 512) -> bool:
@@ -210,6 +325,10 @@ class OpenAuditBundle:
         )
         self._coords_npz_path = self.bundle_dir / "splits" / "panel_3d_coords.npz"
         self._coords_cache: dict[str, np.ndarray] | None = None
+        ledger_path = self.bundle_dir / "decontamination_ledger.json"
+        self.decontamination_ledger: dict[str, Any] | None = (
+            json.loads(ledger_path.read_text(encoding="utf-8")) if ledger_path.is_file() else None
+        )
 
     @staticmethod
     def _load_seq_jsonl(path: Path) -> list[AuditSequenceRecord]:
@@ -252,6 +371,24 @@ class OpenAuditBundle:
             if rec.depth_bucket in grouped:
                 grouped[rec.depth_bucket].append(rec)
         return grouped
+
+    def unseen_homolog_by_sub_stratum(self) -> dict[str, list[AuditSequenceRecord]]:
+        grouped: dict[str, list[AuditSequenceRecord]] = defaultdict(list)
+        for rec in self.unseen_homolog:
+            grouped[rec.sub_stratum].append(rec)
+        return dict(grouped)
+
+    def unseen_fold_by_sub_stratum(self) -> dict[str, list[AuditSequenceRecord]]:
+        grouped: dict[str, list[AuditSequenceRecord]] = defaultdict(list)
+        for rec in self.unseen_fold:
+            grouped[rec.sub_stratum].append(rec)
+        return dict(grouped)
+
+    def primary_unseen_fold(self) -> list[AuditSequenceRecord]:
+        primary = [r for r in self.unseen_fold if r.sub_stratum == "unseen_fold_af3_length_matched"]
+        if primary:
+            return primary
+        return [r for r in self.unseen_fold if r.sub_stratum == "denovo_zero_hit"]
 
 
 # --------------------------------------------------------------------------- #
@@ -707,6 +844,113 @@ def parse_pdb_ncaco_from_lines(lines: Iterable[str]) -> tuple[str, np.ndarray, n
     return seq, coords, bf
 
 
+def parse_mmcif_ncaco_from_lines(lines: Iterable[str]) -> tuple[str, np.ndarray, np.ndarray]:
+    """Parse first model / first chain exact ``(L, 4, 3)`` ``[N, CA, C, O]`` coords and pLDDT from mmCIF (e.g. AF3 ``_model.cif``)."""
+    atom_map = {"N": 0, "CA": 1, "C": 2, "O": 3}
+    atom_site_cols: list[str] = []
+    in_atom_loop = False
+    idx_map: dict[str, int] = {}
+
+    order: list[tuple[str, int, str]] = []
+    res_aa: dict[tuple[str, int, str], str] = {}
+    res_coords: dict[tuple[str, int, str], np.ndarray] = {}
+    res_bf: dict[tuple[str, int, str], float] = {}
+    first_chain: str | None = None
+    first_model: str | None = None
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            if in_atom_loop and order:
+                break
+            in_atom_loop = False
+            atom_site_cols = []
+            continue
+        if line == "loop_":
+            in_atom_loop = False
+            atom_site_cols = []
+            continue
+        if line.startswith("_atom_site."):
+            in_atom_loop = True
+            field = line.split()[0].split(".", 1)[1]
+            idx_map[field] = len(atom_site_cols)
+            atom_site_cols.append(field)
+            continue
+        if not line.startswith("ATOM "):
+            continue
+        parts = line.split()
+        i_atom = idx_map.get("label_atom_id", 3)
+        i_alt = idx_map.get("label_alt_id", 4)
+        i_comp = idx_map.get("label_comp_id", 5)
+        i_asym = idx_map.get("label_asym_id", 6)
+        i_seq = idx_map.get("label_seq_id", 8)
+        i_ins = idx_map.get("pdbx_PDB_ins_code", 9)
+        i_x = idx_map.get("Cartn_x", 10)
+        i_y = idx_map.get("Cartn_y", 11)
+        i_z = idx_map.get("Cartn_z", 12)
+        i_bf = idx_map.get("B_iso_or_equiv", 14)
+        i_mdl = idx_map.get("pdbx_PDB_model_num", 17)
+
+        if len(parts) <= max(i_atom, i_comp, i_asym, i_seq, i_x, i_y, i_z):
+            continue
+        if len(parts) > i_mdl:
+            mdl = parts[i_mdl]
+            if first_model is None:
+                first_model = mdl
+            elif mdl != first_model:
+                break
+        atom_name = parts[i_atom].strip('"')
+        if atom_name not in atom_map:
+            continue
+        alt = parts[i_alt] if len(parts) > i_alt else "."
+        if alt not in (".", "?", "A", "1"):
+            continue
+        chain = parts[i_asym]
+        if first_chain is None:
+            first_chain = chain
+        elif chain != first_chain:
+            continue
+        try:
+            seq_num = int(parts[i_seq])
+        except ValueError:
+            continue
+        ins_code = parts[i_ins] if len(parts) > i_ins and parts[i_ins] not in (".", "?") else ""
+        res_key = (chain, seq_num, ins_code)
+        if res_key not in res_coords:
+            order.append(res_key)
+            res_aa[res_key] = THREE_TO_ONE.get(parts[i_comp].upper(), "X")
+            res_coords[res_key] = np.full((4, 3), np.nan, dtype=np.float32)
+            res_bf[res_key] = np.nan
+        a_idx = atom_map[atom_name]
+        if not np.isfinite(res_coords[res_key][a_idx, 0]):
+            res_coords[res_key][a_idx] = (float(parts[i_x]), float(parts[i_y]), float(parts[i_z]))
+            if atom_name == "CA" and len(parts) > i_bf:
+                try:
+                    res_bf[res_key] = float(parts[i_bf])
+                except ValueError:
+                    res_bf[res_key] = np.nan
+
+    if not order:
+        return "", np.zeros((0, 4, 3), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+    seq = "".join(res_aa[k] for k in order)
+    coords = np.stack([res_coords[k] for k in order], axis=0).astype(np.float32)
+    bf = np.asarray([res_bf[k] for k in order], dtype=np.float32)
+    return seq, coords, bf
+
+
+def parse_structure_file_ncaco(path: Path) -> tuple[str, np.ndarray, np.ndarray]:
+    """Parse ``(seq, coords[L,4,3], ca_plddt[L])`` from ``.cif``, ``.cif.gz``, ``.pdb``, or ``.pdb.gz``."""
+    name_low = path.name.lower()
+    if name_low.endswith(".gz"):
+        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    else:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    if ".cif" in name_low:
+        return parse_mmcif_ncaco_from_lines(text.splitlines())
+    return parse_pdb_ncaco_from_lines(text.splitlines())
+
+
 def ensure_foldseek_binary(
     data_root: Path,
     scratch_dir: Path = Path("/tmp/open_model_audit_tools"),
@@ -751,7 +995,15 @@ def extract_foldseek_3di_for_pdbs(
         in_dir = tmp / "pdbs"
         in_dir.mkdir(parents=True)
         for rec_id, src in pdb_files.items():
-            suffix = ".pdb.gz" if src.name.endswith(".gz") else ".pdb"
+            name_low = src.name.lower()
+            if name_low.endswith(".cif.gz"):
+                suffix = ".cif.gz"
+            elif name_low.endswith(".cif"):
+                suffix = ".cif"
+            elif name_low.endswith(".pdb.gz") or name_low.endswith(".gz"):
+                suffix = ".pdb.gz"
+            else:
+                suffix = ".pdb"
             safe = rec_id.replace("/", "_").replace("|", "_")
             dst = in_dir / f"{safe}{suffix}"
             os.symlink(os.path.abspath(src), dst)
@@ -777,13 +1029,18 @@ def extract_foldseek_3di_for_pdbs(
                 if len(cols) < 3:
                     continue
                 stem = cols[0].split()[0]
-                for ext in (".pdb.gz", ".pdb"):
+                for ext in (".cif.gz", ".cif", ".pdb.gz", ".pdb"):
                     if stem.endswith(ext):
                         stem = stem[: -len(ext)]
+                # Foldseek appends chain suffix (e.g. '_A') for multi/mmCIF inputs when stem isn't directly in safe_to_id
+                if stem not in safe_to_id and "_" in stem:
+                    cand_stem = stem.rsplit("_", 1)[0]
+                    if cand_stem in safe_to_id:
+                        stem = cand_stem
                 rec_id = safe_to_id.get(stem, stem)
                 aa_s = cols[1].strip().upper()
                 tdi_s = cols[2].strip()
-                if len(aa_s) == len(tdi_s) and len(aa_s) > 0:
+                if len(aa_s) == len(tdi_s) and len(aa_s) > 0 and rec_id not in result:
                     result[rec_id] = (aa_s, tdi_s)
         return result
 
@@ -1055,7 +1312,6 @@ def build_paired_3d_panel(
     seed: int = 20261128,
 ) -> tuple[list[Paired3DRecord], dict[str, np.ndarray]]:
     """Build the 128-structure ``3d_paired_panel`` (64 natural CATH-S40 + 64 *de novo* zero-hit)."""
-    rng = np.random.default_rng(int(seed) + 303)
     foldseek_bin = ensure_foldseek_binary(data_root)
 
     with tempfile.TemporaryDirectory(prefix="open_audit_3d_panel_") as tmp_s:
@@ -1783,3 +2039,344 @@ def build_open_audit_bundle(
     }
     atomic_write_json_with_sha256(out_dir / "bundle_manifest.json", manifest)
     return manifest
+
+
+# --------------------------------------------------------------------------- #
+# 5. Parallel Full-UniRef50 Scanner & Zero-Leakage Canonical Verifiers
+# --------------------------------------------------------------------------- #
+
+
+def _u64_blake2b_priority(seed: int, cid_bytes: bytes) -> int:
+    person = (int(seed) & ((1 << 64) - 1)).to_bytes(8, "little")
+    digest = hashlib.blake2b(cid_bytes, digest_size=8, person=person).digest()
+    return int.from_bytes(digest, "little")
+
+
+def _scan_uniref50_byte_chunk(args: tuple[str, int, int, int, int, int, int]) -> dict[str, Any]:
+    fasta_str, start_off, end_off, min_len, max_len, heap_cap, seed = args
+    fasta_path = Path(fasta_str)
+    pop_all = {b: [0, 0, 0] for b in DEPTH_BUCKET_ORDER}
+    pop_elig = {b: [0, 0, 0] for b in DEPTH_BUCKET_ORDER}
+    heaps: dict[str, list[tuple[int, bytes, int, bytes]]] = {b: [] for b in DEPTH_BUCKET_ORDER}
+    aa20_bytes = frozenset(b"ACDEFGHIKLMNPQRSTVWY")
+    records = 0
+
+    with fasta_path.open("rb", buffering=4 * 1024 * 1024) as fh:
+        if start_off > 0:
+            fh.seek(start_off - 1)
+            buf = b""
+            found_off: int | None = None
+            while True:
+                pos_before = fh.tell()
+                chunk = fh.read(1 << 20)
+                if not chunk:
+                    break
+                data = buf + chunk
+                idx = data.find(b"\n>")
+                if idx != -1:
+                    found_off = pos_before - len(buf) + idx + 1
+                    break
+                buf = data[-1:]
+            if found_off is None or found_off >= end_off:
+                return {"records": 0, "pop_all": pop_all, "pop_elig": pop_elig, "heaps": heaps}
+            fh.seek(found_off)
+        else:
+            fh.seek(0)
+
+        cur_cid = b""
+        cur_n = 1
+        seq_parts: list[bytes] = []
+
+        def _flush() -> None:
+            nonlocal records
+            if not cur_cid:
+                return
+            records += 1
+            seq_b = b"".join(seq_parts)
+            seq_len = len(seq_b)
+            b_name = assign_depth_bucket(cur_n)
+            pa = pop_all[b_name]
+            pa[0] += 1
+            pa[1] += seq_len
+            pa[2] += cur_n
+            if min_len <= seq_len <= max_len and not (set(seq_b) - aa20_bytes):
+                pe = pop_elig[b_name]
+                pe[0] += 1
+                pe[1] += seq_len
+                pe[2] += cur_n
+                prio = _u64_blake2b_priority(seed, cur_cid)
+                hp = heaps[b_name]
+                if len(hp) < heap_cap:
+                    heapq.heappush(hp, (-prio, cur_cid, cur_n, seq_b))
+                elif -prio > hp[0][0]:
+                    heapq.heapreplace(hp, (-prio, cur_cid, cur_n, seq_b))
+
+        while True:
+            rec_pos = fh.tell()
+            line = fh.readline()
+            if not line:
+                _flush()
+                break
+            if line.startswith(b">"):
+                _flush()
+                if rec_pos >= end_off:
+                    cur_cid = b""
+                    break
+                sp_idx = line.find(b" ")
+                cur_cid = line[1:sp_idx] if sp_idx > 1 else line[1:].strip()
+                m = _UNIREF_N_RE.search(line)
+                cur_n = int(m.group(1)) if m else 1
+                seq_parts = []
+            else:
+                seq_parts.append(line.strip())
+
+    return {"records": records, "pop_all": pop_all, "pop_elig": pop_elig, "heaps": heaps}
+
+
+def scan_uniref50_depth_buckets_parallel(
+    uniref50_fasta: Path,
+    *,
+    n_per_bucket: int = 1024,
+    min_len: int = 50,
+    max_len: int = 384,
+    swissprot_accs: set[str] | frozenset[str] = frozenset(),
+    swissprot_dates: Mapping[str, str] | None = None,
+    cath_by_acc: Mapping[str, tuple[str, str]] | None = None,
+    excluded_seq_hashes: set[str] | frozenset[str] = frozenset(),
+    seed: int = 20261128,
+    n_workers: int = 64,
+) -> dict[str, Any]:
+    """Chunk ``uniref50.fasta`` across ``n_workers`` ``\\n>``-aligned byte ranges for exact full census & uniform order-statistic sampling."""
+    fsize = uniref50_fasta.stat().st_size
+    workers = max(1, int(n_workers))
+    step = max(1, (fsize + workers - 1) // workers)
+    heap_cap = max(int(n_per_bucket) + 512, int(n_per_bucket * 2))
+    tasks = [
+        (str(uniref50_fasta), i * step, min(fsize, (i + 1) * step), int(min_len), int(max_len), heap_cap, int(seed))
+        for i in range(workers)
+        if i * step < fsize
+    ]
+
+    pop_all = {b: {"n_clusters": 0, "total_residues": 0, "sum_cluster_members": 0} for b in DEPTH_BUCKET_ORDER}
+    pop_elig = {b: {"n_clusters": 0, "total_residues": 0, "sum_cluster_members": 0} for b in DEPTH_BUCKET_ORDER}
+    merged_heaps: dict[str, list[tuple[int, bytes, int, bytes]]] = {b: [] for b in DEPTH_BUCKET_ORDER}
+    total_records = 0
+
+    if workers == 1 or len(tasks) == 1:
+        results = [_scan_uniref50_byte_chunk(t) for t in tasks]
+    else:
+        with ProcessPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
+            results = list(pool.map(_scan_uniref50_byte_chunk, tasks))
+
+    for res in results:
+        total_records += int(res["records"])
+        for b in DEPTH_BUCKET_ORDER:
+            pa = res["pop_all"][b]
+            pop_all[b]["n_clusters"] += int(pa[0])
+            pop_all[b]["total_residues"] += int(pa[1])
+            pop_all[b]["sum_cluster_members"] += int(pa[2])
+            pe = res["pop_elig"][b]
+            pop_elig[b]["n_clusters"] += int(pe[0])
+            pop_elig[b]["total_residues"] += int(pe[1])
+            pop_elig[b]["sum_cluster_members"] += int(pe[2])
+            hp = merged_heaps[b]
+            for item in res["heaps"][b]:
+                if len(hp) < heap_cap:
+                    heapq.heappush(hp, item)
+                elif item[0] > hp[0][0]:
+                    heapq.heapreplace(hp, item)
+
+    dates = swissprot_dates or {}
+    cath_map = cath_by_acc or {}
+    sampled_records: list[AuditSequenceRecord] = []
+    seen_hashes: set[str] = set(excluded_seq_hashes)
+
+    for b in DEPTH_BUCKET_ORDER:
+        ordered = sorted(merged_heaps[b], key=lambda x: (-x[0], x[1]))
+        bucket_recs: list[AuditSequenceRecord] = []
+        for _neg_p, cid_b, cur_n, seq_b in ordered:
+            if len(bucket_recs) >= int(n_per_bucket):
+                break
+            seq_str = seq_b.decode("ascii")
+            digest = seq_sha256(seq_str)
+            if digest in seen_hashes:
+                continue
+            seen_hashes.add(digest)
+            cur_cid = cid_b.decode("ascii", errors="replace")
+            cur_acc = cur_cid[len("UniRef50_") :] if cur_cid.startswith("UniRef50_") else cur_cid
+            if cur_acc in swissprot_accs:
+                src_db = "swissprot"
+            elif cur_acc.startswith("UPI"):
+                src_db = "uniparc"
+            else:
+                src_db = "trembl"
+            ch, ct = cath_map.get(cur_acc, ("", ""))
+            bucket_recs.append(
+                AuditSequenceRecord(
+                    record_id=f"seen_{b}_{cur_cid}",
+                    split="seen_pretrain_buckets",
+                    sub_stratum=b,
+                    sequence=seq_str,
+                    seq_len=len(seq_str),
+                    seq_sha256=digest,
+                    cluster_size=int(cur_n),
+                    depth_bucket=b,
+                    accession=cur_acc,
+                    cath_h=ch,
+                    cath_t=ct,
+                    source_db=src_db,
+                    created_date=str(dates.get(cur_acc, "")),
+                )
+            )
+        bucket_recs.sort(key=lambda r: (r.record_id, r.seq_sha256))
+        sampled_records.extend(bucket_recs)
+
+    return {
+        "total_fasta_records_scanned": int(total_records),
+        "uniref50_census_mode": "exact_full_scan",
+        "population_buckets_all": pop_all,
+        "population_buckets_eligible": pop_elig,
+        "sampled_records": sampled_records,
+    }
+
+
+def validate_canonical_open_audit_bundle(bundle_dir: Path | str) -> dict[str, Any]:
+    """Programmatically verify all quantitative, physical, and zero-leakage invariants of ``open_audit_bundle``."""
+    from src.capability.supply_demand.spec import assert_no_forbidden_infra_strings
+
+    bdir = Path(bundle_dir).resolve()
+    bundle = OpenAuditBundle(bdir)
+    manifest = bundle.manifest
+    ledger = bundle.decontamination_ledger
+    if ledger is None:
+        raise FileNotFoundError(f"Missing decontamination_ledger.json in {bdir}")
+
+    assert_no_forbidden_infra_strings(manifest, label="bundle_manifest")
+    assert_no_forbidden_infra_strings(ledger, label="decontamination_ledger")
+    for s_lbl, s_recs in (
+        ("seen_pretrain_buckets", bundle.seen_pretrain_buckets),
+        ("seen_cath_matched", bundle.seen_cath_matched),
+        ("unseen_homolog", bundle.unseen_homolog),
+        ("unseen_fold", bundle.unseen_fold),
+        ("paired_3d_panel", bundle.paired_3d_panel),
+    ):
+        assert_no_forbidden_infra_strings([r.to_dict() for r in s_recs], label=s_lbl)
+
+    # 1. Exact full UniRef50 scan invariants
+    if int(manifest.get("uniref50_total_records_scanned", 0)) != 60_315_044:
+        raise ValueError(f"Expected 60,315,044 scanned UniRef50 clusters, got {manifest.get('uniref50_total_records_scanned')}")
+    if manifest.get("uniref50_census_mode") != "exact_full_scan":
+        raise ValueError(f"Expected uniref50_census_mode='exact_full_scan', got {manifest.get('uniref50_census_mode')!r}")
+    tot_c = sum(int(v["n_clusters"]) for v in bundle.population_buckets_all.values())
+    tot_r = sum(int(v["total_residues"]) for v in bundle.population_buckets_all.values())
+    if tot_c != 60_315_044 or tot_r != 17_282_055_793:
+        raise ValueError(f"UniRef50 population sum mismatch: clusters={tot_c}, residues={tot_r}")
+
+    # 2. Split counts & depth-bucket uniformity
+    by_b = bundle.seen_by_bucket()
+    if len(bundle.seen_pretrain_buckets) != 5120 or any(len(by_b[b]) != 1024 for b in DEPTH_BUCKET_ORDER):
+        raise ValueError("seen_pretrain_buckets must contain exactly 1,024 sequences per depth bucket (5,120 total)")
+
+    if len(bundle.seen_cath_matched) != 3072:
+        raise ValueError(f"seen_cath_matched must contain 3,072 sequences, got {len(bundle.seen_cath_matched)}")
+    distinct_cath_h = {r.cath_h for r in bundle.seen_cath_matched if r.cath_h}
+    if len(distinct_cath_h) < 1200:
+        raise ValueError(f"seen_cath_matched must span >= 1,200 distinct CATH H-superfamilies, got {len(distinct_cath_h)}")
+
+    hom_by_sub = bundle.unseen_homolog_by_sub_stratum()
+    n_temp = len(hom_by_sub.get("temporal_post2025_homolog", []))
+    n_val = len(hom_by_sub.get("validated_nonpretrain_homolog", []))
+    if len(bundle.unseen_homolog) < 3200 or n_temp < 1600 or n_val < 1600:
+        raise ValueError(f"unseen_homolog counts insufficient: total={len(bundle.unseen_homolog)}, temp={n_temp}, val={n_val}")
+    bad_hom_subs = set(hom_by_sub.keys()) - {"temporal_post2025_homolog", "validated_nonpretrain_homolog"}
+    if bad_hom_subs:
+        raise ValueError(f"Unexpected legacy sub_stratum in unseen_homolog: {bad_hom_subs}")
+
+    uf_by_sub = bundle.unseen_fold_by_sub_stratum()
+    uf_prim = uf_by_sub.get("unseen_fold_af3_length_matched", [])
+    uf_rare = uf_by_sub.get("rare_seen_topology_control", [])
+    uf_mega = uf_by_sub.get("unseen_fold_megascale_miniprotein", [])
+    if len(uf_prim) < 512 or len(uf_rare) != 512 or len(uf_mega) != 132:
+        raise ValueError(
+            f"unseen_fold counts mismatch: af3_length_matched={len(uf_prim)} (need >=512), rare={len(uf_rare)}, megascale={len(uf_mega)}"
+        )
+    for r in uf_prim:
+        if not passes_af3_sequence_hygiene(r.sequence, min_len=50, max_len=384):
+            raise ValueError(f"unseen_fold_af3_length_matched sequence failed hygiene: {r.record_id}")
+
+    # 3. Paired 3D panel (1,024 = 512 + 512, 0% ESMFold2, 100% finite (L,4,3) AF3 coordinates)
+    nat_3d = [r for r in bundle.paired_3d_panel if r.domain_group == "natural_cath_s40"]
+    dn_3d = [r for r in bundle.paired_3d_panel if r.domain_group == "de_novo_zero_hit"]
+    if len(bundle.paired_3d_panel) != 1024 or len(nat_3d) != 512 or len(dn_3d) != 512:
+        raise ValueError(f"paired_3d_panel must be 512 + 512 = 1,024, got {len(nat_3d)} + {len(dn_3d)}")
+    for r in bundle.paired_3d_panel:
+        if "esmfold" in r.source_kind.lower():
+            raise ValueError(f"Forbidden ESMFold2 structure in paired_3d_panel: {r.record_id} ({r.source_kind})")
+        if r.domain_group == "natural_cath_s40" and r.source_kind != "af3_single_seq_cath_s40":
+            raise ValueError(f"Unexpected natural_cath_s40 source_kind: {r.source_kind}")
+        if r.domain_group == "de_novo_zero_hit" and r.source_kind != "af3_single_seq_denovo_zero_hit":
+            raise ValueError(f"Unexpected de_novo_zero_hit source_kind: {r.source_kind}")
+        if len(r.three_di_seq) != r.seq_len or not is_valid_aa20(r.sequence, min_len=50, max_len=384):
+            raise ValueError(f"Invalid 3Di or AA20 sequence in paired_3d_panel: {r.record_id}")
+        coords = bundle.load_coords(r.coords_key)
+        if coords.shape != (r.seq_len, 4, 3) or not np.isfinite(coords).all():
+            raise ValueError(f"Non-finite or mismatched coordinates for {r.record_id}: shape={coords.shape}")
+
+    # Compute rank-paired |Delta L| diagnostics on paired_3d_panel
+    nat_lens_sorted = sorted(r.seq_len for r in nat_3d)
+    dn_lens_sorted = sorted(r.seq_len for r in dn_3d)
+    abs_dls = [abs(a - b) for a, b in zip(nat_lens_sorted, dn_lens_sorted)]
+    max_dl = max(abs_dls)
+    median_dl = float(np.median(abs_dls))
+
+    # 4. Zero SHA-256 overlap across all Track-A likelihood splits, no duplicates within any file,
+    # and paired_3d_panel strictly disjoint from seen splits, unseen_homolog, and unseen_fold controls
+    split_sets: dict[str, set[str]] = {}
+    for s_name, recs in (
+        ("seen_pretrain_buckets", bundle.seen_pretrain_buckets),
+        ("seen_cath_matched", bundle.seen_cath_matched),
+        ("unseen_homolog", bundle.unseen_homolog),
+        ("unseen_fold", bundle.unseen_fold),
+        ("paired_3d_panel", bundle.paired_3d_panel),
+    ):
+        hashes = [r.seq_sha256 for r in recs]
+        if len(hashes) != len(set(hashes)):
+            raise ValueError(f"Duplicate sequence SHA-256 inside split {s_name}")
+        split_sets[s_name] = set(hashes)
+
+    likelihood_splits = ("seen_pretrain_buckets", "seen_cath_matched", "unseen_homolog", "unseen_fold")
+    for i, n1 in enumerate(likelihood_splits):
+        for n2 in likelihood_splits[i + 1 :]:
+            ov = split_sets[n1] & split_sets[n2]
+            if ov:
+                raise ValueError(f"Cross-split SHA-256 overlap ({len(ov)}) between {n1} and {n2}")
+
+    ctrl_uf_hashes = {r.seq_sha256 for r in uf_rare} | {r.seq_sha256 for r in uf_mega}
+    for n_forbid, s_forbid in (
+        ("seen_pretrain_buckets", split_sets["seen_pretrain_buckets"]),
+        ("seen_cath_matched", split_sets["seen_cath_matched"]),
+        ("unseen_homolog", split_sets["unseen_homolog"]),
+        ("unseen_fold_controls", ctrl_uf_hashes),
+    ):
+        ov_p3d = split_sets["paired_3d_panel"] & s_forbid
+        if ov_p3d:
+            raise ValueError(f"paired_3d_panel SHA-256 overlap ({len(ov_p3d)}) with {n_forbid}")
+
+    # 5. Verify .sha256 sidecars for every file in bundle
+    for rel_path, expected_sha in manifest.get("files_sha256", {}).items():
+        fp = bdir / rel_path
+        actual = sha256_file(fp)
+        if actual != expected_sha:
+            raise ValueError(f"Digest mismatch for {rel_path}: {actual} != {expected_sha}")
+        sidecar = fp.with_name(f"{fp.name}.sha256")
+        if not sidecar.is_file() or not sidecar.read_text(encoding="utf-8").startswith(actual):
+            raise ValueError(f"Missing or mismatched .sha256 sidecar for {rel_path}")
+
+    return {
+        "status": "verified",
+        "uniref50_total_records_scanned": 60_315_044,
+        "n_unseen_fold_primary": len(uf_prim),
+        "paired_3d_median_abs_delta_len": round(median_dl, 3),
+        "paired_3d_max_abs_delta_len": int(max_dl),
+        "n_distinct_cath_h_seen": len(distinct_cath_h),
+    }

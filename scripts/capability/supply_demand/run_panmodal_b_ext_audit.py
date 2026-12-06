@@ -23,7 +23,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.capability.open_model_audit.cohort import OpenAuditBundle  # noqa: E402
-from src.capability.open_model_audit.metrics import H0_BITS  # noqa: E402
+from src.capability.open_model_audit.metrics import (  # noqa: E402
+    DEFAULT_LOO_PROBES,
+    DEFAULT_MDM_STRATA,
+    DEFAULT_MLM15_DRAWS,
+    H0_BITS,
+)
 from src.capability.supply_demand.panmodal_b_ext import (  # noqa: E402
     PANMODAL_REPORT_SCHEMA,
     build_msa_panel_with_diamond,
@@ -174,8 +179,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     # Shared evaluation knobs (escape %% in help strings!)
     p.add_argument("--batch-size", type=int, default=8, help="Batch size for masked/3D forward passes.")
-    p.add_argument("--n-mlm15-draws", type=int, default=8, help="Deterministic 15%% mask draws per sequence.")
-    p.add_argument("--n-mdm-strata", type=int, default=16, help="Deterministic MDM/OA strata for 3D/ESM-3 eval.")
+    p.add_argument("--n-mlm15-draws", type=int, default=DEFAULT_MLM15_DRAWS, help="Deterministic 15%% mask draws per sequence.")
+    p.add_argument("--n-loo-probes", type=int, default=DEFAULT_LOO_PROBES, help="Deterministic single-site LOO probes per sequence.")
+    p.add_argument("--n-mdm-strata", type=int, default=DEFAULT_MDM_STRATA, help="Deterministic MDM/OA strata for 3D/ESM-3 eval.")
     p.add_argument("--max-queries", type=int, default=0, help="Optional cap on queries per panel (0 = full panel).")
     p.add_argument(
         "--max-panel-per-group",
@@ -188,6 +194,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip all model runs and only rebuild the unified Pan-Modal summary JSON + Markdown.",
     )
+    p.add_argument(
+        "--mirror-summary",
+        type=Path,
+        action="append",
+        default=[],
+        help="Optional additional JSON path(s) to mirror panmodal_b_ext_summary.json (+ .sha256).",
+    )
+    p.add_argument("--git-commit", type=str, default=None, help="Optional git commit hash override.")
     return p.parse_args(argv)
 
 
@@ -428,6 +442,7 @@ def main(argv: list[str] | None = None) -> None:
                     model_root=args.model_root,
                     batch_size=args.batch_size,
                     n_mlm15_draws=args.n_mlm15_draws,
+                    n_loo_probes=args.n_loo_probes,
                     n_mdm_strata=args.n_mdm_strata,
                     max_panel_per_group=args.max_panel_per_group,
                     eval_seed=args.seed,
@@ -474,9 +489,13 @@ def main(argv: list[str] | None = None) -> None:
         out_dir,
         open_audit_dir=args.open_audit_dir if args.open_audit_dir.is_dir() else None,
         multimodal_summary_path=args.multimodal_summary if args.multimodal_summary.is_file() else None,
+        bundle_dir=args.bundle_dir,
+        git_commit=args.git_commit,
     )
     summary_path = out_dir / "panmodal_b_ext_summary.json"
     write_panmodal_report(summary_path, summary)
+    for mirror_p in args.mirror_summary:
+        write_panmodal_report(mirror_p.expanduser().resolve(), summary)
     md_path = out_dir / "panmodal_b_ext_table.md"
     md_path.write_text(render_panmodal_markdown_table(summary), encoding="utf-8")
     print(
@@ -484,6 +503,7 @@ def main(argv: list[str] | None = None) -> None:
             {
                 "summary_json": str(summary_path),
                 "summary_md": str(md_path),
+                "row_origin_counts": summary["row_origin_counts"],
                 "counts": summary["counts"],
             },
             indent=2,

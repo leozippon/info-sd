@@ -1192,6 +1192,13 @@ def _load_amplify_mlm(
     if unmatched:
         raise RuntimeError(f"{spec.arm}: AMPLIFY weight mismatch: {unmatched}")
     model = model.eval().to(device)
+    if hasattr(model, "freqs_cis") and getattr(model.freqs_cis, "is_meta", False):
+        amp_mod = sys.modules.get(type(model).__module__)
+        if amp_mod is not None and hasattr(amp_mod, "precompute_freqs_cis"):
+            model.freqs_cis = amp_mod.precompute_freqs_cis(
+                int(config.hidden_size) // int(config.num_attention_heads),
+                int(config.max_length),
+            ).to(device)
     return _BaseMaskedAdapter(
         spec,
         checkpoint_dir,

@@ -874,6 +874,8 @@ def evaluate_dplm2_structure_track(
     ref_source_label: str | None = None,
     n_mdm_strata: int = DEFAULT_MDM_STRATA,
     n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+    n_loo_probes: int = DEFAULT_LOO_PROBES,
+    loo_batch_size: int = 8,
     include_all_mask: bool = True,
     eval_temperature_calibration: bool = True,
     max_calibration_positions: int | None = 16_384,
@@ -1096,10 +1098,131 @@ def evaluate_dplm2_structure_track(
                 extra=extra,
             )
 
+        def _run_loo() -> dict[str, Any]:
+            t_l = time.perf_counter()
+            total_weighted_bits = 0.0
+            total_residues = 0
+            total_correct = 0.0
+            total_eval_tokens = 0.0
+            bs = max(1, int(loo_batch_size))
+            cal_buf = (
+                _ReservoirCalibrationBuffer(
+                    max_positions=max_calibration_positions,
+                    seed=eval_seed + 51,
+                    logits_dtype=torch.float32 if is_bit else torch.float16,
+                )
+                if eval_temperature_calibration
+                else None
+            )
+
+            with adapter._precision_ctx():
+                for seq_i, (base_paired, _half, code_idx_np, L) in enumerate(prepared):
+                    probe_pos = deterministic_loo_positions(
+                        seq_i, L, n_probes=int(n_loo_probes), eval_seed=eval_seed + 200
+                    )
+                    n_p = int(probe_pos.size)
+                    ce_list: list[float] = []
+                    for st_i in range(0, n_p, bs):
+                        chunk = probe_pos[st_i : st_i + bs]
+                        cur = int(chunk.size)
+                        row_ar = torch.arange(cur, device=adapter.device, dtype=torch.long)
+                        tok_idx = torch.as_tensor(1 + chunk, dtype=torch.long, device=adapter.device)
+                        inp = base_paired.repeat(cur, 1)
+                        # Mask ONLY the single target structure position in each row; AA half & remaining L-1 struct tokens stay intact!
+                        inp[row_ar, tok_idx] = STRUCT_MASK_ID
+                        net_out = adapter._forward_paired(inp, single_modality=False)
+                        y_code = torch.as_tensor(code_idx_np[chunk], dtype=torch.long, device=adapter.device)
+
+                        if is_bit:
+                            st_logits = (
+                                net_out["struct_logits"][row_ar, tok_idx, :]
+                                .reshape(cur, n_bits, 2)
+                                .float()
+                            )
+                            y_bits = _code_indices_to_bits_01(y_code, n_bits)
+                            ce_bits = (
+                                F.cross_entropy(
+                                    st_logits.reshape(-1, 2),
+                                    y_bits.reshape(-1),
+                                    reduction="none",
+                                )
+                                .reshape(cur, n_bits)
+                                .to(torch.float64)
+                                .sum(dim=-1)
+                                / LN2
+                            )
+                            pred_bits = st_logits.argmax(dim=-1)
+                            total_correct += float((pred_bits == y_bits).all(dim=-1).sum().item())
+                            if cal_buf is not None:
+                                w_site = torch.full(
+                                    (cur,),
+                                    float(L) / float(n_p),
+                                    dtype=torch.float64,
+                                    device=adapter.device,
+                                )
+                                cal_buf.add(st_logits, y_bits, w_site)
+                        else:
+                            st_logits = net_out["logits"][
+                                row_ar,
+                                tok_idx,
+                                STRUCT_VOCAB_OFFSET : STRUCT_VOCAB_OFFSET + STRUCT_CODEBOOK_SIZE,
+                            ].float()
+                            ce_bits = F.cross_entropy(st_logits, y_code, reduction="none").to(torch.float64) / LN2
+                            total_correct += float((st_logits.argmax(dim=-1) == y_code).sum().item())
+                            if cal_buf is not None:
+                                w_site = torch.full(
+                                    (cur,),
+                                    float(L) / float(n_p),
+                                    dtype=torch.float64,
+                                    device=adapter.device,
+                                )
+                                cal_buf.add(st_logits, y_code, w_site)
+
+                        ce_list.extend(ce_bits.detach().cpu().tolist())
+                        total_eval_tokens += float(cur)
+
+                    seq_mean = float(np.mean(ce_list))
+                    total_weighted_bits += seq_mean * float(L)
+                    total_residues += L
+
+            h_theta = float(total_weighted_bits / float(max(1, total_residues)))
+            acc = float(total_correct / float(max(1.0, total_eval_tokens)))
+
+            cal_res: dict[str, float] | None = None
+            cal_cov: float | None = None
+            if cal_buf is not None:
+                z_cal, y_cal, w_cal, cal_cov = cal_buf.finalize()
+                if z_cal is not None and y_cal is not None and w_cal is not None:
+                    cal_res = compute_general_temperature_calibrated_bits(
+                        z_cal,
+                        y_cal,
+                        weights=w_cal,
+                        factorized_bits=is_bit,
+                        eval_device=adapter.device,
+                    )
+
+            return build_conditional_track_metrics(
+                h_theta_bits=h_theta,
+                h0_stats=h0_resolved,
+                cal_res=cal_res,
+                cal_coverage_fraction=cal_cov,
+                token_accuracy=acc,
+                n_sequences=len(sub_items),
+                total_residues=total_residues,
+                extra={
+                    "readout": "loo",
+                    "n_loo_probes": int(n_loo_probes),
+                    "is_factorized_bit_head": is_bit,
+                    "eval_wall_sec": float(time.perf_counter() - t_l),
+                },
+            )
+
         out_modes: dict[str, Any] = {
             "mdm_16": _run_mode("mdm_16", int(n_mdm_strata)),
             "mlm_15": _run_mode("mlm_15", int(n_mlm15_draws)),
         }
+        if int(n_loo_probes) > 0:
+            out_modes["loo"] = _run_loo()
         if include_all_mask:
             out_modes["all_mask"] = _run_mode("all_mask", 1)
         return out_modes

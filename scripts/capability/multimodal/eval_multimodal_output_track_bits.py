@@ -50,7 +50,12 @@ from src.capability.open_model_audit.cohort import (  # noqa: E402
     Paired3DRecord,
     atomic_write_json_with_sha256,
 )
-from src.capability.open_model_audit.metrics import H0_BITS  # noqa: E402
+from src.capability.open_model_audit.metrics import (  # noqa: E402
+    DEFAULT_LOO_PROBES,
+    DEFAULT_MDM_STRATA,
+    DEFAULT_MLM15_DRAWS,
+    H0_BITS,
+)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -86,6 +91,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=Path("/home/lzp/models/general_plm_20261120"),
         help="Root directory holding local open model checkpoints.",
+    )
+    p.add_argument(
+        "--struct-tokenizer-path",
+        type=Path,
+        default=None,
+        help="Optional explicit path to dplm2-struct-tokenizer directory (auto-resolved from model-root when omitted).",
     )
     p.add_argument(
         "--checkpoints-dir",
@@ -134,9 +145,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--dtype", type=str, default="bfloat16", help="float32 or bfloat16 (for open models).")
     p.add_argument("--precision", type=str, default="bf16", choices=["bf16", "fp32_strict"])
     p.add_argument("--batch-size", type=int, default=64)
-    p.add_argument("--n-mdm-strata", type=int, default=16)
-    p.add_argument("--n-mlm15-draws", type=int, default=8)
-    p.add_argument("--n-loo-probes", type=int, default=16)
+    p.add_argument("--n-mdm-strata", type=int, default=DEFAULT_MDM_STRATA)
+    p.add_argument("--n-mlm15-draws", type=int, default=DEFAULT_MLM15_DRAWS)
+    p.add_argument("--n-loo-probes", type=int, default=DEFAULT_LOO_PROBES)
     p.add_argument("--loo-batch-size", type=int, default=8)
     p.add_argument(
         "--max-panel-per-group",
@@ -422,6 +433,7 @@ def _run_esm3(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
 
 
 def _run_dplm2(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
+    from src.capability.open_model_audit.evaluators import _resolve_dplm2_struct_tokenizer
     from src.capability.open_model_audit.metrics import count_model_parameters
     from src.capability.unified.dplm2_adapter import (
         DPLM2_SPECS,
@@ -441,7 +453,11 @@ def _run_dplm2(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
         if m_id not in DPLM2_SPECS:
             raise ValueError(f"Unknown DPLM-2 model {m_id!r}; expected one of {sorted(DPLM2_SPECS)}")
 
-    shared_st = StructTokenizerEncoder.from_pretrained(args.model_root, device=args.device)
+    shared_st = _resolve_dplm2_struct_tokenizer(
+        args.struct_tokenizer_path, model_root=args.model_root, ckpt_dir=None, device=args.device
+    )
+    if shared_st is None:
+        shared_st = StructTokenizerEncoder.from_pretrained(args.model_root, device=args.device)
     h0_shared = (
         load_codebook_histogram(args.ref_histogram_json, expected_codebook_size=DPLM2_STRUCT_CODEBOOK_SIZE)
         if args.ref_histogram_json is not None
@@ -476,6 +492,8 @@ def _run_dplm2(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
             ref_coords_list=ref_coords,
             n_mdm_strata=int(args.n_mdm_strata),
             n_mlm15_draws=int(args.n_mlm15_draws),
+            n_loo_probes=int(args.n_loo_probes),
+            loo_batch_size=int(args.loo_batch_size),
             eval_temperature_calibration=not args.no_temp_cal,
             max_calibration_positions=int(args.max_cal_positions),
             eval_seed=int(args.seed),
@@ -497,6 +515,8 @@ def _run_dplm2(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
             "n_params_total": pcounts["n_params_total"],
             "n_params_emb": pcounts["n_params_emb"],
             "n_params_non_emb": pcounts["n_params_non_emb"],
+            "n_non_embedding_params_total": pcounts["n_non_embedding_params_total"],
+            "n_non_embedding_params_active": pcounts["n_non_embedding_params_active"],
             "dtype": adapter.dtype,
         }
         res["created_utc"] = datetime.now(timezone.utc).isoformat()
@@ -508,6 +528,7 @@ def _run_dplm2(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
 
         mdm = res["overall"]["mdm_16"]
         mlm = res["overall"]["mlm_15"]
+        loo = res["overall"].get("loo")
         hl = {
             "model_id": model_id,
             "family": "open_dplm2",
@@ -521,6 +542,9 @@ def _run_dplm2(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
                 None if mdm["Delta_cal_X_given_S_bits"] is None else round(mdm["Delta_cal_X_given_S_bits"], 4)
             ),
             "mlm15_delta_h_X_given_S": round(mlm["delta_h_X_given_S_bits"], 4),
+            "loo_delta_h_X_given_S": (
+                None if not isinstance(loo, Mapping) else round(float(loo["delta_h_X_given_S_bits"]), 4)
+            ),
         }
         headlines.append(hl)
         print(f"[track-bits] Finished {model_id}: {json.dumps(hl)}", flush=True)

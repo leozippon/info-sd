@@ -79,7 +79,13 @@ VALID_VOCAB_TYPES = frozenset(
     }
 )
 VALID_ORIGIN_COHORTS = frozenset(
-    {"preregistered_33", "expanded_32", "expanded_15_struct", "expanded_4_dima"}
+    {
+        "preregistered_33",
+        "expanded_32",
+        "expanded_15_struct",
+        "expanded_4_dima",
+        "open_audit_companions",
+    }
 )
 
 
@@ -237,9 +243,19 @@ _ALL_METADATA_LIST: tuple[ArmMetadata, ...] = (
     _arm("dima-saprot-35m", "DiMA-SaProt-35M", "DiMA", "continuous_latent_diffusion", "protein_multimodal", "dima_unet_saprot", 70.0, "aa20_continuous_latent", has_r1_raw_readout_1024=True, origin_cohort="expanded_4_dima"),
     _arm("dima-esm2-3b", "DiMA-ESM2-3B", "DiMA", "continuous_latent_diffusion", "protein", "dima_unet_esm2", 2875.0, "aa20_continuous_latent", has_r1_raw_readout_1024=True, origin_cohort="expanded_4_dima"),
     _arm("dima-cheap-1024", "DiMA-CHEAP-1024", "DiMA", "continuous_latent_diffusion", "protein", "dima_unet_cheap", 2880.0, "aa20_continuous_latent", has_r1_raw_readout_1024=True, origin_cohort="expanded_4_dima"),
+    # --------------------------------------------- open_audit_companions (9)
+    _arm("progen2-small-mix7", "ProGen2-small-mix7", "ProGen2", "causal_protein", "protein", "progen", 151.0, "aa20", origin_cohort="open_audit_companions"),
+    _arm("progen2-small-hugohrban", "ProGen2-small-hugohrban", "ProGen2", "causal_protein", "protein", "progen", 151.0, "aa20", origin_cohort="open_audit_companions"),
+    _arm("protgpt3-112m-dpo", "ProtGPT3-112M-DPO", "ProtGPT3", "causal_protein", "protein", "mixtral_moe", 112.0, "aa20", origin_cohort="open_audit_companions"),
+    _arm("protgpt3-1.3b-dpo", "ProtGPT3-1.3B-DPO", "ProtGPT3", "causal_protein", "protein", "mixtral_moe", 1300.0, "aa20", origin_cohort="open_audit_companions"),
+    _arm("protgpt3-10b-dpo", "ProtGPT3-10B-DPO", "ProtGPT3", "causal_protein", "protein", "mixtral_moe", 10000.0, "aa20", origin_cohort="open_audit_companions"),
+    _arm("zymctrl", "ZymCTRL", "ZymCTRL", "causal_protein", "protein", "gpt2", 738.0, "aa20", origin_cohort="open_audit_companions"),
+    _arm("saprot-650m-pdb", "SaProt-650M-PDB", "SaProt", "structure_aware_mlm", "protein_multimodal", "saprot", 650.0, "aa20_3di", origin_cohort="open_audit_companions"),
+    _arm("prodit-321m", "ProDiT-321M", "ProDiT", "multimodal_diffusion", "protein_multimodal", "prodit_dit", 321.874, "aa20_backbone3d", origin_cohort="open_audit_companions"),
+    _arm("prodit-576m", "ProDiT-576M", "ProDiT", "multimodal_diffusion", "protein_multimodal", "prodit_dit", 576.288, "aa20_backbone3d", origin_cohort="open_audit_companions"),
 )
 
-#: Immutable arm-id -> ArmMetadata mapping over all 84 arms (65 core + 15 DPLM-2/ProteinMPNN + 4 DiMA).
+#: Immutable arm-id -> ArmMetadata mapping over all registered arms (84 unified + open-audit companions).
 ARM_METADATA: Mapping[str, ArmMetadata] = MappingProxyType(
     {meta.arm_id: meta for meta in _ALL_METADATA_LIST}
 )
@@ -247,10 +263,24 @@ ARM_METADATA: Mapping[str, ArmMetadata] = MappingProxyType(
 if len(ARM_METADATA) != len(_ALL_METADATA_LIST):
     raise AssertionError("Duplicate arm_id in unified roster declaration")
 
+#: Canonical aliases accepted by ``open_model_audit`` and ``get_arm_metadata``.
+OPEN_AUDIT_MODEL_ALIASES: Mapping[str, str] = MappingProxyType(
+    {
+        "esm3-sm-open-v1": "esm3-1.4b",
+        "esm3_sm_open_v1": "esm3-1.4b",
+        "prollama_stage_1": "prollama-stage-1",
+        "msa-transformer": "msa-transformer-100m",
+        "esm_msa1b_t12_100m_ur50s": "msa-transformer-100m",
+        "prodit_321m": "prodit-321m",
+        "prodit_576m": "prodit-576m",
+    }
+)
+
 
 def _paradigm_scale_key(arm_id: str) -> tuple[int, str, float, str]:
-    meta = ARM_METADATA[arm_id]
-    return (_PARADIGM_RANK[meta.paradigm], meta.family.lower(), meta.params_m, meta.arm_id)
+    canonical = OPEN_AUDIT_MODEL_ALIASES.get(arm_id, arm_id)
+    meta = ARM_METADATA[canonical]
+    return (_PARADIGM_RANK[meta.paradigm], meta.family.lower(), meta.params_m, arm_id)
 
 
 #: Provenance cohorts (metadata only; disjoint by construction).
@@ -316,7 +346,7 @@ UNIFIED_80_ARMS: tuple[str, ...] = tuple(
         (
             meta.arm_id
             for meta in _ALL_METADATA_LIST
-            if meta.origin_cohort != "expanded_4_dima"
+            if meta.origin_cohort in ("preregistered_33", "expanded_32", "expanded_15_struct")
         ),
         key=_paradigm_scale_key,
     )
@@ -328,12 +358,118 @@ UNIFIED_77_SINGLE_TARGET_ARMS: tuple[str, ...] = tuple(
 
 #: Full 84 unique arms ordered by (paradigm, family, parameter scale) (80 + 4 DiMA).
 UNIFIED_84_ARMS: tuple[str, ...] = tuple(
-    sorted(ARM_METADATA.keys(), key=_paradigm_scale_key)
+    sorted(
+        (
+            meta.arm_id
+            for meta in _ALL_METADATA_LIST
+            if meta.origin_cohort
+            in ("preregistered_33", "expanded_32", "expanded_15_struct", "expanded_4_dima")
+        ),
+        key=_paradigm_scale_key,
+    )
 )
 #: Full 81 unique single-target arms (77 + 4 DiMA).
 UNIFIED_81_SINGLE_TARGET_ARMS: tuple[str, ...] = tuple(
     arm_id for arm_id in UNIFIED_84_ARMS if ARM_METADATA[arm_id].is_single_sequence
 )
+
+#: Canonical 79 open-source model weights evaluated in ``s3_1`` (``open_model_audit``).
+OPEN_AUDIT_79_MODELS: tuple[str, ...] = (
+    # Masked LMs (15)
+    "esm2-8m",
+    "esm2-35m",
+    "esm2-150m",
+    "esm2-650m",
+    "esm2-3b",
+    "esm2-15b",
+    "esmc-300m",
+    "esmc-600m",
+    "esmc-6b",
+    "amplify-120m",
+    "amplify-350m",
+    "proteinglm-1b-mlm",
+    "proteinglm-3b-mlm",
+    "proteinglm-10b-mlm",
+    "prime-690m",
+    # Discrete diffusion (3)
+    "dplm-150m",
+    "dplm-650m",
+    "dplm-3b",
+    # Protein causal AR & alignment pairs (23)
+    "progen2-small",
+    "progen2-base",
+    "progen2-medium",
+    "progen2-large",
+    "progen2-xlarge",
+    "progen2-small-mix7",
+    "progen3-112m",
+    "progen3-219m",
+    "progen3-339m",
+    "progen3-762m",
+    "progen3-1b",
+    "progen3-3b",
+    "protgpt3-112m",
+    "protgpt3-1.3b",
+    "protgpt3-10b",
+    "protgpt3-112m-dpo",
+    "protgpt3-1.3b-dpo",
+    "protgpt3-10b-dpo",
+    "proteinglm-7b-clm",
+    "rita-xl",
+    "dayhoff-170m",
+    "protgpt2",
+    "zymctrl",
+    # Multimodal 3D, multi-track & MSA (16)
+    "saprot-35m",
+    "saprot-650m",
+    "saprot-650m-pdb",
+    "saprot-1.3b",
+    "dplm2-150m",
+    "dplm2-650m",
+    "dplm2-bit-650m",
+    "dplm2-3b",
+    "esm3-sm-open-v1",
+    "proteinmpnn-v-002",
+    "proteinmpnn-v-020",
+    "proteinmpnn-s-020",
+    "proteinmpnn-ca-020",
+    "msa-transformer-100m",
+    "protgpt3-msa",
+    "dayhoff-3b-msa",
+    # Joint science/protein causal & adapted LLMs (7)
+    "galactica-125m",
+    "galactica-1.3b",
+    "galactica-6.7b",
+    "galactica-30b",
+    "instructprotein",
+    "prollama-stage-1",
+    "prollama",
+    # Pure-text causal controls (15)
+    "bygpt5-small-en",
+    "bygpt5-base-en",
+    "bygpt5-medium-en",
+    "dialogpt-small",
+    "gpt2",
+    "gpt2-medium",
+    "gpt2-large",
+    "gpt2-xl",
+    "llama-3.2-3b",
+    "llama-2-7b",
+    "qwen2.5-0.5b",
+    "qwen2.5-0.5b-instruct",
+    "qwen2.5-7b",
+    "qwen2.5-32b",
+    "qwen3-8b-base",
+)
+#: Multimodal continuous-3D + discrete-sequence diffusion ProDiT companion controls.
+PRODIT_COMPANION_MODELS: tuple[str, ...] = ("prodit-321m", "prodit-576m")
+#: Additional SFT / multimodal companion checkpoints supported by ``open_model_audit``.
+OPEN_AUDIT_COMPANION_MODELS: tuple[str, ...] = ("progen2-small-hugohrban", *PRODIT_COMPANION_MODELS)
+#: Complete ``open_model_audit`` model roster (79 canonical + registered companions).
+OPEN_AUDIT_MODELS: tuple[str, ...] = (*OPEN_AUDIT_79_MODELS, *OPEN_AUDIT_COMPANION_MODELS)
+assert len(OPEN_AUDIT_79_MODELS) == 79
+assert len(set(OPEN_AUDIT_79_MODELS)) == 79
+assert len(set(OPEN_AUDIT_MODELS)) == len(OPEN_AUDIT_MODELS)
 
 #: Alphabetical ordering helpers for deterministic serialization & diffing.
 UNIFIED_65_ARMS_ALPHA: tuple[str, ...] = tuple(sorted(UNIFIED_65_ARMS))
@@ -389,13 +525,136 @@ assert not (set(UNIFIED_77_SINGLE_TARGET_ARMS) & set(UNIFIED_3_MSA_CONTEXT_ARMS)
 assert not (set(UNIFIED_81_SINGLE_TARGET_ARMS) & set(UNIFIED_3_MSA_CONTEXT_ARMS))
 
 
+def resolve_open_audit_arm_id(arm_id: str) -> str:
+    """Resolve an ``open_model_audit`` model identifier or alias to its ``ARM_METADATA`` key."""
+    key = arm_id.strip()
+    if key in ARM_METADATA:
+        return key
+    low = key.lower()
+    if low in ARM_METADATA:
+        return low
+    if key in OPEN_AUDIT_MODEL_ALIASES:
+        return OPEN_AUDIT_MODEL_ALIASES[key]
+    if low in OPEN_AUDIT_MODEL_ALIASES:
+        return OPEN_AUDIT_MODEL_ALIASES[low]
+    return key
+
+
 def get_arm_metadata(arm_id: str) -> ArmMetadata:
-    """Return authoritative ``ArmMetadata`` for ``arm_id`` or raise KeyError."""
-    if arm_id not in ARM_METADATA:
+    """Return authoritative ``ArmMetadata`` for ``arm_id`` (including canonical aliases) or raise KeyError."""
+    resolved = resolve_open_audit_arm_id(arm_id)
+    if resolved not in ARM_METADATA:
         raise KeyError(
-            f"Unknown arm_id {arm_id!r}; expected one of the 84 unified arms."
+            f"Unknown arm_id {arm_id!r}; expected a registered unified or open-audit arm."
         )
-    return ARM_METADATA[arm_id]
+    return ARM_METADATA[resolved]
+
+
+#: Subword BPE / SentencePiece / byte causal models routed to ``SubwordBPECausalOpenEvaluator``.
+OPEN_AUDIT_BPE_CAUSAL_MODELS: frozenset[str] = frozenset(
+    {
+        "protgpt2",
+        "prollama-stage-1",
+        "prollama",
+        "bygpt5-small-en",
+        "bygpt5-base-en",
+        "bygpt5-medium-en",
+        "dialogpt-small",
+        "gpt2",
+        "gpt2-medium",
+        "gpt2-large",
+        "gpt2-xl",
+        "llama-3.2-3b",
+        "llama-2-7b",
+        "qwen2.5-0.5b",
+        "qwen2.5-0.5b-instruct",
+        "qwen2.5-7b",
+        "qwen2.5-32b",
+        "qwen3-8b-base",
+    }
+)
+
+
+def infer_open_audit_family(model_id: str) -> str:
+    """Map any ``open_model_audit`` model ID (including all 79 models + companions) to its evaluator family."""
+    m = model_id.strip().lower()
+    canonical = OPEN_AUDIT_MODEL_ALIASES.get(m, m)
+    if canonical in OPEN_AUDIT_BPE_CAUSAL_MODELS or m in OPEN_AUDIT_BPE_CAUSAL_MODELS:
+        return "bpe_causal"
+    if m.startswith(("protgpt3-msa", "dayhoff-3b-msa")) or canonical in ("protgpt3-msa", "dayhoff-3b-msa"):
+        return "causal_msa"
+    if m.startswith("msa-transformer") or "msa1b" in m or canonical == "msa-transformer-100m":
+        return "msa_transformer"
+    if m.startswith(("esm2-", "esm1b", "prime-")) or canonical == "prime-690m":
+        return "esm_mlm"
+    if m.startswith("esmc-"):
+        return "esmc"
+    if m.startswith("amplify-"):
+        return "amplify"
+    if m.startswith("proteinglm-") and m.endswith("-mlm"):
+        return "proteinglm_mlm"
+    if m.startswith("dplm2-"):
+        return "dplm2"
+    if m.startswith("prodit") or canonical.startswith("prodit"):
+        return "prodit"
+    if m.startswith(("dplm-", "evodiff")):
+        return "dplm"
+    if m.startswith("saprot-"):
+        return "saprot"
+    if m.startswith("proteinmpnn-"):
+        return "proteinmpnn"
+    if m.startswith("esm3") or canonical == "esm3-1.4b":
+        return "esm3"
+    if m.startswith(("bygpt5-", "dialogpt", "gpt2", "llama-", "qwen2.5-", "qwen3-", "prollama", "protgpt2")):
+        return "bpe_causal"
+    if m.startswith(
+        (
+            "progen2-",
+            "progen3-",
+            "protgpt3-",
+            "rita",
+            "dayhoff-",
+            "proteinglm-7b-clm",
+            "zymctrl",
+            "galactica-",
+            "instructprotein",
+            "tranception",
+        )
+    ):
+        return "causal_ar"
+    if canonical in ARM_METADATA:
+        meta = ARM_METADATA[canonical]
+        if meta.paradigm in ("causal_text", "causal_adaptation") or meta.vocab_type in ("bpe", "byte", "aa20_bpe"):
+            if canonical.startswith(("galactica-", "instructprotein")):
+                return "causal_ar"
+            return "bpe_causal"
+        if meta.paradigm in ("causal_protein", "causal_joint"):
+            return "causal_ar"
+        if meta.paradigm == "masked_lm":
+            return "esm_mlm"
+    raise ValueError(
+        f"Cannot auto-infer open_model_audit evaluator family for {model_id!r}; pass --family explicitly."
+    )
+
+
+for _oa_mid in (*OPEN_AUDIT_79_MODELS, *OPEN_AUDIT_COMPANION_MODELS):
+    assert get_arm_metadata(_oa_mid).params_m > 0.0
+    assert infer_open_audit_family(_oa_mid) in {
+        "esm_mlm",
+        "esmc",
+        "amplify",
+        "proteinglm_mlm",
+        "dplm",
+        "causal_ar",
+        "bpe_causal",
+        "saprot",
+        "dplm2",
+        "prodit",
+        "esm3",
+        "proteinmpnn",
+        "msa_transformer",
+        "causal_msa",
+    }
 
 
 def arms_by_paradigm(
