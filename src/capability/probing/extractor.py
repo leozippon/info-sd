@@ -26,6 +26,12 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from src.capability.distributed_eval import (
+    build_canonical_batches,
+    gather_indexed_objects,
+    resolve_eval_dist_context,
+    stripe_canonical_batches,
+)
 from src.capability.supply_demand.model import VariableLengthProteinTransformer
 from src.capability.supply_demand.objectives import encode_aa_sequence
 from src.capability.supply_demand.spec import (
@@ -361,6 +367,8 @@ def extract_layerwise_hidden_states(
     layer_indices: Sequence[int] | None = None,
     pad_to_multiple: int = 8,
     output_dtype: np.dtype[Any] | type[np.floating[Any]] = np.float32,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> list[list[np.ndarray]]:
     """Extract variable-length residue-aligned hidden states for a sequence list.
 
@@ -369,6 +377,7 @@ def extract_layerwise_hidden_states(
     """
     if not sequences:
         return []
+    ctx = resolve_eval_dist_context(rank, world_size)
     obj = canonical_objective(objective if objective is not None else model.objective)
     n_taps = len(model.blocks) + 2 if layer_indices is None else len(layer_indices)
     encoded = [
@@ -377,13 +386,15 @@ def extract_layerwise_hidden_states(
     ]
     n_seq = len(encoded)
     lengths_all = np.asarray([len(a) for a in encoded], dtype=np.int64)
-    # Sort by length to minimize padding overhead, then restore original sequence order
+    # Sort by length to minimize padding overhead, then stripe canonical batches across ranks
     order = np.argsort(lengths_all, kind="mergesort")
-    out: list[list[np.ndarray]] = [[] for _ in range(n_seq)]
+    canon_batches = build_canonical_batches(n_seq, batch_size, order_idx=order)
+    my_batches = stripe_canonical_batches(canon_batches, rank=ctx.rank, world_size=ctx.world_size)
+    local_pairs: list[tuple[int, list[np.ndarray]]] = []
     device = next(model.parameters()).device
 
-    for start in range(0, n_seq, max(1, int(batch_size))):
-        chunk_idx = order[start : start + int(batch_size)]
+    for cb in my_batches:
+        chunk_idx = cb.indices
         bsz = int(chunk_idx.size)
         chunk_lens = lengths_all[chunk_idx]
         max_len = int(chunk_lens.max())
@@ -411,8 +422,15 @@ def extract_layerwise_hidden_states(
         layer_np = [t.cpu().numpy() for t in layer_tensors]
         for row_i, orig_i in enumerate(chunk_idx):
             L_i = int(chunk_lens[row_i])
-            out[int(orig_i)] = [
-                np.asarray(layer_np[tap][row_i, :L_i, :], dtype=output_dtype)
-                for tap in range(n_taps)
-            ]
-    return out
+            local_pairs.append(
+                (
+                    int(orig_i),
+                    [
+                        np.asarray(layer_np[tap][row_i, :L_i, :], dtype=output_dtype)
+                        for tap in range(n_taps)
+                    ],
+                )
+            )
+
+    gathered = gather_indexed_objects(local_pairs, is_distributed=ctx.is_distributed)
+    return [layers_i for _orig_i, layers_i in gathered]

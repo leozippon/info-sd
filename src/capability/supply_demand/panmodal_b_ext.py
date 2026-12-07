@@ -47,6 +47,7 @@ from __future__ import annotations
 import gc
 import gzip
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -55,6 +56,7 @@ import subprocess
 import tempfile
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -67,6 +69,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.capability.core.precision_policy import fp32_matmul_context
+from src.capability.distributed_eval import (
+    EvalDistContext,
+    gather_indexed_objects,
+    lpt_partition_indices,
+    resolve_eval_dist_context,
+)
 from src.capability.general_plm.msa_utils import project_partner_to_query
 from src.capability.open_model_audit.cohort import (
     AuditSequenceRecord,
@@ -164,6 +172,16 @@ _TOPT_RANGE_RE = re.compile(
 
 def _now_utc() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _panmodal_optional_dist_kwargs(
+    fn: Callable[..., Any],
+    ctx: EvalDistContext,
+) -> dict[str, int]:
+    params = inspect.signature(fn).parameters
+    if "rank" in params and "world_size" in params:
+        return {"rank": ctx.rank, "world_size": ctx.world_size}
+    return {}
 
 
 def nullable_float(val: Any) -> float | None:
@@ -1102,6 +1120,8 @@ class BaseMSABExtEvaluator:
         *,
         eval_seed: int = 20261129,
         max_calibration_positions: int = 65_536,
+        rank: int | None = None,
+        world_size: int | None = None,
     ) -> ScoredSetResult:
         raise NotImplementedError
 
@@ -1153,17 +1173,21 @@ class MSATransformerBExtEvaluator(BaseMSABExtEvaluator):
         max_homologs: int | None = None,
         eval_seed: int = 20261129,
         max_calibration_positions: int = 65_536,
+        rank: int | None = None,
+        world_size: int | None = None,
     ) -> ScoredSetResult:
         del raw_homologs_list
-        seq_bits: list[float] = []
+        ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
         seq_lens: list[int] = [len(q) for q in queries]
-        cal = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 31)
-        per_seq_z: list[np.ndarray] = []
-        per_seq_y: list[np.ndarray] = []
+        costs = [float(max(1, ln)) for ln in seq_lens]
+        my_indices = lpt_partition_indices(costs, rank=ctx.rank, world_size=ctx.world_size)
         hom_cap = max(0, self.max_msa_depth - 1) if max_homologs is None else max(0, min(int(max_homologs), self.max_msa_depth - 1))
 
+        local_rows: list[tuple[int, tuple[float, np.ndarray, np.ndarray, np.ndarray]]] = []
         with _precision_ctx(self.device, self.dtype):
-            for seq_i, (query, al_homologs) in enumerate(zip(queries, aligned_homologs_list)):
+            for seq_i in my_indices:
+                query = queries[seq_i]
+                al_homologs = aligned_homologs_list[seq_i]
                 seq_len = len(query)
                 selected_h = list(al_homologs)[:hom_cap]
                 if not col_align and selected_h:
@@ -1179,6 +1203,7 @@ class MSATransformerBExtEvaluator(BaseMSABExtEvaluator):
                 draw_bits: list[float] = []
                 seq_z_parts: list[np.ndarray] = []
                 seq_y_parts: list[np.ndarray] = []
+                seq_w_parts: list[np.ndarray] = []
                 # Batch deterministic mask draws for this query together.
                 for d_start in range(0, self.n_mlm15_draws, self.batch_size):
                     d_stop = min(d_start + self.batch_size, self.n_mlm15_draws)
@@ -1203,18 +1228,37 @@ class MSATransformerBExtEvaluator(BaseMSABExtEvaluator):
                         ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
                         draw_bits.append(float(ce_bits.mean().item()))
                         z_np = z20.detach().cpu().numpy()
-                        seq_z_parts.append(z_np)
-                        seq_y_parts.append(y_np)
                         w_site = np.full(
                             len(pos),
                             float(seq_len) / float(self.n_mlm15_draws * len(pos)),
                             dtype=np.float64,
                         )
-                        cal.add(z_np, y_np, weights=w_site)
+                        seq_z_parts.append(z_np)
+                        seq_y_parts.append(y_np)
+                        seq_w_parts.append(w_site)
                     del logits
-                seq_bits.append(float(np.mean(draw_bits)))
-                per_seq_z.append(np.concatenate(seq_z_parts, axis=0))
-                per_seq_y.append(np.concatenate(seq_y_parts, axis=0))
+                local_rows.append(
+                    (
+                        seq_i,
+                        (
+                            float(np.mean(draw_bits)),
+                            np.concatenate(seq_z_parts, axis=0),
+                            np.concatenate(seq_y_parts, axis=0),
+                            np.concatenate(seq_w_parts, axis=0),
+                        ),
+                    )
+                )
+
+        gathered = gather_indexed_objects(local_rows, is_distributed=ctx.is_distributed)
+        seq_bits: list[float] = []
+        per_seq_z: list[np.ndarray] = []
+        per_seq_y: list[np.ndarray] = []
+        cal = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 31)
+        for _seq_i, (s_bit, s_z, s_y, s_w) in gathered:
+            seq_bits.append(float(s_bit))
+            per_seq_z.append(s_z)
+            per_seq_y.append(s_y)
+            cal.add(s_z, s_y, weights=s_w)
 
         z, y, w = cal.finalize()
         summary = summarize_scored_sequences(seq_bits, seq_lens, logits_20=z, targets_20=y, weights=w)
@@ -1399,18 +1443,19 @@ class MultiSeqCausalBExtEvaluator(BaseMSABExtEvaluator):
         max_homologs: int | None = None,
         eval_seed: int = 20261129,
         max_calibration_positions: int = 65_536,
+        rank: int | None = None,
+        world_size: int | None = None,
     ) -> ScoredSetResult:
-        seq_bits: list[float] = []
-        seq_lens: list[int] = []
-        k_packed_list: list[int] = []
-        cal = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 37)
-        per_seq_z: list[np.ndarray] = []
-        per_seq_y: list[np.ndarray] = []
+        ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
+        costs = [float(max(1, len(q))) for q in queries]
+        my_indices = lpt_partition_indices(costs, rank=ctx.rank, world_size=ctx.world_size)
 
+        local_rows: list[tuple[int, tuple[float, int, int, np.ndarray, np.ndarray]]] = []
         with _precision_ctx(self.device, self.dtype):
-            for seq_i, (query, al_homologs, raw_homologs) in enumerate(
-                zip(queries, aligned_homologs_list, raw_homologs_list)
-            ):
+            for seq_i in my_indices:
+                query = queries[seq_i]
+                al_homologs = aligned_homologs_list[seq_i]
+                raw_homologs = raw_homologs_list[seq_i]
                 full_ids, q_start, q_end, k_used = self._pack_homolog_prompt_and_query(
                     query,
                     raw_homologs,
@@ -1433,13 +1478,25 @@ class MultiSeqCausalBExtEvaluator(BaseMSABExtEvaluator):
                 y_np = np.asarray([AA20_INDEX[ch] for ch in target_slice], dtype=np.int64)
                 y_t = torch.as_tensor(y_np, dtype=torch.long, device=self.device)
                 ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
-                seq_bits.append(float(ce_bits.mean().item()))
-                seq_lens.append(len(target_slice))
-                k_packed_list.append(k_used)
                 z_np = z20.detach().cpu().numpy()
-                per_seq_z.append(z_np)
-                per_seq_y.append(y_np)
-                cal.add(z_np, y_np)
+                local_rows.append(
+                    (seq_i, (float(ce_bits.mean().item()), len(target_slice), int(k_used), z_np, y_np))
+                )
+
+        gathered = gather_indexed_objects(local_rows, is_distributed=ctx.is_distributed)
+        seq_bits: list[float] = []
+        seq_lens: list[int] = []
+        k_packed_list: list[int] = []
+        cal = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 37)
+        per_seq_z: list[np.ndarray] = []
+        per_seq_y: list[np.ndarray] = []
+        for _seq_i, (s_bit, s_len, k_used, z_np, y_np) in gathered:
+            seq_bits.append(float(s_bit))
+            seq_lens.append(int(s_len))
+            k_packed_list.append(int(k_used))
+            per_seq_z.append(z_np)
+            per_seq_y.append(y_np)
+            cal.add(z_np, y_np)
 
         z, y, w = cal.finalize()
         summary = summarize_scored_sequences(seq_bits, seq_lens, logits_20=z, targets_20=y, weights=w)
@@ -1472,11 +1529,15 @@ def evaluate_msa_depth_sweep_panel(
     identity_threshold: float = NEFF_IDENTITY_THRESHOLD,
     bootstrap_draws: int = DEFAULT_BOOTSTRAP_DRAWS,
     bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate MSA context across $D \\in \\{0, 1, 4, 16, 64\\}$ for ``empty (M=1)``, ``col_align=on``, ``col_align=off``, and ``shuffled_cross_family``."""
     if not records:
         return {"n_queries": 0, "depths": {}}
 
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
+    dist_kw = _panmodal_optional_dist_kwargs(evaluator.score_queries_with_msa, ctx)
     mismatched_pool = build_mismatched_msa_controls(records, seed=eval_seed + 501)
     rec_ids = [r.record_id for r in records]
     queries = [r.sequence for r in records]
@@ -1490,6 +1551,7 @@ def evaluate_msa_depth_sweep_panel(
         max_homologs=0,
         eval_seed=eval_seed,
         max_calibration_positions=max_calibration_positions,
+        **dist_kw,
     )
 
     by_depth: dict[str, Any] = {}
@@ -1532,6 +1594,7 @@ def evaluate_msa_depth_sweep_panel(
             max_homologs=d,
             eval_seed=eval_seed,
             max_calibration_positions=max_calibration_positions,
+            **dist_kw,
         )
         col_off_res = evaluator.score_queries_with_msa(
             rec_ids,
@@ -1542,6 +1605,7 @@ def evaluate_msa_depth_sweep_panel(
             max_homologs=d,
             eval_seed=eval_seed,
             max_calibration_positions=max_calibration_positions,
+            **dist_kw,
         )
         shuf_res = evaluator.score_queries_with_msa(
             rec_ids,
@@ -1552,6 +1616,7 @@ def evaluate_msa_depth_sweep_panel(
             max_homologs=d,
             eval_seed=eval_seed,
             max_calibration_positions=max_calibration_positions,
+            **dist_kw,
         )
 
         aligned_contrast = compute_panmodal_b_ext_contrast(
@@ -1610,11 +1675,15 @@ def evaluate_msa_b_ext_panel(
     eval_seed: int = 20261129,
     max_calibration_positions: int = 65_536,
     identity_threshold: float = NEFF_IDENTITY_THRESHOLD,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Run complete Modality A MSA $b_{\\mathrm{ext}}(Z)$ audit (natural strata + controlled $N_{\\mathrm{eff}}$ ladder)."""
     if not records:
         raise ValueError("Cannot evaluate MSA b_ext on an empty record list")
 
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
+    dist_kw = _panmodal_optional_dist_kwargs(evaluator.score_queries_with_msa, ctx)
     mismatched_pool = build_mismatched_msa_controls(records, seed=eval_seed + 501)
 
     # 1. Single-sequence query-only baseline (N_eff = 1, Z = \varnothing) computed ONCE for all queries.
@@ -1627,6 +1696,7 @@ def evaluate_msa_b_ext_panel(
         [() for _ in records],
         eval_seed=eval_seed,
         max_calibration_positions=max_calibration_positions,
+        **dist_kw,
     )
     empty_bits_by_id = dict(zip(empty_res.record_ids, empty_res.seq_bits))
     empty_len_by_id = dict(zip(empty_res.record_ids, empty_res.seq_lengths))
@@ -1661,7 +1731,13 @@ def evaluate_msa_b_ext_panel(
             g_shuf_rw = [mismatched_pool[r.record_id][1][: len(rw)] for r, rw in zip(g_recs, g_rw)]
 
             cond_res = evaluator.score_queries_with_msa(
-                g_ids, g_qs, g_al, g_rw, eval_seed=eval_seed, max_calibration_positions=max_calibration_positions
+                g_ids,
+                g_qs,
+                g_al,
+                g_rw,
+                eval_seed=eval_seed,
+                max_calibration_positions=max_calibration_positions,
+                **dist_kw,
             )
             shuf_res = evaluator.score_queries_with_msa(
                 g_ids,
@@ -1670,6 +1746,7 @@ def evaluate_msa_b_ext_panel(
                 g_shuf_rw,
                 eval_seed=eval_seed,
                 max_calibration_positions=max_calibration_positions,
+                **dist_kw,
             )
             # Re-score empty strictly on g_recs so Eq. (3b) calibration matches the exact stratum subset!
             emp_sub = evaluator.score_queries_with_msa(
@@ -1679,6 +1756,7 @@ def evaluate_msa_b_ext_panel(
                 [() for _ in g_recs],
                 eval_seed=eval_seed,
                 max_calibration_positions=max_calibration_positions,
+                **dist_kw,
             )
             contrast = compute_panmodal_b_ext_contrast(cond_res, empty=emp_sub, shuffled=shuf_res)
             contrast["mean_neff"] = nullable_float(float(np.mean([r.neff_full for r in g_recs])))
@@ -1748,6 +1826,7 @@ def evaluate_msa_b_ext_panel(
                 sub_rw,
                 eval_seed=eval_seed,
                 max_calibration_positions=max_calibration_positions,
+                **dist_kw,
             )
             shuf_res = evaluator.score_queries_with_msa(
                 sub_ids,
@@ -1756,6 +1835,7 @@ def evaluate_msa_b_ext_panel(
                 sub_shuf_rw,
                 eval_seed=eval_seed,
                 max_calibration_positions=max_calibration_positions,
+                **dist_kw,
             )
             emp_sub = evaluator.score_queries_with_msa(
                 sub_ids,
@@ -1764,6 +1844,7 @@ def evaluate_msa_b_ext_panel(
                 [() for _ in sub_ids],
                 eval_seed=eval_seed,
                 max_calibration_positions=max_calibration_positions,
+                **dist_kw,
             )
             contrast = compute_panmodal_b_ext_contrast(cond_res, empty=emp_sub, shuffled=shuf_res)
             contrast["target_neff_range"] = [lo, hi]
@@ -1788,6 +1869,8 @@ def evaluate_msa_b_ext_panel(
         eval_seed=eval_seed,
         max_calibration_positions=max_calibration_positions,
         identity_threshold=identity_threshold,
+        rank=ctx.rank,
+        world_size=ctx.world_size,
     )
     return report
 
@@ -2397,6 +2480,8 @@ class BaseTagBExtEvaluator:
         mode: str,  # "true" | "empty" | "shuffled"
         eval_seed: int = 20261129,
         max_calibration_positions: int = 65_536,
+        rank: int | None = None,
+        world_size: int | None = None,
     ) -> ScoredSetResult:
         raise NotImplementedError
 
@@ -2461,16 +2546,19 @@ class GenericPrefixTagCausalBExtEvaluator(BaseTagBExtEvaluator):
         mode: str,
         eval_seed: int = 20261129,
         max_calibration_positions: int = 65_536,
+        rank: int | None = None,
+        world_size: int | None = None,
     ) -> ScoredSetResult:
         if mode not in ("true", "empty", "shuffled"):
             raise ValueError(f"Unsupported tag mode {mode!r}; expected true, empty, or shuffled")
-        seq_bits: list[float] = []
-        seq_lens: list[int] = []
-        rec_ids: list[str] = []
-        cal = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 43)
+        ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
+        costs = [float(max(1, len(r.sequence))) for r in records]
+        my_indices = lpt_partition_indices(costs, rank=ctx.rank, world_size=ctx.world_size)
+        local_rows: list[tuple[int, tuple[str, float, int, np.ndarray, np.ndarray]]] = []
 
         with _precision_ctx(self.device, self.dtype):
-            for rec in records:
+            for seq_i in my_indices:
+                rec = records[seq_i]
                 prefix_ids = [int(x) for x in self.encode_prefix_fn(rec, mode)]
                 q_ids = [self.aa_to_id[ch] for ch in rec.sequence]
                 max_q = self.max_positions - len(prefix_ids)
@@ -2502,10 +2590,29 @@ class GenericPrefixTagCausalBExtEvaluator(BaseTagBExtEvaluator):
                 y_t = torch.as_tensor(y_np, dtype=torch.long, device=self.device)
                 ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
 
-                rec_ids.append(rec.record_id)
-                seq_bits.append(float(ce_bits.mean().item()))
-                seq_lens.append(len(scored_seq))
-                cal.add(z20.detach().cpu().numpy(), y_np)
+                local_rows.append(
+                    (
+                        seq_i,
+                        (
+                            rec.record_id,
+                            float(ce_bits.mean().item()),
+                            len(scored_seq),
+                            z20.detach().cpu().numpy(),
+                            y_np,
+                        ),
+                    )
+                )
+
+        gathered = gather_indexed_objects(local_rows, is_distributed=ctx.is_distributed)
+        seq_bits: list[float] = []
+        seq_lens: list[int] = []
+        rec_ids: list[str] = []
+        cal = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 43)
+        for _seq_i, (r_id, s_bit, s_len, z_np, y_np) in gathered:
+            rec_ids.append(r_id)
+            seq_bits.append(float(s_bit))
+            seq_lens.append(int(s_len))
+            cal.add(z_np, y_np)
 
         z, y, w = cal.finalize()
         summary = summarize_scored_sequences(seq_bits, seq_lens, logits_20=z, targets_20=y, weights=w)
@@ -2518,20 +2625,37 @@ def evaluate_tag_b_ext_panel(
     *,
     eval_seed: int = 20261129,
     max_calibration_positions: int = 65_536,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate Modality B tag/environment conditioning overall and per stratum."""
     if not records:
         raise ValueError("Cannot evaluate tag b_ext on an empty record list")
 
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
+    dist_kw = _panmodal_optional_dist_kwargs(evaluator.score_records, ctx)
+
     def _run_subset(sub: Sequence[TagConditionRecord]) -> dict[str, Any]:
         true_res = evaluator.score_records(
-            sub, mode="true", eval_seed=eval_seed, max_calibration_positions=max_calibration_positions
+            sub,
+            mode="true",
+            eval_seed=eval_seed,
+            max_calibration_positions=max_calibration_positions,
+            **dist_kw,
         )
         empty_res = evaluator.score_records(
-            sub, mode="empty", eval_seed=eval_seed, max_calibration_positions=max_calibration_positions
+            sub,
+            mode="empty",
+            eval_seed=eval_seed,
+            max_calibration_positions=max_calibration_positions,
+            **dist_kw,
         )
         shuf_res = evaluator.score_records(
-            sub, mode="shuffled", eval_seed=eval_seed, max_calibration_positions=max_calibration_positions
+            sub,
+            mode="shuffled",
+            eval_seed=eval_seed,
+            max_calibration_positions=max_calibration_positions,
+            **dist_kw,
         )
         return compute_panmodal_b_ext_contrast(true_res, empty=empty_res, shuffled=shuf_res)
 
@@ -2724,15 +2848,23 @@ def evaluate_3d_shuffled_backfill(
     n_mdm_strata: int = DEFAULT_MDM_STRATA,
     max_panel_per_group: int = 0,
     eval_seed: int = 20261129,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Run paired true-3D, null-3D (when supported), and shuffled-3D evaluation on ``paired_3d_panel``."""
     from src.capability.open_model_audit.evaluators import load_open_audit_evaluator
 
     t0 = time.monotonic()
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
+    eff_device = (
+        f"cuda:{ctx.local_rank}"
+        if (device == "auto" and ctx.world_size > 1 and torch.cuda.is_available())
+        else device
+    )
     ev = load_open_audit_evaluator(
         model_spec,
         family=family,
-        device=device,
+        device=eff_device,
         dtype=dtype,
         model_root=model_root,
     )
@@ -2750,6 +2882,7 @@ def evaluate_3d_shuffled_backfill(
 
     coords_true = {r.coords_key: bundle.load_coords(r.coords_key) for r in panel}
     shuf_panel, coords_shuf = build_shuffled_3d_panel(panel, coords_true, seed=eval_seed + 777)
+    dist_kw = _panmodal_optional_dist_kwargs(ev.evaluate_3d_panel, ctx)
 
     true_res = ev.evaluate_3d_panel(
         panel,
@@ -2759,6 +2892,7 @@ def evaluate_3d_shuffled_backfill(
         n_loo_probes=n_loo_probes,
         n_mdm_strata=n_mdm_strata,
         eval_seed=eval_seed,
+        **dist_kw,
     )
     shuf_res = ev.evaluate_3d_panel(
         shuf_panel,
@@ -2768,6 +2902,7 @@ def evaluate_3d_shuffled_backfill(
         n_loo_probes=n_loo_probes,
         n_mdm_strata=n_mdm_strata,
         eval_seed=eval_seed,
+        **dist_kw,
     )
 
     def _extract_contrasts(true_node: Mapping[str, Any], shuf_node: Mapping[str, Any]) -> dict[str, Any]:
@@ -3091,6 +3226,8 @@ def evaluate_esm3_non3d_tracks(
     n_mdm_strata: int = DEFAULT_MDM_STRATA,
     max_panel_per_group: int = 0,
     eval_seed: int = 20261129,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate ESM-3 non-3D input tracks (``ss8``, ``sasa``, ``function``) vs empty and shuffled controls."""
     from esm.sdk.api import ESMProtein, FunctionAnnotation  # type: ignore
@@ -3099,10 +3236,16 @@ def evaluate_esm3_non3d_tracks(
     from src.capability.open_model_audit.evaluators import load_open_audit_evaluator
 
     t0 = time.monotonic()
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
+    eff_device = (
+        f"cuda:{ctx.local_rank}"
+        if (device == "auto" and ctx.world_size > 1 and torch.cuda.is_available())
+        else device
+    )
     ev = load_open_audit_evaluator(
         model_spec,
         family="esm3",
-        device=device,
+        device=eff_device,
         dtype=dtype,
         model_root=model_root,
     )
@@ -3122,17 +3265,21 @@ def evaluate_esm3_non3d_tracks(
         mode: str,
         n_steps: int,
     ) -> ScoredSetResult:
-        seq_bits: list[float] = []
         seq_lens: list[int] = [len(s) for s in seqs]
-        cal = _CalibrationBuffer(seed=eval_seed + 61)
+        my_indices = lpt_partition_indices(
+            [float(max(1, ln)) for ln in seq_lens], rank=ctx.rank, world_size=ctx.world_size
+        )
         kwarg_name = {
             "ss8": "ss8_tokens",
             "sasa": "sasa_tokens",
             "function": "function_tokens",
         }[track_name]
 
+        local_rows: list[tuple[int, tuple[float, np.ndarray, np.ndarray, np.ndarray]]] = []
         with esm3_autocast_ctx():
-            for seq_i, (seq, tr_tok) in enumerate(zip(seqs, track_tensors)):
+            for seq_i in my_indices:
+                seq = seqs[seq_i]
+                tr_tok = track_tensors[seq_i]
                 seq_len = len(seq)
                 pt_seq = esm3_model.encode(ESMProtein(sequence=seq))
                 base_seq = pt_seq.sequence.to(esm3_device)
@@ -3140,6 +3287,9 @@ def evaluate_esm3_non3d_tracks(
                 if tr_tok is not None:
                     cond_kw[kwarg_name] = tr_tok.to(esm3_device).unsqueeze(0)
                 step_bits: list[float] = []
+                seq_z_parts: list[np.ndarray] = []
+                seq_y_parts: list[np.ndarray] = []
+                seq_w_parts: list[np.ndarray] = []
                 for step in range(n_steps):
                     if mode == "mlm_15":
                         m = deterministic_fixed_rate_mask(
@@ -3161,8 +3311,27 @@ def evaluate_esm3_non3d_tracks(
                     ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
                     step_bits.append(float(ce_bits.mean().item()))
                     w_site = np.full(len(pos), float(seq_len) / float(n_steps * len(pos)), dtype=np.float64)
-                    cal.add(z20.detach().cpu().numpy(), y_np, weights=w_site)
-                seq_bits.append(float(np.mean(step_bits)))
+                    seq_z_parts.append(z20.detach().cpu().numpy())
+                    seq_y_parts.append(y_np)
+                    seq_w_parts.append(w_site)
+                local_rows.append(
+                    (
+                        seq_i,
+                        (
+                            float(np.mean(step_bits)),
+                            np.concatenate(seq_z_parts, axis=0),
+                            np.concatenate(seq_y_parts, axis=0),
+                            np.concatenate(seq_w_parts, axis=0),
+                        ),
+                    )
+                )
+
+        gathered = gather_indexed_objects(local_rows, is_distributed=ctx.is_distributed)
+        seq_bits: list[float] = []
+        cal = _CalibrationBuffer(seed=eval_seed + 61)
+        for _seq_i, (s_bit, s_z, s_y, s_w) in gathered:
+            seq_bits.append(float(s_bit))
+            cal.add(s_z, s_y, weights=s_w)
 
         z, y, w = cal.finalize()
         summary = summarize_scored_sequences(seq_bits, seq_lens, logits_20=z, targets_20=y, weights=w)
@@ -3183,11 +3352,14 @@ def evaluate_esm3_non3d_tracks(
     for tr in tracks:
         tr_low = tr.strip().lower()
         if tr_low in ("ss8", "sasa"):
-            rec_ids: list[str] = []
-            seqs: list[str] = []
-            true_toks: list[torch.Tensor] = []
-            shuf_toks: list[torch.Tensor] = []
-            for r in panel:
+            my_p_indices = lpt_partition_indices(
+                [float(max(1, len(r.sequence))) for r in panel],
+                rank=ctx.rank,
+                world_size=ctx.world_size,
+            )
+            local_enc: list[tuple[int, tuple[str, str, np.ndarray]]] = []
+            for p_idx in my_p_indices:
+                r = panel[p_idx]
                 coords_4 = bundle.load_coords(r.coords_key)
                 atom37 = _coords_ncaco_to_atom37(coords_4)
                 chain = ProteinChain.from_backbone_atom_coordinates(
@@ -3203,25 +3375,36 @@ def evaluate_esm3_non3d_tracks(
                         ss_map = {"a": "H", "b": "E", "c": "C"}
                         ss8_str = "".join(ss_map.get(str(x), "C") for x in sse)
                     if len(ss8_str) != len(r.sequence):
+                        del atom37
                         continue
                     pt = esm3_model.encode(ESMProtein(sequence=r.sequence, secondary_structure=ss8_str))
-                    t_true = pt.secondary_structure.detach().cpu()
+                    t_true_np = pt.secondary_structure.detach().cpu().numpy()
                 else:
                     sasa_arr = [float(x) if np.isfinite(x) else None for x in chain.sasa()]
                     if len(sasa_arr) != len(r.sequence):
+                        del atom37
                         continue
                     pt = esm3_model.encode(ESMProtein(sequence=r.sequence, sasa=sasa_arr))
-                    t_true = pt.sasa.detach().cpu()
+                    t_true_np = pt.sasa.detach().cpu().numpy()
+                local_enc.append((p_idx, (r.record_id, r.sequence, t_true_np)))
+                del atom37
+
+            gathered_enc = gather_indexed_objects(local_enc, is_distributed=ctx.is_distributed)
+            rec_ids: list[str] = []
+            seqs: list[str] = []
+            true_toks: list[torch.Tensor] = []
+            shuf_toks: list[torch.Tensor] = []
+            for _p_idx, (r_id, r_seq, t_true_np) in gathered_enc:
+                t_true = torch.from_numpy(t_true_np)
                 # Permute interior residue tokens [1:-1], preserving BOS/EOS special tokens.
                 t_shuf = t_true.clone()
                 if t_shuf.shape[0] > 2:
                     perm = torch.as_tensor(rng.permutation(t_shuf.shape[0] - 2), dtype=torch.long)
                     t_shuf[1:-1] = t_true[1:-1][perm]
-                rec_ids.append(r.record_id)
-                seqs.append(r.sequence)
+                rec_ids.append(r_id)
+                seqs.append(r_seq)
                 true_toks.append(t_true)
                 shuf_toks.append(t_shuf)
-                del atom37
 
             per_readout: dict[str, Any] = {}
             for r_name, n_st in (("mlm_15", int(n_mlm15_draws)), ("mdm_16", int(n_mdm_strata))):
@@ -3276,11 +3459,14 @@ def evaluate_esm3_non3d_tracks(
                             found.append(w)
                 return list(dict.fromkeys(found))[:16]
 
-            rec_ids = []
-            seqs = []
-            true_toks = []
-            shuf_toks = []
-            for r in f_recs:
+            my_f_indices = lpt_partition_indices(
+                [float(max(1, len(r.sequence))) for r in f_recs],
+                rank=ctx.rank,
+                world_size=ctx.world_size,
+            )
+            local_f: list[tuple[int, tuple[str, str, np.ndarray, np.ndarray]]] = []
+            for f_idx in my_f_indices:
+                r = f_recs[f_idx]
                 seq_len = len(r.sequence)
                 true_labels = _map_to_esm3_labels(r.tag_value)
                 shuf_labels = _map_to_esm3_labels(r.tag_shuffled_value)
@@ -3292,10 +3478,28 @@ def evaluate_esm3_non3d_tracks(
                 pt_shuf = esm3_model.encode(ESMProtein(sequence=r.sequence, function_annotations=fa_shuf))
                 if getattr(pt_true, "function", None) is None or getattr(pt_shuf, "function", None) is None:
                     continue
-                rec_ids.append(r.record_id)
-                seqs.append(r.sequence)
-                true_toks.append(pt_true.function.detach().cpu())
-                shuf_toks.append(pt_shuf.function.detach().cpu())
+                local_f.append(
+                    (
+                        f_idx,
+                        (
+                            r.record_id,
+                            r.sequence,
+                            pt_true.function.detach().cpu().numpy(),
+                            pt_shuf.function.detach().cpu().numpy(),
+                        ),
+                    )
+                )
+
+            gathered_f = gather_indexed_objects(local_f, is_distributed=ctx.is_distributed)
+            rec_ids = []
+            seqs = []
+            true_toks = []
+            shuf_toks = []
+            for _f_idx, (r_id, r_seq, f_true_np, f_shuf_np) in gathered_f:
+                rec_ids.append(r_id)
+                seqs.append(r_seq)
+                true_toks.append(torch.from_numpy(f_true_np))
+                shuf_toks.append(torch.from_numpy(f_shuf_np))
 
             per_readout = {}
             if rec_ids:

@@ -510,6 +510,8 @@ def execute_architecture_run(
                 batch_size=micro_bs,
                 precision=run_spec.precision,
                 mask_rate=run_spec.mask_rate,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
             )
         elif run_spec.pool_type == "synthetic_gt":
             assert synth_slice is not None
@@ -523,6 +525,8 @@ def execute_architecture_run(
                 eval_temperature_calibration=run_spec.eval_temperature_calibration,
                 eval_ddg=eval_ds,
                 eval_layerwise_probes=eval_probes,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
             )
         else:
             assert natural_bundle is not None
@@ -538,6 +542,8 @@ def execute_architecture_run(
                 eval_downstream=eval_ds,
                 eval_proteingym_full=is_final,
                 eval_layerwise_probes=eval_probes,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
             )
         return {
             "epoch": int(epoch_num),
@@ -701,14 +707,20 @@ def execute_architecture_run(
             is_final_ep = epoch == int(run_spec.max_epochs)
 
             if (epoch in eval_epoch_set or is_final_ep) and epoch not in evaluated_epochs:
+                if ctx.rank == 0 and lease_manager is not None and active_lease is not None:
+                    lease_manager.heartbeat(active_lease)
+                    last_heartbeat_time = time.perf_counter()
+                ms_entry = _run_evaluation(
+                    epoch,
+                    is_final=is_final_ep,
+                    train_loss_bits=mean_ep_loss_bits,
+                )
                 if ctx.rank == 0:
-                    ms_entry = _run_evaluation(
-                        epoch,
-                        is_final=is_final_ep,
-                        train_loss_bits=mean_ep_loss_bits,
-                    )
                     milestones.append(ms_entry)
-                    evaluated_epochs.add(epoch)
+                    if lease_manager is not None and active_lease is not None:
+                        lease_manager.heartbeat(active_lease)
+                        last_heartbeat_time = time.perf_counter()
+                evaluated_epochs.add(epoch)
                 if ctx.is_distributed:
                     dist.barrier()
                 _save_ckpt(

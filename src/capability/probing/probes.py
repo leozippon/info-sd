@@ -39,6 +39,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 from scipy.stats import pearsonr, spearmanr
 
+from src.capability.distributed_eval import (
+    all_reduce_sum_f64,
+    broadcast_object_from_rank0,
+    build_canonical_batches,
+    compute_distributed_temperature_calibrated_bits,
+    gather_indexed_objects,
+    lpt_partition_indices,
+    resolve_eval_dist_context,
+    stripe_canonical_batches,
+)
 from src.capability.supply_demand.evaluation import (
     CONTACT_DISTANCE_ANGSTROM,
     NUM_EVAL_STRATA,
@@ -619,12 +629,15 @@ def evaluate_unseen_fold_temperature_calibration(
     precision: str = "bf16",
     n_draws: int = NUM_EVAL_STRATA,
     eval_seed: int = 20261129,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Compute exact Eq. (3b) ``H_unseen_fold``, ``H_cal``, ``T_opt``, and ``Delta_cal`` on ``eval_unseen_fold``."""
     obj = canonical_objective(objective)
     if unseen_fold_store.n_sequences == 0:
         raise ValueError("Cannot evaluate temperature calibration on empty PackedSequenceStore")
 
+    ctx = resolve_eval_dist_context(rank, world_size)
     t0 = time.perf_counter()
     was_training = model.training
     model.eval()
@@ -633,14 +646,16 @@ def evaluate_unseen_fold_temperature_calibration(
 
     order_idx = np.argsort(unseen_fold_store.lengths, kind="mergesort")
     n_seq = unseen_fold_store.n_sequences
+    all_batches = build_canonical_batches(n_seq, batch_size, order_idx=order_idx)
+    my_batches = stripe_canonical_batches(all_batches, rank=ctx.rank, world_size=ctx.world_size)
 
     logits_chunks: list[torch.Tensor] = []
     target_chunks: list[torch.Tensor] = []
     weight_chunks: list[torch.Tensor] = []
 
     try:
-        for start in range(0, n_seq, max(1, int(batch_size))):
-            batch_global_np = order_idx[start : start + int(batch_size)]
+        for cb in my_batches:
+            batch_global_np = cb.indices
             tokens, lengths = unseen_fold_store.collate_indices(
                 batch_global_np, device=device, pad_to_multiple=8
             )
@@ -718,21 +733,57 @@ def evaluate_unseen_fold_temperature_calibration(
         if was_training:
             model.train()
 
-    all_logits = torch.cat(logits_chunks, dim=0)
-    all_targets = torch.cat(target_chunks, dim=0).long()
-    all_weights = torch.cat(weight_chunks, dim=0)
+    if logits_chunks:
+        all_logits = torch.cat(logits_chunks, dim=0)
+        all_targets = torch.cat(target_chunks, dim=0).long()
+        all_weights = torch.cat(weight_chunks, dim=0)
+    else:
+        all_logits = torch.empty((0, VOCAB_AA), dtype=torch.float16)
+        all_targets = torch.empty((0,), dtype=torch.long)
+        all_weights = torch.empty((0,), dtype=torch.float32)
 
     cal_dev = device if device.type == "cuda" and all_logits.numel() <= 100_000_000 else torch.device("cpu")
-    cal = compute_weighted_temperature_calibrated_bits(
-        all_logits.to(cal_dev),
-        all_targets.to(cal_dev),
-        all_weights.to(cal_dev),
-    )
-    return {
+    if ctx.world_size > 1:
+        n_eval_tokens = int(
+            round(
+                float(
+                    all_reduce_sum_f64(
+                        [float(all_targets.numel())],
+                        device=device,
+                        is_distributed=ctx.is_distributed,
+                    )[0]
+                )
+            )
+        )
+        raw_cal = compute_distributed_temperature_calibrated_bits(
+            all_logits.to(cal_dev),
+            all_targets.to(cal_dev),
+            weights=all_weights.to(cal_dev),
+            device=device,
+            is_distributed=ctx.is_distributed,
+        )
+        cal = {
+            "H_raw": float(raw_cal["raw_bits_per_tok"]),
+            "H_cal": float(raw_cal["calibrated_bits_per_tok"]),
+            "T_opt": float(raw_cal["optimal_temperature"]),
+            "Delta_cal": float(raw_cal["Delta_cal"]),
+            "raw_bits_per_tok": float(raw_cal["raw_bits_per_tok"]),
+            "calibrated_bits_per_tok": float(raw_cal["calibrated_bits_per_tok"]),
+            "optimal_temperature": float(raw_cal["optimal_temperature"]),
+            "calibration_excess_bits": float(raw_cal["calibration_excess_bits"]),
+        }
+    else:
+        n_eval_tokens = int(all_targets.numel())
+        cal = compute_weighted_temperature_calibrated_bits(
+            all_logits.to(cal_dev),
+            all_targets.to(cal_dev),
+            all_weights.to(cal_dev),
+        )
+    out = {
         "objective": obj,
         "n_sequences": int(n_seq),
         "total_residues": int(unseen_fold_store.total_tokens),
-        "n_eval_tokens": int(all_targets.numel()),
+        "n_eval_tokens": int(n_eval_tokens),
         "H_unseen_fold": float(cal["H_raw"]),
         "H_unseen_fold_cal": float(cal["H_cal"]),
         "H_cal": float(cal["H_cal"]),
@@ -741,6 +792,7 @@ def evaluate_unseen_fold_temperature_calibration(
         **cal,
         "eval_wall_sec": float(time.perf_counter() - t0),
     }
+    return broadcast_object_from_rank0(out, is_distributed=ctx.is_distributed)
 
 
 # --------------------------------------------------------------------------- #
@@ -887,6 +939,8 @@ def evaluate_megascale_layerwise_probe(
     lambdas: Sequence[float] = DEFAULT_RIDGE_LAMBDAS,
     n_cv_folds: int = 5,
     feature_storage_dtype: np.dtype[Any] | type[np.floating[Any]] = np.float16,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Run Probe 1 (MegaScale ddG layerwise Ridge) + raw & temperature-calibrated zero-shot baselines.
 
@@ -895,6 +949,7 @@ def evaluate_megascale_layerwise_probe(
     and evaluates out-of-fold on ``unseen_fold_natural`` and ``de_novo_design`` WTs.
     """
     t0 = time.perf_counter()
+    ctx = resolve_eval_dist_context(rank, world_size)
     obj = canonical_objective(objective if objective is not None else model.objective)
     n_taps = len(model.blocks) + 2
     layer_names = get_layer_names(len(model.blocks))
@@ -929,24 +984,32 @@ def evaluate_megascale_layerwise_probe(
     if total_variants == 0:
         raise ValueError("No valid MegaScale variants found for selected strata")
 
-    feat_buffers = [
-        np.empty((total_variants, feat_dim), dtype=feature_storage_dtype)
-        for _ in range(n_taps)
-    ]
-    targets_all = np.empty(total_variants, dtype=np.float64)
-    wt_idx_all = np.empty(total_variants, dtype=np.int64)
     wt_strata = [d["stratum"] for d in selected_domains]
+    dom_costs = [
+        float(len(d["variants"]) * max(1, len(d["wildtype"])))
+        for d in selected_domains
+    ]
+    my_wt_indices = lpt_partition_indices(dom_costs, rank=ctx.rank, world_size=ctx.world_size)
 
-    zs_primary_raw = np.empty(total_variants, dtype=np.float64)
-    zs_primary_cal = np.empty(total_variants, dtype=np.float64)
-    zs_wtmarg_raw = np.empty(total_variants, dtype=np.float64) if obj != "ar" else None
-    zs_wtmarg_cal = np.empty(total_variants, dtype=np.float64) if obj != "ar" else None
+    local_wt_payloads: list[
+        tuple[
+            int,
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray | None,
+                np.ndarray | None,
+            ],
+        ]
+    ] = []
 
     was_training = model.training
     model.eval()
-    cursor = 0
     try:
-        for wt_i, dom in enumerate(selected_domains):
+        for wt_i in my_wt_indices:
+            dom = selected_domains[wt_i]
             wt_enc = encode_aa_sequence(dom["wildtype"])
             L = int(wt_enc.size)
             variants = dom["variants"]
@@ -956,6 +1019,12 @@ def evaluate_megascale_layerwise_probe(
             wt_ids = np.asarray([AA_TO_ID[str(v[1])] for v in variants], dtype=np.int64)
             mut_ids = np.asarray([AA_TO_ID[str(v[2])] for v in variants], dtype=np.int64)
             y_arr = np.asarray([float(v[3]) for v in variants], dtype=np.float64)
+
+            dom_feats = np.empty((n_taps, n_var, feat_dim), dtype=feature_storage_dtype)
+            zs_p_raw_w = np.empty(n_var, dtype=np.float64)
+            zs_p_cal_w = np.empty(n_var, dtype=np.float64)
+            zs_w_raw_w = np.empty(n_var, dtype=np.float64) if obj != "ar" else None
+            zs_w_cal_w = np.empty(n_var, dtype=np.float64) if obj != "ar" else None
 
             # 1) Forward pass on WT sequence
             wt_tok_t = torch.from_numpy(wt_enc).unsqueeze(0).to(device=device, dtype=torch.long)
@@ -987,13 +1056,9 @@ def evaluate_megascale_layerwise_probe(
             else:
                 wt_lp_raw = F.log_softmax(wt_logits[0].float(), dim=-1).cpu().numpy()
                 wt_lp_cal = F.log_softmax(wt_logits[0].float() * inv_t, dim=-1).cpu().numpy()
-                assert zs_wtmarg_raw is not None and zs_wtmarg_cal is not None
-                zs_wtmarg_raw[cursor : cursor + n_var] = (
-                    wt_lp_raw[pos_arr, mut_ids] - wt_lp_raw[pos_arr, wt_ids]
-                )
-                zs_wtmarg_cal[cursor : cursor + n_var] = (
-                    wt_lp_cal[pos_arr, mut_ids] - wt_lp_cal[pos_arr, wt_ids]
-                )
+                assert zs_w_raw_w is not None and zs_w_cal_w is not None
+                zs_w_raw_w[:] = wt_lp_raw[pos_arr, mut_ids] - wt_lp_raw[pos_arr, wt_ids]
+                zs_w_cal_w[:] = wt_lp_cal[pos_arr, mut_ids] - wt_lp_cal[pos_arr, wt_ids]
                 uniq_pos = np.unique(pos_arr)
                 pos_to_idx = {int(p): i for i, p in enumerate(uniq_pos)}
                 mm_raw_lp, mm_cal_lp = _score_mlm_masked_marginals_with_temp(
@@ -1005,12 +1070,8 @@ def evaluate_megascale_layerwise_probe(
                     temperature=optimal_temperature,
                 )
                 mapped = np.asarray([pos_to_idx[int(p)] for p in pos_arr], dtype=np.int64)
-                zs_primary_raw[cursor : cursor + n_var] = (
-                    mm_raw_lp[mapped, mut_ids] - mm_raw_lp[mapped, wt_ids]
-                )
-                zs_primary_cal[cursor : cursor + n_var] = (
-                    mm_cal_lp[mapped, mut_ids] - mm_cal_lp[mapped, wt_ids]
-                )
+                zs_p_raw_w[:] = mm_raw_lp[mapped, mut_ids] - mm_raw_lp[mapped, wt_ids]
+                zs_p_cal_w[:] = mm_cal_lp[mapped, mut_ids] - mm_cal_lp[mapped, wt_ids]
 
             # 2) Forward pass on all single-mutant sequences of this WT directly on GPU (0 pad!)
             pos_all_t = torch.from_numpy(pos_arr).to(device=device, dtype=torch.long)
@@ -1046,9 +1107,7 @@ def evaluate_megascale_layerwise_probe(
                     stacked_feats[tap, :, :d_model] = d_site
                     stacked_feats[tap, :, d_model:] = d_mean
 
-                feats_np = stacked_feats.cpu().numpy()
-                for tap in range(n_taps):
-                    feat_buffers[tap][cursor + s : cursor + e] = feats_np[tap]
+                dom_feats[:, s:e, :] = stacked_feats.cpu().numpy()
 
                 if obj == "ar":
                     assert mut_logits is not None
@@ -1058,165 +1117,200 @@ def evaluate_megascale_layerwise_probe(
                     nll_cal = F.cross_entropy(
                         (mut_logits.float() * inv_t).transpose(1, 2), tok_b, reduction="none"
                     ).to(torch.float64).sum(dim=-1)
-                    zs_primary_raw[cursor + s : cursor + e] = wt_nll_raw - nll_raw.cpu().numpy()
-                    zs_primary_cal[cursor + s : cursor + e] = wt_nll_cal - nll_cal.cpu().numpy()
+                    zs_p_raw_w[s:e] = wt_nll_raw - nll_raw.cpu().numpy()
+                    zs_p_cal_w[s:e] = wt_nll_cal - nll_cal.cpu().numpy()
 
-            targets_all[cursor : cursor + n_var] = y_arr
-            wt_idx_all[cursor : cursor + n_var] = wt_i
-            cursor += n_var
+            local_wt_payloads.append(
+                (wt_i, (dom_feats, y_arr, zs_p_raw_w, zs_p_cal_w, zs_w_raw_w, zs_w_cal_w))
+            )
     finally:
         if was_training:
             model.train()
 
+    gathered_wt_payloads = gather_indexed_objects(
+        local_wt_payloads, is_distributed=ctx.is_distributed
+    )
     t_extract = time.perf_counter() - t0
 
-    # Partition strictly into train_stratum vs held-out strata
-    train_wt_ids = [i for i, st in enumerate(wt_strata) if st == str(train_stratum)]
-    if not train_wt_ids:
-        raise ValueError(f"No MegaScale WTs found in train_stratum={train_stratum!r}")
-    train_mask = np.isin(wt_idx_all, train_wt_ids)
-    y_train = targets_all[train_mask]
-    g_train = wt_idx_all[train_mask]
+    result: dict[str, Any] | None = None
+    if ctx.is_rank0:
+        feat_buffers = [
+            np.empty((total_variants, feat_dim), dtype=feature_storage_dtype)
+            for _ in range(n_taps)
+        ]
+        targets_all = np.empty(total_variants, dtype=np.float64)
+        wt_idx_all = np.empty(total_variants, dtype=np.int64)
+        zs_primary_raw = np.empty(total_variants, dtype=np.float64)
+        zs_primary_cal = np.empty(total_variants, dtype=np.float64)
+        zs_wtmarg_raw = np.empty(total_variants, dtype=np.float64) if obj != "ar" else None
+        zs_wtmarg_cal = np.empty(total_variants, dtype=np.float64) if obj != "ar" else None
 
-    # Zero-shot raw & temperature-calibrated baselines
-    zeroshot_raw_strata = _summarize_megascale_predictions(
-        zs_primary_raw,
-        targets_all,
-        wt_idx_all,
-        wt_strata,
-        affine_calibrate_from_mask=train_mask,
-    )
-    zeroshot_cal_strata = _summarize_megascale_predictions(
-        zs_primary_cal,
-        targets_all,
-        wt_idx_all,
-        wt_strata,
-        affine_calibrate_from_mask=train_mask,
-    )
-    zeroshot_block: dict[str, Any] = {
-        "scoring_method": "exact_delta_logp" if obj == "ar" else "masked_marginal",
-        "optimal_temperature_used": float(optimal_temperature),
-        "raw": zeroshot_raw_strata,
-        "temperature_calibrated": zeroshot_cal_strata,
-    }
-    if zs_wtmarg_raw is not None and zs_wtmarg_cal is not None:
-        zeroshot_block["wt_marginal_raw"] = _summarize_megascale_predictions(
-            zs_wtmarg_raw,
+        cursor = 0
+        for wt_i, (dom_feats, y_arr, zs_p_raw_w, zs_p_cal_w, zs_w_raw_w, zs_w_cal_w) in gathered_wt_payloads:
+            n_var = int(y_arr.size)
+            for tap in range(n_taps):
+                feat_buffers[tap][cursor : cursor + n_var] = dom_feats[tap]
+            targets_all[cursor : cursor + n_var] = y_arr
+            wt_idx_all[cursor : cursor + n_var] = int(wt_i)
+            zs_primary_raw[cursor : cursor + n_var] = zs_p_raw_w
+            zs_primary_cal[cursor : cursor + n_var] = zs_p_cal_w
+            if zs_wtmarg_raw is not None and zs_wtmarg_cal is not None:
+                assert zs_w_raw_w is not None and zs_w_cal_w is not None
+                zs_wtmarg_raw[cursor : cursor + n_var] = zs_w_raw_w
+                zs_wtmarg_cal[cursor : cursor + n_var] = zs_w_cal_w
+            cursor += n_var
+
+        # Partition strictly into train_stratum vs held-out strata
+        train_wt_ids = [i for i, st in enumerate(wt_strata) if st == str(train_stratum)]
+        if not train_wt_ids:
+            raise ValueError(f"No MegaScale WTs found in train_stratum={train_stratum!r}")
+        train_mask = np.isin(wt_idx_all, train_wt_ids)
+        y_train = targets_all[train_mask]
+        g_train = wt_idx_all[train_mask]
+
+        # Zero-shot raw & temperature-calibrated baselines
+        zeroshot_raw_strata = _summarize_megascale_predictions(
+            zs_primary_raw,
             targets_all,
             wt_idx_all,
             wt_strata,
             affine_calibrate_from_mask=train_mask,
         )
-        zeroshot_block["wt_marginal_temperature_calibrated"] = _summarize_megascale_predictions(
-            zs_wtmarg_cal,
+        zeroshot_cal_strata = _summarize_megascale_predictions(
+            zs_primary_cal,
             targets_all,
             wt_idx_all,
             wt_strata,
             affine_calibrate_from_mask=train_mask,
         )
-
-    # Fit closed-form Ridge probe per layer strictly on train_stratum WTs
-    t_fit0 = time.perf_counter()
-    per_layer: list[dict[str, Any]] = []
-    uniq_train_wts = sorted(train_wt_ids)
-    eff_cv_folds = min(max(1, int(n_cv_folds)), len(uniq_train_wts))
-    wt_to_fold = {w: idx % eff_cv_folds for idx, w in enumerate(uniq_train_wts)}
-    train_fold_ids = np.asarray([wt_to_fold[int(w)] for w in g_train.tolist()], dtype=np.int64)
-    use_gpu_fit = device.type == "cuda"
-
-    for tap in range(n_taps):
-        x_buf = feat_buffers[tap]
-        if use_gpu_fit and int(train_mask.sum()) > feat_dim and eff_cv_folds >= 2:
-            # Fast GPU FP32->FP64 fold sufficient-statistics Ridge (zero float64 CPU bloat)
-            x_tr_f32 = x_buf[train_mask].astype(np.float32, copy=False)
-            shift_mu = x_tr_f32.mean(axis=0, dtype=np.float64).astype(np.float32)
-            folds = []
-            for f_idx in range(eff_cv_folds):
-                fm = train_fold_ids == f_idx
-                folds.append(
-                    FoldSufficientStats.from_array_fast(
-                        x_tr_f32[fm] - shift_mu[None, :], y_train[fm], device=device
-                    )
-                )
-            fit_res = fit_ridge_from_stats_cv(folds, lambdas=lambdas, device=device)
-            best_lam = float(fit_res["best_lambda"])
-            w_shift = fit_res["weights"]
-            b_shift = float(fit_res["intercept"])
-            w_full = w_shift
-            b_full = float(b_shift - float(np.dot(w_shift, shift_mu.astype(np.float64))))
-
-            # Compute predictions on GPU in chunks
-            preds_eval = np.empty(total_variants, dtype=np.float64)
-            w_t = torch.from_numpy(w_full.astype(np.float32)).to(device=device)
-            for cs in range(0, total_variants, 65_536):
-                ce = min(total_variants, cs + 65_536)
-                xb = torch.from_numpy(x_buf[cs:ce].astype(np.float32, copy=False)).to(device=device)
-                preds_eval[cs:ce] = (xb @ w_t).cpu().numpy().astype(np.float64) + b_full
-
-            # Leakage-free inner-CV OOF predictions for seen_pool_natural
-            total_st = _sum_fold_stats(folds)
-            oof_tr = np.empty(int(train_mask.sum()), dtype=np.float64)
-            for f_idx in range(eff_cv_folds):
-                fm = train_fold_ids == f_idx
-                f_tr = _subtract_fold_stats(total_st, folds[f_idx])
-                w_f, b_f = _solve_ridge_path_from_stats(f_tr, [best_lam], device=device)
-                wf_t = torch.from_numpy(w_f[0].astype(np.float32)).to(device=device)
-                xb = torch.from_numpy((x_tr_f32[fm] - shift_mu[None, :])).to(device=device)
-                oof_tr[fm] = (xb @ wf_t).cpu().numpy().astype(np.float64) + float(b_f[0])
-            preds_eval[train_mask] = oof_tr
-            cv_mse_map = fit_res["cv_mse_by_lambda"]
-        else:
-            x_all = x_buf.astype(np.float64, copy=False)
-            x_tr = x_all[train_mask]
-            fit = fit_ridge_svd_cv(
-                x_tr,
-                y_train,
-                g_train,
-                lambdas=lambdas,
-                n_cv_folds=n_cv_folds,
-                device=device,
-                return_oof_preds=True,
+        zeroshot_block: dict[str, Any] = {
+            "scoring_method": "exact_delta_logp" if obj == "ar" else "masked_marginal",
+            "optimal_temperature_used": float(optimal_temperature),
+            "raw": zeroshot_raw_strata,
+            "temperature_calibrated": zeroshot_cal_strata,
+        }
+        if zs_wtmarg_raw is not None and zs_wtmarg_cal is not None:
+            zeroshot_block["wt_marginal_raw"] = _summarize_megascale_predictions(
+                zs_wtmarg_raw,
+                targets_all,
+                wt_idx_all,
+                wt_strata,
+                affine_calibrate_from_mask=train_mask,
             )
-            preds_all = x_all @ fit["weights"] + float(fit["intercept"])
-            if fit["oof_predictions"] is not None:
-                preds_eval = preds_all.copy()
-                preds_eval[train_mask] = fit["oof_predictions"]
+            zeroshot_block["wt_marginal_temperature_calibrated"] = _summarize_megascale_predictions(
+                zs_wtmarg_cal,
+                targets_all,
+                wt_idx_all,
+                wt_strata,
+                affine_calibrate_from_mask=train_mask,
+            )
+
+        # Fit closed-form Ridge probe per layer strictly on train_stratum WTs
+        t_fit0 = time.perf_counter()
+        per_layer: list[dict[str, Any]] = []
+        uniq_train_wts = sorted(train_wt_ids)
+        eff_cv_folds = min(max(1, int(n_cv_folds)), len(uniq_train_wts))
+        wt_to_fold = {w: idx % eff_cv_folds for idx, w in enumerate(uniq_train_wts)}
+        train_fold_ids = np.asarray([wt_to_fold[int(w)] for w in g_train.tolist()], dtype=np.int64)
+        use_gpu_fit = device.type == "cuda"
+
+        for tap in range(n_taps):
+            x_buf = feat_buffers[tap]
+            if use_gpu_fit and int(train_mask.sum()) > feat_dim and eff_cv_folds >= 2:
+                # Fast GPU FP32->FP64 fold sufficient-statistics Ridge (zero float64 CPU bloat)
+                x_tr_f32 = x_buf[train_mask].astype(np.float32, copy=False)
+                shift_mu = x_tr_f32.mean(axis=0, dtype=np.float64).astype(np.float32)
+                folds = []
+                for f_idx in range(eff_cv_folds):
+                    fm = train_fold_ids == f_idx
+                    folds.append(
+                        FoldSufficientStats.from_array_fast(
+                            x_tr_f32[fm] - shift_mu[None, :], y_train[fm], device=device
+                        )
+                    )
+                fit_res = fit_ridge_from_stats_cv(folds, lambdas=lambdas, device=device)
+                best_lam = float(fit_res["best_lambda"])
+                w_shift = fit_res["weights"]
+                b_shift = float(fit_res["intercept"])
+                w_full = w_shift
+                b_full = float(b_shift - float(np.dot(w_shift, shift_mu.astype(np.float64))))
+
+                # Compute predictions on GPU in chunks
+                preds_eval = np.empty(total_variants, dtype=np.float64)
+                w_t = torch.from_numpy(w_full.astype(np.float32)).to(device=device)
+                for cs in range(0, total_variants, 65_536):
+                    ce = min(total_variants, cs + 65_536)
+                    xb = torch.from_numpy(x_buf[cs:ce].astype(np.float32, copy=False)).to(device=device)
+                    preds_eval[cs:ce] = (xb @ w_t).cpu().numpy().astype(np.float64) + b_full
+
+                # Leakage-free inner-CV OOF predictions for seen_pool_natural
+                total_st = _sum_fold_stats(folds)
+                oof_tr = np.empty(int(train_mask.sum()), dtype=np.float64)
+                for f_idx in range(eff_cv_folds):
+                    fm = train_fold_ids == f_idx
+                    f_tr = _subtract_fold_stats(total_st, folds[f_idx])
+                    w_f, b_f = _solve_ridge_path_from_stats(f_tr, [best_lam], device=device)
+                    wf_t = torch.from_numpy(w_f[0].astype(np.float32)).to(device=device)
+                    xb = torch.from_numpy((x_tr_f32[fm] - shift_mu[None, :])).to(device=device)
+                    oof_tr[fm] = (xb @ wf_t).cpu().numpy().astype(np.float64) + float(b_f[0])
+                preds_eval[train_mask] = oof_tr
+                cv_mse_map = fit_res["cv_mse_by_lambda"]
             else:
-                preds_eval = preds_all
-            best_lam = float(fit["best_lambda"])
-            cv_mse_map = fit["cv_mse_by_lambda"]
+                x_all = x_buf.astype(np.float64, copy=False)
+                x_tr = x_all[train_mask]
+                fit = fit_ridge_svd_cv(
+                    x_tr,
+                    y_train,
+                    g_train,
+                    lambdas=lambdas,
+                    n_cv_folds=n_cv_folds,
+                    device=device,
+                    return_oof_preds=True,
+                )
+                preds_all = x_all @ fit["weights"] + float(fit["intercept"])
+                if fit["oof_predictions"] is not None:
+                    preds_eval = preds_all.copy()
+                    preds_eval[train_mask] = fit["oof_predictions"]
+                else:
+                    preds_eval = preds_all
+                best_lam = float(fit["best_lambda"])
+                cv_mse_map = fit["cv_mse_by_lambda"]
 
-        strata_metrics = _summarize_megascale_predictions(
-            preds_eval, targets_all, wt_idx_all, wt_strata
-        )
-        per_layer.append(
-            {
-                "layer_idx": int(tap),
-                "layer_name": layer_names[tap],
-                "rel_depth": float(tap / max(1, n_taps - 1)),
-                "best_lambda": best_lam,
-                "cv_mse_by_lambda": cv_mse_map,
-                "by_stratum": strata_metrics,
-            }
-        )
+            strata_metrics = _summarize_megascale_predictions(
+                preds_eval, targets_all, wt_idx_all, wt_strata
+            )
+            per_layer.append(
+                {
+                    "layer_idx": int(tap),
+                    "layer_name": layer_names[tap],
+                    "rel_depth": float(tap / max(1, n_taps - 1)),
+                    "best_lambda": best_lam,
+                    "cv_mse_by_lambda": cv_mse_map,
+                    "by_stratum": strata_metrics,
+                }
+            )
 
-    return {
-        "probe": "megascale_ddg_ridge",
-        "objective": obj,
-        "feature_dim": int(feat_dim),
-        "train_stratum": str(train_stratum),
-        "n_train_domains": len(train_wt_ids),
-        "n_train_variants": int(train_mask.sum()),
-        "n_total_domains": len(selected_domains),
-        "n_total_variants": int(total_variants),
-        "max_variants_per_wt": max_variants_per_wt,
-        "lambdas": [float(lam) for lam in lambdas],
-        "zeroshot": zeroshot_block,
-        "layers": per_layer,
-        "extract_wall_sec": float(t_extract),
-        "probe_fit_wall_sec": float(time.perf_counter() - t_fit0),
-        "total_wall_sec": float(time.perf_counter() - t0),
-    }
+        result = {
+            "probe": "megascale_ddg_ridge",
+            "objective": obj,
+            "feature_dim": int(feat_dim),
+            "train_stratum": str(train_stratum),
+            "n_train_domains": len(train_wt_ids),
+            "n_train_variants": int(train_mask.sum()),
+            "n_total_domains": len(selected_domains),
+            "n_total_variants": int(total_variants),
+            "max_variants_per_wt": max_variants_per_wt,
+            "lambdas": [float(lam) for lam in lambdas],
+            "zeroshot": zeroshot_block,
+            "layers": per_layer,
+            "extract_wall_sec": float(t_extract),
+            "probe_fit_wall_sec": float(time.perf_counter() - t_fit0),
+            "total_wall_sec": float(time.perf_counter() - t0),
+        }
+
+    out = broadcast_object_from_rank0(result, is_distributed=ctx.is_distributed)
+    assert out is not None
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -1279,12 +1373,15 @@ def evaluate_contact_layerwise_probe(
     compute_zeroshot: bool = True,
     precomputed_zeroshot: Mapping[str, Any] | None = None,
     pair_chunk_size: int = 16_384,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Run Probe 2 (Unseen-Fold 3D Contact Pairwise 5-fold domain-disjoint Ridge) across all layers."""
     t0 = time.perf_counter()
     if not contact_domains:
         raise ValueError("contact_domains must be non-empty")
 
+    ctx = resolve_eval_dist_context(rank, world_size)
     obj = canonical_objective(objective if objective is not None else model.objective)
     device = next(model.parameters()).device
     n_taps = len(model.blocks) + 2
@@ -1301,6 +1398,8 @@ def evaluate_contact_layerwise_probe(
             batch_size=batch_size,
             precision=precision,
             output_dtype=np.float32,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
     else:
         hidden_by_dom = preextracted_hidden
@@ -1329,13 +1428,15 @@ def evaluate_contact_layerwise_probe(
 
     fold_of = _assign_domain_folds(contact_domains, n_folds=n_folds)
     eff_folds = max(fold_of) + 1
+    dom_costs = [max(1.0, float(labels.size)) for _ii, _jj, labels in dom_pairs]
+    my_dom_indices = lpt_partition_indices(dom_costs, rank=ctx.rank, world_size=ctx.world_size)
 
     t_fit0 = time.perf_counter()
     per_layer: list[dict[str, Any]] = []
     use_gpu_acc = device.type == "cuda"
 
     for tap in range(n_taps):
-        # Accumulate exact per-fold sufficient statistics streaming over domains (zero large RAM copy)
+        # Accumulate exact per-fold sufficient statistics streaming over assigned domains
         if use_gpu_acc:
             fold_n = [0] * eff_folds
             fold_sx = [torch.zeros(feat_dim, dtype=torch.float64, device=device) for _ in range(eff_folds)]
@@ -1346,7 +1447,8 @@ def evaluate_contact_layerwise_probe(
         else:
             folds_cpu = [FoldSufficientStats.empty(feat_dim) for _ in range(eff_folds)]
 
-        for dom_i, (ii, jj, labels) in enumerate(dom_pairs):
+        for dom_i in my_dom_indices:
+            ii, jj, labels = dom_pairs[dom_i]
             n_p = int(labels.size)
             if n_p == 0:
                 continue
@@ -1385,19 +1487,56 @@ def evaluate_contact_layerwise_probe(
         else:
             folds_stats = folds_cpu
 
-        # Outer 5-fold domain-disjoint CV with exact inner CV over remaining 4 folds
-        fold_models: list[tuple[np.ndarray, float, float]] = []
-        for f_out in range(eff_folds):
-            train_folds = [folds_stats[f] for f in range(eff_folds) if f != f_out and folds_stats[f].n > 0]
-            if not train_folds:
-                train_folds = [folds_stats[f_out]]
-            fit = fit_ridge_from_stats_cv(train_folds, lambdas=lambdas, device=device)
-            fold_models.append((fit["weights"], float(fit["intercept"]), float(fit["best_lambda"])))
+        if ctx.is_distributed:
+            reduced_folds: list[FoldSufficientStats] = []
+            for st in folds_stats:
+                scalars = all_reduce_sum_f64(
+                    [float(st.n), float(st.sum_y), float(st.sum_y2)],
+                    device=device,
+                    is_distributed=ctx.is_distributed,
+                )
+                sum_x = all_reduce_sum_f64(
+                    st.sum_x, device=device, is_distributed=ctx.is_distributed
+                )
+                sum_xy = all_reduce_sum_f64(
+                    st.sum_xy, device=device, is_distributed=ctx.is_distributed
+                )
+                gram_x = all_reduce_sum_f64(
+                    st.gram_x, device=device, is_distributed=ctx.is_distributed
+                )
+                reduced_folds.append(
+                    FoldSufficientStats(
+                        n=int(round(float(scalars[0]))),
+                        sum_x=sum_x,
+                        gram_x=gram_x,
+                        sum_xy=sum_xy,
+                        sum_y=float(scalars[1]),
+                        sum_y2=float(scalars[2]),
+                    )
+                )
+            folds_stats = reduced_folds
 
-        # Score each held-out domain using its out-of-fold linear classifier
-        sep6_rows: list[dict[str, float]] = []
-        sep24_rows: list[dict[str, float]] = []
-        for dom_i, (ii, jj, labels) in enumerate(dom_pairs):
+        # Outer 5-fold domain-disjoint CV with exact inner CV over remaining 4 folds
+        fold_models_opt: list[tuple[np.ndarray, float, float]] | None = None
+        if ctx.is_rank0:
+            fold_models_r0: list[tuple[np.ndarray, float, float]] = []
+            for f_out in range(eff_folds):
+                train_folds = [folds_stats[f] for f in range(eff_folds) if f != f_out and folds_stats[f].n > 0]
+                if not train_folds:
+                    train_folds = [folds_stats[f_out]]
+                fit = fit_ridge_from_stats_cv(train_folds, lambdas=lambdas, device=device)
+                fold_models_r0.append((fit["weights"], float(fit["intercept"]), float(fit["best_lambda"])))
+            fold_models_opt = fold_models_r0
+        fold_models: list[tuple[np.ndarray, float, float]] = broadcast_object_from_rank0(
+            fold_models_opt, is_distributed=ctx.is_distributed
+        )
+
+        # Score each held-out assigned domain using its out-of-fold linear classifier
+        local_dom_metrics: list[
+            tuple[int, tuple[dict[str, float] | None, dict[str, float] | None]]
+        ] = []
+        for dom_i in my_dom_indices:
+            ii, jj, labels = dom_pairs[dom_i]
             if labels.size == 0:
                 continue
             dom = contact_domains[dom_i]
@@ -1427,11 +1566,19 @@ def evaluate_contact_layerwise_probe(
             m6 = compute_contact_metrics_for_domain(
                 score_mat, cb_coords, cb_mask, min_sep=6, contact_cutoff=contact_cutoff
             )
-            if m6 is not None:
-                sep6_rows.append(m6)
             m24 = compute_contact_metrics_for_domain(
                 score_mat, cb_coords, cb_mask, min_sep=24, contact_cutoff=contact_cutoff
             )
+            local_dom_metrics.append((dom_i, (m6, m24)))
+
+        gathered_dom_metrics = gather_indexed_objects(
+            local_dom_metrics, is_distributed=ctx.is_distributed
+        )
+        sep6_rows: list[dict[str, float]] = []
+        sep24_rows: list[dict[str, float]] = []
+        for _dom_i, (m6, m24) in gathered_dom_metrics:
+            if m6 is not None:
+                sep6_rows.append(m6)
             if m24 is not None:
                 sep24_rows.append(m24)
 
@@ -1475,9 +1622,11 @@ def evaluate_contact_layerwise_probe(
             objective=obj,
             batch_size=zeroshot_batch_size,
             precision=precision,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
 
-    return {
+    out_dict = {
         "probe": "unseen_fold_contact_pairwise_ridge",
         "objective": obj,
         "feature_dim": int(feat_dim),
@@ -1493,6 +1642,7 @@ def evaluate_contact_layerwise_probe(
         "probe_fit_wall_sec": float(t_fit),
         "total_wall_sec": float(time.perf_counter() - t0),
     }
+    return broadcast_object_from_rank0(out_dict, is_distributed=ctx.is_distributed)
 
 
 # --------------------------------------------------------------------------- #
@@ -1536,12 +1686,15 @@ def evaluate_burial_layerwise_probe(
     lambdas: Sequence[float] = DEFAULT_RIDGE_LAMBDAS,
     min_sep: int = 6,
     contact_cutoff: float = CONTACT_DISTANCE_ANGSTROM,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Run Probe 3 (Per-Residue 3D Burial / Coordination Number 5-fold domain-disjoint Ridge)."""
     t0 = time.perf_counter()
     if not contact_domains:
         raise ValueError("contact_domains must be non-empty")
 
+    ctx = resolve_eval_dist_context(rank, world_size)
     obj = canonical_objective(objective if objective is not None else model.objective)
     device = next(model.parameters()).device
     n_taps = len(model.blocks) + 2
@@ -1557,6 +1710,8 @@ def evaluate_burial_layerwise_probe(
             batch_size=batch_size,
             precision=precision,
             output_dtype=np.float32,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
     else:
         hidden_by_dom = preextracted_hidden
@@ -1564,135 +1719,152 @@ def evaluate_burial_layerwise_probe(
 
     fold_of = _assign_domain_folds(contact_domains, n_folds=n_folds)
     eff_folds = max(fold_of) + 1
+    dom_costs = [float(max(1, len(str(d["sequence"]))) ** 2) for d in contact_domains]
+    my_dom_indices = lpt_partition_indices(dom_costs, rank=ctx.rank, world_size=ctx.world_size)
 
-    # Gather valid residue targets, domain IDs, and fold assignments
-    y_parts: list[np.ndarray] = []
-    dom_parts: list[np.ndarray] = []
-    fold_parts: list[np.ndarray] = []
-    valid_masks: list[np.ndarray] = []
-
-    for dom_i, dom in enumerate(contact_domains):
+    local_burial: list[tuple[int, tuple[np.ndarray, list[np.ndarray]]]] = []
+    for dom_i in my_dom_indices:
+        dom = contact_domains[dom_i]
         cb_coords = np.asarray(dom["cb_coords"], dtype=np.float64)
         cb_mask = np.asarray(dom["cb_mask"], dtype=np.bool_)
         counts = compute_residue_burial_targets(
             cb_coords, cb_mask, min_sep=min_sep, contact_cutoff=contact_cutoff
         )
-        valid_masks.append(cb_mask)
         n_val = int(cb_mask.sum())
         if n_val == 0:
+            local_burial.append((dom_i, (np.empty(0, dtype=np.float64), [])))
             continue
-        y_parts.append(counts[cb_mask])
-        dom_parts.append(np.full(n_val, dom_i, dtype=np.int64))
-        fold_parts.append(np.full(n_val, fold_of[dom_i], dtype=np.int64))
+        valid_h_by_tap = [hidden_by_dom[dom_i][tap][cb_mask] for tap in range(n_taps)]
+        local_burial.append((dom_i, (counts[cb_mask], valid_h_by_tap)))
 
-    y_all = np.concatenate(y_parts)
-    dom_all = np.concatenate(dom_parts)
-    fold_all = np.concatenate(fold_parts)
-    n_res = int(y_all.size)
+    gathered_burial = gather_indexed_objects(
+        local_burial, is_distributed=ctx.is_distributed
+    )
 
-    t_fit0 = time.perf_counter()
-    per_layer: list[dict[str, Any]] = []
+    result: dict[str, Any] | None = None
+    if ctx.is_rank0:
+        y_parts: list[np.ndarray] = []
+        dom_parts: list[np.ndarray] = []
+        fold_parts: list[np.ndarray] = []
+        x_parts_by_tap: list[list[np.ndarray]] = [[] for _ in range(n_taps)]
 
-    for tap in range(n_taps):
-        x_all_f32 = np.concatenate(
-            [
-                hidden_by_dom[dom_i][tap][valid_masks[dom_i]]
-                for dom_i in range(len(contact_domains))
-                if int(valid_masks[dom_i].sum()) > 0
-            ],
-            axis=0,
-        ).astype(np.float32, copy=False)
-
-        oof_preds = np.empty(n_res, dtype=np.float64)
-        sel_lambdas: list[float] = []
-
-        if eff_folds >= 2 and n_res > d_model:
-            # Compute fold sufficient statistics ONCE per layer (O(1) pass over data)
-            shift_mu = x_all_f32.mean(axis=0, dtype=np.float64).astype(np.float32)
-            x_shift = x_all_f32 - shift_mu[None, :]
-            folds_stats = [
-                FoldSufficientStats.from_array_fast(
-                    x_shift[fold_all == f], y_all[fold_all == f], device=device
-                )
-                for f in range(eff_folds)
-            ]
-            for f_out in range(eff_folds):
-                val_m = fold_all == f_out
-                if int(val_m.sum()) == 0:
-                    continue
-                train_folds = [
-                    folds_stats[f]
-                    for f in range(eff_folds)
-                    if f != f_out and folds_stats[f].n > 0
-                ]
-                if not train_folds:
-                    train_folds = [folds_stats[f_out]]
-                fit = fit_ridge_from_stats_cv(train_folds, lambdas=lambdas, device=device)
-                oof_preds[val_m] = x_shift[val_m].astype(np.float64) @ fit["weights"] + float(
-                    fit["intercept"]
-                )
-                sel_lambdas.append(float(fit["best_lambda"]))
-        else:
-            x_all = x_all_f32.astype(np.float64, copy=False)
-            for f_out in range(eff_folds):
-                val_m = fold_all == f_out
-                tr_m = ~val_m
-                if int(val_m.sum()) == 0:
-                    continue
-                if int(tr_m.sum()) == 0:
-                    tr_m = val_m
-                fit = fit_ridge_svd_cv(
-                    x_all[tr_m],
-                    y_all[tr_m],
-                    fold_all[tr_m],
-                    lambdas=lambdas,
-                    n_cv_folds=max(1, eff_folds - 1),
-                    device=device,
-                    return_oof_preds=False,
-                )
-                oof_preds[val_m] = x_all[val_m] @ fit["weights"] + float(fit["intercept"])
-                sel_lambdas.append(float(fit["best_lambda"]))
-
-        dom_r2s: list[float] = []
-        dom_rhos: list[float] = []
-        dom_pearsons: list[float] = []
-        for dom_i in np.unique(dom_all):
-            m = dom_all == dom_i
-            if int(m.sum()) < 3:
+        for dom_i, (valid_counts, valid_h_by_tap) in gathered_burial:
+            n_val = int(valid_counts.size)
+            if n_val == 0:
                 continue
-            dom_r2s.append(_safe_r2(y_all[m], oof_preds[m]))
-            dom_rhos.append(_safe_spearman(oof_preds[m], y_all[m]))
-            dom_pearsons.append(_safe_pearson(oof_preds[m], y_all[m]))
+            y_parts.append(valid_counts)
+            dom_parts.append(np.full(n_val, int(dom_i), dtype=np.int64))
+            fold_parts.append(np.full(n_val, fold_of[int(dom_i)], dtype=np.int64))
+            for tap in range(n_taps):
+                x_parts_by_tap[tap].append(valid_h_by_tap[tap])
 
-        rmse = float(np.sqrt(np.mean((y_all - oof_preds) ** 2)))
-        per_layer.append(
-            {
-                "layer_idx": int(tap),
-                "layer_name": layer_names[tap],
-                "rel_depth": float(tap / max(1, n_taps - 1)),
-                "selected_lambdas_by_fold": sel_lambdas,
-                "pooled_r2": _safe_r2(y_all, oof_preds),
-                "pooled_spearman": _safe_spearman(oof_preds, y_all),
-                "pooled_pearson": _safe_pearson(oof_preds, y_all),
-                "pooled_rmse": rmse,
-                "domain_mean_r2": _safe_mean(dom_r2s),
-                "domain_mean_spearman": _safe_mean(dom_rhos),
-                "domain_mean_pearson": _safe_mean(dom_pearsons),
-            }
-        )
+        y_all = np.concatenate(y_parts)
+        dom_all = np.concatenate(dom_parts)
+        fold_all = np.concatenate(fold_parts)
+        n_res = int(y_all.size)
 
-    return {
-        "probe": "unseen_fold_burial_coordination_ridge",
-        "objective": obj,
-        "feature_dim": int(d_model),
-        "n_domains": len(contact_domains),
-        "n_folds": int(eff_folds),
-        "n_residues": int(n_res),
-        "target_mean_contacts": float(np.mean(y_all)),
-        "target_std_contacts": float(np.std(y_all)),
-        "lambdas": [float(lam) for lam in lambdas],
-        "layers": per_layer,
-        "extract_wall_sec": float(t_extract),
-        "probe_fit_wall_sec": float(time.perf_counter() - t_fit0),
-        "total_wall_sec": float(time.perf_counter() - t0),
-    }
+        t_fit0 = time.perf_counter()
+        per_layer: list[dict[str, Any]] = []
+
+        for tap in range(n_taps):
+            x_all_f32 = np.concatenate(x_parts_by_tap[tap], axis=0).astype(
+                np.float32, copy=False
+            )
+
+            oof_preds = np.empty(n_res, dtype=np.float64)
+            sel_lambdas: list[float] = []
+
+            if eff_folds >= 2 and n_res > d_model:
+                # Compute fold sufficient statistics ONCE per layer (O(1) pass over data)
+                shift_mu = x_all_f32.mean(axis=0, dtype=np.float64).astype(np.float32)
+                x_shift = x_all_f32 - shift_mu[None, :]
+                folds_stats = [
+                    FoldSufficientStats.from_array_fast(
+                        x_shift[fold_all == f], y_all[fold_all == f], device=device
+                    )
+                    for f in range(eff_folds)
+                ]
+                for f_out in range(eff_folds):
+                    val_m = fold_all == f_out
+                    if int(val_m.sum()) == 0:
+                        continue
+                    train_folds = [
+                        folds_stats[f]
+                        for f in range(eff_folds)
+                        if f != f_out and folds_stats[f].n > 0
+                    ]
+                    if not train_folds:
+                        train_folds = [folds_stats[f_out]]
+                    fit = fit_ridge_from_stats_cv(train_folds, lambdas=lambdas, device=device)
+                    oof_preds[val_m] = x_shift[val_m].astype(np.float64) @ fit["weights"] + float(
+                        fit["intercept"]
+                    )
+                    sel_lambdas.append(float(fit["best_lambda"]))
+            else:
+                x_all = x_all_f32.astype(np.float64, copy=False)
+                for f_out in range(eff_folds):
+                    val_m = fold_all == f_out
+                    tr_m = ~val_m
+                    if int(val_m.sum()) == 0:
+                        continue
+                    if int(tr_m.sum()) == 0:
+                        tr_m = val_m
+                    fit = fit_ridge_svd_cv(
+                        x_all[tr_m],
+                        y_all[tr_m],
+                        fold_all[tr_m],
+                        lambdas=lambdas,
+                        n_cv_folds=max(1, eff_folds - 1),
+                        device=device,
+                        return_oof_preds=False,
+                    )
+                    oof_preds[val_m] = x_all[val_m] @ fit["weights"] + float(fit["intercept"])
+                    sel_lambdas.append(float(fit["best_lambda"]))
+
+            dom_r2s: list[float] = []
+            dom_rhos: list[float] = []
+            dom_pearsons: list[float] = []
+            for dom_i in np.unique(dom_all):
+                m = dom_all == dom_i
+                if int(m.sum()) < 3:
+                    continue
+                dom_r2s.append(_safe_r2(y_all[m], oof_preds[m]))
+                dom_rhos.append(_safe_spearman(oof_preds[m], y_all[m]))
+                dom_pearsons.append(_safe_pearson(oof_preds[m], y_all[m]))
+
+            rmse = float(np.sqrt(np.mean((y_all - oof_preds) ** 2)))
+            per_layer.append(
+                {
+                    "layer_idx": int(tap),
+                    "layer_name": layer_names[tap],
+                    "rel_depth": float(tap / max(1, n_taps - 1)),
+                    "selected_lambdas_by_fold": sel_lambdas,
+                    "pooled_r2": _safe_r2(y_all, oof_preds),
+                    "pooled_spearman": _safe_spearman(oof_preds, y_all),
+                    "pooled_pearson": _safe_pearson(oof_preds, y_all),
+                    "pooled_rmse": rmse,
+                    "domain_mean_r2": _safe_mean(dom_r2s),
+                    "domain_mean_spearman": _safe_mean(dom_rhos),
+                    "domain_mean_pearson": _safe_mean(dom_pearsons),
+                }
+            )
+
+        result = {
+            "probe": "unseen_fold_burial_coordination_ridge",
+            "objective": obj,
+            "feature_dim": int(d_model),
+            "n_domains": len(contact_domains),
+            "n_folds": int(eff_folds),
+            "n_residues": int(n_res),
+            "target_mean_contacts": float(np.mean(y_all)),
+            "target_std_contacts": float(np.std(y_all)),
+            "lambdas": [float(lam) for lam in lambdas],
+            "layers": per_layer,
+            "extract_wall_sec": float(t_extract),
+            "probe_fit_wall_sec": float(time.perf_counter() - t_fit0),
+            "total_wall_sec": float(time.perf_counter() - t0),
+        }
+
+    out_burial = broadcast_object_from_rank0(result, is_distributed=ctx.is_distributed)
+    assert out_burial is not None
+    return out_burial

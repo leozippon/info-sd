@@ -2,15 +2,15 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import math
 import signal
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -322,9 +322,9 @@ def execute_multimodal_run(
     homolog_store: PackedMultimodalStore = splits["eval_unseen_homolog"]
     unseen_fold_store: PackedMultimodalStore = splits["eval_unseen_fold"]
 
-    megascale_data = b_obj.load_megascale() if ctx.rank == 0 else None
-    proteingym_data = b_obj.load_proteingym() if ctx.rank == 0 else None
-    contact_domains = b_obj.load_contacts() if ctx.rank == 0 else []
+    megascale_data = b_obj.load_megascale()
+    proteingym_data = b_obj.load_proteingym()
+    contact_domains = b_obj.load_contacts()
 
     scale_spec = SCALE_SPECS[run_spec.scale_id]
     total_vram_bytes = (
@@ -515,6 +515,12 @@ def execute_multimodal_run(
             if ctx.is_distributed:
                 dist.barrier()
 
+        def _dist_kw(fn: Callable[..., Any]) -> dict[str, int]:
+            params = inspect.signature(fn).parameters
+            if "rank" in params and "world_size" in params:
+                return {"rank": ctx.rank, "world_size": ctx.world_size}
+            return {}
+
         def _run_eval(
             *,
             epoch_num: int,
@@ -524,90 +530,98 @@ def execute_multimodal_run(
             include_downstream: bool,
             include_contacts: bool,
         ) -> dict[str, Any] | None:
-            rec: dict[str, Any] | None = None
-            if ctx.rank == 0:
-                _touch_lease()
-                tt = evaluate_multimodal_three_tier(
+            del is_final
+            _touch_lease()
+            tt = evaluate_multimodal_three_tier(
+                raw_model,
+                train_sub_store=train_sub_store,
+                unseen_homolog_store=homolog_store,
+                unseen_fold_store=unseen_fold_store,
+                mode=run_spec.mode,
+                objective=run_spec.objective,
+                batch_size=eff_eval_bs,
+                precision=run_spec.precision,
+                n_draws=n_eval_draws,
+                loo_probes=loo_probes,
+                eval_seed=run_spec.seed + 7919,
+                mask_rate=run_spec.effective_mask_rate,
+                eval_temperature_calibration=bool(run_spec.eval_temperature_calibration),
+                rank=ctx.rank,
+                world_size=ctx.world_size,
+            )
+            rec: dict[str, Any] = {
+                "epoch": int(epoch_num),
+                "global_step": int(global_step),
+                "tokens_seen": int(tokens_seen),
+                "lr": float(last_lr),
+                "elapsed_wall_sec": float(prior_wall_sec + (time.perf_counter() - t_run_start)),
+                "train_loss_nats": mean_train_loss_nats,
+                "train_loss_bits_per_res": (
+                    None if mean_train_loss_nats is None else float(mean_train_loss_nats / LN2)
+                ),
+                "three_tier_bits": tt,
+            }
+            if run_spec.mode == "joint_to_seq":
+                rec["seq_to_struct_readout"] = evaluate_sequence_to_structure_readout(
                     raw_model,
-                    train_sub_store=train_sub_store,
-                    unseen_homolog_store=homolog_store,
-                    unseen_fold_store=unseen_fold_store,
+                    unseen_fold_store,
+                    batch_size=min(eff_eval_bs, 32),
+                    precision=run_spec.precision,
+                    rank=ctx.rank,
+                    world_size=ctx.world_size,
+                )
+            if include_downstream and megascale_data is not None:
+                _touch_lease()
+                rec["megascale"] = evaluate_multimodal_megascale(
+                    raw_model,
+                    megascale_data,
                     mode=run_spec.mode,
                     objective=run_spec.objective,
                     batch_size=eff_eval_bs,
                     precision=run_spec.precision,
-                    n_draws=n_eval_draws,
-                    loo_probes=loo_probes,
-                    eval_seed=run_spec.seed + 7919,
-                    mask_rate=run_spec.effective_mask_rate,
-                    eval_temperature_calibration=bool(run_spec.eval_temperature_calibration),
+                    rank=ctx.rank,
+                    world_size=ctx.world_size,
                 )
-                rec = {
-                    "epoch": int(epoch_num),
-                    "global_step": int(global_step),
-                    "tokens_seen": int(tokens_seen),
-                    "lr": float(last_lr),
-                    "elapsed_wall_sec": float(prior_wall_sec + (time.perf_counter() - t_run_start)),
-                    "train_loss_nats": mean_train_loss_nats,
-                    "train_loss_bits_per_res": (
-                        None if mean_train_loss_nats is None else float(mean_train_loss_nats / LN2)
-                    ),
-                    "three_tier_bits": tt,
-                }
-                if run_spec.mode == "joint_to_seq":
-                    rec["seq_to_struct_readout"] = evaluate_sequence_to_structure_readout(
-                        raw_model,
-                        unseen_fold_store,
-                        batch_size=min(eff_eval_bs, 32),
-                        precision=run_spec.precision,
-                    )
-                if include_downstream and megascale_data is not None:
-                    _touch_lease()
-                    rec["megascale"] = evaluate_multimodal_megascale(
-                        raw_model,
-                        megascale_data,
-                        mode=run_spec.mode,
-                        objective=run_spec.objective,
-                        batch_size=eff_eval_bs,
-                        precision=run_spec.precision,
-                    )
-                if include_downstream and proteingym_data is not None and run_spec.mode != "struct_cond":
-                    _touch_lease()
-                    pg_res = evaluate_proteingym_substitutions(
-                        raw_model,
-                        proteingym_data,
-                        objective=run_spec.objective,
-                        milestone_only=True,
-                        batch_size=eff_eval_bs,
-                        precision=run_spec.precision,
-                    )
-                    pg_decont = proteingym_data.get("decontamination") if isinstance(proteingym_data, Mapping) else None
-                    if isinstance(pg_decont, Mapping) and bool(pg_decont.get("verified_zero_overlap", False)):
-                        pg_res["benchmark_scope"] = "external_downstream_filtered"
-                        pg_res["decontamination"] = {
-                            "policy": pg_decont.get("policy"),
-                            "verified_zero_overlap": True,
-                            "n_pre_filter": pg_decont.get("n_pre_filter"),
-                            "n_post_filter": pg_decont.get("n_post_filter"),
-                            "n_excluded": pg_decont.get("n_excluded"),
-                        }
-                    else:
-                        pg_res["benchmark_scope"] = "external_downstream_legacy_unfiltered"
-                        pg_res["decontamination"] = {"verified_zero_overlap": False}
-                    rec["proteingym_milestone"] = pg_res
-                if include_contacts and contact_domains and run_spec.mode != "struct_cond":
-                    _touch_lease()
-                    rec["contacts"] = evaluate_unseen_fold_contacts(
-                        raw_model,
-                        contact_domains,
-                        objective=run_spec.objective,
-                        batch_size=eff_eval_bs,
-                        precision=run_spec.precision,
-                    )
+            if include_downstream and proteingym_data is not None and run_spec.mode != "struct_cond":
                 _touch_lease()
+                pg_res = evaluate_proteingym_substitutions(
+                    raw_model,
+                    proteingym_data,
+                    objective=run_spec.objective,
+                    milestone_only=True,
+                    batch_size=eff_eval_bs,
+                    precision=run_spec.precision,
+                    rank=ctx.rank,
+                    world_size=ctx.world_size,
+                )
+                pg_decont = proteingym_data.get("decontamination") if isinstance(proteingym_data, Mapping) else None
+                if isinstance(pg_decont, Mapping) and bool(pg_decont.get("verified_zero_overlap", False)):
+                    pg_res["benchmark_scope"] = "external_downstream_filtered"
+                    pg_res["decontamination"] = {
+                        "policy": pg_decont.get("policy"),
+                        "verified_zero_overlap": True,
+                        "n_pre_filter": pg_decont.get("n_pre_filter"),
+                        "n_post_filter": pg_decont.get("n_post_filter"),
+                        "n_excluded": pg_decont.get("n_excluded"),
+                    }
+                else:
+                    pg_res["benchmark_scope"] = "external_downstream_legacy_unfiltered"
+                    pg_res["decontamination"] = {"verified_zero_overlap": False}
+                rec["proteingym_milestone"] = pg_res
+            if include_contacts and contact_domains and run_spec.mode != "struct_cond":
+                _touch_lease()
+                rec["contacts"] = evaluate_unseen_fold_contacts(
+                    raw_model,
+                    contact_domains,
+                    objective=run_spec.objective,
+                    batch_size=eff_eval_bs,
+                    precision=run_spec.precision,
+                    **_dist_kw(evaluate_unseen_fold_contacts),
+                )
+            _touch_lease()
             if ctx.is_distributed:
                 dist.barrier()
-            return rec
+            return rec if ctx.rank == 0 else None
 
         if run_init_eval and init_eval is None and cur_epoch == 1 and resume_step_in_epoch == 0:
             init_eval = _run_eval(

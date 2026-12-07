@@ -25,6 +25,12 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ..distributed_eval import (
+    all_reduce_sum_f64,
+    build_canonical_batches,
+    resolve_eval_dist_context,
+    stripe_canonical_batches,
+)
 from ..memory_capacity.optimizers import build_named_optimizer, set_optimizer_lr
 from ..multimodal.training import _sync_ddp_grads
 from ..supply_demand.corpus import atomic_write_json_with_sha256, sha256_file
@@ -609,34 +615,72 @@ def _evaluate_s1_milestone(
                 "b_ext_vs_shuf": unf_shuf["cross_entropy_bits_per_res"] - unf_true["cross_entropy_bits_per_res"],
             }
             # Evaluate decoupled write heads (discrete Z_1 + continuous flow geometry R^2) on unseen_fold
+            ctx_ev = resolve_eval_dist_context()
             write_metrics: dict[str, Any] = {}
-            idx_sub = np.arange(min(128, bundle.eval_unseen_fold.n_sequences), dtype=np.int64)
-            b_sub = bundle.eval_unseen_fold.collate_indices(idx_sub, device=device, pad_to_multiple=8)
-            tok_s = b_sub["aa_tokens"]
-            len_s = b_sub["lengths"]
-            val_s = torch.arange(tok_s.shape[1], device=device).unsqueeze(0) < len_s.unsqueeze(1)
-            inp_s = prepare_ar_batch(tok_s, len_s).input_ids if model.is_causal else tok_s
-            fwd_w = model(
-                inp_s,
-                val_s,
-                z1_tokens=None,
-                x_cont=b_sub.get("x_cont"),
-                cond_present=torch.zeros((len(idx_sub),), dtype=torch.bool, device=device),
-                right_padded=True,
+            n_w = min(128, bundle.eval_unseen_fold.n_sequences)
+            canon_w = build_canonical_batches(n_w, batch_size=eval_batch_size)
+            my_w = stripe_canonical_batches(canon_w, rank=ctx_ev.rank, world_size=ctx_ev.world_size)
+            z1_ce_sum, z1_corr_sum, val_tok_sum = 0.0, 0.0, 0.0
+            has_z1_w = False
+            flow_sq_err_sum, flow_y_sum, flow_y2_sum, flow_elem_count = 0.0, 0.0, 0.0, 0.0
+            has_flow_w = False
+            for cb_w in my_w:
+                b_sub = bundle.eval_unseen_fold.collate_indices(cb_w.indices, device=device, pad_to_multiple=8)
+                tok_s = b_sub["aa_tokens"]
+                len_s = b_sub["lengths"]
+                val_s = torch.arange(tok_s.shape[1], device=device).unsqueeze(0) < len_s.unsqueeze(1)
+                inp_s = prepare_ar_batch(tok_s, len_s).input_ids if model.is_causal else tok_s
+                fwd_w = model(
+                    inp_s,
+                    val_s,
+                    z1_tokens=None,
+                    x_cont=b_sub.get("x_cont"),
+                    cond_present=torch.zeros((int(cb_w.indices.size),), dtype=torch.bool, device=device),
+                    right_padded=True,
+                )
+                if fwd_w.z1_logits is not None and "z1_tokens" in b_sub:
+                    has_z1_w = True
+                    zt = torch.where(val_s, b_sub["z1_tokens"].clamp(0, 19), torch.zeros_like(tok_s))
+                    cez = F.cross_entropy(fwd_w.z1_logits.float().transpose(1, 2), zt, reduction="none") / LN2
+                    z1_ce_sum += float(torch.where(val_s, cez, torch.zeros_like(cez)).sum().item())
+                    z1_corr_sum += float(((fwd_w.z1_logits.argmax(dim=-1) == zt) & val_s).sum().item())
+                    val_tok_sum += float(val_s.sum().item())
+                if model.flow_head is not None and fwd_w.flow_targets is not None:
+                    has_flow_w = True
+                    pred_f = model.flow_head.sample_euler(fwd_w.hidden_last, n_steps=16, seed=20261129 + cb_w.start)
+                    tf = fwd_w.flow_targets.float()
+                    mf = val_s.unsqueeze(-1).expand_as(tf)
+                    tf_sel = tf[mf].to(dtype=torch.float64)
+                    diff_sel = (pred_f - tf)[mf].to(dtype=torch.float64)
+                    flow_sq_err_sum += float((diff_sel * diff_sel).sum().item())
+                    flow_y_sum += float(tf_sel.sum().item())
+                    flow_y2_sum += float((tf_sel * tf_sel).sum().item())
+                    flow_elem_count += float(tf_sel.numel())
+
+            red_w = all_reduce_sum_f64(
+                [
+                    z1_ce_sum,
+                    z1_corr_sum,
+                    val_tok_sum,
+                    1.0 if has_z1_w else 0.0,
+                    flow_sq_err_sum,
+                    flow_y_sum,
+                    flow_y2_sum,
+                    flow_elem_count,
+                    1.0 if has_flow_w else 0.0,
+                ],
+                device=device,
+                is_distributed=ctx_ev.is_distributed,
             )
-            if fwd_w.z1_logits is not None and "z1_tokens" in b_sub:
-                zt = torch.where(val_s, b_sub["z1_tokens"].clamp(0, 19), torch.zeros_like(tok_s))
-                cez = F.cross_entropy(fwd_w.z1_logits.float().transpose(1, 2), zt, reduction="none") / LN2
-                h_z1 = float(torch.where(val_s, cez, torch.zeros_like(cez)).sum().item() / val_s.sum().item())
+            if red_w[3] > 0.0 and red_w[2] > 0.0:
+                h_z1 = float(red_w[0] / red_w[2])
                 write_metrics["H_Z1_from_S_bits"] = h_z1
                 write_metrics["delta_h_Z1_from_S_bits"] = float(math.log2(20.0) - h_z1)
-                write_metrics["Z1_acc"] = float(((fwd_w.z1_logits.argmax(dim=-1) == zt) & val_s).sum().item() / val_s.sum().item())
-            if model.flow_head is not None and fwd_w.flow_targets is not None:
-                pred_f = model.flow_head.sample_euler(fwd_w.hidden_last, n_steps=16, seed=20261129)
-                tf = fwd_w.flow_targets.float()
-                mf = val_s.unsqueeze(-1).expand_as(tf)
-                mse_f = float(((pred_f - tf) ** 2)[mf].mean().item())
-                var_f = float(((tf - tf[mf].mean()) ** 2)[mf].mean().clamp(min=1e-8).item())
+                write_metrics["Z1_acc"] = float(red_w[1] / red_w[2])
+            if red_w[8] > 0.0 and red_w[7] > 0.0:
+                mse_f = float(red_w[4] / red_w[7])
+                mean_f = float(red_w[5] / red_w[7])
+                var_f = max(1e-8, float(red_w[6] / red_w[7]) - mean_f * mean_f)
                 write_metrics["flow_recon_rmse"] = math.sqrt(mse_f)
                 write_metrics["flow_recon_r2"] = 1.0 - mse_f / var_f
 
@@ -913,18 +957,18 @@ def execute_s1_multimodal_run(
 
             if epoch in eval_set or epoch == int(spec.max_epochs):
                 is_fin = epoch == int(spec.max_epochs)
+                ms_ev = _evaluate_s1_milestone(
+                    raw_model,
+                    bundle,
+                    spec=spec,
+                    epoch=epoch,
+                    is_final=is_fin,
+                    within_lp=within_lp,
+                    device=dev,
+                    eval_batch_size=max(16, micro_bs),
+                    eval_draws=eval_draws,
+                )
                 if ctx.rank == 0:
-                    ms_ev = _evaluate_s1_milestone(
-                        raw_model,
-                        bundle,
-                        spec=spec,
-                        epoch=epoch,
-                        is_final=is_fin,
-                        within_lp=within_lp,
-                        device=dev,
-                        eval_batch_size=max(16, micro_bs),
-                        eval_draws=eval_draws,
-                    )
                     trajectory.append(ms_ev)
                 if ctx.is_distributed:
                     dist.barrier()
@@ -1230,7 +1274,9 @@ def execute_s2_panmodal_run(
                 return {"status": "preempted", "epoch_done": epoch - 1, "exit_code": PREEMPT_EXIT_CODE}
 
             if epoch in eval_set or epoch == int(spec.max_epochs):
-                if ctx.rank == 0:
+                was_tr_s2 = model.training
+                model.eval()
+                try:
                     has_in = spec.panmodal_input != "none"
 
                     def _p_fn(inp: torch.Tensor, val: torch.Tensor, b_d: dict[str, torch.Tensor]) -> torch.Tensor:
@@ -1253,16 +1299,83 @@ def execute_s2_panmodal_run(
                             right_padded=True,
                         ).aa_logits
 
-                    tr_e = evaluate_aa20_split_generic(_p_fn, bundle.eval_train, objective=spec.objective, condition_mode="null", batch_size=max(16, micro_bs), precision=spec.precision, n_draws=eval_draws, device=dev)
-                    hom_null = evaluate_aa20_split_generic(_p_fn, bundle.eval_unseen_homolog, objective=spec.objective, condition_mode="null", batch_size=max(16, micro_bs), precision=spec.precision, n_draws=eval_draws, device=dev)
-                    unf_null = evaluate_aa20_split_generic(_p_fn, bundle.eval_unseen_fold, objective=spec.objective, condition_mode="null", batch_size=max(16, micro_bs), precision=spec.precision, n_draws=eval_draws, device=dev)
+                    ev_bs = max(16, micro_bs)
+                    tr_e = evaluate_aa20_split_generic(
+                        _p_fn,
+                        bundle.eval_train,
+                        objective=spec.objective,
+                        condition_mode="null",
+                        batch_size=ev_bs,
+                        precision=spec.precision,
+                        n_draws=eval_draws,
+                        device=dev,
+                        rank=ctx.rank,
+                        world_size=ctx.world_size,
+                    )
+                    hom_null = evaluate_aa20_split_generic(
+                        _p_fn,
+                        bundle.eval_unseen_homolog,
+                        objective=spec.objective,
+                        condition_mode="null",
+                        batch_size=ev_bs,
+                        precision=spec.precision,
+                        n_draws=eval_draws,
+                        device=dev,
+                        rank=ctx.rank,
+                        world_size=ctx.world_size,
+                    )
+                    unf_null = evaluate_aa20_split_generic(
+                        _p_fn,
+                        bundle.eval_unseen_fold,
+                        objective=spec.objective,
+                        condition_mode="null",
+                        batch_size=ev_bs,
+                        precision=spec.precision,
+                        n_draws=eval_draws,
+                        device=dev,
+                        rank=ctx.rank,
+                        world_size=ctx.world_size,
+                    )
                     tt_null = compute_three_tier_summary(tr_e, hom_null, unf_null)
 
                     ms_rec: dict[str, Any] = {"epoch": int(epoch), "three_tier": tt_null}
                     if has_in:
-                        unf_true = evaluate_aa20_split_generic(_p_fn, bundle.eval_unseen_fold, objective=spec.objective, condition_mode="true", batch_size=max(16, micro_bs), precision=spec.precision, n_draws=eval_draws, device=dev)
-                        unf_shuf = evaluate_aa20_split_generic(_p_fn, bundle.eval_unseen_fold, objective=spec.objective, condition_mode="shuf", batch_size=max(16, micro_bs), precision=spec.precision, n_draws=eval_draws, device=dev)
-                        hom_true = evaluate_aa20_split_generic(_p_fn, bundle.eval_unseen_homolog, objective=spec.objective, condition_mode="true", batch_size=max(16, micro_bs), precision=spec.precision, n_draws=eval_draws, device=dev)
+                        unf_true = evaluate_aa20_split_generic(
+                            _p_fn,
+                            bundle.eval_unseen_fold,
+                            objective=spec.objective,
+                            condition_mode="true",
+                            batch_size=ev_bs,
+                            precision=spec.precision,
+                            n_draws=eval_draws,
+                            device=dev,
+                            rank=ctx.rank,
+                            world_size=ctx.world_size,
+                        )
+                        unf_shuf = evaluate_aa20_split_generic(
+                            _p_fn,
+                            bundle.eval_unseen_fold,
+                            objective=spec.objective,
+                            condition_mode="shuf",
+                            batch_size=ev_bs,
+                            precision=spec.precision,
+                            n_draws=eval_draws,
+                            device=dev,
+                            rank=ctx.rank,
+                            world_size=ctx.world_size,
+                        )
+                        hom_true = evaluate_aa20_split_generic(
+                            _p_fn,
+                            bundle.eval_unseen_homolog,
+                            objective=spec.objective,
+                            condition_mode="true",
+                            batch_size=ev_bs,
+                            precision=spec.precision,
+                            n_draws=eval_draws,
+                            device=dev,
+                            rank=ctx.rank,
+                            world_size=ctx.world_size,
+                        )
                         ms_rec["b_ext_unseen_fold"] = {
                             "H_null": unf_null["cross_entropy_bits_per_res"],
                             "H_null_cal": unf_null.get("H_cal", unf_null["cross_entropy_bits_per_res"]),
@@ -1282,9 +1395,20 @@ def execute_s2_panmodal_run(
                         }
                     if spec.panmodal_output != "s":
                         ms_rec["output_chain_rule"] = evaluate_star_output_chain_rule(
-                            model, bundle.eval_unseen_fold, base_s_eval=unf_null, batch_size=max(16, micro_bs), precision=spec.precision, device=dev
+                            model,
+                            bundle.eval_unseen_fold,
+                            base_s_eval=unf_null,
+                            batch_size=ev_bs,
+                            precision=spec.precision,
+                            device=dev,
+                            rank=ctx.rank,
+                            world_size=ctx.world_size,
                         )
-                    trajectory.append(ms_rec)
+                    if ctx.rank == 0:
+                        trajectory.append(ms_rec)
+                finally:
+                    if was_tr_s2:
+                        model.train()
                 if ctx.is_distributed:
                     dist.barrier()
 

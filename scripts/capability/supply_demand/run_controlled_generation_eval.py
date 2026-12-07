@@ -18,11 +18,10 @@ three decoupled or combined execution stages:
 from __future__ import annotations
 
 import argparse
-import subprocess
+import os
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
@@ -30,6 +29,10 @@ if str(REPO_ROOT) not in sys.path:
 
 import torch
 
+from src.capability.distributed_eval import (
+    resolve_visible_gpu_ids,
+    run_multi_gpu_job_queue,
+)
 from src.capability.supply_demand.generation_eval import (
     DEFAULT_AF3_BUCKETS,
     DEFAULT_AF3_MODEL_DIR,
@@ -114,6 +117,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     # Sharding & devices
     p.add_argument("--gpus", type=str, default="", help="Comma-separated GPU IDs for multi-GPU sharding.")
+    p.add_argument(
+        "--no-multi-gpu",
+        action="store_true",
+        help="Disable automatic multi-GPU sharding when multiple GPUs are visible.",
+    )
     p.add_argument("--device", type=str, default="", help="Single-worker PyTorch device ('cuda:0' or 'cpu').")
     p.add_argument("--worker-rank", type=int, default=0)
     p.add_argument("--num-workers", type=int, default=1)
@@ -178,25 +186,42 @@ def _build_af3_config(args: argparse.Namespace, gpu_id: int | None = None) -> AF
     )
 
 
-def _launch_multi_gpu_workers(args: argparse.Namespace, gpu_ids: list[str], raw_argv: list[str]) -> int:
+def _launch_multi_gpu_workers(
+    gpu_ids: list[str],
+    raw_argv: list[str],
+    *,
+    stage_override: str | None = None,
+) -> int:
     n_workers = len(gpu_ids)
     script_path = Path(__file__).resolve()
     filtered_argv: list[str] = []
     skip_next = False
-    for idx, tok in enumerate(raw_argv):
+    for tok in raw_argv:
         if skip_next:
             skip_next = False
             continue
-        if tok == "--gpus":
+        if tok in ("--gpus", "--worker-rank", "--num-workers", "--af3-gpu-device") or (
+            stage_override is not None and tok == "--stage"
+        ):
             skip_next = True
             continue
-        if tok.startswith("--gpus="):
+        if (
+            tok.startswith("--gpus=")
+            or tok.startswith("--worker-rank=")
+            or tok.startswith("--num-workers=")
+            or tok.startswith("--af3-gpu-device=")
+            or (stage_override is not None and tok.startswith("--stage="))
+        ):
+            continue
+        if tok in ("--no-multi-gpu", "--skip-aggregate"):
             continue
         filtered_argv.append(tok)
+    if stage_override is not None:
+        filtered_argv.extend(["--stage", stage_override])
 
-    procs: list[tuple[str, subprocess.Popen[Any]]] = []
-    for rank, gid in enumerate(gpu_ids):
-        cmd = [
+    run_multi_gpu_job_queue(
+        list(range(n_workers)),
+        lambda _idx, rank, _gpu_tok: [
             sys.executable,
             str(script_path),
             *filtered_argv,
@@ -204,21 +229,15 @@ def _launch_multi_gpu_workers(args: argparse.Namespace, gpu_ids: list[str], raw_
             str(rank),
             "--num-workers",
             str(n_workers),
-            "--device",
-            f"cuda:{gid}",
             "--af3-gpu-device",
-            str(gid),
+            "0",
+            "--no-multi-gpu",
             "--skip-aggregate",
-        ]
-        procs.append((gid, subprocess.Popen(cmd)))
-
-    rc_out = 0
-    for gid, proc in procs:
-        rc = proc.wait()
-        if rc != 0:
-            print(f"[run_controlled_generation_eval] worker on cuda:{gid} failed ({rc})", file=sys.stderr)
-            rc_out = rc
-    return rc_out
+        ],
+        gpus=gpu_ids,
+        label="run_controlled_generation_eval",
+    )
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -227,28 +246,64 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    discovered_ckpts: list[Path] | None = None
+    if args.stage in ("all", "sample_and_similarity"):
+        discovered_ckpts = _discover_checkpoints(args)
+
+    if (
+        not args.gpus
+        and not args.device
+        and int(args.num_workers) == 1
+        and not args.no_multi_gpu
+        and os.environ.get("PLM_DISABLE_AUTOSPAWN", "0") != "1"
+        and args.stage in ("all", "sample_and_similarity", "af3_run")
+        and (args.stage == "af3_run" or len(discovered_ckpts or ()) >= 2)
+    ):
+        vis_gpus = resolve_visible_gpu_ids()
+        if len(vis_gpus) >= 2:
+            args.gpus = ",".join(vis_gpus)
+
     gpu_ids = [g.strip() for g in args.gpus.split(",") if g.strip()]
     if len(gpu_ids) > 1 and args.stage in ("all", "sample_and_similarity", "af3_run"):
-        rc = _launch_multi_gpu_workers(args, gpu_ids, raw_argv)
-        if rc != 0:
-            return rc
-        if not args.skip_aggregate:
-            summary = refresh_generation_eval_with_af3(
-                out_dir,
-                af3_config=_build_af3_config(args),
-                execute_af3=False,
+        eff_gpus = (
+            gpu_ids[: min(len(gpu_ids), max(1, len(discovered_ckpts)))]
+            if discovered_ckpts is not None
+            else gpu_ids
+        )
+        if len(eff_gpus) > 1:
+            rc = _launch_multi_gpu_workers(
+                eff_gpus,
+                raw_argv,
+                stage_override="sample_and_similarity" if args.stage == "all" else None,
             )
-            print(
-                f"[run_controlled_generation_eval] aggregated {summary['n_primary_checkpoints']} "
-                f"checkpoints -> {out_dir / 'generation_eval_summary.json'}",
-                flush=True,
-            )
-        return 0
+            if rc != 0:
+                return rc
+            if args.stage == "all" and args.execute_af3:
+                rc_af3 = _launch_multi_gpu_workers(
+                    gpu_ids,
+                    raw_argv,
+                    stage_override="af3_run",
+                )
+                if rc_af3 != 0:
+                    return rc_af3
+            if not args.skip_aggregate:
+                summary = refresh_generation_eval_with_af3(
+                    out_dir,
+                    af3_config=_build_af3_config(args),
+                    execute_af3=False,
+                )
+                print(
+                    f"[run_controlled_generation_eval] aggregated {summary['n_primary_checkpoints']} "
+                    f"checkpoints -> {out_dir / 'generation_eval_summary.json'}",
+                    flush=True,
+                )
+            return 0
+        gpu_ids = eff_gpus
 
     single_gpu_id = int(gpu_ids[0]) if len(gpu_ids) == 1 and gpu_ids[0].isdigit() else None
     if args.device:
         device = torch.device(args.device)
-    elif single_gpu_id is not None:
+    elif single_gpu_id is not None and torch.cuda.is_available():
         device = torch.device(f"cuda:{single_gpu_id}")
     elif torch.cuda.is_available():
         device = torch.device("cuda:0")
@@ -258,7 +313,7 @@ def main(argv: list[str] | None = None) -> int:
     af3_cfg = _build_af3_config(args, gpu_id=single_gpu_id)
 
     if args.stage in ("all", "sample_and_similarity"):
-        ckpts = _discover_checkpoints(args)
+        ckpts = discovered_ckpts if discovered_ckpts is not None else _discover_checkpoints(args)
         if not ckpts:
             raise SystemExit("Must pass --checkpoint or --checkpoints-dir containing .pt files")
         shard_ckpts = [

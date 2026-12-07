@@ -49,6 +49,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -57,20 +58,37 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.capability.s3_4_nextgen.evaluate_open_sota_panel import (  # noqa: E402
     _split_to_audit_records,
-    _wrap_nextgen_ckpt_as_evaluator,
 )
 from src.capability.architectures.evaluation import (  # noqa: E402
     evaluate_natural_layerwise_probes,
     evaluate_natural_pool,
 )
+from src.capability.distributed_eval import (  # noqa: E402
+    broadcast_object_from_rank0,
+    build_canonical_batches,
+    cleanup_standalone_eval_dist,
+    gather_indexed_objects,
+    init_standalone_eval_dist,
+    lpt_partition_indices,
+    maybe_autospawn_torchrun,
+    resolve_eval_dist_context,
+    stripe_canonical_batches,
+)
 from src.capability.open_model_audit.evaluators import (  # noqa: E402
+    _CalibrationBuffer,
     _extract_calibration_context,
     _strip_private_arrays,
+    _summarize_seq_bits,
 )
 from src.capability.open_model_audit.metrics import (  # noqa: E402
     AA20,
+    AA20_INDEX,
     H0_BITS,
+    LN2,
+    aa20_restricted_logits,
     compute_three_tier_decomposition,
+    deterministic_fixed_rate_mask,
+    deterministic_loo_positions,
 )
 from src.capability.probing.probes import (  # noqa: E402
     DEFAULT_RIDGE_LAMBDAS,
@@ -107,6 +125,7 @@ from src.capability.supply_demand.generation_eval import (  # noqa: E402
     REGULAR_SEQUENCE_MIN_H_BITS,
     compute_max_train_seq_id,
     compute_sequence_regularity_metrics,
+    load_af3_receipt_cache,
     run_af3_single_sequence_batch,
     score_sequences_native_likelihood,
     summarize_checkpoint_generation_eval,
@@ -266,6 +285,218 @@ def load_flagship_backbone(
 
 
 # --------------------------------------------------------------------------- #
+# Pillar 1: Open-Audit-Matched Three-Tier Holdout DDP Helper (`mlm_15` & `loo`)
+# --------------------------------------------------------------------------- #
+
+
+@torch.no_grad()
+def _evaluate_nextgen_open_audit_split_ddp(
+    backbone: PureSeqNextGenModel,
+    model_id: str,
+    records: Sequence[Any],
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    batch_size: int = 64,
+    n_mlm15_draws: int = 16,
+    n_loo_probes: int = 32,
+    eval_seed: int = 20261203,
+    max_calibration_positions: int = 65_536,
+    calibration_context: Mapping[str, Any] | None = None,
+    rank: int | None = None,
+    world_size: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    """DDP-sharded AA20-renormalized MLM-15% + LOO split evaluator matching `MaskedLMOpenEvaluator`."""
+    ctx = resolve_eval_dist_context(rank, world_size)
+    aa20_temps = (calibration_context or {}).get("aa20_temperatures") or {}
+    max_res = int(backbone.max_seq_len)
+    ac_ctx = _autocast_ctx(device, dtype)
+    aa20_t = torch.arange(VOCAB_AA, dtype=torch.long, device=device)
+
+    # 1. MLM-15% across all `(draw, canonical_batch)` units so all 64 GPUs stay busy
+    if not records or int(n_mlm15_draws) <= 0:
+        mlm_summary: dict[str, Any] = _summarize_seq_bits([], [], readout_protocol="mlm_15_aa20")
+    else:
+        indexed = sorted(enumerate(records), key=lambda kv: len(kv[1].sequence))
+        canon_batches = build_canonical_batches(len(indexed), batch_size)
+        n_cb = len(canon_batches)
+        local_mlm_units: list[tuple[int, list[tuple[int, float, int, np.ndarray, np.ndarray]]]] = []
+
+        for draw in range(int(n_mlm15_draws)):
+            for cb in canon_batches:
+                flat_u = draw * n_cb + int(cb.batch_idx)
+                if flat_u % ctx.world_size != ctx.rank:
+                    continue
+                chunk = [indexed[int(k)] for k in cb.indices]
+                lens_b = [min(len(rec.sequence), max_res) for _, rec in chunk]
+                max_t = max(lens_b)
+                inp = torch.full((len(chunk), max_t), PAD_TOKEN_ID, dtype=torch.long, device=device)
+                valid = torch.zeros((len(chunk), max_t), dtype=torch.bool, device=device)
+                masks_b: list[np.ndarray] = []
+                for row_i, ((orig_i, rec), L_i) in enumerate(zip(chunk, lens_b)):
+                    enc = encode_aa_sequence(rec.sequence[:L_i])
+                    t_ids = torch.from_numpy(enc).to(device=device, dtype=torch.long)
+                    m_bool = deterministic_fixed_rate_mask(
+                        orig_i, L_i, draw_idx=draw, mask_rate=0.15, eval_seed=eval_seed + 100
+                    )
+                    m_pos = np.flatnonzero(m_bool)
+                    if len(m_pos) > 0:
+                        t_ids[torch.as_tensor(m_pos, dtype=torch.long, device=device)] = MASK_TOKEN_ID
+                    inp[row_i, :L_i] = t_ids
+                    valid[row_i, :L_i] = True
+                    masks_b.append(m_bool)
+                with ac_ctx:
+                    logits = backbone(inp, valid, right_padded=True).float()
+                unit_rows: list[tuple[int, float, int, np.ndarray, np.ndarray]] = []
+                for row_i, ((orig_i, rec), L_i, m_bool) in enumerate(zip(chunk, lens_b, masks_b)):
+                    pos = np.flatnonzero(m_bool)
+                    tok_idx = torch.as_tensor(pos, dtype=torch.long, device=device)
+                    z20 = aa20_restricted_logits(logits[row_i].index_select(0, tok_idx), aa20_t)
+                    y_np = np.asarray([AA20_INDEX[rec.sequence[int(p)]] for p in pos], dtype=np.int64)
+                    y_t = torch.as_tensor(y_np, dtype=torch.long, device=device)
+                    ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
+                    unit_rows.append(
+                        (
+                            int(orig_i),
+                            float(ce_bits.mean().item()),
+                            int(L_i),
+                            z20.detach().cpu().numpy(),
+                            y_np,
+                        )
+                    )
+                local_mlm_units.append((flat_u, unit_rows))
+
+        gathered_mlm = gather_indexed_objects(local_mlm_units, is_distributed=ctx.is_distributed)
+        mlm_summary_r0: dict[str, Any] | None = None
+        if ctx.is_rank0:
+            n_recs = len(records)
+            draw_bits_by_seq: list[list[float]] = [[] for _ in range(n_recs)]
+            z_parts_by_seq: list[list[np.ndarray]] = [[] for _ in range(n_recs)]
+            y_parts_by_seq: list[list[np.ndarray]] = [[] for _ in range(n_recs)]
+            lens_by_seq = [min(len(r.sequence), max_res) for r in records]
+            for _flat_u, unit_rows in gathered_mlm:
+                for orig_i, d_bit, _L_i, z_np, y_np in unit_rows:
+                    draw_bits_by_seq[orig_i].append(d_bit)
+                    z_parts_by_seq[orig_i].append(z_np)
+                    y_parts_by_seq[orig_i].append(y_np)
+
+            cal_buf = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 11)
+            final_bits: list[float] = []
+            per_seq_z: list[np.ndarray] = []
+            per_seq_y: list[np.ndarray] = []
+            for orig_i in range(n_recs):
+                L_i = lens_by_seq[orig_i]
+                final_bits.append(float(np.mean(draw_bits_by_seq[orig_i])))
+                per_seq_z.append(np.concatenate(z_parts_by_seq[orig_i], axis=0))
+                per_seq_y.append(np.concatenate(y_parts_by_seq[orig_i], axis=0))
+                for z_np, y_np in zip(z_parts_by_seq[orig_i], y_parts_by_seq[orig_i]):
+                    w_site = np.full(
+                        len(y_np), float(L_i) / float(int(n_mlm15_draws) * len(y_np)), dtype=np.float64
+                    )
+                    cal_buf.add(z_np, y_np, weights=w_site)
+            z_cal, y_cal, w_cal = cal_buf.finalize()
+            mlm_summary_r0 = _summarize_seq_bits(
+                final_bits,
+                lens_by_seq,
+                logits_20=z_cal,
+                targets_20=y_cal,
+                weights=w_cal,
+                records=records,
+                per_seq_z20=per_seq_z,
+                per_seq_y20=per_seq_y,
+                transferred_temperature=aa20_temps.get("mlm_15"),
+                readout_protocol="mlm_15_aa20",
+                seed_tag=f"{model_id}:mlm_15",
+            )
+            mlm_summary_r0["n_draws"] = int(n_mlm15_draws)
+        mlm_summary = broadcast_object_from_rank0(mlm_summary_r0, is_distributed=ctx.is_distributed)
+
+    # 2. LOO probes sharded across all ranks via LPT (`L^2` attention weighting)
+    if not records or int(n_loo_probes) <= 0:
+        loo_summary: dict[str, Any] = _summarize_seq_bits([], [], readout_protocol="loo_aa20")
+    else:
+        bs = max(1, int(batch_size))
+        costs_loo = [float(min(len(rec.sequence), max_res) ** 2) for rec in records]
+        my_loo_ids = lpt_partition_indices(costs_loo, ctx.rank, ctx.world_size)
+        local_loo_pairs: list[tuple[int, tuple[float, int, np.ndarray, np.ndarray, int]]] = []
+
+        for orig_i in my_loo_ids:
+            rec = records[orig_i]
+            L_i = min(len(rec.sequence), max_res)
+            enc = encode_aa_sequence(rec.sequence[:L_i])
+            probes = deterministic_loo_positions(
+                orig_i, L_i, n_probes=n_loo_probes, eval_seed=eval_seed + 200
+            )
+            row = torch.from_numpy(enc).to(device=device, dtype=torch.long)
+            site_bits: list[float] = []
+            z_chunks: list[np.ndarray] = []
+            y_chunks: list[np.ndarray] = []
+            for start in range(0, len(probes), bs):
+                chunk_p = probes[start : start + bs]
+                b_inp = row.unsqueeze(0).repeat(len(chunk_p), 1)
+                b_valid = torch.ones((len(chunk_p), L_i), dtype=torch.bool, device=device)
+                for r_i, p in enumerate(chunk_p):
+                    b_inp[r_i, int(p)] = MASK_TOKEN_ID
+                with ac_ctx:
+                    logits = backbone(b_inp, b_valid, right_padded=True).float()
+                idx_rows = torch.arange(len(chunk_p), device=device)
+                idx_cols = torch.as_tensor(chunk_p, dtype=torch.long, device=device)
+                z20 = aa20_restricted_logits(logits[idx_rows, idx_cols, :], aa20_t)
+                y_np = np.asarray([AA20_INDEX[rec.sequence[int(p)]] for p in chunk_p], dtype=np.int64)
+                y_t = torch.as_tensor(y_np, dtype=torch.long, device=device)
+                ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
+                site_bits.extend(ce_bits.detach().cpu().tolist())
+                z_chunks.append(z20.detach().cpu().numpy())
+                y_chunks.append(y_np)
+            local_loo_pairs.append(
+                (
+                    int(orig_i),
+                    (
+                        float(np.mean(site_bits)),
+                        int(L_i),
+                        np.concatenate(z_chunks, axis=0),
+                        np.concatenate(y_chunks, axis=0),
+                        int(len(probes)),
+                    ),
+                )
+            )
+
+        gathered_loo = gather_indexed_objects(local_loo_pairs, is_distributed=ctx.is_distributed)
+        loo_summary_r0: dict[str, Any] | None = None
+        if ctx.is_rank0:
+            cal_buf = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 53)
+            seq_bits: list[float] = []
+            seq_lens: list[int] = []
+            per_seq_z_loo: list[np.ndarray] = []
+            per_seq_y_loo: list[np.ndarray] = []
+            for _orig_i, (bit_i, L_i, z_cat, y_cat, n_p_i) in gathered_loo:
+                seq_bits.append(bit_i)
+                seq_lens.append(L_i)
+                per_seq_z_loo.append(z_cat)
+                per_seq_y_loo.append(y_cat)
+                w_seq = np.full(len(y_cat), float(L_i) / float(n_p_i), dtype=np.float64)
+                cal_buf.add(z_cat, y_cat, weights=w_seq)
+            z_cal, y_cal, w_cal = cal_buf.finalize()
+            loo_summary_r0 = _summarize_seq_bits(
+                seq_bits,
+                seq_lens,
+                logits_20=z_cal,
+                targets_20=y_cal,
+                weights=w_cal,
+                records=records,
+                per_seq_z20=per_seq_z_loo,
+                per_seq_y20=per_seq_y_loo,
+                transferred_temperature=aa20_temps.get("loo"),
+                readout_protocol="loo_aa20",
+                seed_tag=f"{model_id}:loo",
+            )
+            loo_summary_r0["n_probes_per_seq"] = int(n_loo_probes)
+        loo_summary = broadcast_object_from_rank0(loo_summary_r0, is_distributed=ctx.is_distributed)
+
+    return {"mlm_15": mlm_summary, "loo": loo_summary}
+
+
+# --------------------------------------------------------------------------- #
 # Pillar 2B: MegaScale Cross-Family Frozen-Representation Ridge Probe (`R`)
 # --------------------------------------------------------------------------- #
 
@@ -279,6 +510,8 @@ def evaluate_megascale_cross_family_ridge(
     dtype: torch.dtype = torch.bfloat16,
     batch_size: int = 128,
     max_variants_per_domain: int = 0,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Strict cross-family frozen-representation (`R`) probe on MegaScale stability.
 
@@ -286,6 +519,7 @@ def evaluate_megascale_cross_family_ridge(
     final-layer (`norm_f`) mutant-minus-wildtype residue delta features `h_mut[pos] - h_wt[pos]`,
     and evaluates zero-shot transfer onto held-out `unseen_fold_natural` and `de_novo_design` domains.
     """
+    ctx = resolve_eval_dist_context(rank, world_size)
     t0 = time.perf_counter()
     domains = list(ms_payload.get("domains") or [])
     if not domains:
@@ -317,13 +551,17 @@ def evaluate_megascale_cross_family_ridge(
 
     def _collect_stratum(stratum_names: tuple[str, ...]) -> dict[str, Any]:
         sel_doms = [d for d in domains if str(d.get("stratum")) in stratum_names]
-        feats: list[np.ndarray] = []
-        ys: list[np.ndarray] = []
-        dom_ids: list[str] = []
-        dom_int: list[np.ndarray] = []
-        sites: list[np.ndarray] = []
+        costs = [
+            float(len(d.get("variants") or []) * len(str(d.get("wildtype") or "")))
+            for d in sel_doms
+        ]
+        my_dom_ids = lpt_partition_indices(costs, ctx.rank, ctx.world_size)
+        local_rows: list[
+            tuple[int, tuple[np.ndarray, np.ndarray, str, np.ndarray, np.ndarray]]
+        ] = []
 
-        for d_idx, dom in enumerate(sel_doms):
+        for d_idx in my_dom_ids:
+            dom = sel_doms[d_idx]
             wt_str = str(dom["wildtype"]).strip().upper()
             if not wt_str or any(ch not in AA_TO_IDX for ch in wt_str) or len(wt_str) > model.max_seq_len:
                 continue
@@ -353,15 +591,30 @@ def evaluate_megascale_cross_family_ridge(
             all_h = _extract_readout_batch([wt_enc] + mut_seqs)
             wt_h = all_h[0]
             delta_mat = np.stack([all_h[k + 1][pos_l[k]] - wt_h[pos_l[k]] for k in range(len(mut_seqs))], axis=0)
-            feats.append(delta_mat)
-            ys.append(np.asarray(y_l, dtype=np.float64))
             d_name = str(dom.get("name", f"ms_{d_idx}"))
-            dom_ids.extend([d_name] * len(mut_seqs))
-            dom_int.append(np.full(len(mut_seqs), d_idx, dtype=np.int64))
-            sites.append(np.asarray(pos_l, dtype=np.int64))
+            local_rows.append(
+                (
+                    int(d_idx),
+                    (
+                        delta_mat,
+                        np.asarray(y_l, dtype=np.float64),
+                        d_name,
+                        np.full(len(mut_seqs), d_idx, dtype=np.int64),
+                        np.asarray(pos_l, dtype=np.int64),
+                    ),
+                )
+            )
 
-        if not feats:
+        merged = gather_indexed_objects(local_rows, is_distributed=ctx.is_distributed)
+        if not merged:
             return {"n_domains": 0}
+        feats = [p[0] for _, p in merged]
+        ys = [p[1] for _, p in merged]
+        dom_ids: list[str] = []
+        for _, p in merged:
+            dom_ids.extend([p[2]] * int(p[1].size))
+        dom_int = [p[3] for _, p in merged]
+        sites = [p[4] for _, p in merged]
         return {
             "n_domains": len(feats),
             "X": np.concatenate(feats, axis=0),
@@ -375,53 +628,61 @@ def evaluate_megascale_cross_family_ridge(
     if tr_pack.get("n_domains", 0) < 2:
         return {"status": "insufficient_seen_domains"}
 
-    n_cv = min(5, int(len(set(tr_pack["groups"].tolist()))))
-    fit = fit_ridge_svd_cv(
-        tr_pack["X"],
-        tr_pack["y"],
-        tr_pack["groups"],
-        lambdas=DEFAULT_RIDGE_LAMBDAS,
-        n_cv_folds=max(2, n_cv),
-        device=device,
-    )
-    w_vec = fit["weights"]
-    b_val = float(fit["intercept"])
-
-    out_strata: dict[str, Any] = {}
-    for s_tag in ("unseen_fold_natural", "de_novo_design"):
-        te_pack = _collect_stratum((s_tag,))
-        if te_pack.get("n_domains", 0) == 0:
-            continue
-        preds = te_pack["X"].astype(np.float64) @ w_vec + b_val
-        y_te = te_pack["y"]
-        d_names = np.asarray(te_pack["dom_names"])
-        per_dom_rho: dict[str, float] = {}
-        for dn in sorted(set(d_names.tolist())):
-            m_dn = d_names == dn
-            if int(m_dn.sum()) >= 4:
-                per_dom_rho[dn] = _safe_spearman(preds[m_dn], y_te[m_dn])
-        boot = _group_bootstrap_ci(per_dom_rho, n_bootstrap=2000)
-        trans_mse = float(np.mean((preds - y_te) ** 2))
-        cal_mse = _site_crossfit_calibrated_mse(preds, y_te, te_pack["dom_names"], te_pack["sites"])
-        out_strata[s_tag] = {
-            "n_domains": int(te_pack["n_domains"]),
-            "n_variants": int(y_te.size),
-            "mean_spearman": boot["group_mean"],
-            "spearman_ci95": boot["ci95"],
-            "transfer_mse": trans_mse,
-            "transfer_r2": _safe_r2(y_te, preds),
-            "calibrated_mse": cal_mse,
-        }
-
-    return {
-        "readout_type": "frozen_representation_ridge_R",
-        "train_stratum": "seen_pool_natural",
-        "n_train_domains": int(tr_pack["n_domains"]),
-        "n_train_variants": int(tr_pack["y"].size),
-        "selected_lambda": float(fit.get("best_lambda", 1.0)),
-        "by_test_stratum": out_strata,
-        "wall_sec": round(time.perf_counter() - t0, 2),
+    te_packs = {
+        s_tag: _collect_stratum((s_tag,))
+        for s_tag in ("unseen_fold_natural", "de_novo_design")
     }
+
+    out_res: dict[str, Any] | None = None
+    if ctx.is_rank0:
+        n_cv = min(5, int(len(set(tr_pack["groups"].tolist()))))
+        fit = fit_ridge_svd_cv(
+            tr_pack["X"],
+            tr_pack["y"],
+            tr_pack["groups"],
+            lambdas=DEFAULT_RIDGE_LAMBDAS,
+            n_cv_folds=max(2, n_cv),
+            device=device,
+        )
+        w_vec = fit["weights"]
+        b_val = float(fit["intercept"])
+
+        out_strata: dict[str, Any] = {}
+        for s_tag in ("unseen_fold_natural", "de_novo_design"):
+            te_pack = te_packs[s_tag]
+            if te_pack.get("n_domains", 0) == 0:
+                continue
+            preds = te_pack["X"].astype(np.float64) @ w_vec + b_val
+            y_te = te_pack["y"]
+            d_names = np.asarray(te_pack["dom_names"])
+            per_dom_rho: dict[str, float] = {}
+            for dn in sorted(set(d_names.tolist())):
+                m_dn = d_names == dn
+                if int(m_dn.sum()) >= 4:
+                    per_dom_rho[dn] = _safe_spearman(preds[m_dn], y_te[m_dn])
+            boot = _group_bootstrap_ci(per_dom_rho, n_bootstrap=2000)
+            trans_mse = float(np.mean((preds - y_te) ** 2))
+            cal_mse = _site_crossfit_calibrated_mse(preds, y_te, te_pack["dom_names"], te_pack["sites"])
+            out_strata[s_tag] = {
+                "n_domains": int(te_pack["n_domains"]),
+                "n_variants": int(y_te.size),
+                "mean_spearman": boot["group_mean"],
+                "spearman_ci95": boot["ci95"],
+                "transfer_mse": trans_mse,
+                "transfer_r2": _safe_r2(y_te, preds),
+                "calibrated_mse": cal_mse,
+            }
+
+        out_res = {
+            "readout_type": "frozen_representation_ridge_R",
+            "train_stratum": "seen_pool_natural",
+            "n_train_domains": int(tr_pack["n_domains"]),
+            "n_train_variants": int(tr_pack["y"].size),
+            "selected_lambda": float(fit.get("best_lambda", 1.0)),
+            "by_test_stratum": out_strata,
+            "wall_sec": round(time.perf_counter() - t0, 2),
+        }
+    return broadcast_object_from_rank0(out_res, is_distributed=ctx.is_distributed)
 
 
 # --------------------------------------------------------------------------- #
@@ -522,8 +783,11 @@ def evaluate_domainome_pillar(
     dtype: torch.dtype = torch.bfloat16,
     batch_size: int = 256,
     eval_ridge_probe: bool = True,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate BOTH zero-shot masked-marginal (`M`) and 5-fold cross-family Ridge (`R`) on Domainome."""
+    ctx = resolve_eval_dist_context(rank, world_size)
     t0 = time.perf_counter()
     valid_doms = [d for d in domains if len(str(d["wildtype"])) <= model.max_seq_len]
     if not valid_doms:
@@ -549,10 +813,12 @@ def evaluate_domainome_pillar(
             masked[p0] = MASK_TOKEN_ID
             site_jobs.append((d_i, p0, masked))
 
-    site_logprobs: dict[tuple[int, int], np.ndarray] = {}
     order_sj = sorted(range(len(site_jobs)), key=lambda i: int(site_jobs[i][2].size))
-    for s0 in range(0, len(order_sj), max(1, int(batch_size))):
-        b_idx = order_sj[s0 : s0 + int(batch_size)]
+    all_sj_batches = build_canonical_batches(len(order_sj), batch_size, order_idx=order_sj)
+    my_sj_batches = stripe_canonical_batches(all_sj_batches, ctx.rank, ctx.world_size)
+    local_sj_pairs: list[tuple[int, np.ndarray]] = []
+    for cb in my_sj_batches:
+        b_idx = cb.indices.tolist()
         lens = [int(site_jobs[i][2].size) for i in b_idx]
         pad_l = ((max(lens) + 15) // 16) * 16
         inp = torch.full((len(b_idx), pad_l), PAD_TOKEN_ID, dtype=torch.long, device=device)
@@ -566,8 +832,13 @@ def evaluate_domainome_pillar(
             logits = model(inp, val, right_padded=True)
         lp_batch = F.log_softmax(logits.float()[..., :VOCAB_AA], dim=-1).cpu().numpy()
         for r_i, j_i in enumerate(b_idx):
-            d_i, p0, _ = site_jobs[j_i]
-            site_logprobs[(d_i, p0)] = lp_batch[r_i, p0]
+            _d_i, p0, _ = site_jobs[j_i]
+            local_sj_pairs.append((int(j_i), lp_batch[r_i, p0]))
+
+    site_logprobs: dict[tuple[int, int], np.ndarray] = {}
+    for j_i, lp_vec in gather_indexed_objects(local_sj_pairs, is_distributed=ctx.is_distributed):
+        d_i, p0, _ = site_jobs[j_i]
+        site_logprobs[(d_i, p0)] = lp_vec
 
     for d_i, dom in enumerate(valid_doms):
         wt_str = str(dom["wildtype"])
@@ -592,22 +863,20 @@ def evaluate_domainome_pillar(
         dom_names_all.extend([d_name] * len(y_d))
         group_names_all.extend([g_name] * len(y_d))
 
-    zs_group_boot = _group_bootstrap_ci(zs_rhos_by_group, n_bootstrap=2000)
-    zs_summary = {
-        "readout_type": "zero_shot_masked_marginal_M",
-        "n_domains": len(valid_doms),
-        "n_family_groups": zs_group_boot["n_groups"],
-        "n_variants": int(sum(len(y) for y in targets_all)),
-        "domain_mean_spearman": _safe_mean(list(zs_rho_by_dom.values())),
-        "group_mean_spearman": zs_group_boot["group_mean"],
-        "group_spearman_ci95": zs_group_boot["ci95"],
-    }
+    n_uniq_groups = len({g for g, vals in zs_rhos_by_group.items() if any(math.isfinite(x) for x in vals)})
 
     # 2. Frozen-representation 5-fold family-grouped out-of-fold SVD Ridge (`R` readout)
-    ridge_summary: dict[str, Any] | None = None
-    if eval_ridge_probe and zs_group_boot["n_groups"] >= 3:
-        delta_blocks: list[np.ndarray] = []
-        for dom in valid_doms:
+    oof_pred: np.ndarray | None = None
+    n_outer = 0
+    if eval_ridge_probe and n_uniq_groups >= 3:
+        costs_dom = [
+            float((1 + len(d["variants"])) * len(str(d["wildtype"])))
+            for d in valid_doms
+        ]
+        my_dom_ids = lpt_partition_indices(costs_dom, ctx.rank, ctx.world_size)
+        local_delta_pairs: list[tuple[int, np.ndarray]] = []
+        for d_i in my_dom_ids:
+            dom = valid_doms[d_i]
             wt_enc = encode_aa_sequence(str(dom["wildtype"]))
             seqs_dom: list[np.ndarray] = [wt_enc]
             pos_dom: list[int] = []
@@ -635,19 +904,24 @@ def evaluate_domainome_pillar(
             mut_h = h_all[1:]
             idx_v = np.arange(len(pos_dom))
             pos_arr = np.asarray(pos_dom, dtype=np.int64)
-            delta_blocks.append(mut_h[idx_v, pos_arr, :] - wt_h[pos_arr, :])
+            local_delta_pairs.append((int(d_i), mut_h[idx_v, pos_arr, :] - wt_h[pos_arr, :]))
 
+        delta_blocks = [
+            blk for _, blk in gather_indexed_objects(local_delta_pairs, is_distributed=ctx.is_distributed)
+        ]
         x_mat = np.concatenate(delta_blocks, axis=0)
         y_vec = np.concatenate(targets_all, axis=0)
-        s_vec = np.concatenate(sites_all, axis=0)
         uniq_groups = sorted(set(group_names_all))
         n_outer = min(5, len(uniq_groups))
         grp_to_fold = {g: i % n_outer for i, g in enumerate(uniq_groups)}
         outer_fold = np.asarray([grp_to_fold[g] for g in group_names_all], dtype=np.int64)
-        grp_int = np.asarray([uniq_groups.index(g) for g in group_names_all], dtype=np.int64)
+        grp_idx_map = {g: idx for idx, g in enumerate(uniq_groups)}
+        grp_int = np.asarray([grp_idx_map[g] for g in group_names_all], dtype=np.int64)
 
-        oof_pred = np.empty_like(y_vec)
+        local_fold_preds: list[tuple[int, np.ndarray]] = []
         for f_i in range(n_outer):
+            if f_i % ctx.world_size != ctx.rank:
+                continue
             te = outer_fold == f_i
             tr = ~te
             n_inner = min(5, len(set(grp_int[tr].tolist())))
@@ -659,41 +933,64 @@ def evaluate_domainome_pillar(
                 n_cv_folds=max(2, n_inner),
                 device=device,
             )
-            oof_pred[te] = x_mat[te].astype(np.float64) @ fit["weights"] + float(fit["intercept"])
+            local_fold_preds.append(
+                (f_i, x_mat[te].astype(np.float64) @ fit["weights"] + float(fit["intercept"]))
+            )
+        oof_pred = np.empty_like(y_vec)
+        for f_i, pred_te in gather_indexed_objects(local_fold_preds, is_distributed=ctx.is_distributed):
+            oof_pred[outer_fold == f_i] = pred_te
 
-        dom_arr = np.asarray(dom_names_all)
-        grp_of_dom = {str(d["name"]): str(d["group"]) for d in valid_doms}
-        r_rho_by_dom: dict[str, float] = {}
-        r_rhos_by_group: dict[str, list[float]] = {}
-        for dn in sorted(set(dom_names_all)):
-            m_dn = dom_arr == dn
-            rho_r = _safe_spearman(oof_pred[m_dn], y_vec[m_dn])
-            r_rho_by_dom[dn] = rho_r
-            r_rhos_by_group.setdefault(grp_of_dom[dn], []).append(rho_r)
-
-        r_boot = _group_bootstrap_ci(r_rhos_by_group, n_bootstrap=2000)
-        trans_mse = float(np.mean((oof_pred - y_vec) ** 2))
-        cal_mse = _site_crossfit_calibrated_mse(oof_pred, y_vec, dom_names_all, s_vec)
-        ridge_summary = {
-            "readout_type": "frozen_representation_oof_family_ridge_R",
-            "n_outer_family_folds": n_outer,
+    out_dm: dict[str, Any] | None = None
+    if ctx.is_rank0:
+        zs_group_boot = _group_bootstrap_ci(zs_rhos_by_group, n_bootstrap=2000)
+        zs_summary = {
+            "readout_type": "zero_shot_masked_marginal_M",
             "n_domains": len(valid_doms),
-            "n_family_groups": r_boot["n_groups"],
-            "n_variants": int(y_vec.size),
-            "domain_mean_spearman": _safe_mean(list(r_rho_by_dom.values())),
-            "group_mean_spearman": r_boot["group_mean"],
-            "group_spearman_ci95": r_boot["ci95"],
-            "transfer_mse": trans_mse,
-            "transfer_r2": _safe_r2(y_vec, oof_pred),
-            "calibrated_mse": cal_mse,
+            "n_family_groups": zs_group_boot["n_groups"],
+            "n_variants": int(sum(len(y) for y in targets_all)),
+            "domain_mean_spearman": _safe_mean(list(zs_rho_by_dom.values())),
+            "group_mean_spearman": zs_group_boot["group_mean"],
+            "group_spearman_ci95": zs_group_boot["ci95"],
         }
 
-    return {
-        "endpoint": "Beltran & Lehner 2025 Human Domainome 1.0 cellular abundance (aPCA normalized_fitness)",
-        "zero_shot_likelihood_ranking": zs_summary,
-        "frozen_representation_cross_family_ridge": ridge_summary,
-        "wall_sec": round(time.perf_counter() - t0, 2),
-    }
+        ridge_summary: dict[str, Any] | None = None
+        if oof_pred is not None:
+            y_vec_r = np.concatenate(targets_all, axis=0)
+            s_vec_r = np.concatenate(sites_all, axis=0)
+            dom_arr = np.asarray(dom_names_all)
+            grp_of_dom = {str(d["name"]): str(d["group"]) for d in valid_doms}
+            r_rho_by_dom: dict[str, float] = {}
+            r_rhos_by_group: dict[str, list[float]] = {}
+            for dn in sorted(set(dom_names_all)):
+                m_dn = dom_arr == dn
+                rho_r = _safe_spearman(oof_pred[m_dn], y_vec_r[m_dn])
+                r_rho_by_dom[dn] = rho_r
+                r_rhos_by_group.setdefault(grp_of_dom[dn], []).append(rho_r)
+
+            r_boot = _group_bootstrap_ci(r_rhos_by_group, n_bootstrap=2000)
+            trans_mse = float(np.mean((oof_pred - y_vec_r) ** 2))
+            cal_mse = _site_crossfit_calibrated_mse(oof_pred, y_vec_r, dom_names_all, s_vec_r)
+            ridge_summary = {
+                "readout_type": "frozen_representation_oof_family_ridge_R",
+                "n_outer_family_folds": n_outer,
+                "n_domains": len(valid_doms),
+                "n_family_groups": r_boot["n_groups"],
+                "n_variants": int(y_vec_r.size),
+                "domain_mean_spearman": _safe_mean(list(r_rho_by_dom.values())),
+                "group_mean_spearman": r_boot["group_mean"],
+                "group_spearman_ci95": r_boot["ci95"],
+                "transfer_mse": trans_mse,
+                "transfer_r2": _safe_r2(y_vec_r, oof_pred),
+                "calibrated_mse": cal_mse,
+            }
+
+        out_dm = {
+            "endpoint": "Beltran & Lehner 2025 Human Domainome 1.0 cellular abundance (aPCA normalized_fitness)",
+            "zero_shot_likelihood_ranking": zs_summary,
+            "frozen_representation_cross_family_ridge": ridge_summary,
+            "wall_sec": round(time.perf_counter() - t0, 2),
+        }
+    return broadcast_object_from_rank0(out_dm, is_distributed=ctx.is_distributed)
 
 
 # --------------------------------------------------------------------------- #
@@ -712,8 +1009,11 @@ def evaluate_full_217_proteingym(
     dtype: torch.dtype = torch.bfloat16,
     batch_size: int = 128,
     max_assays: int = 0,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate all 217 ProteinGym DMS substitution assays using centered 512-AA context windows."""
+    ctx = resolve_eval_dist_context(rank, world_size)
     t0 = time.perf_counter()
     if dms_ref_csv is None or dms_dir is None or (not dms_ref_csv.is_file()) or (not dms_dir.is_dir()):
         if bundle_pg is not None:
@@ -724,13 +1024,16 @@ def evaluate_full_217_proteingym(
                 milestone_only=False,
                 batch_size=batch_size,
                 precision="bf16" if dtype == torch.bfloat16 else "fp32",
+                rank=ctx.rank,
+                world_size=ctx.world_size,
             )
             return {"mode": "bundle_proteingym", **res, "wall_sec": round(time.perf_counter() - t0, 2)}
         return {"status": "unavailable"}
 
     ac_ctx = _autocast_ctx(device, dtype)
     max_win = int(model.max_seq_len)
-    ref_rows = list(csv.DictReader(dms_ref_csv.open("r", encoding="utf-8")))
+    with dms_ref_csv.open("r", encoding="utf-8") as ref_fh:
+        ref_rows = list(csv.DictReader(ref_fh))
     if max_assays > 0:
         ref_rows = ref_rows[: int(max_assays)]
 
@@ -741,13 +1044,23 @@ def evaluate_full_217_proteingym(
             if aid and a_row.get("stratum"):
                 bundle_strata[aid] = str(a_row["stratum"])
 
-    assay_results: list[dict[str, Any]] = []
-    by_uniprot: dict[str, list[float]] = {}
-    by_coarse_type: dict[str, list[float]] = {}
-    by_msa_depth: dict[str, list[float]] = {}
-    by_leakage_stratum: dict[str, list[float]] = {}
-
+    costs: list[float] = []
     for row in ref_rows:
+        fname = str(row["DMS_filename"]).strip()
+        wt_seq = str(row["target_seq"]).strip().upper()
+        csv_p = dms_dir / fname
+        if not csv_p.is_file() or not wt_seq:
+            costs.append(0.0)
+        else:
+            win_len = min(len(wt_seq), max_win)
+            est_pos = min(len(wt_seq), max(16, int(csv_p.stat().st_size // 24)))
+            costs.append(float(est_pos) * float(win_len * win_len))
+
+    my_row_indices = lpt_partition_indices(costs, ctx.rank, ctx.world_size)
+    local_assays: list[tuple[int, tuple[dict[str, Any], str, str, str, str, float]]] = []
+
+    for row_idx in my_row_indices:
+        row = ref_rows[row_idx]
         dms_id = str(row["DMS_id"]).strip()
         fname = str(row["DMS_filename"]).strip()
         wt_seq = str(row["target_seq"]).strip().upper()
@@ -843,45 +1156,55 @@ def evaluate_full_217_proteingym(
         c_type = str(row.get("coarse_selection_type") or "Other").strip()
         neff_cat = str(row.get("MSA_Neff_L_category") or "Unknown").strip()
         l_strat = bundle_strata.get(dms_id, "shielded_lt30_or_lt50")
+        assay_rec = {
+            "DMS_id": dms_id,
+            "UniProt_ID": u_id,
+            "seq_len": seq_len,
+            "n_mutants_scored": len(parsed_muts),
+            "coarse_selection_type": c_type,
+            "MSA_Neff_L_category": neff_cat,
+            "spearman": rho,
+        }
+        local_assays.append((int(row_idx), (assay_rec, u_id, c_type, neff_cat, l_strat, rho)))
 
-        by_uniprot.setdefault(u_id, []).append(rho)
-        by_coarse_type.setdefault(c_type, []).append(rho)
-        by_msa_depth.setdefault(neff_cat, []).append(rho)
-        by_leakage_stratum.setdefault(l_strat, []).append(rho)
-        assay_results.append(
-            {
-                "DMS_id": dms_id,
-                "UniProt_ID": u_id,
-                "seq_len": seq_len,
-                "n_mutants_scored": len(parsed_muts),
-                "coarse_selection_type": c_type,
-                "MSA_Neff_L_category": neff_cat,
-                "spearman": rho,
-            }
-        )
+    merged_assays = gather_indexed_objects(local_assays, is_distributed=ctx.is_distributed)
+    out_pg: dict[str, Any] | None = None
+    if ctx.is_rank0:
+        assay_results: list[dict[str, Any]] = []
+        by_uniprot: dict[str, list[float]] = {}
+        by_coarse_type: dict[str, list[float]] = {}
+        by_msa_depth: dict[str, list[float]] = {}
+        by_leakage_stratum: dict[str, list[float]] = {}
+        for _row_idx, (assay_rec, u_id, c_type, neff_cat, l_strat, rho) in merged_assays:
+            by_uniprot.setdefault(u_id, []).append(rho)
+            by_coarse_type.setdefault(c_type, []).append(rho)
+            by_msa_depth.setdefault(neff_cat, []).append(rho)
+            by_leakage_stratum.setdefault(l_strat, []).append(rho)
+            assay_results.append(assay_rec)
 
-    cluster_boot = _group_bootstrap_ci(by_uniprot, n_bootstrap=2000)
-    return {
-        "mode": "full_217_proteingym_centered_512",
-        "n_assays_scored": len(assay_results),
-        "n_uniprot_clusters": cluster_boot["n_groups"],
-        "assay_mean_spearman": _safe_mean([a["spearman"] for a in assay_results]),
-        "cluster_mean_spearman": cluster_boot["group_mean"],
-        "cluster_spearman_ci95": cluster_boot["ci95"],
-        "by_coarse_selection_type": {
-            k: {"n_assays": len(v), "mean_spearman": _safe_mean(v)}
-            for k, v in sorted(by_coarse_type.items())
-        },
-        "by_msa_neff_category": {
-            k: {"n_assays": len(v), "mean_spearman": _safe_mean(v)}
-            for k, v in sorted(by_msa_depth.items())
-        },
-        "by_leakage_stratum": {
-            k: {"n_assays": len(v), "mean_spearman": _safe_mean(v)}
-            for k, v in sorted(by_leakage_stratum.items())
-        },
-        "wall_sec": round(time.perf_counter() - t0, 2),
-    }
+        cluster_boot = _group_bootstrap_ci(by_uniprot, n_bootstrap=2000)
+        out_pg = {
+            "mode": "full_217_proteingym_centered_512",
+            "n_assays_scored": len(assay_results),
+            "n_uniprot_clusters": cluster_boot["n_groups"],
+            "assay_mean_spearman": _safe_mean([a["spearman"] for a in assay_results]),
+            "cluster_mean_spearman": cluster_boot["group_mean"],
+            "cluster_spearman_ci95": cluster_boot["ci95"],
+            "by_coarse_selection_type": {
+                k: {"n_assays": len(v), "mean_spearman": _safe_mean(v)}
+                for k, v in sorted(by_coarse_type.items())
+            },
+            "by_msa_neff_category": {
+                k: {"n_assays": len(v), "mean_spearman": _safe_mean(v)}
+                for k, v in sorted(by_msa_depth.items())
+            },
+            "by_leakage_stratum": {
+                k: {"n_assays": len(v), "mean_spearman": _safe_mean(v)}
+                for k, v in sorted(by_leakage_stratum.items())
+            },
+            "wall_sec": round(time.perf_counter() - t0, 2),
+        }
+    return broadcast_object_from_rank0(out_pg, is_distributed=ctx.is_distributed)
 
 
 # --------------------------------------------------------------------------- #
@@ -901,19 +1224,29 @@ def sample_entropy_guided_cosine_mlm(
     batch_size: int = 64,
     dtype: torch.dtype = torch.bfloat16,
     seed: int = 20261206,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> list[dict[str, Any]]:
     """Confidence/entropy-guided cosine iterative unmasking + `15%`-remask Gibbs polish."""
+    ctx = resolve_eval_dist_context(rank, world_size)
     lens = np.asarray(target_lengths, dtype=np.int32)
     device = next(model.parameters()).device
     ac_ctx = _autocast_ctx(device, dtype)
     gen = torch.Generator(device=device)
-    gen.manual_seed(int(seed))
+    if ctx.world_size == 1:
+        gen.manual_seed(int(seed))
 
     mode_label = f"cosine_entropy_unmask_{int(n_unmask_steps)}_gibbs_{int(gibbs_steps)}_T{temperature:g}"
-    out: list[dict[str, Any]] = []
+    all_batches = build_canonical_batches(int(lens.size), batch_size)
+    my_batches = stripe_canonical_batches(all_batches, ctx.rank, ctx.world_size)
+    local_pairs: list[tuple[int, dict[str, Any]]] = []
 
-    for start in range(0, int(lens.size), max(1, int(batch_size))):
-        b_lens = lens[start : start + int(batch_size)]
+    for cb in my_batches:
+        if ctx.world_size > 1:
+            gen = torch.Generator(device=device)
+            gen.manual_seed(int(seed) + int(cb.batch_idx) * 1_000_003)
+        start = int(cb.start)
+        b_lens = lens[cb.indices]
         bsz = int(b_lens.size)
         pad_l = ((int(b_lens.max()) + 15) // 16) * 16
         b_lens_t = torch.from_numpy(b_lens).to(device=device, dtype=torch.long)
@@ -979,18 +1312,22 @@ def sample_entropy_guided_cosine_mlm(
         for r_i in range(bsz):
             ln = int(b_lens[r_i])
             seq = decode_aa_tokens(tok_np[r_i, :ln])
-            out.append(
-                {
-                    "sample_index": int(start + r_i),
-                    "target_length": ln,
-                    "length": len(seq),
-                    "sequence": seq,
-                    "temperature": float(temperature),
-                    "decoding_mode": mode_label,
-                    "n_steps": int(n_unmask_steps + gibbs_steps),
-                }
+            s_idx = int(start + r_i)
+            local_pairs.append(
+                (
+                    s_idx,
+                    {
+                        "sample_index": s_idx,
+                        "target_length": ln,
+                        "length": len(seq),
+                        "sequence": seq,
+                        "temperature": float(temperature),
+                        "decoding_mode": mode_label,
+                        "n_steps": int(n_unmask_steps + gibbs_steps),
+                    },
+                )
             )
-    return out
+    return [rec for _, rec in gather_indexed_objects(local_pairs, is_distributed=ctx.is_distributed)]
 
 
 def evaluate_denovo_generation_pillar(
@@ -1014,20 +1351,34 @@ def evaluate_denovo_generation_pillar(
     execute_af3: bool = False,
     delta_cal_bits: float | None = None,
     seed: int = 20261206,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Generate de novo candidates, apply strict `<30%` DIAMOND + `H>=3.0` + no-repeat-5mer gates, & stage/parse AF3."""
+    ctx = resolve_eval_dist_context(rank, world_size)
+    device = next(model.parameters()).device
     t0 = time.perf_counter()
     train_store = bundle.load_arm_splits(arm_id)["train"]
-    af3_work_dir.mkdir(parents=True, exist_ok=True)
+    if ctx.is_rank0:
+        af3_work_dir.mkdir(parents=True, exist_ok=True)
     candidates_jsonl = af3_work_dir / "candidates_all.jsonl"
     gated_jsonl = af3_work_dir / "candidates_strict_gate_passed.jsonl"
 
+    has_cached = bool(
+        broadcast_object_from_rank0(
+            candidates_jsonl.is_file() if ctx.is_rank0 else False,
+            is_distributed=ctx.is_distributed,
+        )
+    )
+
     all_samples: list[dict[str, Any]] = []
-    if candidates_jsonl.is_file():
-        with candidates_jsonl.open("r", encoding="utf-8") as fh:
-            for ln in fh:
-                if ln.strip():
-                    all_samples.append(json.loads(ln))
+    if has_cached:
+        if ctx.is_rank0:
+            with candidates_jsonl.open("r", encoding="utf-8") as fh:
+                for ln in fh:
+                    if ln.strip():
+                        all_samples.append(json.loads(ln))
+        all_samples = broadcast_object_from_rank0(all_samples, is_distributed=ctx.is_distributed)
     else:
         for t_idx, temp in enumerate(temperatures):
             arr_l = np.asarray(train_store.lengths, dtype=np.int32)
@@ -1047,6 +1398,8 @@ def evaluate_denovo_generation_pillar(
                 batch_size=batch_size,
                 dtype=dtype,
                 seed=int(seed) + 2027 * t_idx,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
             )
             liks_t = score_sequences_native_likelihood(
                 model,
@@ -1055,91 +1408,129 @@ def evaluate_denovo_generation_pillar(
                 batch_size=batch_size,
                 precision="bf16" if dtype == torch.bfloat16 else "fp32",
                 eval_seed=int(seed) + 3037 * t_idx,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
             )
-            t_tag = f"t{str(temp).replace('.', 'p')}"
-            for rec, lk in zip(raw_t, liks_t):
-                seq = rec["sequence"]
-                reg = compute_sequence_regularity_metrics(seq, min_entropy_bits=REGULAR_SEQUENCE_MIN_H_BITS)
-                sid = f"s3_4_eq4b_{t_tag}_{int(rec['sample_index']):04d}"
-                all_samples.append(
-                    {
-                        "seq_id": sid,
-                        "checkpoint_id": r_spec.run_id,
-                        "run_id": r_spec.run_id,
-                        "arm_id": arm_id,
-                        "objective": r_spec.objective,
-                        "scale_id": r_spec.architecture.scale_id,
-                        "epoch": int(r_spec.max_epochs),
-                        "temperature": float(temp),
-                        "decoding_mode": rec["decoding_mode"],
-                        "sample_index": int(rec["sample_index"]),
-                        "target_length": int(rec["target_length"]),
-                        "length": int(reg["length"]),
-                        "sequence": seq,
-                        "sequence_sha256": seq_sha256(seq),
-                        "native_nll_bits_per_res": float(lk["native_nll_bits_per_res"]),
-                        "native_loglik_bits_per_res": float(lk["native_loglik_bits_per_res"]),
-                        "H_seq": float(reg["H_seq"]),
-                        "distinct_5mer": float(reg["distinct_5mer"]),
-                        "no_repeated_5mer": bool(float(reg["distinct_5mer"]) >= 1.0 - 1e-9),
-                        "homopolymer_frac": float(reg["homopolymer_frac"]),
-                        "is_regular_sequence": bool(reg["is_regular_sequence"]),
-                    }
+            if ctx.is_rank0:
+                t_tag = f"t{str(temp).replace('.', 'p')}"
+                for rec, lk in zip(raw_t, liks_t):
+                    seq = rec["sequence"]
+                    reg = compute_sequence_regularity_metrics(seq, min_entropy_bits=REGULAR_SEQUENCE_MIN_H_BITS)
+                    sid = f"s3_4_eq4b_{t_tag}_{int(rec['sample_index']):04d}"
+                    all_samples.append(
+                        {
+                            "seq_id": sid,
+                            "checkpoint_id": r_spec.run_id,
+                            "run_id": r_spec.run_id,
+                            "arm_id": arm_id,
+                            "objective": r_spec.objective,
+                            "scale_id": r_spec.architecture.scale_id,
+                            "epoch": int(r_spec.max_epochs),
+                            "temperature": float(temp),
+                            "decoding_mode": rec["decoding_mode"],
+                            "sample_index": int(rec["sample_index"]),
+                            "target_length": int(rec["target_length"]),
+                            "length": int(reg["length"]),
+                            "sequence": seq,
+                            "sequence_sha256": seq_sha256(seq),
+                            "native_nll_bits_per_res": float(lk["native_nll_bits_per_res"]),
+                            "native_loglik_bits_per_res": float(lk["native_loglik_bits_per_res"]),
+                            "H_seq": float(reg["H_seq"]),
+                            "distinct_5mer": float(reg["distinct_5mer"]),
+                            "no_repeated_5mer": bool(float(reg["distinct_5mer"]) >= 1.0 - 1e-9),
+                            "homopolymer_frac": float(reg["homopolymer_frac"]),
+                            "is_regular_sequence": bool(reg["is_regular_sequence"]),
+                        }
+                    )
+
+        # Compute exact `<30%` DIAMOND homology against training corpus once on rank 0
+        if ctx.is_rank0:
+            sim_hits = compute_max_train_seq_id(
+                [s["sequence"] for s in all_samples],
+                train_store,
+                corpus_tag=arm_id,
+                cache_dir=diamond_cache_dir,
+                diamond_bin=diamond_bin,
+                threads=diamond_threads,
+                sw_corpus_max_sequences=2000,
+            )
+            seen_5mers_global: set[str] = set()
+            seen_seq_shas: set[str] = set()
+            for s_rec, hit in zip(all_samples, sim_hits):
+                s_rec["max_train_seq_id"] = float(hit["max_train_seq_id"])
+                s_rec["nearest_train_evalue"] = hit.get("evalue")
+                s_rec["homology_method"] = hit.get("method")
+                seq = s_rec["sequence"]
+                is_unique_seq = s_rec["sequence_sha256"] not in seen_seq_shas
+                seen_seq_shas.add(s_rec["sequence_sha256"])
+                s_5mers = {seq[i : i + 5] for i in range(max(0, len(seq) - 4))}
+                cross_5mer_overlap = (
+                    float(len(s_5mers & seen_5mers_global)) / float(max(1, len(s_5mers)))
+                    if s_5mers
+                    else 0.0
+                )
+                is_cross_dedup = is_unique_seq and (cross_5mer_overlap < 0.20)
+                if is_cross_dedup:
+                    seen_5mers_global.update(s_5mers)
+                s_rec["cross_sample_5mer_overlap"] = round(cross_5mer_overlap, 5)
+                s_rec["passes_strict_pre_af3_gate"] = bool(
+                    s_rec["is_regular_sequence"]
+                    and s_rec["no_repeated_5mer"]
+                    and is_cross_dedup
+                    and float(s_rec["max_train_seq_id"]) < 0.30
                 )
 
-        # Compute exact `<30%` DIAMOND homology against training corpus
-        sim_hits = compute_max_train_seq_id(
-            [s["sequence"] for s in all_samples],
-            train_store,
-            corpus_tag=arm_id,
-            cache_dir=diamond_cache_dir,
-            diamond_bin=diamond_bin,
-            threads=diamond_threads,
-            sw_corpus_max_sequences=2000,
-        )
-        seen_5mers_global: set[str] = set()
-        seen_seq_shas: set[str] = set()
-        for s_rec, hit in zip(all_samples, sim_hits):
-            s_rec["max_train_seq_id"] = float(hit["max_train_seq_id"])
-            s_rec["nearest_train_evalue"] = hit.get("evalue")
-            s_rec["homology_method"] = hit.get("method")
-            seq = s_rec["sequence"]
-            is_unique_seq = s_rec["sequence_sha256"] not in seen_seq_shas
-            seen_seq_shas.add(s_rec["sequence_sha256"])
-            s_5mers = {seq[i : i + 5] for i in range(max(0, len(seq) - 4))}
-            cross_5mer_overlap = (
-                float(len(s_5mers & seen_5mers_global)) / float(max(1, len(s_5mers)))
-                if s_5mers
-                else 0.0
-            )
-            is_cross_dedup = is_unique_seq and (cross_5mer_overlap < 0.20)
-            if is_cross_dedup:
-                seen_5mers_global.update(s_5mers)
-            s_rec["cross_sample_5mer_overlap"] = round(cross_5mer_overlap, 5)
-            s_rec["passes_strict_pre_af3_gate"] = bool(
-                s_rec["is_regular_sequence"]
-                and s_rec["no_repeated_5mer"]
-                and is_cross_dedup
-                and float(s_rec["max_train_seq_id"]) < 0.30
-            )
+            with candidates_jsonl.open("w", encoding="utf-8") as fh:
+                for s_rec in all_samples:
+                    fh.write(json.dumps(s_rec, sort_keys=True) + "\n")
 
-        with candidates_jsonl.open("w", encoding="utf-8") as fh:
-            for s_rec in all_samples:
-                fh.write(json.dumps(s_rec, sort_keys=True) + "\n")
+        all_samples = broadcast_object_from_rank0(all_samples, is_distributed=ctx.is_distributed)
 
     gated_samples = [s for s in all_samples if bool(s.get("passes_strict_pre_af3_gate", False))]
-    with gated_jsonl.open("w", encoding="utf-8") as fh:
-        for s_rec in gated_samples:
-            fh.write(json.dumps(s_rec, sort_keys=True) + "\n")
+    if ctx.is_rank0:
+        with gated_jsonl.open("w", encoding="utf-8") as fh:
+            for s_rec in gated_samples:
+                fh.write(json.dumps(s_rec, sort_keys=True) + "\n")
+    if ctx.is_distributed:
+        dist.barrier()
 
-    # Stage MSA-free single-sequence AF3 JSON inputs (and parse any folded outputs present in af3_work_dir)
+    # Stage MSA-free single-sequence AF3 JSON inputs (and optionally execute across all ranks/GPUs)
     af3_items = gated_samples if gated_samples else all_samples
-    af3_cache = run_af3_single_sequence_batch(
-        af3_items,
-        work_dir=af3_work_dir,
-        config=AF3RunnerConfig(buckets=(128, 256, 384)),
-        execute_af3=bool(execute_af3),
-    )
+    if execute_af3:
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        run_af3_single_sequence_batch(
+            af3_items,
+            work_dir=af3_work_dir,
+            config=AF3RunnerConfig(
+                buckets=(128, 256, 384),
+                gpu_device=(ctx.local_rank if device.type == "cuda" else None),
+            ),
+            worker_rank=ctx.rank,
+            num_workers=ctx.world_size,
+            execute_af3=True,
+        )
+        if ctx.is_distributed:
+            dist.barrier()
+        af3_cache_r0: dict[str, dict[str, Any]] = {}
+        if ctx.is_rank0:
+            for p_sc in sorted(af3_work_dir.glob("af3_scores*.jsonl")):
+                af3_cache_r0.update(load_af3_receipt_cache(p_sc))
+        af3_cache = broadcast_object_from_rank0(af3_cache_r0, is_distributed=ctx.is_distributed)
+    else:
+        af3_cache_r0 = (
+            run_af3_single_sequence_batch(
+                af3_items,
+                work_dir=af3_work_dir,
+                config=AF3RunnerConfig(buckets=(128, 256, 384)),
+                worker_rank=0,
+                num_workers=1,
+                execute_af3=False,
+            )
+            if ctx.is_rank0
+            else {}
+        )
+        af3_cache = broadcast_object_from_rank0(af3_cache_r0, is_distributed=ctx.is_distributed)
     for s_rec in all_samples:
         sc = af3_cache.get(s_rec["seq_id"])
         if sc is not None:
@@ -1323,7 +1714,9 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=REPO_ROOT / "output/canonical/s3_4_nextgen_sweetspot/stage3_flagship/s3_4_flagship_summary.json",
     )
-    p.add_argument("--device", type=str, default="cuda:0" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--device", type=str, default="auto")
+    p.add_argument("--gpus", type=str, default=None)
+    p.add_argument("--no-multi-gpu", action="store_true")
     p.add_argument("--dtype", type=str, default="bfloat16")
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--n-mlm15-draws", type=int, default=16)
@@ -1344,281 +1737,323 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    spawn_rc = maybe_autospawn_torchrun(script_path=Path(__file__).resolve())
+    if spawn_rc is not None:
+        if spawn_rc != 0:
+            raise SystemExit(spawn_rc)
+        return
+
     t0 = time.perf_counter()
     args = parse_args()
-    dev = torch.device(args.device)
-    torch_dt = torch.bfloat16 if args.dtype in ("bf16", "bfloat16") and dev.type == "cuda" else torch.float32
+    ctx, dev, owns_pg = init_standalone_eval_dist(preferred_device=args.device, timeout_minutes=240)
+    try:
+        torch_dt = torch.bfloat16 if args.dtype in ("bf16", "bfloat16") and dev.type == "cuda" else torch.float32
 
-    bundle_dir = args.bundle_dir.resolve()
-    bundle = Stage2Bundle(bundle_dir)
-    manifest_path = bundle_dir / "bundle_manifest.json"
-    manifest_sha = sha256_file(manifest_path) if manifest_path.is_file() else ""
-    manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
-    mean_len_corpus = float(
-        (((manifest_doc.get("arms") or {}).get(args.arm_id) or {}).get("train") or {}).get("mean_length", 184.786)
-    )
-
-    backbone, r_spec, ckpt_meta = load_flagship_backbone(
-        args.ckpt_path.resolve(),
-        device=dev,
-        dtype=torch_dt,
-    )
-    param_counts = count_architecture_parameters(backbone)
-    param_counts["n_params_active_compute_equiv"] = compute_active_compute_equivalent_params(r_spec.architecture)
-
-    existing_receipt: dict[str, Any] | None = None
-    if args.run_receipt_json is not None and args.run_receipt_json.is_file():
-        existing_receipt = json.loads(args.run_receipt_json.read_text(encoding="utf-8"))
-
-    # Reuse `evaluate_natural_pool` from receipt if already present, else compute fresh
-    if existing_receipt is not None and isinstance(existing_receipt.get("final_eval"), dict):
-        nat_eval = dict(existing_receipt["final_eval"])
-        tokens_seen = int(existing_receipt.get("tokens_seen") or nat_eval.get("tokens_seen") or ckpt_meta["tokens_seen"])
-    else:
-        nat_eval = evaluate_natural_pool(
-            backbone,
-            bundle,
-            args.arm_id,
-            objective=r_spec.objective,
-            batch_size=args.batch_size,
-            precision="bf16" if torch_dt == torch.bfloat16 else "fp32",
-            eval_temperature_calibration=True,
-            eval_downstream=True,
-            eval_proteingym_full=True,
-            eval_layerwise_probes=True,
-        )
-        tokens_seen = int(ckpt_meta["tokens_seen"])
-
-    if "layerwise_probes" not in nat_eval or not nat_eval["layerwise_probes"]:
-        nat_eval["layerwise_probes"] = evaluate_natural_layerwise_probes(
-            backbone,
-            bundle,
-            objective=r_spec.objective,
-            batch_size=min(64, args.batch_size),
-            precision="bf16" if torch_dt == torch.bfloat16 else "fp32",
+        bundle_dir = args.bundle_dir.resolve()
+        bundle = Stage2Bundle(bundle_dir)
+        manifest_path = bundle_dir / "bundle_manifest.json"
+        manifest_sha = sha256_file(manifest_path) if manifest_path.is_file() else ""
+        manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+        mean_len_corpus = float(
+            (((manifest_doc.get("arms") or {}).get(args.arm_id) or {}).get("train") or {}).get("mean_length", 184.786)
         )
 
-    # Pillar 1: Open-Audit-Matched Three-Tier Holdout Panel (`16` MLM-15% draws + `32` LOO probes)
-    ev_open = _wrap_nextgen_ckpt_as_evaluator(
-        args.ckpt_path.resolve(),
-        device=str(dev),
-        dtype="bfloat16" if torch_dt == torch.bfloat16 else "float32",
-    )
-    seen_recs = _split_to_audit_records(
-        bundle, f"eval_train_sub_{args.arm_id}", split_tag="seen_train_sub", limit=args.max_holdout_seqs
-    )
-    hom_recs = _split_to_audit_records(
-        bundle, f"eval_unseen_homolog_{args.arm_id}", split_tag="unseen_homolog", limit=args.max_holdout_seqs
-    )
-    uf_recs = _split_to_audit_records(
-        bundle, "eval_unseen_fold", split_tag="unseen_fold", limit=args.max_holdout_seqs
-    )
-    seen_res = ev_open.evaluate_sequence_split(
-        seen_recs,
-        batch_size=min(64, args.batch_size),
-        n_mlm15_draws=args.n_mlm15_draws,
-        n_loo_probes=args.n_loo_probes,
-        n_mdm_strata=0,
-        eval_seed=20261203,
-        calibration_context=None,
-    )
-    cal_ctx = _extract_calibration_context(seen_res)
-    hom_res = ev_open.evaluate_sequence_split(
-        hom_recs,
-        batch_size=min(64, args.batch_size),
-        n_mlm15_draws=args.n_mlm15_draws,
-        n_loo_probes=args.n_loo_probes,
-        n_mdm_strata=0,
-        eval_seed=20261205,
-        calibration_context=cal_ctx,
-    )
-    uf_res = ev_open.evaluate_sequence_split(
-        uf_recs,
-        batch_size=min(64, args.batch_size),
-        n_mlm15_draws=args.n_mlm15_draws,
-        n_loo_probes=args.n_loo_probes,
-        n_mdm_strata=0,
-        eval_seed=20261207,
-        calibration_context=cal_ctx,
-    )
-    open_audit_3t: dict[str, Any] = {}
-    for r_name in ("mlm_15", "loo"):
-        if r_name in seen_res and r_name in hom_res and r_name in uf_res:
-            s_st, h_st, u_st = seen_res[r_name], hom_res[r_name], uf_res[r_name]
-            open_audit_3t[r_name] = compute_three_tier_decomposition(
-                float(s_st["bits_per_res"]),
-                float(h_st["bits_per_res"]),
-                float(u_st["bits_per_res"]),
-                h_seen_cal=s_st.get("calibrated_bits_per_res"),
-                h_unseen_homolog_cal=h_st.get("calibrated_bits_per_res"),
-                h_unseen_fold_cal=u_st.get("calibrated_bits_per_res"),
+        backbone, r_spec, ckpt_meta = load_flagship_backbone(
+            args.ckpt_path.resolve(),
+            device=dev,
+            dtype=torch_dt,
+        )
+        param_counts = count_architecture_parameters(backbone)
+        param_counts["n_params_active_compute_equiv"] = compute_active_compute_equivalent_params(r_spec.architecture)
+
+        existing_receipt: dict[str, Any] | None = None
+        if ctx.is_rank0 and args.run_receipt_json is not None and args.run_receipt_json.is_file():
+            existing_receipt = json.loads(args.run_receipt_json.read_text(encoding="utf-8"))
+        existing_receipt = broadcast_object_from_rank0(
+            existing_receipt, is_distributed=ctx.is_distributed
+        )
+
+        # Reuse `evaluate_natural_pool` from receipt if already present, else compute fresh across all ranks
+        if existing_receipt is not None and isinstance(existing_receipt.get("final_eval"), dict):
+            nat_eval = dict(existing_receipt["final_eval"])
+            tokens_seen = int(existing_receipt.get("tokens_seen") or nat_eval.get("tokens_seen") or ckpt_meta["tokens_seen"])
+        else:
+            nat_eval = evaluate_natural_pool(
+                backbone,
+                bundle,
+                args.arm_id,
+                objective=r_spec.objective,
+                batch_size=args.batch_size,
+                precision="bf16" if torch_dt == torch.bfloat16 else "fp32",
+                eval_temperature_calibration=True,
+                eval_downstream=True,
+                eval_proteingym_full=True,
+                eval_layerwise_probes=True,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
             )
-    del ev_open
+            tokens_seen = int(ckpt_meta["tokens_seen"])
 
-    open_sota_ref = None
-    if args.open_sota_panel_json is not None and args.open_sota_panel_json.is_file():
-        sota_doc = json.loads(args.open_sota_panel_json.read_text(encoding="utf-8"))
-        open_sota_ref = sota_doc.get("open_pure_sequence_sota_reference_panel")
+        if "layerwise_probes" not in nat_eval or not nat_eval["layerwise_probes"]:
+            nat_eval["layerwise_probes"] = evaluate_natural_layerwise_probes(
+                backbone,
+                bundle,
+                objective=r_spec.objective,
+                batch_size=min(64, args.batch_size),
+                precision="bf16" if torch_dt == torch.bfloat16 else "fp32",
+                rank=ctx.rank,
+                world_size=ctx.world_size,
+            )
 
-    # Pillar 2: MegaScale Zero-Shot (`M`) + Cross-Family Frozen-Representation Ridge (`R`)
-    ms_payload = bundle.load_megascale() or {}
-    ms_zeroshot = (nat_eval.get("downstream") or {}).get("megascale_ddg") or (
-        evaluate_megascale_ddg(
+        # Pillar 1: Open-Audit-Matched Three-Tier Holdout Panel (`16` MLM-15% draws + `32` LOO probes)
+        seen_recs = _split_to_audit_records(
+            bundle, f"eval_train_sub_{args.arm_id}", split_tag="seen_train_sub", limit=args.max_holdout_seqs
+        )
+        hom_recs = _split_to_audit_records(
+            bundle, f"eval_unseen_homolog_{args.arm_id}", split_tag="unseen_homolog", limit=args.max_holdout_seqs
+        )
+        uf_recs = _split_to_audit_records(
+            bundle, "eval_unseen_fold", split_tag="unseen_fold", limit=args.max_holdout_seqs
+        )
+        seen_res = _evaluate_nextgen_open_audit_split_ddp(
+            backbone,
+            r_spec.run_id,
+            seen_recs,
+            device=dev,
+            dtype=torch_dt,
+            batch_size=min(64, args.batch_size),
+            n_mlm15_draws=args.n_mlm15_draws,
+            n_loo_probes=args.n_loo_probes,
+            eval_seed=20261203,
+            calibration_context=None,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
+        )
+        cal_ctx = _extract_calibration_context(seen_res)
+        hom_res = _evaluate_nextgen_open_audit_split_ddp(
+            backbone,
+            r_spec.run_id,
+            hom_recs,
+            device=dev,
+            dtype=torch_dt,
+            batch_size=min(64, args.batch_size),
+            n_mlm15_draws=args.n_mlm15_draws,
+            n_loo_probes=args.n_loo_probes,
+            eval_seed=20261205,
+            calibration_context=cal_ctx,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
+        )
+        uf_res = _evaluate_nextgen_open_audit_split_ddp(
+            backbone,
+            r_spec.run_id,
+            uf_recs,
+            device=dev,
+            dtype=torch_dt,
+            batch_size=min(64, args.batch_size),
+            n_mlm15_draws=args.n_mlm15_draws,
+            n_loo_probes=args.n_loo_probes,
+            eval_seed=20261207,
+            calibration_context=cal_ctx,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
+        )
+        open_audit_3t: dict[str, Any] = {}
+        for r_name in ("mlm_15", "loo"):
+            if r_name in seen_res and r_name in hom_res and r_name in uf_res:
+                s_st, h_st, u_st = seen_res[r_name], hom_res[r_name], uf_res[r_name]
+                open_audit_3t[r_name] = compute_three_tier_decomposition(
+                    float(s_st["bits_per_res"]),
+                    float(h_st["bits_per_res"]),
+                    float(u_st["bits_per_res"]),
+                    h_seen_cal=s_st.get("calibrated_bits_per_res"),
+                    h_unseen_homolog_cal=h_st.get("calibrated_bits_per_res"),
+                    h_unseen_fold_cal=u_st.get("calibrated_bits_per_res"),
+                )
+
+        open_sota_ref = None
+        if ctx.is_rank0 and args.open_sota_panel_json is not None and args.open_sota_panel_json.is_file():
+            sota_doc = json.loads(args.open_sota_panel_json.read_text(encoding="utf-8"))
+            open_sota_ref = sota_doc.get("open_pure_sequence_sota_reference_panel")
+        open_sota_ref = broadcast_object_from_rank0(
+            open_sota_ref, is_distributed=ctx.is_distributed
+        )
+
+        # Pillar 2: MegaScale Zero-Shot (`M`) + Cross-Family Frozen-Representation Ridge (`R`)
+        ms_payload = bundle.load_megascale() or {}
+        ms_zeroshot = (nat_eval.get("downstream") or {}).get("megascale_ddg") or (
+            evaluate_megascale_ddg(
+                backbone,
+                ms_payload,
+                objective=r_spec.objective,
+                batch_size=args.batch_size,
+                precision="bf16" if torch_dt == torch.bfloat16 else "fp32",
+                rank=ctx.rank,
+                world_size=ctx.world_size,
+            )
+            if ms_payload
+            else None
+        )
+        ms_ridge = evaluate_megascale_cross_family_ridge(
             backbone,
             ms_payload,
-            objective=r_spec.objective,
+            device=dev,
+            dtype=torch_dt,
             batch_size=args.batch_size,
-            precision="bf16" if torch_dt == torch.bfloat16 else "fp32",
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
-        if ms_payload
-        else None
-    )
-    ms_ridge = evaluate_megascale_cross_family_ridge(
-        backbone,
-        ms_payload,
-        device=dev,
-        dtype=torch_dt,
-        batch_size=args.batch_size,
-    )
 
-    # Pillar 3: Domainome (`Beltran & Lehner 2025`) Zero-Shot (`M`) + Cross-Family Ridge (`R`)
-    dm_domains = load_domainome_domains(
-        args.domainome_cohort_json,
-        args.domainome_raw_zip,
-        max_domains=args.max_domainome_domains,
-    )
-    domainome_res = evaluate_domainome_pillar(
-        backbone,
-        dm_domains,
-        device=dev,
-        dtype=torch_dt,
-        batch_size=min(256, args.batch_size * 2),
-        eval_ridge_probe=True,
-    )
-
-    # Pillar 4: Full 217-Assay ProteinGym DMS Benchmark
-    proteingym_217 = evaluate_full_217_proteingym(
-        backbone,
-        dms_ref_csv=args.proteingym_ref_csv,
-        dms_dir=args.proteingym_dms_dir,
-        bundle_pg=bundle.load_proteingym(),
-        device=dev,
-        dtype=torch_dt,
-        batch_size=args.batch_size,
-        max_assays=args.max_proteingym_assays,
-    )
-
-    # Pillar 5 & 6: Layerwise Probes & Unseen-Fold Long-Range Contacts (`|i-j| >= 24`)
-    layerwise_probes = nat_eval.get("layerwise_probes")
-    uf_contacts = (nat_eval.get("downstream") or {}).get("unseen_fold_contacts") or (
-        evaluate_unseen_fold_contacts(
+        # Pillar 3: Domainome (`Beltran & Lehner 2025`) Zero-Shot (`M`) + Cross-Family Ridge (`R`)
+        dm_domains = load_domainome_domains(
+            args.domainome_cohort_json,
+            args.domainome_raw_zip,
+            max_domains=args.max_domainome_domains,
+        )
+        domainome_res = evaluate_domainome_pillar(
             backbone,
-            bundle.load_contacts(),
-            objective=r_spec.objective,
-            batch_size=args.batch_size,
-            precision="bf16" if torch_dt == torch.bfloat16 else "fp32",
+            dm_domains,
+            device=dev,
+            dtype=torch_dt,
+            batch_size=min(256, args.batch_size * 2),
+            eval_ridge_probe=True,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
-    )
 
-    # Pillar 7: De Novo Single-Sequence Generation + Strict 3-Way Gate + AF3 Staging/Scoring
-    denovo_gen = evaluate_denovo_generation_pillar(
-        backbone,
-        r_spec,
-        bundle,
-        arm_id=args.arm_id,
-        af3_work_dir=args.af3_work_dir.resolve(),
-        diamond_cache_dir=args.diamond_cache_dir.resolve(),
-        diamond_bin=args.diamond_bin,
-        temperatures=(0.7, 1.0),
-        n_samples_per_temp=args.n_gen_per_temp,
-        min_len=args.gen_min_len,
-        max_len=args.gen_max_len,
-        n_unmask_steps=args.gen_unmask_steps,
-        gibbs_steps=args.gen_gibbs_steps,
-        batch_size=min(64, args.batch_size),
-        dtype=torch_dt,
-        diamond_threads=args.diamond_threads,
-        execute_af3=args.run_af3,
-        delta_cal_bits=float(nat_eval.get("Delta_cal", 0.0)),
-    )
+        # Pillar 4: Full 217-Assay ProteinGym DMS Benchmark
+        proteingym_217 = evaluate_full_217_proteingym(
+            backbone,
+            dms_ref_csv=args.proteingym_ref_csv,
+            dms_dir=args.proteingym_dms_dir,
+            bundle_pg=bundle.load_proteingym(),
+            device=dev,
+            dtype=torch_dt,
+            batch_size=args.batch_size,
+            max_assays=args.max_proteingym_assays,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
+        )
 
-    # Part 8: Historical Distributed Step, Token & FLOPs Provenance Ledger
-    git_sha = _resolve_git_commit(override=args.git_commit)
-    ledger = build_historical_step_and_flops_ledger(
-        r_spec,
-        tokens_seen=tokens_seen,
-        phase1_ws64_steps=args.phase1_ws64_steps,
-        phase2_ws56_steps=args.phase2_ws56_steps,
-        mean_seq_len=mean_len_corpus,
-        git_commit=git_sha,
-        bundle_manifest_sha256=manifest_sha,
-    )
+        # Pillar 5 & 6: Layerwise Probes & Unseen-Fold Long-Range Contacts (`|i-j| >= 24`)
+        layerwise_probes = nat_eval.get("layerwise_probes")
+        uf_contacts = (nat_eval.get("downstream") or {}).get("unseen_fold_contacts") or (
+            evaluate_unseen_fold_contacts(
+                backbone,
+                bundle.load_contacts(),
+                objective=r_spec.objective,
+                batch_size=args.batch_size,
+                precision="bf16" if torch_dt == torch.bfloat16 else "fp32",
+                rank=ctx.rank,
+                world_size=ctx.world_size,
+            )
+        )
 
-    # Stamp provenance ledger into the flagship run receipt JSON if provided
-    if existing_receipt is not None and args.run_receipt_json is not None:
-        existing_receipt["historical_training_ledger"] = ledger
-        existing_receipt["git_commit"] = git_sha
-        existing_receipt["bundle_manifest_sha256"] = manifest_sha
-        assert_no_forbidden_infra_strings(existing_receipt, label="flagship_run_receipt")
-        atomic_write_json_with_sha256(args.run_receipt_json.resolve(), existing_receipt)
+        # Pillar 7: De Novo Single-Sequence Generation + Strict 3-Way Gate + AF3 Staging/Scoring
+        denovo_gen = evaluate_denovo_generation_pillar(
+            backbone,
+            r_spec,
+            bundle,
+            arm_id=args.arm_id,
+            af3_work_dir=args.af3_work_dir.resolve(),
+            diamond_cache_dir=args.diamond_cache_dir.resolve(),
+            diamond_bin=args.diamond_bin,
+            temperatures=(0.7, 1.0),
+            n_samples_per_temp=args.n_gen_per_temp,
+            min_len=args.gen_min_len,
+            max_len=args.gen_max_len,
+            n_unmask_steps=args.gen_unmask_steps,
+            gibbs_steps=args.gen_gibbs_steps,
+            batch_size=min(64, args.batch_size),
+            dtype=torch_dt,
+            diamond_threads=args.diamond_threads,
+            execute_af3=args.run_af3,
+            delta_cal_bits=float(nat_eval.get("Delta_cal", 0.0)),
+            rank=ctx.rank,
+            world_size=ctx.world_size,
+        )
 
-    summary = _strip_private_arrays(
-        {
-            "schema": ENDGAME_SUMMARY_SCHEMA,
-            "created_utc": _now_utc(),
-            "run_id": r_spec.run_id,
-            "objective": r_spec.objective,
-            "corpus_arm_id": args.arm_id,
-            "B_ext_inference_bits": 0.0,
-            "parameter_counts": param_counts,
-            "historical_training_ledger": ledger,
-            "pillar_1_three_tier_and_open_sota_panel": {
-                "H0_bits_aa20": H0_BITS,
-                "native_per_split_calibrated": {
-                    "H_unseen_fold": nat_eval.get("H_unseen_fold"),
-                    "H_unseen_fold_cal": nat_eval.get("H_unseen_fold_cal"),
-                    "Delta_cal": nat_eval.get("Delta_cal"),
-                    "optimal_temperature": nat_eval.get("optimal_temperature"),
-                    "delta_h_univ_cal": nat_eval.get("delta_h_univ_cal"),
-                    "delta_h_spec": nat_eval.get("delta_h_spec"),
-                    "delta_h_res": nat_eval.get("delta_h_res"),
-                    "three_tier_bits": nat_eval.get("three_tier_bits"),
-                },
-                "open_audit_protocol_eval": {
-                    "n_mlm15_draws": int(args.n_mlm15_draws),
-                    "n_loo_probes": int(args.n_loo_probes),
-                    "splits": {
-                        "eval_train_sub": seen_res,
-                        "eval_unseen_homolog": hom_res,
-                        "eval_unseen_fold": uf_res,
+        if ctx.is_rank0:
+            # Part 8: Historical Distributed Step, Token & FLOPs Provenance Ledger
+            git_sha = _resolve_git_commit(override=args.git_commit)
+            ledger = build_historical_step_and_flops_ledger(
+                r_spec,
+                tokens_seen=tokens_seen,
+                phase1_ws64_steps=args.phase1_ws64_steps,
+                phase2_ws56_steps=args.phase2_ws56_steps,
+                mean_seq_len=mean_len_corpus,
+                git_commit=git_sha,
+                bundle_manifest_sha256=manifest_sha,
+            )
+
+            # Stamp provenance ledger into the flagship run receipt JSON if provided
+            if existing_receipt is not None and args.run_receipt_json is not None:
+                existing_receipt["historical_training_ledger"] = ledger
+                existing_receipt["git_commit"] = git_sha
+                existing_receipt["bundle_manifest_sha256"] = manifest_sha
+                assert_no_forbidden_infra_strings(existing_receipt, label="flagship_run_receipt")
+                atomic_write_json_with_sha256(args.run_receipt_json.resolve(), existing_receipt)
+
+            summary = _strip_private_arrays(
+                {
+                    "schema": ENDGAME_SUMMARY_SCHEMA,
+                    "created_utc": _now_utc(),
+                    "run_id": r_spec.run_id,
+                    "objective": r_spec.objective,
+                    "corpus_arm_id": args.arm_id,
+                    "B_ext_inference_bits": 0.0,
+                    "parameter_counts": param_counts,
+                    "historical_training_ledger": ledger,
+                    "pillar_1_three_tier_and_open_sota_panel": {
+                        "H0_bits_aa20": H0_BITS,
+                        "native_per_split_calibrated": {
+                            "H_unseen_fold": nat_eval.get("H_unseen_fold"),
+                            "H_unseen_fold_cal": nat_eval.get("H_unseen_fold_cal"),
+                            "Delta_cal": nat_eval.get("Delta_cal"),
+                            "optimal_temperature": nat_eval.get("optimal_temperature"),
+                            "delta_h_univ_cal": nat_eval.get("delta_h_univ_cal"),
+                            "delta_h_spec": nat_eval.get("delta_h_spec"),
+                            "delta_h_res": nat_eval.get("delta_h_res"),
+                            "three_tier_bits": nat_eval.get("three_tier_bits"),
+                        },
+                        "open_audit_protocol_eval": {
+                            "n_mlm15_draws": int(args.n_mlm15_draws),
+                            "n_loo_probes": int(args.n_loo_probes),
+                            "splits": {
+                                "eval_train_sub": seen_res,
+                                "eval_unseen_homolog": hom_res,
+                                "eval_unseen_fold": uf_res,
+                            },
+                            "three_tier": open_audit_3t,
+                        },
+                        "open_pure_sequence_sota_reference_panel": open_sota_ref,
                     },
-                    "three_tier": open_audit_3t,
-                },
-                "open_pure_sequence_sota_reference_panel": open_sota_ref,
-            },
-            "pillar_2_megascale_stability": {
-                "zero_shot_likelihood_ranking": ms_zeroshot,
-                "frozen_representation_cross_family_ridge": ms_ridge,
-            },
-            "pillar_3_domainome_abundance": domainome_res,
-            "pillar_4_proteingym_dms_217": proteingym_217,
-            "pillar_5_layerwise_linear_probes": layerwise_probes,
-            "pillar_6_unseen_fold_long_range_contacts": uf_contacts,
-            "pillar_7_denovo_single_sequence_generation_af3": denovo_gen,
-            "eval_wall_sec": round(time.perf_counter() - t0, 2),
-        }
-    )
-    assert_no_forbidden_infra_strings(summary, label="s3_4_flagship_summary.json")
-    atomic_write_json_with_sha256(args.out_summary_json.resolve(), summary)
-    print(
-        f"[s3.4-endgame] Wrote {args.out_summary_json} (+ .sha256) in {summary['eval_wall_sec']}s | "
-        f"dh_univ_cal={nat_eval.get('delta_h_univ_cal')}, Delta_cal={nat_eval.get('Delta_cal')}, "
-        f"Domainome(M/R)=({(domainome_res.get('zero_shot_likelihood_ranking') or {}).get('group_mean_spearman')}, "
-        f"{(domainome_res.get('frozen_representation_cross_family_ridge') or {}).get('group_mean_spearman')}), "
-        f"ProteinGym217={proteingym_217.get('cluster_mean_spearman')}, "
-        f"DeNovoGatePassed={denovo_gen.get('n_strict_gate_passed_staged_for_af3')}/{denovo_gen.get('n_total_candidates')}",
-        flush=True,
-    )
+                    "pillar_2_megascale_stability": {
+                        "zero_shot_likelihood_ranking": ms_zeroshot,
+                        "frozen_representation_cross_family_ridge": ms_ridge,
+                    },
+                    "pillar_3_domainome_abundance": domainome_res,
+                    "pillar_4_proteingym_dms_217": proteingym_217,
+                    "pillar_5_layerwise_linear_probes": layerwise_probes,
+                    "pillar_6_unseen_fold_long_range_contacts": uf_contacts,
+                    "pillar_7_denovo_single_sequence_generation_af3": denovo_gen,
+                    "eval_wall_sec": round(time.perf_counter() - t0, 2),
+                }
+            )
+            assert_no_forbidden_infra_strings(summary, label="s3_4_flagship_summary.json")
+            atomic_write_json_with_sha256(args.out_summary_json.resolve(), summary)
+            print(
+                f"[s3.4-endgame] Wrote {args.out_summary_json} (+ .sha256) in {summary['eval_wall_sec']}s "
+                f"(world_size={ctx.world_size}) | "
+                f"dh_univ_cal={nat_eval.get('delta_h_univ_cal')}, Delta_cal={nat_eval.get('Delta_cal')}, "
+                f"Domainome(M/R)=({(domainome_res.get('zero_shot_likelihood_ranking') or {}).get('group_mean_spearman')}, "
+                f"{(domainome_res.get('frozen_representation_cross_family_ridge') or {}).get('group_mean_spearman')}), "
+                f"ProteinGym217={proteingym_217.get('cluster_mean_spearman')}, "
+                f"DeNovoGatePassed={denovo_gen.get('n_strict_gate_passed_staged_for_af3')}/{denovo_gen.get('n_total_candidates')}",
+                flush=True,
+            )
+    finally:
+        cleanup_standalone_eval_dist(owns_pg)
 
 
 if __name__ == "__main__":

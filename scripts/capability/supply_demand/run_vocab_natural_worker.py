@@ -14,6 +14,7 @@ import argparse
 import contextlib
 import json
 import math
+import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -27,6 +28,10 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.capability.distributed_eval import (  # noqa: E402
+    resolve_visible_gpu_ids,
+    run_multi_gpu_job_queue,
+)
 from src.capability.probing.probes import (  # noqa: E402
     evaluate_burial_layerwise_probe,
     evaluate_contact_layerwise_probe,
@@ -37,7 +42,6 @@ from src.capability.supply_demand.corpus import (  # noqa: E402
 )
 from src.capability.supply_demand.model import VariableLengthProteinTransformer  # noqa: E402
 from src.capability.supply_demand.spec import (  # noqa: E402
-    LN2,
     assert_no_forbidden_infra_strings,
     canonicalize_objective,
     choose_milestone_epochs,
@@ -148,7 +152,10 @@ def execute_vocab_natural_run(
     hom_store = SubwordSequenceStore.from_sequences(hom_seqs, tokenizer)
     unf_store = SubwordSequenceStore.from_sequences(unf_seqs, tokenizer)
 
-    dev = torch.device(device if (str(device) == "cpu" or torch.cuda.is_available()) else "cpu")
+    if str(device).strip().lower() in ("", "auto"):
+        dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    else:
+        dev = torch.device(device if (str(device) == "cpu" or torch.cuda.is_available()) else "cpu")
     max_tok_len = max(
         int(train_store.token_lengths.max()) if train_store.n_sequences else 16,
         int(unf_store.token_lengths.max()) if unf_store.n_sequences else 16,
@@ -408,7 +415,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--grad-accum-steps", type=int, default=2)
     p.add_argument("--precision", type=str, default="bf16", choices=["bf16", "fp32_strict"])
-    p.add_argument("--device", type=str, default="cuda:0")
+    p.add_argument("--device", type=str, default="auto")
+    p.add_argument(
+        "--gpus",
+        type=str,
+        default="",
+        help="Comma-separated GPU IDs for dynamic lease-stealing multi-GPU workers.",
+    )
+    p.add_argument(
+        "--no-multi-gpu",
+        action="store_true",
+        help="Disable automatic multi-GPU worker spawning when >=2 GPUs are visible.",
+    )
+    p.add_argument(
+        "--single-worker",
+        action="store_true",
+        help="Run a single in-process lease-stealing worker without spawning sibling GPU workers.",
+    )
     p.add_argument("--seed", type=int, default=20261128)
     p.add_argument("--skip-downstream", action="store_true")
     p.add_argument("--skip-3d-probes", action="store_true")
@@ -417,13 +440,82 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    bundle = Stage2Bundle(args.bundle_dir)
     out_dir = args.out_dir.resolve()
-    lease_mgr = SharedLeaseManager(out_dir / "leases")
 
     vocabs = [v.strip() for v in args.vocab_modes.split(",") if v.strip()]
     scales = [s.strip() for s in args.scales.split(",") if s.strip()]
     objectives = [canonicalize_objective(o.strip()) for o in args.objectives.split(",") if o.strip()]
+
+    pending_run_ids: list[str] = []
+    for sc in scales:
+        for vm in vocabs:
+            for obj in objectives:
+                run_id = (
+                    f"p2_vocab_{slugify_token(vm)}_{slugify_token(args.arm_id)}"
+                    f"_{slugify_token(obj)}_{slugify_token(sc)}_e{int(args.max_epochs)}"
+                )
+                if not (
+                    (out_dir / "runs" / f"{run_id}.json").is_file()
+                    and (out_dir / "runs" / f"{run_id}.json.sha256").is_file()
+                ):
+                    pending_run_ids.append(run_id)
+
+    gpu_ids = resolve_visible_gpu_ids(args.gpus or None)
+    if (
+        not args.single_worker
+        and not args.no_multi_gpu
+        and os.environ.get("PLM_DISABLE_AUTOSPAWN", "0") != "1"
+        and args.device.strip().lower() in ("", "auto")
+        and len(gpu_ids) >= 2
+        and len(pending_run_ids) >= 2
+    ):
+        n_workers = min(len(gpu_ids), len(pending_run_ids))
+        script_path = str(Path(__file__).resolve())
+        base_cmd = [
+            sys.executable,
+            script_path,
+            "--bundle-dir",
+            str(args.bundle_dir),
+            "--out-dir",
+            str(out_dir),
+            "--arm-id",
+            str(args.arm_id),
+            "--vocab-modes",
+            str(args.vocab_modes),
+            "--scales",
+            str(args.scales),
+            "--objectives",
+            str(args.objectives),
+            "--max-epochs",
+            str(args.max_epochs),
+            "--batch-size",
+            str(args.batch_size),
+            "--grad-accum-steps",
+            str(args.grad_accum_steps),
+            "--precision",
+            str(args.precision),
+            "--device",
+            "auto",
+            "--seed",
+            str(args.seed),
+            "--single-worker",
+            "--no-multi-gpu",
+        ]
+        if args.skip_downstream:
+            base_cmd.append("--skip-downstream")
+        if args.skip_3d_probes:
+            base_cmd.append("--skip-3d-probes")
+
+        run_multi_gpu_job_queue(
+            list(range(n_workers)),
+            lambda _idx, _slot, _gpu_tok: base_cmd,
+            gpus=gpu_ids[:n_workers],
+            label="vocab-natural-workers",
+        )
+        return 0
+
+    bundle = Stage2Bundle(args.bundle_dir)
+    lease_mgr = SharedLeaseManager(out_dir / "leases")
 
     for sc in scales:
         for vm in vocabs:

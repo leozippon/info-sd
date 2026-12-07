@@ -2,24 +2,33 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import math
 import time
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
+from ..distributed_eval import (
+    EvalDistContext,
+    all_reduce_sum_f64,
+    build_canonical_batches,
+    compute_distributed_temperature_calibrated_bits,
+    gather_indexed_objects,
+    lpt_partition_indices,
+    resolve_eval_dist_context,
+    stripe_canonical_batches,
+)
 from ..supply_demand.evaluation import (
     DEFAULT_LOO_PROBES,
     NUM_EVAL_STRATA,
     _deterministic_valid_mask,
     _safe_spearman,
     compute_contact_metrics_for_domain,
-    compute_temperature_calibrated_bits,
     compute_three_tier_decomposition,
     evaluate_megascale_ddg,
     evaluate_proteingym_substitutions,
@@ -39,13 +48,19 @@ from .spec import (
     CONTACT_DISTANCE_CUTOFF,
     LN2,
     MASK_TOKEN_ID,
-    STRUCT_ABSENT_TOKEN_ID,
     VOCAB_AA,
     canonicalize_objective,
     default_mask_rate_for_objective,
     is_fixed_mask_objective,
     objective_display_name,
 )
+
+
+def _optional_dist_kwargs(fn: Callable[..., Any], ctx: EvalDistContext) -> dict[str, int]:
+    params = inspect.signature(fn).parameters
+    if "rank" in params and "world_size" in params:
+        return {"rank": ctx.rank, "world_size": ctx.world_size}
+    return {}
 
 
 def _eval_autocast(device: torch.device, precision: str) -> Any:
@@ -91,6 +106,8 @@ def evaluate_multimodal_split_native(
     mask_rate: float | None = None,
     eval_temperature_calibration: bool = False,
     cal_max_tokens: int | None = None,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate native AA cross-entropy (bits/res) with Z = Z_true, Z = Z_shuf, or Z = empty."""
     canon_obj = canonicalize_objective(objective)
@@ -98,6 +115,7 @@ def evaluate_multimodal_split_native(
         raise ValueError("Cannot evaluate empty PackedMultimodalStore")
 
     t0 = time.perf_counter()
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
     was_training = model.training
     model.eval()
     device = next(model.parameters()).device
@@ -106,6 +124,43 @@ def evaluate_multimodal_split_native(
 
     order_idx = np.argsort(store.lengths, kind="mergesort")
     n_seq = store.n_sequences
+    canon_batches = build_canonical_batches(n_seq, batch_size=batch_size, order_idx=order_idx)
+    my_batches = stripe_canonical_batches(canon_batches, rank=ctx.rank, world_size=ctx.world_size)
+
+    batch_cal_cap: dict[int, int] | None = None
+    if eval_temperature_calibration and cal_max_tokens is not None:
+        batch_cal_cap = {}
+        running_cal = 0
+        cap_tot = max(0, int(cal_max_tokens))
+        for cb_item in canon_batches:
+            lens_b = torch.from_numpy(store.lengths[cb_item.indices].astype(np.int64))
+            if canon_obj == "ar":
+                b_toks = int(lens_b.sum().item())
+            elif canon_obj in ("oa_uniform", "mdm_cosine"):
+                g_b = torch.from_numpy(cb_item.indices).to(dtype=torch.int64)
+                b_toks = 0
+                for s_i in range(int(n_draws)):
+                    off_b = torch.remainder(g_b + 7 * s_i, int(n_draws))
+                    u_b = (
+                        float(s_i) + (off_b.to(dtype=torch.float64) + 0.5) / float(n_draws)
+                    ) / float(n_draws)
+                    m_b = torch.clamp(
+                        torch.floor(u_b * lens_b.to(dtype=torch.float64)).to(dtype=torch.int64) + 1,
+                        min=1,
+                    )
+                    m_b = torch.minimum(m_b, lens_b)
+                    b_toks += int(m_b.sum().item())
+            else:
+                k_b = torch.clamp(
+                    torch.round(lens_b.to(dtype=torch.float32) * eff_mask_rate).to(dtype=torch.int64),
+                    min=1,
+                )
+                k_b = torch.minimum(k_b, lens_b)
+                b_toks = int(k_b.sum().item()) * int(n_draws)
+            rem_b = max(0, cap_tot - running_cal)
+            take_b = min(b_toks, rem_b)
+            batch_cal_cap[cb_item.batch_idx] = take_b
+            running_cal += take_b
 
     total_weighted_bits = 0.0
     total_residues = 0
@@ -116,7 +171,8 @@ def evaluate_multimodal_split_native(
     cal_logits_chunks: list[torch.Tensor] = []
     cal_targets_chunks: list[torch.Tensor] = []
     cal_weights_chunks: list[torch.Tensor] = []
-    cal_tokens_collected = 0
+    cur_batch_cal_collected = 0
+    cur_batch_cal_limit: int | None = None
 
     def _collect_cal(
         logits_b: torch.Tensor,
@@ -124,10 +180,10 @@ def evaluate_multimodal_split_native(
         mask_b: torch.Tensor,
         weights_b: torch.Tensor,
     ) -> None:
-        nonlocal cal_tokens_collected
+        nonlocal cur_batch_cal_collected
         if not eval_temperature_calibration:
             return
-        if cal_max_tokens is not None and cal_tokens_collected >= int(cal_max_tokens):
+        if cur_batch_cal_limit is not None and cur_batch_cal_collected >= cur_batch_cal_limit:
             return
         sel_l = logits_b[mask_b].detach().to(device="cpu", dtype=torch.float16)
         sel_t = targets_b[mask_b].detach().to(device="cpu", dtype=torch.uint8)
@@ -135,19 +191,22 @@ def evaluate_multimodal_split_native(
         n_new = int(sel_t.numel())
         if n_new == 0:
             return
-        if cal_max_tokens is not None:
-            rem = int(cal_max_tokens) - cal_tokens_collected
+        if cur_batch_cal_limit is not None:
+            rem = cur_batch_cal_limit - cur_batch_cal_collected
             if n_new > rem:
                 sel_l, sel_t, sel_w = sel_l[:rem], sel_t[:rem], sel_w[:rem]
                 n_new = rem
         cal_logits_chunks.append(sel_l)
         cal_targets_chunks.append(sel_t)
         cal_weights_chunks.append(sel_w)
-        cal_tokens_collected += n_new
+        cur_batch_cal_collected += n_new
 
     try:
-        for start in range(0, n_seq, max(1, int(batch_size))):
-            batch_np = order_idx[start : start + int(batch_size)]
+        for cb in my_batches:
+            start = cb.start
+            batch_np = cb.indices
+            cur_batch_cal_collected = 0
+            cur_batch_cal_limit = None if batch_cal_cap is None else batch_cal_cap[cb.batch_idx]
             batch = store.collate_indices(batch_np, device=device, pad_to_multiple=8)
             tokens = batch["aa_tokens"]
             lengths = batch["lengths"]
@@ -163,7 +222,7 @@ def evaluate_multimodal_split_native(
                 cb_m = batch["cb_mask"]
                 if shuffle_structure:
                     s_tok, g_feat = _shuffle_struct_within_seq(
-                        s_tok, g_feat, lengths, seed=eval_seed + start
+                        s_tok, g_feat, lengths, seed=int(eval_seed) + start
                     )
                     # Break 3D pairwise correspondence as well by setting cb_mask to False
                     cb_m = torch.zeros_like(cb_m)
@@ -299,6 +358,23 @@ def evaluate_multimodal_split_native(
         if was_training:
             model.train()
 
+    red = all_reduce_sum_f64(
+        [
+            total_weighted_bits,
+            float(total_residues),
+            seq_mean_bits_sum,
+            total_correct,
+            total_eval_tokens,
+        ],
+        device=device,
+        is_distributed=ctx.is_distributed,
+    )
+    total_weighted_bits = float(red[0])
+    total_residues = int(round(float(red[1])))
+    seq_mean_bits_sum = float(red[2])
+    total_correct = float(red[3])
+    total_eval_tokens = float(red[4])
+
     out: dict[str, Any] = {
         "objective": canon_obj,
         "paradigm_display": objective_display_name(canon_obj),
@@ -311,13 +387,23 @@ def evaluate_multimodal_split_native(
         "token_accuracy": float(total_correct / float(max(1.0, total_eval_tokens))),
         "eval_wall_sec": float(time.perf_counter() - t0),
     }
-    if eval_temperature_calibration and cal_logits_chunks:
-        cal_res = compute_temperature_calibrated_bits(
-            torch.cat(cal_logits_chunks, dim=0),
-            torch.cat(cal_targets_chunks, dim=0),
-            weights=torch.cat(cal_weights_chunks, dim=0),
+    if eval_temperature_calibration:
+        c_lg = torch.cat(cal_logits_chunks, dim=0) if cal_logits_chunks else None
+        c_tg = torch.cat(cal_targets_chunks, dim=0) if cal_targets_chunks else None
+        c_wt = (
+            torch.cat(cal_weights_chunks, dim=0)
+            if cal_weights_chunks
+            else torch.empty((0,), dtype=torch.float32)
         )
-        out["temperature_calibration"] = cal_res
+        cal_res = compute_distributed_temperature_calibrated_bits(
+            c_lg,
+            c_tg,
+            weights=c_wt,
+            device=device,
+            is_distributed=ctx.is_distributed,
+        )
+        if math.isfinite(cal_res["calibrated_bits_per_tok"]):
+            out["temperature_calibration"] = cal_res
     return out
 
 
@@ -337,6 +423,8 @@ def evaluate_multimodal_three_tier(
     eval_seed: int = 20261129,
     mask_rate: float | None = None,
     eval_temperature_calibration: bool = True,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate Eq. (3a)-(3b) three-tier bits and B_ext(Z) external conditioning offload.
 
@@ -347,6 +435,7 @@ def evaluate_multimodal_three_tier(
       plus optional Z = Z_true diagnostic to measure in-model conditional capacity.
     """
     t0 = time.perf_counter()
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
     canon_obj = canonicalize_objective(objective)
     primary_use_struct = mode == "struct_cond"
 
@@ -368,6 +457,8 @@ def evaluate_multimodal_three_tier(
             eval_seed=eval_seed + idx * 101,
             mask_rate=mask_rate,
             eval_temperature_calibration=(eval_temperature_calibration and name == "unseen_fold"),
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
 
     native_eq3a = compute_three_tier_decomposition(
@@ -384,6 +475,7 @@ def evaluate_multimodal_three_tier(
     # Compute pure-sequence LOO when Z = empty (for pure_seq & joint_to_seq)
     loo_eq3a: dict[str, Any] | None = None
     if not primary_use_struct:
+        loo_dist_kw = _optional_dist_kwargs(evaluate_split_loo, ctx)
         loo_splits = {}
         for idx, (name, st) in enumerate(splits.items()):
             loo_splits[name] = evaluate_split_loo(
@@ -394,6 +486,7 @@ def evaluate_multimodal_three_tier(
                 precision=precision,
                 n_probes=loo_probes,
                 eval_seed=eval_seed + 10_000 + idx * 101,
+                **loo_dist_kw,
             )
         loo_eq3a = compute_three_tier_decomposition(
             h_train=loo_splits["train"]["bits_per_res"],
@@ -418,6 +511,8 @@ def evaluate_multimodal_three_tier(
             eval_seed=eval_seed + 202,
             mask_rate=mask_rate,
             eval_temperature_calibration=eval_temperature_calibration,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
         uf_shuf = evaluate_multimodal_split_native(
             model,
@@ -431,6 +526,8 @@ def evaluate_multimodal_three_tier(
             eval_seed=eval_seed + 202,
             mask_rate=mask_rate,
             eval_temperature_calibration=eval_temperature_calibration,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
         h_true = float(splits_native["unseen_fold"]["bits_per_res"])
         h_abs = float(uf_absent["bits_per_res"])
@@ -476,6 +573,8 @@ def evaluate_multimodal_three_tier(
             eval_seed=eval_seed + 202,
             mask_rate=mask_rate,
             eval_temperature_calibration=eval_temperature_calibration,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
         h_empty = float(splits_native["unseen_fold"]["bits_per_res"])
         h_cond = float(uf_cond["bits_per_res"])
@@ -517,6 +616,8 @@ def evaluate_sequence_to_structure_readout(
     batch_size: int = 32,
     precision: str = "bf16",
     max_domains: int = 128,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Direct sequence-to-structure readout at Z = empty (3Di CE/accuracy + contact head AUROC/P@L).
 
@@ -527,21 +628,26 @@ def evaluate_sequence_to_structure_readout(
         return {"available": False}
 
     t0 = time.perf_counter()
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
     was_training = model.training
     model.eval()
     device = next(model.parameters()).device
     autocast_ctx = _eval_autocast(device, precision)
 
     n_eval = min(unseen_fold_store.n_sequences, int(max_domains))
+    canon_batches = build_canonical_batches(n_eval, batch_size=batch_size)
+    my_batches = stripe_canonical_batches(canon_batches, rank=ctx.rank, world_size=ctx.world_size)
+
     total_3di_bits = 0.0
     total_3di_correct = 0.0
     total_3di_tokens = 0.0
-    sep6_rows: list[dict[str, float]] = []
-    sep24_rows: list[dict[str, float]] = []
+    local_contact_pairs: list[
+        tuple[int, tuple[dict[str, float] | None, dict[str, float] | None]]
+    ] = []
 
     try:
-        for start in range(0, n_eval, max(1, int(batch_size))):
-            idx_np = np.arange(start, min(n_eval, start + int(batch_size)), dtype=np.int64)
+        for cb in my_batches:
+            idx_np = cb.indices
             batch = unseen_fold_store.collate_indices(idx_np, device=device, pad_to_multiple=8)
             tokens = batch["aa_tokens"]
             lengths = batch["lengths"]
@@ -590,21 +696,40 @@ def evaluate_sequence_to_structure_readout(
             if out.contact_logits is not None:
                 c_np = out.contact_logits.float().cpu().numpy()
                 for b_i in range(bsz):
+                    dom_idx = int(idx_np[b_i])
                     L = int(lengths[b_i].item())
                     cmap = c_np[b_i, :L, :L]
                     m6 = compute_contact_metrics_for_domain(
                         cmap, cb_coords[b_i, :L], cb_mask[b_i, :L], min_sep=6, contact_cutoff=CONTACT_DISTANCE_CUTOFF
                     )
-                    if m6 is not None:
-                        sep6_rows.append(m6)
                     m24 = compute_contact_metrics_for_domain(
                         cmap, cb_coords[b_i, :L], cb_mask[b_i, :L], min_sep=24, contact_cutoff=CONTACT_DISTANCE_CUTOFF
                     )
-                    if m24 is not None:
-                        sep24_rows.append(m24)
+                    local_contact_pairs.append((dom_idx, (m6, m24)))
     finally:
         if was_training:
             model.train()
+
+    red_3di = all_reduce_sum_f64(
+        [total_3di_bits, total_3di_correct, total_3di_tokens],
+        device=device,
+        is_distributed=ctx.is_distributed,
+    )
+    total_3di_bits = float(red_3di[0])
+    total_3di_correct = float(red_3di[1])
+    total_3di_tokens = float(red_3di[2])
+
+    gathered_contacts = gather_indexed_objects(
+        local_contact_pairs,
+        is_distributed=ctx.is_distributed,
+    )
+    sep6_rows: list[dict[str, float]] = []
+    sep24_rows: list[dict[str, float]] = []
+    for _dom_idx, (m6, m24) in gathered_contacts:
+        if m6 is not None:
+            sep6_rows.append(m6)
+        if m24 is not None:
+            sep24_rows.append(m24)
 
     def _agg(rows: list[dict[str, float]]) -> dict[str, Any]:
         if not rows:
@@ -657,8 +782,11 @@ def evaluate_multimodal_megascale(
     objective: str,
     batch_size: int = 128,
     precision: str = "bf16",
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate MegaScale ddG: strictly Z = empty for pure_seq/joint_to_seq, and Z = Z_WT for struct_cond."""
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
     canon_obj = canonicalize_objective(objective)
     scope_meta = _external_benchmark_scope_fields(megascale_payload)
     if mode != "struct_cond":
@@ -668,6 +796,8 @@ def evaluate_multimodal_megascale(
             objective=canon_obj,
             batch_size=batch_size,
             precision=precision,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
         res["eval_condition"] = "Z_empty"
         res.update(scope_meta)
@@ -680,12 +810,17 @@ def evaluate_multimodal_megascale(
     device = next(model.parameters()).device
     autocast_ctx = _eval_autocast(device, precision)
 
-    primary_by_stratum: dict[str, list[float]] = defaultdict(list)
-    all_rhos: list[float] = []
-    n_with_struct = 0
+    domains = list(megascale_payload.get("domains", []))
+    dom_costs = [
+        float(max(1, len(d.get("variants", []))) * max(1, len(str(d.get("wildtype", "")))))
+        for d in domains
+    ]
+    my_dom_indices = lpt_partition_indices(dom_costs, rank=ctx.rank, world_size=ctx.world_size)
+    local_dom_rows: list[tuple[int, tuple[str, float, int]]] = []
 
     try:
-        for dom in megascale_payload.get("domains", []):
+        for dom_idx in my_dom_indices:
+            dom = domains[dom_idx]
             wt_seq = str(dom["wildtype"])
             wt_enc = encode_aa_sequence(wt_seq)
             L = int(wt_enc.size)
@@ -695,7 +830,6 @@ def evaluate_multimodal_megascale(
 
             has_wt_struct = ("three_di" in dom) and ("cb_coords" in dom)
             if has_wt_struct:
-                n_with_struct += 1
                 s3_1 = torch.from_numpy(encode_3di_sequence(str(dom["three_di"]))).to(
                     device=device, dtype=torch.long
                 ).unsqueeze(0)
@@ -775,12 +909,20 @@ def evaluate_multimodal_megascale(
                 mm_scores = masked_lp[mapped, mut_ids] - masked_lp[mapped, wt_ids]
                 rho = _safe_spearman(mm_scores, targets)
 
-            if math.isfinite(rho):
-                all_rhos.append(rho)
-                primary_by_stratum[stratum].append(rho)
+            local_dom_rows.append((dom_idx, (stratum, float(rho), 1 if has_wt_struct else 0)))
     finally:
         if was_training:
             model.train()
+
+    gathered_rows = gather_indexed_objects(local_dom_rows, is_distributed=ctx.is_distributed)
+    primary_by_stratum: dict[str, list[float]] = defaultdict(list)
+    all_rhos: list[float] = []
+    n_with_struct = 0
+    for _dom_idx, (stratum, rho, has_st_int) in gathered_rows:
+        n_with_struct += int(has_st_int)
+        if math.isfinite(rho):
+            all_rhos.append(rho)
+            primary_by_stratum[stratum].append(rho)
 
     strata_summary = {
         st: {"n_domains": len(vals), "spearman_mean": float(np.mean(vals))}

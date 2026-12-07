@@ -34,6 +34,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 from scipy.stats import rankdata, spearmanr
 
+from ..distributed_eval import (
+    EvalDistContext,
+    all_reduce_sum_f64,
+    build_canonical_batches,
+    compute_distributed_temperature_calibrated_bits,
+    gather_indexed_objects,
+    lpt_partition_indices,
+    resolve_eval_dist_context,
+    stripe_canonical_batches,
+)
 from .objectives import PackedSequenceStore, encode_aa_sequence, prepare_ar_batch
 from .spec import (
     AA_TO_ID,
@@ -41,7 +51,6 @@ from .spec import (
     LN2,
     LOG2_20,
     MASK_TOKEN_ID,
-    PAD_TOKEN_ID,
     VOCAB_AA,
     canonicalize_objective,
     default_mask_rate_for_objective,
@@ -53,6 +62,25 @@ NUM_EVAL_STRATA: int = 16
 DEFAULT_LOO_PROBES: int = 16
 CONTACT_DISTANCE_ANGSTROM: float = 8.0
 _MUT_TOK_RE = re.compile(r"^([ACDEFGHIKLMNPQRSTVWY])(\d+)([ACDEFGHIKLMNPQRSTVWY])$")
+
+
+def _gather_indexed_with_ctx(
+    local_pairs: Sequence[tuple[int, Any]],
+    ctx: EvalDistContext,
+) -> list[tuple[int, Any]]:
+    if not ctx.is_distributed:
+        return sorted(local_pairs, key=lambda kv: int(kv[0]))
+    try:
+        return gather_indexed_objects(local_pairs, is_distributed=True)
+    except ValueError:
+        gathered: list[list[tuple[int, Any]] | None] = [None] * int(ctx.world_size)
+        dist.all_gather_object(gathered, list(local_pairs))
+        merged: list[tuple[int, Any]] = []
+        for chunk in gathered:
+            if chunk:
+                merged.extend(chunk)
+        merged.sort(key=lambda kv: int(kv[0]))
+        return merged
 
 
 @torch.no_grad()
@@ -74,83 +102,16 @@ def compute_temperature_calibrated_bits(
     Evaluates cross-entropy in memory-bounded chunks with float64 accumulation so full
     unseen-fold token buffers (e.g. 3M+ fp16 logits) calibrate without truncation bias.
     """
-    if valid_mask is not None:
-        flat_mask = valid_mask.reshape(-1).bool()
-        flat_logits = logits.reshape(-1, logits.shape[-1])[flat_mask]
-        flat_targets = targets.reshape(-1)[flat_mask]
-        flat_weights = weights.reshape(-1)[flat_mask].float() if weights is not None else None
-    else:
-        flat_logits = logits.reshape(-1, logits.shape[-1])
-        flat_targets = targets.reshape(-1)
-        flat_weights = weights.reshape(-1).float() if weights is not None else None
-
-    n_total = int(flat_targets.numel())
-    if n_total == 0:
-        return {
-            "raw_bits_per_tok": float("nan"),
-            "calibrated_bits_per_tok": float("nan"),
-            "optimal_temperature": float("nan"),
-            "calibration_excess_bits": float("nan"),
-            "Delta_cal": float("nan"),
-        }
-
-    w_sum = (
-        float(flat_weights.to(dtype=torch.float64).sum().item())
-        if flat_weights is not None
-        else float(n_total)
+    return compute_distributed_temperature_calibrated_bits(
+        logits,
+        targets,
+        valid_mask,
+        weights=weights,
+        log_tau_bounds=log_tau_bounds,
+        n_iter=n_iter,
+        chunk_size=chunk_size,
+        is_distributed=False,
     )
-    if w_sum <= 0.0:
-        flat_weights = None
-        w_sum = float(n_total)
-
-    step = max(1, int(chunk_size))
-
-    def _bits_at_log_tau(log_tau: float) -> float:
-        inv_tau = math.exp(-float(log_tau))
-        total_nll = 0.0
-        for s in range(0, n_total, step):
-            e = min(n_total, s + step)
-            lg = flat_logits[s:e].float() * inv_tau
-            tg = flat_targets[s:e].long()
-            if flat_weights is None:
-                total_nll += float(
-                    F.cross_entropy(lg, tg, reduction="sum").to(dtype=torch.float64).item()
-                )
-            else:
-                nll_vec = F.cross_entropy(lg, tg, reduction="none").to(dtype=torch.float64)
-                w_vec = flat_weights[s:e].to(dtype=torch.float64)
-                total_nll += float((nll_vec * w_vec).sum().item())
-        return float((total_nll / w_sum) / LN2)
-
-    raw_bits = _bits_at_log_tau(0.0)
-
-    a, b = float(log_tau_bounds[0]), float(log_tau_bounds[1])
-    inv_phi = (math.sqrt(5.0) - 1.0) / 2.0
-    c = b - inv_phi * (b - a)
-    d = a + inv_phi * (b - a)
-    fc = _bits_at_log_tau(c)
-    fd = _bits_at_log_tau(d)
-    for _ in range(int(n_iter)):
-        if fc < fd:
-            b, d, fd = d, c, fc
-            c = b - inv_phi * (b - a)
-            fc = _bits_at_log_tau(c)
-        else:
-            a, c, fc = c, d, fd
-            d = a + inv_phi * (b - a)
-            fd = _bits_at_log_tau(d)
-
-    best_log_tau = 0.5 * (a + b)
-    cal_bits = min(raw_bits, _bits_at_log_tau(best_log_tau))
-    opt_tau = 1.0 if cal_bits == raw_bits else math.exp(best_log_tau)
-    delta_cal = float(max(0.0, raw_bits - cal_bits))
-    return {
-        "raw_bits_per_tok": float(raw_bits),
-        "calibrated_bits_per_tok": float(cal_bits),
-        "optimal_temperature": float(opt_tau),
-        "calibration_excess_bits": delta_cal,
-        "Delta_cal": delta_cal,
-    }
 
 
 def _u64_to_i64(val: int) -> int:
@@ -248,6 +209,13 @@ def _fast_binary_auroc(scores: np.ndarray, labels: np.ndarray) -> float:
 # --------------------------------------------------------------------------- #
 
 
+def _unwrap_inner_model(model: nn.Module) -> Any:
+    cur: Any = model
+    while hasattr(cur, "module") or hasattr(cur, "_orig_mod"):
+        cur = getattr(cur, "module", getattr(cur, "_orig_mod", cur))
+    return cur
+
+
 @torch.no_grad()
 def evaluate_split_native(
     model: nn.Module,
@@ -261,6 +229,8 @@ def evaluate_split_native(
     mask_rate: float | None = None,
     eval_temperature_calibration: bool = False,
     cal_max_tokens: int | None = None,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate native per-residue cross-entropy (bits/res) on a variable-length split.
 
@@ -274,6 +244,7 @@ def evaluate_split_native(
     if store.n_sequences == 0:
         raise ValueError("Cannot evaluate empty PackedSequenceStore")
 
+    ctx = resolve_eval_dist_context(rank, world_size)
     t0 = time.perf_counter()
     was_training = model.training
     model.eval()
@@ -283,6 +254,8 @@ def evaluate_split_native(
     # Sort by length for minimal padding waste while preserving exact global index for determinism
     order_idx = np.argsort(store.lengths, kind="mergesort")
     n_seq = store.n_sequences
+    all_batches = build_canonical_batches(n_seq, batch_size, order_idx=order_idx)
+    my_batches = stripe_canonical_batches(all_batches, ctx.rank, ctx.world_size)
 
     total_weighted_bits = 0.0
     total_residues = 0
@@ -294,8 +267,30 @@ def evaluate_split_native(
     cal_logits_chunks: list[torch.Tensor] = []
     cal_targets_chunks: list[torch.Tensor] = []
     cal_weights_chunks: list[torch.Tensor] = []
-    cal_tokens_collected = 0
     eff_mask_rate = float(mask_rate) if mask_rate is not None else default_mask_rate_for_objective(canon_obj)
+
+    # Pre-compute global cumulative token offsets per canonical batch if cal_max_tokens is set
+    batch_cal_offsets: list[int] | None = None
+    if eval_temperature_calibration and cal_max_tokens is not None:
+        batch_cal_offsets = []
+        running_cal = 0
+        for cb_ref in all_batches:
+            batch_cal_offsets.append(running_cal)
+            lens_ref = store.lengths[cb_ref.indices].astype(np.int64)
+            if canon_obj == "ar":
+                running_cal += int(lens_ref.sum())
+            elif canon_obj in ("oa_uniform", "mdm_cosine"):
+                g_np = cb_ref.indices.astype(np.int64)
+                for s_i in range(int(n_draws)):
+                    off_np = np.remainder(g_np + 7 * s_i, int(n_draws))
+                    u_np = (float(s_i) + (off_np.astype(np.float64) + 0.5) / float(n_draws)) / float(n_draws)
+                    m_np = np.minimum(np.maximum(1, np.floor(u_np * lens_ref.astype(np.float64)).astype(np.int64) + 1), lens_ref)
+                    running_cal += int(m_np.sum())
+            else:
+                k_np = np.minimum(np.maximum(1, np.rint(lens_ref.astype(np.float32) * eff_mask_rate).astype(np.int64)), lens_ref)
+                running_cal += int(k_np.sum()) * int(n_draws)
+
+    cur_batch_cal_cursor = 0
 
     def _maybe_collect_cal(
         batch_logits: torch.Tensor,
@@ -303,10 +298,10 @@ def evaluate_split_native(
         batch_mask: torch.Tensor,
         per_pos_weights: torch.Tensor,
     ) -> None:
-        nonlocal cal_tokens_collected
+        nonlocal cur_batch_cal_cursor
         if not eval_temperature_calibration:
             return
-        if cal_max_tokens is not None and cal_tokens_collected >= int(cal_max_tokens):
+        if cal_max_tokens is not None and cur_batch_cal_cursor >= int(cal_max_tokens):
             return
         sel_logits = batch_logits[batch_mask].detach().to(device="cpu", dtype=torch.float16)
         sel_targets = batch_targets[batch_mask].detach().to(device="cpu", dtype=torch.uint8)
@@ -315,7 +310,7 @@ def evaluate_split_native(
         if n_new == 0:
             return
         if cal_max_tokens is not None:
-            rem = int(cal_max_tokens) - cal_tokens_collected
+            rem = int(cal_max_tokens) - cur_batch_cal_cursor
             if n_new > rem:
                 sel_logits = sel_logits[:rem]
                 sel_targets = sel_targets[:rem]
@@ -324,11 +319,30 @@ def evaluate_split_native(
         cal_logits_chunks.append(sel_logits)
         cal_targets_chunks.append(sel_targets)
         cal_weights_chunks.append(sel_weights)
-        cal_tokens_collected += n_new
+        cur_batch_cal_cursor += n_new
+
+    raw_m = _unwrap_inner_model(model)
+    attnres_accum = getattr(raw_m, "_attnres_eval_accum", None)
+    has_ddp_attnres_gate = attnres_accum is not None and hasattr(attnres_accum, "_ddp_rem_batches")
+    rem_attnres_budget = int(getattr(attnres_accum, "_ddp_rem_batches", 0)) if has_ddp_attnres_gate else 0
+    fwd_per_batch = 1 if canon_obj == "ar" else int(n_draws)
 
     try:
-        for start in range(0, n_seq, max(1, int(batch_size))):
-            batch_global_np = order_idx[start : start + int(batch_size)]
+        for cb in my_batches:
+            if has_ddp_attnres_gate and attnres_accum is not None:
+                prior_fwds = int(cb.batch_idx) * fwd_per_batch
+                if prior_fwds < rem_attnres_budget:
+                    allow = min(fwd_per_batch, rem_attnres_budget - prior_fwds)
+                    attnres_accum.frozen = False
+                    attnres_accum.max_batches = max(1, int(attnres_accum.max_batches))
+                    attnres_accum.batches_recorded = int(attnres_accum.max_batches) - allow
+                else:
+                    attnres_accum.frozen = True
+
+            if batch_cal_offsets is not None:
+                cur_batch_cal_cursor = batch_cal_offsets[cb.batch_idx]
+
+            batch_global_np = cb.indices
             tokens, lengths = store.collate_indices(batch_global_np, device=device, pad_to_multiple=8)
             bsz, max_len = tokens.shape
             global_idx_t = torch.from_numpy(batch_global_np).to(device=device, dtype=torch.int64)
@@ -470,8 +484,31 @@ def evaluate_split_native(
                 total_residues += int(lengths.sum().item())
                 seq_mean_bits_sum += float(seq_h.sum().item())
     finally:
+        if has_ddp_attnres_gate and attnres_accum is not None:
+            new_rem = max(0, rem_attnres_budget - len(all_batches) * fwd_per_batch)
+            attnres_accum._ddp_rem_batches = new_rem
+            attnres_accum.frozen = new_rem == 0
         if was_training:
             model.train()
+
+    red_stats = all_reduce_sum_f64(
+        [
+            total_weighted_bits,
+            float(total_residues),
+            seq_mean_bits_sum,
+            total_correct,
+            total_eval_tokens,
+            *stratum_sums.tolist(),
+        ],
+        device=device,
+        is_distributed=ctx.is_distributed,
+    )
+    total_weighted_bits = float(red_stats[0])
+    total_residues = int(round(float(red_stats[1])))
+    seq_mean_bits_sum = float(red_stats[2])
+    total_correct = float(red_stats[3])
+    total_eval_tokens = float(red_stats[4])
+    stratum_sums = red_stats[5:]
 
     out: dict[str, Any] = {
         "objective": canon_obj,
@@ -485,17 +522,38 @@ def evaluate_split_native(
     }
     if canon_obj != "ar":
         out["draw_bits_per_res"] = [float(x / float(n_seq)) for x in stratum_sums]
-    if eval_temperature_calibration and cal_logits_chunks:
-        all_logits = torch.cat(cal_logits_chunks, dim=0)
-        all_targets = torch.cat(cal_targets_chunks, dim=0)
-        all_weights = torch.cat(cal_weights_chunks, dim=0)
-        cal_res = compute_temperature_calibrated_bits(
-            all_logits,
-            all_targets,
-            weights=all_weights,
+    if eval_temperature_calibration:
+        if cal_logits_chunks:
+            local_logits: torch.Tensor | None = torch.cat(cal_logits_chunks, dim=0)
+            local_targets: torch.Tensor | None = torch.cat(cal_targets_chunks, dim=0)
+            local_weights: torch.Tensor | None = torch.cat(cal_weights_chunks, dim=0)
+            n_local_cal = int(local_targets.numel())
+        else:
+            local_logits = None
+            local_targets = None
+            local_weights = None
+            n_local_cal = 0
+        n_global_cal = int(
+            round(
+                float(
+                    all_reduce_sum_f64(
+                        [float(n_local_cal)],
+                        device=device,
+                        is_distributed=ctx.is_distributed,
+                    )[0]
+                )
+            )
         )
-        cal_res["n_tokens_calibrated"] = int(all_targets.numel())
-        out["temperature_calibration"] = cal_res
+        if n_global_cal > 0:
+            cal_res = compute_distributed_temperature_calibrated_bits(
+                local_logits,
+                local_targets,
+                weights=local_weights,
+                device=device,
+                is_distributed=ctx.is_distributed,
+            )
+            cal_res["n_tokens_calibrated"] = n_global_cal
+            out["temperature_calibration"] = cal_res
     return out
 
 
@@ -509,6 +567,8 @@ def evaluate_split_loo(
     precision: str = "bf16",
     n_probes: int = DEFAULT_LOO_PROBES,
     eval_seed: int = 20261131,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Matched single-site conditional LOO bits/res (16 random single-masked sites for MLM/OA, causal for AR)."""
     if objective == "ar":
@@ -519,6 +579,8 @@ def evaluate_split_loo(
             batch_size=batch_size,
             precision=precision,
             eval_seed=eval_seed,
+            rank=rank,
+            world_size=world_size,
         )
         return {
             "mode": "ar_causal",
@@ -530,6 +592,7 @@ def evaluate_split_loo(
             "eval_wall_sec": res["eval_wall_sec"],
         }
 
+    ctx = resolve_eval_dist_context(rank, world_size)
     t0 = time.perf_counter()
     was_training = model.training
     model.eval()
@@ -538,6 +601,8 @@ def evaluate_split_loo(
 
     order_idx = np.argsort(store.lengths, kind="mergesort")
     n_seq = store.n_sequences
+    all_batches = build_canonical_batches(n_seq, batch_size, order_idx=order_idx)
+    my_batches = stripe_canonical_batches(all_batches, ctx.rank, ctx.world_size)
 
     weighted_bits_sum = 0.0
     total_residues = 0
@@ -545,9 +610,21 @@ def evaluate_split_loo(
     correct_sum = 0.0
     probe_total = 0.0
 
+    raw_m = _unwrap_inner_model(model)
+    attnres_accum = getattr(raw_m, "_attnres_eval_accum", None)
+    has_ddp_attnres_gate = attnres_accum is not None and hasattr(attnres_accum, "_ddp_rem_batches")
+    rem_attnres_budget = int(getattr(attnres_accum, "_ddp_rem_batches", 0)) if has_ddp_attnres_gate else 0
+    batch_probe_offsets: list[int] = []
+    total_global_probes = 0
+    if has_ddp_attnres_gate:
+        for cb_ref in all_batches:
+            batch_probe_offsets.append(total_global_probes)
+            min_l = int(store.lengths[cb_ref.indices].min())
+            total_global_probes += max(1, min(int(n_probes), min_l))
+
     try:
-        for start in range(0, n_seq, max(1, int(batch_size))):
-            batch_global_np = order_idx[start : start + int(batch_size)]
+        for cb in my_batches:
+            batch_global_np = cb.indices
             tokens, lengths = store.collate_indices(batch_global_np, device=device, pad_to_multiple=8)
             bsz, max_len = tokens.shape
             global_idx_t = torch.from_numpy(batch_global_np).to(device=device, dtype=torch.int64)
@@ -562,6 +639,16 @@ def evaluate_split_loo(
             eff_probes = min(int(n_probes), int(lengths.min().item()))
             eff_probes = max(1, eff_probes)
             row_ar = torch.arange(bsz, device=device, dtype=torch.long)
+
+            if has_ddp_attnres_gate and attnres_accum is not None:
+                prior_fwds = batch_probe_offsets[cb.batch_idx]
+                if prior_fwds < rem_attnres_budget:
+                    allow = min(eff_probes, rem_attnres_budget - prior_fwds)
+                    attnres_accum.frozen = False
+                    attnres_accum.max_batches = max(1, int(attnres_accum.max_batches))
+                    attnres_accum.batches_recorded = int(attnres_accum.max_batches) - allow
+                else:
+                    attnres_accum.frozen = True
 
             probe_bits = torch.empty((bsz, eff_probes), dtype=torch.float64, device=device)
             for p_i in range(eff_probes):
@@ -585,8 +672,23 @@ def evaluate_split_loo(
             total_residues += int(lengths.sum().item())
             seq_mean_sum += float(seq_h.sum().item())
     finally:
+        if has_ddp_attnres_gate and attnres_accum is not None:
+            new_rem = max(0, rem_attnres_budget - total_global_probes)
+            attnres_accum._ddp_rem_batches = new_rem
+            attnres_accum.frozen = new_rem == 0
         if was_training:
             model.train()
+
+    red_loo = all_reduce_sum_f64(
+        [weighted_bits_sum, float(total_residues), seq_mean_sum, correct_sum, probe_total],
+        device=device,
+        is_distributed=ctx.is_distributed,
+    )
+    weighted_bits_sum = float(red_loo[0])
+    total_residues = int(round(float(red_loo[1])))
+    seq_mean_sum = float(red_loo[2])
+    correct_sum = float(red_loo[3])
+    probe_total = float(red_loo[4])
 
     return {
         "mode": "single_site_loo",
@@ -641,6 +743,8 @@ def evaluate_three_tier_bits(
     eval_seed: int = 20261129,
     mask_rate: float | None = None,
     eval_temperature_calibration: bool = True,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate Eq. (3a)-(3b) three-tier bit conservation and temperature calibration."""
     canon_obj = canonicalize_objective(objective)
@@ -667,6 +771,8 @@ def evaluate_three_tier_bits(
             eval_seed=eval_seed + idx * 101,
             mask_rate=mask_rate,
             eval_temperature_calibration=(eval_temperature_calibration and name == "unseen_fold"),
+            rank=rank,
+            world_size=world_size,
         )
         if canon_obj == "ar":
             # Avoid running AR forward pass twice; native causal == conditional LOO for AR
@@ -688,6 +794,8 @@ def evaluate_three_tier_bits(
                 precision=precision,
                 n_probes=loo_probes,
                 eval_seed=eval_seed + 10_000 + idx * 101,
+                rank=rank,
+                world_size=world_size,
             )
 
     native_eq4 = compute_three_tier_decomposition(
@@ -820,21 +928,29 @@ def evaluate_megascale_ddg(
     batch_size: int = 256,
     precision: str = "bf16",
     max_variants_per_domain: int | None = None,
-    rank: int = 0,
-    world_size: int = 1,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Fast GPU-batched MegaScale ddG evaluation overall and per stratum."""
     t0 = time.perf_counter()
+    ctx = resolve_eval_dist_context(rank, world_size)
     was_training = model.training
     model.eval()
 
-    domains = megascale_payload.get("domains", [])
-    eff_world = max(1, int(world_size))
-    indexed_domains = list(enumerate(domains))[int(rank) :: eff_world]
-    local_rows: list[tuple[int, str, float, float]] = []
+    domains = list(megascale_payload.get("domains", []))
+    costs: list[float] = []
+    for dom in domains:
+        n_v = len(dom.get("variants", []))
+        if max_variants_per_domain is not None:
+            n_v = min(n_v, int(max_variants_per_domain))
+        wt_l = len(str(dom.get("wildtype", "")))
+        costs.append(float(max(1, n_v) * max(1, wt_l)))
+    my_dom_indices = lpt_partition_indices(costs, rank=ctx.rank, world_size=ctx.world_size)
+    local_pairs: list[tuple[int, tuple[str, float, float]]] = []
 
     try:
-        for dom_idx, dom in indexed_domains:
+        for dom_idx in my_dom_indices:
+            dom = domains[dom_idx]
             wt_seq = str(dom["wildtype"])
             wt_enc = encode_aa_sequence(wt_seq)
             variants = dom["variants"]
@@ -859,7 +975,7 @@ def evaluate_megascale_ddg(
                 )
                 scores = nlls[0] - nlls[1:]  # log p(mut) - log p(wt)
                 rho = _safe_spearman(scores, targets)
-                local_rows.append((dom_idx, stratum, rho, float("nan")))
+                local_pairs.append((dom_idx, (stratum, rho, float("nan"))))
             else:
                 uniq_pos = np.unique(pos_list)
                 pos_to_idx = {int(p): i for i, p in enumerate(uniq_pos)}
@@ -872,23 +988,18 @@ def evaluate_megascale_ddg(
 
                 rho_mm = _safe_spearman(mm_scores, targets)
                 rho_wm = _safe_spearman(wm_scores, targets)
-                local_rows.append((dom_idx, stratum, rho_mm, rho_wm))
+                local_pairs.append((dom_idx, (stratum, rho_mm, rho_wm)))
     finally:
         if was_training:
             model.train()
 
-    if eff_world > 1 and dist.is_initialized():
-        gathered: list[list[tuple[int, str, float, float]]] = [[] for _ in range(eff_world)]
-        dist.all_gather_object(gathered, local_rows)
-        all_rows = sorted((row for sub in gathered for row in sub), key=lambda r: r[0])
-    else:
-        all_rows = local_rows
+    all_rows = _gather_indexed_with_ctx(local_pairs, ctx)
 
     primary_rhos_by_stratum: dict[str, list[float]] = defaultdict(list)
     wt_marg_rhos_by_stratum: dict[str, list[float]] = defaultdict(list)
     all_primary_rhos: list[float] = []
     all_wt_marg_rhos: list[float] = []
-    for _dom_idx, stratum, rho_p, rho_w in all_rows:
+    for _dom_idx, (stratum, rho_p, rho_w) in all_rows:
         if math.isfinite(rho_p):
             all_primary_rhos.append(rho_p)
             primary_rhos_by_stratum[stratum].append(rho_p)
@@ -928,24 +1039,34 @@ def evaluate_proteingym_substitutions(
     milestone_only: bool = True,
     batch_size: int = 128,
     precision: str = "bf16",
-    rank: int = 0,
-    world_size: int = 1,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Fast GPU-batched ProteinGym substitution evaluation (assay-mean & cluster-mean Spearman)."""
     t0 = time.perf_counter()
+    ctx = resolve_eval_dist_context(rank, world_size)
     was_training = model.training
     model.eval()
 
-    assays = proteingym_payload.get("assays", [])
+    assays = list(proteingym_payload.get("assays", []))
     if milestone_only:
         assays = [a for a in assays if a.get("in_milestone_subset", False)]
 
-    eff_world = max(1, int(world_size))
-    indexed_assays = list(enumerate(assays))[int(rank) :: eff_world]
-    local_rows: list[tuple[int, str, str, float, float]] = []
+    costs: list[float] = []
+    for assay in assays:
+        n_v = (
+            len(assay["milestone_variant_indices"])
+            if (milestone_only and "milestone_variant_indices" in assay)
+            else len(assay.get("variants", []))
+        )
+        wt_l = len(str(assay.get("wildtype", "")))
+        costs.append(float(max(1, n_v) * max(1, wt_l)))
+    my_assay_indices = lpt_partition_indices(costs, rank=ctx.rank, world_size=ctx.world_size)
+    local_pairs: list[tuple[int, tuple[str, str, float, float]]] = []
 
     try:
-        for assay_idx, assay in indexed_assays:
+        for assay_idx in my_assay_indices:
+            assay = assays[assay_idx]
             wt_seq = str(assay["wildtype"])
             wt_enc = encode_aa_sequence(wt_seq)
             all_vars = assay["variants"]
@@ -993,24 +1114,19 @@ def evaluate_proteingym_substitutions(
                 rho = _safe_spearman(mm_scores, targets)
                 rho_wm = _safe_spearman(wm_scores, targets)
 
-            local_rows.append((assay_idx, cluster, stratum, rho, rho_wm))
+            local_pairs.append((assay_idx, (cluster, stratum, rho, rho_wm)))
     finally:
         if was_training:
             model.train()
 
-    if eff_world > 1 and dist.is_initialized():
-        gathered: list[list[tuple[int, str, str, float, float]]] = [[] for _ in range(eff_world)]
-        dist.all_gather_object(gathered, local_rows)
-        all_rows = sorted((row for sub in gathered for row in sub), key=lambda r: r[0])
-    else:
-        all_rows = local_rows
+    all_rows = _gather_indexed_with_ctx(local_pairs, ctx)
 
     assay_rhos: list[float] = []
     wt_marg_assay_rhos: list[float] = []
     cluster_rhos: dict[str, list[float]] = defaultdict(list)
     stratum_assay_rhos: dict[str, list[float]] = defaultdict(list)
     stratum_cluster_rhos: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
-    for _assay_idx, cluster, stratum, rho, rho_wm in all_rows:
+    for _assay_idx, (cluster, stratum, rho, rho_wm) in all_rows:
         if math.isfinite(rho):
             assay_rhos.append(rho)
             cluster_rhos[cluster].append(rho)
@@ -1199,15 +1315,20 @@ def evaluate_unseen_fold_contacts(
     batch_size: int = 256,
     precision: str = "bf16",
     max_domains: int | None = None,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate zero-shot Categorical Jacobian + APC contacts across unseen-fold 3D domains."""
     t0 = time.perf_counter()
+    ctx = resolve_eval_dist_context(rank, world_size)
     domains = list(contact_domains[:max_domains]) if max_domains is not None else list(contact_domains)
 
-    sep6_metrics: list[dict[str, float]] = []
-    sep24_metrics: list[dict[str, float]] = []
+    costs = [float(max(1, len(str(dom["sequence"]))) ** 2) for dom in domains]
+    my_dom_indices = lpt_partition_indices(costs, rank=ctx.rank, world_size=ctx.world_size)
+    local_pairs: list[tuple[int, tuple[dict[str, float] | None, dict[str, float] | None]]] = []
 
-    for dom in domains:
+    for dom_idx in my_dom_indices:
+        dom = domains[dom_idx]
         seq = str(dom["sequence"])
         cb_coords = np.asarray(dom["cb_coords"], dtype=np.float32)
         cb_mask = np.asarray(dom["cb_mask"], dtype=np.bool_)
@@ -1220,9 +1341,15 @@ def evaluate_unseen_fold_contacts(
             precision=precision,
         )
         m6 = compute_contact_metrics_for_domain(apc_map, cb_coords, cb_mask, min_sep=6)
+        m24 = compute_contact_metrics_for_domain(apc_map, cb_coords, cb_mask, min_sep=24)
+        local_pairs.append((dom_idx, (m6, m24)))
+
+    gathered = _gather_indexed_with_ctx(local_pairs, ctx)
+    sep6_metrics: list[dict[str, float]] = []
+    sep24_metrics: list[dict[str, float]] = []
+    for _dom_idx, (m6, m24) in gathered:
         if m6 is not None:
             sep6_metrics.append(m6)
-        m24 = compute_contact_metrics_for_domain(apc_map, cb_coords, cb_mask, min_sep=24)
         if m24 is not None:
             sep24_metrics.append(m24)
 

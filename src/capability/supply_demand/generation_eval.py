@@ -45,6 +45,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ..distributed_eval import (
+    build_canonical_batches,
+    gather_indexed_objects,
+    resolve_eval_dist_context,
+    stripe_canonical_batches,
+)
 from ..probing.extractor import LoadedCheckpoint, load_stage2_checkpoint
 from .corpus import (
     atomic_write_json_with_sha256,
@@ -551,6 +557,8 @@ def sample_unconditional_ar(
     seed: int = 20261129,
     eos_token_id: int | None = None,
     min_eos_len: int = 1,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> list[dict[str, Any]]:
     """Ancestral unconditional AR token sampling from ``<BOS>`` (``T=1.0``).
 
@@ -562,17 +570,25 @@ def sample_unconditional_ar(
     if lens.size == 0 or np.any(lens < 1):
         raise ValueError("target_lengths must be non-empty positive integers")
 
+    ctx = resolve_eval_dist_context(rank, world_size)
     was_training = model.training
     model.eval()
     device = next(model.parameters()).device
     autocast_ctx = _autocast_ctx(device, precision)
     gen = torch.Generator(device=device)
-    gen.manual_seed(int(seed))
+    if ctx.world_size == 1:
+        gen.manual_seed(int(seed))
 
-    results: list[dict[str, Any]] = []
+    all_batches = build_canonical_batches(int(lens.size), batch_size)
+    my_batches = stripe_canonical_batches(all_batches, ctx.rank, ctx.world_size)
+    local_pairs: list[tuple[int, dict[str, Any]]] = []
     try:
-        for start in range(0, int(lens.size), max(1, int(batch_size))):
-            b_lens = lens[start : start + int(batch_size)]
+        for cb in my_batches:
+            if ctx.world_size > 1:
+                gen = torch.Generator(device=device)
+                gen.manual_seed(int(seed) + int(cb.batch_idx) * 1_000_003)
+            start = int(cb.start)
+            b_lens = lens[cb.indices]
             bsz = int(b_lens.size)
             max_cap = int(b_lens.max())
 
@@ -623,21 +639,26 @@ def sample_unconditional_ar(
             for row_i in range(bsz):
                 r_len = int(realized_lens[row_i])
                 seq = decode_aa_tokens(emitted_cpu[row_i, :r_len])
-                results.append(
-                    {
-                        "sample_index": int(start + row_i),
-                        "target_length": int(b_lens[row_i]),
-                        "length": int(len(seq)),
-                        "sequence": seq,
-                        "stop_reason": stop_reasons[row_i],
-                        "decoding_mode": "ancestral_ar",
-                        "n_steps": int(len(seq)),
-                    }
+                s_idx = int(start + row_i)
+                local_pairs.append(
+                    (
+                        s_idx,
+                        {
+                            "sample_index": s_idx,
+                            "target_length": int(b_lens[row_i]),
+                            "length": int(len(seq)),
+                            "sequence": seq,
+                            "stop_reason": stop_reasons[row_i],
+                            "decoding_mode": "ancestral_ar",
+                            "n_steps": int(len(seq)),
+                        },
+                    )
                 )
     finally:
         if was_training:
             model.train()
-    return results
+    merged = gather_indexed_objects(local_pairs, is_distributed=ctx.is_distributed)
+    return [rec for _, rec in merged]
 
 
 @torch.no_grad()
@@ -653,6 +674,8 @@ def sample_unconditional_iterative_unmasking(
     batch_size: int = 64,
     precision: str = "bf16",
     seed: int = 20261129,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> list[dict[str, Any]]:
     """64-step uniform-random position iterative unmasking from all-``<MASK>`` (+ optional Gibbs polish).
 
@@ -674,22 +697,30 @@ def sample_unconditional_iterative_unmasking(
     if lens.size == 0 or np.any(lens < 1):
         raise ValueError("target_lengths must be non-empty positive integers")
 
+    ctx = resolve_eval_dist_context(rank, world_size)
     was_training = model.training
     model.eval()
     device = next(model.parameters()).device
     autocast_ctx = _autocast_ctx(device, precision)
     gen = torch.Generator(device=device)
-    gen.manual_seed(int(seed))
+    if ctx.world_size == 1:
+        gen.manual_seed(int(seed))
 
     mode_label = (
         f"uniform_unmask_{int(n_steps)}_gibbs_{int(gibbs_steps)}"
         if gibbs_steps > 0
         else f"uniform_unmask_{int(n_steps)}"
     )
-    results: list[dict[str, Any]] = []
+    all_batches = build_canonical_batches(int(lens.size), batch_size)
+    my_batches = stripe_canonical_batches(all_batches, ctx.rank, ctx.world_size)
+    local_pairs: list[tuple[int, dict[str, Any]]] = []
     try:
-        for start in range(0, int(lens.size), max(1, int(batch_size))):
-            b_lens = lens[start : start + int(batch_size)]
+        for cb in my_batches:
+            if ctx.world_size > 1:
+                gen = torch.Generator(device=device)
+                gen.manual_seed(int(seed) + int(cb.batch_idx) * 1_000_003)
+            start = int(cb.start)
+            b_lens = lens[cb.indices]
             bsz = int(b_lens.size)
             max_len = int(b_lens.max())
             padded_len = ((max_len + 7) // 8) * 8
@@ -769,21 +800,26 @@ def sample_unconditional_iterative_unmasking(
             for row_i in range(bsz):
                 r_len = int(b_lens[row_i])
                 seq = decode_aa_tokens(tokens_cpu[row_i, :r_len])
-                results.append(
-                    {
-                        "sample_index": int(start + row_i),
-                        "target_length": r_len,
-                        "length": int(len(seq)),
-                        "sequence": seq,
-                        "stop_reason": "unmasked_complete",
-                        "decoding_mode": mode_label,
-                        "n_steps": int(n_steps + gibbs_steps),
-                    }
+                s_idx = int(start + row_i)
+                local_pairs.append(
+                    (
+                        s_idx,
+                        {
+                            "sample_index": s_idx,
+                            "target_length": r_len,
+                            "length": int(len(seq)),
+                            "sequence": seq,
+                            "stop_reason": "unmasked_complete",
+                            "decoding_mode": mode_label,
+                            "n_steps": int(n_steps + gibbs_steps),
+                        },
+                    )
                 )
     finally:
         if was_training:
             model.train()
-    return results
+    merged = gather_indexed_objects(local_pairs, is_distributed=ctx.is_distributed)
+    return [rec for _, rec in merged]
 
 
 @torch.no_grad()
@@ -797,6 +833,8 @@ def score_sequences_native_likelihood(
     n_draws: int = NUM_EVAL_STRATA,
     eval_seed: int = 20261129,
     mask_rate: float | None = None,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> list[dict[str, float]]:
     """Compute exact per-sequence native log-likelihood (``bits/res``) under ``ar``, ``oa_uniform``, or ``mlm_15``.
 
@@ -806,6 +844,7 @@ def score_sequences_native_likelihood(
     """
     if not sequences:
         return []
+    ctx = resolve_eval_dist_context(rank, world_size)
     canon_obj = canonicalize_objective(objective)
     store = PackedSequenceStore.from_sequences(sequences)
     eff_mask_rate = (
@@ -819,11 +858,13 @@ def score_sequences_native_likelihood(
 
     n_seq = store.n_sequences
     order_idx = np.argsort(store.lengths, kind="mergesort")
-    per_seq_nll = np.empty(n_seq, dtype=np.float64)
+    all_batches = build_canonical_batches(n_seq, batch_size, order_idx=order_idx)
+    my_batches = stripe_canonical_batches(all_batches, ctx.rank, ctx.world_size)
+    local_pairs: list[tuple[int, float]] = []
 
     try:
-        for start in range(0, n_seq, max(1, int(batch_size))):
-            batch_global_np = order_idx[start : start + int(batch_size)]
+        for cb in my_batches:
+            batch_global_np = cb.indices
             tokens, lengths = store.collate_indices(batch_global_np, device=device, pad_to_multiple=8)
             bsz, max_len = tokens.shape
             global_idx_t = torch.from_numpy(batch_global_np).to(device=device, dtype=torch.int64)
@@ -912,17 +953,19 @@ def score_sequences_native_likelihood(
             else:
                 raise ValueError(f"Unsupported objective {objective!r}")
 
-            per_seq_nll[batch_global_np] = seq_h.cpu().numpy()
+            for g_i, nll_v in zip(batch_global_np.tolist(), seq_h.cpu().tolist()):
+                local_pairs.append((int(g_i), float(nll_v)))
     finally:
         if was_training:
             model.train()
 
+    merged = gather_indexed_objects(local_pairs, is_distributed=ctx.is_distributed)
     return [
         {
             "native_nll_bits_per_res": float(nll),
             "native_loglik_bits_per_res": float(-nll),
         }
-        for nll in per_seq_nll
+        for _g_i, nll in merged
     ]
 
 

@@ -542,7 +542,7 @@ def execute_stage2_run(
 
     megascale_data = b_obj.load_megascale()
     proteingym_data = b_obj.load_proteingym()
-    contact_domains = b_obj.load_contacts() if ctx.rank == 0 else []
+    contact_domains = b_obj.load_contacts()
 
     scale_spec = SCALE_SPECS[run_spec.scale_id]
     total_vram_bytes = (
@@ -799,24 +799,26 @@ def execute_stage2_run(
             include_downstream: bool,
             include_contacts: bool,
         ) -> dict[str, Any] | None:
+            _touch_lease()
+            three_tier = evaluate_three_tier_bits(
+                eval_model,
+                train_sub_store=train_sub_store,
+                unseen_homolog_store=homolog_store,
+                unseen_fold_store=unseen_fold_store,
+                global_natural_store=global_nat_store,
+                objective=run_spec.objective,
+                batch_size=eff_eval_bs,
+                precision=run_spec.precision,
+                n_draws=n_eval_draws,
+                loo_probes=loo_probes,
+                eval_seed=run_spec.seed + 7919,
+                mask_rate=run_spec.effective_mask_rate,
+                eval_temperature_calibration=bool(run_spec.eval_temperature_calibration),
+                rank=ctx.rank,
+                world_size=ctx.world_size,
+            )
             rec: dict[str, Any] | None = None
             if ctx.rank == 0:
-                _touch_lease()
-                three_tier = evaluate_three_tier_bits(
-                    eval_model,
-                    train_sub_store=train_sub_store,
-                    unseen_homolog_store=homolog_store,
-                    unseen_fold_store=unseen_fold_store,
-                    global_natural_store=global_nat_store,
-                    objective=run_spec.objective,
-                    batch_size=eff_eval_bs,
-                    precision=run_spec.precision,
-                    n_draws=n_eval_draws,
-                    loo_probes=loo_probes,
-                    eval_seed=run_spec.seed + 7919,
-                    mask_rate=run_spec.effective_mask_rate,
-                    eval_temperature_calibration=bool(run_spec.eval_temperature_calibration),
-                )
                 rec = {
                     "epoch": int(epoch_num),
                     "global_step": int(global_step),
@@ -829,9 +831,6 @@ def execute_stage2_run(
                     ),
                     "three_tier_bits": three_tier,
                 }
-
-            if ctx.is_distributed:
-                dist.barrier()
 
             if include_downstream and megascale_data is not None:
                 _touch_lease()
@@ -876,15 +875,19 @@ def execute_stage2_run(
                     if ctx.rank == 0 and rec is not None:
                         rec["proteingym_full"] = pg_full
 
-            if ctx.rank == 0 and include_contacts and contact_domains and rec is not None:
+            if include_contacts and contact_domains:
                 _touch_lease()
-                rec["contacts"] = evaluate_unseen_fold_contacts(
+                ct_res = evaluate_unseen_fold_contacts(
                     eval_model,
                     contact_domains,
                     objective=run_spec.objective,
                     batch_size=eff_eval_bs,
                     precision=run_spec.precision,
+                    rank=ctx.rank,
+                    world_size=ctx.world_size,
                 )
+                if ctx.rank == 0 and rec is not None:
+                    rec["contacts"] = ct_res
                 _touch_lease()
             if ctx.is_distributed:
                 dist.barrier()

@@ -16,14 +16,39 @@ Provides:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+import math
 from pathlib import Path
+import time
 from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from ..core.amino_acids import AA20
+from ..distributed_eval import (
+    all_reduce_sum_f64,
+    broadcast_object_from_rank0,
+    build_canonical_batches,
+    compute_distributed_temperature_calibrated_bits,
+    gather_indexed_objects,
+    lpt_partition_indices,
+    resolve_eval_dist_context,
+    stripe_canonical_batches,
+)
+from ..supply_demand.evaluation import (
+    NUM_EVAL_STRATA,
+    _deterministic_valid_mask,
+    _eval_autocast_ctx,
+    apply_apc,
+    compute_three_tier_decomposition,
+)
+from ..supply_demand.spec import (
+    BOS_TOKEN_ID,
+    LOG2_20,
+    MASK_TOKEN_ID,
+)
 from .dataset import (
     HOLDOUT_SPLIT_ALIASES,
     SyntheticPoolStore,
@@ -397,6 +422,8 @@ def score_generated_sequences(
     train_sequences_override: np.ndarray | None = None,
     novelty_max_seq_id: float = 0.30,
     device: torch.device | str | None = None,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Score generated sequences against exact ground-truth ``E_true`` & training similarity.
 
@@ -404,11 +431,14 @@ def score_generated_sequences(
     ``nll_seen_mixture_bits_per_res``, ``best_family_id``, ``energy_pass_rate``,
     ``max_train_seq_id``, ``max_train_align_id``, and ``novel_foldable_yield``.
     """
-    dev = (
-        torch.device(device)
-        if device is not None
-        else torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    )
+    ctx = resolve_eval_dist_context(rank, world_size)
+    if device is not None:
+        dev = torch.device(device)
+    elif ctx.world_size > 1 and torch.cuda.is_available():
+        dev = torch.device(f"cuda:{ctx.local_rank}")
+    else:
+        dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+
     store = SyntheticPoolStore(pool_dir=pool_dir, mmap=True)
     ham, _ = store.load_hamiltonian_and_track_params()
     solver = ExactBlockTreeSolver(ham, device=dev)
@@ -421,22 +451,80 @@ def score_generated_sequences(
     univ_std_bits = float(calib[9])
 
     seqs_u8 = encode_sequences_to_uint8(seqs)
-    seqs_t = torch.tensor(seqs_u8, dtype=torch.long, device=dev)
-
-    e_univ = solver.compute_universal_energy(seqs_t).cpu().numpy().astype(np.float32)
-    nll_univ_bits = ((e_univ.astype(np.float64) + ham.log_z_univ) / (float(SEQ_LEN) * LN2)).astype(
-        np.float32
+    n_seq = int(seqs_u8.shape[0])
+    train_ref = (
+        train_sequences_override
+        if train_sequences_override is not None
+        else store.get_slice(D_tokens=100_000_000, M_families=m_seen_families, tracks=("s",)).sequences
     )
 
-    best_fam_bits_t, mix_fam_bits_t, best_fid_t = solver.compute_all_families_nll_bits_per_res(
-        seqs_t, family_range=(0, int(m_seen_families))
-    )
-    nll_best_fam_bits = best_fam_bits_t.cpu().numpy().astype(np.float32)
-    nll_mix_fam_bits = mix_fam_bits_t.cpu().numpy().astype(np.float32)
-    best_fid = best_fid_t.cpu().numpy().astype(np.int32)
-    e_best_fam = (
-        nll_best_fam_bits.astype(np.float64) * float(SEQ_LEN) * LN2 - ham.log_z_families[best_fid]
-    ).astype(np.float32)
+    if ctx.world_size <= 1:
+        seqs_t = torch.tensor(seqs_u8, dtype=torch.long, device=dev)
+        e_univ = solver.compute_universal_energy(seqs_t).cpu().numpy().astype(np.float32)
+        nll_univ_bits = ((e_univ.astype(np.float64) + ham.log_z_univ) / (float(SEQ_LEN) * LN2)).astype(
+            np.float32
+        )
+        best_fam_bits_t, mix_fam_bits_t, best_fid_t = solver.compute_all_families_nll_bits_per_res(
+            seqs_t, family_range=(0, int(m_seen_families))
+        )
+        nll_best_fam_bits = best_fam_bits_t.cpu().numpy().astype(np.float32)
+        nll_mix_fam_bits = mix_fam_bits_t.cpu().numpy().astype(np.float32)
+        best_fid = best_fid_t.cpu().numpy().astype(np.int32)
+        e_best_fam = (
+            nll_best_fam_bits.astype(np.float64) * float(SEQ_LEN) * LN2 - ham.log_z_families[best_fid]
+        ).astype(np.float32)
+        max_seq_id, max_align_id, nearest_train_idx = compute_max_train_similarity(
+            seqs_u8, train_ref, device=dev
+        )
+    else:
+        chunk_bsz = max(1, min(256, int(math.ceil(n_seq / float(ctx.world_size)))))
+        all_batches = build_canonical_batches(n_seq, chunk_bsz)
+        my_batches = stripe_canonical_batches(all_batches, rank=ctx.rank, world_size=ctx.world_size)
+        local_rows: list[
+            tuple[int, tuple[float, float, float, float, int, float, float, float, int]]
+        ] = []
+        for cb in my_batches:
+            sub_u8 = seqs_u8[cb.indices]
+            sub_t = torch.tensor(sub_u8, dtype=torch.long, device=dev)
+            eu = solver.compute_universal_energy(sub_t).cpu().numpy().astype(np.float32)
+            nu = ((eu.astype(np.float64) + ham.log_z_univ) / (float(SEQ_LEN) * LN2)).astype(np.float32)
+            bf_t, mf_t, fid_t = solver.compute_all_families_nll_bits_per_res(
+                sub_t, family_range=(0, int(m_seen_families))
+            )
+            nbf = bf_t.cpu().numpy().astype(np.float32)
+            nmf = mf_t.cpu().numpy().astype(np.float32)
+            fid = fid_t.cpu().numpy().astype(np.int32)
+            ebf = (
+                nbf.astype(np.float64) * float(SEQ_LEN) * LN2 - ham.log_z_families[fid]
+            ).astype(np.float32)
+            ms, ma, nti = compute_max_train_similarity(sub_u8, train_ref, device=dev)
+            for k, orig_i in enumerate(cb.indices.tolist()):
+                local_rows.append(
+                    (
+                        int(orig_i),
+                        (
+                            float(eu[k]),
+                            float(nu[k]),
+                            float(nbf[k]),
+                            float(nmf[k]),
+                            int(fid[k]),
+                            float(ebf[k]),
+                            float(ms[k]),
+                            float(ma[k]),
+                            int(nti[k]),
+                        ),
+                    )
+                )
+        gathered = gather_indexed_objects(local_rows, is_distributed=ctx.is_distributed)
+        e_univ = np.asarray([r[1][0] for r in gathered], dtype=np.float32)
+        nll_univ_bits = np.asarray([r[1][1] for r in gathered], dtype=np.float32)
+        nll_best_fam_bits = np.asarray([r[1][2] for r in gathered], dtype=np.float32)
+        nll_mix_fam_bits = np.asarray([r[1][3] for r in gathered], dtype=np.float32)
+        best_fid = np.asarray([r[1][4] for r in gathered], dtype=np.int32)
+        e_best_fam = np.asarray([r[1][5] for r in gathered], dtype=np.float32)
+        max_seq_id = np.asarray([r[1][6] for r in gathered], dtype=np.float32)
+        max_align_id = np.asarray([r[1][7] for r in gathered], dtype=np.float32)
+        nearest_train_idx = np.asarray([r[1][8] for r in gathered], dtype=np.int32)
 
     # Energy pass: sequence satisfies universal physics (<= native p95 + 0.5*std)
     # OR seen-family stability (<= native family p95 + 0.5*std)
@@ -444,31 +532,22 @@ def score_generated_sequences(
     fam_pass = nll_best_fam_bits <= (fam_p95_bits + 0.5 * fam_std_bits)
     energy_pass_mask = univ_pass & fam_pass
     univ_only_pass_mask = univ_pass
-
-    train_ref = (
-        train_sequences_override
-        if train_sequences_override is not None
-        else store.get_slice(D_tokens=100_000_000, M_families=m_seen_families, tracks=("s",)).sequences
-    )
-    max_seq_id, max_align_id, nearest_train_idx = compute_max_train_similarity(
-        seqs_u8, train_ref, device=dev
-    )
     novel_mask = max_seq_id < float(novelty_max_seq_id)
     novel_foldable_mask = univ_only_pass_mask & novel_mask
 
     return {
-        "n_sequences": int(seqs_u8.shape[0]),
-        "mean_e_univ": float(np.mean(e_univ)),
-        "mean_nll_univ_bits_per_res": float(np.mean(nll_univ_bits)),
-        "mean_e_true_best_family": float(np.mean(e_best_fam)),
-        "mean_nll_best_family_bits_per_res": float(np.mean(nll_best_fam_bits)),
-        "mean_nll_seen_mixture_bits_per_res": float(np.mean(nll_mix_fam_bits)),
-        "energy_pass_rate": float(np.mean(energy_pass_mask)),
-        "universal_energy_pass_rate": float(np.mean(univ_only_pass_mask)),
-        "mean_max_train_seq_id": float(np.mean(max_seq_id)),
-        "mean_max_train_align_id": float(np.mean(max_align_id)),
-        "novel_rate": float(np.mean(novel_mask)),
-        "novel_foldable_yield": float(np.mean(novel_foldable_mask)),
+        "n_sequences": int(n_seq),
+        "mean_e_univ": float(np.mean(e_univ)) if n_seq > 0 else float("nan"),
+        "mean_nll_univ_bits_per_res": float(np.mean(nll_univ_bits)) if n_seq > 0 else float("nan"),
+        "mean_e_true_best_family": float(np.mean(e_best_fam)) if n_seq > 0 else float("nan"),
+        "mean_nll_best_family_bits_per_res": float(np.mean(nll_best_fam_bits)) if n_seq > 0 else float("nan"),
+        "mean_nll_seen_mixture_bits_per_res": float(np.mean(nll_mix_fam_bits)) if n_seq > 0 else float("nan"),
+        "energy_pass_rate": float(np.mean(energy_pass_mask)) if n_seq > 0 else float("nan"),
+        "universal_energy_pass_rate": float(np.mean(univ_only_pass_mask)) if n_seq > 0 else float("nan"),
+        "mean_max_train_seq_id": float(np.mean(max_seq_id)) if n_seq > 0 else float("nan"),
+        "mean_max_train_align_id": float(np.mean(max_align_id)) if n_seq > 0 else float("nan"),
+        "novel_rate": float(np.mean(novel_mask)) if n_seq > 0 else float("nan"),
+        "novel_foldable_yield": float(np.mean(novel_foldable_mask)) if n_seq > 0 else float("nan"),
         "per_sequence": {
             "e_univ": e_univ,
             "nll_univ_bits_per_res": nll_univ_bits,
@@ -673,124 +752,1040 @@ class SyntheticEvalSuite:
         if h_np.shape[1] != n_seq:
             raise ValueError(f"hidden_states N={h_np.shape[1]} != holdout N={n_seq}")
 
-        # Strict fold-superfamily disjoint 75/25 probe split (fold_id = family_id // 8)
-        fold_ids = fids // 8
-        uniq_folds = np.unique(fold_ids)
-        n_train_folds = max(1, int(0.75 * uniq_folds.size))
-        train_fold_set = set(int(x) for x in uniq_folds[:n_train_folds])
-        tr_mask = np.array([int(f) in train_fold_set for f in fold_ids], dtype=bool)
-        te_mask = ~tr_mask
-        if not np.any(te_mask):
-            tr_mask = np.arange(n_seq) < int(0.75 * n_seq)
-            te_mask = ~tr_mask
-
-        burial = targets["burial"]
-        pairs = targets["contact_probe_pairs"]  # [N, P, 3]
-        chords = targets["multihop_chords"]     # [16, 4]
-        hop_labels = (
-            targets["hop1_chord_labels"],
-            targets["hop2_chord_labels"],
-            targets["hop3_chord_labels"],
+        return _run_layerwise_probes_from_targets(
+            h_np,
+            targets,
+            masked_hop_hidden_states=masked_hop_hidden_states,
+            l2_reg=l2_reg,
         )
 
-        # Subsample residue positions for burial ridge speed (64 evenly spaced sites x N_seq)
-        burial_sites = np.arange(0, SEQ_LEN, 4)
-        y_bur_tr = burial[tr_mask][:, burial_sites].reshape(-1)
-        y_bur_te = burial[te_mask][:, burial_sites].reshape(-1)
 
-        # Subsample up to 512 sequences for pairwise contact features [N_sub * 64, 2*d]
-        tr_idx = np.flatnonzero(tr_mask)[:384]
-        te_idx = np.flatnonzero(te_mask)[:192]
-        pi_tr, pj_tr, y_c_tr = pairs[tr_idx, :, 0], pairs[tr_idx, :, 1], pairs[tr_idx, :, 2].reshape(-1)
-        pi_te, pj_te, y_c_te = pairs[te_idx, :, 0], pairs[te_idx, :, 1], pairs[te_idx, :, 2].reshape(-1)
+def _run_layerwise_probes_from_targets(
+    h_np: np.ndarray,
+    targets: Mapping[str, np.ndarray],
+    *,
+    masked_hop_hidden_states: Sequence[np.ndarray | torch.Tensor] | None = None,
+    l2_reg: float = 25.0,
+) -> list[dict[str, float]]:
+    """Shared closed-form ridge probe evaluator operating on ``[L_layers, N, L_seq, d]`` and ``targets``."""
+    fids = np.asarray(targets["family_ids"])
+    n_seq = int(fids.shape[0])
+    seq_len = int(h_np.shape[2])
+    if h_np.shape[1] != n_seq:
+        raise ValueError(f"hidden_states N={h_np.shape[1]} != holdout N={n_seq}")
 
-        mh_masked_np: list[np.ndarray] | None = None
-        if masked_hop_hidden_states is not None:
-            if len(masked_hop_hidden_states) != 3:
+    # Strict fold-superfamily disjoint 75/25 probe split (fold_id = family_id // 8)
+    fold_ids = fids // 8
+    uniq_folds = np.unique(fold_ids)
+    n_train_folds = max(1, int(0.75 * uniq_folds.size))
+    train_fold_set = set(int(x) for x in uniq_folds[:n_train_folds])
+    tr_mask = np.array([int(f) in train_fold_set for f in fold_ids], dtype=bool)
+    te_mask = ~tr_mask
+    if not np.any(te_mask):
+        tr_mask = np.arange(n_seq) < int(0.75 * n_seq)
+        te_mask = ~tr_mask
+
+    burial = np.asarray(targets["burial"])
+    pairs = np.asarray(targets["contact_probe_pairs"])  # [N, P, 3]
+    chords = np.asarray(targets["multihop_chords"])     # [n_chords, 4]
+    hop_labels = (
+        np.asarray(targets["hop1_chord_labels"]),
+        np.asarray(targets["hop2_chord_labels"]),
+        np.asarray(targets["hop3_chord_labels"]),
+    )
+
+    step = max(1, seq_len // 64)
+    burial_sites = np.arange(0, seq_len, step)
+    y_bur_tr = burial[tr_mask][:, burial_sites].reshape(-1)
+    y_bur_te = burial[te_mask][:, burial_sites].reshape(-1)
+
+    tr_idx = np.flatnonzero(tr_mask)[:384]
+    te_idx = np.flatnonzero(te_mask)[:192]
+    pi_tr, pj_tr, y_c_tr = pairs[tr_idx, :, 0], pairs[tr_idx, :, 1], pairs[tr_idx, :, 2].reshape(-1)
+    pi_te, pj_te, y_c_te = pairs[te_idx, :, 0], pairs[te_idx, :, 1], pairs[te_idx, :, 2].reshape(-1)
+
+    mh_masked_np: list[np.ndarray] | None = None
+    if masked_hop_hidden_states is not None:
+        if len(masked_hop_hidden_states) != 3:
+            raise ValueError(
+                f"masked_hop_hidden_states must have length 3 (for 1/2/3-hop), got {len(masked_hop_hidden_states)}"
+            )
+        mh_masked_np = []
+        for hk_i, raw_mh in enumerate(masked_hop_hidden_states):
+            arr_mh = (
+                raw_mh.detach().to(torch.float32).cpu().numpy()
+                if isinstance(raw_mh, torch.Tensor)
+                else np.asarray(raw_mh, dtype=np.float32)
+            )
+            if arr_mh.ndim == 3:
+                arr_mh = arr_mh[None, :, :, :]
+            if arr_mh.shape[0] != h_np.shape[0] or arr_mh.shape[1] != n_seq:
                 raise ValueError(
-                    f"masked_hop_hidden_states must have length 3 (for 1/2/3-hop), got {len(masked_hop_hidden_states)}"
+                    f"masked_hop_hidden_states[{hk_i}] shape {arr_mh.shape} incompatible with {h_np.shape}"
                 )
-            mh_masked_np = []
-            for hk_i, raw_mh in enumerate(masked_hop_hidden_states):
-                arr_mh = (
-                    raw_mh.detach().to(torch.float32).cpu().numpy()
-                    if isinstance(raw_mh, torch.Tensor)
-                    else np.asarray(raw_mh, dtype=np.float32)
+            if arr_mh.shape[2] == seq_len:
+                arr_mh = arr_mh[:, :, chords[:, hk_i + 1], :]
+            elif arr_mh.shape[2] != chords.shape[0]:
+                raise ValueError(
+                    f"masked_hop_hidden_states[{hk_i}] axis-2 must be {chords.shape[0]} or {seq_len}, got {arr_mh.shape[2]}"
                 )
-                if arr_mh.ndim == 3:
-                    arr_mh = arr_mh[None, :, :, :]
-                if arr_mh.shape[0] != h_np.shape[0] or arr_mh.shape[1] != n_seq:
-                    raise ValueError(
-                        f"masked_hop_hidden_states[{hk_i}] shape {arr_mh.shape} incompatible with {h_np.shape}"
+            mh_masked_np.append(arr_mh)
+
+    results: list[dict[str, float]] = []
+    for layer_i in range(h_np.shape[0]):
+        hl = h_np[layer_i]  # [N, L_seq, d]
+        d_dim = hl.shape[-1]
+
+        # 1) Burial R^2
+        xb_tr = hl[tr_mask][:, burial_sites, :].reshape(-1, d_dim)
+        xb_te = hl[te_mask][:, burial_sites, :].reshape(-1, d_dim)
+        pred_bur = _fit_closed_form_ridge(xb_tr, y_bur_tr, xb_te, l2_reg=l2_reg)
+        ss_res = float(np.sum((y_bur_te - pred_bur) ** 2))
+        ss_tot = float(np.sum((y_bur_te - y_bur_te.mean()) ** 2)) + 1.0e-12
+        burial_r2 = 1.0 - ss_res / ss_tot
+        burial_r = pearson_corr(pred_bur, y_bur_te)
+
+        # 2) Long-range contact AUROC
+        hi_tr = hl[tr_idx[:, None], pi_tr]
+        hj_tr = hl[tr_idx[:, None], pj_tr]
+        xc_tr = np.concatenate([hi_tr * hj_tr, np.abs(hi_tr - hj_tr)], axis=-1).reshape(-1, 2 * d_dim)
+
+        hi_te = hl[te_idx[:, None], pi_te]
+        hj_te = hl[te_idx[:, None], pj_te]
+        xc_te = np.concatenate([hi_te * hj_te, np.abs(hi_te - hj_te)], axis=-1).reshape(-1, 2 * d_dim)
+        pred_c = _fit_closed_form_ridge(xc_tr, y_c_tr.astype(np.float64), xc_te, l2_reg=l2_reg * 2.0)
+        contact_auroc = binary_auroc(pred_c, y_c_te)
+
+        # 3) Multi-hop 1-hop, 2-hop, 3-hop 4-way circuit accuracy at chord positions i_1, i_2, i_3
+        hop_accs: list[float] = []
+        masked_hop_accs: list[float] = []
+        for hop_k in (0, 1, 2):
+            pos_k = chords[:, hop_k + 1]
+            xh_tr = hl[tr_mask][:, pos_k, :].reshape(-1, d_dim)
+            xh_te = hl[te_mask][:, pos_k, :].reshape(-1, d_dim)
+            yh_tr = hop_labels[hop_k][tr_mask].reshape(-1).astype(np.int64)
+            yh_te = hop_labels[hop_k][te_mask].reshape(-1).astype(np.int64)
+            yh_tr_oh = np.eye(4, dtype=np.float64)[yh_tr]
+            logits_te = _fit_closed_form_ridge(xh_tr, yh_tr_oh, xh_te, l2_reg=l2_reg)
+            acc = float(np.mean(logits_te.argmax(axis=-1) == yh_te))
+            hop_accs.append(acc)
+
+            if mh_masked_np is not None:
+                mhl = mh_masked_np[hop_k][layer_i]
+                dm_dim = mhl.shape[-1]
+                xm_tr = mhl[tr_mask].reshape(-1, dm_dim)
+                xm_te = mhl[te_mask].reshape(-1, dm_dim)
+                m_logits_te = _fit_closed_form_ridge(xm_tr, yh_tr_oh, xm_te, l2_reg=l2_reg)
+                m_acc = float(np.mean(m_logits_te.argmax(axis=-1) == yh_te))
+                masked_hop_accs.append(m_acc)
+
+        row_dict: dict[str, float] = {
+            "layer": float(layer_i),
+            "burial_r2": float(burial_r2),
+            "burial_pearson_r": float(burial_r),
+            "long_range_contact_auroc": float(contact_auroc),
+            "hop1_acc": hop_accs[0],
+            "hop2_acc": hop_accs[1],
+            "hop3_acc": hop_accs[2],
+        }
+        if masked_hop_accs:
+            row_dict["masked_hop1_acc"] = masked_hop_accs[0]
+            row_dict["masked_hop2_acc"] = masked_hop_accs[1]
+            row_dict["masked_hop3_acc"] = masked_hop_accs[2]
+        results.append(row_dict)
+    return results
+
+
+# --------------------------------------------------------------------------- #
+# Distributed (Multi-GPU / DDP) Model Evaluation Helpers on Synthetic Pool
+# --------------------------------------------------------------------------- #
+
+
+def _canonical_synthetic_objective(raw: str | None, model: torch.nn.Module) -> str:
+    val = str(raw if raw is not None else getattr(model, "objective", "ar")).strip().lower()
+    if val in ("ar", "causal_ar"):
+        return "ar"
+    if val in ("mlm", "mlm_15"):
+        return "mlm_15"
+    if val in ("mdm", "oa_ardm", "oa_uniform"):
+        return "oa_uniform"
+    raise ValueError(f"Unsupported objective {val!r}; expected ar, mlm_15, or oa_uniform")
+
+
+def _encode_fixed_len_sequences_to_uint8(
+    seqs: np.ndarray | torch.Tensor | Sequence[str],
+) -> np.ndarray:
+    """Convert any fixed-length ``uint8/int`` array, tensor, or ``AA20`` strings into ``uint8[N, L]``."""
+    if isinstance(seqs, torch.Tensor):
+        arr = seqs.detach().cpu().numpy()
+    elif isinstance(seqs, np.ndarray):
+        arr = seqs
+    else:
+        rows: list[list[int]] = []
+        exp_len: int | None = None
+        for s in seqs:
+            s_clean = s.strip().upper()
+            if exp_len is None:
+                exp_len = len(s_clean)
+            elif len(s_clean) != exp_len:
+                raise ValueError(f"Expected uniform sequence length {exp_len}, got {len(s_clean)}")
+            rows.append([_AA_TO_IDX[ch] for ch in s_clean])
+        arr = np.asarray(rows, dtype=np.uint8)
+    if arr.ndim != 2 or arr.shape[1] < 2:
+        raise ValueError(f"Expected 2D sequence array of shape (N, L>=2), got {arr.shape}")
+    if arr.shape[0] > 0 and (int(arr.min()) < 0 or int(arr.max()) >= VOCAB_AA):
+        raise ValueError(
+            f"Token values out of [0, {VOCAB_AA - 1}]: min={arr.min()}, max={arr.max()}"
+        )
+    return np.ascontiguousarray(arr, dtype=np.uint8)
+
+
+def _forward_synthetic_logits(
+    model: torch.nn.Module,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    *,
+    objective: str,
+) -> torch.Tensor:
+    """Forward ``model`` for ``ar`` / ``mlm_15`` / ``oa_uniform`` and return ``(B, L, 20)`` AA logits."""
+    if objective == "ar":
+        try:
+            out = model(input_ids, attention_mask, right_padded=True)
+        except TypeError:
+            try:
+                out = model(input_ids, attention_mask)
+            except TypeError:
+                out = model(input_ids)
+    else:
+        try:
+            out = model(input_ids, attention_mask)
+        except TypeError:
+            out = model(input_ids)
+    logits = out.logits if hasattr(out, "logits") else out
+    if isinstance(logits, tuple):
+        logits = logits[0]
+    return logits[..., :VOCAB_AA]
+
+
+def _forward_synthetic_hidden_states(
+    model: torch.nn.Module,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    *,
+    objective: str,
+) -> list[torch.Tensor]:
+    """Extract per-layer ``(B, L, d)`` hidden states across repository Transformer backbones."""
+    if hasattr(model, "blocks") and hasattr(model, "tok_emb") and hasattr(model, "norm_f"):
+        from ..probing.extractor import forward_layerwise_hidden_states
+
+        bsz, seq_len = input_ids.shape
+        lengths = attention_mask.long().sum(dim=-1)
+        if objective == "ar" and int((input_ids[:, 0] == BOS_TOKEN_ID).all().item()) == 1:
+            cos, sin = model._get_rope_tables(seq_len, input_ids.device)  # type: ignore[operator]
+            sdpa_mask = model._build_sdpa_mask(  # type: ignore[operator]
+                input_ids, attention_mask, right_padded=True
+            )
+            h = model.tok_emb(input_ids)  # type: ignore[operator]
+            layers_out: list[torch.Tensor] = [h.detach().float()]
+            for blk in model.blocks:  # type: ignore[union-attr]
+                h = blk(h, cos, sin, sdpa_mask=sdpa_mask)
+                layers_out.append(h.detach().float())
+            layers_out.append(model.norm_f(h).detach().float())  # type: ignore[operator]
+            return layers_out
+        layers_out, _ = forward_layerwise_hidden_states(
+            model,  # type: ignore[arg-type]
+            input_ids[:, :seq_len],
+            lengths,
+            objective=objective,
+            precision="fp32_strict",
+            return_logits=False,
+            output_dtype=torch.float32,
+        )
+        return layers_out
+
+    if hasattr(model, "forward_with_layer_taps"):
+        out = model.forward_with_layer_taps(input_ids, attention_mask)  # type: ignore[operator]
+        if isinstance(out, tuple) and len(out) >= 2 and isinstance(out[1], Sequence):
+            return [t.detach().float() for t in out[1]]
+
+    try:
+        out = model(input_ids, attention_mask, return_hidden_states=True)
+    except TypeError:
+        out = model(input_ids, return_hidden_states=True)
+    hs = getattr(out, "hidden_states", None)
+    if hs is None and isinstance(out, dict):
+        hs = out.get("hidden_states")
+    if hs is None:
+        raise TypeError(f"Model {type(model).__name__} does not expose layerwise hidden states")
+    return [t.detach().float() for t in hs]
+
+
+@torch.no_grad()
+def _evaluate_fixed_len_split_distributed(
+    model: torch.nn.Module,
+    seqs_u8: np.ndarray,
+    *,
+    objective: str,
+    batch_size: int,
+    precision: str,
+    n_draws: int,
+    eval_seed: int,
+    collect_calibration: bool,
+    rank: int | None,
+    world_size: int | None,
+) -> tuple[dict[str, Any], dict[str, float] | None]:
+    """Evaluate exact cross-entropy (bits/res) on fixed-length sequences with canonical batch striping."""
+    ctx = resolve_eval_dist_context(rank, world_size)
+    n_seq, seq_len = seqs_u8.shape
+    if n_seq == 0:
+        raise ValueError("Cannot evaluate empty sequence split")
+
+    t0 = time.perf_counter()
+    was_training = model.training
+    model.eval()
+    device = next(model.parameters()).device
+    autocast_ctx = _eval_autocast_ctx(device, precision)
+
+    all_batches = build_canonical_batches(n_seq, batch_size)
+    my_batches = stripe_canonical_batches(all_batches, rank=ctx.rank, world_size=ctx.world_size)
+
+    weighted_bits_sum = 0.0
+    total_residues = 0
+    seq_bits_sum = 0.0
+    correct_tokens = 0.0
+    eval_tokens = 0.0
+
+    cal_logits_chunks: list[torch.Tensor] = []
+    cal_target_chunks: list[torch.Tensor] = []
+    cal_weight_chunks: list[torch.Tensor] = []
+
+    try:
+        for cb in my_batches:
+            batch_idx_np = cb.indices
+            bsz = int(batch_idx_np.size)
+            tokens = torch.from_numpy(seqs_u8[batch_idx_np]).to(device=device, dtype=torch.long)
+            lengths = torch.full((bsz,), seq_len, device=device, dtype=torch.long)
+            valid = torch.ones((bsz, seq_len), device=device, dtype=torch.bool)
+            global_idx_t = torch.from_numpy(batch_idx_np).to(device=device, dtype=torch.int64)
+
+            if objective == "ar":
+                bos = torch.full((bsz, 1), BOS_TOKEN_ID, device=device, dtype=torch.long)
+                inp = torch.cat([bos, tokens[:, :-1]], dim=1)
+                with autocast_ctx:
+                    logits = _forward_synthetic_logits(model, inp, valid, objective="ar")
+                logits_f = logits.float()
+                nll_tok = F.cross_entropy(
+                    logits_f.reshape(-1, VOCAB_AA),
+                    tokens.reshape(-1),
+                    reduction="none",
+                ).view(bsz, seq_len).to(dtype=torch.float64)
+                seq_bits = nll_tok.sum(dim=-1) / (float(seq_len) * LN2)
+                weighted_bits_sum += float((seq_bits * float(seq_len)).sum().item())
+                total_residues += int(bsz * seq_len)
+                seq_bits_sum += float(seq_bits.sum().item())
+                preds = logits_f.argmax(dim=-1)
+                correct_tokens += float((preds == tokens).sum().item())
+                eval_tokens += float(bsz * seq_len)
+                if collect_calibration:
+                    cal_logits_chunks.append(logits_f.reshape(-1, VOCAB_AA).cpu())
+                    cal_target_chunks.append(tokens.reshape(-1).cpu())
+                    cal_weight_chunks.append(torch.ones(bsz * seq_len, dtype=torch.float32))
+
+            elif objective == "mlm_15":
+                k_val = max(1, min(seq_len, int(round(float(seq_len) * 0.15))))
+                k_mask = torch.full((bsz,), k_val, device=device, dtype=torch.int64)
+                seq_bits_acc = torch.zeros(bsz, dtype=torch.float64, device=device)
+                for d in range(int(n_draws)):
+                    mask = _deterministic_valid_mask(
+                        global_idx_t,
+                        lengths,
+                        k_mask,
+                        seq_len,
+                        draw_idx=d,
+                        eval_seed=eval_seed,
                     )
-                if arr_mh.shape[2] == SEQ_LEN:
-                    arr_mh = arr_mh[:, :, chords[:, hk_i + 1], :]
-                elif arr_mh.shape[2] != chords.shape[0]:
-                    raise ValueError(
-                        f"masked_hop_hidden_states[{hk_i}] axis-2 must be {chords.shape[0]} or {SEQ_LEN}, got {arr_mh.shape[2]}"
+                    inp = torch.where(mask, MASK_TOKEN_ID, tokens)
+                    with autocast_ctx:
+                        logits = _forward_synthetic_logits(model, inp, valid, objective="mlm_15")
+                    logits_f = logits.float()
+                    nll = F.cross_entropy(
+                        logits_f.reshape(-1, VOCAB_AA),
+                        tokens.reshape(-1),
+                        reduction="none",
+                    ).view(bsz, seq_len).to(dtype=torch.float64)
+                    masked_nll = (nll * mask.to(dtype=torch.float64)).sum(dim=-1)
+                    seq_bits_acc += (masked_nll / float(k_val)) / LN2
+                    preds = logits_f.argmax(dim=-1)
+                    correct_tokens += float(((preds == tokens) & mask).sum().item())
+                    eval_tokens += float(mask.sum().item())
+                    if collect_calibration:
+                        w_val = float(seq_len) / (float(n_draws) * float(k_val))
+                        cal_logits_chunks.append(logits_f[mask].cpu())
+                        cal_target_chunks.append(tokens[mask].cpu())
+                        cal_weight_chunks.append(
+                            torch.full((int(mask.sum().item()),), w_val, dtype=torch.float32)
+                        )
+                seq_bits = seq_bits_acc / float(n_draws)
+                weighted_bits_sum += float((seq_bits * float(seq_len)).sum().item())
+                total_residues += int(bsz * seq_len)
+                seq_bits_sum += float(seq_bits.sum().item())
+
+            elif objective == "oa_uniform":
+                seq_bits_acc = torch.zeros(bsz, dtype=torch.float64, device=device)
+                for s in range(int(n_draws)):
+                    off = torch.remainder(global_idx_t + 7 * s, int(n_draws))
+                    u = (float(s) + (off.to(dtype=torch.float64) + 0.5) / float(n_draws)) / float(
+                        n_draws
                     )
-                mh_masked_np.append(arr_mh)
+                    m_mask = torch.clamp(
+                        torch.floor(u * float(seq_len)).to(dtype=torch.int64) + 1,
+                        min=1,
+                        max=seq_len,
+                    )
+                    mask = _deterministic_valid_mask(
+                        global_idx_t,
+                        lengths,
+                        m_mask,
+                        seq_len,
+                        draw_idx=s,
+                        eval_seed=eval_seed,
+                    )
+                    inp = torch.where(mask, MASK_TOKEN_ID, tokens)
+                    with autocast_ctx:
+                        logits = _forward_synthetic_logits(
+                            model, inp, valid, objective="oa_uniform"
+                        )
+                    logits_f = logits.float()
+                    nll = F.cross_entropy(
+                        logits_f.reshape(-1, VOCAB_AA),
+                        tokens.reshape(-1),
+                        reduction="none",
+                    ).view(bsz, seq_len).to(dtype=torch.float64)
+                    masked_nll = (nll * mask.to(dtype=torch.float64)).sum(dim=-1)
+                    seq_bits_acc += (masked_nll / m_mask.to(dtype=torch.float64)) / LN2
+                    preds = logits_f.argmax(dim=-1)
+                    correct_tokens += float(((preds == tokens) & mask).sum().item())
+                    eval_tokens += float(mask.sum().item())
+                    if collect_calibration:
+                        tok_w = (
+                            float(seq_len) / (float(n_draws) * m_mask.to(dtype=torch.float32))
+                        ).unsqueeze(1).expand(bsz, seq_len)
+                        cal_logits_chunks.append(logits_f[mask].cpu())
+                        cal_target_chunks.append(tokens[mask].cpu())
+                        cal_weight_chunks.append(tok_w[mask].cpu())
+                seq_bits = seq_bits_acc / float(n_draws)
+                weighted_bits_sum += float((seq_bits * float(seq_len)).sum().item())
+                total_residues += int(bsz * seq_len)
+                seq_bits_sum += float(seq_bits.sum().item())
+    finally:
+        if was_training:
+            model.train()
 
-        results: list[dict[str, float]] = []
-        for layer_i in range(h_np.shape[0]):
-            hl = h_np[layer_i]  # [N, 256, d]
-            d_dim = hl.shape[-1]
+    reduced = all_reduce_sum_f64(
+        [weighted_bits_sum, float(total_residues), seq_bits_sum, correct_tokens, eval_tokens],
+        device=device,
+        is_distributed=ctx.is_distributed,
+    )
+    weighted_bits_sum = float(reduced[0])
+    total_residues = int(round(float(reduced[1])))
+    seq_bits_sum = float(reduced[2])
+    correct_tokens = float(reduced[3])
+    eval_tokens = float(reduced[4])
 
-            # 1) Burial R^2
-            xb_tr = hl[tr_mask][:, burial_sites, :].reshape(-1, d_dim)
-            xb_te = hl[te_mask][:, burial_sites, :].reshape(-1, d_dim)
-            pred_bur = _fit_closed_form_ridge(xb_tr, y_bur_tr, xb_te, l2_reg=l2_reg)
-            ss_res = float(np.sum((y_bur_te - pred_bur) ** 2))
-            ss_tot = float(np.sum((y_bur_te - y_bur_te.mean()) ** 2)) + 1.0e-12
-            burial_r2 = 1.0 - ss_res / ss_tot
-            burial_r = pearson_corr(pred_bur, y_bur_te)
+    bits_per_res = float(weighted_bits_sum / float(max(1, total_residues)))
+    split_metrics: dict[str, Any] = {
+        "objective": objective,
+        "n_sequences": int(n_seq),
+        "seq_len": int(seq_len),
+        "total_residues": int(total_residues),
+        "bits_per_res": bits_per_res,
+        "seq_mean_bits_per_res": float(seq_bits_sum / float(n_seq)),
+        "perplexity": float(2.0 ** min(bits_per_res, 80.0)),
+        "token_accuracy": float(correct_tokens / float(max(1.0, eval_tokens))),
+        "eval_wall_sec": float(time.perf_counter() - t0),
+    }
 
-            # 2) Long-range contact AUROC (|i-j| >= 24)
-            hi_tr = hl[tr_idx[:, None], pi_tr]
-            hj_tr = hl[tr_idx[:, None], pj_tr]
-            xc_tr = np.concatenate([hi_tr * hj_tr, np.abs(hi_tr - hj_tr)], axis=-1).reshape(-1, 2 * d_dim)
+    cal_metrics: dict[str, float] | None = None
+    if collect_calibration:
+        if cal_logits_chunks:
+            cat_logits = torch.cat(cal_logits_chunks, dim=0)
+            cat_targets = torch.cat(cal_target_chunks, dim=0)
+            cat_weights = torch.cat(cal_weight_chunks, dim=0)
+        else:
+            cat_logits = torch.empty((0, VOCAB_AA), dtype=torch.float32)
+            cat_targets = torch.empty((0,), dtype=torch.long)
+            cat_weights = torch.empty((0,), dtype=torch.float32)
+        cal_metrics = compute_distributed_temperature_calibrated_bits(
+            cat_logits,
+            cat_targets,
+            weights=cat_weights,
+            device=device,
+            is_distributed=ctx.is_distributed,
+        )
+        split_metrics["calibrated_bits_per_res"] = float(cal_metrics["calibrated_bits_per_tok"])
+        split_metrics["optimal_temperature"] = float(cal_metrics["optimal_temperature"])
+        split_metrics["Delta_cal"] = float(cal_metrics["Delta_cal"])
 
-            hi_te = hl[te_idx[:, None], pi_te]
-            hj_te = hl[te_idx[:, None], pj_te]
-            xc_te = np.concatenate([hi_te * hj_te, np.abs(hi_te - hj_te)], axis=-1).reshape(-1, 2 * d_dim)
-            pred_c = _fit_closed_form_ridge(xc_tr, y_c_tr.astype(np.float64), xc_te, l2_reg=l2_reg * 2.0)
-            contact_auroc = binary_auroc(pred_c, y_c_te)
+    return split_metrics, cal_metrics
 
-            # 3) Multi-hop 1-hop, 2-hop, 3-hop 4-way circuit accuracy at chord positions i_1, i_2, i_3
-            hop_accs: list[float] = []
-            masked_hop_accs: list[float] = []
-            for hop_k in (0, 1, 2):
-                pos_k = chords[:, hop_k + 1]  # [16]
-                xh_tr = hl[tr_mask][:, pos_k, :].reshape(-1, d_dim)
-                xh_te = hl[te_mask][:, pos_k, :].reshape(-1, d_dim)
-                yh_tr = hop_labels[hop_k][tr_mask].reshape(-1).astype(np.int64)
-                yh_te = hop_labels[hop_k][te_mask].reshape(-1).astype(np.int64)
-                yh_tr_oh = np.eye(4, dtype=np.float64)[yh_tr]
-                logits_te = _fit_closed_form_ridge(xh_tr, yh_tr_oh, xh_te, l2_reg=l2_reg)
-                acc = float(np.mean(logits_te.argmax(axis=-1) == yh_te))
-                hop_accs.append(acc)
 
-                if mh_masked_np is not None:
-                    mhl = mh_masked_np[hop_k][layer_i]  # [N, 16, d_m]
-                    dm_dim = mhl.shape[-1]
-                    xm_tr = mhl[tr_mask].reshape(-1, dm_dim)
-                    xm_te = mhl[te_mask].reshape(-1, dm_dim)
-                    m_logits_te = _fit_closed_form_ridge(xm_tr, yh_tr_oh, xm_te, l2_reg=l2_reg)
-                    m_acc = float(np.mean(m_logits_te.argmax(axis=-1) == yh_te))
-                    masked_hop_accs.append(m_acc)
+@torch.no_grad()
+def evaluate_model_three_tier(
+    model: torch.nn.Module,
+    splits_or_slice: Any = None,
+    *,
+    train_sequences: np.ndarray | torch.Tensor | Sequence[str] | None = None,
+    unseen_homolog_sequences: np.ndarray | torch.Tensor | Sequence[str] | None = None,
+    unseen_fold_sequences: np.ndarray | torch.Tensor | Sequence[str] | None = None,
+    pool_dir: Path | str | None = None,
+    d_tokens: int = 25_000_000,
+    m_families: int = M_SEEN_FAMILIES,
+    max_eval_sequences: int = N_HOLDOUT_EVAL,
+    objective: str | None = None,
+    batch_size: int = 128,
+    precision: str = "bf16",
+    n_draws: int = NUM_EVAL_STRATA,
+    eval_seed: int = 20261129,
+    eval_temperature_calibration: bool = True,
+    rank: int | None = None,
+    world_size: int | None = None,
+) -> dict[str, Any]:
+    """Evaluate three-tier Eq. (3a)-(3b) entropy decomposition on synthetic-pool splits under DDP."""
+    ctx = resolve_eval_dist_context(rank, world_size)
+    obj = _canonical_synthetic_objective(objective, model)
 
-            row_dict: dict[str, float] = {
-                "layer": float(layer_i),
-                "burial_r2": float(burial_r2),
-                "burial_pearson_r": float(burial_r),
-                "long_range_contact_auroc": float(contact_auroc),
-                "hop1_acc": hop_accs[0],
-                "hop2_acc": hop_accs[1],
-                "hop3_acc": hop_accs[2],
-            }
-            if masked_hop_accs:
-                row_dict["masked_hop1_acc"] = masked_hop_accs[0]
-                row_dict["masked_hop2_acc"] = masked_hop_accs[1]
-                row_dict["masked_hop3_acc"] = masked_hop_accs[2]
-            results.append(row_dict)
-        return results
+    if splits_or_slice is not None:
+        if isinstance(splits_or_slice, Mapping):
+            train_sequences = (
+                train_sequences
+                if train_sequences is not None
+                else splits_or_slice.get("train_sequences", splits_or_slice.get("train"))
+            )
+            unseen_homolog_sequences = (
+                unseen_homolog_sequences
+                if unseen_homolog_sequences is not None
+                else splits_or_slice.get(
+                    "unseen_homolog_sequences",
+                    splits_or_slice.get("unseen_homolog", splits_or_slice.get("unseen_seq_seen_family")),
+                )
+            )
+            unseen_fold_sequences = (
+                unseen_fold_sequences
+                if unseen_fold_sequences is not None
+                else splits_or_slice.get(
+                    "unseen_fold_sequences",
+                    splits_or_slice.get("unseen_fold", splits_or_slice.get("unseen_family")),
+                )
+            )
+        else:
+            if train_sequences is None and hasattr(splits_or_slice, "train_sequences"):
+                train_sequences = splits_or_slice.train_sequences
+            if unseen_homolog_sequences is None:
+                for attr in ("unseen_homolog_sequences", "unseen_seq_seen_family_sequences"):
+                    if hasattr(splits_or_slice, attr):
+                        unseen_homolog_sequences = getattr(splits_or_slice, attr)
+                        break
+            if unseen_fold_sequences is None:
+                for attr in ("unseen_fold_sequences", "unseen_family_sequences"):
+                    if hasattr(splits_or_slice, attr):
+                        unseen_fold_sequences = getattr(splits_or_slice, attr)
+                        break
+
+    if (
+        train_sequences is None
+        or unseen_homolog_sequences is None
+        or unseen_fold_sequences is None
+    ):
+        store = SyntheticPoolStore(pool_dir=pool_dir, mmap=True)
+        if train_sequences is None:
+            tr_all = store.get_slice(
+                D_tokens=int(d_tokens), M_families=int(m_families), tracks=("s",)
+            ).sequences
+            if max_eval_sequences is not None and tr_all.shape[0] > int(max_eval_sequences):
+                idx = np.linspace(0, tr_all.shape[0] - 1, int(max_eval_sequences), dtype=np.int64)
+                train_sequences = np.asarray(tr_all[idx], dtype=np.uint8)
+            else:
+                train_sequences = np.asarray(tr_all, dtype=np.uint8)
+        if unseen_homolog_sequences is None:
+            unseen_homolog_sequences = store.get_holdout(
+                "unseen_seq_seen_family",
+                M_families=int(m_families),
+                max_sequences=max_eval_sequences,
+                tracks=("s",),
+            ).sequences
+        if unseen_fold_sequences is None:
+            unseen_fold_sequences = store.get_holdout(
+                "unseen_family",
+                M_families=int(m_families),
+                max_sequences=max_eval_sequences,
+                tracks=("s",),
+            ).sequences
+
+    tr_u8 = _encode_fixed_len_sequences_to_uint8(train_sequences)
+    uh_u8 = _encode_fixed_len_sequences_to_uint8(unseen_homolog_sequences)
+    uf_u8 = _encode_fixed_len_sequences_to_uint8(unseen_fold_sequences)
+
+    tr_res, _ = _evaluate_fixed_len_split_distributed(
+        model,
+        tr_u8,
+        objective=obj,
+        batch_size=batch_size,
+        precision=precision,
+        n_draws=n_draws,
+        eval_seed=eval_seed,
+        collect_calibration=False,
+        rank=ctx.rank,
+        world_size=ctx.world_size,
+    )
+    uh_res, _ = _evaluate_fixed_len_split_distributed(
+        model,
+        uh_u8,
+        objective=obj,
+        batch_size=batch_size,
+        precision=precision,
+        n_draws=n_draws,
+        eval_seed=eval_seed,
+        collect_calibration=False,
+        rank=ctx.rank,
+        world_size=ctx.world_size,
+    )
+    uf_res, uf_cal = _evaluate_fixed_len_split_distributed(
+        model,
+        uf_u8,
+        objective=obj,
+        batch_size=batch_size,
+        precision=precision,
+        n_draws=n_draws,
+        eval_seed=eval_seed,
+        collect_calibration=bool(eval_temperature_calibration),
+        rank=ctx.rank,
+        world_size=ctx.world_size,
+    )
+
+    decomp = compute_three_tier_decomposition(
+        h_train=float(tr_res["bits_per_res"]),
+        h_unseen_homolog=float(uh_res["bits_per_res"]),
+        h_unseen_fold=float(uf_res["bits_per_res"]),
+        h0=LOG2_20,
+    )
+    h_uf_cal = (
+        float(uf_cal["calibrated_bits_per_tok"])
+        if uf_cal is not None
+        else float(uf_res["bits_per_res"])
+    )
+    opt_temp = float(uf_cal["optimal_temperature"]) if uf_cal is not None else 1.0
+    delta_cal = float(uf_cal["Delta_cal"]) if uf_cal is not None else 0.0
+
+    return {
+        "objective": obj,
+        **decomp,
+        "H_unseen_fold_cal": h_uf_cal,
+        "Delta_cal": delta_cal,
+        "optimal_temperature": opt_temp,
+        "delta_h_univ_cal": float(LOG2_20 - h_uf_cal),
+        "splits": {
+            "train": tr_res,
+            "unseen_homolog": uh_res,
+            "unseen_fold": uf_res,
+        },
+    }
+
+
+@torch.no_grad()
+def evaluate_synthetic_ddg_benchmark(
+    model: torch.nn.Module,
+    ddg_panel_or_suite: SyntheticEvalSuite | Mapping[str, np.ndarray],
+    *,
+    split: str = "unseen_family",
+    objective: str | None = None,
+    batch_size: int = 128,
+    precision: str = "bf16",
+    optimal_temperature: float = 1.0,
+    rank: int | None = None,
+    world_size: int | None = None,
+) -> dict[str, Any]:
+    """Evaluate zero-shot single-site mutation ``Delta Delta G`` ranking on a synthetic ddG panel."""
+    ctx = resolve_eval_dist_context(rank, world_size)
+    obj = _canonical_synthetic_objective(objective, model)
+    panel = (
+        ddg_panel_or_suite.get_ddg_panel(split)
+        if isinstance(ddg_panel_or_suite, SyntheticEvalSuite)
+        else dict(ddg_panel_or_suite)
+    )
+
+    wt_seqs = _encode_fixed_len_sequences_to_uint8(panel["wt_sequences"])
+    mut_pos = np.asarray(panel["mut_positions"], dtype=np.int64)
+    wt_aa = np.asarray(panel["wt_aa"], dtype=np.int64)
+    mut_aa = np.asarray(panel["mut_aa"], dtype=np.int64)
+    gt_true = np.asarray(panel["ddg_true"], dtype=np.float64)
+    gt_univ = np.asarray(panel.get("ddg_univ", gt_true), dtype=np.float64)
+
+    n_wt, muts_per_wt = mut_pos.shape
+    seq_len = int(wt_seqs.shape[1])
+    inv_t = 1.0 / max(1e-6, float(optimal_temperature))
+
+    was_training = model.training
+    model.eval()
+    device = next(model.parameters()).device
+    autocast_ctx = _eval_autocast_ctx(device, precision)
+
+    my_wt_indices = lpt_partition_indices([1.0] * n_wt, rank=ctx.rank, world_size=ctx.world_size)
+    local_wt_rows: list[tuple[int, tuple[np.ndarray, np.ndarray]]] = []
+
+    try:
+        for w in my_wt_indices:
+            wt_t = torch.from_numpy(wt_seqs[w]).to(device=device, dtype=torch.long)
+            pos_w = mut_pos[w]
+            wt_ids_w = wt_aa[w]
+            mut_ids_w = mut_aa[w]
+            raw_row = np.empty(muts_per_wt, dtype=np.float64)
+            cal_row = np.empty(muts_per_wt, dtype=np.float64)
+
+            if obj == "ar":
+                bos1 = torch.full((1, 1), BOS_TOKEN_ID, device=device, dtype=torch.long)
+                wt_inp = torch.cat([bos1, wt_t[:-1].unsqueeze(0)], dim=1)
+                val1 = torch.ones((1, seq_len), device=device, dtype=torch.bool)
+                with autocast_ctx:
+                    wt_lg = _forward_synthetic_logits(model, wt_inp, val1, objective="ar")[0].float()
+                wt_nll_raw = float(F.cross_entropy(wt_lg, wt_t, reduction="sum").item())
+                wt_nll_cal = float(F.cross_entropy(wt_lg * inv_t, wt_t, reduction="sum").item())
+
+                for s in range(0, muts_per_wt, max(1, int(batch_size))):
+                    e = min(muts_per_wt, s + int(batch_size))
+                    cur = e - s
+                    tok_b = wt_t.unsqueeze(0).expand(cur, seq_len).clone()
+                    row_ar = torch.arange(cur, device=device, dtype=torch.long)
+                    pos_t = torch.from_numpy(pos_w[s:e]).to(device=device, dtype=torch.long)
+                    mut_t = torch.from_numpy(mut_ids_w[s:e]).to(device=device, dtype=torch.long)
+                    tok_b[row_ar, pos_t] = mut_t
+                    bos_b = torch.full((cur, 1), BOS_TOKEN_ID, device=device, dtype=torch.long)
+                    inp_b = torch.cat([bos_b, tok_b[:, :-1]], dim=1)
+                    val_b = torch.ones((cur, seq_len), device=device, dtype=torch.bool)
+                    with autocast_ctx:
+                        lg_b = _forward_synthetic_logits(model, inp_b, val_b, objective="ar").float()
+                    mut_nll_raw = (
+                        F.cross_entropy(lg_b.transpose(1, 2), tok_b, reduction="none")
+                        .to(dtype=torch.float64)
+                        .sum(dim=-1)
+                        .cpu()
+                        .numpy()
+                    )
+                    mut_nll_cal = (
+                        F.cross_entropy((lg_b * inv_t).transpose(1, 2), tok_b, reduction="none")
+                        .to(dtype=torch.float64)
+                        .sum(dim=-1)
+                        .cpu()
+                        .numpy()
+                    )
+                    raw_row[s:e] = mut_nll_raw - wt_nll_raw
+                    cal_row[s:e] = mut_nll_cal - wt_nll_cal
+            else:
+                uniq_pos = np.unique(pos_w)
+                pos_to_idx = {int(p): idx for idx, p in enumerate(uniq_pos.tolist())}
+                n_pos = int(uniq_pos.size)
+                raw_lp = np.empty((n_pos, VOCAB_AA), dtype=np.float64)
+                cal_lp = np.empty((n_pos, VOCAB_AA), dtype=np.float64)
+                for s in range(0, n_pos, max(1, int(batch_size))):
+                    e = min(n_pos, s + int(batch_size))
+                    cur = e - s
+                    inp_b = wt_t.unsqueeze(0).expand(cur, seq_len).clone()
+                    row_ar = torch.arange(cur, device=device, dtype=torch.long)
+                    pos_t = torch.from_numpy(uniq_pos[s:e]).to(device=device, dtype=torch.long)
+                    inp_b[row_ar, pos_t] = MASK_TOKEN_ID
+                    val_b = torch.ones((cur, seq_len), device=device, dtype=torch.bool)
+                    with autocast_ctx:
+                        lg_b = _forward_synthetic_logits(model, inp_b, val_b, objective=obj)
+                    site_lg = lg_b[row_ar, pos_t].float()
+                    raw_lp[s:e] = F.log_softmax(site_lg, dim=-1).to(dtype=torch.float64).cpu().numpy()
+                    cal_lp[s:e] = (
+                        F.log_softmax(site_lg * inv_t, dim=-1).to(dtype=torch.float64).cpu().numpy()
+                    )
+                mapped = np.asarray([pos_to_idx[int(p)] for p in pos_w.tolist()], dtype=np.int64)
+                # Destabilizing mutation has ddg_true > 0 -> log P(wt) - log P(mut) > 0
+                raw_row[:] = raw_lp[mapped, wt_ids_w] - raw_lp[mapped, mut_ids_w]
+                cal_row[:] = cal_lp[mapped, wt_ids_w] - cal_lp[mapped, mut_ids_w]
+
+            local_wt_rows.append((int(w), (raw_row, cal_row)))
+    finally:
+        if was_training:
+            model.train()
+
+    gathered = gather_indexed_objects(local_wt_rows, is_distributed=ctx.is_distributed)
+    pred_raw = np.stack([r[1][0] for r in gathered], axis=0)
+    pred_cal = np.stack([r[1][1] for r in gathered], axis=0)
+
+    def _metrics(pred: np.ndarray) -> dict[str, float]:
+        per_wt_rho = [spearman_corr(pred[w], gt_true[w]) for w in range(n_wt)]
+        per_wt_univ = [spearman_corr(pred[w], gt_univ[w]) for w in range(n_wt)]
+        return {
+            "mean_per_wt_spearman_rho": float(np.mean(per_wt_rho)),
+            "global_spearman_rho": spearman_corr(pred.reshape(-1), gt_true.reshape(-1)),
+            "global_pearson_r": pearson_corr(pred.reshape(-1), gt_true.reshape(-1)),
+            "mean_per_wt_univ_spearman_rho": float(np.mean(per_wt_univ)),
+        }
+
+    raw_m = _metrics(pred_raw)
+    cal_m = _metrics(pred_cal)
+    return {
+        "objective": obj,
+        "split": split,
+        "n_wt": int(n_wt),
+        "muts_per_wt": int(muts_per_wt),
+        "optimal_temperature": float(optimal_temperature),
+        **raw_m,
+        "raw": raw_m,
+        "temperature_calibrated": cal_m,
+    }
+
+
+@torch.no_grad()
+def evaluate_synthetic_contact_precision(
+    model: torch.nn.Module,
+    sequences: np.ndarray | torch.Tensor | Sequence[str],
+    contact_maps: np.ndarray,
+    *,
+    objective: str | None = None,
+    batch_size: int = 256,
+    precision: str = "bf16",
+    min_sep: int = CONTACT_MIN_SEQ_SEP,
+    rank: int | None = None,
+    world_size: int | None = None,
+) -> dict[str, Any]:
+    """Evaluate zero-shot Categorical Jacobian + APC contact precision on synthetic contact maps."""
+    ctx = resolve_eval_dist_context(rank, world_size)
+    obj = _canonical_synthetic_objective(objective, model)
+    seqs_u8 = _encode_fixed_len_sequences_to_uint8(sequences)
+    cmaps = np.asarray(contact_maps)
+    n_seq, seq_len = seqs_u8.shape
+    if cmaps.shape != (n_seq, seq_len, seq_len):
+        raise ValueError(f"Expected contact_maps of shape {(n_seq, seq_len, seq_len)}, got {cmaps.shape}")
+    if seq_len <= int(min_sep):
+        raise ValueError(f"seq_len={seq_len} must exceed min_sep={min_sep}")
+
+    was_training = model.training
+    model.eval()
+    device = next(model.parameters()).device
+    autocast_ctx = _eval_autocast_ctx(device, precision)
+
+    ii, jj = np.triu_indices(seq_len, k=int(min_sep))
+    pos_per_batch = max(1, int(batch_size) // VOCAB_AA)
+    aa_arange = torch.arange(VOCAB_AA, device=device, dtype=torch.long)
+    my_indices = lpt_partition_indices([1.0] * n_seq, rank=ctx.rank, world_size=ctx.world_size)
+    local_metrics: list[tuple[int, dict[str, float] | None]] = []
+
+    try:
+        for idx in my_indices:
+            wt_t = torch.from_numpy(seqs_u8[idx]).to(device=device, dtype=torch.long)
+            raw = np.zeros((seq_len, seq_len), dtype=np.float64)
+            for i_start in range(0, seq_len, pos_per_batch):
+                i_end = min(seq_len, i_start + pos_per_batch)
+                k = i_end - i_start
+                bsz = k * VOCAB_AA
+                muts = wt_t.view(1, 1, seq_len).expand(k, VOCAB_AA, seq_len).clone()
+                for offset in range(k):
+                    muts[offset, :, i_start + offset] = aa_arange
+                muts_flat = muts.reshape(bsz, seq_len)
+                val_b = torch.ones((bsz, seq_len), dtype=torch.bool, device=device)
+                if obj == "ar":
+                    bos_b = torch.full((bsz, 1), BOS_TOKEN_ID, dtype=torch.long, device=device)
+                    inp_b = torch.cat((bos_b, muts_flat[:, :-1]), dim=1)
+                    with autocast_ctx:
+                        lg = _forward_synthetic_logits(model, inp_b, val_b, objective="ar")
+                else:
+                    with autocast_ctx:
+                        lg = _forward_synthetic_logits(model, muts_flat, val_b, objective=obj)
+                jac = lg.float().view(k, VOCAB_AA, seq_len, VOCAB_AA)
+                jac = (
+                    jac
+                    - jac.mean(dim=1, keepdim=True)
+                    - jac.mean(dim=3, keepdim=True)
+                    + jac.mean(dim=(1, 3), keepdim=True)
+                )
+                frob = torch.sqrt(jac.pow(2).sum(dim=(1, 3)) + 1e-12)
+                raw[i_start:i_end, :] = frob.cpu().numpy()
+
+            np.fill_diagonal(raw, 0.0)
+            if obj == "ar":
+                upper = np.triu(raw, k=1)
+                sym = upper + upper.T
+            else:
+                sym = 0.5 * (raw + raw.T)
+            apc = apply_apc(sym)
+
+            labels = (cmaps[idx][ii, jj] > 0)
+            n_pos = int(labels.sum())
+            n_neg = int(labels.size - n_pos)
+            if n_pos == 0 or n_neg == 0:
+                local_metrics.append((int(idx), None))
+                continue
+            scores = apc[ii, jj]
+            order = np.argsort(-scores, kind="mergesort")
+            sorted_labels = labels[order]
+
+            def _prec_at(k_top: int) -> float:
+                kk = max(1, min(int(k_top), int(sorted_labels.size)))
+                return float(sorted_labels[:kk].mean())
+
+            local_metrics.append(
+                (
+                    int(idx),
+                    {
+                        "p_at_L": _prec_at(seq_len),
+                        "p_at_L_over_2": _prec_at(max(1, seq_len // 2)),
+                        "p_at_L_over_5": _prec_at(max(1, seq_len // 5)),
+                        "auroc": binary_auroc(scores, labels),
+                    },
+                )
+            )
+    finally:
+        if was_training:
+            model.train()
+
+    gathered = gather_indexed_objects(local_metrics, is_distributed=ctx.is_distributed)
+    rows = [m for _i, m in gathered if m is not None]
+    if not rows:
+        return {
+            "objective": obj,
+            "min_sep": int(min_sep),
+            "n_sequences": 0,
+            "p_at_L": float("nan"),
+            "p_at_L_over_2": float("nan"),
+            "p_at_L_over_5": float("nan"),
+            "auroc": float("nan"),
+        }
+    return {
+        "objective": obj,
+        "min_sep": int(min_sep),
+        "n_sequences": len(rows),
+        "p_at_L": float(np.mean([r["p_at_L"] for r in rows])),
+        "p_at_L_over_2": float(np.mean([r["p_at_L_over_2"] for r in rows])),
+        "p_at_L_over_5": float(np.mean([r["p_at_L_over_5"] for r in rows])),
+        "auroc": float(np.mean([r["auroc"] for r in rows])),
+    }
+
+
+@torch.no_grad()
+def evaluate_multihop_layer_probes(
+    model: torch.nn.Module,
+    sequences: np.ndarray | torch.Tensor | Sequence[str],
+    suite_or_targets: SyntheticEvalSuite | Mapping[str, np.ndarray],
+    *,
+    objective: str | None = None,
+    split: str = "unseen_family",
+    M_families: int = M_SEEN_FAMILIES,
+    batch_size: int = 64,
+    precision: str = "bf16",
+    l2_reg: float = 25.0,
+    include_masked_multihop: bool = True,
+    rank: int | None = None,
+    world_size: int | None = None,
+) -> list[dict[str, float]]:
+    """Extract layerwise (and masked multi-hop) hidden states under DDP and fit closed-form ridge probes."""
+    ctx = resolve_eval_dist_context(rank, world_size)
+    obj = _canonical_synthetic_objective(objective, model)
+    seqs_u8 = _encode_fixed_len_sequences_to_uint8(sequences)
+    n_seq, seq_len = seqs_u8.shape
+
+    if isinstance(suite_or_targets, SyntheticEvalSuite):
+        targets = suite_or_targets.get_probe_targets(
+            split,
+            M_families=M_families,
+            max_sequences=n_seq,
+        )
+    else:
+        targets = dict(suite_or_targets)
+    chords = np.asarray(targets["multihop_chords"], dtype=np.int64)
+
+    was_training = model.training
+    model.eval()
+    device = next(model.parameters()).device
+    autocast_ctx = _eval_autocast_ctx(device, precision)
+
+    all_batches = build_canonical_batches(n_seq, batch_size)
+    my_batches = stripe_canonical_batches(all_batches, rank=ctx.rank, world_size=ctx.world_size)
+
+    local_clean: list[tuple[int, list[np.ndarray]]] = []
+    local_masked: list[list[tuple[int, list[np.ndarray]]]] = [[], [], []]
+
+    try:
+        for cb in my_batches:
+            b_idx = cb.indices
+            bsz = int(b_idx.size)
+            tokens = torch.from_numpy(seqs_u8[b_idx]).to(device=device, dtype=torch.long)
+            valid = torch.ones((bsz, seq_len), device=device, dtype=torch.bool)
+
+            if obj == "ar":
+                bos = torch.full((bsz, 1), BOS_TOKEN_ID, device=device, dtype=torch.long)
+                clean_inp = torch.cat([bos, tokens[:, :-1]], dim=1)
+                with autocast_ctx:
+                    hs_pred = _forward_synthetic_hidden_states(model, clean_inp, valid, objective="ar")
+                    # Also run unshifted tokens so clean token-aligned representations match residue indices
+                    hs_clean = _forward_synthetic_hidden_states(model, tokens, valid, objective="mlm_15")
+            else:
+                with autocast_ctx:
+                    hs_clean = _forward_synthetic_hidden_states(model, tokens, valid, objective=obj)
+                hs_pred = hs_clean
+
+            hs_clean_np = [t.float().cpu().numpy() for t in hs_clean]
+            for k, orig_i in enumerate(b_idx.tolist()):
+                local_clean.append((int(orig_i), [arr[k] for arr in hs_clean_np]))
+
+            if include_masked_multihop:
+                for hop_k in (0, 1, 2):
+                    pos_k = chords[:, hop_k + 1]
+                    pos_t = torch.from_numpy(pos_k).to(device=device, dtype=torch.long)
+                    if obj == "ar":
+                        # Causal predictive slot at pos_k in [BOS, x_0, ..., x_{L-2}] sees strictly x_{<pos_k}
+                        mh_np = [t[:, pos_t, :].float().cpu().numpy() for t in hs_pred]
+                    else:
+                        masked_inp = tokens.clone()
+                        masked_inp[:, pos_t] = MASK_TOKEN_ID
+                        with autocast_ctx:
+                            hs_m = _forward_synthetic_hidden_states(
+                                model, masked_inp, valid, objective=obj
+                            )
+                        mh_np = [t[:, pos_t, :].float().cpu().numpy() for t in hs_m]
+                    for k, orig_i in enumerate(b_idx.tolist()):
+                        local_masked[hop_k].append((int(orig_i), [arr[k] for arr in mh_np]))
+    finally:
+        if was_training:
+            model.train()
+
+    gathered_clean = gather_indexed_objects(local_clean, is_distributed=ctx.is_distributed)
+    gathered_masked = [
+        gather_indexed_objects(local_masked[hop_k], is_distributed=ctx.is_distributed)
+        for hop_k in (0, 1, 2)
+    ] if include_masked_multihop else None
+
+    probe_rows: list[dict[str, float]] | None = None
+    if ctx.is_rank0:
+        n_taps = len(gathered_clean[0][1])
+        h_all = np.stack(
+            [
+                np.stack([row[1][tap] for row in gathered_clean], axis=0)
+                for tap in range(n_taps)
+            ],
+            axis=0,
+        )
+        mh_all: list[np.ndarray] | None = None
+        if gathered_masked is not None:
+            mh_all = [
+                np.stack(
+                    [
+                        np.stack([row[1][tap] for row in gathered_masked[hop_k]], axis=0)
+                        for tap in range(n_taps)
+                    ],
+                    axis=0,
+                )
+                for hop_k in (0, 1, 2)
+            ]
+        probe_rows = _run_layerwise_probes_from_targets(
+            h_all,
+            targets,
+            masked_hop_hidden_states=mh_all,
+            l2_reg=l2_reg,
+        )
+
+    out_rows = broadcast_object_from_rank0(probe_rows, is_distributed=ctx.is_distributed)
+    assert out_rows is not None
+    return out_rows

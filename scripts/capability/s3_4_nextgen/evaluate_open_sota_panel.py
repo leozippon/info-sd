@@ -10,8 +10,11 @@ and `LOO` (`32` probes) temperature-calibrated readouts (`B = 2,000` cluster boo
 from __future__ import annotations
 
 import argparse
+import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -21,6 +24,10 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.capability.distributed_eval import (  # noqa: E402
+    resolve_visible_gpu_ids,
+    run_multi_gpu_job_queue,
+)
 from src.capability.open_model_audit.cohort import AuditSequenceRecord  # noqa: E402
 from src.capability.open_model_audit.evaluators import (  # noqa: E402
     MaskedLMOpenEvaluator,
@@ -138,7 +145,10 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--nextgen-ckpts", type=Path, nargs="*", default=[])
     p.add_argument("--model-root", type=Path, default=None)
-    p.add_argument("--device", type=str, default="cuda:0")
+    p.add_argument("--device", type=str, default="auto")
+    p.add_argument("--gpus", type=str, default=None)
+    p.add_argument("--no-multi-gpu", action="store_true")
+    p.add_argument("--single-job-json", type=Path, default=None, help=argparse.SUPPRESS)
     p.add_argument("--dtype", type=str, default="bfloat16")
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--n-mlm15-draws", type=int, default=16)
@@ -148,9 +158,113 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def _sanitize_panel_models(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    for m_row in rows:
+        meta_d = m_row.get("metadata")
+        if isinstance(meta_d, dict) and isinstance(meta_d.get("extra"), dict):
+            meta_d["extra"].pop("checkpoint_dir", None)
+    return rows
+
+
 def main() -> None:
     t0 = time.perf_counter()
     args = parse_args()
+
+    all_jobs: list[tuple[str, str]] = [
+        ("nextgen", str(p.resolve())) for p in args.nextgen_ckpts
+    ] + [
+        ("open", str(m)) for m in args.open_models
+    ]
+
+    allow_auto_mgpu = (
+        args.single_job_json is None
+        and not args.no_multi_gpu
+        and (
+            args.device in ("auto", "")
+            or os.environ.get("PLM_FORCE_MULTI_GPU", "0") == "1"
+        )
+    )
+    vis_gpus = resolve_visible_gpu_ids(args.gpus) if allow_auto_mgpu else []
+    if allow_auto_mgpu and len(vis_gpus) >= 2 and len(all_jobs) >= 2:
+        script_p = str(Path(__file__).resolve())
+        with tempfile.TemporaryDirectory(prefix="sota_panel_jobs_") as tmp_d:
+            tmp_root = Path(tmp_d)
+
+            def _build_worker_cmd(job_idx: int, job_item: tuple[str, str], gpu_tok: str) -> list[str]:
+                kind, spec_val = job_item
+                w_json = tmp_root / f"job_{job_idx:04d}.json"
+                w_dev = "cuda:0" if gpu_tok != "" else "cpu"
+                cmd = [
+                    sys.executable,
+                    script_p,
+                    "--bundle-dir",
+                    str(args.bundle_dir.resolve()),
+                    "--arm-id",
+                    str(args.arm_id),
+                    "--device",
+                    w_dev,
+                    "--no-multi-gpu",
+                    "--dtype",
+                    str(args.dtype),
+                    "--batch-size",
+                    str(args.batch_size),
+                    "--n-mlm15-draws",
+                    str(args.n_mlm15_draws),
+                    "--n-loo-probes",
+                    str(args.n_loo_probes),
+                    "--max-seqs-per-split",
+                    str(args.max_seqs_per_split),
+                    "--out-json",
+                    str(w_json),
+                    "--single-job-json",
+                    str(w_json),
+                ]
+                if args.model_root is not None:
+                    cmd.extend(["--model-root", str(args.model_root.resolve())])
+                if kind == "nextgen":
+                    cmd.extend(["--nextgen-ckpts", spec_val, "--open-models"])
+                else:
+                    cmd.extend(["--open-models", spec_val])
+                return cmd
+
+            run_multi_gpu_job_queue(
+                all_jobs,
+                _build_worker_cmd,
+                gpus=vis_gpus,
+                label="s3.4-sota-panel",
+            )
+            results_mgpu: list[dict[str, Any]] = []
+            for j_idx in range(len(all_jobs)):
+                w_json = tmp_root / f"job_{j_idx:04d}.json"
+                if w_json.is_file():
+                    w_doc = json.loads(w_json.read_text(encoding="utf-8"))
+                    if not w_doc.get("skipped") and isinstance(w_doc.get("row"), dict):
+                        results_mgpu.append(w_doc["row"])
+
+        _sanitize_panel_models(results_mgpu)
+        payload = {
+            "schema": "s3_4_open_sota_panel_benchmark",
+            "arm_id": args.arm_id,
+            "H0_bits_aa20": H0_BITS,
+            "n_mlm15_draws": int(args.n_mlm15_draws),
+            "n_loo_probes": int(args.n_loo_probes),
+            "max_seqs_per_split": int(args.max_seqs_per_split),
+            "n_models_evaluated": len(results_mgpu),
+            "models": results_mgpu,
+            "wall_sec": round(time.perf_counter() - t0, 2),
+        }
+        atomic_write_json_with_sha256(args.out_json.resolve(), payload)
+        print(
+            f"[s3.4-sota] Wrote {args.out_json} ({len(results_mgpu)} models across {len(vis_gpus)} GPUs).",
+            flush=True,
+        )
+        return
+
+    eff_device = (
+        ("cuda:0" if torch.cuda.is_available() else "cpu")
+        if args.device in ("auto", "")
+        else str(args.device)
+    )
     bundle = Stage2Bundle(args.bundle_dir.resolve())
 
     seen_recs = _split_to_audit_records(
@@ -230,7 +344,7 @@ def main() -> None:
         )
 
     for ckpt_p in args.nextgen_ckpts:
-        ev_ng = _wrap_nextgen_ckpt_as_evaluator(ckpt_p.resolve(), device=args.device, dtype=args.dtype)
+        ev_ng = _wrap_nextgen_ckpt_as_evaluator(ckpt_p.resolve(), device=eff_device, dtype=args.dtype)
         _eval_one(ev_ng, f"nextgen:{ckpt_p.stem}")
         del ev_ng
         if torch.cuda.is_available():
@@ -240,7 +354,7 @@ def main() -> None:
         try:
             ev_op = load_open_audit_evaluator(
                 m_spec,
-                device=args.device,
+                device=eff_device,
                 dtype=args.dtype,
                 model_root=args.model_root,
             )
@@ -251,6 +365,21 @@ def main() -> None:
         del ev_op
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+    _sanitize_panel_models(results)
+
+    if args.single_job_json is not None:
+        args.single_job_json.parent.mkdir(parents=True, exist_ok=True)
+        w_payload = (
+            {"skipped": False, "row": results[0]}
+            if results
+            else {"skipped": True}
+        )
+        args.single_job_json.write_text(
+            json.dumps(w_payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        return
 
     payload = {
         "schema": "s3_4_open_sota_panel_benchmark",
@@ -263,11 +392,6 @@ def main() -> None:
         "models": results,
         "wall_sec": round(time.perf_counter() - t0, 2),
     }
-    # Sanitize transient absolute paths inside metadata before canonical write
-    for m_row in payload["models"]:
-        meta_d = m_row.get("metadata")
-        if isinstance(meta_d, dict) and isinstance(meta_d.get("extra"), dict):
-            meta_d["extra"].pop("checkpoint_dir", None)
     atomic_write_json_with_sha256(args.out_json.resolve(), payload)
     print(f"[s3.4-sota] Wrote {args.out_json} ({len(results)} models).", flush=True)
 

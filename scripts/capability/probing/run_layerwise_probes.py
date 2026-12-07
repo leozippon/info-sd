@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
+import os
 import sys
 import time
 from pathlib import Path
@@ -30,6 +30,10 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.capability.distributed_eval import (
+    resolve_visible_gpu_ids,
+    run_multi_gpu_job_queue,
+)
 from src.capability.probing.analysis import (
     PROBE_CHECKPOINT_SCHEMA,
     aggregate_probe_results,
@@ -75,6 +79,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         default="",
         help="Comma-separated GPU IDs for automatic multi-GPU sharding (e.g. '2,3').",
+    )
+    p.add_argument(
+        "--no-multi-gpu",
+        action="store_true",
+        help="Disable automatic multi-GPU sharding when multiple GPUs are visible.",
     )
     p.add_argument("--device", type=str, default="", help="Single-worker PyTorch device (e.g. 'cuda:0' or 'cpu').")
     p.add_argument("--worker-rank", type=int, default=0, help="0-based shard index for manual multi-worker runs.")
@@ -160,9 +169,8 @@ def _aggregate_directory(per_ckpt_dir: Path, summary_path: Path) -> dict[str, An
 
 
 def _launch_multi_gpu_workers(args: argparse.Namespace, gpu_ids: list[str]) -> int:
-    """Spawn one shard subprocess per GPU ID and merge the resulting receipts."""
+    """Spawn one shard subprocess per GPU ID via run_multi_gpu_job_queue."""
     n_workers = len(gpu_ids)
-    procs: list[tuple[str, subprocess.Popen[Any]]] = []
     script_path = Path(__file__).resolve()
 
     base_cmd = [
@@ -194,6 +202,7 @@ def _launch_multi_gpu_workers(args: argparse.Namespace, gpu_ids: list[str]) -> i
         str(args.lambdas),
         "--num-workers",
         str(n_workers),
+        "--no-multi-gpu",
         "--skip-aggregate",
     ]
     if args.checkpoints_dir is not None:
@@ -205,17 +214,13 @@ def _launch_multi_gpu_workers(args: argparse.Namespace, gpu_ids: list[str]) -> i
     if args.no_resume:
         base_cmd.append("--no-resume")
 
-    for rank, gpu_id in enumerate(gpu_ids):
-        cmd = [*base_cmd, "--worker-rank", str(rank), "--device", f"cuda:{gpu_id}"]
-        procs.append((gpu_id, subprocess.Popen(cmd)))
-
-    exit_code = 0
-    for gpu_id, proc in procs:
-        rc = proc.wait()
-        if rc != 0:
-            print(f"[run_layerwise_probes] worker on cuda:{gpu_id} exited with code {rc}", file=sys.stderr)
-            exit_code = rc
-    return exit_code
+    run_multi_gpu_job_queue(
+        list(range(n_workers)),
+        lambda _idx, rank, _gpu_tok: [*base_cmd, "--worker-rank", str(rank)],
+        gpus=gpu_ids,
+        label="run_layerwise_probes",
+    )
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -223,28 +228,49 @@ def main(argv: list[str] | None = None) -> int:
     if args.checkpoints_dir is None and not args.checkpoint:
         raise SystemExit("Must specify --checkpoints-dir or at least one --checkpoint")
 
-    gpu_ids = [g.strip() for g in args.gpus.split(",") if g.strip()]
     out_dir = Path(args.out_dir)
     per_ckpt_dir = out_dir / "checkpoints"
     summary_path = out_dir / "probe_summary.json"
     per_ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-    # Multi-GPU orchestrator branch
-    if len(gpu_ids) > 1:
-        rc = _launch_multi_gpu_workers(args, gpu_ids)
-        if rc != 0:
-            return rc
+    all_ckpts = _discover_checkpoints(args)
+    if not all_ckpts:
+        print("[run_layerwise_probes] no checkpoints matched.", file=sys.stderr)
         if not args.skip_aggregate:
-            summary = _aggregate_directory(per_ckpt_dir, summary_path)
-            print(
-                f"[run_layerwise_probes] aggregated {summary['n_checkpoints']} checkpoints -> {summary_path}",
-                flush=True,
-            )
+            _aggregate_directory(per_ckpt_dir, summary_path)
         return 0
+
+    if (
+        not args.gpus
+        and not args.device
+        and int(args.num_workers) == 1
+        and not args.no_multi_gpu
+        and os.environ.get("PLM_DISABLE_AUTOSPAWN", "0") != "1"
+        and len(all_ckpts) >= 2
+    ):
+        vis_gpus = resolve_visible_gpu_ids()
+        if len(vis_gpus) >= 2:
+            args.gpus = ",".join(vis_gpus)
+
+    gpu_ids = [g.strip() for g in args.gpus.split(",") if g.strip()]
+    if len(gpu_ids) > 1:
+        eff_gpus = gpu_ids[: min(len(gpu_ids), len(all_ckpts))]
+        if len(eff_gpus) > 1:
+            rc = _launch_multi_gpu_workers(args, eff_gpus)
+            if rc != 0:
+                return rc
+            if not args.skip_aggregate:
+                summary = _aggregate_directory(per_ckpt_dir, summary_path)
+                print(
+                    f"[run_layerwise_probes] aggregated {summary['n_checkpoints']} checkpoints -> {summary_path}",
+                    flush=True,
+                )
+            return 0
+        gpu_ids = eff_gpus
 
     if args.device:
         device = torch.device(args.device)
-    elif len(gpu_ids) == 1:
+    elif len(gpu_ids) == 1 and torch.cuda.is_available():
         device = torch.device(f"cuda:{gpu_ids[0]}")
     elif torch.cuda.is_available():
         device = torch.device("cuda:0")
@@ -253,13 +279,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if device.type == "cuda" and device.index is not None:
         torch.cuda.set_device(device.index)
-
-    all_ckpts = _discover_checkpoints(args)
-    if not all_ckpts:
-        print("[run_layerwise_probes] no checkpoints matched.", file=sys.stderr)
-        if not args.skip_aggregate:
-            _aggregate_directory(per_ckpt_dir, summary_path)
-        return 0
 
     num_workers = max(1, int(args.num_workers))
     worker_rank = int(args.worker_rank)

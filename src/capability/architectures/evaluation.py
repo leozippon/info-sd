@@ -16,8 +16,18 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 
+from ..distributed_eval import (
+    all_reduce_sum_f64,
+    broadcast_object_from_rank0,
+    build_canonical_batches,
+    gather_indexed_objects,
+    lpt_partition_indices,
+    resolve_eval_dist_context,
+    stripe_canonical_batches,
+)
 from ..memory_capacity.evaluation import (
     DEFAULT_MLM_FIXED_NUM_DRAWS,
     MLM_NUM_STRATA,
@@ -94,6 +104,81 @@ def _fixed_array_to_packed_store(arr: np.ndarray) -> PackedSequenceStore:
     return PackedSequenceStore(tokens_flat=u8.reshape(-1), offsets=offsets, lengths=lengths)
 
 
+def _prime_attnres_eval_stats_ddp(arch_model: ArchitectureTransformer, max_batches: int = 16) -> None:
+    arch_model.reset_attnres_eval_stats(max_batches=max_batches)
+    if arch_model._attnres_eval_accum is not None:
+        arch_model._attnres_eval_accum._ddp_rem_batches = int(max_batches)  # type: ignore[attr-defined]
+
+
+def _sync_attnres_eval_stats(
+    arch_model: ArchitectureTransformer,
+    *,
+    device: torch.device | None = None,
+    is_distributed: bool = False,
+) -> None:
+    accum = arch_model._attnres_eval_accum
+    if accum is None:
+        return
+    if hasattr(accum, "_ddp_rem_batches"):
+        delattr(accum, "_ddp_rem_batches")
+    if not is_distributed:
+        return
+    n_sites = int(accum.n_sites)
+    if n_sites <= 0:
+        return
+
+    c_dev = torch.device("cpu")
+    if dist.is_available() and dist.is_initialized() and dist.get_backend() == "nccl":
+        c_dev = (
+            device
+            if (device is not None and device.type == "cuda")
+            else torch.device(f"cuda:{torch.cuda.current_device()}")
+        )
+
+    local_widths = [int(a.numel()) if a is not None else 0 for a in accum._alpha_sums]
+    w_t = torch.tensor(local_widths, dtype=torch.int64, device=c_dev)
+    dist.all_reduce(w_t, op=dist.ReduceOp.MAX)
+    global_widths = [int(x) for x in w_t.cpu().tolist()]
+    if max(global_widths, default=0) <= 0:
+        return
+
+    local_recorded_batches = sum(
+        1 for c in [accum._token_counts[0]] if c > 0.0
+    )  # overridden below via explicit sum
+    del local_recorded_batches
+    flat_parts: list[np.ndarray] = [
+        np.asarray(accum._token_counts, dtype=np.float64),
+        np.asarray(accum._entropy_sums, dtype=np.float64),
+    ]
+    for s_i, w_i in enumerate(global_widths):
+        if w_i <= 0:
+            continue
+        a_t = accum._alpha_sums[s_i]
+        if a_t is None:
+            flat_parts.append(np.zeros(w_i, dtype=np.float64))
+        else:
+            flat_parts.append(a_t.detach().to(device="cpu", dtype=torch.float64).numpy())
+
+    red = all_reduce_sum_f64(
+        np.concatenate(flat_parts, axis=0),
+        device=device,
+        is_distributed=True,
+    )
+    off = 0
+    accum._token_counts = [float(x) for x in red[off : off + n_sites]]
+    off += n_sites
+    accum._entropy_sums = [float(x) for x in red[off : off + n_sites]]
+    off += n_sites
+    for s_i, w_i in enumerate(global_widths):
+        if w_i <= 0 or accum._token_counts[s_i] <= 0.0:
+            accum._alpha_sums[s_i] = None
+        else:
+            accum._alpha_sums[s_i] = torch.from_numpy(red[off : off + w_i].copy())
+        off += max(0, w_i)
+    if any(c > 0.0 for c in accum._token_counts):
+        accum.batches_recorded = int(accum.max_batches)
+
+
 # --------------------------------------------------------------------------- #
 # 1. Pure-Random Pool Exact Capacity Evaluation (P_core AND P_total!)
 # --------------------------------------------------------------------------- #
@@ -110,6 +195,8 @@ def evaluate_pure_random_capacity(
     mask_rate: float | None = None,
     max_eval_sequences_mlm: int = 16_384,
     eval_seed: int = 20261129,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate exact memorization capacity on pure-random 20-AA sequences.
 
@@ -117,6 +204,7 @@ def evaluate_pure_random_capacity(
     and ``c_eff_total`` (``bits / (P_core + P_engram)``), plus ``bits_per_grand_total_param``.
     """
     t0 = time.perf_counter()
+    ctx = resolve_eval_dist_context(rank, world_size)
     arch_model = _unwrap_arch_model(model)
     param_counts = count_architecture_parameters(arch_model)
     canon_obj = canonicalize_objective(objective)
@@ -133,16 +221,36 @@ def evaluate_pure_random_capacity(
         if arch_model.input_vocab_size > MASK_TOKEN_ID
         else FIXED_SPECIAL_TOKEN_ID
     )
+    accum = arch_model._attnres_eval_accum
+
+    def _gate_attnres_for_batch(canonical_b_idx: int, fwd_per_batch: int) -> None:
+        if accum is None:
+            return
+        prior_fwds = int(canonical_b_idx) * int(fwd_per_batch)
+        if prior_fwds < 16:
+            allow = min(int(fwd_per_batch), 16 - prior_fwds)
+            accum.frozen = False
+            accum.max_batches = 16
+            accum.batches_recorded = 16 - allow
+        else:
+            accum.frozen = True
 
     try:
-        arch_model.reset_attnres_eval_stats(max_batches=16)
+        _prime_attnres_eval_stats_ddp(arch_model, max_batches=16)
+        local_n_eval = 0
+        sum_seq_bits = 0.0
+        sum_seq_bits_sq = 0.0
+        tok_correct = 0
+        tok_count = 0
+
         if canon_obj == "ar":
             n_eval = n_total
-            seq_bits_list: list[np.ndarray] = []
-            tok_correct = 0
-            tok_count = 0
-            for start in range(0, n_eval, max(1, int(batch_size))):
-                end = min(n_eval, start + int(batch_size))
+            all_batches = build_canonical_batches(n_eval, batch_size)
+            my_batches = stripe_canonical_batches(all_batches, ctx.rank, ctx.world_size)
+            for cb in my_batches:
+                _gate_attnres_for_batch(cb.batch_idx, 1)
+                start = int(cb.start)
+                end = start + int(cb.indices.size)
                 tgt = torch.from_numpy(sequences[start:end]).to(device=device, dtype=torch.long)
                 bsz = tgt.shape[0]
                 bos_col = torch.full((bsz, 1), bos_id, dtype=torch.long, device=device)
@@ -156,13 +264,23 @@ def evaluate_pure_random_capacity(
                     )
                     / LN2
                 )
-                seq_bits_list.append(nll_bits.sum(dim=-1).cpu().numpy())
+                b_seq_bits = nll_bits.sum(dim=-1).cpu().numpy()
+                local_n_eval += int(b_seq_bits.size)
+                sum_seq_bits += float(b_seq_bits.sum())
+                sum_seq_bits_sq += float(np.square(b_seq_bits).sum())
                 tok_correct += int((logits.argmax(dim=-1) == tgt).sum().item())
                 tok_count += int(tgt.numel())
 
-            seq_bits_all = np.concatenate(seq_bits_list, axis=0)
-            mean_seq_bits = float(seq_bits_all.mean())
-            std_seq_bits = float(seq_bits_all.std(ddof=0))
+            red = all_reduce_sum_f64(
+                [float(local_n_eval), sum_seq_bits, sum_seq_bits_sq, float(tok_correct), float(tok_count)],
+                device=device,
+                is_distributed=ctx.is_distributed,
+            )
+            eff_n = max(1, int(round(float(red[0]))))
+            mean_seq_bits = float(red[1] / float(eff_n))
+            std_seq_bits = math.sqrt(max(0.0, float(red[2] / float(eff_n)) - mean_seq_bits * mean_seq_bits))
+            tok_correct = int(round(float(red[3])))
+            tok_count = int(round(float(red[4])))
             mc_se_bits = 0.0
 
         elif is_fixed_mask_objective(canon_obj):
@@ -174,12 +292,13 @@ def evaluate_pure_random_capacity(
             )
             k_mask = max(1, min(seq_len, int(round(eff_rate * float(seq_len)))))
             n_draws = DEFAULT_MLM_FIXED_NUM_DRAWS
-            seq_bits_accum = np.zeros(n_eval, dtype=np.float64)
-            tok_correct = 0
-            tok_count = 0
+            all_batches = build_canonical_batches(n_eval, batch_size)
+            my_batches = stripe_canonical_batches(all_batches, ctx.rank, ctx.world_size)
 
-            for start in range(0, n_eval, max(1, int(batch_size))):
-                end = min(n_eval, start + int(batch_size))
+            for cb in my_batches:
+                _gate_attnres_for_batch(cb.batch_idx, n_draws)
+                start = int(cb.start)
+                end = start + int(cb.indices.size)
                 tgt = torch.from_numpy(sequences[start:end]).to(device=device, dtype=torch.long)
                 g_idx = torch.arange(start, end, device=device, dtype=torch.int64)
                 valid = torch.ones_like(tgt, dtype=torch.bool)
@@ -202,22 +321,34 @@ def evaluate_pure_random_capacity(
                     preds = logits.argmax(dim=-1)
                     tok_correct += int(((preds == tgt) & m_bool).sum().item())
                     tok_count += int(m_bool.sum().item())
-                seq_bits_accum[start:end] = (batch_sum / float(n_draws)).cpu().numpy()
+                b_seq_bits = (batch_sum / float(n_draws)).cpu().numpy()
+                local_n_eval += int(b_seq_bits.size)
+                sum_seq_bits += float(b_seq_bits.sum())
+                sum_seq_bits_sq += float(np.square(b_seq_bits).sum())
 
-            mean_seq_bits = float(seq_bits_accum.mean())
-            std_seq_bits = float(seq_bits_accum.std(ddof=0))
+            red = all_reduce_sum_f64(
+                [float(local_n_eval), sum_seq_bits, sum_seq_bits_sq, float(tok_correct), float(tok_count)],
+                device=device,
+                is_distributed=ctx.is_distributed,
+            )
+            eff_n = max(1, int(round(float(red[0]))))
+            mean_seq_bits = float(red[1] / float(eff_n))
+            std_seq_bits = math.sqrt(max(0.0, float(red[2] / float(eff_n)) - mean_seq_bits * mean_seq_bits))
+            tok_correct = int(round(float(red[3])))
+            tok_count = int(round(float(red[4])))
             mc_se_bits = float(std_seq_bits / math.sqrt(max(1, n_eval)))
 
         else:
             # 16-stratum exact order-averaged MDM NELBO
             n_eval = min(n_total, int(max_eval_sequences_mlm))
             n_strata = MLM_NUM_STRATA
-            seq_bits_accum = np.zeros(n_eval, dtype=np.float64)
-            tok_correct = 0
-            tok_count = 0
+            all_batches = build_canonical_batches(n_eval, batch_size)
+            my_batches = stripe_canonical_batches(all_batches, ctx.rank, ctx.world_size)
 
-            for start in range(0, n_eval, max(1, int(batch_size))):
-                end = min(n_eval, start + int(batch_size))
+            for cb in my_batches:
+                _gate_attnres_for_batch(cb.batch_idx, n_strata)
+                start = int(cb.start)
+                end = start + int(cb.indices.size)
                 tgt = torch.from_numpy(sequences[start:end]).to(device=device, dtype=torch.long)
                 g_idx = torch.arange(start, end, device=device, dtype=torch.int64)
                 valid = torch.ones_like(tgt, dtype=torch.bool)
@@ -242,12 +373,24 @@ def evaluate_pure_random_capacity(
                     preds = logits.argmax(dim=-1)
                     tok_correct += int(((preds == tgt) & m_bool).sum().item())
                     tok_count += int(m_bool.sum().item())
-                seq_bits_accum[start:end] = (batch_sum / float(n_strata)).cpu().numpy()
+                b_seq_bits = (batch_sum / float(n_strata)).cpu().numpy()
+                local_n_eval += int(b_seq_bits.size)
+                sum_seq_bits += float(b_seq_bits.sum())
+                sum_seq_bits_sq += float(np.square(b_seq_bits).sum())
 
-            mean_seq_bits = float(seq_bits_accum.mean())
-            std_seq_bits = float(seq_bits_accum.std(ddof=0))
+            red = all_reduce_sum_f64(
+                [float(local_n_eval), sum_seq_bits, sum_seq_bits_sq, float(tok_correct), float(tok_count)],
+                device=device,
+                is_distributed=ctx.is_distributed,
+            )
+            eff_n = max(1, int(round(float(red[0]))))
+            mean_seq_bits = float(red[1] / float(eff_n))
+            std_seq_bits = math.sqrt(max(0.0, float(red[2] / float(eff_n)) - mean_seq_bits * mean_seq_bits))
+            tok_correct = int(round(float(red[3])))
+            tok_count = int(round(float(red[4])))
             mc_se_bits = float(std_seq_bits / math.sqrt(max(1, n_eval)))
     finally:
+        _sync_attnres_eval_stats(arch_model, device=device, is_distributed=ctx.is_distributed)
         arch_model.freeze_attnres_eval_stats()
         if was_training:
             model.train()
@@ -302,6 +445,8 @@ def extract_architecture_layer_taps(
     objective: str,
     batch_size: int = 64,
     precision: str = "bf16",
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> tuple[list[str], list[list[np.ndarray]]]:
     """Extract per-sequence hidden states `[(L_i, d), ...]` across all taps of ArchitectureTransformer.
 
@@ -310,6 +455,7 @@ def extract_architecture_layer_taps(
     - For ``mlm_*`` / ``oa_uniform`` / ``mdm_cosine``: passes unmasked sequence with strict
       key-padding mask blocking all ``<PAD>`` positions.
     """
+    ctx = resolve_eval_dist_context(rank, world_size)
     arch_model = _unwrap_arch_model(model)
     canon_obj = canonicalize_objective(objective)
     was_training = model.training
@@ -332,13 +478,15 @@ def extract_architecture_layer_taps(
     bos_id = BOS_TOKEN_ID if arch_model.input_vocab_size > BOS_TOKEN_ID else FIXED_SPECIAL_TOKEN_ID
     pad_id = PAD_TOKEN_ID if arch_model.input_vocab_size > PAD_TOKEN_ID else FIXED_SPECIAL_TOKEN_ID
 
+    all_batches = build_canonical_batches(n_seq, batch_size)
+    my_batches = stripe_canonical_batches(all_batches, ctx.rank, ctx.world_size)
     layer_names: list[str] = []
-    out_by_seq: list[list[np.ndarray]] = [[] for _ in range(n_seq)]
+    local_pairs: list[tuple[int, list[np.ndarray]]] = []
 
     try:
-        for start in range(0, n_seq, max(1, int(batch_size))):
-            end = min(n_seq, start + int(batch_size))
-            chunk = seq_list[start:end]
+        for cb in my_batches:
+            start = int(cb.start)
+            chunk = [seq_list[int(idx_i)] for idx_i in cb.indices]
             lens = [int(len(a)) for a in chunk]
             max_l = max(lens)
 
@@ -359,10 +507,15 @@ def extract_architecture_layer_taps(
                 if not layer_names:
                     layer_names = [name for name, _ in taps]
                 for r_i, l_i in enumerate(lens):
-                    out_by_seq[start + r_i] = [
-                        t_tensor[r_i, 1 : 1 + l_i].detach().float().cpu().numpy()
-                        for _, t_tensor in taps
-                    ]
+                    local_pairs.append(
+                        (
+                            int(start + r_i),
+                            [
+                                t_tensor[r_i, 1 : 1 + l_i].detach().float().cpu().numpy()
+                                for _, t_tensor in taps
+                            ],
+                        )
+                    )
             else:
                 tokens_t, lengths_t = collate_variable_length_sequences(
                     chunk, device=device, pad_to_multiple=8
@@ -378,14 +531,22 @@ def extract_architecture_layer_taps(
                 if not layer_names:
                     layer_names = [name for name, _ in taps]
                 for r_i, l_i in enumerate(lens):
-                    out_by_seq[start + r_i] = [
-                        t_tensor[r_i, :l_i].detach().float().cpu().numpy()
-                        for _, t_tensor in taps
-                    ]
+                    local_pairs.append(
+                        (
+                            int(start + r_i),
+                            [
+                                t_tensor[r_i, :l_i].detach().float().cpu().numpy()
+                                for _, t_tensor in taps
+                            ],
+                        )
+                    )
     finally:
         if was_training:
             model.train()
 
+    layer_names = broadcast_object_from_rank0(layer_names, is_distributed=ctx.is_distributed)
+    merged = gather_indexed_objects(local_pairs, is_distributed=ctx.is_distributed)
+    out_by_seq = [taps_row for _seq_i, taps_row in merged]
     return layer_names, out_by_seq
 
 
@@ -979,6 +1140,8 @@ def score_synthetic_ddg_zeroshot(
     batch_size: int = 128,
     precision: str = "bf16",
     optimal_temperature: float = 1.0,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate zero-shot single-mutant Spearman correlation against ground-truth synthetic ddG.
 
@@ -987,6 +1150,7 @@ def score_synthetic_ddg_zeroshot(
     ``-(log P(mut) - log P(wt))`` (predicted ``Delta E``) directly against ``ddg`` AND report
     signed/magnitude consistency cleanly.
     """
+    ctx = resolve_eval_dist_context(rank, world_size)
     arch_model = _unwrap_arch_model(model)
     canon_obj = canonicalize_objective(objective)
     was_training = model.training
@@ -1012,11 +1176,12 @@ def score_synthetic_ddg_zeroshot(
         else FIXED_SPECIAL_TOKEN_ID
     )
 
-    pred_delta_e_raw = np.zeros(n_var, dtype=np.float64)
-    pred_delta_e_cal = np.zeros(n_var, dtype=np.float64)
+    wt_costs = [float(max(1, int(np.sum(wt_idx == w_i))) * seq_len) for w_i in range(n_wt)]
+    my_wt_indices = lpt_partition_indices(wt_costs, rank=ctx.rank, world_size=ctx.world_size)
+    local_pairs: list[tuple[int, tuple[np.ndarray, np.ndarray, np.ndarray]]] = []
 
     try:
-        for w_i in range(n_wt):
+        for w_i in my_wt_indices:
             sel = np.flatnonzero(wt_idx == w_i)
             if sel.size == 0:
                 continue
@@ -1024,6 +1189,8 @@ def score_synthetic_ddg_zeroshot(
             p_arr = mut_pos[sel]
             w_tok = wt_aa[sel]
             m_tok = mut_aa[sel]
+            raw_sel = np.empty(sel.size, dtype=np.float64)
+            cal_sel = np.empty(sel.size, dtype=np.float64)
 
             if canon_obj == "ar":
                 wt_inp = torch.cat(
@@ -1063,8 +1230,8 @@ def score_synthetic_ddg_zeroshot(
                         .cpu()
                         .numpy()
                     )
-                    pred_delta_e_raw[sel[s:e]] = m_e_raw - wt_e_raw
-                    pred_delta_e_cal[sel[s:e]] = m_e_cal - wt_e_cal
+                    raw_sel[s:e] = m_e_raw - wt_e_raw
+                    cal_sel[s:e] = m_e_cal - wt_e_cal
             else:
                 uniq_p = np.unique(p_arr)
                 pos_map = {int(p): idx for idx, p in enumerate(uniq_p)}
@@ -1085,11 +1252,19 @@ def score_synthetic_ddg_zeroshot(
 
                 mapped_idx = np.asarray([pos_map[int(p)] for p in p_arr], dtype=np.int64)
                 # Delta E_pred = -(log P(mut) - log P(wt)) = log P(wt) - log P(mut)
-                pred_delta_e_raw[sel] = lp_raw[mapped_idx, w_tok] - lp_raw[mapped_idx, m_tok]
-                pred_delta_e_cal[sel] = lp_cal[mapped_idx, w_tok] - lp_cal[mapped_idx, m_tok]
+                raw_sel = lp_raw[mapped_idx, w_tok] - lp_raw[mapped_idx, m_tok]
+                cal_sel = lp_cal[mapped_idx, w_tok] - lp_cal[mapped_idx, m_tok]
+
+            local_pairs.append((int(w_i), (sel, raw_sel, cal_sel)))
     finally:
         if was_training:
             model.train()
+
+    pred_delta_e_raw = np.zeros(n_var, dtype=np.float64)
+    pred_delta_e_cal = np.zeros(n_var, dtype=np.float64)
+    for _w_i, (sel, raw_sel, cal_sel) in gather_indexed_objects(local_pairs, is_distributed=ctx.is_distributed):
+        pred_delta_e_raw[sel] = raw_sel
+        pred_delta_e_cal[sel] = cal_sel
 
     per_wt_raw: list[float] = []
     per_wt_cal: list[float] = []
@@ -1121,9 +1296,13 @@ def evaluate_synthetic_pool(
     eval_ddg: bool = True,
     eval_layerwise_probes: bool = False,
     max_probe_seqs: int = 256,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate 3-tier calibrated entropies, zero-shot ddG, and optional layerwise Ridge probes."""
+    ctx = resolve_eval_dist_context(rank, world_size)
     arch_model = _unwrap_arch_model(model)
+    device = next(arch_model.parameters()).device
     param_counts = count_architecture_parameters(arch_model)
     canon_obj = canonicalize_objective(objective)
 
@@ -1132,7 +1311,7 @@ def evaluate_synthetic_pool(
     uf_store = _fixed_array_to_packed_store(pool_slice.unseen_family_sequences)
 
     # Note: PackedSequenceStore collates with PAD=22; ensure fixed-vocab models work cleanly
-    arch_model.reset_attnres_eval_stats(max_batches=16)
+    _prime_attnres_eval_stats_ddp(arch_model, max_batches=16)
     try:
         three_tier = evaluate_three_tier_bits(
             model,
@@ -1145,8 +1324,11 @@ def evaluate_synthetic_pool(
             loo_probes=2,
             mask_rate=mask_rate,
             eval_temperature_calibration=eval_temperature_calibration,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
     finally:
+        _sync_attnres_eval_stats(arch_model, device=device, is_distributed=ctx.is_distributed)
         arch_model.freeze_attnres_eval_stats()
     nat = three_tier["native"]
     t_opt = float(nat.get("optimal_temperature_unseen_fold") or 1.0)
@@ -1200,6 +1382,8 @@ def evaluate_synthetic_pool(
                 batch_size=batch_size,
                 precision=precision,
                 optimal_temperature=t_opt,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
             )
         if unseen_tbl is not None:
             ddg_block["unseen_family"] = score_synthetic_ddg_zeroshot(
@@ -1209,6 +1393,8 @@ def evaluate_synthetic_pool(
                 batch_size=batch_size,
                 precision=precision,
                 optimal_temperature=t_opt,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
             )
         out["synthetic_ddg_zeroshot"] = ddg_block
 
@@ -1220,6 +1406,8 @@ def evaluate_synthetic_pool(
             batch_size=min(64, batch_size),
             precision=precision,
             max_probe_seqs=max_probe_seqs,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
 
     return out
@@ -1438,8 +1626,12 @@ def _extract_masked_chord_endpoint_taps(
     objective: str,
     batch_size: int = 64,
     precision: str = "bf16",
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> list[np.ndarray]:
     """Extract per-tap `(N_seq, N_chords, d_model)` hidden states with `endpoint_positions` masked."""
+    del objective
+    ctx = resolve_eval_dist_context(rank, world_size)
     arch_model = _unwrap_arch_model(model)
     mask_id = (
         MASK_TOKEN_ID
@@ -1455,31 +1647,36 @@ def _extract_masked_chord_endpoint_taps(
     autocast_ctx = _autocast_ctx(device, precision)
     n_seq, seq_len = int(masked.shape[0]), int(masked.shape[1])
     ep_idx = np.asarray(endpoint_positions, dtype=np.int64)
-    out_per_tap: list[np.ndarray] = []
+    all_batches = build_canonical_batches(n_seq, batch_size)
+    my_batches = stripe_canonical_batches(all_batches, ctx.rank, ctx.world_size)
+    local_pairs: list[tuple[int, np.ndarray]] = []
 
     try:
-        for start in range(0, n_seq, max(1, int(batch_size))):
-            end = min(n_seq, start + max(1, int(batch_size)))
+        for cb in my_batches:
+            start = int(cb.start)
+            end = start + int(cb.indices.size)
             inp_t = torch.from_numpy(masked[start:end]).to(device=device, dtype=torch.long)
             valid_t = torch.ones((end - start, seq_len), device=device, dtype=torch.bool)
             with autocast_ctx:
                 _, taps = arch_model.forward_with_layer_taps(
                     inp_t, valid_t, right_padded=True, record_taps=True
                 )
-            if not out_per_tap:
-                d_dim = int(taps[0][1].shape[-1])
-                out_per_tap = [
-                    np.empty((n_seq, ep_idx.size, d_dim), dtype=np.float32)
-                    for _ in range(len(taps))
-                ]
-            for tap_i, (_, t_tensor) in enumerate(taps):
-                out_per_tap[tap_i][start:end] = (
-                    t_tensor[:, ep_idx, :].detach().float().cpu().numpy()
-                )
+            # Shape per batch: (n_taps, cur_b, n_chords, d_dim)
+            batch_arr = np.stack(
+                [t_tensor[:, ep_idx, :].detach().float().cpu().numpy() for _, t_tensor in taps],
+                axis=0,
+            )
+            for r_i in range(end - start):
+                local_pairs.append((int(start + r_i), batch_arr[:, r_i]))
     finally:
         if was_training:
             model.train()
-    return out_per_tap
+
+    merged = gather_indexed_objects(local_pairs, is_distributed=ctx.is_distributed)
+    if not merged:
+        return []
+    stacked_seq = np.stack([arr for _seq_i, arr in merged], axis=1)  # (n_taps, n_seq, n_chords, d_dim)
+    return [stacked_seq[tap_i] for tap_i in range(stacked_seq.shape[0])]
 
 
 @torch.no_grad()
@@ -1492,9 +1689,12 @@ def evaluate_synthetic_layerwise_probes(
     precision: str = "bf16",
     max_probe_seqs: int = 256,
     n_folds: int = 5,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Run closed-form layerwise Ridge probes on synthetic_gt_100m (`1/2/3-hop`, burial, LR contacts, ddG)."""
     t0 = time.perf_counter()
+    ctx = resolve_eval_dist_context(rank, world_size)
     arch_model = _unwrap_arch_model(model)
     device = next(arch_model.parameters()).device
     canon_obj = canonicalize_objective(objective)
@@ -1516,6 +1716,8 @@ def evaluate_synthetic_layerwise_probes(
         objective=canon_obj,
         batch_size=batch_size,
         precision=precision,
+        rank=ctx.rank,
+        world_size=ctx.world_size,
     )
     n_taps = len(layer_names)
 
@@ -1582,11 +1784,92 @@ def evaluate_synthetic_layerwise_probes(
                         objective=canon_obj,
                         batch_size=batch_size,
                         precision=precision,
+                        rank=ctx.rank,
+                        world_size=ctx.world_size,
                     ),
                     axis=0,
                 )
                 for hk in (0, 1, 2)
             ]
+
+    # Pre-extract all collective neural-network features across all ranks before local probe fits.
+    seen_ddg = _parse_synthetic_ddg_split(bundle, "seen")
+    unseen_ddg = _parse_synthetic_ddg_split(bundle, "unseen")
+    ddg_extracted: tuple[list[np.ndarray], np.ndarray, np.ndarray, list[np.ndarray], np.ndarray] | None = None
+    if seen_ddg is not None and unseen_ddg is not None:
+
+        def _extract_ddg_delta_features(
+            tbl: Mapping[str, np.ndarray], max_var: int = 1024
+        ) -> tuple[list[np.ndarray], np.ndarray, np.ndarray]:
+            wt_s = tbl["wt_sequences"]
+            n_v = min(int(tbl["ddg"].size), max_var)
+            w_idx = tbl["wt_idx"][:n_v]
+            m_pos = tbl["mut_pos"][:n_v]
+            m_aa = tbl["mut_aa"][:n_v]
+            y_val = tbl["ddg"][:n_v]
+
+            _, wt_hidden = extract_architecture_layer_taps(
+                model,
+                wt_s,
+                objective=canon_obj,
+                batch_size=batch_size,
+                precision=precision,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
+            )
+            mut_seqs = wt_s[w_idx].copy()
+            mut_seqs[np.arange(n_v), m_pos] = m_aa.astype(np.uint8)
+            _, mut_hidden = extract_architecture_layer_taps(
+                model,
+                mut_seqs,
+                objective=canon_obj,
+                batch_size=batch_size,
+                precision=precision,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
+            )
+            feats_per_tap: list[np.ndarray] = []
+            for tap in range(n_taps):
+                rows = [
+                    mut_hidden[v_i][tap][int(m_pos[v_i])] - wt_hidden[int(w_idx[v_i])][tap][int(m_pos[v_i])]
+                    for v_i in range(n_v)
+                ]
+                feats_per_tap.append(np.stack(rows, axis=0))
+            return feats_per_tap, y_val, w_idx
+
+        tr_feats, tr_y, tr_groups = _extract_ddg_delta_features(seen_ddg)
+        te_feats, te_y, _ = _extract_ddg_delta_features(unseen_ddg)
+        ddg_extracted = (tr_feats, tr_y, tr_groups, te_feats, te_y)
+
+    fallback_masked_taps_3: list[np.ndarray] | None = None
+    if (
+        chords_raw is not None
+        and n_taps > 0
+        and canon_obj != "ar"
+        and isinstance(arch_model, ArchitectureTransformer)
+        and masked_hop_states_3 is None
+    ):
+        chords_chk = np.asarray(chords_raw, dtype=np.int64)
+        if (
+            chords_chk.ndim == 2
+            and chords_chk.shape[1] >= 4
+            and int(chords_chk.min()) >= 0
+            and int(chords_chk.max()) < seq_len
+            and int(chords_chk[:, 3].min()) >= 1
+        ):
+            fallback_masked_taps_3 = _extract_masked_chord_endpoint_taps(
+                model,
+                sub_seqs,
+                chords_chk[:, 3],
+                objective=canon_obj,
+                batch_size=batch_size,
+                precision=precision,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
+            )
+
+    if not ctx.is_rank0:
+        return broadcast_object_from_rank0(None, is_distributed=ctx.is_distributed)
 
     # Resolve the suite's keyword contract before calling it; never retry a runtime error.
     run_suite = getattr(pool_slice.eval_suite, "run_layerwise_probes", None)
@@ -1847,15 +2130,10 @@ def evaluate_synthetic_layerwise_probes(
                         for t_i in range(n_taps)
                     ]
                 else:
-                    masked_taps = _extract_masked_chord_endpoint_taps(
-                        model,
-                        sub_seqs,
-                        chords_np[:, 3],
-                        objective=canon_obj,
-                        batch_size=batch_size,
-                        precision=precision,
-                    )
-                    ep_feats_by_tap = [arr.reshape(n_uf * n_chords, d_tap) for arr in masked_taps]
+                    assert fallback_masked_taps_3 is not None
+                    ep_feats_by_tap = [
+                        arr.reshape(n_uf * n_chords, d_tap) for arr in fallback_masked_taps_3
+                    ]
                 ep_cat_ids = chord_ids_flat
             else:
                 # Fallback when `model` is a lightweight test stub without `ArchitectureTransformer`:
@@ -1989,37 +2267,8 @@ def evaluate_synthetic_layerwise_probes(
                 }
 
     # 4) Synthetic Delta Delta G layerwise Ridge probe (trained on seen_family -> tested on unseen_family)
-    seen_ddg = _parse_synthetic_ddg_split(bundle, "seen")
-    unseen_ddg = _parse_synthetic_ddg_split(bundle, "unseen")
-    if seen_ddg is not None and unseen_ddg is not None:
-
-        def _extract_ddg_delta_features(tbl: Mapping[str, np.ndarray], max_var: int = 1024) -> tuple[list[np.ndarray], np.ndarray, np.ndarray]:
-            wt_s = tbl["wt_sequences"]
-            n_v = min(int(tbl["ddg"].size), max_var)
-            w_idx = tbl["wt_idx"][:n_v]
-            m_pos = tbl["mut_pos"][:n_v]
-            m_aa = tbl["mut_aa"][:n_v]
-            y_val = tbl["ddg"][:n_v]
-
-            _, wt_hidden = extract_architecture_layer_taps(
-                model, wt_s, objective=canon_obj, batch_size=batch_size, precision=precision
-            )
-            mut_seqs = wt_s[w_idx].copy()
-            mut_seqs[np.arange(n_v), m_pos] = m_aa.astype(np.uint8)
-            _, mut_hidden = extract_architecture_layer_taps(
-                model, mut_seqs, objective=canon_obj, batch_size=batch_size, precision=precision
-            )
-            feats_per_tap: list[np.ndarray] = []
-            for tap in range(n_taps):
-                rows = [
-                    mut_hidden[v_i][tap][int(m_pos[v_i])] - wt_hidden[int(w_idx[v_i])][tap][int(m_pos[v_i])]
-                    for v_i in range(n_v)
-                ]
-                feats_per_tap.append(np.stack(rows, axis=0))
-            return feats_per_tap, y_val, w_idx
-
-        tr_feats, tr_y, tr_groups = _extract_ddg_delta_features(seen_ddg)
-        te_feats, te_y, _ = _extract_ddg_delta_features(unseen_ddg)
+    if ddg_extracted is not None:
+        tr_feats, tr_y, tr_groups, te_feats, te_y = ddg_extracted
         ddg_rho_by_layer: list[float] = []
         for tap in range(n_taps):
             fit = fit_ridge_svd_cv(
@@ -2038,7 +2287,7 @@ def evaluate_synthetic_layerwise_probes(
         }
 
     results["wall_sec"] = float(time.perf_counter() - t0)
-    return results
+    return broadcast_object_from_rank0(results, is_distributed=ctx.is_distributed)
 
 
 # --------------------------------------------------------------------------- #
@@ -2055,8 +2304,11 @@ def evaluate_natural_layerwise_probes(
     batch_size: int = 64,
     precision: str = "bf16",
     max_variants_per_wt: int = 200,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Run closed-form Ridge layerwise probes on natural unseen-fold burial, LR contacts, & MegaScale ddG."""
+    ctx = resolve_eval_dist_context(rank, world_size)
     t0 = time.perf_counter()
     arch_model = _unwrap_arch_model(model)
     device = next(arch_model.parameters()).device
@@ -2070,6 +2322,8 @@ def evaluate_natural_layerwise_probes(
         objective=canon_obj,
         batch_size=batch_size,
         precision=precision,
+        rank=ctx.rank,
+        world_size=ctx.world_size,
     )
     n_taps = len(layer_names)
     d_model = int(arch_model.spec.d_model)
@@ -2096,14 +2350,19 @@ def evaluate_natural_layerwise_probes(
         [np.full(int(m.sum()), fold_of[i], dtype=np.int64) for i, m in enumerate(valid_res_masks)],
         axis=0,
     )
-    burial_r2_layers: list[float] = []
+    local_burial: list[tuple[int, float]] = []
     for tap in range(n_taps):
+        if tap % ctx.world_size != ctx.rank:
+            continue
         x_b = np.concatenate(
             [hidden_by_dom[i][tap][valid_res_masks[i]] for i in range(len(contact_domains))],
             axis=0,
         )
         oof_b = _fit_oof_ridge_per_group(x_b, y_burial, f_burial, n_folds=eff_folds, device=device)
-        burial_r2_layers.append(_safe_r2(y_burial, oof_b))
+        local_burial.append((tap, float(_safe_r2(y_burial, oof_b))))
+    burial_r2_layers = [
+        val for _, val in gather_indexed_objects(local_burial, is_distributed=ctx.is_distributed)
+    ]
 
     # 2) Unseen-fold long-range (|i - j| >= 24) pairwise contact probe
     dom_pairs: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
@@ -2121,8 +2380,10 @@ def evaluate_natural_layerwise_probes(
         dom_pairs.append((ii, jj, lbl))
 
     feat_dim_pair = 2 * d_model
-    lr_auroc_layers: list[float] = []
+    local_lr: list[tuple[int, float]] = []
     for tap in range(n_taps):
+        if tap % ctx.world_size != ctx.rank:
+            continue
         folds_stats = [FoldSufficientStats.empty(feat_dim_pair) for _ in range(eff_folds)]
         for dom_i, (ii, jj, lbl) in enumerate(dom_pairs):
             if lbl.size == 0:
@@ -2169,7 +2430,10 @@ def evaluate_natural_layerwise_probes(
             )
             if m24 is not None and math.isfinite(m24["auroc"]):
                 dom_aurocs.append(float(m24["auroc"]))
-        lr_auroc_layers.append(_safe_mean(dom_aurocs))
+        local_lr.append((tap, float(_safe_mean(dom_aurocs))))
+    lr_auroc_layers = [
+        val for _, val in gather_indexed_objects(local_lr, is_distributed=ctx.is_distributed)
+    ]
 
     # 3) Compact MegaScale ddG OOD Ridge probe across taps
     ms_payload = bundle.load_megascale() or {}
@@ -2180,10 +2444,17 @@ def evaluate_natural_layerwise_probes(
     ][:24]
 
     def _collect_ms_split(doms: Sequence[Mapping[str, Any]]) -> tuple[list[np.ndarray], np.ndarray, np.ndarray]:
-        feats_taps: list[list[np.ndarray]] = [[] for _ in range(n_taps)]
-        ys: list[np.ndarray] = []
-        gids: list[np.ndarray] = []
-        for d_idx, dom in enumerate(doms):
+        costs: list[float] = []
+        for dom in doms:
+            vars_raw = dom["variants"]
+            step = max(1, len(vars_raw) // max(1, int(max_variants_per_wt)))
+            n_sel = len(vars_raw[::step][: int(max_variants_per_wt)])
+            costs.append(float(n_sel * len(str(dom["wildtype"]))) if n_sel >= 3 else 0.0)
+
+        my_dom_indices = lpt_partition_indices(costs, ctx.rank, ctx.world_size)
+        local_dom_rows: list[tuple[int, tuple[np.ndarray, np.ndarray, np.ndarray]]] = []
+        for d_idx in my_dom_indices:
+            dom = doms[d_idx]
             wt_str = str(dom["wildtype"])
             wt_enc = encode_aa_sequence(wt_str)
             vars_raw = dom["variants"]
@@ -2192,7 +2463,13 @@ def evaluate_natural_layerwise_probes(
             if len(sel_v) < 3:
                 continue
             _, wt_taps = extract_architecture_layer_taps(
-                model, [wt_enc], objective=canon_obj, batch_size=1, precision=precision
+                model,
+                [wt_enc],
+                objective=canon_obj,
+                batch_size=1,
+                precision=precision,
+                rank=0,
+                world_size=1,
             )
             mut_arrs: list[np.ndarray] = []
             pos_list: list[int] = []
@@ -2206,38 +2483,71 @@ def evaluate_natural_layerwise_probes(
                 pos_list.append(p_i)
                 y_list.append(float(v[3]))
             _, mut_taps = extract_architecture_layer_taps(
-                model, mut_arrs, objective=canon_obj, batch_size=batch_size, precision=precision
+                model,
+                mut_arrs,
+                objective=canon_obj,
+                batch_size=batch_size,
+                precision=precision,
+                rank=0,
+                world_size=1,
             )
-            for tap in range(n_taps):
-                wt_h = wt_taps[0][tap]
-                d_mat = np.stack(
-                    [mut_taps[k][tap][pos_list[k]] - wt_h[pos_list[k]] for k in range(len(sel_v))],
-                    axis=0,
+            d_mats_3d = np.stack(
+                [
+                    np.stack(
+                        [
+                            mut_taps[k][tap][pos_list[k]] - wt_taps[0][tap][pos_list[k]]
+                            for k in range(len(sel_v))
+                        ],
+                        axis=0,
+                    )
+                    for tap in range(n_taps)
+                ],
+                axis=0,
+            )
+            local_dom_rows.append(
+                (
+                    d_idx,
+                    (
+                        d_mats_3d,
+                        np.asarray(y_list, dtype=np.float64),
+                        np.full(len(sel_v), d_idx, dtype=np.int64),
+                    ),
                 )
-                feats_taps[tap].append(d_mat)
-            ys.append(np.asarray(y_list, dtype=np.float64))
-            gids.append(np.full(len(sel_v), d_idx, dtype=np.int64))
-        return (
-            [np.concatenate(ft, axis=0) for ft in feats_taps],
-            np.concatenate(ys, axis=0),
-            np.concatenate(gids, axis=0),
-        )
+            )
+
+        merged_doms = gather_indexed_objects(local_dom_rows, is_distributed=ctx.is_distributed)
+        if not merged_doms:
+            return [], np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.int64)
+        feats_taps = [
+            np.concatenate([payload[0][tap] for _, payload in merged_doms], axis=0)
+            for tap in range(n_taps)
+        ]
+        ys_all = np.concatenate([payload[1] for _, payload in merged_doms], axis=0)
+        gids_all = np.concatenate([payload[2] for _, payload in merged_doms], axis=0)
+        return feats_taps, ys_all, gids_all
 
     ms_rho_layers: list[float] = []
     if seen_doms and ood_doms:
         tr_f, tr_y, tr_g = _collect_ms_split(seen_doms)
         te_f, te_y, te_g = _collect_ms_split(ood_doms)
-        for tap in range(n_taps):
-            fit = fit_ridge_svd_cv(
-                tr_f[tap], tr_y, tr_g, lambdas=DEFAULT_RIDGE_LAMBDAS, n_cv_folds=5, device=device
-            )
-            preds = te_f[tap].astype(np.float64) @ fit["weights"] + float(fit["intercept"])
-            wt_rhos = [
-                _safe_spearman(preds[te_g == g], te_y[te_g == g])
-                for g in sorted(set(te_g.tolist()))
-                if int((te_g == g).sum()) >= 3
+        if tr_y.size > 0 and te_y.size > 0:
+            local_ms: list[tuple[int, float]] = []
+            for tap in range(n_taps):
+                if tap % ctx.world_size != ctx.rank:
+                    continue
+                fit = fit_ridge_svd_cv(
+                    tr_f[tap], tr_y, tr_g, lambdas=DEFAULT_RIDGE_LAMBDAS, n_cv_folds=5, device=device
+                )
+                preds = te_f[tap].astype(np.float64) @ fit["weights"] + float(fit["intercept"])
+                wt_rhos = [
+                    _safe_spearman(preds[te_g == g], te_y[te_g == g])
+                    for g in sorted(set(te_g.tolist()))
+                    if int((te_g == g).sum()) >= 3
+                ]
+                local_ms.append((tap, float(_safe_mean(wt_rhos))))
+            ms_rho_layers = [
+                val for _, val in gather_indexed_objects(local_ms, is_distributed=ctx.is_distributed)
             ]
-            ms_rho_layers.append(_safe_mean(wt_rhos))
 
     return {
         "objective": canon_obj,
@@ -2272,9 +2582,13 @@ def evaluate_natural_pool(
     eval_downstream: bool = True,
     eval_proteingym_full: bool = False,
     eval_layerwise_probes: bool = False,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate natural CATH/UniRef50 3-tier bits + Delta_cal + downstream + optional layerwise probes."""
+    ctx = resolve_eval_dist_context(rank, world_size)
     arch_model = _unwrap_arch_model(model)
+    device = next(arch_model.parameters()).device
     param_counts = count_architecture_parameters(arch_model)
     canon_obj = canonicalize_objective(objective)
 
@@ -2283,7 +2597,7 @@ def evaluate_natural_pool(
     uh_store = arm_splits["eval_unseen_homolog"]
     uf_store = arm_splits["eval_unseen_fold"]
 
-    arch_model.reset_attnres_eval_stats(max_batches=16)
+    _prime_attnres_eval_stats_ddp(arch_model, max_batches=16)
     try:
         three_tier = evaluate_three_tier_bits(
             model,
@@ -2296,8 +2610,15 @@ def evaluate_natural_pool(
             loo_probes=4,
             mask_rate=mask_rate,
             eval_temperature_calibration=eval_temperature_calibration,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
     finally:
+        _sync_attnres_eval_stats(
+            arch_model,
+            device=device,
+            is_distributed=ctx.is_distributed,
+        )
         arch_model.freeze_attnres_eval_stats()
     nat = three_tier["native"]
     h_uf_cal = float(nat.get("H_unseen_fold_cal", nat["H_unseen_fold"]))
@@ -2331,6 +2652,8 @@ def evaluate_natural_pool(
                 objective=canon_obj,
                 batch_size=min(256, batch_size * 2),
                 precision=precision,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
             )
         pg_data = bundle.load_proteingym()
         if pg_data is not None:
@@ -2341,6 +2664,8 @@ def evaluate_natural_pool(
                 milestone_only=not eval_proteingym_full,
                 batch_size=min(256, batch_size * 2),
                 precision=precision,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
             )
         ct_doms = bundle.load_contacts()
         if ct_doms:
@@ -2350,6 +2675,8 @@ def evaluate_natural_pool(
                 objective=canon_obj,
                 batch_size=min(256, batch_size * 2),
                 precision=precision,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
             )
         out["downstream"] = downstream
 
@@ -2360,6 +2687,8 @@ def evaluate_natural_pool(
             objective=canon_obj,
             batch_size=min(64, batch_size),
             precision=precision,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
 
     return out

@@ -17,10 +17,18 @@ import torch.nn.functional as F
 from scipy.stats import spearmanr
 from sklearn.metrics import roc_auc_score
 
+from ..distributed_eval import (
+    all_reduce_sum_f64,
+    broadcast_object_from_rank0,
+    build_canonical_batches,
+    compute_distributed_temperature_calibrated_bits,
+    gather_indexed_objects,
+    resolve_eval_dist_context,
+    stripe_canonical_batches,
+)
 from ..supply_demand.evaluation import (
     NUM_EVAL_STRATA,
     _deterministic_valid_mask,
-    compute_temperature_calibrated_bits,
 )
 from ..supply_demand.objectives import prepare_ar_batch
 from ..supply_demand.vocab_natural import NaturalProteinTokenizer, SubwordSequenceStore
@@ -891,8 +899,11 @@ def evaluate_aa20_split_generic(
     cal_max_tokens: int = 131_072,
     eval_seed: int = 20261129,
     device: torch.device,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate exact 20-AA cross-entropy (bits/res) & Eq. (3b) calibration for any 20-AA logits callable."""
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
     canon_obj = canonicalize_objective(objective)
     autocast_ctx = _eval_autocast(device, precision)
     eff_mask = (
@@ -904,6 +915,42 @@ def evaluate_aa20_split_generic(
 
     n_seq = split.n_sequences
     order_idx = np.argsort(split.lengths, kind="mergesort")
+    canon_batches = build_canonical_batches(n_seq, batch_size=batch_size, order_idx=order_idx)
+    my_batches = stripe_canonical_batches(canon_batches, rank=ctx.rank, world_size=ctx.world_size)
+
+    batch_cal_cap: dict[int, int] = {}
+    if eval_temperature_calibration:
+        running_cal = 0
+        cap_tot = max(0, int(cal_max_tokens))
+        for cb_item in canon_batches:
+            lens_b = torch.from_numpy(split.lengths[cb_item.indices].astype(np.int64))
+            if canon_obj == "ar" and mask_rate_override is None:
+                b_toks = int(lens_b.sum().item())
+            elif use_fixed_mask:
+                k_b = torch.clamp(
+                    torch.round(lens_b.to(dtype=torch.float32) * eff_mask).to(dtype=torch.int64),
+                    min=1,
+                )
+                k_b = torch.minimum(k_b, lens_b)
+                b_toks = int(k_b.sum().item()) * int(n_draws)
+            else:
+                g_b = torch.from_numpy(cb_item.indices).to(dtype=torch.int64)
+                b_toks = 0
+                for s_i in range(int(n_draws)):
+                    off_b = torch.remainder(g_b + 7 * s_i, int(n_draws))
+                    u_b = (
+                        float(s_i) + (off_b.to(dtype=torch.float64) + 0.5) / float(n_draws)
+                    ) / float(n_draws)
+                    m_b = torch.clamp(
+                        torch.floor(u_b * lens_b.to(dtype=torch.float64)).to(dtype=torch.int64) + 1,
+                        min=1,
+                    )
+                    m_b = torch.minimum(m_b, lens_b)
+                    b_toks += int(m_b.sum().item())
+            rem_b = max(0, cap_tot - running_cal)
+            take_b = min(b_toks, rem_b)
+            batch_cal_cap[cb_item.batch_idx] = take_b
+            running_cal += take_b
 
     total_weighted_bits = 0.0
     total_residues = 0
@@ -913,30 +960,34 @@ def evaluate_aa20_split_generic(
     cal_logits: list[torch.Tensor] = []
     cal_targets: list[torch.Tensor] = []
     cal_weights: list[torch.Tensor] = []
-    cal_count = 0
+    cur_batch_cal_count = 0
+    cur_batch_cal_limit = 0
 
     def _push_cal(lg: torch.Tensor, tgt: torch.Tensor, msk: torch.Tensor, wt: torch.Tensor) -> None:
-        nonlocal cal_count
-        if not eval_temperature_calibration or cal_count >= int(cal_max_tokens):
+        nonlocal cur_batch_cal_count
+        if not eval_temperature_calibration or cur_batch_cal_count >= cur_batch_cal_limit:
             return
         sl = lg[msk].detach().to(device="cpu", dtype=torch.float16)
         st = tgt[msk].detach().to(device="cpu", dtype=torch.uint8)
         sw = wt[msk].detach().to(device="cpu", dtype=torch.float32)
-        rem = int(cal_max_tokens) - cal_count
+        rem = cur_batch_cal_limit - cur_batch_cal_count
         if int(st.numel()) > rem:
             sl, st, sw = sl[:rem], st[:rem], sw[:rem]
         if int(st.numel()) > 0:
             cal_logits.append(sl)
             cal_targets.append(st)
             cal_weights.append(sw)
-            cal_count += int(st.numel())
+            cur_batch_cal_count += int(st.numel())
 
     t0 = time.perf_counter()
-    for start in range(0, n_seq, max(1, int(batch_size))):
-        b_np = order_idx[start : start + int(batch_size)]
+    for cb in my_batches:
+        start = cb.start
+        b_np = cb.indices
+        cur_batch_cal_count = 0
+        cur_batch_cal_limit = batch_cal_cap.get(cb.batch_idx, 0)
         batch = split.collate_indices(b_np, device=device, pad_to_multiple=8)
         if condition_mode == "shuf":
-            batch = _shuffle_batch_conditions(batch, seed=eval_seed + start)
+            batch = _shuffle_batch_conditions(batch, seed=int(eval_seed) + start)
         batch["condition_active"] = torch.full(
             (int(b_np.size),),
             condition_mode in ("true", "shuf"),
@@ -1033,6 +1084,16 @@ def evaluate_aa20_split_generic(
             total_weighted_bits += float((seq_h * lengths.to(dtype=torch.float64)).sum().item())
             total_residues += int(lengths.sum().item())
 
+    red = all_reduce_sum_f64(
+        [total_weighted_bits, float(total_residues), total_correct, total_eval_tokens],
+        device=device,
+        is_distributed=ctx.is_distributed,
+    )
+    total_weighted_bits = float(red[0])
+    total_residues = int(round(float(red[1])))
+    total_correct = float(red[2])
+    total_eval_tokens = float(red[3])
+
     h_bits = float(total_weighted_bits / max(1, total_residues))
     res: dict[str, Any] = {
         "cross_entropy_bits_per_res": h_bits,
@@ -1041,15 +1102,25 @@ def evaluate_aa20_split_generic(
         "n_residues": int(total_residues),
         "wall_sec": round(time.perf_counter() - t0, 3),
     }
-    if eval_temperature_calibration and cal_logits:
-        cal = compute_temperature_calibrated_bits(
-            torch.cat(cal_logits, dim=0),
-            torch.cat(cal_targets, dim=0),
-            weights=torch.cat(cal_weights, dim=0),
+    if eval_temperature_calibration:
+        c_lg = torch.cat(cal_logits, dim=0) if cal_logits else None
+        c_tg = torch.cat(cal_targets, dim=0) if cal_targets else None
+        c_wt = (
+            torch.cat(cal_weights, dim=0)
+            if cal_weights
+            else torch.empty((0,), dtype=torch.float32)
         )
-        res["H_cal"] = float(cal["calibrated_bits_per_tok"])
-        res["Delta_cal"] = float(cal["Delta_cal"])
-        res["T_opt"] = float(cal["optimal_temperature"])
+        cal = compute_distributed_temperature_calibrated_bits(
+            c_lg,
+            c_tg,
+            weights=c_wt,
+            device=device,
+            is_distributed=ctx.is_distributed,
+        )
+        if math.isfinite(cal["calibrated_bits_per_tok"]):
+            res["H_cal"] = float(cal["calibrated_bits_per_tok"])
+            res["Delta_cal"] = float(cal["Delta_cal"])
+            res["T_opt"] = float(cal["optimal_temperature"])
     return res
 
 
@@ -1096,8 +1167,11 @@ def evaluate_cross_mask_ood_suite(
     precision: str = "bf16",
     n_draws: int = 4,
     device: torch.device,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate cross-mask-rate OOD calibration across ``m in {0.15, 0.30, 0.50, 0.70, 0.85}``."""
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
     canon = canonicalize_objective(objective)
     if canon == "ar":
         return {"applicable": False, "reason": "causal_ar_has_no_mask_token"}
@@ -1116,6 +1190,8 @@ def evaluate_cross_mask_ood_suite(
             mask_rate_override=float(m_rate),
             eval_temperature_calibration=True,
             device=device,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
         by_rate[key] = {
             "mask_rate": float(m_rate),
@@ -1147,8 +1223,11 @@ def evaluate_star_output_chain_rule(
     batch_size: int = 64,
     precision: str = "bf16",
     device: torch.device,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate exact output chain rule ``Delta h(S) + Delta h(Z_1 | S) + Delta h(Z_2 | S, Z_1)``."""
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
     autocast_ctx = _eval_autocast(device, precision)
     dh_s = float(LOG2_20 - float(base_s_eval["cross_entropy_bits_per_res"]))
     out: dict[str, Any] = {
@@ -1165,13 +1244,18 @@ def evaluate_star_output_chain_rule(
         return out
 
     n_seq = split.n_sequences
+    canon_batches = build_canonical_batches(n_seq, batch_size=batch_size)
+    my_batches = stripe_canonical_batches(canon_batches, rank=ctx.rank, world_size=ctx.world_size)
+
     z1_bits_sum, z2_bits_sum, msa_kl_bits_sum = 0.0, 0.0, 0.0
     env_bits_sum, n_env_seqs = 0.0, 0
     flow_r2_num, flow_r2_den = 0.0, 0.0
+    n_flow_seqs = 0
     tot_res = 0
 
-    for start in range(0, n_seq, max(1, int(batch_size))):
-        idx = np.arange(start, min(n_seq, start + int(batch_size)), dtype=np.int64)
+    for cb in my_batches:
+        start = cb.start
+        idx = cb.indices
         batch = split.collate_indices(idx, device=device, pad_to_multiple=8)
         tokens = batch["aa_tokens"]
         lengths = batch["lengths"]
@@ -1244,6 +1328,32 @@ def evaluate_star_output_chain_rule(
             var2 = ((tgt_f - tgt_f[m_f].mean()) ** 2)[m_f]
             flow_r2_num += float(diff2.sum().item())
             flow_r2_den += float(var2.sum().item())
+            n_flow_seqs += int(bsz)
+
+    red = all_reduce_sum_f64(
+        [
+            z1_bits_sum,
+            z2_bits_sum,
+            msa_kl_bits_sum,
+            float(tot_res),
+            env_bits_sum,
+            float(n_env_seqs),
+            flow_r2_num,
+            flow_r2_den,
+            float(n_flow_seqs),
+        ],
+        device=device,
+        is_distributed=ctx.is_distributed,
+    )
+    z1_bits_sum = float(red[0])
+    z2_bits_sum = float(red[1])
+    msa_kl_bits_sum = float(red[2])
+    tot_res = int(round(float(red[3])))
+    env_bits_sum = float(red[4])
+    n_env_seqs = int(round(float(red[5])))
+    flow_r2_num = float(red[6])
+    flow_r2_den = float(red[7])
+    n_flow_seqs = int(round(float(red[8])))
 
     if model.use_z1_out and split.z1_tokens is not None:
         h_z1 = z1_bits_sum / max(1, tot_res)
@@ -1266,7 +1376,7 @@ def evaluate_star_output_chain_rule(
         out["H_Env_given_S_bits_per_seq"] = h_env
         out["delta_h_Env_given_S_bits_per_seq"] = float(h0_env - h_env)
 
-    if model.use_flow_out and flow_r2_den > 1e-9:
+    if model.use_flow_out and n_flow_seqs > 0 and flow_r2_den > 1e-9:
         out["flow_geometry_recon_r2"] = float(1.0 - flow_r2_num / flow_r2_den)
         out["flow_geometry_recon_rmse"] = float(math.sqrt(flow_r2_num / max(1, tot_res)))
 
@@ -1290,8 +1400,11 @@ def evaluate_subword_vocab_arm_split(
     precision: str = "bf16",
     n_draws: int = 8,
     device: torch.device,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate any 1.3 VocabFusionTransformer arm returning exact ``bits/AA_residue`` & native bits."""
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
     arm = model.arm
     canon = canonicalize_objective(objective)
     autocast_ctx = _eval_autocast(device, precision)
@@ -1314,9 +1427,11 @@ def evaluate_subword_vocab_arm_split(
         total_nll_bits = 0.0
         total_aa = int(store.total_aa_residues)
 
-        for start in range(0, n_seq, max(1, int(batch_size))):
-            idx = np.arange(start, min(n_seq, start + int(batch_size)), dtype=np.int64)
-            b_tok, t_lens, aa_lens = store.collate_indices(idx, device=device, pad_to_multiple=8)
+        canon_batches = build_canonical_batches(n_seq, batch_size=batch_size)
+        my_batches = stripe_canonical_batches(canon_batches, rank=ctx.rank, world_size=ctx.world_size)
+        for cb in my_batches:
+            idx = cb.indices
+            b_tok, t_lens, _aa_lens = store.collate_indices(idx, device=device, pad_to_multiple=8)
             bsz, max_t = b_tok.shape
             pos = torch.arange(max_t, device=device, dtype=torch.long).unsqueeze(0)
             valid = pos < t_lens.unsqueeze(1)
@@ -1357,6 +1472,9 @@ def evaluate_subword_vocab_arm_split(
                     seq_bits_draws += est_seq_bits / float(n_draws)
                 total_nll_bits += float(seq_bits_draws.sum().item())
 
+        total_nll_bits = float(
+            all_reduce_sum_f64([total_nll_bits], device=device, is_distributed=ctx.is_distributed)[0]
+        )
         bits_per_aa = float(total_nll_bits / max(1, total_aa))
         return {
             "cross_entropy_bits_per_res": bits_per_aa,
@@ -1373,12 +1491,14 @@ def evaluate_subword_vocab_arm_split(
         # Native 10-class bits (out of log2(10)) + uplifted 20-AA bits (out of log2(20))
         native10_bits_sum = 0.0
         tot_res_10 = 0
-        for start in range(0, split.n_sequences, max(1, int(batch_size))):
-            idx = np.arange(start, min(split.n_sequences, start + int(batch_size)), dtype=np.int64)
+        canon_batches_10 = build_canonical_batches(split.n_sequences, batch_size=batch_size)
+        my_batches_10 = stripe_canonical_batches(canon_batches_10, rank=ctx.rank, world_size=ctx.world_size)
+        for cb in my_batches_10:
+            idx = cb.indices
             batch = split.collate_indices(idx, device=device, pad_to_multiple=8)
             c_tok = map_aa_tokens_to_murphy10(batch["aa_tokens"])
             lens = batch["lengths"]
-            bsz, max_l = c_tok.shape
+            _bsz, max_l = c_tok.shape
             pos = torch.arange(max_l, device=device, dtype=torch.long).unsqueeze(0)
             valid = pos < lens.unsqueeze(1)
             c_tok = torch.where(valid, c_tok, 12)
@@ -1407,6 +1527,14 @@ def evaluate_subword_vocab_arm_split(
                 )
             tot_res_10 += int(lens.sum().item())
 
+        red10 = all_reduce_sum_f64(
+            [native10_bits_sum, float(tot_res_10)],
+            device=device,
+            is_distributed=ctx.is_distributed,
+        )
+        native10_bits_sum = float(red10[0])
+        tot_res_10 = int(round(float(red10[1])))
+
         def _v10_to_aa20_fn(inp20: torch.Tensor, val: torch.Tensor, _b: dict[str, torch.Tensor]) -> torch.Tensor:
             # Map 20-AA input tokens (with 20=BOS, 21=MASK, 22=PAD) -> v10 input tokens (10=BOS, 11=MASK, 12=PAD)
             c_in = map_aa_tokens_to_murphy10(inp20.clamp(0, 19))
@@ -1424,6 +1552,8 @@ def evaluate_subword_vocab_arm_split(
             precision=precision,
             n_draws=n_draws,
             device=device,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
         ev20["native_class10_bits_per_res"] = float(native10_bits_sum / max(1, tot_res_10))
         ev20["native_H0_bits"] = LOG2_10
@@ -1454,11 +1584,29 @@ def evaluate_subword_vocab_arm_split(
             return marginalize_cartesian400_to_aa20(lg400, known_z1=z1_t if cond_on else None)
 
         ev_null = evaluate_aa20_split_generic(
-            _cart_fn, split, objective=canon, condition_mode="null", batch_size=batch_size, precision=precision, n_draws=n_draws, device=device
+            _cart_fn,
+            split,
+            objective=canon,
+            condition_mode="null",
+            batch_size=batch_size,
+            precision=precision,
+            n_draws=n_draws,
+            device=device,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
         if split.z1_tokens is not None:
             ev_true = evaluate_aa20_split_generic(
-                _cart_fn, split, objective=canon, condition_mode="true", batch_size=batch_size, precision=precision, n_draws=n_draws, device=device
+                _cart_fn,
+                split,
+                objective=canon,
+                condition_mode="true",
+                batch_size=batch_size,
+                precision=precision,
+                n_draws=n_draws,
+                device=device,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
             )
             ev_null["conditioned_H_bits"] = ev_true["cross_entropy_bits_per_res"]
             ev_null["b_ext_z1_bits"] = ev_null["cross_entropy_bits_per_res"] - ev_true["cross_entropy_bits_per_res"]
@@ -1478,11 +1626,29 @@ def evaluate_subword_vocab_arm_split(
         ).primary_logits
 
     ev_null = evaluate_aa20_split_generic(
-        _v20_fn, split, objective=canon, condition_mode="null", batch_size=batch_size, precision=precision, n_draws=n_draws, device=device
+        _v20_fn,
+        split,
+        objective=canon,
+        condition_mode="null",
+        batch_size=batch_size,
+        precision=precision,
+        n_draws=n_draws,
+        device=device,
+        rank=ctx.rank,
+        world_size=ctx.world_size,
     )
     if model.has_z1_in and split.z1_tokens is not None:
         ev_true = evaluate_aa20_split_generic(
-            _v20_fn, split, objective=canon, condition_mode="true", batch_size=batch_size, precision=precision, n_draws=n_draws, device=device
+            _v20_fn,
+            split,
+            objective=canon,
+            condition_mode="true",
+            batch_size=batch_size,
+            precision=precision,
+            n_draws=n_draws,
+            device=device,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
         ev_null["conditioned_H_bits"] = ev_true["cross_entropy_bits_per_res"]
         ev_null["b_ext_z1_bits"] = ev_null["cross_entropy_bits_per_res"] - ev_true["cross_entropy_bits_per_res"]
@@ -1591,10 +1757,13 @@ def evaluate_synthetic_ddg_zero_shot(
     objective: str,
     precision: str = "bf16",
     device: torch.device,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any] | None:
     """Evaluate zero-shot mutation Spearman rho against analytical Delta Delta G."""
     if ddg_bench is None:
         return None
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
     canon = canonicalize_objective(objective)
     autocast_ctx = _eval_autocast(device, precision)
     wt_arr = np.asarray(ddg_bench["wt_tokens"], dtype=np.int64)
@@ -1604,9 +1773,10 @@ def evaluate_synthetic_ddg_zero_shot(
 
     n_wt, seq_len = wt_arr.shape
     n_mut = mut_pos.shape[1]
-    rhos: list[float] = []
+    my_wt_indices = list(range(n_wt))[ctx.rank :: ctx.world_size]
+    local_rhos: list[tuple[int, float]] = []
 
-    for w in range(n_wt):
+    for w in my_wt_indices:
         wt_t = torch.from_numpy(wt_arr[w : w + 1]).to(device=device, dtype=torch.long)
         len_t = torch.tensor([seq_len], dtype=torch.long, device=device)
         val_t = torch.ones((1, seq_len), dtype=torch.bool, device=device)
@@ -1646,7 +1816,7 @@ def evaluate_synthetic_ddg_zero_shot(
                 # Note: higher ddG_true = destabilizing (higher energy E_mut - E_wt), so -delta_ll correlates positively with -ddG or we report spearman(-delta_ll, ddg_true) AND abs!
                 # Follow MegaScale convention in supply_demand/evaluation.py: score = log P(mut) - log P(wt), report spearman(score, -ddg_true) = stability correlation!
                 scores[m_i] = float(pos_to_lp[p_val][alt] - pos_to_lp[p_val][orig])
-            rhos.append(_safe_spearman(scores, -ddg_true[w]))
+            local_rhos.append((w, float(_safe_spearman(scores, -ddg_true[w]))))
         else:
             # Exact causal AR whole-sequence log-likelihood difference
             prep_wt = prepare_ar_batch(wt_t, len_t)
@@ -1674,8 +1844,10 @@ def evaluate_synthetic_ddg_zero_shot(
                     lg_m = forward_logits_fn(prep_m.input_ids, prep_m.attention_mask, b_d)
                 ce_m = F.cross_entropy(lg_m.float().transpose(1, 2), prep_m.targets, reduction="none").sum(dim=-1)
                 scores[s:e] = (-ce_m).cpu().numpy() - ll_wt
-            rhos.append(_safe_spearman(scores, -ddg_true[w]))
+            local_rhos.append((w, float(_safe_spearman(scores, -ddg_true[w]))))
 
+    gathered_rhos = gather_indexed_objects(local_rhos, is_distributed=ctx.is_distributed)
+    rhos = [float(r_val) for _w, r_val in gathered_rhos]
     return {
         "n_wt": int(n_wt),
         "n_mutations_total": int(n_wt * n_mut),
@@ -1798,8 +1970,11 @@ def evaluate_layerwise_ridge_probes(
     batch_size: int = 32,
     precision: str = "bf16",
     device: torch.device,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Run closed-form Ridge probes across all layers (burial R^2, long-range contacts AUROC, 1/2/3-hop)."""
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
     canon = canonicalize_objective(objective)
     autocast_ctx = _eval_autocast(device, precision)
 
@@ -1810,9 +1985,13 @@ def evaluate_layerwise_ridge_probes(
             if split.n_sequences > n_use_s
             else np.arange(n_use_s, dtype=np.int64)
         )
-        per_layer_batches: list[list[np.ndarray]] = []
-        for s_i in range(0, n_use_s, max(1, int(batch_size))):
-            b_idx = idx_s[s_i : s_i + int(batch_size)]
+        canon_s = build_canonical_batches(n_use_s, batch_size=batch_size, order_idx=idx_s)
+        my_s = stripe_canonical_batches(canon_s, rank=ctx.rank, world_size=ctx.world_size)
+        seq_w = int(split.aa_tokens.shape[1])
+
+        local_hs_s: list[tuple[int, list[np.ndarray]]] = []
+        for cb in my_s:
+            b_idx = cb.indices
             batch = split.collate_indices(b_idx, device=device, pad_to_multiple=8)
             tokens = batch["aa_tokens"]
             lengths = batch["lengths"]
@@ -1821,11 +2000,15 @@ def evaluate_layerwise_ridge_probes(
             inp = prepare_ar_batch(tokens, lengths).input_ids if canon == "ar" else tokens
             with autocast_ctx:
                 hs = hidden_extractor_fn(inp, valid)
-            if not per_layer_batches:
-                per_layer_batches = [[] for _ in range(len(hs))]
-            for l_i, h_t in enumerate(hs):
-                per_layer_batches[l_i].append(h_t[:, : int(split.aa_tokens.shape[1])].float().cpu().numpy())
-        hs_4d = np.stack([np.concatenate(chunks, axis=0) for chunks in per_layer_batches], axis=0)
+            local_hs_s.append((cb.batch_idx, [h_t[:, :seq_w].float().cpu().numpy() for h_t in hs]))
+
+        gathered_hs_s = gather_indexed_objects(local_hs_s, is_distributed=ctx.is_distributed)
+        n_layers_s = len(gathered_hs_s[0][1])
+        hs_4d = np.stack(
+            [np.concatenate([b_layers[l_i] for _bi, b_layers in gathered_hs_s], axis=0) for l_i in range(n_layers_s)],
+            axis=0,
+        )
+
         masked_hop_hs: list[np.ndarray] | None = None
         suite_bundle = getattr(eval_suite, "bundle", None)
         if isinstance(suite_bundle, Mapping) and "multihop_chords" in suite_bundle:
@@ -1837,9 +2020,9 @@ def evaluate_layerwise_ridge_probes(
                 masked_hop_hs = []
                 for hk in (0, 1, 2):
                     pos_k_t = torch.from_numpy(chords_s1[:, hk + 1]).to(device=device, dtype=torch.long)
-                    mh_batches: list[list[np.ndarray]] = []
-                    for s_i in range(0, n_use_s, max(1, int(batch_size))):
-                        b_idx = idx_s[s_i : s_i + int(batch_size)]
+                    local_mh: list[tuple[int, list[np.ndarray]]] = []
+                    for cb in my_s:
+                        b_idx = cb.indices
                         batch = split.collate_indices(b_idx, device=device, pad_to_multiple=8)
                         tokens = batch["aa_tokens"]
                         lengths = batch["lengths"]
@@ -1849,55 +2032,67 @@ def evaluate_layerwise_ridge_probes(
                         inp_m[:, pos_k_t] = MASK_TOKEN_ID
                         with autocast_ctx:
                             hs_m = hidden_extractor_fn(inp_m, valid)
-                        if not mh_batches:
-                            mh_batches = [[] for _ in range(len(hs_m))]
-                        for l_i, h_t in enumerate(hs_m):
-                            mh_batches[l_i].append(h_t[:, pos_k_t, :].float().cpu().numpy())
-                    masked_hop_hs.append(np.stack([np.concatenate(c, axis=0) for c in mh_batches], axis=0))
+                        local_mh.append((cb.batch_idx, [h_t[:, pos_k_t, :].float().cpu().numpy() for h_t in hs_m]))
+                    gathered_mh = gather_indexed_objects(local_mh, is_distributed=ctx.is_distributed)
+                    n_l_mh = len(gathered_mh[0][1])
+                    masked_hop_hs.append(
+                        np.stack(
+                            [
+                                np.concatenate([b_layers[l_i] for _bi, b_layers in gathered_mh], axis=0)
+                                for l_i in range(n_l_mh)
+                            ],
+                            axis=0,
+                        )
+                    )
 
-        try:
-            suite_call_kw: dict[str, Any] = {
-                "split": "unseen_family",
-                "max_sequences": int(split.n_sequences),
-                "sequence_indices": idx_s,
-            }
-            if masked_hop_hs is not None:
-                suite_call_kw["masked_hop_hidden_states"] = masked_hop_hs
-            res_suite = eval_suite.run_layerwise_probes(hs_4d, **suite_call_kw)
-        except TypeError:
-            res_suite = eval_suite.run_layerwise_probes(hs_4d, split="unseen_family")
-        if isinstance(res_suite, Mapping):
-            return {"applicable": True, **dict(res_suite)}
-        if isinstance(res_suite, Sequence) and len(res_suite) > 0:
-            per_layer_list = [dict(r) for r in res_suite]
-            out_s1: dict[str, Any] = {
-                "applicable": True,
-                "n_layers": len(per_layer_list),
-                "per_layer": per_layer_list,
-                "best_burial_r2": max(float(r.get("burial_r2", float("nan"))) for r in per_layer_list),
-                "last_burial_r2": float(per_layer_list[-1].get("burial_r2", float("nan"))),
-                "best_contact_auroc": max(float(r.get("long_range_contact_auroc", float("nan"))) for r in per_layer_list),
-                "last_contact_auroc": float(per_layer_list[-1].get("long_range_contact_auroc", float("nan"))),
-                "best_hop3_acc": max(float(r.get("hop3_acc", float("nan"))) for r in per_layer_list),
-                "last_hop3_acc": float(per_layer_list[-1].get("hop3_acc", float("nan"))),
-            }
-            if "masked_hop3_acc" in per_layer_list[0]:
-                mmh_dict: dict[str, Any] = {}
-                for hk_lbl, col in (("1_hop", "masked_hop1_acc"), ("2_hop", "masked_hop2_acc"), ("3_hop", "masked_hop3_acc")):
-                    if col in per_layer_list[0]:
-                        vals_m = [float(r[col]) for r in per_layer_list]
-                        mmh_dict[hk_lbl] = {
-                            "accuracy_by_layer": vals_m,
-                            "emb": float(vals_m[0]),
-                            "peak": float(max(vals_m)),
-                            "final": float(vals_m[-1]),
-                            "random_baseline": 0.25,
-                        }
-                out_s1["masked_multihop"] = mmh_dict
-                out_s1["emb_masked_hop3_acc"] = float(per_layer_list[0]["masked_hop3_acc"])
-                out_s1["best_masked_hop3_acc"] = max(float(r["masked_hop3_acc"]) for r in per_layer_list)
-                out_s1["last_masked_hop3_acc"] = float(per_layer_list[-1]["masked_hop3_acc"])
-            return out_s1
+        out_suite: dict[str, Any] | None = None
+        if ctx.is_rank0:
+            try:
+                suite_call_kw: dict[str, Any] = {
+                    "split": "unseen_family",
+                    "max_sequences": int(split.n_sequences),
+                    "sequence_indices": idx_s,
+                }
+                if masked_hop_hs is not None:
+                    suite_call_kw["masked_hop_hidden_states"] = masked_hop_hs
+                res_suite = eval_suite.run_layerwise_probes(hs_4d, **suite_call_kw)
+            except TypeError:
+                res_suite = eval_suite.run_layerwise_probes(hs_4d, split="unseen_family")
+            if isinstance(res_suite, Mapping):
+                out_suite = {"applicable": True, **dict(res_suite)}
+            elif isinstance(res_suite, Sequence) and len(res_suite) > 0:
+                per_layer_list = [dict(r) for r in res_suite]
+                out_s1: dict[str, Any] = {
+                    "applicable": True,
+                    "n_layers": len(per_layer_list),
+                    "per_layer": per_layer_list,
+                    "best_burial_r2": max(float(r.get("burial_r2", float("nan"))) for r in per_layer_list),
+                    "last_burial_r2": float(per_layer_list[-1].get("burial_r2", float("nan"))),
+                    "best_contact_auroc": max(float(r.get("long_range_contact_auroc", float("nan"))) for r in per_layer_list),
+                    "last_contact_auroc": float(per_layer_list[-1].get("long_range_contact_auroc", float("nan"))),
+                    "best_hop3_acc": max(float(r.get("hop3_acc", float("nan"))) for r in per_layer_list),
+                    "last_hop3_acc": float(per_layer_list[-1].get("hop3_acc", float("nan"))),
+                }
+                if "masked_hop3_acc" in per_layer_list[0]:
+                    mmh_dict: dict[str, Any] = {}
+                    for hk_lbl, col in (("1_hop", "masked_hop1_acc"), ("2_hop", "masked_hop2_acc"), ("3_hop", "masked_hop3_acc")):
+                        if col in per_layer_list[0]:
+                            vals_m = [float(r[col]) for r in per_layer_list]
+                            mmh_dict[hk_lbl] = {
+                                "accuracy_by_layer": vals_m,
+                                "emb": float(vals_m[0]),
+                                "peak": float(max(vals_m)),
+                                "final": float(vals_m[-1]),
+                                "random_baseline": 0.25,
+                            }
+                    out_s1["masked_multihop"] = mmh_dict
+                    out_s1["emb_masked_hop3_acc"] = float(per_layer_list[0]["masked_hop3_acc"])
+                    out_s1["best_masked_hop3_acc"] = max(float(r["masked_hop3_acc"]) for r in per_layer_list)
+                    out_s1["last_masked_hop3_acc"] = float(per_layer_list[-1]["masked_hop3_acc"])
+                out_suite = out_s1
+        out_suite = broadcast_object_from_rank0(out_suite, is_distributed=ctx.is_distributed)
+        if out_suite is not None:
+            return out_suite
 
     has_burial = split.burial_targets is not None
     has_contacts = split.contact_maps is not None
@@ -1906,18 +2101,12 @@ def evaluate_layerwise_ridge_probes(
         return {"applicable": False}
     n_use = min(int(max_probe_seqs), split.n_sequences)
     idx_all = np.arange(n_use, dtype=np.int64)
+    canon_p = build_canonical_batches(n_use, batch_size=batch_size, order_idx=idx_all)
+    my_p = stripe_canonical_batches(canon_p, rank=ctx.rank, world_size=ctx.world_size)
 
-    layer_feats: list[list[np.ndarray]] = []
-    seq_groups: list[np.ndarray] = []
-    burial_y: list[np.ndarray] = []
-    hop_y: dict[str, list[np.ndarray]] = {"hop1": [], "hop2": [], "hop3": []}
-
-    # Contact pair sampling indices per sequence
-    rng = np.random.default_rng(20261129)
-    contact_pair_specs: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
-
-    for start in range(0, n_use, max(1, int(batch_size))):
-        b_idx = idx_all[start : start + int(batch_size)]
+    local_batch_hs: list[tuple[int, tuple[np.ndarray, np.ndarray, list[np.ndarray]]]] = []
+    for cb in my_p:
+        b_idx = cb.indices
         batch = split.collate_indices(b_idx, device=device, pad_to_multiple=8)
         tokens = batch["aa_tokens"]
         lengths = batch["lengths"]
@@ -1927,100 +2116,119 @@ def evaluate_layerwise_ridge_probes(
 
         with autocast_ctx:
             hs = hidden_extractor_fn(inp, valid)
-        if not layer_feats:
-            layer_feats = [[] for _ in range(len(hs))]
-
         hs_cpu = [h.float().cpu().numpy() for h in hs]
-        for r_local, g_i in enumerate(b_idx.tolist()):
-            L = int(lengths[r_local].item())
-            fam_g = int(split.family_ids[g_i]) if split.family_ids is not None else int(g_i)
-            for l_idx in range(len(hs_cpu)):
-                layer_feats[l_idx].append(hs_cpu[l_idx][r_local, :L])
-            seq_groups.append(np.full((L,), fam_g, dtype=np.int64))
-            if has_burial and split.burial_targets is not None:
-                burial_y.append(split.burial_targets[g_i, :L])
-            if has_multihop and split.multihop_targets is not None:
-                for hk in ("hop1", "hop2", "hop3"):
-                    if hk in split.multihop_targets:
-                        hop_y[hk].append(split.multihop_targets[hk][g_i, :L])
-            if has_contacts and split.contact_maps is not None and split.contact_maps.ndim == 3:
-                cmap = split.contact_maps[g_i, :L, :L]
-                ii, jj = np.indices((L, L))
-                sep = (jj - ii) >= min(24, max(6, L // 3))
-                pos_pairs = np.argwhere(sep & (cmap > 0))
-                neg_pairs = np.argwhere(sep & (cmap == 0))
-                if len(pos_pairs) >= 2 and len(neg_pairs) >= 2:
-                    k_half = max(2, int(max_contact_pairs_per_seq) // 2)
-                    p_sel = pos_pairs[rng.choice(len(pos_pairs), size=min(k_half, len(pos_pairs)), replace=False)]
-                    n_sel = neg_pairs[rng.choice(len(neg_pairs), size=min(k_half, len(neg_pairs)), replace=False)]
-                    pairs = np.concatenate([p_sel, n_sel], axis=0)
-                    labels = np.concatenate(
-                        [np.ones(len(p_sel), dtype=np.int64), np.zeros(len(n_sel), dtype=np.int64)]
-                    )
-                    contact_pair_specs.append((len(seq_groups) - 1, pairs[:, 0], pairs[:, 1], labels))
+        lens_cpu = lengths.cpu().numpy().astype(np.int64)
+        local_batch_hs.append((cb.batch_idx, (b_idx, lens_cpu, hs_cpu)))
 
-    n_layers_tot = len(layer_feats)
-    grp_flat = np.concatenate(seq_groups, axis=0)
-    per_layer: list[dict[str, Any]] = []
+    gathered_batch_hs = gather_indexed_objects(local_batch_hs, is_distributed=ctx.is_distributed)
+    summary_out: dict[str, Any] | None = None
+    if ctx.is_rank0:
+        layer_feats: list[list[np.ndarray]] = []
+        seq_groups: list[np.ndarray] = []
+        burial_y: list[np.ndarray] = []
+        hop_y: dict[str, list[np.ndarray]] = {"hop1": [], "hop2": [], "hop3": []}
 
-    y_bur = np.concatenate(burial_y, axis=0) if burial_y else None
-    y_hops = {hk: np.concatenate(vals, axis=0) for hk, vals in hop_y.items() if vals}
+        # Contact pair sampling indices per sequence
+        rng = np.random.default_rng(20261129)
+        contact_pair_specs: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
 
-    for l_idx in range(n_layers_tot):
-        X_res = np.concatenate(layer_feats[l_idx], axis=0)
-        # Subsample residue rows to <= 8192 for rapid closed-form eigendecomposition
-        if X_res.shape[0] > 8192:
-            r_sub = np.linspace(0, X_res.shape[0] - 1, 8192, dtype=np.int64)
-        else:
-            r_sub = np.arange(X_res.shape[0], dtype=np.int64)
+        for _b_i, (b_idx, lens_cpu, hs_cpu) in gathered_batch_hs:
+            if not layer_feats:
+                layer_feats = [[] for _ in range(len(hs_cpu))]
+            for r_local, g_i in enumerate(b_idx.tolist()):
+                L = int(lens_cpu[r_local])
+                fam_g = int(split.family_ids[g_i]) if split.family_ids is not None else int(g_i)
+                for l_idx in range(len(hs_cpu)):
+                    layer_feats[l_idx].append(hs_cpu[l_idx][r_local, :L])
+                seq_groups.append(np.full((L,), fam_g, dtype=np.int64))
+                if has_burial and split.burial_targets is not None:
+                    burial_y.append(split.burial_targets[g_i, :L])
+                if has_multihop and split.multihop_targets is not None:
+                    for hk in ("hop1", "hop2", "hop3"):
+                        if hk in split.multihop_targets:
+                            hop_y[hk].append(split.multihop_targets[hk][g_i, :L])
+                if has_contacts and split.contact_maps is not None and split.contact_maps.ndim == 3:
+                    cmap = split.contact_maps[g_i, :L, :L]
+                    ii, jj = np.indices((L, L))
+                    sep = (jj - ii) >= min(24, max(6, L // 3))
+                    pos_pairs = np.argwhere(sep & (cmap > 0))
+                    neg_pairs = np.argwhere(sep & (cmap == 0))
+                    if len(pos_pairs) >= 2 and len(neg_pairs) >= 2:
+                        k_half = max(2, int(max_contact_pairs_per_seq) // 2)
+                        p_sel = pos_pairs[rng.choice(len(pos_pairs), size=min(k_half, len(pos_pairs)), replace=False)]
+                        n_sel = neg_pairs[rng.choice(len(neg_pairs), size=min(k_half, len(neg_pairs)), replace=False)]
+                        pairs = np.concatenate([p_sel, n_sel], axis=0)
+                        labels = np.concatenate(
+                            [np.ones(len(p_sel), dtype=np.int64), np.zeros(len(n_sel), dtype=np.int64)]
+                        )
+                        contact_pair_specs.append((len(seq_groups) - 1, pairs[:, 0], pairs[:, 1], labels))
 
-        row_info: dict[str, Any] = {"layer_index": int(l_idx)}
-        if y_bur is not None:
-            b_res = _closed_form_ridge_cv(X_res[r_sub], y_bur[r_sub], grp_flat[r_sub], is_binary=False)
-            row_info["burial_r2"] = round(b_res["r2"], 5)
-            row_info["burial_spearman"] = round(b_res["spearman"], 5)
+        n_layers_tot = len(layer_feats)
+        grp_flat = np.concatenate(seq_groups, axis=0)
+        per_layer: list[dict[str, Any]] = []
 
-        for hk, yh in y_hops.items():
-            acc = _closed_form_multiclass_ridge_acc(X_res[r_sub], yh[r_sub], grp_flat[r_sub])
-            row_info[f"{hk}_acc"] = round(acc, 5)
+        y_bur = np.concatenate(burial_y, axis=0) if burial_y else None
+        y_hops = {hk: np.concatenate(vals, axis=0) for hk, vals in hop_y.items() if vals}
 
-        if contact_pair_specs:
-            pair_x: list[np.ndarray] = []
-            pair_y: list[np.ndarray] = []
-            pair_g: list[np.ndarray] = []
-            for seq_slot, pi, pj, plab in contact_pair_specs:
-                h_seq = layer_feats[l_idx][seq_slot]
-                hi, hj = h_seq[pi], h_seq[pj]
-                pf = np.concatenate([hi * hj, np.abs(hi - hj)], axis=-1)
-                pair_x.append(pf)
-                pair_y.append(plab)
-                pair_g.append(np.full((len(plab),), int(seq_groups[seq_slot][0]), dtype=np.int64))
-            c_res = _closed_form_ridge_cv(
-                np.concatenate(pair_x, axis=0),
-                np.concatenate(pair_y, axis=0),
-                np.concatenate(pair_g, axis=0),
-                is_binary=True,
-            )
-            row_info["long_range_contact_auroc"] = round(c_res["auroc"], 5)
+        for l_idx in range(n_layers_tot):
+            X_res = np.concatenate(layer_feats[l_idx], axis=0)
+            # Subsample residue rows to <= 8192 for rapid closed-form eigendecomposition
+            if X_res.shape[0] > 8192:
+                r_sub = np.linspace(0, X_res.shape[0] - 1, 8192, dtype=np.int64)
+            else:
+                r_sub = np.arange(X_res.shape[0], dtype=np.int64)
 
-        per_layer.append(row_info)
+            row_info: dict[str, Any] = {"layer_index": int(l_idx)}
+            if y_bur is not None:
+                b_res = _closed_form_ridge_cv(X_res[r_sub], y_bur[r_sub], grp_flat[r_sub], is_binary=False)
+                row_info["burial_r2"] = round(b_res["r2"], 5)
+                row_info["burial_spearman"] = round(b_res["spearman"], 5)
 
-    summary: dict[str, Any] = {"applicable": True, "n_layers": n_layers_tot, "layers": per_layer}
-    if per_layer and "burial_r2" in per_layer[0]:
-        vals = [float(r["burial_r2"]) for r in per_layer]
-        summary["peak_burial_r2"] = max(vals)
-        summary["final_burial_r2"] = vals[-1]
-        summary["burial_topdown_erasure_drop"] = round(max(vals) - vals[-1], 5)
-    if per_layer and "long_range_contact_auroc" in per_layer[0]:
-        cvals = [float(r["long_range_contact_auroc"]) for r in per_layer]
-        summary["peak_contact_auroc"] = max(cvals)
-        summary["final_contact_auroc"] = cvals[-1]
-        summary["contact_topdown_erasure_drop"] = round(max(cvals) - cvals[-1], 5)
-    if per_layer and "hop3_acc" in per_layer[0]:
-        h3 = [float(r["hop3_acc"]) for r in per_layer]
-        summary["peak_hop3_acc"] = max(h3)
-        summary["final_hop3_acc"] = h3[-1]
-    return summary
+            for hk, yh in y_hops.items():
+                acc = _closed_form_multiclass_ridge_acc(X_res[r_sub], yh[r_sub], grp_flat[r_sub])
+                row_info[f"{hk}_acc"] = round(acc, 5)
+
+            if contact_pair_specs:
+                pair_x: list[np.ndarray] = []
+                pair_y: list[np.ndarray] = []
+                pair_g: list[np.ndarray] = []
+                for seq_slot, pi, pj, plab in contact_pair_specs:
+                    h_seq = layer_feats[l_idx][seq_slot]
+                    hi, hj = h_seq[pi], h_seq[pj]
+                    pf = np.concatenate([hi * hj, np.abs(hi - hj)], axis=-1)
+                    pair_x.append(pf)
+                    pair_y.append(plab)
+                    pair_g.append(np.full((len(plab),), int(seq_groups[seq_slot][0]), dtype=np.int64))
+                c_res = _closed_form_ridge_cv(
+                    np.concatenate(pair_x, axis=0),
+                    np.concatenate(pair_y, axis=0),
+                    np.concatenate(pair_g, axis=0),
+                    is_binary=True,
+                )
+                row_info["long_range_contact_auroc"] = round(c_res["auroc"], 5)
+
+            per_layer.append(row_info)
+
+        summary: dict[str, Any] = {"applicable": True, "n_layers": n_layers_tot, "layers": per_layer}
+        if per_layer and "burial_r2" in per_layer[0]:
+            vals = [float(r["burial_r2"]) for r in per_layer]
+            summary["peak_burial_r2"] = max(vals)
+            summary["final_burial_r2"] = vals[-1]
+            summary["burial_topdown_erasure_drop"] = round(max(vals) - vals[-1], 5)
+        if per_layer and "long_range_contact_auroc" in per_layer[0]:
+            cvals = [float(r["long_range_contact_auroc"]) for r in per_layer]
+            summary["peak_contact_auroc"] = max(cvals)
+            summary["final_contact_auroc"] = cvals[-1]
+            summary["contact_topdown_erasure_drop"] = round(max(cvals) - cvals[-1], 5)
+        if per_layer and "hop3_acc" in per_layer[0]:
+            h3 = [float(r["hop3_acc"]) for r in per_layer]
+            summary["peak_hop3_acc"] = max(h3)
+            summary["final_hop3_acc"] = h3[-1]
+        summary_out = summary
+
+    res_bcast = broadcast_object_from_rank0(summary_out, is_distributed=ctx.is_distributed)
+    assert isinstance(res_bcast, dict)
+    return res_bcast
 
 
 __all__ = [

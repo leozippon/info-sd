@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from datetime import datetime, timezone
+import json
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -15,6 +17,10 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.capability.distributed_eval import (  # noqa: E402
+    resolve_visible_gpu_ids,
+    run_multi_gpu_job_queue,
+)
 from src.capability.architectures import (  # noqa: E402
     ARCH_CHECKPOINT_SCHEMA,
     INPUT_VOCAB_SIZE,
@@ -95,12 +101,16 @@ def evaluate_checkpoints(
     ckpt_paths: Sequence[Path],
     *,
     synthetic_pool_dir: Path | None = None,
-    device: str = "cpu",
+    device: str = "auto",
     batch_size: int = 32,
     max_probe_seqs: int = 256,
 ) -> dict[str, Any]:
     """Run `evaluate_synthetic_layerwise_probes` across saved synthetic-pool `.pt` checkpoints."""
-    dev = torch.device(device)
+    dev = (
+        torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        if str(device).strip().lower() in ("", "auto")
+        else torch.device(device)
+    )
     slice_cache: dict[tuple[int, int], SyntheticPoolSlice] = {}
     s1_bundle_cache: dict[tuple[int, int], DualPoolBenchmarkBundle] = {}
     evaluations: list[dict[str, Any]] = []
@@ -290,7 +300,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Output JSON path (+ .sha256). Defaults to <canonical-root>/s1_7_residual_routing/unbiased_multihop_checkpoint_eval.json.",
     )
-    p.add_argument("--device", type=str, default="cpu")
+    p.add_argument("--device", type=str, default="auto")
+    p.add_argument(
+        "--gpus",
+        type=str,
+        default="",
+        help="Comma-separated GPU IDs for automatic multi-GPU checkpoint sharding.",
+    )
+    p.add_argument(
+        "--no-multi-gpu",
+        action="store_true",
+        help="Disable automatic multi-GPU checkpoint sharding when >=2 GPUs are visible.",
+    )
+    p.add_argument("--shard-index", type=int, default=0)
+    p.add_argument("--num-shards", type=int, default=1)
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--max-probe-seqs", type=int, default=256)
     return p.parse_args(argv)
@@ -299,13 +322,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     ckpts = discover_checkpoint_paths(args.canonical_root, args.ckpt_paths)
-    report = evaluate_checkpoints(
-        ckpts,
-        synthetic_pool_dir=args.synthetic_pool_dir,
-        device=args.device,
-        batch_size=int(args.batch_size),
-        max_probe_seqs=int(args.max_probe_seqs),
-    )
     out_path = (
         args.out_json.resolve()
         if args.out_json is not None
@@ -314,6 +330,109 @@ def main(argv: Sequence[str] | None = None) -> int:
             / "s1_7_residual_routing"
             / "unbiased_multihop_checkpoint_eval.json"
         )
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    num_shards = max(1, int(args.num_shards))
+    shard_index = int(args.shard_index)
+    if not (0 <= shard_index < num_shards):
+        raise ValueError(f"shard-index={shard_index} out of range [0, {num_shards})")
+
+    gpu_ids = resolve_visible_gpu_ids(args.gpus or None)
+    if (
+        num_shards == 1
+        and not args.no_multi_gpu
+        and os.environ.get("PLM_DISABLE_AUTOSPAWN", "0") != "1"
+        and args.device.strip().lower() in ("", "auto")
+        and len(gpu_ids) >= 2
+        and len(ckpts) >= 2
+    ):
+        n_shards = min(len(gpu_ids), len(ckpts))
+        script_path = str(Path(__file__).resolve())
+        shard_paths = [
+            out_path.with_name(f".{out_path.stem}.shard_{s}_of_{n_shards}.json")
+            for s in range(n_shards)
+        ]
+
+        def _build_shard_cmd(_idx: int, s_idx: int, _gpu_tok: str) -> list[str]:
+            cmd = [
+                sys.executable,
+                script_path,
+                "--canonical-root",
+                str(args.canonical_root),
+                "--out-json",
+                str(shard_paths[s_idx]),
+                "--device",
+                "auto",
+                "--batch-size",
+                str(args.batch_size),
+                "--max-probe-seqs",
+                str(args.max_probe_seqs),
+                "--shard-index",
+                str(s_idx),
+                "--num-shards",
+                str(n_shards),
+                "--no-multi-gpu",
+            ]
+            if args.synthetic_pool_dir is not None:
+                cmd.extend(["--synthetic-pool-dir", str(args.synthetic_pool_dir)])
+            if args.ckpt_paths:
+                cmd.extend(["--ckpt-paths", *[str(p) for p in args.ckpt_paths]])
+            return cmd
+
+        try:
+            run_multi_gpu_job_queue(
+                list(range(n_shards)),
+                _build_shard_cmd,
+                gpus=gpu_ids[:n_shards],
+                label="unbiased-multihop-eval",
+            )
+            shard_docs = [json.loads(sp.read_text(encoding="utf-8")) for sp in shard_paths]
+        finally:
+            for sp in shard_paths:
+                sp.unlink(missing_ok=True)
+                sp.with_name(f"{sp.name}.sha256").unlink(missing_ok=True)
+
+        name_order = {p.name: idx for idx, p in enumerate(ckpts)}
+        merged_evals: list[dict[str, Any]] = []
+        merged_non_synth: list[str] = []
+        merged_unrec: list[str] = []
+        for doc in shard_docs:
+            merged_evals.extend(doc.get("evaluations", []))
+            merged_non_synth.extend(doc.get("skipped_non_synthetic", []))
+            merged_unrec.extend(doc.get("skipped_unrecognized", []))
+
+        merged_evals.sort(key=lambda e: name_order.get(str(e.get("checkpoint_file", "")), 0))
+        merged_non_synth.sort(key=lambda n: name_order.get(str(n), 0))
+        merged_unrec.sort(key=lambda n: name_order.get(str(n), 0))
+
+        report = {
+            "schema": CKPT_EVAL_SCHEMA,
+            "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "device": str(shard_docs[0].get("device", "cuda:0")) if shard_docs else "cuda:0",
+            "max_probe_seqs": int(args.max_probe_seqs),
+            "n_checkpoints_found": len(ckpts),
+            "n_synthetic_evaluated": len(merged_evals),
+            "skipped_non_synthetic": merged_non_synth,
+            "skipped_unrecognized": merged_unrec,
+            "evaluations": merged_evals,
+        }
+        assert_no_forbidden_infra_strings(report, label="unbiased_multihop_checkpoint_eval")
+        atomic_write_json_with_sha256(out_path, report)
+        print(
+            f"[unbiased-multihop-eval] Scanned {report['n_checkpoints_found']} checkpoints across "
+            f"{n_shards} shard workers, evaluated {report['n_synthetic_evaluated']} synthetic checkpoints -> {out_path}",
+            flush=True,
+        )
+        return 0
+
+    selected_ckpts = ckpts[shard_index::num_shards] if num_shards > 1 else ckpts
+    report = evaluate_checkpoints(
+        selected_ckpts,
+        synthetic_pool_dir=args.synthetic_pool_dir,
+        device=args.device,
+        batch_size=int(args.batch_size),
+        max_probe_seqs=int(args.max_probe_seqs),
     )
     atomic_write_json_with_sha256(out_path, report)
     print(

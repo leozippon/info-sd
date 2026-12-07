@@ -28,10 +28,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ..distributed_eval import (
+    all_reduce_sum_f64,
+    build_canonical_batches,
+    compute_distributed_temperature_calibrated_bits,
+    gather_indexed_objects,
+    lpt_partition_indices,
+    resolve_eval_dist_context,
+    stripe_canonical_batches,
+)
 from .evaluation import (
     _parse_mut_string,
     _safe_spearman,
-    compute_temperature_calibrated_bits,
 )
 from .model import VariableLengthProteinTransformer
 from .spec import (
@@ -784,6 +792,8 @@ def evaluate_subword_split_bits_per_aa(
     n_draws: int = 16,
     eval_seed: int = 20261129,
     eval_temperature_calibration: bool = True,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate split entropy strictly in ``bits / amino-acid residue`` (``sequence_nll_bits / L_AA``).
 
@@ -793,6 +803,7 @@ def evaluate_subword_split_bits_per_aa(
     canon = canonicalize_objective(objective)
     if store.n_sequences == 0:
         raise ValueError("Cannot evaluate empty SubwordSequenceStore")
+    ctx = resolve_eval_dist_context(rank, world_size)
     was_training = model.training
     model.eval()
     device = next(model.parameters()).device
@@ -803,6 +814,8 @@ def evaluate_subword_split_bits_per_aa(
     )
 
     order = np.argsort(store.token_lengths, kind="mergesort")
+    all_batches = build_canonical_batches(store.n_sequences, batch_size, order_idx=order)
+    my_batches = stripe_canonical_batches(all_batches, ctx.rank, ctx.world_size)
     total_seq_nll_bits = 0.0
     total_aa_residues = 0
     total_subword_tokens = 0
@@ -813,8 +826,9 @@ def evaluate_subword_split_bits_per_aa(
     total_cal_aa_denom = 0.0
 
     try:
-        for start in range(0, store.n_sequences, max(1, int(batch_size))):
-            b_idx = order[start : start + int(batch_size)]
+        for cb in my_batches:
+            start = int(cb.start)
+            b_idx = cb.indices
             tokens, tok_lens, aa_lens = store.collate_indices(b_idx, device=device, pad_to_multiple=8)
             bsz, max_len = tokens.shape
             pos = torch.arange(max_len, device=device, dtype=torch.long).unsqueeze(0)
@@ -892,6 +906,28 @@ def evaluate_subword_split_bits_per_aa(
                 total_aa_residues += int(aa_lens.sum().item())
                 total_subword_tokens += int(tok_lens.sum().item())
 
+        local_lg: torch.Tensor | None = torch.cat(cal_logits_chunks, dim=0) if cal_logits_chunks else None
+        local_tg: torch.Tensor | None = torch.cat(cal_targets_chunks, dim=0).long() if cal_targets_chunks else None
+        local_w: torch.Tensor | None = torch.cat(cal_weights_chunks, dim=0) if cal_weights_chunks else None
+        local_w_sum = float(local_w.double().sum().item()) if local_w is not None else 0.0
+
+        red = all_reduce_sum_f64(
+            [
+                total_seq_nll_bits,
+                float(total_aa_residues),
+                float(total_subword_tokens),
+                total_cal_aa_denom,
+                local_w_sum,
+            ],
+            device=device,
+            is_distributed=ctx.is_distributed,
+        )
+        total_seq_nll_bits = float(red[0])
+        total_aa_residues = int(round(float(red[1])))
+        total_subword_tokens = int(round(float(red[2])))
+        global_cal_aa_denom = float(red[3])
+        global_w_sum = float(red[4])
+
         raw_bits_per_aa = float(total_seq_nll_bits / float(max(1, total_aa_residues)))
         mean_tokens_per_aa = float(total_subword_tokens) / float(max(1, total_aa_residues))
 
@@ -901,15 +937,17 @@ def evaluate_subword_split_bits_per_aa(
             "Delta_cal_bits_per_aa": 0.0,
             "T_opt": 1.0,
         }
-        if eval_temperature_calibration and cal_logits_chunks and total_cal_aa_denom > 0.0:
-            all_lg = torch.cat(cal_logits_chunks, dim=0)
-            all_tg = torch.cat(cal_targets_chunks, dim=0).long()
-            all_w = torch.cat(cal_weights_chunks, dim=0)
-            w_sum = float(all_w.double().sum().item())
-            # compute_temperature_calibrated_bits normalizes by sum(weights); scale by (w_sum / total_cal_aa_denom)
-            # to obtain exact bits / AA residue!
-            cal_raw = compute_temperature_calibrated_bits(all_lg, all_tg, weights=all_w)
-            scale_to_aa = w_sum / float(total_cal_aa_denom)
+        if eval_temperature_calibration and global_cal_aa_denom > 0.0 and global_w_sum > 0.0:
+            # compute_distributed_temperature_calibrated_bits normalizes by sum(weights);
+            # scale by (global_w_sum / global_cal_aa_denom) to obtain exact bits / AA residue!
+            cal_raw = compute_distributed_temperature_calibrated_bits(
+                local_lg,
+                local_tg,
+                weights=local_w,
+                device=device,
+                is_distributed=ctx.is_distributed,
+            )
+            scale_to_aa = global_w_sum / float(global_cal_aa_denom)
             h_raw_aa = float(cal_raw["raw_bits_per_tok"]) * scale_to_aa
             h_cal_aa = float(cal_raw["calibrated_bits_per_tok"]) * scale_to_aa
             delta_cal_aa = float(max(0.0, h_raw_aa - h_cal_aa))
@@ -951,22 +989,24 @@ def evaluate_subword_three_tier_bits_per_aa(
     precision: str = "bf16",
     n_draws: int = 16,
     eval_seed: int = 20261129,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Compute Eq. (3a)-(3b) three-tier bits strictly in ``bits / amino-acid residue``."""
     r_tr = evaluate_subword_split_bits_per_aa(
         model, train_sub_store, tokenizer, objective=objective,
         batch_size=batch_size, precision=precision, n_draws=n_draws, eval_seed=eval_seed,
-        eval_temperature_calibration=False,
+        eval_temperature_calibration=False, rank=rank, world_size=world_size,
     )
     r_hom = evaluate_subword_split_bits_per_aa(
         model, unseen_homolog_store, tokenizer, objective=objective,
         batch_size=batch_size, precision=precision, n_draws=n_draws, eval_seed=eval_seed + 101,
-        eval_temperature_calibration=True,
+        eval_temperature_calibration=True, rank=rank, world_size=world_size,
     )
     r_unf = evaluate_subword_split_bits_per_aa(
         model, unseen_fold_store, tokenizer, objective=objective,
         batch_size=batch_size, precision=precision, n_draws=n_draws, eval_seed=eval_seed + 202,
-        eval_temperature_calibration=True,
+        eval_temperature_calibration=True, rank=rank, world_size=world_size,
     )
     h_tr = float(r_tr["bits_per_aa"])
     h_hom = float(r_hom["bits_per_aa"])
@@ -1010,6 +1050,8 @@ def score_whole_sequence_log_likelihood(
     precision: str = "bf16",
     mdm_draws: int = 16,
     eval_seed: int = 20261129,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> np.ndarray:
     """Compute exact whole-sequence log-likelihood ``log P(seq)`` (in nats) for each sequence.
 
@@ -1021,6 +1063,7 @@ def score_whole_sequence_log_likelihood(
     canon = canonicalize_objective(objective)
     if not sequences:
         return np.zeros(0, dtype=np.float64)
+    ctx = resolve_eval_dist_context(rank, world_size)
     was_training = model.training
     model.eval()
     device = next(model.parameters()).device
@@ -1031,13 +1074,14 @@ def score_whole_sequence_log_likelihood(
     )
 
     store = SubwordSequenceStore.from_sequences(sequences, tokenizer)
-    out = np.zeros(store.n_sequences, dtype=np.float64)
-    idx_all = np.arange(store.n_sequences, dtype=np.int64)
+    local_pairs: list[tuple[int, float]] = []
 
     try:
         if canon == "ar":
-            for start in range(0, store.n_sequences, max(1, int(batch_size))):
-                b_idx = idx_all[start : start + int(batch_size)]
+            all_batches = build_canonical_batches(store.n_sequences, batch_size)
+            my_batches = stripe_canonical_batches(all_batches, ctx.rank, ctx.world_size)
+            for cb in my_batches:
+                b_idx = cb.indices
                 tokens, tok_lens, aa_lens = store.collate_indices(b_idx, device=device, pad_to_multiple=8)
                 prep = prepare_subword_objective_batch("ar", tokens, tok_lens, aa_lens, tokenizer=tokenizer)
                 with autocast_ctx:
@@ -1045,10 +1089,14 @@ def score_whole_sequence_log_likelihood(
                 safe_t = torch.where(prep.loss_mask, prep.targets, torch.zeros_like(prep.targets))
                 tok_nll = F.cross_entropy(logits.float().transpose(1, 2), safe_t, reduction="none").double()
                 tok_nll = torch.where(prep.loss_mask, tok_nll, torch.zeros_like(tok_nll))
-                out[b_idx] = (-tok_nll.sum(dim=-1)).cpu().numpy()
+                vals = (-tok_nll.sum(dim=-1)).cpu().tolist()
+                for seq_i, val in zip(b_idx.tolist(), vals):
+                    local_pairs.append((int(seq_i), float(val)))
         elif is_fixed_mask_objective(canon):
             # Exact token-level Leave-One-Out pseudo-log-likelihood: sum_t log P(u_t | u_{-t})
-            for seq_i in range(store.n_sequences):
+            costs = [float(max(1, int(tl)) ** 2) for tl in store.token_lengths.tolist()]
+            my_seq_indices = lpt_partition_indices(costs, rank=ctx.rank, world_size=ctx.world_size)
+            for seq_i in my_seq_indices:
                 s = int(store.offsets[seq_i])
                 e = int(store.offsets[seq_i + 1])
                 tok_arr = store.tokens_flat[s:e]
@@ -1068,11 +1116,13 @@ def score_whole_sequence_log_likelihood(
                         logits = model(masked_batch, attn, right_padded=True)
                     sel_logits = logits[row_ids, pos_ids].float()
                     ll_sum -= float(F.cross_entropy(sel_logits, targets, reduction="sum").double().item())
-                out[seq_i] = ll_sum
+                local_pairs.append((int(seq_i), float(ll_sum)))
         else:
             # MDM-16 whole-sequence ELBO log-likelihood
-            for start in range(0, store.n_sequences, max(1, int(batch_size))):
-                b_idx = idx_all[start : start + int(batch_size)]
+            all_batches = build_canonical_batches(store.n_sequences, batch_size)
+            my_batches = stripe_canonical_batches(all_batches, ctx.rank, ctx.world_size)
+            for cb in my_batches:
+                b_idx = cb.indices
                 tokens, tok_lens, _ = store.collate_indices(b_idx, device=device, pad_to_multiple=8)
                 bsz, max_len = tokens.shape
                 pos = torch.arange(max_len, device=device, dtype=torch.long).unsqueeze(0)
@@ -1099,7 +1149,14 @@ def score_whole_sequence_log_likelihood(
                     tok_nll = F.cross_entropy(logits.float().transpose(1, 2), safe_t, reduction="none").double()
                     tok_nll = torch.where(mask, tok_nll, torch.zeros_like(tok_nll))
                     seq_nll_sum += tok_lens.double() * (tok_nll.sum(dim=-1) / k_mask.double().clamp(min=1.0))
-                out[b_idx] = (-(seq_nll_sum / float(mdm_draws))).cpu().numpy()
+                vals = (-(seq_nll_sum / float(mdm_draws))).cpu().tolist()
+                for seq_i, val in zip(b_idx.tolist(), vals):
+                    local_pairs.append((int(seq_i), float(val)))
+
+        merged = gather_indexed_objects(local_pairs, is_distributed=ctx.is_distributed)
+        out = np.empty(store.n_sequences, dtype=np.float64)
+        for seq_i, val in merged:
+            out[int(seq_i)] = float(val)
         return out
     finally:
         if was_training:
@@ -1155,12 +1212,24 @@ def evaluate_subword_megascale_ddg(
     precision: str = "bf16",
     max_variants_per_wt: int | None = 400,
     mdm_draws: int = 16,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate MegaScale ddG via exact whole-sequence ``log P(mut) - log P(wt)``."""
-    by_stratum: dict[str, list[float]] = defaultdict(list)
-    all_rhos: list[float] = []
+    ctx = resolve_eval_dist_context(rank, world_size)
+    domains = list(megascale_data.get("domains", []))
+    costs: list[float] = []
+    for dom in domains:
+        wt_len = len(str(dom.get("wildtype") or dom.get("wt_seq") or ""))
+        n_v = len(dom.get("variants", []))
+        if max_variants_per_wt is not None:
+            n_v = min(n_v, int(max_variants_per_wt))
+        costs.append(float(max(1, n_v) * max(1, wt_len)))
+    my_dom_indices = lpt_partition_indices(costs, rank=ctx.rank, world_size=ctx.world_size)
+    local_pairs: list[tuple[int, tuple[str, float]]] = []
 
-    for dom in megascale_data.get("domains", []):
+    for dom_idx in my_dom_indices:
+        dom = domains[dom_idx]
         wt_seq = _extract_wt_seq(dom, label="MegaScale domain")
         variants = _subsample_variants(dom.get("variants", []), max_variants_per_wt)
         if len(variants) < 3:
@@ -1191,12 +1260,20 @@ def evaluate_subword_megascale_ddg(
             batch_size=batch_size,
             precision=precision,
             mdm_draws=mdm_draws,
+            rank=0,
+            world_size=1,
         )
         delta_ll = ll_all[1:] - ll_all[0]
         rho = _safe_spearman(delta_ll, np.asarray(y_true, dtype=np.float64))
         if math.isfinite(rho):
-            all_rhos.append(rho)
-            by_stratum[str(dom.get("stratum", "unknown"))].append(rho)
+            local_pairs.append((dom_idx, (str(dom.get("stratum", "unknown")), rho)))
+
+    gathered = gather_indexed_objects(local_pairs, is_distributed=ctx.is_distributed)
+    by_stratum: dict[str, list[float]] = defaultdict(list)
+    all_rhos: list[float] = []
+    for _dom_idx, (st_name, rho) in gathered:
+        all_rhos.append(rho)
+        by_stratum[st_name].append(rho)
 
     return {
         "scoring_protocol": "exact_whole_sequence_delta_log_likelihood",
@@ -1221,16 +1298,33 @@ def evaluate_subword_proteingym_substitutions(
     precision: str = "bf16",
     max_variants_per_assay: int | None = 400,
     mdm_draws: int = 16,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate ProteinGym substitutions via exact whole-sequence ``log P(mut) - log P(wt)``."""
-    by_stratum: dict[str, list[float]] = defaultdict(list)
-    cluster_rhos: dict[str, list[float]] = defaultdict(list)
-    all_rhos: list[float] = []
+    ctx = resolve_eval_dist_context(rank, world_size)
+    raw_assays = list(proteingym_data.get("assays", []))
+    assays = [
+        a
+        for a in raw_assays
+        if (not milestone_only) or bool(a.get("in_milestone_subset", a.get("in_milestone", False)))
+    ]
+    costs: list[float] = []
+    for assay in assays:
+        wt_len = len(str(assay.get("wildtype") or assay.get("wt_seq") or ""))
+        n_v = (
+            len(assay["milestone_variant_indices"])
+            if (milestone_only and "milestone_variant_indices" in assay)
+            else len(assay.get("variants", []))
+        )
+        if max_variants_per_assay is not None:
+            n_v = min(n_v, int(max_variants_per_assay))
+        costs.append(float(max(1, n_v) * max(1, wt_len)))
+    my_assay_indices = lpt_partition_indices(costs, rank=ctx.rank, world_size=ctx.world_size)
+    local_pairs: list[tuple[int, tuple[str, str | None, float]]] = []
 
-    for assay in proteingym_data.get("assays", []):
-        in_milestone = bool(assay.get("in_milestone_subset", assay.get("in_milestone", False)))
-        if milestone_only and not in_milestone:
-            continue
+    for assay_idx in my_assay_indices:
+        assay = assays[assay_idx]
         wt_seq = _extract_wt_seq(assay, label="ProteinGym assay")
         all_vars = list(assay.get("variants", []))
         if milestone_only and "milestone_variant_indices" in assay:
@@ -1269,15 +1363,25 @@ def evaluate_subword_proteingym_substitutions(
             batch_size=batch_size,
             precision=precision,
             mdm_draws=mdm_draws,
+            rank=0,
+            world_size=1,
         )
         delta_ll = ll_all[1:] - ll_all[0]
         rho = _safe_spearman(delta_ll, np.asarray(y_true, dtype=np.float64))
         if math.isfinite(rho):
-            all_rhos.append(rho)
             stratum = str(assay.get("fold_stratum") or assay.get("stratum") or "unknown")
-            cluster = str(assay.get("cluster_id") or assay.get("dms_id") or assay.get("assay_id") or len(all_rhos))
-            by_stratum[stratum].append(rho)
-            cluster_rhos[cluster].append(rho)
+            raw_cluster = assay.get("cluster_id") or assay.get("dms_id") or assay.get("assay_id")
+            local_pairs.append((assay_idx, (stratum, str(raw_cluster) if raw_cluster else None, rho)))
+
+    gathered = gather_indexed_objects(local_pairs, is_distributed=ctx.is_distributed)
+    by_stratum: dict[str, list[float]] = defaultdict(list)
+    cluster_rhos: dict[str, list[float]] = defaultdict(list)
+    all_rhos: list[float] = []
+    for _assay_idx, (stratum, raw_cluster, rho) in gathered:
+        all_rhos.append(rho)
+        cluster = raw_cluster if raw_cluster is not None else str(len(all_rhos))
+        by_stratum[stratum].append(rho)
+        cluster_rhos[cluster].append(rho)
 
     cluster_means = [float(np.mean(v)) for v in cluster_rhos.values() if v]
     return {
@@ -1334,6 +1438,8 @@ def extract_subword_residue_layerwise_hidden_states(
     batch_size: int = 32,
     precision: str = "bf16",
     layer_indices: Sequence[int] | None = None,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> list[list[np.ndarray]]:
     """Extract residue-level ``(L_AA, d_model)`` layerwise hidden states for subword models.
 
@@ -1345,6 +1451,7 @@ def extract_subword_residue_layerwise_hidden_states(
     """
     if not sequences:
         return []
+    ctx = resolve_eval_dist_context(rank, world_size)
     obj = canonicalize_objective(objective if objective is not None else model.objective)
     n_taps = len(model.blocks) + 2
     sel_order = list(range(n_taps)) if layer_indices is None else [int(i) for i in layer_indices]
@@ -1360,10 +1467,13 @@ def extract_subword_residue_layerwise_hidden_states(
 
     was_training = model.training
     model.eval()
-    results: list[list[np.ndarray]] = [[] for _ in range(len(tokenized))]
+    all_batches = build_canonical_batches(len(tokenized), batch_size)
+    my_batches = stripe_canonical_batches(all_batches, ctx.rank, ctx.world_size)
+    local_pairs: list[tuple[int, list[np.ndarray]]] = []
     try:
-        for start in range(0, len(tokenized), max(1, int(batch_size))):
-            chunk = tokenized[start : start + int(batch_size)]
+        for cb in my_batches:
+            start = int(cb.start)
+            chunk = [tokenized[int(idx_i)] for idx_i in cb.indices]
             bsz = len(chunk)
             max_t = max(c.token_length for c in chunk)
             offset = 1 if obj == "ar" else 0
@@ -1398,15 +1508,21 @@ def extract_subword_residue_layerwise_hidden_states(
 
             for row_i, tc in enumerate(chunk):
                 t_l = tc.token_length
-                results[start + row_i] = [
-                    project_subword_hidden_to_residues(
-                        collected[tap][row_i, :t_l, :],
-                        tc.spans,
-                        tc.aa_length,
+                local_pairs.append(
+                    (
+                        int(start + row_i),
+                        [
+                            project_subword_hidden_to_residues(
+                                collected[tap][row_i, :t_l, :],
+                                tc.spans,
+                                tc.aa_length,
+                            )
+                            for tap in sel_order
+                        ],
                     )
-                    for tap in sel_order
-                ]
-        return results
+                )
+        merged = gather_indexed_objects(local_pairs, is_distributed=ctx.is_distributed)
+        return [taps_row for _seq_i, taps_row in merged]
     finally:
         if was_training:
             model.train()

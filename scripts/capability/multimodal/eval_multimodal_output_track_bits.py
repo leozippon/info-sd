@@ -18,18 +18,28 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.capability.distributed_eval import (  # noqa: E402
+    EvalDistContext,
+    cleanup_standalone_eval_dist,
+    init_standalone_eval_dist,
+    maybe_autospawn_torchrun,
+    resolve_visible_gpu_ids,
+    run_multi_gpu_job_queue,
+)
 from src.capability.multimodal.data import Multimodal3DBundle  # noqa: E402
 from src.capability.multimodal.model import MultiTrackProteinTransformer, count_multimodal_parameters  # noqa: E402
 from src.capability.multimodal.spec import MultimodalRunSpec, assert_no_forbidden_infra_strings  # noqa: E402
@@ -37,6 +47,7 @@ from src.capability.multimodal.track_bits import (  # noqa: E402
     DPLM2_STRUCT_CODEBOOK_SIZE,
     ESM3_STRUCT_CODEBOOK_SIZE,
     MULTIMODAL_TRACK_BITS_SCHEMA,
+    compute_empirical_codebook_entropy,
     compute_joint_track_bits,
     evaluate_dplm2_structure_track,
     evaluate_esm3_structure_track,
@@ -165,7 +176,80 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-temp-cal", action="store_true", help="Skip Eq. (3b) temperature scaling (keeps Delta_cal=None).")
     p.add_argument("--max-cal-positions", type=int, default=16384)
     p.add_argument("--seed", type=int, default=20261129)
+    p.add_argument(
+        "--gpus",
+        type=str,
+        default=None,
+        help="Optional comma-separated GPU IDs for multi-GPU parallel execution (default: all visible GPUs).",
+    )
+    p.add_argument(
+        "--no-multi-gpu",
+        action="store_true",
+        help="Disable automatic multi-GPU job queue / torchrun parallel dispatch.",
+    )
+    p.add_argument("--worker-no-summary", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--precompute-dplm2-ref-histogram-only", type=Path, default=None, help=argparse.SUPPRESS)
     return p.parse_args(argv)
+
+
+def _extract_cli_flag(argv: Sequence[str], flag: str) -> str | None:
+    for i, tok in enumerate(argv):
+        if tok == flag and i + 1 < len(argv):
+            return argv[i + 1]
+        if tok.startswith(flag + "="):
+            return tok.split("=", 1)[1]
+    return None
+
+
+def _strip_cli_flags(
+    argv: Sequence[str],
+    *,
+    value_flags: set[str],
+    bool_flags: set[str],
+) -> list[str]:
+    out: list[str] = []
+    i = 0
+    n = len(argv)
+    all_flags = value_flags | bool_flags
+    while i < n:
+        tok = argv[i]
+        if tok in bool_flags:
+            i += 1
+            continue
+        if tok in value_flags:
+            i += 2
+            continue
+        if any(tok.startswith(f + "=") for f in all_flags):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _resolve_multi_gpu_slots(args: argparse.Namespace, raw_argv: Sequence[str]) -> list[str]:
+    if args.no_multi_gpu:
+        return []
+    if os.environ.get("WORLD_SIZE") is not None or os.environ.get("PLM_AUTOSPAWNED_TORCHRUN") == "1":
+        return []
+    if os.environ.get("PLM_DISABLE_AUTOSPAWN", "0") == "1":
+        return []
+    explicit_dev = _extract_cli_flag(raw_argv, "--device")
+    force_mgpu = os.environ.get("PLM_FORCE_MULTI_GPU", "0") == "1"
+    if explicit_dev is not None and args.gpus is None and not force_mgpu:
+        dev_low = explicit_dev.strip().lower()
+        if dev_low.startswith("cpu"):
+            return []
+        if dev_low.startswith("cuda:") and dev_low != "cuda:auto":
+            return []
+    vis = resolve_visible_gpu_ids(args.gpus)
+    return vis if len(vis) >= 2 else []
+
+
+def _worker_device_for_slot(args_device: str, gpu_tok: str) -> str:
+    if str(args_device).strip().lower().startswith("cpu") or gpu_tok in ("", "-1"):
+        return "cpu"
+    return "cuda:0"
 
 
 def _select_panel_records(
@@ -336,7 +420,149 @@ def _discover_joint_checkpoints(args: argparse.Namespace) -> list[Path]:
     return paths
 
 
-def _run_esm3(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
+def _headline_from_esm3_report(model_id: str, res: Mapping[str, Any]) -> dict[str, Any]:
+    mdm = res["overall"]["mdm_16"]
+    mlm = res["overall"]["mlm_15"]
+    loo = res["overall"]["loo"]
+    return {
+        "model_id": model_id,
+        "family": "open_esm3",
+        "codebook_size": res["codebook_size"],
+        "H0_empirical_bits": round(res["h0_codebook"]["H0_empirical_bits"], 4),
+        "H_uniform_codebook_bits": round(res["h0_codebook"]["H_uniform_codebook_bits"], 4),
+        "mdm16_H_X_given_S": round(mdm["H_theta_X_given_S_bits"], 4),
+        "mdm16_delta_h_X_given_S": round(mdm["delta_h_X_given_S_bits"], 4),
+        "mdm16_Delta_cal_X_given_S": (
+            None if mdm["Delta_cal_X_given_S_bits"] is None else round(mdm["Delta_cal_X_given_S_bits"], 4)
+        ),
+        "mlm15_delta_h_X_given_S": round(mlm["delta_h_X_given_S_bits"], 4),
+        "loo_delta_h_X_given_S": round(loo["delta_h_X_given_S_bits"], 4),
+    }
+
+
+def _headline_from_dplm2_report(model_id: str, res: Mapping[str, Any]) -> dict[str, Any]:
+    mdm = res["overall"]["mdm_16"]
+    mlm = res["overall"]["mlm_15"]
+    loo = res["overall"].get("loo")
+    model_meta = res.get("model") or {}
+    return {
+        "model_id": model_id,
+        "family": "open_dplm2",
+        "is_bit": bool(model_meta.get("is_bit", False)),
+        "codebook_size": res["codebook_size"],
+        "H0_empirical_bits": round(res["h0_codebook"]["H0_empirical_bits"], 4),
+        "H_uniform_codebook_bits": round(res["h0_codebook"]["H_uniform_codebook_bits"], 4),
+        "mdm16_H_X_given_S": round(mdm["H_theta_X_given_S_bits"], 4),
+        "mdm16_delta_h_X_given_S": round(mdm["delta_h_X_given_S_bits"], 4),
+        "mdm16_Delta_cal_X_given_S": (
+            None if mdm["Delta_cal_X_given_S_bits"] is None else round(mdm["Delta_cal_X_given_S_bits"], 4)
+        ),
+        "mlm15_delta_h_X_given_S": round(mlm["delta_h_X_given_S_bits"], 4),
+        "loo_delta_h_X_given_S": (
+            None if not isinstance(loo, Mapping) else round(float(loo["delta_h_X_given_S_bits"]), 4)
+        ),
+    }
+
+
+def _headline_from_joint_report(res: Mapping[str, Any]) -> dict[str, Any]:
+    dec = res["decomposition"]
+    return {
+        "run_id": res["run_id"],
+        "scale_id": res["scale_id"],
+        "objective": res["objective"],
+        "epoch": int(res.get("epoch", 0)),
+        "H0_empirical_bits": round(res["h0_codebook"]["H0_empirical_bits"], 4),
+        "H_uniform_codebook_bits": round(res["h0_codebook"]["H_uniform_codebook_bits"], 4),
+        "delta_h_univ_X_given_S": round(dec["delta_h_univ_X_given_S"], 4),
+        "delta_h_spec_X_given_S": (
+            None if dec["delta_h_spec_X_given_S"] is None else round(dec["delta_h_spec_X_given_S"], 4)
+        ),
+        "delta_h_res_X_given_S": round(dec["delta_h_res_X_given_S"], 4),
+        "Delta_cal_unseen_fold_X_given_S": (
+            None
+            if dec["Delta_cal_unseen_fold_X_given_S"] is None
+            else round(dec["Delta_cal_unseen_fold_X_given_S"], 4)
+        ),
+    }
+
+
+def _precompute_dplm2_shared_histogram(
+    args: argparse.Namespace,
+    *,
+    hist_out_path: Path,
+    device_str: str,
+) -> Path:
+    from src.capability.open_model_audit.evaluators import _resolve_dplm2_struct_tokenizer
+    from src.capability.unified.dplm2_adapter import (
+        STRUCT_CODEBOOK_SIZE,
+        STRUCT_VOCAB_OFFSET,
+        StructTokenizerEncoder,
+    )
+
+    shared_st = _resolve_dplm2_struct_tokenizer(
+        args.struct_tokenizer_path, model_root=args.model_root, ckpt_dir=None, device=device_str
+    )
+    if shared_st is None:
+        shared_st = StructTokenizerEncoder.from_pretrained(args.model_root, device=device_str)
+
+    if args.ref_cath_tgz is not None:
+        ref_coords = [
+            c
+            for _dom, _seq, c in sample_cath_s40_reference_backbones(
+                args.ref_cath_tgz, max_domains=int(args.ref_max_domains), seed=int(args.seed)
+            )
+        ]
+        ref_toks = [
+            np.asarray(shared_st.encode_backbone(c)["struct_token_ids"], dtype=np.int64) - STRUCT_VOCAB_OFFSET
+            for c in ref_coords
+        ]
+        h0_stats, ref_counts = compute_empirical_codebook_entropy(
+            np.concatenate(ref_toks, axis=0),
+            STRUCT_CODEBOOK_SIZE,
+            reference_source="cath_s40_natural_reference",
+            n_ref_domains=len(ref_toks),
+        )
+    else:
+        bundle = OpenAuditBundle(args.open_audit_bundle)
+        panel_recs = _select_panel_records(list(bundle.paired_3d_panel), int(args.max_panel_per_group))
+        nat_recs = [r for r in panel_recs if r.domain_group == "natural_cath_s40"]
+        src_recs = nat_recs if nat_recs else panel_recs
+        src_label = "paired_3d_panel_natural_cath_s40" if nat_recs else "paired_3d_panel_all"
+        ref_toks = [
+            np.asarray(
+                shared_st.encode_backbone(bundle.load_coords(r.coords_key))["struct_token_ids"],
+                dtype=np.int64,
+            )
+            - STRUCT_VOCAB_OFFSET
+            for r in src_recs
+        ]
+        h0_stats, ref_counts = compute_empirical_codebook_entropy(
+            np.concatenate(ref_toks, axis=0),
+            STRUCT_CODEBOOK_SIZE,
+            reference_source=src_label,
+            n_ref_domains=len(src_recs),
+        )
+
+    save_codebook_histogram(
+        hist_out_path,
+        h0_stats,
+        ref_counts,
+        tokenizer_id="dplm2_struct_tokenizer_lfq_8192",
+    )
+    del shared_st
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return hist_out_path
+
+
+def _run_esm3(
+    args: argparse.Namespace,
+    out_dir: Path,
+    *,
+    ctx: EvalDistContext,
+    device_str: str,
+) -> list[dict[str, Any]]:
     from src.capability.open_model_audit.evaluators import _load_esm3_evaluator
 
     bundle = OpenAuditBundle(args.open_audit_bundle)
@@ -359,10 +585,11 @@ def _run_esm3(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
 
     headlines: list[dict[str, Any]] = []
     for model_id in model_ids:
-        print(f"[track-bits] Loading ESM-3 {model_id} on {args.device} ({args.dtype}) ...", flush=True)
+        if ctx.is_rank0:
+            print(f"[track-bits] Loading ESM-3 {model_id} on {device_str} ({args.dtype}) ...", flush=True)
         ev = _load_esm3_evaluator(
             model_id,
-            device=args.device,
+            device=device_str,
             dtype=args.dtype,
             model_root=args.model_root,
         )
@@ -371,7 +598,7 @@ def _run_esm3(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
             panel_recs,
             coords_by_key,
             model_id=model_id,
-            device=args.device,
+            device=device_str,
             h0_stats=h0_pre,
             ref_backbones=ref_backbones,
             n_mdm_strata=int(args.n_mdm_strata),
@@ -381,15 +608,18 @@ def _run_esm3(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
             eval_temperature_calibration=not args.no_temp_cal,
             max_calibration_positions=int(args.max_cal_positions),
             eval_seed=int(args.seed),
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
         ref_counts = res.pop("_ref_counts", None)
         if args.save_ref_histogram_json is not None and ref_counts is not None:
-            save_codebook_histogram(
-                args.save_ref_histogram_json,
-                res["h0_codebook"],
-                ref_counts,
-                tokenizer_id="esm3_vqvae_4096",
-            )
+            if ctx.is_rank0:
+                save_codebook_histogram(
+                    args.save_ref_histogram_json,
+                    res["h0_codebook"],
+                    ref_counts,
+                    tokenizer_id="esm3_vqvae_4096",
+                )
             h0_pre = res["h0_codebook"]
 
         res["model"] = {
@@ -404,27 +634,13 @@ def _run_esm3(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
         assert_no_forbidden_infra_strings(res, label=f"track_bits_{model_id}")
 
         slug = model_id.replace("/", "_").replace(":", "_")
-        atomic_write_json_with_sha256(out_dir / f"track_bits_{slug}.json", res)
+        if ctx.is_rank0:
+            atomic_write_json_with_sha256(out_dir / f"track_bits_{slug}.json", res)
 
-        mdm = res["overall"]["mdm_16"]
-        mlm = res["overall"]["mlm_15"]
-        loo = res["overall"]["loo"]
-        hl = {
-            "model_id": model_id,
-            "family": "open_esm3",
-            "codebook_size": res["codebook_size"],
-            "H0_empirical_bits": round(res["h0_codebook"]["H0_empirical_bits"], 4),
-            "H_uniform_codebook_bits": round(res["h0_codebook"]["H_uniform_codebook_bits"], 4),
-            "mdm16_H_X_given_S": round(mdm["H_theta_X_given_S_bits"], 4),
-            "mdm16_delta_h_X_given_S": round(mdm["delta_h_X_given_S_bits"], 4),
-            "mdm16_Delta_cal_X_given_S": (
-                None if mdm["Delta_cal_X_given_S_bits"] is None else round(mdm["Delta_cal_X_given_S_bits"], 4)
-            ),
-            "mlm15_delta_h_X_given_S": round(mlm["delta_h_X_given_S_bits"], 4),
-            "loo_delta_h_X_given_S": round(loo["delta_h_X_given_S_bits"], 4),
-        }
+        hl = _headline_from_esm3_report(model_id, res)
         headlines.append(hl)
-        print(f"[track-bits] Finished {model_id}: {json.dumps(hl)}", flush=True)
+        if ctx.is_rank0:
+            print(f"[track-bits] Finished {model_id}: {json.dumps(hl)}", flush=True)
         del ev
         gc.collect()
         if torch.cuda.is_available():
@@ -432,7 +648,13 @@ def _run_esm3(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
     return headlines
 
 
-def _run_dplm2(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
+def _run_dplm2(
+    args: argparse.Namespace,
+    out_dir: Path,
+    *,
+    ctx: EvalDistContext,
+    device_str: str,
+) -> list[dict[str, Any]]:
     from src.capability.open_model_audit.evaluators import _resolve_dplm2_struct_tokenizer
     from src.capability.open_model_audit.metrics import count_model_parameters
     from src.capability.unified.dplm2_adapter import (
@@ -454,19 +676,22 @@ def _run_dplm2(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
             raise ValueError(f"Unknown DPLM-2 model {m_id!r}; expected one of {sorted(DPLM2_SPECS)}")
 
     shared_st = _resolve_dplm2_struct_tokenizer(
-        args.struct_tokenizer_path, model_root=args.model_root, ckpt_dir=None, device=args.device
+        args.struct_tokenizer_path, model_root=args.model_root, ckpt_dir=None, device=device_str
     )
     if shared_st is None:
-        shared_st = StructTokenizerEncoder.from_pretrained(args.model_root, device=args.device)
+        shared_st = StructTokenizerEncoder.from_pretrained(args.model_root, device=device_str)
     h0_shared = (
         load_codebook_histogram(args.ref_histogram_json, expected_codebook_size=DPLM2_STRUCT_CODEBOOK_SIZE)
         if args.ref_histogram_json is not None
         else None
     )
     ref_coords = (
-        [c for _dom, _seq, c in sample_cath_s40_reference_backbones(
-            args.ref_cath_tgz, max_domains=int(args.ref_max_domains), seed=int(args.seed)
-        )]
+        [
+            c
+            for _dom, _seq, c in sample_cath_s40_reference_backbones(
+                args.ref_cath_tgz, max_domains=int(args.ref_max_domains), seed=int(args.seed)
+            )
+        ]
         if (h0_shared is None and args.ref_cath_tgz is not None)
         else None
     )
@@ -474,12 +699,13 @@ def _run_dplm2(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
     headlines: list[dict[str, Any]] = []
     for model_id in model_ids:
         eff_dt = "bfloat16" if (model_id == "dplm2-3b" and args.dtype == "auto") else args.dtype
-        print(f"[track-bits] Loading DPLM-2 {model_id} on {args.device} ({eff_dt}) ...", flush=True)
+        if ctx.is_rank0:
+            print(f"[track-bits] Loading DPLM-2 {model_id} on {device_str} ({eff_dt}) ...", flush=True)
         adapter = load_dplm2_adapter(
             model_id,
             mode="struct_conditioned",
             model_root=args.model_root,
-            device=args.device,
+            device=device_str,
             dtype=eff_dt,
             struct_tokenizer=shared_st,
         )
@@ -497,11 +723,13 @@ def _run_dplm2(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
             eval_temperature_calibration=not args.no_temp_cal,
             max_calibration_positions=int(args.max_cal_positions),
             eval_seed=int(args.seed),
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
         ref_counts = res.pop("_ref_counts", None)
         if h0_shared is None:
             h0_shared = res["h0_codebook"]
-            if args.save_ref_histogram_json is not None and ref_counts is not None:
+            if args.save_ref_histogram_json is not None and ref_counts is not None and ctx.is_rank0:
                 save_codebook_histogram(
                     args.save_ref_histogram_json,
                     h0_shared,
@@ -524,30 +752,13 @@ def _run_dplm2(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
         assert_no_forbidden_infra_strings(res, label=f"track_bits_{model_id}")
 
         slug = model_id.replace("/", "_").replace(":", "_")
-        atomic_write_json_with_sha256(out_dir / f"track_bits_{slug}.json", res)
+        if ctx.is_rank0:
+            atomic_write_json_with_sha256(out_dir / f"track_bits_{slug}.json", res)
 
-        mdm = res["overall"]["mdm_16"]
-        mlm = res["overall"]["mlm_15"]
-        loo = res["overall"].get("loo")
-        hl = {
-            "model_id": model_id,
-            "family": "open_dplm2",
-            "is_bit": bool(adapter.spec.is_bit),
-            "codebook_size": res["codebook_size"],
-            "H0_empirical_bits": round(res["h0_codebook"]["H0_empirical_bits"], 4),
-            "H_uniform_codebook_bits": round(res["h0_codebook"]["H_uniform_codebook_bits"], 4),
-            "mdm16_H_X_given_S": round(mdm["H_theta_X_given_S_bits"], 4),
-            "mdm16_delta_h_X_given_S": round(mdm["delta_h_X_given_S_bits"], 4),
-            "mdm16_Delta_cal_X_given_S": (
-                None if mdm["Delta_cal_X_given_S_bits"] is None else round(mdm["Delta_cal_X_given_S_bits"], 4)
-            ),
-            "mlm15_delta_h_X_given_S": round(mlm["delta_h_X_given_S_bits"], 4),
-            "loo_delta_h_X_given_S": (
-                None if not isinstance(loo, Mapping) else round(float(loo["delta_h_X_given_S_bits"]), 4)
-            ),
-        }
+        hl = _headline_from_dplm2_report(model_id, res)
         headlines.append(hl)
-        print(f"[track-bits] Finished {model_id}: {json.dumps(hl)}", flush=True)
+        if ctx.is_rank0:
+            print(f"[track-bits] Finished {model_id}: {json.dumps(hl)}", flush=True)
         del adapter
         gc.collect()
         if torch.cuda.is_available():
@@ -555,7 +766,13 @@ def _run_dplm2(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
     return headlines
 
 
-def _run_joint_to_seq(args: argparse.Namespace, out_dir: Path) -> list[dict[str, Any]]:
+def _run_joint_to_seq(
+    args: argparse.Namespace,
+    out_dir: Path,
+    *,
+    ctx: EvalDistContext,
+    device_str: str,
+) -> list[dict[str, Any]]:
     bundle = Multimodal3DBundle(args.multimodal_bundle)
     splits = bundle.load_splits()
     train_store = splits["train"]
@@ -566,7 +783,7 @@ def _run_joint_to_seq(args: argparse.Namespace, out_dir: Path) -> list[dict[str,
     if not ckpt_paths:
         raise FileNotFoundError("No joint_to_seq checkpoints found to evaluate")
 
-    dev = torch.device(args.device)
+    dev = torch.device(device_str)
     max_tr = None if int(args.max_train_domains) <= 0 else int(args.max_train_domains)
     headlines: list[dict[str, Any]] = []
 
@@ -574,7 +791,11 @@ def _run_joint_to_seq(args: argparse.Namespace, out_dir: Path) -> list[dict[str,
         ckpt = torch.load(ckpt_path, map_location=dev, weights_only=False)
         spec = MultimodalRunSpec.from_dict(ckpt["run_spec"])
         if spec.mode != "joint_to_seq":
-            print(f"[track-bits] Skipping non-joint_to_seq checkpoint {ckpt_path.name} (mode={spec.mode})", flush=True)
+            if ctx.is_rank0:
+                print(
+                    f"[track-bits] Skipping non-joint_to_seq checkpoint {ckpt_path.name} (mode={spec.mode})",
+                    flush=True,
+                )
             continue
 
         model = MultiTrackProteinTransformer(
@@ -601,6 +822,8 @@ def _run_joint_to_seq(args: argparse.Namespace, out_dir: Path) -> list[dict[str,
             max_calibration_positions=int(args.max_cal_positions),
             eval_seed=int(args.seed),
             sequence_delta_h_by_split=seq_dh,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
         res["run_id"] = spec.run_id
         res["scale_id"] = spec.scale_id
@@ -612,29 +835,13 @@ def _run_joint_to_seq(args: argparse.Namespace, out_dir: Path) -> list[dict[str,
         res["created_utc"] = datetime.now(timezone.utc).isoformat()
         assert_no_forbidden_infra_strings(res, label=f"track_bits_{spec.run_id}")
 
-        atomic_write_json_with_sha256(out_dir / f"track_bits_{spec.run_id}.json", res)
+        if ctx.is_rank0:
+            atomic_write_json_with_sha256(out_dir / f"track_bits_{spec.run_id}.json", res)
 
-        dec = res["decomposition"]
-        hl = {
-            "run_id": spec.run_id,
-            "scale_id": spec.scale_id,
-            "objective": spec.objective,
-            "epoch": int(ckpt.get("epoch", 0)),
-            "H0_empirical_bits": round(res["h0_codebook"]["H0_empirical_bits"], 4),
-            "H_uniform_codebook_bits": round(res["h0_codebook"]["H_uniform_codebook_bits"], 4),
-            "delta_h_univ_X_given_S": round(dec["delta_h_univ_X_given_S"], 4),
-            "delta_h_spec_X_given_S": (
-                None if dec["delta_h_spec_X_given_S"] is None else round(dec["delta_h_spec_X_given_S"], 4)
-            ),
-            "delta_h_res_X_given_S": round(dec["delta_h_res_X_given_S"], 4),
-            "Delta_cal_unseen_fold_X_given_S": (
-                None
-                if dec["Delta_cal_unseen_fold_X_given_S"] is None
-                else round(dec["Delta_cal_unseen_fold_X_given_S"], 4)
-            ),
-        }
+        hl = _headline_from_joint_report(res)
         headlines.append(hl)
-        print(f"[track-bits] Finished {spec.run_id}: {json.dumps(hl)}", flush=True)
+        if ctx.is_rank0:
+            print(f"[track-bits] Finished {spec.run_id}: {json.dumps(hl)}", flush=True)
         del model, ckpt
         gc.collect()
         if torch.cuda.is_available():
@@ -642,29 +849,235 @@ def _run_joint_to_seq(args: argparse.Namespace, out_dir: Path) -> list[dict[str,
     return headlines
 
 
+def _dispatch_multi_gpu_track_bits(
+    args: argparse.Namespace,
+    raw_argv: Sequence[str],
+    out_dir: Path,
+    vis_gpus: list[str],
+) -> list[dict[str, Any]] | None:
+    """Dispatch >=2 model/checkpoint jobs across ``vis_gpus`` via ``run_multi_gpu_job_queue``."""
+    script_path = str(Path(__file__).resolve())
+    base_args = _strip_cli_flags(
+        raw_argv,
+        value_flags={
+            "--models",
+            "--checkpoints",
+            "--checkpoints-dir",
+            "--device",
+            "--gpus",
+            "--ref-histogram-json",
+            "--save-ref-histogram-json",
+            "--precompute-dplm2-ref-histogram-only",
+        },
+        bool_flags={"--no-multi-gpu", "--worker-no-summary"},
+    )
+
+    if args.family == "esm3":
+        model_ids = [m.strip() for m in args.models.split(",") if m.strip()] or ["esm3-sm-open-v1"]
+        if len(model_ids) < 2:
+            return None
+        hist_flags: list[str] = (
+            ["--ref-histogram-json", str(args.ref_histogram_json)] if args.ref_histogram_json is not None else []
+        )
+        run_multi_gpu_job_queue(
+            model_ids,
+            lambda _idx, m_id, gpu_tok: [
+                sys.executable,
+                script_path,
+                *base_args,
+                *hist_flags,
+                "--models",
+                str(m_id),
+                "--device",
+                _worker_device_for_slot(args.device, gpu_tok),
+                "--no-multi-gpu",
+                "--worker-no-summary",
+            ],
+            gpus=vis_gpus,
+            label="track-bits-esm3",
+        )
+        headlines: list[dict[str, Any]] = []
+        for m_id in model_ids:
+            slug = m_id.replace("/", "_").replace(":", "_")
+            doc = json.loads((out_dir / f"track_bits_{slug}.json").read_text(encoding="utf-8"))
+            headlines.append(_headline_from_esm3_report(m_id, doc))
+        return headlines
+
+    if args.family == "dplm2":
+        from src.capability.unified.dplm2_adapter import DPLM2_SPECS
+
+        model_ids = (
+            [m.strip() for m in args.models.split(",") if m.strip()]
+            or ["dplm2-150m", "dplm2-650m", "dplm2-bit-650m", "dplm2-3b"]
+        )
+        for m_id in model_ids:
+            if m_id not in DPLM2_SPECS:
+                raise ValueError(f"Unknown DPLM-2 model {m_id!r}; expected one of {sorted(DPLM2_SPECS)}")
+        if len(model_ids) < 2:
+            return None
+
+        temp_hist_path: Path | None = None
+        if args.ref_histogram_json is not None:
+            shared_hist_path = args.ref_histogram_json.resolve()
+        else:
+            if args.save_ref_histogram_json is not None:
+                shared_hist_path = args.save_ref_histogram_json.resolve()
+            else:
+                temp_hist_path = out_dir / "_shared_dplm2_ref_histogram.tmp.json"
+                shared_hist_path = temp_hist_path
+            print(f"[track-bits] Precomputing shared DPLM-2 H_0(X) histogram -> {shared_hist_path} ...", flush=True)
+            run_multi_gpu_job_queue(
+                [shared_hist_path],
+                lambda _idx, hp, gpu_tok: [
+                    sys.executable,
+                    script_path,
+                    *base_args,
+                    "--precompute-dplm2-ref-histogram-only",
+                    str(hp),
+                    "--device",
+                    _worker_device_for_slot(args.device, gpu_tok),
+                    "--no-multi-gpu",
+                    "--worker-no-summary",
+                ],
+                gpus=vis_gpus[:1],
+                label="track-bits-dplm2-h0",
+            )
+
+        try:
+            run_multi_gpu_job_queue(
+                model_ids,
+                lambda _idx, m_id, gpu_tok: [
+                    sys.executable,
+                    script_path,
+                    *base_args,
+                    "--ref-histogram-json",
+                    str(shared_hist_path),
+                    "--models",
+                    str(m_id),
+                    "--device",
+                    _worker_device_for_slot(args.device, gpu_tok),
+                    "--no-multi-gpu",
+                    "--worker-no-summary",
+                ],
+                gpus=vis_gpus,
+                label="track-bits-dplm2",
+            )
+            headlines = []
+            for m_id in model_ids:
+                slug = m_id.replace("/", "_").replace(":", "_")
+                doc = json.loads((out_dir / f"track_bits_{slug}.json").read_text(encoding="utf-8"))
+                headlines.append(_headline_from_dplm2_report(m_id, doc))
+            return headlines
+        finally:
+            if temp_hist_path is not None:
+                for p_tmp in (temp_hist_path, temp_hist_path.with_name(temp_hist_path.name + ".sha256")):
+                    if p_tmp.exists():
+                        p_tmp.unlink()
+
+    if args.family == "joint_to_seq":
+        ckpt_paths = _discover_joint_checkpoints(args)
+        if not ckpt_paths:
+            raise FileNotFoundError("No joint_to_seq checkpoints found to evaluate")
+        valid_jobs: list[tuple[Path, str]] = []
+        for cp in ckpt_paths:
+            meta = torch.load(cp, map_location="cpu", weights_only=False)
+            spec = MultimodalRunSpec.from_dict(meta["run_spec"])
+            del meta
+            if spec.mode != "joint_to_seq":
+                print(f"[track-bits] Skipping non-joint_to_seq checkpoint {cp.name} (mode={spec.mode})", flush=True)
+                continue
+            valid_jobs.append((cp.resolve(), spec.run_id))
+        if len(valid_jobs) < 2:
+            return None
+
+        run_multi_gpu_job_queue(
+            valid_jobs,
+            lambda _idx, item, gpu_tok: [
+                sys.executable,
+                script_path,
+                *base_args,
+                "--checkpoints",
+                str(item[0]),
+                "--device",
+                _worker_device_for_slot(args.device, gpu_tok),
+                "--no-multi-gpu",
+                "--worker-no-summary",
+            ],
+            gpus=vis_gpus,
+            label="track-bits-joint-to-seq",
+        )
+        headlines = []
+        for _cp, run_id in valid_jobs:
+            doc = json.loads((out_dir / f"track_bits_{run_id}.json").read_text(encoding="utf-8"))
+            headlines.append(_headline_from_joint_report(doc))
+        return headlines
+
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parse_args(raw_argv)
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    if args.family == "esm3":
-        headlines = _run_esm3(args, out_dir)
-    elif args.family == "dplm2":
-        headlines = _run_dplm2(args, out_dir)
-    elif args.family == "joint_to_seq":
-        headlines = _run_joint_to_seq(args, out_dir)
-    else:
-        raise ValueError(f"Unsupported family {args.family!r}")
+    if args.precompute_dplm2_ref_histogram_only is not None:
+        _precompute_dplm2_shared_histogram(
+            args,
+            hist_out_path=args.precompute_dplm2_ref_histogram_only.resolve(),
+            device_str=args.device,
+        )
+        return 0
 
-    summary = {
-        "schema": MULTIMODAL_TRACK_BITS_SCHEMA,
-        "family": args.family,
-        "n_evaluated": len(headlines),
-        "created_utc": datetime.now(timezone.utc).isoformat(),
-        "models": headlines,
-    }
-    assert_no_forbidden_infra_strings(summary, label="track_bits_summary")
-    atomic_write_json_with_sha256(out_dir / f"track_bits_summary_{args.family}.json", summary)
+    vis_gpus = _resolve_multi_gpu_slots(args, raw_argv)
+    if len(vis_gpus) >= 2:
+        queued_headlines = _dispatch_multi_gpu_track_bits(args, raw_argv, out_dir, vis_gpus)
+        if queued_headlines is not None:
+            if not args.worker_no_summary:
+                summary = {
+                    "schema": MULTIMODAL_TRACK_BITS_SCHEMA,
+                    "family": args.family,
+                    "n_evaluated": len(queued_headlines),
+                    "created_utc": datetime.now(timezone.utc).isoformat(),
+                    "models": queued_headlines,
+                }
+                assert_no_forbidden_infra_strings(summary, label="track_bits_summary")
+                atomic_write_json_with_sha256(out_dir / f"track_bits_summary_{args.family}.json", summary)
+            return 0
+        # Single-model job with >=2 real GPUs: autospawn DDP torchrun across all visible GPUs.
+        if not str(args.device).strip().lower().startswith("cpu") and all(g not in ("", "-1") for g in vis_gpus):
+            rc = maybe_autospawn_torchrun(raw_argv, script_path=__file__)
+            if rc is not None:
+                return rc
+
+    explicit_dev = _extract_cli_flag(raw_argv, "--device")
+    ctx, dist_dev, owns_pg = init_standalone_eval_dist(
+        preferred_device=args.device if explicit_dev is not None else None
+    )
+    eff_device_str = str(dist_dev) if ctx.world_size > 1 else args.device
+
+    try:
+        if args.family == "esm3":
+            headlines = _run_esm3(args, out_dir, ctx=ctx, device_str=eff_device_str)
+        elif args.family == "dplm2":
+            headlines = _run_dplm2(args, out_dir, ctx=ctx, device_str=eff_device_str)
+        elif args.family == "joint_to_seq":
+            headlines = _run_joint_to_seq(args, out_dir, ctx=ctx, device_str=eff_device_str)
+        else:
+            raise ValueError(f"Unsupported family {args.family!r}")
+
+        if ctx.is_rank0 and not args.worker_no_summary:
+            summary = {
+                "schema": MULTIMODAL_TRACK_BITS_SCHEMA,
+                "family": args.family,
+                "n_evaluated": len(headlines),
+                "created_utc": datetime.now(timezone.utc).isoformat(),
+                "models": headlines,
+            }
+            assert_no_forbidden_infra_strings(summary, label="track_bits_summary")
+            atomic_write_json_with_sha256(out_dir / f"track_bits_summary_{args.family}.json", summary)
+    finally:
+        cleanup_standalone_eval_dist(owns_pg)
     return 0
 
 

@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -42,6 +43,10 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.capability.distributed_eval import (  # noqa: E402
+    resolve_visible_gpu_ids,
+    run_multi_gpu_job_queue,
+)
 from src.capability.supply_demand.corpus import (  # noqa: E402
     AnnotatedSequence,
     atomic_write_json_with_sha256,
@@ -421,7 +426,11 @@ def evaluate_s2_3_checkpoints(
     equal_splits_dir: Path,
     out_eval_json: Path,
     include_m2000_milestones: bool = True,
-    device: str = "cuda:0",
+    device: str = "auto",
+    gpus: str = "",
+    no_multi_gpu: bool = False,
+    shard_index: int = 0,
+    num_shards: int = 1,
     batch_size: int = 256,
     n_draws: int = NUM_EVAL_STRATA,
     loo_probes: int = DEFAULT_LOO_PROBES,
@@ -429,13 +438,140 @@ def evaluate_s2_3_checkpoints(
 ) -> dict[str, Any]:
     """Forward-evaluate all 12 M=256 + 3 M=2000 final checkpoints (plus M=2000 milestones)."""
     t0 = time.perf_counter()
-    dev = torch.device(device)
-    if dev.type == "cuda" and dev.index is not None:
-        torch.cuda.set_device(dev.index)
 
     splits_manifest = json.loads(
         (equal_splits_dir / "equal_backbone_splits_manifest.json").read_text(encoding="utf-8")
     )
+
+    s2b_ckpts = sorted(s2b_checkpoints_dir.glob("s2b_t*_final.pt"))
+    m2k_final_ckpts = sorted(m2000_checkpoints_dir.glob("p2_knob3_m2000_*_final.pt"))
+    if len(s2b_ckpts) != 12:
+        raise FileNotFoundError(
+            f"Expected 12 s2b_t*_final.pt checkpoints in {s2b_checkpoints_dir}, found {len(s2b_ckpts)}"
+        )
+    if len(m2k_final_ckpts) != 3:
+        raise FileNotFoundError(
+            f"Expected 3 p2_knob3_m2000_*_final.pt checkpoints in {m2000_checkpoints_dir}, found {len(m2k_final_ckpts)}"
+        )
+    ms_ckpts = (
+        sorted(m2000_checkpoints_dir.glob("p2_knob3_m2000_*_e0*.pt"))
+        if include_m2000_milestones
+        else []
+    )
+    final_list = list(s2b_ckpts) + list(m2k_final_ckpts)
+    all_work_items: list[tuple[Path, bool]] = [
+        *((p, False) for p in final_list),
+        *((p, True) for p in ms_ckpts),
+    ]
+
+    gpu_ids = resolve_visible_gpu_ids(gpus or None)
+    if (
+        int(num_shards) == 1
+        and not no_multi_gpu
+        and os.environ.get("PLM_DISABLE_AUTOSPAWN", "0") != "1"
+        and str(device).strip().lower() in ("", "auto")
+        and len(gpu_ids) >= 2
+        and len(all_work_items) >= 2
+    ):
+        n_shards = min(len(gpu_ids), len(all_work_items))
+        out_eval_json = out_eval_json.resolve()
+        out_eval_json.parent.mkdir(parents=True, exist_ok=True)
+        script_path = str(Path(__file__).resolve())
+        shard_paths = [
+            out_eval_json.with_name(f".{out_eval_json.stem}.shard_{s}_of_{n_shards}.json")
+            for s in range(n_shards)
+        ]
+
+        def _build_shard_cmd(_idx: int, s_idx: int, _gpu_tok: str) -> list[str]:
+            cmd = [
+                sys.executable,
+                script_path,
+                "--mode",
+                "eval_checkpoints",
+                "--stage2-bundle-dir",
+                str(stage2_bundle_dir),
+                "--knob3-m2000-bundle-dir",
+                str(knob3_m2000_bundle_dir),
+                "--equal-splits-dir",
+                str(equal_splits_dir),
+                "--s2b-checkpoints-dir",
+                str(s2b_checkpoints_dir),
+                "--m2000-checkpoints-dir",
+                str(m2000_checkpoints_dir),
+                "--out-eval-json",
+                str(shard_paths[s_idx]),
+                "--device",
+                "auto",
+                "--batch-size",
+                str(batch_size),
+                "--n-draws",
+                str(n_draws),
+                "--loo-probes",
+                str(loo_probes),
+                "--shard-index",
+                str(s_idx),
+                "--num-shards",
+                str(n_shards),
+                "--no-multi-gpu",
+            ]
+            if not include_m2000_milestones:
+                cmd.append("--skip-m2000-milestones")
+            if git_commit:
+                cmd.extend(["--git-commit", str(git_commit)])
+            return cmd
+
+        try:
+            run_multi_gpu_job_queue(
+                list(range(n_shards)),
+                _build_shard_cmd,
+                gpus=gpu_ids[:n_shards],
+                label="s2-3-equal-backbone-eval",
+            )
+            shard_docs = [json.loads(sp.read_text(encoding="utf-8")) for sp in shard_paths]
+        finally:
+            for sp in shard_paths:
+                sp.unlink(missing_ok=True)
+                sp.with_name(f"{sp.name}.sha256").unlink(missing_ok=True)
+
+        final_order = {p.name: idx for idx, p in enumerate(final_list)}
+        ms_order = {p.name: idx for idx, p in enumerate(ms_ckpts)}
+        merged_finals: list[dict[str, Any]] = []
+        merged_milestones: list[dict[str, Any]] = []
+        for doc in shard_docs:
+            merged_finals.extend(doc.get("final_models", []))
+            merged_milestones.extend(doc.get("m2000_milestones", []))
+
+        merged_finals.sort(
+            key=lambda r: final_order.get(str(r.get("checkpoint_file", "")), 0)
+        )
+        merged_milestones.sort(
+            key=lambda r: ms_order.get(str(r.get("checkpoint_file", "")), 0)
+        )
+
+        payload = {
+            "schema": EVAL_RECEIPTS_SCHEMA,
+            "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "git_commit": git_commit or "staged_remote",
+            "bundle_sha256": splits_manifest["bundle_sha256"],
+            "shard_index": 0,
+            "num_shards": 1,
+            "n_final_models_evaluated": len(merged_finals),
+            "n_m2000_milestones_evaluated": len(merged_milestones),
+            "final_models": merged_finals,
+            "m2000_milestones": merged_milestones,
+            "total_wall_sec": round(time.perf_counter() - t0, 2),
+        }
+        assert_no_forbidden_infra_strings(payload, label=EVAL_RECEIPTS_SCHEMA)
+        atomic_write_json_with_sha256(out_eval_json, payload)
+        return payload
+
+    dev = (
+        torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        if str(device).strip().lower() in ("", "auto")
+        else torch.device(device)
+    )
+    if dev.type == "cuda" and dev.index is not None:
+        torch.cuda.set_device(dev.index)
 
     # Preload stores by arm_id
     stores_by_arm: dict[str, dict[str, PackedSequenceStore]] = {}
@@ -478,17 +614,6 @@ def evaluate_s2_3_checkpoints(
             knob3_m2000_bundle_dir / f"splits/eval_unseen_fold_{M2000_ARM}.npz"
         )[0],
     }
-
-    s2b_ckpts = sorted(s2b_checkpoints_dir.glob("s2b_t*_final.pt"))
-    m2k_final_ckpts = sorted(m2000_checkpoints_dir.glob("p2_knob3_m2000_*_final.pt"))
-    if len(s2b_ckpts) != 12:
-        raise FileNotFoundError(
-            f"Expected 12 s2b_t*_final.pt checkpoints in {s2b_checkpoints_dir}, found {len(s2b_ckpts)}"
-        )
-    if len(m2k_final_ckpts) != 3:
-        raise FileNotFoundError(
-            f"Expected 3 p2_knob3_m2000_*_final.pt checkpoints in {m2000_checkpoints_dir}, found {len(m2k_final_ckpts)}"
-        )
 
     def _eval_ckpt(ckpt_path: Path, *, is_milestone: bool = False) -> dict[str, Any]:
         t_c = time.perf_counter()
@@ -609,30 +734,35 @@ def evaluate_s2_3_checkpoints(
             "eval_wall_sec": round(time.perf_counter() - t_c, 2),
         }
 
-    final_evals: list[dict[str, Any]] = []
-    for ckpt_p in s2b_ckpts + m2k_final_ckpts:
-        row = _eval_ckpt(ckpt_p, is_milestone=False)
-        final_evals.append(row)
-        print(
-            f"[s2.3-eval] {row['run_id']} (E={row['epoch']}): "
-            f"H_train_legacy={row['splits']['train_legacy_sub']['bits_per_res']:.4f} -> "
-            f"H_train_equal={row['splits']['train_equal_backbones']['bits_per_res']:.4f}, "
-            f"H_hom={row['splits']['unseen_homolog']['bits_per_res']:.4f} ({row['eval_wall_sec']}s)",
-            flush=True,
-        )
+    eff_num_shards = max(1, int(num_shards))
+    eff_shard_idx = int(shard_index)
+    if not (0 <= eff_shard_idx < eff_num_shards):
+        raise ValueError(f"shard_index={eff_shard_idx} out of range [0, {eff_num_shards})")
 
+    selected_items = all_work_items[eff_shard_idx::eff_num_shards]
+    final_evals: list[dict[str, Any]] = []
     milestone_evals: list[dict[str, Any]] = []
-    if include_m2000_milestones:
-        ms_ckpts = sorted(m2000_checkpoints_dir.glob("p2_knob3_m2000_*_e0*.pt"))
-        for ckpt_p in ms_ckpts:
-            row = _eval_ckpt(ckpt_p, is_milestone=True)
+    for ckpt_p, is_ms in selected_items:
+        row = _eval_ckpt(ckpt_p, is_milestone=is_ms)
+        if is_ms:
             milestone_evals.append(row)
+        else:
+            final_evals.append(row)
+            print(
+                f"[s2.3-eval] {row['run_id']} (E={row['epoch']}): "
+                f"H_train_legacy={row['splits']['train_legacy_sub']['bits_per_res']:.4f} -> "
+                f"H_train_equal={row['splits']['train_equal_backbones']['bits_per_res']:.4f}, "
+                f"H_hom={row['splits']['unseen_homolog']['bits_per_res']:.4f} ({row['eval_wall_sec']}s)",
+                flush=True,
+            )
 
     payload = {
         "schema": EVAL_RECEIPTS_SCHEMA,
         "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "git_commit": git_commit or "staged_remote",
         "bundle_sha256": splits_manifest["bundle_sha256"],
+        "shard_index": eff_shard_idx,
+        "num_shards": eff_num_shards,
         "n_final_models_evaluated": len(final_evals),
         "n_m2000_milestones_evaluated": len(milestone_evals),
         "final_models": final_evals,
@@ -952,7 +1082,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         / "results/extensions/supply_demand_phase2_20261128/s2_3_equal_256backbone_train_eval_summary.json",
     )
     p.add_argument("--skip-m2000-milestones", action="store_true")
-    p.add_argument("--device", type=str, default="cuda:0")
+    p.add_argument("--device", type=str, default="auto")
+    p.add_argument(
+        "--gpus",
+        type=str,
+        default="",
+        help="Comma-separated GPU IDs for automatic multi-GPU checkpoint sharding.",
+    )
+    p.add_argument(
+        "--no-multi-gpu",
+        action="store_true",
+        help="Disable automatic multi-GPU checkpoint sharding when >=2 GPUs are visible.",
+    )
+    p.add_argument("--shard-index", type=int, default=0)
+    p.add_argument("--num-shards", type=int, default=1)
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--n-draws", type=int, default=NUM_EVAL_STRATA)
     p.add_argument("--loo-probes", type=int, default=DEFAULT_LOO_PROBES)
@@ -992,6 +1135,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_eval_json=args.out_eval_json,
             include_m2000_milestones=not args.skip_m2000_milestones,
             device=args.device,
+            gpus=args.gpus,
+            no_multi_gpu=args.no_multi_gpu,
+            shard_index=args.shard_index,
+            num_shards=args.num_shards,
             batch_size=args.batch_size,
             n_draws=args.n_draws,
             loo_probes=args.loo_probes,

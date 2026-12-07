@@ -19,9 +19,13 @@ Executes sharded, resumable evaluation across sequence-identity strata (``>=70%`
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import shutil
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
@@ -29,12 +33,18 @@ if str(REPO_ROOT) not in sys.path:
 
 import torch
 
+from src.capability.distributed_eval import (
+    resolve_visible_gpu_ids,
+    run_multi_gpu_job_queue,
+)
 from src.capability.supply_demand.generation_eval import (
     DEFAULT_AF3_BUCKETS,
     DEFAULT_AF3_MODEL_DIR,
     DEFAULT_AF3_PYTHON,
     DEFAULT_AF3_SCRIPT,
     AF3RunnerConfig,
+    is_canonical_aa20,
+    run_af3_single_sequence_batch,
 )
 from src.capability.supply_demand.memory_trap_eval import (
     SEALED_8_DOMAINS,
@@ -84,6 +94,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--precision", type=str, default="bf16", choices=["bf16", "fp32_strict"])
     p.add_argument("--seed", type=int, default=20261129)
+    p.add_argument(
+        "--gpus",
+        type=str,
+        default="",
+        help="Comma-separated GPU IDs for automatic multi-GPU shard workers.",
+    )
+    p.add_argument(
+        "--no-multi-gpu",
+        action="store_true",
+        help="Disable automatic multi-GPU shard spawning when >=2 GPUs are visible.",
+    )
+    p.add_argument(
+        "--shard-work-only",
+        action="store_true",
+        help="Internal flag for spawned shard workers (skips final summary aggregation).",
+    )
     p.add_argument("--device", type=str, default="")
     p.add_argument("--worker-rank", type=int, default=0)
     p.add_argument("--num-workers", type=int, default=1)
@@ -125,8 +151,80 @@ def _discover_checkpoints(args: argparse.Namespace) -> list[Path]:
     return found
 
 
+def _merge_af3_shard_receipts(af3_dir: Path, n_workers: int) -> int:
+    """Merge ``af3_scores_rank*.jsonl`` shard receipts cleanly into ``af3_scores.jsonl``."""
+    af3_dir.mkdir(parents=True, exist_ok=True)
+    merged: dict[str, dict[str, Any]] = {}
+    master = af3_dir / "af3_scores.jsonl"
+    sources = [master, *[af3_dir / f"af3_scores_rank{r}.jsonl" for r in range(n_workers)]]
+    for src in sources:
+        if not src.is_file():
+            continue
+        for line in src.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            sid = str(row.get("seq_id") or "")
+            if sid:
+                merged[sid] = row
+    if merged:
+        tmp = master.with_name(f".{master.name}.tmp-{os.getpid()}")
+        tmp.write_text(
+            "".join(json.dumps(merged[k], sort_keys=True) + "\n" for k in sorted(merged.keys())),
+            encoding="utf-8",
+        )
+        os.replace(tmp, master)
+    return len(merged)
+
+
+def _build_common_worker_flags(args: argparse.Namespace) -> list[str]:
+    flags = [
+        "--assets-root",
+        str(args.assets_root),
+        "--exp42-models",
+        str(args.exp42_models),
+        "--exp42-arms",
+        str(args.exp42_arms),
+        "--exp42-max-per-cell",
+        str(args.exp42_max_per_cell),
+        "--domains",
+        str(args.domains),
+        "--n-per-stratum-target",
+        str(args.n_per_stratum_target),
+        "--keep-fractions",
+        str(args.keep_fractions),
+        "--identity-reference",
+        str(args.identity_reference),
+        "--batch-size",
+        str(args.batch_size),
+        "--precision",
+        str(args.precision),
+        "--seed",
+        str(args.seed),
+        "--af3-python",
+        str(args.af3_python),
+        "--af3-script",
+        str(args.af3_script),
+        "--af3-model-dir",
+        str(args.af3_model_dir),
+        "--af3-num-diffusion-samples",
+        str(args.af3_num_diffusion_samples),
+        "--af3-buckets",
+        str(args.af3_buckets),
+    ]
+    if args.af3_jax_cache_dir is not None:
+        flags.extend(["--af3-jax-cache-dir", str(args.af3_jax_cache_dir)])
+    if args.af3_num_recycles is not None:
+        flags.extend(["--af3-num-recycles", str(args.af3_num_recycles)])
+    if args.no_resume:
+        flags.append("--no-resume")
+    return flags
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
     if args.device:
         device = torch.device(args.device)
     elif torch.cuda.is_available():
@@ -158,9 +256,173 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     t0 = time.perf_counter()
+    candidates_jsonl = out_dir / "candidates_pre_af3.jsonl"
+
+    if args.shard_work_only and int(args.num_workers) > 1 and candidates_jsonl.is_file():
+        all_cands = [
+            json.loads(line)
+            for line in candidates_jsonl.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        aligned_for_af3 = [
+            {"seq_id": r["seq_id"], "sequence": r["sequence"]}
+            for r in all_cands
+            if r.get("aligned") is True and is_canonical_aa20(str(r.get("sequence") or ""))
+        ]
+        run_af3_single_sequence_batch(
+            aligned_for_af3,
+            work_dir=out_dir / "af3",
+            config=af3_cfg,
+            worker_rank=int(args.worker_rank),
+            num_workers=int(args.num_workers),
+            execute_af3=bool(args.execute_af3),
+        )
+        return 0
+
+    gpu_ids = resolve_visible_gpu_ids(args.gpus or None)
+    use_multi_gpu = (
+        not args.shard_work_only
+        and not args.no_multi_gpu
+        and os.environ.get("PLM_DISABLE_AUTOSPAWN", "0") != "1"
+        and int(args.num_workers) == 1
+        and not args.device
+        and len(gpu_ids) >= 2
+    )
+    if use_multi_gpu:
+        script_path = str(Path(__file__).resolve())
+        common_flags = _build_common_worker_flags(args)
+
+        # Phase 1: Ensure candidates_pre_af3.jsonl is built (parallelizing across checkpoints if >=2)
+        if args.no_resume or not candidates_jsonl.is_file():
+            if len(ckpts) >= 2:
+                shard_root = out_dir / ".memory_trap_cand_shards"
+                shutil.rmtree(shard_root, ignore_errors=True)
+                shard_root.mkdir(parents=True, exist_ok=True)
+
+                def _build_cand_cmd(idx: int, ckpt_p: Path, _gpu_tok: str) -> list[str]:
+                    s_dir = shard_root / f"shard_{idx:03d}"
+                    cmd = [
+                        sys.executable,
+                        script_path,
+                        *common_flags,
+                        "--out-dir",
+                        str(s_dir),
+                        "--checkpoint",
+                        str(ckpt_p),
+                        "--no-multi-gpu",
+                        "--shard-work-only",
+                    ]
+                    if args.skip_exp42_pools or idx > 0:
+                        cmd.append("--skip-exp42-pools")
+                    return cmd
+
+                run_multi_gpu_job_queue(
+                    ckpts,
+                    _build_cand_cmd,
+                    gpus=gpu_ids,
+                    label="memory-trap-candidates",
+                )
+                merged_lines: list[str] = []
+                for idx in range(len(ckpts)):
+                    sc_file = shard_root / f"shard_{idx:03d}" / "candidates_pre_af3.jsonl"
+                    if sc_file.is_file():
+                        for ln in sc_file.read_text(encoding="utf-8").splitlines():
+                            if ln.strip():
+                                merged_lines.append(ln + "\n")
+                tmp_c = candidates_jsonl.with_name(f".{candidates_jsonl.name}.tmp-{os.getpid()}")
+                tmp_c.write_text("".join(merged_lines), encoding="utf-8")
+                os.replace(tmp_c, candidates_jsonl)
+                shutil.rmtree(shard_root, ignore_errors=True)
+            else:
+                run_memory_trap_pipeline(
+                    repo_root=Path(args.assets_root),
+                    out_dir=out_dir,
+                    controlled_checkpoints=ckpts,
+                    include_exp42_pools=not bool(args.skip_exp42_pools),
+                    exp42_models=exp42_models,
+                    exp42_arms=exp42_arms,
+                    exp42_max_per_cell=max_cell,
+                    domains=domains,
+                    n_per_stratum_target=args.n_per_stratum_target,
+                    keep_fractions=keep_fracs,
+                    identity_reference=args.identity_reference,
+                    batch_size=args.batch_size,
+                    precision=args.precision,
+                    seed=args.seed,
+                    device=device,
+                    af3_config=af3_cfg,
+                    execute_af3=False,
+                    worker_rank=0,
+                    num_workers=1,
+                    resume=not bool(args.no_resume),
+                )
+
+        # Phase 2: Spawn N_GPU AF3 / staging shard workers via run_multi_gpu_job_queue
+        n_gpu = len(gpu_ids)
+
+        def _build_af3_shard_cmd(_idx: int, rank: int, _gpu_tok: str) -> list[str]:
+            cmd = [
+                sys.executable,
+                script_path,
+                *common_flags,
+                "--out-dir",
+                str(out_dir),
+                "--worker-rank",
+                str(rank),
+                "--num-workers",
+                str(n_gpu),
+                "--af3-gpu-device",
+                "0",
+                "--no-multi-gpu",
+                "--shard-work-only",
+            ]
+            if args.skip_exp42_pools:
+                cmd.append("--skip-exp42-pools")
+            if args.execute_af3:
+                cmd.append("--execute-af3")
+            return cmd
+
+        run_multi_gpu_job_queue(
+            list(range(n_gpu)),
+            _build_af3_shard_cmd,
+            gpus=gpu_ids,
+            label="memory-trap-shards",
+        )
+        _merge_af3_shard_receipts(out_dir / "af3", n_gpu)
+
+        summary = run_memory_trap_pipeline(
+            repo_root=Path(args.assets_root),
+            out_dir=out_dir,
+            controlled_checkpoints=ckpts,
+            include_exp42_pools=not bool(args.skip_exp42_pools),
+            exp42_models=exp42_models,
+            exp42_arms=exp42_arms,
+            exp42_max_per_cell=max_cell,
+            domains=domains,
+            n_per_stratum_target=args.n_per_stratum_target,
+            keep_fractions=keep_fracs,
+            identity_reference=args.identity_reference,
+            batch_size=args.batch_size,
+            precision=args.precision,
+            seed=args.seed,
+            device=device,
+            af3_config=af3_cfg,
+            execute_af3=False,
+            worker_rank=0,
+            num_workers=1,
+            resume=True,
+        )
+        print(
+            f"[run_memory_trap_eval] evaluated {summary['n_candidates_aligned']} aligned candidates "
+            f"({summary['stratum_counts']}) across {n_gpu} shard workers in {time.perf_counter() - t0:.1f}s -> "
+            f"{out_dir / 'memory_trap_summary.json'}",
+            flush=True,
+        )
+        return 0
+
     summary = run_memory_trap_pipeline(
         repo_root=Path(args.assets_root),
-        out_dir=Path(args.out_dir),
+        out_dir=out_dir,
         controlled_checkpoints=ckpts,
         include_exp42_pools=not bool(args.skip_exp42_pools),
         exp42_models=exp42_models,
@@ -175,7 +437,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         device=device,
         af3_config=af3_cfg,
-        execute_af3=bool(args.execute_af3),
+        execute_af3=bool(args.execute_af3 and not args.shard_work_only),
         worker_rank=args.worker_rank,
         num_workers=args.num_workers,
         resume=not bool(args.no_resume),
@@ -183,7 +445,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"[run_memory_trap_eval] evaluated {summary['n_candidates_aligned']} aligned candidates "
         f"({summary['stratum_counts']}) in {time.perf_counter() - t0:.1f}s -> "
-        f"{Path(args.out_dir) / 'memory_trap_summary.json'}",
+        f"{out_dir / 'memory_trap_summary.json'}",
         flush=True,
     )
     return 0

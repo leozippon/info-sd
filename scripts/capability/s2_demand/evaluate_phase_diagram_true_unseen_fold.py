@@ -52,6 +52,10 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.capability.supply_demand.build_family_diversity_m4096_bundle import (  # noqa: E402
     fit_family_diversity_scaling,
 )
+from src.capability.distributed_eval import (  # noqa: E402
+    resolve_visible_gpu_ids,
+    run_multi_gpu_job_queue,
+)
 from src.capability.supply_demand.corpus import (  # noqa: E402
     AA20_SET,
     THREE_TO_ONE,
@@ -1526,7 +1530,9 @@ def evaluate_d5m_saved_checkpoints(
     d5m_bundle_dir: Path,
     holdout_dir: Path,
     out_eval_json: Path,
-    device: str = "cuda:0",
+    device: str = "auto",
+    gpus: str = "",
+    no_multi_gpu: bool = False,
     batch_size: int = 256,
     n_draws: int = NUM_EVAL_STRATA,
     loo_probes: int = DEFAULT_LOO_PROBES,
@@ -1536,13 +1542,108 @@ def evaluate_d5m_saved_checkpoints(
 ) -> dict[str, Any]:
     """Run forward evaluation on persisted `D = 5M` (`p2_mdiv_*_final.pt`) checkpoints."""
     t0 = time.perf_counter()
-    dev = torch.device(device)
-    if dev.type == "cuda" and dev.index is not None:
-        torch.cuda.set_device(dev.index)
-
     audit_manifest = json.loads(
         (holdout_dir / "true_unseen_fold_audit_manifest.json").read_text(encoding="utf-8")
     )
+
+    ckpt_files = sorted(checkpoints_dir.glob("p2_mdiv_*_final.pt"))
+    if not ckpt_files:
+        raise FileNotFoundError(f"No p2_mdiv_*_final.pt checkpoints found in {checkpoints_dir}")
+
+    gpu_ids = resolve_visible_gpu_ids(gpus or None)
+    if (
+        int(num_shards) == 1
+        and not no_multi_gpu
+        and os.environ.get("PLM_DISABLE_AUTOSPAWN", "0") != "1"
+        and str(device).strip().lower() in ("", "auto")
+        and len(gpu_ids) >= 2
+        and len(ckpt_files) >= 2
+    ):
+        n_shards = min(len(gpu_ids), len(ckpt_files))
+        out_eval_json = out_eval_json.resolve()
+        out_eval_json.parent.mkdir(parents=True, exist_ok=True)
+        script_path = str(Path(__file__).resolve())
+        shard_paths = [
+            out_eval_json.with_name(f".{out_eval_json.stem}.shard_{s}_of_{n_shards}.json")
+            for s in range(n_shards)
+        ]
+
+        def _build_shard_cmd(_idx: int, s_idx: int, _gpu_tok: str) -> list[str]:
+            cmd = [
+                sys.executable,
+                script_path,
+                "--mode",
+                "eval_checkpoints",
+                "--checkpoints-dir",
+                str(checkpoints_dir),
+                "--d5m-bundle-dir",
+                str(d5m_bundle_dir),
+                "--holdout-dir",
+                str(holdout_dir),
+                "--out-eval-json",
+                str(shard_paths[s_idx]),
+                "--device",
+                "auto",
+                "--batch-size",
+                str(batch_size),
+                "--n-draws",
+                str(n_draws),
+                "--loo-probes",
+                str(loo_probes),
+                "--shard-index",
+                str(s_idx),
+                "--num-shards",
+                str(n_shards),
+                "--no-multi-gpu",
+            ]
+            if git_commit:
+                cmd.extend(["--git-commit", str(git_commit)])
+            return cmd
+
+        try:
+            run_multi_gpu_job_queue(
+                list(range(n_shards)),
+                _build_shard_cmd,
+                gpus=gpu_ids[:n_shards],
+                label="s2-1-d5m-true-uf-eval",
+            )
+            shard_docs = [json.loads(sp.read_text(encoding="utf-8")) for sp in shard_paths]
+        finally:
+            for sp in shard_paths:
+                sp.unlink(missing_ok=True)
+                sp.with_name(f"{sp.name}.sha256").unlink(missing_ok=True)
+
+        ordered_slots: list[dict[str, Any] | None] = [None] * len(ckpt_files)
+        for s_idx, doc in enumerate(shard_docs):
+            for local_k, row in enumerate(doc.get("runs", [])):
+                g_pos = s_idx + local_k * n_shards
+                if g_pos < len(ordered_slots):
+                    ordered_slots[g_pos] = row
+        merged_runs = [r for r in ordered_slots if r is not None]
+
+        payload = {
+            "schema": EVAL_RECEIPTS_SCHEMA,
+            "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "git_commit": git_commit or "staged_remote",
+            "bundle_sha256": audit_manifest["bundle_sha256"],
+            "shard_index": 0,
+            "num_shards": 1,
+            "n_evaluated": len(merged_runs),
+            "runs": merged_runs,
+            "total_wall_sec": round(time.perf_counter() - t0, 2),
+        }
+        assert_no_forbidden_infra_strings(payload, label=EVAL_RECEIPTS_SCHEMA)
+        atomic_write_json_with_sha256(out_eval_json, payload)
+        return payload
+
+    dev = (
+        torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        if str(device).strip().lower() in ("", "auto")
+        else torch.device(device)
+    )
+    if dev.type == "cuda" and dev.index is not None:
+        torch.cuda.set_device(dev.index)
+
     bench_index = json.loads(
         (holdout_dir / "benchmarks_zero_overlap_index.json").read_text(encoding="utf-8")
     )
@@ -1563,9 +1664,6 @@ def evaluate_d5m_saved_checkpoints(
         megascale_full = json.load(fh)
     all_ms_domains = list(megascale_full.get("domains", []))
 
-    ckpt_files = sorted(checkpoints_dir.glob("p2_mdiv_*_final.pt"))
-    if not ckpt_files:
-        raise FileNotFoundError(f"No p2_mdiv_*_final.pt checkpoints found in {checkpoints_dir}")
     selected_ckpts = ckpt_files[int(shard_index) :: max(1, int(num_shards))]
 
     evaluated_runs: list[dict[str, Any]] = []
@@ -2243,7 +2341,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=REPO_ROOT
         / "results/extensions/supply_demand_phase2_20261128/family_diversity_m4096_summary.json",
     )
-    p.add_argument("--device", type=str, default="cuda:0")
+    p.add_argument("--device", type=str, default="auto")
+    p.add_argument(
+        "--gpus",
+        type=str,
+        default="",
+        help="Comma-separated GPU IDs for automatic multi-GPU checkpoint sharding.",
+    )
+    p.add_argument(
+        "--no-multi-gpu",
+        action="store_true",
+        help="Disable automatic multi-GPU checkpoint sharding when >=2 GPUs are visible.",
+    )
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--n-draws", type=int, default=NUM_EVAL_STRATA)
     p.add_argument("--loo-probes", type=int, default=DEFAULT_LOO_PROBES)
@@ -2284,6 +2393,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             holdout_dir=args.holdout_dir,
             out_eval_json=args.out_eval_json,
             device=args.device,
+            gpus=args.gpus,
+            no_multi_gpu=args.no_multi_gpu,
             batch_size=args.batch_size,
             n_draws=args.n_draws,
             loo_probes=args.loo_probes,

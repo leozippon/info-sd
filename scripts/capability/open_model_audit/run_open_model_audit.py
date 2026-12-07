@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -16,8 +17,14 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.capability.distributed_eval import (  # noqa: E402
+    resolve_visible_gpu_ids,
+    run_multi_gpu_job_queue,
+)
 from src.capability.open_model_audit.cohort import OpenAuditBundle, atomic_write_json_with_sha256  # noqa: E402
 from src.capability.open_model_audit.evaluators import (  # noqa: E402
+    _detect_family_from_dir,
+    _resolve_local_dir,
     load_open_audit_evaluator,
     run_audit_for_model,
 )
@@ -26,9 +33,11 @@ from src.capability.open_model_audit.metrics import (  # noqa: E402
     DEFAULT_MDM_STRATA,
     DEFAULT_MLM15_DRAWS,
 )
+from src.capability.unified.proteinmpnn_adapter import PROTEINMPNN_SPECS  # noqa: E402
 from src.capability.unified.roster import (  # noqa: E402
     OPEN_AUDIT_79_MODELS,
     OPEN_AUDIT_COMPANION_MODELS,
+    resolve_open_audit_arm_id,
 )
 
 
@@ -81,6 +90,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Directory to write per-model JSON reports and combined summary.",
     )
     p.add_argument("--device", type=str, default="auto")
+    p.add_argument(
+        "--gpus",
+        type=str,
+        default="",
+        help="Comma-separated GPU IDs for dynamic multi-GPU model queue (default: all visible GPUs).",
+    )
+    p.add_argument(
+        "--no-multi-gpu",
+        action="store_true",
+        help="Disable automatic multi-GPU queue dispatch when >=2 GPUs and >=2 models are requested.",
+    )
+    p.add_argument(
+        "--skip-summary",
+        action="store_true",
+        help="Internal flag for spawned single-model workers to skip writing audit_summary.json.",
+    )
     p.add_argument("--dtype", type=str, default="float32")
     p.add_argument("--model-root", type=Path, default=None)
     p.add_argument(
@@ -211,6 +236,102 @@ def _compact_headline(report: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
+def _model_slug(model_spec: str) -> str:
+    return model_spec.replace("/", "_").replace(":", "_")
+
+
+def _is_structure_only_model(
+    model_spec: str,
+    *,
+    family: str,
+    model_root: Path | None,
+) -> bool:
+    """Return True if ``model_spec`` evaluates only the 3D panel (i.e. ProteinMPNN)."""
+    fam = (family or "auto").strip().lower()
+    if fam == "proteinmpnn":
+        return True
+    if fam != "auto":
+        return False
+    canon_id = resolve_open_audit_arm_id(model_spec)
+    if canon_id in PROTEINMPNN_SPECS or "proteinmpnn" in model_spec.lower():
+        return True
+    try:
+        ckpt_dir = _resolve_local_dir(model_spec, model_root=model_root)
+    except Exception:
+        return False
+    return _detect_family_from_dir(ckpt_dir, model_spec) == "proteinmpnn"
+
+
+def _infer_seq_ref_from_report(report: dict[str, Any]) -> float | None:
+    prim = (report.get("model") or {}).get("primary_readout")
+    if not prim:
+        return None
+    seq_sp = report.get("sequence_splits") or {}
+    uf_sp = (
+        seq_sp.get("unseen_fold_af3_length_matched")
+        or seq_sp.get("unseen_fold_denovo_zero_hit")
+        or {}
+    )
+    dn = uf_sp.get(prim)
+    if isinstance(dn, dict) and isinstance(dn.get("bits_per_res"), (int, float)):
+        return float(dn["bits_per_res"])
+    return None
+
+
+def _build_single_model_worker_cmd(
+    args: argparse.Namespace,
+    model_spec: str,
+    *,
+    out_dir: Path,
+    seq_reference_bits: float | None,
+) -> list[str]:
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--bundle-dir",
+        str(args.bundle_dir),
+        "--models",
+        str(model_spec),
+        "--family",
+        str(args.family),
+        "--out-dir",
+        str(out_dir),
+        "--device",
+        "auto",
+        "--dtype",
+        str(args.dtype),
+        "--batch-size",
+        str(args.batch_size),
+        "--n-mlm15-draws",
+        str(args.n_mlm15_draws),
+        "--n-loo-probes",
+        str(args.n_loo_probes),
+        "--n-mdm-strata",
+        str(args.n_mdm_strata),
+        "--max-seqs-per-bucket",
+        str(args.max_seqs_per_bucket),
+        "--max-seqs-per-split",
+        str(args.max_seqs_per_split),
+        "--max-panel-per-group",
+        str(args.max_panel_per_group),
+        "--seed",
+        str(args.seed),
+        "--no-multi-gpu",
+        "--skip-summary",
+    ]
+    if args.model_root is not None:
+        cmd.extend(["--model-root", str(args.model_root)])
+    if args.struct_tokenizer_path is not None:
+        cmd.extend(["--struct-tokenizer-path", str(args.struct_tokenizer_path)])
+    if args.msa_panel_jsonl is not None:
+        cmd.extend(["--msa-panel-jsonl", str(args.msa_panel_jsonl)])
+    if args.progen2_bidirectional:
+        cmd.append("--progen2-bidirectional")
+    if seq_reference_bits is not None:
+        cmd.extend(["--seq-reference-bits", repr(float(seq_reference_bits))])
+    return cmd
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     bundle = OpenAuditBundle(args.bundle_dir)
@@ -220,6 +341,77 @@ def main(argv: list[str] | None = None) -> None:
     model_list = _expand_model_list(args.models)
     headlines: list[dict[str, Any]] = []
     inferred_seq_ref = args.seq_reference_bits
+
+    gpu_ids = resolve_visible_gpu_ids(args.gpus or None)
+    use_multi_gpu_queue = (
+        not args.no_multi_gpu
+        and os.environ.get("PLM_DISABLE_AUTOSPAWN", "0") != "1"
+        and len(model_list) >= 2
+        and len(gpu_ids) >= 2
+        and args.device.strip().lower() in ("", "auto")
+    )
+
+    if use_multi_gpu_queue:
+        wave1_models = [
+            m
+            for m in model_list
+            if not _is_structure_only_model(m, family=args.family, model_root=args.model_root)
+        ]
+        wave2_models = [
+            m
+            for m in model_list
+            if _is_structure_only_model(m, family=args.family, model_root=args.model_root)
+        ]
+
+        if wave1_models:
+            run_multi_gpu_job_queue(
+                wave1_models,
+                lambda _idx, m_spec, _gpu_tok: _build_single_model_worker_cmd(
+                    args,
+                    m_spec,
+                    out_dir=out_dir,
+                    seq_reference_bits=inferred_seq_ref,
+                ),
+                gpus=gpu_ids,
+                label="open-model-audit-wave1",
+            )
+            if inferred_seq_ref is None:
+                for m_spec in wave1_models:
+                    rep_path = out_dir / f"audit_{_model_slug(m_spec)}.json"
+                    if rep_path.is_file():
+                        rep_doc = json.loads(rep_path.read_text(encoding="utf-8"))
+                        cand_ref = _infer_seq_ref_from_report(rep_doc)
+                        if cand_ref is not None:
+                            inferred_seq_ref = cand_ref
+                            break
+
+        if wave2_models:
+            run_multi_gpu_job_queue(
+                wave2_models,
+                lambda _idx, m_spec, _gpu_tok: _build_single_model_worker_cmd(
+                    args,
+                    m_spec,
+                    out_dir=out_dir,
+                    seq_reference_bits=inferred_seq_ref,
+                ),
+                gpus=gpu_ids,
+                label="open-model-audit-wave2",
+            )
+
+        for m_spec in model_list:
+            rep_path = out_dir / f"audit_{_model_slug(m_spec)}.json"
+            rep_doc = json.loads(rep_path.read_text(encoding="utf-8"))
+            headlines.append(_compact_headline(rep_doc))
+
+        if not args.skip_summary:
+            summary_payload = {
+                "bundle_dir": str(bundle.bundle_dir),
+                "n_models": len(headlines),
+                "headlines": headlines,
+            }
+            atomic_write_json_with_sha256(out_dir / "audit_summary.json", summary_payload)
+            print(json.dumps(summary_payload, indent=2), flush=True)
+        return
 
     for model_spec in model_list:
         print(f"[open-audit] Loading {model_spec} on {args.device} ({args.dtype}) ...", flush=True)
@@ -247,14 +439,11 @@ def main(argv: list[str] | None = None) -> None:
             msa_panel_path=args.msa_panel_jsonl,
         )
         if inferred_seq_ref is None and ev.supports_sequence_splits:
-            prim = ev.primary_readout
-            seq_sp = report.get("sequence_splits") or {}
-            uf_sp = seq_sp.get("unseen_fold_af3_length_matched") or seq_sp.get("unseen_fold_denovo_zero_hit") or {}
-            dn = uf_sp.get(prim)
-            if isinstance(dn, dict) and isinstance(dn.get("bits_per_res"), (int, float)):
-                inferred_seq_ref = float(dn["bits_per_res"])
+            cand_ref = _infer_seq_ref_from_report(report)
+            if cand_ref is not None:
+                inferred_seq_ref = cand_ref
 
-        slug = model_spec.replace("/", "_").replace(":", "_")
+        slug = _model_slug(model_spec)
         atomic_write_json_with_sha256(out_dir / f"audit_{slug}.json", report)
         hl = _compact_headline(report)
         headlines.append(hl)
@@ -265,13 +454,14 @@ def main(argv: list[str] | None = None) -> None:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    summary_payload = {
-        "bundle_dir": str(bundle.bundle_dir),
-        "n_models": len(headlines),
-        "headlines": headlines,
-    }
-    atomic_write_json_with_sha256(out_dir / "audit_summary.json", summary_payload)
-    print(json.dumps(summary_payload, indent=2), flush=True)
+    if not args.skip_summary:
+        summary_payload = {
+            "bundle_dir": str(bundle.bundle_dir),
+            "n_models": len(headlines),
+            "headlines": headlines,
+        }
+        atomic_write_json_with_sha256(out_dir / "audit_summary.json", summary_payload)
+        print(json.dumps(summary_payload, indent=2), flush=True)
 
 
 if __name__ == "__main__":

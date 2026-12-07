@@ -1294,6 +1294,8 @@ def execute_nextgen_run(
                 batch_size=micro_bs,
                 precision=run_spec.precision,
                 mask_rate=run_spec.mask_rate,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
             )
         elif run_spec.pool_type == "synthetic_gt":
             assert synth_slice is not None
@@ -1307,6 +1309,8 @@ def execute_nextgen_run(
                 eval_temperature_calibration=run_spec.eval_temperature_calibration,
                 eval_ddg=eval_ds,
                 eval_layerwise_probes=eval_probes,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
             )
         else:
             assert natural_bundle is not None
@@ -1322,6 +1326,8 @@ def execute_nextgen_run(
                 eval_downstream=eval_ds,
                 eval_proteingym_full=is_final,
                 eval_layerwise_probes=eval_probes,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
             )
         return {
             "epoch": int(epoch_num),
@@ -1337,6 +1343,10 @@ def execute_nextgen_run(
     eval_epoch_set = set(run_spec.eval_epochs)
     save_milestone_set = set(run_spec.save_milestone_epochs)
     evaluated_epochs = {int(m["epoch"]) for m in milestones if "epoch" in m}
+    if ctx.is_distributed:
+        ep_box = [sorted(evaluated_epochs) if ctx.rank == 0 else None]
+        dist.broadcast_object_list(ep_box, src=0)
+        evaluated_epochs = {int(x) for x in (ep_box[0] or [])}
     verified_first_aux_step = False
 
     try:
@@ -1597,15 +1607,21 @@ def execute_nextgen_run(
                 )
 
             if (epoch in eval_epoch_set or is_final_ep) and epoch not in evaluated_epochs:
+                if ctx.rank == 0 and lease_manager is not None and active_lease is not None:
+                    lease_manager.heartbeat(active_lease)
+                    last_heartbeat_time = time.perf_counter()
+                ms_entry = _run_evaluation(
+                    epoch,
+                    is_final=is_final_ep,
+                    train_loss_bits=mean_ep_loss_bits,
+                    aux_summary=aux_ep_summary,
+                )
                 if ctx.rank == 0:
-                    ms_entry = _run_evaluation(
-                        epoch,
-                        is_final=is_final_ep,
-                        train_loss_bits=mean_ep_loss_bits,
-                        aux_summary=aux_ep_summary,
-                    )
                     milestones.append(ms_entry)
                     _write_live_json(epoch, steps_per_epoch, mean_ep_loss_bits)
+                    if lease_manager is not None and active_lease is not None:
+                        lease_manager.heartbeat(active_lease)
+                        last_heartbeat_time = time.perf_counter()
                     print(
                         f"[s3.4-eval] {run_spec.run_id} ep={epoch}/{run_spec.max_epochs} | "
                         f"dh_univ_cal={ms_entry.get('delta_h_univ_cal')} | "

@@ -11,17 +11,27 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import torch
+import torch.distributed as dist
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.capability.distributed_eval import (  # noqa: E402
+    cleanup_standalone_eval_dist,
+    init_standalone_eval_dist,
+    maybe_autospawn_torchrun,
+    resolve_visible_gpu_ids,
+    run_multi_gpu_job_queue,
+)
 from src.capability.open_model_audit.cohort import OpenAuditBundle  # noqa: E402
 from src.capability.open_model_audit.metrics import (  # noqa: E402
     DEFAULT_LOO_PROBES,
@@ -31,6 +41,7 @@ from src.capability.open_model_audit.metrics import (  # noqa: E402
 )
 from src.capability.supply_demand.panmodal_b_ext import (  # noqa: E402
     PANMODAL_REPORT_SCHEMA,
+    PRIME_690M_ARCHITECTURAL_NOTE,
     build_msa_panel_with_diamond,
     build_unified_panmodal_summary,
     evaluate_3d_shuffled_backfill,
@@ -202,7 +213,79 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional additional JSON path(s) to mirror panmodal_b_ext_summary.json (+ .sha256).",
     )
     p.add_argument("--git-commit", type=str, default=None, help="Optional git commit hash override.")
+    p.add_argument(
+        "--gpus",
+        type=str,
+        default=None,
+        help="Optional comma-separated GPU IDs for multi-GPU parallel execution (default: all visible GPUs).",
+    )
+    p.add_argument(
+        "--no-multi-gpu",
+        action="store_true",
+        help="Disable automatic multi-GPU job queue / torchrun parallel dispatch.",
+    )
+    p.add_argument("--worker-no-summary", action="store_true", help=argparse.SUPPRESS)
     return p.parse_args(argv)
+
+
+def _extract_cli_flag(argv: Sequence[str], flag: str) -> str | None:
+    for i, tok in enumerate(argv):
+        if tok == flag and i + 1 < len(argv):
+            return argv[i + 1]
+        if tok.startswith(flag + "="):
+            return tok.split("=", 1)[1]
+    return None
+
+
+def _strip_cli_flags(
+    argv: Sequence[str],
+    *,
+    value_flags: set[str],
+    bool_flags: set[str],
+) -> list[str]:
+    out: list[str] = []
+    i = 0
+    n = len(argv)
+    all_flags = value_flags | bool_flags
+    while i < n:
+        tok = argv[i]
+        if tok in bool_flags:
+            i += 1
+            continue
+        if tok in value_flags:
+            i += 2
+            continue
+        if any(tok.startswith(f + "=") for f in all_flags):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _resolve_multi_gpu_slots(args: argparse.Namespace, raw_argv: Sequence[str]) -> list[str]:
+    if args.no_multi_gpu:
+        return []
+    if os.environ.get("WORLD_SIZE") is not None or os.environ.get("PLM_AUTOSPAWNED_TORCHRUN") == "1":
+        return []
+    if os.environ.get("PLM_DISABLE_AUTOSPAWN", "0") == "1":
+        return []
+    explicit_dev = _extract_cli_flag(raw_argv, "--device")
+    force_mgpu = os.environ.get("PLM_FORCE_MULTI_GPU", "0") == "1"
+    if explicit_dev is not None and args.gpus is None and not force_mgpu:
+        dev_low = explicit_dev.strip().lower()
+        if dev_low.startswith("cpu"):
+            return []
+        if dev_low.startswith("cuda:") and dev_low != "cuda:auto":
+            return []
+    vis = resolve_visible_gpu_ids(args.gpus)
+    return vis if len(vis) >= 2 else []
+
+
+def _worker_device_for_slot(args_device: str, gpu_tok: str) -> str:
+    if str(args_device).strip().lower().startswith("cpu") or gpu_tok in ("", "-1"):
+        return "cpu"
+    return "cuda:0"
 
 
 def _load_bundle_if_present(bundle_dir: Path) -> OpenAuditBundle | None:
@@ -231,260 +314,7 @@ def _is_valid_cached_report(path: Path) -> bool:
         return False
 
 
-def main(argv: list[str] | None = None) -> None:
-    args = parse_args(argv)
-    out_dir = args.out_dir.expanduser().resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    panels_dir = out_dir / "panels"
-    panels_dir.mkdir(parents=True, exist_ok=True)
-
-    bundle = _load_bundle_if_present(args.bundle_dir)
-    excl_hashes = _bundle_excluded_hashes(bundle)
-
-    if not args.summarize_only:
-        # ------------------------------------------------------------------ #
-        # Panel Construction (CPU-only, resumable, portable JSONL)
-        # ------------------------------------------------------------------ #
-        msa_panel_path = args.msa_panel or (panels_dir / f"msa_{args.msa_split}.jsonl")
-        if args.build_msa_panel:
-            if bundle is None:
-                raise FileNotFoundError(f"open_audit_bundle required to build MSA panel: {args.bundle_dir}")
-            split_map = {
-                "unseen_homolog": bundle.unseen_homolog,
-                "paired_3d_panel": bundle.paired_3d_panel,
-                "unseen_fold": bundle.unseen_fold,
-                "seen_cath_matched": bundle.seen_cath_matched,
-            }
-            queries = list(split_map[args.msa_split])
-            if args.max_queries > 0:
-                queries = queries[: args.max_queries]
-            print(
-                f"[panmodal] Building MSA panel ({len(queries)} queries from {args.msa_split}) -> {msa_panel_path}",
-                flush=True,
-            )
-            recs = build_msa_panel_with_diamond(
-                queries,
-                diamond_bin=args.diamond_bin,
-                diamond_db=args.diamond_db,
-                out_jsonl=msa_panel_path,
-                threads=args.diamond_threads,
-            )
-            print(f"[panmodal] Built MSA panel: {len(recs)} records", flush=True)
-
-        topt_panel_path = args.topt_panel or (panels_dir / "topt_swissprot_panel.jsonl")
-        if args.build_topt_panel:
-            print(f"[panmodal] Extracting Swiss-Prot T_opt panel -> {topt_panel_path}", flush=True)
-            t_recs = extract_swissprot_topt_panel(
-                args.sprot_xml,
-                excluded_seq_hashes=excl_hashes,
-                max_per_regime=max(1, args.max_queries // 4) if args.max_queries > 0 else 128,
-                seed=args.seed,
-            )
-            save_tag_panel_jsonl(topt_panel_path, t_recs)
-            print(f"[panmodal] Saved T_opt panel: {len(t_recs)} records", flush=True)
-
-        ec_panel_path = args.ec_panel or (panels_dir / "ec_tag_panel.jsonl")
-        if args.build_ec_panel:
-            print(f"[panmodal] Extracting EC tag panel -> {ec_panel_path}", flush=True)
-            ec_recs = extract_ec_tag_panel(
-                args.ec_fasta,
-                bundle_records=bundle.unseen_homolog if bundle is not None else None,
-                excluded_seq_hashes=excl_hashes,
-                max_records=args.max_queries if args.max_queries > 0 else 512,
-                seed=args.seed,
-            )
-            save_tag_panel_jsonl(ec_panel_path, ec_recs)
-            print(f"[panmodal] Saved EC panel: {len(ec_recs)} records", flush=True)
-
-        go_panel_path = args.go_panel or (panels_dir / "go_function_panel.jsonl")
-        if args.build_go_panel:
-            print(f"[panmodal] Extracting Swiss-Prot GO/function panel -> {go_panel_path}", flush=True)
-            go_recs = extract_swissprot_go_function_panel(
-                args.sprot_xml,
-                bundle_records=bundle.unseen_homolog if bundle is not None else None,
-                excluded_seq_hashes=excl_hashes,
-                max_records=args.max_queries if args.max_queries > 0 else 256,
-                seed=args.seed,
-            )
-            save_tag_panel_jsonl(go_panel_path, go_recs)
-            print(f"[panmodal] Saved GO/function panel: {len(go_recs)} records", flush=True)
-
-        # ------------------------------------------------------------------ #
-        # Modality A: Homologous MSA Models
-        # ------------------------------------------------------------------ #
-        msa_models = [m.strip() for m in args.msa_models.split(",") if m.strip()]
-        if msa_models:
-            msa_records = load_msa_panel(msa_panel_path, max_records=args.max_queries)
-            for model_spec in msa_models:
-                slug = slugify_token(model_spec)
-                rep_path = out_dir / f"panmodal_msa_{slug}.json"
-                if not args.overwrite and _is_valid_cached_report(rep_path):
-                    print(f"[panmodal] Skipping cached {rep_path.name}", flush=True)
-                    continue
-                t0 = time.monotonic()
-                print(f"[panmodal] Running MSA B_ext for {model_spec} on {len(msa_records)} queries ...", flush=True)
-                ev = load_msa_b_ext_evaluator(
-                    model_spec,
-                    device=args.device,
-                    dtype=args.dtype,
-                    model_root=args.model_root,
-                    n_mlm15_draws=args.n_mlm15_draws,
-                    max_msa_depth=args.max_msa_depth,
-                    budget_tokens=args.budget_tokens,
-                    batch_size=args.batch_size,
-                )
-                results = evaluate_msa_b_ext_panel(
-                    ev,
-                    msa_records,
-                    eval_natural_strata=not args.skip_natural_strata,
-                    eval_controlled_ladder=not args.skip_controlled_ladder,
-                    max_msa_rows=max(256, args.max_msa_depth),
-                    eval_seed=args.seed,
-                )
-                report: dict[str, Any] = {
-                    "schema_version": PANMODAL_REPORT_SCHEMA,
-                    "created_utc": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
-                    "modality": "msa",
-                    "modality_subtype": "homologous_msa",
-                    "model": ev.metadata(),
-                    "panel_name": msa_panel_path.stem,
-                    "eval_config": {
-                        "H0_bits_aa20": H0_BITS,
-                        "n_mlm15_draws": int(args.n_mlm15_draws),
-                        "max_msa_depth": int(args.max_msa_depth),
-                        "budget_tokens": int(args.budget_tokens),
-                        "eval_seed": int(args.seed),
-                    },
-                    "results": results,
-                    "wall_seconds": round(time.monotonic() - t0, 3),
-                }
-                write_panmodal_report(rep_path, report)
-                print(f"[panmodal] Wrote {rep_path.name} ({report['wall_seconds']}s)", flush=True)
-                del ev
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-
-        # ------------------------------------------------------------------ #
-        # Modality B: Environmental & Functional Tag Models
-        # ------------------------------------------------------------------ #
-        tag_specs = [m.strip() for m in args.tag_models.split(",") if m.strip()]
-        panel_lookup = {
-            "topt": (topt_panel_path, "env_topt_tag"),
-            "ec": (ec_panel_path, "func_ec_tag"),
-            "go": (go_panel_path, "func_go_text_tag"),
-        }
-        for spec_str in tag_specs:
-            if ":" in spec_str:
-                m_spec, p_key = [x.strip() for x in spec_str.split(":", 1)]
-            else:
-                m_spec = spec_str
-                p_key = "ec" if "zymctrl" in m_spec.lower() else "topt"
-            if p_key not in panel_lookup:
-                raise ValueError(f"Unknown tag panel key {p_key!r}; expected one of {sorted(panel_lookup)}")
-            p_path, subtype = panel_lookup[p_key]
-            slug = slugify_token(f"{m_spec}_{p_key}")
-            rep_path = out_dir / f"panmodal_tag_{slug}.json"
-            if not args.overwrite and _is_valid_cached_report(rep_path):
-                print(f"[panmodal] Skipping cached {rep_path.name}", flush=True)
-                continue
-            tag_records = load_tag_panel_jsonl(p_path, max_records=args.max_queries)
-            t0 = time.monotonic()
-            print(
-                f"[panmodal] Running Tag B_ext for {m_spec} ({subtype}) on {len(tag_records)} queries ...",
-                flush=True,
-            )
-            ev = load_tag_b_ext_evaluator(
-                m_spec,
-                tag_modality=subtype,
-                device=args.device,
-                dtype=args.dtype,
-                model_root=args.model_root,
-            )
-            results = evaluate_tag_b_ext_panel(ev, tag_records, eval_seed=args.seed)
-            report = {
-                "schema_version": PANMODAL_REPORT_SCHEMA,
-                "created_utc": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
-                "modality": "env_or_tag",
-                "modality_subtype": subtype,
-                "model": ev.metadata(),
-                "panel_name": p_path.stem,
-                "eval_config": {"H0_bits_aa20": H0_BITS, "eval_seed": int(args.seed)},
-                "results": results,
-                "wall_seconds": round(time.monotonic() - t0, 3),
-            }
-            write_panmodal_report(rep_path, report)
-            print(f"[panmodal] Wrote {rep_path.name} ({report['wall_seconds']}s)", flush=True)
-            del ev
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-
-        # ------------------------------------------------------------------ #
-        # Modality C: 3D Structure Shuffled Control Backfill
-        # ------------------------------------------------------------------ #
-        s3d_models = [m.strip() for m in args.struct3d_models.split(",") if m.strip()]
-        if s3d_models:
-            if bundle is None:
-                raise FileNotFoundError(f"open_audit_bundle required for 3D backfill: {args.bundle_dir}")
-            for model_spec in s3d_models:
-                slug = slugify_token(model_spec)
-                rep_path = out_dir / f"panmodal_3d_{slug}.json"
-                if not args.overwrite and _is_valid_cached_report(rep_path):
-                    print(f"[panmodal] Skipping cached {rep_path.name}", flush=True)
-                    continue
-                print(f"[panmodal] Running 3D shuffled backfill for {model_spec} ...", flush=True)
-                report = evaluate_3d_shuffled_backfill(
-                    model_spec,
-                    bundle,
-                    device=args.device,
-                    dtype=args.dtype,
-                    model_root=args.model_root,
-                    batch_size=args.batch_size,
-                    n_mlm15_draws=args.n_mlm15_draws,
-                    n_loo_probes=args.n_loo_probes,
-                    n_mdm_strata=args.n_mdm_strata,
-                    max_panel_per_group=args.max_panel_per_group,
-                    eval_seed=args.seed,
-                )
-                write_panmodal_report(rep_path, report)
-                print(f"[panmodal] Wrote {rep_path.name} ({report['wall_seconds']}s)", flush=True)
-
-        # ------------------------------------------------------------------ #
-        # ESM-3 Non-3D Auxiliary Input Tracks (ss8, sasa, function)
-        # ------------------------------------------------------------------ #
-        esm3_tracks = [t.strip() for t in args.esm3_non3d_tracks.split(",") if t.strip()]
-        if esm3_tracks:
-            if bundle is None:
-                raise FileNotFoundError(f"open_audit_bundle required for ESM-3 tracks: {args.bundle_dir}")
-            rep_path = out_dir / "panmodal_esm3_non3d_tracks.json"
-            if args.overwrite or not _is_valid_cached_report(rep_path):
-                func_recs = (
-                    load_tag_panel_jsonl(go_panel_path, max_records=args.max_queries)
-                    if ("function" in esm3_tracks and go_panel_path.is_file())
-                    else None
-                )
-                print(f"[panmodal] Running ESM-3 non-3D tracks {esm3_tracks} ...", flush=True)
-                report = evaluate_esm3_non3d_tracks(
-                    bundle,
-                    tracks=esm3_tracks,
-                    function_records=func_recs,
-                    device=args.device,
-                    dtype="bfloat16" if args.dtype == "float32" else args.dtype,
-                    model_root=args.model_root,
-                    n_mlm15_draws=args.n_mlm15_draws,
-                    n_mdm_strata=args.n_mdm_strata,
-                    max_panel_per_group=args.max_panel_per_group,
-                    eval_seed=args.seed,
-                )
-                write_panmodal_report(rep_path, report)
-                print(f"[panmodal] Wrote {rep_path.name} ({report['wall_seconds']}s)", flush=True)
-            else:
-                print(f"[panmodal] Skipping cached {rep_path.name}", flush=True)
-
-    # ---------------------------------------------------------------------- #
-    # Unified Pan-Modal B_ext(Z) Table Assembly
-    # ---------------------------------------------------------------------- #
+def _write_unified_summary(args: argparse.Namespace, out_dir: Path) -> None:
     summary = build_unified_panmodal_summary(
         out_dir,
         open_audit_dir=args.open_audit_dir if args.open_audit_dir.is_dir() else None,
@@ -510,6 +340,421 @@ def main(argv: list[str] | None = None) -> None:
         ),
         flush=True,
     )
+
+
+def main(argv: list[str] | None = None) -> None:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parse_args(raw_argv)
+    out_dir = args.out_dir.expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    panels_dir = out_dir / "panels"
+    panels_dir.mkdir(parents=True, exist_ok=True)
+
+    bundle = _load_bundle_if_present(args.bundle_dir)
+    excl_hashes = _bundle_excluded_hashes(bundle)
+
+    if args.summarize_only:
+        _write_unified_summary(args, out_dir)
+        return
+
+    is_ddp_child = int(os.environ.get("WORLD_SIZE", "1")) > 1
+    is_builder_rank = not is_ddp_child or int(os.environ.get("RANK", "0")) == 0
+
+    msa_panel_path = args.msa_panel or (panels_dir / f"msa_{args.msa_split}.jsonl")
+    topt_panel_path = args.topt_panel or (panels_dir / "topt_swissprot_panel.jsonl")
+    ec_panel_path = args.ec_panel or (panels_dir / "ec_tag_panel.jsonl")
+    go_panel_path = args.go_panel or (panels_dir / "go_function_panel.jsonl")
+
+    # ------------------------------------------------------------------ #
+    # Panel Construction (CPU-only, executed once on coordinator/rank 0)
+    # ------------------------------------------------------------------ #
+    if is_builder_rank:
+        if args.build_msa_panel:
+            if bundle is None:
+                raise FileNotFoundError(f"open_audit_bundle required to build MSA panel: {args.bundle_dir}")
+            split_map = {
+                "unseen_homolog": bundle.unseen_homolog,
+                "paired_3d_panel": bundle.paired_3d_panel,
+                "unseen_fold": bundle.unseen_fold,
+                "seen_cath_matched": bundle.seen_cath_matched,
+            }
+            queries = list(split_map[args.msa_split])
+            if args.max_queries > 0:
+                queries = queries[: args.max_queries]
+            print(
+                f"[panmodal] Building MSA panel ({len(queries)} queries from {args.msa_split}) -> {msa_panel_path}",
+                flush=True,
+            )
+            recs = build_msa_panel_with_diamond(
+                queries,
+                diamond_bin=args.diamond_bin,
+                diamond_db=args.diamond_db,
+                out_jsonl=msa_panel_path,
+                threads=args.diamond_threads,
+            )
+            print(f"[panmodal] Built MSA panel: {len(recs)} records", flush=True)
+
+        if args.build_topt_panel:
+            print(f"[panmodal] Extracting Swiss-Prot T_opt panel -> {topt_panel_path}", flush=True)
+            t_recs = extract_swissprot_topt_panel(
+                args.sprot_xml,
+                excluded_seq_hashes=excl_hashes,
+                max_per_regime=max(1, args.max_queries // 4) if args.max_queries > 0 else 128,
+                seed=args.seed,
+            )
+            save_tag_panel_jsonl(topt_panel_path, t_recs)
+            print(f"[panmodal] Saved T_opt panel: {len(t_recs)} records", flush=True)
+
+        if args.build_ec_panel:
+            print(f"[panmodal] Extracting EC tag panel -> {ec_panel_path}", flush=True)
+            ec_recs = extract_ec_tag_panel(
+                args.ec_fasta,
+                bundle_records=bundle.unseen_homolog if bundle is not None else None,
+                excluded_seq_hashes=excl_hashes,
+                max_records=args.max_queries if args.max_queries > 0 else 512,
+                seed=args.seed,
+            )
+            save_tag_panel_jsonl(ec_panel_path, ec_recs)
+            print(f"[panmodal] Saved EC panel: {len(ec_recs)} records", flush=True)
+
+        if args.build_go_panel:
+            print(f"[panmodal] Extracting Swiss-Prot GO/function panel -> {go_panel_path}", flush=True)
+            go_recs = extract_swissprot_go_function_panel(
+                args.sprot_xml,
+                bundle_records=bundle.unseen_homolog if bundle is not None else None,
+                excluded_seq_hashes=excl_hashes,
+                max_records=args.max_queries if args.max_queries > 0 else 256,
+                seed=args.seed,
+            )
+            save_tag_panel_jsonl(go_panel_path, go_recs)
+            print(f"[panmodal] Saved GO/function panel: {len(go_recs)} records", flush=True)
+
+    # Validate arguments and enumerate uncached pending jobs up front
+    msa_models = [m.strip() for m in args.msa_models.split(",") if m.strip()]
+    tag_specs = [m.strip() for m in args.tag_models.split(",") if m.strip()]
+    s3d_models = [m.strip() for m in args.struct3d_models.split(",") if m.strip()]
+    esm3_tracks = [t.strip() for t in args.esm3_non3d_tracks.split(",") if t.strip()]
+
+    panel_lookup = {
+        "topt": (topt_panel_path, "env_topt_tag"),
+        "ec": (ec_panel_path, "func_ec_tag"),
+        "go": (go_panel_path, "func_go_text_tag"),
+    }
+    parsed_tag_specs: list[tuple[str, str, str, Path, str]] = []
+    for spec_str in tag_specs:
+        if ":" in spec_str:
+            m_spec, p_key = [x.strip() for x in spec_str.split(":", 1)]
+        else:
+            m_spec = spec_str
+            p_key = "ec" if "zymctrl" in m_spec.lower() else "topt"
+        if "prime" in m_spec.lower():
+            raise ValueError(PRIME_690M_ARCHITECTURAL_NOTE)
+        if p_key not in panel_lookup:
+            raise ValueError(f"Unknown tag panel key {p_key!r}; expected one of {sorted(panel_lookup)}")
+        p_path, subtype = panel_lookup[p_key]
+        parsed_tag_specs.append((spec_str, m_spec, p_key, p_path, subtype))
+
+    if s3d_models and bundle is None:
+        raise FileNotFoundError(f"open_audit_bundle required for 3D backfill: {args.bundle_dir}")
+    if esm3_tracks and bundle is None:
+        raise FileNotFoundError(f"open_audit_bundle required for ESM-3 tracks: {args.bundle_dir}")
+
+    pending_jobs: list[tuple[str, str]] = []
+    for model_spec in msa_models:
+        rep_path = out_dir / f"panmodal_msa_{slugify_token(model_spec)}.json"
+        if args.overwrite or not _is_valid_cached_report(rep_path):
+            pending_jobs.append(("--msa-models", model_spec))
+    for spec_str, m_spec, p_key, _p_path, _subtype in parsed_tag_specs:
+        rep_path = out_dir / f"panmodal_tag_{slugify_token(f'{m_spec}_{p_key}')}.json"
+        if args.overwrite or not _is_valid_cached_report(rep_path):
+            pending_jobs.append(("--tag-models", spec_str))
+    for model_spec in s3d_models:
+        rep_path = out_dir / f"panmodal_3d_{slugify_token(model_spec)}.json"
+        if args.overwrite or not _is_valid_cached_report(rep_path):
+            pending_jobs.append(("--struct3d-models", model_spec))
+    if esm3_tracks:
+        rep_path = out_dir / "panmodal_esm3_non3d_tracks.json"
+        if args.overwrite or not _is_valid_cached_report(rep_path):
+            pending_jobs.append(("--esm3-non3d-tracks", ",".join(esm3_tracks)))
+
+    vis_gpus = _resolve_multi_gpu_slots(args, raw_argv)
+    if len(vis_gpus) >= 2 and len(pending_jobs) >= 2:
+        script_path = str(Path(__file__).resolve())
+        base_args = _strip_cli_flags(
+            raw_argv,
+            value_flags={
+                "--msa-models",
+                "--tag-models",
+                "--struct3d-models",
+                "--esm3-non3d-tracks",
+                "--msa-panel",
+                "--topt-panel",
+                "--ec-panel",
+                "--go-panel",
+                "--device",
+                "--gpus",
+                "--mirror-summary",
+            },
+            bool_flags={
+                "--build-msa-panel",
+                "--build-topt-panel",
+                "--build-ec-panel",
+                "--build-go-panel",
+                "--no-multi-gpu",
+                "--worker-no-summary",
+                "--summarize-only",
+            },
+        )
+        panel_args = [
+            "--msa-panel",
+            str(msa_panel_path),
+            "--topt-panel",
+            str(topt_panel_path),
+            "--ec-panel",
+            str(ec_panel_path),
+            "--go-panel",
+            str(go_panel_path),
+        ]
+        run_multi_gpu_job_queue(
+            pending_jobs,
+            lambda _idx, item, gpu_tok: [
+                sys.executable,
+                script_path,
+                *base_args,
+                *panel_args,
+                item[0],
+                item[1],
+                "--device",
+                _worker_device_for_slot(args.device, gpu_tok),
+                "--no-multi-gpu",
+                "--worker-no-summary",
+            ],
+            gpus=vis_gpus,
+            label="panmodal-b-ext",
+        )
+        if not args.worker_no_summary:
+            _write_unified_summary(args, out_dir)
+        return
+
+    if (
+        len(vis_gpus) >= 2
+        and len(pending_jobs) == 1
+        and not str(args.device).strip().lower().startswith("cpu")
+        and all(g not in ("", "-1") for g in vis_gpus)
+    ):
+        child_argv = _strip_cli_flags(
+            raw_argv,
+            value_flags={"--msa-panel", "--topt-panel", "--ec-panel", "--go-panel"},
+            bool_flags={"--build-msa-panel", "--build-topt-panel", "--build-ec-panel", "--build-go-panel"},
+        ) + [
+            "--msa-panel",
+            str(msa_panel_path),
+            "--topt-panel",
+            str(topt_panel_path),
+            "--ec-panel",
+            str(ec_panel_path),
+            "--go-panel",
+            str(go_panel_path),
+        ]
+        rc = maybe_autospawn_torchrun(child_argv, script_path=__file__)
+        if rc is not None:
+            if rc != 0:
+                raise SystemExit(rc)
+            return
+
+    explicit_dev = _extract_cli_flag(raw_argv, "--device")
+    ctx, dist_dev, owns_pg = init_standalone_eval_dist(
+        preferred_device=args.device if (explicit_dev is not None and args.device != "auto") else None
+    )
+    if ctx.is_distributed and dist.is_initialized():
+        dist.barrier()
+    eff_device = str(dist_dev) if ctx.world_size > 1 else args.device
+
+    try:
+        # ------------------------------------------------------------------ #
+        # Modality A: Homologous MSA Models
+        # ------------------------------------------------------------------ #
+        if msa_models:
+            msa_records = load_msa_panel(msa_panel_path, max_records=args.max_queries)
+            for model_spec in msa_models:
+                slug = slugify_token(model_spec)
+                rep_path = out_dir / f"panmodal_msa_{slug}.json"
+                if not args.overwrite and _is_valid_cached_report(rep_path):
+                    if ctx.is_rank0:
+                        print(f"[panmodal] Skipping cached {rep_path.name}", flush=True)
+                    continue
+                t0 = time.monotonic()
+                if ctx.is_rank0:
+                    print(f"[panmodal] Running MSA B_ext for {model_spec} on {len(msa_records)} queries ...", flush=True)
+                ev = load_msa_b_ext_evaluator(
+                    model_spec,
+                    device=eff_device,
+                    dtype=args.dtype,
+                    model_root=args.model_root,
+                    n_mlm15_draws=args.n_mlm15_draws,
+                    max_msa_depth=args.max_msa_depth,
+                    budget_tokens=args.budget_tokens,
+                    batch_size=args.batch_size,
+                )
+                results = evaluate_msa_b_ext_panel(
+                    ev,
+                    msa_records,
+                    eval_natural_strata=not args.skip_natural_strata,
+                    eval_controlled_ladder=not args.skip_controlled_ladder,
+                    max_msa_rows=max(256, args.max_msa_depth),
+                    eval_seed=args.seed,
+                    rank=ctx.rank,
+                    world_size=ctx.world_size,
+                )
+                report: dict[str, Any] = {
+                    "schema_version": PANMODAL_REPORT_SCHEMA,
+                    "created_utc": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+                    "modality": "msa",
+                    "modality_subtype": "homologous_msa",
+                    "model": ev.metadata(),
+                    "panel_name": msa_panel_path.stem,
+                    "eval_config": {
+                        "H0_bits_aa20": H0_BITS,
+                        "n_mlm15_draws": int(args.n_mlm15_draws),
+                        "max_msa_depth": int(args.max_msa_depth),
+                        "budget_tokens": int(args.budget_tokens),
+                        "eval_seed": int(args.seed),
+                    },
+                    "results": results,
+                    "wall_seconds": round(time.monotonic() - t0, 3),
+                }
+                if ctx.is_rank0:
+                    write_panmodal_report(rep_path, report)
+                    print(f"[panmodal] Wrote {rep_path.name} ({report['wall_seconds']}s)", flush=True)
+                del ev
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+        # ------------------------------------------------------------------ #
+        # Modality B: Environmental & Functional Tag Models
+        # ------------------------------------------------------------------ #
+        for _spec_str, m_spec, p_key, p_path, subtype in parsed_tag_specs:
+            slug = slugify_token(f"{m_spec}_{p_key}")
+            rep_path = out_dir / f"panmodal_tag_{slug}.json"
+            if not args.overwrite and _is_valid_cached_report(rep_path):
+                if ctx.is_rank0:
+                    print(f"[panmodal] Skipping cached {rep_path.name}", flush=True)
+                continue
+            tag_records = load_tag_panel_jsonl(p_path, max_records=args.max_queries)
+            t0 = time.monotonic()
+            if ctx.is_rank0:
+                print(
+                    f"[panmodal] Running Tag B_ext for {m_spec} ({subtype}) on {len(tag_records)} queries ...",
+                    flush=True,
+                )
+            ev = load_tag_b_ext_evaluator(
+                m_spec,
+                tag_modality=subtype,
+                device=eff_device,
+                dtype=args.dtype,
+                model_root=args.model_root,
+            )
+            results = evaluate_tag_b_ext_panel(
+                ev,
+                tag_records,
+                eval_seed=args.seed,
+                rank=ctx.rank,
+                world_size=ctx.world_size,
+            )
+            report = {
+                "schema_version": PANMODAL_REPORT_SCHEMA,
+                "created_utc": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+                "modality": "env_or_tag",
+                "modality_subtype": subtype,
+                "model": ev.metadata(),
+                "panel_name": p_path.stem,
+                "eval_config": {"H0_bits_aa20": H0_BITS, "eval_seed": int(args.seed)},
+                "results": results,
+                "wall_seconds": round(time.monotonic() - t0, 3),
+            }
+            if ctx.is_rank0:
+                write_panmodal_report(rep_path, report)
+                print(f"[panmodal] Wrote {rep_path.name} ({report['wall_seconds']}s)", flush=True)
+            del ev
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        # ------------------------------------------------------------------ #
+        # Modality C: 3D Structure Shuffled Control Backfill
+        # ------------------------------------------------------------------ #
+        if s3d_models:
+            assert bundle is not None
+            for model_spec in s3d_models:
+                slug = slugify_token(model_spec)
+                rep_path = out_dir / f"panmodal_3d_{slug}.json"
+                if not args.overwrite and _is_valid_cached_report(rep_path):
+                    if ctx.is_rank0:
+                        print(f"[panmodal] Skipping cached {rep_path.name}", flush=True)
+                    continue
+                if ctx.is_rank0:
+                    print(f"[panmodal] Running 3D shuffled backfill for {model_spec} ...", flush=True)
+                report = evaluate_3d_shuffled_backfill(
+                    model_spec,
+                    bundle,
+                    device=eff_device,
+                    dtype=args.dtype,
+                    model_root=args.model_root,
+                    batch_size=args.batch_size,
+                    n_mlm15_draws=args.n_mlm15_draws,
+                    n_loo_probes=args.n_loo_probes,
+                    n_mdm_strata=args.n_mdm_strata,
+                    max_panel_per_group=args.max_panel_per_group,
+                    eval_seed=args.seed,
+                    rank=ctx.rank,
+                    world_size=ctx.world_size,
+                )
+                if ctx.is_rank0:
+                    write_panmodal_report(rep_path, report)
+                    print(f"[panmodal] Wrote {rep_path.name} ({report['wall_seconds']}s)", flush=True)
+
+        # ------------------------------------------------------------------ #
+        # ESM-3 Non-3D Auxiliary Input Tracks (ss8, sasa, function)
+        # ------------------------------------------------------------------ #
+        if esm3_tracks:
+            assert bundle is not None
+            rep_path = out_dir / "panmodal_esm3_non3d_tracks.json"
+            if args.overwrite or not _is_valid_cached_report(rep_path):
+                func_recs = (
+                    load_tag_panel_jsonl(go_panel_path, max_records=args.max_queries)
+                    if ("function" in esm3_tracks and go_panel_path.is_file())
+                    else None
+                )
+                if ctx.is_rank0:
+                    print(f"[panmodal] Running ESM-3 non-3D tracks {esm3_tracks} ...", flush=True)
+                report = evaluate_esm3_non3d_tracks(
+                    bundle,
+                    tracks=esm3_tracks,
+                    function_records=func_recs,
+                    device=eff_device,
+                    dtype="bfloat16" if args.dtype == "float32" else args.dtype,
+                    model_root=args.model_root,
+                    n_mlm15_draws=args.n_mlm15_draws,
+                    n_mdm_strata=args.n_mdm_strata,
+                    max_panel_per_group=args.max_panel_per_group,
+                    eval_seed=args.seed,
+                    rank=ctx.rank,
+                    world_size=ctx.world_size,
+                )
+                if ctx.is_rank0:
+                    write_panmodal_report(rep_path, report)
+                    print(f"[panmodal] Wrote {rep_path.name} ({report['wall_seconds']}s)", flush=True)
+            elif ctx.is_rank0:
+                print(f"[panmodal] Skipping cached {rep_path.name}", flush=True)
+
+        # ------------------------------------------------------------------ #
+        # Unified Pan-Modal B_ext(Z) Table Assembly
+        # ------------------------------------------------------------------ #
+        if ctx.is_rank0 and not args.worker_no_summary:
+            _write_unified_summary(args, out_dir)
+    finally:
+        cleanup_standalone_eval_dist(owns_pg)
 
 
 if __name__ == "__main__":

@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import argparse
 import gc
+import inspect
 import json
 import math
+import os
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,15 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.capability.distributed_eval import (  # noqa: E402
+    EvalDistContext,
+    cleanup_standalone_eval_dist,
+    init_standalone_eval_dist,
+    maybe_autospawn_torchrun,
+    resolve_eval_dist_context,
+    resolve_visible_gpu_ids,
+    run_multi_gpu_job_queue,
+)
 from src.capability.multimodal.data import Multimodal3DBundle  # noqa: E402
 from src.capability.multimodal.evaluation import (  # noqa: E402
     evaluate_multimodal_megascale,
@@ -93,7 +104,89 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Permit scoring on a bundle without verified_zero_overlap decontamination metadata (testing only).",
     )
     p.add_argument("--seed", type=int, default=20261129)
+    p.add_argument(
+        "--gpus",
+        type=str,
+        default=None,
+        help="Optional comma-separated GPU IDs for multi-GPU parallel execution (default: all visible GPUs).",
+    )
+    p.add_argument(
+        "--no-multi-gpu",
+        action="store_true",
+        help="Disable automatic multi-GPU job queue / torchrun parallel dispatch.",
+    )
+    p.add_argument("--worker-no-summary", action="store_true", help=argparse.SUPPRESS)
     return p.parse_args(argv)
+
+
+def _extract_cli_flag(argv: Sequence[str], flag: str) -> str | None:
+    for i, tok in enumerate(argv):
+        if tok == flag and i + 1 < len(argv):
+            return argv[i + 1]
+        if tok.startswith(flag + "="):
+            return tok.split("=", 1)[1]
+    return None
+
+
+def _strip_cli_flags(
+    argv: Sequence[str],
+    *,
+    value_flags: set[str],
+    bool_flags: set[str],
+) -> list[str]:
+    out: list[str] = []
+    i = 0
+    n = len(argv)
+    all_flags = value_flags | bool_flags
+    while i < n:
+        tok = argv[i]
+        if tok in bool_flags:
+            i += 1
+            continue
+        if tok in value_flags:
+            i += 2
+            continue
+        if any(tok.startswith(f + "=") for f in all_flags):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _resolve_multi_gpu_slots(args: argparse.Namespace, raw_argv: Sequence[str]) -> list[str]:
+    if args.no_multi_gpu:
+        return []
+    if os.environ.get("WORLD_SIZE") is not None or os.environ.get("PLM_AUTOSPAWNED_TORCHRUN") == "1":
+        return []
+    if os.environ.get("PLM_DISABLE_AUTOSPAWN", "0") == "1":
+        return []
+    explicit_dev = _extract_cli_flag(raw_argv, "--device")
+    force_mgpu = os.environ.get("PLM_FORCE_MULTI_GPU", "0") == "1"
+    if explicit_dev is not None and args.gpus is None and not force_mgpu:
+        dev_low = explicit_dev.strip().lower()
+        if dev_low.startswith("cpu"):
+            return []
+        if dev_low.startswith("cuda:") and dev_low != "cuda:auto":
+            return []
+    vis = resolve_visible_gpu_ids(args.gpus)
+    return vis if len(vis) >= 2 else []
+
+
+def _worker_device_for_slot(args_device: str, gpu_tok: str) -> str:
+    if str(args_device).strip().lower().startswith("cpu") or gpu_tok in ("", "-1"):
+        return "cpu"
+    return "cuda:0"
+
+
+def _optional_dist_kwargs(fn: Callable[..., Any], ctx: EvalDistContext) -> dict[str, Any]:
+    params = inspect.signature(fn).parameters
+    kw: dict[str, Any] = {}
+    if "rank" in params:
+        kw["rank"] = ctx.rank
+    if "world_size" in params:
+        kw["world_size"] = ctx.world_size
+    return kw
 
 
 def _sanitize_for_strict_json(obj: Any) -> Any:
@@ -201,8 +294,11 @@ def rescore_single_checkpoint(
     skip_contacts: bool,
     proteingym_milestone_only: bool,
     eval_seed: int,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     spec = MultimodalRunSpec.from_dict(ckpt["run_spec"])
 
@@ -250,6 +346,8 @@ def rescore_single_checkpoint(
             eval_seed=eval_seed,
             mask_rate=spec.effective_mask_rate,
             eval_temperature_calibration=True,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
         rec["three_tier_bits"] = tt_res
 
@@ -260,6 +358,8 @@ def rescore_single_checkpoint(
         objective=spec.objective,
         batch_size=batch_size,
         precision=precision,
+        rank=ctx.rank,
+        world_size=ctx.world_size,
     )
 
     if spec.mode != "struct_cond":
@@ -270,6 +370,8 @@ def rescore_single_checkpoint(
             milestone_only=bool(proteingym_milestone_only),
             batch_size=batch_size,
             precision=precision,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
         pg_res.update(dict(pg_scope_meta))
         rec["proteingym"] = pg_res
@@ -280,6 +382,7 @@ def rescore_single_checkpoint(
                 objective=spec.objective,
                 batch_size=batch_size,
                 precision=precision,
+                **_optional_dist_kwargs(evaluate_unseen_fold_contacts, ctx),
             )
 
     if spec.mode == "joint_to_seq":
@@ -288,6 +391,8 @@ def rescore_single_checkpoint(
             splits["eval_unseen_fold"],
             batch_size=min(batch_size, 32),
             precision=precision,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
         rec["output_track_bits"] = evaluate_joint_to_seq_structure_track(
             model,
@@ -300,6 +405,8 @@ def rescore_single_checkpoint(
             eval_temperature_calibration=True,
             eval_seed=eval_seed,
             sequence_delta_h_by_split=_seq_delta_h_from_three_tier(tt_res),
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
 
     rec["rescore_wall_sec"] = float(time.perf_counter() - t0)
@@ -348,16 +455,15 @@ def _compact_row(rec: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parse_args(raw_argv)
     t_all = time.perf_counter()
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     bundle = Multimodal3DBundle(args.bundle_dir)
-    splits = bundle.load_splits()
     megascale_data = bundle.load_megascale()
     proteingym_data = bundle.load_proteingym()
-    contact_domains = bundle.load_contacts()
 
     _verify_decontaminated_benchmark(
         megascale_data, "megascale_ddg", allow_unfiltered=bool(args.allow_unfiltered_bundle)
@@ -376,10 +482,7 @@ def main(argv: list[str] | None = None) -> int:
     if not ckpt_paths:
         raise FileNotFoundError("No checkpoints matched discovery criteria")
 
-    dev = torch.device(args.device)
-    max_tr = None if int(args.max_train_domains) <= 0 else int(args.max_train_domains)
-    rows: list[dict[str, Any]] = []
-
+    selected_jobs: list[tuple[Path, MultimodalRunSpec]] = []
     for cp in ckpt_paths:
         # Lightweight header peek for filtering before GPU load
         meta = torch.load(cp, map_location="cpu", weights_only=False)
@@ -393,52 +496,135 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if rid_filter and spec.run_id not in rid_filter:
             continue
+        selected_jobs.append((cp.resolve(), spec))
 
-        print(
-            f"[rescore] Scoring {spec.run_id} (mode={spec.mode}, obj={spec.objective}, scale={spec.scale_id}) ...",
-            flush=True,
+    vis_gpus = _resolve_multi_gpu_slots(args, raw_argv)
+    if len(vis_gpus) >= 2 and len(selected_jobs) >= 2:
+        script_path = str(Path(__file__).resolve())
+        base_args = _strip_cli_flags(
+            raw_argv,
+            value_flags={
+                "--checkpoints",
+                "--checkpoints-dir",
+                "--scales",
+                "--modes",
+                "--objectives",
+                "--run-ids",
+                "--device",
+                "--gpus",
+            },
+            bool_flags={"--include-latest", "--no-multi-gpu", "--worker-no-summary"},
         )
-        rec = rescore_single_checkpoint(
-            cp,
-            splits=splits,
-            megascale_data=megascale_data,
-            proteingym_data=proteingym_data,
-            pg_scope_meta=pg_scope_meta,
-            contact_domains=contact_domains,
-            device=dev,
-            precision=args.precision,
-            batch_size=int(args.batch_size),
-            n_eval_draws=int(args.n_eval_draws),
-            loo_probes=int(args.loo_probes),
-            max_train_domains=max_tr,
-            skip_three_tier=bool(args.skip_three_tier),
-            skip_contacts=bool(args.skip_contacts),
-            proteingym_milestone_only=bool(args.proteingym_milestone_only),
-            eval_seed=int(args.seed),
+        run_multi_gpu_job_queue(
+            selected_jobs,
+            lambda _idx, item, gpu_tok: [
+                sys.executable,
+                script_path,
+                *base_args,
+                "--checkpoints",
+                str(item[0]),
+                "--device",
+                _worker_device_for_slot(args.device, gpu_tok),
+                "--no-multi-gpu",
+                "--worker-no-summary",
+            ],
+            gpus=vis_gpus,
+            label="rescore-multimodal",
         )
-        assert_no_forbidden_infra_strings(rec, label=f"rescore_{spec.run_id}")
-        atomic_write_json_with_sha256(out_dir / f"rescore_{spec.run_id}.json", rec)
-        row = _compact_row(rec)
-        rows.append(row)
-        print(
-            f"[rescore] Done {spec.run_id} ({rec['rescore_wall_sec']:.1f}s): "
-            f"MS={row['megascale_overall']}, PG={row['proteingym_assay']}, "
-            f"b_ext_shuf_cal={row['b_ext_vs_shuffled_cal']}, dh_X|S={row['delta_h_univ_X_given_S']}",
-            flush=True,
-        )
+        rows = []
+        for _cp, spec in selected_jobs:
+            doc = json.loads((out_dir / f"rescore_{spec.run_id}.json").read_text(encoding="utf-8"))
+            rows.append(_compact_row(doc))
+        if not args.worker_no_summary:
+            summary = _sanitize_for_strict_json(
+                {
+                    "schema": RESCORE_SCHEMA,
+                    "created_utc": datetime.now(timezone.utc).isoformat(),
+                    "n_checkpoints_scored": len(rows),
+                    "total_wall_sec": float(time.perf_counter() - t_all),
+                    "runs": rows,
+                }
+            )
+            assert_no_forbidden_infra_strings(summary, label="rescore_summary")
+            atomic_write_json_with_sha256(out_dir / "rescore_summary.json", summary)
+            print(f"[rescore] Completed {len(rows)} checkpoints in {summary['total_wall_sec']:.1f}s", flush=True)
+        return 0
 
-    summary = _sanitize_for_strict_json(
-        {
-            "schema": RESCORE_SCHEMA,
-            "created_utc": datetime.now(timezone.utc).isoformat(),
-            "n_checkpoints_scored": len(rows),
-            "total_wall_sec": float(time.perf_counter() - t_all),
-            "runs": rows,
-        }
+    if (
+        len(vis_gpus) >= 2
+        and len(selected_jobs) == 1
+        and not str(args.device).strip().lower().startswith("cpu")
+        and all(g not in ("", "-1") for g in vis_gpus)
+    ):
+        rc = maybe_autospawn_torchrun(raw_argv, script_path=__file__)
+        if rc is not None:
+            return rc
+
+    explicit_dev = _extract_cli_flag(raw_argv, "--device")
+    ctx, dist_dev, owns_pg = init_standalone_eval_dist(
+        preferred_device=args.device if explicit_dev is not None else None
     )
-    assert_no_forbidden_infra_strings(summary, label="rescore_summary")
-    atomic_write_json_with_sha256(out_dir / "rescore_summary.json", summary)
-    print(f"[rescore] Completed {len(rows)} checkpoints in {summary['total_wall_sec']:.1f}s", flush=True)
+    dev = dist_dev if ctx.world_size > 1 else torch.device(args.device)
+    max_tr = None if int(args.max_train_domains) <= 0 else int(args.max_train_domains)
+    splits = bundle.load_splits()
+    contact_domains = bundle.load_contacts()
+    rows: list[dict[str, Any]] = []
+
+    try:
+        for cp, spec in selected_jobs:
+            if ctx.is_rank0:
+                print(
+                    f"[rescore] Scoring {spec.run_id} (mode={spec.mode}, obj={spec.objective}, scale={spec.scale_id}) ...",
+                    flush=True,
+                )
+            rec = rescore_single_checkpoint(
+                cp,
+                splits=splits,
+                megascale_data=megascale_data,
+                proteingym_data=proteingym_data,
+                pg_scope_meta=pg_scope_meta,
+                contact_domains=contact_domains,
+                device=dev,
+                precision=args.precision,
+                batch_size=int(args.batch_size),
+                n_eval_draws=int(args.n_eval_draws),
+                loo_probes=int(args.loo_probes),
+                max_train_domains=max_tr,
+                skip_three_tier=bool(args.skip_three_tier),
+                skip_contacts=bool(args.skip_contacts),
+                proteingym_milestone_only=bool(args.proteingym_milestone_only),
+                eval_seed=int(args.seed),
+                rank=ctx.rank,
+                world_size=ctx.world_size,
+            )
+            assert_no_forbidden_infra_strings(rec, label=f"rescore_{spec.run_id}")
+            if ctx.is_rank0:
+                atomic_write_json_with_sha256(out_dir / f"rescore_{spec.run_id}.json", rec)
+            row = _compact_row(rec)
+            rows.append(row)
+            if ctx.is_rank0:
+                print(
+                    f"[rescore] Done {spec.run_id} ({rec['rescore_wall_sec']:.1f}s): "
+                    f"MS={row['megascale_overall']}, PG={row['proteingym_assay']}, "
+                    f"b_ext_shuf_cal={row['b_ext_vs_shuffled_cal']}, dh_X|S={row['delta_h_univ_X_given_S']}",
+                    flush=True,
+                )
+
+        if ctx.is_rank0 and not args.worker_no_summary:
+            summary = _sanitize_for_strict_json(
+                {
+                    "schema": RESCORE_SCHEMA,
+                    "created_utc": datetime.now(timezone.utc).isoformat(),
+                    "n_checkpoints_scored": len(rows),
+                    "total_wall_sec": float(time.perf_counter() - t_all),
+                    "runs": rows,
+                }
+            )
+            assert_no_forbidden_infra_strings(summary, label="rescore_summary")
+            atomic_write_json_with_sha256(out_dir / "rescore_summary.json", summary)
+            print(f"[rescore] Completed {len(rows)} checkpoints in {summary['total_wall_sec']:.1f}s", flush=True)
+    finally:
+        cleanup_standalone_eval_dist(owns_pg)
     return 0
 
 

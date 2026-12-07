@@ -35,6 +35,13 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from ..distributed_eval import (
+    build_canonical_batches,
+    gather_indexed_objects,
+    lpt_partition_indices,
+    resolve_eval_dist_context,
+    stripe_canonical_batches,
+)
 from ..open_model_audit.cohort import Paired3DRecord, atomic_write_json_with_sha256
 from ..open_model_audit.metrics import (
     DEFAULT_LOO_PROBES,
@@ -339,6 +346,77 @@ def compute_general_temperature_calibrated_bits(
     }
 
 
+def _precompute_surviving_local_indices(
+    counts: Sequence[int],
+    max_positions: int | None,
+    *,
+    seed: int,
+) -> dict[int, np.ndarray]:
+    """Precompute sorted local position indices per item that survive reservoir sampling."""
+    tot = sum(int(c) for c in counts)
+    if tot <= 0:
+        return {}
+    if max_positions is None or tot <= max(1, int(max_positions)):
+        return {
+            i: np.arange(int(c), dtype=np.int64)
+            for i, c in enumerate(counts)
+            if int(c) > 0
+        }
+    cap = max(1, int(max_positions))
+    rng = np.random.default_rng(int(seed))
+    slot_item = np.full(cap, -1, dtype=np.int64)
+    slot_local = np.full(cap, -1, dtype=np.int64)
+    filled = 0
+    seen = 0
+    for item_i, cnt_raw in enumerate(counts):
+        cnt = int(cnt_raw)
+        for loc_k in range(cnt):
+            seen += 1
+            if filled < cap:
+                slot = filled
+                filled += 1
+            else:
+                j = int(rng.integers(0, seen))
+                if j >= cap:
+                    continue
+                slot = j
+            slot_item[slot] = item_i
+            slot_local[slot] = loc_k
+    by_item: dict[int, list[int]] = defaultdict(list)
+    for s_idx in range(filled):
+        by_item[int(slot_item[s_idx])].append(int(slot_local[s_idx]))
+    return {
+        k: np.asarray(sorted(v), dtype=np.int64)
+        for k, v in by_item.items()
+    }
+
+
+def _slice_cal_payload_np(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    weights: torch.Tensor,
+    keep_idx: np.ndarray | None,
+    *,
+    logits_dtype: torch.dtype,
+) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    n_tot = int(targets.shape[0])
+    if keep_idx is None or keep_idx.size == 0 or n_tot == 0:
+        empty_idx = np.empty((0,), dtype=np.int64)
+        np_dt = np.float16 if logits_dtype == torch.float16 else np.float32
+        return (
+            n_tot,
+            empty_idx,
+            np.empty((0, *logits.shape[1:]), dtype=np_dt),
+            np.empty((0, *targets.shape[1:]), dtype=np.int64),
+            np.empty((0,), dtype=np.float64),
+        )
+    idx_t = torch.as_tensor(keep_idx, dtype=torch.long, device=logits.device)
+    z_np = logits.index_select(0, idx_t).detach().to(device="cpu", dtype=logits_dtype).numpy()
+    y_np = targets.index_select(0, idx_t).detach().to(device="cpu", dtype=torch.long).numpy()
+    w_np = weights.index_select(0, idx_t).detach().to(device="cpu", dtype=torch.float64).numpy()
+    return (n_tot, keep_idx, z_np, y_np, w_np)
+
+
 class _ReservoirCalibrationBuffer:
     """Memory-bounded deterministic reservoir sampler for arbitrary-V structure logits."""
 
@@ -401,6 +479,52 @@ class _ReservoirCalibrationBuffer:
             self._logits[slot] = z_cpu[i]
             self._targets[slot] = y_cpu[i]
             self._weights[slot] = w_cpu[i]
+
+    def add_sparse(
+        self,
+        cal_payload: tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    ) -> None:
+        n, keep_arr, z_np, y_np, w_np = cal_payload
+        if n <= 0:
+            return
+        z_cpu = torch.from_numpy(z_np).to(dtype=self.logits_dtype)
+        y_cpu = torch.from_numpy(y_np).to(dtype=torch.long)
+        w_cpu = torch.from_numpy(w_np).to(dtype=torch.float64)
+
+        if self.max_positions is None:
+            self._chunks_z.append(z_cpu)
+            self._chunks_y.append(y_cpu)
+            self._chunks_w.append(w_cpu)
+            self.total_seen += int(n)
+            self._filled += int(n)
+            return
+
+        if self._logits is None and z_cpu.shape[0] > 0:
+            self._logits = torch.empty((self.max_positions, *z_cpu.shape[1:]), dtype=self.logits_dtype)
+            self._targets = torch.empty((self.max_positions, *y_cpu.shape[1:]), dtype=torch.long)
+            self._weights = torch.empty((self.max_positions,), dtype=torch.float64)
+
+        n_keep = int(keep_arr.size)
+        ptr = 0
+        for loc_k in range(int(n)):
+            self.total_seen += 1
+            if self._filled < self.max_positions:
+                slot: int | None = self._filled
+                self._filled += 1
+            else:
+                j = int(self.rng.integers(0, self.total_seen))
+                slot = j if j < self.max_positions else None
+            if ptr < n_keep and int(keep_arr[ptr]) == loc_k:
+                assert (
+                    slot is not None
+                    and self._logits is not None
+                    and self._targets is not None
+                    and self._weights is not None
+                )
+                self._logits[slot] = z_cpu[ptr]
+                self._targets[slot] = y_cpu[ptr]
+                self._weights[slot] = w_cpu[ptr]
+                ptr += 1
 
     def finalize(self) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, float]:
         if self.total_seen == 0:
@@ -612,6 +736,8 @@ def _eval_joint_to_seq_split_3di(
     eval_temperature_calibration: bool = True,
     max_calibration_positions: int | None = 65_536,
     eval_seed: int = 20261129,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate Foldseek 3Di ``struct_3di_head`` conditioned strictly on unmasked AA sequence S."""
     if not model.has_struct_heads or model.struct_3di_head is None:
@@ -620,6 +746,7 @@ def _eval_joint_to_seq_split_3di(
         raise ValueError("Cannot evaluate empty PackedMultimodalStore")
 
     t0 = time.perf_counter()
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
     was_training = model.training
     model.eval()
     device = next(model.parameters()).device
@@ -631,23 +758,23 @@ def _eval_joint_to_seq_split_3di(
         idx_all = np.asarray(indices, dtype=np.int64).reshape(-1)
     # Sort by length for tight padding
     idx_sorted = idx_all[np.argsort(store.lengths[idx_all], kind="mergesort")]
+    canon_batches = build_canonical_batches(idx_sorted.size, batch_size=batch_size, order_idx=idx_sorted)
+    my_batches = stripe_canonical_batches(canon_batches, rank=ctx.rank, world_size=ctx.world_size)
 
-    total_bits = 0.0
-    total_correct = 0.0
-    total_tokens = 0
-    cal_buf = (
-        _ReservoirCalibrationBuffer(
-            max_positions=max_calibration_positions,
+    keep_by_batch: dict[int, np.ndarray] = {}
+    if eval_temperature_calibration:
+        batch_counts = [int(store.lengths[cb.indices].sum()) for cb in canon_batches]
+        keep_by_batch = _precompute_surviving_local_indices(
+            batch_counts,
+            max_calibration_positions,
             seed=eval_seed,
-            logits_dtype=torch.float16,
         )
-        if eval_temperature_calibration
-        else None
-    )
+
+    local_batch_rows: list[tuple[int, tuple[float, float, int, Any]]] = []
 
     try:
-        for start in range(0, idx_sorted.size, max(1, int(batch_size))):
-            batch_idx = idx_sorted[start : start + int(batch_size)]
+        for cb in my_batches:
+            batch_idx = cb.indices
             batch = store.collate_indices(batch_idx, device=device, pad_to_multiple=8)
             tokens = batch["aa_tokens"]
             lengths = batch["lengths"]
@@ -681,19 +808,47 @@ def _eval_joint_to_seq_split_3di(
             logits_3di = out.struct_3di_logits.float()
             safe_s = torch.where(valid, s_targets, torch.zeros_like(s_targets))
             ce_bits = F.cross_entropy(logits_3di.transpose(1, 2), safe_s, reduction="none").to(torch.float64) / LN2
-            total_bits += float(torch.where(valid, ce_bits, torch.zeros_like(ce_bits)).sum().item())
+            b_bits = float(torch.where(valid, ce_bits, torch.zeros_like(ce_bits)).sum().item())
             preds = logits_3di.argmax(dim=-1)
-            total_correct += float(((preds == safe_s) & valid).sum().item())
-            total_tokens += int(valid.sum().item())
+            b_correct = float(((preds == safe_s) & valid).sum().item())
+            b_tokens = int(valid.sum().item())
 
-            if cal_buf is not None:
+            cal_slice: Any = None
+            if eval_temperature_calibration:
                 sel_z = logits_3di[valid]
                 sel_y = safe_s[valid]
                 sel_w = torch.ones((sel_y.numel(),), dtype=torch.float64, device=device)
-                cal_buf.add(sel_z, sel_y, sel_w)
+                cal_slice = _slice_cal_payload_np(
+                    sel_z,
+                    sel_y,
+                    sel_w,
+                    keep_by_batch.get(cb.batch_idx),
+                    logits_dtype=torch.float16,
+                )
+            local_batch_rows.append((cb.batch_idx, (b_bits, b_correct, b_tokens, cal_slice)))
     finally:
         if was_training:
             model.train()
+
+    gathered_batches = gather_indexed_objects(local_batch_rows, is_distributed=ctx.is_distributed)
+    total_bits = 0.0
+    total_correct = 0.0
+    total_tokens = 0
+    cal_buf = (
+        _ReservoirCalibrationBuffer(
+            max_positions=max_calibration_positions,
+            seed=eval_seed,
+            logits_dtype=torch.float16,
+        )
+        if eval_temperature_calibration
+        else None
+    )
+    for _b_i, (b_bits, b_correct, b_tokens, cal_slice) in gathered_batches:
+        total_bits += float(b_bits)
+        total_correct += float(b_correct)
+        total_tokens += int(b_tokens)
+        if cal_buf is not None and cal_slice is not None:
+            cal_buf.add_sparse(cal_slice)
 
     h_theta = float(total_bits / float(max(1, total_tokens)))
     acc = float(total_correct / float(max(1, total_tokens)))
@@ -737,9 +892,12 @@ def evaluate_joint_to_seq_structure_track(
     max_calibration_positions: int | None = 65_536,
     eval_seed: int = 20261129,
     sequence_delta_h_by_split: Mapping[str, Mapping[str, float | None]] | None = None,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Full 2-tier/3-tier Delta h(X | S) + Delta_cal(X | S) + joint Delta h(S, X) for ``joint_to_seq``."""
     t0 = time.perf_counter()
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
     h0_src = ref_h0_store if ref_h0_store is not None else train_store
     h0_stats, _ = compute_empirical_codebook_entropy(
         h0_src.three_di_flat,
@@ -765,6 +923,8 @@ def evaluate_joint_to_seq_structure_track(
             eval_temperature_calibration=eval_temperature_calibration,
             max_calibration_positions=max_calibration_positions,
             eval_seed=eval_seed + 1,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         ),
         "train": _eval_joint_to_seq_split_3di(
             model,
@@ -776,6 +936,8 @@ def evaluate_joint_to_seq_structure_track(
             eval_temperature_calibration=eval_temperature_calibration,
             max_calibration_positions=max_calibration_positions,
             eval_seed=eval_seed + 2,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         ),
     }
     if unseen_homolog_store is not None:
@@ -788,6 +950,8 @@ def evaluate_joint_to_seq_structure_track(
             eval_temperature_calibration=eval_temperature_calibration,
             max_calibration_positions=max_calibration_positions,
             eval_seed=eval_seed + 3,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
         )
 
     h0_emp = float(h0_stats["H0_empirical_bits"])
@@ -880,6 +1044,8 @@ def evaluate_dplm2_structure_track(
     eval_temperature_calibration: bool = True,
     max_calibration_positions: int | None = 16_384,
     eval_seed: int = 20261129,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate DPLM-2 / DPLM-2-Bit structure output track conditioned on unmasked AA sequence S.
 
@@ -896,12 +1062,17 @@ def evaluate_dplm2_structure_track(
         raise ValueError("Cannot evaluate DPLM-2 structure track on empty records")
 
     t0 = time.perf_counter()
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
     is_bit = bool(adapter.spec.is_bit)
     n_bits = int(getattr(adapter.model, "codebook_embed_dim", 13)) if is_bit else 0
+    cal_logits_dtype = torch.float32 if is_bit else torch.float16
 
     # 1. Encode all target paired 3D structures with DPLM-2 StructTokenizer (0..8191 code indices)
-    encoded_items: list[tuple[Paired3DRecord, list[int], list[int], np.ndarray]] = []
-    for rec in records:
+    rec_costs = [float(max(1, len(r.sequence))) for r in records]
+    my_rec_indices = lpt_partition_indices(rec_costs, rank=ctx.rank, world_size=ctx.world_size)
+    local_encoded: list[tuple[int, tuple[list[int], list[int], np.ndarray]]] = []
+    for rec_i in my_rec_indices:
+        rec = records[rec_i]
         coords = coords_by_key[rec.coords_key]
         aa_ids = _encode_aa_to_ids(rec.sequence)
         s_vocab_ids = [int(x) for x in adapter.encode_backbone(coords).tolist()]
@@ -912,15 +1083,31 @@ def evaluate_dplm2_structure_track(
         code_idx = np.asarray([tid - STRUCT_VOCAB_OFFSET for tid in s_vocab_ids], dtype=np.int64)
         if bool(((code_idx < 0) | (code_idx >= STRUCT_CODEBOOK_SIZE)).any()):
             raise ValueError(f"Invalid DPLM-2 struct code index for {rec.record_id}")
-        encoded_items.append((rec, aa_ids, s_vocab_ids, code_idx))
+        local_encoded.append((rec_i, (aa_ids, s_vocab_ids, code_idx)))
+
+    gathered_encoded = gather_indexed_objects(local_encoded, is_distributed=ctx.is_distributed)
+    encoded_items: list[tuple[Paired3DRecord, list[int], list[int], np.ndarray]] = [
+        (records[rec_i], aa_ids, s_vocab_ids, code_idx)
+        for rec_i, (aa_ids, s_vocab_ids, code_idx) in gathered_encoded
+    ]
 
     # 2. Compute empirical marginal codebook entropy H_0(X) on natural reference structures
     ref_counts: np.ndarray | None = None
     if h0_stats is None:
         if ref_coords_list is not None and len(ref_coords_list) > 0:
+            ref_costs = [float(max(1, int(c.shape[0]))) for c in ref_coords_list]
+            my_ref_idx = lpt_partition_indices(ref_costs, rank=ctx.rank, world_size=ctx.world_size)
+            local_ref = [
+                (
+                    r_i,
+                    np.asarray(adapter.encode_backbone(ref_coords_list[r_i]), dtype=np.int64)
+                    - STRUCT_VOCAB_OFFSET,
+                )
+                for r_i in my_ref_idx
+            ]
             ref_toks = [
-                np.asarray(adapter.encode_backbone(c), dtype=np.int64) - STRUCT_VOCAB_OFFSET
-                for c in ref_coords_list
+                tok_arr
+                for _r_i, tok_arr in gather_indexed_objects(local_ref, is_distributed=ctx.is_distributed)
             ]
             h0_resolved, ref_counts = compute_empirical_codebook_entropy(
                 np.concatenate(ref_toks, axis=0),
@@ -946,34 +1133,67 @@ def evaluate_dplm2_structure_track(
         h0_resolved = dict(h0_stats)
 
     def _eval_subset(sub_items: Sequence[tuple[Paired3DRecord, list[int], list[int], np.ndarray]]) -> dict[str, Any]:
-        prepared: list[tuple[torch.Tensor, int, np.ndarray, int]] = []
-        for rec, aa_ids, s_vocab_ids, code_idx in sub_items:
+        sub_lens = [len(it[0].sequence) for it in sub_items]
+        sub_costs = [float(max(1, ln)) for ln in sub_lens]
+        my_seq_indices = lpt_partition_indices(sub_costs, rank=ctx.rank, world_size=ctx.world_size)
+        prepared_by_idx: dict[int, tuple[torch.Tensor, int, np.ndarray, int]] = {}
+        for seq_i in my_seq_indices:
+            rec, aa_ids, s_vocab_ids, code_idx = sub_items[seq_i]
             base_paired, half = adapter._build_paired_ids([aa_ids], [s_vocab_ids])
-            prepared.append((base_paired, half, code_idx, len(rec.sequence)))
+            prepared_by_idx[seq_i] = (base_paired, half, code_idx, len(rec.sequence))
+
+        def _mode_seq_cal_count(seq_i: int, L: int, mode: str, n_steps: int) -> int:
+            if mode == "mdm_16":
+                return sum(
+                    int(
+                        deterministic_mdm_stratum_mask(
+                            seq_i, L, stratum=step, n_strata=n_steps, eval_seed=eval_seed
+                        )[0].sum()
+                    )
+                    for step in range(n_steps)
+                )
+            if mode == "mlm_15":
+                return sum(
+                    int(
+                        deterministic_fixed_rate_mask(
+                            seq_i, L, draw_idx=step, mask_rate=0.15, eval_seed=eval_seed + 100
+                        ).sum()
+                    )
+                    for step in range(n_steps)
+                )
+            if mode == "all_mask":
+                return int(L * n_steps)
+            raise ValueError(f"Unsupported DPLM-2 structure eval mode {mode!r}")
 
         def _run_mode(mode: str, n_steps: int) -> dict[str, Any]:
             t_m = time.perf_counter()
-            total_weighted_bits = 0.0
-            total_residues = 0
-            total_correct = 0.0
-            total_eval_tokens = 0.0
-            stratum_w_sum = np.zeros(n_steps, dtype=np.float64)
-            stratum_res_sum = np.zeros(n_steps, dtype=np.float64)
-            stratum_mf_sum = np.zeros(n_steps, dtype=np.float64)
-
-            cal_buf = (
-                _ReservoirCalibrationBuffer(
-                    max_positions=max_calibration_positions,
-                    seed=eval_seed + (11 if mode == "mdm_16" else (23 if mode == "mlm_15" else 37)),
-                    logits_dtype=torch.float32 if is_bit else torch.float16,
+            cal_seed = eval_seed + (11 if mode == "mdm_16" else (23 if mode == "mlm_15" else 37))
+            keep_by_seq: dict[int, np.ndarray] = {}
+            if eval_temperature_calibration:
+                seq_counts = [
+                    _mode_seq_cal_count(seq_i, sub_lens[seq_i], mode, n_steps)
+                    for seq_i in range(len(sub_items))
+                ]
+                keep_by_seq = _precompute_surviving_local_indices(
+                    seq_counts,
+                    max_calibration_positions,
+                    seed=cal_seed,
                 )
-                if eval_temperature_calibration
-                else None
-            )
 
+            local_seq_rows: list[tuple[int, Any]] = []
             with adapter._precision_ctx():
-                for seq_i, (base_paired, half, code_idx_np, L) in enumerate(prepared):
+                for seq_i in my_seq_indices:
+                    base_paired, _half, code_idx_np, L = prepared_by_idx[seq_i]
                     seq_step_bits: list[float] = []
+                    seq_correct = 0.0
+                    seq_eval_tokens = 0.0
+                    seq_stratum_w = np.zeros(n_steps, dtype=np.float64) if mode == "mdm_16" else None
+                    seq_stratum_res = np.zeros(n_steps, dtype=np.float64) if mode == "mdm_16" else None
+                    seq_stratum_mf = np.zeros(n_steps, dtype=np.float64) if mode == "mdm_16" else None
+                    seq_z_parts: list[torch.Tensor] = []
+                    seq_y_parts: list[torch.Tensor] = []
+                    seq_w_parts: list[torch.Tensor] = []
+
                     for step in range(n_steps):
                         if mode == "mdm_16":
                             m, _mc, _u = deterministic_mdm_stratum_mask(
@@ -1017,15 +1237,17 @@ def evaluate_dplm2_structure_track(
                             )
                             pred_bits = st_logits.argmax(dim=-1)
                             exact_match = (pred_bits == y_bits).all(dim=-1)
-                            total_correct += float(exact_match.sum().item())
-                            if cal_buf is not None:
+                            seq_correct += float(exact_match.sum().item())
+                            if eval_temperature_calibration:
                                 w_site = torch.full(
                                     (len(pos),),
                                     float(L) / float(n_steps * len(pos)),
                                     dtype=torch.float64,
                                     device=adapter.device,
                                 )
-                                cal_buf.add(st_logits, y_bits, w_site)
+                                seq_z_parts.append(st_logits)
+                                seq_y_parts.append(y_bits)
+                                seq_w_parts.append(w_site)
                         else:
                             st_logits = net_out["logits"][
                                 0,
@@ -1034,27 +1256,90 @@ def evaluate_dplm2_structure_track(
                             ].float()
                             ce_bits = F.cross_entropy(st_logits, y_code, reduction="none").to(torch.float64) / LN2
                             preds = st_logits.argmax(dim=-1)
-                            total_correct += float((preds == y_code).sum().item())
-                            if cal_buf is not None:
+                            seq_correct += float((preds == y_code).sum().item())
+                            if eval_temperature_calibration:
                                 w_site = torch.full(
                                     (len(pos),),
                                     float(L) / float(n_steps * len(pos)),
                                     dtype=torch.float64,
                                     device=adapter.device,
                                 )
-                                cal_buf.add(st_logits, y_code, w_site)
+                                seq_z_parts.append(st_logits)
+                                seq_y_parts.append(y_code)
+                                seq_w_parts.append(w_site)
 
                         h_step = float(ce_bits.mean().item())
                         seq_step_bits.append(h_step)
-                        total_eval_tokens += float(len(pos))
+                        seq_eval_tokens += float(len(pos))
                         if mode == "mdm_16":
-                            stratum_w_sum[step] += h_step * float(L)
-                            stratum_res_sum[step] += float(L)
-                            stratum_mf_sum[step] += (float(len(pos)) / float(L)) * float(L)
+                            assert seq_stratum_w is not None and seq_stratum_res is not None and seq_stratum_mf is not None
+                            seq_stratum_w[step] += h_step * float(L)
+                            seq_stratum_res[step] += float(L)
+                            seq_stratum_mf[step] += (float(len(pos)) / float(L)) * float(L)
 
                     seq_mean = float(np.mean(seq_step_bits))
-                    total_weighted_bits += seq_mean * float(L)
-                    total_residues += L
+                    cal_slice: Any = None
+                    if eval_temperature_calibration:
+                        cal_slice = _slice_cal_payload_np(
+                            torch.cat(seq_z_parts, dim=0),
+                            torch.cat(seq_y_parts, dim=0),
+                            torch.cat(seq_w_parts, dim=0),
+                            keep_by_seq.get(seq_i),
+                            logits_dtype=cal_logits_dtype,
+                        )
+                    local_seq_rows.append(
+                        (
+                            seq_i,
+                            (
+                                seq_mean * float(L),
+                                int(L),
+                                seq_correct,
+                                seq_eval_tokens,
+                                seq_stratum_w,
+                                seq_stratum_res,
+                                seq_stratum_mf,
+                                cal_slice,
+                            ),
+                        )
+                    )
+
+            gathered_seq_rows = gather_indexed_objects(local_seq_rows, is_distributed=ctx.is_distributed)
+            total_weighted_bits = 0.0
+            total_residues = 0
+            total_correct = 0.0
+            total_eval_tokens = 0.0
+            stratum_w_sum = np.zeros(n_steps, dtype=np.float64)
+            stratum_res_sum = np.zeros(n_steps, dtype=np.float64)
+            stratum_mf_sum = np.zeros(n_steps, dtype=np.float64)
+            cal_buf = (
+                _ReservoirCalibrationBuffer(
+                    max_positions=max_calibration_positions,
+                    seed=cal_seed,
+                    logits_dtype=cal_logits_dtype,
+                )
+                if eval_temperature_calibration
+                else None
+            )
+            for _seq_i, (
+                s_wbits,
+                s_len,
+                s_corr,
+                s_etok,
+                s_sw,
+                s_sres,
+                s_smf,
+                cal_slice,
+            ) in gathered_seq_rows:
+                total_weighted_bits += float(s_wbits)
+                total_residues += int(s_len)
+                total_correct += float(s_corr)
+                total_eval_tokens += float(s_etok)
+                if mode == "mdm_16" and s_sw is not None:
+                    stratum_w_sum += s_sw
+                    stratum_res_sum += s_sres
+                    stratum_mf_sum += s_smf
+                if cal_buf is not None and cal_slice is not None:
+                    cal_buf.add_sparse(cal_slice)
 
             h_theta = float(total_weighted_bits / float(max(1, total_residues)))
             acc = float(total_correct / float(max(1.0, total_eval_tokens)))
@@ -1100,28 +1385,39 @@ def evaluate_dplm2_structure_track(
 
         def _run_loo() -> dict[str, Any]:
             t_l = time.perf_counter()
-            total_weighted_bits = 0.0
-            total_residues = 0
-            total_correct = 0.0
-            total_eval_tokens = 0.0
             bs = max(1, int(loo_batch_size))
-            cal_buf = (
-                _ReservoirCalibrationBuffer(
-                    max_positions=max_calibration_positions,
-                    seed=eval_seed + 51,
-                    logits_dtype=torch.float32 if is_bit else torch.float16,
+            cal_seed = eval_seed + 51
+            keep_by_seq: dict[int, np.ndarray] = {}
+            if eval_temperature_calibration:
+                loo_counts = [
+                    int(
+                        deterministic_loo_positions(
+                            seq_i, sub_lens[seq_i], n_probes=int(n_loo_probes), eval_seed=eval_seed + 200
+                        ).size
+                    )
+                    for seq_i in range(len(sub_items))
+                ]
+                keep_by_seq = _precompute_surviving_local_indices(
+                    loo_counts,
+                    max_calibration_positions,
+                    seed=cal_seed,
                 )
-                if eval_temperature_calibration
-                else None
-            )
 
+            local_loo_rows: list[tuple[int, Any]] = []
             with adapter._precision_ctx():
-                for seq_i, (base_paired, _half, code_idx_np, L) in enumerate(prepared):
+                for seq_i in my_seq_indices:
+                    base_paired, _half, code_idx_np, L = prepared_by_idx[seq_i]
                     probe_pos = deterministic_loo_positions(
                         seq_i, L, n_probes=int(n_loo_probes), eval_seed=eval_seed + 200
                     )
                     n_p = int(probe_pos.size)
                     ce_list: list[float] = []
+                    seq_correct = 0.0
+                    seq_eval_tokens = 0.0
+                    seq_z_parts: list[torch.Tensor] = []
+                    seq_y_parts: list[torch.Tensor] = []
+                    seq_w_parts: list[torch.Tensor] = []
+
                     for st_i in range(0, n_p, bs):
                         chunk = probe_pos[st_i : st_i + bs]
                         cur = int(chunk.size)
@@ -1152,15 +1448,17 @@ def evaluate_dplm2_structure_track(
                                 / LN2
                             )
                             pred_bits = st_logits.argmax(dim=-1)
-                            total_correct += float((pred_bits == y_bits).all(dim=-1).sum().item())
-                            if cal_buf is not None:
+                            seq_correct += float((pred_bits == y_bits).all(dim=-1).sum().item())
+                            if eval_temperature_calibration:
                                 w_site = torch.full(
                                     (cur,),
                                     float(L) / float(n_p),
                                     dtype=torch.float64,
                                     device=adapter.device,
                                 )
-                                cal_buf.add(st_logits, y_bits, w_site)
+                                seq_z_parts.append(st_logits)
+                                seq_y_parts.append(y_bits)
+                                seq_w_parts.append(w_site)
                         else:
                             st_logits = net_out["logits"][
                                 row_ar,
@@ -1168,22 +1466,65 @@ def evaluate_dplm2_structure_track(
                                 STRUCT_VOCAB_OFFSET : STRUCT_VOCAB_OFFSET + STRUCT_CODEBOOK_SIZE,
                             ].float()
                             ce_bits = F.cross_entropy(st_logits, y_code, reduction="none").to(torch.float64) / LN2
-                            total_correct += float((st_logits.argmax(dim=-1) == y_code).sum().item())
-                            if cal_buf is not None:
+                            seq_correct += float((st_logits.argmax(dim=-1) == y_code).sum().item())
+                            if eval_temperature_calibration:
                                 w_site = torch.full(
                                     (cur,),
                                     float(L) / float(n_p),
                                     dtype=torch.float64,
                                     device=adapter.device,
                                 )
-                                cal_buf.add(st_logits, y_code, w_site)
+                                seq_z_parts.append(st_logits)
+                                seq_y_parts.append(y_code)
+                                seq_w_parts.append(w_site)
 
                         ce_list.extend(ce_bits.detach().cpu().tolist())
-                        total_eval_tokens += float(cur)
+                        seq_eval_tokens += float(cur)
 
                     seq_mean = float(np.mean(ce_list))
-                    total_weighted_bits += seq_mean * float(L)
-                    total_residues += L
+                    cal_slice: Any = None
+                    if eval_temperature_calibration:
+                        cal_slice = _slice_cal_payload_np(
+                            torch.cat(seq_z_parts, dim=0),
+                            torch.cat(seq_y_parts, dim=0),
+                            torch.cat(seq_w_parts, dim=0),
+                            keep_by_seq.get(seq_i),
+                            logits_dtype=cal_logits_dtype,
+                        )
+                    local_loo_rows.append(
+                        (
+                            seq_i,
+                            (
+                                seq_mean * float(L),
+                                int(L),
+                                seq_correct,
+                                seq_eval_tokens,
+                                cal_slice,
+                            ),
+                        )
+                    )
+
+            gathered_loo = gather_indexed_objects(local_loo_rows, is_distributed=ctx.is_distributed)
+            total_weighted_bits = 0.0
+            total_residues = 0
+            total_correct = 0.0
+            total_eval_tokens = 0.0
+            cal_buf = (
+                _ReservoirCalibrationBuffer(
+                    max_positions=max_calibration_positions,
+                    seed=cal_seed,
+                    logits_dtype=cal_logits_dtype,
+                )
+                if eval_temperature_calibration
+                else None
+            )
+            for _seq_i, (s_wbits, s_len, s_corr, s_etok, cal_slice) in gathered_loo:
+                total_weighted_bits += float(s_wbits)
+                total_residues += int(s_len)
+                total_correct += float(s_corr)
+                total_eval_tokens += float(s_etok)
+                if cal_buf is not None and cal_slice is not None:
+                    cal_buf.add_sparse(cal_slice)
 
             h_theta = float(total_weighted_bits / float(max(1, total_residues)))
             acc = float(total_correct / float(max(1.0, total_eval_tokens)))
@@ -1305,6 +1646,8 @@ def evaluate_esm3_structure_track(
     eval_temperature_calibration: bool = True,
     max_calibration_positions: int | None = 16_384,
     eval_seed: int = 20261129,
+    rank: int | None = None,
+    world_size: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate ESM-3 4,096-token VQ structure output track conditioned on unmasked AA sequence S.
 
@@ -1315,36 +1658,51 @@ def evaluate_esm3_structure_track(
         raise ValueError("Cannot evaluate ESM-3 structure track on empty records")
 
     t0 = time.perf_counter()
+    ctx = resolve_eval_dist_context(rank=rank, world_size=world_size)
     struct_tok_obj = getattr(getattr(model, "tokenizers", None), "structure", None)
     struct_mask_id = int(getattr(struct_tok_obj, "mask_token_id", ESM3_STRUCT_MASK_TOKEN_ID))
     codebook_size = ESM3_STRUCT_CODEBOOK_SIZE
 
-    encoded_items: list[tuple[Paired3DRecord, torch.Tensor, torch.Tensor, np.ndarray]] = []
-    skipped_invalid_total = 0
-    for rec in records:
+    rec_costs = [float(max(1, len(r.sequence))) for r in records]
+    my_rec_indices = lpt_partition_indices(rec_costs, rank=ctx.rank, world_size=ctx.world_size)
+    local_enc: list[tuple[int, tuple[np.ndarray, np.ndarray, np.ndarray, int]]] = []
+    for rec_i in my_rec_indices:
+        rec = records[rec_i]
         coords = coords_by_key[rec.coords_key]
         pt = _encode_esm3_protein(model, rec.sequence, coords, device=device)
-        seq_t = pt.sequence.to(device)
-        struct_t = pt.structure.to(device)
+        seq_np = pt.sequence.detach().cpu().numpy().astype(np.int64)
+        struct_np = pt.structure.detach().cpu().numpy().astype(np.int64)
         L = len(rec.sequence)
-        res_struct = struct_t[1 : 1 + L].detach().cpu().numpy().astype(np.int64)
+        res_struct = struct_np[1 : 1 + L]
         valid_pos = np.flatnonzero((res_struct >= 0) & (res_struct < codebook_size))
-        skipped_invalid_total += int(L - valid_pos.size)
         if valid_pos.size == 0:
             raise ValueError(f"ESM-3 produced zero valid codebook tokens for {rec.record_id}")
-        encoded_items.append((rec, seq_t, struct_t, valid_pos))
+        local_enc.append((rec_i, (seq_np, struct_np, valid_pos, int(L - valid_pos.size))))
+
+    gathered_enc = gather_indexed_objects(local_enc, is_distributed=ctx.is_distributed)
+    encoded_items: list[tuple[Paired3DRecord, np.ndarray, np.ndarray, np.ndarray]] = []
+    skipped_invalid_total = 0
+    for rec_i, (seq_np, struct_np, valid_pos, n_skip) in gathered_enc:
+        skipped_invalid_total += int(n_skip)
+        encoded_items.append((records[rec_i], seq_np, struct_np, valid_pos))
 
     # Empirical marginal H_0(X) over 4,096 VQ codebook on natural reference structures
     ref_counts: np.ndarray | None = None
     if h0_stats is None:
         if ref_backbones is not None and len(ref_backbones) > 0:
-            ref_toks: list[np.ndarray] = []
-            for _dom_id, r_seq, r_coords in ref_backbones:
+            ref_costs = [float(max(1, len(item[1]))) for item in ref_backbones]
+            my_ref_idx = lpt_partition_indices(ref_costs, rank=ctx.rank, world_size=ctx.world_size)
+            local_ref: list[tuple[int, np.ndarray]] = []
+            for ref_i in my_ref_idx:
+                _dom_id, r_seq, r_coords = ref_backbones[ref_i]
                 pt_ref = _encode_esm3_protein(model, r_seq, r_coords, device=device)
                 arr = pt_ref.structure[1 : 1 + len(r_seq)].detach().cpu().numpy().astype(np.int64)
                 arr = arr[(arr >= 0) & (arr < codebook_size)]
                 if arr.size > 0:
-                    ref_toks.append(arr)
+                    local_ref.append((ref_i, arr))
+            ref_toks = [
+                arr for _ref_i, arr in gather_indexed_objects(local_ref, is_distributed=ctx.is_distributed)
+            ]
             h0_resolved, ref_counts = compute_empirical_codebook_entropy(
                 np.concatenate(ref_toks, axis=0),
                 codebook_size,
@@ -1358,8 +1716,8 @@ def evaluate_esm3_structure_track(
                 "paired_3d_panel_natural_cath_s40" if nat_items else "paired_3d_panel_all"
             )
             toks_list = []
-            for rec, _st, struct_t, valid_pos in src_items:
-                arr = struct_t[1 : 1 + len(rec.sequence)].detach().cpu().numpy().astype(np.int64)
+            for rec, _st, struct_np, valid_pos in src_items:
+                arr = struct_np[1 : 1 + len(rec.sequence)]
                 toks_list.append(arr[valid_pos])
             h0_resolved, ref_counts = compute_empirical_codebook_entropy(
                 np.concatenate(toks_list, axis=0),
@@ -1371,32 +1729,73 @@ def evaluate_esm3_structure_track(
         h0_resolved = dict(h0_stats)
 
     def _eval_subset(
-        sub_items: Sequence[tuple[Paired3DRecord, torch.Tensor, torch.Tensor, np.ndarray]],
+        sub_items: Sequence[tuple[Paired3DRecord, np.ndarray, np.ndarray, np.ndarray]],
     ) -> dict[str, Any]:
-        def _run_mask_mode(mode: str, n_steps: int) -> dict[str, Any]:
-            t_m = time.perf_counter()
-            total_weighted_bits = 0.0
-            total_residues = 0
-            total_correct = 0.0
-            total_eval_tokens = 0.0
-            stratum_w_sum = np.zeros(n_steps, dtype=np.float64)
-            stratum_res_sum = np.zeros(n_steps, dtype=np.float64)
-            stratum_mf_sum = np.zeros(n_steps, dtype=np.float64)
-
-            cal_buf = (
-                _ReservoirCalibrationBuffer(
-                    max_positions=max_calibration_positions,
-                    seed=eval_seed + (13 if mode == "mdm_16" else (29 if mode == "mlm_15" else 43)),
-                    logits_dtype=torch.float16,
-                )
-                if eval_temperature_calibration
-                else None
+        sub_n_valid = [int(it[3].size) for it in sub_items]
+        sub_costs = [float(max(1, nv)) for nv in sub_n_valid]
+        my_seq_indices = lpt_partition_indices(sub_costs, rank=ctx.rank, world_size=ctx.world_size)
+        tensors_by_idx: dict[int, tuple[torch.Tensor, torch.Tensor, np.ndarray]] = {}
+        for seq_i in my_seq_indices:
+            _rec, seq_np, struct_np, valid_pos = sub_items[seq_i]
+            tensors_by_idx[seq_i] = (
+                torch.as_tensor(seq_np, dtype=torch.long, device=device),
+                torch.as_tensor(struct_np, dtype=torch.long, device=device),
+                valid_pos,
             )
 
+        def _mask_mode_cal_count(seq_i: int, n_valid: int, mode: str, n_steps: int) -> int:
+            if mode == "mdm_16":
+                return sum(
+                    int(
+                        deterministic_mdm_stratum_mask(
+                            seq_i, n_valid, stratum=step, n_strata=n_steps, eval_seed=eval_seed
+                        )[0].sum()
+                    )
+                    for step in range(n_steps)
+                )
+            if mode == "mlm_15":
+                return sum(
+                    int(
+                        deterministic_fixed_rate_mask(
+                            seq_i, n_valid, draw_idx=step, mask_rate=0.15, eval_seed=eval_seed + 100
+                        ).sum()
+                    )
+                    for step in range(n_steps)
+                )
+            if mode == "all_mask":
+                return int(n_valid * n_steps)
+            raise ValueError(f"Unsupported ESM-3 mask mode {mode!r}")
+
+        def _run_mask_mode(mode: str, n_steps: int) -> dict[str, Any]:
+            t_m = time.perf_counter()
+            cal_seed = eval_seed + (13 if mode == "mdm_16" else (29 if mode == "mlm_15" else 43))
+            keep_by_seq: dict[int, np.ndarray] = {}
+            if eval_temperature_calibration:
+                seq_counts = [
+                    _mask_mode_cal_count(seq_i, sub_n_valid[seq_i], mode, n_steps)
+                    for seq_i in range(len(sub_items))
+                ]
+                keep_by_seq = _precompute_surviving_local_indices(
+                    seq_counts,
+                    max_calibration_positions,
+                    seed=cal_seed,
+                )
+
+            local_seq_rows: list[tuple[int, Any]] = []
             with _esm3_autocast_ctx(model, device):
-                for seq_i, (rec, seq_t, struct_t, valid_pos) in enumerate(sub_items):
+                for seq_i in my_seq_indices:
+                    seq_t, struct_t, valid_pos = tensors_by_idx[seq_i]
                     n_valid = int(valid_pos.size)
                     seq_step_bits: list[float] = []
+                    seq_correct = 0.0
+                    seq_eval_tokens = 0.0
+                    seq_stratum_w = np.zeros(n_steps, dtype=np.float64) if mode == "mdm_16" else None
+                    seq_stratum_res = np.zeros(n_steps, dtype=np.float64) if mode == "mdm_16" else None
+                    seq_stratum_mf = np.zeros(n_steps, dtype=np.float64) if mode == "mdm_16" else None
+                    seq_z_parts: list[torch.Tensor] = []
+                    seq_y_parts: list[torch.Tensor] = []
+                    seq_w_parts: list[torch.Tensor] = []
+
                     for step in range(n_steps):
                         if mode == "mdm_16":
                             m, _mc, _u = deterministic_mdm_stratum_mask(
@@ -1426,24 +1825,87 @@ def evaluate_esm3_structure_track(
                         ce_bits = F.cross_entropy(st_logits, y_t, reduction="none").to(torch.float64) / LN2
                         h_step = float(ce_bits.mean().item())
                         seq_step_bits.append(h_step)
-                        total_correct += float((st_logits.argmax(dim=-1) == y_t).sum().item())
-                        total_eval_tokens += float(len(pos))
+                        seq_correct += float((st_logits.argmax(dim=-1) == y_t).sum().item())
+                        seq_eval_tokens += float(len(pos))
                         if mode == "mdm_16":
-                            stratum_w_sum[step] += h_step * float(n_valid)
-                            stratum_res_sum[step] += float(n_valid)
-                            stratum_mf_sum[step] += (float(len(pos)) / float(n_valid)) * float(n_valid)
-                        if cal_buf is not None:
+                            assert seq_stratum_w is not None and seq_stratum_res is not None and seq_stratum_mf is not None
+                            seq_stratum_w[step] += h_step * float(n_valid)
+                            seq_stratum_res[step] += float(n_valid)
+                            seq_stratum_mf[step] += (float(len(pos)) / float(n_valid)) * float(n_valid)
+                        if eval_temperature_calibration:
                             w_site = torch.full(
                                 (len(pos),),
                                 float(n_valid) / float(n_steps * len(pos)),
                                 dtype=torch.float64,
                                 device=device,
                             )
-                            cal_buf.add(st_logits, y_t, w_site)
+                            seq_z_parts.append(st_logits)
+                            seq_y_parts.append(y_t)
+                            seq_w_parts.append(w_site)
 
                     seq_mean = float(np.mean(seq_step_bits))
-                    total_weighted_bits += seq_mean * float(n_valid)
-                    total_residues += n_valid
+                    cal_slice: Any = None
+                    if eval_temperature_calibration:
+                        cal_slice = _slice_cal_payload_np(
+                            torch.cat(seq_z_parts, dim=0),
+                            torch.cat(seq_y_parts, dim=0),
+                            torch.cat(seq_w_parts, dim=0),
+                            keep_by_seq.get(seq_i),
+                            logits_dtype=torch.float16,
+                        )
+                    local_seq_rows.append(
+                        (
+                            seq_i,
+                            (
+                                seq_mean * float(n_valid),
+                                n_valid,
+                                seq_correct,
+                                seq_eval_tokens,
+                                seq_stratum_w,
+                                seq_stratum_res,
+                                seq_stratum_mf,
+                                cal_slice,
+                            ),
+                        )
+                    )
+
+            gathered_rows = gather_indexed_objects(local_seq_rows, is_distributed=ctx.is_distributed)
+            total_weighted_bits = 0.0
+            total_residues = 0
+            total_correct = 0.0
+            total_eval_tokens = 0.0
+            stratum_w_sum = np.zeros(n_steps, dtype=np.float64)
+            stratum_res_sum = np.zeros(n_steps, dtype=np.float64)
+            stratum_mf_sum = np.zeros(n_steps, dtype=np.float64)
+            cal_buf = (
+                _ReservoirCalibrationBuffer(
+                    max_positions=max_calibration_positions,
+                    seed=cal_seed,
+                    logits_dtype=torch.float16,
+                )
+                if eval_temperature_calibration
+                else None
+            )
+            for _seq_i, (
+                s_wbits,
+                s_nval,
+                s_corr,
+                s_etok,
+                s_sw,
+                s_sres,
+                s_smf,
+                cal_slice,
+            ) in gathered_rows:
+                total_weighted_bits += float(s_wbits)
+                total_residues += int(s_nval)
+                total_correct += float(s_corr)
+                total_eval_tokens += float(s_etok)
+                if mode == "mdm_16" and s_sw is not None:
+                    stratum_w_sum += s_sw
+                    stratum_res_sum += s_sres
+                    stratum_mf_sum += s_smf
+                if cal_buf is not None and cal_slice is not None:
+                    cal_buf.add_sparse(cal_slice)
 
             h_theta = float(total_weighted_bits / float(max(1, total_residues)))
             acc = float(total_correct / float(max(1.0, total_eval_tokens)))
@@ -1484,23 +1946,28 @@ def evaluate_esm3_structure_track(
 
         def _run_loo() -> dict[str, Any]:
             t_l = time.perf_counter()
-            total_weighted_bits = 0.0
-            total_residues = 0
-            total_correct = 0.0
-            total_eval_tokens = 0.0
             bs = max(1, int(loo_batch_size))
-            cal_buf = (
-                _ReservoirCalibrationBuffer(
-                    max_positions=max_calibration_positions,
-                    seed=eval_seed + 53,
-                    logits_dtype=torch.float16,
+            cal_seed = eval_seed + 53
+            keep_by_seq: dict[int, np.ndarray] = {}
+            if eval_temperature_calibration:
+                loo_counts = [
+                    int(
+                        deterministic_loo_positions(
+                            seq_i, sub_n_valid[seq_i], n_probes=int(n_loo_probes), eval_seed=eval_seed + 200
+                        ).size
+                    )
+                    for seq_i in range(len(sub_items))
+                ]
+                keep_by_seq = _precompute_surviving_local_indices(
+                    loo_counts,
+                    max_calibration_positions,
+                    seed=cal_seed,
                 )
-                if eval_temperature_calibration
-                else None
-            )
 
+            local_loo_rows: list[tuple[int, Any]] = []
             with _esm3_autocast_ctx(model, device):
-                for seq_i, (_rec, seq_t, struct_t, valid_pos) in enumerate(sub_items):
+                for seq_i in my_seq_indices:
+                    seq_t, struct_t, valid_pos = tensors_by_idx[seq_i]
                     n_valid = int(valid_pos.size)
                     probe_local = deterministic_loo_positions(
                         seq_i, n_valid, n_probes=int(n_loo_probes), eval_seed=eval_seed + 200
@@ -1508,6 +1975,12 @@ def evaluate_esm3_structure_track(
                     probe_pos = valid_pos[probe_local]
                     n_p = int(probe_pos.size)
                     ce_list: list[float] = []
+                    seq_correct = 0.0
+                    seq_eval_tokens = 0.0
+                    seq_z_parts: list[torch.Tensor] = []
+                    seq_y_parts: list[torch.Tensor] = []
+                    seq_w_parts: list[torch.Tensor] = []
+
                     for st_i in range(0, n_p, bs):
                         chunk = probe_pos[st_i : st_i + bs]
                         cur = int(chunk.size)
@@ -1524,20 +1997,63 @@ def evaluate_esm3_structure_track(
                         y_t = struct_t.index_select(0, tok_idx).long()
                         ce_bits = F.cross_entropy(st_logits, y_t, reduction="none").to(torch.float64) / LN2
                         ce_list.extend(ce_bits.cpu().tolist())
-                        total_correct += float((st_logits.argmax(dim=-1) == y_t).sum().item())
-                        total_eval_tokens += float(cur)
-                        if cal_buf is not None:
+                        seq_correct += float((st_logits.argmax(dim=-1) == y_t).sum().item())
+                        seq_eval_tokens += float(cur)
+                        if eval_temperature_calibration:
                             w_site = torch.full(
                                 (cur,),
                                 float(n_valid) / float(n_p),
                                 dtype=torch.float64,
                                 device=device,
                             )
-                            cal_buf.add(st_logits, y_t, w_site)
+                            seq_z_parts.append(st_logits)
+                            seq_y_parts.append(y_t)
+                            seq_w_parts.append(w_site)
 
                     seq_mean = float(np.mean(ce_list))
-                    total_weighted_bits += seq_mean * float(n_valid)
-                    total_residues += n_valid
+                    cal_slice: Any = None
+                    if eval_temperature_calibration:
+                        cal_slice = _slice_cal_payload_np(
+                            torch.cat(seq_z_parts, dim=0),
+                            torch.cat(seq_y_parts, dim=0),
+                            torch.cat(seq_w_parts, dim=0),
+                            keep_by_seq.get(seq_i),
+                            logits_dtype=torch.float16,
+                        )
+                    local_loo_rows.append(
+                        (
+                            seq_i,
+                            (
+                                seq_mean * float(n_valid),
+                                n_valid,
+                                seq_correct,
+                                seq_eval_tokens,
+                                cal_slice,
+                            ),
+                        )
+                    )
+
+            gathered_loo = gather_indexed_objects(local_loo_rows, is_distributed=ctx.is_distributed)
+            total_weighted_bits = 0.0
+            total_residues = 0
+            total_correct = 0.0
+            total_eval_tokens = 0.0
+            cal_buf = (
+                _ReservoirCalibrationBuffer(
+                    max_positions=max_calibration_positions,
+                    seed=cal_seed,
+                    logits_dtype=torch.float16,
+                )
+                if eval_temperature_calibration
+                else None
+            )
+            for _seq_i, (s_wbits, s_nval, s_corr, s_etok, cal_slice) in gathered_loo:
+                total_weighted_bits += float(s_wbits)
+                total_residues += int(s_nval)
+                total_correct += float(s_corr)
+                total_eval_tokens += float(s_etok)
+                if cal_buf is not None and cal_slice is not None:
+                    cal_buf.add_sparse(cal_slice)
 
             h_theta = float(total_weighted_bits / float(max(1, total_residues)))
             acc = float(total_correct / float(max(1.0, total_eval_tokens)))
@@ -1575,7 +2091,7 @@ def evaluate_esm3_structure_track(
             out_modes["all_mask"] = _run_mask_mode("all_mask", 1)
         return out_modes
 
-    by_group: dict[str, list[tuple[Paired3DRecord, torch.Tensor, torch.Tensor, np.ndarray]]] = defaultdict(list)
+    by_group: dict[str, list[tuple[Paired3DRecord, np.ndarray, np.ndarray, np.ndarray]]] = defaultdict(list)
     for item in encoded_items:
         by_group[item[0].domain_group].append(item)
 
