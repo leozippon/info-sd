@@ -1588,6 +1588,14 @@ def execute_nextgen_run(
             if epoch in save_milestone_set:
                 _save_ckpt(ckpt_dir / f"{run_spec.run_id}_e{epoch:04d}.pt", epoch + 1, 0, save_opt_shards=False)
 
+            if is_final_ep and run_spec.save_final_checkpoint:
+                _save_ckpt(
+                    ckpt_dir / f"{run_spec.run_id}_final.pt",
+                    int(run_spec.max_epochs) + 1,
+                    0,
+                    save_opt_shards=False,
+                )
+
             if (epoch in eval_epoch_set or is_final_ep) and epoch not in evaluated_epochs:
                 if ctx.rank == 0:
                     ms_entry = _run_evaluation(
@@ -1614,14 +1622,6 @@ def execute_nextgen_run(
                     if ctx.is_distributed:
                         dist.barrier()
                     last_ckpt_time = time.perf_counter()
-
-        if run_spec.save_final_checkpoint:
-            _save_ckpt(
-                ckpt_dir / f"{run_spec.run_id}_final.pt",
-                int(run_spec.max_epochs) + 1,
-                0,
-                save_opt_shards=False,
-            )
 
         peak_vram_gb = (
             float(torch.cuda.max_memory_allocated(ctx.device)) / float(1024 ** 3)
