@@ -24,6 +24,11 @@ from ..memory_capacity.optimizers import (
     set_optimizer_lr,
 )
 from ..multimodal.data import discretize_local_3di_fallback, encode_3di_sequence
+from ..provenance import (
+    collect_runtime_provenance,
+    extract_recorded_config_sha256,
+    verify_run_id_config_integrity,
+)
 from ..supply_demand.corpus import Stage2Bundle, atomic_write_json_with_sha256, sha256_file
 from ..supply_demand.training import (
     ActiveLease,
@@ -47,7 +52,7 @@ from .evaluation import (
     fit_hill_saturation_curve,
     unwrap_arena_model,
 )
-from .models import PanModalArenaModel, count_arena_parameters
+from .models import PanModalArenaModel, SE3FlashFlowHead, count_arena_parameters
 from .spec import (
     ARENA_CHECKPOINT_SCHEMA,
     ARENA_RUN_RECEIPT_SCHEMA,
@@ -59,6 +64,7 @@ from .spec import (
     PAD_Z_ID,
     Z_VOCAB_SIZE,
     assert_no_forbidden_infra_strings,
+    resolve_flash_looped_partition,
     resolve_looped_partition,
 )
 
@@ -69,8 +75,17 @@ def _now_utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def is_arena_run_completed(runs_dir: Path, run_id: str) -> bool:
-    """Return True iff `<runs_dir>/<run_id>.json` exists, matches `.sha256`, and has `status == 'complete'`."""
+def is_arena_run_completed(
+    runs_dir: Path,
+    run_id: str,
+    *,
+    expected_config_sha256: str | None = None,
+) -> bool:
+    """Return True iff `<runs_dir>/<run_id>.json` exists, matches `.sha256`, and has `status == 'complete'`.
+
+    When `expected_config_sha256` is supplied and the existing receipt records a different
+    `config_sha256`, immediately raises `RuntimeError` to prevent mixing hyperparameter configs.
+    """
     json_path = Path(runs_dir) / f"{run_id}.json"
     sha_path = json_path.with_name(f"{json_path.name}.sha256")
     if not (json_path.is_file() and sha_path.is_file()):
@@ -82,9 +97,17 @@ def is_arena_run_completed(runs_dir: Path, run_id: str) -> bool:
         doc = json.loads(json_path.read_text(encoding="utf-8"))
     except Exception:
         return False
+    if not isinstance(doc, dict):
+        return False
+    if expected_config_sha256 is not None:
+        rec_sha = extract_recorded_config_sha256(doc)
+        if rec_sha is not None and rec_sha != expected_config_sha256:
+            raise RuntimeError(
+                f"run_id collision detected for {run_id!r}: existing receipt {json_path} records "
+                f"config_sha256={rec_sha} != current config_sha256={expected_config_sha256}."
+            )
     return (
-        isinstance(doc, dict)
-        and doc.get("schema") == ARENA_RUN_RECEIPT_SCHEMA
+        doc.get("schema") == ARENA_RUN_RECEIPT_SCHEMA
         and doc.get("status") == "complete"
     )
 
@@ -102,10 +125,12 @@ def _is_muon_eligible_arena_param(name: str, param: nn.Parameter) -> bool:
         "hom_role_emb",
         "prosst_pair_bias",
         "engram_embed",
+        "compact_engram",
         "lookup",
         "attnres_queries",
         "loop_step_emb",
         "loop_gates",
+        "loop_pass_scale",
         "router",
         "experts.",
         "w_gate",  # keep SwiGLU w_gate in Muon, exclude homolog injector sigmoid w_gate below!
@@ -115,12 +140,10 @@ def _is_muon_eligible_arena_param(name: str, param: nn.Parameter) -> bool:
         "flow_head",
         "aux_head",
         "se3_reader",
+        "homolog_injector",
     )
-    # Specifically allow SwiGLU `ffn.w_gate` and Engram `w_ctx_gate` in Muon, exclude `homolog_injector.w_gate`
     for tok in excluded:
         if tok == "w_gate":
-            if "homolog_injector.w_gate" in lname:
-                return False
             continue
         if tok in lname:
             return False
@@ -144,7 +167,11 @@ def build_arena_optimizer(
 
     width_scale = min(1.0, math.sqrt(512.0 / float(max(1, spec.d_model))))
     eff_muon_lr = float(muon_lr) * width_scale
-    if spec.uses_looped and spec.k_loop > 1:
+    if spec.uses_flash_looped_core and spec.k_loop > 1:
+        stem_l, core_l, _ = resolve_flash_looped_partition(spec.n_layers)
+        core_range = (stem_l, stem_l + core_l)
+        eff_muon_core_lr = eff_muon_lr / math.sqrt(float(spec.k_loop))
+    elif spec.uses_looped and spec.k_loop > 1:
         stem_l, core_l, _ = resolve_looped_partition(spec.n_layers)
         core_range = (stem_l, stem_l + core_l)
         eff_muon_core_lr = eff_muon_lr / math.sqrt(float(spec.k_loop))
@@ -164,10 +191,13 @@ def build_arena_optimizer(
         "attnres_queries",
         "loop_step_emb",
         "loop_gates",
+        "loop_pass_scale",
         "lambda_",
         "pair_scale",
         "router",
         "gate",
+        "ada_mod",
+        "final_ada",
         "null_3d_emb",
         "hom_role_emb",
     )
@@ -176,6 +206,9 @@ def build_arena_optimizer(
         if not p.requires_grad:
             continue
         lname = name.lower()
+        is_ff_gate_weight = lname.endswith(("w_gate.weight", "w_ctx_gate.weight")) and (
+            "homolog_injector" not in lname
+        )
         if "engram_embed" in lname:
             engram_tables.append(p)
         elif opt_key == "muon" and _is_muon_eligible_arena_param(name, p):
@@ -184,14 +217,16 @@ def build_arena_optimizer(
                 muon_core.append(p)
             else:
                 muon_stem.append(p)
-        elif p.ndim >= 2 and not any(tok in lname for tok in no_decay_tokens):
+        elif p.ndim >= 2 and (is_ff_gate_weight or not any(tok in lname for tok in no_decay_tokens)):
             adamw_decay.append(p)
         else:
             adamw_no_decay.append(p)
 
+    eff_engram_lr = float(peak_lr) * (2.5 if spec.is_round2_isd_candidate else 1.0)
     summary = {
         "optimizer": opt_key,
         "peak_adamw_lr": float(peak_lr),
+        "eff_engram_lr": round(eff_engram_lr, 7),
         "eff_muon_lr": round(eff_muon_lr, 7),
         "eff_muon_core_lr": round(eff_muon_core_lr, 7),
         "n_params_muon": int(sum(p.numel() for p in muon_stem) + sum(p.numel() for p in muon_core)),
@@ -207,7 +242,12 @@ def build_arena_optimizer(
             groups.append({"params": all_decay, "weight_decay": float(weight_decay), "peak_lr": float(peak_lr)})
         if engram_tables:
             groups.append(
-                {"params": engram_tables, "weight_decay": float(engram_weight_decay), "peak_lr": float(peak_lr)}
+                {
+                    "params": engram_tables,
+                    "weight_decay": float(engram_weight_decay),
+                    "lr": eff_engram_lr,
+                    "peak_lr": eff_engram_lr,
+                }
             )
         if adamw_no_decay:
             groups.append({"params": adamw_no_decay, "weight_decay": 0.0, "peak_lr": float(peak_lr)})
@@ -254,8 +294,8 @@ def build_arena_optimizer(
             {
                 "params": engram_tables,
                 "use_muon": False,
-                "lr": float(peak_lr),
-                "peak_lr": float(peak_lr),
+                "lr": eff_engram_lr,
+                "peak_lr": eff_engram_lr,
                 "weight_decay": float(engram_weight_decay),
             }
         )
@@ -295,16 +335,16 @@ def resolve_step_objective_phase(
     objective: str,
     two_stage_mlm_fraction: float = 0.80,
 ) -> str:
-    """Return active masking phase (`'mlm_15'` or `'mdm'`) for `step_1based`."""
+    """Return active masking phase (`'mlm_15'`, `'mdm'`, or `'hybrid_mdm'`) for `step_1based`."""
     if objective == "mlm_15":
         return "mlm_15"
     if objective == "mdm":
         return "mdm"
-    # Wide-Window Two-Stage Schedule: first 80% in MLM-15%, final 20% cooldown in stratified MDM
+    # Hybrid Wide-Window Two-Stage Schedule: first 80% in MLM-15%, final 20% in 50/50 Hybrid MLM-15% + Stratified MDM
     boundary = int(round(float(two_stage_mlm_fraction) * float(max(1, total_steps))))
     if int(step_1based) <= boundary:
         return "mlm_15"
-    return "mdm"
+    return "hybrid_mdm"
 
 
 def sample_masked_sequence_batch(
@@ -314,16 +354,37 @@ def sample_masked_sequence_batch(
     phase: str,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build `(masked_input_ids, seq_loss_mask, per_seq_mask_rates)` for `'mlm_15'` or stratified `'mdm'`."""
+    """Build `(masked_input_ids, seq_loss_mask, per_seq_mask_rates)` for `'mlm_15'`, `'hybrid_mdm'`, or `'mdm'`."""
     bsz, seq_len = targets.shape
     dev = targets.device
     v_mask = valid_mask.to(dtype=torch.bool)
 
     if phase == "mlm_15":
         rates = torch.full((bsz, 1), 0.15, dtype=torch.float32, device=dev)
+    elif phase == "hybrid_mdm":
+        # Hybrid Wide-Window Annealing: 50% of batch rows use MLM-15%, 50% use stratified MDM U[0.05, 0.95]
+        if bsz <= 1:
+            coin = torch.rand((1,), device=dev, generator=generator) < 0.5
+            r_mdm = 0.05 + 0.90 * torch.rand((1,), device=dev, generator=generator)
+            rates = torch.where(coin, torch.full_like(r_mdm, 0.15), r_mdm).unsqueeze(1)
+        else:
+            n_mlm = bsz // 2
+            n_mdm = bsz - n_mlm
+            strata = (
+                torch.arange(n_mdm, dtype=torch.float32, device=dev)
+                + torch.rand((n_mdm,), device=dev, generator=generator)
+            ) / float(max(1, n_mdm))
+            mdm_rates = 0.05 + 0.90 * strata
+            mlm_rates = torch.full((n_mlm,), 0.15, dtype=torch.float32, device=dev)
+            combined = torch.cat([mlm_rates, mdm_rates], dim=0)
+            perm = torch.randperm(bsz, device=dev, generator=generator)
+            rates = combined[perm].unsqueeze(1)
     else:
         # Stratified low-variance U[0.05, 0.95] sampling across batch rows
-        strata = (torch.arange(bsz, dtype=torch.float32, device=dev) + torch.rand((bsz,), device=dev, generator=generator)) / float(max(1, bsz))
+        strata = (
+            torch.arange(bsz, dtype=torch.float32, device=dev)
+            + torch.rand((bsz,), device=dev, generator=generator)
+        ) / float(max(1, bsz))
         perm = torch.randperm(bsz, device=dev, generator=generator)
         rates = (0.05 + 0.90 * strata[perm]).unsqueeze(1)
 
@@ -354,10 +415,11 @@ def compute_arena_training_loss(
     z1_targets: torch.Tensor | None = None,
     homolog_ids: torch.Tensor | None = None,
     homolog_valid: torch.Tensor | None = None,
+    homolog_pre_sampled: bool = False,
     precision: str = "bf16",
     is_distributed: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Run forward pass and compute architecture-exact training loss across all 10 Arena families."""
+    """Run forward pass and compute architecture-exact training loss across all Pan-Modal Arena families."""
     raw = unwrap_arena_model(model)
     spec = raw.spec
     dev = targets_aa.device
@@ -395,6 +457,15 @@ def compute_arena_training_loss(
         else contextlib.nullcontext()
     )
 
+    ca_for_targets = (
+        coords_ncaco[:, :, 1, :]
+        if (coords_ncaco is not None and coords_ncaco.shape[2] >= 2)
+        else coords_xyz
+    )
+
+    flash_flow_loss: torch.Tensor | None = None
+    flash_flow_val: float = 0.0
+
     with ac_ctx:
         out = model(
             inp_aa,
@@ -406,7 +477,26 @@ def compute_arena_training_loss(
             struct_mask=z1_explicit_sm,
             homolog_ids=homolog_ids,
             homolog_valid=homolog_valid,
+            homolog_pre_sampled=homolog_pre_sampled,
         )
+        # Execute SE3FlashFlowHead inside BF16 autocast so its 2 blocks hit 100% Native BF16 FlashAttention-2
+        # with FULL 1.0x undamped trunk gradient into out.h_final!
+        if (
+            spec.uses_flash_flow_head
+            and isinstance(raw.flow_head, SE3FlashFlowHead)
+            and raw.aux_head is not None
+            and ca_for_targets is not None
+            and out.has_gt_3d is not None
+            and out.active_3d_input is not None
+        ):
+            cf_det = raw.aux_head.extract_contact_factors(out.h_final.detach())
+            flash_flow_loss, flash_flow_val = raw.flow_head.compute_loss(
+                out.h_final,
+                ca_for_targets,
+                has_gt_3d=out.has_gt_3d,
+                active_3d_input=out.active_3d_input,
+                contact_factors=cf_det,
+            )
 
     # Exact float32 loss computation
     amp_dev = "cuda" if dev.type == "cuda" else "cpu"
@@ -468,23 +558,48 @@ def compute_arena_training_loss(
             metrics["loss_moe_aux"] = float(out.moe_aux_loss.detach().item())
 
         if spec.is_isd_candidate and raw.flow_head is not None and raw.aux_head is not None:
-            ca_for_targets = (
-                coords_ncaco[:, :, 1, :]
-                if (coords_ncaco is not None and coords_ncaco.shape[2] >= 2)
-                else coords_xyz
-            )
             if ca_for_targets is not None and out.has_gt_3d is not None and out.active_3d_input is not None:
-                flow_loss, flow_val = raw.flow_head.compute_loss(
-                    out.h_final,
-                    ca_for_targets,
-                    has_gt_3d=out.has_gt_3d,
-                    active_3d_input=out.active_3d_input,
-                )
-                c_loss, b_loss, aux_m = raw.aux_head.compute_loss(
-                    out.h_final,
-                    ca_for_targets,
-                    out.has_gt_3d,
-                )
+                if spec.uses_flash_flow_head:
+                    assert flash_flow_loss is not None
+                    flow_loss = flash_flow_loss
+                    flow_val = flash_flow_val
+                    # Full 1.0x undamped biophysical aux gradients on unconditioned (0%-coord / dropped) residues!
+                    c_loss, b_loss, aux_m = raw.aux_head.compute_loss(
+                        out.h_final,
+                        ca_for_targets,
+                        out.has_gt_3d,
+                        supervise_res_mask=(~out.active_3d_input),
+                        long_range_emphasis=True,
+                    )
+                elif spec.uses_flowformer_head:
+                    h_flow_in = 0.10 * out.h_final + 0.90 * out.h_final.detach()
+                    c_logits_det = raw.aux_head.predict_contact_logits(out.h_final.detach())
+                    flow_loss, flow_val = raw.flow_head.compute_loss(
+                        h_flow_in,
+                        ca_for_targets,
+                        has_gt_3d=out.has_gt_3d,
+                        active_3d_input=out.active_3d_input,
+                        contact_logits=c_logits_det,
+                    )
+                    pure_3d_mask = out.has_gt_3d & (~out.active_3d_input.any(dim=1, keepdim=True))
+                    h_aux_in = 0.15 * out.h_final + 0.85 * out.h_final.detach()
+                    c_loss, b_loss, aux_m = raw.aux_head.compute_loss(
+                        h_aux_in,
+                        ca_for_targets,
+                        pure_3d_mask,
+                    )
+                else:
+                    flow_loss, flow_val = raw.flow_head.compute_loss(
+                        out.h_final,
+                        ca_for_targets,
+                        has_gt_3d=out.has_gt_3d,
+                        active_3d_input=out.active_3d_input,
+                    )
+                    c_loss, b_loss, aux_m = raw.aux_head.compute_loss(
+                        out.h_final,
+                        ca_for_targets,
+                        out.has_gt_3d,
+                    )
                 total_loss = (
                     total_loss
                     + float(spec.lambda_flow) * flow_loss
@@ -495,9 +610,9 @@ def compute_arena_training_loss(
                 metrics["loss_contact"] = aux_m["contact_bce"]
                 metrics["loss_burial"] = aux_m["burial_l1"]
 
-        if is_distributed:
-            # Guarantee every rank touches all parameters so DDP(find_unused_parameters=False) never hangs
-            zero_touch = sum((p.float().sum() * 0.0 for p in raw.parameters() if p.requires_grad), total_loss * 0.0)
+        if is_distributed and raw._ddp_conditional_params:
+            # Touch only optional/conditional module parameters so DDP(find_unused_parameters=False) never hangs
+            zero_touch = sum((p.sum() * 0.0 for p in raw._ddp_conditional_params), total_loss * 0.0)
             total_loss = total_loss + zero_touch
 
         metrics["loss_total"] = float(total_loss.detach().item())
@@ -582,7 +697,7 @@ def execute_arena_run(
     ctx: DistributedContext | None = None,
     lease_manager: SharedLeaseManager | None = None,
     active_lease: ActiveLease | None = None,
-    heartbeat_interval_sec: float = 60.0,
+    heartbeat_interval_sec: float = 30.0,
     checkpoint_interval_sec: float = 300.0,
     keep_checkpoint: bool = False,
 ) -> dict[str, Any]:
@@ -601,9 +716,18 @@ def execute_arena_run(
     if ctx.is_distributed:
         dist.barrier()
 
-    # Check if already completed
+    # Check provenance & unique run_id config integrity before reusing completed receipts or checkpoints
     receipt_path = runs_dir / f"{run_spec.run_id}.json"
-    if is_arena_run_completed(runs_dir, run_spec.run_id):
+    ckpt_path = ckpt_dir / f"{run_spec.run_id}.ckpt.pt"
+    live_path = live_dir / f"{run_spec.run_id}.live.json"
+    prov = collect_runtime_provenance(run_spec)
+    verify_run_id_config_integrity(
+        run_id=run_spec.run_id,
+        expected_config_sha256=prov["config_sha256"],
+        receipt_paths=[receipt_path],
+        checkpoint_paths=[ckpt_path],
+    )
+    if is_arena_run_completed(runs_dir, run_spec.run_id, expected_config_sha256=prov["config_sha256"]):
         return json.loads(receipt_path.read_text(encoding="utf-8"))
 
     torch.manual_seed(int(run_spec.seed) + ctx.rank)
@@ -623,6 +747,8 @@ def execute_arena_run(
 
     # Load pool dataset & construct optional homolog bank
     pr_dataset = None
+    pr_seqs_cached: torch.Tensor | None = None
+    pr_z1_cached: torch.Tensor | None = None
     syn_store: SyntheticPoolStore | None = None
     syn_suite: SyntheticEvalSuite | None = None
     syn_slice = None
@@ -631,6 +757,7 @@ def execute_arena_run(
     nat_cath_h: list[str] = []
     nat_struct_helper: _NaturalStructAndZ1Helper | None = None
     homolog_bank: FamilyHomologBank | None = None
+    need_discrete_z1 = run_spec.model_spec.arch_family in ("sota_prosst_saprot", "sota_dplm2_esm3")
 
     if run_spec.pool_type == "pure_random":
         pr_store = PureRandomPoolStore(pool_dir=pool_dir)
@@ -640,12 +767,20 @@ def execute_arena_run(
             # Target bits = capacity_ratio * 0.80 bpp * P_total
             target_bits = float(run_spec.capacity_ratio) * 0.80 * float(param_counts["P_total"])
             n_pr = max(32, int(math.ceil(target_bits / (256.0 * math.log2(20.0)))))
+        # Always train pure_random calibration on pure-sequence S ("single" mode, z1_ids=None)
+        # so all architectures train & evaluate on the exact same pure-sequence memorization task.
         pr_dataset = pr_store.get_dataset(
-            mode=run_spec.pure_random_mode,
+            mode="single",
             n_sequences=n_pr,
             capacity_ratio=run_spec.capacity_ratio,
         )
         n_train_sequences = len(pr_dataset)
+        # Pre-materialize compact fixed pure_random tensors once to eliminate per-step Python RNG overhead
+        pr_rows_all = [pr_dataset.get_row_numpy(i) for i in range(n_train_sequences)]
+        pr_seqs_cached = torch.from_numpy(
+            np.stack([r["seq"] for r in pr_rows_all], axis=0).astype(np.int64)
+        ).to(device=ctx.device, dtype=torch.long)
+        pr_z1_cached = None
     elif run_spec.pool_type == "synthetic":
         syn_store = SyntheticPoolStore(pool_dir=pool_dir, mmap=True)
         syn_suite = SyntheticEvalSuite(pool_dir=syn_store.pool_dir)
@@ -703,8 +838,6 @@ def execute_arena_run(
     )
 
     # Resume from atomic checkpoint if present
-    ckpt_path = ckpt_dir / f"{run_spec.run_id}.ckpt.pt"
-    live_path = live_dir / f"{run_spec.run_id}.live.json"
     start_epoch = 1
     global_step = 0
     milestones: list[dict[str, Any]] = []
@@ -724,7 +857,6 @@ def execute_arena_run(
     last_heartbeat_t = time.monotonic()
     last_ckpt_t = time.monotonic()
     milestone_set = set(run_spec.milestone_epochs)
-    need_discrete_z1 = run_spec.model_spec.arch_family in ("sota_prosst_saprot", "sota_dplm2_esm3")
 
     def _write_live_heartbeat(cur_epoch: int, cur_step: int, last_loss: float, phase_name: str) -> None:
         nonlocal last_heartbeat_t
@@ -757,6 +889,9 @@ def execute_arena_run(
         payload = {
             "schema": ARENA_CHECKPOINT_SCHEMA,
             "run_id": run_spec.run_id,
+            "config_sha256": prov["config_sha256"],
+            "provenance": prov,
+            "run_spec": run_spec.to_dict(),
             "completed_epoch": int(completed_ep),
             "global_step": int(global_step),
             "model_state_dict": raw_model.state_dict(),
@@ -817,16 +952,27 @@ def execute_arena_run(
                 z1_t: torch.Tensor | None = None
                 hom_ids_t: torch.Tensor | None = None
                 hom_val_t: torch.Tensor | None = None
+                hom_pre_sampled = False
+
+                flash_k_keep: int | None = None
+                if homolog_bank is not None and run_spec.model_spec.uses_flash_cross_homolog:
+                    hom_pre_sampled = True
+                    p_h_drop = float(run_spec.model_spec.p_homolog_drop)
+                    step_rng = np.random.Generator(
+                        np.random.PCG64([int(run_spec.seed), int(epoch), int(global_step), int(acc_i), 0x7F4A7C15])
+                    )
+                    if float(step_rng.random()) >= p_h_drop:
+                        flash_k_keep = int(step_rng.integers(1, max(1, int(run_spec.model_spec.max_homologs)) + 1))
 
                 if run_spec.pool_type == "pure_random":
-                    assert pr_dataset is not None
-                    rows = [pr_dataset.get_row_numpy(int(i)) for i in my_idxs.tolist()]
-                    seqs_np = np.stack([r["seq"] for r in rows], axis=0).astype(np.int64)
-                    tgt_t = torch.from_numpy(seqs_np).to(device=ctx.device, dtype=torch.long)
+                    assert pr_seqs_cached is not None
+                    idx_t = torch.from_numpy(np.asarray(my_idxs, dtype=np.int64)).to(
+                        device=ctx.device, dtype=torch.long
+                    )
+                    tgt_t = pr_seqs_cached.index_select(0, idx_t)
                     val_t = torch.ones_like(tgt_t, dtype=torch.bool)
-                    if need_discrete_z1 and "z" in rows[0]:
-                        z_np = np.stack([r["z"] for r in rows], axis=0).astype(np.int64)
-                        z1_t = torch.from_numpy(z_np).to(device=ctx.device, dtype=torch.long)
+                    if need_discrete_z1 and pr_z1_cached is not None:
+                        z1_t = pr_z1_cached.index_select(0, idx_t)
                 elif run_spec.pool_type == "synthetic":
                     assert syn_slice is not None
                     seqs_np = np.asarray(syn_slice.sequences[my_idxs], dtype=np.int64)
@@ -840,19 +986,21 @@ def execute_arena_run(
                         z1_t = torch.from_numpy(np.asarray(syn_slice.z1[my_idxs], dtype=np.int64)).to(
                             device=ctx.device, dtype=torch.long
                         )
-                    if homolog_bank is not None:
+                    if homolog_bank is not None and ((not hom_pre_sampled) or (flash_k_keep is not None)):
                         fids = [int(syn_slice.family_ids[int(i)]) for i in my_idxs.tolist()]
                         hom_ids_t, hom_val_t = homolog_bank.retrieve_batch(
                             fids,
                             padded_len=int(seqs_np.shape[1]),
                             device=ctx.device,
                             exclude_bank_indices=my_idxs.tolist(),
+                            exclude_sequences=seqs_np,
                             canonical_item_ids=(my_idxs + global_step * 13).tolist(),
+                            k_homologs=flash_k_keep,
                             seed=run_spec.seed + epoch,
                         )
                 else:
                     assert nat_train_store is not None and nat_struct_helper is not None
-                    tok_np, val_np, _ = _collate_packed_slice(
+                    tok_np, val_np, nat_lens = _collate_packed_slice(
                         nat_train_store, my_idxs, max_len=run_spec.model_spec.max_seq_len
                     )
                     tgt_t = torch.from_numpy(tok_np).to(device=ctx.device, dtype=torch.long)
@@ -862,14 +1010,17 @@ def execute_arena_run(
                         coords_t, z1_t = nat_struct_helper.collate_batch(
                             my_idxs, padded_t, ctx.device, need_z1=need_discrete_z1
                         )
-                    if homolog_bank is not None:
+                    if homolog_bank is not None and ((not hom_pre_sampled) or (flash_k_keep is not None)):
                         gks = [nat_cath_h[int(i)] for i in my_idxs.tolist()]
+                        excl_nat_seqs = [tok_np[r_i, :ln] for r_i, ln in enumerate(nat_lens)]
                         hom_ids_t, hom_val_t = homolog_bank.retrieve_batch(
                             gks,
                             padded_len=padded_t,
                             device=ctx.device,
                             exclude_bank_indices=my_idxs.tolist(),
+                            exclude_sequences=excl_nat_seqs,
                             canonical_item_ids=(my_idxs + global_step * 13).tolist(),
+                            k_homologs=flash_k_keep,
                             seed=run_spec.seed + epoch,
                         )
 
@@ -889,6 +1040,7 @@ def execute_arena_run(
                         z1_targets=z1_t,
                         homolog_ids=hom_ids_t,
                         homolog_valid=hom_val_t,
+                        homolog_pre_sampled=hom_pre_sampled,
                         precision=run_spec.precision,
                         is_distributed=ctx.is_distributed,
                     )
@@ -979,6 +1131,9 @@ def execute_arena_run(
         "status": "complete",
         "run_id": run_spec.run_id,
         "pool_type": run_spec.pool_type,
+        "git_commit": prov["git_commit"],
+        "config_sha256": prov["config_sha256"],
+        "provenance": prov,
         "run_spec": run_spec.to_dict(),
         "parameter_counts": param_counts,
         "optimizer_summary": opt_summary,

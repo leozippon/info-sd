@@ -44,7 +44,7 @@ from src.capability.distributed_eval import (
     broadcast_object_from_rank0,
     build_canonical_batches,
     compute_distributed_temperature_calibrated_bits,
-    gather_indexed_objects,
+    gather_indexed_objects_to_rank0,
     lpt_partition_indices,
     resolve_eval_dist_context,
     stripe_canonical_batches,
@@ -1127,7 +1127,7 @@ def evaluate_megascale_layerwise_probe(
         if was_training:
             model.train()
 
-    gathered_wt_payloads = gather_indexed_objects(
+    gathered_wt_payloads = gather_indexed_objects_to_rank0(
         local_wt_payloads, is_distributed=ctx.is_distributed
     )
     t_extract = time.perf_counter() - t0
@@ -1571,7 +1571,7 @@ def evaluate_contact_layerwise_probe(
             )
             local_dom_metrics.append((dom_i, (m6, m24)))
 
-        gathered_dom_metrics = gather_indexed_objects(
+        gathered_dom_metrics = gather_indexed_objects_to_rank0(
             local_dom_metrics, is_distributed=ctx.is_distributed
         )
         sep6_rows: list[dict[str, float]] = []
@@ -1737,7 +1737,7 @@ def evaluate_burial_layerwise_probe(
         valid_h_by_tap = [hidden_by_dom[dom_i][tap][cb_mask] for tap in range(n_taps)]
         local_burial.append((dom_i, (counts[cb_mask], valid_h_by_tap)))
 
-    gathered_burial = gather_indexed_objects(
+    gathered_burial = gather_indexed_objects_to_rank0(
         local_burial, is_distributed=ctx.is_distributed
     )
 

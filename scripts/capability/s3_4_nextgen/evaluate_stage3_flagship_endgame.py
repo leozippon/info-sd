@@ -40,7 +40,6 @@ from datetime import datetime, timezone
 import io
 import json
 import math
-import subprocess
 import sys
 import time
 import zipfile
@@ -68,6 +67,7 @@ from src.capability.distributed_eval import (  # noqa: E402
     build_canonical_batches,
     cleanup_standalone_eval_dist,
     gather_indexed_objects,
+    gather_indexed_objects_to_rank0,
     init_standalone_eval_dist,
     lpt_partition_indices,
     maybe_autospawn_torchrun,
@@ -97,7 +97,11 @@ from src.capability.probing.probes import (  # noqa: E402
     _safe_spearman,
     fit_ridge_svd_cv,
 )
+from src.capability.provenance import (  # noqa: E402
+    collect_runtime_provenance,
+)
 from src.capability.s3_4_nextgen import (  # noqa: E402
+    BOS_TOKEN_ID,
     MASK_TOKEN_ID,
     PAD_TOKEN_ID,
     VOCAB_AA,
@@ -114,6 +118,7 @@ from src.capability.supply_demand.corpus import (  # noqa: E402
     sha256_file,
 )
 from src.capability.supply_demand.evaluation import (  # noqa: E402
+    _score_ar_sequences_nll_sum,
     evaluate_megascale_ddg,
     evaluate_proteingym_substitutions,
     evaluate_unseen_fold_contacts,
@@ -127,6 +132,7 @@ from src.capability.supply_demand.generation_eval import (  # noqa: E402
     compute_sequence_regularity_metrics,
     load_af3_receipt_cache,
     run_af3_single_sequence_batch,
+    sample_unconditional_ar,
     score_sequences_native_likelihood,
     summarize_checkpoint_generation_eval,
 )
@@ -151,20 +157,13 @@ def _autocast_ctx(device: torch.device, dtype: torch.dtype) -> Any:
 
 
 def _resolve_git_commit(repo_root: Path = REPO_ROOT, override: str | None = None) -> str:
-    if override and len(override.strip()) >= 7:
-        return override.strip()
-    try:
-        res = subprocess.run(
-            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip()
-    except Exception:
-        pass
-    return "unknown"
+    return str(
+        collect_runtime_provenance(
+            {},
+            repo_root=repo_root,
+            git_commit_override=override,
+        )["git_commit"]
+    )
 
 
 def _group_bootstrap_ci(
@@ -306,12 +305,86 @@ def _evaluate_nextgen_open_audit_split_ddp(
     rank: int | None = None,
     world_size: int | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """DDP-sharded AA20-renormalized MLM-15% + LOO split evaluator matching `MaskedLMOpenEvaluator`."""
+    """DDP-sharded AA20-renormalized holdout split evaluator (`ar_exact` for causal AR; `mlm_15` + `loo` for MLM)."""
     ctx = resolve_eval_dist_context(rank, world_size)
     aa20_temps = (calibration_context or {}).get("aa20_temperatures") or {}
     max_res = int(backbone.max_seq_len)
     ac_ctx = _autocast_ctx(device, dtype)
     aa20_t = torch.arange(VOCAB_AA, dtype=torch.long, device=device)
+
+    if backbone.is_causal:
+        if not records:
+            ar_summary: dict[str, Any] = _summarize_seq_bits([], [], readout_protocol="ar_aa20")
+            return {"ar_exact": ar_summary}
+
+        indexed = sorted(enumerate(records), key=lambda kv: len(kv[1].sequence))
+        canon_batches = build_canonical_batches(len(indexed), batch_size)
+        my_batches = stripe_canonical_batches(canon_batches, ctx.rank, ctx.world_size)
+        local_ar_pairs: list[tuple[int, tuple[float, int, np.ndarray, np.ndarray]]] = []
+
+        for cb in my_batches:
+            chunk = [indexed[int(k)] for k in cb.indices]
+            lens_b = [min(len(rec.sequence), max_res) for _, rec in chunk]
+            max_t = max(lens_b)
+            inp = torch.full((len(chunk), max_t), PAD_TOKEN_ID, dtype=torch.long, device=device)
+            valid = torch.zeros((len(chunk), max_t), dtype=torch.bool, device=device)
+            encs_b: list[np.ndarray] = []
+            for row_i, ((_orig_i, rec), L_i) in enumerate(zip(chunk, lens_b)):
+                enc = encode_aa_sequence(rec.sequence[:L_i])
+                inp[row_i, 0] = BOS_TOKEN_ID
+                if L_i > 1:
+                    inp[row_i, 1:L_i] = torch.from_numpy(enc[:-1]).to(device=device, dtype=torch.long)
+                valid[row_i, :L_i] = True
+                encs_b.append(enc)
+            with ac_ctx:
+                logits = backbone(inp, valid, right_padded=True).float()
+            for row_i, ((orig_i, _rec), L_i, enc) in enumerate(zip(chunk, lens_b, encs_b)):
+                z20 = aa20_restricted_logits(logits[row_i, :L_i, :], aa20_t)
+                y_np = enc.astype(np.int64, copy=False)
+                y_t = torch.as_tensor(y_np, dtype=torch.long, device=device)
+                ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
+                local_ar_pairs.append(
+                    (
+                        int(orig_i),
+                        (
+                            float(ce_bits.mean().item()),
+                            int(L_i),
+                            z20.detach().cpu().numpy(),
+                            y_np,
+                        ),
+                    )
+                )
+
+        gathered_ar = gather_indexed_objects_to_rank0(local_ar_pairs, is_distributed=ctx.is_distributed)
+        ar_summary_r0: dict[str, Any] | None = None
+        if ctx.is_rank0:
+            cal_buf = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 17)
+            seq_bits: list[float] = []
+            seq_lens: list[int] = []
+            per_seq_z: list[np.ndarray] = []
+            per_seq_y: list[np.ndarray] = []
+            for _orig_i, (bit_i, L_i, z_np, y_np) in gathered_ar:
+                seq_bits.append(bit_i)
+                seq_lens.append(L_i)
+                per_seq_z.append(z_np)
+                per_seq_y.append(y_np)
+                cal_buf.add(z_np, y_np)
+            z_cal, y_cal, w_cal = cal_buf.finalize()
+            ar_summary_r0 = _summarize_seq_bits(
+                seq_bits,
+                seq_lens,
+                logits_20=z_cal,
+                targets_20=y_cal,
+                weights=w_cal,
+                records=records,
+                per_seq_z20=per_seq_z,
+                per_seq_y20=per_seq_y,
+                transferred_temperature=aa20_temps.get("ar_exact"),
+                readout_protocol="ar_aa20",
+                seed_tag=f"{model_id}:ar_exact",
+            )
+        ar_summary = broadcast_object_from_rank0(ar_summary_r0, is_distributed=ctx.is_distributed)
+        return {"ar_exact": ar_summary}
 
     # 1. MLM-15% across all `(draw, canonical_batch)` units so all 64 GPUs stay busy
     if not records or int(n_mlm15_draws) <= 0:
@@ -366,7 +439,7 @@ def _evaluate_nextgen_open_audit_split_ddp(
                     )
                 local_mlm_units.append((flat_u, unit_rows))
 
-        gathered_mlm = gather_indexed_objects(local_mlm_units, is_distributed=ctx.is_distributed)
+        gathered_mlm = gather_indexed_objects_to_rank0(local_mlm_units, is_distributed=ctx.is_distributed)
         mlm_summary_r0: dict[str, Any] | None = None
         if ctx.is_rank0:
             n_recs = len(records)
@@ -461,7 +534,7 @@ def _evaluate_nextgen_open_audit_split_ddp(
                 )
             )
 
-        gathered_loo = gather_indexed_objects(local_loo_pairs, is_distributed=ctx.is_distributed)
+        gathered_loo = gather_indexed_objects_to_rank0(local_loo_pairs, is_distributed=ctx.is_distributed)
         loo_summary_r0: dict[str, Any] | None = None
         if ctx.is_rank0:
             cal_buf = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 53)
@@ -534,19 +607,35 @@ def evaluate_megascale_cross_family_ridge(
             idxs = order[s0 : s0 + int(batch_size)]
             lens = [int(seq_arrs[i].size) for i in idxs]
             max_l = max(lens)
-            pad_l = ((max_l + 15) // 16) * 16
-            inp = torch.full((len(idxs), pad_l), PAD_TOKEN_ID, dtype=torch.long, device=device)
-            val = torch.zeros((len(idxs), pad_l), dtype=torch.bool, device=device)
-            for r_i, orig_i in enumerate(idxs):
-                arr = seq_arrs[orig_i]
-                ln = int(arr.size)
-                inp[r_i, :ln] = torch.from_numpy(arr).to(device=device, dtype=torch.long)
-                val[r_i, :ln] = True
-            with ac_ctx:
-                _, h_f = model.forward_with_readout(inp, val, right_padded=True)
-            h_np = h_f.float().cpu().numpy()
-            for r_i, orig_i in enumerate(idxs):
-                out_h[orig_i] = h_np[r_i, : lens[r_i]]
+            if model.is_causal:
+                pad_l = ((max_l + 1 + 15) // 16) * 16
+                inp = torch.full((len(idxs), pad_l), PAD_TOKEN_ID, dtype=torch.long, device=device)
+                val = torch.zeros((len(idxs), pad_l), dtype=torch.bool, device=device)
+                for r_i, orig_i in enumerate(idxs):
+                    arr = seq_arrs[orig_i]
+                    ln = int(arr.size)
+                    inp[r_i, 0] = BOS_TOKEN_ID
+                    inp[r_i, 1 : 1 + ln] = torch.from_numpy(arr).to(device=device, dtype=torch.long)
+                    val[r_i, : 1 + ln] = True
+                with ac_ctx:
+                    _, h_f = model.forward_with_readout(inp, val, right_padded=True)
+                h_np = h_f.float().cpu().numpy()
+                for r_i, orig_i in enumerate(idxs):
+                    out_h[orig_i] = h_np[r_i, 1 : 1 + lens[r_i]]
+            else:
+                pad_l = ((max_l + 15) // 16) * 16
+                inp = torch.full((len(idxs), pad_l), PAD_TOKEN_ID, dtype=torch.long, device=device)
+                val = torch.zeros((len(idxs), pad_l), dtype=torch.bool, device=device)
+                for r_i, orig_i in enumerate(idxs):
+                    arr = seq_arrs[orig_i]
+                    ln = int(arr.size)
+                    inp[r_i, :ln] = torch.from_numpy(arr).to(device=device, dtype=torch.long)
+                    val[r_i, :ln] = True
+                with ac_ctx:
+                    _, h_f = model.forward_with_readout(inp, val, right_padded=True)
+                h_np = h_f.float().cpu().numpy()
+                for r_i, orig_i in enumerate(idxs):
+                    out_h[orig_i] = h_np[r_i, : lens[r_i]]
         return out_h
 
     def _collect_stratum(stratum_names: tuple[str, ...]) -> dict[str, Any]:
@@ -605,7 +694,7 @@ def evaluate_megascale_cross_family_ridge(
                 )
             )
 
-        merged = gather_indexed_objects(local_rows, is_distributed=ctx.is_distributed)
+        merged = gather_indexed_objects_to_rank0(local_rows, is_distributed=ctx.is_distributed)
         if not merged:
             return {"n_domains": 0}
         feats = [p[0] for _, p in merged]
@@ -625,7 +714,13 @@ def evaluate_megascale_cross_family_ridge(
         }
 
     tr_pack = _collect_stratum(("seen_pool_natural",))
-    if tr_pack.get("n_domains", 0) < 2:
+    has_enough_seen = bool(
+        broadcast_object_from_rank0(
+            tr_pack.get("n_domains", 0) >= 2 if ctx.is_rank0 else False,
+            is_distributed=ctx.is_distributed,
+        )
+    )
+    if not has_enough_seen:
         return {"status": "insufficient_seen_domains"}
 
     te_packs = {
@@ -795,7 +890,7 @@ def evaluate_domainome_pillar(
 
     ac_ctx = _autocast_ctx(device, dtype)
 
-    # 1. Zero-shot masked-marginal log-odds (`M` readout): 1 masked pass per mutated WT site
+    # 1. Zero-shot likelihood ranking (`M` readout: exact causal delta log-p for AR; masked-marginal for MLM)
     zs_scores_all: list[np.ndarray] = []
     targets_all: list[np.ndarray] = []
     dom_names_all: list[str] = []
@@ -804,64 +899,108 @@ def evaluate_domainome_pillar(
     zs_rho_by_dom: dict[str, float] = {}
     zs_rhos_by_group: dict[str, list[float]] = {}
 
-    site_jobs: list[tuple[int, int, np.ndarray]] = []
-    for d_i, dom in enumerate(valid_doms):
-        wt_enc = encode_aa_sequence(str(dom["wildtype"]))
-        uniq_pos = sorted({int(v[0]) for v in dom["variants"]})
-        for p0 in uniq_pos:
-            masked = wt_enc.copy()
-            masked[p0] = MASK_TOKEN_ID
-            site_jobs.append((d_i, p0, masked))
+    if model.is_causal:
+        zs_readout_type = "zero_shot_exact_delta_logp_M"
+        prec = "bf16" if dtype == torch.bfloat16 else "fp32"
+        costs_zs = [
+            float((1 + len(d["variants"])) * len(str(d["wildtype"])))
+            for d in valid_doms
+        ]
+        my_zs_ids = lpt_partition_indices(costs_zs, ctx.rank, ctx.world_size)
+        local_zs_pairs: list[tuple[int, tuple[np.ndarray, np.ndarray, np.ndarray]]] = []
+        for d_i in my_zs_ids:
+            dom = valid_doms[d_i]
+            wt_enc = encode_aa_sequence(str(dom["wildtype"]))
+            vars_d = dom["variants"]
+            n_var = len(vars_d)
+            all_seqs = np.repeat(wt_enc[None, :], n_var + 1, axis=0)
+            y_d = np.empty(n_var, dtype=np.float64)
+            s_d = np.empty(n_var, dtype=np.int64)
+            for v_k, (p0, mut_ch, tgt) in enumerate(vars_d):
+                p_int = int(p0)
+                all_seqs[1 + v_k, p_int] = AA_TO_IDX[str(mut_ch)]
+                y_d[v_k] = float(tgt)
+                s_d[v_k] = p_int
+            nlls = _score_ar_sequences_nll_sum(
+                model, all_seqs, batch_size=batch_size, precision=prec
+            )
+            zs_d = (nlls[0] - nlls[1:]).astype(np.float64, copy=False)
+            local_zs_pairs.append((int(d_i), (zs_d, y_d, s_d)))
 
-    order_sj = sorted(range(len(site_jobs)), key=lambda i: int(site_jobs[i][2].size))
-    all_sj_batches = build_canonical_batches(len(order_sj), batch_size, order_idx=order_sj)
-    my_sj_batches = stripe_canonical_batches(all_sj_batches, ctx.rank, ctx.world_size)
-    local_sj_pairs: list[tuple[int, np.ndarray]] = []
-    for cb in my_sj_batches:
-        b_idx = cb.indices.tolist()
-        lens = [int(site_jobs[i][2].size) for i in b_idx]
-        pad_l = ((max(lens) + 15) // 16) * 16
-        inp = torch.full((len(b_idx), pad_l), PAD_TOKEN_ID, dtype=torch.long, device=device)
-        val = torch.zeros((len(b_idx), pad_l), dtype=torch.bool, device=device)
-        for r_i, j_i in enumerate(b_idx):
-            arr = site_jobs[j_i][2]
-            ln = int(arr.size)
-            inp[r_i, :ln] = torch.from_numpy(arr).to(device=device, dtype=torch.long)
-            val[r_i, :ln] = True
-        with ac_ctx:
-            logits = model(inp, val, right_padded=True)
-        lp_batch = F.log_softmax(logits.float()[..., :VOCAB_AA], dim=-1).cpu().numpy()
-        for r_i, j_i in enumerate(b_idx):
-            _d_i, p0, _ = site_jobs[j_i]
-            local_sj_pairs.append((int(j_i), lp_batch[r_i, p0]))
+        for d_i, (zs_d, y_d, s_d) in gather_indexed_objects(
+            local_zs_pairs, is_distributed=ctx.is_distributed
+        ):
+            dom = valid_doms[d_i]
+            d_name = str(dom["name"])
+            g_name = str(dom["group"])
+            rho_d = _safe_spearman(zs_d, y_d)
+            zs_rho_by_dom[d_name] = rho_d
+            zs_rhos_by_group.setdefault(g_name, []).append(rho_d)
+            zs_scores_all.append(zs_d)
+            targets_all.append(y_d)
+            sites_all.append(s_d)
+            dom_names_all.extend([d_name] * len(y_d))
+            group_names_all.extend([g_name] * len(y_d))
+    else:
+        zs_readout_type = "zero_shot_masked_marginal_M"
+        site_jobs: list[tuple[int, int, np.ndarray]] = []
+        for d_i, dom in enumerate(valid_doms):
+            wt_enc = encode_aa_sequence(str(dom["wildtype"]))
+            uniq_pos = sorted({int(v[0]) for v in dom["variants"]})
+            for p0 in uniq_pos:
+                masked = wt_enc.copy()
+                masked[p0] = MASK_TOKEN_ID
+                site_jobs.append((d_i, p0, masked))
 
-    site_logprobs: dict[tuple[int, int], np.ndarray] = {}
-    for j_i, lp_vec in gather_indexed_objects(local_sj_pairs, is_distributed=ctx.is_distributed):
-        d_i, p0, _ = site_jobs[j_i]
-        site_logprobs[(d_i, p0)] = lp_vec
+        order_sj = sorted(range(len(site_jobs)), key=lambda i: int(site_jobs[i][2].size))
+        all_sj_batches = build_canonical_batches(len(order_sj), batch_size, order_idx=order_sj)
+        my_sj_batches = stripe_canonical_batches(all_sj_batches, ctx.rank, ctx.world_size)
+        local_sj_pairs: list[tuple[int, np.ndarray]] = []
+        for cb in my_sj_batches:
+            b_idx = cb.indices.tolist()
+            lens = [int(site_jobs[i][2].size) for i in b_idx]
+            pad_l = ((max(lens) + 15) // 16) * 16
+            inp = torch.full((len(b_idx), pad_l), PAD_TOKEN_ID, dtype=torch.long, device=device)
+            val = torch.zeros((len(b_idx), pad_l), dtype=torch.bool, device=device)
+            for r_i, j_i in enumerate(b_idx):
+                arr = site_jobs[j_i][2]
+                ln = int(arr.size)
+                inp[r_i, :ln] = torch.from_numpy(arr).to(device=device, dtype=torch.long)
+                val[r_i, :ln] = True
+            with ac_ctx:
+                logits = model(inp, val, right_padded=True)
+            lp_batch = F.log_softmax(logits.float()[..., :VOCAB_AA], dim=-1).cpu().numpy()
+            for r_i, j_i in enumerate(b_idx):
+                _d_i, p0, _ = site_jobs[j_i]
+                local_sj_pairs.append((int(j_i), lp_batch[r_i, p0]))
 
-    for d_i, dom in enumerate(valid_doms):
-        wt_str = str(dom["wildtype"])
-        d_name = str(dom["name"])
-        g_name = str(dom["group"])
-        zs_d = np.empty(len(dom["variants"]), dtype=np.float64)
-        y_d = np.empty(len(dom["variants"]), dtype=np.float64)
-        s_d = np.empty(len(dom["variants"]), dtype=np.int64)
-        for v_k, (p0, mut_ch, tgt) in enumerate(dom["variants"]):
-            lp_vec = site_logprobs[(d_i, int(p0))]
-            wt_idx = AA_TO_IDX[wt_str[int(p0)]]
-            mut_idx = AA_TO_IDX[str(mut_ch)]
-            zs_d[v_k] = float(lp_vec[mut_idx] - lp_vec[wt_idx])
-            y_d[v_k] = float(tgt)
-            s_d[v_k] = int(p0)
-        rho_d = _safe_spearman(zs_d, y_d)
-        zs_rho_by_dom[d_name] = rho_d
-        zs_rhos_by_group.setdefault(g_name, []).append(rho_d)
-        zs_scores_all.append(zs_d)
-        targets_all.append(y_d)
-        sites_all.append(s_d)
-        dom_names_all.extend([d_name] * len(y_d))
-        group_names_all.extend([g_name] * len(y_d))
+        site_logprobs: dict[tuple[int, int], np.ndarray] = {}
+        for j_i, lp_vec in gather_indexed_objects(local_sj_pairs, is_distributed=ctx.is_distributed):
+            d_i, p0, _ = site_jobs[j_i]
+            site_logprobs[(d_i, p0)] = lp_vec
+
+        for d_i, dom in enumerate(valid_doms):
+            wt_str = str(dom["wildtype"])
+            d_name = str(dom["name"])
+            g_name = str(dom["group"])
+            zs_d = np.empty(len(dom["variants"]), dtype=np.float64)
+            y_d = np.empty(len(dom["variants"]), dtype=np.float64)
+            s_d = np.empty(len(dom["variants"]), dtype=np.int64)
+            for v_k, (p0, mut_ch, tgt) in enumerate(dom["variants"]):
+                lp_vec = site_logprobs[(d_i, int(p0))]
+                wt_idx = AA_TO_IDX[wt_str[int(p0)]]
+                mut_idx = AA_TO_IDX[str(mut_ch)]
+                zs_d[v_k] = float(lp_vec[mut_idx] - lp_vec[wt_idx])
+                y_d[v_k] = float(tgt)
+                s_d[v_k] = int(p0)
+            rho_d = _safe_spearman(zs_d, y_d)
+            zs_rho_by_dom[d_name] = rho_d
+            zs_rhos_by_group.setdefault(g_name, []).append(rho_d)
+            zs_scores_all.append(zs_d)
+            targets_all.append(y_d)
+            sites_all.append(s_d)
+            dom_names_all.extend([d_name] * len(y_d))
+            group_names_all.extend([g_name] * len(y_d))
 
     n_uniq_groups = len({g for g, vals in zs_rhos_by_group.items() if any(math.isfinite(x) for x in vals)})
 
@@ -887,18 +1026,32 @@ def evaluate_domainome_pillar(
                 pos_dom.append(int(p0))
 
             ln = int(wt_enc.size)
-            pad_l = ((ln + 15) // 16) * 16
             h_list: list[np.ndarray] = []
-            for b0 in range(0, len(seqs_dom), max(1, int(batch_size))):
-                chunk = seqs_dom[b0 : b0 + int(batch_size)]
-                inp = torch.full((len(chunk), pad_l), PAD_TOKEN_ID, dtype=torch.long, device=device)
-                val = torch.zeros((len(chunk), pad_l), dtype=torch.bool, device=device)
-                val[:, :ln] = True
-                mat_np = np.stack(chunk, axis=0)
-                inp[:, :ln] = torch.from_numpy(mat_np).to(device=device, dtype=torch.long)
-                with ac_ctx:
-                    _, h_f = model.forward_with_readout(inp, val, right_padded=True)
-                h_list.append(h_f[:, :ln, :].float().cpu().numpy())
+            if model.is_causal:
+                pad_l = ((ln + 1 + 15) // 16) * 16
+                for b0 in range(0, len(seqs_dom), max(1, int(batch_size))):
+                    chunk = seqs_dom[b0 : b0 + int(batch_size)]
+                    inp = torch.full((len(chunk), pad_l), PAD_TOKEN_ID, dtype=torch.long, device=device)
+                    val = torch.zeros((len(chunk), pad_l), dtype=torch.bool, device=device)
+                    val[:, : 1 + ln] = True
+                    mat_np = np.stack(chunk, axis=0)
+                    inp[:, 0] = BOS_TOKEN_ID
+                    inp[:, 1 : 1 + ln] = torch.from_numpy(mat_np).to(device=device, dtype=torch.long)
+                    with ac_ctx:
+                        _, h_f = model.forward_with_readout(inp, val, right_padded=True)
+                    h_list.append(h_f[:, 1 : 1 + ln, :].float().cpu().numpy())
+            else:
+                pad_l = ((ln + 15) // 16) * 16
+                for b0 in range(0, len(seqs_dom), max(1, int(batch_size))):
+                    chunk = seqs_dom[b0 : b0 + int(batch_size)]
+                    inp = torch.full((len(chunk), pad_l), PAD_TOKEN_ID, dtype=torch.long, device=device)
+                    val = torch.zeros((len(chunk), pad_l), dtype=torch.bool, device=device)
+                    val[:, :ln] = True
+                    mat_np = np.stack(chunk, axis=0)
+                    inp[:, :ln] = torch.from_numpy(mat_np).to(device=device, dtype=torch.long)
+                    with ac_ctx:
+                        _, h_f = model.forward_with_readout(inp, val, right_padded=True)
+                    h_list.append(h_f[:, :ln, :].float().cpu().numpy())
             h_all = np.concatenate(h_list, axis=0)
             wt_h = h_all[0]
             mut_h = h_all[1:]
@@ -944,7 +1097,7 @@ def evaluate_domainome_pillar(
     if ctx.is_rank0:
         zs_group_boot = _group_bootstrap_ci(zs_rhos_by_group, n_bootstrap=2000)
         zs_summary = {
-            "readout_type": "zero_shot_masked_marginal_M",
+            "readout_type": zs_readout_type,
             "n_domains": len(valid_doms),
             "n_family_groups": zs_group_boot["n_groups"],
             "n_variants": int(sum(len(y) for y in targets_all)),
@@ -1006,6 +1159,7 @@ def evaluate_full_217_proteingym(
     dms_dir: Path | None,
     bundle_pg: Mapping[str, Any] | None,
     device: torch.device,
+    objective: str = "mlm_15",
     dtype: torch.dtype = torch.bfloat16,
     batch_size: int = 128,
     max_assays: int = 0,
@@ -1015,12 +1169,13 @@ def evaluate_full_217_proteingym(
     """Evaluate all 217 ProteinGym DMS substitution assays using centered 512-AA context windows."""
     ctx = resolve_eval_dist_context(rank, world_size)
     t0 = time.perf_counter()
+    eff_obj = "ar" if model.is_causal else str(objective)
     if dms_ref_csv is None or dms_dir is None or (not dms_ref_csv.is_file()) or (not dms_dir.is_dir()):
         if bundle_pg is not None:
             res = evaluate_proteingym_substitutions(
                 model,
                 bundle_pg,
-                objective="mlm_15",
+                objective=eff_obj,
                 milestone_only=False,
                 batch_size=batch_size,
                 precision="bf16" if dtype == torch.bfloat16 else "fp32",
@@ -1114,42 +1269,81 @@ def evaluate_full_217_proteingym(
             continue
 
         wt_enc = encode_aa_sequence(wt_seq)
-        sorted_pos = sorted(needed_positions)
         win_len = min(seq_len, max_win)
-        pad_l = ((win_len + 15) // 16) * 16
 
-        pos_logprobs: dict[int, np.ndarray] = {}
-        for s0 in range(0, len(sorted_pos), max(1, int(batch_size))):
-            p_chunk = sorted_pos[s0 : s0 + int(batch_size)]
-            inp = torch.full((len(p_chunk), pad_l), PAD_TOKEN_ID, dtype=torch.long, device=device)
-            val = torch.zeros((len(p_chunk), pad_l), dtype=torch.bool, device=device)
-            local_offsets: list[int] = []
-            for r_i, p0 in enumerate(p_chunk):
+        if model.is_causal:
+            prec = "bf16" if dtype == torch.bfloat16 else "fp32"
+            preds = np.zeros(len(parsed_muts), dtype=np.float64)
+            ys = np.empty(len(parsed_muts), dtype=np.float64)
+            # Group mutants (or per-edit terms for ultra-wide multi-mutants) by window start `w_start`
+            by_w_start: dict[int, list[tuple[int, list[tuple[int, int, int]]]]] = {}
+            for idx_m, (edits, y_val) in enumerate(parsed_muts):
+                ys[idx_m] = y_val
                 if seq_len <= max_win:
-                    w_start = 0
+                    by_w_start.setdefault(0, []).append((idx_m, edits))
                 else:
-                    w_start = min(max(0, p0 - max_win // 2), seq_len - max_win)
-                sub = wt_enc[w_start : w_start + win_len].copy()
-                loc_p = p0 - w_start
-                sub[loc_p] = MASK_TOKEN_ID
-                inp[r_i, :win_len] = torch.from_numpy(sub).to(device=device, dtype=torch.long)
-                val[r_i, :win_len] = True
-                local_offsets.append(loc_p)
-            with ac_ctx:
-                logits = model(inp, val, right_padded=True)
-            lp_np = F.log_softmax(logits.float()[..., :VOCAB_AA], dim=-1).cpu().numpy()
-            for r_i, p0 in enumerate(p_chunk):
-                pos_logprobs[p0] = lp_np[r_i, local_offsets[r_i]]
+                    p_min = min(p0 for p0, _, _ in edits)
+                    p_max = max(p0 for p0, _, _ in edits)
+                    if (p_max - p_min) < win_len:
+                        center_p = (p_min + p_max) // 2
+                        lo_w = max(0, p_max - win_len + 1)
+                        hi_w = min(p_min, seq_len - win_len)
+                        w_start = min(max(center_p - win_len // 2, lo_w), hi_w)
+                        by_w_start.setdefault(w_start, []).append((idx_m, edits))
+                    else:
+                        for e_one in edits:
+                            p0 = e_one[0]
+                            w_start = min(max(0, p0 - max_win // 2), seq_len - max_win)
+                            by_w_start.setdefault(w_start, []).append((idx_m, [e_one]))
 
-        preds = np.empty(len(parsed_muts), dtype=np.float64)
-        ys = np.empty(len(parsed_muts), dtype=np.float64)
-        for idx_m, (edits, y_val) in enumerate(parsed_muts):
-            s_sum = 0.0
-            for p0, wt_i, mut_i in edits:
-                lp = pos_logprobs[p0]
-                s_sum += float(lp[mut_i] - lp[wt_i])
-            preds[idx_m] = s_sum
-            ys[idx_m] = y_val
+            for w_start, group_items in sorted(by_w_start.items()):
+                wt_win = wt_enc[w_start : w_start + win_len]
+                batch_seqs = np.repeat(wt_win[None, :], 1 + len(group_items), axis=0)
+                for k_i, (_idx_m, loc_edits) in enumerate(group_items):
+                    for p0, _wt_i, mut_i in loc_edits:
+                        batch_seqs[1 + k_i, p0 - w_start] = mut_i
+                nlls = _score_ar_sequences_nll_sum(
+                    model, batch_seqs, batch_size=batch_size, precision=prec
+                )
+                wt_nll = float(nlls[0])
+                for k_i, (idx_m, _loc_edits) in enumerate(group_items):
+                    preds[idx_m] += wt_nll - float(nlls[1 + k_i])
+        else:
+            sorted_pos = sorted(needed_positions)
+            pad_l = ((win_len + 15) // 16) * 16
+
+            pos_logprobs: dict[int, np.ndarray] = {}
+            for s0 in range(0, len(sorted_pos), max(1, int(batch_size))):
+                p_chunk = sorted_pos[s0 : s0 + int(batch_size)]
+                inp = torch.full((len(p_chunk), pad_l), PAD_TOKEN_ID, dtype=torch.long, device=device)
+                val = torch.zeros((len(p_chunk), pad_l), dtype=torch.bool, device=device)
+                local_offsets: list[int] = []
+                for r_i, p0 in enumerate(p_chunk):
+                    if seq_len <= max_win:
+                        w_start = 0
+                    else:
+                        w_start = min(max(0, p0 - max_win // 2), seq_len - max_win)
+                    sub = wt_enc[w_start : w_start + win_len].copy()
+                    loc_p = p0 - w_start
+                    sub[loc_p] = MASK_TOKEN_ID
+                    inp[r_i, :win_len] = torch.from_numpy(sub).to(device=device, dtype=torch.long)
+                    val[r_i, :win_len] = True
+                    local_offsets.append(loc_p)
+                with ac_ctx:
+                    logits = model(inp, val, right_padded=True)
+                lp_np = F.log_softmax(logits.float()[..., :VOCAB_AA], dim=-1).cpu().numpy()
+                for r_i, p0 in enumerate(p_chunk):
+                    pos_logprobs[p0] = lp_np[r_i, local_offsets[r_i]]
+
+            preds = np.empty(len(parsed_muts), dtype=np.float64)
+            ys = np.empty(len(parsed_muts), dtype=np.float64)
+            for idx_m, (edits, y_val) in enumerate(parsed_muts):
+                s_sum = 0.0
+                for p0, wt_i, mut_i in edits:
+                    lp = pos_logprobs[p0]
+                    s_sum += float(lp[mut_i] - lp[wt_i])
+                preds[idx_m] = s_sum
+                ys[idx_m] = y_val
 
         rho = _safe_spearman(preds, ys)
         u_id = str(row.get("UniProt_ID") or dms_id).strip()
@@ -1330,6 +1524,128 @@ def sample_entropy_guided_cosine_mlm(
     return [rec for _, rec in gather_indexed_objects(local_pairs, is_distributed=ctx.is_distributed)]
 
 
+def _first_finite_af3_field(rec: Mapping[str, Any], keys: Sequence[str]) -> float | None:
+    for k in keys:
+        val = rec.get(k)
+        if val is not None:
+            try:
+                f_val = float(val)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(f_val):
+                return f_val
+    return None
+
+
+def attach_and_summarize_af3_by_temperature(
+    all_samples: list[dict[str, Any]],
+    af3_cache: Mapping[str, Mapping[str, Any]],
+    *,
+    temperatures: Sequence[float],
+    checkpoint_meta: Mapping[str, Any],
+    min_plddt: float = CONFIDENT_MIN_PLDDT,
+    min_ptm: float = CONFIDENT_MIN_PTM,
+    min_entropy_bits: float = REGULAR_SEQUENCE_MIN_H_BITS,
+) -> dict[str, Any]:
+    """Attach AF3 confidence fields (`plddt`, `mean_ca_plddt`, `ptm`) and summarize per temperature."""
+    for s_rec in all_samples:
+        sc = af3_cache.get(s_rec["seq_id"])
+        if sc is not None:
+            s_rec["af3_plddt"] = _first_finite_af3_field(
+                sc, ("plddt", "mean_atom_plddt", "plddt_mean", "af3_plddt")
+            )
+            s_rec["af3_ca_plddt"] = _first_finite_af3_field(
+                sc, ("mean_ca_plddt", "ca_plddt", "af3_ca_plddt")
+            )
+            s_rec["af3_ptm"] = _first_finite_af3_field(sc, ("ptm", "af3_ptm"))
+
+    by_temp_summary: dict[str, Any] = {}
+    for temp in temperatures:
+        sub = [s for s in all_samples if abs(float(s["temperature"]) - float(temp)) < 1e-6]
+        if not sub:
+            continue
+        t_key = f"T={temp:g}"
+        gen_sum = summarize_checkpoint_generation_eval(
+            sub,
+            checkpoint_meta=checkpoint_meta,
+            min_plddt=min_plddt,
+            min_ptm=min_ptm,
+            min_entropy_bits=min_entropy_bits,
+        )
+        gen_sum["no_repeated_5mer_rate"] = float(np.mean([bool(s["no_repeated_5mer"]) for s in sub]))
+        gen_sum["strict_three_gate_pass_rate"] = float(
+            np.mean([bool(s["passes_strict_pre_af3_gate"]) for s in sub])
+        )
+        gen_sum["exact_train_memorization_ge_0p90_rate"] = float(
+            np.mean([float(s["max_train_seq_id"]) >= 0.90 for s in sub])
+        )
+
+        gated_sub = [s for s in sub if bool(s.get("passes_strict_pre_af3_gate", False))]
+        gated_scored = [
+            s
+            for s in gated_sub
+            if s.get("af3_plddt") is not None and s.get("af3_ptm") is not None
+        ]
+        n_gated_scored = len(gated_scored)
+        gen_sum["gated_af3_scored_n"] = int(n_gated_scored)
+        if n_gated_scored > 0:
+            g_plddt = np.asarray([float(s["af3_plddt"]) for s in gated_scored], dtype=np.float64)
+            g_ptm = np.asarray([float(s["af3_ptm"]) for s in gated_scored], dtype=np.float64)
+            g_ca_vals = [float(s["af3_ca_plddt"]) for s in gated_scored if s.get("af3_ca_plddt") is not None]
+            plddt_ok = g_plddt >= float(min_plddt)
+            ptm_ok = g_ptm >= float(min_ptm)
+            dual_ok = plddt_ok & ptm_ok
+            ca_plddt_ge_70 = sum(
+                1
+                for s in gated_scored
+                if s.get("af3_ca_plddt") is not None and float(s["af3_ca_plddt"]) >= float(min_plddt)
+            )
+            ca_dual_ok = sum(
+                1
+                for s in gated_scored
+                if s.get("af3_ca_plddt") is not None
+                and float(s["af3_ca_plddt"]) >= float(min_plddt)
+                and float(s["af3_ptm"]) >= float(min_ptm)
+            )
+            dual_cnt = int(np.sum(dual_ok))
+            gen_sum["gated_af3_mean_plddt"] = float(np.mean(g_plddt))
+            gen_sum["gated_af3_mean_ca_plddt"] = float(np.mean(g_ca_vals)) if g_ca_vals else None
+            gen_sum["gated_af3_mean_ptm"] = float(np.mean(g_ptm))
+            gen_sum["gated_af3_plddt_ge_70_count"] = int(np.sum(plddt_ok))
+            gen_sum["gated_af3_ca_plddt_ge_70_count"] = int(ca_plddt_ge_70)
+            gen_sum["gated_af3_ptm_ge_0p50_count"] = int(np.sum(ptm_ok))
+            gen_sum["gated_af3_dual_pass_count"] = dual_cnt
+            gen_sum["gated_af3_ca_dual_pass_count"] = int(ca_dual_ok)
+            gen_sum["gated_af3_dual_pass_rate_among_gated"] = float(dual_cnt / len(gated_scored))
+            gen_sum["unconditional_strict_novel_af3_dual_yield"] = float(dual_cnt / len(sub))
+        else:
+            gen_sum["gated_af3_mean_plddt"] = None
+            gen_sum["gated_af3_mean_ca_plddt"] = None
+            gen_sum["gated_af3_mean_ptm"] = None
+            gen_sum["gated_af3_plddt_ge_70_count"] = 0
+            gen_sum["gated_af3_ca_plddt_ge_70_count"] = 0
+            gen_sum["gated_af3_ptm_ge_0p50_count"] = 0
+            gen_sum["gated_af3_dual_pass_count"] = 0
+            gen_sum["gated_af3_ca_dual_pass_count"] = 0
+            gen_sum["gated_af3_dual_pass_rate_among_gated"] = 0.0 if len(gated_sub) == 0 else None
+            gen_sum["unconditional_strict_novel_af3_dual_yield"] = 0.0 if len(gated_sub) == 0 else None
+
+        by_temp_summary[t_key] = gen_sum
+    return by_temp_summary
+
+
+def should_reuse_cached_final_eval(
+    existing_receipt: Mapping[str, Any] | None,
+    *,
+    checkpoint_sha256: str,
+) -> bool:
+    """Return True iff `existing_receipt` carries a `final_eval` matching `checkpoint_sha256`."""
+    if existing_receipt is None or not isinstance(existing_receipt.get("final_eval"), Mapping):
+        return False
+    rec_ckpt_sha = str(existing_receipt.get("checkpoint_sha256") or "").strip()
+    return bool(checkpoint_sha256) and (rec_ckpt_sha == str(checkpoint_sha256).strip())
+
+
 def evaluate_denovo_generation_pillar(
     model: PureSeqNextGenModel,
     r_spec: NextGenRunSpec,
@@ -1389,18 +1705,30 @@ def evaluate_denovo_generation_pillar(
                 elig_l = arr_l
             rng_l = np.random.default_rng(int(seed) + 1009 * t_idx)
             t_lens = elig_l[rng_l.integers(0, int(elig_l.size), size=int(n_samples_per_temp))].astype(np.int32, copy=True)
-            raw_t = sample_entropy_guided_cosine_mlm(
-                model,
-                t_lens,
-                temperature=float(temp),
-                n_unmask_steps=n_unmask_steps,
-                gibbs_steps=gibbs_steps,
-                batch_size=batch_size,
-                dtype=dtype,
-                seed=int(seed) + 2027 * t_idx,
-                rank=ctx.rank,
-                world_size=ctx.world_size,
-            )
+            if model.is_causal:
+                raw_t = sample_unconditional_ar(
+                    model,
+                    t_lens,
+                    temperature=float(temp),
+                    batch_size=batch_size,
+                    precision="bf16" if dtype == torch.bfloat16 else "fp32",
+                    seed=int(seed) + 2027 * t_idx,
+                    rank=ctx.rank,
+                    world_size=ctx.world_size,
+                )
+            else:
+                raw_t = sample_entropy_guided_cosine_mlm(
+                    model,
+                    t_lens,
+                    temperature=float(temp),
+                    n_unmask_steps=n_unmask_steps,
+                    gibbs_steps=gibbs_steps,
+                    batch_size=batch_size,
+                    dtype=dtype,
+                    seed=int(seed) + 2027 * t_idx,
+                    rank=ctx.rank,
+                    world_size=ctx.world_size,
+                )
             liks_t = score_sequences_native_likelihood(
                 model,
                 [r["sequence"] for r in raw_t],
@@ -1518,54 +1846,39 @@ def evaluate_denovo_generation_pillar(
                 af3_cache_r0.update(load_af3_receipt_cache(p_sc))
         af3_cache = broadcast_object_from_rank0(af3_cache_r0, is_distributed=ctx.is_distributed)
     else:
-        af3_cache_r0 = (
-            run_af3_single_sequence_batch(
-                af3_items,
-                work_dir=af3_work_dir,
-                config=AF3RunnerConfig(buckets=(128, 256, 384)),
-                worker_rank=0,
-                num_workers=1,
-                execute_af3=False,
+        af3_cache_r0 = {}
+        if ctx.is_rank0:
+            for p_sc in sorted(af3_work_dir.glob("af3_scores*.jsonl")):
+                af3_cache_r0.update(load_af3_receipt_cache(p_sc))
+            af3_cache_r0.update(
+                run_af3_single_sequence_batch(
+                    af3_items,
+                    work_dir=af3_work_dir,
+                    config=AF3RunnerConfig(buckets=(128, 256, 384)),
+                    worker_rank=0,
+                    num_workers=1,
+                    execute_af3=False,
+                )
             )
-            if ctx.is_rank0
-            else {}
-        )
         af3_cache = broadcast_object_from_rank0(af3_cache_r0, is_distributed=ctx.is_distributed)
-    for s_rec in all_samples:
-        sc = af3_cache.get(s_rec["seq_id"])
-        if sc is not None:
-            s_rec["af3_plddt"] = sc.get("plddt_mean") if sc.get("plddt_mean") is not None else sc.get("af3_plddt")
-            s_rec["af3_ptm"] = sc.get("ptm") if sc.get("ptm") is not None else sc.get("af3_ptm")
 
-    by_temp_summary: dict[str, Any] = {}
-    for temp in temperatures:
-        sub = [s for s in all_samples if abs(float(s["temperature"]) - float(temp)) < 1e-6]
-        if not sub:
-            continue
-        t_key = f"T={temp:g}"
-        gen_sum = summarize_checkpoint_generation_eval(
-            sub,
-            checkpoint_meta={
-                "checkpoint_id": r_spec.run_id,
-                "run_id": r_spec.run_id,
-                "arm_id": arm_id,
-                "objective": r_spec.objective,
-                "scale_id": r_spec.architecture.scale_id,
-                "epoch": int(r_spec.max_epochs),
-                "Delta_cal": delta_cal_bits,
-            },
-            min_plddt=CONFIDENT_MIN_PLDDT,
-            min_ptm=CONFIDENT_MIN_PTM,
-            min_entropy_bits=REGULAR_SEQUENCE_MIN_H_BITS,
-        )
-        gen_sum["no_repeated_5mer_rate"] = float(np.mean([bool(s["no_repeated_5mer"]) for s in sub]))
-        gen_sum["strict_three_gate_pass_rate"] = float(
-            np.mean([bool(s["passes_strict_pre_af3_gate"]) for s in sub])
-        )
-        gen_sum["exact_train_memorization_ge_0p90_rate"] = float(
-            np.mean([float(s["max_train_seq_id"]) >= 0.90 for s in sub])
-        )
-        by_temp_summary[t_key] = gen_sum
+    by_temp_summary = attach_and_summarize_af3_by_temperature(
+        all_samples,
+        af3_cache,
+        temperatures=temperatures,
+        checkpoint_meta={
+            "checkpoint_id": r_spec.run_id,
+            "run_id": r_spec.run_id,
+            "arm_id": arm_id,
+            "objective": r_spec.objective,
+            "scale_id": r_spec.architecture.scale_id,
+            "epoch": int(r_spec.max_epochs),
+            "Delta_cal": delta_cal_bits,
+        },
+        min_plddt=CONFIDENT_MIN_PLDDT,
+        min_ptm=CONFIDENT_MIN_PTM,
+        min_entropy_bits=REGULAR_SEQUENCE_MIN_H_BITS,
+    )
 
     return {
         "n_total_candidates": len(all_samples),
@@ -1758,8 +2071,15 @@ def main() -> None:
             (((manifest_doc.get("arms") or {}).get(args.arm_id) or {}).get("train") or {}).get("mean_length", 184.786)
         )
 
+        ckpt_resolved = args.ckpt_path.resolve()
+        ckpt_sha256 = str(
+            broadcast_object_from_rank0(
+                sha256_file(ckpt_resolved) if ctx.is_rank0 else "",
+                is_distributed=ctx.is_distributed,
+            )
+        )
         backbone, r_spec, ckpt_meta = load_flagship_backbone(
-            args.ckpt_path.resolve(),
+            ckpt_resolved,
             device=dev,
             dtype=torch_dt,
         )
@@ -1773,8 +2093,11 @@ def main() -> None:
             existing_receipt, is_distributed=ctx.is_distributed
         )
 
-        # Reuse `evaluate_natural_pool` from receipt if already present, else compute fresh across all ranks
-        if existing_receipt is not None and isinstance(existing_receipt.get("final_eval"), dict):
+        # Reuse `evaluate_natural_pool` ONLY when receipt carries a matching `checkpoint_sha256`
+        reused_cached_final_eval = should_reuse_cached_final_eval(
+            existing_receipt, checkpoint_sha256=ckpt_sha256
+        )
+        if reused_cached_final_eval and existing_receipt is not None:
             nat_eval = dict(existing_receipt["final_eval"])
             tokens_seen = int(existing_receipt.get("tokens_seen") or nat_eval.get("tokens_seen") or ckpt_meta["tokens_seen"])
         else:
@@ -1859,7 +2182,7 @@ def main() -> None:
             world_size=ctx.world_size,
         )
         open_audit_3t: dict[str, Any] = {}
-        for r_name in ("mlm_15", "loo"):
+        for r_name in ("ar_exact", "mlm_15", "loo"):
             if r_name in seen_res and r_name in hom_res and r_name in uf_res:
                 s_st, h_st, u_st = seen_res[r_name], hom_res[r_name], uf_res[r_name]
                 open_audit_3t[r_name] = compute_three_tier_decomposition(
@@ -1928,6 +2251,7 @@ def main() -> None:
             dms_dir=args.proteingym_dms_dir,
             bundle_pg=bundle.load_proteingym(),
             device=dev,
+            objective=r_spec.objective,
             dtype=torch_dt,
             batch_size=args.batch_size,
             max_assays=args.max_proteingym_assays,
@@ -1975,7 +2299,12 @@ def main() -> None:
 
         if ctx.is_rank0:
             # Part 8: Historical Distributed Step, Token & FLOPs Provenance Ledger
-            git_sha = _resolve_git_commit(override=args.git_commit)
+            prov = collect_runtime_provenance(
+                r_spec,
+                repo_root=REPO_ROOT,
+                git_commit_override=args.git_commit,
+            )
+            git_sha = str(prov["git_commit"])
             ledger = build_historical_step_and_flops_ledger(
                 r_spec,
                 tokens_seen=tokens_seen,
@@ -1986,11 +2315,16 @@ def main() -> None:
                 bundle_manifest_sha256=manifest_sha,
             )
 
-            # Stamp provenance ledger into the flagship run receipt JSON if provided
+            # Stamp provenance ledger & checkpoint SHA-256 into the flagship run receipt JSON if provided
             if existing_receipt is not None and args.run_receipt_json is not None:
                 existing_receipt["historical_training_ledger"] = ledger
                 existing_receipt["git_commit"] = git_sha
+                existing_receipt["config_sha256"] = prov["config_sha256"]
+                existing_receipt["provenance"] = prov
+                existing_receipt["checkpoint_sha256"] = ckpt_sha256
                 existing_receipt["bundle_manifest_sha256"] = manifest_sha
+                if not reused_cached_final_eval:
+                    existing_receipt["final_eval"] = nat_eval
                 assert_no_forbidden_infra_strings(existing_receipt, label="flagship_run_receipt")
                 atomic_write_json_with_sha256(args.run_receipt_json.resolve(), existing_receipt)
 
@@ -2001,6 +2335,10 @@ def main() -> None:
                     "run_id": r_spec.run_id,
                     "objective": r_spec.objective,
                     "corpus_arm_id": args.arm_id,
+                    "checkpoint_sha256": ckpt_sha256,
+                    "git_commit": git_sha,
+                    "config_sha256": prov["config_sha256"],
+                    "provenance": prov,
                     "B_ext_inference_bits": 0.0,
                     "parameter_counts": param_counts,
                     "historical_training_ledger": ledger,

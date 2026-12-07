@@ -953,10 +953,35 @@ def stream_protein2ipr_layer1_index(
     """
     work_dir.mkdir(parents=True, exist_ok=True)
     forb_sigs_file = work_dir / "layer1_forbidden_sigs.txt"
-    forb_sigs_file.write_text("\n".join(sorted(forbidden_sigs)) + "\n", encoding="utf-8")
+    expected_sigs_txt = "\n".join(sorted(forbidden_sigs)) + "\n"
     forb_accs_path = work_dir / "layer1_forbidden_accs.txt"
     clean_acc_path = work_dir / "layer1_clean_acc_fam.tsv"
     stats_path = work_dir / "layer1_ipr_stats.txt"
+
+    if (
+        forb_sigs_file.is_file()
+        and forb_accs_path.is_file()
+        and clean_acc_path.is_file()
+        and stats_path.is_file()
+        and forb_accs_path.stat().st_size > 0
+        and clean_acc_path.stat().st_size > 0
+        and forb_sigs_file.read_text(encoding="utf-8") == expected_sigs_txt
+    ):
+        raw_st = stats_path.read_text(encoding="utf-8").strip().split("\t")
+        st_vals = [int(x) for x in raw_st] if len(raw_st) == 4 else [0, 0, 0, 0]
+        print("[panmodal-corpus] Reusing cached Layer-1 protein2ipr index from work_dir.", flush=True)
+        return (
+            forb_accs_path,
+            clean_acc_path,
+            {
+                "n_accs": st_vals[0],
+                "n_forbidden": st_vals[1],
+                "n_bridge": st_vals[2],
+                "n_clean_emitted": st_vals[3],
+            },
+        )
+
+    forb_sigs_file.write_text(expected_sigs_txt, encoding="utf-8")
 
     if not protein2ipr_gz.is_file():
         forb_accs_path.write_text("", encoding="utf-8")
@@ -1337,22 +1362,50 @@ def run_diamond_ultra_sensitive_purge(
     check_twilight_evalue: bool,
     threads: int = 128,
 ) -> tuple[set[str], int, float]:
-    """Run `diamond blastp --ultra-sensitive --masking 0` and return `(purged_qids, n_hits, max_kept_pident)`."""
-    if not query_fasta.is_file() or query_fasta.stat().st_size == 0:
-        return set(), 0, 0.0
+    """Run DIAMOND homology purge and return `(purged_qids, n_hits, max_kept_pident)`.
+
+    Uses `--ultra-sensitive --masking 0` whenever `<45%` / twilight-zone benchmark decontamination
+    is requested (`check_twilight_evalue=True` or `min_pident < 45.0`), and `--sensitive --masking 0`
+    with explicit `--id` prefilter for `>=50%` identity deduplication / seen-homolog split checks.
+    All DIAMOND scratch I/O is pinned to `--tmpdir work_dir` so RAM-backed `/tmp` is never exhausted.
+    """
+    if not diamond_bin.is_file() or diamond_bin.stat().st_size == 0 or not os.access(diamond_bin, os.X_OK):
+        raise RuntimeError(f"Missing, empty, or non-executable DIAMOND binary: {diamond_bin}")
     if not target_fasta.is_file() or target_fasta.stat().st_size == 0:
+        raise RuntimeError(
+            f"Missing or empty Layer-2 DIAMOND benchmark target FASTA ({tag}): {target_fasta}"
+        )
+    if not query_fasta.is_file() or query_fasta.stat().st_size == 0:
         return set(), 0, 0.0
 
     db_path = work_dir / f"{tag}_db"
     hits_path = work_dir / f"{tag}_hits.tsv"
+    tmp_sub = work_dir / f"{tag}_dmd_tmp"
+    shutil.rmtree(tmp_sub, ignore_errors=True)
+    tmp_sub.mkdir(parents=True, exist_ok=True)
+
+    use_ultra = bool(check_twilight_evalue) or float(min_pident) < 45.0
+    sens_flag = "--ultra-sensitive" if use_ultra else "--sensitive"
+    max_targets = "50" if use_ultra else "5"
+
     subprocess.run(
-        [str(diamond_bin), "makedb", "--in", str(target_fasta), "-d", str(db_path), "--quiet"],
+        [
+            str(diamond_bin),
+            "makedb",
+            "--in",
+            str(target_fasta),
+            "-d",
+            str(db_path),
+            "--tmpdir",
+            str(tmp_sub),
+            "--quiet",
+        ],
         check=True,
     )
     cmd = [
         str(diamond_bin),
         "blastp",
-        "--ultra-sensitive",
+        sens_flag,
         "--masking",
         "0",
         "-p",
@@ -1363,6 +1416,8 @@ def run_diamond_ultra_sensitive_purge(
         f"{db_path}.dmnd",
         "-o",
         str(hits_path),
+        "--tmpdir",
+        str(tmp_sub),
         "--outfmt",
         "6",
         "qseqid",
@@ -1372,10 +1427,13 @@ def run_diamond_ultra_sensitive_purge(
         "qcovhsp",
         "scovhsp",
         "--max-target-seqs",
-        "50",
+        max_targets,
         "--quiet",
     ]
+    if not use_ultra:
+        cmd.extend(["--id", f"{max(0.0, float(min_pident) - 2.0):.1f}"])
     subprocess.run(cmd, check=True)
+    shutil.rmtree(tmp_sub, ignore_errors=True)
 
     purged: set[str] = set()
     max_pident_by_q: dict[str, float] = {}
@@ -1574,6 +1632,12 @@ def run_foldseek_layer3_shield_and_3di(
     evicted_by_wt: set[str] = set()
     n_fs_hits = 0
 
+    if not foldseek_bin.is_file() or foldseek_bin.stat().st_size == 0 or not os.access(foldseek_bin, os.X_OK):
+        raise RuntimeError(f"Missing, empty, or non-executable Foldseek binary: {foldseek_bin}")
+    if qkey_to_cand and not tkey_is_unseen:
+        raise RuntimeError(
+            "Layer-3 Foldseek shield target set is empty (0 valid benchmark 3D target structures)."
+        )
     if qkey_to_cand and tkey_is_unseen:
         hits_tsv = work_dir / "foldseek_layer3_hits.tsv"
         tmp_fs = work_dir / "foldseek_layer3_tmp"
@@ -2409,7 +2473,20 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
     memmap_root = out_dir / "memmap"
     bench_dir = out_dir / "benchmarks"
     work_dir = cfg.work_dir.resolve()
-    shutil.rmtree(work_dir, ignore_errors=True)
+    if work_dir.is_dir():
+        cached_layer1_names = {
+            "layer1_clean_acc_fam.tsv",
+            "layer1_forbidden_accs.txt",
+            "layer1_forbidden_sigs.txt",
+            "layer1_ipr_stats.txt",
+        }
+        for child in work_dir.iterdir():
+            if child.name in cached_layer1_names:
+                continue
+            if child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                child.unlink(missing_ok=True)
     for d in (out_dir, splits_dir, memmap_root, bench_dir, work_dir):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -3234,6 +3311,30 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
         train_fam_members[fam] = front_slice + tail_slice
     del clean_by_fam
 
+    # Pre-bound `homolog_eval_reserve` before `<50%` DIAMOND check so we screen all M-tier candidate
+    # families (`<= 4,000`) plus up to `4,096` additional deterministic families (plenty for the `1,536`
+    # M-tier and `2,048` global homolog holdout caps without aligning 100k unused reserve queries).
+    max_m_tier_pre = max(int(m) for m in cfg.m_tiers)
+    if len(homolog_eval_reserve) > max_m_tier_pre + 4096:
+        m_priority_fams = sorted(
+            [
+                f
+                for f in homolog_eval_reserve
+                if f.startswith(("CATH:", "PF:", "IPR:")) and len(train_fam_members.get(f, ())) >= k_sub
+            ],
+            key=lambda f: _det_hash64(f"nested_tier_order:{f}", cfg.seed),
+        )[: max_m_tier_pre * 2]
+        keep_hom_fams = set(m_priority_fams)
+        other_hom_fams = sorted(
+            [f for f in homolog_eval_reserve if f not in keep_hom_fams],
+            key=lambda f: _det_hash64(f"hom_reserve_cap:{f}", cfg.seed),
+        )[:4096]
+        keep_hom_fams.update(other_hom_fams)
+        for fam in list(homolog_eval_reserve.keys()):
+            if fam not in keep_hom_fams:
+                # Return unscreened reserve members back to the tail of the family's training list
+                train_fam_members[fam].extend(homolog_eval_reserve.pop(fam))
+
     # DIAMOND `<50%` verification between `homolog_eval_reserve` and `train_fam_members`
     hom_eval_cands = [(sid, sq) for items in homolog_eval_reserve.values() for sid, sq in items]
     trn_check_cands = [
@@ -3959,7 +4060,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=REPO_ROOT / "output/canonical/panmodal_arena/panmodal_zero_leakage_bundle",
     )
-    p.add_argument("--work-dir", type=Path, default=Path("/tmp/panmodal_zero_leakage_corpus_work"))
+    p.add_argument(
+        "--work-dir",
+        type=Path,
+        default=REPO_ROOT / "output/canonical/panmodal_arena/_panmodal_corpus_work",
+    )
     p.add_argument(
         "--s3-4-bundle-dir",
         type=Path,

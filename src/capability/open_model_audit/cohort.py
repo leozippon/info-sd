@@ -2380,3 +2380,593 @@ def validate_canonical_open_audit_bundle(bundle_dir: Path | str) -> dict[str, An
         "paired_3d_max_abs_delta_len": int(max_dl),
         "n_distinct_cath_h_seen": len(distinct_cath_h),
     }
+
+
+# --------------------------------------------------------------------------- #
+# 2025-2026 Official Open-Source SOTA PLM & Core Baseline Weight Roster
+# --------------------------------------------------------------------------- #
+
+OPEN_SOTA_INVENTORY_SCHEMA = "open_sota_weight_inventory_2026"
+
+
+@dataclass(frozen=True)
+class OpenSOTAAssetSpec:
+    """Auxiliary or release asset staged into ``<weights_root>/<local_subdir>/<rel_dest>``."""
+
+    asset_kind: str  # "hf_file" | "gh_contents" | "gh_blob" | "gh_release_concat"
+    repo_id: str
+    remote_ref: str
+    rel_dest: str
+    expected_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class OpenSOTACheckpointSpec:
+    """Authoritative specification for an official open-source SOTA or baseline PLM checkpoint."""
+
+    model_id: str
+    display_name: str
+    tier: str  # "sota_2025_2026" | "core_baseline"
+    family_kind: str
+    source_kind: str  # "hf_mirror" | "github_release_concat" | "github_tree" | "composite_alias"
+    upstream_repo: str
+    local_subdir: str
+    supported_eval_modes: tuple[str, ...]  # subset of ("pure_seq", "3d_cond", "homolog_cond")
+    approx_params_m: float
+    is_moe: bool = False
+    active_params_m: float | None = None
+    expected_sha256: str | None = None
+    ignore_patterns: tuple[str, ...] = (
+        "*.h5",
+        "*.ot",
+        "*.msgpack",
+        "tf_model*",
+        "flax_model*",
+        "*.png",
+        "*.jpg",
+        "*.jpeg",
+        "*.gif",
+        "*.mp4",
+        "images/*",
+    )
+    prefer_safetensors: bool = True
+    extra_assets: tuple[OpenSOTAAssetSpec, ...] = ()
+    notes: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["supported_eval_modes"] = list(self.supported_eval_modes)
+        payload["ignore_patterns"] = list(self.ignore_patterns)
+        return payload
+
+
+_PROTEINMPNN_ASSETS: tuple[OpenSOTAAssetSpec, ...] = (
+    OpenSOTAAssetSpec(
+        "gh_blob",
+        "dauparas/ProteinMPNN",
+        "vanilla_model_weights/v_48_002.pt",
+        "weight/vanilla_model_weights/v_48_002.pt",
+    ),
+    OpenSOTAAssetSpec(
+        "gh_blob",
+        "dauparas/ProteinMPNN",
+        "vanilla_model_weights/v_48_010.pt",
+        "weight/vanilla_model_weights/v_48_010.pt",
+    ),
+    OpenSOTAAssetSpec(
+        "gh_blob",
+        "dauparas/ProteinMPNN",
+        "vanilla_model_weights/v_48_020.pt",
+        "weight/vanilla_model_weights/v_48_020.pt",
+    ),
+    OpenSOTAAssetSpec(
+        "gh_blob",
+        "dauparas/ProteinMPNN",
+        "vanilla_model_weights/v_48_030.pt",
+        "weight/vanilla_model_weights/v_48_030.pt",
+    ),
+    OpenSOTAAssetSpec(
+        "gh_blob",
+        "dauparas/ProteinMPNN",
+        "ca_model_weights/v_48_002.pt",
+        "weight/ca_model_weights/v_48_002.pt",
+    ),
+    OpenSOTAAssetSpec(
+        "gh_blob",
+        "dauparas/ProteinMPNN",
+        "ca_model_weights/v_48_010.pt",
+        "weight/ca_model_weights/v_48_010.pt",
+    ),
+    OpenSOTAAssetSpec(
+        "gh_blob",
+        "dauparas/ProteinMPNN",
+        "ca_model_weights/v_48_020.pt",
+        "weight/ca_model_weights/v_48_020.pt",
+    ),
+    OpenSOTAAssetSpec(
+        "gh_blob",
+        "dauparas/ProteinMPNN",
+        "soluble_model_weights/v_48_002.pt",
+        "weight/soluble_model_weights/v_48_002.pt",
+    ),
+    OpenSOTAAssetSpec(
+        "gh_blob",
+        "dauparas/ProteinMPNN",
+        "soluble_model_weights/v_48_010.pt",
+        "weight/soluble_model_weights/v_48_010.pt",
+    ),
+    OpenSOTAAssetSpec(
+        "gh_blob",
+        "dauparas/ProteinMPNN",
+        "soluble_model_weights/v_48_020.pt",
+        "weight/soluble_model_weights/v_48_020.pt",
+    ),
+    OpenSOTAAssetSpec(
+        "gh_blob",
+        "dauparas/ProteinMPNN",
+        "soluble_model_weights/v_48_030.pt",
+        "weight/soluble_model_weights/v_48_030.pt",
+    ),
+)
+
+
+OPEN_SOTA_2026_SPECS: dict[str, OpenSOTACheckpointSpec] = {
+    # --- 1. 2025-2026 Official Open-Source SOTA PLMs (Mandatory Priority) ---
+    "profluent-e1-150m": OpenSOTACheckpointSpec(
+        model_id="profluent-e1-150m",
+        display_name="Profluent E1-150M",
+        tier="sota_2025_2026",
+        family_kind="profluent_e1",
+        source_kind="hf_mirror",
+        upstream_repo="Profluent-Bio/E1-150m",
+        local_subdir="profluent-e1-150m",
+        supported_eval_modes=("pure_seq", "homolog_cond"),
+        approx_params_m=150.0,
+        expected_sha256="ba2656339005e6598642836acfdafde480fecc7e145ce0058eb54adf572c3484",
+        extra_assets=(
+            OpenSOTAAssetSpec("hf_file", "Synthyra/Profluent-E1-150M", "tokenizer.json", "tokenizer.json"),
+        ),
+        notes="Interleaved within-sequence + block-causal global RoPE MLM supporting 0-homolog and K-homolog context.",
+    ),
+    "profluent-e1-300m": OpenSOTACheckpointSpec(
+        model_id="profluent-e1-300m",
+        display_name="Profluent E1-300M",
+        tier="sota_2025_2026",
+        family_kind="profluent_e1",
+        source_kind="hf_mirror",
+        upstream_repo="Profluent-Bio/E1-300m",
+        local_subdir="profluent-e1-300m",
+        supported_eval_modes=("pure_seq", "homolog_cond"),
+        approx_params_m=300.0,
+        extra_assets=(
+            OpenSOTAAssetSpec("hf_file", "Synthyra/Profluent-E1-300M", "tokenizer.json", "tokenizer.json"),
+        ),
+        notes="Interleaved within-sequence + block-causal global RoPE MLM supporting 0-homolog and K-homolog context.",
+    ),
+    "profluent-e1-600m": OpenSOTACheckpointSpec(
+        model_id="profluent-e1-600m",
+        display_name="Profluent E1-600M",
+        tier="sota_2025_2026",
+        family_kind="profluent_e1",
+        source_kind="hf_mirror",
+        upstream_repo="Profluent-Bio/E1-600m",
+        local_subdir="profluent-e1-600m",
+        supported_eval_modes=("pure_seq", "homolog_cond"),
+        approx_params_m=600.0,
+        extra_assets=(
+            OpenSOTAAssetSpec("hf_file", "Synthyra/Profluent-E1-600M", "tokenizer.json", "tokenizer.json"),
+        ),
+        notes="Flagship 30-layer Profluent E1 supporting 0-homolog Pure-Sequence and K=4 Homolog-Context modes.",
+    ),
+    "prosst-2048": OpenSOTACheckpointSpec(
+        model_id="prosst-2048",
+        display_name="ProSST-2048",
+        tier="sota_2025_2026",
+        family_kind="prosst",
+        source_kind="hf_mirror",
+        upstream_repo="AI4Protein/ProSST-2048",
+        local_subdir="prosst-2048",
+        supported_eval_modes=("pure_seq", "3d_cond"),
+        approx_params_m=110.0,
+        extra_assets=(
+            OpenSOTAAssetSpec(
+                "gh_blob",
+                "ai4protein/ProSST",
+                "prosst/structure/static/AE.pt",
+                "quantizer/AE.pt",
+            ),
+            OpenSOTAAssetSpec(
+                "gh_blob",
+                "ai4protein/ProSST",
+                "prosst/structure/static/2048.joblib",
+                "quantizer/2048.joblib",
+            ),
+        ),
+        notes="Disentangled sequence-structure MLM with 2048-code local GVP backbone quantizer.",
+    ),
+    "prosst-foldseek": OpenSOTACheckpointSpec(
+        model_id="prosst-foldseek",
+        display_name="ProSST-Foldseek",
+        tier="sota_2025_2026",
+        family_kind="prosst",
+        source_kind="hf_mirror",
+        upstream_repo="AI4Protein/ProSST-Foldseek",
+        local_subdir="prosst-foldseek",
+        supported_eval_modes=("pure_seq", "3d_cond"),
+        approx_params_m=110.0,
+        notes="Disentangled sequence-structure MLM conditioned directly on Foldseek 3Di tokens.",
+    ),
+    "venusrem": OpenSOTACheckpointSpec(
+        model_id="venusrem",
+        display_name="VenusREM (ProSST-2048 + Retrieval Fusion)",
+        tier="sota_2025_2026",
+        family_kind="venusrem",
+        source_kind="composite_alias",
+        upstream_repo="AI4Protein/ProSST-2048",
+        local_subdir="prosst-2048",
+        supported_eval_modes=("pure_seq", "3d_cond", "homolog_cond"),
+        approx_params_m=110.0,
+        notes="Official VenusREM (ai4protein/VenusREM, alpha=0.8) combining ProSST-2048 3D logits and homolog profile log-odds.",
+    ),
+    "hyplm-flash-650m": OpenSOTACheckpointSpec(
+        model_id="hyplm-flash-650m",
+        display_name="HyPLM-Flash-650M",
+        tier="sota_2025_2026",
+        family_kind="hyplm_flash",
+        source_kind="github_release_concat",
+        upstream_repo="Tencent-Hunyuan/Hyra-results",
+        local_subdir="hyplm-flash-650m",
+        supported_eval_modes=("pure_seq",),
+        approx_params_m=650.0,
+        expected_sha256="ce7dcd4fc473dc334d869718a9a31149573893795db03c45efeb396e8b180ab1",
+        extra_assets=(
+            OpenSOTAAssetSpec(
+                "gh_contents",
+                "Tencent-Hunyuan/Hyra-results",
+                "AI4Science/hyplm_flash/weights/config.json",
+                "config.json",
+            ),
+            OpenSOTAAssetSpec(
+                "gh_release_concat",
+                "Tencent-Hunyuan/Hyra-results",
+                "hyplm-flash-weights:model.safetensors.part0,model.safetensors.part1",
+                "model.safetensors",
+                expected_sha256="ce7dcd4fc473dc334d869718a9a31149573893795db03c45efeb396e8b180ab1",
+            ),
+        ),
+        notes="32-layer QK-RMSNorm + RoPE + SwiGLU 650M MLM released under Tencent-Hunyuan/Hyra-results.",
+    ),
+    "venusplm-300m": OpenSOTACheckpointSpec(
+        model_id="venusplm-300m",
+        display_name="VenusPLM-300M",
+        tier="sota_2025_2026",
+        family_kind="mlm",
+        source_kind="hf_mirror",
+        upstream_repo="AI4Protein/VenusPLM-300M",
+        local_subdir="venusplm-300m",
+        supported_eval_modes=("pure_seq",),
+        approx_params_m=300.0,
+        notes="24-layer RMSNorm + RoPE pure-sequence MLM from AI4Protein.",
+    ),
+    "amplify-350m": OpenSOTACheckpointSpec(
+        model_id="amplify-350m",
+        display_name="AMPLIFY-350M",
+        tier="sota_2025_2026",
+        family_kind="mlm",
+        source_kind="hf_mirror",
+        upstream_repo="chandar-lab/AMPLIFY_350M",
+        local_subdir="amplify-350m",
+        supported_eval_modes=("pure_seq",),
+        approx_params_m=350.0,
+        notes="Chandar Lab data-curated RoPE + SwiGLU 350M MLM.",
+    ),
+    "ankh-base": OpenSOTACheckpointSpec(
+        model_id="ankh-base",
+        display_name="Ankh-Base",
+        tier="sota_2025_2026",
+        family_kind="mlm",
+        source_kind="hf_mirror",
+        upstream_repo="ElnaggarLab/ankh-base",
+        local_subdir="ankh-base",
+        supported_eval_modes=("pure_seq",),
+        approx_params_m=450.0,
+        notes="Asymmetric 48-encoder / 24-decoder T5 protein LM evaluated via single-site sentinel LOO.",
+    ),
+    "aido-protein-16b": OpenSOTACheckpointSpec(
+        model_id="aido-protein-16b",
+        display_name="AIDO.Protein-16B",
+        tier="sota_2025_2026",
+        family_kind="aido_protein",
+        source_kind="hf_mirror",
+        upstream_repo="genbio-ai/AIDO.Protein-16B",
+        local_subdir="aido-protein-16b",
+        supported_eval_modes=("pure_seq",),
+        approx_params_m=16000.0,
+        is_moe=True,
+        active_params_m=4500.0,
+        notes="GenBio 36-layer 8-expert top-2 SwiGLU MoE MLM (FM4BioForMaskedLM).",
+    ),
+    "aido-protein-rag-16b": OpenSOTACheckpointSpec(
+        model_id="aido-protein-rag-16b",
+        display_name="AIDO.Protein-RAG-16B",
+        tier="sota_2025_2026",
+        family_kind="aido_protein_rag",
+        source_kind="hf_mirror",
+        upstream_repo="genbio-ai/AIDO.Protein-RAG-16B",
+        local_subdir="aido-protein-rag-16b",
+        supported_eval_modes=("pure_seq", "3d_cond", "homolog_cond"),
+        approx_params_m=16000.0,
+        is_moe=True,
+        active_params_m=4500.0,
+        notes="GenBio 16B MoE encoder with 3D structure embeddings and 2D-RoPE MSA homolog retrieval (released upstream as encoder-only FM4BioModel without MLM output_embed head).",
+    ),
+    # --- 2. Core Official Baselines ---
+    "proteinmpnn": OpenSOTACheckpointSpec(
+        model_id="proteinmpnn",
+        display_name="ProteinMPNN (Vanilla + CA + Soluble)",
+        tier="core_baseline",
+        family_kind="proteinmpnn",
+        source_kind="github_tree",
+        upstream_repo="dauparas/ProteinMPNN",
+        local_subdir="proteinmpnn_all",
+        supported_eval_modes=("3d_cond",),
+        approx_params_m=1.7,
+        prefer_safetensors=False,
+        extra_assets=_PROTEINMPNN_ASSETS,
+        notes="Official Dauparas ProteinMPNN vanilla, CA-only, and soluble backbone inverse-folding weights.",
+    ),
+    "esm2-650m": OpenSOTACheckpointSpec(
+        model_id="esm2-650m",
+        display_name="ESM-2 650M",
+        tier="core_baseline",
+        family_kind="mlm",
+        source_kind="hf_mirror",
+        upstream_repo="facebook/esm2_t33_650M_UR50D",
+        local_subdir="esm2-650m",
+        supported_eval_modes=("pure_seq",),
+        approx_params_m=650.0,
+    ),
+    "esmc-300m": OpenSOTACheckpointSpec(
+        model_id="esmc-300m",
+        display_name="ESM-C 300M",
+        tier="core_baseline",
+        family_kind="esmc",
+        source_kind="hf_mirror",
+        upstream_repo="EvolutionaryScale/esmc-300m-2024-12",
+        local_subdir="esmc-300m",
+        supported_eval_modes=("pure_seq",),
+        approx_params_m=300.0,
+        prefer_safetensors=False,
+    ),
+    "esmc-600m": OpenSOTACheckpointSpec(
+        model_id="esmc-600m",
+        display_name="ESM-C 600M",
+        tier="core_baseline",
+        family_kind="esmc",
+        source_kind="hf_mirror",
+        upstream_repo="EvolutionaryScale/esmc-600m-2024-12",
+        local_subdir="esmc-600m",
+        supported_eval_modes=("pure_seq",),
+        approx_params_m=600.0,
+        prefer_safetensors=False,
+    ),
+    "saprot-650m": OpenSOTACheckpointSpec(
+        model_id="saprot-650m",
+        display_name="SaProt 650M AF2",
+        tier="core_baseline",
+        family_kind="saprot",
+        source_kind="hf_mirror",
+        upstream_repo="westlake-repl/SaProt_650M_AF2",
+        local_subdir="saprot-650m",
+        supported_eval_modes=("pure_seq", "3d_cond"),
+        approx_params_m=650.0,
+        prefer_safetensors=False,
+        ignore_patterns=("*.pt", "*.h5", "*.ot", "*.msgpack", "*.png", "images/*"),
+    ),
+    "dplm-650m": OpenSOTACheckpointSpec(
+        model_id="dplm-650m",
+        display_name="DPLM 650M",
+        tier="core_baseline",
+        family_kind="mdm",
+        source_kind="hf_mirror",
+        upstream_repo="airkingbd/dplm_650m",
+        local_subdir="dplm-650m",
+        supported_eval_modes=("pure_seq",),
+        approx_params_m=650.0,
+    ),
+    "dplm2-struct-tokenizer": OpenSOTACheckpointSpec(
+        model_id="dplm2-struct-tokenizer",
+        display_name="DPLM-2 3D Structure Tokenizer",
+        tier="core_baseline",
+        family_kind="struct_tokenizer",
+        source_kind="hf_mirror",
+        upstream_repo="airkingbd/struct_tokenizer",
+        local_subdir="dplm2-struct-tokenizer",
+        supported_eval_modes=(),
+        approx_params_m=118.0,
+        prefer_safetensors=False,
+        notes="Companion VQ structure tokenizer required by DPLM-2 650M/3B 3D-Conditioned evaluation.",
+    ),
+    "dplm2-650m": OpenSOTACheckpointSpec(
+        model_id="dplm2-650m",
+        display_name="DPLM-2 650M",
+        tier="core_baseline",
+        family_kind="dplm2",
+        source_kind="hf_mirror",
+        upstream_repo="airkingbd/dplm2_650m",
+        local_subdir="dplm2-650m",
+        supported_eval_modes=("pure_seq", "3d_cond"),
+        approx_params_m=650.0,
+    ),
+    "esm3-sm-open-v1": OpenSOTACheckpointSpec(
+        model_id="esm3-sm-open-v1",
+        display_name="ESM-3 Open Small 1.4B",
+        tier="core_baseline",
+        family_kind="esm3",
+        source_kind="hf_mirror",
+        upstream_repo="EvolutionaryScale/esm3-sm-open-v1",
+        local_subdir="esm3-sm-open-v1",
+        supported_eval_modes=("pure_seq", "3d_cond"),
+        approx_params_m=1400.0,
+        prefer_safetensors=False,
+    ),
+    "saprot-1.3b": OpenSOTACheckpointSpec(
+        model_id="saprot-1.3b",
+        display_name="SaProt 1.3B AF2",
+        tier="core_baseline",
+        family_kind="saprot",
+        source_kind="hf_mirror",
+        upstream_repo="westlake-repl/SaProt_1.3B_AF2",
+        local_subdir="saprot-1.3b",
+        supported_eval_modes=("pure_seq", "3d_cond"),
+        approx_params_m=1300.0,
+        prefer_safetensors=False,
+        ignore_patterns=("*.pt", "*.h5", "*.ot", "*.msgpack", "*.png", "images/*"),
+    ),
+    "esm2-3b": OpenSOTACheckpointSpec(
+        model_id="esm2-3b",
+        display_name="ESM-2 3B",
+        tier="core_baseline",
+        family_kind="mlm",
+        source_kind="hf_mirror",
+        upstream_repo="facebook/esm2_t36_3B_UR50D",
+        local_subdir="esm2-3b",
+        supported_eval_modes=("pure_seq",),
+        approx_params_m=3000.0,
+    ),
+    "dplm2-3b": OpenSOTACheckpointSpec(
+        model_id="dplm2-3b",
+        display_name="DPLM-2 3B",
+        tier="core_baseline",
+        family_kind="dplm2",
+        source_kind="hf_mirror",
+        upstream_repo="airkingbd/dplm2_3b",
+        local_subdir="dplm2-3b",
+        supported_eval_modes=("pure_seq", "3d_cond"),
+        approx_params_m=3000.0,
+    ),
+    "esmc-6b": OpenSOTACheckpointSpec(
+        model_id="esmc-6b",
+        display_name="ESM-C 6B",
+        tier="core_baseline",
+        family_kind="esmc",
+        source_kind="hf_mirror",
+        upstream_repo="biohub/ESMC-6B-hf",
+        local_subdir="esmc-6b-hf",
+        supported_eval_modes=("pure_seq",),
+        approx_params_m=6000.0,
+    ),
+    "esm2-15b": OpenSOTACheckpointSpec(
+        model_id="esm2-15b",
+        display_name="ESM-2 15B",
+        tier="core_baseline",
+        family_kind="mlm",
+        source_kind="hf_mirror",
+        upstream_repo="facebook/esm2_t48_15B_UR50D",
+        local_subdir="esm2-15b",
+        supported_eval_modes=("pure_seq",),
+        approx_params_m=15000.0,
+    ),
+}
+
+# Staging priority order: fast 2025-2026 SOTAs and sub-1.5B multi-modal baselines first,
+# followed by 3B-16B multi-shard checkpoints so first-wave verification completes rapidly.
+OPEN_SOTA_2026_PRIORITY_ORDER: tuple[str, ...] = (
+    "profluent-e1-150m",
+    "profluent-e1-300m",
+    "profluent-e1-600m",
+    "prosst-2048",
+    "prosst-foldseek",
+    "venusrem",
+    "hyplm-flash-650m",
+    "venusplm-300m",
+    "amplify-350m",
+    "ankh-base",
+    "proteinmpnn",
+    "esm2-650m",
+    "esmc-300m",
+    "esmc-600m",
+    "saprot-650m",
+    "dplm-650m",
+    "dplm2-struct-tokenizer",
+    "dplm2-650m",
+    "esm3-sm-open-v1",
+    "saprot-1.3b",
+    "esm2-3b",
+    "dplm2-3b",
+    "esmc-6b",
+    "esm2-15b",
+    "aido-protein-16b",
+    "aido-protein-rag-16b",
+)
+
+_OPEN_SOTA_2026_ALIASES: dict[str, str] = {
+    "hyplm-flash": "hyplm-flash-650m",
+    "hyplm_flash": "hyplm-flash-650m",
+    "hyplm_flash_650m": "hyplm-flash-650m",
+    "e1-150m": "profluent-e1-150m",
+    "e1-300m": "profluent-e1-300m",
+    "e1-600m": "profluent-e1-600m",
+    "profluent_e1_150m": "profluent-e1-150m",
+    "profluent_e1_300m": "profluent-e1-300m",
+    "profluent_e1_600m": "profluent-e1-600m",
+    "prosst": "prosst-2048",
+    "prosst_2048": "prosst-2048",
+    "prosst_foldseek": "prosst-foldseek",
+    "venus-rem": "venusrem",
+    "venus_rem": "venusrem",
+    "venusplm": "venusplm-300m",
+    "aido-protein": "aido-protein-16b",
+    "aido.protein-16b": "aido-protein-16b",
+    "gb.protein-16b": "aido-protein-16b",
+    "aido-protein-rag": "aido-protein-rag-16b",
+    "aido.protein-rag-16b": "aido-protein-rag-16b",
+    "gb.protein-rag-16b": "aido-protein-rag-16b",
+    "ankh": "ankh-base",
+    "proteinmpnn-v-020": "proteinmpnn",
+    "esmc-6b-hf": "esmc-6b",
+}
+
+
+def resolve_open_sota_spec(model_id: str) -> OpenSOTACheckpointSpec:
+    """Resolve a canonical or aliased 2025-2026 Open-SOTA / baseline checkpoint specification."""
+    raw = model_id.strip().lower()
+    canon = _OPEN_SOTA_2026_ALIASES.get(raw, raw)
+    if canon not in OPEN_SOTA_2026_SPECS:
+        raise KeyError(
+            f"Unknown Open-SOTA checkpoint {model_id!r}; valid IDs: {sorted(OPEN_SOTA_2026_SPECS)}"
+        )
+    return OPEN_SOTA_2026_SPECS[canon]
+
+
+def expand_open_sota_model_list(spec: str | Sequence[str]) -> list[str]:
+    """Expand group tokens (``all_sota``, ``priority_2026``, ``fast_wave``, ``core_baselines``) into ordered IDs."""
+    tokens = [t.strip() for t in spec.split(",") if t.strip()] if isinstance(spec, str) else [str(t).strip() for t in spec if str(t).strip()]
+    if not tokens:
+        return list(OPEN_SOTA_2026_PRIORITY_ORDER)
+    ordered: list[str] = []
+    for tok in tokens:
+        low = tok.lower()
+        if low in ("all", "all_sota"):
+            cands = list(OPEN_SOTA_2026_PRIORITY_ORDER)
+        elif low in ("priority_2026", "sota_2025_2026"):
+            cands = [
+                m for m in OPEN_SOTA_2026_PRIORITY_ORDER if OPEN_SOTA_2026_SPECS[m].tier == "sota_2025_2026"
+            ]
+        elif low == "core_baselines":
+            cands = [
+                m for m in OPEN_SOTA_2026_PRIORITY_ORDER if OPEN_SOTA_2026_SPECS[m].tier == "core_baseline"
+            ]
+        elif low == "fast_wave":
+            cands = [
+                m
+                for m in OPEN_SOTA_2026_PRIORITY_ORDER
+                if OPEN_SOTA_2026_SPECS[m].approx_params_m <= 1500.0
+            ]
+        else:
+            cands = [resolve_open_sota_spec(low).model_id]
+        for cid in cands:
+            if cid not in ordered:
+                ordered.append(cid)
+    return ordered
+

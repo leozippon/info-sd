@@ -118,9 +118,12 @@ def init_standalone_eval_dist(
 
 
 def cleanup_standalone_eval_dist(owns_pg: bool) -> None:
-    """Cleanly destroy a process group initialized by ``init_standalone_eval_dist``."""
+    """Cleanly destroy a process group initialized by ``init_standalone_eval_dist``.
+
+    Intentionally omits ``dist.barrier()`` so rank-local exceptions unwind immediately without
+    masking Python tracebacks behind a multi-hour NCCL/Gloo collective timeout.
+    """
     if owns_pg and dist.is_available() and dist.is_initialized():
-        dist.barrier()
         dist.destroy_process_group()
 
 
@@ -239,6 +242,39 @@ def gather_indexed_objects(
     ws = dist.get_world_size()
     gathered: list[list[tuple[int, Any]] | None] = [None] * ws
     dist.all_gather_object(gathered, list(local_pairs))
+    merged: list[tuple[int, Any]] = []
+    for chunk in gathered:
+        if chunk:
+            merged.extend(chunk)
+    merged.sort(key=lambda kv: int(kv[0]))
+    return merged
+
+
+def gather_indexed_objects_to_rank0(
+    local_pairs: Sequence[tuple[int, Any]],
+    *,
+    dst: int = 0,
+    is_distributed: bool | None = None,
+) -> list[tuple[int, Any]]:
+    """Gather ``(canonical_index, payload)`` pairs ONLY to ``dst`` (default rank 0) and sort by index.
+
+    Non-destination ranks return ``[]`` without allocating or deserializing full-dataset
+    feature arrays in RAM.
+    """
+    do_dist = (
+        (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1)
+        if is_distributed is None
+        else bool(is_distributed)
+    )
+    if not do_dist:
+        return sorted(local_pairs, key=lambda kv: int(kv[0]))
+    ws = dist.get_world_size()
+    rk = dist.get_rank()
+    target = int(dst)
+    gathered: list[list[tuple[int, Any]] | None] | None = [None] * ws if rk == target else None
+    dist.gather_object(list(local_pairs), gathered, dst=target)
+    if rk != target or gathered is None:
+        return []
     merged: list[tuple[int, Any]] = []
     for chunk in gathered:
         if chunk:

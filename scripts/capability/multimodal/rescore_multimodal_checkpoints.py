@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import inspect
 import json
 import math
@@ -61,6 +62,13 @@ from src.capability.supply_demand.evaluation import (  # noqa: E402
 )
 
 RESCORE_SCHEMA = "multimodal_3d_clean_rescore_v1"
+
+
+def _rescore_output_filename(ckpt_path: Path) -> str:
+    """Return collision-free per-checkpoint output filename keyed on stem + 12-char path SHA-256."""
+    resolved = Path(ckpt_path).resolve()
+    sha12 = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:12]
+    return f"rescore_{resolved.stem}_{sha12}.json"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -532,8 +540,8 @@ def main(argv: list[str] | None = None) -> int:
             label="rescore-multimodal",
         )
         rows = []
-        for _cp, spec in selected_jobs:
-            doc = json.loads((out_dir / f"rescore_{spec.run_id}.json").read_text(encoding="utf-8"))
+        for cp, _spec in selected_jobs:
+            doc = json.loads((out_dir / _rescore_output_filename(cp)).read_text(encoding="utf-8"))
             rows.append(_compact_row(doc))
         if not args.worker_no_summary:
             summary = _sanitize_for_strict_json(
@@ -597,9 +605,9 @@ def main(argv: list[str] | None = None) -> int:
                 rank=ctx.rank,
                 world_size=ctx.world_size,
             )
-            assert_no_forbidden_infra_strings(rec, label=f"rescore_{spec.run_id}")
+            assert_no_forbidden_infra_strings(rec, label=f"rescore_{cp.stem}")
             if ctx.is_rank0:
-                atomic_write_json_with_sha256(out_dir / f"rescore_{spec.run_id}.json", rec)
+                atomic_write_json_with_sha256(out_dir / _rescore_output_filename(cp), rec)
             row = _compact_row(rec)
             rows.append(row)
             if ctx.is_rank0:

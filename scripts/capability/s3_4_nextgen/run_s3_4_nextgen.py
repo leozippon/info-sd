@@ -350,7 +350,22 @@ def main() -> None:
             lease = None
             should_run = False
             if ctx.rank == 0:
-                if not is_nextgen_run_completed(runs_dir, sp.run_id):
+                from src.capability.provenance import (
+                    canonical_config_snapshot_and_sha256,
+                    verify_run_id_config_integrity,
+                )
+
+                _, sp_cfg_sha = canonical_config_snapshot_and_sha256(sp)
+                verify_run_id_config_integrity(
+                    run_id=sp.run_id,
+                    expected_config_sha256=sp_cfg_sha,
+                    receipt_paths=[runs_dir / f"{sp.run_id}.json"],
+                    checkpoint_paths=[
+                        out_dir / "checkpoints" / f"{sp.run_id}_latest.pt",
+                        out_dir / "checkpoints" / f"{sp.run_id}_final.pt",
+                    ],
+                )
+                if not is_nextgen_run_completed(runs_dir, sp.run_id, expected_config_sha256=sp_cfg_sha):
                     assert lease_mgr is not None
                     lease = lease_mgr.try_claim(sp.run_id)
                     should_run = lease is not None

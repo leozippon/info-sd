@@ -51,7 +51,7 @@ from ..synthetic_pool.evaluation import (
     pearson_corr,
     spearman_corr,
 )
-from .models import PanModalArenaModel, count_arena_parameters
+from .models import PanModalArenaModel, SE3FlashFlowHead, count_arena_parameters
 from .spec import (
     AA_TO_ID,
     DEFAULT_HOMOLOG_K,
@@ -80,6 +80,311 @@ def _eval_autocast(device: torch.device, precision: str) -> Any:
     return contextlib.nullcontext()
 
 
+def _lcp_len_bytes(a: bytes, i: int, b: bytes, j: int) -> int:
+    """Fast longest-common-prefix length between `a[i:]` and `b[j:]`."""
+    rem = min(len(a) - i, len(b) - j)
+    if rem <= 0:
+        return 0
+    if a[i : i + rem] == b[j : j + rem]:
+        return rem
+    off = 0
+    while off + 64 <= rem and a[i + off : i + off + 64] == b[j + off : j + off + 64]:
+        off += 64
+    while off < rem and a[i + off] == b[j + off]:
+        off += 1
+    return off
+
+
+def _within_edit_distance_bytes(s1: bytes, s2: bytes, max_edits: int) -> bool:
+    """Return True iff Levenshtein edit distance `d(s1, s2) <= max_edits` (`O(max_edits^2)` wavefront)."""
+    n = len(s1)
+    m = len(s2)
+    if max_edits < 0 or abs(n - m) > max_edits:
+        return False
+    i0 = _lcp_len_bytes(s1, 0, s2, 0)
+    if i0 == n and i0 == m:
+        return True
+    v: dict[int, int] = {0: i0}
+    for d in range(1, max_edits + 1):
+        next_v: dict[int, int] = {}
+        for k in range(-d, d + 1):
+            cand_del = (v[k + 1] + 1) if (k + 1) in v else -1
+            cand_ins = v[k - 1] if (k - 1) in v else -1
+            cand_sub = (v[k] + 1) if k in v else -1
+            best_i = max(cand_del, cand_ins, cand_sub)
+            best_j = best_i + k
+            if 0 <= best_i <= n and 0 <= best_j <= m:
+                ext = _lcp_len_bytes(s1, best_i, s2, best_j)
+                reach_i = best_i + ext
+                reach_j = best_j + ext
+                if reach_i == n and reach_j == m:
+                    return True
+                next_v[k] = reach_i
+        v = next_v
+    return False
+
+
+def _strip_pad_tokens_1d(arr: np.ndarray) -> np.ndarray:
+    a = np.asarray(arr, dtype=np.int64).reshape(-1)
+    if a.size == 0:
+        return a
+    valid = (a >= 0) & (a < VOCAB_AA)
+    return a[valid] if not bool(np.all(valid)) else a
+
+
+def is_near_identical_homolog_tokens(
+    query_tokens: np.ndarray,
+    cand_tokens: np.ndarray,
+    *,
+    min_len_ratio: float = 0.98,
+    max_identity: float = 0.99,
+) -> bool:
+    """Return True if `cand_tokens` leaks `query_tokens` via exact match, substring, or `>=99%` identity.
+
+    Excludes:
+      1. Exact match (`query == cand`),
+      2. Exact substring containment with length ratio `min(L_q, L_c) / max(L_q, L_c) >= 0.98`,
+      3. Same/similar-length (`min/max >= 0.98`) ungapped or gapped pairwise sequence identity `>= 0.99`.
+    """
+    q = _strip_pad_tokens_1d(query_tokens)
+    c = _strip_pad_tokens_1d(cand_tokens)
+    lq = int(q.size)
+    lc = int(c.size)
+    if lq == 0 or lc == 0:
+        return lq == lc
+    if lq == lc and np.array_equal(q, c):
+        return True
+    ls = min(lq, lc)
+    ll = max(lq, lc)
+    if float(ls) / float(ll) < float(min_len_ratio) - 1e-12:
+        return False
+
+    short_s, long_s = (q, c) if lq <= lc else (c, q)
+    delta = ll - ls
+    for off in range(delta + 1):
+        matches = int(np.count_nonzero(long_s[off : off + ls] == short_s))
+        if matches == ls:
+            return True
+        if (float(matches) / float(ls)) >= float(max_identity) - 1e-12:
+            return True
+
+    max_global_edits = int(math.floor((1.0 - float(max_identity)) * float(ll) + 1e-9))
+    if delta <= max_global_edits and max_global_edits > 0:
+        b_short = short_s.astype(np.uint8).tobytes()
+        b_long = long_s.astype(np.uint8).tobytes()
+        if _within_edit_distance_bytes(b_short, b_long, max_global_edits):
+            return True
+    return False
+
+
+def is_near_identical_homolog_sequence(
+    query_seq: str,
+    cand_seq: str,
+    *,
+    min_len_ratio: float = 0.98,
+    max_identity: float = 0.99,
+) -> bool:
+    """String convenience wrapper around `is_near_identical_homolog_tokens`."""
+    q_str = query_seq.strip().upper()
+    c_str = cand_seq.strip().upper()
+    if q_str == c_str:
+        return True
+    if not q_str or not c_str:
+        return False
+    q_tok = np.frombuffer(q_str.encode("ascii", errors="replace"), dtype=np.uint8)
+    c_tok = np.frombuffer(c_str.encode("ascii", errors="replace"), dtype=np.uint8)
+    lq = int(q_tok.size)
+    lc = int(c_tok.size)
+    ls = min(lq, lc)
+    ll = max(lq, lc)
+    if float(ls) / float(ll) < float(min_len_ratio) - 1e-12:
+        return False
+    short_s, long_s = (q_tok, c_tok) if lq <= lc else (c_tok, q_tok)
+    delta = ll - ls
+    for off in range(delta + 1):
+        matches = int(np.count_nonzero(long_s[off : off + ls] == short_s))
+        if matches == ls or (float(matches) / float(ls)) >= float(max_identity) - 1e-12:
+            return True
+    max_global_edits = int(math.floor((1.0 - float(max_identity)) * float(ll) + 1e-9))
+    if delta <= max_global_edits and max_global_edits > 0:
+        if _within_edit_distance_bytes(short_s.tobytes(), long_s.tobytes(), max_global_edits):
+            return True
+    return False
+
+
+def normalize_megascale_stratum(raw_stratum: str) -> str:
+    """Normalize MegaScale stratum/category labels onto canonical `S3.4` stratum names."""
+    s = str(raw_stratum or "").strip().lower()
+    if s in ("seen_pool_natural", "seen", "seen_fold", "seen_pool", "seen_family"):
+        return "seen_pool_natural"
+    if s in ("unseen_fold_natural", "unseen_fold", "unseen", "unseen_family"):
+        return "unseen_fold_natural"
+    if s in ("de_novo_design", "de_novo", "denovo", "denovo_design"):
+        return "de_novo_design"
+    if s == "design_with_uniref_hit":
+        return "design_with_uniref_hit"
+    return str(raw_stratum or "unknown").strip() or "unknown"
+
+
+def parse_megascale_wt_entries(
+    ms_doc: Mapping[str, Any] | None,
+    *,
+    max_seq_len: int | None = None,
+    min_variants: int = 3,
+) -> list[dict[str, Any]]:
+    """Parse canonical MegaScale `"domains"` (412 WTs) or non-empty synthetic test `"targets"` fallback.
+
+    Enforces strict fail-fast semantics: if `ms_doc` is provided (non-None) yet contains zero valid
+    wild-type entries with `>= min_variants` canonical AA20 single-site variants, immediately raises
+    `RuntimeError` rather than silently returning empty/zero scores.
+
+    Variant target convention matches `S3.4` (`evaluate_megascale_ddg` & `probes.py`):
+    `stability_target` (`v[3]`) is physical folding stability (higher = more stable), scored against
+    signed `log P(mut) - log P(wt)` without `abs(...)`.
+    """
+    if ms_doc is None:
+        return []
+    if not isinstance(ms_doc, Mapping) or len(ms_doc) == 0:
+        raise RuntimeError("MegaScale payload is present on disk but empty or not a JSON object.")
+
+    raw_domains = ms_doc.get("domains")
+    raw_targets = ms_doc.get("targets")
+    use_domains_schema = isinstance(raw_domains, Sequence) and len(raw_domains) > 0
+    use_targets_fallback = (not use_domains_schema) and isinstance(raw_targets, Sequence) and len(raw_targets) > 0
+
+    if not use_domains_schema and not use_targets_fallback:
+        raise RuntimeError(
+            f"MegaScale payload has no non-empty 'domains' (or synthetic 'targets' fallback); "
+            f"keys={sorted(str(k) for k in ms_doc.keys())}"
+        )
+
+    source_list = list(raw_domains) if use_domains_schema else list(raw_targets)  # type: ignore[arg-type]
+    parsed_entries: list[dict[str, Any]] = []
+
+    for idx, rec in enumerate(source_list):
+        if not isinstance(rec, Mapping):
+            continue
+        wt_seq = str(rec.get("wildtype") or rec.get("wt_sequence") or rec.get("sequence") or "").strip().upper()
+        if not wt_seq:
+            continue
+        if any(ch not in AA_TO_ID for ch in wt_seq):
+            continue
+        ln_w = len(wt_seq)
+        if max_seq_len is not None and ln_w > int(max_seq_len):
+            continue
+
+        wt_name = str(rec.get("wt_name") or rec.get("target_id") or f"wt_{idx:04d}")
+        raw_cat = str(rec.get("stratum") or rec.get("category") or rec.get("split") or "unknown")
+        stratum = normalize_megascale_stratum(raw_cat)
+        cath_tops = rec.get("cath_topologies")
+        cath_h = str(
+            rec.get("cath_h")
+            or (cath_tops[0] if isinstance(cath_tops, Sequence) and not isinstance(cath_tops, str) and len(cath_tops) > 0 else "")
+        )
+
+        raw_vars = rec.get("variants") if rec.get("variants") is not None else rec.get("mutations")
+        if not isinstance(raw_vars, Sequence):
+            continue
+
+        variants: list[tuple[int, str, str, float]] = []
+        for item in raw_vars:
+            if isinstance(item, (list, tuple)) and len(item) >= 4:
+                p0 = int(item[0])
+                w_ch = str(item[1]).strip().upper()
+                m_ch = str(item[2]).strip().upper()
+                y_val = float(item[3])
+            elif isinstance(item, Mapping):
+                if "pos0" in item:
+                    p0 = int(item["pos0"])
+                else:
+                    pos_1 = int(item.get("pos", item.get("position", 0)))
+                    if pos_1 < 1:
+                        continue
+                    p0 = pos_1 - 1
+                w_ch = str(
+                    item.get("wt_aa")
+                    or item.get("from_aa")
+                    or (wt_seq[p0] if 0 <= p0 < ln_w else "")
+                ).strip().upper()
+                m_ch = str(item.get("mut_aa") or item.get("to_aa") or "").strip().upper()
+                raw_y = (
+                    item["stability"]
+                    if "stability" in item
+                    else item.get("ddg", item.get("score"))
+                )
+                if raw_y is None:
+                    continue
+                y_val = float(raw_y)
+            else:
+                continue
+
+            if (
+                0 <= p0 < ln_w
+                and w_ch in AA_TO_ID
+                and m_ch in AA_TO_ID
+                and wt_seq[p0] == w_ch
+                and math.isfinite(y_val)
+            ):
+                variants.append((p0, w_ch, m_ch, y_val))
+
+        if len(variants) >= int(min_variants):
+            parsed_entries.append(
+                {
+                    "wt_name": wt_name,
+                    "wt_sequence": wt_seq,
+                    "stratum": stratum,
+                    "cath_h": cath_h,
+                    "variants": variants,
+                }
+            )
+
+    if not parsed_entries:
+        raise RuntimeError(
+            f"MegaScale payload contained {len(source_list)} raw records (schema="
+            f"{'domains' if use_domains_schema else 'targets'}) but yielded 0 valid WT entries "
+            f"(min_variants={min_variants}, max_seq_len={max_seq_len})."
+        )
+    return parsed_entries
+
+
+def aggregate_megascale_spearman_rows(
+    rows: Sequence[tuple[str, float]],
+) -> dict[str, Any]:
+    """Aggregate per-WT signed MegaScale Spearman correlations without `abs(...)` or missing-stratum imputation."""
+    by_stratum: dict[str, list[float]] = defaultdict(list)
+    all_rhos: list[float] = []
+    for raw_st, rho in rows:
+        val = float(rho)
+        if not math.isfinite(val):
+            continue
+        st = normalize_megascale_stratum(raw_st)
+        by_stratum[st].append(val)
+        all_rhos.append(val)
+
+    seen_rhos = by_stratum.get("seen_pool_natural", [])
+    unseen_rhos = by_stratum.get("unseen_fold_natural", [])
+    de_novo_rhos = by_stratum.get("de_novo_design", [])
+    ood_rhos = unseen_rhos + de_novo_rhos
+
+    stratum_summary = {
+        st: {
+            "n_domains": len(vals),
+            "spearman_mean": float(np.mean(vals)),
+        }
+        for st, vals in sorted(by_stratum.items())
+        if vals
+    }
+    return {
+        "n_wt_targets": len(all_rhos),
+        "ddg_seen_spearman": float(np.mean(seen_rhos)) if seen_rhos else None,
+        "ddg_unseen_spearman": float(np.mean(unseen_rhos)) if unseen_rhos else None,
+        "ddg_de_novo_spearman": float(np.mean(de_novo_rhos)) if de_novo_rhos else None,
+        "ddg_ood_unseen_and_de_novo_spearman": float(np.mean(ood_rhos)) if ood_rhos else None,
+        "ddg_overall_spearman": float(np.mean(all_rhos)) if all_rhos else None,
+        "ddg_by_stratum": stratum_summary,
+    }
+
+
 class FamilyHomologBank:
     """Deterministic zero-leakage family/superfamily homolog retriever (`K=4`) + shuffled control."""
 
@@ -105,6 +410,50 @@ class FamilyHomologBank:
         self.sorted_groups: list[str] = sorted(self.group_to_indices.keys())
         self.group_rank: dict[str, int] = {gk: i for i, gk in enumerate(self.sorted_groups)}
 
+        # Precompute sequence lengths & 64-bit sequence fingerprints once for vectorized self/near-identity exclusion
+        fp_rng = np.random.Generator(np.random.PCG64(0x5BD1E995))
+        if not self.is_packed:
+            assert isinstance(sequences, np.ndarray)
+            seq_w = int(sequences.shape[1]) if sequences.ndim == 2 else 0
+            self._fp_weights = fp_rng.integers(1, 1 << 30, size=max(1, seq_w), dtype=np.int64)
+            if sequences.ndim == 2 and sequences.shape[0] > 0 and seq_w > 0:
+                n_tot = int(sequences.shape[0])
+                fps = np.empty(n_tot, dtype=np.int64)
+                lens_arr = np.empty(n_tot, dtype=np.int64)
+                w_vec = self._fp_weights[:seq_w]
+                for s0 in range(0, n_tot, 16384):
+                    s1 = min(n_tot, s0 + 16384)
+                    chunk = np.asarray(sequences[s0:s1], dtype=np.int64)
+                    valid_c = (chunk >= 0) & (chunk < VOCAB_AA)
+                    lens_arr[s0:s1] = valid_c.sum(axis=1)
+                    fps[s0:s1] = chunk @ w_vec + 1000003 * seq_w
+                self._seq_fingerprints = fps
+                self._seq_lengths = lens_arr
+            else:
+                self._seq_fingerprints = np.zeros(int(sequences.shape[0]), dtype=np.int64)
+                self._seq_lengths = np.zeros(int(sequences.shape[0]), dtype=np.int64)
+        else:
+            assert isinstance(sequences, PackedSequenceStore)
+            n_tot = int(sequences.n_sequences)
+            max_l = max(1, int(sequences.lengths.max())) if n_tot > 0 else 1
+            self._fp_weights = fp_rng.integers(1, 1 << 30, size=max_l, dtype=np.int64)
+            fps = np.zeros(n_tot, dtype=np.int64)
+            self._seq_lengths = np.asarray(sequences.lengths, dtype=np.int64)
+            for idx in range(n_tot):
+                s0 = int(sequences.offsets[idx])
+                s1 = int(sequences.offsets[idx + 1])
+                ln = max(0, min(max_l, s1 - s0))
+                if ln > 0:
+                    arr = np.asarray(sequences.tokens_flat[s0 : s0 + ln], dtype=np.int64)
+                    fps[idx] = int(np.dot(arr, self._fp_weights[:ln])) + 1000003 * int(s1 - s0)
+            self._seq_fingerprints = fps
+
+    def _compute_query_fp(self, seq_1d: np.ndarray) -> int:
+        ln = int(seq_1d.shape[0])
+        take = min(ln, int(self._fp_weights.shape[0]))
+        dot_v = int(np.dot(seq_1d[:take], self._fp_weights[:take])) if take > 0 else 0
+        return dot_v + 1000003 * ln
+
     def _fetch_seq(self, idx: int) -> np.ndarray:
         if self.is_packed:
             assert isinstance(self.sequences, PackedSequenceStore)
@@ -121,6 +470,7 @@ class FamilyHomologBank:
         padded_len: int,
         device: torch.device,
         exclude_bank_indices: Sequence[int | None] | None = None,
+        exclude_sequences: np.ndarray | Sequence[np.ndarray] | None = None,
         canonical_item_ids: Sequence[int] | None = None,
         k_homologs: int | None = None,
         shuffled: bool = False,
@@ -151,9 +501,19 @@ class FamilyHomologBank:
                     alt_rank = item_seed % n_groups
                 target_gk = self.sorted_groups[alt_rank]
                 excl = None
+                excl_seq = None
             else:
                 target_gk = gk
-                excl = int(exclude_bank_indices[b_i]) if (exclude_bank_indices is not None and exclude_bank_indices[b_i] is not None) else None
+                excl = (
+                    int(exclude_bank_indices[b_i])
+                    if (exclude_bank_indices is not None and exclude_bank_indices[b_i] is not None)
+                    else None
+                )
+                excl_seq = (
+                    np.asarray(exclude_sequences[b_i], dtype=np.int64)
+                    if exclude_sequences is not None
+                    else None
+                )
 
             pool = self.group_to_indices.get(target_gk)
             if pool is None or pool.size == 0:
@@ -162,6 +522,23 @@ class FamilyHomologBank:
                 cands = pool[pool != excl]
             else:
                 cands = pool
+            if excl_seq is not None and cands.size > 0:
+                q_clean = _strip_pad_tokens_1d(excl_seq)
+                lq = int(q_clean.size)
+                if lq > 0:
+                    cand_lens = self._seq_lengths[cands]
+                    min_l = np.minimum(cand_lens, lq)
+                    max_l = np.maximum(cand_lens, lq).clip(min=1)
+                    close_len = (min_l.astype(np.float64) / max_l.astype(np.float64)) >= (0.98 - 1e-12)
+                    if np.any(close_len):
+                        keep_mask = np.ones(cands.size, dtype=np.bool_)
+                        for loc_idx in np.flatnonzero(close_len).tolist():
+                            cand_arr = self._fetch_seq(int(cands[loc_idx]))
+                            if is_near_identical_homolog_tokens(
+                                q_clean, cand_arr, min_len_ratio=0.98, max_identity=0.99
+                            ):
+                                keep_mask[loc_idx] = False
+                        cands = cands[keep_mask]
             if cands.size == 0:
                 continue
 
@@ -171,12 +548,19 @@ class FamilyHomologBank:
             else:
                 chosen = cands[rng.choice(cands.size, size=k_use, replace=False)]
 
-            for slot_j, bank_idx in enumerate(chosen.tolist()):
-                arr = self._fetch_seq(int(bank_idx))
-                take = min(int(padded_len), int(arr.shape[0]))
-                if take > 0:
-                    hom_buf[b_i, slot_j, :take] = arr[:take]
-                    hom_val[b_i, slot_j] = True
+            if not self.is_packed:
+                assert isinstance(self.sequences, np.ndarray)
+                take = min(int(padded_len), int(self.sequences.shape[1]))
+                if take > 0 and chosen.size > 0:
+                    hom_buf[b_i, : chosen.size, :take] = self.sequences[chosen, :take]
+                    hom_val[b_i, : chosen.size] = True
+            else:
+                for slot_j, bank_idx in enumerate(chosen.tolist()):
+                    arr = self._fetch_seq(int(bank_idx))
+                    take = min(int(padded_len), int(arr.shape[0]))
+                    if take > 0:
+                        hom_buf[b_i, slot_j, :take] = arr[:take]
+                        hom_val[b_i, slot_j] = True
 
         return (
             torch.from_numpy(hom_buf).to(device=device, dtype=torch.long),
@@ -277,9 +661,9 @@ def fit_hill_saturation_curve(
     e_min_log = float(np.min(log_e)) - 1.5
     e_max_log = float(np.max(log_e)) + 3.0
 
-    # Cap c_inf at realistic upper bound when trajectory is still in early pre-saturation regime
-    c_upper = max(1.25 * y_max, min(4.0, max(1.2, 3.5 * y_max)))
-    c_lower = 0.90 * y_max
+    # Physical asymptote bounds: c_inf >= observed peak y_max, capped at 1.35 * y_max (<= 2.5 bpp)
+    c_lower = y_max
+    c_upper = max(c_lower, min(2.5, 1.35 * y_max))
 
     def _eval_grid(gammas: np.ndarray, log_e50s: np.ndarray) -> tuple[float, float, float, float]:
         # diff_mat: [G, M, N] where G=len(gammas), M=len(log_e50s), N=len(e_arr)
@@ -362,7 +746,10 @@ def evaluate_pure_random_track(
         for cb in my_batches:
             idxs = cb.indices
             bsz = int(idxs.shape[0])
-            seqs_np = np.stack([dataset.get_row_numpy(int(i))["seq"] for i in idxs], axis=0).astype(np.int64)
+            if hasattr(dataset, "_s_frozen") and int(idxs.max()) < int(dataset._s_frozen.shape[0]):
+                seqs_np = np.asarray(dataset._s_frozen[idxs], dtype=np.int64)
+            else:
+                seqs_np = np.stack([dataset.get_row_numpy(int(i))["seq"] for i in idxs], axis=0).astype(np.int64)
             seq_len = int(seqs_np.shape[1])
             tgt_t = torch.from_numpy(seqs_np).to(device=device, dtype=torch.long)
             valid_t = torch.ones((bsz, seq_len), dtype=torch.bool, device=device)
@@ -476,12 +863,24 @@ def _score_synthetic_view_ddp(
 
         if mode in ("homolog", "homolog_shuffled", "joint") and homolog_bank is not None:
             fids = [int(view.family_ids[i]) for i in idxs.tolist()]
-            excl = idxs.tolist() if exclude_self_in_bank else None
+            same_index_space = (
+                exclude_self_in_bank
+                and (not homolog_bank.is_packed)
+                and len(homolog_bank.group_keys) == n_seq
+                and bsz > 0
+                and np.array_equal(
+                    np.asarray(homolog_bank.sequences[int(idxs[0])], dtype=np.int64),
+                    seqs_np[0],
+                )
+            )
+            excl_idx = idxs.tolist() if same_index_space else None
+            excl_seqs = None if mode == "homolog_shuffled" else seqs_np
             hom_ids_t, hom_val_t = homolog_bank.retrieve_batch(
                 fids,
                 padded_len=seq_len,
                 device=device,
-                exclude_bank_indices=excl,
+                exclude_bank_indices=excl_idx,
+                exclude_sequences=excl_seqs,
                 canonical_item_ids=idxs.tolist(),
                 shuffled=(mode == "homolog_shuffled"),
                 seed=eval_seed,
@@ -755,8 +1154,19 @@ def evaluate_synthetic_probes_contacts_and_flow_ddp(
         inp_t = torch.from_numpy(seqs_np).to(device=device, dtype=torch.long)
         valid_t = torch.ones((bsz, seq_len), dtype=torch.bool, device=device)
 
+        # Strictly Pure-Sequence Mode (B_ext = 0): zero 3D coords, zero 3Di, zero homologs
         with ac_ctx:
-            out = raw_model(inp_t, valid_t, record_depth_taps=True)
+            out = raw_model(
+                inp_t,
+                valid_t,
+                coords_xyz=None,
+                struct_mask=None,
+                local_geom=None,
+                z1_ids=None,
+                homolog_ids=None,
+                homolog_valid=None,
+                record_depth_taps=True,
+            )
 
         # Stack canonical 4 taps: stem, loop1, loop2, final -> [B, 4, L, d] in float16 to keep gather compact
         tap_map = {name: t.detach().float().cpu().numpy() for name, t in out.depth_taps}
@@ -775,8 +1185,14 @@ def evaluate_synthetic_probes_contacts_and_flow_ddp(
             local_taps.append((int(s_idx), ordered_4[b_i]))
 
         # Zero-shot contact map predictions
+        c_logits_flow: torch.Tensor | None = None
+        c_factors_flow: torch.Tensor | None = None
         if raw_model.aux_head is not None:
-            zs_mat = raw_model.aux_head.predict_contact_logits(out.h_final).detach().cpu().numpy().astype(np.float16)
+            c_logits_flow = raw_model.aux_head.predict_contact_logits(out.h_final.detach())
+            if isinstance(raw_model.flow_head, SE3FlashFlowHead):
+                with ac_ctx:
+                    c_factors_flow = raw_model.aux_head.extract_contact_factors(out.h_final.detach())
+            zs_mat = c_logits_flow.detach().cpu().numpy().astype(np.float16)
             for b_i, s_idx in enumerate(idxs.tolist()):
                 local_zs_contacts.append((int(s_idx), zs_mat[b_i]))
         else:
@@ -785,13 +1201,25 @@ def evaluate_synthetic_probes_contacts_and_flow_ddp(
 
         # 16-step Euler Flow Matching 3D reconstruction on Pure-Sequence trunk states (0% input coords!)
         if raw_model.flow_head is not None and view_unseen_fold.x_cont is not None:
-            xyz_pred_t, _ = raw_model.flow_head.sample_euler_3d(
-                out.h_final,
-                valid_t,
-                sequence_indices=idxs.tolist(),
-                n_steps=flow_steps,
-                seed=eval_seed,
-            )
+            if isinstance(raw_model.flow_head, SE3FlashFlowHead):
+                with ac_ctx:
+                    xyz_pred_t, _ = raw_model.flow_head.sample_euler_3d(
+                        out.h_final,
+                        valid_t,
+                        contact_factors=c_factors_flow,
+                        sequence_indices=idxs.tolist(),
+                        n_steps=flow_steps,
+                        seed=eval_seed,
+                    )
+            else:
+                xyz_pred_t, _ = raw_model.flow_head.sample_euler_3d(
+                    out.h_final,
+                    valid_t,
+                    contact_logits=c_logits_flow,
+                    sequence_indices=idxs.tolist(),
+                    n_steps=flow_steps,
+                    seed=eval_seed,
+                )
             xyz_pred_np = xyz_pred_t.detach().cpu().numpy()
             xyz_true_np = np.asarray(view_unseen_fold.x_cont[idxs, :, :3], dtype=np.float64)
             v_ones = np.ones(seq_len, dtype=bool)
@@ -1038,10 +1466,15 @@ def evaluate_synthetic_arena_milestone(
         b_ext_joint_cal: float | None = None
 
         if raw_model.spec.supports_homolog_conditioning:
-            # Build zero-leakage unseen-family homolog bank (each unseen family has 4 independent draws; exclude self!)
+            # Build zero-leakage unseen-family homolog bank from FULL unseen_family split (4 draws per family; exclude self!)
+            full_uf = store.get_all_holdouts(
+                M_families=int(m_families),
+                max_sequences=None,
+                tracks=("s",),
+            )["unseen_family"]
             uf_bank = FamilyHomologBank(
-                v_uf.sequences,
-                [int(f) for f in v_uf.family_ids.tolist()],
+                full_uf.sequences,
+                [int(f) for f in full_uf.family_ids.tolist()],
                 max_homologs=raw_model.spec.max_homologs,
             )
             _, cal_hom_c, _, _ = _score_synthetic_view_ddp(
@@ -1263,10 +1696,12 @@ def _score_natural_split_ddp(
         hom_val_t: torch.Tensor | None = None
         if homolog_bank is not None and split_cath_h is not None:
             gks = [str(split_cath_h[int(i)]) for i in idxs.tolist()]
+            excl_seqs_nat = [tok_np[r_i, :ln] for r_i, ln in enumerate(lens)]
             hom_ids_t, hom_val_t = homolog_bank.retrieve_batch(
                 gks,
                 padded_len=padded_t,
                 device=device,
+                exclude_sequences=excl_seqs_nat,
                 canonical_item_ids=idxs.tolist(),
                 seed=eval_seed,
             )
@@ -1406,9 +1841,19 @@ def evaluate_natural_panmodal_milestone(
                 tgt_t = torch.from_numpy(seq_u8.astype(np.int64)).unsqueeze(0).to(device=device)
                 val_t = torch.ones((1, ln), dtype=torch.bool, device=device)
 
-                # Pure-seq representation & taps
+                # Strictly Pure-Sequence Mode (B_ext = 0): zero 3D coords, zero 3Di, zero homologs
                 with ac_ctx:
-                    out_pure = raw_model(tgt_t, val_t, record_depth_taps=True)
+                    out_pure = raw_model(
+                        tgt_t,
+                        val_t,
+                        coords_xyz=None,
+                        struct_mask=None,
+                        local_geom=None,
+                        z1_ids=None,
+                        homolog_ids=None,
+                        homolog_valid=None,
+                        record_depth_taps=True,
+                    )
                 tap_map = {nm: t[0].detach().float().cpu().numpy() for nm, t in out_pure.depth_taps}
                 h_fin = out_pure.h_final[0].detach().float().cpu().numpy()
                 taps_4 = np.stack(
@@ -1421,8 +1866,14 @@ def evaluate_natural_panmodal_milestone(
                     axis=0,
                 ).astype(np.float16)
 
+                c_logits_dom: torch.Tensor | None = None
+                c_factors_dom: torch.Tensor | None = None
                 if raw_model.aux_head is not None:
-                    zs_c = raw_model.aux_head.predict_contact_logits(out_pure.h_final)[0].detach().cpu().numpy()
+                    c_logits_dom = raw_model.aux_head.predict_contact_logits(out_pure.h_final.detach())
+                    if isinstance(raw_model.flow_head, SE3FlashFlowHead):
+                        with ac_ctx:
+                            c_factors_dom = raw_model.aux_head.extract_contact_factors(out_pure.h_final.detach())
+                    zs_c = c_logits_dom[0].detach().cpu().numpy()
                 else:
                     zs_c = _apc_cosine_contact_matrix(h_fin)
 
@@ -1441,9 +1892,25 @@ def evaluate_natural_panmodal_milestone(
                 }
 
                 if raw_model.flow_head is not None and int(cb_mask.sum()) >= 8:
-                    xp_t, _ = raw_model.flow_head.sample_euler_3d(
-                        out_pure.h_final, val_t, sequence_indices=[d_idx], n_steps=flow_steps, seed=eval_seed
-                    )
+                    if isinstance(raw_model.flow_head, SE3FlashFlowHead):
+                        with ac_ctx:
+                            xp_t, _ = raw_model.flow_head.sample_euler_3d(
+                                out_pure.h_final,
+                                val_t,
+                                contact_factors=c_factors_dom,
+                                sequence_indices=[d_idx],
+                                n_steps=flow_steps,
+                                seed=eval_seed,
+                            )
+                    else:
+                        xp_t, _ = raw_model.flow_head.sample_euler_3d(
+                            out_pure.h_final,
+                            val_t,
+                            contact_logits=c_logits_dom,
+                            sequence_indices=[d_idx],
+                            n_steps=flow_steps,
+                            seed=eval_seed,
+                        )
                     xp = xp_t[0].detach().cpu().numpy().astype(np.float64)
                     ii_6, jj_6 = np.triu_indices(ln, k=6)
                     ok_6 = cb_mask[ii_6] & cb_mask[jj_6]
@@ -1511,39 +1978,33 @@ def evaluate_natural_panmodal_milestone(
                     ss_t = float(np.sum((y_te_b - y_te_b.mean()) ** 2)) + 1.0e-12
                     burial_by_tap[t_nm] = float(1.0 - ss_r / ss_t)
 
-        # 3. MegaScale zero-shot ddG Spearman across all DDP ranks
+        # 3. MegaScale zero-shot signed ddG Spearman across all DDP ranks (S3.4 physical stability sign)
         ms_doc = bundle.load_megascale()
-        ddg_unseen_rho = 0.0
-        ddg_seen_rho = 0.0
-        if isinstance(ms_doc, Mapping) and ms_doc.get("targets"):
-            targets_ms = list(ms_doc["targets"])
-            t_batches = build_canonical_batches(len(targets_ms), 1)
+        ddg_seen_rho: float | None = None
+        ddg_unseen_rho: float | None = None
+        ddg_de_novo_rho: float | None = None
+        ddg_ood_rho: float | None = None
+        ddg_overall_rho: float | None = None
+        ddg_by_stratum: dict[str, Any] = {}
+        ddg_n_wt = 0
+        if ms_doc is not None:
+            ms_entries = parse_megascale_wt_entries(
+                ms_doc,
+                max_seq_len=int(raw_model.spec.max_seq_len),
+                min_variants=3,
+            )
+            t_batches = build_canonical_batches(len(ms_entries), 1)
             my_t_batches = stripe_canonical_batches(t_batches, ctx.rank, ctx.world_size)
             loc_ms: list[tuple[int, tuple[str, float]]] = []
             for cb in my_t_batches:
                 t_idx = int(cb.indices[0])
-                t_rec = targets_ms[t_idx]
-                wt_str = str(t_rec.get("wt_sequence") or t_rec.get("sequence") or "")
-                muts = t_rec.get("mutations") or t_rec.get("variants") or []
-                if not wt_str or len(muts) < 4:
-                    continue
-                wt_u8 = encode_aa_sequence(wt_str).astype(np.int64)
-                ln_w = int(wt_u8.shape[0])
-                if ln_w > raw_model.spec.max_seq_len:
-                    continue
-                # Score unique mutated 0-based sites in parallel
-                parsed: list[tuple[int, int, int, float]] = []
-                for m_item in muts:
-                    if isinstance(m_item, Mapping):
-                        pos_1 = int(m_item.get("pos", m_item.get("position", 0)))
-                        p0 = pos_1 - 1 if pos_1 >= 1 else int(m_item.get("pos0", 0))
-                        m_ch = str(m_item.get("mut_aa", m_item.get("to_aa", "")))
-                        val_y = float(m_item.get("ddg", m_item.get("score", 0.0)))
-                        if 0 <= p0 < ln_w and m_ch in AA_TO_ID:
-                            parsed.append((p0, int(wt_u8[p0]), int(AA_TO_ID[m_ch]), val_y))
-                if len(parsed) < 4:
-                    continue
-                uniq_sites = sorted({p[0] for p in parsed})
+                entry = ms_entries[t_idx]
+                wt_u8 = encode_aa_sequence(entry["wt_sequence"]).astype(np.int64)
+                parsed_vars: list[tuple[int, int, int, float]] = [
+                    (int(p0), int(AA_TO_ID[w_ch]), int(AA_TO_ID[m_ch]), float(y_val))
+                    for p0, w_ch, m_ch, y_val in entry["variants"]
+                ]
+                uniq_sites = sorted({p[0] for p in parsed_vars})
                 site_to_row = {s: idx for idx, s in enumerate(uniq_sites)}
                 inp_w = np.repeat(wt_u8[None, :], len(uniq_sites), axis=0)
                 inp_w[np.arange(len(uniq_sites)), uniq_sites] = MASK_AA_ID
@@ -1553,25 +2014,43 @@ def evaluate_natural_panmodal_milestone(
                 for s_start in range(0, len(uniq_sites), max(1, batch_size)):
                     s_end = min(len(uniq_sites), s_start + max(1, batch_size))
                     with ac_ctx:
-                        o_w = raw_model(inp_wt[s_start:s_end], val_wt[s_start:s_end])
+                        o_w = raw_model(
+                            inp_wt[s_start:s_end],
+                            val_wt[s_start:s_end],
+                            coords_xyz=None,
+                            struct_mask=None,
+                            local_geom=None,
+                            z1_ids=None,
+                            homolog_ids=None,
+                            homolog_valid=None,
+                        )
                     sub_sites = torch.tensor(uniq_sites[s_start:s_end], device=device, dtype=torch.long)
                     ar_s = torch.arange(s_end - s_start, device=device)
                     site_lp[s_start:s_end] = (
                         F.log_softmax(o_w.aa_logits[ar_s, sub_sites].float(), dim=-1).detach().cpu().numpy()
                     )
-                preds_m = np.asarray([site_lp[site_to_row[p0], wa] - site_lp[site_to_row[p0], ma] for p0, wa, ma, _ in parsed])
-                gts_m = np.asarray([vy for _, _, _, vy in parsed])
-                rho_w = abs(spearman_corr(preds_m, gts_m))
-                cat_str = str(t_rec.get("category") or t_rec.get("split") or "unseen_fold")
-                loc_ms.append((t_idx, (cat_str, float(rho_w))))
+                # S3.4 signed physical stability convention: log P(mut) - log P(wt) vs MegaScale stability target
+                preds_m = np.asarray(
+                    [site_lp[site_to_row[p0], ma] - site_lp[site_to_row[p0], wa] for p0, wa, ma, _ in parsed_vars],
+                    dtype=np.float64,
+                )
+                gts_m = np.asarray([vy for _, _, _, vy in parsed_vars], dtype=np.float64)
+                rho_w = float(spearman_corr(preds_m, gts_m))
+                loc_ms.append((t_idx, (str(entry["stratum"]), rho_w)))
 
             g_ms = [v for _, v in gather_indexed_objects(loc_ms)]
-            if g_ms:
-                unseen_rhos = [r for cat, r in g_ms if "unseen" in cat.lower()]
-                seen_rhos = [r for cat, r in g_ms if "seen" in cat.lower() and "unseen" not in cat.lower()]
-                all_rhos = [r for _, r in g_ms]
-                ddg_unseen_rho = float(np.mean(unseen_rhos if unseen_rhos else all_rhos))
-                ddg_seen_rho = float(np.mean(seen_rhos if seen_rhos else all_rhos))
+            if not g_ms:
+                raise RuntimeError(
+                    f"MegaScale evaluation scored 0 valid WT entries out of {len(ms_entries)} parsed domains."
+                )
+            ms_agg = aggregate_megascale_spearman_rows(g_ms)
+            ddg_n_wt = int(ms_agg["n_wt_targets"])
+            ddg_seen_rho = ms_agg["ddg_seen_spearman"]
+            ddg_unseen_rho = ms_agg["ddg_unseen_spearman"]
+            ddg_de_novo_rho = ms_agg["ddg_de_novo_spearman"]
+            ddg_ood_rho = ms_agg["ddg_ood_unseen_and_de_novo_spearman"]
+            ddg_overall_rho = ms_agg["ddg_overall_spearman"]
+            ddg_by_stratum = dict(ms_agg["ddg_by_stratum"])
     finally:
         if was_training:
             raw_model.train()
@@ -1599,8 +2078,13 @@ def evaluate_natural_panmodal_milestone(
         "b_ext_3d_cal": b_ext_3d_cal,
         "b_ext_homolog_cal": b_ext_homolog_cal,
         "b_ext_primary_cal": float(b_ext_prim),
+        "ddg_n_wt_targets": ddg_n_wt,
         "ddg_seen_spearman": ddg_seen_rho,
         "ddg_unseen_spearman": ddg_unseen_rho,
+        "ddg_de_novo_spearman": ddg_de_novo_rho,
+        "ddg_ood_unseen_and_de_novo_spearman": ddg_ood_rho,
+        "ddg_overall_spearman": ddg_overall_rho,
+        "ddg_by_stratum": ddg_by_stratum,
         "burial_r2_by_tap": burial_by_tap,
         "peak_burial_r2": float(peak_bur),
         "final_burial_r2": float(fin_bur),
@@ -1615,6 +2099,7 @@ def evaluate_natural_panmodal_milestone(
 
 __all__ = [
     "FamilyHomologBank",
+    "aggregate_megascale_spearman_rows",
     "evaluate_natural_panmodal_milestone",
     "evaluate_pure_random_track",
     "evaluate_synthetic_arena_milestone",
@@ -1622,6 +2107,10 @@ __all__ = [
     "evaluate_synthetic_probes_contacts_and_flow_ddp",
     "extract_e_gen_and_window",
     "fit_hill_saturation_curve",
+    "is_near_identical_homolog_sequence",
+    "is_near_identical_homolog_tokens",
     "kabsch_rmsd_angstrom",
+    "normalize_megascale_stratum",
+    "parse_megascale_wt_entries",
     "unwrap_arena_model",
 ]

@@ -36,6 +36,11 @@ from ..memory_capacity.optimizers import (
     MuonWithAdamW,
     set_optimizer_lr,
 )
+from ..provenance import (
+    collect_runtime_provenance,
+    extract_recorded_config_sha256,
+    verify_run_id_config_integrity,
+)
 from ..supply_demand.corpus import Stage2Bundle, atomic_write_json_with_sha256, sha256_file
 from ..supply_demand.objectives import (
     PackedSequenceStore,
@@ -75,8 +80,13 @@ NEXTGEN_CKPT_SCHEMA: str = "s3_4_nextgen_ckpt"
 logger = logging.getLogger(__name__)
 
 
-def is_nextgen_run_completed(runs_dir: Path, run_id: str) -> bool:
-    """Verify completed S3.4 run receipt JSON and its .sha256 sidecar."""
+def is_nextgen_run_completed(
+    runs_dir: Path,
+    run_id: str,
+    *,
+    expected_config_sha256: str | None = None,
+) -> bool:
+    """Verify completed S3.4 run receipt JSON, its .sha256 sidecar, and optional `config_sha256`."""
     json_path = runs_dir / f"{run_id}.json"
     sha_path = json_path.with_name(json_path.name + ".sha256")
     if not (json_path.is_file() and sha_path.is_file()):
@@ -88,9 +98,17 @@ def is_nextgen_run_completed(runs_dir: Path, run_id: str) -> bool:
         doc = json.loads(json_path.read_text(encoding="utf-8"))
     except Exception:
         return False
+    if not isinstance(doc, dict):
+        return False
+    if expected_config_sha256 is not None:
+        rec_sha = extract_recorded_config_sha256(doc)
+        if rec_sha is not None and rec_sha != expected_config_sha256:
+            raise RuntimeError(
+                f"run_id collision detected for {run_id!r}: existing receipt {json_path} records "
+                f"config_sha256={rec_sha} != current config_sha256={expected_config_sha256}."
+            )
     return (
-        isinstance(doc, dict)
-        and doc.get("schema") in (NEXTGEN_RUN_RECEIPT_SCHEMA, ARCH_RUN_RECEIPT_SCHEMA)
+        doc.get("schema") in (NEXTGEN_RUN_RECEIPT_SCHEMA, ARCH_RUN_RECEIPT_SCHEMA)
         and doc.get("status") == "complete"
     )
 
@@ -887,8 +905,21 @@ def execute_nextgen_run(
     if ctx.is_distributed:
         dist.barrier()
 
-    if max_steps_override is None and is_nextgen_run_completed(runs_dir, run_spec.run_id):
-        return json.loads((runs_dir / f"{run_spec.run_id}.json").read_text(encoding="utf-8"))
+    prov = collect_runtime_provenance(run_spec)
+    receipt_json_path = runs_dir / f"{run_spec.run_id}.json"
+    latest_ckpt_path = ckpt_dir / f"{run_spec.run_id}_latest.pt"
+    final_ckpt_path = ckpt_dir / f"{run_spec.run_id}_final.pt"
+    if max_steps_override is None:
+        verify_run_id_config_integrity(
+            run_id=run_spec.run_id,
+            expected_config_sha256=prov["config_sha256"],
+            receipt_paths=[receipt_json_path],
+            checkpoint_paths=[latest_ckpt_path, final_ckpt_path] if ctx.rank == 0 else (),
+        )
+    if max_steps_override is None and is_nextgen_run_completed(
+        runs_dir, run_spec.run_id, expected_config_sha256=prov["config_sha256"]
+    ):
+        return json.loads(receipt_json_path.read_text(encoding="utf-8"))
 
     # 1. Load pool data & optional training-only 3D supervision
     pure_random_seqs: np.ndarray | None = None
@@ -1072,13 +1103,14 @@ def execute_nextgen_run(
     )
 
     # 3. Resume from rolling `_latest.pt` BEFORE DDP construction so rank 0 broadcasts weights to all nodes
-    latest_ckpt_path = ckpt_dir / f"{run_spec.run_id}_latest.pt"
     start_epoch = 1
     start_step_in_epoch = 0
     global_step = 0
     tokens_seen = 0
     elapsed_prev_sec = 0.0
     milestones: list[dict[str, Any]] = []
+    resumed_train_loss_bits = 0.0
+    resumed_aux_summary: dict[str, float] = {}
     has_resumed = 0
 
     if resume and ctx.rank == 0 and latest_ckpt_path.is_file():
@@ -1094,6 +1126,10 @@ def execute_nextgen_run(
         tokens_seen = int(ckpt.get("tokens_seen", 0))
         elapsed_prev_sec = float(ckpt.get("wall_sec", 0.0))
         milestones = list(ckpt.get("milestones", []))
+        resumed_train_loss_bits = float(ckpt.get("last_epoch_train_loss_bits", 0.0))
+        resumed_aux_summary = {
+            str(k): float(v) for k, v in dict(ckpt.get("last_epoch_aux_summary") or {}).items()
+        }
         if start_epoch > 1 and global_step > start_step_in_epoch:
             prev_steps_per_ep = max(1, (global_step - start_step_in_epoch) // (start_epoch - 1))
             if prev_steps_per_ep != steps_per_epoch:
@@ -1102,9 +1138,14 @@ def execute_nextgen_run(
                     int(round(float(start_step_in_epoch) * float(steps_per_epoch) / float(prev_steps_per_ep))),
                 )
                 global_step = (start_epoch - 1) * steps_per_epoch + start_step_in_epoch
+        evaluated_so_far = {int(m["epoch"]) for m in milestones if "epoch" in m}
         if start_step_in_epoch >= steps_per_epoch:
-            start_epoch += 1
-            start_step_in_epoch = 0
+            if start_epoch < int(run_spec.max_epochs) or start_epoch in evaluated_so_far:
+                start_epoch += 1
+                start_step_in_epoch = 0
+            else:
+                # Preempted during final-epoch evaluation: enter final epoch with 0 remaining steps
+                start_step_in_epoch = steps_per_epoch
         has_resumed = 1
         if sharded_opt.shard_size == 1 and ckpt.get("optimizer_state_dict") is not None:
             sharded_opt.load_local_state_dict(ckpt["optimizer_state_dict"])
@@ -1238,7 +1279,15 @@ def execute_nextgen_run(
             payload_live["last_train_loss_bits"] = round(float(last_loss_b), 5)
         atomic_write_json_with_sha256(live_dir / f"{run_spec.run_id}_live.json", payload_live)
 
-    def _save_ckpt(path: Path, ep: int, step_ep: int, *, save_opt_shards: bool = True) -> None:
+    def _save_ckpt(
+        path: Path,
+        ep: int,
+        step_ep: int,
+        *,
+        save_opt_shards: bool = True,
+        last_train_loss_bits: float | None = None,
+        last_aux_summary: dict[str, float] | None = None,
+    ) -> None:
         # Save rank-0 model checkpoint (`PureSeqNextGenModel` cleanly separated from `aux_head`)
         if ctx.rank == 0:
             # Export full fp32 state_dict if bf16 weights are active so downstream eval is precision-clean
@@ -1246,6 +1295,9 @@ def execute_nextgen_run(
             payload: dict[str, Any] = {
                 "schema": NEXTGEN_CKPT_SCHEMA,
                 "run_id": run_spec.run_id,
+                "git_commit": prov["git_commit"],
+                "config_sha256": prov["config_sha256"],
+                "provenance": prov,
                 "run_spec": run_spec.to_dict(),
                 "epoch": int(ep),
                 "step_in_epoch": int(step_ep),
@@ -1253,6 +1305,8 @@ def execute_nextgen_run(
                 "tokens_seen": int(tokens_seen),
                 "wall_sec": float(elapsed_prev_sec + (time.perf_counter() - t_run_start)),
                 "milestones": milestones,
+                "last_epoch_train_loss_bits": float(last_train_loss_bits) if last_train_loss_bits is not None else 0.0,
+                "last_epoch_aux_summary": dict(last_aux_summary or {}),
                 "model_state_dict": export_sd,
                 "aux_head_state_dict": (
                     {k: v.detach().cpu() for k, v in aux_head.state_dict().items()}
@@ -1400,6 +1454,9 @@ def execute_nextgen_run(
                         "schema": NEXTGEN_RUN_RECEIPT_SCHEMA,
                         "run_id": run_spec.run_id,
                         "status": "canary_complete",
+                        "git_commit": prov["git_commit"],
+                        "config_sha256": prov["config_sha256"],
+                        "provenance": prov,
                         "steps_executed": int(global_step),
                         "tokens_seen": int(tokens_seen),
                         "wall_sec": float(el),
@@ -1585,18 +1642,34 @@ def execute_nextgen_run(
                         "schema": NEXTGEN_RUN_RECEIPT_SCHEMA,
                         "run_id": run_spec.run_id,
                         "status": "preempted",
+                        "git_commit": prov["git_commit"],
+                        "config_sha256": prov["config_sha256"],
+                        "provenance": prov,
                         "epoch_done": epoch,
                         "step_in_epoch": step_in_ep + 1,
                         "global_step": global_step,
                     }
 
-            denom_steps = float(max(1, epoch_loss_steps))
-            mean_ep_loss_bits = epoch_loss_sum / denom_steps
-            aux_ep_summary = {k_a: v_a / denom_steps for k_a, v_a in aux_accum.items()}
+            if epoch_loss_steps > 0:
+                denom_steps = float(epoch_loss_steps)
+                mean_ep_loss_bits = epoch_loss_sum / denom_steps
+                aux_ep_summary = {k_a: v_a / denom_steps for k_a, v_a in aux_accum.items()}
+            else:
+                mean_ep_loss_bits = resumed_train_loss_bits
+                aux_ep_summary = {
+                    k_a: float(resumed_aux_summary.get(k_a, 0.0)) for k_a in aux_accum
+                }
             is_final_ep = epoch == int(run_spec.max_epochs)
 
             if epoch in save_milestone_set:
-                _save_ckpt(ckpt_dir / f"{run_spec.run_id}_e{epoch:04d}.pt", epoch + 1, 0, save_opt_shards=False)
+                _save_ckpt(
+                    ckpt_dir / f"{run_spec.run_id}_e{epoch:04d}.pt",
+                    epoch + 1,
+                    0,
+                    save_opt_shards=False,
+                    last_train_loss_bits=mean_ep_loss_bits,
+                    last_aux_summary=aux_ep_summary,
+                )
 
             if is_final_ep and run_spec.save_final_checkpoint:
                 _save_ckpt(
@@ -1604,7 +1677,23 @@ def execute_nextgen_run(
                     int(run_spec.max_epochs) + 1,
                     0,
                     save_opt_shards=False,
+                    last_train_loss_bits=mean_ep_loss_bits,
+                    last_aux_summary=aux_ep_summary,
                 )
+
+            # Save atomic pre-eval checkpoint on final epoch so Spot preemption during final eval
+            # resumes at (epoch, steps_per_epoch) with 0 re-training steps.
+            if is_final_ep and epoch not in evaluated_epochs and first_step < steps_per_epoch:
+                _save_ckpt(
+                    latest_ckpt_path,
+                    epoch,
+                    steps_per_epoch,
+                    last_train_loss_bits=mean_ep_loss_bits,
+                    last_aux_summary=aux_ep_summary,
+                )
+                if ctx.is_distributed:
+                    dist.barrier()
+                last_ckpt_time = time.perf_counter()
 
             if (epoch in eval_epoch_set or is_final_ep) and epoch not in evaluated_epochs:
                 if ctx.rank == 0 and lease_manager is not None and active_lease is not None:
@@ -1633,11 +1722,19 @@ def execute_nextgen_run(
                 evaluated_epochs.add(epoch)
                 if ctx.is_distributed:
                     dist.barrier()
-                if not is_final_ep:
-                    _save_ckpt(latest_ckpt_path, epoch + 1, 0)
-                    if ctx.is_distributed:
-                        dist.barrier()
-                    last_ckpt_time = time.perf_counter()
+
+            # Unconditional atomic per-epoch `_latest.pt` save on EVERY non-final epoch (even & odd!)
+            if not is_final_ep:
+                _save_ckpt(
+                    latest_ckpt_path,
+                    epoch + 1,
+                    0,
+                    last_train_loss_bits=mean_ep_loss_bits,
+                    last_aux_summary=aux_ep_summary,
+                )
+                if ctx.is_distributed:
+                    dist.barrier()
+                last_ckpt_time = time.perf_counter()
 
         peak_vram_gb = (
             float(torch.cuda.max_memory_allocated(ctx.device)) / float(1024 ** 3)
@@ -1648,10 +1745,20 @@ def execute_nextgen_run(
         receipt: dict[str, Any] = {}
         if ctx.rank == 0:
             final_eval = milestones[-1] if milestones else {}
+            final_ckpt_file = ckpt_dir / f"{run_spec.run_id}_final.pt"
+            final_ckpt_sha = (
+                sha256_file(final_ckpt_file)
+                if (run_spec.save_final_checkpoint and final_ckpt_file.is_file())
+                else None
+            )
             receipt = {
                 "schema": NEXTGEN_RUN_RECEIPT_SCHEMA,
                 "status": "complete",
                 "run_id": run_spec.run_id,
+                "git_commit": prov["git_commit"],
+                "config_sha256": prov["config_sha256"],
+                "provenance": prov,
+                "checkpoint_sha256": final_ckpt_sha,
                 "stage": run_spec.stage,
                 "pool_type": run_spec.pool_type,
                 "objective": run_spec.objective,

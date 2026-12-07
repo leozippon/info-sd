@@ -188,6 +188,23 @@ _CUIHU_MODEL_ALIASES: dict[str, tuple[str, ...]] = {
     # Optional encoder-decoder diagnostic arms
     "prot-t5-xl": ("prot_t5_xl_uniref50",),
     "prot-t5-xxl": ("prot_t5_xxl_uniref50",),
+    "ankh-base": ("ankh-base", "Ankh-Base"),
+    # 2025-2026 official open-source SOTA PLMs
+    "hyplm-flash-650m": ("hyplm-flash-650m", "hyplm-flash", "hyplm_flash", "HyPLM-Flash-650M"),
+    "hyplm-flash": ("hyplm-flash-650m", "hyplm-flash", "hyplm_flash", "HyPLM-Flash-650M"),
+    "profluent-e1-150m": ("profluent-e1-150m", "E1-150m", "Profluent-E1-150M", "e1-150m"),
+    "profluent-e1-300m": ("profluent-e1-300m", "E1-300m", "Profluent-E1-300M", "e1-300m"),
+    "profluent-e1-600m": ("profluent-e1-600m", "E1-600m", "Profluent-E1-600M", "e1-600m"),
+    "e1-150m": ("profluent-e1-150m", "E1-150m", "Profluent-E1-150M", "e1-150m"),
+    "e1-300m": ("profluent-e1-300m", "E1-300m", "Profluent-E1-300M", "e1-300m"),
+    "e1-600m": ("profluent-e1-600m", "E1-600m", "Profluent-E1-600M", "e1-600m"),
+    "prosst-2048": ("prosst-2048", "ProSST-2048"),
+    "prosst-foldseek": ("prosst-foldseek", "ProSST-Foldseek"),
+    "venusrem": ("venusrem", "prosst-2048", "ProSST-2048", "VenusREM"),
+    "venusplm-300m": ("venusplm-300m", "VenusPLM-300M"),
+    "aido-protein-16b": ("aido-protein-16b", "AIDO.Protein-16B", "GB.Protein-16B"),
+    "aido-protein-rag-16b": ("aido-protein-rag-16b", "AIDO.Protein-RAG-16B", "GB.Protein-RAG-16B"),
+    "proteinmpnn": ("proteinmpnn_all", "proteinmpnn", "ProteinMPNN"),
 }
 
 _PROGEN2_NAMES: frozenset[str] = frozenset(
@@ -5114,6 +5131,31 @@ def _detect_family_from_dir(ckpt_dir: Path, model_spec: str) -> str:
 
     if (ckpt_dir / "weight/vanilla_model_weights").is_dir() or "proteinmpnn" in low:
         return "proteinmpnn"
+    if "venusrem" in model_spec.lower() or "venus-rem" in model_spec.lower() or "venus_rem" in model_spec.lower():
+        return "venusrem"
+    if "hyplm" in low or "hyplmengine" in archs or str(cfg.get("tokenizer", "")) == "ESM2Tokenizer":
+        return "hyplm_flash"
+    if (
+        "profluent-e1" in low
+        or "profluent_e1" in low
+        or mtype == "e1"
+        or "e1formaskedlm" in archs
+        or any(tok in low for tok in ("e1-150m", "e1-300m", "e1-600m", "e1_150m", "e1_300m", "e1_600m"))
+    ):
+        return "profluent_e1"
+    if "prosst" in low or mtype == "prosst" or "prosstformaskedlm" in archs:
+        return "prosst"
+    if (
+        "aido-protein" in low
+        or "aido.protein" in low
+        or "gb.protein" in low
+        or "gb-protein" in low
+        or mtype == "fm4bio"
+        or "fm4bio" in archs
+    ):
+        return "aido_protein"
+    if "venusplm" in low or "transformerformaskedlm" in archs:
+        return "venusplm_mlm"
     if "prodit" in low or (ckpt_dir / "321M.ckpt").is_file() or (ckpt_dir / "576M.ckpt").is_file():
         return "prodit"
     if "dplm2" in low or "dplm_2" in low or (int(cfg.get("vocab_size", 0)) >= 8000 and "esm" in mtype):
@@ -6317,10 +6359,43 @@ def _load_esmc_unified(
                 },
             )
         except Exception as sdk_err:
-            raise RuntimeError(
-                f"{model_spec}: failed to load ESMC from {ckpt_dir} via HF ({hf_err or conv_hf_err}) "
-                f"and esm SDK ({sdk_err}). Use a runtime with transformers>=5 (EsmcForMaskedLM) or the 'esm' package."
-            ) from sdk_err
+            try:
+                pure_model = _PurePyTorchESMC(
+                    vocab_size=int(sdk_sd["embed.weight"].shape[0]),
+                    d_model=d_model,
+                    n_heads=n_heads,
+                    n_layers=n_layers,
+                    intermediate_size=intermediate,
+                    norm_bias="transformer.norm.bias" in sdk_sd,
+                )
+                pure_model.load_state_dict(sdk_sd, strict=True)
+                pure_model = pure_model.to(device=device, dtype=torch_dt).eval()
+                pure_model.requires_grad_(False)
+                esmc_aa_order = "LAGVSERTIDPKQNFYMHWC"
+                aa_map = {aa: idx + 4 for idx, aa in enumerate(esmc_aa_order)}
+                aa20_ids = _validate_aa20_ids([aa_map[aa] for aa in AA20], 3, model_spec)
+                cls_cls = MDMOpenEvaluator if family_override == "mdm" else MaskedLMOpenEvaluator
+                return cls_cls(
+                    model_id=model_spec,
+                    model=pure_model,
+                    aa20_ids=aa20_ids,
+                    mask_id=32,
+                    pad_id=1,
+                    cls_id=0,
+                    eos_id=2,
+                    max_residues=2048,
+                    device=device,
+                    dtype=dtype_name,
+                    extra_metadata={
+                        "checkpoint_dir": str(ckpt_dir),
+                        "esmc_backend": "pure_pytorch_sdpa",
+                    },
+                )
+            except Exception as pure_err:
+                raise RuntimeError(
+                    f"{model_spec}: failed to load ESMC from {ckpt_dir} via HF ({hf_err or conv_hf_err}), "
+                    f"esm SDK ({sdk_err}), and pure-PyTorch fallback ({pure_err})."
+                ) from pure_err
 
 
 def _load_esm3_evaluator(
@@ -6541,6 +6616,3562 @@ def _load_prodit_evaluator(
     )
 
 
+# --------------------------------------------------------------------------- #
+# 2025-2026 Official Open-Source SOTA Pure-PyTorch Models & Multi-GPU Adapters
+# --------------------------------------------------------------------------- #
+
+
+class _SimpleMaskedLMOutput:
+    """Lightweight output container matching HuggingFace ``MaskedLMOutput`` attributes."""
+
+    __slots__ = ("logits", "hidden_states", "attentions")
+
+    def __init__(
+        self,
+        logits: torch.Tensor,
+        hidden_states: tuple[torch.Tensor, ...] | None = None,
+        attentions: tuple[torch.Tensor, ...] | None = None,
+    ) -> None:
+        self.logits = logits
+        self.hidden_states = hidden_states
+        self.attentions = attentions
+
+
+class _RMSNorm(nn.Module):
+    """Exact fp32-variance RMSNorm matching HyPLM-Flash and Profluent E1."""
+
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = float(eps)
+        self.weight = nn.Parameter(torch.ones(int(dim)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dt = x.dtype
+        xf = x.float()
+        y = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return y.to(orig_dt) * self.weight
+
+
+def _apply_split_half_rope(
+    x: torch.Tensor,
+    pos_ids: torch.Tensor,
+    inv_freq: torch.Tensor,
+) -> torch.Tensor:
+    """Apply split-half GPT-NeoX/LLaMA RoPE to ``x`` of shape ``(B, T, H, D)`` with ``pos_ids`` ``(B, T)``."""
+    orig_dt = x.dtype
+    pos_f = pos_ids.clamp_min(0).to(dtype=torch.float32)
+    freqs = torch.einsum("bt,d->btd", pos_f, inv_freq.to(device=x.device, dtype=torch.float32))
+    cos = torch.cos(freqs).unsqueeze(2).to(orig_dt)
+    sin = torch.sin(freqs).unsqueeze(2).to(orig_dt)
+    x1, x2 = x.chunk(2, dim=-1)
+    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+
+
+class _PureESMCAttn(nn.Module):
+    def __init__(self, d_model: int, n_heads: int) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.n_heads = int(n_heads)
+        self.d_head = self.d_model // self.n_heads
+        self.layernorm_qkv = nn.Sequential(
+            nn.LayerNorm(self.d_model),
+            nn.Linear(self.d_model, 3 * self.d_model, bias=False),
+        )
+        self.q_ln = nn.LayerNorm(self.d_model, bias=False)
+        self.k_ln = nn.LayerNorm(self.d_model, bias=False)
+        self.out_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, self.d_head, 2, dtype=torch.float32) / float(self.d_head)))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask_4d: torch.Tensor | None = None,
+        output_attentions: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        bsz, seqlen, _ = x.shape
+        q, k, v = self.layernorm_qkv(x).chunk(3, dim=-1)
+        q = self.q_ln(q).to(x.dtype).view(bsz, seqlen, self.n_heads, self.d_head)
+        k = self.k_ln(k).to(x.dtype).view(bsz, seqlen, self.n_heads, self.d_head)
+        v = v.view(bsz, seqlen, self.n_heads, self.d_head)
+        pos = torch.arange(seqlen, device=x.device, dtype=torch.long).unsqueeze(0).expand(bsz, seqlen)
+        q = _apply_split_half_rope(q, pos, self.inv_freq).transpose(1, 2)
+        k = _apply_split_half_rope(k, pos, self.inv_freq).transpose(1, 2)
+        v = v.transpose(1, 2)
+        if output_attentions:
+            scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * (self.d_head**-0.5)
+            if attn_mask_4d is not None:
+                scores = scores.masked_fill(~attn_mask_4d, float("-inf"))
+            probs = torch.softmax(scores, dim=-1)
+            ctx = torch.matmul(probs.to(v.dtype), v)
+            attn_w: torch.Tensor | None = probs
+        else:
+            ctx = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask_4d)
+            attn_w = None
+        out = ctx.transpose(1, 2).contiguous().view(bsz, seqlen, self.d_model)
+        return self.out_proj(out), attn_w
+
+
+class _PureESMCBlock(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, intermediate_size: int, scaling_factor: float) -> None:
+        super().__init__()
+        self.attn = _PureESMCAttn(d_model, n_heads)
+        self.ffn = nn.ModuleList(
+            [
+                nn.LayerNorm(d_model),
+                nn.Linear(d_model, 2 * intermediate_size, bias=False),
+                nn.Identity(),
+                nn.Linear(intermediate_size, d_model, bias=False),
+            ]
+        )
+        self.scaling_factor = float(scaling_factor)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask_4d: torch.Tensor | None = None,
+        output_attentions: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        r1, attn_w = self.attn(x, attn_mask_4d=attn_mask_4d, output_attentions=output_attentions)
+        x = x + r1 / self.scaling_factor
+        h = self.ffn[1](self.ffn[0](x))
+        g, u = h.chunk(2, dim=-1)
+        r3 = self.ffn[3](F.silu(g) * u) / self.scaling_factor
+        return x + r3, attn_w
+
+
+class _PurePyTorchESMC(nn.Module):
+    """Pure-PyTorch ESMC encoder + MLM head matching EvolutionaryScale SDK weights bit-for-bit."""
+
+    def __init__(
+        self,
+        *,
+        vocab_size: int,
+        d_model: int,
+        n_heads: int,
+        n_layers: int,
+        intermediate_size: int,
+        norm_bias: bool = False,
+    ) -> None:
+        super().__init__()
+        scale = math.sqrt(float(n_layers) / 36.0)
+        self.embed = nn.Embedding(int(vocab_size), int(d_model))
+        self.transformer = nn.Module()
+        self.transformer.blocks = nn.ModuleList(
+            [_PureESMCBlock(d_model, n_heads, intermediate_size, scale) for _ in range(int(n_layers))]
+        )
+        self.transformer.norm = nn.LayerNorm(int(d_model), bias=bool(norm_bias))
+        self.sequence_head = nn.Sequential(
+            nn.Linear(int(d_model), int(d_model), bias=True),
+            nn.GELU(),
+            nn.LayerNorm(int(d_model)),
+            nn.Linear(int(d_model), int(vocab_size), bias=True),
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        output_hidden_states: bool = False,
+        output_attentions: bool = False,
+    ) -> _SimpleMaskedLMOutput:
+        x = self.embed(input_ids)
+        attn_4d: torch.Tensor | None = None
+        if attention_mask is not None and not bool(torch.all(attention_mask == 1)):
+            valid = attention_mask.bool()
+            attn_4d = valid[:, None, :, None] & valid[:, None, None, :]
+        h_states: list[torch.Tensor] | None = [x] if output_hidden_states else None
+        attns: list[torch.Tensor] | None = [] if output_attentions else None
+        for blk in self.transformer.blocks:
+            x, aw = blk(x, attn_mask_4d=attn_4d, output_attentions=output_attentions)
+            if h_states is not None:
+                h_states.append(x)
+            if attns is not None and aw is not None:
+                attns.append(aw)
+        x_norm = self.transformer.norm(x)
+        if h_states is not None:
+            h_states[-1] = x_norm
+        logits = self.sequence_head(x_norm)
+        return _SimpleMaskedLMOutput(
+            logits=logits,
+            hidden_states=tuple(h_states) if h_states is not None else None,
+            attentions=tuple(attns) if attns is not None else None,
+        )
+
+
+# --- 1. HyPLM-Flash (Tencent-Hunyuan/Hyra-results) ---
+
+
+class _HyPLMFlashMixer(nn.Module):
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+        head_dim: int,
+        rope_theta: float = 10000.0,
+        norm_eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.num_heads = int(num_heads)
+        self.head_dim = int(head_dim)
+        proj_dim = self.num_heads * self.head_dim
+        self.qkv = nn.Linear(self.hidden_size, 3 * proj_dim, bias=False)
+        self.q_norm = _RMSNorm(self.head_dim, eps=norm_eps)
+        self.k_norm = _RMSNorm(self.head_dim, eps=norm_eps)
+        self.out = nn.Linear(proj_dim, self.hidden_size, bias=False)
+        inv_freq = 1.0 / (
+            float(rope_theta) ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32) / float(self.head_dim))
+        )
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask_4d: torch.Tensor | None = None,
+        output_attentions: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        bsz, seqlen, _ = x.shape
+        qkv = self.qkv(x).view(bsz, seqlen, 3, self.num_heads, self.head_dim)
+        q = self.q_norm(qkv[:, :, 0])
+        k = self.k_norm(qkv[:, :, 1])
+        v = qkv[:, :, 2]
+        pos = torch.arange(seqlen, device=x.device, dtype=torch.long).unsqueeze(0).expand(bsz, seqlen)
+        q = _apply_split_half_rope(q, pos, self.inv_freq).transpose(1, 2)
+        k = _apply_split_half_rope(k, pos, self.inv_freq).transpose(1, 2)
+        v = v.transpose(1, 2)
+        if output_attentions:
+            scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * (self.head_dim**-0.5)
+            if attn_mask_4d is not None:
+                scores = scores.masked_fill(~attn_mask_4d, float("-inf"))
+            probs = torch.softmax(scores, dim=-1)
+            ctx = torch.matmul(probs.to(v.dtype), v)
+            attn_w: torch.Tensor | None = probs
+        else:
+            ctx = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask_4d)
+            attn_w = None
+        merged = ctx.transpose(1, 2).contiguous().view(bsz, seqlen, self.num_heads * self.head_dim)
+        return self.out(merged), attn_w
+
+
+class _HyPLMFlashMLP(nn.Module):
+    def __init__(self, hidden_size: int, intermediate_size: int) -> None:
+        super().__init__()
+        self.up_gate = nn.Linear(int(hidden_size), 2 * int(intermediate_size), bias=False)
+        self.down = nn.Linear(int(intermediate_size), int(hidden_size), bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate, up = self.up_gate(x).chunk(2, dim=-1)
+        return self.down(F.silu(gate) * up)
+
+
+class _HyPLMFlashLayer(nn.Module):
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+        head_dim: int,
+        intermediate_size: int,
+        rope_theta: float = 10000.0,
+        norm_eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.norm1 = _RMSNorm(hidden_size, eps=norm_eps)
+        self.mixer = _HyPLMFlashMixer(hidden_size, num_heads, head_dim, rope_theta=rope_theta, norm_eps=norm_eps)
+        self.norm2 = _RMSNorm(hidden_size, eps=norm_eps)
+        self.mlp = _HyPLMFlashMLP(hidden_size, intermediate_size)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask_4d: torch.Tensor | None = None,
+        output_attentions: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        attn_out, attn_w = self.mixer(self.norm1(x), attn_mask_4d=attn_mask_4d, output_attentions=output_attentions)
+        x = x + attn_out
+        x = x + self.mlp(self.norm2(x))
+        return x, attn_w
+
+
+class _HyPLMFlashHead(nn.Module):
+    def __init__(self, hidden_size: int, vocab_size: int, mlm_norm_eps: float = 1e-5) -> None:
+        super().__init__()
+        self.dense = nn.Linear(int(hidden_size), int(hidden_size), bias=True)
+        self.layer_norm = nn.LayerNorm(int(hidden_size), eps=float(mlm_norm_eps))
+        self.decoder = nn.Linear(int(hidden_size), int(vocab_size), bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.decoder(self.layer_norm(F.gelu(self.dense(x))))
+
+
+class HyPLMFlashForMaskedLM(nn.Module):
+    """Pure-PyTorch SDPA implementation of ``HyPLMEngine`` (HyPLM-Flash-650M)."""
+
+    def __init__(
+        self,
+        *,
+        vocab_size: int = 33,
+        num_layers: int = 32,
+        hidden_size: int = 1280,
+        num_heads: int = 20,
+        head_dim: int | None = None,
+        intermediate_size: int = 3584,
+        rope_theta: float = 10000.0,
+        norm_eps: float = 1e-6,
+        mlm_norm_eps: float = 1e-5,
+    ) -> None:
+        super().__init__()
+        eff_hdim = int(head_dim) if head_dim is not None else int(hidden_size) // int(num_heads)
+        self.vocab_size = int(vocab_size)
+        self.num_layers = int(num_layers)
+        self.hidden_size = int(hidden_size)
+        self.num_heads = int(num_heads)
+        self.head_dim = eff_hdim
+        self.intermediate_size = int(intermediate_size)
+        self.embeddings = nn.Embedding(self.vocab_size, self.hidden_size)
+        self.layers = nn.ModuleList(
+            [
+                _HyPLMFlashLayer(
+                    self.hidden_size,
+                    self.num_heads,
+                    self.head_dim,
+                    self.intermediate_size,
+                    rope_theta=rope_theta,
+                    norm_eps=norm_eps,
+                )
+                for _ in range(self.num_layers)
+            ]
+        )
+        self.final_norm = _RMSNorm(self.hidden_size, eps=norm_eps)
+        self.lm_head = _HyPLMFlashHead(self.hidden_size, self.vocab_size, mlm_norm_eps=mlm_norm_eps)
+
+    @classmethod
+    def from_config_dict(cls, cfg: Mapping[str, Any]) -> "HyPLMFlashForMaskedLM":
+        h_size = int(cfg.get("hidden_size", 1280))
+        n_heads = int(cfg.get("num_heads", cfg.get("num_attention_heads", 20)))
+        return cls(
+            vocab_size=int(cfg.get("vocab_size", 33)),
+            num_layers=int(cfg.get("num_layers", cfg.get("num_hidden_layers", 32))),
+            hidden_size=h_size,
+            num_heads=n_heads,
+            head_dim=int(cfg.get("head_dim", h_size // n_heads)),
+            intermediate_size=int(cfg.get("intermediate_size", 3584)),
+            rope_theta=float(cfg.get("rope_theta", 10000.0)),
+            norm_eps=float(cfg.get("norm_eps", 1e-6)),
+            mlm_norm_eps=float(cfg.get("mlm_norm_eps", 1e-5)),
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        output_hidden_states: bool = False,
+        output_attentions: bool = False,
+    ) -> _SimpleMaskedLMOutput:
+        x = self.embeddings(input_ids)
+        attn_4d: torch.Tensor | None = None
+        if attention_mask is not None and not bool(torch.all(attention_mask == 1)):
+            valid = attention_mask.bool()
+            attn_4d = valid[:, None, :, None] & valid[:, None, None, :]
+        h_states: list[torch.Tensor] | None = [x] if output_hidden_states else None
+        attns: list[torch.Tensor] | None = [] if output_attentions else None
+        for layer in self.layers:
+            x, aw = layer(x, attn_mask_4d=attn_4d, output_attentions=output_attentions)
+            if h_states is not None:
+                h_states.append(x)
+            if attns is not None and aw is not None:
+                attns.append(aw)
+        x_norm = self.final_norm(x)
+        if h_states is not None:
+            h_states[-1] = x_norm
+        logits = self.lm_head(x_norm)
+        return _SimpleMaskedLMOutput(
+            logits=logits,
+            hidden_states=tuple(h_states) if h_states is not None else None,
+            attentions=tuple(attns) if attns is not None else None,
+        )
+
+
+def _load_hyplm_flash_evaluator(
+    model_spec: str,
+    ckpt_dir: Path,
+    *,
+    device: str,
+    dtype: str,
+) -> MaskedLMOpenEvaluator:
+    dtype_name, torch_dt = _resolve_torch_dtype(dtype)
+    if str(device).startswith("cpu") and torch_dt == torch.float16:
+        dtype_name, torch_dt = "float32", torch.float32
+    cfg = _read_config_json(ckpt_dir)
+    raw_sd = _load_raw_state_dict_from_dir(ckpt_dir)
+    model = HyPLMFlashForMaskedLM.from_config_dict(cfg)
+    model.load_state_dict(raw_sd, strict=True)
+    model = model.to(device=device, dtype=torch_dt).eval()
+    model.requires_grad_(False)
+    del raw_sd
+
+    esm2_aa_order = "LAGVSERTIDPKQNFYMHWC"
+    aa_map = {aa: idx + 4 for idx, aa in enumerate(esm2_aa_order)}
+    aa20_ids = _validate_aa20_ids([aa_map[aa] for aa in AA20], 3, model_spec)
+    return MaskedLMOpenEvaluator(
+        model_id=model_spec,
+        model=model,
+        aa20_ids=aa20_ids,
+        mask_id=32,
+        pad_id=1,
+        cls_id=0,
+        eos_id=2,
+        family_kind="mlm",
+        primary_readout="mlm_15",
+        max_residues=min(int(cfg.get("max_seq_len", 2048)) - 2, 2046),
+        device=device,
+        dtype=dtype_name,
+        extra_metadata={
+            "checkpoint_dir": str(ckpt_dir),
+            "architecture": "hyplm_flash",
+            "backend": "pure_pytorch_sdpa",
+        },
+    )
+
+
+# --- 2. Profluent E1 (150M / 300M / 600M: Pure-Sequence & K-Homolog Context) ---
+
+PROFLUENT_E1_VOCAB: dict[str, int] = {
+    "<pad>": 0,
+    "<bos>": 1,
+    "<eos>": 2,
+    "<bos_glm>": 3,
+    "<eos_span>": 4,
+    "?": 5,
+    "1": 6,
+    "2": 7,
+    "A": 8,
+    "B": 9,
+    "C": 10,
+    "D": 11,
+    "E": 12,
+    "F": 13,
+    "G": 14,
+    "H": 15,
+    "I": 16,
+    "J": 17,
+    "K": 18,
+    "L": 19,
+    "M": 20,
+    "N": 21,
+    "O": 22,
+    "P": 23,
+    "Q": 24,
+    "R": 25,
+    "S": 26,
+    "T": 27,
+    "U": 28,
+    "V": 29,
+    "W": 30,
+    "X": 31,
+    "Y": 32,
+    "Z": 33,
+}
+
+
+def encode_e1_single_sequence(seq: str, vocab: Mapping[str, int] = PROFLUENT_E1_VOCAB) -> list[int]:
+    """Encode a single sequence with Profluent E1's 4 boundary tokens ``[<bos>, 1, *seq, 2, <eos>]``."""
+    unk = int(vocab.get("X", 31))
+    return [
+        int(vocab["<bos>"]),
+        int(vocab["1"]),
+        *[int(vocab.get(ch, unk)) for ch in seq],
+        int(vocab["2"]),
+        int(vocab["<eos>"]),
+    ]
+
+
+def prepare_e1_multiseq_batch(
+    batch_wrapped_sequences: Sequence[Sequence[Sequence[int]]],
+    *,
+    pad_id: int = 0,
+    device: torch.device | str = "cpu",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+    """Pack ``[homolog_0, ..., homolog_{K-1}, query]`` token lists for ``ProfluentE1ForMaskedLM``.
+
+    Returns ``(input_ids, within_seq_position_ids, global_position_ids, sequence_ids, query_aa_offsets)``.
+    """
+    bsz = len(batch_wrapped_sequences)
+    totals = [sum(len(s) for s in item) for item in batch_wrapped_sequences]
+    max_t = max(totals) if totals else 0
+    inp = torch.full((bsz, max_t), int(pad_id), dtype=torch.long, device=device)
+    within_pos = torch.full((bsz, max_t), -1, dtype=torch.long, device=device)
+    global_pos = torch.full((bsz, max_t), -1, dtype=torch.long, device=device)
+    seq_ids = torch.full((bsz, max_t), -1, dtype=torch.long, device=device)
+    query_aa_offsets: list[int] = []
+
+    for b_idx, seq_list in enumerate(batch_wrapped_sequences):
+        cursor = 0
+        for s_idx, tok_seq in enumerate(seq_list):
+            slen = len(tok_seq)
+            if slen == 0:
+                continue
+            inp[b_idx, cursor : cursor + slen] = torch.as_tensor(list(tok_seq), dtype=torch.long, device=device)
+            within_pos[b_idx, cursor : cursor + slen] = torch.arange(slen, dtype=torch.long, device=device)
+            seq_ids[b_idx, cursor : cursor + slen] = int(s_idx)
+            cursor += slen
+        if cursor > 0:
+            global_pos[b_idx, :cursor] = torch.arange(cursor, dtype=torch.long, device=device)
+        last_len = len(seq_list[-1]) if seq_list else 0
+        query_aa_offsets.append(int(cursor - last_len + 2))
+    return inp, within_pos, global_pos, seq_ids, query_aa_offsets
+
+
+class _ProfluentE1SelfAttn(nn.Module):
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        num_attention_heads: int,
+        num_key_value_heads: int,
+        rope_theta: float,
+        clip_qkv: float | None = 8.0,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.num_heads = int(num_attention_heads)
+        self.num_kv_heads = int(num_key_value_heads)
+        self.head_dim = self.hidden_size // self.num_heads
+        self.num_kv_groups = max(1, self.num_heads // self.num_kv_heads)
+        self.clip_qkv = float(clip_qkv) if clip_qkv is not None else None
+        self.q_proj = nn.Linear(self.hidden_size, self.num_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.num_heads * self.head_dim, self.hidden_size, bias=False)
+        inv_freq = 1.0 / (
+            float(rope_theta) ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32) / float(self.head_dim))
+        )
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        position_ids: torch.Tensor,
+        attn_mask_4d: torch.Tensor,
+        output_attentions: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        bsz, seqlen, _ = x.shape
+        q = self.q_proj(x)
+        k = self.k_proj(x)
+        v = self.v_proj(x)
+        if self.clip_qkv is not None:
+            q = q.clamp(-self.clip_qkv, self.clip_qkv)
+            k = k.clamp(-self.clip_qkv, self.clip_qkv)
+            v = v.clamp(-self.clip_qkv, self.clip_qkv)
+        q = q.view(bsz, seqlen, self.num_heads, self.head_dim)
+        k = k.view(bsz, seqlen, self.num_kv_heads, self.head_dim)
+        v = v.view(bsz, seqlen, self.num_kv_heads, self.head_dim)
+        q = _apply_split_half_rope(q, position_ids, self.inv_freq).transpose(1, 2)
+        k = _apply_split_half_rope(k, position_ids, self.inv_freq).transpose(1, 2)
+        v = v.transpose(1, 2)
+        if self.num_kv_groups > 1:
+            k = k.repeat_interleave(self.num_kv_groups, dim=1)
+            v = v.repeat_interleave(self.num_kv_groups, dim=1)
+        if output_attentions:
+            scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * (self.head_dim**-0.5)
+            scores = scores.masked_fill(~attn_mask_4d, float("-inf"))
+            # Guard padded rows whose entire key row is masked so softmax produces 0 instead of NaN
+            all_masked = ~attn_mask_4d.any(dim=-1, keepdim=True)
+            scores = scores.masked_fill(all_masked, 0.0)
+            probs = torch.softmax(scores, dim=-1).masked_fill(all_masked, 0.0)
+            ctx = torch.matmul(probs.to(v.dtype), v)
+            attn_w: torch.Tensor | None = probs
+        else:
+            # Ensure padded queries have at least self-unmasked during SDPA so no NaN arises on pad rows
+            valid_row = attn_mask_4d.any(dim=-1, keepdim=True)
+            eye = torch.eye(seqlen, dtype=torch.bool, device=x.device).view(1, 1, seqlen, seqlen)
+            safe_mask = torch.where(valid_row, attn_mask_4d, eye)
+            ctx = F.scaled_dot_product_attention(q, k, v, attn_mask=safe_mask)
+            ctx = torch.where(valid_row, ctx, torch.zeros_like(ctx))
+            attn_w = None
+        merged = ctx.transpose(1, 2).contiguous().view(bsz, seqlen, self.num_heads * self.head_dim)
+        return self.o_proj(merged), attn_w
+
+
+class _ProfluentE1NormAttnNorm(nn.Module):
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        num_attention_heads: int,
+        num_key_value_heads: int,
+        rope_theta: float,
+        rms_norm_eps: float,
+        clip_qkv: float | None,
+    ) -> None:
+        super().__init__()
+        self.input_layernorm = _RMSNorm(hidden_size, eps=rms_norm_eps)
+        self.self_attn = _ProfluentE1SelfAttn(
+            hidden_size=hidden_size,
+            num_attention_heads=num_attention_heads,
+            num_key_value_heads=num_key_value_heads,
+            rope_theta=rope_theta,
+            clip_qkv=clip_qkv,
+        )
+        self.post_attention_layernorm = _RMSNorm(hidden_size, eps=rms_norm_eps)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        position_ids: torch.Tensor,
+        attn_mask_4d: torch.Tensor,
+        output_attentions: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        attn_out, attn_w = self.self_attn(
+            self.input_layernorm(x),
+            position_ids=position_ids,
+            attn_mask_4d=attn_mask_4d,
+            output_attentions=output_attentions,
+        )
+        x = x + attn_out
+        return self.post_attention_layernorm(x), x, attn_w
+
+
+class _ProfluentE1SwiGLU(nn.Module):
+    def __init__(self, hidden_size: int, intermediate_size: int) -> None:
+        super().__init__()
+        self.w1 = nn.Linear(int(hidden_size), int(intermediate_size), bias=False)
+        self.w2 = nn.Linear(int(intermediate_size), int(hidden_size), bias=False)
+        self.w3 = nn.Linear(int(hidden_size), int(intermediate_size), bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w2(F.silu(self.w1(x)) * self.w3(x))
+
+
+class _ProfluentE1FFNWrap(nn.Module):
+    def __init__(self, hidden_size: int, intermediate_size: int) -> None:
+        super().__init__()
+        self.mlp = _ProfluentE1SwiGLU(hidden_size, intermediate_size)
+
+    def forward(self, normed_x: torch.Tensor, residual_x: torch.Tensor) -> torch.Tensor:
+        return residual_x + self.mlp(normed_x)
+
+
+class _ProfluentE1Layer(nn.Module):
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        intermediate_size: int,
+        num_attention_heads: int,
+        num_key_value_heads: int,
+        is_global: bool,
+        rope_theta_within_seq: float,
+        rope_theta_global: float,
+        rms_norm_eps: float,
+        clip_qkv: float | None,
+    ) -> None:
+        super().__init__()
+        self.is_global = bool(is_global)
+        theta = float(rope_theta_global if self.is_global else rope_theta_within_seq)
+        self.norm_attn_norm = _ProfluentE1NormAttnNorm(
+            hidden_size=hidden_size,
+            num_attention_heads=num_attention_heads,
+            num_key_value_heads=num_key_value_heads,
+            rope_theta=theta,
+            rms_norm_eps=rms_norm_eps,
+            clip_qkv=clip_qkv,
+        )
+        self.ffn = _ProfluentE1FFNWrap(hidden_size, intermediate_size)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        within_seq_position_ids: torch.Tensor,
+        global_position_ids: torch.Tensor,
+        within_mask_4d: torch.Tensor,
+        global_mask_4d: torch.Tensor,
+        output_attentions: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        pos = global_position_ids if self.is_global else within_seq_position_ids
+        mask = global_mask_4d if self.is_global else within_mask_4d
+        normed, resid, attn_w = self.norm_attn_norm(
+            x, position_ids=pos, attn_mask_4d=mask, output_attentions=output_attentions
+        )
+        return self.ffn(normed, resid), attn_w
+
+
+class _ProfluentE1Backbone(nn.Module):
+    def __init__(
+        self,
+        *,
+        vocab_size: int = 34,
+        hidden_size: int = 1280,
+        intermediate_size: int = 3840,
+        num_hidden_layers: int = 30,
+        num_attention_heads: int = 20,
+        num_key_value_heads: int = 20,
+        pad_token_id: int = 0,
+        max_num_sequences: int = 512,
+        global_attention_every_n_layers: int = 3,
+        rope_theta_within_seq: float = 10000.0,
+        rope_theta_global: float = 500000.0,
+        rms_norm_eps: float = 1e-5,
+        clip_qkv: float | None = 8.0,
+    ) -> None:
+        super().__init__()
+        self.embed_tokens = nn.Embedding(int(vocab_size), int(hidden_size), padding_idx=int(pad_token_id))
+        self.embed_seq_id = nn.Embedding(int(max_num_sequences), int(hidden_size))
+        every_n = max(1, int(global_attention_every_n_layers))
+        self.layers = nn.ModuleList(
+            [
+                _ProfluentE1Layer(
+                    hidden_size=hidden_size,
+                    intermediate_size=intermediate_size,
+                    num_attention_heads=num_attention_heads,
+                    num_key_value_heads=num_key_value_heads,
+                    is_global=((idx + 1) % every_n == 0),
+                    rope_theta_within_seq=rope_theta_within_seq,
+                    rope_theta_global=rope_theta_global,
+                    rms_norm_eps=rms_norm_eps,
+                    clip_qkv=clip_qkv,
+                )
+                for idx in range(int(num_hidden_layers))
+            ]
+        )
+        self.norm = _RMSNorm(hidden_size, eps=rms_norm_eps)
+
+
+class ProfluentE1ForMaskedLM(nn.Module):
+    """Pure-PyTorch SDPA implementation of ``Profluent-Bio/E1-{150m,300m,600m}``."""
+
+    def __init__(
+        self,
+        *,
+        vocab_size: int = 34,
+        hidden_size: int = 1280,
+        intermediate_size: int = 3840,
+        num_hidden_layers: int = 30,
+        num_attention_heads: int = 20,
+        num_key_value_heads: int | None = None,
+        pad_token_id: int = 0,
+        max_num_sequences: int = 512,
+        global_attention_every_n_layers: int = 3,
+        rope_theta_within_seq: float = 10000.0,
+        rope_theta_global: float = 500000.0,
+        rms_norm_eps: float = 1e-5,
+        clip_qkv: float | None = 8.0,
+    ) -> None:
+        super().__init__()
+        kv_heads = int(num_key_value_heads) if num_key_value_heads is not None else int(num_attention_heads)
+        self.vocab_size = int(vocab_size)
+        self.hidden_size = int(hidden_size)
+        self.num_hidden_layers = int(num_hidden_layers)
+        self.pad_token_id = int(pad_token_id)
+        self.model = _ProfluentE1Backbone(
+            vocab_size=vocab_size,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            num_hidden_layers=num_hidden_layers,
+            num_attention_heads=num_attention_heads,
+            num_key_value_heads=kv_heads,
+            pad_token_id=pad_token_id,
+            max_num_sequences=max_num_sequences,
+            global_attention_every_n_layers=global_attention_every_n_layers,
+            rope_theta_within_seq=rope_theta_within_seq,
+            rope_theta_global=rope_theta_global,
+            rms_norm_eps=rms_norm_eps,
+            clip_qkv=clip_qkv,
+        )
+        self.mlm_head = nn.Sequential(
+            nn.Linear(int(hidden_size), int(hidden_size), bias=True),
+            nn.GELU(),
+            nn.LayerNorm(int(hidden_size), eps=float(rms_norm_eps)),
+            nn.Linear(int(hidden_size), int(vocab_size), bias=True),
+        )
+
+    @classmethod
+    def from_config_dict(cls, cfg: Mapping[str, Any]) -> "ProfluentE1ForMaskedLM":
+        h_size = int(cfg.get("hidden_size", 1280))
+        n_heads = int(cfg.get("num_attention_heads", 20))
+        return cls(
+            vocab_size=int(cfg.get("vocab_size", 34)),
+            hidden_size=h_size,
+            intermediate_size=int(cfg.get("intermediate_size", 3 * h_size)),
+            num_hidden_layers=int(cfg.get("num_hidden_layers", 30)),
+            num_attention_heads=n_heads,
+            num_key_value_heads=int(cfg.get("num_key_value_heads", n_heads)),
+            pad_token_id=int(cfg.get("pad_token_id", 0)),
+            max_num_sequences=int(cfg.get("max_num_sequences", 512)),
+            global_attention_every_n_layers=int(cfg.get("global_attention_every_n_layers", 3)),
+            rope_theta_within_seq=float(cfg.get("rope_theta_within_seq", 10000.0)),
+            rope_theta_global=float(cfg.get("rope_theta_global", 500000.0)),
+            rms_norm_eps=float(cfg.get("rms_norm_eps", 1e-5)),
+            clip_qkv=float(cfg["clip_qkv"]) if cfg.get("clip_qkv") is not None else None,
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        within_seq_position_ids: torch.Tensor | None = None,
+        global_position_ids: torch.Tensor | None = None,
+        sequence_ids: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        output_hidden_states: bool = False,
+        output_attentions: bool = False,
+    ) -> _SimpleMaskedLMOutput:
+        bsz, seqlen = input_ids.shape
+        if sequence_ids is None:
+            if attention_mask is not None:
+                valid = attention_mask.bool()
+            else:
+                valid = input_ids != self.pad_token_id
+            sequence_ids = torch.where(
+                valid,
+                torch.zeros_like(input_ids),
+                torch.full_like(input_ids, -1),
+            )
+        if within_seq_position_ids is None:
+            pos_base = torch.arange(seqlen, device=input_ids.device, dtype=torch.long).unsqueeze(0).expand(bsz, seqlen)
+            within_seq_position_ids = torch.where(sequence_ids >= 0, pos_base, torch.full_like(pos_base, -1))
+        if global_position_ids is None:
+            global_position_ids = within_seq_position_ids
+
+        valid_tok = sequence_ids >= 0
+        seq_q = sequence_ids[:, None, :, None]
+        seq_k = sequence_ids[:, None, None, :]
+        valid_pair = valid_tok[:, None, :, None] & valid_tok[:, None, None, :]
+        within_mask_4d = (seq_q == seq_k) & valid_pair
+        # Block-causal global attention: homolog m attends to homologs 0..m; query (last) attends to all homologs + itself
+        global_mask_4d = (seq_q >= seq_k) & valid_pair
+
+        x = self.model.embed_tokens(input_ids) + self.model.embed_seq_id(sequence_ids.clamp_min(0))
+        x = torch.where(valid_tok.unsqueeze(-1), x, torch.zeros_like(x))
+
+        h_states: list[torch.Tensor] | None = [x] if output_hidden_states else None
+        attns: list[torch.Tensor] | None = [] if output_attentions else None
+        for layer in self.model.layers:
+            x, aw = layer(
+                x,
+                within_seq_position_ids=within_seq_position_ids,
+                global_position_ids=global_position_ids,
+                within_mask_4d=within_mask_4d,
+                global_mask_4d=global_mask_4d,
+                output_attentions=output_attentions,
+            )
+            if h_states is not None:
+                h_states.append(x)
+            if attns is not None and aw is not None:
+                attns.append(aw)
+        x_norm = self.model.norm(x)
+        if h_states is not None:
+            h_states[-1] = x_norm
+        logits = self.mlm_head(x_norm)
+        return _SimpleMaskedLMOutput(
+            logits=logits,
+            hidden_states=tuple(h_states) if h_states is not None else None,
+            attentions=tuple(attns) if attns is not None else None,
+        )
+
+
+def _permute_homolog_sequences(
+    homologs_per_record: Sequence[Sequence[str]],
+    seed: int,
+) -> list[list[str]]:
+    """Permute amino-acid order within each homolog independently (length- & composition-matched null control)."""
+    rng = np.random.default_rng(int(seed))
+    out: list[list[str]] = []
+    for hom_list in homologs_per_record:
+        shuf_row: list[str] = []
+        for h in hom_list:
+            clean = h.replace("-", "").strip().upper()
+            if len(clean) > 1:
+                perm = rng.permutation(len(clean))
+                cand = "".join(clean[int(i)] for i in perm)
+                if cand == clean and len(set(clean)) > 1:
+                    cand = clean[1:] + clean[:1]
+                shuf_row.append(cand)
+            else:
+                shuf_row.append(clean)
+        out.append(shuf_row)
+    return out
+
+
+class ProfluentE1OpenEvaluator(OpenModelAuditEvaluator):
+    """Evaluates Profluent E1 (150M/300M/600M) in both 0-Homolog Pure-Sequence Mode and K-Homolog Context Mode."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str,
+        model: ProfluentE1ForMaskedLM,
+        vocab: Mapping[str, int] = PROFLUENT_E1_VOCAB,
+        max_residues: int = 1024,
+        max_context_tokens: int = 8192,
+        default_k_homologs: int = 4,
+        device: str = "cpu",
+        dtype: str = "float32",
+        extra_metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        pcounts = count_model_parameters(model)
+        super().__init__(
+            model_id=model_id,
+            family_kind="mlm",
+            primary_readout="mlm_15",
+            n_params_total=pcounts["n_params_total"],
+            n_params_emb=pcounts["n_params_emb"],
+            n_params_non_emb=pcounts["n_params_non_emb"],
+            n_non_embedding_params_total=pcounts["n_non_embedding_params_total"],
+            n_non_embedding_params_active=pcounts["n_non_embedding_params_active"],
+            device=device,
+            dtype=dtype,
+            supports_sequence_splits=True,
+            supports_3d_panel=False,
+            supports_3d_ablation=False,
+            supports_msa_panel=True,
+            extra_metadata={
+                "architecture": "profluent_e1",
+                "readout_protocol": "mlm_aa20_e1_pure_and_homolog",
+                "default_k_homologs": int(default_k_homologs),
+                **(dict(extra_metadata) if extra_metadata else {}),
+            },
+        )
+        self.model = model
+        self.vocab = {str(k): int(v) for k, v in vocab.items()}
+        self.pad_id = int(self.vocab["<pad>"])
+        self.bos_id = int(self.vocab["<bos>"])
+        self.eos_id = int(self.vocab["<eos>"])
+        self.tag1_id = int(self.vocab["1"])
+        self.tag2_id = int(self.vocab["2"])
+        self.mask_id = int(self.vocab["?"])
+        self.aa20_ids = _validate_aa20_ids([self.vocab.get(aa) for aa in AA20], self.vocab.get("X"), model_id)
+        self.aa20_ids_t = torch.as_tensor(self.aa20_ids, dtype=torch.long, device=self._runtime_device())
+        self.aa_to_id = {aa: tid for aa, tid in zip(AA20, self.aa20_ids)}
+        self.max_residues = int(max_residues)
+        self.max_context_tokens = int(max_context_tokens)
+        self.default_k_homologs = int(default_k_homologs)
+
+        # Delegate 0-homolog Pure-Sequence evaluation cleanly while preserving exact [<bos>, 1, *seq, 2, <eos>] wrap!
+        def _pure_seq_forward(inner_ids: torch.Tensor, inner_attn: torch.Tensor) -> torch.Tensor:
+            bsz, inner_t = inner_ids.shape
+            dev = inner_ids.device
+            full_inp = torch.full((bsz, inner_t + 2), self.pad_id, dtype=torch.long, device=dev)
+            within_p = torch.full((bsz, inner_t + 2), -1, dtype=torch.long, device=dev)
+            seq_ids = torch.full((bsz, inner_t + 2), -1, dtype=torch.long, device=dev)
+            lengths = inner_attn.sum(dim=1).tolist()
+            for r_i, v_len in enumerate(lengths):
+                vl = int(v_len)
+                if vl <= 0:
+                    continue
+                tot_l = vl + 2
+                full_inp[r_i, 0] = self.bos_id
+                full_inp[r_i, 1 : 1 + vl] = inner_ids[r_i, :vl]
+                full_inp[r_i, 1 + vl] = self.eos_id
+                within_p[r_i, :tot_l] = torch.arange(tot_l, dtype=torch.long, device=dev)
+                seq_ids[r_i, :tot_l] = 0
+            out = self.model(
+                input_ids=full_inp,
+                within_seq_position_ids=within_p,
+                global_position_ids=within_p,
+                sequence_ids=seq_ids,
+            )
+            return out.logits[:, 1 : 1 + inner_t, :].float()
+
+        self._pure_seq_eval = MaskedLMOpenEvaluator(
+            model_id=model_id,
+            model=model,
+            aa20_ids=self.aa20_ids,
+            mask_id=self.mask_id,
+            pad_id=self.pad_id,
+            cls_id=self.tag1_id,
+            eos_id=self.tag2_id,
+            family_kind="mlm",
+            primary_readout="mlm_15",
+            max_residues=self.max_residues,
+            device=device,
+            dtype=dtype,
+            forward_fn=_pure_seq_forward,
+        )
+
+    def _select_homolog_tokens(self, query_len: int, homologs: Sequence[str], k_homologs: int) -> list[list[int]]:
+        """Encode up to ``k_homologs`` unaligned homologs within ``max_context_tokens``."""
+        if k_homologs <= 0 or not homologs:
+            return []
+        budget = max(query_len + 8, self.max_context_tokens) - (query_len + 4)
+        selected: list[list[int]] = []
+        used = 0
+        for raw_h in homologs:
+            if len(selected) >= int(k_homologs):
+                break
+            clean = "".join(ch for ch in raw_h.strip().upper() if ch != "-" and ch.isalpha())
+            if not clean:
+                continue
+            clean = clean[: self.max_residues]
+            enc = encode_e1_single_sequence(clean, self.vocab)
+            if used + len(enc) > budget:
+                rem = budget - used - 4
+                if rem >= 16:
+                    enc = encode_e1_single_sequence(clean[:rem], self.vocab)
+                else:
+                    break
+            selected.append(enc)
+            used += len(enc)
+        return selected
+
+    def evaluate_sequence_split(
+        self,
+        records: Sequence[AuditSequenceRecord],
+        *,
+        batch_size: int = 16,
+        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+        n_loo_probes: int = DEFAULT_LOO_PROBES,
+        n_mdm_strata: int = DEFAULT_MDM_STRATA,
+        eval_seed: int = 20261129,
+        max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
+        rank: int | None = None,
+        world_size: int | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        return self._pure_seq_eval.evaluate_sequence_split(
+            records,
+            batch_size=batch_size,
+            n_mlm15_draws=n_mlm15_draws,
+            n_loo_probes=n_loo_probes,
+            n_mdm_strata=n_mdm_strata,
+            eval_seed=eval_seed,
+            max_calibration_positions=max_calibration_positions,
+            calibration_context=calibration_context,
+            rank=rank,
+            world_size=world_size,
+        )
+
+    @torch.no_grad()
+    def _eval_e1_homolog_arm(
+        self,
+        records: Sequence[Any],
+        seqs: Sequence[str],
+        homologs_per_record: Sequence[Sequence[str]],
+        *,
+        k_homologs: int,
+        batch_size: int,
+        n_mlm15_draws: int,
+        n_loo_probes: int,
+        n_mdm_strata: int,
+        eval_seed: int,
+        max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
+        seed_prefix: str = "e1_homolog",
+        ctx: EvalDistContext | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        if not seqs:
+            return {
+                "mlm_15": _summarize_seq_bits([], []),
+                "loo": _summarize_seq_bits([], []),
+                "mdm_16": _summarize_seq_bits([], []),
+            }
+        eff_ctx = resolve_eval_dist_context() if ctx is None else ctx
+        dev = self._runtime_device()
+        aa20_t = self.aa20_ids_t.to(dev)
+        bs = max(1, int(batch_size))
+        trunc_seqs = [s[: self.max_residues] for s in seqs]
+        seq_lens = [len(s) for s in trunc_seqs]
+        aa20_temps = (calibration_context or {}).get("aa20_temperatures") or {}
+        stratum_temps = (calibration_context or {}).get("mdm_stratum_temperatures")
+
+        canon_batches = build_canonical_batches(len(trunc_seqs), bs)
+        my_batches = stripe_canonical_batches(canon_batches, rank=eff_ctx.rank, world_size=eff_ctx.world_size)
+        local_mask_ids = sorted({int(k) for cb in my_batches for k in cb.indices})
+        local_loo_ids = list(range(eff_ctx.rank, len(trunc_seqs), eff_ctx.world_size))
+        all_local_ids = sorted(set(local_mask_ids) | set(local_loo_ids))
+
+        hom_enc_map: dict[int, list[list[int]]] = {
+            i: self._select_homolog_tokens(seq_lens[i], homologs_per_record[i], k_homologs)
+            for i in all_local_ids
+        }
+        query_enc_map: dict[int, list[int]] = {
+            i: encode_e1_single_sequence(trunc_seqs[i], self.vocab) for i in all_local_ids
+        }
+
+        def _run_mask_mode(mode: str, n_steps: int) -> dict[str, Any]:
+            seq_step_bits: dict[int, list[float]] = {i: [] for i in local_mask_ids}
+            seq_z_parts: dict[int, list[np.ndarray]] = {i: [] for i in local_mask_ids}
+            seq_y_parts: dict[int, list[np.ndarray]] = {i: [] for i in local_mask_ids}
+
+            with _precision_ctx(str(dev), self.dtype):
+                for step in range(n_steps):
+                    for cb in my_batches:
+                        batch_seq_ids = [int(k) for k in cb.indices]
+                        packed_items: list[list[list[int]]] = []
+                        pos_list: list[np.ndarray] = []
+                        for seq_i in batch_seq_ids:
+                            L = seq_lens[seq_i]
+                            if mode == "mlm_15":
+                                m = deterministic_fixed_rate_mask(
+                                    seq_i, L, draw_idx=step, mask_rate=0.15, eval_seed=eval_seed + 100
+                                )
+                            else:
+                                m, _mc, _u = deterministic_mdm_stratum_mask(
+                                    seq_i, L, stratum=step, n_strata=n_steps, eval_seed=eval_seed
+                                )
+                            pos = np.flatnonzero(m)
+                            q_toks = list(query_enc_map[seq_i])
+                            for p in pos:
+                                q_toks[2 + int(p)] = self.mask_id
+                            packed_items.append([*hom_enc_map[seq_i], q_toks])
+                            pos_list.append(pos)
+
+                        inp, w_pos, g_pos, s_ids, q_offsets = prepare_e1_multiseq_batch(
+                            packed_items, pad_id=self.pad_id, device=dev
+                        )
+                        logits = self.model(
+                            input_ids=inp,
+                            within_seq_position_ids=w_pos,
+                            global_position_ids=g_pos,
+                            sequence_ids=s_ids,
+                        ).logits.float()
+
+                        for row_i, seq_i in enumerate(batch_seq_ids):
+                            pos = pos_list[row_i]
+                            q_off = q_offsets[row_i]
+                            tok_idx = torch.as_tensor(q_off + pos, dtype=torch.long, device=dev)
+                            z20 = aa20_restricted_logits(logits[row_i].index_select(0, tok_idx), aa20_t)
+                            y_np = np.asarray([AA20_INDEX[trunc_seqs[seq_i][int(p)]] for p in pos], dtype=np.int64)
+                            y_t = torch.as_tensor(y_np, dtype=torch.long, device=dev)
+                            ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
+                            seq_step_bits[seq_i].append(float(ce_bits.mean().item()))
+                            seq_z_parts[seq_i].append(z20.detach().cpu().numpy())
+                            seq_y_parts[seq_i].append(y_np)
+
+            local_pairs = [
+                (seq_i, (seq_step_bits[seq_i], seq_z_parts[seq_i], seq_y_parts[seq_i]))
+                for seq_i in local_mask_ids
+            ]
+            gathered = gather_indexed_objects(local_pairs, is_distributed=eff_ctx.is_distributed)
+            res: dict[str, Any] | None = None
+            if eff_ctx.is_rank0:
+                cal_buf = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 17)
+                stratum_weighted_sum = np.zeros(n_steps, dtype=np.float64)
+                stratum_res_sum = np.zeros(n_steps, dtype=np.float64)
+                stratum_mask_frac_sum = np.zeros(n_steps, dtype=np.float64)
+                per_s_cap = max(2048, int(max_calibration_positions) // max(1, n_steps))
+                stratum_cal_bufs = (
+                    [_CalibrationBuffer(max_positions=per_s_cap, seed=eval_seed + 320 + s) for s in range(n_steps)]
+                    if mode == "mdm_16"
+                    else None
+                )
+                final_bits: list[float] = []
+                all_z_parts: list[list[np.ndarray]] = []
+                all_y_parts: list[list[np.ndarray]] = []
+                for seq_i, (s_bits, z_list, y_list) in gathered:
+                    L = seq_lens[seq_i]
+                    final_bits.append(float(np.mean(s_bits)))
+                    all_z_parts.append(z_list)
+                    all_y_parts.append(y_list)
+                    for step in range(n_steps):
+                        h_val = float(s_bits[step])
+                        z_np = z_list[step]
+                        y_np = y_list[step]
+                        if mode == "mdm_16" and stratum_cal_bufs is not None:
+                            stratum_weighted_sum[step] += h_val * float(L)
+                            stratum_res_sum[step] += float(L)
+                            stratum_mask_frac_sum[step] += (float(len(y_np)) / float(L)) * float(L)
+                            stratum_cal_bufs[step].add(
+                                z_np, y_np, weights=np.full(len(y_np), float(L) / float(len(y_np)), dtype=np.float64)
+                            )
+                        w_site = np.full(len(y_np), float(L) / float(n_steps * len(y_np)), dtype=np.float64)
+                        cal_buf.add(z_np, y_np, weights=w_site)
+                z, y, w = cal_buf.finalize()
+                res = _summarize_seq_bits(
+                    final_bits,
+                    seq_lens,
+                    logits_20=z,
+                    targets_20=y,
+                    weights=w,
+                    transferred_temperature=aa20_temps.get(mode),
+                    readout_protocol=f"{mode}_aa20",
+                )
+                eff_t = float(res["optimal_temperature"])
+                if math.isfinite(eff_t):
+                    seq_cal_rates = np.asarray(
+                        [
+                            float(
+                                np.mean(
+                                    [
+                                        float(per_position_aa20_bits_at_temperature(zk, yk, eff_t).mean())
+                                        for zk, yk in zip(all_z_parts[i], all_y_parts[i])
+                                    ]
+                                )
+                            )
+                            for i in range(len(trunc_seqs))
+                        ],
+                        dtype=np.float64,
+                    )
+                    l_arr = np.asarray(seq_lens, dtype=np.float64)
+                    b_arr = np.asarray(final_bits, dtype=np.float64)
+                    boot = compute_split_cluster_bootstrap(
+                        records,
+                        b_arr * l_arr,
+                        l_arr,
+                        seq_cal_bits=seq_cal_rates * l_arr,
+                        seed_tag=f"{self.model_id}:{seed_prefix}:{mode}",
+                    )
+                    res["n_clusters"] = int(boot["n_clusters"])
+                    res["bootstrap"] = {
+                        "bits_per_res": boot["bits_per_res"],
+                        "calibrated_bits_per_res": boot["calibrated_bits_per_res"],
+                        "delta_cal_bits": boot["delta_cal_bits"],
+                    }
+                    res["_replicates_raw"] = boot["_replicates_raw"]
+                    res["_replicates_cal"] = boot["_replicates_cal"]
+                    res["_seq_raw_total_bits"] = b_arr * l_arr
+                    res["_seq_cal_total_bits"] = seq_cal_rates * l_arr
+                    res["_seq_weights"] = l_arr
+                if mode == "mdm_16" and stratum_cal_bufs is not None:
+                    curve, extra_ood, fitted_t_s = _finalize_mdm_stratum_curve(
+                        stratum_weighted_sum,
+                        stratum_res_sum,
+                        stratum_mask_frac_sum,
+                        stratum_cal_buffers=stratum_cal_bufs,
+                        transferred_stratum_temperatures=stratum_temps,
+                    )
+                    res["n_strata"] = int(n_steps)
+                    res["stratum_curve"] = curve
+                    res.update(extra_ood)
+                    res["_stratum_temperatures"] = fitted_t_s
+                else:
+                    res["n_draws"] = int(n_steps)
+            return broadcast_object_from_rank0(res, is_distributed=eff_ctx.is_distributed)
+
+        loo_local_pairs: list[tuple[int, tuple[float, np.ndarray, np.ndarray, int]]] = []
+        with _precision_ctx(str(dev), self.dtype):
+            for seq_i in local_loo_ids:
+                seq = trunc_seqs[seq_i]
+                L = len(seq)
+                probes = deterministic_loo_positions(seq_i, L, n_probes=n_loo_probes, eval_seed=eval_seed + 200)
+                hom_toks = hom_enc_map[seq_i]
+                base_q = query_enc_map[seq_i]
+                site_bits: list[float] = []
+                z_chunks: list[np.ndarray] = []
+                y_chunks: list[np.ndarray] = []
+                for start in range(0, len(probes), bs):
+                    chunk = probes[start : start + bs]
+                    packed_chunk: list[list[list[int]]] = []
+                    for p in chunk:
+                        qt = list(base_q)
+                        qt[2 + int(p)] = self.mask_id
+                        packed_chunk.append([*hom_toks, qt])
+                    inp, w_pos, g_pos, s_ids, q_offsets = prepare_e1_multiseq_batch(
+                        packed_chunk, pad_id=self.pad_id, device=dev
+                    )
+                    logits = self.model(
+                        input_ids=inp,
+                        within_seq_position_ids=w_pos,
+                        global_position_ids=g_pos,
+                        sequence_ids=s_ids,
+                    ).logits.float()
+                    rows_idx = torch.arange(len(chunk), device=dev)
+                    cols_idx = torch.as_tensor(
+                        [q_offsets[r_i] + int(p) for r_i, p in enumerate(chunk)], dtype=torch.long, device=dev
+                    )
+                    z20 = aa20_restricted_logits(logits[rows_idx, cols_idx, :], aa20_t)
+                    y_np = np.asarray([AA20_INDEX[seq[int(p)]] for p in chunk], dtype=np.int64)
+                    y_t = torch.as_tensor(y_np, dtype=torch.long, device=dev)
+                    ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
+                    site_bits.extend(ce_bits.detach().cpu().tolist())
+                    z_chunks.append(z20.detach().cpu().numpy())
+                    y_chunks.append(y_np)
+                loo_local_pairs.append(
+                    (
+                        seq_i,
+                        (
+                            float(np.mean(site_bits)),
+                            np.concatenate(z_chunks, axis=0),
+                            np.concatenate(y_chunks, axis=0),
+                            int(len(probes)),
+                        ),
+                    )
+                )
+
+        loo_gathered = gather_indexed_objects(loo_local_pairs, is_distributed=eff_ctx.is_distributed)
+        loo_res: dict[str, Any] | None = None
+        if eff_ctx.is_rank0:
+            loo_bits: list[float] = []
+            loo_z_seq: list[np.ndarray] = []
+            loo_y_seq: list[np.ndarray] = []
+            loo_cal = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 37)
+            for seq_i, (bit_i, z_cat, y_cat, n_p_i) in loo_gathered:
+                L = seq_lens[seq_i]
+                loo_bits.append(bit_i)
+                loo_z_seq.append(z_cat)
+                loo_y_seq.append(y_cat)
+                w_seq = np.full(len(y_cat), float(L) / float(n_p_i), dtype=np.float64)
+                loo_cal.add(z_cat, y_cat, weights=w_seq)
+            zl, yl, wl = loo_cal.finalize()
+            loo_res = _summarize_seq_bits(
+                loo_bits,
+                seq_lens,
+                logits_20=zl,
+                targets_20=yl,
+                weights=wl,
+                records=records,
+                per_seq_z20=loo_z_seq,
+                per_seq_y20=loo_y_seq,
+                transferred_temperature=aa20_temps.get("loo"),
+                readout_protocol="loo_aa20",
+                seed_tag=f"{self.model_id}:{seed_prefix}:loo",
+            )
+            loo_res["n_probes_per_seq"] = int(n_loo_probes)
+        loo_res = broadcast_object_from_rank0(loo_res, is_distributed=eff_ctx.is_distributed)
+        return {
+            "mlm_15": _run_mask_mode("mlm_15", int(n_mlm15_draws)),
+            "loo": loo_res,
+            "mdm_16": _run_mask_mode("mdm_16", int(n_mdm_strata)),
+        }
+
+    def evaluate_homolog_records(
+        self,
+        records: Sequence[Any],
+        homologs_per_record: Sequence[Sequence[str]],
+        *,
+        k_homologs: int | None = None,
+        batch_size: int = 8,
+        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+        n_loo_probes: int = DEFAULT_LOO_PROBES,
+        n_mdm_strata: int = DEFAULT_MDM_STRATA,
+        eval_seed: int = 20261129,
+        include_shuffled_control: bool = True,
+        rank: int | None = None,
+        world_size: int | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate paired 0-homolog vs K-homolog (default K=4) + shuffled-homolog control ($b_{\\mathrm{ext}}(Z_{\\mathrm{hom}})$)."""
+        if len(records) != len(homologs_per_record):
+            raise ValueError(f"records ({len(records)}) != homologs_per_record ({len(homologs_per_record)})")
+        ctx = resolve_eval_dist_context(rank, world_size)
+        eff_k = self.default_k_homologs if k_homologs is None else int(k_homologs)
+        seqs = [str(r.sequence if hasattr(r, "sequence") else r["sequence"]) for r in records]
+        empty_homs: list[list[str]] = [[] for _ in seqs]
+
+        uncond = self._eval_e1_homolog_arm(
+            records,
+            seqs,
+            empty_homs,
+            k_homologs=0,
+            batch_size=batch_size,
+            n_mlm15_draws=n_mlm15_draws,
+            n_loo_probes=n_loo_probes,
+            n_mdm_strata=n_mdm_strata,
+            eval_seed=eval_seed,
+            seed_prefix="homolog_k0",
+            ctx=ctx,
+        )
+        cond = self._eval_e1_homolog_arm(
+            records,
+            seqs,
+            homologs_per_record,
+            k_homologs=eff_k,
+            batch_size=batch_size,
+            n_mlm15_draws=n_mlm15_draws,
+            n_loo_probes=n_loo_probes,
+            n_mdm_strata=n_mdm_strata,
+            eval_seed=eval_seed,
+            seed_prefix=f"homolog_k{eff_k}",
+            ctx=ctx,
+        )
+        shuf_res: dict[str, Any] | None = None
+        if include_shuffled_control and eff_k > 0 and len(records) > 0:
+            shuf_homs = _permute_homolog_sequences(homologs_per_record, eval_seed + 888)
+            shuf_res = self._eval_e1_homolog_arm(
+                records,
+                seqs,
+                shuf_homs,
+                k_homologs=eff_k,
+                batch_size=batch_size,
+                n_mlm15_draws=n_mlm15_draws,
+                n_loo_probes=n_loo_probes,
+                n_mdm_strata=n_mdm_strata,
+                eval_seed=eval_seed,
+                seed_prefix=f"homolog_shuf_k{eff_k}",
+                ctx=ctx,
+            )
+
+        out: dict[str, Any] | None = None
+        if ctx.is_rank0:
+            def _paired_b_ext(c_map: Mapping[str, Any], b_map: Mapping[str, Any], label: str) -> dict[str, Any]:
+                res_m: dict[str, Any] = {}
+                for r_key in ("mlm_15", "loo", "mdm_16"):
+                    cn = c_map[r_key]
+                    bn = b_map[r_key]
+                    if "_seq_raw_total_bits" in cn and "_seq_raw_total_bits" in bn:
+                        res_m[r_key] = compute_paired_b_ext_with_bootstrap(
+                            records,
+                            cn["_seq_raw_total_bits"],
+                            bn["_seq_raw_total_bits"],
+                            cn["_seq_weights"],
+                            conditioned_cal_seq_bits=cn.get("_seq_cal_total_bits"),
+                            baseline_cal_seq_bits=bn.get("_seq_cal_total_bits"),
+                            seed_tag=f"{self.model_id}:{label}:{r_key}",
+                        )
+                    else:
+                        res_m[r_key] = compute_multitrack_b_ext(cn["bits_per_res"], h_unconditioned=bn["bits_per_res"])
+                return res_m
+
+            b_vs_empty = _paired_b_ext(cond, uncond, f"hom_k{eff_k}_vs_empty")
+            out = {
+                "k_homologs": int(eff_k),
+                "unconditioned_null_Z": uncond,
+                "conditioned_homolog": cond,
+                "b_ext": b_vs_empty,
+                "b_ext_vs_empty": b_vs_empty,
+            }
+            if shuf_res is not None:
+                out["shuffled_homolog"] = shuf_res
+                out["b_ext_vs_shuffled"] = _paired_b_ext(cond, shuf_res, f"hom_k{eff_k}_vs_shuf")
+        return broadcast_object_from_rank0(out, is_distributed=ctx.is_distributed)
+
+    def evaluate_msa_panel(
+        self,
+        msa_records: Sequence[Any],
+        *,
+        batch_size: int = 8,
+        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+        eval_seed: int = 20261129,
+        max_calibration_positions: int = 65_536,
+    ) -> dict[str, Any]:
+        del max_calibration_positions
+        homs = [list(getattr(r, "homolog_aligned", None) or getattr(r, "homologs", ())) for r in msa_records]
+        return self.evaluate_homolog_records(
+            msa_records,
+            homs,
+            k_homologs=self.default_k_homologs,
+            batch_size=batch_size,
+            n_mlm15_draws=n_mlm15_draws,
+            eval_seed=eval_seed,
+        )
+
+
+def _load_profluent_e1_evaluator(
+    model_spec: str,
+    ckpt_dir: Path,
+    *,
+    device: str,
+    dtype: str,
+) -> ProfluentE1OpenEvaluator:
+    dtype_name, torch_dt = _resolve_torch_dtype(dtype)
+    if str(device).startswith("cpu") and torch_dt == torch.float16:
+        dtype_name, torch_dt = "float32", torch.float32
+    cfg = _read_config_json(ckpt_dir)
+    raw_sd = _load_raw_state_dict_from_dir(ckpt_dir)
+    # _load_raw_state_dict_from_dir strips leading "model." wrapper prefixes; restore "model." on backbone keys!
+    restored_sd: dict[str, torch.Tensor] = {}
+    for k, v in raw_sd.items():
+        if k.startswith(("embed_tokens.", "embed_seq_id.", "layers.", "norm.")):
+            restored_sd["model." + k] = v
+        else:
+            restored_sd[k] = v
+    model = ProfluentE1ForMaskedLM.from_config_dict(cfg)
+    model.load_state_dict(restored_sd, strict=True)
+    model = model.to(device=device, dtype=torch_dt).eval()
+    model.requires_grad_(False)
+    del raw_sd, restored_sd
+
+    vocab = dict(PROFLUENT_E1_VOCAB)
+    tok_json = ckpt_dir / "tokenizer.json"
+    if tok_json.is_file():
+        try:
+            tok_data = json.loads(tok_json.read_text(encoding="utf-8"))
+            loaded_v = (tok_data.get("model") or {}).get("vocab")
+            if isinstance(loaded_v, Mapping) and len(loaded_v) >= 25:
+                vocab = {str(k): int(v) for k, v in loaded_v.items()}
+        except Exception:
+            pass
+    return ProfluentE1OpenEvaluator(
+        model_id=model_spec,
+        model=model,
+        vocab=vocab,
+        max_residues=1024,
+        max_context_tokens=min(int(cfg.get("max_position_embeddings", 8192)), 8192),
+        device=device,
+        dtype=dtype_name,
+        extra_metadata={
+            "checkpoint_dir": str(ckpt_dir),
+            "backend": "pure_pytorch_sdpa",
+        },
+    )
+
+
+# --- 3. ProSST (ProSST-2048 & ProSST-Foldseek) + Pure-PyTorch GVP Structure Quantizer ---
+
+
+def _prosst_norm_no_nan(
+    x: torch.Tensor,
+    axis: int = -1,
+    keepdims: bool = False,
+    eps: float = 1e-8,
+    sqrt: bool = True,
+) -> torch.Tensor:
+    out = torch.clamp(torch.sum(torch.square(x), dim=axis, keepdim=keepdims), min=eps)
+    return torch.sqrt(out) if sqrt else out
+
+
+def _prosst_tuple_sum(*args: tuple[torch.Tensor, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        sum(a[0] for a in args),  # type: ignore[return-value]
+        sum(a[1] for a in args),  # type: ignore[return-value]
+    )
+
+
+def _prosst_tuple_cat(*args: tuple[torch.Tensor, torch.Tensor], dim: int = -1) -> tuple[torch.Tensor, torch.Tensor]:
+    dim %= len(args[0][0].shape)
+    s_args, v_args = zip(*args)
+    return torch.cat(list(s_args), dim=dim), torch.cat(list(v_args), dim=dim)
+
+
+def _prosst_merge(s: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    v_flat = torch.reshape(v, v.shape[:-2] + (3 * v.shape[-2],))
+    return torch.cat([s, v_flat], dim=-1)
+
+
+def _prosst_split(x: torch.Tensor, nv: int) -> tuple[torch.Tensor, torch.Tensor]:
+    v = torch.reshape(x[..., -3 * nv :], x.shape[:-1] + (nv, 3))
+    s = x[..., : -3 * nv]
+    return s, v
+
+
+class _ProSSTGVP(nn.Module):
+    """Pure-PyTorch GVP matching ``prosst.structure.encoder.layer.GVP`` state_dict keys (``AE.pt``)."""
+
+    def __init__(
+        self,
+        in_dims: tuple[int, int],
+        out_dims: tuple[int, int],
+        h_dim: int | None = None,
+        activations: tuple[Any, Any] = (F.relu, torch.sigmoid),
+        vector_gate: bool = False,
+    ) -> None:
+        super().__init__()
+        self.si, self.vi = int(in_dims[0]), int(in_dims[1])
+        self.so, self.vo = int(out_dims[0]), int(out_dims[1])
+        self.vector_gate = bool(vector_gate)
+        if self.vi:
+            self.h_dim = int(h_dim) if h_dim is not None else max(self.vi, self.vo)
+            self.wh = nn.Linear(self.vi, self.h_dim, bias=False)
+            self.ws = nn.Linear(self.h_dim + self.si, self.so)
+            if self.vo:
+                self.wv = nn.Linear(self.h_dim, self.vo, bias=False)
+                if self.vector_gate:
+                    self.wsv = nn.Linear(self.so, self.vo)
+        else:
+            self.ws = nn.Linear(self.si, self.so)
+        self.scalar_act, self.vector_act = activations
+        self.dummy_param = nn.Parameter(torch.empty(0))
+
+    def forward(self, x: Any) -> Any:
+        if self.vi:
+            s, v = x
+            v_t = torch.transpose(v, -1, -2)
+            vh = self.wh(v_t)
+            vn = _prosst_norm_no_nan(vh, axis=-2)
+            s = self.ws(torch.cat([s, vn], dim=-1))
+            if self.vo:
+                v_out = torch.transpose(self.wv(vh), -1, -2)
+                if self.vector_gate:
+                    gate = self.wsv(self.vector_act(s)) if self.vector_act is not None else self.wsv(s)
+                    v_out = v_out * torch.sigmoid(gate).unsqueeze(-1)
+                elif self.vector_act is not None:
+                    v_out = v_out * self.vector_act(_prosst_norm_no_nan(v_out, axis=-1, keepdims=True))
+        else:
+            s = self.ws(x)
+            if self.vo:
+                v_out = torch.zeros(s.shape[0], self.vo, 3, device=s.device, dtype=s.dtype)
+        if self.scalar_act is not None:
+            s = self.scalar_act(s)
+        return (s, v_out) if self.vo else s
+
+
+class _ProSSTVDropout(nn.Module):
+    def __init__(self, drop_rate: float) -> None:
+        super().__init__()
+        self.drop_rate = float(drop_rate)
+        self.dummy_param = nn.Parameter(torch.empty(0))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x
+
+
+class _ProSSTDropout(nn.Module):
+    def __init__(self, drop_rate: float) -> None:
+        super().__init__()
+        self.sdropout = nn.Dropout(float(drop_rate))
+        self.vdropout = _ProSSTVDropout(float(drop_rate))
+
+    def forward(self, x: Any) -> Any:
+        if isinstance(x, torch.Tensor):
+            return self.sdropout(x)
+        s, v = x
+        return self.sdropout(s), self.vdropout(v)
+
+
+class _ProSSTLayerNorm(nn.Module):
+    def __init__(self, dims: tuple[int, int]) -> None:
+        super().__init__()
+        self.s, self.v = int(dims[0]), int(dims[1])
+        self.scalar_norm = nn.LayerNorm(self.s)
+
+    def forward(self, x: Any) -> Any:
+        if not self.v:
+            return self.scalar_norm(x)
+        s, v = x
+        vn = _prosst_norm_no_nan(v, axis=-1, keepdims=True, sqrt=False)
+        vn = torch.sqrt(torch.mean(vn, dim=-2, keepdim=True))
+        return self.scalar_norm(s), v / vn
+
+
+class _ProSSTGVPConv(nn.Module):
+    """Pure-PyTorch mean-aggregating GVP message passing without ``torch_geometric``."""
+
+    def __init__(
+        self,
+        in_dims: tuple[int, int],
+        out_dims: tuple[int, int],
+        edge_dims: tuple[int, int],
+        n_layers: int = 3,
+        activations: tuple[Any, Any] = (F.relu, torch.sigmoid),
+        vector_gate: bool = False,
+    ) -> None:
+        super().__init__()
+        self.si, self.vi = int(in_dims[0]), int(in_dims[1])
+        self.so, self.vo = int(out_dims[0]), int(out_dims[1])
+        self.se, self.ve = int(edge_dims[0]), int(edge_dims[1])
+        mods: list[nn.Module] = []
+        in_cat = (2 * self.si + self.se, 2 * self.vi + self.ve)
+        if n_layers == 1:
+            mods.append(_ProSSTGVP(in_cat, out_dims, activations=(None, None), vector_gate=vector_gate))
+        else:
+            mods.append(_ProSSTGVP(in_cat, out_dims, activations=activations, vector_gate=vector_gate))
+            for _ in range(n_layers - 2):
+                mods.append(_ProSSTGVP(out_dims, out_dims, activations=activations, vector_gate=vector_gate))
+            mods.append(_ProSSTGVP(out_dims, out_dims, activations=(None, None), vector_gate=vector_gate))
+        self.message_func = nn.Sequential(*mods)
+
+    def forward(
+        self,
+        x: tuple[torch.Tensor, torch.Tensor],
+        edge_index: torch.Tensor,
+        edge_attr: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        x_s, x_v = x
+        n_items = int(x_s.shape[0])
+        out_width = self.so + 3 * self.vo
+        if edge_index.numel() == 0:
+            agg = torch.zeros((n_items, out_width), device=x_s.device, dtype=x_s.dtype)
+            return _prosst_split(agg, self.vo)
+        src_j = edge_index[0]
+        dst_i = edge_index[1]
+        msg_in = _prosst_tuple_cat((x_s[src_j], x_v[src_j]), edge_attr, (x_s[dst_i], x_v[dst_i]))
+        msg_merged = _prosst_merge(*self.message_func(msg_in))
+        agg = torch.zeros((n_items, out_width), device=msg_merged.device, dtype=msg_merged.dtype)
+        agg.index_add_(0, dst_i, msg_merged)
+        deg = torch.zeros((n_items, 1), device=msg_merged.device, dtype=msg_merged.dtype)
+        deg.index_add_(0, dst_i, torch.ones((dst_i.shape[0], 1), device=msg_merged.device, dtype=msg_merged.dtype))
+        agg = agg / deg.clamp_min(1.0)
+        return _prosst_split(agg, self.vo)
+
+
+class _ProSSTGVPConvLayer(nn.Module):
+    def __init__(
+        self,
+        item_dims: tuple[int, int],
+        edge_dims: tuple[int, int],
+        n_message: int = 3,
+        n_feedforward: int = 2,
+        drop_rate: float = 0.1,
+        activations: tuple[Any, Any] = (F.relu, torch.sigmoid),
+        vector_gate: bool = False,
+    ) -> None:
+        super().__init__()
+        self.conv = _ProSSTGVPConv(
+            item_dims, item_dims, edge_dims, n_layers=n_message, activations=activations, vector_gate=vector_gate
+        )
+        self.norm = nn.ModuleList([_ProSSTLayerNorm(item_dims) for _ in range(2)])
+        self.dropout = nn.ModuleList([_ProSSTDropout(drop_rate) for _ in range(2)])
+        ff_mods: list[nn.Module] = []
+        if n_feedforward == 1:
+            ff_mods.append(_ProSSTGVP(item_dims, item_dims, activations=(None, None), vector_gate=vector_gate))
+        else:
+            hid_dims = (4 * item_dims[0], 2 * item_dims[1])
+            ff_mods.append(_ProSSTGVP(item_dims, hid_dims, activations=activations, vector_gate=vector_gate))
+            for _ in range(n_feedforward - 2):
+                ff_mods.append(_ProSSTGVP(hid_dims, hid_dims, activations=activations, vector_gate=vector_gate))
+            ff_mods.append(_ProSSTGVP(hid_dims, item_dims, activations=(None, None), vector_gate=vector_gate))
+        self.ff_func = nn.Sequential(*ff_mods)
+
+    def forward(
+        self,
+        x: tuple[torch.Tensor, torch.Tensor],
+        edge_index: torch.Tensor,
+        edge_attr: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        dh = self.conv(x, edge_index, edge_attr)
+        x = self.norm[0](_prosst_tuple_sum(x, self.dropout[0](dh)))
+        dh = self.ff_func(x)
+        return self.norm[1](_prosst_tuple_sum(x, self.dropout[1](dh)))
+
+
+class _ProSSTAutoGraphEncoder(nn.Module):
+    """Exact ``AutoGraphEncoder`` matching ``prosst/structure/static/AE.pt``."""
+
+    def __init__(
+        self,
+        item_in_dim: tuple[int, int] = (20, 3),
+        item_h_dim: tuple[int, int] = (256, 32),
+        edge_in_dim: tuple[int, int] = (32, 1),
+        edge_h_dim: tuple[int, int] = (64, 2),
+        num_layers: int = 6,
+        drop_rate: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.W_v = nn.Sequential(
+            _ProSSTLayerNorm(item_in_dim),
+            _ProSSTGVP(item_in_dim, item_h_dim, activations=(None, None)),
+        )
+        self.W_e = nn.Sequential(
+            _ProSSTLayerNorm(edge_in_dim),
+            _ProSSTGVP(edge_in_dim, edge_h_dim, activations=(None, None)),
+        )
+        self.layers = nn.ModuleList(
+            [_ProSSTGVPConvLayer(item_h_dim, edge_h_dim, drop_rate=drop_rate) for _ in range(int(num_layers))]
+        )
+        ns = int(item_h_dim[0])
+        self.W_out = nn.Sequential(
+            _ProSSTLayerNorm(item_h_dim),
+            _ProSSTGVP(item_h_dim, (ns, 0)),
+        )
+        self.dense = nn.Sequential(
+            nn.Linear(ns, 2 * ns),
+            nn.ReLU(inplace=True),
+            nn.Dropout(p=drop_rate),
+            nn.Linear(2 * ns, int(item_in_dim[0])),
+        )
+        self.loss_fn = nn.CrossEntropyLoss()
+
+    def get_embedding(
+        self,
+        h_v: tuple[torch.Tensor, torch.Tensor],
+        edge_index: torch.Tensor,
+        h_e: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        hv = self.W_v(h_v)
+        he = self.W_e(h_e)
+        for layer in self.layers:
+            hv = layer(hv, edge_index, he)
+        return self.W_out(hv)
+
+
+def _prosst_normalize_vec(tensor: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    return torch.nan_to_num(torch.div(tensor, torch.norm(tensor, dim=dim, keepdim=True)))
+
+
+def _prosst_rbf(dist: torch.Tensor, d_min: float = 0.0, d_max: float = 20.0, d_count: int = 16) -> torch.Tensor:
+    d_mu = torch.linspace(d_min, d_max, d_count, device=dist.device, dtype=dist.dtype).view(1, -1)
+    d_sigma = (d_max - d_min) / float(d_count)
+    return torch.exp(-(((dist.unsqueeze(-1) - d_mu) / d_sigma) ** 2))
+
+
+def _prosst_positional_embeddings(edge_index: torch.Tensor, num_embeddings: int = 16) -> torch.Tensor:
+    d = (edge_index[0] - edge_index[1]).to(torch.float32)
+    freq = torch.exp(
+        torch.arange(0, num_embeddings, 2, dtype=torch.float32, device=edge_index.device)
+        * -(math.log(10000.0) / float(num_embeddings))
+    )
+    angles = d.unsqueeze(-1) * freq
+    return torch.cat((torch.cos(angles), torch.sin(angles)), dim=-1)
+
+
+class ProSSTStructureQuantizer:
+    """Pure-PyTorch ``(L, 4, 3)`` ``[N, CA, C, O]`` -> ``0..(K-1)`` ProSST structure token quantizer."""
+
+    def __init__(
+        self,
+        encoder: _ProSSTAutoGraphEncoder,
+        centroids: torch.Tensor,
+        *,
+        max_distance: float = 10.0,
+        max_subgraph_neighbors: int = 40,
+        device: str = "cpu",
+    ) -> None:
+        self.device = torch.device(device)
+        self.encoder = encoder.to(self.device).eval()
+        self.encoder.requires_grad_(False)
+        self.centroids = centroids.detach().to(device=self.device, dtype=torch.float32)
+        self.vocab_size = int(self.centroids.shape[0])
+        self.max_distance = float(max_distance)
+        self.max_subgraph_neighbors = int(max_subgraph_neighbors)
+
+    @classmethod
+    def from_files(
+        cls,
+        ae_pt_path: Path | str,
+        centroids_path: Path | str,
+        *,
+        device: str = "cpu",
+        num_layers: int = 6,
+        item_h_dim: tuple[int, int] = (256, 32),
+        edge_h_dim: tuple[int, int] = (64, 2),
+    ) -> "ProSSTStructureQuantizer":
+        ae_sd = torch.load(str(ae_pt_path), map_location="cpu")
+        if isinstance(ae_sd, Mapping) and "W_v.1.ws.weight" in ae_sd:
+            inferred_ns = int(ae_sd["W_v.1.ws.weight"].shape[0])
+            inferred_nv = int(ae_sd["W_v.1.wv.weight"].shape[0])
+            inferred_es = int(ae_sd["W_e.1.ws.weight"].shape[0])
+            inferred_ev = int(ae_sd["W_e.1.wv.weight"].shape[0])
+            layer_ids = [
+                int(k.split(".")[1])
+                for k in ae_sd
+                if k.startswith("layers.") and len(k.split(".")) > 2 and k.split(".")[1].isdigit()
+            ]
+            inferred_L = max(layer_ids) + 1 if layer_ids else num_layers
+            item_h_dim = (inferred_ns, inferred_nv)
+            edge_h_dim = (inferred_es, inferred_ev)
+            num_layers = inferred_L
+        enc = _ProSSTAutoGraphEncoder(
+            item_in_dim=(20, 3),
+            item_h_dim=item_h_dim,
+            edge_in_dim=(32, 1),
+            edge_h_dim=edge_h_dim,
+            num_layers=num_layers,
+        )
+        enc.load_state_dict(ae_sd, strict=True)
+
+        c_path = Path(centroids_path)
+        if c_path.suffix == ".npy":
+            cent_np = np.load(c_path)
+            centroids = torch.as_tensor(cent_np, dtype=torch.float32)
+        elif c_path.suffix in (".pt", ".pth"):
+            loaded_c = torch.load(str(c_path), map_location="cpu")
+            centroids = (
+                loaded_c["cluster_centers_"] if isinstance(loaded_c, Mapping) else torch.as_tensor(loaded_c)
+            ).to(torch.float32)
+        else:
+            import joblib
+
+            km = joblib.load(str(c_path))
+            centers = getattr(km, "cluster_centers_", km)
+            centroids = torch.as_tensor(np.asarray(centers), dtype=torch.float32)
+        return cls(enc, centroids, device=device)
+
+    @torch.no_grad()
+    def quantize_coords(self, coords_ncaco: np.ndarray | torch.Tensor) -> list[int]:
+        """Quantize ``(L, 4, 3)`` ``[N, CA, C, O]`` coordinates into ``L`` ProSST structure codes ``0..(K-1)``."""
+        coords = (
+            coords_ncaco.detach().to(device="cpu", dtype=torch.float32)
+            if isinstance(coords_ncaco, torch.Tensor)
+            else torch.as_tensor(coords_ncaco, dtype=torch.float32)
+        )
+        if coords.ndim != 3 or coords.shape[1] < 3 or coords.shape[2] != 3:
+            raise ValueError(f"ProSSTStructureQuantizer expects (L, 4, 3) coords, got {tuple(coords.shape)}")
+        seqlen = int(coords.shape[0])
+        if seqlen == 0:
+            return []
+
+        valid_mask = torch.isfinite(coords.sum(dim=(1, 2)))
+        clean_coords = coords.clone()
+        clean_coords[~valid_mask] = float("inf")
+        ca = clean_coords[:, 1, :]  # (L, 3)
+
+        # Orientations & virtual sidechain unit vectors matching prosst/structure/build_graph.py
+        fwd = _prosst_normalize_vec(ca[1:] - ca[:-1])
+        bwd = _prosst_normalize_vec(ca[:-1] - ca[1:])
+        fwd = F.pad(fwd, (0, 0, 0, 1))
+        bwd = F.pad(bwd, (0, 0, 1, 0))
+        orientations = torch.cat([fwd.unsqueeze(-2), bwd.unsqueeze(-2)], dim=-2)
+
+        n_atom, origin, c_atom = clean_coords[:, 0], clean_coords[:, 1], clean_coords[:, 2]
+        c_vec = _prosst_normalize_vec(c_atom - origin)
+        n_vec = _prosst_normalize_vec(n_atom - origin)
+        bisector = _prosst_normalize_vec(c_vec + n_vec)
+        perp = _prosst_normalize_vec(torch.linalg.cross(c_vec, n_vec, dim=-1))
+        sidechain = -bisector * math.sqrt(1.0 / 3.0) - perp * math.sqrt(2.0 / 3.0)
+        full_v = torch.nan_to_num(torch.cat([orientations, sidechain.unsqueeze(-2)], dim=-2))  # (L, 3, 3)
+
+        ca_np = ca.numpy()
+        diff = ca_np[:, None, :] - ca_np[None, :, :]
+        dist_mat = np.linalg.norm(diff, axis=-1)
+        dist_mat[~np.isfinite(dist_mat)] = np.inf
+
+        # Precompute full-graph edge features keyed by (u, v) for < max_distance
+        src_all, dst_all = np.nonzero((dist_mat < self.max_distance) & (~np.eye(seqlen, dtype=bool)))
+        edge_idx_all = torch.as_tensor(np.stack([src_all, dst_all], axis=0), dtype=torch.long)
+        if edge_idx_all.shape[1] > 0:
+            pos_emb = _prosst_positional_embeddings(edge_idx_all)
+            e_vec = ca[edge_idx_all[0]] - ca[edge_idx_all[1]]
+            rbf = _prosst_rbf(e_vec.norm(dim=-1), d_count=16)
+            full_edge_s = torch.nan_to_num(torch.cat([rbf, pos_emb], dim=-1))
+            full_edge_v = torch.nan_to_num(_prosst_normalize_vec(e_vec).unsqueeze(-2))
+        else:
+            full_edge_s = torch.zeros((0, 32), dtype=torch.float32)
+            full_edge_v = torch.zeros((0, 1, 3), dtype=torch.float32)
+        edge_lookup: dict[tuple[int, int], int] = {
+            (int(u), int(v)): idx for idx, (u, v) in enumerate(zip(src_all.tolist(), dst_all.tolist()))
+        }
+
+        # Build L anchor subgraphs (k <= 40 within 10 A) and pack into one batched disjoint graph
+        k_cap = min(50, seqlen)
+        sorted_nbrs = np.argsort(dist_mat, axis=1)[:, :k_cap]
+        batch_v_list: list[torch.Tensor] = []
+        batch_es_list: list[torch.Tensor] = []
+        batch_ev_list: list[torch.Tensor] = []
+        batch_eidx_list: list[torch.Tensor] = []
+        batch_assign_list: list[torch.Tensor] = []
+        v_offset = 0
+
+        for anchor in range(seqlen):
+            cand = [int(j) for j in sorted_nbrs[anchor] if dist_mat[anchor, int(j)] < self.max_distance]
+            if not cand:
+                cand = [anchor]
+            nbrs = sorted(cand[: self.max_subgraph_neighbors])
+            m_sub = len(nbrs)
+            nbr_t = torch.as_tensor(nbrs, dtype=torch.long)
+            batch_v_list.append(full_v[nbr_t])
+            batch_assign_list.append(torch.full((m_sub,), anchor, dtype=torch.long))
+
+            sub_src: list[int] = []
+            sub_dst: list[int] = []
+            feat_ids: list[int] = []
+            for loc_u, orig_u in enumerate(nbrs):
+                for loc_v, orig_v in enumerate(nbrs):
+                    if loc_u == loc_v:
+                        continue
+                    e_id = edge_lookup.get((orig_u, orig_v))
+                    if e_id is not None:
+                        sub_src.append(v_offset + loc_u)
+                        sub_dst.append(v_offset + loc_v)
+                        feat_ids.append(e_id)
+            if feat_ids:
+                f_idx_t = torch.as_tensor(feat_ids, dtype=torch.long)
+                batch_eidx_list.append(torch.as_tensor([sub_src, sub_dst], dtype=torch.long))
+                batch_es_list.append(full_edge_s[f_idx_t])
+                batch_ev_list.append(full_edge_v[f_idx_t])
+            v_offset += m_sub
+
+        tot_v = v_offset
+        b_node_s = torch.zeros((tot_v, 20), dtype=torch.float32, device=self.device)
+        b_node_v = torch.cat(batch_v_list, dim=0).to(self.device)
+        b_assign = torch.cat(batch_assign_list, dim=0).to(self.device)
+        if batch_eidx_list:
+            b_edge_index = torch.cat(batch_eidx_list, dim=1).to(self.device)
+            b_edge_s = torch.cat(batch_es_list, dim=0).to(self.device)
+            b_edge_v = torch.cat(batch_ev_list, dim=0).to(self.device)
+        else:
+            b_edge_index = torch.zeros((2, 0), dtype=torch.long, device=self.device)
+            b_edge_s = torch.zeros((0, 32), dtype=torch.float32, device=self.device)
+            b_edge_v = torch.zeros((0, 1, 3), dtype=torch.float32, device=self.device)
+
+        emb_v = self.encoder.get_embedding((b_node_s, b_node_v), b_edge_index, (b_edge_s, b_edge_v))
+        graph_emb = torch.zeros((seqlen, emb_v.shape[-1]), dtype=torch.float32, device=self.device)
+        graph_emb.index_add_(0, b_assign, emb_v.float())
+        counts = torch.zeros((seqlen, 1), dtype=torch.float32, device=self.device)
+        counts.index_add_(0, b_assign, torch.ones((tot_v, 1), dtype=torch.float32, device=self.device))
+        norm_emb = F.normalize(graph_emb / counts.clamp_min(1.0), p=2, dim=-1)
+        labels = torch.cdist(norm_emb, self.centroids).argmin(dim=-1)
+        return [int(x) for x in labels.detach().cpu().tolist()]
+
+
+class ProSSTOpenEvaluator(OpenModelAuditEvaluator):
+    """Evaluates ProSST-2048 & ProSST-Foldseek in Pure-Sequence Mode ($Z=\\varnothing$) and 3D-Conditioned Mode ($Z_{\\mathrm{3D}}$)."""
+
+    # Canonical ProSST 25-token vocabulary: 0:<pad>, 1:<cls>, 2:<eos>, 3..22:AA20 (alphabetical!), 23:<unk>, 24:<mask>
+    PAD_ID: int = 0
+    CLS_ID: int = 1
+    EOS_ID: int = 2
+    UNK_ID: int = 23
+    MASK_ID: int = 24
+    AA20_IDS: tuple[int, ...] = tuple(range(3, 23))
+
+    def __init__(
+        self,
+        *,
+        model_id: str,
+        model: nn.Module,
+        structure_mode: str = "gvp_2048",  # "gvp_2048" | "foldseek_3di"
+        quantizer: ProSSTStructureQuantizer | None = None,
+        ss_vocab_size: int = 2051,
+        max_residues: int = 1022,
+        device: str = "cpu",
+        dtype: str = "float32",
+        extra_metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        if structure_mode not in ("gvp_2048", "foldseek_3di"):
+            raise ValueError(f"Unsupported ProSST structure_mode={structure_mode!r}")
+        has_3d = structure_mode == "foldseek_3di" or quantizer is not None
+        pcounts = count_model_parameters(model)
+        super().__init__(
+            model_id=model_id,
+            family_kind="mlm",
+            primary_readout="mlm_15",
+            n_params_total=pcounts["n_params_total"],
+            n_params_emb=pcounts["n_params_emb"],
+            n_params_non_emb=pcounts["n_params_non_emb"],
+            n_non_embedding_params_total=pcounts["n_non_embedding_params_total"],
+            n_non_embedding_params_active=pcounts["n_non_embedding_params_active"],
+            device=device,
+            dtype=dtype,
+            supports_sequence_splits=True,
+            supports_3d_panel=has_3d,
+            supports_3d_ablation=has_3d,
+            extra_metadata={
+                "architecture": "prosst",
+                "structure_mode": structure_mode,
+                "ss_vocab_size": int(ss_vocab_size),
+                "has_gvp_quantizer": quantizer is not None,
+                **(dict(extra_metadata) if extra_metadata else {}),
+            },
+        )
+        self.model = model
+        self.structure_mode = structure_mode
+        self.quantizer = quantizer
+        self.ss_vocab_size = int(ss_vocab_size)
+        self.max_residues = int(max_residues)
+        self.aa20_ids = list(self.AA20_IDS)
+        self.aa20_ids_t = torch.as_tensor(self.aa20_ids, dtype=torch.long, device=self._runtime_device())
+        self.aa_to_id = {aa: idx + 3 for idx, aa in enumerate(AA20)}
+
+    def encode_sequence_ids(self, seq: str) -> list[int]:
+        s = seq[: self.max_residues]
+        return [self.CLS_ID, *[self.aa_to_id.get(ch, self.UNK_ID) for ch in s], self.EOS_ID]
+
+    def encode_structure_ids(
+        self,
+        seq_len: int,
+        *,
+        coords: np.ndarray | None = None,
+        three_di_seq: str | None = None,
+        precomputed_codes: Sequence[int] | None = None,
+    ) -> list[int]:
+        """Return ``[1, *shifted_ss_tokens, 2]`` (or ``[1, 0, ..., 0, 2]`` when ``Z = None``)."""
+        eff_len = min(int(seq_len), self.max_residues)
+        if precomputed_codes is not None:
+            shifted = [min(max(int(c) + 3, 3), self.ss_vocab_size - 1) for c in list(precomputed_codes)[:eff_len]]
+            return [self.CLS_ID, *shifted, self.EOS_ID]
+        if self.structure_mode == "foldseek_3di":
+            if three_di_seq is None:
+                return [self.CLS_ID, *([self.PAD_ID] * eff_len), self.EOS_ID]
+            s3 = three_di_seq[:eff_len].upper()
+            shifted = [self.aa_to_id.get(ch, self.PAD_ID) for ch in s3]
+            return [self.CLS_ID, *shifted, self.EOS_ID]
+        if coords is None:
+            return [self.CLS_ID, *([self.PAD_ID] * eff_len), self.EOS_ID]
+        if self.quantizer is None:
+            raise RuntimeError(
+                f"{self.model_id}: ProSST-2048 3D conditioning requires quantizer/AE.pt and quantizer/2048.joblib"
+            )
+        codes = self.quantizer.quantize_coords(coords[:eff_len])
+        shifted = [min(max(int(c) + 3, 3), self.ss_vocab_size - 1) for c in codes]
+        return [self.CLS_ID, *shifted, self.EOS_ID]
+
+    def _forward_prosst(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        ss_input_ids: torch.Tensor,
+        *,
+        output_hidden_states: bool = False,
+        output_attentions: bool = False,
+    ) -> Any:
+        # Always pass explicit token_type_ids=zeros to work around unregistered position_ids in ProSSTEmbeddings!
+        tok_type = torch.zeros_like(input_ids)
+        kwargs: dict[str, Any] = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "ss_input_ids": ss_input_ids,
+            "token_type_ids": tok_type,
+        }
+        if output_hidden_states:
+            kwargs["output_hidden_states"] = True
+        if output_attentions:
+            kwargs["output_attentions"] = True
+        return self.model(**kwargs)
+
+    @torch.no_grad()
+    def _eval_prosst_arm(
+        self,
+        records: Sequence[Any],
+        seqs: Sequence[str],
+        ss_ids_per_record: Sequence[list[int]],
+        *,
+        batch_size: int,
+        n_mlm15_draws: int,
+        n_loo_probes: int,
+        n_mdm_strata: int,
+        eval_seed: int,
+        max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
+        logit_fusion_fn: Any | None = None,
+        seed_prefix: str = "prosst",
+        ctx: EvalDistContext | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        if not seqs:
+            return {
+                "mlm_15": _summarize_seq_bits([], []),
+                "loo": _summarize_seq_bits([], []),
+                "mdm_16": _summarize_seq_bits([], []),
+            }
+        eff_ctx = resolve_eval_dist_context() if ctx is None else ctx
+        dev = self._runtime_device()
+        aa20_t = self.aa20_ids_t.to(dev)
+        bs = max(1, int(batch_size))
+        trunc_seqs = [s[: self.max_residues] for s in seqs]
+        seq_lens = [len(s) for s in trunc_seqs]
+        encoded_seq = [self.encode_sequence_ids(s) for s in trunc_seqs]
+        aa20_temps = (calibration_context or {}).get("aa20_temperatures") or {}
+        stratum_temps = (calibration_context or {}).get("mdm_stratum_temperatures")
+
+        canon_batches = build_canonical_batches(len(trunc_seqs), bs)
+        my_batches = stripe_canonical_batches(canon_batches, rank=eff_ctx.rank, world_size=eff_ctx.world_size)
+        local_mask_ids = sorted({int(k) for cb in my_batches for k in cb.indices})
+        local_loo_ids = list(range(eff_ctx.rank, len(trunc_seqs), eff_ctx.world_size))
+
+        def _run_mask_mode(mode: str, n_steps: int) -> dict[str, Any]:
+            seq_step_bits: dict[int, list[float]] = {i: [] for i in local_mask_ids}
+            seq_z_parts: dict[int, list[np.ndarray]] = {i: [] for i in local_mask_ids}
+            seq_y_parts: dict[int, list[np.ndarray]] = {i: [] for i in local_mask_ids}
+
+            with _precision_ctx(str(dev), self.dtype):
+                for step in range(n_steps):
+                    for cb in my_batches:
+                        b_ids = [int(k) for k in cb.indices]
+                        max_t = max(len(encoded_seq[i]) for i in b_ids)
+                        inp = torch.full((len(b_ids), max_t), self.PAD_ID, dtype=torch.long, device=dev)
+                        ss_inp = torch.full((len(b_ids), max_t), self.PAD_ID, dtype=torch.long, device=dev)
+                        attn = torch.zeros((len(b_ids), max_t), dtype=torch.long, device=dev)
+                        pos_batch: list[np.ndarray] = []
+
+                        for r_i, seq_i in enumerate(b_ids):
+                            L = seq_lens[seq_i]
+                            if mode == "mlm_15":
+                                m = deterministic_fixed_rate_mask(
+                                    seq_i, L, draw_idx=step, mask_rate=0.15, eval_seed=eval_seed + 100
+                                )
+                            else:
+                                m, _mc, _u = deterministic_mdm_stratum_mask(
+                                    seq_i, L, stratum=step, n_strata=n_steps, eval_seed=eval_seed
+                                )
+                            pos = np.flatnonzero(m)
+                            row_toks = torch.as_tensor(encoded_seq[seq_i], dtype=torch.long, device=dev)
+                            if len(pos) > 0:
+                                row_toks[1 + torch.as_tensor(pos, dtype=torch.long, device=dev)] = self.MASK_ID
+                            row_ss = torch.as_tensor(ss_ids_per_record[seq_i], dtype=torch.long, device=dev)
+                            inp[r_i, : len(row_toks)] = row_toks
+                            ss_inp[r_i, : len(row_ss)] = row_ss
+                            attn[r_i, : len(row_toks)] = 1
+                            pos_batch.append(pos)
+
+                        logits = self._forward_prosst(inp, attn, ss_inp).logits.float()
+                        for r_i, seq_i in enumerate(b_ids):
+                            pos = pos_batch[r_i]
+                            tok_idx = torch.as_tensor(1 + pos, dtype=torch.long, device=dev)
+                            z20 = aa20_restricted_logits(logits[r_i].index_select(0, tok_idx), aa20_t)
+                            if logit_fusion_fn is not None:
+                                z20 = logit_fusion_fn(seq_i, pos, z20)
+                            y_np = np.asarray([AA20_INDEX[trunc_seqs[seq_i][int(p)]] for p in pos], dtype=np.int64)
+                            y_t = torch.as_tensor(y_np, dtype=torch.long, device=dev)
+                            ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
+                            seq_step_bits[seq_i].append(float(ce_bits.mean().item()))
+                            seq_z_parts[seq_i].append(z20.detach().cpu().numpy())
+                            seq_y_parts[seq_i].append(y_np)
+
+            local_pairs = [
+                (seq_i, (seq_step_bits[seq_i], seq_z_parts[seq_i], seq_y_parts[seq_i]))
+                for seq_i in local_mask_ids
+            ]
+            gathered = gather_indexed_objects(local_pairs, is_distributed=eff_ctx.is_distributed)
+            res: dict[str, Any] | None = None
+            if eff_ctx.is_rank0:
+                cal_buf = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 43)
+                stratum_weighted_sum = np.zeros(n_steps, dtype=np.float64)
+                stratum_res_sum = np.zeros(n_steps, dtype=np.float64)
+                stratum_mask_frac_sum = np.zeros(n_steps, dtype=np.float64)
+                per_s_cap = max(2048, int(max_calibration_positions) // max(1, n_steps))
+                stratum_cal_bufs = (
+                    [_CalibrationBuffer(max_positions=per_s_cap, seed=eval_seed + 340 + s) for s in range(n_steps)]
+                    if mode == "mdm_16"
+                    else None
+                )
+                final_bits: list[float] = []
+                all_z_parts: list[list[np.ndarray]] = []
+                all_y_parts: list[list[np.ndarray]] = []
+                for seq_i, (s_bits, z_list, y_list) in gathered:
+                    L = seq_lens[seq_i]
+                    final_bits.append(float(np.mean(s_bits)))
+                    all_z_parts.append(z_list)
+                    all_y_parts.append(y_list)
+                    for step in range(n_steps):
+                        h_val = float(s_bits[step])
+                        z_np = z_list[step]
+                        y_np = y_list[step]
+                        if mode == "mdm_16" and stratum_cal_bufs is not None:
+                            stratum_weighted_sum[step] += h_val * float(L)
+                            stratum_res_sum[step] += float(L)
+                            stratum_mask_frac_sum[step] += (float(len(y_np)) / float(L)) * float(L)
+                            stratum_cal_bufs[step].add(
+                                z_np, y_np, weights=np.full(len(y_np), float(L) / float(len(y_np)), dtype=np.float64)
+                            )
+                        w_site = np.full(len(y_np), float(L) / float(n_steps * len(y_np)), dtype=np.float64)
+                        cal_buf.add(z_np, y_np, weights=w_site)
+                z, y, w = cal_buf.finalize()
+                res = _summarize_seq_bits(
+                    final_bits,
+                    seq_lens,
+                    logits_20=z,
+                    targets_20=y,
+                    weights=w,
+                    transferred_temperature=aa20_temps.get(mode),
+                    readout_protocol=f"{mode}_aa20",
+                )
+                eff_t = float(res["optimal_temperature"])
+                if math.isfinite(eff_t):
+                    seq_cal_rates = np.asarray(
+                        [
+                            float(
+                                np.mean(
+                                    [
+                                        float(per_position_aa20_bits_at_temperature(zk, yk, eff_t).mean())
+                                        for zk, yk in zip(all_z_parts[i], all_y_parts[i])
+                                    ]
+                                )
+                            )
+                            for i in range(len(trunc_seqs))
+                        ],
+                        dtype=np.float64,
+                    )
+                    l_arr = np.asarray(seq_lens, dtype=np.float64)
+                    b_arr = np.asarray(final_bits, dtype=np.float64)
+                    boot = compute_split_cluster_bootstrap(
+                        records,
+                        b_arr * l_arr,
+                        l_arr,
+                        seq_cal_bits=seq_cal_rates * l_arr,
+                        seed_tag=f"{self.model_id}:{seed_prefix}:{mode}",
+                    )
+                    res["n_clusters"] = int(boot["n_clusters"])
+                    res["bootstrap"] = {
+                        "bits_per_res": boot["bits_per_res"],
+                        "calibrated_bits_per_res": boot["calibrated_bits_per_res"],
+                        "delta_cal_bits": boot["delta_cal_bits"],
+                    }
+                    res["_replicates_raw"] = boot["_replicates_raw"]
+                    res["_replicates_cal"] = boot["_replicates_cal"]
+                    res["_seq_raw_total_bits"] = b_arr * l_arr
+                    res["_seq_cal_total_bits"] = seq_cal_rates * l_arr
+                    res["_seq_weights"] = l_arr
+                if mode == "mdm_16" and stratum_cal_bufs is not None:
+                    curve, extra_ood, fitted_t_s = _finalize_mdm_stratum_curve(
+                        stratum_weighted_sum,
+                        stratum_res_sum,
+                        stratum_mask_frac_sum,
+                        stratum_cal_buffers=stratum_cal_bufs,
+                        transferred_stratum_temperatures=stratum_temps,
+                    )
+                    res["n_strata"] = int(n_steps)
+                    res["stratum_curve"] = curve
+                    res.update(extra_ood)
+                    res["_stratum_temperatures"] = fitted_t_s
+                else:
+                    res["n_draws"] = int(n_steps)
+            return broadcast_object_from_rank0(res, is_distributed=eff_ctx.is_distributed)
+
+        loo_local_pairs: list[tuple[int, tuple[float, np.ndarray, np.ndarray, int]]] = []
+        with _precision_ctx(str(dev), self.dtype):
+            for seq_i in local_loo_ids:
+                seq = trunc_seqs[seq_i]
+                L = len(seq)
+                probes = deterministic_loo_positions(seq_i, L, n_probes=n_loo_probes, eval_seed=eval_seed + 200)
+                base_row = torch.as_tensor(encoded_seq[seq_i], dtype=torch.long, device=dev)
+                ss_row = torch.as_tensor(ss_ids_per_record[seq_i], dtype=torch.long, device=dev)
+                site_bits: list[float] = []
+                z_chunks: list[np.ndarray] = []
+                y_chunks: list[np.ndarray] = []
+                for start in range(0, len(probes), bs):
+                    chunk = probes[start : start + bs]
+                    b_inp = base_row.unsqueeze(0).repeat(len(chunk), 1)
+                    b_ss = ss_row.unsqueeze(0).repeat(len(chunk), 1)
+                    b_attn = torch.ones_like(b_inp)
+                    for r_i, p in enumerate(chunk):
+                        b_inp[r_i, 1 + int(p)] = self.MASK_ID
+                    logits = self._forward_prosst(b_inp, b_attn, b_ss).logits.float()
+                    r_idx = torch.arange(len(chunk), device=dev)
+                    c_idx = torch.as_tensor(1 + chunk, dtype=torch.long, device=dev)
+                    z20 = aa20_restricted_logits(logits[r_idx, c_idx, :], aa20_t)
+                    if logit_fusion_fn is not None:
+                        z20 = logit_fusion_fn(seq_i, chunk, z20)
+                    y_np = np.asarray([AA20_INDEX[seq[int(p)]] for p in chunk], dtype=np.int64)
+                    y_t = torch.as_tensor(y_np, dtype=torch.long, device=dev)
+                    ce_bits = F.cross_entropy(z20, y_t, reduction="none").to(torch.float64) / LN2
+                    site_bits.extend(ce_bits.detach().cpu().tolist())
+                    z_chunks.append(z20.detach().cpu().numpy())
+                    y_chunks.append(y_np)
+                loo_local_pairs.append(
+                    (
+                        seq_i,
+                        (
+                            float(np.mean(site_bits)),
+                            np.concatenate(z_chunks, axis=0),
+                            np.concatenate(y_chunks, axis=0),
+                            int(len(probes)),
+                        ),
+                    )
+                )
+
+        loo_gathered = gather_indexed_objects(loo_local_pairs, is_distributed=eff_ctx.is_distributed)
+        loo_res: dict[str, Any] | None = None
+        if eff_ctx.is_rank0:
+            loo_bits: list[float] = []
+            loo_z_seq: list[np.ndarray] = []
+            loo_y_seq: list[np.ndarray] = []
+            loo_cal = _CalibrationBuffer(max_positions=max_calibration_positions, seed=eval_seed + 53)
+            for seq_i, (bit_i, z_cat, y_cat, n_p_i) in loo_gathered:
+                L = seq_lens[seq_i]
+                loo_bits.append(bit_i)
+                loo_z_seq.append(z_cat)
+                loo_y_seq.append(y_cat)
+                w_seq = np.full(len(y_cat), float(L) / float(n_p_i), dtype=np.float64)
+                loo_cal.add(z_cat, y_cat, weights=w_seq)
+            zl, yl, wl = loo_cal.finalize()
+            loo_res = _summarize_seq_bits(
+                loo_bits,
+                seq_lens,
+                logits_20=zl,
+                targets_20=yl,
+                weights=wl,
+                records=records,
+                per_seq_z20=loo_z_seq,
+                per_seq_y20=loo_y_seq,
+                transferred_temperature=aa20_temps.get("loo"),
+                readout_protocol="loo_aa20",
+                seed_tag=f"{self.model_id}:{seed_prefix}:loo",
+            )
+            loo_res["n_probes_per_seq"] = int(n_loo_probes)
+        loo_res = broadcast_object_from_rank0(loo_res, is_distributed=eff_ctx.is_distributed)
+        return {
+            "mlm_15": _run_mask_mode("mlm_15", int(n_mlm15_draws)),
+            "loo": loo_res,
+            "mdm_16": _run_mask_mode("mdm_16", int(n_mdm_strata)),
+        }
+
+    def evaluate_sequence_split(
+        self,
+        records: Sequence[AuditSequenceRecord],
+        *,
+        batch_size: int = 16,
+        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+        n_loo_probes: int = DEFAULT_LOO_PROBES,
+        n_mdm_strata: int = DEFAULT_MDM_STRATA,
+        eval_seed: int = 20261129,
+        max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
+        rank: int | None = None,
+        world_size: int | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        ctx = resolve_eval_dist_context(rank, world_size)
+        seqs = [r.sequence for r in records]
+        null_ss = [self.encode_structure_ids(len(s)) for s in seqs]
+        return self._eval_prosst_arm(
+            records,
+            seqs,
+            null_ss,
+            batch_size=batch_size,
+            n_mlm15_draws=n_mlm15_draws,
+            n_loo_probes=n_loo_probes,
+            n_mdm_strata=n_mdm_strata,
+            eval_seed=eval_seed,
+            max_calibration_positions=max_calibration_positions,
+            calibration_context=calibration_context,
+            seed_prefix="pure_seq",
+            ctx=ctx,
+        )
+
+    def _quantize_3d_panel_distributed(
+        self,
+        records: Sequence[Paired3DRecord],
+        coords_by_key: Mapping[str, np.ndarray],
+        ctx: EvalDistContext,
+    ) -> list[list[int]]:
+        """Quantize 3D panel across DDP ranks and gather so every rank shares exact ``ss_input_ids``."""
+        local_pairs: list[tuple[int, list[int]]] = []
+        for idx in range(ctx.rank, len(records), ctx.world_size):
+            r = records[idx]
+            ss_ids = self.encode_structure_ids(
+                len(r.sequence),
+                coords=coords_by_key.get(r.coords_key),
+                three_di_seq=r.three_di_seq,
+            )
+            local_pairs.append((idx, ss_ids))
+        gathered = gather_indexed_objects(local_pairs, is_distributed=ctx.is_distributed)
+        ordered = [ss for _idx, ss in gathered] if ctx.is_rank0 else None
+        return broadcast_object_from_rank0(ordered, is_distributed=ctx.is_distributed)
+
+    @staticmethod
+    def _permute_ss_ids(ss_ids_list: Sequence[list[int]], seed: int) -> list[list[int]]:
+        rng = np.random.default_rng(int(seed))
+        out: list[list[int]] = []
+        for ss in ss_ids_list:
+            if len(ss) <= 3:
+                out.append(list(ss))
+                continue
+            body = list(ss[1:-1])
+            perm = rng.permutation(len(body))
+            shuf_body = [body[int(i)] for i in perm]
+            if shuf_body == body and len(set(body)) > 1:
+                shuf_body = body[1:] + body[:1]
+            out.append([ss[0], *shuf_body, ss[-1]])
+        return out
+
+    def evaluate_3d_panel(
+        self,
+        records: Sequence[Paired3DRecord],
+        coords_by_key: Mapping[str, np.ndarray],
+        *,
+        batch_size: int = 16,
+        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+        n_loo_probes: int = DEFAULT_LOO_PROBES,
+        n_mdm_strata: int = DEFAULT_MDM_STRATA,
+        eval_seed: int = 20261129,
+        seq_reference_bits: float | None = None,
+        include_shuffled_control: bool = True,
+        rank: int | None = None,
+        world_size: int | None = None,
+    ) -> dict[str, Any]:
+        del seq_reference_bits
+        if not self.supports_3d_panel:
+            raise RuntimeError(f"{self.model_id}: 3D panel evaluation unavailable (missing ProSST quantizer)")
+        ctx = resolve_eval_dist_context(rank, world_size)
+        all_cond_ss = self._quantize_3d_panel_distributed(records, coords_by_key, ctx)
+        all_null_ss = [self.encode_structure_ids(len(r.sequence)) for r in records]
+        all_shuf_ss = (
+            self._permute_ss_ids(all_cond_ss, eval_seed + 777)
+            if (include_shuffled_control and len(records) > 0)
+            else None
+        )
+
+        def _eval_subset(idxs: Sequence[int], scope_tag: str) -> dict[str, Any]:
+            sub_recs = [records[i] for i in idxs]
+            sub_seqs = [records[i].sequence for i in idxs]
+            sub_null = [all_null_ss[i] for i in idxs]
+            sub_cond = [all_cond_ss[i] for i in idxs]
+            uncond = self._eval_prosst_arm(
+                sub_recs, sub_seqs, sub_null, batch_size=batch_size, n_mlm15_draws=n_mlm15_draws,
+                n_loo_probes=n_loo_probes, n_mdm_strata=n_mdm_strata, eval_seed=eval_seed,
+                seed_prefix=f"{scope_tag}:null_Z", ctx=ctx,
+            )
+            cond = self._eval_prosst_arm(
+                sub_recs, sub_seqs, sub_cond, batch_size=batch_size, n_mlm15_draws=n_mlm15_draws,
+                n_loo_probes=n_loo_probes, n_mdm_strata=n_mdm_strata, eval_seed=eval_seed,
+                seed_prefix=f"{scope_tag}:cond_3d", ctx=ctx,
+            )
+            shuf_res: dict[str, Any] | None = None
+            if all_shuf_ss is not None:
+                sub_shuf = [all_shuf_ss[i] for i in idxs]
+                shuf_res = self._eval_prosst_arm(
+                    sub_recs, sub_seqs, sub_shuf, batch_size=batch_size, n_mlm15_draws=n_mlm15_draws,
+                    n_loo_probes=n_loo_probes, n_mdm_strata=n_mdm_strata, eval_seed=eval_seed,
+                    seed_prefix=f"{scope_tag}:shuf_3d", ctx=ctx,
+                )
+            out_s: dict[str, Any] | None = None
+            if ctx.is_rank0:
+                def _paired(c_m: Mapping[str, Any], b_m: Mapping[str, Any], label: str) -> dict[str, Any]:
+                    pm: dict[str, Any] = {}
+                    for k in ("mlm_15", "loo", "mdm_16"):
+                        cn, bn = c_m[k], b_m[k]
+                        if "_seq_raw_total_bits" in cn and "_seq_raw_total_bits" in bn:
+                            pm[k] = compute_paired_b_ext_with_bootstrap(
+                                sub_recs,
+                                cn["_seq_raw_total_bits"],
+                                bn["_seq_raw_total_bits"],
+                                cn["_seq_weights"],
+                                conditioned_cal_seq_bits=cn.get("_seq_cal_total_bits"),
+                                baseline_cal_seq_bits=bn.get("_seq_cal_total_bits"),
+                                seed_tag=f"{self.model_id}:{scope_tag}:{label}:{k}",
+                            )
+                        else:
+                            pm[k] = compute_multitrack_b_ext(cn["bits_per_res"], h_unconditioned=bn["bits_per_res"])
+                    return pm
+
+                b_empty = _paired(cond, uncond, "3d_vs_empty")
+                out_s = {
+                    "unconditioned_null_Z": uncond,
+                    "conditioned_3d": cond,
+                    "b_ext": b_empty,
+                    "b_ext_vs_empty": b_empty,
+                }
+                if shuf_res is not None:
+                    out_s["shuffled_3d"] = shuf_res
+                    out_s["b_ext_vs_shuffled"] = _paired(cond, shuf_res, "3d_vs_shuffled")
+            return broadcast_object_from_rank0(out_s, is_distributed=ctx.is_distributed)
+
+        by_grp: dict[str, list[int]] = defaultdict(list)
+        for idx, r in enumerate(records):
+            by_grp[r.domain_group].append(idx)
+        return {
+            "overall": _eval_subset(list(range(len(records))), "overall"),
+            "by_domain_group": {g: _eval_subset(by_grp[g], g) for g in sorted(by_grp.keys())},
+        }
+
+
+def _resolve_prosst_quantizer(ckpt_dir: Path, device: str) -> ProSSTStructureQuantizer | None:
+    cand_dirs = [ckpt_dir / "quantizer", ckpt_dir, ckpt_dir.parent / "prosst-2048" / "quantizer"]
+    for qdir in cand_dirs:
+        ae_p = qdir / "AE.pt"
+        if not ae_p.is_file():
+            continue
+        for c_name in ("2048_centroids.npy", "2048_centroids.pt", "2048.joblib"):
+            cp = qdir / c_name
+            if cp.is_file():
+                return ProSSTStructureQuantizer.from_files(ae_p, cp, device=device)
+    return None
+
+
+def _load_prosst_evaluator(
+    model_spec: str,
+    ckpt_dir: Path,
+    *,
+    device: str,
+    dtype: str,
+) -> ProSSTOpenEvaluator:
+    from transformers import AutoModelForMaskedLM
+
+    dtype_name, torch_dt = _resolve_torch_dtype(dtype)
+    if str(device).startswith("cpu") and torch_dt == torch.float16:
+        dtype_name, torch_dt = "float32", torch.float32
+    cfg = _read_config_json(ckpt_dir)
+    ss_vocab_size = int(cfg.get("ss_vocab_size", 2051))
+    is_foldseek = "foldseek" in f"{model_spec} {ckpt_dir.name}".lower() or ss_vocab_size <= 25
+    struct_mode = "foldseek_3di" if is_foldseek else "gvp_2048"
+    model = AutoModelForMaskedLM.from_pretrained(
+        str(ckpt_dir),
+        local_files_only=True,
+        trust_remote_code=True,
+        torch_dtype=torch_dt,
+    ).eval().to(device)
+    model.requires_grad_(False)
+    quantizer = None if is_foldseek else _resolve_prosst_quantizer(ckpt_dir, device=device)
+    return ProSSTOpenEvaluator(
+        model_id=model_spec,
+        model=model,
+        structure_mode=struct_mode,
+        quantizer=quantizer,
+        ss_vocab_size=ss_vocab_size,
+        max_residues=min(int(cfg.get("max_position_embeddings", 1024)) - 2, 1022),
+        device=device,
+        dtype=dtype_name,
+        extra_metadata={"checkpoint_dir": str(ckpt_dir)},
+    )
+
+
+# --- 4. VenusREM (AI4Protein ProSST-2048 + Official Retrieval Alignment Fusion) ---
+
+
+def compute_venusrem_homolog_profile_log_probs(
+    query_seq: str,
+    homologs: Sequence[str],
+    *,
+    pseudocount: float = 1e-3,
+) -> np.ndarray:
+    """Compute ``(L, 20)`` float32 natural-log AA20 profile probabilities across homologs for VenusREM.
+
+    Supports both gap-aligned MSA homolog rows (length ``L``) and unaligned homolog sequences
+    (mapped onto query coordinates via best ungapped diagonal overlap).
+    """
+    L = len(query_seq)
+    counts = np.full((L, 20), float(pseudocount), dtype=np.float64)
+    q_idx = np.asarray([AA20_INDEX.get(ch, -1) for ch in query_seq], dtype=np.int64)
+
+    for raw_h in homologs:
+        h = raw_h.strip().upper()
+        if not h:
+            continue
+        if len(h) == L:
+            for pos, ch in enumerate(h):
+                a_i = AA20_INDEX.get(ch, -1)
+                if a_i >= 0:
+                    counts[pos, a_i] += 1.0
+        else:
+            clean = "".join(ch for ch in h if ch in AA20_INDEX)
+            if not clean:
+                continue
+            hlen = len(clean)
+            h_arr = np.asarray([AA20_INDEX[ch] for ch in clean], dtype=np.int64)
+            # Best ungapped diagonal shift maximizing exact AA matches with query
+            best_score = -1
+            best_shift = 0
+            min_ov = min(12, L, hlen)
+            for shift in range(-(hlen - min_ov), L - min_ov + 1):
+                q_lo = max(0, shift)
+                q_hi = min(L, shift + hlen)
+                h_lo = q_lo - shift
+                h_hi = h_lo + (q_hi - q_lo)
+                matches = int(np.sum(q_idx[q_lo:q_hi] == h_arr[h_lo:h_hi]))
+                if matches > best_score:
+                    best_score = matches
+                    best_shift = shift
+            q_lo = max(0, best_shift)
+            q_hi = min(L, best_shift + hlen)
+            h_lo = q_lo - best_shift
+            for off in range(q_hi - q_lo):
+                counts[q_lo + off, h_arr[h_lo + off]] += 1.0
+
+    probs = counts / counts.sum(axis=-1, keepdims=True)
+    return np.log(np.clip(probs, 1e-12, 1.0)).astype(np.float32)
+
+
+def fuse_venusrem_aa20_logits(
+    model_aa20_logits: torch.Tensor,
+    homolog_aa20_log_probs: torch.Tensor,
+    *,
+    alpha: float = 0.8,
+) -> torch.Tensor:
+    """Official VenusREM retrieval fusion normalized strictly on the 20-AA simplex."""
+    w_hom = float(alpha)
+    if w_hom <= 0.0:
+        return F.log_softmax(model_aa20_logits.float(), dim=-1)
+    lp_model = F.log_softmax(model_aa20_logits.float(), dim=-1)
+    lp_hom = F.log_softmax(homolog_aa20_log_probs.to(device=lp_model.device, dtype=torch.float32), dim=-1)
+    return F.log_softmax((1.0 - w_hom) * lp_model + w_hom * lp_hom, dim=-1)
+
+
+class VenusREMOpenEvaluator(OpenModelAuditEvaluator):
+    """Evaluates VenusREM across Pure-Sequence, 3D-Conditioned, and Homolog-Context (+ Joint 3D+Homolog) modes."""
+
+    def __init__(
+        self,
+        prosst_evaluator: ProSSTOpenEvaluator,
+        *,
+        model_id: str = "venusrem",
+        alpha: float = 0.8,
+        default_k_homologs: int = 4,
+        pseudocount: float = 1e-3,
+    ) -> None:
+        super().__init__(
+            model_id=model_id,
+            family_kind="mlm",
+            primary_readout="mlm_15",
+            n_params_total=prosst_evaluator.n_params_total,
+            n_params_emb=prosst_evaluator.n_params_emb,
+            n_params_non_emb=prosst_evaluator.n_params_non_emb,
+            n_non_embedding_params_total=prosst_evaluator.n_non_embedding_params_total,
+            n_non_embedding_params_active=prosst_evaluator.n_non_embedding_params_active,
+            device=prosst_evaluator.device,
+            dtype=prosst_evaluator.dtype,
+            supports_sequence_splits=True,
+            supports_3d_panel=prosst_evaluator.supports_3d_panel,
+            supports_3d_ablation=prosst_evaluator.supports_3d_ablation,
+            supports_msa_panel=True,
+            extra_metadata={
+                "architecture": "venusrem",
+                "backbone_model": prosst_evaluator.model_id,
+                "retrieval_alpha": float(alpha),
+                "default_k_homologs": int(default_k_homologs),
+            },
+        )
+        self.prosst = prosst_evaluator
+        self.model = prosst_evaluator.model
+        self.alpha = float(alpha)
+        self.default_k_homologs = int(default_k_homologs)
+        self.pseudocount = float(pseudocount)
+
+    def evaluate_sequence_split(
+        self,
+        records: Sequence[AuditSequenceRecord],
+        *,
+        batch_size: int = 16,
+        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+        n_loo_probes: int = DEFAULT_LOO_PROBES,
+        n_mdm_strata: int = DEFAULT_MDM_STRATA,
+        eval_seed: int = 20261129,
+        max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
+        rank: int | None = None,
+        world_size: int | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        return self.prosst.evaluate_sequence_split(
+            records,
+            batch_size=batch_size,
+            n_mlm15_draws=n_mlm15_draws,
+            n_loo_probes=n_loo_probes,
+            n_mdm_strata=n_mdm_strata,
+            eval_seed=eval_seed,
+            max_calibration_positions=max_calibration_positions,
+            calibration_context=calibration_context,
+            rank=rank,
+            world_size=world_size,
+        )
+
+    def evaluate_3d_panel(
+        self,
+        records: Sequence[Paired3DRecord],
+        coords_by_key: Mapping[str, np.ndarray],
+        *,
+        batch_size: int = 16,
+        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+        n_loo_probes: int = DEFAULT_LOO_PROBES,
+        n_mdm_strata: int = DEFAULT_MDM_STRATA,
+        eval_seed: int = 20261129,
+        seq_reference_bits: float | None = None,
+        include_shuffled_control: bool = True,
+        rank: int | None = None,
+        world_size: int | None = None,
+    ) -> dict[str, Any]:
+        return self.prosst.evaluate_3d_panel(
+            records,
+            coords_by_key,
+            batch_size=batch_size,
+            n_mlm15_draws=n_mlm15_draws,
+            n_loo_probes=n_loo_probes,
+            n_mdm_strata=n_mdm_strata,
+            eval_seed=eval_seed,
+            seq_reference_bits=seq_reference_bits,
+            include_shuffled_control=include_shuffled_control,
+            rank=rank,
+            world_size=world_size,
+        )
+
+    def evaluate_homolog_records(
+        self,
+        records: Sequence[Any],
+        homologs_per_record: Sequence[Sequence[str]],
+        *,
+        coords_list: Sequence[np.ndarray | None] | None = None,
+        three_di_list: Sequence[str | None] | None = None,
+        k_homologs: int | None = None,
+        batch_size: int = 16,
+        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+        n_loo_probes: int = DEFAULT_LOO_PROBES,
+        n_mdm_strata: int = DEFAULT_MDM_STRATA,
+        eval_seed: int = 20261129,
+        include_shuffled_control: bool = True,
+        rank: int | None = None,
+        world_size: int | None = None,
+    ) -> dict[str, Any]:
+        ctx = resolve_eval_dist_context(rank, world_size)
+        eff_k = self.default_k_homologs if k_homologs is None else int(k_homologs)
+        seqs = [str(r.sequence if hasattr(r, "sequence") else r["sequence"])[: self.prosst.max_residues] for r in records]
+        ss_ids_list: list[list[int]] = []
+        for idx, s in enumerate(seqs):
+            c_i = coords_list[idx] if coords_list is not None else None
+            t3_i = three_di_list[idx] if three_di_list is not None else None
+            ss_ids_list.append(self.prosst.encode_structure_ids(len(s), coords=c_i, three_di_seq=t3_i))
+
+        uncond = self.prosst._eval_prosst_arm(
+            records, seqs, ss_ids_list, batch_size=batch_size, n_mlm15_draws=n_mlm15_draws,
+            n_loo_probes=n_loo_probes, n_mdm_strata=n_mdm_strata, eval_seed=eval_seed,
+            logit_fusion_fn=None, seed_prefix="venusrem_hom0", ctx=ctx,
+        )
+
+        def _make_fuser(homs_all: Sequence[Sequence[str]]):
+            prof_cache: dict[int, torch.Tensor] = {}
+
+            def _fuse(seq_i: int, pos_arr: np.ndarray, z20: torch.Tensor) -> torch.Tensor:
+                selected = [h for h in homs_all[seq_i][:eff_k] if h.strip()]
+                if not selected:
+                    return F.log_softmax(z20, dim=-1)
+                if seq_i not in prof_cache:
+                    lp_np = compute_venusrem_homolog_profile_log_probs(
+                        seqs[seq_i], selected, pseudocount=self.pseudocount
+                    )
+                    prof_cache[seq_i] = torch.as_tensor(lp_np, dtype=torch.float32, device=z20.device)
+                pos_t = torch.as_tensor(pos_arr, dtype=torch.long, device=z20.device)
+                return fuse_venusrem_aa20_logits(z20, prof_cache[seq_i].index_select(0, pos_t), alpha=self.alpha)
+
+            return _fuse
+
+        cond = self.prosst._eval_prosst_arm(
+            records, seqs, ss_ids_list, batch_size=batch_size, n_mlm15_draws=n_mlm15_draws,
+            n_loo_probes=n_loo_probes, n_mdm_strata=n_mdm_strata, eval_seed=eval_seed,
+            logit_fusion_fn=_make_fuser(homologs_per_record), seed_prefix=f"venusrem_hom{eff_k}", ctx=ctx,
+        )
+        shuf_res: dict[str, Any] | None = None
+        if include_shuffled_control and eff_k > 0 and len(records) > 0:
+            shuf_homs = _permute_homolog_sequences(homologs_per_record, eval_seed + 889)
+            shuf_res = self.prosst._eval_prosst_arm(
+                records, seqs, ss_ids_list, batch_size=batch_size, n_mlm15_draws=n_mlm15_draws,
+                n_loo_probes=n_loo_probes, n_mdm_strata=n_mdm_strata, eval_seed=eval_seed,
+                logit_fusion_fn=_make_fuser(shuf_homs), seed_prefix=f"venusrem_shuf{eff_k}", ctx=ctx,
+            )
+
+        out: dict[str, Any] | None = None
+        if ctx.is_rank0:
+            def _paired(c_m: Mapping[str, Any], b_m: Mapping[str, Any], label: str) -> dict[str, Any]:
+                pm: dict[str, Any] = {}
+                for k in ("mlm_15", "loo", "mdm_16"):
+                    cn, bn = c_m[k], b_m[k]
+                    if "_seq_raw_total_bits" in cn and "_seq_raw_total_bits" in bn:
+                        pm[k] = compute_paired_b_ext_with_bootstrap(
+                            records,
+                            cn["_seq_raw_total_bits"],
+                            bn["_seq_raw_total_bits"],
+                            cn["_seq_weights"],
+                            conditioned_cal_seq_bits=cn.get("_seq_cal_total_bits"),
+                            baseline_cal_seq_bits=bn.get("_seq_cal_total_bits"),
+                            seed_tag=f"{self.model_id}:{label}:{k}",
+                        )
+                    else:
+                        pm[k] = compute_multitrack_b_ext(cn["bits_per_res"], h_unconditioned=bn["bits_per_res"])
+                return pm
+
+            b_empty = _paired(cond, uncond, f"hom_k{eff_k}_vs_empty")
+            out = {
+                "k_homologs": int(eff_k),
+                "retrieval_alpha": float(self.alpha),
+                "unconditioned_null_Z": uncond,
+                "conditioned_homolog": cond,
+                "b_ext": b_empty,
+                "b_ext_vs_empty": b_empty,
+            }
+            if shuf_res is not None:
+                out["shuffled_homolog"] = shuf_res
+                out["b_ext_vs_shuffled"] = _paired(cond, shuf_res, f"hom_k{eff_k}_vs_shuf")
+        return broadcast_object_from_rank0(out, is_distributed=ctx.is_distributed)
+
+    def evaluate_msa_panel(
+        self,
+        msa_records: Sequence[Any],
+        *,
+        batch_size: int = 16,
+        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+        eval_seed: int = 20261129,
+        max_calibration_positions: int = 65_536,
+    ) -> dict[str, Any]:
+        del max_calibration_positions
+        homs = [list(getattr(r, "homolog_aligned", None) or getattr(r, "homologs", ())) for r in msa_records]
+        return self.evaluate_homolog_records(
+            msa_records,
+            homs,
+            k_homologs=self.default_k_homologs,
+            batch_size=batch_size,
+            n_mlm15_draws=n_mlm15_draws,
+            eval_seed=eval_seed,
+        )
+
+
+def _load_venusrem_evaluator(
+    model_spec: str,
+    ckpt_dir: Path,
+    *,
+    device: str,
+    dtype: str,
+) -> VenusREMOpenEvaluator:
+    prosst_ev = _load_prosst_evaluator("prosst-2048", ckpt_dir, device=device, dtype=dtype)
+    return VenusREMOpenEvaluator(prosst_ev, model_id=model_spec, alpha=0.8)
+
+
+def _load_venusplm_evaluator(
+    model_spec: str,
+    ckpt_dir: Path,
+    *,
+    device: str,
+    dtype: str,
+) -> MaskedLMOpenEvaluator:
+    from transformers import AutoConfig, AutoModelForMaskedLM, AutoTokenizer
+
+    dtype_name, torch_dt = _resolve_torch_dtype(dtype)
+    if str(device).startswith("cpu") and torch_dt == torch.float16:
+        dtype_name, torch_dt = "float32", torch.float32
+    tokenizer = AutoTokenizer.from_pretrained(str(ckpt_dir), local_files_only=True, trust_remote_code=True)
+    cfg = AutoConfig.from_pretrained(str(ckpt_dir), local_files_only=True, trust_remote_code=True)
+    # Disable flash_attention flag when running on CPU or without flash_attn so native SDPA executes cleanly
+    if hasattr(cfg, "flash_attention"):
+        try:
+            import flash_attn  # noqa: F401
+            has_fa = not str(device).startswith("cpu") and torch_dt in (torch.float16, torch.bfloat16)
+        except ImportError:
+            has_fa = False
+        if not has_fa:
+            cfg.flash_attention = False
+    model = AutoModelForMaskedLM.from_pretrained(
+        str(ckpt_dir), config=cfg, local_files_only=True, trust_remote_code=True, torch_dtype=torch_dt
+    ).eval().to(device)
+    model.requires_grad_(False)
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    aa20_ids = _validate_aa20_ids([tokenizer.convert_tokens_to_ids(aa) for aa in AA20], unk_id, model_spec)
+    if tokenizer.mask_token_id is None:
+        raise ValueError(f"{model_spec}: VenusPLM tokenizer missing mask_token_id")
+    return MaskedLMOpenEvaluator(
+        model_id=model_spec,
+        model=model,
+        aa20_ids=aa20_ids,
+        mask_id=int(tokenizer.mask_token_id),
+        pad_id=int(tokenizer.pad_token_id or 0),
+        cls_id=int(tokenizer.cls_token_id) if tokenizer.cls_token_id is not None else 1,
+        eos_id=int(tokenizer.eos_token_id) if tokenizer.eos_token_id is not None else 2,
+        max_residues=2048,
+        device=device,
+        dtype=dtype_name,
+        extra_metadata={"checkpoint_dir": str(ckpt_dir), "architecture": "venusplm"},
+    )
+
+
+# --- 5. AIDO.Protein-16B & AIDO.Protein-RAG-16B (GenBio FM4Bio MoE) ---
+
+AIDO_FM4BIO_VOCAB: dict[str, int] = {
+    "[PAD]": 0,
+    "L": 1,
+    "A": 2,
+    "G": 3,
+    "V": 4,
+    "S": 5,
+    "E": 6,
+    "R": 7,
+    "T": 8,
+    "I": 9,
+    "D": 10,
+    "P": 11,
+    "K": 12,
+    "Q": 13,
+    "N": 14,
+    "F": 15,
+    "Y": 16,
+    "M": 17,
+    "H": 18,
+    "W": 19,
+    "C": 20,
+    "X": 21,
+    "B": 22,
+    "U": 23,
+    "Z": 24,
+    "O": 25,
+    ".": 26,
+    "-": 27,
+    "[MASK]": 28,
+    "[CLS]": 33,
+    "[SEP]": 34,
+}
+
+
+def _parse_aido_vocab(ckpt_dir: Path) -> dict[str, int]:
+    vp = ckpt_dir / "vocab_protein.txt"
+    if not vp.is_file():
+        return dict(AIDO_FM4BIO_VOCAB)
+    out: dict[str, int] = {}
+    for idx, raw_line in enumerate(vp.read_text(encoding="utf-8").splitlines()):
+        tok = raw_line.rstrip("\r\n")
+        if tok and tok not in out:
+            out[tok] = idx
+    return out if len(out) >= 29 else dict(AIDO_FM4BIO_VOCAB)
+
+
+def _checkpoint_has_aido_mlm_head(ckpt_dir: Path) -> bool:
+    """Inspect index JSON or safetensors/pt headers to verify whether ``output_embed.weight`` exists."""
+    for idx_name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
+        ip = ckpt_dir / idx_name
+        if ip.is_file():
+            data = json.loads(ip.read_text(encoding="utf-8"))
+            wmap = data.get("weight_map") or {}
+            return any("output_embed" in k or "lm_head" in k or "cls.predictions" in k for k in wmap)
+    st_files = sorted(ckpt_dir.glob("*.safetensors"))
+    if st_files:
+        import struct
+
+        for sf in st_files:
+            with sf.open("rb") as fh:
+                hdr_len = struct.unpack("<Q", fh.read(8))[0]
+                hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
+            if any("output_embed" in k or "lm_head" in k or "cls.predictions" in k for k in hdr if k != "__metadata__"):
+                return True
+        return False
+    pt_files = sorted(p for p in ckpt_dir.glob("*.bin") if p.is_file()) + sorted(
+        p for p in ckpt_dir.glob("*.pt") if p.is_file()
+    )
+    for pf in pt_files:
+        sd = torch.load(str(pf), map_location="cpu")
+        if isinstance(sd, Mapping):
+            keys = sd.get("state_dict", sd).keys() if isinstance(sd.get("state_dict"), Mapping) else sd.keys()
+            if any("output_embed" in str(k) or "lm_head" in str(k) for k in keys):
+                return True
+        return False
+    return False
+
+
+class AIDOProteinOpenEvaluator(OpenModelAuditEvaluator):
+    """Evaluates GenBio ``AIDO.Protein-16B`` (MoE MLM) and ``AIDO.Protein-RAG-16B`` (MoE 3D+MSA encoder)."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str,
+        model: nn.Module,
+        vocab: Mapping[str, int] = AIDO_FM4BIO_VOCAB,
+        has_mlm_head: bool = True,
+        max_residues: int = 2046,
+        device: str = "cpu",
+        dtype: str = "bfloat16",
+        extra_metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        cfg = getattr(model, "config", None)
+        if cfg is not None and bool(getattr(cfg, "moe", False)):
+            if not hasattr(cfg, "num_experts_per_tok") and hasattr(cfg, "experts_per_token"):
+                cfg.num_experts_per_tok = int(cfg.experts_per_token)
+        pcounts = count_model_parameters(model, config=cfg)
+        n_exp = int(getattr(cfg, "num_experts", pcounts["moe_num_experts"]) or 1)
+        k_exp = int(
+            getattr(cfg, "experts_per_token", getattr(cfg, "num_experts_per_tok", pcounts["moe_num_experts_per_tok"]))
+            or 1
+        )
+        active_non_emb = int(pcounts["n_non_embedding_params_active"])
+        # If FM4Bio uses fused expert tensors rather than ModuleList("experts"), compute exact active expert params
+        if n_exp > 1 and active_non_emb == int(pcounts["n_non_embedding_params_total"]):
+            expert_params = sum(
+                int(p.numel())
+                for name, p in model.named_parameters()
+                if any(tok in name.lower() for tok in ("expert", "moe.mlp", "block_sparse_moe"))
+            )
+            if expert_params > 0:
+                active_non_emb = int(
+                    pcounts["n_non_embedding_params_total"] - expert_params + round(expert_params * (k_exp / n_exp))
+                )
+
+        is_rag = bool(getattr(cfg, "position_embedding_type", "") == "rope_2d") or "rag" in model_id.lower()
+        super().__init__(
+            model_id=model_id,
+            family_kind="mlm",
+            primary_readout="mlm_15",
+            n_params_total=pcounts["n_params_total"],
+            n_params_emb=pcounts["n_params_emb"],
+            n_params_non_emb=pcounts["n_params_non_emb"],
+            n_non_embedding_params_total=pcounts["n_non_embedding_params_total"],
+            n_non_embedding_params_active=active_non_emb,
+            device=device,
+            dtype=dtype,
+            supports_sequence_splits=bool(has_mlm_head),
+            supports_3d_panel=False,
+            supports_3d_ablation=False,
+            supports_msa_panel=False,
+            extra_metadata={
+                "architecture": "aido_fm4bio_moe",
+                "has_mlm_head": bool(has_mlm_head),
+                "supports_rag_2d_rope_representations": is_rag,
+                "moe_num_experts": n_exp,
+                "moe_num_experts_per_tok": k_exp,
+                **(dict(extra_metadata) if extra_metadata else {}),
+            },
+        )
+        self.model = model
+        self.vocab = {str(k): int(v) for k, v in vocab.items()}
+        self.has_mlm_head = bool(has_mlm_head)
+        self.is_rag = is_rag
+        self.pad_id = int(self.vocab.get("[PAD]", 0))
+        self.mask_id = int(self.vocab.get("[MASK]", 28))
+        self.sep_id = int(self.vocab.get("[SEP]", 34))
+        self.unk_id = int(self.vocab.get("-", 27))
+        self.aa20_ids = _validate_aa20_ids([self.vocab.get(aa) for aa in AA20], self.unk_id, model_id)
+        self.aa_to_id = {aa: tid for aa, tid in zip(AA20, self.aa20_ids)}
+        self.max_residues = int(max_residues)
+
+        # FM4BioTokenizer wraps single sequences strictly as [*aa_ids, [SEP]=34] (NO leading [CLS], offset=0!)
+        self._mlm_delegate: MaskedLMOpenEvaluator | None = None
+        if self.has_mlm_head:
+            def _fm4bio_fwd(inp: torch.Tensor, attn: torch.Tensor) -> torch.Tensor:
+                kwargs: dict[str, Any] = {"input_ids": inp, "attention_mask": attn}
+                if self.is_rag:
+                    bsz, seqlen = inp.shape
+                    pos_1d = torch.arange(seqlen, device=inp.device, dtype=torch.long).view(1, 1, seqlen)
+                    pos_2d = torch.cat([pos_1d.expand(bsz, 1, seqlen), torch.zeros((bsz, 1, seqlen), dtype=torch.long, device=inp.device)], dim=1)
+                    kwargs["position_ids"] = pos_2d
+                out = self.model(**kwargs)
+                logits = out.logits if hasattr(out, "logits") else out[0]
+                return logits.float()
+
+            self._mlm_delegate = MaskedLMOpenEvaluator(
+                model_id=model_id,
+                model=model,
+                aa20_ids=self.aa20_ids,
+                mask_id=self.mask_id,
+                pad_id=self.pad_id,
+                cls_id=None,
+                eos_id=self.sep_id,
+                family_kind="mlm",
+                primary_readout="mlm_15",
+                max_residues=self.max_residues,
+                device=device,
+                dtype=dtype,
+                forward_fn=_fm4bio_fwd,
+            )
+
+    def evaluate_sequence_split(
+        self,
+        records: Sequence[AuditSequenceRecord],
+        *,
+        batch_size: int = 16,
+        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
+        n_loo_probes: int = DEFAULT_LOO_PROBES,
+        n_mdm_strata: int = DEFAULT_MDM_STRATA,
+        eval_seed: int = 20261129,
+        max_calibration_positions: int = 65_536,
+        calibration_context: Mapping[str, Any] | None = None,
+        rank: int | None = None,
+        world_size: int | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        if not self.has_mlm_head or self._mlm_delegate is None:
+            raise RuntimeError(
+                f"{self.model_id}: checkpoint is encoder-only FM4BioModel lacking MLM head weights "
+                "(output_embed.weight); AA20 MLM cross-entropy cannot be evaluated without an MLM head. "
+                "Use extract_representations() / extract_open_evaluator_hidden_taps() for representation probing."
+            )
+        return self._mlm_delegate.evaluate_sequence_split(
+            records,
+            batch_size=batch_size,
+            n_mlm15_draws=n_mlm15_draws,
+            n_loo_probes=n_loo_probes,
+            n_mdm_strata=n_mdm_strata,
+            eval_seed=eval_seed,
+            max_calibration_positions=max_calibration_positions,
+            calibration_context=calibration_context,
+            rank=rank,
+            world_size=world_size,
+        )
+
+    @torch.no_grad()
+    def extract_representations(
+        self,
+        query_seq: str,
+        *,
+        homologs: Sequence[str] | None = None,
+        str_token_ids: Sequence[int] | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Extract per-layer ``(L, D)`` query residue representations across Pure-Seq, 3D, or Homolog-RAG context."""
+        dev = self._runtime_device()
+        q = query_seq[: self.max_residues]
+        L = len(q)
+        q_toks = [*[self.aa_to_id.get(ch, self.unk_id) for ch in q], self.sep_id]
+
+        full_toks = list(q_toks)
+        col_pos = list(range(len(q_toks)))
+        row_pos = [0] * len(q_toks)
+
+        if self.is_rag and homologs:
+            for r_idx, raw_h in enumerate(homologs, start=1):
+                h_clean = raw_h.strip().upper()
+                if not h_clean:
+                    continue
+                if len(h_clean) != L:
+                    h_clean = (h_clean[:L]).ljust(L, "-")
+                h_ids = [*[self.vocab.get(ch, self.unk_id) for ch in h_clean], self.sep_id]
+                if len(full_toks) + len(h_ids) > 12800:
+                    break
+                full_toks.extend(h_ids)
+                col_pos.extend(range(len(h_ids)))
+                row_pos.extend([r_idx] * len(h_ids))
+
+        inp = torch.as_tensor([full_toks], dtype=torch.long, device=dev)
+        attn = torch.ones_like(inp)
+        kwargs: dict[str, Any] = {
+            "input_ids": inp,
+            "attention_mask": attn,
+            "output_hidden_states": True,
+        }
+        if self.is_rag:
+            pos_2d = torch.as_tensor([[col_pos, row_pos]], dtype=torch.long, device=dev)
+            kwargs["position_ids"] = pos_2d
+        if str_token_ids is not None:
+            # Look up structure token embeddings if model exposes embeddings.str_embeddings
+            emb_mod = getattr(self.model, "embeddings", None) or getattr(
+                getattr(self.model, "bert", None), "embeddings", None
+            )
+            str_emb_tbl = getattr(emb_mod, "str_embeddings", None) if emb_mod is not None else None
+            if isinstance(str_emb_tbl, nn.Embedding):
+                s_pad = [*[int(x) for x in list(str_token_ids)[:L]], 0]
+                if len(s_pad) < len(full_toks):
+                    s_pad.extend([0] * (len(full_toks) - len(s_pad)))
+                s_idx = torch.as_tensor([s_pad[: len(full_toks)]], dtype=torch.long, device=dev)
+                kwargs["inputs_str_embeds"] = str_emb_tbl(s_idx.clamp(0, str_emb_tbl.num_embeddings - 1))
+
+        with _precision_ctx(str(dev), self.dtype):
+            out = self.model(**kwargs)
+        h_tuple = getattr(out, "hidden_states", None)
+        if not h_tuple:
+            last_h = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+            return (last_h[0, :L, :].detach().float(),)
+        return tuple(h[0, :L, :].detach().float() for h in h_tuple)
+
+
+def _load_aido_protein_evaluator(
+    model_spec: str,
+    ckpt_dir: Path,
+    *,
+    device: str,
+    dtype: str,
+) -> AIDOProteinOpenEvaluator:
+    from transformers import AutoConfig, AutoModel, AutoModelForMaskedLM
+
+    cfg_raw = _read_config_json(ckpt_dir)
+    is_large_moe = int(cfg_raw.get("num_experts", 1)) >= 4 and int(cfg_raw.get("hidden_size", 0)) >= 1536
+    if dtype.strip().lower() == "auto" and is_large_moe and not str(device).startswith("cpu"):
+        dtype_name, torch_dt = "bfloat16", torch.bfloat16
+    else:
+        dtype_name, torch_dt = _resolve_torch_dtype(dtype)
+    if str(device).startswith("cpu") and torch_dt == torch.float16:
+        dtype_name, torch_dt = "float32", torch.float32
+
+    has_mlm_head = _checkpoint_has_aido_mlm_head(ckpt_dir)
+    vocab = _parse_aido_vocab(ckpt_dir)
+
+    in_ddp = os.environ.get("WORLD_SIZE", "1") not in ("", "1")
+    use_auto_map = bool(
+        is_large_moe
+        and not in_ddp
+        and not str(device).startswith("cpu")
+        and torch.cuda.is_available()
+        and torch.cuda.device_count() > 1
+    )
+    load_kw: dict[str, Any] = {
+        "local_files_only": True,
+        "trust_remote_code": True,
+        "torch_dtype": torch_dt,
+    }
+    if use_auto_map:
+        load_kw["device_map"] = "auto"
+
+    dyn_py = ckpt_dir / "modeling_fm4bio.py"
+    if dyn_py.is_file():
+        from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+        cfg = AutoConfig.from_pretrained(str(ckpt_dir), local_files_only=True, trust_remote_code=True)
+        cls_ref = "modeling_fm4bio.FM4BioForMaskedLM" if has_mlm_head else "modeling_fm4bio.FM4BioModel"
+        model_cls = get_class_from_dynamic_module(cls_ref, str(ckpt_dir), local_files_only=True)
+        model = model_cls.from_pretrained(str(ckpt_dir), config=cfg, **load_kw).eval()
+    elif has_mlm_head:
+        model = AutoModelForMaskedLM.from_pretrained(str(ckpt_dir), **load_kw).eval()
+    else:
+        model = AutoModel.from_pretrained(str(ckpt_dir), **load_kw).eval()
+
+    if not use_auto_map:
+        model = model.to(device)
+    model.requires_grad_(False)
+    return AIDOProteinOpenEvaluator(
+        model_id=model_spec,
+        model=model,
+        vocab=vocab,
+        has_mlm_head=has_mlm_head,
+        device=device,
+        dtype=dtype_name,
+        extra_metadata={
+            "checkpoint_dir": str(ckpt_dir),
+            "device_map_auto": use_auto_map,
+        },
+    )
+
+
+# --- 6. Universal 4-Depth Hidden-Tap & Zero-Shot Mutation Scoring Helpers ---
+
+CANONICAL_4_TAP_NAMES: tuple[str, ...] = ("stem", "mid1", "mid2", "final")
+
+
+def _select_4_canonical_layer_taps(layer_tensors: Sequence[torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Select 4 monotone depth taps (25%, 50%, 75%, 100%) from ``(emb, layer_1, ..., layer_N)``."""
+    if not layer_tensors:
+        raise ValueError("layer_tensors must be non-empty")
+    blocks = list(layer_tensors[1:]) if len(layer_tensors) > 1 else list(layer_tensors)
+    n_blk = len(blocks)
+    raw_idxs = [
+        max(0, min(n_blk - 1, int(round(frac * n_blk)) - 1))
+        for frac in (0.25, 0.50, 0.75, 1.00)
+    ]
+    return {name: blocks[idx] for name, idx in zip(CANONICAL_4_TAP_NAMES, raw_idxs)}
+
+
+@torch.no_grad()
+def extract_open_evaluator_hidden_taps(
+    evaluator: OpenModelAuditEvaluator,
+    sequence: str,
+    *,
+    coords: np.ndarray | None = None,
+    three_di_seq: str | None = None,
+    homologs: Sequence[str] | None = None,
+    k_homologs: int = 4,
+) -> dict[str, Any]:
+    """Extract 4 canonical depth taps ``{stem, mid1, mid2, final}`` of shape ``(L, D)`` + optional attentions.
+
+    Supports Pure-Sequence, 3D Structure-Conditioned (``ProSST``, ``VenusREM``, ``SaProt``, ``DPLM-2``),
+    and Homolog-Context (``Profluent E1``, ``AIDO.Protein-RAG``) modes.
+    """
+    dev = evaluator._runtime_device()
+
+    if isinstance(evaluator, AIDOProteinOpenEvaluator):
+        layers = evaluator.extract_representations(sequence, homologs=homologs)
+        taps = _select_4_canonical_layer_taps(layers)
+        return {"seq_len": int(taps["final"].shape[0]), "taps": taps, "attentions": None}
+
+    if isinstance(evaluator, ProfluentE1OpenEvaluator):
+        q = sequence[: evaluator.max_residues]
+        L = len(q)
+        hom_toks = evaluator._select_homolog_tokens(L, homologs or (), k_homologs if homologs else 0)
+        q_toks = encode_e1_single_sequence(q, evaluator.vocab)
+        inp, w_pos, g_pos, s_ids, q_offsets = prepare_e1_multiseq_batch(
+            [[*hom_toks, q_toks]], pad_id=evaluator.pad_id, device=dev
+        )
+        with _precision_ctx(str(dev), evaluator.dtype):
+            out = evaluator.model(
+                input_ids=inp,
+                within_seq_position_ids=w_pos,
+                global_position_ids=g_pos,
+                sequence_ids=s_ids,
+                output_hidden_states=True,
+            )
+        q_off = q_offsets[0]
+        layers = tuple(h[0, q_off : q_off + L, :].detach().float() for h in (out.hidden_states or ()))
+        return {"seq_len": L, "taps": _select_4_canonical_layer_taps(layers), "attentions": None}
+
+    if isinstance(evaluator, (ProSSTOpenEvaluator, VenusREMOpenEvaluator)):
+        pe = evaluator.prosst if isinstance(evaluator, VenusREMOpenEvaluator) else evaluator
+        q = sequence[: pe.max_residues]
+        L = len(q)
+        inp = torch.as_tensor([pe.encode_sequence_ids(q)], dtype=torch.long, device=dev)
+        attn = torch.ones_like(inp)
+        ss_inp = torch.as_tensor(
+            [pe.encode_structure_ids(L, coords=coords, three_di_seq=three_di_seq)], dtype=torch.long, device=dev
+        )
+        with _precision_ctx(str(dev), pe.dtype):
+            out = pe._forward_prosst(inp, attn, ss_inp, output_hidden_states=True)
+        h_all = getattr(out, "hidden_states", None)
+        layers = tuple(h[0, 1 : 1 + L, :].detach().float() for h in h_all)
+        return {"seq_len": L, "taps": _select_4_canonical_layer_taps(layers), "attentions": None}
+
+    if isinstance(evaluator, SaProtOpenEvaluator):
+        q = sequence[: evaluator.adapter.spec.max_residues]
+        L = len(q)
+        t3 = three_di_seq if three_di_seq is not None else ("#" * L)
+        ids, offset = evaluator.adapter._encode_sequence(q, three_di_seq=t3)
+        inp = torch.as_tensor([ids], dtype=torch.long, device=dev)
+        attn = torch.ones_like(inp)
+        with _precision_ctx(str(dev), evaluator.dtype):
+            out = evaluator.adapter.model(input_ids=inp, attention_mask=attn, output_hidden_states=True)
+        layers = tuple(h[0, offset : offset + L, :].detach().float() for h in out.hidden_states)
+        return {"seq_len": L, "taps": _select_4_canonical_layer_taps(layers), "attentions": None}
+
+    if isinstance(evaluator, DPLM2OpenEvaluator):
+        from src.capability.unified.dplm2_adapter import _encode_aa_to_ids
+
+        ad = evaluator.adapter_struct if (coords is not None and evaluator.adapter_struct is not None) else evaluator.adapter_seq
+        q = sequence[:1022]
+        L = len(q)
+        aa_ids = _encode_aa_to_ids(q)
+        s_ids, single_mod = ad._resolve_struct_ids(L, coords=coords if ad is evaluator.adapter_struct else None)
+        paired, half = ad._build_paired_ids([aa_ids], [s_ids])
+        paired = paired.to(dev)
+        # Tap backbone transformer inside DPLM2 net
+        esm_core = getattr(getattr(ad.model, "net", ad.model), "esm", None)
+        if esm_core is not None:
+            attn_mask = paired.ne(ad.pad_id).long()
+            out = esm_core(input_ids=paired, attention_mask=attn_mask, output_hidden_states=True)
+            layers = tuple(h[0, half + 1 : half + 1 + L, :].detach().float() for h in out.hidden_states)
+            return {"seq_len": L, "taps": _select_4_canonical_layer_taps(layers), "attentions": None}
+
+    if isinstance(evaluator, MaskedLMOpenEvaluator):
+        ids, offset = evaluator._encode_aa_tokens(sequence)
+        L = min(len(sequence), evaluator.max_residues)
+        inp = torch.as_tensor([ids], dtype=torch.long, device=dev)
+        attn = torch.ones_like(inp)
+        mdl = evaluator.model
+        with _precision_ctx(str(dev), evaluator.dtype):
+            try:
+                if evaluator.additive_attention_mask:
+                    out = mdl(input_ids=inp, attention_mask=None, output_hidden_states=True)
+                else:
+                    out = mdl(input_ids=inp, attention_mask=attn, output_hidden_states=True)
+                h_states = getattr(out, "hidden_states", None)
+            except TypeError:
+                h_states = None
+            if not h_states:
+                # Hook fallback for custom modules lacking output_hidden_states kwarg
+                captured: list[torch.Tensor] = []
+                sub_layers = getattr(mdl, "layers", None) or getattr(getattr(mdl, "encoder", None), "layer", None)
+                handles = [
+                    blk.register_forward_hook(
+                        lambda _m, _i, o: captured.append((o[0] if isinstance(o, tuple) else o).detach())
+                    )
+                    for blk in (sub_layers or ())
+                ]
+                try:
+                    _ = evaluator._forward_batch(inp, attn)
+                finally:
+                    for hdl in handles:
+                        hdl.remove()
+                h_states = tuple(captured)
+        layers = tuple(h[0, offset : offset + L, :].detach().float() for h in h_states)
+        return {"seq_len": L, "taps": _select_4_canonical_layer_taps(layers), "attentions": None}
+
+    if isinstance(evaluator, CausalAROpenEvaluator):
+        max_aa = max(2, evaluator.max_positions - len(evaluator.bos_prefix_ids) - len(evaluator.eos_suffix_ids))
+        q = sequence[:max_aa]
+        L = len(q)
+        offset = len(evaluator.bos_prefix_ids)
+        ids = [*evaluator.bos_prefix_ids, *[evaluator.aa_to_id[aa] for aa in q], *evaluator.eos_suffix_ids]
+        inp = torch.as_tensor([ids], dtype=torch.long, device=dev)
+        with _precision_ctx(str(dev), evaluator.dtype):
+            out = evaluator.model(input_ids=inp, output_hidden_states=True)
+        layers = tuple(h[0, offset : offset + L, :].detach().float() for h in out.hidden_states)
+        return {"seq_len": L, "taps": _select_4_canonical_layer_taps(layers), "attentions": None}
+
+    raise NotImplementedError(f"{evaluator.model_id}: hidden-tap extraction not supported for {type(evaluator).__name__}")
+
+
+@torch.no_grad()
+def score_open_evaluator_mutations_log_odds(
+    evaluator: OpenModelAuditEvaluator,
+    wt_sequence: str,
+    mutations: Sequence[tuple[int, str, str]],
+    *,
+    coords: np.ndarray | None = None,
+    three_di_seq: str | None = None,
+    homologs: Sequence[str] | None = None,
+    k_homologs: int = 4,
+    batch_size: int = 16,
+) -> list[float]:
+    """Compute zero-shot mutation log-odds $\\log p(a_{\\mathrm{mut}} \\mid X_{-i}, Z) - \\log p(a_{\\mathrm{wt}} \\mid X_{-i}, Z)$.
+
+    ``mutations`` is a sequence of ``(pos_0idx, wt_aa, mut_aa)``. Evaluates unique site masks once per
+    wild-type domain so 100+ single-site MegaScale mutations on one protein run in a single mini-batch!
+    """
+    if not mutations:
+        return []
+    dev = evaluator._runtime_device()
+    bs = max(1, int(batch_size))
+    unique_sites = sorted({int(pos) for pos, _wt, _mut in mutations if 0 <= int(pos) < len(wt_sequence)})
+    site_log_probs: dict[int, np.ndarray] = {}
+
+    if isinstance(evaluator, ProfluentE1OpenEvaluator):
+        q = wt_sequence[: evaluator.max_residues]
+        valid_sites = [p for p in unique_sites if p < len(q)]
+        hom_toks = evaluator._select_homolog_tokens(len(q), homologs or (), k_homologs if homologs else 0)
+        base_q = encode_e1_single_sequence(q, evaluator.vocab)
+        aa20_t = evaluator.aa20_ids_t.to(dev)
+        with _precision_ctx(str(dev), evaluator.dtype):
+            for start in range(0, len(valid_sites), bs):
+                chunk = valid_sites[start : start + bs]
+                packed = []
+                for p in chunk:
+                    qt = list(base_q)
+                    qt[2 + p] = evaluator.mask_id
+                    packed.append([*hom_toks, qt])
+                inp, w_pos, g_pos, s_ids, q_offs = prepare_e1_multiseq_batch(packed, pad_id=evaluator.pad_id, device=dev)
+                logits = evaluator.model(inp, w_pos, g_pos, s_ids).logits.float()
+                for r_i, p in enumerate(chunk):
+                    z20 = aa20_restricted_logits(logits[r_i, q_offs[r_i] + p, :], aa20_t)
+                    site_log_probs[p] = F.log_softmax(z20, dim=-1).detach().cpu().numpy()
+
+    elif isinstance(evaluator, (ProSSTOpenEvaluator, VenusREMOpenEvaluator)):
+        is_vrem = isinstance(evaluator, VenusREMOpenEvaluator)
+        pe = evaluator.prosst if is_vrem else evaluator
+        q = wt_sequence[: pe.max_residues]
+        valid_sites = [p for p in unique_sites if p < len(q)]
+        base_row = torch.as_tensor(pe.encode_sequence_ids(q), dtype=torch.long, device=dev)
+        ss_row = torch.as_tensor(
+            pe.encode_structure_ids(len(q), coords=coords, three_di_seq=three_di_seq), dtype=torch.long, device=dev
+        )
+        aa20_t = pe.aa20_ids_t.to(dev)
+        hom_lp_t: torch.Tensor | None = None
+        if is_vrem and homologs:
+            sel_h = [h for h in homologs[:k_homologs] if h.strip()]
+            if sel_h:
+                hom_lp_t = torch.as_tensor(
+                    compute_venusrem_homolog_profile_log_probs(q, sel_h, pseudocount=evaluator.pseudocount),
+                    dtype=torch.float32,
+                    device=dev,
+                )
+        with _precision_ctx(str(dev), pe.dtype):
+            for start in range(0, len(valid_sites), bs):
+                chunk = valid_sites[start : start + bs]
+                b_inp = base_row.unsqueeze(0).repeat(len(chunk), 1)
+                b_ss = ss_row.unsqueeze(0).repeat(len(chunk), 1)
+                b_attn = torch.ones_like(b_inp)
+                for r_i, p in enumerate(chunk):
+                    b_inp[r_i, 1 + p] = pe.MASK_ID
+                logits = pe._forward_prosst(b_inp, b_attn, b_ss).logits.float()
+                for r_i, p in enumerate(chunk):
+                    z20 = aa20_restricted_logits(logits[r_i, 1 + p, :], aa20_t)
+                    if is_vrem and hom_lp_t is not None:
+                        lp = fuse_venusrem_aa20_logits(z20, hom_lp_t[p], alpha=evaluator.alpha)
+                    else:
+                        lp = F.log_softmax(z20, dim=-1)
+                    site_log_probs[p] = lp.detach().cpu().numpy()
+
+    elif isinstance(evaluator, SaProtOpenEvaluator):
+        q = wt_sequence[: evaluator.adapter.spec.max_residues]
+        valid_sites = [p for p in unique_sites if p < len(q)]
+        s3 = three_di_seq[: len(q)] if three_di_seq is not None else None
+        ids, offset = evaluator.adapter._encode_sequence(q, three_di_seq=s3)
+        base_row = torch.as_tensor(ids, dtype=torch.long, device=dev)
+        with _precision_ctx(str(dev), evaluator.dtype):
+            for start in range(0, len(valid_sites), bs):
+                chunk = valid_sites[start : start + bs]
+                b_inp = base_row.unsqueeze(0).repeat(len(chunk), 1)
+                b_attn = torch.ones_like(b_inp)
+                known: list[str | None] = []
+                for r_i, p in enumerate(chunk):
+                    if s3 is not None and s3[p].lower() in evaluator.adapter.hash_struct_id:
+                        sc = s3[p].lower()
+                        b_inp[r_i, offset + p] = evaluator.adapter.hash_struct_id[sc]
+                        known.append(sc)
+                    else:
+                        b_inp[r_i, offset + p] = evaluator.adapter.mask_id
+                        known.append(None)
+                logits = evaluator.adapter._forward_logits(b_inp, attention_mask=b_attn)
+                for r_i, (p, kn) in enumerate(zip(chunk, known)):
+                    z20 = evaluator._aa20_logits_from_full(logits[r_i, offset + p], kn)
+                    site_log_probs[p] = F.log_softmax(z20, dim=-1).detach().cpu().numpy()
+
+    elif isinstance(evaluator, DPLM2OpenEvaluator):
+        from src.capability.unified.dplm2_adapter import AA_MASK_ID, DPLM2_AA20_IDS, _encode_aa_to_ids
+
+        ad = evaluator.adapter_struct if (coords is not None and evaluator.adapter_struct is not None) else evaluator.adapter_seq
+        q = wt_sequence[:1022]
+        valid_sites = [p for p in unique_sites if p < len(q)]
+        aa_ids = _encode_aa_to_ids(q)
+        s_ids, single_mod = ad._resolve_struct_ids(len(q), coords=coords if ad is evaluator.adapter_struct else None)
+        base_paired, half = ad._build_paired_ids([aa_ids], [s_ids])
+        base_paired = base_paired.to(dev)
+        aa20_t = torch.as_tensor(DPLM2_AA20_IDS, dtype=torch.long, device=dev)
+        with _precision_ctx(str(dev), evaluator.dtype):
+            for start in range(0, len(valid_sites), bs):
+                chunk = valid_sites[start : start + bs]
+                batch = base_paired.expand(len(chunk), -1).clone()
+                for r_i, p in enumerate(chunk):
+                    batch[r_i, half + 1 + p] = AA_MASK_ID
+                net_out = ad._forward_paired(batch, single_modality=single_mod)
+                aa_logits = ad._extract_aa_logits(net_out, half).float()
+                for r_i, p in enumerate(chunk):
+                    z20 = aa20_restricted_logits(aa_logits[r_i, 1 + p, :], aa20_t)
+                    site_log_probs[p] = F.log_softmax(z20, dim=-1).detach().cpu().numpy()
+
+    elif isinstance(evaluator, (MaskedLMOpenEvaluator, AIDOProteinOpenEvaluator)):
+        mlm_ev = evaluator._mlm_delegate if isinstance(evaluator, AIDOProteinOpenEvaluator) else evaluator
+        if mlm_ev is None:
+            raise RuntimeError(f"{evaluator.model_id}: encoder-only checkpoint lacks MLM head for zero-shot ddG")
+        ids, offset = mlm_ev._encode_aa_tokens(wt_sequence)
+        max_l = min(len(wt_sequence), mlm_ev.max_residues)
+        valid_sites = [p for p in unique_sites if p < max_l]
+        base_row = torch.as_tensor(ids, dtype=torch.long, device=dev)
+        aa20_t = mlm_ev.aa20_ids_t.to(dev)
+        with _precision_ctx(str(dev), mlm_ev.dtype):
+            for start in range(0, len(valid_sites), bs):
+                chunk = valid_sites[start : start + bs]
+                b_inp = base_row.unsqueeze(0).repeat(len(chunk), 1)
+                b_attn = torch.ones_like(b_inp)
+                for r_i, p in enumerate(chunk):
+                    b_inp[r_i, offset + p] = mlm_ev.mask_id
+                logits = mlm_ev._forward_batch(b_inp, b_attn)
+                for r_i, p in enumerate(chunk):
+                    z20 = aa20_restricted_logits(logits[r_i, offset + p, :], aa20_t)
+                    site_log_probs[p] = F.log_softmax(z20, dim=-1).detach().cpu().numpy()
+
+    else:
+        raise NotImplementedError(
+            f"{evaluator.model_id}: mutation log-odds helper not implemented for {type(evaluator).__name__}"
+        )
+
+    scores: list[float] = []
+    for pos, wt_aa, mut_aa in mutations:
+        lp = site_log_probs.get(int(pos))
+        if lp is None or wt_aa not in AA20_INDEX or mut_aa not in AA20_INDEX:
+            scores.append(float("nan"))
+        else:
+            scores.append(float(lp[AA20_INDEX[mut_aa]] - lp[AA20_INDEX[wt_aa]]))
+    return scores
+
+
 def load_open_audit_evaluator(
     model_spec: str,
     *,
@@ -6677,10 +10308,36 @@ def load_open_audit_evaluator(
         "prot_t5": "prot_t5",
         "msa_transformer": "msa_transformer",
         "causal_msa": "causal_msa",
+        "hyplm_flash": "hyplm_flash",
+        "profluent_e1": "profluent_e1",
+        "e1": "profluent_e1",
+        "prosst": "prosst",
+        "venusrem": "venusrem",
+        "venusplm": "venusplm_mlm",
+        "aido_protein": "aido_protein",
+        "aido": "aido_protein",
     }
     detected = _detect_family_from_dir(ckpt_dir, model_spec) if fam == "auto" else explicit_map.get(
         fam, _detect_family_from_dir(ckpt_dir, model_spec)
     )
+
+    if detected == "hyplm_flash":
+        return _load_hyplm_flash_evaluator(model_spec, ckpt_dir, device=eff_dev, dtype=dtype_name)
+
+    if detected == "profluent_e1":
+        return _load_profluent_e1_evaluator(model_spec, ckpt_dir, device=eff_dev, dtype=dtype_name)
+
+    if detected == "venusrem":
+        return _load_venusrem_evaluator(model_spec, ckpt_dir, device=eff_dev, dtype=dtype_name)
+
+    if detected == "prosst":
+        return _load_prosst_evaluator(model_spec, ckpt_dir, device=eff_dev, dtype=dtype_name)
+
+    if detected == "venusplm_mlm":
+        return _load_venusplm_evaluator(model_spec, ckpt_dir, device=eff_dev, dtype=dtype_name)
+
+    if detected == "aido_protein":
+        return _load_aido_protein_evaluator(model_spec, ckpt_dir, device=eff_dev, dtype=dtype)
 
     if detected == "proteinmpnn":
         adapter = load_proteinmpnn_adapter("proteinmpnn-v-020", model_root=ckpt_dir, device=eff_dev, dtype=dtype_name)

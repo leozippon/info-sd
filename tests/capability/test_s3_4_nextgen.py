@@ -420,6 +420,8 @@ def test_stage3_flagship_7pillar_endgame_and_provenance_ledger(tmp_path: Path, m
         ckpt_path,
     )
 
+    from src.capability.supply_demand.corpus import sha256_file
+
     receipt_path = tmp_path / f"{spec.run_id}.json"
     atomic_write_json_with_sha256(
         receipt_path,
@@ -428,6 +430,7 @@ def test_stage3_flagship_7pillar_endgame_and_provenance_ledger(tmp_path: Path, m
             "run_id": spec.run_id,
             "status": "complete",
             "objective": "mlm_15",
+            "checkpoint_sha256": sha256_file(ckpt_path),
             "tokens_seen": 14_689_504_200,
             "final_eval": {
                 "H_unseen_fold": 3.91,

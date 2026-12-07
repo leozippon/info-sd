@@ -1,0 +1,126 @@
+{
+  "architecture": {
+    "arch_id": "dense",
+    "attnres_weight_decay": 0.0,
+    "custom_scale": {
+      "base_lr": 0.0005883,
+      "d_ff": 2176,
+      "d_model": 768,
+      "exact_embedding_params": 33024,
+      "exact_non_embedding_params": 154864512,
+      "exact_total_params": 154897536,
+      "max_batch_size": 64,
+      "n_heads": 12,
+      "n_layers": 21,
+      "nominal_params": 155000000,
+      "scale_id": "neurips24_clm_fixed_tok_155m"
+    },
+    "engram": {
+      "d_mem": 128,
+      "enabled": false,
+      "include_6mer": false,
+      "inject_layers": [],
+      "n_heads": 4,
+      "orders": [
+        3,
+        4,
+        5
+      ],
+      "table_multiplier": 4.0,
+      "weight_decay": 0.0
+    },
+    "engram_context_mask_prob": 0.0,
+    "engram_dropout": 0.0,
+    "family": "dense",
+    "looped": {
+      "enabled": false,
+      "k_loop": 1,
+      "max_loop_steps": 4,
+      "readout_layers": null,
+      "stem_layers": null
+    },
+    "routing": {
+      "attn_gate_mode": "none",
+      "attnres": {
+        "loop_share_queries": false,
+        "mode": "none",
+        "n_blocks": null,
+        "norm_eps": 1e-06
+      },
+      "mhc": {
+        "diag_init": 3.0,
+        "enabled": false,
+        "n_streams": 4,
+        "sinkhorn_iters": 5
+      },
+      "moe_bias_update_rate": 0.001,
+      "moe_d_ff_expert": null,
+      "moe_layer_indices": [],
+      "moe_n_experts": 8,
+      "moe_top_k": 2,
+      "use_moe": false,
+      "use_value_residual": false
+    },
+    "scale_id": "neurips24_clm_fixed_tok_155m",
+    "stabilized_routing": false
+  },
+  "arm_id": "s3_4_expanded_balanced_full",
+  "aux_geom": {
+    "contact_cutoff_angstrom": 8.5,
+    "contact_min_seq_sep": 6,
+    "enabled": false,
+    "geom_dim": 16,
+    "lambda_contact": 0.25,
+    "lambda_geom": 0.25,
+    "lambda_z1": 0.15,
+    "pair_proj_dim": 64,
+    "use_z1_head": false,
+    "z1_vocab_size": 20
+  },
+  "batch_size": 64,
+  "capacity_ratio": 1.0,
+  "checkpoint_interval_sec": 600.0,
+  "cooldown_fraction": 0.1,
+  "d_tokens": 25000000,
+  "data_seed": 20261127,
+  "eval_downstream_at_milestones": true,
+  "eval_epochs": [
+    1,
+    2,
+    4,
+    6,
+    8,
+    10,
+    12,
+    14
+  ],
+  "eval_layerwise_probes_at_final": true,
+  "eval_temperature_calibration": true,
+  "grad_accum_steps": 42,
+  "gradient_checkpointing": null,
+  "lr_schedule": "wsd",
+  "m_families": 4096,
+  "mask_rate": null,
+  "max_epochs": 14,
+  "max_seq_len": 512,
+  "min_lr_ratio": 0.05,
+  "muon_lr": 0.02,
+  "muon_lr_scale": null,
+  "n_sequences_override": null,
+  "objective": "ar",
+  "optimizer": "muon",
+  "peak_lr_override": null,
+  "pool_type": "natural",
+  "precision": "bf16",
+  "run_id": "s3_4_flagship_control_neurips24_clm_fixed_tok_155m_dense_ar_muon_e14",
+  "save_final_checkpoint": true,
+  "save_milestone_epochs": [
+    7
+  ],
+  "scale_muon_by_width_and_loop": true,
+  "seed": 20261203,
+  "stage": "stage3_traditional_scaling_controls",
+  "warmup_steps_override": null,
+  "weight_decay": 0.01,
+  "zero1_shard_optimizer": true
+}

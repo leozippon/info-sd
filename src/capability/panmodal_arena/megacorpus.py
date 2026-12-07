@@ -1,0 +1,2608 @@
+"""Zero-leakage streaming pan-modal megacorpus storage guards, binary memmap shards, and stratified 3D+sequence DDP sampler."""
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import gzip
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+from typing import Any
+
+import numpy as np
+
+try:
+    import torch
+    from torch.utils.data import Dataset as _TorchDataset
+    from torch.utils.data import Sampler as _TorchSampler
+except ImportError:  # pragma: no cover - lightweight storage hub nodes without PyTorch
+    torch = None  # type: ignore[assignment]
+
+    class _TorchDataset:  # type: ignore[no-redef]
+        def __class_getitem__(cls, _item: Any) -> Any:
+            return cls
+
+    class _TorchSampler:  # type: ignore[no-redef]
+        def __class_getitem__(cls, _item: Any) -> Any:
+            return cls
+
+from ..supply_demand.corpus import (
+    CATH_H_RE,
+    THREE_TO_ONE,
+    atomic_write_json_with_sha256,
+    cath_topology_of,
+    sha256_file,
+)
+from ..supply_demand.spec import AA20, AA_TO_ID, assert_no_forbidden_infra_strings
+from .spec import PAD_AA_ID
+
+MEGACORPUS_SEQ_SHARD_SCHEMA: str = "panmodal_megacorpus_seq_shard"
+MEGACORPUS_STRUCT3D_SHARD_SCHEMA: str = "panmodal_megacorpus_struct3d_shard"
+MEGACORPUS_SHIELD_MANIFEST_SCHEMA: str = "panmodal_megacorpus_shield_manifest"
+MEGACORPUS_PROGRESS_SCHEMA: str = "panmodal_megacorpus_build_progress"
+
+ATOM_ORDER: tuple[str, str, str, str] = ("N", "CA", "C", "O")
+ATOM_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(ATOM_ORDER)}
+AA20_BYTES: bytes = b"ACDEFGHIKLMNPQRSTVWY"
+
+EBI_AFDB_V6_BASE_URL: str = "https://ftp.ebi.ac.uk/pub/databases/alphafold/latest"
+FOLDSEEK_DATABASES_BASE_URL: str = "https://foldseek.steineggerlab.workers.dev"
+FOLDSEEK_AFDB50_TAR_URL: str = f"{FOLDSEEK_DATABASES_BASE_URL}/afdb50.tar.gz"
+FOLDSEEK_AFDB_SWISSPROT_TAR_URL: str = f"{FOLDSEEK_DATABASES_BASE_URL}/afdb_swissprot.tar.gz"
+FOLDSEEK_AFDB_PROTEOME_TAR_URL: str = f"{FOLDSEEK_DATABASES_BASE_URL}/afdb_proteome.tar.gz"
+AFDB_CLUSTER_V6_REPS_TSV_URL: str = (
+    "https://steineggerlab.s3.amazonaws.com/afdb-cluster/v6/"
+    "2-repId_isDark_nMem_repLen_avgLen_repPlddt_avgPlddt_LCAtaxId.tsv.gz"
+)
+ALPHAFOLD_CDN_PDB_V6_TEMPLATE: str = "https://alphafold.ebi.ac.uk/files/AF-{accession}-F1-model_v6.pdb"
+
+UNIREF90_UNIPROT_HTTPS_URL: str = (
+    "https://ftp.uniprot.org/pub/databases/uniprot/uniref/uniref90/uniref90.fasta.gz"
+)
+UNIREF90_EBI_HTTPS_URL: str = (
+    "https://ftp.ebi.ac.uk/pub/databases/uniprot/uniref/uniref90/uniref90.fasta.gz"
+)
+OMG_PROT50_HF_OFFICIAL_TEMPLATE: str = (
+    "https://huggingface.co/datasets/tattabio/OMG_prot50/resolve/main/data/train-{shard_idx:05d}-of-00032.parquet"
+)
+OMG_PROT50_HF_MIRROR_TEMPLATE: str = (
+    "https://hf-mirror.com/datasets/tattabio/OMG_prot50/resolve/main/data/train-{shard_idx:05d}-of-00032.parquet"
+)
+OMG_PROT50_NUM_SHARDS: int = 32
+
+CANONICAL_EBI_AFDB_V6_UP_TARBALLS: tuple[str, ...] = (
+    "UP000000429_85962_HELPY_v6.tar",
+    "UP000000437_7955_DANRE_v6.tar",
+    "UP000000535_242231_NEIG1_v6.tar",
+    "UP000000559_237561_CANAL_v6.tar",
+    "UP000000579_71421_HAEIN_v6.tar",
+    "UP000000586_171101_STRR6_v6.tar",
+    "UP000000589_10090_MOUSE_v6.tar",
+    "UP000000625_83333_ECOLI_v6.tar",
+    "UP000000799_192222_CAMJE_v6.tar",
+    "UP000000803_7227_DROME_v6.tar",
+    "UP000000805_243232_METJA_v6.tar",
+    "UP000000806_272631_MYCLE_v6.tar",
+    "UP000001014_99287_SALTY_v6.tar",
+    "UP000001450_36329_PLAF7_v6.tar",
+    "UP000001584_83332_MYCTU_v6.tar",
+    "UP000001631_447093_AJECG_v6.tar",
+    "UP000001940_6239_CAEEL_v6.tar",
+    "UP000002059_502779_PARBA_v6.tar",
+    "UP000002195_44689_DICDI_v6.tar",
+    "UP000002296_353153_TRYCC_v6.tar",
+    "UP000002311_559292_YEAST_v6.tar",
+    "UP000002438_208964_PSEAE_v6.tar",
+    "UP000002485_284812_SCHPO_v6.tar",
+    "UP000002494_10116_RAT_v6.tar",
+    "UP000002716_300267_SHIDS_v6.tar",
+    "UP000005640_9606_HUMAN_v6.tar",
+    "UP000006304_1133849_9NOCA1_v6.tar",
+    "UP000006548_3702_ARATH_v6.tar",
+    "UP000006672_6279_BRUMA_v6.tar",
+    "UP000007305_4577_MAIZE_v6.tar",
+    "UP000007841_1125630_KLEPH_v6.tar",
+    "UP000008153_5671_LEIIN_v6.tar",
+    "UP000008524_185431_TRYB2_v6.tar",
+    "UP000008816_93061_STAA8_v6.tar",
+    "UP000008827_3847_SOYBN_v6.tar",
+    "UP000008854_6183_SCHMA_v6.tar",
+    "UP000018087_1391915_SPOS1_v6.tar",
+    "UP000024404_6282_ONCVO_v6.tar",
+    "UP000030665_36087_TRITR_v6.tar",
+    "UP000035681_6248_STRER_v6.tar",
+    "UP000053029_1442368_9EURO2_v6.tar",
+    "UP000059680_39947_ORYSJ_v6.tar",
+    "UP000078237_100816_9PEZI1_v6.tar",
+    "UP000094526_86049_9EURO1_v6.tar",
+    "UP000270924_6293_WUCBA_v6.tar",
+    "UP000274756_318479_DRAME_v6.tar",
+)
+SWISSPROT_AFDB_V6_TARBALL: str = "swissprot_pdb_v6.tar"
+CANONICAL_EBI_AFDB_V6_TARBALLS: tuple[str, ...] = (
+    SWISSPROT_AFDB_V6_TARBALL,
+    *CANONICAL_EBI_AFDB_V6_UP_TARBALLS,
+)
+
+_AA_ENCODE_LUT = np.full(256, 255, dtype=np.uint8)
+for _ch, _idx in AA_TO_ID.items():
+    _AA_ENCODE_LUT[ord(_ch)] = int(_idx)
+_ID_TO_ASCII = np.frombuffer(AA20.encode("ascii"), dtype=np.uint8)
+
+_ONE_TO_THREE: dict[str, str] = {v: k for k, v in THREE_TO_ONE.items() if k != "MSE"}
+_AA3_EXTENDED: dict[str, str] = {
+    **THREE_TO_ONE,
+    "SEC": "C",
+    "PYL": "K",
+    "SEP": "S",
+    "TPO": "T",
+    "PTR": "Y",
+}
+_AFDB_ACC_RE = re.compile(r"^AF-([A-Za-z0-9]+)-F\d+")
+
+
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# --------------------------------------------------------------------------- #
+# 1. Hard Programmatic Storage & Resource Safety Guards
+# --------------------------------------------------------------------------- #
+
+
+class StorageSafetyError(RuntimeError):
+    """Raised when a target path falls on a root overlay or violates free-space / scratch caps."""
+
+
+def _resolve_existing_ancestor(path: Path | str) -> Path:
+    cur = Path(path).expanduser()
+    if not cur.is_absolute():
+        cur = (Path.cwd() / cur)
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    return Path(os.path.realpath(cur))
+
+
+def _unescape_proc_mount_path(raw: str) -> str:
+    return (
+        raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def find_mount_entry(
+    resolved_dir: Path,
+    *,
+    mounts_text: str | None = None,
+) -> tuple[str, str]:
+    """Return `(mountpoint, fstype)` with longest prefix matching `resolved_dir`."""
+    if mounts_text is None:
+        proc_mounts = Path("/proc/mounts")
+        if not proc_mounts.is_file():
+            return "/", "unknown"
+        mounts_text = proc_mounts.read_text(encoding="utf-8", errors="replace")
+
+    target_s = str(resolved_dir)
+    best_mp = "/"
+    best_fs = "unknown"
+    best_len = -1
+    for line in mounts_text.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mp = _unescape_proc_mount_path(parts[1])
+        fs = parts[2]
+        if mp == "/":
+            match = True
+        else:
+            mp_clean = mp.rstrip("/")
+            match = target_s == mp_clean or target_s.startswith(mp_clean + "/")
+        if match and len(mp) >= best_len:
+            best_mp = mp
+            best_fs = fs
+            best_len = len(mp)
+    return best_mp, best_fs
+
+
+def assert_safe_storage_mount(
+    path: Path | str,
+    min_free_gib: float = 80.0,
+    *,
+    forbid_root_overlay: bool = True,
+    mounts_text: str | None = None,
+) -> dict[str, Any]:
+    """Verify `path` resides on a non-overlay high-capacity mount with `>= min_free_gib` available.
+
+    Prevents accidental writes to a container's `50 GB` `/` root overlay (including unmounted
+    mountpoint directories like `/home/dataset-assist-0` on compute nodes where only `/dev/shm`
+    is mounted).
+    """
+    ancestor = _resolve_existing_ancestor(path)
+    st = os.statvfs(ancestor)
+    gib = float(1 << 30)
+    total_gib = (float(st.f_frsize) * float(st.f_blocks)) / gib
+    avail_gib = (float(st.f_frsize) * float(st.f_bavail)) / gib
+    mountpoint, fstype = find_mount_entry(ancestor, mounts_text=mounts_text)
+
+    if forbid_root_overlay and mountpoint == "/":
+        if fstype in ("overlay", "overlayfs", "rootfs") or total_gib < 80.0:
+            raise StorageSafetyError(
+                f"Refusing to write to root container overlay {path!s} "
+                f"(resolved={ancestor!s}, mount={mountpoint!r}, fstype={fstype!r}, "
+                f"total_gib={total_gib:.2f}, avail_gib={avail_gib:.2f})"
+            )
+
+    if avail_gib < float(min_free_gib):
+        raise StorageSafetyError(
+            f"Insufficient free space for {path!s} on mount {mountpoint!r} ({fstype}): "
+            f"avail={avail_gib:.2f} GiB < required min_free_gib={float(min_free_gib):.2f} GiB"
+        )
+
+    return {
+        "path": str(path),
+        "resolved_ancestor": str(ancestor),
+        "mountpoint": mountpoint,
+        "fstype": fstype,
+        "total_gib": round(total_gib, 3),
+        "avail_gib": round(avail_gib, 3),
+    }
+
+
+def measure_directory_gib(root: Path | str) -> float:
+    """Return total size in GiB of all regular files inside `root` (`0.0` if absent)."""
+    p = Path(root)
+    if not p.exists():
+        return 0.0
+    total_bytes = 0
+    for dirpath, _dirnames, filenames in os.walk(p):
+        for fn in filenames:
+            fp = os.path.join(dirpath, fn)
+            try:
+                st = os.lstat(fp)
+            except OSError:
+                continue
+            if os.path.isfile(fp) and not os.path.islink(fp):
+                total_bytes += int(st.st_size)
+    return float(total_bytes) / float(1 << 30)
+
+
+def assert_scratch_budget(scratch_dir: Path | str, max_used_gib: float = 120.0) -> float:
+    """Ensure `scratch_dir` usage stays strictly within `max_used_gib` (e.g. `<= 120 GiB` on `/dev/shm`)."""
+    used_gib = measure_directory_gib(scratch_dir)
+    if used_gib > float(max_used_gib):
+        raise StorageSafetyError(
+            f"Scratch directory {scratch_dir!s} uses {used_gib:.2f} GiB > budget {float(max_used_gib):.2f} GiB"
+        )
+    return used_gib
+
+
+def enforce_cpu_only_worker_limits(*, max_threads: int = 24, nice_level: int = 15) -> dict[str, Any]:
+    """Pin current process to zero GPUs (`CUDA_VISIBLE_DEVICES=''`), cap threads `<= 24`, and nice CPU."""
+    if int(max_threads) < 1 or int(max_threads) > 24:
+        raise ValueError(f"max_threads must be in [1, 24] to protect co-resident DDP training, got {max_threads}")
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    per_lib = str(min(4, int(max_threads)))
+    for env_key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[env_key] = per_lib
+    if torch is not None:
+        try:
+            torch.set_num_threads(min(4, int(max_threads)))
+        except Exception:
+            pass
+    applied_nice = 0
+    if hasattr(os, "nice"):
+        try:
+            cur_nice = os.nice(0)
+            if cur_nice < int(nice_level):
+                applied_nice = os.nice(int(nice_level) - cur_nice)
+            else:
+                applied_nice = cur_nice
+        except OSError:
+            applied_nice = 0
+    return {
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+        "max_threads": int(max_threads),
+        "nice_level": int(applied_nice),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 2. Sequence Encoding, Entropy, Family Hashing, & Layer-1 Filtering Primitives
+# --------------------------------------------------------------------------- #
+
+
+def extract_uniprot_accession(header_id: str) -> str:
+    """Extract canonical UniProtKB/UniParc accession from UniRef50, UniRef90, Foldseek, or AFDB IDs."""
+    tok = str(header_id).strip().split()[0]
+    for suf in (".pdb.gz", ".ent.gz", ".cif.gz", ".pdb", ".ent", ".cif"):
+        if tok.endswith(suf):
+            tok = tok[: -len(suf)]
+            break
+    for prefix in (
+        "UniRef50_",
+        "UniRef90_",
+        "UniRef100_",
+        "AFDB50_",
+        "AFDB6_",
+        "AFDBX_",
+        "AFDB_",
+        "FSSP_",
+        "FS50_",
+    ):
+        if tok.startswith(prefix):
+            tok = tok[len(prefix) :]
+            break
+    m_af = _AFDB_ACC_RE.match(tok)
+    if m_af is not None:
+        return m_af.group(1)
+    if "|" in tok:
+        parts = tok.split("|")
+        if len(parts) >= 2 and parts[0] in ("sp", "tr"):
+            tok = parts[1]
+    if "-" in tok and not tok.startswith("UPI"):
+        tok = tok.split("-", 1)[0]
+    return tok
+
+
+def normalize_family_id(raw_fam: str) -> str:
+    """Normalize family identifier into `CATH:<h>`, `PF:<pf>`, `IPR:<ipr>`, `OMG:<grp>`, or `""`."""
+    val = str(raw_fam or "").strip()
+    if not val or val.startswith("DARK"):
+        return ""
+    if CATH_H_RE.match(val):
+        return f"CATH:{val}"
+    if val.startswith(("CATH:", "PF:", "IPR:", "OMG:", "STRUCT3D:", "AF3D:")):
+        return val
+    if re.match(r"^PF\d{5,}$", val):
+        return f"PF:{val}"
+    if re.match(r"^IPR\d{6,}$", val):
+        return f"IPR:{val}"
+    return val
+
+
+def family_str_to_uint32(fam_id: str) -> int:
+    """Map normalized family ID deterministically to `uint32` (`0` = unannotated/dark, `1..2^32-1` = named)."""
+    norm = normalize_family_id(fam_id)
+    if not norm:
+        return 0
+    val = int.from_bytes(hashlib.blake2b(norm.encode("utf-8"), digest_size=4).digest(), "little")
+    return val if val != 0 else 1
+
+
+def is_family_forbidden(fam_id: str, forbidden_sigs: set[str] | frozenset[str]) -> bool:
+    """Return True iff `fam_id` overlaps any Layer-1 held-out CATH-T, CATH-H, Pfam, or InterPro signature."""
+    norm = normalize_family_id(fam_id)
+    if not norm:
+        return False
+    if norm in ("FORBIDDEN", "FORBIDDEN_BRIDGE") or norm in forbidden_sigs:
+        return True
+    if norm.startswith("CATH:"):
+        ch = norm.split(":", 1)[1]
+        if ch in forbidden_sigs or f"G3DSA:{ch}" in forbidden_sigs:
+            return True
+        if CATH_H_RE.match(ch):
+            ct = cath_topology_of(ch)
+            if ct in forbidden_sigs or f"G3DSA_T:{ct}" in forbidden_sigs:
+                return True
+    elif norm.startswith(("PF:", "IPR:")):
+        code = norm.split(":", 1)[1]
+        if code in forbidden_sigs:
+            return True
+    return False
+
+
+def seq_sha256_bytes32(seq: str | bytes) -> bytes:
+    """Return raw 32-byte SHA-256 digest of canonical uppercase amino-acid sequence."""
+    raw = seq.encode("ascii") if isinstance(seq, str) else seq
+    return hashlib.sha256(raw).digest()
+
+
+def seq_hash64(seq: str | bytes) -> int:
+    """Return deterministic unsigned 64-bit sequence digest (little-endian first 8 bytes of SHA-256)."""
+    return int.from_bytes(seq_sha256_bytes32(seq)[:8], "little", signed=False)
+
+
+def encode_aa20_bytes(seq: str | bytes) -> np.ndarray | None:
+    """Encode uppercase ASCII sequence into `uint8[L]` in `0..19`, returning `None` if non-AA20."""
+    raw = seq.encode("ascii", errors="ignore") if isinstance(seq, str) else seq
+    if isinstance(seq, str) and len(raw) != len(seq):
+        return None
+    if len(raw) == 0 or raw.translate(None, AA20_BYTES):
+        return None
+    return _AA_ENCODE_LUT[np.frombuffer(raw, dtype=np.uint8)].copy()
+
+
+def decode_tokens_u8(tokens: np.ndarray) -> str:
+    """Decode `uint8[L]` (`0..19`) back into canonical uppercase amino-acid string."""
+    return _ID_TO_ASCII[np.asarray(tokens, dtype=np.uint8)].tobytes().decode("ascii")
+
+
+def shannon_entropy_bits_tokens(tokens_u8: np.ndarray) -> float:
+    """Compute amino-acid Shannon entropy in bits (`[0, log2(20)]`) from `uint8[L]` tokens."""
+    n = int(tokens_u8.size)
+    if n <= 0:
+        return 0.0
+    counts = np.bincount(tokens_u8, minlength=20)
+    nz = counts[counts > 0].astype(np.float64)
+    probs = nz / float(n)
+    return float(-(probs * np.log2(probs)).sum())
+
+
+def shannon_entropy_bits_fast(seq: str | bytes) -> float:
+    """Compute amino-acid Shannon entropy in bits for an uppercase AA20 sequence."""
+    toks = encode_aa20_bytes(seq)
+    if toks is None:
+        return 0.0
+    return shannon_entropy_bits_tokens(toks)
+
+
+@dataclass
+class Layer1ShieldIndex:
+    """Consolidated in-memory Layer-1 annotation & holdout SHA-256 shield."""
+
+    forbidden_sigs: frozenset[str]
+    forbidden_accs: set[str]
+    clean_acc_to_fam: dict[str, str]
+    holdout_sha256_b32: set[bytes]
+    holdout_hash64: set[int]
+
+    @classmethod
+    def empty(cls) -> Layer1ShieldIndex:
+        return cls(
+            forbidden_sigs=frozenset(),
+            forbidden_accs=set(),
+            clean_acc_to_fam={},
+            holdout_sha256_b32=set(),
+            holdout_hash64=set(),
+        )
+
+    @classmethod
+    def load_from_dir(cls, shield_dir: Path) -> Layer1ShieldIndex:
+        """Load packaged Layer-1 shield files (`forbidden_sigs.txt`, `forbidden_accs.txt[.gz]`, `clean_acc_fam.tsv[.gz]`, `holdout_sha256.bin`)."""
+        sigs: set[str] = set()
+        sigs_p = shield_dir / "layer1_forbidden_sigs.txt"
+        if sigs_p.is_file():
+            for ln in sigs_p.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    sigs.add(ln.strip())
+
+        forb_accs: set[str] = set()
+        for cand_name in ("layer1_forbidden_accs.txt.gz", "layer1_forbidden_accs.txt"):
+            fp = shield_dir / cand_name
+            if fp.is_file():
+                opener = gzip.open if cand_name.endswith(".gz") else open
+                with opener(fp, "rt", encoding="utf-8") as fh:
+                    for ln in fh:
+                        a = ln.strip()
+                        if a:
+                            forb_accs.add(a)
+                break
+
+        acc_to_fam: dict[str, str] = {}
+        for cand_name in ("layer1_clean_acc_fam.tsv.gz", "layer1_clean_acc_fam.tsv"):
+            fp = shield_dir / cand_name
+            if fp.is_file():
+                opener = gzip.open if cand_name.endswith(".gz") else open
+                with opener(fp, "rt", encoding="utf-8") as fh:
+                    for ln in fh:
+                        pts = ln.rstrip("\n").split("\t")
+                        if len(pts) >= 2 and pts[0] not in forb_accs:
+                            acc_to_fam[pts[0]] = pts[1]
+                break
+
+        holdout_b32: set[bytes] = set()
+        holdout_h64: set[int] = set()
+        sha_bin = shield_dir / "holdout_sha256.bin"
+        if not sha_bin.is_file():
+            raise RuntimeError(f"Missing mandatory Layer-1 holdout SHA-256 shield file: {sha_bin}")
+        raw = sha_bin.read_bytes()
+        if len(raw) < 32 or (len(raw) % 32) != 0:
+            raise RuntimeError(
+                f"Empty or corrupt Layer-1 holdout SHA-256 shield file {sha_bin}: size={len(raw)} bytes"
+            )
+        for off in range(0, len(raw), 32):
+            d = raw[off : off + 32]
+            holdout_b32.add(d)
+            holdout_h64.add(int.from_bytes(d[:8], "little", signed=False))
+
+        return cls(
+            forbidden_sigs=frozenset(sigs),
+            forbidden_accs=forb_accs,
+            clean_acc_to_fam=acc_to_fam,
+            holdout_sha256_b32=holdout_b32,
+            holdout_hash64=holdout_h64,
+        )
+
+    def resolve_and_check(self, record_id: str, raw_fam: str, seq_b32: bytes) -> tuple[bool, str]:
+        """Return `(is_allowed, normalized_family_id)` under Layer-1 rules."""
+        if seq_b32 in self.holdout_sha256_b32:
+            return False, ""
+        acc = extract_uniprot_accession(record_id)
+        if acc in self.forbidden_accs:
+            return False, ""
+        mapped = self.clean_acc_to_fam.get(acc, "")
+        if mapped in ("FORBIDDEN", "FORBIDDEN_BRIDGE"):
+            return False, ""
+        eff_fam = normalize_family_id(mapped or raw_fam)
+        if is_family_forbidden(eff_fam, self.forbidden_sigs):
+            return False, ""
+        return True, eff_fam
+
+
+# --------------------------------------------------------------------------- #
+# 3. Streaming 4-Atom [N, CA, C, O] 3D Tarball Parser & Partition Balancer
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class AfdbTarWorkItem:
+    """One partition slice of an EBI AlphaFold v6 tarball (supports modulo member striping)."""
+
+    tarball_name: str
+    member_mod_offset: int = 0
+    member_mod_stride: int = 1
+
+    @property
+    def url(self) -> str:
+        return f"{EBI_AFDB_V6_BASE_URL}/{self.tarball_name}"
+
+    @property
+    def slice_tag(self) -> str:
+        stem = self.tarball_name.removesuffix(".tar").removesuffix(".gz")
+        if self.member_mod_stride > 1:
+            return f"{stem}_m{self.member_mod_offset}of{self.member_mod_stride}"
+        return stem
+
+
+def partition_afdb_tarballs_balanced(
+    tarballs: Sequence[str] = CANONICAL_EBI_AFDB_V6_TARBALLS,
+    *,
+    num_partitions: int = 8,
+    stripe_swissprot: bool = True,
+) -> list[list[AfdbTarWorkItem]]:
+    """Partition EBI AFDB v6 tarballs across `num_partitions` boxes with universe-wide Swiss-Prot priority.
+
+    Places `swissprot_pdb_v6.tar` (`542,378` chains across the tree of life, striped across all
+    partitions) at the front of every partition's queue ahead of the 48 single-species reference
+    proteome tarballs.
+    """
+    if int(num_partitions) < 1:
+        raise ValueError(f"num_partitions must be >= 1, got {num_partitions}")
+    buckets: list[list[AfdbTarWorkItem]] = [[] for _ in range(int(num_partitions))]
+    proteomes = [t for t in tarballs if t != SWISSPROT_AFDB_V6_TARBALL and "_cif_" not in t]
+    has_sp = any(t == SWISSPROT_AFDB_V6_TARBALL for t in tarballs)
+
+    if has_sp:
+        if stripe_swissprot and int(num_partitions) > 1:
+            for p_idx in range(int(num_partitions)):
+                buckets[p_idx].append(
+                    AfdbTarWorkItem(
+                        tarball_name=SWISSPROT_AFDB_V6_TARBALL,
+                        member_mod_offset=p_idx,
+                        member_mod_stride=int(num_partitions),
+                    )
+                )
+        else:
+            buckets[0].append(AfdbTarWorkItem(tarball_name=SWISSPROT_AFDB_V6_TARBALL))
+
+    for idx, tname in enumerate(sorted(proteomes)):
+        buckets[idx % int(num_partitions)].append(AfdbTarWorkItem(tarball_name=tname))
+    return buckets
+
+
+@dataclass(frozen=True)
+class StreamingCandidate3D:
+    """In-memory 4-atom `[N, CA, C, O]` candidate structure prior to Layer-2/Layer-3 batch screening."""
+
+    record_id: str
+    sequence: str
+    tokens_u8: np.ndarray       # uint8[L]
+    coords_ncaco: np.ndarray    # float16[L, 4, 3]
+    coord_mask: np.ndarray      # bool[L]
+    plddt: np.ndarray           # float32[L]
+    mean_plddt: float
+    family_str: str
+    family_id_u32: int
+    seq_sha256_b32: bytes       # bytes of length 32
+    source_kind: str
+    is_ca_reconstructed: bool = False
+    precomputed_3di_u8: np.ndarray | None = None
+
+
+def _reconstruct_missing_carbonyl_oxygen(coords: np.ndarray, valid_ncac: np.ndarray) -> None:
+    missing_o = valid_ncac & (~np.isfinite(coords[:, 3, :]).all(axis=1))
+    if not np.any(missing_o):
+        return
+    L = int(coords.shape[0])
+    for idx in np.flatnonzero(missing_o):
+        i = int(idx)
+        n_xyz = coords[i, 0].astype(np.float64)
+        ca_xyz = coords[i, 1].astype(np.float64)
+        c_xyz = coords[i, 2].astype(np.float64)
+        if i + 1 < L and valid_ncac[i + 1]:
+            v1 = ca_xyz - c_xyz
+            v2 = coords[i + 1, 0].astype(np.float64) - c_xyz
+            v1 /= max(float(np.linalg.norm(v1)), 1e-6)
+            v2 /= max(float(np.linalg.norm(v2)), 1e-6)
+            bis = -(v1 + v2)
+            nrm = float(np.linalg.norm(bis))
+            if nrm > 1e-6:
+                coords[i, 3] = (c_xyz + 1.23 * (bis / nrm)).astype(coords.dtype)
+                continue
+        v_ca_c = c_xyz - ca_xyz
+        v_n_ca = ca_xyz - n_xyz
+        plane_n = np.cross(v_n_ca, v_ca_c)
+        perp = np.cross(plane_n, v_ca_c)
+        p_nrm = float(np.linalg.norm(perp))
+        u_c = v_ca_c / max(float(np.linalg.norm(v_ca_c)), 1e-6)
+        u_p = perp / p_nrm if p_nrm > 1e-6 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        o_dir = 0.50 * u_c + 0.866 * u_p
+        o_dir /= max(float(np.linalg.norm(o_dir)), 1e-6)
+        coords[i, 3] = (c_xyz + 1.23 * o_dir).astype(coords.dtype)
+
+
+def parse_ncaco_pdb_bytes(
+    raw_bytes: bytes,
+    *,
+    record_id: str,
+    source_kind: str = "afdb_v6",
+    min_len: int = 50,
+    max_len: int = 1024,
+    min_plddt: float = 75.0,
+    min_valid_frac: float = 0.95,
+    require_plddt: bool = True,
+    family_str: str = "",
+    seq_b32_precomputed: bytes | None = None,
+) -> StreamingCandidate3D | None:
+    """Parse 4-atom `[N, CA, C, O]` + pLDDT directly from in-memory uncompressed PDB bytes."""
+    res_order: list[tuple[str, str, str]] = []
+    res_aa: dict[tuple[str, str, str], str] = {}
+    res_atoms: dict[tuple[str, str, str], dict[str, tuple[float, float, float]]] = {}
+    res_bfac: dict[tuple[str, str, str], float] = {}
+    target_chain: str | None = None
+
+    for line in raw_bytes.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("ENDMDL"):
+            break
+        if not line.startswith("ATOM  ") or len(line) < 54:
+            continue
+        atom_name = line[12:16].strip()
+        if atom_name not in ATOM_INDEX:
+            continue
+        if line[16] not in (" ", "A", "1"):
+            continue
+        ch = line[21]
+        if target_chain is None:
+            target_chain = ch
+        elif ch != target_chain:
+            continue
+        rk = (ch, line[22:26], line[26])
+        if rk not in res_atoms:
+            res_order.append(rk)
+            if len(res_order) > int(max_len):
+                return None
+            res_aa[rk] = _AA3_EXTENDED.get(line[17:20].strip(), "X")
+            res_atoms[rk] = {}
+        if atom_name not in res_atoms[rk]:
+            try:
+                x = float(line[30:38])
+                y = float(line[38:46])
+                z = float(line[46:54])
+            except ValueError:
+                continue
+            res_atoms[rk][atom_name] = (x, y, z)
+            if atom_name == "CA":
+                try:
+                    res_bfac[rk] = float(line[60:66]) if len(line) >= 66 else float("nan")
+                except ValueError:
+                    res_bfac[rk] = float("nan")
+
+    n_res = len(res_order)
+    if n_res < int(min_len) or n_res > int(max_len):
+        return None
+    seq = "".join(res_aa[rk] for rk in res_order)
+    toks = encode_aa20_bytes(seq)
+    if toks is None:
+        return None
+
+    coords = np.full((n_res, 4, 3), np.nan, dtype=np.float32)
+    plddt = np.full(n_res, np.nan, dtype=np.float32)
+    for idx, rk in enumerate(res_order):
+        atoms = res_atoms[rk]
+        for aname, aidx in ATOM_INDEX.items():
+            if aname in atoms:
+                coords[idx, aidx] = atoms[aname]
+        if rk in res_bfac:
+            plddt[idx] = res_bfac[rk]
+
+    coord_mask = np.isfinite(coords[:, :3, :]).all(axis=(1, 2))
+    if float(coord_mask.mean()) < float(min_valid_frac):
+        return None
+    finite_p = plddt[np.isfinite(plddt) & coord_mask]
+    if require_plddt:
+        if finite_p.size == 0:
+            return None
+        mean_p = float(finite_p.mean())
+        if mean_p < float(min_plddt):
+            return None
+    else:
+        mean_p = float(finite_p.mean()) if finite_p.size > 0 else 90.0
+
+    _reconstruct_missing_carbonyl_oxygen(coords, coord_mask)
+    coords_f16 = np.where(coord_mask[:, None, None], np.nan_to_num(coords, nan=0.0), 0.0).astype(np.float16)
+    b32 = seq_b32_precomputed if seq_b32_precomputed is not None else seq_sha256_bytes32(seq)
+    norm_fam = normalize_family_id(family_str)
+    return StreamingCandidate3D(
+        record_id=record_id,
+        sequence=seq,
+        tokens_u8=toks,
+        coords_ncaco=coords_f16,
+        coord_mask=coord_mask.astype(np.bool_),
+        plddt=plddt.astype(np.float32),
+        mean_plddt=mean_p,
+        family_str=norm_fam,
+        family_id_u32=family_str_to_uint32(norm_fam),
+        seq_sha256_b32=b32,
+        source_kind=source_kind,
+    )
+
+
+def iter_afdb_tar_stream(
+    fileobj: Any,
+    *,
+    layer1: Layer1ShieldIndex,
+    seen_sha256_b32: set[bytes],
+    source_kind: str = "afdb_v6",
+    min_len: int = 50,
+    max_len: int = 1024,
+    min_plddt: float = 75.0,
+    min_valid_frac: float = 0.95,
+    require_plddt: bool = True,
+    member_mod_offset: int = 0,
+    member_mod_stride: int = 1,
+    stats_out: dict[str, int] | None = None,
+) -> Iterator[StreamingCandidate3D]:
+    """Stream `.pdb.gz` / `.pdb` members sequentially via `tarfile.open(fileobj=..., mode='r|')`."""
+    st = stats_out if stats_out is not None else {}
+    for k in (
+        "n_tar_members_seen",
+        "n_tar_members_selected",
+        "n_layer1_evicted",
+        "n_layer1_exact_evicted",
+        "n_layer1_annotation_evicted",
+        "n_duplicate_sha",
+        "n_plddt_or_len_filtered",
+        "n_candidates_yielded",
+    ):
+        st.setdefault(k, 0)
+
+    stride = max(1, int(member_mod_stride))
+    offset = int(member_mod_offset) % stride
+    pdb_idx = -1
+
+    with tarfile.open(fileobj=fileobj, mode="r|*") as tf:
+        for member in tf:
+            if not member.isfile():
+                continue
+            mname = os.path.basename(member.name)
+            is_cath_dom = source_kind == "cath_s40" and "." not in mname and len(mname) >= 5
+            if not (
+                is_cath_dom
+                or mname.endswith(".pdb.gz")
+                or mname.endswith(".pdb")
+                or mname.endswith(".ent.gz")
+                or mname.endswith(".ent")
+            ):
+                continue
+            pdb_idx += 1
+            st["n_tar_members_seen"] += 1
+            if stride > 1 and (pdb_idx % stride) != offset:
+                continue
+            st["n_tar_members_selected"] += 1
+
+            acc = extract_uniprot_accession(mname)
+            if acc in layer1.forbidden_accs:
+                st["n_layer1_evicted"] += 1
+                st["n_layer1_annotation_evicted"] += 1
+                continue
+            mapped_fam = layer1.clean_acc_to_fam.get(acc, "")
+            if mapped_fam in ("FORBIDDEN", "FORBIDDEN_BRIDGE") or is_family_forbidden(
+                mapped_fam, layer1.forbidden_sigs
+            ):
+                st["n_layer1_evicted"] += 1
+                st["n_layer1_annotation_evicted"] += 1
+                continue
+
+            fh = tf.extractfile(member)
+            if fh is None:
+                continue
+            raw_bytes = fh.read()
+            if int(member.size) > 0 and len(raw_bytes) != int(member.size):
+                raise tarfile.ReadError(
+                    f"Truncated tar member {mname}: read {len(raw_bytes)} bytes != header size {member.size}"
+                )
+            if mname.endswith(".gz"):
+                raw_bytes = gzip.decompress(raw_bytes)
+
+            rid = f"AFDB6_{acc}" if source_kind.startswith("afdb") else f"STRUCT3D_{acc}"
+            eff_fam = normalize_family_id(mapped_fam) or (f"AF3D:{acc[:4] or 'UNKN'}" if source_kind.startswith("afdb") else f"STRUCT3D:{acc}")
+            parsed = parse_ncaco_pdb_bytes(
+                raw_bytes,
+                record_id=rid,
+                source_kind=source_kind,
+                min_len=min_len,
+                max_len=max_len,
+                min_plddt=min_plddt,
+                min_valid_frac=min_valid_frac,
+                require_plddt=require_plddt,
+                family_str=eff_fam,
+            )
+            if parsed is None:
+                st["n_plddt_or_len_filtered"] += 1
+                continue
+            if parsed.seq_sha256_b32 in layer1.holdout_sha256_b32:
+                st["n_layer1_evicted"] += 1
+                st["n_layer1_exact_evicted"] += 1
+                continue
+            if parsed.seq_sha256_b32 in seen_sha256_b32:
+                st["n_duplicate_sha"] += 1
+                continue
+            seen_sha256_b32.add(parsed.seq_sha256_b32)
+            st["n_candidates_yielded"] += 1
+            yield parsed
+
+
+# --------------------------------------------------------------------------- #
+# 3b. Native Foldseek Flat Database (`Coordinate16` C_alpha + 3Di) Decoder
+# --------------------------------------------------------------------------- #
+
+
+def decode_foldseek_ca_entry(raw_entry: bytes | memoryview, seq_len: int) -> np.ndarray | None:
+    """Decode Foldseek `_ca` `Coordinate16` (or float32 fallback) bytes into `float32[L, 3]` Angstroms."""
+    L = int(seq_len)
+    if L <= 0:
+        return None
+    n_bytes = len(raw_entry)
+    # Large-jump (>32.767 A) entries fall back to raw float32 `[x_0..x_{L-1}, y_0..y_{L-1}, z_0..z_{L-1}]`
+    if n_bytes in (12 * L, 12 * L + 1, 12 * L + 2):
+        arr = np.frombuffer(raw_entry, dtype="<f4", count=3 * L).reshape(3, L).T.copy()
+        return arr if bool(np.isfinite(arr).all()) else None
+
+    expected_c16 = 3 * (4 + 2 * max(0, L - 1))
+    if n_bytes < expected_c16:
+        return None
+    pos = 0
+    axes: list[np.ndarray] = []
+    for _ in range(3):
+        start_mm = int.from_bytes(raw_entry[pos : pos + 4], "little", signed=True)
+        vals = np.empty(L, dtype=np.float32)
+        vals[0] = float(start_mm) * 0.001
+        if L > 1:
+            diffs = np.frombuffer(raw_entry, dtype="<i2", count=L - 1, offset=pos + 4).astype(np.int64)
+            vals[1:] = (start_mm + np.cumsum(diffs)).astype(np.float64) * 0.001
+        axes.append(vals)
+        pos += 4 + 2 * max(0, L - 1)
+    out = np.stack(axes, axis=-1)
+    return out if bool(np.isfinite(out).all()) else None
+
+
+def reconstruct_ncaco_from_ca_trace(ca_trace: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Reconstruct approximate 4-atom `[N, CA, C, O]` (`float16[L, 4, 3]`) + `coord_mask` (`bool[L]`) from `C_alpha`."""
+    ca = np.asarray(ca_trace, dtype=np.float64)
+    L = int(ca.shape[0])
+    if L == 0 or ca.ndim != 2 or ca.shape[1] != 3:
+        return np.zeros((0, 4, 3), dtype=np.float16), np.zeros((0,), dtype=np.bool_)
+
+    valid_ca = np.isfinite(ca).all(axis=1)
+    safe_ca = np.where(valid_ca[:, None], ca, 0.0)
+
+    u_fwd = np.zeros((L, 3), dtype=np.float64)
+    if L >= 2:
+        diffs = safe_ca[1:] - safe_ca[:-1]
+        nrms = np.linalg.norm(diffs, axis=-1, keepdims=True)
+        good_f = (nrms[:, 0] > 1e-5) & valid_ca[:-1] & valid_ca[1:]
+        u_fwd[:-1] = np.where(good_f[:, None], diffs / np.maximum(nrms, 1e-6), np.array([1.0, 0.0, 0.0]))
+        u_fwd[-1] = u_fwd[-2]
+    else:
+        u_fwd[:, 0] = 1.0
+
+    u_bwd = np.empty_like(u_fwd)
+    u_bwd[0] = u_fwd[0]
+    if L >= 2:
+        u_bwd[1:] = u_fwd[:-1]
+
+    n_perp = np.cross(u_bwd, u_fwd)
+    p_nrm = np.linalg.norm(n_perp, axis=-1, keepdims=True)
+    degen = p_nrm[:, 0] < 1e-4
+    if bool(np.any(degen)):
+        for idx in np.flatnonzero(degen):
+            i = int(idx)
+            ref = np.array([0.0, 0.0, 1.0]) if abs(float(u_fwd[i, 2])) < 0.9 else np.array([0.0, 1.0, 0.0])
+            v = np.cross(u_fwd[i], ref)
+            n_perp[i] = v / max(float(np.linalg.norm(v)), 1e-6)
+            p_nrm[i, 0] = 1.0
+    n_perp = n_perp / np.maximum(p_nrm, 1e-6)
+
+    n_xyz = safe_ca - 1.38 * u_bwd - 0.47 * n_perp
+    c_xyz = safe_ca + 1.43 * u_fwd + 0.51 * n_perp
+    b_ortho = np.cross(u_fwd, n_perp)
+    b_ortho /= np.maximum(np.linalg.norm(b_ortho, axis=-1, keepdims=True), 1e-6)
+    o_dir = -0.35 * u_fwd + 0.937 * b_ortho
+    o_dir /= np.maximum(np.linalg.norm(o_dir, axis=-1, keepdims=True), 1e-6)
+    o_xyz = c_xyz + 1.23 * o_dir
+
+    ncaco = np.stack([n_xyz, safe_ca, c_xyz, o_xyz], axis=1)
+    ncaco = np.where(valid_ca[:, None, None], ncaco, 0.0).astype(np.float16)
+    return ncaco, valid_ca.astype(np.bool_)
+
+
+def load_afdb_cluster_rep_plddt_map(
+    tsv_path: Path,
+    *,
+    min_len: int = 50,
+    max_len: int = 1024,
+    min_plddt: float = 0.0,
+) -> dict[str, float]:
+    """Load `{rep_accession: rep_plddt}` from AFDB-Cluster v6 `2-repId_..._repPlddt_...tsv[.gz]`."""
+    out: dict[str, float] = {}
+    if not tsv_path.is_file():
+        return out
+    opener = gzip.open if tsv_path.name.endswith(".gz") else open
+    with opener(tsv_path, "rt", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            pts = line.rstrip("\n").split("\t")
+            if len(pts) < 6:
+                continue
+            try:
+                rep_len = int(pts[3])
+                rep_plddt = float(pts[5])
+            except ValueError:
+                continue
+            if int(min_len) <= rep_len <= int(max_len) and rep_plddt >= float(min_plddt):
+                out[extract_uniprot_accession(pts[0])] = rep_plddt
+    return out
+
+
+def _read_mmseqs_index_map(index_path: Path) -> dict[int, tuple[int, int]]:
+    out: dict[int, tuple[int, int]] = {}
+    with index_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            pts = line.rstrip("\n").split("\t")
+            if len(pts) >= 3:
+                out[int(pts[0])] = (int(pts[1]), int(pts[2]))
+    return out
+
+
+def iter_foldseek_flat_db(
+    db_prefix: Path,
+    *,
+    layer1: Layer1ShieldIndex,
+    seen_sha256_b32: set[bytes],
+    rep_plddt_map: Mapping[str, float] | None = None,
+    default_plddt: float = 85.0,
+    require_plddt_map: bool = False,
+    source_kind: str = "foldseek_afdb50",
+    min_len: int = 50,
+    max_len: int = 1024,
+    min_plddt: float = 75.0,
+    min_valid_frac: float = 0.95,
+    member_mod_offset: int = 0,
+    member_mod_stride: int = 1,
+    stats_out: dict[str, int] | None = None,
+) -> Iterator[StreamingCandidate3D]:
+    """Stream `(id, sequence, 3Di, Coordinate16 C_alpha)` from a Foldseek flat DB with `is_ca_reconstructed=True`."""
+    from ..multimodal.data import encode_3di_sequence
+
+    st = stats_out if stats_out is not None else {}
+    for k in (
+        "n_db_entries_seen",
+        "n_db_entries_selected",
+        "n_layer1_evicted",
+        "n_layer1_exact_evicted",
+        "n_layer1_annotation_evicted",
+        "n_duplicate_sha",
+        "n_plddt_or_len_filtered",
+        "n_candidates_yielded",
+    ):
+        st.setdefault(k, 0)
+
+    seq_data_p = Path(str(db_prefix))
+    seq_idx_p = Path(f"{db_prefix}.index")
+    ss_data_p = Path(f"{db_prefix}_ss")
+    ss_idx_p = Path(f"{db_prefix}_ss.index")
+    ca_data_p = Path(f"{db_prefix}_ca")
+    ca_idx_p = Path(f"{db_prefix}_ca.index")
+    h_data_p = Path(f"{db_prefix}_h")
+    h_idx_p = Path(f"{db_prefix}_h.index")
+
+    for req_p in (seq_data_p, seq_idx_p, ss_data_p, ss_idx_p, ca_data_p, ca_idx_p, h_data_p, h_idx_p):
+        if not req_p.is_file():
+            raise FileNotFoundError(f"Missing required Foldseek DB component: {req_p}")
+
+    ss_idx = _read_mmseqs_index_map(ss_idx_p)
+    ca_idx = _read_mmseqs_index_map(ca_idx_p)
+    h_idx = _read_mmseqs_index_map(h_idx_p)
+
+    seq_mm = np.memmap(seq_data_p, dtype=np.uint8, mode="r") if seq_data_p.stat().st_size > 0 else np.zeros((0,), dtype=np.uint8)
+    ss_mm = np.memmap(ss_data_p, dtype=np.uint8, mode="r") if ss_data_p.stat().st_size > 0 else np.zeros((0,), dtype=np.uint8)
+    ca_mm = np.memmap(ca_data_p, dtype=np.uint8, mode="r") if ca_data_p.stat().st_size > 0 else np.zeros((0,), dtype=np.uint8)
+    h_mm = np.memmap(h_data_p, dtype=np.uint8, mode="r") if h_data_p.stat().st_size > 0 else np.zeros((0,), dtype=np.uint8)
+
+    stride = max(1, int(member_mod_stride))
+    offset = int(member_mod_offset) % stride
+    entry_ord = -1
+
+    with seq_idx_p.open("r", encoding="utf-8", errors="replace") as fh_idx:
+        for line in fh_idx:
+            pts = line.rstrip("\n").split("\t")
+            if len(pts) < 3:
+                continue
+            entry_ord += 1
+            st["n_db_entries_seen"] += 1
+            if stride > 1 and (entry_ord % stride) != offset:
+                continue
+            st["n_db_entries_selected"] += 1
+
+            key_id = int(pts[0])
+            s_off, s_len = int(pts[1]), int(pts[2])
+            # Quick byte-length screen before decoding header/coords
+            if s_len < int(min_len) or s_len > int(max_len) + 8:
+                st["n_plddt_or_len_filtered"] += 1
+                continue
+            if key_id not in h_idx or key_id not in ca_idx or key_id not in ss_idx:
+                st["n_plddt_or_len_filtered"] += 1
+                continue
+
+            h_off, h_len = h_idx[key_id]
+            hdr_raw = bytes(h_mm[h_off : h_off + h_len]).rstrip(b"\x00\r\n ").decode("utf-8", errors="replace")
+            if not hdr_raw:
+                st["n_plddt_or_len_filtered"] += 1
+                continue
+            acc = extract_uniprot_accession(hdr_raw)
+            if acc in layer1.forbidden_accs:
+                st["n_layer1_evicted"] += 1
+                st["n_layer1_annotation_evicted"] += 1
+                continue
+            mapped_fam = layer1.clean_acc_to_fam.get(acc, "")
+            if mapped_fam in ("FORBIDDEN", "FORBIDDEN_BRIDGE") or is_family_forbidden(
+                mapped_fam, layer1.forbidden_sigs
+            ):
+                st["n_layer1_evicted"] += 1
+                st["n_layer1_annotation_evicted"] += 1
+                continue
+
+            if rep_plddt_map is not None and acc in rep_plddt_map:
+                mean_p = float(rep_plddt_map[acc])
+            elif require_plddt_map:
+                st["n_plddt_or_len_filtered"] += 1
+                continue
+            else:
+                mean_p = float(default_plddt)
+            if mean_p < float(min_plddt):
+                st["n_plddt_or_len_filtered"] += 1
+                continue
+
+            seq_str = bytes(seq_mm[s_off : s_off + s_len]).rstrip(b"\x00\r\n ").decode("ascii", errors="ignore").upper()
+            L = len(seq_str)
+            if L < int(min_len) or L > int(max_len):
+                st["n_plddt_or_len_filtered"] += 1
+                continue
+            toks = encode_aa20_bytes(seq_str)
+            if toks is None:
+                st["n_plddt_or_len_filtered"] += 1
+                continue
+
+            b32 = seq_sha256_bytes32(seq_str)
+            if b32 in layer1.holdout_sha256_b32:
+                st["n_layer1_evicted"] += 1
+                st["n_layer1_exact_evicted"] += 1
+                continue
+            if b32 in seen_sha256_b32:
+                st["n_duplicate_sha"] += 1
+                continue
+
+            ca_off, ca_len = ca_idx[key_id]
+            ca_xyz = decode_foldseek_ca_entry(memoryview(ca_mm)[ca_off : ca_off + ca_len], L)
+            if ca_xyz is None:
+                st["n_plddt_or_len_filtered"] += 1
+                continue
+            coords_ncaco, coord_mask = reconstruct_ncaco_from_ca_trace(ca_xyz)
+            if float(coord_mask.mean()) < float(min_valid_frac):
+                st["n_plddt_or_len_filtered"] += 1
+                continue
+
+            ss_off, ss_len = ss_idx[key_id]
+            ss_str = bytes(ss_mm[ss_off : ss_off + ss_len]).rstrip(b"\x00\r\n ").decode("ascii", errors="ignore").upper()
+            z1_pre = encode_3di_sequence(ss_str) if len(ss_str) == L else None
+
+            seen_sha256_b32.add(b32)
+            eff_fam = normalize_family_id(mapped_fam) or f"AF3D:{acc[:4] or 'UNKN'}"
+            plddt_arr = np.full(L, mean_p, dtype=np.float32)
+            st["n_candidates_yielded"] += 1
+            yield StreamingCandidate3D(
+                record_id=f"AFDB50_{acc}",
+                sequence=seq_str,
+                tokens_u8=toks,
+                coords_ncaco=coords_ncaco,
+                coord_mask=coord_mask,
+                plddt=plddt_arr,
+                mean_plddt=mean_p,
+                family_str=eff_fam,
+                family_id_u32=family_str_to_uint32(eff_fam),
+                seq_sha256_b32=b32,
+                source_kind=source_kind,
+                is_ca_reconstructed=True,
+                precomputed_3di_u8=z1_pre,
+            )
+
+
+# --------------------------------------------------------------------------- #
+# 4. Pre-Built Layer-2 DIAMOND & Layer-3 Foldseek Batch Decontamination Engines
+# --------------------------------------------------------------------------- #
+
+
+def write_ncaco_pdb_for_foldseek(
+    path: Path,
+    sequence: str,
+    coords_ncaco: np.ndarray,
+    coord_mask: np.ndarray | None = None,
+    plddt: np.ndarray | None = None,
+    *,
+    min_residues: int = 20,
+) -> list[int]:
+    """Write a single-chain 4-atom `[N, CA, C, O]` (or CA-only) PDB for Foldseek."""
+    arr = np.asarray(coords_ncaco, dtype=np.float32)
+    n_res = min(len(sequence), int(arr.shape[0]))
+    atom_labels = (" N  ", " CA ", " C  ", " O  ")
+    atom_elems = ("N", "C", "C", "O")
+
+    lines: list[str] = []
+    valid_indices: list[int] = []
+    serial = 1
+    for idx in range(n_res):
+        if coord_mask is not None and not bool(coord_mask[idx]):
+            continue
+        res_xyz = arr[idx]
+        if res_xyz.ndim == 1:
+            if not np.isfinite(res_xyz).all():
+                continue
+            res3 = _ONE_TO_THREE.get(sequence[idx], "ALA")
+            bf = float(plddt[idx]) if (plddt is not None and idx < len(plddt) and np.isfinite(plddt[idx])) else 85.0
+            resseq = (len(valid_indices) % 9999) + 1
+            lines.append(
+                f"ATOM  {serial:5d}  CA  {res3:>3s} A{resseq:4d}    "
+                f"{float(res_xyz[0]):8.3f}{float(res_xyz[1]):8.3f}{float(res_xyz[2]):8.3f}"
+                f"  1.00{bf:6.2f}           C\n"
+            )
+            serial += 1
+            valid_indices.append(idx)
+            continue
+
+        if not np.isfinite(res_xyz[:3, :]).all():
+            continue
+        if coord_mask is None and float(np.abs(res_xyz[:3, :]).sum()) < 1e-6:
+            continue
+        res3 = _ONE_TO_THREE.get(sequence[idx], "ALA")
+        bf = float(plddt[idx]) if (plddt is not None and idx < len(plddt) and np.isfinite(plddt[idx])) else 85.0
+        bf = float(np.clip(bf, 0.0, 999.99))
+        resseq = (len(valid_indices) % 9999) + 1
+        for a_idx in range(min(4, int(res_xyz.shape[0]))):
+            xyz = res_xyz[a_idx]
+            if not np.isfinite(xyz).all():
+                continue
+            lines.append(
+                f"ATOM  {serial:5d} {atom_labels[a_idx]} {res3:>3s} A{resseq:4d}    "
+                f"{float(xyz[0]):8.3f}{float(xyz[1]):8.3f}{float(xyz[2]):8.3f}"
+                f"  1.00{bf:6.2f}           {atom_elems[a_idx]}\n"
+            )
+            serial += 1
+        valid_indices.append(idx)
+
+    if len(valid_indices) < int(min_residues):
+        return []
+    lines.append("END\n")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(lines), encoding="utf-8")
+    return valid_indices
+
+
+_VERIFIED_DMND_SEQ_COUNTS: dict[tuple[str, int, int], int] = {}
+
+
+def validate_diamond_shield_db(diamond_bin: Path, dmnd_path: Path) -> int:
+    """Verify `diamond_bin` is executable and `dmnd_path` is a non-empty `.dmnd` with `> 0` sequences."""
+    d_bin = Path(diamond_bin)
+    if not d_bin.is_file() or int(d_bin.stat().st_size) == 0 or not os.access(d_bin, os.X_OK):
+        raise RuntimeError(f"Missing, empty, or non-executable DIAMOND binary: {d_bin}")
+    db_p = Path(dmnd_path)
+    if not db_p.is_file():
+        raise RuntimeError(f"Missing mandatory Layer-2 DIAMOND shield database: {db_p}")
+    st = db_p.stat()
+    if int(st.st_size) == 0:
+        raise RuntimeError(f"Empty Layer-2 DIAMOND shield database (size == 0): {db_p}")
+
+    cache_key = (str(db_p.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    cached_cnt = _VERIFIED_DMND_SEQ_COUNTS.get(cache_key)
+    if cached_cnt is not None:
+        return cached_cnt
+
+    proc = subprocess.run(
+        [str(d_bin), "dbinfo", "-d", str(db_p)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Unreadable or corrupt Layer-2 DIAMOND shield database {db_p} "
+            f"(rc={proc.returncode}): {proc.stderr.strip()[:240]}"
+        )
+    n_seqs: int | None = None
+    for ln in (proc.stdout + "\n" + proc.stderr).splitlines():
+        parts = ln.strip().split()
+        if len(parts) >= 2 and parts[0].lower() == "sequences" and parts[-1].isdigit():
+            n_seqs = int(parts[-1])
+            break
+    if n_seqs is None or n_seqs <= 0:
+        raise RuntimeError(
+            f"Layer-2 DIAMOND shield database {db_p} contains 0 reference sequences (dbinfo={proc.stdout.strip()!r})"
+        )
+    _VERIFIED_DMND_SEQ_COUNTS[cache_key] = n_seqs
+    return n_seqs
+
+
+def validate_foldseek_shield_targets(
+    foldseek_bin: Path,
+    target_db_or_dir: Path,
+    target_is_unseen_map: Mapping[str, bool],
+) -> int:
+    """Verify `foldseek_bin`, `target_is_unseen_map`, and `target_db_or_dir` exist and contain `> 0` 3D targets."""
+    fs_bin = Path(foldseek_bin)
+    if not fs_bin.is_file() or int(fs_bin.stat().st_size) == 0 or not os.access(fs_bin, os.X_OK):
+        raise RuntimeError(f"Missing, empty, or non-executable Foldseek binary: {fs_bin}")
+    if not isinstance(target_is_unseen_map, Mapping) or len(target_is_unseen_map) == 0:
+        raise RuntimeError(
+            "Layer-3 Foldseek shield target_is_unseen_map is missing or empty (0 reference entries)."
+        )
+
+    tgt = Path(target_db_or_dir)
+    if tgt.is_dir():
+        pdb_files = [p for p in tgt.glob("*.pdb") if p.is_file() and int(p.stat().st_size) > 0]
+        if not pdb_files:
+            raise RuntimeError(f"Layer-3 Foldseek shield target directory {tgt} contains 0 non-empty .pdb files.")
+        return len(pdb_files)
+
+    idx_p = Path(f"{tgt}.index")
+    if not tgt.is_file() or int(tgt.stat().st_size) == 0 or not idx_p.is_file() or int(idx_p.stat().st_size) == 0:
+        raise RuntimeError(
+            f"Missing or empty Layer-3 Foldseek shield database at prefix {tgt} (requires non-empty {tgt} & {idx_p})."
+        )
+    n_entries = sum(1 for ln in idx_p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip())
+    if n_entries <= 0:
+        raise RuntimeError(f"Layer-3 Foldseek shield index {idx_p} contains 0 reference entries.")
+    return n_entries
+
+
+def collect_decontamination_shield_fingerprints(
+    shield_dir: Path,
+    *,
+    require_layer3: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Collect verified SHA-256 hashes and byte sizes of all decontamination shield artifacts in `shield_dir`."""
+    s_dir = Path(shield_dir)
+    if not s_dir.is_dir():
+        raise RuntimeError(f"Shield directory does not exist: {s_dir}")
+
+    validate_diamond_shield_db(s_dir / "bin/diamond", s_dir / "strict_30.dmnd")
+    validate_diamond_shield_db(s_dir / "bin/diamond", s_dir / "homolog_50.dmnd")
+
+    tmap_p = s_dir / "foldseek_target_unseen_map.json"
+    fs_db_pref = s_dir / "foldseek_target_db/shield_db"
+    if require_layer3 or fs_db_pref.is_file():
+        if not tmap_p.is_file() or int(tmap_p.stat().st_size) == 0:
+            raise RuntimeError(f"Missing or empty Foldseek target mapping file: {tmap_p}")
+        tmap_doc = json.loads(tmap_p.read_text(encoding="utf-8"))
+        validate_foldseek_shield_targets(s_dir / "bin/foldseek", fs_db_pref, tmap_doc)
+
+    # Reuse precomputed hashes from shield_manifest.json when size matches, else compute streaming SHA-256
+    precomputed: dict[str, Mapping[str, Any]] = {}
+    sm_path = s_dir / "shield_manifest.json"
+    if sm_path.is_file():
+        try:
+            sm_doc = json.loads(sm_path.read_text(encoding="utf-8"))
+            if isinstance(sm_doc.get("shield_files"), Mapping):
+                precomputed = dict(sm_doc["shield_files"])
+        except Exception:
+            precomputed = {}
+
+    mandatory_rels = [
+        "holdout_sha256.bin",
+        "strict_30.dmnd",
+        "homolog_50.dmnd",
+    ]
+    if require_layer3:
+        mandatory_rels.extend(
+            [
+                "foldseek_target_unseen_map.json",
+                "foldseek_target_db/shield_db",
+                "foldseek_target_db/shield_db.index",
+            ]
+        )
+    optional_rels = [
+        "strict_30.fasta",
+        "homolog_50.fasta",
+        "layer1_forbidden_sigs.txt",
+        "foldseek_target_unseen_map.json",
+        "foldseek_target_db/shield_db",
+        "foldseek_target_db/shield_db.index",
+        "shield_manifest.json",
+    ]
+
+    out: dict[str, dict[str, Any]] = {}
+    seen_rels: set[str] = set()
+    for rel in [*mandatory_rels, *optional_rels]:
+        if rel in seen_rels:
+            continue
+        seen_rels.add(rel)
+        fp = s_dir / rel
+        is_req = rel in mandatory_rels
+        if not fp.is_file():
+            if is_req:
+                raise RuntimeError(f"Missing mandatory decontamination shield file: {fp}")
+            continue
+        sz = int(fp.stat().st_size)
+        if sz <= 0 and is_req:
+            raise RuntimeError(f"Empty mandatory decontamination shield file (size == 0): {fp}")
+        pre = precomputed.get(rel)
+        if (
+            isinstance(pre, Mapping)
+            and int(pre.get("size_bytes", -1)) == sz
+            and isinstance(pre.get("sha256"), str)
+            and len(str(pre["sha256"])) == 64
+        ):
+            sha = str(pre["sha256"])
+        else:
+            sha = sha256_file(fp)
+        out[rel] = {"size_bytes": sz, "sha256": sha}
+    return out
+
+
+def run_diamond_against_prebuilt_dmnd(
+    diamond_bin: Path,
+    query_fasta: Path,
+    dmnd_path: Path,
+    work_dir: Path,
+    *,
+    tag: str,
+    min_pident: float,
+    check_twilight_evalue: bool,
+    threads: int = 24,
+) -> tuple[set[str], int, float]:
+    """Screen `query_fasta` against a pre-built `.dmnd` database with `--masking 0` (strictly fail-fast)."""
+    validate_diamond_shield_db(diamond_bin, dmnd_path)
+    if not query_fasta.is_file() or query_fasta.stat().st_size == 0:
+        return set(), 0, 0.0
+
+    threads_capped = max(1, min(24, int(threads)))
+    hits_path = work_dir / f"{tag}_hits.tsv"
+    tmp_sub = work_dir / f"{tag}_dmd_tmp"
+    shutil.rmtree(tmp_sub, ignore_errors=True)
+    tmp_sub.mkdir(parents=True, exist_ok=True)
+
+    use_ultra = bool(check_twilight_evalue) or float(min_pident) < 45.0
+    sens_flag = "--ultra-sensitive" if use_ultra else "--sensitive"
+    max_targets = "50" if use_ultra else "5"
+
+    cmd = [
+        str(diamond_bin),
+        "blastp",
+        sens_flag,
+        "--masking",
+        "0",
+        "-p",
+        str(threads_capped),
+        "-q",
+        str(query_fasta),
+        "-d",
+        str(dmnd_path),
+        "-o",
+        str(hits_path),
+        "--tmpdir",
+        str(tmp_sub),
+        "--outfmt",
+        "6",
+        "qseqid",
+        "sseqid",
+        "pident",
+        "evalue",
+        "qcovhsp",
+        "scovhsp",
+        "--max-target-seqs",
+        max_targets,
+        "--quiet",
+    ]
+    if not use_ultra:
+        cmd.extend(["--id", f"{max(0.0, float(min_pident) - 2.0):.1f}"])
+    try:
+        subprocess.run(cmd, check=True)
+    finally:
+        shutil.rmtree(tmp_sub, ignore_errors=True)
+
+    purged: set[str] = set()
+    max_pident_by_q: dict[str, float] = {}
+    n_hits = 0
+    if hits_path.is_file():
+        with hits_path.open("r", encoding="utf-8", buffering=1 << 20) as fh:
+            for line in fh:
+                n_hits += 1
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) < 6:
+                    continue
+                qid = parts[0]
+                pident = float(parts[2])
+                evalue = float(parts[3])
+                qcov = float(parts[4])
+                scov = float(parts[5])
+                if pident > max_pident_by_q.get(qid, 0.0):
+                    max_pident_by_q[qid] = pident
+                if pident >= float(min_pident):
+                    purged.add(qid)
+                elif check_twilight_evalue and evalue < 1e-3 and (qcov >= 40.0 or scov >= 40.0):
+                    purged.add(qid)
+        hits_path.unlink(missing_ok=True)
+
+    max_kept = max((pid for qid, pid in max_pident_by_q.items() if qid not in purged), default=0.0)
+    return purged, n_hits, float(max_kept)
+
+
+def screen_batch_layer2_diamond(
+    diamond_bin: Path,
+    query_pairs: Sequence[tuple[str, str]],
+    strict30_dmnd: Path,
+    homolog50_dmnd: Path,
+    work_dir: Path,
+    *,
+    threads: int = 24,
+    tag_prefix: str = "l2_batch",
+) -> dict[str, Any]:
+    """Screen `(qid, sequence)` batch against `strict_30.dmnd` (`<30%` + twilight) and `homolog_50.dmnd` (`<50%`)."""
+    validate_diamond_shield_db(diamond_bin, strict30_dmnd)
+    validate_diamond_shield_db(diamond_bin, homolog50_dmnd)
+    if not query_pairs:
+        return {
+            "evicted_strict_30": set(),
+            "evicted_homolog_50": set(),
+            "evicted_all": set(),
+            "max_kept_pident_vs_strict_30": 0.0,
+            "max_kept_pident_vs_homolog_50": 0.0,
+        }
+    work_dir.mkdir(parents=True, exist_ok=True)
+    q_fasta = work_dir / f"{tag_prefix}_q.fasta"
+    with q_fasta.open("w", encoding="utf-8", buffering=1 << 20) as fh:
+        for qid, sq in query_pairs:
+            fh.write(f">{qid}\n{sq}\n")
+    try:
+        ev30, _, max30 = run_diamond_against_prebuilt_dmnd(
+            diamond_bin,
+            q_fasta,
+            strict30_dmnd,
+            work_dir,
+            tag=f"{tag_prefix}_s30",
+            min_pident=30.0,
+            check_twilight_evalue=True,
+            threads=threads,
+        )
+        ev50, _, max50 = run_diamond_against_prebuilt_dmnd(
+            diamond_bin,
+            q_fasta,
+            homolog50_dmnd,
+            work_dir,
+            tag=f"{tag_prefix}_h50",
+            min_pident=50.0,
+            check_twilight_evalue=False,
+            threads=threads,
+        )
+    finally:
+        q_fasta.unlink(missing_ok=True)
+
+    return {
+        "evicted_strict_30": ev30,
+        "evicted_homolog_50": ev50,
+        "evicted_all": ev30 | ev50,
+        "max_kept_pident_vs_strict_30": round(max30, 4),
+        "max_kept_pident_vs_homolog_50": round(max50, 4),
+    }
+
+
+def _align_foldseek_3di_tokens(
+    seq_len: int,
+    coords_ncaco: np.ndarray,
+    coord_mask: np.ndarray,
+    valid_indices: list[int],
+    fs_3di: str | None,
+) -> np.ndarray:
+    from ..multimodal.data import discretize_local_3di_fallback, encode_3di_sequence
+
+    if fs_3di is not None and len(fs_3di) == seq_len:
+        return encode_3di_sequence(fs_3di)
+    ca_xyz = np.asarray(coords_ncaco[:, 1, :], dtype=np.float32)
+    fallback_str = discretize_local_3di_fallback(ca_xyz, coord_mask)
+    z1 = encode_3di_sequence(fallback_str)
+    if fs_3di is not None and len(fs_3di) == len(valid_indices) and len(valid_indices) > 0:
+        z1[np.asarray(valid_indices, dtype=np.int64)] = encode_3di_sequence(fs_3di)
+    return np.asarray(z1, dtype=np.uint8)
+
+
+def screen_batch_layer3_foldseek_and_3di(
+    foldseek_bin: Path,
+    candidates_3d: Sequence[StreamingCandidate3D],
+    target_db_or_dir: Path,
+    target_is_unseen_map: Mapping[str, bool],
+    work_dir: Path,
+    *,
+    threads: int = 24,
+    tm_threshold: float = 0.50,
+    lddt_threshold: float = 0.60,
+    wt_min_cov: float = 0.50,
+    existing_3di_by_b32: Mapping[bytes, np.ndarray] | None = None,
+) -> tuple[list[tuple[StreamingCandidate3D, np.ndarray]], dict[str, int]]:
+    """Screen candidate 3D batch against Layer-3 Foldseek shield (`TM < 0.50 & LDDT < 0.60`) + extract `uint8 3Di`."""
+    validate_foldseek_shield_targets(foldseek_bin, target_db_or_dir, target_is_unseen_map)
+    if not candidates_3d:
+        return [], {"n_screened": 0, "n_evicted_unseen": 0, "n_evicted_wt": 0, "n_kept": 0}
+
+    threads_capped = max(1, min(24, int(threads)))
+    batch_work = Path(tempfile.mkdtemp(prefix="fs_l3_batch_", dir=str(work_dir)))
+    cand_dir = batch_work / "cand_pdbs"
+    cand_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        qkey_to_cand: dict[str, StreamingCandidate3D] = {}
+        qkey_valid_idx: dict[str, list[int]] = {}
+        for idx, cand in enumerate(candidates_3d):
+            qkey = f"q_{idx:06d}"
+            v_idx = write_ncaco_pdb_for_foldseek(
+                cand_dir / f"{qkey}.pdb",
+                cand.sequence,
+                cand.coords_ncaco,
+                cand.coord_mask,
+                cand.plddt,
+                min_residues=20,
+            )
+            if v_idx:
+                qkey_to_cand[qkey] = cand
+                qkey_valid_idx[qkey] = v_idx
+
+        evicted_qkeys: set[str] = set()
+        n_ev_unseen = 0
+        n_ev_wt = 0
+
+        if qkey_to_cand:
+            hits_tsv = batch_work / "hits.tsv"
+            tmp_fs = batch_work / "fs_tmp"
+            subprocess.run(
+                [
+                    str(foldseek_bin),
+                    "easy-search",
+                    str(cand_dir),
+                    str(target_db_or_dir),
+                    str(hits_tsv),
+                    str(tmp_fs),
+                    "--threads",
+                    str(threads_capped),
+                    "--mask",
+                    "0",
+                    "-s",
+                    "7.5",
+                    "-e",
+                    "10",
+                    "--max-seqs",
+                    "200",
+                    "--format-output",
+                    "query,target,alntmscore,qtmscore,ttmscore,lddt,qcov,tcov",
+                    "-v",
+                    "0",
+                ],
+                check=True,
+            )
+            if hits_tsv.is_file():
+                with hits_tsv.open("r", encoding="utf-8", buffering=1 << 20) as fh:
+                    for line in fh:
+                        pts = line.rstrip("\n").split("\t")
+                        if len(pts) < 8:
+                            continue
+                        qkey = pts[0].removesuffix(".pdb")
+                        tkey = pts[1].removesuffix(".pdb")
+                        if qkey in evicted_qkeys or qkey not in qkey_to_cand:
+                            continue
+                        alntm, qtm, ttm, lddt, qcov, tcov = (
+                            float(pts[2]),
+                            float(pts[3]),
+                            float(pts[4]),
+                            float(pts[5]),
+                            float(pts[6]),
+                            float(pts[7]),
+                        )
+                        bad = (
+                            (math.isfinite(alntm) and alntm >= float(tm_threshold))
+                            or (math.isfinite(qtm) and qtm >= float(tm_threshold))
+                            or (math.isfinite(ttm) and ttm >= float(tm_threshold))
+                            or (math.isfinite(lddt) and lddt >= float(lddt_threshold))
+                        )
+                        if not bad:
+                            continue
+                        if target_is_unseen_map.get(tkey, True):
+                            evicted_qkeys.add(qkey)
+                            n_ev_unseen += 1
+                        elif max(qcov, tcov) >= float(wt_min_cov):
+                            evicted_qkeys.add(qkey)
+                            n_ev_wt += 1
+            shutil.rmtree(tmp_fs, ignore_errors=True)
+
+        need_3di_dir = batch_work / "need_3di"
+        need_3di_dir.mkdir(parents=True, exist_ok=True)
+        need_keys: list[str] = []
+        cached_z1: dict[str, np.ndarray] = {}
+
+        for qkey, cand in qkey_to_cand.items():
+            if qkey in evicted_qkeys:
+                continue
+            prev_z = existing_3di_by_b32.get(cand.seq_sha256_b32) if existing_3di_by_b32 else None
+            if prev_z is not None and int(prev_z.shape[0]) == len(cand.sequence):
+                cached_z1[qkey] = np.asarray(prev_z, dtype=np.uint8)
+            elif cand.precomputed_3di_u8 is not None and int(cand.precomputed_3di_u8.shape[0]) == len(cand.sequence):
+                cached_z1[qkey] = np.asarray(cand.precomputed_3di_u8, dtype=np.uint8)
+            else:
+                os.link(cand_dir / f"{qkey}.pdb", need_3di_dir / f"{qkey}.pdb")
+                need_keys.append(qkey)
+
+        raw_3di_map: dict[str, str] = {}
+        if need_keys:
+            desc_tsv = batch_work / "desc.tsv"
+            subprocess.run(
+                [
+                    str(foldseek_bin),
+                    "structureto3didescriptor",
+                    str(need_3di_dir),
+                    str(desc_tsv),
+                    "--threads",
+                    str(threads_capped),
+                    "-v",
+                    "0",
+                ],
+                check=True,
+            )
+            if desc_tsv.is_file():
+                with desc_tsv.open("r", encoding="utf-8", buffering=1 << 20) as fh:
+                    for line in fh:
+                        cols = line.rstrip("\n").split("\t")
+                        if len(cols) >= 3:
+                            stem = cols[0].split()[0].removesuffix(".pdb")
+                            raw_3di_map[stem] = cols[2].strip().upper()
+
+        survivors: list[tuple[StreamingCandidate3D, np.ndarray]] = []
+        for qkey, cand in qkey_to_cand.items():
+            if qkey in evicted_qkeys:
+                continue
+            if qkey in cached_z1:
+                z1_arr = cached_z1[qkey]
+            else:
+                z1_arr = _align_foldseek_3di_tokens(
+                    len(cand.sequence),
+                    cand.coords_ncaco,
+                    cand.coord_mask,
+                    qkey_valid_idx[qkey],
+                    raw_3di_map.get(qkey),
+                )
+            survivors.append((cand, z1_arr))
+
+        return survivors, {
+            "n_screened": len(qkey_to_cand),
+            "n_evicted_unseen": n_ev_unseen,
+            "n_evicted_wt": n_ev_wt,
+            "n_kept": len(survivors),
+        }
+    finally:
+        shutil.rmtree(batch_work, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- #
+# 5. Compact Raw Binary Memmap Shard Writers & Zero-Copy Readers
+# --------------------------------------------------------------------------- #
+
+
+def _write_raw_bin(path: Path, arr: np.ndarray) -> dict[str, Any]:
+    c_arr = np.ascontiguousarray(arr)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as fh:
+        fh.write(memoryview(c_arr))
+    return {
+        "file": path.name,
+        "dtype": str(c_arr.dtype),
+        "shape": list(c_arr.shape),
+        "size_bytes": int(path.stat().st_size),
+        "sha256": sha256_file(path),
+    }
+
+
+def _normalize_shard_evicted_counts(
+    evicted_counts: Mapping[str, int] | None,
+    *,
+    kept_count: int,
+) -> dict[str, int]:
+    raw = {str(k): int(v) for k, v in (evicted_counts or {}).items()}
+    out: dict[str, int] = {
+        "l1_exact": int(raw.get("l1_exact", 0)),
+        "l1_annotation": int(raw.get("l1_annotation", 0)),
+        "l2_diamond": int(raw.get("l2_diamond", 0)),
+        "l3_foldseek": int(raw.get("l3_foldseek", 0)),
+    }
+    for k, v in sorted(raw.items()):
+        if k not in out and k != "kept_count":
+            out[k] = int(v)
+    out["kept_count"] = int(kept_count)
+    return out
+
+
+def write_sequence_megacorpus_shard(
+    shard_dir: Path,
+    records: Sequence[tuple[np.ndarray, int, int]],
+    *,
+    shard_id: str,
+    source_tag: str = "uniref90_omg50",
+    decontamination_shields: Mapping[str, Mapping[str, Any]] | None = None,
+    screened_count: int | None = None,
+    evicted_counts: Mapping[str, int] | None = None,
+    min_free_gib: float = 80.0,
+    forbid_root_overlay: bool = True,
+) -> dict[str, Any]:
+    """Write a compact zero-copy `uint8` memmap sequence shard (`tokens.bin`, `offsets.bin`, `family_id.bin`, `seq_hash64.bin`).
+
+    Each element of `records` is `(tokens_u8, family_id_u32, seq_hash64_u64)`.
+    """
+    assert_safe_storage_mount(shard_dir, min_free_gib=min_free_gib, forbid_root_overlay=forbid_root_overlay)
+    n_seq = len(records)
+    lengths = np.fromiter((int(r[0].size) for r in records), dtype=np.int64, count=n_seq)
+    offsets = np.zeros(n_seq + 1, dtype=np.int64)
+    if n_seq > 0:
+        np.cumsum(lengths, out=offsets[1:])
+    total_tokens = int(offsets[-1])
+
+    tokens_flat = np.empty(total_tokens, dtype=np.uint8)
+    family_ids = np.empty(n_seq, dtype=np.uint32)
+    seq_hashes = np.empty(n_seq, dtype=np.uint64)
+
+    cur = 0
+    for i, (toks, fid, h64) in enumerate(records):
+        ln = int(toks.size)
+        tokens_flat[cur : cur + ln] = toks
+        cur += ln
+        family_ids[i] = int(fid) & 0xFFFFFFFF
+        seq_hashes[i] = int(h64) & 0xFFFFFFFFFFFFFFFF
+
+    if n_seq > 0 and bool(np.any(tokens_flat > 19)):
+        raise ValueError(f"Sequence shard {shard_id} contains non-canonical AA token > 19")
+
+    shard_dir = Path(shard_dir)
+    tmp_dir = shard_dir.parent / f".{shard_dir.name}.tmp_{os.getpid()}"
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        f_tok = _write_raw_bin(tmp_dir / "tokens.bin", tokens_flat)
+        f_off = _write_raw_bin(tmp_dir / "offsets.bin", offsets)
+        f_fam = _write_raw_bin(tmp_dir / "family_id.bin", family_ids)
+        f_h64 = _write_raw_bin(tmp_dir / "seq_hash64.bin", seq_hashes)
+
+        nz_fams = family_ids[family_ids > 0]
+        norm_evicted = _normalize_shard_evicted_counts(evicted_counts, kept_count=int(n_seq))
+        default_screened = (
+            norm_evicted["l1_exact"]
+            + norm_evicted["l1_annotation"]
+            + norm_evicted["l2_diamond"]
+            + norm_evicted["l3_foldseek"]
+            + int(n_seq)
+        )
+        eff_screened = int(screened_count) if screened_count is not None else int(default_screened)
+        manifest = {
+            "schema": MEGACORPUS_SEQ_SHARD_SCHEMA,
+            "shard_id": str(shard_id),
+            "source_tag": str(source_tag),
+            "created_utc": _now_utc(),
+            "n_sequences": int(n_seq),
+            "total_tokens": int(total_tokens),
+            "n_distinct_annotated_families": int(np.unique(nz_fams).size) if nz_fams.size > 0 else 0,
+            "n_dark_sequences": int((family_ids == 0).sum()),
+            "decontamination_shields": {str(k): dict(v) for k, v in (decontamination_shields or {}).items()},
+            "screened_count": eff_screened,
+            "evicted_counts": norm_evicted,
+            "files": {
+                "tokens": f_tok,
+                "offsets": f_off,
+                "family_id": f_fam,
+                "seq_hash64": f_h64,
+            },
+        }
+        assert_no_forbidden_infra_strings(manifest, label="seq_shard_manifest")
+        atomic_write_json_with_sha256(tmp_dir / "shard_manifest.json", manifest)
+        if shard_dir.exists():
+            shutil.rmtree(shard_dir)
+        os.replace(tmp_dir, shard_dir)
+        return manifest
+    except BaseException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+def write_struct3d_megacorpus_shard(
+    shard_dir: Path,
+    chains: Sequence[tuple[StreamingCandidate3D, np.ndarray]],
+    *,
+    shard_id: str,
+    source_tag: str = "afdb_v6_cath_s40",
+    decontamination_shields: Mapping[str, Mapping[str, Any]] | None = None,
+    screened_count: int | None = None,
+    evicted_counts: Mapping[str, int] | None = None,
+    min_free_gib: float = 80.0,
+    forbid_root_overlay: bool = True,
+) -> dict[str, Any]:
+    """Write a compact zero-copy 4-atom `[N, CA, C, O]` + Foldseek `3Di` binary memmap shard."""
+    assert_safe_storage_mount(shard_dir, min_free_gib=min_free_gib, forbid_root_overlay=forbid_root_overlay)
+    n_chains = len(chains)
+    lengths = np.fromiter((int(c.tokens_u8.size) for c, _ in chains), dtype=np.int64, count=n_chains)
+    offsets = np.zeros(n_chains + 1, dtype=np.int64)
+    if n_chains > 0:
+        np.cumsum(lengths, out=offsets[1:])
+    total_res = int(offsets[-1])
+
+    tokens_flat = np.empty(total_res, dtype=np.uint8)
+    coords_flat = np.empty((total_res, 4, 3), dtype=np.float16)
+    mask_flat = np.empty(total_res, dtype=np.uint8)
+    z1_flat = np.empty(total_res, dtype=np.uint8)
+    mean_plddt = np.empty(n_chains, dtype=np.float16)
+    family_ids = np.empty(n_chains, dtype=np.uint32)
+    seq_sha_arr = np.empty((n_chains, 32), dtype=np.uint8)
+
+    cur = 0
+    for i, (cand, z1_u8) in enumerate(chains):
+        ln = int(cand.tokens_u8.size)
+        if int(cand.coords_ncaco.shape[0]) != ln or int(z1_u8.shape[0]) != ln:
+            raise ValueError(
+                f"Length mismatch in 3D shard {shard_id}: seq={ln}, coords={cand.coords_ncaco.shape}, z1={z1_u8.shape}"
+            )
+        if len(cand.seq_sha256_b32) != 32:
+            raise ValueError(f"Expected 32-byte SHA-256 digest, got {len(cand.seq_sha256_b32)}")
+        tokens_flat[cur : cur + ln] = cand.tokens_u8
+        coords_flat[cur : cur + ln] = np.asarray(cand.coords_ncaco, dtype=np.float16)
+        mask_flat[cur : cur + ln] = np.asarray(cand.coord_mask, dtype=np.uint8)
+        z1_flat[cur : cur + ln] = np.asarray(z1_u8, dtype=np.uint8)
+        cur += ln
+        mean_plddt[i] = np.float16(cand.mean_plddt)
+        family_ids[i] = int(cand.family_id_u32) & 0xFFFFFFFF
+        seq_sha_arr[i] = np.frombuffer(cand.seq_sha256_b32, dtype=np.uint8)
+
+    if n_chains > 0 and (bool(np.any(tokens_flat > 19)) or bool(np.any(z1_flat > 19))):
+        raise ValueError(f"3D shard {shard_id} contains out-of-range AA or 3Di token > 19")
+
+    shard_dir = Path(shard_dir)
+    tmp_dir = shard_dir.parent / f".{shard_dir.name}.tmp_{os.getpid()}"
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        f_tok = _write_raw_bin(tmp_dir / "tokens.bin", tokens_flat)
+        f_off = _write_raw_bin(tmp_dir / "offsets.bin", offsets)
+        f_crd = _write_raw_bin(tmp_dir / "coords_ncaco.bin", coords_flat)
+        f_msk = _write_raw_bin(tmp_dir / "coord_mask.bin", mask_flat)
+        f_z1 = _write_raw_bin(tmp_dir / "z1_3di.bin", z1_flat)
+        f_pld = _write_raw_bin(tmp_dir / "mean_plddt.bin", mean_plddt)
+        f_fam = _write_raw_bin(tmp_dir / "family_id.bin", family_ids)
+        f_sha = _write_raw_bin(tmp_dir / "seq_sha256.bin", seq_sha_arr)
+
+        n_ca_recon = int(sum(1 for c, _ in chains if c.is_ca_reconstructed))
+        norm_evicted = _normalize_shard_evicted_counts(evicted_counts, kept_count=int(n_chains))
+        default_screened = (
+            norm_evicted["l1_exact"]
+            + norm_evicted["l1_annotation"]
+            + norm_evicted["l2_diamond"]
+            + norm_evicted["l3_foldseek"]
+            + int(n_chains)
+        )
+        eff_screened = int(screened_count) if screened_count is not None else int(default_screened)
+        manifest = {
+            "schema": MEGACORPUS_STRUCT3D_SHARD_SCHEMA,
+            "shard_id": str(shard_id),
+            "source_tag": str(source_tag),
+            "atom_order": list(ATOM_ORDER),
+            "created_utc": _now_utc(),
+            "n_chains": int(n_chains),
+            "n_ca_reconstructed_chains": n_ca_recon,
+            "is_ca_reconstructed": bool(n_chains > 0 and n_ca_recon == n_chains),
+            "total_residues": int(total_res),
+            "mean_plddt_avg": round(float(mean_plddt.astype(np.float32).mean()), 3) if n_chains > 0 else 0.0,
+            "decontamination_shields": {str(k): dict(v) for k, v in (decontamination_shields or {}).items()},
+            "screened_count": eff_screened,
+            "evicted_counts": norm_evicted,
+            "files": {
+                "tokens": f_tok,
+                "offsets": f_off,
+                "coords_ncaco": f_crd,
+                "coord_mask": f_msk,
+                "z1_3di": f_z1,
+                "mean_plddt": f_pld,
+                "family_id": f_fam,
+                "seq_sha256": f_sha,
+            },
+        }
+        assert_no_forbidden_infra_strings(manifest, label="struct3d_shard_manifest")
+        atomic_write_json_with_sha256(tmp_dir / "shard_manifest.json", manifest)
+        if shard_dir.exists():
+            shutil.rmtree(shard_dir)
+        os.replace(tmp_dir, shard_dir)
+        return manifest
+    except BaseException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+def verify_sealed_shard_dir(shard_dir: Path, *, check_file_hashes: bool = False) -> dict[str, Any] | None:
+    """Return parsed `shard_manifest.json` iff `.sha256` sidecar and binary file sizes match."""
+    m_path = Path(shard_dir) / "shard_manifest.json"
+    s_path = Path(shard_dir) / "shard_manifest.json.sha256"
+    if not (m_path.is_file() and s_path.is_file()):
+        return None
+    expected = s_path.read_text(encoding="utf-8").strip().split()
+    if not expected or expected[0] != sha256_file(m_path):
+        return None
+    doc = json.loads(m_path.read_text(encoding="utf-8"))
+    for finfo in doc.get("files", {}).values():
+        fp = Path(shard_dir) / finfo["file"]
+        if not fp.is_file() or int(fp.stat().st_size) != int(finfo["size_bytes"]):
+            return None
+        if check_file_hashes and sha256_file(fp) != finfo["sha256"]:
+            return None
+    return doc
+
+
+class SequenceMegacorpusShard:
+    """Zero-copy read-only `np.memmap` view over a single `seq_shards/<shard_id>/` directory."""
+
+    def __init__(self, shard_dir: Path) -> None:
+        self.shard_dir = Path(shard_dir)
+        manifest = verify_sealed_shard_dir(self.shard_dir)
+        if manifest is None or manifest.get("schema") != MEGACORPUS_SEQ_SHARD_SCHEMA:
+            raise ValueError(f"Invalid or unsealed sequence megacorpus shard: {self.shard_dir}")
+        self.manifest = manifest
+        self.shard_id = str(manifest["shard_id"])
+        self.n_sequences = int(manifest["n_sequences"])
+        self.total_tokens = int(manifest["total_tokens"])
+        self.tokens: np.ndarray = (
+            np.memmap(self.shard_dir / "tokens.bin", dtype=np.uint8, mode="r", shape=(self.total_tokens,))
+            if self.total_tokens > 0
+            else np.zeros((0,), dtype=np.uint8)
+        )
+        self.offsets: np.ndarray = np.memmap(
+            self.shard_dir / "offsets.bin", dtype=np.int64, mode="r", shape=(self.n_sequences + 1,)
+        )
+        self.family_ids: np.ndarray = (
+            np.memmap(self.shard_dir / "family_id.bin", dtype=np.uint32, mode="r", shape=(self.n_sequences,))
+            if self.n_sequences > 0
+            else np.zeros((0,), dtype=np.uint32)
+        )
+        self.seq_hash64: np.ndarray = (
+            np.memmap(self.shard_dir / "seq_hash64.bin", dtype=np.uint64, mode="r", shape=(self.n_sequences,))
+            if self.n_sequences > 0
+            else np.zeros((0,), dtype=np.uint64)
+        )
+
+
+class Struct3DMegacorpusShard:
+    """Zero-copy read-only `np.memmap` view over a single `struct3d_shards/<shard_id>/` directory."""
+
+    def __init__(self, shard_dir: Path) -> None:
+        self.shard_dir = Path(shard_dir)
+        manifest = verify_sealed_shard_dir(self.shard_dir)
+        if manifest is None or manifest.get("schema") != MEGACORPUS_STRUCT3D_SHARD_SCHEMA:
+            raise ValueError(f"Invalid or unsealed struct3d megacorpus shard: {self.shard_dir}")
+        self.manifest = manifest
+        self.shard_id = str(manifest["shard_id"])
+        self.n_chains = int(manifest["n_chains"])
+        self.total_residues = int(manifest["total_residues"])
+        self.tokens: np.ndarray = (
+            np.memmap(self.shard_dir / "tokens.bin", dtype=np.uint8, mode="r", shape=(self.total_residues,))
+            if self.total_residues > 0
+            else np.zeros((0,), dtype=np.uint8)
+        )
+        self.offsets: np.ndarray = np.memmap(
+            self.shard_dir / "offsets.bin", dtype=np.int64, mode="r", shape=(self.n_chains + 1,)
+        )
+        self.coords_ncaco: np.ndarray = (
+            np.memmap(
+                self.shard_dir / "coords_ncaco.bin",
+                dtype=np.float16,
+                mode="r",
+                shape=(self.total_residues, 4, 3),
+            )
+            if self.total_residues > 0
+            else np.zeros((0, 4, 3), dtype=np.float16)
+        )
+        self.coord_mask: np.ndarray = (
+            np.memmap(self.shard_dir / "coord_mask.bin", dtype=np.uint8, mode="r", shape=(self.total_residues,))
+            if self.total_residues > 0
+            else np.zeros((0,), dtype=np.uint8)
+        )
+        self.z1_3di: np.ndarray = (
+            np.memmap(self.shard_dir / "z1_3di.bin", dtype=np.uint8, mode="r", shape=(self.total_residues,))
+            if self.total_residues > 0
+            else np.zeros((0,), dtype=np.uint8)
+        )
+        self.mean_plddt: np.ndarray = (
+            np.memmap(self.shard_dir / "mean_plddt.bin", dtype=np.float16, mode="r", shape=(self.n_chains,))
+            if self.n_chains > 0
+            else np.zeros((0,), dtype=np.float16)
+        )
+        self.family_ids: np.ndarray = (
+            np.memmap(self.shard_dir / "family_id.bin", dtype=np.uint32, mode="r", shape=(self.n_chains,))
+            if self.n_chains > 0
+            else np.zeros((0,), dtype=np.uint32)
+        )
+        self.seq_sha256: np.ndarray = (
+            np.memmap(self.shard_dir / "seq_sha256.bin", dtype=np.uint8, mode="r", shape=(self.n_chains, 32))
+            if self.n_chains > 0
+            else np.zeros((0, 32), dtype=np.uint8)
+        )
+
+
+# --------------------------------------------------------------------------- #
+# 6. Zero-Copy Multi-Shard Dataset & Stratified 40% 3D + 60% Seq DDP Sampler
+# --------------------------------------------------------------------------- #
+
+
+class PanModalMegacorpusDataset(_TorchDataset[dict[str, Any]]):
+    """Zero-copy multi-shard `np.memmap` Pan-Modal Megacorpus Dataset.
+
+    Signed `int64` item indexing convention:
+      - `item_id >= 0`: sequence pool global index `0 <= item_id < n_seq_items`
+      - `item_id < 0`: globally SHA-256-deduplicated 3D pool index `idx_3d = (-item_id) - 1`
+    """
+
+    def __init__(
+        self,
+        megacorpus_root: Path | str,
+        *,
+        deduplicate_3d_across_shards: bool = True,
+        deduplicate_seq_across_shards: bool = False,
+    ) -> None:
+        self.root = Path(megacorpus_root)
+        seq_root = self.root / "seq_shards"
+        s3d_root = self.root / "struct3d_shards"
+
+        self.seq_shards: list[SequenceMegacorpusShard] = []
+        if seq_root.is_dir():
+            for d in sorted(seq_root.iterdir()):
+                if d.is_dir() and not d.name.startswith(".") and verify_sealed_shard_dir(d) is not None:
+                    sh = SequenceMegacorpusShard(d)
+                    if sh.n_sequences > 0:
+                        self.seq_shards.append(sh)
+
+        # Order crystal CATH-S40 shards first, then full 4-atom [N, CA, C, O] shards, then CA-reconstructed shards
+        raw_3d_items: list[tuple[int, str, Struct3DMegacorpusShard]] = []
+        if s3d_root.is_dir():
+            for d in sorted(s3d_root.iterdir()):
+                if d.is_dir() and not d.name.startswith(".") and verify_sealed_shard_dir(d) is not None:
+                    sh3 = Struct3DMegacorpusShard(d)
+                    if sh3.n_chains > 0:
+                        st_tag = str(sh3.manifest.get("source_tag", "")).lower()
+                        is_cath = "cath" in d.name.lower() or "cath" in st_tag
+                        is_ca_rec = int(sh3.manifest.get("n_ca_reconstructed_chains", 0)) > 0 or bool(
+                            sh3.manifest.get("is_ca_reconstructed", False)
+                        )
+                        prio = 0 if is_cath else (2 if is_ca_rec else 1)
+                        raw_3d_items.append((prio, d.name, sh3))
+        raw_3d_items.sort(key=lambda item: (item[0], item[1]))
+        self.struct3d_shards: list[Struct3DMegacorpusShard] = [item[2] for item in raw_3d_items]
+
+        # Build sequence pool cumulative shard offsets (zero-copy over memmaps; optional cross-shard hash64 dedup)
+        seq_cum = [0]
+        for sh in self.seq_shards:
+            seq_cum.append(seq_cum[-1] + sh.n_sequences)
+        self.seq_shard_cum = np.asarray(seq_cum, dtype=np.int64)
+        self.n_seq_total_raw = int(self.seq_shard_cum[-1])
+
+        if deduplicate_seq_across_shards and self.n_seq_total_raw > 0:
+            seen_h64: set[int] = set()
+            keep_seq: list[int] = []
+            for s_idx, sh in enumerate(self.seq_shards):
+                base = int(self.seq_shard_cum[s_idx])
+                for loc_i, h_val in enumerate(sh.seq_hash64.tolist()):
+                    hv = int(h_val)
+                    if hv not in seen_h64:
+                        seen_h64.add(hv)
+                        keep_seq.append(base + loc_i)
+            self.active_seq_global_indices: np.ndarray | None = np.asarray(keep_seq, dtype=np.int64)
+        else:
+            self.active_seq_global_indices = None
+
+        # Build globally cross-shard deduplicated 3D index `(shard_idx, local_idx)` using `bytes32 seq_sha256`
+        s3d_shard_ids: list[int] = []
+        s3d_local_ids: list[int] = []
+        s3d_lengths: list[np.ndarray] = []
+        seen_3d_b32: set[bytes] = set()
+
+        for s_idx, sh3 in enumerate(self.struct3d_shards):
+            offs = sh3.offsets
+            lens_sh = (offs[1:] - offs[:-1]).astype(np.int32)
+            if not deduplicate_3d_across_shards:
+                s3d_shard_ids.extend([s_idx] * sh3.n_chains)
+                s3d_local_ids.extend(range(sh3.n_chains))
+                s3d_lengths.append(lens_sh)
+                continue
+            kept_loc: list[int] = []
+            sha_mat = sh3.seq_sha256
+            for loc_i in range(sh3.n_chains):
+                digest = bytes(sha_mat[loc_i])
+                if digest not in seen_3d_b32:
+                    seen_3d_b32.add(digest)
+                    s3d_shard_ids.append(s_idx)
+                    s3d_local_ids.append(loc_i)
+                    kept_loc.append(loc_i)
+            if kept_loc:
+                s3d_lengths.append(lens_sh[np.asarray(kept_loc, dtype=np.int64)])
+
+        self.struct3d_ref_shard = np.asarray(s3d_shard_ids, dtype=np.int32)
+        self.struct3d_ref_local = np.asarray(s3d_local_ids, dtype=np.int32)
+        self.struct3d_lengths = (
+            np.concatenate(s3d_lengths, axis=0) if s3d_lengths else np.zeros((0,), dtype=np.int32)
+        )
+
+    @property
+    def n_seq_items(self) -> int:
+        if self.active_seq_global_indices is not None:
+            return int(self.active_seq_global_indices.size)
+        return self.n_seq_total_raw
+
+    @property
+    def n_3d_items(self) -> int:
+        return int(self.struct3d_ref_shard.size)
+
+    @property
+    def total_seq_tokens(self) -> int:
+        return int(sum(sh.total_tokens for sh in self.seq_shards))
+
+    @property
+    def total_3d_residues(self) -> int:
+        return int(self.struct3d_lengths.astype(np.int64).sum())
+
+    def __len__(self) -> int:
+        return self.n_seq_items + self.n_3d_items
+
+    @staticmethod
+    def encode_3d_item_id(idx_3d: int) -> int:
+        return -int(idx_3d) - 1
+
+    @staticmethod
+    def decode_3d_item_id(item_id: int) -> int:
+        return (-int(item_id)) - 1
+
+    def _resolve_seq_raw_index(self, seq_item_idx: int) -> tuple[SequenceMegacorpusShard, int]:
+        raw_idx = (
+            int(self.active_seq_global_indices[seq_item_idx])
+            if self.active_seq_global_indices is not None
+            else int(seq_item_idx)
+        )
+        s_idx = int(np.searchsorted(self.seq_shard_cum, raw_idx, side="right")) - 1
+        sh = self.seq_shards[s_idx]
+        loc_idx = raw_idx - int(self.seq_shard_cum[s_idx])
+        return sh, loc_idx
+
+    def get_seq_length(self, seq_item_idx: int) -> int:
+        sh, loc = self._resolve_seq_raw_index(seq_item_idx)
+        return int(sh.offsets[loc + 1] - sh.offsets[loc])
+
+    def get_seq_family_id(self, seq_item_idx: int) -> int:
+        sh, loc = self._resolve_seq_raw_index(seq_item_idx)
+        return int(sh.family_ids[loc])
+
+    def __getitem__(self, item_id: int) -> dict[str, Any]:
+        iid = int(item_id)
+        if iid >= 0:
+            sh, loc = self._resolve_seq_raw_index(iid)
+            s0 = int(sh.offsets[loc])
+            s1 = int(sh.offsets[loc + 1])
+            return {
+                "item_id": iid,
+                "has_3d": False,
+                "tokens": np.asarray(sh.tokens[s0:s1], dtype=np.uint8),
+                "family_id": int(sh.family_ids[loc]),
+                "coords_ncaco": None,
+                "coord_mask": None,
+                "z1_3di": None,
+                "mean_plddt": float("nan"),
+            }
+
+        idx_3d = self.decode_3d_item_id(iid)
+        sh3 = self.struct3d_shards[int(self.struct3d_ref_shard[idx_3d])]
+        loc3 = int(self.struct3d_ref_local[idx_3d])
+        s0 = int(sh3.offsets[loc3])
+        s1 = int(sh3.offsets[loc3 + 1])
+        return {
+            "item_id": iid,
+            "has_3d": True,
+            "tokens": np.asarray(sh3.tokens[s0:s1], dtype=np.uint8),
+            "family_id": int(sh3.family_ids[loc3]),
+            "coords_ncaco": np.asarray(sh3.coords_ncaco[s0:s1], dtype=np.float32),
+            "coord_mask": np.asarray(sh3.coord_mask[s0:s1], dtype=np.bool_),
+            "z1_3di": np.asarray(sh3.z1_3di[s0:s1], dtype=np.uint8),
+            "mean_plddt": float(sh3.mean_plddt[loc3]),
+        }
+
+    def collate_batch(
+        self,
+        item_ids: Sequence[int] | np.ndarray,
+        *,
+        max_len: int = 1024,
+        pad_aa_id: int = PAD_AA_ID,
+        device: torch.device | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Collate a mixed 3D + sequence batch into padded Arena-compatible tensors."""
+        rows = [self[int(i)] for i in item_ids]
+        bsz = len(rows)
+        if bsz == 0:
+            raise ValueError("Cannot collate an empty batch")
+        padded_len = min(int(max_len), max(max(1, int(r["tokens"].size)) for r in rows))
+
+        tok_buf = np.full((bsz, padded_len), int(pad_aa_id), dtype=np.int64)
+        val_buf = np.zeros((bsz, padded_len), dtype=np.bool_)
+        ncaco_buf = np.full((bsz, padded_len, 4, 3), np.nan, dtype=np.float32)
+        z1_buf = np.full((bsz, padded_len), -1, dtype=np.int64)
+        has_3d_buf = np.zeros((bsz,), dtype=np.bool_)
+        fam_buf = np.zeros((bsz,), dtype=np.int64)
+
+        for r_idx, row in enumerate(rows):
+            toks = row["tokens"]
+            ln = min(padded_len, int(toks.size))
+            tok_buf[r_idx, :ln] = toks[:ln].astype(np.int64)
+            val_buf[r_idx, :ln] = True
+            fam_buf[r_idx] = int(row["family_id"])
+            if row["has_3d"]:
+                has_3d_buf[r_idx] = True
+                crd = row["coords_ncaco"][:ln].astype(np.float32)
+                msk = row["coord_mask"][:ln]
+                crd_masked = np.where(msk[:, None, None], crd, np.nan)
+                ncaco_buf[r_idx, :ln] = crd_masked
+                z1_slice = row["z1_3di"][:ln].astype(np.int64)
+                z1_buf[r_idx, :ln] = np.where(msk, z1_slice, -1)
+
+        dev = device if device is not None else torch.device("cpu")
+        coords_ncaco_t = torch.from_numpy(ncaco_buf).to(device=dev, dtype=torch.float32)
+        return {
+            "targets_aa": torch.from_numpy(tok_buf).to(device=dev, dtype=torch.long),
+            "valid_mask": torch.from_numpy(val_buf).to(device=dev, dtype=torch.bool),
+            "coords_ncaco": coords_ncaco_t,
+            "coords_xyz": coords_ncaco_t[:, :, 1, :],
+            "z1_targets": torch.from_numpy(z1_buf).to(device=dev, dtype=torch.long),
+            "has_3d": torch.from_numpy(has_3d_buf).to(device=dev, dtype=torch.bool),
+            "family_ids": torch.from_numpy(fam_buf).to(device=dev, dtype=torch.long),
+        }
+
+
+def _interleave_3d_and_seq_evenly(ids_3d: np.ndarray, ids_seq: np.ndarray) -> np.ndarray:
+    """Interleave `n_3d` and `n_seq` items uniformly so `batch[rank::world_size]` is balanced across all DDP ranks."""
+    n_3d = int(ids_3d.size)
+    n_seq = int(ids_seq.size)
+    total = n_3d + n_seq
+    if n_3d == 0:
+        return ids_seq.copy()
+    if n_seq == 0:
+        return ids_3d.copy()
+    out = np.empty(total, dtype=np.int64)
+    # Exact Bresenham slot placement for 3D items across [0, total)
+    slots_3d = np.floor((np.arange(n_3d, dtype=np.float64) + 0.5) * float(total) / float(n_3d)).astype(np.int64)
+    slots_3d = np.clip(slots_3d, 0, total - 1)
+    used = np.zeros(total, dtype=np.bool_)
+    for idx_k, s in enumerate(slots_3d.tolist()):
+        pos = int(s)
+        while pos < total and used[pos]:
+            pos += 1
+        if pos >= total:
+            pos = int(s)
+            while pos >= 0 and used[pos]:
+                pos -= 1
+        used[pos] = True
+        out[pos] = ids_3d[idx_k]
+    out[~used] = ids_seq
+    return out
+
+
+class StratifiedPanModalMegacorpusSampler(_TorchSampler[list[int]]):
+    """Length-bucketed DDP batch sampler drawing `p_3d_batch_ratio` (`40%`) 3D + `60%` superfamily-balanced sequences.
+
+    Guarantees:
+      1. Every global batch draws exact `round(global_batch_size * p_3d_batch_ratio)` items from the
+         zero-leakage 4-atom 3D pool (cycling cleanly with fresh epoch permutations so 3D gradients
+         never starve across `18B–25B+` sequence sweeps) and the remaining `60%` from the
+         superfamily-balanced sequence pool.
+      2. Within each window of `length_bucket_window` batches, 3D and sequence items are sorted by
+         length (`±4` residue jitter) and paired by matching length quantile so sequence-only and
+         3D items in the same batch share tightly matched lengths.
+      3. Within every batch, 3D and sequence items are Bresenham-interleaved prior to DDP rank
+         striping (`batch[rank::num_replicas]`), ensuring every rank on `64xA100` receives continuous
+         3D supervision on every optimizer step.
+    """
+
+    def __init__(
+        self,
+        dataset: PanModalMegacorpusDataset,
+        *,
+        global_batch_size: int,
+        p_3d_batch_ratio: float = 0.40,
+        num_replicas: int = 1,
+        rank: int = 0,
+        steps_per_epoch: int | None = None,
+        max_per_family_per_epoch: int = 64,
+        dark_keep_fraction: float = 0.35,
+        length_bucket_window: int = 64,
+        seed: int = 20261207,
+    ) -> None:
+        if int(global_batch_size) < int(num_replicas) or int(global_batch_size) % int(num_replicas) != 0:
+            raise ValueError(
+                f"global_batch_size ({global_batch_size}) must be a positive multiple of num_replicas ({num_replicas})"
+            )
+        if not (0.0 <= float(p_3d_batch_ratio) <= 1.0):
+            raise ValueError(f"p_3d_batch_ratio must lie in [0.0, 1.0], got {p_3d_batch_ratio}")
+        if not (0 <= int(rank) < int(num_replicas)):
+            raise ValueError(f"rank {rank} out of range for num_replicas={num_replicas}")
+
+        self.dataset = dataset
+        self.global_batch_size = int(global_batch_size)
+        self.num_replicas = int(num_replicas)
+        self.rank = int(rank)
+        self.per_rank_batch_size = self.global_batch_size // self.num_replicas
+        self.p_3d_batch_ratio = float(p_3d_batch_ratio)
+        self.max_per_family_per_epoch = max(1, int(max_per_family_per_epoch))
+        self.dark_keep_fraction = float(np.clip(dark_keep_fraction, 0.01, 1.0))
+        self.length_bucket_window = max(1, int(length_bucket_window))
+        self.seed = int(seed)
+        self.epoch = 0
+
+        if self.dataset.n_3d_items == 0 and self.dataset.n_seq_items == 0:
+            raise ValueError("PanModalMegacorpusDataset has zero sequence and zero 3D items")
+        if self.dataset.n_3d_items == 0:
+            self.n_3d_per_batch = 0
+        elif self.dataset.n_seq_items == 0:
+            self.n_3d_per_batch = self.global_batch_size
+        else:
+            self.n_3d_per_batch = int(round(self.global_batch_size * self.p_3d_batch_ratio))
+            if self.p_3d_batch_ratio > 0.0:
+                self.n_3d_per_batch = max(1, min(self.global_batch_size - 1, self.n_3d_per_batch))
+        self.n_seq_per_batch = self.global_batch_size - self.n_3d_per_batch
+
+        if steps_per_epoch is not None:
+            self._steps_per_epoch = max(1, int(steps_per_epoch))
+        elif self.n_seq_per_batch > 0 and self.dataset.n_seq_items > 0:
+            self._steps_per_epoch = max(1, self.dataset.n_seq_items // self.n_seq_per_batch)
+        else:
+            self._steps_per_epoch = max(1, self.dataset.n_3d_items // max(1, self.n_3d_per_batch))
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def __len__(self) -> int:
+        return self._steps_per_epoch
+
+    def _sample_superfamily_balanced_seq_pool(
+        self,
+        rng: np.random.Generator,
+        needed: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Draw `needed` superfamily-balanced sequence global indices and their lengths without loading tokens."""
+        if needed <= 0:
+            return np.zeros((0,), dtype=np.int64), np.zeros((0,), dtype=np.int32)
+
+        # Stream shard metadata (`family_ids` & `offsets` memmaps only — < 0.8 GB even at 60M seqs!)
+        # in randomized shard order with per-superfamily epoch cap `max_per_family_per_epoch`.
+        shard_order = rng.permutation(len(self.dataset.seq_shards)).tolist()
+        fam_counts: dict[int, int] = defaultdict(int)
+        chosen_global: list[np.ndarray] = []
+        chosen_lengths: list[np.ndarray] = []
+        cap = self.max_per_family_per_epoch
+
+        if self.dataset.active_seq_global_indices is not None:
+            # Explicit deduplicated sequence index path
+            perm_idx = rng.permutation(self.dataset.n_seq_items)
+            g_list: list[int] = []
+            l_list: list[int] = []
+            for s_item in perm_idx.tolist():
+                fid = self.dataset.get_seq_family_id(int(s_item))
+                if fid == 0:
+                    if self.dark_keep_fraction < 1.0 and float(rng.random()) > self.dark_keep_fraction:
+                        continue
+                else:
+                    if fam_counts[fid] >= cap:
+                        continue
+                    fam_counts[fid] += 1
+                g_list.append(int(s_item))
+                l_list.append(self.dataset.get_seq_length(int(s_item)))
+            if not g_list:
+                g_list = perm_idx.tolist()
+                l_list = [self.dataset.get_seq_length(int(i)) for i in g_list]
+            chosen_arr = np.asarray(g_list, dtype=np.int64)
+            len_arr = np.asarray(l_list, dtype=np.int32)
+        else:
+            for s_idx in shard_order:
+                sh = self.dataset.seq_shards[int(s_idx)]
+                base = int(self.dataset.seq_shard_cum[int(s_idx)])
+                n_s = sh.n_sequences
+                if n_s == 0:
+                    continue
+                loc_perm = rng.permutation(n_s)
+                fids_sh = np.asarray(sh.family_ids[loc_perm], dtype=np.uint32)
+                offs_sh = sh.offsets
+                lens_perm = (offs_sh[loc_perm + 1] - offs_sh[loc_perm]).astype(np.int32)
+
+                keep_mask = np.zeros(n_s, dtype=np.bool_)
+                dark_draws = rng.random(n_s) if self.dark_keep_fraction < 1.0 else None
+                for k_i in range(n_s):
+                    fid = int(fids_sh[k_i])
+                    if fid == 0:
+                        if dark_draws is None or float(dark_draws[k_i]) <= self.dark_keep_fraction:
+                            keep_mask[k_i] = True
+                    elif fam_counts[fid] < cap:
+                        fam_counts[fid] += 1
+                        keep_mask[k_i] = True
+                if bool(keep_mask.any()):
+                    chosen_global.append(base + loc_perm[keep_mask].astype(np.int64))
+                    chosen_lengths.append(lens_perm[keep_mask])
+
+            if chosen_global:
+                chosen_arr = np.concatenate(chosen_global, axis=0)
+                len_arr = np.concatenate(chosen_lengths, axis=0)
+            else:
+                # Fallback if dark_keep_fraction filtered everything on a tiny synthetic shard
+                all_g = np.arange(self.dataset.n_seq_items, dtype=np.int64)
+                rng.shuffle(all_g)
+                chosen_arr = all_g
+                len_arr = np.asarray([self.dataset.get_seq_length(int(i)) for i in all_g.tolist()], dtype=np.int32)
+
+        # Shuffle across shards and cycle with fresh permutations if `needed > chosen_arr.size`
+        out_ids = np.empty(needed, dtype=np.int64)
+        out_lens = np.empty(needed, dtype=np.int32)
+        filled = 0
+        while filled < needed:
+            p = rng.permutation(chosen_arr.size)
+            take = min(int(p.size), needed - filled)
+            sel = p[:take]
+            out_ids[filled : filled + take] = chosen_arr[sel]
+            out_lens[filled : filled + take] = len_arr[sel]
+            filled += take
+        return out_ids, out_lens
+
+    def _sample_3d_pool(self, rng: np.random.Generator, needed: int) -> tuple[np.ndarray, np.ndarray]:
+        """Draw `needed` negative-encoded 3D item IDs cycling through fresh permutations of the 3D pool."""
+        if needed <= 0:
+            return np.zeros((0,), dtype=np.int64), np.zeros((0,), dtype=np.int32)
+        n3 = self.dataset.n_3d_items
+        out_ids = np.empty(needed, dtype=np.int64)
+        out_lens = np.empty(needed, dtype=np.int32)
+        filled = 0
+        while filled < needed:
+            perm = rng.permutation(n3)
+            take = min(n3, needed - filled)
+            sel = perm[:take]
+            out_ids[filled : filled + take] = -sel.astype(np.int64) - 1
+            out_lens[filled : filled + take] = self.dataset.struct3d_lengths[sel]
+            filled += take
+        return out_ids, out_lens
+
+    def __iter__(self) -> Iterator[list[int]]:
+        rng = np.random.Generator(np.random.PCG64([self.seed, self.epoch, 0x5335A100]))
+        total_steps = self._steps_per_epoch
+        total_3d = total_steps * self.n_3d_per_batch
+        total_seq = total_steps * self.n_seq_per_batch
+
+        ids_3d_all, lens_3d_all = self._sample_3d_pool(rng, total_3d)
+        ids_seq_all, lens_seq_all = self._sample_superfamily_balanced_seq_pool(rng, total_seq)
+
+        win = self.length_bucket_window
+        for step_start in range(0, total_steps, win):
+            w_steps = min(win, total_steps - step_start)
+            s3_0 = step_start * self.n_3d_per_batch
+            s3_1 = (step_start + w_steps) * self.n_3d_per_batch
+            sq_0 = step_start * self.n_seq_per_batch
+            sq_1 = (step_start + w_steps) * self.n_seq_per_batch
+
+            w_3d = ids_3d_all[s3_0:s3_1]
+            w_3d_len = lens_3d_all[s3_0:s3_1]
+            if w_3d.size > 0:
+                ord_3d = np.argsort(-(w_3d_len.astype(np.float64) + rng.uniform(-4.0, 4.0, size=w_3d.size)))
+                w_3d = w_3d[ord_3d]
+
+            w_sq = ids_seq_all[sq_0:sq_1]
+            w_sq_len = lens_seq_all[sq_0:sq_1]
+            if w_sq.size > 0:
+                ord_sq = np.argsort(-(w_sq_len.astype(np.float64) + rng.uniform(-4.0, 4.0, size=w_sq.size)))
+                w_sq = w_sq[ord_sq]
+
+            # Shuffle batch execution order within the length-bucketed window so step-to-step length doesn't sawtooth
+            batch_order = rng.permutation(w_steps).tolist()
+            for b_i in batch_order:
+                b_3d = w_3d[b_i * self.n_3d_per_batch : (b_i + 1) * self.n_3d_per_batch]
+                b_sq = w_sq[b_i * self.n_seq_per_batch : (b_i + 1) * self.n_seq_per_batch]
+                global_batch = _interleave_3d_and_seq_evenly(b_3d, b_sq)
+                rank_slice = global_batch[self.rank :: self.num_replicas]
+                yield rank_slice.tolist()
+
+
+__all__ = [
+    "AFDB_CLUSTER_V6_REPS_TSV_URL",
+    "ALPHAFOLD_CDN_PDB_V6_TEMPLATE",
+    "ATOM_ORDER",
+    "AfdbTarWorkItem",
+    "CANONICAL_EBI_AFDB_V6_TARBALLS",
+    "CANONICAL_EBI_AFDB_V6_UP_TARBALLS",
+    "EBI_AFDB_V6_BASE_URL",
+    "FOLDSEEK_AFDB50_TAR_URL",
+    "FOLDSEEK_AFDB_PROTEOME_TAR_URL",
+    "FOLDSEEK_AFDB_SWISSPROT_TAR_URL",
+    "FOLDSEEK_DATABASES_BASE_URL",
+    "Layer1ShieldIndex",
+    "MEGACORPUS_PROGRESS_SCHEMA",
+    "MEGACORPUS_SEQ_SHARD_SCHEMA",
+    "MEGACORPUS_SHIELD_MANIFEST_SCHEMA",
+    "MEGACORPUS_STRUCT3D_SHARD_SCHEMA",
+    "OMG_PROT50_HF_MIRROR_TEMPLATE",
+    "OMG_PROT50_HF_OFFICIAL_TEMPLATE",
+    "OMG_PROT50_NUM_SHARDS",
+    "PanModalMegacorpusDataset",
+    "SWISSPROT_AFDB_V6_TARBALL",
+    "SequenceMegacorpusShard",
+    "StorageSafetyError",
+    "StratifiedPanModalMegacorpusSampler",
+    "StreamingCandidate3D",
+    "Struct3DMegacorpusShard",
+    "UNIREF90_EBI_HTTPS_URL",
+    "UNIREF90_UNIPROT_HTTPS_URL",
+    "assert_safe_storage_mount",
+    "assert_scratch_budget",
+    "collect_decontamination_shield_fingerprints",
+    "decode_foldseek_ca_entry",
+    "decode_tokens_u8",
+    "encode_aa20_bytes",
+    "enforce_cpu_only_worker_limits",
+    "extract_uniprot_accession",
+    "family_str_to_uint32",
+    "find_mount_entry",
+    "is_family_forbidden",
+    "iter_afdb_tar_stream",
+    "iter_foldseek_flat_db",
+    "load_afdb_cluster_rep_plddt_map",
+    "measure_directory_gib",
+    "normalize_family_id",
+    "parse_ncaco_pdb_bytes",
+    "partition_afdb_tarballs_balanced",
+    "reconstruct_ncaco_from_ca_trace",
+    "run_diamond_against_prebuilt_dmnd",
+    "screen_batch_layer2_diamond",
+    "screen_batch_layer3_foldseek_and_3di",
+    "seq_hash64",
+    "seq_sha256_bytes32",
+    "shannon_entropy_bits_fast",
+    "shannon_entropy_bits_tokens",
+    "validate_diamond_shield_db",
+    "validate_foldseek_shield_targets",
+    "verify_sealed_shard_dir",
+    "write_ncaco_pdb_for_foldseek",
+    "write_sequence_megacorpus_shard",
+    "write_struct3d_megacorpus_shard",
+]

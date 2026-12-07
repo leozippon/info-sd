@@ -16,6 +16,7 @@ from .spec import (
     AUX_BURIAL_DIM,
     AUX_CONTACT_PROJ_DIM,
     ArenaModelSpec,
+    FLOW_FORMER_HEADS,
     FLOW_TARGET_DIM,
     FLOW_TIME_DIM,
     ITER_PAIR_RANK,
@@ -28,6 +29,10 @@ from .spec import (
     PROSST_PAD_ID,
     PROSST_PAIR_RANK,
     PROSST_REL_POS_BINS,
+    SE3_FLASH_NODE_IN_DIM,
+    SE3_KNN_EDGE_IN_DIM,
+    SE3_KNN_K,
+    SE3_KNN_RBF_KERNELS,
     SE3_NODE_IN_DIM,
     SE3_PAIR_HIDDEN_DIM,
     SE3_PAIR_IN_DIM,
@@ -38,6 +43,7 @@ from .spec import (
     Z_VOCAB_SIZE,
     exact_arena_param_breakdown,
     resolve_cross_homolog_layers,
+    resolve_flash_looped_partition,
     resolve_looped_partition,
     solve_arena_scale,
 )
@@ -105,12 +111,13 @@ def attnres_depth_aggregate_fp32(
     normed_keys_fp32: Sequence[torch.Tensor],
     *,
     out_dtype: torch.dtype,
+    scaled_by_sqrt_d: bool = False,
 ) -> torch.Tensor:
     """Exact FP32 cross-depth softmax routing across block taps for zero geometric erasure."""
     amp_dev = "cuda" if query_vec.is_cuda else "cpu"
     with torch.amp.autocast(amp_dev, enabled=False):
         d = max(1, int(query_vec.shape[-1]))
-        scale = min(1.0, 512.0 / float(d))
+        scale = (1.0 / math.sqrt(float(d))) if scaled_by_sqrt_d else min(1.0, 512.0 / float(d))
         q_f = query_vec.float() * scale
         if len(sources_fp32) == 1:
             return sources_fp32[0].to(dtype=out_dtype)
@@ -211,11 +218,16 @@ def build_strict_se3_local_frames(
 
 
 class SE3ContinuousReader(nn.Module):
-    """Quantization-free SE(3)-invariant continuous 3D geometric reader with dual-level dropout.
+    """Quantization-free SE(3)-invariant continuous 3D geometric reader.
 
-    Enforces:
-      - `p_chain_drop = 0.40`, `p_res_drop = 0.30` during training (unless explicit `struct_mask` given).
-      - Learned `<NULL_3D>` node vector and exact `0.0` pair attention bias on all dropped positions.
+    Supports both legacy dual-level dropout and Round-2 Zero-Gated Tri-State Stratified 3D Conditioning:
+      - `zero_gated_tristate=True` (`Cand-R1` & `Cand-R2`):
+        * Zero-initialized `se3_node_gate` and `se3_pair_gate` (`0` variance shock to Layer-0 `tok_emb`).
+        * Exact `0.0` node perturbation and `None` pair bias in `0%`-coord Pure-Sequence Mode.
+        * Masked-site `local_geom` blanking (`seq_is_masked`) preventing micro-feature target leakage.
+        * Soft-capped pairwise bias `4.0 * tanh(pair_raw / 4.0) * se3_pair_gate`.
+        * Tri-State Stratified 3D Dropout in training (`45%` Pure-Seq `0%`, `30%` Intact `100%` 3D,
+          `25%` Partial `U[0.35, 0.85]` 3D).
       - Bit-for-bit forward equivalence between `coords_xyz=None` (`0%`-coord) and `(coords_xyz, struct_mask=0)`.
     """
 
@@ -230,12 +242,14 @@ class SE3ContinuousReader(nn.Module):
         p_chain_drop: float = 0.40,
         p_res_drop: float = 0.30,
         norm_eps: float = 1e-6,
+        zero_gated_tristate: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
         self.pair_heads = int(pair_heads)
         self.p_chain_drop = float(p_chain_drop)
         self.p_res_drop = float(p_res_drop)
+        self.zero_gated_tristate = bool(zero_gated_tristate)
 
         centers = torch.linspace(2.0, 22.0, SE3_RBF_KERNELS, dtype=torch.float32)
         step = 20.0 / float(max(1, SE3_RBF_KERNELS - 1))
@@ -243,7 +257,19 @@ class SE3ContinuousReader(nn.Module):
         self.register_buffer("rbf_centers", centers, persistent=False)
         self.register_buffer("rbf_gamma", gamma, persistent=False)
 
-        self.null_3d_emb = nn.Parameter(torch.zeros(self.d_model, dtype=torch.float32))
+        if self.zero_gated_tristate:
+            self.null_3d_emb: nn.Parameter | None = None
+            self.se3_node_gate: nn.Parameter | None = nn.Parameter(
+                torch.zeros(self.d_model, dtype=torch.float32)
+            )
+            self.se3_pair_gate: nn.Parameter | None = nn.Parameter(
+                torch.zeros(self.pair_heads, dtype=torch.float32)
+            )
+        else:
+            self.null_3d_emb = nn.Parameter(torch.zeros(self.d_model, dtype=torch.float32))
+            self.se3_node_gate = None
+            self.se3_pair_gate = None
+
         self.node_fc1 = nn.Linear(SE3_NODE_IN_DIM, self.d_model, bias=False)
         self.node_fc2 = nn.Linear(self.d_model, self.d_model, bias=False)
         self.node_norm = RMSNorm(self.d_model, eps=norm_eps)
@@ -251,11 +277,16 @@ class SE3ContinuousReader(nn.Module):
         self.pair_fc1 = nn.Linear(SE3_PAIR_IN_DIM, SE3_PAIR_HIDDEN_DIM, bias=False)
         self.pair_fc2 = nn.Linear(SE3_PAIR_HIDDEN_DIM, self.pair_heads, bias=False)
 
-        nn.init.normal_(self.null_3d_emb, mean=0.0, std=0.02)
+        if self.null_3d_emb is not None:
+            nn.init.normal_(self.null_3d_emb, mean=0.0, std=0.02)
         nn.init.normal_(self.node_fc1.weight, mean=0.0, std=0.02)
         nn.init.normal_(self.node_fc2.weight, mean=0.0, std=0.02)
         nn.init.normal_(self.pair_fc1.weight, mean=0.0, std=0.02)
-        nn.init.zeros_(self.pair_fc2.weight)
+        if self.zero_gated_tristate:
+            # Non-zero projection under zero-init se3_pair_gate gives immediate first-order gate gradients
+            nn.init.normal_(self.pair_fc2.weight, mean=0.0, std=0.02)
+        else:
+            nn.init.zeros_(self.pair_fc2.weight)
 
     def resolve_active_3d_mask(
         self,
@@ -265,7 +296,7 @@ class SE3ContinuousReader(nn.Module):
         coords_ncaco: torch.Tensor | None,
         struct_mask: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return `(has_gt_3d_res [B, L], active_3d_res [B, L])` after dual-level dropout."""
+        """Return `(has_gt_3d_res [B, L], active_3d_res [B, L])` after dropout."""
         bsz, seq_len = valid_mask.shape
         dev = valid_mask.device
         v_mask = valid_mask.to(dtype=torch.bool)
@@ -288,6 +319,18 @@ class SE3ContinuousReader(nn.Module):
             return has_gt, active
 
         if self.training:
+            if self.zero_gated_tristate:
+                # Tri-State Stratified 3D Dropout: 45% Pure-Seq, 30% Intact 100% 3D, 25% Partial U[0.35, 0.85]
+                strata = (
+                    torch.arange(bsz, dtype=torch.float32, device=dev) + torch.rand((bsz,), device=dev)
+                ) / float(max(1, bsz))
+                u_b = strata[torch.randperm(bsz, device=dev)].unsqueeze(1)
+                is_intact = (u_b >= 0.45) & (u_b < 0.75)
+                is_partial = u_b >= 0.75
+                keep_rate_b = 0.35 + 0.50 * torch.rand((bsz, 1), device=dev)
+                partial_mask = torch.rand((bsz, seq_len), device=dev) < keep_rate_b
+                active = has_gt & (is_intact | (is_partial & partial_mask))
+                return has_gt, active
             keep_chain = torch.rand((bsz, 1), device=dev) >= self.p_chain_drop
             keep_res = torch.rand((bsz, seq_len), device=dev) >= self.p_res_drop
             active = has_gt & keep_chain & keep_res
@@ -303,6 +346,7 @@ class SE3ContinuousReader(nn.Module):
         coords_ncaco: torch.Tensor | None = None,
         local_geom: torch.Tensor | None = None,
         struct_mask: torch.Tensor | None = None,
+        seq_is_masked: torch.Tensor | None = None,
         target_dtype: torch.dtype = torch.float32,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
         """Return `(node_emb [B, L, d], pair_bias [B, H_pair, L, L] | None, has_gt_3d, active_3d)`."""
@@ -317,11 +361,14 @@ class SE3ContinuousReader(nn.Module):
             struct_mask=struct_mask,
         )
 
-        null_vec = self.null_3d_emb.to(dtype=target_dtype).view(1, 1, self.d_model).expand(bsz, seq_len, -1)
-        null_masked = torch.where(v_mask.unsqueeze(-1), null_vec, torch.zeros_like(null_vec))
-
-        # Fast path: 0%-coord Pure-Sequence Mode OR struct_mask == 0 -> exact <NULL_3D> & None pair_bias
+        # Fast path: 0%-coord Pure-Sequence Mode OR struct_mask == 0
         if not bool(active_3d.any().item()):
+            if self.zero_gated_tristate:
+                z_node = torch.zeros((bsz, seq_len, self.d_model), dtype=target_dtype, device=dev)
+                return z_node, None, has_gt_3d, active_3d
+            assert self.null_3d_emb is not None
+            null_vec = self.null_3d_emb.to(dtype=target_dtype).view(1, 1, self.d_model).expand(bsz, seq_len, -1)
+            null_masked = torch.where(v_mask.unsqueeze(-1), null_vec, torch.zeros_like(null_vec))
             return null_masked, None, has_gt_3d, active_3d
 
         ca_raw = (
@@ -405,11 +452,15 @@ class SE3ContinuousReader(nn.Module):
             node_parts.append(torch.stack([t1_s, t1_c, t2_s, t2_c, ba_s, ba_c], dim=-1))
 
         # 3) Optional local continuous geometry padded/clamped to 6 channels
+        # Blank out local_geom at sequence-masked target sites in zero_gated_tristate mode to prevent micro-feature leakage
         loc_buf = torch.zeros((bsz, seq_len, 6), dtype=torch.float32, device=dev)
         if local_geom is not None and local_geom.shape[-1] > 0:
             c_take = min(6, int(local_geom.shape[-1]))
             lg = local_geom[..., :c_take].float()
-            lg = torch.where(active_3d.unsqueeze(-1) & torch.isfinite(lg), lg, torch.zeros_like(lg))
+            lg_allow = active_3d
+            if self.zero_gated_tristate and seq_is_masked is not None:
+                lg_allow = lg_allow & (~seq_is_masked.to(device=dev, dtype=torch.bool))
+            lg = torch.where(lg_allow.unsqueeze(-1) & torch.isfinite(lg), lg, torch.zeros_like(lg))
             loc_buf[:, :, :c_take] = lg
         node_parts.append(loc_buf)
 
@@ -419,11 +470,24 @@ class SE3ContinuousReader(nn.Module):
         )
         node_in = torch.cat(node_parts, dim=-1).to(dtype=target_dtype)
         h_geom = self.node_norm(self.node_fc2(F.silu(self.node_fc1(node_in))))
-        node_out = torch.where(active_3d.unsqueeze(-1), h_geom, null_vec)
-        node_out = torch.where(v_mask.unsqueeze(-1), node_out, torch.zeros_like(node_out))
+        amp_dev = "cuda" if node_in.is_cuda else "cpu"
+        if self.zero_gated_tristate:
+            assert self.se3_node_gate is not None
+            with torch.amp.autocast(amp_dev, enabled=False):
+                gated_geom = (h_geom.float() * self.se3_node_gate.float()).to(dtype=target_dtype)
+            node_out = torch.where(
+                (active_3d & v_mask).unsqueeze(-1),
+                gated_geom,
+                torch.zeros_like(gated_geom),
+            )
+        else:
+            assert self.null_3d_emb is not None
+            null_vec = self.null_3d_emb.to(dtype=target_dtype).view(1, 1, self.d_model).expand(bsz, seq_len, -1)
+            node_out = torch.where(active_3d.unsqueeze(-1), h_geom, null_vec)
+            node_out = torch.where(v_mask.unsqueeze(-1), node_out, torch.zeros_like(node_out))
 
         # Pairwise SE(3)-invariant features [B, L, L, 23]: 16 RBFs + 3 local unit dir + 4 clamped seq sep
-        diff_ij = ca_safe.unsqueeze(2) - ca_safe.unsqueeze(1)  # x_i - x_j? Note x_j - x_i = ca[:, None] - ca[:, :, None]
+        diff_ij = ca_safe.unsqueeze(2) - ca_safe.unsqueeze(1)
         vec_ij = -diff_ij  # x_j - x_i: [B, L, L, 3]
         dist_ij = torch.sqrt((vec_ij * vec_ij).sum(dim=-1).clamp(min=1e-12))
         rbf = torch.exp(
@@ -448,8 +512,322 @@ class SE3ContinuousReader(nn.Module):
         pair_feat = torch.cat([rbf, unit_local, sep_signed, sep_abs, sep_short, sep_long], dim=-1)
         pair_raw = self.pair_fc2(F.silu(self.pair_fc1(pair_feat.to(dtype=target_dtype)))).permute(0, 3, 1, 2)
         pair_3d_ok = active_3d.unsqueeze(2) & active_3d.unsqueeze(1)
-        pair_bias = torch.where(pair_3d_ok.unsqueeze(1), pair_raw, torch.zeros_like(pair_raw))
+        if self.zero_gated_tristate:
+            assert self.se3_pair_gate is not None
+            with torch.amp.autocast(amp_dev, enabled=False):
+                pair_capped = 4.0 * torch.tanh(pair_raw.float() / 4.0)
+                pair_gated = (pair_capped * self.se3_pair_gate.float().view(1, -1, 1, 1)).to(dtype=target_dtype)
+            pair_bias = torch.where(pair_3d_ok.unsqueeze(1), pair_gated, torch.zeros_like(pair_gated))
+        else:
+            pair_bias = torch.where(pair_3d_ok.unsqueeze(1), pair_raw, torch.zeros_like(pair_raw))
         return node_out, pair_bias, has_gt_3d, active_3d
+
+
+@dataclass
+class SpatialKNNPack:
+    """Precomputed `torch.no_grad()` `K=12` spatial-KNN graph pack (`0` `attn_bias`, `<0.3ms` BF16 MP)."""
+
+    knn_idx: torch.Tensor  # [B, L, K] int64
+    knn_edge_feat: torch.Tensor  # [B, L, K, 12] float32
+    knn_valid: torch.Tensor  # [B, L, K] bool
+    active_3d: torch.Tensor  # [B, L] bool
+
+
+class SpatialKNNMessageBlock(nn.Module):
+    """Zero-initialized BF16 `K=12` Spatial-KNN message-passing residual block (`ZERO` `attn_mask`!)."""
+
+    def __init__(self, d_model: int, d_knn: int, *, norm_eps: float = 1e-6) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.d_knn = int(d_knn)
+        self.norm = RMSNorm(self.d_model, eps=norm_eps)
+        self.v_proj = nn.Linear(self.d_model, self.d_knn, bias=False)
+        self.edge_proj = nn.Linear(SE3_KNN_EDGE_IN_DIM, self.d_knn, bias=True)
+        self.w_knn_out = nn.Linear(self.d_knn, self.d_model, bias=False)
+
+        nn.init.normal_(self.v_proj.weight, mean=0.0, std=1.0 / math.sqrt(float(self.d_model)))
+        nn.init.normal_(self.edge_proj.weight, mean=0.0, std=0.02)
+        nn.init.constant_(self.edge_proj.bias, 0.5)
+        nn.init.zeros_(self.w_knn_out.weight)
+
+    def forward(self, x: torch.Tensor, pack: SpatialKNNPack) -> torch.Tensor:
+        h_v = self.v_proj(self.norm(x))  # [B, L, d_knn]
+        bsz, seq_len, k_eff = pack.knn_idx.shape
+        flat_idx = pack.knn_idx.reshape(bsz, seq_len * k_eff, 1).expand(-1, -1, self.d_knn)
+        h_nbr = torch.gather(h_v, dim=1, index=flat_idx).view(bsz, seq_len, k_eff, self.d_knn)
+        e_gate = F.silu(self.edge_proj(pack.knn_edge_feat.to(dtype=h_v.dtype)))
+        e_gate = torch.where(pack.knn_valid.unsqueeze(-1), e_gate, torch.zeros_like(e_gate))
+        agg = (h_nbr * e_gate).sum(dim=2) * (1.0 / math.sqrt(float(SE3_KNN_K)))
+        out = self.w_knn_out(agg)
+        return torch.where(pack.active_3d.unsqueeze(-1), out, torch.zeros_like(out))
+
+
+class SE3FlashKNNReader(nn.Module):
+    """Fast BF16 Token + `K=12` Spatial-KNN Continuous `SE(3)` Reader (`0` `[B,H,L,L]` `attn_bias`!).
+
+    - Tri-State Stratified 3D Dropout in training (`45%` `0%` coords Pure-Seq, `30%` `100%` intact 3D,
+      `25%` partial `U[0.35, 0.85]` 3D).
+    - `0.0 ms` immediate bypass when `0%` coords (`active_3d` all False -> returns `None, None`).
+    - `torch.no_grad()` `SE(3)`-invariant local frames, masked-site `local_geom` blanking, `16`-bin
+      spatial RBF contact density histogram (`46 + 16 = 62` node channels), and `K=12` spatial neighbor
+      graph (`12` edge channels), plus 2 zero-initialized BF16 `SpatialKNNMessageBlock` layers.
+    """
+
+    rbf_centers: torch.Tensor
+    rbf_gamma: torch.Tensor
+    edge_rbf_centers: torch.Tensor
+    edge_rbf_gamma: torch.Tensor
+
+    def __init__(
+        self,
+        *,
+        d_model: int,
+        d_knn: int,
+        norm_eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.d_knn = int(d_knn)
+
+        centers16 = torch.linspace(2.0, 22.0, SE3_RBF_KERNELS, dtype=torch.float32)
+        step16 = 20.0 / float(max(1, SE3_RBF_KERNELS - 1))
+        gamma16 = torch.tensor(1.0 / (2.0 * step16 * step16), dtype=torch.float32)
+        self.register_buffer("rbf_centers", centers16, persistent=False)
+        self.register_buffer("rbf_gamma", gamma16, persistent=False)
+
+        centers8 = torch.linspace(2.0, 20.0, SE3_KNN_RBF_KERNELS, dtype=torch.float32)
+        step8 = 18.0 / float(max(1, SE3_KNN_RBF_KERNELS - 1))
+        gamma8 = torch.tensor(1.0 / (2.0 * step8 * step8), dtype=torch.float32)
+        self.register_buffer("edge_rbf_centers", centers8, persistent=False)
+        self.register_buffer("edge_rbf_gamma", gamma8, persistent=False)
+
+        self.se3_node_gate = nn.Parameter(torch.zeros(self.d_model, dtype=torch.float32))
+        self.node_fc1 = nn.Linear(SE3_FLASH_NODE_IN_DIM, self.d_model, bias=False)
+        self.node_fc2 = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.node_norm = RMSNorm(self.d_model, eps=norm_eps)
+
+        self.knn_mp_layers = nn.ModuleList(
+            [SpatialKNNMessageBlock(self.d_model, self.d_knn, norm_eps=norm_eps) for _ in range(2)]
+        )
+
+        nn.init.normal_(self.node_fc1.weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.node_fc2.weight, mean=0.0, std=0.02)
+
+    def resolve_active_3d_mask(
+        self,
+        *,
+        valid_mask: torch.Tensor,
+        coords_xyz: torch.Tensor | None,
+        coords_ncaco: torch.Tensor | None,
+        struct_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz, seq_len = valid_mask.shape
+        dev = valid_mask.device
+        v_mask = valid_mask.to(dtype=torch.bool)
+
+        ca_src = (
+            coords_ncaco[:, :, 1, :]
+            if (coords_ncaco is not None and coords_ncaco.shape[2] >= 2)
+            else coords_xyz
+        )
+        if ca_src is None:
+            z = torch.zeros((bsz, seq_len), dtype=torch.bool, device=dev)
+            return z, z
+
+        has_gt = v_mask & torch.isfinite(ca_src).all(dim=-1)
+        if struct_mask is not None:
+            sm = struct_mask.to(device=dev, dtype=torch.bool)
+            if sm.ndim == 1:
+                sm = sm.unsqueeze(1).expand(bsz, seq_len)
+            return has_gt, has_gt & sm
+
+        if self.training:
+            # Tri-State Stratified 3D Dropout: 45% Pure-Seq 0%, 30% Intact 100% 3D, 25% Partial U[0.35, 0.85]
+            strata = (
+                torch.arange(bsz, dtype=torch.float32, device=dev) + torch.rand((bsz,), device=dev)
+            ) / float(max(1, bsz))
+            u_b = strata[torch.randperm(bsz, device=dev)].unsqueeze(1)
+            is_intact = (u_b >= 0.45) & (u_b < 0.75)
+            is_partial = u_b >= 0.75
+            keep_rate_b = 0.35 + 0.50 * torch.rand((bsz, 1), device=dev)
+            partial_mask = torch.rand((bsz, seq_len), device=dev) < keep_rate_b
+            return has_gt, has_gt & (is_intact | (is_partial & partial_mask))
+
+        return has_gt, has_gt
+
+    def forward(
+        self,
+        *,
+        valid_mask: torch.Tensor,
+        coords_xyz: torch.Tensor | None = None,
+        coords_ncaco: torch.Tensor | None = None,
+        local_geom: torch.Tensor | None = None,
+        struct_mask: torch.Tensor | None = None,
+        seq_is_masked: torch.Tensor | None = None,
+        target_dtype: torch.dtype = torch.float32,
+    ) -> tuple[torch.Tensor | None, SpatialKNNPack | None, torch.Tensor, torch.Tensor]:
+        """Return `(node_emb [B, L, d] | None, knn_pack | None, has_gt_3d, active_3d)`."""
+        bsz, seq_len = valid_mask.shape
+        dev = valid_mask.device
+        v_mask = valid_mask.to(dtype=torch.bool)
+
+        has_gt_3d, active_3d = self.resolve_active_3d_mask(
+            valid_mask=v_mask,
+            coords_xyz=coords_xyz,
+            coords_ncaco=coords_ncaco,
+            struct_mask=struct_mask,
+        )
+        if not bool(active_3d.any().item()):
+            return None, None, has_gt_3d, active_3d
+
+        with torch.no_grad():
+            ca_raw = (
+                coords_ncaco[:, :, 1, :].float()
+                if (coords_ncaco is not None and coords_ncaco.shape[2] >= 2)
+                else (
+                    coords_xyz.float()
+                    if coords_xyz is not None
+                    else torch.zeros((bsz, seq_len, 3), dtype=torch.float32, device=dev)
+                )
+            )
+            ca_safe = torch.where(active_3d.unsqueeze(-1), ca_raw, torch.zeros_like(ca_raw))
+            R, frame_ok, has_4atom = build_strict_se3_local_frames(
+                ca_safe,
+                active_3d,
+                coords_ncaco=coords_ncaco,
+            )
+
+            node_parts: list[torch.Tensor] = []
+            for off in LOCAL_OFFSETS:
+                if abs(off) >= seq_len:
+                    node_parts.append(torch.zeros((bsz, seq_len, 4), dtype=torch.float32, device=dev))
+                    continue
+                if off > 0:
+                    sh = torch.cat([ca_safe[:, off:, :], torch.zeros((bsz, off, 3), device=dev)], dim=1)
+                    m_sh = torch.cat([active_3d[:, off:], torch.zeros((bsz, off), dtype=torch.bool, device=dev)], dim=1)
+                else:
+                    k = -off
+                    sh = torch.cat([torch.zeros((bsz, k, 3), device=dev), ca_safe[:, :-k, :]], dim=1)
+                    m_sh = torch.cat([torch.zeros((bsz, k), dtype=torch.bool, device=dev), active_3d[:, :-k]], dim=1)
+                both_act = active_3d & m_sh
+                delta_w = sh - ca_safe
+                dist = torch.linalg.norm(delta_w, dim=-1, keepdim=True)
+                inv_d = torch.where(both_act.unsqueeze(-1), 1.0 / (1.0 + dist * 0.25), torch.zeros_like(dist))
+                v_loc = torch.einsum("blij,bli->blj", R, delta_w) * 0.25
+                v_loc = torch.where((frame_ok & m_sh).unsqueeze(-1), v_loc, torch.zeros_like(v_loc))
+                node_parts.append(torch.cat([v_loc, inv_d], dim=-1))
+
+            if coords_ncaco is not None and coords_ncaco.shape[2] >= 3 and seq_len >= 2:
+                ncaco = coords_ncaco.float()
+                n_s = torch.where(has_4atom.unsqueeze(-1), ncaco[:, :, 0, :], torch.zeros_like(ca_safe))
+                ca_s = torch.where(has_4atom.unsqueeze(-1), ncaco[:, :, 1, :], torch.zeros_like(ca_safe))
+                c_s = torch.where(has_4atom.unsqueeze(-1), ncaco[:, :, 2, :], torch.zeros_like(ca_safe))
+                phi_s = torch.zeros((bsz, seq_len), dtype=torch.float32, device=dev)
+                phi_c = torch.zeros((bsz, seq_len), dtype=torch.float32, device=dev)
+                psi_s = torch.zeros((bsz, seq_len), dtype=torch.float32, device=dev)
+                psi_c = torch.zeros((bsz, seq_len), dtype=torch.float32, device=dev)
+                omg_s = torch.zeros((bsz, seq_len), dtype=torch.float32, device=dev)
+                omg_c = torch.zeros((bsz, seq_len), dtype=torch.float32, device=dev)
+                vp = has_4atom[:, :-1] & has_4atom[:, 1:]
+                sp, cp = _dihedral_sin_cos(c_s[:, :-1], n_s[:, 1:], ca_s[:, 1:], c_s[:, 1:], vp)
+                phi_s[:, 1:], phi_c[:, 1:] = sp, cp
+                ss, cs = _dihedral_sin_cos(n_s[:, :-1], ca_s[:, :-1], c_s[:, :-1], n_s[:, 1:], vp)
+                psi_s[:, :-1], psi_c[:, :-1] = ss, cs
+                so, co = _dihedral_sin_cos(ca_s[:, :-1], c_s[:, :-1], n_s[:, 1:], ca_s[:, 1:], vp)
+                omg_s[:, 1:], omg_c[:, 1:] = so, co
+                node_parts.append(torch.stack([phi_s, phi_c, psi_s, psi_c, omg_s, omg_c], dim=-1))
+            else:
+                t1_s = torch.zeros((bsz, seq_len), dtype=torch.float32, device=dev)
+                t1_c = torch.zeros((bsz, seq_len), dtype=torch.float32, device=dev)
+                t2_s = torch.zeros((bsz, seq_len), dtype=torch.float32, device=dev)
+                t2_c = torch.zeros((bsz, seq_len), dtype=torch.float32, device=dev)
+                ba_s = torch.zeros((bsz, seq_len), dtype=torch.float32, device=dev)
+                ba_c = torch.zeros((bsz, seq_len), dtype=torch.float32, device=dev)
+                if seq_len >= 4:
+                    v4 = active_3d[:, :-3] & active_3d[:, 1:-2] & active_3d[:, 2:-1] & active_3d[:, 3:]
+                    st, ct = _dihedral_sin_cos(
+                        ca_safe[:, :-3], ca_safe[:, 1:-2], ca_safe[:, 2:-1], ca_safe[:, 3:], v4
+                    )
+                    t1_s[:, 1:-2], t1_c[:, 1:-2] = st, ct
+                    t2_s[:, 2:-1], t2_c[:, 2:-1] = st, ct
+                if seq_len >= 3:
+                    v3 = active_3d[:, :-2] & active_3d[:, 1:-1] & active_3d[:, 2:]
+                    up = ca_safe[:, :-2] - ca_safe[:, 1:-1]
+                    un = ca_safe[:, 2:] - ca_safe[:, 1:-1]
+                    up = up / torch.linalg.norm(up, dim=-1, keepdim=True).clamp(min=1e-6)
+                    un = un / torch.linalg.norm(un, dim=-1, keepdim=True).clamp(min=1e-6)
+                    ca_ang = (up * un).sum(dim=-1).clamp(-1.0, 1.0)
+                    sa_ang = torch.sqrt((1.0 - ca_ang * ca_ang).clamp(min=0.0))
+                    ba_s[:, 1:-1] = torch.where(v3, sa_ang, torch.zeros_like(sa_ang))
+                    ba_c[:, 1:-1] = torch.where(v3, ca_ang, torch.zeros_like(ca_ang))
+                node_parts.append(torch.stack([t1_s, t1_c, t2_s, t2_c, ba_s, ba_c], dim=-1))
+
+            loc_buf = torch.zeros((bsz, seq_len, 6), dtype=torch.float32, device=dev)
+            if local_geom is not None and local_geom.shape[-1] > 0:
+                c_take = min(6, int(local_geom.shape[-1]))
+                lg = local_geom[..., :c_take].float()
+                lg_allow = active_3d
+                if seq_is_masked is not None:
+                    lg_allow = lg_allow & (~seq_is_masked.to(device=dev, dtype=torch.bool))
+                lg = torch.where(lg_allow.unsqueeze(-1) & torch.isfinite(lg), lg, torch.zeros_like(lg))
+                loc_buf[:, :, :c_take] = lg
+            node_parts.append(loc_buf)
+            node_parts.append(
+                torch.stack([frame_ok.to(torch.float32), has_4atom.to(torch.float32)], dim=-1)
+            )
+
+            # Top K=12 spatial 3D neighbors strictly among active_3d with |i - j| >= 4 (no O(L^2) autograd!)
+            dist_ij = torch.cdist(ca_safe, ca_safe, p=2.0, compute_mode="donot_use_mm_for_euclid_dist")
+            pos_idx = torch.arange(seq_len, device=dev)
+            sep_ge4 = (pos_idx.view(1, -1) - pos_idx.view(-1, 1)).abs() >= 4
+            elig_ij = active_3d.unsqueeze(2) & active_3d.unsqueeze(1) & sep_ge4.unsqueeze(0)
+            dist_masked = torch.where(elig_ij, dist_ij, torch.full_like(dist_ij, 1.0e6))
+
+            k_eff = min(SE3_KNN_K, max(1, seq_len))
+            knn_dists, knn_idx = torch.topk(dist_masked, k=k_eff, dim=-1, largest=False)
+            knn_valid = (active_3d & v_mask).unsqueeze(-1) & (knn_dists < 1.0e5)
+
+            rbf16 = torch.exp(
+                -self.rbf_gamma * ((knn_dists.unsqueeze(-1) - self.rbf_centers.view(1, 1, 1, -1)) ** 2)
+            )
+            rbf16 = torch.where(knn_valid.unsqueeze(-1), rbf16, torch.zeros_like(rbf16))
+            spatial_rbf_hist = rbf16.sum(dim=2) * (1.0 / math.sqrt(float(SE3_KNN_K)))
+            node_parts.append(spatial_rbf_hist)
+
+            node_in = torch.cat(node_parts, dim=-1)  # [B, L, 62]
+
+            # Precompute K=12 spatial edge features [B, L, K, 12]: 8 RBFs + 3 local unit dir + 1 signed seq sep
+            rbf8 = torch.exp(
+                -self.edge_rbf_gamma
+                * ((knn_dists.unsqueeze(-1) - self.edge_rbf_centers.view(1, 1, 1, -1)) ** 2)
+            )
+            flat_c_idx = knn_idx.reshape(bsz, seq_len * k_eff, 1).expand(-1, -1, 3)
+            ca_nbr = torch.gather(ca_safe, dim=1, index=flat_c_idx).view(bsz, seq_len, k_eff, 3)
+            vec_ij = ca_nbr - ca_safe.unsqueeze(2)  # x_j - x_i
+            unit_world = vec_ij / (knn_dists.unsqueeze(-1) + 1.0e-5)
+            unit_local = torch.einsum("blwc,blkw->blkc", R, unit_world)
+            dir_ok = (frame_ok.unsqueeze(-1) & knn_valid).unsqueeze(-1)
+            unit_local = torch.where(dir_ok, unit_local, torch.zeros_like(unit_local))
+            sep_signed = (
+                (knn_idx - pos_idx.view(1, seq_len, 1)).to(torch.float32).clamp(-64.0, 64.0) / 64.0
+            ).unsqueeze(-1)
+            knn_edge_feat = torch.cat([rbf8, unit_local, sep_signed], dim=-1)
+            knn_edge_feat = torch.where(knn_valid.unsqueeze(-1), knn_edge_feat, torch.zeros_like(knn_edge_feat))
+
+        h_geom = self.node_norm(self.node_fc2(F.silu(self.node_fc1(node_in.to(dtype=target_dtype)))))
+        gated_geom = (h_geom.float() * self.se3_node_gate.float()).to(dtype=target_dtype)
+        act_valid = active_3d & v_mask
+        node_out = torch.where(act_valid.unsqueeze(-1), gated_geom, torch.zeros_like(gated_geom))
+        pack = SpatialKNNPack(
+            knn_idx=knn_idx,
+            knn_edge_feat=knn_edge_feat,
+            knn_valid=knn_valid,
+            active_3d=act_valid,
+        )
+        return node_out, pack, has_gt_3d, active_3d
+
+    def apply_knn_layer(self, slot_idx: int, x: torch.Tensor, pack: SpatialKNNPack) -> torch.Tensor:
+        return self.knn_mp_layers[int(slot_idx)](x, pack)
 
 
 @torch.no_grad()
@@ -625,8 +1003,10 @@ class SE3RectifiedFlowHead(nn.Module):
         *,
         has_gt_3d: torch.Tensor,
         active_3d_input: torch.Tensor,
+        contact_logits: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, float]:
         """Compute rectified flow velocity MSE strictly on dropped-3D positions (`has_gt & ~active`)."""
+        del contact_logits
         flow_mask = has_gt_3d & (~active_3d_input)
         if not bool(flow_mask.any().item()):
             zero = h_trunk.float().sum() * 0.0
@@ -652,6 +1032,7 @@ class SE3RectifiedFlowHead(nn.Module):
         h_trunk: torch.Tensor,
         valid_mask: torch.Tensor,
         *,
+        contact_logits: torch.Tensor | None = None,
         sequence_indices: Sequence[int] | None = None,
         n_steps: int = 16,
         seed: int = 20261207,
@@ -661,6 +1042,7 @@ class SE3RectifiedFlowHead(nn.Module):
         Seeds initial Gaussian noise deterministically per canonical `sequence_index` so `world_size=1`
         and `world_size>=2` DDP evaluations match to machine precision!
         """
+        del contact_logits
         bsz, seq_len, _ = h_trunk.shape
         dev = h_trunk.device
         if sequence_indices is not None and len(sequence_indices) == bsz:
@@ -690,8 +1072,557 @@ class SE3RectifiedFlowHead(nn.Module):
         return xyz_pred, y
 
 
+class _AdaLNZeroFlowFormerBlock(nn.Module):
+    """Cross-residue DiT-style `RoPE + Per-Head QK-RMSNorm + AdaLN-Zero + SwiGLU` flow block."""
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        *,
+        n_heads: int = FLOW_FORMER_HEADS,
+        d_ff: int | None = None,
+        norm_eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.n_heads = int(n_heads)
+        self.head_dim = self.hidden_dim // self.n_heads
+        self.d_ff = int(d_ff if d_ff is not None else 2 * self.hidden_dim)
+
+        self.norm1 = nn.LayerNorm(self.hidden_dim, elementwise_affine=False)
+        self.norm2 = nn.LayerNorm(self.hidden_dim, elementwise_affine=False)
+        self.ada_mod = nn.Linear(self.hidden_dim, 6 * self.hidden_dim, bias=True)
+
+        self.q_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        self.k_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        self.v_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        self.o_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        self.q_norm = RMSNorm(self.head_dim, eps=norm_eps)
+        self.k_norm = RMSNorm(self.head_dim, eps=norm_eps)
+
+        self.w_gate = nn.Linear(self.hidden_dim, self.d_ff, bias=False)
+        self.w_up = nn.Linear(self.hidden_dim, self.d_ff, bias=False)
+        self.w_down = nn.Linear(self.d_ff, self.hidden_dim, bias=False)
+
+        nn.init.zeros_(self.ada_mod.weight)
+        nn.init.zeros_(self.ada_mod.bias)
+        fan_std = 1.0 / math.sqrt(float(self.hidden_dim))
+        for proj in (self.q_proj, self.k_proj, self.v_proj, self.w_gate, self.w_up):
+            nn.init.normal_(proj.weight, mean=0.0, std=fan_std)
+        nn.init.normal_(self.o_proj.weight, mean=0.0, std=0.02 / math.sqrt(float(self.hidden_dim)))
+        nn.init.normal_(self.w_down.weight, mean=0.0, std=0.02 / math.sqrt(float(self.d_ff)))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cond: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        attn_bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        bsz, seq_len, _ = x.shape
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.ada_mod(F.silu(cond)).chunk(6, dim=-1)
+
+        h1 = self.norm1(x) * (1.0 + scale_msa) + shift_msa
+        q = self.q_proj(h1).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(h1).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(h1).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        q = apply_rope(self.q_norm(q), cos, sin)
+        k = apply_rope(self.k_norm(k), cos, sin)
+        attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias)
+        attn_out = self.o_proj(attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.hidden_dim))
+        x = x + gate_msa * attn_out
+
+        h2 = self.norm2(x) * (1.0 + scale_mlp) + shift_mlp
+        ffn_out = self.w_down(F.silu(self.w_gate(h2)) * self.w_up(h2))
+        return x + gate_mlp * ffn_out
+
+
+class SE3FlowFormerHead(nn.Module):
+    """2-Layer Cross-Residue Geometric Flow Denoiser (`Cand-R1` & `Cand-R2`).
+
+    Integrates cross-residue `RoPE + QK-RMSNorm + AdaLN-Zero + SwiGLU` attention guided by detached
+    soft-capped contact logits `2 * tanh(c_logits / 2)`, supervised strictly on `0%`-coord Pure-Sequence
+    chains with velocity MSE + algebraic 1-step endpoint pairwise distance SmoothL1 consistency.
+    """
+
+    freq_bands: torch.Tensor
+    rope_cos: torch.Tensor
+    rope_sin: torch.Tensor
+
+    def __init__(
+        self,
+        d_model: int,
+        hidden_dim: int,
+        *,
+        n_heads: int = FLOW_FORMER_HEADS,
+        max_seq_len: int = 1024,
+        rope_base: float = 10000.0,
+        norm_eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.hidden_dim = int(hidden_dim)
+        self.n_heads = int(n_heads)
+        self.head_dim = self.hidden_dim // self.n_heads
+        self.max_seq_len = int(max_seq_len)
+        self.rope_base = float(rope_base)
+
+        half = FLOW_TIME_DIM // 2
+        freqs = torch.exp(
+            -math.log(1000.0) * torch.arange(half, dtype=torch.float32) / float(max(1, half - 1))
+        )
+        self.register_buffer("freq_bands", freqs, persistent=False)
+        cos, sin = precompute_rope_cos_sin(self.max_seq_len, self.head_dim, base=self.rope_base)
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
+
+        self.h_norm = RMSNorm(self.d_model, eps=norm_eps)
+        self.cond_h = nn.Linear(self.d_model, self.hidden_dim, bias=False)
+        self.cond_t = nn.Linear(FLOW_TIME_DIM, self.hidden_dim, bias=True)
+        self.y_in = nn.Linear(FLOW_TARGET_DIM, self.hidden_dim, bias=True)
+        self.blocks = nn.ModuleList(
+            [
+                _AdaLNZeroFlowFormerBlock(
+                    self.hidden_dim,
+                    n_heads=self.n_heads,
+                    d_ff=2 * self.hidden_dim,
+                    norm_eps=norm_eps,
+                )
+                for _ in range(2)
+            ]
+        )
+        self.final_norm = nn.LayerNorm(self.hidden_dim, elementwise_affine=False)
+        self.final_ada = nn.Linear(self.hidden_dim, 2 * self.hidden_dim, bias=True)
+        self.y_out = nn.Linear(self.hidden_dim, FLOW_TARGET_DIM, bias=True)
+
+        nn.init.normal_(self.cond_h.weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.cond_t.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.cond_t.bias)
+        nn.init.normal_(self.y_in.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.y_in.bias)
+        nn.init.zeros_(self.final_ada.weight)
+        nn.init.zeros_(self.final_ada.bias)
+        nn.init.normal_(self.y_out.weight, mean=0.0, std=0.01 / math.sqrt(float(self.hidden_dim)))
+        nn.init.zeros_(self.y_out.bias)
+
+    def _ensure_rope_length(self, needed_len: int, device: torch.device) -> None:
+        if needed_len > int(self.rope_cos.shape[2]) or self.rope_cos.device != device:
+            new_len = max(needed_len, self.max_seq_len)
+            cos, sin = precompute_rope_cos_sin(new_len, self.head_dim, base=self.rope_base, device=device)
+            self.rope_cos = cos
+            self.rope_sin = sin
+
+    def _embed_time(self, t: torch.Tensor) -> torch.Tensor:
+        ang = t.float().unsqueeze(-1) * self.freq_bands.view(*([1] * t.ndim), -1) * (2.0 * math.pi)
+        return torch.cat([torch.sin(ang), torch.cos(ang)], dim=-1)
+
+    def _build_flow_attn_bias(
+        self,
+        contact_logits: torch.Tensor | None,
+        valid_mask: torch.Tensor | None,
+        *,
+        seq_len: int,
+        bsz: int,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        all_valid = valid_mask is None or bool(valid_mask.all().item())
+        if contact_logits is None and all_valid:
+            return None
+        c_bias: torch.Tensor | None = None
+        if contact_logits is not None:
+            c_bias = (2.0 * torch.tanh(contact_logits.detach().float() / 2.0)).unsqueeze(1)  # [B, 1, L, L]
+        if all_valid:
+            return c_bias
+        assert valid_mask is not None
+        v_b = valid_mask.to(device=device, dtype=torch.bool)
+        safe_v = torch.where(v_b.any(dim=1, keepdim=True), v_b, torch.ones_like(v_b))
+        pad_bias = torch.zeros((bsz, 1, 1, seq_len), dtype=torch.float32, device=device)
+        pad_bias.masked_fill_(~safe_v[:, None, None, :], -1.0e4)
+        if c_bias is None:
+            return pad_bias
+        pair_ok = (v_b.unsqueeze(2) & v_b.unsqueeze(1)).unsqueeze(1)
+        c_masked = torch.where(pair_ok, c_bias, torch.zeros_like(c_bias))
+        return c_masked + pad_bias
+
+    def forward(
+        self,
+        h_trunk: torch.Tensor,
+        y_t: torch.Tensor,
+        t: torch.Tensor,
+        *,
+        valid_mask: torch.Tensor | None = None,
+        contact_logits: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        bsz, seq_len, _ = h_trunk.shape
+        dev = h_trunk.device
+        self._ensure_rope_length(seq_len, dev)
+        amp_dev = "cuda" if h_trunk.is_cuda else "cpu"
+        with torch.amp.autocast(amp_dev, enabled=False):
+            h_f = self.h_norm(h_trunk).float()
+            t_emb = self._embed_time(t)
+            if t_emb.ndim == 2:
+                t_emb = t_emb.unsqueeze(1).expand(-1, seq_len, -1)
+            cond = self.cond_h(h_f) + self.cond_t(t_emb)
+            x = self.y_in(y_t.float())
+            attn_bias = self._build_flow_attn_bias(
+                contact_logits,
+                valid_mask,
+                seq_len=seq_len,
+                bsz=bsz,
+                device=dev,
+            )
+            for blk in self.blocks:
+                x = blk(x, cond, self.rope_cos, self.rope_sin, attn_bias=attn_bias)
+            shift, scale = self.final_ada(F.silu(cond)).chunk(2, dim=-1)
+            x = self.final_norm(x) * (1.0 + scale) + shift
+            return self.y_out(x)
+
+    def compute_loss(
+        self,
+        h_trunk: torch.Tensor,
+        coords_xyz: torch.Tensor,
+        *,
+        has_gt_3d: torch.Tensor,
+        active_3d_input: torch.Tensor,
+        contact_logits: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, float]:
+        """Supervise strictly on `0%`-coord Pure-Sequence chains (`has_gt & ~any_active_3d`) with pairwise SmoothL1."""
+        pure_seq_chains = has_gt_3d.any(dim=1) & (~active_3d_input.any(dim=1))
+        if not bool(pure_seq_chains.any().item()):
+            zero = h_trunk.float().sum() * 0.0
+            return zero, 0.0
+
+        sel = torch.nonzero(pure_seq_chains, as_tuple=False).squeeze(-1)
+        h_sub = h_trunk[sel]
+        coords_sub = coords_xyz[sel]
+        gt_sub = has_gt_3d[sel]
+        c_sub = contact_logits[sel] if contact_logits is not None else None
+
+        amp_dev = "cuda" if h_trunk.is_cuda else "cpu"
+        with torch.amp.autocast(amp_dev, enabled=False):
+            y1 = build_canonical_se3_flow_targets(coords_sub, gt_sub)
+            b_sub, seq_len, _ = y1.shape
+            dev = y1.device
+            eps = torch.randn((b_sub, seq_len, FLOW_TARGET_DIM), dtype=torch.float32, device=dev)
+            t = torch.rand((b_sub, 1), dtype=torch.float32, device=dev).expand(b_sub, seq_len)
+            t_u = t.unsqueeze(-1)
+            y_t = (1.0 - t_u) * eps + t_u * y1
+            v_target = y1 - eps
+            v_pred = self.forward(h_sub, y_t, t, valid_mask=gt_sub, contact_logits=c_sub)
+
+            sq = ((v_pred - v_target) ** 2).mean(dim=-1)
+            n_pos = gt_sub.sum().to(dtype=torch.float32).clamp(min=1.0)
+            vel_loss = torch.where(gt_sub, sq, torch.zeros_like(sq)).sum() / n_pos
+
+            # Algebraic 1-step clean endpoint reconstruction + SE(3)-invariant pairwise distance consistency
+            y1_hat = y_t + (1.0 - t_u) * v_pred
+            gt_f = gt_sub.to(dtype=torch.float32)
+            cnt = gt_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+            mean_log_r = ((y1_hat[:, :, 3] * gt_f).sum(dim=1, keepdim=True) / cnt).clamp(-2.5, 2.5)
+            rad = (5.0 * torch.exp(mean_log_r)).unsqueeze(-1)  # [B_sub, 1, 1]
+            xyz_hat_1 = torch.where(gt_sub.unsqueeze(-1), y1_hat[:, :, 0:3] * rad, torch.zeros_like(y1_hat[:, :, 0:3]))
+            xyz_true = torch.where(gt_sub.unsqueeze(-1), coords_sub.float(), torch.zeros_like(xyz_hat_1))
+
+            diff_hat = xyz_hat_1.unsqueeze(2) - xyz_hat_1.unsqueeze(1)
+            cdist_hat = torch.sqrt((diff_hat * diff_hat).sum(dim=-1) + 1.0e-8)
+            with torch.no_grad():
+                diff_true = xyz_true.unsqueeze(2) - xyz_true.unsqueeze(1)
+                cdist_true = torch.sqrt((diff_true * diff_true).sum(dim=-1) + 1.0e-8)
+
+            idx = torch.arange(seq_len, device=dev)
+            sep_ge6 = (idx.unsqueeze(1) - idx.unsqueeze(0)).abs() >= 6
+            pair_ok = gt_sub.unsqueeze(2) & gt_sub.unsqueeze(1) & sep_ge6.unsqueeze(0)
+            if bool(pair_ok.any().item()):
+                dist_l1 = F.smooth_l1_loss(
+                    cdist_hat[pair_ok] / 10.0,
+                    cdist_true[pair_ok] / 10.0,
+                    reduction="mean",
+                )
+            else:
+                dist_l1 = vel_loss * 0.0
+
+            loss = vel_loss + 0.25 * dist_l1
+            return loss, float(loss.detach().item())
+
+    @torch.no_grad()
+    def sample_euler_3d(
+        self,
+        h_trunk: torch.Tensor,
+        valid_mask: torch.Tensor,
+        *,
+        contact_logits: torch.Tensor | None = None,
+        sequence_indices: Sequence[int] | None = None,
+        n_steps: int = 16,
+        seed: int = 20261207,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Integrate 16-step Euler ODE from `t=0` to `t=1` guided by predicted contact logits."""
+        bsz, seq_len, _ = h_trunk.shape
+        dev = h_trunk.device
+        if sequence_indices is not None and len(sequence_indices) == bsz:
+            rows = []
+            for s_idx in sequence_indices:
+                g = torch.Generator(device="cpu").manual_seed(int(seed) + 10007 * int(s_idx))
+                rows.append(torch.randn((seq_len, FLOW_TARGET_DIM), generator=g, dtype=torch.float32))
+            y = torch.stack(rows, dim=0).to(device=dev)
+        else:
+            g = torch.Generator(device="cpu").manual_seed(int(seed))
+            y = torch.randn((bsz, seq_len, FLOW_TARGET_DIM), generator=g, dtype=torch.float32).to(device=dev)
+
+        v_mask = valid_mask.to(dtype=torch.bool)
+        dt = 1.0 / float(max(1, int(n_steps)))
+        for step_i in range(int(n_steps)):
+            t_val = (float(step_i) + 0.5) * dt
+            t_mat = torch.full((bsz, seq_len), t_val, dtype=torch.float32, device=dev)
+            v = self.forward(h_trunk, y, t_mat, valid_mask=v_mask, contact_logits=contact_logits)
+            y = y + dt * v
+
+        v_f = v_mask.to(dtype=torch.float32)
+        cnt = v_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+        mean_log_r = ((y[:, :, 3] * v_f).sum(dim=1, keepdim=True) / cnt).clamp(-2.5, 2.5)
+        rad = (5.0 * torch.exp(mean_log_r)).unsqueeze(-1)
+        xyz_pred = y[:, :, 0:3] * rad
+        xyz_pred = torch.where(v_mask.unsqueeze(-1), xyz_pred, torch.zeros_like(xyz_pred))
+        return xyz_pred, y
+
+
+class SE3FlashFlowHead(nn.Module):
+    """2-Layer Native BF16 FlashAttention-2 (`attn_mask=None`) Geometric Flow Denoiser (`Cand-F1..F4`).
+
+    Eliminates all `[B, H, L, L]` `attn_bias` and FP32 block overrides so PyTorch executes 100% Native
+    BF16 FlashAttention-2 across both denoiser blocks! Conditioned per residue on
+    `cond_h(h_norm(h_final)) + cond_t(t_emb) + cond_pair(cat([q_contact, k_contact]))` with full `1.0x`
+    undamped trunk gradients on `0%`-coord Pure-Sequence chains.
+    """
+
+    freq_bands: torch.Tensor
+    rope_cos: torch.Tensor
+    rope_sin: torch.Tensor
+
+    def __init__(
+        self,
+        d_model: int,
+        hidden_dim: int,
+        *,
+        n_heads: int = FLOW_FORMER_HEADS,
+        max_seq_len: int = 1024,
+        rope_base: float = 10000.0,
+        norm_eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.hidden_dim = int(hidden_dim)
+        self.n_heads = int(n_heads)
+        self.head_dim = self.hidden_dim // self.n_heads
+        self.max_seq_len = int(max_seq_len)
+        self.rope_base = float(rope_base)
+
+        half = FLOW_TIME_DIM // 2
+        freqs = torch.exp(
+            -math.log(1000.0) * torch.arange(half, dtype=torch.float32) / float(max(1, half - 1))
+        )
+        self.register_buffer("freq_bands", freqs, persistent=False)
+        cos, sin = precompute_rope_cos_sin(self.max_seq_len, self.head_dim, base=self.rope_base)
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
+
+        self.h_norm = RMSNorm(self.d_model, eps=norm_eps)
+        self.cond_h = nn.Linear(self.d_model, self.hidden_dim, bias=False)
+        self.cond_pair = nn.Linear(2 * AUX_CONTACT_PROJ_DIM, self.hidden_dim, bias=False)
+        self.cond_t = nn.Linear(FLOW_TIME_DIM, self.hidden_dim, bias=True)
+        self.y_in = nn.Linear(FLOW_TARGET_DIM, self.hidden_dim, bias=True)
+        self.blocks = nn.ModuleList(
+            [
+                _AdaLNZeroFlowFormerBlock(
+                    self.hidden_dim,
+                    n_heads=self.n_heads,
+                    d_ff=2 * self.hidden_dim,
+                    norm_eps=norm_eps,
+                )
+                for _ in range(2)
+            ]
+        )
+        self.final_norm = nn.LayerNorm(self.hidden_dim, elementwise_affine=False)
+        self.final_ada = nn.Linear(self.hidden_dim, 2 * self.hidden_dim, bias=True)
+        self.y_out = nn.Linear(self.hidden_dim, FLOW_TARGET_DIM, bias=True)
+
+        nn.init.normal_(self.cond_h.weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.cond_pair.weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.cond_t.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.cond_t.bias)
+        nn.init.normal_(self.y_in.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.y_in.bias)
+        nn.init.zeros_(self.final_ada.weight)
+        nn.init.zeros_(self.final_ada.bias)
+        nn.init.normal_(self.y_out.weight, mean=0.0, std=0.01 / math.sqrt(float(self.hidden_dim)))
+        nn.init.zeros_(self.y_out.bias)
+
+    def _ensure_rope_length(self, needed_len: int, device: torch.device) -> None:
+        if needed_len > int(self.rope_cos.shape[2]) or self.rope_cos.device != device:
+            new_len = max(needed_len, self.max_seq_len)
+            cos, sin = precompute_rope_cos_sin(new_len, self.head_dim, base=self.rope_base, device=device)
+            self.rope_cos = cos
+            self.rope_sin = sin
+
+    def _embed_time(self, t: torch.Tensor) -> torch.Tensor:
+        ang = t.float().unsqueeze(-1) * self.freq_bands.view(*([1] * t.ndim), -1) * (2.0 * math.pi)
+        return torch.cat([torch.sin(ang), torch.cos(ang)], dim=-1)
+
+    def forward(
+        self,
+        h_trunk: torch.Tensor,
+        y_t: torch.Tensor,
+        t: torch.Tensor,
+        *,
+        valid_mask: torch.Tensor | None = None,
+        contact_factors: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        bsz, seq_len, _ = h_trunk.shape
+        dev = h_trunk.device
+        self._ensure_rope_length(seq_len, dev)
+
+        h_n = self.h_norm(h_trunk)
+        work_dtype = h_n.dtype
+        t_emb = self._embed_time(t).to(dtype=work_dtype)
+        if t_emb.ndim == 2:
+            t_emb = t_emb.unsqueeze(1).expand(-1, seq_len, -1)
+        cond = self.cond_h(h_n) + self.cond_t(t_emb)
+        if contact_factors is not None:
+            cond = cond + self.cond_pair(contact_factors.to(dtype=work_dtype))
+        else:
+            cond = cond + (self.cond_pair.weight.sum() * 0.0).to(dtype=work_dtype)
+
+        x = self.y_in(y_t.to(dtype=work_dtype))
+        pad_bias: torch.Tensor | None = None
+        if valid_mask is not None and not bool(valid_mask.all().item()):
+            v_b = valid_mask.to(device=dev, dtype=torch.bool)
+            safe_v = torch.where(v_b.any(dim=1, keepdim=True), v_b, torch.ones_like(v_b))
+            pad_bias = torch.zeros((bsz, 1, 1, seq_len), dtype=x.dtype, device=dev)
+            pad_bias.masked_fill_(~safe_v[:, None, None, :], -1.0e4)
+
+        for blk in self.blocks:
+            x = blk(x, cond, self.rope_cos, self.rope_sin, attn_bias=pad_bias)
+        shift, scale = self.final_ada(F.silu(cond)).chunk(2, dim=-1)
+        x = self.final_norm(x) * (1.0 + scale) + shift
+        return self.y_out(x).float()
+
+    def compute_loss(
+        self,
+        h_trunk: torch.Tensor,
+        coords_xyz: torch.Tensor,
+        *,
+        has_gt_3d: torch.Tensor,
+        active_3d_input: torch.Tensor,
+        contact_factors: torch.Tensor | None = None,
+        contact_logits: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, float]:
+        """Supervise on `0%`-coord Pure-Sequence chains (`has_gt & ~any_active_3d`) in native BF16 FlashAttention-2."""
+        del contact_logits
+        pure_seq_chains = has_gt_3d.any(dim=1) & (~active_3d_input.any(dim=1))
+        if not bool(pure_seq_chains.any().item()):
+            zero = h_trunk.float().sum() * 0.0
+            return zero, 0.0
+
+        sel = torch.nonzero(pure_seq_chains, as_tuple=False).squeeze(-1)
+        h_sub = h_trunk[sel]
+        coords_sub = coords_xyz[sel]
+        gt_sub = has_gt_3d[sel]
+        cf_sub = contact_factors[sel] if contact_factors is not None else None
+
+        y1 = build_canonical_se3_flow_targets(coords_sub, gt_sub)
+        b_sub, seq_len, _ = y1.shape
+        dev = y1.device
+        eps = torch.randn((b_sub, seq_len, FLOW_TARGET_DIM), dtype=torch.float32, device=dev)
+        t = torch.rand((b_sub, 1), dtype=torch.float32, device=dev).expand(b_sub, seq_len)
+        t_u = t.unsqueeze(-1)
+        y_t = (1.0 - t_u) * eps + t_u * y1
+        v_target = y1 - eps
+
+        # Execute denoiser forward under active BF16 autocast so SDPA hits Native BF16 FlashAttention-2!
+        v_pred = self.forward(h_sub, y_t, t, valid_mask=gt_sub, contact_factors=cf_sub)
+
+        amp_dev = "cuda" if h_trunk.is_cuda else "cpu"
+        with torch.amp.autocast(amp_dev, enabled=False):
+            v_pred_f = v_pred.float()
+            sq = ((v_pred_f - v_target) ** 2).mean(dim=-1)
+            n_pos = gt_sub.sum().to(dtype=torch.float32).clamp(min=1.0)
+            vel_loss = torch.where(gt_sub, sq, torch.zeros_like(sq)).sum() / n_pos
+
+            y1_hat = y_t + (1.0 - t_u) * v_pred_f
+            gt_f = gt_sub.to(dtype=torch.float32)
+            cnt = gt_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+            mean_log_r = ((y1_hat[:, :, 3] * gt_f).sum(dim=1, keepdim=True) / cnt).clamp(-2.5, 2.5)
+            rad = (5.0 * torch.exp(mean_log_r)).unsqueeze(-1)
+            xyz_hat_1 = torch.where(gt_sub.unsqueeze(-1), y1_hat[:, :, 0:3] * rad, torch.zeros_like(y1_hat[:, :, 0:3]))
+            xyz_true = torch.where(gt_sub.unsqueeze(-1), coords_sub.float(), torch.zeros_like(xyz_hat_1))
+
+            diff_hat = xyz_hat_1.unsqueeze(2) - xyz_hat_1.unsqueeze(1)
+            cdist_hat = torch.sqrt((diff_hat * diff_hat).sum(dim=-1) + 1.0e-8)
+            with torch.no_grad():
+                diff_true = xyz_true.unsqueeze(2) - xyz_true.unsqueeze(1)
+                cdist_true = torch.sqrt((diff_true * diff_true).sum(dim=-1) + 1.0e-8)
+
+            idx = torch.arange(seq_len, device=dev)
+            sep_ge6 = (idx.unsqueeze(1) - idx.unsqueeze(0)).abs() >= 6
+            pair_ok = gt_sub.unsqueeze(2) & gt_sub.unsqueeze(1) & sep_ge6.unsqueeze(0)
+            if bool(pair_ok.any().item()):
+                dist_l1 = F.smooth_l1_loss(
+                    cdist_hat[pair_ok] / 10.0,
+                    cdist_true[pair_ok] / 10.0,
+                    reduction="mean",
+                )
+            else:
+                dist_l1 = vel_loss * 0.0
+
+            loss = vel_loss + 0.25 * dist_l1
+            return loss, float(loss.detach().item())
+
+    @torch.no_grad()
+    def sample_euler_3d(
+        self,
+        h_trunk: torch.Tensor,
+        valid_mask: torch.Tensor,
+        *,
+        contact_factors: torch.Tensor | None = None,
+        contact_logits: torch.Tensor | None = None,
+        sequence_indices: Sequence[int] | None = None,
+        n_steps: int = 16,
+        seed: int = 20261207,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Integrate 16-step Euler ODE from `t=0` to `t=1` using Native BF16 FlashAttention-2."""
+        del contact_logits
+        bsz, seq_len, _ = h_trunk.shape
+        dev = h_trunk.device
+        if sequence_indices is not None and len(sequence_indices) == bsz:
+            rows = []
+            for s_idx in sequence_indices:
+                g = torch.Generator(device="cpu").manual_seed(int(seed) + 10007 * int(s_idx))
+                rows.append(torch.randn((seq_len, FLOW_TARGET_DIM), generator=g, dtype=torch.float32))
+            y = torch.stack(rows, dim=0).to(device=dev)
+        else:
+            g = torch.Generator(device="cpu").manual_seed(int(seed))
+            y = torch.randn((bsz, seq_len, FLOW_TARGET_DIM), generator=g, dtype=torch.float32).to(device=dev)
+
+        v_mask = valid_mask.to(dtype=torch.bool)
+        dt = 1.0 / float(max(1, int(n_steps)))
+        for step_i in range(int(n_steps)):
+            t_val = (float(step_i) + 0.5) * dt
+            t_mat = torch.full((bsz, seq_len), t_val, dtype=torch.float32, device=dev)
+            v = self.forward(h_trunk, y, t_mat, valid_mask=v_mask, contact_factors=contact_factors)
+            y = y + dt * v
+
+        v_f = v_mask.to(dtype=torch.float32)
+        cnt = v_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+        mean_log_r = ((y[:, :, 3] * v_f).sum(dim=1, keepdim=True) / cnt).clamp(-2.5, 2.5)
+        rad = (5.0 * torch.exp(mean_log_r)).unsqueeze(-1)
+        xyz_pred = y[:, :, 0:3] * rad
+        xyz_pred = torch.where(v_mask.unsqueeze(-1), xyz_pred, torch.zeros_like(xyz_pred))
+        return xyz_pred, y
+
+
 class BiophysicalAuxHead(nn.Module):
-    """Longitudinal biophysical auxiliary head: `|i-j| >= 6` contact BCE + continuous burial SmoothL1."""
+    """Longitudinal biophysical auxiliary head: long-range emphasized contact BCE + burial SmoothL1."""
 
     def __init__(self, d_model: int, hidden_dim: int, *, norm_eps: float = 1e-6) -> None:
         super().__init__()
@@ -710,6 +1641,11 @@ class BiophysicalAuxHead(nn.Module):
         nn.init.normal_(self.pair_q.weight, mean=0.0, std=0.02)
         nn.init.normal_(self.pair_k.weight, mean=0.0, std=0.02)
 
+    def extract_contact_factors(self, h_trunk: torch.Tensor) -> torch.Tensor:
+        """Return per-residue `[q_contact, k_contact]` (`[B, L, 64]`) without materializing `[B, L, L]`."""
+        h_n = self.aux_norm(h_trunk)
+        return torch.cat([self.pair_q(h_n), self.pair_k(h_n)], dim=-1)
+
     def predict_contact_logits(self, h_trunk: torch.Tensor) -> torch.Tensor:
         amp_dev = "cuda" if h_trunk.is_cuda else "cpu"
         with torch.amp.autocast(amp_dev, enabled=False):
@@ -724,44 +1660,56 @@ class BiophysicalAuxHead(nn.Module):
         h_trunk: torch.Tensor,
         coords_xyz: torch.Tensor,
         has_gt_3d: torch.Tensor,
+        *,
+        supervise_res_mask: torch.Tensor | None = None,
+        long_range_emphasis: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-        """Return `(contact_bce_loss, burial_l1_loss, metrics)`."""
+        """Return `(contact_bce_loss, burial_l1_loss, metrics)` using true 3D targets from full `has_gt_3d`."""
+        sup_res = (has_gt_3d & supervise_res_mask) if supervise_res_mask is not None else has_gt_3d
         amp_dev = "cuda" if h_trunk.is_cuda else "cpu"
         with torch.amp.autocast(amp_dev, enabled=False):
-            if not bool(has_gt_3d.any().item()):
+            if not bool(sup_res.any().item()):
                 z = h_trunk.float().sum() * 0.0
                 return z, z, {"contact_bce": 0.0, "burial_l1": 0.0}
 
-            ca = torch.where(has_gt_3d.unsqueeze(-1), coords_xyz.float(), torch.zeros_like(coords_xyz.float()))
-            seq_len = ca.shape[1]
-            diff = ca.unsqueeze(2) - ca.unsqueeze(1)
-            dists = torch.sqrt((diff * diff).sum(dim=-1).clamp(min=1e-12))
-            idx = torch.arange(seq_len, device=ca.device)
-            sep_ge6 = (idx.unsqueeze(1) - idx.unsqueeze(0)).abs() >= 6
-            pair_ok = has_gt_3d.unsqueeze(2) & has_gt_3d.unsqueeze(1) & sep_ge6.unsqueeze(0)
+            with torch.no_grad():
+                ca = torch.where(has_gt_3d.unsqueeze(-1), coords_xyz.float(), torch.zeros_like(coords_xyz.float()))
+                seq_len = ca.shape[1]
+                dists = torch.cdist(ca, ca, p=2.0, compute_mode="donot_use_mm_for_euclid_dist")
+                idx = torch.arange(seq_len, device=ca.device)
+                sep_abs = (idx.unsqueeze(1) - idx.unsqueeze(0)).abs()
+                sep_ge6 = sep_abs >= 6
+                gt_pair_ok = has_gt_3d.unsqueeze(2) & has_gt_3d.unsqueeze(1) & sep_ge6.unsqueeze(0)
 
-            c_8 = ((dists < 8.5) & pair_ok).to(torch.float32)
-            c_12 = ((dists < 12.0) & pair_ok).to(torch.float32)
-            bur_tgt = torch.stack(
-                [(c_8.sum(dim=-1) / 16.0).clamp(0.0, 2.0), (c_12.sum(dim=-1) / 16.0).clamp(0.0, 2.0)],
-                dim=-1,
-            )
+                c_8 = ((dists < 8.5) & gt_pair_ok).to(torch.float32)
+                c_12 = ((dists < 12.0) & gt_pair_ok).to(torch.float32)
+                bur_tgt = torch.stack(
+                    [(c_8.sum(dim=-1) / 16.0).clamp(0.0, 2.0), (c_12.sum(dim=-1) / 16.0).clamp(0.0, 2.0)],
+                    dim=-1,
+                )
+                # Supervise pairs where both residues have GT 3D and at least one endpoint is in sup_res
+                sup_pair_ok = gt_pair_ok & (sup_res.unsqueeze(2) | sup_res.unsqueeze(1))
 
             h_n = self.aux_norm(h_trunk).float()
             bur_pred = self.bur_fc2(F.silu(self.bur_fc1(h_n)))
             l1_elem = F.smooth_l1_loss(bur_pred, bur_tgt, reduction="none").mean(dim=-1)
-            n_res = has_gt_3d.sum().to(torch.float32).clamp(min=1.0)
-            bur_loss = torch.where(has_gt_3d, l1_elem, torch.zeros_like(l1_elem)).sum() / n_res
+            n_res = sup_res.sum().to(torch.float32).clamp(min=1.0)
+            bur_loss = torch.where(sup_res, l1_elem, torch.zeros_like(l1_elem)).sum() / n_res
 
-            if bool(pair_ok.any().item()):
+            if bool(sup_pair_ok.any().item()):
                 q = self.pair_q(h_n)
                 k = self.pair_k(h_n)
                 scale = 1.0 / math.sqrt(float(AUX_CONTACT_PROJ_DIM))
                 logits = 0.5 * (torch.matmul(q, k.transpose(1, 2)) + torch.matmul(k, q.transpose(1, 2))) * scale + self.pair_bias
                 pos_w = torch.tensor(4.0, dtype=torch.float32, device=ca.device)
                 bce_elem = F.binary_cross_entropy_with_logits(logits, c_8, pos_weight=pos_w, reduction="none")
-                n_pairs = pair_ok.sum().to(torch.float32).clamp(min=1.0)
-                c_loss = torch.where(pair_ok, bce_elem, torch.zeros_like(bce_elem)).sum() / n_pairs
+                if long_range_emphasis:
+                    lr_w = torch.where(sep_abs >= 24, 2.0, 0.5).to(dtype=torch.float32).unsqueeze(0)
+                    w_mask = torch.where(sup_pair_ok, lr_w, torch.zeros_like(bce_elem))
+                    c_loss = (bce_elem * w_mask).sum() / w_mask.sum().clamp(min=1.0)
+                else:
+                    n_pairs = sup_pair_ok.sum().to(torch.float32).clamp(min=1.0)
+                    c_loss = torch.where(sup_pair_ok, bce_elem, torch.zeros_like(bce_elem)).sum() / n_pairs
             else:
                 c_loss = h_n.sum() * 0.0
 
@@ -814,7 +1762,14 @@ class ProSSTRelZPairBias(nn.Module):
 class FlashQKNormSelfAttention(nn.Module):
     """Pre-LN + Per-Head QK-RMSNorm + RoPE + Flash SDPA self-attention."""
 
-    def __init__(self, d_model: int, n_heads: int, *, norm_eps: float = 1e-6) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        *,
+        norm_eps: float = 1e-6,
+        balanced_fan_in_init: bool = False,
+    ) -> None:
         super().__init__()
         self.d_model = int(d_model)
         self.n_heads = int(n_heads)
@@ -828,8 +1783,10 @@ class FlashQKNormSelfAttention(nn.Module):
         self.q_norm = RMSNorm(self.head_dim, eps=norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=norm_eps)
 
-        for proj in (self.q_proj, self.k_proj, self.v_proj, self.o_proj):
-            nn.init.normal_(proj.weight, mean=0.0, std=0.02 / math.sqrt(float(self.d_model)))
+        qkv_std = (1.0 if balanced_fan_in_init else 0.02) / math.sqrt(float(self.d_model))
+        for proj in (self.q_proj, self.k_proj, self.v_proj):
+            nn.init.normal_(proj.weight, mean=0.0, std=qkv_std)
+        nn.init.normal_(self.o_proj.weight, mean=0.0, std=0.02 / math.sqrt(float(self.d_model)))
 
     def forward(
         self,
@@ -925,14 +1882,21 @@ class DiffQKNormSelfAttention(nn.Module):
 class SwiGLUFFN(nn.Module):
     """Pre-LN SwiGLU feed-forward sublayer."""
 
-    def __init__(self, d_model: int, d_ff: int, *, norm_eps: float = 1e-6) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        d_ff: int,
+        *,
+        norm_eps: float = 1e-6,
+        balanced_fan_in_init: bool = False,
+    ) -> None:
         super().__init__()
         self.ffn_norm = RMSNorm(d_model, eps=norm_eps)
         self.w_gate = nn.Linear(d_model, d_ff, bias=False)
         self.w_up = nn.Linear(d_model, d_ff, bias=False)
         self.w_down = nn.Linear(d_ff, d_model, bias=False)
 
-        std = 0.02 / math.sqrt(float(d_model))
+        std = (1.0 if balanced_fan_in_init else 0.02) / math.sqrt(float(d_model))
         nn.init.normal_(self.w_gate.weight, mean=0.0, std=std)
         nn.init.normal_(self.w_up.weight, mean=0.0, std=std)
         nn.init.normal_(self.w_down.weight, mean=0.0, std=0.02 / math.sqrt(float(d_ff)))
@@ -1049,7 +2013,10 @@ class ArenaTransformerBlock(nn.Module):
             )
         else:
             self.attn = FlashQKNormSelfAttention(
-                spec.d_model, spec.n_heads, norm_eps=spec.norm_eps
+                spec.d_model,
+                spec.n_heads,
+                norm_eps=spec.norm_eps,
+                balanced_fan_in_init=spec.is_round2_isd_candidate,
             )
 
         if spec.uses_moe:
@@ -1063,7 +2030,12 @@ class ArenaTransformerBlock(nn.Module):
                 norm_eps=spec.norm_eps,
             )
         else:
-            self.ffn = SwiGLUFFN(spec.d_model, spec.d_ff, norm_eps=spec.norm_eps)
+            self.ffn = SwiGLUFFN(
+                spec.d_model,
+                spec.d_ff,
+                norm_eps=spec.norm_eps,
+                balanced_fan_in_init=spec.is_round2_isd_candidate,
+            )
 
     def forward_standard(
         self,
@@ -1084,14 +2056,19 @@ class ArenaTransformerBlock(nn.Module):
 
 
 class HomologContextualizer(nn.Module):
-    """Shared 1-layer RoPE self-attention contextualizer over `K` retrieved homologs (`Profluent E1`)."""
+    """Shared 1-layer RoPE self-attention contextualizer over `K` retrieved homologs (`Profluent E1` & `Cand-F3/F4`)."""
 
     def __init__(self, spec: ArenaModelSpec) -> None:
         super().__init__()
         self.max_homologs = int(spec.max_homologs)
         self.d_model = int(spec.d_model)
         self.hom_role_emb = nn.Parameter(torch.zeros((self.max_homologs, self.d_model), dtype=torch.float32))
-        self.ctx_attn = FlashQKNormSelfAttention(self.d_model, spec.n_heads, norm_eps=spec.norm_eps)
+        self.ctx_attn = FlashQKNormSelfAttention(
+            self.d_model,
+            spec.n_heads,
+            norm_eps=spec.norm_eps,
+            balanced_fan_in_init=spec.is_flash2_isd_candidate,
+        )
         nn.init.normal_(self.hom_role_emb, mean=0.0, std=0.02)
 
     def forward(
@@ -1101,8 +2078,8 @@ class HomologContextualizer(nn.Module):
         homolog_valid: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return `(hom_kv [B, K*L_h, d], hom_tok_valid [B, K*L_h])`."""
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Return `(hom_kv [B, K*L_h, d], hom_tok_valid [B, K*L_h], all_hom_valid)`."""
         bsz, k_hom, l_hom = homolog_ids.shape
         safe_ids = homolog_ids.clamp(0, SEQ_INPUT_VOCAB_SIZE - 1)
         h = tok_emb(safe_ids)  # [B, K, L_h, d]
@@ -1113,21 +2090,30 @@ class HomologContextualizer(nn.Module):
         tok_valid = homolog_valid.to(dtype=torch.bool).unsqueeze(-1) & (safe_ids != PAD_AA_ID)
         flat_h = h.reshape(bsz * k_hom, l_hom, self.d_model)
         flat_v = tok_valid.reshape(bsz * k_hom, l_hom)
+        all_valid = bool(flat_v.all().item())
         bias = None
-        if not bool(flat_v.all().item()):
+        if not all_valid:
             # Keep row valid even for completely padded homolog slots to avoid NaN softmax
             safe_row_v = torch.where(flat_v.any(dim=1, keepdim=True), flat_v, torch.ones_like(flat_v))
             bias = torch.zeros((bsz * k_hom, 1, 1, l_hom), dtype=flat_h.dtype, device=flat_h.device)
             bias.masked_fill_(~safe_row_v[:, None, None, :], -1.0e4)
         flat_h = flat_h + self.ctx_attn(flat_h, cos, sin, attn_bias=bias)
-        flat_h = torch.where(flat_v.unsqueeze(-1), flat_h, torch.zeros_like(flat_h))
-        return flat_h.view(bsz, k_hom * l_hom, self.d_model), tok_valid.view(bsz, k_hom * l_hom)
+        if not all_valid:
+            flat_h = torch.where(flat_v.unsqueeze(-1), flat_h, torch.zeros_like(flat_h))
+        return flat_h.view(bsz, k_hom * l_hom, self.d_model), tok_valid.view(bsz, k_hom * l_hom), all_valid
 
 
 class CrossHomologAttention(nn.Module):
-    """Block-causal / axial cross-homolog attention interleaved every 3rd block in `sota_profluent_e1`."""
+    """Native BF16 FlashAttention-2 (`attn_mask=None`) cross-homolog attention interleaved every 3rd block."""
 
-    def __init__(self, d_model: int, n_heads: int, *, norm_eps: float = 1e-6) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        *,
+        norm_eps: float = 1e-6,
+        balanced_fan_in_init: bool = False,
+    ) -> None:
         super().__init__()
         self.d_model = int(d_model)
         self.n_heads = int(n_heads)
@@ -1143,8 +2129,10 @@ class CrossHomologAttention(nn.Module):
         self.k_head_norm = RMSNorm(self.head_dim, eps=norm_eps)
         self.gate = nn.Parameter(torch.zeros(self.d_model, dtype=torch.float32))
 
-        for proj in (self.q_proj, self.k_proj, self.v_proj, self.o_proj):
-            nn.init.normal_(proj.weight, mean=0.0, std=0.02 / math.sqrt(float(self.d_model)))
+        qkv_std = (1.0 if balanced_fan_in_init else 0.02) / math.sqrt(float(self.d_model))
+        for proj in (self.q_proj, self.k_proj, self.v_proj):
+            nn.init.normal_(proj.weight, mean=0.0, std=qkv_std)
+        nn.init.normal_(self.o_proj.weight, mean=0.0, std=0.02 / math.sqrt(float(self.d_model)))
 
     def forward(
         self,
@@ -1156,11 +2144,16 @@ class CrossHomologAttention(nn.Module):
         l_hom: int,
         cos: torch.Tensor,
         sin: torch.Tensor,
+        all_hom_valid: bool | None = None,
     ) -> torch.Tensor:
         bsz, l_q, _ = x_query.shape
-        has_any = hom_tok_valid.any(dim=1)  # [B]
-        if not bool(has_any.any().item()):
-            return torch.zeros_like(x_query)
+        is_all_valid = bool(hom_tok_valid.all().item()) if all_hom_valid is None else bool(all_hom_valid)
+        if not is_all_valid:
+            has_any = hom_tok_valid.any(dim=1)  # [B]
+            if not bool(has_any.any().item()):
+                return torch.zeros_like(x_query)
+        else:
+            has_any = None
 
         qn = self.q_norm_in(x_query)
         kvn = self.kv_norm_in(hom_kv)
@@ -1176,16 +2169,22 @@ class CrossHomologAttention(nn.Module):
             bsz, self.n_heads, k_hom * l_hom, self.head_dim
         )
 
-        safe_valid = torch.where(has_any.unsqueeze(1), hom_tok_valid, torch.ones_like(hom_tok_valid))
-        bias = torch.zeros((bsz, 1, 1, k_hom * l_hom), dtype=q.dtype, device=q.device)
-        bias.masked_fill_(~safe_valid[:, None, None, :], -1.0e4)
+        if is_all_valid:
+            bias = None
+        else:
+            assert has_any is not None
+            safe_valid = torch.where(has_any.unsqueeze(1), hom_tok_valid, torch.ones_like(hom_tok_valid))
+            bias = torch.zeros((bsz, 1, 1, k_hom * l_hom), dtype=q.dtype, device=q.device)
+            bias.masked_fill_(~safe_valid[:, None, None, :], -1.0e4)
+
         out = F.scaled_dot_product_attention(q, k_all, v, attn_mask=bias)
         proj = self.o_proj(out.transpose(1, 2).contiguous().view(bsz, l_q, self.d_model))
 
-        amp_dev = "cuda" if x_query.is_cuda else "cpu"
-        with torch.amp.autocast(amp_dev, enabled=False):
-            g = torch.tanh(self.gate.float()).view(1, 1, self.d_model)
-            gated = (proj.float() * g).to(dtype=x_query.dtype)
+        g = torch.tanh(self.gate.float()).to(dtype=x_query.dtype).view(1, 1, self.d_model)
+        gated = proj * g
+        if is_all_valid:
+            return gated
+        assert has_any is not None
         return torch.where(has_any.view(bsz, 1, 1), gated, torch.zeros_like(gated))
 
 
@@ -1291,10 +2290,19 @@ class GatedCrossHomologSummaryInjector(nn.Module):
         self.w_gate = nn.Linear(2 * self.d_model, self.d_model, bias=True)
 
         nn.init.normal_(self.hom_role_emb, mean=0.0, std=0.02)
-        for proj in (self.q_proj, self.k_proj, self.v_proj, self.o_proj):
-            nn.init.normal_(proj.weight, mean=0.0, std=0.02 / math.sqrt(float(self.d_model)))
-        nn.init.zeros_(self.w_gate.weight)
-        nn.init.constant_(self.w_gate.bias, -2.0)
+        if spec.is_round2_isd_candidate:
+            fan_std = 1.0 / math.sqrt(float(self.d_model))
+            for proj in (self.q_proj, self.k_proj, self.v_proj):
+                nn.init.normal_(proj.weight, mean=0.0, std=fan_std)
+            # Zero-init w_out (o_proj) so step 0 and K=0 have exact 0 residual without shock
+            nn.init.zeros_(self.o_proj.weight)
+            nn.init.zeros_(self.w_gate.weight)
+            nn.init.zeros_(self.w_gate.bias)
+        else:
+            for proj in (self.q_proj, self.k_proj, self.v_proj, self.o_proj):
+                nn.init.normal_(proj.weight, mean=0.0, std=0.02 / math.sqrt(float(self.d_model)))
+            nn.init.zeros_(self.w_gate.weight)
+            nn.init.constant_(self.w_gate.bias, -2.0)
 
     def forward(
         self,
@@ -1409,56 +2417,91 @@ class PanModalArenaModel(nn.Module):
             self.prosst_pair_bias = None
             nn.init.normal_(self.tok_emb.weight, mean=0.0, std=0.02)
 
-        # 2. SE(3) Continuous Reader (all 5 ISD Candidates)
-        if spec.is_isd_candidate:
+        # 2. SE(3) Continuous Reader (Flash-2 Spatial-KNN Reader or legacy SE3ContinuousReader)
+        if spec.uses_flash_se3_knn:
+            self.se3_reader: SE3FlashKNNReader | SE3ContinuousReader | None = SE3FlashKNNReader(
+                d_model=d,
+                d_knn=spec.knn_hidden_dim,
+                norm_eps=spec.norm_eps,
+            )
+        elif spec.is_isd_candidate:
             pair_heads = (spec.n_heads // 2) if spec.uses_diff_attn else spec.n_heads
-            self.se3_reader: SE3ContinuousReader | None = SE3ContinuousReader(
+            self.se3_reader = SE3ContinuousReader(
                 d_model=d,
                 pair_heads=pair_heads,
                 p_chain_drop=spec.p_chain_struct_drop,
                 p_res_drop=spec.p_res_struct_drop,
                 norm_eps=spec.norm_eps,
+                zero_gated_tristate=spec.uses_zero_gated_tristate_se3,
             )
         else:
             self.se3_reader = None
 
-        # 3. Transformer blocks
+        # 3. Transformer blocks + Optional Zero-Overhead Mid-Layer Skip Highway
         self.blocks = nn.ModuleList(
             [ArenaTransformerBlock(spec, layer_idx=idx) for idx in range(spec.n_layers)]
         )
         self.norm_f = RMSNorm(d, eps=spec.norm_eps)
+        self.mid_highway_gate: nn.Parameter | None = (
+            nn.Parameter(torch.full((d,), 0.20, dtype=torch.float32))
+            if spec.uses_mid_highway
+            else None
+        )
 
-        # 4. Profluent E1 cross-homolog interleaved modules
-        if fam == "sota_profluent_e1":
+        # 4. Profluent E1 & Flash-2 Trimodal interleaved cross-homolog modules
+        if fam == "sota_profluent_e1" or spec.uses_flash_cross_homolog:
             self.homolog_ctx: HomologContextualizer | None = HomologContextualizer(spec)
             x_layers = resolve_cross_homolog_layers(spec.n_layers)
             self._xattn_layer_map: dict[int, int] = {l_idx: slot for slot, l_idx in enumerate(x_layers)}
             self.cross_homolog_layers: nn.ModuleList | None = nn.ModuleList(
-                [CrossHomologAttention(d, spec.n_heads, norm_eps=spec.norm_eps) for _ in x_layers]
+                [
+                    CrossHomologAttention(
+                        d,
+                        spec.n_heads,
+                        norm_eps=spec.norm_eps,
+                        balanced_fan_in_init=spec.is_flash2_isd_candidate,
+                    )
+                    for _ in x_layers
+                ]
             )
         else:
             self.homolog_ctx = None
             self._xattn_layer_map = {}
             self.cross_homolog_layers = None
 
-        # 5. Looped-k2 + FP32 Block-AttnRes + Cand C/D/E modules
-        if spec.uses_looped:
-            stem_l, core_l, read_l = resolve_looped_partition(spec.n_layers)
+        # 5. BF16 Selective Looped Mid-Core (Flash-2) OR Legacy Looped-k2 + FP32 Block-AttnRes
+        if spec.uses_flash_looped_core:
+            stem_l, core_l, read_l = resolve_flash_looped_partition(spec.n_layers)
             self.stem_layers = stem_l
             self.core_layers = core_l
             self.readout_layers = read_l
             self.loop_step_emb: nn.Parameter | None = nn.Parameter(
                 torch.zeros((spec.k_loop, d), dtype=torch.float32)
             )
-            self.loop_gates: nn.Parameter | None = nn.Parameter(
+            init_pass_scale = torch.ones((spec.k_loop, core_l), dtype=torch.float32)
+            if spec.k_loop > 1:
+                init_pass_scale[1:].fill_(0.5)
+            self.loop_pass_scale: nn.Parameter | None = nn.Parameter(init_pass_scale)
+            self.loop_gates: nn.Parameter | None = None
+            self.attnres_queries: nn.Parameter | None = None
+        elif spec.uses_looped:
+            stem_l, core_l, read_l = resolve_looped_partition(spec.n_layers)
+            self.stem_layers = stem_l
+            self.core_layers = core_l
+            self.readout_layers = read_l
+            self.loop_step_emb = nn.Parameter(
+                torch.zeros((spec.k_loop, d), dtype=torch.float32)
+            )
+            self.loop_pass_scale = None
+            self.loop_gates = nn.Parameter(
                 torch.zeros((spec.k_loop, core_l), dtype=torch.float32)
             )
             n_exec_sub = (
                 2 * (stem_l + spec.k_loop * core_l + read_l)
                 + (1 if spec.uses_engram else 0)
-                + (1 if fam == "isd_trimodal_homolog_se3_flow" else 0)
+                + (1 if spec.uses_homolog_injector else 0)
             )
-            self.attnres_queries: nn.Parameter | None = nn.Parameter(
+            self.attnres_queries = nn.Parameter(
                 torch.zeros((n_exec_sub + 1, d), dtype=torch.float32)
             )
         else:
@@ -1466,6 +2509,7 @@ class PanModalArenaModel(nn.Module):
             self.core_layers = spec.n_layers
             self.readout_layers = 0
             self.loop_step_emb = None
+            self.loop_pass_scale = None
             self.loop_gates = None
             self.attnres_queries = None
 
@@ -1479,7 +2523,7 @@ class PanModalArenaModel(nn.Module):
         )
         self.homolog_injector: GatedCrossHomologSummaryInjector | None = (
             GatedCrossHomologSummaryInjector(spec)
-            if fam == "isd_trimodal_homolog_se3_flow"
+            if spec.uses_homolog_injector
             else None
         )
 
@@ -1503,15 +2547,56 @@ class PanModalArenaModel(nn.Module):
             nn.init.normal_(self.lm_head.weight, mean=0.0, std=out_std)
 
         if spec.is_isd_candidate:
-            self.flow_head: SE3RectifiedFlowHead | None = SE3RectifiedFlowHead(
-                d, spec.flow_hidden_dim, norm_eps=spec.norm_eps
-            )
+            if spec.uses_flash_flow_head:
+                self.flow_head: SE3FlashFlowHead | SE3RectifiedFlowHead | SE3FlowFormerHead | None = (
+                    SE3FlashFlowHead(
+                        d,
+                        spec.flow_hidden_dim,
+                        n_heads=FLOW_FORMER_HEADS,
+                        max_seq_len=spec.max_seq_len,
+                        rope_base=spec.rope_base,
+                        norm_eps=spec.norm_eps,
+                    )
+                )
+            elif spec.uses_flowformer_head:
+                self.flow_head = SE3FlowFormerHead(
+                    d,
+                    spec.flow_hidden_dim,
+                    n_heads=FLOW_FORMER_HEADS,
+                    max_seq_len=spec.max_seq_len,
+                    rope_base=spec.rope_base,
+                    norm_eps=spec.norm_eps,
+                )
+            else:
+                self.flow_head = SE3RectifiedFlowHead(
+                    d, spec.flow_hidden_dim, norm_eps=spec.norm_eps
+                )
             self.aux_head: BiophysicalAuxHead | None = BiophysicalAuxHead(
                 d, spec.aux_hidden_dim, norm_eps=spec.norm_eps
             )
         else:
             self.flow_head = None
             self.aux_head = None
+
+        # Precompute conditional-module parameters once so DDP zero-touch never scans 35M trunk tensors
+        cond_params: list[nn.Parameter] = []
+        for c_mod in (
+            self.se3_reader,
+            self.flow_head,
+            self.aux_head,
+            self.homolog_ctx,
+            self.cross_homolog_layers,
+            self.homolog_injector,
+            self.prosst_pair_bias,
+            self.z1_emb,
+            self.z1_head,
+            self.compound_head,
+        ):
+            if c_mod is not None:
+                for p in c_mod.parameters():
+                    if p.requires_grad:
+                        cond_params.append(p)
+        self._ddp_conditional_params: tuple[nn.Parameter, ...] = tuple(cond_params)
 
     def _ensure_rope_length(self, needed_len: int, device: torch.device) -> None:
         if needed_len > int(self.rope_cos.shape[2]) or self.rope_cos.device != device:
@@ -1559,8 +2644,17 @@ class PanModalArenaModel(nn.Module):
             else torch.ones((bsz, k_hom), dtype=torch.bool, device=device)
         )
         if self.training and self.spec.p_homolog_drop > 0.0:
-            keep_pack = torch.rand((bsz, 1), device=device) >= self.spec.p_homolog_drop
-            hv = hv & keep_pack
+            if self.spec.is_legacy_r2_isd_candidate:
+                # Legacy per-row Variable-K dropout
+                max_k = max(1, min(int(k_hom), int(self.spec.max_homologs)))
+                use_hom = torch.rand((bsz,), device=device) >= float(self.spec.p_homolog_drop)
+                k_pos = torch.randint(1, max_k + 1, (bsz,), device=device)
+                k_keep = torch.where(use_hom, k_pos, torch.zeros_like(k_pos))
+                slot_idx = torch.arange(k_hom, device=device).unsqueeze(0)
+                hv = hv & (slot_idx < k_keep.unsqueeze(1))
+            else:
+                keep_pack = torch.rand((bsz, 1), device=device) >= self.spec.p_homolog_drop
+                hv = hv & keep_pack
         return hv
 
     def _resolve_discrete_z1_input(
@@ -1604,6 +2698,7 @@ class PanModalArenaModel(nn.Module):
         struct_mask: torch.Tensor | None = None,
         homolog_ids: torch.Tensor | None = None,
         homolog_valid: torch.Tensor | None = None,
+        homolog_pre_sampled: bool = False,
         record_depth_taps: bool = False,
     ) -> ArenaForwardOutput:
         """Unified forward pass supporting Pure-Seq, 3D-Cond, Homolog-Cond, and Joint inference."""
@@ -1619,6 +2714,7 @@ class PanModalArenaModel(nn.Module):
 
         fam = self.spec.arch_family
         pair_bias: torch.Tensor | None = None
+        knn_pack: SpatialKNNPack | None = None
         has_gt_3d: torch.Tensor | None = None
         active_3d: torch.Tensor | None = None
 
@@ -1645,33 +2741,235 @@ class PanModalArenaModel(nn.Module):
             assert self.tok_emb is not None and self.z1_emb is not None
             z_in = self._resolve_discrete_z1_input(z1_ids, v_mask, struct_mask)
             x = self.tok_emb(seq_tok) + self.z1_emb(z_in)
+        elif self.spec.is_flash2_isd_candidate:
+            assert self.tok_emb is not None and isinstance(self.se3_reader, SE3FlashKNNReader)
+            x = self.tok_emb(seq_tok)
+            node_3d, knn_pack, has_gt_3d, active_3d = self.se3_reader(
+                valid_mask=v_mask,
+                coords_xyz=coords_xyz,
+                coords_ncaco=coords_ncaco,
+                local_geom=local_geom,
+                struct_mask=struct_mask,
+                seq_is_masked=(seq_tok == MASK_AA_ID),
+                target_dtype=x.dtype,
+            )
+            if node_3d is not None:
+                x = x + node_3d
         else:
             assert self.tok_emb is not None
             x = self.tok_emb(seq_tok)
-            if self.se3_reader is not None:
-                node_3d, pair_bias, has_gt_3d, active_3d = self.se3_reader(
+            eff_struct_mask = struct_mask
+            coupled_hom_k: torch.Tensor | None = None
+            if (
+                self.training
+                and self.spec.is_legacy_r2_isd_candidate
+                and struct_mask is None
+                and (coords_xyz is not None or coords_ncaco is not None)
+            ):
+                strata = (
+                    torch.arange(bsz, dtype=torch.float32, device=dev) + torch.rand((bsz,), device=dev)
+                ) / float(max(1, bsz))
+                u_mode = strata[torch.randperm(bsz, device=dev)]
+                u_col = u_mode.unsqueeze(1)
+                is_intact_3d = ((u_col >= 0.50) & (u_col < 0.67)) | ((u_col >= 0.90) & (u_col < 0.97))
+                is_partial_3d = ((u_col >= 0.67) & (u_col < 0.75)) | (u_col >= 0.97)
+                keep_rate_b = 0.35 + 0.50 * torch.rand((bsz, 1), device=dev)
+                partial_3d_res = torch.rand((bsz, seq_len), device=dev) < keep_rate_b
+                eff_struct_mask = is_intact_3d | (is_partial_3d & partial_3d_res)
+
+                max_k_c = max(1, int(homolog_ids.shape[1]) if homolog_ids is not None else int(self.spec.max_homologs))
+                max_k_c = min(max_k_c, int(self.spec.max_homologs))
+                k_draw = torch.randint(1, max_k_c + 1, (bsz,), device=dev)
+                coupled_hom_k = torch.where(u_mode >= 0.75, k_draw, torch.zeros_like(k_draw))
+
+            if isinstance(self.se3_reader, SE3ContinuousReader):
+                node_3d_leg, pair_bias, has_gt_3d, active_3d = self.se3_reader(
                     valid_mask=v_mask,
                     coords_xyz=coords_xyz,
                     coords_ncaco=coords_ncaco,
                     local_geom=local_geom,
-                    struct_mask=struct_mask,
+                    struct_mask=eff_struct_mask,
+                    seq_is_masked=(seq_tok == MASK_AA_ID),
                     target_dtype=x.dtype,
                 )
-                x = x + node_3d
+                x = x + node_3d_leg
 
-        eff_hom_valid = (
-            self._resolve_homolog_mask(homolog_ids, homolog_valid, device=dev)
-            if self.spec.supports_homolog_conditioning
-            else None
-        )
+        # Resolve homolog conditioning tensors (batch-level k_keep slicing for FlashAttention-2!)
+        eff_hom_ids = homolog_ids
+        eff_hom_valid: torch.Tensor | None = None
+        if self.spec.supports_homolog_conditioning and homolog_ids is not None:
+            if self.spec.uses_flash_cross_homolog:
+                k_avail = int(homolog_ids.shape[1])
+                base_hv = (
+                    homolog_valid.to(device=dev, dtype=torch.bool)
+                    if homolog_valid is not None
+                    else torch.ones((bsz, k_avail), dtype=torch.bool, device=dev)
+                )
+                if self.training and (not homolog_pre_sampled) and self.spec.p_homolog_drop > 0.0:
+                    use_hom_batch = bool((torch.rand((), device=dev) >= float(self.spec.p_homolog_drop)).item())
+                    if use_hom_batch and k_avail > 0:
+                        max_k = max(1, min(k_avail, int(self.spec.max_homologs)))
+                        k_keep = int(torch.randint(1, max_k + 1, (), device=dev).item())
+                        eff_hom_ids = homolog_ids[:, :k_keep, :]
+                        eff_hom_valid = base_hv[:, :k_keep]
+                    else:
+                        eff_hom_ids = None
+                        eff_hom_valid = None
+                else:
+                    eff_hom_valid = base_hv
+            elif (
+                self.training
+                and self.spec.is_legacy_r2_isd_candidate
+                and "coupled_hom_k" in locals()
+                and coupled_hom_k is not None
+            ):
+                k_hom_dim = int(homolog_ids.shape[1])
+                base_hv = (
+                    homolog_valid.to(device=dev, dtype=torch.bool)
+                    if homolog_valid is not None
+                    else torch.ones((bsz, k_hom_dim), dtype=torch.bool, device=dev)
+                )
+                slot_ar = torch.arange(k_hom_dim, device=dev).unsqueeze(0)
+                eff_hom_valid = base_hv & (slot_ar < coupled_hom_k.unsqueeze(1))
+            else:
+                eff_hom_valid = self._resolve_homolog_mask(homolog_ids, homolog_valid, device=dev)
 
         depth_taps: list[tuple[str, torch.Tensor]] = []
         moe_aux_total: torch.Tensor | None = None
 
-        if not self.spec.uses_looped:
-            # Non-looped forward path (all 5 SOTA Gatekeepers + ISD Cand A)
+        if self.spec.is_flash2_isd_candidate:
+            # 100% Native BF16 FlashAttention-2 (`sdpa_bias is None` on unpadded batches!) + Mid-Highway
+            assert isinstance(self.se3_reader, SE3FlashKNNReader) and self.mid_highway_gate is not None
+            sdpa_bias = self._compose_sdpa_bias(v_mask, None, x.dtype)
+
             hom_kv: torch.Tensor | None = None
             hom_tok_valid: torch.Tensor | None = None
+            all_hom_valid = False
+            if (
+                self.spec.uses_flash_cross_homolog
+                and self.homolog_ctx is not None
+                and self.tok_emb is not None
+                and eff_hom_ids is not None
+                and eff_hom_valid is not None
+                and bool(eff_hom_valid.any().item())
+            ):
+                hom_kv, hom_tok_valid, all_hom_valid = self.homolog_ctx(
+                    self.tok_emb, eff_hom_ids, eff_hom_valid, self.rope_cos, self.rope_sin
+                )
+
+            def _maybe_run_flash_xattn(cur_x: torch.Tensor, layer_idx: int) -> torch.Tensor:
+                if (
+                    layer_idx in self._xattn_layer_map
+                    and self.cross_homolog_layers is not None
+                    and hom_kv is not None
+                    and hom_tok_valid is not None
+                    and eff_hom_ids is not None
+                ):
+                    slot = self._xattn_layer_map[layer_idx]
+                    return cur_x + self.cross_homolog_layers[slot](
+                        cur_x,
+                        hom_kv,
+                        hom_tok_valid,
+                        k_hom=int(eff_hom_ids.shape[1]),
+                        l_hom=int(eff_hom_ids.shape[2]),
+                        cos=self.rope_cos,
+                        sin=self.rope_sin,
+                        all_hom_valid=all_hom_valid,
+                    )
+                return cur_x
+
+            if not self.spec.uses_flash_looped_core:
+                # Minimalist Dense FlashAttention-2 + Spatial-KNN-12 + Mid-Highway (`Cand-F1` & `Cand-F3`)
+                n_l = len(self.blocks)
+                knn_idx_0 = max(0, n_l // 3 - 1)
+                knn_idx_1 = max(knn_idx_0 + 1, (2 * n_l) // 3 - 1) if n_l >= 2 else 0
+                mid_idx = max(0, n_l // 2 - 1)
+                tap_points = {
+                    max(0, n_l // 4 - 1): "stem",
+                    mid_idx: "loop1",
+                    max(0, (3 * n_l) // 4 - 1): "loop2",
+                }
+                x_mid = x
+                for l_idx, blk in enumerate(self.blocks):
+                    assert isinstance(blk, ArenaTransformerBlock)
+                    x, _ = blk.forward_standard(
+                        x, self.rope_cos, self.rope_sin, v_mask, attn_bias=sdpa_bias
+                    )
+                    if knn_pack is not None:
+                        if l_idx == knn_idx_0:
+                            x = x + self.se3_reader.apply_knn_layer(0, x, knn_pack)
+                        elif l_idx == knn_idx_1:
+                            x = x + self.se3_reader.apply_knn_layer(1, x, knn_pack)
+                    x = _maybe_run_flash_xattn(x, l_idx)
+                    if l_idx == mid_idx:
+                        x_mid = x
+                    if record_depth_taps and l_idx in tap_points:
+                        depth_taps.append((tap_points[l_idx], x))
+            else:
+                # Occam's-Razor BF16 Selective Looped Mid-Core + Compact Engram + Mid-Highway (`Cand-F2` & `Cand-F4`)
+                assert self.loop_step_emb is not None and self.loop_pass_scale is not None
+                # Stage 1: Stem + Compact 3,4,5-mer Engram + Spatial-KNN MP 0
+                for s_i in range(self.stem_layers):
+                    blk = self.blocks[s_i]
+                    assert isinstance(blk, ArenaTransformerBlock)
+                    x, _ = blk.forward_standard(
+                        x, self.rope_cos, self.rope_sin, v_mask, attn_bias=sdpa_bias
+                    )
+                    x = _maybe_run_flash_xattn(x, s_i)
+                if self.compact_engram is not None:
+                    x = x + self.compact_engram(x, seq_tok, v_mask)
+                if knn_pack is not None:
+                    x = x + self.se3_reader.apply_knn_layer(0, x, knn_pack)
+                if record_depth_taps:
+                    depth_taps.append(("stem", x))
+
+                # Stage 2: Selective BF16 Looped Mid-Core (`k_loop` passes, zero Block-AttnRes!)
+                x_mid = x
+                k_lp = int(self.spec.k_loop)
+                for pass_idx in range(k_lp):
+                    x = x + self.loop_step_emb[pass_idx].to(dtype=x.dtype).view(1, 1, -1)
+                    for c_off in range(self.core_layers):
+                        l_idx = self.stem_layers + c_off
+                        blk = self.blocks[l_idx]
+                        assert isinstance(blk, ArenaTransformerBlock)
+                        sc = self.loop_pass_scale[pass_idx, c_off].to(dtype=x.dtype)
+                        x = x + sc * blk.attn(x, self.rope_cos, self.rope_sin, attn_bias=sdpa_bias)
+                        x = x + sc * blk.ffn(x)
+                        if pass_idx == 0:
+                            x = _maybe_run_flash_xattn(x, l_idx)
+                    if pass_idx == 0:
+                        x_mid = x
+                    if record_depth_taps:
+                        tap_lbl = "loop1" if pass_idx == 0 else f"loop{pass_idx + 1}"
+                        depth_taps.append((tap_lbl, x))
+
+                if knn_pack is not None:
+                    x = x + self.se3_reader.apply_knn_layer(1, x, knn_pack)
+
+                # Stage 3: Readout blocks
+                read_start = self.stem_layers + self.core_layers
+                for r_off in range(self.readout_layers):
+                    l_idx = read_start + r_off
+                    blk = self.blocks[l_idx]
+                    assert isinstance(blk, ArenaTransformerBlock)
+                    x, _ = blk.forward_standard(
+                        x, self.rope_cos, self.rope_sin, v_mask, attn_bias=sdpa_bias
+                    )
+                    x = _maybe_run_flash_xattn(x, l_idx)
+
+            h_final = self.norm_f(x + self.mid_highway_gate.to(dtype=x.dtype) * x_mid)
+            if record_depth_taps:
+                existing = {name for name, _ in depth_taps}
+                for req_name in ("stem", "loop1", "loop2"):
+                    if req_name not in existing:
+                        depth_taps.append((req_name, x))
+                depth_taps.append(("final", h_final))
+
+        elif not self.spec.uses_looped:
+            # Non-looped forward path (all 5 SOTA Gatekeepers + legacy ISD Cand A)
+            hom_kv = None
+            hom_tok_valid = None
+            all_hom_valid = False
             if (
                 fam == "sota_profluent_e1"
                 and self.homolog_ctx is not None
@@ -1680,7 +2978,7 @@ class PanModalArenaModel(nn.Module):
                 and eff_hom_valid is not None
                 and bool(eff_hom_valid.any().item())
             ):
-                hom_kv, hom_tok_valid = self.homolog_ctx(
+                hom_kv, hom_tok_valid, all_hom_valid = self.homolog_ctx(
                     self.tok_emb, homolog_ids, eff_hom_valid, self.rope_cos, self.rope_sin
                 )
 
@@ -1716,20 +3014,20 @@ class PanModalArenaModel(nn.Module):
                         l_hom=int(homolog_ids.shape[2]),
                         cos=self.rope_cos,
                         sin=self.rope_sin,
+                        all_hom_valid=all_hom_valid,
                     )
                 if record_depth_taps and l_idx in tap_points:
                     depth_taps.append((tap_points[l_idx], x))
 
             h_final = self.norm_f(x)
             if record_depth_taps:
-                # Guarantee all 4 canonical depth tap names exist even on shallow toy models
                 existing = {name for name, _ in depth_taps}
                 for req_name in ("stem", "loop1", "loop2"):
                     if req_name not in existing:
                         depth_taps.append((req_name, x))
                 depth_taps.append(("final", h_final))
         else:
-            # Stabilized FP32 Block-AttnRes + Step-Conditioned Gated Looped-k2 forward (Cand B, C, D, E)
+            # Legacy FP32 Block-AttnRes + Step-Conditioned Gated Looped-k2 forward (pruned Cand B..E & R1..R2)
             assert (
                 self.attnres_queries is not None
                 and self.loop_step_emb is not None
@@ -1742,22 +3040,29 @@ class PanModalArenaModel(nn.Module):
             bank_keys: list[torch.Tensor] = [attnres_key_rmsnorm_fp32(x_f32, eps=eps)]
             partial: torch.Tensor | None = None
             q_idx = 0
+            use_cumulative_scaled_attnres = self.spec.is_legacy_r2_isd_candidate
 
             def _agg_current(q_vec: torch.Tensor) -> torch.Tensor:
                 if partial is not None:
-                    pf = partial.float()
+                    pf = (bank_srcs[-1] + partial.float()) if use_cumulative_scaled_attnres else partial.float()
                     srcs = bank_srcs + [pf]
                     keys = bank_keys + [attnres_key_rmsnorm_fp32(pf, eps=eps)]
                 else:
                     srcs = bank_srcs
                     keys = bank_keys
-                return attnres_depth_aggregate_fp32(q_vec, srcs, keys, out_dtype=work_dtype)
+                return attnres_depth_aggregate_fp32(
+                    q_vec,
+                    srcs,
+                    keys,
+                    out_dtype=work_dtype,
+                    scaled_by_sqrt_d=use_cumulative_scaled_attnres,
+                )
 
             def _accum_and_maybe_seal(branch_out: torch.Tensor, seal: bool) -> None:
                 nonlocal partial
                 partial = branch_out if partial is None else (partial + branch_out)
                 if seal and partial is not None:
-                    pf = partial.float()
+                    pf = (bank_srcs[-1] + partial.float()) if use_cumulative_scaled_attnres else partial.float()
                     bank_srcs.append(pf)
                     bank_keys.append(attnres_key_rmsnorm_fp32(pf, eps=eps))
                     partial = None
@@ -1765,6 +3070,9 @@ class PanModalArenaModel(nn.Module):
             sdpa_bias_cur = self._compose_sdpa_bias(v_mask, pair_bias, work_dtype)
 
             # Stage 1: Stem blocks (0 .. stem_layers - 1)
+            fuse_stem_addons = self.spec.is_legacy_r2_isd_candidate and (
+                self.compact_engram is not None or self.homolog_injector is not None
+            )
             for s_i in range(self.stem_layers):
                 blk = self.blocks[s_i]
                 assert isinstance(blk, ArenaTransformerBlock)
@@ -1776,18 +3084,23 @@ class PanModalArenaModel(nn.Module):
                 )
                 h_in = _agg_current(self.attnres_queries[q_idx])
                 q_idx += 1
+                is_last_stem = s_i == (self.stem_layers - 1)
                 _accum_and_maybe_seal(
                     blk.ffn(h_in),
-                    seal=True,
+                    seal=(not (is_last_stem and fuse_stem_addons)),
                 )
 
-            # Optional Compact 3,4,5-mer Engram at stem exit (Cand C)
+            # Optional Compact 3,4,5-mer Engram at stem exit
             if self.compact_engram is not None:
                 h_in = _agg_current(self.attnres_queries[q_idx])
                 q_idx += 1
-                _accum_and_maybe_seal(self.compact_engram(h_in, seq_tok, v_mask), seal=True)
+                seal_after_engram = (not fuse_stem_addons) or (self.homolog_injector is None)
+                _accum_and_maybe_seal(
+                    self.compact_engram(h_in, seq_tok, v_mask),
+                    seal=seal_after_engram,
+                )
 
-            # Optional Lightweight Gated Cross-Homolog Summary Injector at stem exit (Cand E)
+            # Optional Lightweight Gated Cross-Homolog Summary Injector at stem exit
             if self.homolog_injector is not None and self.tok_emb is not None:
                 h_in = _agg_current(self.attnres_queries[q_idx])
                 q_idx += 1
@@ -1937,8 +3250,13 @@ __all__ = [
     "ProSSTRelZPairBias",
     "RMSNorm",
     "SE3ContinuousReader",
+    "SE3FlashFlowHead",
+    "SE3FlashKNNReader",
+    "SE3FlowFormerHead",
     "SE3RectifiedFlowHead",
     "SparseTop2MoEFFN",
+    "SpatialKNNMessageBlock",
+    "SpatialKNNPack",
     "SwiGLUFFN",
     "apply_rope",
     "attnres_depth_aggregate_fp32",

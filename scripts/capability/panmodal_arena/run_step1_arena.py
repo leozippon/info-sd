@@ -49,6 +49,10 @@ from src.capability.panmodal_arena.training import (  # noqa: E402
     execute_arena_run,
     is_arena_run_completed,
 )
+from src.capability.provenance import (  # noqa: E402
+    canonical_config_snapshot_and_sha256,
+    verify_run_id_config_integrity,
+)
 from src.capability.supply_demand.corpus import atomic_write_json_with_sha256  # noqa: E402
 from src.capability.supply_demand.training import (  # noqa: E402
     ActiveLease,
@@ -152,7 +156,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--d-tokens", type=int, default=100_000_000)
     p.add_argument("--m-families", type=int, default=4096)
     p.add_argument("--max-eval-sequences", type=int, default=512)
-    p.add_argument("--capacity-ratio", type=float, default=2.0)
+    p.add_argument("--capacity-ratio", type=float, default=1.5)
     p.add_argument("--pure-random-n-sequences", type=int, default=None)
     p.add_argument("--natural-arm-id", type=str, default="M500")
     p.add_argument("--seed", type=int, default=20261207)
@@ -230,6 +234,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         out_dir = Path(args.output_dir)
         runs_dir = out_dir / "runs"
+        ckpt_dir = out_dir / "checkpoints"
         lease_mgr = SharedLeaseManager(
             out_dir / "leases",
             stale_after_sec=float(args.lease_stale_sec),
@@ -242,9 +247,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("Provide either --queue-json or --arch-family")
             mspec = solve_arena_scale(args.arch_family, args.scale_tier)
             obj = args.objective or default_arena_objective_for_family(mspec.arch_family, pool_type=args.pool_type)
-            eps = int(args.epochs) if args.epochs is not None else (300 if args.pool_type == "pure_random" else 24)
+            eps = int(args.epochs) if args.epochs is not None else (3600 if args.pool_type == "pure_random" else 24)
             if args.milestones:
                 ms_tup = tuple(int(x.strip()) for x in args.milestones.split(",") if x.strip())
+            elif args.pool_type == "pure_random" and eps >= 1800:
+                ms_tup = (20, 50, 100, 200, 400, 800, 1200, 1800, 2400, 3000, 3600)
             else:
                 ms_tup = (2, 4, 8, 12, 16, 20, 24) if eps >= 24 else (eps,)
             rid = slugify_token(
@@ -288,9 +295,16 @@ def main(argv: list[str] | None = None) -> int:
             if args.run_id not in spec_by_id:
                 raise KeyError(f"--run-id {args.run_id!r} not found in {args.queue_json}")
             target_spec = spec_by_id[args.run_id]
+            _, target_cfg_sha = canonical_config_snapshot_and_sha256(target_spec)
             lease: ActiveLease | None = None
             if ctx.rank == 0:
-                if not is_arena_run_completed(runs_dir, target_spec.run_id):
+                verify_run_id_config_integrity(
+                    run_id=target_spec.run_id,
+                    expected_config_sha256=target_cfg_sha,
+                    receipt_paths=[runs_dir / f"{target_spec.run_id}.json"],
+                    checkpoint_paths=[ckpt_dir / f"{target_spec.run_id}.ckpt.pt"],
+                )
+                if not is_arena_run_completed(runs_dir, target_spec.run_id, expected_config_sha256=target_cfg_sha):
                     lease = lease_mgr.try_claim(target_spec.run_id)
                     claimed_ok = lease is not None
                 else:
@@ -327,7 +341,14 @@ def main(argv: list[str] | None = None) -> int:
             cur_lease: ActiveLease | None = None
             if ctx.rank == 0:
                 for cand in queue_specs:
-                    if is_arena_run_completed(runs_dir, cand.run_id):
+                    _, cand_cfg_sha = canonical_config_snapshot_and_sha256(cand)
+                    verify_run_id_config_integrity(
+                        run_id=cand.run_id,
+                        expected_config_sha256=cand_cfg_sha,
+                        receipt_paths=[runs_dir / f"{cand.run_id}.json"],
+                        checkpoint_paths=[ckpt_dir / f"{cand.run_id}.ckpt.pt"],
+                    )
+                    if is_arena_run_completed(runs_dir, cand.run_id, expected_config_sha256=cand_cfg_sha):
                         continue
                     ls = lease_mgr.try_claim(cand.run_id)
                     if ls is not None:
@@ -366,7 +387,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         if owns_pg and dist.is_initialized():
-            dist.barrier()
             dist.destroy_process_group()
 
 
