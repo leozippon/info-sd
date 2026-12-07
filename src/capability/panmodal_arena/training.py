@@ -1,0 +1,1030 @@
+"""Hybrid Muon/AdamW DDP trainer, Wide-Window Two-Stage schedule, and dual-pool + natural executor."""
+from __future__ import annotations
+
+import contextlib
+from datetime import datetime, timezone
+import json
+import math
+from pathlib import Path
+import re
+import time
+from typing import Any
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
+
+from ..memory_capacity.optimizers import (
+    DEFAULT_MUON_MOMENTUM,
+    DEFAULT_MUON_NS_STEPS,
+    MuonWithAdamW,
+    set_optimizer_lr,
+)
+from ..multimodal.data import discretize_local_3di_fallback, encode_3di_sequence
+from ..supply_demand.corpus import Stage2Bundle, atomic_write_json_with_sha256, sha256_file
+from ..supply_demand.training import (
+    ActiveLease,
+    DistributedContext,
+    SharedLeaseManager,
+    atomic_torch_save,
+    compute_lr,
+    compute_peak_lr,
+    compute_warmup_steps,
+    setup_distributed,
+)
+from ..synthetic_pool.dataset import PureRandomPoolStore, SyntheticPoolStore
+from ..synthetic_pool.evaluation import SyntheticEvalSuite
+from .evaluation import (
+    FamilyHomologBank,
+    _collate_packed_slice,
+    evaluate_natural_panmodal_milestone,
+    evaluate_pure_random_track,
+    evaluate_synthetic_arena_milestone,
+    extract_e_gen_and_window,
+    fit_hill_saturation_curve,
+    unwrap_arena_model,
+)
+from .models import PanModalArenaModel, count_arena_parameters
+from .spec import (
+    ARENA_CHECKPOINT_SCHEMA,
+    ARENA_RUN_RECEIPT_SCHEMA,
+    ArenaRunSpec,
+    LN2,
+    MASK_AA_ID,
+    MASK_Z_ID,
+    ONLINE_DELTA_CAL_GUARDRAIL,
+    PAD_Z_ID,
+    Z_VOCAB_SIZE,
+    assert_no_forbidden_infra_strings,
+    resolve_looped_partition,
+)
+
+_BLOCK_RE = re.compile(r"(?:^|\.)blocks\.(\d+)\.")
+
+
+def _now_utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def is_arena_run_completed(runs_dir: Path, run_id: str) -> bool:
+    """Return True iff `<runs_dir>/<run_id>.json` exists, matches `.sha256`, and has `status == 'complete'`."""
+    json_path = Path(runs_dir) / f"{run_id}.json"
+    sha_path = json_path.with_name(f"{json_path.name}.sha256")
+    if not (json_path.is_file() and sha_path.is_file()):
+        return False
+    parts = sha_path.read_text(encoding="utf-8").strip().split()
+    if not parts or parts[0] != sha256_file(json_path):
+        return False
+    try:
+        doc = json.loads(json_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return (
+        isinstance(doc, dict)
+        and doc.get("schema") == ARENA_RUN_RECEIPT_SCHEMA
+        and doc.get("status") == "complete"
+    )
+
+
+def _is_muon_eligible_arena_param(name: str, param: nn.Parameter) -> bool:
+    """Select 2D dense trunk weights for Newton-Schulz 5 Muon; route embeddings/norms/gates/routers/Engram/heads to AdamW."""
+    if param.ndim != 2:
+        return False
+    lname = name.lower()
+    excluded = (
+        "tok_emb",
+        "compound_emb",
+        "z1_emb",
+        "null_3d_emb",
+        "hom_role_emb",
+        "prosst_pair_bias",
+        "engram_embed",
+        "lookup",
+        "attnres_queries",
+        "loop_step_emb",
+        "loop_gates",
+        "router",
+        "experts.",
+        "w_gate",  # keep SwiGLU w_gate in Muon, exclude homolog injector sigmoid w_gate below!
+        "lm_head",
+        "compound_head",
+        "z1_head",
+        "flow_head",
+        "aux_head",
+        "se3_reader",
+    )
+    # Specifically allow SwiGLU `ffn.w_gate` and Engram `w_ctx_gate` in Muon, exclude `homolog_injector.w_gate`
+    for tok in excluded:
+        if tok == "w_gate":
+            if "homolog_injector.w_gate" in lname:
+                return False
+            continue
+        if tok in lname:
+            return False
+    return True
+
+
+def build_arena_optimizer(
+    model: nn.Module,
+    *,
+    optimizer_name: str = "muon",
+    peak_lr: float,
+    muon_lr: float = 0.02,
+    weight_decay: float = 0.01,
+    engram_weight_decay: float = 0.0,
+    device: torch.device,
+) -> tuple[torch.optim.Optimizer, dict[str, Any]]:
+    """Build hybrid Muon (Newton-Schulz 5 on 2D dense trunk) + AdamW optimizer."""
+    raw = unwrap_arena_model(model)
+    spec = raw.spec
+    opt_key = str(optimizer_name).strip().lower()
+
+    width_scale = min(1.0, math.sqrt(512.0 / float(max(1, spec.d_model))))
+    eff_muon_lr = float(muon_lr) * width_scale
+    if spec.uses_looped and spec.k_loop > 1:
+        stem_l, core_l, _ = resolve_looped_partition(spec.n_layers)
+        core_range = (stem_l, stem_l + core_l)
+        eff_muon_core_lr = eff_muon_lr / math.sqrt(float(spec.k_loop))
+    else:
+        core_range = (0, 0)
+        eff_muon_core_lr = eff_muon_lr
+
+    muon_stem: list[nn.Parameter] = []
+    muon_core: list[nn.Parameter] = []
+    engram_tables: list[nn.Parameter] = []
+    adamw_decay: list[nn.Parameter] = []
+    adamw_no_decay: list[nn.Parameter] = []
+
+    no_decay_tokens = (
+        "norm",
+        "bias",
+        "attnres_queries",
+        "loop_step_emb",
+        "loop_gates",
+        "lambda_",
+        "pair_scale",
+        "router",
+        "gate",
+        "null_3d_emb",
+        "hom_role_emb",
+    )
+
+    for name, p in raw.named_parameters():
+        if not p.requires_grad:
+            continue
+        lname = name.lower()
+        if "engram_embed" in lname:
+            engram_tables.append(p)
+        elif opt_key == "muon" and _is_muon_eligible_arena_param(name, p):
+            m = _BLOCK_RE.search(name)
+            if m is not None and core_range[0] <= int(m.group(1)) < core_range[1]:
+                muon_core.append(p)
+            else:
+                muon_stem.append(p)
+        elif p.ndim >= 2 and not any(tok in lname for tok in no_decay_tokens):
+            adamw_decay.append(p)
+        else:
+            adamw_no_decay.append(p)
+
+    summary = {
+        "optimizer": opt_key,
+        "peak_adamw_lr": float(peak_lr),
+        "eff_muon_lr": round(eff_muon_lr, 7),
+        "eff_muon_core_lr": round(eff_muon_core_lr, 7),
+        "n_params_muon": int(sum(p.numel() for p in muon_stem) + sum(p.numel() for p in muon_core)),
+        "n_params_engram_adamw": int(sum(p.numel() for p in engram_tables)),
+        "n_params_adamw_decay": int(sum(p.numel() for p in adamw_decay)),
+        "n_params_adamw_no_decay": int(sum(p.numel() for p in adamw_no_decay)),
+    }
+
+    if opt_key == "adamw":
+        groups: list[dict[str, Any]] = []
+        all_decay = muon_stem + muon_core + adamw_decay
+        if all_decay:
+            groups.append({"params": all_decay, "weight_decay": float(weight_decay), "peak_lr": float(peak_lr)})
+        if engram_tables:
+            groups.append(
+                {"params": engram_tables, "weight_decay": float(engram_weight_decay), "peak_lr": float(peak_lr)}
+            )
+        if adamw_no_decay:
+            groups.append({"params": adamw_no_decay, "weight_decay": 0.0, "peak_lr": float(peak_lr)})
+        return (
+            torch.optim.AdamW(
+                groups,
+                lr=float(peak_lr),
+                betas=(0.9, 0.95),
+                eps=1e-8,
+                fused=(device.type == "cuda"),
+            ),
+            summary,
+        )
+
+    groups = []
+    if muon_stem:
+        groups.append(
+            {
+                "params": muon_stem,
+                "use_muon": True,
+                "lr": eff_muon_lr,
+                "peak_lr": eff_muon_lr,
+                "momentum": DEFAULT_MUON_MOMENTUM,
+                "nesterov": True,
+                "ns_steps": DEFAULT_MUON_NS_STEPS,
+                "weight_decay": float(weight_decay),
+            }
+        )
+    if muon_core:
+        groups.append(
+            {
+                "params": muon_core,
+                "use_muon": True,
+                "lr": eff_muon_core_lr,
+                "peak_lr": eff_muon_core_lr,
+                "momentum": DEFAULT_MUON_MOMENTUM,
+                "nesterov": True,
+                "ns_steps": DEFAULT_MUON_NS_STEPS,
+                "weight_decay": float(weight_decay),
+            }
+        )
+    if engram_tables:
+        groups.append(
+            {
+                "params": engram_tables,
+                "use_muon": False,
+                "lr": float(peak_lr),
+                "peak_lr": float(peak_lr),
+                "weight_decay": float(engram_weight_decay),
+            }
+        )
+    if adamw_decay:
+        groups.append(
+            {
+                "params": adamw_decay,
+                "use_muon": False,
+                "lr": float(peak_lr),
+                "peak_lr": float(peak_lr),
+                "weight_decay": float(weight_decay),
+            }
+        )
+    if adamw_no_decay:
+        groups.append(
+            {
+                "params": adamw_no_decay,
+                "use_muon": False,
+                "lr": float(peak_lr),
+                "peak_lr": float(peak_lr),
+                "weight_decay": 0.0,
+            }
+        )
+    opt = MuonWithAdamW(
+        groups,
+        lr=float(peak_lr),
+        muon_lr=eff_muon_lr,
+        weight_decay=float(weight_decay),
+    )
+    return opt, summary
+
+
+def resolve_step_objective_phase(
+    step_1based: int,
+    total_steps: int,
+    *,
+    objective: str,
+    two_stage_mlm_fraction: float = 0.80,
+) -> str:
+    """Return active masking phase (`'mlm_15'` or `'mdm'`) for `step_1based`."""
+    if objective == "mlm_15":
+        return "mlm_15"
+    if objective == "mdm":
+        return "mdm"
+    # Wide-Window Two-Stage Schedule: first 80% in MLM-15%, final 20% cooldown in stratified MDM
+    boundary = int(round(float(two_stage_mlm_fraction) * float(max(1, total_steps))))
+    if int(step_1based) <= boundary:
+        return "mlm_15"
+    return "mdm"
+
+
+def sample_masked_sequence_batch(
+    targets: torch.Tensor,
+    valid_mask: torch.Tensor,
+    *,
+    phase: str,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build `(masked_input_ids, seq_loss_mask, per_seq_mask_rates)` for `'mlm_15'` or stratified `'mdm'`."""
+    bsz, seq_len = targets.shape
+    dev = targets.device
+    v_mask = valid_mask.to(dtype=torch.bool)
+
+    if phase == "mlm_15":
+        rates = torch.full((bsz, 1), 0.15, dtype=torch.float32, device=dev)
+    else:
+        # Stratified low-variance U[0.05, 0.95] sampling across batch rows
+        strata = (torch.arange(bsz, dtype=torch.float32, device=dev) + torch.rand((bsz,), device=dev, generator=generator)) / float(max(1, bsz))
+        perm = torch.randperm(bsz, device=dev, generator=generator)
+        rates = (0.05 + 0.90 * strata[perm]).unsqueeze(1)
+
+    u_draw = torch.rand((bsz, seq_len), dtype=torch.float32, device=dev, generator=generator)
+    loss_mask = (u_draw < rates) & v_mask
+
+    # Ensure every valid sequence masks at least 1 position so zero-mask rows never waste compute
+    row_has_valid = v_mask.any(dim=1)
+    row_empty = (~loss_mask.any(dim=1)) & row_has_valid
+    if bool(row_empty.any().item()):
+        first_valid = v_mask.to(torch.int64).argmax(dim=1)
+        ar = torch.arange(bsz, device=dev)
+        loss_mask[ar[row_empty], first_valid[row_empty]] = True
+
+    inp = torch.where(loss_mask, torch.full_like(targets, MASK_AA_ID), targets)
+    return inp, loss_mask, rates.squeeze(1)
+
+
+def compute_arena_training_loss(
+    model: nn.Module,
+    *,
+    targets_aa: torch.Tensor,
+    valid_mask: torch.Tensor,
+    phase: str,
+    coords_xyz: torch.Tensor | None = None,
+    coords_ncaco: torch.Tensor | None = None,
+    local_geom: torch.Tensor | None = None,
+    z1_targets: torch.Tensor | None = None,
+    homolog_ids: torch.Tensor | None = None,
+    homolog_valid: torch.Tensor | None = None,
+    precision: str = "bf16",
+    is_distributed: bool = False,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Run forward pass and compute architecture-exact training loss across all 10 Arena families."""
+    raw = unwrap_arena_model(model)
+    spec = raw.spec
+    dev = targets_aa.device
+    v_mask = valid_mask.to(dtype=torch.bool)
+
+    inp_aa, seq_loss_mask, mask_rates = sample_masked_sequence_batch(targets_aa, v_mask, phase=phase)
+
+    # For DPLM-2 / ESM-3: prepare dual-track Z_1 input with 40% chain drop + masked Z_1 target supervision
+    z1_input_arg: torch.Tensor | None = z1_targets
+    z1_loss_mask: torch.Tensor | None = None
+    z1_explicit_sm: torch.Tensor | None = None
+
+    if spec.arch_family == "sota_dplm2_esm3":
+        bsz, seq_len = targets_aa.shape
+        if z1_targets is not None:
+            valid_z = v_mask & (z1_targets >= 0) & (z1_targets < Z_VOCAB_SIZE)
+            drop_chain = torch.rand((bsz, 1), device=dev) < spec.p_chain_struct_drop
+            u_z = torch.rand((bsz, seq_len), device=dev) < mask_rates.unsqueeze(1)
+            mask_z_pos = valid_z & (drop_chain | u_z)
+            z_in = torch.where(mask_z_pos, torch.full_like(z1_targets, MASK_Z_ID), z1_targets)
+            z_in = torch.where(valid_z | mask_z_pos, z_in, torch.full_like(z_in, MASK_Z_ID))
+            z_in = torch.where(v_mask, z_in, torch.full_like(z_in, PAD_Z_ID))
+            z1_input_arg = z_in
+            z1_loss_mask = mask_z_pos
+            z1_explicit_sm = ~mask_z_pos
+        else:
+            z1_input_arg = None
+            z1_explicit_sm = None
+    else:
+        z1_explicit_sm = None
+
+    ac_ctx = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if (precision == "bf16" and dev.type == "cuda")
+        else contextlib.nullcontext()
+    )
+
+    with ac_ctx:
+        out = model(
+            inp_aa,
+            v_mask,
+            coords_xyz=coords_xyz,
+            coords_ncaco=coords_ncaco,
+            local_geom=local_geom,
+            z1_ids=z1_input_arg,
+            struct_mask=z1_explicit_sm,
+            homolog_ids=homolog_ids,
+            homolog_valid=homolog_valid,
+        )
+
+    # Exact float32 loss computation
+    amp_dev = "cuda" if dev.type == "cuda" else "cpu"
+    with torch.amp.autocast(amp_dev, enabled=False):
+        if (
+            spec.arch_family == "sota_prosst_saprot"
+            and out.compound_logits_400 is not None
+            and z1_targets is not None
+        ):
+            has_z_tgt = seq_loss_mask & (z1_targets >= 0) & (z1_targets < Z_VOCAB_SIZE)
+            no_z_tgt = seq_loss_mask & (~has_z_tgt)
+            n_tot_m = seq_loss_mask.sum().to(torch.float32).clamp(min=1.0)
+            loss_seq = out.aa_logits.sum() * 0.0
+            if bool(has_z_tgt.any().item()):
+                comp_tgt = targets_aa[has_z_tgt] * Z_VOCAB_SIZE + z1_targets[has_z_tgt]
+                loss_seq = loss_seq + F.cross_entropy(
+                    out.compound_logits_400[has_z_tgt].float(), comp_tgt, reduction="sum"
+                ) / n_tot_m
+            if bool(no_z_tgt.any().item()):
+                loss_seq = loss_seq + F.cross_entropy(
+                    out.aa_logits[no_z_tgt].float(), targets_aa[no_z_tgt], reduction="sum"
+                ) / n_tot_m
+            # Also track pure 20-AA marginal bits/res for logging
+            with torch.no_grad():
+                seq_bpr = float(
+                    F.cross_entropy(out.aa_logits[seq_loss_mask].float(), targets_aa[seq_loss_mask]).item() / LN2
+                )
+        else:
+            loss_seq = F.cross_entropy(
+                out.aa_logits[seq_loss_mask].float(),
+                targets_aa[seq_loss_mask],
+                reduction="mean",
+            )
+            seq_bpr = float(loss_seq.detach().item() / LN2)
+
+        total_loss = loss_seq
+        metrics: dict[str, float] = {
+            "loss_seq_ce": float(loss_seq.detach().item()),
+            "seq_bits_per_res": seq_bpr,
+            "loss_z1_ce": 0.0,
+            "loss_moe_aux": 0.0,
+            "loss_flow": 0.0,
+            "loss_contact": 0.0,
+            "loss_burial": 0.0,
+        }
+
+        if spec.arch_family == "sota_dplm2_esm3" and out.z1_logits is not None and z1_loss_mask is not None and z1_targets is not None:
+            if bool(z1_loss_mask.any().item()):
+                loss_z1 = F.cross_entropy(
+                    out.z1_logits[z1_loss_mask].float(),
+                    z1_targets[z1_loss_mask],
+                    reduction="mean",
+                )
+                total_loss = total_loss + loss_z1
+                metrics["loss_z1_ce"] = float(loss_z1.detach().item())
+
+        if out.moe_aux_loss is not None:
+            total_loss = total_loss + out.moe_aux_loss.float()
+            metrics["loss_moe_aux"] = float(out.moe_aux_loss.detach().item())
+
+        if spec.is_isd_candidate and raw.flow_head is not None and raw.aux_head is not None:
+            ca_for_targets = (
+                coords_ncaco[:, :, 1, :]
+                if (coords_ncaco is not None and coords_ncaco.shape[2] >= 2)
+                else coords_xyz
+            )
+            if ca_for_targets is not None and out.has_gt_3d is not None and out.active_3d_input is not None:
+                flow_loss, flow_val = raw.flow_head.compute_loss(
+                    out.h_final,
+                    ca_for_targets,
+                    has_gt_3d=out.has_gt_3d,
+                    active_3d_input=out.active_3d_input,
+                )
+                c_loss, b_loss, aux_m = raw.aux_head.compute_loss(
+                    out.h_final,
+                    ca_for_targets,
+                    out.has_gt_3d,
+                )
+                total_loss = (
+                    total_loss
+                    + float(spec.lambda_flow) * flow_loss
+                    + float(spec.lambda_contact) * c_loss
+                    + float(spec.lambda_burial) * b_loss
+                )
+                metrics["loss_flow"] = flow_val
+                metrics["loss_contact"] = aux_m["contact_bce"]
+                metrics["loss_burial"] = aux_m["burial_l1"]
+
+        if is_distributed:
+            # Guarantee every rank touches all parameters so DDP(find_unused_parameters=False) never hangs
+            zero_touch = sum((p.float().sum() * 0.0 for p in raw.parameters() if p.requires_grad), total_loss * 0.0)
+            total_loss = total_loss + zero_touch
+
+        metrics["loss_total"] = float(total_loss.detach().item())
+
+    return total_loss, metrics
+
+
+class _NaturalStructAndZ1Helper:
+    """Loads aligned variable-length `coords_xyz` and on-the-fly/stored `z1` tokens for natural bundles."""
+
+    def __init__(self, bundle_dir: Path, arm_id: str, n_expected: int) -> None:
+        self.has_struct = np.zeros(int(n_expected), dtype=np.bool_)
+        self.coords_flat: np.ndarray | None = None
+        self.offsets: np.ndarray | None = None
+        self.z1_flat: np.ndarray | None = None
+
+        cand = Path(bundle_dir) / "splits" / f"struct_targets_{arm_id}.npz"
+        if cand.is_file():
+            with np.load(cand, allow_pickle=False) as zf:
+                hs = np.asarray(zf["has_struct"], dtype=np.bool_)
+                if hs.shape[0] == int(n_expected):
+                    self.has_struct = hs
+                    self.coords_flat = (
+                        np.asarray(zf["coords_flat"], dtype=np.float16) if "coords_flat" in zf.files else None
+                    )
+                    self.offsets = (
+                        np.asarray(zf["offsets"], dtype=np.int64) if "offsets" in zf.files else None
+                    )
+                    self.z1_flat = (
+                        np.asarray(zf["z1_flat"], dtype=np.uint8) if "z1_flat" in zf.files else None
+                    )
+
+    def collate_batch(
+        self,
+        batch_indices: np.ndarray,
+        padded_len: int,
+        device: torch.device,
+        *,
+        need_z1: bool,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if self.coords_flat is None or self.offsets is None:
+            return None, None
+        bsz = int(batch_indices.shape[0])
+        buf_c = np.full((bsz, padded_len, 3), np.nan, dtype=np.float32)
+        buf_z = np.full((bsz, padded_len), -1, dtype=np.int64) if need_z1 else None
+        any_found = False
+
+        for row_i, seq_i in enumerate(batch_indices.tolist()):
+            idx = int(seq_i)
+            if not self.has_struct[idx]:
+                continue
+            s0 = int(self.offsets[idx])
+            s1 = int(self.offsets[idx + 1])
+            ln = min(padded_len, max(0, s1 - s0))
+            if ln <= 0:
+                continue
+            c_seq = self.coords_flat[s0 : s0 + ln].astype(np.float32)
+            buf_c[row_i, :ln, :] = c_seq
+            any_found = True
+            if buf_z is not None:
+                if self.z1_flat is not None:
+                    buf_z[row_i, :ln] = self.z1_flat[s0 : s0 + ln].astype(np.int64)
+                else:
+                    fin = np.isfinite(c_seq).all(axis=1)
+                    if int(fin.sum()) >= 4:
+                        z_str = discretize_local_3di_fallback(c_seq, fin)
+                        buf_z[row_i, :ln] = encode_3di_sequence(z_str).astype(np.int64)
+
+        if not any_found:
+            return None, None
+        coords_t = torch.from_numpy(buf_c).to(device=device, dtype=torch.float32)
+        z1_t = torch.from_numpy(buf_z).to(device=device, dtype=torch.long) if buf_z is not None else None
+        return coords_t, z1_t
+
+
+def execute_arena_run(
+    run_spec: ArenaRunSpec,
+    *,
+    output_dir: Path | str,
+    pool_dir: Path | str | None = None,
+    natural_bundle_dir: Path | str | None = None,
+    ctx: DistributedContext | None = None,
+    lease_manager: SharedLeaseManager | None = None,
+    active_lease: ActiveLease | None = None,
+    heartbeat_interval_sec: float = 60.0,
+    checkpoint_interval_sec: float = 300.0,
+    keep_checkpoint: bool = False,
+) -> dict[str, Any]:
+    """Execute a complete Step-1 or Step-2 Pan-Modal Arena run across 1..64 DDP GPUs (or CPU)."""
+    t_run_start = time.perf_counter()
+    out_root = Path(output_dir)
+    runs_dir = out_root / "runs"
+    ckpt_dir = out_root / "checkpoints"
+    live_dir = out_root / "live"
+    if ctx is None:
+        ctx = setup_distributed()
+
+    if ctx.rank == 0:
+        for d_p in (runs_dir, ckpt_dir, live_dir):
+            d_p.mkdir(parents=True, exist_ok=True)
+    if ctx.is_distributed:
+        dist.barrier()
+
+    # Check if already completed
+    receipt_path = runs_dir / f"{run_spec.run_id}.json"
+    if is_arena_run_completed(runs_dir, run_spec.run_id):
+        return json.loads(receipt_path.read_text(encoding="utf-8"))
+
+    torch.manual_seed(int(run_spec.seed) + ctx.rank)
+    np.random.seed(int(run_spec.seed) + ctx.rank)
+
+    raw_model = PanModalArenaModel(run_spec.model_spec).to(ctx.device)
+    param_counts = count_arena_parameters(raw_model)
+
+    if ctx.is_distributed:
+        ddp_kwargs: dict[str, Any] = {"find_unused_parameters": False}
+        if ctx.device.type == "cuda":
+            ddp_kwargs["device_ids"] = [ctx.local_rank]
+            ddp_kwargs["output_device"] = ctx.local_rank
+        model: nn.Module = DDP(raw_model, **ddp_kwargs)
+    else:
+        model = raw_model
+
+    # Load pool dataset & construct optional homolog bank
+    pr_dataset = None
+    syn_store: SyntheticPoolStore | None = None
+    syn_suite: SyntheticEvalSuite | None = None
+    syn_slice = None
+    nat_bundle: Stage2Bundle | None = None
+    nat_train_store = None
+    nat_cath_h: list[str] = []
+    nat_struct_helper: _NaturalStructAndZ1Helper | None = None
+    homolog_bank: FamilyHomologBank | None = None
+
+    if run_spec.pool_type == "pure_random":
+        pr_store = PureRandomPoolStore(pool_dir=pool_dir)
+        if run_spec.pure_random_n_sequences is not None:
+            n_pr = int(run_spec.pure_random_n_sequences)
+        else:
+            # Target bits = capacity_ratio * 0.80 bpp * P_total
+            target_bits = float(run_spec.capacity_ratio) * 0.80 * float(param_counts["P_total"])
+            n_pr = max(32, int(math.ceil(target_bits / (256.0 * math.log2(20.0)))))
+        pr_dataset = pr_store.get_dataset(
+            mode=run_spec.pure_random_mode,
+            n_sequences=n_pr,
+            capacity_ratio=run_spec.capacity_ratio,
+        )
+        n_train_sequences = len(pr_dataset)
+    elif run_spec.pool_type == "synthetic":
+        syn_store = SyntheticPoolStore(pool_dir=pool_dir, mmap=True)
+        syn_suite = SyntheticEvalSuite(pool_dir=syn_store.pool_dir)
+        syn_slice = syn_store.get_slice(
+            D_tokens=run_spec.d_tokens,
+            M_families=run_spec.m_families,
+            tracks=("s", "z1", "x_cont"),
+        )
+        n_train_sequences = len(syn_slice)
+        if run_spec.model_spec.supports_homolog_conditioning:
+            homolog_bank = FamilyHomologBank(
+                syn_slice.sequences,
+                [int(f) for f in syn_slice.family_ids.tolist()],
+                max_homologs=run_spec.model_spec.max_homologs,
+            )
+    else:
+        if natural_bundle_dir is None:
+            raise ValueError("natural_bundle_dir is required when pool_type == 'natural'")
+        nat_bundle = Stage2Bundle(natural_bundle_dir)
+        nat_train_store, nat_meta = nat_bundle.load_split(f"train_{run_spec.natural_arm_id}")
+        nat_cath_h = nat_meta["cath_h"].tolist()
+        n_train_sequences = int(nat_train_store.n_sequences)
+        nat_struct_helper = _NaturalStructAndZ1Helper(
+            nat_bundle.root, run_spec.natural_arm_id, n_train_sequences
+        )
+        if run_spec.model_spec.supports_homolog_conditioning:
+            homolog_bank = FamilyHomologBank(
+                nat_train_store,
+                nat_cath_h,
+                max_homologs=run_spec.model_spec.max_homologs,
+            )
+
+    # Batch & gradient accumulation geometry across DDP world_size (preserve exact global_batch_size!)
+    max_per_rank_for_global = max(1, int(run_spec.global_batch_size) // max(1, ctx.world_size))
+    per_rank_micro = max(
+        1,
+        min(int(run_spec.micro_batch_size), max_per_rank_for_global, max(1, n_train_sequences // ctx.world_size)),
+    )
+    step_span = per_rank_micro * ctx.world_size
+    grad_accum = max(1, int(round(float(run_spec.global_batch_size) / float(max(1, step_span)))))
+    eff_global_batch = step_span * grad_accum
+    steps_per_epoch = max(1, n_train_sequences // eff_global_batch)
+    total_steps = max(1, steps_per_epoch * int(run_spec.epochs))
+
+    peak_lr = compute_peak_lr(run_spec.model_spec.base_lr, eff_global_batch)
+    warmup_steps = compute_warmup_steps(total_steps)
+    optimizer, opt_summary = build_arena_optimizer(
+        raw_model,
+        optimizer_name=run_spec.optimizer,
+        peak_lr=peak_lr,
+        muon_lr=run_spec.muon_lr,
+        weight_decay=run_spec.weight_decay,
+        engram_weight_decay=run_spec.engram_weight_decay,
+        device=ctx.device,
+    )
+
+    # Resume from atomic checkpoint if present
+    ckpt_path = ckpt_dir / f"{run_spec.run_id}.ckpt.pt"
+    live_path = live_dir / f"{run_spec.run_id}.live.json"
+    start_epoch = 1
+    global_step = 0
+    milestones: list[dict[str, Any]] = []
+    max_delta_cal_observed = 0.0
+
+    if ckpt_path.is_file():
+        ckpt = torch.load(ckpt_path, map_location=ctx.device, weights_only=False)
+        if isinstance(ckpt, dict) and ckpt.get("schema") == ARENA_CHECKPOINT_SCHEMA:
+            raw_model.load_state_dict(ckpt["model_state_dict"])
+            with contextlib.suppress(Exception):
+                optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            start_epoch = int(ckpt.get("completed_epoch", 0)) + 1
+            global_step = int(ckpt.get("global_step", 0))
+            milestones = list(ckpt.get("milestones") or [])
+            max_delta_cal_observed = float(ckpt.get("max_delta_cal_observed", 0.0))
+
+    last_heartbeat_t = time.monotonic()
+    last_ckpt_t = time.monotonic()
+    milestone_set = set(run_spec.milestone_epochs)
+    need_discrete_z1 = run_spec.model_spec.arch_family in ("sota_prosst_saprot", "sota_dplm2_esm3")
+
+    def _write_live_heartbeat(cur_epoch: int, cur_step: int, last_loss: float, phase_name: str) -> None:
+        nonlocal last_heartbeat_t
+        if ctx.rank != 0:
+            return
+        if lease_manager is not None and active_lease is not None:
+            lease_manager.heartbeat(active_lease)
+        payload = {
+            "run_id": run_spec.run_id,
+            "arch_family": run_spec.model_spec.arch_family,
+            "scale_tier": run_spec.model_spec.scale_tier,
+            "pool_type": run_spec.pool_type,
+            "epoch": int(cur_epoch),
+            "epochs_total": int(run_spec.epochs),
+            "global_step": int(cur_step),
+            "total_steps": int(total_steps),
+            "active_phase": phase_name,
+            "last_train_loss": round(float(last_loss), 5),
+            "max_delta_cal_observed": round(float(max_delta_cal_observed), 6),
+            "guardrail_violated": bool(max_delta_cal_observed > ONLINE_DELTA_CAL_GUARDRAIL),
+            "updated_utc": _now_utc_iso(),
+        }
+        atomic_write_json_with_sha256(live_path, payload)
+        last_heartbeat_t = time.monotonic()
+
+    def _save_atomic_ckpt(completed_ep: int) -> None:
+        nonlocal last_ckpt_t
+        if ctx.rank != 0:
+            return
+        payload = {
+            "schema": ARENA_CHECKPOINT_SCHEMA,
+            "run_id": run_spec.run_id,
+            "completed_epoch": int(completed_ep),
+            "global_step": int(global_step),
+            "model_state_dict": raw_model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "milestones": milestones,
+            "max_delta_cal_observed": float(max_delta_cal_observed),
+        }
+        atomic_torch_save(ckpt_path, payload)
+        last_ckpt_t = time.monotonic()
+
+    last_step_loss = 0.0
+    for epoch in range(start_epoch, int(run_spec.epochs) + 1):
+        model.train()
+        ep_rng = np.random.Generator(np.random.PCG64([int(run_spec.seed), int(epoch), 0xA5A5A5A5]))
+
+        if run_spec.pool_type == "natural":
+            assert nat_train_store is not None
+            # Length-bucketed shuffled order so variable-length padding overhead stays minimal
+            noise = ep_rng.uniform(-4.0, 4.0, size=n_train_sequences)
+            perm = np.argsort(-(nat_train_store.lengths.astype(np.float64) + noise))
+        else:
+            perm = ep_rng.permutation(n_train_sequences)
+
+        usable = steps_per_epoch * eff_global_batch
+        if usable > n_train_sequences:
+            perm = np.resize(perm, usable)
+        else:
+            perm = perm[:usable]
+
+        ptr = 0
+        for _ in range(steps_per_epoch):
+            global_step += 1
+            cur_lr = compute_lr(
+                global_step,
+                total_steps=total_steps,
+                peak_lr=peak_lr,
+                warmup_steps=warmup_steps,
+                schedule=run_spec.lr_schedule,
+                cooldown_fraction=run_spec.cooldown_fraction,
+            )
+            set_optimizer_lr(optimizer, cur_lr, peak_lr=peak_lr)
+            phase = resolve_step_objective_phase(
+                global_step,
+                total_steps,
+                objective=run_spec.objective,
+                two_stage_mlm_fraction=run_spec.two_stage_mlm_fraction,
+            )
+            optimizer.zero_grad(set_to_none=True)
+            accum_loss_val = 0.0
+
+            for acc_i in range(grad_accum):
+                span_slice = perm[ptr : ptr + step_span]
+                ptr += step_span
+                my_idxs = span_slice[ctx.rank :: ctx.world_size]
+
+                coords_t: torch.Tensor | None = None
+                loc_t: torch.Tensor | None = None
+                z1_t: torch.Tensor | None = None
+                hom_ids_t: torch.Tensor | None = None
+                hom_val_t: torch.Tensor | None = None
+
+                if run_spec.pool_type == "pure_random":
+                    assert pr_dataset is not None
+                    rows = [pr_dataset.get_row_numpy(int(i)) for i in my_idxs.tolist()]
+                    seqs_np = np.stack([r["seq"] for r in rows], axis=0).astype(np.int64)
+                    tgt_t = torch.from_numpy(seqs_np).to(device=ctx.device, dtype=torch.long)
+                    val_t = torch.ones_like(tgt_t, dtype=torch.bool)
+                    if need_discrete_z1 and "z" in rows[0]:
+                        z_np = np.stack([r["z"] for r in rows], axis=0).astype(np.int64)
+                        z1_t = torch.from_numpy(z_np).to(device=ctx.device, dtype=torch.long)
+                elif run_spec.pool_type == "synthetic":
+                    assert syn_slice is not None
+                    seqs_np = np.asarray(syn_slice.sequences[my_idxs], dtype=np.int64)
+                    tgt_t = torch.from_numpy(seqs_np).to(device=ctx.device, dtype=torch.long)
+                    val_t = torch.ones_like(tgt_t, dtype=torch.bool)
+                    if syn_slice.x_cont is not None and run_spec.model_spec.is_isd_candidate:
+                        xc = np.asarray(syn_slice.x_cont[my_idxs], dtype=np.float32)
+                        coords_t = torch.from_numpy(xc[:, :, :3]).to(device=ctx.device, dtype=torch.float32)
+                        loc_t = torch.from_numpy(xc[:, :, 3:6]).to(device=ctx.device, dtype=torch.float32)
+                    if syn_slice.z1 is not None and need_discrete_z1:
+                        z1_t = torch.from_numpy(np.asarray(syn_slice.z1[my_idxs], dtype=np.int64)).to(
+                            device=ctx.device, dtype=torch.long
+                        )
+                    if homolog_bank is not None:
+                        fids = [int(syn_slice.family_ids[int(i)]) for i in my_idxs.tolist()]
+                        hom_ids_t, hom_val_t = homolog_bank.retrieve_batch(
+                            fids,
+                            padded_len=int(seqs_np.shape[1]),
+                            device=ctx.device,
+                            exclude_bank_indices=my_idxs.tolist(),
+                            canonical_item_ids=(my_idxs + global_step * 13).tolist(),
+                            seed=run_spec.seed + epoch,
+                        )
+                else:
+                    assert nat_train_store is not None and nat_struct_helper is not None
+                    tok_np, val_np, _ = _collate_packed_slice(
+                        nat_train_store, my_idxs, max_len=run_spec.model_spec.max_seq_len
+                    )
+                    tgt_t = torch.from_numpy(tok_np).to(device=ctx.device, dtype=torch.long)
+                    val_t = torch.from_numpy(val_np).to(device=ctx.device, dtype=torch.bool)
+                    padded_t = int(tok_np.shape[1])
+                    if run_spec.model_spec.supports_3d_conditioning:
+                        coords_t, z1_t = nat_struct_helper.collate_batch(
+                            my_idxs, padded_t, ctx.device, need_z1=need_discrete_z1
+                        )
+                    if homolog_bank is not None:
+                        gks = [nat_cath_h[int(i)] for i in my_idxs.tolist()]
+                        hom_ids_t, hom_val_t = homolog_bank.retrieve_batch(
+                            gks,
+                            padded_len=padded_t,
+                            device=ctx.device,
+                            exclude_bank_indices=my_idxs.tolist(),
+                            canonical_item_ids=(my_idxs + global_step * 13).tolist(),
+                            seed=run_spec.seed + epoch,
+                        )
+
+                sync_ctx = (
+                    model.no_sync()
+                    if (ctx.is_distributed and isinstance(model, DDP) and acc_i < grad_accum - 1)
+                    else contextlib.nullcontext()
+                )
+                with sync_ctx:
+                    loss, step_m = compute_arena_training_loss(
+                        model,
+                        targets_aa=tgt_t,
+                        valid_mask=val_t,
+                        phase=phase,
+                        coords_xyz=coords_t,
+                        local_geom=loc_t,
+                        z1_targets=z1_t,
+                        homolog_ids=hom_ids_t,
+                        homolog_valid=hom_val_t,
+                        precision=run_spec.precision,
+                        is_distributed=ctx.is_distributed,
+                    )
+                    (loss / float(grad_accum)).backward()
+                    accum_loss_val += step_m["loss_total"] / float(grad_accum)
+
+            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), max_norm=1.0)
+            optimizer.step()
+            last_step_loss = accum_loss_val
+
+            now_m = time.monotonic()
+            if (now_m - last_heartbeat_t) >= float(heartbeat_interval_sec):
+                _write_live_heartbeat(epoch, global_step, last_step_loss, phase)
+            if (now_m - last_ckpt_t) >= float(checkpoint_interval_sec):
+                _save_atomic_ckpt(epoch - 1)
+
+        # Milestone DDP evaluation across ALL ranks
+        if epoch in milestone_set:
+            if run_spec.pool_type == "pure_random":
+                assert pr_dataset is not None
+                pr_m = evaluate_pure_random_track(
+                    raw_model,
+                    pr_dataset,
+                    batch_size=max(16, per_rank_micro),
+                    precision=run_spec.precision,
+                    max_eval_sequences=max(64, int(run_spec.max_eval_sequences)),
+                    eval_seed=run_spec.seed,
+                )
+                ms_rec: dict[str, Any] = {"epoch": int(epoch), "global_step": int(global_step), **pr_m}
+            elif run_spec.pool_type == "synthetic":
+                assert syn_store is not None and syn_suite is not None
+                ms_rec = evaluate_synthetic_arena_milestone(
+                    raw_model,
+                    syn_store,
+                    syn_suite,
+                    epoch=epoch,
+                    m_families=run_spec.m_families,
+                    max_eval_sequences=run_spec.max_eval_sequences,
+                    batch_size=max(16, per_rank_micro),
+                    precision=run_spec.precision,
+                    train_homolog_bank=homolog_bank,
+                    eval_seed=run_spec.seed,
+                )
+                ms_rec["global_step"] = int(global_step)
+                max_delta_cal_observed = max(max_delta_cal_observed, float(ms_rec["Delta_cal"]))
+            else:
+                assert nat_bundle is not None
+                ms_rec = evaluate_natural_panmodal_milestone(
+                    raw_model,
+                    nat_bundle,
+                    arm_id=run_spec.natural_arm_id,
+                    epoch=epoch,
+                    batch_size=max(8, per_rank_micro),
+                    precision=run_spec.precision,
+                    train_homolog_bank=homolog_bank,
+                    eval_seed=run_spec.seed,
+                )
+                ms_rec["global_step"] = int(global_step)
+                max_delta_cal_observed = max(max_delta_cal_observed, float(ms_rec["Delta_cal"]))
+
+            milestones.append(ms_rec)
+            _write_live_heartbeat(
+                epoch,
+                global_step,
+                last_step_loss,
+                resolve_step_objective_phase(
+                    global_step,
+                    total_steps,
+                    objective=run_spec.objective,
+                    two_stage_mlm_fraction=run_spec.two_stage_mlm_fraction,
+                ),
+            )
+            _save_atomic_ckpt(epoch)
+
+    # Final curve extraction & receipt assembly
+    hill_fit: dict[str, Any] | None = None
+    window_fit: dict[str, Any] | None = None
+    if run_spec.pool_type == "pure_random":
+        hill_fit = fit_hill_saturation_curve(
+            [float(m["epoch"]) for m in milestones],
+            [float(m["c_total_bpp"]) for m in milestones],
+        )
+    else:
+        window_fit = extract_e_gen_and_window(milestones)
+
+    receipt: dict[str, Any] = {
+        "schema": ARENA_RUN_RECEIPT_SCHEMA,
+        "status": "complete",
+        "run_id": run_spec.run_id,
+        "pool_type": run_spec.pool_type,
+        "run_spec": run_spec.to_dict(),
+        "parameter_counts": param_counts,
+        "optimizer_summary": opt_summary,
+        "training_geometry": {
+            "n_train_sequences": int(n_train_sequences),
+            "world_size": int(ctx.world_size),
+            "per_rank_micro_batch": int(per_rank_micro),
+            "grad_accum_steps": int(grad_accum),
+            "effective_global_batch": int(eff_global_batch),
+            "steps_per_epoch": int(steps_per_epoch),
+            "total_steps": int(total_steps),
+        },
+        "online_guardrail": {
+            "threshold_bits": ONLINE_DELTA_CAL_GUARDRAIL,
+            "max_delta_cal_observed": float(max_delta_cal_observed),
+            "guardrail_violated": bool(max_delta_cal_observed > ONLINE_DELTA_CAL_GUARDRAIL),
+        },
+        "milestones": milestones,
+        "final_milestone": milestones[-1] if milestones else None,
+        "hill_saturation_fit": hill_fit,
+        "generalization_window_fit": window_fit,
+        "wall_sec": round(time.perf_counter() - t_run_start, 3),
+        "completed_utc": _now_utc_iso(),
+    }
+    assert_no_forbidden_infra_strings(receipt, label="arena_run_receipt")
+
+    if ctx.rank == 0:
+        if lease_manager is not None and active_lease is not None and not lease_manager.verify_ownership(active_lease):
+            raise RuntimeError(f"Lost lease ownership before publishing receipt for {run_spec.run_id}")
+        atomic_write_json_with_sha256(receipt_path, receipt)
+        if not keep_checkpoint and ckpt_path.exists():
+            ckpt_path.unlink(missing_ok=True)
+        if live_path.exists():
+            live_path.unlink(missing_ok=True)
+            live_path.with_name(f"{live_path.name}.sha256").unlink(missing_ok=True)
+
+    if ctx.is_distributed:
+        dist.barrier()
+    return receipt
+
+
+__all__ = [
+    "build_arena_optimizer",
+    "compute_arena_training_loss",
+    "execute_arena_run",
+    "is_arena_run_completed",
+    "resolve_step_objective_phase",
+    "sample_masked_sequence_batch",
+]
