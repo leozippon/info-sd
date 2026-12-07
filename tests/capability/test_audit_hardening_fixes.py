@@ -76,7 +76,10 @@ from src.capability.panmodal_arena.megacorpus import (  # noqa: E402
     write_sequence_megacorpus_shard,
     write_struct3d_megacorpus_shard,
 )
-from src.capability.panmodal_arena.spec import ARENA_RUN_RECEIPT_SCHEMA  # noqa: E402
+from src.capability.panmodal_arena.spec import (  # noqa: E402
+    ACTIVE_ISD_CANDIDATE_FAMILIES,
+    ARENA_RUN_RECEIPT_SCHEMA,
+)
 from src.capability.provenance import (  # noqa: E402
     collect_runtime_provenance,
     verify_run_id_config_integrity,
@@ -649,11 +652,12 @@ def test_bug2c_pure_seq_geometric_probes_homolog_near_identity_exclusion_and_per
         }
 
     # Case A: short 120-epoch pure-random run -> `sat3600_missing=True`, `c_inf_per_p_total=None`
+    active_isd_fam = ACTIVE_ISD_CANDIDATE_FAMILIES[-1]
     sum_short = arena_summarizer.summarize_arena_receipts(
         [
             _mk_pr_rec("pr_sota_short", "sota_hyplm_esmc", 120, 0.65),
             _mk_syn_rec("syn_sota", "sota_hyplm_esmc", 0.30, 0.35, 0.40, 0.42),
-            _mk_syn_rec("syn_isd", "isd_flash_trimodal_looped_engram_se3_flow", 0.36, 0.45, 0.48, 0.51),
+            _mk_syn_rec("syn_isd", active_isd_fam, 0.36, 0.45, 0.48, 0.51),
         ]
     )
     assert sum_short["pure_random_supply_calibration"]["sota_hyplm_esmc"]["sat3600_missing"] is True
@@ -667,7 +671,7 @@ def test_bug2c_pure_seq_geometric_probes_homolog_near_identity_exclusion_and_per
         "track_e_throughput",
     }
     by_lbl = {r["arch_label"]: r for r in sum_short["overall_leaderboard"]}
-    assert by_lbl["isd_flash_trimodal_looped_engram_se3_flow"]["beats_all_sota_gatekeepers_on_core_tracks"] is True
+    assert by_lbl[active_isd_fam]["beats_all_sota_gatekeepers_on_core_tracks"] is True
     assert by_lbl["sota_hyplm_esmc"]["beats_all_sota_gatekeepers_on_core_tracks"] is False
 
     # Case B: 3,600-epoch `sat3600` pure-random run -> `sat3600_missing=False`, finite `c_inf_per_p_total`

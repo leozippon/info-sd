@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sys
 from typing import Any
 
 import numpy as np
@@ -13,15 +14,24 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from scripts.capability.panmodal_arena.run_step1_arena import main as run_arena_cli
-from scripts.capability.panmodal_arena.summarize_step1_arena import main as summarize_arena_cli
-from src.capability.panmodal_arena import (
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.capability.panmodal_arena.run_step1_arena import main as run_arena_cli  # noqa: E402
+from scripts.capability.panmodal_arena.summarize_step1_arena import (  # noqa: E402
+    main as summarize_arena_cli,
+    summarize_arena_receipts,
+)
+from src.capability.panmodal_arena import (  # noqa: E402
     ACTIVE_ISD_CANDIDATE_FAMILIES,
     ALL_ACTIVE_ARENA_FAMILIES,
     ALL_ARENA_FAMILIES,
+    ARENA_RUN_RECEIPT_SCHEMA,
     ARENA_SUMMARY_SCHEMA,
     ISD_CANDIDATE_FAMILIES,
     PRUNED_ISD_CANDIDATE_FAMILIES,
+    ROUND2_FLASH_ISD_CANDIDATE_FAMILIES,
     PanModalArenaModel,
     SE3ContinuousReader,
     SE3FlashFlowHead,
@@ -30,6 +40,7 @@ from src.capability.panmodal_arena import (
     SOTA_GATEKEEPER_FAMILIES,
     build_arena_optimizer,
     build_canonical_se3_flow_targets,
+    build_step1_arena_queue_specs,
     build_toy_arena_spec,
     compute_arena_training_loss,
     count_arena_parameters,
@@ -42,9 +53,10 @@ from src.capability.panmodal_arena import (
     sample_masked_sequence_batch,
     solve_arena_scale,
 )
-from src.capability.panmodal_arena.spec import MASK_AA_ID
-from src.capability.synthetic_pool.dataset import PureRandomMultiTrackDataset, SyntheticPoolStore
-from src.capability.synthetic_pool.evaluation import SyntheticEvalSuite
+from src.capability.panmodal_arena.spec import MASK_AA_ID, PAD_AA_ID  # noqa: E402
+from src.capability.provenance import canonical_config_snapshot_and_sha256  # noqa: E402
+from src.capability.synthetic_pool.dataset import PureRandomMultiTrackDataset, SyntheticPoolStore  # noqa: E402
+from src.capability.synthetic_pool.evaluation import SyntheticEvalSuite  # noqa: E402
 
 torch.set_num_threads(2)
 
@@ -163,17 +175,47 @@ def _build_mini_synthetic_pool_fixture(pool_dir: Path) -> Path:
 
 
 def test_solve_arena_scale_hits_iso_p_total_within_3pct() -> None:
-    """Every active & legacy architecture across `2m / 8m / 35m / 150m` matches `target_p_total` within ±3%."""
+    """Every active & legacy architecture across `2m / 8m / 35m / 150m` matches `target_p_total` within tolerance."""
     assert len(SOTA_GATEKEEPER_FAMILIES) == 5
-    assert len(ACTIVE_ISD_CANDIDATE_FAMILIES) == 4
+    assert len(ACTIVE_ISD_CANDIDATE_FAMILIES) == 3
+    assert ACTIVE_ISD_CANDIDATE_FAMILIES == (
+        "isd_bifurcated_flash_se3_flow",
+        "isd_bifurcated_trimodal_flash_se3_flow",
+        "isd_bifurcated_trimodal_looped_engram_se3_flow",
+    )
+    assert len(ROUND2_FLASH_ISD_CANDIDATE_FAMILIES) == 4
+    assert all(f in PRUNED_ISD_CANDIDATE_FAMILIES for f in ROUND2_FLASH_ISD_CANDIDATE_FAMILIES)
     assert ISD_CANDIDATE_FAMILIES == ACTIVE_ISD_CANDIDATE_FAMILIES
-    assert len(ALL_ACTIVE_ARENA_FAMILIES) == 9
-    assert len(PRUNED_ISD_CANDIDATE_FAMILIES) == 7
-    assert len(ALL_ARENA_FAMILIES) == 16
+    assert len(ALL_ACTIVE_ARENA_FAMILIES) == 8
+    assert len(PRUNED_ISD_CANDIDATE_FAMILIES) == 11
+    assert len(ALL_ARENA_FAMILIES) == 19
 
-    for fam in ACTIVE_ISD_CANDIDATE_FAMILIES:
+    for fam in ACTIVE_ISD_CANDIDATE_FAMILIES + ROUND2_FLASH_ISD_CANDIDATE_FAMILIES:
         assert default_arena_objective_for_family(fam, pool_type="synthetic") == "mlm_15"
         assert default_arena_objective_for_family(fam, pool_type="natural") == "mlm_15"
+
+    # Historical SOTA Gatekeeper Step-1 SHA-256 hashes MUST remain 100% unchanged for existing receipt reuse
+    expected_sota_hashes = {
+        "step1_purerand_2m_sat3600_sota_hyplm_esmc_mlm_15": "36079ea91a3c0b86971894618aee674f18fe070cfac7ba5ccd9807b0bf23b460",
+        "step1_purerand_2m_sat3600_sota_aido_moe_mlm_15": "13957221e456040500194854727f47a3ecb0eddb84d6d867bc4db1a37989d35f",
+        "step1_purerand_2m_sat3600_sota_prosst_saprot_mlm_15": "a8b060db7e66f012d8202f3f5037df5f2ab6bd0a6ff9c2bcd28f3312d5fe5924",
+        "step1_purerand_2m_sat3600_sota_dplm2_esm3_mlm_15": "0fb76f53063a5495e3db8872fb23f57c8be9359dcf879a231ebdb3877d023402",
+        "step1_purerand_2m_sat3600_sota_profluent_e1_mlm_15": "83e22db9c573f56fcd5b9c5e81b17a7b95f6d773947182f0c337844287dda622",
+        "step1_syn100m_35m_sota_hyplm_esmc_mlm_15": "08205b08709317ae5befbc46d740855d0eff62de4f17f0082351f47463777ee4",
+        "step1_syn100m_35m_sota_aido_moe_mlm_15": "88daec1f97b25bffbbf15f8d7f511f6881ea7b8b297d29257b5572ec67f794d3",
+        "step1_syn100m_35m_sota_prosst_saprot_mlm_15": "5205ba532a455a2801e6b82575e4fc4f3d970137d6e09a86618c239ae8cc6c2a",
+        "step1_syn100m_35m_sota_dplm2_esm3_two_stage": "e7da8cb78c896ae9131da8cb4fb5a13783745042ec0a6c706b7e9ffdb9f32369",
+        "step1_syn100m_35m_sota_profluent_e1_mlm_15": "dc442a08d1bffe4fdad26143fecdcecd1465b76a8505ed253db1af8a6a371770",
+        "step1_syn100m_35m_iso_active_sota_aido_moe_iso_active_mlm_15": "890e5cf67362d03f77542f32a9641ead63f1065ad904732425e7c4187158a096",
+    }
+    step1_q = build_step1_arena_queue_specs()
+    assert len({r.run_id for r in step1_q}) == len(step1_q) == 17
+    for r in step1_q:
+        if r.model_spec.arch_family in SOTA_GATEKEEPER_FAMILIES:
+            _, cfg_sha = canonical_config_snapshot_and_sha256(r)
+            assert cfg_sha == expected_sota_hashes[r.run_id]
+        elif r.model_spec.arch_family == "isd_bifurcated_trimodal_looped_engram_se3_flow":
+            assert r.engram_weight_decay == pytest.approx(0.01)
 
     for tier, target in (("2m", 2_000_000), ("8m", 8_000_000), ("35m", 35_000_000), ("150m", 150_000_000)):
         for fam in ALL_ARENA_FAMILIES:
@@ -182,8 +224,25 @@ def test_solve_arena_scale_hits_iso_p_total_within_3pct() -> None:
             assert spec.n_heads % 2 == 0
             brk = exact_arena_param_breakdown(spec)
             rel_err = abs(brk["P_total"] - target) / float(target)
-            assert rel_err <= 0.03, f"{fam} @ {tier}: P_total={brk['P_total']} ({rel_err:.2%})"
-            if fam in (
+            if fam in ACTIVE_ISD_CANDIDATE_FAMILIES:
+                assert rel_err <= 0.005, f"{fam} @ {tier}: P_total={brk['P_total']} ({rel_err:.3%} > 0.5%)"
+                assert spec.lambda_flow == pytest.approx(0.12)
+                assert spec.lambda_contact == pytest.approx(0.05)
+                assert spec.lambda_burial == pytest.approx(0.03)
+                assert spec.lambda_final_burial == pytest.approx(0.02)
+                if tier in ("35m", "150m"):
+                    assert spec.d_model >= 448, f"{fam} @ {tier} d_model={spec.d_model} < 448"
+                if tier == "35m":
+                    assert 13 <= spec.n_layers <= 15
+            else:
+                assert rel_err <= 0.03, f"{fam} @ {tier}: P_total={brk['P_total']} ({rel_err:.2%})"
+
+            if fam == "isd_bifurcated_trimodal_looped_engram_se3_flow":
+                eng_frac = brk["P_engram_tables"] / float(brk["P_total"])
+                act_frac = brk["P_active"] / float(brk["P_total"])
+                assert 0.09 <= eng_frac <= 0.11, f"{fam} @ {tier} engram_frac={eng_frac:.3f}"
+                assert act_frac >= 0.89, f"{fam} @ {tier} act_frac={act_frac:.3f}"
+            elif fam in (
                 "isd_flash_looped_engram_se3_flow",
                 "isd_flash_trimodal_looped_engram_se3_flow",
                 "isd_engram_looped_gated_se3_flowformer",
@@ -193,7 +252,17 @@ def test_solve_arena_scale_hits_iso_p_total_within_3pct() -> None:
             elif fam == "isd_compact_engram_se3_flow":
                 eng_frac = brk["P_engram_tables"] / float(brk["P_total"])
                 assert 0.14 <= eng_frac <= 0.22
-            if fam in ("isd_flash_se3_knn_flow", "isd_flash_trimodal_se3_flow", "isd_looped_gated_se3_flowformer") and tier in ("35m", "150m"):
+            if (
+                fam
+                in (
+                    "isd_bifurcated_flash_se3_flow",
+                    "isd_bifurcated_trimodal_flash_se3_flow",
+                    "isd_flash_se3_knn_flow",
+                    "isd_flash_trimodal_se3_flow",
+                    "isd_looped_gated_se3_flowformer",
+                )
+                and tier in ("35m", "150m")
+            ):
                 trunk_frac = brk["P_trunk"] / float(brk["P_total"])
                 assert trunk_frac >= 0.96, f"{fam} @ {tier} trunk_frac={trunk_frac:.4f} < 0.96"
 
@@ -342,9 +411,13 @@ def test_one_step_hybrid_muon_training_all_active_architectures() -> None:
             device=torch.device("cpu"),
         )
         assert opt_meta["n_params_muon"] > 0
+        if fam == "isd_bifurcated_trimodal_looped_engram_se3_flow":
+            assert opt_meta["eff_engram_lr"] == pytest.approx(1.5e-3)
+            assert opt_meta["eff_engram_weight_decay"] == pytest.approx(0.01)
 
         before = {n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
         opt.zero_grad(set_to_none=True)
+        use_pre_sampled = spec.uses_flash_cross_homolog and not spec.is_bifurcated_flash2_isd_candidate
         loss, metrics = compute_arena_training_loss(
             model,
             targets_aa=tgt,
@@ -353,9 +426,9 @@ def test_one_step_hybrid_muon_training_all_active_architectures() -> None:
             coords_xyz=xyz,
             local_geom=loc,
             z1_targets=z1,
-            homolog_ids=hom[:, :2, :],
-            homolog_valid=hom_v[:, :2],
-            homolog_pre_sampled=spec.uses_flash_cross_homolog,
+            homolog_ids=hom[:, :2, :] if use_pre_sampled else hom,
+            homolog_valid=hom_v[:, :2] if use_pre_sampled else hom_v,
+            homolog_pre_sampled=use_pre_sampled,
             precision="fp32",
             is_distributed=True,
         )
@@ -377,6 +450,12 @@ def test_one_step_hybrid_muon_training_all_active_architectures() -> None:
             ), f"w_knn_out stuck at 0 on {fam}"
             assert metrics["loss_flow"] > 0.0, f"SE3FlashFlowHead loss did not activate on {fam}"
             assert metrics["loss_contact"] > 0.0, f"BiophysicalAuxHead contact loss did not activate on {fam}"
+            if spec.is_bifurcated_flash2_isd_candidate:
+                assert metrics["loss_final_burial"] > 0.0, f"final_burial_head loss did not activate on {fam}"
+                assert model.final_burial_head is not None
+                assert not torch.equal(
+                    before["final_burial_head.weight"], model.final_burial_head.weight.detach()
+                )
             if spec.uses_flash_cross_homolog:
                 assert model.cross_homolog_layers is not None
                 assert any(not torch.all(xl.gate == 0.0) for xl in model.cross_homolog_layers), (
@@ -562,18 +641,18 @@ def test_hill_curve_fit_and_end_to_end_queue_and_summary_cli(tmp_path: Path) -> 
     expected_emem = true_e50 * ((0.05 / 0.95) ** (1.0 / true_gamma))
     assert abs(fit["e_mem_epochs"] - expected_emem) / expected_emem < 0.03
 
-    # Build canonical Step-1 Flash-2 queue JSON via CLI
+    # Build canonical Step-1 Round-3 Bifurcated Flash-2 queue JSON via CLI
     full_q_path = tmp_path / "canonical_step1_queue.json"
     assert run_arena_cli(["--build-queue-json", str(full_q_path)]) == 0
     full_q_doc = json.loads(full_q_path.read_text(encoding="utf-8"))
-    # 9 deep-saturation 2M pure_random (5 SOTA + 4 Flash-2 ISD) + 10 synthetic 35M (5 SOTA + iso_active + 4 Flash-2 ISD) = 19 runs
-    assert full_q_doc["n_runs"] == 19
+    # 8 deep-saturation 2M pure_random (5 SOTA + 3 Bifurcated ISD) + 9 synthetic 35M (5 SOTA + iso_active + 3 Bifurcated ISD) = 17 runs
+    assert full_q_doc["n_runs"] == 17
 
-    # Execute a tiny 4-run mini-queue (1 SOTA + 1 Flash-2 ISD across pure_random & synthetic) and summarize
+    # Execute a mini-queue (1 SOTA + 1 Round-3 Bifurcated ISD across pure_random & synthetic) and summarize
     _build_mini_synthetic_pool_fixture(tmp_path)
     out_dir = tmp_path / "arena_out"
     mini_runs = []
-    for fam in ("sota_hyplm_esmc", "isd_flash_trimodal_looped_engram_se3_flow"):
+    for fam in ("sota_hyplm_esmc", "isd_bifurcated_trimodal_looped_engram_se3_flow"):
         toy = build_toy_arena_spec(fam, d_model=64, n_heads=4, n_layers=4, d_ff=128)
         mini_runs.append(
             {
@@ -642,6 +721,242 @@ def test_hill_curve_fit_and_end_to_end_queue_and_summary_cli(tmp_path: Path) -> 
     assert s_doc["counts"]["n_total_receipts"] == 4
     assert len(s_doc["overall_leaderboard"]) == 2
     assert "delta_h_univ_cal" in s_doc["isd_vs_sota_head_to_head"]
+
+
+def test_round3_bifurcated_gradients_per_row_homologs_thermal_jitter_and_summarizer() -> None:
+    """Verify Round-3 bifurcated gradient isolation, per-row 0-homolog zeroing, thermal jitter, & summarizer."""
+    torch.manual_seed(202612)
+    bsz, seq_len = 6, 32
+    seq = torch.randint(0, 20, (bsz, seq_len))
+    seq[:, 4:7] = MASK_AA_ID
+    valid = torch.ones((bsz, seq_len), dtype=torch.bool)
+    xyz = torch.randn(bsz, seq_len, 3) * 6.5
+    ncaco = xyz.unsqueeze(2) + torch.tensor(
+        [[[-1.4, 0.0, 0.0], [0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [1.5, 1.2, 0.0]]],
+        dtype=torch.float32,
+    )
+    loc = torch.randn(bsz, seq_len, 3)
+    hom = torch.randint(0, 20, (bsz, 4, seq_len))
+    hom[:, :, -4:] = PAD_AA_ID
+
+    # Mixed homolog validity: rows 0, 2, 4 have 0 homologs; rows 1, 3, 5 have 1, 2, 4 homologs
+    hom_v_mixed = torch.zeros((bsz, 4), dtype=torch.bool)
+    hom_v_mixed[1, :1] = True
+    hom_v_mixed[3, :2] = True
+    hom_v_mixed[5, :4] = True
+
+    sm_mixed_3d = torch.zeros((bsz, seq_len), dtype=torch.bool)
+    sm_mixed_3d[3:, :] = True  # rows 0..2 are 0%-coord pure-seq; rows 3..5 are 100%-coord
+    sm_full_3d = torch.ones((bsz, seq_len), dtype=torch.bool)
+
+    for fam in ACTIVE_ISD_CANDIDATE_FAMILIES:
+        spec = build_toy_arena_spec(fam, d_model=64, n_heads=4, n_layers=6, d_ff=128)
+        model = PanModalArenaModel(spec)
+        assert isinstance(model.flow_head, SE3FlashFlowHead)
+        assert len(model.flow_head.blocks) == 1
+        assert model.flow_head.dropout == pytest.approx(0.10)
+        assert model.mid_norm is not None
+        assert model.final_burial_head is not None
+        assert model.mid_highway_gate is not None
+        assert torch.allclose(model.mid_highway_gate, torch.full_like(model.mid_highway_gate, 0.15))
+
+        # 1) Bifurcated flow_head & aux_head gradient isolation:
+        #    `flow_head` and `aux_head` contact loss give 0.0 gradient into `out.h_final` and upper readout blocks,
+        #    while giving non-zero gradient into `out.h_mid`!
+        model.train()
+        model.zero_grad(set_to_none=True)
+        out_tr = model(seq, valid, coords_xyz=xyz, local_geom=loc, struct_mask=sm_mixed_3d)
+        assert out_tr.h_mid is not None
+        assert out_tr.has_gt_3d is not None and out_tr.active_3d_input is not None
+        out_tr.h_mid.retain_grad()
+        out_tr.h_final.retain_grad()
+
+        h_flow_train = model.get_flow_conditioning(out_tr, for_training=True)
+        h_flow_eval = model.get_flow_conditioning(out_tr, for_training=False)
+        assert torch.allclose(h_flow_train, h_flow_eval, atol=1e-7)
+
+        assert model.aux_head is not None
+        cf_det = model.aux_head.extract_contact_factors(model.get_aux_conditioning(out_tr).detach())
+        flow_loss, flow_val = model.flow_head.compute_loss(
+            h_flow_train,
+            xyz,
+            has_gt_3d=out_tr.has_gt_3d,
+            active_3d_input=out_tr.active_3d_input,
+            contact_factors=cf_det,
+        )
+        assert flow_val > 0.0
+        flow_loss.backward()
+
+        assert out_tr.h_final.grad is None or float(out_tr.h_final.grad.abs().max().item()) == 0.0, (
+            f"flow_head leaked gradient into h_final on {fam}"
+        )
+        assert out_tr.h_mid.grad is not None and float(out_tr.h_mid.grad.abs().sum().item()) > 0.0, (
+            f"flow_head failed to deliver 0.05x gradient to h_mid on {fam}"
+        )
+        # Upper readout block (blocks[-1]) must receive 0.0 gradient from flow_loss alone
+        for p_top in model.blocks[-1].parameters():
+            assert p_top.grad is None or float(p_top.grad.abs().max().item()) == 0.0
+
+        # Check aux_head contact loss isolation (`0.0` gradient into `h_final`, non-zero into `h_mid`)
+        model.zero_grad(set_to_none=True)
+        out_aux = model(seq, valid, coords_xyz=xyz, local_geom=loc, struct_mask=sm_mixed_3d)
+        assert out_aux.h_mid is not None and out_aux.has_gt_3d is not None and out_aux.active_3d_input is not None
+        out_aux.h_mid.retain_grad()
+        out_aux.h_final.retain_grad()
+        c_loss, b_mid, b_fin, _ = model.aux_head.compute_bifurcated_loss(
+            out_aux.h_mid,
+            out_aux.h_final,
+            model.final_burial_head,
+            xyz,
+            out_aux.has_gt_3d,
+            supervise_res_mask=(~out_aux.active_3d_input),
+            long_range_emphasis=True,
+        )
+        assert float(b_mid.item()) > 0.0 and float(b_fin.item()) > 0.0
+        c_loss.backward()
+        assert out_aux.h_final.grad is None or float(out_aux.h_final.grad.abs().max().item()) == 0.0
+        assert out_aux.h_mid.grad is not None and float(out_aux.h_mid.grad.abs().sum().item()) > 0.0
+
+        # 2) Thermal jitter: exact 0.0 A deterministic in `eval()`, non-zero thermal jitter in `train()`
+        assert isinstance(model.se3_reader, SE3FlashKNNReader)
+        with torch.no_grad():
+            model.se3_reader.se3_node_gate.fill_(0.4)
+            for kb in model.se3_reader.knn_mp_layers:
+                kb.w_knn_out.weight.normal_(0.0, 0.05)
+
+        model.eval()
+        o_ev1 = model(seq, valid, coords_xyz=xyz, local_geom=loc, struct_mask=sm_full_3d)
+        o_ev2 = model(seq, valid, coords_xyz=xyz, local_geom=loc, struct_mask=sm_full_3d)
+        assert torch.equal(o_ev1.aa_logits, o_ev2.aa_logits), f"Non-deterministic eval() on {fam}"
+        o_ev_nc1 = model(seq, valid, coords_ncaco=ncaco, local_geom=loc, struct_mask=sm_full_3d)
+        o_ev_nc2 = model(seq, valid, coords_ncaco=ncaco, local_geom=loc, struct_mask=sm_full_3d)
+        assert torch.equal(o_ev_nc1.aa_logits, o_ev_nc2.aa_logits)
+
+        model.train()
+        n_tr1, pk1, _, _ = model.se3_reader(valid_mask=valid, coords_xyz=xyz, local_geom=loc, struct_mask=sm_full_3d)
+        n_tr2, pk2, _, _ = model.se3_reader(valid_mask=valid, coords_xyz=xyz, local_geom=loc, struct_mask=sm_full_3d)
+        assert n_tr1 is not None and n_tr2 is not None and pk1 is not None and pk2 is not None
+        assert not torch.allclose(n_tr1, n_tr2), f"Thermal jitter did not activate in train() on {fam}"
+        assert not torch.allclose(pk1.knn_edge_feat, pk2.knn_edge_feat)
+        n_nc1, _, _, _ = model.se3_reader(valid_mask=valid, coords_ncaco=ncaco, struct_mask=sm_full_3d)
+        n_nc2, _, _, _ = model.se3_reader(valid_mask=valid, coords_ncaco=ncaco, struct_mask=sm_full_3d)
+        assert n_nc1 is not None and n_nc2 is not None and not torch.allclose(n_nc1, n_nc2)
+
+        # 3) Per-row homolog 0-homolog exact zeroing & 0 NaNs (both eval & train backward)
+        if spec.uses_flash_cross_homolog:
+            assert model.cross_homolog_layers is not None
+            with torch.no_grad():
+                for xl in model.cross_homolog_layers:
+                    xl.o_proj.weight.normal_(0.0, 0.15)
+                    xl.gate.fill_(0.75)
+
+            model.eval()
+            out_pure_sub = model(seq[[0, 2, 4]], valid[[0, 2, 4]])
+            out_cond_all = model(seq, valid, homolog_ids=hom, homolog_valid=hom_v_mixed)
+            assert torch.isfinite(out_cond_all.aa_logits).all()
+            assert torch.allclose(out_cond_all.aa_logits[[0, 2, 4]], out_pure_sub.aa_logits, atol=1e-6), (
+                f"0-homolog rows leaked non-zero cross-attention residual on {fam}"
+            )
+            out_pure_other = model(seq[[1, 3, 5]], valid[[1, 3, 5]])
+            assert not torch.allclose(out_cond_all.aa_logits[[1, 3, 5]], out_pure_other.aa_logits, atol=1e-4)
+
+            model.train()
+            model.zero_grad(set_to_none=True)
+            out_tr_hom = model(
+                seq,
+                valid,
+                homolog_ids=hom,
+                homolog_valid=torch.ones((bsz, 4), dtype=torch.bool),
+                homolog_pre_sampled=False,
+            )
+            assert torch.isfinite(out_tr_hom.aa_logits).all()
+            out_tr_hom.aa_logits.sum().backward()
+            for p_name, p in model.named_parameters():
+                if p.grad is not None:
+                    assert torch.isfinite(p.grad).all(), f"NaN/Inf grad in {p_name} on {fam}"
+            assert any(
+                xl.gate.grad is not None and float(xl.gate.grad.abs().sum().item()) > 0.0
+                for xl in model.cross_homolog_layers
+            )
+
+        # 4) CompactEngram 25% token masking + 0.15 output dropout in train(), exact determinism in eval()
+        if spec.uses_engram:
+            assert model.compact_engram is not None
+            assert model.compact_engram.token_mask_prob == pytest.approx(0.25)
+            assert model.compact_engram.output_dropout == pytest.approx(0.15)
+            h_dummy = torch.randn(bsz, seq_len, spec.d_model)
+            model.eval()
+            e_ev1 = model.compact_engram(h_dummy, seq, valid)
+            e_ev2 = model.compact_engram(h_dummy, seq, valid)
+            assert torch.equal(e_ev1, e_ev2)
+            model.train()
+            e_tr1 = model.compact_engram(h_dummy, seq, valid)
+            e_tr2 = model.compact_engram(h_dummy, seq, valid)
+            assert not torch.allclose(e_tr1, e_tr2)
+
+    # 5) `summarize_step1_arena.py` compatibility across ALL 3 new `isd_bifurcated_*` families
+    #    (plus automatic exclusion of pruned Round-2 `isd_flash_*` unless `include_pruned_round1=True`)
+    mock_receipts: list[dict[str, Any]] = []
+    all_test_fams = ("sota_hyplm_esmc", *ACTIVE_ISD_CANDIDATE_FAMILIES, "isd_flash_trimodal_looped_engram_se3_flow")
+    for idx, fam in enumerate(all_test_fams):
+        is_sota = fam == "sota_hyplm_esmc"
+        mock_receipts.append(
+            {
+                "schema": ARENA_RUN_RECEIPT_SCHEMA,
+                "status": "complete",
+                "run_id": f"pr_sat_{fam}",
+                "pool_type": "pure_random",
+                "parameter_counts": {"P_total": 2_000_000, "P_active": 2_000_000},
+                "run_spec": {"epochs": 3600, "model_spec": {"arch_family": fam, "scale_tier": "2m"}},
+                "milestones": [{"epoch": ep, "c_total_bpp": 0.75 * (ep / 3600.0)} for ep in (900, 1800, 2700, 3600)],
+            }
+        )
+        fin = {
+            "epoch": 24,
+            "delta_h_univ_cal": 1.25 if is_sota else (1.33 + 0.01 * idx),
+            "Delta_cal": 0.002,
+            "lr_contact_p_at_l": 0.11 if is_sota else (0.14 + 0.005 * idx),
+            "lr_contact_auroc": 0.76 if is_sota else 0.81,
+            "final_burial_r2": 0.58 if is_sota else 0.65,
+            "peak_burial_r2": 0.59 if is_sota else 0.66,
+            "erasure_drop": 0.01,
+            "ddg_unseen_spearman": 0.67 if is_sota else 0.70,
+            "ddg_seen_spearman": 0.72 if is_sota else 0.75,
+            "b_ext_3d_cal": None if is_sota else 0.085,
+            "b_ext_homolog_cal": 0.24 if "trimodal" in fam else None,
+            "flow_pairwise_dist_r2": None if is_sota else 0.36,
+            "flow_kabsch_rmsd_angstrom": None if is_sota else 4.2,
+        }
+        mock_receipts.append(
+            {
+                "schema": ARENA_RUN_RECEIPT_SCHEMA,
+                "status": "complete",
+                "run_id": f"syn_35m_{fam}",
+                "pool_type": "synthetic",
+                "wall_sec": 120.0,
+                "training_geometry": {"total_steps": 300, "effective_global_batch": 256},
+                "parameter_counts": {"P_total": 35_000_000, "P_active": 35_000_000},
+                "online_guardrail": {"max_delta_cal_observed": 0.002, "guardrail_violated": False},
+                "run_spec": {"objective": "mlm_15", "model_spec": {"arch_family": fam, "scale_tier": "35m"}},
+                "milestones": [fin],
+                "final_milestone": fin,
+            }
+        )
+
+    summary_active = summarize_arena_receipts(mock_receipts, include_pruned_round1=False)
+    assert summary_active["counts"]["expected_isd_families"] == list(ACTIVE_ISD_CANDIDATE_FAMILIES)
+    assert summary_active["counts"]["n_pruned_round1_receipts_excluded"] == 2
+    by_lbl = {r["arch_label"]: r for r in summary_active["overall_leaderboard"]}
+    assert set(by_lbl.keys()) == {"sota_hyplm_esmc", *ACTIVE_ISD_CANDIDATE_FAMILIES}
+    for fam in ACTIVE_ISD_CANDIDATE_FAMILIES:
+        assert by_lbl[fam]["cohort"] == "isd_candidate"
+        assert by_lbl[fam]["sat3600_missing"] is False
+        assert by_lbl[fam]["beats_all_sota_gatekeepers_on_core_tracks"] is True
+
+    summary_with_pruned = summarize_arena_receipts(mock_receipts, include_pruned_round1=True)
+    assert "isd_flash_trimodal_looped_engram_se3_flow" in {
+        r["arch_label"] for r in summary_with_pruned["overall_leaderboard"]
+    }
 
 
 if __name__ == "__main__":

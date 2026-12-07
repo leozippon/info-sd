@@ -1188,10 +1188,11 @@ def evaluate_synthetic_probes_contacts_and_flow_ddp(
         c_logits_flow: torch.Tensor | None = None
         c_factors_flow: torch.Tensor | None = None
         if raw_model.aux_head is not None:
-            c_logits_flow = raw_model.aux_head.predict_contact_logits(out.h_final.detach())
+            h_aux_eval = raw_model.get_aux_conditioning(out).detach()
+            c_logits_flow = raw_model.aux_head.predict_contact_logits(h_aux_eval)
             if isinstance(raw_model.flow_head, SE3FlashFlowHead):
                 with ac_ctx:
-                    c_factors_flow = raw_model.aux_head.extract_contact_factors(out.h_final.detach())
+                    c_factors_flow = raw_model.aux_head.extract_contact_factors(h_aux_eval)
             zs_mat = c_logits_flow.detach().cpu().numpy().astype(np.float16)
             for b_i, s_idx in enumerate(idxs.tolist()):
                 local_zs_contacts.append((int(s_idx), zs_mat[b_i]))
@@ -1201,10 +1202,11 @@ def evaluate_synthetic_probes_contacts_and_flow_ddp(
 
         # 16-step Euler Flow Matching 3D reconstruction on Pure-Sequence trunk states (0% input coords!)
         if raw_model.flow_head is not None and view_unseen_fold.x_cont is not None:
+            h_flow_eval = raw_model.get_flow_conditioning(out, for_training=False)
             if isinstance(raw_model.flow_head, SE3FlashFlowHead):
                 with ac_ctx:
                     xyz_pred_t, _ = raw_model.flow_head.sample_euler_3d(
-                        out.h_final,
+                        h_flow_eval,
                         valid_t,
                         contact_factors=c_factors_flow,
                         sequence_indices=idxs.tolist(),
@@ -1213,7 +1215,7 @@ def evaluate_synthetic_probes_contacts_and_flow_ddp(
                     )
             else:
                 xyz_pred_t, _ = raw_model.flow_head.sample_euler_3d(
-                    out.h_final,
+                    h_flow_eval,
                     valid_t,
                     contact_logits=c_logits_flow,
                     sequence_indices=idxs.tolist(),
@@ -1869,10 +1871,11 @@ def evaluate_natural_panmodal_milestone(
                 c_logits_dom: torch.Tensor | None = None
                 c_factors_dom: torch.Tensor | None = None
                 if raw_model.aux_head is not None:
-                    c_logits_dom = raw_model.aux_head.predict_contact_logits(out_pure.h_final.detach())
+                    h_aux_dom = raw_model.get_aux_conditioning(out_pure).detach()
+                    c_logits_dom = raw_model.aux_head.predict_contact_logits(h_aux_dom)
                     if isinstance(raw_model.flow_head, SE3FlashFlowHead):
                         with ac_ctx:
-                            c_factors_dom = raw_model.aux_head.extract_contact_factors(out_pure.h_final.detach())
+                            c_factors_dom = raw_model.aux_head.extract_contact_factors(h_aux_dom)
                     zs_c = c_logits_dom[0].detach().cpu().numpy()
                 else:
                     zs_c = _apc_cosine_contact_matrix(h_fin)
@@ -1892,10 +1895,11 @@ def evaluate_natural_panmodal_milestone(
                 }
 
                 if raw_model.flow_head is not None and int(cb_mask.sum()) >= 8:
+                    h_flow_dom = raw_model.get_flow_conditioning(out_pure, for_training=False)
                     if isinstance(raw_model.flow_head, SE3FlashFlowHead):
                         with ac_ctx:
                             xp_t, _ = raw_model.flow_head.sample_euler_3d(
-                                out_pure.h_final,
+                                h_flow_dom,
                                 val_t,
                                 contact_factors=c_factors_dom,
                                 sequence_indices=[d_idx],
@@ -1904,7 +1908,7 @@ def evaluate_natural_panmodal_milestone(
                             )
                     else:
                         xp_t, _ = raw_model.flow_head.sample_euler_3d(
-                            out_pure.h_final,
+                            h_flow_dom,
                             val_t,
                             contact_logits=c_logits_dom,
                             sequence_indices=[d_idx],

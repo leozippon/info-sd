@@ -139,6 +139,7 @@ def _is_muon_eligible_arena_param(name: str, param: nn.Parameter) -> bool:
         "z1_head",
         "flow_head",
         "aux_head",
+        "final_burial_head",
         "se3_reader",
         "homolog_injector",
     )
@@ -157,13 +158,17 @@ def build_arena_optimizer(
     peak_lr: float,
     muon_lr: float = 0.02,
     weight_decay: float = 0.01,
-    engram_weight_decay: float = 0.0,
+    engram_weight_decay: float | None = None,
     device: torch.device,
 ) -> tuple[torch.optim.Optimizer, dict[str, Any]]:
     """Build hybrid Muon (Newton-Schulz 5 on 2D dense trunk) + AdamW optimizer."""
     raw = unwrap_arena_model(model)
     spec = raw.spec
     opt_key = str(optimizer_name).strip().lower()
+    if engram_weight_decay is None or float(engram_weight_decay) < 0.0:
+        eff_engram_wd = 0.01 if (spec.is_bifurcated_flash2_isd_candidate and spec.uses_engram) else 0.0
+    else:
+        eff_engram_wd = float(engram_weight_decay)
 
     width_scale = min(1.0, math.sqrt(512.0 / float(max(1, spec.d_model))))
     eff_muon_lr = float(muon_lr) * width_scale
@@ -227,6 +232,7 @@ def build_arena_optimizer(
         "optimizer": opt_key,
         "peak_adamw_lr": float(peak_lr),
         "eff_engram_lr": round(eff_engram_lr, 7),
+        "eff_engram_weight_decay": round(eff_engram_wd, 6),
         "eff_muon_lr": round(eff_muon_lr, 7),
         "eff_muon_core_lr": round(eff_muon_core_lr, 7),
         "n_params_muon": int(sum(p.numel() for p in muon_stem) + sum(p.numel() for p in muon_core)),
@@ -244,7 +250,7 @@ def build_arena_optimizer(
             groups.append(
                 {
                     "params": engram_tables,
-                    "weight_decay": float(engram_weight_decay),
+                    "weight_decay": eff_engram_wd,
                     "lr": eff_engram_lr,
                     "peak_lr": eff_engram_lr,
                 }
@@ -296,7 +302,7 @@ def build_arena_optimizer(
                 "use_muon": False,
                 "lr": eff_engram_lr,
                 "peak_lr": eff_engram_lr,
-                "weight_decay": float(engram_weight_decay),
+                "weight_decay": eff_engram_wd,
             }
         )
     if adamw_decay:
@@ -479,8 +485,8 @@ def compute_arena_training_loss(
             homolog_valid=homolog_valid,
             homolog_pre_sampled=homolog_pre_sampled,
         )
-        # Execute SE3FlashFlowHead inside BF16 autocast so its 2 blocks hit 100% Native BF16 FlashAttention-2
-        # with FULL 1.0x undamped trunk gradient into out.h_final!
+        # Execute SE3FlashFlowHead inside BF16 autocast so its denoiser blocks hit 100% Native BF16 FlashAttention-2
+        # (95%-detached bifurcated 0.05*h_mid + 0.45*h_mid.detach() + 0.50*h_final.detach() for Round-3 candidates).
         if (
             spec.uses_flash_flow_head
             and isinstance(raw.flow_head, SE3FlashFlowHead)
@@ -489,9 +495,11 @@ def compute_arena_training_loss(
             and out.has_gt_3d is not None
             and out.active_3d_input is not None
         ):
-            cf_det = raw.aux_head.extract_contact_factors(out.h_final.detach())
+            h_aux_cond = raw.get_aux_conditioning(out)
+            h_flow_in = raw.get_flow_conditioning(out, for_training=True)
+            cf_det = raw.aux_head.extract_contact_factors(h_aux_cond.detach())
             flash_flow_loss, flash_flow_val = raw.flow_head.compute_loss(
-                out.h_final,
+                h_flow_in,
                 ca_for_targets,
                 has_gt_3d=out.has_gt_3d,
                 active_3d_input=out.active_3d_input,
@@ -541,6 +549,7 @@ def compute_arena_training_loss(
             "loss_flow": 0.0,
             "loss_contact": 0.0,
             "loss_burial": 0.0,
+            "loss_final_burial": 0.0,
         }
 
         if spec.arch_family == "sota_dplm2_esm3" and out.z1_logits is not None and z1_loss_mask is not None and z1_targets is not None:
@@ -559,18 +568,34 @@ def compute_arena_training_loss(
 
         if spec.is_isd_candidate and raw.flow_head is not None and raw.aux_head is not None:
             if ca_for_targets is not None and out.has_gt_3d is not None and out.active_3d_input is not None:
+                b_loss_final = total_loss * 0.0
                 if spec.uses_flash_flow_head:
                     assert flash_flow_loss is not None
                     flow_loss = flash_flow_loss
                     flow_val = flash_flow_val
-                    # Full 1.0x undamped biophysical aux gradients on unconditioned (0%-coord / dropped) residues!
-                    c_loss, b_loss, aux_m = raw.aux_head.compute_loss(
-                        out.h_final,
-                        ca_for_targets,
-                        out.has_gt_3d,
-                        supervise_res_mask=(~out.active_3d_input),
-                        long_range_emphasis=True,
-                    )
+                    if (
+                        spec.is_bifurcated_flash2_isd_candidate
+                        and out.h_mid is not None
+                        and raw.final_burial_head is not None
+                    ):
+                        c_loss, b_loss, b_loss_final, aux_m = raw.aux_head.compute_bifurcated_loss(
+                            out.h_mid,
+                            out.h_final,
+                            raw.final_burial_head,
+                            ca_for_targets,
+                            out.has_gt_3d,
+                            supervise_res_mask=(~out.active_3d_input),
+                            long_range_emphasis=True,
+                        )
+                    else:
+                        # Legacy Round-2 1.0x undamped biophysical aux gradients on out.h_final
+                        c_loss, b_loss, aux_m = raw.aux_head.compute_loss(
+                            out.h_final,
+                            ca_for_targets,
+                            out.has_gt_3d,
+                            supervise_res_mask=(~out.active_3d_input),
+                            long_range_emphasis=True,
+                        )
                 elif spec.uses_flowformer_head:
                     h_flow_in = 0.10 * out.h_final + 0.90 * out.h_final.detach()
                     c_logits_det = raw.aux_head.predict_contact_logits(out.h_final.detach())
@@ -605,10 +630,12 @@ def compute_arena_training_loss(
                     + float(spec.lambda_flow) * flow_loss
                     + float(spec.lambda_contact) * c_loss
                     + float(spec.lambda_burial) * b_loss
+                    + float(spec.lambda_final_burial) * b_loss_final
                 )
                 metrics["loss_flow"] = flow_val
                 metrics["loss_contact"] = aux_m["contact_bce"]
                 metrics["loss_burial"] = aux_m["burial_l1"]
+                metrics["loss_final_burial"] = aux_m.get("final_burial_l1", 0.0)
 
         if is_distributed and raw._ddp_conditional_params:
             # Touch only optional/conditional module parameters so DDP(find_unused_parameters=False) never hangs
@@ -955,7 +982,11 @@ def execute_arena_run(
                 hom_pre_sampled = False
 
                 flash_k_keep: int | None = None
-                if homolog_bank is not None and run_spec.model_spec.uses_flash_cross_homolog:
+                if (
+                    homolog_bank is not None
+                    and run_spec.model_spec.uses_flash_cross_homolog
+                    and not run_spec.model_spec.is_bifurcated_flash2_isd_candidate
+                ):
                     hom_pre_sampled = True
                     p_h_drop = float(run_spec.model_spec.p_homolog_drop)
                     step_rng = np.random.Generator(
