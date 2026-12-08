@@ -1,0 +1,2079 @@
+"""Zero-copy Stage-3 dual-track corpus indexer (Track A zero-leakage vs Track B open-comparable) and WSD plateau bifurcation."""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import tempfile
+from typing import Any
+
+import numpy as np
+
+try:
+    import torch
+    from torch.utils.data import Dataset as _TorchDataset
+except ImportError:  # pragma: no cover - lightweight CPU index nodes without PyTorch
+    torch = None  # type: ignore[assignment]
+
+    class _TorchDataset:  # type: ignore[no-redef]
+        def __class_getitem__(cls, _item: Any) -> Any:
+            return cls
+
+from ..supply_demand.corpus import atomic_write_json_with_sha256, sha256_file
+from ..supply_demand.spec import assert_no_forbidden_infra_strings
+from .megacorpus import (
+    ATOM_ORDER,
+    MEGACORPUS_SEQ_SHARD_SCHEMA,
+    MEGACORPUS_STRUCT3D_SHARD_SCHEMA,
+    SequenceMegacorpusShard,
+    Struct3DMegacorpusShard,
+    decode_tokens_u8,
+    seq_sha256_bytes32,
+)
+from .spec import PAD_AA_ID
+
+TRACK_A_ID: str = "track_a_zero_leakage"
+TRACK_B_ID: str = "track_b_open_comparable"
+
+CORPUS_TRACK_ZERO_LEAKAGE: str = "zero_leakage"
+CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT: str = "open_comparable_complement"
+VALID_CORPUS_TRACKS: tuple[str, str] = (
+    CORPUS_TRACK_ZERO_LEAKAGE,
+    CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT,
+)
+
+ORIGIN_TRACK_A_BASE: str = "track_a_base"
+ORIGIN_TRACK_B_COMPLEMENT: str = "track_b_homolog_complement"
+
+STAGE3_TRACK_A_INDEX_SCHEMA: str = "panmodal_stage3_track_a_zero_leakage_index"
+STAGE3_TRACK_B_INDEX_SCHEMA: str = "panmodal_stage3_track_b_open_comparable_index"
+STAGE3_WSD_BIFURCATION_SCHEMA: str = "panmodal_stage3_wsd_bifurcation_plan"
+STAGE3_FORK_CHECKPOINT_MANIFEST_SCHEMA: str = "panmodal_stage3_wsd_bifurcation_fork_manifest"
+
+TRACK_A_DEFAULT_INDEX_FILENAME: str = "track_a_zero_leakage_index.json"
+TRACK_B_DEFAULT_INDEX_FILENAME: str = "track_b_open_comparable_index.json"
+WSD_BIFURCATION_DEFAULT_FILENAME: str = "stage3_wsd_bifurcation_plan.json"
+WSD_FORK_CHECKPOINT_FILENAME: str = "ckpt_wsd_bifurcation_fork.pt"
+WSD_FORK_MANIFEST_FILENAME: str = "ckpt_wsd_bifurcation_fork_manifest.json"
+
+SEQ_BASE_DIRNAME: str = "seq_shards"
+STRUCT3D_BASE_DIRNAME: str = "struct3d_shards"
+SEQ_COMPLEMENT_DIRNAME: str = "seq_open_complement_shards"
+STRUCT3D_COMPLEMENT_DIRNAME: str = "struct3d_open_complement_shards"
+
+TRACK_B_BRANCH_MODES: tuple[str, str] = (
+    "fork_from_track_a_wsd_plateau",
+    "from_scratch_full_budget",
+)
+
+_INLINE_DROPPED_CAP: int = 4096
+_HEX64_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
+
+
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _is_valid_hex64(val: Any) -> bool:
+    return isinstance(val, str) and len(val) == 64 and all(ch in _HEX64_CHARS for ch in val)
+
+
+def _is_valid_shield_entry(entry: Any) -> bool:
+    """Return True iff a `decontamination_shields` entry represents an active, non-empty shield artifact."""
+    if entry is None or isinstance(entry, bool):
+        return False
+    if isinstance(entry, str):
+        return bool(entry.strip()) and entry.strip().lower() not in ("none", "false", "disabled", "off", "skipped")
+    if isinstance(entry, Mapping):
+        if len(entry) == 0:
+            return False
+        for falsy_flag in ("enabled", "active", "verified"):
+            if falsy_flag in entry and not bool(entry[falsy_flag]):
+                return False
+        for bad_flag in ("disabled", "bypassed", "skipped"):
+            if bool(entry.get(bad_flag, False)):
+                return False
+        if "size_bytes" in entry and int(entry["size_bytes"]) <= 0:
+            return False
+        if "sha256" in entry and not _is_valid_hex64(entry["sha256"]):
+            return False
+        return True
+    return False
+
+
+def _has_l1_shield_provenance(shields: Mapping[str, Any]) -> bool:
+    return any(
+        _is_valid_shield_entry(shields.get(k))
+        for k in ("holdout_sha256.bin", "layer1_forbidden_sigs.txt", "l1", "layer1")
+    )
+
+
+def _has_l2_diamond_shield_provenance(shields: Mapping[str, Any]) -> bool:
+    has_prod_dmnd = _is_valid_shield_entry(shields.get("strict_30.dmnd")) and _is_valid_shield_entry(
+        shields.get("homolog_50.dmnd")
+    )
+    has_named_l2 = any(_is_valid_shield_entry(shields.get(k)) for k in ("l2_diamond", "layer2_diamond"))
+    return bool(has_prod_dmnd or has_named_l2)
+
+
+def _has_l3_foldseek_shield_provenance(shields: Mapping[str, Any]) -> bool:
+    has_prod_fs = _is_valid_shield_entry(shields.get("foldseek_target_unseen_map.json")) and (
+        _is_valid_shield_entry(shields.get("foldseek_target_db/shield_db"))
+        or _is_valid_shield_entry(shields.get("foldseek_target_db/shield_db.index"))
+    )
+    has_named_l3 = any(_is_valid_shield_entry(shields.get(k)) for k in ("l3_foldseek", "layer3_foldseek"))
+    return bool(has_prod_fs or has_named_l3)
+
+
+def _path_looks_like_open_complement(path: Path) -> bool:
+    for candidate in (Path(path), Path(os.path.realpath(path))):
+        for part in candidate.parts:
+            low = part.lower()
+            if low in (SEQ_COMPLEMENT_DIRNAME, STRUCT3D_COMPLEMENT_DIRNAME):
+                return True
+            if "open_complement" in low or "open_comparable_complement" in low:
+                return True
+    return False
+
+
+def load_holdout_sha256_sets(shield_or_bin_path: Path | None) -> tuple[set[bytes], set[int]] | None:
+    """Load `(holdout_sha256_b32, holdout_hash64)` from `holdout_sha256.bin` or a shield directory."""
+    if shield_or_bin_path is None:
+        return None
+    p = Path(shield_or_bin_path)
+    bin_p = (p / "holdout_sha256.bin") if p.is_dir() else p
+    if not bin_p.is_file():
+        raise RuntimeError(f"Missing mandatory Layer-1 holdout_sha256.bin at {bin_p}")
+    raw = bin_p.read_bytes()
+    if len(raw) < 32 or (len(raw) % 32) != 0:
+        raise RuntimeError(f"Empty or corrupt holdout_sha256.bin at {bin_p}: size={len(raw)} bytes")
+    b32_set: set[bytes] = set()
+    h64_set: set[int] = set()
+    for off in range(0, len(raw), 32):
+        d = raw[off : off + 32]
+        b32_set.add(d)
+        h64_set.add(int.from_bytes(d[:8], "little", signed=False))
+    return b32_set, h64_set
+
+
+# --------------------------------------------------------------------------- #
+# 1. Fail-Fast Shard Manifest & Decontamination Provenance Validators
+# --------------------------------------------------------------------------- #
+
+
+def _locate_shard_manifest_path(shard_dir: Path) -> Path:
+    candidates = (
+        shard_dir / "shard_manifest.json",
+        shard_dir / "shard.meta.json",
+        shard_dir / "meta.json",
+        shard_dir / ".meta.json",
+        shard_dir / f"{shard_dir.name}.meta.json",
+    )
+    for cand in candidates:
+        if cand.is_file():
+            if int(cand.stat().st_size) <= 0:
+                raise RuntimeError(f"Empty 0-byte shard metadata file: {cand}")
+            return cand
+    raise RuntimeError(f"Missing shard_manifest.json or .meta.json in shard directory: {shard_dir}")
+
+
+def load_and_verify_shard_manifest(
+    shard_dir: Path,
+    *,
+    expected_schema: str,
+    verify_binary_sha256: bool = True,
+) -> tuple[Path, dict[str, Any], str]:
+    """Verify a shard directory's manifest / `.meta.json`, `.sha256` seal, binary files, and offset invariants."""
+    s_dir = Path(shard_dir)
+    if not s_dir.is_dir():
+        raise RuntimeError(f"Shard directory does not exist: {s_dir}")
+
+    m_path = _locate_shard_manifest_path(s_dir)
+    manifest_sha = sha256_file(m_path)
+    sidecar = Path(f"{m_path}.sha256")
+    if m_path.name == "shard_manifest.json" and not sidecar.is_file():
+        raise RuntimeError(f"Missing mandatory SHA-256 sidecar for shard manifest: {sidecar}")
+    if sidecar.is_file():
+        expected_tokens = sidecar.read_text(encoding="utf-8").strip().split()
+        if not expected_tokens or expected_tokens[0] != manifest_sha:
+            raise RuntimeError(
+                f"Manifest SHA-256 mismatch for {m_path}: expected {expected_tokens[:1]}, got {manifest_sha}"
+            )
+
+    try:
+        doc = json.loads(m_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"Corrupt JSON in shard manifest {m_path}: {exc}") from exc
+    if not isinstance(doc, dict) or not doc:
+        raise RuntimeError(f"Shard manifest {m_path} must be a non-empty JSON object")
+    if doc.get("schema") != expected_schema:
+        raise RuntimeError(
+            f"Unexpected schema in {m_path}: got {doc.get('schema')!r}, expected {expected_schema!r}"
+        )
+
+    files_map = doc.get("files")
+    if not isinstance(files_map, Mapping) or not files_map:
+        raise RuntimeError(f"Shard manifest {m_path} is missing non-empty 'files' mapping")
+
+    if expected_schema == MEGACORPUS_SEQ_SHARD_SCHEMA:
+        n_items = int(doc.get("n_sequences", -1))
+        total_toks = int(doc.get("total_tokens", -1))
+        required_sizes: dict[str, int] = {
+            "tokens": total_toks,
+            "offsets": (n_items + 1) * 8,
+            "family_id": n_items * 4,
+            "seq_hash64": n_items * 8,
+        }
+    elif expected_schema == MEGACORPUS_STRUCT3D_SHARD_SCHEMA:
+        n_items = int(doc.get("n_chains", -1))
+        total_toks = int(doc.get("total_residues", -1))
+        if tuple(doc.get("atom_order", ())) != ATOM_ORDER:
+            raise RuntimeError(
+                f"3D shard {m_path} has invalid atom_order={doc.get('atom_order')!r}, expected {list(ATOM_ORDER)}"
+            )
+        required_sizes = {
+            "tokens": total_toks,
+            "offsets": (n_items + 1) * 8,
+            "coords_ncaco": total_toks * 4 * 3 * 2,
+            "coord_mask": total_toks,
+            "z1_3di": total_toks,
+            "mean_plddt": n_items * 2,
+            "family_id": n_items * 4,
+            "seq_sha256": n_items * 32,
+        }
+    else:
+        raise RuntimeError(f"Unsupported shard schema: {expected_schema!r}")
+
+    if n_items < 0 or total_toks < 0:
+        raise RuntimeError(f"Invalid negative item/token counts in {m_path}: items={n_items}, tokens={total_toks}")
+    if n_items == 0 and total_toks != 0:
+        raise RuntimeError(f"Inconsistent empty shard {m_path}: n_items=0 but total_tokens={total_toks}")
+    if n_items > 0 and total_toks <= 0:
+        raise RuntimeError(f"Empty token payload in {m_path}: n_items={n_items} but total_tokens={total_toks}")
+
+    for role_key, exp_bytes in required_sizes.items():
+        finfo = files_map.get(role_key)
+        if not isinstance(finfo, Mapping) or not finfo.get("file"):
+            raise RuntimeError(f"Shard manifest {m_path} missing required binary descriptor {role_key!r}")
+        bin_p = s_dir / str(finfo["file"])
+        if not bin_p.is_file():
+            raise RuntimeError(f"Missing binary file {bin_p} declared by {m_path}")
+        actual_sz = int(bin_p.stat().st_size)
+        declared_sz = int(finfo.get("size_bytes", -1))
+        if actual_sz != declared_sz or actual_sz != exp_bytes:
+            raise RuntimeError(
+                f"Binary size mismatch for {bin_p}: actual={actual_sz}, declared={declared_sz}, expected={exp_bytes}"
+            )
+        if verify_binary_sha256:
+            exp_sha = finfo.get("sha256")
+            if not _is_valid_hex64(exp_sha):
+                raise RuntimeError(f"Missing or invalid 64-hex SHA-256 for {role_key!r} in {m_path}")
+            got_sha = sha256_file(bin_p)
+            if got_sha != exp_sha:
+                raise RuntimeError(f"Binary SHA-256 mismatch for {bin_p}: expected {exp_sha}, got {got_sha}")
+
+    off_p = s_dir / str(files_map["offsets"]["file"])
+    offs = np.memmap(off_p, dtype=np.int64, mode="r", shape=(n_items + 1,))
+    if int(offs[0]) != 0 or int(offs[-1]) != total_toks:
+        raise RuntimeError(
+            f"Corrupt offsets.bin in {s_dir}: offsets[0]={int(offs[0])}, offsets[-1]={int(offs[-1])} != {total_toks}"
+        )
+    if n_items > 0 and bool(np.any(offs[1:] < offs[:-1])):
+        raise RuntimeError(f"Non-monotonic offsets.bin in {s_dir}")
+
+    return m_path, doc, manifest_sha
+
+
+def _assert_no_exact_holdout_leak_in_shard(
+    shard_dir: Path,
+    doc: Mapping[str, Any],
+    *,
+    modality: str,
+    holdout_sha256_b32: set[bytes] | None,
+    holdout_hash64: set[int] | None,
+) -> None:
+    if not holdout_sha256_b32:
+        return
+    files_map = doc["files"]
+    if modality == "struct3d":
+        n_c = int(doc["n_chains"])
+        if n_c <= 0:
+            return
+        sha_p = shard_dir / str(files_map["seq_sha256"]["file"])
+        shas = np.memmap(sha_p, dtype=np.uint8, mode="r", shape=(n_c, 32))
+        for idx in range(n_c):
+            if bytes(shas[idx]) in holdout_sha256_b32:
+                raise RuntimeError(
+                    f"CRITICAL LEAKAGE: 3D shard {shard_dir} chain #{idx} matches L1 holdout_sha256.bin!"
+                )
+        return
+
+    n_s = int(doc["n_sequences"])
+    total_toks = int(doc["total_tokens"])
+    if n_s <= 0:
+        return
+    h64_set = holdout_hash64 if holdout_hash64 is not None else {
+        int.from_bytes(d[:8], "little", signed=False) for d in holdout_sha256_b32
+    }
+    h64_p = shard_dir / str(files_map["seq_hash64"]["file"])
+    h64_mm = np.memmap(h64_p, dtype=np.uint64, mode="r", shape=(n_s,))
+    tok_mm: np.ndarray | None = None
+    off_mm: np.ndarray | None = None
+    for idx, hv in enumerate(h64_mm.tolist()):
+        if int(hv) in h64_set:
+            if tok_mm is None or off_mm is None:
+                tok_mm = np.memmap(
+                    shard_dir / str(files_map["tokens"]["file"]),
+                    dtype=np.uint8,
+                    mode="r",
+                    shape=(total_toks,),
+                )
+                off_mm = np.memmap(
+                    shard_dir / str(files_map["offsets"]["file"]),
+                    dtype=np.int64,
+                    mode="r",
+                    shape=(n_s + 1,),
+                )
+            s0 = int(off_mm[idx])
+            s1 = int(off_mm[idx + 1])
+            seq_str = decode_tokens_u8(tok_mm[s0:s1])
+            if seq_sha256_bytes32(seq_str) in holdout_sha256_b32:
+                raise RuntimeError(
+                    f"CRITICAL LEAKAGE: Sequence shard {shard_dir} item #{idx} matches L1 holdout_sha256.bin!"
+                )
+
+
+def validate_track_a_zero_leakage_shard(
+    shard_dir: Path,
+    *,
+    modality: str,
+    verify_binary_sha256: bool = True,
+    holdout_sha256_b32: set[bytes] | None = None,
+    holdout_hash64: set[int] | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Strictly validate a Track A (`zero_leakage`) sequence or 3D shard, failing fast with `RuntimeError`."""
+    if modality not in ("sequence", "struct3d"):
+        raise ValueError(f"Unsupported modality {modality!r}")
+    s_dir = Path(shard_dir)
+    if _path_looks_like_open_complement(s_dir):
+        raise RuntimeError(
+            f"Track A zero-leakage validator refuses open-complement shard path: {s_dir}"
+        )
+
+    expected_schema = MEGACORPUS_SEQ_SHARD_SCHEMA if modality == "sequence" else MEGACORPUS_STRUCT3D_SHARD_SCHEMA
+    m_path, doc, manifest_sha = load_and_verify_shard_manifest(
+        s_dir,
+        expected_schema=expected_schema,
+        verify_binary_sha256=verify_binary_sha256,
+    )
+
+    declared_track = str(doc.get("corpus_track", CORPUS_TRACK_ZERO_LEAKAGE)).strip()
+    if declared_track != CORPUS_TRACK_ZERO_LEAKAGE:
+        raise RuntimeError(
+            f"Track A zero-leakage validator rejected shard {m_path} with corpus_track={declared_track!r}"
+        )
+    for tag_key in ("shard_id", "source_tag"):
+        tag_val = str(doc.get(tag_key, "")).lower()
+        if "open_complement" in tag_val or "open_comparable_complement" in tag_val or "open_comp_" in tag_val:
+            raise RuntimeError(
+                f"Track A zero-leakage validator rejected shard {m_path} with complement {tag_key}={doc.get(tag_key)!r}"
+            )
+
+    shields = doc.get("decontamination_shields")
+    if not isinstance(shields, Mapping) or len(shields) == 0:
+        raise RuntimeError(
+            f"Track A shard {m_path} lacks mandatory non-empty decontamination_shields provenance"
+        )
+    if not _has_l1_shield_provenance(shields):
+        raise RuntimeError(f"Track A shard {m_path} is missing Layer-1 (l1 / holdout_sha256.bin) shield provenance")
+    if not _has_l2_diamond_shield_provenance(shields):
+        raise RuntimeError(
+            f"Track A shard {m_path} is missing Layer-2 DIAMOND (l2_diamond / strict_30.dmnd + homolog_50.dmnd) provenance"
+        )
+    if modality == "struct3d" and not _has_l3_foldseek_shield_provenance(shields):
+        raise RuntimeError(
+            f"Track A 3D shard {m_path} is missing Layer-3 Foldseek (l3_foldseek / foldseek_target_db) provenance"
+        )
+
+    _assert_no_exact_holdout_leak_in_shard(
+        s_dir,
+        doc,
+        modality=modality,
+        holdout_sha256_b32=holdout_sha256_b32,
+        holdout_hash64=holdout_hash64,
+    )
+    return doc, manifest_sha
+
+
+def validate_open_complement_shard(
+    shard_dir: Path,
+    *,
+    modality: str,
+    verify_binary_sha256: bool = True,
+    holdout_sha256_b32: set[bytes] | None = None,
+    holdout_hash64: set[int] | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Validate a Track B homologous complement shard (`open_comparable_complement`), enforcing L1 exact shield."""
+    if modality not in ("sequence", "struct3d"):
+        raise ValueError(f"Unsupported modality {modality!r}")
+    s_dir = Path(shard_dir)
+    expected_schema = MEGACORPUS_SEQ_SHARD_SCHEMA if modality == "sequence" else MEGACORPUS_STRUCT3D_SHARD_SCHEMA
+    m_path, doc, manifest_sha = load_and_verify_shard_manifest(
+        s_dir,
+        expected_schema=expected_schema,
+        verify_binary_sha256=verify_binary_sha256,
+    )
+
+    declared_track = str(doc.get("corpus_track", "")).strip()
+    if declared_track != CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT:
+        raise RuntimeError(
+            f"Open-complement shard {m_path} must declare corpus_track={CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT!r}, "
+            f"got {declared_track!r}"
+        )
+
+    shields = doc.get("decontamination_shields")
+    if not isinstance(shields, Mapping) or not _has_l1_shield_provenance(shields):
+        raise RuntimeError(
+            f"Open-complement shard {m_path} lacks mandatory Layer-1 exact benchmark holdout shield provenance"
+        )
+
+    _assert_no_exact_holdout_leak_in_shard(
+        s_dir,
+        doc,
+        modality=modality,
+        holdout_sha256_b32=holdout_sha256_b32,
+        holdout_hash64=holdout_hash64,
+    )
+    return doc, manifest_sha
+
+
+# --------------------------------------------------------------------------- #
+# 2. Zero-Copy Track A & Track B Index Assembly with Cross-Shard Deduplication
+# --------------------------------------------------------------------------- #
+
+
+def _discover_shard_subdirs(parent_dir: Path) -> list[Path]:
+    if not parent_dir.is_dir():
+        return []
+    return [d for d in sorted(parent_dir.iterdir()) if d.is_dir() and not d.name.startswith(".")]
+
+
+def _struct3d_dedup_priority(shard_dir: Path, doc: Mapping[str, Any]) -> tuple[int, str]:
+    st_tag = str(doc.get("source_tag", "")).lower()
+    is_cath = "cath" in shard_dir.name.lower() or "cath" in st_tag
+    is_ca_rec = int(doc.get("n_ca_reconstructed_chains", 0)) > 0 or bool(doc.get("is_ca_reconstructed", False))
+    prio = 0 if is_cath else (2 if is_ca_rec else 1)
+    return prio, shard_dir.name
+
+
+def _portable_relpath(target: Path, root: Path) -> str:
+    t_res = Path(target).resolve()
+    r_res = Path(root).resolve()
+    try:
+        return t_res.relative_to(r_res).as_posix()
+    except ValueError:
+        return os.path.relpath(t_res, r_res).replace(os.sep, "/")
+
+
+def _persist_dropped_indices(
+    dropped: list[int],
+    *,
+    shard_id: str,
+    sidecar_dir: Path | None,
+    index_base_dir: Path | None,
+) -> dict[str, Any]:
+    if not dropped:
+        return {"dropped_local_indices": [], "dropped_sidecar": None}
+    if len(dropped) <= _INLINE_DROPPED_CAP or sidecar_dir is None or index_base_dir is None:
+        return {"dropped_local_indices": [int(i) for i in dropped], "dropped_sidecar": None}
+    sidecar_dir.mkdir(parents=True, exist_ok=True)
+    arr = np.asarray(dropped, dtype=np.uint32)
+    out_p = sidecar_dir / f"{shard_id}.dropped_u32.bin"
+    with out_p.open("wb") as fh:
+        fh.write(memoryview(np.ascontiguousarray(arr)))
+    return {
+        "dropped_local_indices": None,
+        "dropped_sidecar": {
+            "rel_path": _portable_relpath(out_p, index_base_dir),
+            "count": len(dropped),
+            "dtype": "uint32",
+            "size_bytes": int(out_p.stat().st_size),
+            "sha256": sha256_file(out_p),
+        },
+    }
+
+
+def _index_sequence_shards_stream(
+    shard_specs: Sequence[tuple[Path, str, str, dict[str, Any], str]],
+    *,
+    megacorpus_root: Path,
+    deduplicate_sequences: bool,
+    seen_shard_ids: dict[str, str],
+    seen_seq_h64: set[int],
+    allow_skip_duplicate_shard_id: bool,
+    sidecar_dir: Path | None,
+    index_base_dir: Path | None,
+    dedup_log: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[int], list[int]]:
+    entries: list[dict[str, Any]] = []
+    sample_offsets: list[int] = [0]
+    token_offsets: list[int] = [0]
+
+    for s_dir, origin_track, corpus_track, doc, m_sha in shard_specs:
+        shard_id = str(doc["shard_id"])
+        if shard_id in seen_shard_ids:
+            prev_sha = seen_shard_ids[shard_id]
+            if not allow_skip_duplicate_shard_id and prev_sha != m_sha:
+                raise RuntimeError(
+                    f"Conflicting duplicate sequence shard_id={shard_id!r} with distinct manifest SHA-256"
+                )
+            dedup_log["skipped_duplicate_seq_shard_ids"].append(shard_id)
+            continue
+        seen_shard_ids[shard_id] = m_sha
+
+        n_raw = int(doc["n_sequences"])
+        tok_raw = int(doc["total_tokens"])
+        if n_raw == 0:
+            dedup_log["skipped_empty_seq_shard_ids"].append(shard_id)
+            continue
+
+        files_map = doc["files"]
+        offs = np.memmap(s_dir / str(files_map["offsets"]["file"]), dtype=np.int64, mode="r", shape=(n_raw + 1,))
+        h64_arr = np.memmap(s_dir / str(files_map["seq_hash64"]["file"]), dtype=np.uint64, mode="r", shape=(n_raw,))
+
+        dropped: list[int] = []
+        active_tokens = 0
+        if deduplicate_sequences:
+            for loc_i, hv in enumerate(h64_arr.tolist()):
+                h_int = int(hv)
+                if h_int in seen_seq_h64:
+                    dropped.append(loc_i)
+                else:
+                    seen_seq_h64.add(h_int)
+                    active_tokens += int(offs[loc_i + 1] - offs[loc_i])
+        else:
+            active_tokens = tok_raw
+
+        n_active = n_raw - len(dropped)
+        dedup_log["n_duplicate_sequences_dropped"] += len(dropped)
+        if n_active <= 0:
+            dedup_log["fully_redundant_seq_shard_ids"].append(shard_id)
+            continue
+
+        s_start = sample_offsets[-1]
+        s_end = s_start + n_active
+        t_start = token_offsets[-1]
+        t_end = t_start + active_tokens
+        sample_offsets.append(s_end)
+        token_offsets.append(t_end)
+
+        drop_meta = _persist_dropped_indices(
+            dropped,
+            shard_id=shard_id,
+            sidecar_dir=sidecar_dir,
+            index_base_dir=index_base_dir,
+        )
+        entries.append(
+            {
+                "shard_index": len(entries),
+                "shard_id": shard_id,
+                "rel_path": _portable_relpath(s_dir, megacorpus_root),
+                "origin_track": origin_track,
+                "corpus_track": corpus_track,
+                "source_tag": str(doc.get("source_tag", "")),
+                "manifest_sha256": m_sha,
+                "n_sequences_raw": n_raw,
+                "n_sequences_active": n_active,
+                "n_sequences_dropped_dedup": len(dropped),
+                "total_tokens_raw": tok_raw,
+                "total_tokens_active": active_tokens,
+                "sample_start": s_start,
+                "sample_end": s_end,
+                "token_start": t_start,
+                "token_end": t_end,
+                **drop_meta,
+            }
+        )
+
+    return entries, sample_offsets, token_offsets
+
+
+def _index_struct3d_shards_stream(
+    shard_specs: Sequence[tuple[Path, str, str, dict[str, Any], str]],
+    *,
+    megacorpus_root: Path,
+    deduplicate_struct3d: bool,
+    seen_shard_ids: dict[str, str],
+    seen_3d_b32: set[bytes],
+    allow_skip_duplicate_shard_id: bool,
+    sidecar_dir: Path | None,
+    index_base_dir: Path | None,
+    dedup_log: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[int], list[int]]:
+    entries: list[dict[str, Any]] = []
+    sample_offsets: list[int] = [0]
+    residue_offsets: list[int] = [0]
+
+    for s_dir, origin_track, corpus_track, doc, m_sha in shard_specs:
+        shard_id = str(doc["shard_id"])
+        if shard_id in seen_shard_ids:
+            prev_sha = seen_shard_ids[shard_id]
+            if not allow_skip_duplicate_shard_id and prev_sha != m_sha:
+                raise RuntimeError(
+                    f"Conflicting duplicate struct3d shard_id={shard_id!r} with distinct manifest SHA-256"
+                )
+            dedup_log["skipped_duplicate_struct3d_shard_ids"].append(shard_id)
+            continue
+        seen_shard_ids[shard_id] = m_sha
+
+        n_raw = int(doc["n_chains"])
+        res_raw = int(doc["total_residues"])
+        if n_raw == 0:
+            dedup_log["skipped_empty_struct3d_shard_ids"].append(shard_id)
+            continue
+
+        files_map = doc["files"]
+        offs = np.memmap(s_dir / str(files_map["offsets"]["file"]), dtype=np.int64, mode="r", shape=(n_raw + 1,))
+        sha_mat = np.memmap(
+            s_dir / str(files_map["seq_sha256"]["file"]),
+            dtype=np.uint8,
+            mode="r",
+            shape=(n_raw, 32),
+        )
+
+        dropped: list[int] = []
+        active_residues = 0
+        if deduplicate_struct3d:
+            for loc_i in range(n_raw):
+                digest = bytes(sha_mat[loc_i])
+                if digest in seen_3d_b32:
+                    dropped.append(loc_i)
+                else:
+                    seen_3d_b32.add(digest)
+                    active_residues += int(offs[loc_i + 1] - offs[loc_i])
+        else:
+            active_residues = res_raw
+
+        n_active = n_raw - len(dropped)
+        dedup_log["n_duplicate_struct3d_dropped"] += len(dropped)
+        if n_active <= 0:
+            dedup_log["fully_redundant_struct3d_shard_ids"].append(shard_id)
+            continue
+
+        s_start = sample_offsets[-1]
+        s_end = s_start + n_active
+        r_start = residue_offsets[-1]
+        r_end = r_start + active_residues
+        sample_offsets.append(s_end)
+        residue_offsets.append(r_end)
+
+        drop_meta = _persist_dropped_indices(
+            dropped,
+            shard_id=shard_id,
+            sidecar_dir=sidecar_dir,
+            index_base_dir=index_base_dir,
+        )
+        entries.append(
+            {
+                "shard_index": len(entries),
+                "shard_id": shard_id,
+                "rel_path": _portable_relpath(s_dir, megacorpus_root),
+                "origin_track": origin_track,
+                "corpus_track": corpus_track,
+                "source_tag": str(doc.get("source_tag", "")),
+                "is_ca_reconstructed": bool(doc.get("is_ca_reconstructed", False)),
+                "mean_plddt_avg": float(doc.get("mean_plddt_avg", 0.0)),
+                "manifest_sha256": m_sha,
+                "n_chains_raw": n_raw,
+                "n_chains_active": n_active,
+                "n_chains_dropped_dedup": len(dropped),
+                "total_residues_raw": res_raw,
+                "total_residues_active": active_residues,
+                "sample_start": s_start,
+                "sample_end": s_end,
+                "residue_start": r_start,
+                "residue_end": r_end,
+                **drop_meta,
+            }
+        )
+
+    return entries, sample_offsets, residue_offsets
+
+
+def _assemble_index_payload(
+    *,
+    schema: str,
+    track_id: str,
+    seq_entries: list[dict[str, Any]],
+    seq_sample_offsets: list[int],
+    seq_token_offsets: list[int],
+    s3d_entries: list[dict[str, Any]],
+    s3d_sample_offsets: list[int],
+    s3d_residue_offsets: list[int],
+    dedup_log: dict[str, Any],
+    verify_binary_sha256: bool,
+) -> dict[str, Any]:
+    base_seq_toks = sum(int(e["total_tokens_active"]) for e in seq_entries if e["origin_track"] == ORIGIN_TRACK_A_BASE)
+    comp_seq_toks = sum(
+        int(e["total_tokens_active"]) for e in seq_entries if e["origin_track"] == ORIGIN_TRACK_B_COMPLEMENT
+    )
+    base_seqs = sum(int(e["n_sequences_active"]) for e in seq_entries if e["origin_track"] == ORIGIN_TRACK_A_BASE)
+    comp_seqs = sum(int(e["n_sequences_active"]) for e in seq_entries if e["origin_track"] == ORIGIN_TRACK_B_COMPLEMENT)
+
+    base_3d = sum(int(e["n_chains_active"]) for e in s3d_entries if e["origin_track"] == ORIGIN_TRACK_A_BASE)
+    comp_3d = sum(int(e["n_chains_active"]) for e in s3d_entries if e["origin_track"] == ORIGIN_TRACK_B_COMPLEMENT)
+    base_3d_res = sum(int(e["total_residues_active"]) for e in s3d_entries if e["origin_track"] == ORIGIN_TRACK_A_BASE)
+    comp_3d_res = sum(
+        int(e["total_residues_active"]) for e in s3d_entries if e["origin_track"] == ORIGIN_TRACK_B_COMPLEMENT
+    )
+
+    total_seq_tokens = base_seq_toks + comp_seq_toks
+    total_sequences = base_seqs + comp_seqs
+    total_3d_chains = base_3d + comp_3d
+    total_3d_residues = base_3d_res + comp_3d_res
+
+    composition = {
+        "track_a_base_tokens": int(base_seq_toks),
+        "track_b_homolog_complement_tokens": int(comp_seq_toks),
+        "track_a_base_sequences": int(base_seqs),
+        "track_b_homolog_complement_sequences": int(comp_seqs),
+        "track_a_base_structures_3d": int(base_3d),
+        "track_b_homolog_complement_structures_3d": int(comp_3d),
+        "track_a_base_residues_3d": int(base_3d_res),
+        "track_b_homolog_complement_residues_3d": int(comp_3d_res),
+    }
+
+    payload = {
+        "schema": schema,
+        "track_id": track_id,
+        "created_utc": _now_utc(),
+        "zero_copy": True,
+        "binary_sha256_verified": bool(verify_binary_sha256),
+        "total_sequence_tokens": int(total_seq_tokens),
+        "total_sequences": int(total_sequences),
+        "total_structures_3d": int(total_3d_chains),
+        "total_residues_3d": int(total_3d_residues),
+        "total_combined_tokens": int(total_seq_tokens + total_3d_residues),
+        **composition,
+        "composition": composition,
+        "shard_offsets": {
+            "seq_sample_offsets": [int(x) for x in seq_sample_offsets],
+            "seq_token_offsets": [int(x) for x in seq_token_offsets],
+            "struct3d_sample_offsets": [int(x) for x in s3d_sample_offsets],
+            "struct3d_residue_offsets": [int(x) for x in s3d_residue_offsets],
+        },
+        "deduplication_summary": dedup_log,
+        "seq_shards": seq_entries,
+        "struct3d_shards": s3d_entries,
+    }
+    assert_no_forbidden_infra_strings(payload, label=f"{track_id}_index")
+    return payload
+
+
+def build_track_a_zero_leakage_index(
+    megacorpus_root: Path | str,
+    *,
+    output_path: Path | str | None = None,
+    shield_dir: Path | str | None = None,
+    verify_binary_sha256: bool = True,
+    deduplicate_sequences: bool = True,
+    deduplicate_struct3d: bool = True,
+    require_nonempty: bool = False,
+) -> dict[str, Any]:
+    """Build Track A (`track_a_zero_leakage`) zero-copy Stage-3 index over `seq_shards/` + `struct3d_shards/`."""
+    root = Path(megacorpus_root).resolve()
+    if _path_looks_like_open_complement(root):
+        raise RuntimeError(f"Track A megacorpus_root cannot be an open-complement directory: {root}")
+
+    holdout_sets = load_holdout_sha256_sets(Path(shield_dir)) if shield_dir is not None else None
+    h_b32 = holdout_sets[0] if holdout_sets is not None else None
+    h_h64 = holdout_sets[1] if holdout_sets is not None else None
+
+    seq_dirs = _discover_shard_subdirs(root / SEQ_BASE_DIRNAME)
+    s3d_dirs = _discover_shard_subdirs(root / STRUCT3D_BASE_DIRNAME)
+
+    seq_specs: list[tuple[Path, str, str, dict[str, Any], str]] = []
+    for d in seq_dirs:
+        doc, m_sha = validate_track_a_zero_leakage_shard(
+            d,
+            modality="sequence",
+            verify_binary_sha256=verify_binary_sha256,
+            holdout_sha256_b32=h_b32,
+            holdout_hash64=h_h64,
+        )
+        seq_specs.append((d, ORIGIN_TRACK_A_BASE, CORPUS_TRACK_ZERO_LEAKAGE, doc, m_sha))
+
+    raw_3d: list[tuple[tuple[int, str], Path, dict[str, Any], str]] = []
+    for d in s3d_dirs:
+        doc3, m_sha3 = validate_track_a_zero_leakage_shard(
+            d,
+            modality="struct3d",
+            verify_binary_sha256=verify_binary_sha256,
+            holdout_sha256_b32=h_b32,
+            holdout_hash64=h_h64,
+        )
+        raw_3d.append((_struct3d_dedup_priority(d, doc3), d, doc3, m_sha3))
+    raw_3d.sort(key=lambda item: item[0])
+    s3d_specs = [(d, ORIGIN_TRACK_A_BASE, CORPUS_TRACK_ZERO_LEAKAGE, doc3, m_sha3) for _p, d, doc3, m_sha3 in raw_3d]
+
+    out_p = Path(output_path).resolve() if output_path is not None else None
+    sidecar_dir = (out_p.parent / f".{out_p.stem}_dedup_masks") if out_p is not None else None
+    index_base_dir = out_p.parent if out_p is not None else None
+
+    dedup_log: dict[str, Any] = {
+        "skipped_duplicate_seq_shard_ids": [],
+        "skipped_duplicate_struct3d_shard_ids": [],
+        "skipped_empty_seq_shard_ids": [],
+        "skipped_empty_struct3d_shard_ids": [],
+        "fully_redundant_seq_shard_ids": [],
+        "fully_redundant_struct3d_shard_ids": [],
+        "n_duplicate_sequences_dropped": 0,
+        "n_duplicate_struct3d_dropped": 0,
+    }
+
+    seq_entries, seq_s_off, seq_t_off = _index_sequence_shards_stream(
+        seq_specs,
+        megacorpus_root=root,
+        deduplicate_sequences=deduplicate_sequences,
+        seen_shard_ids={},
+        seen_seq_h64=set(),
+        allow_skip_duplicate_shard_id=False,
+        sidecar_dir=sidecar_dir,
+        index_base_dir=index_base_dir,
+        dedup_log=dedup_log,
+    )
+    s3d_entries, s3d_s_off, s3d_r_off = _index_struct3d_shards_stream(
+        s3d_specs,
+        megacorpus_root=root,
+        deduplicate_struct3d=deduplicate_struct3d,
+        seen_shard_ids={},
+        seen_3d_b32=set(),
+        allow_skip_duplicate_shard_id=False,
+        sidecar_dir=sidecar_dir,
+        index_base_dir=index_base_dir,
+        dedup_log=dedup_log,
+    )
+
+    if require_nonempty and not seq_entries and not s3d_entries:
+        raise RuntimeError(f"Track A index at {root} contains 0 sequence shards and 0 struct3d shards")
+
+    payload = _assemble_index_payload(
+        schema=STAGE3_TRACK_A_INDEX_SCHEMA,
+        track_id=TRACK_A_ID,
+        seq_entries=seq_entries,
+        seq_sample_offsets=seq_s_off,
+        seq_token_offsets=seq_t_off,
+        s3d_entries=s3d_entries,
+        s3d_sample_offsets=s3d_s_off,
+        s3d_residue_offsets=s3d_r_off,
+        dedup_log=dedup_log,
+        verify_binary_sha256=verify_binary_sha256,
+    )
+    if out_p is not None:
+        atomic_write_json_with_sha256(out_p, payload)
+    return payload
+
+
+def build_track_b_open_comparable_index(
+    megacorpus_root: Path | str,
+    *,
+    output_path: Path | str | None = None,
+    complement_root: Path | str | None = None,
+    shield_dir: Path | str | None = None,
+    verify_binary_sha256: bool = True,
+    deduplicate_sequences: bool = True,
+    deduplicate_struct3d: bool = True,
+    require_nonempty_complement: bool = False,
+    require_nonempty: bool = False,
+) -> dict[str, Any]:
+    """Build Track B (`track_b_open_comparable`) zero-copy union index (`Track A base + open complement`)."""
+    root = Path(megacorpus_root).resolve()
+    comp_root = Path(complement_root).resolve() if complement_root is not None else root
+
+    holdout_sets = load_holdout_sha256_sets(Path(shield_dir)) if shield_dir is not None else None
+    h_b32 = holdout_sets[0] if holdout_sets is not None else None
+    h_h64 = holdout_sets[1] if holdout_sets is not None else None
+
+    base_seq_dirs = _discover_shard_subdirs(root / SEQ_BASE_DIRNAME)
+    base_s3d_dirs = _discover_shard_subdirs(root / STRUCT3D_BASE_DIRNAME)
+    comp_seq_dirs = _discover_shard_subdirs(comp_root / SEQ_COMPLEMENT_DIRNAME)
+    comp_s3d_dirs = _discover_shard_subdirs(comp_root / STRUCT3D_COMPLEMENT_DIRNAME)
+
+    if require_nonempty_complement and not comp_seq_dirs and not comp_s3d_dirs:
+        raise RuntimeError(
+            f"Track B require_nonempty_complement=True, but {comp_root} has 0 complement sequence or 3D shards"
+        )
+
+    seq_specs: list[tuple[Path, str, str, dict[str, Any], str]] = []
+    for d in base_seq_dirs:
+        doc, m_sha = validate_track_a_zero_leakage_shard(
+            d,
+            modality="sequence",
+            verify_binary_sha256=verify_binary_sha256,
+            holdout_sha256_b32=h_b32,
+            holdout_hash64=h_h64,
+        )
+        seq_specs.append((d, ORIGIN_TRACK_A_BASE, CORPUS_TRACK_ZERO_LEAKAGE, doc, m_sha))
+    for d in comp_seq_dirs:
+        doc_c, m_sha_c = validate_open_complement_shard(
+            d,
+            modality="sequence",
+            verify_binary_sha256=verify_binary_sha256,
+            holdout_sha256_b32=h_b32,
+            holdout_hash64=h_h64,
+        )
+        seq_specs.append((d, ORIGIN_TRACK_B_COMPLEMENT, CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT, doc_c, m_sha_c))
+
+    base_3d_raw: list[tuple[tuple[int, str], Path, dict[str, Any], str]] = []
+    for d in base_s3d_dirs:
+        doc3, m_sha3 = validate_track_a_zero_leakage_shard(
+            d,
+            modality="struct3d",
+            verify_binary_sha256=verify_binary_sha256,
+            holdout_sha256_b32=h_b32,
+            holdout_hash64=h_h64,
+        )
+        base_3d_raw.append((_struct3d_dedup_priority(d, doc3), d, doc3, m_sha3))
+    base_3d_raw.sort(key=lambda item: item[0])
+
+    comp_3d_raw: list[tuple[tuple[int, str], Path, dict[str, Any], str]] = []
+    for d in comp_s3d_dirs:
+        doc3_c, m_sha3_c = validate_open_complement_shard(
+            d,
+            modality="struct3d",
+            verify_binary_sha256=verify_binary_sha256,
+            holdout_sha256_b32=h_b32,
+            holdout_hash64=h_h64,
+        )
+        comp_3d_raw.append((_struct3d_dedup_priority(d, doc3_c), d, doc3_c, m_sha3_c))
+    comp_3d_raw.sort(key=lambda item: item[0])
+
+    s3d_specs = [
+        *[(d, ORIGIN_TRACK_A_BASE, CORPUS_TRACK_ZERO_LEAKAGE, doc3, m_sha3) for _p, d, doc3, m_sha3 in base_3d_raw],
+        *[
+            (d, ORIGIN_TRACK_B_COMPLEMENT, CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT, doc3_c, m_sha3_c)
+            for _p, d, doc3_c, m_sha3_c in comp_3d_raw
+        ],
+    ]
+
+    out_p = Path(output_path).resolve() if output_path is not None else None
+    sidecar_dir = (out_p.parent / f".{out_p.stem}_dedup_masks") if out_p is not None else None
+    index_base_dir = out_p.parent if out_p is not None else None
+
+    dedup_log: dict[str, Any] = {
+        "skipped_duplicate_seq_shard_ids": [],
+        "skipped_duplicate_struct3d_shard_ids": [],
+        "skipped_empty_seq_shard_ids": [],
+        "skipped_empty_struct3d_shard_ids": [],
+        "fully_redundant_seq_shard_ids": [],
+        "fully_redundant_struct3d_shard_ids": [],
+        "n_duplicate_sequences_dropped": 0,
+        "n_duplicate_struct3d_dropped": 0,
+    }
+
+    seq_entries, seq_s_off, seq_t_off = _index_sequence_shards_stream(
+        seq_specs,
+        megacorpus_root=root,
+        deduplicate_sequences=deduplicate_sequences,
+        seen_shard_ids={},
+        seen_seq_h64=set(),
+        allow_skip_duplicate_shard_id=True,
+        sidecar_dir=sidecar_dir,
+        index_base_dir=index_base_dir,
+        dedup_log=dedup_log,
+    )
+    s3d_entries, s3d_s_off, s3d_r_off = _index_struct3d_shards_stream(
+        s3d_specs,
+        megacorpus_root=root,
+        deduplicate_struct3d=deduplicate_struct3d,
+        seen_shard_ids={},
+        seen_3d_b32=set(),
+        allow_skip_duplicate_shard_id=True,
+        sidecar_dir=sidecar_dir,
+        index_base_dir=index_base_dir,
+        dedup_log=dedup_log,
+    )
+
+    if require_nonempty and not seq_entries and not s3d_entries:
+        raise RuntimeError(f"Track B index at {root} contains 0 sequence shards and 0 struct3d shards")
+
+    payload = _assemble_index_payload(
+        schema=STAGE3_TRACK_B_INDEX_SCHEMA,
+        track_id=TRACK_B_ID,
+        seq_entries=seq_entries,
+        seq_sample_offsets=seq_s_off,
+        seq_token_offsets=seq_t_off,
+        s3d_entries=s3d_entries,
+        s3d_sample_offsets=s3d_s_off,
+        s3d_residue_offsets=s3d_r_off,
+        dedup_log=dedup_log,
+        verify_binary_sha256=verify_binary_sha256,
+    )
+    if out_p is not None:
+        atomic_write_json_with_sha256(out_p, payload)
+    return payload
+
+
+def build_stage3_dual_track_indices(
+    megacorpus_root: Path | str,
+    *,
+    output_dir: Path | str | None = None,
+    complement_root: Path | str | None = None,
+    shield_dir: Path | str | None = None,
+    verify_binary_sha256: bool = True,
+    require_nonempty_complement: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Build and atomically seal both Track A (`zero_leakage`) and Track B (`open_comparable`) JSON indices."""
+    root = Path(megacorpus_root).resolve()
+    out_dir = Path(output_dir).resolve() if output_dir is not None else root
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    track_a_path = out_dir / TRACK_A_DEFAULT_INDEX_FILENAME
+    track_b_path = out_dir / TRACK_B_DEFAULT_INDEX_FILENAME
+
+    track_a_doc = build_track_a_zero_leakage_index(
+        root,
+        output_path=track_a_path,
+        shield_dir=shield_dir,
+        verify_binary_sha256=verify_binary_sha256,
+    )
+    track_b_doc = build_track_b_open_comparable_index(
+        root,
+        output_path=track_b_path,
+        complement_root=complement_root,
+        shield_dir=shield_dir,
+        verify_binary_sha256=verify_binary_sha256,
+        require_nonempty_complement=require_nonempty_complement,
+    )
+    return {
+        TRACK_A_ID: track_a_doc,
+        TRACK_B_ID: track_b_doc,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 3. O(log N_shards) Deterministic Multi-Node DDP Index Lookup & Zero-Copy Dataset
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class ShardSampleLocation:
+    """Resolved `(shard_index, active_local_index, raw_local_index)` from an $O(\\log N_{\\mathrm{shards}})$ lookup."""
+
+    modality: str
+    global_sample_index: int
+    shard_index: int
+    shard_id: str
+    rel_path: str
+    origin_track: str
+    active_local_index: int
+    raw_local_index: int
+
+
+@dataclass(frozen=True)
+class ShardTokenLocation:
+    """Resolved shard & shard-relative token/residue offset from an $O(\\log N_{\\mathrm{shards}})$ prefix lookup."""
+
+    modality: str
+    global_token_offset: int
+    shard_index: int
+    shard_id: str
+    rel_path: str
+    origin_track: str
+    shard_token_offset: int
+
+
+def _load_dropped_gaps_array(entry: Mapping[str, Any], index_base_dir: Path | None) -> np.ndarray | None:
+    inline = entry.get("dropped_local_indices")
+    if inline is not None:
+        if len(inline) == 0:
+            return None
+        d_arr = np.asarray(inline, dtype=np.int64)
+    else:
+        sidecar = entry.get("dropped_sidecar")
+        if not isinstance(sidecar, Mapping):
+            return None
+        if index_base_dir is None:
+            raise RuntimeError(f"index_base_dir required to load dropped_sidecar for {entry.get('shard_id')!r}")
+        sc_p = (index_base_dir / str(sidecar["rel_path"])).resolve()
+        if not sc_p.is_file() or sha256_file(sc_p) != str(sidecar["sha256"]):
+            raise RuntimeError(f"Missing or corrupt dropped_sidecar file: {sc_p}")
+        d_arr = np.fromfile(sc_p, dtype=np.uint32).astype(np.int64)
+        if d_arr.size == 0:
+            return None
+    return d_arr - np.arange(d_arr.size, dtype=np.int64)
+
+
+def _active_to_raw_local_index(active_local_idx: int, dropped_gaps: np.ndarray | None) -> int:
+    if dropped_gaps is None or dropped_gaps.size == 0:
+        return int(active_local_idx)
+    shift = int(np.searchsorted(dropped_gaps, int(active_local_idx), side="right"))
+    return int(active_local_idx) + shift
+
+
+class DualTrackCorpusIndex:
+    """In-memory $O(\\log N_{\\mathrm{shards}})$ prefix-table index over Track A or Track B memmap shards."""
+
+    def __init__(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        megacorpus_root: Path | str,
+        index_base_dir: Path | str | None = None,
+        index_sha256: str = "",
+    ) -> None:
+        schema = payload.get("schema")
+        if schema not in (STAGE3_TRACK_A_INDEX_SCHEMA, STAGE3_TRACK_B_INDEX_SCHEMA):
+            raise ValueError(f"Unsupported dual-track index schema: {schema!r}")
+
+        self.payload: dict[str, Any] = dict(payload)
+        self.schema: str = str(schema)
+        self.track_id: str = str(payload["track_id"])
+        self.megacorpus_root: Path = Path(megacorpus_root).resolve()
+        self.index_base_dir: Path = Path(index_base_dir).resolve() if index_base_dir is not None else self.megacorpus_root
+        self.index_sha256: str = str(index_sha256)
+
+        self.seq_shards: list[dict[str, Any]] = [dict(e) for e in payload.get("seq_shards", ())]
+        self.struct3d_shards: list[dict[str, Any]] = [dict(e) for e in payload.get("struct3d_shards", ())]
+
+        offs = payload["shard_offsets"]
+        self.seq_sample_offsets: np.ndarray = np.asarray(offs["seq_sample_offsets"], dtype=np.int64)
+        self.seq_token_offsets: np.ndarray = np.asarray(offs["seq_token_offsets"], dtype=np.int64)
+        self.struct3d_sample_offsets: np.ndarray = np.asarray(offs["struct3d_sample_offsets"], dtype=np.int64)
+        self.struct3d_residue_offsets: np.ndarray = np.asarray(offs["struct3d_residue_offsets"], dtype=np.int64)
+
+        self._seq_dropped_gaps: list[np.ndarray | None] = [
+            _load_dropped_gaps_array(e, self.index_base_dir) for e in self.seq_shards
+        ]
+        self._s3d_dropped_gaps: list[np.ndarray | None] = [
+            _load_dropped_gaps_array(e, self.index_base_dir) for e in self.struct3d_shards
+        ]
+
+    @classmethod
+    def load(
+        cls,
+        index_path: Path | str,
+        *,
+        megacorpus_root: Path | str | None = None,
+    ) -> DualTrackCorpusIndex:
+        p = Path(index_path).resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"Dual-track index file does not exist: {p}")
+        idx_sha = sha256_file(p)
+        sidecar = Path(f"{p}.sha256")
+        if sidecar.is_file():
+            exp = sidecar.read_text(encoding="utf-8").strip().split()
+            if not exp or exp[0] != idx_sha:
+                raise RuntimeError(f"Index SHA-256 mismatch for {p}: expected {exp[:1]}, got {idx_sha}")
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        eff_root = Path(megacorpus_root).resolve() if megacorpus_root is not None else p.parent
+        return cls(doc, megacorpus_root=eff_root, index_base_dir=p.parent, index_sha256=idx_sha)
+
+    @property
+    def total_sequences(self) -> int:
+        return int(self.seq_sample_offsets[-1])
+
+    @property
+    def total_sequence_tokens(self) -> int:
+        return int(self.seq_token_offsets[-1])
+
+    @property
+    def total_structures_3d(self) -> int:
+        return int(self.struct3d_sample_offsets[-1])
+
+    @property
+    def total_residues_3d(self) -> int:
+        return int(self.struct3d_residue_offsets[-1])
+
+    def resolve_shard_path(self, rel_path: str) -> Path:
+        return (self.megacorpus_root / rel_path).resolve()
+
+    def locate_sequence_sample(self, global_seq_idx: int) -> ShardSampleLocation:
+        """Resolve `global_seq_idx` in $O(\\log N_{\\mathrm{shards}})$ time via `seq_sample_offsets`."""
+        g = int(global_seq_idx)
+        if g < 0 or g >= self.total_sequences:
+            raise IndexError(f"global_seq_idx={g} out of range [0, {self.total_sequences})")
+        s_idx = int(np.searchsorted(self.seq_sample_offsets, g, side="right")) - 1
+        entry = self.seq_shards[s_idx]
+        act_loc = g - int(self.seq_sample_offsets[s_idx])
+        raw_loc = _active_to_raw_local_index(act_loc, self._seq_dropped_gaps[s_idx])
+        return ShardSampleLocation(
+            modality="sequence",
+            global_sample_index=g,
+            shard_index=s_idx,
+            shard_id=str(entry["shard_id"]),
+            rel_path=str(entry["rel_path"]),
+            origin_track=str(entry["origin_track"]),
+            active_local_index=act_loc,
+            raw_local_index=raw_loc,
+        )
+
+    def locate_sequence_by_token(self, global_token_offset: int) -> ShardTokenLocation:
+        """Resolve `global_token_offset` in $O(\\log N_{\\mathrm{shards}})$ time via `seq_token_offsets`."""
+        t = int(global_token_offset)
+        if t < 0 or t >= self.total_sequence_tokens:
+            raise IndexError(f"global_token_offset={t} out of range [0, {self.total_sequence_tokens})")
+        s_idx = int(np.searchsorted(self.seq_token_offsets, t, side="right")) - 1
+        entry = self.seq_shards[s_idx]
+        return ShardTokenLocation(
+            modality="sequence",
+            global_token_offset=t,
+            shard_index=s_idx,
+            shard_id=str(entry["shard_id"]),
+            rel_path=str(entry["rel_path"]),
+            origin_track=str(entry["origin_track"]),
+            shard_token_offset=t - int(self.seq_token_offsets[s_idx]),
+        )
+
+    def locate_struct3d_sample(self, global_3d_idx: int) -> ShardSampleLocation:
+        """Resolve `global_3d_idx` in $O(\\log N_{\\mathrm{shards}})$ time via `struct3d_sample_offsets`."""
+        g = int(global_3d_idx)
+        if g < 0 or g >= self.total_structures_3d:
+            raise IndexError(f"global_3d_idx={g} out of range [0, {self.total_structures_3d})")
+        s_idx = int(np.searchsorted(self.struct3d_sample_offsets, g, side="right")) - 1
+        entry = self.struct3d_shards[s_idx]
+        act_loc = g - int(self.struct3d_sample_offsets[s_idx])
+        raw_loc = _active_to_raw_local_index(act_loc, self._s3d_dropped_gaps[s_idx])
+        return ShardSampleLocation(
+            modality="struct3d",
+            global_sample_index=g,
+            shard_index=s_idx,
+            shard_id=str(entry["shard_id"]),
+            rel_path=str(entry["rel_path"]),
+            origin_track=str(entry["origin_track"]),
+            active_local_index=act_loc,
+            raw_local_index=raw_loc,
+        )
+
+    def locate_struct3d_by_residue(self, global_residue_offset: int) -> ShardTokenLocation:
+        """Resolve `global_residue_offset` in $O(\\log N_{\\mathrm{shards}})$ time via `struct3d_residue_offsets`."""
+        r = int(global_residue_offset)
+        if r < 0 or r >= self.total_residues_3d:
+            raise IndexError(f"global_residue_offset={r} out of range [0, {self.total_residues_3d})")
+        s_idx = int(np.searchsorted(self.struct3d_residue_offsets, r, side="right")) - 1
+        entry = self.struct3d_shards[s_idx]
+        return ShardTokenLocation(
+            modality="struct3d",
+            global_token_offset=r,
+            shard_index=s_idx,
+            shard_id=str(entry["shard_id"]),
+            rel_path=str(entry["rel_path"]),
+            origin_track=str(entry["origin_track"]),
+            shard_token_offset=r - int(self.struct3d_residue_offsets[s_idx]),
+        )
+
+
+class IndexedPanModalDataset(_TorchDataset[dict[str, Any]]):
+    """Zero-copy `np.memmap` dataset driven by `DualTrackCorpusIndex` (`Track A` or `Track B`).
+
+    Drop-in compatible with `StratifiedPanModalMegacorpusSampler` and `PanModalMegacorpusDataset.collate_batch`.
+    """
+
+    def __init__(self, index: DualTrackCorpusIndex) -> None:
+        self.index = index
+        self.seq_shards: list[SequenceMegacorpusShard] = [
+            SequenceMegacorpusShard(index.resolve_shard_path(str(e["rel_path"]))) for e in index.seq_shards
+        ]
+        self.struct3d_shards: list[Struct3DMegacorpusShard] = [
+            Struct3DMegacorpusShard(index.resolve_shard_path(str(e["rel_path"]))) for e in index.struct3d_shards
+        ]
+
+        seq_raw_cum = [0]
+        has_any_seq_drops = False
+        for e, sh in zip(index.seq_shards, self.seq_shards):
+            seq_raw_cum.append(seq_raw_cum[-1] + sh.n_sequences)
+            if int(e.get("n_sequences_dropped_dedup", 0)) > 0:
+                has_any_seq_drops = True
+        self.seq_shard_cum = np.asarray(seq_raw_cum, dtype=np.int64)
+        self.n_seq_total_raw = int(self.seq_shard_cum[-1])
+
+        if has_any_seq_drops:
+            active_raw: list[int] = []
+            for s_idx, sh in enumerate(self.seq_shards):
+                base = int(self.seq_shard_cum[s_idx])
+                n_act = int(index.seq_shards[s_idx]["n_sequences_active"])
+                gaps = index._seq_dropped_gaps[s_idx]
+                for act_i in range(n_act):
+                    active_raw.append(base + _active_to_raw_local_index(act_i, gaps))
+            self.active_seq_global_indices: np.ndarray | None = np.asarray(active_raw, dtype=np.int64)
+        else:
+            self.active_seq_global_indices = None
+
+        s3d_shard_ids: list[int] = []
+        s3d_local_ids: list[int] = []
+        s3d_lengths: list[np.ndarray] = []
+        for s_idx, sh3 in enumerate(self.struct3d_shards):
+            offs = sh3.offsets
+            lens_sh = (offs[1:] - offs[:-1]).astype(np.int32)
+            n_act = int(index.struct3d_shards[s_idx]["n_chains_active"])
+            gaps3 = index._s3d_dropped_gaps[s_idx]
+            if gaps3 is None:
+                s3d_shard_ids.extend([s_idx] * sh3.n_chains)
+                s3d_local_ids.extend(range(sh3.n_chains))
+                s3d_lengths.append(lens_sh)
+            else:
+                kept_raw = [_active_to_raw_local_index(act_i, gaps3) for act_i in range(n_act)]
+                s3d_shard_ids.extend([s_idx] * len(kept_raw))
+                s3d_local_ids.extend(kept_raw)
+                if kept_raw:
+                    s3d_lengths.append(lens_sh[np.asarray(kept_raw, dtype=np.int64)])
+
+        self.struct3d_ref_shard = np.asarray(s3d_shard_ids, dtype=np.int32)
+        self.struct3d_ref_local = np.asarray(s3d_local_ids, dtype=np.int32)
+        self.struct3d_lengths = (
+            np.concatenate(s3d_lengths, axis=0) if s3d_lengths else np.zeros((0,), dtype=np.int32)
+        )
+
+    @classmethod
+    def from_index_file(
+        cls,
+        index_path: Path | str,
+        *,
+        megacorpus_root: Path | str | None = None,
+    ) -> IndexedPanModalDataset:
+        return cls(DualTrackCorpusIndex.load(index_path, megacorpus_root=megacorpus_root))
+
+    @property
+    def track_id(self) -> str:
+        return self.index.track_id
+
+    @property
+    def n_seq_items(self) -> int:
+        return self.index.total_sequences
+
+    @property
+    def n_3d_items(self) -> int:
+        return int(self.struct3d_ref_shard.size)
+
+    @property
+    def total_seq_tokens(self) -> int:
+        return self.index.total_sequence_tokens
+
+    @property
+    def total_3d_residues(self) -> int:
+        return int(self.struct3d_lengths.astype(np.int64).sum())
+
+    def __len__(self) -> int:
+        return self.n_seq_items + self.n_3d_items
+
+    @staticmethod
+    def encode_3d_item_id(idx_3d: int) -> int:
+        return -int(idx_3d) - 1
+
+    @staticmethod
+    def decode_3d_item_id(item_id: int) -> int:
+        return (-int(item_id)) - 1
+
+    def get_seq_length(self, seq_item_idx: int) -> int:
+        loc = self.index.locate_sequence_sample(int(seq_item_idx))
+        sh = self.seq_shards[loc.shard_index]
+        return int(sh.offsets[loc.raw_local_index + 1] - sh.offsets[loc.raw_local_index])
+
+    def get_seq_family_id(self, seq_item_idx: int) -> int:
+        loc = self.index.locate_sequence_sample(int(seq_item_idx))
+        sh = self.seq_shards[loc.shard_index]
+        return int(sh.family_ids[loc.raw_local_index])
+
+    def __getitem__(self, item_id: int) -> dict[str, Any]:
+        iid = int(item_id)
+        if iid >= 0:
+            loc = self.index.locate_sequence_sample(iid)
+            sh = self.seq_shards[loc.shard_index]
+            s0 = int(sh.offsets[loc.raw_local_index])
+            s1 = int(sh.offsets[loc.raw_local_index + 1])
+            return {
+                "item_id": iid,
+                "has_3d": False,
+                "origin_track": loc.origin_track,
+                "tokens": np.asarray(sh.tokens[s0:s1], dtype=np.uint8),
+                "family_id": int(sh.family_ids[loc.raw_local_index]),
+                "coords_ncaco": None,
+                "coord_mask": None,
+                "z1_3di": None,
+                "mean_plddt": float("nan"),
+            }
+
+        idx_3d = self.decode_3d_item_id(iid)
+        loc3 = self.index.locate_struct3d_sample(idx_3d)
+        sh3 = self.struct3d_shards[loc3.shard_index]
+        r_loc = loc3.raw_local_index
+        s0 = int(sh3.offsets[r_loc])
+        s1 = int(sh3.offsets[r_loc + 1])
+        return {
+            "item_id": iid,
+            "has_3d": True,
+            "origin_track": loc3.origin_track,
+            "tokens": np.asarray(sh3.tokens[s0:s1], dtype=np.uint8),
+            "family_id": int(sh3.family_ids[r_loc]),
+            "coords_ncaco": np.asarray(sh3.coords_ncaco[s0:s1], dtype=np.float32),
+            "coord_mask": np.asarray(sh3.coord_mask[s0:s1], dtype=np.bool_),
+            "z1_3di": np.asarray(sh3.z1_3di[s0:s1], dtype=np.uint8),
+            "mean_plddt": float(sh3.mean_plddt[r_loc]),
+        }
+
+    def collate_batch(
+        self,
+        item_ids: Sequence[int] | np.ndarray,
+        *,
+        max_len: int = 1024,
+        pad_aa_id: int = PAD_AA_ID,
+        device: Any = None,
+    ) -> dict[str, Any]:
+        """Collate a mixed 3D + sequence batch into padded Arena-compatible tensors."""
+        if torch is None:  # pragma: no cover
+            raise RuntimeError("PyTorch is required for IndexedPanModalDataset.collate_batch")
+        rows = [self[int(i)] for i in item_ids]
+        bsz = len(rows)
+        if bsz == 0:
+            raise ValueError("Cannot collate an empty batch")
+        padded_len = min(int(max_len), max(max(1, int(r["tokens"].size)) for r in rows))
+
+        tok_buf = np.full((bsz, padded_len), int(pad_aa_id), dtype=np.int64)
+        val_buf = np.zeros((bsz, padded_len), dtype=np.bool_)
+        ncaco_buf = np.full((bsz, padded_len, 4, 3), np.nan, dtype=np.float32)
+        z1_buf = np.full((bsz, padded_len), -1, dtype=np.int64)
+        has_3d_buf = np.zeros((bsz,), dtype=np.bool_)
+        fam_buf = np.zeros((bsz,), dtype=np.int64)
+
+        for r_idx, row in enumerate(rows):
+            toks = row["tokens"]
+            ln = min(padded_len, int(toks.size))
+            tok_buf[r_idx, :ln] = toks[:ln].astype(np.int64)
+            val_buf[r_idx, :ln] = True
+            fam_buf[r_idx] = int(row["family_id"])
+            if row["has_3d"]:
+                has_3d_buf[r_idx] = True
+                crd = row["coords_ncaco"][:ln].astype(np.float32)
+                msk = row["coord_mask"][:ln]
+                ncaco_buf[r_idx, :ln] = np.where(msk[:, None, None], crd, np.nan)
+                z1_slice = row["z1_3di"][:ln].astype(np.int64)
+                z1_buf[r_idx, :ln] = np.where(msk, z1_slice, -1)
+
+        dev = device if device is not None else torch.device("cpu")
+        coords_ncaco_t = torch.from_numpy(ncaco_buf).to(device=dev, dtype=torch.float32)
+        return {
+            "targets_aa": torch.from_numpy(tok_buf).to(device=dev, dtype=torch.long),
+            "valid_mask": torch.from_numpy(val_buf).to(device=dev, dtype=torch.bool),
+            "coords_ncaco": coords_ncaco_t,
+            "coords_xyz": coords_ncaco_t[:, :, 1, :],
+            "z1_targets": torch.from_numpy(z1_buf).to(device=dev, dtype=torch.long),
+            "has_3d": torch.from_numpy(has_3d_buf).to(device=dev, dtype=torch.bool),
+            "family_ids": torch.from_numpy(fam_buf).to(device=dev, dtype=torch.long),
+        }
+
+
+# --------------------------------------------------------------------------- #
+# 4. WSD 70%-80% Plateau Bifurcation Plan & Atomic Fork Checkpoint Serialization
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class DataStreamCursorState:
+    """Deterministic `(epoch, shard_cursor, sample_offset)` DataLoader stream state across WSD bifurcation."""
+
+    epoch: int
+    shard_cursor: int
+    sample_offset: int
+    global_step: int
+    consumed_tokens: int
+    active_track_id: str
+    active_index_relpath: str
+    active_index_sha256: str = ""
+    rng_seed: int = 20261207
+    forked_from_track_a_step: int | None = None
+
+    def __post_init__(self) -> None:
+        if int(self.epoch) < 0 or int(self.shard_cursor) < 0 or int(self.sample_offset) < 0:
+            raise ValueError(
+                f"Negative cursor component in DataStreamCursorState: "
+                f"({self.epoch}, {self.shard_cursor}, {self.sample_offset})"
+            )
+        if int(self.global_step) < 0 or int(self.consumed_tokens) < 0:
+            raise ValueError("global_step and consumed_tokens must be >= 0")
+        if self.active_track_id not in (TRACK_A_ID, TRACK_B_ID):
+            raise ValueError(f"Unsupported active_track_id {self.active_track_id!r}")
+        assert_no_forbidden_infra_strings(self.active_index_relpath, label="active_index_relpath")
+
+    @classmethod
+    def derive_from_index(
+        cls,
+        index: DualTrackCorpusIndex,
+        *,
+        global_step: int,
+        global_batch_tokens: int,
+        global_batch_samples: int,
+        active_index_relpath: str,
+        rng_seed: int = 20261207,
+        forked_from_track_a_step: int | None = None,
+    ) -> DataStreamCursorState:
+        """Compute deterministic `(epoch, shard_cursor, sample_offset)` at `global_step` on `index`."""
+        step = int(global_step)
+        consumed_toks = step * int(global_batch_tokens)
+        total_seq = index.total_sequences
+        if total_seq > 0:
+            total_seq_drawn = step * max(1, int(global_batch_samples))
+            epoch = total_seq_drawn // total_seq
+            within_epoch = total_seq_drawn % total_seq
+            loc = index.locate_sequence_sample(within_epoch)
+            shard_cursor = loc.shard_index
+            sample_offset = loc.active_local_index
+        elif index.total_structures_3d > 0:
+            total_3d_drawn = step * max(1, int(global_batch_samples))
+            epoch = total_3d_drawn // index.total_structures_3d
+            within_epoch = total_3d_drawn % index.total_structures_3d
+            loc3 = index.locate_struct3d_sample(within_epoch)
+            shard_cursor = loc3.shard_index
+            sample_offset = loc3.active_local_index
+        else:
+            epoch, shard_cursor, sample_offset = 0, 0, 0
+
+        return cls(
+            epoch=int(epoch),
+            shard_cursor=int(shard_cursor),
+            sample_offset=int(sample_offset),
+            global_step=step,
+            consumed_tokens=int(consumed_toks),
+            active_track_id=index.track_id,
+            active_index_relpath=str(active_index_relpath),
+            active_index_sha256=index.index_sha256,
+            rng_seed=int(rng_seed),
+            forked_from_track_a_step=forked_from_track_a_step,
+        )
+
+    def transition_to_track_b(
+        self,
+        *,
+        track_b_index_relpath: str = TRACK_B_DEFAULT_INDEX_FILENAME,
+        track_b_index: DualTrackCorpusIndex | None = None,
+        track_b_rng_seed: int | None = None,
+    ) -> DataStreamCursorState:
+        """Switch DataLoader stream state from Track A onto Track B at the WSD plateau bifurcation point."""
+        b_sha = track_b_index.index_sha256 if track_b_index is not None else ""
+        next_epoch = int(self.epoch) + 1
+        eff_seed = int(track_b_rng_seed) if track_b_rng_seed is not None else (int(self.rng_seed) ^ 0x54524B42)
+        return DataStreamCursorState(
+            epoch=next_epoch,
+            shard_cursor=0,
+            sample_offset=0,
+            global_step=int(self.global_step),
+            consumed_tokens=int(self.consumed_tokens),
+            active_track_id=TRACK_B_ID,
+            active_index_relpath=str(track_b_index_relpath),
+            active_index_sha256=b_sha,
+            rng_seed=eff_seed,
+            forked_from_track_a_step=int(self.global_step),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out = {
+            "epoch": int(self.epoch),
+            "shard_cursor": int(self.shard_cursor),
+            "sample_offset": int(self.sample_offset),
+            "global_step": int(self.global_step),
+            "consumed_tokens": int(self.consumed_tokens),
+            "active_track_id": self.active_track_id,
+            "active_index_relpath": self.active_index_relpath,
+            "active_index_sha256": self.active_index_sha256,
+            "rng_seed": int(self.rng_seed),
+            "forked_from_track_a_step": (
+                None if self.forked_from_track_a_step is None else int(self.forked_from_track_a_step)
+            ),
+        }
+        assert_no_forbidden_infra_strings(out, label="DataStreamCursorState")
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DataStreamCursorState:
+        raw_fork = data.get("forked_from_track_a_step")
+        return cls(
+            epoch=int(data["epoch"]),
+            shard_cursor=int(data["shard_cursor"]),
+            sample_offset=int(data["sample_offset"]),
+            global_step=int(data["global_step"]),
+            consumed_tokens=int(data["consumed_tokens"]),
+            active_track_id=str(data["active_track_id"]),
+            active_index_relpath=str(data["active_index_relpath"]),
+            active_index_sha256=str(data.get("active_index_sha256", "")),
+            rng_seed=int(data.get("rng_seed", 20261207)),
+            forked_from_track_a_step=None if raw_fork is None else int(raw_fork),
+        )
+
+
+@dataclass(frozen=True)
+class Stage3BifurcationSpec:
+    """Configuration contract for Stage-3 WSD (`70%-80%` constant-peak-LR plateau) Track A -> Track B bifurcation."""
+
+    total_tokens: int
+    global_batch_tokens: int
+    warmup_fraction: float = 0.02
+    bifurcation_fraction: float = 0.75
+    cooldown_fraction: float = 0.20
+    min_lr_ratio: float = 0.05
+    track_b_mode: str = "fork_from_track_a_wsd_plateau"
+    track_b_branch_tokens_override: int | None = None
+    global_batch_samples: int = 256
+    seed: int = 20261207
+    track_a_index_relpath: str = TRACK_A_DEFAULT_INDEX_FILENAME
+    track_b_index_relpath: str = TRACK_B_DEFAULT_INDEX_FILENAME
+    fork_checkpoint_filename: str = WSD_FORK_CHECKPOINT_FILENAME
+
+    def __post_init__(self) -> None:
+        if int(self.total_tokens) <= 0:
+            raise ValueError(f"total_tokens must be > 0, got {self.total_tokens}")
+        if int(self.global_batch_tokens) <= 0:
+            raise ValueError(f"global_batch_tokens must be > 0, got {self.global_batch_tokens}")
+        if not (0.0 <= float(self.warmup_fraction) < 0.70):
+            raise ValueError(f"warmup_fraction must lie in [0.0, 0.70), got {self.warmup_fraction}")
+        if not (0.70 <= float(self.bifurcation_fraction) <= 0.80):
+            raise ValueError(
+                f"bifurcation_fraction must lie within WSD plateau window [0.70, 0.80], got {self.bifurcation_fraction}"
+            )
+        if not (0.0 < float(self.cooldown_fraction) <= 0.30):
+            raise ValueError(f"cooldown_fraction must lie in (0.0, 0.30], got {self.cooldown_fraction}")
+        if float(self.bifurcation_fraction) > (1.0 - float(self.cooldown_fraction)) + 1e-12:
+            raise ValueError(
+                f"bifurcation_fraction ({self.bifurcation_fraction}) exceeds WSD plateau end "
+                f"1 - cooldown_fraction ({1.0 - float(self.cooldown_fraction):.4f}); fork would fall inside LR decay!"
+            )
+        if not (0.0 < float(self.min_lr_ratio) <= 1.0):
+            raise ValueError(f"min_lr_ratio must lie in (0.0, 1.0], got {self.min_lr_ratio}")
+        if self.track_b_mode not in TRACK_B_BRANCH_MODES:
+            raise ValueError(f"track_b_mode must be one of {TRACK_B_BRANCH_MODES}, got {self.track_b_mode!r}")
+        if self.track_b_branch_tokens_override is not None and int(self.track_b_branch_tokens_override) <= 0:
+            raise ValueError("track_b_branch_tokens_override must be > 0 when specified")
+        if int(self.global_batch_samples) < 1:
+            raise ValueError(f"global_batch_samples must be >= 1, got {self.global_batch_samples}")
+        assert_no_forbidden_infra_strings(self.track_a_index_relpath, label="track_a_index_relpath")
+        assert_no_forbidden_infra_strings(self.track_b_index_relpath, label="track_b_index_relpath")
+        assert_no_forbidden_infra_strings(self.fork_checkpoint_filename, label="fork_checkpoint_filename")
+
+
+def compute_wsd_lr_multiplier(
+    step: int,
+    *,
+    total_steps: int,
+    warmup_steps: int,
+    cooldown_steps: int,
+    min_lr_ratio: float = 0.05,
+) -> float:
+    """Evaluate WSD learning-rate multiplier in `[min_lr_ratio, 1.0]` at 0-indexed optimizer `step`."""
+    s = max(0, min(int(total_steps), int(step)))
+    if int(warmup_steps) > 0 and s < int(warmup_steps):
+        return float(s + 1) / float(warmup_steps)
+    plateau_end = int(total_steps) - int(cooldown_steps)
+    if s <= plateau_end or int(cooldown_steps) <= 0:
+        return 1.0
+    decay_progress = float(s - plateau_end) / float(cooldown_steps)
+    decay_progress = min(1.0, max(0.0, decay_progress))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * decay_progress))
+    return float(min_lr_ratio) + (1.0 - float(min_lr_ratio)) * cosine
+
+
+@dataclass(frozen=True)
+class Stage3BifurcationPlan:
+    """Resolved exact integer step schedule & deterministic fork cursor manifest for Stage-3 Track A / Track B."""
+
+    spec: Stage3BifurcationSpec
+    total_steps: int
+    warmup_steps: int
+    plateau_start_step: int
+    plateau_end_step: int
+    bifurcation_step: int
+    lr_multiplier_at_bifurcation: float
+    track_a_post_fork_plateau_steps: int
+    track_a_cooldown_steps: int
+    track_a_remaining_steps: int
+    track_b_start_step: int
+    track_b_warmup_steps: int
+    track_b_plateau_adapt_steps: int
+    track_b_cooldown_steps: int
+    track_b_branch_steps: int
+    track_a_fork_cursor: DataStreamCursorState
+    track_b_entry_cursor: DataStreamCursorState
+
+    def lr_multiplier_track_a(self, step: int) -> float:
+        return compute_wsd_lr_multiplier(
+            step,
+            total_steps=self.total_steps,
+            warmup_steps=self.warmup_steps,
+            cooldown_steps=self.track_a_cooldown_steps,
+            min_lr_ratio=self.spec.min_lr_ratio,
+        )
+
+    def lr_multiplier_track_b(self, branch_local_step: int) -> float:
+        loc = max(0, min(self.track_b_branch_steps, int(branch_local_step)))
+        if self.spec.track_b_mode == "from_scratch_full_budget":
+            return compute_wsd_lr_multiplier(
+                loc,
+                total_steps=self.track_b_branch_steps,
+                warmup_steps=self.track_b_warmup_steps,
+                cooldown_steps=self.track_b_cooldown_steps,
+                min_lr_ratio=self.spec.min_lr_ratio,
+            )
+        if loc <= self.track_b_plateau_adapt_steps or self.track_b_cooldown_steps <= 0:
+            return 1.0
+        decay_progress = float(loc - self.track_b_plateau_adapt_steps) / float(self.track_b_cooldown_steps)
+        decay_progress = min(1.0, max(0.0, decay_progress))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * decay_progress))
+        return float(self.spec.min_lr_ratio) + (1.0 - float(self.spec.min_lr_ratio)) * cosine
+
+    def to_dict(self) -> dict[str, Any]:
+        doc = {
+            "schema": STAGE3_WSD_BIFURCATION_SCHEMA,
+            "created_utc": _now_utc(),
+            "total_tokens": int(self.spec.total_tokens),
+            "global_batch_tokens": int(self.spec.global_batch_tokens),
+            "global_batch_samples": int(self.spec.global_batch_samples),
+            "warmup_fraction": float(self.spec.warmup_fraction),
+            "bifurcation_fraction": float(self.spec.bifurcation_fraction),
+            "cooldown_fraction": float(self.spec.cooldown_fraction),
+            "min_lr_ratio": float(self.spec.min_lr_ratio),
+            "track_b_mode": self.spec.track_b_mode,
+            "total_steps": int(self.total_steps),
+            "warmup_steps": int(self.warmup_steps),
+            "plateau_start_step": int(self.plateau_start_step),
+            "plateau_end_step": int(self.plateau_end_step),
+            "bifurcation_step": int(self.bifurcation_step),
+            "bifurcation_tokens": int(self.bifurcation_step * self.spec.global_batch_tokens),
+            "lr_multiplier_at_bifurcation": float(self.lr_multiplier_at_bifurcation),
+            "is_strictly_inside_wsd_peak_plateau": bool(
+                self.plateau_start_step <= self.bifurcation_step <= self.plateau_end_step
+                and abs(self.lr_multiplier_at_bifurcation - 1.0) < 1e-12
+            ),
+            "track_a_post_fork_plateau_steps": int(self.track_a_post_fork_plateau_steps),
+            "track_a_cooldown_steps": int(self.track_a_cooldown_steps),
+            "track_a_remaining_steps": int(self.track_a_remaining_steps),
+            "track_b_start_step": int(self.track_b_start_step),
+            "track_b_warmup_steps": int(self.track_b_warmup_steps),
+            "track_b_plateau_adapt_steps": int(self.track_b_plateau_adapt_steps),
+            "track_b_cooldown_steps": int(self.track_b_cooldown_steps),
+            "track_b_branch_steps": int(self.track_b_branch_steps),
+            "fork_checkpoint_filename": self.spec.fork_checkpoint_filename,
+            "fork_checkpoint_sha256_filename": f"{self.spec.fork_checkpoint_filename}.sha256",
+            "track_a_index_relpath": self.spec.track_a_index_relpath,
+            "track_b_index_relpath": self.spec.track_b_index_relpath,
+            "track_a_fork_cursor": self.track_a_fork_cursor.to_dict(),
+            "track_b_entry_cursor": self.track_b_entry_cursor.to_dict(),
+        }
+        assert_no_forbidden_infra_strings(doc, label="Stage3BifurcationPlan")
+        return doc
+
+
+def build_wsd_bifurcation_plan(
+    spec: Stage3BifurcationSpec | None = None,
+    *,
+    total_tokens: int | None = None,
+    global_batch_tokens: int | None = None,
+    warmup_fraction: float = 0.02,
+    bifurcation_fraction: float = 0.75,
+    cooldown_fraction: float = 0.20,
+    min_lr_ratio: float = 0.05,
+    track_b_mode: str = "fork_from_track_a_wsd_plateau",
+    track_b_branch_tokens_override: int | None = None,
+    global_batch_samples: int = 256,
+    seed: int = 20261207,
+    track_a_index: DualTrackCorpusIndex | None = None,
+    track_b_index: DualTrackCorpusIndex | None = None,
+    output_path: Path | str | None = None,
+) -> Stage3BifurcationPlan:
+    """Compute exact WSD `70%-80%` plateau bifurcation steps and deterministic DataLoader fork cursors."""
+    if spec is None:
+        if total_tokens is None or global_batch_tokens is None:
+            raise ValueError("Either `spec` or both `total_tokens` and `global_batch_tokens` must be provided")
+        spec = Stage3BifurcationSpec(
+            total_tokens=int(total_tokens),
+            global_batch_tokens=int(global_batch_tokens),
+            warmup_fraction=float(warmup_fraction),
+            bifurcation_fraction=float(bifurcation_fraction),
+            cooldown_fraction=float(cooldown_fraction),
+            min_lr_ratio=float(min_lr_ratio),
+            track_b_mode=str(track_b_mode),
+            track_b_branch_tokens_override=track_b_branch_tokens_override,
+            global_batch_samples=int(global_batch_samples),
+            seed=int(seed),
+        )
+
+    t_toks = int(spec.total_tokens)
+    b_toks = int(spec.global_batch_tokens)
+    total_steps = (t_toks + b_toks - 1) // b_toks
+    if total_steps < 10:
+        raise ValueError(
+            f"total_steps={total_steps} is too small for WSD plateau bifurcation (requires >= 10 optimizer steps)"
+        )
+
+    warmup_steps = int(round(total_steps * float(spec.warmup_fraction)))
+    cooldown_steps = max(1, int(round(total_steps * float(spec.cooldown_fraction))))
+    plateau_start = warmup_steps
+    plateau_end = total_steps - cooldown_steps
+    bifurcation_step = int(round(total_steps * float(spec.bifurcation_fraction)))
+
+    if not (plateau_start <= bifurcation_step <= plateau_end) or bifurcation_step <= 0 or bifurcation_step >= total_steps:
+        raise ValueError(
+            f"bifurcation_step={bifurcation_step} falls outside WSD constant-LR plateau "
+            f"[{plateau_start}, {plateau_end}] (total_steps={total_steps})"
+        )
+    if warmup_steps > 0 and bifurcation_step <= warmup_steps:
+        raise ValueError(
+            f"bifurcation_step={bifurcation_step} must be strictly after warmup_steps={warmup_steps}"
+        )
+
+    lr_mult_at_fork = compute_wsd_lr_multiplier(
+        bifurcation_step,
+        total_steps=total_steps,
+        warmup_steps=warmup_steps,
+        cooldown_steps=cooldown_steps,
+        min_lr_ratio=spec.min_lr_ratio,
+    )
+    if abs(lr_mult_at_fork - 1.0) > 1e-12:
+        raise RuntimeError(
+            f"Internal WSD invariant violated: lr_multiplier at bifurcation_step={bifurcation_step} is {lr_mult_at_fork} != 1.0"
+        )
+
+    track_a_post_fork_plateau = plateau_end - bifurcation_step
+    track_a_remaining = total_steps - bifurcation_step
+
+    if spec.track_b_mode == "fork_from_track_a_wsd_plateau":
+        track_b_start_step = bifurcation_step
+        track_b_warmup = 0
+        if spec.track_b_branch_tokens_override is not None:
+            tb_branch_steps = max(1, (int(spec.track_b_branch_tokens_override) + b_toks - 1) // b_toks)
+            tb_cooldown = min(tb_branch_steps, cooldown_steps)
+        else:
+            tb_branch_steps = track_a_remaining
+            tb_cooldown = cooldown_steps
+        tb_plateau_adapt = tb_branch_steps - tb_cooldown
+    else:
+        track_b_start_step = 0
+        if spec.track_b_branch_tokens_override is not None:
+            tb_branch_steps = max(10, (int(spec.track_b_branch_tokens_override) + b_toks - 1) // b_toks)
+            track_b_warmup = int(round(tb_branch_steps * float(spec.warmup_fraction)))
+            tb_cooldown = max(1, int(round(tb_branch_steps * float(spec.cooldown_fraction))))
+        else:
+            tb_branch_steps = total_steps
+            track_b_warmup = warmup_steps
+            tb_cooldown = cooldown_steps
+        tb_plateau_adapt = tb_branch_steps - track_b_warmup - tb_cooldown
+
+    if track_a_index is not None:
+        a_cursor = DataStreamCursorState.derive_from_index(
+            track_a_index,
+            global_step=bifurcation_step,
+            global_batch_tokens=b_toks,
+            global_batch_samples=spec.global_batch_samples,
+            active_index_relpath=spec.track_a_index_relpath,
+            rng_seed=spec.seed,
+        )
+    else:
+        a_cursor = DataStreamCursorState(
+            epoch=0,
+            shard_cursor=0,
+            sample_offset=bifurcation_step * int(spec.global_batch_samples),
+            global_step=bifurcation_step,
+            consumed_tokens=bifurcation_step * b_toks,
+            active_track_id=TRACK_A_ID,
+            active_index_relpath=spec.track_a_index_relpath,
+            rng_seed=spec.seed,
+        )
+
+    if spec.track_b_mode == "fork_from_track_a_wsd_plateau":
+        b_cursor = a_cursor.transition_to_track_b(
+            track_b_index_relpath=spec.track_b_index_relpath,
+            track_b_index=track_b_index,
+        )
+    else:
+        b_cursor = DataStreamCursorState(
+            epoch=0,
+            shard_cursor=0,
+            sample_offset=0,
+            global_step=0,
+            consumed_tokens=0,
+            active_track_id=TRACK_B_ID,
+            active_index_relpath=spec.track_b_index_relpath,
+            active_index_sha256=track_b_index.index_sha256 if track_b_index is not None else "",
+            rng_seed=int(spec.seed) ^ 0x54524B42,
+            forked_from_track_a_step=None,
+        )
+
+    plan = Stage3BifurcationPlan(
+        spec=spec,
+        total_steps=total_steps,
+        warmup_steps=warmup_steps,
+        plateau_start_step=plateau_start,
+        plateau_end_step=plateau_end,
+        bifurcation_step=bifurcation_step,
+        lr_multiplier_at_bifurcation=lr_mult_at_fork,
+        track_a_post_fork_plateau_steps=track_a_post_fork_plateau,
+        track_a_cooldown_steps=cooldown_steps,
+        track_a_remaining_steps=track_a_remaining,
+        track_b_start_step=track_b_start_step,
+        track_b_warmup_steps=track_b_warmup,
+        track_b_plateau_adapt_steps=tb_plateau_adapt,
+        track_b_cooldown_steps=tb_cooldown,
+        track_b_branch_steps=tb_branch_steps,
+        track_a_fork_cursor=a_cursor,
+        track_b_entry_cursor=b_cursor,
+    )
+    if output_path is not None:
+        atomic_write_json_with_sha256(Path(output_path), plan.to_dict())
+    return plan
+
+
+def save_atomic_wsd_bifurcation_fork_checkpoint(
+    checkpoint_dir: Path | str,
+    state_payload: Mapping[str, Any],
+    *,
+    plan: Stage3BifurcationPlan,
+    track_a_cursor: DataStreamCursorState | None = None,
+    allow_overwrite: bool = False,
+) -> dict[str, Any]:
+    """Atomically write immutable `ckpt_wsd_bifurcation_fork.pt` (+ `.sha256`) and companion fork manifest."""
+    if torch is None:  # pragma: no cover
+        raise RuntimeError("PyTorch is required to save ckpt_wsd_bifurcation_fork.pt")
+    out_dir = Path(checkpoint_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    ckpt_path = out_dir / plan.spec.fork_checkpoint_filename
+    sha_path = Path(f"{ckpt_path}.sha256")
+    manifest_path = out_dir / WSD_FORK_MANIFEST_FILENAME
+
+    if ckpt_path.exists() and not allow_overwrite:
+        raise FileExistsError(
+            f"Refusing to overwrite immutable WSD bifurcation fork checkpoint: {ckpt_path}"
+        )
+
+    eff_a_cursor = track_a_cursor if track_a_cursor is not None else plan.track_a_fork_cursor
+    eff_b_cursor = eff_a_cursor.transition_to_track_b(
+        track_b_index_relpath=plan.spec.track_b_index_relpath,
+    )
+    if not eff_b_cursor.active_index_sha256 and plan.track_b_entry_cursor.active_index_sha256:
+        eff_b_cursor = DataStreamCursorState.from_dict(
+            {
+                **eff_b_cursor.to_dict(),
+                "active_index_sha256": plan.track_b_entry_cursor.active_index_sha256,
+            }
+        )
+
+    wrapped_payload = {
+        **dict(state_payload),
+        "wsd_bifurcation": {
+            "schema": STAGE3_FORK_CHECKPOINT_MANIFEST_SCHEMA,
+            "bifurcation_step": int(plan.bifurcation_step),
+            "lr_multiplier_at_bifurcation": float(plan.lr_multiplier_at_bifurcation),
+            "track_a_fork_cursor": eff_a_cursor.to_dict(),
+            "track_b_entry_cursor": eff_b_cursor.to_dict(),
+            "plan": plan.to_dict(),
+        },
+    }
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{ckpt_path.name}.tmp_", dir=str(out_dir))
+    os.close(fd)
+    tmp_p = Path(tmp_name)
+    try:
+        torch.save(wrapped_payload, tmp_p)
+        with tmp_p.open("rb") as fh:
+            os.fsync(fh.fileno())
+        ckpt_sha = sha256_file(tmp_p)
+        ckpt_size = int(tmp_p.stat().st_size)
+        os.replace(tmp_p, ckpt_path)
+    except BaseException:
+        tmp_p.unlink(missing_ok=True)
+        raise
+
+    sha_tmp = out_dir / f".{sha_path.name}.tmp_{os.getpid()}"
+    sha_tmp.write_text(f"{ckpt_sha}  {ckpt_path.name}\n", encoding="utf-8")
+    os.replace(sha_tmp, sha_path)
+
+    fork_manifest = {
+        "schema": STAGE3_FORK_CHECKPOINT_MANIFEST_SCHEMA,
+        "created_utc": _now_utc(),
+        "checkpoint_file": ckpt_path.name,
+        "checkpoint_size_bytes": ckpt_size,
+        "checkpoint_sha256": ckpt_sha,
+        "bifurcation_step": int(plan.bifurcation_step),
+        "lr_multiplier_at_bifurcation": float(plan.lr_multiplier_at_bifurcation),
+        "source_index_relpath": plan.spec.track_a_index_relpath,
+        "target_track_b_index_relpath": plan.spec.track_b_index_relpath,
+        "track_a_fork_cursor": eff_a_cursor.to_dict(),
+        "track_b_entry_cursor": eff_b_cursor.to_dict(),
+    }
+    assert_no_forbidden_infra_strings(fork_manifest, label="ckpt_wsd_bifurcation_fork_manifest")
+    atomic_write_json_with_sha256(manifest_path, fork_manifest)
+    return fork_manifest
+
+
+def load_verified_wsd_bifurcation_fork_checkpoint(
+    checkpoint_path: Path | str,
+    *,
+    map_location: str = "cpu",
+) -> tuple[dict[str, Any], DataStreamCursorState]:
+    """Verify `ckpt_wsd_bifurcation_fork.pt.sha256` and return `(checkpoint_dict, track_b_entry_cursor)`."""
+    if torch is None:  # pragma: no cover
+        raise RuntimeError("PyTorch is required to load ckpt_wsd_bifurcation_fork.pt")
+    ckpt_p = Path(checkpoint_path).resolve()
+    sha_p = Path(f"{ckpt_p}.sha256")
+    if not ckpt_p.is_file() or not sha_p.is_file():
+        raise RuntimeError(f"Missing WSD bifurcation fork checkpoint or .sha256 sidecar: {ckpt_p}")
+
+    expected_tokens = sha_p.read_text(encoding="utf-8").strip().split()
+    actual_sha = sha256_file(ckpt_p)
+    if not expected_tokens or expected_tokens[0] != actual_sha:
+        raise RuntimeError(
+            f"SHA-256 verification failed for WSD fork checkpoint {ckpt_p}: "
+            f"expected {expected_tokens[:1]}, got {actual_sha}"
+        )
+
+    payload = torch.load(ckpt_p, map_location=map_location, weights_only=False)
+    if not isinstance(payload, dict) or "wsd_bifurcation" not in payload:
+        raise RuntimeError(f"Checkpoint {ckpt_p} is missing mandatory 'wsd_bifurcation' metadata block")
+    fork_meta = payload["wsd_bifurcation"]
+    b_cursor = DataStreamCursorState.from_dict(fork_meta["track_b_entry_cursor"])
+    if b_cursor.active_track_id != TRACK_B_ID:
+        raise RuntimeError(f"Expected Track B entry cursor in fork checkpoint, got {b_cursor.active_track_id!r}")
+    return payload, b_cursor
+
+
+__all__ = [
+    "CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT",
+    "CORPUS_TRACK_ZERO_LEAKAGE",
+    "DataStreamCursorState",
+    "DualTrackCorpusIndex",
+    "IndexedPanModalDataset",
+    "ORIGIN_TRACK_A_BASE",
+    "ORIGIN_TRACK_B_COMPLEMENT",
+    "SEQ_BASE_DIRNAME",
+    "SEQ_COMPLEMENT_DIRNAME",
+    "STAGE3_FORK_CHECKPOINT_MANIFEST_SCHEMA",
+    "STAGE3_TRACK_A_INDEX_SCHEMA",
+    "STAGE3_TRACK_B_INDEX_SCHEMA",
+    "STAGE3_WSD_BIFURCATION_SCHEMA",
+    "STRUCT3D_BASE_DIRNAME",
+    "STRUCT3D_COMPLEMENT_DIRNAME",
+    "ShardSampleLocation",
+    "ShardTokenLocation",
+    "Stage3BifurcationPlan",
+    "Stage3BifurcationSpec",
+    "TRACK_A_DEFAULT_INDEX_FILENAME",
+    "TRACK_A_ID",
+    "TRACK_B_BRANCH_MODES",
+    "TRACK_B_DEFAULT_INDEX_FILENAME",
+    "TRACK_B_ID",
+    "VALID_CORPUS_TRACKS",
+    "WSD_BIFURCATION_DEFAULT_FILENAME",
+    "WSD_FORK_CHECKPOINT_FILENAME",
+    "WSD_FORK_MANIFEST_FILENAME",
+    "build_stage3_dual_track_indices",
+    "build_track_a_zero_leakage_index",
+    "build_track_b_open_comparable_index",
+    "build_wsd_bifurcation_plan",
+    "compute_wsd_lr_multiplier",
+    "load_and_verify_shard_manifest",
+    "load_holdout_sha256_sets",
+    "load_verified_wsd_bifurcation_fork_checkpoint",
+    "save_atomic_wsd_bifurcation_fork_checkpoint",
+    "validate_open_complement_shard",
+    "validate_track_a_zero_leakage_shard",
+]

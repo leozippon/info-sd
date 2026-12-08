@@ -128,6 +128,7 @@ def _is_muon_eligible_arena_param(name: str, param: nn.Parameter) -> bool:
         "compact_engram",
         "lookup",
         "attnres_queries",
+        "attnres_gates",
         "loop_step_emb",
         "loop_gates",
         "loop_pass_scale",
@@ -166,7 +167,11 @@ def build_arena_optimizer(
     spec = raw.spec
     opt_key = str(optimizer_name).strip().lower()
     if engram_weight_decay is None or float(engram_weight_decay) < 0.0:
-        eff_engram_wd = 0.01 if (spec.is_bifurcated_flash2_isd_candidate and spec.uses_engram) else 0.0
+        eff_engram_wd = (
+            0.01
+            if ((spec.is_bifurcated_flash2_isd_candidate or spec.is_champion_fusion_isd_candidate) and spec.uses_engram)
+            else 0.0
+        )
     else:
         eff_engram_wd = float(engram_weight_decay)
 
@@ -194,6 +199,7 @@ def build_arena_optimizer(
         "norm",
         "bias",
         "attnres_queries",
+        "attnres_gates",
         "loop_step_emb",
         "loop_gates",
         "loop_pass_scale",
@@ -439,7 +445,7 @@ def compute_arena_training_loss(
         if in_cooldown is None
         else (bool(in_cooldown) and (eff_lr_scale < 0.999))
     )
-    if spec.is_cd_bifurcated_flash2_isd_candidate:
+    if spec.is_cd_bifurcated_flash2_isd_candidate or spec.is_champion_fusion_isd_candidate:
         aux_scale = (eff_lr_scale * eff_lr_scale) if eff_in_cooldown else 1.0
         flow_trunk_alpha = 0.05 * aux_scale
     else:
@@ -586,10 +592,23 @@ def compute_arena_training_loss(
             total_loss = total_loss + out.moe_aux_loss.float()
             metrics["loss_moe_aux"] = float(out.moe_aux_loss.detach().item())
 
-        if spec.is_isd_candidate and raw.flow_head is not None and raw.aux_head is not None:
+        if spec.is_isd_candidate and raw.aux_head is not None:
             if ca_for_targets is not None and out.has_gt_3d is not None and out.active_3d_input is not None:
+                flow_loss = total_loss * 0.0
+                flow_val = 0.0
                 b_loss_final = total_loss * 0.0
-                if spec.uses_flash_flow_head:
+                if raw.flow_head is None:
+                    assert out.h_mid is not None and raw.final_burial_head is not None
+                    c_loss, b_loss, b_loss_final, aux_m = raw.aux_head.compute_bifurcated_loss(
+                        out.h_mid,
+                        out.h_final,
+                        raw.final_burial_head,
+                        ca_for_targets,
+                        out.has_gt_3d,
+                        supervise_res_mask=(~out.active_3d_input),
+                        long_range_emphasis=True,
+                    )
+                elif spec.uses_flash_flow_head:
                     assert flash_flow_loss is not None
                     flow_loss = flash_flow_loss
                     flow_val = flash_flow_val
@@ -1015,7 +1034,10 @@ def execute_arena_run(
                 if (
                     homolog_bank is not None
                     and run_spec.model_spec.uses_flash_cross_homolog
-                    and not run_spec.model_spec.is_bifurcated_flash2_isd_candidate
+                    and not (
+                        run_spec.model_spec.is_bifurcated_flash2_isd_candidate
+                        or run_spec.model_spec.is_champion_fusion_isd_candidate
+                    )
                 ):
                     hom_pre_sampled = True
                     p_h_drop = float(run_spec.model_spec.p_homolog_drop)
@@ -1112,6 +1134,7 @@ def execute_arena_run(
 
             torch.nn.utils.clip_grad_norm_(raw_model.parameters(), max_norm=1.0)
             optimizer.step()
+            raw_model.step_moe_router_biases(sync_ddp=ctx.is_distributed)
             last_step_loss = accum_loss_val
 
             now_m = time.monotonic()

@@ -144,7 +144,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     # Ad-hoc single-run construction flags (when --queue-json is not used)
     p.add_argument("--arch-family", type=str, default=None, help="Architecture family name")
-    p.add_argument("--scale-tier", type=str, default="35m", help="Scale tier (2m, 8m, 35m, 150m, 35m_iso_active)")
+    p.add_argument(
+        "--scale-tier",
+        type=str,
+        default="35m",
+        help="Scale tier (2m, 8m, 35m, 150m, 35m_iso_active, 350m_iso_active, 650m_iso_active, 1000m_iso_active)",
+    )
     p.add_argument("--pool-type", type=str, default="synthetic", choices=("pure_random", "synthetic", "natural"))
     p.add_argument("--objective", type=str, default=None, choices=("mlm_15", "mdm", "two_stage"))
     p.add_argument("--epochs", type=int, default=None)

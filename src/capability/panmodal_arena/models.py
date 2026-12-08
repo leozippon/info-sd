@@ -7,10 +7,12 @@ import math
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
 from ..architectures.engram import MultiHeadPrimeEngramLookup
+from ..architectures.residual_routing import attnres_depth_aggregate, attnres_key_rmsnorm
 from .spec import (
     ALT_MASK_AA_ID,
     AUX_BURIAL_DIM,
@@ -42,6 +44,8 @@ from .spec import (
     Z_INPUT_VOCAB_SIZE,
     Z_VOCAB_SIZE,
     exact_arena_param_breakdown,
+    resolve_champion_cross_homolog_layers,
+    resolve_champion_macro_block_ends,
     resolve_cross_homolog_layers,
     resolve_flash_looped_partition,
     resolve_looped_partition,
@@ -2114,6 +2118,121 @@ class SparseTop2MoEFFN(nn.Module):
         return out_flat.view(bsz, seq_len, d), aux_loss
 
 
+class BatchedSparseTop2MoEFFN(nn.Module):
+    """High-throughput Batched Top-2 of 8 Sparse SwiGLU MoE FFN (`2` `torch.bmm` GEMMs + FP32 z-loss & balance loss).
+
+    - Exact FP32 `softmax` routing with explicit `z_loss` (`1e-3`) and load-balancing loss (`1e-2`) matching
+      `SparseTop2MoEFFN` (`sota_aido_moe`), computed over valid tokens without materializing `[N_v, K, E]` one-hot tensors.
+    - Vectorized 2-`torch.bmm` dispatch across `[E, max_c, ...]` eliminating per-expert Python GEMM loops.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        d_ff: int,
+        *,
+        n_experts: int = 8,
+        top_k: int = 2,
+        z_loss_coeff: float = 1.0e-3,
+        balance_loss_coeff: float = 1.0e-2,
+        n_layers: int = 1,
+        norm_eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.d_ff = int(d_ff)
+        self.n_experts = int(n_experts)
+        self.top_k = int(top_k)
+        self.z_loss_coeff = float(z_loss_coeff)
+        self.balance_loss_coeff = float(balance_loss_coeff)
+
+        self.ffn_norm = RMSNorm(self.d_model, eps=norm_eps)
+        self.router = nn.Linear(self.d_model, self.n_experts, bias=False)
+        self.expert_w12 = nn.Parameter(torch.empty((self.n_experts, self.d_model, 2 * self.d_ff)))
+        self.expert_w3 = nn.Parameter(torch.empty((self.n_experts, self.d_ff, self.d_model)))
+
+        nn.init.normal_(self.router.weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.expert_w12, mean=0.0, std=0.02)
+        nn.init.normal_(self.expert_w3, mean=0.0, std=0.02 / math.sqrt(2.0 * float(max(1, int(n_layers)))))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz, seq_len, d = x.shape
+        h = self.ffn_norm(x)
+        flat_h = h.reshape(-1, d)
+        flat_valid = valid_mask.reshape(-1).to(dtype=torch.bool)
+
+        amp_dev = "cuda" if x.is_cuda else "cpu"
+        with torch.amp.autocast(amp_dev, enabled=False):
+            router_logits = F.linear(flat_h.float(), self.router.weight.float())
+            probs = F.softmax(router_logits, dim=-1)
+            top_vals, top_idx = torch.topk(probs, k=self.top_k, dim=-1)
+            gates = top_vals / top_vals.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+
+            with torch.no_grad():
+                assign_exp = torch.where(
+                    flat_valid.unsqueeze(1),
+                    top_idx,
+                    torch.full_like(top_idx, self.n_experts),
+                ).reshape(-1)
+                counts_all = torch.bincount(assign_exp, minlength=self.n_experts + 1)[: self.n_experts]
+
+            max_c = int(counts_all.max().item()) if (flat_h.shape[0] > 0 and counts_all.numel() > 0) else 0
+            if max_c > 0:
+                v_logits = router_logits[flat_valid]
+                v_probs = probs[flat_valid]
+                z_loss = (torch.logsumexp(v_logits, dim=-1) ** 2).mean()
+                # Exact algebraic identity with F.one_hot(v_top, E).float().mean(dim=1).mean(dim=0):
+                # sum_i sum_k 1[v_top[i, k] == e] / (N_v * K) == counts_all[e] / counts_all.sum()
+                f_e = counts_all.to(dtype=torch.float32) / counts_all.sum().to(dtype=torch.float32).clamp(min=1.0)
+                p_e = v_probs.mean(dim=0)
+                bal_loss = float(self.n_experts) * (f_e * p_e).sum()
+                aux_loss = self.z_loss_coeff * z_loss + self.balance_loss_coeff * bal_loss
+            else:
+                aux_loss = router_logits.sum() * 0.0
+
+        if max_c == 0 or flat_h.shape[0] == 0:
+            zero_touch = (self.router.weight.sum() + self.expert_w12.sum() + self.expert_w3.sum()) * 0.0
+            zero_out = (flat_h * 0.0 + zero_touch.to(dtype=flat_h.dtype)).to(dtype=x.dtype)
+            return zero_out.view(bsz, seq_len, d), aux_loss
+
+        sorted_exp, perm = torch.sort(assign_exp)
+        valid_pos = sorted_exp < self.n_experts
+        starts = counts_all.cumsum(0) - counts_all
+        e_clamped = sorted_exp.clamp(max=self.n_experts - 1)
+        slots = torch.arange(assign_exp.numel(), device=x.device) - starts[e_clamped]
+
+        e_v = sorted_exp[valid_pos]
+        s_v = slots[valid_pos]
+        p_v = perm[valid_pos]
+        tok_v = torch.div(p_v, self.top_k, rounding_mode="floor")
+        gate_v = gates.reshape(-1)[p_v]
+
+        bucket_tok = torch.zeros((self.n_experts, max_c), dtype=torch.long, device=x.device)
+        bucket_gate = torch.zeros((self.n_experts, max_c), dtype=torch.float32, device=x.device)
+        bucket_tok[e_v, s_v] = tok_v
+        bucket_gate[e_v, s_v] = gate_v
+
+        x_b = flat_h.index_select(0, bucket_tok.reshape(-1)).view(self.n_experts, max_c, d)
+        w12 = self.expert_w12.to(dtype=x_b.dtype)
+        w3 = self.expert_w3.to(dtype=x_b.dtype)
+        gu = torch.bmm(x_b, w12)
+        g_act, u_act = gu.chunk(2, dim=-1)
+        y_b = torch.bmm(F.silu(g_act) * u_act, w3)
+        y_w = (y_b.float() * bucket_gate.unsqueeze(-1)).to(dtype=flat_h.dtype)
+
+        out_flat = torch.zeros_like(flat_h)
+        out_flat.index_add_(0, bucket_tok.reshape(-1), y_w.reshape(-1, d))
+        return out_flat.view(bsz, seq_len, d), aux_loss
+
+
+# Backward-compatible alias for package exports
+AuxLossFreeBatchedMoEFFN = BatchedSparseTop2MoEFFN
+
+
 class ArenaTransformerBlock(nn.Module):
     """Unified Transformer block supporting Flash QK-Norm OR DiffAttn, and SwiGLU OR Sparse MoE."""
 
@@ -2121,6 +2240,11 @@ class ArenaTransformerBlock(nn.Module):
         super().__init__()
         self.layer_idx = int(layer_idx)
         self.uses_moe = spec.uses_moe
+        use_bal_init = (
+            spec.is_champion_fusion_isd_candidate
+            or spec.is_flash2_isd_candidate
+            or spec.is_legacy_r2_isd_candidate
+        )
         if spec.uses_diff_attn:
             self.attn: nn.Module = DiffQKNormSelfAttention(
                 spec.d_model, spec.n_heads, layer_idx=layer_idx, norm_eps=spec.norm_eps
@@ -2130,11 +2254,22 @@ class ArenaTransformerBlock(nn.Module):
                 spec.d_model,
                 spec.n_heads,
                 norm_eps=spec.norm_eps,
-                balanced_fan_in_init=(spec.is_flash2_isd_candidate or spec.is_legacy_r2_isd_candidate),
+                balanced_fan_in_init=use_bal_init,
             )
 
-        if spec.uses_moe:
-            self.ffn: nn.Module = SparseTop2MoEFFN(
+        if spec.uses_batched_moe:
+            self.ffn: nn.Module = BatchedSparseTop2MoEFFN(
+                spec.d_model,
+                spec.d_ff,
+                n_experts=spec.moe_n_experts,
+                top_k=spec.moe_top_k,
+                z_loss_coeff=spec.moe_z_loss_coeff,
+                balance_loss_coeff=spec.moe_balance_loss_coeff,
+                n_layers=spec.n_layers,
+                norm_eps=spec.norm_eps,
+            )
+        elif spec.uses_moe:
+            self.ffn = SparseTop2MoEFFN(
                 spec.d_model,
                 spec.d_ff,
                 n_experts=spec.moe_n_experts,
@@ -2148,7 +2283,7 @@ class ArenaTransformerBlock(nn.Module):
                 spec.d_model,
                 spec.d_ff,
                 norm_eps=spec.norm_eps,
-                balanced_fan_in_init=(spec.is_flash2_isd_candidate or spec.is_legacy_r2_isd_candidate),
+                balanced_fan_in_init=use_bal_init,
             )
 
     def forward_standard(
@@ -2159,7 +2294,7 @@ class ArenaTransformerBlock(nn.Module):
         valid_mask: torch.Tensor,
         *,
         attn_bias: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         x = x + self.attn(x, cos, sin, attn_bias=attn_bias)
         if self.uses_moe:
             ffn_out, aux_loss = self.ffn(x, valid_mask)
@@ -2181,7 +2316,7 @@ class HomologContextualizer(nn.Module):
             self.d_model,
             spec.n_heads,
             norm_eps=spec.norm_eps,
-            balanced_fan_in_init=spec.is_flash2_isd_candidate,
+            balanced_fan_in_init=(spec.is_flash2_isd_candidate or spec.is_champion_fusion_isd_candidate),
         )
         nn.init.normal_(self.hom_role_emb, mean=0.0, std=0.02)
 
@@ -2309,8 +2444,9 @@ class CompactSwiGLUEngram(nn.Module):
         super().__init__()
         self.d_model = int(spec.d_model)
         self.d_mem = int(spec.engram_d_mem)
-        self.token_mask_prob: float = 0.25 if spec.is_bifurcated_flash2_isd_candidate else 0.0
-        self.output_dropout: float = 0.15 if spec.is_bifurcated_flash2_isd_candidate else 0.0
+        use_reg = spec.is_bifurcated_flash2_isd_candidate or spec.is_champion_fusion_isd_candidate
+        self.token_mask_prob: float = 0.25 if use_reg else 0.0
+        self.output_dropout: float = 0.15 if use_reg else 0.0
         self.lookup = MultiHeadPrimeEngramLookup(
             orders=spec.engram_orders,
             n_heads=spec.engram_n_heads,
@@ -2546,7 +2682,9 @@ class PanModalArenaModel(nn.Module):
                 d_model=d,
                 d_knn=spec.knn_hidden_dim,
                 norm_eps=spec.norm_eps,
-                bifurcated_mode=spec.is_bifurcated_flash2_isd_candidate,
+                bifurcated_mode=(
+                    spec.is_bifurcated_flash2_isd_candidate or spec.is_champion_fusion_isd_candidate
+                ),
             )
         elif spec.is_isd_candidate:
             pair_heads = (spec.n_heads // 2) if spec.uses_diff_attn else spec.n_heads
@@ -2567,7 +2705,9 @@ class PanModalArenaModel(nn.Module):
         )
         self.norm_f = RMSNorm(d, eps=spec.norm_eps)
         self.mid_norm: RMSNorm | None = (
-            RMSNorm(d, eps=spec.norm_eps) if spec.is_bifurcated_flash2_isd_candidate else None
+            RMSNorm(d, eps=spec.norm_eps)
+            if (spec.is_bifurcated_flash2_isd_candidate or spec.is_champion_fusion_isd_candidate)
+            else None
         )
         highway_init = 0.15 if spec.is_bifurcated_flash2_isd_candidate else 0.20
         self.mid_highway_gate: nn.Parameter | None = (
@@ -2576,10 +2716,14 @@ class PanModalArenaModel(nn.Module):
             else None
         )
 
-        # 4. Profluent E1 & Flash-2 Trimodal interleaved cross-homolog modules
+        # 4. Profluent E1, Flash-2 Trimodal, & Champion Fusion interleaved cross-homolog modules
         if fam == "sota_profluent_e1" or spec.uses_flash_cross_homolog:
             self.homolog_ctx: HomologContextualizer | None = HomologContextualizer(spec)
-            x_layers = resolve_cross_homolog_layers(spec.n_layers)
+            x_layers = (
+                resolve_champion_cross_homolog_layers(spec.n_layers)
+                if spec.is_champion_fusion_isd_candidate
+                else resolve_cross_homolog_layers(spec.n_layers)
+            )
             self._xattn_layer_map: dict[int, int] = {l_idx: slot for slot, l_idx in enumerate(x_layers)}
             self.cross_homolog_layers: nn.ModuleList | None = nn.ModuleList(
                 [
@@ -2587,7 +2731,9 @@ class PanModalArenaModel(nn.Module):
                         d,
                         spec.n_heads,
                         norm_eps=spec.norm_eps,
-                        balanced_fan_in_init=spec.is_flash2_isd_candidate,
+                        balanced_fan_in_init=(
+                            spec.is_flash2_isd_candidate or spec.is_champion_fusion_isd_candidate
+                        ),
                     )
                     for _ in x_layers
                 ]
@@ -2597,21 +2743,36 @@ class PanModalArenaModel(nn.Module):
             self._xattn_layer_map = {}
             self.cross_homolog_layers = None
 
-        # 5. BF16 Selective Looped Mid-Core (Flash-2) OR Legacy Looped-k2 + FP32 Block-AttnRes
-        if spec.uses_flash_looped_core:
+        # 5. Champion 4-Block FP32 AttnRes OR BF16 Selective Looped Mid-Core (Flash-2) OR Legacy Looped-k2
+        if spec.uses_champion_block_attnres:
+            self.stem_layers = 0
+            self.core_layers = spec.n_layers
+            self.readout_layers = 0
+            self.loop_step_emb: nn.Parameter | None = None
+            self.loop_pass_scale: nn.Parameter | None = None
+            self.loop_gates: nn.Parameter | None = None
+            n_mb = len(resolve_champion_macro_block_ends(spec.n_layers))
+            self.attnres_queries: nn.Parameter | None = nn.Parameter(
+                torch.zeros((n_mb, d), dtype=torch.float32)
+            )
+            init_ar_gates = torch.full((n_mb, d), 0.05, dtype=torch.float32)
+            init_ar_gates[-1].fill_(0.15)
+            self.attnres_gates: nn.Parameter | None = nn.Parameter(init_ar_gates)
+        elif spec.uses_flash_looped_core:
             stem_l, core_l, read_l = resolve_flash_looped_partition(spec.n_layers)
             self.stem_layers = stem_l
             self.core_layers = core_l
             self.readout_layers = read_l
-            self.loop_step_emb: nn.Parameter | None = nn.Parameter(
+            self.loop_step_emb = nn.Parameter(
                 torch.zeros((spec.k_loop, d), dtype=torch.float32)
             )
             init_pass_scale = torch.ones((spec.k_loop, core_l), dtype=torch.float32)
             if spec.k_loop > 1:
                 init_pass_scale[1:].fill_(0.5)
-            self.loop_pass_scale: nn.Parameter | None = nn.Parameter(init_pass_scale)
-            self.loop_gates: nn.Parameter | None = None
-            self.attnres_queries: nn.Parameter | None = None
+            self.loop_pass_scale = nn.Parameter(init_pass_scale)
+            self.loop_gates = None
+            self.attnres_queries = None
+            self.attnres_gates = None
         elif spec.uses_looped:
             stem_l, core_l, read_l = resolve_looped_partition(spec.n_layers)
             self.stem_layers = stem_l
@@ -2632,6 +2793,7 @@ class PanModalArenaModel(nn.Module):
             self.attnres_queries = nn.Parameter(
                 torch.zeros((n_exec_sub + 1, d), dtype=torch.float32)
             )
+            self.attnres_gates = None
         else:
             self.stem_layers = 0
             self.core_layers = spec.n_layers
@@ -2640,6 +2802,7 @@ class PanModalArenaModel(nn.Module):
             self.loop_pass_scale = None
             self.loop_gates = None
             self.attnres_queries = None
+            self.attnres_gates = None
 
         self.compact_engram: CompactSwiGLUEngram | None = (
             CompactSwiGLUEngram(spec) if spec.uses_engram else None
@@ -2675,18 +2838,18 @@ class PanModalArenaModel(nn.Module):
             nn.init.normal_(self.lm_head.weight, mean=0.0, std=out_std)
 
         if spec.is_isd_candidate:
-            if spec.uses_flash_flow_head:
-                self.flow_head: SE3FlashFlowHead | SE3RectifiedFlowHead | SE3FlowFormerHead | None = (
-                    SE3FlashFlowHead(
-                        d,
-                        spec.flow_hidden_dim,
-                        n_heads=FLOW_FORMER_HEADS,
-                        max_seq_len=spec.max_seq_len,
-                        rope_base=spec.rope_base,
-                        norm_eps=spec.norm_eps,
-                        n_blocks=(1 if spec.is_bifurcated_flash2_isd_candidate else 2),
-                        dropout=(0.10 if spec.is_bifurcated_flash2_isd_candidate else 0.0),
-                    )
+            if not spec.has_flow_head:
+                self.flow_head: SE3FlashFlowHead | SE3RectifiedFlowHead | SE3FlowFormerHead | None = None
+            elif spec.uses_flash_flow_head:
+                self.flow_head = SE3FlashFlowHead(
+                    d,
+                    spec.flow_hidden_dim,
+                    n_heads=FLOW_FORMER_HEADS,
+                    max_seq_len=spec.max_seq_len,
+                    rope_base=spec.rope_base,
+                    norm_eps=spec.norm_eps,
+                    n_blocks=(1 if spec.is_bifurcated_flash2_isd_candidate else 2),
+                    dropout=(0.10 if spec.is_bifurcated_flash2_isd_candidate else 0.0),
                 )
             elif spec.uses_flowformer_head:
                 self.flow_head = SE3FlowFormerHead(
@@ -2704,7 +2867,7 @@ class PanModalArenaModel(nn.Module):
             self.aux_head: BiophysicalAuxHead | None = BiophysicalAuxHead(
                 d, spec.aux_hidden_dim, norm_eps=spec.norm_eps
             )
-            if spec.is_bifurcated_flash2_isd_candidate:
+            if spec.is_bifurcated_flash2_isd_candidate or spec.is_champion_fusion_isd_candidate:
                 self.final_burial_head: nn.Linear | None = nn.Linear(d, AUX_BURIAL_DIM, bias=True)
                 nn.init.normal_(self.final_burial_head.weight, mean=0.0, std=0.02)
                 nn.init.zeros_(self.final_burial_head.bias)
@@ -2738,10 +2901,48 @@ class PanModalArenaModel(nn.Module):
         self._ddp_conditional_params: tuple[nn.Parameter, ...] = tuple(cond_params)
 
     def get_aux_conditioning(self, out: ArenaForwardOutput) -> torch.Tensor:
-        """Return mid-trunk `out.h_mid` for bifurcated Flash-2 candidates, else `out.h_final`."""
-        if self.spec.is_bifurcated_flash2_isd_candidate and out.h_mid is not None:
+        """Return mid-trunk `out.h_mid` for bifurcated Flash-2 & Champion Fusion candidates, else `out.h_final`."""
+        if (
+            self.spec.is_bifurcated_flash2_isd_candidate
+            or self.spec.is_champion_fusion_isd_candidate
+        ) and out.h_mid is not None:
             return out.h_mid
         return out.h_final
+
+    @torch.no_grad()
+    def step_moe_router_biases(self, *, sync_ddp: bool = True) -> None:
+        """No-op under explicit FP32 softmax z-loss + load-balancing loss; updates `router_bias` only if present."""
+        if not self.spec.uses_aux_loss_free_moe or len(self.blocks) == 0:
+            return
+        dev = next(self.parameters()).device
+        n_exp = int(self.spec.moe_n_experts)
+        rows: list[torch.Tensor] = []
+        for blk in self.blocks:
+            acc = getattr(blk.ffn, "_accum_counts", None)
+            if hasattr(blk.ffn, "_accum_counts"):
+                blk.ffn._accum_counts = None  # type: ignore[union-attr]
+            if acc is None:
+                rows.append(torch.zeros(n_exp, dtype=torch.float64, device=dev))
+            else:
+                rows.append(acc.to(device=dev, dtype=torch.float64))
+        stacked = torch.stack(rows, dim=0)
+        if sync_ddp and dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+            dist.all_reduce(stacked, op=dist.ReduceOp.SUM)
+        target = 1.0 / float(max(1, n_exp))
+        for l_idx, blk in enumerate(self.blocks):
+            rb = getattr(blk.ffn, "router_bias", None)
+            if rb is None:
+                continue
+            row = stacked[l_idx]
+            row_sum = float(row.sum().item())
+            if row_sum <= 0.0:
+                continue
+            fracs = (row / row_sum).to(dtype=torch.float32)
+            rate = float(getattr(blk.ffn, "bias_update_rate", 1.0e-3))
+            delta = torch.sign(torch.full_like(fracs, target) - fracs) * rate
+            rb.add_(delta.to(device=rb.device, dtype=rb.dtype))
+            rb.sub_(rb.mean())
+            rb.clamp_(-0.25, 0.25)
 
     def get_flow_conditioning(
         self,
@@ -2907,7 +3108,7 @@ class PanModalArenaModel(nn.Module):
             assert self.tok_emb is not None and self.z1_emb is not None
             z_in = self._resolve_discrete_z1_input(z1_ids, v_mask, struct_mask)
             x = self.tok_emb(seq_tok) + self.z1_emb(z_in)
-        elif self.spec.is_flash2_isd_candidate:
+        elif self.spec.is_flash2_isd_candidate or self.spec.is_champion_fusion_isd_candidate:
             assert self.tok_emb is not None and isinstance(self.se3_reader, SE3FlashKNNReader)
             x = self.tok_emb(seq_tok)
             node_3d, knn_pack, has_gt_3d, active_3d = self.se3_reader(
@@ -2971,7 +3172,7 @@ class PanModalArenaModel(nn.Module):
                     if homolog_valid is not None
                     else torch.ones((bsz, k_avail), dtype=torch.bool, device=dev)
                 )
-                if self.spec.is_bifurcated_flash2_isd_candidate:
+                if self.spec.is_bifurcated_flash2_isd_candidate or self.spec.is_champion_fusion_isd_candidate:
                     if self.training and (not homolog_pre_sampled) and self.spec.p_homolog_drop > 0.0 and k_avail > 0:
                         max_k = max(1, min(k_avail, int(self.spec.max_homologs)))
                         strata_h = (
@@ -3018,7 +3219,135 @@ class PanModalArenaModel(nn.Module):
         moe_aux_total: torch.Tensor | None = None
         h_mid: torch.Tensor | None = None
 
-        if self.spec.is_flash2_isd_candidate:
+        if self.spec.is_champion_fusion_isd_candidate:
+            # Champion Fusion: Batched Sparse Top-2 MoE (FP32 z-loss + balance loss) + 4-Block FP32 AttnRes + SE(3) KNN + 2-Layer Homolog
+            assert (
+                isinstance(self.se3_reader, SE3FlashKNNReader)
+                and self.mid_norm is not None
+                and self.attnres_queries is not None
+                and self.attnres_gates is not None
+            )
+            sdpa_bias = self._compose_sdpa_bias(v_mask, None, x.dtype)
+
+            hom_kv_c: torch.Tensor | None = None
+            hom_tok_valid_c: torch.Tensor | None = None
+            all_hom_valid_c = False
+            sel_hom_c: torch.Tensor | None = None
+            if (
+                self.spec.uses_flash_cross_homolog
+                and self.homolog_ctx is not None
+                and self.tok_emb is not None
+                and eff_hom_ids is not None
+                and eff_hom_valid is not None
+                and bool(eff_hom_valid.any().item())
+            ):
+                row_has_hom = (eff_hom_valid.unsqueeze(-1) & (eff_hom_ids != PAD_AA_ID)).view(bsz, -1).any(dim=1)
+                if bool(row_has_hom.any().item()):
+                    if bool(row_has_hom.all().item()):
+                        hom_kv_c, hom_tok_valid_c, all_hom_valid_c = self.homolog_ctx(
+                            self.tok_emb, eff_hom_ids, eff_hom_valid, self.rope_cos, self.rope_sin
+                        )
+                    else:
+                        sel_hom_c = torch.nonzero(row_has_hom, as_tuple=False).squeeze(-1)
+                        hom_kv_c, hom_tok_valid_c, all_hom_valid_c = self.homolog_ctx(
+                            self.tok_emb,
+                            eff_hom_ids.index_select(0, sel_hom_c),
+                            eff_hom_valid.index_select(0, sel_hom_c),
+                            self.rope_cos,
+                            self.rope_sin,
+                        )
+
+            def _maybe_run_champ_xattn(cur_x: torch.Tensor, layer_idx: int) -> torch.Tensor:
+                if (
+                    layer_idx in self._xattn_layer_map
+                    and self.cross_homolog_layers is not None
+                    and hom_kv_c is not None
+                    and hom_tok_valid_c is not None
+                    and eff_hom_ids is not None
+                ):
+                    slot = self._xattn_layer_map[layer_idx]
+                    if sel_hom_c is None:
+                        return cur_x + self.cross_homolog_layers[slot](
+                            cur_x,
+                            hom_kv_c,
+                            hom_tok_valid_c,
+                            k_hom=int(eff_hom_ids.shape[1]),
+                            l_hom=int(eff_hom_ids.shape[2]),
+                            cos=self.rope_cos,
+                            sin=self.rope_sin,
+                            all_hom_valid=all_hom_valid_c,
+                        )
+                    x_sub = cur_x.index_select(0, sel_hom_c)
+                    delta_sub = self.cross_homolog_layers[slot](
+                        x_sub,
+                        hom_kv_c,
+                        hom_tok_valid_c,
+                        k_hom=int(eff_hom_ids.shape[1]),
+                        l_hom=int(eff_hom_ids.shape[2]),
+                        cos=self.rope_cos,
+                        sin=self.rope_sin,
+                        all_hom_valid=all_hom_valid_c,
+                    )
+                    return cur_x.index_add(0, sel_hom_c, delta_sub.to(dtype=cur_x.dtype))
+                return cur_x
+
+            macro_ends = resolve_champion_macro_block_ends(len(self.blocks))
+            end_to_mb = {end_l: mb_i for mb_i, end_l in enumerate(macro_ends)}
+            n_mb = len(macro_ends)
+            mid_mb = max(0, n_mb // 2 - 1)
+            knn_mb_0 = 0
+            knn_mb_1 = min(n_mb - 2, 2) if n_mb >= 3 else (1 if n_mb == 2 else 0)
+
+            bank_srcs_c: list[torch.Tensor] = [x.float()]
+            bank_keys_c: list[torch.Tensor] = [attnres_key_rmsnorm(x, eps=self.spec.norm_eps)]
+            x_mid = x
+
+            for l_idx, blk in enumerate(self.blocks):
+                assert isinstance(blk, ArenaTransformerBlock)
+                x, blk_aux = blk.forward_standard(
+                    x, self.rope_cos, self.rope_sin, v_mask, attn_bias=sdpa_bias
+                )
+                if blk_aux is not None:
+                    moe_aux_total = blk_aux if moe_aux_total is None else (moe_aux_total + blk_aux)
+                x = _maybe_run_champ_xattn(x, l_idx)
+                if l_idx in end_to_mb:
+                    mb_i = end_to_mb[l_idx]
+                    if mb_i == 0 and self.compact_engram is not None:
+                        x = x + self.compact_engram(x, seq_tok, v_mask)
+                    if knn_pack is not None:
+                        if mb_i == knn_mb_0:
+                            x = x + self.se3_reader.apply_knn_layer(0, x, knn_pack)
+                        elif mb_i == knn_mb_1 and knn_mb_1 != knn_mb_0:
+                            x = x + self.se3_reader.apply_knn_layer(1, x, knn_pack)
+                    h_depth, _ = attnres_depth_aggregate(
+                        self.attnres_queries[mb_i],
+                        bank_srcs_c,
+                        bank_keys_c,
+                    )
+                    x = x + (self.attnres_gates[mb_i].float() * h_depth.float()).to(dtype=x.dtype)
+                    if mb_i < n_mb - 1:
+                        bank_srcs_c.append(x.float())
+                        bank_keys_c.append(attnres_key_rmsnorm(x, eps=self.spec.norm_eps))
+                    if mb_i == mid_mb:
+                        x_mid = x
+                    if record_depth_taps:
+                        if mb_i == 0:
+                            depth_taps.append(("stem", x))
+                        elif mb_i == 1:
+                            depth_taps.append(("loop1", x))
+                        elif mb_i == 2:
+                            depth_taps.append(("loop2", x))
+
+            h_mid = self.mid_norm(x_mid)
+            h_final = self.norm_f(x)
+            if record_depth_taps:
+                existing = {name for name, _ in depth_taps}
+                for req_name in ("stem", "loop1", "loop2"):
+                    if req_name not in existing:
+                        depth_taps.append((req_name, x))
+                depth_taps.append(("final", h_final))
+
+        elif self.spec.is_flash2_isd_candidate:
             # 100% Native BF16 FlashAttention-2 (`sdpa_bias is None` on unpadded batches!) + Mid-Highway
             assert isinstance(self.se3_reader, SE3FlashKNNReader) and self.mid_highway_gate is not None
             sdpa_bias = self._compose_sdpa_bias(v_mask, None, x.dtype)
@@ -3203,7 +3532,7 @@ class PanModalArenaModel(nn.Module):
                 x, blk_aux = blk.forward_standard(
                     x, self.rope_cos, self.rope_sin, v_mask, attn_bias=sdpa_bias
                 )
-                if self.spec.uses_moe:
+                if self.spec.uses_moe and blk_aux is not None:
                     moe_aux_total = blk_aux if moe_aux_total is None else (moe_aux_total + blk_aux)
                 if (
                     fam == "sota_profluent_e1"
@@ -3434,19 +3763,75 @@ def count_arena_parameters(model: nn.Module) -> dict[str, int]:
     if not isinstance(cur, PanModalArenaModel):
         raise TypeError(f"Expected PanModalArenaModel, got {type(cur).__name__}")
 
+    def _mod_params(mod: nn.Module | None) -> int:
+        return int(sum(p.numel() for p in mod.parameters())) if mod is not None else 0
+
     live_total = int(sum(p.numel() for p in cur.parameters()))
-    brk = exact_arena_param_breakdown(cur.spec)
-    if live_total != brk["P_total"]:
-        raise AssertionError(
-            f"Parameter accounting drift for {cur.spec.arch_family}: "
-            f"live_total={live_total:,} != analytical={brk['P_total']:,}"
+    live_embed = _mod_params(cur.compound_emb) + _mod_params(cur.tok_emb) + _mod_params(cur.z1_emb)
+    live_reader = _mod_params(cur.prosst_pair_bias) + _mod_params(cur.se3_reader)
+    live_heads = (
+        _mod_params(cur.compound_head)
+        + _mod_params(cur.lm_head)
+        + _mod_params(cur.z1_head)
+        + _mod_params(cur.flow_head)
+        + _mod_params(cur.aux_head)
+        + _mod_params(cur.final_burial_head)
+    )
+    live_engram_tables = int(
+        sum(p.numel() for n, p in cur.named_parameters() if "engram_embed" in n)
+    )
+    live_moe_experts_total = int(
+        sum(
+            p.numel()
+            for blk in cur.blocks
+            if isinstance(blk, ArenaTransformerBlock)
+            for n, p in blk.ffn.named_parameters()
+            if n.startswith(("experts.", "expert_w12", "expert_w3"))
         )
+    )
+    if cur.spec.uses_moe and live_moe_experts_total > 0:
+        n_exp = int(cur.spec.moe_n_experts)
+        top_k = int(cur.spec.moe_top_k)
+        live_moe_experts_active = (live_moe_experts_total // n_exp) * top_k
+    else:
+        live_moe_experts_active = 0
+    live_moe_experts_inactive = live_moe_experts_total - live_moe_experts_active
+    live_trunk_dense = (
+        live_total
+        - live_embed
+        - live_reader
+        - live_heads
+        - live_engram_tables
+        - live_moe_experts_total
+    )
+    live_map = {
+        "P_total": live_total,
+        "P_active": live_total - live_engram_tables - live_moe_experts_inactive,
+        "P_trunk": live_trunk_dense + live_moe_experts_active,
+        "P_sparse_or_embed": live_embed + live_engram_tables + live_moe_experts_inactive,
+        "P_embed": live_embed,
+        "P_reader": live_reader,
+        "P_heads": live_heads,
+        "P_engram_tables": live_engram_tables,
+        "P_moe_experts_total": live_moe_experts_total,
+        "P_moe_experts_active": live_moe_experts_active,
+        "P_moe_experts_inactive": live_moe_experts_inactive,
+    }
+    brk = exact_arena_param_breakdown(cur.spec)
+    for k_check, live_v in live_map.items():
+        if live_v != brk[k_check]:
+            raise AssertionError(
+                f"Parameter accounting drift for {cur.spec.arch_family} on {k_check}: "
+                f"live={live_v:,} != analytical={brk[k_check]:,}"
+            )
     return brk
 
 
 __all__ = [
     "ArenaForwardOutput",
     "ArenaTransformerBlock",
+    "AuxLossFreeBatchedMoEFFN",
+    "BatchedSparseTop2MoEFFN",
     "BiophysicalAuxHead",
     "CompactSwiGLUEngram",
     "CrossHomologAttention",

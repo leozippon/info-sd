@@ -1480,28 +1480,36 @@ def _evaluate_model_3tracks_7pillars(
     # --- Track 2: 3D Structure-Conditioned Mode (Z_3D) ---
     if "3d_cond" in active_modes:
         track_3d: dict[str, Any] = {}
-        if evaluator.supports_3d_panel and domains:
-            p3d_recs: list[Paired3DRecord] = []
-            coords_map: dict[str, Any] = {}
-            for d_i, dom in enumerate(domains):
-                seq_s = str(dom["sequence"])
-                cb_xyz = np.asarray(dom["cb_coords"], dtype=np.float32)
-                cb_mask = np.asarray(dom["cb_mask"], dtype=bool)
-                ck = f"dom_{d_i:04d}"
-                coords_map[ck] = _reconstruct_ncaco_from_trace(cb_xyz)
-                p3d_recs.append(
-                    Paired3DRecord(
-                        record_id=str(dom.get("domain_id", ck)),
-                        domain_group="natural_cath_s40",
-                        sequence=seq_s,
-                        seq_len=len(seq_s),
-                        seq_sha256=seq_sha256(seq_s),
-                        three_di_seq=discretize_local_3di_fallback(cb_xyz, cb_mask),
-                        coords_key=ck,
-                        source_kind="stage2_trace_frenet_frame",
-                        cath_id=str(dom.get("cath_h", "")),
+        if evaluator.supports_3d_panel and (open_audit_bundle is not None or domains):
+            if open_audit_bundle is not None:
+                p3d_recs = list(open_audit_bundle.load_paired_3d_panel())
+                if max_seqs_per_split > 0 and len(p3d_recs) > max_seqs_per_split:
+                    p3d_recs = p3d_recs[:max_seqs_per_split]
+                coords_map = dict(open_audit_bundle.load_panel_3d_coords())
+                coords_src_label = "open_audit_4atom_pdb_and_foldseek_3di"
+            else:
+                p3d_recs = []
+                coords_map = {}
+                for d_i, dom in enumerate(domains):
+                    seq_s = str(dom["sequence"])
+                    cb_xyz = np.asarray(dom["cb_coords"], dtype=np.float32)
+                    cb_mask = np.asarray(dom["cb_mask"], dtype=bool)
+                    ck = f"dom_{d_i:04d}"
+                    coords_map[ck] = _reconstruct_ncaco_from_trace(cb_xyz)
+                    p3d_recs.append(
+                        Paired3DRecord(
+                            record_id=str(dom.get("domain_id", ck)),
+                            domain_group="natural_cath_s40",
+                            sequence=seq_s,
+                            seq_len=len(seq_s),
+                            seq_sha256=seq_sha256(seq_s),
+                            three_di_seq=discretize_local_3di_fallback(cb_xyz, cb_mask),
+                            coords_key=ck,
+                            source_kind="stage2_trace_frenet_frame",
+                            cath_id=str(dom.get("cath_h", "")),
+                        )
                     )
-                )
+                coords_src_label = "trace_frenet_frame"
             p3d_eval = evaluator.evaluate_3d_panel(
                 p3d_recs,
                 coords_map,
@@ -1514,20 +1522,27 @@ def _evaluate_model_3tracks_7pillars(
                 world_size=ctx.world_size,
             )
             ov = p3d_eval.get("overall") or p3d_eval
-            track_3d["coords_source"] = "trace_frenet_frame"
+            track_3d["coords_source"] = coords_src_label
             track_3d["panel_3d_summary"] = ov
             b_node = ov.get("b_ext") or (ov.get("b_ext_vs_empty") or {}).get("full_3di") or {}
             b_shuf = ov.get("b_ext_vs_shuffled") or (ov.get("b_ext_vs_shuffled") or {}).get("full_3di") or {}
-            if isinstance(b_node, Mapping):
+            if isinstance(b_node, Mapping) and b_node:
                 r_pick = evaluator.primary_readout if evaluator.primary_readout in b_node else next(iter(b_node), None)
                 if r_pick and isinstance(b_node.get(r_pick), Mapping):
                     track_3d["b_ext_3d_cal"] = b_node[r_pick].get(
-                        "b_ext_calibrated_bits_per_res", b_node[r_pick].get("b_ext_bits_per_res")
+                        "b_ext_calibrated_bits_per_res",
+                        b_node[r_pick].get("b_ext_cal_bits_per_res", b_node[r_pick].get("b_ext_bits_per_res")),
                     )
                 if isinstance(b_shuf, Mapping) and r_pick and isinstance(b_shuf.get(r_pick), Mapping):
                     track_3d["b_ext_vs_shuffled_3d"] = b_shuf[r_pick].get(
-                        "b_ext_calibrated_bits_per_res", b_shuf[r_pick].get("b_ext_bits_per_res")
+                        "b_ext_calibrated_bits_per_res",
+                        b_shuf[r_pick].get("b_ext_cal_bits_per_res", b_shuf[r_pick].get("b_ext_bits_per_res")),
                     )
+            elif isinstance(ov.get("ar_3d_perm_avg"), Mapping):
+                ar_3d = ov["ar_3d_perm_avg"]
+                cal_b = ar_3d.get("calibrated_bits_per_res")
+                if isinstance(cal_b, (int, float)):
+                    track_3d["b_ext_3d_cal"] = float(H0_BITS - float(cal_b))
         out["tracks"]["3d_cond"] = track_3d
 
     # --- Track 3: Homolog-Context Mode (K=4 Homologs Z_hom) ---

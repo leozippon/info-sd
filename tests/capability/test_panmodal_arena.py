@@ -29,9 +29,14 @@ from src.capability.panmodal_arena import (  # noqa: E402
     ALL_ARENA_FAMILIES,
     ARENA_RUN_RECEIPT_SCHEMA,
     ARENA_SUMMARY_SCHEMA,
+    AuxLossFreeBatchedMoEFFN,
+    CHAMPION_ATTNRES_BLOCKS,
+    CHAMPION_ISD_CANDIDATE_FAMILIES,
     ISD_CANDIDATE_FAMILIES,
     PRUNED_ISD_CANDIDATE_FAMILIES,
     ROUND2_FLASH_ISD_CANDIDATE_FAMILIES,
+    ROUND3_BIFURCATED_ISD_CANDIDATE_FAMILIES,
+    ROUND4_CD_BIFURCATED_ISD_CANDIDATE_FAMILIES,
     PanModalArenaModel,
     SE3ContinuousReader,
     SE3FlashFlowHead,
@@ -49,15 +54,20 @@ from src.capability.panmodal_arena import (  # noqa: E402
     evaluate_synthetic_arena_milestone,
     exact_arena_param_breakdown,
     fit_hill_saturation_curve,
+    resolve_champion_cross_homolog_layers,
+    resolve_champion_macro_block_ends,
     resolve_step_objective_phase,
     sample_masked_sequence_batch,
     solve_arena_scale,
+)
+from src.capability.panmodal_arena.models import (  # noqa: E402
+    BatchedSparseTop2MoEFFN,
+    SparseTop2MoEFFN,
 )
 from src.capability.panmodal_arena.spec import (  # noqa: E402
     ALL_BIFURCATED_ISD_CANDIDATE_FAMILIES,
     MASK_AA_ID,
     PAD_AA_ID,
-    ROUND3_BIFURCATED_ISD_CANDIDATE_FAMILIES,
 )
 from src.capability.provenance import canonical_config_snapshot_and_sha256  # noqa: E402
 from src.capability.synthetic_pool.dataset import PureRandomMultiTrackDataset, SyntheticPoolStore  # noqa: E402
@@ -183,7 +193,12 @@ def test_solve_arena_scale_hits_iso_p_total_within_3pct() -> None:
     """Every active & legacy architecture across `2m / 8m / 35m / 150m` matches `target_p_total` within tolerance."""
     assert len(SOTA_GATEKEEPER_FAMILIES) == 5
     assert len(ACTIVE_ISD_CANDIDATE_FAMILIES) == 2
-    assert ACTIVE_ISD_CANDIDATE_FAMILIES == (
+    assert CHAMPION_ISD_CANDIDATE_FAMILIES == (
+        "isd_champion_moe_attnres_se3",
+        "isd_champion_moe_engram_attnres_se3",
+    )
+    assert ACTIVE_ISD_CANDIDATE_FAMILIES == CHAMPION_ISD_CANDIDATE_FAMILIES
+    assert ROUND4_CD_BIFURCATED_ISD_CANDIDATE_FAMILIES == (
         "isd_bifurcated_cd_trimodal_flash_se3_flow",
         "isd_bifurcated_cd_trimodal_looped_engram_se3_flow",
     )
@@ -192,15 +207,19 @@ def test_solve_arena_scale_hits_iso_p_total_within_3pct() -> None:
         "isd_bifurcated_trimodal_flash_se3_flow",
         "isd_bifurcated_trimodal_looped_engram_se3_flow",
     )
+    assert ALL_BIFURCATED_ISD_CANDIDATE_FAMILIES == (
+        ROUND4_CD_BIFURCATED_ISD_CANDIDATE_FAMILIES + ROUND3_BIFURCATED_ISD_CANDIDATE_FAMILIES
+    )
     assert len(ROUND2_FLASH_ISD_CANDIDATE_FAMILIES) == 4
     assert all(f in PRUNED_ISD_CANDIDATE_FAMILIES for f in ROUND2_FLASH_ISD_CANDIDATE_FAMILIES)
     assert all(f in PRUNED_ISD_CANDIDATE_FAMILIES for f in ROUND3_BIFURCATED_ISD_CANDIDATE_FAMILIES)
+    assert all(f in PRUNED_ISD_CANDIDATE_FAMILIES for f in ROUND4_CD_BIFURCATED_ISD_CANDIDATE_FAMILIES)
     assert ISD_CANDIDATE_FAMILIES == ACTIVE_ISD_CANDIDATE_FAMILIES
     assert len(ALL_ACTIVE_ARENA_FAMILIES) == 7
-    assert len(PRUNED_ISD_CANDIDATE_FAMILIES) == 14
-    assert len(ALL_ARENA_FAMILIES) == 21
+    assert len(PRUNED_ISD_CANDIDATE_FAMILIES) == 16
+    assert len(ALL_ARENA_FAMILIES) == 23
 
-    for fam in ALL_BIFURCATED_ISD_CANDIDATE_FAMILIES + ROUND2_FLASH_ISD_CANDIDATE_FAMILIES:
+    for fam in CHAMPION_ISD_CANDIDATE_FAMILIES + ALL_BIFURCATED_ISD_CANDIDATE_FAMILIES + ROUND2_FLASH_ISD_CANDIDATE_FAMILIES:
         assert default_arena_objective_for_family(fam, pool_type="synthetic") == "mlm_15"
         assert default_arena_objective_for_family(fam, pool_type="natural") == "mlm_15"
 
@@ -224,7 +243,7 @@ def test_solve_arena_scale_hits_iso_p_total_within_3pct() -> None:
         if r.model_spec.arch_family in SOTA_GATEKEEPER_FAMILIES:
             _, cfg_sha = canonical_config_snapshot_and_sha256(r)
             assert cfg_sha == expected_sota_hashes[r.run_id]
-        elif r.model_spec.arch_family == "isd_bifurcated_cd_trimodal_looped_engram_se3_flow":
+        elif r.model_spec.arch_family == "isd_champion_moe_engram_attnres_se3":
             assert r.engram_weight_decay == pytest.approx(0.01)
 
     for tier, target in (("2m", 2_000_000), ("8m", 8_000_000), ("35m", 35_000_000), ("150m", 150_000_000)):
@@ -234,7 +253,17 @@ def test_solve_arena_scale_hits_iso_p_total_within_3pct() -> None:
             assert spec.n_heads % 2 == 0
             brk = exact_arena_param_breakdown(spec)
             rel_err = abs(brk["P_total"] - target) / float(target)
-            if fam in ALL_BIFURCATED_ISD_CANDIDATE_FAMILIES:
+            if fam in CHAMPION_ISD_CANDIDATE_FAMILIES:
+                tol_c = 0.006 if tier == "35m" else 0.02
+                assert rel_err <= tol_c, f"{fam} @ {tier}: P_total={brk['P_total']} ({rel_err:.3%} > {tol_c:.1%})"
+                assert spec.lambda_flow == pytest.approx(0.0)
+                assert spec.lambda_contact == pytest.approx(0.05)
+                assert spec.lambda_burial == pytest.approx(0.03)
+                assert spec.lambda_final_burial == pytest.approx(0.02)
+                if tier == "35m":
+                    assert spec.d_model in (448, 512)
+                    assert 12 <= spec.n_layers <= 16
+            elif fam in ALL_BIFURCATED_ISD_CANDIDATE_FAMILIES:
                 assert rel_err <= 0.005, f"{fam} @ {tier}: P_total={brk['P_total']} ({rel_err:.3%} > 0.5%)"
                 assert spec.lambda_flow == pytest.approx(0.12)
                 assert spec.lambda_contact == pytest.approx(0.05)
@@ -363,6 +392,33 @@ def test_struct_mask_zero_equivalence_and_se3_invariance_all_models() -> None:
             out_loc_corrupt = model(seq, valid, coords_xyz=xyz, local_geom=loc_masked_corrupt)
             assert torch.equal(out_opened.aa_logits, out_loc_corrupt.aa_logits), f"Masked local_geom leaked on {fam}"
 
+        elif spec.is_champion_fusion_isd_candidate:
+            assert model.flow_head is None
+            assert isinstance(model.se3_reader, SE3FlashKNNReader)
+            assert model.attnres_queries is not None and model.attnres_gates is not None
+            assert model.mid_highway_gate is None
+            assert model._compose_sdpa_bias(valid, None, torch.float32) is None
+
+            out_3d_init = model(seq, valid, coords_xyz=xyz, local_geom=loc)
+            assert torch.allclose(out_pure.aa_logits, out_3d_init.aa_logits, atol=1e-6)
+            out_hom_init = model(seq, valid, homolog_ids=hom, homolog_valid=hom_v_all)
+            assert torch.equal(out_pure.aa_logits, out_hom_init.aa_logits)
+
+            with torch.no_grad():
+                model.se3_reader.se3_node_gate.fill_(0.35)
+                for knn_blk in model.se3_reader.knn_mp_layers:
+                    knn_blk.w_knn_out.weight.normal_(0.0, 0.05)
+
+            out_opened = model(seq, valid, coords_xyz=xyz, local_geom=loc)
+            assert not torch.allclose(out_pure.aa_logits, out_opened.aa_logits)
+            out_sm0_opened = model(seq, valid, coords_xyz=xyz, local_geom=loc, struct_mask=zero_sm)
+            assert torch.equal(out_pure.aa_logits, out_sm0_opened.aa_logits)
+
+            loc_masked_corrupt = loc.clone()
+            loc_masked_corrupt[:, 5:9, :] += 5000.0
+            out_loc_corrupt = model(seq, valid, coords_xyz=xyz, local_geom=loc_masked_corrupt)
+            assert torch.equal(out_opened.aa_logits, out_loc_corrupt.aa_logits), f"Masked local_geom leaked on {fam}"
+
         elif spec.is_legacy_r2_isd_candidate:
             assert isinstance(model.flow_head, SE3FlowFormerHead)
             assert isinstance(model.se3_reader, SE3ContinuousReader)
@@ -425,13 +481,15 @@ def test_one_step_hybrid_muon_training_all_active_architectures() -> None:
             device=torch.device("cpu"),
         )
         assert opt_meta["n_params_muon"] > 0
-        if fam == "isd_bifurcated_cd_trimodal_looped_engram_se3_flow":
+        if fam in ("isd_champion_moe_engram_attnres_se3", "isd_bifurcated_cd_trimodal_looped_engram_se3_flow"):
             assert opt_meta["eff_engram_lr"] == pytest.approx(1.5e-3)
             assert opt_meta["eff_engram_weight_decay"] == pytest.approx(0.01)
 
         before = {n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
         opt.zero_grad(set_to_none=True)
-        use_pre_sampled = spec.uses_flash_cross_homolog and not spec.is_bifurcated_flash2_isd_candidate
+        use_pre_sampled = spec.uses_flash_cross_homolog and not (
+            spec.is_bifurcated_flash2_isd_candidate or spec.is_champion_fusion_isd_candidate
+        )
         loss, metrics = compute_arena_training_loss(
             model,
             targets_aa=tgt,
@@ -450,13 +508,32 @@ def test_one_step_hybrid_muon_training_all_active_architectures() -> None:
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
+        model.step_moe_router_biases(sync_ddp=False)
 
         n_changed = sum(
             1 for n, p in model.named_parameters() if p.requires_grad and not torch.equal(before[n], p.detach())
         )
         assert n_changed > 0, f"No parameters updated on {fam}"
         assert metrics["loss_total"] > 0.0
-        if spec.is_flash2_isd_candidate:
+        if spec.is_champion_fusion_isd_candidate:
+            assert model.flow_head is None
+            assert isinstance(model.se3_reader, SE3FlashKNNReader)
+            assert not torch.all(model.se3_reader.se3_node_gate == 0.0), f"se3_node_gate stuck at 0 on {fam}"
+            assert any(
+                not torch.all(kb.w_knn_out.weight == 0.0) for kb in model.se3_reader.knn_mp_layers
+            ), f"w_knn_out stuck at 0 on {fam}"
+            assert metrics["loss_flow"] == 0.0
+            assert metrics["loss_moe_aux"] > 0.0
+            assert metrics["loss_contact"] > 0.0
+            assert metrics["loss_burial"] > 0.0
+            assert metrics["loss_final_burial"] > 0.0
+            assert model.final_burial_head is not None
+            assert not torch.equal(
+                before["final_burial_head.weight"], model.final_burial_head.weight.detach()
+            )
+            assert model.cross_homolog_layers is not None
+            assert any(not torch.all(xl.gate == 0.0) for xl in model.cross_homolog_layers)
+        elif spec.is_flash2_isd_candidate:
             assert isinstance(model.se3_reader, SE3FlashKNNReader)
             assert not torch.all(model.se3_reader.se3_node_gate == 0.0), f"se3_node_gate stuck at 0 on {fam}"
             assert any(
@@ -552,7 +629,7 @@ def test_world_size_1_vs_2_gloo_ddp_eval_equivalence_all_active_architectures(tm
         torch.manual_seed(700 + idx)
         spec = build_toy_arena_spec(fam, d_model=64, n_heads=4, n_layers=4, d_ff=128)
         model = PanModalArenaModel(spec)
-        if spec.is_flash2_isd_candidate:
+        if spec.is_flash2_isd_candidate or spec.is_champion_fusion_isd_candidate:
             # Open zero-init gates slightly so 3D and homolog branches execute non-trivially across ranks
             with torch.no_grad():
                 assert isinstance(model.se3_reader, SE3FlashKNNReader)
@@ -662,11 +739,11 @@ def test_hill_curve_fit_and_end_to_end_queue_and_summary_cli(tmp_path: Path) -> 
     # 7 deep-saturation 2M pure_random (5 SOTA + 2 CD Bifurcated ISD) + 8 synthetic 35M (5 SOTA + iso_active + 2 CD Bifurcated ISD) = 15 runs
     assert full_q_doc["n_runs"] == 15
 
-    # Execute a mini-queue (1 SOTA + 1 Cooldown-Annealed Bifurcated ISD Finalist across pure_random & synthetic) and summarize
+    # Execute a mini-queue (1 SOTA + 1 Champion Fusion ISD Finalist across pure_random & synthetic) and summarize
     _build_mini_synthetic_pool_fixture(tmp_path)
     out_dir = tmp_path / "arena_out"
     mini_runs = []
-    for fam in ("sota_hyplm_esmc", "isd_bifurcated_cd_trimodal_looped_engram_se3_flow"):
+    for fam in ("sota_hyplm_esmc", "isd_champion_moe_engram_attnres_se3"):
         toy = build_toy_arena_spec(fam, d_model=64, n_heads=4, n_layers=4, d_ff=128)
         mini_runs.append(
             {
@@ -763,7 +840,7 @@ def test_round3_bifurcated_gradients_per_row_homologs_thermal_jitter_and_summari
     sm_mixed_3d[3:, :] = True  # rows 0..2 are 0%-coord pure-seq; rows 3..5 are 100%-coord
     sm_full_3d = torch.ones((bsz, seq_len), dtype=torch.bool)
 
-    for fam in ACTIVE_ISD_CANDIDATE_FAMILIES:
+    for fam in ROUND4_CD_BIFURCATED_ISD_CANDIDATE_FAMILIES:
         spec = build_toy_arena_spec(fam, d_model=64, n_heads=4, n_layers=6, d_ff=128)
         model = PanModalArenaModel(spec)
         assert isinstance(model.flow_head, SE3FlashFlowHead)
@@ -1012,7 +1089,7 @@ def test_cd_finalists_pure_h_mid_flow_and_wsd_cooldown_aux_annealing() -> None:
     assert r3_m_cd["aux_cooldown_scale"] == pytest.approx(1.0)
 
     # 2. New Top-2 CD Finalists: pure-`h_mid` flow conditioning + `lr_scale**2` aux/flow-trunk cooldown annealing
-    for fam in ACTIVE_ISD_CANDIDATE_FAMILIES:
+    for fam in ROUND4_CD_BIFURCATED_ISD_CANDIDATE_FAMILIES:
         spec = build_toy_arena_spec(fam, d_model=64, n_heads=4, n_layers=6, d_ff=128)
         assert spec.is_cd_bifurcated_flash2_isd_candidate and spec.is_bifurcated_flash2_isd_candidate
         model = PanModalArenaModel(spec)
@@ -1105,6 +1182,432 @@ def test_cd_finalists_pure_h_mid_flow_and_wsd_cooldown_aux_annealing() -> None:
             p.grad is not None and float(p.grad.abs().sum().item()) > 0.0
             for p in model.flow_head.parameters()
         )
+
+
+def test_champion_fusion_exact_param_breakdown_all_tiers_and_optimizer_groups() -> None:
+    """Verify `diff == 0` across all tiers, `flow_head is None`, `d_model in (448, 512)` at 35M, & optimizer routing."""
+    assert CHAMPION_ATTNRES_BLOCKS == 4
+    assert resolve_champion_macro_block_ends(4) == (0, 1, 2, 3)
+    assert resolve_champion_macro_block_ends(14) == (2, 6, 9, 13)
+    assert resolve_champion_cross_homolog_layers(14) == (6, 9)
+    assert resolve_champion_macro_block_ends(2) == (0, 1)
+    assert resolve_champion_cross_homolog_layers(2) == (0,)
+
+    all_keys = (
+        "P_total",
+        "P_active",
+        "P_trunk",
+        "P_sparse_or_embed",
+        "P_embed",
+        "P_reader",
+        "P_heads",
+        "P_engram_tables",
+        "P_moe_experts_total",
+        "P_moe_experts_active",
+        "P_moe_experts_inactive",
+        "P_compute_equiv",
+    )
+
+    for fam in CHAMPION_ISD_CANDIDATE_FAMILIES:
+        toy_spec = build_toy_arena_spec(fam, d_model=64, n_heads=4, n_layers=4, d_ff=128)
+        toy_model = PanModalArenaModel(toy_spec)
+        assert toy_model.flow_head is None
+        assert toy_model.aux_head is not None
+        assert toy_model.final_burial_head is not None
+        assert toy_model.mid_norm is not None
+        assert toy_model.mid_highway_gate is None
+        assert toy_model.attnres_queries is not None and toy_model.attnres_queries.shape == (4, 64)
+        assert toy_model.attnres_gates is not None and toy_model.attnres_gates.shape == (4, 64)
+        assert torch.allclose(toy_model.attnres_gates[:3], torch.full((3, 64), 0.05))
+        assert torch.allclose(toy_model.attnres_gates[3], torch.full((64,), 0.15))
+        assert toy_model.cross_homolog_layers is not None and len(toy_model.cross_homolog_layers) == 2
+
+        brk_toy = exact_arena_param_breakdown(toy_spec)
+        live_toy = count_arena_parameters(toy_model)
+        for k in all_keys:
+            assert live_toy[k] == brk_toy[k], f"{fam} toy_64d drift on {k}"
+        assert brk_toy["P_compute_equiv"] == brk_toy["P_active"]
+
+        opt, opt_meta = build_arena_optimizer(
+            toy_model,
+            optimizer_name="muon",
+            peak_lr=8.0e-4,
+            muon_lr=0.02,
+            weight_decay=0.01,
+            device=torch.device("cpu"),
+        )
+        id_to_name = {id(p): n for n, p in toy_model.named_parameters()}
+        group_of_name: dict[str, tuple[bool, float, float]] = {}
+        for pg in opt.param_groups:
+            use_m = bool(pg.get("use_muon", False))
+            wd = float(pg.get("weight_decay", 0.0))
+            lr_g = float(pg.get("lr", 0.0))
+            for p in pg["params"]:
+                group_of_name[id_to_name[id(p)]] = (use_m, wd, lr_g)
+
+        for n, (use_m, wd, lr_g) in group_of_name.items():
+            if n.endswith(("expert_w12", "expert_w3")):
+                assert (not use_m) and wd == pytest.approx(0.01), f"{n} not in adamw_decay"
+            elif ".attn." in n and n.endswith("_proj.weight"):
+                assert use_m and wd == pytest.approx(0.01), f"{n} not in muon"
+            elif n.endswith("router.weight") or n in ("attnres_queries", "attnres_gates"):
+                assert (not use_m) and wd == pytest.approx(0.0), f"{n} not in adamw_no_decay"
+            elif "engram_embed" in n:
+                assert (not use_m) and wd == pytest.approx(0.01) and lr_g == pytest.approx(8.0e-4)
+
+        if toy_spec.uses_engram:
+            assert opt_meta["n_params_engram_adamw"] == brk_toy["P_engram_tables"] > 0
+            assert opt_meta["eff_engram_weight_decay"] == pytest.approx(0.01)
+            assert opt_meta["eff_engram_lr"] == pytest.approx(8.0e-4)
+        else:
+            assert opt_meta["n_params_engram_adamw"] == 0
+
+        tier_targets = (
+            ("2m", 2_000_000, "P_total", 0.02, False),
+            ("8m", 8_000_000, "P_total", 0.02, False),
+            ("35m", 35_000_000, "P_total", 0.006, False),
+            ("35m_iso_active", 35_000_000, "P_active", 0.006, True),
+            ("150m", 150_000_000, "P_total", 0.02, True),
+            ("350m_iso_active", 350_000_000, "P_active", 0.02, True),
+            ("1000m_iso_active", 1_000_000_000, "P_active", 0.02, True),
+        )
+        for tier, tgt_val, m_key, tol, use_meta in tier_targets:
+            sp = solve_arena_scale(fam, tier)
+            brk = exact_arena_param_breakdown(sp)
+            if use_meta:
+                with torch.device("meta"):
+                    m_inst = PanModalArenaModel(sp)
+            else:
+                m_inst = PanModalArenaModel(sp)
+            assert m_inst.flow_head is None
+            live = count_arena_parameters(m_inst)
+            for k in all_keys:
+                assert live[k] == brk[k], f"{fam} @ {tier} drift on {k}"
+            rel_err = abs(brk[m_key] - tgt_val) / float(tgt_val)
+            assert rel_err <= tol, f"{fam} @ {tier}: {m_key}={brk[m_key]:,} ({rel_err:.3%} > {tol:.1%})"
+            if tier in ("35m", "35m_iso_active"):
+                assert sp.d_model in (448, 512)
+                assert 12 <= sp.n_layers <= 16
+            if tier.endswith("_iso_active"):
+                assert brk["P_total"] > brk["P_active"] * 2
+                if sp.uses_engram:
+                    assert abs(brk["P_engram_tables"] - 0.10 * tgt_val) / float(tgt_val) <= 0.005
+
+
+def test_batched_sparse_top2_moe_matches_sparse_top2_moe_forward_backward_and_aux_loss() -> None:
+    """Verify `BatchedSparseTop2MoEFFN` matches `SparseTop2MoEFFN` (`ffn_out` & `aux_loss`, fwd + bwd) in FP32."""
+    torch.manual_seed(20261208)
+    d_model, d_ff, n_exp, top_k = 48, 64, 8, 2
+    z_coeff, bal_coeff = 1.0e-3, 1.0e-2
+
+    ref_moe = SparseTop2MoEFFN(
+        d_model,
+        d_ff,
+        n_experts=n_exp,
+        top_k=top_k,
+        z_loss_coeff=z_coeff,
+        balance_loss_coeff=bal_coeff,
+    )
+    bat_moe = BatchedSparseTop2MoEFFN(
+        d_model,
+        d_ff,
+        n_experts=n_exp,
+        top_k=top_k,
+        z_loss_coeff=z_coeff,
+        balance_loss_coeff=bal_coeff,
+        n_layers=4,
+    )
+    assert AuxLossFreeBatchedMoEFFN is BatchedSparseTop2MoEFFN
+    assert "router_bias" not in bat_moe.state_dict()
+
+    # Copy identical weights (`w_gate`/`w_up` -> `expert_w12`, `w_down` -> `expert_w3`, `router`, `ffn_norm`)
+    # and suppress expert 0 router weights so expert 0 receives 0 tokens (testing unrouted expert + skewed load)
+    with torch.no_grad():
+        ref_moe.ffn_norm.weight.uniform_(0.8, 1.2)
+        ref_moe.router.weight.normal_(0.0, 0.35)
+        ref_moe.router.weight[0].fill_(0.0)
+        bat_moe.ffn_norm.weight.copy_(ref_moe.ffn_norm.weight)
+        bat_moe.router.weight.copy_(ref_moe.router.weight)
+        for exp_i in range(n_exp):
+            ref_exp = ref_moe.experts[exp_i]
+            ref_exp.w_gate.weight.normal_(0.0, 0.08)
+            ref_exp.w_up.weight.normal_(0.0, 0.08)
+            ref_exp.w_down.weight.normal_(0.0, 0.08)
+            bat_moe.expert_w12[exp_i].copy_(
+                torch.cat([ref_exp.w_gate.weight.T, ref_exp.w_up.weight.T], dim=-1)
+            )
+            bat_moe.expert_w3[exp_i].copy_(ref_exp.w_down.weight.T)
+
+    bsz, seq_len = 3, 17
+    x_raw = torch.randn(bsz, seq_len, d_model, dtype=torch.float32)
+    # Shift router row 0 down via orthogonal component or ensure expert 0 isn't top-2 by shifting router[1, 0] high
+    with torch.no_grad():
+        # Give experts 1 and 2 strong positive alignment with direction e_0/-e_0 so expert 0 (0-vector) never wins top-2
+        x_raw[..., 0] = x_raw[..., 0].abs() + 1.5
+        ref_moe.router.weight[0].zero_()
+        ref_moe.router.weight[0, 0] = -4.0
+        bat_moe.router.weight.copy_(ref_moe.router.weight)
+
+    x_bat = x_raw.detach().clone().requires_grad_(True)
+    x_ref = x_raw.detach().clone().requires_grad_(True)
+    valid = torch.ones((bsz, seq_len), dtype=torch.bool)
+    valid[0, 12:] = False
+    valid[2, 15:] = False
+    grad_out = torch.randn(bsz, seq_len, d_model, dtype=torch.float32)
+
+    bat_moe.train()
+    ref_moe.train()
+    bat_moe.zero_grad(set_to_none=True)
+    ref_moe.zero_grad(set_to_none=True)
+
+    y_bat, aux_bat = bat_moe(x_bat, valid)
+    y_ref, aux_ref = ref_moe(x_ref, valid)
+
+    assert float(aux_bat.item()) > 0.0
+    assert torch.allclose(y_bat, y_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(aux_bat, aux_ref, atol=1e-6, rtol=1e-6)
+
+    # Joint backward through BOTH `ffn_out` and `aux_loss` (`z_loss + bal_loss`)
+    ((y_bat * grad_out).sum() + 3.7 * aux_bat).backward()
+    ((y_ref * grad_out).sum() + 3.7 * aux_ref).backward()
+
+    assert x_bat.grad is not None and x_ref.grad is not None
+    assert torch.allclose(x_bat.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+    assert bat_moe.ffn_norm.weight.grad is not None and ref_moe.ffn_norm.weight.grad is not None
+    assert torch.allclose(bat_moe.ffn_norm.weight.grad, ref_moe.ffn_norm.weight.grad, atol=1e-5, rtol=1e-5)
+    assert bat_moe.router.weight.grad is not None and ref_moe.router.weight.grad is not None
+    assert torch.allclose(bat_moe.router.weight.grad, ref_moe.router.weight.grad, atol=1e-5, rtol=1e-5)
+
+    assert bat_moe.expert_w12.grad is not None and bat_moe.expert_w3.grad is not None
+    # Confirm expert 0 was unrouted (exact 0.0 gradient slice, yet allocated for DDP safety!)
+    assert float(bat_moe.expert_w12.grad[0].abs().max().item()) == 0.0
+    assert float(bat_moe.expert_w3.grad[0].abs().max().item()) == 0.0
+    for exp_i in range(n_exp):
+        ref_exp = ref_moe.experts[exp_i]
+        g_gate_b, g_up_b = bat_moe.expert_w12.grad[exp_i].chunk(2, dim=-1)
+        assert ref_exp.w_gate.weight.grad is not None
+        assert ref_exp.w_up.weight.grad is not None
+        assert ref_exp.w_down.weight.grad is not None
+        assert torch.allclose(g_gate_b.T, ref_exp.w_gate.weight.grad, atol=1e-5, rtol=1e-5), f"w_gate grad exp {exp_i}"
+        assert torch.allclose(g_up_b.T, ref_exp.w_up.weight.grad, atol=1e-5, rtol=1e-5), f"w_up grad exp {exp_i}"
+        assert torch.allclose(
+            bat_moe.expert_w3.grad[exp_i].T, ref_exp.w_down.weight.grad, atol=1e-5, rtol=1e-5
+        ), f"w_down grad exp {exp_i}"
+
+    # All-invalid batch (`max_c == 0`) safety check: exact zero output, zero aux_loss, & valid zero gradients
+    bat_moe.zero_grad(set_to_none=True)
+    x_empty_v = torch.randn(2, 8, d_model, requires_grad=True)
+    y_empty, aux_empty = bat_moe(x_empty_v, torch.zeros((2, 8), dtype=torch.bool))
+    assert float(aux_empty.abs().item()) == 0.0 and float(y_empty.abs().max().item()) == 0.0
+    (y_empty.sum() + aux_empty).backward()
+    for _, p in bat_moe.named_parameters():
+        assert p.grad is not None and float(p.grad.abs().max().item()) == 0.0
+
+    # Model-level `moe_aux_loss` accumulation across all L blocks + harmless `step_moe_router_biases` no-op
+    spec = build_toy_arena_spec("isd_champion_moe_attnres_se3", d_model=64, n_heads=4, n_layers=4, d_ff=128)
+    model = PanModalArenaModel(spec)
+    model.train()
+    seq = torch.randint(0, 20, (4, 24))
+    v_mask = torch.ones((4, 24), dtype=torch.bool)
+    out = model(seq, v_mask)
+    assert out.moe_aux_loss is not None and float(out.moe_aux_loss.item()) > 0.0
+    model.step_moe_router_biases(sync_ddp=False)
+
+
+def test_champion_fusion_pure_sequence_zero_impact_and_multimodal_conditioning() -> None:
+    """Verify `B_ext = 0` (`coords_xyz=None, homolog_ids=None`) has exact `0.0` dependence on 3D/homolog weights."""
+    torch.manual_seed(20261209)
+    bsz, seq_len = 4, 32
+    seq = torch.randint(0, 20, (bsz, seq_len))
+    valid = torch.ones((bsz, seq_len), dtype=torch.bool)
+    xyz = torch.randn(bsz, seq_len, 3) * 6.0
+    loc = torch.randn(bsz, seq_len, 3)
+    hom = torch.randint(0, 20, (bsz, 4, seq_len))
+    hom_v = torch.ones((bsz, 4), dtype=torch.bool)
+
+    for fam in CHAMPION_ISD_CANDIDATE_FAMILIES:
+        spec = build_toy_arena_spec(fam, d_model=64, n_heads=4, n_layers=4, d_ff=128)
+        model = PanModalArenaModel(spec)
+        model.eval()
+        out_pure_before = model(seq, valid, coords_xyz=None, homolog_ids=None)
+
+        # Even at initialization (zero gates), supplying 3D or homologs produces identical logits
+        out_3d_step0 = model(seq, valid, coords_xyz=xyz, local_geom=loc)
+        out_hom_step0 = model(seq, valid, homolog_ids=hom, homolog_valid=hom_v)
+        assert torch.allclose(out_pure_before.aa_logits, out_3d_step0.aa_logits, atol=1e-6)
+        assert torch.equal(out_pure_before.aa_logits, out_hom_step0.aa_logits)
+
+        # Run 1 real training step with 3D + homolog inputs so zero-initialized gates open naturally
+        model.train()
+        opt, _ = build_arena_optimizer(model, optimizer_name="muon", peak_lr=2.0e-3, muon_lr=0.01, device=torch.device("cpu"))
+        opt.zero_grad(set_to_none=True)
+        loss, _ = compute_arena_training_loss(
+            model,
+            targets_aa=seq,
+            valid_mask=valid,
+            phase="mlm_15",
+            coords_xyz=xyz,
+            local_geom=loc,
+            homolog_ids=hom,
+            homolog_valid=hom_v,
+            precision="fp32",
+        )
+        loss.backward()
+        opt.step()
+        model.step_moe_router_biases(sync_ddp=False)
+
+        # After 1 training step, supplying 3D or homologs in eval() produces non-zero conditioning shifts
+        model.eval()
+        out_pure_step1 = model(seq, valid, coords_xyz=None, homolog_ids=None)
+        out_3d_step1 = model(seq, valid, coords_xyz=xyz, local_geom=loc)
+        out_hom_step1 = model(seq, valid, homolog_ids=hom, homolog_valid=hom_v)
+        assert not torch.allclose(out_pure_step1.aa_logits, out_3d_step1.aa_logits, atol=1e-6)
+        assert not torch.allclose(out_pure_step1.aa_logits, out_hom_step1.aa_logits, atol=1e-6)
+
+        # Now heavily perturb ALL `se3_reader`, `homolog_ctx`, and `cross_homolog_layers` weights:
+        # Pure-sequence (`coords_xyz=None, homolog_ids=None`) MUST remain bit-for-bit `torch.equal`!
+        with torch.no_grad():
+            assert isinstance(model.se3_reader, SE3FlashKNNReader)
+            for p in model.se3_reader.parameters():
+                p.add_(torch.randn_like(p) * 5.0)
+            assert model.homolog_ctx is not None and model.cross_homolog_layers is not None
+            for p in model.homolog_ctx.parameters():
+                p.add_(torch.randn_like(p) * 5.0)
+            for p in model.cross_homolog_layers.parameters():
+                p.add_(torch.randn_like(p) * 5.0)
+
+        out_pure_after_perturb = model(seq, valid, coords_xyz=None, homolog_ids=None)
+        assert torch.equal(out_pure_step1.aa_logits, out_pure_after_perturb.aa_logits), (
+            f"Pure-sequence logits depended on 3D/homolog weights on {fam}"
+        )
+
+
+def test_champion_fusion_training_loss_wsd_cooldown_and_summarizer_flow_none() -> None:
+    """Verify Champion Fusion bifurcated aux losses (`loss_flow==0`, `loss_moe_aux==0`), WSD cooldown, & summarizer."""
+    torch.manual_seed(20261211)
+    bsz, seq_len = 6, 32
+    tgt = torch.randint(0, 20, (bsz, seq_len))
+    valid = torch.ones((bsz, seq_len), dtype=torch.bool)
+    xyz = torch.randn(bsz, seq_len, 3) * 6.5
+    loc = torch.randn(bsz, seq_len, 3)
+    hom = torch.randint(0, 20, (bsz, 4, seq_len))
+    hom_v = torch.ones((bsz, 4), dtype=torch.bool)
+
+    for fam in CHAMPION_ISD_CANDIDATE_FAMILIES:
+        spec = build_toy_arena_spec(fam, d_model=64, n_heads=4, n_layers=4, d_ff=128)
+        model = PanModalArenaModel(spec)
+        model.train()
+
+        loss, m_full = compute_arena_training_loss(
+            model,
+            targets_aa=tgt,
+            valid_mask=valid,
+            phase="mlm_15",
+            coords_xyz=xyz,
+            local_geom=loc,
+            homolog_ids=hom,
+            homolog_valid=hom_v,
+            lr_scale=1.0,
+            in_cooldown=False,
+            precision="fp32",
+            is_distributed=True,
+        )
+        assert torch.isfinite(loss)
+        assert m_full["loss_contact"] > 0.0
+        assert m_full["loss_burial"] > 0.0
+        assert m_full["loss_final_burial"] > 0.0
+        assert m_full["loss_flow"] == 0.0
+        assert m_full["loss_moe_aux"] > 0.0
+        assert m_full["aux_cooldown_scale"] == pytest.approx(1.0)
+
+        _, m_cd_half = compute_arena_training_loss(
+            model,
+            targets_aa=tgt,
+            valid_mask=valid,
+            phase="mlm_15",
+            coords_xyz=xyz,
+            local_geom=loc,
+            lr_scale=0.5,
+            in_cooldown=True,
+            precision="fp32",
+        )
+        assert m_cd_half["aux_cooldown_scale"] == pytest.approx(0.25)
+
+        model.zero_grad(set_to_none=True)
+        loss_cd0, m_cd0 = compute_arena_training_loss(
+            model,
+            targets_aa=tgt,
+            valid_mask=valid,
+            phase="mlm_15",
+            coords_xyz=xyz,
+            local_geom=loc,
+            lr_scale=0.0,
+            in_cooldown=True,
+            precision="fp32",
+            is_distributed=True,
+        )
+        assert m_cd0["aux_cooldown_scale"] == pytest.approx(0.0)
+        loss_cd0.backward()
+        assert model.aux_head is not None and model.final_burial_head is not None
+        assert all(p.grad is None or float(p.grad.abs().max().item()) == 0.0 for p in model.aux_head.parameters())
+        assert any(p.grad is not None and float(p.grad.abs().sum().item()) > 0.0 for p in model.final_burial_head.parameters())
+
+    # Verify `summarize_arena_receipts` handles `flow_pairwise_dist_r2=None` & `flow_kabsch_rmsd_angstrom=None` cleanly
+    receipts_no_flow: list[dict[str, Any]] = []
+    for idx, fam in enumerate(("sota_hyplm_esmc", *CHAMPION_ISD_CANDIDATE_FAMILIES)):
+        is_sota = fam == "sota_hyplm_esmc"
+        receipts_no_flow.append(
+            {
+                "schema": ARENA_RUN_RECEIPT_SCHEMA,
+                "status": "complete",
+                "run_id": f"pr_sat_{fam}",
+                "pool_type": "pure_random",
+                "parameter_counts": {"P_total": 2_000_000, "P_active": 1_300_000},
+                "run_spec": {"epochs": 3600, "model_spec": {"arch_family": fam, "scale_tier": "2m"}},
+                "milestones": [{"epoch": ep, "c_total_bpp": 0.72 * (ep / 3600.0)} for ep in (900, 1800, 2700, 3600)],
+            }
+        )
+        fin_m = {
+            "epoch": 24,
+            "delta_h_univ_cal": 1.24 if is_sota else (1.36 + 0.01 * idx),
+            "Delta_cal": 0.002,
+            "lr_contact_p_at_l": 0.11 if is_sota else (0.16 + 0.005 * idx),
+            "lr_contact_auroc": 0.75 if is_sota else 0.83,
+            "final_burial_r2": 0.57 if is_sota else 0.67,
+            "peak_burial_r2": 0.58 if is_sota else 0.675,
+            "erasure_drop": 0.005,
+            "ddg_unseen_spearman": 0.66 if is_sota else 0.72,
+            "ddg_seen_spearman": 0.71 if is_sota else 0.76,
+            "b_ext_3d_cal": None if is_sota else 0.095,
+            "b_ext_homolog_cal": None if is_sota else 0.25,
+            "flow_pairwise_dist_r2": None,
+            "flow_kabsch_rmsd_angstrom": None,
+        }
+        receipts_no_flow.append(
+            {
+                "schema": ARENA_RUN_RECEIPT_SCHEMA,
+                "status": "complete",
+                "run_id": f"syn_35m_iso_{fam}",
+                "pool_type": "synthetic",
+                "wall_sec": 95.0,
+                "training_geometry": {"total_steps": 300, "effective_global_batch": 256},
+                "parameter_counts": {"P_total": 99_900_000 if not is_sota else 35_000_000, "P_active": 35_000_000},
+                "online_guardrail": {"max_delta_cal_observed": 0.002, "guardrail_violated": False},
+                "run_spec": {
+                    "objective": "mlm_15",
+                    "model_spec": {"arch_family": fam, "scale_tier": "35m" if is_sota else "35m_iso_active"},
+                },
+                "milestones": [fin_m],
+                "final_milestone": fin_m,
+            }
+        )
+    summary_cf = summarize_arena_receipts(receipts_no_flow, include_pruned_round1=False)
+    assert summary_cf["metric_rankings"]["flow_pairwise_dist_r2"] == []
+    assert "flow_pairwise_dist_r2" not in summary_cf["isd_vs_sota_head_to_head"]
+    by_cf = {r["arch_label"]: r for r in summary_cf["overall_leaderboard"]}
+    for fam in CHAMPION_ISD_CANDIDATE_FAMILIES:
+        assert by_cf[fam]["flow_pairwise_dist_r2"] is None
+        assert by_cf[fam]["beats_all_sota_gatekeepers_on_core_tracks"] is True
 
 
 if __name__ == "__main__":
