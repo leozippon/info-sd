@@ -2169,9 +2169,10 @@ class SaProtOpenEvaluator(OpenModelAuditEvaluator):
     def _aa20_logits_from_full(self, row_logits: torch.Tensor, known_3di: str | None) -> torch.Tensor:
         """Convert full 446-vocab logits ``(V,)`` to strict 20-AA logits ``(20,)``."""
         if known_3di is not None and known_3di in self._ids_given_3di:
-            return row_logits.index_select(0, self._ids_given_3di[known_3di]).float()
+            idx_t = self._ids_given_3di[known_3di].to(row_logits.device)
+            return row_logits.index_select(0, idx_t).float()
         full_lp = F.log_softmax(row_logits.float(), dim=-1)
-        return torch.logsumexp(full_lp[self._aa20_21_ids_t], dim=-1)
+        return torch.logsumexp(full_lp[self._aa20_21_ids_t.to(row_logits.device)], dim=-1)
 
     @torch.no_grad()
     def _eval_readouts_generic(
@@ -9549,8 +9550,10 @@ AIDO_FM4BIO_VOCAB: dict[str, int] = {
 }
 
 
-def _parse_aido_vocab(ckpt_dir: Path) -> dict[str, int]:
+def _parse_aido_vocab(ckpt_dir: Path, *, fallback_dir: Path | None = None) -> dict[str, int]:
     vp = ckpt_dir / "vocab_protein.txt"
+    if not vp.is_file() and fallback_dir is not None:
+        vp = fallback_dir / "vocab_protein.txt"
     if not vp.is_file():
         return dict(AIDO_FM4BIO_VOCAB)
     out: dict[str, int] = {}
@@ -9559,6 +9562,62 @@ def _parse_aido_vocab(ckpt_dir: Path) -> dict[str, int]:
         if tok and tok not in out:
             out[tok] = idx
     return out if len(out) >= 29 else dict(AIDO_FM4BIO_VOCAB)
+
+
+def _resolve_aido_fm4bio_code_dir(ckpt_dir: Path) -> Path | None:
+    """Locate ``modeling_fm4bio.py`` in ``ckpt_dir`` or a sibling AIDO directory (e.g. for RAG-16B)."""
+    if (ckpt_dir / "modeling_fm4bio.py").is_file():
+        return ckpt_dir
+    parent = ckpt_dir.parent
+    if not parent.is_dir():
+        return None
+    candidates: list[Path] = [parent / "aido-protein-16b"]
+    candidates.extend(sorted(p.parent for p in parent.glob("*aido*/modeling_fm4bio.py")))
+    candidates.extend(sorted(p.parent for p in parent.glob("*/modeling_fm4bio.py")))
+    for cand in candidates:
+        if cand.is_dir() and (cand / "modeling_fm4bio.py").is_file():
+            return cand
+    return None
+
+
+def _normalize_hidden_states_seq(
+    h_states: Any,
+    *,
+    seq_len: int | None = None,
+) -> tuple[torch.Tensor, ...]:
+    """Normalize ``out.hidden_states`` (tuple/list, 4D stacked tensor, or 3D single tensor) to ``tuple[(B, T, D), ...]``."""
+    if h_states is None:
+        return ()
+    if isinstance(h_states, torch.Tensor):
+        if h_states.numel() == 0:
+            return ()
+        if h_states.ndim == 4:
+            if (
+                seq_len is not None
+                and h_states.shape[0] == 1
+                and h_states.shape[1] > 1
+                and h_states.shape[2] == seq_len
+                and h_states.shape[1] != seq_len
+            ):
+                return tuple(h_states[:, i, :, :] for i in range(h_states.shape[1]))
+            return tuple(h_states.unbind(dim=0))
+        if h_states.ndim == 3:
+            return (h_states,)
+        if h_states.ndim == 2:
+            return (h_states.unsqueeze(0),)
+        raise ValueError(f"Unsupported Tensor hidden_states rank {h_states.ndim} (shape={tuple(h_states.shape)})")
+    seq_items = [h for h in h_states if isinstance(h, torch.Tensor) and h.numel() > 0]
+    if not seq_items:
+        return ()
+    normed: list[torch.Tensor] = []
+    for h in seq_items:
+        if h.ndim == 3:
+            normed.append(h)
+        elif h.ndim == 2:
+            normed.append(h.unsqueeze(0))
+        elif h.ndim == 4:
+            normed.extend(h.unbind(dim=0))
+    return tuple(normed)
 
 
 def _checkpoint_has_aido_mlm_head(ckpt_dir: Path) -> bool:
@@ -9612,6 +9671,31 @@ class AIDOProteinOpenEvaluator(OpenModelAuditEvaluator):
         if cfg is not None and bool(getattr(cfg, "moe", False)):
             if not hasattr(cfg, "num_experts_per_tok") and hasattr(cfg, "experts_per_token"):
                 cfg.num_experts_per_tok = int(cfg.experts_per_token)
+
+        # Guarantee uniform floating-point parameter dtype so PreTrainedModel.get_extended_attention_mask
+        # (self.dtype) strictly matches query/key/value linear projections inside FM4BioSelfAttention SDPA.
+        float_params = [p for p in model.parameters() if p.is_floating_point()]
+        param_dtypes = {p.dtype for p in float_params}
+        _, req_dt = _resolve_torch_dtype(dtype)
+        if len(param_dtypes) > 1:
+            target_dt = (
+                req_dt
+                if req_dt in param_dtypes
+                else (torch.bfloat16 if torch.bfloat16 in param_dtypes else float_params[0].dtype)
+            )
+            for p in float_params:
+                if p.dtype != target_dt:
+                    p.data = p.data.to(dtype=target_dt)
+            for b_name, buf in model.named_buffers():
+                if buf.is_floating_point() and "inv_freq" not in b_name and buf.dtype != target_dt:
+                    buf.data = buf.data.to(dtype=target_dt)
+        actual_dt = float_params[0].dtype if float_params else req_dt
+        eff_dtype = (
+            "bfloat16"
+            if actual_dt == torch.bfloat16
+            else ("float16" if actual_dt == torch.float16 else "float32")
+        )
+
         pcounts = count_model_parameters(model, config=cfg)
         n_exp = int(getattr(cfg, "num_experts", pcounts["moe_num_experts"]) or 1)
         k_exp = int(
@@ -9642,7 +9726,7 @@ class AIDOProteinOpenEvaluator(OpenModelAuditEvaluator):
             n_non_embedding_params_total=pcounts["n_non_embedding_params_total"],
             n_non_embedding_params_active=active_non_emb,
             device=device,
-            dtype=dtype,
+            dtype=eff_dtype,
             supports_sequence_splits=bool(has_mlm_head),
             supports_3d_panel=False,
             supports_3d_ablation=False,
@@ -9672,13 +9756,16 @@ class AIDOProteinOpenEvaluator(OpenModelAuditEvaluator):
         self._mlm_delegate: MaskedLMOpenEvaluator | None = None
         if self.has_mlm_head:
             def _fm4bio_fwd(inp: torch.Tensor, attn: torch.Tensor) -> torch.Tensor:
-                kwargs: dict[str, Any] = {"input_ids": inp, "attention_mask": attn}
+                eff_attn = None if (attn is None or bool(torch.all(attn == 1))) else attn
+                kwargs: dict[str, Any] = {"input_ids": inp, "attention_mask": eff_attn}
                 if self.is_rag:
                     bsz, seqlen = inp.shape
                     pos_1d = torch.arange(seqlen, device=inp.device, dtype=torch.long).view(1, 1, seqlen)
                     pos_2d = torch.cat([pos_1d.expand(bsz, 1, seqlen), torch.zeros((bsz, 1, seqlen), dtype=torch.long, device=inp.device)], dim=1)
                     kwargs["position_ids"] = pos_2d
-                out = self.model(**kwargs)
+                amp_dev = "cuda" if inp.is_cuda else "cpu"
+                with torch.amp.autocast(amp_dev, enabled=False):
+                    out = self.model(**kwargs)
                 logits = out.logits if hasattr(out, "logits") else out[0]
                 return logits.float()
 
@@ -9694,7 +9781,7 @@ class AIDOProteinOpenEvaluator(OpenModelAuditEvaluator):
                 primary_readout="mlm_15",
                 max_residues=self.max_residues,
                 device=device,
-                dtype=dtype,
+                dtype=eff_dtype,
                 forward_fn=_fm4bio_fwd,
             )
 
@@ -9764,10 +9851,9 @@ class AIDOProteinOpenEvaluator(OpenModelAuditEvaluator):
                 row_pos.extend([r_idx] * len(h_ids))
 
         inp = torch.as_tensor([full_toks], dtype=torch.long, device=dev)
-        attn = torch.ones_like(inp)
         kwargs: dict[str, Any] = {
             "input_ids": inp,
-            "attention_mask": attn,
+            "attention_mask": None,
             "output_hidden_states": True,
         }
         if self.is_rag:
@@ -9786,13 +9872,14 @@ class AIDOProteinOpenEvaluator(OpenModelAuditEvaluator):
                 s_idx = torch.as_tensor([s_pad[: len(full_toks)]], dtype=torch.long, device=dev)
                 kwargs["inputs_str_embeds"] = str_emb_tbl(s_idx.clamp(0, str_emb_tbl.num_embeddings - 1))
 
-        with _precision_ctx(str(dev), self.dtype):
+        amp_dev = "cuda" if inp.is_cuda else "cpu"
+        with _precision_ctx(str(dev), self.dtype), torch.amp.autocast(amp_dev, enabled=False):
             out = self.model(**kwargs)
-        h_tuple = getattr(out, "hidden_states", None)
-        if not h_tuple:
+        h_seq = _normalize_hidden_states_seq(getattr(out, "hidden_states", None), seq_len=inp.shape[1])
+        if not h_seq:
             last_h = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
             return (last_h[0, :L, :].detach().float(),)
-        return tuple(h[0, :L, :].detach().float() for h in h_tuple)
+        return tuple(h[0, :L, :].detach().float() for h in h_seq)
 
 
 def _load_aido_protein_evaluator(
@@ -9806,15 +9893,16 @@ def _load_aido_protein_evaluator(
 
     cfg_raw = _read_config_json(ckpt_dir)
     is_large_moe = int(cfg_raw.get("num_experts", 1)) >= 4 and int(cfg_raw.get("hidden_size", 0)) >= 1536
-    if dtype.strip().lower() == "auto" and is_large_moe and not str(device).startswith("cpu"):
+    if dtype.strip().lower() in ("auto", "default") and is_large_moe and not str(device).startswith("cpu"):
         dtype_name, torch_dt = "bfloat16", torch.bfloat16
     else:
         dtype_name, torch_dt = _resolve_torch_dtype(dtype)
     if str(device).startswith("cpu") and torch_dt == torch.float16:
         dtype_name, torch_dt = "float32", torch.float32
 
+    code_dir = _resolve_aido_fm4bio_code_dir(ckpt_dir)
     has_mlm_head = _checkpoint_has_aido_mlm_head(ckpt_dir)
-    vocab = _parse_aido_vocab(ckpt_dir)
+    vocab = _parse_aido_vocab(ckpt_dir, fallback_dir=code_dir)
 
     in_ddp = os.environ.get("WORLD_SIZE", "1") not in ("", "1")
     use_auto_map = bool(
@@ -9832,21 +9920,32 @@ def _load_aido_protein_evaluator(
     if use_auto_map:
         load_kw["device_map"] = "auto"
 
-    dyn_py = ckpt_dir / "modeling_fm4bio.py"
-    if dyn_py.is_file():
+    if code_dir is not None:
         from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
-        cfg = AutoConfig.from_pretrained(str(ckpt_dir), local_files_only=True, trust_remote_code=True)
+        if (code_dir / "configuration_fm4bio.py").is_file():
+            cfg_cls = get_class_from_dynamic_module(
+                "configuration_fm4bio.FM4BioConfig", str(code_dir), local_files_only=True
+            )
+            cfg = cfg_cls.from_pretrained(str(ckpt_dir), local_files_only=True)
+        else:
+            cfg = AutoConfig.from_pretrained(str(ckpt_dir), local_files_only=True, trust_remote_code=True)
         cls_ref = "modeling_fm4bio.FM4BioForMaskedLM" if has_mlm_head else "modeling_fm4bio.FM4BioModel"
-        model_cls = get_class_from_dynamic_module(cls_ref, str(ckpt_dir), local_files_only=True)
+        model_cls = get_class_from_dynamic_module(cls_ref, str(code_dir), local_files_only=True)
         model = model_cls.from_pretrained(str(ckpt_dir), config=cfg, **load_kw).eval()
     elif has_mlm_head:
         model = AutoModelForMaskedLM.from_pretrained(str(ckpt_dir), **load_kw).eval()
     else:
         model = AutoModel.from_pretrained(str(ckpt_dir), **load_kw).eval()
 
+    for p in model.parameters():
+        if p.is_floating_point() and p.dtype != torch_dt:
+            p.data = p.data.to(dtype=torch_dt)
+    for b_name, buf in model.named_buffers():
+        if buf.is_floating_point() and "inv_freq" not in b_name and buf.dtype != torch_dt:
+            buf.data = buf.data.to(dtype=torch_dt)
     if not use_auto_map:
-        model = model.to(device)
+        model = model.to(device=device)
     model.requires_grad_(False)
     return AIDOProteinOpenEvaluator(
         model_id=model_spec,
@@ -9857,6 +9956,7 @@ def _load_aido_protein_evaluator(
         dtype=dtype_name,
         extra_metadata={
             "checkpoint_dir": str(ckpt_dir),
+            "dynamic_module_dir": str(code_dir) if code_dir is not None else None,
             "device_map_auto": use_auto_map,
         },
     )
@@ -9919,7 +10019,8 @@ def extract_open_evaluator_hidden_taps(
                 output_hidden_states=True,
             )
         q_off = q_offsets[0]
-        layers = tuple(h[0, q_off : q_off + L, :].detach().float() for h in (out.hidden_states or ()))
+        h_e1 = _normalize_hidden_states_seq(getattr(out, "hidden_states", None), seq_len=inp.shape[1])
+        layers = tuple(h[0, q_off : q_off + L, :].detach().float() for h in h_e1)
         return {"seq_len": L, "taps": _select_4_canonical_layer_taps(layers), "attentions": None}
 
     if isinstance(evaluator, (ProSSTOpenEvaluator, VenusREMOpenEvaluator)):
@@ -9933,39 +10034,68 @@ def extract_open_evaluator_hidden_taps(
         )
         with _precision_ctx(str(dev), pe.dtype):
             out = pe._forward_prosst(inp, attn, ss_inp, output_hidden_states=True)
-        h_all = getattr(out, "hidden_states", None)
+        h_all = _normalize_hidden_states_seq(getattr(out, "hidden_states", None), seq_len=inp.shape[1])
         layers = tuple(h[0, 1 : 1 + L, :].detach().float() for h in h_all)
         return {"seq_len": L, "taps": _select_4_canonical_layer_taps(layers), "attentions": None}
 
     if isinstance(evaluator, SaProtOpenEvaluator):
-        q = sequence[: evaluator.adapter.spec.max_residues]
+        max_res = int(getattr(getattr(evaluator.adapter, "spec", None), "max_residues", 1024))
+        q = sequence[:max_res]
         L = len(q)
-        t3 = three_di_seq if three_di_seq is not None else ("#" * L)
-        ids, offset = evaluator.adapter._encode_sequence(q, three_di_seq=t3)
+        s3 = three_di_seq[:L] if three_di_seq is not None else None
+        if s3 is not None and len(s3) < L:
+            s3 = s3.ljust(L, "#")
+        ids, offset = evaluator._encode(q, s3)
         inp = torch.as_tensor([ids], dtype=torch.long, device=dev)
         attn = torch.ones_like(inp)
         with _precision_ctx(str(dev), evaluator.dtype):
             out = evaluator.adapter.model(input_ids=inp, attention_mask=attn, output_hidden_states=True)
-        layers = tuple(h[0, offset : offset + L, :].detach().float() for h in out.hidden_states)
+        h_sp = _normalize_hidden_states_seq(getattr(out, "hidden_states", None), seq_len=inp.shape[1])
+        layers = tuple(h[0, offset : offset + L, :].detach().float() for h in h_sp)
         return {"seq_len": L, "taps": _select_4_canonical_layer_taps(layers), "attentions": None}
 
     if isinstance(evaluator, DPLM2OpenEvaluator):
-        from src.capability.unified.dplm2_adapter import _encode_aa_to_ids
+        from src.capability.unified.dplm2_adapter import PAD_ID as DPLM2_PAD_ID, _encode_aa_to_ids
 
         ad = evaluator.adapter_struct if (coords is not None and evaluator.adapter_struct is not None) else evaluator.adapter_seq
         q = sequence[:1022]
         L = len(q)
         aa_ids = _encode_aa_to_ids(q)
-        s_ids, single_mod = ad._resolve_struct_ids(L, coords=coords if ad is evaluator.adapter_struct else None)
+        c_eff = coords[:L] if (coords is not None and ad is evaluator.adapter_struct) else None
+        s_ids, single_mod = ad._resolve_struct_ids(L, coords=c_eff)
         paired, half = ad._build_paired_ids([aa_ids], [s_ids])
         paired = paired.to(dev)
-        # Tap backbone transformer inside DPLM2 net
-        esm_core = getattr(getattr(ad.model, "net", ad.model), "esm", None)
-        if esm_core is not None:
-            attn_mask = paired.ne(ad.pad_id).long()
-            out = esm_core(input_ids=paired, attention_mask=attn_mask, output_hidden_states=True)
-            layers = tuple(h[0, half + 1 : half + 1 + L, :].detach().float() for h in out.hidden_states)
-            return {"seq_len": L, "taps": _select_4_canonical_layer_taps(layers), "attentions": None}
+        with _precision_ctx(str(dev), evaluator.dtype):
+            if hasattr(ad, "_forward_paired"):
+                net_out = ad._forward_paired(paired, single_modality=bool(single_mod), output_hidden_states=True)
+                raw_hs = (
+                    net_out.get("all_hidden_states")
+                    if isinstance(net_out, Mapping)
+                    else getattr(net_out, "hidden_states", None)
+                )
+                hs_seq = _normalize_hidden_states_seq(raw_hs, seq_len=paired.shape[1])
+                if hs_seq:
+                    layers = tuple(h[0, half + 1 : half + 1 + L, :].detach().float() for h in hs_seq)
+                    return {"seq_len": L, "taps": _select_4_canonical_layer_taps(layers), "attentions": None}
+            # Fallback tap on backbone transformer inside DPLM2 net
+            esm_core = getattr(getattr(ad.model, "net", ad.model), "esm", None)
+            if esm_core is not None:
+                pad_id = int(
+                    getattr(
+                        ad,
+                        "pad_id",
+                        getattr(
+                            ad.model,
+                            "pad_id",
+                            getattr(getattr(ad, "aa_tokenizer", None), "pad_token_id", DPLM2_PAD_ID),
+                        ),
+                    )
+                )
+                attn_mask = paired.ne(pad_id).long()
+                out = esm_core(input_ids=paired, attention_mask=attn_mask, output_hidden_states=True)
+                hs_seq = _normalize_hidden_states_seq(getattr(out, "hidden_states", None), seq_len=paired.shape[1])
+                layers = tuple(h[0, half + 1 : half + 1 + L, :].detach().float() for h in hs_seq)
+                return {"seq_len": L, "taps": _select_4_canonical_layer_taps(layers), "attentions": None}
 
     if isinstance(evaluator, MaskedLMOpenEvaluator):
         ids, offset = evaluator._encode_aa_tokens(sequence)
@@ -9973,19 +10103,26 @@ def extract_open_evaluator_hidden_taps(
         inp = torch.as_tensor([ids], dtype=torch.long, device=dev)
         attn = torch.ones_like(inp)
         mdl = evaluator.model
+        out_raw: Any = None
         with _precision_ctx(str(dev), evaluator.dtype):
             try:
                 if evaluator.additive_attention_mask:
-                    out = mdl(input_ids=inp, attention_mask=None, output_hidden_states=True)
+                    out_raw = mdl(input_ids=inp, attention_mask=None, output_hidden_states=True)
                 else:
-                    out = mdl(input_ids=inp, attention_mask=attn, output_hidden_states=True)
-                h_states = getattr(out, "hidden_states", None)
+                    out_raw = mdl(input_ids=inp, attention_mask=attn, output_hidden_states=True)
+                h_seq = _normalize_hidden_states_seq(getattr(out_raw, "hidden_states", None), seq_len=inp.shape[1])
             except TypeError:
-                h_states = None
-            if not h_states:
+                h_seq = ()
+            if not h_seq:
                 # Hook fallback for custom modules lacking output_hidden_states kwarg
                 captured: list[torch.Tensor] = []
-                sub_layers = getattr(mdl, "layers", None) or getattr(getattr(mdl, "encoder", None), "layer", None)
+                sub_layers = (
+                    getattr(mdl, "layers", None)
+                    or getattr(getattr(mdl, "encoder", None), "layer", None)
+                    or getattr(getattr(mdl, "transformer", None), "layers", None)
+                    or getattr(getattr(getattr(mdl, "esm", None), "encoder", None), "layer", None)
+                    or getattr(getattr(getattr(mdl, "bert", None), "encoder", None), "layer", None)
+                )
                 handles = [
                     blk.register_forward_hook(
                         lambda _m, _i, o: captured.append((o[0] if isinstance(o, tuple) else o).detach())
@@ -9997,8 +10134,10 @@ def extract_open_evaluator_hidden_taps(
                 finally:
                     for hdl in handles:
                         hdl.remove()
-                h_states = tuple(captured)
-        layers = tuple(h[0, offset : offset + L, :].detach().float() for h in h_states)
+                h_seq = _normalize_hidden_states_seq(tuple(captured), seq_len=inp.shape[1])
+                if not h_seq and out_raw is not None and hasattr(out_raw, "last_hidden_state"):
+                    h_seq = _normalize_hidden_states_seq(out_raw.last_hidden_state, seq_len=inp.shape[1])
+        layers = tuple(h[0, offset : offset + L, :].detach().float() for h in h_seq)
         return {"seq_len": L, "taps": _select_4_canonical_layer_taps(layers), "attentions": None}
 
     if isinstance(evaluator, CausalAROpenEvaluator):
@@ -10010,7 +10149,8 @@ def extract_open_evaluator_hidden_taps(
         inp = torch.as_tensor([ids], dtype=torch.long, device=dev)
         with _precision_ctx(str(dev), evaluator.dtype):
             out = evaluator.model(input_ids=inp, output_hidden_states=True)
-        layers = tuple(h[0, offset : offset + L, :].detach().float() for h in out.hidden_states)
+        h_ar = _normalize_hidden_states_seq(getattr(out, "hidden_states", None), seq_len=inp.shape[1])
+        layers = tuple(h[0, offset : offset + L, :].detach().float() for h in h_ar)
         return {"seq_len": L, "taps": _select_4_canonical_layer_taps(layers), "attentions": None}
 
     raise NotImplementedError(f"{evaluator.model_id}: hidden-tap extraction not supported for {type(evaluator).__name__}")
@@ -10097,10 +10237,13 @@ def score_open_evaluator_mutations_log_odds(
                     site_log_probs[p] = lp.detach().cpu().numpy()
 
     elif isinstance(evaluator, SaProtOpenEvaluator):
-        q = wt_sequence[: evaluator.adapter.spec.max_residues]
+        max_res = int(getattr(getattr(evaluator.adapter, "spec", None), "max_residues", 1024))
+        q = wt_sequence[:max_res]
         valid_sites = [p for p in unique_sites if p < len(q)]
         s3 = three_di_seq[: len(q)] if three_di_seq is not None else None
-        ids, offset = evaluator.adapter._encode_sequence(q, three_di_seq=s3)
+        if s3 is not None and len(s3) < len(q):
+            s3 = s3.ljust(len(q), "#")
+        ids, offset = evaluator._encode(q, s3)
         base_row = torch.as_tensor(ids, dtype=torch.long, device=dev)
         with _precision_ctx(str(dev), evaluator.dtype):
             for start in range(0, len(valid_sites), bs):
@@ -10128,7 +10271,8 @@ def score_open_evaluator_mutations_log_odds(
         q = wt_sequence[:1022]
         valid_sites = [p for p in unique_sites if p < len(q)]
         aa_ids = _encode_aa_to_ids(q)
-        s_ids, single_mod = ad._resolve_struct_ids(len(q), coords=coords if ad is evaluator.adapter_struct else None)
+        c_eff = coords[: len(q)] if (coords is not None and ad is evaluator.adapter_struct) else None
+        s_ids, single_mod = ad._resolve_struct_ids(len(q), coords=c_eff)
         base_paired, half = ad._build_paired_ids([aa_ids], [s_ids])
         base_paired = base_paired.to(dev)
         aa20_t = torch.as_tensor(DPLM2_AA20_IDS, dtype=torch.long, device=dev)

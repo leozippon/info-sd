@@ -2748,8 +2748,16 @@ class PanModalArenaModel(nn.Module):
         out: ArenaForwardOutput,
         *,
         for_training: bool = False,
+        trunk_grad_alpha: float = 0.05,
     ) -> torch.Tensor:
-        """Return `0.5 * (h_mid + h_final)` flow conditioning (`0.0` `h_final` & `0.05x` `h_mid` grad in training)."""
+        """Return consistent `h_mid` conditioning for CD finalists (`0.5*(h_mid+h_final)` for R3, `h_final` legacy)."""
+        if self.spec.is_cd_bifurcated_flash2_isd_candidate and out.h_mid is not None:
+            if for_training:
+                alpha = max(0.0, min(1.0, float(trunk_grad_alpha)))
+                if alpha <= 0.0:
+                    return out.h_mid.detach()
+                return alpha * out.h_mid + (1.0 - alpha) * out.h_mid.detach()
+            return out.h_mid
         if self.spec.is_bifurcated_flash2_isd_candidate and out.h_mid is not None:
             if for_training:
                 return 0.05 * out.h_mid + 0.45 * out.h_mid.detach() + 0.50 * out.h_final.detach()

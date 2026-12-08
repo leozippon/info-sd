@@ -72,9 +72,18 @@ SOTA_GATEKEEPER_FAMILIES: tuple[str, ...] = (
 )
 
 ACTIVE_ISD_CANDIDATE_FAMILIES: tuple[str, ...] = (
+    "isd_bifurcated_cd_trimodal_flash_se3_flow",
+    "isd_bifurcated_cd_trimodal_looped_engram_se3_flow",
+)
+
+ROUND3_BIFURCATED_ISD_CANDIDATE_FAMILIES: tuple[str, ...] = (
     "isd_bifurcated_flash_se3_flow",
     "isd_bifurcated_trimodal_flash_se3_flow",
     "isd_bifurcated_trimodal_looped_engram_se3_flow",
+)
+
+ALL_BIFURCATED_ISD_CANDIDATE_FAMILIES: tuple[str, ...] = (
+    ACTIVE_ISD_CANDIDATE_FAMILIES + ROUND3_BIFURCATED_ISD_CANDIDATE_FAMILIES
 )
 
 ROUND2_FLASH_ISD_CANDIDATE_FAMILIES: tuple[str, ...] = (
@@ -93,6 +102,7 @@ PRUNED_ISD_CANDIDATE_FAMILIES: tuple[str, ...] = (
     "isd_looped_gated_se3_flowformer",
     "isd_engram_looped_gated_se3_flowformer",
     *ROUND2_FLASH_ISD_CANDIDATE_FAMILIES,
+    *ROUND3_BIFURCATED_ISD_CANDIDATE_FAMILIES,
 )
 
 ISD_CANDIDATE_FAMILIES: tuple[str, ...] = ACTIVE_ISD_CANDIDATE_FAMILIES
@@ -140,7 +150,7 @@ def default_arena_objective_for_family(arch_family: str, pool_type: str = "synth
     fam = canonicalize_arena_family(arch_family)
     if pool_type == "pure_random":
         return "mlm_15"
-    if fam in ACTIVE_ISD_CANDIDATE_FAMILIES or fam in ROUND2_FLASH_ISD_CANDIDATE_FAMILIES:
+    if fam in ALL_BIFURCATED_ISD_CANDIDATE_FAMILIES or fam in ROUND2_FLASH_ISD_CANDIDATE_FAMILIES:
         return "mlm_15"
     if fam in PRUNED_ISD_CANDIDATE_FAMILIES:
         return "two_stage"
@@ -237,7 +247,7 @@ class ArenaModelSpec:
     def __post_init__(self) -> None:
         fam = canonicalize_arena_family(self.arch_family)
         object.__setattr__(self, "arch_family", fam)
-        is_bif = fam in ACTIVE_ISD_CANDIDATE_FAMILIES
+        is_bif = fam in ALL_BIFURCATED_ISD_CANDIDATE_FAMILIES
         if float(self.lambda_flow) < 0.0:
             object.__setattr__(self, "lambda_flow", 0.12 if is_bif else 0.15)
         if float(self.lambda_contact) < 0.0:
@@ -268,8 +278,12 @@ class ArenaModelSpec:
         return self.arch_family in SOTA_GATEKEEPER_FAMILIES
 
     @property
-    def is_bifurcated_flash2_isd_candidate(self) -> bool:
+    def is_cd_bifurcated_flash2_isd_candidate(self) -> bool:
         return self.arch_family in ACTIVE_ISD_CANDIDATE_FAMILIES
+
+    @property
+    def is_bifurcated_flash2_isd_candidate(self) -> bool:
+        return self.arch_family in ALL_BIFURCATED_ISD_CANDIDATE_FAMILIES
 
     @property
     def is_legacy_flash2_isd_candidate(self) -> bool:
@@ -313,6 +327,7 @@ class ArenaModelSpec:
     @property
     def uses_flash_looped_core(self) -> bool:
         return self.arch_family in (
+            "isd_bifurcated_cd_trimodal_looped_engram_se3_flow",
             "isd_bifurcated_trimodal_looped_engram_se3_flow",
             "isd_flash_looped_engram_se3_flow",
             "isd_flash_trimodal_looped_engram_se3_flow",
@@ -321,6 +336,8 @@ class ArenaModelSpec:
     @property
     def uses_flash_cross_homolog(self) -> bool:
         return self.arch_family in (
+            "isd_bifurcated_cd_trimodal_flash_se3_flow",
+            "isd_bifurcated_cd_trimodal_looped_engram_se3_flow",
             "isd_bifurcated_trimodal_flash_se3_flow",
             "isd_bifurcated_trimodal_looped_engram_se3_flow",
             "isd_flash_trimodal_se3_flow",
@@ -347,6 +364,7 @@ class ArenaModelSpec:
     @property
     def uses_engram(self) -> bool:
         return self.arch_family in (
+            "isd_bifurcated_cd_trimodal_looped_engram_se3_flow",
             "isd_bifurcated_trimodal_looped_engram_se3_flow",
             "isd_flash_looped_engram_se3_flow",
             "isd_flash_trimodal_looped_engram_se3_flow",
@@ -448,7 +466,7 @@ class ArenaModelSpec:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ArenaModelSpec:
         fam_norm = canonicalize_arena_family(str(data["arch_family"]))
-        is_bif = fam_norm in ACTIVE_ISD_CANDIDATE_FAMILIES
+        is_bif = fam_norm in ALL_BIFURCATED_ISD_CANDIDATE_FAMILIES
         return cls(
             arch_family=fam_norm,
             scale_tier=str(data["scale_tier"]),
@@ -801,8 +819,9 @@ def solve_arena_scale(
     )
 
     is_moe = fam == "sota_aido_moe"
-    is_bifurcated = fam in ACTIVE_ISD_CANDIDATE_FAMILIES
+    is_bifurcated = fam in ALL_BIFURCATED_ISD_CANDIDATE_FAMILIES
     is_engram = fam in (
+        "isd_bifurcated_cd_trimodal_looped_engram_se3_flow",
         "isd_bifurcated_trimodal_looped_engram_se3_flow",
         "isd_flash_looped_engram_se3_flow",
         "isd_flash_trimodal_looped_engram_se3_flow",
@@ -967,6 +986,7 @@ def build_toy_arena_spec(
         16_384
         if fam
         in (
+            "isd_bifurcated_cd_trimodal_looped_engram_se3_flow",
             "isd_bifurcated_trimodal_looped_engram_se3_flow",
             "isd_flash_looped_engram_se3_flow",
             "isd_flash_trimodal_looped_engram_se3_flow",
@@ -1267,6 +1287,7 @@ __all__ = [
     "ACTIVE_ISD_CANDIDATE_FAMILIES",
     "ALL_ACTIVE_ARENA_FAMILIES",
     "ALL_ARENA_FAMILIES",
+    "ALL_BIFURCATED_ISD_CANDIDATE_FAMILIES",
     "ALT_MASK_AA_ID",
     "ARENA_CHECKPOINT_SCHEMA",
     "ARENA_OBJECTIVES",
@@ -1305,6 +1326,7 @@ __all__ = [
     "PROSST_REL_POS_BINS",
     "PRUNED_ISD_CANDIDATE_FAMILIES",
     "ROUND2_FLASH_ISD_CANDIDATE_FAMILIES",
+    "ROUND3_BIFURCATED_ISD_CANDIDATE_FAMILIES",
     "SE3_FLASH_NODE_IN_DIM",
     "SE3_KNN_EDGE_IN_DIM",
     "SE3_KNN_K",

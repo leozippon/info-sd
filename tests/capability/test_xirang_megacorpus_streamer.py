@@ -29,7 +29,9 @@ from scripts.capability.panmodal_arena.build_panmodal_zero_leakage_corpus import
 )
 from scripts.capability.panmodal_arena.stream_xirang_panmodal_megacorpus import (  # noqa: E402
     MegacorpusHubState,
+    _detect_local_tar_open_mode,
     _make_hub_handler,
+    _verify_tar_archive_integrity,
     download_url_parallel_ranges,
     prepare_consolidated_3layer_shield,
     run_sequence_streaming_worker,
@@ -919,3 +921,66 @@ def test_multi_range_downloader_and_hub_u90_feeder_end_to_end(tmp_path: Path) ->
         range_srv.server_close()
         hub_srv.shutdown()
         hub_srv.server_close()
+
+
+def test_tgz_named_uncompressed_posix_tar_autodetect_and_corrupt_failfast(tmp_path: Path) -> None:
+    """Upstream cath-dataset-nonredundant-S40.pdb.tgz is an uncompressed POSIX tar with `.tgz` suffix."""
+    shield_dir = _build_minimal_test_shield(tmp_path)
+    rng = np.random.Generator(np.random.PCG64(20261209))
+    aa_arr = np.array(list(AA20))
+
+    # 1. Build an uncompressed POSIX `.tar` named `cath-dataset-nonredundant-S40.pdb.tgz` (no `\x1f\x8b` magic!)
+    cath_tgz = tmp_path / "cath-dataset-nonredundant-S40.pdb.tgz"
+    with tarfile.open(cath_tgz, "w:") as tf:
+        for i in range(4):
+            sq = "".join(aa_arr[rng.integers(0, 20, size=60 + 4 * i)].tolist())
+            pdb_bytes = _make_synthetic_helical_pdb_text(sq, bfactor=18.0).encode("utf-8")
+            ti = tarfile.TarInfo(name=f"dompdb/1abcA{i:02d}")
+            ti.size = len(pdb_bytes)
+            tf.addfile(ti, io.BytesIO(pdb_bytes))
+
+    raw_plain = cath_tgz.read_bytes()
+    assert raw_plain[:2] != b"\x1f\x8b"
+    assert _detect_local_tar_open_mode(cath_tgz) == "r:"
+    _verify_tar_archive_integrity(cath_tgz)
+
+    dest_dir = tmp_path / "dest_cath_plain_tgz"
+    res = run_struct3d_streaming_worker(
+        partition_idx=0,
+        num_partitions=1,
+        shield_dir=shield_dir,
+        work_dir=tmp_path / "work_cath_plain_tgz",
+        dest_megacorpus_dir=dest_dir,
+        cath_s40_tgz=cath_tgz,
+        skip_default_ebi_tarballs=True,
+        batch_size=2,
+        first_shard_batch_size=2,
+        threads=2,
+        min_free_gib=0.1,
+        forbid_root_overlay=False,
+    )
+    assert res["n_3d_chains_emitted"] == 4
+
+    # 2. Verify truly gzipped `.tgz` uses `"r:gz"` and still fails fast with RuntimeError when truncated
+    good_gz_tgz = tmp_path / "real_gzipped.tgz"
+    good_gz_tgz.write_bytes(gzip.compress(raw_plain))
+    assert _detect_local_tar_open_mode(good_gz_tgz) == "r:gz"
+    _verify_tar_archive_integrity(good_gz_tgz)
+
+    trunc_gz_tgz = tmp_path / "truncated_gzipped.tgz"
+    trunc_gz_tgz.write_bytes(good_gz_tgz.read_bytes()[:-12])
+    with pytest.raises(RuntimeError, match="Truncated|Corrupt"):
+        _verify_tar_archive_integrity(trunc_gz_tgz)
+
+    # 3. Truly gzipped `.tgz` wrapping a truncated inner POSIX tar (valid gzip EOF, missing 512-byte zero trailer)
+    inner_no_eof_gz = tmp_path / "inner_missing_eof.tgz"
+    inner_no_eof_gz.write_bytes(gzip.compress(raw_plain[: ((len(raw_plain) // 2) // 512) * 512]))
+    with pytest.raises(RuntimeError, match="512-byte zero EOF"):
+        _verify_tar_archive_integrity(inner_no_eof_gz)
+
+    # 4. Non-tar binary garbage padded with a 512-byte zero trailer must fail POSIX header validation
+    bogus_plain_tgz = tmp_path / "bogus_header.tgz"
+    bogus_plain_tgz.write_bytes((b"NOT_A_VALID_POSIX_TAR_HEADER" * 20)[:512] + (b"\x00" * 512))
+    with pytest.raises(RuntimeError, match="Invalid POSIX tar header"):
+        _verify_tar_archive_integrity(bogus_plain_tgz)
+

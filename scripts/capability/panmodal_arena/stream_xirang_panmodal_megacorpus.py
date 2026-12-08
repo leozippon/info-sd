@@ -1089,7 +1089,8 @@ def _make_hub_handler(state: MegacorpusHubState) -> type[BaseHTTPRequestHandler]
                 if rem != 0:
                     raise RuntimeError(f"Truncated shard upload for {shard_id}: {rem} bytes missing")
 
-                with tarfile.open(tmp_tar, "r:") as tf:
+                _verify_tar_archive_integrity(tmp_tar)
+                with tarfile.open(tmp_tar, _detect_local_tar_open_mode(tmp_tar)) as tf:
                     for member in tf.getmembers():
                         mname = os.path.basename(member.name)
                         if not member.isfile() or mname != member.name or mname.startswith(".."):
@@ -1586,33 +1587,71 @@ def download_url_parallel_ranges(
         raise
 
 
+class TarArchiveIntegrityError(RuntimeError, tarfile.ReadError):
+    """Raised when a local `.tar`, `.tar.gz`, or `.tgz` fails magic-byte, gzip EOF, or POSIX TAR trailer checks."""
+
+
+def _detect_local_tar_open_mode(tar_path: Path) -> str:
+    """Auto-detect gzip (`'r:gz'`) vs uncompressed POSIX tar (`'r:'`) from the first 2 magic bytes."""
+    if not tar_path.is_file():
+        raise FileNotFoundError(f"Archive does not exist: {tar_path}")
+    with tar_path.open("rb") as fh:
+        header = fh.read(2)
+    return "r:gz" if header == b"\x1f\x8b" else "r:"
+
+
+def _validate_posix_tar_header_block(head_512: bytes, archive_name: str) -> None:
+    """Verify the first 512-byte block is a non-empty valid POSIX/GNU tar header."""
+    if len(head_512) < 512:
+        raise TarArchiveIntegrityError(
+            f"Truncated tar header in {archive_name}: got {len(head_512)} < 512 bytes"
+        )
+    if head_512 == (b"\x00" * 512):
+        raise TarArchiveIntegrityError(
+            f"Empty tar archive {archive_name}: first 512-byte header block is all zeros"
+        )
+    try:
+        tarfile.TarInfo.frombuf(head_512, encoding=tarfile.ENCODING, errors="surrogateescape")
+    except (tarfile.TarError, ValueError, EOFError) as exc:
+        raise TarArchiveIntegrityError(
+            f"Invalid POSIX tar header in {archive_name}: {exc}"
+        ) from exc
+
+
 def _verify_tar_archive_integrity(tar_path: Path) -> None:
-    """Verify full `.tar`, `.tar.gz`, or `.tgz` archive stream EOF and 512-byte zero TAR trailer."""
+    """Verify full `.tar`, `.tar.gz`, or `.tgz` archive stream EOF, POSIX tar header, and 512-byte zero trailer.
+
+    Inspects the first 2 magic bytes (`\\x1f\\x8b`) rather than filename suffix so `.tgz`-named
+    uncompressed POSIX tarballs (e.g. upstream `cath-dataset-nonredundant-S40.pdb.tgz`) validate cleanly.
+    """
     if not tar_path.is_file():
         raise FileNotFoundError(f"Archive does not exist: {tar_path}")
     sz = int(tar_path.stat().st_size)
     if sz <= 0:
-        raise tarfile.ReadError(f"Empty archive {tar_path.name}: size=0 bytes")
+        raise TarArchiveIntegrityError(f"Empty archive {tar_path.name}: size=0 bytes")
 
-    low_name = tar_path.name.lower()
-    if low_name.endswith(".tar"):
+    tar_mode = _detect_local_tar_open_mode(tar_path)
+    if tar_mode == "r:":
         if sz < 1024 or (sz % 512) != 0:
-            raise tarfile.ReadError(
+            raise TarArchiveIntegrityError(
                 f"Truncated or misaligned tar archive {tar_path.name}: size={sz} bytes"
             )
         with tar_path.open("rb") as fh:
+            head_512 = fh.read(512)
             fh.seek(-512, os.SEEK_END)
             tail = fh.read(512)
+        _validate_posix_tar_header_block(head_512, tar_path.name)
         if tail != (b"\x00" * 512):
-            raise tarfile.ReadError(
+            raise TarArchiveIntegrityError(
                 f"Truncated tar archive {tar_path.name}: missing mandatory 512-byte zero EOF block"
             )
         return
 
-    if low_name.endswith((".tar.gz", ".tgz")):
-        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        uncomp_total = 0
-        tail_buf = bytearray()
+    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    uncomp_total = 0
+    head_buf = bytearray()
+    tail_buf = bytearray()
+    try:
         with tar_path.open("rb") as fh:
             while True:
                 chunk = fh.read(4 << 20)
@@ -1621,6 +1660,8 @@ def _verify_tar_archive_integrity(tar_path: Path) -> None:
                 out = decomp.decompress(chunk)
                 if out:
                     uncomp_total += len(out)
+                    if len(head_buf) < 512:
+                        head_buf.extend(out[: 512 - len(head_buf)])
                     if len(out) >= 512:
                         tail_buf = bytearray(out[-512:])
                     else:
@@ -1635,6 +1676,8 @@ def _verify_tar_archive_integrity(tar_path: Path) -> None:
                     out2 = decomp.decompress(unused)
                     if out2:
                         uncomp_total += len(out2)
+                        if len(head_buf) < 512:
+                            head_buf.extend(out2[: 512 - len(head_buf)])
                         if len(out2) >= 512:
                             tail_buf = bytearray(out2[-512:])
                         else:
@@ -1642,26 +1685,33 @@ def _verify_tar_archive_integrity(tar_path: Path) -> None:
                             if len(tail_buf) > 512:
                                 del tail_buf[:-512]
         rem = decomp.flush()
-        if rem:
-            uncomp_total += len(rem)
-            if len(rem) >= 512:
-                tail_buf = bytearray(rem[-512:])
-            else:
-                tail_buf.extend(rem)
-                if len(tail_buf) > 512:
-                    del tail_buf[:-512]
-        if not decomp.eof:
-            raise tarfile.ReadError(
-                f"Truncated gzip tar archive {tar_path.name}: missing gzip CRC32/ISIZE EOF trailer"
-            )
-        if uncomp_total < 1024 or (uncomp_total % 512) != 0:
-            raise tarfile.ReadError(
-                f"Truncated or misaligned inner tar stream in {tar_path.name}: uncomp_size={uncomp_total}"
-            )
-        if bytes(tail_buf) != (b"\x00" * 512):
-            raise tarfile.ReadError(
-                f"Truncated inner tar stream in {tar_path.name}: missing mandatory 512-byte zero EOF block"
-            )
+    except zlib.error as exc:
+        raise TarArchiveIntegrityError(
+            f"Corrupt gzip tar archive {tar_path.name}: {exc}"
+        ) from exc
+    if rem:
+        uncomp_total += len(rem)
+        if len(head_buf) < 512:
+            head_buf.extend(rem[: 512 - len(head_buf)])
+        if len(rem) >= 512:
+            tail_buf = bytearray(rem[-512:])
+        else:
+            tail_buf.extend(rem)
+            if len(tail_buf) > 512:
+                del tail_buf[:-512]
+    if not decomp.eof:
+        raise TarArchiveIntegrityError(
+            f"Truncated gzip tar archive {tar_path.name}: missing gzip CRC32/ISIZE EOF trailer"
+        )
+    if uncomp_total < 1024 or (uncomp_total % 512) != 0:
+        raise TarArchiveIntegrityError(
+            f"Truncated or misaligned inner tar stream in {tar_path.name}: uncomp_size={uncomp_total}"
+        )
+    _validate_posix_tar_header_block(bytes(head_buf[:512]), tar_path.name)
+    if bytes(tail_buf) != (b"\x00" * 512):
+        raise TarArchiveIntegrityError(
+            f"Truncated inner tar stream in {tar_path.name}: missing mandatory 512-byte zero EOF block"
+        )
 
 
 def _verify_uncompressed_tar_eof(tar_path: Path) -> None:
@@ -2087,8 +2137,9 @@ def run_struct3d_streaming_worker(
                     db_pref = _discover_foldseek_db_prefix(fs_path)
                 else:
                     _verify_tar_archive_integrity(fs_path)
+                    fs_tar_mode = _detect_local_tar_open_mode(fs_path)
                     extract_dir.mkdir(parents=True, exist_ok=True)
-                    with tarfile.open(fs_path, "r:*") as tf_fs:
+                    with tarfile.open(fs_path, fs_tar_mode) as tf_fs:
                         for member in tf_fs:
                             if not member.isfile():
                                 continue
@@ -2322,7 +2373,12 @@ def run_struct3d_streaming_worker(
 
     if is_custom_paths:
         my_slices = [
-            (s, os.path.basename(s).removesuffix(".tar").removesuffix(".gz"), 0, 1)
+            (
+                s,
+                os.path.basename(s).removesuffix(".tar.gz").removesuffix(".tgz").removesuffix(".tar").removesuffix(".gz"),
+                0,
+                1,
+            )
             for idx, s in enumerate(all_names)
             if (idx % max(1, int(num_partitions))) == int(partition_idx)
         ]

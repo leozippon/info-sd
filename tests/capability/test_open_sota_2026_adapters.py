@@ -717,9 +717,9 @@ def test_prosst_relative_position_negative_max_position_embeddings_config(
             return type("Out", (), {"logits": logits, "hidden_states": hs})()
 
     monkeypatch.setattr(AutoModelForMaskedLM, "from_pretrained", lambda *a, **kw: _DummyProSST())
-    ev = ev_mod._load_prosst_evaluator("prosst-foldseek", ckpt_dir, device="cpu", dtype="float32")
-    assert ev.max_residues == 1022
-    res = ev.evaluate_sequence_split(
+    out = ev_mod._load_prosst_evaluator("prosst-foldseek", ckpt_dir, device="cpu", dtype="float32")
+    assert out.max_residues == 1022
+    res = out.evaluate_sequence_split(
         _sample_audit_records(),
         batch_size=2,
         n_mlm15_draws=1,
@@ -727,5 +727,470 @@ def test_prosst_relative_position_negative_max_position_embeddings_config(
         n_mdm_strata=2,
     )
     assert np.isfinite(res["mlm_15"]["bits_per_res"])
+
+
+def test_dplm2_hidden_taps_and_mutations_without_adapter_pad_id() -> None:
+    """Verify DPLM2OpenEvaluator hidden taps & mutation scoring work without DPLM2Adapter.pad_id."""
+    from transformers import EsmConfig
+
+    from src.capability.open_model_audit.evaluators import DPLM2OpenEvaluator
+    from src.capability.unified.dplm2_adapter import (
+        AA_CLS_ID,
+        AA_EOS_ID,
+        AA_MASK_ID,
+        DPLM2_AA20_IDS,
+        EsmForDPLM2,
+        PAD_ID,
+        STRUCT_CLS_ID,
+        STRUCT_EOS_ID,
+        STRUCT_MASK_ID,
+        STRUCT_VOCAB_OFFSET,
+        DPLM2Spec,
+    )
+
+    torch.manual_seed(101)
+    cfg = EsmConfig(
+        vocab_size=8230,
+        hidden_size=24,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        intermediate_size=48,
+        pad_token_id=PAD_ID,
+        position_embedding_type="rotary",
+    )
+    dplm2_net = EsmForDPLM2(cfg).eval()
+
+    class _MiniDPLM2Adapter:
+        """Matches real DPLM2Adapter attributes (intentionally NO `.pad_id` attribute!)."""
+
+        def __init__(self, mode: str, *, include_forward_paired: bool = True) -> None:
+            self.arm = "dplm2-650m"
+            self.mode = mode
+            self.device = "cpu"
+            self.dtype = "float32"
+            self.spec = DPLM2Spec("dplm2-650m", "dplm2-650m", False, 4, 24, "float32")
+            self.model = dplm2_net
+            self.aa20_ids = list(DPLM2_AA20_IDS)
+            self.aa20_ids_t = torch.as_tensor(self.aa20_ids, dtype=torch.long)
+            self.mask_id = AA_MASK_ID
+            self.max_residues = 1022
+            if include_forward_paired:
+                self._forward_paired = self._impl_forward_paired  # type: ignore[assignment]
+
+        def _resolve_struct_ids(self, length: int, *, coords: np.ndarray | None = None, **_kw: Any) -> tuple[list[int], bool]:
+            if self.mode == "seq_only" or coords is None:
+                return [STRUCT_MASK_ID] * length, True
+            codes = [STRUCT_VOCAB_OFFSET + ((i * 7 + int(abs(coords[i, 1, 0]) * 10)) % 64) for i in range(length)]
+            return codes, False
+
+        def _build_paired_ids(
+            self,
+            aa_ids_list: list[list[int]],
+            struct_ids_list: list[list[int]],
+        ) -> tuple[torch.Tensor, int]:
+            max_len = max(len(a) for a in aa_ids_list)
+            half = max_len + 2
+            out = torch.full((len(aa_ids_list), 2 * half), PAD_ID, dtype=torch.long)
+            for i, (a_ids, s_ids) in enumerate(zip(aa_ids_list, struct_ids_list)):
+                L = len(a_ids)
+                out[i, 0] = STRUCT_CLS_ID
+                out[i, 1 : 1 + L] = torch.as_tensor(s_ids, dtype=torch.long)
+                out[i, 1 + L] = STRUCT_EOS_ID
+                out[i, half] = AA_CLS_ID
+                out[i, half + 1 : half + 1 + L] = torch.as_tensor(a_ids, dtype=torch.long)
+                out[i, half + 1 + L] = AA_EOS_ID
+            return out, half
+
+        def _impl_forward_paired(
+            self,
+            input_ids: torch.Tensor,
+            *,
+            single_modality: bool = False,
+            output_hidden_states: bool = False,
+        ) -> dict[str, Any]:
+            half = input_ids.shape[1] // 2
+            input_mask = input_ids.ne(PAD_ID)
+            mtype = ((input_ids < 33) & input_mask).int()
+            mtype[~input_mask] = 2
+            attn_bias = self.model.esm._make_extended_attention_mask(input_mask, input_ids.shape).repeat(
+                1, self.model.config.num_attention_heads, input_ids.shape[1], 1
+            )
+            if single_modality:
+                sb, ab = attn_bias.chunk(2, dim=-2)
+                sb = sb.clone()
+                ab = ab.clone()
+                sb[:, :, :, half:] = float("-inf")
+                ab[:, :, :, :half] = float("-inf")
+                attn_bias = torch.cat([sb, ab], dim=-2)
+            embeds = self.model.esm.embeddings(input_ids, attention_mask=input_mask)
+            return self.model(
+                input_ids=input_ids,
+                inputs_embeds=embeds,
+                attention_mask=attn_bias,
+                type_ids=mtype,
+                output_hidden_states=output_hidden_states,
+            )
+
+        def _extract_aa_logits(self, out: dict[str, Any], half: int) -> torch.Tensor:
+            return out["logits"][:, half:, :]
+
+    ad_seq = _MiniDPLM2Adapter("seq_only", include_forward_paired=True)
+    ad_struct = _MiniDPLM2Adapter("struct_conditioned", include_forward_paired=True)
+    assert not hasattr(ad_seq, "pad_id")
+    ev = DPLM2OpenEvaluator(ad_seq, ad_struct)
+
+    seq = "ACDEFGHIKLMNPQRSTVWY"
+    coords = _make_helical_ncaco_coords(len(seq))
+    taps_pure = extract_open_evaluator_hidden_taps(ev, seq)
+    taps_3d = extract_open_evaluator_hidden_taps(ev, seq, coords=coords)
+    assert taps_pure["seq_len"] == len(seq)
+    for k in ("stem", "mid1", "mid2", "final"):
+        assert taps_pure["taps"][k].shape == (len(seq), 24)
+        assert taps_3d["taps"][k].shape == (len(seq), 24)
+    assert not torch.allclose(taps_pure["taps"]["final"], taps_3d["taps"]["final"])
+
+    # Also verify esm_core fallback branch when `_forward_paired` is absent and `pad_id` is absent
+    ad_fallback = _MiniDPLM2Adapter("seq_only", include_forward_paired=False)
+    assert not hasattr(ad_fallback, "pad_id")
+    taps_fb = extract_open_evaluator_hidden_taps(DPLM2OpenEvaluator(ad_fallback, None), seq)
+    assert taps_fb["taps"]["final"].shape == (len(seq), 24)
+
+    ddg = score_open_evaluator_mutations_log_odds(ev, seq, [(0, "A", "W"), (4, "F", "G")], coords=coords)
+    assert len(ddg) == 2 and all(np.isfinite(ddg))
+
+
+def test_saprot_open_evaluator_taps_and_mutations_pure_seq_and_3d_cond() -> None:
+    """Verify SaProtOpenEvaluator hidden taps & mutation log-odds across pure_seq (#) and 3d_cond (3Di)."""
+    from transformers import EsmConfig, EsmForMaskedLM
+
+    from src.capability.general_plm.adapters import SaProtAdapter
+    from src.capability.general_plm.registry import GENERAL_PLM_REGISTRY, GeneralPLMSpec
+    from src.capability.open_model_audit.evaluators import SaProtOpenEvaluator
+
+    torch.manual_seed(109)
+    foldseek_3di_chars = "acdefghiklmnpqrstvwy"
+    vocab: dict[str, int] = {"<cls>": 0, "<pad>": 1, "<eos>": 2, "<unk>": 3, "<mask>": 4}
+    nxt = 5
+    for aa in "ACDEFGHIKLMNPQRSTVWY":
+        vocab[f"{aa}#"] = nxt
+        nxt += 1
+        for sc in foldseek_3di_chars:
+            vocab[f"{aa}{sc}"] = nxt
+            nxt += 1
+    for sc in foldseek_3di_chars:
+        vocab[f"#{sc}"] = nxt
+        nxt += 1
+
+    class _MiniSaProtTokenizer:
+        pad_token_id = 1
+        mask_token_id = 4
+
+        def get_vocab(self) -> dict[str, int]:
+            return dict(vocab)
+
+        def __call__(self, combined: str) -> dict[str, list[int]]:
+            toks = [0]
+            for i in range(0, len(combined), 2):
+                toks.append(vocab[combined[i : i + 2]])
+            toks.append(2)
+            return {"input_ids": toks}
+
+    cfg = EsmConfig(
+        vocab_size=nxt,
+        hidden_size=24,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        intermediate_size=48,
+        pad_token_id=1,
+        mask_token_id=4,
+    )
+    sp_model = EsmForMaskedLM(cfg).eval()
+    seq = "ACDEFGHIKLMNPQRSTVWY"
+    s3 = "acdefghiklmnpqrstvwy"
+
+    for arm_name in ("saprot-650m", "saprot-1.3b"):
+        spec = GENERAL_PLM_REGISTRY.get(arm_name) or GeneralPLMSpec(
+            arm=arm_name,
+            family="saprot",
+            paradigm="structure_aware_mlm",
+            loader_kind="saprot_mlm",
+            candidate_dirs=(arm_name,),
+            hf_repo=arm_name,
+            max_residues=1024,
+        )
+        ad = SaProtAdapter(
+            spec=spec,
+            checkpoint_dir=Path("/tmp") / arm_name,
+            device="cpu",
+            dtype="float32",
+            model=sp_model,
+            tokenizer=_MiniSaProtTokenizer(),
+            saprot_mode="foldseek_3di",
+        )
+        ev = SaProtOpenEvaluator(ad)
+        taps_pure = extract_open_evaluator_hidden_taps(ev, seq, three_di_seq=None)
+        taps_3d = extract_open_evaluator_hidden_taps(ev, seq, three_di_seq=s3)
+        assert taps_pure["seq_len"] == len(seq)
+        assert taps_pure["taps"]["final"].shape == (len(seq), 24)
+        assert taps_3d["taps"]["final"].shape == (len(seq), 24)
+        assert not torch.allclose(taps_pure["taps"]["final"], taps_3d["taps"]["final"])
+
+        muts = [(0, "A", "W"), (5, "G", "V"), (10, "M", "L")]
+        scores_pure = score_open_evaluator_mutations_log_odds(ev, seq, muts, three_di_seq=None, batch_size=2)
+        scores_3d = score_open_evaluator_mutations_log_odds(ev, seq, muts, three_di_seq=s3, batch_size=2)
+        assert len(scores_pure) == 3 and all(np.isfinite(scores_pure))
+        assert len(scores_3d) == 3 and all(np.isfinite(scores_3d))
+        assert not np.allclose(scores_pure, scores_3d)
+
+
+def test_venusplm_tensor_hidden_states_3d_and_4d_in_masked_lm_and_aido() -> None:
+    """Verify Tensor out.hidden_states (3D single-layer & 4D stacked) never triggers Tensor.__bool__."""
+    from src.capability.open_model_audit.evaluators import MaskedLMOpenEvaluator
+
+    torch.manual_seed(127)
+    aa20_ids = list(range(4, 24))
+
+    class _TensorHiddenVenusModel(nn.Module):
+        def __init__(self, *, stacked_4d: bool) -> None:
+            super().__init__()
+            self.stacked_4d = stacked_4d
+            self.emb = nn.Embedding(32, 20)
+            self.blocks = nn.ModuleList([nn.Linear(20, 20) for _ in range(4)])
+            self.head = nn.Linear(20, 32)
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            attention_mask: torch.Tensor | None = None,
+            output_hidden_states: bool = False,
+        ) -> Any:
+            del attention_mask
+            h = self.emb(input_ids)
+            states = [h]
+            for blk in self.blocks:
+                h = torch.tanh(blk(h))
+                states.append(h)
+            hs_tensor = (torch.stack(states, dim=0) if self.stacked_4d else h) if output_hidden_states else None
+            return SimpleNamespace(logits=self.head(h), hidden_states=hs_tensor)
+
+    seq = "ACDEFGHIKLMNPQRSTV"
+    for stacked in (False, True):
+        ev = MaskedLMOpenEvaluator(
+            model_id="venusplm-300m",
+            model=_TensorHiddenVenusModel(stacked_4d=stacked).eval(),
+            aa20_ids=aa20_ids,
+            mask_id=25,
+            pad_id=0,
+            cls_id=1,
+            eos_id=2,
+            device="cpu",
+            dtype="float32",
+        )
+        taps = extract_open_evaluator_hidden_taps(ev, seq)
+        assert taps["seq_len"] == len(seq)
+        for nm in ("stem", "mid1", "mid2", "final"):
+            assert taps["taps"][nm].shape == (len(seq), 20)
+        if stacked:
+            assert not torch.allclose(taps["taps"]["stem"], taps["taps"]["final"])
+
+    # Also verify AIDOProteinOpenEvaluator.extract_representations with Tensor hidden_states
+    class _TensorHiddenAIDOModel(_MiniFM4BioMoE):
+        def forward(self, input_ids: torch.Tensor, **kwargs: Any) -> Any:
+            out = super().forward(input_ids, **kwargs)
+            if getattr(out, "hidden_states", None) is not None:
+                out.hidden_states = torch.stack(list(out.hidden_states), dim=0)
+            return out
+
+    ev_aido = AIDOProteinOpenEvaluator(
+        model_id="aido-protein-16b",
+        model=_TensorHiddenAIDOModel(has_mlm_head=True, is_rag=False).eval(),
+        vocab=AIDO_FM4BIO_VOCAB,
+        has_mlm_head=True,
+    )
+    aido_taps = extract_open_evaluator_hidden_taps(ev_aido, seq)
+    assert aido_taps["taps"]["final"].shape == (len(seq), 24)
+
+
+def test_aido_sdpa_bias_dtype_safety_and_rag_sibling_dynamic_module_loading(tmp_path: Path) -> None:
+    """Verify AIDO SDPA padded/unpadded bias dtype alignment + offline sibling code_dir loading for RAG-16B."""
+    from transformers import PreTrainedModel, PretrainedConfig
+
+    torch.manual_seed(139)
+
+    # 1. Reproduce modeling_fm4bio.py:364 PreTrainedModel.get_extended_attention_mask + F.scaled_dot_product_attention
+    #    with mixed parameter dtypes (float32 norm first + bfloat16 QKV projections) AND under active autocast!
+    class _FM4BioSDPAConfig(PretrainedConfig):
+        model_type = "fm4bio"
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.hidden_size = 24
+            self.num_experts = 4
+            self.experts_per_token = 2
+            self.moe = True
+            self.is_decoder = False
+
+    class _FM4BioSDPAModel(PreTrainedModel):
+        config_class = _FM4BioSDPAConfig
+
+        def __init__(self, config: _FM4BioSDPAConfig) -> None:
+            super().__init__(config)
+            # Deliberately put a float32 parameter FIRST while QKV projections are bfloat16
+            self.first_norm_fp32 = nn.LayerNorm(24, dtype=torch.float32)
+            self.word_embeddings = nn.Embedding(36, 24, dtype=torch.bfloat16)
+            self.q_proj = nn.Linear(24, 24, bias=False, dtype=torch.bfloat16)
+            self.k_proj = nn.Linear(24, 24, bias=False, dtype=torch.bfloat16)
+            self.v_proj = nn.Linear(24, 24, bias=False, dtype=torch.bfloat16)
+            self.output_embed = nn.Linear(24, 36, bias=False, dtype=torch.bfloat16)
+            self.seen_attn_masks: list[torch.Tensor | None] = []
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            attention_mask: torch.Tensor | None = None,
+            output_hidden_states: bool = False,
+        ) -> Any:
+            self.seen_attn_masks.append(attention_mask)
+            ext_mask = (
+                self.get_extended_attention_mask(attention_mask, input_ids.shape)
+                if attention_mask is not None
+                else None
+            )
+            x = self.first_norm_fp32(self.word_embeddings(input_ids))
+            bsz, seqlen, _ = x.shape
+            q = self.q_proj(x).view(bsz, seqlen, 4, 6).transpose(1, 2)
+            k = self.k_proj(x).view(bsz, seqlen, 4, 6).transpose(1, 2)
+            v = self.v_proj(x).view(bsz, seqlen, 4, 6).transpose(1, 2)
+            attn_out = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=ext_mask)
+            h = attn_out.transpose(1, 2).contiguous().view(bsz, seqlen, 24)
+            return _SimpleMaskedLMOutput(
+                logits=self.output_embed(h),
+                hidden_states=(x, h) if output_hidden_states else None,
+            )
+
+    sdpa_mod = _FM4BioSDPAModel(_FM4BioSDPAConfig()).eval()
+    ev_sdpa = AIDOProteinOpenEvaluator(
+        model_id="aido-protein-16b",
+        model=sdpa_mod,
+        vocab=AIDO_FM4BIO_VOCAB,
+        has_mlm_head=True,
+        device="cpu",
+        dtype="bfloat16",
+    )
+    # Mixed lengths (20 vs 34) force padded attention_mask in batch_size=2, while single-seq calls are unpadded (None)!
+    var_recs = [
+        AuditSequenceRecord(
+            record_id="short_0",
+            split="unseen_fold",
+            sub_stratum="s",
+            sequence="ACDEFGHIKLMNPQRSTVWY",
+            seq_len=20,
+            seq_sha256=seq_sha256("ACDEFGHIKLMNPQRSTVWY"),
+            cath_h="1.10.10.10",
+            cath_t="1.10.10",
+        ),
+        AuditSequenceRecord(
+            record_id="long_1",
+            split="unseen_fold",
+            sub_stratum="s",
+            sequence="MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQL",
+            seq_len=34,
+            seq_sha256=seq_sha256("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQL"),
+            cath_h="1.10.10.10",
+            cath_t="1.10.10",
+        ),
+    ]
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        res_var = ev_sdpa.evaluate_sequence_split(
+            var_recs, batch_size=2, n_mlm15_draws=1, n_loo_probes=2, n_mdm_strata=2
+        )
+        taps_var = extract_open_evaluator_hidden_taps(ev_sdpa, var_recs[0].sequence)
+    assert np.isfinite(res_var["mlm_15"]["bits_per_res"])
+    assert taps_var["taps"]["final"].shape == (20, 24)
+    assert any(m is None for m in sdpa_mod.seen_attn_masks)  # unpadded calls pass attention_mask=None
+    assert any(m is not None for m in sdpa_mod.seen_attn_masks)  # padded batch passes 2D mask cleanly
+
+    # 2. Offline sibling dynamic-module resolution for `aido-protein-rag-16b` (no `.py` files in RAG dir!)
+    aido_mlm_dir = tmp_path / "aido-protein-16b"
+    aido_rag_dir = tmp_path / "aido-protein-rag-16b"
+    aido_mlm_dir.mkdir(parents=True)
+    aido_rag_dir.mkdir(parents=True)
+
+    (aido_mlm_dir / "configuration_fm4bio.py").write_text(
+        "from transformers import PretrainedConfig\n"
+        "class FM4BioConfig(PretrainedConfig):\n"
+        "    model_type = 'fm4bio'\n"
+        "    def __init__(self, vocab_size=36, hidden_size=24, num_experts=4, experts_per_token=2,\n"
+        "                 moe=True, position_embedding_type='rope', **kwargs):\n"
+        "        super().__init__(**kwargs)\n"
+        "        self.vocab_size = vocab_size\n"
+        "        self.hidden_size = hidden_size\n"
+        "        self.num_experts = num_experts\n"
+        "        self.experts_per_token = experts_per_token\n"
+        "        self.moe = moe\n"
+        "        self.position_embedding_type = position_embedding_type\n",
+        encoding="utf-8",
+    )
+    (aido_mlm_dir / "modeling_fm4bio.py").write_text(
+        "from types import SimpleNamespace\n"
+        "import torch\n"
+        "import torch.nn as nn\n"
+        "from transformers import PreTrainedModel\n"
+        "from .configuration_fm4bio import FM4BioConfig\n"
+        "class FM4BioModel(PreTrainedModel):\n"
+        "    config_class = FM4BioConfig\n"
+        "    def __init__(self, config):\n"
+        "        super().__init__(config)\n"
+        "        self.word_embeddings = nn.Embedding(config.vocab_size, config.hidden_size)\n"
+        "        self.proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)\n"
+        "    def forward(self, input_ids, attention_mask=None, position_ids=None, output_hidden_states=False, **kw):\n"
+        "        h0 = self.word_embeddings(input_ids)\n"
+        "        h1 = torch.tanh(self.proj(h0))\n"
+        "        return SimpleNamespace(last_hidden_state=h1, hidden_states=(h0, h1) if output_hidden_states else None)\n"
+        "class FM4BioForMaskedLM(FM4BioModel):\n"
+        "    def __init__(self, config):\n"
+        "        super().__init__(config)\n"
+        "        self.output_embed = nn.Linear(config.hidden_size, config.vocab_size, bias=False)\n"
+        "    def forward(self, input_ids, attention_mask=None, position_ids=None, output_hidden_states=False, **kw):\n"
+        "        base = super().forward(input_ids, attention_mask=attention_mask, position_ids=position_ids,\n"
+        "                               output_hidden_states=output_hidden_states, **kw)\n"
+        "        return SimpleNamespace(logits=self.output_embed(base.last_hidden_state),\n"
+        "                               hidden_states=base.hidden_states)\n",
+        encoding="utf-8",
+    )
+
+    rag_cfg = {
+        "model_type": "fm4bio",
+        "architectures": ["FM4BioModel"],
+        "vocab_size": 36,
+        "hidden_size": 24,
+        "num_experts": 4,
+        "experts_per_token": 2,
+        "moe": True,
+        "position_embedding_type": "rope_2d",
+    }
+    (aido_rag_dir / "config.json").write_text(json.dumps(rag_cfg), encoding="utf-8")
+    save_file(
+        {
+            "word_embeddings.weight": torch.randn(36, 24),
+            "proj.weight": torch.randn(24, 24),
+        },
+        str(aido_rag_dir / "model.safetensors"),
+    )
+    rag_files_before = sorted(p.name for p in aido_rag_dir.iterdir())
+    assert rag_files_before == ["config.json", "model.safetensors"]
+
+    ev_rag_loaded = load_open_audit_evaluator(
+        str(aido_rag_dir), model_root=tmp_path, device="cpu", dtype="float32"
+    )
+    assert isinstance(ev_rag_loaded, AIDOProteinOpenEvaluator)
+    assert not ev_rag_loaded.has_mlm_head
+    rag_taps = extract_open_evaluator_hidden_taps(
+        ev_rag_loaded, "ACDEFGHIKLMNPQRSTVWY", homologs=["MKTAYIAKQRQISFVKSHFS"]
+    )
+    assert rag_taps["taps"]["final"].shape == (20, 24)
+    # Confirm immutable RAG weight directory was NEVER modified
+    assert sorted(p.name for p in aido_rag_dir.iterdir()) == rag_files_before
+
 
 

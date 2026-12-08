@@ -422,6 +422,8 @@ def compute_arena_training_loss(
     homolog_ids: torch.Tensor | None = None,
     homolog_valid: torch.Tensor | None = None,
     homolog_pre_sampled: bool = False,
+    lr_scale: float = 1.0,
+    in_cooldown: bool | None = None,
     precision: str = "bf16",
     is_distributed: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -430,6 +432,19 @@ def compute_arena_training_loss(
     spec = raw.spec
     dev = targets_aa.device
     v_mask = valid_mask.to(dtype=torch.bool)
+
+    eff_lr_scale = max(0.0, min(1.0, float(lr_scale)))
+    eff_in_cooldown = (
+        (eff_lr_scale < 0.999)
+        if in_cooldown is None
+        else (bool(in_cooldown) and (eff_lr_scale < 0.999))
+    )
+    if spec.is_cd_bifurcated_flash2_isd_candidate:
+        aux_scale = (eff_lr_scale * eff_lr_scale) if eff_in_cooldown else 1.0
+        flow_trunk_alpha = 0.05 * aux_scale
+    else:
+        aux_scale = 1.0
+        flow_trunk_alpha = 0.05
 
     inp_aa, seq_loss_mask, mask_rates = sample_masked_sequence_batch(targets_aa, v_mask, phase=phase)
 
@@ -496,8 +511,13 @@ def compute_arena_training_loss(
             and out.active_3d_input is not None
         ):
             h_aux_cond = raw.get_aux_conditioning(out)
-            h_flow_in = raw.get_flow_conditioning(out, for_training=True)
-            cf_det = raw.aux_head.extract_contact_factors(h_aux_cond.detach())
+            h_flow_in = raw.get_flow_conditioning(
+                out,
+                for_training=True,
+                trunk_grad_alpha=flow_trunk_alpha,
+            )
+            cf_raw = raw.aux_head.extract_contact_factors(h_aux_cond.detach())
+            cf_det = cf_raw.detach() if spec.is_cd_bifurcated_flash2_isd_candidate else cf_raw
             flash_flow_loss, flash_flow_val = raw.flow_head.compute_loss(
                 h_flow_in,
                 ca_for_targets,
@@ -628,14 +648,15 @@ def compute_arena_training_loss(
                 total_loss = (
                     total_loss
                     + float(spec.lambda_flow) * flow_loss
-                    + float(spec.lambda_contact) * c_loss
-                    + float(spec.lambda_burial) * b_loss
+                    + (float(spec.lambda_contact) * aux_scale) * c_loss
+                    + (float(spec.lambda_burial) * aux_scale) * b_loss
                     + float(spec.lambda_final_burial) * b_loss_final
                 )
                 metrics["loss_flow"] = flow_val
                 metrics["loss_contact"] = aux_m["contact_bce"]
                 metrics["loss_burial"] = aux_m["burial_l1"]
                 metrics["loss_final_burial"] = aux_m.get("final_burial_l1", 0.0)
+                metrics["aux_cooldown_scale"] = float(aux_scale)
 
         if is_distributed and raw._ddp_conditional_params:
             # Touch only optional/conditional module parameters so DDP(find_unused_parameters=False) never hangs
@@ -960,6 +981,15 @@ def execute_arena_run(
                 cooldown_fraction=run_spec.cooldown_fraction,
             )
             set_optimizer_lr(optimizer, cur_lr, peak_lr=peak_lr)
+            lr_scale = float(cur_lr) / float(max(1e-12, peak_lr))
+            if run_spec.lr_schedule == "wsd":
+                cd_steps = min(
+                    int(round(float(run_spec.cooldown_fraction) * float(total_steps))),
+                    max(0, total_steps - warmup_steps),
+                )
+                step_in_cooldown = bool(cd_steps > 0 and global_step > (total_steps - cd_steps))
+            else:
+                step_in_cooldown = bool(global_step > warmup_steps and lr_scale < 0.999)
             phase = resolve_step_objective_phase(
                 global_step,
                 total_steps,
@@ -1072,6 +1102,8 @@ def execute_arena_run(
                         homolog_ids=hom_ids_t,
                         homolog_valid=hom_val_t,
                         homolog_pre_sampled=hom_pre_sampled,
+                        lr_scale=lr_scale,
+                        in_cooldown=step_in_cooldown,
                         precision=run_spec.precision,
                         is_distributed=ctx.is_distributed,
                     )
