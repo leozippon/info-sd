@@ -685,3 +685,47 @@ def test_stage_and_eval_cli_3track_7pillar_stage2_bundle(tmp_path: Path) -> None
     hom_tr = m_rep["tracks"]["homolog_cond"]
     assert np.isfinite(hom_tr["b_ext_homolog_cal"])
 
+
+def test_prosst_relative_position_negative_max_position_embeddings_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Official HF ProSST-2048 config sets max_position_embeddings=-1 with max_relative_positions=1024."""
+    from transformers import AutoModelForMaskedLM
+
+    from src.capability.open_model_audit import evaluators as ev_mod
+
+    ckpt_dir = tmp_path / "prosst-2048"
+    ckpt_dir.mkdir(parents=True)
+    (ckpt_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "position_embedding_type": "relative",
+                "max_position_embeddings": -1,
+                "max_relative_positions": 1024,
+                "ss_vocab_size": 25,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _DummyProSST(torch.nn.Module):
+        def forward(self, input_ids: torch.Tensor, ss_input_ids: torch.Tensor | None = None, **kwargs: object):
+            b, t = input_ids.shape
+            logits = torch.zeros((b, t, 25), dtype=torch.float32, device=input_ids.device)
+            hs = tuple(torch.zeros((b, t, 16), dtype=torch.float32, device=input_ids.device) for _ in range(5))
+            return type("Out", (), {"logits": logits, "hidden_states": hs})()
+
+    monkeypatch.setattr(AutoModelForMaskedLM, "from_pretrained", lambda *a, **kw: _DummyProSST())
+    ev = ev_mod._load_prosst_evaluator("prosst-foldseek", ckpt_dir, device="cpu", dtype="float32")
+    assert ev.max_residues == 1022
+    res = ev.evaluate_sequence_split(
+        _sample_audit_records(),
+        batch_size=2,
+        n_mlm15_draws=1,
+        n_loo_probes=2,
+        n_mdm_strata=2,
+    )
+    assert np.isfinite(res["mlm_15"]["bits_per_res"])
+
+

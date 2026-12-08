@@ -8080,12 +8080,14 @@ def _load_profluent_e1_evaluator(
                 vocab = {str(k): int(v) for k, v in loaded_v.items()}
         except Exception:
             pass
+    raw_max_ctx = cfg.get("max_position_embeddings", 8192)
+    eff_max_ctx = int(raw_max_ctx) if (raw_max_ctx is not None and int(raw_max_ctx) >= 64) else 8192
     return ProfluentE1OpenEvaluator(
         model_id=model_spec,
         model=model,
         vocab=vocab,
         max_residues=1024,
-        max_context_tokens=min(int(cfg.get("max_position_embeddings", 8192)), 8192),
+        max_context_tokens=min(eff_max_ctx, 8192),
         device=device,
         dtype=dtype_name,
         extra_metadata={
@@ -9149,13 +9151,19 @@ def _load_prosst_evaluator(
     ).eval().to(device)
     model.requires_grad_(False)
     quantizer = None if is_foldseek else _resolve_prosst_quantizer(ckpt_dir, device=device)
+    raw_max_pos = cfg.get("max_position_embeddings")
+    if raw_max_pos is not None and int(raw_max_pos) >= 64:
+        prosst_pos_cap = int(raw_max_pos)
+    else:
+        raw_rel_pos = cfg.get("max_relative_positions", 1024)
+        prosst_pos_cap = int(raw_rel_pos) if (raw_rel_pos is not None and int(raw_rel_pos) >= 64) else 1024
     return ProSSTOpenEvaluator(
         model_id=model_spec,
         model=model,
         structure_mode=struct_mode,
         quantizer=quantizer,
         ss_vocab_size=ss_vocab_size,
-        max_residues=min(int(cfg.get("max_position_embeddings", 1024)) - 2, 1022),
+        max_residues=min(prosst_pos_cap - 2, 1022),
         device=device,
         dtype=dtype_name,
         extra_metadata={"checkpoint_dir": str(ckpt_dir)},
