@@ -1,0 +1,718 @@
+"""CPU Unit & Integration Tests for Multi-Mutant Epistasis Specialization (Eq. 1–Eq. 6 & Trainer)."""
+from __future__ import annotations
+
+import itertools
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+
+from scripts.capability.epistasis_specialization.run_epistasis_arena import main as cli_main
+from src.capability.epistasis_specialization import (
+    EPISTASIS_RUN_RECEIPT_SCHEMA,
+    EpistasisObjectiveConfig,
+    EpistasisRunSpec,
+    FewShotBoltzmannEpistasisExtrapolator,
+    apply_continuous_moe_routing,
+    compute_epistasis_step_loss,
+    compute_exact_eq1_permutation_joint_bits,
+    compute_exact_eq2_subset_joint_bits,
+    compute_walsh_hadamard_variance_explained,
+    evaluate_double_mutant_cycles,
+    evaluate_epistasis_ledger_ddp,
+    extract_mutant_hidden_diff_features,
+    run_epistasis_training,
+    sample_epistasis_mask_batch,
+    save_wsd_fork_checkpoint,
+    score_multimutant_eq5,
+    select_distal_ledger_sites,
+    select_hetero_null_control_sites,
+    select_patch_ledger_sites,
+    verify_hetero_conditional_independence_gt,
+)
+from src.capability.panmodal_arena.models import PanModalArenaModel
+from src.capability.panmodal_arena.spec import (
+    AA20,
+    VOCAB_AA,
+    assert_no_forbidden_infra_strings,
+    build_toy_arena_spec,
+)
+from src.capability.synthetic_pool.evaluation import spearman_corr
+from src.capability.synthetic_pool.hetero_benchmark import (
+    HeteroBenchmarkConfig,
+    HeteroSyntheticBenchmarkStore,
+    build_hetero_synthetic_bundle,
+)
+
+
+def _make_helical_coords(seq_len: int) -> torch.Tensor:
+    """Deterministic 3D alpha-helical folded hairpin coordinates (`[1, L, 3]`, ~3.8 A step + <8 A contacts)."""
+    t = np.arange(seq_len, dtype=np.float32)
+    half = seq_len // 2
+    xyz = np.zeros((seq_len, 3), dtype=np.float32)
+    for i in range(seq_len):
+        if i < half:
+            ang = 1.745 * float(i)
+            xyz[i] = [2.3 * math.cos(ang), 2.3 * math.sin(ang), 1.5 * float(i)]
+        else:
+            j = seq_len - 1 - i
+            ang = 1.745 * float(j) + 0.4
+            xyz[i] = [2.3 * math.cos(ang) + 5.8, 2.3 * math.sin(ang), 1.5 * float(j)]
+    _ = t
+    return torch.from_numpy(xyz).unsqueeze(0)
+
+
+@pytest.fixture(scope="module")
+def mini_hetero_bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Self-contained miniature `synthetic_gt_hetero` bundle covering all 5 biophysical Hamiltonians."""
+    bundle_dir = tmp_path_factory.mktemp("hetero_epi_bundle")
+    cfg = HeteroBenchmarkConfig(
+        seed=20261208,
+        n_morphs_per_family=2,
+        families_per_fold=1,
+        unseen_fold_fraction=0.20,
+        max_hubs_per_morph=2,
+    )
+    build_hetero_synthetic_bundle(
+        bundle_dir,
+        n_families=10,
+        target_tokens=3_500,
+        n_eval_train_sub=10,
+        n_eval_unseen_homolog=10,
+        n_eval_unseen_fold=10,
+        seed=20261208,
+        config=cfg,
+    )
+    return bundle_dir
+
+
+def test_1_eq1_eq2_exact_mathematical_identity_and_l0_l3_hooks() -> None:
+    """Test 1: Exact identity Eq. (2) `1/m`-subset cross-entropy == Eq. (1) `k!` permutation average (`atol=1e-6`)."""
+    torch.manual_seed(20261208)
+    for fam in ("isd_champion_moe_attnres_se3", "isd_champion_moe_engram_attnres_se3"):
+        spec = build_toy_arena_spec(fam, d_model=64, n_heads=4, n_layers=4, d_ff=128, max_seq_len=128)
+        model = PanModalArenaModel(spec).eval()
+
+        rng = np.random.Generator(np.random.PCG64(101))
+        seq_tokens = rng.integers(0, VOCAB_AA, size=40, dtype=np.int64)
+        coords_3d = _make_helical_coords(40)
+        site_subset = (3, 11, 19, 34)  # k = 4 -> 4! = 24 permutations vs 2^4 - 1 = 15 non-empty subsets
+
+        # Pure-sequence mode (B_ext = 0)
+        h_eq1_pure = compute_exact_eq1_permutation_joint_bits(model, seq_tokens, site_subset)
+        h_eq2_pure = compute_exact_eq2_subset_joint_bits(model, seq_tokens, site_subset)
+        assert abs(h_eq1_pure - h_eq2_pure) < 1.0e-6, (
+            f"Eq. 1 ({h_eq1_pure}) != Eq. 2 ({h_eq2_pure}) on {fam} pure-seq"
+        )
+
+        # 3D-conditioned mode (B_ext^{3D} > 0)
+        h_eq1_3d = compute_exact_eq1_permutation_joint_bits(
+            model, seq_tokens, site_subset, coords_xyz=coords_3d
+        )
+        h_eq2_3d = compute_exact_eq2_subset_joint_bits(
+            model, seq_tokens, site_subset, coords_xyz=coords_3d
+        )
+        assert abs(h_eq1_3d - h_eq2_3d) < 1.0e-6, (
+            f"Eq. 1 ({h_eq1_3d}) != Eq. 2 ({h_eq2_3d}) on {fam} 3D-cond"
+        )
+
+    # Verify pure L0 default config (`0` extra regularizers) & exact per-sequence `1/(B * m_b)` weights
+    cfg_l0 = EpistasisObjectiveConfig()
+    assert cfg_l0.level == "L0"
+    assert cfg_l0.is_pure_l0
+
+    spec_m = build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128)
+    model_m = PanModalArenaModel(spec_m).train()
+    valid_mask = torch.ones((6, 48), dtype=torch.bool)
+    valid_mask[5, 30:] = False  # variable-length row L_5 = 30 -> k_5 = 4
+    rng_m = np.random.Generator(np.random.PCG64(777))
+    mask_t, weights_t, _ = sample_epistasis_mask_batch(valid_mask, cfg=cfg_l0, rng=rng_m)
+
+    # Every valid row's masked weights must sum to exactly `1 / B_valid` = `1 / 6`!
+    row_w_sums = weights_t.sum(dim=1).numpy()
+    np.testing.assert_allclose(row_w_sums, np.full(6, 1.0 / 6.0), atol=1.0e-6)
+    assert not bool((mask_t & (~valid_mask)).any().item())
+
+    target_ids = torch.randint(0, VOCAB_AA, (6, 48), dtype=torch.long)
+    coords_b = _make_helical_coords(48).expand(6, -1, -1).clone()
+    loss_l0, metrics_l0 = compute_epistasis_step_loss(
+        model_m,
+        target_ids,
+        valid_mask,
+        cfg=cfg_l0,
+        rng=rng_m,
+        precision="fp32",
+        coords_xyz=coords_b,
+    )
+    assert torch.isfinite(loss_l0)
+    assert "l2_sym_loss" not in metrics_l0
+
+    # Verify single-factor OFF-by-default ablation toggles execute cleanly one at a time
+    for ab_cfg in (
+        EpistasisObjectiveConfig(level="L1", enable_l1_multipocket=True),
+        EpistasisObjectiveConfig(level="L1", enable_l1_uncertainty_weight=True),
+        EpistasisObjectiveConfig(level="L2", enable_l2_path_sym=True, l2_sym_batch_fraction=0.5),
+        EpistasisObjectiveConfig(level="L3", enable_l3_pocket_geom_soften=True),
+    ):
+        loss_ab, metrics_ab = compute_epistasis_step_loss(
+            model_m,
+            target_ids,
+            valid_mask,
+            cfg=ab_cfg,
+            rng=np.random.Generator(np.random.PCG64(888)),
+            precision="fp32",
+            coords_xyz=coords_b,
+        )
+        assert torch.isfinite(loss_ab)
+        if ab_cfg.enable_l2_path_sym:
+            assert "l2_sym_loss" in metrics_ab
+
+    # Verify L3b threshold-continuous MoE routing continuity across expert-tie boundary!
+    n_patched = apply_continuous_moe_routing(model_m, enabled=True)
+    assert n_patched == spec_m.n_layers
+    model_m.eval()
+    with torch.no_grad():
+        out_cont = model_m(target_ids[:2], valid_mask[:2])
+        assert torch.isfinite(out_cont.aa_logits).all()
+    assert apply_continuous_moe_routing(model_m, enabled=False) == 0
+
+
+def test_2_eq5_exact_normalization_trie_cache_equivalence_and_block_antisymmetry() -> None:
+    """Test 2: Eq. (5) exact `20^2=400` normalization (`1.0 +- 1e-5`), Trie cache bit-exactness, & block antisymmetry."""
+    torch.manual_seed(20261209)
+    spec = build_toy_arena_spec(
+        "isd_champion_moe_engram_attnres_se3",
+        d_model=64,
+        n_heads=4,
+        n_layers=4,
+        d_ff=128,
+        max_seq_len=128,
+    )
+    model = PanModalArenaModel(spec).eval()
+
+    wt_str = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"  # L = 40 -> 0.15 * 40 = 6
+    coords_40 = _make_helical_coords(40)
+    hom_ids = torch.randint(0, VOCAB_AA, (1, 2, 40), dtype=torch.long)
+    hom_val = torch.ones((1, 2), dtype=torch.bool)
+
+    # 2A. Exact probability normalization over all V^2 = 20^2 = 400 combinations on fixed M = (5, 18)
+    fixed_sites = (5, 18)
+    wt_pair = (wt_str[fixed_sites[0]], wt_str[fixed_sites[1]])
+    all_400_mutants = [
+        (fixed_sites, wt_pair, (a1, a2))
+        for a1, a2 in itertools.product(AA20, AA20)
+    ]
+    res_400 = score_multimutant_eq5(
+        model,
+        wt_str,
+        all_400_mutants,
+        track="3d_cond",
+        coords_xyz=coords_40,
+        batch_size=64,
+        precision="fp32",
+        strip_unchanged_sites=False,
+        use_trie_cache=True,
+    )
+    prob_sum_pi = float(np.sum(np.exp(res_400.log_p_forward_pi)))
+    prob_sum_mix = float(np.sum(np.exp(res_400.log_p_path_mixture)))
+    assert abs(prob_sum_pi - 1.0) <= 1.0e-5, f"Shared-order P_pi sum={prob_sum_pi} != 1.0"
+    assert abs(prob_sum_mix - 1.0) <= 1.0e-5, f"Mixture P_mix sum={prob_sum_mix} != 1.0"
+    # Prefix-tree deduplication: 2 single-site marginals + 1 root {5,18} + 20 + 20 = <= 43 contexts (vs 1600+ uncached!)
+    assert res_400.n_unique_contexts_evaluated <= 43
+
+    # WT entry in the 400 library must have exact 0.0 Delta E_total, Delta E_add, and Delta E_epi
+    wt_idx_400 = AA20.index(wt_pair[0]) * 20 + AA20.index(wt_pair[1])
+    assert abs(float(res_400.delta_e_total[wt_idx_400])) < 1.0e-10
+    assert abs(float(res_400.delta_e_add[wt_idx_400])) < 1.0e-10
+    assert abs(float(res_400.delta_e_epi[wt_idx_400])) < 1.0e-10
+
+    # 2B. Bit-exact equivalence (`atol=1e-6`) between PrefixContextTrieCache and uncached evaluation across k=1..4 & tracks
+    mixed_mutants = [
+        ((2,), (wt_str[2],), ("W",)),  # k = 1
+        ((5, 18), (wt_str[5], wt_str[18]), ("Y", "R")),  # k = 2 (2! = 2 perms)
+        ((5, 18), (wt_str[5], wt_str[18]), ("Y", "K")),  # k = 2 sharing prefix (5->Y)!
+        ((3, 11, 27), (wt_str[3], wt_str[11], wt_str[27]), ("V", "L", "F")),  # k = 3 (3! = 6 perms)
+        (
+            (1, 9, 17, 29),
+            (wt_str[1], wt_str[9], wt_str[17], wt_str[29]),
+            ("M", "D", "K", "T"),
+        ),  # k = 4 (forward pi + reverse pi_rev antithetic)
+    ]
+    for track_name in ("pure_seq", "3d_cond", "homolog_cond", "joint_3d_homolog"):
+        cached = score_multimutant_eq5(
+            model,
+            wt_str,
+            mixed_mutants,
+            track=track_name,
+            coords_xyz=coords_40,
+            homolog_ids=hom_ids,
+            homolog_valid=hom_val,
+            batch_size=8,
+            precision="fp32",
+            use_trie_cache=True,
+        )
+        uncached = score_multimutant_eq5(
+            model,
+            wt_str,
+            mixed_mutants,
+            track=track_name,
+            coords_xyz=coords_40,
+            homolog_ids=hom_ids,
+            homolog_valid=hom_val,
+            batch_size=1,
+            precision="fp32",
+            use_trie_cache=False,
+        )
+        np.testing.assert_allclose(cached.delta_e_total, uncached.delta_e_total, atol=1.0e-6)
+        np.testing.assert_allclose(cached.delta_e_add, uncached.delta_e_add, atol=1.0e-6)
+        np.testing.assert_allclose(cached.delta_e_epi, uncached.delta_e_epi, atol=1.0e-6)
+        np.testing.assert_allclose(cached.log_p_forward_pi, uncached.log_p_forward_pi, atol=1.0e-6)
+
+    # 2C. High-mutation `k / L > 0.15` contact-cluster block stepping (k = 11 on L = 40 -> 27.5% > 15%, >= 3 blocks!)
+    high_sites = (0, 2, 7, 11, 15, 19, 23, 27, 31, 35, 38)  # k = 11, max_block = floor(0.12 * 40) = 4 -> >= 3 blocks
+    mut_chars_list = list(wt_str)
+    for pos in high_sites:
+        orig_id = AA20.index(wt_str[pos])
+        mut_chars_list[pos] = AA20[(orig_id + 5) % VOCAB_AA]
+    mut_str_high = "".join(mut_chars_list)
+
+    fwd_high = score_multimutant_eq5(
+        model,
+        wt_str,
+        [mut_str_high],
+        track="3d_cond",
+        coords_xyz=coords_40,
+        batch_size=16,
+        precision="fp32",
+        use_trie_cache=True,
+    )
+    fwd_high_uncached = score_multimutant_eq5(
+        model,
+        wt_str,
+        [mut_str_high],
+        track="3d_cond",
+        coords_xyz=coords_40,
+        batch_size=1,
+        precision="fp32",
+        use_trie_cache=False,
+    )
+    rev_high = score_multimutant_eq5(
+        model,
+        mut_str_high,
+        [wt_str],
+        track="3d_cond",
+        coords_xyz=coords_40,
+        batch_size=16,
+        precision="fp32",
+        use_trie_cache=True,
+    )
+    assert bool(fwd_high.used_block_stepping[0])
+    assert bool(rev_high.used_block_stepping[0])
+    np.testing.assert_allclose(fwd_high.delta_e_total, fwd_high_uncached.delta_e_total, atol=1.0e-6)
+    # Exact antisymmetry: Delta E(WT -> mut) == -Delta E(mut -> WT)!
+    assert abs(float(fwd_high.delta_e_total[0]) + float(rev_high.delta_e_total[0])) < 1.0e-6
+
+    # 2D. Double-mutant cycle evaluator & Walsh-Hadamard 1..3 order decomposition check
+    rng_cyc = np.random.Generator(np.random.PCG64(42))
+    ea = rng_cyc.uniform(-2.5, 0.4, size=32)
+    eb = rng_cyc.uniform(-2.5, 0.4, size=32)
+    true_coup = np.zeros(32, dtype=np.float64)
+    # Inject 6 compensatory salt-bridge swaps (both singles deleterious, double rescues above WT!)
+    ea[:6] = -1.8
+    eb[:6] = -1.7
+    true_coup[:6] = 4.2
+    # Inject 4 dead-floor singles
+    ea[6:10] = -8.0
+    z_lat_a = ea
+    z_lat_b = eb
+    z_lat_ab = ea + eb + true_coup
+    y_wt = 1.0 / (1.0 + math.exp(-1.5))
+    ya = 1.0 / (1.0 + np.exp(-(1.5 + z_lat_a)))
+    yb = 1.0 / (1.0 + np.exp(-(1.5 + z_lat_b)))
+    yab = 1.0 / (1.0 + np.exp(-(1.5 + z_lat_ab)))
+
+    cyc_eval = evaluate_double_mutant_cycles(
+        y_wt=y_wt,
+        y_single_a=ya,
+        y_single_b=yb,
+        y_double_ab=yab,
+        delta_e_single_a=ea,
+        delta_e_single_b=eb,
+        delta_e_double_total=z_lat_ab,
+        dead_floor=0.01,
+        sign_epistasis_tau=0.15,
+    )
+    assert cyc_eval["n_filtered_dead_floor"] == 4
+    assert cyc_eval["n_compensatory_sign_epistasis"] == 6
+    assert cyc_eval["sign_epistasis_auroc_delta_e_epi"] > 0.99
+    assert cyc_eval["double_fitness_spearman_eq5_total"] > cyc_eval["double_fitness_spearman_linear_add"]
+
+    # 3-site binary combinatorial cube Walsh-Hadamard ANOVA sum of variance fractions == 1.0
+    g_cube = np.array(list(itertools.product([0, 1], repeat=3)), dtype=np.int64)
+    s_cube = (2 * g_cube - 1).astype(np.float64)  # {-1, +1}^3 orthogonal Walsh-Hadamard basis
+    y_cube = (
+        1.2 * s_cube[:, 0]
+        - 0.8 * s_cube[:, 1]
+        + 2.0 * (s_cube[:, 0] * s_cube[:, 1])
+        - 1.5 * (s_cube[:, 0] * s_cube[:, 1] * s_cube[:, 2])
+    )
+    wh = compute_walsh_hadamard_variance_explained(g_cube, y_cube, max_order=3)
+    assert abs(sum(wh["fraction_by_order"].values()) - 1.0) < 1.0e-12
+    expected_f3 = (1.5**2) / (1.2**2 + 0.8**2 + 2.0**2 + 1.5**2)
+    assert abs(wh["fraction_by_order"][3] - expected_f3) < 1.0e-12
+
+
+def test_3_eq3_orthogonal_ledger_closure_and_hetero_null_control(mini_hetero_bundle: Path) -> None:
+    """Test 3: Eq. (3) exact orthogonal closure (`< 1e-9`) & within-protein strictly uncoupled `null_control`."""
+    store = HeteroSyntheticBenchmarkStore(mini_hetero_bundle)
+    ensemble = store.load_ensemble()
+    uf_ds = store.get_split("eval_unseen_fold")
+
+    checked_folded = 0
+    for i in range(uf_ds.n_sequences):
+        rec = uf_ds.get_item_numpy(i)
+        fam = ensemble.get_family(int(rec["family_id"]))
+        morph = fam.morphs[int(rec["morph_idx"])]
+        wt_tok = np.asarray(rec["tokens"], dtype=np.uint8)
+        cb = np.asarray(rec["cb_coords"], dtype=np.float64)
+
+        # Within-protein null_control site group must have strictly zero pairwise & triad couplings (< 1e-10)
+        null_sites = select_hetero_null_control_sites(morph, wt_tok)
+        assert null_sites is not None and 4 <= len(null_sites) <= 8
+        max_gt_epi = verify_hetero_conditional_independence_gt(morph, wt_tok, null_sites, atol=1.0e-10)
+        assert max_gt_epi < 1.0e-10
+
+        # Verify patch (< 8.0 A to seed) and distal (all pairwise > 15.0 A and |i-j| >= 12) geometry
+        patch_sites = select_patch_ledger_sites(cb)
+        distal_sites = select_distal_ledger_sites(cb)
+        if patch_sites is not None and distal_sites is not None:
+            checked_folded += 1
+            assert 4 <= len(patch_sites) <= 10
+            assert 4 <= len(distal_sites) <= 10
+            for a_idx in range(len(distal_sites)):
+                for b_idx in range(a_idx + 1, len(distal_sites)):
+                    u, v = distal_sites[a_idx], distal_sites[b_idx]
+                    assert abs(u - v) >= 12
+                    assert float(np.linalg.norm(cb[u] - cb[v])) > 15.0
+
+    assert checked_folded >= 4
+
+    # Evaluate Eq. (3) ledgers + 2-body & 3-body non-additive couplings on a toy Champion Fusion model
+    torch.manual_seed(20261210)
+    spec = build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=512)
+    model = PanModalArenaModel(spec).eval()
+
+    ledger_out = evaluate_epistasis_ledger_ddp(
+        model,
+        hetero_store=store,
+        hetero_split="eval_unseen_fold",
+        track="3d_cond",
+        max_proteins=8,
+        batch_size=16,
+        precision="fp32",
+        evaluate_nonadditive_couplings=True,
+    )
+    ledgers = ledger_out["ledgers"]
+    for lname in ("patch", "distal", "null_control"):
+        assert lname in ledgers
+        entry = ledgers[lname]
+        assert entry["n_proteins"] > 0
+        # Exact Eq. (3) orthogonal closure: (delta_h_add + delta_h_epi) == delta_h_useful
+        closure_diff = abs((entry["delta_h_add"] + entry["delta_h_epi"]) - entry["delta_h_useful"])
+        assert closure_diff < 1.0e-9
+        assert entry["Delta_cal_add"] >= 0.0
+        assert entry["Delta_cal_joint"] >= 0.0
+
+    nonadd = ledger_out["nonadditive_coupling_eval"]
+    assert nonadd is not None
+    assert nonadd["n_coupled_2body_pairs"] > 0
+    assert nonadd["n_uncoupled_null_pairs"] > 0
+    assert nonadd["uncoupled_null_max_abs_gt_epi"] < 1.0e-10
+
+
+def test_4_eq6_few_shot_boltzmann_epistasis_extrapolator() -> None:
+    """Test 4: Eq. (6) `FewShotBoltzmannEpistasisExtrapolator` recovers 2-state cliff + triads from `k<=2` -> `k>=3`."""
+    torch.manual_seed(20261211)
+    rng = np.random.Generator(np.random.PCG64(20261211))
+
+    # First verify frozen mutated-site hidden-state difference extractor `phi(S) = sum_{i in M}(h_i^mut - h_i^WT)`
+    spec = build_toy_arena_spec("isd_champion_moe_attnres_se3", d_model=64, max_seq_len=128)
+    model = PanModalArenaModel(spec).eval()
+    wt_seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
+
+    # Build a synthetic 8-site mutational system with:
+    #   - 1-body additive site effects `e_1[s]`,
+    #   - 2-body & 3-body prior epistasis `Delta E_epi` captured by Eq. (5),
+    #   - A structured hidden-feature GP residual `w_gp^T phi(S)`,
+    #   - A sharp 2-state Boltzmann folding cliff `y = y_min + (y_max - y_min) / (1 + exp(-(z - z0)))`!
+    sites_pool = (2, 6, 10, 14, 18, 22, 26, 30)
+    mut_alleles = {p: AA20[(AA20.index(wt_seq[p]) + 3) % VOCAB_AA] for p in sites_pool}
+    site_add = {
+        2: -0.9,
+        6: -0.6,
+        10: 0.7,
+        14: -1.1,
+        18: 0.5,
+        22: -0.8,
+        26: 0.6,
+        30: -0.4,
+    }
+    pair_epi = {
+        (2, 6): 1.6,     # compensatory pair
+        (10, 14): 1.4,   # compensatory pair
+        (18, 22): -1.3,  # negative clash
+        (26, 30): 0.9,
+    }
+    triad_epi = {
+        (2, 6, 10): 1.5,
+        (14, 18, 22): -1.6,
+        (6, 14, 26): 1.3,
+    }
+
+    def _build_subset_records(subsets: list[tuple[int, ...]]) -> tuple[list[Any], np.ndarray, np.ndarray]:
+        mut_specs = [
+            (sub, tuple(wt_seq[p] for p in sub), tuple(mut_alleles[p] for p in sub))
+            for sub in subsets
+        ]
+        de_add_arr = np.array([sum(site_add[p] for p in sub) for sub in subsets], dtype=np.float64)
+        de_epi_arr = np.zeros(len(subsets), dtype=np.float64)
+        for idx, sub in enumerate(subsets):
+            s_set = set(sub)
+            val = sum(v for (a, b), v in pair_epi.items() if a in s_set and b in s_set)
+            val += sum(v for (a, b, c), v in triad_epi.items() if a in s_set and b in s_set and c in s_set)
+            de_epi_arr[idx] = val
+        return mut_specs, de_add_arr, de_epi_arr
+
+    # Training set: ONLY low-order k in {1, 2} variants (`8` singles + `28` doubles = `36` variants)
+    low_subsets = [(p,) for p in sites_pool] + list(itertools.combinations(sites_pool, 2))
+    # Held-out test set: high-order k in {3, 4} combinations (`56` triples + `30` quads = `86` variants)
+    high_subsets = list(itertools.combinations(sites_pool, 3)) + list(itertools.combinations(sites_pool, 4))[:30]
+
+    tr_specs, tr_add, tr_epi = _build_subset_records(low_subsets)
+    te_specs, te_add, te_epi = _build_subset_records(high_subsets)
+
+    phi_tr = extract_mutant_hidden_diff_features(model, wt_seq, tr_specs, precision="fp32")
+    phi_te = extract_mutant_hidden_diff_features(model, wt_seq, te_specs, precision="fp32")
+    assert phi_tr.shape == (len(low_subsets), spec.d_model)
+    assert phi_te.shape == (len(high_subsets), spec.d_model)
+
+    w_gp_true = rng.normal(0.0, 0.35 / math.sqrt(spec.d_model), size=spec.d_model)
+    true_ymin, true_ymax, true_z0 = -0.5, 2.5, -0.35
+    true_a1, true_a2 = 1.35, 1.15
+
+    z_tr_true = true_a1 * tr_add + true_a2 * tr_epi + (phi_tr @ w_gp_true)
+    z_te_true = true_a1 * te_add + true_a2 * te_epi + (phi_te @ w_gp_true)
+    y_tr = true_ymin + (true_ymax - true_ymin) / (1.0 + np.exp(-(z_tr_true - true_z0))) + rng.normal(
+        0.0, 0.04, size=len(low_subsets)
+    )
+    y_te_clean = true_ymin + (true_ymax - true_ymin) / (1.0 + np.exp(-(z_te_true - true_z0)))
+    y_te_noisy = y_te_clean + rng.normal(0.0, 0.04, size=len(high_subsets))
+
+    extrap = FewShotBoltzmannEpistasisExtrapolator(n_cv_folds=5, seed=20261211)
+    extrap.fit(tr_add, tr_epi, y_tr, phi_features=phi_tr)
+    assert extrap.y_max_ > extrap.y_min_
+    assert extrap.alpha_1_ >= 0.0
+    assert extrap.alpha_2_ >= 0.0
+    assert extrap.alpha_2_ > 0.3  # Learned strong non-zero epistatic prior weight!
+
+    pred_te = extrap.predict(te_add, te_epi, phi_features=phi_te)
+
+    # Compare against additive-only 2-state Boltzmann baseline (`Delta E_epi == 0`)
+    add_only = FewShotBoltzmannEpistasisExtrapolator(n_cv_folds=5, seed=20261211)
+    add_only.fit(tr_add, np.zeros_like(tr_epi), y_tr, phi_features=None)
+    pred_add_only = add_only.predict(te_add, np.zeros_like(te_epi), phi_features=None)
+
+    rho_full = spearman_corr(pred_te.mean, y_te_clean)
+    rho_add = spearman_corr(pred_add_only.mean, y_te_clean)
+    rmse_full = float(np.sqrt(np.mean((pred_te.mean - y_te_clean) ** 2)))
+    rmse_add = float(np.sqrt(np.mean((pred_add_only.mean - y_te_clean) ** 2)))
+
+    assert rho_full > 0.92, f"Expected k>=3 Spearman rho > 0.92, got {rho_full:.4f}"
+    assert rho_full > rho_add + 0.08
+    assert rmse_full < rmse_add * 0.65
+
+    # Verify GP uncertainty calibration: empirical 95% coverage & monotonic OOD epistemic growth
+    assert np.all(pred_te.std > 0.0)
+    z_scores = np.abs(y_te_noisy - pred_te.mean) / pred_te.std
+    cov_95 = float(np.mean(z_scores <= 2.20))
+    assert cov_95 >= 0.80, f"GP 95% uncertainty coverage too low: {cov_95:.3f}"
+
+    pred_in_dist = extrap.predict(tr_add[:4], tr_epi[:4], phi_features=phi_tr[:4])
+    orth_phi = rng.normal(0.0, 1.0, size=(4, spec.d_model))
+    # Project orthogonal to training span so RBF distance is maximal
+    q_basis, _ = np.linalg.qr(phi_tr.T)
+    orth_phi = orth_phi - (orth_phi @ q_basis) @ q_basis.T
+    pred_far_ood = extrap.predict(tr_add[:4], tr_epi[:4], phi_features=orth_phi)
+    assert float(np.mean(pred_far_ood.latent_gp_std)) > float(np.mean(pred_in_dist.latent_gp_std))
+
+
+def test_5_end_to_end_l0_wsd_fork_midtrain_vs_scratch_and_spot_resume(
+    mini_hetero_bundle: Path,
+    tmp_path: Path,
+) -> None:
+    """Test 5: End-to-end `L0` WSD-fork Mid-Train vs From-Scratch + simulated Spot preemption & atomic resume."""
+    spec = build_toy_arena_spec(
+        "isd_champion_moe_attnres_se3",
+        d_model=64,
+        n_heads=4,
+        n_layers=4,
+        d_ff=128,
+        max_seq_len=512,
+    )
+
+    # 5A. Train From-Scratch with simulated Spot preemption mid-run (`global_step == 2`), then resume cleanly!
+    scratch_dir = tmp_path / "scratch_out"
+    scratch_spec = EpistasisRunSpec(
+        run_id="test_step1_hetero_toy_champion_scratch_l0",
+        pool_type="hetero_synthetic",
+        model_spec=spec,
+        train_mode="from_scratch",
+        objective_cfg=EpistasisObjectiveConfig(level="L0"),
+        epochs=2,
+        milestone_epochs=(2,),
+        global_batch_size=8,
+        micro_batch_size=4,
+        optimizer="muon",
+        precision="fp32",
+        checkpoint_interval_sec=0.01,  # Exercise periodic timer checkpointing too
+        max_eval_sequences=8,
+        seed=20261212,
+    )
+
+    preempt_rec = run_epistasis_training(
+        scratch_spec,
+        output_dir=scratch_dir,
+        hetero_bundle_dir=mini_hetero_bundle,
+        device="cpu",
+        simulate_preempt_after_global_step=2,
+    )
+    assert preempt_rec["status"] == "preempted"
+    assert int(preempt_rec["global_step"]) == 2
+    ckpt_file = scratch_dir / "checkpoints" / f"{scratch_spec.run_id}.pt"
+    assert ckpt_file.is_file()
+
+    # Resume from the exact mid-epoch Spot checkpoint to completion!
+    scratch_done = run_epistasis_training(
+        scratch_spec,
+        output_dir=scratch_dir,
+        hetero_bundle_dir=mini_hetero_bundle,
+        device="cpu",
+    )
+    assert scratch_done["schema"] == EPISTASIS_RUN_RECEIPT_SCHEMA
+    assert scratch_done["status"] == "complete"
+    assert scratch_done["resumed_from_checkpoint"] is True
+    assert scratch_done["completed_epoch"] == 2
+    assert len(scratch_done["milestones"]) == 1
+    assert_no_forbidden_infra_strings(scratch_done, label="scratch_done")
+
+    receipt_json = scratch_dir / "runs" / f"{scratch_spec.run_id}.json"
+    receipt_sha = scratch_dir / "runs" / f"{scratch_spec.run_id}.json.sha256"
+    assert receipt_json.is_file() and receipt_sha.is_file()
+
+    # 5B. Save a WSD steady-state fork checkpoint (`*.wsd_fork.pt`) and execute Mid-Training via CLI!
+    ckpt_payload = torch.load(ckpt_file, map_location="cpu", weights_only=False)
+    base_model = PanModalArenaModel(spec)
+    base_model.load_state_dict(ckpt_payload["model_state_dict"])
+    fork_path = tmp_path / "champion_toy_steady.wsd_fork.pt"
+    fork_info = save_wsd_fork_checkpoint(
+        fork_path,
+        base_model,
+        source_run_id="base_pretrain_mlm15",
+        epoch=1,
+        global_step=4,
+        wsd_phase_fraction=0.75,
+    )
+    assert fork_path.is_file() and len(fork_info["sha256"]) == 64
+
+    midtrain_dir = tmp_path / "midtrain_out"
+    rc = cli_main(
+        [
+            "--run-id",
+            "test_step1_hetero_toy_champion_midtrain_l0",
+            "--pool-type",
+            "hetero_synthetic",
+            "--train-mode",
+            "midtrain_from_wsd_fork",
+            "--fork-checkpoint",
+            str(fork_path),
+            "--arch-family",
+            "isd_champion_moe_attnres_se3",
+            "--scale-tier",
+            "toy",
+            "--max-seq-len",
+            "512",
+            "--level",
+            "L0",
+            "--epochs",
+            "2",
+            "--milestone-epochs",
+            "2",
+            "--global-batch-size",
+            "8",
+            "--micro-batch-size",
+            "4",
+            "--precision",
+            "fp32",
+            "--max-eval-sequences",
+            "8",
+            "--hetero-bundle-dir",
+            str(mini_hetero_bundle),
+            "--output-dir",
+            str(midtrain_dir),
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc == 0
+    mid_receipt_path = midtrain_dir / "runs" / "test_step1_hetero_toy_champion_midtrain_l0.json"
+    mid_receipt = json.loads(mid_receipt_path.read_text(encoding="utf-8"))
+    assert mid_receipt["status"] == "complete"
+    assert mid_receipt["fork_provenance"]["fork_checkpoint_sha256"] == fork_info["sha256"]
+    assert len(mid_receipt["milestones"]) == 1
+    assert "epistasis_ledgers" in mid_receipt["milestones"][-1]
+    assert_no_forbidden_infra_strings(mid_receipt, label="mid_receipt")
+
+    # 5C. Quick Pure-Random capacity calibration track smoke check
+    pr_dir = tmp_path / "purerand_out"
+    rc_pr = cli_main(
+        [
+            "--run-id",
+            "test_step1_purerand_toy_champion_l0",
+            "--pool-type",
+            "pure_random",
+            "--arch-family",
+            "isd_champion_moe_attnres_se3",
+            "--scale-tier",
+            "toy",
+            "--max-seq-len",
+            "256",
+            "--epochs",
+            "2",
+            "--milestone-epochs",
+            "2",
+            "--global-batch-size",
+            "8",
+            "--micro-batch-size",
+            "4",
+            "--pure-random-n-sequences",
+            "16",
+            "--max-eval-sequences",
+            "16",
+            "--milestone-epochs",
+            "1,2",
+            "--precision",
+            "fp32",
+            "--output-dir",
+            str(pr_dir),
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc_pr == 0
+    pr_receipt = json.loads((pr_dir / "runs" / "test_step1_purerand_toy_champion_l0.json").read_text(encoding="utf-8"))
+    assert pr_receipt["status"] == "complete"
+    assert "hill_fit_eq2_low_mask" in pr_receipt["summary_metrics"]

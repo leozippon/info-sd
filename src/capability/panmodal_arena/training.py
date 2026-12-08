@@ -1,12 +1,16 @@
 """Hybrid Muon/AdamW DDP trainer, Wide-Window Two-Stage schedule, and dual-pool + natural executor."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import contextlib
 from datetime import datetime, timezone
 import json
 import math
+import os
 from pathlib import Path
 import re
+import signal
+import threading
 import time
 from typing import Any
 
@@ -755,6 +759,61 @@ class _NaturalStructAndZ1Helper:
         return coords_t, z1_t
 
 
+def _atomic_write_sha256_sidecar(target_path: Path) -> str:
+    """Atomically write `<target_path>.sha256` sidecar containing `<sha256>  <filename>\\n`."""
+    digest = sha256_file(target_path)
+    sidecar = Path(f"{target_path}.sha256")
+    tmp = sidecar.with_name(f".{sidecar.name}.tmp-{os.getpid()}-{time.monotonic_ns()}")
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(f"{digest}  {target_path.name}\n".encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, sidecar)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    return digest
+
+
+def _is_verified_file_with_sha256(target_path: Path) -> bool:
+    """Return True iff `target_path` and `<target_path>.sha256` exist and match."""
+    sidecar = Path(f"{target_path}.sha256")
+    if not (target_path.is_file() and sidecar.is_file()):
+        return False
+    parts = sidecar.read_text(encoding="utf-8").strip().split()
+    return bool(parts) and parts[0] == sha256_file(target_path)
+
+
+def _load_initial_model_weights(
+    raw_model: nn.Module,
+    init_from_checkpoint: Path | str,
+    device: torch.device,
+) -> None:
+    """Load initial `model_state_dict` weights from a verified checkpoint file when starting fresh."""
+    init_p = Path(init_from_checkpoint)
+    if not init_p.is_file():
+        raise FileNotFoundError(f"init_from_checkpoint does not exist: {init_p}")
+    sidecar = Path(f"{init_p}.sha256")
+    if sidecar.is_file():
+        parts = sidecar.read_text(encoding="utf-8").strip().split()
+        actual_sha = sha256_file(init_p)
+        if not parts or parts[0] != actual_sha:
+            raise RuntimeError(
+                f"SHA-256 verification failed for init_from_checkpoint {init_p}: "
+                f"expected {parts[:1]}, got {actual_sha}"
+            )
+    payload = torch.load(init_p, map_location=device, weights_only=False)
+    state_dict = (
+        payload["model_state_dict"]
+        if (isinstance(payload, Mapping) and "model_state_dict" in payload)
+        else payload
+    )
+    if not isinstance(state_dict, Mapping):
+        raise RuntimeError(f"Unsupported checkpoint payload in {init_p}: {type(payload).__name__}")
+    raw_model.load_state_dict(state_dict, strict=True)
+
+
 def execute_arena_run(
     run_spec: ArenaRunSpec,
     *,
@@ -767,8 +826,17 @@ def execute_arena_run(
     heartbeat_interval_sec: float = 30.0,
     checkpoint_interval_sec: float = 300.0,
     keep_checkpoint: bool = False,
+    save_wsd_plateau_checkpoint: bool = False,
+    wsd_plateau_fraction: float = 0.75,
+    init_from_checkpoint: Path | str | None = None,
 ) -> dict[str, Any]:
     """Execute a complete Step-1 or Step-2 Pan-Modal Arena run across 1..64 DDP GPUs (or CPU)."""
+    wsd_frac = float(wsd_plateau_fraction)
+    if not (0.70 <= wsd_frac <= 0.80):
+        raise ValueError(
+            f"wsd_plateau_fraction must lie within WSD plateau window [0.70, 0.80], got {wsd_plateau_fraction}"
+        )
+
     t_run_start = time.perf_counter()
     out_root = Path(output_dir)
     runs_dir = out_root / "runs"
@@ -786,15 +854,20 @@ def execute_arena_run(
     # Check provenance & unique run_id config integrity before reusing completed receipts or checkpoints
     receipt_path = runs_dir / f"{run_spec.run_id}.json"
     ckpt_path = ckpt_dir / f"{run_spec.run_id}.ckpt.pt"
+    wsd_fork_path = ckpt_dir / f"{run_spec.run_id}.wsd_fork.pt"
     live_path = live_dir / f"{run_spec.run_id}.live.json"
     prov = collect_runtime_provenance(run_spec)
     verify_run_id_config_integrity(
         run_id=run_spec.run_id,
         expected_config_sha256=prov["config_sha256"],
         receipt_paths=[receipt_path],
-        checkpoint_paths=[ckpt_path],
+        checkpoint_paths=[ckpt_path, wsd_fork_path],
     )
-    if is_arena_run_completed(runs_dir, run_spec.run_id, expected_config_sha256=prov["config_sha256"]):
+    wsd_fork_ready = (not bool(save_wsd_plateau_checkpoint)) or _is_verified_file_with_sha256(wsd_fork_path)
+    if (
+        is_arena_run_completed(runs_dir, run_spec.run_id, expected_config_sha256=prov["config_sha256"])
+        and wsd_fork_ready
+    ):
         return json.loads(receipt_path.read_text(encoding="utf-8"))
 
     torch.manual_seed(int(run_spec.seed) + ctx.rank)
@@ -891,6 +964,7 @@ def execute_arena_run(
     eff_global_batch = step_span * grad_accum
     steps_per_epoch = max(1, n_train_sequences // eff_global_batch)
     total_steps = max(1, steps_per_epoch * int(run_spec.epochs))
+    wsd_fork_step = max(1, min(total_steps, int(round(wsd_frac * float(total_steps)))))
 
     peak_lr = compute_peak_lr(run_spec.model_spec.base_lr, eff_global_batch)
     warmup_steps = compute_warmup_steps(total_steps)
@@ -904,26 +978,45 @@ def execute_arena_run(
         device=ctx.device,
     )
 
-    # Resume from atomic checkpoint if present
+    # Resume from atomic checkpoint if present (or initialize weights from init_from_checkpoint)
     start_epoch = 1
+    resume_step_in_epoch = 0
     global_step = 0
     milestones: list[dict[str, Any]] = []
     max_delta_cal_observed = 0.0
+    loaded_resume = False
 
     if ckpt_path.is_file():
         ckpt = torch.load(ckpt_path, map_location=ctx.device, weights_only=False)
         if isinstance(ckpt, dict) and ckpt.get("schema") == ARENA_CHECKPOINT_SCHEMA:
-            raw_model.load_state_dict(ckpt["model_state_dict"])
-            with contextlib.suppress(Exception):
-                optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-            start_epoch = int(ckpt.get("completed_epoch", 0)) + 1
-            global_step = int(ckpt.get("global_step", 0))
-            milestones = list(ckpt.get("milestones") or [])
-            max_delta_cal_observed = float(ckpt.get("max_delta_cal_observed", 0.0))
+            ckpt_gstep = int(ckpt.get("global_step", 0))
+            missing_past_fork = (
+                bool(save_wsd_plateau_checkpoint)
+                and (not _is_verified_file_with_sha256(wsd_fork_path))
+                and (ckpt_gstep >= wsd_fork_step)
+            )
+            if not missing_past_fork:
+                raw_model.load_state_dict(ckpt["model_state_dict"])
+                with contextlib.suppress(Exception):
+                    optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+                start_epoch = int(ckpt.get("completed_epoch", 0)) + 1
+                resume_step_in_epoch = max(0, min(steps_per_epoch, int(ckpt.get("completed_step_in_epoch", 0))))
+                global_step = ckpt_gstep
+                milestones = list(ckpt.get("milestones") or [])
+                max_delta_cal_observed = float(ckpt.get("max_delta_cal_observed", 0.0))
+                loaded_resume = True
+
+    if (not loaded_resume) and (init_from_checkpoint is not None):
+        _load_initial_model_weights(raw_model, init_from_checkpoint, ctx.device)
 
     last_heartbeat_t = time.monotonic()
     last_ckpt_t = time.monotonic()
     milestone_set = set(run_spec.milestone_epochs)
+    committed_epoch = start_epoch - 1
+    committed_step_in_epoch = resume_step_in_epoch
+    committed_global_step = global_step
+    in_step_mutation = False
+    sigterm_pending = False
 
     def _write_live_heartbeat(cur_epoch: int, cur_step: int, last_loss: float, phase_name: str) -> None:
         nonlocal last_heartbeat_t
@@ -949,7 +1042,12 @@ def execute_arena_run(
         atomic_write_json_with_sha256(live_path, payload)
         last_heartbeat_t = time.monotonic()
 
-    def _save_atomic_ckpt(completed_ep: int) -> None:
+    def _save_atomic_ckpt(
+        completed_ep: int,
+        *,
+        step_in_ep: int = 0,
+        g_step: int | None = None,
+    ) -> None:
         nonlocal last_ckpt_t
         if ctx.rank != 0:
             return
@@ -960,305 +1058,401 @@ def execute_arena_run(
             "provenance": prov,
             "run_spec": run_spec.to_dict(),
             "completed_epoch": int(completed_ep),
-            "global_step": int(global_step),
+            "completed_step_in_epoch": int(step_in_ep),
+            "global_step": int(global_step if g_step is None else g_step),
             "model_state_dict": raw_model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "milestones": milestones,
             "max_delta_cal_observed": float(max_delta_cal_observed),
         }
         atomic_torch_save(ckpt_path, payload)
+        _atomic_write_sha256_sidecar(ckpt_path)
         last_ckpt_t = time.monotonic()
 
-    last_step_loss = 0.0
-    for epoch in range(start_epoch, int(run_spec.epochs) + 1):
-        model.train()
-        ep_rng = np.random.Generator(np.random.PCG64([int(run_spec.seed), int(epoch), 0xA5A5A5A5]))
+    def _save_atomic_wsd_fork(cur_epoch: int, cur_lr_scale: float) -> None:
+        if ctx.rank == 0:
+            fork_completed_ep = int(cur_epoch) if (wsd_fork_step % steps_per_epoch == 0) else int(cur_epoch - 1)
+            fork_payload = {
+                "schema": ARENA_CHECKPOINT_SCHEMA,
+                "checkpoint_kind": "wsd_plateau_fork",
+                "run_id": run_spec.run_id,
+                "config_sha256": prov["config_sha256"],
+                "wsd_plateau_fraction": float(wsd_frac),
+                "wsd_fork_step": int(wsd_fork_step),
+                "total_steps": int(total_steps),
+                "lr_scale_at_fork": float(cur_lr_scale),
+                "completed_epoch": int(fork_completed_ep),
+                "global_step": int(global_step),
+                "run_spec": run_spec.to_dict(),
+                "provenance": prov,
+                "model_state_dict": raw_model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "milestones": list(milestones),
+                "max_delta_cal_observed": float(max_delta_cal_observed),
+            }
+            atomic_torch_save(wsd_fork_path, fork_payload)
+            _atomic_write_sha256_sidecar(wsd_fork_path)
+        if ctx.is_distributed:
+            dist.barrier()
 
-        if run_spec.pool_type == "natural":
-            assert nat_train_store is not None
-            # Length-bucketed shuffled order so variable-length padding overhead stays minimal
-            noise = ep_rng.uniform(-4.0, 4.0, size=n_train_sequences)
-            perm = np.argsort(-(nat_train_store.lengths.astype(np.float64) + noise))
-        else:
-            perm = ep_rng.permutation(n_train_sequences)
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    prev_sigterm = signal.getsignal(signal.SIGTERM) if is_main_thread else None
 
-        usable = steps_per_epoch * eff_global_batch
-        if usable > n_train_sequences:
-            perm = np.resize(perm, usable)
-        else:
-            perm = perm[:usable]
-
-        ptr = 0
-        for _ in range(steps_per_epoch):
-            global_step += 1
-            cur_lr = compute_lr(
-                global_step,
-                total_steps=total_steps,
-                peak_lr=peak_lr,
-                warmup_steps=warmup_steps,
-                schedule=run_spec.lr_schedule,
-                cooldown_fraction=run_spec.cooldown_fraction,
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        nonlocal sigterm_pending
+        sigterm_pending = True
+        if not in_step_mutation:
+            _save_atomic_ckpt(
+                committed_epoch,
+                step_in_ep=committed_step_in_epoch,
+                g_step=committed_global_step,
             )
-            set_optimizer_lr(optimizer, cur_lr, peak_lr=peak_lr)
-            lr_scale = float(cur_lr) / float(max(1e-12, peak_lr))
-            if run_spec.lr_schedule == "wsd":
-                cd_steps = min(
-                    int(round(float(run_spec.cooldown_fraction) * float(total_steps))),
-                    max(0, total_steps - warmup_steps),
-                )
-                step_in_cooldown = bool(cd_steps > 0 and global_step > (total_steps - cd_steps))
+            raise SystemExit(143)
+
+    if is_main_thread:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    try:
+        last_step_loss = 0.0
+        for epoch in range(start_epoch, int(run_spec.epochs) + 1):
+            model.train()
+            ep_rng = np.random.Generator(np.random.PCG64([int(run_spec.seed), int(epoch), 0xA5A5A5A5]))
+
+            if run_spec.pool_type == "natural":
+                assert nat_train_store is not None
+                # Length-bucketed shuffled order so variable-length padding overhead stays minimal
+                noise = ep_rng.uniform(-4.0, 4.0, size=n_train_sequences)
+                perm = np.argsort(-(nat_train_store.lengths.astype(np.float64) + noise))
             else:
-                step_in_cooldown = bool(global_step > warmup_steps and lr_scale < 0.999)
-            phase = resolve_step_objective_phase(
-                global_step,
-                total_steps,
-                objective=run_spec.objective,
-                two_stage_mlm_fraction=run_spec.two_stage_mlm_fraction,
-            )
-            optimizer.zero_grad(set_to_none=True)
-            accum_loss_val = 0.0
+                perm = ep_rng.permutation(n_train_sequences)
 
-            for acc_i in range(grad_accum):
-                span_slice = perm[ptr : ptr + step_span]
-                ptr += step_span
-                my_idxs = span_slice[ctx.rank :: ctx.world_size]
+            usable = steps_per_epoch * eff_global_batch
+            if usable > n_train_sequences:
+                perm = np.resize(perm, usable)
+            else:
+                perm = perm[:usable]
 
-                coords_t: torch.Tensor | None = None
-                loc_t: torch.Tensor | None = None
-                z1_t: torch.Tensor | None = None
-                hom_ids_t: torch.Tensor | None = None
-                hom_val_t: torch.Tensor | None = None
-                hom_pre_sampled = False
-
-                flash_k_keep: int | None = None
-                if (
-                    homolog_bank is not None
-                    and run_spec.model_spec.uses_flash_cross_homolog
-                    and not (
-                        run_spec.model_spec.is_bifurcated_flash2_isd_candidate
-                        or run_spec.model_spec.is_champion_fusion_isd_candidate
+            ep_start_step = resume_step_in_epoch if (epoch == start_epoch) else 0
+            ptr = ep_start_step * step_span * grad_accum
+            for step_in_ep in range(ep_start_step, steps_per_epoch):
+                global_step += 1
+                cur_lr = compute_lr(
+                    global_step,
+                    total_steps=total_steps,
+                    peak_lr=peak_lr,
+                    warmup_steps=warmup_steps,
+                    schedule=run_spec.lr_schedule,
+                    cooldown_fraction=run_spec.cooldown_fraction,
+                )
+                set_optimizer_lr(optimizer, cur_lr, peak_lr=peak_lr)
+                lr_scale = float(cur_lr) / float(max(1e-12, peak_lr))
+                if run_spec.lr_schedule == "wsd":
+                    cd_steps = min(
+                        int(round(float(run_spec.cooldown_fraction) * float(total_steps))),
+                        max(0, total_steps - warmup_steps),
                     )
-                ):
-                    hom_pre_sampled = True
-                    p_h_drop = float(run_spec.model_spec.p_homolog_drop)
-                    step_rng = np.random.Generator(
-                        np.random.PCG64([int(run_spec.seed), int(epoch), int(global_step), int(acc_i), 0x7F4A7C15])
-                    )
-                    if float(step_rng.random()) >= p_h_drop:
-                        flash_k_keep = int(step_rng.integers(1, max(1, int(run_spec.model_spec.max_homologs)) + 1))
-
-                if run_spec.pool_type == "pure_random":
-                    assert pr_seqs_cached is not None
-                    idx_t = torch.from_numpy(np.asarray(my_idxs, dtype=np.int64)).to(
-                        device=ctx.device, dtype=torch.long
-                    )
-                    tgt_t = pr_seqs_cached.index_select(0, idx_t)
-                    val_t = torch.ones_like(tgt_t, dtype=torch.bool)
-                    if need_discrete_z1 and pr_z1_cached is not None:
-                        z1_t = pr_z1_cached.index_select(0, idx_t)
-                elif run_spec.pool_type == "synthetic":
-                    assert syn_slice is not None
-                    seqs_np = np.asarray(syn_slice.sequences[my_idxs], dtype=np.int64)
-                    tgt_t = torch.from_numpy(seqs_np).to(device=ctx.device, dtype=torch.long)
-                    val_t = torch.ones_like(tgt_t, dtype=torch.bool)
-                    if syn_slice.x_cont is not None and run_spec.model_spec.is_isd_candidate:
-                        xc = np.asarray(syn_slice.x_cont[my_idxs], dtype=np.float32)
-                        coords_t = torch.from_numpy(xc[:, :, :3]).to(device=ctx.device, dtype=torch.float32)
-                        loc_t = torch.from_numpy(xc[:, :, 3:6]).to(device=ctx.device, dtype=torch.float32)
-                    if syn_slice.z1 is not None and need_discrete_z1:
-                        z1_t = torch.from_numpy(np.asarray(syn_slice.z1[my_idxs], dtype=np.int64)).to(
-                            device=ctx.device, dtype=torch.long
-                        )
-                    if homolog_bank is not None and ((not hom_pre_sampled) or (flash_k_keep is not None)):
-                        fids = [int(syn_slice.family_ids[int(i)]) for i in my_idxs.tolist()]
-                        hom_ids_t, hom_val_t = homolog_bank.retrieve_batch(
-                            fids,
-                            padded_len=int(seqs_np.shape[1]),
-                            device=ctx.device,
-                            exclude_bank_indices=my_idxs.tolist(),
-                            exclude_sequences=seqs_np,
-                            canonical_item_ids=(my_idxs + global_step * 13).tolist(),
-                            k_homologs=flash_k_keep,
-                            seed=run_spec.seed + epoch,
-                        )
+                    step_in_cooldown = bool(cd_steps > 0 and global_step > (total_steps - cd_steps))
                 else:
-                    assert nat_train_store is not None and nat_struct_helper is not None
-                    tok_np, val_np, nat_lens = _collate_packed_slice(
-                        nat_train_store, my_idxs, max_len=run_spec.model_spec.max_seq_len
-                    )
-                    tgt_t = torch.from_numpy(tok_np).to(device=ctx.device, dtype=torch.long)
-                    val_t = torch.from_numpy(val_np).to(device=ctx.device, dtype=torch.bool)
-                    padded_t = int(tok_np.shape[1])
-                    if run_spec.model_spec.supports_3d_conditioning:
-                        coords_t, z1_t = nat_struct_helper.collate_batch(
-                            my_idxs, padded_t, ctx.device, need_z1=need_discrete_z1
-                        )
-                    if homolog_bank is not None and ((not hom_pre_sampled) or (flash_k_keep is not None)):
-                        gks = [nat_cath_h[int(i)] for i in my_idxs.tolist()]
-                        excl_nat_seqs = [tok_np[r_i, :ln] for r_i, ln in enumerate(nat_lens)]
-                        hom_ids_t, hom_val_t = homolog_bank.retrieve_batch(
-                            gks,
-                            padded_len=padded_t,
-                            device=ctx.device,
-                            exclude_bank_indices=my_idxs.tolist(),
-                            exclude_sequences=excl_nat_seqs,
-                            canonical_item_ids=(my_idxs + global_step * 13).tolist(),
-                            k_homologs=flash_k_keep,
-                            seed=run_spec.seed + epoch,
-                        )
-
-                sync_ctx = (
-                    model.no_sync()
-                    if (ctx.is_distributed and isinstance(model, DDP) and acc_i < grad_accum - 1)
-                    else contextlib.nullcontext()
-                )
-                with sync_ctx:
-                    loss, step_m = compute_arena_training_loss(
-                        model,
-                        targets_aa=tgt_t,
-                        valid_mask=val_t,
-                        phase=phase,
-                        coords_xyz=coords_t,
-                        local_geom=loc_t,
-                        z1_targets=z1_t,
-                        homolog_ids=hom_ids_t,
-                        homolog_valid=hom_val_t,
-                        homolog_pre_sampled=hom_pre_sampled,
-                        lr_scale=lr_scale,
-                        in_cooldown=step_in_cooldown,
-                        precision=run_spec.precision,
-                        is_distributed=ctx.is_distributed,
-                    )
-                    (loss / float(grad_accum)).backward()
-                    accum_loss_val += step_m["loss_total"] / float(grad_accum)
-
-            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), max_norm=1.0)
-            optimizer.step()
-            raw_model.step_moe_router_biases(sync_ddp=ctx.is_distributed)
-            last_step_loss = accum_loss_val
-
-            now_m = time.monotonic()
-            if (now_m - last_heartbeat_t) >= float(heartbeat_interval_sec):
-                _write_live_heartbeat(epoch, global_step, last_step_loss, phase)
-            if (now_m - last_ckpt_t) >= float(checkpoint_interval_sec):
-                _save_atomic_ckpt(epoch - 1)
-
-        # Milestone DDP evaluation across ALL ranks
-        if epoch in milestone_set:
-            if run_spec.pool_type == "pure_random":
-                assert pr_dataset is not None
-                pr_m = evaluate_pure_random_track(
-                    raw_model,
-                    pr_dataset,
-                    batch_size=max(16, per_rank_micro),
-                    precision=run_spec.precision,
-                    max_eval_sequences=max(64, int(run_spec.max_eval_sequences)),
-                    eval_seed=run_spec.seed,
-                )
-                ms_rec: dict[str, Any] = {"epoch": int(epoch), "global_step": int(global_step), **pr_m}
-            elif run_spec.pool_type == "synthetic":
-                assert syn_store is not None and syn_suite is not None
-                ms_rec = evaluate_synthetic_arena_milestone(
-                    raw_model,
-                    syn_store,
-                    syn_suite,
-                    epoch=epoch,
-                    m_families=run_spec.m_families,
-                    max_eval_sequences=run_spec.max_eval_sequences,
-                    batch_size=max(16, per_rank_micro),
-                    precision=run_spec.precision,
-                    train_homolog_bank=homolog_bank,
-                    eval_seed=run_spec.seed,
-                )
-                ms_rec["global_step"] = int(global_step)
-                max_delta_cal_observed = max(max_delta_cal_observed, float(ms_rec["Delta_cal"]))
-            else:
-                assert nat_bundle is not None
-                ms_rec = evaluate_natural_panmodal_milestone(
-                    raw_model,
-                    nat_bundle,
-                    arm_id=run_spec.natural_arm_id,
-                    epoch=epoch,
-                    batch_size=max(8, per_rank_micro),
-                    precision=run_spec.precision,
-                    train_homolog_bank=homolog_bank,
-                    eval_seed=run_spec.seed,
-                )
-                ms_rec["global_step"] = int(global_step)
-                max_delta_cal_observed = max(max_delta_cal_observed, float(ms_rec["Delta_cal"]))
-
-            milestones.append(ms_rec)
-            _write_live_heartbeat(
-                epoch,
-                global_step,
-                last_step_loss,
-                resolve_step_objective_phase(
+                    step_in_cooldown = bool(global_step > warmup_steps and lr_scale < 0.999)
+                phase = resolve_step_objective_phase(
                     global_step,
                     total_steps,
                     objective=run_spec.objective,
                     two_stage_mlm_fraction=run_spec.two_stage_mlm_fraction,
-                ),
+                )
+                optimizer.zero_grad(set_to_none=True)
+                accum_loss_val = 0.0
+
+                for acc_i in range(grad_accum):
+                    span_slice = perm[ptr : ptr + step_span]
+                    ptr += step_span
+                    my_idxs = span_slice[ctx.rank :: ctx.world_size]
+
+                    coords_t: torch.Tensor | None = None
+                    loc_t: torch.Tensor | None = None
+                    z1_t: torch.Tensor | None = None
+                    hom_ids_t: torch.Tensor | None = None
+                    hom_val_t: torch.Tensor | None = None
+                    hom_pre_sampled = False
+
+                    flash_k_keep: int | None = None
+                    if (
+                        homolog_bank is not None
+                        and run_spec.model_spec.uses_flash_cross_homolog
+                        and not (
+                            run_spec.model_spec.is_bifurcated_flash2_isd_candidate
+                            or run_spec.model_spec.is_champion_fusion_isd_candidate
+                        )
+                    ):
+                        hom_pre_sampled = True
+                        p_h_drop = float(run_spec.model_spec.p_homolog_drop)
+                        step_rng = np.random.Generator(
+                            np.random.PCG64([int(run_spec.seed), int(epoch), int(global_step), int(acc_i), 0x7F4A7C15])
+                        )
+                        if float(step_rng.random()) >= p_h_drop:
+                            flash_k_keep = int(step_rng.integers(1, max(1, int(run_spec.model_spec.max_homologs)) + 1))
+
+                    if run_spec.pool_type == "pure_random":
+                        assert pr_seqs_cached is not None
+                        idx_t = torch.from_numpy(np.asarray(my_idxs, dtype=np.int64)).to(
+                            device=ctx.device, dtype=torch.long
+                        )
+                        tgt_t = pr_seqs_cached.index_select(0, idx_t)
+                        val_t = torch.ones_like(tgt_t, dtype=torch.bool)
+                        if need_discrete_z1 and pr_z1_cached is not None:
+                            z1_t = pr_z1_cached.index_select(0, idx_t)
+                    elif run_spec.pool_type == "synthetic":
+                        assert syn_slice is not None
+                        seqs_np = np.asarray(syn_slice.sequences[my_idxs], dtype=np.int64)
+                        tgt_t = torch.from_numpy(seqs_np).to(device=ctx.device, dtype=torch.long)
+                        val_t = torch.ones_like(tgt_t, dtype=torch.bool)
+                        if syn_slice.x_cont is not None and run_spec.model_spec.is_isd_candidate:
+                            xc = np.asarray(syn_slice.x_cont[my_idxs], dtype=np.float32)
+                            coords_t = torch.from_numpy(xc[:, :, :3]).to(device=ctx.device, dtype=torch.float32)
+                            loc_t = torch.from_numpy(xc[:, :, 3:6]).to(device=ctx.device, dtype=torch.float32)
+                        if syn_slice.z1 is not None and need_discrete_z1:
+                            z1_t = torch.from_numpy(np.asarray(syn_slice.z1[my_idxs], dtype=np.int64)).to(
+                                device=ctx.device, dtype=torch.long
+                            )
+                        if homolog_bank is not None and ((not hom_pre_sampled) or (flash_k_keep is not None)):
+                            fids = [int(syn_slice.family_ids[int(i)]) for i in my_idxs.tolist()]
+                            hom_ids_t, hom_val_t = homolog_bank.retrieve_batch(
+                                fids,
+                                padded_len=int(seqs_np.shape[1]),
+                                device=ctx.device,
+                                exclude_bank_indices=my_idxs.tolist(),
+                                exclude_sequences=seqs_np,
+                                canonical_item_ids=(my_idxs + global_step * 13).tolist(),
+                                k_homologs=flash_k_keep,
+                                seed=run_spec.seed + epoch,
+                            )
+                    else:
+                        assert nat_train_store is not None and nat_struct_helper is not None
+                        tok_np, val_np, nat_lens = _collate_packed_slice(
+                            nat_train_store, my_idxs, max_len=run_spec.model_spec.max_seq_len
+                        )
+                        tgt_t = torch.from_numpy(tok_np).to(device=ctx.device, dtype=torch.long)
+                        val_t = torch.from_numpy(val_np).to(device=ctx.device, dtype=torch.bool)
+                        padded_t = int(tok_np.shape[1])
+                        if run_spec.model_spec.supports_3d_conditioning:
+                            coords_t, z1_t = nat_struct_helper.collate_batch(
+                                my_idxs, padded_t, ctx.device, need_z1=need_discrete_z1
+                            )
+                        if homolog_bank is not None and ((not hom_pre_sampled) or (flash_k_keep is not None)):
+                            gks = [nat_cath_h[int(i)] for i in my_idxs.tolist()]
+                            excl_nat_seqs = [tok_np[r_i, :ln] for r_i, ln in enumerate(nat_lens)]
+                            hom_ids_t, hom_val_t = homolog_bank.retrieve_batch(
+                                gks,
+                                padded_len=padded_t,
+                                device=ctx.device,
+                                exclude_bank_indices=my_idxs.tolist(),
+                                exclude_sequences=excl_nat_seqs,
+                                canonical_item_ids=(my_idxs + global_step * 13).tolist(),
+                                k_homologs=flash_k_keep,
+                                seed=run_spec.seed + epoch,
+                            )
+
+                    sync_ctx = (
+                        model.no_sync()
+                        if (ctx.is_distributed and isinstance(model, DDP) and acc_i < grad_accum - 1)
+                        else contextlib.nullcontext()
+                    )
+                    with sync_ctx:
+                        loss, step_m = compute_arena_training_loss(
+                            model,
+                            targets_aa=tgt_t,
+                            valid_mask=val_t,
+                            phase=phase,
+                            coords_xyz=coords_t,
+                            local_geom=loc_t,
+                            z1_targets=z1_t,
+                            homolog_ids=hom_ids_t,
+                            homolog_valid=hom_val_t,
+                            homolog_pre_sampled=hom_pre_sampled,
+                            lr_scale=lr_scale,
+                            in_cooldown=step_in_cooldown,
+                            precision=run_spec.precision,
+                            is_distributed=ctx.is_distributed,
+                        )
+                        (loss / float(grad_accum)).backward()
+                        accum_loss_val += step_m["loss_total"] / float(grad_accum)
+
+                in_step_mutation = True
+                try:
+                    torch.nn.utils.clip_grad_norm_(raw_model.parameters(), max_norm=1.0)
+                    optimizer.step()
+                    raw_model.step_moe_router_biases(sync_ddp=ctx.is_distributed)
+                    last_step_loss = accum_loss_val
+                    committed_global_step = global_step
+                    if (step_in_ep + 1) >= steps_per_epoch:
+                        if epoch in milestone_set:
+                            committed_epoch = epoch - 1
+                            committed_step_in_epoch = steps_per_epoch
+                        else:
+                            committed_epoch = epoch
+                            committed_step_in_epoch = 0
+                    else:
+                        committed_epoch = epoch - 1
+                        committed_step_in_epoch = step_in_ep + 1
+
+                    if bool(save_wsd_plateau_checkpoint) and global_step == wsd_fork_step:
+                        _save_atomic_wsd_fork(epoch, lr_scale)
+                finally:
+                    in_step_mutation = False
+
+                if sigterm_pending:
+                    _save_atomic_ckpt(
+                        committed_epoch,
+                        step_in_ep=committed_step_in_epoch,
+                        g_step=committed_global_step,
+                    )
+                    raise SystemExit(143)
+
+                now_m = time.monotonic()
+                if (now_m - last_heartbeat_t) >= float(heartbeat_interval_sec):
+                    _write_live_heartbeat(epoch, global_step, last_step_loss, phase)
+                if (now_m - last_ckpt_t) >= float(checkpoint_interval_sec):
+                    in_step_mutation = True
+                    try:
+                        _save_atomic_ckpt(
+                            committed_epoch,
+                            step_in_ep=committed_step_in_epoch,
+                            g_step=committed_global_step,
+                        )
+                    finally:
+                        in_step_mutation = False
+                    if sigterm_pending:
+                        raise SystemExit(143)
+
+            # Milestone DDP evaluation across ALL ranks
+            if epoch in milestone_set:
+                if run_spec.pool_type == "pure_random":
+                    assert pr_dataset is not None
+                    pr_m = evaluate_pure_random_track(
+                        raw_model,
+                        pr_dataset,
+                        batch_size=max(16, per_rank_micro),
+                        precision=run_spec.precision,
+                        max_eval_sequences=max(64, int(run_spec.max_eval_sequences)),
+                        eval_seed=run_spec.seed,
+                    )
+                    ms_rec: dict[str, Any] = {"epoch": int(epoch), "global_step": int(global_step), **pr_m}
+                elif run_spec.pool_type == "synthetic":
+                    assert syn_store is not None and syn_suite is not None
+                    ms_rec = evaluate_synthetic_arena_milestone(
+                        raw_model,
+                        syn_store,
+                        syn_suite,
+                        epoch=epoch,
+                        m_families=run_spec.m_families,
+                        max_eval_sequences=run_spec.max_eval_sequences,
+                        batch_size=max(16, per_rank_micro),
+                        precision=run_spec.precision,
+                        train_homolog_bank=homolog_bank,
+                        eval_seed=run_spec.seed,
+                    )
+                    ms_rec["global_step"] = int(global_step)
+                    max_delta_cal_observed = max(max_delta_cal_observed, float(ms_rec["Delta_cal"]))
+                else:
+                    assert nat_bundle is not None
+                    ms_rec = evaluate_natural_panmodal_milestone(
+                        raw_model,
+                        nat_bundle,
+                        arm_id=run_spec.natural_arm_id,
+                        epoch=epoch,
+                        batch_size=max(8, per_rank_micro),
+                        precision=run_spec.precision,
+                        train_homolog_bank=homolog_bank,
+                        eval_seed=run_spec.seed,
+                    )
+                    ms_rec["global_step"] = int(global_step)
+                    max_delta_cal_observed = max(max_delta_cal_observed, float(ms_rec["Delta_cal"]))
+
+                in_step_mutation = True
+                try:
+                    milestones.append(ms_rec)
+                    committed_epoch = epoch
+                    committed_step_in_epoch = 0
+                    committed_global_step = global_step
+                    _write_live_heartbeat(
+                        epoch,
+                        global_step,
+                        last_step_loss,
+                        resolve_step_objective_phase(
+                            global_step,
+                            total_steps,
+                            objective=run_spec.objective,
+                            two_stage_mlm_fraction=run_spec.two_stage_mlm_fraction,
+                        ),
+                    )
+                    _save_atomic_ckpt(epoch, step_in_ep=0, g_step=global_step)
+                finally:
+                    in_step_mutation = False
+                if sigterm_pending:
+                    raise SystemExit(143)
+
+        # Final curve extraction & receipt assembly
+        hill_fit: dict[str, Any] | None = None
+        window_fit: dict[str, Any] | None = None
+        if run_spec.pool_type == "pure_random":
+            hill_fit = fit_hill_saturation_curve(
+                [float(m["epoch"]) for m in milestones],
+                [float(m["c_total_bpp"]) for m in milestones],
             )
-            _save_atomic_ckpt(epoch)
+        else:
+            window_fit = extract_e_gen_and_window(milestones)
 
-    # Final curve extraction & receipt assembly
-    hill_fit: dict[str, Any] | None = None
-    window_fit: dict[str, Any] | None = None
-    if run_spec.pool_type == "pure_random":
-        hill_fit = fit_hill_saturation_curve(
-            [float(m["epoch"]) for m in milestones],
-            [float(m["c_total_bpp"]) for m in milestones],
-        )
-    else:
-        window_fit = extract_e_gen_and_window(milestones)
+        receipt: dict[str, Any] = {
+            "schema": ARENA_RUN_RECEIPT_SCHEMA,
+            "status": "complete",
+            "run_id": run_spec.run_id,
+            "pool_type": run_spec.pool_type,
+            "git_commit": prov["git_commit"],
+            "config_sha256": prov["config_sha256"],
+            "provenance": prov,
+            "run_spec": run_spec.to_dict(),
+            "parameter_counts": param_counts,
+            "optimizer_summary": opt_summary,
+            "training_geometry": {
+                "n_train_sequences": int(n_train_sequences),
+                "world_size": int(ctx.world_size),
+                "per_rank_micro_batch": int(per_rank_micro),
+                "grad_accum_steps": int(grad_accum),
+                "effective_global_batch": int(eff_global_batch),
+                "steps_per_epoch": int(steps_per_epoch),
+                "total_steps": int(total_steps),
+            },
+            "online_guardrail": {
+                "threshold_bits": ONLINE_DELTA_CAL_GUARDRAIL,
+                "max_delta_cal_observed": float(max_delta_cal_observed),
+                "guardrail_violated": bool(max_delta_cal_observed > ONLINE_DELTA_CAL_GUARDRAIL),
+            },
+            "milestones": milestones,
+            "final_milestone": milestones[-1] if milestones else None,
+            "hill_saturation_fit": hill_fit,
+            "generalization_window_fit": window_fit,
+            "wall_sec": round(time.perf_counter() - t_run_start, 3),
+            "completed_utc": _now_utc_iso(),
+        }
+        assert_no_forbidden_infra_strings(receipt, label="arena_run_receipt")
 
-    receipt: dict[str, Any] = {
-        "schema": ARENA_RUN_RECEIPT_SCHEMA,
-        "status": "complete",
-        "run_id": run_spec.run_id,
-        "pool_type": run_spec.pool_type,
-        "git_commit": prov["git_commit"],
-        "config_sha256": prov["config_sha256"],
-        "provenance": prov,
-        "run_spec": run_spec.to_dict(),
-        "parameter_counts": param_counts,
-        "optimizer_summary": opt_summary,
-        "training_geometry": {
-            "n_train_sequences": int(n_train_sequences),
-            "world_size": int(ctx.world_size),
-            "per_rank_micro_batch": int(per_rank_micro),
-            "grad_accum_steps": int(grad_accum),
-            "effective_global_batch": int(eff_global_batch),
-            "steps_per_epoch": int(steps_per_epoch),
-            "total_steps": int(total_steps),
-        },
-        "online_guardrail": {
-            "threshold_bits": ONLINE_DELTA_CAL_GUARDRAIL,
-            "max_delta_cal_observed": float(max_delta_cal_observed),
-            "guardrail_violated": bool(max_delta_cal_observed > ONLINE_DELTA_CAL_GUARDRAIL),
-        },
-        "milestones": milestones,
-        "final_milestone": milestones[-1] if milestones else None,
-        "hill_saturation_fit": hill_fit,
-        "generalization_window_fit": window_fit,
-        "wall_sec": round(time.perf_counter() - t_run_start, 3),
-        "completed_utc": _now_utc_iso(),
-    }
-    assert_no_forbidden_infra_strings(receipt, label="arena_run_receipt")
+        if ctx.rank == 0:
+            if lease_manager is not None and active_lease is not None and not lease_manager.verify_ownership(active_lease):
+                raise RuntimeError(f"Lost lease ownership before publishing receipt for {run_spec.run_id}")
+            atomic_write_json_with_sha256(receipt_path, receipt)
+            if not keep_checkpoint and ckpt_path.exists():
+                ckpt_path.unlink(missing_ok=True)
+                Path(f"{ckpt_path}.sha256").unlink(missing_ok=True)
+            if live_path.exists():
+                live_path.unlink(missing_ok=True)
+                live_path.with_name(f"{live_path.name}.sha256").unlink(missing_ok=True)
 
-    if ctx.rank == 0:
-        if lease_manager is not None and active_lease is not None and not lease_manager.verify_ownership(active_lease):
-            raise RuntimeError(f"Lost lease ownership before publishing receipt for {run_spec.run_id}")
-        atomic_write_json_with_sha256(receipt_path, receipt)
-        if not keep_checkpoint and ckpt_path.exists():
-            ckpt_path.unlink(missing_ok=True)
-        if live_path.exists():
-            live_path.unlink(missing_ok=True)
-            live_path.with_name(f"{live_path.name}.sha256").unlink(missing_ok=True)
-
-    if ctx.is_distributed:
-        dist.barrier()
-    return receipt
+        if ctx.is_distributed:
+            dist.barrier()
+        return receipt
+    finally:
+        if is_main_thread and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 __all__ = [

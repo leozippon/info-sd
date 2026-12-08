@@ -175,6 +175,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-runs", type=int, default=0, help="Optional cap on number of queue runs to claim before exiting")
     p.add_argument("--lease-stale-sec", type=float, default=900.0, help="Stale lease reclamation timeout in seconds")
     p.add_argument("--keep-checkpoint", action="store_true")
+    p.add_argument(
+        "--save-wsd-plateau-checkpoint",
+        action="store_true",
+        help="Atomically retain immutable <run_id>.wsd_fork.pt (+ .sha256) at WSD plateau fork fraction",
+    )
+    p.add_argument(
+        "--wsd-plateau-fraction",
+        type=float,
+        default=0.75,
+        help="WSD constant-LR plateau fork fraction in [0.70, 0.80] (default: 0.75)",
+    )
+    p.add_argument(
+        "--init-from-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional initial weights checkpoint when starting a fresh run",
+    )
     return p.parse_args(argv)
 
 
@@ -289,6 +306,9 @@ def main(argv: list[str] | None = None) -> int:
                 natural_bundle_dir=args.natural_bundle_dir,
                 ctx=ctx,
                 keep_checkpoint=args.keep_checkpoint,
+                save_wsd_plateau_checkpoint=bool(args.save_wsd_plateau_checkpoint),
+                wsd_plateau_fraction=float(args.wsd_plateau_fraction),
+                init_from_checkpoint=args.init_from_checkpoint,
             )
             return 0
 
@@ -303,13 +323,17 @@ def main(argv: list[str] | None = None) -> int:
             _, target_cfg_sha = canonical_config_snapshot_and_sha256(target_spec)
             lease: ActiveLease | None = None
             if ctx.rank == 0:
+                target_fork_p = ckpt_dir / f"{target_spec.run_id}.wsd_fork.pt"
                 verify_run_id_config_integrity(
                     run_id=target_spec.run_id,
                     expected_config_sha256=target_cfg_sha,
                     receipt_paths=[runs_dir / f"{target_spec.run_id}.json"],
-                    checkpoint_paths=[ckpt_dir / f"{target_spec.run_id}.ckpt.pt"],
+                    checkpoint_paths=[ckpt_dir / f"{target_spec.run_id}.ckpt.pt", target_fork_p],
                 )
-                if not is_arena_run_completed(runs_dir, target_spec.run_id, expected_config_sha256=target_cfg_sha):
+                already_done = is_arena_run_completed(
+                    runs_dir, target_spec.run_id, expected_config_sha256=target_cfg_sha
+                ) and ((not bool(args.save_wsd_plateau_checkpoint)) or target_fork_p.is_file())
+                if not already_done:
                     lease = lease_mgr.try_claim(target_spec.run_id)
                     claimed_ok = lease is not None
                 else:
@@ -331,6 +355,9 @@ def main(argv: list[str] | None = None) -> int:
                     lease_manager=lease_mgr,
                     active_lease=lease,
                     keep_checkpoint=args.keep_checkpoint,
+                    save_wsd_plateau_checkpoint=bool(args.save_wsd_plateau_checkpoint),
+                    wsd_plateau_fraction=float(args.wsd_plateau_fraction),
+                    init_from_checkpoint=args.init_from_checkpoint,
                 )
             finally:
                 if ctx.rank == 0 and lease is not None:
@@ -347,13 +374,17 @@ def main(argv: list[str] | None = None) -> int:
             if ctx.rank == 0:
                 for cand in queue_specs:
                     _, cand_cfg_sha = canonical_config_snapshot_and_sha256(cand)
+                    cand_fork_p = ckpt_dir / f"{cand.run_id}.wsd_fork.pt"
                     verify_run_id_config_integrity(
                         run_id=cand.run_id,
                         expected_config_sha256=cand_cfg_sha,
                         receipt_paths=[runs_dir / f"{cand.run_id}.json"],
-                        checkpoint_paths=[ckpt_dir / f"{cand.run_id}.ckpt.pt"],
+                        checkpoint_paths=[ckpt_dir / f"{cand.run_id}.ckpt.pt", cand_fork_p],
                     )
-                    if is_arena_run_completed(runs_dir, cand.run_id, expected_config_sha256=cand_cfg_sha):
+                    cand_done = is_arena_run_completed(
+                        runs_dir, cand.run_id, expected_config_sha256=cand_cfg_sha
+                    ) and ((not bool(args.save_wsd_plateau_checkpoint)) or cand_fork_p.is_file())
+                    if cand_done:
                         continue
                     ls = lease_mgr.try_claim(cand.run_id)
                     if ls is not None:
@@ -384,6 +415,9 @@ def main(argv: list[str] | None = None) -> int:
                     lease_manager=lease_mgr,
                     active_lease=cur_lease,
                     keep_checkpoint=args.keep_checkpoint,
+                    save_wsd_plateau_checkpoint=bool(args.save_wsd_plateau_checkpoint),
+                    wsd_plateau_fraction=float(args.wsd_plateau_fraction),
+                    init_from_checkpoint=args.init_from_checkpoint,
                 )
                 runs_claimed += 1
             finally:
