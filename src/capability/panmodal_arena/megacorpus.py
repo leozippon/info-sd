@@ -1,7 +1,6 @@
 """Zero-leakage streaming pan-modal megacorpus storage guards, binary memmap shards, and stratified 3D+sequence DDP sampler."""
 from __future__ import annotations
 
-from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -2123,16 +2122,26 @@ class PanModalMegacorpusDataset(_TorchDataset[dict[str, Any]]):
         if deduplicate_seq_across_shards and self.n_seq_total_raw > 0:
             seen_h64: set[int] = set()
             keep_seq: list[int] = []
+            act_cum = [0]
+            per_shard_locs: list[np.ndarray | None] = []
             for s_idx, sh in enumerate(self.seq_shards):
                 base = int(self.seq_shard_cum[s_idx])
+                loc_keep: list[int] = []
                 for loc_i, h_val in enumerate(sh.seq_hash64.tolist()):
                     hv = int(h_val)
                     if hv not in seen_h64:
                         seen_h64.add(hv)
                         keep_seq.append(base + loc_i)
+                        loc_keep.append(loc_i)
+                act_cum.append(act_cum[-1] + len(loc_keep))
+                per_shard_locs.append(np.asarray(loc_keep, dtype=np.int32))
             self.active_seq_global_indices: np.ndarray | None = np.asarray(keep_seq, dtype=np.int64)
+            self._seq_active_offsets = np.asarray(act_cum, dtype=np.int64)
+            self._seq_active_local_per_shard = per_shard_locs
         else:
             self.active_seq_global_indices = None
+            self._seq_active_offsets = self.seq_shard_cum
+            self._seq_active_local_per_shard = [None] * len(self.seq_shards)
 
         # Build globally cross-shard deduplicated 3D index `(shard_idx, local_idx)` using `bytes32 seq_sha256`
         s3d_shard_ids: list[int] = []
@@ -2194,6 +2203,11 @@ class PanModalMegacorpusDataset(_TorchDataset[dict[str, Any]]):
     @staticmethod
     def decode_3d_item_id(item_id: int) -> int:
         return (-int(item_id)) - 1
+
+    def get_active_seq_shard_view(self, s_idx: int) -> tuple[int, np.ndarray | None]:
+        """Return `(active_global_base, active_raw_local_indices_or_None)` for shard `s_idx`."""
+        si = int(s_idx)
+        return int(self._seq_active_offsets[si]), self._seq_active_local_per_shard[si]
 
     def _resolve_seq_raw_index(self, seq_item_idx: int) -> tuple[SequenceMegacorpusShard, int]:
         raw_idx = (
@@ -2410,70 +2424,76 @@ class StratifiedPanModalMegacorpusSampler(_TorchSampler[list[int]]):
         if needed <= 0:
             return np.zeros((0,), dtype=np.int64), np.zeros((0,), dtype=np.int32)
 
-        # Stream shard metadata (`family_ids` & `offsets` memmaps only — < 0.8 GB even at 60M seqs!)
-        # in randomized shard order with per-superfamily epoch cap `max_per_family_per_epoch`.
+        # Vectorized C-speed shard metadata pass (`family_ids` & `offsets` memmaps only — zero Python sequence loops)
+        # in randomized shard order with exact cross-shard per-superfamily epoch cap `max_per_family_per_epoch`.
         shard_order = rng.permutation(len(self.dataset.seq_shards)).tolist()
-        fam_counts: dict[int, int] = defaultdict(int)
+        known_k = np.zeros((0,), dtype=np.uint32)
+        known_v = np.zeros((0,), dtype=np.int32)
         chosen_global: list[np.ndarray] = []
         chosen_lengths: list[np.ndarray] = []
-        cap = self.max_per_family_per_epoch
+        cap = int(self.max_per_family_per_epoch)
 
-        if self.dataset.active_seq_global_indices is not None:
-            # Explicit deduplicated sequence index path
-            perm_idx = rng.permutation(self.dataset.n_seq_items)
-            g_list: list[int] = []
-            l_list: list[int] = []
-            for s_item in perm_idx.tolist():
-                fid = self.dataset.get_seq_family_id(int(s_item))
-                if fid == 0:
-                    if self.dark_keep_fraction < 1.0 and float(rng.random()) > self.dark_keep_fraction:
-                        continue
+        for s_idx in shard_order:
+            sh = self.dataset.seq_shards[int(s_idx)]
+            active_base, active_raw_locs = self.dataset.get_active_seq_shard_view(int(s_idx))
+            n_act = sh.n_sequences if active_raw_locs is None else int(active_raw_locs.size)
+            if n_act == 0:
+                continue
+            act_perm = rng.permutation(n_act).astype(np.int32)
+            raw_perm = act_perm if active_raw_locs is None else active_raw_locs[act_perm]
+            fids_all = np.asarray(sh.family_ids, dtype=np.uint32)
+            offs_all = np.asarray(sh.offsets, dtype=np.int64)
+            fids_sh = fids_all[raw_perm]
+            lens_perm = (offs_all[raw_perm + 1] - offs_all[raw_perm]).astype(np.int32)
+
+            keep_mask = np.zeros(n_act, dtype=np.bool_)
+            dark_mask = fids_sh == 0
+            if bool(dark_mask.any()):
+                if self.dark_keep_fraction >= 1.0:
+                    keep_mask[dark_mask] = True
                 else:
-                    if fam_counts[fid] >= cap:
-                        continue
-                    fam_counts[fid] += 1
-                g_list.append(int(s_item))
-                l_list.append(self.dataset.get_seq_length(int(s_item)))
-            if not g_list:
-                g_list = perm_idx.tolist()
-                l_list = [self.dataset.get_seq_length(int(i)) for i in g_list]
-            chosen_arr = np.asarray(g_list, dtype=np.int64)
-            len_arr = np.asarray(l_list, dtype=np.int32)
+                    keep_mask[dark_mask] = rng.random(int(dark_mask.sum())) <= self.dark_keep_fraction
+
+            pos_idx = np.flatnonzero(~dark_mask)
+            if pos_idx.size > 0:
+                f_pos = fids_sh[pos_idx]
+                order = np.argsort(f_pos, kind="mergesort")
+                f_sorted = f_pos[order]
+                uniq, first, cnts = np.unique(f_sorted, return_index=True, return_counts=True)
+                intra_rank = np.arange(f_sorted.size, dtype=np.int32) - np.repeat(first, cnts)
+                if known_k.size > 0:
+                    ins = np.searchsorted(known_k, uniq)
+                    safe = np.minimum(ins, known_k.size - 1)
+                    found = (ins < known_k.size) & (known_k[safe] == uniq)
+                    prior = np.where(found, known_v[safe], 0)
+                else:
+                    ins = np.zeros(uniq.size, dtype=np.int64)
+                    found = np.zeros(uniq.size, dtype=bool)
+                    prior = np.zeros(uniq.size, dtype=np.int32)
+                rem = np.maximum(0, cap - prior)
+                keep_sorted = intra_rank < np.repeat(rem, cnts)
+                keep_mask[pos_idx[order[keep_sorted]]] = True
+                added = np.minimum(cnts, rem).astype(np.int32)
+                if bool(found.any()):
+                    known_v[ins[found]] += added[found]
+                nf = ~found
+                if bool(nf.any()):
+                    known_k = np.insert(known_k, ins[nf], uniq[nf])
+                    known_v = np.insert(known_v, ins[nf], added[nf])
+
+            if bool(keep_mask.any()):
+                chosen_global.append(int(active_base) + act_perm[keep_mask].astype(np.int64))
+                chosen_lengths.append(lens_perm[keep_mask])
+
+        if chosen_global:
+            chosen_arr = np.concatenate(chosen_global, axis=0)
+            len_arr = np.concatenate(chosen_lengths, axis=0)
         else:
-            for s_idx in shard_order:
-                sh = self.dataset.seq_shards[int(s_idx)]
-                base = int(self.dataset.seq_shard_cum[int(s_idx)])
-                n_s = sh.n_sequences
-                if n_s == 0:
-                    continue
-                loc_perm = rng.permutation(n_s)
-                fids_sh = np.asarray(sh.family_ids[loc_perm], dtype=np.uint32)
-                offs_sh = sh.offsets
-                lens_perm = (offs_sh[loc_perm + 1] - offs_sh[loc_perm]).astype(np.int32)
-
-                keep_mask = np.zeros(n_s, dtype=np.bool_)
-                dark_draws = rng.random(n_s) if self.dark_keep_fraction < 1.0 else None
-                for k_i in range(n_s):
-                    fid = int(fids_sh[k_i])
-                    if fid == 0:
-                        if dark_draws is None or float(dark_draws[k_i]) <= self.dark_keep_fraction:
-                            keep_mask[k_i] = True
-                    elif fam_counts[fid] < cap:
-                        fam_counts[fid] += 1
-                        keep_mask[k_i] = True
-                if bool(keep_mask.any()):
-                    chosen_global.append(base + loc_perm[keep_mask].astype(np.int64))
-                    chosen_lengths.append(lens_perm[keep_mask])
-
-            if chosen_global:
-                chosen_arr = np.concatenate(chosen_global, axis=0)
-                len_arr = np.concatenate(chosen_lengths, axis=0)
-            else:
-                # Fallback if dark_keep_fraction filtered everything on a tiny synthetic shard
-                all_g = np.arange(self.dataset.n_seq_items, dtype=np.int64)
-                rng.shuffle(all_g)
-                chosen_arr = all_g
-                len_arr = np.asarray([self.dataset.get_seq_length(int(i)) for i in all_g.tolist()], dtype=np.int32)
+            # Fallback if dark_keep_fraction filtered everything on a tiny synthetic shard
+            all_g = np.arange(self.dataset.n_seq_items, dtype=np.int64)
+            rng.shuffle(all_g)
+            chosen_arr = all_g
+            len_arr = np.asarray([self.dataset.get_seq_length(int(i)) for i in all_g.tolist()], dtype=np.int32)
 
         # Shuffle across shards and cycle with fresh permutations if `needed > chosen_arr.size`
         out_ids = np.empty(needed, dtype=np.int64)

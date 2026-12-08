@@ -481,6 +481,8 @@ def test_track_b_zero_copy_union_dedup_and_ologn_prefix_lookup(tmp_path: Path) -
     assert cum_res == tb_idx.total_residues_3d
 
     # Verify `StratifiedPanModalMegacorpusSampler` works seamlessly on `IndexedPanModalDataset`
+    # without materializing `_cached_active_seq_global_indices` (`O(N_shards)` per-shard vectorized path)
+    assert ds_b._cached_active_seq_global_indices is None
     sampler = StratifiedPanModalMegacorpusSampler(
         ds_b,
         global_batch_size=10,
@@ -488,13 +490,23 @@ def test_track_b_zero_copy_union_dedup_and_ologn_prefix_lookup(tmp_path: Path) -
         num_replicas=2,
         rank=0,
         steps_per_epoch=3,
+        max_per_family_per_epoch=1,
         seed=20261208,
     )
     batches = list(sampler)
+    assert ds_b._cached_active_seq_global_indices is None
     assert len(batches) == 3
+    for b in batches:
+        for iid in b:
+            if iid >= 0:
+                assert 0 <= iid < ds_b.n_seq_items
+            else:
+                assert 0 <= ds_b.decode_3d_item_id(iid) < ds_b.n_3d_items
     collated = ds_b.collate_batch(batches[0], max_len=256)
     assert collated["targets_aa"].shape[0] == 5
     assert int(collated["has_3d"].sum().item()) == 2
+    lazy_active = ds_b.active_seq_global_indices
+    assert lazy_active is not None and lazy_active.size == ds_b.n_seq_items
 
 
 # --------------------------------------------------------------------------- #

@@ -1482,10 +1482,10 @@ def _evaluate_model_3tracks_7pillars(
         track_3d: dict[str, Any] = {}
         if evaluator.supports_3d_panel and (open_audit_bundle is not None or domains):
             if open_audit_bundle is not None:
-                p3d_recs = list(open_audit_bundle.load_paired_3d_panel())
+                p3d_recs = list(open_audit_bundle.paired_3d_panel)
                 if max_seqs_per_split > 0 and len(p3d_recs) > max_seqs_per_split:
                     p3d_recs = p3d_recs[:max_seqs_per_split]
-                coords_map = dict(open_audit_bundle.load_panel_3d_coords())
+                coords_map = {r.coords_key: open_audit_bundle.load_coords(r.coords_key) for r in p3d_recs}
                 coords_src_label = "open_audit_4atom_pdb_and_foldseek_3di"
             else:
                 p3d_recs = []

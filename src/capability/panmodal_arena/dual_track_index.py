@@ -1115,6 +1115,21 @@ def _active_to_raw_local_index(active_local_idx: int, dropped_gaps: np.ndarray |
     return int(active_local_idx) + shift
 
 
+def _active_raw_local_indices(n_raw: int, n_act: int, dropped_gaps: np.ndarray | None) -> np.ndarray:
+    """Vectorized C-speed inversion of `dropped_gaps` into sorted active raw local indices."""
+    if dropped_gaps is None or dropped_gaps.size == 0:
+        return np.arange(int(n_act), dtype=np.int32)
+    keep = np.ones(int(n_raw), dtype=np.bool_)
+    d_raw = dropped_gaps + np.arange(dropped_gaps.size, dtype=np.int64)
+    keep[d_raw] = False
+    out = np.flatnonzero(keep).astype(np.int32)
+    if out.size != int(n_act):
+        raise RuntimeError(
+            f"Active count mismatch after applying dropped_gaps: expected {int(n_act)}, got {out.size}"
+        )
+    return out
+
+
 class DualTrackCorpusIndex:
     """In-memory $O(\\log N_{\\mathrm{shards}})$ prefix-table index over Track A or Track B memmap shards."""
 
@@ -1291,42 +1306,66 @@ class IndexedPanModalDataset(_TorchDataset[dict[str, Any]]):
         self.seq_shard_cum = np.asarray(seq_raw_cum, dtype=np.int64)
         self.n_seq_total_raw = int(self.seq_shard_cum[-1])
 
-        if has_any_seq_drops:
-            active_raw: list[int] = []
-            for s_idx, sh in enumerate(self.seq_shards):
-                base = int(self.seq_shard_cum[s_idx])
-                n_act = int(index.seq_shards[s_idx]["n_sequences_active"])
-                gaps = index._seq_dropped_gaps[s_idx]
-                for act_i in range(n_act):
-                    active_raw.append(base + _active_to_raw_local_index(act_i, gaps))
-            self.active_seq_global_indices: np.ndarray | None = np.asarray(active_raw, dtype=np.int64)
-        else:
-            self.active_seq_global_indices = None
+        self._has_any_seq_drops = bool(has_any_seq_drops)
+        self._cached_active_seq_global_indices: np.ndarray | None = None
 
-        s3d_shard_ids: list[int] = []
-        s3d_local_ids: list[int] = []
+        s3d_shard_chunks: list[np.ndarray] = []
+        s3d_local_chunks: list[np.ndarray] = []
         s3d_lengths: list[np.ndarray] = []
         for s_idx, sh3 in enumerate(self.struct3d_shards):
             offs = sh3.offsets
             lens_sh = (offs[1:] - offs[:-1]).astype(np.int32)
             n_act = int(index.struct3d_shards[s_idx]["n_chains_active"])
             gaps3 = index._s3d_dropped_gaps[s_idx]
-            if gaps3 is None:
-                s3d_shard_ids.extend([s_idx] * sh3.n_chains)
-                s3d_local_ids.extend(range(sh3.n_chains))
+            if gaps3 is None or gaps3.size == 0:
+                s3d_shard_chunks.append(np.full(sh3.n_chains, s_idx, dtype=np.int32))
+                s3d_local_chunks.append(np.arange(sh3.n_chains, dtype=np.int32))
                 s3d_lengths.append(lens_sh)
             else:
-                kept_raw = [_active_to_raw_local_index(act_i, gaps3) for act_i in range(n_act)]
-                s3d_shard_ids.extend([s_idx] * len(kept_raw))
-                s3d_local_ids.extend(kept_raw)
-                if kept_raw:
-                    s3d_lengths.append(lens_sh[np.asarray(kept_raw, dtype=np.int64)])
+                kept_raw = _active_raw_local_indices(sh3.n_chains, n_act, gaps3)
+                if kept_raw.size > 0:
+                    s3d_shard_chunks.append(np.full(kept_raw.size, s_idx, dtype=np.int32))
+                    s3d_local_chunks.append(kept_raw)
+                    s3d_lengths.append(lens_sh[kept_raw])
 
-        self.struct3d_ref_shard = np.asarray(s3d_shard_ids, dtype=np.int32)
-        self.struct3d_ref_local = np.asarray(s3d_local_ids, dtype=np.int32)
+        self.struct3d_ref_shard = (
+            np.concatenate(s3d_shard_chunks, axis=0) if s3d_shard_chunks else np.zeros((0,), dtype=np.int32)
+        )
+        self.struct3d_ref_local = (
+            np.concatenate(s3d_local_chunks, axis=0) if s3d_local_chunks else np.zeros((0,), dtype=np.int32)
+        )
         self.struct3d_lengths = (
             np.concatenate(s3d_lengths, axis=0) if s3d_lengths else np.zeros((0,), dtype=np.int32)
         )
+
+    @property
+    def active_seq_global_indices(self) -> np.ndarray | None:
+        if not self._has_any_seq_drops:
+            return None
+        if self._cached_active_seq_global_indices is None:
+            chunks: list[np.ndarray] = []
+            for s_idx, sh in enumerate(self.seq_shards):
+                base = int(self.seq_shard_cum[s_idx])
+                n_act = int(self.index.seq_shards[s_idx]["n_sequences_active"])
+                gaps = self.index._seq_dropped_gaps[s_idx]
+                loc = _active_raw_local_indices(sh.n_sequences, n_act, gaps)
+                if loc.size > 0:
+                    chunks.append(base + loc.astype(np.int64))
+            self._cached_active_seq_global_indices = (
+                np.concatenate(chunks, axis=0) if chunks else np.zeros((0,), dtype=np.int64)
+            )
+        return self._cached_active_seq_global_indices
+
+    def get_active_seq_shard_view(self, s_idx: int) -> tuple[int, np.ndarray | None]:
+        """Return `(active_global_base, active_raw_local_indices_or_None)` for shard `s_idx` in C-speed."""
+        si = int(s_idx)
+        base = int(self.index.seq_sample_offsets[si])
+        gaps = self.index._seq_dropped_gaps[si]
+        if gaps is None or gaps.size == 0:
+            return base, None
+        sh = self.seq_shards[si]
+        n_act = int(self.index.seq_shards[si]["n_sequences_active"])
+        return base, _active_raw_local_indices(sh.n_sequences, n_act, gaps)
 
     @classmethod
     def from_index_file(

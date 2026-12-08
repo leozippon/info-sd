@@ -893,21 +893,30 @@ def execute_stage3_flagship_run(
             "track_b_entry_cursor": b_entry_cursor.to_dict(),
         }
 
-    if ctx.is_distributed:
-        ddp_kwargs: dict[str, Any] = {"find_unused_parameters": False}
-        if ctx.device.type == "cuda":
-            ddp_kwargs["device_ids"] = [ctx.local_rank]
-            ddp_kwargs["output_device"] = ctx.local_rank
-        model: nn.Module = DDP(raw_model, **ddp_kwargs)
+    if resumed_from_latest and isinstance(s_state, dict) and "steps_per_sampler_epoch" in s_state:
+        sampler_steps_override: int | None = max(1, int(s_state["steps_per_sampler_epoch"]))
+    elif dataset.n_seq_items > 0:
+        if dataset.n_3d_items == 0:
+            n_3d_est = 0
+        else:
+            n_3d_est = int(round(eff_global_samples * config.struct_batch_ratio))
+            if config.struct_batch_ratio > 0.0:
+                n_3d_est = max(1, min(eff_global_samples - 1, n_3d_est))
+        n_seq_est = max(1, eff_global_samples - n_3d_est)
+        raw_ep_steps = max(1, dataset.n_seq_items // n_seq_est)
+        sampler_steps_override = max(1, target_branch_steps) if raw_ep_steps > max(1, target_branch_steps) else None
     else:
-        model = raw_model
+        sampler_steps_override = None
 
+    # Initialize and position the stratified memmap sampler BEFORE wrapping `DDP(raw_model)` so
+    # 250M+ sequence superfamily stratification completes prior to starting NCCL collective timers.
     sampler = StratifiedPanModalMegacorpusSampler(
         dataset,  # type: ignore[arg-type]
         global_batch_size=eff_global_samples,
         p_3d_batch_ratio=config.struct_batch_ratio,
         num_replicas=ctx.world_size,
         rank=ctx.rank,
+        steps_per_epoch=sampler_steps_override,
         max_per_family_per_epoch=config.max_per_family_per_epoch,
         dark_keep_fraction=config.dark_keep_fraction,
         length_bucket_window=config.length_bucket_window,
@@ -919,6 +928,15 @@ def execute_stage3_flagship_run(
         base_sampler_epoch=base_sampler_epoch,
         completed_branch_steps=completed_branch_steps,
     )
+
+    if ctx.is_distributed:
+        ddp_kwargs: dict[str, Any] = {"find_unused_parameters": False}
+        if ctx.device.type == "cuda":
+            ddp_kwargs["device_ids"] = [ctx.local_rank]
+            ddp_kwargs["output_device"] = ctx.local_rank
+        model: nn.Module = DDP(raw_model, **ddp_kwargs)
+    else:
+        model = raw_model
 
     target_final_step = branch_start_step + target_branch_steps
     need_discrete_z1 = config.model_spec.arch_family in ("sota_prosst_saprot", "sota_dplm2_esm3")
