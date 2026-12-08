@@ -24,7 +24,9 @@ next_phase_artifacts/
 /tests/orchestration/test_h200_orchestration.py
 
 # Internal records and agent state, kept out of the distributed tree.
-/docs/
+/docs/*
+!/docs/foundational-plm-theory.md
+!/docs/multi-mutant-plm-design.md
 /summary.md
 /AGENTS.md
 /CLAUDE.md
