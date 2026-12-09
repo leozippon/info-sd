@@ -2691,6 +2691,7 @@ def run_struct3d_streaming_worker(
                         tmp_fs_tar.unlink(missing_ok=True)
                     db_pref = _discover_foldseek_db_prefix(extract_dir)
 
+                stream_batch_cap = max(1000, min(int(batch_size), 3500))
                 for cand in iter_foldseek_flat_db(
                     db_pref,
                     layer1=layer1,
@@ -2707,14 +2708,19 @@ def run_struct3d_streaming_worker(
                     stats_out=st_fs,
                 ):
                     source_cands_fs.append(cand)
+                    if not is_remote_fs and len(source_cands_fs) >= stream_batch_cap:
+                        _commit_verified_source_candidates(source_cands_fs, source_seen_fs, f_tag)
+                        source_cands_fs.clear()
 
-                # Delete extracted multi-GB Foldseek flat DB files BEFORE running DIAMOND/Foldseek screening
+                # Delete extracted multi-GB Foldseek flat DB files BEFORE final DIAMOND/Foldseek screening
                 shutil.rmtree(extract_dir, ignore_errors=True)
                 totals["n_tar_members_seen"] += int(st_fs.get("n_db_entries_seen", 0))
                 totals["n_candidates_l1_kept"] += int(st_fs.get("n_candidates_yielded", 0))
                 pending_l1_exact += int(st_fs.get("n_layer1_exact_evicted", 0))
                 pending_l1_ann += int(st_fs.get("n_layer1_annotation_evicted", 0))
-                _commit_verified_source_candidates(source_cands_fs, source_seen_fs, f_tag)
+                if source_cands_fs:
+                    _commit_verified_source_candidates(source_cands_fs, source_seen_fs, f_tag)
+                    source_cands_fs.clear()
                 done_fs.write_text(_now_utc() + "\n", encoding="utf-8")
                 last_fs_err = None
                 break

@@ -1612,6 +1612,8 @@ def screen_batch_layer3_foldseek_and_3di(
                     "10",
                     "--max-seqs",
                     "200",
+                    "--split-memory-limit",
+                    "1200M",
                     "--format-output",
                     "query,target,alntmscore,qtmscore,ttmscore,lddt,qcov,tcov",
                     "-v",
