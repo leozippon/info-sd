@@ -883,6 +883,8 @@ def compute_epistasis_step_loss(
     homolog_ids: torch.Tensor | None = None,
     homolog_valid: torch.Tensor | None = None,
     homolog_pre_sampled: bool = False,
+    lr_scale: float = 1.0,
+    in_cooldown: bool | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Execute one training forward + Eq. (2) `1/m_b`-weighted sequence loss + inherited aux heads.
 
@@ -913,6 +915,11 @@ def compute_epistasis_step_loss(
         coords_ncaco=coords_ncaco,
         local_geom=local_geom,
     )
+
+    is_discrete_z1_arch = spec.arch_family in ("sota_prosst_saprot", "sota_dplm2_esm3")
+    # For continuous SE(3) architectures during training, keep `eff_struct_mask = None` so
+    # `SE3FlashKNNReader` executes its tri-state anti-fingerprint 3D dropout (50% pure-seq B_ext=0).
+    eff_struct_mask = struct_mask if (is_discrete_z1_arch or not raw_model.training) else None
 
     # Optional L1 detached all-masked uncertainty weight sg[1 - p_add(s_i)] on m_b < k_b rows
     if cfg.enable_l1_uncertainty_weight and bool((~is_max_k_row_t & mask_t.any(dim=1)).any().item()):
@@ -945,7 +952,7 @@ def compute_epistasis_step_loss(
                         coords_ncaco=eff_ncaco,
                         local_geom=eff_lg,
                         z1_ids=z1_ids,
-                        struct_mask=struct_mask,
+                        struct_mask=eff_struct_mask,
                         homolog_ids=homolog_ids,
                         homolog_valid=homolog_valid,
                         homolog_pre_sampled=True,
@@ -964,7 +971,7 @@ def compute_epistasis_step_loss(
 
     inp_t = torch.where(mask_t, torch.full_like(target_ids, MASK_AA_ID), target_ids)
     eff_z1_in = z1_ids
-    if z1_ids is not None and spec.arch_family in ("sota_prosst_saprot", "sota_dplm2_esm3"):
+    if z1_ids is not None and is_discrete_z1_arch:
         eff_z1_in = torch.where(mask_t, torch.full_like(z1_ids, MASK_Z_ID), z1_ids)
         eff_z1_in = torch.where(valid_mask, eff_z1_in, torch.full_like(eff_z1_in, PAD_Z_ID))
 
@@ -976,7 +983,7 @@ def compute_epistasis_step_loss(
             coords_ncaco=eff_ncaco,
             local_geom=eff_lg,
             z1_ids=eff_z1_in,
-            struct_mask=struct_mask,
+            struct_mask=eff_struct_mask,
             homolog_ids=homolog_ids,
             homolog_valid=homolog_valid,
             homolog_pre_sampled=homolog_pre_sampled,
@@ -1014,6 +1021,19 @@ def compute_epistasis_step_loss(
             metrics["z1_loss_nats"] = float(z_loss.detach().item())
 
     # Inherited lightweight geometry auxiliary head `aux_geom` (prevents top-down geometric erasure!)
+    # Strictly supervise dropped-3D / pure-sequence (`~out.active_3d_input`, B_ext = 0) positions so
+    # `aux_head` & `final_burial_head` maintain pure-sequence geometry rather than reading back SE(3) inputs.
+    eff_lr_scale = max(0.0, min(1.0, float(lr_scale)))
+    eff_in_cooldown = (
+        (eff_lr_scale < 0.999)
+        if in_cooldown is None
+        else (bool(in_cooldown) and (eff_lr_scale < 0.999))
+    )
+    if spec.is_cd_bifurcated_flash2_isd_candidate or spec.is_champion_fusion_isd_candidate:
+        aux_scale = (eff_lr_scale * eff_lr_scale) if eff_in_cooldown else 1.0
+    else:
+        aux_scale = 1.0
+
     gt_ca: torch.Tensor | None = None
     if coords_ncaco is not None and coords_ncaco.shape[2] >= 2:
         gt_ca = coords_ncaco[:, :, 1, :].float()
@@ -1021,8 +1041,13 @@ def compute_epistasis_step_loss(
         gt_ca = coords_xyz.float()
 
     if raw_model.aux_head is not None and gt_ca is not None:
-        has_gt_3d = valid_mask.to(torch.bool) & torch.isfinite(gt_ca).all(dim=-1)
-        if bool(has_gt_3d.any().item()):
+        has_gt_3d = (
+            out.has_gt_3d
+            if out.has_gt_3d is not None
+            else (valid_mask.to(torch.bool) & torch.isfinite(gt_ca).all(dim=-1))
+        )
+        sup_pure_mask = (~out.active_3d_input) if out.active_3d_input is not None else valid_mask
+        if bool((has_gt_3d & sup_pure_mask).any().item()):
             if raw_model.final_burial_head is not None and out.h_mid is not None:
                 c_loss, bur_mid, bur_fin, aux_m = raw_model.aux_head.compute_bifurcated_loss(
                     out.h_mid,
@@ -1030,10 +1055,10 @@ def compute_epistasis_step_loss(
                     raw_model.final_burial_head,
                     gt_ca,
                     has_gt_3d,
-                    supervise_res_mask=valid_mask,
+                    supervise_res_mask=sup_pure_mask,
                     long_range_emphasis=True,
                 )
-                geom_loss = (
+                geom_loss = aux_scale * (
                     float(spec.lambda_contact) * c_loss
                     + float(spec.lambda_burial) * bur_mid
                     + float(spec.lambda_final_burial) * bur_fin
@@ -1044,11 +1069,14 @@ def compute_epistasis_step_loss(
                     h_aux,
                     gt_ca,
                     has_gt_3d,
-                    supervise_res_mask=valid_mask,
+                    supervise_res_mask=sup_pure_mask,
                 )
-                geom_loss = float(spec.lambda_contact) * c_loss + float(spec.lambda_burial) * bur_loss
+                geom_loss = aux_scale * (
+                    float(spec.lambda_contact) * c_loss + float(spec.lambda_burial) * bur_loss
+                )
             total_loss = total_loss + geom_loss
             metrics.update(aux_m)
+            metrics["aux_cooldown_scale"] = float(aux_scale)
 
     if (
         raw_model.flow_head is not None
@@ -3204,6 +3232,14 @@ def predict_isotonic_1d(knot_x: np.ndarray, knot_y: np.ndarray, x_query: np.ndar
     return np.interp(xq, knot_x, knot_y)
 
 
+def _inv_softplus_safe(val: float) -> float:
+    """Overflow-safe inverse softplus `log(exp(v) - 1)` across `(0, +inf)`."""
+    v = max(1.0e-12, float(val))
+    if v > 20.0:
+        return v
+    return math.log(math.expm1(v) + 1.0e-12)
+
+
 def fit_1d_boltzmann_monotonic(
     x: np.ndarray,
     y: np.ndarray,
@@ -3211,45 +3247,75 @@ def fit_1d_boltzmann_monotonic(
     l2_reg: float = 1.0e-3,
     n_steps: int = 80,
 ) -> tuple[float, float, float, float]:
-    """Fit 1D monotonic 2-state Boltzmann curve `g(x) = y_min + (y_max - y_min) / (1 + exp(-(alpha*x - z0)))`."""
-    x_t = torch.as_tensor(np.asarray(x, dtype=np.float64).reshape(-1), dtype=torch.float64)
-    y_t = torch.as_tensor(np.asarray(y, dtype=np.float64).reshape(-1), dtype=torch.float64)
-    if x_t.numel() == 0:
+    """Fit 1D monotonic 2-state Boltzmann curve `g(x) = y_min + (y_max - y_min) / (1 + exp(-(alpha*x - z0)))`.
+
+    Fits in standardized `(x_norm, y_norm)` coordinates and maps back to physical `(x, y)` units so
+    arbitrary raw DMS read-count or FACS fluorescence scales (`span >> 10^3`) never overflow `expm1`.
+    """
+    x_np = np.asarray(x, dtype=np.float64).reshape(-1)
+    y_np = np.asarray(y, dtype=np.float64).reshape(-1)
+    fin = np.isfinite(x_np) & np.isfinite(y_np)
+    x_np = x_np[fin]
+    y_np = y_np[fin]
+    if x_np.size == 0:
         return 0.0, 1.0, 1.0, 0.0
+
+    mu_x = float(np.mean(x_np))
+    std_x = float(np.std(x_np))
+    mu_y = float(np.mean(y_np))
+    std_y = float(np.std(y_np))
+    if x_np.size < 2 or std_y <= 1.0e-12:
+        return mu_y, mu_y + 1.0e-6, 0.0, 0.0
+    if std_x <= 1.0e-12:
+        y_lo_raw = float(np.min(y_np))
+        y_hi_raw = float(np.max(y_np))
+        return y_lo_raw, max(y_lo_raw + 1.0e-6, y_hi_raw), 0.0, 0.0
+
+    x_norm = (x_np - mu_x) / std_x
+    y_norm = (y_np - mu_y) / std_y
+    x_t = torch.as_tensor(x_norm, dtype=torch.float64)
+    y_t = torch.as_tensor(y_norm, dtype=torch.float64)
 
     y_lo = float(y_t.min().item())
     y_hi = float(y_t.max().item())
     span0 = max(1.0e-2, y_hi - y_lo)
 
-    p_ymin = nn.Parameter(torch.tensor(y_lo - 0.05 * span0, dtype=torch.float64))
-    p_raw_span = nn.Parameter(torch.tensor(math.log(math.expm1(1.10 * span0) + 1e-12), dtype=torch.float64))
-    p_raw_alpha = nn.Parameter(torch.tensor(math.log(math.expm1(1.0)), dtype=torch.float64))
-    p_z0 = nn.Parameter(torch.tensor(0.0, dtype=torch.float64))
+    with torch.enable_grad():
+        p_ymin = nn.Parameter(torch.tensor(y_lo - 0.05 * span0, dtype=torch.float64))
+        p_raw_span = nn.Parameter(torch.tensor(_inv_softplus_safe(1.10 * span0), dtype=torch.float64))
+        p_raw_alpha = nn.Parameter(torch.tensor(_inv_softplus_safe(1.0), dtype=torch.float64))
+        p_z0 = nn.Parameter(torch.tensor(0.0, dtype=torch.float64))
 
-    opt = torch.optim.LBFGS(
-        [p_ymin, p_raw_span, p_raw_alpha, p_z0],
-        lr=0.8,
-        max_iter=int(n_steps),
-        line_search_fn="strong_wolfe",
-    )
+        opt = torch.optim.LBFGS(
+            [p_ymin, p_raw_span, p_raw_alpha, p_z0],
+            lr=0.8,
+            max_iter=int(n_steps),
+            line_search_fn="strong_wolfe",
+        )
 
-    def _closure() -> torch.Tensor:
-        opt.zero_grad()
-        span = F.softplus(p_raw_span) + 1.0e-4
-        alpha = F.softplus(p_raw_alpha)
-        z = (alpha * x_t - p_z0).clamp(-40.0, 40.0)
-        pred = p_ymin + span * torch.sigmoid(z)
-        loss = F.mse_loss(pred, y_t) + float(l2_reg) * (alpha * alpha)
-        loss.backward()
-        return loss
+        def _closure() -> torch.Tensor:
+            opt.zero_grad()
+            span = F.softplus(p_raw_span) + 1.0e-4
+            alpha = F.softplus(p_raw_alpha)
+            z = (alpha * x_t - p_z0).clamp(-40.0, 40.0)
+            pred = p_ymin + span * torch.sigmoid(z)
+            loss = F.mse_loss(pred, y_t) + float(l2_reg) * (alpha * alpha)
+            loss.backward()
+            return loss
 
-    opt.step(_closure)
+        opt.step(_closure)
+
     with torch.no_grad():
-        y_min = float(p_ymin.item())
-        y_max = float((p_ymin + F.softplus(p_raw_span) + 1.0e-4).item())
-        alpha_v = float(F.softplus(p_raw_alpha).item())
-        z0_v = float(p_z0.item())
-    return y_min, y_max, alpha_v, z0_v
+        y_min_n = float(p_ymin.item())
+        y_max_n = float((p_ymin + F.softplus(p_raw_span) + 1.0e-4).item())
+        alpha_n = float(F.softplus(p_raw_alpha).item())
+        z0_n = float(p_z0.item())
+
+    y_min = mu_y + std_y * y_min_n
+    y_max = mu_y + std_y * y_max_n
+    alpha_v = alpha_n / std_x
+    z0_v = z0_n + (alpha_n * mu_x / std_x)
+    return float(y_min), float(y_max), float(alpha_v), float(z0_v)
 
 
 def eval_1d_boltzmann_monotonic(

@@ -716,3 +716,108 @@ def test_5_end_to_end_l0_wsd_fork_midtrain_vs_scratch_and_spot_resume(
     pr_receipt = json.loads((pr_dir / "runs" / "test_step1_purerand_toy_champion_l0.json").read_text(encoding="utf-8"))
     assert pr_receipt["status"] == "complete"
     assert "hill_fit_eq2_low_mask" in pr_receipt["summary_metrics"]
+
+
+def test_boltzmann_large_span_no_overflow_and_aux_geom_pure_seq_supervision(
+    tmp_path: Path,
+    mini_hetero_bundle: Path,
+) -> None:
+    """Regression test for:
+      1. `fit_1d_boltzmann_monotonic` / `evaluate_double_mutant_cycles` on large raw FACS/read-count
+         DMS spans (`span >> 709.78`) under `torch.no_grad()` without `expm1` OverflowError;
+      2. `compute_epistasis_step_loss` preserving continuous SE(3) training-time 3D dropout (`50%`
+         `B_ext = 0` pure-seq) even if a caller passes `struct_mask`, supervising `aux_geom` strictly
+         on `~active_3d_input` with cooldown `aux_scale = lr_scale^2`;
+      3. `eval_epistasis_head_to_head.py` incremental disk cache & verified receipt output.
+    """
+    from scripts.capability.epistasis_specialization.eval_epistasis_head_to_head import (
+        main as eval_h2h_main,
+    )
+    from src.capability.epistasis_specialization.protocol import (
+        EpistasisObjectiveConfig,
+        compute_epistasis_step_loss,
+        eval_1d_boltzmann_monotonic,
+        evaluate_double_mutant_cycles,
+        fit_1d_boltzmann_monotonic,
+    )
+    from src.capability.epistasis_specialization.trainer import save_wsd_fork_checkpoint
+
+    # 1. Large-span (0 .. 50,000) 1D Boltzmann & double-mutant cycle fit under `torch.no_grad()`
+    rng = np.random.Generator(np.random.PCG64(20261209))
+    x_s = np.linspace(-6.0, 2.0, 48, dtype=np.float64)
+    y_s = 1000.0 + 49000.0 / (1.0 + np.exp(-(1.2 * x_s + 2.0)))
+    with torch.no_grad():
+        params = fit_1d_boltzmann_monotonic(x_s, y_s)
+        y_hat = eval_1d_boltzmann_monotonic(params, x_s)
+        assert np.all(np.isfinite(y_hat))
+        assert float(np.corrcoef(y_s, y_hat)[0, 1]) > 0.99
+        cyc = evaluate_double_mutant_cycles(
+            y_wt=50000.0,
+            y_single_a=y_s[:24],
+            y_single_b=y_s[24:],
+            y_double_ab=0.5 * (y_s[:24] + y_s[24:]) - 2500.0,
+            delta_e_single_a=x_s[:24],
+            delta_e_single_b=x_s[24:],
+            delta_e_double_total=x_s[:24] + x_s[24:] - 0.5,
+            dead_floor=2000.0,
+            sign_epistasis_tau=500.0,
+        )
+        assert math.isfinite(float(cyc["nonadd_residual_spearman_boltzmann_1d_add"]))
+
+    # 2. Continuous SE(3) `aux_geom` pure-sequence (`~active_3d_input`) supervision & cooldown `aux_scale`
+    spec = build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=512)
+    model = PanModalArenaModel(spec)
+    model.train()
+    bsz, seq_len = 16, 32
+    tgt = torch.randint(0, 20, (bsz, seq_len), dtype=torch.long)
+    val = torch.ones((bsz, seq_len), dtype=torch.bool)
+    ncaco = torch.randn((bsz, seq_len, 4, 3), dtype=torch.float32) * 5.0
+    all_true_sm = torch.ones((bsz, seq_len), dtype=torch.bool)
+
+    loss_cd, metrics_cd = compute_epistasis_step_loss(
+        model,
+        tgt,
+        val,
+        cfg=EpistasisObjectiveConfig(level="L0"),
+        rng=rng,
+        precision="fp32",
+        coords_ncaco=ncaco,
+        struct_mask=all_true_sm,
+        lr_scale=0.5,
+        in_cooldown=True,
+    )
+    assert torch.isfinite(loss_cd)
+    assert metrics_cd.get("aux_cooldown_scale") == pytest.approx(0.25)
+
+    # 3. `eval_epistasis_head_to_head.py` end-to-end + cache hit on `hetero_synthetic`
+    ckpt_p = tmp_path / "toy_l0.wsd_fork.pt"
+    save_wsd_fork_checkpoint(ckpt_p, model, source_run_id="toy_l0", epoch=2, global_step=4)
+    out_json = tmp_path / "h2h_eval.json"
+    argv_h2h = [
+        "--eval-id",
+        "test_h2h_eval_cached",
+        "--pool-type",
+        "hetero_synthetic",
+        "--arch-family",
+        "isd_champion_moe_attnres_se3",
+        "--scale-tier",
+        "toy",
+        "--max-seq-len",
+        "512",
+        "--l0-checkpoint",
+        str(ckpt_p),
+        "--hetero-bundle-dir",
+        str(mini_hetero_bundle),
+        "--max-eval-sequences",
+        "4",
+        "--precision",
+        "fp32",
+        "--device",
+        "cpu",
+        "--out-json",
+        str(out_json),
+    ]
+    assert eval_h2h_main(argv_h2h) == 0
+    assert out_json.is_file() and out_json.with_name("h2h_eval.json.sha256").is_file()
+    # Second invocation exercises verified disk cache hit
+    assert eval_h2h_main(argv_h2h) == 0

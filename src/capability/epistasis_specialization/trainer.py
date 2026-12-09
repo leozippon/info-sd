@@ -913,11 +913,32 @@ def _load_natural_arm_struct_targets(
     bundle_dir: Path,
     arm_id: str,
 ) -> dict[str, np.ndarray] | None:
-    st_path = Path(bundle_dir) / "splits" / f"struct_targets_{arm_id}.npz"
-    if not st_path.is_file():
+    splits_dir = Path(bundle_dir) / "splits"
+    st_path = splits_dir / f"struct_targets_{arm_id}.npz"
+    nc_path = splits_dir / f"coords_ncaco_packed_{arm_id}.npz"
+    z1_path = splits_dir / f"z1_3di_packed_{arm_id}.npz"
+
+    out: dict[str, np.ndarray] = {}
+    if st_path.is_file():
+        with np.load(st_path, allow_pickle=False) as zf:
+            for k in zf.files:
+                out[k] = np.array(zf[k])
+    if nc_path.is_file():
+        with np.load(nc_path, allow_pickle=False) as zf:
+            if "coords_ncaco_flat" in zf.files and "has_coords" in zf.files and "offsets" in zf.files:
+                out["nc_has_coords"] = np.array(zf["has_coords"], dtype=np.bool_)
+                out["nc_offsets"] = np.array(zf["offsets"], dtype=np.int64)
+                out["coords_ncaco_flat"] = np.array(zf["coords_ncaco_flat"])
+                if "coord_mask_flat" in zf.files:
+                    out["coord_mask_flat"] = np.array(zf["coord_mask_flat"], dtype=np.bool_)
+    if "z1_flat" not in out and z1_path.is_file():
+        with np.load(z1_path, allow_pickle=False) as zf:
+            if "z1_tokens_flat" in zf.files and "offsets" in zf.files:
+                out["z1_flat"] = np.array(zf["z1_tokens_flat"], dtype=np.uint8)
+                out["z1_offsets"] = np.array(zf["offsets"], dtype=np.int64)
+    if not out:
         return None
-    with np.load(st_path, allow_pickle=False) as zf:
-        return {k: np.array(zf[k]) for k in zf.files}
+    return out
 
 
 def _slice_natural_batch_struct_tensors(
@@ -926,42 +947,75 @@ def _slice_natural_batch_struct_tensors(
     padded_t: int,
     *,
     device: torch.device,
-) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     if struct_targets is None:
-        return None, None, None
-    has_st = struct_targets["has_struct"]
-    offsets = struct_targets["offsets"]
-    coords_flat = struct_targets["coords_flat"]
+        return None, None, None, None
+
+    has_nc = "coords_ncaco_flat" in struct_targets and "nc_has_coords" in struct_targets
+    has_st_arr = struct_targets.get("has_struct")
+    st_offs = struct_targets.get("offsets")
+    coords_flat = struct_targets.get("coords_flat")
     z1_flat = struct_targets.get("z1_flat")
+    z1_offs = struct_targets.get("z1_offsets", st_offs if st_offs is not None else struct_targets.get("nc_offsets"))
 
     bsz = int(indices.shape[0])
     xyz_np = np.full((bsz, padded_t, 3), np.nan, dtype=np.float32)
+    ncaco_np = np.full((bsz, padded_t, 4, 3), np.nan, dtype=np.float32) if has_nc else None
     sm_np = np.zeros((bsz, padded_t), dtype=np.bool_)
     z1_np = np.full((bsz, padded_t), -1, dtype=np.int64)
-    any_3d = False
+    any_xyz = False
+    any_nc = False
+    any_z1 = False
+
+    nc_has_arr = struct_targets["nc_has_coords"] if has_nc else None
+    nc_offs = struct_targets["nc_offsets"] if has_nc else None
+    nc_flat = struct_targets["coords_ncaco_flat"] if has_nc else None
+    nc_mask_flat = struct_targets.get("coord_mask_flat") if has_nc else None
 
     for r_i, s_idx in enumerate(indices.tolist()):
         idx = int(s_idx)
-        if not bool(has_st[idx]):
-            continue
-        s0, s1 = int(offsets[idx]), int(offsets[idx + 1])
-        ln = min(int(padded_t), max(0, s1 - s0))
-        if ln <= 0:
-            continue
-        c_slice = coords_flat[s0 : s0 + ln].astype(np.float32)
-        fin = np.isfinite(c_slice).all(axis=-1)
-        if np.any(fin):
-            any_3d = True
-            xyz_np[r_i, :ln] = c_slice
-            sm_np[r_i, :ln] = fin
-        if z1_flat is not None:
-            z1_np[r_i, :ln] = z1_flat[s0 : s0 + ln].astype(np.int64)
+        if has_nc and nc_has_arr is not None and nc_offs is not None and nc_flat is not None and ncaco_np is not None:
+            if idx < nc_has_arr.shape[0] and bool(nc_has_arr[idx]):
+                s0, s1 = int(nc_offs[idx]), int(nc_offs[idx + 1])
+                ln = min(int(padded_t), max(0, s1 - s0))
+                if ln > 0:
+                    nc_sl = nc_flat[s0 : s0 + ln].astype(np.float32)
+                    if nc_mask_flat is not None:
+                        m_sl = nc_mask_flat[s0 : s0 + ln].astype(np.bool_)
+                        nc_sl = np.where(m_sl[:, None, None], nc_sl, np.float32(np.nan))
+                    fin_ca = np.isfinite(nc_sl[:, 1, :]).all(axis=-1)
+                    if np.any(fin_ca):
+                        any_nc = True
+                        any_xyz = True
+                        ncaco_np[r_i, :ln] = nc_sl
+                        xyz_np[r_i, :ln] = nc_sl[:, 1, :]
+                        sm_np[r_i, :ln] = fin_ca
 
-    if not any_3d:
-        return None, None, None
+        if (not any_nc or not bool(sm_np[r_i].any())) and has_st_arr is not None and st_offs is not None and coords_flat is not None:
+            if idx < has_st_arr.shape[0] and bool(has_st_arr[idx]):
+                s0, s1 = int(st_offs[idx]), int(st_offs[idx + 1])
+                ln = min(int(padded_t), max(0, s1 - s0))
+                if ln > 0:
+                    c_slice = coords_flat[s0 : s0 + ln].astype(np.float32)
+                    fin = np.isfinite(c_slice).all(axis=-1)
+                    if np.any(fin):
+                        any_xyz = True
+                        xyz_np[r_i, :ln] = c_slice
+                        sm_np[r_i, :ln] = fin
+
+        if z1_flat is not None and z1_offs is not None and idx + 1 < z1_offs.shape[0]:
+            zs0, zs1 = int(z1_offs[idx]), int(z1_offs[idx + 1])
+            zln = min(int(padded_t), max(0, zs1 - zs0))
+            if zln > 0:
+                any_z1 = True
+                z1_np[r_i, :zln] = z1_flat[zs0 : zs0 + zln].astype(np.int64)
+
+    if not any_xyz and not any_nc:
+        return None, None, None, None
     return (
-        torch.from_numpy(xyz_np).to(device=device, dtype=torch.float32),
-        torch.from_numpy(z1_np).to(device=device, dtype=torch.long) if z1_flat is not None else None,
+        torch.from_numpy(xyz_np).to(device=device, dtype=torch.float32) if any_xyz else None,
+        torch.from_numpy(ncaco_np).to(device=device, dtype=torch.float32) if (any_nc and ncaco_np is not None) else None,
+        torch.from_numpy(z1_np).to(device=device, dtype=torch.long) if any_z1 else None,
         torch.from_numpy(sm_np).to(device=device, dtype=torch.bool),
     )
 
@@ -1257,6 +1311,15 @@ def run_epistasis_training(
                     cooldown_fraction=run_spec.cooldown_fraction,
                 )
                 set_optimizer_lr(optimizer, cur_lr, peak_lr=peak_lr)
+                lr_scale = float(cur_lr) / float(max(1.0e-12, peak_lr))
+                if run_spec.lr_schedule == "wsd":
+                    cd_steps = min(
+                        int(round(float(run_spec.cooldown_fraction) * float(total_steps))),
+                        max(0, total_steps - warmup_steps),
+                    )
+                    step_in_cooldown = bool(cd_steps > 0 and global_step > (total_steps - cd_steps))
+                else:
+                    step_in_cooldown = bool(global_step > warmup_steps and lr_scale < 0.999)
                 optimizer.zero_grad(set_to_none=True)
                 accum_loss = 0.0
 
@@ -1314,12 +1377,18 @@ def run_epistasis_training(
                         tgt_t = torch.from_numpy(tok_np).to(device=ctx.device, dtype=torch.long)
                         val_t = torch.from_numpy(val_np).to(device=ctx.device, dtype=torch.bool)
                         if run_spec.model_spec.supports_3d_conditioning:
-                            coords_xyz_t, z1_t, sm_t = _slice_natural_batch_struct_tensors(
+                            coords_xyz_t, coords_ncaco_t, z1_t, raw_sm_t = _slice_natural_batch_struct_tensors(
                                 nat_struct_targets,
                                 my_idxs,
                                 int(tok_np.shape[1]),
                                 device=ctx.device,
                             )
+                            # Only pass explicit `struct_mask` for discrete-Z1 SOTA gatekeepers so continuous
+                            # SE(3) readers execute their training-time tri-state 3D dropout (`50%` B_ext=0).
+                            if run_spec.model_spec.arch_family in ("sota_prosst_saprot", "sota_dplm2_esm3"):
+                                sm_t = raw_sm_t
+                            else:
+                                sm_t = None
                         if homolog_bank is not None and run_spec.model_spec.supports_homolog_conditioning:
                             gks = [str(nat_train_cath[int(i)]) for i in my_idxs.tolist()]
                             hom_ids_t, hom_val_t = homolog_bank.retrieve_batch(
@@ -1350,6 +1419,8 @@ def run_epistasis_training(
                             struct_mask=sm_t,
                             homolog_ids=hom_ids_t,
                             homolog_valid=hom_val_t,
+                            lr_scale=lr_scale,
+                            in_cooldown=step_in_cooldown,
                         )
                         scaled = step_loss / float(grad_accum)
                         scaled.backward()
