@@ -11,7 +11,7 @@ Supports:
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import contextlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -24,6 +24,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -251,8 +252,10 @@ def is_epistasis_run_completed(
     run_id: str,
     *,
     expected_config_sha256: str | None = None,
+    expected_epochs: int | None = None,
+    expected_milestone_epochs: Sequence[int] | None = None,
 ) -> bool:
-    """Return True iff `<runs_dir>/<run_id>.json` matches `.sha256` and has `status == 'complete'`."""
+    """Return True iff `<runs_dir>/<run_id>.json` matches `.sha256`, `status == 'complete'`, and final epoch/milestone completed."""
     json_path = Path(runs_dir) / f"{run_id}.json"
     sha_path = json_path.with_name(f"{json_path.name}.sha256")
     if not (json_path.is_file() and sha_path.is_file()):
@@ -273,7 +276,29 @@ def is_epistasis_run_completed(
                 f"run_id collision detected for {run_id!r}: existing receipt {json_path} records "
                 f"config_sha256={rec_sha} != current config_sha256={expected_config_sha256}."
             )
-    return doc.get("schema") == EPISTASIS_RUN_RECEIPT_SCHEMA and doc.get("status") == "complete"
+    if doc.get("schema") != EPISTASIS_RUN_RECEIPT_SCHEMA or doc.get("status") != "complete":
+        return False
+
+    doc_spec = doc.get("run_spec")
+    req_epochs: int | None = int(expected_epochs) if expected_epochs is not None else None
+    if req_epochs is None and isinstance(doc_spec, Mapping) and doc_spec.get("epochs") is not None:
+        req_epochs = int(doc_spec["epochs"])
+    if req_epochs is not None and int(doc.get("completed_epoch", -1)) != req_epochs:
+        return False
+
+    req_ms: set[int] = set()
+    if expected_milestone_epochs is not None:
+        req_ms = {int(e) for e in expected_milestone_epochs}
+    elif isinstance(doc_spec, Mapping) and isinstance(doc_spec.get("milestone_epochs"), Sequence):
+        req_ms = {int(e) for e in doc_spec["milestone_epochs"]}
+    if req_epochs is not None and req_epochs in req_ms:
+        ms_list = doc.get("milestones")
+        if not isinstance(ms_list, list) or not any(
+            isinstance(m, Mapping) and int(m.get("epoch", -1)) == req_epochs for m in ms_list
+        ):
+            return False
+
+    return True
 
 
 def save_wsd_fork_checkpoint(
@@ -1057,6 +1082,8 @@ def run_epistasis_training(
         runs_dir,
         run_spec.run_id,
         expected_config_sha256=prov["config_sha256"],
+        expected_epochs=int(run_spec.epochs),
+        expected_milestone_epochs=run_spec.milestone_epochs,
     ):
         return json.loads(receipt_path.read_text(encoding="utf-8"))
 
@@ -1183,13 +1210,15 @@ def run_epistasis_training(
         device=ctx.device,
     )
 
-    # Resume from atomic checkpoint if present (supports both epoch-boundary and mid-epoch Spot resume!)
+    # Resume from atomic checkpoint if present (supports epoch-boundary, mid-epoch, and completed-step milestone recovery!)
     start_epoch = 1
     resume_in_progress_epoch = 0
     resume_step_in_epoch = 0
+    resume_completed_ep = 0
     global_step = 0
     milestones: list[dict[str, Any]] = []
     max_delta_cal_observed = 0.0
+    last_loss_val = 0.0
     resumed_from_checkpoint = False
 
     if not force_rerun and ckpt_path.is_file():
@@ -1201,15 +1230,17 @@ def run_epistasis_training(
             completed_ep = int(ckpt.get("completed_epoch", 0))
             in_prog_ep = int(ckpt.get("in_progress_epoch", 0))
             in_prog_step = int(ckpt.get("completed_step_in_epoch", 0))
-            if in_prog_ep > completed_ep and 0 < in_prog_step < steps_per_epoch:
+            resume_completed_ep = completed_ep
+            if in_prog_ep > completed_ep and in_prog_step > 0:
                 start_epoch = in_prog_ep
                 resume_in_progress_epoch = in_prog_ep
-                resume_step_in_epoch = in_prog_step
+                resume_step_in_epoch = min(in_prog_step, steps_per_epoch)
             else:
                 start_epoch = completed_ep + 1
             global_step = int(ckpt.get("global_step", 0))
             milestones = list(ckpt.get("milestones") or [])
             max_delta_cal_observed = float(ckpt.get("max_delta_cal_observed", 0.0))
+            last_loss_val = float(ckpt.get("last_train_loss", 0.0))
             resumed_from_checkpoint = True
 
     # POSIX SIGTERM / SIGINT Spot preemption trap (restored cleanly on exit!)
@@ -1228,6 +1259,9 @@ def run_epistasis_training(
 
     last_ckpt_t = time.monotonic()
     milestone_set = set(run_spec.milestone_epochs)
+
+    def _has_milestone(target_ep: int) -> bool:
+        return any(isinstance(m, Mapping) and int(m.get("epoch", -1)) == int(target_ep) for m in milestones)
 
     def _save_atomic_ckpt(
         *,
@@ -1250,6 +1284,7 @@ def run_epistasis_training(
             "in_progress_epoch": int(in_prog_ep),
             "completed_step_in_epoch": int(step_in_ep),
             "global_step": int(global_step),
+            "last_train_loss": float(last_loss_val),
             "model_state_dict": raw_model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "milestones": milestones,
@@ -1277,7 +1312,71 @@ def run_epistasis_training(
             atomic_write_json_with_sha256(live_path, live_payload)
         last_ckpt_t = time.monotonic()
 
-    last_loss_val = 0.0
+    def _evaluate_and_append_milestone(eval_ep: int) -> None:
+        nonlocal max_delta_cal_observed
+        if run_spec.pool_type == "pure_random":
+            assert pr_dataset is not None
+            ms_rec = evaluate_pure_random_epistasis_milestone(
+                raw_model,
+                pr_dataset,
+                epoch=eval_ep,
+                objective_cfg=run_spec.objective_cfg,
+                batch_size=max(16, per_rank_micro),
+                precision=run_spec.precision,
+                max_eval_sequences=run_spec.max_eval_sequences,
+                eval_seed=run_spec.seed,
+            )
+        elif run_spec.pool_type == "hetero_synthetic":
+            assert hetero_store is not None and hetero_suite is not None
+            ms_rec = evaluate_hetero_epistasis_milestone(
+                raw_model,
+                hetero_store,
+                hetero_suite,
+                epoch=eval_ep,
+                objective_cfg=run_spec.objective_cfg,
+                track=run_spec.eval_track,
+                homolog_bank=homolog_bank,
+                max_eval_sequences=run_spec.max_eval_sequences,
+                batch_size=max(8, per_rank_micro),
+                precision=run_spec.precision,
+                eval_seed=run_spec.seed,
+            )
+        else:
+            assert nat_bundle is not None
+            ms_rec = evaluate_natural_panmodal_milestone(
+                raw_model,
+                nat_bundle,
+                arm_id=run_spec.natural_arm_id,
+                epoch=eval_ep,
+                batch_size=max(8, per_rank_micro),
+                precision=run_spec.precision,
+                train_homolog_bank=homolog_bank,
+                mlm_num_draws=1,
+                eval_seed=run_spec.seed,
+            )
+            nat_ledgers = evaluate_epistasis_ledger_ddp(
+                raw_model,
+                natural_bundle=nat_bundle,
+                track=run_spec.eval_track,
+                homolog_bank=homolog_bank,
+                max_proteins=min(32, int(run_spec.max_eval_sequences)),
+                batch_size=max(8, per_rank_micro),
+                precision=run_spec.precision,
+                evaluate_nonadditive_couplings=False,
+                eval_seed=run_spec.seed,
+            )
+            ms_rec["epistasis_ledgers"] = nat_ledgers["ledgers"]
+            ms_rec["delta_h_epi_patch"] = float(
+                nat_ledgers["ledgers"].get("patch", {}).get("delta_h_epi", 0.0)
+            )
+            ms_rec["delta_h_epi_distal"] = float(
+                nat_ledgers["ledgers"].get("distal", {}).get("delta_h_epi", 0.0)
+            )
+
+        ms_rec["last_train_loss"] = round(float(last_loss_val), 6)
+        ms_rec["global_step"] = int(global_step)
+        max_delta_cal_observed = max(max_delta_cal_observed, float(ms_rec.get("Delta_cal", 0.0)))
+        milestones.append(ms_rec)
     try:
         for epoch in range(start_epoch, int(run_spec.epochs) + 1):
             model.train()
@@ -1448,10 +1547,15 @@ def run_epistasis_training(
 
                 if preempt_requested:
                     is_end_of_ep = (step_in_ep + 1) >= steps_per_epoch
+                    needs_milestone = (epoch in milestone_set) and (not _has_milestone(epoch))
+                    epoch_fully_done = bool(is_end_of_ep and not needs_milestone)
+                    ckpt_completed_ep = epoch if epoch_fully_done else (epoch - 1)
+                    ckpt_in_prog_ep = 0 if epoch_fully_done else epoch
+                    ckpt_step_in_ep = 0 if epoch_fully_done else (step_in_ep + 1)
                     _save_atomic_ckpt(
-                        completed_ep=epoch if is_end_of_ep else (epoch - 1),
-                        in_prog_ep=0 if is_end_of_ep else epoch,
-                        step_in_ep=0 if is_end_of_ep else (step_in_ep + 1),
+                        completed_ep=ckpt_completed_ep,
+                        in_prog_ep=ckpt_in_prog_ep,
+                        step_in_ep=ckpt_step_in_ep,
                         reason="spot_preemption",
                     )
                     preempt_receipt = {
@@ -1465,9 +1569,9 @@ def run_epistasis_training(
                         "run_spec": run_spec.to_dict(),
                         "fork_provenance": fork_provenance,
                         "param_counts": param_counts,
-                        "completed_epoch": int(epoch if is_end_of_ep else (epoch - 1)),
-                        "in_progress_epoch": int(0 if is_end_of_ep else epoch),
-                        "completed_step_in_epoch": int(0 if is_end_of_ep else (step_in_ep + 1)),
+                        "completed_epoch": int(ckpt_completed_ep),
+                        "in_progress_epoch": int(ckpt_in_prog_ep),
+                        "completed_step_in_epoch": int(ckpt_step_in_ep),
                         "global_step": int(global_step),
                         "total_steps": int(total_steps),
                         "milestones": milestones,
@@ -1478,76 +1582,28 @@ def run_epistasis_training(
                     if ctx.rank == 0:
                         assert_no_forbidden_infra_strings(preempt_receipt, label="preempt_receipt")
                         atomic_write_json_with_sha256(receipt_path, preempt_receipt)
+                    if ctx.is_distributed:
+                        dist.barrier()
                     return preempt_receipt
 
             # Milestone evaluation at configured epochs (always includes final epoch!)
-            if epoch in milestone_set:
-                if run_spec.pool_type == "pure_random":
-                    assert pr_dataset is not None
-                    ms_rec = evaluate_pure_random_epistasis_milestone(
-                        raw_model,
-                        pr_dataset,
-                        epoch=epoch,
-                        objective_cfg=run_spec.objective_cfg,
-                        batch_size=max(16, per_rank_micro),
-                        precision=run_spec.precision,
-                        max_eval_sequences=run_spec.max_eval_sequences,
-                        eval_seed=run_spec.seed,
-                    )
-                elif run_spec.pool_type == "hetero_synthetic":
-                    assert hetero_store is not None and hetero_suite is not None
-                    ms_rec = evaluate_hetero_epistasis_milestone(
-                        raw_model,
-                        hetero_store,
-                        hetero_suite,
-                        epoch=epoch,
-                        objective_cfg=run_spec.objective_cfg,
-                        track=run_spec.eval_track,
-                        homolog_bank=homolog_bank,
-                        max_eval_sequences=run_spec.max_eval_sequences,
-                        batch_size=max(8, per_rank_micro),
-                        precision=run_spec.precision,
-                        eval_seed=run_spec.seed,
-                    )
-                else:
-                    assert nat_bundle is not None
-                    ms_rec = evaluate_natural_panmodal_milestone(
-                        raw_model,
-                        nat_bundle,
-                        arm_id=run_spec.natural_arm_id,
-                        epoch=epoch,
-                        batch_size=max(8, per_rank_micro),
-                        precision=run_spec.precision,
-                        train_homolog_bank=homolog_bank,
-                        mlm_num_draws=1,
-                        eval_seed=run_spec.seed,
-                    )
-                    nat_ledgers = evaluate_epistasis_ledger_ddp(
-                        raw_model,
-                        natural_bundle=nat_bundle,
-                        track=run_spec.eval_track,
-                        homolog_bank=homolog_bank,
-                        max_proteins=min(32, int(run_spec.max_eval_sequences)),
-                        batch_size=max(8, per_rank_micro),
-                        precision=run_spec.precision,
-                        evaluate_nonadditive_couplings=False,
-                        eval_seed=run_spec.seed,
-                    )
-                    ms_rec["epistasis_ledgers"] = nat_ledgers["ledgers"]
-                    ms_rec["delta_h_epi_patch"] = float(
-                        nat_ledgers["ledgers"].get("patch", {}).get("delta_h_epi", 0.0)
-                    )
-                    ms_rec["delta_h_epi_distal"] = float(
-                        nat_ledgers["ledgers"].get("distal", {}).get("delta_h_epi", 0.0)
-                    )
-
-                ms_rec["last_train_loss"] = round(float(last_loss_val), 6)
-                ms_rec["global_step"] = int(global_step)
-                max_delta_cal_observed = max(max_delta_cal_observed, float(ms_rec.get("Delta_cal", 0.0)))
-                milestones.append(ms_rec)
+            if epoch in milestone_set and not _has_milestone(epoch):
+                _evaluate_and_append_milestone(epoch)
 
             # Atomic checkpoint at every completed epoch
             _save_atomic_ckpt(completed_ep=epoch, reason="epoch_end")
+
+        # Recovery for checkpoints where `completed_ep >= epochs` (`global_step >= total_steps`)
+        # before the final epoch milestone evaluation ran.
+        final_ep = int(run_spec.epochs)
+        if (
+            not preempt_requested
+            and final_ep in milestone_set
+            and not _has_milestone(final_ep)
+            and (resume_completed_ep >= final_ep or global_step >= total_steps)
+        ):
+            _evaluate_and_append_milestone(final_ep)
+            _save_atomic_ckpt(completed_ep=final_ep, reason="final_milestone_recovery")
     finally:
         signal.signal(signal.SIGTERM, old_sigterm)
         signal.signal(signal.SIGINT, old_sigint)
@@ -1608,6 +1664,8 @@ def run_epistasis_training(
     if ctx.rank == 0:
         assert_no_forbidden_infra_strings(receipt, label="epistasis_run_receipt")
         atomic_write_json_with_sha256(receipt_path, receipt)
+    if ctx.is_distributed:
+        dist.barrier()
     return receipt
 
 

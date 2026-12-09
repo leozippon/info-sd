@@ -33,6 +33,10 @@ from .evaluation import (
     evaluate_three_tier_bits,
     evaluate_unseen_fold_contacts,
 )
+from .heartbeat_watchdog import (
+    DEFAULT_HEARTBEAT_MAX_STALE_SEC,
+    check_live_heartbeat_staleness,
+)
 from .model import VariableLengthProteinTransformer, count_model_parameters
 from .objectives import (
     PackedSequenceStore,
@@ -52,6 +56,7 @@ from .spec import (
 RUN_RECEIPT_SCHEMA = "stage2_supply_demand_run"
 CHECKPOINT_SCHEMA = "stage2_supply_demand_ckpt"
 PREEMPT_EXIT_CODE = 143
+DEFAULT_DDP_TIMEOUT_MINUTES: int = 20
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +100,10 @@ def setup_distributed(device: torch.device | str | None = None) -> DistributedCo
         use_cuda = torch.cuda.is_available() and (
             device is None or torch.device(device).type == "cuda"
         )
-        ddp_timeout_min = max(60, int(os.environ.get("PLM_DDP_TIMEOUT_MINUTES", "240")))
+        ddp_timeout_min = max(
+            1,
+            int(os.environ.get("PLM_DDP_TIMEOUT_MINUTES", str(DEFAULT_DDP_TIMEOUT_MINUTES))),
+        )
         if use_cuda:
             torch.cuda.set_device(local_rank)
             dev = torch.device("cuda", local_rank)

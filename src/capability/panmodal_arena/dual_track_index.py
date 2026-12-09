@@ -32,6 +32,7 @@ from .megacorpus import (
     SequenceMegacorpusShard,
     Struct3DMegacorpusShard,
     decode_tokens_u8,
+    pack_panmodal_items_ffd,
     seq_sha256_bytes32,
 )
 from .spec import PAD_AA_ID
@@ -1412,6 +1413,13 @@ class IndexedPanModalDataset(_TorchDataset[dict[str, Any]]):
         sh = self.seq_shards[loc.shard_index]
         return int(sh.offsets[loc.raw_local_index + 1] - sh.offsets[loc.raw_local_index])
 
+    def get_item_length(self, item_id: int) -> int:
+        iid = int(item_id)
+        if iid >= 0:
+            return self.get_seq_length(iid)
+        idx_3d = self.decode_3d_item_id(iid)
+        return int(self.struct3d_lengths[idx_3d])
+
     def get_seq_family_id(self, seq_item_idx: int) -> int:
         loc = self.index.locate_sequence_sample(int(seq_item_idx))
         sh = self.seq_shards[loc.shard_index]
@@ -1504,6 +1512,29 @@ class IndexedPanModalDataset(_TorchDataset[dict[str, Any]]):
             "family_ids": torch.from_numpy(fam_buf).to(device=dev, dtype=torch.long),
         }
 
+    def collate_packed_batch(
+        self,
+        item_ids: Sequence[int] | np.ndarray,
+        *,
+        pack_max_tokens: int = 4096,
+        max_seq_len: int = 1024,
+        align_multiple: int = 128,
+        pad_aa_id: int = PAD_AA_ID,
+        device: Any = None,
+    ) -> dict[str, Any]:
+        """Pack variable-length 3D + sequence items into document-isolated bins with `<3%` padding waste."""
+        if torch is None:  # pragma: no cover
+            raise RuntimeError("PyTorch is required for IndexedPanModalDataset.collate_packed_batch")
+        rows = [self[int(i)] for i in item_ids]
+        return pack_panmodal_items_ffd(
+            rows,
+            pack_max_tokens=pack_max_tokens,
+            max_seq_len=max_seq_len,
+            align_multiple=align_multiple,
+            pad_aa_id=pad_aa_id,
+            device=device,
+        )
+
 
 # --------------------------------------------------------------------------- #
 # 4. WSD 70%-80% Plateau Bifurcation Plan & Atomic Fork Checkpoint Serialization
@@ -1524,6 +1555,7 @@ class DataStreamCursorState:
     active_index_sha256: str = ""
     rng_seed: int = 20261207
     forked_from_track_a_step: int | None = None
+    realized_tokens_seen: int | None = None
 
     def __post_init__(self) -> None:
         if int(self.epoch) < 0 or int(self.shard_cursor) < 0 or int(self.sample_offset) < 0:
@@ -1533,6 +1565,12 @@ class DataStreamCursorState:
             )
         if int(self.global_step) < 0 or int(self.consumed_tokens) < 0:
             raise ValueError("global_step and consumed_tokens must be >= 0")
+        if self.realized_tokens_seen is None:
+            object.__setattr__(self, "realized_tokens_seen", int(self.consumed_tokens))
+        else:
+            if int(self.realized_tokens_seen) < 0:
+                raise ValueError("realized_tokens_seen must be >= 0")
+            object.__setattr__(self, "realized_tokens_seen", int(self.realized_tokens_seen))
         if self.active_track_id not in (TRACK_A_ID, TRACK_B_ID):
             raise ValueError(f"Unsupported active_track_id {self.active_track_id!r}")
         assert_no_forbidden_infra_strings(self.active_index_relpath, label="active_index_relpath")
@@ -1548,10 +1586,16 @@ class DataStreamCursorState:
         active_index_relpath: str,
         rng_seed: int = 20261207,
         forked_from_track_a_step: int | None = None,
+        realized_tokens_seen: int | None = None,
     ) -> DataStreamCursorState:
         """Compute deterministic `(epoch, shard_cursor, sample_offset)` at `global_step` on `index`."""
         step = int(global_step)
-        consumed_toks = step * int(global_batch_tokens)
+        if realized_tokens_seen is not None:
+            real_toks = int(realized_tokens_seen)
+            consumed_toks = real_toks
+        else:
+            consumed_toks = step * int(global_batch_tokens)
+            real_toks = consumed_toks
         total_seq = index.total_sequences
         if total_seq > 0:
             total_seq_drawn = step * max(1, int(global_batch_samples))
@@ -1581,6 +1625,7 @@ class DataStreamCursorState:
             active_index_sha256=index.index_sha256,
             rng_seed=int(rng_seed),
             forked_from_track_a_step=forked_from_track_a_step,
+            realized_tokens_seen=int(real_toks),
         )
 
     def transition_to_track_b(
@@ -1594,6 +1639,7 @@ class DataStreamCursorState:
         b_sha = track_b_index.index_sha256 if track_b_index is not None else ""
         next_epoch = int(self.epoch) + 1
         eff_seed = int(track_b_rng_seed) if track_b_rng_seed is not None else (int(self.rng_seed) ^ 0x54524B42)
+        real_toks = int(self.consumed_tokens if self.realized_tokens_seen is None else self.realized_tokens_seen)
         return DataStreamCursorState(
             epoch=next_epoch,
             shard_cursor=0,
@@ -1605,15 +1651,18 @@ class DataStreamCursorState:
             active_index_sha256=b_sha,
             rng_seed=eff_seed,
             forked_from_track_a_step=int(self.global_step),
+            realized_tokens_seen=real_toks,
         )
 
     def to_dict(self) -> dict[str, Any]:
+        real_toks = int(self.consumed_tokens if self.realized_tokens_seen is None else self.realized_tokens_seen)
         out = {
             "epoch": int(self.epoch),
             "shard_cursor": int(self.shard_cursor),
             "sample_offset": int(self.sample_offset),
             "global_step": int(self.global_step),
             "consumed_tokens": int(self.consumed_tokens),
+            "realized_tokens_seen": real_toks,
             "active_track_id": self.active_track_id,
             "active_index_relpath": self.active_index_relpath,
             "active_index_sha256": self.active_index_sha256,
@@ -1628,23 +1677,31 @@ class DataStreamCursorState:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DataStreamCursorState:
         raw_fork = data.get("forked_from_track_a_step")
+        raw_realized = data.get("realized_tokens_seen")
+        raw_consumed = data.get("consumed_tokens")
+        if raw_consumed is None:
+            consumed_val = 0 if raw_realized is None else int(raw_realized)
+        else:
+            consumed_val = int(raw_consumed)
+        realized_val = consumed_val if raw_realized is None else int(raw_realized)
         return cls(
             epoch=int(data["epoch"]),
             shard_cursor=int(data["shard_cursor"]),
             sample_offset=int(data["sample_offset"]),
             global_step=int(data["global_step"]),
-            consumed_tokens=int(data["consumed_tokens"]),
+            consumed_tokens=consumed_val,
             active_track_id=str(data["active_track_id"]),
             active_index_relpath=str(data["active_index_relpath"]),
             active_index_sha256=str(data.get("active_index_sha256", "")),
             rng_seed=int(data.get("rng_seed", 20261207)),
             forked_from_track_a_step=None if raw_fork is None else int(raw_fork),
+            realized_tokens_seen=realized_val,
         )
 
 
 @dataclass(frozen=True)
 class Stage3BifurcationSpec:
-    """Configuration contract for Stage-3 WSD (`70%-80%` constant-peak-LR plateau) Track A -> Track B bifurcation."""
+    """Configuration contract for Stage-3 realized-token WSD plateau Track A -> Track B bifurcation."""
 
     total_tokens: int
     global_batch_tokens: int
@@ -1659,25 +1716,48 @@ class Stage3BifurcationSpec:
     track_a_index_relpath: str = TRACK_A_DEFAULT_INDEX_FILENAME
     track_b_index_relpath: str = TRACK_B_DEFAULT_INDEX_FILENAME
     fork_checkpoint_filename: str = WSD_FORK_CHECKPOINT_FILENAME
+    open_ended_wsd_plateau: bool = False
+    warmup_tokens_override: int | None = None
+    cooldown_tokens_override: int | None = None
 
     def __post_init__(self) -> None:
         if int(self.total_tokens) <= 0:
             raise ValueError(f"total_tokens must be > 0, got {self.total_tokens}")
         if int(self.global_batch_tokens) <= 0:
             raise ValueError(f"global_batch_tokens must be > 0, got {self.global_batch_tokens}")
-        if not (0.0 <= float(self.warmup_fraction) < 0.70):
-            raise ValueError(f"warmup_fraction must lie in [0.0, 0.70), got {self.warmup_fraction}")
-        if not (0.70 <= float(self.bifurcation_fraction) <= 0.80):
-            raise ValueError(
-                f"bifurcation_fraction must lie within WSD plateau window [0.70, 0.80], got {self.bifurcation_fraction}"
-            )
-        if not (0.0 < float(self.cooldown_fraction) <= 0.30):
-            raise ValueError(f"cooldown_fraction must lie in (0.0, 0.30], got {self.cooldown_fraction}")
-        if float(self.bifurcation_fraction) > (1.0 - float(self.cooldown_fraction)) + 1e-12:
-            raise ValueError(
-                f"bifurcation_fraction ({self.bifurcation_fraction}) exceeds WSD plateau end "
-                f"1 - cooldown_fraction ({1.0 - float(self.cooldown_fraction):.4f}); fork would fall inside LR decay!"
-            )
+        if self.warmup_tokens_override is not None:
+            if int(self.warmup_tokens_override) < 0 or int(self.warmup_tokens_override) >= int(self.total_tokens):
+                raise ValueError(
+                    f"warmup_tokens_override must lie in [0, total_tokens), got {self.warmup_tokens_override}"
+                )
+        if self.cooldown_tokens_override is not None:
+            if int(self.cooldown_tokens_override) <= 0 or int(self.cooldown_tokens_override) > int(self.total_tokens):
+                raise ValueError(
+                    f"cooldown_tokens_override must lie in (0, total_tokens], got {self.cooldown_tokens_override}"
+                )
+        if not bool(self.open_ended_wsd_plateau):
+            if not (0.0 <= float(self.warmup_fraction) < 0.70):
+                raise ValueError(f"warmup_fraction must lie in [0.0, 0.70), got {self.warmup_fraction}")
+            if not (0.70 <= float(self.bifurcation_fraction) <= 0.80):
+                raise ValueError(
+                    f"bifurcation_fraction must lie within WSD plateau window [0.70, 0.80], got {self.bifurcation_fraction}"
+                )
+            if not (0.0 < float(self.cooldown_fraction) <= 0.30):
+                raise ValueError(f"cooldown_fraction must lie in (0.0, 0.30], got {self.cooldown_fraction}")
+            if self.cooldown_tokens_override is None and (
+                float(self.bifurcation_fraction) > (1.0 - float(self.cooldown_fraction)) + 1e-12
+            ):
+                raise ValueError(
+                    f"bifurcation_fraction ({self.bifurcation_fraction}) exceeds WSD plateau end "
+                    f"1 - cooldown_fraction ({1.0 - float(self.cooldown_fraction):.4f}); fork would fall inside LR decay!"
+                )
+        else:
+            if not (0.0 <= float(self.warmup_fraction) < 0.95):
+                raise ValueError(f"warmup_fraction must lie in [0.0, 0.95), got {self.warmup_fraction}")
+            if not (0.0 < float(self.bifurcation_fraction) < 1.0):
+                raise ValueError(f"bifurcation_fraction must lie in (0.0, 1.0), got {self.bifurcation_fraction}")
+            if not (0.0 < float(self.cooldown_fraction) < 1.0):
+                raise ValueError(f"cooldown_fraction must lie in (0.0, 1.0), got {self.cooldown_fraction}")
         if not (0.0 < float(self.min_lr_ratio) <= 1.0):
             raise ValueError(f"min_lr_ratio must lie in (0.0, 1.0], got {self.min_lr_ratio}")
         if self.track_b_mode not in TRACK_B_BRANCH_MODES:
@@ -1712,9 +1792,51 @@ def compute_wsd_lr_multiplier(
     return float(min_lr_ratio) + (1.0 - float(min_lr_ratio)) * cosine
 
 
+def compute_wsd_token_lr_multiplier(
+    realized_tokens_seen: int,
+    *,
+    total_tokens: int,
+    warmup_tokens: int,
+    cooldown_tokens: int,
+    min_lr_ratio: float = 0.05,
+    open_ended_wsd_plateau: bool = False,
+    cooldown_start_realized_tokens: int | None = None,
+    cooldown_schedule: str = "cosine",
+) -> tuple[float, bool]:
+    """Evaluate `(lr_multiplier, in_cooldown)` strictly from cross-rank summed `realized_tokens_seen`."""
+    tok = max(0, int(realized_tokens_seen))
+    min_r = float(min_lr_ratio)
+
+    def _decay(progress: float) -> float:
+        p = min(1.0, max(0.0, float(progress)))
+        if cooldown_schedule == "linear":
+            return min_r + (1.0 - min_r) * (1.0 - p)
+        cosine = 0.5 * (1.0 + math.cos(math.pi * p))
+        return min_r + (1.0 - min_r) * cosine
+
+    if cooldown_start_realized_tokens is None and int(warmup_tokens) > 0 and tok < int(warmup_tokens):
+        return max(0.0, float(tok) / float(warmup_tokens)), False
+
+    if cooldown_start_realized_tokens is not None:
+        cd_tok = max(1, int(cooldown_tokens))
+        elapsed = tok - int(cooldown_start_realized_tokens)
+        if elapsed <= 0:
+            return 1.0, False
+        return _decay(float(elapsed) / float(cd_tok)), True
+
+    if bool(open_ended_wsd_plateau):
+        return 1.0, False
+
+    plat_end = max(int(warmup_tokens), int(total_tokens) - max(0, int(cooldown_tokens)))
+    if tok <= plat_end or int(cooldown_tokens) <= 0:
+        return 1.0, False
+    prog = float(tok - plat_end) / float(cooldown_tokens)
+    return _decay(prog), True
+
+
 @dataclass(frozen=True)
 class Stage3BifurcationPlan:
-    """Resolved exact integer step schedule & deterministic fork cursor manifest for Stage-3 Track A / Track B."""
+    """Resolved realized-token WSD schedule, step estimates, & deterministic fork cursor manifest for Track A / Track B."""
 
     spec: Stage3BifurcationSpec
     total_steps: int
@@ -1733,6 +1855,19 @@ class Stage3BifurcationPlan:
     track_b_branch_steps: int
     track_a_fork_cursor: DataStreamCursorState
     track_b_entry_cursor: DataStreamCursorState
+    warmup_tokens: int = 0
+    plateau_start_tokens: int = 0
+    plateau_end_tokens: int = 0
+    bifurcation_tokens: int = 0
+    track_a_cooldown_tokens: int = 0
+    track_b_warmup_tokens: int = 0
+    track_b_plateau_adapt_tokens: int = 0
+    track_b_cooldown_tokens: int = 0
+    track_b_branch_tokens: int = 0
+
+    @property
+    def total_tokens(self) -> int:
+        return int(self.spec.total_tokens)
 
     def lr_multiplier_track_a(self, step: int) -> float:
         return compute_wsd_lr_multiplier(
@@ -1760,10 +1895,65 @@ class Stage3BifurcationPlan:
         cosine = 0.5 * (1.0 + math.cos(math.pi * decay_progress))
         return float(self.spec.min_lr_ratio) + (1.0 - float(self.spec.min_lr_ratio)) * cosine
 
+    def lr_multiplier_track_a_tokens(
+        self,
+        realized_tokens_seen: int,
+        *,
+        cooldown_start_realized_tokens: int | None = None,
+        cooldown_schedule: str = "cosine",
+    ) -> tuple[float, bool]:
+        return compute_wsd_token_lr_multiplier(
+            realized_tokens_seen,
+            total_tokens=self.total_tokens,
+            warmup_tokens=self.warmup_tokens,
+            cooldown_tokens=self.track_a_cooldown_tokens,
+            min_lr_ratio=self.spec.min_lr_ratio,
+            open_ended_wsd_plateau=self.spec.open_ended_wsd_plateau,
+            cooldown_start_realized_tokens=cooldown_start_realized_tokens,
+            cooldown_schedule=cooldown_schedule,
+        )
+
+    def lr_multiplier_track_b_tokens(
+        self,
+        branch_realized_tokens_seen: int,
+        *,
+        cooldown_schedule: str = "cosine",
+    ) -> tuple[float, bool]:
+        loc_tok = max(0, min(int(self.track_b_branch_tokens), int(branch_realized_tokens_seen)))
+        if self.spec.track_b_mode == "from_scratch_full_budget":
+            return compute_wsd_token_lr_multiplier(
+                loc_tok,
+                total_tokens=self.track_b_branch_tokens,
+                warmup_tokens=self.track_b_warmup_tokens,
+                cooldown_tokens=self.track_b_cooldown_tokens,
+                min_lr_ratio=self.spec.min_lr_ratio,
+                open_ended_wsd_plateau=False,
+                cooldown_schedule=cooldown_schedule,
+            )
+        if loc_tok <= int(self.track_b_plateau_adapt_tokens) or int(self.track_b_cooldown_tokens) <= 0:
+            return 1.0, False
+        return compute_wsd_token_lr_multiplier(
+            loc_tok,
+            total_tokens=self.track_b_branch_tokens,
+            warmup_tokens=0,
+            cooldown_tokens=self.track_b_cooldown_tokens,
+            min_lr_ratio=self.spec.min_lr_ratio,
+            open_ended_wsd_plateau=False,
+            cooldown_start_realized_tokens=self.track_b_plateau_adapt_tokens,
+            cooldown_schedule=cooldown_schedule,
+        )
+
     def to_dict(self) -> dict[str, Any]:
+        eff_bif_toks = (
+            int(self.bifurcation_tokens)
+            if int(self.bifurcation_tokens) > 0
+            else int(self.bifurcation_step * self.spec.global_batch_tokens)
+        )
         doc = {
             "schema": STAGE3_WSD_BIFURCATION_SCHEMA,
             "created_utc": _now_utc(),
+            "accounting_unit": "realized_non_pad_tokens",
+            "open_ended_wsd_plateau": bool(self.spec.open_ended_wsd_plateau),
             "total_tokens": int(self.spec.total_tokens),
             "global_batch_tokens": int(self.spec.global_batch_tokens),
             "global_batch_samples": int(self.spec.global_batch_samples),
@@ -1772,15 +1962,23 @@ class Stage3BifurcationPlan:
             "cooldown_fraction": float(self.spec.cooldown_fraction),
             "min_lr_ratio": float(self.spec.min_lr_ratio),
             "track_b_mode": self.spec.track_b_mode,
+            "warmup_tokens": int(self.warmup_tokens),
+            "plateau_start_tokens": int(self.plateau_start_tokens),
+            "plateau_end_tokens": int(self.plateau_end_tokens),
+            "bifurcation_tokens": eff_bif_toks,
+            "track_a_cooldown_tokens": int(self.track_a_cooldown_tokens),
+            "track_b_warmup_tokens": int(self.track_b_warmup_tokens),
+            "track_b_plateau_adapt_tokens": int(self.track_b_plateau_adapt_tokens),
+            "track_b_cooldown_tokens": int(self.track_b_cooldown_tokens),
+            "track_b_branch_tokens": int(self.track_b_branch_tokens),
             "total_steps": int(self.total_steps),
             "warmup_steps": int(self.warmup_steps),
             "plateau_start_step": int(self.plateau_start_step),
             "plateau_end_step": int(self.plateau_end_step),
             "bifurcation_step": int(self.bifurcation_step),
-            "bifurcation_tokens": int(self.bifurcation_step * self.spec.global_batch_tokens),
             "lr_multiplier_at_bifurcation": float(self.lr_multiplier_at_bifurcation),
             "is_strictly_inside_wsd_peak_plateau": bool(
-                self.plateau_start_step <= self.bifurcation_step <= self.plateau_end_step
+                self.plateau_start_tokens <= eff_bif_toks <= self.plateau_end_tokens
                 and abs(self.lr_multiplier_at_bifurcation - 1.0) < 1e-12
             ),
             "track_a_post_fork_plateau_steps": int(self.track_a_post_fork_plateau_steps),
@@ -1815,11 +2013,14 @@ def build_wsd_bifurcation_plan(
     track_b_branch_tokens_override: int | None = None,
     global_batch_samples: int = 256,
     seed: int = 20261207,
+    open_ended_wsd_plateau: bool = False,
+    warmup_tokens_override: int | None = None,
+    cooldown_tokens_override: int | None = None,
     track_a_index: DualTrackCorpusIndex | None = None,
     track_b_index: DualTrackCorpusIndex | None = None,
     output_path: Path | str | None = None,
 ) -> Stage3BifurcationPlan:
-    """Compute exact WSD `70%-80%` plateau bifurcation steps and deterministic DataLoader fork cursors."""
+    """Compute realized-token WSD schedule, step estimates, and deterministic DataLoader fork cursors."""
     if spec is None:
         if total_tokens is None or global_batch_tokens is None:
             raise ValueError("Either `spec` or both `total_tokens` and `global_batch_tokens` must be provided")
@@ -1834,68 +2035,150 @@ def build_wsd_bifurcation_plan(
             track_b_branch_tokens_override=track_b_branch_tokens_override,
             global_batch_samples=int(global_batch_samples),
             seed=int(seed),
+            open_ended_wsd_plateau=bool(open_ended_wsd_plateau),
+            warmup_tokens_override=warmup_tokens_override,
+            cooldown_tokens_override=cooldown_tokens_override,
         )
 
     t_toks = int(spec.total_tokens)
     b_toks = int(spec.global_batch_tokens)
-    total_steps = (t_toks + b_toks - 1) // b_toks
-    if total_steps < 10:
+    total_steps = max(1, (t_toks + b_toks - 1) // b_toks)
+    if total_steps < 10 and not bool(spec.open_ended_wsd_plateau):
         raise ValueError(
             f"total_steps={total_steps} is too small for WSD plateau bifurcation (requires >= 10 optimizer steps)"
         )
+    if total_steps < 2:
+        raise ValueError(f"total_steps={total_steps} must be >= 2")
 
-    warmup_steps = int(round(total_steps * float(spec.warmup_fraction)))
-    cooldown_steps = max(1, int(round(total_steps * float(spec.cooldown_fraction))))
+    if spec.warmup_tokens_override is not None:
+        warmup_tokens = int(spec.warmup_tokens_override)
+    elif float(spec.warmup_fraction) > 0.0:
+        warmup_tokens = min(
+            max(0, t_toks - 1),
+            max(min(b_toks, t_toks - 1), int(round(float(spec.warmup_fraction) * float(t_toks)))),
+        )
+    else:
+        warmup_tokens = 0
+
+    if spec.cooldown_tokens_override is not None:
+        cooldown_tokens = int(spec.cooldown_tokens_override)
+    else:
+        cooldown_tokens = max(
+            min(b_toks, t_toks),
+            int(round(float(spec.cooldown_fraction) * float(t_toks))),
+        )
+
+    plateau_start_tokens = warmup_tokens
+    plateau_end_tokens = t_toks - cooldown_tokens
+    if plateau_end_tokens < plateau_start_tokens:
+        raise ValueError(
+            f"warmup_tokens ({warmup_tokens}) + cooldown_tokens ({cooldown_tokens}) exceeds total_tokens ({t_toks})"
+        )
+
+    if bool(spec.open_ended_wsd_plateau):
+        bifurcation_tokens = plateau_end_tokens
+    else:
+        bifurcation_tokens = int(round(float(spec.bifurcation_fraction) * float(t_toks)))
+        if not (plateau_start_tokens <= bifurcation_tokens <= plateau_end_tokens) or bifurcation_tokens <= 0:
+            raise ValueError(
+                f"bifurcation_tokens={bifurcation_tokens} falls outside WSD constant-LR plateau "
+                f"[{plateau_start_tokens}, {plateau_end_tokens}] (total_tokens={t_toks})"
+            )
+        if warmup_tokens > 0 and bifurcation_tokens <= warmup_tokens:
+            raise ValueError(
+                f"bifurcation_tokens={bifurcation_tokens} must be strictly after warmup_tokens={warmup_tokens}"
+            )
+
+    warmup_steps = int(round(float(warmup_tokens) / float(b_toks))) if warmup_tokens > 0 else 0
+    if warmup_tokens > 0 and warmup_steps == 0:
+        warmup_steps = 1
+    cooldown_steps = max(1, int(round(float(cooldown_tokens) / float(b_toks))))
     plateau_start = warmup_steps
-    plateau_end = total_steps - cooldown_steps
-    bifurcation_step = int(round(total_steps * float(spec.bifurcation_fraction)))
+    plateau_end = max(plateau_start, total_steps - cooldown_steps)
+    bifurcation_step = min(plateau_end, max(max(1, plateau_start), int(round(float(bifurcation_tokens) / float(b_toks)))))
 
-    if not (plateau_start <= bifurcation_step <= plateau_end) or bifurcation_step <= 0 or bifurcation_step >= total_steps:
-        raise ValueError(
-            f"bifurcation_step={bifurcation_step} falls outside WSD constant-LR plateau "
-            f"[{plateau_start}, {plateau_end}] (total_steps={total_steps})"
-        )
-    if warmup_steps > 0 and bifurcation_step <= warmup_steps:
-        raise ValueError(
-            f"bifurcation_step={bifurcation_step} must be strictly after warmup_steps={warmup_steps}"
-        )
+    if not bool(spec.open_ended_wsd_plateau):
+        if not (plateau_start <= bifurcation_step <= plateau_end) or bifurcation_step <= 0 or bifurcation_step >= total_steps:
+            raise ValueError(
+                f"bifurcation_step={bifurcation_step} falls outside WSD constant-LR plateau "
+                f"[{plateau_start}, {plateau_end}] (total_steps={total_steps})"
+            )
+        if warmup_steps > 0 and bifurcation_step <= warmup_steps:
+            raise ValueError(
+                f"bifurcation_step={bifurcation_step} must be strictly after warmup_steps={warmup_steps}"
+            )
 
-    lr_mult_at_fork = compute_wsd_lr_multiplier(
-        bifurcation_step,
-        total_steps=total_steps,
-        warmup_steps=warmup_steps,
-        cooldown_steps=cooldown_steps,
+    lr_mult_at_fork, in_cd_at_fork = compute_wsd_token_lr_multiplier(
+        bifurcation_tokens,
+        total_tokens=t_toks,
+        warmup_tokens=warmup_tokens,
+        cooldown_tokens=cooldown_tokens,
         min_lr_ratio=spec.min_lr_ratio,
+        open_ended_wsd_plateau=spec.open_ended_wsd_plateau,
     )
-    if abs(lr_mult_at_fork - 1.0) > 1e-12:
+    if in_cd_at_fork or abs(lr_mult_at_fork - 1.0) > 1e-12:
         raise RuntimeError(
-            f"Internal WSD invariant violated: lr_multiplier at bifurcation_step={bifurcation_step} is {lr_mult_at_fork} != 1.0"
+            f"Internal WSD invariant violated: lr_multiplier at bifurcation_tokens={bifurcation_tokens} is {lr_mult_at_fork} != 1.0"
         )
 
-    track_a_post_fork_plateau = plateau_end - bifurcation_step
-    track_a_remaining = total_steps - bifurcation_step
+    track_a_post_fork_plateau = max(0, plateau_end - bifurcation_step)
+    track_a_remaining = max(1, total_steps - bifurcation_step)
 
     if spec.track_b_mode == "fork_from_track_a_wsd_plateau":
         track_b_start_step = bifurcation_step
         track_b_warmup = 0
+        tb_warmup_tokens = 0
         if spec.track_b_branch_tokens_override is not None:
-            tb_branch_steps = max(1, (int(spec.track_b_branch_tokens_override) + b_toks - 1) // b_toks)
+            tb_branch_tokens = int(spec.track_b_branch_tokens_override)
+            tb_cooldown_tokens = min(tb_branch_tokens, cooldown_tokens)
+            tb_branch_steps = max(1, (tb_branch_tokens + b_toks - 1) // b_toks)
+            tb_cooldown = min(tb_branch_steps, cooldown_steps)
+        elif bool(spec.open_ended_wsd_plateau):
+            default_adapt_tokens = max(b_toks, int(round(0.05 * float(t_toks))))
+            tb_cooldown_tokens = cooldown_tokens
+            tb_branch_tokens = default_adapt_tokens + tb_cooldown_tokens
+            tb_branch_steps = max(1, (tb_branch_tokens + b_toks - 1) // b_toks)
             tb_cooldown = min(tb_branch_steps, cooldown_steps)
         else:
+            tb_branch_tokens = max(1, t_toks - bifurcation_tokens)
+            tb_cooldown_tokens = min(tb_branch_tokens, cooldown_tokens)
             tb_branch_steps = track_a_remaining
-            tb_cooldown = cooldown_steps
-        tb_plateau_adapt = tb_branch_steps - tb_cooldown
+            tb_cooldown = min(tb_branch_steps, cooldown_steps)
+        tb_plateau_adapt_tokens = max(0, tb_branch_tokens - tb_cooldown_tokens)
+        tb_plateau_adapt = max(0, tb_branch_steps - tb_cooldown)
     else:
         track_b_start_step = 0
         if spec.track_b_branch_tokens_override is not None:
-            tb_branch_steps = max(10, (int(spec.track_b_branch_tokens_override) + b_toks - 1) // b_toks)
+            tb_branch_tokens = int(spec.track_b_branch_tokens_override)
+            tb_branch_steps = max(2 if spec.open_ended_wsd_plateau else 10, (tb_branch_tokens + b_toks - 1) // b_toks)
+            tb_warmup_tokens = (
+                int(spec.warmup_tokens_override)
+                if spec.warmup_tokens_override is not None
+                else (
+                    min(
+                        max(0, tb_branch_tokens - 1),
+                        max(min(b_toks, tb_branch_tokens - 1), int(round(float(spec.warmup_fraction) * float(tb_branch_tokens)))),
+                    )
+                    if float(spec.warmup_fraction) > 0.0
+                    else 0
+                )
+            )
+            tb_cooldown_tokens = (
+                min(tb_branch_tokens, int(spec.cooldown_tokens_override))
+                if spec.cooldown_tokens_override is not None
+                else max(min(b_toks, tb_branch_tokens), int(round(float(spec.cooldown_fraction) * float(tb_branch_tokens))))
+            )
             track_b_warmup = int(round(tb_branch_steps * float(spec.warmup_fraction)))
             tb_cooldown = max(1, int(round(tb_branch_steps * float(spec.cooldown_fraction))))
         else:
+            tb_branch_tokens = t_toks
+            tb_warmup_tokens = warmup_tokens
+            tb_cooldown_tokens = cooldown_tokens
             tb_branch_steps = total_steps
             track_b_warmup = warmup_steps
             tb_cooldown = cooldown_steps
-        tb_plateau_adapt = tb_branch_steps - track_b_warmup - tb_cooldown
+        tb_plateau_adapt_tokens = max(0, tb_branch_tokens - tb_warmup_tokens - tb_cooldown_tokens)
+        tb_plateau_adapt = max(0, tb_branch_steps - track_b_warmup - tb_cooldown)
 
     if track_a_index is not None:
         a_cursor = DataStreamCursorState.derive_from_index(
@@ -1905,6 +2188,7 @@ def build_wsd_bifurcation_plan(
             global_batch_samples=spec.global_batch_samples,
             active_index_relpath=spec.track_a_index_relpath,
             rng_seed=spec.seed,
+            realized_tokens_seen=bifurcation_tokens,
         )
     else:
         a_cursor = DataStreamCursorState(
@@ -1912,10 +2196,11 @@ def build_wsd_bifurcation_plan(
             shard_cursor=0,
             sample_offset=bifurcation_step * int(spec.global_batch_samples),
             global_step=bifurcation_step,
-            consumed_tokens=bifurcation_step * b_toks,
+            consumed_tokens=bifurcation_tokens,
             active_track_id=TRACK_A_ID,
             active_index_relpath=spec.track_a_index_relpath,
             rng_seed=spec.seed,
+            realized_tokens_seen=bifurcation_tokens,
         )
 
     if spec.track_b_mode == "fork_from_track_a_wsd_plateau":
@@ -1935,6 +2220,7 @@ def build_wsd_bifurcation_plan(
             active_index_sha256=track_b_index.index_sha256 if track_b_index is not None else "",
             rng_seed=int(spec.seed) ^ 0x54524B42,
             forked_from_track_a_step=None,
+            realized_tokens_seen=0,
         )
 
     plan = Stage3BifurcationPlan(
@@ -1955,6 +2241,15 @@ def build_wsd_bifurcation_plan(
         track_b_branch_steps=tb_branch_steps,
         track_a_fork_cursor=a_cursor,
         track_b_entry_cursor=b_cursor,
+        warmup_tokens=warmup_tokens,
+        plateau_start_tokens=plateau_start_tokens,
+        plateau_end_tokens=plateau_end_tokens,
+        bifurcation_tokens=bifurcation_tokens,
+        track_a_cooldown_tokens=cooldown_tokens,
+        track_b_warmup_tokens=tb_warmup_tokens,
+        track_b_plateau_adapt_tokens=tb_plateau_adapt_tokens,
+        track_b_cooldown_tokens=tb_cooldown_tokens,
+        track_b_branch_tokens=tb_branch_tokens,
     )
     if output_path is not None:
         atomic_write_json_with_sha256(Path(output_path), plan.to_dict())
@@ -1976,7 +2271,6 @@ def save_atomic_wsd_bifurcation_fork_checkpoint(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     ckpt_path = out_dir / plan.spec.fork_checkpoint_filename
-    sha_path = Path(f"{ckpt_path}.sha256")
     manifest_path = out_dir / WSD_FORK_MANIFEST_FILENAME
 
     if ckpt_path.exists() and not allow_overwrite:
@@ -1996,35 +2290,31 @@ def save_atomic_wsd_bifurcation_fork_checkpoint(
             }
         )
 
+    actual_bif_step = int(eff_a_cursor.global_step)
+    actual_bif_tokens = int(
+        eff_a_cursor.consumed_tokens
+        if eff_a_cursor.realized_tokens_seen is None
+        else eff_a_cursor.realized_tokens_seen
+    )
+    actual_lr_mult = float(state_payload.get("lr_multiplier_at_fork", plan.lr_multiplier_at_bifurcation))
+
     wrapped_payload = {
         **dict(state_payload),
         "wsd_bifurcation": {
             "schema": STAGE3_FORK_CHECKPOINT_MANIFEST_SCHEMA,
-            "bifurcation_step": int(plan.bifurcation_step),
-            "lr_multiplier_at_bifurcation": float(plan.lr_multiplier_at_bifurcation),
+            "bifurcation_step": actual_bif_step,
+            "bifurcation_realized_tokens": actual_bif_tokens,
+            "lr_multiplier_at_bifurcation": actual_lr_mult,
             "track_a_fork_cursor": eff_a_cursor.to_dict(),
             "track_b_entry_cursor": eff_b_cursor.to_dict(),
             "plan": plan.to_dict(),
         },
     }
 
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{ckpt_path.name}.tmp_", dir=str(out_dir))
-    os.close(fd)
-    tmp_p = Path(tmp_name)
-    try:
-        torch.save(wrapped_payload, tmp_p)
-        with tmp_p.open("rb") as fh:
-            os.fsync(fh.fileno())
-        ckpt_sha = sha256_file(tmp_p)
-        ckpt_size = int(tmp_p.stat().st_size)
-        os.replace(tmp_p, ckpt_path)
-    except BaseException:
-        tmp_p.unlink(missing_ok=True)
-        raise
+    from .training import atomic_torch_save_streaming_sha256
 
-    sha_tmp = out_dir / f".{sha_path.name}.tmp_{os.getpid()}"
-    sha_tmp.write_text(f"{ckpt_sha}  {ckpt_path.name}\n", encoding="utf-8")
-    os.replace(sha_tmp, sha_path)
+    ckpt_sha = atomic_torch_save_streaming_sha256(ckpt_path, wrapped_payload)
+    ckpt_size = int(ckpt_path.stat().st_size)
 
     fork_manifest = {
         "schema": STAGE3_FORK_CHECKPOINT_MANIFEST_SCHEMA,
@@ -2032,8 +2322,9 @@ def save_atomic_wsd_bifurcation_fork_checkpoint(
         "checkpoint_file": ckpt_path.name,
         "checkpoint_size_bytes": ckpt_size,
         "checkpoint_sha256": ckpt_sha,
-        "bifurcation_step": int(plan.bifurcation_step),
-        "lr_multiplier_at_bifurcation": float(plan.lr_multiplier_at_bifurcation),
+        "bifurcation_step": actual_bif_step,
+        "bifurcation_realized_tokens": actual_bif_tokens,
+        "lr_multiplier_at_bifurcation": actual_lr_mult,
         "source_index_relpath": plan.spec.track_a_index_relpath,
         "target_track_b_index_relpath": plan.spec.track_b_index_relpath,
         "track_a_fork_cursor": eff_a_cursor.to_dict(),
@@ -2109,6 +2400,7 @@ __all__ = [
     "build_track_b_open_comparable_index",
     "build_wsd_bifurcation_plan",
     "compute_wsd_lr_multiplier",
+    "compute_wsd_token_lr_multiplier",
     "load_and_verify_shard_manifest",
     "load_holdout_sha256_sets",
     "load_verified_wsd_bifurcation_fork_checkpoint",

@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""Data-Driven Eq. (4) Single-Shot Champion Selection & Parameter Sizing CLI (`s3_5_calibration_and_sizing.json`).
+"""Data-Driven Eq. (4) Single-Shot Champion Selection & Constant-Free Prequential MDL Sizing CLI (`s3_5_calibration_and_sizing.json`).
 
 Reads:
   1. Step-1 `sat3600` (`>= 3,600` epochs) pure-random receipts (`c_inf_per_p_total`, `E_mem_epochs`).
   2. Step-1 `synthetic_gt_100m` & `synthetic_gt_hetero` receipts.
   3. Step-2 natural pan-modal `M500 / M1000 / M2000` receipts (`delta_h_univ_cal`, `delta_h_spec_cal`,
      `b_ext_3d_cal`, `b_ext_homolog_cal`, `Delta_cal`, `ddg_unseen_spearman`, `lr_contact_p_at_l`,
-     `final_burial_r2`, `erasure_drop`).
+     `final_burial_r2`, `erasure_drop`) + exact non-padding subset token counts from `Stage2Bundle`.
   4. Stage-3 zero-copy dual-track indices (`track_a_zero_leakage_index.json` &
-     `track_b_open_comparable_index.json`).
+     `track_b_open_comparable_index.json`) and/or megacorpus `family_id.bin` memmaps.
 
 Performs:
   - Transparent per-endpoint comparison of `isd_champion_moe_attnres_se3` vs
     `isd_champion_moe_engram_attnres_se3` (zero composite sum scores, strict `Delta_cal <= 0.25` gate)
     and locks the single winning Champion family.
-  - Sublinear superfamily demand fit `K_spec(M) ~ M^alpha` across `M in {500, 1000, 2000}` and
-    extrapolation to the Stage-3 megacorpus (`K_useful = K_univ + K_spec(M_full)`).
+  - Direct `M_full` extraction from megacorpus `family_id.bin` union or dual-track index composition
+    (recording `"m_full_source"` transparently).
+  - Empirical-constant-free Rissanen / Blier-Ollivier Prequential (Online) MDL excess codelength
+    (`compute_prequential_mdl_demand_bits`) in strict `bits`, sublinear superfamily power-law fit
+    `K_spec^{preq_mdl}(M) ~ M^alpha` across `M in {500, 1000, 2000}`, extrapolation to real `M_full`,
+    and side-by-side cross-validation against `S3.4` saturated 350M subset scaling.
   - Eq. (4) parameter sizing `P* = [K_useful - B_ext]_+ / c_inf` under both pure-sequence (`B_ext = 0`)
     and pan-modal conditioned (`B_ext > 0`) regimes via `solve_arena_scale`, emitting
     `s3_5_calibration_and_sizing.json` (+ `.sha256`).
@@ -42,13 +46,23 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.capability.panmodal_arena.build_stage3_dual_track_index import (  # noqa: E402
+    count_index_distinct_annotated_families,
+)
 from scripts.capability.panmodal_arena.summarize_step1_arena import (  # noqa: E402
+    EQ3_E_MEM_SOURCE_POOL,
+    EQ3_W_DEFINITION,
     SAT3600_MIN_EPOCHS,
     load_verified_arena_receipts,
+    resolve_e_gen_source_pool,
 )
 from src.capability.panmodal_arena.dual_track_index import (  # noqa: E402
+    SEQ_BASE_DIRNAME,
+    SEQ_COMPLEMENT_DIRNAME,
     STAGE3_TRACK_A_INDEX_SCHEMA,
     STAGE3_TRACK_B_INDEX_SCHEMA,
+    STRUCT3D_BASE_DIRNAME,
+    STRUCT3D_COMPLEMENT_DIRNAME,
     TRACK_A_DEFAULT_INDEX_FILENAME,
     TRACK_A_ID,
     TRACK_B_DEFAULT_INDEX_FILENAME,
@@ -63,6 +77,7 @@ from src.capability.panmodal_arena.megacorpus import enforce_cpu_only_worker_lim
 from src.capability.panmodal_arena.spec import (  # noqa: E402
     BIFURCATED_ENGRAM_FRACTION,
     CHAMPION_ISD_CANDIDATE_FAMILIES,
+    LOG2_20,
     ONLINE_DELTA_CAL_GUARDRAIL,
     ArenaModelSpec,
     assert_no_forbidden_infra_strings,
@@ -76,6 +91,7 @@ from src.capability.supply_demand.corpus import atomic_write_json_with_sha256, s
 
 S3_5_SIZING_SCHEMA: str = "s3_5_calibration_and_sizing"
 DEFAULT_S3_5_ROOT = Path("output/canonical/s3_5_panmodal_flagship")
+DEFAULT_S3_4_NATURAL_BUNDLE_REL = Path("output/canonical/s3_4_nextgen_sweetspot/s3_4_expanded_bundle")
 CANONICAL_PRODUCTION_TIERS: tuple[str, ...] = ("350m_iso_active", "650m_iso_active", "1000m_iso_active")
 
 
@@ -111,6 +127,14 @@ def _is_hetero_synthetic_receipt(rec: Mapping[str, Any]) -> bool:
     return "hetero" in track_tag or "hetero" in bench_tag or "hetero" in rid
 
 
+def _is_wsdfork_natural_receipt(rec: Mapping[str, Any]) -> bool:
+    rspec = rec.get("run_spec") or {}
+    tags = rspec.get("extra_tags") or {}
+    track_tag = str(tags.get("arena_track", "")).lower()
+    rid = str(rec.get("run_id", "")).lower()
+    return "wsdfork" in track_tag or "wsdfork" in rid
+
+
 def _load_verified_json_doc(path: Path, *, expected_schema: str | None = None) -> tuple[dict[str, Any], str]:
     p = Path(path)
     if not p.is_file():
@@ -129,7 +153,629 @@ def _load_verified_json_doc(path: Path, *, expected_schema: str | None = None) -
     return doc, digest
 
 
-def _extract_milestone_summary(rec: Mapping[str, Any], *, e_mem_epochs: float | None = None) -> dict[str, Any]:
+# --------------------------------------------------------------------------- #
+# 1. Direct M_full Extraction from MegaCorpus / Dual-Track Index
+# --------------------------------------------------------------------------- #
+
+
+def _scan_directory_family_id_union(megacorpus_dir: Path) -> tuple[int, int]:
+    """Scan all shard subdirectories under `megacorpus_dir` for unique non-zero `uint32` `family_ids`."""
+    shard_dirs: list[Path] = []
+    for sub_name in (
+        SEQ_BASE_DIRNAME,
+        STRUCT3D_BASE_DIRNAME,
+        SEQ_COMPLEMENT_DIRNAME,
+        STRUCT3D_COMPLEMENT_DIRNAME,
+    ):
+        sub_p = megacorpus_dir / sub_name
+        if sub_p.is_dir():
+            shard_dirs.extend(sorted(d for d in sub_p.iterdir() if d.is_dir() and not d.name.startswith(".")))
+    if not shard_dirs and any((megacorpus_dir / fn).is_file() for fn in ("family_id.bin", "family_ids.bin")):
+        shard_dirs = [megacorpus_dir]
+
+    uniq = np.zeros((0,), dtype=np.uint32)
+    n_scanned = 0
+    for s_dir in shard_dirs:
+        fid_p: Path | None = None
+        for cand in (s_dir / "family_id.bin", s_dir / "family_ids.bin"):
+            if cand.is_file():
+                fid_p = cand
+                break
+        if fid_p is None:
+            continue
+        sz = int(fid_p.stat().st_size)
+        if sz <= 0 or (sz % 4) != 0:
+            continue
+        mm = np.memmap(fid_p, dtype=np.uint32, mode="r", shape=(sz // 4,))
+        nz = np.asarray(mm, dtype=np.uint32)
+        nz = nz[nz > 0]
+        if nz.size > 0:
+            uniq = np.union1d(uniq, np.unique(nz))
+        n_scanned += 1
+    return int(uniq.size), int(n_scanned)
+
+
+def resolve_real_m_full_from_megacorpus(
+    track_index_doc: Mapping[str, Any] | None = None,
+    megacorpus_dir: Path | str | None = None,
+    fallback_m_full: int | None = None,
+    *,
+    index_base_dir: Path | str | None = None,
+    natural_bundle_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Resolve exact `M_full` from dual-track index composition, local `family_id.bin` union, or explicit CLI.
+
+    Resolution precedence:
+      1. Explicit `n_distinct_annotated_families` in `track_index_doc` (or `track_index_doc["composition"]`)
+         -> `"m_full_source": "index_manifest_composition"`.
+      2. Direct `uint32` `family_id.bin` / `family_ids.bin` memmap union across indexed `seq_shards` +
+         `struct3d_shards` (excluding deduplication-dropped local indices) when shard directories are
+         accessible under `megacorpus_dir` or `index_base_dir`
+         -> `"m_full_source": "exact_megacorpus_family_id_union"`.
+      3. Direct `megacorpus_dir` shard scan or `build_progress.json` / shard manifest count
+         -> `"m_full_source": "exact_megacorpus_family_id_union"` or `"index_manifest_composition"`.
+      4. Explicit `fallback_m_full` (`--m-full`)
+         -> `"m_full_source": "cli_explicit"`.
+      5. Measured `m_full_effective_families` in `natural_bundle_dir / "bundle_manifest.json"`
+         -> `"m_full_source": "natural_bundle_manifest"`.
+    """
+    if isinstance(track_index_doc, Mapping):
+        comp = track_index_doc.get("composition")
+        for candidate_val in (
+            track_index_doc.get("n_distinct_annotated_families"),
+            comp.get("n_distinct_annotated_families") if isinstance(comp, Mapping) else None,
+        ):
+            if candidate_val is not None and int(candidate_val) > 0:
+                return {
+                    "m_full": int(candidate_val),
+                    "m_full_source": "index_manifest_composition",
+                }
+
+        candidate_roots: list[Path] = []
+        if megacorpus_dir is not None and Path(megacorpus_dir).is_dir():
+            candidate_roots.append(Path(megacorpus_dir).resolve())
+        if index_base_dir is not None and Path(index_base_dir).is_dir():
+            ib = Path(index_base_dir).resolve()
+            if ib not in candidate_roots:
+                candidate_roots.append(ib)
+
+        seq_entries = list(track_index_doc.get("seq_shards") or ())
+        s3d_entries = list(track_index_doc.get("struct3d_shards") or ())
+        if (seq_entries or s3d_entries) and candidate_roots:
+            eff_ib = Path(index_base_dir).resolve() if index_base_dir is not None else candidate_roots[0]
+            comp_root = candidate_roots[1] if len(candidate_roots) > 1 else None
+            counts = count_index_distinct_annotated_families(
+                track_index_doc,
+                megacorpus_root=candidate_roots[0],
+                complement_root=comp_root,
+                index_base_dir=eff_ib,
+            )
+            if counts["n_distinct_annotated_families"] > 0:
+                return {
+                    "m_full": int(counts["n_distinct_annotated_families"]),
+                    "m_full_source": "exact_megacorpus_family_id_union",
+                    **counts,
+                }
+
+    if megacorpus_dir is not None and Path(megacorpus_dir).is_dir():
+        m_dir = Path(megacorpus_dir).resolve()
+        n_uniq, n_scanned = _scan_directory_family_id_union(m_dir)
+        if n_scanned > 0 and n_uniq > 0:
+            return {
+                "m_full": int(n_uniq),
+                "m_full_source": "exact_megacorpus_family_id_union",
+                "n_shards_scanned": int(n_scanned),
+            }
+        prog_p = m_dir / "build_progress.json"
+        if prog_p.is_file():
+            try:
+                prog_doc = json.loads(prog_p.read_text(encoding="utf-8"))
+                for key in ("n_distinct_annotated_families", "m_full_effective_families"):
+                    if prog_doc.get(key) is not None and int(prog_doc[key]) > 0:
+                        return {
+                            "m_full": int(prog_doc[key]),
+                            "m_full_source": "index_manifest_composition",
+                        }
+            except Exception:
+                pass
+
+    if fallback_m_full is not None and int(fallback_m_full) > 0:
+        return {
+            "m_full": int(fallback_m_full),
+            "m_full_source": "cli_explicit",
+        }
+
+    if natural_bundle_dir is not None:
+        bm_p = Path(natural_bundle_dir) / "bundle_manifest.json"
+        if bm_p.is_file():
+            bdoc = json.loads(bm_p.read_text(encoding="utf-8"))
+            mf_eff = bdoc.get("m_full_effective_families")
+            if mf_eff is not None and int(mf_eff) > 0:
+                return {
+                    "m_full": int(mf_eff),
+                    "m_full_source": "natural_bundle_manifest",
+                }
+
+    raise ValueError(
+        "Cannot resolve M_full: neither track_index_doc composition, accessible megacorpus family_id.bin shards, "
+        "natural bundle_manifest.json, nor explicit --m-full / fallback_m_full was provided."
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 2. Constant-Free Rissanen / Blier-Ollivier Prequential (Online) MDL Demand
+# --------------------------------------------------------------------------- #
+
+
+def _auto_locate_natural_bundle_dir(natural_bundle_dir: Path | str | None = None) -> Path | None:
+    if natural_bundle_dir is not None:
+        p = Path(natural_bundle_dir)
+        return p if p.is_dir() else None
+    default_p = REPO_ROOT / DEFAULT_S3_4_NATURAL_BUNDLE_REL
+    if default_p.is_dir():
+        return default_p
+    return None
+
+
+def resolve_natural_arm_real_tokens(
+    arm_id: str,
+    *,
+    natural_bundle_dir: Path | str | None = None,
+    receipt: Mapping[str, Any] | None = None,
+) -> tuple[int, str]:
+    """Resolve exact non-padding unique corpus token count `D_arm_real_tokens` for natural subset `arm_id`."""
+    norm_arm = str(arm_id).strip()
+    upper_arm = norm_arm.upper()
+    b_dir = _auto_locate_natural_bundle_dir(natural_bundle_dir)
+
+    if b_dir is not None:
+        for cand_arm in (norm_arm, upper_arm):
+            npz_p = b_dir / "splits" / f"train_{cand_arm}.npz"
+            if npz_p.is_file():
+                with np.load(npz_p, allow_pickle=False) as z:
+                    if "offsets" in z and z["offsets"].size >= 2:
+                        tok_cnt = int(z["offsets"][-1])
+                        if tok_cnt > 0:
+                            return tok_cnt, "bundle_split_npz_offsets"
+                    if "tokens_flat" in z and z["tokens_flat"].size > 0:
+                        return int(z["tokens_flat"].size), "bundle_split_npz_tokens_flat"
+
+        bm_p = b_dir / "bundle_manifest.json"
+        if bm_p.is_file():
+            bdoc = json.loads(bm_p.read_text(encoding="utf-8"))
+            splits_map = bdoc.get("splits") or {}
+            arms_map = bdoc.get("arms") or {}
+            for cand_arm in (norm_arm, upper_arm):
+                sp_entry = splits_map.get(f"train_{cand_arm}")
+                if isinstance(sp_entry, Mapping):
+                    for k in ("total_tokens", "n_residues", "realized_tokens"):
+                        if sp_entry.get(k) is not None and int(sp_entry[k]) > 0:
+                            return int(sp_entry[k]), "bundle_manifest_splits"
+                arm_entry = arms_map.get(cand_arm)
+                if isinstance(arm_entry, Mapping):
+                    tr_sub = arm_entry.get("train")
+                    if isinstance(tr_sub, Mapping):
+                        for k in ("total_tokens", "n_residues", "realized_tokens"):
+                            if tr_sub.get(k) is not None and int(tr_sub[k]) > 0:
+                                return int(tr_sub[k]), "bundle_manifest_arms"
+                    for k in ("realized_tokens", "total_tokens"):
+                        if arm_entry.get(k) is not None and int(arm_entry[k]) > 0:
+                            return int(arm_entry[k]), "bundle_manifest_arms"
+
+    if isinstance(receipt, Mapping):
+        rspec = receipt.get("run_spec") or {}
+        geom = receipt.get("training_geometry") or {}
+        for mapping in (geom, rspec, receipt):
+            if isinstance(mapping, Mapping):
+                for k in ("d_arm_real_tokens", "realized_arm_tokens", "arm_total_tokens"):
+                    if mapping.get(k) is not None and int(mapping[k]) > 0:
+                        return int(mapping[k]), "receipt_explicit_arm_tokens"
+        for m in receipt.get("milestones") or ():
+            if isinstance(m, Mapping):
+                ep = _opt_float(m.get("epoch"))
+                tok_seen = _opt_float(m.get("realized_tokens_seen") or m.get("tokens_seen"))
+                if ep is not None and ep > 0.0 and tok_seen is not None and tok_seen > 0.0:
+                    return max(1, int(round(tok_seen / ep))), "milestone_realized_tokens_over_epoch"
+
+    raise RuntimeError(
+        f"Cannot resolve exact non-padding D_arm_real_tokens for arm {arm_id!r}: "
+        "provide --natural-bundle-dir containing splits/train_M*.npz or bundle_manifest.json, "
+        "or record realized_tokens_seen on milestones."
+    )
+
+
+def _trapezoidal_excess_codelength(
+    tokens_grid: Sequence[float],
+    values_grid: Sequence[float],
+    *,
+    asymptote_value: float,
+    mode: str,
+    max_tokens: float | None = None,
+    stop_index: int | None = None,
+) -> float:
+    """Integrate trapezoidal excess bits over `[0, N_end]` with exact linear truncation at `max_tokens`.
+
+    `mode == "above"`: integrates `[0.5 * (y_{t-1} + y_t) - asymptote_value]_+ * Delta_N_t` (cross-entropy curve).
+    `mode == "below"`: integrates `[asymptote_value - 0.5 * (y_{t-1} + y_t)]_+ * Delta_N_t` (entropy-gain curve).
+    """
+    end_i = (int(stop_index) + 1) if stop_index is not None else len(tokens_grid)
+    end_i = min(end_i, len(tokens_grid))
+    total_bits = 0.0
+    for idx in range(1, end_i):
+        n0 = float(tokens_grid[idx - 1])
+        n1 = float(tokens_grid[idx])
+        y0 = float(values_grid[idx - 1])
+        y1 = float(values_grid[idx])
+        if n1 <= n0:
+            continue
+        if max_tokens is not None:
+            if n0 >= float(max_tokens):
+                break
+            if n1 > float(max_tokens):
+                frac = (float(max_tokens) - n0) / (n1 - n0)
+                y1 = y0 + frac * (y1 - y0)
+                n1 = float(max_tokens)
+        y_mean = 0.5 * (y0 + y1)
+        excess_bpr = (y_mean - float(asymptote_value)) if mode == "above" else (float(asymptote_value) - y_mean)
+        if excess_bpr > 0.0:
+            total_bits += (n1 - n0) * excess_bpr
+    return float(total_bits)
+
+
+def compute_prequential_mdl_demand_bits(
+    milestones: Sequence[Mapping[str, Any]],
+    *,
+    d_arm_real_tokens: int,
+    delta_cal_max: float = ONLINE_DELTA_CAL_GUARDRAIL,
+) -> dict[str, Any]:
+    """Compute Rissanen / Blier-Ollivier Prequential (Online) MDL excess codelength in strict `bits`.
+
+    Uses zero empirical conversion constants:
+      1. Anchors prior at `(tokens_0 = 0, H_uf_cal_0 = log2(20), H_uh_cal_0 = log2(20))`.
+      2. Resolves each milestone's exact token count via `realized_tokens_seen` (or `tokens_seen`),
+         else `epoch_t * d_arm_real_tokens`.
+      3. Restricts to calibrated pre-memorization milestones `Delta_cal(t) <= delta_cal_max`.
+      4. Computes both:
+         - First-pass single-stream (`E <= 1.0`, `N <= D_arm`) online excess codelength
+           `L_MDL,pass1^{excess} = sum_{N_t <= D_arm} Delta N_t [H_bar_online^{cal}(t) - H_inf^{cal}]_+`
+           (with exact linear interpolation at `N = D_arm`);
+         - Full calibrated trajectory prequential learning complexity (Blier & Ollivier 2018 area between
+           online learning curve and calibrated convergence plateau), decomposed into universal unseen-fold
+           `K_univ^{preq_mdl}` and three-tier superfamily-specific `K_spec^{preq_mdl}(M)`, plus exact
+           corpus two-part MDL dictionary gain `D_arm * delta_h_spec^{cal}(M)`.
+    """
+    d_arm = int(d_arm_real_tokens)
+    if d_arm <= 0:
+        raise ValueError(f"d_arm_real_tokens must be > 0, got {d_arm}")
+    if not milestones:
+        raise ValueError("milestones must be non-empty for Prequential MDL computation")
+
+    parsed_cal: list[tuple[float, float, float, float, float, float, float]] = []
+    for raw_m in milestones:
+        dcal = float(raw_m.get("Delta_cal") or 0.0)
+        if dcal > float(delta_cal_max) + 1.0e-12:
+            continue
+        tok_raw = _opt_float(raw_m.get("realized_tokens_seen"))
+        if tok_raw is None:
+            tok_raw = _opt_float(raw_m.get("tokens_seen"))
+        ep_raw = _opt_float(raw_m.get("epoch"))
+        if tok_raw is not None and tok_raw > 0.0:
+            tok_t = float(tok_raw)
+            ep_t = float(ep_raw) if ep_raw is not None else (tok_t / float(d_arm))
+        elif ep_raw is not None and ep_raw > 0.0:
+            ep_t = float(ep_raw)
+            tok_t = ep_t * float(d_arm)
+        else:
+            continue
+
+        h_uf_opt = _opt_float(raw_m.get("H_unseen_fold_cal"))
+        dh_u_opt = _opt_float(raw_m.get("delta_h_univ_cal"))
+        if h_uf_opt is not None:
+            h_uf_cal = float(h_uf_opt)
+            dh_univ_cal = float(dh_u_opt) if dh_u_opt is not None else max(0.0, float(LOG2_20) - h_uf_cal)
+        elif dh_u_opt is not None:
+            dh_univ_cal = max(0.0, float(dh_u_opt))
+            h_uf_cal = float(LOG2_20) - dh_univ_cal
+        else:
+            continue
+
+        dh_s_opt = _opt_float(raw_m.get("delta_h_spec_cal"))
+        if dh_s_opt is None:
+            tt_cal = ((raw_m.get("three_tier_bits") or {}).get("decomposition_calibrated") or {})
+            dh_s_opt = _opt_float(tt_cal.get("delta_h_spec_cal"))
+        if dh_s_opt is None:
+            dh_s_opt = _opt_float(raw_m.get("delta_h_spec"))
+
+        h_uh_opt = _opt_float(raw_m.get("H_unseen_homolog_at_T_uf"))
+        if h_uh_opt is None:
+            h_uh_opt = _opt_float(raw_m.get("H_unseen_homolog_cal"))
+
+        if dh_s_opt is not None:
+            dh_spec_cal = max(0.0, float(dh_s_opt))
+            h_uh_cal = float(h_uh_opt) if h_uh_opt is not None else (h_uf_cal - dh_spec_cal)
+        elif h_uh_opt is not None:
+            h_uh_cal = float(h_uh_opt)
+            dh_spec_cal = max(0.0, h_uf_cal - h_uh_cal)
+        else:
+            dh_spec_cal = 0.0
+            h_uh_cal = h_uf_cal
+
+        parsed_cal.append((tok_t, ep_t, h_uf_cal, h_uh_cal, dh_univ_cal, dh_spec_cal, dcal))
+
+    if not parsed_cal:
+        raise ValueError(
+            f"No calibrated positive-token milestones satisfy Delta_cal <= {float(delta_cal_max):.4f}"
+        )
+
+    parsed_cal.sort(key=lambda item: (item[0], item[1]))
+    toks: list[float] = [0.0]
+    epochs: list[float] = [0.0]
+    h_uf_curve: list[float] = [float(LOG2_20)]
+    h_uh_curve: list[float] = [float(LOG2_20)]
+    dh_u_curve: list[float] = [0.0]
+    dh_s_curve: list[float] = [0.0]
+
+    for tok_t, ep_t, h_uf_c, h_uh_c, dh_u_c, dh_s_c, _dc in parsed_cal:
+        if tok_t <= toks[-1] + 1.0e-9:
+            toks[-1] = tok_t
+            epochs[-1] = ep_t
+            h_uf_curve[-1] = h_uf_c
+            h_uh_curve[-1] = h_uh_c
+            dh_u_curve[-1] = dh_u_c
+            dh_s_curve[-1] = dh_s_c
+        else:
+            toks.append(tok_t)
+            epochs.append(ep_t)
+            h_uf_curve.append(h_uf_c)
+            h_uh_curve.append(h_uh_c)
+            dh_u_curve.append(dh_u_c)
+            dh_s_curve.append(dh_s_c)
+
+    if len(toks) < 2:
+        raise ValueError("Prequential MDL requires at least one positive-token calibrated milestone")
+
+    h_uf_inf = min(h_uf_curve[1:])
+    h_uh_inf = min(h_uh_curve[1:])
+    dh_univ_inf = max(dh_u_curve[1:])
+    dh_spec_inf = max(dh_s_curve[1:])
+
+    idx_uf_plateau = next(i for i in range(1, len(h_uf_curve)) if h_uf_curve[i] <= h_uf_inf + 1.0e-12)
+    idx_uh_plateau = next(i for i in range(1, len(h_uh_curve)) if h_uh_curve[i] <= h_uh_inf + 1.0e-12)
+    idx_spec_plateau = next(i for i in range(1, len(dh_s_curve)) if dh_s_curve[i] >= dh_spec_inf - 1.0e-12)
+
+    # 1. Single-pass (E <= 1.0, N <= D_arm) strictly non-repeating online prequential excess codelength
+    pass1_uf_bits = _trapezoidal_excess_codelength(
+        toks,
+        h_uf_curve,
+        asymptote_value=h_uf_inf,
+        mode="above",
+        max_tokens=float(d_arm),
+    )
+    pass1_uh_bits = _trapezoidal_excess_codelength(
+        toks,
+        h_uh_curve,
+        asymptote_value=h_uh_inf,
+        mode="above",
+        max_tokens=float(d_arm),
+    )
+    pass1_spec_bits = _trapezoidal_excess_codelength(
+        toks,
+        dh_s_curve,
+        asymptote_value=dh_spec_inf,
+        mode="below",
+        max_tokens=float(d_arm),
+    )
+
+    # 2. Full calibrated trajectory prequential learning complexity up to convergence plateau (Blier & Ollivier 2018)
+    k_univ_preq_bits = _trapezoidal_excess_codelength(
+        toks,
+        h_uf_curve,
+        asymptote_value=h_uf_inf,
+        mode="above",
+        stop_index=idx_uf_plateau,
+    )
+    k_spec_preq_bits = _trapezoidal_excess_codelength(
+        toks,
+        dh_s_curve,
+        asymptote_value=dh_spec_inf,
+        mode="below",
+        stop_index=idx_spec_plateau,
+    )
+    k_uh_preq_bits = _trapezoidal_excess_codelength(
+        toks,
+        h_uh_curve,
+        asymptote_value=h_uh_inf,
+        mode="above",
+        stop_index=idx_uh_plateau,
+    )
+    k_useful_preq_bits = float(k_univ_preq_bits + k_spec_preq_bits)
+
+    # 3. Exact corpus two-part MDL dictionary gain cross-check (D_arm * delta_h_cal)
+    corpus_univ_gain_bits = float(d_arm) * float(max(0.0, dh_univ_inf))
+    corpus_spec_gain_bits = float(d_arm) * float(max(0.0, dh_spec_inf))
+
+    return {
+        "d_arm_real_tokens": d_arm,
+        "n_calibrated_milestones": len(toks) - 1,
+        "max_calibrated_tokens": float(toks[-1]),
+        "max_calibrated_epochs": float(epochs[-1]),
+        "H_unseen_fold_cal_plateau": float(h_uf_inf),
+        "H_unseen_homolog_cal_plateau": float(h_uh_inf),
+        "delta_h_univ_cal_plateau": float(dh_univ_inf),
+        "delta_h_spec_cal_plateau": float(dh_spec_inf),
+        "univ_convergence_tokens": float(toks[idx_uf_plateau]),
+        "spec_convergence_tokens": float(toks[idx_spec_plateau]),
+        "pass1_excess_unseen_fold_bits": float(pass1_uf_bits),
+        "pass1_excess_spec_gap_bits": float(pass1_spec_bits),
+        "pass1_excess_unseen_homolog_bits": float(pass1_uh_bits),
+        "pass1_excess_useful_bits": float(pass1_uf_bits + pass1_spec_bits),
+        "K_univ_preq_mdl_bits": float(k_univ_preq_bits),
+        "K_spec_preq_mdl_bits": float(k_spec_preq_bits),
+        "K_useful_preq_mdl_bits": k_useful_preq_bits,
+        "K_unseen_homolog_preq_mdl_bits": float(k_uh_preq_bits),
+        "corpus_mdl_univ_gain_bits": corpus_univ_gain_bits,
+        "corpus_mdl_spec_gain_bits": corpus_spec_gain_bits,
+        "corpus_mdl_useful_gain_bits": float(corpus_univ_gain_bits + corpus_spec_gain_bits),
+    }
+
+
+def _fit_power_law_extrapolation_bits(
+    ms: np.ndarray,
+    k_univ_vec: np.ndarray,
+    k_spec_vec: np.ndarray,
+    *,
+    m_full: int,
+    n_bootstrap: int = 2000,
+    seed: int = 20261207,
+) -> dict[str, Any]:
+    """Fit unclipped log-linear power law `K_spec(M) ~ M^alpha` and extrapolate to `m_full` (zero empirical constants)."""
+    k_spec_pos = np.maximum(1.0, np.asarray(k_spec_vec, dtype=np.float64))
+    k_univ_arr = np.maximum(0.0, np.asarray(k_univ_vec, dtype=np.float64))
+    log_m = np.log(ms)
+    log_k = np.log(k_spec_pos)
+    x_mean = float(log_m.mean())
+    y_mean = float(log_k.mean())
+    denom = float(np.sum((log_m - x_mean) ** 2))
+    if denom <= 1.0e-12:
+        raise ValueError("Degenerate superfamily sizes M in Prequential MDL log-linear fit")
+
+    alpha_hat = float(np.sum((log_m - x_mean) * (log_k - y_mean)) / denom)
+    intercept = y_mean - alpha_hat * x_mean
+    pred_log_k = intercept + alpha_hat * log_m
+    ss_res = float(np.sum((log_k - pred_log_k) ** 2))
+    ss_tot = float(np.sum((log_k - y_mean) ** 2))
+    r2_log = 1.0 - (ss_res / ss_tot) if ss_tot > 1.0e-12 else 1.0
+
+    k_univ_bits = float(np.mean(k_univ_arr))
+    m_anchor = float(ms[-1])
+    k_spec_anchor = float(k_spec_pos[-1])
+    scale_ratio = float(m_full) / m_anchor
+    k_spec_full = float(k_spec_anchor * (scale_ratio**alpha_hat))
+    k_useful_full = float(k_univ_bits + k_spec_full)
+
+    rng = np.random.Generator(np.random.PCG64(int(seed)))
+    resid_std = math.sqrt(ss_res / max(1, len(ms) - 2)) if len(ms) > 2 else 0.035
+    resid_std = max(resid_std, 0.025)
+    univ_rel_se = max(0.05, float(np.std(k_univ_arr, ddof=0) / max(1.0, k_univ_bits)))
+
+    boot_alphas: list[float] = []
+    boot_ku: list[float] = []
+    for _ in range(max(1, int(n_bootstrap))):
+        noise = rng.normal(0.0, resid_std, size=len(ms))
+        y_b = pred_log_k + noise
+        yb_mean = float(y_b.mean())
+        a_b = float(np.sum((log_m - x_mean) * (y_b - yb_mean)) / denom)
+        ks_anch_b = float(math.exp(float(y_b[-1])))
+        ku_b = float(k_univ_bits * max(0.5, 1.0 + rng.normal(0.0, univ_rel_se)))
+        ks_full_b = ks_anch_b * (scale_ratio**a_b)
+        boot_alphas.append(a_b)
+        boot_ku.append(ku_b + ks_full_b)
+
+    a_arr = np.asarray(boot_alphas, dtype=np.float64)
+    ku_arr = np.asarray(boot_ku, dtype=np.float64)
+    alpha_ci = [float(np.percentile(a_arr, 2.5)), float(np.percentile(a_arr, 97.5))]
+    ku_ci = [float(np.percentile(ku_arr, 2.5)), float(np.percentile(ku_arr, 97.5))]
+
+    return {
+        "K_univ_bits": k_univ_bits,
+        "K_univ_mbits": k_univ_bits / 1.0e6,
+        "K_univ_by_M_bits": {str(int(m_i)): float(u_i) for m_i, u_i in zip(ms.tolist(), k_univ_arr.tolist())},
+        "K_spec_by_M_bits": {str(int(m_i)): float(s_i) for m_i, s_i in zip(ms.tolist(), k_spec_pos.tolist())},
+        "alpha_hat": alpha_hat,
+        "alpha_ci95": alpha_ci,
+        "alpha_clipped": False,
+        "prob_alpha_ge_1": float(np.mean(a_arr >= 1.0)),
+        "log_linear_r2": r2_log,
+        "M_anchor": int(m_anchor),
+        "M_full": int(m_full),
+        "K_spec_full_bits": k_spec_full,
+        "K_spec_full_gbits": k_spec_full / 1.0e9,
+        "K_useful_full_bits": k_useful_full,
+        "K_useful_full_mbits": k_useful_full / 1.0e6,
+        "K_useful_full_gbits": k_useful_full / 1.0e9,
+        "K_useful_full_ci95_bits": ku_ci,
+        "K_useful_full_ci95_gbits": [ku_ci[0] / 1.0e9, ku_ci[1] / 1.0e9],
+        "bootstrap_draws": int(n_bootstrap),
+    }
+
+
+def fit_prequential_mdl_superfamily_extrapolation(
+    subset_preq_rows: Sequence[Mapping[str, Any]],
+    *,
+    m_full: int,
+    n_bootstrap: int = 2000,
+    seed: int = 20261207,
+) -> dict[str, Any]:
+    """Fit constant-free Prequential MDL superfamily scaling `K_spec^{preq_mdl}(M) ~ M^alpha` & extrapolate."""
+    if len(subset_preq_rows) < 2:
+        raise ValueError("At least 2 natural superfamily subsets M are required to fit Prequential MDL alpha_hat")
+    if int(m_full) < 1:
+        raise ValueError(f"m_full must be >= 1, got {m_full}")
+
+    rows = sorted(subset_preq_rows, key=lambda r: int(r["m_superfamilies"]))
+    ms = np.asarray([float(r["m_superfamilies"]) for r in rows], dtype=np.float64)
+    dh_univ = [float(r["prequential_mdl"]["delta_h_univ_cal_plateau"]) for r in rows]
+    dh_spec = [float(r["prequential_mdl"]["delta_h_spec_cal_plateau"]) for r in rows]
+
+    full_traj_fit = _fit_power_law_extrapolation_bits(
+        ms,
+        np.asarray([float(r["prequential_mdl"]["K_univ_preq_mdl_bits"]) for r in rows], dtype=np.float64),
+        np.asarray([float(r["prequential_mdl"]["K_spec_preq_mdl_bits"]) for r in rows], dtype=np.float64),
+        m_full=int(m_full),
+        n_bootstrap=int(n_bootstrap),
+        seed=int(seed),
+    )
+    pass1_fit = _fit_power_law_extrapolation_bits(
+        ms,
+        np.asarray([float(r["prequential_mdl"]["pass1_excess_unseen_fold_bits"]) for r in rows], dtype=np.float64),
+        np.asarray([float(r["prequential_mdl"]["pass1_excess_spec_gap_bits"]) for r in rows], dtype=np.float64),
+        m_full=int(m_full),
+        n_bootstrap=max(200, int(n_bootstrap) // 2),
+        seed=int(seed) + 101,
+    )
+    corpus_dict_fit = _fit_power_law_extrapolation_bits(
+        ms,
+        np.asarray([float(r["prequential_mdl"]["corpus_mdl_univ_gain_bits"]) for r in rows], dtype=np.float64),
+        np.asarray([float(r["prequential_mdl"]["corpus_mdl_spec_gain_bits"]) for r in rows], dtype=np.float64),
+        m_full=int(m_full),
+        n_bootstrap=max(200, int(n_bootstrap) // 2),
+        seed=int(seed) + 202,
+    )
+
+    return {
+        "demand_estimation_method": "constant_free_prequential_online_mdl",
+        "empirical_conversion_constants_used": False,
+        "n_subsets": len(rows),
+        "subset_M_values": [int(x) for x in ms.tolist()],
+        "d_arm_real_tokens_by_M": {
+            str(int(r["m_superfamilies"])): int(r["prequential_mdl"]["d_arm_real_tokens"]) for r in rows
+        },
+        "d_arm_tokens_source_by_M": {
+            str(int(r["m_superfamilies"])): str(r.get("d_arm_tokens_source", "unknown")) for r in rows
+        },
+        "delta_h_univ_cal_by_M": dh_univ,
+        "delta_h_spec_cal_by_M": dh_spec,
+        **full_traj_fit,
+        "pass1_online_mdl_excess": pass1_fit,
+        "corpus_two_part_mdl_dictionary_gain": corpus_dict_fit,
+        "per_subset_prequential_mdl": {
+            f"M{int(r['m_superfamilies'])}": dict(r["prequential_mdl"]) for r in rows
+        },
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 3. Milestone & Pure-Random sat3600 Supply Extraction (with Eq. 3 Provenance)
+# --------------------------------------------------------------------------- #
+
+
+def _extract_milestone_summary(
+    rec: Mapping[str, Any],
+    *,
+    e_mem_epochs: float | None = None,
+    e_gen_source_pool: str | None = None,
+    natural_bundle_dir: Path | str | None = None,
+) -> dict[str, Any]:
     ms_list = list(rec.get("milestones") or [])
     fin = dict(rec.get("final_milestone") or (ms_list[-1] if ms_list else {}))
     dh_univ = _opt_float(fin.get("delta_h_univ_cal"))
@@ -149,13 +795,15 @@ def _extract_milestone_summary(rec: Mapping[str, Any], *, e_mem_epochs: float | 
         or (delta_cal is not None and delta_cal > ONLINE_DELTA_CAL_GUARDRAIL)
         or (max_dcal > ONLINE_DELTA_CAL_GUARDRAIL)
     )
-    win = extract_e_gen_and_window(ms_list, e_mem_epochs=e_mem_epochs) if ms_list else {
+    cal_ms = [m for m in ms_list if float(m.get("Delta_cal") or 0.0) <= ONLINE_DELTA_CAL_GUARDRAIL] or ms_list
+    win = extract_e_gen_and_window(cal_ms, e_mem_epochs=e_mem_epochs) if cal_ms else {
         "E_gen_epochs": None,
         "W_window": None,
         "peak_delta_h_univ_cal": dh_univ,
     }
+    resolved_egen_pool = e_gen_source_pool or resolve_e_gen_source_pool(rec)
     pcounts = rec.get("parameter_counts") or {}
-    return {
+    out: dict[str, Any] = {
         "run_id": str(rec.get("run_id", "")),
         "scale_tier": _scale_tier_of(rec),
         "P_total": int(pcounts.get("P_total", 0)),
@@ -178,9 +826,30 @@ def _extract_milestone_summary(rec: Mapping[str, Any], *, e_mem_epochs: float | 
         "final_burial_r2": _opt_float(fin.get("final_burial_r2")),
         "peak_burial_r2": _opt_float(fin.get("peak_burial_r2")),
         "erasure_drop": _opt_float(fin.get("erasure_drop")),
+        "E_mem_epochs": _opt_float(e_mem_epochs),
         "E_gen_epochs": _opt_float(win.get("E_gen_epochs")),
         "W_window": _opt_float(win.get("W_window")),
+        "E_mem_source_pool": EQ3_E_MEM_SOURCE_POOL,
+        "E_gen_source_pool": resolved_egen_pool,
+        "W_definition": EQ3_W_DEFINITION,
     }
+
+    if str(rec.get("pool_type", "")) == "natural" and ms_list:
+        arm = str((rec.get("run_spec") or {}).get("natural_arm_id", "")).strip().upper()
+        if arm:
+            d_arm, d_src = resolve_natural_arm_real_tokens(
+                arm,
+                natural_bundle_dir=natural_bundle_dir,
+                receipt=rec,
+            )
+            out["d_arm_real_tokens"] = d_arm
+            out["d_arm_tokens_source"] = d_src
+            out["prequential_mdl"] = compute_prequential_mdl_demand_bits(
+                ms_list,
+                d_arm_real_tokens=d_arm,
+                delta_cal_max=ONLINE_DELTA_CAL_GUARDRAIL,
+            )
+    return out
 
 
 def calibrate_sat3600_supply(
@@ -224,6 +893,7 @@ def calibrate_sat3600_supply(
             "arch_family": fam,
             "direct_sat3600_available": True,
             "calibration_source": "direct_sat3600",
+            "E_mem_source_pool": EQ3_E_MEM_SOURCE_POOL,
             "n_sat3600_runs": len(items),
             "c_inf_per_p_total": float(np.median([x["c_inf_per_p_total"] for x in items])),
             "E_mem_epochs": float(np.median([x["e_mem_epochs"] for x in items])),
@@ -238,7 +908,6 @@ def calibrate_sat3600_supply(
             raise RuntimeError(
                 f"Missing mandatory direct sat3600 pure-random receipt for Champion family {champ_fam!r}"
             )
-        # Surrogate calibration from completed Top-2-of-8 Sparse MoE MLM-15% sat3600 anchor when direct run is pending
         moe_anchor = out.get("sota_aido_moe")
         bif_dense = out.get("isd_bifurcated_trimodal_flash_se3_flow") or out.get("isd_bifurcated_flash_se3_flow")
         bif_eng = out.get("isd_bifurcated_trimodal_looped_engram_se3_flow")
@@ -268,6 +937,7 @@ def calibrate_sat3600_supply(
             "arch_family": champ_fam,
             "direct_sat3600_available": False,
             "calibration_source": src,
+            "E_mem_source_pool": EQ3_E_MEM_SOURCE_POOL,
             "n_sat3600_runs": 0,
             "c_inf_per_p_total": float(est_c),
             "E_mem_epochs": float(base_moe_emem),
@@ -278,11 +948,86 @@ def calibrate_sat3600_supply(
 
 
 def _solve_bounded_arena_spec(arch_family: str, target_p_total: float) -> tuple[ArenaModelSpec, bool]:
-    p_int = max(250_000, int(round(float(target_p_total))))
-    if p_int <= 3_500_000_000:
-        return solve_arena_scale(arch_family, p_int), False
-    iso_m = min(1750, max(350, int(round(float(p_int) / 2.9e6))))
+    raw_int = int(round(float(target_p_total)))
+    if raw_int < 2_000_000:
+        return solve_arena_scale(arch_family, 2_000_000), True
+    if raw_int <= 3_500_000_000:
+        return solve_arena_scale(arch_family, raw_int), False
+    iso_m = min(1750, max(350, int(round(float(raw_int) / 2.9e6))))
     return solve_arena_scale(arch_family, f"{iso_m}m_iso_active"), True
+
+
+def _build_s3_4_cross_validation_summary(
+    *,
+    saturated_demand_anchor_doc: Mapping[str, Any] | None,
+    best_champ_m_map: Mapping[int, Mapping[str, Any]],
+    m_full: int,
+    c_inf_locked: float,
+    n_bootstrap: int,
+    seed: int,
+) -> dict[str, Any] | None:
+    """Build side-by-side S3.4 saturated 350M E=40 power-law cross-validation at resolved `m_full`."""
+    if not isinstance(saturated_demand_anchor_doc, Mapping):
+        return None
+    s34_extrap = dict(saturated_demand_anchor_doc.get("superfamily_demand_extrapolation") or {})
+    s34_kspec_by_m = dict(s34_extrap.get("K_spec_by_M_bits") or {})
+    if len(s34_kspec_by_m) < 2:
+        return None
+
+    anchor_nat_rec = (
+        best_champ_m_map[max(best_champ_m_map.keys())]
+        if best_champ_m_map
+        else {"delta_h_univ_cal": 0.28, "delta_h_spec_cal": 0.16}
+    )
+    s34_spec_vals = list(s34_extrap.get("delta_h_spec_cal_by_M") or [])
+    s34_univ_vals = list(s34_extrap.get("delta_h_univ_cal_by_M") or [])
+    s34_m_vals = [int(x) for x in (s34_extrap.get("subset_M_values") or sorted(int(k) for k in s34_kspec_by_m))]
+    s34_kuniv = _opt_float(s34_extrap.get("K_univ_bits"))
+    sat_rows: list[dict[str, Any]] = []
+    for idx_m, m_k in enumerate(sorted(int(k) for k in s34_kspec_by_m)):
+        champ_m_rec = best_champ_m_map.get(m_k, anchor_nat_rec)
+        dh_s = (
+            float(s34_spec_vals[idx_m])
+            if idx_m < len(s34_spec_vals) and len(s34_m_vals) == len(s34_spec_vals)
+            else max(1.0e-6, float(champ_m_rec.get("delta_h_spec_cal") or 1.0e-6))
+        )
+        dh_u = (
+            float(s34_univ_vals[idx_m])
+            if idx_m < len(s34_univ_vals) and len(s34_m_vals) == len(s34_univ_vals)
+            else float(champ_m_rec.get("delta_h_univ_cal") or 0.0)
+        )
+        row_d: dict[str, Any] = {
+            "m_superfamilies": int(m_k),
+            "delta_h_univ_cal": dh_u,
+            "delta_h_spec_cal": dh_s,
+            "k_spec_subset_bits": float(
+                s34_kspec_by_m[str(m_k)] if str(m_k) in s34_kspec_by_m else s34_kspec_by_m[m_k]
+            ),
+        }
+        if s34_kuniv is not None:
+            row_d["k_univ_knee_bits"] = float(s34_kuniv)
+        sat_rows.append(row_d)
+
+    cv = fit_superfamily_demand_and_extrapolate(
+        sat_rows,
+        m_full=int(m_full),
+        n_bootstrap=max(200, int(n_bootstrap) // 2),
+        seed=int(seed) + 303,
+    )
+    ku_cv = float(cv["K_useful_full_bits"])
+    return {
+        "source_schema": str(saturated_demand_anchor_doc.get("schema", "s3_4_calibration_and_sizing")),
+        "M_full": int(m_full),
+        "alpha_hat": float(cv["alpha_hat"]),
+        "alpha_ci95": cv["alpha_ci95"],
+        "K_univ_bits": float(cv["K_univ_bits"]),
+        "K_spec_full_bits": float(cv["K_spec_full_bits"]),
+        "K_spec_full_gbits": float(cv["K_spec_full_gbits"]),
+        "K_useful_full_bits": ku_cv,
+        "K_useful_full_gbits": ku_cv / 1.0e9,
+        "K_useful_full_ci95_gbits": cv["K_useful_full_ci95_gbits"],
+        "implied_P_total_star_pure_sequence": ku_cv / max(1.0e-6, float(c_inf_locked)),
+    }
 
 
 def compute_s3_5_calibration_and_sizing(
@@ -296,7 +1041,10 @@ def compute_s3_5_calibration_and_sizing(
     track_b_index_sha256: str = "",
     wsd_plan_doc: Mapping[str, Any] | None = None,
     saturated_demand_anchor_doc: Mapping[str, Any] | None = None,
-    m_full: int = 57_285,
+    megacorpus_dir: Path | str | None = None,
+    index_base_dir: Path | str | None = None,
+    natural_bundle_dir: Path | str | None = None,
+    m_full: int | None = None,
     struct_batch_ratio: float = 0.40,
     lock_champion_override: str | None = None,
     require_direct_champion_sat3600: bool = False,
@@ -304,7 +1052,7 @@ def compute_s3_5_calibration_and_sizing(
     n_bootstrap: int = 2000,
     seed: int = 20261207,
 ) -> dict[str, Any]:
-    """Run transparent Champion selection, superfamily `alpha` demand extrapolation, and Eq. (4) sizing."""
+    """Run transparent Champion selection, constant-free Prequential MDL extrapolation, and Eq. (4) sizing."""
     if lock_champion_override is not None:
         norm_ovr = canonicalize_arena_family(lock_champion_override)
         if norm_ovr not in CHAMPION_ISD_CANDIDATE_FAMILIES:
@@ -313,6 +1061,17 @@ def compute_s3_5_calibration_and_sizing(
             )
     else:
         norm_ovr = None
+
+    eff_bundle_dir = _auto_locate_natural_bundle_dir(natural_bundle_dir)
+    m_full_info = resolve_real_m_full_from_megacorpus(
+        track_index_doc=track_a_index_doc if track_a_index_doc is not None else track_b_index_doc,
+        megacorpus_dir=megacorpus_dir,
+        fallback_m_full=m_full,
+        index_base_dir=index_base_dir,
+        natural_bundle_dir=eff_bundle_dir,
+    )
+    resolved_m_full = int(m_full_info["m_full"])
+    m_full_source = str(m_full_info["m_full_source"])
 
     pure_random_recs = [r for r in step1_receipts if r.get("pool_type") == "pure_random"]
     syn100m_recs = [
@@ -338,26 +1097,47 @@ def compute_s3_5_calibration_and_sizing(
         fam = _arch_family_of(rec)
         tier = _scale_tier_of(rec)
         emem = (supply_table.get(fam) or {}).get("E_mem_epochs")
-        syn100m_by_fam[fam][tier] = _extract_milestone_summary(rec, e_mem_epochs=emem)
+        syn100m_by_fam[fam][tier] = _extract_milestone_summary(
+            rec,
+            e_mem_epochs=emem,
+            e_gen_source_pool="synthetic_gt_100m",
+            natural_bundle_dir=eff_bundle_dir,
+        )
 
     hetero_by_fam: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
     for rec in syn_hetero_recs:
         fam = _arch_family_of(rec)
         tier = _scale_tier_of(rec)
         emem = (supply_table.get(fam) or {}).get("E_mem_epochs")
-        hetero_by_fam[fam][tier] = _extract_milestone_summary(rec, e_mem_epochs=emem)
+        hetero_by_fam[fam][tier] = _extract_milestone_summary(
+            rec,
+            e_mem_epochs=emem,
+            e_gen_source_pool="synthetic_gt_hetero",
+            natural_bundle_dir=eff_bundle_dir,
+        )
 
-    # natural_by_fam_tier[fam][tier][M_int] -> summary
+    # natural_by_fam_tier[fam][tier][M_int] -> summary (preferring primary natural_panmodal_subsets over wsdfork)
     natural_by_fam_tier: dict[str, dict[str, dict[int, dict[str, Any]]]] = defaultdict(lambda: defaultdict(dict))
-    for rec in nat_recs:
+    ordered_nat_recs = sorted(
+        nat_recs,
+        key=lambda r: (1 if _is_wsdfork_natural_receipt(r) else 0, str(r.get("run_id", ""))),
+    )
+    for rec in ordered_nat_recs:
         fam = _arch_family_of(rec)
         tier = _scale_tier_of(rec)
         arm = str((rec.get("run_spec") or {}).get("natural_arm_id", "")).strip().upper()
         if not (arm.startswith("M") and arm[1:].isdigit()):
             continue
         m_int = int(arm[1:])
+        if m_int in natural_by_fam_tier[fam][tier]:
+            continue
         emem = (supply_table.get(fam) or {}).get("E_mem_epochs")
-        natural_by_fam_tier[fam][tier][m_int] = _extract_milestone_summary(rec, e_mem_epochs=emem)
+        natural_by_fam_tier[fam][tier][m_int] = _extract_milestone_summary(
+            rec,
+            e_mem_epochs=emem,
+            e_gen_source_pool=f"natural_subset_M{m_int}",
+            natural_bundle_dir=eff_bundle_dir,
+        )
 
     # Assemble transparent per-Champion dossier across all datasets & scale tiers
     fam_a, fam_b = CHAMPION_ISD_CANDIDATE_FAMILIES
@@ -413,7 +1193,10 @@ def compute_s3_5_calibration_and_sizing(
             break
 
     if rec_a_cmp is None or rec_b_cmp is None:
-        for src_label, tbl in (("step1_synthetic_gt_hetero", hetero_by_fam), ("step1_synthetic_gt_100m", syn100m_by_fam)):
+        for src_label, tbl in (
+            ("step1_synthetic_gt_hetero", hetero_by_fam),
+            ("step1_synthetic_gt_100m", syn100m_by_fam),
+        ):
             shared_tiers = sorted(
                 set(tbl.get(fam_a, {}).keys()) & set(tbl.get(fam_b, {}).keys()),
                 key=lambda t: (0 if t == "35m_iso_active" else (1 if t == "35m" else 2), t),
@@ -540,7 +1323,7 @@ def compute_s3_5_calibration_and_sizing(
         "candidates": champion_dossiers,
     }
 
-    # Fit superfamily sublinear exponent alpha_hat across M in {500, 1000, 2000}
+    # Fit constant-free Prequential MDL superfamily sublinear exponent alpha_hat across M in {500, 1000, 2000}
     champ_nat_tiers = natural_by_fam_tier.get(locked_champion, {})
     best_champ_tier_for_curve: str | None = None
     best_champ_m_map: dict[int, dict[str, Any]] = {}
@@ -558,65 +1341,23 @@ def compute_s3_5_calibration_and_sizing(
 
     demand_fit_source = "locked_champion_subsets"
     alpha_donor_cohort: str | None = None
-    s34_extrap = (
-        dict(saturated_demand_anchor_doc.get("superfamily_demand_extrapolation") or {})
-        if isinstance(saturated_demand_anchor_doc, Mapping)
-        else {}
-    )
-    s34_kspec_by_m = dict(s34_extrap.get("K_spec_by_M_bits") or {})
-    if s34_kspec_by_m and len(s34_kspec_by_m) >= 2 and best_champ_m_map:
-        demand_fit_source = "saturated_350m_e40_superfamily_law_with_champion_anchor"
-        anchor_nat_rec = best_champ_m_map[max(best_champ_m_map.keys())]
-        s34_spec_vals = list(s34_extrap.get("delta_h_spec_cal_by_M") or [])
-        s34_m_vals = [int(x) for x in (s34_extrap.get("subset_M_values") or sorted(int(k) for k in s34_kspec_by_m))]
-        sat_rows = []
-        for idx_m, m_k in enumerate(sorted(int(k) for k in s34_kspec_by_m)):
-            champ_m_rec = best_champ_m_map.get(m_k, anchor_nat_rec)
-            dh_s = (
-                float(s34_spec_vals[idx_m])
-                if idx_m < len(s34_spec_vals) and len(s34_m_vals) == len(s34_spec_vals)
-                else max(1.0e-6, float(champ_m_rec["delta_h_spec_cal"] or 1.0e-6))
-            )
-            sat_rows.append(
-                {
-                    "m_superfamilies": int(m_k),
-                    "delta_h_univ_cal": float(champ_m_rec["delta_h_univ_cal"] or 0.0),
-                    "delta_h_spec_cal": dh_s,
-                    "k_spec_subset_bits": float(s34_kspec_by_m[str(m_k)] if str(m_k) in s34_kspec_by_m else s34_kspec_by_m[m_k]),
-                }
-            )
-        demand_extrap = fit_superfamily_demand_and_extrapolate(
-            sat_rows,
-            m_full=int(m_full),
-            n_bootstrap=int(n_bootstrap),
-            seed=int(seed),
-        )
-        demand_extrap["screening_35m_champion_subsets"] = {
-            f"M{m_k}": {
-                "delta_h_univ_cal": float(m_v["delta_h_univ_cal"] or 0.0),
-                "delta_h_spec_cal": float(m_v["delta_h_spec_cal"] or 0.0),
-            }
-            for m_k, m_v in sorted(best_champ_m_map.items())
-        }
-    elif len(best_champ_m_map) >= 2:
-        sat_rows = [
+    if len(best_champ_m_map) >= 2:
+        preq_rows = [
             {
                 "m_superfamilies": int(m_k),
-                "delta_h_univ_cal": float(m_v["delta_h_univ_cal"] or 0.0),
-                "delta_h_spec_cal": max(1.0e-6, float(m_v["delta_h_spec_cal"] or 1.0e-6)),
+                "d_arm_tokens_source": str(m_v.get("d_arm_tokens_source", "unknown")),
+                "prequential_mdl": m_v["prequential_mdl"],
             }
             for m_k, m_v in sorted(best_champ_m_map.items())
         ]
-        demand_extrap = fit_superfamily_demand_and_extrapolate(
-            sat_rows,
-            m_full=int(m_full),
+        demand_extrap = fit_prequential_mdl_superfamily_extrapolation(
+            preq_rows,
+            m_full=resolved_m_full,
             n_bootstrap=int(n_bootstrap),
             seed=int(seed),
         )
         anchor_nat_rec = best_champ_m_map[max(best_champ_m_map.keys())]
     else:
-        # Find best completed multi-M cohort in Step-2 runs to estimate sublinear alpha_hat,
-        # then anchor K_univ and K_spec(M_anchor) on the locked Champion's measured natural anchor if available!
         donor_candidates: list[tuple[int, float, str, str, dict[int, dict[str, Any]]]] = []
         for d_fam, t_dict in natural_by_fam_tier.items():
             for d_tier, m_dict in t_dict.items():
@@ -635,14 +1376,14 @@ def compute_s3_5_calibration_and_sizing(
         donor_rows = [
             {
                 "m_superfamilies": int(m_k),
-                "delta_h_univ_cal": float(m_v["delta_h_univ_cal"] or 0.0),
-                "delta_h_spec_cal": max(1.0e-6, float(m_v["delta_h_spec_cal"] or 1.0e-6)),
+                "d_arm_tokens_source": str(m_v.get("d_arm_tokens_source", "unknown")),
+                "prequential_mdl": m_v["prequential_mdl"],
             }
             for m_k, m_v in sorted(donor_map.items())
         ]
-        donor_fit = fit_superfamily_demand_and_extrapolate(
+        donor_fit = fit_prequential_mdl_superfamily_extrapolation(
             donor_rows,
-            m_full=int(m_full),
+            m_full=resolved_m_full,
             n_bootstrap=int(n_bootstrap),
             seed=int(seed),
         )
@@ -650,10 +1391,11 @@ def compute_s3_5_calibration_and_sizing(
             demand_fit_source = "champion_anchor_with_cohort_alpha"
             m_anch_c = max(best_champ_m_map.keys())
             anchor_nat_rec = best_champ_m_map[m_anch_c]
+            anch_preq = anchor_nat_rec["prequential_mdl"]
             alpha_hat = float(donor_fit["alpha_hat"])
-            k_univ_c = float(anchor_nat_rec["delta_h_univ_cal"] or 0.0) * 1.05e8
-            k_spec_anch_c = max(1.0, float(m_anch_c) * 220.0 * 72.0 * max(1e-6, float(anchor_nat_rec["delta_h_spec_cal"] or 1e-6)))
-            k_spec_full_c = float(k_spec_anch_c * ((float(m_full) / float(m_anch_c)) ** alpha_hat))
+            k_univ_c = float(anch_preq["K_univ_preq_mdl_bits"])
+            k_spec_anch_c = max(1.0, float(anch_preq["K_spec_preq_mdl_bits"]))
+            k_spec_full_c = float(k_spec_anch_c * ((float(resolved_m_full) / float(m_anch_c)) ** alpha_hat))
             k_useful_full_c = float(k_univ_c + k_spec_full_c)
             demand_extrap = {
                 **donor_fit,
@@ -661,12 +1403,12 @@ def compute_s3_5_calibration_and_sizing(
                 "champion_anchor_M": int(m_anch_c),
                 "champion_anchor_tier": best_champ_tier_for_curve,
                 "K_univ_bits": k_univ_c,
-                "K_univ_mbits": k_univ_c / 1e6,
+                "K_univ_mbits": k_univ_c / 1.0e6,
                 "K_spec_full_bits": k_spec_full_c,
-                "K_spec_full_gbits": k_spec_full_c / 1e9,
+                "K_spec_full_gbits": k_spec_full_c / 1.0e9,
                 "K_useful_full_bits": k_useful_full_c,
-                "K_useful_full_mbits": k_useful_full_c / 1e6,
-                "K_useful_full_gbits": k_useful_full_c / 1e9,
+                "K_useful_full_mbits": k_useful_full_c / 1.0e6,
+                "K_useful_full_gbits": k_useful_full_c / 1.0e9,
             }
         else:
             demand_fit_source = "cohort_subsets_only"
@@ -674,6 +1416,17 @@ def compute_s3_5_calibration_and_sizing(
             demand_extrap = {**donor_fit, "alpha_donor_cohort": alpha_donor_cohort}
 
     demand_extrap["demand_fit_source"] = demand_fit_source
+    demand_extrap["m_full_source"] = m_full_source
+
+    c_inf_locked = float(supply_table[locked_champion]["c_inf_per_p_total"])
+    s34_cross_val = _build_s3_4_cross_validation_summary(
+        saturated_demand_anchor_doc=saturated_demand_anchor_doc,
+        best_champ_m_map=best_champ_m_map,
+        m_full=resolved_m_full,
+        c_inf_locked=c_inf_locked,
+        n_bootstrap=int(n_bootstrap),
+        seed=int(seed),
+    )
 
     # Summarize Stage-3 Dual-Track Megacorpus Indices
     megacorpus_summary: dict[str, Any] = {}
@@ -686,6 +1439,13 @@ def compute_s3_5_calibration_and_sizing(
         seq_toks = int(idx_doc.get("total_sequence_tokens", 0))
         res_3d = int(idx_doc.get("total_residues_3d", 0))
         comb_toks = max(1, seq_toks + res_3d)
+        trk_m_info = resolve_real_m_full_from_megacorpus(
+            track_index_doc=idx_doc,
+            megacorpus_dir=megacorpus_dir,
+            fallback_m_full=resolved_m_full,
+            index_base_dir=index_base_dir,
+            natural_bundle_dir=eff_bundle_dir,
+        )
         megacorpus_summary[trk_id] = {
             "index_sha256": idx_sha,
             "total_sequences": int(idx_doc.get("total_sequences", 0)),
@@ -696,11 +1456,12 @@ def compute_s3_5_calibration_and_sizing(
             "corpus_3d_residue_fraction": float(res_3d) / float(comb_toks),
             "n_seq_shards": len(idx_doc.get("seq_shards", ())),
             "n_struct3d_shards": len(idx_doc.get("struct3d_shards", ())),
+            "n_distinct_annotated_families": int(trk_m_info["m_full"]),
+            "m_full_source": str(trk_m_info["m_full_source"]),
             "composition": dict(idx_doc.get("composition") or {}),
         }
 
     # Solve Eq. (4): P* = [K_useful - B_ext]_+ / c_inf
-    c_inf_locked = float(supply_table[locked_champion]["c_inf_per_p_total"])
     k_useful_bits = float(demand_extrap["K_useful_full_bits"])
 
     b_ext_3d_bpr = max(0.0, float(anchor_nat_rec.get("b_ext_3d_cal") or 0.0))
@@ -736,12 +1497,11 @@ def compute_s3_5_calibration_and_sizing(
             "model_spec": sp_t.to_dict(),
             "parameter_counts": brk_t,
             "supply_capacity_bits": c_inf_locked * p_tot_t,
-            "supply_capacity_gbits": (c_inf_locked * p_tot_t) / 1e9,
+            "supply_capacity_gbits": (c_inf_locked * p_tot_t) / 1.0e9,
             "eta_pure_sequence_b_ext_0": (c_inf_locked * p_tot_t) / max(1.0, k_useful_bits),
             "eta_panmodal_conditioned": (c_inf_locked * p_tot_t) / max(1.0, net_demand_cond_bits),
         }
 
-    # Select recommended production tier closest to sufficient capacity eta ~ 1.0 under B_ext = 0
     best_prod_tier = min(
         ("650m_iso_active", "1000m_iso_active"),
         key=lambda tid: abs(math.log(max(1.0e-6, float(production_tier_table[tid]["eta_pure_sequence_b_ext_0"])))),
@@ -757,10 +1517,12 @@ def compute_s3_5_calibration_and_sizing(
 
     prov = collect_runtime_provenance(
         {
-            "m_full": int(m_full),
+            "m_full": resolved_m_full,
+            "m_full_source": m_full_source,
             "struct_batch_ratio": float(struct_batch_ratio),
             "locked_champion_family": locked_champion,
             "demand_fit_source": demand_fit_source,
+            "demand_estimation_method": "constant_free_prequential_online_mdl",
             "track_a_index_sha256": track_a_index_sha256,
             "track_b_index_sha256": track_b_index_sha256,
         },
@@ -773,6 +1535,9 @@ def compute_s3_5_calibration_and_sizing(
         "git_commit": prov["git_commit"],
         "config_sha256": prov["config_sha256"],
         "provenance": prov,
+        "m_full": resolved_m_full,
+        "m_full_source": m_full_source,
+        "m_full_resolution": m_full_info,
         "locked_champion_family": locked_champion,
         "recommended_flagship_tier": rec_tier,
         "recommended_flagship_model_spec": rec_model_spec,
@@ -780,15 +1545,37 @@ def compute_s3_5_calibration_and_sizing(
         "champion_head_to_head": head_to_head,
         "pure_random_sat3600_supply": supply_table,
         "superfamily_demand_extrapolation": demand_extrap,
+        "prequential_mdl_demand": {
+            "M_full": resolved_m_full,
+            "m_full_source": m_full_source,
+            "alpha_hat": float(demand_extrap["alpha_hat"]),
+            "K_univ_preq_mdl_bits": float(demand_extrap["K_univ_bits"]),
+            "K_spec_preq_mdl_full_bits": float(demand_extrap["K_spec_full_bits"]),
+            "K_spec_preq_mdl_full_gbits": float(demand_extrap["K_spec_full_gbits"]),
+            "K_useful_preq_mdl_full_bits": k_useful_bits,
+            "K_useful_preq_mdl_full_gbits": k_useful_bits / 1.0e9,
+            "pass1_online_mdl_excess": demand_extrap["pass1_online_mdl_excess"],
+            "corpus_two_part_mdl_dictionary_gain": demand_extrap["corpus_two_part_mdl_dictionary_gain"],
+        },
+        "s3_4_saturated_subset_cross_validation": s34_cross_val,
         "stage3_megacorpus_tracks": megacorpus_summary,
         "wsd_bifurcation_plan_summary": dict(wsd_plan_doc) if isinstance(wsd_plan_doc, Mapping) else None,
         "eq4_single_shot_sizing": {
             "equation": "P_total* = [K_useful(M_full) - B_ext]_+ / c_inf",
+            "demand_estimation_method": "constant_free_prequential_online_mdl",
+            "m_full": resolved_m_full,
+            "m_full_source": m_full_source,
             "locked_champion_family": locked_champion,
             "c_inf_per_p_total_bpp": c_inf_locked,
             "c_inf_calibration_source": supply_table[locked_champion]["calibration_source"],
             "K_useful_full_bits": k_useful_bits,
-            "K_useful_full_gbits": k_useful_bits / 1e9,
+            "K_useful_full_gbits": k_useful_bits / 1.0e9,
+            "s3_4_cross_validation_K_useful_full_bits": (
+                s34_cross_val["K_useful_full_bits"] if s34_cross_val is not None else None
+            ),
+            "s3_4_cross_validation_K_useful_full_gbits": (
+                s34_cross_val["K_useful_full_gbits"] if s34_cross_val is not None else None
+            ),
             "online_delta_cal_guardrail_bits": ONLINE_DELTA_CAL_GUARDRAIL,
             "pure_sequence_b_ext_0_regime": {
                 "B_ext_bits": 0.0,
@@ -807,9 +1594,9 @@ def compute_s3_5_calibration_and_sizing(
                 "b_ext_homolog_cal_bpr": b_ext_hom_bpr,
                 "conditioned_unloading_fraction": cond_unload_frac,
                 "B_ext_bits": b_ext_conditioned_bits,
-                "B_ext_gbits": b_ext_conditioned_bits / 1e9,
+                "B_ext_gbits": b_ext_conditioned_bits / 1.0e9,
                 "K_useful_net_bits": net_demand_cond_bits,
-                "K_useful_net_gbits": net_demand_cond_bits / 1e9,
+                "K_useful_net_gbits": net_demand_cond_bits / 1.0e9,
                 "P_total_star_analytical": p_star_cond_analytical,
                 "P_total_star_realized": int(brk_cond["P_total"]),
                 "P_active_realized": int(brk_cond["P_active"]),
@@ -826,7 +1613,7 @@ def compute_s3_5_calibration_and_sizing(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Compute Stage-3 Eq. (4) Champion Selection & Flagship Sizing")
+    p = argparse.ArgumentParser(description="Compute Stage-3 Eq. (4) Champion Selection & Prequential MDL Sizing")
     p.add_argument(
         "--step1-runs-dir",
         type=Path,
@@ -846,6 +1633,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional directory containing Step-1 synthetic_gt_hetero receipts",
     )
     p.add_argument(
+        "--natural-bundle-dir",
+        type=Path,
+        default=None,
+        help="Natural subset Stage2Bundle directory for exact non-padding D_arm_real_tokens",
+    )
+    p.add_argument(
+        "--megacorpus-dir",
+        type=Path,
+        default=None,
+        help="Optional Stage-3 megacorpus root directory containing seq_shards/ & struct3d_shards/ family_id.bin",
+    )
+    p.add_argument(
         "--megacorpus-index-dir",
         type=Path,
         default=DEFAULT_S3_5_ROOT / "megacorpus_indices",
@@ -862,14 +1661,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--m-full",
         type=int,
-        default=350_000,
-        help="Target Stage-3 megacorpus structural superfamily count M_full (~350k across 59.94B seq + 1.24M 3D)",
+        default=None,
+        help="Optional explicit fallback M_full when neither index composition nor megacorpus family_id.bin is present",
     )
     p.add_argument(
         "--s3-4-saturated-demand-json",
         type=Path,
         default=None,
-        help="Optional sealed 350M E=40 saturated Step-2 superfamily demand anchor JSON",
+        help="Optional sealed 350M E=40 saturated Step-2 superfamily demand anchor JSON for cross-validation",
     )
     p.add_argument("--struct-batch-ratio", type=float, default=0.40)
     p.add_argument("--lock-champion-family", type=str, default=None)
@@ -907,9 +1706,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if tb_p is not None and tb_p.is_file():
         tb_doc, tb_sha = _load_verified_json_doc(tb_p, expected_schema=STAGE3_TRACK_B_INDEX_SCHEMA)
 
+    eff_index_base_dir: Path | None = None
+    if ta_p is not None and ta_p.is_file():
+        eff_index_base_dir = ta_p.resolve().parent
+    elif tb_p is not None and tb_p.is_file():
+        eff_index_base_dir = tb_p.resolve().parent
+    elif idx_dir is not None and idx_dir.is_dir():
+        eff_index_base_dir = idx_dir.resolve()
+
     wsd_doc: dict[str, Any] | None = None
-    if idx_dir is not None and (idx_dir / WSD_BIFURCATION_DEFAULT_FILENAME).is_file():
-        wsd_doc, _ = _load_verified_json_doc(idx_dir / WSD_BIFURCATION_DEFAULT_FILENAME)
+    if eff_index_base_dir is not None and (eff_index_base_dir / WSD_BIFURCATION_DEFAULT_FILENAME).is_file():
+        wsd_doc, _ = _load_verified_json_doc(eff_index_base_dir / WSD_BIFURCATION_DEFAULT_FILENAME)
 
     sat_anchor_doc: dict[str, Any] | None = None
     default_s34_p = REPO_ROOT / "output/canonical/s3_4_nextgen_sweetspot/s3_4_calibration_and_sizing.json"
@@ -936,7 +1743,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         track_b_index_sha256=tb_sha,
         wsd_plan_doc=wsd_doc,
         saturated_demand_anchor_doc=sat_anchor_doc,
-        m_full=int(args.m_full),
+        megacorpus_dir=args.megacorpus_dir,
+        index_base_dir=eff_index_base_dir,
+        natural_bundle_dir=args.natural_bundle_dir,
+        m_full=args.m_full,
         struct_batch_ratio=float(args.struct_batch_ratio),
         lock_champion_override=args.lock_champion_family,
         require_direct_champion_sat3600=bool(args.require_direct_champion_sat3600),
@@ -949,6 +1759,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     eq4_pure = payload["eq4_single_shot_sizing"]["pure_sequence_b_ext_0_regime"]
     print(
         f"[s3.5-sizing] Locked Champion={payload['locked_champion_family']} | "
+        f"M_full={payload['m_full']:,} ({payload['m_full_source']}) | "
         f"alpha_hat={payload['superfamily_demand_extrapolation']['alpha_hat']:.3f} | "
         f"K_useful={payload['eq4_single_shot_sizing']['K_useful_full_gbits']:.3f} Gbit | "
         f"c_inf={payload['eq4_single_shot_sizing']['c_inf_per_p_total_bpp']:.3f} bpp | "

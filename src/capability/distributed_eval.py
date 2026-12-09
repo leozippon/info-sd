@@ -27,6 +27,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 LN2: float = math.log(2.0)
+DEFAULT_EVAL_DDP_TIMEOUT_MINUTES: int = 20
 
 
 @dataclass(frozen=True)
@@ -83,7 +84,7 @@ def resolve_eval_dist_context(
 def init_standalone_eval_dist(
     *,
     preferred_device: str | None = None,
-    timeout_minutes: int = 180,
+    timeout_minutes: int = DEFAULT_EVAL_DDP_TIMEOUT_MINUTES,
 ) -> tuple[EvalDistContext, torch.device, bool]:
     """Initialize ``torch.distributed`` if launched via ``torchrun``; return ``(ctx, device, owns_pg)``."""
     from datetime import timedelta
@@ -98,8 +99,8 @@ def init_standalone_eval_dist(
             backend = "nccl"
         else:
             backend = "gloo"
-        timeout_min = int(os.environ.get("PLM_DDP_TIMEOUT_MINUTES", str(timeout_minutes)))
-        dist.init_process_group(backend=backend, timeout=timedelta(minutes=max(10, timeout_min)))
+        timeout_min = max(1, int(os.environ.get("PLM_DDP_TIMEOUT_MINUTES", str(timeout_minutes))))
+        dist.init_process_group(backend=backend, timeout=timedelta(minutes=timeout_min))
         owns_pg = True
 
     ctx = resolve_eval_dist_context()

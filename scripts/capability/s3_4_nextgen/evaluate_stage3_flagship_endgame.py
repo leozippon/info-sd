@@ -2058,7 +2058,7 @@ def main() -> None:
 
     t0 = time.perf_counter()
     args = parse_args()
-    ctx, dev, owns_pg = init_standalone_eval_dist(preferred_device=args.device, timeout_minutes=240)
+    ctx, dev, owns_pg = init_standalone_eval_dist(preferred_device=args.device, timeout_minutes=20)
     try:
         torch_dt = torch.bfloat16 if args.dtype in ("bf16", "bfloat16") and dev.type == "cuda" else torch.float32
 

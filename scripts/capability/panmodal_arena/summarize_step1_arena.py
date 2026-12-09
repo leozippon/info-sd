@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from collections.abc import Mapping
 from datetime import datetime, timezone
 import json
 import math
@@ -45,6 +46,28 @@ from src.capability.s3_4_nextgen.calibration import fit_superfamily_demand_and_e
 from src.capability.supply_demand.corpus import atomic_write_json_with_sha256, sha256_file  # noqa: E402
 
 SAT3600_MIN_EPOCHS: int = 3600
+EQ3_E_MEM_SOURCE_POOL: str = "pure_random_sat3600"
+EQ3_W_DEFINITION: str = "eq3_dual_pool_E_mem_pure_random_over_E_gen_structured"
+
+
+def resolve_e_gen_source_pool(rec: Mapping[str, Any]) -> str:
+    """Resolve canonical Eq. (3) structured-corpus provenance label for `E_gen_epochs`."""
+    ptype = str(rec.get("pool_type", "")).strip().lower()
+    rspec = rec.get("run_spec") or {}
+    if ptype == "natural":
+        arm_id = str(rspec.get("natural_arm_id", "")).strip().upper()
+        if arm_id.startswith("M") and arm_id[1:].isdigit():
+            return f"natural_subset_{arm_id}"
+        if arm_id:
+            return f"natural_subset_{arm_id}"
+        return "natural_subset"
+    tags = rspec.get("extra_tags") or {}
+    track_tag = str(tags.get("arena_track", "")).lower()
+    bench_tag = str(tags.get("benchmark", "")).lower()
+    rid = str(rec.get("run_id", "")).lower()
+    if "hetero" in track_tag or "hetero" in bench_tag or "hetero" in rid:
+        return "synthetic_gt_hetero"
+    return "synthetic_gt_100m"
 
 
 def _now_utc() -> str:
@@ -195,6 +218,7 @@ def summarize_arena_receipts(
             "arch_family": fam,
             "cohort": "isd_candidate" if fam in all_isd_set else "sota_gatekeeper",
             "calibration_source": "sat3600" if not sat3600_missing else "missing_sat3600",
+            "E_mem_source_pool": EQ3_E_MEM_SOURCE_POOL,
             "sat3600_missing": sat3600_missing,
             "n_pure_random_runs": len(pr_list),
             "n_sat3600_calibration_runs": len(sat3600_list),
@@ -220,11 +244,12 @@ def summarize_arena_receipts(
         c_inf_val = None if sat3600_missing else (sup or {}).get("c_inf_per_p_total")
         e_mem_val = None if sat3600_missing else (sup or {}).get("E_mem_epochs")
 
-        win_info = extract_e_gen_and_window(ms_list, e_mem_epochs=e_mem_val)
+        cal_ms = [m for m in ms_list if float(m.get("Delta_cal", 0.0)) <= ONLINE_DELTA_CAL_GUARDRAIL] or ms_list
+        win_info = extract_e_gen_and_window(cal_ms, e_mem_epochs=e_mem_val)
         e_gen_val = win_info["E_gen_epochs"]
         w_val = win_info["W_window"]
+        e_gen_pool = resolve_e_gen_source_pool(rec)
 
-        cal_ms = [m for m in ms_list if float(m.get("Delta_cal", 0.0)) <= ONLINE_DELTA_CAL_GUARDRAIL] or ms_list
         best_univ_m = max(cal_ms, key=lambda m: float(m.get("delta_h_univ_cal", -1e9))) if cal_ms else fin
 
         geom = rec.get("training_geometry") or {}
@@ -274,6 +299,9 @@ def summarize_arena_receipts(
             "E_mem_epochs": e_mem_val,
             "E_gen_epochs": e_gen_val,
             "W_window": w_val,
+            "E_mem_source_pool": EQ3_E_MEM_SOURCE_POOL,
+            "E_gen_source_pool": e_gen_pool,
+            "W_definition": EQ3_W_DEFINITION,
             "delta_h_univ_cal": _opt_float(fin.get("delta_h_univ_cal")),
             "peak_delta_h_univ_cal": _opt_float(best_univ_m.get("delta_h_univ_cal")) if best_univ_m else None,
             "delta_h_spec": _opt_float(fin.get("delta_h_spec")),
@@ -360,7 +388,12 @@ def summarize_arena_receipts(
                 "delta_h_univ_cal": r["delta_h_univ_cal"],
                 "Delta_cal": r["Delta_cal"],
                 "c_inf_per_p_total": r["c_inf_per_p_total"],
+                "E_mem_epochs": r["E_mem_epochs"],
+                "E_gen_epochs": r["E_gen_epochs"],
                 "W_window": r["W_window"],
+                "E_mem_source_pool": r["E_mem_source_pool"],
+                "E_gen_source_pool": r["E_gen_source_pool"],
+                "W_definition": r["W_definition"],
                 "sat3600_missing": r["sat3600_missing"],
                 "guardrail_violated": r["guardrail_violated"],
                 "beats_all_sota_gatekeepers_on_core_tracks": r["beats_all_sota_gatekeepers_on_core_tracks"],
@@ -452,7 +485,12 @@ def summarize_arena_receipts(
                 "core_track_gatekeeper_checks": r["core_track_gatekeeper_checks"],
                 "sat3600_missing": r["sat3600_missing"],
                 "c_inf_per_p_total": r["c_inf_per_p_total"],
+                "E_mem_epochs": r["E_mem_epochs"],
+                "E_gen_epochs": r["E_gen_epochs"],
                 "W_window": r["W_window"],
+                "E_mem_source_pool": r["E_mem_source_pool"],
+                "E_gen_source_pool": r["E_gen_source_pool"],
+                "W_definition": r["W_definition"],
                 "delta_h_univ_cal": r["delta_h_univ_cal"],
                 "Delta_cal": r["Delta_cal"],
                 "lr_contact_p_at_l": r["lr_contact_p_at_l"],
@@ -553,7 +591,17 @@ def summarize_arena_receipts(
         arms_detail: dict[str, Any] = {}
         for nrec in sorted(nat_recs, key=lambda r: str((r.get("run_spec") or {}).get("natural_arm_id", ""))):
             arm_id = str((nrec.get("run_spec") or {}).get("natural_arm_id", ""))
-            fin_n = nrec.get("final_milestone") or ((nrec.get("milestones") or [{}])[-1])
+            fam_n = _arch_family_of(nrec)
+            sup_n = supply_calibration.get(fam_n)
+            sat_miss_n = True if sup_n is None else bool(sup_n.get("sat3600_missing", True))
+            emem_n = None if sat_miss_n else (sup_n or {}).get("E_mem_epochs")
+            ms_n = list(nrec.get("milestones") or [])
+            cal_ms_n = [m for m in ms_n if float(m.get("Delta_cal", 0.0)) <= ONLINE_DELTA_CAL_GUARDRAIL] or ms_n
+            win_n = extract_e_gen_and_window(cal_ms_n, e_mem_epochs=emem_n) if cal_ms_n else {
+                "E_gen_epochs": None,
+                "W_window": None,
+            }
+            fin_n = nrec.get("final_milestone") or (ms_n[-1] if ms_n else {})
             arms_detail[arm_id] = {
                 "run_id": nrec.get("run_id"),
                 "delta_h_univ_cal": fin_n.get("delta_h_univ_cal"),
@@ -570,6 +618,12 @@ def summarize_arena_receipts(
                 "flow_pairwise_dist_r2": fin_n.get("flow_pairwise_dist_r2"),
                 "flow_kabsch_rmsd_angstrom": fin_n.get("flow_kabsch_rmsd_angstrom"),
                 "Delta_cal": fin_n.get("Delta_cal"),
+                "E_mem_epochs": emem_n,
+                "E_gen_epochs": win_n.get("E_gen_epochs"),
+                "W_window": win_n.get("W_window"),
+                "E_mem_source_pool": EQ3_E_MEM_SOURCE_POOL,
+                "E_gen_source_pool": resolve_e_gen_source_pool(nrec),
+                "W_definition": EQ3_W_DEFINITION,
             }
             if arm_id.upper().startswith("M") and arm_id[1:].isdigit():
                 by_m_rows.append(

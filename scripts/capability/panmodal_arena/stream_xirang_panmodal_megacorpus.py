@@ -746,7 +746,12 @@ def prepare_consolidated_3layer_shield(
 
     for rec in oa_homolog:
         _reg50("open_audit_unseen_homolog", str(rec.get("record_id", "oah")), str(rec.get("sequence", "")))
-    for h_split in ("eval_unseen_homolog_M2000", "eval_unseen_homolog_s3_4_expanded_balanced_full"):
+    for h_split in (
+        "eval_unseen_homolog_M500",
+        "eval_unseen_homolog_M1000",
+        "eval_unseen_homolog_M2000",
+        "eval_unseen_homolog_s3_4_expanded_balanced_full",
+    ):
         hp = s3_4_bundle_dir / f"splits/{h_split}.npz"
         if hp.is_file():
             hs_store, hs_meta = load_packed_split_npz(hp)

@@ -1,9 +1,11 @@
 """Hybrid Muon/AdamW DDP trainer, Wide-Window Two-Stage schedule, and dual-pool + natural executor."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import contextlib
 from datetime import datetime, timezone
+import hashlib
+import io
 import json
 import math
 import os
@@ -56,7 +58,12 @@ from .evaluation import (
     fit_hill_saturation_curve,
     unwrap_arena_model,
 )
-from .models import PanModalArenaModel, SE3FlashFlowHead, count_arena_parameters
+from .models import (
+    PanModalArenaModel,
+    SE3FlashFlowHead,
+    count_arena_parameters,
+    extract_doc_spans_from_doc_ids,
+)
 from .spec import (
     ARENA_CHECKPOINT_SCHEMA,
     ARENA_RUN_RECEIPT_SCHEMA,
@@ -369,10 +376,77 @@ def sample_masked_sequence_batch(
     *,
     phase: str,
     generator: torch.Generator | None = None,
+    doc_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build `(masked_input_ids, seq_loss_mask, per_seq_mask_rates)` for `'mlm_15'`, `'hybrid_mdm'`, or `'mdm'`."""
+    """Build `(masked_input_ids, seq_loss_mask, per_unit_mask_rates)` for `'mlm_15'`, `'hybrid_mdm'`, or `'mdm'`.
+
+    When `doc_ids` (`LongTensor[B_pack, L_pack]`, `0..N_docs-1` for real tokens and `-1` for tail pad)
+    is supplied, per-sequence mask rates and the at-least-1-masked-token guarantee apply strictly
+    per packed document `0..N_docs-1` rather than per packed row.
+    """
     bsz, seq_len = targets.shape
     dev = targets.device
+
+    if doc_ids is not None:
+        d_ids = doc_ids.to(device=dev, dtype=torch.long)
+        v_mask = valid_mask.to(dtype=torch.bool) & (d_ids >= 0)
+        max_doc = int(d_ids.max().item()) if d_ids.numel() > 0 else -1
+        n_docs = max(0, max_doc + 1)
+        if n_docs == 0:
+            return (
+                targets.clone(),
+                torch.zeros_like(v_mask),
+                torch.zeros((0,), dtype=torch.float32, device=dev),
+            )
+
+        if phase == "mlm_15":
+            doc_rates = torch.full((n_docs,), 0.15, dtype=torch.float32, device=dev)
+        elif phase == "hybrid_mdm":
+            if n_docs <= 1:
+                coin = torch.rand((1,), device=dev, generator=generator) < 0.5
+                r_mdm = 0.05 + 0.90 * torch.rand((1,), device=dev, generator=generator)
+                doc_rates = torch.where(coin, torch.full_like(r_mdm, 0.15), r_mdm)
+            else:
+                n_mlm = n_docs // 2
+                n_mdm = n_docs - n_mlm
+                strata = (
+                    torch.arange(n_mdm, dtype=torch.float32, device=dev)
+                    + torch.rand((n_mdm,), device=dev, generator=generator)
+                ) / float(max(1, n_mdm))
+                mdm_rates = 0.05 + 0.90 * strata
+                mlm_rates = torch.full((n_mlm,), 0.15, dtype=torch.float32, device=dev)
+                combined = torch.cat([mlm_rates, mdm_rates], dim=0)
+                perm = torch.randperm(n_docs, device=dev, generator=generator)
+                doc_rates = combined[perm]
+        else:
+            strata = (
+                torch.arange(n_docs, dtype=torch.float32, device=dev)
+                + torch.rand((n_docs,), device=dev, generator=generator)
+            ) / float(max(1, n_docs))
+            perm = torch.randperm(n_docs, device=dev, generator=generator)
+            doc_rates = 0.05 + 0.90 * strata[perm]
+
+        tok_rates = doc_rates[d_ids.clamp(min=0)]
+        u_draw = torch.rand((bsz, seq_len), dtype=torch.float32, device=dev, generator=generator)
+        loss_mask = ((u_draw < tok_rates) & v_mask).contiguous()
+
+        valid_flat = v_mask.reshape(-1)
+        if bool(valid_flat.any().item()):
+            doc_flat = d_ids.reshape(-1)[valid_flat]
+            doc_valid_counts = torch.bincount(doc_flat, minlength=n_docs)
+            masked_doc_flat = d_ids.reshape(-1)[loss_mask.reshape(-1)]
+            doc_mask_counts = torch.bincount(masked_doc_flat, minlength=n_docs)
+            empty_docs = (doc_valid_counts > 0) & (doc_mask_counts == 0)
+            if bool(empty_docs.any().item()):
+                total_flat = bsz * seq_len
+                flat_indices = torch.arange(total_flat, dtype=torch.long, device=dev)[valid_flat]
+                first_idx = torch.full((n_docs,), total_flat, dtype=torch.long, device=dev)
+                first_idx.scatter_reduce_(0, doc_flat, flat_indices, reduce="amin", include_self=True)
+                loss_mask.view(-1)[first_idx[empty_docs]] = True
+
+        inp = torch.where(loss_mask, torch.full_like(targets, MASK_AA_ID), targets)
+        return inp, loss_mask, doc_rates
+
     v_mask = valid_mask.to(dtype=torch.bool)
 
     if phase == "mlm_15":
@@ -419,6 +493,71 @@ def sample_masked_sequence_batch(
     return inp, loss_mask, rates.squeeze(1)
 
 
+def _extract_packed_3d_document_tensors(
+    doc_spans: Sequence[tuple[int, int, int]],
+    *,
+    h_final: torch.Tensor,
+    h_mid: torch.Tensor | None,
+    ca_coords: torch.Tensor,
+    has_gt_3d: torch.Tensor,
+    active_3d_input: torch.Tensor,
+) -> tuple[
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """Unpack only the documents `d` where `has_gt_3d[b, s0:s1].any()` into compact `[N_3d_docs, L_3d_max, ...]` tensors."""
+    spans_3d: list[tuple[int, int, int]] = []
+    l_3d_max = 0
+    for b_r, s0, s1 in doc_spans:
+        ln = int(s1 - s0)
+        if ln > 0 and bool(has_gt_3d[int(b_r), int(s0) : int(s1)].any().item()):
+            spans_3d.append((int(b_r), int(s0), int(s1)))
+            if ln > l_3d_max:
+                l_3d_max = ln
+    if not spans_3d or l_3d_max <= 0:
+        return None, None, None, None, None
+
+    dev = h_final.device
+    h_fin_rows: list[torch.Tensor] = []
+    h_mid_rows: list[torch.Tensor] = []
+    ca_rows: list[torch.Tensor] = []
+    gt_rows: list[torch.Tensor] = []
+    act_rows: list[torch.Tensor] = []
+
+    for b_r, s0, s1 in spans_3d:
+        ln = s1 - s0
+        pad_r = l_3d_max - ln
+        hf_s = h_final[b_r, s0:s1, :]
+        ca_s = ca_coords[b_r, s0:s1, :]
+        gt_s = has_gt_3d[b_r, s0:s1]
+        ac_s = active_3d_input[b_r, s0:s1]
+        if pad_r > 0:
+            hf_s = F.pad(hf_s, (0, 0, 0, pad_r), value=0.0)
+            ca_pad = torch.full((pad_r, 3), float("nan"), dtype=ca_s.dtype, device=dev)
+            ca_s = torch.cat([ca_s, ca_pad], dim=0)
+            gt_s = F.pad(gt_s, (0, pad_r), value=False)
+            ac_s = F.pad(ac_s, (0, pad_r), value=False)
+        h_fin_rows.append(hf_s)
+        ca_rows.append(ca_s)
+        gt_rows.append(gt_s)
+        act_rows.append(ac_s)
+        if h_mid is not None:
+            hm_s = h_mid[b_r, s0:s1, :]
+            if pad_r > 0:
+                hm_s = F.pad(hm_s, (0, 0, 0, pad_r), value=0.0)
+            h_mid_rows.append(hm_s)
+
+    h_fin_sub = torch.stack(h_fin_rows, dim=0)
+    h_mid_sub = torch.stack(h_mid_rows, dim=0) if h_mid is not None else None
+    ca_sub = torch.stack(ca_rows, dim=0)
+    gt_sub = torch.stack(gt_rows, dim=0)
+    act_sub = torch.stack(act_rows, dim=0)
+    return h_mid_sub, h_fin_sub, ca_sub, gt_sub, act_sub
+
+
 def compute_arena_training_loss(
     model: nn.Module,
     *,
@@ -432,6 +571,9 @@ def compute_arena_training_loss(
     homolog_ids: torch.Tensor | None = None,
     homolog_valid: torch.Tensor | None = None,
     homolog_pre_sampled: bool = False,
+    doc_ids: torch.Tensor | None = None,
+    pos_ids: torch.Tensor | None = None,
+    doc_spans: Sequence[tuple[int, int, int]] | None = None,
     lr_scale: float = 1.0,
     in_cooldown: bool | None = None,
     precision: str = "bf16",
@@ -441,7 +583,21 @@ def compute_arena_training_loss(
     raw = unwrap_arena_model(model)
     spec = raw.spec
     dev = targets_aa.device
-    v_mask = valid_mask.to(dtype=torch.bool)
+    eff_doc_ids = doc_ids.to(device=dev, dtype=torch.long) if doc_ids is not None else None
+    if eff_doc_ids is not None:
+        v_mask = valid_mask.to(dtype=torch.bool) & (eff_doc_ids >= 0)
+        eff_doc_spans: list[tuple[int, int, int]] | None = (
+            [(int(b_r), int(s0), int(s1)) for (b_r, s0, s1) in doc_spans]
+            if doc_spans is not None
+            else extract_doc_spans_from_doc_ids(eff_doc_ids)
+        )
+    else:
+        v_mask = valid_mask.to(dtype=torch.bool)
+        eff_doc_spans = (
+            [(int(b_r), int(s0), int(s1)) for (b_r, s0, s1) in doc_spans]
+            if doc_spans is not None
+            else None
+        )
 
     eff_lr_scale = max(0.0, min(1.0, float(lr_scale)))
     eff_in_cooldown = (
@@ -456,7 +612,12 @@ def compute_arena_training_loss(
         aux_scale = 1.0
         flow_trunk_alpha = 0.05
 
-    inp_aa, seq_loss_mask, mask_rates = sample_masked_sequence_batch(targets_aa, v_mask, phase=phase)
+    inp_aa, seq_loss_mask, mask_rates = sample_masked_sequence_batch(
+        targets_aa,
+        v_mask,
+        phase=phase,
+        doc_ids=eff_doc_ids,
+    )
 
     # For DPLM-2 / ESM-3: prepare dual-track Z_1 input with 40% chain drop + masked Z_1 target supervision
     z1_input_arg: torch.Tensor | None = z1_targets
@@ -467,8 +628,20 @@ def compute_arena_training_loss(
         bsz, seq_len = targets_aa.shape
         if z1_targets is not None:
             valid_z = v_mask & (z1_targets >= 0) & (z1_targets < Z_VOCAB_SIZE)
-            drop_chain = torch.rand((bsz, 1), device=dev) < spec.p_chain_struct_drop
-            u_z = torch.rand((bsz, seq_len), device=dev) < mask_rates.unsqueeze(1)
+            if eff_doc_ids is not None:
+                n_docs_z = max(1, int(mask_rates.numel()))
+                doc_drop = torch.rand((n_docs_z,), device=dev) < spec.p_chain_struct_drop
+                safe_doc = eff_doc_ids.clamp(min=0)
+                drop_chain = doc_drop[safe_doc]
+                tok_rates = (
+                    mask_rates[safe_doc]
+                    if int(mask_rates.numel()) > 0
+                    else torch.zeros((bsz, seq_len), dtype=torch.float32, device=dev)
+                )
+                u_z = torch.rand((bsz, seq_len), device=dev) < tok_rates
+            else:
+                drop_chain = torch.rand((bsz, 1), device=dev) < spec.p_chain_struct_drop
+                u_z = torch.rand((bsz, seq_len), device=dev) < mask_rates.unsqueeze(1)
             mask_z_pos = valid_z & (drop_chain | u_z)
             z_in = torch.where(mask_z_pos, torch.full_like(z1_targets, MASK_Z_ID), z1_targets)
             z_in = torch.where(valid_z | mask_z_pos, z_in, torch.full_like(z_in, MASK_Z_ID))
@@ -496,6 +669,19 @@ def compute_arena_training_loss(
 
     flash_flow_loss: torch.Tensor | None = None
     flash_flow_val: float = 0.0
+    aux_h_mid: torch.Tensor | None = None
+    aux_h_final: torch.Tensor | None = None
+    aux_ca: torch.Tensor | None = None
+    aux_has_gt_3d: torch.Tensor | None = None
+    aux_act_3d: torch.Tensor | None = None
+
+    fwd_extra_kwargs: dict[str, Any] = {}
+    if eff_doc_ids is not None or pos_ids is not None or eff_doc_spans is not None:
+        fwd_extra_kwargs = {
+            "doc_ids": eff_doc_ids,
+            "pos_ids": pos_ids,
+            "doc_spans": eff_doc_spans,
+        }
 
     with ac_ctx:
         out = model(
@@ -509,7 +695,25 @@ def compute_arena_training_loss(
             homolog_ids=homolog_ids,
             homolog_valid=homolog_valid,
             homolog_pre_sampled=homolog_pre_sampled,
+            **fwd_extra_kwargs,
         )
+        if ca_for_targets is not None and out.has_gt_3d is not None and out.active_3d_input is not None:
+            if eff_doc_spans is not None:
+                aux_h_mid, aux_h_final, aux_ca, aux_has_gt_3d, aux_act_3d = _extract_packed_3d_document_tensors(
+                    eff_doc_spans,
+                    h_final=out.h_final,
+                    h_mid=out.h_mid,
+                    ca_coords=ca_for_targets,
+                    has_gt_3d=out.has_gt_3d,
+                    active_3d_input=out.active_3d_input,
+                )
+            else:
+                aux_h_mid = out.h_mid
+                aux_h_final = out.h_final
+                aux_ca = ca_for_targets
+                aux_has_gt_3d = out.has_gt_3d
+                aux_act_3d = out.active_3d_input
+
         # Execute SE3FlashFlowHead inside BF16 autocast so its denoiser blocks hit 100% Native BF16 FlashAttention-2
         # (95%-detached bifurcated 0.05*h_mid + 0.45*h_mid.detach() + 0.50*h_final.detach() for Round-3 candidates).
         if (
@@ -520,21 +724,38 @@ def compute_arena_training_loss(
             and out.has_gt_3d is not None
             and out.active_3d_input is not None
         ):
-            h_aux_cond = raw.get_aux_conditioning(out)
-            h_flow_in = raw.get_flow_conditioning(
-                out,
-                for_training=True,
-                trunk_grad_alpha=flow_trunk_alpha,
-            )
-            cf_raw = raw.aux_head.extract_contact_factors(h_aux_cond.detach())
-            cf_det = cf_raw.detach() if spec.is_cd_bifurcated_flash2_isd_candidate else cf_raw
-            flash_flow_loss, flash_flow_val = raw.flow_head.compute_loss(
-                h_flow_in,
-                ca_for_targets,
-                has_gt_3d=out.has_gt_3d,
-                active_3d_input=out.active_3d_input,
-                contact_factors=cf_det,
-            )
+            if aux_ca is None or aux_h_final is None or aux_has_gt_3d is None or aux_act_3d is None:
+                flash_flow_loss = out.h_final.float().sum() * 0.0
+                flash_flow_val = 0.0
+            else:
+                h_aux_cond = (
+                    aux_h_mid
+                    if (
+                        (spec.is_bifurcated_flash2_isd_candidate or spec.is_champion_fusion_isd_candidate)
+                        and aux_h_mid is not None
+                    )
+                    else aux_h_final
+                )
+                if spec.is_cd_bifurcated_flash2_isd_candidate and aux_h_mid is not None:
+                    alpha_f = max(0.0, min(1.0, float(flow_trunk_alpha)))
+                    h_flow_in = (
+                        aux_h_mid.detach()
+                        if alpha_f <= 0.0
+                        else (alpha_f * aux_h_mid + (1.0 - alpha_f) * aux_h_mid.detach())
+                    )
+                elif spec.is_bifurcated_flash2_isd_candidate and aux_h_mid is not None:
+                    h_flow_in = 0.05 * aux_h_mid + 0.45 * aux_h_mid.detach() + 0.50 * aux_h_final.detach()
+                else:
+                    h_flow_in = aux_h_final
+                cf_raw = raw.aux_head.extract_contact_factors(h_aux_cond.detach())
+                cf_det = cf_raw.detach() if spec.is_cd_bifurcated_flash2_isd_candidate else cf_raw
+                flash_flow_loss, flash_flow_val = raw.flow_head.compute_loss(
+                    h_flow_in,
+                    aux_ca,
+                    has_gt_3d=aux_has_gt_3d,
+                    active_3d_input=aux_act_3d,
+                    contact_factors=cf_det,
+                )
 
     # Exact float32 loss computation
     amp_dev = "cuda" if dev.type == "cuda" else "cpu"
@@ -601,15 +822,23 @@ def compute_arena_training_loss(
                 flow_loss = total_loss * 0.0
                 flow_val = 0.0
                 b_loss_final = total_loss * 0.0
-                if raw.flow_head is None:
-                    assert out.h_mid is not None and raw.final_burial_head is not None
+                if aux_ca is None or aux_h_final is None or aux_has_gt_3d is None or aux_act_3d is None:
+                    c_loss = total_loss * 0.0
+                    b_loss = total_loss * 0.0
+                    aux_m: dict[str, float] = {
+                        "contact_bce": 0.0,
+                        "burial_l1": 0.0,
+                        "final_burial_l1": 0.0,
+                    }
+                elif raw.flow_head is None:
+                    assert aux_h_mid is not None and raw.final_burial_head is not None
                     c_loss, b_loss, b_loss_final, aux_m = raw.aux_head.compute_bifurcated_loss(
-                        out.h_mid,
-                        out.h_final,
+                        aux_h_mid,
+                        aux_h_final,
                         raw.final_burial_head,
-                        ca_for_targets,
-                        out.has_gt_3d,
-                        supervise_res_mask=(~out.active_3d_input),
+                        aux_ca,
+                        aux_has_gt_3d,
+                        supervise_res_mask=(~aux_act_3d),
                         long_range_emphasis=True,
                     )
                 elif spec.uses_flash_flow_head:
@@ -618,55 +847,55 @@ def compute_arena_training_loss(
                     flow_val = flash_flow_val
                     if (
                         spec.is_bifurcated_flash2_isd_candidate
-                        and out.h_mid is not None
+                        and aux_h_mid is not None
                         and raw.final_burial_head is not None
                     ):
                         c_loss, b_loss, b_loss_final, aux_m = raw.aux_head.compute_bifurcated_loss(
-                            out.h_mid,
-                            out.h_final,
+                            aux_h_mid,
+                            aux_h_final,
                             raw.final_burial_head,
-                            ca_for_targets,
-                            out.has_gt_3d,
-                            supervise_res_mask=(~out.active_3d_input),
+                            aux_ca,
+                            aux_has_gt_3d,
+                            supervise_res_mask=(~aux_act_3d),
                             long_range_emphasis=True,
                         )
                     else:
                         # Legacy Round-2 1.0x undamped biophysical aux gradients on out.h_final
                         c_loss, b_loss, aux_m = raw.aux_head.compute_loss(
-                            out.h_final,
-                            ca_for_targets,
-                            out.has_gt_3d,
-                            supervise_res_mask=(~out.active_3d_input),
+                            aux_h_final,
+                            aux_ca,
+                            aux_has_gt_3d,
+                            supervise_res_mask=(~aux_act_3d),
                             long_range_emphasis=True,
                         )
                 elif spec.uses_flowformer_head:
-                    h_flow_in = 0.10 * out.h_final + 0.90 * out.h_final.detach()
-                    c_logits_det = raw.aux_head.predict_contact_logits(out.h_final.detach())
+                    h_flow_in = 0.10 * aux_h_final + 0.90 * aux_h_final.detach()
+                    c_logits_det = raw.aux_head.predict_contact_logits(aux_h_final.detach())
                     flow_loss, flow_val = raw.flow_head.compute_loss(
                         h_flow_in,
-                        ca_for_targets,
-                        has_gt_3d=out.has_gt_3d,
-                        active_3d_input=out.active_3d_input,
+                        aux_ca,
+                        has_gt_3d=aux_has_gt_3d,
+                        active_3d_input=aux_act_3d,
                         contact_logits=c_logits_det,
                     )
-                    pure_3d_mask = out.has_gt_3d & (~out.active_3d_input.any(dim=1, keepdim=True))
-                    h_aux_in = 0.15 * out.h_final + 0.85 * out.h_final.detach()
+                    pure_3d_mask = aux_has_gt_3d & (~aux_act_3d.any(dim=1, keepdim=True))
+                    h_aux_in = 0.15 * aux_h_final + 0.85 * aux_h_final.detach()
                     c_loss, b_loss, aux_m = raw.aux_head.compute_loss(
                         h_aux_in,
-                        ca_for_targets,
+                        aux_ca,
                         pure_3d_mask,
                     )
                 else:
                     flow_loss, flow_val = raw.flow_head.compute_loss(
-                        out.h_final,
-                        ca_for_targets,
-                        has_gt_3d=out.has_gt_3d,
-                        active_3d_input=out.active_3d_input,
+                        aux_h_final,
+                        aux_ca,
+                        has_gt_3d=aux_has_gt_3d,
+                        active_3d_input=aux_act_3d,
                     )
                     c_loss, b_loss, aux_m = raw.aux_head.compute_loss(
-                        out.h_final,
-                        ca_for_targets,
-                        out.has_gt_3d,
+                        aux_h_final,
+                        aux_ca,
+                        aux_has_gt_3d,
                     )
                 total_loss = (
                     total_loss
@@ -759,9 +988,55 @@ class _NaturalStructAndZ1Helper:
         return coords_t, z1_t
 
 
-def _atomic_write_sha256_sidecar(target_path: Path) -> str:
-    """Atomically write `<target_path>.sha256` sidecar containing `<sha256>  <filename>\\n`."""
-    digest = sha256_file(target_path)
+_STREAMING_SAVE_BUFFER_BYTES: int = 8 * 1024 * 1024
+
+
+class _StreamingSha256Writer:
+    """Append-only binary stream wrapper hashing every written chunk in memory with zero secondary disk read."""
+
+    def __init__(self, raw_fh: io.BufferedWriter) -> None:
+        self._fh = raw_fh
+        self._hasher = hashlib.sha256()
+        self._bytes_written = 0
+
+    @property
+    def bytes_written(self) -> int:
+        return self._bytes_written
+
+    def hexdigest(self) -> str:
+        return self._hasher.hexdigest()
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        mv = memoryview(data).cast("B")
+        n = int(self._fh.write(mv))
+        if n != len(mv):
+            raise OSError(f"Short write to streaming checkpoint file: wrote {n} of {len(mv)} bytes")
+        self._hasher.update(mv)
+        self._bytes_written += n
+        return n
+
+    def flush(self) -> None:
+        self._fh.flush()
+
+    def tell(self) -> int:
+        return self._bytes_written
+
+    def writable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return False
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if (whence == io.SEEK_CUR and int(offset) == 0) or (
+            whence == io.SEEK_SET and int(offset) == self._bytes_written
+        ):
+            return self._bytes_written
+        raise io.UnsupportedOperation("_StreamingSha256Writer is append-only to guarantee exact SHA-256")
+
+
+def _atomic_write_precomputed_sha256_sidecar(target_path: Path, digest: str) -> str:
+    """Atomically write `<target_path>.sha256` sidecar from an already computed `digest`."""
     sidecar = Path(f"{target_path}.sha256")
     tmp = sidecar.with_name(f".{sidecar.name}.tmp-{os.getpid()}-{time.monotonic_ns()}")
     try:
@@ -774,6 +1049,32 @@ def _atomic_write_sha256_sidecar(target_path: Path) -> str:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
     return digest
+
+
+def atomic_torch_save_streaming_sha256(path: Path | str, payload: Mapping[str, Any]) -> str:
+    """Atomically serialize `payload` via `torch.save` while streaming SHA-256 and writing `<path>.sha256` with zero re-read."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_ckpt = target.with_name(f".{target.name}.tmp-{os.getpid()}-{time.monotonic_ns()}")
+    obj = payload if isinstance(payload, dict) else dict(payload)
+    try:
+        with open(tmp_ckpt, "wb", buffering=_STREAMING_SAVE_BUFFER_BYTES) as raw_fh:
+            writer = _StreamingSha256Writer(raw_fh)
+            torch.save(obj, writer)
+            writer.flush()
+            os.fsync(raw_fh.fileno())
+            digest = writer.hexdigest()
+        os.replace(tmp_ckpt, target)
+    finally:
+        if tmp_ckpt.exists():
+            tmp_ckpt.unlink(missing_ok=True)
+    return _atomic_write_precomputed_sha256_sidecar(target, digest)
+
+
+def _atomic_write_sha256_sidecar(target_path: Path) -> str:
+    """Atomically write `<target_path>.sha256` sidecar containing `<sha256>  <filename>\\n`."""
+    digest = sha256_file(target_path)
+    return _atomic_write_precomputed_sha256_sidecar(target_path, digest)
 
 
 def _is_verified_file_with_sha256(target_path: Path) -> bool:
@@ -1065,8 +1366,7 @@ def execute_arena_run(
             "milestones": milestones,
             "max_delta_cal_observed": float(max_delta_cal_observed),
         }
-        atomic_torch_save(ckpt_path, payload)
-        _atomic_write_sha256_sidecar(ckpt_path)
+        atomic_torch_save_streaming_sha256(ckpt_path, payload)
         last_ckpt_t = time.monotonic()
 
     def _save_atomic_wsd_fork(cur_epoch: int, cur_lr_scale: float) -> None:
@@ -1090,8 +1390,7 @@ def execute_arena_run(
                 "milestones": list(milestones),
                 "max_delta_cal_observed": float(max_delta_cal_observed),
             }
-            atomic_torch_save(wsd_fork_path, fork_payload)
-            _atomic_write_sha256_sidecar(wsd_fork_path)
+            atomic_torch_save_streaming_sha256(wsd_fork_path, fork_payload)
         if ctx.is_distributed:
             dist.barrier()
 
@@ -1456,6 +1755,7 @@ def execute_arena_run(
 
 
 __all__ = [
+    "atomic_torch_save_streaming_sha256",
     "build_arena_optimizer",
     "compute_arena_training_loss",
     "execute_arena_run",

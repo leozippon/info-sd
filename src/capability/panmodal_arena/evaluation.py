@@ -240,13 +240,18 @@ def parse_megascale_wt_entries(
 
     Variant target convention matches `S3.4` (`evaluate_megascale_ddg` & `probes.py`):
     `stability_target` (`v[3]`) is physical folding stability (higher = more stable), scored against
-    signed `log P(mut) - log P(wt)` without `abs(...)`.
+    signed `log P(mut) - log P(wt)` without `abs(...)`. For `kind == "synthetic_gt_hetero"` domains,
+    if `target_sign_convention` (domain-level or top-level) is `"stability_positive_neg_delta_e"`,
+    `+float(raw_y)` is used directly; if a legacy `synthetic_gt_hetero` bundle lacks that sign
+    convention (exported as destabilizing-positive `+Delta E_total`), `-float(raw_y)` is applied
+    explicitly on load to convert to physical stability (`-Delta E_total`).
     """
     if ms_doc is None:
         return []
     if not isinstance(ms_doc, Mapping) or len(ms_doc) == 0:
         raise RuntimeError("MegaScale payload is present on disk but empty or not a JSON object.")
 
+    doc_sign = str(ms_doc.get("target_sign_convention") or "").strip()
     raw_domains = ms_doc.get("domains")
     raw_targets = ms_doc.get("targets")
     use_domains_schema = isinstance(raw_domains, Sequence) and len(raw_domains) > 0
@@ -281,6 +286,13 @@ def parse_megascale_wt_entries(
             rec.get("cath_h")
             or (cath_tops[0] if isinstance(cath_tops, Sequence) and not isinstance(cath_tops, str) and len(cath_tops) > 0 else "")
         )
+        dom_kind = str(rec.get("kind") or "").strip()
+        raw_dom_sign = rec.get("target_sign_convention")
+        dom_sign = str(raw_dom_sign if raw_dom_sign is not None else doc_sign).strip()
+        negate_legacy_hetero = (
+            dom_kind == "synthetic_gt_hetero"
+            and dom_sign != "stability_positive_neg_delta_e"
+        )
 
         raw_vars = rec.get("variants") if rec.get("variants") is not None else rec.get("mutations")
         if not isinstance(raw_vars, Sequence):
@@ -292,7 +304,8 @@ def parse_megascale_wt_entries(
                 p0 = int(item[0])
                 w_ch = str(item[1]).strip().upper()
                 m_ch = str(item[2]).strip().upper()
-                y_val = float(item[3])
+                raw_y_val = float(item[3])
+                y_val = -raw_y_val if negate_legacy_hetero else raw_y_val
             elif isinstance(item, Mapping):
                 if "pos0" in item:
                     p0 = int(item["pos0"])
@@ -314,7 +327,8 @@ def parse_megascale_wt_entries(
                 )
                 if raw_y is None:
                     continue
-                y_val = float(raw_y)
+                raw_y_val = float(raw_y)
+                y_val = -raw_y_val if negate_legacy_hetero else raw_y_val
             else:
                 continue
 

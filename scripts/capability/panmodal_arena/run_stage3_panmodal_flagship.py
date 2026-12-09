@@ -56,7 +56,7 @@ from src.capability.panmodal_arena.spec import (  # noqa: E402
 )
 from src.capability.panmodal_arena.stage3_flagship import (  # noqa: E402
     Stage3FlagshipConfig,
-    execute_stage3_flagship_run,
+    run_stage3_panmodal_flagship,
 )
 from src.capability.supply_demand.corpus import atomic_write_json_with_sha256, sha256_file  # noqa: E402
 from src.capability.supply_demand.training import setup_distributed  # noqa: E402
@@ -166,15 +166,40 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--natural-bundle-dir", type=Path, default=None, help="Zero-leakage Stage2Bundle root for eval")
     p.add_argument("--output-dir", type=Path, default=None, help="Stage-3 flagship output root")
 
-    # Token budget, batching, optimizer, & WSD schedule
+    # Token budget, batching, sequence packing, optimizer, & realized-token WSD schedule
     p.add_argument("--total-tokens", type=int, default=25_000_000_000)
     p.add_argument("--global-batch-tokens", type=int, default=1_048_576)
     p.add_argument("--global-batch-samples", type=int, default=256)
     p.add_argument("--micro-batch-size", type=int, default=4)
+    p.add_argument(
+        "--use-sequence-packing",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable document-isolated variable-length sequence packing (default: enabled)",
+    )
+    p.add_argument(
+        "--pack-max-tokens",
+        type=int,
+        default=4096,
+        help="Maximum packed sequence bin length in tokens (default: 4096)",
+    )
+    p.add_argument(
+        "--target-global-real-tokens",
+        type=int,
+        default=None,
+        help="Target cross-rank real non-padding tokens per optimizer step (e.g. 1200000)",
+    )
     p.add_argument("--struct-batch-ratio", type=float, default=0.40)
     p.add_argument("--warmup-fraction", type=float, default=0.02)
+    p.add_argument("--warmup-tokens", type=int, default=None, help="Explicit WSD warmup realized-token override")
     p.add_argument("--bifurcation-fraction", type=float, default=0.75)
     p.add_argument("--cooldown-fraction", type=float, default=0.20)
+    p.add_argument("--cooldown-tokens", type=int, default=None, help="Explicit WSD cooldown realized-token override")
+    p.add_argument(
+        "--open-ended-wsd-plateau",
+        action="store_true",
+        help="Hold peak-LR WSD plateau open-endedly until online marginal slope plateau, trigger_wsd_bifurcation.json, or safety ceiling",
+    )
     p.add_argument("--min-lr-ratio", type=float, default=0.05)
     p.add_argument("--cooldown-schedule", choices=("cosine", "linear"), default="cosine")
     p.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
@@ -191,14 +216,38 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-per-family-per-epoch", type=int, default=64)
     p.add_argument("--dark-keep-fraction", type=float, default=0.35)
     p.add_argument("--length-bucket-window", type=int, default=64)
-    p.add_argument("--checkpoint-every-steps", type=int, default=200)
-    p.add_argument("--checkpoint-interval-sec", type=float, default=180.0)
+    p.add_argument("--checkpoint-every-steps", type=int, default=1000)
+    p.add_argument("--checkpoint-interval-sec", type=float, default=2100.0)
     p.add_argument("--heartbeat-interval-sec", type=float, default=30.0)
     p.add_argument(
         "--milestone-checkpoint-every-tokens",
         type=int,
         default=0,
         help="Persist sparse permanent ckpt_tok_*.pt + standalone milestone JSON every N realized tokens (0=disabled)",
+    )
+    p.add_argument(
+        "--max-retained-milestone-checkpoints",
+        type=int,
+        default=6,
+        help="Maximum retained ckpt_tok_*.pt weight archives on disk while keeping all milestone JSONs (0=unlimited)",
+    )
+    p.add_argument(
+        "--online-slope-min-tokens",
+        type=int,
+        default=0,
+        help="Minimum realized_tokens_seen before online marginal slope plateau stopping can trigger",
+    )
+    p.add_argument(
+        "--online-slope-threshold",
+        type=float,
+        default=None,
+        help="Threshold on d_delta_h_univ_cal_per_realized_epoch & d_delta_h_spec_cal_per_realized_epoch to trigger WSD fork+cooldown",
+    )
+    p.add_argument(
+        "--online-slope-patience",
+        type=int,
+        default=2,
+        help="Consecutive milestone evaluations meeting --online-slope-threshold required to trigger WSD fork+cooldown",
     )
     p.add_argument(
         "--max-sampler-steps-per-epoch",
@@ -237,9 +286,14 @@ def build_flagship_config_from_args(args: argparse.Namespace) -> Stage3FlagshipC
     track = _normalize_track_arg(args.track)
     mspec = _resolve_model_spec_from_args(args)
     obj = args.objective or default_arena_objective_for_family(mspec.arch_family, pool_type="natural")
+    eff_gbt = int(
+        args.target_global_real_tokens
+        if args.target_global_real_tokens is not None
+        else args.global_batch_tokens
+    )
     bspec = Stage3BifurcationSpec(
         total_tokens=int(args.total_tokens),
-        global_batch_tokens=int(args.global_batch_tokens),
+        global_batch_tokens=eff_gbt,
         warmup_fraction=float(args.warmup_fraction),
         bifurcation_fraction=float(args.bifurcation_fraction),
         cooldown_fraction=float(args.cooldown_fraction),
@@ -251,6 +305,9 @@ def build_flagship_config_from_args(args: argparse.Namespace) -> Stage3FlagshipC
         track_a_index_relpath=str(args.track_a_index_relpath),
         track_b_index_relpath=str(args.track_b_index_relpath),
         fork_checkpoint_filename=str(args.fork_checkpoint_filename),
+        open_ended_wsd_plateau=bool(args.open_ended_wsd_plateau),
+        warmup_tokens_override=args.warmup_tokens,
+        cooldown_tokens_override=args.cooldown_tokens,
     )
     default_rid = f"s3_5_flagship_{track}_{mspec.scale_tier}_{mspec.arch_family}_{obj}"
     rid = slugify_token(args.run_id or default_rid)
@@ -263,6 +320,10 @@ def build_flagship_config_from_args(args: argparse.Namespace) -> Stage3FlagshipC
         two_stage_mlm_fraction=float(args.two_stage_mlm_fraction),
         struct_batch_ratio=float(args.struct_batch_ratio),
         micro_batch_size=int(args.micro_batch_size),
+        use_sequence_packing=bool(args.use_sequence_packing),
+        pack_max_tokens=int(args.pack_max_tokens),
+        target_global_real_tokens=args.target_global_real_tokens,
+        open_ended_wsd_plateau=bool(args.open_ended_wsd_plateau),
         optimizer=str(args.optimizer),
         peak_lr_override=args.peak_lr,
         muon_lr=float(args.muon_lr),
@@ -280,6 +341,10 @@ def build_flagship_config_from_args(args: argparse.Namespace) -> Stage3FlagshipC
         checkpoint_interval_sec=float(args.checkpoint_interval_sec),
         heartbeat_interval_sec=float(args.heartbeat_interval_sec),
         milestone_checkpoint_every_tokens=int(args.milestone_checkpoint_every_tokens),
+        max_retained_milestone_checkpoints=int(args.max_retained_milestone_checkpoints),
+        online_slope_min_tokens=int(args.online_slope_min_tokens),
+        online_slope_threshold=args.online_slope_threshold,
+        online_slope_patience=int(args.online_slope_patience),
         max_sampler_steps_per_epoch=args.max_sampler_steps_per_epoch,
         seed=int(args.seed),
     )
@@ -308,7 +373,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ctx = setup_distributed(device=args.device)
     owns_pg = dist.is_available() and dist.is_initialized() and int(os.environ.get("WORLD_SIZE", "1")) > 1
     try:
-        res = execute_stage3_flagship_run(
+        res = run_stage3_panmodal_flagship(
             cfg,
             output_dir=args.output_dir,
             megacorpus_root=args.megacorpus_root,
@@ -322,9 +387,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             stop_after_steps=args.stop_after_steps,
         )
         if ctx.rank == 0:
+            t_geom = res.get("training_geometry") or {}
             print(
                 f"[stage3-flagship] {cfg.run_id} ({cfg.track}) -> status={res.get('status')} "
-                f"step={res.get('final_global_step', res.get('global_step'))}",
+                f"step={t_geom.get('final_global_step', res.get('global_step'))} "
+                f"realized_tokens={res.get('realized_tokens_seen', t_geom.get('realized_tokens_seen'))}",
                 flush=True,
             )
         return 0

@@ -102,6 +102,26 @@ def _load_verified_cached_json(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def is_head_to_head_eval_verified(eval_json_path: Path | str) -> bool:
+    """Return True iff `eval_json_path` exists, matches `.sha256`, has `status == 'complete'`, and non-empty `models`."""
+    doc = _load_verified_cached_json(Path(eval_json_path))
+    if doc is None:
+        return False
+    if doc.get("status") != "complete":
+        return False
+    if doc.get("schema") not in (HEAD_TO_HEAD_SCHEMA, "epistasis_head_to_head_eval"):
+        return False
+    models = doc.get("models")
+    if not isinstance(models, Mapping) or len(models) == 0:
+        return False
+    if not all(isinstance(v, Mapping) and len(v) > 0 for v in models.values()):
+        return False
+    eval_cfg = doc.get("eval_config")
+    if isinstance(eval_cfg, Mapping) and eval_cfg.get("mlm15_checkpoint_name") is not None and len(models) < 2:
+        return False
+    return True
+
+
 def _ndcg_at_frac(scores: np.ndarray, labels: np.ndarray, frac: float = 0.10) -> float:
     n = int(labels.size)
     if n < 2:
@@ -762,8 +782,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    was_dist_initialized = dist.is_available() and dist.is_initialized()
     ctx = setup_distributed(device=args.device)
-    owns_pg = dist.is_available() and dist.is_initialized() and int(os.environ.get("WORLD_SIZE", "1")) > 1
+    owns_pg = (
+        (not was_dist_initialized)
+        and dist.is_available()
+        and dist.is_initialized()
+        and int(os.environ.get("WORLD_SIZE", "1")) > 1
+    )
     clean_completion = False
 
     try:

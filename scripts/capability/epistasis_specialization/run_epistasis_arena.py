@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -21,6 +22,12 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import torch.distributed as dist  # noqa: E402
+
+from scripts.capability.epistasis_specialization.eval_epistasis_head_to_head import (  # noqa: E402
+    is_head_to_head_eval_verified,
+    main as run_head_to_head_eval_main,
+)
 from src.capability.epistasis_specialization import (  # noqa: E402
     EPISTASIS_LEVELS,
     EPISTASIS_POOL_TYPES,
@@ -133,6 +140,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--device", type=str, default=None, help="Explicit torch device ('cpu', 'cuda:0', etc.).")
     p.add_argument("--force-rerun", action="store_true", default=False)
+
+    # Optional StageC head-to-head evaluation hook (executes even if training receipt already completed!)
+    p.add_argument(
+        "--final-eval-json",
+        type=Path,
+        default=None,
+        help="Optional StageC head-to-head evaluation receipt path; runs whenever missing or SHA-256 unverified.",
+    )
+    p.add_argument("--final-eval-id", type=str, default=None)
+    p.add_argument("--final-eval-mlm15-checkpoint", type=Path, default=None)
+    p.add_argument("--final-eval-l0-label", type=str, default="l0_epistasis")
+    p.add_argument("--final-eval-mlm15-label", type=str, default="main_mlm_15")
+    p.add_argument("--final-eval-cache-dir", type=Path, default=None)
+    p.add_argument("--max-multimutants-per-assay", type=int, default=1024)
     return p
 
 
@@ -148,6 +169,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.train_mode == "midtrain_from_wsd_fork" and args.fork_checkpoint is None:
         raise ValueError("--fork-checkpoint is required when --train-mode=midtrain_from_wsd_fork")
+    if args.final_eval_json is not None and args.pool_type not in ("hetero_synthetic", "natural"):
+        raise ValueError(
+            f"--final-eval-json StageC evaluation requires --pool-type in ('hetero_synthetic', 'natural'), got {args.pool_type!r}"
+        )
 
     model_spec = _resolve_model_spec(args.arch_family, args.scale_tier, int(args.max_seq_len))
     obj_cfg = EpistasisObjectiveConfig(
@@ -198,30 +223,122 @@ def main(argv: Sequence[str] | None = None) -> int:
         natural_arm_id=args.natural_arm_id,
     )
 
-    receipt = run_epistasis_training(
-        run_spec,
-        output_dir=args.output_dir,
-        fork_checkpoint=args.fork_checkpoint,
-        pure_random_dir=args.pure_random_dir,
-        hetero_bundle_dir=args.hetero_bundle_dir,
-        natural_bundle_dir=args.natural_bundle_dir,
-        device=args.device,
-        force_rerun=bool(args.force_rerun),
-    )
+    was_dist_initialized = dist.is_available() and dist.is_initialized()
+    clean_completion = False
+    try:
+        receipt = run_epistasis_training(
+            run_spec,
+            output_dir=args.output_dir,
+            fork_checkpoint=args.fork_checkpoint,
+            pure_random_dir=args.pure_random_dir,
+            hetero_bundle_dir=args.hetero_bundle_dir,
+            natural_bundle_dir=args.natural_bundle_dir,
+            device=args.device,
+            force_rerun=bool(args.force_rerun),
+        )
 
-    summary_out = {
-        "run_id": receipt["run_id"],
-        "status": receipt["status"],
-        "completed_epoch": receipt["completed_epoch"],
-        "global_step": receipt["global_step"],
-        "max_delta_cal_observed": receipt["max_delta_cal_observed"],
-        "guardrail_violated": receipt["guardrail_violated"],
-        "summary_metrics": receipt.get("summary_metrics"),
-    }
-    print(json.dumps(summary_out, indent=2, sort_keys=True), flush=True)
-    if receipt.get("status") == "preempted":
-        return int(PREEMPT_EXIT_CODE)
-    return 0
+        summary_out = {
+            "run_id": receipt["run_id"],
+            "status": receipt["status"],
+            "completed_epoch": receipt["completed_epoch"],
+            "global_step": receipt["global_step"],
+            "max_delta_cal_observed": receipt["max_delta_cal_observed"],
+            "guardrail_violated": receipt["guardrail_violated"],
+            "summary_metrics": receipt.get("summary_metrics"),
+        }
+
+        if receipt.get("status") == "preempted":
+            is_rank0 = (not (dist.is_available() and dist.is_initialized())) or dist.get_rank() == 0
+            if is_rank0:
+                print(json.dumps(summary_out, indent=2, sort_keys=True), flush=True)
+            clean_completion = True
+            return int(PREEMPT_EXIT_CODE)
+
+        if args.final_eval_json is not None:
+            need_final_eval = bool(args.force_rerun) or (not is_head_to_head_eval_verified(args.final_eval_json))
+            if need_final_eval:
+                l0_ckpt_path = Path(args.output_dir) / "checkpoints" / f"{run_id}.pt"
+                if not l0_ckpt_path.is_file():
+                    raise FileNotFoundError(
+                        f"Cannot execute StageC evaluation: trained checkpoint not found at {l0_ckpt_path}"
+                    )
+                eval_id = (
+                    args.final_eval_id
+                    or slugify_token(args.final_eval_json.stem)
+                    or f"{run_id}_eval"
+                )
+                h2h_argv: list[str] = [
+                    "--eval-id",
+                    str(eval_id),
+                    "--pool-type",
+                    str(args.pool_type),
+                    "--arch-family",
+                    str(args.arch_family),
+                    "--scale-tier",
+                    str(args.scale_tier),
+                    "--max-seq-len",
+                    str(int(args.max_seq_len)),
+                    "--l0-checkpoint",
+                    str(l0_ckpt_path),
+                    "--l0-label",
+                    str(args.final_eval_l0_label),
+                    "--natural-arm-id",
+                    str(args.natural_arm_id),
+                    "--max-eval-sequences",
+                    str(int(args.max_eval_sequences)),
+                    "--max-multimutants-per-assay",
+                    str(int(args.max_multimutants_per_assay)),
+                    "--precision",
+                    str(args.precision),
+                    "--seed",
+                    str(int(args.seed)),
+                    "--out-json",
+                    str(args.final_eval_json),
+                ]
+                if args.final_eval_mlm15_checkpoint is not None:
+                    h2h_argv.extend(
+                        [
+                            "--mlm15-checkpoint",
+                            str(args.final_eval_mlm15_checkpoint),
+                            "--mlm15-label",
+                            str(args.final_eval_mlm15_label),
+                        ]
+                    )
+                if args.hetero_bundle_dir is not None:
+                    h2h_argv.extend(["--hetero-bundle-dir", str(args.hetero_bundle_dir)])
+                if args.natural_bundle_dir is not None:
+                    h2h_argv.extend(["--natural-bundle-dir", str(args.natural_bundle_dir)])
+                if args.device is not None:
+                    h2h_argv.extend(["--device", str(args.device)])
+                if args.final_eval_cache_dir is not None:
+                    h2h_argv.extend(["--cache-dir", str(args.final_eval_cache_dir)])
+
+                eval_rc = run_head_to_head_eval_main(h2h_argv)
+                if eval_rc != 0:
+                    return int(eval_rc)
+                if not is_head_to_head_eval_verified(args.final_eval_json):
+                    raise RuntimeError(
+                        f"StageC head-to-head evaluation returned rc=0 but receipt at {args.final_eval_json} "
+                        f"failed SHA-256 / status verification."
+                    )
+            summary_out["final_eval_json"] = str(args.final_eval_json)
+            summary_out["final_eval_executed"] = bool(need_final_eval)
+            summary_out["final_eval_verified"] = True
+
+        is_rank0 = (not (dist.is_available() and dist.is_initialized())) or dist.get_rank() == 0
+        if is_rank0:
+            print(json.dumps(summary_out, indent=2, sort_keys=True), flush=True)
+        clean_completion = True
+        return 0
+    finally:
+        owns_pg = (
+            (not was_dist_initialized)
+            and dist.is_available()
+            and dist.is_initialized()
+            and int(os.environ.get("WORLD_SIZE", "1")) > 1
+        )
+        if clean_completion and owns_pg:
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":

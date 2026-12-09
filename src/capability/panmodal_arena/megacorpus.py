@@ -2124,8 +2124,10 @@ class PanModalMegacorpusDataset(_TorchDataset[dict[str, Any]]):
             keep_seq: list[int] = []
             act_cum = [0]
             per_shard_locs: list[np.ndarray | None] = []
+            act_seq_tok_total = 0
             for s_idx, sh in enumerate(self.seq_shards):
                 base = int(self.seq_shard_cum[s_idx])
+                offs_sh = sh.offsets
                 loc_keep: list[int] = []
                 for loc_i, h_val in enumerate(sh.seq_hash64.tolist()):
                     hv = int(h_val)
@@ -2133,15 +2135,18 @@ class PanModalMegacorpusDataset(_TorchDataset[dict[str, Any]]):
                         seen_h64.add(hv)
                         keep_seq.append(base + loc_i)
                         loc_keep.append(loc_i)
+                        act_seq_tok_total += int(offs_sh[loc_i + 1] - offs_sh[loc_i])
                 act_cum.append(act_cum[-1] + len(loc_keep))
                 per_shard_locs.append(np.asarray(loc_keep, dtype=np.int32))
             self.active_seq_global_indices: np.ndarray | None = np.asarray(keep_seq, dtype=np.int64)
             self._seq_active_offsets = np.asarray(act_cum, dtype=np.int64)
             self._seq_active_local_per_shard = per_shard_locs
+            self._total_active_seq_tokens = int(act_seq_tok_total)
         else:
             self.active_seq_global_indices = None
             self._seq_active_offsets = self.seq_shard_cum
             self._seq_active_local_per_shard = [None] * len(self.seq_shards)
+            self._total_active_seq_tokens = int(sum(sh.total_tokens for sh in self.seq_shards))
 
         # Build globally cross-shard deduplicated 3D index `(shard_idx, local_idx)` using `bytes32 seq_sha256`
         s3d_shard_ids: list[int] = []
@@ -2187,7 +2192,7 @@ class PanModalMegacorpusDataset(_TorchDataset[dict[str, Any]]):
 
     @property
     def total_seq_tokens(self) -> int:
-        return int(sum(sh.total_tokens for sh in self.seq_shards))
+        return int(self._total_active_seq_tokens)
 
     @property
     def total_3d_residues(self) -> int:
@@ -2223,6 +2228,13 @@ class PanModalMegacorpusDataset(_TorchDataset[dict[str, Any]]):
     def get_seq_length(self, seq_item_idx: int) -> int:
         sh, loc = self._resolve_seq_raw_index(seq_item_idx)
         return int(sh.offsets[loc + 1] - sh.offsets[loc])
+
+    def get_item_length(self, item_id: int) -> int:
+        iid = int(item_id)
+        if iid >= 0:
+            return self.get_seq_length(iid)
+        idx_3d = self.decode_3d_item_id(iid)
+        return int(self.struct3d_lengths[idx_3d])
 
     def get_seq_family_id(self, seq_item_idx: int) -> int:
         sh, loc = self._resolve_seq_raw_index(seq_item_idx)
@@ -2310,6 +2322,252 @@ class PanModalMegacorpusDataset(_TorchDataset[dict[str, Any]]):
             "family_ids": torch.from_numpy(fam_buf).to(device=dev, dtype=torch.long),
         }
 
+    def collate_packed_batch(
+        self,
+        item_ids: Sequence[int] | np.ndarray,
+        *,
+        pack_max_tokens: int = 4096,
+        max_seq_len: int = 1024,
+        align_multiple: int = 128,
+        pad_aa_id: int = PAD_AA_ID,
+        device: Any = None,
+    ) -> dict[str, Any]:
+        """Pack variable-length 3D + sequence items into document-isolated bins with `<3%` padding waste."""
+        if torch is None:  # pragma: no cover
+            raise RuntimeError("PyTorch is required for PanModalMegacorpusDataset.collate_packed_batch")
+        rows = [self[int(i)] for i in item_ids]
+        return pack_panmodal_items_ffd(
+            rows,
+            pack_max_tokens=pack_max_tokens,
+            max_seq_len=max_seq_len,
+            align_multiple=align_multiple,
+            pad_aa_id=pad_aa_id,
+            device=device,
+        )
+
+
+def _bin_pack_indices_ffd(
+    trunc_lens: Sequence[int],
+    *,
+    pack_max_tokens: int,
+    balance_bins: bool = True,
+) -> tuple[list[list[int]], list[int]]:
+    """Pack `0 .. len(trunc_lens) - 1` into bins of capacity `pack_max_tokens` via FFD (+ optional LPT balance)."""
+    cap = int(pack_max_tokens)
+    if cap < 1:
+        raise ValueError(f"pack_max_tokens must be >= 1, got {pack_max_tokens}")
+    sorted_items = sorted(enumerate(trunc_lens), key=lambda pair: (-int(pair[1]), int(pair[0])))
+    ffd_bins: list[list[int]] = []
+    ffd_used: list[int] = []
+    for orig_i, raw_ln in sorted_items:
+        ln = int(raw_ln)
+        placed = False
+        for b_idx, used in enumerate(ffd_used):
+            if used + ln <= cap:
+                ffd_bins[b_idx].append(orig_i)
+                ffd_used[b_idx] = used + ln
+                placed = True
+                break
+        if not placed:
+            ffd_bins.append([orig_i])
+            ffd_used.append(ln)
+
+    if balance_bins and len(ffd_bins) >= 2:
+        n_bins = len(ffd_bins)
+        bal_bins: list[list[int]] = [[] for _ in range(n_bins)]
+        bal_used: list[int] = [0] * n_bins
+        all_fit = True
+        for orig_i, raw_ln in sorted_items:
+            ln = int(raw_ln)
+            best_b = -1
+            best_u = cap + 1
+            for b_idx, u_val in enumerate(bal_used):
+                if u_val + ln <= cap and u_val < best_u:
+                    best_u = u_val
+                    best_b = b_idx
+            if best_b < 0:
+                all_fit = False
+                break
+            bal_bins[best_b].append(orig_i)
+            bal_used[best_b] += ln
+        if all_fit and all(len(b) > 0 for b in bal_bins) and max(bal_used) < max(ffd_used):
+            return bal_bins, bal_used
+    return ffd_bins, ffd_used
+
+
+def partition_items_into_packed_bins(
+    item_ids: Sequence[int] | np.ndarray,
+    item_lengths: Sequence[int] | np.ndarray,
+    *,
+    pack_max_tokens: int = 4096,
+    max_seq_len: int = 1024,
+) -> list[list[int]]:
+    """Partition `item_ids` into First-Fit-Decreasing bins of capacity `pack_max_tokens` without loading tokens."""
+    ids_list = [int(i) for i in item_ids]
+    if not ids_list:
+        return []
+    eff_max_seq = max(1, min(int(max_seq_len), int(pack_max_tokens)))
+    trunc_lens = [max(1, min(eff_max_seq, int(ln))) for ln in item_lengths]
+    if len(trunc_lens) != len(ids_list):
+        raise ValueError("item_ids and item_lengths must have identical length")
+    bins_idx, _ = _bin_pack_indices_ffd(
+        trunc_lens,
+        pack_max_tokens=int(pack_max_tokens),
+        balance_bins=False,
+    )
+    return [[ids_list[orig_i] for orig_i in b] for b in bins_idx]
+
+
+def pack_panmodal_items_ffd(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    pack_max_tokens: int = 4096,
+    max_seq_len: int = 1024,
+    align_multiple: int = 128,
+    pad_aa_id: int = PAD_AA_ID,
+    device: Any = None,
+) -> dict[str, Any]:
+    """Single-source First-Fit-Decreasing variable-length pan-modal sequence & 4-atom 3D packer."""
+    if torch is None:  # pragma: no cover
+        raise RuntimeError("PyTorch is required for pack_panmodal_items_ffd")
+    n_docs = len(rows)
+    if n_docs == 0:
+        raise ValueError("Cannot collate an empty packed batch")
+    cap = int(pack_max_tokens)
+    if cap < 1:
+        raise ValueError(f"pack_max_tokens must be >= 1, got {pack_max_tokens}")
+    if int(max_seq_len) < 1:
+        raise ValueError(f"max_seq_len must be >= 1, got {max_seq_len}")
+    eff_max_seq = max(1, min(int(max_seq_len), cap))
+
+    trunc_lens = [max(1, min(eff_max_seq, int(r["tokens"].size))) for r in rows]
+    chosen_bins, chosen_used = _bin_pack_indices_ffd(
+        trunc_lens,
+        pack_max_tokens=cap,
+        balance_bins=True,
+    )
+    b_pack = max(1, len(chosen_bins))
+    max_used = max(1, max(chosen_used) if chosen_used else 1)
+    align = max(1, int(align_multiple))
+    l_pack = min(cap, ((max_used + align - 1) // align) * align)
+
+    tok_buf = np.full((b_pack, l_pack), int(pad_aa_id), dtype=np.int64)
+    doc_id_buf = np.full((b_pack, l_pack), -1, dtype=np.int64)
+    pos_id_buf = np.zeros((b_pack, l_pack), dtype=np.int64)
+    ncaco_buf = np.full((b_pack, l_pack, 4, 3), np.nan, dtype=np.float32)
+    z1_buf = np.full((b_pack, l_pack), -1, dtype=np.int64)
+    has_3d_buf = np.zeros((n_docs,), dtype=np.bool_)
+    fam_buf = np.zeros((n_docs,), dtype=np.int64)
+
+    doc_item_ids: list[int] = []
+    doc_spans: list[tuple[int, int, int]] = []
+    doc_lengths: list[int] = []
+
+    doc_idx = 0
+    for row_b, bin_orig_indices in enumerate(chosen_bins):
+        col = 0
+        for orig_i in bin_orig_indices:
+            row = rows[orig_i]
+            ln = trunc_lens[orig_i]
+            s0 = col
+            s1 = col + ln
+            toks = row["tokens"]
+            tok_take = min(ln, int(toks.size))
+            if tok_take > 0:
+                tok_buf[row_b, s0 : s0 + tok_take] = toks[:tok_take].astype(np.int64)
+            doc_id_buf[row_b, s0:s1] = doc_idx
+            pos_id_buf[row_b, s0:s1] = np.arange(ln, dtype=np.int64)
+            fam_buf[doc_idx] = int(row["family_id"])
+            if bool(row["has_3d"]):
+                has_3d_buf[doc_idx] = True
+                if tok_take > 0:
+                    crd = row["coords_ncaco"][:tok_take].astype(np.float32)
+                    msk = row["coord_mask"][:tok_take]
+                    ncaco_buf[row_b, s0 : s0 + tok_take] = np.where(msk[:, None, None], crd, np.nan)
+                    z1_slice = row["z1_3di"][:tok_take].astype(np.int64)
+                    z1_buf[row_b, s0 : s0 + tok_take] = np.where(msk, z1_slice, -1)
+            doc_item_ids.append(int(row["item_id"]))
+            doc_spans.append((int(row_b), int(s0), int(s1)))
+            doc_lengths.append(int(ln))
+            col = s1
+            doc_idx += 1
+
+    dev = device if device is not None else torch.device("cpu")
+    doc_ids_t = torch.from_numpy(doc_id_buf).to(device=dev, dtype=torch.long)
+    coords_ncaco_t = torch.from_numpy(ncaco_buf).to(device=dev, dtype=torch.float32)
+    return {
+        "targets_aa": torch.from_numpy(tok_buf).to(device=dev, dtype=torch.long),
+        "valid_mask": (doc_ids_t >= 0),
+        "doc_ids": doc_ids_t,
+        "pos_ids": torch.from_numpy(pos_id_buf).to(device=dev, dtype=torch.long),
+        "coords_ncaco": coords_ncaco_t,
+        "coords_xyz": coords_ncaco_t[:, :, 1, :],
+        "z1_targets": torch.from_numpy(z1_buf).to(device=dev, dtype=torch.long),
+        "has_3d": torch.from_numpy(has_3d_buf).to(device=dev, dtype=torch.bool),
+        "family_ids": torch.from_numpy(fam_buf).to(device=dev, dtype=torch.long),
+        "doc_item_ids": doc_item_ids,
+        "doc_spans": doc_spans,
+        "doc_lengths": doc_lengths,
+    }
+
+
+def estimate_empirical_mean_item_tokens(
+    dataset: Any,
+    p_3d_batch_ratio: float = 0.40,
+    *,
+    max_seq_len: int = 1024,
+) -> float:
+    """Compute empirical mean active residue length `(1 - p_3d) * mean_seq_len + p_3d * mean_3d_len`."""
+    n_seq = int(dataset.n_seq_items)
+    n_3d = int(dataset.n_3d_items)
+    if n_seq <= 0 and n_3d <= 0:
+        raise ValueError("Dataset has zero sequence and zero 3D items")
+    cap_len = float(max(1, int(max_seq_len)))
+
+    mean_seq_len = (
+        min(cap_len, max(1.0, float(dataset.total_seq_tokens) / float(n_seq)))
+        if n_seq > 0
+        else 0.0
+    )
+    if n_3d > 0:
+        s3d_lens = getattr(dataset, "struct3d_lengths", None)
+        if isinstance(s3d_lens, np.ndarray) and s3d_lens.size > 0:
+            mean_3d_len = float(np.minimum(s3d_lens, int(max_seq_len)).astype(np.float64).mean())
+        else:
+            mean_3d_len = min(cap_len, max(1.0, float(dataset.total_3d_residues) / float(n_3d)))
+    else:
+        mean_3d_len = 0.0
+
+    if n_3d == 0:
+        eff_p3d = 0.0
+    elif n_seq == 0:
+        eff_p3d = 1.0
+    else:
+        eff_p3d = float(np.clip(p_3d_batch_ratio, 0.0, 1.0))
+
+    return max(1.0, (1.0 - eff_p3d) * mean_seq_len + eff_p3d * mean_3d_len)
+
+
+def resolve_real_token_global_batch_size(
+    dataset: Any,
+    *,
+    target_global_real_tokens: int,
+    p_3d_batch_ratio: float = 0.40,
+    num_replicas: int = 1,
+    max_seq_len: int = 1024,
+) -> int:
+    """Compute `global_batch_size` (rounded to a positive multiple of `num_replicas`) delivering `~target_global_real_tokens`."""
+    if int(target_global_real_tokens) <= 0:
+        raise ValueError(f"target_global_real_tokens must be > 0, got {target_global_real_tokens}")
+    ws = max(1, int(num_replicas))
+    mean_len = estimate_empirical_mean_item_tokens(
+        dataset,
+        p_3d_batch_ratio,
+        max_seq_len=max_seq_len,
+    )
+    per_rank_items = max(1, int(round((float(target_global_real_tokens) / mean_len) / float(ws))))
+    return per_rank_items * ws
+
 
 def _interleave_3d_and_seq_evenly(ids_3d: np.ndarray, ids_seq: np.ndarray) -> np.ndarray:
     """Interleave `n_3d` and `n_seq` items uniformly so `batch[rank::world_size]` is balanced across all DDP ranks."""
@@ -2359,7 +2617,9 @@ class StratifiedPanModalMegacorpusSampler(_TorchSampler[list[int]]):
         self,
         dataset: PanModalMegacorpusDataset,
         *,
-        global_batch_size: int,
+        global_batch_size: int | None = None,
+        target_global_real_tokens: int | None = None,
+        max_seq_len: int = 1024,
         p_3d_batch_ratio: float = 0.40,
         num_replicas: int = 1,
         rank: int = 0,
@@ -2367,31 +2627,67 @@ class StratifiedPanModalMegacorpusSampler(_TorchSampler[list[int]]):
         max_per_family_per_epoch: int = 64,
         dark_keep_fraction: float = 0.35,
         length_bucket_window: int = 64,
+        balance_packed_step_tokens: bool | None = None,
         seed: int = 20261207,
     ) -> None:
-        if int(global_batch_size) < int(num_replicas) or int(global_batch_size) % int(num_replicas) != 0:
-            raise ValueError(
-                f"global_batch_size ({global_batch_size}) must be a positive multiple of num_replicas ({num_replicas})"
-            )
+        if int(num_replicas) < 1:
+            raise ValueError(f"num_replicas must be >= 1, got {num_replicas}")
         if not (0.0 <= float(p_3d_batch_ratio) <= 1.0):
             raise ValueError(f"p_3d_batch_ratio must lie in [0.0, 1.0], got {p_3d_batch_ratio}")
         if not (0 <= int(rank) < int(num_replicas)):
             raise ValueError(f"rank {rank} out of range for num_replicas={num_replicas}")
+        if dataset.n_3d_items == 0 and dataset.n_seq_items == 0:
+            raise ValueError("PanModalMegacorpusDataset has zero sequence and zero 3D items")
 
         self.dataset = dataset
-        self.global_batch_size = int(global_batch_size)
         self.num_replicas = int(num_replicas)
         self.rank = int(rank)
-        self.per_rank_batch_size = self.global_batch_size // self.num_replicas
         self.p_3d_batch_ratio = float(p_3d_batch_ratio)
+        self.max_seq_len = max(1, int(max_seq_len))
+        self.empirical_mean_item_tokens = estimate_empirical_mean_item_tokens(
+            dataset,
+            self.p_3d_batch_ratio,
+            max_seq_len=self.max_seq_len,
+        )
+
+        if target_global_real_tokens is not None:
+            if int(target_global_real_tokens) <= 0:
+                raise ValueError(
+                    f"target_global_real_tokens must be > 0 when provided, got {target_global_real_tokens}"
+                )
+            self.target_global_real_tokens: int | None = int(target_global_real_tokens)
+            resolved_gbs = resolve_real_token_global_batch_size(
+                dataset,
+                target_global_real_tokens=self.target_global_real_tokens,
+                p_3d_batch_ratio=self.p_3d_batch_ratio,
+                num_replicas=self.num_replicas,
+                max_seq_len=self.max_seq_len,
+            )
+        else:
+            if global_batch_size is None:
+                raise ValueError("Either global_batch_size or target_global_real_tokens must be provided")
+            self.target_global_real_tokens = None
+            resolved_gbs = int(global_batch_size)
+
+        if resolved_gbs < self.num_replicas or (resolved_gbs % self.num_replicas) != 0:
+            raise ValueError(
+                f"global_batch_size ({resolved_gbs}) must be a positive multiple of num_replicas ({self.num_replicas})"
+            )
+
+        self.global_batch_size = resolved_gbs
+        self.per_rank_batch_size = self.global_batch_size // self.num_replicas
+        self.estimated_global_real_tokens = float(self.global_batch_size) * self.empirical_mean_item_tokens
         self.max_per_family_per_epoch = max(1, int(max_per_family_per_epoch))
         self.dark_keep_fraction = float(np.clip(dark_keep_fraction, 0.01, 1.0))
         self.length_bucket_window = max(1, int(length_bucket_window))
+        self.balance_packed_step_tokens = (
+            (self.target_global_real_tokens is not None)
+            if balance_packed_step_tokens is None
+            else bool(balance_packed_step_tokens)
+        )
         self.seed = int(seed)
         self.epoch = 0
 
-        if self.dataset.n_3d_items == 0 and self.dataset.n_seq_items == 0:
-            raise ValueError("PanModalMegacorpusDataset has zero sequence and zero 3D items")
         if self.dataset.n_3d_items == 0:
             self.n_3d_per_batch = 0
         elif self.dataset.n_seq_items == 0:
@@ -2557,8 +2853,12 @@ class StratifiedPanModalMegacorpusSampler(_TorchSampler[list[int]]):
             # Shuffle batch execution order within the length-bucketed window so step-to-step length doesn't sawtooth
             batch_order = rng.permutation(w_steps).tolist()
             for b_i in batch_order:
-                b_3d = w_3d[b_i * self.n_3d_per_batch : (b_i + 1) * self.n_3d_per_batch]
-                b_sq = w_sq[b_i * self.n_seq_per_batch : (b_i + 1) * self.n_seq_per_batch]
+                if self.balance_packed_step_tokens:
+                    b_3d = w_3d[b_i::w_steps]
+                    b_sq = w_sq[b_i::w_steps]
+                else:
+                    b_3d = w_3d[b_i * self.n_3d_per_batch : (b_i + 1) * self.n_3d_per_batch]
+                    b_sq = w_sq[b_i * self.n_seq_per_batch : (b_i + 1) * self.n_seq_per_batch]
                 global_batch = _interleave_3d_and_seq_evenly(b_3d, b_sq)
                 rank_slice = global_batch[self.rank :: self.num_replicas]
                 yield rank_slice.tolist()
@@ -2600,6 +2900,7 @@ __all__ = [
     "decode_tokens_u8",
     "encode_aa20_bytes",
     "enforce_cpu_only_worker_limits",
+    "estimate_empirical_mean_item_tokens",
     "extract_uniprot_accession",
     "family_str_to_uint32",
     "find_mount_entry",
@@ -2609,9 +2910,12 @@ __all__ = [
     "load_afdb_cluster_rep_plddt_map",
     "measure_directory_gib",
     "normalize_family_id",
+    "pack_panmodal_items_ffd",
     "parse_ncaco_pdb_bytes",
     "partition_afdb_tarballs_balanced",
+    "partition_items_into_packed_bins",
     "reconstruct_ncaco_from_ca_trace",
+    "resolve_real_token_global_batch_size",
     "run_diamond_against_prebuilt_dmnd",
     "screen_batch_layer2_diamond",
     "screen_batch_layer3_foldseek_and_3di",

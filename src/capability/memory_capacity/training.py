@@ -353,6 +353,9 @@ class AdaptiveEarlyStopTracker:
         return None
 
 
+DEFAULT_DDP_TIMEOUT_MINUTES: int = 20
+
+
 def setup_distributed(device: torch.device | str | None = None) -> DistributedContext:
     """Resolve single-GPU or initialize NCCL process group under torchrun."""
     env_world = int(os.environ.get("WORLD_SIZE", "1"))
@@ -381,7 +384,10 @@ def setup_distributed(device: torch.device | str | None = None) -> DistributedCo
         use_cuda = torch.cuda.is_available() and (
             device is None or torch.device(device).type == "cuda"
         )
-        ddp_timeout_min = max(60, int(os.environ.get("PLM_DDP_TIMEOUT_MINUTES", "240")))
+        ddp_timeout_min = max(
+            1,
+            int(os.environ.get("PLM_DDP_TIMEOUT_MINUTES", str(DEFAULT_DDP_TIMEOUT_MINUTES))),
+        )
         if use_cuda:
             torch.cuda.set_device(local_rank)
             dev = torch.device("cuda", local_rank)

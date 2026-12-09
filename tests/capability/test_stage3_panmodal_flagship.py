@@ -29,6 +29,8 @@ from scripts.capability.panmodal_arena.compute_s3_5_flagship_sizing import (  # 
     main as compute_s3_5_sizing_cli,
 )
 from scripts.capability.panmodal_arena.run_stage3_panmodal_flagship import (  # noqa: E402
+    build_flagship_config_from_args,
+    build_parser as build_stage3_flagship_parser,
     main as run_stage3_flagship_cli,
 )
 from scripts.capability.panmodal_arena.run_step1_arena import (  # noqa: E402
@@ -45,14 +47,21 @@ from src.capability.panmodal_arena.dual_track_index import (  # noqa: E402
     TRACK_A_ID,
     TRACK_B_DEFAULT_INDEX_FILENAME,
     TRACK_B_ID,
+    DualTrackCorpusIndex,
+    IndexedPanModalDataset,
     Stage3BifurcationSpec,
     build_stage3_dual_track_indices,
+    build_wsd_bifurcation_plan,
     load_verified_wsd_bifurcation_fork_checkpoint,
+    save_atomic_wsd_bifurcation_fork_checkpoint,
 )
 from src.capability.panmodal_arena.megacorpus import (  # noqa: E402
+    PanModalMegacorpusDataset,
+    StratifiedPanModalMegacorpusSampler,
     encode_aa20_bytes,
     family_str_to_uint32,
     parse_ncaco_pdb_bytes,
+    partition_items_into_packed_bins,
     seq_hash64,
     shannon_entropy_bits_fast,
     write_sequence_megacorpus_shard,
@@ -63,18 +72,31 @@ from src.capability.panmodal_arena.spec import (  # noqa: E402
     ARENA_CHECKPOINT_SCHEMA,
     ARENA_RUN_RECEIPT_SCHEMA,
     CHAMPION_ISD_CANDIDATE_FAMILIES,
+    MASK_AA_ID,
     ONLINE_DELTA_CAL_GUARDRAIL,
+    PAD_AA_ID,
     ArenaRunSpec,
     build_toy_arena_spec,
 )
 from src.capability.panmodal_arena.stage3_flagship import (  # noqa: E402
     STAGE3_TRACK_A_SUMMARY_SCHEMA,
     STAGE3_TRACK_B_SUMMARY_SCHEMA,
+    WSD_OPERATOR_TRIGGER_FILENAME,
     Stage3FlagshipConfig,
+    evaluate_stage3_realized_token_lr_multiplier,
     execute_stage3_flagship_run,
     resolve_stage3_flagship_paths,
+    run_stage3_panmodal_flagship,
 )
-from src.capability.panmodal_arena.training import execute_arena_run  # noqa: E402
+import src.capability.panmodal_arena.dual_track_index as dual_track_index_mod  # noqa: E402
+import src.capability.panmodal_arena.training as panmodal_training_mod  # noqa: E402
+from src.capability.panmodal_arena.training import (  # noqa: E402
+    _atomic_write_sha256_sidecar,
+    _extract_packed_3d_document_tensors,
+    atomic_torch_save_streaming_sha256,
+    compute_arena_training_loss,
+    execute_arena_run,
+)
 from src.capability.provenance import canonical_config_snapshot_and_sha256  # noqa: E402
 from src.capability.supply_demand.corpus import (  # noqa: E402
     BUNDLE_SCHEMA,
@@ -643,8 +665,8 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
         out = orig_fwd(self, *args, **kwargs)
         if self.training:
             fwd_seen["n"] += 1
-            # grad_accum == 2 micro-batches per step -> 8 training forwards = 4 completed steps (7 -> 11), 9th is step 12
-            if fwd_seen["n"] == 9:
+            # Sequence packing packs ~1,016 real tokens/step into 1 row -> 4 forwards = 4 completed steps (7 -> 11), 5th is step 12
+            if fwd_seen["n"] == 5:
                 signal.raise_signal(signal.SIGTERM)
         return out
 
@@ -668,7 +690,7 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
     assert len(ckpt_after_sig["milestones"]) == 1  # milestone at step 10 persisted!
     assert ckpt_after_sig["milestones"][0]["global_step"] == 10
 
-    # Step 3: Resume Track A from step 11 -> seals `ckpt_wsd_bifurcation_fork.pt` at step 15 (75%) -> completes step 20!
+    # Step 3: Resume Track A from step 11 -> seals `ckpt_wsd_bifurcation_fork.pt` at >=15k realized tokens -> completes >=20k realized tokens!
     summary_a = execute_stage3_flagship_run(
         cfg_a,
         output_dir=out_dir,
@@ -678,29 +700,39 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
     )
     assert summary_a["schema"] == STAGE3_TRACK_A_SUMMARY_SCHEMA
     assert summary_a["status"] == "complete"
-    assert summary_a["training_geometry"]["final_global_step"] == 20
-    assert summary_a["training_geometry"]["completed_branch_steps"] == 20
+    assert summary_a["realized_tokens_seen"] >= 20_000
+    assert summary_a["training_geometry"]["realized_tokens_seen"] == summary_a["realized_tokens_seen"]
+    assert summary_a["final_data_stream_cursor"]["consumed_tokens"] == summary_a["realized_tokens_seen"]
+    assert summary_a["final_data_stream_cursor"]["realized_tokens_seen"] == summary_a["realized_tokens_seen"]
+    final_step_a = int(summary_a["training_geometry"]["final_global_step"])
+    assert summary_a["training_geometry"]["completed_branch_steps"] == final_step_a
     assert paths_a.summary_path.is_file() and Path(f"{paths_a.summary_path}.sha256").is_file()
     assert paths_a.fork_checkpoint_path.is_file() and Path(f"{paths_a.fork_checkpoint_path}.sha256").is_file()
     assert paths_a.fork_manifest_path.is_file() and Path(f"{paths_a.fork_manifest_path}.sha256").is_file()
 
-    # Verify milestone evaluations at steps 10 and 20 recorded marginal slopes & online Delta_cal guardrail
+    # Verify milestone evaluations recorded realized-epoch marginal slopes & online Delta_cal guardrail
     ms_a = summary_a["milestones"]
-    assert [m["global_step"] for m in ms_a] == [10, 20]
+    assert ms_a[0]["global_step"] == 10
+    assert ms_a[-1]["global_step"] == final_step_a
     assert ms_a[0]["d_delta_h_univ_cal_dt"] is None
-    assert ms_a[1]["d_delta_h_univ_cal_dt"] is not None
-    assert ms_a[1]["d_delta_h_spec_cal_dt"] is not None
+    assert ms_a[-1]["d_delta_h_univ_cal_dt"] is not None
+    assert ms_a[-1]["d_delta_h_spec_cal_dt"] is not None
+    assert ms_a[-1]["d_delta_h_univ_cal_per_realized_epoch"] is not None
+    assert ms_a[-1]["d_delta_h_spec_cal_per_realized_epoch"] is not None
+    assert ms_a[-1]["consumed_tokens"] == ms_a[-1]["realized_tokens_seen"]
     assert summary_a["online_guardrail"]["threshold_bits"] == pytest.approx(ONLINE_DELTA_CAL_GUARDRAIL)
 
     # Verify immutable 75% WSD fork checkpoint payload & cursor state
     fork_payload, b_cursor = load_verified_wsd_bifurcation_fork_checkpoint(paths_a.fork_checkpoint_path)
-    assert fork_payload["global_step"] == 15
+    bif_step_actual = int(fork_payload["global_step"])
+    assert fork_payload["wsd_bifurcation"]["bifurcation_realized_tokens"] >= 15_000
     assert fork_payload["lr_multiplier_at_fork"] == pytest.approx(1.0)
     assert b_cursor.active_track_id == TRACK_B_ID
     assert b_cursor.active_index_relpath == TRACK_B_DEFAULT_INDEX_FILENAME
-    assert b_cursor.forked_from_track_a_step == 15
+    assert b_cursor.forked_from_track_a_step == bif_step_actual
+    assert b_cursor.consumed_tokens == fork_payload["realized_tokens_seen"]
 
-    # Compare resumed Track A step count & cursor against an uninterrupted 20-step reference run (zero duplicate steps!)
+    # Compare resumed Track A step count & cursor against an uninterrupted reference run (zero duplicate steps!)
     ref_out_dir = tmp_path / "stage3_ref_uninterrupted"
     ref_summary = execute_stage3_flagship_run(
         cfg_a,
@@ -758,14 +790,18 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
     assert summary_b["corpus_index_summary"]["track_id"] == TRACK_B_ID
     assert summary_b["corpus_index_summary"]["total_sequences"] == 24
     assert summary_b["corpus_index_summary"]["total_structures_3d"] == 12
-    assert summary_b["training_geometry"]["branch_start_step"] == 15
-    assert summary_b["training_geometry"]["completed_branch_steps"] == 5
-    assert summary_b["training_geometry"]["final_global_step"] == 20
-    assert summary_b["final_data_stream_cursor"]["forked_from_track_a_step"] == 15
-    assert summary_b["wsd_fork_artifact"]["bifurcation_step"] == 15
-    assert len(summary_b["milestones"]) == 1
-    assert summary_b["milestones"][0]["global_step"] == 20
-    assert summary_b["milestones"][0]["lr_multiplier"] == pytest.approx(0.05)
+    assert summary_b["training_geometry"]["branch_start_step"] == bif_step_actual
+    assert summary_b["training_geometry"]["branch_realized_tokens_seen"] >= 5_000
+    assert (
+        summary_b["training_geometry"]["final_global_step"]
+        == bif_step_actual + summary_b["training_geometry"]["completed_branch_steps"]
+    )
+    assert summary_b["final_data_stream_cursor"]["forked_from_track_a_step"] == bif_step_actual
+    assert summary_b["final_data_stream_cursor"]["consumed_tokens"] == summary_b["realized_tokens_seen"]
+    assert summary_b["wsd_fork_artifact"]["bifurcation_step"] == bif_step_actual
+    assert len(summary_b["milestones"]) >= 1
+    assert summary_b["milestones"][-1]["global_step"] == summary_b["training_geometry"]["final_global_step"]
+    assert summary_b["milestones"][-1]["lr_multiplier"] == pytest.approx(0.05)
 
     # Step 5: Verify sparse token-interval `ckpt_tok_*.pt` persistence, standalone `milestones/*.json` archival,
     # and `--init-from-steady-checkpoint` fast short-cooldown fork!
@@ -1006,3 +1042,747 @@ def test_compute_s3_5_flagship_sizing_cli_synthetic_and_live_receipts(tmp_path: 
         live_doc = json.loads(live_out.read_text(encoding="utf-8"))
         assert live_doc["locked_champion_family"] in CHAMPION_ISD_CANDIDATE_FAMILIES
         assert live_doc["eq4_single_shot_sizing"]["K_useful_full_bits"] > 0.0
+
+
+# --------------------------------------------------------------------------- #
+# 4. Strict Packed vs Unpacked Equivalence (< 1e-5) & Finite Gradients on All Parameters
+# --------------------------------------------------------------------------- #
+
+
+def test_strict_packed_vs_unpacked_forward_equivalence_and_finite_backward(tmp_path: Path) -> None:
+    rng = np.random.Generator(np.random.PCG64(20261209))
+    mega_root = tmp_path / "packed_equiv_megacorpus"
+
+    # 4 variable-length proteins of lengths 73, 149, 211, 118 (total = 551 real tokens <= 1024 -> 1 packed row!)
+    # Mixing 2 pure-sequence items (73, 211) and 2 4-atom 3D `coords_ncaco` items (149, 118).
+    seq_73 = _rand_seq(rng, 73)
+    seq_211 = _rand_seq(rng, 211)
+    tok_73 = encode_aa20_bytes(seq_73)
+    tok_211 = encode_aa20_bytes(seq_211)
+    assert tok_73 is not None and tok_211 is not None
+
+    write_sequence_megacorpus_shard(
+        mega_root / SEQ_BASE_DIRNAME / "seq_part00_shard0000",
+        [
+            (tok_73, family_str_to_uint32("CATH:1.10.10.10"), seq_hash64(seq_73)),
+            (tok_211, family_str_to_uint32("CATH:2.40.50.140"), seq_hash64(seq_211)),
+        ],
+        shard_id="seq_part00_shard0000",
+        decontamination_shields=_make_valid_shields_dict(include_l3=False),
+        min_free_gib=0.05,
+        forbid_root_overlay=False,
+    )
+
+    s3d_149 = _rand_seq(rng, 149)
+    s3d_118 = _rand_seq(rng, 118)
+    cand_149 = parse_ncaco_pdb_bytes(
+        _make_synthetic_helical_pdb_text(s3d_149, bfactor=92.0).encode("utf-8"),
+        record_id="AFDB_PACK_149",
+        min_plddt=75.0,
+        family_str="CATH:1.10.10.10",
+    )
+    cand_118 = parse_ncaco_pdb_bytes(
+        _make_synthetic_helical_pdb_text(s3d_118, bfactor=91.0).encode("utf-8"),
+        record_id="AFDB_PACK_118",
+        min_plddt=75.0,
+        family_str="CATH:3.20.20.80",
+    )
+    assert cand_149 is not None and cand_118 is not None
+
+    write_struct3d_megacorpus_shard(
+        mega_root / STRUCT3D_BASE_DIRNAME / "struct3d_part00_shard0000",
+        [
+            (cand_149, np.zeros(len(s3d_149), dtype=np.uint8)),
+            (cand_118, np.zeros(len(s3d_118), dtype=np.uint8)),
+        ],
+        shard_id="struct3d_part00_shard0000",
+        decontamination_shields=_make_valid_shields_dict(include_l3=True),
+        min_free_gib=0.05,
+        forbid_root_overlay=False,
+    )
+
+    build_stage3_dual_track_indices(
+        mega_root,
+        output_dir=mega_root,
+        verify_binary_sha256=True,
+        require_nonempty_complement=False,
+    )
+    ta_idx = DualTrackCorpusIndex.load(mega_root / TRACK_A_DEFAULT_INDEX_FILENAME, megacorpus_root=mega_root)
+    idx_ds = IndexedPanModalDataset(ta_idx)
+    mega_ds = PanModalMegacorpusDataset(mega_root)
+
+    raw_item_ids = [0, -1, 1, -2]  # lengths 73, 149, 211, 118
+    packed = idx_ds.collate_packed_batch(
+        raw_item_ids,
+        pack_max_tokens=1024,
+        max_seq_len=1024,
+        align_multiple=128,
+    )
+    packed_mega = mega_ds.collate_packed_batch(
+        raw_item_ids,
+        pack_max_tokens=1024,
+        max_seq_len=1024,
+        align_multiple=128,
+    )
+    assert torch.equal(packed["targets_aa"], packed_mega["targets_aa"])
+    assert torch.equal(packed["doc_ids"], packed_mega["doc_ids"])
+    assert torch.equal(packed["pos_ids"], packed_mega["pos_ids"])
+    assert packed["doc_spans"] == packed_mega["doc_spans"]
+    assert packed["doc_item_ids"] == packed_mega["doc_item_ids"]
+
+    # All 4 variable-length proteins (551 tokens) pack into 1 row of width 640 (551 rounded up to 128)
+    assert packed["targets_aa"].shape == (1, 640)
+    assert int(packed["valid_mask"].sum().item()) == 73 + 149 + 211 + 118 == 551
+    assert sorted(packed["doc_lengths"]) == sorted([73, 149, 211, 118])
+    assert bool((packed["doc_ids"][0, :551] >= 0).all().item())
+    assert bool((packed["doc_ids"][0, 551:] == -1).all().item())
+    assert bool((packed["pos_ids"][0, 551:] == 0).all().item())
+
+    # Build deterministic masked tokens, explicit `struct_mask` (mixing full & partial 3D conditioning), & homologs
+    inp_packed = packed["targets_aa"].clone()
+    struct_mask_packed = torch.zeros_like(packed["valid_mask"])
+    for doc_d, (b_r, s0, s1) in enumerate(packed["doc_spans"]):
+        ln_d = s1 - s0
+        assert torch.equal(packed["pos_ids"][b_r, s0:s1], torch.arange(ln_d, dtype=torch.long))
+        mask_pos = [s0 + idx for idx in range(0, ln_d, 6)]
+        inp_packed[b_r, mask_pos] = MASK_AA_ID
+        if bool(packed["has_3d"][doc_d].item()):
+            if ln_d == 149:
+                # Partial residue 3D conditioning on the 149-aa 3D protein
+                for idx in range(ln_d):
+                    if (idx % 2) == 0:
+                        struct_mask_packed[b_r, s0 + idx] = True
+            else:
+                # Full 3D conditioning on the 118-aa 3D protein
+                struct_mask_packed[b_r, s0:s1] = True
+
+    n_docs = len(packed["doc_spans"])
+    k_hom = 3
+    l_hom = 160
+    hom_ids_4 = torch.full((n_docs, k_hom, l_hom), PAD_AA_ID, dtype=torch.long)
+    hom_val_4 = torch.zeros((n_docs, k_hom), dtype=torch.bool)
+    hom_counts = [2, 0, 3, 1]
+    for d_i, n_k in enumerate(hom_counts):
+        for slot_k in range(n_k):
+            hlen = 64 + 17 * slot_k + 9 * d_i
+            hseq = encode_aa20_bytes(_rand_seq(rng, hlen))
+            assert hseq is not None
+            hom_ids_4[d_i, slot_k, :hlen] = torch.from_numpy(hseq.astype(np.int64))
+            hom_val_4[d_i, slot_k] = True
+
+    for arch_fam in ("isd_champion_moe_attnres_se3", "isd_champion_moe_engram_attnres_se3"):
+        torch.manual_seed(20261209)
+        spec = build_toy_arena_spec(arch_fam, max_seq_len=256)
+        model = PanModalArenaModel(spec)
+        model.eval()
+
+        with torch.no_grad():
+            out_packed = model(
+                inp_packed,
+                packed["valid_mask"],
+                coords_ncaco=packed["coords_ncaco"],
+                coords_xyz=packed["coords_xyz"],
+                struct_mask=struct_mask_packed,
+                homolog_ids=hom_ids_4,
+                homolog_valid=hom_val_4,
+                doc_ids=packed["doc_ids"],
+                pos_ids=packed["pos_ids"],
+                doc_spans=packed["doc_spans"],
+            )
+            assert out_packed.h_mid is not None
+
+            unpacked_3d_h_mid: list[torch.Tensor] = []
+            unpacked_3d_h_fin: list[torch.Tensor] = []
+            unpacked_3d_ca: list[torch.Tensor] = []
+            unpacked_3d_gt: list[torch.Tensor] = []
+            unpacked_3d_act: list[torch.Tensor] = []
+
+            for doc_d, (b_r, s0, s1) in enumerate(packed["doc_spans"]):
+                ln_d = s1 - s0
+                pad_tail = 19  # pad each individual unpacked protein to verify unpacked pad invariance too
+                tot_l = ln_d + pad_tail
+
+                inp_u = torch.full((1, tot_l), PAD_AA_ID, dtype=torch.long)
+                inp_u[0, :ln_d] = inp_packed[b_r, s0:s1]
+                val_u = torch.zeros((1, tot_l), dtype=torch.bool)
+                val_u[0, :ln_d] = True
+
+                ncaco_u = torch.full((1, tot_l, 4, 3), float("nan"), dtype=torch.float32)
+                ncaco_u[0, :ln_d] = packed["coords_ncaco"][b_r, s0:s1]
+                xyz_u = ncaco_u[:, :, 1, :]
+                sm_u = torch.zeros((1, tot_l), dtype=torch.bool)
+                sm_u[0, :ln_d] = struct_mask_packed[b_r, s0:s1]
+
+                out_single = model(
+                    inp_u,
+                    val_u,
+                    coords_ncaco=ncaco_u,
+                    coords_xyz=xyz_u,
+                    struct_mask=sm_u,
+                    homolog_ids=hom_ids_4[doc_d : doc_d + 1],
+                    homolog_valid=hom_val_4[doc_d : doc_d + 1],
+                )
+                assert out_single.h_mid is not None
+
+                diff_logits = float((out_packed.aa_logits[b_r, s0:s1] - out_single.aa_logits[0, :ln_d]).abs().max().item())
+                diff_h_fin = float((out_packed.h_final[b_r, s0:s1] - out_single.h_final[0, :ln_d]).abs().max().item())
+                diff_h_mid = float((out_packed.h_mid[b_r, s0:s1] - out_single.h_mid[0, :ln_d]).abs().max().item())
+                assert diff_logits < 1e-5, f"{arch_fam} doc={doc_d} aa_logits max_abs_diff={diff_logits:.3e}"
+                assert diff_h_fin < 1e-5, f"{arch_fam} doc={doc_d} h_final max_abs_diff={diff_h_fin:.3e}"
+                assert diff_h_mid < 1e-5, f"{arch_fam} doc={doc_d} h_mid max_abs_diff={diff_h_mid:.3e}"
+
+                if bool(packed["has_3d"][doc_d].item()):
+                    assert out_single.has_gt_3d is not None and out_single.active_3d_input is not None
+                    pad_3d = 149 - ln_d
+                    unpacked_3d_h_mid.append(torch.nn.functional.pad(out_single.h_mid[0, :ln_d], (0, 0, 0, pad_3d)))
+                    unpacked_3d_h_fin.append(torch.nn.functional.pad(out_single.h_final[0, :ln_d], (0, 0, 0, pad_3d)))
+                    ca_pad = torch.full((pad_3d, 3), float("nan"), dtype=torch.float32)
+                    unpacked_3d_ca.append(torch.cat([xyz_u[0, :ln_d], ca_pad], dim=0))
+                    unpacked_3d_gt.append(torch.nn.functional.pad(out_single.has_gt_3d[0, :ln_d], (0, pad_3d), value=False))
+                    unpacked_3d_act.append(
+                        torch.nn.functional.pad(out_single.active_3d_input[0, :ln_d], (0, pad_3d), value=False)
+                    )
+
+            # Verify unpacked 3D-Doc AuxGeom loss matches individual 3D documents with zero cross-doc contacts
+            assert model.aux_head is not None and model.final_burial_head is not None
+            assert out_packed.has_gt_3d is not None and out_packed.active_3d_input is not None
+            hm_sub, hf_sub, ca_sub, gt_sub, act_sub = _extract_packed_3d_document_tensors(
+                packed["doc_spans"],
+                h_final=out_packed.h_final,
+                h_mid=out_packed.h_mid,
+                ca_coords=packed["coords_xyz"],
+                has_gt_3d=out_packed.has_gt_3d,
+                active_3d_input=out_packed.active_3d_input,
+            )
+            assert hm_sub is not None and hf_sub is not None and ca_sub is not None and gt_sub is not None and act_sub is not None
+            assert hm_sub.shape[:2] == (2, 149)
+            c_p, b_p, bf_p, _ = model.aux_head.compute_bifurcated_loss(
+                hm_sub,
+                hf_sub,
+                model.final_burial_head,
+                ca_sub,
+                gt_sub,
+                supervise_res_mask=(~act_sub),
+                long_range_emphasis=True,
+            )
+            c_u, b_u, bf_u, _ = model.aux_head.compute_bifurcated_loss(
+                torch.stack(unpacked_3d_h_mid, dim=0),
+                torch.stack(unpacked_3d_h_fin, dim=0),
+                model.final_burial_head,
+                torch.stack(unpacked_3d_ca, dim=0),
+                torch.stack(unpacked_3d_gt, dim=0),
+                supervise_res_mask=(~torch.stack(unpacked_3d_act, dim=0)),
+                long_range_emphasis=True,
+            )
+            assert abs(float(c_p.item() - c_u.item())) < 1e-5
+            assert abs(float(b_p.item() - b_u.item())) < 1e-5
+            assert abs(float(bf_p.item() - bf_u.item())) < 1e-5
+
+        # Verify `compute_arena_training_loss` backward in train() mode produces finite gradients on ALL parameters
+        model.train()
+        selected_seed: int | None = None
+        for trial_seed in range(20261210, 20261235):
+            torch.manual_seed(trial_seed)
+            model.zero_grad(set_to_none=True)
+            loss, metrics = compute_arena_training_loss(
+                model,
+                targets_aa=packed["targets_aa"],
+                valid_mask=packed["valid_mask"],
+                phase="hybrid_mdm",
+                coords_xyz=packed["coords_xyz"],
+                coords_ncaco=packed["coords_ncaco"],
+                homolog_ids=hom_ids_4,
+                homolog_valid=hom_val_4,
+                doc_ids=packed["doc_ids"],
+                pos_ids=packed["pos_ids"],
+                doc_spans=packed["doc_spans"],
+                precision="fp32",
+            )
+            assert bool(torch.isfinite(loss).item()), f"{arch_fam} non-finite loss={loss}"
+            loss.backward()
+            all_present_and_finite = True
+            for p_name, param in model.named_parameters():
+                if not param.requires_grad:
+                    continue
+                if param.grad is not None:
+                    assert bool(torch.isfinite(param.grad).all().item()), f"{arch_fam} non-finite grad on {p_name}"
+                else:
+                    all_present_and_finite = False
+            if all_present_and_finite and metrics["loss_contact"] > 0.0:
+                selected_seed = trial_seed
+                break
+        assert selected_seed is not None, f"{arch_fam} did not exercise every conditional parameter with finite grads"
+
+
+# --------------------------------------------------------------------------- #
+# 5. 60-GPU Token-Aware Sampler (`1.0M-2.0M` real non-pad tokens/step) & `< 3%` Packing Waste
+# --------------------------------------------------------------------------- #
+
+
+def test_60gpu_token_aware_sampler_and_sub_3pct_packing_waste(tmp_path: Path) -> None:
+    rng = np.random.Generator(np.random.PCG64(60801200))
+    mega_root = tmp_path / "megacorpus_60gpu"
+    fams = [f"CATH:1.10.{10 + i}.10" for i in range(16)] + [""]
+
+    seq_rows: list[tuple[np.ndarray, int, int]] = []
+    for i in range(240):
+        ln = int(rng.integers(90, 620))
+        sq = _rand_seq(rng, ln)
+        tok = encode_aa20_bytes(sq)
+        assert tok is not None
+        seq_rows.append((tok, family_str_to_uint32(fams[i % len(fams)]), seq_hash64(sq)))
+
+    write_sequence_megacorpus_shard(
+        mega_root / SEQ_BASE_DIRNAME / "seq_part00_shard0000",
+        seq_rows,
+        shard_id="seq_part00_shard0000",
+        decontamination_shields=_make_valid_shields_dict(include_l3=False),
+        min_free_gib=0.05,
+        forbid_root_overlay=False,
+    )
+
+    s3d_rows: list[tuple[Any, np.ndarray]] = []
+    for i in range(80):
+        ln = int(rng.integers(100, 540))
+        sq = _rand_seq(rng, ln)
+        cand = parse_ncaco_pdb_bytes(
+            _make_synthetic_helical_pdb_text(sq, bfactor=90.0).encode("utf-8"),
+            record_id=f"AFDB_60G_{i:03d}",
+            min_plddt=75.0,
+            family_str=fams[i % (len(fams) - 1)],
+        )
+        assert cand is not None
+        s3d_rows.append((cand, np.zeros(len(sq), dtype=np.uint8)))
+
+    write_struct3d_megacorpus_shard(
+        mega_root / STRUCT3D_BASE_DIRNAME / "struct3d_part00_shard0000",
+        s3d_rows,
+        shard_id="struct3d_part00_shard0000",
+        decontamination_shields=_make_valid_shields_dict(include_l3=True),
+        min_free_gib=0.05,
+        forbid_root_overlay=False,
+    )
+
+    dataset = PanModalMegacorpusDataset(mega_root)
+
+    world_size = 60
+    target_real_tokens = 1_200_000
+    rank0_sampler = StratifiedPanModalMegacorpusSampler(
+        dataset,
+        target_global_real_tokens=target_real_tokens,
+        max_seq_len=1024,
+        p_3d_batch_ratio=0.40,
+        num_replicas=world_size,
+        rank=0,
+        steps_per_epoch=2,
+        seed=20261209,
+    )
+    assert rank0_sampler.global_batch_size % world_size == 0
+
+    global_real_tokens = 0
+    global_padded_slots = 0
+    for rank_r in range(world_size):
+        s_r = StratifiedPanModalMegacorpusSampler(
+            dataset,
+            target_global_real_tokens=target_real_tokens,
+            max_seq_len=1024,
+            p_3d_batch_ratio=0.40,
+            num_replicas=world_size,
+            rank=rank_r,
+            steps_per_epoch=2,
+            seed=20261209,
+        )
+        rank_ids = next(iter(s_r))
+        rank_lens = [dataset.get_item_length(iid) for iid in rank_ids]
+        bins = partition_items_into_packed_bins(rank_ids, rank_lens, pack_max_tokens=4096, max_seq_len=1024)
+        for bin_ids in bins:
+            mb = dataset.collate_packed_batch(
+                bin_ids,
+                pack_max_tokens=4096,
+                max_seq_len=1024,
+                align_multiple=128,
+            )
+            assert mb["targets_aa"].shape[0] == 1
+            assert mb["targets_aa"].shape[1] <= 4096
+            global_real_tokens += int(mb["valid_mask"].sum().item())
+            global_padded_slots += int(mb["targets_aa"].numel())
+
+    pad_waste = 1.0 - (float(global_real_tokens) / float(max(1, global_padded_slots)))
+    assert 1_000_000 <= global_real_tokens <= 2_000_000, f"Expected 1.0M-2.0M real tokens/step, got {global_real_tokens}"
+    assert pad_waste < 0.03, f"Expected <3% padding waste across 60 GPUs, got {pad_waste * 100.0:.2f}%"
+
+
+# --------------------------------------------------------------------------- #
+# 6. Realized-Token WSD, Open-Ended Steady-State Plateau, Retention Cap, & Legacy Compat
+# --------------------------------------------------------------------------- #
+
+
+def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(tmp_path: Path) -> None:
+    mega_root = tmp_path / "megacorpus_open_wsd"
+    _build_toy_dual_track_megacorpus(mega_root)
+    bundle_dir = _build_mini_stage2_natural_bundle(tmp_path / "nat_bundle_open", arm_id="M2000")
+    toy_champ = build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128)
+    ctx = setup_distributed(device="cpu")
+
+    # Direct schedule curve check on `evaluate_stage3_realized_token_lr_multiplier`
+    open_plan = build_wsd_bifurcation_plan(
+        total_tokens=50_000,
+        global_batch_tokens=500,
+        open_ended_wsd_plateau=True,
+        warmup_tokens_override=1_000,
+        cooldown_tokens_override=2_000,
+        min_lr_ratio=0.05,
+    )
+    assert evaluate_stage3_realized_token_lr_multiplier(
+        open_plan, track=TRACK_A_ID, realized_tokens_seen=0
+    ) == (pytest.approx(0.0), False)
+    assert evaluate_stage3_realized_token_lr_multiplier(
+        open_plan, track=TRACK_A_ID, realized_tokens_seen=500
+    ) == (pytest.approx(0.5), False)
+    assert evaluate_stage3_realized_token_lr_multiplier(
+        open_plan, track=TRACK_A_ID, realized_tokens_seen=1_000
+    ) == (pytest.approx(1.0), False)
+    assert evaluate_stage3_realized_token_lr_multiplier(
+        open_plan, track=TRACK_A_ID, realized_tokens_seen=47_000
+    ) == (pytest.approx(1.0), False)
+    lr_mid_cd, in_cd = evaluate_stage3_realized_token_lr_multiplier(
+        open_plan,
+        track=TRACK_A_ID,
+        realized_tokens_seen=5_000,
+        cooldown_start_realized_tokens=4_000,
+    )
+    assert in_cd is True and 0.05 < lr_mid_cd < 1.0
+    assert evaluate_stage3_realized_token_lr_multiplier(
+        open_plan,
+        track=TRACK_A_ID,
+        realized_tokens_seen=6_000,
+        cooldown_start_realized_tokens=4_000,
+    ) == (pytest.approx(0.05), True)
+
+    # Sub-test A: Open-ended WSD plateau triggered by online marginal slopes + milestone checkpoint retention cap
+    slope_out_dir = tmp_path / "open_ended_slope_out"
+    slope_bspec = Stage3BifurcationSpec(
+        total_tokens=40_000,
+        global_batch_tokens=500,
+        min_lr_ratio=0.05,
+        open_ended_wsd_plateau=True,
+        warmup_tokens_override=500,
+        cooldown_tokens_override=1_500,
+        seed=20261209,
+    )
+    cfg_slope = Stage3FlagshipConfig(
+        run_id="s3_5_open_ended_slope_trigger",
+        track=TRACK_A_ID,
+        model_spec=toy_champ,
+        bifurcation_spec=slope_bspec,
+        objective="mlm_15",
+        struct_batch_ratio=0.50,
+        micro_batch_size=2,
+        pack_max_tokens=1024,
+        target_global_real_tokens=500,
+        open_ended_wsd_plateau=True,
+        optimizer="muon",
+        precision="fp32",
+        eval_every_steps=1,
+        eval_arm_id="M2000",
+        eval_batch_size=4,
+        checkpoint_every_steps=2,
+        milestone_checkpoint_every_tokens=500,
+        max_retained_milestone_checkpoints=3,
+        online_slope_min_tokens=1_500,
+        online_slope_threshold=100.0,
+        online_slope_patience=2,
+        seed=20261209,
+    )
+    paths_slope = resolve_stage3_flagship_paths(slope_out_dir, track=TRACK_A_ID, run_id=cfg_slope.run_id)
+    sum_slope = run_stage3_panmodal_flagship(
+        cfg_slope,
+        output_dir=slope_out_dir,
+        megacorpus_root=mega_root,
+        natural_bundle_dir=bundle_dir,
+        ctx=ctx,
+    )
+    assert sum_slope["status"] == "complete"
+    t_geom_s = sum_slope["training_geometry"]
+    assert t_geom_s["open_ended_wsd_plateau"] is True
+    assert t_geom_s["cooldown_trigger_reason"] == "online_marginal_slope_plateau"
+    cd_start_s = int(t_geom_s["cooldown_start_realized_tokens"])
+    assert 1_500 <= cd_start_s < 10_000  # Stopped automatically via online slope patience, well below 38.5k ceiling!
+    assert sum_slope["realized_tokens_seen"] >= cd_start_s + 1_500
+    assert sum_slope["final_data_stream_cursor"]["consumed_tokens"] == sum_slope["realized_tokens_seen"]
+    assert sum_slope["final_milestone"]["lr_multiplier"] == pytest.approx(0.05)
+    assert t_geom_s["padding_waste_fraction"] < 0.25
+
+    fork_s, _ = load_verified_wsd_bifurcation_fork_checkpoint(paths_slope.fork_checkpoint_path)
+    assert fork_s["lr_multiplier_at_fork"] == pytest.approx(1.0)
+    assert int(fork_s["wsd_bifurcation"]["bifurcation_realized_tokens"]) == cd_start_s
+
+    # Retention cap: >= 6 sparse buckets crossed, at most 3 `ckpt_tok_*.pt` weight files kept, ALL milestone JSONs kept!
+    retained_ckpts = sorted(paths_slope.track_checkpoint_dir.glob("ckpt_tok_*.pt"))
+    assert len(retained_ckpts) == 3
+    for r_ck in retained_ckpts:
+        assert Path(f"{r_ck}.sha256").is_file()
+    retained_tok_jsons = sorted(paths_slope.milestones_dir.glob(f"{TRACK_A_ID}_ckpt_tok_*.json"))
+    assert len(retained_tok_jsons) >= 6
+
+    # Sub-test B: Operator `trigger_wsd_bifurcation.json` + Legacy Checkpoint Compat + Mid-Cooldown Resume + Track B Fork
+    trig_out_dir = tmp_path / "open_ended_operator_trig_out"
+    trig_bspec = Stage3BifurcationSpec(
+        total_tokens=50_000,
+        global_batch_tokens=500,
+        min_lr_ratio=0.05,
+        track_b_mode="fork_from_track_a_wsd_plateau",
+        track_b_branch_tokens_override=1_500,
+        open_ended_wsd_plateau=True,
+        warmup_tokens_override=500,
+        cooldown_tokens_override=1_500,
+        seed=20261210,
+    )
+    cfg_trig_a = Stage3FlagshipConfig(
+        run_id="s3_5_open_ended_operator_trig_a",
+        track=TRACK_A_ID,
+        model_spec=toy_champ,
+        bifurcation_spec=trig_bspec,
+        objective="mlm_15",
+        struct_batch_ratio=0.50,
+        micro_batch_size=2,
+        pack_max_tokens=1024,
+        target_global_real_tokens=500,
+        open_ended_wsd_plateau=True,
+        optimizer="muon",
+        precision="fp32",
+        eval_every_steps=2,
+        eval_arm_id="M2000",
+        eval_batch_size=4,
+        checkpoint_every_steps=1,
+        seed=20261210,
+    )
+    paths_trig_a = resolve_stage3_flagship_paths(trig_out_dir, track=TRACK_A_ID, run_id=cfg_trig_a.run_id)
+
+    # 1) Run 3 plateau steps and pause
+    p1 = run_stage3_panmodal_flagship(
+        cfg_trig_a,
+        output_dir=trig_out_dir,
+        megacorpus_root=mega_root,
+        natural_bundle_dir=bundle_dir,
+        ctx=ctx,
+        stop_after_steps=3,
+    )
+    assert p1["status"] == "paused"
+    assert p1["cooldown_start_realized_tokens"] is None
+    assert not paths_trig_a.fork_checkpoint_path.exists()
+
+    # 2) Strip all new checkpoint fields from `ckpt_latest.pt` to prove backward-compatible legacy checkpoint resume!
+    legacy_ckpt = torch.load(paths_trig_a.latest_checkpoint_path, map_location="cpu", weights_only=False)
+    for new_key in (
+        "branch_start_realized_tokens",
+        "branch_realized_tokens_seen",
+        "realized_padded_slots_seen",
+        "fork_sealed",
+        "cooldown_start_realized_tokens",
+        "cooldown_trigger_reason",
+        "online_slope_consecutive_hits",
+    ):
+        legacy_ckpt.pop(new_key, None)
+    legacy_ckpt["data_stream_cursor"].pop("realized_tokens_seen", None)
+    torch.save(legacy_ckpt, paths_trig_a.latest_checkpoint_path)
+    _atomic_write_sha256_sidecar(paths_trig_a.latest_checkpoint_path)
+
+    # 3) Place `trigger_wsd_bifurcation.json` in `output_dir`, run 2 steps (step 4 seals fork & starts cooldown, step 5 is mid-cooldown!)
+    (trig_out_dir / WSD_OPERATOR_TRIGGER_FILENAME).write_text(
+        json.dumps({"operator_action": "seal_fork_and_start_cooldown"}),
+        encoding="utf-8",
+    )
+    p2 = run_stage3_panmodal_flagship(
+        cfg_trig_a,
+        output_dir=trig_out_dir,
+        megacorpus_root=mega_root,
+        natural_bundle_dir=bundle_dir,
+        ctx=ctx,
+        stop_after_steps=2,
+    )
+    assert p2["status"] == "paused"
+    assert paths_trig_a.fork_checkpoint_path.is_file()
+    assert p2["cooldown_trigger_reason"] == "operator_trigger_file"
+    cd_start_trig = int(p2["cooldown_start_realized_tokens"])
+    assert cd_start_trig > 0
+    hb_mid = json.loads(paths_trig_a.live_heartbeat_path.read_text(encoding="utf-8"))
+    assert 0.05 < float(hb_mid["lr_multiplier"]) < 1.0
+    assert hb_mid["consumed_tokens"] == hb_mid["realized_tokens_seen"]
+
+    # 4) Resume mid-cooldown and finish Track A cleanly!
+    sum_trig_a = run_stage3_panmodal_flagship(
+        cfg_trig_a,
+        output_dir=trig_out_dir,
+        megacorpus_root=mega_root,
+        natural_bundle_dir=bundle_dir,
+        ctx=ctx,
+    )
+    assert sum_trig_a["status"] == "complete"
+    assert sum_trig_a["training_geometry"]["cooldown_start_realized_tokens"] == cd_start_trig
+    assert sum_trig_a["realized_tokens_seen"] >= cd_start_trig + 1_500
+    assert sum_trig_a["final_milestone"]["lr_multiplier"] == pytest.approx(0.05)
+    assert sum_trig_a["final_data_stream_cursor"]["consumed_tokens"] == sum_trig_a["realized_tokens_seen"]
+
+    # 5) Fork Track B from the dynamic open-ended plateau `ckpt_wsd_bifurcation_fork.pt` via CLI flags!
+    rc_trig_b = run_stage3_flagship_cli(
+        [
+            "--track",
+            TRACK_B_ID,
+            "--track-b-mode",
+            "fork_from_track_a_wsd_plateau",
+            "--track-b-branch-tokens-override",
+            "1500",
+            "--run-id",
+            "s3_5_open_ended_operator_trig_b",
+            "--arch-family",
+            "isd_champion_moe_attnres_se3",
+            "--scale-tier",
+            "toy_64d",
+            "--max-seq-len",
+            "128",
+            "--open-ended-wsd-plateau",
+            "--total-tokens",
+            "50000",
+            "--warmup-tokens",
+            "500",
+            "--cooldown-tokens",
+            "1000",
+            "--use-sequence-packing",
+            "--pack-max-tokens",
+            "1024",
+            "--target-global-real-tokens",
+            "500",
+            "--struct-batch-ratio",
+            "0.50",
+            "--micro-batch-size",
+            "2",
+            "--precision",
+            "fp32",
+            "--eval-every-steps",
+            "2",
+            "--eval-batch-size",
+            "4",
+            "--megacorpus-root",
+            str(mega_root),
+            "--natural-bundle-dir",
+            str(bundle_dir),
+            "--output-dir",
+            str(trig_out_dir),
+            "--device",
+            "cpu",
+            "--single-gpu",
+        ]
+    )
+    assert rc_trig_b == 0
+    paths_trig_b = resolve_stage3_flagship_paths(
+        trig_out_dir,
+        track=TRACK_B_ID,
+        run_id="s3_5_open_ended_operator_trig_b",
+    )
+    sum_trig_b = json.loads(paths_trig_b.summary_path.read_text(encoding="utf-8"))
+    assert sum_trig_b["status"] == "complete"
+    assert sum_trig_b["training_geometry"]["branch_start_realized_tokens"] == cd_start_trig
+    assert sum_trig_b["training_geometry"]["branch_realized_tokens_seen"] >= 1_500
+    assert sum_trig_b["realized_tokens_seen"] == cd_start_trig + sum_trig_b["training_geometry"]["branch_realized_tokens_seen"]
+    assert sum_trig_b["final_data_stream_cursor"]["consumed_tokens"] == sum_trig_b["realized_tokens_seen"]
+    assert sum_trig_b["final_milestone"]["lr_multiplier"] == pytest.approx(0.05)
+
+
+# --------------------------------------------------------------------------- #
+# 7. Streaming Write-Through SHA-256 Checkpointing (Zero Disk Re-Read) & 35-Min Rolling Cadence
+# --------------------------------------------------------------------------- #
+
+
+def test_streaming_write_through_sha256_zero_reread_and_35min_checkpoint_cadence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # (b) Verify relaxed 35-minute (2100.0s, inside 30-45 min window) & 1000-step default rolling checkpoint cadence
+    toy_ms = build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128)
+    bspec = Stage3BifurcationSpec(total_tokens=20_000, global_batch_tokens=1_000)
+    default_cfg = Stage3FlagshipConfig(
+        run_id="s3_5_default_cadence_check",
+        track=TRACK_A_ID,
+        model_spec=toy_ms,
+        bifurcation_spec=bspec,
+    )
+    assert default_cfg.checkpoint_interval_sec == pytest.approx(2100.0)
+    assert 1800.0 <= default_cfg.checkpoint_interval_sec <= 2700.0
+    assert default_cfg.checkpoint_every_steps == 1000
+
+    # Also verify `from_dict` fallback defaults and CLI parser defaults
+    cfg_raw = default_cfg.to_dict()
+    cfg_raw.pop("checkpoint_interval_sec")
+    cfg_raw.pop("checkpoint_every_steps")
+    restored_cfg = Stage3FlagshipConfig.from_dict(cfg_raw)
+    assert restored_cfg.checkpoint_interval_sec == pytest.approx(2100.0)
+    assert restored_cfg.checkpoint_every_steps == 1000
+
+    cli_cfg = build_flagship_config_from_args(
+        build_stage3_flagship_parser().parse_args(["--arch-family", "isd_champion_moe_attnres_se3", "--scale-tier", "toy_64d"])
+    )
+    assert cli_cfg.checkpoint_interval_sec == pytest.approx(2100.0)
+    assert cli_cfg.checkpoint_every_steps == 1000
+
+    # (a) Verify `atomic_torch_save_streaming_sha256` writes a `torch.load`-able `.pt` + bit-exact `.sha256`
+    # WITHOUT calling `sha256_file` on disk!
+    model = PanModalArenaModel(toy_ms)
+    ckpt_payload = {
+        "schema": ARENA_CHECKPOINT_SCHEMA,
+        "global_step": 42,
+        "realized_tokens_seen": 50_400_000,
+        "model_state_dict": model.state_dict(),
+        "extra_tensor": torch.linspace(-3.0, 3.0, steps=4097, dtype=torch.float32),
+    }
+    ckpt_p = tmp_path / "checkpoints" / "streaming_test.pt"
+
+    def _forbid_sha256_file(path: Path | str, *_args: Any, **_kwargs: Any) -> str:
+        raise AssertionError(f"Forbidden secondary disk re-read via sha256_file({path!r}) during streaming save!")
+
+    monkeypatch.setattr(panmodal_training_mod, "sha256_file", _forbid_sha256_file)
+    streamed_digest = atomic_torch_save_streaming_sha256(ckpt_p, ckpt_payload)
+    monkeypatch.undo()
+
+    sidecar_p = Path(f"{ckpt_p}.sha256")
+    assert ckpt_p.is_file() and sidecar_p.is_file()
+    disk_digest = sha256_file(ckpt_p)
+    assert streamed_digest == disk_digest
+    assert sidecar_p.read_text(encoding="utf-8") == f"{disk_digest}  {ckpt_p.name}\n"
+
+    loaded = torch.load(ckpt_p, map_location="cpu", weights_only=False)
+    assert loaded["global_step"] == 42
+    assert loaded["realized_tokens_seen"] == 50_400_000
+    assert torch.equal(loaded["extra_tensor"], ckpt_payload["extra_tensor"])
+    for k_param, t_val in ckpt_payload["model_state_dict"].items():
+        assert torch.equal(loaded["model_state_dict"][k_param], t_val)
+
+    # Also verify `save_atomic_wsd_bifurcation_fork_checkpoint` never calls `sha256_file` on any `.pt` file!
+    plan = build_wsd_bifurcation_plan(bspec)
+    orig_sha256_file = sha256_file
+
+    def _forbid_pt_sha256_reread(path: Path | str, *args: Any, **kwargs: Any) -> str:
+        p_str = str(path)
+        if ".pt" in p_str:
+            raise AssertionError(f"Forbidden .pt disk re-read via sha256_file({p_str!r})!")
+        return orig_sha256_file(Path(path), *args, **kwargs)
+
+    monkeypatch.setattr(panmodal_training_mod, "sha256_file", _forbid_pt_sha256_reread)
+    monkeypatch.setattr(dual_track_index_mod, "sha256_file", _forbid_pt_sha256_reread)
+    fork_dir = tmp_path / "fork_ckpts"
+    fork_manifest = save_atomic_wsd_bifurcation_fork_checkpoint(
+        fork_dir,
+        {
+            "run_id": "s3_5_default_cadence_check",
+            "lr_multiplier_at_fork": 1.0,
+            "model_state_dict": model.state_dict(),
+        },
+        plan=plan,
+    )
+    monkeypatch.undo()
+
+    fork_ckpt_p = fork_dir / plan.spec.fork_checkpoint_filename
+    assert fork_manifest["checkpoint_sha256"] == sha256_file(fork_ckpt_p)
+    loaded_fork, b_cur = load_verified_wsd_bifurcation_fork_checkpoint(fork_ckpt_p)
+    assert loaded_fork["wsd_bifurcation"]["lr_multiplier_at_bifurcation"] == pytest.approx(1.0)
+    assert b_cur.active_track_id == TRACK_B_ID

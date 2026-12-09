@@ -821,3 +821,219 @@ def test_boltzmann_large_span_no_overflow_and_aux_geom_pure_seq_supervision(
     assert out_json.is_file() and out_json.with_name("h2h_eval.json.sha256").is_file()
     # Second invocation exercises verified disk cache hit
     assert eval_h2h_main(argv_h2h) == 0
+
+
+def test_final_step_preemption_zero_duplicate_steps_and_stagec_eval_hook(
+    tmp_path: Path,
+    mini_hetero_bundle: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Audit Item 4:
+      1. Preemption at `simulate_preempt_after_global_step == total_steps` resumes with `0` duplicate
+         optimizer steps (`global_step == total_steps`), runs the final milestone evaluation, and seals
+         a SHA-256-verified receipt (plus legacy `completed_epoch == epochs` missing-milestone recovery);
+      2. Resuming `run_epistasis_arena.py --final-eval-json ...` when training is already complete at
+         `completed_step == total_steps` while `eval.json` is missing OR `eval.json.sha256` is corrupted
+         executes `StageC` evaluation with `0` extra training steps and writes a SHA-256-verified `eval.json`.
+    """
+    from scripts.capability.epistasis_specialization.eval_epistasis_head_to_head import (
+        is_head_to_head_eval_verified,
+    )
+    import src.capability.epistasis_specialization.trainer as trainer_mod
+    from src.capability.supply_demand.corpus import sha256_file
+    from src.capability.supply_demand.training import atomic_torch_save
+
+    store = HeteroSyntheticBenchmarkStore(mini_hetero_bundle)
+    n_train = store.get_split("train").n_sequences
+    global_batch = 8
+    steps_per_ep = max(1, n_train // global_batch)
+    epochs = 2
+    total_steps = steps_per_ep * epochs
+
+    spec = build_toy_arena_spec(
+        "isd_champion_moe_attnres_se3",
+        d_model=64,
+        n_heads=4,
+        n_layers=2,
+        d_ff=128,
+        max_seq_len=512,
+    )
+    out_dir = tmp_path / "final_step_preempt_out"
+    run_id = "test_final_step_preempt_l0"
+    run_spec = EpistasisRunSpec(
+        run_id=run_id,
+        pool_type="hetero_synthetic",
+        model_spec=spec,
+        train_mode="from_scratch",
+        objective_cfg=EpistasisObjectiveConfig(level="L0"),
+        epochs=epochs,
+        milestone_epochs=(1, 2),
+        global_batch_size=global_batch,
+        micro_batch_size=4,
+        optimizer="muon",
+        precision="fp32",
+        max_eval_sequences=4,
+        seed=20261220,
+    )
+
+    # 1A. Preempt at the exact final step `global_step == total_steps` (before epoch 2 milestone eval)
+    preempt_rec = run_epistasis_training(
+        run_spec,
+        output_dir=out_dir,
+        hetero_bundle_dir=mini_hetero_bundle,
+        device="cpu",
+        simulate_preempt_after_global_step=total_steps,
+    )
+    assert preempt_rec["status"] == "preempted"
+    assert int(preempt_rec["global_step"]) == total_steps
+    assert [int(m["epoch"]) for m in preempt_rec["milestones"]] == [1]
+    assert not trainer_mod.is_epistasis_run_completed(out_dir / "runs", run_id)
+
+    # Spy on `compute_epistasis_step_loss` to prove 0 optimizer steps execute on resume
+    orig_step_loss = trainer_mod.compute_epistasis_step_loss
+    step_loss_calls = 0
+
+    def _counted_step_loss(*args: Any, **kwargs: Any):
+        nonlocal step_loss_calls
+        step_loss_calls += 1
+        return orig_step_loss(*args, **kwargs)
+
+    monkeypatch.setattr(trainer_mod, "compute_epistasis_step_loss", _counted_step_loss)
+
+    done_rec = run_epistasis_training(
+        run_spec,
+        output_dir=out_dir,
+        hetero_bundle_dir=mini_hetero_bundle,
+        device="cpu",
+    )
+    assert step_loss_calls == 0
+    assert done_rec["status"] == "complete"
+    assert int(done_rec["global_step"]) == total_steps
+    assert int(done_rec["completed_epoch"]) == epochs
+    assert [int(m["epoch"]) for m in done_rec["milestones"]] == [1, 2]
+    assert trainer_mod.is_epistasis_run_completed(out_dir / "runs", run_id)
+
+    receipt_json = out_dir / "runs" / f"{run_id}.json"
+    receipt_sha = out_dir / "runs" / f"{run_id}.json.sha256"
+    assert receipt_sha.read_text(encoding="utf-8").strip().split()[0] == sha256_file(receipt_json)
+
+    # 1B. Legacy checkpoint recovery (`completed_epoch == epochs, in_progress_epoch == 0` but missing final milestone)
+    ckpt_path = out_dir / "checkpoints" / f"{run_id}.pt"
+    ckpt_legacy = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt_legacy["completed_epoch"] = epochs
+    ckpt_legacy["in_progress_epoch"] = 0
+    ckpt_legacy["completed_step_in_epoch"] = 0
+    ckpt_legacy["milestones"] = [m for m in ckpt_legacy["milestones"] if int(m["epoch"]) != epochs]
+    atomic_torch_save(ckpt_path, ckpt_legacy)
+    receipt_json.unlink()
+    receipt_sha.unlink()
+    assert not trainer_mod.is_epistasis_run_completed(out_dir / "runs", run_id)
+
+    recovered_rec = run_epistasis_training(
+        run_spec,
+        output_dir=out_dir,
+        hetero_bundle_dir=mini_hetero_bundle,
+        device="cpu",
+    )
+    assert step_loss_calls == 0
+    assert recovered_rec["status"] == "complete"
+    assert int(recovered_rec["global_step"]) == total_steps
+    assert [int(m["epoch"]) for m in recovered_rec["milestones"]] == [1, 2]
+    assert trainer_mod.is_epistasis_run_completed(out_dir / "runs", run_id)
+
+    # 2. `run_epistasis_arena.py --final-eval-json` executes StageC when training is already complete
+    #    both when `eval.json` is missing AND when `eval.json.sha256` is corrupted!
+    ref_mlm_ckpt = tmp_path / "ref_mlm15.wsd_fork.pt"
+    ref_model = PanModalArenaModel(spec)
+    save_wsd_fork_checkpoint(ref_mlm_ckpt, ref_model, source_run_id="ref_mlm15", epoch=2, global_step=total_steps)
+
+    eval_json = out_dir / "runs" / "test_stagec_final_eval.json"
+    eval_sha = out_dir / "runs" / "test_stagec_final_eval.json.sha256"
+    eval_cache = out_dir / "eval_cache" / "test_stagec_final_eval"
+    assert not eval_json.exists()
+    assert not is_head_to_head_eval_verified(eval_json)
+
+    # Create a CLI-managed completed run directory using toy spec defaults (`d_model=64, n_layers=2` -> match CLI `toy`)
+    cli_out_dir = tmp_path / "cli_stagec_out"
+    cli_run_id = "test_cli_completed_stagec_l0"
+    base_cli_args = [
+        "--run-id",
+        cli_run_id,
+        "--pool-type",
+        "hetero_synthetic",
+        "--arch-family",
+        "isd_champion_moe_attnres_se3",
+        "--scale-tier",
+        "toy",
+        "--max-seq-len",
+        "512",
+        "--level",
+        "L0",
+        "--epochs",
+        "2",
+        "--milestone-epochs",
+        "2",
+        "--global-batch-size",
+        "8",
+        "--micro-batch-size",
+        "4",
+        "--precision",
+        "fp32",
+        "--max-eval-sequences",
+        "4",
+        "--hetero-bundle-dir",
+        str(mini_hetero_bundle),
+        "--output-dir",
+        str(cli_out_dir),
+        "--device",
+        "cpu",
+    ]
+    # Run training to completion WITHOUT `--final-eval-json` first so training is already at `completed_step == total_steps`
+    monkeypatch.setattr(trainer_mod, "compute_epistasis_step_loss", orig_step_loss)
+    assert cli_main(base_cli_args) == 0
+    assert trainer_mod.is_epistasis_run_completed(cli_out_dir / "runs", cli_run_id)
+    assert not eval_json.exists()
+
+    toy_cli_spec = build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=512)
+    save_wsd_fork_checkpoint(
+        ref_mlm_ckpt,
+        PanModalArenaModel(toy_cli_spec),
+        source_run_id="ref_mlm15_toy",
+        epoch=2,
+        global_step=total_steps,
+    )
+
+    # Now spy on `compute_epistasis_step_loss` again: 0 training steps may run when `--final-eval-json` is added!
+    step_loss_calls = 0
+    monkeypatch.setattr(trainer_mod, "compute_epistasis_step_loss", _counted_step_loss)
+
+    stagec_cli_args = [
+        *base_cli_args,
+        "--final-eval-json",
+        str(eval_json),
+        "--final-eval-id",
+        "test_stagec_final_eval",
+        "--final-eval-l0-label",
+        "l0_midtrain_test",
+        "--final-eval-mlm15-checkpoint",
+        str(ref_mlm_ckpt),
+        "--final-eval-mlm15-label",
+        "main_mlm_15",
+        "--final-eval-cache-dir",
+        str(eval_cache),
+    ]
+    assert cli_main(stagec_cli_args) == 0
+    assert step_loss_calls == 0
+    assert is_head_to_head_eval_verified(eval_json)
+    eval_doc = json.loads(eval_json.read_text(encoding="utf-8"))
+    assert eval_doc["status"] == "complete"
+    assert set(eval_doc["models"].keys()) == {"l0_midtrain_test", "main_mlm_15"}
+    assert eval_sha.read_text(encoding="utf-8").strip().split()[0] == sha256_file(eval_json)
+
+    # Corrupt `eval.json.sha256` and confirm `run_epistasis_arena.py` detects it, re-runs StageC, and heals the receipt!
+    eval_sha.write_text("0" * 64 + f"  {eval_json.name}\n", encoding="utf-8")
+    assert not is_head_to_head_eval_verified(eval_json)
+    assert cli_main(stagec_cli_args) == 0
+    assert step_loss_calls == 0
+    assert is_head_to_head_eval_verified(eval_json)
+    assert eval_sha.read_text(encoding="utf-8").strip().split()[0] == sha256_file(eval_json)

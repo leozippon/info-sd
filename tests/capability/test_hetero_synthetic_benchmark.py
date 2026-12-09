@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 from pathlib import Path
@@ -10,17 +11,28 @@ import sys
 
 import numpy as np
 import pytest
+import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.capability.core.amino_acids import AA20  # noqa: E402
+from src.capability.panmodal_arena.evaluation import (  # noqa: E402
+    evaluate_natural_panmodal_milestone,
+)
+from src.capability.panmodal_arena.models import PanModalArenaModel  # noqa: E402
+from src.capability.panmodal_arena.spec import (  # noqa: E402
+    MASK_AA_ID,
+    VOCAB_AA,
+    build_toy_arena_spec,
+)
 from src.capability.supply_demand.corpus import Stage2Bundle, sha256_file  # noqa: E402
 from src.capability.supply_demand.spec import assert_no_forbidden_infra_strings  # noqa: E402
 from src.capability.synthetic_pool.hetero_benchmark import (  # noqa: E402
     BIOPHYSICAL_REGIMES,
     HETERO_BENCHMARK_SCHEMA,
+    HETERO_MEGASCALE_TARGET_SIGN_CONVENTION,
     MAX_CHAIN_LEN,
     MIN_CHAIN_LEN,
     HeteroBenchmarkConfig,
@@ -28,6 +40,7 @@ from src.capability.synthetic_pool.hetero_benchmark import (  # noqa: E402
     HeteroSyntheticBenchmarkStore,
     HeteroSyntheticEvalSuite,
     build_hetero_benchmark_ensemble,
+    build_hetero_synthetic_bundle,
     build_single_family_hamiltonian,
     build_tiny_test_morph_hamiltonian,
     collate_hetero_padded_batch,
@@ -368,3 +381,173 @@ def test_end_to_end_cli_bundle_generation_zero_leakage_and_reload(tmp_path: Path
     s2_splits = s2.load_arm_splits("hetero_full")
     assert s2_splits["train"].n_sequences == ds_train.n_sequences
     assert len(s2.load_contacts()) >= 4
+
+
+class _SignedHamiltonianOracleArenaModel(PanModalArenaModel):
+    """Toy `PanModalArenaModel` overriding single-mask site logits with `sign * (-E_total)`."""
+
+    def __init__(
+        self,
+        spec,
+        *,
+        site_neg_energy_table: dict[tuple[bytes, int], np.ndarray],
+        sign: float = 1.0,
+    ) -> None:
+        super().__init__(spec)
+        self._site_neg_energy_table = site_neg_energy_table
+        self._sign = float(sign)
+
+    def forward(self, input_ids: torch.Tensor, valid_mask: torch.Tensor | None = None, **kwargs):
+        out = super().forward(input_ids, valid_mask, **kwargs)
+        inp_np = input_ids.detach().cpu().numpy()
+        logits_clone = out.aa_logits.clone()
+        for b_i in range(inp_np.shape[0]):
+            row = inp_np[b_i]
+            mask_pos = np.flatnonzero(row == MASK_AA_ID)
+            if mask_pos.size == 1:
+                p0 = int(mask_pos[0])
+                valid_row = row[(row >= 0) & (row <= MASK_AA_ID)].astype(np.uint8)
+                key = (valid_row.tobytes(), p0)
+                vec = self._site_neg_energy_table.get(key)
+                if vec is not None:
+                    logits_clone[b_i, p0, :VOCAB_AA] = torch.from_numpy(
+                        (self._sign * vec).astype(np.float32)
+                    ).to(device=logits_clone.device)
+        out.aa_logits = logits_clone
+        return out
+
+
+def test_megascale_ddg_physical_sign_alignment_new_and_legacy_without_abs(tmp_path: Path) -> None:
+    """Verify signed `evaluate_natural_panmodal_milestone` Spearman > +0.99 for `-Delta E_total` and < -0.99 for `+Delta E_total`."""
+    bundle_dir = tmp_path / "hetero_sign_bundle"
+    cfg = HeteroBenchmarkConfig(
+        seed=20261219,
+        n_morphs_per_family=2,
+        families_per_fold=1,
+        unseen_fold_fraction=0.20,
+        max_hubs_per_morph=2,
+    )
+    build_hetero_synthetic_bundle(
+        bundle_dir,
+        n_families=10,
+        target_tokens=3_200,
+        n_eval_train_sub=10,
+        n_eval_unseen_homolog=10,
+        n_eval_unseen_fold=10,
+        seed=20261219,
+        config=cfg,
+    )
+
+    ms_gz_path = bundle_dir / "benchmarks" / "megascale_ddg.json.gz"
+    with gzip.open(ms_gz_path, "rt", encoding="utf-8") as fh:
+        new_ms_doc = json.load(fh)
+    assert new_ms_doc.get("target_sign_convention") == HETERO_MEGASCALE_TARGET_SIGN_CONVENTION
+    assert all(
+        d.get("target_sign_convention") == HETERO_MEGASCALE_TARGET_SIGN_CONVENTION
+        for d in new_ms_doc["domains"]
+    )
+
+    # Precompute exact 20-AA `-E_total` single-site table keyed by masked WT token row + site index
+    store = HeteroSyntheticBenchmarkStore(bundle_dir)
+    ensemble = store.load_ensemble()
+    suite = HeteroSyntheticEvalSuite(bundle_dir)
+    site_table: dict[tuple[bytes, int], np.ndarray] = {}
+    for stratum in ("seen_family", "unseen_fold"):
+        panel = suite.get_mutational_panel(stratum)
+        wt_seqs = panel["wt_sequences"]
+        wt_fids = panel["wt_family_ids"]
+        m_w = panel["mut_wt_index"]
+        m_dbl = panel["mut_is_double"]
+        m_pi = panel["mut_pos_i"]
+        for w_i in range(int(wt_seqs.shape[0])):
+            wt_str = str(wt_seqs[w_i])
+            wt_u8 = np.array([_AA_IDX[c] for c in wt_str], dtype=np.uint8)
+            fam = ensemble.get_family(int(wt_fids[w_i]))
+            _, morph = fam.morph_for_length(len(wt_str))
+            sites = sorted({int(m_pi[k]) for k in np.flatnonzero((m_w == w_i) & (m_dbl == 0)).tolist()})
+            for p0 in sites:
+                all_20 = np.repeat(wt_u8[None, :], VOCAB_AA, axis=0)
+                all_20[:, p0] = np.arange(VOCAB_AA, dtype=np.uint8)
+                e_20 = morph.evaluate_energies(all_20)["e_total"]
+                masked_row = wt_u8.copy()
+                masked_row[p0] = np.uint8(MASK_AA_ID)
+                site_table[(masked_row.tobytes(), p0)] = -np.asarray(e_20, dtype=np.float64)
+
+    spec = build_toy_arena_spec(
+        "isd_champion_moe_attnres_se3",
+        d_model=32,
+        n_heads=2,
+        n_layers=2,
+        d_ff=64,
+        max_seq_len=512,
+    )
+    phys_model = _SignedHamiltonianOracleArenaModel(spec, site_neg_energy_table=site_table, sign=+1.0).eval()
+    wrong_sign_model = _SignedHamiltonianOracleArenaModel(spec, site_neg_energy_table=site_table, sign=-1.0).eval()
+
+    # 1. Newly exported `megascale_ddg.json.gz` (`stability_positive_neg_delta_e`)
+    s2_new = Stage2Bundle(bundle_dir)
+    res_new_pos = evaluate_natural_panmodal_milestone(
+        phys_model,
+        s2_new,
+        arm_id="hetero_full",
+        epoch=1,
+        batch_size=16,
+        precision="fp32",
+        mlm_num_draws=1,
+    )
+    assert res_new_pos["ddg_seen_spearman"] is not None and res_new_pos["ddg_seen_spearman"] > 0.99
+    assert res_new_pos["ddg_unseen_spearman"] is not None and res_new_pos["ddg_unseen_spearman"] > 0.99
+    assert res_new_pos["ddg_overall_spearman"] is not None and res_new_pos["ddg_overall_spearman"] > 0.99
+
+    res_new_neg = evaluate_natural_panmodal_milestone(
+        wrong_sign_model,
+        s2_new,
+        arm_id="hetero_full",
+        epoch=1,
+        batch_size=16,
+        precision="fp32",
+        mlm_num_draws=1,
+    )
+    assert res_new_neg["ddg_seen_spearman"] is not None and res_new_neg["ddg_seen_spearman"] < -0.99
+    assert res_new_neg["ddg_unseen_spearman"] is not None and res_new_neg["ddg_unseen_spearman"] < -0.99
+    assert res_new_neg["ddg_overall_spearman"] is not None and res_new_neg["ddg_overall_spearman"] < -0.99
+
+    # 2. Legacy `synthetic_gt_hetero` `megascale_ddg.json.gz` (no `target_sign_convention`, `+Delta E_total`)
+    legacy_doc = dict(new_ms_doc)
+    legacy_doc.pop("target_sign_convention", None)
+    legacy_domains = []
+    for dom in new_ms_doc["domains"]:
+        d_copy = dict(dom)
+        d_copy.pop("target_sign_convention", None)
+        d_copy["variants"] = [[v[0], v[1], v[2], round(-float(v[3]), 5)] for v in dom["variants"]]
+        legacy_domains.append(d_copy)
+    legacy_doc["domains"] = legacy_domains
+    with gzip.open(ms_gz_path, "wt", encoding="utf-8", compresslevel=6) as fh:
+        json.dump(legacy_doc, fh, separators=(",", ":"), sort_keys=True)
+
+    s2_legacy = Stage2Bundle(bundle_dir)
+    res_leg_pos = evaluate_natural_panmodal_milestone(
+        phys_model,
+        s2_legacy,
+        arm_id="hetero_full",
+        epoch=1,
+        batch_size=16,
+        precision="fp32",
+        mlm_num_draws=1,
+    )
+    assert res_leg_pos["ddg_seen_spearman"] is not None and res_leg_pos["ddg_seen_spearman"] > 0.99
+    assert res_leg_pos["ddg_unseen_spearman"] is not None and res_leg_pos["ddg_unseen_spearman"] > 0.99
+    assert res_leg_pos["ddg_overall_spearman"] is not None and res_leg_pos["ddg_overall_spearman"] > 0.99
+
+    res_leg_neg = evaluate_natural_panmodal_milestone(
+        wrong_sign_model,
+        s2_legacy,
+        arm_id="hetero_full",
+        epoch=1,
+        batch_size=16,
+        precision="fp32",
+        mlm_num_draws=1,
+    )
+    assert res_leg_neg["ddg_seen_spearman"] is not None and res_leg_neg["ddg_seen_spearman"] < -0.99
+    assert res_leg_neg["ddg_unseen_spearman"] is not None and res_leg_neg["ddg_unseen_spearman"] < -0.99
+    assert res_leg_neg["ddg_overall_spearman"] is not None and res_leg_neg["ddg_overall_spearman"] < -0.99

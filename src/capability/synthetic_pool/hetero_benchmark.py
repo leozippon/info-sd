@@ -73,6 +73,7 @@ from .evaluation import binary_auroc, pearson_corr, spearman_corr
 HETERO_BENCHMARK_SCHEMA: str = "synthetic_gt_hetero_bundle"
 HETERO_MUTATIONAL_PANEL_SCHEMA: str = "synthetic_gt_hetero_mutational_panel"
 HETERO_DEFAULT_ARM_ID: str = "hetero_full"
+HETERO_MEGASCALE_TARGET_SIGN_CONVENTION: str = "stability_positive_neg_delta_e"
 
 VOCAB_AA: int = 20
 LN2: float = math.log(2.0)
@@ -3436,6 +3437,8 @@ def _write_stage2_compatibility_views(
     atomic_write_json_with_sha256(benchmarks_dir / "unseen_fold_contacts_meta.json", contacts_meta)
 
     # Single-mutant MegaScale-style JSON.gz view over unseen_fold & seen_family WTs
+    # MegaScale convention is folding stability (more stable = positive, i.e. -Delta E_total),
+    # explicitly aligned with `log P(mut) - log P(wt)` in `evaluate_natural_panmodal_milestone`.
     if int(ensemble.config.vocab_size) == VOCAB_AA:
         ms_domains: list[dict[str, Any]] = []
         for pfx, stratum_tag in (("seen_family", "seen_pool_natural"), ("unseen_fold", "unseen_fold_natural")):
@@ -3451,10 +3454,12 @@ def _write_stage2_compatibility_views(
                 sel = np.flatnonzero((m_w == w_i) & (m_dbl == 0))
                 if sel.size == 0:
                     continue
-                variants = [
-                    [int(m_pi[k]), AA20[int(m_wi[k])], AA20[int(m_ai[k])], round(float(m_tot[k]), 5)]
-                    for k in sel.tolist()
-                ]
+                variants = []
+                for k in sel.tolist():
+                    stab_y = round(float(-m_tot[k]), 5)
+                    if stab_y == 0.0:
+                        stab_y = 0.0
+                    variants.append([int(m_pi[k]), AA20[int(m_wi[k])], AA20[int(m_ai[k])], stab_y])
                 ms_domains.append(
                     {
                         "wt_name": str(wt_ids[w_i]),
@@ -3462,11 +3467,13 @@ def _write_stage2_compatibility_views(
                         "length": len(str(wt_seqs[w_i])),
                         "kind": "synthetic_gt_hetero",
                         "stratum": stratum_tag,
+                        "target_sign_convention": HETERO_MEGASCALE_TARGET_SIGN_CONVENTION,
                         "variants": variants,
                     }
                 )
         ms_doc = {
             "schema": "stage2_megascale_ddg",
+            "target_sign_convention": HETERO_MEGASCALE_TARGET_SIGN_CONVENTION,
             "max_wt_len": int(ensemble.config.max_chain_len),
             "n_domains": len(ms_domains),
             "n_variants_total": sum(len(d["variants"]) for d in ms_domains),
@@ -3474,8 +3481,10 @@ def _write_stage2_compatibility_views(
         }
         assert_no_forbidden_infra_strings(ms_doc, label="megascale_ddg.json.gz")
         ms_path = benchmarks_dir / "megascale_ddg.json.gz"
-        with gzip.open(ms_path, "wt", encoding="utf-8", compresslevel=6) as gz_fh:
+        tmp_ms_path = benchmarks_dir / f".megascale_ddg.json.gz.tmp.{os.getpid()}"
+        with gzip.open(tmp_ms_path, "wt", encoding="utf-8", compresslevel=6) as gz_fh:
             json.dump(ms_doc, gz_fh, separators=(",", ":"), sort_keys=True)
+        os.replace(tmp_ms_path, ms_path)
 
     bundle_manifest = {
         "schema": BUNDLE_SCHEMA,

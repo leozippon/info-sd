@@ -215,6 +215,7 @@ def extract_context_kmer_tokens(
     is_causal: bool,
     inputs_are_shifted: bool = True,
     valid_mask: torch.Tensor | None = None,
+    doc_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Extract anti-leakage k-mer context tuples of shape (B, T, order) in {0..21}."""
     offsets = get_anti_leakage_offsets(
@@ -236,6 +237,9 @@ def extract_context_kmer_tokens(
             src_valid = valid_mask[:, clamped_pos] & in_bounds.unsqueeze(0)
         else:
             src_valid = in_bounds.unsqueeze(0).expand(bsz, seq_len)
+        if doc_ids is not None:
+            same_doc = (doc_ids >= 0) & (doc_ids[:, clamped_pos] == doc_ids)
+            src_valid = src_valid & same_doc
         col = torch.where(
             src_valid,
             vals,
@@ -336,14 +340,19 @@ class MultiHeadPrimeEngramLookup(nn.Module):
         attention_mask: torch.Tensor | None = None,
         *,
         inputs_are_shifted: bool = True,
+        doc_ids: torch.Tensor | None = None,
     ) -> list[torch.Tensor]:
         """Compute deterministic prime-hashed bucket indices [(B, T), ...] across all (order, head) slots."""
+        eff_mask = attention_mask
+        if doc_ids is not None:
+            doc_valid = doc_ids >= 0
+            eff_mask = doc_valid if eff_mask is None else (eff_mask.to(dtype=torch.bool) & doc_valid)
         norm_tok = normalize_tokens_for_engram(
             input_ids,
-            attention_mask,
+            eff_mask,
             is_causal=self.is_causal,
         )
-        valid_mask = attention_mask.to(dtype=torch.bool) if attention_mask is not None else None
+        valid_mask = eff_mask.to(dtype=torch.bool) if eff_mask is not None else None
         indices_per_slot: list[torch.Tensor] = []
 
         slot_base = 0
@@ -354,6 +363,7 @@ class MultiHeadPrimeEngramLookup(nn.Module):
                 is_causal=self.is_causal,
                 inputs_are_shifted=inputs_are_shifted,
                 valid_mask=valid_mask,
+                doc_ids=doc_ids,
             )  # (B, T, k)
             # Vectorized computation across all H heads for this n-gram order k:
             # kmers_plus1: (B, T, 1, k), mults: (1, 1, H, k)
@@ -382,11 +392,13 @@ class MultiHeadPrimeEngramLookup(nn.Module):
         attention_mask: torch.Tensor | None = None,
         *,
         inputs_are_shifted: bool = True,
+        doc_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bucket_list = self.compute_bucket_indices(
             input_ids,
             attention_mask=attention_mask,
             inputs_are_shifted=inputs_are_shifted,
+            doc_ids=doc_ids,
         )
         head_embs = [
             self.engram_embed_tables[idx](bucket_list[idx])
@@ -445,11 +457,13 @@ class ContextGatedEngramBlock(nn.Module):
         attention_mask: torch.Tensor | None = None,
         *,
         inputs_are_shifted: bool = True,
+        doc_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.lookup(
             input_ids,
             attention_mask=attention_mask,
             inputs_are_shifted=inputs_are_shifted,
+            doc_ids=doc_ids,
         )
 
     def forward(
@@ -459,11 +473,13 @@ class ContextGatedEngramBlock(nn.Module):
         attention_mask: torch.Tensor | None = None,
         *,
         inputs_are_shifted: bool = True,
+        doc_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         e_raw = self.lookup(
             input_ids,
             attention_mask=attention_mask,
             inputs_are_shifted=inputs_are_shifted,
+            doc_ids=doc_ids,
         ).to(dtype=h.dtype)
         e_norm = self.mem_norm(e_raw)
         h_norm = self.ctx_norm(h)

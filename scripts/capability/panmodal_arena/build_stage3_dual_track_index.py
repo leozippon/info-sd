@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import importlib.util
 import json
 import os
@@ -15,6 +15,8 @@ from typing import Any
 # Enforce strictly CPU-only execution before importing any package modules
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
+import numpy as np  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -24,6 +26,7 @@ if importlib.util.find_spec("torch") is None:  # pragma: no cover - lightweight 
         ("src", "src"),
         ("src.capability", "src/capability"),
         ("src.capability.panmodal_arena", "src/capability/panmodal_arena"),
+        ("src.capability.supply_demand", "src/capability/supply_demand"),
     ):
         if _pkg_name not in sys.modules:
             _mod = types.ModuleType(_pkg_name)
@@ -48,7 +51,103 @@ from src.capability.panmodal_arena.megacorpus import (  # noqa: E402
     assert_safe_storage_mount,
     enforce_cpu_only_worker_limits,
 )
+from src.capability.supply_demand.corpus import atomic_write_json_with_sha256, sha256_file  # noqa: E402
 from src.capability.supply_demand.spec import assert_no_forbidden_infra_strings  # noqa: E402
+
+
+def _resolve_shard_family_id_bin(shard_dir: Path) -> Path | None:
+    for cand in (shard_dir / "family_id.bin", shard_dir / "family_ids.bin"):
+        if cand.is_file():
+            return cand
+    for mf_name in ("shard_manifest.json", "shard.meta.json", "meta.json"):
+        mf_p = shard_dir / mf_name
+        if mf_p.is_file():
+            try:
+                doc = json.loads(mf_p.read_text(encoding="utf-8"))
+                finfo = (doc.get("files") or {}).get("family_id") or {}
+                if isinstance(finfo, Mapping) and finfo.get("file"):
+                    cand = shard_dir / str(finfo["file"])
+                    if cand.is_file():
+                        return cand
+            except Exception:
+                pass
+    return None
+
+
+def _load_entry_dropped_raw_indices(entry: Mapping[str, Any], index_base_dir: Path | None) -> np.ndarray | None:
+    inline = entry.get("dropped_local_indices")
+    if inline is not None:
+        if len(inline) == 0:
+            return None
+        return np.asarray(inline, dtype=np.int64)
+    sidecar = entry.get("dropped_sidecar")
+    if isinstance(sidecar, Mapping) and int(sidecar.get("count", 0)) > 0 and index_base_dir is not None:
+        sc_p = (index_base_dir / str(sidecar["rel_path"])).resolve()
+        if sc_p.is_file():
+            if sidecar.get("sha256") and sha256_file(sc_p) != str(sidecar["sha256"]):
+                raise RuntimeError(f"Corrupt dropped_sidecar SHA-256: {sc_p}")
+            arr = np.fromfile(sc_p, dtype=np.uint32).astype(np.int64)
+            return arr if arr.size > 0 else None
+    return None
+
+
+def count_index_distinct_annotated_families(
+    index_doc: Mapping[str, Any],
+    *,
+    megacorpus_root: Path,
+    complement_root: Path | None = None,
+    index_base_dir: Path | None = None,
+) -> dict[str, int]:
+    """Count exact unique non-zero `uint32` `family_ids` across active indexed sequence & 3D shards."""
+    roots = [Path(megacorpus_root).resolve()]
+    if complement_root is not None:
+        c_res = Path(complement_root).resolve()
+        if c_res not in roots:
+            roots.append(c_res)
+    if index_base_dir is not None:
+        b_res = Path(index_base_dir).resolve()
+        if b_res not in roots:
+            roots.append(b_res)
+
+    def _scan_entries(entries: Sequence[Mapping[str, Any]], raw_count_key: str) -> np.ndarray:
+        uniq = np.zeros((0,), dtype=np.uint32)
+        for entry in entries:
+            n_raw = int(entry.get(raw_count_key, 0))
+            if n_raw <= 0:
+                continue
+            rel_p = str(entry.get("rel_path", ""))
+            s_dir: Path | None = None
+            for cand_root in roots:
+                cand_dir = (cand_root / rel_p).resolve()
+                if cand_dir.is_dir():
+                    s_dir = cand_dir
+                    break
+            if s_dir is None:
+                continue
+            fid_p = _resolve_shard_family_id_bin(s_dir)
+            if fid_p is None:
+                continue
+            mm = np.memmap(fid_p, dtype=np.uint32, mode="r", shape=(n_raw,))
+            dropped = _load_entry_dropped_raw_indices(entry, index_base_dir)
+            if dropped is not None and dropped.size > 0:
+                keep = np.ones(n_raw, dtype=np.bool_)
+                keep[dropped] = False
+                vals = np.asarray(mm[keep], dtype=np.uint32)
+            else:
+                vals = np.asarray(mm, dtype=np.uint32)
+            nz = vals[vals > 0]
+            if nz.size > 0:
+                uniq = np.union1d(uniq, np.unique(nz))
+        return uniq
+
+    seq_uniq = _scan_entries(list(index_doc.get("seq_shards") or ()), "n_sequences_raw")
+    s3d_uniq = _scan_entries(list(index_doc.get("struct3d_shards") or ()), "n_chains_raw")
+    total_uniq = np.union1d(seq_uniq, s3d_uniq)
+    return {
+        "n_distinct_annotated_families": int(total_uniq.size),
+        "n_distinct_annotated_seq_families": int(seq_uniq.size),
+        "n_distinct_annotated_struct3d_families": int(s3d_uniq.size),
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -146,6 +245,16 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             verify_binary_sha256=verify_sha,
             require_nonempty=bool(args.require_nonempty),
         )
+        ta_fam_counts = count_index_distinct_annotated_families(
+            ta_doc,
+            megacorpus_root=root,
+            index_base_dir=out_dir,
+        )
+        ta_comp = dict(ta_doc.get("composition") or {})
+        ta_comp.update(ta_fam_counts)
+        ta_doc["composition"] = ta_comp
+        ta_doc["n_distinct_annotated_families"] = ta_fam_counts["n_distinct_annotated_families"]
+        atomic_write_json_with_sha256(ta_path, ta_doc)
         track_a_idx_obj = DualTrackCorpusIndex.load(ta_path, megacorpus_root=root)
         summary["tracks"][TRACK_A_ID] = {
             "index_file": ta_path.name,
@@ -156,6 +265,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             "total_sequence_tokens": ta_doc["total_sequence_tokens"],
             "total_structures_3d": ta_doc["total_structures_3d"],
             "total_residues_3d": ta_doc["total_residues_3d"],
+            "n_distinct_annotated_families": ta_doc["n_distinct_annotated_families"],
             "composition": ta_doc["composition"],
         }
 
@@ -170,6 +280,17 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             require_nonempty_complement=bool(args.require_nonempty_complement),
             require_nonempty=bool(args.require_nonempty),
         )
+        tb_fam_counts = count_index_distinct_annotated_families(
+            tb_doc,
+            megacorpus_root=root,
+            complement_root=Path(args.complement_root).resolve() if args.complement_root is not None else None,
+            index_base_dir=out_dir,
+        )
+        tb_comp = dict(tb_doc.get("composition") or {})
+        tb_comp.update(tb_fam_counts)
+        tb_doc["composition"] = tb_comp
+        tb_doc["n_distinct_annotated_families"] = tb_fam_counts["n_distinct_annotated_families"]
+        atomic_write_json_with_sha256(tb_path, tb_doc)
         track_b_idx_obj = DualTrackCorpusIndex.load(tb_path, megacorpus_root=root)
         summary["tracks"][TRACK_B_ID] = {
             "index_file": tb_path.name,
@@ -180,6 +301,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             "total_sequence_tokens": tb_doc["total_sequence_tokens"],
             "total_structures_3d": tb_doc["total_structures_3d"],
             "total_residues_3d": tb_doc["total_residues_3d"],
+            "n_distinct_annotated_families": tb_doc["n_distinct_annotated_families"],
             "composition": tb_doc["composition"],
             "deduplication_summary": tb_doc["deduplication_summary"],
         }

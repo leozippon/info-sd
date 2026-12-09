@@ -248,13 +248,20 @@ def main() -> None:
     for rec in oa_homolog:
         _add_s(homolog_50_pairs, f"oah|{rec['record_id']}", str(rec["sequence"]))
 
-    # Also protect existing homolog holdout splits (`eval_unseen_homolog_M2000` & `eval_unseen_homolog_s3_4_expanded_balanced_full`)
-    for h_split in ("eval_unseen_homolog_M2000", "eval_unseen_homolog_s3_4_expanded_balanced_full"):
-        hs_st, hs_meta = load_packed_split_npz(splits_dir / f"{h_split}.npz")
-        for i in range(hs_st.n_sequences):
-            s0, s1 = int(hs_st.offsets[i]), int(hs_st.offsets[i + 1])
-            sq = "".join(aa_str[int(t)] for t in hs_st.tokens_flat[s0:s1])
-            _add_s(homolog_50_pairs, f"hs|{hs_meta['ids'][i]}", sq)
+    # Also protect all homolog holdout splits (`M500`, `M1000`, `M2000`, & `s3_4_expanded_balanced_full`)
+    for h_split in (
+        "eval_unseen_homolog_M500",
+        "eval_unseen_homolog_M1000",
+        "eval_unseen_homolog_M2000",
+        "eval_unseen_homolog_s3_4_expanded_balanced_full",
+    ):
+        hp = splits_dir / f"{h_split}.npz"
+        if hp.is_file():
+            hs_st, hs_meta = load_packed_split_npz(hp)
+            for i in range(hs_st.n_sequences):
+                s0, s1 = int(hs_st.offsets[i]), int(hs_st.offsets[i + 1])
+                sq = "".join(aa_str[int(t)] for t in hs_st.tokens_flat[s0:s1])
+                _add_s(homolog_50_pairs, f"hs|{hs_meta['ids'][i]}", sq)
 
     strict_30_fasta = work_dir / "shield_strict_30pct.fasta"
     homolog_50_fasta = work_dir / "shield_homolog_50pct.fasta"
