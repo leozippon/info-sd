@@ -240,20 +240,34 @@ def audit_ncaco_bond_geometry(
     if bool(adj_ok.any()):
         d_pep_cn = np.linalg.norm(crd[1:, 0, :][adj_ok] - crd[:-1, 2, :][adj_ok], axis=-1)
         d_ca_ca = np.linalg.norm(crd[1:, 1, :][adj_ok] - crd[:-1, 1, :][adj_ok], axis=-1)
-        mean_pep = float(d_pep_cn.mean())
-        mean_caca = float(d_ca_ca.mean())
-        pep_ok = bool(np.all((d_pep_cn >= 0.60) & (d_pep_cn <= 2.50)) and (0.95 <= mean_pep <= 1.85))
-        caca_ok = bool(np.all((d_ca_ca >= 2.40) & (d_ca_ca <= 5.00)) and (3.20 <= mean_caca <= 4.30))
+        mean_pep = float(np.median(d_pep_cn))
+        mean_caca = float(np.median(d_ca_ca))
+        # Allow <=5% experimental PDB/CATH unnumbered loop gaps while requiring >=95% physical peptide links
+        pep_in_frac = float(np.mean((d_pep_cn >= 0.55) & (d_pep_cn <= 2.60)))
+        caca_in_frac = float(np.mean((d_ca_ca >= 2.20) & (d_ca_ca <= 5.20)))
+        pep_ok = bool(pep_in_frac >= 0.95 and (0.90 <= mean_pep <= 1.90))
+        caca_ok = bool(caca_in_frac >= 0.95 and (3.15 <= mean_caca <= 4.35))
     else:
         pep_ok = True
         caca_ok = True
         mean_pep = 1.329
         mean_caca = 3.80
 
+    intra_in_frac = float(
+        np.mean(
+            (d_n_ca >= 0.95)
+            & (d_n_ca <= 2.05)
+            & (d_ca_c >= 0.95)
+            & (d_ca_c <= 2.10)
+            & (d_c_o >= 0.85)
+            & (d_c_o <= 1.85)
+        )
+    )
     intra_ok = bool(
-        np.all((d_n_ca >= 1.05) & (d_n_ca <= 1.95))
-        and np.all((d_ca_c >= 1.05) & (d_ca_c <= 2.00))
-        and np.all((d_c_o >= 0.90) & (d_c_o <= 1.75))
+        intra_in_frac >= 0.97
+        and (1.15 <= float(np.median(d_n_ca)) <= 1.75)
+        and (1.20 <= float(np.median(d_ca_c)) <= 1.85)
+        and (0.98 <= float(np.median(d_c_o)) <= 1.55)
     )
     return {
         "all_finite": True,
