@@ -1101,6 +1101,10 @@ def _run_optional_diamond_leakage_audit(
                 "sseqid",
                 "pident",
                 "--very-sensitive",
+                "-b",
+                "0.4",
+                "-c",
+                "1",
                 "--max-target-seqs",
                 "1",
                 "--quiet",
@@ -1461,6 +1465,149 @@ def build_exp1_controlled_bundles(
         fam_homolog_pool[sf] = hom_idxs
         fam_train_pool[sf] = trn_idxs
         fam_train_tokens[sf] = int(tr_lengths[trn_idxs].sum())
+
+    # 3b. When `diamond_bin` is supplied, enforce scale-invariant `<30%` train-vs-unseen_fold and
+    # `<50%` train-vs-unseen_homolog sequence-identity separation BEFORE selecting nested pools
+    # (essential when `train_npz` is clustered at UniRef90 90% rather than UniRef50 50%).
+    if diamond_bin is not None and fam_train_pool:
+        dmnd_exe_pre = Path(diamond_bin)
+        with tempfile.TemporaryDirectory(prefix="infosd_exp1_presep_", dir=str(splits_dir.parent)) as pre_td:
+            pre_tmp = Path(pre_td)
+            tr_faa = pre_tmp / "cand_train.faa"
+            tr_db = pre_tmp / "cand_train.dmnd"
+            unf_faa = pre_tmp / "unf.faa"
+            hom_faa = pre_tmp / "hom.faa"
+            unf_hits = pre_tmp / "unf_hits.tsv"
+            hom_hits = pre_tmp / "hom_hits.tsv"
+
+            idx_to_sf: dict[int, str] = {}
+            with tr_faa.open("w", encoding="utf-8", buffering=1 << 20) as fh_t:
+                for sf, trn_arr in fam_train_pool.items():
+                    for tidx in trn_arr.tolist():
+                        idx_to_sf[int(tidx)] = sf
+                        fh_t.write(f">tr_{int(tidx)}\n{tr_store.get_sequence(int(tidx))}\n")
+            with unf_faa.open("w", encoding="utf-8") as fh_u:
+                for uidx in range(saved_unf_store.n_sequences):
+                    fh_u.write(f">unf_{uidx}\n{saved_unf_store.get_sequence(uidx)}\n")
+            with hom_faa.open("w", encoding="utf-8", buffering=1 << 20) as fh_h:
+                for sf, hom_arr in fam_homolog_pool.items():
+                    for hidx in hom_arr.tolist():
+                        idx_to_sf[int(hidx)] = sf
+                        fh_h.write(f">hom_{int(hidx)}\n{tr_store.get_sequence(int(hidx))}\n")
+
+            subprocess.run(
+                [str(dmnd_exe_pre), "makedb", "--in", str(tr_faa), "--db", str(tr_db), "--threads", "4", "--quiet"],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    str(dmnd_exe_pre),
+                    "blastp",
+                    "--db",
+                    str(tr_db),
+                    "--query",
+                    str(unf_faa),
+                    "--out",
+                    str(unf_hits),
+                    "--outfmt",
+                    "6",
+                    "qseqid",
+                    "sseqid",
+                    "pident",
+                    "--very-sensitive",
+                    "--evalue",
+                    "10.0",
+                    "--max-target-seqs",
+                    "10000",
+                    "-b",
+                    "0.4",
+                    "-c",
+                    "1",
+                    "--threads",
+                    "4",
+                    "--quiet",
+                ],
+                check=True,
+            )
+            evict_tr: set[int] = set()
+            if unf_hits.is_file():
+                with unf_hits.open("r", encoding="utf-8") as fh:
+                    for ln in fh:
+                        pts = ln.strip().split("\t")
+                        if len(pts) >= 3 and float(pts[2]) >= 29.0:
+                            evict_tr.add(int(pts[1].split("_", 1)[1]))
+
+            subprocess.run(
+                [
+                    str(dmnd_exe_pre),
+                    "blastp",
+                    "--db",
+                    str(tr_db),
+                    "--query",
+                    str(hom_faa),
+                    "--out",
+                    str(hom_hits),
+                    "--outfmt",
+                    "6",
+                    "qseqid",
+                    "sseqid",
+                    "pident",
+                    "--very-sensitive",
+                    "--evalue",
+                    "10.0",
+                    "--max-target-seqs",
+                    "5000",
+                    "-b",
+                    "0.4",
+                    "-c",
+                    "1",
+                    "--threads",
+                    "4",
+                    "--quiet",
+                ],
+                check=True,
+            )
+            fam_tr_remaining: dict[str, set[int]] = {
+                sf: {int(x) for x in arr.tolist() if int(x) not in evict_tr}
+                for sf, arr in fam_train_pool.items()
+            }
+            fam_hom_remaining: dict[str, set[int]] = {
+                sf: {int(x) for x in arr.tolist()}
+                for sf, arr in fam_homolog_pool.items()
+            }
+            if hom_hits.is_file():
+                with hom_hits.open("r", encoding="utf-8") as fh:
+                    for ln in fh:
+                        pts = ln.strip().split("\t")
+                        if len(pts) < 3 or float(pts[2]) < 49.0:
+                            continue
+                        h_id = int(pts[0].split("_", 1)[1])
+                        t_id = int(pts[1].split("_", 1)[1])
+                        sf_t = idx_to_sf.get(t_id, "")
+                        sf_h = idx_to_sf.get(h_id, "")
+                        tr_set = fam_tr_remaining.get(sf_t)
+                        hom_set = fam_hom_remaining.get(sf_h)
+                        if tr_set is None or t_id not in tr_set:
+                            continue
+                        if hom_set is not None and h_id not in hom_set:
+                            continue
+                        if len(tr_set) >= 2:
+                            tr_set.discard(t_id)
+                        elif hom_set is not None:
+                            hom_set.discard(h_id)
+
+            for sf in list(fam_train_pool.keys()):
+                tr_keep = sorted(fam_tr_remaining.get(sf, set()))
+                hom_keep = sorted(fam_hom_remaining.get(sf, set()))
+                if not tr_keep or not hom_keep:
+                    fam_train_pool.pop(sf, None)
+                    fam_homolog_pool.pop(sf, None)
+                    fam_train_tokens.pop(sf, None)
+                else:
+                    trn_arr_new = np.asarray(tr_keep, dtype=np.int64)
+                    fam_train_pool[sf] = trn_arr_new
+                    fam_homolog_pool[sf] = np.asarray(hom_keep, dtype=np.int64)
+                    fam_train_tokens[sf] = int(tr_lengths[trn_arr_new].sum())
 
     m_max = max(all_m_tiers)
     if len(fam_train_pool) < m_max:
