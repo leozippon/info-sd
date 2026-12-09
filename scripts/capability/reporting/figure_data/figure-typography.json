@@ -1,6 +1,0 @@
-{
-  "status": "fail",
-  "not_certified_scope": [],
-  "method": "Explicit panel SVG IDs distinguish bold lowercase 8pt letters from 7pt body/axis text; framework-assembly v1 IDs are bound to its six declared 8pt a\u2013f text-bound records and uniquely matched bold live SVG headings. Every live text run is checked at actual insertion scale, with 0.1pt lower/upper tolerance; unmodelled insertion options or text transforms fail. Positioned/translated Matplotlib text and tspan ink boxes use the declared single-quoted font family, weight and oblique style (DejaVu Sans if absent); unavailable fonts fail. Boxes must not overlap by more than 0.25pt or leave the canvas. Other SVG layouts are not certified. Visual inspection remains necessary.",
-  "figures": []
-}

@@ -18,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.capability.multimodal import (
+from src.infosd.multimodal import (
     DPLM2_STRUCT_CODEBOOK_SIZE,
     ESM3_STRUCT_CODEBOOK_SIZE,
     MULTIMODAL_TRACK_BITS_SCHEMA,
@@ -35,8 +35,8 @@ from src.capability.multimodal import (
     sample_cath_s40_reference_backbones,
     save_codebook_histogram,
 )
-from src.capability.open_model_audit.cohort import Paired3DRecord
-from src.capability.unified.dplm2_adapter import (
+from src.infosd.open_model_audit.cohort import Paired3DRecord
+from src.infosd.open_model_audit.adapters.dplm2_adapter import (
     AA_CLS_ID,
     AA_EOS_ID,
     AA_MASK_ID,
@@ -189,7 +189,7 @@ def test_joint_to_seq_structure_track_and_cli_e2e(tmp_path: Path, objective: str
             ckpt_path,
         )
         out_dir = tmp_path / "track_out"
-        cli = REPO_ROOT / "scripts/capability/multimodal/eval_multimodal_output_track_bits.py"
+        cli = REPO_ROOT / "scripts/multimodal/eval_multimodal_output_track_bits.py"
         subprocess.run(
             [
                 sys.executable,

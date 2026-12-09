@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.capability.multimodal import (
+from src.infosd.multimodal import (
     EXTERNAL_DECONTAMINATION_POLICY,
     Multimodal3DBundle,
     MultimodalDomainRecord,
@@ -21,8 +21,8 @@ from src.capability.multimodal import (
     filter_external_benchmark_against_train,
     verify_external_benchmark_decontamination,
 )
-from src.capability.multimodal.data import _normalize_foldseek_id
-from src.capability.supply_demand.spec import AA20
+from src.infosd.multimodal.data import _normalize_foldseek_id
+from src.infosd.supply_demand.spec import AA20
 
 
 def _make_record(domain_id: str, seq: str, cath_t: str) -> MultimodalDomainRecord:

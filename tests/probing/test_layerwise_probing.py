@@ -26,26 +26,26 @@ def _load_script_module(rel_path: str, module_name: str) -> Any:
 
 
 run_layerwise_probes = _load_script_module(
-    "scripts/capability/probing/run_layerwise_probes.py", "run_layerwise_probes"
+    "scripts/probing/run_layerwise_probes.py", "run_layerwise_probes"
 )
 train_probe_trajectory = _load_script_module(
-    "scripts/capability/probing/train_probe_trajectory.py", "train_probe_trajectory"
+    "scripts/probing/train_probe_trajectory.py", "train_probe_trajectory"
 )
-from src.capability.probing.analysis import (
+from src.infosd.probing.analysis import (
     PROBE_CHECKPOINT_SCHEMA,
     PROBE_SUMMARY_SCHEMA,
     aggregate_probe_results,
     compute_layer_retention_metrics,
     evaluate_checkpoint_probes,
 )
-from src.capability.probing.extractor import (
+from src.infosd.probing.extractor import (
     canonical_objective,
     extract_layerwise_hidden_states,
     forward_layerwise_hidden_states,
     load_stage2_checkpoint,
     paradigm_display_name,
 )
-from src.capability.probing.probes import (
+from src.infosd.probing.probes import (
     DEFAULT_RIDGE_LAMBDAS,
     FoldSufficientStats,
     compute_residue_burial_targets,
@@ -57,28 +57,28 @@ from src.capability.probing.probes import (
     fit_ridge_from_stats_cv,
     fit_ridge_svd_cv,
 )
-from src.capability.supply_demand.corpus import (
+from src.infosd.supply_demand.corpus import (
     BUNDLE_SCHEMA,
     AnnotatedSequence,
     atomic_write_gzip_json,
     atomic_write_json_with_sha256,
     save_packed_split_npz,
 )
-from src.capability.supply_demand.evaluation import evaluate_split_native
-from src.capability.supply_demand.model import VariableLengthProteinTransformer
-from src.capability.supply_demand.objectives import (
+from src.infosd.supply_demand.evaluation import evaluate_split_native
+from src.infosd.supply_demand.model import VariableLengthProteinTransformer
+from src.infosd.supply_demand.objectives import (
     PackedSequenceStore,
     collate_variable_length_sequences,
     encode_aa_sequence,
     prepare_ar_batch,
 )
-from src.capability.supply_demand.spec import (
+from src.infosd.supply_demand.spec import (
     AA20,
     SCALE_SPECS,
     Stage2RunSpec,
     assert_no_forbidden_infra_strings,
 )
-from src.capability.supply_demand.training import CHECKPOINT_SCHEMA, atomic_torch_save
+from src.infosd.supply_demand.training import CHECKPOINT_SCHEMA, atomic_torch_save
 
 
 def _rand_seq(rng: np.random.Generator, length: int) -> str:

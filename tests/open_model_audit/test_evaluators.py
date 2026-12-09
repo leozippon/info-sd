@@ -10,7 +10,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from src.capability.open_model_audit.cohort import (
+from src.infosd.open_model_audit.cohort import (
     AuditSequenceRecord,
     OpenAuditBundle,
     Paired3DRecord,
@@ -18,7 +18,7 @@ from src.capability.open_model_audit.cohort import (
     atomic_write_jsonl,
     seq_sha256,
 )
-from src.capability.open_model_audit.evaluators import (
+from src.infosd.open_model_audit.evaluators import (
     CausalAROpenEvaluator,
     DPLM2OpenEvaluator,
     MDMOpenEvaluator,
@@ -30,7 +30,7 @@ from src.capability.open_model_audit.evaluators import (
     load_open_audit_evaluator,
     run_audit_for_model,
 )
-from src.capability.open_model_audit.metrics import AA20, DEPTH_BUCKET_ORDER, H0_BITS, count_model_parameters
+from src.infosd.open_model_audit.metrics import AA20, DEPTH_BUCKET_ORDER, H0_BITS, count_model_parameters
 
 
 class _DummyLM(nn.Module):
@@ -201,7 +201,7 @@ def test_masked_lm_and_mdm_evaluators_all_three_readouts(tmp_path: Path):
 
 def test_proteinmpnn_evaluator_synthetic_adapter(tmp_path: Path):
     """Verify ProteinMPNNOpenEvaluator strips index-20 'X' logit and computes 3D panel metrics."""
-    from src.capability.unified.proteinmpnn_adapter import ProteinMPNNModel
+    from src.infosd.open_model_audit.adapters.proteinmpnn_adapter import ProteinMPNNModel
 
     bundle = _make_mini_bundle(tmp_path)
     model = ProteinMPNNModel(
@@ -243,7 +243,6 @@ def test_proteinmpnn_evaluator_synthetic_adapter(tmp_path: Path):
 
 def test_eq3b_calibration_weights_match_residue_weighted_bits_on_variable_lengths(tmp_path: Path):
     """Verify LOO and MLM-15 calibration weights reproduce residue-weighted bits_per_res exactly."""
-    rng = np.random.default_rng(7)
     # Deliberately stark length contrast (20 aa vs 120 aa) with length-dependent entropy!
     short_seq = "A" * 20
     long_seq = "C" * 120
@@ -395,7 +394,7 @@ def test_real_dplm2_and_galactica_and_direct_paths_smoke(tmp_path: Path):
 
 def test_esmc_sdk_hf_state_dict_roundtrip():
     """Verify exact bidirectional key & tensor parity between raw SDK ESMC and HF EsmcForMaskedLM."""
-    from src.capability.open_model_audit.evaluators import (
+    from src.infosd.open_model_audit.evaluators import (
         convert_esmc_hf_state_dict_to_sdk,
         convert_esmc_sdk_state_dict_to_hf,
     )
@@ -435,7 +434,7 @@ def test_esmc_sdk_hf_state_dict_roundtrip():
         assert torch.allclose(roundtrip[clean_k], v, atol=0.0)
 
     # Also test ESMC-6B prefix variants (esmc.embed.weight, bare embed_tokens.weight, nested _orig_mod)
-    from src.capability.open_model_audit.evaluators import _infer_esmc_dims
+    from src.infosd.open_model_audit.evaluators import _infer_esmc_dims
 
     prefixed_6b = {
         "_orig_mod.esmc.embed.weight": torch.randn(64, 2560),
@@ -524,7 +523,7 @@ def test_esmc_sdk_hf_state_dict_roundtrip():
 def test_esm3_bfloat16_plddt_autocast_consistency(tmp_path: Path):
     """Reproduce esm/models/esm3.py:116 Float average_plddt vs BFloat16 plddt_projection under ESM3OpenEvaluator."""
     from types import SimpleNamespace
-    from src.capability.open_model_audit.evaluators import ESM3OpenEvaluator
+    from src.infosd.open_model_audit.evaluators import ESM3OpenEvaluator
 
     class _MockSeqTok:
         mask_token_id = 32

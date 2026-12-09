@@ -4,20 +4,19 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
-import numpy as np
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.capability.probing.extractor import (
+from src.infosd.probing.extractor import (
     _infer_scale_id_from_state_dict,
     get_layer_names,
     load_stage2_checkpoint,
 )
-from src.capability.supply_demand.model import VariableLengthProteinTransformer
-from src.capability.supply_demand.spec import SCALE_SPECS, Stage2RunSpec, vram_safe_micro_batch_cap
+from src.infosd.supply_demand.model import VariableLengthProteinTransformer
+from src.infosd.supply_demand.spec import SCALE_SPECS, Stage2RunSpec, vram_safe_micro_batch_cap
 
 
 def test_650m_scale_inference_and_layer_names_meta() -> None:

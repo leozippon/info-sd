@@ -1,0 +1,986 @@
+"""Unit and real-binary integration tests for Xirang zero-leakage pan-modal megacorpus streamer & stratified sampler."""
+from __future__ import annotations
+
+import gzip
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import threading
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.panmodal_arena.build_panmodal_zero_leakage_corpus import (  # noqa: E402
+    _make_synthetic_helical_pdb_text,
+    build_ncaco_pdb_from_ca_trace,
+    parse_ncaco_pdb_lines,
+    save_fast_packed_split_npz,
+)
+from scripts.panmodal_arena.stream_xirang_panmodal_megacorpus import (  # noqa: E402
+    MegacorpusHubState,
+    _detect_local_tar_open_mode,
+    _make_hub_handler,
+    _verify_tar_archive_integrity,
+    download_url_parallel_ranges,
+    prepare_consolidated_3layer_shield,
+    run_sequence_streaming_worker,
+    run_struct3d_streaming_worker,
+    run_uniref90_hub_feeder,
+)
+from src.infosd.panmodal_arena.megacorpus import (  # noqa: E402
+    CANONICAL_EBI_AFDB_V6_TARBALLS,
+    Layer1ShieldIndex,
+    PanModalMegacorpusDataset,
+    StorageSafetyError,
+    StratifiedPanModalMegacorpusSampler,
+    assert_safe_storage_mount,
+    assert_scratch_budget,
+    decode_tokens_u8,
+    encode_aa20_bytes,
+    enforce_cpu_only_worker_limits,
+    family_str_to_uint32,
+    iter_afdb_tar_stream,
+    partition_afdb_tarballs_balanced,
+    seq_hash64,
+    shannon_entropy_bits_fast,
+    write_sequence_megacorpus_shard,
+    write_struct3d_megacorpus_shard,
+)
+from src.infosd.supply_demand.corpus import (  # noqa: E402
+    BUNDLE_SCHEMA,
+    AnnotatedSequence,
+    atomic_write_json_with_sha256,
+    seq_sha256,
+)
+from src.infosd.supply_demand.spec import (  # noqa: E402
+    AA20,
+    assert_no_forbidden_infra_strings,
+)
+
+
+def _make_beta_sheet_pdb_text(sequence: str, *, bfactor: float = 91.0) -> str:
+    """Create a planar anti-parallel beta-sheet 4-atom PDB structurally distinct from a 3-helix bundle."""
+    L = len(sequence)
+    ca = np.zeros((L, 3), dtype=np.float64)
+    strand_len = 10
+    for i in range(L):
+        strand = i // strand_len
+        pos = i % strand_len
+        if strand % 2 == 1:
+            pos = (strand_len - 1) - pos
+        pleat = 0.55 if (i % 2 == 0) else -0.55
+        ca[i] = [float(strand) * 4.7, pleat, float(pos) * 3.55]
+    return build_ncaco_pdb_from_ca_trace(sequence, ca, bfactor=bfactor)
+
+
+def _mutate_to_identity(seq: str, identity_frac: float, rng: np.random.Generator) -> str:
+    chars = list(seq)
+    L = len(chars)
+    n_keep = int(round(float(identity_frac) * L))
+    for idx in rng.choice(L, size=max(0, L - n_keep), replace=False):
+        orig = chars[int(idx)]
+        choices = [ch for ch in AA20 if ch != orig]
+        chars[int(idx)] = choices[int(rng.integers(0, len(choices)))]
+    return "".join(chars)
+
+
+# --------------------------------------------------------------------------- #
+# Test 1: Hard Storage Overlay Protection, Free-Space Guard & Thread/GPU Caps
+# --------------------------------------------------------------------------- #
+
+
+def test_storage_mount_guard_blocks_root_overlay_and_enforces_budgets(tmp_path: Path) -> None:
+    # Simulated Xirang compute container `/proc/mounts` where `/` is a 50G overlay
+    # and `/home/dataset-assist-0` is NOT mounted (falls onto `/` overlay!), while `/dev/shm` IS tmpfs.
+    resolved_tmp = os.path.realpath(tmp_path)
+    fake_mounts_root_overlay = (
+        "overlay / overlay rw,relatime 0 0\n"
+        "tmpfs /dev/shm tmpfs rw,nosuid,nodev,size=503316480k 0 0\n"
+    )
+    with pytest.raises(StorageSafetyError, match="root container overlay"):
+        assert_safe_storage_mount(
+            tmp_path / "unmounted_shared_vol/bad_write",
+            min_free_gib=1.0,
+            forbid_root_overlay=True,
+            mounts_text=fake_mounts_root_overlay,
+        )
+
+    # When `tmp_path` resides on a dedicated high-capacity mount (`/dev/shm` or NFS shared volume), it passes
+    fake_mounts_dedicated = (
+        "overlay / overlay rw,relatime 0 0\n"
+        f"tmpfs {resolved_tmp} tmpfs rw,relatime 0 0\n"
+    )
+    info = assert_safe_storage_mount(
+        tmp_path / "megacorpus_work",
+        min_free_gib=1.0,
+        forbid_root_overlay=True,
+        mounts_text=fake_mounts_dedicated,
+    )
+    assert info["mountpoint"] == resolved_tmp
+    assert info["fstype"] == "tmpfs"
+
+    # Impossible min_free_gib threshold must fail fast
+    with pytest.raises(StorageSafetyError, match="Insufficient free space"):
+        assert_safe_storage_mount(
+            tmp_path / "megacorpus_work",
+            min_free_gib=99_999_999.0,
+            forbid_root_overlay=True,
+            mounts_text=fake_mounts_dedicated,
+        )
+
+    # Scratch budget cap (`<= 120 GiB`) check
+    scratch = tmp_path / "scratch_cap"
+    scratch.mkdir()
+    (scratch / "blob.bin").write_bytes(b"x" * 4096)
+    assert assert_scratch_budget(scratch, max_used_gib=1.0) > 0.0
+    with pytest.raises(StorageSafetyError, match="Scratch directory"):
+        assert_scratch_budget(scratch, max_used_gib=1e-9)
+
+    # Co-resident DDP protection: >24 threads must be rejected, and CUDA_VISIBLE_DEVICES forced empty
+    with pytest.raises(ValueError, match="max_threads"):
+        enforce_cpu_only_worker_limits(max_threads=32)
+    lim = enforce_cpu_only_worker_limits(max_threads=24, nice_level=0)
+    assert lim["cuda_visible_devices"] == ""
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == ""
+
+
+# --------------------------------------------------------------------------- #
+# Test 2: Balanced EBI AFDB v6 Partitioning & Sequential Tar Streaming (`mode="r|*"`)
+# --------------------------------------------------------------------------- #
+
+
+def test_afdb_tar_partitioning_and_streaming_pipe_filter() -> None:
+    parts = partition_afdb_tarballs_balanced(CANONICAL_EBI_AFDB_V6_TARBALLS, num_partitions=8, stripe_swissprot=True)
+    assert len(parts) == 8
+    # Every partition puts its 1/8th stripe of swissprot_pdb_v6.tar at the FRONT ahead of 5-6 UP proteomes
+    for p_idx, items in enumerate(parts):
+        assert 6 <= len(items) <= 7
+        assert items[0].tarball_name == "swissprot_pdb_v6.tar"
+        sp_items = [w for w in items if w.tarball_name == "swissprot_pdb_v6.tar"]
+        assert len(sp_items) == 1
+        assert sp_items[0].member_mod_offset == p_idx
+        assert sp_items[0].member_mod_stride == 8
+
+    rng = np.random.Generator(np.random.PCG64(777))
+    aa_arr = np.array(list(AA20))
+    seq_good_0 = "".join(aa_arr[rng.integers(0, 20, size=64)].tolist())
+    seq_good_1 = "".join(aa_arr[rng.integers(0, 20, size=72)].tolist())
+    seq_low_plddt = "".join(aa_arr[rng.integers(0, 20, size=64)].tolist())
+    seq_forb_acc = "".join(aa_arr[rng.integers(0, 20, size=64)].tolist())
+
+    # Build an in-memory `.tar` containing `.pdb.gz` streams (non-seekable pipe simulation)
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:") as tf:
+        for name, sq, bf in (
+            ("AF-P10001-F1-model_v6.pdb.gz", seq_good_0, 88.5),
+            ("AF-P10002-F1-model_v6.pdb.gz", seq_low_plddt, 71.0),  # < 75.0 -> filtered
+            ("AF-F99999-F1-model_v6.pdb.gz", seq_forb_acc, 92.0),   # forbidden_acc -> evicted
+            ("AF-P10003-F1-model_v6.pdb.gz", seq_good_1, 81.25),
+        ):
+            gz_bytes = gzip.compress(_make_synthetic_helical_pdb_text(sq, bfactor=bf).encode("utf-8"))
+            ti = tarfile.TarInfo(name=name)
+            ti.size = len(gz_bytes)
+            tf.addfile(ti, io.BytesIO(gz_bytes))
+
+    layer1 = Layer1ShieldIndex(
+        forbidden_sigs=frozenset({"9.90.90", "G3DSA_T:9.90.90"}),
+        forbidden_accs={"F99999"},
+        clean_acc_to_fam={"P10001": "CATH:1.10.10.10", "P10003": "PF:PF00001"},
+        holdout_sha256_b32=set(),
+        holdout_hash64=set(),
+    )
+    st: dict[str, int] = {}
+    seen_b32: set[bytes] = set()
+    kept = list(
+        iter_afdb_tar_stream(
+            io.BytesIO(tar_buf.getvalue()),
+            layer1=layer1,
+            seen_sha256_b32=seen_b32,
+            min_plddt=75.0,
+            min_len=50,
+            max_len=1024,
+            stats_out=st,
+        )
+    )
+    assert st["n_tar_members_seen"] == 4
+    assert st["n_layer1_evicted"] == 1
+    assert st["n_plddt_or_len_filtered"] == 1
+    assert len(kept) == 2
+    assert kept[0].sequence == seq_good_0
+    assert kept[0].coords_ncaco.shape == (64, 4, 3)
+    assert kept[0].family_str == "CATH:1.10.10.10"
+    assert kept[1].sequence == seq_good_1
+    assert kept[1].family_str == "PF:PF00001"
+
+
+# --------------------------------------------------------------------------- #
+# Test 3: End-to-End 3-Layer Shield + LAN Hub + Sequence/3D Streaming + Stratified DDP Sampler
+# --------------------------------------------------------------------------- #
+
+
+def test_end_to_end_shield_lan_hub_streaming_and_stratified_ddp_sampler(tmp_path: Path) -> None:
+    rng = np.random.Generator(np.random.PCG64(20261207))
+    aa_arr = np.array(list(AA20))
+
+    def _rand_high_entropy_seq(L: int) -> str:
+        while True:
+            sq = "".join(aa_arr[rng.integers(0, 20, size=L)].tolist())
+            if shannon_entropy_bits_fast(sq) >= 3.2:
+                return sq
+
+    # 1. Build synthetic held-out benchmarks (`s3_4_base` + `wt_backbones_3d` + `interpro`)
+    s34_dir = tmp_path / "s3_4_base"
+    (s34_dir / "splits").mkdir(parents=True)
+    unseen_fold_seq = _rand_high_entropy_seq(64)
+    seen_wt_seq = _rand_high_entropy_seq(68)
+
+    save_fast_packed_split_npz(
+        s34_dir / "splits/eval_unseen_fold.npz",
+        [AnnotatedSequence(seq_id="UniRef50_U90001", sequence=unseen_fold_seq, cath_h="9.90.90.10", cath_t="9.90.90")],
+    )
+    save_fast_packed_split_npz(
+        s34_dir / "splits/eval_unseen_homolog_M2000.npz",
+        [AnnotatedSequence(seq_id="UniRef50_H80001", sequence=seen_wt_seq, cath_h="1.10.10.10", cath_t="1.10.10")],
+    )
+    atomic_write_json_with_sha256(
+        s34_dir / "bundle_manifest.json",
+        {"schema": BUNDLE_SCHEMA, "unseen_fold_topologies": ["9.90.90"], "benchmarks": {}},
+    )
+
+    ipr_dir = tmp_path / "interpro"
+    ipr_dir.mkdir()
+    with gzip.open(ipr_dir / "interpro.xml.gz", "wt", encoding="utf-8") as fh:
+        fh.write(
+            '<interprodb><interpro id="IPR999999"><member_list>'
+            '<db_xref dbkey="G3DSA:9.90.90.10"/><db_xref dbkey="PF99999"/>'
+            "</member_list></interpro></interprodb>\n"
+        )
+    with gzip.open(ipr_dir / "protein2ipr.dat.gz", "wt", encoding="utf-8") as fh:
+        fh.write("BADACC1\tIPR999999\tHeldOut\tG3DSA:9.90.90.10\t1\t60\n")
+        fh.write("BRIDGE1\tIPR000001\tCleanA\tG3DSA:1.10.10.10\t1\t50\n")
+        fh.write("BRIDGE1\tIPR000002\tCleanB\tG3DSA:2.40.50.10\t55\t110\n")
+        for f_i in range(16):
+            ch = f"1.10.10.{10 + f_i}"
+            fh.write(f"CLN{f_i:04d}\tIPR000100\tClean\tG3DSA:{ch}\t1\t60\n")
+
+    # Layer-3 Foldseek target: distinctive beta-sheet 3D structure for `unseen_fold_seq`
+    wt_dir = tmp_path / "wt_backbones_3d"
+    wt_dir.mkdir()
+    u_sha = seq_sha256(unseen_fold_seq)
+    _, beta_coords, _, _ = parse_ncaco_pdb_lines(_make_beta_sheet_pdb_text(unseen_fold_seq).splitlines())
+    u_npz = wt_dir / "backbones" / u_sha[:2] / f"{u_sha}.npz"
+    u_npz.parent.mkdir(parents=True)
+    np.savez_compressed(
+        u_npz,
+        coords=beta_coords,
+        res_mask=np.ones(len(unseen_fold_seq), dtype=np.bool_),
+        sequence=np.asarray(unseen_fold_seq),
+    )
+    atomic_write_json_with_sha256(
+        wt_dir / "manifest.json",
+        {
+            "schema": "wt_backbones_3d_manifest_v1",
+            "entries": {
+                u_sha: {
+                    "seq_sha256": u_sha,
+                    "resolved": True,
+                    "npz_relpath": f"backbones/{u_sha[:2]}/{u_sha}.npz",
+                    "tags": ["r1_proteingym_217"],
+                }
+            },
+        },
+    )
+
+    shield_dir = tmp_path / "shield"
+    work_dir = tmp_path / "work"
+    shield_manifest = prepare_consolidated_3layer_shield(
+        shield_dir=shield_dir,
+        work_dir=work_dir,
+        s3_4_bundle_dir=s34_dir,
+        diamond_bin=REPO_ROOT / "external/tools/diamond/diamond",
+        foldseek_tarball_or_bin=REPO_ROOT / "external/tools/foldseek-linux-avx2.tar.gz",
+        wt_backbones_3d_dir=wt_dir,
+        interpro_dir=ipr_dir,
+        threads=4,
+        min_free_gib=0.1,
+        forbid_root_overlay=False,
+    )
+    assert shield_manifest["layer1"]["n_forbidden_accessions"] >= 2  # BADACC1 + BRIDGE1
+    assert (shield_dir / "strict_30.dmnd").is_file()
+    assert (shield_dir / "homolog_50.dmnd").is_file()
+    assert (shield_dir / "bin/diamond").is_file()
+    assert (shield_dir / "bin/foldseek").is_file()
+
+    # 2. Launch live LAN HTTP Shard Hub Server in a background thread
+    hub_root = tmp_path / "megacorpus_hub"
+    hub_state = MegacorpusHubState(
+        hub_root,
+        min_free_gib=0.1,
+        forbid_root_overlay=False,
+        auth_token="unit_test_secret",
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_hub_handler(hub_state))
+    port = server.server_address[1]
+    hub_url = f"http://127.0.0.1:{port}"
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        # 3. Create synthetic sequence inputs (UniRef90 spool + OMG_prot50 parquet) with planted leaks:
+        #    - 1 Layer-1 forbidden accession (`UniRef90_BADACC1`)
+        #    - 1 multi-domain bridge (`UniRef90_BRIDGE1`)
+        #    - 1 low-entropy homopolymer (`A` * 60, H = 0 < 2.85)
+        #    - 1 Layer-2 >=30% unseen-fold homolog (`42%` identity to `unseen_fold_seq`)
+        #    - 1 Layer-2 >=50% seen-WT homolog (`62%` identity to `seen_wt_seq`)
+        #    - 24 clean diverse sequences across families + dark sequences
+        leak_30_seq = _mutate_to_identity(unseen_fold_seq, 0.45, rng)
+        leak_50_seq = _mutate_to_identity(seen_wt_seq, 0.65, rng)
+        clean_seqs_expected: set[str] = set()
+
+        spool_dir = work_dir / "u90_spool"
+        spool_dir.mkdir(parents=True)
+        u90_rows = [
+            f"UniRef90_BADACC1\t\t{_rand_high_entropy_seq(60)}\n",
+            f"UniRef90_BRIDGE1\t\t{_rand_high_entropy_seq(60)}\n",
+            f"UniRef90_LOWENT1\t\t{'A' * 58 + 'CD'}\n",
+            f"UniRef90_LEAK30\t\t{leak_30_seq}\n",
+            f"UniRef90_LEAK50\t\t{leak_50_seq}\n",
+        ]
+        for i in range(16):
+            sq = _rand_high_entropy_seq(54 + (i % 5) * 8)
+            clean_seqs_expected.add(sq)
+            u90_rows.append(f"UniRef90_CLN{i:04d}\t\t{sq}\n")
+        for i in range(6):
+            sq = _rand_high_entropy_seq(62 + i * 6)
+            clean_seqs_expected.add(sq)
+            u90_rows.append(f"UniRef90_DARK{i:04d}\t\t{sq}\n")
+
+        with gzip.open(spool_dir / "chunk_00000.tsv.gz", "wt", encoding="utf-8") as fh:
+            fh.writelines(u90_rows)
+        (spool_dir / "_EOF.done").write_text("done\n", encoding="utf-8")
+
+        omg_pq_path = tmp_path / "train-00000-of-00032.parquet"
+        omg_ids = []
+        omg_seqs = []
+        for i in range(8):
+            sq = _rand_high_entropy_seq(58 + i * 4)
+            clean_seqs_expected.add(sq)
+            omg_ids.append(f"MGYP00{i:02d}|contig_{i}")
+            omg_seqs.append(sq)
+        # Plant duplicate + low-entropy row in OMG parquet
+        omg_ids.append("MGYP_DUP|contig_dup")
+        omg_seqs.append(next(iter(clean_seqs_expected)))
+        pq.write_table(pa.table({"id": omg_ids, "sequence": omg_seqs}), omg_pq_path)
+
+        seq_res = run_sequence_streaming_worker(
+            partition_idx=0,
+            num_partitions=1,
+            shield_dir=shield_dir,
+            work_dir=work_dir,
+            hub_url=hub_url,
+            hub_token="unit_test_secret",
+            uniref90_spool_dir=spool_dir,
+            omg_parquet_paths=[omg_pq_path],
+            diamond_batch_sequences=12,
+            first_shard_target_tokens=500,
+            shard_target_tokens=900,
+            threads=4,
+            min_free_gib=0.1,
+            forbid_root_overlay=False,
+        )
+        assert seq_res["n_layer1_evicted"] == 2
+        assert seq_res["n_low_entropy_filtered"] == 1
+        assert seq_res["n_layer2_evicted"] == 2
+        assert seq_res["n_duplicate_filtered"] == 1
+        assert seq_res["n_sequences_emitted"] == len(clean_seqs_expected)
+        assert seq_res["n_shards_emitted"] >= 2
+
+        # Spool chunk & local uploaded shard scratch must have been cleaned up immediately
+        assert not (spool_dir / "chunk_00000.tsv.gz").exists()
+
+        # 4. Create synthetic 3D tarball with:
+        #    - 12 clean helical 4-atom [N, CA, C, O] structures (`bfactor=89.0 >= 75`)
+        #    - 1 Layer-3 structural fold leak: completely random <15% sequence identity,
+        #      but identical beta-sheet 3D backbone to `unseen_fold_seq` (`TM >= 0.50`) -> must be evicted by Layer 3!
+        tar_3d_path = tmp_path / "UP000000625_83333_ECOLI_v6.tar"
+        clean_3d_seqs: list[str] = []
+        structural_mimic_seq = _rand_high_entropy_seq(len(unseen_fold_seq))
+
+        with tarfile.open(tar_3d_path, "w:") as tf:
+            # Plant Layer-3 structural mimic (low seq identity, high TM-score to unseen_fold beta sheet)
+            mimic_gz = gzip.compress(_make_beta_sheet_pdb_text(structural_mimic_seq, bfactor=92.0).encode("utf-8"))
+            ti_m = tarfile.TarInfo(name="AF-MIMIC1-F1-model_v6.pdb.gz")
+            ti_m.size = len(mimic_gz)
+            tf.addfile(ti_m, io.BytesIO(mimic_gz))
+
+            for i in range(12):
+                sq3 = _rand_high_entropy_seq(56 + (i % 4) * 10)
+                clean_3d_seqs.append(sq3)
+                gz_b = gzip.compress(
+                    _make_synthetic_helical_pdb_text(sq3, bfactor=86.0 + (i % 5), turn_rad=1.70 + 0.02 * i).encode("utf-8")
+                )
+                ti = tarfile.TarInfo(name=f"AF-CLN{i:04d}-F1-model_v6.pdb.gz")
+                ti.size = len(gz_b)
+                tf.addfile(ti, io.BytesIO(gz_b))
+
+        s3d_res = run_struct3d_streaming_worker(
+            partition_idx=0,
+            num_partitions=1,
+            shield_dir=shield_dir,
+            work_dir=work_dir,
+            hub_url=hub_url,
+            hub_token="unit_test_secret",
+            tarball_sources=[str(tar_3d_path)],
+            batch_size=6,
+            first_shard_batch_size=6,
+            threads=4,
+            min_free_gib=0.1,
+            forbid_root_overlay=False,
+        )
+        assert s3d_res["n_l3_evicted"] >= 1
+        assert s3d_res["n_3d_chains_emitted"] == 12
+        assert s3d_res["n_shards_emitted"] == 3
+
+        # Write a duplicate 3D shard containing the first 2 clean 3D chains to verify cross-shard `bytes32` dedup!
+        dup_cand_shard = hub_root / "struct3d_shards/struct3d_dup_check"
+        from src.infosd.panmodal_arena.megacorpus import Struct3DMegacorpusShard, parse_ncaco_pdb_bytes
+
+        existing_3d_sh = Struct3DMegacorpusShard(next((hub_root / "struct3d_shards").iterdir()))
+        dup_seq = decode_tokens_u8(existing_3d_sh.tokens[0 : int(existing_3d_sh.offsets[1])])
+        dup_cand = parse_ncaco_pdb_bytes(
+            _make_synthetic_helical_pdb_text(dup_seq, bfactor=88.0).encode("utf-8"),
+            record_id="AFDB6_DUP0",
+            min_plddt=75.0,
+        )
+        assert dup_cand is not None
+        write_struct3d_megacorpus_shard(
+            dup_cand_shard,
+            [(dup_cand, np.zeros(len(dup_seq), dtype=np.uint8))],
+            shard_id="struct3d_dup_check",
+            min_free_gib=0.1,
+            forbid_root_overlay=False,
+        )
+        prog = hub_state.refresh_progress()
+        assert_no_forbidden_infra_strings(prog, label="build_progress.json")
+        assert prog["struct3d_pool"]["total_chains_raw"] == 13
+        assert prog["struct3d_pool"]["total_chains_dedup"] == 12
+
+        # 5. Verify zero-copy `PanModalMegacorpusDataset` & `StratifiedPanModalMegacorpusSampler` (40% 3D + 60% Seq)
+        dataset = PanModalMegacorpusDataset(hub_root, deduplicate_3d_across_shards=True)
+        assert dataset.n_seq_items == len(clean_seqs_expected)
+        assert dataset.n_3d_items == 12
+
+        # Verify no leaked sequences exist anywhere in dataset
+        emitted_all_seqs = {
+            decode_tokens_u8(dataset[i]["tokens"]) for i in range(dataset.n_seq_items)
+        } | {
+            decode_tokens_u8(dataset[dataset.encode_3d_item_id(j)]["tokens"]) for j in range(dataset.n_3d_items)
+        }
+        assert unseen_fold_seq not in emitted_all_seqs
+        assert leak_30_seq not in emitted_all_seqs
+        assert leak_50_seq not in emitted_all_seqs
+        assert structural_mimic_seq not in emitted_all_seqs
+
+        # Test DDP `num_replicas=2` with `global_batch_size=20`, `p_3d_batch_ratio=0.40` -> exact 8 3D + 12 Seq per step
+        sampler_r0 = StratifiedPanModalMegacorpusSampler(
+            dataset,
+            global_batch_size=20,
+            p_3d_batch_ratio=0.40,
+            num_replicas=2,
+            rank=0,
+            steps_per_epoch=6,
+            max_per_family_per_epoch=2,
+            length_bucket_window=3,
+            seed=20261207,
+        )
+        sampler_r1 = StratifiedPanModalMegacorpusSampler(
+            dataset,
+            global_batch_size=20,
+            p_3d_batch_ratio=0.40,
+            num_replicas=2,
+            rank=1,
+            steps_per_epoch=6,
+            max_per_family_per_epoch=2,
+            length_bucket_window=3,
+            seed=20261207,
+        )
+        batches_r0 = list(sampler_r0)
+        batches_r1 = list(sampler_r1)
+        assert len(batches_r0) == 6
+        assert len(batches_r1) == 6
+
+        for b0, b1 in zip(batches_r0, batches_r1):
+            assert len(b0) == 10
+            assert len(b1) == 10
+            # Global batch has exact 8 (40%) 3D items and 12 (60%) sequence items, evenly split 4 + 4 across both ranks!
+            n3_r0 = sum(1 for x in b0 if x < 0)
+            n3_r1 = sum(1 for x in b1 if x < 0)
+            assert n3_r0 + n3_r1 == 8
+            assert n3_r0 == 4 and n3_r1 == 4
+
+            collated = dataset.collate_batch(b0, max_len=256)
+            assert collated["targets_aa"].shape[0] == 10
+            assert int(collated["has_3d"].sum().item()) == 4
+            # Verify 3D rows carry finite 4-atom [N, CA, C, O] coords and valid 0..19 3Di targets
+            for r_i in range(10):
+                v_len = int(collated["valid_mask"][r_i].sum().item())
+                if bool(collated["has_3d"][r_i].item()):
+                    assert bool(torch.isfinite(collated["coords_ncaco"][r_i, :v_len]).all().item())
+                    assert bool(torch.isfinite(collated["coords_xyz"][r_i, :v_len]).all().item())
+                    z_row = collated["z1_targets"][r_i, :v_len]
+                    assert bool(((z_row >= 0) & (z_row < 20)).all().item())
+                else:
+                    assert bool(torch.isnan(collated["coords_ncaco"][r_i, :v_len]).all().item())
+                    assert bool((collated["z1_targets"][r_i, :v_len] == -1).all().item())
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# --------------------------------------------------------------------------- #
+# Test 4: Superfamily Balancing Caps Over-Represented Families in Sequence Pool
+# --------------------------------------------------------------------------- #
+
+
+def test_stratified_sampler_caps_dominant_superfamily(tmp_path: Path) -> None:
+    rng = np.random.Generator(np.random.PCG64(909))
+    aa_arr = np.array(list(AA20))
+
+    # Dominant family `FAM_HUGE` has 100 members; 10 rare families have 2 members each
+    seq_records: list[tuple[np.ndarray, int, int]] = []
+    huge_fid = family_str_to_uint32("CATH:1.10.10.10")
+    for _ in range(100):
+        sq = "".join(aa_arr[rng.integers(0, 20, size=60)].tolist())
+        toks = encode_aa20_bytes(sq)
+        assert toks is not None
+        seq_records.append((toks, huge_fid, seq_hash64(sq)))
+
+    rare_fids: set[int] = set()
+    for r_idx in range(10):
+        rfid = family_str_to_uint32(f"PF:PF{10000 + r_idx:05d}")
+        rare_fids.add(rfid)
+        for _ in range(2):
+            sq = "".join(aa_arr[rng.integers(0, 20, size=60)].tolist())
+            toks = encode_aa20_bytes(sq)
+            assert toks is not None
+            seq_records.append((toks, rfid, seq_hash64(sq)))
+
+    write_sequence_megacorpus_shard(
+        tmp_path / "seq_shards/seq_part00_shard0000",
+        seq_records,
+        shard_id="seq_part00_shard0000",
+        min_free_gib=0.1,
+        forbid_root_overlay=False,
+    )
+    ds = PanModalMegacorpusDataset(tmp_path)
+    sampler = StratifiedPanModalMegacorpusSampler(
+        ds,
+        global_batch_size=11,
+        p_3d_batch_ratio=0.0,
+        steps_per_epoch=2,  # 22 total sequence items (= 2 capped from FAM_HUGE + 20 from 10 rare families!)
+        max_per_family_per_epoch=2,
+        seed=42,
+    )
+    drawn = [iid for batch in sampler for iid in batch]
+    assert len(drawn) == 22
+    drawn_fams = [ds[iid]["family_id"] for iid in drawn]
+    # Without superfamily balancing, FAM_HUGE (100/120 = 83%) would take ~18/22 slots;
+    # with `max_per_family_per_epoch=2`, FAM_HUGE gets strictly 2/22 slots!
+    assert drawn_fams.count(huge_fid) == 2
+    assert sum(1 for f in drawn_fams if f in rare_fids) == 20
+
+
+# --------------------------------------------------------------------------- #
+# Test 5: Truncated `.tar` Archive Fails Fast & Never Silently Writes `.done`
+# --------------------------------------------------------------------------- #
+
+
+def _build_minimal_test_shield(tmp_path: Path) -> Path:
+    rng = np.random.Generator(np.random.PCG64(31415))
+    aa_arr = np.array(list(AA20))
+    unseen_seq = "".join(aa_arr[rng.integers(0, 20, size=60)].tolist())
+    seen_wt_seq = "".join(aa_arr[rng.integers(0, 20, size=60)].tolist())
+    s34_dir = tmp_path / "s3_4_min"
+    (s34_dir / "splits").mkdir(parents=True, exist_ok=True)
+    save_fast_packed_split_npz(
+        s34_dir / "splits/eval_unseen_fold.npz",
+        [AnnotatedSequence(seq_id="UniRef50_U90001", sequence=unseen_seq, cath_h="9.90.90.10", cath_t="9.90.90")],
+    )
+    save_fast_packed_split_npz(
+        s34_dir / "splits/eval_unseen_homolog_M2000.npz",
+        [AnnotatedSequence(seq_id="UniRef50_H80001", sequence=seen_wt_seq, cath_h="1.10.10.10", cath_t="1.10.10")],
+    )
+    atomic_write_json_with_sha256(
+        s34_dir / "bundle_manifest.json",
+        {"schema": BUNDLE_SCHEMA, "unseen_fold_topologies": ["9.90.90"], "benchmarks": {}},
+    )
+    wt_dir = tmp_path / "wt_backbones_min"
+    u_sha = seq_sha256(unseen_seq)
+    _, beta_coords, _, _ = parse_ncaco_pdb_lines(_make_beta_sheet_pdb_text(unseen_seq).splitlines())
+    u_npz = wt_dir / "backbones" / u_sha[:2] / f"{u_sha}.npz"
+    u_npz.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        u_npz,
+        coords=beta_coords,
+        res_mask=np.ones(len(unseen_seq), dtype=np.bool_),
+        sequence=np.asarray(unseen_seq),
+    )
+    atomic_write_json_with_sha256(
+        wt_dir / "manifest.json",
+        {
+            "schema": "wt_backbones_3d_manifest_v1",
+            "entries": {
+                u_sha: {
+                    "seq_sha256": u_sha,
+                    "resolved": True,
+                    "npz_relpath": f"backbones/{u_sha[:2]}/{u_sha}.npz",
+                    "tags": ["r1_proteingym_217"],
+                }
+            },
+        },
+    )
+    shield_dir = tmp_path / "shield_min"
+    prepare_consolidated_3layer_shield(
+        shield_dir=shield_dir,
+        work_dir=tmp_path / "shield_work_min",
+        s3_4_bundle_dir=s34_dir,
+        diamond_bin=REPO_ROOT / "external/tools/diamond/diamond",
+        foldseek_tarball_or_bin=REPO_ROOT / "external/tools/foldseek-linux-avx2.tar.gz",
+        wt_backbones_3d_dir=wt_dir,
+        threads=2,
+        min_free_gib=0.1,
+        forbid_root_overlay=False,
+    )
+    return shield_dir
+
+
+def test_truncated_tar_fails_fast_and_never_marks_completed(tmp_path: Path) -> None:
+    shield_dir = _build_minimal_test_shield(tmp_path)
+    rng = np.random.Generator(np.random.PCG64(20261208))
+    aa_arr = np.array(list(AA20))
+
+    full_tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=full_tar_buf, mode="w:") as tf:
+        for i in range(8):
+            sq = "".join(aa_arr[rng.integers(0, 20, size=64)].tolist())
+            gz_b = gzip.compress(_make_synthetic_helical_pdb_text(sq, bfactor=90.0).encode("utf-8"))
+            ti = tarfile.TarInfo(name=f"AF-P2{i:04d}-F1-model_v6.pdb.gz")
+            ti.size = len(gz_b)
+            tf.addfile(ti, io.BytesIO(gz_b))
+    full_bytes = full_tar_buf.getvalue()
+
+    # Case A: truncated mid-member payload; Case B: truncated on an exact 512-byte boundary missing TAR EOF trailer
+    cut_512 = ((len(full_bytes) // 2) // 512) * 512
+    for case_tag, truncated_bytes in (
+        ("mid_member", full_bytes[: len(full_bytes) // 2 + 137]),
+        ("block_aligned_no_eof", full_bytes[:cut_512]),
+    ):
+        trunc_tar = tmp_path / f"UP000000625_{case_tag}_v6.tar"
+        trunc_tar.write_bytes(truncated_bytes)
+        work_dir = tmp_path / f"work_{case_tag}"
+        dest_dir = tmp_path / f"dest_{case_tag}"
+
+        with pytest.raises(RuntimeError, match="Fail-fast abort"):
+            run_struct3d_streaming_worker(
+                partition_idx=0,
+                num_partitions=1,
+                shield_dir=shield_dir,
+                work_dir=work_dir,
+                dest_megacorpus_dir=dest_dir,
+                tarball_sources=[str(trunc_tar)],
+                batch_size=2,
+                first_shard_batch_size=2,
+                threads=2,
+                min_free_gib=0.1,
+                forbid_root_overlay=False,
+            )
+
+        ckpt_dir = work_dir / "struct3d_part00/completed_sources"
+        done_files = list(ckpt_dir.glob("*.done"))
+        assert len(done_files) == 0
+        s3d_shards = list((dest_dir / "struct3d_shards").glob("*")) if (dest_dir / "struct3d_shards").is_dir() else []
+        assert len(s3d_shards) == 0
+
+
+# --------------------------------------------------------------------------- #
+# Test 6: Foldseek Flat DB (`Coordinate16` C_alpha + 3Di) & Full 4-Atom Priority
+# --------------------------------------------------------------------------- #
+
+
+def test_foldseek_flat_db_ca_reconstruction_and_4atom_dedup_priority(tmp_path: Path) -> None:
+    shield_dir = _build_minimal_test_shield(tmp_path)
+    foldseek_bin = shield_dir / "bin/foldseek"
+    rng = np.random.Generator(np.random.PCG64(5150))
+    aa_arr = np.array(list(AA20))
+
+    seq_hi = "".join(aa_arr[rng.integers(0, 20, size=68)].tolist())
+    seq_lo = "".join(aa_arr[rng.integers(0, 20, size=68)].tolist())
+
+    pdb_src = tmp_path / "fs_src_pdbs"
+    pdb_src.mkdir()
+    true_4atom_txt = _make_synthetic_helical_pdb_text(seq_hi, bfactor=92.0, turn_rad=1.72)
+    (pdb_src / "AF-A0A111-F1-model_v6.pdb").write_text(true_4atom_txt, encoding="utf-8")
+    (pdb_src / "AF-A0A222-F1-model_v6.pdb").write_text(
+        _make_synthetic_helical_pdb_text(seq_lo, bfactor=60.0),
+        encoding="utf-8",
+    )
+
+    fs_db_dir = tmp_path / "fs_db_build"
+    fs_db_dir.mkdir()
+    subprocess.run(
+        [str(foldseek_bin), "createdb", str(pdb_src), str(fs_db_dir / "afdb50_mini"), "-v", "0"],
+        check=True,
+    )
+    fs_tar_gz = tmp_path / "afdb50_mini.tar.gz"
+    with tarfile.open(fs_tar_gz, "w:gz") as tf:
+        for fp in sorted(fs_db_dir.iterdir()):
+            if fp.is_file():
+                tf.add(fp, arcname=fp.name)
+
+    reps_tsv_gz = tmp_path / "afdb_clu_v6_reps.tsv.gz"
+    with gzip.open(reps_tsv_gz, "wt", encoding="utf-8") as fh:
+        fh.write(f"A0A111\t0\t12\t{len(seq_hi)}\t{len(seq_hi)}\t91.5\t88.0\t9606\n")
+        fh.write(f"A0A222\t1\t3\t{len(seq_lo)}\t{len(seq_lo)}\t61.0\t60.0\t2\n")
+
+    dest_root = tmp_path / "megacorpus_fs"
+    res = run_struct3d_streaming_worker(
+        partition_idx=0,
+        num_partitions=1,
+        shield_dir=shield_dir,
+        work_dir=tmp_path / "work_fs",
+        dest_megacorpus_dir=dest_root,
+        foldseek_db_sources=[str(fs_tar_gz)],
+        afdb50_reps_tsv=str(reps_tsv_gz),
+        skip_default_ebi_tarballs=True,
+        batch_size=4,
+        first_shard_batch_size=4,
+        min_plddt=75.0,
+        threads=2,
+        min_free_gib=0.1,
+        forbid_root_overlay=False,
+    )
+    assert res["n_3d_chains_emitted"] == 1
+
+    ds_ca = PanModalMegacorpusDataset(dest_root)
+    assert ds_ca.n_3d_items == 1
+    assert ds_ca.struct3d_shards[0].manifest["is_ca_reconstructed"] is True
+    ca_recon_coords = ds_ca[ds_ca.encode_3d_item_id(0)]["coords_ncaco"].copy()
+
+    # Now add a full 4-atom shard (`is_ca_reconstructed=False`) for `seq_hi` with a shifted origin (+25 A);
+    # `PanModalMegacorpusDataset` deduplication must strictly prefer the full 4-atom shard over CA-reconstructed!
+    from src.infosd.panmodal_arena.megacorpus import parse_ncaco_pdb_bytes
+
+    cand_4atom = parse_ncaco_pdb_bytes(
+        true_4atom_txt.encode("utf-8"),
+        record_id="AFDB6_A0A111",
+        min_plddt=75.0,
+    )
+    assert cand_4atom is not None
+    assert cand_4atom.is_ca_reconstructed is False
+    shifted_coords = (cand_4atom.coords_ncaco.astype(np.float32) + 25.0).astype(np.float16)
+    cand_shifted = type(cand_4atom)(
+        **{**cand_4atom.__dict__, "coords_ncaco": shifted_coords}
+    )
+    write_struct3d_megacorpus_shard(
+        dest_root / "struct3d_shards/zz_full4atom_shard",
+        [(cand_shifted, np.zeros(len(seq_hi), dtype=np.uint8))],
+        shard_id="zz_full4atom_shard",
+        source_tag="swissprot_pdb_v6",
+        min_free_gib=0.1,
+        forbid_root_overlay=False,
+    )
+    ds_merged = PanModalMegacorpusDataset(dest_root, deduplicate_3d_across_shards=True)
+    assert ds_merged.n_3d_items == 1
+    picked_coords = ds_merged[ds_merged.encode_3d_item_id(0)]["coords_ncaco"]
+    assert not np.allclose(picked_coords, ca_recon_coords, atol=1.0)
+    assert np.allclose(picked_coords, shifted_coords.astype(np.float32), atol=1e-2)
+
+
+# --------------------------------------------------------------------------- #
+# Test 7: Multi-Range HTTP 206 Downloader, Hub UniRef90 Feeder & Hygiene Scan
+# --------------------------------------------------------------------------- #
+
+
+def test_multi_range_downloader_and_hub_u90_feeder_end_to_end(tmp_path: Path) -> None:
+    shield_dir = _build_minimal_test_shield(tmp_path)
+    rng = np.random.Generator(np.random.PCG64(98765))
+    aa_arr = np.array(list(AA20))
+
+    u90_seqs: list[str] = []
+    fasta_lines: list[str] = []
+    for i in range(18):
+        while True:
+            sq = "".join(aa_arr[rng.integers(0, 20, size=58 + (i % 4) * 6)].tolist())
+            if shannon_entropy_bits_fast(sq) >= 3.1:
+                break
+        u90_seqs.append(sq)
+        fasta_lines.append(f">UniRef90_Q{i:05d}\n{sq[:30]}\n{sq[30:]}\n")
+    u90_gz_bytes = gzip.compress("".join(fasta_lines).encode("utf-8"))
+
+    class RangeHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            total = len(u90_gz_bytes)
+            rng_hdr = self.headers.get("Range", "")
+            if rng_hdr.startswith("bytes="):
+                s_part, e_part = rng_hdr[len("bytes=") :].split("-", 1)
+                s0 = int(s_part)
+                s1 = min(total - 1, int(e_part)) if e_part else total - 1
+                body = u90_gz_bytes[s0 : s1 + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {s0}-{s1}/{total}")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", str(total))
+                self.end_headers()
+                self.wfile.write(u90_gz_bytes)
+
+    range_srv = ThreadingHTTPServer(("127.0.0.1", 0), RangeHandler)
+    r_port = range_srv.server_address[1]
+    threading.Thread(target=range_srv.serve_forever, daemon=True).start()
+
+    hub_root = tmp_path / "hub_u90"
+    hub_state = MegacorpusHubState(hub_root, min_free_gib=0.1, forbid_root_overlay=False, auth_token="tok_u90")
+    hub_srv = ThreadingHTTPServer(("127.0.0.1", 0), _make_hub_handler(hub_state))
+    h_port = hub_srv.server_address[1]
+    threading.Thread(target=hub_srv.serve_forever, daemon=True).start()
+
+    try:
+        u90_url = f"http://127.0.0.1:{r_port}/uniref90.fasta.gz"
+        dl_test = tmp_path / "dl_u90.fasta.gz"
+        download_url_parallel_ranges(u90_url, dl_test, num_connections=4, chunk_bytes=128)
+        assert dl_test.read_bytes() == u90_gz_bytes
+
+        feed_res = run_uniref90_hub_feeder(
+            megacorpus_root=hub_root,
+            uniref90_url=u90_url,
+            num_partitions=2,
+            num_connections=4,
+            range_block_bytes=256,
+            records_per_chunk=5,
+            min_free_gib=0.1,
+            forbid_root_overlay=False,
+        )
+        assert feed_res["total_clusters_emitted"] == 18
+        assert feed_res["n_chunks_emitted"] == 4
+
+        tot_emitted = 0
+        for p_i in range(2):
+            r_seq = run_sequence_streaming_worker(
+                partition_idx=p_i,
+                num_partitions=2,
+                shield_dir=shield_dir,
+                work_dir=tmp_path / "work_u90",
+                hub_url=f"http://127.0.0.1:{h_port}",
+                hub_token="tok_u90",
+                pull_hub_u90_spool=True,
+                diamond_batch_sequences=4,
+                first_shard_target_tokens=100,
+                shard_target_tokens=300,
+                threads=2,
+                min_free_gib=0.1,
+                forbid_root_overlay=False,
+                spool_poll_sec=0.2,
+                spool_idle_timeout_sec=5.0,
+            )
+            tot_emitted += int(r_seq["n_sequences_emitted"])
+        assert tot_emitted == 18
+
+        prog_u90 = hub_state.refresh_progress()
+        assert_no_forbidden_infra_strings(prog_u90, label="build_progress.json")
+
+        # Verify source hygiene: zero proxy credentials / VLESS keys in any edited repository file
+        for rel_p in (
+            "src/infosd/panmodal_arena/megacorpus.py",
+            "scripts/panmodal_arena/stream_xirang_panmodal_megacorpus.py",
+            "tests/panmodal_arena/test_xirang_megacorpus_streamer.py",
+        ):
+            src_txt = (REPO_ROOT / rel_p).read_text(encoding="utf-8")
+            assert ("vless" + "://") not in src_txt
+            assert ("reality" + "Settings") not in src_txt
+            assert ("xtls-rprx" + "-vision") not in src_txt
+    finally:
+        range_srv.shutdown()
+        range_srv.server_close()
+        hub_srv.shutdown()
+        hub_srv.server_close()
+
+
+def test_tgz_named_uncompressed_posix_tar_autodetect_and_corrupt_failfast(tmp_path: Path) -> None:
+    """Upstream cath-dataset-nonredundant-S40.pdb.tgz is an uncompressed POSIX tar with `.tgz` suffix."""
+    shield_dir = _build_minimal_test_shield(tmp_path)
+    rng = np.random.Generator(np.random.PCG64(20261209))
+    aa_arr = np.array(list(AA20))
+
+    # 1. Build an uncompressed POSIX `.tar` named `cath-dataset-nonredundant-S40.pdb.tgz` (no `\x1f\x8b` magic!)
+    cath_tgz = tmp_path / "cath-dataset-nonredundant-S40.pdb.tgz"
+    with tarfile.open(cath_tgz, "w:") as tf:
+        for i in range(4):
+            sq = "".join(aa_arr[rng.integers(0, 20, size=60 + 4 * i)].tolist())
+            pdb_bytes = _make_synthetic_helical_pdb_text(sq, bfactor=18.0).encode("utf-8")
+            ti = tarfile.TarInfo(name=f"dompdb/1abcA{i:02d}")
+            ti.size = len(pdb_bytes)
+            tf.addfile(ti, io.BytesIO(pdb_bytes))
+
+    raw_plain = cath_tgz.read_bytes()
+    assert raw_plain[:2] != b"\x1f\x8b"
+    assert _detect_local_tar_open_mode(cath_tgz) == "r:"
+    _verify_tar_archive_integrity(cath_tgz)
+
+    dest_dir = tmp_path / "dest_cath_plain_tgz"
+    res = run_struct3d_streaming_worker(
+        partition_idx=0,
+        num_partitions=1,
+        shield_dir=shield_dir,
+        work_dir=tmp_path / "work_cath_plain_tgz",
+        dest_megacorpus_dir=dest_dir,
+        cath_s40_tgz=cath_tgz,
+        skip_default_ebi_tarballs=True,
+        batch_size=2,
+        first_shard_batch_size=2,
+        threads=2,
+        min_free_gib=0.1,
+        forbid_root_overlay=False,
+    )
+    assert res["n_3d_chains_emitted"] == 4
+
+    # 2. Verify truly gzipped `.tgz` uses `"r:gz"` and still fails fast with RuntimeError when truncated
+    good_gz_tgz = tmp_path / "real_gzipped.tgz"
+    good_gz_tgz.write_bytes(gzip.compress(raw_plain))
+    assert _detect_local_tar_open_mode(good_gz_tgz) == "r:gz"
+    _verify_tar_archive_integrity(good_gz_tgz)
+
+    trunc_gz_tgz = tmp_path / "truncated_gzipped.tgz"
+    trunc_gz_tgz.write_bytes(good_gz_tgz.read_bytes()[:-12])
+    with pytest.raises(RuntimeError, match="Truncated|Corrupt"):
+        _verify_tar_archive_integrity(trunc_gz_tgz)
+
+    # 3. Truly gzipped `.tgz` wrapping a truncated inner POSIX tar (valid gzip EOF, missing 512-byte zero trailer)
+    inner_no_eof_gz = tmp_path / "inner_missing_eof.tgz"
+    inner_no_eof_gz.write_bytes(gzip.compress(raw_plain[: ((len(raw_plain) // 2) // 512) * 512]))
+    with pytest.raises(RuntimeError, match="512-byte zero EOF"):
+        _verify_tar_archive_integrity(inner_no_eof_gz)
+
+    # 4. Non-tar binary garbage padded with a 512-byte zero trailer must fail POSIX header validation
+    bogus_plain_tgz = tmp_path / "bogus_header.tgz"
+    bogus_plain_tgz.write_bytes((b"NOT_A_VALID_POSIX_TAR_HEADER" * 20)[:512] + (b"\x00" * 512))
+    with pytest.raises(RuntimeError, match="Invalid POSIX tar header"):
+        _verify_tar_archive_integrity(bogus_plain_tgz)
+

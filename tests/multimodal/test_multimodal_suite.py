@@ -15,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.capability.multimodal import (
+from src.infosd.multimodal import (
     MULTIMODAL_BUNDLE_SCHEMA,
     MULTIMODAL_MODES,
     MultiTrackProteinTransformer,
@@ -31,11 +31,11 @@ from src.capability.multimodal import (
     save_packed_multimodal_npz,
     summarize_multimodal_campaign,
 )
-from src.capability.supply_demand.corpus import (
+from src.infosd.supply_demand.corpus import (
     atomic_write_gzip_json,
     atomic_write_json_with_sha256,
 )
-from src.capability.supply_demand.spec import AA20, SCALE_SPECS
+from src.infosd.supply_demand.spec import AA20, SCALE_SPECS
 
 
 def _make_hairpin_coords(length: int, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
@@ -275,7 +275,7 @@ def test_multimodal_all_three_modes_e2e_analysis_and_spot_worker(tmp_path: Path)
 
     # Spot worker CLI smoke test on 1 AR run
     worker_out = tmp_path / "worker_out"
-    worker_cli = REPO_ROOT / "scripts/capability/multimodal/run_multimodal_spot_worker.py"
+    worker_cli = REPO_ROOT / "scripts/multimodal/run_multimodal_spot_worker.py"
     proc = subprocess.run(
         [
             sys.executable,
@@ -315,9 +315,9 @@ def test_ddp_sync_materializes_zero_grads_and_ar_readout_bos_alignment(
 ) -> None:
     """Regression test for (1) _sync_ddp_grads None-grad safety and (2) AR <BOS>-shifted seq-to-struct readout."""
     import contextlib
-    from src.capability.multimodal.evaluation import evaluate_sequence_to_structure_readout
-    from src.capability.multimodal.training import _sync_ddp_grads, compute_multimodal_batch_loss
-    from src.capability.supply_demand.objectives import prepare_ar_batch
+    from src.infosd.multimodal.evaluation import evaluate_sequence_to_structure_readout
+    from src.infosd.multimodal.training import _sync_ddp_grads, compute_multimodal_batch_loss
+    from src.infosd.supply_demand.objectives import prepare_ar_batch
 
     bundle = _make_tiny_multimodal_bundle(tmp_path / "mm_reg_bundle")
     store = bundle.load_splits()["eval_unseen_fold"]
@@ -414,7 +414,7 @@ def test_struct_cond_dropout_rates_ddp_safety_and_p2_manifests_rescore(
 ) -> None:
     """Verify configurable struct_drop_prob in struct_cond (0/30/50%), DDP safety, P2 manifests, & rescore CLI."""
     import contextlib
-    from src.capability.multimodal.training import _sync_ddp_grads, compute_multimodal_batch_loss
+    from src.infosd.multimodal.training import _sync_ddp_grads, compute_multimodal_batch_loss
 
     # 1. Spec default & serialization parity
     sp_sc_def = MultimodalRunSpec(
@@ -480,7 +480,7 @@ def test_struct_cond_dropout_rates_ddp_safety_and_p2_manifests_rescore(
 
     # 3. P2 manifest builder CLI
     man_dir = tmp_path / "manifests"
-    build_cli = REPO_ROOT / "scripts/capability/multimodal/build_p2_multimodal_manifests.py"
+    build_cli = REPO_ROOT / "scripts/multimodal/build_p2_multimodal_manifests.py"
     subprocess.run(
         [sys.executable, str(build_cli), "--out-dir", str(man_dir)],
         cwd=str(REPO_ROOT),
@@ -512,7 +512,7 @@ def test_struct_cond_dropout_rates_ddp_safety_and_p2_manifests_rescore(
             sp, bundle, runs_out, device="cpu", n_eval_draws=2, loo_probes=2, install_signal_handlers=False
         )
 
-    rescore_cli = REPO_ROOT / "scripts/capability/multimodal/rescore_multimodal_checkpoints.py"
+    rescore_cli = REPO_ROOT / "scripts/multimodal/rescore_multimodal_checkpoints.py"
     # Fail-fast without decontamination metadata
     bad = subprocess.run(
         [

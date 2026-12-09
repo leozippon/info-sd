@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""CLI for Experiment 3: Medium-Scale (150M Model, 100M Natural True Tokens) 3D Diversity & Shuffled-Pairing Intervention.
+
+Subcommands:
+  - `prepare-exp3-arms`: Build fixed 100M-true-residue natural pool + 5 controlled 3D structural intervention arms.
+  - `run-exp3-arm`: Train one arm (`arm_a`..`arm_e`) strictly by realized non-padding tokens with pure-sequence milestones.
+  - `evaluate-exp3-arm`: Evaluate a checkpoint strictly in pure-sequence mode (`B_ext = 0`).
+  - `summarize-exp3`: Aggregate multi-endpoint trajectories, falsification contrasts, and token-efficiency crossovers.
+"""
+from __future__ import annotations
+
+import argparse
+from collections.abc import Sequence
+import json
+import os
+from pathlib import Path
+import sys
+from typing import Any
+
+import torch
+import torch.distributed as dist
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.infosd.distributed_eval import maybe_autospawn_torchrun  # noqa: E402
+from src.infosd.panmodal_arena.megacorpus import enforce_cpu_only_worker_limits  # noqa: E402
+from src.infosd.panmodal_arena.models import PanModalArenaModel  # noqa: E402
+from src.infosd.panmodal_arena.spec import ArenaModelSpec  # noqa: E402
+from src.infosd.prospective_validation.geom_intervention import (  # noqa: E402
+    DEFAULT_CROSSOVER_FRACTIONS,
+    EXP3_ARM_IDS,
+    EXP3_ARM_RUN_RECEIPT_SCHEMA,
+    Exp3ArmTrainConfig,
+    evaluate_exp3_arm,
+    load_infosd_json_obj,
+    prepare_exp3_arms,
+    resolve_exp3_backbone_spec,
+    run_exp3_arm_training,
+    summarize_exp3_intervention,
+    write_canonical_infosd_json_with_sha256,
+)
+from src.infosd.supply_demand.corpus import Stage2Bundle, sha256_file  # noqa: E402
+from src.infosd.supply_demand.training import setup_distributed  # noqa: E402
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Experiment 3: 150M / 100M-True-Token 3D Structural Diversity & Shuffled-Pairing Intervention"
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    # 1. prepare-exp3-arms
+    p_prep = sub.add_parser(
+        "prepare-exp3-arms",
+        help="Build fixed 100M true-residue natural sequence pool + 5 controlled structural intervention arms",
+    )
+    p_prep.add_argument("--megacorpus-root", type=Path, required=True, help="Zero-leakage megacorpus root")
+    p_prep.add_argument("--output-dir", type=Path, required=True, help="Destination directory for 5-arm indices")
+    p_prep.add_argument("--eval-bundle-dir", type=Path, default=None, help="Optional zero-leakage Stage2Bundle dir")
+    p_prep.add_argument("--eval-arm-id", type=str, default="M2000")
+    p_prep.add_argument("--target-seq-real-tokens", type=int, default=100_000_000)
+    p_prep.add_argument("--medium-3d-chains", type=int, default=300_000)
+    p_prep.add_argument("--large-3d-chains", type=int, default=1_000_000)
+    p_prep.add_argument("--arch-family", type=str, default="isd_champion_moe_attnres_se3")
+    p_prep.add_argument("--scale-tier", type=str, default="150m")
+    p_prep.add_argument("--max-seq-len", type=int, default=1024)
+    p_prep.add_argument("--struct-batch-ratio", type=float, default=0.25)
+    p_prep.add_argument("--struct-dropout-prob", type=float, default=0.50)
+    p_prep.add_argument("--lambda-contact", type=float, default=0.05)
+    p_prep.add_argument("--lambda-burial", type=float, default=0.03)
+    p_prep.add_argument("--total-realized-tokens", type=int, default=1_400_000_000)
+    p_prep.add_argument("--milestone-every-realized-tokens", type=int, default=100_000_000)
+    p_prep.add_argument("--derangement-window-size", type=int, default=64)
+    p_prep.add_argument("--strict-shield-validation", action="store_true")
+    p_prep.add_argument("--min-free-gib", type=float, default=0.1)
+    p_prep.add_argument("--forbid-root-overlay", action="store_true")
+    p_prep.add_argument("--threads", type=int, default=8)
+    p_prep.add_argument("--seed", type=int, default=20261209)
+
+    # 2. run-exp3-arm
+    p_run = sub.add_parser("run-exp3-arm", help="Train one Experiment-3 structural intervention arm")
+    p_run.add_argument("--arms-dir", type=Path, required=True, help="Prepared 5-arm corpus directory")
+    p_run.add_argument("--output-dir", type=Path, required=True, help="Output directory for receipts & checkpoints")
+    p_run.add_argument("--arm-id", type=str, required=True, choices=EXP3_ARM_IDS)
+    p_run.add_argument("--eval-bundle-dir", type=Path, default=None)
+    p_run.add_argument("--eval-arm-id", type=str, default=None)
+    p_run.add_argument("--total-realized-tokens", type=int, default=None)
+    p_run.add_argument("--milestone-every-realized-tokens", type=int, default=None)
+    p_run.add_argument("--target-global-real-tokens", type=int, default=131_072)
+    p_run.add_argument("--micro-batch-size", type=int, default=8)
+    p_run.add_argument(
+        "--use-sequence-packing",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    p_run.add_argument("--pack-max-tokens", type=int, default=2048)
+    p_run.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
+    p_run.add_argument("--muon-lr", type=float, default=0.02)
+    p_run.add_argument("--weight-decay", type=float, default=0.01)
+    p_run.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
+    p_run.add_argument("--eval-batch-size", type=int, default=32)
+    p_run.add_argument("--jacobian-batch-size", type=int, default=64)
+    p_run.add_argument("--jacobian-mode", choices=("masked", "mutated_20aa"), default="masked")
+    p_run.add_argument("--max-jacobian-domains", type=int, default=None)
+    p_run.add_argument("--checkpoint-every-steps", type=int, default=500)
+    p_run.add_argument("--stop-after-steps", type=int, default=None)
+    p_run.add_argument("--device", type=str, default=None)
+    p_run.add_argument("--single-gpu", action="store_true")
+    p_run.add_argument("--seed", type=int, default=20261209)
+
+    # 3. evaluate-exp3-arm
+    p_eval = sub.add_parser(
+        "evaluate-exp3-arm",
+        help="Evaluate an Experiment-3 checkpoint strictly in pure-sequence mode (B_ext = 0)",
+    )
+    p_eval.add_argument("--checkpoint", type=Path, required=True)
+    p_eval.add_argument("--eval-bundle-dir", type=Path, required=True)
+    p_eval.add_argument("--output-json", type=Path, required=True)
+    p_eval.add_argument("--eval-arm-id", type=str, default="M2000")
+    p_eval.add_argument("--arch-family", type=str, default="isd_champion_moe_attnres_se3")
+    p_eval.add_argument("--scale-tier", type=str, default="150m")
+    p_eval.add_argument("--max-seq-len", type=int, default=1024)
+    p_eval.add_argument("--eval-batch-size", type=int, default=32)
+    p_eval.add_argument("--jacobian-batch-size", type=int, default=64)
+    p_eval.add_argument("--jacobian-mode", choices=("masked", "mutated_20aa"), default="masked")
+    p_eval.add_argument("--max-jacobian-domains", type=int, default=None)
+    p_eval.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
+    p_eval.add_argument("--device", type=str, default="cpu")
+    p_eval.add_argument("--seed", type=int, default=20261209)
+
+    # 4. summarize-exp3
+    p_sum = sub.add_parser(
+        "summarize-exp3",
+        help="Summarize completed Experiment-3 arm receipts & interpolate token-efficiency crossovers",
+    )
+    p_sum.add_argument("--runs-dir", type=Path, required=True, help="Directory containing <arm_id>.json receipts")
+    p_sum.add_argument("--output-json", type=Path, required=True, help="Destination summary JSON path")
+    p_sum.add_argument(
+        "--threshold-fractions",
+        type=str,
+        default=",".join(f"{x:.2f}" for x in DEFAULT_CROSSOVER_FRACTIONS),
+        help="Comma-separated fractions of Arm A final delta_h_shared_cal",
+    )
+
+    return parser
+
+
+def _cmd_prepare(args: argparse.Namespace) -> int:
+    enforce_cpu_only_worker_limits(max_threads=min(24, max(1, int(args.threads))), nice_level=15)
+    manifest = prepare_exp3_arms(
+        megacorpus_root=args.megacorpus_root,
+        output_dir=args.output_dir,
+        eval_bundle_dir=args.eval_bundle_dir,
+        eval_arm_id=args.eval_arm_id,
+        target_seq_real_tokens=int(args.target_seq_real_tokens),
+        medium_3d_chains=int(args.medium_3d_chains),
+        large_3d_chains=int(args.large_3d_chains),
+        arch_family=args.arch_family,
+        scale_tier=args.scale_tier,
+        max_seq_len=int(args.max_seq_len),
+        struct_batch_ratio=float(args.struct_batch_ratio),
+        struct_dropout_prob=float(args.struct_dropout_prob),
+        lambda_contact=float(args.lambda_contact),
+        lambda_burial=float(args.lambda_burial),
+        total_realized_tokens=int(args.total_realized_tokens),
+        milestone_every_realized_tokens=int(args.milestone_every_realized_tokens),
+        derangement_window_size=int(args.derangement_window_size),
+        strict_shield_validation=bool(args.strict_shield_validation),
+        min_free_gib=float(args.min_free_gib),
+        forbid_root_overlay=bool(args.forbid_root_overlay),
+        seed=int(args.seed),
+    )
+    arms = manifest["arms"]
+    print(
+        f"[exp3-prepare] seq_tokens={manifest['realized_seq_real_tokens']:,} | "
+        f"ArmB_fams={arms['arm_b_300k_low_fold_diversity_paired']['n_distinct_3d_families']:,} | "
+        f"ArmC_fams={arms['arm_c_300k_high_fold_diversity_paired']['n_distinct_3d_families']:,} | "
+        f"ArmD_self_pair={arms['arm_d_300k_high_fold_diversity_shuffled']['derangement_audit']['self_pairing_rate']:.4f} | "
+        f"ArmE_chains={arms['arm_e_1m_high_fold_diversity_paired']['n_3d_chains']:,} -> {args.output_dir}",
+        flush=True,
+    )
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
+    if not bool(args.single_gpu) and (args.device is None or not str(args.device).startswith("cpu")):
+        rc_spawn = maybe_autospawn_torchrun(list(raw_argv), script_path=Path(__file__).resolve())
+        if rc_spawn is not None:
+            return int(rc_spawn)
+
+    arms_manifest = json.loads((Path(args.arms_dir) / "exp3_arms_manifest.json").read_text(encoding="utf-8"))
+    shared_bb = arms_manifest["shared_backbone"]
+    arm_meta = arms_manifest["arms"][args.arm_id]
+    mspec = ArenaModelSpec.from_dict(shared_bb["model_spec"])
+
+    tot_toks = int(
+        args.total_realized_tokens
+        if args.total_realized_tokens is not None
+        else shared_bb["total_realized_tokens"]
+    )
+    ms_toks = int(
+        args.milestone_every_realized_tokens
+        if args.milestone_every_realized_tokens is not None
+        else shared_bb["milestone_every_realized_tokens"]
+    )
+    cfg = Exp3ArmTrainConfig(
+        arm_id=args.arm_id,
+        model_spec=mspec,
+        total_realized_tokens=tot_toks,
+        milestone_every_realized_tokens=ms_toks,
+        target_global_real_tokens=int(args.target_global_real_tokens),
+        micro_batch_size=int(args.micro_batch_size),
+        use_sequence_packing=bool(args.use_sequence_packing),
+        pack_max_tokens=int(args.pack_max_tokens),
+        struct_batch_ratio=float(arm_meta["struct_batch_ratio"]),
+        struct_dropout_prob=float(arm_meta["struct_dropout_prob"]),
+        aux_geom_enabled=bool(arm_meta["aux_geom_enabled"]),
+        optimizer=str(args.optimizer),
+        muon_lr=float(args.muon_lr),
+        weight_decay=float(args.weight_decay),
+        precision=str(args.precision),
+        eval_batch_size=int(args.eval_batch_size),
+        jacobian_batch_size=int(args.jacobian_batch_size),
+        jacobian_mode=str(args.jacobian_mode),
+        max_jacobian_domains=args.max_jacobian_domains,
+        checkpoint_every_steps=int(args.checkpoint_every_steps),
+        seed=int(args.seed),
+    )
+
+    ctx = setup_distributed(device=args.device)
+    owns_pg = dist.is_available() and dist.is_initialized() and int(os.environ.get("WORLD_SIZE", "1")) > 1
+    try:
+        rec = run_exp3_arm_training(
+            cfg,
+            arms_dir=args.arms_dir,
+            output_dir=args.output_dir,
+            eval_bundle_dir=args.eval_bundle_dir,
+            eval_arm_id=args.eval_arm_id,
+            ctx=ctx,
+            stop_after_steps=args.stop_after_steps,
+        )
+        if ctx.rank == 0:
+            fin = rec.get("final_milestone") or {}
+            print(
+                f"[exp3-run] {cfg.arm_id} status={rec['status']} "
+                f"realized_tokens={rec['realized_tokens_seen']:,} "
+                f"delta_h_shared_cal={fin.get('delta_h_shared_cal')} "
+                f"jacobian_p_at_l5={fin.get('jacobian_contact_p_at_l5')}",
+                flush=True,
+            )
+        return 0
+    finally:
+        if owns_pg and dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _cmd_eval(args: argparse.Namespace) -> int:
+    ckpt = torch.load(Path(args.checkpoint), map_location="cpu", weights_only=False)
+    if isinstance(ckpt, dict) and isinstance(ckpt.get("model_spec"), dict):
+        mspec = ArenaModelSpec.from_dict(ckpt["model_spec"])
+    else:
+        mspec = resolve_exp3_backbone_spec(
+            arch_family=args.arch_family,
+            scale_tier=args.scale_tier,
+            max_seq_len=int(args.max_seq_len),
+        )
+    dev = torch.device(args.device)
+    model = PanModalArenaModel(mspec).to(device=dev)
+    state_dict = ckpt["model_state_dict"] if (isinstance(ckpt, dict) and "model_state_dict" in ckpt) else ckpt
+    model.load_state_dict(state_dict)
+    tok_seen = int(ckpt.get("realized_tokens_seen", 0)) if isinstance(ckpt, dict) else 0
+    bundle = Stage2Bundle(args.eval_bundle_dir)
+
+    res = evaluate_exp3_arm(
+        model,
+        bundle=bundle,
+        eval_arm_id=args.eval_arm_id,
+        realized_tokens_seen=tok_seen,
+        batch_size=int(args.eval_batch_size),
+        jacobian_batch_size=int(args.jacobian_batch_size),
+        jacobian_mode=str(args.jacobian_mode),
+        max_jacobian_domains=args.max_jacobian_domains,
+        precision=str(args.precision),
+        eval_seed=int(args.seed),
+    )
+    write_canonical_infosd_json_with_sha256(args.output_json, res)
+    print(
+        f"[exp3-eval] B_ext={res['B_ext']} delta_h_shared_cal={res['delta_h_shared_cal']:.4f} "
+        f"delta_h_family={res['delta_h_family']:.4f} jacobian_p_at_l5={res['jacobian_contact_p_at_l5']:.4f} "
+        f"-> {args.output_json}",
+        flush=True,
+    )
+    return 0
+
+
+def _cmd_summarize(args: argparse.Namespace) -> int:
+    enforce_cpu_only_worker_limits(max_threads=4, nice_level=15)
+    runs_dir = Path(args.runs_dir)
+    if not runs_dir.is_dir():
+        raise FileNotFoundError(f"Runs directory does not exist: {runs_dir}")
+
+    receipts: list[dict[str, Any]] = []
+    for jp in sorted(runs_dir.glob("*.json")):
+        sidecar = Path(f"{jp}.sha256")
+        if sidecar.is_file():
+            parts = sidecar.read_text(encoding="utf-8").strip().split()
+            if not parts or parts[0] != sha256_file(jp):
+                raise RuntimeError(f"SHA-256 mismatch for receipt {jp}")
+        doc = load_infosd_json_obj(jp)
+        if doc.get("schema") == EXP3_ARM_RUN_RECEIPT_SCHEMA or "arm_id" in doc:
+            receipts.append(doc)
+
+    if not receipts:
+        raise RuntimeError(f"No Experiment-3 arm receipts found in {runs_dir}")
+
+    fracs = [float(x.strip()) for x in str(args.threshold_fractions).split(",") if x.strip()]
+    summary = summarize_exp3_intervention(receipts, threshold_fractions=fracs)
+    write_canonical_infosd_json_with_sha256(args.output_json, summary)
+    print(
+        f"[exp3-summarize] Summarized {summary['n_arms_summarized']} arms -> {args.output_json}",
+        flush=True,
+    )
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser().parse_args(raw_argv)
+    if args.subcommand == "prepare-exp3-arms":
+        return _cmd_prepare(args)
+    if args.subcommand == "run-exp3-arm":
+        return _cmd_run(args, raw_argv)
+    if args.subcommand == "evaluate-exp3-arm":
+        return _cmd_eval(args)
+    if args.subcommand == "summarize-exp3":
+        return _cmd_summarize(args)
+    raise ValueError(f"Unknown subcommand {args.subcommand!r}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

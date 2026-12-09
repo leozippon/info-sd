@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 
 import numpy as np
@@ -10,7 +9,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from src.capability.open_model_audit.cohort import (
+from src.infosd.open_model_audit.cohort import (
     AuditSequenceRecord,
     OpenAuditBundle,
     Paired3DRecord,
@@ -20,13 +19,11 @@ from src.capability.open_model_audit.cohort import (
     scan_uniref50_depth_buckets,
     seq_sha256,
 )
-from src.capability.open_model_audit.metrics import (
-    AA20,
+from src.infosd.open_model_audit.metrics import (
     DEPTH_BUCKET_ORDER,
     H0_BITS,
     LN2,
     aa20_log_probs,
-    aa20_restricted_logits,
     assign_depth_bucket,
     compute_horvitz_thompson_corpus_estimate,
     compute_multitrack_b_ext,
