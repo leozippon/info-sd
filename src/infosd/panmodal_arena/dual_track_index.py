@@ -319,32 +319,36 @@ def _assert_no_exact_holdout_leak_in_shard(
     h64_set = holdout_hash64 if holdout_hash64 is not None else {
         int.from_bytes(d[:8], "little", signed=False) for d in holdout_sha256_b32
     }
+    if not h64_set:
+        return
+    holdout_u64 = np.asarray([int(x) & 0xFFFFFFFFFFFFFFFF for x in h64_set], dtype=np.uint64)
+    holdout_u64.sort()
     h64_p = shard_dir / str(files_map["seq_hash64"]["file"])
     h64_mm = np.memmap(h64_p, dtype=np.uint64, mode="r", shape=(n_s,))
-    tok_mm: np.ndarray | None = None
-    off_mm: np.ndarray | None = None
-    for idx, hv in enumerate(h64_mm.tolist()):
-        if int(hv) in h64_set:
-            if tok_mm is None or off_mm is None:
-                tok_mm = np.memmap(
-                    shard_dir / str(files_map["tokens"]["file"]),
-                    dtype=np.uint8,
-                    mode="r",
-                    shape=(total_toks,),
-                )
-                off_mm = np.memmap(
-                    shard_dir / str(files_map["offsets"]["file"]),
-                    dtype=np.int64,
-                    mode="r",
-                    shape=(n_s + 1,),
-                )
-            s0 = int(off_mm[idx])
-            s1 = int(off_mm[idx + 1])
-            seq_str = decode_tokens_u8(tok_mm[s0:s1])
-            if seq_sha256_bytes32(seq_str) in holdout_sha256_b32:
-                raise RuntimeError(
-                    f"CRITICAL LEAKAGE: Sequence shard {shard_dir} item #{idx} matches L1 holdout_sha256.bin!"
-                )
+    pos = np.searchsorted(holdout_u64, h64_mm, side="left")
+    cand_indices = np.flatnonzero((pos < holdout_u64.size) & (holdout_u64[np.minimum(pos, holdout_u64.size - 1)] == h64_mm))
+    if cand_indices.size == 0:
+        return
+    tok_mm = np.memmap(
+        shard_dir / str(files_map["tokens"]["file"]),
+        dtype=np.uint8,
+        mode="r",
+        shape=(total_toks,),
+    )
+    off_mm = np.memmap(
+        shard_dir / str(files_map["offsets"]["file"]),
+        dtype=np.int64,
+        mode="r",
+        shape=(n_s + 1,),
+    )
+    for idx in cand_indices.tolist():
+        s0 = int(off_mm[idx])
+        s1 = int(off_mm[idx + 1])
+        seq_str = decode_tokens_u8(tok_mm[s0:s1])
+        if seq_sha256_bytes32(seq_str) in holdout_sha256_b32:
+            raise RuntimeError(
+                f"CRITICAL LEAKAGE: Sequence shard {shard_dir} item #{idx} matches L1 holdout_sha256.bin!"
+            )
 
 
 def validate_track_a_zero_leakage_shard(
@@ -519,10 +523,7 @@ def _index_sequence_shards_stream(
     index_base_dir: Path | None,
     dedup_log: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[int], list[int]]:
-    entries: list[dict[str, Any]] = []
-    sample_offsets: list[int] = [0]
-    token_offsets: list[int] = [0]
-
+    valid_specs: list[tuple[Path, str, str, dict[str, Any], str]] = []
     for s_dir, origin_track, corpus_track, doc, m_sha in shard_specs:
         shard_id = str(doc["shard_id"])
         if shard_id in seen_shard_ids:
@@ -536,26 +537,82 @@ def _index_sequence_shards_stream(
         seen_shard_ids[shard_id] = m_sha
 
         n_raw = int(doc["n_sequences"])
-        tok_raw = int(doc["total_tokens"])
         if n_raw == 0:
             dedup_log["skipped_empty_seq_shard_ids"].append(shard_id)
             continue
+        valid_specs.append((s_dir, origin_track, corpus_track, doc, m_sha))
 
+    drop_masks: list[np.ndarray] = [
+        np.zeros(int(doc["n_sequences"]), dtype=bool) for (_, _, _, doc, _) in valid_specs
+    ]
+    if deduplicate_sequences and valid_specs:
+        # 64-bucket radix vectorized first-occurrence deduplication (<400 MiB peak RAM for 300M+ sequences)
+        n_buckets = 64
+        b_mask = np.uint64(n_buckets - 1)
+        seed_arr = (
+            np.asarray([int(x) & 0xFFFFFFFFFFFFFFFF for x in seen_seq_h64], dtype=np.uint64)
+            if seen_seq_h64
+            else np.empty(0, dtype=np.uint64)
+        )
+        h64_mms = [
+            np.memmap(
+                s_dir / str(doc["files"]["seq_hash64"]["file"]),
+                dtype=np.uint64,
+                mode="r",
+                shape=(int(doc["n_sequences"]),),
+            )
+            for (s_dir, _, _, doc, _) in valid_specs
+        ]
+        for b_idx in range(n_buckets):
+            b_val = np.uint64(b_idx)
+            parts_h: list[np.ndarray] = []
+            slices_meta: list[tuple[int, np.ndarray, int, int]] = []
+            cursor = 0
+            if seed_arr.size > 0:
+                s_sub = seed_arr[(seed_arr & b_mask) == b_val]
+                if s_sub.size > 0:
+                    parts_h.append(s_sub)
+                    cursor += int(s_sub.size)
+            for k_idx, mm in enumerate(h64_mms):
+                loc_idx = np.flatnonzero((mm & b_mask) == b_val)
+                if loc_idx.size == 0:
+                    continue
+                h_sub = np.asarray(mm[loc_idx], dtype=np.uint64)
+                parts_h.append(h_sub)
+                nxt = cursor + int(h_sub.size)
+                slices_meta.append((k_idx, loc_idx, cursor, nxt))
+                cursor = nxt
+            if not slices_meta:
+                continue
+            cat_h = np.concatenate(parts_h) if len(parts_h) > 1 else parts_h[0]
+            _, first_idx = np.unique(cat_h, return_index=True)
+            drop_b = np.ones(cat_h.size, dtype=bool)
+            drop_b[first_idx] = False
+            for k_idx, loc_idx, c0, c1 in slices_meta:
+                sub_drop = drop_b[c0:c1]
+                if np.any(sub_drop):
+                    drop_masks[k_idx][loc_idx[sub_drop]] = True
+
+    entries: list[dict[str, Any]] = []
+    sample_offsets: list[int] = [0]
+    token_offsets: list[int] = [0]
+
+    for (s_dir, origin_track, corpus_track, doc, m_sha), d_mask in zip(valid_specs, drop_masks):
+        shard_id = str(doc["shard_id"])
+        n_raw = int(doc["n_sequences"])
+        tok_raw = int(doc["total_tokens"])
         files_map = doc["files"]
         offs = np.memmap(s_dir / str(files_map["offsets"]["file"]), dtype=np.int64, mode="r", shape=(n_raw + 1,))
-        h64_arr = np.memmap(s_dir / str(files_map["seq_hash64"]["file"]), dtype=np.uint64, mode="r", shape=(n_raw,))
 
-        dropped: list[int] = []
-        active_tokens = 0
         if deduplicate_sequences:
-            for loc_i, hv in enumerate(h64_arr.tolist()):
-                h_int = int(hv)
-                if h_int in seen_seq_h64:
-                    dropped.append(loc_i)
-                else:
-                    seen_seq_h64.add(h_int)
-                    active_tokens += int(offs[loc_i + 1] - offs[loc_i])
+            dropped = [int(i) for i in np.flatnonzero(d_mask).tolist()]
+            if dropped:
+                lengths = np.diff(offs)
+                active_tokens = int(lengths[~d_mask].sum())
+            else:
+                active_tokens = tok_raw
         else:
+            dropped = []
             active_tokens = tok_raw
 
         n_active = n_raw - len(dropped)

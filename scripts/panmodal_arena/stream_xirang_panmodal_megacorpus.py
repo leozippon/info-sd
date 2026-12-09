@@ -189,14 +189,42 @@ def _build_exact_only_layer1_shield(full_layer1: Layer1ShieldIndex) -> Layer1Shi
     )
 
 
+class SortedU64Set:
+    """Zero-Python-object sorted `uint64` membership set (~8 bytes/hash vs ~88 bytes in `set[int]`)."""
+
+    __slots__ = ("_arr",)
+
+    def __init__(self, arr: np.ndarray | None = None) -> None:
+        if arr is None or int(arr.size) == 0:
+            self._arr = np.empty(0, dtype=np.uint64)
+        else:
+            u = np.ascontiguousarray(arr, dtype=np.uint64)
+            u.sort()
+            self._arr = u
+
+    def __len__(self) -> int:
+        return int(self._arr.size)
+
+    def __bool__(self) -> bool:
+        return bool(self._arr.size > 0)
+
+    def __contains__(self, item: object) -> bool:
+        n = int(self._arr.size)
+        if n == 0 or not isinstance(item, (int, np.integer)):
+            return False
+        val = np.uint64(int(item) & 0xFFFFFFFFFFFFFFFF)
+        idx = int(np.searchsorted(self._arr, val, side="left"))
+        return idx < n and bool(self._arr[idx] == val)
+
+
 def _load_existing_track_a_seq_hashes(
     *,
     local_megacorpus_dir: Path | None,
     hub_url: str | None = None,
     hub_token: str = "",
-) -> set[int]:
-    """Load `seq_hash64` values already stored in Track A `seq_shards/` (locally and/or via LAN Hub)."""
-    out: set[int] = set()
+) -> SortedU64Set:
+    """Load `seq_hash64` values already stored in Track A `seq_shards/` into a compact `SortedU64Set`."""
+    arrays: list[np.ndarray] = []
     if local_megacorpus_dir is not None:
         seq_root = Path(local_megacorpus_dir) / SEQ_BASE_DIRNAME
         if seq_root.is_dir():
@@ -209,8 +237,7 @@ def _load_existing_track_a_seq_hashes(
                 n_s = int(doc["n_sequences"])
                 h_p = d / "seq_hash64.bin"
                 if n_s > 0 and h_p.is_file():
-                    mm = np.memmap(h_p, dtype=np.uint64, mode="r", shape=(n_s,))
-                    out.update(int(x) for x in mm.tolist())
+                    arrays.append(np.fromfile(h_p, dtype=np.uint64, count=n_s))
     if hub_url:
         headers: dict[str, str] = {}
         if hub_token:
@@ -219,14 +246,32 @@ def _load_existing_track_a_seq_hashes(
             f"{hub_url.rstrip('/')}/existing_hashes/{SEQ_BASE_DIRNAME}",
             headers=headers,
         )
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            raw = resp.read()
-        if len(raw) % 8 != 0:
-            raise RuntimeError(f"Corrupt seq_hash64 stream from Hub ({len(raw)} bytes)")
-        if raw:
-            arr = np.frombuffer(raw, dtype=np.uint64)
-            out.update(int(x) for x in arr.tolist())
-    return out
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            clen = int(resp.headers.get("Content-Length") or 0)
+            if clen > 0:
+                if clen % 8 != 0:
+                    raise RuntimeError(f"Corrupt seq_hash64 Content-Length from Hub ({clen} bytes)")
+                buf = bytearray(clen)
+                mv = memoryview(buf)
+                off = 0
+                while off < clen:
+                    got = resp.readinto(mv[off:])
+                    if not got:
+                        raise RuntimeError(f"Truncated seq_hash64 stream from Hub ({off}/{clen} bytes)")
+                    off += int(got)
+                arrays.append(np.frombuffer(buf, dtype=np.uint64).copy())
+                del mv, buf
+            else:
+                raw = resp.read()
+                if len(raw) % 8 != 0:
+                    raise RuntimeError(f"Corrupt seq_hash64 stream from Hub ({len(raw)} bytes)")
+                if raw:
+                    arrays.append(np.frombuffer(raw, dtype=np.uint64).copy())
+    if not arrays:
+        return SortedU64Set()
+    merged = arrays[0] if len(arrays) == 1 else np.concatenate(arrays)
+    del arrays
+    return SortedU64Set(merged)
 
 
 def _load_existing_track_a_struct3d_shas(
@@ -1238,7 +1283,7 @@ def _make_hub_handler(state: MegacorpusHubState) -> type[BaseHTTPRequestHandler]
                     return
                 bin_name = "seq_hash64.bin" if h_kind == SEQ_BASE_DIRNAME else "seq_sha256.bin"
                 exp_schema = MEGACORPUS_SEQ_SHARD_SCHEMA if h_kind == SEQ_BASE_DIRNAME else MEGACORPUS_STRUCT3D_SHARD_SCHEMA
-                chunks_b: list[bytes] = []
+                file_specs: list[tuple[Path, int]] = []
                 with state.lock:
                     k_root = state.root / h_kind
                     if k_root.is_dir():
@@ -1248,14 +1293,21 @@ def _make_hub_handler(state: MegacorpusHubState) -> type[BaseHTTPRequestHandler]
                                 if doc is not None and doc.get("schema") == exp_schema:
                                     bp = d / bin_name
                                     if bp.is_file():
-                                        chunks_b.append(bp.read_bytes())
-                payload_b = b"".join(chunks_b)
+                                        file_specs.append((bp, int(bp.stat().st_size)))
+                total_len = sum(sz for _, sz in file_specs)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Length", str(len(payload_b)))
+                self.send_header("Content-Length", str(total_len))
                 self.end_headers()
-                if payload_b:
-                    self.wfile.write(payload_b)
+                for bp, sz in file_specs:
+                    with bp.open("rb") as fh:
+                        rem = sz
+                        while rem > 0:
+                            blk = fh.read(min(4 << 20, rem))
+                            if not blk:
+                                break
+                            self.wfile.write(blk)
+                            rem -= len(blk)
                 return
 
             if parsed.path.startswith("/file/"):
@@ -2613,6 +2665,8 @@ def run_struct3d_streaming_worker(
 
                 if fs_path.is_dir():
                     db_pref = _discover_foldseek_db_prefix(fs_path)
+                elif Path(f"{fs_path}.index").is_file() and Path(f"{fs_path}_ca.index").is_file():
+                    db_pref = fs_path
                 else:
                     _verify_tar_archive_integrity(fs_path)
                     fs_tar_mode = _detect_local_tar_open_mode(fs_path)
@@ -3189,15 +3243,17 @@ def run_sequence_streaming_worker(
         shield_fps = _collect_l1_exact_holdout_fingerprint(shield_dir)
         if complement_shield_evicted_only:
             collect_decontamination_shield_fingerprints(shield_dir, require_layer3=False)
-        track_a_existing_h64 = _load_existing_track_a_seq_hashes(
-            local_megacorpus_dir=(track_a_megacorpus_dir or dest_megacorpus_dir),
-            hub_url=hub_url,
-            hub_token=hub_token,
-        )
+            track_a_existing_h64: SortedU64Set = SortedU64Set()
+        else:
+            track_a_existing_h64 = _load_existing_track_a_seq_hashes(
+                local_megacorpus_dir=(track_a_megacorpus_dir or dest_megacorpus_dir),
+                hub_url=hub_url,
+                hub_token=hub_token,
+            )
     else:
         layer1 = full_layer1
         shield_fps = collect_decontamination_shield_fingerprints(shield_dir, require_layer3=False)
-        track_a_existing_h64 = set()
+        track_a_existing_h64 = SortedU64Set()
 
     seen_h64: set[int] = set()
     shard_counter = 0
