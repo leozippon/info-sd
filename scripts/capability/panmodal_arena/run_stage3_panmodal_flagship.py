@@ -194,6 +194,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--checkpoint-every-steps", type=int, default=200)
     p.add_argument("--checkpoint-interval-sec", type=float, default=180.0)
     p.add_argument("--heartbeat-interval-sec", type=float, default=30.0)
+    p.add_argument(
+        "--milestone-checkpoint-every-tokens",
+        type=int,
+        default=0,
+        help="Persist sparse permanent ckpt_tok_*.pt + standalone milestone JSON every N realized tokens (0=disabled)",
+    )
+    p.add_argument(
+        "--max-sampler-steps-per-epoch",
+        type=int,
+        default=None,
+        help="Optional sub-epoch step cap for fast low-RAM stratified sequence sweeps across multi-epoch runs",
+    )
+    p.add_argument(
+        "--init-from-steady-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional WSD steady-state checkpoint to continue or fork short-cooldown inspection from",
+    )
+    p.add_argument(
+        "--allow-steady-init-into-cooldown",
+        action="store_true",
+        help="Allow --init-from-steady-checkpoint to enter an immediate short-cooldown inspection schedule",
+    )
     p.add_argument("--stop-after-steps", type=int, default=None)
     p.add_argument("--drop-latest-checkpoint-on-complete", action="store_true")
     p.add_argument("--seed", type=int, default=20261207)
@@ -256,6 +279,8 @@ def build_flagship_config_from_args(args: argparse.Namespace) -> Stage3FlagshipC
         checkpoint_every_steps=int(args.checkpoint_every_steps),
         checkpoint_interval_sec=float(args.checkpoint_interval_sec),
         heartbeat_interval_sec=float(args.heartbeat_interval_sec),
+        milestone_checkpoint_every_tokens=int(args.milestone_checkpoint_every_tokens),
+        max_sampler_steps_per_epoch=args.max_sampler_steps_per_epoch,
         seed=int(args.seed),
     )
 
@@ -290,6 +315,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             index_dir=args.index_dir,
             natural_bundle_dir=args.natural_bundle_dir,
             fork_checkpoint_path=args.fork_checkpoint,
+            init_from_steady_checkpoint=args.init_from_steady_checkpoint,
+            allow_steady_init_into_cooldown=bool(args.allow_steady_init_into_cooldown),
             ctx=ctx,
             keep_latest_checkpoint=not bool(args.drop_latest_checkpoint_on_complete),
             stop_after_steps=args.stop_after_steps,

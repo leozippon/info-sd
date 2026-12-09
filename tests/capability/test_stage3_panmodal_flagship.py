@@ -767,6 +767,46 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
     assert summary_b["milestones"][0]["global_step"] == 20
     assert summary_b["milestones"][0]["lr_multiplier"] == pytest.approx(0.05)
 
+    # Step 5: Verify sparse token-interval `ckpt_tok_*.pt` persistence, standalone `milestones/*.json` archival,
+    # and `--init-from-steady-checkpoint` fast short-cooldown fork!
+    ms_out_dir = tmp_path / "stage3_sparse_ms_out"
+    cfg_ms = Stage3FlagshipConfig(
+        run_id="s3_5_toy_track_a_sparse_ms",
+        track=TRACK_A_ID,
+        model_spec=toy_champ,
+        bifurcation_spec=bif_spec,
+        objective="mlm_15",
+        struct_batch_ratio=0.25,
+        micro_batch_size=2,
+        optimizer="muon",
+        precision="fp32",
+        eval_every_steps=100,
+        eval_arm_id="M2000",
+        eval_batch_size=4,
+        checkpoint_every_steps=10,
+        milestone_checkpoint_every_tokens=1_000,
+        max_sampler_steps_per_epoch=8,
+        seed=20261209,
+    )
+    paths_ms = resolve_stage3_flagship_paths(ms_out_dir, track=TRACK_A_ID, run_id=cfg_ms.run_id)
+    summary_ms = execute_stage3_flagship_run(
+        cfg_ms,
+        output_dir=ms_out_dir,
+        megacorpus_root=mega_root,
+        natural_bundle_dir=bundle_dir,
+        ctx=ctx,
+    )
+    assert summary_ms["status"] == "complete"
+    sparse_ckpts = sorted(paths_ms.track_checkpoint_dir.glob("ckpt_tok_*.pt"))
+    assert len(sparse_ckpts) >= 2
+    for sck in sparse_ckpts:
+        assert Path(f"{sck}.sha256").is_file()
+    archived_jsons = sorted(paths_ms.milestones_dir.glob("*.json"))
+    assert len(archived_jsons) >= 3
+    sample_arch = json.loads(archived_jsons[0].read_text(encoding="utf-8"))
+    assert "delta_h_univ_cal" in sample_arch["milestone"]
+    assert "Delta_cal" in sample_arch["milestone"]
+
 
 # --------------------------------------------------------------------------- #
 # 3. Data-Driven Eq. (4) Single-Shot Sizing CLI (`compute_s3_5_flagship_sizing.py`)

@@ -96,6 +96,7 @@ from .training import (
 
 STAGE3_FLAGSHIP_CONFIG_SCHEMA: str = "panmodal_stage3_flagship_config"
 STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA: str = "panmodal_stage3_flagship_checkpoint"
+STAGE3_MILESTONE_ARCHIVE_SCHEMA: str = "s3_5_stage3_flagship_milestone_archive"
 STAGE3_TRACK_A_SUMMARY_SCHEMA: str = "s3_5_track_a_zero_leakage_flagship_summary"
 STAGE3_TRACK_B_SUMMARY_SCHEMA: str = "s3_5_track_b_open_comparable_flagship_summary"
 
@@ -103,6 +104,15 @@ TRACK_A_SUMMARY_FILENAME: str = "s3_5_track_a_zero_leakage_flagship_summary.json
 TRACK_B_SUMMARY_FILENAME: str = "s3_5_track_b_open_comparable_flagship_summary.json"
 STAGE3_LATEST_CHECKPOINT_FILENAME: str = "ckpt_latest.pt"
 STAGE3_PREEMPT_EXIT_CODE: int = 143
+
+
+def _format_milestone_token_checkpoint_filename(target_tokens: int) -> str:
+    tok = max(1, int(target_tokens))
+    if tok >= 1_000_000_000 and (tok % 1_000_000_000) == 0:
+        return f"ckpt_tok_{tok // 1_000_000_000:03d}b.pt"
+    if tok >= 1_000_000 and (tok % 1_000_000) == 0:
+        return f"ckpt_tok_{tok // 1_000_000:04d}m.pt"
+    return f"ckpt_tok_{tok:09d}.pt"
 
 
 def _now_utc_iso() -> str:
@@ -177,6 +187,8 @@ class Stage3FlagshipConfig:
     checkpoint_every_steps: int = 200
     checkpoint_interval_sec: float = 180.0
     heartbeat_interval_sec: float = 30.0
+    milestone_checkpoint_every_tokens: int = 0
+    max_sampler_steps_per_epoch: int | None = None
     seed: int = 20261207
     extra_tags: dict[str, Any] = field(default_factory=dict)
 
@@ -214,6 +226,14 @@ class Stage3FlagshipConfig:
             raise ValueError(f"checkpoint_interval_sec must be > 0, got {self.checkpoint_interval_sec}")
         if float(self.heartbeat_interval_sec) <= 0.0:
             raise ValueError(f"heartbeat_interval_sec must be > 0, got {self.heartbeat_interval_sec}")
+        if int(self.milestone_checkpoint_every_tokens) < 0:
+            raise ValueError(
+                f"milestone_checkpoint_every_tokens must be >= 0, got {self.milestone_checkpoint_every_tokens}"
+            )
+        if self.max_sampler_steps_per_epoch is not None and int(self.max_sampler_steps_per_epoch) < 1:
+            raise ValueError(
+                f"max_sampler_steps_per_epoch must be >= 1 when specified, got {self.max_sampler_steps_per_epoch}"
+            )
         if float(self.engram_weight_decay) < 0.0:
             default_ewd = (
                 0.01
@@ -259,6 +279,10 @@ class Stage3FlagshipConfig:
             "seed": int(self.seed),
             "extra_tags": dict(self.extra_tags),
         }
+        if int(self.milestone_checkpoint_every_tokens) > 0:
+            payload["milestone_checkpoint_every_tokens"] = int(self.milestone_checkpoint_every_tokens)
+        if self.max_sampler_steps_per_epoch is not None:
+            payload["max_sampler_steps_per_epoch"] = int(self.max_sampler_steps_per_epoch)
         assert_no_forbidden_infra_strings(payload, label="Stage3FlagshipConfig")
         return payload
 
@@ -267,6 +291,7 @@ class Stage3FlagshipConfig:
         mspec = ArenaModelSpec.from_dict(data["model_spec"])
         bspec = _deserialize_bifurcation_spec(data["bifurcation_spec"])
         raw_plr = data.get("peak_lr_override")
+        raw_max_sep = data.get("max_sampler_steps_per_epoch")
         return cls(
             run_id=str(data["run_id"]),
             track=str(data["track"]),
@@ -293,6 +318,8 @@ class Stage3FlagshipConfig:
             checkpoint_every_steps=int(data.get("checkpoint_every_steps", 200)),
             checkpoint_interval_sec=float(data.get("checkpoint_interval_sec", 180.0)),
             heartbeat_interval_sec=float(data.get("heartbeat_interval_sec", 30.0)),
+            milestone_checkpoint_every_tokens=int(data.get("milestone_checkpoint_every_tokens", 0)),
+            max_sampler_steps_per_epoch=None if raw_max_sep is None else int(raw_max_sep),
             seed=int(data.get("seed", 20261207)),
             extra_tags=dict(data.get("extra_tags") or {}),
         )
@@ -300,7 +327,7 @@ class Stage3FlagshipConfig:
 
 @dataclass(frozen=True)
 class Stage3FlagshipPaths:
-    """Resolved output, checkpoint, fork, and heartbeat artifact paths for a Stage-3 flagship run."""
+    """Resolved output, checkpoint, fork, milestone archive, and heartbeat artifact paths for a Stage-3 flagship run."""
 
     output_root: Path
     summary_path: Path
@@ -310,6 +337,7 @@ class Stage3FlagshipPaths:
     fork_manifest_path: Path
     track_checkpoint_dir: Path
     latest_checkpoint_path: Path
+    milestones_dir: Path
     live_heartbeat_path: Path
 
 
@@ -334,6 +362,7 @@ def resolve_stage3_flagship_paths(
         fork_manifest_path=ckpt_root / WSD_FORK_MANIFEST_FILENAME,
         track_checkpoint_dir=track_ckpt_dir,
         latest_checkpoint_path=track_ckpt_dir / STAGE3_LATEST_CHECKPOINT_FILENAME,
+        milestones_dir=out_root / "milestones",
         live_heartbeat_path=out_root / "live" / f"{run_id}.live.json",
     )
 
@@ -640,6 +669,8 @@ def execute_stage3_flagship_run(
     index_dir: Path | str | None = None,
     natural_bundle_dir: Path | str | None = None,
     fork_checkpoint_path: Path | str | None = None,
+    init_from_steady_checkpoint: Path | str | None = None,
+    allow_steady_init_into_cooldown: bool = False,
     ctx: DistributedContext | None = None,
     keep_latest_checkpoint: bool = True,
     stop_after_steps: int | None = None,
@@ -661,6 +692,7 @@ def execute_stage3_flagship_run(
             paths.run_receipt_path.parent,
             paths.checkpoints_root,
             paths.track_checkpoint_dir,
+            paths.milestones_dir,
             paths.live_heartbeat_path.parent,
         ):
             d_p.mkdir(parents=True, exist_ok=True)
@@ -806,11 +838,15 @@ def execute_stage3_flagship_run(
 
     global_step = branch_start_step
     completed_branch_steps = 0
+    sampler_branch_step_offset = 0
     realized_tokens_seen = 0
     prior_wall_sec = 0.0
     milestones: list[dict[str, Any]] = []
     max_delta_cal_observed = 0.0
     fork_manifest_record: dict[str, Any] | None = None
+    steady_init_meta: dict[str, Any] | None = None
+    ms_tok_interval = max(0, int(config.milestone_checkpoint_every_tokens))
+    last_saved_ms_bucket = 0
 
     resumed_from_latest = False
     if paths.latest_checkpoint_path.is_file():
@@ -835,11 +871,18 @@ def execute_stage3_flagship_run(
         max_delta_cal_observed = float(ckpt.get("max_delta_cal_observed", 0.0))
         fork_source_meta = ckpt.get("fork_source_meta")
         fork_manifest_record = ckpt.get("fork_manifest_record")
+        steady_init_meta = ckpt.get("steady_init_meta")
         s_state = ckpt.get("sampler_state") or {}
         if "active_rng_seed" in s_state:
             active_rng_seed = int(s_state["active_rng_seed"])
         if "base_sampler_epoch" in s_state:
             base_sampler_epoch = int(s_state["base_sampler_epoch"])
+        if "sampler_branch_step_offset" in s_state:
+            sampler_branch_step_offset = max(0, int(s_state["sampler_branch_step_offset"]))
+        if ms_tok_interval > 0:
+            last_saved_ms_bucket = int(
+                ckpt.get("last_saved_milestone_bucket", int(realized_tokens_seen) // ms_tok_interval)
+            )
         saved_cursor = DataStreamCursorState.from_dict(ckpt["data_stream_cursor"])
         if saved_cursor.global_step != global_step or saved_cursor.active_track_id != config.track:
             raise RuntimeError(
@@ -847,6 +890,52 @@ def execute_stage3_flagship_run(
                 f"cursor.global_step={saved_cursor.global_step} vs global_step={global_step}"
             )
         resumed_from_latest = True
+
+    if not resumed_from_latest and init_from_steady_checkpoint is not None:
+        steady_p = Path(init_from_steady_checkpoint)
+        if not _is_verified_file_with_sha256(steady_p):
+            raise RuntimeError(f"Missing or unverified steady-state checkpoint (.sha256 required): {steady_p}")
+        steady_ckpt = torch.load(steady_p, map_location=ctx.device, weights_only=False)
+        if not isinstance(steady_ckpt, dict) or steady_ckpt.get("schema") != STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA:
+            raise RuntimeError(f"Invalid Stage-3 checkpoint schema in {steady_p}")
+        raw_model.load_state_dict(steady_ckpt["model_state_dict"], strict=True)
+        if "optimizer_state_dict" in steady_ckpt and steady_ckpt["optimizer_state_dict"] is not None:
+            optimizer.load_state_dict(steady_ckpt["optimizer_state_dict"])
+            set_optimizer_lr(optimizer, peak_lr, peak_lr=peak_lr)
+        global_step = int(steady_ckpt["global_step"])
+        completed_branch_steps = int(steady_ckpt.get("completed_branch_steps", global_step - branch_start_step))
+        realized_tokens_seen = int(steady_ckpt.get("realized_tokens_seen", 0))
+        prior_wall_sec = float(steady_ckpt.get("prior_wall_sec", 0.0))
+        milestones = list(steady_ckpt.get("milestones") or [])
+        max_delta_cal_observed = float(steady_ckpt.get("max_delta_cal_observed", 0.0))
+        if completed_branch_steps >= target_branch_steps:
+            raise ValueError(
+                f"init_from_steady_checkpoint step {completed_branch_steps} >= target_branch_steps {target_branch_steps}"
+            )
+        lr_next, cd_next = evaluate_stage3_step_lr_multiplier(
+            plan,
+            track=config.track,
+            global_step_1based=branch_start_step + completed_branch_steps + 1,
+            branch_local_step_1based=completed_branch_steps + 1,
+            cooldown_schedule=config.cooldown_schedule,
+        )
+        if not allow_steady_init_into_cooldown and (cd_next or abs(float(lr_next) - 1.0) > 1e-6):
+            raise RuntimeError(
+                f"Steady-state continuation at step {global_step + 1} would leave WSD plateau "
+                f"(lr_mult={lr_next:.6f}, in_cooldown={cd_next}); adjust warmup/cooldown or set allow_steady_init_into_cooldown."
+            )
+        prev_s_state = steady_ckpt.get("sampler_state") or {}
+        base_sampler_epoch = int(prev_s_state.get("sampler_epoch", 0)) + 1
+        sampler_branch_step_offset = int(completed_branch_steps)
+        if ms_tok_interval > 0:
+            last_saved_ms_bucket = int(realized_tokens_seen) // ms_tok_interval
+        steady_init_meta = {
+            "source_checkpoint_file": steady_p.name,
+            "source_checkpoint_sha256": sha256_file(steady_p),
+            "source_run_id": steady_ckpt.get("run_id"),
+            "resumed_global_step": int(global_step),
+            "resumed_realized_tokens_seen": int(realized_tokens_seen),
+        }
 
     if (
         not resumed_from_latest
@@ -904,7 +993,12 @@ def execute_stage3_flagship_run(
                 n_3d_est = max(1, min(eff_global_samples - 1, n_3d_est))
         n_seq_est = max(1, eff_global_samples - n_3d_est)
         raw_ep_steps = max(1, dataset.n_seq_items // n_seq_est)
-        sampler_steps_override = max(1, target_branch_steps) if raw_ep_steps > max(1, target_branch_steps) else None
+        if config.max_sampler_steps_per_epoch is not None:
+            sampler_steps_override = max(1, min(raw_ep_steps, int(config.max_sampler_steps_per_epoch)))
+        else:
+            sampler_steps_override = (
+                max(1, target_branch_steps) if raw_ep_steps > max(1, target_branch_steps) else None
+            )
     else:
         sampler_steps_override = None
 
@@ -926,7 +1020,7 @@ def execute_stage3_flagship_run(
     cur_sampler_epoch, batch_iter = _open_positioned_sampler_iterator(
         sampler,
         base_sampler_epoch=base_sampler_epoch,
-        completed_branch_steps=completed_branch_steps,
+        completed_branch_steps=max(0, completed_branch_steps - sampler_branch_step_offset),
     )
 
     if ctx.is_distributed:
@@ -1002,41 +1096,73 @@ def execute_stage3_flagship_run(
         atomic_write_json_with_sha256(paths.live_heartbeat_path, hb)
         last_heartbeat_t = time.monotonic()
 
+    def _build_stage3_ckpt_payload(kind: str) -> dict[str, Any]:
+        cur_c = _current_cursor()
+        return {
+            "schema": STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA,
+            "checkpoint_kind": str(kind),
+            "run_id": config.run_id,
+            "track": config.track,
+            "config_sha256": prov["config_sha256"],
+            "provenance": prov,
+            "flagship_config": config.to_dict(),
+            "global_step": int(global_step),
+            "branch_start_step": int(branch_start_step),
+            "completed_branch_steps": int(completed_branch_steps),
+            "target_branch_steps": int(target_branch_steps),
+            "realized_tokens_seen": int(realized_tokens_seen),
+            "last_saved_milestone_bucket": int(last_saved_ms_bucket),
+            "prior_wall_sec": _elapsed_total_wall(),
+            "data_stream_cursor": cur_c.to_dict(),
+            "sampler_state": {
+                "base_sampler_epoch": int(base_sampler_epoch),
+                "sampler_epoch": int(cur_sampler_epoch),
+                "steps_per_sampler_epoch": int(steps_per_sampler_epoch),
+                "sampler_branch_step_offset": int(sampler_branch_step_offset),
+                "active_rng_seed": int(active_rng_seed),
+            },
+            "steady_init_meta": steady_init_meta,
+            "fork_source_meta": fork_source_meta,
+            "fork_manifest_record": fork_manifest_record,
+            "model_state_dict": raw_model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "milestones": list(milestones),
+            "max_delta_cal_observed": float(max_delta_cal_observed),
+        }
+
     def _save_rolling_latest_ckpt() -> None:
         nonlocal last_ckpt_t
         if ctx.rank == 0:
-            cur_c = _current_cursor()
-            ckpt_payload = {
-                "schema": STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA,
-                "checkpoint_kind": "rolling_latest",
-                "run_id": config.run_id,
-                "track": config.track,
-                "config_sha256": prov["config_sha256"],
-                "provenance": prov,
-                "flagship_config": config.to_dict(),
-                "global_step": int(global_step),
-                "branch_start_step": int(branch_start_step),
-                "completed_branch_steps": int(completed_branch_steps),
-                "target_branch_steps": int(target_branch_steps),
-                "realized_tokens_seen": int(realized_tokens_seen),
-                "prior_wall_sec": _elapsed_total_wall(),
-                "data_stream_cursor": cur_c.to_dict(),
-                "sampler_state": {
-                    "base_sampler_epoch": int(base_sampler_epoch),
-                    "sampler_epoch": int(cur_sampler_epoch),
-                    "steps_per_sampler_epoch": int(steps_per_sampler_epoch),
-                    "active_rng_seed": int(active_rng_seed),
-                },
-                "fork_source_meta": fork_source_meta,
-                "fork_manifest_record": fork_manifest_record,
-                "model_state_dict": raw_model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "milestones": list(milestones),
-                "max_delta_cal_observed": float(max_delta_cal_observed),
-            }
+            ckpt_payload = _build_stage3_ckpt_payload("rolling_latest")
             atomic_torch_save(paths.latest_checkpoint_path, ckpt_payload)
             _atomic_write_sha256_sidecar(paths.latest_checkpoint_path)
         last_ckpt_t = time.monotonic()
+
+    def _archive_standalone_milestone_json(
+        ms_entry: Mapping[str, Any],
+        *,
+        sparse_ckpt_stem: str | None = None,
+    ) -> None:
+        if ctx.rank != 0:
+            return
+        doc = {
+            "schema": STAGE3_MILESTONE_ARCHIVE_SCHEMA,
+            "run_id": config.run_id,
+            "track": config.track,
+            "git_commit": prov["git_commit"],
+            "config_sha256": prov["config_sha256"],
+            "global_step": int(ms_entry["global_step"]),
+            "realized_tokens_seen": int(ms_entry["realized_tokens_seen"]),
+            "consumed_tokens": int(ms_entry["consumed_tokens"]),
+            "milestone": dict(ms_entry),
+            "archived_utc": _now_utc_iso(),
+        }
+        assert_no_forbidden_infra_strings(doc, label="stage3_milestone_archive")
+        step_json = paths.milestones_dir / f"{config.run_id}_step_{int(ms_entry['global_step']):07d}.json"
+        atomic_write_json_with_sha256(step_json, doc)
+        if sparse_ckpt_stem is not None:
+            tok_json = paths.milestones_dir / f"{config.track}_{sparse_ckpt_stem}.json"
+            atomic_write_json_with_sha256(tok_json, doc)
 
     is_main_thread = threading.current_thread() is threading.main_thread()
     prev_sigterm = signal.getsignal(signal.SIGTERM) if is_main_thread else None
@@ -1225,10 +1351,18 @@ def execute_stage3_flagship_run(
                 _save_rolling_latest_ckpt()
                 raise SystemExit(STAGE3_PREEMPT_EXIT_CODE)
 
+            # Sparse token-interval milestone checkpoint trigger (e.g. every 25B realized tokens)
+            crossed_ms_bucket: int | None = None
+            if ms_tok_interval > 0:
+                cur_ms_bucket = int(realized_tokens_seen) // ms_tok_interval
+                if cur_ms_bucket > last_saved_ms_bucket:
+                    crossed_ms_bucket = cur_ms_bucket
+
             # Online milestone DDP evaluation on zero-leakage Stage2Bundle + marginal slope & Delta_cal guardrail
             is_eval_step = (
                 (completed_branch_steps % int(config.eval_every_steps)) == 0
                 or completed_branch_steps == target_branch_steps
+                or crossed_ms_bucket is not None
             )
             if nat_bundle is not None and is_eval_step:
                 ms_rec = evaluate_natural_panmodal_milestone(
@@ -1243,6 +1377,12 @@ def execute_stage3_flagship_run(
                 )
                 cur_c_eval = _current_cursor()
                 eff_ep = float(cur_c_eval.consumed_tokens) / float(active_corpus_tokens)
+                realized_ep = float(realized_tokens_seen) / float(active_corpus_tokens)
+                realized_seq_ep = (
+                    float(realized_tokens_seen)
+                    * (1.0 - float(config.struct_batch_ratio))
+                    / float(max(1, dataset.total_seq_tokens))
+                )
                 prev_ms = milestones[-1] if milestones else None
                 d_univ_dt: float | None = None
                 d_spec_dt: float | None = None
@@ -1276,6 +1416,8 @@ def execute_stage3_flagship_run(
                         "consumed_tokens": int(cur_c_eval.consumed_tokens),
                         "realized_tokens_seen": int(realized_tokens_seen),
                         "effective_epochs_equiv": eff_ep,
+                        "realized_epochs_equiv": realized_ep,
+                        "realized_sequence_epochs_equiv": realized_seq_ep,
                         "d_delta_h_univ_cal_dt": d_univ_dt,
                         "d_delta_h_spec_cal_dt": d_spec_dt,
                         "d_delta_h_univ_cal_dE": d_univ_de,
@@ -1285,11 +1427,47 @@ def execute_stage3_flagship_run(
                 in_step_mutation = True
                 try:
                     max_delta_cal_observed = max(max_delta_cal_observed, float(ms_rec["Delta_cal"]))
-                    milestones.append(ms_rec)
+                    sparse_stem: str | None = None
+                    if crossed_ms_bucket is not None:
+                        last_saved_ms_bucket = int(crossed_ms_bucket)
+                        ms_ckpt_name = _format_milestone_token_checkpoint_filename(
+                            int(crossed_ms_bucket) * ms_tok_interval
+                        )
+                        sparse_stem = Path(ms_ckpt_name).stem
+                        ms_rec["milestone_checkpoint_file"] = ms_ckpt_name
+                        milestones.append(ms_rec)
+                        if ctx.rank == 0:
+                            ms_ckpt_p = paths.track_checkpoint_dir / ms_ckpt_name
+                            atomic_torch_save(ms_ckpt_p, _build_stage3_ckpt_payload("sparse_token_milestone"))
+                            _atomic_write_sha256_sidecar(ms_ckpt_p)
+                            ms_rec["milestone_checkpoint_sha256"] = sha256_file(ms_ckpt_p)
+                    else:
+                        milestones.append(ms_rec)
+                    _archive_standalone_milestone_json(ms_rec, sparse_ckpt_stem=sparse_stem)
                     _write_live_heartbeat(phase)
                     _save_rolling_latest_ckpt()
                 finally:
                     in_step_mutation = False
+                if ctx.is_distributed and crossed_ms_bucket is not None:
+                    dist.barrier()
+                if sigterm_pending:
+                    raise SystemExit(STAGE3_PREEMPT_EXIT_CODE)
+            elif crossed_ms_bucket is not None:
+                in_step_mutation = True
+                try:
+                    last_saved_ms_bucket = int(crossed_ms_bucket)
+                    ms_ckpt_name = _format_milestone_token_checkpoint_filename(
+                        int(crossed_ms_bucket) * ms_tok_interval
+                    )
+                    if ctx.rank == 0:
+                        ms_ckpt_p = paths.track_checkpoint_dir / ms_ckpt_name
+                        atomic_torch_save(ms_ckpt_p, _build_stage3_ckpt_payload("sparse_token_milestone"))
+                        _atomic_write_sha256_sidecar(ms_ckpt_p)
+                    _save_rolling_latest_ckpt()
+                finally:
+                    in_step_mutation = False
+                if ctx.is_distributed:
+                    dist.barrier()
                 if sigterm_pending:
                     raise SystemExit(STAGE3_PREEMPT_EXIT_CODE)
 
