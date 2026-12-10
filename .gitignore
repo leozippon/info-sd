@@ -33,7 +33,8 @@ build/
 *.npz
 *.npy
 
-# Untracked internal docs (only foundational-plm-theory.md and multi-mutant-plm-design.md are tracked)
+# Untracked internal docs; the exceptions below are the documents that must travel with the code
 /docs/*
 !/docs/foundational-plm-theory.md
 !/docs/multi-mutant-plm-design.md
+!/docs/ANALYSIS_CONVENTIONS.md
