@@ -15,13 +15,16 @@
 #   never used; chosen when it fits all requested workers or more workers than tmpfs would.
 # - tmpfs (/dev/shm/megacorpus_sidecar): at most half of /dev/shm's free space, and processes plus tmpfs within
 #   MEGACORPUS_BUDGET_GIB (default 400) per pod, counting 6 GiB of memory per worker (measured peak 3.6 GiB).
-#   As many workers as fit are structure workers (12 GiB each: a 4.6 GB slice extracted as it streams in, plus
+#   One worker is a heavy-staging worker when it fits (32 GiB of tmpfs scratch and a 48 GiB address-space cap,
+#   counted as 80 GiB): it alone takes sidecar_heavy_staging tasks (memory-heavy staging steps that the 8 GiB dev box
+#   cannot run, each declaring its memory and scratch), then structure slices and other tasks when none are left.
+#   As many other workers as fit are structure workers (12 GiB each: a 4.6 GB slice extracted as it streams in, plus
 #   7 GiB of work space for ~6 MB shards), taking structure slices first and other tasks when none are left; the
 #   rest take sequence chunks and shield delta screens of single shards (9 GiB each).
 #   Workers stop taking tasks if training's own /dev/shm use eats into that half.
 # Each worker is pinned to <cpu_list> at nice 19 / idle I/O priority, and every process it starts is capped at
-# MEGACORPUS_MEM_GIB (default 16; 32 for structure workers, whose Foldseek reserves more address space) of address
-# space.
+# MEGACORPUS_MEM_GIB (default 16; 32 for structure workers, whose Foldseek reserves more address space; 48 for the
+# heavy-staging worker) of address space.
 N="${1:-0}"
 CPUS="${2:-16-95}"
 LABEL="$(printf '%s' "${3:-$(hostname)}" | tr -c 'a-zA-Z0-9-' '-' | cut -c1-48)"
@@ -62,24 +65,34 @@ setsid bash -c '
       "${MEGACORPUS_CODE_BUNDLE:-_bundles/infosd_megacorpus_ingest.tar}" \
       "${MEGACORPUS_SHIELD_BUNDLE:-_bundles/shield_homolog_m500_m1000_cath42.tar}" &
   }
+  heavy_scratch=32 heavy_mem=48
   if [ "$n_disk" -ge "$N" ] || [ "$n_disk" -ge "$n_shm" ]; then
-    n=$(( N < n_disk ? N : n_disk )); base=/var/tmp/megacorpus_sidecar; min_free=$reserve; n_struct=0
+    n=$(( N < n_disk ? N : n_disk )); base=/var/tmp/megacorpus_sidecar; min_free=$reserve; n_struct=0; n_heavy=0
   else
     n=$(( N < n_shm ? N : n_shm )); base=/dev/shm/megacorpus_sidecar
+    # one worker becomes the heavy-staging worker if its tmpfs and memory fit beside n - 1 sequence workers
+    n_heavy=0
+    if [ "$n" -ge 1 ] && [ $(( shm / 2 - 2 - (n - 1) * 9 - heavy_scratch )) -ge 0 ] \
+        && [ $(( budget - 2 - (n - 1) * 15 - heavy_scratch - heavy_mem )) -ge 0 ]; then n_heavy=1; fi
+    n_rest=$(( n - n_heavy ))
     # each structure worker needs 3 GiB more tmpfs than a sequence worker (12 vs 9), within both limits
-    n_struct=$(( (shm / 2 - 2 - n * 9) / 3 )); n_mem=$(( (budget - 2 - n * 15) / 3 ))
-    n_struct=$(( n_struct < n_mem ? n_struct : n_mem )); n_struct=$(( n_struct < n ? n_struct : n ))
-    min_free=$(( shm - n_struct * 12 - (n - n_struct) * 9 - 2 ))  # the rest of /dev/shm stays with training
+    n_struct=$(( (shm / 2 - 2 - n_heavy * heavy_scratch - n_rest * 9) / 3 ))
+    n_mem=$(( (budget - 2 - n_heavy * (heavy_scratch + heavy_mem) - n_rest * 15) / 3 ))
+    n_struct=$(( n_struct < n_mem ? n_struct : n_mem )); n_struct=$(( n_struct < n_rest ? n_struct : n_rest ))
+    # the rest of /dev/shm stays with training
+    min_free=$(( shm - n_heavy * heavy_scratch - n_struct * 12 - (n_rest - n_struct) * 9 - 2 ))
   fi
   [ "$n" -gt 0 ] || { log "no room: /var/tmp free ${disk:-?} GiB, /dev/shm free ${shm:-?} GiB; inert"; exit 0; }
   mkdir -p "$base/home" || { log "cannot create $base; inert"; exit 0; }
-  log "starting $n workers in $base ($n_struct structure-first) on cpus $CPUS as $id (requested $N;" \
-    "/var/tmp free ${disk} GiB, /dev/shm free ${shm} GiB)"
+  log "starting $n workers in $base ($n_heavy heavy-staging, $n_struct structure-first) on cpus $CPUS as $id" \
+    "(requested $N; /var/tmp free ${disk} GiB, /dev/shm free ${shm} GiB)"
   if [ "$base" = /var/tmp/megacorpus_sidecar ]; then
     group "$n" q "" "$scratch" 16
   else
+    group "$n_heavy" h sidecar_heavy_staging,struct3d_foldseek_flat,named_seq_chunk,shield_delta_screen \
+      "$heavy_scratch" "$heavy_mem"
     group "$n_struct" s struct3d_foldseek_flat,named_seq_chunk,shield_delta_screen 7 32
-    group "$(( n - n_struct ))" q named_seq_chunk,shield_delta_screen 8 16
+    group "$(( n - n_heavy - n_struct ))" q named_seq_chunk,shield_delta_screen 8 16
   fi
   wait
 ' megacorpus-sidecar "$N" "$CPUS" "$LABEL" "$HERE" < /dev/null >> "$LOG_DIR/sidecar.log" 2>&1 &

@@ -14,6 +14,11 @@ Task kinds:
   named_seq_chunk          one FASTA chunk -> `stream-sequences` (Track A, or Track B complement-evicted-only)
   struct3d_foldseek_flat   one Foldseek flat-DB slice tar -> `stream-struct3d` with an explicit quality source
   shield_delta_screen      one sealed Track A shard -> `delta-screen` receipt under `shield_delta_screens/`
+  sidecar_heavy_staging    one memory-heavy staging step of `megacorpus_ingest_orchestrator.py`, which streams its
+                           inputs from the hub and stages its outputs back; the task declares `mem_gib` and
+                           `scratch_gib`, and a worker whose address-space cap or `--max-scratch-gib` is smaller fails
+                           it explicitly. Only GPU-pod sidecar workers list this kind (`megacorpus_ingest_sidecar.sh`);
+                           an empty `--task-kinds` means every other kind.
 
 Dual-track indices are not queue tasks: they read every selected shard (~40 GB for the provisional index), more
 scratch than a 4C/8G pod has, so they are built where the megacorpus root is mounted (`run_megacorpus_ingest_plan.sh
@@ -29,6 +34,8 @@ than `--code-rel`, its own; the boot script then restarts it on the new bundle.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -46,6 +53,9 @@ import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 STREAMER = REPO_ROOT / "scripts/panmodal_arena/stream_xirang_panmodal_megacorpus.py"
+ORCHESTRATOR = REPO_ROOT / "scripts/panmodal_arena/xirang/megacorpus_ingest_orchestrator.py"
+HEAVY_STAGING = "sidecar_heavy_staging"
+ORDINARY_TASK_KINDS = ("named_seq_chunk", "struct3d_foldseek_flat", "shield_delta_screen")
 TRACK_A = "zero_leakage"
 TRACK_B = "open_comparable_complement"
 LOG_UPLOAD_SEC = 300.0
@@ -63,14 +73,15 @@ class LeaseLost(RuntimeError):
 
 
 class _CountingReader:
-    """File-like wrapper that counts the bytes read through it."""
+    """File-like wrapper that counts the bytes read through it, out of `size` announced (-1: unknown)."""
 
-    def __init__(self, raw: Any) -> None:
-        self.raw, self.n = raw, 0
+    def __init__(self, raw: Any, size: int) -> None:
+        self.raw, self.size, self.n, self.at_end = raw, size, 0, False
 
     def read(self, size: int = -1) -> bytes:
         b = self.raw.read(size)
         self.n += len(b)
+        self.at_end |= not b and size != 0
         return b
 
 
@@ -121,14 +132,22 @@ class Hub:
         with urllib.request.urlopen(req, timeout=60) as resp:
             return resp.read().decode("utf-8")
 
+    @contextlib.contextmanager
+    def stream(self, rel: str) -> Iterator[_CountingReader]:
+        """Read a hub file front to back without a local copy. A stream read to its end must hold exactly the
+        announced length, so a short stream fails; a reader may also stop early (it then took what it needed)."""
+        req = urllib.request.Request(f"{self.url}/file/{urllib.parse.quote(rel)}", headers=self.headers, method="GET")
+        with urllib.request.urlopen(req, timeout=900) as resp:
+            counted = _CountingReader(resp, int(resp.headers.get("Content-Length", "-1")))
+            yield counted
+        if counted.at_end and counted.size >= 0 and counted.n != counted.size:
+            raise RuntimeError(f"Truncated hub stream {rel}: {counted.n} of {counted.size} bytes")
+
     def extract_tar(self, rel: str, dest_dir: Path) -> None:
         """Extract a tar from the hub while it streams in, so no copy of the tar itself takes scratch space; an
         unsafe member path or a short stream fails the task."""
         dest_dir.mkdir(parents=True, exist_ok=True)
-        req = urllib.request.Request(f"{self.url}/file/{urllib.parse.quote(rel)}", headers=self.headers, method="GET")
-        with urllib.request.urlopen(req, timeout=900) as resp:
-            want = int(resp.headers.get("Content-Length", "-1"))
-            counted = _CountingReader(resp)
+        with self.stream(rel) as counted:
             with tarfile.open(fileobj=counted, mode="r|") as tf:
                 for m in tf:
                     if m.name.startswith("/") or ".." in Path(m.name).parts or not (m.isfile() or m.isdir()):
@@ -136,8 +155,6 @@ class Hub:
                     tf.extract(m, dest_dir)
             while counted.read(8 << 20):  # the tar's end-of-archive padding
                 pass
-        if want >= 0 and counted.n != want:
-            raise RuntimeError(f"Truncated hub stream {rel}: {counted.n} of {want} bytes")
 
     def stage(self, rel: str, src: Path) -> None:
         size = src.stat().st_size
@@ -312,11 +329,31 @@ def run_task(args: argparse.Namespace, hub: Hub, lease: LeasedTask, task: dict[s
             hub.stage(f"{receipt_rel}.sha256", receipt.with_name(f"{receipt.name}.sha256"))
             hub.stage(receipt_rel, receipt)
 
+        elif kind == HEAVY_STAGING:
+            mem_gib, scratch_gib = float(task["mem_gib"]), float(task["scratch_gib"])
+            as_cap = resource.getrlimit(resource.RLIMIT_AS)[0]
+            if as_cap < 0 or mem_gib > as_cap / 2**30 or scratch_gib > args.max_scratch_gib:
+                raise RuntimeError(
+                    f"task needs {mem_gib:g} GiB memory and {scratch_gib:g} GiB scratch; this worker has an address-space "
+                    f"cap of {'none' if as_cap < 0 else f'{as_cap / 2**30:g} GiB'} and {args.max_scratch_gib:g} GiB scratch"
+                )
+            step, *step_args = [str(a) for a in task["argv"]]
+            lease.run(
+                [*py, str(ORCHESTRATOR), step, "--scratch-dir", str(work), "--mem-gib", str(mem_gib),
+                 "--scratch-gib", str(scratch_gib), *step_args],
+                log_p,
+            )
+
         else:
             raise ValueError(f"Unknown task kind {kind!r}")
     finally:
         shutil.rmtree(work, ignore_errors=True)
         shutil.rmtree(src, ignore_errors=True)
+
+
+def task_kinds_to_take(spec: str) -> list[str]:
+    """The kinds a worker asks the hub for: those named, or every kind but sidecar-only heavy staging."""
+    return [k.strip() for k in spec.split(",") if k.strip()] or list(ORDINARY_TASK_KINDS)
 
 
 def main() -> int:
@@ -330,7 +367,8 @@ def main() -> int:
     ap.add_argument(
         "--task-kinds",
         default="",
-        help="Comma-separated task kinds to take (e.g. named_seq_chunk where scratch is small); empty takes any.",
+        help="Comma-separated task kinds to take (e.g. named_seq_chunk where scratch is small); empty takes every kind "
+        f"but {HEAVY_STAGING}, which must be named.",
     )
     ap.add_argument("--lease-sec", type=float, default=900.0)
     ap.add_argument("--max-idle-sec", type=float, default=4 * 3600.0)
@@ -363,7 +401,7 @@ def main() -> int:
     )
     idle_since, disk_gated, code_checked = time.time(), False, 0.0
     need_gib = args.min_free_gib + args.max_scratch_gib
-    task_kinds = [k.strip() for k in str(args.task_kinds).split(",") if k.strip()]
+    task_kinds = task_kinds_to_take(args.task_kinds)
     while time.time() - idle_since < args.max_idle_sec:
         if args.code_pointer and time.time() - code_checked >= CODE_CHECK_SEC:
             code_checked = time.time()

@@ -1155,3 +1155,129 @@ def test_worker_extracts_slice_tars_from_the_stream_and_rejects_short_or_unsafe_
             hub.extract_tar("unsafe.tar", tmp_path / "unsafe")
     finally:
         srv.shutdown()
+
+
+# --------------------------------------------------------------------------- #
+# Sidecar-only heavy staging: steps stream from a real hub and stage back to it
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def staging_hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A real MegaCorpus hub over a temporary root, found through the environment as in a GPU pod."""
+    state = MegacorpusHubState(tmp_path / "root", min_free_gib=0.01, forbid_root_overlay=False, auth_token="t")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _make_hub_handler(state))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setenv("MEGACORPUS_HUB_URL", f"http://127.0.0.1:{srv.server_address[1]}")
+    monkeypatch.setenv("MEGACORPUS_HUB_TOKEN", "t")
+    yield state.root
+    srv.shutdown()
+
+
+def _write_flat_db(prefix: Path, entries: dict[int, bytes], dbtype: int | None, *, reverse_data: bool = False) -> None:
+    """An MMseqs2 flat DB with a key-sorted index; `reverse_data` stores the data out of key order."""
+    data, offs = b"", {}
+    for k in sorted(entries, reverse=reverse_data):
+        offs[k] = len(data)
+        data += entries[k]
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    prefix.write_bytes(data)
+    Path(f"{prefix}.index").write_text("".join(f"{k}\t{offs[k]}\t{len(entries[k])}\n" for k in sorted(entries)))
+    if dbtype is not None:
+        Path(f"{prefix}.dbtype").write_bytes(dbtype.to_bytes(4, "little"))
+
+
+def _esmatlas_fixture(root: Path, *, reverse_ca: bool = False) -> list[str]:
+    """Six ESM Atlas entries of which keys 0, 3, 4, 5 pass pLDDT >= 70 and pTM >= 0.70; returns the step argv."""
+    prefix = root / "_staging/pod_slices/_esm/hq"
+    seqs = {k: "ACDEFGHIKL" * (k + 1) for k in range(6)}
+    _write_flat_db(prefix, {k: f"{s}\n\0".encode() for k, s in seqs.items()}, 0)
+    _write_flat_db(Path(f"{prefix}_ss"), {k: f"{s.lower()}\n\0".encode() for k, s in seqs.items()}, 0)
+    _write_flat_db(Path(f"{prefix}_ca"), {k: bytes([k]) * 12 * len(s) for k, s in seqs.items()}, 101, reverse_data=reverse_ca)
+    _write_flat_db(Path(f"{prefix}_h"), {k: f"MGYP{100 + k:012d} x\n\0".encode() for k in seqs}, 12)
+    pq.write_table(
+        pa.table({"id": [f"MGYP{100 + k:012d}" for k in range(6)], "ptm": [0.9, 0.5, 0.9, 0.9, 0.9, 0.8],
+                  "plddt": [0.9, 0.9, 0.6, 0.9, 0.9, 0.75]}),
+        root / "_staging/meta.parquet",
+    )
+    return ["slice-esmatlas-db", "--db-prefix", "_staging/pod_slices/_esm/hq", "--tag-prefix", "esm", "--n-slices", "2",
+            "--min-len", "1", "--quality-parquet", "_staging/meta.parquet"]
+
+
+def test_heavy_staging_runs_only_in_sidecar_workers_and_stages_esmatlas_slices(
+    staging_hub: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    import json
+
+    from scripts.panmodal_arena.xirang import megacorpus_ingest_orchestrator as orch
+    from scripts.panmodal_arena.xirang import megacorpus_ingest_worker as worker
+
+    root = staging_hub
+    step = _esmatlas_fixture(root)
+    orch.cmd_enqueue_heavy_staging(orch.build_parser().parse_args(
+        ["--megacorpus-root", str(root), "enqueue-heavy-staging", "--task-id", "stage_esm", "--priority", "1",
+         "--mem-gib", "4", "--scratch-gib", "1", *step]))
+    hub = worker.Hub(os.environ["MEGACORPUS_HUB_URL"], "t")
+    # a worker without an explicit kind list (CPU pods) never takes it; a sidecar heavy-staging worker does
+    assert hub.post_json("/work_pop/cpu", {"kinds": worker.task_kinds_to_take("")})[1]["task"] is None
+    task = hub.post_json("/work_pop/sc", {"kinds": worker.task_kinds_to_take("sidecar_heavy_staging")})[1]["task"]
+    assert task["kind"] == "sidecar_heavy_staging" and task["argv"] == step
+
+    monkeypatch.setattr(worker.resource, "getrlimit", lambda _: (8 << 30, 8 << 30))
+    lease = worker.LeasedTask(hub, "sc", task, 900.0)
+    small = argparse.Namespace(scratch=tmp_path / "scratch", max_scratch_gib=0.5)
+    with pytest.raises(RuntimeError, match="task needs 4 GiB memory and 1 GiB scratch"):
+        worker.run_task(small, hub, lease, task, tmp_path / "w.log")
+    fits = argparse.Namespace(scratch=tmp_path / "scratch", max_scratch_gib=2.0)
+    try:
+        worker.run_task(fits, hub, lease, task, tmp_path / "w.log")
+    except RuntimeError:
+        print((tmp_path / "w.log").read_text())
+        raise
+    assert lease.ack(True) == 200
+
+    out = root / "_staging/pod_slices"
+    for s_i, keys in ((0, (0, 3)), (1, (4, 5))):
+        sdir = out / f"esm_s{s_i:03d}"
+        assert (sdir / f"esm_s{s_i:03d}").read_bytes() == b"".join(f"{'ACDEFGHIKL' * (k + 1)}\n\0".encode() for k in keys)
+        assert (sdir / f"esm_s{s_i:03d}_ca").read_bytes() == b"".join(bytes([k]) * 120 * (k + 1) for k in keys)
+        assert [ln.split("\t")[0] for ln in (sdir / f"esm_s{s_i:03d}_h.index").read_text().splitlines()] == [str(k) for k in keys]
+        assert (sdir / f"esm_s{s_i:03d}_ca.dbtype").read_bytes() == (101).to_bytes(4, "little")
+        assert [ln.split("\t")[0] for ln in (sdir / "entry_quality.tsv").read_text().splitlines()] == [
+            f"MGYP{100 + k:012d}" for k in keys]
+    assert json.loads((out / "esm_2slices.done").read_text())["n_entries"] == 4
+    # downstream structure tasks are enqueued from the staged slices exactly as before
+    orch.cmd_enqueue_foldseek_slices(orch.build_parser().parse_args(
+        ["--megacorpus-root", str(root), "enqueue-foldseek-slices", "--tag-prefix", "esm", "--source-tag", "fs_esm",
+         "--quality", "per_entry_quality_tsv", "--priority", "6"]))
+    s3d = json.loads((root / "_work_queue/pending/s3d_esm_s001.json").read_text())
+    assert len(s3d["slice_files"]) == 12 and s3d["quality_rel"] == "_staging/pod_slices/esm_s001/entry_quality.tsv"
+
+
+def test_heavy_staging_fails_fast_on_unstreamable_data_small_budgets_and_dev_box_steps(
+    staging_hub: Path, tmp_path: Path
+) -> None:
+    from scripts.panmodal_arena.xirang import megacorpus_ingest_orchestrator as orch
+
+    root = staging_hub
+    step = _esmatlas_fixture(root, reverse_ca=True)
+
+    def _run(mem_gib: str, scratch_gib: str) -> None:
+        d = tmp_path / f"scratch_{mem_gib}_{scratch_gib}"
+        d.mkdir()
+        args = orch.build_parser().parse_args([*step, "--scratch-dir", str(d), "--mem-gib", mem_gib, "--scratch-gib", scratch_gib])
+        args.func(args)
+
+    with pytest.raises(RuntimeError, match="needs .* GiB, more than the declared 1e-06 GiB"):
+        _run("1e-06", "1")
+    with pytest.raises(RuntimeError, match="_ca data are not stored in key order"):
+        _run("4", "1")
+    assert not list((root / "_staging/pod_slices").glob("esm_s*"))
+    _esmatlas_fixture(root)
+    with pytest.raises(RuntimeError, match="meta.parquet needs .* more than the declared 1e-06 GiB"):
+        _run("4", "1e-06")
+    with pytest.raises(ValueError, match="'quarantine' is not a heavy staging step"):
+        orch.cmd_enqueue_heavy_staging(orch.build_parser().parse_args(
+            ["--megacorpus-root", str(root), "enqueue-heavy-staging", "--task-id", "x", "--priority", "1",
+             "--mem-gib", "1", "--scratch-gib", "1", "quarantine", "--reason", "r"]))

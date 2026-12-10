@@ -2,12 +2,14 @@
 # The MegaCorpus ingestion plan, in priority order (lower runs first), as run on the dev box.
 # Usage: run_megacorpus_ingest_plan.sh <step> <code_dir> <megacorpus_root>
 #   queue      enqueue delta screens, UniRef, JGI and AFDB50 (idempotent)
+#   queue-staged     enqueue the work on outputs of heavy staging tasks once they exist (idempotent; re-run)
 #   index        build a dual-track index here; two more args: <index_dir> <tags> (provisional: "$PROVISIONAL_A,$PROVISIONAL_B")
-#   stage-local      MGnify chunking (resumable), then ESM Atlas slicing + enqueue      (run detached)
+#   stage-local      enqueue ESM Atlas slicing as a heavy staging task, then MGnify chunking (resumable)
 #   stage-colabfold  ColabFoldDB download (via $PROXY_URL), extraction, chunking         (run detached)
 #   stage-bfd        BFD download (via $PROXY_URL) and streaming chunking               (run detached)
-# Staging runs at low CPU priority so the hub on the same box stays responsive. Raw sources are never
-# deleted; every step fails fast and is safe to re-run (downloads and chunking resume).
+# Staging runs at low CPU priority so the hub on the same box stays responsive. Memory-heavy steps run as
+# sidecar_heavy_staging tasks in GPU-pod sidecars, never here. Raw sources are never deleted; every step fails fast and
+# is safe to re-run (downloads and chunking resume).
 set -euo pipefail
 STEP="${1:?step}"
 CODE="${2:?code dir}"
@@ -38,15 +40,21 @@ queue)
   "${O[@]}" enqueue-foldseek-slices --tag-prefix afdb50 --source-tag foldseek_afdb50 --quality afdb_cluster_rep_plddt \
     --quality-rel _staging/afdb_clu_v6_reps.tsv.gz --min-plddt 0 --parts 8 --priority 5
   ;;
+queue-staged)
+  if [ -f "$ROOT/_staging/pod_slices/esmatlas30_hq_144slices.done" ]; then
+    "${O[@]}" enqueue-foldseek-slices --tag-prefix esmatlas30_hq --source-tag foldseek_esmatlas_hq \
+      --quality per_entry_quality_tsv --min-plddt 70 --min-ptm 0.70 --parts 2 --priority 6
+  fi
+  ;;
 stage-local)
+  # peak memory about 8 GiB for 37M entries; scratch holds the metadata parquet, then one slice (it gates a source: first)
+  "${O[@]}" enqueue-heavy-staging --task-id stage_esmatlas30_hq_slices --priority 1 --mem-gib 16 --scratch-gib 30 \
+    slice-esmatlas-db --db-prefix _staging/pod_slices/_esmatlas30_extracted/highquality_clust30 \
+    --tag-prefix esmatlas30_hq --n-slices 144 --quality-parquet _staging/esmatlas_metadata/metadata-rc2.parquet \
+    --min-plddt 70 --min-ptm 0.70
   # MGnify records are the representatives of MGnify's own protein clustering (no member cluster ids)
   "${O[@]}" chunk-fasta --source-tag mgnify_proteins --source "$ROOT/_staging/_raw_protected/mgy_clusters.fa.gz" \
     --split-fasta-fragments --source-records cluster_representatives --priority 40
-  "${O[@]}" slice-esmatlas-db --db-prefix "$ROOT/_staging/pod_slices/_esmatlas30_extracted/highquality_clust30" \
-    --tag-prefix esmatlas30_hq --n-slices 144 --quality-parquet "$ROOT/_staging/esmatlas_metadata/metadata-rc2.parquet" \
-    --min-plddt 70 --min-ptm 0.70
-  "${O[@]}" enqueue-foldseek-slices --tag-prefix esmatlas30_hq --source-tag foldseek_esmatlas_hq \
-    --quality per_entry_quality_tsv --min-plddt 70 --min-ptm 0.70 --parts 2 --priority 6
   ;;
 stage-colabfold)
   SRC="$ROOT/_staging/seq_sources"

@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
-"""Stage sources and manage the leased work queue of the Xirang MegaCorpus ingestion (runs on the dev box).
+"""Stage sources and manage the leased work queue of the Xirang MegaCorpus ingestion.
 
-Every step is an explicit one-shot subcommand over `--megacorpus-root` (the shared-storage root the hub serves), so
-nothing long-lived holds file descriptors and every step is resumable. No subcommand ever deletes a raw source, a
-shard or an index: superseded shards and task files are moved into `_quarantine/<reason>/` with a JSONL ledger.
+Queue and bookkeeping subcommands run on the dev box over `--megacorpus-root` (the shared-storage root the hub
+serves). Each is an explicit one-shot step, so nothing long-lived holds file descriptors and every step is resumable.
+No subcommand ever deletes a raw source, a shard or an index: superseded shards and task files are moved into
+`_quarantine/<reason>/` with a JSONL ledger.
 
   quarantine            move shards whose source_tag matches a regex (and matching done-task markers) aside
   retire-legacy-queue   move pending/failed (and, with no live workers, running) legacy task files aside
   chunk-fasta           resumable FASTA / MMseqs2-DB / A3M-tar -> `<tag>_chunkNNNN.fa.gz` chunks + tasks; cluster
                         members carry their source cluster id as an `SC=<int>` header token
   enqueue-seq-chunks    (re-)enqueue tasks for existing chunks
-  slice-esmatlas-db     contiguous-range ESM Atlas Foldseek slicer (8 open files) + per-slice quality TSVs
   enqueue-foldseek-slices  enqueue struct3d tasks for slice tars or slice directories
   enqueue-delta-screens enqueue delta screens for Track A shards sealed against a predecessor shield
+  enqueue-heavy-staging enqueue one memory-heavy staging step below as a `sidecar_heavy_staging` task
   progress-log          append one compact progress line every `--interval-sec` (run as one background process)
+
+Memory-heavy staging steps run only inside GPU-pod sidecar workers (`megacorpus_ingest_worker.py`), which have the
+memory the 8 GiB dev box lacks but no shared-storage mount: they read every input as a stream from the hub and stage
+every output back through it under the same names, so downstream steps consume them unchanged. The worker passes
+`--scratch-dir` and the task's declared `--mem-gib` / `--scratch-gib`; each step states its peak memory and fails
+before allocating it when the declared budget is smaller. The hub address and token come from the environment.
+
+  slice-esmatlas-db     ESM Atlas high-confidence selection + contiguous-range Foldseek slices + quality TSVs
 
 Task ids keep the legacy `seq_<tag>_<trk4>_cNNNN` / `s3d_<prefix>_sNNN` forms so completed tasks are recognised.
 Lower `priority` runs first (hub `pop_task` order).
@@ -23,6 +32,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
+import contextlib
 from datetime import datetime, timezone
 import gzip
 import json
@@ -49,6 +59,7 @@ from scripts.panmodal_arena.stream_xirang_panmodal_megacorpus import (  # noqa: 
     _parse_a3m_entry,
     iter_a3m_ffdata_stream_entries,
 )
+from scripts.panmodal_arena.xirang.megacorpus_ingest_worker import HEAVY_STAGING, Hub  # noqa: E402
 from src.infosd.panmodal_arena.dual_track_index import (  # noqa: E402
     SEQ_BASE_DIRNAME,
     SEQ_COMPLEMENT_DIRNAME,
@@ -94,6 +105,57 @@ class Queue:
         tmp.write_text(json.dumps(doc, indent=2, sort_keys=True), encoding="utf-8")
         os.replace(tmp, self.q / "pending" / f"{task_id}.json")
         return True
+
+
+def _hub() -> Hub:
+    return Hub(os.environ["MEGACORPUS_HUB_URL"], os.environ["MEGACORPUS_HUB_TOKEN"])
+
+
+def _require_budget(what: str, need_bytes: float, budget_gib: float) -> None:
+    if need_bytes > budget_gib * 2**30:
+        raise RuntimeError(f"{what} needs {need_bytes / 2**30:.1f} GiB, more than the declared {budget_gib:g} GiB")
+
+
+def _read_exact(fh: Any, n: int, name: str) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        b = fh.read(n - len(buf))
+        if not b:
+            raise RuntimeError(f"{name} ended {n - len(buf)} bytes short of an entry")
+        buf += b
+    return bytes(buf)
+
+
+class _ForwardReader:
+    """Entries of a streamed MMseqs2 data file, read in increasing offset order; the bytes between them are skipped."""
+
+    def __init__(self, fh: Any, name: str) -> None:
+        self.fh, self.name, self.pos = fh, name, 0
+
+    def read_at(self, off: int, n: int) -> bytes:
+        if off < self.pos:
+            raise RuntimeError(f"{self.name}: an entry at byte {off} lies before byte {self.pos}; the data are not "
+                               "stored in index order, which streaming needs")
+        while self.pos < off:
+            b = self.fh.read(min(off - self.pos, 8 << 20))
+            if not b:
+                raise RuntimeError(f"{self.name} ended at byte {self.pos}, before an entry at byte {off}")
+            self.pos += len(b)
+        self.pos += n
+        return _read_exact(self.fh, n, self.name)
+
+
+def _read_all(hub: Hub, rel: str) -> bytes:
+    with hub.stream(rel) as fh:
+        return b"".join(iter(lambda: fh.read(8 << 20), b""))
+
+
+def _fetch_within(hub: Hub, rel: str, dest: Path, budget_gib: float) -> Path:
+    """Copy a hub file into scratch once its announced size fits the task's scratch budget."""
+    with hub.stream(rel) as fh, dest.open("wb") as out:
+        _require_budget(rel, fh.size, budget_gib)
+        shutil.copyfileobj(fh, out, 8 << 20)
+    return dest
 
 
 def _quarantine_move(root: Path, reason: str, rel: str, ledger_extra: dict[str, Any]) -> None:
@@ -203,7 +265,8 @@ def _load_mmseqs_cluster_of(
     Read in data order, one group of whole entries at a time, with vectorized parsing; a member listed by several
     clusters keeps the first, and the count of such members is returned with the other statistics.
     """
-    idx = _load_index_columns(Path(f"{membership_db}.index"))
+    with Path(f"{membership_db}.index").open("rb") as idx_fh:
+        idx = _load_index_columns(idx_fh)
     idx = idx[np.argsort(idx[:, 1], kind="stable")]
     if int(idx[:, 0].max()) >= NO_SOURCE_CLUSTER:
         raise RuntimeError(f"{membership_db}: cluster keys do not fit uint32")
@@ -408,22 +471,14 @@ def cmd_enqueue_seq_chunks(args: argparse.Namespace) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _iter_index(path: Path) -> Iterator[tuple[int, int, int]]:
-    with path.open("r", encoding="utf-8") as fh:
-        for ln in fh:
-            k, off, ln_b = ln.split("\t")
-            yield int(k), int(off), int(ln_b)
-
-
-def _load_index_columns(path: Path, block: int = 64 << 20) -> np.ndarray:
-    """Parse an MMseqs2 `.index` (key, offset, length) into an int64[N, 3] array in bounded memory."""
+def _load_index_columns(fh: Any, block: int = 64 << 20) -> np.ndarray:
+    """Parse an MMseqs2 `.index` (key, offset, length) read from a binary stream into an int64[N, 3] array."""
     parts, carry = [], b""
-    with path.open("rb") as fh:
-        while blk := fh.read(block):
-            blk = carry + blk
-            cut = blk.rfind(b"\n") + 1
-            carry = blk[cut:]
-            parts.append(np.array(blk[:cut].split(), dtype=np.int64).reshape(-1, 3))
+    while blk := fh.read(block):
+        blk = carry + blk
+        cut = blk.rfind(b"\n") + 1
+        carry = blk[cut:]
+        parts.append(np.array(blk[:cut].split(), dtype=np.int64).reshape(-1, 3))
     if carry.strip():
         parts.append(np.array(carry.split(), dtype=np.int64).reshape(-1, 3))
     return np.concatenate(parts)
@@ -455,84 +510,102 @@ def _load_esmatlas_quality(parquet_p: Path, want: np.ndarray) -> tuple[np.ndarra
     return plddt, ptm
 
 
+def _mgyp_ids(blk: bytes) -> np.ndarray:
+    return np.array(re.findall(rb"MGYP(\d{12})", blk), dtype="S12").astype(np.int64)
+
+
+ESMATLAS_BYTES_PER_ENTRY = 200  # four index arrays (96 B), MGYP ids, metadata join and selection arrays
+
+
 def cmd_slice_esmatlas_db(args: argparse.Namespace) -> None:
     """Slice the ESM Atlas high-quality Foldseek DB into contiguous key ranges, keeping only entries whose own
-    metadata row passes `pLDDT >= --min-plddt` and `pTM >= --min-ptm`, and write each slice's quality TSV."""
-    db = args.db_prefix
-    out_root = args.megacorpus_root / "_staging/pod_slices"
-    done = out_root / f"{args.tag_prefix}_{args.n_slices}slices.done"
-    if done.is_file():
-        raise RuntimeError(f"{done} exists; slices already written")
-    seq_idx = _load_index_columns(Path(f"{db}.index"))
-    h_idx = _load_index_columns(Path(f"{db}_h.index"))
-    if not (np.array_equal(seq_idx[:, 0], h_idx[:, 0]) and np.all(np.diff(h_idx[:, 0]) > 0)):
-        raise RuntimeError(f"{db}.index and {db}_h.index keys differ or are unsorted")
-    if not np.all(np.diff(h_idx[:, 1]) > 0):
-        raise RuntimeError(f"{db}_h data is not stored in key order")
-    nums = []
-    carry = b""
-    with Path(f"{db}_h").open("rb") as fh:
+    metadata row passes `pLDDT >= --min-plddt` and `pTM >= --min-ptm`, and write each slice's quality TSV.
+
+    Each DB file is streamed once, front to back, so all four data files must be stored in key order (checked before
+    anything is written). Peak memory is `ESMATLAS_BYTES_PER_ENTRY` per DB entry plus 1 GiB (about 8 GiB for 37M
+    entries); scratch holds the metadata parquet, then one slice at a time. Both are checked against the declared
+    budgets before they are used.
+    """
+    hub, db, scratch = _hub(), args.db_prefix, args.scratch_dir
+    out_rel = "_staging/pod_slices"
+    done_rel = f"{out_rel}/{args.tag_prefix}_{args.n_slices}slices.done"
+    if hub.exists(done_rel):
+        raise RuntimeError(f"{done_rel} exists; slices already written")
+    idx: dict[str, np.ndarray] = {}
+    for s in FOLDSEEK_SUFFIXES:
+        with hub.stream(f"{db}{s}.index") as fh:
+            idx[s] = _load_index_columns(fh)
+        if s == "":
+            n_db = idx[s].shape[0]
+            _require_budget(f"{db} ({n_db:,} entries)", ESMATLAS_BYTES_PER_ENTRY * n_db + 2**30, args.mem_gib)
+    keys = idx[""][:, 0]
+    if not np.all(np.diff(keys) > 0):
+        raise RuntimeError(f"{db}.index keys are not strictly increasing")
+    for s, a in idx.items():
+        if not np.array_equal(a[:, 0], keys):
+            raise RuntimeError(f"{db}{s}.index keys differ from {db}.index")
+        if not np.all(np.diff(a[:, 1]) > 0):
+            raise RuntimeError(f"{db}{s} data are not stored in key order, which streaming needs")
+    parts, carry = [], b""
+    with hub.stream(f"{db}_h") as fh:
         while blk := fh.read(64 << 20):
             blk = carry + blk
             cut = blk.rfind(b"\n") + 1  # headers end in "\n\0": never split one across two blocks
             carry = blk[cut:]
-            nums.extend(int(m) for m in re.findall(rb"MGYP(\d{12})", blk[:cut]))
-    nums.extend(int(m) for m in re.findall(rb"MGYP(\d{12})", carry))
-    ids = np.asarray(nums, dtype=np.int64)
-    del nums
-    if ids.size != h_idx.shape[0]:
-        raise RuntimeError(f"Parsed {ids.size:,} MGYP ids from {db}_h for {h_idx.shape[0]:,} index entries")
+            parts.append(_mgyp_ids(blk[:cut]))
+    ids = np.concatenate([*parts, _mgyp_ids(carry)])
+    del parts
+    if ids.size != n_db:
+        raise RuntimeError(f"Parsed {ids.size:,} MGYP ids from {db}_h for {n_db:,} index entries")
     want = np.unique(ids)
-    plddt_u, ptm_u = _load_esmatlas_quality(args.quality_parquet, want)
+    parquet = _fetch_within(hub, args.quality_parquet, scratch / "quality.parquet", args.scratch_gib)
+    plddt_u, ptm_u = _load_esmatlas_quality(parquet, want)
+    parquet.unlink()
     pos = np.searchsorted(want, ids)
     plddt, ptm = plddt_u[pos], ptm_u[pos]
-    seq_len = seq_idx[:, 2] - 2  # stored residues + "\n\0"
+    del want, plddt_u, ptm_u, pos
+    seq_len = idx[""][:, 2] - 2  # stored residues + "\n\0"
     keep = (seq_len >= args.min_len) & (seq_len <= args.max_len) & (plddt >= args.min_plddt) & (ptm >= args.min_ptm)
-    keys = h_idx[keep, 0]
-    n = int(keys.size)
-    log(f"{args.tag_prefix}: {h_idx.shape[0]:,} entries; {int(np.isnan(plddt).sum()):,} without metadata; "
+    sel = np.flatnonzero(keep)
+    n = int(sel.size)
+    log(f"{args.tag_prefix}: {n_db:,} entries; {int(np.isnan(plddt).sum()):,} without metadata; "
         f"{n:,} pass length + pLDDT>={args.min_plddt} + pTM>={args.min_ptm} -> {args.n_slices} slices")
     if n == 0:
         raise RuntimeError(f"0 eligible entries in {db}")
-    sel_ids, sel_plddt, sel_ptm = ids[keep], plddt[keep], ptm[keep]
-    del seq_idx, h_idx, ids, plddt, ptm, pos
+    sel_ids, sel_plddt, sel_ptm = ids[sel], plddt[sel], ptm[sel]
+    del ids, plddt, ptm, seq_len, keep
     bounds = [n * i // args.n_slices for i in range(args.n_slices + 1)]
+    # a slice in scratch: its entries in four data files, plus four index lines and one quality line per entry
+    entry_bytes = np.concatenate([[0], np.cumsum(sum(a[sel, 2] for a in idx.values()) + 200)])
+    _require_budget("the largest slice", max(int(entry_bytes[b1] - entry_bytes[b0]) for b0, b1 in zip(bounds, bounds[1:])),
+                    args.scratch_gib)
+    dbtypes = {s: _read_all(hub, f"{db}{s}.dbtype") for s in FOLDSEEK_SUFFIXES}
 
-    idx_iters = {s: _iter_index(Path(f"{db}{s}.index")) for s in FOLDSEEK_SUFFIXES}
-    cur = {s: next(it, None) for s, it in idx_iters.items()}
-    data = {s: Path(f"{db}{s}").open("rb") for s in FOLDSEEK_SUFFIXES}
-    try:
+    with contextlib.ExitStack() as streams:
+        data = {s: _ForwardReader(streams.enter_context(hub.stream(f"{db}{s}")), f"{db}{s}") for s in FOLDSEEK_SUFFIXES}
         for s_i in range(args.n_slices):
-            sdir = out_root / f"{args.tag_prefix}_s{s_i:03d}"
-            shutil.rmtree(sdir, ignore_errors=True)
-            sdir.mkdir(parents=True)
-            pn = sdir / f"{args.tag_prefix}_s{s_i:03d}"
-            outs = {s: (Path(f"{pn}{s}").open("wb"), Path(f"{pn}{s}.index").open("w"), [0]) for s in FOLDSEEK_SUFFIXES}
+            name = f"{args.tag_prefix}_s{s_i:03d}"
+            sdir = scratch / name
+            sdir.mkdir()
+            rows = sel[bounds[s_i] : bounds[s_i + 1]]
             for s in FOLDSEEK_SUFFIXES:
-                shutil.copyfile(f"{db}{s}.dbtype", f"{pn}{s}.dbtype")
+                (sdir / f"{name}{s}.dbtype").write_bytes(dbtypes[s])
+                with (sdir / f"{name}{s}").open("wb") as d_fh, (sdir / f"{name}{s}.index").open("w") as i_fh:
+                    o = 0
+                    for k, off, ln in idx[s][rows].tolist():
+                        d_fh.write(data[s].read_at(off, ln))
+                        i_fh.write(f"{k}\t{o}\t{ln}\n")
+                        o += ln
             with (sdir / "entry_quality.tsv").open("w", encoding="utf-8") as q_fh:
                 for j in range(bounds[s_i], bounds[s_i + 1]):
-                    k = int(keys[j])
-                    for s in FOLDSEEK_SUFFIXES:
-                        while cur[s] is not None and cur[s][0] < k:
-                            cur[s] = next(idx_iters[s], None)
-                        if cur[s] is None or cur[s][0] != k:
-                            raise RuntimeError(f"Key {k} missing from {db}{s}.index")
-                        _, off, ln = cur[s]
-                        data[s].seek(off)
-                        d_fh, i_fh, o = outs[s]
-                        d_fh.write(data[s].read(ln))
-                        i_fh.write(f"{k}\t{o[0]}\t{ln}\n")
-                        o[0] += ln
                     q_fh.write(f"MGYP{int(sel_ids[j]):012d}\t{sel_plddt[j]:.3f}\t{sel_ptm[j]:.4f}\n")
-            for d_fh, i_fh, _ in outs.values():
-                d_fh.close()
-                i_fh.close()
-            log(f"{args.tag_prefix}: slice {s_i:03d} written ({bounds[s_i + 1] - bounds[s_i]:,} entries)")
-    finally:
-        for fh in data.values():
-            fh.close()
+            for f in sorted(sdir.iterdir()):
+                hub.stage(f"{out_rel}/{name}/{f.name}", f)
+            shutil.rmtree(sdir)
+            log(f"{args.tag_prefix}: slice {s_i:03d} staged ({rows.size:,} entries)")
+    done = scratch / "slices.done"
     done.write_text(json.dumps({"n_entries": n, "n_slices": args.n_slices, "finished_utc": _now()}) + "\n")
+    hub.stage(done_rel, done)
 
 
 def cmd_enqueue_foldseek_slices(args: argparse.Namespace) -> None:
@@ -618,6 +691,22 @@ def cmd_enqueue_delta_screens(args: argparse.Namespace) -> None:
     log(f"enqueued {n} delta-screen tasks")
 
 
+HEAVY_STEPS = ("slice-esmatlas-db",)
+
+
+def cmd_enqueue_heavy_staging(args: argparse.Namespace) -> None:
+    """Enqueue one hub-side staging step with its declared memory and scratch; its arguments are checked here."""
+    step, *step_args = args.step_argv or [""]
+    if step not in HEAVY_STEPS:
+        raise ValueError(f"{step!r} is not a heavy staging step ({', '.join(HEAVY_STEPS)})")
+    build_parser().parse_args([step, "--scratch-dir", ".", "--mem-gib", str(args.mem_gib),
+                               "--scratch-gib", str(args.scratch_gib), *step_args])
+    payload = {"kind": HEAVY_STAGING, "source_tag": step, "argv": [step, *step_args],
+               "mem_gib": args.mem_gib, "scratch_gib": args.scratch_gib}
+    new = Queue(args.megacorpus_root).enqueue(args.task_id, payload, priority=args.priority)
+    log(f"{args.task_id}: {'enqueued' if new else 'already queued or done'}")
+
+
 # --------------------------------------------------------------------------- #
 # Progress log
 # --------------------------------------------------------------------------- #
@@ -660,8 +749,12 @@ def cmd_progress_log(args: argparse.Namespace) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--megacorpus-root", type=Path, required=True)
+    p.add_argument("--megacorpus-root", type=Path, default=None, help="Required by every dev-box subcommand.")
     sub = p.add_subparsers(dest="cmd", required=True)
+    heavy = argparse.ArgumentParser(add_help=False)  # given by the worker that runs a heavy step
+    heavy.add_argument("--scratch-dir", type=Path, required=True)
+    heavy.add_argument("--mem-gib", type=float, required=True)
+    heavy.add_argument("--scratch-gib", type=float, required=True)
 
     def _csv(v: str) -> list[str]:
         return [t for t in v.split(",") if t]
@@ -700,13 +793,13 @@ def build_parser() -> argparse.ArgumentParser:
             c.add_argument("--records-per-chunk", type=int, default=1_200_000)
         c.set_defaults(func=func)
 
-    s = sub.add_parser("slice-esmatlas-db")
-    s.add_argument("--db-prefix", type=Path, required=True)
+    s = sub.add_parser("slice-esmatlas-db", parents=[heavy])
+    s.add_argument("--db-prefix", required=True, help="Hub path of the Foldseek DB prefix.")
     s.add_argument("--tag-prefix", required=True)
     s.add_argument("--n-slices", type=int, required=True)
     s.add_argument("--min-len", type=int, default=50)
     s.add_argument("--max-len", type=int, default=1024)
-    s.add_argument("--quality-parquet", type=Path, required=True, help="ESM Atlas metadata parquet (id, ptm, plddt).")
+    s.add_argument("--quality-parquet", required=True, help="Hub path of the ESM Atlas metadata parquet (id, ptm, plddt).")
     s.add_argument("--min-plddt", type=float, default=70.0)
     s.add_argument("--min-ptm", type=float, default=0.70)
     s.set_defaults(func=cmd_slice_esmatlas_db)
@@ -729,6 +822,14 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--priority", type=int, required=True)
     d.set_defaults(func=cmd_enqueue_delta_screens)
 
+    h = sub.add_parser("enqueue-heavy-staging", help="Enqueue a heavy staging step for GPU-pod sidecar workers.")
+    h.add_argument("--task-id", required=True)
+    h.add_argument("--priority", type=int, required=True)
+    h.add_argument("--mem-gib", type=float, required=True, help="Address space the step needs.")
+    h.add_argument("--scratch-gib", type=float, required=True, help="Scratch the step needs.")
+    h.add_argument("step_argv", nargs=argparse.REMAINDER, help="The step and its arguments.")
+    h.set_defaults(func=cmd_enqueue_heavy_staging)
+
     pl = sub.add_parser("progress-log")
     pl.add_argument("--log", type=Path, required=True)
     pl.add_argument("--interval-sec", type=float, default=600.0)
@@ -739,7 +840,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
-    args.megacorpus_root = args.megacorpus_root.resolve()
+    if args.cmd not in HEAVY_STEPS:
+        if args.megacorpus_root is None:
+            raise SystemExit(f"{args.cmd} needs --megacorpus-root")
+        args.megacorpus_root = args.megacorpus_root.resolve()
     args.func(args)
     return 0
 
