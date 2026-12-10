@@ -17,7 +17,7 @@ Per node, the boot:
      `<run_dir>/control/` (`trigger_wsd_bifurcation.json`, `stop_and_checkpoint.json`) into the trainer output root;
   4. trains epoch by epoch, each epoch on the corpus shards its plan names (`epoch_shard_plan.py` holds the contract
      with the trainer). Node 0 (`lead_epochs`) takes the epoch from its rolling checkpoint's data cursor (0 without
-     one), computes the plan from the launch spec's `epoch_plan`, frees, stages and verifies the shards from the hub
+     one), computes the plan from the launch spec's `seed` and `epoch_plan`, frees, stages and verifies the shards from the hub
      (`stage_epoch_shards.py`) and publishes the epoch on its relay with the plan's and the checkpoint's digests. The
      other nodes (`follow_epochs`) copy node 0's checkpoint, compute the same plan, stage it from the relay and report
      back, and every node then runs `torchrun` with `--epoch-plan-json`. When the trainer exits 0 leaving an
@@ -525,15 +525,12 @@ class NodeContext:
         self.stop = threading.Event()
         self.threads: list[threading.Thread] = []
         self.env: dict[str, str] = {}
-        self.verify_shard = None
 
     def stage(self) -> None:
         spec, hub = self.spec, self.hub
         hub.untar_file(spec.get("pydeps_tar", "_bundles/pydeps_cp311.tar"), SHM_ROOT / "deps")
-        sys.path[:0] = [str(REPO_DIR), str(SHM_ROOT / "deps")]  # the trainer's import path, for its epoch contract
-        from src.infosd.panmodal_arena.dual_track_index import verify_staged_shard
-
-        self.verify_shard = verify_staged_shard
+        # The trainer's import path: the epoch contract (plan, shard check, checkpoint epoch) is imported from there
+        sys.path[:0] = [str(REPO_DIR), str(SHM_ROOT / "deps")]
         hub.untar_file(spec.get("ibverbs_tar", "_bundles/ibverbs_focal.tar"), SHM_ROOT / "ib")
         self.epoch_plan_path.write_text(json.dumps(spec["epoch_plan"]), "utf-8")
         if self.node_rank == 0:
@@ -592,11 +589,11 @@ class NodeContext:
         A peer passes the plan digest node 0 published and fails before fetching anything if its own plan differs."""
         from scripts.panmodal_arena.xirang import stage_epoch_shards as stager
 
-        plan, entries = stager.epoch_plan(self.index_path, self.spec["epoch_plan"], epoch)
+        plan, entries = stager.epoch_plan(self.index_path, self.spec["seed"], self.spec["epoch_plan"], epoch)
         if expected_plan_sha256 is not None and plan["plan_sha256"] != expected_plan_sha256:
             raise RuntimeError(f"node {self.node_rank} computes plan {plan['plan_sha256']} for epoch {epoch}, "
                                f"node 0 staged plan {expected_plan_sha256}")
-        rec = stager.stage_planned_shards(source, entries, self.corpus_dir, verify=self.verify_shard)
+        rec = stager.stage_planned_shards(source, entries, self.corpus_dir)
         record = {
             "epoch": int(epoch), "node": self.node_rank, "source": "hub" if self.node_rank == 0 else "relay",
             "plan_sha256": plan["plan_sha256"], "index_sha256": plan["index_sha256"],
@@ -620,14 +617,14 @@ class NodeContext:
         """Peers: replace the rolling checkpoint with node 0's (every rank resumes from its own node's copy)."""
         if sha256 is None:
             return
-        from scripts.panmodal_arena.xirang.stage_epoch_shards import fetch_verified
+        from scripts.panmodal_arena.xirang.stage_epoch_shards import fetch_hashed
 
         t0 = time.monotonic()
         rel = self.latest_ckpt.relative_to(self.out_dir).as_posix()
         source = relay_source(self.master_addr, "out")
         self.latest_ckpt.parent.mkdir(parents=True, exist_ok=True)
-        n = fetch_verified(source, rel, self.latest_ckpt, None, sha256)
-        fetch_verified(source, f"{rel}.sha256", Path(f"{self.latest_ckpt}.sha256"), None, None)
+        n, _ = fetch_hashed(source, rel, self.latest_ckpt, sha256)
+        fetch_hashed(source, f"{rel}.sha256", Path(f"{self.latest_ckpt}.sha256"))
         log(f"copied node 0's {self.latest_ckpt.name} ({n / 2**30:.1f} GiB) in {time.monotonic() - t0:.0f}s")
 
     def epoch_boundary(self, rc: int, epoch: int) -> dict | None:
@@ -677,6 +674,7 @@ class NodeContext:
             "--track", self.spec["track"],
             "--megacorpus-root", str(self.corpus_dir),
             "--index-dir", str(self.index_path.parent),
+            "--seed", str(int(self.spec["seed"])),
             "--epoch-plan-json", str(self.epoch_plan_path),
             "--output-dir", str(self.out_dir),
         ]

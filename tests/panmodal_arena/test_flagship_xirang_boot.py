@@ -1,5 +1,6 @@
 """Xirang flagship boot: control files apply once per content; milestone checkpoints are uploaded once and verified;
-epoch shards are staged file by file, verified against the index, freed when the plan drops them and relayed."""
+epoch shards are staged file by file, verified against the index, freed when the plan drops them and relayed, and
+the epoch loop moves on only past an epoch boundary."""
 from __future__ import annotations
 
 import hashlib
@@ -12,6 +13,7 @@ import time
 import urllib.error
 
 import pytest
+import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -20,39 +22,29 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.panmodal_arena.xirang import boot_flagship  # noqa: E402
 from scripts.panmodal_arena.xirang import stage_epoch_shards as stager  # noqa: E402
 from src.infosd.panmodal_arena.epoch_shard_plan import EPOCH_BOUNDARY_FILENAME, EPOCH_BOUNDARY_SCHEMA  # noqa: E402
+from src.infosd.panmodal_arena.megacorpus import SequenceMegacorpusShard  # noqa: E402
+from tests.panmodal_arena.test_dual_track_index import _staging_corpus  # noqa: E402
 
-# Stand-in for the index contract (per-file sizes and digests in each entry, `verify_staged_shard`) until it lands
-TRAINING_FILES = ("offsets.bin", "tokens.bin")
+TRACK = "track_a_zero_leakage"
+SEED = 11
+# Over the staging corpus (sequence shards ann, clu and dark, structure shards s3a and s3b of 64 residues): every
+# sequence shard stays resident and the structure shards rotate, one per epoch
+EPOCH_PLAN = {"staged_tokens": {"annotated_family": None, "source_cluster": None, "cluster_less": None, "structure": 30}}
 
 
 def _sha(body: bytes) -> str:
     return hashlib.sha256(body).hexdigest()
 
 
-def _write_shard(source_root: Path, rel: str, fill: bytes) -> dict:
-    """A sealed shard on the source, with one file training does not read; return its index entry."""
-    d = source_root / rel
-    d.mkdir(parents=True)
-    files = {"tokens.bin": fill * 4096, "offsets.bin": fill[:1] * 64, "source_cluster_ids.bin": b"\x07" * 32}
-    for name, body in files.items():
-        (d / name).write_bytes(body)
-    manifest = json.dumps({"shard_id": d.name, "files": {n: {"sha256": _sha(b)} for n, b in files.items()}}).encode()
-    (d / stager.MANIFEST_FILENAME).write_bytes(manifest)
-    (d / stager.MANIFEST_SIDECAR_FILENAME).write_text(f"{_sha(manifest)}  {stager.MANIFEST_FILENAME}\n")
-    return {"rel_path": rel, "manifest_sha256": _sha(manifest),
-            "training_files": {n: {"size_bytes": len(files[n]), "sha256": _sha(files[n])} for n in TRAINING_FILES}}
-
-
-def _verify_staged_shard(entry: dict, root: Path) -> None:
-    d = root / entry["rel_path"]
-    if {p.name for p in d.iterdir()} != {stager.MANIFEST_FILENAME, stager.MANIFEST_SIDECAR_FILENAME, *TRAINING_FILES}:
-        raise RuntimeError(f"unexpected files in {d}")
-    if (d / stager.MANIFEST_SIDECAR_FILENAME).read_text().split()[0] != entry["manifest_sha256"]:
-        raise RuntimeError(f"manifest sidecar of {d} disagrees with the index")
+def _corpus(tmp_path: Path) -> tuple[Path, dict[str, dict], bytes]:
+    """The index tests' staging corpus, sealed shards under `<tmp>/mc`: its root, entries by shard name, index bytes."""
+    root, doc, _ = _staging_corpus(tmp_path)
+    by_name = {Path(e["rel_path"]).name: e for e in doc["seq_shards"] + doc["struct3d_shards"]}
+    return root, by_name, json.dumps(doc).encode()
 
 
 class _LocalSource:
-    """A directory standing in for the hub; records every file opened."""
+    """A local directory as the staging source (the hub's shard root); records every file opened."""
 
     def __init__(self, root: Path) -> None:
         self.root, self.opened = root, []
@@ -64,30 +56,16 @@ class _LocalSource:
     open_file = __call__
 
 
-EPOCH_PLAN = {"seed": 11, "budgets": {"staged_tokens": {
-    "annotated_family": None, "source_cluster": 100, "cluster_less": None, "structure": 5}}}
-TRACK = "track_a_zero_leakage"
-
-
-def _write_corpus(shard_root: Path) -> bytes:
-    """An index of one resident annotated-family shard, three rotating source-cluster and two structure shards."""
-    seq = [{**_write_shard(shard_root, "seq_shards/af", b"AF"), "source_tag": "uniref",
-            "sampling_component": "annotated_family", "total_tokens_active": 100}]
-    seq += [{**_write_shard(shard_root, f"seq_shards/sc{i}", b"S%d" % i), "source_tag": "bfd",
-             "sampling_component": "source_cluster", "total_tokens_active": 100} for i in range(3)]
-    struct = [{**_write_shard(shard_root, f"struct3d_shards/st{i}", b"T%d" % i), "source_tag": "afdb",
-               "total_residues_active": 10} for i in range(2)]
-    return json.dumps({"seq_shards": seq, "struct3d_shards": struct}).encode()
-
-
 def _node(root: Path, rank: int, nnodes: int, hub, index: bytes, monkeypatch) -> boot_flagship.NodeContext:
-    """A node context over `root` with the index staged, as `NodeContext.stage` leaves it (minus deps and threads)."""
+    """A node context over `root` with the index staged, as `NodeContext.stage` leaves it (minus deps and threads).
+
+    The hub is `<tmp>` read directly, so the spec's shard root is `mc`."""
     monkeypatch.setattr(boot_flagship, "SHM_ROOT", root)
     monkeypatch.setenv("RANK", str(rank))
     monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
-    spec = {"nnodes": nnodes, "track": TRACK, "run_dir": "run", "shard_root": "corpus", "epoch_plan": EPOCH_PLAN}
+    spec = {"nnodes": nnodes, "track": TRACK, "run_dir": "run", "shard_root": "mc", "seed": SEED,
+            "epoch_plan": EPOCH_PLAN}
     node = boot_flagship.NodeContext(hub, spec)
-    node.verify_shard = _verify_staged_shard
     node.index_path.parent.mkdir(parents=True)
     node.index_path.write_bytes(index)
     return node
@@ -104,10 +82,9 @@ def _trainer(node: boot_flagship.NodeContext, script: list[tuple[int, int | None
         seen.append({"port_offset": port_offset, "staged": sorted(stager.read_ledger(node.corpus_dir)),
                      "ckpt": ckpt.read_bytes() if ckpt.is_file() else None})
         if ckpt_epoch is not None:
-            body = json.dumps({"epoch": ckpt_epoch, "written_in_round": port_offset}).encode()
             ckpt.parent.mkdir(parents=True, exist_ok=True)
-            ckpt.write_bytes(body)
-            Path(f"{ckpt}.sha256").write_text(f"{_sha(body)}  {ckpt.name}\n")
+            torch.save({"data_stream_cursor": {"epoch": ckpt_epoch}, "written_in_round": port_offset}, ckpt)
+            Path(f"{ckpt}.sha256").write_text(f"{_sha(ckpt.read_bytes())}  {ckpt.name}\n")
         if completed is not None:
             (node.out_dir / EPOCH_BOUNDARY_FILENAME).write_text(json.dumps({
                 "schema": EPOCH_BOUNDARY_SCHEMA, "run_id": "flagship", "track": TRACK, "completed_epoch": completed,
@@ -125,53 +102,51 @@ def _records(node: boot_flagship.NodeContext) -> list[dict]:
 
 @pytest.fixture
 def epoch_loop(monkeypatch):
-    """Fresh relay state, fast polling, and the checkpoint-epoch stand-in (checkpoints here are JSON)."""
+    """Fresh relay state and fast polling."""
     monkeypatch.setattr(boot_flagship._RelayHandler, "rounds", [])
     monkeypatch.setattr(boot_flagship._RelayHandler, "seen", set())
     monkeypatch.setattr(boot_flagship._RelayHandler, "staged", set())
     monkeypatch.setattr(boot_flagship, "RELAY_POLL_SEC", 0.02)
     monkeypatch.setattr(boot_flagship, "RELAY_WAIT_SEC", 20.0)
     monkeypatch.setattr(boot_flagship, "STOP_NOTICE_SEC", 20.0)
-    monkeypatch.setattr(boot_flagship, "checkpoint_epoch", lambda path: json.loads(path.read_text())["epoch"])
 
 
 def test_a_tampered_shard_file_is_refused(tmp_path: Path) -> None:
-    source = _LocalSource(tmp_path / "hub")
-    entry = _write_shard(source.root, "seq_shards/a", b"ACDE")
-    tokens = source.root / "seq_shards/a/tokens.bin"
-    body = bytearray(tokens.read_bytes())
-    body[100] ^= 1  # same size, one bit flipped
-    tokens.write_bytes(bytes(body))
+    root, by_name, _ = _corpus(tmp_path)
+    entry = by_name["s3a"]
+    coords = root / entry["rel_path"] / "coords_ncaco.bin"
+    raw = bytearray(coords.read_bytes())
+    raw[7] ^= 0xFF  # same size, one byte changed
+    coords.write_bytes(bytes(raw))
     shm = tmp_path / "shm"
-    with pytest.raises(RuntimeError, match="does not match the corpus index"):
-        stager.stage_planned_shards(source, [entry], shm, verify=_verify_staged_shard)
-    staged = shm / "seq_shards/a"
-    assert not (staged / "tokens.bin").exists() and not list(staged.glob(".*.part"))
-    assert stager.read_ledger(shm) == {}
+    with pytest.raises(RuntimeError, match="coords_ncaco.bin"):
+        stager.stage_planned_shards(_LocalSource(root), [entry], shm)
+    assert not (shm / entry["rel_path"]).exists() and stager.read_ledger(shm) == {}  # nothing unverified stays
 
 
 def test_rotation_frees_unplanned_shards_and_never_refetches_a_verified_one(tmp_path: Path) -> None:
-    source = _LocalSource(tmp_path / "hub")
-    a, b, c = (_write_shard(source.root, f"seq_shards/{n}", n.encode() * 3) for n in "abc")
-    shm = tmp_path / "shm"
-    first = stager.stage_planned_shards(source, [a, b], shm, verify=_verify_staged_shard)
+    root, by_name, _ = _corpus(tmp_path)
+    ann, clu, dark = (by_name[n] for n in ("ann", "clu", "dark"))
+    source, shm = _LocalSource(root), tmp_path / "shm"
+    first = stager.stage_planned_shards(source, [ann, clu], shm)
     assert first["n_shards_fetched"] == 2 and first["bytes_verified"] == first["bytes_fetched"] > 0
-    assert not (shm / "seq_shards/a/source_cluster_ids.bin").exists()  # only what training reads is staged
+    assert not (shm / ann["rel_path"] / "seq_hash64.bin").exists()  # only what training reads is staged
 
     source.opened.clear()
-    second = stager.stage_planned_shards(source, [b, c], shm, verify=_verify_staged_shard)
-    assert not (shm / "seq_shards/a").exists() and second["bytes_freed"] > 0
-    assert source.opened and all(rel.startswith("seq_shards/c/") for rel in source.opened)
+    second = stager.stage_planned_shards(source, [clu, dark], shm)
+    assert not (shm / ann["rel_path"]).exists() and second["bytes_freed"] > 0
+    assert source.opened and all(rel.startswith(f"{dark['rel_path']}/") for rel in source.opened)
     assert [second[k] for k in ("n_shards_planned", "n_shards_fetched", "n_shards_kept", "n_shards_freed")] == [2, 1, 1, 1]
-    assert sorted(stager.read_ledger(shm)) == ["seq_shards/b", "seq_shards/c"]
+    assert sorted(stager.read_ledger(shm)) == sorted([clu["rel_path"], dark["rel_path"]])
+    assert SequenceMegacorpusShard(shm / dark["rel_path"]).n_sequences == 2  # the trainer's reader opens it
 
 
 def test_peers_stage_verified_files_through_the_node0_relay(tmp_path: Path, monkeypatch) -> None:
+    root, by_name, _ = _corpus(tmp_path)
+    entries = [by_name["s3a"], by_name["s3b"]]
     node0 = tmp_path / "node0"
     monkeypatch.setattr(boot_flagship, "SHM_ROOT", node0)
-    hub = _LocalSource(tmp_path / "hub")
-    entries = [_write_shard(hub.root, f"struct3d_shards/{n}", n.encode() * 5) for n in "xy"]
-    stager.stage_planned_shards(hub, entries, node0 / "mc", verify=_verify_staged_shard)
+    stager.stage_planned_shards(_LocalSource(root), entries, node0 / "mc")
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), boot_flagship._RelayHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -179,12 +154,12 @@ def test_peers_stage_verified_files_through_the_node0_relay(tmp_path: Path, monk
     try:
         relay = boot_flagship.shard_source(None, {}, 1, "127.0.0.1")
         peer_mc = tmp_path / "node1" / "mc"
-        record = stager.stage_planned_shards(relay, entries, peer_mc, verify=_verify_staged_shard)
+        record = stager.stage_planned_shards(relay, entries, peer_mc)
         assert record["n_shards_fetched"] == 2
         for p in (node0 / "mc").rglob("*.bin"):
             assert (peer_mc / p.relative_to(node0 / "mc")).read_bytes() == p.read_bytes()
         with pytest.raises(urllib.error.HTTPError):  # nothing outside the node's staged tree is served
-            relay("../../hub/struct3d_shards/x/tokens.bin")
+            relay(f"../../mc/{entries[0]['rel_path']}/coords_ncaco.bin")
     finally:
         server.shutdown()
         server.server_close()
@@ -291,8 +266,8 @@ def test_ingest_sidecar_never_fails_or_delays_the_boot(monkeypatch) -> None:
 
 
 def test_both_nodes_advance_on_the_boundary_file_only(tmp_path: Path, monkeypatch, epoch_loop) -> None:
-    hub = _LocalSource(tmp_path / "hub")
-    index = _write_corpus(hub.root / "corpus")
+    _, by_name, index = _corpus(tmp_path)
+    hub = _LocalSource(tmp_path)
     peer = _node(tmp_path / "node1", 1, 2, None, index, monkeypatch)
     lead = _node(tmp_path / "node0", 0, 2, hub, index, monkeypatch)  # SHM_ROOT stays node 0's: the relay serves it
     lead_seen, peer_seen = [], []
@@ -326,18 +301,18 @@ def test_both_nodes_advance_on_the_boundary_file_only(tmp_path: Path, monkeypatc
     assert [r["plan_sha256"] for r in lead_recs] == [r["plan_sha256"] for r in peer_recs]
     assert [r["source"] for r in lead_recs + peer_recs] == ["hub", "hub", "relay", "relay"]
     rotation = [lead_recs[1][k] for k in ("n_shards_planned", "n_shards_fetched", "n_shards_kept", "n_shards_freed")]
-    assert rotation == [3, 2, 1, 2]  # the annotated-family shard stays; one rotating shard of each pool is replaced
+    assert rotation == [4, 1, 3, 1]  # the sequence shards stay; the structure shard is replaced
     for seen in (lead_seen, peer_seen):
         assert [s["port_offset"] for s in seen] == [0, 1]
-        assert seen[0]["staged"] != seen[1]["staged"] and "seq_shards/af" in seen[1]["staged"]
+        assert seen[0]["staged"] != seen[1]["staged"] and by_name["ann"]["rel_path"] in seen[1]["staged"]
     assert [s["staged"] for s in peer_seen] == [s["staged"] for s in lead_seen]
     # The peer starts epoch 1 from node 0's checkpoint sealed at the boundary
     assert peer_seen[0]["ckpt"] is None and peer_seen[1]["ckpt"] == lead_seen[1]["ckpt"] is not None
 
 
 def test_a_restarted_job_restages_the_interrupted_epoch(tmp_path: Path, monkeypatch, epoch_loop) -> None:
-    hub = _LocalSource(tmp_path / "hub")
-    index = _write_corpus(hub.root / "corpus")
+    _, _, index = _corpus(tmp_path)
+    hub = _LocalSource(tmp_path)
     first = _node(tmp_path / "first_job", 0, 1, hub, index, monkeypatch)
     # Epoch 0 ends at a boundary; the trainer fails in epoch 1 after sealing a checkpoint there
     first.train = _trainer(first, [(0, 1, 0), (1, 1, None)], [])
@@ -355,5 +330,5 @@ def test_a_restarted_job_restages_the_interrupted_epoch(tmp_path: Path, monkeypa
     (interrupted,) = [r for r in _records(first) if r["epoch"] == 1]
     (restaged,) = _records(second)
     assert restaged["epoch"] == 1 and restaged["plan_sha256"] == interrupted["plan_sha256"]
-    assert restaged["n_shards_fetched"] == restaged["n_shards_planned"] == 3
+    assert restaged["n_shards_fetched"] == restaged["n_shards_planned"] == 4
     assert seen[0]["staged"] == sorted(stager.read_ledger(first.corpus_dir))
