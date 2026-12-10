@@ -215,14 +215,42 @@ print(sum(1 for spec in specs if not (out_dir / "runs" / f"{spec['run_id']}.json
 PY_COUNT
 }
 
+# release_own_leases <shard> <out_dir>: delete the leases on this worker's own shard, operator holds excepted. A shard
+# belongs to one task key and the supervisor resubmits a task only after the platform reports its previous job ended,
+# so at start every such lease was left by a dead copy of this worker (the platform's stop never reaches it with
+# SIGTERM); kept, it would make this worker skip its own partly trained runs for a whole pass. If a previous copy were
+# still alive it would become a second writer, which the operator's duplicate-claim watcher reports.
+release_own_leases() {
+  "${PYTHON_BIN}" - "$1" "$2" <<'PY_RELEASE' 2>&1 | sed "s/^/[$(date -Is)] [${TASK_KEY}] /" >> "${RUN_LOG}"
+import json, sys
+from pathlib import Path
+shard, out = json.loads(Path(sys.argv[1]).read_text()), Path(sys.argv[2])
+released = []
+for item in shard.get("specs") or shard.get("runs") or []:
+    rid = item["run_id"] if "run_id" in item else item["run_spec"]["run_id"]
+    lease = out / "leases" / f"{rid}.lease.json"
+    try:
+        doc = json.loads(lease.read_text())
+    except (OSError, ValueError):
+        continue
+    if str(doc.get("owner_token", "")).startswith("operator_hold") or float(doc.get("heartbeat_epoch_sec", 0)) >= 4102444800:
+        continue
+    lease.unlink(missing_ok=True)
+    released.append(rid)
+print(f"Released {len(released)} leases left on this worker's shard by a previous copy: {' '.join(released)}")
+PY_RELEASE
+}
+
 # worker_queue <queue> <out_dir>: the queue file this worker drains. Once the operator has split a sweep's queues into
 # disjoint per-worker shards (<out_dir>/queue_shards/<task key>/<queue file name>), each worker drains only its own
-# shard, so no two workers contend for one lease; without that directory every worker shares the queue.
+# shard, so no two workers contend for one lease, and releases the leases a dead copy of itself left there; without
+# that directory every worker shares the queue.
 worker_queue() {
   local shards="$2/queue_shards"
   if [[ ! -d "${shards}" ]]; then
     echo "$1"
   elif [[ -f "${shards}/${TASK_KEY}/${1##*/}" ]]; then
+    release_own_leases "${shards}/${TASK_KEY}/${1##*/}" "$2"
     echo "${shards}/${TASK_KEY}/${1##*/}"
   else
     echo "[ERROR] ${shards} holds no shard ${TASK_KEY}/${1##*/}" | tee -a "${RUN_LOG}" >&2
