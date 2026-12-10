@@ -1214,6 +1214,27 @@ def _source_tag_allowed(
     return not any(_source_tag_matches(tag, pat) for pat in exc)
 
 
+class _ShardListing:
+    """Restricts discovered shard directories to an explicit list of `rel_path`s, all of which must exist."""
+
+    def __init__(self, root: Path, rel_paths: Sequence[str] | None) -> None:
+        self.root, self.wanted, self.found = root, None if rel_paths is None else set(rel_paths), set()
+        if rel_paths is not None and len(self.wanted or ()) != len(rel_paths):
+            raise ValueError("shard_rel_paths names a shard more than once")
+
+    def __call__(self, dirs: Sequence[Path]) -> list[Path]:
+        if self.wanted is None:
+            return list(dirs)
+        out = [d for d in dirs if _portable_relpath(d, self.root) in self.wanted]
+        self.found.update(_portable_relpath(d, self.root) for d in out)
+        return out
+
+    def check_complete(self) -> None:
+        missing = sorted((self.wanted or set()) - self.found)
+        if missing:
+            raise RuntimeError(f"{len(missing)} listed shards are not in the corpus, e.g. {missing[:3]}")
+
+
 def _peek_source_tag(shard_dir: Path) -> str:
     return str(json.loads(_locate_shard_manifest_path(shard_dir).read_text(encoding="utf-8")).get("source_tag", ""))
 
@@ -1289,9 +1310,11 @@ def build_track_a_zero_leakage_index(
     certify_delta_layer1_only: bool = False,
     min_plddt: float | None = None,
     null_confidence: str | None = None,
+    shard_rel_paths: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Build Track A (`track_a_zero_leakage`) zero-copy Stage-3 index over `seq_shards/` + `struct3d_shards/`.
 
+    `shard_rel_paths`, when given, restricts the index to exactly those shards (on top of the tag toggles).
     With `shield_dir`, every shard is gated on its shield provenance (`_apply_shield_lineage`): shards sealed against
     an older recorded shield get Layer-1 exact eviction of the newer targets plus their delta-screen receipts
     (default `<root>/shield_delta_screens/`), or explicit Layer-1-only certification recorded in the payload.
@@ -1299,6 +1322,7 @@ def build_track_a_zero_leakage_index(
     root = Path(megacorpus_root).resolve()
     if _path_looks_like_open_complement(root):
         raise RuntimeError(f"Track A megacorpus_root cannot be an open-complement directory: {root}")
+    listed = _ShardListing(root, shard_rel_paths)
 
     conf_filter = _structure_confidence_filter(min_plddt, null_confidence)
     lineage = load_shield_lineage(Path(shield_dir)) if shield_dir is not None else None
@@ -1320,7 +1344,7 @@ def build_track_a_zero_leakage_index(
     seq_specs = [
         (d, ORIGIN_TRACK_A_BASE, CORPUS_TRACK_ZERO_LEAKAGE, doc, m_sha)
         for d, doc, m_sha in _collect_shard_specs(
-            _discover_shard_subdirs(root / SEQ_BASE_DIRNAME),
+            listed(_discover_shard_subdirs(root / SEQ_BASE_DIRNAME)),
             modality="sequence",
             origin_track=ORIGIN_TRACK_A_BASE,
             **common,
@@ -1330,7 +1354,7 @@ def build_track_a_zero_leakage_index(
         (
             (_struct3d_dedup_priority(d, doc3), d, doc3, m_sha3)
             for d, doc3, m_sha3 in _collect_shard_specs(
-                _discover_shard_subdirs(root / STRUCT3D_BASE_DIRNAME),
+                listed(_discover_shard_subdirs(root / STRUCT3D_BASE_DIRNAME)),
                 modality="struct3d",
                 origin_track=ORIGIN_TRACK_A_BASE,
                 **common,
@@ -1339,6 +1363,7 @@ def build_track_a_zero_leakage_index(
         key=lambda item: item[0],
     )
     s3d_specs = [(d, ORIGIN_TRACK_A_BASE, CORPUS_TRACK_ZERO_LEAKAGE, doc3, m_sha3) for _p, d, doc3, m_sha3 in raw_3d]
+    listed.check_complete()
 
     out_p = Path(output_path).resolve() if output_path is not None else None
     sidecar_dir = (out_p.parent / f".{out_p.stem}_dedup_masks") if out_p is not None else None
@@ -1409,17 +1434,21 @@ def build_track_b_open_comparable_index(
     exclude_source_tags: Sequence[str] | None = None,
     min_plddt: float | None = None,
     null_confidence: str | None = None,
+    shard_rel_paths: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Build Track B (`track_b_open_comparable`) zero-copy union index (`Track A base + open complement`).
+
+    `shard_rel_paths`, when given, restricts the index to exactly those shards (on top of the tag toggles).
 
     Track B admits homologs, so shields are enforced at Layer-1 exact only: shards sealed against an older recorded
     shield have the newer exact targets evicted; no delta-screen receipts are required.
     """
     root = Path(megacorpus_root).resolve()
     comp_root = Path(complement_root).resolve() if complement_root is not None else root
+    listed = _ShardListing(root, shard_rel_paths)
 
-    comp_seq_dirs = _discover_shard_subdirs(comp_root / SEQ_COMPLEMENT_DIRNAME)
-    comp_s3d_dirs = _discover_shard_subdirs(comp_root / STRUCT3D_COMPLEMENT_DIRNAME)
+    comp_seq_dirs = listed(_discover_shard_subdirs(comp_root / SEQ_COMPLEMENT_DIRNAME))
+    comp_s3d_dirs = listed(_discover_shard_subdirs(comp_root / STRUCT3D_COMPLEMENT_DIRNAME))
     if require_nonempty_complement and not comp_seq_dirs and not comp_s3d_dirs:
         raise RuntimeError(
             f"Track B require_nonempty_complement=True, but {comp_root} has 0 complement sequence or 3D shards"
@@ -1444,7 +1473,7 @@ def build_track_b_open_comparable_index(
     seq_specs: list[tuple[Path, str, str, dict[str, Any], str]] = [
         (d, ORIGIN_TRACK_A_BASE, CORPUS_TRACK_ZERO_LEAKAGE, doc, m_sha)
         for d, doc, m_sha in _collect_shard_specs(
-            _discover_shard_subdirs(root / SEQ_BASE_DIRNAME),
+            listed(_discover_shard_subdirs(root / SEQ_BASE_DIRNAME)),
             modality="sequence",
             origin_track=ORIGIN_TRACK_A_BASE,
             **common,
@@ -1464,13 +1493,16 @@ def build_track_b_open_comparable_index(
     s3d_specs = [
         *[
             (d, ORIGIN_TRACK_A_BASE, CORPUS_TRACK_ZERO_LEAKAGE, doc3, m_sha3)
-            for d, doc3, m_sha3 in _sorted_3d(_discover_shard_subdirs(root / STRUCT3D_BASE_DIRNAME), ORIGIN_TRACK_A_BASE)
+            for d, doc3, m_sha3 in _sorted_3d(
+                listed(_discover_shard_subdirs(root / STRUCT3D_BASE_DIRNAME)), ORIGIN_TRACK_A_BASE
+            )
         ],
         *[
             (d, ORIGIN_TRACK_B_COMPLEMENT, CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT, doc3_c, m_sha3_c)
             for d, doc3_c, m_sha3_c in _sorted_3d(comp_s3d_dirs, ORIGIN_TRACK_B_COMPLEMENT)
         ],
     ]
+    listed.check_complete()
 
     out_p = Path(output_path).resolve() if output_path is not None else None
     sidecar_dir = (out_p.parent / f".{out_p.stem}_dedup_masks") if out_p is not None else None

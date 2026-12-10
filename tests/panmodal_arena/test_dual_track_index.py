@@ -1326,6 +1326,14 @@ def test_select_shards_view_trains_from_staged_training_files_only(tmp_path: Pat
         with pytest.raises(ValueError, match="select_shards"):
             index.select_shards(bad, [])
 
+    # an explicit shard list rebuilds an index over exactly those shards; every listed shard must exist
+    listed = [by_name["dark"]["rel_path"], by_name["s3a"]["rel_path"]]
+    sub = build_track_a_zero_leakage_index(root, verify_binary_sha256=False, shard_rel_paths=listed)
+    assert sorted(e["rel_path"] for e in sub["seq_shards"] + sub["struct3d_shards"]) == sorted(listed)
+    assert sub["total_sequences"] == 2  # seqs[0] is no longer shadowed by "ann"
+    with pytest.raises(RuntimeError, match="listed shards are not in the corpus"):
+        build_track_a_zero_leakage_index(root, verify_binary_sha256=False, shard_rel_paths=[*listed, "seq_shards/x"])
+
 
 def test_verify_staged_shard_rejects_tampered_files_and_a_mismatched_manifest(tmp_path: Path) -> None:
     root, doc, _ = _staging_corpus(tmp_path)

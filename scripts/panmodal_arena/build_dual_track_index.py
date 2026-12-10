@@ -228,6 +228,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated exact source_tags to exclude; a trailing `*` marks an explicit prefix.",
     )
     p.add_argument(
+        "--shard-list",
+        type=Path,
+        default=None,
+        help="File of shard rel_paths (one per line, as in an index); index exactly those shards, all must exist.",
+    )
+    p.add_argument(
         "--min-plddt",
         type=float,
         default=None,
@@ -275,6 +281,11 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
     verify_sha = not bool(args.skip_binary_sha256)
     inc_tags = [t.strip() for t in str(args.include_source_tags or "").split(",") if t.strip()] or None
     exc_tags = [t.strip() for t in str(args.exclude_source_tags or "").split(",") if t.strip()] or None
+    shard_list = (
+        [ln.strip() for ln in args.shard_list.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if args.shard_list is not None
+        else None
+    )
     summary: dict[str, Any] = {"tracks": {}}
 
     track_a_idx_obj: DualTrackCorpusIndex | None = None
@@ -294,6 +305,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             certify_delta_layer1_only=bool(args.certify_delta_layer1_only),
             min_plddt=args.min_plddt,
             null_confidence=args.null_confidence,
+            shard_rel_paths=shard_list,
         )
         ta_fam_counts = count_index_distinct_annotated_families(
             ta_doc,
@@ -335,6 +347,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             exclude_source_tags=exc_tags,
             min_plddt=args.min_plddt,
             null_confidence=args.null_confidence,
+            shard_rel_paths=shard_list,
         )
         tb_fam_counts = count_index_distinct_annotated_families(
             tb_doc,
