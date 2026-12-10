@@ -425,7 +425,7 @@ def main() -> None:
                         seen_shas.add(r["seq_sha256"])
                         fout.write(ln)
                         total += 1
-        print(f"[stage_s3_1] Wrote {total:,} unique candidates to {args.out_jsonl} in {time.time()-t0:.1f}s", flush=True)
+        print(f"[stage_open_model_af3_candidates] Wrote {total:,} unique candidates to {args.out_jsonl} in {time.time()-t0:.1f}s", flush=True)
 
 
 if __name__ == "__main__":

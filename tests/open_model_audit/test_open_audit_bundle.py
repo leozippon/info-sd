@@ -1,4 +1,4 @@
-"""Unit and canonical-artifact verification tests for ``s3_1`` Zero-Leakage ``OpenAuditBundle``."""
+"""Unit and canonical-artifact verification tests for the open-model audit Zero-Leakage ``OpenAuditBundle``."""
 from __future__ import annotations
 
 import json
@@ -113,10 +113,10 @@ def test_quantile_alignment_and_negative_validation_guards(tmp_path: Path) -> No
 
 @pytest.mark.skipif(
     not (CANONICAL_BUNDLE_DIR / "bundle_manifest.json").is_file(),
-    reason="Canonical s3_1 open_audit_bundle not yet materialized",
+    reason="Canonical open_audit_bundle not yet materialized",
 )
-def test_canonical_s3_1_open_audit_bundle_end_to_end() -> None:
-    """Validate all physical, statistical, and zero-leakage invariants on the canonical s3_1 bundle."""
+def test_canonical_open_audit_bundle_end_to_end() -> None:
+    """Validate all physical, statistical, and zero-leakage invariants on the canonical open-audit bundle."""
     res = validate_canonical_open_audit_bundle(CANONICAL_BUNDLE_DIR)
     assert res["status"] == "verified"
     assert res["uniref50_total_records_scanned"] == 60_315_044
@@ -144,9 +144,9 @@ def test_canonical_s3_1_open_audit_bundle_end_to_end() -> None:
 
 @pytest.mark.skipif(
     not ((CANONICAL_PANELS_DIR / "bundle_manifest.json").is_file() and (CANONICAL_BUNDLE_DIR / "bundle_manifest.json").is_file()),
-    reason="Canonical s3_1 panmodal_b_ext panels not yet materialized",
+    reason="Canonical panmodal_b_ext panels not yet materialized",
 )
-def test_canonical_s3_1_panmodal_panels_end_to_end() -> None:
+def test_canonical_open_audit_panmodal_panels_end_to_end() -> None:
     """Validate all 4 zero-leakage panmodal_b_ext panels, SHA-256 sidecars, and disjointness from seen splits."""
     bundle = OpenAuditBundle(CANONICAL_BUNDLE_DIR)
     seen_hashes = {r.seq_sha256 for r in bundle.seen_pretrain_buckets} | {

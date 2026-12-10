@@ -37,7 +37,7 @@ from src.infosd.supply_demand.generation_eval import (
 )
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 
-S3_2_SUMMARY_SCHEMA = "s3_2_main_study_af3_summary_v1"
+MAIN_STUDY_AF3_SUMMARY_SCHEMA = "s3_2_main_study_af3_summary_v1"
 
 
 def _now_utc() -> str:
@@ -249,7 +249,7 @@ def _aggregate_group(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def summarize_s3_2_main_study_af3(
+def summarize_main_study_af3(
     *,
     bundle_dir: Path,
     out_json: Path,
@@ -305,7 +305,7 @@ def summarize_s3_2_main_study_af3(
     unique_scored = sum(1 for s in unique_shas if s in af3_by_sha)
 
     summary = {
-        "schema": S3_2_SUMMARY_SCHEMA,
+        "schema": MAIN_STUDY_AF3_SUMMARY_SCHEMA,
         "generated_utc": _now_utc(),
         "git_commit": _resolve_git_commit(git_commit),
         "bundle_sha256": _resolve_bundle_sha256(bundle_dir),
@@ -323,10 +323,10 @@ def summarize_s3_2_main_study_af3(
         "wall_sec": round(time.perf_counter() - t0, 2),
     }
 
-    assert_no_forbidden_infra_strings(summary, label="s3_2_main_study_af3_summary")
+    assert_no_forbidden_infra_strings(summary, label="main_study_af3_summary")
     digest = write_json_with_sha256(out_json, summary)
     print(
-        f"[summarize_s3_2] Done in {summary['wall_sec']:.1f}s: "
+        f"[summarize_main_study_af3] Done in {summary['wall_sec']:.1f}s: "
         f"unique_scored={unique_scored:,}/{len(unique_shas):,} "
         f"({100.0 * summary['counts']['unique_af3_coverage']:.2f}%) -> {out_json} (sha256={digest[:16]}...)",
         flush=True,
@@ -357,7 +357,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    summarize_s3_2_main_study_af3(
+    summarize_main_study_af3(
         bundle_dir=args.bundle_dir,
         out_json=args.out_json,
         results_out_json=args.results_out_json,

@@ -364,7 +364,7 @@ UNIFIED_81_SINGLE_TARGET_ARMS: tuple[str, ...] = tuple(
     arm_id for arm_id in UNIFIED_84_ARMS if ARM_METADATA[arm_id].is_single_sequence
 )
 
-#: Canonical 79 open-source model weights evaluated in ``s3_1`` (``open_model_audit``).
+#: Canonical 79 open-source model weights evaluated in the open-model audit (``open_model_audit``).
 OPEN_AUDIT_79_MODELS: tuple[str, ...] = (
     # Masked LMs (15)
     "esm2-8m",

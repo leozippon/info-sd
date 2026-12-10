@@ -37,7 +37,7 @@ from src.infosd.supply_demand.generation_eval import (
     sequence_shannon_entropy_bits,
 )
 
-S3_2_MANIFEST_SCHEMA = "s3_2_main_study_af3_manifest_v1"
+MAIN_STUDY_AF3_MANIFEST_SCHEMA = "s3_2_main_study_af3_manifest_v1"
 DEFAULT_BUCKETS: tuple[int, ...] = (128, 256, 384, 512, 768, 1024)
 MIN_VALID_LEN: int = 16
 MAX_VALID_LEN: int = 1024
@@ -709,7 +709,7 @@ def build_balanced_af3_shards(
     return shards
 
 
-def prepare_s3_2_main_study_af3(
+def prepare_main_study_af3(
     *,
     repo_root: Path,
     out_dir: Path,
@@ -941,7 +941,7 @@ export PYTHONPATH="${REPO_ROOT}"
         }
 
     manifest = {
-        "schema": S3_2_MANIFEST_SCHEMA,
+        "schema": MAIN_STUDY_AF3_MANIFEST_SCHEMA,
         "generated_utc": _now_utc(),
         "counts": {
             "n_total_provenance_records": len(records),
@@ -979,7 +979,7 @@ export PYTHONPATH="${REPO_ROOT}"
 
     digest = write_json_with_sha256(out_dir / "manifest.json", manifest)
     print(
-        f"[prepare_s3_2] Done in {manifest['wall_sec']:.1f}s: "
+        f"[prepare_main_study_af3] Done in {manifest['wall_sec']:.1f}s: "
         f"records={manifest['counts']['n_total_provenance_records']:,}, "
         f"unique={manifest['counts']['n_unique_canonical_sequences']:,}, "
         f"already_af3={manifest['counts']['n_main_study_already_af3_scored']:,}, "
@@ -1009,7 +1009,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    prepare_s3_2_main_study_af3(
+    prepare_main_study_af3(
         repo_root=args.repo_root,
         out_dir=args.out_dir,
         num_shards=args.num_shards,

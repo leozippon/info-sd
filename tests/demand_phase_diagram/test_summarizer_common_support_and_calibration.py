@@ -98,7 +98,7 @@ def test_paired_common_support_fwl_ignores_unpaired_af3_rows() -> None:
     assert res_with_unpaired == res_paired_only
 
 
-def test_s3_2_discordance_field_name() -> None:
+def test_main_study_af3_discordance_field_name() -> None:
     """3.2: Ensure esmfold2_pass_af3_fail_discordance_rate is explicitly emitted."""
     rows = [
         {"af3_plddt": 80.0, "af3_ptm": 0.70, "legacy_esmfold_plddt": 82.0, "legacy_esmfold_ptm": 0.75, "H_seq": 4.0},
@@ -333,9 +333,9 @@ def test_real_regenerated_summaries_provenance_and_invariants() -> None:
         assert "severely_overtrained_endpoints" in blk
 
     # 3.2: Main-study AF3 discordance rate (~15.41%)
-    s32_path = REPO_ROOT / "results/open_model_audit/af3_circularity_audit/s3_2_main_study_af3_summary.json"
-    s32 = json.loads(s32_path.read_text(encoding="utf-8"))
-    assert s32["overall"]["esmfold2_pass_af3_fail_discordance_rate"] == pytest.approx(0.154102, abs=1e-4)
+    main_study_af3_path = REPO_ROOT / "results/open_model_audit/af3_circularity_audit/s3_2_main_study_af3_summary.json"
+    main_study_af3 = json.loads(main_study_af3_path.read_text(encoding="utf-8"))
+    assert main_study_af3["overall"]["esmfold2_pass_af3_fail_discordance_rate"] == pytest.approx(0.154102, abs=1e-4)
 
     # 3.1: Open-PLM audit parallel eq3a_length_matched & dual population headlines + panmodal 232/12/1
     oa_path = REPO_ROOT / "results/open_model_audit/uniref50_bit_absorption/open_plm_audit_summary.json"
@@ -384,7 +384,7 @@ def test_real_regenerated_summaries_provenance_and_invariants() -> None:
     ] is True
 
     # Check .sha256 sidecars match exact file digests
-    for p in (mt_path, cg_path, s32_path, oa_path, pm_path, s12_path, s17_path, s24_path, s34_path):
+    for p in (mt_path, cg_path, main_study_af3_path, oa_path, pm_path, s12_path, s17_path, s24_path, s34_path):
         sidecar = Path(f"{p}.sha256")
         assert sidecar.is_file(), f"Missing sidecar for {p}"
         recorded = sidecar.read_text(encoding="utf-8").strip().split()[0]

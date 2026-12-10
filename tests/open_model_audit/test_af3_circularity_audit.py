@@ -7,10 +7,10 @@ from pathlib import Path
 from scripts.af3_audit.prepare_multimodal_af3_candidates import (
     build_balanced_af3_shards,
     canonical_seq_sha256,
-    prepare_s3_2_main_study_af3,
+    prepare_main_study_af3,
 )
 from scripts.af3_audit.summarize_multimodal_af3_results import (
-    summarize_s3_2_main_study_af3,
+    summarize_main_study_af3,
 )
 
 
@@ -23,7 +23,7 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
 
 def test_prepare_dedup_sharding_and_summarize_roundtrip(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
-    out_dir = tmp_path / "s3_2_out"
+    out_dir = tmp_path / "main_study_af3_out"
 
     seq_cached = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALE"
     seq_pending_1 = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
@@ -101,7 +101,7 @@ def test_prepare_dedup_sharding_and_summarize_roundtrip(tmp_path: Path) -> None:
         ],
     )
 
-    manifest = prepare_s3_2_main_study_af3(
+    manifest = prepare_main_study_af3(
         repo_root=repo,
         out_dir=out_dir,
         num_shards=4,
@@ -136,7 +136,7 @@ def test_prepare_dedup_sharding_and_summarize_roundtrip(tmp_path: Path) -> None:
             }
         ],
     )
-    summary = summarize_s3_2_main_study_af3(
+    summary = summarize_main_study_af3(
         bundle_dir=out_dir,
         out_json=out_dir / "summary.json",
     )

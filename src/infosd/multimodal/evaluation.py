@@ -830,7 +830,7 @@ def evaluate_multimodal_megascale(
 
             has_wt_struct = ("three_di" in dom) and ("cb_coords" in dom)
             if has_wt_struct:
-                s3_1 = torch.from_numpy(encode_3di_sequence(str(dom["three_di"]))).to(
+                s3di_1 = torch.from_numpy(encode_3di_sequence(str(dom["three_di"]))).to(
                     device=device, dtype=torch.long
                 ).unsqueeze(0)
                 cb_np = np.asarray(dom["cb_coords"], dtype=np.float32)
@@ -844,7 +844,7 @@ def evaluate_multimodal_megascale(
                 cbm_1 = torch.from_numpy(cbm_np).to(device=device, dtype=torch.bool).unsqueeze(0)
                 g_1 = torch.from_numpy(g_np).to(device=device, dtype=torch.float32).unsqueeze(0)
             else:
-                s3_1 = cb_1 = cbm_1 = g_1 = None
+                s3di_1 = cb_1 = cbm_1 = g_1 = None
 
             pos_list = np.asarray([int(v[0]) for v in variants], dtype=np.int64)
             wt_ids = np.asarray([AA_TO_ID[str(v[1])] for v in variants], dtype=np.int64)
@@ -867,7 +867,7 @@ def evaluate_multimodal_megascale(
                     with autocast_ctx:
                         logits = model(
                             inp,
-                            struct_tokens=s3_1.expand(cur, -1) if s3_1 is not None else None,
+                            struct_tokens=s3di_1.expand(cur, -1) if s3di_1 is not None else None,
                             geom_feats=g_1.expand(cur, -1, -1) if g_1 is not None else None,
                             cb_coords=cb_1.expand(cur, -1, -1) if cb_1 is not None else None,
                             cb_mask=cbm_1.expand(cur, -1) if cbm_1 is not None else None,
@@ -898,7 +898,7 @@ def evaluate_multimodal_megascale(
                         logits = model(
                             inp,
                             valid_b,
-                            struct_tokens=s3_1.expand(cur, -1) if s3_1 is not None else None,
+                            struct_tokens=s3di_1.expand(cur, -1) if s3di_1 is not None else None,
                             geom_feats=g_1.expand(cur, -1, -1) if g_1 is not None else None,
                             cb_coords=cb_1.expand(cur, -1, -1) if cb_1 is not None else None,
                             cb_mask=cbm_1.expand(cur, -1) if cbm_1 is not None else None,

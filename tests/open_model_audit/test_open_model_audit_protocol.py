@@ -1,4 +1,4 @@
-"""CPU protocol & invariant unit tests for the upgraded Open-Model Physical Exam (s3_1)."""
+"""CPU protocol & invariant unit tests for the upgraded Open-Model Physical Exam."""
 
 from __future__ import annotations
 
