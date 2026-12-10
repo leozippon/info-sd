@@ -6,8 +6,9 @@
 # session (a boot script's `wait` does not wait for it) and dies with the pod. Nothing happens unless
 # MEGACORPUS_HUB_URL and MEGACORPUS_HUB_TOKEN are set and the hub serves the code-bundle pointer; a hub too busy to
 # answer (GPU jobs moving checkpoints through the same network) is retried every 30 s for MEGACORPUS_HUB_WAIT_SEC
-# (default 1800) before the sidecar gives up. Log: MEGACORPUS_SIDECAR_LOG (default
-# /var/tmp/megacorpus_sidecar/sidecar.log). Workers are named sc-<job_label>-<random><h|s|q>-<k> on the hub.
+# (default 1800) before the sidecar gives up. Log: /var/tmp/megacorpus_sidecar/sidecar.log; GPU pods have no shared
+# mount, so once the hub answers, the log up to the start decision (or the reason for staying inert) is also staged on
+# the hub as logs/ingest_sidecars/sc-<job_label>-<random>.log. Workers are named sc-<job_label>-<random><h|s|q>-<k>.
 #
 # At most MEGACORPUS_MAX_WORKERS (default 18, i.e. 72 of the pod-wide CPU quota) workers run, whatever is requested.
 # Every sidecar process has oom_score_adj 1000, so under memory pressure the kernel kills it before training.
@@ -31,11 +32,16 @@ N="${1:-0}"
 CPUS="${2:-16-95}"
 LABEL="$(printf '%s' "${3:-$(hostname)}" | tr -c 'a-zA-Z0-9-' '-' | cut -c1-48)"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOG="${MEGACORPUS_SIDECAR_LOG:-/var/tmp/megacorpus_sidecar/sidecar.log}"
+LOG=/var/tmp/megacorpus_sidecar/sidecar.log
 mkdir -p "$(dirname "$LOG")" 2>/dev/null || exit 0
 setsid bash -c '
-  N=$1 CPUS=$2 LABEL=$3 HERE=$4
+  N=$1 CPUS=$2 LABEL=$3 HERE=$4 LOG=$5
   log() { echo "[$(date -u +%FT%TZ)] [megacorpus-sidecar] $*"; }
+  id="sc-${LABEL}-$(od -An -N3 -tx1 /dev/urandom | tr -d " \n")"
+  report() {  # stage this log on the hub: the only place a GPU pod can show its boot outcome
+    curl -fs -m 60 --noproxy "*" -H "X-Megacorpus-Token: ${MEGACORPUS_HUB_TOKEN}" -T "$LOG" -o /dev/null \
+      "${MEGACORPUS_HUB_URL}/stage_file/logs/ingest_sidecars/${id}.log" || log "could not stage this log on the hub"
+  }
   echo 1000 > /proc/self/oom_score_adj 2>/dev/null || log "could not raise oom_score_adj"  # inherited by every child
   [ "$N" -gt 0 ] 2>/dev/null || { log "no workers requested"; exit 0; }
   max_workers="${MEGACORPUS_MAX_WORKERS:-18}"
@@ -61,7 +67,6 @@ setsid bash -c '
   n_shm=$(( (${shm:-0} / 2 - 2) / 9 ))
   n_shm_budget=$(( (budget - 2) / (9 + 6) ))
   n_shm=$(( n_shm < n_shm_budget ? n_shm : n_shm_budget ))
-  id="sc-${LABEL}-$(od -An -N3 -tx1 /dev/urandom | tr -d " \n")"
   group() {  # <n_workers> <id_suffix> <task_kinds> <max_scratch_gib> <mem_gib>: one boot script per worker group
     [ "$1" -gt 0 ] || return 0
     env HOME="$base/home" MEGACORPUS_SCRATCH_ROOT="$base" MEGACORPUS_WORKERS="$1" MEGACORPUS_CPUS="$CPUS" \
@@ -87,10 +92,11 @@ setsid bash -c '
     # the rest of /dev/shm stays with training
     min_free=$(( shm - n_heavy * heavy_scratch - n_struct * 12 - (n_rest - n_struct) * 9 - 2 ))
   fi
-  [ "$n" -gt 0 ] || { log "no room: /var/tmp free ${disk:-?} GiB, /dev/shm free ${shm:-?} GiB; inert"; exit 0; }
-  mkdir -p "$base/home" || { log "cannot create $base; inert"; exit 0; }
+  [ "$n" -gt 0 ] || { log "no room: /var/tmp free ${disk:-?} GiB, /dev/shm free ${shm:-?} GiB; inert"; report; exit 0; }
+  mkdir -p "$base/home" || { log "cannot create $base; inert"; report; exit 0; }
   log "starting $n workers in $base ($n_heavy heavy-staging, $n_struct structure-first) on cpus $CPUS as $id" \
     "(requested $N; /var/tmp free ${disk} GiB, /dev/shm free ${shm} GiB)"
+  report
   if [ "$base" = /var/tmp/megacorpus_sidecar ]; then
     group "$n" q "" "$scratch" 16
   else
@@ -100,5 +106,5 @@ setsid bash -c '
     group "$(( n - n_heavy - n_struct ))" q named_seq_chunk,shield_delta_screen 8 16
   fi
   wait
-' megacorpus-sidecar "$N" "$CPUS" "$LABEL" "$HERE" < /dev/null >> "$LOG" 2>&1 &
+' megacorpus-sidecar "$N" "$CPUS" "$LABEL" "$HERE" "$LOG" < /dev/null >> "$LOG" 2>&1 &
 exit 0

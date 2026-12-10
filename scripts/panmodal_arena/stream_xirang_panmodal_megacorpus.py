@@ -1453,7 +1453,8 @@ class MegacorpusHubState:
 
     Work-queue tasks are claimed with a lease (`lease_token`, `lease_expires_unix`). Only the current lease holder
     may renew or acknowledge a task; expired leases are reclaimed into `pending/` (or `failed/` after
-    `MAX_TASK_LEASE_EXPIRIES` expiries), so a re-queued task never runs twice concurrently.
+    `MAX_TASK_LEASE_EXPIRIES` expiries), so a re-queued task never runs twice concurrently. The queue has its own
+    lock (`queue_lock`), so task requests never wait behind shard installs and progress writes (`lock`).
     """
 
     def __init__(
@@ -1471,6 +1472,7 @@ class MegacorpusHubState:
         self.auth_token = str(auth_token)
         self.lease_sec = float(lease_sec)
         self.lock = threading.Lock()
+        self.queue_lock = threading.Lock()
         assert_safe_storage_mount(
             self.root,
             min_free_gib=self.min_free_gib,
@@ -1679,7 +1681,7 @@ class MegacorpusHubState:
         task's expiry allowance. The window runs from the original claim, so a task that keeps killing its worker
         still expires as before.
         """
-        with self.lock:
+        with self.queue_lock:
             now = time.time()
             for doc in self._reclaim_expired_leases_locked():
                 if doc.get("claimed_by") == worker_id and float(doc.get("claimed_unix", 0.0)) > now - self.lease_sec / 3:
@@ -1715,7 +1717,7 @@ class MegacorpusHubState:
         return run_p, doc
 
     def renew_lease(self, task_id: str, lease_token: str) -> bool:
-        with self.lock:
+        with self.queue_lock:
             found = self._leased_task_locked(task_id, lease_token)
             if found is None:
                 return False
@@ -1725,7 +1727,7 @@ class MegacorpusHubState:
             return True
 
     def ack_task(self, task_id: str, lease_token: str, ack: Mapping[str, Any]) -> bool:
-        with self.lock:
+        with self.queue_lock:
             found = self._leased_task_locked(task_id, lease_token)
             if found is None:
                 return False
