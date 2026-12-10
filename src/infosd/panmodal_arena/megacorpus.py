@@ -43,6 +43,7 @@ from ..supply_demand.corpus import (
     sha256_file,
 )
 from ..supply_demand.spec import AA20, AA_TO_ID, assert_no_forbidden_infra_strings
+from .epoch_shard_plan import SEQUENCE_COMPONENTS
 from .spec import PAD_AA_ID
 
 MEGACORPUS_SEQ_SHARD_SCHEMA: str = "panmodal_megacorpus_seq_shard"
@@ -2760,6 +2761,40 @@ def _interleave_3d_and_seq_evenly(ids_3d: np.ndarray, ids_seq: np.ndarray) -> np
     return out
 
 
+def _keep_within_cap(
+    keys: np.ndarray, cap: int, known_k: np.ndarray, known_v: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Mask of the first `cap` occurrences of each key in `keys`, counting those earlier calls already took.
+
+    `known_k` (sorted keys) and `known_v` (how many of each were taken) carry the count across calls; the updated
+    pair is returned with the mask.
+    """
+    order = np.argsort(keys, kind="mergesort")
+    k_sorted = keys[order]
+    uniq, first, cnts = np.unique(k_sorted, return_index=True, return_counts=True)
+    intra_rank = np.arange(k_sorted.size, dtype=np.int64) - np.repeat(first, cnts)
+    if known_k.size > 0:
+        ins = np.searchsorted(known_k, uniq)
+        safe = np.minimum(ins, known_k.size - 1)
+        found = (ins < known_k.size) & (known_k[safe] == uniq)
+        prior = np.where(found, known_v[safe], 0)
+    else:
+        ins = np.zeros(uniq.size, dtype=np.int64)
+        found = np.zeros(uniq.size, dtype=bool)
+        prior = np.zeros(uniq.size, dtype=known_v.dtype)
+    rem = np.maximum(0, int(cap) - prior)
+    keep = np.zeros(keys.size, dtype=np.bool_)
+    keep[order[intra_rank < np.repeat(rem, cnts)]] = True
+    added = np.minimum(cnts, rem).astype(known_v.dtype)
+    if bool(found.any()):
+        known_v[ins[found]] += added[found]
+    new = ~found
+    if bool(new.any()):
+        known_k = np.insert(known_k, ins[new], uniq[new])
+        known_v = np.insert(known_v, ins[new], added[new])
+    return keep, known_k, known_v
+
+
 class StratifiedPanModalMegacorpusSampler(_TorchSampler[list[int]]):
     """Length-bucketed DDP batch sampler drawing `p_3d_batch_ratio` (`40%`) 3D + `60%` superfamily-balanced sequences.
 
@@ -2915,30 +2950,8 @@ class StratifiedPanModalMegacorpusSampler(_TorchSampler[list[int]]):
 
             pos_idx = np.flatnonzero(~dark_mask)
             if pos_idx.size > 0:
-                f_pos = fids_sh[pos_idx]
-                order = np.argsort(f_pos, kind="mergesort")
-                f_sorted = f_pos[order]
-                uniq, first, cnts = np.unique(f_sorted, return_index=True, return_counts=True)
-                intra_rank = np.arange(f_sorted.size, dtype=np.int32) - np.repeat(first, cnts)
-                if known_k.size > 0:
-                    ins = np.searchsorted(known_k, uniq)
-                    safe = np.minimum(ins, known_k.size - 1)
-                    found = (ins < known_k.size) & (known_k[safe] == uniq)
-                    prior = np.where(found, known_v[safe], 0)
-                else:
-                    ins = np.zeros(uniq.size, dtype=np.int64)
-                    found = np.zeros(uniq.size, dtype=bool)
-                    prior = np.zeros(uniq.size, dtype=np.int32)
-                rem = np.maximum(0, cap - prior)
-                keep_sorted = intra_rank < np.repeat(rem, cnts)
-                keep_mask[pos_idx[order[keep_sorted]]] = True
-                added = np.minimum(cnts, rem).astype(np.int32)
-                if bool(found.any()):
-                    known_v[ins[found]] += added[found]
-                nf = ~found
-                if bool(nf.any()):
-                    known_k = np.insert(known_k, ins[nf], uniq[nf])
-                    known_v = np.insert(known_v, ins[nf], added[nf])
+                keep_pos, known_k, known_v = _keep_within_cap(fids_sh[pos_idx], cap, known_k, known_v)
+                keep_mask[pos_idx[keep_pos]] = True
 
             if bool(keep_mask.any()):
                 chosen_global.append(int(active_base) + act_perm[keep_mask].astype(np.int64))
@@ -2992,7 +3005,18 @@ class StratifiedPanModalMegacorpusSampler(_TorchSampler[list[int]]):
 
         ids_3d_all, lens_3d_all = self._sample_3d_pool(rng, total_3d)
         ids_seq_all, lens_seq_all = self._sample_superfamily_balanced_seq_pool(rng, total_seq)
+        yield from self._iter_window_batches(rng, ids_3d_all, lens_3d_all, ids_seq_all, lens_seq_all, total_steps)
 
+    def _iter_window_batches(
+        self,
+        rng: np.random.Generator,
+        ids_3d_all: np.ndarray,
+        lens_3d_all: np.ndarray,
+        ids_seq_all: np.ndarray,
+        lens_seq_all: np.ndarray,
+        total_steps: int,
+    ) -> Iterator[list[int]]:
+        """This rank's slice of `total_steps` global batches cut from the epoch's pools in length-bucketed windows."""
         win = self.length_bucket_window
         for step_start in range(0, total_steps, win):
             w_steps = min(win, total_steps - step_start)
@@ -3027,11 +3051,147 @@ class StratifiedPanModalMegacorpusSampler(_TorchSampler[list[int]]):
                 yield rank_slice.tolist()
 
 
+class BudgetedEpochPanModalSampler(StratifiedPanModalMegacorpusSampler):
+    """One traversal per epoch of a fresh sequence pool drawn under explicit per-component token budgets.
+
+    Every sequence belongs to one component: `annotated_family` (it has a Layer-1 family id), `source_cluster` (no
+    family, but a cluster id of its source) or `cluster_less`. For each epoch the pool takes from every component
+    a random subset within the per-family and per-cluster caps whose training tokens fill that component's budget
+    (`None`: everything the caps allow; `0`: nothing), is shuffled once and consumed without repetition, so the
+    epoch has as many steps as the pool has full batches and no sequence is seen twice in it. A budget the dataset
+    cannot fill is an error; it is never met by repetition. Structure chains keep cycling through fresh
+    permutations of their pool at `p_3d_batch_ratio` documents per batch.
+
+    `epoch_pool_summary` describes the current epoch's pool per component (candidates under the caps and what was
+    taken, in documents and tokens).
+    """
+
+    def __init__(
+        self,
+        dataset: PanModalMegacorpusDataset,
+        *,
+        sequence_token_budgets: Mapping[str, int | None],
+        max_per_source_cluster_per_epoch: int,
+        **kwargs: Any,
+    ) -> None:
+        if "steps_per_epoch" in kwargs or "dark_keep_fraction" in kwargs:
+            raise ValueError("the epoch length and the family-less share follow from sequence_token_budgets")
+        super().__init__(dataset, **kwargs)
+        if set(sequence_token_budgets) != set(SEQUENCE_COMPONENTS):
+            raise ValueError(
+                f"sequence_token_budgets needs exactly {list(SEQUENCE_COMPONENTS)}, got {sorted(sequence_token_budgets)}"
+            )
+        if self.n_seq_per_batch < 1:
+            raise ValueError("a budgeted epoch needs at least one sequence per batch")
+        self.sequence_token_budgets: dict[str, int | None] = {
+            name: (None if sequence_token_budgets[name] is None else int(sequence_token_budgets[name]))
+            for name in SEQUENCE_COMPONENTS
+        }
+        if any(b is not None and b < 0 for b in self.sequence_token_budgets.values()):
+            raise ValueError(f"sequence_token_budgets must be >= 0 or None, got {self.sequence_token_budgets}")
+        self.max_per_source_cluster_per_epoch = max(1, int(max_per_source_cluster_per_epoch))
+        self.epoch_pool_summary: dict[str, dict[str, int]] = {}
+        self._pool: tuple[int, np.ndarray, np.ndarray] | None = None
+
+    def _epoch_sequence_pool(self) -> tuple[np.ndarray, np.ndarray]:
+        """The current epoch's sequence documents (global indices and lengths) in consumption order."""
+        if self._pool is not None and self._pool[0] == self.epoch:
+            return self._pool[1], self._pool[2]
+        rng = np.random.Generator(np.random.PCG64([self.seed, self.epoch, 0x5335A101]))
+        wanted = {name for name, budget in self.sequence_token_budgets.items() if budget != 0}
+        cand_ids: dict[str, list[np.ndarray]] = {name: [] for name in SEQUENCE_COMPONENTS}
+        cand_lens: dict[str, list[np.ndarray]] = {name: [] for name in SEQUENCE_COMPONENTS}
+        family_k, family_v = np.zeros((0,), dtype=np.uint32), np.zeros((0,), dtype=np.int32)
+        cluster_k, cluster_v = np.zeros((0,), dtype=np.uint64), np.zeros((0,), dtype=np.int32)
+
+        # One pass over the shards' metadata (family ids, cluster ids, offsets) in a seeded order; no tokens are read
+        for s_idx in rng.permutation(len(self.dataset.seq_shards)).tolist():
+            sh = self.dataset.seq_shards[int(s_idx)]
+            active_base, active_raw_locs = self.dataset.get_active_seq_shard_view(int(s_idx))
+            n_act = sh.n_sequences if active_raw_locs is None else int(active_raw_locs.size)
+            if n_act == 0:
+                continue
+            act_perm = rng.permutation(n_act).astype(np.int64)
+            raw_perm = act_perm if active_raw_locs is None else active_raw_locs[act_perm]
+            family = np.asarray(sh.family_ids, dtype=np.uint32)[raw_perm]
+            cluster = np.asarray(sh.source_cluster_ids, dtype=np.uint64)[raw_perm]
+            offs = np.asarray(sh.offsets, dtype=np.int64)
+            lens = np.minimum(offs[raw_perm + 1] - offs[raw_perm], self.max_seq_len).astype(np.int32)
+
+            in_family = family != 0
+            in_cluster = ~in_family & (cluster != 0)
+            taken: dict[str, np.ndarray] = {"cluster_less": np.flatnonzero(~in_family & ~in_cluster)}
+            idx = np.flatnonzero(in_family)
+            if idx.size > 0 and "annotated_family" in wanted:
+                keep, family_k, family_v = _keep_within_cap(family[idx], self.max_per_family_per_epoch, family_k, family_v)
+                taken["annotated_family"] = idx[keep]
+            idx = np.flatnonzero(in_cluster)
+            if idx.size > 0 and "source_cluster" in wanted:
+                keep, cluster_k, cluster_v = _keep_within_cap(
+                    cluster[idx], self.max_per_source_cluster_per_epoch, cluster_k, cluster_v
+                )
+                taken["source_cluster"] = idx[keep]
+            for name, pos in taken.items():
+                if name in wanted and pos.size > 0:
+                    cand_ids[name].append(int(active_base) + act_perm[pos])
+                    cand_lens[name].append(lens[pos])
+
+        pool_ids: list[np.ndarray] = []
+        pool_lens: list[np.ndarray] = []
+        summary: dict[str, dict[str, int]] = {}
+        for name in SEQUENCE_COMPONENTS:
+            ids = np.concatenate(cand_ids[name]) if cand_ids[name] else np.zeros((0,), dtype=np.int64)
+            lens = np.concatenate(cand_lens[name]) if cand_lens[name] else np.zeros((0,), dtype=np.int32)
+            order = rng.permutation(ids.size)
+            ids, lens = ids[order], lens[order]
+            budget = self.sequence_token_budgets[name]
+            n_take = int(ids.size)
+            if budget is not None:
+                cum = np.cumsum(lens, dtype=np.int64)
+                supplied = int(cum[-1]) if cum.size > 0 else 0
+                if supplied < budget:
+                    raise ValueError(
+                        f"epoch {self.epoch}: component {name!r} supplies {supplied:,} tokens in {ids.size:,} sequences "
+                        f"under the caps, short of its budget of {budget:,}; lower the budget, raise the cap or stage more"
+                    )
+                n_take = int(np.searchsorted(cum, budget, side="left")) + 1 if budget > 0 else 0
+            summary[name] = {
+                "candidate_documents": int(ids.size),
+                "candidate_tokens": int(lens.sum(dtype=np.int64)),
+                "documents": n_take,
+                "tokens": int(lens[:n_take].sum(dtype=np.int64)),
+            }
+            pool_ids.append(ids[:n_take])
+            pool_lens.append(lens[:n_take])
+
+        ids_all, lens_all = np.concatenate(pool_ids), np.concatenate(pool_lens)
+        steps = int(ids_all.size) // self.n_seq_per_batch
+        if steps < 1:
+            raise ValueError(
+                f"epoch {self.epoch}: a pool of {ids_all.size:,} sequences does not fill one batch of {self.n_seq_per_batch:,}"
+            )
+        order = rng.permutation(ids_all.size)[: steps * self.n_seq_per_batch]
+        self.epoch_pool_summary = summary
+        self._pool = (self.epoch, ids_all[order], lens_all[order])
+        return self._pool[1], self._pool[2]
+
+    def __len__(self) -> int:
+        return int(self._epoch_sequence_pool()[0].size) // self.n_seq_per_batch
+
+    def __iter__(self) -> Iterator[list[int]]:
+        ids_seq_all, lens_seq_all = self._epoch_sequence_pool()
+        total_steps = int(ids_seq_all.size) // self.n_seq_per_batch
+        rng = np.random.Generator(np.random.PCG64([self.seed, self.epoch, 0x5335A100]))
+        ids_3d_all, lens_3d_all = self._sample_3d_pool(rng, total_steps * self.n_3d_per_batch)
+        yield from self._iter_window_batches(rng, ids_3d_all, lens_3d_all, ids_seq_all, lens_seq_all, total_steps)
+
+
 __all__ = [
     "AFDB_CLUSTER_V6_REPS_TSV_URL",
     "ALPHAFOLD_CDN_PDB_V6_TEMPLATE",
     "ATOM_ORDER",
     "AfdbTarWorkItem",
+    "BudgetedEpochPanModalSampler",
     "CANONICAL_EBI_AFDB_V6_TARBALLS",
     "CANONICAL_EBI_AFDB_V6_UP_TARBALLS",
     "EBI_AFDB_V6_BASE_URL",
