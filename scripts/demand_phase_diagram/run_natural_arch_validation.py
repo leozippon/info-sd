@@ -42,7 +42,7 @@ DEFAULT_NATURAL_OUT_DIR = Path(
 )
 
 
-def build_canonical_s2_natural_arch_queue(
+def build_canonical_natural_arch_queue(
     bundle: Stage2Bundle,
     *,
     arm_id: str | None = None,
@@ -107,7 +107,7 @@ def build_canonical_s2_natural_arch_queue(
     return specs
 
 
-def build_s2_natural_attnres_queue(
+def build_natural_attnres_queue(
     bundle: Stage2Bundle,
     *,
     arm_id: str | None = None,
@@ -203,7 +203,7 @@ def main() -> None:
     bundle = Stage2Bundle(args.bundle_dir)
 
     if args.write_canonical_queue is not None:
-        q_specs = build_canonical_s2_natural_arch_queue(
+        q_specs = build_canonical_natural_arch_queue(
             bundle,
             arm_id=args.arm_id.strip() or None,
         )
@@ -222,7 +222,7 @@ def main() -> None:
         return
 
     if args.write_attnres_queue is not None:
-        q_specs = build_s2_natural_attnres_queue(
+        q_specs = build_natural_attnres_queue(
             bundle,
             arm_id=args.arm_id.strip() or None,
         )
@@ -264,7 +264,7 @@ def main() -> None:
                 sp for idx, sp in enumerate(specs) if idx % int(args.num_shards) == int(args.shard_index)
             ]
     else:
-        specs = build_canonical_s2_natural_arch_queue(bundle, arm_id=args.arm_id.strip() or None)
+        specs = build_canonical_natural_arch_queue(bundle, arm_id=args.arm_id.strip() or None)
 
     lease_mgr = (
         SharedLeaseManager(leases_dir, stale_after_sec=float(args.stale_lease_sec))

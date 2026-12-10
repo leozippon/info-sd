@@ -7,8 +7,8 @@ from typing import Any
 import pytest
 
 from scripts.supply_calibration.run_architecture_supply_suite import (
-    build_canonical_s1_architecture_queues,
-    build_s1_7_attnres_expansion_queue,
+    build_canonical_architecture_queues,
+    build_attnres_expansion_queue,
 )
 from scripts.supply_calibration.summarize_architecture_supply_suite import (
     summarize_architecture_receipts,
@@ -20,8 +20,8 @@ SpecPair = tuple[ArchitectureRunSpec, ArchitectureRunSpec]
 
 @pytest.fixture(scope="module")
 def specs() -> SpecPair:
-    base = build_canonical_s1_architecture_queues()
-    expansion = build_s1_7_attnres_expansion_queue()
+    base = build_canonical_architecture_queues()
+    expansion = build_attnres_expansion_queue()
     dense = next(s for s in base["s1_5_engram"] if s.run_id == "s1_5_dense_synth25m_ar_150m_muon_e20")
     target = next(
         s for s in expansion

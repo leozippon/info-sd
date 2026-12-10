@@ -42,7 +42,7 @@ DEFAULT_SYNTH_POOL_DIR = (
 )
 
 
-def build_canonical_s1_architecture_queues(
+def build_canonical_architecture_queues(
     *,
     scales: tuple[str, ...] = ("35m", "150m"),
     objectives: tuple[str, ...] = ("ar", "oa_uniform"),
@@ -190,7 +190,7 @@ def build_canonical_s1_architecture_queues(
 
     if include_attnres:
         queues["s1_7_residual_routing"].extend(
-            build_s1_7_attnres_expansion_queue(
+            build_attnres_expansion_queue(
                 synth_d_tokens=synth_d_tokens,
                 synth_m_families=synth_m_families,
                 seed=seed,
@@ -200,7 +200,7 @@ def build_canonical_s1_architecture_queues(
     return queues
 
 
-def build_s1_7_attnres_expansion_queue(
+def build_attnres_expansion_queue(
     *,
     synth_d_tokens: int = 25_000_000,
     synth_m_families: int = 4096,
@@ -383,7 +383,7 @@ def main() -> None:
     args = parse_args()
 
     if args.write_attnres_queue is not None:
-        spec_list = build_s1_7_attnres_expansion_queue()
+        spec_list = build_attnres_expansion_queue()
         rows = [sp.to_dict() for sp in spec_list]
         out_q = args.write_attnres_queue.resolve()
         if out_q.is_dir():
@@ -403,7 +403,7 @@ def main() -> None:
     if args.write_canonical_queues is not None:
         target_root = args.write_canonical_queues.resolve()
         target_root.mkdir(parents=True, exist_ok=True)
-        queues = build_canonical_s1_architecture_queues()
+        queues = build_canonical_architecture_queues()
         combined: list[dict[str, Any]] = []
         for campaign_id, spec_list in queues.items():
             sub_dir = target_root / campaign_id

@@ -16,15 +16,15 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.supply_calibration.run_architecture_supply_suite import (
-    build_canonical_s1_architecture_queues,
-    build_s1_7_attnres_expansion_queue,
+    build_canonical_architecture_queues,
+    build_attnres_expansion_queue,
 )
 from scripts.supply_calibration.summarize_architecture_supply_suite import (
     summarize_architecture_receipts,
 )
 from scripts.demand_phase_diagram.run_natural_arch_validation import (
-    build_canonical_s2_natural_arch_queue,
-    build_s2_natural_attnres_queue,
+    build_canonical_natural_arch_queue,
+    build_natural_attnres_queue,
 )
 from src.infosd.architectures import (
     BOS_TOKEN_ID,
@@ -417,7 +417,7 @@ def test_end_to_end_dual_pool_training_probes_and_summary(tmp_path: Path) -> Non
     summary = summarize_architecture_receipts([res_rand, res_synth])
     assert summary["n_completed_runs"] == 2
 
-    queues = build_canonical_s1_architecture_queues()
+    queues = build_canonical_architecture_queues()
     assert len(queues["s1_5_engram"]) > 0
     assert len(queues["s1_6_looped"]) > 0
     assert len(queues["s1_7_residual_routing"]) > 0
@@ -883,11 +883,11 @@ def test_attnres_end_to_end_run_milestone_probes_and_summary(tmp_path: Path) -> 
 
 def test_s1_7_and_s2_attnres_queue_builders_exact_counts_and_uniqueness() -> None:
     """Verify exact 112 + 154 S1 runs and 42 S2 natural runs with zero duplicates or infra leaks."""
-    base_queues = build_canonical_s1_architecture_queues()
+    base_queues = build_canonical_architecture_queues()
     base_runs = [sp for q in base_queues.values() for sp in q]
     assert len(base_runs) == 112
 
-    exp_runs = build_s1_7_attnres_expansion_queue()
+    exp_runs = build_attnres_expansion_queue()
     assert len(exp_runs) == 154
 
     base_ids = {sp.run_id for sp in base_runs}
@@ -912,14 +912,14 @@ def test_s1_7_and_s2_attnres_queue_builders_exact_counts_and_uniqueness() -> Non
     class _DummyNaturalBundle:
         arm_ids = ("cath_s40_25m",)
 
-    s2_base = build_canonical_s2_natural_arch_queue(_DummyNaturalBundle())  # type: ignore[arg-type]
-    s2_attnres = build_s2_natural_attnres_queue(_DummyNaturalBundle())  # type: ignore[arg-type]
-    assert len(s2_attnres) == 42
-    s2_ar_ids = [sp.run_id for sp in s2_attnres]
+    natural_base = build_canonical_natural_arch_queue(_DummyNaturalBundle())  # type: ignore[arg-type]
+    natural_attnres = build_natural_attnres_queue(_DummyNaturalBundle())  # type: ignore[arg-type]
+    assert len(natural_attnres) == 42
+    s2_ar_ids = [sp.run_id for sp in natural_attnres]
     assert len(set(s2_ar_ids)) == 42
-    assert {sp.run_id for sp in s2_base}.isdisjoint(set(s2_ar_ids))
+    assert {sp.run_id for sp in natural_base}.isdisjoint(set(s2_ar_ids))
 
-    for sp in s2_attnres:
+    for sp in natural_attnres:
         assert sp.batch_size * sp.grad_accum_steps == 128
         assert_no_forbidden_infra_strings(sp.to_dict(), label=sp.run_id)
         if sp.objective == "ar":
