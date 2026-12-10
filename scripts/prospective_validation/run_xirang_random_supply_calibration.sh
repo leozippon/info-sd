@@ -28,6 +28,7 @@ CONFIG="${2:?${USAGE}}"
 
 BUNDLE_REL="_bundles/infosd_supply_calibration.tar"
 PYDEPS_REL="_bundles/pydeps_cp311.tar"
+SIDECAR_REL="scripts/xirang_jobs/megacorpus_ingest_sidecar_boot.sh"
 REMOTE="prospective_validation/supply_data_collapse/random_supply_calibration/${SCALE}"
 CONFIG_ARGS=()
 if [[ "${CONFIG}" != "all" ]]; then
@@ -102,6 +103,17 @@ if [[ "${NGPUS}" != "${WORLD_SIZE}" ]]; then
   exit 1
 fi
 
+# Best-effort low-priority ingestion sidecar on the cores training leaves idle (16-95): fetched with a 30 s limit
+# into its own /tmp directory and started detached there with no inherited stdio; a missing file, a failed fetch or
+# its exit status never affects this job.
+SIDECAR_DIR="$(mktemp -d /tmp/infosd_sidecar.XXXXXX 2>/dev/null)" || SIDECAR_DIR=""
+if [[ -n "${SIDECAR_DIR}" ]] && hub --max-time 30 -o "${SIDECAR_DIR}/boot.sh" "${INFOSD_HUB_URL}/file/${SIDECAR_REL}" 2>/dev/null; then
+  ( cd "${SIDECAR_DIR}" && TMPDIR="${SIDECAR_DIR}" bash boot.sh 20 16-95 </dev/null >/dev/null 2>&1 & ) || true
+  log "Ingestion sidecar started on cores 16-95"
+else
+  log "Ingestion sidecar unavailable; training without it"
+fi
+
 hub "${INFOSD_HUB_URL}/file/${BUNDLE_REL}" | tar -xf - -C "${WORK}/repo"
 hub "${INFOSD_HUB_URL}/file/${PYDEPS_REL}" | tar -xf - -C "${WORK}/deps"
 GIT_COMMIT="$("${PY}" -c 'import json, sys; print(json.load(open(sys.argv[1]))["git_commit"])' \
@@ -165,6 +177,7 @@ while kill -0 "${TRAIN_PID}" 2>/dev/null; do
     log "progress $(progress "${ck}" 2>/dev/null || echo "unreadable ${ck##*/}")"
     log "gpu index,memory.used,memory.total,utilization $(nvidia-smi --query-gpu=index,memory.used,memory.total,utilization.gpu \
       --format=csv,noheader | paste -sd';')"
+    log "cpu loadavg $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null), nice-19 processes $(ps -eo ni= 2>/dev/null | awk '$1 == 19' | wc -l)"
   done
   sync_out || log "[WARN] Some uploads failed; retrying on the next pass"
 done

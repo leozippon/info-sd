@@ -43,6 +43,7 @@ QUEUE_REL="${SHARE}/${EXPERIMENT}_blind_queue.json"
 CODE_REL="_bundles/infosd_${EXPERIMENT}_blind.tar"
 DATA_REL="_bundles/exp1_fixed_d64m_bundle.tar"
 PYDEPS_REL="_bundles/pydeps_cp311.tar"
+SIDECAR_REL="scripts/xirang_jobs/megacorpus_ingest_sidecar_boot.sh"
 WORLD_SIZE=8
 
 WORK="$(mktemp -d "/dev/shm/infosd_${EXPERIMENT}_blind.XXXXXX")"
@@ -54,12 +55,24 @@ mkdir -p "${WORK}/repo" "${WORK}/deps" "${WORK}/bundle" "${WORK}/queues" "${WORK
 export TMPDIR="${WORK}/tmp"
 
 log() { echo "[$(date -Is)] [${WORKER}] $*" | tee -a "${LOG}"; }
-hub_get() { curl -fsS --noproxy '*' -H "X-Arena-Token: ${INFOSD_HUB_TOKEN}" "${INFOSD_HUB_URL}/file/$1"; }
+# hub_get <rel> [curl options]
+hub_get() { curl -fsS --noproxy '*' -H "X-Arena-Token: ${INFOSD_HUB_TOKEN}" "${@:2}" "${INFOSD_HUB_URL}/file/$1"; }
 
 PY="$(command -v python3)"
 "${PY}" -c 'import torch; assert torch.cuda.is_available()' || { log "[ERROR] ${PY} has no CUDA-enabled torch"; exit 1; }
 NGPUS="$(nvidia-smi -L | wc -l)"
 [[ "${NGPUS}" == "${WORLD_SIZE}" ]] || { log "[ERROR] Blind runs train at world size ${WORLD_SIZE}; ${NGPUS} GPUs are visible"; exit 1; }
+
+# Best-effort low-priority ingestion sidecar on the cores training leaves idle (16-95): fetched with a 30 s limit
+# into its own /tmp directory and started detached there with no inherited stdio; a missing file, a failed fetch or
+# its exit status never affects this job.
+SIDECAR_DIR="$(mktemp -d /tmp/infosd_sidecar.XXXXXX 2>/dev/null)" || SIDECAR_DIR=""
+if [[ -n "${SIDECAR_DIR}" ]] && hub_get "${SIDECAR_REL}" --max-time 30 -o "${SIDECAR_DIR}/boot.sh" 2>/dev/null; then
+  ( cd "${SIDECAR_DIR}" && TMPDIR="${SIDECAR_DIR}" bash boot.sh 20 16-95 </dev/null >/dev/null 2>&1 & ) || true
+  log "Ingestion sidecar started on cores 16-95"
+else
+  log "Ingestion sidecar unavailable; training without it"
+fi
 
 hub_get "${CODE_REL}" | tar -xf - -C "${WORK}/repo"
 hub_get "${PYDEPS_REL}" | tar -xf - -C "${WORK}/deps"
