@@ -1,4 +1,4 @@
-"""Focused unit & real-artifact verification tests for common-support FWL, paired bootstrap, OOF calibration, and s3_4 sizing."""
+"""Focused unit & real-artifact verification tests for common-support FWL, paired bootstrap, OOF calibration, and pure-sequence sizing."""
 from __future__ import annotations
 
 import json
@@ -272,7 +272,7 @@ def test_explicit_evolutionary_two_fold_oof_temperature_calibration() -> None:
     assert comp["family_disjoint_2fold_oof_calibrated"]["H_potts"] < comp["uncalibrated_raw"]["H_potts"]
 
 
-def test_s3_4_unclipped_superfamily_bootstrap_and_oof_temperature() -> None:
+def test_pure_seq_unclipped_superfamily_bootstrap_and_oof_temperature() -> None:
     """6.2: Verify unclipped_family_bootstrap allows alpha >= 1.0 and superfamily OOF calibration has zero overlap."""
     # Construct synthetic superlinear rows (alpha_true = 1.15 > 1.0)
     rows = []
@@ -357,34 +357,34 @@ def test_real_regenerated_summaries_provenance_and_invariants() -> None:
     }
 
     # 1.1/1.7 & 1.2: Takeoff deduplication & terminal-only 12-pair bootstrap
-    s12_path = REPO_ROOT / "results/supply_calibration/optimizer_precision_invariance/s1_multimodal_summary.json"
-    s12 = json.loads(s12_path.read_text(encoding="utf-8"))
-    s12_fp32 = s12["paired_endpoint_contrasts"]["contrasts"]["precision_fp32_strict_vs_bf16"]
-    assert s12_fp32["n_independent_model_pairs"] == 12
-    assert s12_fp32["milestone_pooling_used"] is False
+    optimizer_summary_path = REPO_ROOT / "results/supply_calibration/optimizer_precision_invariance/s1_multimodal_summary.json"
+    optimizer_summary = json.loads(optimizer_summary_path.read_text(encoding="utf-8"))
+    optimizer_fp32 = optimizer_summary["paired_endpoint_contrasts"]["contrasts"]["precision_fp32_strict_vs_bf16"]
+    assert optimizer_fp32["n_independent_model_pairs"] == 12
+    assert optimizer_fp32["milestone_pooling_used"] is False
 
-    s17_path = REPO_ROOT / "results/supply_calibration/architecture_mechanisms/residual_routing/s1_architecture_suite_summary.json"
-    s17 = json.loads(s17_path.read_text(encoding="utf-8"))
-    assert "E_takeoff_abs005" in s17["runs"][0] and "W_abs005" in s17["runs"][0]
-    assert "generalization_window_W" not in s17["runs"][0]
+    residual_routing_path = REPO_ROOT / "results/supply_calibration/architecture_mechanisms/residual_routing/s1_architecture_suite_summary.json"
+    residual_routing = json.loads(residual_routing_path.read_text(encoding="utf-8"))
+    assert "E_takeoff_abs005" in residual_routing["runs"][0] and "W_abs005" in residual_routing["runs"][0]
+    assert "generalization_window_W" not in residual_routing["runs"][0]
 
     # 2.4: Explicit evolutionary 15,521-residue 2-fold OOF temperature calibration
-    s24_path = REPO_ROOT / "results/demand_and_phase_transitions/explicit_evolutionary_baselines/s2_4_evolutionary_explicit_summary.json"
-    s24 = json.loads(s24_path.read_text(encoding="utf-8"))
-    oof_24 = s24["oof_temperature_calibration_m2372_15521"]["full_sequence"]
-    assert oof_24["n_residues"] == 15_521
-    assert oof_24["side_by_side_comparison"]["family_disjoint_2fold_oof_calibrated"]["superfamily_overlap_count"] == 0
+    explicit_evolutionary_path = REPO_ROOT / "results/demand_and_phase_transitions/explicit_evolutionary_baselines/s2_4_evolutionary_explicit_summary.json"
+    explicit_evolutionary = json.loads(explicit_evolutionary_path.read_text(encoding="utf-8"))
+    explicit_evolutionary_oof = explicit_evolutionary["oof_temperature_calibration_m2372_15521"]["full_sequence"]
+    assert explicit_evolutionary_oof["n_residues"] == 15_521
+    assert explicit_evolutionary_oof["side_by_side_comparison"]["family_disjoint_2fold_oof_calibrated"]["superfamily_overlap_count"] == 0
 
-    # 6.2: s3_4 calibration unclipped superfamily bootstrap & leakage audit
-    s34_path = REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_calibration_and_sizing.json"
-    s34 = json.loads(s34_path.read_text(encoding="utf-8"))
-    assert s34["superfamily_demand_extrapolation"]["unclipped_family_bootstrap"]["alpha_clipped"] is False
-    assert s34["stage2_holdout_calibration_and_leakage_audit"]["milestone_peak_selection_audit"][
+    # 6.2: pure-sequence calibration unclipped superfamily bootstrap & leakage audit
+    pure_seq_sizing_path = REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_calibration_and_sizing.json"
+    pure_seq_sizing = json.loads(pure_seq_sizing_path.read_text(encoding="utf-8"))
+    assert pure_seq_sizing["superfamily_demand_extrapolation"]["unclipped_family_bootstrap"]["alpha_clipped"] is False
+    assert pure_seq_sizing["stage2_holdout_calibration_and_leakage_audit"]["milestone_peak_selection_audit"][
         "zero_milestone_peak_leakage_on_350m_anchors"
     ] is True
 
     # Check .sha256 sidecars match exact file digests
-    for p in (mt_path, cg_path, main_study_af3_path, oa_path, pm_path, s12_path, s17_path, s24_path, s34_path):
+    for p in (mt_path, cg_path, main_study_af3_path, oa_path, pm_path, optimizer_summary_path, residual_routing_path, explicit_evolutionary_path, pure_seq_sizing_path):
         sidecar = Path(f"{p}.sha256")
         assert sidecar.is_file(), f"Missing sidecar for {p}"
         recorded = sidecar.read_text(encoding="utf-8").strip().split()[0]

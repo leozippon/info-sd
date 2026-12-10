@@ -2500,16 +2500,16 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
     eval_unseen_list: list[AnnotatedSequence] = []
     seen_eval_shas: set[str] = set()
 
-    s34_manifest_path = cfg.s3_4_bundle_dir / "bundle_manifest.json"
-    if s34_manifest_path.is_file():
-        s34_manifest = json.loads(s34_manifest_path.read_text(encoding="utf-8"))
-        held_out_cath_t.update(str(x) for x in s34_manifest.get("unseen_fold_topologies", []) if x)
+    pure_seq_manifest_path = cfg.s3_4_bundle_dir / "bundle_manifest.json"
+    if pure_seq_manifest_path.is_file():
+        pure_seq_manifest = json.loads(pure_seq_manifest_path.read_text(encoding="utf-8"))
+        held_out_cath_t.update(str(x) for x in pure_seq_manifest.get("unseen_fold_topologies", []) if x)
     else:
-        s34_manifest = {}
+        pure_seq_manifest = {}
 
-    s34_unseen_npz = cfg.s3_4_bundle_dir / "splits/eval_unseen_fold.npz"
-    if s34_unseen_npz.is_file():
-        uf_store, uf_meta = load_packed_split_npz(s34_unseen_npz)
+    pure_seq_unseen_npz = cfg.s3_4_bundle_dir / "splits/eval_unseen_fold.npz"
+    if pure_seq_unseen_npz.is_file():
+        uf_store, uf_meta = load_packed_split_npz(pure_seq_unseen_npz)
         uf_seqs = decode_packed_store_fast(uf_store)
         for idx, sq in enumerate(uf_seqs):
             sid = str(uf_meta["ids"][idx])
@@ -2826,49 +2826,49 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
 
     # 2a. Load existing `s3_4_expanded_bundle` sequences and re-verify against upgraded Layer 1
     seen_candidate_shas: set[str] = set(all_holdout_shas)
-    s34_raw_records: list[tuple[str, str, str]] = []
-    s34_train_npz = cfg.s3_4_bundle_dir / "splits/train_s3_4_expanded_balanced_full.npz"
-    if s34_train_npz.is_file():
-        s34_store, s34_meta = load_packed_split_npz(s34_train_npz)
-        s34_seqs = decode_packed_store_fast(s34_store)
-        for idx, sq in enumerate(s34_seqs):
+    pure_seq_raw_records: list[tuple[str, str, str]] = []
+    pure_seq_train_npz = cfg.s3_4_bundle_dir / "splits/train_s3_4_expanded_balanced_full.npz"
+    if pure_seq_train_npz.is_file():
+        pure_seq_store, pure_seq_meta = load_packed_split_npz(pure_seq_train_npz)
+        pure_seq_seqs = decode_packed_store_fast(pure_seq_store)
+        for idx, sq in enumerate(pure_seq_seqs):
             if cfg.min_len <= len(sq) <= cfg.max_len:
-                s34_raw_records.append(
-                    (str(s34_meta["ids"][idx]), normalize_family_id(str(s34_meta["cath_h"][idx])), sq)
+                pure_seq_raw_records.append(
+                    (str(pure_seq_meta["ids"][idx]), normalize_family_id(str(pure_seq_meta["cath_h"][idx])), sq)
                 )
-        del s34_store, s34_seqs
+        del pure_seq_store, pure_seq_seqs
 
-    s34_clean_l1, s34_l1_stats = filter_records_layer1(
-        s34_raw_records,
+    pure_seq_clean_l1, pure_seq_l1_stats = filter_records_layer1(
+        pure_seq_raw_records,
         forbidden_sigs=forbidden_sigs,
         forbidden_accs=forbidden_accs,
         acc_to_fam=clean_acc_to_fam,
         forbidden_shas=all_holdout_shas,
     )
-    del s34_raw_records
+    del pure_seq_raw_records
 
     cand_by_fam: dict[str, list[tuple[str, str]]] = defaultdict(list)
     cand_dark: list[tuple[str, str]] = []
     uniref_dedup_ref: list[tuple[str, str]] = []
-    base_tokens_s34 = 0
+    base_tokens_pure_seq = 0
 
-    for sid, fam, sq in s34_clean_l1:
+    for sid, fam, sq in pure_seq_clean_l1:
         sh = seq_sha256(sq)
         if sh in seen_candidate_shas:
             continue
         seen_candidate_shas.add(sh)
-        base_tokens_s34 += len(sq)
+        base_tokens_pure_seq += len(sq)
         if not sid.startswith("OMG50_"):
             uniref_dedup_ref.append((sid, sq))
         if fam:
             cand_by_fam[fam].append((sid, sq))
         else:
             cand_dark.append((sid, sq))
-    del s34_clean_l1
+    del pure_seq_clean_l1
 
     # 2b. Stream `uniref90.fasta.gz` for `<90%` family homolog diversity + dark token headroom
     per_fam_pre_cap = int(cfg.max_per_family) + int(cfg.k_homologs) + 24
-    est_needed_dark_toks = max(250_000_000, int(1.20 * float(cfg.target_tokens)) - base_tokens_s34)
+    est_needed_dark_toks = max(250_000_000, int(1.20 * float(cfg.target_tokens)) - base_tokens_pure_seq)
     # Auto-calibrate dark_keep_mod: for full 121.5M UniRef90 (~22B valid tokens), mod=12 yields ~1.8B dark headroom;
     # for small synthetic FASTAs (<2 MB), mod=1 keeps 100% of clean unannotated records.
     u90_size = cfg.uniref90_fasta_gz.stat().st_size if cfg.uniref90_fasta_gz.is_file() else 0
@@ -3701,7 +3701,7 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
             "eval_global_natural": eval_global_meta,
         },
         "arms": arms_manifest,
-        "benchmarks": s34_manifest.get("benchmarks", {}),
+        "benchmarks": pure_seq_manifest.get("benchmarks", {}),
     }
     manifest_sha = write_json_with_sha256(out_dir / "bundle_manifest.json", bundle_manifest)
 
@@ -3710,7 +3710,7 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
         "created_utc": _now_utc(),
         "bundle_manifest_sha256": manifest_sha,
         "source_screening_summary": {
-            "s3_4_base_records_input": int(s34_l1_stats["n_input"]),
+            "s3_4_base_records_input": int(pure_seq_l1_stats["n_input"]),
             "uniref90_raw_clusters_streamed": int(u90_stats["n_records"]),
             "uniref90_annotated_added": int(n_u90_added_annot),
             "uniref90_dark_added": int(n_u90_added_dark),
@@ -3733,7 +3733,7 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
             "multidomain_cath_bridge_accessions": len(multidomain_cath_accs),
             "pfam_bridge_accessions": len(pfam_bridge_accs),
             "total_forbidden_accessions_blocked": len(forbidden_accs),
-            "s3_4_reverified_evicted": int(s34_l1_stats["n_input"] - s34_l1_stats["n_kept"]),
+            "s3_4_reverified_evicted": int(pure_seq_l1_stats["n_input"] - pure_seq_l1_stats["n_kept"]),
             "uniref90_layer1_evicted": int(u90_stats["n_layer1_evicted"]),
         },
         "layer2_diamond_ultra_sensitive_shield": {
@@ -3938,15 +3938,15 @@ def run_synthetic_smoke_test(base_dir: Path | None = None) -> dict[str, Any]:
             return "".join(aa_arr[rng.integers(0, 20, size=L)].tolist())
 
         # Create synthetic s3_4 base bundle with 1 held-out topology `9.90.90.10` and 2,010 clean families
-        s34_dir = root / "s3_4_base"
-        (s34_dir / "splits").mkdir(parents=True, exist_ok=True)
+        pure_seq_dir = root / "s3_4_base"
+        (pure_seq_dir / "splits").mkdir(parents=True, exist_ok=True)
         unseen_seq = _rand_seq(60)
         save_fast_packed_split_npz(
-            s34_dir / "splits/eval_unseen_fold.npz",
+            pure_seq_dir / "splits/eval_unseen_fold.npz",
             [AnnotatedSequence(seq_id="UniRef50_U99999", sequence=unseen_seq, cath_h="9.90.90.10", cath_t="9.90.90.10"[:7])],
         )
         write_json_with_sha256(
-            s34_dir / "bundle_manifest.json",
+            pure_seq_dir / "bundle_manifest.json",
             {"schema": BUNDLE_SCHEMA, "unseen_fold_topologies": ["9.90.90"], "benchmarks": {}},
         )
 
@@ -3960,7 +3960,7 @@ def run_synthetic_smoke_test(base_dir: Path | None = None) -> dict[str, Any]:
             base_recs.append(
                 AnnotatedSequence(seq_id=f"UniRef50_Q{f_idx:05d}", sequence=_rand_seq(52), cath_h=ch, cath_t=ct)
             )
-        save_fast_packed_split_npz(s34_dir / "splits/train_s3_4_expanded_balanced_full.npz", base_recs)
+        save_fast_packed_split_npz(pure_seq_dir / "splits/train_s3_4_expanded_balanced_full.npz", base_recs)
 
         # Synthetic UniRef90 adding a 3rd homolog to first 30 families + 1 forbidden Layer-1 record
         ipr_dir = root / "interpro"
@@ -4025,7 +4025,7 @@ def run_synthetic_smoke_test(base_dir: Path | None = None) -> dict[str, Any]:
         cfg = PanmodalCorpusConfig(
             out_bundle_dir=out_bundle,
             work_dir=root / "work",
-            s3_4_bundle_dir=s34_dir,
+            s3_4_bundle_dir=pure_seq_dir,
             uniref90_fasta_gz=u90_path,
             omg_dir=root / "empty_omg",
             cath_s40_tgz=root / "nonexistent_cath.tgz",

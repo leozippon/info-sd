@@ -321,10 +321,10 @@ def test_bug2b_decontamination_fail_fast_manifest_stamping_and_truncated_targz_g
     valid_shield = _build_minimal_test_shield(tmp_path / "real_shield_env")
     extracted_foldseek_bin = valid_shield / "bin/foldseek"
 
-    inc_s34 = tmp_path / "incomplete_s34"
-    (inc_s34 / "splits").mkdir(parents=True)
+    incomplete_pure_seq = tmp_path / "incomplete_pure_seq"
+    (incomplete_pure_seq / "splits").mkdir(parents=True)
     save_fast_packed_split_npz(
-        inc_s34 / "splits/eval_unseen_fold.npz",
+        incomplete_pure_seq / "splits/eval_unseen_fold.npz",
         [
             AnnotatedSequence(
                 seq_id="U1",
@@ -335,14 +335,14 @@ def test_bug2b_decontamination_fail_fast_manifest_stamping_and_truncated_targz_g
         ],
     )
     write_json_with_sha256(
-        inc_s34 / "bundle_manifest.json",
+        incomplete_pure_seq / "bundle_manifest.json",
         {"schema": BUNDLE_SCHEMA, "unseen_fold_topologies": ["9.90.90"], "benchmarks": {}},
     )
     with pytest.raises(RuntimeError, match="homolog_50_pairs is empty"):
         prepare_consolidated_3layer_shield(
             shield_dir=tmp_path / "bad_shield",
             work_dir=tmp_path / "bad_shield_work",
-            s3_4_bundle_dir=inc_s34,
+            s3_4_bundle_dir=incomplete_pure_seq,
             diamond_bin=diamond_bin,
             foldseek_tarball_or_bin=extracted_foldseek_bin,
             threads=2,
@@ -787,7 +787,7 @@ def test_bug2d_rescore_worker_filenames_rank0_gather_no_cleanup_barrier_and_endg
 # --------------------------------------------------------------------------- #
 
 
-def test_provenance_stamping_run_id_collision_guard_and_s3_4_spot_autoresume(tmp_path: Path) -> None:
+def test_provenance_stamping_run_id_collision_guard_and_pure_seq_spot_autoresume(tmp_path: Path) -> None:
     # 1) Live repo + cluster staged `.git_provenance.json` fallback
     prov_live = collect_runtime_provenance({"lr": 1e-3, "epochs": 14}, repo_root=REPO_ROOT)
     assert len(prov_live["git_commit"]) >= 7 and prov_live["git_commit"] != "unknown"
@@ -901,7 +901,7 @@ def test_provenance_stamping_run_id_collision_guard_and_s3_4_spot_autoresume(tmp
 # --------------------------------------------------------------------------- #
 
 
-def test_s3_4_endgame_causal_ar_all_five_pillars_cpu_smoke(tmp_path: Path) -> None:
+def test_pure_seq_endgame_causal_ar_all_five_pillars_cpu_smoke(tmp_path: Path) -> None:
     torch.manual_seed(20261207)
     arch = build_nextgen_architecture_spec("pure_seq_nextgen", "0.5m", engram_multiplier=0.25)
     r_spec = NextGenRunSpec(
