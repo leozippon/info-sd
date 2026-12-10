@@ -112,7 +112,7 @@ def test_prepare_dedup_sharding_and_summarize_roundtrip(tmp_path: Path) -> None:
     assert manifest["counts"]["n_main_study_pending_af3"] == 2
     assert manifest["skip_counts"]["non_canonical_aa"] == 1
     assert (out_dir / "manifest.json.sha256").is_file()
-    assert (out_dir / "launch_s3_2_af3_worker.sh").is_file()
+    assert (out_dir / "launch_main_study_af3_worker.sh").is_file()
 
     # Verify seq_cached is NOT in any pending shard!
     staged_shas = set()

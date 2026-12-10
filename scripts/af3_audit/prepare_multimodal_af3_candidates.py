@@ -876,14 +876,14 @@ def prepare_main_study_af3(
         bucket_counts[assign_af3_length_bucket(int(r["length"]), buckets=buckets)] += 1
 
     # 6. Emit ready-to-run H100 worker launch script for im-dddb5m5apzxbpuw2
-    launch_sh = out_dir / "launch_s3_2_af3_worker.sh"
+    launch_sh = out_dir / "launch_main_study_af3_worker.sh"
     launch_sh.write_text(
         """#!/usr/bin/env bash
 # Ready-to-run single-sequence AlphaFold 3 shard worker for Section 3.2 Main-Study Re-Evaluation.
 # Runs inside BeijingJ-02 AF3 image: im-dddb5m5apzxbpuw2
-# Usage: bash launch_s3_2_af3_worker.sh <SHARD_START:SHARD_END> [GPUS] [BUNDLE_ROOT] [SHARD_SUBDIR]
+# Usage: bash launch_main_study_af3_worker.sh <SHARD_START:SHARD_END> [GPUS] [BUNDLE_ROOT] [SHARD_SUBDIR]
 # Example (8x H100 node processing Tier-1 shards 0..7):
-#   bash launch_s3_2_af3_worker.sh 0:7 0,1,2,3,4,5,6,7 /mnt/c20250608/liuzipeng/results/s3_2_main_study_af3 shards_tier1_esmfold_paired
+#   bash launch_main_study_af3_worker.sh 0:7 0,1,2,3,4,5,6,7 /mnt/c20250608/liuzipeng/results/s3_2_main_study_af3 shards_tier1_esmfold_paired
 set -euo pipefail
 
 SHARD_RANGE="${1:?Specify shard range e.g. 0:7}"
@@ -972,7 +972,7 @@ export PYTHONPATH="${REPO_ROOT}"
             "provenance_index": "provenance_index.jsonl.gz",
             "already_scored_af3_cache": "already_scored_af3_cache.jsonl",
             "pending_unique_sequences": "pending_unique_sequences.jsonl",
-            "launch_script": "launch_s3_2_af3_worker.sh",
+            "launch_script": "launch_main_study_af3_worker.sh",
         },
         "wall_sec": round(time.perf_counter() - t0, 2),
     }
