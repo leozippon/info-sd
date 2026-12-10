@@ -8,9 +8,7 @@ No subcommand ever deletes a raw source, a shard or an index: superseded shards 
 
   quarantine            move shards whose source_tag matches a regex (and matching done-task markers) aside
   retire-legacy-queue   move pending/failed (and, with no live workers, running) legacy task files aside
-  chunk-fasta           resumable FASTA / MMseqs2-DB / A3M-tar -> `<tag>_chunkNNNN.fa.gz` chunks + tasks; cluster
-                        members carry their source cluster id as an `SC=<int>` header token
-  enqueue-seq-chunks    (re-)enqueue tasks for existing chunks
+  enqueue-seq-chunks    (re-)enqueue tasks for the chunks staged so far (idempotent; re-run while chunking runs)
   enqueue-foldseek-slices  enqueue struct3d tasks for slice tars or slice directories
   enqueue-delta-screens enqueue delta screens for Track A shards sealed against a predecessor shield
   enqueue-heavy-staging enqueue one memory-heavy staging step below as a `sidecar_heavy_staging` task
@@ -24,6 +22,9 @@ before allocating it when the declared budget is smaller. The hub address and to
 
   slice-esmatlas-db     ESM Atlas high-confidence selection + contiguous-range Foldseek slices + quality TSVs
   build-afdb50-confidence-table  sealed seq_sha256 -> (exact | cluster_average, pLDDT) table for AFDB50 chains
+  chunk-fasta           resumable FASTA / MMseqs2-DB / A3M-tar -> `<tag>_chunkNNNN.fa.gz` chunks; cluster members
+                        carry their source cluster id as an `SC=<int>` header token (an MMseqs2 source's from the
+                        membership map of its cluster or alignment DB)
 
 Task ids keep the legacy `seq_<tag>_<trk4>_cNNNN` / `s3d_<prefix>_sNNN` forms so completed tasks are recognised.
 Lower `priority` runs first (hub `pop_task` order).
@@ -55,12 +56,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.panmodal_arena.stream_xirang_panmodal_megacorpus import (  # noqa: E402
+    MMSEQS_DBTYPE_AMINO_ACIDS,
     NO_SOURCE_CLUSTER,
     SHIELD_DELTA_RECEIPTS_DIRNAME,
     SOURCE_CLUSTER_HEADER_PREFIX,
-    _iter_mmseqs_seq_flat_db,
     _parse_a3m_entry,
     iter_a3m_ffdata_stream_entries,
+    slugify_source_tag,
 )
 from scripts.panmodal_arena.xirang.megacorpus_ingest_worker import HEAVY_STAGING, Hub  # noqa: E402
 from src.infosd.core.io import sha256_file, write_json_with_sha256  # noqa: E402
@@ -232,6 +234,8 @@ def cmd_requeue_failed(args: argparse.Namespace) -> None:
 # Sequence chunking
 # --------------------------------------------------------------------------- #
 
+SEQ_STAGE_REL = "_staging/seq_sources"
+
 
 def _skip_fasta_records(fh: Any, n_skip: int, block: int = 64 << 20) -> Iterator[bytes]:
     """Yield the binary FASTA lines that follow the first `n_skip` records (counted by line-initial `>`)."""
@@ -261,30 +265,38 @@ def _skip_fasta_records(fh: Any, n_skip: int, block: int = 64 << 20) -> Iterator
         carry += blk
 
 
+MEMBERSHIP_BYTES_PER_KEY, MEMBERSHIP_BYTES_PER_CLUSTER = 4, 56  # the map; the index, its sort order and sorted copy
+
+
 def _load_mmseqs_cluster_of(
-    membership_db: Path, n_member_keys: int, *, group_bytes: int = 256 << 20
+    hub: Hub, membership_db: str, n_member_keys: int, mem_gib: float, *, group_bytes: int = 256 << 20
 ) -> tuple[np.ndarray, dict[str, int]]:
     """Member key -> cluster key (`uint32`, `NO_SOURCE_CLUSTER` where unlisted) from an MMseqs2 cluster or alignment
     DB, whose entry for each cluster (keyed by its representative) starts every line with one member key.
 
-    Read in data order, one group of whole entries at a time, with vectorized parsing; a member listed by several
+    The map must be whole in memory: `MEMBERSHIP_BYTES_PER_KEY` per sequence key plus `MEMBERSHIP_BYTES_PER_CLUSTER`
+    per cluster plus 2 GiB of group buffers, checked against `mem_gib` once the clusters are counted. The DB is
+    streamed in data order, one group of whole entries at a time, with vectorized parsing; a member listed by several
     clusters keeps the first, and the count of such members is returned with the other statistics.
     """
-    with Path(f"{membership_db}.index").open("rb") as idx_fh:
-        idx = _load_index_columns(idx_fh)
+    with hub.stream(f"{membership_db}.index") as fh:
+        idx = _load_index_columns(fh)
+    _require_budget(f"{membership_db} ({n_member_keys:,} sequence keys, {idx.shape[0]:,} clusters)",
+                    MEMBERSHIP_BYTES_PER_KEY * n_member_keys + MEMBERSHIP_BYTES_PER_CLUSTER * idx.shape[0] + 2 * 2**30,
+                    mem_gib)
     idx = idx[np.argsort(idx[:, 1], kind="stable")]
     if int(idx[:, 0].max()) >= NO_SOURCE_CLUSTER:
         raise RuntimeError(f"{membership_db}: cluster keys do not fit uint32")
     cluster_of = np.full(n_member_keys, NO_SOURCE_CLUSTER, dtype=np.uint32)
     n_lines = n_multi = 0
-    with Path(membership_db).open("rb") as fh:
+    with hub.stream(membership_db) as fh:
+        data = _ForwardReader(fh, membership_db)
         g0 = 0
         while g0 < idx.shape[0]:
             start = int(idx[g0, 1])
             g1 = max(g0 + 1, int(np.searchsorted(idx[:, 1], start + group_bytes, side="left")))
             end = int(idx[g1 - 1, 1] + idx[g1 - 1, 2])
-            fh.seek(start)
-            a = np.frombuffer(fh.read(end - start), dtype=np.uint8)
+            a = np.frombuffer(data.read_at(start, end - start), dtype=np.uint8)
             ent = idx[g0:g1, 1] - start
             cand = np.concatenate([ent, np.flatnonzero(a == 10) + 1])
             cand = cand[cand < a.size]
@@ -315,50 +327,96 @@ def _load_mmseqs_cluster_of(
         "n_members_in_several_clusters": n_multi,
         "n_sequence_keys_without_cluster": int((cluster_of == NO_SOURCE_CLUSTER).sum()),
     }
-    log(f"{membership_db.name}: {stats}")
+    log(f"{membership_db}: {stats}")
     return cluster_of, stats
 
 
-def _mmseqs_n_keys(db: Path) -> int:
-    """1 + the largest key of a key-sorted MMseqs2 DB index (read from its last line)."""
-    idx_p = Path(f"{db}.index")
-    with idx_p.open("rb") as fh:
-        fh.seek(max(0, idx_p.stat().st_size - 4096))
-        last = fh.read().rstrip(b"\n").rsplit(b"\n", 1)[-1]
-    return int(last.split(b"\t")[0]) + 1
+def _index_rows(fh: Any) -> Iterator[list[int]]:
+    for b in _line_blocks(fh):
+        yield from np.array(b.split(), dtype=np.int64).reshape(-1, 3).tolist()
 
 
-def _check_source_clustering(args: argparse.Namespace) -> None:
-    if (args.source_records == "cluster_members") != bool(args.source_cluster_kind):
-        raise ValueError("--source-cluster-kind is given exactly with --source-records cluster_members")
+def _mmseqs_n_keys_in_key_order(hub: Hub, db: str) -> int:
+    """1 + the largest key of an MMseqs2 DB, after checking that its data are stored in key order (as streaming
+    needs), so a DB that cannot be streamed fails before any work rather than hours into it."""
+    last = np.array([-1, -1], dtype=np.int64)
+    with hub.stream(f"{db}.index") as fh:
+        for b in _line_blocks(fh):
+            a = np.array(b.split(), dtype=np.int64).reshape(-1, 3)[:, :2]
+            if not np.all(np.diff(np.vstack([last, a]), axis=0) > 0):
+                raise RuntimeError(f"{db}: keys or data are not in key order, which streaming needs")
+            last = a[-1]
+    return int(last[0]) + 1
+
+
+def _iter_mmseqs_stream_records(
+    hub: Hub, db: str, *, source_tag: str, cluster_of: np.ndarray | None, min_len: int = 50, max_len: int = 1024
+) -> Iterator[tuple[Any, ...]]:
+    """The records `_iter_mmseqs_seq_flat_db` yields from local files (same ids, length filter and cluster check),
+    read from hub streams of the amino-acid DB and its headers, each once front to back."""
+    raw = _read_all(hub, f"{db}.dbtype")
+    dbtype = int.from_bytes(raw, "little")
+    if len(raw) != 4 or (dbtype & 0xFFFF) != MMSEQS_DBTYPE_AMINO_ACIDS or (dbtype >> 16) & 1:
+        raise ValueError(f"{db} is not an uncompressed MMseqs2 amino-acid DB")
+    tag_upper = slugify_source_tag(source_tag).upper()[:12] or "MMSEQS"
+    with hub.stream(f"{db}.index") as s_idx, hub.stream(db) as s_data, hub.stream(f"{db}_h.index") as h_idx, \
+            hub.stream(f"{db}_h") as h_data:
+        seqs, hdrs = _ForwardReader(s_data, db), _ForwardReader(h_data, f"{db}_h")
+        h_rows = _index_rows(h_idx)
+        h_cur = next(h_rows, None)
+        for key, s_off, s_len in _index_rows(s_idx):
+            while h_cur is not None and h_cur[0] < key:
+                h_cur = next(h_rows, None)
+            if s_len < min_len:
+                continue
+            sq = seqs.read_at(s_off, s_len).rstrip(b"\x00\r\n ").decode("ascii", errors="replace").upper()
+            if "\n" in sq or sq.startswith(">"):
+                raise ValueError(f"Multi-line entry {key} in amino-acid DB {db}; not a flat sequence DB")
+            if not (min_len <= len(sq) <= max_len):
+                continue
+            rid = f"{tag_upper}_{key}"
+            if h_cur is not None and h_cur[0] == key:
+                fields = hdrs.read_at(h_cur[1], h_cur[2]).rstrip(b"\x00\r\n ").decode("utf-8", errors="replace").split()
+                if fields:
+                    rid = fields[0].lstrip(">")
+            if cluster_of is None:
+                yield rid, "", sq
+                continue
+            cid = int(cluster_of[key]) if key < cluster_of.size else NO_SOURCE_CLUSTER
+            if cid == NO_SOURCE_CLUSTER:
+                raise ValueError(f"Member key {key} of {db} has no source cluster")
+            yield rid, "", sq, cid
 
 
 def _iter_source_fasta_lines(
-    args: argparse.Namespace, n_skip: int, cluster_of: np.ndarray | None = None
+    hub: Hub, args: argparse.Namespace, n_skip: int, cluster_of: np.ndarray | None = None
 ) -> Iterator[bytes]:
-    src = Path(args.source)
     if args.source_format == "fasta":
-        opener = gzip.open if src.name.endswith(".gz") else open
-        with opener(src, "rb") as fh:
-            yield from _skip_fasta_records(fh, n_skip)
+        with hub.stream(args.source) as fh:
+            yield from _skip_fasta_records(gzip.GzipFile(fileobj=fh) if args.source.endswith(".gz") else fh, n_skip)
         return
-    records: Iterable[tuple[Any, ...]]
     if args.source_format == "mmseqs_db":
-        records = _iter_mmseqs_seq_flat_db(src, source_tag=args.source_tag, cluster_of=cluster_of)
-    else:  # a3m_tar: stream the `_a3m.ffdata` member of a (gzipped) tar without extracting it
-        tf = tarfile.open(src, "r|*")
+        yield from _fasta_lines(_iter_mmseqs_stream_records(
+            hub, args.source, source_tag=args.source_tag, cluster_of=cluster_of), n_skip)
+        return
+    with hub.stream(args.source) as fh:  # a3m_tar: the `_a3m.ffdata` member of a (gzipped) tar, never extracted
+        tf = tarfile.open(fileobj=fh, mode="r|*")
         member_stream = None
         for m in tf:
             if m.name.endswith(args.a3m_member_suffix):
                 member_stream = tf.extractfile(m)
                 break
         if member_stream is None:
-            raise RuntimeError(f"No member ending with {args.a3m_member_suffix!r} in {src}")
+            raise RuntimeError(f"No member ending with {args.a3m_member_suffix!r} in {args.source}")
         entries = iter_a3m_ffdata_stream_entries(member_stream)
         if args.source_cluster_kind:  # one A3M entry is one source cluster: its ordinal in the ffdata is the id
-            records = ((*rec, k) for k, entry in enumerate(entries) for rec in _parse_a3m_entry(entry))
+            yield from _fasta_lines(((*rec, k) for k, entry in enumerate(entries) for rec in _parse_a3m_entry(entry)),
+                                    n_skip)
         else:
-            records = (rec for entry in entries for rec in _parse_a3m_entry(entry))
+            yield from _fasta_lines((rec for entry in entries for rec in _parse_a3m_entry(entry)), n_skip)
+
+
+def _fasta_lines(records: Iterable[tuple[Any, ...]], n_skip: int) -> Iterator[bytes]:
     for i, (rid, _fam, sq, *sc) in enumerate(records):
         if i >= n_skip:
             tok = f" {SOURCE_CLUSTER_HEADER_PREFIX}{sc[0]}" if sc else ""
@@ -388,80 +446,85 @@ def _enqueue_chunk(args: argparse.Namespace, queue: Queue, chunk: Path, idx: int
 
 
 def cmd_chunk_fasta(args: argparse.Namespace) -> None:
-    _check_source_clustering(args)
+    """Cut a FASTA, MMseqs2-DB or A3M-tar source streamed from the hub into `<tag>_chunkNNNN.fa.gz` chunks, staged
+    one at a time beside a progress record that a rerun resumes from; the dev box enqueues their tasks
+    (`enqueue-seq-chunks`). Memory is small except for an MMseqs2 source's membership map
+    (`_load_mmseqs_cluster_of`); scratch holds one chunk."""
     if args.source_cluster_kind and args.source_format == "fasta":
         raise ValueError("A plain FASTA source carries no cluster ids; --source-cluster-kind needs mmseqs_db or a3m_tar")
-    if (args.source_format == "mmseqs_db") and bool(args.membership_db) != bool(args.source_cluster_kind):
-        raise ValueError("An mmseqs_db source takes --membership-db exactly with --source-cluster-kind")
-    stage = args.megacorpus_root / "_staging/seq_sources"
-    queue = Queue(args.megacorpus_root)
-    tag = args.source_tag
-    done = stage / f".chunked_{tag}.done"
-    if done.is_file():
-        log(f"{tag}: already chunked ({done.read_text(encoding='utf-8').strip()})")
+    if bool(args.membership_db) != (args.source_format == "mmseqs_db" and bool(args.source_cluster_kind)):
+        raise ValueError("--membership-db is given exactly with an mmseqs_db source and --source-cluster-kind")
+    hub, tag, rpc = _hub(), args.source_tag, int(args.records_per_chunk)
+    done_rel, progress_rel = f"{SEQ_STAGE_REL}/.chunked_{tag}.done", f"{SEQ_STAGE_REL}/.chunking_{tag}.json"
+    if hub.exists(done_rel):
+        log(f"{tag}: already chunked ({hub.read_text(done_rel).strip()})")
         return
-    existing = sorted(stage.glob(f"{tag}_chunk[0-9][0-9][0-9][0-9].fa.gz"))
-    idxs = [int(p.name[len(tag) + 6 : -6]) for p in existing]
-    if idxs != list(range(len(idxs))):
-        raise RuntimeError(f"{tag}: existing chunk indices are not contiguous from 0 ({len(idxs)} files)")
-    if existing:  # resuming skips len(existing) * records_per_chunk source records, so the chunk size must match
-        with gzip.open(existing[-1], "rb") as fh:
-            headers = [line for line in fh if line.startswith(b">")]
-        n_last = len(headers)
-        if (f" {SOURCE_CLUSTER_HEADER_PREFIX}".encode() in headers[0]) != bool(args.source_cluster_kind):
-            raise RuntimeError(f"{tag}: {existing[-1].name} disagrees with --source-cluster-kind; refusing to resume")
-        if n_last != args.records_per_chunk:
-            raise RuntimeError(
-                f"{tag}: {existing[-1].name} holds {n_last:,} records, not --records-per-chunk "
-                f"{args.records_per_chunk:,}; refusing to resume"
-            )
-    for idx, p in enumerate(existing):
-        _enqueue_chunk(args, queue, p, idx)
-    n_skip = len(existing) * int(args.records_per_chunk)
-    log(f"{tag}: resuming after {len(existing)} complete chunks ({n_skip:,} records)")
+    chunk_p, progress_p = args.scratch_dir / "chunk.fa.gz", args.scratch_dir / "progress.json"
+    progress = {"n_chunks": 0, "records_per_chunk": rpc, "source_cluster_kind": args.source_cluster_kind}
+
+    def _stage_progress(**update: int) -> None:
+        progress.update(update)
+        progress_p.write_text(json.dumps(progress) + "\n", encoding="utf-8")
+        hub.stage(progress_rel, progress_p)
+
+    if hub.exists(progress_rel):  # resuming skips n_chunks * records_per_chunk records, so the chunking must match
+        staged = json.loads(hub.read_text(progress_rel))
+        if {k: staged[k] for k in ("records_per_chunk", "source_cluster_kind")} != {
+                k: progress[k] for k in ("records_per_chunk", "source_cluster_kind")}:
+            raise RuntimeError(f"{tag}: {progress_rel} records other chunking ({staged}); refusing to resume")
+        progress = staged
+    elif hub.exists(f"{SEQ_STAGE_REL}/{tag}_chunk0000.fa.gz"):
+        raise RuntimeError(f"{tag}: chunks exist without {progress_rel}; another run made them, refusing to overwrite")
+    else:  # staged before any chunk, so a chunk staged just before a kill is rewritten on resume, not refused
+        _stage_progress()
+    n_skip = progress["n_chunks"] * rpc
+    log(f"{tag}: resuming after {progress['n_chunks']} staged chunks ({n_skip:,} records)")
     cluster_of, membership = None, None
-    if args.membership_db:
-        cluster_of, membership = _load_mmseqs_cluster_of(args.membership_db, _mmseqs_n_keys(args.source))
-        if membership["n_sequence_keys_without_cluster"]:
-            raise RuntimeError(f"{tag}: {membership['n_sequence_keys_without_cluster']:,} sequence keys have no cluster")
-    idx, count, n_total = len(existing), 0, n_skip
-    tmp = stage / f".{tag}_chunk{idx:04d}.fa.gz.tmp"
-    out = gzip.open(tmp, "wb", compresslevel=1)
-    for line in _iter_source_fasta_lines(args, n_skip, cluster_of):
+    if args.source_format == "mmseqs_db":
+        n_keys = _mmseqs_n_keys_in_key_order(hub, args.source)
+        _mmseqs_n_keys_in_key_order(hub, f"{args.source}_h")
+        if args.membership_db:
+            cluster_of, membership = _load_mmseqs_cluster_of(hub, args.membership_db, n_keys, args.mem_gib)
+            if membership["n_sequence_keys_without_cluster"]:
+                raise RuntimeError(f"{tag}: {membership['n_sequence_keys_without_cluster']:,} sequence keys have no cluster")
+
+    def _stage_chunk(idx: int, n_records: int) -> None:
+        hub.stage(f"{SEQ_STAGE_REL}/{tag}_chunk{idx:04d}.fa.gz", chunk_p)
+        _stage_progress(n_chunks=idx + 1, n_records=n_records)
+
+    idx, count, n_total = progress["n_chunks"], 0, n_skip
+    out = gzip.open(chunk_p, "wb", compresslevel=1)
+    for line in _iter_source_fasta_lines(hub, args, n_skip, cluster_of):
         if line.startswith(b">"):
-            if count >= args.records_per_chunk:
+            if count >= rpc:
                 out.close()
-                fin = stage / f"{tag}_chunk{idx:04d}.fa.gz"
-                os.replace(tmp, fin)
-                _enqueue_chunk(args, queue, fin, idx)
+                _stage_chunk(idx, n_total)
                 idx, count = idx + 1, 0
-                tmp = stage / f".{tag}_chunk{idx:04d}.fa.gz.tmp"
-                out = gzip.open(tmp, "wb", compresslevel=1)
+                out = gzip.open(chunk_p, "wb", compresslevel=1)
             count += 1
             n_total += 1
         out.write(line)
     out.close()
-    if count == 0 and n_total == 0:
+    if n_total == 0:
         raise RuntimeError(f"{tag}: source {args.source} produced 0 records")
     if count > 0:
-        fin = stage / f"{tag}_chunk{idx:04d}.fa.gz"
-        os.replace(tmp, fin)
-        _enqueue_chunk(args, queue, fin, idx)
+        _stage_chunk(idx, n_total)
         idx += 1
-    else:
-        tmp.unlink()
     receipt = {"n_records": n_total, "n_chunks": idx, "finished_utc": _now()}
     if args.source_cluster_kind:
         receipt["source_cluster_kind"] = args.source_cluster_kind
     if membership is not None:
         receipt["membership"] = membership
-    done.write_text(json.dumps(receipt) + "\n", encoding="utf-8")
+    done_p = args.scratch_dir / "chunked.done"
+    done_p.write_text(json.dumps(receipt) + "\n", encoding="utf-8")
+    hub.stage(done_rel, done_p)
     log(f"{tag}: chunked {n_total:,} records into {idx} chunks")
 
 
 def cmd_enqueue_seq_chunks(args: argparse.Namespace) -> None:
-    _check_source_clustering(args)
-    stage = args.megacorpus_root / "_staging/seq_sources"
+    if (args.source_records == "cluster_members") != bool(args.source_cluster_kind):
+        raise ValueError("--source-cluster-kind is given exactly with --source-records cluster_members")
+    stage = args.megacorpus_root / SEQ_STAGE_REL
     queue = Queue(args.megacorpus_root)
     chunks = sorted(stage.glob(f"{args.source_tag}_chunk[0-9][0-9][0-9][0-9].fa.gz"))
     if not chunks:
@@ -917,7 +980,7 @@ def cmd_enqueue_delta_screens(args: argparse.Namespace) -> None:
     log(f"enqueued {n} delta-screen tasks")
 
 
-HEAVY_STEPS = ("slice-esmatlas-db", "build-afdb50-confidence-table")
+HEAVY_STEPS = ("slice-esmatlas-db", "build-afdb50-confidence-table", "chunk-fasta")
 
 
 def cmd_enqueue_heavy_staging(args: argparse.Namespace) -> None:
@@ -1003,21 +1066,24 @@ def build_parser() -> argparse.ArgumentParser:
     rq.add_argument("--reason", required=True, help="Root cause fixed (recorded in _work_queue/requeued_failures.jsonl).")
     rq.set_defaults(func=cmd_requeue_failed)
 
-    for name, func in (("chunk-fasta", cmd_chunk_fasta), ("enqueue-seq-chunks", cmd_enqueue_seq_chunks)):
-        c = sub.add_parser(name)
-        c.add_argument("--source-tag", required=True)
-        c.add_argument("--tracks", type=_csv, default=[TRACK_A, TRACK_B])
-        c.add_argument("--priority", type=int, required=True)
-        c.add_argument("--split-fasta-fragments", action="store_true")
-        c.add_argument("--source-records", choices=("cluster_representatives", "cluster_members"), default=None)
-        c.add_argument("--source-cluster-kind", default=None, help="Name of the source's own cluster id (members only).")
-        if name == "chunk-fasta":
-            c.add_argument("--source", type=Path, required=True)
-            c.add_argument("--source-format", choices=("fasta", "mmseqs_db", "a3m_tar"), default="fasta")
-            c.add_argument("--membership-db", type=Path, default=None, help="mmseqs_db: cluster/alignment DB prefix.")
-            c.add_argument("--a3m-member-suffix", default="_a3m.ffdata")
-            c.add_argument("--records-per-chunk", type=int, default=1_200_000)
-        c.set_defaults(func=func)
+    c = sub.add_parser("chunk-fasta", parents=[heavy])
+    c.add_argument("--source-tag", required=True)
+    c.add_argument("--source", required=True, help="Hub path of the FASTA(.gz) file, MMseqs2 DB prefix or A3M tar.")
+    c.add_argument("--source-format", choices=("fasta", "mmseqs_db", "a3m_tar"), default="fasta")
+    c.add_argument("--source-cluster-kind", default=None, help="Name of the source's own cluster id (members only).")
+    c.add_argument("--membership-db", default=None, help="mmseqs_db: hub path of the cluster/alignment DB prefix.")
+    c.add_argument("--a3m-member-suffix", default="_a3m.ffdata")
+    c.add_argument("--records-per-chunk", type=int, default=1_200_000)
+    c.set_defaults(func=cmd_chunk_fasta)
+
+    c = sub.add_parser("enqueue-seq-chunks")
+    c.add_argument("--source-tag", required=True)
+    c.add_argument("--tracks", type=_csv, default=[TRACK_A, TRACK_B])
+    c.add_argument("--priority", type=int, required=True)
+    c.add_argument("--split-fasta-fragments", action="store_true")
+    c.add_argument("--source-records", choices=("cluster_representatives", "cluster_members"), default=None)
+    c.add_argument("--source-cluster-kind", default=None, help="Name of the source's own cluster id (members only).")
+    c.set_defaults(func=cmd_enqueue_seq_chunks)
 
     s = sub.add_parser("slice-esmatlas-db", parents=[heavy])
     s.add_argument("--db-prefix", required=True, help="Hub path of the Foldseek DB prefix.")

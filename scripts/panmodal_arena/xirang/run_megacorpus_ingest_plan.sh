@@ -4,13 +4,13 @@
 #   queue      enqueue delta screens, UniRef, JGI and AFDB50 (idempotent)
 #   queue-staged     enqueue the work on outputs of heavy staging tasks once they exist (idempotent; re-run)
 #   index        build a dual-track index here; two more args: <index_dir> <tags> (provisional: "$PROVISIONAL_A,$PROVISIONAL_B")
-#   stage-local      enqueue ESM Atlas slicing as a heavy staging task, then MGnify chunking (resumable)
+#   stage-local      enqueue ESM Atlas slicing and MGnify chunking as heavy staging tasks
 #   stage-afdb50-confidence  enqueue the AFDB50 confidence table as a heavy staging task
-#   stage-colabfold  ColabFoldDB download (via $PROXY_URL), extraction, chunking         (run detached)
-#   stage-bfd        BFD download (via $PROXY_URL) and streaming chunking               (run detached)
+#   stage-colabfold  ColabFoldDB download (via $PROXY_URL) and extraction, then enqueue its chunking  (run detached)
+#   stage-bfd        BFD download (via $PROXY_URL), then enqueue its chunking                       (run detached)
 # Staging runs at low CPU priority so the hub on the same box stays responsive. Memory-heavy steps run as
 # sidecar_heavy_staging tasks in GPU-pod sidecars, never here. Raw sources are never deleted; every step fails fast and
-# is safe to re-run (downloads and chunking resume).
+# is safe to re-run (downloads and chunking resume; chunking resumes from its staged progress record).
 set -euo pipefail
 STEP="${1:?step}"
 CODE="${2:?code dir}"
@@ -46,6 +46,21 @@ queue-staged)
     "${O[@]}" enqueue-foldseek-slices --tag-prefix esmatlas30_hq --source-tag foldseek_esmatlas_hq \
       --quality per_entry_quality_tsv --min-plddt 70 --min-ptm 0.70 --parts 2 --priority 6
   fi
+  # chunk tasks for the chunks staged so far: MGnify records are the representatives of MGnify's own protein
+  # clustering; ColabFoldDB members carry their cluster (representative) key, BFD members their A3M entry ordinal
+  SEQ="$ROOT/_staging/seq_sources"
+  if [ -f "$SEQ/mgnify_proteins_chunk0000.fa.gz" ]; then
+    "${O[@]}" enqueue-seq-chunks --source-tag mgnify_proteins --split-fasta-fragments \
+      --source-records cluster_representatives --priority 40
+  fi
+  if [ -f "$SEQ/colabfold_envdb_chunk0000.fa.gz" ]; then
+    "${O[@]}" enqueue-seq-chunks --source-tag colabfold_envdb --source-records cluster_members \
+      --source-cluster-kind colabfold_envdb_cluster --priority 70
+  fi
+  if [ -f "$SEQ/bfd_metaclust_chunk0000.fa.gz" ]; then
+    "${O[@]}" enqueue-seq-chunks --source-tag bfd_metaclust --source-records cluster_members \
+      --source-cluster-kind bfd_a3m_entry --priority 80
+  fi
   ;;
 stage-local)
   # peak memory about 8 GiB for 37M entries; scratch holds the metadata parquet, then one slice (it gates a source: first)
@@ -53,9 +68,8 @@ stage-local)
     slice-esmatlas-db --db-prefix _staging/pod_slices/_esmatlas30_extracted/highquality_clust30 \
     --tag-prefix esmatlas30_hq --n-slices 144 --quality-parquet _staging/esmatlas_metadata/metadata-rc2.parquet \
     --min-plddt 70 --min-ptm 0.70
-  # MGnify records are the representatives of MGnify's own protein clustering (no member cluster ids)
-  "${O[@]}" chunk-fasta --source-tag mgnify_proteins --source "$ROOT/_staging/_raw_protected/mgy_clusters.fa.gz" \
-    --split-fasta-fragments --source-records cluster_representatives --priority 40
+  "${O[@]}" enqueue-heavy-staging --task-id stage_mgnify_proteins_chunks --priority 3 --mem-gib 4 --scratch-gib 4 \
+    chunk-fasta --source-tag mgnify_proteins --source _staging/_raw_protected/mgy_clusters.fa.gz
   ;;
 stage-afdb50-confidence)
   # needs AFDB-cluster v6 file 5 (5-allmembers-repId-entryId-cluFlag-taxId.tsv.gz) fetched to the path below;
@@ -76,20 +90,23 @@ stage-colabfold)
   mkdir -p "$SRC/colabfold_envdb_extracted"
   tar -xzf "$SRC/colabfold_envdb_202108.db.tar.gz" -C "$SRC/colabfold_envdb_extracted" \
     --wildcards '*_db_seq*' '*_db_h*' '*_db_aln*'
-  # every member carries its cluster (representative) key from the membership DB `_db_aln`
-  "${O[@]}" chunk-fasta --source-tag colabfold_envdb --source-format mmseqs_db \
-    --source "$SRC/colabfold_envdb_extracted/colabfold_envdb_202108_db_seq" \
-    --membership-db "$SRC/colabfold_envdb_extracted/colabfold_envdb_202108_db_aln" \
-    --source-records cluster_members --source-cluster-kind colabfold_envdb_cluster --priority 70
+  # every member carries its cluster (representative) key from the membership DB `_db_aln`; the membership map
+  # needs 4 B per sequence key + 56 B per cluster + 2 GiB (about 16 GiB for 0.74B keys in 0.21B clusters)
+  "${O[@]}" enqueue-heavy-staging --task-id stage_colabfold_envdb_chunks --priority 4 --mem-gib 24 --scratch-gib 4 \
+    chunk-fasta --source-tag colabfold_envdb --source-format mmseqs_db \
+    --source _staging/seq_sources/colabfold_envdb_extracted/colabfold_envdb_202108_db_seq \
+    --membership-db _staging/seq_sources/colabfold_envdb_extracted/colabfold_envdb_202108_db_aln \
+    --source-cluster-kind colabfold_envdb_cluster
   ;;
 stage-bfd)
   SRC="$ROOT/_staging/seq_sources"
   fetch https://storage.googleapis.com/alphafold-databases/casp14_versions/bfd_metaclust_clu_complete_id30_c90_final_seq.sorted_opt.tar.gz \
     "$SRC/bfd_metaclust_clu_complete_id30_c90_final_seq.sorted_opt.tar.gz"
-  # one A3M entry is one BFD cluster; members carry its ordinal in `_a3m.ffdata`
-  "${O[@]}" chunk-fasta --source-tag bfd_metaclust --source-format a3m_tar \
-    --source "$SRC/bfd_metaclust_clu_complete_id30_c90_final_seq.sorted_opt.tar.gz" \
-    --source-records cluster_members --source-cluster-kind bfd_a3m_entry --priority 80
+  # one A3M entry is one BFD cluster; members carry its ordinal in `_a3m.ffdata` (memory holds one entry)
+  "${O[@]}" enqueue-heavy-staging --task-id stage_bfd_metaclust_chunks --priority 4 --mem-gib 8 --scratch-gib 4 \
+    chunk-fasta --source-tag bfd_metaclust --source-format a3m_tar \
+    --source _staging/seq_sources/bfd_metaclust_clu_complete_id30_c90_final_seq.sorted_opt.tar.gz \
+    --source-cluster-kind bfd_a3m_entry
   ;;
 index)  # build a fully hashed dual-track index where the megacorpus root is mounted, at idle CPU/IO priority
   INDEX_DIR="${4:?index dir name}"

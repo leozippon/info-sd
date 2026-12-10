@@ -1053,69 +1053,88 @@ def test_hub_work_queue_lease_is_exclusive_and_expired_leases_are_reclaimed(tmp_
     assert (hub.queue_root / "done/task_high.json").is_file()
 
 
-def test_source_cluster_ids_flow_from_mmseqs_and_a3m_sources_into_chunk_records(tmp_path: Path) -> None:
+def test_chunking_streams_sources_from_the_hub_with_source_cluster_ids_and_resumes(staging_hub: Path) -> None:
     import json
+    import tempfile
 
     from scripts.panmodal_arena.stream_xirang_panmodal_megacorpus import _iter_fasta_records
     from scripts.panmodal_arena.xirang import megacorpus_ingest_orchestrator as orch
 
+    root, stage = staging_hub, staging_hub / "_staging/seq_sources"
     rng = np.random.default_rng(11)
     seqs = ["".join(rng.choice(list("ACDEFGHIKLMNPQRSTVWY"), 60)) for _ in range(4)]
 
-    def _flat_db(prefix: Path, entries: dict[int, bytes], dbtype: int | None) -> None:
-        data, rows = b"", []
-        for key, body in entries.items():
-            rows.append(f"{key}\t{len(data)}\t{len(body)}\n")
-            data += body
-        prefix.write_bytes(data)
-        Path(f"{prefix}.index").write_text("".join(rows))
-        if dbtype is not None:
-            Path(f"{prefix}.dbtype").write_bytes(dbtype.to_bytes(4, "little"))
-
-    root = tmp_path / "mc"
-    for sub in ("_staging/seq_sources", "_work_queue/pending"):
-        (root / sub).mkdir(parents=True)
-    src = tmp_path / "db_seq"
-    _flat_db(src, {k: f"{sq}\n\0".encode() for k, sq in enumerate(seqs)}, 0)
-
-    def _parse(*extra: str) -> object:
-        return orch.build_parser().parse_args(
-            ["--megacorpus-root", str(root), "chunk-fasta", "--priority", "70", "--source-records", "cluster_members",
-             *extra]
-        )
-
-    def _chunk(tag: str, membership: Path) -> list[tuple]:
-        args = _parse("--source-tag", tag, "--source", str(src), "--source-format", "mmseqs_db",
-                      "--membership-db", str(membership), "--source-cluster-kind", "colabfold_envdb_cluster")
+    def _chunk(tag: str, *extra: str, mem_gib: str = "4") -> None:
+        scratch = tempfile.mkdtemp(dir=root.parent)
+        args = orch.build_parser().parse_args(["chunk-fasta", "--scratch-dir", scratch, "--mem-gib", mem_gib,
+                                               "--scratch-gib", "1", "--source-tag", tag, *extra])
         args.func(args)
-        return list(_iter_fasta_records(root / f"_staging/seq_sources/{tag}_chunk0000.fa.gz", source_cluster=True))
 
-    # ColabFoldDB: the membership DB lists each cluster's member keys (alignment or plain cluster format)
-    aln = tmp_path / "db_aln"
-    _flat_db(aln, {10: b"0\t99\t1.0\n1\t80\t0.9\n\0", 20: b"2\n3\n\0"}, None)
-    recs = _chunk("cf", aln)
-    assert [r[3] for r in recs] == [10, 10, 20, 20] and [r[2] for r in recs] == seqs
-    task = json.loads((root / "_work_queue/pending/seq_cf_zero_c0000.json").read_text())
-    assert (task["source_records"], task["source_cluster_kind"]) == ("cluster_members", "colabfold_envdb_cluster")
-    short = tmp_path / "db_aln_short"
-    _flat_db(short, {10: b"0\n1\n\0", 20: b"2\n\0"}, None)
+    def _records(tag: str) -> list[tuple]:
+        return [r for p in sorted(stage.glob(f"{tag}_chunk*.fa.gz")) for r in _iter_fasta_records(p, source_cluster=True)]
+
+    # ColabFoldDB: the membership DB lists each cluster's member keys (alignment or plain cluster format); a member
+    # without a header gets the reader's fallback id
+    _write_flat_db(stage / "cf/db_seq", {k: f"{sq}\n\0".encode() for k, sq in enumerate(seqs)}, 0)
+    _write_flat_db(stage / "cf/db_seq_h", {k: (f"m{k} x\n\0" if k != 2 else "\n\0").encode() for k in range(4)}, 12)
+    _write_flat_db(stage / "cf/db_aln", {10: b"0\t99\t1.0\n1\t80\t0.9\n\0", 20: b"2\n3\n\0"}, None)
+    cf = ("--source-format", "mmseqs_db", "--source", "_staging/seq_sources/cf/db_seq",
+          "--source-cluster-kind", "colabfold_envdb_cluster", "--records-per-chunk", "3")
+    with pytest.raises(RuntimeError, match=r"needs 2\.0 GiB, more than the declared 1 GiB"):
+        _chunk("cf", *cf, "--membership-db", "_staging/seq_sources/cf/db_aln", mem_gib="1")
+    _chunk("cf", *cf, "--membership-db", "_staging/seq_sources/cf/db_aln")
+    recs = _records("cf")
+    assert [(r[0], r[2], r[3]) for r in recs] == [
+        ("m0", seqs[0], 10), ("m1", seqs[1], 10), ("CF_2", seqs[2], 20), ("m3", seqs[3], 20)]
+    done = json.loads((stage / ".chunked_cf.done").read_text())
+    assert (done["n_records"], done["n_chunks"], done["membership"]["n_clusters"]) == (4, 2, 2)
+    enqueue = orch.build_parser().parse_args(
+        ["--megacorpus-root", str(root), "enqueue-seq-chunks", "--source-tag", "cf", "--source-records",
+         "cluster_members", "--source-cluster-kind", "colabfold_envdb_cluster", "--priority", "70"])
+    enqueue.func(enqueue)
+    task = json.loads((root / "_work_queue/pending/seq_cf_zero_c0001.json").read_text())
+    assert (task["chunk_rel"], task["source_cluster_kind"]) == ("_staging/seq_sources/cf_chunk0001.fa.gz",
+                                                                 "colabfold_envdb_cluster")
+    _write_flat_db(stage / "cf/db_aln_short", {10: b"0\n1\n\0", 20: b"2\n\0"}, None)
     with pytest.raises(RuntimeError, match="1 sequence keys have no cluster"):
-        _chunk("cf_short", short)
-    plain = tmp_path / "plain.fa"
-    plain.write_text(f">x\n{seqs[0]}\n")
-    with pytest.raises(ValueError, match="SC=<int>"):
-        list(_iter_fasta_records(plain, source_cluster=True))
+        _chunk("cf_short", *cf, "--membership-db", "_staging/seq_sources/cf/db_aln_short")
+    _write_flat_db(stage / "cf_rev/db_seq", {k: f"{sq}\n\0".encode() for k, sq in enumerate(seqs)}, 0, reverse_data=True)
+    _write_flat_db(stage / "cf_rev/db_seq_h", {k: b"x\n\0" for k in range(4)}, 12)
+    with pytest.raises(RuntimeError, match="not in key order"):
+        _chunk("cf_rev", "--source-format", "mmseqs_db", "--source", "_staging/seq_sources/cf_rev/db_seq")
 
-    # BFD: one A3M entry is one cluster, numbered by its ordinal in the ffdata stream
+    # BFD: one A3M entry is one cluster, numbered by its ordinal in the ffdata, read from the tar stream
     a3m = b">r0 desc\nACDEF\n>m1\nAC-def\n\0>r1\nGHIKL\n\0"
-    tar_p = tmp_path / "bfd.tar.gz"
-    with tarfile.open(tar_p, "w:gz") as tf:
+    with tarfile.open(stage / "bfd.tar.gz", "w:gz") as tf:
         info = tarfile.TarInfo("bfd_x_a3m.ffdata")
         info.size = len(a3m)
         tf.addfile(info, io.BytesIO(a3m))
-    args = _parse("--source-tag", "bfd", "--source", str(tar_p), "--source-format", "a3m_tar",
-                  "--source-cluster-kind", "bfd_a3m_entry")
-    assert b"".join(orch._iter_source_fasta_lines(args, 0)) == b">r0 SC=0\nACDEF\n>m1 SC=0\nACDEF\n>r1 SC=1\nGHIKL\n"
+    _chunk("bfd", "--source-format", "a3m_tar", "--source", "_staging/seq_sources/bfd.tar.gz",
+           "--source-cluster-kind", "bfd_a3m_entry")
+    assert gzip.decompress((stage / "bfd_chunk0000.fa.gz").read_bytes()) == (
+        b">r0 SC=0\nACDEF\n>m1 SC=0\nACDEF\n>r1 SC=1\nGHIKL\n")
+
+    # FASTA: a task killed between staging its second chunk and its progress record resumes after the first chunk
+    # and rewrites the second identically
+    (stage / "mgy.fa.gz").write_bytes(gzip.compress("".join(f">g{i}\n{sq}\n" for i, sq in enumerate(seqs)).encode()))
+    fasta = ("--source", "_staging/seq_sources/mgy.fa.gz", "--records-per-chunk", "3")
+    _chunk("mgy", *fasta)
+    whole = [(stage / f"mgy_chunk000{i}.fa.gz").read_bytes() for i in range(2)]
+    (stage / ".chunked_mgy.done").unlink()
+    (stage / "mgy_chunk0001.fa.gz").write_bytes(b"from another attempt")
+    progress = json.loads((stage / ".chunking_mgy.json").read_text())
+    (stage / ".chunking_mgy.json").write_text(json.dumps({**progress, "n_chunks": 1, "n_records": 3}))
+    _chunk("mgy", *fasta)
+    assert [(stage / f"mgy_chunk000{i}.fa.gz").read_bytes() for i in range(2)] == whole
+    assert json.loads((stage / ".chunked_mgy.done").read_text())["n_records"] == 4
+    (stage / ".chunked_mgy.done").unlink()
+    with pytest.raises(RuntimeError, match="records other chunking"):
+        _chunk("mgy", "--source", "_staging/seq_sources/mgy.fa.gz", "--records-per-chunk", "2")
+    (stage / ".chunking_mgy.json").unlink()
+    with pytest.raises(RuntimeError, match="refusing to overwrite"):
+        _chunk("mgy", *fasta)
+    with pytest.raises(ValueError, match="--membership-db is given exactly"):
+        _chunk("mgy_cl", *fasta, "--membership-db", "_staging/seq_sources/cf/db_aln")
 
 
 def test_worker_extracts_slice_tars_from_the_stream_and_rejects_short_or_unsafe_ones(tmp_path: Path) -> None:
