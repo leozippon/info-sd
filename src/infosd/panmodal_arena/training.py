@@ -23,6 +23,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from ..core.io import write_json_with_sha256
 from ..memory_capacity.optimizers import (
     DEFAULT_MUON_MOMENTUM,
     DEFAULT_MUON_NS_STEPS,
@@ -35,7 +36,7 @@ from ..provenance import (
     extract_recorded_config_sha256,
     verify_run_id_config_integrity,
 )
-from ..supply_demand.corpus import Stage2Bundle, atomic_write_json_with_sha256, sha256_file
+from ..supply_demand.corpus import Stage2Bundle, sha256_file
 from ..supply_demand.training import (
     ActiveLease,
     DistributedContext,
@@ -1398,7 +1399,7 @@ def execute_arena_run(
             "guardrail_violated": bool(max_delta_cal_observed > ONLINE_DELTA_CAL_GUARDRAIL),
             "updated_utc": _now_utc_iso(),
         }
-        atomic_write_json_with_sha256(live_path, payload)
+        write_json_with_sha256(live_path, payload)
         last_heartbeat_t = time.monotonic()
 
     def _save_atomic_ckpt(
@@ -1797,7 +1798,7 @@ def execute_arena_run(
             if lease_manager is not None and active_lease is not None and not lease_manager.verify_ownership(active_lease):
                 raise RuntimeError(f"Lost lease ownership before publishing receipt for {run_spec.run_id}")
             if not already_sealed_receipt:
-                atomic_write_json_with_sha256(receipt_path, receipt)
+                write_json_with_sha256(receipt_path, receipt)
             if not keep_checkpoint and ckpt_path.exists():
                 ckpt_path.unlink(missing_ok=True)
                 Path(f"{ckpt_path}.sha256").unlink(missing_ok=True)

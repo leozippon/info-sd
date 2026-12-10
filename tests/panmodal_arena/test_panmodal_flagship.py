@@ -1,6 +1,7 @@
 """CPU unit & end-to-end integration tests for WSD 75% fork retention, Stage-3 Dual-Track Flagship trainer, and Eq. (4) sizing."""
 from __future__ import annotations
 
+from dataclasses import replace as dc_replace
 import gzip
 import json
 import os
@@ -86,6 +87,8 @@ from src.infosd.panmodal_arena.flagship import (  # noqa: E402
     Stage3FlagshipConfig,
     evaluate_stage3_realized_token_lr_multiplier,
     execute_stage3_flagship_run,
+    least_squares_slope,
+    open_ended_cooldown_tokens,
     resolve_stage3_flagship_paths,
     run_stage3_panmodal_flagship,
 )
@@ -93,17 +96,18 @@ import src.infosd.panmodal_arena.dual_track_index as dual_track_index_mod  # noq
 import src.infosd.panmodal_arena.training as panmodal_training_mod  # noqa: E402
 from src.infosd.panmodal_arena.training import (  # noqa: E402
     _atomic_write_sha256_sidecar,
+    _is_verified_file_with_sha256,
     _extract_packed_3d_document_tensors,
     atomic_torch_save_streaming_sha256,
     compute_arena_training_loss,
     execute_arena_run,
     is_arena_run_done,
 )
+from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 from src.infosd.provenance import canonical_config_snapshot_and_sha256  # noqa: E402
 from src.infosd.supply_demand.corpus import (  # noqa: E402
     BUNDLE_SCHEMA,
     AnnotatedSequence,
-    atomic_write_json_with_sha256,
     sha256_file,
 )
 from src.infosd.supply_demand.spec import AA20  # noqa: E402
@@ -137,7 +141,7 @@ def _stamp_complement_track(shard_dir: Path) -> None:
     m_path = shard_dir / "shard_manifest.json"
     doc = json.loads(m_path.read_text(encoding="utf-8"))
     doc["corpus_track"] = CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT
-    atomic_write_json_with_sha256(m_path, doc)
+    write_json_with_sha256(m_path, doc)
 
 
 def _build_mini_pure_random_pool(pool_dir: Path, *, n_seqs: int = 32, seq_len: int = 256) -> Path:
@@ -223,7 +227,7 @@ def _build_mini_stage2_natural_bundle(bundle_dir: Path, *, arm_id: str = "M2000"
             }
         )
     np.savez_compressed(bench_dir / "unseen_fold_contacts.npz", **dom_npz)
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         bench_dir / "unseen_fold_contacts_meta.json",
         {"schema": "stage2_unseen_fold_contacts", "n_domains": len(dom_entries), "domains": dom_entries},
     )
@@ -249,7 +253,7 @@ def _build_mini_stage2_natural_bundle(bundle_dir: Path, *, arm_id: str = "M2000"
     with gzip.open(bench_dir / "megascale_ddg.json.gz", "wt", encoding="utf-8") as fh:
         json.dump({"domains": ms_domains}, fh)
 
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         bundle_dir / "bundle_manifest.json",
         {
             "schema": BUNDLE_SCHEMA,
@@ -767,11 +771,9 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
     ms_a = summary_a["milestones"]
     assert ms_a[0]["global_step"] == 10
     assert ms_a[-1]["global_step"] == final_step_a
-    assert ms_a[0]["d_delta_h_univ_cal_dt"] is None
-    assert ms_a[-1]["d_delta_h_univ_cal_dt"] is not None
-    assert ms_a[-1]["d_delta_h_spec_cal_dt"] is not None
-    assert ms_a[-1]["d_delta_h_univ_cal_per_realized_epoch"] is not None
-    assert ms_a[-1]["d_delta_h_spec_cal_per_realized_epoch"] is not None
+    # Two evaluations never fill the default 6-evaluation slope window; records carry canonical keys only
+    assert ms_a[-1]["d_delta_h_shared_cal_dE"] is None
+    assert not {"delta_h_univ_cal", "delta_h_spec", "H_train"} & set(ms_a[-1])
     assert ms_a[-1]["consumed_tokens"] == ms_a[-1]["realized_tokens_seen"]
     assert summary_a["online_guardrail"]["threshold_bits"] == pytest.approx(ONLINE_DELTA_CAL_GUARDRAIL)
 
@@ -816,7 +818,7 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
         checkpoint_interval_sec=180.0,
         seed=20261208,
     )
-    atomic_write_json_with_sha256(cfg_b_path, cfg_b.to_dict())
+    write_json_with_sha256(cfg_b_path, cfg_b.to_dict())
 
     rc_b = run_stage3_flagship_cli(
         [
@@ -893,7 +895,7 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
     archived_jsons = sorted(paths_ms.milestones_dir.glob("*.json"))
     assert len(archived_jsons) >= 3
     sample_arch = json.loads(archived_jsons[0].read_text(encoding="utf-8"))
-    assert "delta_h_univ_cal" in sample_arch["milestone"]
+    assert "delta_h_shared_cal" in sample_arch["milestone"]
     assert "Delta_cal" in sample_arch["milestone"]
 
 
@@ -904,7 +906,7 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
 
 def _write_fixture_receipt(runs_dir: Path, payload: dict[str, Any]) -> None:
     runs_dir.mkdir(parents=True, exist_ok=True)
-    atomic_write_json_with_sha256(runs_dir / f"{payload['run_id']}.json", payload)
+    write_json_with_sha256(runs_dir / f"{payload['run_id']}.json", payload)
 
 
 def test_compute_s3_5_flagship_sizing_cli_synthetic_and_live_receipts(tmp_path: Path) -> None:
@@ -1064,6 +1066,10 @@ def test_compute_s3_5_flagship_sizing_cli_synthetic_and_live_receipts(tmp_path: 
             str(sizing_out),
             "--track",
             "track_a_zero_leakage",
+            "--total-tokens",
+            "25000000000",
+            "--milestone-checkpoint-every-tokens",
+            "0",
             "--write-config-json",
             str(emitted_cfg),
             "--dry-run",
@@ -1488,7 +1494,6 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
         global_batch_tokens=500,
         open_ended_wsd_plateau=True,
         warmup_tokens_override=1_000,
-        cooldown_tokens_override=2_000,
         min_lr_ratio=0.05,
     )
     assert evaluate_stage3_realized_token_lr_multiplier(
@@ -1503,17 +1508,19 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
     assert evaluate_stage3_realized_token_lr_multiplier(
         open_plan, track=TRACK_A_ID, realized_tokens_seen=47_000
     ) == (pytest.approx(1.0), False)
+    # The cooldown fixed at a trigger after T = 4,000 tokens lasts T * 0.2 / 0.8 = 1,000 tokens (20% of the run)
+    assert open_ended_cooldown_tokens(4_000, 0.20) == 1_000
     lr_mid_cd, in_cd = evaluate_stage3_realized_token_lr_multiplier(
         open_plan,
         track=TRACK_A_ID,
-        realized_tokens_seen=5_000,
+        realized_tokens_seen=4_500,
         cooldown_start_realized_tokens=4_000,
     )
-    assert in_cd is True and 0.05 < lr_mid_cd < 1.0
+    assert in_cd is True and lr_mid_cd == pytest.approx(0.05 + 0.95 * 0.5)
     assert evaluate_stage3_realized_token_lr_multiplier(
         open_plan,
         track=TRACK_A_ID,
-        realized_tokens_seen=6_000,
+        realized_tokens_seen=5_000,
         cooldown_start_realized_tokens=4_000,
     ) == (pytest.approx(0.05), True)
 
@@ -1525,7 +1532,6 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
         min_lr_ratio=0.05,
         open_ended_wsd_plateau=True,
         warmup_tokens_override=500,
-        cooldown_tokens_override=1_500,
         seed=20261209,
     )
     cfg_slope = Stage3FlagshipConfig(
@@ -1565,8 +1571,12 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
     assert t_geom_s["open_ended_wsd_plateau"] is True
     assert t_geom_s["cooldown_trigger_reason"] == "online_marginal_slope_plateau"
     cd_start_s = int(t_geom_s["cooldown_start_realized_tokens"])
-    assert 1_500 <= cd_start_s < 10_000  # Stopped automatically via online slope patience, well below 38.5k ceiling!
-    assert sum_slope["realized_tokens_seen"] >= cd_start_s + 1_500
+    assert 1_500 <= cd_start_s < 10_000  # Stopped automatically via online slope patience, well below the ceiling
+    assert t_geom_s["cooldown_tokens"] == open_ended_cooldown_tokens(cd_start_s, 0.20)
+    ms_s = sum_slope["milestones"]  # one evaluation per step: least-squares slopes start with the 6th
+    assert ms_s[4]["d_delta_h_shared_cal_dE"] is None
+    assert ms_s[5]["d_delta_h_shared_cal_dE"] is not None and ms_s[5]["d_delta_h_family_dE_se"] >= 0.0
+    assert sum_slope["realized_tokens_seen"] >= cd_start_s + t_geom_s["cooldown_tokens"]
     assert sum_slope["final_data_stream_cursor"]["consumed_tokens"] == sum_slope["realized_tokens_seen"]
     assert sum_slope["final_milestone"]["lr_multiplier"] == pytest.approx(0.05)
     assert t_geom_s["padding_waste_fraction"] < 0.25
@@ -1579,7 +1589,7 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
     retained_ckpts = sorted(paths_slope.track_checkpoint_dir.glob("ckpt_tok_*.pt"))
     assert len(retained_ckpts) == 3
     for r_ck in retained_ckpts:
-        assert Path(f"{r_ck}.sha256").is_file()
+        assert _is_verified_file_with_sha256(r_ck)  # hard link of the rolling checkpoint sealed at that milestone
     retained_tok_jsons = sorted(paths_slope.milestones_dir.glob(f"{TRACK_A_ID}_ckpt_tok_*.json"))
     assert len(retained_tok_jsons) >= 6
 
@@ -1593,7 +1603,6 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
         track_b_branch_tokens_override=1_500,
         open_ended_wsd_plateau=True,
         warmup_tokens_override=500,
-        cooldown_tokens_override=1_500,
         seed=20261210,
     )
     cfg_trig_a = Stage3FlagshipConfig(
@@ -1698,7 +1707,7 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
     )
     assert sum_trig_a["status"] == "complete"
     assert sum_trig_a["training_geometry"]["cooldown_start_realized_tokens"] == cd_start_trig
-    assert sum_trig_a["realized_tokens_seen"] >= cd_start_trig + 1_500
+    assert sum_trig_a["realized_tokens_seen"] >= cd_start_trig + open_ended_cooldown_tokens(cd_start_trig, 0.20)
     assert sum_trig_a["final_milestone"]["lr_multiplier"] == pytest.approx(0.05)
     assert sum_trig_a["final_data_stream_cursor"]["consumed_tokens"] == sum_trig_a["realized_tokens_seen"]
 
@@ -1726,6 +1735,8 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
             "500",
             "--cooldown-tokens",
             "1000",
+            "--milestone-checkpoint-every-tokens",
+            "0",
             "--use-sequence-packing",
             "--pack-max-tokens",
             "1024",
@@ -1767,6 +1778,37 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
     assert sum_trig_b["final_milestone"]["lr_multiplier"] == pytest.approx(0.05)
 
 
+def test_flagship_launch_settings_fail_fast_and_slope_fit() -> None:
+    toy = build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128)
+    open_spec = Stage3BifurcationSpec(
+        total_tokens=40_000, global_batch_tokens=500, open_ended_wsd_plateau=True, warmup_tokens_override=500
+    )
+    hook = "eval --ckpt {ckpt_path} --out {milestones_dir}/{milestone_stem}.json --tok {realized_tokens}"
+    Stage3FlagshipConfig(run_id="hook_ok", track=TRACK_A_ID, model_spec=toy, bifurcation_spec=open_spec,
+                         milestone_async_eval_cmd=hook)
+    with pytest.raises(ValueError, match="unknown placeholders"):
+        Stage3FlagshipConfig(run_id="hook_typo", track=TRACK_A_ID, model_spec=toy, bifurcation_spec=open_spec,
+                             milestone_async_eval_cmd=hook.replace("{ckpt_path}", "{checkpoint}"))
+    with pytest.raises(ValueError, match="derives its cooldown"):
+        Stage3FlagshipConfig(run_id="fixed_cd", track=TRACK_A_ID, model_spec=toy,
+                             bifurcation_spec=dc_replace(open_spec, cooldown_tokens_override=1_000))
+
+    base_argv = ["--track", TRACK_A_ID, "--arch-family", "isd_champion_moe_attnres_se3", "--scale-tier", "toy_64d",
+                 "--open-ended-wsd-plateau", "--total-tokens", "40000"]
+    with pytest.raises(SystemExit, match="--milestone-checkpoint-every-tokens.*--online-slope-threshold.*--warmup-tokens"):
+        build_flagship_config_from_args(build_stage3_flagship_parser().parse_args(base_argv))
+    cfg = build_flagship_config_from_args(build_stage3_flagship_parser().parse_args(
+        [*base_argv, "--milestone-checkpoint-every-tokens", "5000", "--online-slope-threshold", "0.01",
+         "--warmup-tokens", "500"]
+    ))
+    assert cfg.run_id.startswith("flagship_") and cfg.online_slope_window == 6
+
+    xs = [0.5, 1.0, 1.5, 2.0]
+    assert least_squares_slope(xs, [2.0 * x + 1.0 for x in xs]) == (pytest.approx(2.0), pytest.approx(0.0, abs=1e-12))
+    slope, se = least_squares_slope(xs, [1.0, 1.2, 1.1, 1.3])
+    assert slope == pytest.approx(0.16) and se > 0.0
+
+
 # --------------------------------------------------------------------------- #
 # 7. Streaming Write-Through SHA-256 Checkpointing (Zero Disk Re-Read) & 35-Min Rolling Cadence
 # --------------------------------------------------------------------------- #
@@ -1798,7 +1840,10 @@ def test_streaming_write_through_sha256_zero_reread_and_35min_checkpoint_cadence
     assert restored_cfg.checkpoint_every_steps == 1000
 
     cli_cfg = build_flagship_config_from_args(
-        build_stage3_flagship_parser().parse_args(["--arch-family", "isd_champion_moe_attnres_se3", "--scale-tier", "toy_64d"])
+        build_stage3_flagship_parser().parse_args(
+            ["--arch-family", "isd_champion_moe_attnres_se3", "--scale-tier", "toy_64d", "--total-tokens", "40000",
+             "--milestone-checkpoint-every-tokens", "0"]
+        )
     )
     assert cli_cfg.checkpoint_interval_sec == pytest.approx(2100.0)
     assert cli_cfg.checkpoint_every_steps == 1000

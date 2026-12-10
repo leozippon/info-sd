@@ -8,12 +8,12 @@ Executes single-shot Eq. (4) pan-modal flagship training across 1..128 DDP GPUs 
       atomically seals immutable `ckpt_wsd_bifurcation_fork.pt` (+ `.sha256` + cursor manifest) at
       `plan.bifurcation_step` (`75%` constant-`peak_lr` plateau, verified `lr_multiplier == 1.0`),
       continues Track A through cooldown to `plan.total_steps`, and writes
-      `s3_5_track_a_zero_leakage_flagship_summary.json` (+ `.sha256`).
+      `flagship_track_a_zero_leakage_summary.json` (+ `.sha256`).
   - `track = "track_b_open_comparable"`:
       In `fork_from_track_a_wsd_plateau` mode, SHA-256-verifies and loads `ckpt_wsd_bifurcation_fork.pt`,
       transitions DataLoader deterministically onto `track_b_open_comparable_index.json`, runs
       `plan.track_b_branch_steps` (`plateau_adapt_steps` at `peak_lr` + `cooldown_steps` decay),
-      and writes `s3_5_track_b_open_comparable_flagship_summary.json` (+ `.sha256`).
+      and writes `flagship_track_b_open_comparable_summary.json` (+ `.sha256`).
   - Spot-safe `ckpt_latest.pt` (+ `.sha256`) every `checkpoint_every_steps` (`1000`),
     every `checkpoint_interval_sec` (`2100s` / `35 min`), and immediately on `SIGTERM` (`SystemExit(143)`),
     using single-pass streaming SHA-256 write-through (zero secondary disk re-read),
@@ -30,6 +30,7 @@ import math
 import os
 from pathlib import Path
 import signal
+import string
 import subprocess
 import threading
 import time
@@ -41,6 +42,8 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from ..core.io import write_json_with_sha256
+from ..core.notation import stamp_infosd_primary_keys
 from ..distributed_eval import all_reduce_sum_f64
 from ..memory_capacity.optimizers import set_optimizer_lr
 from ..provenance import (
@@ -48,7 +51,7 @@ from ..provenance import (
     extract_recorded_config_sha256,
     verify_run_id_config_integrity,
 )
-from ..supply_demand.corpus import Stage2Bundle, atomic_write_json_with_sha256, sha256_file
+from ..supply_demand.corpus import Stage2Bundle, sha256_file
 from ..supply_demand.training import (
     DistributedContext,
     compute_peak_lr,
@@ -60,7 +63,6 @@ from .dual_track_index import (
     TRACK_B_BRANCH_MODES,
     TRACK_B_DEFAULT_INDEX_FILENAME,
     TRACK_B_ID,
-    WSD_BIFURCATION_DEFAULT_FILENAME,
     WSD_FORK_CHECKPOINT_FILENAME,
     WSD_FORK_MANIFEST_FILENAME,
     DataStreamCursorState,
@@ -69,6 +71,7 @@ from .dual_track_index import (
     Stage3BifurcationPlan,
     Stage3BifurcationSpec,
     build_wsd_bifurcation_plan,
+    compute_wsd_token_lr_multiplier,
     load_verified_wsd_bifurcation_fork_checkpoint,
     save_atomic_wsd_bifurcation_fork_checkpoint,
 )
@@ -83,6 +86,7 @@ from .megacorpus import (
     partition_items_into_packed_bins,
     resolve_real_token_global_batch_size,
 )
+from .milestone_eval import STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA
 from .models import PanModalArenaModel, count_arena_parameters
 from .spec import (
     ARENA_OBJECTIVES,
@@ -92,6 +96,7 @@ from .spec import (
     assert_no_forbidden_infra_strings,
 )
 from .training import (
+    _atomic_write_precomputed_sha256_sidecar,
     _is_verified_file_with_sha256,
     atomic_torch_save_streaming_sha256,
     build_arena_optimizer,
@@ -99,14 +104,14 @@ from .training import (
     resolve_step_objective_phase,
 )
 
-STAGE3_FLAGSHIP_CONFIG_SCHEMA: str = "panmodal_stage3_flagship_config"
-STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA: str = "panmodal_stage3_flagship_checkpoint"
-STAGE3_MILESTONE_ARCHIVE_SCHEMA: str = "s3_5_stage3_flagship_milestone_archive"
-STAGE3_TRACK_A_SUMMARY_SCHEMA: str = "s3_5_track_a_zero_leakage_flagship_summary"
-STAGE3_TRACK_B_SUMMARY_SCHEMA: str = "s3_5_track_b_open_comparable_flagship_summary"
+STAGE3_FLAGSHIP_CONFIG_SCHEMA: str = "panmodal_flagship_config"
+STAGE3_MILESTONE_ARCHIVE_SCHEMA: str = "flagship_milestone_archive"
+STAGE3_TRACK_A_SUMMARY_SCHEMA: str = "flagship_track_a_zero_leakage_summary"
+STAGE3_TRACK_B_SUMMARY_SCHEMA: str = "flagship_track_b_open_comparable_summary"
 
-TRACK_A_SUMMARY_FILENAME: str = "s3_5_track_a_zero_leakage_flagship_summary.json"
-TRACK_B_SUMMARY_FILENAME: str = "s3_5_track_b_open_comparable_flagship_summary.json"
+TRACK_A_SUMMARY_FILENAME: str = "flagship_track_a_zero_leakage_summary.json"
+TRACK_B_SUMMARY_FILENAME: str = "flagship_track_b_open_comparable_summary.json"
+FLAGSHIP_WSD_PLAN_FILENAME: str = "flagship_wsd_plan.json"
 STAGE3_LATEST_CHECKPOINT_FILENAME: str = "ckpt_latest.pt"
 WSD_OPERATOR_TRIGGER_FILENAME: str = "trigger_wsd_bifurcation.json"
 OPERATOR_STOP_FILENAME: str = "stop_and_checkpoint.json"
@@ -164,6 +169,58 @@ def _prune_sparse_milestone_checkpoints(track_checkpoint_dir: Path, max_retained
 
 def _now_utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+MILESTONE_ASYNC_EVAL_PLACEHOLDERS: tuple[str, ...] = (
+    "ckpt_path",
+    "milestone_stem",
+    "output_dir",
+    "milestones_dir",
+    "run_id",
+    "track",
+    "realized_tokens",
+    "global_step",
+)
+
+
+def validate_milestone_async_eval_cmd(template: str) -> None:
+    """Fail fast on a milestone hook template whose `{...}` fields are not exactly the known placeholders."""
+    try:
+        fields = {f for _, f, _, _ in string.Formatter().parse(str(template)) if f is not None}
+    except ValueError as exc:
+        raise ValueError(f"Malformed milestone_async_eval_cmd {template!r}: {exc} (write literal braces as {{{{ }}}})") from exc
+    unknown = sorted(fields - set(MILESTONE_ASYNC_EVAL_PLACEHOLDERS))
+    if unknown:
+        raise ValueError(
+            f"milestone_async_eval_cmd uses unknown placeholders {unknown}; allowed: {list(MILESTONE_ASYNC_EVAL_PLACEHOLDERS)}"
+        )
+
+
+def open_ended_cooldown_tokens(cooldown_start_realized_tokens: int, cooldown_fraction: float) -> int:
+    """Cooldown length fixed when an open-ended plateau triggers, so the cooldown is `cooldown_fraction` of the run.
+
+    A plateau ending at `T` realized tokens followed by `T * f / (1 - f)` cooldown tokens makes the cooldown the
+    fraction `f` of the final run (`f = 0.2` gives `0.25 T`).
+    """
+    frac = float(cooldown_fraction)
+    if not 0.0 < frac < 1.0:
+        raise ValueError(f"cooldown_fraction must lie in (0, 1), got {cooldown_fraction}")
+    return max(1, int(round(int(cooldown_start_realized_tokens) * frac / (1.0 - frac))))
+
+
+def least_squares_slope(xs: Sequence[float], ys: Sequence[float]) -> tuple[float, float]:
+    """Ordinary least-squares slope of `ys` on `xs` and its standard error (needs >= 3 points with spread in x)."""
+    n = len(xs)
+    if n != len(ys) or n < 3:
+        raise ValueError(f"least_squares_slope needs >= 3 paired points, got {n} and {len(ys)}")
+    x = np.asarray(xs, dtype=np.float64)
+    y = np.asarray(ys, dtype=np.float64)
+    sxx = float(((x - x.mean()) ** 2).sum())
+    if sxx <= 0.0:
+        raise ValueError("least_squares_slope needs spread in xs")
+    slope = float(((x - x.mean()) * (y - y.mean())).sum() / sxx)
+    resid = y - (y.mean() + slope * (x - x.mean()))
+    return slope, math.sqrt(float((resid**2).sum()) / float(n - 2) / sxx)
 
 
 def _serialize_bifurcation_spec(spec: Stage3BifurcationSpec) -> dict[str, Any]:
@@ -257,6 +314,7 @@ class Stage3FlagshipConfig:
     online_slope_min_tokens: int = 0
     online_slope_threshold: float | None = None
     online_slope_patience: int = 2
+    online_slope_window: int = 6
     max_sampler_steps_per_epoch: int | None = None
     seed: int = 20261207
     extra_tags: dict[str, Any] = field(default_factory=dict)
@@ -322,6 +380,18 @@ class Stage3FlagshipConfig:
             raise ValueError(f"online_slope_min_tokens must be >= 0, got {self.online_slope_min_tokens}")
         if int(self.online_slope_patience) < 1:
             raise ValueError(f"online_slope_patience must be >= 1, got {self.online_slope_patience}")
+        if int(self.online_slope_window) < 3:
+            raise ValueError(f"online_slope_window must be >= 3 evaluations, got {self.online_slope_window}")
+        if (
+            self.track == TRACK_A_ID
+            and bool(self.open_ended_wsd_plateau)
+            and self.bifurcation_spec.cooldown_tokens_override is not None
+        ):
+            raise ValueError(
+                "An open-ended Track A plateau derives its cooldown at the trigger (cooldown_fraction of the whole "
+                "run); drop cooldown_tokens_override"
+            )
+        validate_milestone_async_eval_cmd(self.milestone_async_eval_cmd)
         if self.max_sampler_steps_per_epoch is not None and int(self.max_sampler_steps_per_epoch) < 1:
             raise ValueError(
                 f"max_sampler_steps_per_epoch must be >= 1 when specified, got {self.max_sampler_steps_per_epoch}"
@@ -381,6 +451,7 @@ class Stage3FlagshipConfig:
                 None if self.online_slope_threshold is None else float(self.online_slope_threshold)
             ),
             "online_slope_patience": int(self.online_slope_patience),
+            "online_slope_window": int(self.online_slope_window),
             "seed": int(self.seed),
             "extra_tags": dict(self.extra_tags),
         }
@@ -435,6 +506,7 @@ class Stage3FlagshipConfig:
             online_slope_min_tokens=int(data.get("online_slope_min_tokens", 0)),
             online_slope_threshold=None if raw_slope_thr is None else float(raw_slope_thr),
             online_slope_patience=int(data.get("online_slope_patience", 2)),
+            online_slope_window=int(data.get("online_slope_window", 6)),
             max_sampler_steps_per_epoch=None if raw_max_sep is None else int(raw_max_sep),
             seed=int(data.get("seed", 20261207)),
             extra_tags=dict(data.get("extra_tags") or {}),
@@ -548,7 +620,20 @@ def evaluate_stage3_realized_token_lr_multiplier(
             and tok < int(plan.warmup_tokens)
         ):
             return max(0.0, float(tok) / float(plan.warmup_tokens)), False
-        if not bool(plan.spec.open_ended_wsd_plateau) and not bool(fork_sealed):
+        if bool(plan.spec.open_ended_wsd_plateau):
+            if cooldown_start_realized_tokens is None:
+                return 1.0, False
+            return compute_wsd_token_lr_multiplier(
+                tok,
+                total_tokens=plan.total_tokens,
+                warmup_tokens=plan.warmup_tokens,
+                cooldown_tokens=open_ended_cooldown_tokens(cooldown_start_realized_tokens, plan.spec.cooldown_fraction),
+                min_lr_ratio=plan.spec.min_lr_ratio,
+                open_ended_wsd_plateau=True,
+                cooldown_start_realized_tokens=cooldown_start_realized_tokens,
+                cooldown_schedule=cooldown_schedule,
+            )
+        if not bool(fork_sealed):
             return 1.0, False
         return plan.lr_multiplier_track_a_tokens(
             tok,
@@ -957,8 +1042,8 @@ def execute_stage3_flagship_run(
         track_b_index=track_b_index,
     )
     if ctx.rank == 0 and config.track == TRACK_A_ID:
-        atomic_write_json_with_sha256(
-            paths.output_root / WSD_BIFURCATION_DEFAULT_FILENAME,
+        write_json_with_sha256(
+            paths.output_root / FLAGSHIP_WSD_PLAN_FILENAME,
             plan.to_dict(),
         )
 
@@ -1446,10 +1531,9 @@ def execute_stage3_flagship_run(
     def _training_budget_satisfied() -> bool:
         if config.track == TRACK_A_ID:
             if bool(plan.spec.open_ended_wsd_plateau):
-                return (
-                    cooldown_start_realized_tokens is not None
-                    and int(realized_tokens_seen)
-                    >= int(cooldown_start_realized_tokens + plan.track_a_cooldown_tokens)
+                return cooldown_start_realized_tokens is not None and int(realized_tokens_seen) >= int(
+                    cooldown_start_realized_tokens
+                    + open_ended_cooldown_tokens(cooldown_start_realized_tokens, plan.spec.cooldown_fraction)
                 )
             req_end = max(
                 int(plan.total_tokens),
@@ -1467,6 +1551,7 @@ def execute_stage3_flagship_run(
 
     last_heartbeat_t = time.monotonic()
     last_ckpt_t = time.monotonic()
+    last_ckpt_step = -1  # global step of the newest `ckpt_latest.pt`; a step's state is serialized at most once
     last_step_loss = 0.0
     last_lr_mult = 1.0
     in_step_mutation = False
@@ -1476,6 +1561,16 @@ def execute_stage3_flagship_run(
 
     def _elapsed_total_wall() -> float:
         return float(prior_wall_sec + (time.perf_counter() - t_invoc_start))
+
+    def _cooldown_tokens() -> int | None:
+        """Track A cooldown length in realized tokens: fixed at the trigger for an open-ended plateau."""
+        if config.track != TRACK_A_ID:
+            return None
+        if not bool(plan.spec.open_ended_wsd_plateau):
+            return int(plan.track_a_cooldown_tokens)
+        if cooldown_start_realized_tokens is None:
+            return None
+        return open_ended_cooldown_tokens(cooldown_start_realized_tokens, plan.spec.cooldown_fraction)
 
     def _write_live_heartbeat(phase_name: str) -> None:
         nonlocal last_heartbeat_t, hb_rate_anchor, hb_rates
@@ -1514,6 +1609,7 @@ def execute_stage3_flagship_run(
             "padding_waste_fraction": round(_padding_waste_fraction(), 6),
             "fork_sealed": bool(fork_sealed),
             "cooldown_start_realized_tokens": cooldown_start_realized_tokens,
+            "cooldown_tokens": _cooldown_tokens(),
             "cooldown_trigger_reason": cooldown_trigger_reason,
             "online_slope_consecutive_hits": int(online_slope_consecutive_hits),
             "lr_multiplier": round(float(last_lr_mult), 6),
@@ -1532,8 +1628,8 @@ def execute_stage3_flagship_run(
             "data_stream_cursor": cur_c.to_dict(),
             "updated_utc": _now_utc_iso(),
         }
-        assert_no_forbidden_infra_strings(hb, label="stage3_live_heartbeat")
-        atomic_write_json_with_sha256(paths.live_heartbeat_path, hb)
+        assert_no_forbidden_infra_strings(hb, label="flagship_live_heartbeat")
+        write_json_with_sha256(paths.live_heartbeat_path, hb)
         last_heartbeat_t = time.monotonic()
 
     def _build_stage3_ckpt_payload(kind: str) -> dict[str, Any]:
@@ -1577,12 +1673,29 @@ def execute_stage3_flagship_run(
             "max_delta_cal_observed": float(max_delta_cal_observed),
         }
 
-    def _save_rolling_latest_ckpt() -> None:
-        nonlocal last_ckpt_t
+    def _save_rolling_latest_ckpt() -> str | None:
+        nonlocal last_ckpt_t, last_ckpt_step
+        digest = None
         if ctx.rank == 0:
             ckpt_payload = _build_stage3_ckpt_payload("rolling_latest")
-            atomic_torch_save_streaming_sha256(paths.latest_checkpoint_path, ckpt_payload)
+            digest = atomic_torch_save_streaming_sha256(paths.latest_checkpoint_path, ckpt_payload)
         last_ckpt_t = time.monotonic()
+        last_ckpt_step = int(global_step)
+        return digest
+
+    def _seal_milestone_checkpoint(ms_ckpt_name: str) -> str | None:
+        """Serialize `ckpt_latest.pt` once and hard-link it as the permanent milestone checkpoint (+ `.sha256`)."""
+        digest = _save_rolling_latest_ckpt()
+        if ctx.rank == 0:
+            assert digest is not None
+            ms_p = paths.track_checkpoint_dir / ms_ckpt_name
+            link_tmp = ms_p.with_name(f".{ms_p.name}.link")
+            link_tmp.unlink(missing_ok=True)
+            os.link(paths.latest_checkpoint_path, link_tmp)
+            os.replace(link_tmp, ms_p)
+            _atomic_write_precomputed_sha256_sidecar(ms_p, digest)
+            _prune_sparse_milestone_checkpoints(paths.track_checkpoint_dir, config.max_retained_milestone_checkpoints)
+        return digest
 
     def _archive_standalone_milestone_json(
         ms_entry: Mapping[str, Any],
@@ -1604,12 +1717,12 @@ def execute_stage3_flagship_run(
             "milestone": dict(ms_entry),
             "archived_utc": _now_utc_iso(),
         }
-        assert_no_forbidden_infra_strings(doc, label="stage3_milestone_archive")
+        assert_no_forbidden_infra_strings(doc, label="flagship_milestone_archive")
         step_json = paths.milestones_dir / f"{config.run_id}_step_{int(ms_entry['global_step']):07d}.json"
-        atomic_write_json_with_sha256(step_json, doc)
+        write_json_with_sha256(step_json, doc)
         if sparse_ckpt_stem is not None:
             tok_json = paths.milestones_dir / f"{config.track}_{sparse_ckpt_stem}.json"
-            atomic_write_json_with_sha256(tok_json, doc)
+            write_json_with_sha256(tok_json, doc)
 
     def _launch_milestone_async_eval(ms_ckpt_p: Path, sparse_ckpt_stem: str) -> None:
         if ctx.rank != 0 or not str(config.milestone_async_eval_cmd).strip():
@@ -1625,10 +1738,7 @@ def execute_stage3_flagship_run(
             "realized_tokens": int(realized_tokens_seen),
             "global_step": int(global_step),
         }
-        try:
-            rendered_cmd = cmd_tpl.format(**fmt_vars)
-        except (KeyError, ValueError):
-            rendered_cmd = cmd_tpl
+        rendered_cmd = cmd_tpl.format(**fmt_vars)  # placeholders validated with the config
         env_sub = dict(os.environ)
         env_sub.update({f"INFOSD_{k.upper()}": str(v) for k, v in fmt_vars.items()})
         paths.milestones_dir.mkdir(parents=True, exist_ok=True)
@@ -1653,7 +1763,8 @@ def execute_stage3_flagship_run(
         nonlocal sigterm_pending
         sigterm_pending = True
         if not in_step_mutation:
-            _save_rolling_latest_ckpt()
+            if last_ckpt_step != int(global_step):
+                _save_rolling_latest_ckpt()
             raise SystemExit(STAGE3_PREEMPT_EXIT_CODE)
 
     if is_main_thread:
@@ -1928,7 +2039,7 @@ def execute_stage3_flagship_run(
                 or crossed_ms_bucket is not None
             )
             if nat_bundle is not None and is_eval_step:
-                ms_rec = evaluate_natural_panmodal_milestone(
+                ms_rec = stamp_infosd_primary_keys(evaluate_natural_panmodal_milestone(
                     raw_model,
                     nat_bundle,
                     arm_id=config.eval_arm_id,
@@ -1937,7 +2048,7 @@ def execute_stage3_flagship_run(
                     precision=config.precision,
                     train_homolog_bank=eval_homolog_bank,
                     eval_seed=config.seed,
-                )
+                ))
                 cur_c_eval = _current_cursor()
                 realized_ep = float(realized_tokens_seen) / float(active_corpus_tokens)
                 realized_seq_ep = (
@@ -1945,43 +2056,22 @@ def execute_stage3_flagship_run(
                     * (1.0 - float(config.struct_batch_ratio))
                     / float(max(1, dataset.total_seq_tokens))
                 )
-                prev_ms = milestones[-1] if milestones else None
-                d_univ_dt: float | None = None
-                d_spec_dt: float | None = None
-                d_univ_real_ep: float | None = None
-                d_spec_real_ep: float | None = None
-                if prev_ms is not None:
-                    dt_steps = int(global_step) - int(prev_ms["global_step"])
-                    if dt_steps > 0:
-                        d_univ_dt = (
-                            float(ms_rec["delta_h_univ_cal"]) - float(prev_ms["delta_h_univ_cal"])
-                        ) / float(dt_steps)
-                        d_spec_dt = (
-                            float(ms_rec["delta_h_spec_cal"]) - float(prev_ms["delta_h_spec_cal"])
-                        ) / float(dt_steps)
-                    prev_real_ep = float(
-                        prev_ms.get(
-                            "realized_effective_epochs",
-                            prev_ms.get("realized_epochs_equiv", prev_ms.get("effective_epochs_equiv", 0.0)),
-                        )
-                    )
-                    de_real_ep = realized_ep - prev_real_ep
-                    if de_real_ep > 1e-12:
-                        d_univ_real_ep = (
-                            float(ms_rec["delta_h_univ_cal"]) - float(prev_ms["delta_h_univ_cal"])
-                        ) / de_real_ep
-                        d_spec_real_ep = (
-                            float(ms_rec["delta_h_spec_cal"]) - float(prev_ms["delta_h_spec_cal"])
-                        ) / de_real_ep
-
+                # Least-squares marginal slopes (bits/res per realized epoch) over the trailing evaluation window
+                window = [*milestones[-(int(config.online_slope_window) - 1) :], {**ms_rec, "realized_effective_epochs": realized_ep}]
+                slope_shared: tuple[float, float] | None = None
+                slope_family: tuple[float, float] | None = None
+                if len(window) >= int(config.online_slope_window):
+                    xs = [float(m["realized_effective_epochs"]) for m in window]
+                    slope_shared = least_squares_slope(xs, [float(m["delta_h_shared_cal"]) for m in window])
+                    slope_family = least_squares_slope(xs, [float(m["delta_h_family"]) for m in window])
                 slope_hit = (
                     config.online_slope_threshold is not None
-                    and d_univ_real_ep is not None
-                    and d_spec_real_ep is not None
+                    and slope_shared is not None
+                    and slope_family is not None
                     and int(realized_tokens_seen) >= int(config.online_slope_min_tokens)
-                    and float(ms_rec["Delta_cal"]) <= float(ONLINE_DELTA_CAL_GUARDRAIL)
-                    and float(d_univ_real_ep) <= float(config.online_slope_threshold)
-                    and float(d_spec_real_ep) <= float(config.online_slope_threshold)
+                    and max(float(m["Delta_cal"]) for m in window) <= float(ONLINE_DELTA_CAL_GUARDRAIL)
+                    and slope_shared[0] <= float(config.online_slope_threshold)
+                    and slope_family[0] <= float(config.online_slope_threshold)
                 )
                 if config.online_slope_threshold is not None:
                     online_slope_consecutive_hits = (online_slope_consecutive_hits + 1) if slope_hit else 0
@@ -1997,17 +2087,11 @@ def execute_stage3_flagship_run(
                         "branch_realized_tokens_seen": int(branch_realized_tokens_seen),
                         "consumed_tokens": int(cur_c_eval.consumed_tokens),
                         "realized_effective_epochs": realized_ep,
-                        "realized_epochs_equiv": realized_ep,
-                        "effective_epochs_equiv": realized_ep,
                         "realized_sequence_epochs_equiv": realized_seq_ep,
-                        "d_delta_h_univ_cal_dt": d_univ_dt,
-                        "d_delta_h_spec_cal_dt": d_spec_dt,
-                        "d_delta_h_univ_cal_per_realized_epoch": d_univ_real_ep,
-                        "d_delta_h_spec_cal_per_realized_epoch": d_spec_real_ep,
-                        "d_delta_h_univ_cal_per_epoch": d_univ_real_ep,
-                        "d_delta_h_spec_cal_per_epoch": d_spec_real_ep,
-                        "d_delta_h_univ_cal_dE": d_univ_real_ep,
-                        "d_delta_h_spec_cal_dE": d_spec_real_ep,
+                        "d_delta_h_shared_cal_dE": None if slope_shared is None else slope_shared[0],
+                        "d_delta_h_shared_cal_dE_se": None if slope_shared is None else slope_shared[1],
+                        "d_delta_h_family_dE": None if slope_family is None else slope_family[0],
+                        "d_delta_h_family_dE_se": None if slope_family is None else slope_family[1],
                         "online_slope_hit": bool(slope_hit),
                         "online_slope_consecutive_hits": int(online_slope_consecutive_hits),
                     }
@@ -2016,6 +2100,7 @@ def execute_stage3_flagship_run(
                 try:
                     max_delta_cal_observed = max(max_delta_cal_observed, float(ms_rec["Delta_cal"]))
                     sparse_stem: str | None = None
+                    milestones.append(ms_rec)
                     if crossed_ms_bucket is not None:
                         last_saved_ms_bucket = int(crossed_ms_bucket)
                         ms_ckpt_name = _format_milestone_token_checkpoint_filename(
@@ -2023,28 +2108,14 @@ def execute_stage3_flagship_run(
                         )
                         sparse_stem = Path(ms_ckpt_name).stem
                         ms_rec["milestone_checkpoint_file"] = ms_ckpt_name
-                        milestones.append(ms_rec)
-                        if ctx.rank == 0:
-                            ms_ckpt_p = paths.track_checkpoint_dir / ms_ckpt_name
-                            ms_ckpt_sha = atomic_torch_save_streaming_sha256(
-                                ms_ckpt_p,
-                                _build_stage3_ckpt_payload("sparse_token_milestone"),
-                            )
-                            ms_rec["milestone_checkpoint_sha256"] = ms_ckpt_sha
-                            _prune_sparse_milestone_checkpoints(
-                                paths.track_checkpoint_dir,
-                                config.max_retained_milestone_checkpoints,
-                            )
+                        # Known only after sealing, so it reaches the archive JSON and the next `ckpt_latest.pt`
+                        ms_rec["milestone_checkpoint_sha256"] = _seal_milestone_checkpoint(ms_ckpt_name)
                     else:
-                        milestones.append(ms_rec)
+                        _save_rolling_latest_ckpt()
                     _archive_standalone_milestone_json(ms_rec, sparse_ckpt_stem=sparse_stem)
-                    if crossed_ms_bucket is not None and sparse_stem is not None and ctx.rank == 0:
-                        _launch_milestone_async_eval(
-                            paths.track_checkpoint_dir / ms_ckpt_name,
-                            sparse_stem,
-                        )
+                    if sparse_stem is not None:
+                        _launch_milestone_async_eval(paths.track_checkpoint_dir / ms_ckpt_name, sparse_stem)
                     _write_live_heartbeat(phase)
-                    _save_rolling_latest_ckpt()
                 finally:
                     in_step_mutation = False
                 if ctx.is_distributed:
@@ -2058,18 +2129,8 @@ def execute_stage3_flagship_run(
                     ms_ckpt_name = _format_milestone_token_checkpoint_filename(
                         int(crossed_ms_bucket) * ms_tok_interval
                     )
-                    if ctx.rank == 0:
-                        ms_ckpt_p = paths.track_checkpoint_dir / ms_ckpt_name
-                        atomic_torch_save_streaming_sha256(
-                            ms_ckpt_p,
-                            _build_stage3_ckpt_payload("sparse_token_milestone"),
-                        )
-                        _prune_sparse_milestone_checkpoints(
-                            paths.track_checkpoint_dir,
-                            config.max_retained_milestone_checkpoints,
-                        )
-                        _launch_milestone_async_eval(ms_ckpt_p, Path(ms_ckpt_name).stem)
-                    _save_rolling_latest_ckpt()
+                    _seal_milestone_checkpoint(ms_ckpt_name)
+                    _launch_milestone_async_eval(paths.track_checkpoint_dir / ms_ckpt_name, Path(ms_ckpt_name).stem)
                 finally:
                     in_step_mutation = False
                 if ctx.is_distributed:
@@ -2093,7 +2154,9 @@ def execute_stage3_flagship_run(
                         trig_code = 1
                     elif (paths.output_root / WSD_OPERATOR_TRIGGER_FILENAME).is_file():
                         trig_code = 2
-                    elif int(realized_tokens_seen) >= int(plan.total_tokens - plan.track_a_cooldown_tokens):
+                    elif int(realized_tokens_seen) + open_ended_cooldown_tokens(
+                        realized_tokens_seen, plan.spec.cooldown_fraction
+                    ) >= int(plan.total_tokens):
                         trig_code = 3
                 if ctx.is_distributed:
                     trig_t = torch.tensor([trig_code], dtype=torch.int64, device=ctx.device)
@@ -2136,7 +2199,7 @@ def execute_stage3_flagship_run(
             should_save_ckpt = ckpt_flag == 1
             operator_stop = ckpt_flag == 2
 
-            if should_save_ckpt and not (nat_bundle is not None and is_eval_step):
+            if should_save_ckpt and last_ckpt_step != int(global_step):
                 in_step_mutation = True
                 try:
                     _save_rolling_latest_ckpt()
@@ -2154,7 +2217,8 @@ def execute_stage3_flagship_run(
             if (operator_stop or stop_after_reached) and not _training_budget_satisfied():
                 in_step_mutation = True
                 try:
-                    _save_rolling_latest_ckpt()
+                    if last_ckpt_step != int(global_step):
+                        _save_rolling_latest_ckpt()
                     _write_live_heartbeat(phase)
                     if ctx.rank == 0:
                         stop_file_p.unlink(missing_ok=True)
@@ -2179,7 +2243,7 @@ def execute_stage3_flagship_run(
                     "cooldown_trigger_reason": cooldown_trigger_reason,
                     "data_stream_cursor": _current_cursor().to_dict(),
                 }
-                assert_no_forbidden_infra_strings(paused_doc, label="stage3_paused_status")
+                assert_no_forbidden_infra_strings(paused_doc, label="flagship_paused_status")
                 return paused_doc
 
         # Finalize complete Stage-3 Flagship Summary Receipt
@@ -2246,6 +2310,7 @@ def execute_stage3_flagship_run(
                 "open_ended_wsd_plateau": bool(plan.spec.open_ended_wsd_plateau),
                 "fork_sealed": bool(fork_sealed),
                 "cooldown_start_realized_tokens": cooldown_start_realized_tokens,
+                "cooldown_tokens": _cooldown_tokens(),
                 "cooldown_trigger_reason": cooldown_trigger_reason,
                 "peak_lr": float(peak_lr),
             },
@@ -2270,8 +2335,8 @@ def execute_stage3_flagship_run(
             else:
                 paths.latest_checkpoint_path.unlink(missing_ok=True)
                 Path(f"{paths.latest_checkpoint_path}.sha256").unlink(missing_ok=True)
-            atomic_write_json_with_sha256(paths.summary_path, summary)
-            atomic_write_json_with_sha256(paths.run_receipt_path, summary)
+            write_json_with_sha256(paths.summary_path, summary)
+            write_json_with_sha256(paths.run_receipt_path, summary)
             if paths.live_heartbeat_path.exists():
                 paths.live_heartbeat_path.unlink(missing_ok=True)
                 Path(f"{paths.live_heartbeat_path}.sha256").unlink(missing_ok=True)

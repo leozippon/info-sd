@@ -1,25 +1,18 @@
 #!/usr/bin/env python3
-"""Multi-Node / Multi-GPU Stage-3 Dual-Track Pan-Modal Flagship Trainer CLI (`Track A` & `Track B`).
+"""Multi-node / multi-GPU dual-track pan-modal flagship trainer CLI (`Track A` & `Track B`).
 
-Usage examples:
-  1. Multi-node 64-GPU Track A Zero-Leakage Flagship (seals `ckpt_wsd_bifurcation_fork.pt` at 75% WSD plateau):
-       torchrun --nnodes=8 --nproc_per_node=8 scripts/panmodal_arena/run_panmodal_flagship.py \
-         --track track_a_zero_leakage \
-         --sizing-json results/flagship_sizing_and_pretraining/panmodal_flagship/s3_5_calibration_and_sizing.json \
-         --megacorpus-root /data/megacorpus \
-         --index-dir results/flagship_sizing_and_pretraining/panmodal_flagship/megacorpus_indices \
-         --natural-bundle-dir results/flagship_sizing_and_pretraining/panmodal_flagship/panmodal_zero_leakage_bundle \
-         --output-dir results/flagship_sizing_and_pretraining/panmodal_flagship/stage3_flagship
+Production Track-A runs are launched on Xirang from `scripts/panmodal_arena/xirang/flagship_track_a_launch_spec.json`,
+the single place where the run's budget, milestone interval and stopping settings are set. Every CLI run must pass
+`--total-tokens` and `--milestone-checkpoint-every-tokens`; an open-ended Track A plateau must also pass
+`--warmup-tokens` and `--online-slope-threshold` (its cooldown is derived at the trigger). Generic shape:
 
-  2. Track B Open-Comparable Flagship forked from Track A's 75% WSD constant-peak-LR plateau checkpoint:
-       torchrun --nnodes=8 --nproc_per_node=8 scripts/panmodal_arena/run_panmodal_flagship.py \
-         --track track_b_open_comparable \
-         --track-b-mode fork_from_track_a_wsd_plateau \
-         --sizing-json results/flagship_sizing_and_pretraining/panmodal_flagship/s3_5_calibration_and_sizing.json \
-         --megacorpus-root /data/megacorpus \
-         --index-dir results/flagship_sizing_and_pretraining/panmodal_flagship/megacorpus_indices \
-         --natural-bundle-dir results/flagship_sizing_and_pretraining/panmodal_flagship/panmodal_zero_leakage_bundle \
-         --output-dir results/flagship_sizing_and_pretraining/panmodal_flagship/stage3_flagship
+  torchrun --nnodes=<N> --nproc_per_node=8 scripts/panmodal_arena/run_panmodal_flagship.py \
+    --track track_a_zero_leakage --sizing-json <sizing.json> --megacorpus-root <root> --index-dir <index_dir> \
+    --natural-bundle-dir <eval_bundle> --output-dir <out> --open-ended-wsd-plateau --total-tokens <ceiling> \
+    --warmup-tokens <W> --online-slope-threshold <bits_per_res_per_epoch> --milestone-checkpoint-every-tokens <M>
+
+Track B (`--track track_b_open_comparable --track-b-mode fork_from_track_a_wsd_plateau`) forks from Track A's sealed
+`ckpt_wsd_bifurcation_fork.pt` in the same output directory.
 """
 from __future__ import annotations
 
@@ -58,7 +51,8 @@ from src.infosd.panmodal_arena.flagship import (  # noqa: E402
     Stage3FlagshipConfig,
     run_stage3_panmodal_flagship,
 )
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256, sha256_file  # noqa: E402
+from src.infosd.core.io import write_json_with_sha256  # noqa: E402
+from src.infosd.supply_demand.corpus import sha256_file  # noqa: E402
 from src.infosd.supply_demand.training import setup_distributed  # noqa: E402
 
 
@@ -126,7 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--sizing-json",
         type=Path,
         default=None,
-        help="Optional s3_5_calibration_and_sizing.json locking Champion family & Eq. (4) scale",
+        help="Optional calibration-and-sizing JSON locking the Champion family & Eq. (4) scale",
     )
 
     p.add_argument(
@@ -167,7 +161,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output-dir", type=Path, default=None, help="Stage-3 flagship output root")
 
     # Token budget, batching, sequence packing, optimizer, & realized-token WSD schedule
-    p.add_argument("--total-tokens", type=int, default=25_000_000_000)
+    p.add_argument(
+        "--total-tokens",
+        type=int,
+        default=None,
+        help="Required realized-token budget; with --open-ended-wsd-plateau the safety ceiling that forces the cooldown",
+    )
     p.add_argument("--global-batch-tokens", type=int, default=1_048_576)
     p.add_argument("--global-batch-samples", type=int, default=256)
     p.add_argument("--micro-batch-size", type=int, default=4)
@@ -191,10 +190,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--struct-batch-ratio", type=float, default=0.20)
     p.add_argument("--warmup-fraction", type=float, default=0.02)
-    p.add_argument("--warmup-tokens", type=int, default=None, help="Explicit WSD warmup realized-token override")
+    p.add_argument(
+        "--warmup-tokens",
+        type=int,
+        default=None,
+        help="WSD warmup in realized tokens (required for an open-ended Track A plateau, whose ceiling is not a run length)",
+    )
     p.add_argument("--bifurcation-fraction", type=float, default=0.75)
-    p.add_argument("--cooldown-fraction", type=float, default=0.20)
-    p.add_argument("--cooldown-tokens", type=int, default=None, help="Explicit WSD cooldown realized-token override")
+    p.add_argument(
+        "--cooldown-fraction",
+        type=float,
+        default=0.20,
+        help="Cooldown share of the final run; an open-ended plateau stopping at T tokens cools down for T*f/(1-f)",
+    )
+    p.add_argument(
+        "--cooldown-tokens",
+        type=int,
+        default=None,
+        help="Fixed WSD cooldown in realized tokens (bounded schedules and Track B only)",
+    )
     p.add_argument(
         "--open-ended-wsd-plateau",
         action="store_true",
@@ -222,8 +236,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--milestone-checkpoint-every-tokens",
         type=int,
-        default=0,
-        help="Persist sparse permanent ckpt_tok_*.pt + standalone milestone JSON every N realized tokens (0=disabled)",
+        default=None,
+        help="Required: permanent ckpt_tok_*.pt + milestone JSON every N realized tokens (0 disables them explicitly)",
     )
     p.add_argument(
         "--max-retained-milestone-checkpoints",
@@ -247,13 +261,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--online-slope-threshold",
         type=float,
         default=None,
-        help="Threshold on d_delta_h_univ_cal_per_realized_epoch & d_delta_h_spec_cal_per_realized_epoch to trigger WSD fork+cooldown",
+        help=(
+            "Required for an open-ended Track A plateau: least-squares d(delta_h_shared_cal)/dE and d(delta_h_family)/dE "
+            "(bits/res per realized epoch) at or below which an evaluation counts toward the cooldown trigger"
+        ),
     )
     p.add_argument(
         "--online-slope-patience",
         type=int,
         default=2,
         help="Consecutive milestone evaluations meeting --online-slope-threshold required to trigger WSD fork+cooldown",
+    )
+    p.add_argument(
+        "--online-slope-window",
+        type=int,
+        default=6,
+        help="Trailing in-loop evaluations in each least-squares marginal-slope fit (>= 3)",
     )
     p.add_argument(
         "--max-sampler-steps-per-epoch",
@@ -290,6 +313,19 @@ def build_flagship_config_from_args(args: argparse.Namespace) -> Stage3FlagshipC
         return Stage3FlagshipConfig.from_dict(doc)
 
     track = _normalize_track_arg(args.track)
+    missing = [
+        flag
+        for flag, value in (("--total-tokens", args.total_tokens), ("--milestone-checkpoint-every-tokens", args.milestone_checkpoint_every_tokens))
+        if value is None
+    ]
+    if track == TRACK_A_ID and bool(args.open_ended_wsd_plateau):
+        missing += [
+            flag
+            for flag, value in (("--online-slope-threshold", args.online_slope_threshold), ("--warmup-tokens", args.warmup_tokens))
+            if value is None
+        ]
+    if missing:
+        raise SystemExit(f"Missing required launch settings: {', '.join(missing)}")
     mspec = _resolve_model_spec_from_args(args)
     obj = args.objective or default_arena_objective_for_family(mspec.arch_family, pool_type="natural")
     eff_gbt = int(
@@ -315,7 +351,7 @@ def build_flagship_config_from_args(args: argparse.Namespace) -> Stage3FlagshipC
         warmup_tokens_override=args.warmup_tokens,
         cooldown_tokens_override=args.cooldown_tokens,
     )
-    default_rid = f"s3_5_flagship_{track}_{mspec.scale_tier}_{mspec.arch_family}_{obj}"
+    default_rid = f"flagship_{track}_{mspec.scale_tier}_{mspec.arch_family}_{obj}"
     rid = slugify_token(args.run_id or default_rid)
     return Stage3FlagshipConfig(
         run_id=rid,
@@ -352,6 +388,7 @@ def build_flagship_config_from_args(args: argparse.Namespace) -> Stage3FlagshipC
         online_slope_min_tokens=int(args.online_slope_min_tokens),
         online_slope_threshold=args.online_slope_threshold,
         online_slope_patience=int(args.online_slope_patience),
+        online_slope_window=int(args.online_slope_window),
         max_sampler_steps_per_epoch=args.max_sampler_steps_per_epoch,
         seed=int(args.seed),
     )
@@ -363,7 +400,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg = build_flagship_config_from_args(args)
 
     if args.write_config_json is not None and int(os.environ.get("RANK", "0")) == 0:
-        atomic_write_json_with_sha256(Path(args.write_config_json), cfg.to_dict())
+        write_json_with_sha256(Path(args.write_config_json), cfg.to_dict())
 
     if args.dry_run:
         if int(os.environ.get("RANK", "0")) == 0:
@@ -396,7 +433,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if ctx.rank == 0:
             t_geom = res.get("training_geometry") or {}
             print(
-                f"[stage3-flagship] {cfg.run_id} ({cfg.track}) -> status={res.get('status')} "
+                f"[flagship] {cfg.run_id} ({cfg.track}) -> status={res.get('status')} "
                 f"step={t_geom.get('final_global_step', res.get('global_step'))} "
                 f"realized_tokens={res.get('realized_tokens_seen', t_geom.get('realized_tokens_seen'))}",
                 flush=True,
