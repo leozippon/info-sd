@@ -2544,6 +2544,62 @@ def _cross_corpus(
     return out
 
 
+def _objective_knee_ratios_across_corpora(corpora: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Per epoch and objective pair, the shared-shape log knee ratio of every corpus, their mean and their differences.
+
+    For `a/b` InfoSD predicts `ln(c_b / c_a)` on every corpus: the demand cancels. The mean presumes that one
+    ratio; `difference` (each further corpus over the first, a difference of log ratios) tests it, and
+    `corpora_agree` says whether every difference's interval covers zero. The corpora are separate runs, so
+    the intervals of the mean and of a difference combine the corpora's bootstrap intervals as independent
+    normal errors, each with its half-width over 1.96 as standard error; None where a corpus has no interval.
+    `predicted_log_knee_ratio` is each supply source's prediction averaged the same way, for the sources that
+    predict a ratio on every corpus. A nested subsample is left out: at one epoch it has taken fewer optimizer
+    steps than the corpus it is cut from, so its ratio is that of another horizon.
+    """
+    keys = [k for k, c in corpora.items() if "nested_in" not in c]
+    fits = {k: corpora[k]["shared_shape_fit"] for k in keys}
+
+    def _combined(value: float, intervals: Sequence[Sequence[float] | None], scale: float = 1.0) -> dict[str, Any]:
+        if any(interval is None for interval in intervals):
+            return {"value": value, "interval_95": None}
+        half = scale * math.sqrt(sum(((high - low) / 2.0) ** 2 for low, high in intervals))
+        return {"value": value, "interval_95": [value - half, value + half]}
+
+    by_epoch: dict[str, Any] = {}
+    for epoch in sorted(set.intersection(*(set(fit) for fit in fits.values())), key=int) if len(keys) > 1 else []:
+        joint = {k: fits[k][epoch] for k in keys}
+        pairs: dict[str, Any] = {}
+        for pair in joint[keys[0]]["log_knee_ratio"]:
+            read = {k: j["log_knee_ratio"].get(pair) for k, j in joint.items()}
+            if any(entry is None or entry["value"] is None for entry in read.values()):
+                continue
+            intervals = {k: entry["interval_95"] for k, entry in read.items()}
+            difference = {
+                f"{k}/{keys[0]}": _combined(read[k]["value"] - read[keys[0]]["value"], [intervals[k], intervals[keys[0]]])
+                for k in keys[1:]
+            }
+            predicted = {
+                source: [j["by_supply_source"].get(source, {}).get(pair, {}).get("predicted_log_knee_ratio") for j in joint.values()]
+                for source in joint[keys[0]]["by_supply_source"]
+            }
+            pairs[pair] = {
+                "by_corpus": {k: {"value": entry["value"], "interval_95": entry["interval_95"]} for k, entry in read.items()},
+                "mean": _combined(_mean([entry["value"] for entry in read.values()]), list(intervals.values()), 1.0 / len(keys)),
+                "difference": difference,
+                "corpora_agree": (
+                    None
+                    if any(d["interval_95"] is None for d in difference.values())
+                    else all(d["interval_95"][0] <= 0.0 <= d["interval_95"][1] for d in difference.values())
+                ),
+                "predicted_log_knee_ratio": {
+                    source: _mean(values) for source, values in predicted.items() if all(v is not None for v in values)
+                },
+            }
+        if pairs:
+            by_epoch[epoch] = pairs
+    return {"corpora": keys, "by_epoch": by_epoch}
+
+
 def calibrated_peak(points: Sequence[Mapping[str, Any]], delta_cal_max: float | None) -> dict[str, Any] | None:
     """Largest `delta_h_reuse` of one run over its readouts with `Delta_cal <= delta_cal_max` (None: all of them).
 
@@ -2987,6 +3043,25 @@ def _shared_shape_reading(label: str, joint: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _objective_ratio_reading(pooled: Mapping[str, Any]) -> list[str]:
+    if not pooled["by_epoch"]:
+        return []
+    epoch = list(pooled["by_epoch"])[-1]
+    lines = [
+        f"Objective knee ratios over {' and '.join(pooled['corpora'])}, epoch {epoch}: InfoSD predicts one ratio on every corpus "
+        "(the demand cancels); the mean presumes it and the ratio between corpora, predicted x1, tests it."
+    ]
+    for pair, entry in pooled["by_epoch"][epoch].items():
+        predictions = [(f"{source} {_format_factor(value)}", value) for source, value in entry["predicted_log_knee_ratio"].items()]
+        between = "; ".join(f"{name} {_format_measured_ratio(d, (('x1', 0.0),))}" for name, d in entry["difference"].items())
+        verdict = {None: "no interval to judge whether the corpora agree", True: "the corpora agree", False: "the corpora differ, so the mean describes neither"}
+        each = ", ".join(f"{k} {_format_factor(e['value'])}" for k, e in entry["by_corpus"].items())
+        lines.append(
+            f"  {pair}: {each}; mean {_format_measured_ratio(entry['mean'], predictions)}; {between}: {verdict[entry['corpora_agree']]}."
+        )
+    return lines
+
+
 def _corpus_size_reading(name: str, block: Mapping[str, Any]) -> list[str]:
     pair = block["pair"]
     larger, smaller = pair.split("/")
@@ -3287,6 +3362,7 @@ def _reading(result: Mapping[str, Any]) -> list[str]:
                 f"{corpus_key}: the largest corpus cap D * delta_h_reuse is {cap / 1.0e6:.1f} Mbit against a published "
                 f"K_reuse(M) of {law / 1.0e6:.1f} Mbit; the {'corpus cap' if cap < law else 'published law'} is the smaller demand."
             )
+    lines.extend(_objective_ratio_reading(result["objective_knee_ratios_across_corpora"]))
     for name, block in result["cross_corpus"].items():
         lines.extend(_cross_corpus_reading(name, block))
     for name, block in result["supply_configuration_b"].items():
@@ -3319,8 +3395,9 @@ def analyze_knee_sweep(
     held-out homologs, a lower bound on `c(t)`; its maximum over capacities enters the alignment. Knees are
     aligned per epoch across objectives against every source, one estimator at a time (`alignment`), and the
     knee ratios are measured directly by `shared_shape_fit` and set beside every source's prediction. With a
-    second corpus, `cross_corpus` compares the two M per objective and epoch; with the nested corpus, it also
-    compares the two D (`_cross_corpus`). All of that is
+    second corpus, `cross_corpus` compares the two M per objective and epoch and
+    `objective_knee_ratios_across_corpora` averages the objective ratios over them; with the nested corpus,
+    `cross_corpus` also compares the two D (`_cross_corpus`). All of that is
     the reference configuration; with Config B runs, `supply_configuration_b` compares the two configurations
     on each corpus both ran (`_supply_configuration_b`), with the asymptotic supply of `random_supply_dirs`.
     """
@@ -3487,6 +3564,11 @@ def analyze_knee_sweep(
                 "subsample (kind corpus_size; one test set for both) the same fit at equal epochs, at equal training "
                 "tokens, on the calibrated peaks and at equal delta_h_individual"
             ),
+            "objective_knee_ratios_across_corpora": (
+                "per epoch and objective pair, the shared-shape log knee ratio of each corpus that is no nested subsample, "
+                "their mean, and each further corpus over the first; intervals combine the corpora's bootstrap intervals "
+                "as independent normal errors"
+            ),
             "supply_configuration_b": (
                 f"{CONFIG_B_ID} against {CONFIG_A_ID} under {SUPPLY_COMPARISON_OBJECTIVE}; log_knee_ratio "
                 "configuration_b/configuration_a = ln(P*_b / P*_a) from one shared-shape fit per view, on n_params_total "
@@ -3504,6 +3586,7 @@ def analyze_knee_sweep(
         },
         "supply": {"prior_receipts": prior, "random_pool": pool},
         "corpora": corpora,
+        "objective_knee_ratios_across_corpora": _objective_knee_ratios_across_corpora(corpora),
         "cross_corpus": _cross_corpus(corpora, natural, n_draws=int(bootstrap_draws), rng=rng),
         "supply_configuration_b": supply_comparison,
     }

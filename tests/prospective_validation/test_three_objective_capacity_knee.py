@@ -938,6 +938,9 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     separate = corpus["alignment"]["60"]["bend_center"]  # the fallback: the bend centres the curves have of their own
     assert sorted(separate["knee_p"]) == ["mdm", "mlm_15"] and separate["knee_ratio"] == {"mdm/mlm_15": pytest.approx(3.0, rel=0.05)}
 
+    # The second corpus has one objective so far: no objective ratio to average yet.
+    assert result["objective_knee_ratios_across_corpora"] == {"corpora": ["m512", "m2048"], "by_epoch": {}}
+
     # The second corpus against the first, per objective: one fit gives where it bends and how high.
     cross = result["cross_corpus"]["m2048_against_m512"]
     predictions = cross["predictions"]
@@ -971,6 +974,47 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     assert "shared-shape fit of ar, mlm_15, mdm" in reading and "no knee ratio is read." in reading
     assert "The shapes differ: the shared shape costs an excess mean square of" in reading and "read the separate bend centres" in reading
     assert "epoch 60, elbow: knees (ar 3.97M" in reading and "(smooth curvature: these elbows follow the grid centre)" in reading
+
+
+def test_objective_knee_ratios_are_averaged_over_corpora_and_their_difference_is_tested() -> None:
+    source = "random_pool/2m/epoch_14"
+
+    def _corpus(ratio: float, half_width: float | None, predicted: float | None, **extra: str) -> dict:
+        interval = None if half_width is None else [ratio - half_width, ratio + half_width]
+        joint = {
+            "log_knee_ratio": {"mlm_15/ar": {"value": ratio, "interval_95": interval}, "mdm/ar": {"value": None, "interval_95": None}},
+            "by_supply_source": {source: {"mlm_15/ar": {"predicted_log_knee_ratio": predicted}}},
+        }
+        return {"shared_shape_fit": {"14": joint}, **extra}
+
+    # The nested corpus, at another horizon in optimizer steps, stays out of the average.
+    corpora = {"m512": _corpus(1.6, 0.3, 1.5), "m512_d3m": _corpus(0.2, 0.1, 1.5, nested_in="m512"), "m2048": _corpus(1.4, 0.4, 1.7)}
+    pooled = knee._objective_knee_ratios_across_corpora(corpora)
+    assert pooled["corpora"] == ["m512", "m2048"] and list(pooled["by_epoch"]["14"]) == ["mlm_15/ar"]  # mdm/ar is not read
+    entry = pooled["by_epoch"]["14"]["mlm_15/ar"]
+    assert {k: (e["value"], *e["interval_95"]) for k, e in entry["by_corpus"].items()} == {
+        "m512": pytest.approx((1.6, 1.3, 1.9)),
+        "m2048": pytest.approx((1.4, 1.0, 1.8)),
+    }
+    assert entry["mean"]["value"] == pytest.approx(1.5) and entry["mean"]["interval_95"] == pytest.approx([1.25, 1.75])  # 0.5 / 2
+    assert entry["difference"]["m2048/m512"]["value"] == pytest.approx(-0.2)
+    assert entry["difference"]["m2048/m512"]["interval_95"] == pytest.approx([-0.7, 0.3]) and entry["corpora_agree"] is True
+    assert entry["predicted_log_knee_ratio"] == {source: pytest.approx(1.6)}
+    reading = knee._objective_ratio_reading(pooled)
+    assert reading[0].startswith("Objective knee ratios over m512 and m2048, epoch 14:")
+    assert reading[1] == (
+        "  mlm_15/ar: m512 x4.95, m2048 x4.06; mean x4.48 (95% interval x3.49 to x5.75; covers random_pool/2m/epoch_14 x4.95); "
+        "m2048/m512 x0.819 (95% interval x0.497 to x1.35; covers x1): the corpora agree."
+    )
+
+    corpora["m2048"] = _corpus(0.9, 0.4, None)  # a corpus that bends elsewhere, and a source with no prediction there
+    entry = knee._objective_knee_ratios_across_corpora(corpora)["by_epoch"]["14"]["mlm_15/ar"]
+    assert entry["corpora_agree"] is False and entry["difference"]["m2048/m512"]["interval_95"][1] < 0.0 and entry["predicted_log_knee_ratio"] == {}
+    corpora["m2048"] = _corpus(1.4, None, 1.7)  # no replicated capacity: values without intervals, and no verdict
+    entry = knee._objective_knee_ratios_across_corpora(corpora)["by_epoch"]["14"]["mlm_15/ar"]
+    assert entry["mean"] == {"value": pytest.approx(1.5), "interval_95": None} and entry["corpora_agree"] is None
+    assert "no interval to judge whether the corpora agree" in knee._objective_ratio_reading({"corpora": ["m512", "m2048"], "by_epoch": {"14": {"mlm_15/ar": entry}}})[1]
+    assert knee._objective_knee_ratios_across_corpora({"m512": corpora["m512"]}) == {"corpora": ["m512"], "by_epoch": {}}
 
 
 def test_supply_comparison_separates_capacity_expansion_from_write_speed(tmp_path: Path) -> None:
