@@ -303,26 +303,65 @@ def _extract_longest_valid_ncaco_segment(
     coord_mask: np.ndarray,
     z1_3di: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return longest contiguous finite `[N, CA, C, O]` segment (`float64[M, 4, 3]`, `uint8[M]`)."""
+    """Return longest physically contiguous `[N, CA, C, O]` segment (`float64[M, 4, 3]`, `uint8[M]`).
+
+    Splits both at invalid/non-finite residues and at unnumbered experimental PDB/CATH loop breaks
+    (or C-alpha trace discontinuities) so every returned segment has 100% physical intra-residue
+    and inter-residue peptide bond geometry before cropping or `SE(3)` seam stitching.
+    """
     crd = np.asarray(coords_ncaco, dtype=np.float64)
     z1 = np.asarray(z1_3di, dtype=np.uint8)
-    ok = np.asarray(coord_mask, dtype=bool) & np.isfinite(crd).all(axis=(1, 2))
-    if bool(ok.all()) and crd.shape[0] > 0:
+    n_res = int(crd.shape[0])
+    if n_res == 0:
+        raise ValueError("Donor 3D chain is empty")
+
+    finite_res = np.asarray(coord_mask, dtype=bool) & np.isfinite(crd).all(axis=(1, 2))
+    d_n_ca = np.linalg.norm(np.where(finite_res[:, None], crd[:, 1, :] - crd[:, 0, :], 1.458), axis=-1)
+    d_ca_c = np.linalg.norm(np.where(finite_res[:, None], crd[:, 2, :] - crd[:, 1, :], 1.525), axis=-1)
+    d_c_o = np.linalg.norm(np.where(finite_res[:, None], crd[:, 3, :] - crd[:, 2, :], 1.229), axis=-1)
+    res_ok = (
+        finite_res
+        & (d_n_ca >= 0.95)
+        & (d_n_ca <= 2.05)
+        & (d_ca_c >= 0.95)
+        & (d_ca_c <= 2.10)
+        & (d_c_o >= 0.85)
+        & (d_c_o <= 1.85)
+    )
+
+    if n_res >= 2:
+        both_fin = res_ok[:-1] & res_ok[1:]
+        d_pep = np.linalg.norm(
+            np.where(both_fin[:, None], crd[1:, 0, :] - crd[:-1, 2, :], 1.329),
+            axis=-1,
+        )
+        d_caca = np.linalg.norm(
+            np.where(both_fin[:, None], crd[1:, 1, :] - crd[:-1, 1, :], 3.80),
+            axis=-1,
+        )
+        link_ok = both_fin & (d_pep >= 0.65) & (d_pep <= 2.50) & (d_caca >= 2.30) & (d_caca <= 4.90)
+    else:
+        link_ok = np.zeros(0, dtype=bool)
+
+    if bool(res_ok.all()) and (n_res < 2 or bool(link_ok.all())):
         return crd, z1
+
     best_s0, best_s1 = 0, 0
-    cur_s0: int | None = None
-    for idx, flag in enumerate(ok.tolist()):
-        if flag and cur_s0 is None:
-            cur_s0 = idx
-        elif not flag and cur_s0 is not None:
-            if (idx - cur_s0) > (best_s1 - best_s0):
-                best_s0, best_s1 = cur_s0, idx
-            cur_s0 = None
-    if cur_s0 is not None and (int(ok.size) - cur_s0) > (best_s1 - best_s0):
-        best_s0, best_s1 = cur_s0, int(ok.size)
+    i = 0
+    while i < n_res:
+        if not bool(res_ok[i]):
+            i += 1
+            continue
+        j = i + 1
+        while j < n_res and bool(res_ok[j]) and bool(link_ok[j - 1]):
+            j += 1
+        if (j - i) > (best_s1 - best_s0):
+            best_s0, best_s1 = i, j
+        i = j
+
     if best_s1 > best_s0:
         return crd[best_s0:best_s1], z1[best_s0:best_s1]
-    raise ValueError("Donor 3D chain contains zero contiguous finite [N, CA, C, O] residues")
+    raise ValueError("Donor 3D chain contains zero physically contiguous finite [N, CA, C, O] residues")
 
 
 def _stitch_ncaco_segment_se3(prefix_crd: np.ndarray, next_seg: np.ndarray) -> np.ndarray:
@@ -1192,6 +1231,8 @@ def prepare_exp3_arms(
             crd = np.asarray(sh3.coords_ncaco[s0:s1], dtype=np.float32)
             ok = msk & np.isfinite(crd).all(axis=(1, 2))
             if int(ok.sum()) < max(8, int(0.80 * ln)):
+                continue
+            if not audit_ncaco_bond_geometry(crd, msk)["valid_physical_geometry"]:
                 continue
             z1 = np.asarray(sh3.z1_3di[s0:s1], dtype=np.uint8)
             eff_fid = fid if fid > 0 else _derive_dark_3di_cluster_id(z1)
