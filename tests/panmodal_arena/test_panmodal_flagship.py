@@ -25,10 +25,6 @@ from scripts.panmodal_arena.build_panmodal_zero_leakage_corpus import (  # noqa:
     _make_synthetic_helical_pdb_text,
     save_fast_packed_split_npz,
 )
-from scripts.panmodal_arena.compute_flagship_sizing import (  # noqa: E402
-    PANMODAL_SIZING_SCHEMA,
-    main as compute_flagship_sizing_cli,
-)
 from scripts.panmodal_arena.run_panmodal_flagship import (  # noqa: E402
     build_flagship_config_from_args,
     build_parser as build_flagship_parser,
@@ -71,8 +67,6 @@ from src.infosd.panmodal_arena.megacorpus import (  # noqa: E402
 from src.infosd.panmodal_arena.models import PanModalArenaModel  # noqa: E402
 from src.infosd.panmodal_arena.spec import (  # noqa: E402
     ARENA_CHECKPOINT_SCHEMA,
-    ARENA_RUN_RECEIPT_SCHEMA,
-    CHAMPION_ISD_CANDIDATE_FAMILIES,
     MASK_AA_ID,
     ONLINE_DELTA_CAL_GUARDRAIL,
     PAD_AA_ID,
@@ -912,215 +906,6 @@ def test_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork(tmp_pa
 
 
 # --------------------------------------------------------------------------- #
-# 3. Data-Driven Eq. (4) Single-Shot Sizing CLI (`compute_flagship_sizing.py`)
-# --------------------------------------------------------------------------- #
-
-
-def _write_fixture_receipt(runs_dir: Path, payload: dict[str, Any]) -> None:
-    runs_dir.mkdir(parents=True, exist_ok=True)
-    write_json_with_sha256(runs_dir / f"{payload['run_id']}.json", payload)
-
-
-def test_compute_flagship_sizing_cli_synthetic_and_live_receipts(tmp_path: Path) -> None:
-    mega_root = tmp_path / "megacorpus_sizing"
-    _build_toy_dual_track_megacorpus(mega_root)
-
-    dual_pool_runs = tmp_path / "dual_pool_runs"
-    natural_subset_runs = tmp_path / "natural_subset_runs"
-    hetero_runs = tmp_path / "hetero_runs"
-
-    # Populate complete dual-pool `sat3600` pure-random, `synthetic_gt_100m`, `synthetic_gt_hetero`,
-    # and natural-subset `M500 / M1000 / M2000` natural receipts for both Champion families!
-    for fam in CHAMPION_ISD_CANDIDATE_FAMILIES:
-        is_no_engram = fam == "isd_champion_moe_attnres_se3"
-        c_asym = 0.69 if is_no_engram else 0.63
-
-        _write_fixture_receipt(
-            dual_pool_runs,
-            {
-                "schema": ARENA_RUN_RECEIPT_SCHEMA,
-                "status": "complete",
-                "run_id": f"step1_purerand_2m_sat3600_{fam}_mlm_15",
-                "pool_type": "pure_random",
-                "parameter_counts": {"P_total": 2_000_000, "P_active": 850_000},
-                "run_spec": {"epochs": 3600, "model_spec": {"arch_family": fam, "scale_tier": "2m"}},
-                "milestones": [
-                    {
-                        "epoch": ep,
-                        "c_total_bpp": float(c_asym * ((ep**1.6) / ((550.0**1.6) + (ep**1.6)))),
-                    }
-                    for ep in (50, 200, 400, 800, 1200, 1800, 2400, 3000, 3600)
-                ],
-            },
-        )
-
-        for bench_dir, tag, dh_u in (
-            (dual_pool_runs, "synthetic_gt_100m_arena", 1.38 if is_no_engram else 1.35),
-            (hetero_runs, "synthetic_gt_hetero", 1.29 if is_no_engram else 1.26),
-        ):
-            fin_syn = {
-                "epoch": 24,
-                "delta_h_univ_cal": dh_u,
-                "delta_h_spec_cal": 0.22,
-                "Delta_cal": 0.0015,
-                "lr_contact_p_at_l": 0.24,
-                "lr_contact_auroc": 0.84,
-                "final_burial_r2": 0.66,
-                "peak_burial_r2": 0.66,
-                "erasure_drop": 0.0,
-                "ddg_unseen_spearman": 0.71,
-                "b_ext_3d_cal": 0.25,
-                "b_ext_homolog_cal": 0.08,
-            }
-            _write_fixture_receipt(
-                bench_dir,
-                {
-                    "schema": ARENA_RUN_RECEIPT_SCHEMA,
-                    "status": "complete",
-                    "run_id": f"step1_{tag}_{fam}",
-                    "pool_type": "synthetic",
-                    "parameter_counts": {"P_total": 95_000_000, "P_active": 35_000_000},
-                    "online_guardrail": {"max_delta_cal_observed": 0.0015, "guardrail_violated": False},
-                    "run_spec": {
-                        "epochs": 24,
-                        "extra_tags": {"arena_track": tag},
-                        "model_spec": {"arch_family": fam, "scale_tier": "35m_iso_active"},
-                    },
-                    "milestones": [{"epoch": 4, "delta_h_univ_cal": dh_u * 0.82, "Delta_cal": 0.001}, fin_syn],
-                    "final_milestone": fin_syn,
-                },
-            )
-
-        # Sublinear K_spec(M) ~ M^0.78 => delta_h_spec_cal(M) ~ M^(-0.22)
-        for m_val in (500, 1000, 2000):
-            dh_univ_nat = 0.328 if is_no_engram else 0.321
-            dh_spec_nat = (0.072 if is_no_engram else 0.071) * ((float(m_val) / 500.0) ** (-0.22))
-            fin_nat = {
-                "epoch": 24,
-                "realized_tokens_seen": int(24 * m_val * 220 * 72),
-                "arm_id": f"M{m_val}",
-                "delta_h_univ_cal": dh_univ_nat,
-                "delta_h_spec_cal": dh_spec_nat,
-                "delta_h_res": 0.032,
-                "Delta_cal": 0.0002,
-                "b_ext_3d_cal": 0.268,
-                "b_ext_homolog_cal": 0.022,
-                "ddg_unseen_spearman": 0.155,
-                "ddg_ood_unseen_and_de_novo_spearman": 0.078,
-                "ddg_overall_spearman": 0.085,
-                "lr_contact_p_at_l": 0.084,
-                "lr_contact_auroc": 0.72,
-                "final_burial_r2": 0.25,
-                "peak_burial_r2": 0.25,
-                "erasure_drop": 0.0,
-            }
-            _write_fixture_receipt(
-                natural_subset_runs,
-                {
-                    "schema": ARENA_RUN_RECEIPT_SCHEMA,
-                    "status": "complete",
-                    "run_id": f"step2_nat_m{m_val}_35m_iso_active_{fam}_mlm_15",
-                    "pool_type": "natural",
-                    "parameter_counts": {"P_total": 95_000_000, "P_active": 35_000_000},
-                    "online_guardrail": {"max_delta_cal_observed": 0.0002, "guardrail_violated": False},
-                    "run_spec": {
-                        "epochs": 24,
-                        "natural_arm_id": f"M{m_val}",
-                        "model_spec": {"arch_family": fam, "scale_tier": "35m_iso_active"},
-                    },
-                    "milestones": [fin_nat],
-                    "final_milestone": fin_nat,
-                },
-            )
-
-    sizing_out = tmp_path / "s3_5_calibration_and_sizing.json"
-    rc = compute_flagship_sizing_cli(
-        [
-            "--dual-pool-runs-dir",
-            str(dual_pool_runs),
-            "--natural-subset-runs-dir",
-            str(natural_subset_runs),
-            "--hetero-runs-dir",
-            str(hetero_runs),
-            "--track-a-index",
-            str(mega_root / TRACK_A_DEFAULT_INDEX_FILENAME),
-            "--track-b-index",
-            str(mega_root / TRACK_B_DEFAULT_INDEX_FILENAME),
-            "--output-json",
-            str(sizing_out),
-            "--require-direct-champion-sat3600",
-            "--require-all-champion-subsets",
-            "--n-bootstrap",
-            "200",
-        ]
-    )
-    assert rc == 0
-    assert sizing_out.is_file() and Path(f"{sizing_out}.sha256").is_file()
-    doc = json.loads(sizing_out.read_text(encoding="utf-8"))
-    assert doc["schema"] == PANMODAL_SIZING_SCHEMA
-    assert doc["locked_champion_family"] == "isd_champion_moe_attnres_se3"
-    assert doc["superfamily_demand_extrapolation"]["demand_fit_source"] == "locked_champion_subsets"
-    assert doc["superfamily_demand_extrapolation"]["alpha_hat"] == pytest.approx(0.78, abs=0.02)
-
-    eq4 = doc["eq4_single_shot_sizing"]
-    p_pure = eq4["pure_sequence_b_ext_0_regime"]["P_total_star_realized"]
-    p_cond = eq4["panmodal_conditioned_regime"]["P_total_star_realized"]
-    assert p_pure > p_cond > 250_000
-    assert 0.90 <= eq4["pure_sequence_b_ext_0_regime"]["eta_realized"] <= 1.10
-    assert TRACK_A_ID in doc["stage3_megacorpus_tracks"]
-    assert TRACK_B_ID in doc["stage3_megacorpus_tracks"]
-
-    # Verify `run_panmodal_flagship.py --sizing-json` dry-run consumes `s3_5_calibration_and_sizing.json`!
-    emitted_cfg = tmp_path / "emitted_flagship_cfg.json"
-    rc_dry = run_flagship_cli(
-        [
-            "--sizing-json",
-            str(sizing_out),
-            "--track",
-            "track_a_zero_leakage",
-            "--total-tokens",
-            "25000000000",
-            "--milestone-checkpoint-every-tokens",
-            "0",
-            "--write-config-json",
-            str(emitted_cfg),
-            "--dry-run",
-        ]
-    )
-    assert rc_dry == 0
-    assert emitted_cfg.is_file()
-    cfg_loaded = FlagshipConfig.from_dict(json.loads(emitted_cfg.read_text(encoding="utf-8")))
-    assert cfg_loaded.model_spec.arch_family == "isd_champion_moe_attnres_se3"
-
-    # Also verify live repository receipts (if present on disk) parse cleanly into tmp_path without touching output/!
-    live_root = REPO_ROOT / "results" / "flagship_sizing_and_pretraining" / "panmodal_flagship"
-    if (
-        (live_root / "dual_pool" / "runs").is_dir()
-        and (live_root / "natural_subsets" / "runs").is_dir()
-        and (live_root / "natural_subsets" / "bundle" / "bundle_manifest.json").is_file()
-    ):
-        live_out = tmp_path / "live_s3_5_sizing_check.json"
-        rc_live = compute_flagship_sizing_cli(
-            [
-                "--dual-pool-runs-dir",
-                str(live_root / "dual_pool" / "runs"),
-                "--natural-subset-runs-dir",
-                str(live_root / "natural_subsets" / "runs"),
-                "--megacorpus-index-dir",
-                str(live_root / "megacorpus_indices"),
-                "--output-json",
-                str(live_out),
-                "--n-bootstrap",
-                "100",
-            ]
-        )
-        assert rc_live == 0
-        live_doc = json.loads(live_out.read_text(encoding="utf-8"))
-        assert live_doc["locked_champion_family"] in CHAMPION_ISD_CANDIDATE_FAMILIES
-        assert live_doc["eq4_single_shot_sizing"]["K_useful_full_bits"] > 0.0
-
-
-# --------------------------------------------------------------------------- #
 # 4. Strict Packed vs Unpacked Equivalence (< 1e-5) & Finite Gradients on All Parameters
 # --------------------------------------------------------------------------- #
 
@@ -1898,6 +1683,16 @@ def test_flagship_launch_settings_fail_fast_and_slope_fit() -> None:
                  "--open-ended-wsd-plateau", "--total-tokens", "40000"]
     with pytest.raises(SystemExit, match="--milestone-checkpoint-every-tokens.*--online-slope-threshold.*--warmup-tokens"):
         build_flagship_config_from_args(build_flagship_parser().parse_args(base_argv))
+    # The model size has no default: a launch that does not state it is refused
+    with pytest.raises(SystemExit, match="Missing required launch settings: --arch-family, --scale-tier"):
+        build_flagship_config_from_args(build_flagship_parser().parse_args(
+            ["--track", TRACK_A_ID, "--total-tokens", "40000", "--milestone-checkpoint-every-tokens", "5000"]
+        ))
+    by_count = build_flagship_config_from_args(build_flagship_parser().parse_args(
+        ["--arch-family", "isd_champion_moe_attnres_se3", "--scale-tier", "30000000", "--total-tokens", "40000",
+         "--milestone-checkpoint-every-tokens", "5000", "--max-seq-len", "128"]
+    ))
+    assert by_count.model_spec.scale_tier == "p_30m"  # an integer is a total parameter count
     cfg = build_flagship_config_from_args(build_flagship_parser().parse_args(
         [*base_argv, "--milestone-checkpoint-every-tokens", "5000", "--online-slope-threshold", "0.01",
          "--warmup-tokens", "500"]

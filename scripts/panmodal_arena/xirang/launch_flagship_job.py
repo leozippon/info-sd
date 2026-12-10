@@ -38,7 +38,7 @@ COMPUTE = str(Path.home() / "compute/bin/compute")
 TEMPLATE = Path(__file__).with_name("flagship_job_template.json")
 SAFE_VALUE = re.compile(r"^[A-Za-z0-9_.:/@+=,-]+$")
 JOB_NAME = re.compile(r"^[a-z][a-z0-9-]{2,30}[a-z0-9]$")  # Xirang accepts 4-32 characters of [a-z0-9-]
-TRAINING_SPEC_KEYS = ("nnodes", "track", "run_dir", "index_dir", "shard_root", "sizing_json")
+TRAINING_SPEC_KEYS = ("nnodes", "track", "run_dir", "index_dir", "shard_root")
 EVAL_SPEC_KEYS = ("nnodes", "run_dir", "milestone_eval")
 # Queue node types: 8 x A100 (training) and 4 x A100 (milestone evaluation; fits the CPU quota left by training)
 NODE_SHAPES = {

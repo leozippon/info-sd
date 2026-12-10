@@ -9,9 +9,9 @@ environment, are stripped from the trainer's environment, and are never written 
 
 Per node, the boot:
   1. reads the launch spec JSON (no secrets) from the hub;
-  2. stages Python deps, InfiniBand user-space libraries, the corpus index + its shards, the evaluation bundle, the
-     sizing JSON and, when `<run_dir>/checkpoints/<track>/ckpt_latest.pt` is sealed on shared storage, the resume
-     checkpoint into `/dev/shm`; node 0 pulls from the hub and relays its staged tree to the other nodes;
+  2. stages Python deps, InfiniBand user-space libraries, the corpus index + its shards, the evaluation bundle and,
+     when `<run_dir>/checkpoints/<track>/ckpt_latest.pt` is sealed on shared storage, the resume checkpoint into
+     `/dev/shm`; node 0 pulls from the hub and relays its staged tree to the other nodes;
   3. streams outputs back to `<run_dir>` (node 0: the whole output tree minus `sync_exclude_globs`; other nodes:
      their own logs), appends per-node GPU/host telemetry, and materializes operator control files placed under
      `<run_dir>/control/` (`trigger_wsd_bifurcation.json`, `stop_and_checkpoint.json`) into the trainer output root;
@@ -159,7 +159,7 @@ def start_ingest_sidecar(hub: Hub, job_name: str) -> None:
 
 
 def stage_from_hub(hub: Hub, spec: dict) -> None:
-    """Node 0: pull the index, its shards, the eval bundle, the sizing JSON and any resume checkpoint from the hub."""
+    """Node 0: pull the index, its shards, the eval bundle and any resume checkpoint from the hub."""
     t0 = time.monotonic()
     mc = SHM_ROOT / "mc"
     hub.untar_dir(spec["index_dir"], mc / "indices")
@@ -170,8 +170,6 @@ def stage_from_hub(hub: Hub, spec: dict) -> None:
     log(f"staged index + {len(rels)} shards in {time.monotonic() - t0:.0f}s")
     if spec.get("eval_bundle_tar"):
         hub.untar_file(spec["eval_bundle_tar"], SHM_ROOT / "eval_bundle")
-    for suffix in ("", ".sha256"):
-        hub.download(f"{spec['sizing_json']}{suffix}", SHM_ROOT / f"sizing.json{suffix}")
     ckpt_rel = f"{spec['run_dir']}/checkpoints/{spec['track']}/ckpt_latest.pt"
     if hub.read_bytes(f"{ckpt_rel}.sha256") is not None:
         t1 = time.monotonic()
@@ -206,10 +204,7 @@ class _RelayHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/x-tar")
         self.end_headers()
-        members = [
-            m for m in ("mc", "eval_bundle", "sizing.json", "sizing.json.sha256", "out/checkpoints")
-            if (SHM_ROOT / m).exists()
-        ]
+        members = [m for m in ("mc", "eval_bundle", "out/checkpoints") if (SHM_ROOT / m).exists()]
         proc = subprocess.Popen(["tar", "-cf", "-", "-C", str(SHM_ROOT), *members], stdout=subprocess.PIPE)
         assert proc.stdout is not None
         shutil.copyfileobj(proc.stdout, self.wfile, CHUNK)
@@ -512,7 +507,6 @@ class NodeContext:
     def base_trainer_args(self) -> list[str]:
         args = [
             "--track", self.spec["track"],
-            "--sizing-json", str(SHM_ROOT / "sizing.json"),
             "--megacorpus-root", str(SHM_ROOT / "mc"),
             "--index-dir", str(SHM_ROOT / "mc" / "indices"),
             "--output-dir", str(self.out_dir),

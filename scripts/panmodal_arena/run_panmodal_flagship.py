@@ -2,14 +2,16 @@
 """Multi-node / multi-GPU dual-track pan-modal flagship trainer CLI (`Track A` & `Track B`).
 
 Production Track-A runs are launched on Xirang from `scripts/panmodal_arena/xirang/flagship_track_a_launch_spec.json`,
-the single place where the run's budget, milestone interval and stopping settings are set. Every CLI run must pass
-`--total-tokens` and `--milestone-checkpoint-every-tokens`; an open-ended Track A plateau must also pass
-`--warmup-tokens` and `--online-slope-threshold` (its cooldown is derived at the trigger). Generic shape:
+the single place where the run's size, budget, milestone interval and stopping settings are set. Every CLI run must
+pass `--arch-family`, `--scale-tier` (a tier name or a total parameter count), `--total-tokens` and
+`--milestone-checkpoint-every-tokens`; an open-ended Track A plateau must also pass `--warmup-tokens` and
+`--online-slope-threshold` (its cooldown is derived at the trigger). Generic shape:
 
   torchrun --nnodes=<N> --nproc_per_node=8 scripts/panmodal_arena/run_panmodal_flagship.py \
-    --track track_a_zero_leakage --sizing-json <sizing.json> --megacorpus-root <root> --index-dir <index_dir> \
-    --natural-bundle-dir <eval_bundle> --output-dir <out> --open-ended-wsd-plateau --total-tokens <ceiling> \
-    --warmup-tokens <W> --online-slope-threshold <bits_per_res_per_epoch> --milestone-checkpoint-every-tokens <M>
+    --track track_a_zero_leakage --arch-family <family> --scale-tier <tier> --megacorpus-root <root> \
+    --index-dir <index_dir> --natural-bundle-dir <eval_bundle> --output-dir <out> --open-ended-wsd-plateau \
+    --total-tokens <ceiling> --warmup-tokens <W> --online-slope-threshold <bits_per_res_per_epoch> \
+    --milestone-checkpoint-every-tokens <M>
 
 Track B (`--track track_b_open_comparable --track-b-mode fork_from_track_a_wsd_plateau`) forks from Track A's sealed
 `ckpt_wsd_bifurcation_fork.pt` in the same output directory.
@@ -22,7 +24,6 @@ import json
 import os
 from pathlib import Path
 import sys
-from typing import Any
 
 import torch.distributed as dist
 
@@ -52,7 +53,6 @@ from src.infosd.panmodal_arena.flagship import (  # noqa: E402
     execute_flagship_run,
 )
 from src.infosd.core.io import write_json_with_sha256  # noqa: E402
-from src.infosd.supply_demand.corpus import sha256_file  # noqa: E402
 from src.infosd.supply_demand.training import setup_distributed  # noqa: E402
 
 
@@ -65,50 +65,11 @@ def _normalize_track_arg(raw_track: str) -> str:
     raise ValueError(f"Unsupported --track {raw_track!r}; expected {TRACK_A_ID!r} or {TRACK_B_ID!r}")
 
 
-def _load_sizing_json(path: Path) -> dict[str, Any]:
-    p = Path(path)
-    if not p.is_file():
-        raise FileNotFoundError(f"Sizing JSON does not exist: {p}")
-    sidecar = Path(f"{p}.sha256")
-    if sidecar.is_file():
-        parts = sidecar.read_text(encoding="utf-8").strip().split()
-        actual = sha256_file(p)
-        if not parts or parts[0] != actual:
-            raise RuntimeError(f"SHA-256 mismatch for sizing JSON {p}: expected {parts[:1]}, got {actual}")
-    doc = json.loads(p.read_text(encoding="utf-8"))
-    if not isinstance(doc, dict):
-        raise RuntimeError(f"Sizing JSON {p} must contain a JSON object")
-    return doc
-
-
 def _resolve_model_spec_from_args(args: argparse.Namespace) -> ArenaModelSpec:
-    if args.sizing_json is not None and args.arch_family is None and args.scale_tier is None:
-        sdoc = _load_sizing_json(args.sizing_json)
-        rec_spec = sdoc.get("recommended_flagship_model_spec")
-        if isinstance(rec_spec, dict) and rec_spec.get("arch_family"):
-            base_ms = ArenaModelSpec.from_dict(rec_spec)
-            if int(args.max_seq_len) != int(base_ms.max_seq_len):
-                d = base_ms.to_dict()
-                d["max_seq_len"] = int(args.max_seq_len)
-                return ArenaModelSpec.from_dict(d)
-            return base_ms
-
-    arch_fam = args.arch_family
-    scale_tier = args.scale_tier
-    if args.sizing_json is not None:
-        sdoc = _load_sizing_json(args.sizing_json)
-        if arch_fam is None:
-            arch_fam = str(sdoc.get("locked_champion_family", "isd_champion_moe_attnres_se3"))
-        if scale_tier is None:
-            scale_tier = str(sdoc.get("recommended_flagship_tier", "650m_iso_active"))
-
-    eff_fam = arch_fam or "isd_champion_moe_attnres_se3"
-    eff_tier = scale_tier or "650m_iso_active"
-    if eff_tier.strip().lower() in ("toy", "toy_64d"):
-        return build_toy_arena_spec(eff_fam, max_seq_len=int(args.max_seq_len))
-    if eff_tier.strip().isdigit():
-        return solve_arena_scale(eff_fam, int(eff_tier.strip()), max_seq_len=int(args.max_seq_len))
-    return solve_arena_scale(eff_fam, eff_tier, max_seq_len=int(args.max_seq_len))
+    tier = str(args.scale_tier).strip()
+    if tier.lower() in ("toy", "toy_64d"):
+        return build_toy_arena_spec(args.arch_family, max_seq_len=int(args.max_seq_len))
+    return solve_arena_scale(args.arch_family, int(tier) if tier.isdigit() else tier, max_seq_len=int(args.max_seq_len))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -116,12 +77,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config-json", type=Path, default=None, help="Load complete FlagshipConfig JSON")
     p.add_argument("--write-config-json", type=Path, default=None, help="Write resolved FlagshipConfig JSON")
     p.add_argument("--dry-run", action="store_true", help="Validate/emit config without starting training")
-    p.add_argument(
-        "--sizing-json",
-        type=Path,
-        default=None,
-        help="Optional calibration-and-sizing JSON locking the Champion family & Eq. (4) scale",
-    )
 
     p.add_argument(
         "--track",
@@ -138,13 +93,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--track-b-branch-tokens-override", type=int, default=None)
     p.add_argument("--run-id", type=str, default=None, help="Semantic flagship run identifier")
 
-    # Architecture & scale
-    p.add_argument("--arch-family", type=str, default=None, help="Champion or Arena architecture family")
+    # Architecture & scale: both required, no default size
+    p.add_argument("--arch-family", type=str, default=None, help="Required: Champion or Arena architecture family")
     p.add_argument(
         "--scale-tier",
         type=str,
         default=None,
-        help="Scale tier (e.g. 650m_iso_active, 1000m_iso_active, toy_64d, or integer target_p_total)",
+        help="Required: scale tier (e.g. 1000m_iso_active, toy_64d) or an integer total parameter count",
     )
     p.add_argument("--max-seq-len", type=int, default=1024)
     p.add_argument("--objective", type=str, default=None, choices=("mlm_15", "mdm", "two_stage"))
@@ -324,7 +279,12 @@ def build_flagship_config_from_args(args: argparse.Namespace) -> FlagshipConfig:
     track = _normalize_track_arg(args.track)
     missing = [
         flag
-        for flag, value in (("--total-tokens", args.total_tokens), ("--milestone-checkpoint-every-tokens", args.milestone_checkpoint_every_tokens))
+        for flag, value in (
+            ("--arch-family", args.arch_family),
+            ("--scale-tier", args.scale_tier),
+            ("--total-tokens", args.total_tokens),
+            ("--milestone-checkpoint-every-tokens", args.milestone_checkpoint_every_tokens),
+        )
         if value is None
     ]
     if track == TRACK_A_ID and bool(args.open_ended_wsd_plateau):
