@@ -13,6 +13,7 @@
   "refinement_scales": ["0.2m", "1m", "4m", "16m", "70m"],
   "extra_low_scales": {"ar": ["0.05m"]},
   "low_capacity_scales": {"ar": ["0.0125m", "0.025m"]},
+  "low_capacity_extra_seeds": [20261229, 20261239],
   "deferred_second_seed_scales": ["150m"],
   "replication": [
     {
@@ -36,9 +37,24 @@
       {"objective": "mdm", "max_target_params": 35000000, "epochs": 2000, "extra_trajectory_epochs": [880, 1000, 1200, 1500, 1600, 2000]}
     ]
   },
+  "depth_matched_corpus": {
+    "m_superfamilies": 2048,
+    "target_d_tokens": 48000000,
+    "subsample_seed": 20261212,
+    "scales": {"ar": ["0.0125m", "0.025m", "0.05m", "0.1m"]},
+    "epochs": 38,
+    "trajectory_epochs": [2, 4, 5, 6, 10, 14, 15, 20, 25, 38]
+  },
+  "source_corpus": {
+    "target_d_tokens": 64000000,
+    "scales": {"ar": ["0.05m", "0.1m", "0.5m", "2m", "8m", "35m"]},
+    "epochs": 25,
+    "trajectory_epochs": [2, 5, 14, 25]
+  },
   "wave_order": [
-    "random_pool", "low_capacity", "nested_corpus", "core", "nested_long_horizon",
-    "supply_configuration_b", "second_corpus", "replication", "refinement", "deferred_seed"
+    "random_pool", "low_capacity", "second_corpus", "replication", "depth_matched_corpus",
+    "batch_size_clock", "supply_at_knee_capacity", "nested_corpus", "source_corpus", "core",
+    "nested_long_horizon", "supply_configuration_b", "refinement", "deferred_seed"
   ],
   "single_gpu_max_params": 8000000,
   "epochs": 150,
@@ -56,7 +72,17 @@
     "precision": "bf16",
     "eval_draws": 16
   },
-  "random_pool": {"scales": ["8m", "2m"], "tokens_per_param": 1.6, "nested_horizon_scales": ["2m"], "warmup_control_steps": 2000},
+  "random_pool": {
+    "scales": ["8m", "2m", "0.5m"],
+    "tokens_per_param": 1.6,
+    "nested_horizon_scales": ["2m"],
+    "warmup_control_steps": 2000,
+    "at_knee_capacities": {
+      "pool_of_scale": "8m",
+      "scales": {"ar": ["0.1m", "0.5m", "2m"], "mlm_15": ["0.1m", "0.5m", "2m"], "mdm": ["0.1m", "0.5m", "2m"]}
+    },
+    "batch_size_clock": {"objective": "ar", "scale": "8m", "global_batch_sizes": [2048], "pin_learning_rate_to_batch_size": 512}
+  },
   "supply_clock": {
     "scale": "8m",
     "step_matched_scale": "2m",

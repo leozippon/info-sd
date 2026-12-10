@@ -152,6 +152,10 @@ WAVES: tuple[str, ...] = (
     "nested_corpus",
     "low_capacity",
     "nested_long_horizon",
+    "source_corpus",
+    "supply_at_knee_capacity",
+    "batch_size_clock",
+    "depth_matched_corpus",
 )
 # The supply comparison: the reference configuration against the demand matrix's Config B (two thirds of its
 # parameters in sparse Engram tables), both under the one objective Config B is built for.
@@ -206,14 +210,41 @@ def _scale_slug(scale_id: str) -> str:
     return str(scale_id).strip().lower().replace(".", "p")
 
 
-def _corpus_key(m_superfamilies: int, nested_d_tokens: int = 0) -> str:
-    """Name of a natural corpus in run ids and in the analysis: its M and, for a nested subsample, its target D."""
-    return f"m{int(m_superfamilies)}" + (f"_d{int(nested_d_tokens) / 1.0e6:g}m" if nested_d_tokens else "")
+def _corpus_key(m_superfamilies: int, other_d_tokens: int = 0) -> str:
+    """Name of a natural corpus in run ids and in the analysis: its M and, for another size of the compact
+    corpus (its nested subsample, or the source corpus it is cut from), that corpus's target D."""
+    return f"m{int(m_superfamilies)}" + (f"_d{int(other_d_tokens) / 1.0e6:g}m" if other_d_tokens else "")
 
 
 def nested_corpus_dir(bundle_dir: Path | str, nested_d_tokens: int) -> Path:
     """Where the compact bundle keeps its nested subsample of `nested_d_tokens` residues, a bundle of its own."""
     return Path(bundle_dir) / f"nested_d{int(nested_d_tokens)}"
+
+
+def load_source_bundle(bundle: ProspectiveNaturalBundle, source_bundle_dir: Path | str) -> ProspectiveNaturalBundle:
+    """A corpus of another size the compact bundle's held-out sets also cover, verified against the compact bundle.
+
+    Two bundles qualify: the fixed-D bundle the compact corpus was cut from, whose manifest is the one the
+    compact corpus was subsampled under, so the compact training set is nested in its training set; and any
+    other cut of that same bundle, such as the depth-matched corpus, which is a sibling of the compact corpus
+    rather than its parent. Either way its unseen-homolog and unseen-fold files are byte for byte the compact
+    bundle's, which is what puts every corpus of the sweep on one test set, and that is checked here for the
+    compact bundle's every tier -- including the smallest, the common holdout a larger tier is also read on.
+    """
+    source = ProspectiveNaturalBundle(source_bundle_dir)
+    cut_from = bundle.manifest["derived_from"]["source_bundle_manifest_sha256"]
+    own = sha256_file(source.root / "bundle_manifest.json")
+    sibling_cut_from = source.manifest.get("derived_from", {}).get("source_bundle_manifest_sha256")
+    if own != cut_from and sibling_cut_from != cut_from:
+        raise RuntimeError(f"{source.root} is neither the bundle that {bundle.root} was cut from nor another cut of it")
+    if int(source.manifest["target_d_tokens"]) == int(bundle.manifest["target_d_tokens"]):
+        raise RuntimeError(f"{source.root} holds D = {source.manifest['target_d_tokens']}, the compact corpus's own, not another size")
+    held_out = {bundle.manifest["eval_unseen_fold"]["file"]: bundle.manifest["eval_unseen_fold"]["sha256"]}
+    held_out.update({t["eval_unseen_homolog"]["file"]: t["eval_unseen_homolog"]["sha256"] for t in bundle.manifest["tiers"].values()})
+    for name, digest in held_out.items():
+        if sha256_file(source.splits_dir / name) != digest:
+            raise RuntimeError(f"{source.root}: {name} is not the held-out set of {bundle.root}")
+    return source
 
 
 # --------------------------------------------------------------------------- #
@@ -245,6 +276,57 @@ def load_knee_design(design_json: Path | str | None = None) -> dict[str, Any]:
         raise ValueError(f"{path}: wave_order {order} must name each of {WAVES} once")
     if design["supply_clock"]["reference_set"] not in design["prior_supply_receipts"]["sets"]:
         raise ValueError(f"{path}: supply_clock reference_set {design['supply_clock']['reference_set']!r} is not a cited set")
+    at_knee = design["random_pool"]["at_knee_capacities"]
+    clock_batch = design["random_pool"]["batch_size_clock"]
+    if str(clock_batch["objective"]) not in design["objectives"]:
+        raise ValueError(f"{path}: batch_size_clock objective {clock_batch['objective']!r} is outside the design")
+    if str(clock_batch["scale"]) not in [str(s) for s in design["random_pool"]["scales"]]:
+        raise ValueError(f"{path}: batch_size_clock scale {clock_batch['scale']!r} has no random-pool run to be read against")
+    # The pinned leg exists to hold the learning rate at the rate of the run the triple is read against, so the
+    # batch it is pinned to has to be that run's batch, and the other legs have to differ from it.
+    if int(clock_batch["pin_learning_rate_to_batch_size"]) != int(design["training"]["global_batch_size"]):
+        raise ValueError(f"{path}: batch_size_clock pins the learning rate to a batch no random-pool run used")
+    if int(design["training"]["global_batch_size"]) in [int(b) for b in clock_batch["global_batch_sizes"]]:
+        raise ValueError(f"{path}: batch_size_clock repeats the sweep's own batch, which the random_pool wave already runs")
+    depth = design["depth_matched_corpus"]
+    corpus = design["corpus"]
+    if int(depth["m_superfamilies"]) not in corpora:
+        raise ValueError(
+            f"{path}: depth_matched_corpus M={depth['m_superfamilies']} is not a corpus of the design, so the compact "
+            f"bundle's held-out sets do not cover it"
+        )
+    # This corpus exists to vary the family count with residues per superfamily held, so that a family-count
+    # offset read at fixed corpus size, where four times the families is a quarter of the depth, has a
+    # comparison that separates the two. Checked exactly, in integers: a drift here would leave the wave
+    # running and no longer answering the question it was queued for.
+    if int(depth["target_d_tokens"]) * int(corpus["m_superfamilies"]) != int(corpus["target_d_tokens"]) * int(depth["m_superfamilies"]):
+        raise ValueError(
+            f"{path}: depth_matched_corpus holds {int(depth['target_d_tokens']) / int(depth['m_superfamilies']):g} residues per "
+            f"superfamily, not the compact corpus's {int(corpus['target_d_tokens']) / int(corpus['m_superfamilies']):g}"
+        )
+    repeated = sorted({int(s) for s in design.get("low_capacity_extra_seeds", [])} & {int(s) for s in design["seeds"]})
+    if repeated:
+        raise ValueError(f"{path}: low_capacity_extra_seeds repeats the design's own seeds {repeated}")
+    for name, scales in (
+        ("source_corpus", design["source_corpus"]["scales"]),
+        ("depth_matched_corpus", depth["scales"]),
+        ("at_knee_capacities", at_knee["scales"]),
+    ):
+        outside = sorted(set(scales) - set(design["objectives"]))
+        if outside:
+            raise ValueError(f"{path}: {name} names objectives outside the design: {outside}")
+    # One pool serves every at-knee capacity, so the pool has to hold enough residues for the largest of them:
+    # sized for a smaller capacity it would cap supply per parameter at the pool's own entropy per parameter
+    # and read out as a knee in capacity that is a property of the pool.
+    pool_of_scale = str(at_knee["pool_of_scale"])
+    if pool_of_scale not in [str(s) for s in design["random_pool"]["scales"]]:
+        raise ValueError(f"{path}: at_knee_capacities pool_of_scale {pool_of_scale!r} is not one of the design's random-pool scales")
+    oversized = sorted({str(s) for scales in at_knee["scales"].values() for s in scales if parse_nominal_params(str(s))[1] > parse_nominal_params(pool_of_scale)[1]})
+    if oversized:
+        raise ValueError(
+            f"{path}: at_knee_capacities {oversized} hold more parameters than the {pool_of_scale} pool is sized for, so its "
+            f"{design['random_pool']['tokens_per_param']} tokens per parameter cannot reveal their supply"
+        )
     return design
 
 
@@ -273,6 +355,10 @@ class KneeRunSpec:
     eval_draws: int = DEFAULT_EVAL_DRAWS
     config_id: str = CONFIG_A_ID
     nested_d_tokens: int = 0
+    source_d_tokens: int = 0
+    # The batch size whose learning rate this run takes, when that is not its own: `compute_peak_lr` scales the
+    # peak rate with the batch, so a run that changes the batch alone would change the rate with it.
+    peak_lr_from_batch_size: int = 0
 
     def __post_init__(self) -> None:
         if self.objective not in OBJECTIVES:
@@ -283,11 +369,15 @@ class KneeRunSpec:
             raise ValueError(f"{self.run_id}: unsupported configuration {self.config_id!r} for objective {self.objective!r}")
         if self.wave not in WAVES:
             raise ValueError(f"{self.run_id}: unsupported wave {self.wave!r}")
+        if self.peak_lr_from_batch_size and int(self.peak_lr_from_batch_size) < 1:
+            raise ValueError(f"{self.run_id}: peak_lr_from_batch_size must be a batch size, got {self.peak_lr_from_batch_size}")
         if self.corpus == CORPUS_NATURAL:
             if int(self.m_superfamilies) < 2 or int(self.random_pool_tokens) != 0:
                 raise ValueError(f"{self.run_id}: a natural run needs m_superfamilies and no random pool")
+            if self.nested_d_tokens and self.source_d_tokens:
+                raise ValueError(f"{self.run_id}: a run trains on the nested subsample or on the source corpus, not both")
         elif self.corpus == CORPUS_RANDOM_POOL:
-            if int(self.random_pool_tokens) < RANDOM_POOL_SEQ_LEN or int(self.m_superfamilies) != 0 or int(self.nested_d_tokens) != 0:
+            if int(self.random_pool_tokens) < RANDOM_POOL_SEQ_LEN or self.m_superfamilies or self.nested_d_tokens or self.source_d_tokens:
                 raise ValueError(f"{self.run_id}: a random-pool run needs random_pool_tokens and no natural corpus")
         else:
             raise ValueError(f"{self.run_id}: unsupported corpus {self.corpus!r}")
@@ -302,12 +392,13 @@ class KneeRunSpec:
     def to_dict(self) -> dict[str, Any]:
         out = asdict(self)
         out["trajectory_epochs"] = [int(e) for e in self.trajectory_epochs]
-        # The reference configuration and the corpus that is not nested are not written: their specs, and the
-        # config hash a run resumes under, are those of the runs made before the sweep held either.
+        # The reference configuration and the compact corpus itself are not written: their specs, and the
+        # config hash a run resumes under, are those of the runs made before the sweep held anything else.
         if self.config_id == CONFIG_A_ID:
             del out["config_id"]
-        if not self.nested_d_tokens:
-            del out["nested_d_tokens"]
+        for optional in ("nested_d_tokens", "source_d_tokens", "peak_lr_from_batch_size"):
+            if not out[optional]:
+                del out[optional]
         return out
 
     @classmethod
@@ -315,10 +406,9 @@ class KneeRunSpec:
         return cls(**{**data, "trajectory_epochs": tuple(int(e) for e in data["trajectory_epochs"])})
 
 
-def _horizon(design: Mapping[str, Any], objective: str, target_params: int, nested: bool = False) -> tuple[int, tuple[int, ...]]:
-    """`(epochs, trajectory_epochs)` of one objective and capacity on the first corpus or, `nested`, on its nested
-    subsample: that corpus's default horizon, or the extended one it gives the objective up to a capacity."""
-    base = design["nested_corpus"] if nested else design
+def _horizon(base: Mapping[str, Any], objective: str, target_params: int) -> tuple[int, tuple[int, ...]]:
+    """`(epochs, trajectory_epochs)` of one objective and capacity on a corpus, from the design or the section of
+    it that gives the corpus its horizon: the default one, or the extended one given to the objective up to a capacity."""
     epochs = int(base["epochs"])
     trajectory = [int(e) for e in base["trajectory_epochs"]]
     for ext in base.get("extended_horizons", []):
@@ -349,9 +439,25 @@ def build_knee_queue(
     for those it gives an extended one. The random-pool wave holds the design's scales in the order it lists
     them (first seed, the first corpus's horizons) and, for `nested_horizon_scales`, a pair of runs at the last
     seed on the nested corpus's horizons that differ only in the warmup: the sweep's own and
-    `warmup_control_steps`. Within a natural wave: first seed before second, small capacities first,
-    objectives interleaved, so that every objective's curve fills from the small end. A worker leases only
-    specs of its own world size, so single-GPU and 8-GPU workers drain disjoint parts of one queue.
+    `warmup_control_steps`. `source_corpus`: the design's capacities on the corpus the first one is cut from
+    (`KneeRunSpec.source_d_tokens`), on that corpus's own horizon, seeds as on the nested corpus.
+    `low_capacity`: the capacities below the core grid, on both corpora, at `seeds` and
+    `low_capacity_extra_seeds`. `depth_matched_corpus`: the design's capacities at its own M on a cut of the
+    source corpus whose residues per superfamily are the compact corpus's (`KneeRunSpec.source_d_tokens`, its
+    own horizon), the extra seeds at the low capacities alone. Read against the compact corpus at matched
+    capacity it varies family count with depth held, where `low_capacity` and `second_corpus` vary family count
+    with the corpus size held and so also quarter the depth.
+    `supply_at_knee_capacity`: random-pool runs at the capacities where knees appear, all on the pool of one
+    scale (`at_knee_capacities.pool_of_scale`, first seed: the pool that scale's own run memorizes), so that
+    supply per parameter is read against capacity on one pool and one clock. `batch_size_clock`: the same
+    objective, capacity, pool and seed as that capacity's own `random_pool` run at every other
+    `batch_size_clock.global_batch_sizes`, twice -- once at the peak learning rate its own batch earns and once
+    at the rate pinned to `pin_learning_rate_to_batch_size`, the `random_pool` run's batch. Read against that
+    run, the triple separates passes over the pool from tokens per optimizer step, the learning rate held.
+    Within a natural wave: first seed
+    before second, small capacities first, objectives interleaved, so that every objective's curve fills from
+    the small end. A worker leases only specs of its own world size, so single-GPU and 8-GPU workers drain
+    disjoint parts of one queue.
     """
     objectives = [str(o) for o in design["objectives"]]
     seeds = [int(s) for s in design["seeds"]]
@@ -359,6 +465,10 @@ def build_knee_queue(
     single_gpu_max = int(design["single_gpu_max_params"])
     deferred = {str(s) for s in design.get("deferred_second_seed_scales", [])}
     extra_low = {str(k): [str(s) for s in v] for k, v in design.get("extra_low_scales", {}).items()}
+    low = {str(o): [str(s) for s in scales] for o, scales in design.get("low_capacity_scales", {}).items()}
+    # The capacities the family-count offset is read at carry more seeds than the rest of the sweep: two is a
+    # count of run pairings and not a test, and these runs are minutes each.
+    low_seeds = [*seeds, *(int(s) for s in design.get("low_capacity_extra_seeds", []))]
 
     def _spec(
         wave: str,
@@ -369,16 +479,30 @@ def build_knee_queue(
         m: int,
         pool_tokens: int,
         config_id: str,
+        *,
         nested_d: int = 0,
+        source_d: int = 0,
         nested_horizon: bool = False,
         warmup_control_steps: int | None = None,
+        pool_of_scale: str | None = None,
+        global_batch_size: int | None = None,
+        peak_lr_from_batch_size: int = 0,
+        horizon: Mapping[str, Any] | None = None,
     ) -> KneeRunSpec:
         _, target = parse_nominal_params(scale_id)
-        epochs, trajectory = _horizon(design, objective, target, nested=bool(nested_d) or nested_horizon)
-        where = _corpus_key(m, nested_d) if corpus == CORPUS_NATURAL else CORPUS_RANDOM_POOL
-        warmup_tag = "" if warmup_control_steps is None else f"_warmup{int(warmup_control_steps)}"
+        base = (
+            horizon
+            if horizon is not None
+            else design["source_corpus"] if source_d else design["nested_corpus"] if nested_d or nested_horizon else design
+        )
+        epochs, trajectory = _horizon(base, objective, target)
+        where = _corpus_key(m, nested_d or source_d) if corpus == CORPUS_NATURAL else CORPUS_RANDOM_POOL
+        tag = "" if warmup_control_steps is None else f"_warmup{int(warmup_control_steps)}"
+        tag += "" if pool_of_scale is None else f"_on_{_scale_slug(pool_of_scale)}_pool"
+        tag += "" if global_batch_size is None else f"_batch{int(global_batch_size)}"
+        tag += "" if not peak_lr_from_batch_size else f"_lr_at_batch{int(peak_lr_from_batch_size)}"
         return KneeRunSpec(
-            run_id=f"knee_{where}_{objective}{CONFIG_RUN_ID_TAGS[config_id]}_{_scale_slug(scale_id)}{warmup_tag}_seed{seed}",
+            run_id=f"knee_{where}_{objective}{CONFIG_RUN_ID_TAGS[config_id]}_{_scale_slug(scale_id)}{tag}_seed{seed}",
             wave=wave,
             corpus=corpus,
             objective=objective,
@@ -388,7 +512,7 @@ def build_knee_queue(
             epochs=epochs,
             trajectory_epochs=trajectory,
             world_size=1 if target <= single_gpu_max else int(training["multi_gpu_world_size"]),
-            global_batch_size=int(training["global_batch_size"]),
+            global_batch_size=int(training["global_batch_size"] if global_batch_size is None else global_batch_size),
             warmup_steps=int(training["warmup_steps"] if warmup_control_steps is None else warmup_control_steps),
             m_superfamilies=int(m),
             random_pool_tokens=int(pool_tokens),
@@ -399,7 +523,12 @@ def build_knee_queue(
             eval_draws=int(training["eval_draws"]),
             config_id=config_id,
             nested_d_tokens=int(nested_d),
+            source_d_tokens=int(source_d),
+            peak_lr_from_batch_size=int(peak_lr_from_batch_size),
         )
+
+    def _second_seed_on_one_gpu(scale_id: str, seed_idx: int) -> bool:
+        return seed_idx == 0 or parse_nominal_params(scale_id)[1] <= single_gpu_max
 
     def _natural(
         wave: str,
@@ -409,13 +538,18 @@ def build_knee_queue(
         keep: Callable[[str, int], bool] = lambda s, i: True,
         config_id: str = CONFIG_A_ID,
         nested_d: int = 0,
+        source_d: int = 0,
+        horizon: Mapping[str, Any] | None = None,
     ) -> list[KneeRunSpec]:
         cells = []
         for seed_idx, seed in enumerate(wave_seeds):
             for obj_idx, objective in enumerate(objectives):
                 for scale_id in scales.get(objective, []):
                     if keep(scale_id, seed_idx):
-                        spec = _spec(wave, CORPUS_NATURAL, objective, str(scale_id), seed, m, 0, config_id, nested_d)
+                        spec = _spec(
+                            wave, CORPUS_NATURAL, objective, str(scale_id), seed, m, 0, config_id,
+                            nested_d=nested_d, source_d=source_d, horizon=horizon,
+                        )  # fmt: skip
                         cells.append(((seed_idx, spec.target_p_total, obj_idx), spec))
         return [spec for _, spec in sorted(cells, key=lambda c: c[0])]
 
@@ -476,18 +610,55 @@ def build_knee_queue(
             {o: [*nested["scales"], *nested.get("extra_scales", {}).get(o, [])] for o in members},
             seeds,
             m,
-            lambda s, i: i == 0 or parse_nominal_params(s)[1] <= single_gpu_max,
+            _second_seed_on_one_gpu,
             nested_d=int(nested["target_d_tokens"]),
         )
+    source = design["source_corpus"]
+    waves["source_corpus"] = _natural(
+        "source_corpus", source["scales"], seeds, m, _second_seed_on_one_gpu, source_d=int(source["target_d_tokens"])
+    )
+    clock_batch = pool["batch_size_clock"]
+    waves["batch_size_clock"] = [
+        _spec(
+            "batch_size_clock", CORPUS_RANDOM_POOL, str(clock_batch["objective"]), str(clock_batch["scale"]), seeds[0], 0,
+            random_pool_tokens(design, str(clock_batch["scale"])), CONFIG_A_ID, global_batch_size=int(batch_size),
+            peak_lr_from_batch_size=int(pinned),
+        )
+        for batch_size in clock_batch["global_batch_sizes"]
+        for pinned in (0, int(clock_batch["pin_learning_rate_to_batch_size"]))
+    ]  # fmt: skip
+    at_knee = pool["at_knee_capacities"]
+    waves["supply_at_knee_capacity"] = sorted(
+        (
+            _spec(
+                "supply_at_knee_capacity", CORPUS_RANDOM_POOL, objective, str(scale_id), seeds[0], 0,
+                random_pool_tokens(design, at_knee["pool_of_scale"]), CONFIG_A_ID, pool_of_scale=str(at_knee["pool_of_scale"]),
+            )
+            for objective in objectives
+            for scale_id in at_knee["scales"].get(objective, [])
+        ),
+        key=lambda spec: (spec.target_p_total, objectives.index(spec.objective)),
+    )  # fmt: skip
     if second_corpus_m is not None:
         waves["second_corpus"] = _natural("second_corpus", core, seeds[:1], int(second_corpus_m))
-    low = {str(o): [str(s) for s in scales] for o, scales in design.get("low_capacity_scales", {}).items()}
     waves["low_capacity"] = [
         spec
         for corpus_m in (m, second_corpus_m)
         if corpus_m is not None
-        for spec in _natural("low_capacity", low, seeds, int(corpus_m))
+        for spec in _natural("low_capacity", low, low_seeds, int(corpus_m))
     ]
+    depth = design["depth_matched_corpus"]
+    at_low_capacity = {s for scales in low.values() for s in scales}
+    if int(depth["m_superfamilies"]) in {m, second_corpus_m}:  # its family count has to be one this queue runs
+        waves["depth_matched_corpus"] = _natural(
+            "depth_matched_corpus",
+            depth["scales"],
+            low_seeds,
+            int(depth["m_superfamilies"]),
+            lambda s, i: i < len(seeds) or s in at_low_capacity,
+            source_d=int(depth["target_d_tokens"]),
+            horizon=depth,
+        )
     run_ids = [spec.run_id for wave in waves.values() for spec in wave]
     queued = set(run_ids)
     if len(queued) != len(run_ids):
@@ -1263,6 +1434,7 @@ def execute_knee_run(
     out_dir: Path | str,
     *,
     bundle: ProspectiveNaturalBundle | None = None,
+    source_bundle: ProspectiveNaturalBundle | None = None,
     device: torch.device | str | None = None,
     resume: bool = True,
     checkpoint_interval_sec: float = 300.0,
@@ -1284,6 +1456,12 @@ def execute_knee_run(
     Every trajectory epoch rewrites a `running` receipt under `partial_runs/`; the `complete` receipt goes to
     `runs/`, where a file means a finished run as in the demand matrix, and replaces the partial one.
     `stop_after_optimizer_steps` checkpoints and returns as a preemption does (resume tests).
+
+    `bundle` is the compact bundle for every natural spec. A nested spec trains on the subsample kept inside it;
+    a spec on a corpus of another size trains on `source_bundle` (`load_source_bundle`), which has to be the
+    corpus of its own `source_d_tokens` and whose held-out sets are the compact bundle's. Such a run takes no
+    frozen probes: the probe panel is filtered against the compact training set, which is a subset of the
+    source corpus's training set but not of the depth-matched corpus's.
     """
     out_root = Path(out_dir).resolve()
     ctx: DistributedContext = setup_distributed(device=device)
@@ -1309,8 +1487,15 @@ def execute_knee_run(
     if natural:
         if bundle is None:
             raise ValueError(f"{spec.run_id}: a natural run needs the corpus bundle")
+        # Tiers are nested, so the unseen homologs of the compact bundle's smallest tier are held out for every
+        # tier: a run on a larger tier is also read out on them, which puts every corpus of the sweep on one test set.
+        common_m = min(int(m) for m in bundle.manifest["all_m_tiers"])
         if spec.nested_d_tokens:
             bundle = ProspectiveNaturalBundle(nested_corpus_dir(bundle.root, spec.nested_d_tokens))
+        elif spec.source_d_tokens:
+            if source_bundle is None or int(source_bundle.manifest["target_d_tokens"]) != int(spec.source_d_tokens):
+                raise ValueError(f"{spec.run_id}: a run on another corpus size needs the bundle of D = {spec.source_d_tokens}")
+            bundle = source_bundle
         stores = bundle.load_tier_stores(spec.m_superfamilies)
         train_store = stores["train"]
         corpus_meta: dict[str, Any] = {
@@ -1318,16 +1503,14 @@ def execute_knee_run(
             "m_superfamilies": int(spec.m_superfamilies),
             "bundle_manifest_sha256": sha256_file(bundle.root / "bundle_manifest.json"),
             **({"nested_d_tokens": int(spec.nested_d_tokens)} if spec.nested_d_tokens else {}),
+            **({"source_d_tokens": int(spec.source_d_tokens)} if spec.source_d_tokens else {}),
         }
-        # Tiers are nested, so the unseen homologs of the smallest tier are held out for every tier: a run on a
-        # larger tier is also read out on them, which puts every corpus of the bundle on one test set.
-        common_m = min(int(m) for m in bundle.manifest["all_m_tiers"])
         if common_m != int(spec.m_superfamilies):
             common_homolog_store = bundle.load_tier_stores(common_m)["unseen_homolog"]
             if _sequence_digests(train_store) & _sequence_digests(common_homolog_store):
                 raise RuntimeError(f"{spec.run_id}: the M={common_m} unseen homologs overlap the M={spec.m_superfamilies} training set")
             corpus_meta["common_holdout_m_superfamilies"] = common_m
-        if ctx.rank == 0 and (bundle.root / "probes" / PROBE_PANEL_META).is_file():
+        if ctx.rank == 0 and not spec.source_d_tokens and (bundle.root / "probes" / PROBE_PANEL_META).is_file():
             probe_domains = load_probe_panel(bundle.root / "probes")
     else:
         train_store = _build_or_load_frozen_random_aa_store(
@@ -1367,7 +1550,7 @@ def execute_knee_run(
 
     steps_per_epoch = len(_epoch_steps(1))
     warmup_steps = max(1, int(spec.warmup_steps))
-    peak_lr = compute_peak_lr(backbone.spec.base_lr, int(spec.global_batch_size))
+    peak_lr = compute_peak_lr(backbone.spec.base_lr, int(spec.peak_lr_from_batch_size or spec.global_batch_size))
     d_model = int(backbone.spec.d_model)
     optimizer, opt_meta = build_nextgen_optimizer(
         list(backbone.named_parameters()),
@@ -1640,6 +1823,7 @@ def run_knee_worker(
     out_dir: Path | str,
     *,
     bundle_dir: Path | str,
+    source_bundle_dirs: Sequence[Path | str] = (),
     max_runs: int | None = None,
     device: torch.device | str | None = None,
     resume: bool = True,
@@ -1650,7 +1834,11 @@ def run_knee_worker(
     """Lease and run, in queue order, the pending specs whose `world_size` is this worker's.
 
     Single-GPU workers (eight per node, one per GPU) and 8-GPU `torchrun` workers share one queue and one
-    output directory on shared storage and never compete for a spec.
+    output directory on shared storage and never compete for a spec. A spec on a corpus of another size (the
+    source corpus, the depth-matched corpus) needs that corpus's bundle in `source_bundle_dirs`, each verified
+    against the compact bundle by `load_source_bundle` and matched to a spec by its own target D; a worker
+    given none of them, or not the one a spec names, leaves that spec to the workers that have it and lists it
+    under `not_leased_without_source_bundle`.
     """
     specs = [KneeRunSpec.from_dict(item) for item in json.loads(Path(queue_json).read_text(encoding="utf-8"))["specs"]]
     ctx = setup_distributed(device=device)
@@ -1658,8 +1846,16 @@ def run_knee_worker(
     runs_dir = out_root / "runs"
     lease_mgr = SharedLeaseManager(out_root / "leases") if ctx.rank == 0 else None
     bundle = ProspectiveNaturalBundle(bundle_dir)
+    source_bundles: dict[int, ProspectiveNaturalBundle] = {}
+    for source_dir in source_bundle_dirs:
+        source = load_source_bundle(bundle, source_dir)
+        d_tokens = int(source.manifest["target_d_tokens"])
+        if d_tokens in source_bundles:
+            raise ValueError(f"{source.root} and {source_bundles[d_tokens].root} are both corpora of D = {d_tokens}")
+        source_bundles[d_tokens] = source
     completed: list[str] = []
     already_complete: list[str] = []
+    without_source: list[str] = []
     for spec in specs:
         if int(spec.world_size) != int(ctx.world_size):
             continue
@@ -1667,6 +1863,9 @@ def run_knee_worker(
             break
         if is_knee_run_completed(runs_dir, spec.run_id):
             already_complete.append(spec.run_id)
+            continue
+        if spec.source_d_tokens and int(spec.source_d_tokens) not in source_bundles:
+            without_source.append(spec.run_id)
             continue
         lease = lease_mgr.try_claim(spec.run_id) if lease_mgr is not None else None
         claimed = lease is not None
@@ -1681,6 +1880,7 @@ def run_knee_worker(
                 spec,
                 out_root,
                 bundle=bundle,
+                source_bundle=source_bundles.get(int(spec.source_d_tokens)),
                 device=ctx.device,
                 resume=resume,
                 checkpoint_interval_sec=checkpoint_interval_sec,
@@ -1701,6 +1901,7 @@ def run_knee_worker(
         "world_size": int(ctx.world_size),
         "completed_run_ids": completed,
         "already_complete_run_ids": already_complete,
+        "not_leased_without_source_bundle": without_source,
     }
 
 
@@ -1718,6 +1919,20 @@ ELBOW_GRID_POINTS: int = 200
 SMOOTH_HINGE_MIN_CAPACITIES: int = 6
 # Two random pools are read at the same optimizer step when their step counts agree within this log ratio.
 STEP_MATCH_TOLERANCE: float = 0.05
+# What one pass scores, per objective: every residue under the exact causal NLL, the masking rate under
+# fixed-rate masking, and the mean mask rate of the ratio distribution under all-ratio diffusion. Passes and
+# optimizer steps both count update opportunities and neither counts what the objective scores, which is the
+# first reason a clock built from either predicts storage for one objective and not another. This much is
+# closed form on any corpus, and `_scored_fraction` checks it against what the readouts actually scored. What
+# a pass can *address* is a further and different quantity: the fractions that isolate it are properties of
+# the keyed-payload geometry that measures them, not of a natural corpus, so none of them appears here.
+SCORED_FRACTION_PER_PASS: dict[str, float] = {"ar": 1.0, "mlm_15": 0.15, "mdm": 0.5}
+
+# Every field the storage-against-scored-fraction comparison reads from a pool run's last readout.
+POOL_READOUT_FIELDS: tuple[str, ...] = ("epoch", "global_step", "c_tot_t", "memorized_bits", "H_ref", "H_t")
+# Two corpora count as one size, or one depth in residues per superfamily, when they agree within this log
+# ratio: a subsample lands within a sequence of its target, so an exact test on realized residues never fires.
+DEPTH_MATCH_TOLERANCE: float = 0.01
 SMOOTH_HINGE_CENTERS: int = 80
 SMOOTH_HINGE_WIDTHS: int = 16
 SMOOTH_HINGE_MIN_WIDTH: float = 0.05
@@ -1737,7 +1952,7 @@ SHARED_SHAPE_BOOTSTRAP_SHAPES: tuple[float, int] = (3.0, 15)
 SHARED_SHAPE_DRAW_CHUNK: int = 200
 SHAPES_DIFFER_LEVEL: float = 0.05
 CURVE_METRICS: tuple[str, ...] = (
-    "L_T", "L_H", "L_F", "L_T_cal", "L_H_cal", "L_F_cal", "Delta_cal",
+    "L_T", "L_H", "L_F", "L_T_cal", "L_H_cal", "L_F_cal", "Delta_cal", "T_F_star",
     "delta_h_shared_cal", "delta_h_family", "delta_h_reuse", "delta_h_individual",
 )  # fmt: skip
 PROBE_METRICS: tuple[str, ...] = ("burial_r2", "contact_auroc", "contact_p_at_l", "contact_p_at_l5")
@@ -2331,6 +2546,125 @@ def _curve_rows(cell: Mapping[str, Sequence[Mapping[str, Any]]]) -> list[dict[st
     return sorted(rows, key=lambda r: r["n_params_total"])
 
 
+def _plateau(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """The flat top of the reusable-gain curve, read against seed spread rather than against a fit.
+
+    `seed_spread_bits_per_res` is the spread of `delta_h_reuse` over a cell's seeds, the only error bar the
+    sweep measures, and it is far smaller on the plateau than in the over-capacity regime: a step between
+    neighbouring capacities counts as `resolved` only against the larger of the two spreads it joins.
+    `share_at_smallest_capacity` is how much of the best gain the smallest capacity already reaches. A flat top
+    with a resolved lower edge and no resolved step inside it is a plateau and not a peak, however well an
+    interpolated maximum is placed within it, and this reads it without any supply constant.
+    """
+    spread = {
+        r["scale_id"]: (max(r["delta_h_reuse_by_seed"]) - min(r["delta_h_reuse_by_seed"]) if len(r["delta_h_reuse_by_seed"]) > 1 else None)
+        for r in rows
+    }
+    best = max(rows, key=lambda r: r["delta_h_reuse"])
+    steps = []
+    for lo, hi in zip(rows, rows[1:]):
+        bars = [spread[r["scale_id"]] for r in (lo, hi) if spread[r["scale_id"]] is not None]
+        step = hi["delta_h_reuse"] - lo["delta_h_reuse"]
+        steps.append(
+            {"from": lo["scale_id"], "to": hi["scale_id"], "step_bits_per_res": step, "resolved": abs(step) > max(bars) if bars else None}
+        )
+    return {
+        "seed_spread_bits_per_res": spread,
+        "best_capacity": best["scale_id"],
+        "share_at_smallest_capacity": rows[0]["delta_h_reuse"] / best["delta_h_reuse"] if best["delta_h_reuse"] > 0.0 else None,
+        "n_params_at_smallest_capacity": int(rows[0]["n_params_total"]),
+        "steps": steps,
+    }
+
+
+def _calibration_by_capacity(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """What temperature scaling does to the reusable gain at each capacity: how over-capacity failure happens.
+
+    The gain is read after calibration, `delta_h_reuse = H_0 - L_H_cal`. `correction_bits_per_res = L_H -
+    L_H_cal` is the work calibration did on the very set the gain is read on and `uncalibrated_bits_per_res =
+    H_0 - L_H` is the gain before it. Above the knee the uncalibrated gain goes negative -- the model spends
+    more per held-out residue than a uniform code -- and what is reported is what survives flattening the
+    predictive distribution by `fold_temperature`. Over-capacity failure is therefore calibration collapse and
+    not a gentle loss of generalization; the two differ in what they imply about a model's usable likelihoods.
+    Across the plateau the correction is a thousandth of a bit, so the stretch of curve that carries the knee
+    is read essentially uncalibrated.
+    """
+    out = {}
+    for row in rows:
+        correction = row["L_H"] - row["L_H_cal"]
+        out[row["scale_id"]] = {
+            "correction_bits_per_res": correction,
+            "uncalibrated_bits_per_res": float(LOG2_20) - row["L_H"],
+            "fold_temperature": row["T_F_star"],
+            "correction_over_gain": correction / row["delta_h_reuse"] if row["delta_h_reuse"] > 0.0 else None,
+        }
+    return out
+
+
+def _tier_offset(objectives: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """The bias in the memorization gap, measured in-sweep from the cells that stored nothing.
+
+    `delta_h_individual = L_H_cal - L_T_cal` is a difference between two fixed evaluation sets, so it carries
+    whatever difference in difficulty they have, the same at every capacity; in `delta_h_reuse` the same bias
+    is a constant offset that moves no knee. Individual storage cannot be negative, so a cell whose seed-mean
+    gap is negative stored nothing and its gap is that bias alone. The estimate is the mean over those cells,
+    and demand at the knee is reported both with it and without it, which is the one place it matters.
+    """
+    cells = [
+        (objective, row["scale_id"], int(epoch), row["delta_h_individual"])
+        for objective, block in objectives.items()
+        for epoch, rows in block["curves"].items()
+        for row in rows
+        if row["delta_h_individual"] < 0.0
+    ]
+    return {
+        "bits_per_res": _mean([gap for *_, gap in cells]) if cells else None,
+        "n_cells": len(cells),
+        "from_cells": sorted({f"{objective}/{scale_id}" for objective, scale_id, _, _ in cells}),
+    }
+
+
+def _apply_tier_offset(objectives: Mapping[str, Mapping[str, Any]], offset: Mapping[str, Any], d_tokens: int) -> None:
+    """Write the tier-offset-corrected in-sweep supply beside the uncorrected one, at the same capacity."""
+    bias = offset["bits_per_res"]
+    for block in objectives.values():
+        for epoch, entry in block["in_sweep_supply"].items():
+            row = next(r for r in block["curves"][epoch] if r["scale_id"] == entry["individual_bits_per_param_max_at"])
+            entry["individual_bits_per_param_max_tier_offset_corrected"] = (
+                None if bias is None else d_tokens * max(0.0, row["delta_h_individual"] - bias) / row["n_params_total"]
+            )
+
+
+def _supply_against_capacity(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Individual storage per parameter against capacity at one epoch, and what bounds it.
+
+    `S(t) = c(t) P` presumes a parameter holds the same number of bits however many parameters there are, so
+    the spread of `individual_bits_per_param` over the capacities of one epoch confronts the product form
+    itself. `log_slope` is the slope of stored bits against `P` between neighbouring capacities: near 1 the
+    stored bits track the parameters, the measurement is bounded by capacity and reads as a supply; near 0 the
+    corpus and the horizon are the bound, and the measurement is of what this corpus asked of those parameters
+    rather than of what a parameter can hold.
+    """
+    per_capacity = {r["scale_id"]: r["individual_bits_per_param"] for r in rows}
+    positive = [v for v in per_capacity.values() if v > 0.0]
+    return {
+        "bits_per_param": per_capacity,
+        "fold_range": float(max(positive) / min(positive)) if len(positive) >= 2 else None,
+        "log_slope": [
+            {
+                "from": lo["scale_id"],
+                "to": hi["scale_id"],
+                "value": float(
+                    math.log(hi["individual_bits_per_param"] * hi["n_params_total"] / (lo["individual_bits_per_param"] * lo["n_params_total"]))
+                    / math.log(hi["n_params_total"] / lo["n_params_total"])
+                ),
+            }
+            for lo, hi in zip(rows, rows[1:])
+            if lo["individual_bits_per_param"] > 0.0 and hi["individual_bits_per_param"] > 0.0 and hi["n_params_total"] != lo["n_params_total"]
+        ],
+    }
+
+
 def _knees(rows: Sequence[Mapping[str, Any]], *, n_draws: int, rng: np.random.Generator) -> dict[str, Any]:
     log_p = np.log([r["n_params_total"] for r in rows])
     gain = [r["delta_h_reuse"] for r in rows]
@@ -2383,6 +2717,7 @@ def _objective_block(
             "individual_bits_per_param_max_at": top["scale_id"],
             "saved_traffic_bits_per_param_at_smallest_capacity": rows[0]["saved_traffic_bits_per_param"],
             "smallest_capacity": rows[0]["scale_id"],
+            "against_capacity": _supply_against_capacity(rows),
         }
     return {
         "curves": {str(epoch): rows for epoch, rows in curves.items()},
@@ -2395,6 +2730,8 @@ def _objective_block(
             "over_capacity_maximum_p": {str(e): k["interior_maximum"]["p"] for e, k in knees.items() if _has_turnover(e)},
         },
         "capacities": capacities,
+        "plateau": {str(epoch): _plateau(rows) for epoch, rows in curves.items()},
+        "calibration": {str(epoch): _calibration_by_capacity(rows) for epoch, rows in curves.items()},
         "in_sweep_supply": in_sweep,
     }
 
@@ -2451,6 +2788,11 @@ def _supply_sources(
         for o, block in objectives.items()
         if key in block["in_sweep_supply"]
     }
+    sources["in_sweep/individual_bits_per_param_max_tier_offset_corrected"] = {
+        o: block["in_sweep_supply"][key]["individual_bits_per_param_max_tier_offset_corrected"]
+        for o, block in objectives.items()
+        if key in block["in_sweep_supply"] and block["in_sweep_supply"][key].get("individual_bits_per_param_max_tier_offset_corrected") is not None
+    }
     for scale_id in sorted({s for by_scale in pool.values() for s in by_scale}):
         sources[f"random_pool/{scale_id}/epoch_{key}"] = {
             o: by_scale[scale_id]["c_tot_by_epoch"][key]
@@ -2471,6 +2813,101 @@ def _reference_supply_at(entry: Mapping[str, Any], epoch: float) -> float | None
     if epoch <= epochs[0]:
         return float(values[0] * epoch / epochs[0])
     return float(np.interp(math.log(epoch), np.log(epochs), values))
+
+
+def _scored_fraction(receipts: Sequence[Mapping[str, Any]], objectives: Sequence[str]) -> dict[str, Any]:
+    """`SCORED_FRACTION_PER_PASS` beside the fraction the receipts' own readouts scored, and the passes that
+    equalizing scored residues puts to one autoregressive pass.
+
+    The exact causal NLL scores every position of one pass; the masked readouts average `eval_draws` draws, so
+    their scored positions are that many passes' worth. Measuring it keeps the closed form honest: a readout
+    that scored a different fraction than the objective claims would show up here.
+    """
+    out: dict[str, Any] = {}
+    for objective in objectives:
+        measured = []
+        for receipt in (r for r in receipts if str(r["run_spec"]["objective"]) == objective):
+            for point in receipt["trajectory"]:
+                train = point.get("splits", {}).get("train", {})
+                scored = train.get("n_positions_scored") or train.get("n_masked_positions_evaluated")
+                if not scored or not train.get("total_residues"):
+                    continue
+                # Read the draw count only where a readout needs interpreting: a receipt that never scored its
+                # training set, which is every natural-corpus run, then needs none.
+                draws = 1 if objective == "ar" else int(receipt["run_spec"]["eval_draws"])
+                measured.append(float(scored) / draws / float(train["total_residues"]))
+        closed = SCORED_FRACTION_PER_PASS.get(objective)
+        out[objective] = {
+            "closed_form": closed,
+            "measured_at_readout": _mean(measured) if measured else None,
+            "n_readouts": len(measured),
+            "passes_per_ar_pass": SCORED_FRACTION_PER_PASS["ar"] / closed if closed else None,
+        }
+    return out
+
+
+def _storage_against_scored_fraction(
+    receipts: Sequence[Mapping[str, Any]], scale_id: str, scored: Mapping[str, Mapping[str, Any]], *, warmup_steps: int
+) -> dict[str, Any]:
+    """Per objective on one pool: what a pass scores against what the run has stored at its last readout.
+
+    `train_token_accuracy` is an argmax accuracy on the pool the run trained on, so unlike `bits_per_param` it
+    does not depend on the loss the objective is read with -- for all-ratio diffusion that readout is a bound
+    on the loss and not the loss. `inversions` lists the ordered pairs where the objective that scores the
+    larger fraction of every pass has stored the smaller amount after at least as many optimizer steps: no
+    correction by scored residues can account for one, because it predicts the opposite order. The step
+    condition is what keeps a shorter horizon from reading as an inversion.
+    """
+    chosen: dict[str, Mapping[str, Any]] = {}
+    for receipt in receipts:
+        spec = receipt["run_spec"]
+        # One run per objective: the sweep's own warmup, not the control pair's, and of those the longest horizon.
+        if str(spec["scale_id"]) != str(scale_id) or int(spec.get("warmup_steps", warmup_steps)) != int(warmup_steps):
+            continue
+        objective = str(spec["objective"])
+        if objective not in chosen or int(receipt["trajectory"][-1]["epoch"]) > int(chosen[objective]["trajectory"][-1]["epoch"]):
+            chosen[objective] = receipt
+    by_objective: dict[str, Any] = {}
+    for objective, receipt in chosen.items():
+        point = _pool_readout(receipt)
+        train = point.get("splits", {}).get("train", {})
+        by_objective[objective] = {
+            "scored_fraction": scored.get(objective, {}).get("closed_form"),
+            "epoch": int(point["epoch"]),
+            "optimizer_steps": int(point["global_step"]),
+            "bits_per_param": float(point["c_tot_t"]),
+            "memorized_bits": float(point["memorized_bits"]),
+            "readout_bits_per_res_below_uniform": float(point["H_ref"]) - float(point["H_t"]),
+            "train_token_accuracy": float(train["token_accuracy"]) if "token_accuracy" in train else None,
+            "chance_token_accuracy": 2.0 ** -float(point["H_ref"]),
+        }
+    inversions = [
+        [more, less]
+        for more, a in by_objective.items()
+        for less, b in by_objective.items()
+        if more != less and a["scored_fraction"] and b["scored_fraction"]
+        and a["scored_fraction"] > b["scored_fraction"] and a["bits_per_param"] < b["bits_per_param"]
+        and a["optimizer_steps"] >= b["optimizer_steps"]
+    ]
+    return {"scale_id": str(scale_id), "by_objective": by_objective, "inversions": inversions}
+
+
+def _pool_readout(receipt: Mapping[str, Any]) -> Mapping[str, Any]:
+    """A pool run's last readout, with every field the storage comparison reads present.
+
+    The comparison reports that one objective stored less after at least as many updates, so each of these is
+    load-bearing: a missing step count would have to be read as zero and would let any pair qualify, and a
+    missing storage figure would read as nothing stored. Fail naming the run and every field it lacks.
+    """
+    point = receipt["trajectory"][-1]
+    missing = [field for field in POOL_READOUT_FIELDS if point.get(field) is None]
+    if missing:
+        spec = receipt["run_spec"]
+        raise ValueError(
+            f"{spec['objective']} at {spec['scale_id']}, epoch {point.get('epoch')}: a pool readout carries no "
+            f"{', '.join(missing)}, and the storage comparison reads each of them"
+        )
+    return point
 
 
 def _nearer_clock(measured: float, by_clock: Mapping[str, float | None]) -> str | None:
@@ -2513,6 +2950,7 @@ def _supply_clock(
     batch, sweep_warmup = int(design["training"]["global_batch_size"]), int(design["training"]["warmup_steps"])
     steps = {s: math.ceil(random_pool_tokens(design, s) / RANDOM_POOL_SEQ_LEN / batch) for s in (scale, matched_scale)}
     reference = prior[str(clock["reference_set"])]
+    scored = _scored_fraction(pool_receipts, [str(o) for o in design["objectives"]])
     control_warmup = int(design["random_pool"]["warmup_control_steps"])
     runs = {
         (r["run_spec"]["objective"], r["run_spec"]["scale_id"], int(r["run_spec"]["seed"]), int(r["run_spec"]["warmup_steps"])): r
@@ -2563,6 +3001,8 @@ def _supply_clock(
                 "reference": _onset(ref["c_tot_by_epoch"]) if ref["available"] else None,
             }
         objectives[objective] = {
+            "onset_epoch_by_pool": {s: _onset(by_scale[s]["c_tot_by_epoch"]) for s in sorted(by_scale)},
+            "last_epoch_by_pool": {s: max((int(e) for e in by_scale[s]["c_tot_by_epoch"]), default=None) for s in sorted(by_scale)},
             "reference": (
                 {k: ref[k] for k in ("path", "steps_per_epoch", "warmup_steps", "batch_size_global", "n_params_total")} if ref["available"] else None
             ),
@@ -2584,6 +3024,10 @@ def _supply_clock(
         "reference_set": str(clock["reference_set"]),
         "separation_bits_per_param": margin,
         "stated_before_the_pool_ran": dict(clock["stated_before_the_pool_ran"]),
+        "scored_fraction_per_pass": scored,
+        "storage_against_scored_fraction": _storage_against_scored_fraction(
+            pool_receipts, matched_scale, scored, warmup_steps=sweep_warmup
+        ),
         "objectives": objectives,
     }
 
@@ -2597,6 +3041,64 @@ def _supply_clock_reading(block: Mapping[str, Any]) -> list[str]:
         f"  If it follows passes: {stated['if_passes']}",
         f"  Warmup control: {stated['warmup_control']}",
     ]
+    scored = block["scored_fraction_per_pass"]
+    closed = {o: e for o, e in scored.items() if e["closed_form"] is not None}
+    held = block["storage_against_scored_fraction"]
+    if closed:
+        shown = ", ".join(
+            f"{o} {e['closed_form']:.3f}"
+            + ("" if e["measured_at_readout"] is None else f" (the readouts scored {e['measured_at_readout']:.3f} over {e['n_readouts']})")
+            for o, e in closed.items()
+        )
+        equalized = ", ".join(f"{e['passes_per_ar_pass']:.1f} {o}" for o, e in closed.items() if o != "ar")
+        lines.append(
+            "  Passes and optimizer steps both count update opportunities and neither counts what the objective scores. "
+            f"Scored fraction of a pass's residues, in closed form: {shown}. Equalizing scored residues puts {equalized} "
+            "passes to one ar pass. That is the correction a natural corpus admits in closed form; what a pass can "
+            "address is a further and different quantity, and the fractions that isolate it are properties of the "
+            "keyed-payload geometry they are measured on, so none of them is used here."
+        )
+    if held["by_objective"]:
+        each = "; ".join(
+            f"{o} scores {e['scored_fraction']:.3f} and holds {e['bits_per_param']:.4f} bits/param"
+            + (
+                f" at training-set token accuracy {e['train_token_accuracy']:.4f} against {e['chance_token_accuracy']:.4f} by chance"
+                if e["train_token_accuracy"] is not None
+                else ""
+            )
+            + f", its readout {e['readout_bits_per_res_below_uniform']:.6f} bits/res below the uniform entropy "
+            f"({e['memorized_bits']:.0f} bits in all) at epoch {e['epoch']}, {e['optimizer_steps']} steps"
+            for o, e in held["by_objective"].items()
+        )
+        lines.append(f"  What each objective scores against what it has stored, {held['scale_id']} pool at its last readout: {each}.")
+        base = block["objectives"].get("ar", {}).get("onset_epoch_by_pool", {}).get(matched_scale)
+        margin = block["separation_bits_per_param"]
+        onsets, ratios = [], []
+        for o, entry in block["objectives"].items():
+            if matched_scale not in entry["onset_epoch_by_pool"]:
+                continue
+            got, last = entry["onset_epoch_by_pool"][matched_scale], entry["last_epoch_by_pool"][matched_scale]
+            onsets.append(f"{o} " + (f"epoch {got}" if got is not None else f"nothing within {last}"))
+            if o != "ar" and base and o in closed:
+                measured = (got / base) if got is not None else (last / base)
+                ratios.append(
+                    f"{o} " + ("" if got is not None else "at least ") + f"x{measured:.1f} against the "
+                    f"x{closed[o]['passes_per_ar_pass']:.1f} it predicts"
+                )
+        if base and ratios:
+            lines.append(
+                f"  First readout to reach {margin} bits/param on the {held['scale_id']} pool: {', '.join(onsets)}. "
+                f"Against ar, equalizing scored residues predicts the lag {', '.join(ratios)}."
+            )
+        for more, less in held["inversions"]:
+            lines.append(
+                f"  {more} scores a larger fraction of every pass than {less} and has stored less after at least as many "
+                "optimizer steps, which is the opposite "
+                "order from the one equalizing scored residues predicts, so no correction by scored residues accounts for "
+                f"it. Two readings stay open and nothing measured here chooses between them: {more} may not write this "
+                "content to its weights at all, or its readout may not see what it wrote. Training-set token accuracy is "
+                "an argmax measurement that does not depend on that readout, and it is at chance."
+            )
     for objective, entry in block["objectives"].items():
         if entry["predicted"]:
             ref = entry["reference"]
@@ -2629,6 +3131,12 @@ def _supply_clock_reading(block: Mapping[str, Any]) -> list[str]:
                     f"  {objective}, {scale} pool at epoch {e}: {row['measured']:.3f} against the {matched_scale} pool's {row['passes']:.3f} at the "
                     f"same epoch and {row['steps']:.3f} at the same optimizer step (its epoch {row['steps_at_epoch']}): nearer {row['nearer']}."
                 )
+        if entry["against_step_matched_pool"] and closed:
+            lines.append(
+                f"  {objective}, {scale} pool against {matched_scale}: one objective on both sides at the same tokens per "
+                "parameter, batch and warmup steps, so the scored fraction and what a pass can address are identical "
+                "across the comparison and neither of them can explain the gap between the two capacities."
+            )
         control = entry["warmup_control"]
         if control is not None:
             onset = {k: (f"epoch {e}" if e is not None else "not yet") for k, e in control["onset_epoch"].items()}
@@ -2780,7 +3288,10 @@ def _measured_demand_reading(corpus_key: str, corpus: Mapping[str, Any]) -> list
     law = demand["K_reuse_published_bits"]
     saved = ", ".join(f"{o} {b / 1.0e6:.2f}" for o, b in demand["B_corpus_bits"].items())
     lines = [
-        f"{corpus_key}: demand is measured at the knee, K = c(t) P*. B_corpus = D * delta_h_reuse is the corpus's cumulative "
+        f"{corpus_key}: K at the knee, K = c(t) P*, is realized individual storage and not a predicted requirement. Read "
+        "with the in-sweep estimate it is identically D * delta_h_individual(P*), the bits the model did store, so it "
+        "measures and does not forecast; individual storage per parameter against capacity says where that estimate is "
+        "capacity-bound enough to read as a supply at all. B_corpus = D * delta_h_reuse is the corpus's cumulative "
         "saved traffic and no demand: a stored bit is paid out again on every residue that reuses it, and B_corpus / K is that "
         f"reuse factor. B_corpus in Mbit: {saved}"
         + (f"; the published K_reuse(M) is {law / 1.0e6:.1f} Mbit." if law is not None else ".")
@@ -2810,6 +3321,87 @@ def _measured_demand_reading(corpus_key: str, corpus: Mapping[str, Any]) -> list
     return lines
 
 
+def _rising_side_offset(
+    larger: Sequence[Mapping[str, Any]],
+    smaller: Sequence[Mapping[str, Any]],
+    *,
+    column: str,
+    law_log_ratio: float | None,
+) -> dict[str, Any]:
+    """The two corpora set side by side at matched capacity below both knees, which is where the curve is resolved.
+
+    The plateau top is flat to within seed spread, so comparing peak positions keeps the unresolved part of the
+    curve and throws the resolved part away. Below both knees the curves rise with a slope that seed spread
+    does tell from zero, and there a knee shifted toward larger capacity by `exp(law_log_ratio)` reads *lower*
+    at matched capacity by `rise_slope_per_decade * log10(ratio)`: a signed prediction, and so a two-sided
+    test. `offset_bits_per_res` is the measured difference, larger corpus minus smaller, at every capacity both
+    corpora run below the smaller one's best.
+
+    With two seeds a side no distributional interval is worth quoting -- a normal multiplier would understate
+    it several-fold and a t multiplier on one degree of freedom says almost nothing -- so the spread reported
+    is exact and assumption-free: `offset_range` is the smallest and largest difference over every pairing of
+    one run of each corpus, and `n_pairings_against_law` counts the pairings whose sign contradicts the law.
+    Capacities are separate runs, so the agreement of their signs is the evidence, not any one interval.
+
+    `seed_spread` is each corpus's own range over its seeds at that capacity, and `inside_seed_spread` says
+    whether the offset is smaller than the larger of the two. An offset inside it is no measurement at all,
+    whichever way it points, and without the spread beside it such an offset reads as a result.
+    """
+    best = max(smaller, key=lambda r: r["delta_h_reuse"])
+    by_scale = {r["scale_id"]: r for r in larger}
+    points: dict[str, Any] = {}
+    for row in smaller:
+        other = by_scale.get(row["scale_id"])
+        if other is None or not other[column] or row["n_params_total"] > best["n_params_total"]:
+            continue
+        ours, theirs = list(row["delta_h_reuse_by_seed"]), list(other[column])
+        pairings = [theirs_one - ours_one for theirs_one in theirs for ours_one in ours]
+        law_sign_negative = None if law_log_ratio is None else law_log_ratio > 0.0
+        spread = {"larger": max(theirs) - min(theirs), "smaller": max(ours) - min(ours)}
+        offset = _mean(theirs) - _mean(ours)
+        points[row["scale_id"]] = {
+            "n_seeds": {"larger": len(theirs), "smaller": len(ours)},
+            "seed_spread": spread,
+            "inside_seed_spread": abs(offset) < max(spread.values()),
+            "offset_bits_per_res": offset,
+            "offset_range": [min(pairings), max(pairings)],
+            "n_pairings": len(pairings),
+            "n_pairings_against_law": (
+                None if law_sign_negative is None else sum(1 for d in pairings if (d < 0.0) != law_sign_negative)
+            ),
+        }
+    return {"at_or_below": best["scale_id"], "by_capacity": points}
+
+
+def _corpus_pairs(corpora: Mapping[str, Mapping[str, Any]]) -> list[tuple[str, str, str]]:
+    """`(larger, smaller, kind)` for every comparison two of this sweep's corpora support.
+
+    `superfamilies`: one corpus size at two family counts, where four times the families is also a quarter of
+    the sequences per superfamily. `depth_matched`: one depth, residues per superfamily, at two family counts,
+    which varies the family count alone at four times the corpus size. The published law reads demand from the
+    family count with no depth term, so it predicts one ratio for both kinds; read together they say whether a
+    null at one corpus size is no dependence on family count or one cancelled by the shallower sampling.
+    `corpus_size`: one family count at two sizes, the smaller corpus's training set nested in the larger's.
+    """
+
+    def _near(a: float, b: float) -> bool:
+        return abs(math.log(a / b)) <= DEPTH_MATCH_TOLERANCE
+
+    pairs: list[tuple[str, str, str]] = []
+    for larger in sorted(corpora):
+        for smaller in sorted(corpora):
+            a, b = corpora[larger], corpora[smaller]
+            m_larger, m_smaller = int(a["m_superfamilies"]), int(b["m_superfamilies"])
+            d_larger, d_smaller = float(a["d_tokens"]), float(b["d_tokens"])
+            if m_larger == m_smaller and d_larger > d_smaller and not _near(d_larger, d_smaller):
+                pairs.append((larger, smaller, "corpus_size"))
+            elif m_larger > m_smaller and _near(d_larger, d_smaller):
+                pairs.append((larger, smaller, "superfamilies"))
+            elif m_larger > m_smaller and _near(d_larger / m_larger, d_smaller / m_smaller):
+                pairs.append((larger, smaller, "depth_matched"))
+    return pairs
+
+
 def _cross_corpus(
     corpora: Mapping[str, Mapping[str, Any]],
     runs: Mapping[str, Sequence[Mapping[str, Any]]],
@@ -2817,10 +3409,12 @@ def _cross_corpus(
     n_draws: int,
     rng: np.random.Generator,
 ) -> dict[str, Any]:
-    """Every larger-M corpus against the smallest, and every nested subsample against the corpus it is cut from.
+    """Every comparison of two corpora that `_corpus_pairs` finds.
 
-    A nested subsample is the pair of `_corpus_size_pair` (`kind: corpus_size`) and enters no other. A larger-M
-    corpus is compared per objective and epoch, as follows (`kind: superfamilies`).
+    A pair of one family count at two sizes is read by `_corpus_size_pair` (`kind: corpus_size`). A pair of two
+    family counts is compared per objective and epoch, as follows, at one corpus size (`kind: superfamilies`)
+    or at one depth (`kind: depth_matched`), where the two corpora differ in size and the epochs compared are
+    the ones within `STEP_MATCH_TOLERANCE` of equal training residues seen, which is also equal optimizer steps.
 
     One `shared_shape_fit` of the two corpora's curves of one objective gives the knee ratio and the level
     ratio (larger M over smaller) with intervals. Two predictions stand beside both: the published sizing law,
@@ -2839,50 +3433,74 @@ def _cross_corpus(
     where the levels also carry the difference between the two test sets. A basis is present once six
     capacities of the larger corpus have it.
     """
-    keys = sorted((k for k in corpora if "nested_in" not in corpora[k]), key=lambda k: int(corpora[k]["m_superfamilies"]))
     out: dict[str, Any] = {}
-    for key in keys[1:]:
-        reference, other = corpora[keys[0]], corpora[key]
-        pair = {keys[0]: reference, key: other}
+    for key, reference_key, kind in _corpus_pairs(corpora):
+        if kind == "corpus_size":
+            out[f"{key}_against_{reference_key}"] = _corpus_size_pair((key, reference_key), corpora, runs, n_draws=n_draws, rng=rng)
+            continue
+        reference, other = corpora[reference_key], corpora[key]
+        pair = {reference_key: reference, key: other}
         law = {k: c["demand"]["K_reuse_published_bits"] for k, c in pair.items()}
         caps = {k: c["demand"]["B_corpus_bits"] for k, c in pair.items()}
-        law_log_ratio = math.log(law[key] / law[keys[0]]) if all(law.values()) else None
+        law_log_ratio = math.log(law[key] / law[reference_key]) if all(law.values()) else None
+        d_tokens = {k: float(c["d_tokens"]) for k, c in pair.items()}
+        size_log_ratio = math.log(d_tokens[key] / d_tokens[reference_key])
         objectives: dict[str, Any] = {}
         for objective, block in other["objectives"].items():
             ref_curves = reference["objectives"].get(objective, {}).get("curves", {})
             by_epoch: dict[str, Any] = {}
             for epoch, curve in block["curves"].items():
-                ref_curve = ref_curves.get(epoch, [])
-                fits = {}
+                # Equal residues seen, which at one batch is equal optimizer steps: the same epoch where the
+                # corpora are the same size, and the nearest readout to `epoch * D_larger / D_smaller` otherwise.
+                ref_epoch = min(
+                    ref_curves,
+                    key=lambda e: abs(math.log(int(e) * d_tokens[reference_key] / (int(epoch) * d_tokens[key]))),
+                    default=None,
+                )
+                if ref_epoch is not None and abs(math.log(int(ref_epoch) * d_tokens[reference_key] / (int(epoch) * d_tokens[key]))) > STEP_MATCH_TOLERANCE:
+                    ref_epoch = None
+                ref_curve = ref_curves.get(ref_epoch, []) if ref_epoch is not None else []
+                fits: dict[str, Any] = {"read_at_epoch": {key: int(epoch), reference_key: int(ref_epoch) if ref_epoch is not None else None}}
                 for basis, column in (("common_holdout", "common_holdout_delta_h_reuse_by_seed"), ("own_holdouts", "delta_h_reuse_by_seed")):
                     rows = [r for r in curve if r[column]]
                     fit = shared_shape_fit(
-                        {key: np.log([r["n_params_total"] for r in rows]), keys[0]: np.log([r["n_params_total"] for r in ref_curve])},
-                        {key: [r[column] for r in rows], keys[0]: [r["delta_h_reuse_by_seed"] for r in ref_curve]},
-                        pairs=((key, keys[0]),),
+                        {key: np.log([r["n_params_total"] for r in rows]), reference_key: np.log([r["n_params_total"] for r in ref_curve])},
+                        {key: [r[column] for r in rows], reference_key: [r["delta_h_reuse_by_seed"] for r in ref_curve]},
+                        pairs=((key, reference_key),),
                         level_ratios=True,
                         n_draws=n_draws,
                         rng=rng,
                     )
+                    # The offset is read from matched capacities alone, so it stands where the shared-shape
+                    # fit, which needs six capacities a side, cannot be had at all.
+                    entry: dict[str, Any] = {
+                        "rising_side_offset": _rising_side_offset(rows, ref_curve, column=column, law_log_ratio=law_log_ratio)
+                        if ref_curve
+                        else {"at_or_below": None, "by_capacity": {}},
+                        "shared_shape_fit": fit,
+                    }
                     if fit is not None:
-                        at = fit["locations"][keys[0]]
+                        at = fit["locations"][reference_key]
                         rise_per_efold = at["rise_slope_per_decade"] / math.log(10.0)
                         fit["sizing_law_log_level_ratio_along_one_rise"] = (
                             math.log1p(rise_per_efold * law_log_ratio / at["level"])
                             if law_log_ratio is not None and at["level"] > 0.0 and rise_per_efold > 0.0
                             else None
                         )
-                        fits[basis] = fit
-                if fits:
+                    if fit is not None or entry["rising_side_offset"]["by_capacity"]:
+                        fits[basis] = entry
+                if len(fits) > 1:
                     by_epoch[epoch] = fits
             if by_epoch:
                 objectives[objective] = by_epoch
-        out[f"{key}_against_{keys[0]}"] = {
-            "pair": f"{key}/{keys[0]}",
-            "kind": "superfamilies",
+        out[f"{key}_against_{reference_key}" + ("_at_matched_depth" if kind == "depth_matched" else "")] = {
+            "pair": f"{key}/{reference_key}",
+            "kind": kind,
             "predictions": {
                 "sizing_law_log_ratio": law_log_ratio,
-                "b_corpus_proportional_log_ratio": 0.0,
+                "b_corpus_proportional_log_ratio": size_log_ratio,
+                "d_tokens": d_tokens,
+                "residues_per_superfamily": {k: float(c["d_tokens"]) / int(c["m_superfamilies"]) for k, c in pair.items()},
                 "K_reuse_published_bits": law,
                 "K_reuse_published_over_d_bits_per_res": {k: (law[k] / c["d_tokens"] if law[k] else None) for k, c in pair.items()},
                 "available_bits_per_res": float(LOG2_20),
@@ -2892,10 +3510,6 @@ def _cross_corpus(
             },
             "objectives": objectives,
         }
-    for key, corpus in corpora.items():
-        if corpus.get("nested_in") in corpora:
-            names = (corpus["nested_in"], key)
-            out[f"{names[0]}_against_{key}"] = _corpus_size_pair(names, corpora, runs, n_draws=n_draws, rng=rng)
     return out
 
 
@@ -2908,10 +3522,15 @@ def _objective_knee_ratios_across_corpora(corpora: Mapping[str, Mapping[str, Any
     the intervals of the mean and of a difference combine the corpora's bootstrap intervals as independent
     normal errors, each with its half-width over 1.96 as standard error; None where a corpus has no interval.
     `predicted_log_knee_ratio` is each supply source's prediction averaged the same way, for the sources that
-    predict a ratio on every corpus. A nested subsample is left out: at one epoch it has taken fewer optimizer
-    steps than the corpus it is cut from, so its ratio is that of another horizon.
+    predict a ratio on every corpus. Only corpora of the first one's size are averaged: at one epoch a corpus
+    of another size has taken a different number of optimizer steps, so its ratio is that of another horizon.
     """
-    keys = [k for k, c in corpora.items() if "nested_in" not in c]
+    first = next(iter(corpora.values()), None)
+    keys = [
+        k
+        for k, c in corpora.items()
+        if first is not None and abs(math.log(float(c["d_tokens"]) / float(first["d_tokens"]))) <= DEPTH_MATCH_TOLERANCE
+    ]
     fits = {k: corpora[k]["shared_shape_fit"] for k in keys}
 
     def _combined(value: float, intervals: Sequence[Sequence[float] | None], scale: float = 1.0) -> dict[str, Any]:
@@ -3338,8 +3957,18 @@ def _format_factor(log_ratio: float) -> str:
 
 
 def _format_p_interval(entry: Mapping[str, Any] | None) -> str:
+    """A knee's interval with the share of bootstrap draws the estimator resolved in.
+
+    The interval is conditional on those draws, so the share belongs beside it everywhere it is printed:
+    without it a conditional interval reads as a measurement of a knee the grid may not contain.
+    """
     interval = entry and entry["p_interval_95"]
-    return f" (95% interval {_format_p(interval[0])} to {_format_p(interval[1])})" if interval else ""
+    return (
+        f" (95% interval {_format_p(interval[0])} to {_format_p(interval[1])}; resolved in "
+        f"{entry['fraction_of_draws']:.0%} of draws)"
+        if interval
+        else ""
+    )
 
 
 def _format_measured_ratio(entry: Mapping[str, Any], predictions: Sequence[tuple[str, float | None]]) -> str:
@@ -3499,16 +4128,83 @@ def _cross_corpus_reading(name: str, block: Mapping[str, Any]) -> list[str]:
             + (f" and at most {max(measured):.2f} bits/res measured" if measured else "")
             + ", so only the law's ratio can be confronted with the data, not its levels."
         )
+        depth = predictions["residues_per_superfamily"]
+        size = predictions["b_corpus_proportional_log_ratio"]
+        if block["kind"] == "superfamilies":
+            lines.append(
+                f"  What the pair varies: the two corpora hold the same residues, so {larger} has as many times the "
+                f"superfamilies as it has a fraction of the sequences per superfamily ({depth[larger]:.0f} residues per "
+                f"superfamily against {depth[smaller]:.0f}). The published law reads K_reuse from M alone and carries no "
+                "term for how deeply each family is sampled, so on its own terms this is its comparison; if demand depends "
+                "on that depth too, the pair moves both at once and cannot separate them, and a knee ratio near 1 is then "
+                "equally consistent with no family-count dependence and with one cancelled by the shallower sampling. "
+                "Separating them needs a corpus at the larger M and the larger D, which keeps the sequences per "
+                "superfamily of the smaller one; where this analysis holds one, its pair is reported at matched depth."
+            )
+        else:
+            lines.append(
+                f"  What the pair varies: the two corpora hold the same {depth[larger]:.0f} residues per superfamily, so "
+                f"{larger} has as many times the superfamilies as it has times the residues and the family count is the "
+                "only thing that moves. The published law carries no depth term, so this is its comparison on its own "
+                "terms as much as the fixed-size pair is; what differs is that here nothing else moves with the family "
+                f"count. A demand proportional to the corpus size predicts the knee {_format_factor(size)} higher for "
+                f"{larger}, a prediction the fixed-size pair cannot make at all."
+            )
 
     def _ratio(entry: Mapping[str, Any]) -> str:
         return _format_measured_ratio(entry, (("x1", 0.0), (_format_factor(law) if law is not None else "", law)))
 
     for objective, by_epoch in block["objectives"].items():
         epoch = list(by_epoch)[-1]
-        for basis, fit in by_epoch[epoch].items():
-            collapse = fit["collapse"]
+        read_at = by_epoch[epoch]["read_at_epoch"]
+        at = f"epoch {epoch}" if read_at[larger] == read_at[smaller] else f"epochs {read_at[larger]} and {read_at[smaller]}, equal residues seen"
+        for basis, entry in by_epoch[epoch].items():
+            if basis == "read_at_epoch":
+                continue
+            own = (
+                " Each corpus is read on its own unseen homologs here, so a difference this small also carries the difference "
+                "between the two test sets; the common-holdout reading, on the one test set both corpora share, is the one to go by."
+                if basis == "own_holdouts"
+                else ""
+            )
+            rising = entry["rising_side_offset"]
+            if rising["by_capacity"]:
+                shown = ", ".join(
+                    f"{scale} {point['offset_bits_per_res']:+.4f} (every pairing of "
+                    f"{point['n_seeds']['larger']} and {point['n_seeds']['smaller']} runs from "
+                    f"{point['offset_range'][0]:+.4f} to {point['offset_range'][1]:+.4f}; seed spread "
+                    f"{max(point['seed_spread'].values()):.4f}"
+                    + (", which the offset is inside" if point["inside_seed_spread"] else "")
+                    + ")"
+                    for scale, point in rising["by_capacity"].items()
+                )
+                against = [point["n_pairings_against_law"] for point in rising["by_capacity"].values() if point["n_pairings_against_law"] is not None]
+                total = [point["n_pairings"] for point in rising["by_capacity"].values() if point["n_pairings_against_law"] is not None]
+                lines.append(
+                    f"{name}, {objective}, {at}, {basis}: on the rising side, at or below {rising['at_or_below']}, "
+                    f"{larger} minus {smaller} at matched capacity, bits/res: {shown}."
+                    + (
+                        f" The law puts the {larger} knee {_format_factor(law)} higher, so on a rising curve it predicts an offset of "
+                        f"the opposite sign there; {sum(against)} of {sum(total)} run pairings contradict it. Two seeds a side carry no "
+                        "interval worth quoting, so this is a count of pairings and not a test."
+                        + (
+                            " Every capacity's offset is inside the seed spread at that capacity, so this reading says nothing "
+                            "either way yet."
+                            if all(point["inside_seed_spread"] for point in rising["by_capacity"].values())
+                            else ""
+                        )
+                        if against
+                        else ""
+                    )
+                    + own
+                )
+            fit = entry["shared_shape_fit"]
+            if fit is None:
+                if not rising["by_capacity"]:
+                    lines.append(f"{name}, {objective}, {at}, {basis}: neither a knee ratio nor a matched capacity yet.")
+                continue
             lines.append(
-                f"{name}, {objective}, epoch {epoch}, {basis}: knee ratio {_ratio(fit['log_knee_ratio'][block['pair']])}; level "
+                f"{name}, {objective}, {at}, {basis}: knee ratio {_ratio(fit['log_knee_ratio'][block['pair']])}; level "
                 f"ratio {_ratio(fit['log_level_ratio'][block['pair']])}."
                 + (
                     f" Along the {smaller} rise in log P a knee {_format_factor(law)} higher raises the level by "
@@ -3516,12 +4212,8 @@ def _cross_corpus_reading(name: str, block: Mapping[str, Any]) -> list[str]:
                     if fit["sizing_law_log_level_ratio_along_one_rise"] is not None
                     else ""
                 )
-                + (" The two curves differ in shape, so these ratios describe no common curve." if collapse["shapes_differ"] else "")
-                + (
-                    " Each corpus is read on its own unseen homologs here, so the levels also carry the difference between the test sets."
-                    if basis == "own_holdouts"
-                    else ""
-                )
+                + (" The two curves differ in shape, so these ratios describe no common curve." if fit["collapse"]["shapes_differ"] else "")
+                + own
             )
     return lines
 
@@ -3621,14 +4313,148 @@ def _supply_configuration_reading(name: str, block: Mapping[str, Any]) -> list[s
     return lines
 
 
+def _is_at_or_below(scale_id: str, other: str) -> bool:
+    return parse_nominal_params(scale_id)[1] <= parse_nominal_params(other)[1]
+
+
+def _plateau_reading(result: Mapping[str, Any]) -> list[str]:
+    """The flat top and the march of the maximum: the knee read without any supply constant."""
+    lines: list[str] = []
+    for corpus_key, corpus in result["corpora"].items():
+        for objective, block in corpus["objectives"].items():
+            usable = [e for e, flat in block["plateau"].items() if len(flat["seed_spread_bits_per_res"]) >= 3]
+            if not usable:
+                continue
+            flat = block["plateau"][usable[-1]]
+            steps = ", ".join(
+                f"{step['from']} to {step['to']} {step['step_bits_per_res']:+.4f}"
+                + ("" if step["resolved"] is None else " resolved" if step["resolved"] else " inside the noise")
+                for step in flat["steps"]
+            )
+            spread = ", ".join(
+                f"{scale} {'one seed' if value is None else format(value, '.4f')}"
+                for scale, value in flat["seed_spread_bits_per_res"].items()
+            )
+            march = block["regimes"]["over_capacity_maximum_p"]
+            line = (
+                f"{corpus_key} {objective}, epoch {usable[-1]}: {flat['n_params_at_smallest_capacity']} parameters already reach "
+                + (f"{flat['share_at_smallest_capacity']:.1%}" if flat["share_at_smallest_capacity"] is not None else "an unread share")
+                + f" of the best reusable gain, which is at {flat['best_capacity']}. Steps between neighbouring capacities, bits/res: "
+                f"{steps}. Seed spread by capacity, the sweep's only error bar: {spread}."
+            )
+            if march:
+                line += " Interpolated maximum by epoch: " + ", ".join(f"{e} {_format_p(p)}" for e, p in march.items()) + "."
+            # The verdict follows the steps on the rising side and nothing else: a flat top needs a resolved
+            # lower edge and at least one step inside it that the seed spread cannot tell from zero.
+            rising = [step for step in flat["steps"] if step["resolved"] is not None and _is_at_or_below(step["to"], flat["best_capacity"])]
+            if flat["best_capacity"] == next(iter(flat["seed_spread_bits_per_res"])):
+                line += " The best gain is at the smallest capacity, so the grid holds no lower edge for it yet."
+            elif not rising:
+                line += " No step on the rising side has two seeds at both ends, so whether the top is flat is unread."
+            elif all(step["resolved"] for step in rising):
+                line += " Every step up to the best capacity is resolved, so this top is a peak and not a plateau."
+            else:
+                line += (
+                    f" {sum(1 for step in rising if not step['resolved'])} of {len(rising)} steps up to the best capacity are inside "
+                    "the noise while the lowest is resolved, so this top is a plateau and not a peak."
+                )
+            lines.append(line)
+    return lines
+
+
+def _calibration_collapse_reading(result: Mapping[str, Any]) -> list[str]:
+    """How over-capacity failure happens, and how little calibration does where the knee is."""
+    lines: list[str] = []
+    for corpus_key, corpus in result["corpora"].items():
+        for objective, block in corpus["objectives"].items():
+            usable = [e for e, by_scale in block["calibration"].items() if len(by_scale) >= 3]
+            if not usable:
+                continue
+            epoch = usable[-1]
+            by_scale, flat = block["calibration"][epoch], block["plateau"][epoch]
+            table = ", ".join(
+                f"{scale} {entry['correction_bits_per_res']:+.4f} / {entry['uncalibrated_bits_per_res']:+.4f} / {entry['fold_temperature']:.2f}"
+                for scale, entry in by_scale.items()
+            )
+            scales = list(by_scale)
+            plateau_scales = scales[: scales.index(flat["best_capacity"]) + 1]
+            on_plateau = max(abs(by_scale[scale]["correction_bits_per_res"]) for scale in plateau_scales)
+            largest = by_scale[scales[-1]]
+            line = (
+                f"{corpus_key} {objective}, epoch {epoch}: over-capacity failure is calibration collapse, not a gentle loss of "
+                f"generalization. By capacity, calibration's work on the homolog set L_H - L_H_cal / the uncalibrated gain "
+                f"H_0 - L_H / the fold temperature: {table}."
+            )
+            if largest["uncalibrated_bits_per_res"] < 0.0:
+                line += (
+                    f" At {scales[-1]} the uncalibrated gain is {largest['uncalibrated_bits_per_res']:.3f} bits/res, so the model "
+                    f"spends more per held-out residue than a uniform code, and the reported gain is what survives flattening the "
+                    f"predictive distribution {largest['fold_temperature']:.1f}-fold"
+                    + (f", a correction {largest['correction_over_gain']:.0f}x the gain it leaves." if largest["correction_over_gain"] else ".")
+                )
+            line += (
+                f" Up to the best capacity the correction is at most {on_plateau:.4f} bits/res, so the stretch of curve that carries "
+                "the knee is read essentially uncalibrated."
+            )
+            lines.append(line)
+    return lines
+
+
+def _supply_against_capacity_reading(result: Mapping[str, Any]) -> list[str]:
+    """Whether a parameter's bits depend on how many parameters there are. The product form presumes they do not."""
+    lines: list[str] = []
+    for corpus_key, corpus in result["corpora"].items():
+        for objective, block in corpus["objectives"].items():
+            usable = [e for e, entry in block["in_sweep_supply"].items() if len(entry["against_capacity"]["bits_per_param"]) >= 3]
+            if not usable:
+                continue
+            against = block["in_sweep_supply"][usable[-1]]["against_capacity"]
+            levels = ", ".join(f"{scale} {value:.3g}" for scale, value in against["bits_per_param"].items())
+            slopes = ", ".join(f"{step['from']} to {step['to']} {step['value']:+.2f}" for step in against["log_slope"])
+            line = f"{corpus_key} {objective}, epoch {usable[-1]}: individual storage per parameter against capacity, bits/param: {levels}."
+            if against["fold_range"] is not None:
+                line += (
+                    f" It spans {against['fold_range']:.1f}x across the grid, so a parameter's bits depend on how many "
+                    "parameters there are and S(t) = c(t) P is not a constant times a parameter count."
+                )
+            if slopes:
+                line += (
+                    f" Slope of stored bits against P: {slopes}. The estimate reads as a supply only where that slope is "
+                    "near 1, and as what this corpus asked of those parameters where it is near 0."
+                )
+            lines.append(line)
+    return lines
+
+
 def _reading(result: Mapping[str, Any]) -> list[str]:
-    """Plain-language reading of the numbers above; it describes and concludes nothing beyond them."""
+    """Plain-language reading of the numbers above; it describes and concludes nothing beyond them.
+
+    Ordered so that what no supply measurement can touch comes first: the demand-side knee ratios, in which
+    supply per parameter cancels, and the plateau, which is read against seed spread alone; then the two
+    findings that bound every supply reading, individual storage per parameter against capacity, which
+    confronts the product form `S(t) = c(t) P`, and the calibration collapse above the knee; then the supply
+    clock; then the knees, the demand at them and the configuration comparison, each of which reads a supply
+    constant somewhere.
+    """
     lines = [
         f"{result['inputs']['n_receipts_complete']} complete and {result['inputs']['n_receipts_running']} running "
         "receipts; a knee is read from an epoch once three capacities (interior maximum), four (elbow) or six "
         "(bend centre, half slope, shared-shape fit) exist. Measured over predicted is the knee ratio on the eta "
         "axis, where InfoSD predicts x1."
     ]
+    demand_ratios = [line for name, block in result["cross_corpus"].items() for line in _cross_corpus_reading(name, block)]
+    if demand_ratios:
+        lines.append(
+            "Demand-side ratio tests first, because they need no supply measurement: at one objective and one horizon a "
+            "ratio of knees cancels supply per parameter, whatever it is and however it varies with capacity, so these "
+            "confront the demand law on their own. The family-count pair confronts K_reuse(M) = K_shared + A M^alpha and "
+            "the corpus-size pair confronts demand against D, on the one test set every corpus of the sweep shares. "
+            "Everything below them that reads a supply constant is bounded by the two readings that come next."
+        )
+        lines.extend(demand_ratios)
+    lines.extend(_plateau_reading(result))
+    lines.extend(_supply_against_capacity_reading(result))
+    lines.extend(_calibration_collapse_reading(result))
     lines.extend(_supply_clock_reading(result["supply_clock"]))
     for corpus_key, corpus in result["corpora"].items():
         for objective, block in corpus["objectives"].items():
@@ -3719,8 +4545,6 @@ def _reading(result: Mapping[str, Any]) -> list[str]:
             break
         lines.extend(_measured_demand_reading(corpus_key, corpus))
     lines.extend(_objective_ratio_reading(result["objective_knee_ratios_across_corpora"]))
-    for name, block in result["cross_corpus"].items():
-        lines.extend(_cross_corpus_reading(name, block))
     for name, block in result["supply_configuration_b"].items():
         lines.extend(_supply_configuration_reading(name, block))
     return lines
@@ -3748,11 +4572,19 @@ def analyze_knee_sweep(
     in on many residues, so it grows without bound as `P` shrinks. With `H_ref = L_H_cal`
     (`individual_bits_per_param`; `L_T` is the uncalibrated loss the model achieves on its training set,
     `L_H_cal` what those residues cost without memorizing them) it counts only bits that do not transfer to
-    held-out homologs, a lower bound on `c(t)`; its maximum over capacities enters the alignment. Knees are
+    held-out homologs, a lower bound on `c(t)`; its maximum over capacities enters the alignment, and
+    `against_capacity` keeps it per capacity with the slope of stored bits against `P`, which confronts the
+    product form `S(t) = c(t) P` and says where the estimate is bounded by capacity rather than by the corpus
+    (`_supply_against_capacity`). Knees are
     aligned per epoch across objectives against every source, one estimator at a time (`alignment`), and the
     knee ratios are measured directly by `shared_shape_fit` and set beside every source's prediction. The
     demand is measured at the knee, `K = c(t) P*`, beside the corpus's saved traffic `B_corpus = D delta_h_reuse`
     and their ratio, the reuse factor (`demand.measured`, `_measured_demand`). With a
+    Per objective and epoch a corpus also carries `plateau` (seed spread per capacity, the share of the best
+    gain the smallest capacity reaches, and which steps between neighbouring capacities are resolved against
+    that spread) and `calibration` (what temperature scaling does to the gain at each capacity); the corpus
+    carries `demand.tier_offset`, the bias in the memorization gap measured from the cells that stored nothing,
+    which enters the in-sweep supply as a second, corrected source and nothing else. With a
     second corpus, `cross_corpus` compares the two M per objective and epoch and
     `objective_knee_ratios_across_corpora` averages the objective ratios over them; with the nested corpus,
     `cross_corpus` also compares the two D (`_cross_corpus`). All of that is
@@ -3776,24 +4608,32 @@ def analyze_knee_sweep(
     reference_dir = root / str(design["mlm_reference_runs_dir"])
 
     def _natural_by_corpus(found: Sequence[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:
-        """Natural receipts by corpus name, each M's own corpus before its nested subsample."""
+        """Natural receipts by corpus name, each M's own corpus first and then its other sizes, largest first.
+
+        A corpus is one family count at one size, so a run on the nested subsample, on the bundle the compact
+        corpus was cut from, or on another cut of that bundle is a corpus of its own. Grouping any of them with
+        the compact corpus would average a different corpus's gain into its curve as if it were a further seed.
+        """
         grouped: dict[tuple[int, int], list[Mapping[str, Any]]] = defaultdict(list)
         for receipt in found:
             if receipt["corpus"]["kind"] == CORPUS_NATURAL:
-                grouped[(int(receipt["corpus"]["m_superfamilies"]), int(receipt["corpus"].get("nested_d_tokens", 0)))].append(receipt)
-        return {_corpus_key(*where): grouped[where] for where in sorted(grouped, key=lambda w: (w[0], w[1] > 0, -w[1]))}
+                corpus = receipt["corpus"]
+                other_d = int(corpus.get("nested_d_tokens", 0) or corpus.get("source_d_tokens", 0))
+                grouped[(int(corpus["m_superfamilies"]), other_d)].append(receipt)
+        return {_corpus_key(*where): grouped[where] for where in sorted(grouped, key=lambda w: (w[0], w[1] != 0, -w[1]))}
 
     corpora: dict[str, Any] = {}
     natural = _natural_by_corpus(receipts)
     for corpus_key, runs in natural.items():
         m = int(runs[0]["corpus"]["m_superfamilies"])
         d_tokens = int(runs[0]["corpus"]["realized_d_tokens"])
-        nested_in = {"nested_in": _corpus_key(m)} if runs[0]["corpus"].get("nested_d_tokens") else {}
         objectives = {
             o: _objective_block(runs, o, n_draws=int(bootstrap_draws), rng=rng)
             for o in OBJECTIVES
             if any(r["run_spec"]["objective"] == o for r in runs)
         }
+        tier_offset = _tier_offset(objectives)
+        _apply_tier_offset(objectives, tier_offset, d_tokens)
         k_reuse = (
             float(published["K_shared_bits"] + published["A_bits"] * float(m) ** published["alpha"]) if published else None
         )
@@ -3849,7 +4689,6 @@ def analyze_knee_sweep(
         corpora[corpus_key] = {
             "m_superfamilies": m,
             "d_tokens": d_tokens,
-            **nested_in,
             "demand": {
                 "K_reuse_published_bits": k_reuse,
                 "B_corpus_bits": caps_latest,
@@ -3857,6 +4696,7 @@ def analyze_knee_sweep(
                     "cumulative saved traffic: D times the largest delta_h_reuse over capacities at the objective's latest "
                     "epoch, in its own loss"
                 ),
+                "tier_offset": tier_offset,
                 "measured": _measured_demand(objectives, alignment),
             },
             "objectives": objectives,

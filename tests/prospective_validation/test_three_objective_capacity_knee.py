@@ -32,13 +32,32 @@ LARGER_TIER = 8  # a second corpus: the six superfamilies of `M_TIER` and two mo
 TINY_SCALE = "p20000"
 
 
+def _pool_point(epoch: int, step: int, c_tot: float, c_core: float, *, pool_tokens: int = 3_200_000, p_total: float = 2.0e6) -> dict:
+    """A random-pool readout carrying what one carries: storage in bits, and the loss it was read from.
+
+    `memorized_bits` and `H_t` are kept consistent with `c_tot_t` rather than stubbed, so no fixture can assert
+    a storage comparison that the loss behind it would contradict.
+    """
+    memorized = c_tot * p_total
+    return {
+        "epoch": epoch,
+        "global_step": step,
+        "c_tot_t": c_tot,
+        "c_core_t": c_core,
+        "L_T": 4.0,
+        "memorized_bits": memorized,
+        "H_ref": LOG2_20,
+        "H_t": LOG2_20 - memorized / pool_tokens,
+    }
+
+
 def _random_sequence(rng: np.random.Generator, low: int, high: int) -> str:
     return "".join(rng.choice(np.asarray(list(AA20)), size=int(rng.integers(low, high))).tolist())
 
 
-def _source_bundle(root: Path) -> Path:
+def _source_bundle(root: Path, seed: int = 7) -> Path:
     """A fixed-D demand bundle in miniature: two nested tiers of superfamilies, held-out homologs and two unseen folds."""
-    rng = np.random.default_rng(7)
+    rng = np.random.default_rng(seed)
     splits = root / "source_bundle" / "splits"
     train: list[list[AnnotatedSequence]] = []
     homolog: list[list[AnnotatedSequence]] = []
@@ -62,7 +81,7 @@ def _source_bundle(root: Path) -> Path:
     save_packed_split_npz(splits / "eval_unseen_fold.npz", fold)
     knee.write_json_with_sha256(
         root / "source_bundle" / "bundle_manifest.json",
-        {"schema": BUNDLE_SCHEMA, "seed": 1, "target_d_tokens": sum(len(r.sequence) for records in train[:M_TIER] for r in records)},
+        {"schema": BUNDLE_SCHEMA, "seed": int(seed), "target_d_tokens": sum(len(r.sequence) for records in train[:M_TIER] for r in records)},
     )
     return root / "source_bundle"
 
@@ -462,7 +481,8 @@ def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tm
     order = [design["wave_order"].index(s.wave) for s in queue]
     assert order == sorted(order) and {s.wave for s in queue} <= set(knee.WAVES)
     seeds = sorted({s.seed for s in queue})
-    assert seeds[:2] == design["seeds"]
+    base_seeds = [int(x) for x in design["seeds"]]  # the sweep's own two; the low capacities carry two more
+    assert seeds[:2] == base_seeds and seeds == sorted({*base_seeds, *design["low_capacity_extra_seeds"]})
     natural = [s for s in queue if s.corpus == knee.CORPUS_NATURAL]
     for curve in {(s.wave, s.m_superfamilies, s.objective) for s in natural}:  # every curve fills seed by seed from the small end
         cells = [(seeds.index(s.seed), s.target_p_total) for s in natural if (s.wave, s.m_superfamilies, s.objective) == curve]
@@ -475,14 +495,15 @@ def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tm
     assert len(second_seed_150m) == 3 and {s.wave for s in second_seed_150m} == {"deferred_seed"} and queue[-1].wave == "deferred_seed"
     assert all((s.world_size == 1) == (s.target_p_total <= 8_000_000) and s.world_size in (1, 8) for s in queue)
     # The random pool comes first and its 8M runs before the rest: at 98 steps per epoch they tell supply that
-    # follows passes from supply that follows optimizer steps. The 2M pool, at the earlier receipts' 25 steps per
-    # epoch, runs again at the second seed on the nested corpus's horizons, once under the sweep's warmup and
-    # once under those receipts' 2,000 steps: a pair that differs in nothing else.
+    # follows passes from supply that follows optimizer steps. Three capacities at one 1.6 tokens per parameter
+    # make the storage-against-capacity exponent a measurement rather than a two-point ratio. The 2M pool, at the
+    # earlier receipts' 25 steps per epoch, runs again at the second seed on the nested corpus's horizons, once
+    # under the sweep's warmup and once under those receipts' 2,000 steps: a pair that differs in nothing else.
     pool = [s for s in queue if s.wave == "random_pool"]
-    assert pool == queue[:12] and [(s.scale_id, s.seed) for s in pool[:3]] == [("8m", seeds[0])] * 3
-    assert [s.objective for s in pool] == list(knee.OBJECTIVES) * 4 and {s.scale_id for s in pool} == {"2m", "8m"}
+    assert pool == queue[:15] and [(s.scale_id, s.seed) for s in pool[:3]] == [("8m", seeds[0])] * 3
+    assert [s.objective for s in pool] == list(knee.OBJECTIVES) * 5 and {s.scale_id for s in pool} == {"2m", "8m", "0.5m"}
     assert all(s.random_pool_tokens == round(1.6 * s.target_p_total) for s in pool)
-    paired, control = pool[6:9], pool[9:]
+    paired, control = pool[9:12], pool[12:]
     assert [s.run_id for s in control] == [f"knee_random_pool_{o}_2m_warmup2000_seed{seeds[1]}" for o in knee.OBJECTIVES]
     assert [(s.epochs, s.warmup_steps) for s in paired] == [(600, 250), (600, 250), (2000, 250)]
     for own, other in zip(paired, control):
@@ -491,14 +512,15 @@ def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tm
 
     # Capacities under the core grid for AR, whose knee fell below it: both corpora and both seeds, next.
     low = [s for s in queue if s.wave == "low_capacity"]
-    assert low == queue[12:20] and {s.objective for s in low} == {"ar"} and all(s.world_size == 1 and s.epochs == 150 for s in low)
+    assert len(low) == 16 and {s.objective for s in low} == {"ar"} and all(s.world_size == 1 and s.epochs == 150 for s in low)
     assert {(s.m_superfamilies, s.scale_id, s.seed) for s in low} == {(m, x, seed) for m in (512, 2048) for x in ("0.0125m", "0.025m") for seed in seeds}
     assert len(knee.build_knee_queue(design, m_superfamilies=512)) == len(queue) - sum(s.m_superfamilies == 2048 for s in queue)
 
     common_epochs = (2, 5, 14, 25, 40, 60, 80, 100, 150)
     for s in queue:  # one schedule; only the horizon differs, and every horizon shares the common readout epochs
-        assert (s.optimizer, s.global_batch_size) == ("muon", 512) and (s.warmup_steps == 250 or s in control)
-        if s.nested_d_tokens or s in pool[6:]:
+        assert s.optimizer == "muon" and (s.global_batch_size == 512) == (s.wave != "batch_size_clock")
+        assert s.warmup_steps == 250 or s in control
+        if s.nested_d_tokens or s.source_d_tokens or s.wave in ("supply_at_knee_capacity", "batch_size_clock") or s in pool[6:]:
             continue
         extended = s.objective == "mdm" and s.target_p_total <= 35_000_000
         assert s.epochs == (400 if extended else 150) and s.trajectory_epochs[:9] == common_epochs
@@ -515,13 +537,17 @@ def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tm
 
     # Config B runs wherever the reference configuration runs MLM-15% on the first corpus and on the random
     # pool, under its own run ids; a reference spec is written as before the sweep held a second configuration.
+    # The at-knee pool capacities are the exception: they read supply against capacity on one pool, which is a
+    # measurement of the reference configuration and not a comparison of the two.
     compared = [s for s in queue if s.wave == "supply_configuration_b"]
     assert compared == [s for s in queue if s.config_id == CONFIG_B_ID] and {s.objective for s in compared} == {"mlm_15"}
     cells = {(s.corpus, s.m_superfamilies, s.scale_id, s.seed, s.random_pool_tokens, s.world_size, s.epochs) for s in compared}
-    assert len(cells) == len(compared) == 19 and cells == {
+    # Twenty, not nineteen: the pool's third capacity gives configuration B a pool arm at 0.5m as well.
+    assert len(cells) == len(compared) == 20 and cells == {
         (s.corpus, s.m_superfamilies, s.scale_id, s.seed, s.random_pool_tokens, s.world_size, s.epochs)
         for s in reference
         if s.objective == "mlm_15" and s.m_superfamilies in (0, 512) and s.epochs == design["epochs"]  # the first corpus's horizon
+        and s.wave != "supply_at_knee_capacity"
     }
     assert compared[0].run_id == "knee_random_pool_mlm_15_engram2x_8m_seed20261209" and compared[-1].run_id == "knee_m512_mlm_15_engram2x_150m_seed20261219"
     assert all(("config_id" in item) == (item["wave"] == "supply_configuration_b") for item in doc["specs"])
@@ -537,11 +563,11 @@ def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tm
     nested = [s for s in queue if s.nested_d_tokens]
     assert {s.nested_d_tokens for s in nested} == {3_000_000} and {s.m_superfamilies for s in nested} == {512}
     headline, long_horizon = ([s for s in nested if s.wave == wave] for wave in ("nested_corpus", "nested_long_horizon"))
-    assert headline == queue[20:54] and nested == headline + long_horizon and headline[0].run_id == "knee_m512_d3m_ar_0p0125m_seed20261209"
+    assert len(headline) == 34 and nested == headline + long_horizon and headline[0].run_id == "knee_m512_d3m_ar_0p0125m_seed20261209"
     single_gpu = ("0.025m", "0.1m", "0.5m", "1m", "2m", "4m", "8m")
     for objective, wave, extra, epochs in (("ar", headline, "0.0125m", 600), ("mlm_15", headline, "0.0125m", 600), ("mdm", long_horizon, "16m", 2000)):
         curve = [s for s in wave if s.objective == objective]
-        assert {(s.scale_id, s.seed) for s in curve if s.world_size == 1} == {(x, seed) for x in {*single_gpu, extra} - {"16m"} for seed in seeds}
+        assert {(s.scale_id, s.seed) for s in curve if s.world_size == 1} == {(x, seed) for x in {*single_gpu, extra} - {"16m"} for seed in base_seeds}
         assert {(s.scale_id, s.seed) for s in curve if s.world_size == 8} == {(x, seeds[0]) for x in {"35m", extra} - {"0.0125m"}}
         assert all(s.epochs == epochs and set(common_epochs) < set(s.trajectory_epochs) for s in curve)
         assert all({4 * e for e in common_epochs if e >= 14 and e != 80} <= set(s.trajectory_epochs) for s in curve)
@@ -549,11 +575,15 @@ def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tm
     assert all({880, 1200, 1600} < set(s.trajectory_epochs) for s in long_horizon)  # four times the first corpus's extended readouts
     assert all(("nested_d_tokens" in item) == (item["wave"] in ("nested_corpus", "nested_long_horizon")) for item in doc["specs"])
     waves = list(dict.fromkeys(s.wave for s in queue))
-    assert waves[:5] == ["random_pool", "low_capacity", "nested_corpus", "core", "nested_long_horizon"] and waves == design["wave_order"]
+    assert waves[:5] == ["random_pool", "low_capacity", "second_corpus", "replication", "depth_matched_corpus"]
+    assert waves == design["wave_order"]
 
 
 def test_queue_rebuild_adds_specs_drops_them_on_request_and_never_alters_one(tmp_path: Path) -> None:
     design = knee.load_knee_design()
+    pool_design = design["random_pool"]
+    at_knee, clock_batch = pool_design["at_knee_capacities"], pool_design["batch_size_clock"]
+    depth_design = design["depth_matched_corpus"]
     queue_json = tmp_path / "queue.json"
     first = knee.build_knee_queue({**design, "replication": []}, m_superfamilies=512, second_corpus_m=2048)
     knee.write_knee_queue(first, queue_json, design=design)
@@ -584,10 +614,235 @@ def test_queue_rebuild_adds_specs_drops_them_on_request_and_never_alters_one(tmp
         {"wave_order": design["wave_order"][:-1]},
         {"replication": [{**design["replication"][0], "m_superfamilies": 1024}]},
         {"supply_clock": {**design["supply_clock"], "reference_set": "uncited"}},
+        {"source_corpus": {**design["source_corpus"], "scales": {"nonesuch": ["2m"]}}},
+        # One pool serves every at-knee capacity, so a capacity above the pool's own scale would be read on a
+        # pool holding less content per parameter than its supply, and that ceiling would look like a knee.
+        {"random_pool": {**pool_design, "at_knee_capacities": {**at_knee, "scales": {"ar": ["35m"]}}}},
+        {"random_pool": {**pool_design, "at_knee_capacities": {**at_knee, "pool_of_scale": "150m"}}},
+        {"random_pool": {**pool_design, "batch_size_clock": {**clock_batch, "pin_learning_rate_to_batch_size": 1024}}},
+        {"random_pool": {**pool_design, "batch_size_clock": {**clock_batch, "global_batch_sizes": [512]}}},
+        # The depth-matched corpus answers its question only while its residues per superfamily are the compact
+        # corpus's, and it is read out on a holdout only the design's own family counts have.
+        {"depth_matched_corpus": {**depth_design, "target_d_tokens": 24_000_000}},
+        {"depth_matched_corpus": {**depth_design, "m_superfamilies": 1024}},
+        {"depth_matched_corpus": {**depth_design, "scales": {"nonesuch": ["2m"]}}},
+        {"low_capacity_extra_seeds": [design["seeds"][1], 20261249]},
     ):
         (tmp_path / "design.json").write_text(json.dumps({**design, **broken}), encoding="utf-8")
-        with pytest.raises(ValueError, match="wave_order|replication entry|reference_set"):
+        with pytest.raises(
+            ValueError,
+            match="wave_order|replication entry|reference_set|objectives outside|sized for|random-pool scales|batch no"
+            "|repeats the sweep|residues per superfamily|not a corpus of the design|repeats the design's own seeds",
+        ):
             knee.load_knee_design(tmp_path / "design.json")
+
+
+def test_new_waves_carry_their_own_bundle_pool_and_learning_rate(tmp_path: Path, compact_bundle: ProspectiveNaturalBundle) -> None:
+    """The source corpus, the at-knee pool capacities and the batch-size triple, and what each needs to run."""
+    design = knee.load_knee_design()
+    queue = knee.build_knee_queue(design, m_superfamilies=512, second_corpus_m=2048)
+    waves = ("source_corpus", "depth_matched_corpus", "supply_at_knee_capacity", "batch_size_clock")
+    by_wave = {wave: [s for s in queue if s.wave == wave] for wave in waves}
+
+    # The source corpus: the bundle the compact one was cut from, its own short horizon, and its D in the run id.
+    source = by_wave["source_corpus"]
+    assert {s.source_d_tokens for s in source} == {64_000_000} and {s.objective for s in source} == {"ar"}
+    assert all(s.epochs == 25 and s.trajectory_epochs == (2, 5, 14, 25) and s.m_superfamilies == 512 for s in source)
+    assert source[0].run_id == "knee_m512_d64m_ar_0p05m_seed20261209"
+    # 35M needs eight GPUs, so the per-rank footprint rule gives it one seed where the rest get two.
+    assert [s.scale_id for s in source if s.world_size == 8] == ["35m"]
+    assert all(not s.nested_d_tokens for s in source) and {"source_d_tokens" in s.to_dict() for s in source} == {True}
+
+    # The depth-matched corpus: the second corpus's family count at four times the data, so its residues per
+    # superfamily are the compact corpus's and a family-count offset read against that corpus varies family
+    # count alone. Its 38 epochs are the compact corpus's 150 in optimizer steps, and the two capacities the
+    # offset is read at carry the extra seeds.
+    depth, corpus = by_wave["depth_matched_corpus"], design["corpus"]
+    assert {s.source_d_tokens for s in depth} == {48_000_000} and {s.m_superfamilies for s in depth} == {2048}
+    assert 48_000_000 / 2048 == corpus["target_d_tokens"] / corpus["m_superfamilies"]
+    assert all(s.epochs == 38 and s.trajectory_epochs[-1] == 38 and s.world_size == 1 for s in depth)
+    assert abs(math.log(38 * 48_000_000 / (150 * 12_000_000))) < knee.STEP_MATCH_TOLERANCE
+    assert depth[0].run_id == "knee_m2048_d48m_ar_0p0125m_seed20261209"
+    extra = [int(x) for x in design["low_capacity_extra_seeds"]]
+    assert {s.scale_id for s in depth if s.seed in extra} == {x for v in design["low_capacity_scales"].values() for x in v}
+    assert {s.scale_id for s in depth} == {"0.0125m", "0.025m", "0.05m", "0.1m"} and len(depth) == 12
+    assert not any(s.wave == "depth_matched_corpus" for s in knee.build_knee_queue(design, m_superfamilies=512))
+
+    # Every at-knee capacity is read on one pool, and that pool is sized for the largest of them, so the pool's
+    # own content per parameter never caps the supply it is meant to measure.
+    at_knee = by_wave["supply_at_knee_capacity"]
+    pool_tokens = knee.random_pool_tokens(design, design["random_pool"]["at_knee_capacities"]["pool_of_scale"])
+    assert {s.random_pool_tokens for s in at_knee} == {pool_tokens} and {s.m_superfamilies for s in at_knee} == {0}
+    assert all(s.target_p_total * design["random_pool"]["tokens_per_param"] <= pool_tokens for s in at_knee)
+    assert [s.target_p_total for s in at_knee] == sorted(s.target_p_total for s in at_knee)
+    assert at_knee[0].run_id == "knee_random_pool_ar_0p1m_on_8m_pool_seed20261209"
+
+    # The batch triple: two legs against the random-pool run of the same capacity, one at the rate its own batch
+    # earns and one pinned to that run's batch, so the batch moves and the learning rate does not.
+    clock = by_wave["batch_size_clock"]
+    assert [s.peak_lr_from_batch_size for s in clock] == [0, 512] and {s.global_batch_size for s in clock} == {2048}
+    assert {(s.objective, s.scale_id, s.seed) for s in clock} == {("ar", "8m", design["seeds"][0])}
+    assert "peak_lr_from_batch_size" not in clock[0].to_dict() and clock[1].to_dict()["peak_lr_from_batch_size"] == 512
+    assert knee.KneeRunSpec.from_dict(clock[1].to_dict()) == clock[1]
+    with pytest.raises(ValueError, match="peak_lr_from_batch_size must be a batch size"):
+        _spec("ar", peak_lr_from_batch_size=-1)
+
+    # The pin reaches the optimizer: the same run under a pinned batch trains at the pinned batch's peak rate.
+    pool_spec = _spec(
+        "ar",
+        run_id="knee_random_pool_ar_tiny_seed3",
+        wave="random_pool",
+        corpus=knee.CORPUS_RANDOM_POOL,
+        m_superfamilies=0,
+        random_pool_tokens=8 * knee.RANDOM_POOL_SEQ_LEN,
+        global_batch_size=4,
+        epochs=1,
+        trajectory_epochs=(1,),
+    )
+    own = knee.execute_knee_run(pool_spec, tmp_path / "own", device="cpu")
+    pinned_spec = replace(pool_spec, run_id="knee_random_pool_ar_tiny_pinned_seed3", peak_lr_from_batch_size=1024)
+    pinned = knee.execute_knee_run(pinned_spec, tmp_path / "pinned", device="cpu")
+    assert own["optimizer_meta"]["peak_lr"] < pinned["optimizer_meta"]["peak_lr"]
+    # compute_peak_lr scales with the square root of the batch and clamps the scale to [0.5x, 2.0x] of the base
+    # rate, so a pinned run takes the clamped ratio and not the raw square root. Both ends clamp at batch 4
+    # against 1024, giving exactly fourfold; the sweep's own arms, 512 against 2048, differ by 1.414x because
+    # the clamp also truncates the larger batch's conventional scaling.
+    assert pinned["optimizer_meta"]["peak_lr"] == pytest.approx(own["optimizer_meta"]["peak_lr"] * (2.0 / 0.5))
+
+    # A source-corpus spec runs only where the source bundle is: a worker without it leaves the spec alone.
+    knee.write_knee_queue([_spec("ar", source_d_tokens=64_000_000, epochs=1, trajectory_epochs=(1,))], tmp_path / "q.json", design={})
+    argv = ["run-worker", "--queue-json", str(tmp_path / "q.json"), "--out-dir", str(tmp_path / "out")]
+    assert cli_main([*argv, "--bundle-dir", str(compact_bundle.root), "--device", "cpu"]) == 0
+    assert not (tmp_path / "out" / "runs").exists()
+    with pytest.raises(ValueError, match="trains on the nested subsample or on the source corpus, not both"):
+        _spec("ar", nested_d_tokens=3_000_000, source_d_tokens=64_000_000)
+
+
+def test_a_corpus_of_another_size_is_accepted_only_on_the_compact_bundles_held_out_sets(
+    tmp_path: Path, compact_bundle: ProspectiveNaturalBundle
+) -> None:
+    source = knee.load_source_bundle(compact_bundle, tmp_path / "source_bundle")
+    assert int(source.manifest["target_d_tokens"]) > int(compact_bundle.manifest["target_d_tokens"])
+    # The compact training set is nested in the source's, and the held-out sets are byte for byte the same, so a
+    # run on either corpus is read out on one test set.
+    assert compact_bundle.manifest["derived_from"]["source_bundle_manifest_sha256"] == knee.sha256_file(
+        source.root / "bundle_manifest.json"
+    )
+    with pytest.raises(RuntimeError, match="the compact corpus's own, not another size"):
+        knee.load_source_bundle(compact_bundle, compact_bundle.root)
+
+    # The depth-matched corpus is a sibling cut of that same bundle, not the compact corpus's parent: accepted
+    # on the same evidence, that its held-out sets are the compact bundle's, down to the smaller tier's
+    # homologs, which is the holdout a run at the larger family count is also read on.
+    store, _ = load_packed_split_npz(source.splits_dir / f"train_M{M_TIER}.npz")
+    sibling_manifest = knee.subsample_demand_bundle(
+        source.root, tmp_path / "depth_matched", m_tiers=[M_TIER, LARGER_TIER], target_d_tokens=store.total_tokens // 2, seed=9, n_train_eval=12
+    )  # fmt: skip
+    sibling = knee.load_source_bundle(compact_bundle, tmp_path / "depth_matched")
+    assert sibling.manifest["derived_from"] == compact_bundle.manifest["derived_from"]
+    d_tokens = int(sibling_manifest["target_d_tokens"])
+    assert d_tokens != int(compact_bundle.manifest["target_d_tokens"])
+
+    # A worker is given the corpora it holds and leases a spec by the D the spec names, so one lane can run
+    # both; the run reads out on the compact bundle's holdout of the smaller tier.
+    spec = _spec(
+        "ar", run_id=f"knee_m{LARGER_TIER}_d{d_tokens}_ar_tiny_seed3", m_superfamilies=LARGER_TIER,
+        source_d_tokens=d_tokens, epochs=1, trajectory_epochs=(1,),
+    )  # fmt: skip
+    knee.write_knee_queue([spec], tmp_path / "q.json", design={})
+    argv = ["run-worker", "--queue-json", str(tmp_path / "q.json"), "--out-dir", str(tmp_path / "out"), "--device", "cpu"]
+    argv += ["--bundle-dir", str(compact_bundle.root), "--source-bundle-dir", str(tmp_path / "depth_matched")]
+    assert cli_main([*argv, "--source-bundle-dir", str(source.root)]) == 0
+    receipt = json.loads((tmp_path / "out" / "runs" / f"{spec.run_id}.json").read_text(encoding="utf-8"))
+    assert receipt["corpus"]["source_d_tokens"] == d_tokens and receipt["corpus"]["common_holdout_m_superfamilies"] == M_TIER
+    assert receipt["corpus"]["bundle_manifest_sha256"] == knee.sha256_file(sibling.root / "bundle_manifest.json")
+    assert "common_holdout" in receipt["trajectory"][0] and receipt["trajectory"][0]["frozen_probes"] is None
+
+    # Two corpora of one D would make the lease ambiguous, and a corpus cut from another bundle is not this
+    # sweep's corpus at all.
+    with pytest.raises(ValueError, match="are both corpora of D"):
+        knee.run_knee_worker(
+            tmp_path / "q.json", tmp_path / "out2", bundle_dir=compact_bundle.root, device="cpu",
+            source_bundle_dirs=[tmp_path / "depth_matched", tmp_path / "depth_matched"],
+        )  # fmt: skip
+    knee.subsample_demand_bundle(
+        _source_bundle(tmp_path / "elsewhere", seed=13), tmp_path / "unrelated", m_tiers=[M_TIER], target_d_tokens=store.total_tokens // 4, seed=9, n_train_eval=12
+    )  # fmt: skip
+    with pytest.raises(RuntimeError, match="neither the bundle that"):
+        knee.load_source_bundle(compact_bundle, tmp_path / "unrelated")
+
+
+def _row(scale_id: str, p: int, reuse: list[float], individual: float, l_h_minus_cal: float = 0.0, t_f: float = 1.0) -> dict:
+    mean = float(np.mean(reuse))
+    return {
+        "scale_id": scale_id,
+        "n_params_total": p,
+        "delta_h_reuse": mean,
+        "delta_h_reuse_by_seed": reuse,
+        "common_holdout_delta_h_reuse_by_seed": [v + 0.001 for v in reuse],
+        "delta_h_individual": individual,
+        "individual_bits_per_param": 12_000_000.0 * max(0.0, individual) / p,
+        "L_H_cal": LOG2_20 - mean,
+        "L_H": LOG2_20 - mean + l_h_minus_cal,
+        "T_F_star": t_f,
+    }
+
+
+def test_plateau_calibration_and_tier_offset_are_read_from_one_curve() -> None:
+    """A flat top with a resolved lower edge, a collapse above it, and the bias the memorization gap carries."""
+    # Rises out of the noise, then flat to a thousandth, then falls; calibration does nothing until it falls.
+    rows = [
+        _row("0.0125m", 12_500, [0.2988, 0.2980], 0.0042),
+        _row("0.025m", 25_000, [0.3033, 0.3025], 0.0080),
+        _row("0.05m", 50_000, [0.3029, 0.3030], 0.0150),
+        _row("0.1m", 100_000, [0.2952, 0.2952], 0.0260, l_h_minus_cal=0.0012, t_f=1.15),
+        _row("35m", 35_000_000, [0.0576, 0.0576], 0.4328, l_h_minus_cal=2.6004, t_f=14.44),
+    ]
+    flat = knee._plateau(rows)
+    assert flat["best_capacity"] == "0.05m" and flat["n_params_at_smallest_capacity"] == 12_500
+    assert flat["share_at_smallest_capacity"] == pytest.approx(0.2984 / 0.30295, rel=1e-6)
+    resolved = {(s["from"], s["to"]): s["resolved"] for s in flat["steps"]}
+    assert resolved[("0.0125m", "0.025m")] and not resolved[("0.025m", "0.05m")] and resolved[("0.05m", "0.1m")]
+    assert flat["seed_spread_bits_per_res"]["0.05m"] == pytest.approx(0.0001)
+
+    collapse = knee._calibration_by_capacity(rows)
+    assert collapse["0.025m"]["correction_bits_per_res"] == pytest.approx(0.0) and collapse["0.025m"]["fold_temperature"] == 1.0
+    # Above the knee the uncalibrated gain is negative and the correction dwarfs what it leaves behind.
+    assert collapse["35m"]["uncalibrated_bits_per_res"] < -2.0 < 0.0 < collapse["35m"]["correction_over_gain"]
+    assert collapse["35m"]["correction_over_gain"] == pytest.approx(2.6004 / 0.0576, rel=1e-6)
+    assert all(abs(collapse[s]["correction_bits_per_res"]) <= 0.0012 for s in ("0.0125m", "0.025m", "0.05m", "0.1m"))
+
+    # The bias is read only from cells that stored nothing, where a negative gap can be nothing else.
+    stored_nothing = _row("0.1m", 100_000, [0.30, 0.30], -0.001)
+    offset = knee._tier_offset({"mdm": {"curves": {"150": [stored_nothing, rows[1]]}}, "ar": {"curves": {"150": rows}}})
+    assert offset["bits_per_res"] == pytest.approx(-0.001) and offset["n_cells"] == 1 and offset["from_cells"] == ["mdm/0.1m"]
+    assert knee._tier_offset({"ar": {"curves": {"150": rows}}})["bits_per_res"] is None
+
+    supply = {"150": {"individual_bits_per_param_max": 1.0, "individual_bits_per_param_max_at": "0.0125m"}}
+    knee._apply_tier_offset({"ar": {"curves": {"150": rows}, "in_sweep_supply": supply}}, offset, 12_000_000)
+    # Subtracting a negative bias raises the storage read at the knee, and only there.
+    assert supply["150"]["individual_bits_per_param_max_tier_offset_corrected"] == pytest.approx(
+        12_000_000.0 * (0.0042 + 0.001) / 12_500
+    )
+
+
+def test_family_count_offset_is_read_on_the_rising_side_with_every_run_pairing() -> None:
+    """The plateau top is flat, so the two corpora are set side by side below it, where the curve is resolved."""
+    smaller = [_row("0.0125m", 12_500, [0.2988, 0.2980], 0.004), _row("0.05m", 50_000, [0.3029, 0.3030], 0.015)]
+    larger = [_row("0.0125m", 12_500, [0.2998, 0.3009], 0.004), _row("0.05m", 50_000, [0.3100, 0.3101], 0.015)]
+    law = math.log(1.8)  # the published law puts the larger corpus's knee 1.8x higher
+    rising = knee._rising_side_offset(larger, smaller, column="delta_h_reuse_by_seed", law_log_ratio=law)
+    assert rising["at_or_below"] == "0.05m" and set(rising["by_capacity"]) == {"0.0125m", "0.05m"}
+    point = rising["by_capacity"]["0.0125m"]
+    assert point["offset_bits_per_res"] == pytest.approx(0.30035 - 0.2984)
+    assert point["offset_range"] == pytest.approx([0.2998 - 0.2988, 0.3009 - 0.2980])
+    # A knee shifted toward larger capacity reads lower on a rising curve, so a positive offset contradicts it.
+    assert point["n_pairings"] == 4 and point["n_pairings_against_law"] == 4
+    # The same runs on the shared test set: the basis that does not carry the difference between two holdouts.
+    common = knee._rising_side_offset(larger, smaller, column="common_holdout_delta_h_reuse_by_seed", law_log_ratio=law)
+    assert common["by_capacity"]["0.0125m"]["offset_bits_per_res"] == pytest.approx(point["offset_bits_per_res"] + 0.001)
+    # Capacities above the smaller corpus's best are off the rising side and are left out.
+    assert "0.05m" not in knee._rising_side_offset(larger, smaller[:1], column="delta_h_reuse_by_seed", law_log_ratio=law)["by_capacity"]
 
 
 def test_worker_runs_only_specs_of_its_world_size(tmp_path: Path, compact_bundle: ProspectiveNaturalBundle) -> None:
@@ -828,7 +1083,7 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
         individual = 0.02 if early else 0.05 + (0.10 if p > knee_p[objective] else 0.0)
         l_h = LOG2_20 - reuse
         return {
-            "epoch": epoch, "L_F": l_h + 0.08, "L_F_cal": l_h + 0.08, "Delta_cal": 0.0, "L_H": l_h, "L_H_cal": l_h,
+            "epoch": epoch, "L_F": l_h + 0.08, "L_F_cal": l_h + 0.08, "Delta_cal": 0.0, "T_F_star": 1.0, "L_H": l_h, "L_H_cal": l_h,
             "L_T": l_h - individual - 0.03, "L_T_cal": l_h - individual,  # calibration deflates the memorized part
             "delta_h_shared_cal": reuse - 0.08, "delta_h_family": 0.08, "delta_h_reuse": reuse, "delta_h_individual": individual,
             "frozen_probes": {"burial_r2": 0.2, "contact_auroc": 0.6, "contact_p_at_l": 0.1, "contact_p_at_l5": None},
@@ -856,7 +1111,7 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
                 {"objective": objective, "scale_id": scale_id, "seed": 1, "warmup_steps": 250},
                 {"kind": knee.CORPUS_RANDOM_POOL, "realized_d_tokens": 3_200_000},
                 2.0e6,
-                [{"epoch": e, "c_tot_t": c, "c_core_t": c, "L_T": 4.0} for e in (14, 40, 60)],
+                [_pool_point(e, (98 if scale_id == "8m" else 25) * e, c, c) for e in (14, 40, 60)],
             )
 
     second = {"kind": knee.CORPUS_NATURAL, "m_superfamilies": 2048, "realized_d_tokens": 12_000_000}
@@ -867,6 +1122,25 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
             point["common_holdout"] = {"delta_h_reuse": point["delta_h_reuse"]}
             point.update({"delta_h_reuse": point["delta_h_reuse"] - 0.02, "L_H": point["L_H"] + 0.02, "L_H_cal": point["L_H_cal"] + 0.02})
             _receipt("runs", f"knee_m2048_ar_{scale_id}_seed{seed}", {"objective": "ar", "scale_id": scale_id, "seed": seed}, second, p, [point])
+
+    # A cut of the bundle the compact corpus was cut from: the same family count at another size, which is a
+    # corpus of its own and not a further seed of the compact one.
+    source_corpus = {"kind": knee.CORPUS_NATURAL, "m_superfamilies": 512, "source_d_tokens": 64_000_000, "realized_d_tokens": 64_000_000}
+    for scale_id, p in zip(scales, GRID_P):
+        _receipt(
+            "runs", f"knee_m512_d64m_ar_{scale_id}_seed1", {"objective": "ar", "scale_id": scale_id, "seed": 1},
+            source_corpus, p, [_point("ar", p, 14, 0.004)],
+        )  # fmt: skip
+    # The nested subsample holds the second corpus's residues per superfamily, and four times its epochs are
+    # that corpus's optimizer steps: 14 epochs of 12M residues are 56 of 3M.
+    nested_corpus = {"kind": knee.CORPUS_NATURAL, "m_superfamilies": 512, "nested_d_tokens": 3_000_000, "realized_d_tokens": 3_000_000}
+    for scale_id, p in zip(scales, GRID_P):
+        for seed, offset in ((1, 0.001), (2, -0.001)):
+            point = _point("ar", p, 56, offset, knee_shift=1.8)
+            _receipt(
+                "runs", f"knee_m512_d3m_ar_{scale_id}_seed{seed}", {"objective": "ar", "scale_id": scale_id, "seed": seed},
+                nested_corpus, p, [point],
+            )  # fmt: skip
 
     root = tmp_path / "checkout"
     law = {"K_shared_bits": 28_527_267.0, "alpha_hat": 0.77537, "M_full": 4096, "K_spec_full_bits": 158_744.0 * 4096**0.77537}
@@ -906,7 +1180,8 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     assert cli_main(argv + ["--analysis-json", str(tmp_path / "analysis.json"), "--bootstrap-draws", "200"]) == 0
     result = json.loads((tmp_path / "analysis.json").read_text(encoding="utf-8"))
     assert (tmp_path / "analysis.json.sha256").is_file()
-    assert result["inputs"]["n_receipts_complete"] == 48 and result["inputs"]["n_receipts_running"] == 6
+    # 66: the six-capacity grid at three objectives and two seeds, plus the 64M cut and the nested subsample.
+    assert result["inputs"]["n_receipts_complete"] == 66 and result["inputs"]["n_receipts_running"] == 6
 
     corpus = result["corpora"]["m512"]
     for objective in knee.OBJECTIVES:
@@ -977,8 +1252,30 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     separate = corpus["alignment"]["60"]["bend_center"]  # the fallback: the bend centres the curves have of their own
     assert sorted(separate["knee_p"]) == ["mdm", "mlm_15"] and separate["knee_ratio"] == {"mdm/mlm_15": pytest.approx(3.0, rel=0.05)}
 
-    # The second corpus has one objective so far: no objective ratio to average yet.
+    # The second corpus has one objective so far: no objective ratio to average yet, and only the corpora of
+    # the first one's size are averaged at all.
     assert result["objective_knee_ratios_across_corpora"] == {"corpora": ["m512", "m2048"], "by_epoch": {}}
+
+    # Each size is its own corpus: the 64M cut never joins the compact corpus's curve as a further seed.
+    assert sorted(result["corpora"]) == ["m2048", "m512", "m512_d3m", "m512_d64m"]
+    compact, cut = (result["corpora"][k]["objectives"]["ar"]["curves"]["14"] for k in ("m512", "m512_d64m"))
+    assert [len(r["delta_h_reuse_by_seed"]) for r in compact] == [2] * 6 and [len(r["delta_h_reuse_by_seed"]) for r in cut] == [1] * 6
+    assert result["corpora"]["m512_d64m"]["d_tokens"] == 64_000_000 and result["corpora"]["m512"]["d_tokens"] == 12_000_000
+
+    # The family count moved with the depth held: the law predicts the same ratio as at one size, while a
+    # demand proportional to the corpus size predicts the four times the matched-depth pair differs by.
+    depth = result["cross_corpus"]["m2048_against_m512_d3m_at_matched_depth"]
+    assert depth["kind"] == "depth_matched" and depth["pair"] == "m2048/m512_d3m"
+    at_one_size = result["cross_corpus"]["m2048_against_m512"]["predictions"]["sizing_law_log_ratio"]
+    assert depth["predictions"]["sizing_law_log_ratio"] == pytest.approx(at_one_size)
+    assert depth["predictions"]["b_corpus_proportional_log_ratio"] == pytest.approx(math.log(4.0))
+    assert depth["predictions"]["residues_per_superfamily"] == pytest.approx({"m2048": 12e6 / 2048, "m512_d3m": 3e6 / 512})
+    at = depth["objectives"]["ar"]["14"]["read_at_epoch"]
+    assert at == {"m2048": 14, "m512_d3m": 56}  # equal residues seen, which is equal optimizer steps
+    # The joint fit over a pair is the machinery the one-size pair exercises above. What is new here is that the
+    # pair is formed at all and read where optimizer steps match, so this asserts the ratio is offered for the
+    # pair rather than a fitted value these curves were not built to resolve.
+    assert "m2048/m512_d3m" in depth["objectives"]["ar"]["14"]["own_holdouts"]["shared_shape_fit"]["log_knee_ratio"]
 
     # The second corpus against the first, per objective: one fit gives where it bends and how high.
     cross = result["cross_corpus"]["m2048_against_m512"]
@@ -987,7 +1284,7 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     assert predictions["K_reuse_published_over_d_bits_per_res"] == pytest.approx({"m512": k_reuse[512] / 12e6, "m2048": k_reuse[2048] / 12e6})
     assert predictions["K_reuse_published_over_d_bits_per_res"]["m2048"] > predictions["available_bits_per_res"] == pytest.approx(LOG2_20)
     assert list(cross["objectives"]) == ["ar"] and list(cross["objectives"]["ar"]) == ["14"]
-    common, own = (cross["objectives"]["ar"]["14"][basis] for basis in ("common_holdout", "own_holdouts"))
+    common, own = (cross["objectives"]["ar"]["14"][basis]["shared_shape_fit"] for basis in ("common_holdout", "own_holdouts"))
     for fit in (common, own):
         assert fit["curves"] == ["m2048", "m512"] and fit["collapse"]["shapes_differ"] is False
         assert math.exp(fit["log_knee_ratio"]["m2048/m512"]["value"]) == pytest.approx(1.8, rel=1e-3)
@@ -1004,8 +1301,8 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     reading = "\n".join(result["reading"])
     assert "would be 7.26 and 4.05 bits/res against 4.32 bits/res available in a residue at all" in reading
     assert (
-        "m2048_against_m512, ar, epoch 14, common_holdout: knee ratio x1.8 (95% interval x1.58 to x1.93; covers x1.8); level ratio x1 "
-        "(95% interval x0.996 to x1; covers x1). Along the m512 rise in log P a knee x1.8 higher raises the level by x1.08"
+        "m2048_against_m512, ar, epoch 14, common_holdout: knee ratio x1.8 (95% interval x1.6 to x1.95; covers x1.8); level ratio x1 "
+        "(95% interval x0.995 to x1.01; covers x1). Along the m512 rise in log P a knee x1.8 higher raises the level by x1.08"
     ) in reading
     assert "m512 ar, epoch 60, 6 capacities: held-out reusable gain has no bend centre (bend_not_resolved). It peaks at P = 1M" in reading
     assert "m512, epoch 60, bend_center: knees (mlm_15 5.06M, mdm 15.6M; none for ar bend_not_resolved) span 3.1x in raw P." in reading
@@ -1025,7 +1322,10 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     assert (unturned["relation"], unturned["p"], unturned["p_interval_95"]) == ("above", GRID_P[-1], None)
     assert measured["mdm"]["40"]["interior_maximum"]["by_supply_source"]["random_pool/8m/epoch_40"]["reuse_factor"] is None  # zero supply
     assert set(measured["mlm_15"]["60"]) == {"interior_maximum", "bend_center"} and measured["mlm_15"]["60"]["bend_center"]["relation"] == "equal"
-    assert "m512: demand is measured at the knee, K = c(t) P*. B_corpus = D * delta_h_reuse is the corpus's cumulative saved traffic" in reading
+    # The load-bearing clauses: K at the knee measures what was stored rather than forecasting a requirement,
+    # and the corpus's saved traffic is not a demand. Softening either is what the assertion exists to catch.
+    assert "m512: K at the knee, K = c(t) P*, is realized individual storage and not a predicted requirement." in reading
+    assert "B_corpus = D * delta_h_reuse is the corpus's cumulative saved traffic and no demand" in reading
     assert "m512 ar, epoch 40, over-capacity maximum: P* = 1M (95% interval 0.93M to 1.08M; a maximum inside the grid in 100% of draws)" in reading
     assert "K = 3 Mbit and reuse factor = 1.57 by random_pool/2m/epoch_40" in reading and "no demand read (zero supply measured) by random_pool/8m/epoch_40" in reading
     assert "m512 mlm_15, epoch 60, over-capacity maximum: P* > 150M; K > 1440 Mbit and reuse factor < 0.00292 by in_sweep" in reading
@@ -1079,16 +1379,35 @@ def test_supply_clock_states_both_clocks_before_the_pool_and_reads_it_against_th
     assert clock["predicted"]["60"] == pytest.approx({"passes": _c(25 * 60), "steps": _c(98 * 60)})
     assert clock["predicted"]["150"] == {"passes": pytest.approx(_c(25 * 150)), "steps": None}  # past the receipt's cooldown
     assert block["objectives"]["ar"] == {
-        "reference": None, "predicted": {}, "separating_epoch": None, "measured": {}, "against_step_matched_pool": {}, "warmup_control": None,
+        "reference": None, "predicted": {}, "separating_epoch": None, "measured": {}, "against_step_matched_pool": {},
+        "warmup_control": None, "onset_epoch_by_pool": {}, "last_epoch_by_pool": {},
     }  # fmt: skip
 
-    def _pool(run_id: str, scale_id: str, seed: int, warmup: int, epochs: tuple[int, ...], steps_per_epoch: int, delay: int = 0) -> None:
+    def _pool(
+        run_id: str, scale_id: str, seed: int, warmup: int, epochs: tuple[int, ...], steps_per_epoch: int, delay: int = 0,
+        objective: str = "mlm_15", bits_per_param: float | None = None, accuracy: float = 0.0505,
+    ) -> None:  # fmt: skip
+        pool_tokens, params, readout, draws = 3_200_000, 2_000_000, 1_048_576, 16
+        scored = {"ar": readout, "mlm_15": round(0.15 * readout * draws), "mdm": round(0.5 * readout * draws)}[objective]
+        split = {
+            "n_masked_positions_evaluated" if objective == "mlm_15" else "n_positions_scored": scored,
+            "total_residues": readout, "token_accuracy": accuracy,
+        }  # fmt: skip
+        trajectory = []
+        for e in epochs:
+            c_tot = _c(steps_per_epoch * max(e - delay, 1)) if bits_per_param is None else bits_per_param
+            trajectory.append({
+                "epoch": e, "global_step": steps_per_epoch * e, "c_tot_t": c_tot, "c_core_t": 0.0, "L_T": 4.0,
+                "H_ref": LOG2_20, "H_t": LOG2_20 - c_tot * params / pool_tokens, "memorized_bits": c_tot * params,
+                "splits": {"train": split},
+            })  # fmt: skip
         doc = {
             "schema": knee.RUN_RECEIPT_SCHEMA, "status": "complete", "run_id": run_id,
-            "run_spec": {"objective": "mlm_15", "scale_id": scale_id, "seed": seed, "warmup_steps": warmup},
-            "corpus": {"kind": knee.CORPUS_RANDOM_POOL, "realized_d_tokens": 3_200_000},
-            "parameter_counts": {"n_params_total": 2_000_000},
-            "trajectory": [{"epoch": e, "c_tot_t": _c(steps_per_epoch * max(e - delay, 1)), "c_core_t": 0.0, "L_T": 4.0} for e in epochs],
+            "run_spec": {"objective": objective, "scale_id": scale_id, "seed": seed, "warmup_steps": warmup, "eval_draws": draws},
+            "corpus": {"kind": knee.CORPUS_RANDOM_POOL, "realized_d_tokens": pool_tokens},
+            "architecture_meta": {"output_vocab_size": 20},
+            "parameter_counts": {"n_params_total": params},
+            "trajectory": trajectory,
         }  # fmt: skip
         knee.write_json_with_sha256(out / "runs" / f"{run_id}.json", doc)
 
@@ -1097,6 +1416,10 @@ def test_supply_clock_states_both_clocks_before_the_pool_and_reads_it_against_th
     _pool("knee_random_pool_mlm_15_2m_seed1", "2m", 1, 250, first_corpus, 25)
     _pool("knee_random_pool_mlm_15_2m_seed2", "2m", 2, 250, nested, 25)
     _pool("knee_random_pool_mlm_15_2m_warmup2000_seed2", "2m", 2, 2000, nested, 25, delay=70)
+    # The other two objectives on the step-matched pool: ar stores most of all, and mdm scores more of every
+    # pass than mlm_15 and stores nothing over the same optimizer steps.
+    _pool("knee_random_pool_ar_2m_seed1", "2m", 1, 250, first_corpus, 25, objective="ar", bits_per_param=2.3, accuracy=0.3851)
+    _pool("knee_random_pool_mdm_2m_seed1", "2m", 1, 250, nested, 25, objective="mdm", bits_per_param=0.0)
     result = _analysis()
     clock = result["supply_clock"]["objectives"]["mlm_15"]
     assert clock["predicted"] == block["objectives"]["mlm_15"]["predicted"]  # the receipts do not move what was predicted
@@ -1110,8 +1433,51 @@ def test_supply_clock_states_both_clocks_before_the_pool_and_reads_it_against_th
     assert result["supply"]["random_pool"]["mlm_15"]["2m"]["n_runs_by_epoch"]["600"] == 1
     control = clock["warmup_control"]
     assert (control["scale_id"], control["seed"]) == ("2m", 2) and control["onset_epoch"] == {"250": 80, "2000": 150, "reference": 100}
+    # What each objective scores per pass, in closed form and as its own readouts scored it, and what that
+    # correction does and does not account for.
+    scored = result["supply_clock"]["scored_fraction_per_pass"]
+    assert scored["ar"] == {"closed_form": 1.0, "measured_at_readout": pytest.approx(1.0), "n_readouts": 9, "passes_per_ar_pass": 1.0}
+    assert scored["mlm_15"]["closed_form"] == 0.15 and scored["mlm_15"]["measured_at_readout"] == pytest.approx(0.15)
+    assert scored["mdm"]["closed_form"] == 0.5 and scored["mdm"]["measured_at_readout"] == pytest.approx(0.5)
+    assert [scored[o]["passes_per_ar_pass"] for o in ("mlm_15", "mdm")] == pytest.approx([1 / 0.15, 2.0])
+    held = result["supply_clock"]["storage_against_scored_fraction"]
+    assert held["scale_id"] == "2m" and held["inversions"] == [["mdm", "mlm_15"]]
+    mdm, mlm = held["by_objective"]["mdm"], held["by_objective"]["mlm_15"]
+    assert (mdm["bits_per_param"], mdm["train_token_accuracy"]) == (0.0, 0.0505)
+    assert mdm["chance_token_accuracy"] == pytest.approx(0.05)
+    # The run read is the longest horizon at the sweep's own warmup, so the control pair is never the one read.
+    assert mdm["optimizer_steps"] == mlm["optimizer_steps"] == 25 * 600 and mlm["bits_per_param"] == pytest.approx(_c(15_000))
+    assert mdm["readout_bits_per_res_below_uniform"] == 0.0 and mlm["readout_bits_per_res_below_uniform"] > 0.0
+
+    # A shorter horizon is not an inversion: the objective that stored less must have had at least the steps.
+    short = knee._storage_against_scored_fraction(
+        [
+            {"run_spec": {"objective": o, "scale_id": "2m", "warmup_steps": 250}, "architecture_meta": {"output_vocab_size": 20},
+             "trajectory": [{"epoch": e, "global_step": s, "c_tot_t": c, "memorized_bits": c, "H_ref": LOG2_20, "H_t": LOG2_20, "splits": {}}]}
+            for o, e, s, c in (("mdm", 150, 3_750, 0.0), ("mlm_15", 600, 15_000, 0.5))
+        ],
+        "2m",
+        scored,
+        warmup_steps=250,
+    )  # fmt: skip
+    assert short["inversions"] == [] and short["by_objective"]["mdm"]["train_token_accuracy"] is None
+
     reading = "\n".join(result["reading"])
     assert "Stated on 2026-12-10, before the pool ran." in reading and "  If it follows steps: the 8M pool holds" in reading
+    assert (
+        "  Passes and optimizer steps both count update opportunities and neither counts what the objective scores. "
+        "Scored fraction of a pass's residues, in closed form: ar 1.000 (the readouts scored 1.000 over 9), "
+        "mlm_15 0.150 (the readouts scored 0.150 over 46), mdm 0.500 (the readouts scored 0.500 over 14). "
+        "Equalizing scored residues puts 6.7 mlm_15, 2.0 mdm passes to one ar pass."
+    ) in reading
+    assert "mdm scores a larger fraction of every pass than mlm_15 and has stored less after at least as many optimizer steps" in reading
+    assert "or its readout may not see what it wrote. Training-set token accuracy is an argmax measurement" in reading
+    assert "mdm scores 0.500 and holds 0.0000 bits/param at training-set token accuracy 0.0505 against 0.0500 by chance" in reading
+    assert (
+        "  mlm_15, 8m pool against 2m: one objective on both sides at the same tokens per parameter, batch and warmup "
+        "steps, so the scored fraction and what a pass can address are identical across the comparison and neither of "
+        "them can explain the gap between the two capacities."
+    ) in reading
     assert "mlm_15, 8m pool at 98 steps per epoch against toy at 25 (batch 2048, 2000 warmup steps)" in reading
     assert "60: 0.036 / 0.310" in reading and "150: 0.220 / beyond the receipt; they differ by 0.05 bits/param from epoch 25." in reading
     assert "60: 0.310 (steps)" in reading and "nearer steps at 5 and nearer passes at 0 of the 5 readouts since the clocks separate." in reading
@@ -1122,10 +1488,38 @@ def test_supply_clock_states_both_clocks_before_the_pool_and_reads_it_against_th
     assert "mlm_15, 2m pool, a warmup of 250 against 2000 steps: reaches 0.05 bits/param at epoch 80 against epoch 150; the reference receipt at epoch 100." in reading
 
 
+def test_corpus_pairs_name_the_comparison_each_pair_of_corpora_supports() -> None:
+    """One size at two family counts, one depth at two family counts, and one family count at two sizes."""
+    corpora = {
+        "m512": {"m_superfamilies": 512, "d_tokens": 11_999_400},  # realized sizes, a sequence short of the target
+        "m2048": {"m_superfamilies": 2048, "d_tokens": 12_000_300},
+        "m512_d3m": {"m_superfamilies": 512, "d_tokens": 3_000_100},
+        "m512_d64m": {"m_superfamilies": 512, "d_tokens": 64_000_000},
+        "m2048_d48m": {"m_superfamilies": 2048, "d_tokens": 48_000_000},
+    }
+    pairs = {(larger, smaller): kind for larger, smaller, kind in knee._corpus_pairs(corpora)}
+    assert pairs == {
+        ("m2048", "m512"): "superfamilies",
+        ("m2048", "m512_d3m"): "depth_matched",
+        ("m2048_d48m", "m512"): "depth_matched",
+        ("m512", "m512_d3m"): "corpus_size",
+        ("m512_d64m", "m512"): "corpus_size",
+        ("m512_d64m", "m512_d3m"): "corpus_size",
+        ("m2048_d48m", "m2048"): "corpus_size",
+    }
+    # 3M at 512 families holds the residues per superfamily of 12M at 2048, and 48M at 2048 those of 12M at 512:
+    # the two depths at which the family count can be moved on its own.
+    for larger, smaller in (("m2048", "m512_d3m"), ("m2048_d48m", "m512")):
+        depth = [corpora[k]["d_tokens"] / corpora[k]["m_superfamilies"] for k in (larger, smaller)]
+        assert depth[0] == pytest.approx(depth[1], rel=1e-3)
+    # Neither matched in size nor in depth is no comparison, and no corpus is its own pair.
+    assert ("m2048_d48m", "m512_d64m") not in pairs and not [pair for pair in pairs if pair[0] == pair[1]]
+
+
 def test_objective_knee_ratios_are_averaged_over_corpora_and_their_difference_is_tested() -> None:
     source = "random_pool/2m/epoch_14"
 
-    def _corpus(ratio: float, half_width: float | None, predicted: float | None, **extra: str) -> dict:
+    def _corpus(ratio: float, half_width: float | None, predicted: float | None, **extra: object) -> dict:
         interval = None if half_width is None else [ratio - half_width, ratio + half_width]
         joint = {
             "log_knee_ratio": {"mlm_15/ar": {"value": ratio, "interval_95": interval}, "mdm/ar": {"value": None, "interval_95": None}},
@@ -1133,8 +1527,12 @@ def test_objective_knee_ratios_are_averaged_over_corpora_and_their_difference_is
         }
         return {"shared_shape_fit": {"14": joint}, **extra}
 
-    # The nested corpus, at another horizon in optimizer steps, stays out of the average.
-    corpora = {"m512": _corpus(1.6, 0.3, 1.5), "m512_d3m": _corpus(0.2, 0.1, 1.5, nested_in="m512"), "m2048": _corpus(1.4, 0.4, 1.7)}
+    # A corpus of another size, at another horizon in optimizer steps at one epoch, stays out of the average.
+    corpora = {
+        "m512": _corpus(1.6, 0.3, 1.5, m_superfamilies=512, d_tokens=12_000_000),
+        "m512_d3m": _corpus(0.2, 0.1, 1.5, m_superfamilies=512, d_tokens=3_000_000),
+        "m2048": _corpus(1.4, 0.4, 1.7, m_superfamilies=2048, d_tokens=12_000_000),
+    }
     pooled = knee._objective_knee_ratios_across_corpora(corpora)
     assert pooled["corpora"] == ["m512", "m2048"] and list(pooled["by_epoch"]["14"]) == ["mlm_15/ar"]  # mdm/ar is not read
     entry = pooled["by_epoch"]["14"]["mlm_15/ar"]
@@ -1153,10 +1551,11 @@ def test_objective_knee_ratios_are_averaged_over_corpora_and_their_difference_is
         "m2048/m512 x0.819 (95% interval x0.497 to x1.35; covers x1): the corpora agree."
     )
 
-    corpora["m2048"] = _corpus(0.9, 0.4, None)  # a corpus that bends elsewhere, and a source with no prediction there
+    kinds = {"m_superfamilies": 2048, "d_tokens": 12_000_000}
+    corpora["m2048"] = _corpus(0.9, 0.4, None, **kinds)  # a corpus that bends elsewhere, and a source with no prediction there
     entry = knee._objective_knee_ratios_across_corpora(corpora)["by_epoch"]["14"]["mlm_15/ar"]
     assert entry["corpora_agree"] is False and entry["difference"]["m2048/m512"]["interval_95"][1] < 0.0 and entry["predicted_log_knee_ratio"] == {}
-    corpora["m2048"] = _corpus(1.4, None, 1.7)  # no replicated capacity: values without intervals, and no verdict
+    corpora["m2048"] = _corpus(1.4, None, 1.7, **kinds)  # no replicated capacity: values without intervals, and no verdict
     entry = knee._objective_knee_ratios_across_corpora(corpora)["by_epoch"]["14"]["mlm_15/ar"]
     assert entry["mean"] == {"value": pytest.approx(1.5), "interval_95": None} and entry["corpora_agree"] is None
     assert "no interval to judge whether the corpora agree" in knee._objective_ratio_reading({"corpora": ["m512", "m2048"], "by_epoch": {"14": {"mlm_15/ar": entry}}})[1]
@@ -1192,7 +1591,7 @@ def test_supply_comparison_separates_capacity_expansion_from_write_speed(tmp_pat
         l_h = LOG2_20 - reuse
         return {
             "epoch": epoch, "L_F": l_h + 0.08, "L_F_cal": l_h + 0.08, "L_H": l_h, "L_H_cal": l_h, "L_T": l_h - individual, "L_T_cal": l_h - individual,
-            "Delta_cal": 0.3 if epoch == 100 and p >= 35e6 else 0.0,  # the largest capacities end miscalibrated
+            "Delta_cal": 0.3 if epoch == 100 and p >= 35e6 else 0.0, "T_F_star": 1.0,  # the largest capacities end miscalibrated
             "delta_h_shared_cal": reuse - 0.08, "delta_h_family": 0.08, "delta_h_reuse": reuse, "delta_h_individual": individual, "frozen_probes": None,
         }  # fmt: skip
 
@@ -1202,7 +1601,7 @@ def test_supply_comparison_separates_capacity_expansion_from_write_speed(tmp_pat
             for seed, offset in ((1, 0.001), (2, -0.001))[: 2 if scale_id in ("0.1m", "0.5m", "2m", "8m", "35m", "150m") else 1]:
                 trajectory = [_point(config_id, p, epoch, offset) for epoch in (14, 40, 100)]
                 _receipt(f"knee_m512_mlm_15{tag}_{scale_id}_seed{seed}", config_id, scale_id, seed, natural, p, trajectory)
-        pool = [{"epoch": e, "c_tot_t": c, "c_core_t": c / dense[config_id], "L_T": 4.0} for e, c in supply[config_id].items()]
+        pool = [_pool_point(e, 25 * e, c, c / dense[config_id]) for e, c in supply[config_id].items()]
         _receipt(f"knee_random_pool_mlm_15{tag}_2m_seed1", config_id, "2m", 1, {"kind": knee.CORPUS_RANDOM_POOL, "realized_d_tokens": 3_200_000}, 2.0e6, pool)
 
     # The demand matrix's long calibration of the two configurations: 1.0 and 0.5 bits per total parameter.
@@ -1327,7 +1726,7 @@ def test_corpus_size_pair_is_read_at_equal_epochs_equal_tokens_and_on_the_peaks(
                     reuse = float(_smooth_hinge_curve(np.asarray(p), _knee_p(corpus, epoch), width=0.5)) + offset
                     l_h = LOG2_20 - reuse
                     trajectory.append({
-                        "epoch": epoch, "L_F": l_h + 0.08, "L_F_cal": l_h + 0.08, "Delta_cal": 0.0, "L_H": l_h, "L_H_cal": l_h,
+                        "epoch": epoch, "L_F": l_h + 0.08, "L_F_cal": l_h + 0.08, "Delta_cal": 0.0, "T_F_star": 1.0, "L_H": l_h, "L_H_cal": l_h,
                         "L_T": l_h - individual[epoch], "L_T_cal": l_h - individual[epoch], "delta_h_shared_cal": reuse - 0.08,
                         "delta_h_family": 0.08, "delta_h_reuse": reuse, "delta_h_individual": individual[epoch], "frozen_probes": None,
                     })  # fmt: skip

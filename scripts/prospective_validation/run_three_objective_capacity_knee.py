@@ -2,8 +2,9 @@
 """Three-objective capacity knee: AR, MLM-15% and MDM on one compact natural corpus.
 
 Subcommands:
-  - subsample-bundle  cut an existing fixed-D demand bundle down to the design's D (all superfamilies and
-                      held-out sets kept; optional leak-filtered unseen-fold 3D probe panel)
+  - subsample-bundle  cut an existing fixed-D demand bundle down to the design's D, or with --depth-matched to
+                      the depth-matched corpus's (all superfamilies and held-out sets kept; optional
+                      leak-filtered unseen-fold 3D probe panel)
   - subsample-nested-corpus  cut the design's nested corpus (same superfamilies and held-out sets, fewer
                       residues) out of the compact bundle, into a bundle directory inside it
   - build-queue       write the run queue, its waves in the design's order; over the queue of a running sweep
@@ -54,6 +55,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output-bundle-dir", type=Path, required=True)
     p.add_argument("--probe-panel-dir", type=Path, default=None, help="Directory holding unseen_fold_contacts{_meta.json,.npz}")
     p.add_argument("--with-second-corpus", action="store_true", help="Also cut the design's second M tier")
+    p.add_argument(
+        "--depth-matched",
+        action="store_true",
+        help="Cut the design's depth_matched_corpus instead of the compact one: its D, both M tiers (the smaller one"
+        " carries the holdout the larger is read on) and its own subsample seed",
+    )
 
     p = sub.add_parser("subsample-nested-corpus", help="Nested corpus from the compact bundle")
     p.add_argument("--bundle-dir", type=Path, required=True, help="The compact bundle (output of subsample-bundle)")
@@ -67,6 +74,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--queue-json", type=Path, required=True)
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--bundle-dir", type=Path, required=True)
+    p.add_argument(
+        "--source-bundle-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help="A corpus of another size, verified against the compact bundle (repeatable): the fixed-D bundle the compact"
+        " one was cut from, the depth-matched corpus, or both; without one this worker leaves its specs alone",
+    )
     p.add_argument("--max-runs", type=int, default=None)
     p.add_argument("--device", type=str, default=None)
     p.add_argument("--no-resume", action="store_true")
@@ -103,6 +118,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     design = load_knee_design(args.design_json)
     corpus = design["corpus"]
     second_m = int(corpus["second_corpus_m_superfamilies"]) if getattr(args, "with_second_corpus", False) else None
+    # Which corpus `subsample-bundle` cuts. The depth-matched one keeps both M tiers whatever
+    # `--with-second-corpus` says: it trains on its own tier and is read out on the smaller tier's holdout.
+    cut = (
+        {
+            "m_tiers": sorted({int(corpus["m_superfamilies"]), int(corpus["second_corpus_m_superfamilies"])}),
+            "target_d_tokens": design["depth_matched_corpus"]["target_d_tokens"],
+            "subsample_seed": design["depth_matched_corpus"]["subsample_seed"],
+        }
+        if getattr(args, "depth_matched", False)
+        else {
+            "m_tiers": [int(corpus["m_superfamilies"])] + ([second_m] if second_m is not None else []),
+            "target_d_tokens": corpus["target_d_tokens"],
+            "subsample_seed": corpus["subsample_seed"],
+        }
+    )
     try:
         if args.command in ("subsample-bundle", "subsample-nested-corpus"):
             manifest = (
@@ -111,9 +141,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else subsample_demand_bundle(
                     args.source_bundle_dir,
                     args.output_bundle_dir,
-                    m_tiers=[int(corpus["m_superfamilies"])] + ([second_m] if second_m is not None else []),
-                    target_d_tokens=int(corpus["target_d_tokens"]),
-                    seed=int(corpus["subsample_seed"]),
+                    m_tiers=cut["m_tiers"],
+                    target_d_tokens=int(cut["target_d_tokens"]),
+                    seed=int(cut["subsample_seed"]),
                     n_train_eval=int(corpus["n_train_eval"]),
                     probe_panel_dir=args.probe_panel_dir,
                 )
@@ -136,6 +166,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.queue_json,
                 args.out_dir,
                 bundle_dir=args.bundle_dir,
+                source_bundle_dirs=args.source_bundle_dir,
                 max_runs=args.max_runs,
                 device=args.device,
                 resume=not bool(args.no_resume),
