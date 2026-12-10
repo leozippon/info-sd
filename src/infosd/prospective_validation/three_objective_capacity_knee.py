@@ -150,6 +150,8 @@ WAVES: tuple[str, ...] = (
     "replication",
     "supply_configuration_b",
     "nested_corpus",
+    "low_capacity",
+    "nested_long_horizon",
 )
 # The supply comparison: the reference configuration against the demand matrix's Config B (two thirds of its
 # parameters in sparse Engram tables), both under the one objective Config B is built for.
@@ -306,13 +308,12 @@ class KneeRunSpec:
 
 
 def _horizon(design: Mapping[str, Any], objective: str, target_params: int, nested: bool = False) -> tuple[int, tuple[int, ...]]:
-    """`(epochs, trajectory_epochs)` of one objective and capacity: the default or its extended horizon, or the
-    nested corpus's own."""
-    if nested:
-        return int(design["nested_corpus"]["epochs"]), tuple(int(e) for e in design["nested_corpus"]["trajectory_epochs"])
-    epochs = int(design["epochs"])
-    trajectory = [int(e) for e in design["trajectory_epochs"]]
-    for ext in design.get("extended_horizons", []):
+    """`(epochs, trajectory_epochs)` of one objective and capacity on the first corpus or, `nested`, on its nested
+    subsample: that corpus's default horizon, or the extended one it gives the objective up to a capacity."""
+    base = design["nested_corpus"] if nested else design
+    epochs = int(base["epochs"])
+    trajectory = [int(e) for e in base["trajectory_epochs"]]
+    for ext in base.get("extended_horizons", []):
         if ext["objective"] == objective and int(target_params) <= int(ext["max_target_params"]):
             epochs = int(ext["epochs"])
             trajectory = sorted(set(trajectory) | {int(e) for e in ext["extra_trajectory_epochs"]} | {epochs})
@@ -332,12 +333,17 @@ def build_knee_queue(
     grid (first seed) on a second corpus, the design's `replication` entries (seeds and, per objective,
     tiers on one corpus of this queue; a run another wave already queues is not repeated), and
     `supply_configuration_b`: Config B under `SUPPLY_COMPARISON_OBJECTIVE` wherever the reference configuration
-    runs that objective on the first corpus (random pool; core grid at every seed; half-steps at the first); and
-    `nested_corpus`: every objective on the first corpus's nested subsample, at the capacities and the horizon
-    the design gives that subsample, at every seed where a run takes one GPU and at the first seed otherwise. Within
-    a wave: first seed before second, small capacities first, objectives interleaved, so that every
-    objective's curve fills from the small end. A worker leases only specs of its own world size, so
-    single-GPU and 8-GPU workers drain disjoint parts of one queue.
+    runs that objective on the first corpus (random pool; core grid at every seed; half-steps at the first);
+    `low_capacity`: the design's `low_capacity_scales`, capacities under the core grid for an objective whose
+    knee fell below it, at every seed on every corpus of this queue; and the first corpus's nested subsample,
+    at the capacities and the horizons the design gives it, at every seed where a run takes one GPU and at the
+    first seed otherwise: `nested_corpus` for the objectives on its default horizon and `nested_long_horizon`
+    for those it gives an extended one. The random-pool wave holds the design's scales in the order it lists
+    them (first seed, the first corpus's horizons) and, for `nested_horizon_scales`, a pair of runs at the last
+    seed on the nested corpus's horizons that differ only in the warmup: the sweep's own and
+    `warmup_control_steps`. Within a natural wave: first seed before second, small capacities first,
+    objectives interleaved, so that every objective's curve fills from the small end. A worker leases only
+    specs of its own world size, so single-GPU and 8-GPU workers drain disjoint parts of one queue.
     """
     objectives = [str(o) for o in design["objectives"]]
     seeds = [int(s) for s in design["seeds"]]
@@ -347,13 +353,24 @@ def build_knee_queue(
     extra_low = {str(k): [str(s) for s in v] for k, v in design.get("extra_low_scales", {}).items()}
 
     def _spec(
-        wave: str, corpus: str, objective: str, scale_id: str, seed: int, m: int, pool_tokens: int, config_id: str, nested_d: int = 0
+        wave: str,
+        corpus: str,
+        objective: str,
+        scale_id: str,
+        seed: int,
+        m: int,
+        pool_tokens: int,
+        config_id: str,
+        nested_d: int = 0,
+        nested_horizon: bool = False,
+        warmup_control_steps: int | None = None,
     ) -> KneeRunSpec:
         _, target = parse_nominal_params(scale_id)
-        epochs, trajectory = _horizon(design, objective, target, nested=bool(nested_d))
+        epochs, trajectory = _horizon(design, objective, target, nested=bool(nested_d) or nested_horizon)
         where = _corpus_key(m, nested_d) if corpus == CORPUS_NATURAL else CORPUS_RANDOM_POOL
+        warmup_tag = "" if warmup_control_steps is None else f"_warmup{int(warmup_control_steps)}"
         return KneeRunSpec(
-            run_id=f"knee_{where}_{objective}{CONFIG_RUN_ID_TAGS[config_id]}_{_scale_slug(scale_id)}_seed{seed}",
+            run_id=f"knee_{where}_{objective}{CONFIG_RUN_ID_TAGS[config_id]}_{_scale_slug(scale_id)}{warmup_tag}_seed{seed}",
             wave=wave,
             corpus=corpus,
             objective=objective,
@@ -364,7 +381,7 @@ def build_knee_queue(
             trajectory_epochs=trajectory,
             world_size=1 if target <= single_gpu_max else int(training["multi_gpu_world_size"]),
             global_batch_size=int(training["global_batch_size"]),
-            warmup_steps=int(training["warmup_steps"]),
+            warmup_steps=int(training["warmup_steps"] if warmup_control_steps is None else warmup_control_steps),
             m_superfamilies=int(m),
             random_pool_tokens=int(pool_tokens),
             optimizer=str(training["optimizer"]),
@@ -394,15 +411,30 @@ def build_knee_queue(
                         cells.append(((seed_idx, spec.target_p_total, obj_idx), spec))
         return [spec for _, spec in sorted(cells, key=lambda c: c[0])]
 
-    def _random_pool(wave: str, pool_objectives: Sequence[str], config_id: str = CONFIG_A_ID) -> list[KneeRunSpec]:
-        cells = []
-        for scale_id in design["random_pool"]["scales"]:
+    pool = design["random_pool"]
+
+    def _random_pool(
+        wave: str,
+        pool_objectives: Sequence[str],
+        config_id: str = CONFIG_A_ID,
+        *,
+        scales: Sequence[str] = pool["scales"],
+        seed: int = seeds[0],
+        nested_horizon: bool = False,
+        warmup_control_steps: int | None = None,
+    ) -> list[KneeRunSpec]:
+        specs = []
+        for scale_id in scales:
             _, target = parse_nominal_params(scale_id)
-            n_seq = max(1, int(round(float(design["random_pool"]["tokens_per_param"]) * target / RANDOM_POOL_SEQ_LEN)))
-            for obj_idx, objective in enumerate(pool_objectives):
-                spec = _spec(wave, CORPUS_RANDOM_POOL, objective, str(scale_id), seeds[0], 0, n_seq * RANDOM_POOL_SEQ_LEN, config_id)
-                cells.append(((spec.target_p_total, obj_idx), spec))
-        return [spec for _, spec in sorted(cells, key=lambda c: c[0])]
+            pool_tokens = max(1, int(round(float(pool["tokens_per_param"]) * target / RANDOM_POOL_SEQ_LEN))) * RANDOM_POOL_SEQ_LEN
+            specs += [
+                _spec(
+                    wave, CORPUS_RANDOM_POOL, objective, str(scale_id), seed, 0, pool_tokens, config_id,
+                    nested_horizon=nested_horizon, warmup_control_steps=warmup_control_steps,
+                )
+                for objective in pool_objectives
+            ]
+        return specs
 
     m = int(m_superfamilies)
     core = {o: [str(s) for s in design["core_scales"]] + extra_low.get(o, []) for o in objectives}
@@ -410,7 +442,12 @@ def build_knee_queue(
         "core": _natural("core", core, seeds, m, lambda s, i: not (i > 0 and s in deferred)),
         "refinement": _natural("refinement", dict.fromkeys(objectives, design["refinement_scales"]), seeds[:1], m),
     }
-    waves["random_pool"] = _random_pool("random_pool", objectives)
+    at_nested_horizon = {"scales": pool["nested_horizon_scales"], "seed": seeds[-1], "nested_horizon": True}
+    waves["random_pool"] = [
+        *_random_pool("random_pool", objectives),
+        *_random_pool("random_pool", objectives, **at_nested_horizon),
+        *_random_pool("random_pool", objectives, **at_nested_horizon, warmup_control_steps=int(pool["warmup_control_steps"])),
+    ]
     waves["deferred_seed"] = _natural("deferred_seed", core, seeds, m, lambda s, i: i > 0 and s in deferred)
     compared = [o for o in objectives if o == SUPPLY_COMPARISON_OBJECTIVE]
     waves["supply_configuration_b"] = [
@@ -425,16 +462,28 @@ def build_knee_queue(
         ),
     ]
     nested = design["nested_corpus"]
-    waves["nested_corpus"] = _natural(
-        "nested_corpus",
-        dict.fromkeys(objectives, nested["scales"]),
-        seeds,
-        m,
-        lambda s, i: i == 0 or parse_nominal_params(s)[1] <= single_gpu_max,
-        nested_d=int(nested["target_d_tokens"]),
-    )
+    long_horizon = {str(ext["objective"]) for ext in nested.get("extended_horizons", [])}
+    for wave, members in (
+        ("nested_corpus", [o for o in objectives if o not in long_horizon]),
+        ("nested_long_horizon", [o for o in objectives if o in long_horizon]),
+    ):
+        waves[wave] = _natural(
+            wave,
+            {o: [*nested["scales"], *nested.get("extra_scales", {}).get(o, [])] for o in members},
+            seeds,
+            m,
+            lambda s, i: i == 0 or parse_nominal_params(s)[1] <= single_gpu_max,
+            nested_d=int(nested["target_d_tokens"]),
+        )
     if second_corpus_m is not None:
         waves["second_corpus"] = _natural("second_corpus", core, seeds[:1], int(second_corpus_m))
+    low = {str(o): [str(s) for s in scales] for o, scales in design.get("low_capacity_scales", {}).items()}
+    waves["low_capacity"] = [
+        spec
+        for corpus_m in (m, second_corpus_m)
+        if corpus_m is not None
+        for spec in _natural("low_capacity", low, seeds, int(corpus_m))
+    ]
     run_ids = [spec.run_id for wave in waves.values() for spec in wave]
     queued = set(run_ids)
     if len(queued) != len(run_ids):
@@ -2334,19 +2383,35 @@ def _objective_block(
     }
 
 
-def _random_pool_supply(receipts: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Source (iii): this trainer's random-pool memorization, `objective -> scale -> c(t)` by epoch."""
-    out: dict[str, dict[str, Any]] = defaultdict(dict)
+def _random_pool_supply(receipts: Sequence[Mapping[str, Any]], *, warmup_steps: int) -> dict[str, dict[str, Any]]:
+    """Source (iii): this trainer's random-pool memorization, `objective -> scale -> c(t)` by epoch.
+
+    The runs under `warmup_steps`, the sweep's own warmup (the warmup control is read by `_supply_clock`); a
+    scale with several of them is their mean at each epoch, over the `n_runs_by_epoch` that reached it.
+    """
+    grouped: dict[str, dict[str, list[Mapping[str, Any]]]] = defaultdict(lambda: defaultdict(list))
     for receipt in receipts:
         spec = receipt["run_spec"]
-        out[spec["objective"]][spec["scale_id"]] = {
-            "n_params_total": int(receipt["parameter_counts"]["n_params_total"]),
-            "pool_tokens": int(receipt["corpus"]["realized_d_tokens"]),
-            "c_tot_by_epoch": {str(p["epoch"]): float(p["c_tot_t"]) for p in receipt["trajectory"]},
-            "c_core_by_epoch": {str(p["epoch"]): float(p["c_core_t"]) for p in receipt["trajectory"]},
-            "L_T_by_epoch": {str(p["epoch"]): float(p["L_T"]) for p in receipt["trajectory"]},
-        }
-    return dict(out)
+        if int(spec["warmup_steps"]) == int(warmup_steps):
+            grouped[spec["objective"]][spec["scale_id"]].append(receipt)
+    out: dict[str, dict[str, Any]] = {}
+    for objective, by_scale in grouped.items():
+        out[objective] = {}
+        for scale_id, runs in by_scale.items():
+            points: dict[int, list[Mapping[str, Any]]] = defaultdict(list)
+            for run in runs:
+                for point in run["trajectory"]:
+                    points[int(point["epoch"])].append(point)
+            out[objective][scale_id] = {
+                "n_params_total": int(runs[0]["parameter_counts"]["n_params_total"]),
+                "pool_tokens": int(runs[0]["corpus"]["realized_d_tokens"]),
+                "n_runs_by_epoch": {str(e): len(points[e]) for e in sorted(points)},
+                **{
+                    name: {str(e): _mean([float(p[key]) for p in points[e]]) for e in sorted(points)}
+                    for name, key in (("c_tot_by_epoch", "c_tot_t"), ("c_core_by_epoch", "c_core_t"), ("L_T_by_epoch", "L_T"))
+                },
+            }
+    return out
 
 
 def _supply_sources(
@@ -3410,7 +3475,8 @@ def analyze_knee_sweep(
         for name, config_id in SUPPLY_CONFIGURATIONS.items()
     }
     receipts = by_configuration["configuration_a"]
-    pool = _random_pool_supply([r for r in receipts if r["corpus"]["kind"] == CORPUS_RANDOM_POOL])
+    warmup_steps = int(design["training"]["warmup_steps"])
+    pool = _random_pool_supply([r for r in receipts if r["corpus"]["kind"] == CORPUS_RANDOM_POOL], warmup_steps=warmup_steps)
     sizing_json = root / PUBLISHED_SIZING_REL_PATH
     published = load_published_demand_prior(sizing_json) if sizing_json.is_file() else None
     reference_dir = root / str(design["mlm_reference_runs_dir"])
@@ -3520,9 +3586,9 @@ def analyze_knee_sweep(
         }
         pools = {
             "configuration_a": pool.get(SUPPLY_COMPARISON_OBJECTIVE, {}),
-            "configuration_b": _random_pool_supply([r for r in compared if r["corpus"]["kind"] == CORPUS_RANDOM_POOL]).get(
-                SUPPLY_COMPARISON_OBJECTIVE, {}
-            ),
+            "configuration_b": _random_pool_supply(
+                [r for r in compared if r["corpus"]["kind"] == CORPUS_RANDOM_POOL], warmup_steps=warmup_steps
+            ).get(SUPPLY_COMPARISON_OBJECTIVE, {}),
         }
         supply_comparison[corpus_key] = {
             **_supply_configuration_b(runs, blocks, pools, asymptotic, n_draws=int(bootstrap_draws), rng=rng),

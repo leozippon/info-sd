@@ -12,6 +12,7 @@
   "core_scales": ["0.1m", "0.5m", "2m", "8m", "35m", "150m"],
   "refinement_scales": ["0.2m", "1m", "4m", "16m", "70m"],
   "extra_low_scales": {"ar": ["0.05m"]},
+  "low_capacity_scales": {"ar": ["0.0125m", "0.025m"]},
   "deferred_second_seed_scales": ["150m"],
   "replication": [
     {
@@ -28,10 +29,17 @@
     "target_d_tokens": 3000000,
     "subsample_seed": 20261211,
     "scales": ["0.025m", "0.1m", "0.5m", "1m", "2m", "4m", "8m", "35m"],
+    "extra_scales": {"ar": ["0.0125m"], "mlm_15": ["0.0125m"], "mdm": ["16m"]},
     "epochs": 600,
-    "trajectory_epochs": [2, 5, 14, 25, 40, 56, 60, 80, 100, 150, 160, 240, 400, 600]
+    "trajectory_epochs": [2, 5, 14, 25, 40, 56, 60, 80, 100, 150, 160, 240, 400, 600],
+    "extended_horizons": [
+      {"objective": "mdm", "max_target_params": 35000000, "epochs": 2000, "extra_trajectory_epochs": [880, 1000, 1200, 1500, 1600, 2000]}
+    ]
   },
-  "wave_order": ["core", "supply_configuration_b", "second_corpus", "replication", "nested_corpus", "random_pool", "refinement", "deferred_seed"],
+  "wave_order": [
+    "random_pool", "low_capacity", "nested_corpus", "core", "nested_long_horizon",
+    "supply_configuration_b", "second_corpus", "replication", "refinement", "deferred_seed"
+  ],
   "single_gpu_max_params": 8000000,
   "epochs": 150,
   "trajectory_epochs": [2, 5, 14, 25, 40, 60, 80, 100, 150],
@@ -48,7 +56,7 @@
     "precision": "bf16",
     "eval_draws": 16
   },
-  "random_pool": {"scales": ["2m", "8m"], "tokens_per_param": 1.6},
+  "random_pool": {"scales": ["8m", "2m"], "tokens_per_param": 1.6, "nested_horizon_scales": ["2m"], "warmup_control_steps": 2000},
   "mlm_reference_runs_dir": "results/prospective_validation/demand_diversity_matrix/calibration_runs",
   "prior_supply_receipts": {
     "root": "results/supply_calibration/objective_capacity_window",

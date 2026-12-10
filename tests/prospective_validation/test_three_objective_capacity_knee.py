@@ -1,6 +1,7 @@
 """CPU tests of the three-objective capacity knee: corpus, objective readouts, resume, queue and knee estimators."""
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -272,7 +273,10 @@ def test_resumed_run_is_identical_to_an_uninterrupted_one(
 
 
 def test_ar_and_random_pool_runs_complete_with_their_own_readouts(tmp_path: Path, compact_bundle: ProspectiveNaturalBundle) -> None:
-    ar = knee.execute_knee_run(_spec("ar", epochs=1, trajectory_epochs=(1,)), tmp_path / "out", bundle=compact_bundle, device="cpu")
+    floor = min(scale for scales in knee.load_knee_design()["low_capacity_scales"].values() for scale in scales)
+    spec = _spec("ar", scale_id=floor, target_p_total=knee.parse_nominal_params(floor)[1], epochs=1, trajectory_epochs=(1,))
+    ar = knee.execute_knee_run(spec, tmp_path / "out", bundle=compact_bundle, device="cpu")  # the smallest capacity queued
+    assert floor == "0.0125m" and 12_000 <= ar["parameter_counts"]["n_params_total"] < 13_000
     point = ar["trajectory"][0]
     assert point["readout_loss"] == knee.READOUT_LOSS["ar"] and point["frozen_probes"]["representation_context"] == "causal_left_context"
     assert point["splits"]["unseen_fold"]["n_positions_scored"] == point["splits"]["unseen_fold"]["total_residues"]
@@ -458,22 +462,42 @@ def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tm
     assert order == sorted(order) and {s.wave for s in queue} <= set(knee.WAVES)
     seeds = sorted({s.seed for s in queue})
     assert seeds[:2] == design["seeds"]
-    for curve in {(s.wave, s.m_superfamilies, s.objective) for s in queue}:  # every curve fills seed by seed from the small end
-        cells = [(seeds.index(s.seed), s.target_p_total) for s in queue if (s.wave, s.m_superfamilies, s.objective) == curve]
+    natural = [s for s in queue if s.corpus == knee.CORPUS_NATURAL]
+    for curve in {(s.wave, s.m_superfamilies, s.objective) for s in natural}:  # every curve fills seed by seed from the small end
+        cells = [(seeds.index(s.seed), s.target_p_total) for s in natural if (s.wave, s.m_superfamilies, s.objective) == curve]
         assert cells == sorted(cells), curve
-    assert queue[0].run_id == "knee_m512_ar_0p05m_seed20261209"
+    assert [s for s in queue if s.wave == "core"][0].run_id == "knee_m512_ar_0p05m_seed20261209"
     assert {s.objective for s in queue if s.scale_id == "0.05m"} == {"ar"}
 
     reference = [s for s in queue if s.config_id == CONFIG_A_ID]
     second_seed_150m = [s for s in reference if s.scale_id == "150m" and s.seed == design["seeds"][1]]
     assert len(second_seed_150m) == 3 and {s.wave for s in second_seed_150m} == {"deferred_seed"} and queue[-1].wave == "deferred_seed"
     assert all((s.world_size == 1) == (s.target_p_total <= 8_000_000) and s.world_size in (1, 8) for s in queue)
-    assert {s.scale_id for s in queue if s.wave == "random_pool"} == {"2m", "8m"}
-    assert all(s.random_pool_tokens == round(1.6 * s.target_p_total) for s in queue if s.wave == "random_pool")
+    # The random pool comes first and its 8M runs before the rest: at 98 steps per epoch they tell supply that
+    # follows passes from supply that follows optimizer steps. The 2M pool, at the earlier receipts' 25 steps per
+    # epoch, runs again at the second seed on the nested corpus's horizons, once under the sweep's warmup and
+    # once under those receipts' 2,000 steps: a pair that differs in nothing else.
+    pool = [s for s in queue if s.wave == "random_pool"]
+    assert pool == queue[:12] and [(s.scale_id, s.seed) for s in pool[:3]] == [("8m", seeds[0])] * 3
+    assert [s.objective for s in pool] == list(knee.OBJECTIVES) * 4 and {s.scale_id for s in pool} == {"2m", "8m"}
+    assert all(s.random_pool_tokens == round(1.6 * s.target_p_total) for s in pool)
+    paired, control = pool[6:9], pool[9:]
+    assert [s.run_id for s in control] == [f"knee_random_pool_{o}_2m_warmup2000_seed{seeds[1]}" for o in knee.OBJECTIVES]
+    assert [(s.epochs, s.warmup_steps) for s in paired] == [(600, 250), (600, 250), (2000, 250)]
+    for own, other in zip(paired, control):
+        assert replace(other, run_id=own.run_id, warmup_steps=250) == own and other.warmup_steps == 2000
+    assert all(s.seed == seeds[0] and s.warmup_steps == 250 for s in pool[:6])
+
+    # Capacities under the core grid for AR, whose knee fell below it: both corpora and both seeds, next.
+    low = [s for s in queue if s.wave == "low_capacity"]
+    assert low == queue[12:20] and {s.objective for s in low} == {"ar"} and all(s.world_size == 1 and s.epochs == 150 for s in low)
+    assert {(s.m_superfamilies, s.scale_id, s.seed) for s in low} == {(m, x, seed) for m in (512, 2048) for x in ("0.0125m", "0.025m") for seed in seeds}
+    assert len(knee.build_knee_queue(design, m_superfamilies=512)) == len(queue) - sum(s.m_superfamilies == 2048 for s in queue)
+
     common_epochs = (2, 5, 14, 25, 40, 60, 80, 100, 150)
     for s in queue:  # one schedule; only the horizon differs, and every horizon shares the common readout epochs
-        assert (s.optimizer, s.global_batch_size, s.warmup_steps) == ("muon", 512, 250)
-        if s.nested_d_tokens:
+        assert (s.optimizer, s.global_batch_size) == ("muon", 512) and (s.warmup_steps == 250 or s in control)
+        if s.nested_d_tokens or s in pool[6:]:
             continue
         extended = s.objective == "mdm" and s.target_p_total <= 35_000_000
         assert s.epochs == (400 if extended else 150) and s.trajectory_epochs[:9] == common_epochs
@@ -496,28 +520,35 @@ def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tm
     assert len(cells) == len(compared) == 19 and cells == {
         (s.corpus, s.m_superfamilies, s.scale_id, s.seed, s.random_pool_tokens, s.world_size, s.epochs)
         for s in reference
-        if s.objective == "mlm_15" and s.m_superfamilies in (0, 512) and not s.nested_d_tokens
+        if s.objective == "mlm_15" and s.m_superfamilies in (0, 512) and s.epochs == design["epochs"]  # the first corpus's horizon
     }
-    assert compared[0].run_id == "knee_random_pool_mlm_15_engram2x_2m_seed20261209" and compared[-1].run_id == "knee_m512_mlm_15_engram2x_150m_seed20261219"
+    assert compared[0].run_id == "knee_random_pool_mlm_15_engram2x_8m_seed20261209" and compared[-1].run_id == "knee_m512_mlm_15_engram2x_150m_seed20261219"
     assert all(("config_id" in item) == (item["wave"] == "supply_configuration_b") for item in doc["specs"])
     assert not any(s.config_id == CONFIG_B_ID for s in knee.build_knee_queue({**design, "objectives": ["ar"]}, m_superfamilies=512))
     with pytest.raises(ValueError, match="unsupported configuration"):
         knee.KneeRunSpec.from_dict({**compared[0].to_dict(), "objective": "ar"})
 
-    # The nested corpus: every objective on a grid one tier lower, two seeds where a run takes one GPU, and four
-    # times the epochs, so that it takes the first corpus's optimizer steps; read out at that corpus's epochs
-    # and at four times each of the later ones (equal residues seen).
-    nested = [s for s in queue if s.wave == "nested_corpus"]
-    assert nested == [s for s in queue if s.nested_d_tokens] and {s.nested_d_tokens for s in nested} == {3_000_000}
-    assert nested[0].run_id == "knee_m512_d3m_ar_0p025m_seed20261209" and {s.m_superfamilies for s in nested} == {512}
-    assert {s.objective for s in nested} == set(knee.OBJECTIVES) and len(nested) == 3 * (7 * 2 + 1)
-    assert {(s.scale_id, s.world_size) for s in nested if s.seed == seeds[1]} == {(x, 1) for x in ("0.025m", "0.1m", "0.5m", "1m", "2m", "4m", "8m")}
-    assert {s.scale_id for s in nested if s.world_size == 8} == {"35m"}
-    assert all(s.epochs == 600 and set(common_epochs) < set(s.trajectory_epochs) for s in nested)
-    assert all({4 * e for e in common_epochs if e >= 14 and e != 80} <= set(s.trajectory_epochs) for s in nested)
-    assert all(("nested_d_tokens" in item) == (item["wave"] == "nested_corpus") for item in doc["specs"])
-    waves = [s.wave for s in queue]
-    assert waves.index("replication") < waves.index("nested_corpus") < waves.index("random_pool")
+    # The nested corpus: every objective on a grid that reaches lower, two seeds where a run takes one GPU, and
+    # four times the epochs, so that it takes the first corpus's optimizer steps; read out at that corpus's
+    # epochs and at four times each of the later ones (equal residues seen). AR and MLM-15%, down to the
+    # backbone's floor, are served next after the low capacities, both seeds and every capacity; MDM, which
+    # memorizes an order of magnitude later, runs to 2,000 epochs in its own wave after the core grid.
+    nested = [s for s in queue if s.nested_d_tokens]
+    assert {s.nested_d_tokens for s in nested} == {3_000_000} and {s.m_superfamilies for s in nested} == {512}
+    headline, long_horizon = ([s for s in nested if s.wave == wave] for wave in ("nested_corpus", "nested_long_horizon"))
+    assert headline == queue[20:54] and nested == headline + long_horizon and headline[0].run_id == "knee_m512_d3m_ar_0p0125m_seed20261209"
+    single_gpu = ("0.025m", "0.1m", "0.5m", "1m", "2m", "4m", "8m")
+    for objective, wave, extra, epochs in (("ar", headline, "0.0125m", 600), ("mlm_15", headline, "0.0125m", 600), ("mdm", long_horizon, "16m", 2000)):
+        curve = [s for s in wave if s.objective == objective]
+        assert {(s.scale_id, s.seed) for s in curve if s.world_size == 1} == {(x, seed) for x in {*single_gpu, extra} - {"16m"} for seed in seeds}
+        assert {(s.scale_id, s.seed) for s in curve if s.world_size == 8} == {(x, seeds[0]) for x in {"35m", extra} - {"0.0125m"}}
+        assert all(s.epochs == epochs and set(common_epochs) < set(s.trajectory_epochs) for s in curve)
+        assert all({4 * e for e in common_epochs if e >= 14 and e != 80} <= set(s.trajectory_epochs) for s in curve)
+    assert {s.objective for s in headline} == {"ar", "mlm_15"} and {s.objective for s in long_horizon} == {"mdm"}
+    assert all({880, 1200, 1600} < set(s.trajectory_epochs) for s in long_horizon)  # four times the first corpus's extended readouts
+    assert all(("nested_d_tokens" in item) == (item["wave"] in ("nested_corpus", "nested_long_horizon")) for item in doc["specs"])
+    waves = list(dict.fromkeys(s.wave for s in queue))
+    assert waves[:5] == ["random_pool", "low_capacity", "nested_corpus", "core", "nested_long_horizon"] and waves == design["wave_order"]
 
 
 def test_queue_rebuild_adds_specs_drops_them_on_request_and_never_alters_one(tmp_path: Path) -> None:
@@ -535,7 +566,7 @@ def test_queue_rebuild_adds_specs_drops_them_on_request_and_never_alters_one(tmp
     assert queue_json.read_bytes() == before
     doc = knee.write_knee_queue(rebuilt, queue_json, design=design, drop_specs=True)
     known = {s.run_id: s for s in first}
-    half_steps = [s.run_id for s in first if s.scale_id in design["refinement_scales"] and s.wave != "nested_corpus"]  # which has its own grid
+    half_steps = [s.run_id for s in first if s.scale_id in design["refinement_scales"] and not s.nested_d_tokens]  # which has its own grid
     assert {s.wave for s in first if s.run_id in half_steps} == {"refinement", "supply_configuration_b"} and doc["dropped_run_ids"] == half_steps
     assert {s.run_id for s in rebuilt} - set(known) == {s.run_id for s in rebuilt if s.wave == "replication"} != set()
     assert all(known[s.run_id] == s for s in rebuilt if s.run_id in known)
@@ -817,7 +848,7 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
             _receipt(
                 "runs",
                 f"knee_random_pool_{objective}_{scale_id}_seed1",
-                {"objective": objective, "scale_id": scale_id, "seed": 1},
+                {"objective": objective, "scale_id": scale_id, "seed": 1, "warmup_steps": 250},
                 {"kind": knee.CORPUS_RANDOM_POOL, "realized_d_tokens": 3_200_000},
                 2.0e6,
                 [{"epoch": e, "c_tot_t": c, "c_core_t": c, "L_T": 4.0} for e in (14, 40, 60)],
@@ -1032,7 +1063,10 @@ def test_supply_comparison_separates_capacity_expansion_from_write_speed(tmp_pat
     def _receipt(run_id: str, config_id: str, scale_id: str, seed: int, corpus: dict, p: float, trajectory: list[dict]) -> None:
         doc = {
             "schema": knee.RUN_RECEIPT_SCHEMA, "status": "complete", "run_id": run_id, "corpus": corpus, "trajectory": trajectory,
-            "run_spec": {"objective": "mlm_15", "scale_id": scale_id, "seed": seed, **({"config_id": config_id} if config_id == CONFIG_B_ID else {})},
+            "run_spec": {
+                "objective": "mlm_15", "scale_id": scale_id, "seed": seed, "warmup_steps": 250,
+                **({"config_id": config_id} if config_id == CONFIG_B_ID else {}),
+            },
             "parameter_counts": {"n_params_total": int(p), "n_params_core": int(dense[config_id] * p), "n_params_active_core": int(dense[config_id] * p)},
         }  # fmt: skip
         knee.write_json_with_sha256(out / "runs" / f"{run_id}.json", doc)
