@@ -15,7 +15,6 @@ import argparse
 import gc
 import hashlib
 import inspect
-import json
 import math
 import os
 import sys
@@ -60,6 +59,7 @@ from src.infosd.supply_demand.evaluation import (  # noqa: E402
     evaluate_proteingym_substitutions,
     evaluate_unseen_fold_contacts,
 )
+from src.infosd.core.notation import load_infosd_json  # noqa: E402
 
 RESCORE_SCHEMA = "multimodal_3d_clean_rescore_v1"
 
@@ -541,7 +541,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         rows = []
         for cp, _spec in selected_jobs:
-            doc = json.loads((out_dir / _rescore_output_filename(cp)).read_text(encoding="utf-8"))
+            doc = load_infosd_json((out_dir / _rescore_output_filename(cp)))
             rows.append(_compact_row(doc))
         if not args.worker_no_summary:
             summary = _sanitize_for_strict_json(

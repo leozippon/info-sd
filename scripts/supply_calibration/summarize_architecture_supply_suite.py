@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import math
 import subprocess
 import sys
@@ -20,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
 from src.infosd.architectures import ARCH_RUN_RECEIPT_SCHEMA, OPTIMIZERS
 from src.infosd.core.io import assert_no_forbidden_infra_strings
 from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256
+from src.infosd.core.notation import load_infosd_json
 
 SUMMARY_SCHEMA = "s1_architecture_suite_summary"
 DEFAULT_CANONICAL_ROOT = Path("/Data/lzp/plm-capability-boundaries/output/canonical")
@@ -376,7 +376,7 @@ def main() -> None:
             continue
         for jf in sorted(d.glob("*.json")):
             try:
-                doc = json.loads(jf.read_text(encoding="utf-8"))
+                doc = load_infosd_json(jf)
             except Exception:
                 continue
             if isinstance(doc, dict) and doc.get("schema") == ARCH_RUN_RECEIPT_SCHEMA:

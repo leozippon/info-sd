@@ -71,6 +71,7 @@ from src.infosd.supply_demand.spec import (  # noqa: E402
     objective_display_name,
 )
 from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.notation import load_infosd_json  # noqa: E402
 
 SPLITS_MANIFEST_SCHEMA = "s2_3_equal_backbone_eval_splits_manifest"
 EVAL_RECEIPTS_SCHEMA = "s2_3_equal_backbone_eval_receipts"
@@ -807,7 +808,7 @@ def summarize_s2_3_equal_backbone_eval(
     for rdir in (s2b_runs_dir, m2000_runs_dir):
         for p in sorted(rdir.glob("*.json")):
             if not p.name.endswith(".sha256"):
-                rec = json.loads(p.read_text(encoding="utf-8"))
+                rec = load_infosd_json(p)
                 if rec.get("run_id"):
                     orig_by_run_id[str(rec["run_id"])] = rec
 

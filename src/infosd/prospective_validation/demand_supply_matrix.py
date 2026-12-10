@@ -381,7 +381,7 @@ def _now_utc() -> str:
 def atomic_write_canonical_infosd_json(path: Path, payload: Any) -> str:
     """Atomically write JSON with strictly canonical InfoSD symbols and a `.sha256` sidecar."""
     if isinstance(payload, Mapping) and "specs" not in payload:
-        payload = stamp_infosd_primary_keys(payload, keep_compat_aliases=False)
+        payload = stamp_infosd_primary_keys(payload)
     assert_no_forbidden_infra_strings(payload, label=path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))

@@ -56,6 +56,7 @@ from .models import (
     score_mutations_potts,
     score_mutations_profile,
 )
+from ..core.notation import load_infosd_json
 
 S2_4_SCHEMA = "s2_4_explicit_evolutionary_benchmark_v1"
 
@@ -847,7 +848,7 @@ def _extract_2_1_plm_baselines(repo_root: Path) -> dict[str, Any]:
     # 1. p2_m4096 summary (8M across M64..M4096)
     m4096_path = repo_root / "results/extensions/supply_demand_phase2_20261128/family_diversity_m4096_summary.json"
     if m4096_path.is_file():
-        doc = json.loads(m4096_path.read_text(encoding="utf-8"))
+        doc = load_infosd_json(m4096_path)
         for run in doc.get("runs") or []:
             arm = str(run.get("arm_id"))
             obj = str(run.get("objective"))
@@ -875,7 +876,7 @@ def _extract_2_1_plm_baselines(repo_root: Path) -> dict[str, Any]:
             continue
         for fp in sorted(rdir.glob("*.json")):
             try:
-                doc = json.loads(fp.read_text(encoding="utf-8"))
+                doc = load_infosd_json(fp)
             except Exception:
                 continue
             evals = []

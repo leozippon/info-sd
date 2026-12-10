@@ -811,7 +811,7 @@ def test_hill_curve_fit_and_end_to_end_queue_and_summary_cli(tmp_path: Path) -> 
     assert s_doc["schema"] == ARENA_SUMMARY_SCHEMA
     assert s_doc["counts"]["n_total_receipts"] == 4
     assert len(s_doc["overall_leaderboard"]) == 2
-    assert "delta_h_univ_cal" in s_doc["isd_vs_sota_head_to_head"]
+    assert "delta_h_shared_cal" in s_doc["isd_vs_sota_head_to_head"]
 
 
 def test_round3_bifurcated_gradients_per_row_homologs_thermal_jitter_and_summarizer() -> None:

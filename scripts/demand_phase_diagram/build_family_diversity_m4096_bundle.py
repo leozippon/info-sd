@@ -55,6 +55,7 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
 )
 from src.infosd.supply_demand.spec import Stage2RunSpec, canonicalize_objective, slugify_token  # noqa: E402
 from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.notation import load_infosd_json  # noqa: E402
 
 M_DIVERSITY_ARMS: tuple[int, ...] = (64, 128, 256, 512, 1024, 2048, 4096)
 PFAM_RE = re.compile(r"^PF\d{5}$")
@@ -662,7 +663,7 @@ def fit_from_stage2_runs_dir(runs_dir: Path, *, bootstrap_draws: int = 500) -> d
     for jp in sorted(Path(runs_dir).glob("*.json")):
         if jp.name.endswith(".sha256"):
             continue
-        doc = json.loads(jp.read_text(encoding="utf-8"))
+        doc = load_infosd_json(jp)
         if not isinstance(doc, dict) or doc.get("schema") != "stage2_supply_demand_run":
             continue
         arm_id = str(doc.get("arm_id", ""))

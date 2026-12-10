@@ -94,6 +94,7 @@ from .protocol import (
     evaluate_epistasis_ledger_ddp,
     score_multimutant_eq5,
 )
+from ..core.notation import load_infosd_json
 
 EPISTASIS_RUN_RECEIPT_SCHEMA: str = "epistasis_specialization_run_receipt"
 EPISTASIS_CHECKPOINT_SCHEMA: str = "epistasis_specialization_checkpoint"
@@ -1143,7 +1144,7 @@ def run_epistasis_training(
         expected_epochs=int(run_spec.epochs),
         expected_milestone_epochs=run_spec.milestone_epochs,
     ):
-        return json.loads(receipt_path.read_text(encoding="utf-8"))
+        return load_infosd_json(receipt_path)
 
     ctx: DistributedContext = setup_distributed(device=device)
     torch.manual_seed(int(run_spec.seed) + ctx.rank)

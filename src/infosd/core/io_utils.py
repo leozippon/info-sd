@@ -194,7 +194,7 @@ def write_json_with_sha256(path: Path, payload: Mapping[str, Any]) -> str:
     from .notation import stamp_infosd_primary_keys
 
     target = Path(path)
-    stamped = stamp_infosd_primary_keys(payload, keep_compat_aliases=True) if isinstance(payload, Mapping) else payload
+    stamped = stamp_infosd_primary_keys(payload) if isinstance(payload, Mapping) else payload
     write_json(target, stamped)
     digest = sha256_file(target)
     sidecar = target.with_name(target.name + ".sha256")

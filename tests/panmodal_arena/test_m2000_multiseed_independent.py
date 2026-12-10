@@ -704,7 +704,7 @@ def test_end_to_end_multiseed_independent_eval_signed_spearman_b_ext_0_and_cachi
         [sel_univ_expected[("sota_aido_moe", s)] for s in seeds],
         dtype=np.float64,
     )
-    c_stat = sel_tbl["by_model"]["isd_champion_moe_attnres_se3"]["metrics"]["delta_h_univ_cal"]
+    c_stat = sel_tbl["by_model"]["isd_champion_moe_attnres_se3"]["metrics"]["delta_h_shared_cal"]
     assert c_stat["mean"] == pytest.approx(float(np.mean(c_vals)))
     assert c_stat["sample_std"] == pytest.approx(float(np.std(c_vals, ddof=1)))
     assert c_stat["pop_std"] == pytest.approx(float(np.std(c_vals, ddof=0)))
@@ -712,7 +712,7 @@ def test_end_to_end_multiseed_independent_eval_signed_spearman_b_ext_0_and_cachi
     assert c_stat["max"] == pytest.approx(float(np.max(c_vals)))
 
     paired_sel = sel_tbl["paired_seed_differences"]["isd_champion_moe_attnres_se3_minus_sota_aido_moe"][
-        "delta_h_univ_cal"
+        "delta_h_shared_cal"
     ]
     assert paired_sel["mean"] == pytest.approx(float(np.mean(c_vals - a_vals)))
     assert paired_sel["all_seeds_positive"] is True
@@ -758,8 +758,8 @@ def test_end_to_end_multiseed_independent_eval_signed_spearman_b_ext_0_and_cachi
     for rec in summary["per_checkpoint_independent_evaluations"]:
         assert rec["checkpoint_global_step"] == rec["checkpoint_total_steps"] == TOY_TOTAL_STEPS
         assert ("H_secondary_selection_uf_cal" in rec) == (rec["seed"] != FINALIST_SELECTION_SEED)
-        assert rec["delta_h_univ_cal_ind"] == pytest.approx(LOG2_20 - rec["H_ind_unseen_fold_cal"])
-        assert rec["delta_h_spec_cal_ind"] == pytest.approx(
+        assert rec["delta_h_shared_cal_ind"] == pytest.approx(LOG2_20 - rec["H_ind_unseen_fold_cal"])
+        assert rec["delta_h_family_cal_ind"] == pytest.approx(
             rec["H_ind_unseen_fold_cal"] - rec["H_ind_homolog_at_T_uf"]
         )
         assert rec["contact_conditioning_mode"] == "pure_sequence_b_ext_0"
@@ -937,8 +937,8 @@ def test_two_rank_gloo_ddp_3seed_equivalence_with_single_rank(tmp_path: Path) ->
         m1 = doc_1["independent_holdout_3seed_summary"]["by_model"][fam]["metrics"]
         m2 = doc_2["independent_holdout_3seed_summary"]["by_model"][fam]["metrics"]
         for key in (
-            "delta_h_univ_cal_ind",
-            "delta_h_spec_cal_ind",
+            "delta_h_shared_cal_ind",
+            "delta_h_family_cal_ind",
             "lr_contact_auroc_ind",
             "lr_contact_p_at_l_ind",
             "proteingym_overall_spearman_ind",

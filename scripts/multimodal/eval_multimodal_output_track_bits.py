@@ -68,6 +68,7 @@ from src.infosd.open_model_audit.metrics import (  # noqa: E402
     DEFAULT_MLM15_DRAWS,
     H0_BITS,
 )
+from src.infosd.core.notation import load_infosd_json  # noqa: E402
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -365,7 +366,7 @@ def _extract_receipt_seq_delta_h(
     if not rp.is_file():
         return None
     try:
-        doc = json.loads(rp.read_text(encoding="utf-8"))
+        doc = load_infosd_json(rp)
     except Exception:
         return None
     final_ev = doc.get("final_eval") or {}

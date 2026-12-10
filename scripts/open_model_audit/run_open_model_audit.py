@@ -39,6 +39,7 @@ from src.infosd.open_model_audit.adapters.roster import (  # noqa: E402
     OPEN_AUDIT_COMPANION_MODELS,
     resolve_open_audit_arm_id,
 )
+from src.infosd.core.notation import load_infosd_json  # noqa: E402
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -379,7 +380,7 @@ def main(argv: list[str] | None = None) -> None:
                 for m_spec in wave1_models:
                     rep_path = out_dir / f"audit_{_model_slug(m_spec)}.json"
                     if rep_path.is_file():
-                        rep_doc = json.loads(rep_path.read_text(encoding="utf-8"))
+                        rep_doc = load_infosd_json(rep_path)
                         cand_ref = _infer_seq_ref_from_report(rep_doc)
                         if cand_ref is not None:
                             inferred_seq_ref = cand_ref
@@ -400,7 +401,7 @@ def main(argv: list[str] | None = None) -> None:
 
         for m_spec in model_list:
             rep_path = out_dir / f"audit_{_model_slug(m_spec)}.json"
-            rep_doc = json.loads(rep_path.read_text(encoding="utf-8"))
+            rep_doc = load_infosd_json(rep_path)
             headlines.append(_compact_headline(rep_doc))
 
         if not args.skip_summary:

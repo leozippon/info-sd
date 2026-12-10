@@ -40,6 +40,7 @@ from scipy.stats import spearmanr
 from .analysis import _canonical_objective, _safe_float
 from .spec import objective_display_name
 from ..core.io import assert_no_forbidden_infra_strings
+from ..core.notation import load_infosd_json
 
 PRODUCTION_CRITERIA_SCHEMA: str = "plm_section4_production_criteria_v1"
 
@@ -268,7 +269,7 @@ def load_calibrated_supply_profiles(
     s1_path = Path(stage1_summary_path)
     if not s1_path.is_file():
         raise FileNotFoundError(f"Stage-1 summary JSON not found: {s1_path}")
-    s1 = json.loads(s1_path.read_text(encoding="utf-8"))
+    s1 = load_infosd_json(s1_path)
     c_cal = s1.get("c_max_calibration", {}).get("by_paradigm", {})
     exp_curves = s1.get("exposure_discount_curves", {})
     if not exp_curves:
@@ -280,7 +281,7 @@ def load_calibrated_supply_profiles(
         s2_path = Path(stage2_summary_path)
         if not s2_path.is_file():
             raise FileNotFoundError(f"Stage-2 summary JSON not found: {s2_path}")
-        s2 = json.loads(s2_path.read_text(encoding="utf-8"))
+        s2 = load_infosd_json(s2_path)
         for r in s2.get("runs", []):
             if str(r.get("arm_id", "")).startswith("T"):
                 continue
@@ -809,7 +810,7 @@ def analyze_probing_erasure(probing_dir: Path | str) -> dict[str, Any]:
 
     rows: list[dict[str, Any]] = []
     for path in files:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = load_infosd_json(path)
         bur = _extract_layer_profile(doc, "probe_burial", lambda x: x.get("pooled_r2"))
         cnt = _extract_layer_profile(
             doc, "probe_contacts", lambda x: (x.get("long_range_sep_ge_24") or {}).get("auroc")
@@ -947,7 +948,7 @@ def _extract_stage2_empirical_demand(
     *,
     supply_profiles: Mapping[str, ObjectiveSupplyProfile] | None = None,
 ) -> dict[str, Any]:
-    s2 = json.loads(Path(stage2_summary_path).read_text(encoding="utf-8"))
+    s2 = load_infosd_json(Path(stage2_summary_path))
     arm_families: dict[str, int] = {}
     if bundle_manifest_path is not None and Path(bundle_manifest_path).is_file():
         bm = json.loads(Path(bundle_manifest_path).read_text(encoding="utf-8"))
@@ -1090,7 +1091,7 @@ def _ingest_optional_directory(
     summaries: list[dict[str, Any]] = []
     for jf in json_files:
         try:
-            doc = json.loads(jf.read_text(encoding="utf-8"))
+            doc = load_infosd_json(jf)
         except Exception:
             continue
         if not isinstance(doc, Mapping):

@@ -51,6 +51,7 @@ from src.infosd.multimodal_design.training import (  # noqa: E402
     execute_s1_multimodal_run,
     is_design_run_completed,
 )
+from src.infosd.core.notation import normalize_infosd_record  # noqa: E402
 from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256  # noqa: E402
 from src.infosd.supply_demand.training import (  # noqa: E402
     PREEMPT_EXIT_CODE,
@@ -856,7 +857,7 @@ def summarize_s1_runs_dir(
         if jp.name.endswith(".sha256"):
             continue
         raw_bytes = jp.read_bytes()
-        doc = json.loads(raw_bytes.decode("utf-8"))
+        doc = normalize_infosd_record(json.loads(raw_bytes.decode("utf-8")))
         if not isinstance(doc, dict) or doc.get("schema") != S1_RECEIPT_SCHEMA:
             continue
         h_bundle.update(jp.name.encode("utf-8"))

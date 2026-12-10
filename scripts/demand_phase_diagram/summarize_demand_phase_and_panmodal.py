@@ -39,6 +39,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256, sha256_file
 from src.infosd.core.io import assert_no_forbidden_infra_strings
+from src.infosd.core.notation import load_infosd_json
 
 LOG2_20 = math.log2(20.0)
 OBJ_ORDER = ("ar", "mlm_15", "mdm")
@@ -245,7 +246,7 @@ def _load_json_files(directory: Path) -> list[dict[str, Any]]:
     for path in sorted(directory.glob("*.json")):
         if path.name.endswith("_summary.json") or "manifest" in path.name:
             continue
-        out.append(json.loads(path.read_text(encoding="utf-8")))
+        out.append(load_infosd_json(path))
     return out
 
 
@@ -266,7 +267,7 @@ def summarize_phase_diagram_63(
     comp_doc: dict[str, Any] | None = None
     comp_by_run_id: dict[str, dict[str, Any]] = {}
     if true_unseen_fold_comparison_path is not None and true_unseen_fold_comparison_path.is_file():
-        comp_doc = json.loads(true_unseen_fold_comparison_path.read_text(encoding="utf-8"))
+        comp_doc = load_infosd_json(true_unseen_fold_comparison_path)
         for c in comp_doc.get("cells") or []:
             if c.get("run_id"):
                 comp_by_run_id[str(c["run_id"])] = c
@@ -1246,7 +1247,7 @@ def summarize_uniref50_240m(
 
     prereg_info: dict[str, Any] | None = None
     if preregistered_forecast_path is not None and preregistered_forecast_path.is_file():
-        pf = json.loads(preregistered_forecast_path.read_text(encoding="utf-8"))
+        pf = load_infosd_json(preregistered_forecast_path)
         prereg_info = {
             "forecast_schema": pf.get("schema"),
             "forecast_status": pf.get("status"),

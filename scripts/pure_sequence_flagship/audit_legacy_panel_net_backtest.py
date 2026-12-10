@@ -65,6 +65,7 @@ from src.infosd.supply_demand.evaluation import (  # noqa: E402
     _deterministic_valid_mask,
 )
 from src.infosd.supply_demand.objectives import PackedSequenceStore  # noqa: E402
+from src.infosd.core.notation import load_infosd_json  # noqa: E402
 
 BACKTEST_SCHEMA = "s3_4_legacy_panel_net_backtest"
 AA_BYTES_LUT = np.frombuffer("".join(AA20).encode("ascii"), dtype=np.uint8)
@@ -1119,7 +1120,7 @@ def main() -> None:
     # Cross-check reproduction against `s3_4_flagship_summary.json` if present
     summary_repro_check: dict[str, Any] = {"reference_available": False}
     if args.flagship_summary_json is not None and args.flagship_summary_json.is_file():
-        ref_doc = json.loads(args.flagship_summary_json.read_text(encoding="utf-8"))
+        ref_doc = load_infosd_json(args.flagship_summary_json)
         ref_nat = (
             (ref_doc.get("pillar_1_three_tier_and_open_sota_panel") or {}).get(
                 "native_per_split_calibrated"

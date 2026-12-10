@@ -31,6 +31,7 @@ from src.infosd.supply_demand.production_criteria import (
     default_supply_profiles,
     load_calibrated_supply_profiles,
 )
+from src.infosd.core.notation import load_infosd_json
 
 SCHEMA_VERSION = "open_model_audit_phase2_summary_v1"
 
@@ -634,7 +635,7 @@ def summarize_open_model_audit(
     by_family: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
     for path in files:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = load_infosd_json(path)
         if not isinstance(doc, Mapping) or doc.get("schema_version") != "open_model_audit_report_v1":
             continue
         mdl = doc.get("model") or {}

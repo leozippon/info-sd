@@ -85,6 +85,7 @@ from src.infosd.supply_demand.spec import (  # noqa: E402
     objective_display_name,
 )
 from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.notation import load_infosd_json  # noqa: E402
 
 AUDIT_MANIFEST_SCHEMA = "s2_1_true_unseen_fold_audit_manifest"
 EVAL_RECEIPTS_SCHEMA = "s2_1_d5m_true_unseen_fold_eval_receipts"
@@ -1607,7 +1608,7 @@ def evaluate_d5m_saved_checkpoints(
                 gpus=gpu_ids[:n_shards],
                 label="s2-1-d5m-true-uf-eval",
             )
-            shard_docs = [json.loads(sp.read_text(encoding="utf-8")) for sp in shard_paths]
+            shard_docs = [load_infosd_json(sp) for sp in shard_paths]
         finally:
             for sp in shard_paths:
                 sp.unlink(missing_ok=True)
@@ -1926,7 +1927,7 @@ def build_phase63_true_unseen_fold_comparison_summary(
 
     eval_by_run_id: dict[str, dict[str, Any]] = {}
     for p in eval_receipts_paths:
-        doc = json.loads(Path(p).read_text(encoding="utf-8"))
+        doc = load_infosd_json(Path(p))
         for r in doc.get("runs", []):
             eval_by_run_id[str(r["run_id"])] = r
 
@@ -1934,10 +1935,10 @@ def build_phase63_true_unseen_fold_comparison_summary(
     orig_receipts: list[tuple[str, dict[str, Any]]] = []
     for p in sorted(d5m_runs_dir.glob("*.json")):
         if not p.name.endswith(".sha256"):
-            orig_receipts.append(("5M", json.loads(p.read_text(encoding="utf-8"))))
+            orig_receipts.append(("5M", load_infosd_json(p)))
     for p in sorted(phase63_runs_dir.glob("*.json")):
         if not p.name.endswith(".sha256"):
-            rec = json.loads(p.read_text(encoding="utf-8"))
+            rec = load_infosd_json(p)
             rid = str(rec.get("run_id", "")).lower()
             d_b = "100M" if "d100m" in rid else "25M"
             orig_receipts.append((d_b, rec))
@@ -2257,7 +2258,7 @@ def build_phase63_true_unseen_fold_comparison_summary(
 
     # Also enrich `family_diversity_m4096_summary.json` if requested and present
     if m4096_summary_json is not None and m4096_summary_json.is_file():
-        m4096_doc = json.loads(m4096_summary_json.read_text(encoding="utf-8"))
+        m4096_doc = load_infosd_json(m4096_summary_json)
         d5m_cell_by_run = {c["run_id"]: c for c in cells_out if c["D_bucket"] == "5M"}
         m4096_doc["git_commit"] = commit
         m4096_doc["bundle_sha256"] = audit_manifest["source_bundle_sha256s"]["5M"]

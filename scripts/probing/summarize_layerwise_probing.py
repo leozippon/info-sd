@@ -21,6 +21,7 @@ if str(REPO_ROOT) not in sys.path:
 from src.infosd.core.io_utils import write_json_with_sha256
 from src.infosd.supply_demand.spec import canonicalize_objective
 from src.infosd.core.io import assert_no_forbidden_infra_strings
+from src.infosd.core.notation import load_infosd_json
 
 SCHEMA_VERSION = "layerwise_probing_phase2_summary_v1"
 
@@ -263,11 +264,11 @@ def build_summary(all43_dir: Path, traj_dir: Path) -> dict[str, Any]:
         raise FileNotFoundError(f"No probe JSONs in {traj_dir / 'checkpoints'}")
 
     all43_rows = [
-        _summarize_probe_doc(json.loads(p.read_text(encoding="utf-8")), source="probing_all43")
+        _summarize_probe_doc(load_infosd_json(p), source="probing_all43")
         for p in all43_files
     ]
     raw_traj_rows = [
-        _summarize_probe_doc(json.loads(p.read_text(encoding="utf-8")), source="probing_trajectories")
+        _summarize_probe_doc(load_infosd_json(p), source="probing_trajectories")
         for p in traj_files
     ]
 

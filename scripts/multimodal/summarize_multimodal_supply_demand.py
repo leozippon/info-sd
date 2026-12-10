@@ -18,6 +18,7 @@ if str(REPO_ROOT) not in sys.path:
 from src.infosd.core.io_utils import write_json_with_sha256
 from src.infosd.supply_demand.analysis import _canonical_objective, _safe_float
 from src.infosd.core.io import assert_no_forbidden_infra_strings
+from src.infosd.core.notation import load_infosd_json
 
 SCHEMA_VERSION = "multimodal_supply_demand_phase2_summary_v1"
 SCALE_ORDER = ("0.5m", "2m", "8m", "35m", "150m")
@@ -273,7 +274,7 @@ def merge_clean_rescore_into_summary(
     rescore_by_cell: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     for rf in files:
-        doc = json.loads(rf.read_text(encoding="utf-8"))
+        doc = load_infosd_json(rf)
         run_id = str(doc.get("run_id") or rf.stem.removeprefix("rescore_"))
         mode = str(doc.get("mode") or "")
         obj = _canonical_objective(str(doc.get("objective") or ""))
@@ -386,7 +387,7 @@ def summarize_multimodal_suite(
     }
 
     for jf in files:
-        doc = json.loads(jf.read_text(encoding="utf-8"))
+        doc = load_infosd_json(jf)
         if not isinstance(doc, Mapping) or "milestones" not in doc:
             continue
         rs = doc.get("run_spec") or {}
@@ -639,7 +640,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     if args.existing_summary is not None:
-        base_report = json.loads(args.existing_summary.read_text(encoding="utf-8"))
+        base_report = load_infosd_json(args.existing_summary)
         report = merge_clean_rescore_into_summary(base_report, args.rescore_dir)
     else:
         report = summarize_multimodal_suite(

@@ -79,10 +79,11 @@ def test_normalize_legacy_receipt_and_preserve_frozen_sha256_on_disk(tmp_path: P
     # Config snapshot subtree is untouched
     assert norm["config_snapshot"] == {"d_model": 1024, "eta": 1e-5}
 
-    # Verify primary-key stamping puts canonical InfoSD keys ahead of legacy keys
-    stamped = stamp_infosd_primary_keys({"delta_h_univ_cal": 0.35, "delta_h_spec": 0.12})
-    keys_list = list(stamped.keys())
-    assert keys_list.index("delta_h_shared_cal") < keys_list.index("delta_h_univ_cal")
+    # Newly emitted payloads carry canonical InfoSD keys only
+    assert stamp_infosd_primary_keys({"delta_h_univ_cal": 0.35, "delta_h_spec": 0.12}) == {
+        "delta_h_shared_cal": 0.35,
+        "delta_h_family": 0.12,
+    }
 
     # If canonical frozen receipt exists on disk, verify load_infosd_json leaves disk SHA-256 intact
     frozen_cands = sorted((REPO_ROOT / "results").rglob("*.json"))

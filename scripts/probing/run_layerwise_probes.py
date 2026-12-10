@@ -47,6 +47,7 @@ from src.infosd.supply_demand.corpus import (
     sha256_file,
 )
 from src.infosd.supply_demand.objectives import PackedSequenceStore
+from src.infosd.core.notation import load_infosd_json
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -158,7 +159,7 @@ def _aggregate_directory(per_ckpt_dir: Path, summary_path: Path) -> dict[str, An
     if per_ckpt_dir.is_dir():
         for jp in sorted(per_ckpt_dir.glob("*.probe.json")):
             try:
-                doc = json.loads(jp.read_text(encoding="utf-8"))
+                doc = load_infosd_json(jp)
             except Exception:
                 continue
             if isinstance(doc, dict) and doc.get("schema") == PROBE_CHECKPOINT_SCHEMA:

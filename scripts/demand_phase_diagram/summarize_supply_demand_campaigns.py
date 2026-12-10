@@ -43,6 +43,7 @@ from scripts.multimodal.summarize_multimodal_supply_demand import (
 from src.infosd.core.io_utils import write_json_with_sha256
 from src.infosd.supply_demand.spec import LOG2_20, canonicalize_objective
 from src.infosd.core.io import assert_no_forbidden_infra_strings
+from src.infosd.core.notation import load_infosd_json
 
 MAX_SUMMARY_BYTES = 800 * 1024
 UNIREF50_ELIGIBLE_RESIDUES = 5_378_061_546
@@ -342,7 +343,7 @@ def summarize_track_bits(
     # Load open PLM audit sequence baselines when available (for cross-reference only, never faking joint_bits)
     open_audit_by_id: dict[str, Mapping[str, Any]] = {}
     if open_audit_summary_path is not None and open_audit_summary_path.is_file():
-        oa = json.loads(open_audit_summary_path.read_text(encoding="utf-8"))
+        oa = load_infosd_json(open_audit_summary_path)
         for m in oa.get("models") or []:
             if isinstance(m, Mapping) and m.get("model_id"):
                 open_audit_by_id[str(m["model_id"])] = m
@@ -351,7 +352,7 @@ def summarize_track_bits(
     pure_seq_rescore: dict[tuple[str, str], Mapping[str, Any]] = {}
     if rescore_dir is not None and rescore_dir.is_dir():
         for rf in sorted(rescore_dir.glob("rescore_mm_pure_seq_*.json")):
-            doc = json.loads(rf.read_text(encoding="utf-8"))
+            doc = load_infosd_json(rf)
             sc = str(doc.get("scale_id") or "")
             obj = canonicalize_objective(str(doc.get("objective") or ""))
             pure_seq_rescore[(sc, obj)] = doc
@@ -360,7 +361,7 @@ def summarize_track_bits(
     for ref_name in ("ref_hist_esm3.json", "ref_hist_dplm2.json"):
         rp = track_bits_dir / ref_name
         if rp.is_file():
-            rd = json.loads(rp.read_text(encoding="utf-8"))
+            rd = load_infosd_json(rp)
             tid = str(rd.get("tokenizer_id") or ref_name)
             codebook_refs[tid] = {
                 "codebook_size": int(rd["codebook_size"]),
@@ -386,7 +387,7 @@ def summarize_track_bits(
     open_by_id: dict[str, dict[str, Any]] = {}
 
     for mf in open_model_files:
-        doc = json.loads(mf.read_text(encoding="utf-8"))
+        doc = load_infosd_json(mf)
         mid = str(doc.get("model_id") or mf.stem.removeprefix("track_bits_"))
         m_meta = doc.get("model") or {}
         h0_info = doc.get("h0_codebook") or {}
@@ -571,7 +572,7 @@ def summarize_track_bits(
     n_train_tokens_3di: int | None = None
 
     for jf in j2s_files:
-        doc = json.loads(jf.read_text(encoding="utf-8"))
+        doc = load_infosd_json(jf)
         h0_info = doc.get("h0_codebook") or {}
         if "foldseek_3di" not in codebook_refs and h0_info:
             codebook_refs["foldseek_3di"] = {
@@ -827,7 +828,7 @@ def summarize_family_diversity_m4096(
     corpus_by_m: dict[int, dict[str, Any]] = {}
 
     for jf in files:
-        doc = json.loads(jf.read_text(encoding="utf-8"))
+        doc = load_infosd_json(jf)
         if not isinstance(doc, Mapping) or "milestones" not in doc:
             continue
         arm_id = str(doc.get("arm_id") or (doc.get("run_spec") or {}).get("arm_id") or "")
@@ -1057,13 +1058,13 @@ def summarize_knob3_wide_backbone_m2000(
         raise FileNotFoundError(f"No knob3_m2000 run JSONs found in {rdir}")
 
     probe_path = knob3_m2000_dir / "probing" / "probe_summary.json"
-    probe_doc = json.loads(probe_path.read_text(encoding="utf-8")) if probe_path.is_file() else {}
+    probe_doc = load_infosd_json(probe_path) if probe_path.is_file() else {}
 
     # Load M=256 T=0.1 prior baselines
     prior_probe_t0p1: dict[str, Mapping[str, Any]] = {}
     prior_probe_sweep: dict[str, Mapping[str, Any]] = {}
     if prior_layerwise_summary_path is not None and prior_layerwise_summary_path.is_file():
-        lp = json.loads(prior_layerwise_summary_path.read_text(encoding="utf-8"))
+        lp = load_infosd_json(prior_layerwise_summary_path)
         k3_syn = (lp.get("endpoints_43_synthesis") or {}).get("knob3_temperature_sweep_2m") or {}
         prior_probe_sweep = dict(k3_syn.get("by_objective") or {})
         for ck in (lp.get("endpoints_43_synthesis") or {}).get("per_checkpoint") or []:
@@ -1072,7 +1073,7 @@ def summarize_knob3_wide_backbone_m2000(
 
     prior_run_t0p1: dict[str, Mapping[str, Any]] = {}
     if prior_stage2_summary_path is not None and prior_stage2_summary_path.is_file():
-        s2 = json.loads(prior_stage2_summary_path.read_text(encoding="utf-8"))
+        s2 = load_infosd_json(prior_stage2_summary_path)
         for r in s2.get("runs") or []:
             if r.get("arm_id") == "T0p1" and str(r.get("scale_id")) == "2m":
                 prior_run_t0p1[canonicalize_objective(str(r.get("objective") or ""))] = r
@@ -1081,7 +1082,7 @@ def summarize_knob3_wide_backbone_m2000(
     m2000_runs: dict[str, dict[str, Any]] = {}
     corpus_meta: dict[str, Any] = {}
     for rf in run_files:
-        doc = json.loads(rf.read_text(encoding="utf-8"))
+        doc = load_infosd_json(rf)
         obj = canonicalize_objective(str(doc.get("objective") or ""))
         cs = doc.get("corpus_stats") or {}
         if not corpus_meta and cs:
@@ -1373,7 +1374,7 @@ def main() -> None:
         mm_summary_path = res_dir / "multimodal_supply_demand_summary.json"
         if not mm_summary_path.is_file():
             raise FileNotFoundError(f"Expected existing multimodal summary at {mm_summary_path}")
-        existing_mm = json.loads(mm_summary_path.read_text(encoding="utf-8"))
+        existing_mm = load_infosd_json(mm_summary_path)
         updated_mm = merge_clean_rescore_into_summary(existing_mm, out_root / "multimodal_3d_clean_rescore")
         updated_mm["git_commit"] = git_c
         updated_mm["bundle_sha256"] = _bundle_sha256_from_files(

@@ -36,7 +36,7 @@ from .evaluation import FamilyHomologBank, evaluate_natural_panmodal_milestone
 from .models import ArenaForwardOutput, PanModalArenaModel
 from .spec import ARENA_CHECKPOINT_SCHEMA, ArenaModelSpec
 
-STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA: str = "panmodal_stage3_flagship_checkpoint"  # mirrors flagship.py
+STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA: str = "panmodal_flagship_checkpoint"  # written by the flagship trainer
 STAGE_RECEIPT_SCHEMA: str = "infosd_milestone_stage_receipt"
 SUMMARY_SCHEMA: str = "infosd_milestone_eval_summary"
 SUMMARY_FILENAME: str = "milestone_summary.json"
@@ -104,7 +104,7 @@ class MilestoneCheckpoint:
 
     name: str
     sha256: str
-    kind: str  # "stage3_flagship" | "arena_run"
+    kind: str  # "flagship" | "arena_run"
     run_id: str
     track: str
     global_step: int
@@ -151,7 +151,7 @@ def parse_milestone_checkpoint(payload: Mapping[str, Any], *, name: str, sha256:
     if schema == STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA:
         cfg = payload["flagship_config"]
         spec = ArenaModelSpec.from_dict(cfg["model_spec"])
-        kind, track = "stage3_flagship", str(payload["track"])
+        kind, track = "flagship", str(payload["track"])
         arm_id, seed = str(cfg.get("eval_arm_id", "M2000")), int(cfg["seed"])
         tokens: int | None = int(payload["realized_tokens_seen"])
     elif schema == ARENA_CHECKPOINT_SCHEMA:

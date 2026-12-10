@@ -140,6 +140,7 @@ from src.infosd.supply_demand.objectives import (  # noqa: E402
     decode_aa_tokens,
     encode_aa_sequence,
 )
+from src.infosd.core.notation import load_infosd_json  # noqa: E402
 
 AA_STR = "".join(AA20)
 AA_TO_IDX = {ch: i for i, ch in enumerate(AA20)}
@@ -2088,7 +2089,7 @@ def main() -> None:
 
         existing_receipt: dict[str, Any] | None = None
         if ctx.is_rank0 and args.run_receipt_json is not None and args.run_receipt_json.is_file():
-            existing_receipt = json.loads(args.run_receipt_json.read_text(encoding="utf-8"))
+            existing_receipt = load_infosd_json(args.run_receipt_json)
         existing_receipt = broadcast_object_from_rank0(
             existing_receipt, is_distributed=ctx.is_distributed
         )

@@ -23,6 +23,7 @@ from src.infosd.supply_demand.analysis import (
     load_stage1_capacity_lookup,
 )
 from src.infosd.core.io import assert_no_forbidden_infra_strings
+from src.infosd.core.notation import load_infosd_json
 
 SCHEMA_VERSION = "stage2_large_150m_650m_phase2_summary_v1"
 
@@ -49,7 +50,7 @@ def summarize_large_scale_suite(
 
     runs_out: list[dict[str, Any]] = []
     for jf in files:
-        doc = json.loads(jf.read_text(encoding="utf-8"))
+        doc = load_infosd_json(jf)
         if not isinstance(doc, Mapping) or "milestones" not in doc:
             continue
         pcounts = doc.get("parameter_counts") or {}

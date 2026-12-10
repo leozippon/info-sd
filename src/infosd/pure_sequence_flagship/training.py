@@ -73,6 +73,7 @@ from .spec import (
     objective_display_name,
 )
 from ..core.io import assert_no_forbidden_infra_strings
+from ..core.notation import load_infosd_json
 
 NEXTGEN_RUN_RECEIPT_SCHEMA: str = "s3_4_nextgen_run_receipt"
 NEXTGEN_CKPT_SCHEMA: str = "s3_4_nextgen_ckpt"
@@ -919,7 +920,7 @@ def execute_nextgen_run(
     if max_steps_override is None and is_nextgen_run_completed(
         runs_dir, run_spec.run_id, expected_config_sha256=prov["config_sha256"]
     ):
-        return json.loads(receipt_json_path.read_text(encoding="utf-8"))
+        return load_infosd_json(receipt_json_path)
 
     # 1. Load pool data & optional training-only 3D supervision
     pure_random_seqs: np.ndarray | None = None

@@ -58,7 +58,7 @@ def atomic_write_json_with_sha256(path: Path, payload: Any) -> str:
     from ..core.notation import stamp_infosd_primary_keys
 
     if isinstance(payload, Mapping) and "specs" not in payload:
-        payload = stamp_infosd_primary_keys(payload, keep_compat_aliases=True)
+        payload = stamp_infosd_primary_keys(payload)
     assert_no_forbidden_infra_strings(payload, label=path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))

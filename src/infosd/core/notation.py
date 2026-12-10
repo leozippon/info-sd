@@ -212,13 +212,9 @@ def normalize_infosd_record(
     return out
 
 
-def stamp_infosd_primary_keys(
-    payload: Mapping[str, Any],
-    *,
-    keep_compat_aliases: bool = True,
-) -> dict[str, Any]:
-    """Order canonical InfoSD keys as primary fields on newly emitted JSON payloads."""
-    res = normalize_infosd_record(payload, include_legacy_aliases=keep_compat_aliases)
+def stamp_infosd_primary_keys(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Map legacy keys to canonical InfoSD keys on a newly emitted payload; legacy aliases are never written."""
+    res = normalize_infosd_record(payload, include_legacy_aliases=False)
     if not isinstance(res, dict):
         raise TypeError(f"Expected Mapping payload, got {type(payload)!r}")
     return res

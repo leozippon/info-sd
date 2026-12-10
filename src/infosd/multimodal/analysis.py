@@ -1,7 +1,6 @@
 """Unified-notation analysis for controlled multimodal B_ext(Z) offloading & ESM-3 joint-to-seq transfer."""
 from __future__ import annotations
 
-import json
 import math
 from collections.abc import Mapping
 from pathlib import Path
@@ -11,6 +10,7 @@ from ..supply_demand.analysis import _log_linear_first_crossing, _safe_float
 from .spec import LOG2_20, canonicalize_mode, canonicalize_objective, objective_display_name
 from ..core.io import assert_no_forbidden_infra_strings
 from .training import MULTIMODAL_RECEIPT_SCHEMA
+from ..core.notation import load_infosd_json
 
 MULTIMODAL_ANALYSIS_SCHEMA = "plm_multimodal_analysis_v1"
 
@@ -164,7 +164,7 @@ def summarize_multimodal_campaign(
     docs: list[dict[str, Any]] = []
     for p in sorted(root.glob("*.json")):
         try:
-            d = json.loads(p.read_text(encoding="utf-8"))
+            d = load_infosd_json(p)
         except Exception:
             continue
         if not isinstance(d, dict) or d.get("schema") != MULTIMODAL_RECEIPT_SCHEMA:

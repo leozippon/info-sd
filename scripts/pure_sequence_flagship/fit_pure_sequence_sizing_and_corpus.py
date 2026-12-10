@@ -54,6 +54,7 @@ from src.infosd.pure_sequence_flagship.calibration import (  # noqa: E402
     audit_stage2_holdout_temperature_and_peak_leakage,
 )
 from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256  # noqa: E402
+from src.infosd.core.notation import load_infosd_json  # noqa: E402
 
 
 def _resolve_git_commit(explicit: str | None = None) -> str:
@@ -83,7 +84,7 @@ def _load_receipts(runs_dir: Path) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for p in sorted(runs_dir.glob("*.json")):
         try:
-            doc = json.loads(p.read_text(encoding="utf-8"))
+            doc = load_infosd_json(p)
         except Exception:
             continue
         if isinstance(doc, dict) and doc.get("status") == "complete":
@@ -752,11 +753,11 @@ def main() -> None:
         bundle_manifest = json.loads(bmanifest_path.read_text(encoding="utf-8"))
         bundle_sha = hashlib.sha256(bmanifest_path.read_bytes()).hexdigest()
         ledger_path = args.bundle_dir.resolve() / "decontamination_ledger.json"
-        ledger = json.loads(ledger_path.read_text(encoding="utf-8")) if ledger_path.is_file() else {}
+        ledger = load_infosd_json(ledger_path) if ledger_path.is_file() else {}
 
         open_sota_summary = None
         if args.open_sota_json.is_file():
-            open_sota_summary = json.loads(args.open_sota_json.read_text(encoding="utf-8"))
+            open_sota_summary = load_infosd_json(args.open_sota_json)
 
         # Filter Stage-1A pure-random receipts for candidate architecture
         s1a_cand = [

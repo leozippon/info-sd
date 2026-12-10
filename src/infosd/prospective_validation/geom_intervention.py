@@ -240,7 +240,7 @@ def _now_utc() -> str:
 def write_canonical_infosd_json_with_sha256(path: Path | str, payload: Mapping[str, Any]) -> str:
     """Atomically write JSON stamped purely with canonical InfoSD symbols (no legacy alias keys) + `.sha256`."""
     out_p = Path(path)
-    stamped = stamp_infosd_primary_keys(payload, keep_compat_aliases=False)
+    stamped = stamp_infosd_primary_keys(payload)
     assert_no_forbidden_infra_strings(stamped, label=out_p.name)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{out_p.name}.", suffix=".tmp", dir=str(out_p.parent))
@@ -2532,7 +2532,7 @@ def load_infosd_json_obj(obj_or_path: Mapping[str, Any] | Path | str) -> dict[st
     if isinstance(obj_or_path, (Path, str)):
         res = load_infosd_json(obj_or_path, include_legacy_aliases=False)
     else:
-        res = stamp_infosd_primary_keys(obj_or_path, keep_compat_aliases=False)
+        res = stamp_infosd_primary_keys(obj_or_path)
     if not isinstance(res, dict):
         raise TypeError(f"Expected JSON object mapping, got {type(res)!r}")
     return res

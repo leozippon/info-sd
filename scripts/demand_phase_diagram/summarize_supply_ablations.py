@@ -18,6 +18,7 @@ if str(REPO_ROOT) not in sys.path:
 from src.infosd.core.io_utils import write_json_with_sha256
 from src.infosd.supply_demand.analysis import _canonical_objective, _extract_milestone_point, _safe_float
 from src.infosd.core.io import assert_no_forbidden_infra_strings
+from src.infosd.core.notation import load_infosd_json
 
 SCHEMA_VERSION = "supply_ablations_phase2_summary_v1"
 
@@ -149,7 +150,7 @@ def summarize_supply_ablations(
     if not s1_files:
         raise FileNotFoundError(f"No supply_stage1 run JSONs found in {s1_rdir}")
 
-    s1_runs = [_extract_stage1_ablation_run(json.loads(f.read_text(encoding="utf-8"))) for f in s1_files]
+    s1_runs = [_extract_stage1_ablation_run(load_infosd_json(f)) for f in s1_files]
 
     # Partition Stage-1 ablation runs by axis
     vocab_runs = [r for r in s1_runs if r["run_id"].startswith("sup_vocab_") or r["vocab_mode"] != "aa20"]
@@ -159,7 +160,7 @@ def summarize_supply_ablations(
     # Baseline Stage-1 aa20 constants for direct comparison across vocab & mask axes
     s1_base_ref: dict[str, Any] = {}
     if stage1_baseline_summary is not None and stage1_baseline_summary.is_file():
-        s1b = json.loads(stage1_baseline_summary.read_text(encoding="utf-8"))
+        s1b = load_infosd_json(stage1_baseline_summary)
         for par in ("ar", "mlm_15", "oa_uniform"):
             cm = (s1b.get("c_max_calibration", {}).get("by_paradigm", {}).get(par) or {}).get("asymptotic_and_metric_summary") or {}
             ec = (s1b.get("exposure_discount_curves", {}).get(par) or {}).get("pooled_e_crit_nonparametric") or {}
@@ -205,11 +206,11 @@ def summarize_supply_ablations(
     s2_muon_rdir = supply_stage2_muon_dir / "runs" if (supply_stage2_muon_dir / "runs").is_dir() else supply_stage2_muon_dir
     if s2_muon_rdir.is_dir():
         for f in sorted(p for p in s2_muon_rdir.glob("*.json") if not p.name.endswith(".sha256")):
-            s2_muon_runs.append(_extract_stage2_muon_run(json.loads(f.read_text(encoding="utf-8"))))
+            s2_muon_runs.append(_extract_stage2_muon_run(load_infosd_json(f)))
 
     s2_adamw_by_cell: dict[tuple[str, str, str], Mapping[str, Any]] = {}
     if stage2_baseline_summary is not None and stage2_baseline_summary.is_file():
-        s2b = json.loads(stage2_baseline_summary.read_text(encoding="utf-8"))
+        s2b = load_infosd_json(stage2_baseline_summary)
         for r in s2b.get("runs", []):
             key = (str(r.get("arm_id", "")), str(r.get("scale_id", "")), _canonical_objective(str(r.get("objective", ""))))
             s2_adamw_by_cell[key] = r

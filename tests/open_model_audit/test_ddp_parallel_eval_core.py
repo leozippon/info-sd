@@ -819,7 +819,7 @@ def test_ddp_nextgen_trainer_all_ranks_parallel_milestone_eval(tmp_path: Path) -
     rec = json.loads((out_dir / "runs" / f"{run_id}.json").read_text(encoding="utf-8"))
     assert rec["status"] == "complete"
     fe = rec["final_eval"]
-    assert math.isfinite(float(fe["H_unseen_fold_cal"]))
+    assert math.isfinite(float(fe["H_f_cal"]))
     assert "layerwise_probes" in fe and "masked_multihop" in fe["layerwise_probes"]
 
 

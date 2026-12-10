@@ -1,7 +1,6 @@
 """Stage-2 supply-demand campaign analysis: peaks, bit allocation, and master-equation fit."""
 from __future__ import annotations
 
-import json
 import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -14,6 +13,7 @@ from scipy.stats import pearsonr, spearmanr
 from .spec import LOG2_20, canonicalize_objective, objective_display_name
 from ..core.io import assert_no_forbidden_infra_strings
 from .training import RUN_RECEIPT_SCHEMA
+from ..core.notation import load_infosd_json
 
 ANALYSIS_SCHEMA: str = "plm_supply_demand_analysis_v1"
 
@@ -121,7 +121,7 @@ def load_stage2_run_receipts(
     docs: list[dict[str, Any]] = []
     for path in sorted(root.glob("*.json")):
         try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
+            doc = load_infosd_json(path)
         except Exception:
             continue
         if not isinstance(doc, dict) or doc.get("schema") != RUN_RECEIPT_SCHEMA:
@@ -142,7 +142,7 @@ def load_stage1_capacity_lookup(stage1_path: Path | str | None) -> dict[str, dic
 
     out: dict[str, dict[str, Any]] = {}
     if p.is_file():
-        doc = json.loads(p.read_text(encoding="utf-8"))
+        doc = load_infosd_json(p)
         curves = doc.get("exposure_discount_curves", {})
         for raw_obj, entry in curves.items():
             obj = _canonical_objective(raw_obj)
@@ -173,7 +173,7 @@ def load_stage1_capacity_lookup(stage1_path: Path | str | None) -> dict[str, dic
     by_obj_ep: dict[str, dict[int, list[float]]] = defaultdict(lambda: defaultdict(list))
     for rp in sorted(p.glob("*.json")):
         try:
-            doc = json.loads(rp.read_text(encoding="utf-8"))
+            doc = load_infosd_json(rp)
         except Exception:
             continue
         if not isinstance(doc, dict) or "exposures" not in doc:
