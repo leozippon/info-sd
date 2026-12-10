@@ -495,7 +495,6 @@ def test_end_to_end_shield_lan_hub_streaming_and_stratified_ddp_sampler(tmp_path
         prog = hub_state.refresh_progress()
         assert_no_forbidden_infra_strings(prog, label="build_progress.json")
         assert prog["struct3d_pool"]["total_chains_raw"] == 13
-        assert prog["struct3d_pool"]["total_chains_dedup"] == 12
 
         # 5. Verify zero-copy `PanModalMegacorpusDataset` & `StratifiedPanModalMegacorpusSampler` (40% 3D + 60% Seq)
         dataset = PanModalMegacorpusDataset(hub_root, deduplicate_3d_across_shards=True)
@@ -1231,6 +1230,7 @@ def test_heavy_staging_runs_only_in_sidecar_workers_and_stages_esmatlas_slices(
 ) -> None:
     import argparse
     import json
+    import shutil
 
     from scripts.panmodal_arena.xirang import megacorpus_ingest_orchestrator as orch
     from scripts.panmodal_arena.xirang import megacorpus_ingest_worker as worker
@@ -1269,12 +1269,23 @@ def test_heavy_staging_runs_only_in_sidecar_workers_and_stages_esmatlas_slices(
         assert [ln.split("\t")[0] for ln in (sdir / "entry_quality.tsv").read_text().splitlines()] == [
             f"MGYP{100 + k:012d}" for k in keys]
     assert json.loads((out / "esm_2slices.done").read_text())["n_entries"] == 4
+    # a rerun after an interruption reuses the staged selection (the metadata parquet is no longer read) and restages
+    # only slices without their completion marker
+    (out / "esm_2slices.done").unlink()
+    shutil.rmtree(out / "esm_s001")
+    kept = (out / "esm_s000/esm_s000").stat().st_mtime_ns
+    (root / step[step.index("--quality-parquet") + 1]).unlink()
+    worker.run_task(fits, hub, lease, task, tmp_path / "w.log")
+    assert (out / "esm_s000/esm_s000").stat().st_mtime_ns == kept
+    assert (out / "esm_s001/esm_s001_ca").read_bytes() == b"".join(bytes([k]) * 120 * (k + 1) for k in (4, 5))
+    assert json.loads((out / "esm_2slices.done").read_text())["n_entries"] == 4
     # downstream structure tasks are enqueued from the staged slices exactly as before
     orch.cmd_enqueue_foldseek_slices(orch.build_parser().parse_args(
         ["--megacorpus-root", str(root), "enqueue-foldseek-slices", "--tag-prefix", "esm", "--source-tag", "fs_esm",
-         "--quality", "per_entry_quality_tsv", "--priority", "6"]))
-    s3d = json.loads((root / "_work_queue/pending/s3d_esm_s001.json").read_text())
+         "--quality", "per_entry_quality_tsv", "--priority", "6", "--parts", "2", "--rank-priority"]))
+    s3d = json.loads((root / "_work_queue/pending/s3d_esm_s001_p1of2.json").read_text())
     assert len(s3d["slice_files"]) == 12 and s3d["quality_rel"] == "_staging/pod_slices/esm_s001/entry_quality.tsv"
+    assert s3d["priority"] == 6 + 3  # slice-major rank 3 of s000_p0, s000_p1, s001_p0, s001_p1
 
 
 def test_heavy_staging_fails_fast_on_unstreamable_data_small_budgets_and_dev_box_steps(
@@ -1373,3 +1384,62 @@ def test_afdb50_confidence_table_joins_cluster_confidence_by_sequence_hash(stagi
     _write_inputs([(r, e, 2 if e == "P00005" else f) for r, e, f in members])
     with pytest.raises(RuntimeError, match=r"own rows carry cluFlag \[1, 2\]"):
         _build("_staging/conf_other")
+
+
+def test_final_shard_list_takes_only_the_final_run_of_done_tasks_and_allowed_legacy_tags(tmp_path: Path) -> None:
+    """A done task's shards are listed only when its last run wrote them; a pending task's partial shards, uploads in
+    flight and legacy shards with tags not allowed stay out, each counted with its reason."""
+    import json
+    import time
+
+    from scripts.panmodal_arena.xirang import megacorpus_ingest_orchestrator as orch
+
+    root = tmp_path / "mc"
+    for sub in orch.QUEUE_SUBDIRS:
+        (root / "_work_queue" / sub).mkdir(parents=True)
+    claim = time.time() - 100.0
+    (root / "_work_queue/done/s3d_afdb50_s000_p0of64.json").write_text(json.dumps({"claimed_unix": claim}))
+    (root / "_work_queue/pending/seq_mgnify_proteins_zero_c0001.json").write_text("{}")
+
+    def shard(kind: str, name: str, tag: str, mtime: float) -> None:
+        man = root / kind / name / "shard_manifest.json"
+        man.parent.mkdir(parents=True)
+        man.write_text(json.dumps({"source_tag": tag}))
+        os.utime(man, (mtime, mtime))
+
+    shard("struct3d_shards", "struct3d_s3d_afdb50_s000_p0of64_zero_part00_shard0000", "foldseek_afdb50", claim + 5)
+    shard("struct3d_shards", "struct3d_s3d_afdb50_s000_p0of64_zero_part00_shard0001", "foldseek_afdb50", claim - 50)
+    shard("seq_shards", "seq_seq_mgnify_proteins_zero_c0001_part00_shard0000", "mgnify_proteins", claim + 5)
+    shard("seq_shards", "seq_part00_shard0000", "uniref90_stream", claim)
+    shard("seq_shards", "seq_part01_shard0000", "omg_prot50_00001", claim)
+    shard("struct3d_shards", ".struct3d_s3d_afdb50_s000_p0of64_zero_part00_shard0002.upload_1", "foldseek_afdb50", claim + 5)
+    for kind in orch.SHARD_KINDS:
+        (root / kind).mkdir(exist_ok=True)
+
+    out = root / "indices_final/shard_list.txt"
+    args = orch.build_parser().parse_args(
+        ["--megacorpus-root", str(root), "final-shard-list", "--output", str(out), "--legacy-source-tags", "uniref90*"])
+    args.func(args)
+    assert out.read_text().split() == [
+        "seq_shards/seq_part00_shard0000", "struct3d_shards/struct3d_s3d_afdb50_s000_p0of64_zero_part00_shard0000"]
+    counts = json.loads(out.with_suffix(".summary.json").read_text())["counts"]
+    assert counts == {
+        "seq_shards|legacy:omg_prot50_00001|legacy_tag_not_allowed": 1,
+        "seq_shards|legacy:uniref90_stream|listed": 1,
+        "seq_shards|seq_mgnify_proteins_zero|task_pending": 1,
+        "struct3d_shards|s3d_afdb50|listed": 1,
+        "struct3d_shards|s3d_afdb50|written_before_final_claim": 1,
+    }
+
+
+def test_worker_ack_to_an_unreachable_hub_returns_instead_of_killing_the_worker() -> None:
+    """A hub outage during an ack costs the task (the hub reclaims it later), never the worker process."""
+    import socket
+
+    from scripts.panmodal_arena.xirang.megacorpus_ingest_worker import Hub, LeasedTask
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]  # closed again before use: nothing listens there
+    lease = LeasedTask(Hub(f"http://127.0.0.1:{port}", "token"), "w0", {"task_id": "t1", "lease_token": "x"}, 1.0)
+    assert lease.ack(False, "subprocess failed") == 0

@@ -4,6 +4,8 @@
 #   queue      enqueue delta screens, UniRef, JGI and AFDB50 (idempotent)
 #   queue-staged     enqueue the work on outputs of heavy staging tasks once they exist (idempotent; re-run)
 #   index        build a dual-track index here; two more args: <index_dir> <tags> (provisional: "$PROVISIONAL_A,$PROVISIONAL_B")
+#   final-index  the final dual-track index over completed queue tasks plus legacy shards; two more args:
+#                <index_dir> <legacy source tags> (final: "$FINAL_LEGACY"); extra builder flags via $EXTRA_INDEX_ARGS
 #   stage-local      enqueue ESM Atlas slicing and MGnify chunking as heavy staging tasks
 #   stage-afdb50-confidence  enqueue the AFDB50 confidence table as a heavy staging task
 #   stage-colabfold  ColabFoldDB download (via $PROXY_URL) and extraction, then enqueue its chunking  (run detached)
@@ -22,6 +24,8 @@ O=("$PY" -u scripts/panmodal_arena/xirang/megacorpus_ingest_orchestrator.py --me
 SHIELD="$ROOT/shield_homolog_m500_m1000_cath42"
 PROVISIONAL_A="uniref90_stream,uniref50,s3_4_expanded_seed,foldseek_pdb100*,foldseek_cath50*,cath_s40*"
 PROVISIONAL_B="uniref90_homolog_complement,uniref50_homolog_complement"
+# shards written before the queue existed (not named after a queue task); OMG_prot50 needs its delta screens
+FINAL_LEGACY="uniref90_stream,s3_4_expanded_seed,omg_prot50*,foldseek_pdb100*,foldseek_cath50*,cath_s40*"
 
 fetch() {  # resumable download through the dev-box proxy (direct egress measured at ~15 kB/s)
   curl -fsSL -C - --retry 30 --retry-delay 30 --speed-limit 1000000 --speed-time 300 -x "${PROXY_URL:?}" -o "$2" "$1"
@@ -42,9 +46,11 @@ queue)
     --quality-rel _staging/afdb_clu_v6_reps.tsv.gz --min-plddt 0 --parts 8 --priority 5
   ;;
 queue-staged)
+  # ESM Atlas parts and MGnify Track A chunks share priorities 10 + rank, so once AFDB50 (4-5) drains they are taken
+  # one for one (about 2:1 structure:sequence in worker time); MGnify Track B chunks follow at 1395 + rank
   if [ -f "$ROOT/_staging/pod_slices/esmatlas30_hq_144slices.done" ]; then
     "${O[@]}" enqueue-foldseek-slices --tag-prefix esmatlas30_hq --source-tag foldseek_esmatlas_hq \
-      --quality per_entry_quality_tsv --min-plddt 70 --min-ptm 0.70 --parts 2 --priority 6
+      --quality per_entry_quality_tsv --min-plddt 70 --min-ptm 0.70 --parts 8 --priority 10 --rank-priority
   fi
   # chunk tasks for the chunks staged so far: MGnify records are the representatives of MGnify's own protein
   # clustering; ColabFoldDB members carry their cluster (representative) key, BFD members their A3M entry ordinal
@@ -114,6 +120,18 @@ index)  # build a fully hashed dual-track index where the megacorpus root is mou
   nice -n 19 ionice -c3 "$PY" -u scripts/panmodal_arena/build_dual_track_index.py --megacorpus-root "$ROOT" \
     --output-dir "$ROOT/$INDEX_DIR" --shield-dir "$SHIELD" --tracks both --require-nonempty \
     --require-nonempty-complement --skip-bifurcation-plan --threads 1 --include-source-tags "$TAGS"
+  ;;
+final-index)  # every listed shard is fully hashed; Track A applies pLDDT >= 70 with the AFDB50 confidence table
+  INDEX_DIR="${4:?index dir name}"
+  LEGACY="${5:?legacy source tags (exact or prefix*)}"
+  mkdir -p "$ROOT/$INDEX_DIR"
+  "${O[@]}" final-shard-list --output "$ROOT/$INDEX_DIR/shard_list.txt" --legacy-source-tags "$LEGACY"
+  # shellcheck disable=SC2086  # EXTRA_INDEX_ARGS is a list of flags
+  nice -n 19 ionice -c3 "$PY" -u scripts/panmodal_arena/build_dual_track_index.py --megacorpus-root "$ROOT" \
+    --output-dir "$ROOT/$INDEX_DIR" --shield-dir "$SHIELD" --tracks both --require-nonempty \
+    --require-nonempty-complement --skip-bifurcation-plan --threads 1 --shard-list "$ROOT/$INDEX_DIR/shard_list.txt" \
+    --min-plddt 70 --null-confidence drop --confidence-table-source-tags foldseek_afdb50 \
+    --structure-confidence-table "$ROOT/_staging/afdb50_confidence/afdb50_confidence_manifest.json" ${EXTRA_INDEX_ARGS:-}
   ;;
 *)
   echo "unknown step $STEP" >&2

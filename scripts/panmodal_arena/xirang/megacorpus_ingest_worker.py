@@ -178,6 +178,7 @@ class LeasedTask:
         self.hub = hub
         self.route = f"/{worker_id}/{task['task_id']}"
         self.token = str(task["lease_token"])
+        self.lease_sec = lease_sec
         self.period = max(10.0, lease_sec / 3.0)
         self.lost = threading.Event()
         self.done = threading.Event()
@@ -209,11 +210,21 @@ class LeasedTask:
             raise RuntimeError(f"{Path(cmd[2]).name} {cmd[3]} exited with rc={rc}")
 
     def ack(self, ok: bool, error: str = "") -> int:
+        """Report the outcome; an unreachable hub (restarting, or down) is retried every renewal period for one lease
+        length, after which the hub reclaims the task anyway. Returns the HTTP status, 0 if the hub never answered;
+        never raises, so a hub outage costs this task, not the worker."""
         self.done.set()
-        code, _ = self.hub.post_json(
-            f"/work_ack{self.route}", {"lease_token": self.token, "ok": bool(ok), "error": error[-800:]}
-        )
-        return code
+        give_up = time.monotonic() + self.lease_sec
+        while True:
+            try:
+                code, _ = self.hub.post_json(
+                    f"/work_ack{self.route}", {"lease_token": self.token, "ok": bool(ok), "error": error[-800:]}
+                )
+                return code
+            except Exception:  # noqa: BLE001 - transport or garbled-response errors alike: wait for the hub
+                if time.monotonic() + self.period > give_up:
+                    return 0
+                time.sleep(self.period)
 
 
 def _shard_rels(hub: Hub, kind: str, shard_id: str, dest_root: Path) -> None:

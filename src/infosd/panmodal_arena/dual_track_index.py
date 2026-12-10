@@ -943,11 +943,11 @@ class StructureConfidenceTable:
         tp = mp.parent / str(man["table"]["file"])
         if sha256_file(tp) != str(man["table"]["sha256"]):
             raise RuntimeError(f"Confidence table {tp.name} does not match the SHA-256 its manifest records")
-        rows = np.fromfile(tp, dtype=CONFIDENCE_TABLE_DTYPE)
+        rows = np.memmap(tp, dtype=CONFIDENCE_TABLE_DTYPE, mode="r")  # pages from disk: only key64 and kinds in memory
         tags = sorted({str(t).strip().lower() for t in source_tags if str(t).strip()})
         if not tags:
             raise ValueError("a confidence table needs the source tags whose chains it covers")
-        sha = np.ascontiguousarray(rows["seq_sha256"])
+        sha = rows["seq_sha256"]
         key64 = np.ascontiguousarray(sha[:, :8]).view(">u8").ravel()
         if key64.size > 1 and not bool(np.all(key64[1:] >= key64[:-1])):
             raise RuntimeError(f"Confidence table {tp.name} is not sorted by sequence hash")
@@ -959,7 +959,7 @@ class StructureConfidenceTable:
             "source_tags": tags,
         }
         code = rows["kind"].astype(np.int8) - 1
-        return cls(sha, key64, code, rows["plddt"].astype(np.float32), frozenset(tags), provenance)
+        return cls(sha, key64, code, rows["plddt"], frozenset(tags), provenance)
 
     def lookup(self, queries: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Kind code (-1: absent) and pLDDT (NaN: absent) for each (N, 32) sequence hash."""
@@ -1051,13 +1051,53 @@ def _add_confidence_counts(acc: dict[str, dict[str, int]], add: Mapping[str, Map
             acc[k][verdict] += int(n)
 
 
+def _struct3d_duplicate_mask(
+    keys: np.ndarray,
+    candidate: np.ndarray,
+    shard_starts: np.ndarray,
+    sha_paths: Sequence[Path],
+) -> np.ndarray:
+    """Mark every candidate chain whose sequence hash an earlier candidate (lower global index) already has.
+
+    `keys` holds the first 8 bytes of each chain's 32-byte hash, global over shards in index order. First occurrences
+    are found per 64-way radix bucket of the key (peak memory a few bytes per chain), and every key match is confirmed on
+    the full 32 bytes, read back from the shards (`sha_paths`, chain `g` lives in shard `searchsorted(shard_starts, g)`);
+    two distinct hashes sharing a key would make 8 bytes too few, which raises rather than dropping a distinct chain.
+    """
+    dup = np.zeros(keys.size, dtype=bool)
+    first_of = np.empty(0, dtype=np.int64)
+    dup_idx = np.empty(0, dtype=np.int64)
+    low = keys & np.uint64(63)
+    for b in range(64):
+        idx = np.flatnonzero(candidate & (low == np.uint64(b)))
+        if idx.size < 2:
+            continue
+        _, first, inverse = np.unique(keys[idx], return_index=True, return_inverse=True)
+        later = np.ones(idx.size, dtype=bool)
+        later[first] = False
+        if later.any():
+            dup_idx = np.concatenate([dup_idx, idx[later]])
+            first_of = np.concatenate([first_of, idx[first[inverse.ravel()[later]]]])
+    if dup_idx.size:
+        both = np.concatenate([dup_idx, first_of])
+        digests = np.empty((both.size, 32), dtype=np.uint8)
+        shard_of = np.searchsorted(shard_starts, both, side="right") - 1
+        for k in np.unique(shard_of).tolist():
+            at = np.flatnonzero(shard_of == k)
+            mm = np.memmap(sha_paths[k], dtype=np.uint8, mode="r").reshape(-1, 32)
+            digests[at] = mm[both[at] - shard_starts[k]]
+        if not np.array_equal(digests[: dup_idx.size], digests[dup_idx.size :]):
+            raise RuntimeError("Distinct 3D sequence hashes share their first 8 bytes; structure dedup needs a wider key")
+        dup[dup_idx] = True
+    return dup
+
+
 def _index_struct3d_shards_stream(
     shard_specs: Sequence[tuple[Path, str, str, dict[str, Any], str]],
     *,
     megacorpus_root: Path,
     deduplicate_struct3d: bool,
     seen_shard_ids: dict[str, str],
-    seen_3d_b32: set[bytes],
     allow_skip_duplicate_shard_id: bool,
     sidecar_dir: Path | None,
     index_base_dir: Path | None,
@@ -1068,11 +1108,18 @@ def _index_struct3d_shards_stream(
     confidence_counts: dict[str, dict[str, dict[str, int]]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[int], list[int]]:
     """Index sealed 3D shards; `confidence_counts` accumulates, per source tag, predicted chains past the shields (before dedup) by
-    confidence kind and filter verdict, including shards the filter empties."""
+    confidence kind and filter verdict, including shards the filter empties.
+
+    Chains a shield or the confidence filter drops never act as dedup survivors; among the rest, the first chain in
+    shard order with a given sequence hash is kept (`_struct3d_duplicate_mask`). Per-chain state is held in flat arrays
+    (about 12 bytes per chain), so tens of millions of chains index within a few GiB."""
     conf_filter = confidence_filter or _structure_confidence_filter(None, None)
-    entries: list[dict[str, Any]] = []
-    sample_offsets: list[int] = [0]
-    residue_offsets: list[int] = [0]
+    shards: list[tuple[Path, str, str, dict[str, Any], str, str, int]] = []  # spec, structure kind, first chain
+    pre_parts: list[np.ndarray] = []  # per chain: 0 candidate, 1 shield drop, 2 confidence drop
+    null_parts: list[np.ndarray] = []
+    key_parts: list[np.ndarray] = []
+    sha_paths: list[Path] = []
+    n_chains = 0
 
     for s_dir, origin_track, corpus_track, doc, m_sha in shard_specs:
         shard_id = str(doc["shard_id"])
@@ -1087,24 +1134,17 @@ def _index_struct3d_shards_stream(
         seen_shard_ids[shard_id] = m_sha
 
         n_raw = int(doc["n_chains"])
-        res_raw = int(doc["total_residues"])
         if n_raw == 0:
             dedup_log["skipped_empty_struct3d_shard_ids"].append(shard_id)
             continue
 
         files_map = doc["files"]
-        offs = np.memmap(s_dir / str(files_map["offsets"]["file"]), dtype=np.int64, mode="r", shape=(n_raw + 1,))
-        sha_mat = np.memmap(
-            s_dir / str(files_map["seq_sha256"]["file"]),
-            dtype=np.uint8,
-            mode="r",
-            shape=(n_raw, 32),
-        )
-
-        shield_set = {int(i) for i in (shield_drops or {}).get(shard_id, ())}
+        sha_p = s_dir / str(files_map["seq_sha256"]["file"])
+        sha_mat = np.memmap(sha_p, dtype=np.uint8, mode="r", shape=(n_raw, 32))
+        pre = np.zeros(n_raw, dtype=np.int8)
+        pre[np.asarray(sorted({int(i) for i in (shield_drops or {}).get(shard_id, ())}), dtype=np.int64)] = 1
         kind = struct3d_structure_kind(doc)
         conf_null = np.ones(n_raw, dtype=bool)
-        conf_set: set[int] = set()
         if kind == "predicted":
             plddt = np.memmap(
                 s_dir / str(files_map["mean_plddt"]["file"]), dtype=np.float16, mode="r", shape=(n_raw,)
@@ -1119,9 +1159,8 @@ def _index_struct3d_shards_stream(
             if conf_filter["min_plddt"] is not None:
                 below = ~conf_null & (plddt < float(conf_filter["min_plddt"]))
                 conf_bad = below | conf_null if conf_filter["null_confidence"] == "drop" else below
-                conf_set = {int(i) for i in np.flatnonzero(conf_bad)} - shield_set
-            screened = np.ones(n_raw, dtype=bool)
-            screened[list(shield_set)] = False
+                pre[conf_bad & (pre == 0)] = 2
+            screened = pre != 1
             conf_counts: dict[str, dict[str, int]] = {
                 k: {
                     "kept": int(np.sum(screened & (conf_code == c) & ~conf_bad)),
@@ -1136,32 +1175,46 @@ def _index_struct3d_shards_stream(
             if confidence_counts is not None:
                 tag_counts = confidence_counts.setdefault(str(doc.get("source_tag", "")), _new_confidence_counts())
                 _add_confidence_counts(tag_counts, conf_counts)
-        dropped: list[int] = []
-        active_residues = 0
-        n_null_active = 0
-        for loc_i in range(n_raw):
-            if loc_i in shield_set or loc_i in conf_set:
-                dropped.append(loc_i)
-                continue
-            if deduplicate_struct3d:
-                digest = bytes(sha_mat[loc_i])
-                if digest in seen_3d_b32:
-                    dropped.append(loc_i)
-                    continue
-                seen_3d_b32.add(digest)
-            active_residues += int(offs[loc_i + 1] - offs[loc_i])
-            n_null_active += int(conf_null[loc_i])
-        n_dedup = len(dropped) - len(shield_set) - len(conf_set)
+        if deduplicate_struct3d:
+            key_parts.append(np.ascontiguousarray(sha_mat[:, :8]).view(">u8").ravel().astype(np.uint64))
+        shards.append((s_dir, origin_track, corpus_track, doc, m_sha, kind, n_chains))
+        pre_parts.append(pre)
+        null_parts.append(conf_null)
+        sha_paths.append(sha_p)
+        n_chains += n_raw
 
-        n_active = n_raw - len(dropped)
-        dedup_log["n_duplicate_struct3d_dropped"] += n_dedup
-        dedup_log["n_shield_delta_struct3d_dropped"] = dedup_log.get("n_shield_delta_struct3d_dropped", 0) + len(
-            shield_set
+    pre_all = np.concatenate(pre_parts) if pre_parts else np.empty(0, dtype=np.int8)
+    del pre_parts
+    null_all = np.concatenate(null_parts) if null_parts else np.empty(0, dtype=bool)
+    del null_parts
+    if deduplicate_struct3d and shards:
+        keys = np.concatenate(key_parts)
+        del key_parts
+        dup_all = _struct3d_duplicate_mask(
+            keys, pre_all == 0, np.asarray([s[6] for s in shards], dtype=np.int64), sha_paths
         )
-        dedup_log["n_confidence_struct3d_dropped"] = dedup_log.get("n_confidence_struct3d_dropped", 0) + len(conf_set)
+        del keys
+    else:
+        dup_all = np.zeros(n_chains, dtype=bool)
+
+    entries: list[dict[str, Any]] = []
+    sample_offsets: list[int] = [0]
+    residue_offsets: list[int] = [0]
+    for s_dir, origin_track, corpus_track, doc, m_sha, kind, c0 in shards:
+        shard_id = str(doc["shard_id"])
+        n_raw = int(doc["n_chains"])
+        pre, dup = pre_all[c0 : c0 + n_raw], dup_all[c0 : c0 + n_raw]
+        active = (pre == 0) & ~dup
+        n_shield, n_conf, n_dedup = int(np.sum(pre == 1)), int(np.sum(pre == 2)), int(dup.sum())
+        n_active = int(active.sum())
+        dedup_log["n_duplicate_struct3d_dropped"] += n_dedup
+        dedup_log["n_shield_delta_struct3d_dropped"] = dedup_log.get("n_shield_delta_struct3d_dropped", 0) + n_shield
+        dedup_log["n_confidence_struct3d_dropped"] = dedup_log.get("n_confidence_struct3d_dropped", 0) + n_conf
         if n_active <= 0:
             dedup_log["fully_redundant_struct3d_shard_ids"].append(shard_id)
             continue
+        offs = np.memmap(s_dir / str(doc["files"]["offsets"]["file"]), dtype=np.int64, mode="r", shape=(n_raw + 1,))
+        active_residues = int(np.diff(offs)[active].sum())
 
         s_start = sample_offsets[-1]
         s_end = s_start + n_active
@@ -1171,7 +1224,7 @@ def _index_struct3d_shards_stream(
         residue_offsets.append(r_end)
 
         drop_meta = _persist_dropped_indices(
-            dropped,
+            np.flatnonzero(~active).tolist(),
             shard_id=shard_id,
             sidecar_dir=sidecar_dir,
             index_base_dir=index_base_dir,
@@ -1187,15 +1240,15 @@ def _index_struct3d_shards_stream(
                 "is_ca_reconstructed": bool(doc.get("is_ca_reconstructed", False)),
                 "structure_kind": kind,
                 "mean_plddt_avg": doc.get("mean_plddt_avg") if kind == "predicted" else None,
-                "n_chains_confidence_null_active": n_null_active,
-                "n_chains_dropped_confidence": len(conf_set),
+                "n_chains_confidence_null_active": int(np.sum(null_all[c0 : c0 + n_raw] & active)),
+                "n_chains_dropped_confidence": n_conf,
                 "manifest_sha256": m_sha,
                 "training_files": shard_training_files(doc),
                 "n_chains_raw": n_raw,
                 "n_chains_active": n_active,
                 "n_chains_dropped_dedup": n_dedup,
-                "n_chains_dropped_shield_delta": len(shield_set),
-                "total_residues_raw": res_raw,
+                "n_chains_dropped_shield_delta": n_shield,
+                "total_residues_raw": int(doc["total_residues"]),
                 "total_residues_active": active_residues,
                 "sample_start": s_start,
                 "sample_end": s_end,
@@ -1563,7 +1616,6 @@ def build_track_a_zero_leakage_index(
         megacorpus_root=root,
         deduplicate_struct3d=deduplicate_struct3d,
         seen_shard_ids={},
-        seen_3d_b32=set(),
         allow_skip_duplicate_shard_id=False,
         sidecar_dir=sidecar_dir,
         index_base_dir=index_base_dir,
@@ -1721,7 +1773,6 @@ def build_track_b_open_comparable_index(
         megacorpus_root=root,
         deduplicate_struct3d=deduplicate_struct3d,
         seen_shard_ids={},
-        seen_3d_b32=set(),
         allow_skip_duplicate_shard_id=True,
         sidecar_dir=sidecar_dir,
         index_base_dir=index_base_dir,

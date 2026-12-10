@@ -1442,6 +1442,9 @@ MAX_TASK_LEASE_EXPIRIES: int = 3
 # `build_progress.json` lists every shard, so it is rewritten at most this often rather than on every upload and
 # heartbeat: that rewrite runs under the lock every queue call takes, and its cost grows with the corpus.
 PROGRESS_WRITE_INTERVAL_SEC: float = 60.0
+# Per-connection copy buffer of the hub: with a hundred or more concurrent streams, 4 MiB buffers left the 8 GiB dev
+# box's hub holding gigabytes of freed-but-retained heap.
+HUB_COPY_BUFFER_BYTES: int = 1 << 20
 
 
 class MegacorpusHubState:
@@ -1493,8 +1496,6 @@ class MegacorpusHubState:
             except Exception:
                 pass
         self.shards: dict[str, dict[str, dict[str, Any]]] = {}
-        self.seen_3d_sha: set[bytes] = set()
-        self.unique_3d_residues = 0
         self.task_meta: dict[str, tuple[int, str]] = {}  # pending file name -> (priority, kind)
         self.progress: dict[str, Any] = {}
         self.progress_written = 0.0  # time.monotonic() of the last progress write
@@ -1518,15 +1519,6 @@ class MegacorpusHubState:
             meta["n_ca_reconstructed_chains"] = int(doc.get("n_ca_reconstructed_chains", 0))
             meta["total_residues"] = int(doc["total_residues"])
         self.shards.setdefault(kind, {})[str(doc["shard_id"])] = meta
-        if kind == STRUCT3D_BASE_DIRNAME and meta["n_chains"] > 0:
-            n_c = meta["n_chains"]
-            shas = np.fromfile(shard_dir / "seq_sha256.bin", dtype=np.uint8).reshape(n_c, 32)
-            offs = np.fromfile(shard_dir / "offsets.bin", dtype=np.int64)
-            for idx_c in range(n_c):
-                b32 = shas[idx_c].tobytes()
-                if b32 not in self.seen_3d_sha:
-                    self.seen_3d_sha.add(b32)
-                    self.unique_3d_residues += int(offs[idx_c + 1] - offs[idx_c])
 
     def _progress_doc_locked(self) -> dict[str, Any]:
         mount_info = assert_safe_storage_mount(
@@ -1556,8 +1548,7 @@ class MegacorpusHubState:
             "struct3d_pool": {
                 "n_shards": len(s3d_meta),
                 "total_chains_raw": int(sum(s["n_chains"] for s in s3d_meta)),
-                "total_chains_dedup": len(self.seen_3d_sha),
-                "total_residues_dedup": int(self.unique_3d_residues),
+                "total_residues_raw": int(sum(s["total_residues"] for s in s3d_meta)),
                 "shards": s3d_meta,
             },
             "open_complement_sequence_pool": {
@@ -1588,8 +1579,6 @@ class MegacorpusHubState:
         """Rescan every shard directory (manifest seal + byte sizes) and rewrite `build_progress.json`."""
         with self.lock:
             self.shards = {}
-            self.seen_3d_sha = set()
-            self.unique_3d_residues = 0
             for kind in ALLOWED_SHARD_UPLOAD_KINDS:
                 exp_schema = (
                     MEGACORPUS_SEQ_SHARD_SCHEMA
@@ -1843,7 +1832,7 @@ def _make_hub_handler(state: MegacorpusHubState) -> type[BaseHTTPRequestHandler]
                 self.send_header("Content-Length", str(fsize))
                 self.end_headers()
                 with target.open("rb") as fh:
-                    shutil.copyfileobj(fh, self.wfile, length=4 << 20)
+                    shutil.copyfileobj(fh, self.wfile, length=HUB_COPY_BUFFER_BYTES)
                 return
 
             self._send_json(404, {"error": "unknown_route"})
@@ -1940,7 +1929,7 @@ def _make_hub_handler(state: MegacorpusHubState) -> type[BaseHTTPRequestHandler]
                 try:
                     with tmp_p.open("wb") as fh:
                         while rem > 0:
-                            chunk = self.rfile.read(min(4 << 20, rem))
+                            chunk = self.rfile.read(min(HUB_COPY_BUFFER_BYTES, rem))
                             if not chunk:
                                 break
                             fh.write(chunk)
@@ -1979,7 +1968,7 @@ def _make_hub_handler(state: MegacorpusHubState) -> type[BaseHTTPRequestHandler]
                 rem = clen
                 with tmp_tar.open("wb") as fh:
                     while rem > 0:
-                        chunk = self.rfile.read(min(4 << 20, rem))
+                        chunk = self.rfile.read(min(HUB_COPY_BUFFER_BYTES, rem))
                         if not chunk:
                             break
                         fh.write(chunk)
@@ -1996,7 +1985,7 @@ def _make_hub_handler(state: MegacorpusHubState) -> type[BaseHTTPRequestHandler]
                         src_f = tf.extractfile(member)
                         if src_f is not None:
                             with (tmp_dir / mname).open("wb") as out_f:
-                                shutil.copyfileobj(src_f, out_f, length=4 << 20)
+                                shutil.copyfileobj(src_f, out_f, length=HUB_COPY_BUFFER_BYTES)
                 tmp_tar.unlink(missing_ok=True)
 
                 verified = verify_sealed_shard_dir(tmp_dir, check_file_hashes=True)

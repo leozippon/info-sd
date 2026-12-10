@@ -13,6 +13,7 @@ No subcommand ever deletes a raw source, a shard or an index: superseded shards 
   enqueue-delta-screens enqueue delta screens for Track A shards sealed against a predecessor shield
   enqueue-heavy-staging enqueue one memory-heavy staging step below as a `sidecar_heavy_staging` task
   progress-log          append one compact progress line every `--interval-sec` (run as one background process)
+  final-shard-list      list the sealed shards of completed tasks (plus allowed legacy shards) for an index build
 
 Memory-heavy staging steps run only inside GPU-pod sidecar workers (`megacorpus_ingest_worker.py`), which have the
 memory the 8 GiB dev box lacks but no shared-storage mount: they read every input as a stream from the hub and stage
@@ -599,10 +600,15 @@ def cmd_slice_esmatlas_db(args: argparse.Namespace) -> None:
     anything is written). Peak memory is `ESMATLAS_BYTES_PER_ENTRY` per DB entry plus 1 GiB (about 8 GiB for 37M
     entries); scratch holds the metadata parquet, then one slice at a time. Both are checked against the declared
     budgets before they are used.
+
+    A rerun resumes: the selection (rows, ids, pLDDT, pTM) is staged as `<tag>_<n>slices.selection.npz` once computed
+    and reused when its filters match, which skips the header parse and the metadata join; each slice is staged with a
+    `slice.done` marker last, and slices that have one are skipped.
     """
     hub, db, scratch = _hub(), args.db_prefix, args.scratch_dir
     out_rel = "_staging/pod_slices"
     done_rel = f"{out_rel}/{args.tag_prefix}_{args.n_slices}slices.done"
+    sel_rel = f"{out_rel}/{args.tag_prefix}_{args.n_slices}slices.selection.npz"
     if hub.exists(done_rel):
         raise RuntimeError(f"{done_rel} exists; slices already written")
     idx: dict[str, np.ndarray] = {}
@@ -620,27 +626,42 @@ def cmd_slice_esmatlas_db(args: argparse.Namespace) -> None:
             raise RuntimeError(f"{db}{s}.index keys differ from {db}.index")
         if not np.all(np.diff(a[:, 1]) > 0):
             raise RuntimeError(f"{db}{s} data are not stored in key order, which streaming needs")
-    with hub.stream(f"{db}_h") as fh:  # headers end in "\n\0": whole lines never split a header
-        ids = np.concatenate([_mgyp_ids(b) for b in _line_blocks(fh)])
-    if ids.size != n_db:
-        raise RuntimeError(f"Parsed {ids.size:,} MGYP ids from {db}_h for {n_db:,} index entries")
-    want = np.unique(ids)
-    parquet = _fetch_within(hub, args.quality_parquet, scratch / "quality.parquet", args.scratch_gib)
-    plddt_u, ptm_u = _load_esmatlas_quality(parquet, want)
-    parquet.unlink()
-    pos = np.searchsorted(want, ids)
-    plddt, ptm = plddt_u[pos], ptm_u[pos]
-    del want, plddt_u, ptm_u, pos
-    seq_len = idx[""][:, 2] - 2  # stored residues + "\n\0"
-    keep = (seq_len >= args.min_len) & (seq_len <= args.max_len) & (plddt >= args.min_plddt) & (ptm >= args.min_ptm)
-    sel = np.flatnonzero(keep)
-    n = int(sel.size)
-    log(f"{args.tag_prefix}: {n_db:,} entries; {int(np.isnan(plddt).sum()):,} without metadata; "
-        f"{n:,} pass length + pLDDT>={args.min_plddt} + pTM>={args.min_ptm} -> {args.n_slices} slices")
-    if n == 0:
-        raise RuntimeError(f"0 eligible entries in {db}")
-    sel_ids, sel_plddt, sel_ptm = ids[sel], plddt[sel], ptm[sel]
-    del ids, plddt, ptm, seq_len, keep
+    sel_meta = np.asarray([n_db, args.min_len, args.max_len, args.min_plddt, args.min_ptm, args.n_slices], dtype=np.float64)
+    if hub.exists(sel_rel):
+        sel_p = _fetch_within(hub, sel_rel, scratch / "selection.npz", args.scratch_gib)
+        with np.load(sel_p) as z:
+            if not np.array_equal(z["meta"], sel_meta):
+                raise RuntimeError(f"{sel_rel} records other filters ({z['meta'].tolist()}); refusing to resume")
+            sel, sel_ids, sel_plddt, sel_ptm = z["sel"], z["ids"], z["plddt"], z["ptm"]
+        sel_p.unlink()
+        n = int(sel.size)
+        log(f"{args.tag_prefix}: resuming with the staged selection of {n:,} entries")
+    else:
+        with hub.stream(f"{db}_h") as fh:  # headers end in "\n\0": whole lines never split a header
+            ids = np.concatenate([_mgyp_ids(b) for b in _line_blocks(fh)])
+        if ids.size != n_db:
+            raise RuntimeError(f"Parsed {ids.size:,} MGYP ids from {db}_h for {n_db:,} index entries")
+        want = np.unique(ids)
+        parquet = _fetch_within(hub, args.quality_parquet, scratch / "quality.parquet", args.scratch_gib)
+        plddt_u, ptm_u = _load_esmatlas_quality(parquet, want)
+        parquet.unlink()
+        pos = np.searchsorted(want, ids)
+        plddt, ptm = plddt_u[pos], ptm_u[pos]
+        del want, plddt_u, ptm_u, pos
+        seq_len = idx[""][:, 2] - 2  # stored residues + "\n\0"
+        keep = (seq_len >= args.min_len) & (seq_len <= args.max_len) & (plddt >= args.min_plddt) & (ptm >= args.min_ptm)
+        sel = np.flatnonzero(keep)
+        n = int(sel.size)
+        log(f"{args.tag_prefix}: {n_db:,} entries; {int(np.isnan(plddt).sum()):,} without metadata; "
+            f"{n:,} pass length + pLDDT>={args.min_plddt} + pTM>={args.min_ptm} -> {args.n_slices} slices")
+        if n == 0:
+            raise RuntimeError(f"0 eligible entries in {db}")
+        sel_ids, sel_plddt, sel_ptm = ids[sel], plddt[sel], ptm[sel]
+        del ids, plddt, ptm, seq_len, keep
+        sel_p = scratch / "selection.npz"
+        np.savez(sel_p, meta=sel_meta, sel=sel, ids=sel_ids, plddt=sel_plddt, ptm=sel_ptm)
+        hub.stage(sel_rel, sel_p)
+        sel_p.unlink()
     bounds = [n * i // args.n_slices for i in range(args.n_slices + 1)]
     # a slice in scratch: its entries in four data files, plus four index lines and one quality line per entry
     entry_bytes = np.concatenate([[0], np.cumsum(sum(a[sel, 2] for a in idx.values()) + 200)])
@@ -652,6 +673,9 @@ def cmd_slice_esmatlas_db(args: argparse.Namespace) -> None:
         data = {s: _ForwardReader(streams.enter_context(hub.stream(f"{db}{s}")), f"{db}{s}") for s in FOLDSEEK_SUFFIXES}
         for s_i in range(args.n_slices):
             name = f"{args.tag_prefix}_s{s_i:03d}"
+            if hub.exists(f"{out_rel}/{name}/slice.done"):
+                log(f"{args.tag_prefix}: slice {s_i:03d} already staged; skipped")
+                continue
             sdir = scratch / name
             sdir.mkdir()
             rows = sel[bounds[s_i] : bounds[s_i + 1]]
@@ -668,6 +692,9 @@ def cmd_slice_esmatlas_db(args: argparse.Namespace) -> None:
                     q_fh.write(f"MGYP{int(sel_ids[j]):012d}\t{sel_plddt[j]:.3f}\t{sel_ptm[j]:.4f}\n")
             for f in sorted(sdir.iterdir()):
                 hub.stage(f"{out_rel}/{name}/{f.name}", f)
+            marker = scratch / "slice.done"
+            marker.write_text(json.dumps({"n_entries": int(rows.size)}) + "\n")
+            hub.stage(f"{out_rel}/{name}/slice.done", marker)  # last: a slice with it is complete
             shutil.rmtree(sdir)
             log(f"{args.tag_prefix}: slice {s_i:03d} staged ({rows.size:,} entries)")
     done = scratch / "slices.done"
@@ -689,6 +716,7 @@ def cmd_enqueue_foldseek_slices(args: argparse.Namespace) -> None:
     )
     if not slices:
         raise RuntimeError(f"No slices for {args.tag_prefix} in {stage}")
+    rank = itertools.count()
     for p in slices:
         prefix_name = _slice_db_prefix_name(args.tag_prefix, p.name)
         payload: dict[str, Any] = {
@@ -702,7 +730,8 @@ def cmd_enqueue_foldseek_slices(args: argparse.Namespace) -> None:
         }
         if p.is_dir():
             payload["slice_dir_rel"] = str(p.relative_to(root))
-            payload["slice_files"] = sorted(f.name for f in p.iterdir() if f.is_file() and f.name != "entry_quality.tsv")
+            payload["slice_files"] = sorted(
+                f.name for f in p.iterdir() if f.is_file() and f.name not in ("entry_quality.tsv", "slice.done"))
         else:
             payload["slice_rel"] = str(p.relative_to(root))
         if args.quality == "per_entry_quality_tsv":
@@ -710,11 +739,12 @@ def cmd_enqueue_foldseek_slices(args: argparse.Namespace) -> None:
         elif args.quality == "afdb_cluster_rep_plddt":
             payload["quality_rel"] = args.quality_rel
         if args.parts == 1:
-            queue.enqueue(f"s3d_{prefix_name}", payload, priority=args.priority)
+            queue.enqueue(f"s3d_{prefix_name}", payload, priority=args.priority + next(rank) * args.rank_priority)
             continue
         for k in range(args.parts):  # entry stripes of one slice, so a slice spreads over several workers
             part = {**payload, "partition_idx": k, "num_partitions": args.parts}
-            queue.enqueue(f"s3d_{prefix_name}_p{k}of{args.parts}", part, priority=args.priority)
+            queue.enqueue(f"s3d_{prefix_name}_p{k}of{args.parts}", part,
+                          priority=args.priority + next(rank) * args.rank_priority)
     log(f"{args.tag_prefix}: {len(slices)} slices x {args.parts} parts offered to the queue")
 
 
@@ -1037,6 +1067,55 @@ def cmd_progress_log(args: argparse.Namespace) -> None:
         time.sleep(args.interval_sec)
 
 
+# A queue task's shards are named `<kind prefix><task_id>[_zero|_open]_partNN_shardNNNN`; legacy shards are not.
+SHARD_TASK_RE = re.compile(
+    r"^(?:struct3d_open_comp_|struct3d_|seq_open_comp_|seq_)(?P<task>.+?)(?:_zero|_open)?_part\d+_shard\d+$"
+)
+
+
+def cmd_final_shard_list(args: argparse.Namespace) -> None:
+    """Write the shard `rel_path`s an index build may use: a queue task's shards only once the task is done, and only
+    those its final run wrote (manifest written after the task's last claim, so a shard left by an interrupted earlier
+    run is never mixed in); a shard named after no queue task only when its source tag matches `--legacy-source-tags`.
+    Dot-prefixed directories (uploads in flight) are never listed. A JSON summary beside the list counts what was
+    listed and what was left out, by shard kind, task family or legacy tag, and reason."""
+    root, q = args.megacorpus_root, args.megacorpus_root / "_work_queue"
+    state = {p.stem: sub for sub in QUEUE_SUBDIRS for p in (q / sub).glob("*.json")}
+    listed: list[str] = []
+    counts: Counter[str] = Counter()
+    claim_unix: dict[str, float] = {}
+    for kind in SHARD_KINDS:
+        for d in sorted(p for p in (root / kind).iterdir() if p.is_dir() and not p.name.startswith(".")):
+            m = SHARD_TASK_RE.match(d.name)
+            task = m.group("task") if m and m.group("task") in state else None
+            if task is None:
+                tag = str(json.loads((d / "shard_manifest.json").read_text(encoding="utf-8")).get("source_tag", ""))
+                ok = bool(args.legacy_source_tags) and _source_tag_allowed(tag, include_source_tags=args.legacy_source_tags)
+                counts[f"{kind}|legacy:{tag}|{'listed' if ok else 'legacy_tag_not_allowed'}"] += 1
+            else:
+                family = re.sub(r"_(s\d{3}_p\d+of\d+|c\d+|s\d+)$", "", task)
+                if state[task] != "done":
+                    ok, why = False, f"task_{state[task]}"
+                else:
+                    if task not in claim_unix:
+                        doc = json.loads((q / "done" / f"{task}.json").read_text(encoding="utf-8"))
+                        claim_unix[task] = float(doc.get("claimed_unix") or datetime.fromisoformat(
+                            str(doc["claimed_utc"]).replace("Z", "+00:00")).timestamp())
+                    ok = (d / "shard_manifest.json").stat().st_mtime >= claim_unix[task]
+                    why = "listed" if ok else "written_before_final_claim"
+                counts[f"{kind}|{family}|{why}"] += 1
+            if ok:
+                listed.append(f"{kind}/{d.name}")
+    if not listed:
+        raise RuntimeError("No shard qualifies for the index")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text("".join(f"{r}\n" for r in listed), encoding="utf-8")
+    summary = {"created_utc": _now(), "n_listed": len(listed), "legacy_source_tags": args.legacy_source_tags,
+               "counts": {k: counts[k] for k in sorted(counts)}}
+    write_json_with_sha256(args.output.with_suffix(".summary.json"), summary)
+    log(f"{len(listed)} shards listed in {args.output.name}; {sum(v for k, v in counts.items() if not k.endswith('|listed'))} left out")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--megacorpus-root", type=Path, default=None, help="Required by every dev-box subcommand.")
@@ -1061,6 +1140,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--reason", default="legacy_work_queue")
     r.add_argument("--include-running", action="store_true", help="Only when no legacy worker is alive.")
     r.set_defaults(func=cmd_retire_legacy_queue)
+
+    fl = sub.add_parser("final-shard-list", help="Shards of completed tasks (and allowed legacy shards) for an index.")
+    fl.add_argument("--output", type=Path, required=True, help="Shard list to write (a .summary.json goes beside it).")
+    fl.add_argument("--legacy-source-tags", type=_csv, default=[],
+                    help="Source tags (exact, or `prefix*`) of shards named after no queue task to include.")
+    fl.set_defaults(func=cmd_final_shard_list)
 
     rq = sub.add_parser("requeue-failed", help="Return failed tasks to pending once their root cause is fixed.")
     rq.add_argument("--task-regex", required=True)
@@ -1115,6 +1200,8 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--tracks", type=_csv, default=[TRACK_A, TRACK_B])
     e.add_argument("--parts", type=int, default=1, help="Split each slice into this many entry-striped tasks.")
     e.add_argument("--priority", type=int, required=True)
+    e.add_argument("--rank-priority", action="store_true",
+                   help="Give the n-th task (slice-major) priority + n, so a family ranked the same way interleaves.")
     e.set_defaults(func=cmd_enqueue_foldseek_slices)
 
     d = sub.add_parser("enqueue-delta-screens")

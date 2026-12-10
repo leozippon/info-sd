@@ -60,6 +60,7 @@ from src.infosd.panmodal_arena.dual_track_index import (  # noqa: E402
     TRACK_B_DEFAULT_INDEX_FILENAME,
     TRACK_B_ID,
     WSD_BIFURCATION_DEFAULT_FILENAME,
+    _struct3d_duplicate_mask,
     WSD_FORK_CHECKPOINT_FILENAME,
     WSD_FORK_MANIFEST_FILENAME,
     build_track_a_zero_leakage_index,
@@ -1491,3 +1492,29 @@ def test_verify_staged_shard_rejects_tampered_files_and_a_mismatched_manifest(tm
     shutil.copyfile(root / entry["rel_path"] / "seq_sha256.bin", d / "seq_sha256.bin")
     with pytest.raises(RuntimeError, match="expected exactly"):
         verify_staged_shard(entry, staged)
+
+
+def test_struct3d_dedup_keeps_first_candidate_and_refuses_key_collisions(tmp_path: Path) -> None:
+    """Index-time 3D dedup: the first candidate in shard order survives, a dropped chain never does, and two distinct
+    hashes sharing the 8-byte key raise instead of silently dropping a distinct chain."""
+    a, b, c = (np.full(32, v, dtype=np.uint8) for v in (1, 2, 3))
+    a_twin_key = a.copy()
+    a_twin_key[31] = 9  # same first 8 bytes as `a`, different sequence
+
+    def run(shards: list[list[np.ndarray]], candidate: list[bool]) -> list[bool]:
+        paths, starts, rows = [], [], []
+        for k, digests in enumerate(shards):
+            path = tmp_path / f"sha{k}.bin"
+            np.stack(digests).tofile(path)
+            paths.append(path)
+            starts.append(len(rows))
+            rows.extend(digests)
+        mat = np.stack(rows)
+        keys = np.ascontiguousarray(mat[:, :8]).view(">u8").ravel().astype(np.uint64)
+        return _struct3d_duplicate_mask(keys, np.asarray(candidate), np.asarray(starts, dtype=np.int64), paths).tolist()
+
+    # chain 0 (a) is dropped by a shield, so the copy of `a` in shard 1 survives; the later copies of `a` and `b` go
+    assert run([[a, b], [a, c, b, a]], [False, True, True, True, True, True]) == [False, False, False, False, True, True]
+    with pytest.raises(RuntimeError, match="wider key"):
+        run([[a], [a_twin_key]], [True, True])
+

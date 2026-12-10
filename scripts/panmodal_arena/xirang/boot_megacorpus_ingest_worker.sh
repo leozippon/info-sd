@@ -65,7 +65,7 @@ retry "code bundle behind $POINTER" code_now || exit 1
 WRAP=()
 if [ -n "${MEGACORPUS_CPUS:-}" ]; then WRAP+=(taskset -c "$MEGACORPUS_CPUS" nice -n 19 ionice -c3); fi
 if [ -n "${MEGACORPUS_MEM_GIB:-}" ]; then WRAP+=(prlimit "--as=$((MEGACORPUS_MEM_GIB * 1024 * 1024 * 1024))" --); fi
-worker() {  # worker <id>: run a queue worker, restarting it on the current code bundle whenever it exits for one
+worker() {  # worker <id>: run a queue worker on the current code bundle; restart it whenever it exits, except at its idle limit
   local rel dir rc
   mkdir -p "$ROOT/scratch/$1"
   while true; do
@@ -80,7 +80,11 @@ worker() {  # worker <id>: run a queue worker, restarting it on the current code
       --scratch "$ROOT/scratch/$1" --shield-dir "$ROOT/shield" \
       --min-free-gib "${MEGACORPUS_MIN_FREE_GIB:-2}" --max-scratch-gib "${MEGACORPUS_MAX_SCRATCH_GIB:-36}" \
       --task-kinds "${MEGACORPUS_TASK_KINDS:-}" --code-pointer "$POINTER" --code-rel "$rel") || rc=$?
-    [ "$rc" -eq 75 ] || return "$rc"  # 75: the worker left for a newer code bundle
+    case "$rc" in
+      0) return 0 ;;  # idle limit reached
+      75) ;;  # left for a newer code bundle
+      *) echo "worker exited with rc=$rc; restarting in 60 s" >&2; sleep 60 ;;
+    esac
   done
 }
 if [ "$N" -eq 1 ]; then
