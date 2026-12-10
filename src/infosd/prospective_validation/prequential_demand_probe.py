@@ -13,9 +13,9 @@ prequential code length belongs to its learner, so batch, learning rate and warm
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import contextlib
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 import json
 import math
@@ -34,7 +34,7 @@ from ..memory_capacity.optimizers import set_optimizer_lr
 from ..panmodal_arena import prequential_demand
 from ..provenance import collect_runtime_provenance
 from ..supply_demand.corpus import sha256_file
-from ..supply_demand.objectives import PackedSequenceStore, compute_objective_loss, prepare_mlm15_batch
+from ..supply_demand.objectives import PackedSequenceStore, PreparedBatch, compute_objective_loss, prepare_mlm15_batch
 from ..supply_demand.training import ActiveLease, DistributedContext, SharedLeaseManager, setup_distributed
 from .demand_supply_matrix import (
     CODE_ROOT,
@@ -176,48 +176,18 @@ def build_probe_queue(
     return payload
 
 
-def _probe_evaluation(
-    run_spec: ProspectiveRunSpec,
-    backbone: nn.Module,
-    stores: Mapping[str, PackedSequenceStore],
-    core_holdout: PackedSequenceStore | None,
-    ctx: DistributedContext,
-    *,
-    n_draws: int,
-) -> dict[str, Any]:
-    """The registered readout on the run's own splits and, with `core_holdout`, with the common-core tier's
-    unseen homologs in place of the run's own (as `evaluate_common_core_holdout` scores them)."""
-    spec = replace(run_spec, eval_draws=int(n_draws))
-    own = _registered_run_readout(spec, backbone, stores, tokenizer=None, ctx=ctx)
-    core = (
-        own
-        if core_holdout is None
-        else _registered_run_readout(spec, backbone, {**stores, "unseen_homolog": core_holdout}, tokenizer=None, ctx=ctx)
-    )
-    return {
-        "n_draws": int(n_draws),
-        **{key: float(own[key]) for key in PROBE_EVALUATION_KEYS},
-        "common_core": {key: float(core[key]) for key in COMMON_CORE_METRICS},
-    }
+@dataclass
+class _Learner:
+    backbone: nn.Module
+    train_model: nn.Module
+    optimizer: torch.optim.Optimizer
+    optimizer_meta: dict[str, Any]
+    peak_lr: float
+    parameter_counts: dict[str, int]
+    architecture_meta: dict[str, Any]
 
 
-def execute_probe_run(
-    run_spec: ProspectiveRunSpec,
-    out_dir: Path | str,
-    *,
-    bundle: ProspectiveNaturalBundle,
-    ctx: DistributedContext,
-    common_core_m: int = COMMON_CORE_M,
-    lease_manager: SharedLeaseManager | None = None,
-    active_lease: ActiveLease | None = None,
-    heartbeat_interval_sec: float = 30.0,
-) -> dict[str, Any]:
-    """Train one probe run for a single pass, writing its step log and, at the end, its receipt.
-
-    The model and the optimizer are built as the natural-data run of the same tier builds them; the data order of
-    the pass and the masks follow the run seed as in that run's first epoch. Nothing is checkpointed: a pass is
-    minutes long, and an interrupted run starts again from step 0.
-    """
+def _require_probe_spec(run_spec: ProspectiveRunSpec) -> None:
     if (
         canonicalize_experiment_name(run_spec.experiment) != EXPERIMENT_PREQUENTIAL_PROBE
         or run_spec.config_id != CONFIG_A_ID
@@ -229,31 +199,17 @@ def execute_probe_run(
             f"{run_spec.run_id!r} is not a probe run: expected experiment {EXPERIMENT_PREQUENTIAL_PROBE!r}, "
             f"{CONFIG_A_ID!r}, lr_schedule {PROBE_LR_SCHEDULE!r}, one epoch and no gradient accumulation"
         )
-    out_root = Path(out_dir).resolve()
-    receipt_path = probe_receipt_path(out_root, run_spec.run_id)
-    step_log_path = probe_step_log_path(out_root, run_spec.run_id)
-    if ctx.rank == 0:
-        receipt_path.parent.mkdir(parents=True, exist_ok=True)
-        step_log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    prov = collect_runtime_provenance(run_spec)
-    m_val, seed = int(run_spec.m_superfamilies), int(run_spec.seed)
-    stores = bundle.load_tier_stores(m_val, eval_max_sequences=run_spec.eval_max_sequences)
-    core_holdout = (
-        None
-        if m_val == int(common_core_m)
-        else bundle.load_tier_stores(common_core_m, eval_max_sequences=run_spec.eval_max_sequences)["unseen_homolog"]
-    )
-    train = stores["train"]
-    lengths = train.lengths
 
+def _build_learner(run_spec: ProspectiveRunSpec, train: PackedSequenceStore, ctx: DistributedContext) -> _Learner:
+    """Model and optimizer as the natural-data run of the same tier builds them, initialized from the run seed."""
+    seed = int(run_spec.seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
     backbone, arch_spec, arch_meta = _build_natural_run_model(run_spec, train, tokenizer=None, device=ctx.device)
-    counts = count_prospective_parameters(backbone)
     optimizer, opt_meta, peak_lr = _build_natural_run_optimizer(
         run_spec, backbone, arch_spec, world_size=ctx.world_size, device=ctx.device
     )
@@ -262,19 +218,168 @@ def execute_probe_run(
         ddp_kw = {"device_ids": [ctx.local_rank], "output_device": ctx.local_rank} if ctx.device.type == "cuda" else {}
         train_model = DDP(backbone, **ddp_kw)
     backbone.train()
-    dropout_active = any(isinstance(mod, nn.Dropout) and mod.p > 0.0 for mod in backbone.modules())
+    return _Learner(backbone, train_model, optimizer, opt_meta, float(peak_lr), count_prospective_parameters(backbone), arch_meta)
 
-    # The pass: the first epoch of the natural-data run's batching, every sequence in exactly one batch
-    micro_bs = max(1, int(run_spec.batch_size))
-    steps = _build_epoch_length_sorted_microbatches(
-        lengths, micro_batch_size=micro_bs, world_size=ctx.world_size, seed=seed, epoch_1based=1
+
+def _learner_record(run_spec: ProspectiveRunSpec, learner: _Learner, ctx: DistributedContext, **schedule: Any) -> dict[str, Any]:
+    return {
+        "optimizer": run_spec.optimizer,
+        "optimizer_meta": learner.optimizer_meta,
+        "global_batch_sequences": max(1, int(run_spec.batch_size)) * int(ctx.world_size),
+        "world_size": int(ctx.world_size),
+        "peak_lr": learner.peak_lr,
+        "muon_lr": float(run_spec.muon_lr),
+        "weight_decay": float(run_spec.weight_decay),
+        "grad_clip_max_norm": PROBE_GRAD_CLIP_MAX_NORM,
+        "training_mask_rate": float(run_spec.training_mask_rate),
+        "precision": run_spec.precision,
+        **schedule,
+    }
+
+
+def _epoch_batches(
+    run_spec: ProspectiveRunSpec, train: PackedSequenceStore, ctx: DistributedContext, epoch_1based: int
+) -> list[list[np.ndarray]]:
+    """The optimizer steps of one pass over `train`, each a list of per-rank sequence indices, as a natural-data
+    run batches that epoch: every sequence in exactly one batch."""
+    return _build_epoch_length_sorted_microbatches(
+        train.lengths,
+        micro_batch_size=max(1, int(run_spec.batch_size)),
+        world_size=ctx.world_size,
+        seed=int(run_spec.seed),
+        epoch_1based=epoch_1based,
     )
+
+
+# A step's masked batch from `(tokens, lengths, sequence indices, pass index, generator)`
+PrepareBatch = Callable[[torch.Tensor, torch.Tensor, np.ndarray, int, torch.Generator], PreparedBatch]
+
+
+def _random_mask_batch(run_spec: ProspectiveRunSpec) -> PrepareBatch:
+    """The training objective's batch: a fresh random mask at the run's mask rate."""
+
+    def prepare(tokens: torch.Tensor, lengths: torch.Tensor, _indices: np.ndarray, _pass: int, gen: torch.Generator) -> PreparedBatch:
+        return prepare_mlm15_batch(tokens, lengths, mask_fraction=float(run_spec.training_mask_rate), objective="mlm_15", generator=gen)
+
+    return prepare
+
+
+def _train_steps(
+    run_spec: ProspectiveRunSpec,
+    learner: _Learner,
+    train: PackedSequenceStore,
+    ctx: DistributedContext,
+    *,
+    passes: Iterable[list[list[np.ndarray]]],
+    prepare: PrepareBatch,
+    warmup_steps: int,
+    lr_scale: float = 1.0,
+) -> Iterator[dict[str, Any]]:
+    """Train through `passes`, yielding after every optimizer step what that step scored before its update: the
+    masked residues of its batch over all ranks and their code length in bits. The learning rate rises linearly
+    over `warmup_steps` and then stays at `lr_scale` times the peak rate."""
+    seed = int(run_spec.seed)
+    ac_ctx = _eval_autocast_ctx(ctx.device, run_spec.precision)
+    step = 0
+    learner.optimizer.zero_grad(set_to_none=True)
+    for pass_index, steps in enumerate(passes):
+        for step_in_pass, rank_slices in enumerate(steps, start=1):
+            step += 1
+            step_t0 = time.monotonic()
+            mine = rank_slices[ctx.rank]
+            # A rank without sequences in the last step runs a zero-weight forward so the ranks stay in step
+            idle = mine.size == 0
+            indices = np.zeros(1, dtype=np.int64) if idle else mine
+            n_active = sum(1 for idx in rank_slices if idx.size > 0)
+            gen = torch.Generator(device=ctx.device)
+            gen.manual_seed(seed + 1_000_003 * (pass_index + 1) + 97 * (step_in_pass - 1) + ctx.rank)
+            tokens, tok_lengths = train.collate_indices(indices, device=ctx.device, pad_to_multiple=8)
+            batch = prepare(tokens, tok_lengths, indices, pass_index, gen)
+            with ac_ctx:
+                logits = learner.train_model(batch.input_ids, batch.attention_mask, right_padded=True)
+            loss = compute_objective_loss(logits, batch)  # nats per masked residue, before this batch's update
+            n_coded = 0.0 if idle else float(batch.loss_mask.sum().item())
+            code = torch.tensor(
+                [n_coded, n_coded * float(loss.detach().double().item()) / LN2], dtype=torch.float64, device=ctx.device
+            )
+            (loss * (0.0 if idle else float(ctx.world_size) / float(n_active))).backward()
+            if ctx.is_distributed:
+                dist.all_reduce(code, op=dist.ReduceOp.SUM)
+            step_coded, step_bits = int(round(code[0].item())), float(code[1].item())
+            if not math.isfinite(step_bits):
+                raise FloatingPointError(f"Non-finite code length at step {step} of {run_spec.run_id!r}")
+
+            lr_multiplier = min(1.0, float(step) / float(warmup_steps))
+            set_optimizer_lr(learner.optimizer, learner.peak_lr * float(lr_scale) * lr_multiplier, peak_lr=learner.peak_lr)
+            torch.nn.utils.clip_grad_norm_(learner.backbone.parameters(), max_norm=PROBE_GRAD_CLIP_MAX_NORM)
+            learner.optimizer.step()
+            learner.optimizer.zero_grad(set_to_none=True)
+            yield {
+                "global_step": step,
+                "pass": pass_index,
+                "step_in_pass": step_in_pass,
+                "step_tokens": int(sum(int(train.lengths[idx].sum()) for idx in rank_slices)),
+                "coded_tokens": step_coded,
+                "code_bits": step_bits,
+                "lr_multiplier": lr_multiplier,
+                "step_wall_sec": round(time.monotonic() - step_t0, 4),
+            }
+
+
+def _heartbeat(lease_manager: SharedLeaseManager | None, active_lease: ActiveLease | None) -> None:
+    if lease_manager is not None and active_lease is not None:
+        lease_manager.heartbeat(active_lease)
+
+
+def _publish(
+    receipt_path: Path, receipt: dict[str, Any], lease_manager: SharedLeaseManager | None, active_lease: ActiveLease | None
+) -> None:
+    if lease_manager is not None and active_lease is not None and not lease_manager.verify_ownership(active_lease):
+        raise RuntimeError(f"Lost lease ownership before publishing {receipt['run_id']!r}")
+    atomic_write_canonical_infosd_json(receipt_path, receipt)
+
+
+def _run_online_stream(
+    run_spec: ProspectiveRunSpec,
+    out_root: Path,
+    ctx: DistributedContext,
+    train: PackedSequenceStore,
+    *,
+    index: tuple[str, str],
+    n_passes: int,
+    prepare: PrepareBatch,
+    evaluation_steps: Callable[[int], Sequence[int]],
+    evaluate: Callable[[_Learner, Mapping[str, Any]], dict[str, Any]],
+    lease_manager: SharedLeaseManager | None,
+    active_lease: ActiveLease | None,
+    heartbeat_interval_sec: float,
+) -> dict[str, Any]:
+    """Code `train` online, writing the step log in the flagship's format, and return the parts of a receipt.
+
+    The stream is `n_passes` passes over `train` in one order, the first epoch of the natural-data run's batching;
+    `prepare` says which residues a pass hides, and each step's hidden residues are scored before the update that
+    learns from them. `evaluation_steps` maps the steps of a pass to the global steps after which `evaluate` is
+    called with the learner and the step (`final` marks the last step). `index` names the training set and gives
+    its digest. Nothing is checkpointed: an interrupted run starts again from step 0.
+    """
+    step_log_path = probe_step_log_path(out_root, run_spec.run_id)
+    if ctx.rank == 0:
+        probe_receipt_path(out_root, run_spec.run_id).parent.mkdir(parents=True, exist_ok=True)
+        step_log_path.parent.mkdir(parents=True, exist_ok=True)
+    prov = collect_runtime_provenance(run_spec)
+    learner = _build_learner(run_spec, train, ctx)
+    counts = learner.parameter_counts
+    dropout_active = any(isinstance(mod, nn.Dropout) and mod.p > 0.0 for mod in learner.backbone.modules())
+
+    steps = _epoch_batches(run_spec, train, ctx, 1)
     order = np.concatenate([idx for rank_slices in steps for idx in rank_slices])
     if not np.array_equal(np.sort(order), np.arange(train.n_sequences)):
-        raise RuntimeError(f"The pass of {run_spec.run_id!r} does not hold every training sequence exactly once")
-    n_steps = len(steps)
-    warmup_steps = max(1, int(round(PROBE_WARMUP_PASS_FRACTION * n_steps)))
-    evaluation_steps = probe_evaluation_steps(n_steps)
+        raise RuntimeError(f"A pass of {run_spec.run_id!r} does not hold every training sequence exactly once")
+    steps_per_pass = len(steps)
+    n_steps = steps_per_pass * int(n_passes)
+    warmup_steps = max(1, int(round(PROBE_WARMUP_PASS_FRACTION * steps_per_pass)))
+    due = set(evaluation_steps(steps_per_pass))
+    global_batch = max(1, int(run_spec.batch_size)) * int(ctx.world_size)
 
     step_log = None
     if ctx.rank == 0:
@@ -297,116 +402,66 @@ def execute_probe_run(
                 "P_trunk": int(counts["n_params_active_core"]),
                 "P_active": int(counts["n_params_total"] - counts["n_params_sparse_engram"] - counts["n_params_sparse_moe"]),
             },
-            "peak_lr": float(peak_lr),
-            "index": f"train_M{m_val}.npz",
-            "index_sha256": sha256_file(bundle.splits_dir / f"train_M{m_val}.npz"),
+            "peak_lr": learner.peak_lr,
+            "index": index[0],
+            "index_sha256": index[1],
             "total_sequences": int(train.n_sequences),
             "total_sequence_tokens": int(train.total_tokens),
-            "sampler_seed": seed,
-            "global_batch_items": micro_bs * int(ctx.world_size),
-            "n_seq_per_global_batch": micro_bs * int(ctx.world_size),
+            "sampler_seed": int(run_spec.seed),
+            "global_batch_items": global_batch,
+            "n_seq_per_global_batch": global_batch,
             "n_3d_per_global_batch": 0,
-            "steps_per_sampler_epoch": n_steps,
+            "steps_per_sampler_epoch": steps_per_pass,
             "sampler_epoch": 0,
             "started_utc": _now_utc(),
         }) + "\n")
 
-    ac_ctx = _eval_autocast_ctx(ctx.device, run_spec.precision)
     t_start = time.perf_counter()
     last_heartbeat = t_start
     realized_tokens_seen, coded_total, bits_total, eval_wall_sec = 0, 0, 0.0, 0.0
     evaluations: list[dict[str, Any]] = []
-    optimizer.zero_grad(set_to_none=True)
     try:
-        for step, rank_slices in enumerate(steps, start=1):
-            step_t0 = time.monotonic()
-            mine = rank_slices[ctx.rank]
-            # A rank without sequences in the last step runs a zero-weight forward so the ranks stay in step
-            idle = mine.size == 0
-            n_active = sum(1 for idx in rank_slices if idx.size > 0)
-            gen = torch.Generator(device=ctx.device)
-            gen.manual_seed(seed + 1_000_003 + 97 * (step - 1) + ctx.rank)
-            tokens, tok_lengths = train.collate_indices(
-                np.zeros(1, dtype=np.int64) if idle else mine, device=ctx.device, pad_to_multiple=8
-            )
-            batch = prepare_mlm15_batch(
-                tokens, tok_lengths, mask_fraction=float(run_spec.training_mask_rate), objective="mlm_15", generator=gen
-            )
-            with ac_ctx:
-                logits = train_model(batch.input_ids, batch.attention_mask, right_padded=True)
-            loss = compute_objective_loss(logits, batch)  # nats per masked residue, before this batch's update
-            n_coded = 0.0 if idle else float(batch.loss_mask.sum().item())
-            code = torch.tensor(
-                [n_coded, n_coded * float(loss.detach().double().item()) / LN2], dtype=torch.float64, device=ctx.device
-            )
-            (loss * (0.0 if idle else float(ctx.world_size) / float(n_active))).backward()
-            if ctx.is_distributed:
-                dist.all_reduce(code, op=dist.ReduceOp.SUM)
-            step_coded, step_bits = int(round(code[0].item())), float(code[1].item())
-            if not math.isfinite(step_bits):
-                raise FloatingPointError(f"Non-finite code length at step {step} of {run_spec.run_id!r}")
-
-            lr_multiplier = min(1.0, float(step) / float(warmup_steps))
-            set_optimizer_lr(optimizer, peak_lr * lr_multiplier, peak_lr=peak_lr)
-            torch.nn.utils.clip_grad_norm_(backbone.parameters(), max_norm=PROBE_GRAD_CLIP_MAX_NORM)
-            optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
-
-            step_tokens = int(sum(int(lengths[idx].sum()) for idx in rank_slices))
-            realized_tokens_seen += step_tokens
-            coded_total += step_coded
-            bits_total += step_bits
+        for st in _train_steps(
+            run_spec, learner, train, ctx, passes=[steps] * int(n_passes), prepare=prepare, warmup_steps=warmup_steps
+        ):
+            step = int(st["global_step"])
+            realized_tokens_seen += st["step_tokens"]
+            coded_total += st["coded_tokens"]
+            bits_total += st["code_bits"]
             if step_log is not None:
                 step_log.write(json.dumps({
                     "global_step": step,
                     "realized_tokens_seen": realized_tokens_seen,
-                    "step_tokens": step_tokens,
-                    "sampler_epoch": 0,
+                    "step_tokens": st["step_tokens"],
+                    "sampler_epoch": st["pass"],
                     "phase": prequential_demand.FIRST_PASS_PHASE,
-                    "lr_multiplier": lr_multiplier,
-                    "loss_total": step_bits * LN2 / step_coded,
-                    "seq_doc_coded_tokens": step_coded,
-                    "seq_doc_code_bits": step_bits,
+                    "lr_multiplier": st["lr_multiplier"],
+                    "loss_total": st["code_bits"] * LN2 / st["coded_tokens"],
+                    "seq_doc_coded_tokens": st["coded_tokens"],
+                    "seq_doc_code_bits": st["code_bits"],
                     "struct_doc_coded_tokens": 0,
                     "struct_doc_code_bits": 0.0,
-                    "step_wall_sec": round(time.monotonic() - step_t0, 4),
+                    "step_wall_sec": st["step_wall_sec"],
                     "unix_time": round(time.time(), 3),
                 }) + "\n")
-
-            if step in evaluation_steps:
+            if step in due:
                 eval_t0 = time.perf_counter()
-                n_draws = int(run_spec.eval_draws) if step == n_steps else min(PROBE_INTERMEDIATE_EVAL_DRAWS, int(run_spec.eval_draws))
                 evaluations.append({
                     "global_step": step,
                     "realized_tokens_seen": realized_tokens_seen,
-                    **_probe_evaluation(run_spec, backbone, stores, core_holdout, ctx, n_draws=n_draws),
+                    **evaluate(learner, {**st, "steps_per_pass": steps_per_pass, "final": step == n_steps}),
                 })
                 eval_wall_sec += time.perf_counter() - eval_t0
             now = time.perf_counter()
-            if ctx.rank == 0 and lease_manager is not None and active_lease is not None and (
-                step in evaluation_steps or now - last_heartbeat >= float(heartbeat_interval_sec)
-            ):
-                lease_manager.heartbeat(active_lease)
+            if ctx.rank == 0 and (step in due or now - last_heartbeat >= float(heartbeat_interval_sec)):
+                _heartbeat(lease_manager, active_lease)
                 last_heartbeat = now
     finally:
         if step_log is not None:
             step_log.close()
 
-    if ctx.rank != 0:
-        return {"run_id": run_spec.run_id, "status": "complete"}
-    receipt: dict[str, Any] = {
-        "schema": PROBE_RUN_RECEIPT_SCHEMA,
-        "status": "complete",
-        "completed_at_utc": _now_utc(),
-        "run_id": run_spec.run_id,
-        "experiment": EXPERIMENT_PREQUENTIAL_PROBE,
-        "config_id": run_spec.config_id,
-        "scale_id": run_spec.scale_id,
-        "seed": seed,
-        "m_superfamilies": m_val,
-        "realized_dataset_d_tokens": int(train.total_tokens),
-        "n_training_sequences": int(train.n_sequences),
-        "single_pass": {
+    return {
+        "stream": {
             "n_steps": n_steps,
             "realized_tokens_seen": realized_tokens_seen,
             "coded_tokens": coded_total,
@@ -417,35 +472,154 @@ def execute_probe_run(
                 + ("dropout is active in that pass" if dropout_active else "the model has no active dropout")
             ),
         },
-        "learner": {
-            "optimizer": run_spec.optimizer,
-            "optimizer_meta": opt_meta,
-            "global_batch_sequences": micro_bs * int(ctx.world_size),
-            "world_size": int(ctx.world_size),
-            "mean_step_tokens": realized_tokens_seen / n_steps,
-            "peak_lr": float(peak_lr),
-            "muon_lr": float(run_spec.muon_lr),
-            "weight_decay": float(run_spec.weight_decay),
-            "lr_schedule": "linear warm-up over warmup_steps, then constant at the peak rate",
-            "warmup_steps": warmup_steps,
-            "grad_clip_max_norm": PROBE_GRAD_CLIP_MAX_NORM,
-            "training_mask_rate": float(run_spec.training_mask_rate),
-            "precision": run_spec.precision,
-        },
+        "learner": _learner_record(
+            run_spec,
+            learner,
+            ctx,
+            mean_step_tokens=realized_tokens_seen / n_steps,
+            lr_schedule="linear warm-up over warmup_steps, then constant at the peak rate",
+            warmup_steps=warmup_steps,
+        ),
         "parameter_counts": counts,
-        "architecture_meta": arch_meta,
+        "architecture_meta": learner.architecture_meta,
         "run_spec": run_spec.to_dict(),
         "provenance": prov,
-        "step_log": {"file": step_log_path.name, "sha256": sha256_file(step_log_path)},
-        "common_core_m_superfamilies": int(common_core_m),
+        "step_log": {"file": step_log_path.name, "sha256": sha256_file(step_log_path)} if ctx.rank == 0 else None,
         "evaluations": evaluations,
         "wall_sec": round(time.perf_counter() - t_start, 3),
         "evaluation_wall_sec": round(eval_wall_sec, 3),
     }
-    if lease_manager is not None and active_lease is not None and not lease_manager.verify_ownership(active_lease):
-        raise RuntimeError(f"Lost lease ownership before publishing {run_spec.run_id!r}")
-    atomic_write_canonical_infosd_json(receipt_path, receipt)
+
+
+def execute_probe_run(
+    run_spec: ProspectiveRunSpec,
+    out_dir: Path | str,
+    *,
+    bundle: ProspectiveNaturalBundle,
+    ctx: DistributedContext,
+    common_core_m: int = COMMON_CORE_M,
+    lease_manager: SharedLeaseManager | None = None,
+    active_lease: ActiveLease | None = None,
+    heartbeat_interval_sec: float = 30.0,
+) -> dict[str, Any]:
+    """Train one probe run for a single pass over its tier, writing its step log and, at the end, its receipt.
+
+    The model and the optimizer are built as the natural-data run of the same tier builds them; the data order of
+    the pass and the masks follow the run seed as in that run's first epoch. Along the pass the registered readout
+    is taken on the run's own splits and with the common-core tier's unseen homologs in place of its own (as
+    `evaluate_common_core_holdout` scores them), with fewer masking draws before the end of the pass.
+    """
+    _require_probe_spec(run_spec)
+    out_root = Path(out_dir).resolve()
+    m_val = int(run_spec.m_superfamilies)
+    stores = bundle.load_tier_stores(m_val, eval_max_sequences=run_spec.eval_max_sequences)
+    core_stores = (
+        None
+        if m_val == int(common_core_m)
+        else {**stores, "unseen_homolog": bundle.load_tier_stores(common_core_m, eval_max_sequences=run_spec.eval_max_sequences)["unseen_homolog"]}
+    )
+    train = stores["train"]
+
+    def evaluate(learner: _Learner, st: Mapping[str, Any]) -> dict[str, Any]:
+        n_draws = int(run_spec.eval_draws) if st["final"] else min(PROBE_INTERMEDIATE_EVAL_DRAWS, int(run_spec.eval_draws))
+        spec = replace(run_spec, eval_draws=n_draws)
+        own = _registered_run_readout(spec, learner.backbone, stores, tokenizer=None, ctx=ctx)
+        core = own if core_stores is None else _registered_run_readout(spec, learner.backbone, core_stores, tokenizer=None, ctx=ctx)
+        return {
+            "n_draws": n_draws,
+            **{key: float(own[key]) for key in PROBE_EVALUATION_KEYS},
+            "common_core": {key: float(core[key]) for key in COMMON_CORE_METRICS},
+        }
+
+    index_file = bundle.splits_dir / f"train_M{m_val}.npz"
+    parts = _run_online_stream(
+        run_spec,
+        out_root,
+        ctx,
+        train,
+        index=(index_file.name, sha256_file(index_file) if ctx.rank == 0 else ""),
+        n_passes=1,
+        prepare=_random_mask_batch(run_spec),
+        evaluation_steps=probe_evaluation_steps,
+        evaluate=evaluate,
+        lease_manager=lease_manager,
+        active_lease=active_lease,
+        heartbeat_interval_sec=heartbeat_interval_sec,
+    )
+    if ctx.rank != 0:
+        return {"run_id": run_spec.run_id, "status": "complete"}
+    receipt: dict[str, Any] = {
+        "schema": PROBE_RUN_RECEIPT_SCHEMA,
+        "status": "complete",
+        "completed_at_utc": _now_utc(),
+        "run_id": run_spec.run_id,
+        "experiment": EXPERIMENT_PREQUENTIAL_PROBE,
+        "config_id": run_spec.config_id,
+        "scale_id": run_spec.scale_id,
+        "seed": int(run_spec.seed),
+        "m_superfamilies": m_val,
+        "realized_dataset_d_tokens": int(train.total_tokens),
+        "n_training_sequences": int(train.n_sequences),
+        "single_pass": parts.pop("stream"),
+        "common_core_m_superfamilies": int(common_core_m),
+        **parts,
+    }
+    _publish(probe_receipt_path(out_root, run_spec.run_id), receipt, lease_manager, active_lease)
     return receipt
+
+
+def _work_through(
+    runs: Sequence[tuple[str, Callable[[SharedLeaseManager | None, ActiveLease | None], Any]]],
+    out_root: Path,
+    ctx: DistributedContext,
+    max_runs: int | None,
+) -> dict[str, Any]:
+    """Claim and execute the pending `(run id, execute)` items in order; several workers may share `out_root`."""
+    lease_mgr = SharedLeaseManager(out_root / "leases") if ctx.rank == 0 else None
+    completed: list[str] = []
+    skipped: list[str] = []
+    for run_id, execute in runs:
+        if max_runs is not None and len(completed) >= int(max_runs):
+            break
+        # Rank 0 decides for every rank: 0 = run by another worker, 1 = claimed, 2 = already complete
+        state, lease = 0, None
+        if lease_mgr is not None:
+            if probe_receipt_path(out_root, run_id).is_file():
+                state = 2
+            else:
+                lease = lease_mgr.try_claim(run_id)
+                state = 1 if lease is not None else 0
+        if ctx.is_distributed:
+            flag = torch.tensor([state], dtype=torch.int64, device=ctx.device)
+            dist.broadcast(flag, src=0)
+            state = int(flag.item())
+        if state == 2:
+            skipped.append(run_id)
+        if state != 1:
+            continue
+        try:
+            execute(lease_mgr, lease)
+            if ctx.is_distributed:
+                dist.barrier()
+            completed.append(run_id)
+        finally:
+            if lease is not None and lease.path.is_file():
+                with contextlib.suppress(OSError):
+                    lease.path.unlink()
+    return {"status": "ok", "completed_run_ids": completed, "already_complete_run_ids": skipped}
+
+
+def _queue_and_context(
+    queue_json: Path | str, schema: str, device: torch.device | str | None
+) -> tuple[dict[str, Any], DistributedContext]:
+    """A queue and the worker's context. The world size must be the queue's: the global batch, and with it the
+    learner whose code length is measured, follows from it."""
+    q_path = Path(queue_json).resolve()
+    queue = _require_schema(json.loads(q_path.read_text(encoding="utf-8")), q_path, schema)
+    ctx = setup_distributed(device=device)
+    if int(ctx.world_size) != int(queue["world_size"]):
+        raise RuntimeError(f"The probe queue is for world size {queue['world_size']}, this worker has {ctx.world_size}")
+    return queue, ctx
 
 
 def run_probe_worker_queue(
@@ -457,61 +631,25 @@ def run_probe_worker_queue(
     device: torch.device | str | None = None,
     heartbeat_interval_sec: float = 30.0,
 ) -> dict[str, Any]:
-    """Claim and execute the queue's pending probe runs; several workers may share `out_dir`.
-
-    The world size must be the queue's: the global batch, and with it the learner whose code length is
-    measured, follows from it.
-    """
-    q_path = Path(queue_json).resolve()
-    queue = _require_schema(json.loads(q_path.read_text(encoding="utf-8")), q_path, PROBE_QUEUE_SCHEMA)
-    specs = [ProspectiveRunSpec.from_dict(item) for item in queue["specs"]]
+    """Claim and execute the pending runs of the single-pass queue (`build_probe_queue`)."""
+    queue, ctx = _queue_and_context(queue_json, PROBE_QUEUE_SCHEMA, device)
     out_root = Path(out_dir).resolve()
-    ctx = setup_distributed(device=device)
-    if int(ctx.world_size) != int(queue["world_size"]):
-        raise RuntimeError(f"The probe queue is for world size {queue['world_size']}, this worker has {ctx.world_size}")
     bundle = ProspectiveNaturalBundle(bundle_dir)
-    lease_mgr = SharedLeaseManager(out_root / "leases") if ctx.rank == 0 else None
 
-    completed: list[str] = []
-    skipped: list[str] = []
-    for sp in specs:
-        if max_runs is not None and len(completed) >= int(max_runs):
-            break
-        # Rank 0 decides for every rank: 0 = run by another worker, 1 = claimed, 2 = already complete
-        state, lease = 0, None
-        if lease_mgr is not None:
-            if probe_receipt_path(out_root, sp.run_id).is_file():
-                state = 2
-            else:
-                lease = lease_mgr.try_claim(sp.run_id)
-                state = 1 if lease is not None else 0
-        if ctx.is_distributed:
-            flag = torch.tensor([state], dtype=torch.int64, device=ctx.device)
-            dist.broadcast(flag, src=0)
-            state = int(flag.item())
-        if state == 2:
-            skipped.append(sp.run_id)
-        if state != 1:
-            continue
-        try:
-            execute_probe_run(
-                sp,
-                out_root,
-                bundle=bundle,
-                ctx=ctx,
-                common_core_m=int(queue["common_core_m_superfamilies"]),
-                lease_manager=lease_mgr,
-                active_lease=lease,
-                heartbeat_interval_sec=heartbeat_interval_sec,
-            )
-            if ctx.is_distributed:
-                dist.barrier()
-            completed.append(sp.run_id)
-        finally:
-            if lease is not None and lease.path.is_file():
-                with contextlib.suppress(OSError):
-                    lease.path.unlink()
-    return {"status": "ok", "completed_run_ids": completed, "already_complete_run_ids": skipped}
+    def task(sp: ProspectiveRunSpec) -> Callable[[SharedLeaseManager | None, ActiveLease | None], Any]:
+        return lambda lease_mgr, lease: execute_probe_run(
+            sp,
+            out_root,
+            bundle=bundle,
+            ctx=ctx,
+            common_core_m=int(queue["common_core_m_superfamilies"]),
+            lease_manager=lease_mgr,
+            active_lease=lease,
+            heartbeat_interval_sec=heartbeat_interval_sec,
+        )
+
+    specs = [ProspectiveRunSpec.from_dict(item) for item in queue["specs"]]
+    return _work_through([(sp.run_id, task(sp)) for sp in specs], out_root, ctx, max_runs)
 
 
 # --------------------------------------------------------------------------- #
