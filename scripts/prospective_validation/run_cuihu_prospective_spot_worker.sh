@@ -21,6 +21,8 @@ CODE_ROOT="${USER_ROOT}/infosd"
 [[ "${TASK_KEY}" == supply_cal_* ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_supply_calibration"
 [[ "${TASK_KEY}" == supply_collapse_* ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_supply_collapse"
 [[ "${TASK_KEY}" == capacity_knee_* ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_capacity_knee"
+# The single-GPU lane has its own bundle so that it can take a fix without touching the eight-GPU lanes' code.
+[[ "${TASK_KEY}" == capacity_knee_small ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_capacity_knee_single_gpu"
 [[ "${TASK_KEY}" == demand_common_core_eval || "${TASK_KEY}" == demand_retrain_* ]] \
   && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_demand_common_core"
 ENV_BIN="${USER_ROOT}/envs/plm/bin"
@@ -340,7 +342,16 @@ PY
     KNEE_ARGS=(run-worker --queue-json "${KNEE_QUEUE}" --out-dir "${KNEE_OUT}"
       --bundle-dir "${INPUTS_ROOT}/three_objective_capacity_knee_bundle" --checkpoint-interval-sec 240)
     if [[ "${TASK_KEY}" == capacity_knee_small ]]; then
+      # Per-GPU memory once a minute, to see how close the single-GPU steps come to the 80 GB limit.
+      if command -v nvidia-smi >/dev/null 2>&1; then
+        nvidia-smi --query-gpu=timestamp,index,memory.used,memory.total --format=csv,noheader -l 60 \
+          >> "${LOG_DIR}/${TASK_KEY}_gpu_memory.log" 2>/dev/null &
+        GPU_MEM_PID=$!
+      fi
       drain_queue "${KNEE_QUEUE}" "${KNEE_OUT}" 1 run_per_gpu "${PYTHON_BIN}" "${KNEE_PY}" "${KNEE_ARGS[@]}"
+      rc=$?
+      [[ -n "${GPU_MEM_PID:-}" ]] && kill "${GPU_MEM_PID}" 2>/dev/null
+      exit "${rc}"
     else
       require_eight_gpus
       drain_queue "${KNEE_QUEUE}" "${KNEE_OUT}" 8 run_torchrun "${KNEE_PY}" "${KNEE_ARGS[@]}"
