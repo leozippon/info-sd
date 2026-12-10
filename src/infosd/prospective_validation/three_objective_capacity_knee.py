@@ -128,7 +128,7 @@ OBJECTIVES: tuple[str, ...] = ("ar", "mlm_15", "mdm")
 TRAINING_OBJECTIVE: dict[str, str] = {"ar": "ar", "mlm_15": "mlm_15", "mdm": "oa_uniform"}
 CORPUS_NATURAL: str = "natural"
 CORPUS_RANDOM_POOL: str = "random_pool"
-WAVES: tuple[str, ...] = ("core", "refinement", "random_pool", "deferred_seed", "second_corpus")
+WAVES: tuple[str, ...] = ("core", "refinement", "random_pool", "deferred_seed", "second_corpus", "replication")
 
 # The demand matrix's readout seed and per-tier offsets, so `mlm_15` reproduces its three-tier readout.
 EVAL_SEED: int = 20261209
@@ -184,6 +184,13 @@ def load_knee_design(design_json: Path | str | None = None) -> dict[str, Any]:
     unknown = sorted(set(design["objectives"]) - set(OBJECTIVES))
     if unknown:
         raise ValueError(f"{path}: unsupported objectives {unknown}; expected a subset of {OBJECTIVES}")
+    corpora = {int(design["corpus"][key]) for key in ("m_superfamilies", "second_corpus_m_superfamilies")}
+    for entry in design["replication"]:
+        if int(entry["m_superfamilies"]) not in corpora or not set(entry["scales"]) <= set(design["objectives"]):
+            raise ValueError(f"{path}: replication entry {entry} names a corpus or an objective outside the design")
+    order = [str(w) for w in design["wave_order"]]
+    if sorted(order) != sorted(WAVES):
+        raise ValueError(f"{path}: wave_order {order} must name each of {WAVES} once")
     return design
 
 
@@ -261,11 +268,13 @@ def build_knee_queue(
 ) -> list[KneeRunSpec]:
     """All run specs in queue order.
 
-    Waves in order: the core grid, the refinement half-steps (first seed), the random-pool memorization
-    runs, the deferred second seed of the most expensive tiers, and optionally the core grid (first seed)
-    on a second corpus. Within a wave: first seed before second, small capacities first, objectives
-    interleaved, so that every objective's curve fills from the small end. A worker leases only specs of
-    its own world size, so single-GPU and 8-GPU workers drain disjoint parts of one queue.
+    Waves, queued in the design's `wave_order`: the core grid, the refinement half-steps (first seed), the
+    random-pool memorization runs, the deferred second seed of the most expensive tiers, optionally the core
+    grid (first seed) on a second corpus, and the design's `replication` entries (seeds and, per objective,
+    tiers on one corpus of this queue; a run another wave already queues is not repeated). Within
+    a wave: first seed before second, small capacities first, objectives interleaved, so that every
+    objective's curve fills from the small end. A worker leases only specs of its own world size, so
+    single-GPU and 8-GPU workers drain disjoint parts of one queue.
     """
     objectives = [str(o) for o in design["objectives"]]
     seeds = [int(s) for s in design["seeds"]]
@@ -301,21 +310,27 @@ def build_knee_queue(
         )
 
     def _natural(
-        wave: str, scales: Sequence[str], wave_seeds: Sequence[int], m: int, keep: Callable[[str, int], bool]
+        wave: str,
+        scales: Mapping[str, Sequence[str]],
+        wave_seeds: Sequence[int],
+        m: int,
+        keep: Callable[[str, int], bool] = lambda s, i: True,
     ) -> list[KneeRunSpec]:
         cells = []
         for seed_idx, seed in enumerate(wave_seeds):
             for obj_idx, objective in enumerate(objectives):
-                for scale_id in list(scales) + (extra_low.get(objective, []) if wave == "core" else []):
+                for scale_id in scales.get(objective, []):
                     if keep(scale_id, seed_idx):
-                        spec = _spec(wave, CORPUS_NATURAL, objective, scale_id, seed, m, 0)
+                        spec = _spec(wave, CORPUS_NATURAL, objective, str(scale_id), seed, m, 0)
                         cells.append(((seed_idx, spec.target_p_total, obj_idx), spec))
         return [spec for _, spec in sorted(cells, key=lambda c: c[0])]
 
     m = int(m_superfamilies)
-    core_scales = [str(s) for s in design["core_scales"]]
-    queue = _natural("core", core_scales, seeds, m, lambda s, i: not (i > 0 and s in deferred))
-    queue += _natural("refinement", [str(s) for s in design["refinement_scales"]], seeds[:1], m, lambda s, i: True)
+    core = {o: [str(s) for s in design["core_scales"]] + extra_low.get(o, []) for o in objectives}
+    waves: dict[str, list[KneeRunSpec]] = {
+        "core": _natural("core", core, seeds, m, lambda s, i: not (i > 0 and s in deferred)),
+        "refinement": _natural("refinement", dict.fromkeys(objectives, design["refinement_scales"]), seeds[:1], m),
+    }
     pool = design["random_pool"]
     pool_cells = []
     for scale_id in pool["scales"]:
@@ -324,18 +339,42 @@ def build_knee_queue(
         for obj_idx, objective in enumerate(objectives):
             spec = _spec("random_pool", CORPUS_RANDOM_POOL, objective, str(scale_id), seeds[0], 0, n_seq * RANDOM_POOL_SEQ_LEN)
             pool_cells.append(((spec.target_p_total, obj_idx), spec))
-    queue += [spec for _, spec in sorted(pool_cells, key=lambda c: c[0])]
-    queue += _natural("deferred_seed", core_scales, seeds, m, lambda s, i: i > 0 and s in deferred)
+    waves["random_pool"] = [spec for _, spec in sorted(pool_cells, key=lambda c: c[0])]
+    waves["deferred_seed"] = _natural("deferred_seed", core, seeds, m, lambda s, i: i > 0 and s in deferred)
     if second_corpus_m is not None:
-        queue += _natural("second_corpus", core_scales, seeds[:1], int(second_corpus_m), lambda s, i: True)
-
-    run_ids = [spec.run_id for spec in queue]
-    if len(set(run_ids)) != len(run_ids):
+        waves["second_corpus"] = _natural("second_corpus", core, seeds[:1], int(second_corpus_m))
+    run_ids = [spec.run_id for wave in waves.values() for spec in wave]
+    queued = set(run_ids)
+    if len(queued) != len(run_ids):
         raise RuntimeError("Duplicate run ids in the queue")
-    return queue
+    waves["replication"] = []
+    for entry in design["replication"]:
+        entry_m = int(entry["m_superfamilies"])
+        if entry_m not in (m, second_corpus_m):
+            continue  # the second corpus is not part of this queue
+        for spec in _natural("replication", entry["scales"], [int(s) for s in entry["seeds"]], entry_m):
+            if spec.run_id not in queued:
+                queued.add(spec.run_id)
+                waves["replication"].append(spec)
+    return [spec for wave in design["wave_order"] for spec in waves.get(wave, [])]
 
 
 def write_knee_queue(specs: Sequence[KneeRunSpec], queue_json: Path | str, *, design: Mapping[str, Any]) -> dict[str, Any]:
+    """Write the queue; over an existing queue, without disturbing the runs of its output directory.
+
+    A run is found by its run id and resumes only under an identical spec, so a rebuild may add specs, reorder
+    them and drop them, and never alters one. A dropped spec (`dropped_run_ids`) is no longer started or
+    resumed; what it has written (a finished or a running receipt) stays as data for the analysis.
+    """
+    path = Path(queue_json)
+    dropped: list[str] = []
+    if path.is_file():
+        rebuilt = {spec.run_id: spec.to_dict() for spec in specs}
+        previous = json.loads(path.read_text(encoding="utf-8"))["specs"]
+        altered = sorted(item["run_id"] for item in previous if rebuilt.get(item["run_id"], item) != item)
+        if altered:
+            raise RuntimeError(f"{path}: this design alters {len(altered)} queued specs, for example {altered[:3]}")
+        dropped = [item["run_id"] for item in previous if item["run_id"] not in rebuilt]
     by_wave: dict[str, int] = defaultdict(int)
     for spec in specs:
         by_wave[f"{spec.wave}_world_size_{spec.world_size}"] += 1
@@ -346,9 +385,10 @@ def write_knee_queue(specs: Sequence[KneeRunSpec], queue_json: Path | str, *, de
         "design": dict(design),
         "n_specs": len(specs),
         "n_specs_by_wave_and_world_size": dict(sorted(by_wave.items())),
+        "dropped_run_ids": dropped,
         "specs": [spec.to_dict() for spec in specs],
     }
-    write_json_with_sha256(Path(queue_json), doc)
+    write_json_with_sha256(path, doc)
     return doc
 
 

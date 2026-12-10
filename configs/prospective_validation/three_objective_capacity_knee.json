@@ -13,6 +13,18 @@
   "refinement_scales": ["0.2m", "1m", "4m", "16m", "70m"],
   "extra_low_scales": {"ar": ["0.05m"]},
   "deferred_second_seed_scales": ["150m"],
+  "replication": [
+    {
+      "m_superfamilies": 2048,
+      "seeds": [20261209, 20261219],
+      "scales": {
+        "ar": ["0.05m", "0.1m", "0.5m", "2m", "8m"],
+        "mlm_15": ["0.1m", "0.5m", "2m", "8m"],
+        "mdm": ["0.1m", "0.5m", "2m", "8m"]
+      }
+    }
+  ],
+  "wave_order": ["core", "second_corpus", "replication", "random_pool", "refinement", "deferred_seed"],
   "single_gpu_max_params": 8000000,
   "epochs": 150,
   "trajectory_epochs": [2, 5, 14, 25, 40, 60, 80, 100, 150],

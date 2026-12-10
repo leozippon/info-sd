@@ -325,23 +325,26 @@ def test_larger_tier_is_also_read_out_on_the_smallest_tiers_unseen_homologs(tmp_
 
 
 def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tmp_path: Path) -> None:
-    assert cli_main(["build-queue", "--queue-json", str(tmp_path / "queue.json"), "--with-second-corpus"]) == 0
-    doc = json.loads((tmp_path / "queue.json").read_text(encoding="utf-8"))
+    queue_json = tmp_path / "queue.json"
+    assert cli_main(["build-queue", "--queue-json", str(queue_json), "--with-second-corpus"]) == 0
+    doc = json.loads(queue_json.read_text(encoding="utf-8"))
     queue = [knee.KneeRunSpec.from_dict(item) for item in doc["specs"]]
     design = knee.load_knee_design()
     assert queue == knee.build_knee_queue(design, m_superfamilies=512, second_corpus_m=2048)
-    assert len({s.run_id for s in queue}) == len(queue) == doc["n_specs"]
+    assert len({s.run_id for s in queue}) == len(queue) == doc["n_specs"] and doc["dropped_run_ids"] == []
 
-    waves = [knee.WAVES.index(s.wave) for s in queue]
-    assert waves == sorted(waves) and set(waves) == set(range(len(knee.WAVES)))  # core, refinement, pool, deferred, second
-    for wave in knee.WAVES:  # within a wave: first seed first, then small capacities first for every objective
-        cells = [(design["seeds"].index(s.seed), s.target_p_total) for s in queue if s.wave == wave]
-        assert cells == sorted(cells), wave
+    order = [design["wave_order"].index(s.wave) for s in queue]
+    assert order == sorted(order) and {s.wave for s in queue} <= set(knee.WAVES)
+    seeds = sorted({s.seed for s in queue})
+    assert seeds[:2] == design["seeds"]
+    for curve in {(s.wave, s.m_superfamilies, s.objective) for s in queue}:  # every curve fills seed by seed from the small end
+        cells = [(seeds.index(s.seed), s.target_p_total) for s in queue if (s.wave, s.m_superfamilies, s.objective) == curve]
+        assert cells == sorted(cells), curve
     assert queue[0].run_id == "knee_m512_ar_0p05m_seed20261209"
     assert {s.objective for s in queue if s.scale_id == "0.05m"} == {"ar"}
 
     second_seed_150m = [s for s in queue if s.scale_id == "150m" and s.seed == design["seeds"][1]]
-    assert len(second_seed_150m) == 3 and {s.wave for s in second_seed_150m} == {"deferred_seed"}
+    assert len(second_seed_150m) == 3 and {s.wave for s in second_seed_150m} == {"deferred_seed"} and queue[-1].wave == "deferred_seed"
     assert all((s.world_size == 1) == (s.target_p_total <= 8_000_000) and s.world_size in (1, 8) for s in queue)
     assert {s.scale_id for s in queue if s.wave == "random_pool"} == {"2m", "8m"}
     assert all(s.random_pool_tokens == round(1.6 * s.target_p_total) for s in queue if s.wave == "random_pool")
@@ -350,6 +353,44 @@ def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tm
         assert s.epochs == (400 if extended else 150) and s.trajectory_epochs[:9] == (2, 5, 14, 25, 40, 60, 80, 100, 150)
         assert s.trajectory_epochs[9:] == ((220, 300, 400) if extended else ())
         assert (s.optimizer, s.global_batch_size, s.warmup_steps) == ("muon", 512, 250)
+
+    # The second corpus is read against the first, so each of its curves needs a replicated capacity: the
+    # replication wave gives every single-GPU tier of the second corpus a second seed, next after its first.
+    replicated = [s for s in queue if s.wave == "replication" and s.m_superfamilies == 2048]
+    second = [s for s in queue if s.wave == "second_corpus"]
+    assert {s.objective for s in replicated} == set(knee.OBJECTIVES) and all(s.world_size == 1 for s in replicated)
+    assert not {s.run_id for s in replicated} & {s.run_id for s in second}
+    assert {(s.objective, s.scale_id) for s in second if s.world_size == 1} <= {(s.objective, s.scale_id) for s in replicated if s.seed == seeds[1]}
+    assert not any(s.m_superfamilies == 2048 for s in knee.build_knee_queue(design, m_superfamilies=512))  # nor without that corpus
+
+
+def test_queue_rebuild_adds_and_drops_specs_and_never_alters_one(tmp_path: Path) -> None:
+    design = knee.load_knee_design()
+    queue_json = tmp_path / "queue.json"
+    first = knee.build_knee_queue({**design, "replication": []}, m_superfamilies=512, second_corpus_m=2048)
+    knee.write_knee_queue(first, queue_json, design=design)
+
+    # Rebuilt with further seeds and without a wave: the specs that stay are the ones the workers already know.
+    rebuilt = knee.build_knee_queue({**design, "refinement_scales": []}, m_superfamilies=512, second_corpus_m=2048)
+    doc = knee.write_knee_queue(rebuilt, queue_json, design=design)
+    known = {s.run_id: s for s in first}
+    refinement = [s.run_id for s in first if s.wave == "refinement"]
+    assert refinement and doc["dropped_run_ids"] == refinement
+    assert {s.run_id for s in rebuilt} - set(known) == {s.run_id for s in rebuilt if s.wave == "replication"} != set()
+    assert all(known[s.run_id] == s for s in rebuilt if s.run_id in known)
+    assert json.loads(queue_json.read_text(encoding="utf-8"))["n_specs"] == len(rebuilt)
+
+    # A run resumes only under an identical spec, so a design that changes queued specs is refused and nothing is written.
+    before = queue_json.read_bytes()
+    altered = knee.build_knee_queue({**design, "epochs": 100}, m_superfamilies=512, second_corpus_m=2048)
+    with pytest.raises(RuntimeError, match="alters .* queued specs"):
+        knee.write_knee_queue(altered, queue_json, design=design)
+    assert queue_json.read_bytes() == before
+
+    for broken in ({"wave_order": design["wave_order"][:-1]}, {"replication": [{**design["replication"][0], "m_superfamilies": 1024}]}):
+        (tmp_path / "design.json").write_text(json.dumps({**design, **broken}), encoding="utf-8")
+        with pytest.raises(ValueError, match="wave_order|replication entry"):
+            knee.load_knee_design(tmp_path / "design.json")
 
 
 def test_worker_runs_only_specs_of_its_world_size(tmp_path: Path, compact_bundle: ProspectiveNaturalBundle) -> None:

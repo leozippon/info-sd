@@ -4,7 +4,8 @@
 Subcommands:
   - subsample-bundle  cut an existing fixed-D demand bundle down to the design's D (all superfamilies and
                       held-out sets kept; optional leak-filtered unseen-fold 3D probe panel)
-  - build-queue       write the run queue (core grid, refinement, random pool, deferred seed, second corpus)
+  - build-queue       write the run queue, its waves in the design's order; over the queue of a running sweep
+                      it adds, reorders and drops specs and refuses to alter one
   - run-worker        lease and run the queue's specs of this worker's world size (one process per GPU for
                       the single-GPU specs, `torchrun` with 8 processes for the others); Spot-safe
   - analyze           knees, regimes, supply constants and their alignment from whatever receipts exist
@@ -52,7 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("build-queue", help="Write the run queue")
     p.add_argument("--queue-json", type=Path, required=True)
-    p.add_argument("--with-second-corpus", action="store_true", help="Append the core grid on the second M tier")
+    p.add_argument("--with-second-corpus", action="store_true", help="Also queue the second M tier")
 
     p = sub.add_parser("run-worker", help="Lease and run queue specs of this worker's world size")
     p.add_argument("--queue-json", type=Path, required=True)
@@ -108,7 +109,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "build-queue":
             specs = build_knee_queue(design, m_superfamilies=int(corpus["m_superfamilies"]), second_corpus_m=second_m)
             doc = write_knee_queue(specs, args.queue_json, design=design)
-            print(json.dumps({k: doc[k] for k in ("n_specs", "n_specs_by_wave_and_world_size")}, indent=2))
+            print(json.dumps({k: doc[k] for k in ("n_specs", "n_specs_by_wave_and_world_size", "dropped_run_ids")}, indent=2))
             return 0
 
         if args.command == "run-worker":
