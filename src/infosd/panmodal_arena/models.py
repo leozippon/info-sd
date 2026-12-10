@@ -2495,7 +2495,8 @@ class BatchedSparseTop2MoEFFN(nn.Module):
 
     - Exact FP32 `softmax` routing with explicit `z_loss` (`1e-3`) and load-balancing loss (`1e-2`) matching
       `SparseTop2MoEFFN` (`sota_aido_moe`), computed over valid tokens without materializing `[N_v, K, E]` one-hot tensors.
-    - Vectorized 2-`torch.bmm` dispatch across `[E, max_c, ...]` eliminating per-expert Python GEMM loops.
+    - Unpadded expert-sorted dispatch: one GEMM per expert segment and a single host sync per layer, so compute and
+      activation memory scale with the routed tokens rather than with the most loaded expert.
     """
 
     def __init__(
@@ -2550,54 +2551,50 @@ class BatchedSparseTop2MoEFFN(nn.Module):
                     top_idx,
                     torch.full_like(top_idx, self.n_experts),
                 ).reshape(-1)
-                counts_all = torch.bincount(assign_exp, minlength=self.n_experts + 1)[: self.n_experts]
-
-            max_c = int(counts_all.max().item()) if (flat_h.shape[0] > 0 and counts_all.numel() > 0) else 0
-            if max_c > 0:
-                v_logits = router_logits[flat_valid]
-                v_probs = probs[flat_valid]
-                z_loss = (torch.logsumexp(v_logits, dim=-1) ** 2).mean()
+                counts_all = torch.zeros(self.n_experts + 1, dtype=torch.long, device=x.device)
+                counts_all.scatter_add_(0, assign_exp, torch.ones_like(assign_exp))
+                counts_all = counts_all[: self.n_experts]
+            # The layer's only host sync: per-expert segment lengths of the expert-sorted assignment list
+            counts = [int(c) for c in counts_all.tolist()]
+            n_assigned = sum(counts)
+            if n_assigned > 0:
+                # Means over valid tokens as masked sums (each valid token holds exactly `top_k` assignments)
+                n_valid = float(n_assigned // self.top_k)
+                valid_f = flat_valid.to(dtype=torch.float32)
+                z_loss = ((torch.logsumexp(router_logits, dim=-1) ** 2) * valid_f).sum() / n_valid
                 # Exact algebraic identity with F.one_hot(v_top, E).float().mean(dim=1).mean(dim=0):
                 # sum_i sum_k 1[v_top[i, k] == e] / (N_v * K) == counts_all[e] / counts_all.sum()
-                f_e = counts_all.to(dtype=torch.float32) / counts_all.sum().to(dtype=torch.float32).clamp(min=1.0)
-                p_e = v_probs.mean(dim=0)
+                f_e = counts_all.to(dtype=torch.float32) / float(n_assigned)
+                p_e = (probs * valid_f.unsqueeze(-1)).sum(dim=0) / n_valid
                 bal_loss = float(self.n_experts) * (f_e * p_e).sum()
                 aux_loss = self.z_loss_coeff * z_loss + self.balance_loss_coeff * bal_loss
             else:
                 aux_loss = router_logits.sum() * 0.0
 
-        if max_c == 0 or flat_h.shape[0] == 0:
+        if n_assigned == 0:
             zero_touch = (self.router.weight.sum() + self.expert_w12.sum() + self.expert_w3.sum()) * 0.0
             zero_out = (flat_h * 0.0 + zero_touch.to(dtype=flat_h.dtype)).to(dtype=x.dtype)
             return zero_out.view(bsz, seq_len, d), aux_loss
 
-        sorted_exp, perm = torch.sort(assign_exp)
-        valid_pos = sorted_exp < self.n_experts
-        starts = counts_all.cumsum(0) - counts_all
-        e_clamped = sorted_exp.clamp(max=self.n_experts - 1)
-        slots = torch.arange(assign_exp.numel(), device=x.device) - starts[e_clamped]
-
-        e_v = sorted_exp[valid_pos]
-        s_v = slots[valid_pos]
-        p_v = perm[valid_pos]
-        tok_v = torch.div(p_v, self.top_k, rounding_mode="floor")
-        gate_v = gates.reshape(-1)[p_v]
-
-        bucket_tok = torch.zeros((self.n_experts, max_c), dtype=torch.long, device=x.device)
-        bucket_gate = torch.zeros((self.n_experts, max_c), dtype=torch.float32, device=x.device)
-        bucket_tok[e_v, s_v] = tok_v
-        bucket_gate[e_v, s_v] = gate_v
-
-        x_b = flat_h.index_select(0, bucket_tok.reshape(-1)).view(self.n_experts, max_c, d)
-        w12 = self.expert_w12.to(dtype=x_b.dtype)
-        w3 = self.expert_w3.to(dtype=x_b.dtype)
-        gu = torch.bmm(x_b, w12)
+        # Unpadded dispatch: assignments sorted by expert (pad tokens carry id E and sort last), one GEMM per expert
+        # segment, so cost and activation memory follow the routed tokens instead of `E * max(expert load)`
+        compute_dtype = torch.get_autocast_dtype(amp_dev) if torch.is_autocast_enabled(amp_dev) else flat_h.dtype
+        _, perm = torch.sort(assign_exp, stable=True)
+        perm_v = perm[:n_assigned]
+        tok_v = torch.div(perm_v, self.top_k, rounding_mode="floor")
+        gate_v = gates.reshape(-1).index_select(0, perm_v)
+        x_v = flat_h.to(dtype=compute_dtype).index_select(0, tok_v).split(counts)
+        w12 = self.expert_w12.to(dtype=compute_dtype).unbind(0)
+        w3 = self.expert_w3.to(dtype=compute_dtype).unbind(0)
+        gu = torch.cat([torch.mm(x_e, w_e) for x_e, w_e in zip(x_v, w12)])
         g_act, u_act = gu.chunk(2, dim=-1)
-        y_b = torch.bmm(F.silu(g_act) * u_act, w3)
-        y_w = (y_b.float() * bucket_gate.unsqueeze(-1)).to(dtype=flat_h.dtype)
+        act = (F.silu(g_act) * u_act).split(counts)
+        y_v = torch.cat([torch.mm(a_e, w_e) for a_e, w_e in zip(act, w3)])
+        # bf16 * fp32 promotes to fp32: the same product as `y.float() * gate` without keeping an fp32 copy of `y`
+        y_w = (y_v * gate_v.unsqueeze(-1)).to(dtype=flat_h.dtype)
 
         out_flat = torch.zeros_like(flat_h)
-        out_flat.index_add_(0, bucket_tok.reshape(-1), y_w.reshape(-1, d))
+        out_flat.index_add_(0, tok_v, y_w)
         return out_flat.view(bsz, seq_len, d), aux_loss
 
 
