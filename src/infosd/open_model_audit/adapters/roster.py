@@ -19,15 +19,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
 from types import MappingProxyType
 
 _PREREGISTERED_ROSTER = ('bygpt5-base-en', 'bygpt5-medium-en', 'bygpt5-small-en', 'dialogpt-small', 'galactica-1.3b', 'galactica-125m', 'galactica-30b', 'galactica-6.7b', 'gpt2', 'gpt2-large', 'gpt2-medium', 'gpt2-xl', 'instructprotein', 'llama-2-7b', 'llama-3.2-3b', 'progen2-base', 'progen2-large', 'progen2-medium', 'progen2-small', 'progen2-xlarge', 'progen3-112m', 'progen3-3b', 'prollama', 'prollama-stage-1', 'proteinglm-7b-clm', 'protgpt2', 'protgpt3-1.3b', 'qwen2.5-0.5b', 'qwen2.5-0.5b-instruct', 'qwen2.5-32b', 'qwen2.5-7b', 'qwen3-8b-base', 'rita-xl')
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
-
-#: Default output root for unified single-yardstick artifacts (created by runners, never on import).
-UNIFIED_OUTPUT_DIR = Path("results/extensions/unified_yardstick_20261124")
 
 #: Canonical display ordering of model paradigms for tables and figures (65-arm core).
 PARADIGM_ORDER: tuple[str, ...] = (
@@ -638,25 +632,3 @@ for _oa_mid in (*OPEN_AUDIT_79_MODELS, *OPEN_AUDIT_COMPANION_MODELS):
         "msa_transformer",
         "causal_msa",
     }
-
-
-def arms_by_paradigm(
-    paradigm: str, *, include_80: bool = False, include_84: bool = False
-) -> tuple[str, ...]:
-    """Return arms belonging to ``paradigm`` in canonical paradigm-scale order.
-
-    Defaults to the core 65-arm universe (matching ``PARADIGM_ORDER``); pass
-    ``include_80=True`` / ``include_84=True`` (or query one of the expanded
-    paradigms directly) to span the 80- or 84-arm universe.
-    """
-    if paradigm not in _PARADIGM_RANK:
-        raise ValueError(
-            f"Unknown paradigm {paradigm!r}; expected one of {list(PARADIGM_ORDER_84)}"
-        )
-    if include_84 or paradigm not in PARADIGM_ORDER_80:
-        universe = UNIFIED_84_ARMS
-    elif include_80 or paradigm not in PARADIGM_ORDER:
-        universe = UNIFIED_80_ARMS
-    else:
-        universe = UNIFIED_65_ARMS
-    return tuple(a for a in universe if ARM_METADATA[a].paradigm == paradigm)
