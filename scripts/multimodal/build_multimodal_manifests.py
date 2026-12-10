@@ -37,7 +37,7 @@ from src.infosd.multimodal.spec import (  # noqa: E402
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.multimodal.training import is_multimodal_run_completed  # noqa: E402
 
-P2_MANIFEST_SCHEMA = "multimodal_3d_p2_manifest_v1"
+MULTIMODAL_MANIFEST_SCHEMA = "multimodal_3d_p2_manifest_v1"
 CANONICAL_MODES: tuple[str, ...] = ("pure_seq", "struct_cond", "joint_to_seq")
 CANONICAL_OBJECTIVES: tuple[str, ...] = ("ar", "mlm_15", "mdm")
 DROPOUT_SWEEP_RATES: tuple[float, ...] = (0.0, 0.30, 0.50)
@@ -169,7 +169,7 @@ def _make_run_spec(
     )
 
 
-def build_p2_completion_manifest(
+def build_multimodal_completion_manifest(
     *,
     existing_runs_dir: Path | None = None,
     legacy_manifest_path: Path | None = None,
@@ -252,7 +252,7 @@ def build_p2_completion_manifest(
             )
 
     manifest = {
-        "schema": P2_MANIFEST_SCHEMA,
+        "schema": MULTIMODAL_MANIFEST_SCHEMA,
         "manifest_kind": "p2_mm_completion",
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "description": (
@@ -271,7 +271,7 @@ def build_p2_completion_manifest(
     return manifest
 
 
-def build_p2_struct_dropout_manifest(
+def build_struct_dropout_manifest(
     *,
     seed: int = 20261128,
     checkpoint_interval_sec: float = 300.0,
@@ -294,7 +294,7 @@ def build_p2_struct_dropout_manifest(
             )
 
     manifest = {
-        "schema": P2_MANIFEST_SCHEMA,
+        "schema": MULTIMODAL_MANIFEST_SCHEMA,
         "manifest_kind": "p2_mm_struct_dropout",
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "description": (
@@ -317,14 +317,14 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    comp = build_p2_completion_manifest(
+    comp = build_multimodal_completion_manifest(
         existing_runs_dir=args.existing_runs_dir,
         legacy_manifest_path=args.legacy_manifest,
         include_incomplete_small=bool(args.include_incomplete_small),
         seed=int(args.seed),
         checkpoint_interval_sec=float(args.checkpoint_interval_sec),
     )
-    sdrop = build_p2_struct_dropout_manifest(
+    sdrop = build_struct_dropout_manifest(
         seed=int(args.seed),
         checkpoint_interval_sec=float(args.checkpoint_interval_sec),
     )

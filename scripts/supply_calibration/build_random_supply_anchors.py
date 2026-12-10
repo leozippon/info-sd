@@ -100,7 +100,7 @@ def _build_anchor_run(
     )
 
 
-def build_p2_stage1_anchor_runs(
+def build_random_supply_anchor_runs(
     *,
     data_seed: int = 20261127,
     model_seed: int = 20261128,
@@ -248,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    runs = build_p2_stage1_anchor_runs(
+    runs = build_random_supply_anchor_runs(
         data_seed=args.data_seed,
         model_seed=args.model_seed,
         min_steps_per_epoch=args.min_steps_per_epoch,

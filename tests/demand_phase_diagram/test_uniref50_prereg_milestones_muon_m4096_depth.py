@@ -30,7 +30,7 @@ from scripts.demand_phase_diagram.build_depth_controlled_m2000_bundle import (
     parse_pdb_backbone_text,
 )
 from scripts.demand_phase_diagram.build_large_scale_muon_manifest import (
-    build_p2_s2lg_completion_and_muon_runs,
+    build_large_scale_completion_and_muon_runs,
     main as build_s2lg_manifest_main,
 )
 from scripts.demand_phase_diagram.build_uniref50_large_bundle import (
@@ -254,7 +254,7 @@ def test_p2_uniref50_decontamination_manifest_and_preregistered_eq4b(tmp_path: P
 
 def test_p2_s2lg_completion_and_muon_manifest(tmp_path: Path) -> None:
     """Verify P2 Items 7 & 10a completion + snapshot + 150M/650M Muon manifest."""
-    runs = build_p2_s2lg_completion_and_muon_runs()
+    runs = build_large_scale_completion_and_muon_runs()
     assert len(runs) == 11
     by_id = {r.run_id: r for r in runs}
     assert by_id["s2lg_m2372_all_cath_mlm_15_150m_e80"].max_epochs == 80

@@ -25,12 +25,12 @@ if str(REPO_ROOT) not in sys.path:
 from src.infosd.supply_demand.spec import Stage2RunSpec  # noqa: E402
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 
-S2LG_P2_MANIFEST_SCHEMA = "stage2_p2_s2lg_completion_and_muon_manifest_v1"
+LARGE_SCALE_MUON_MANIFEST_SCHEMA = "stage2_p2_s2lg_completion_and_muon_manifest_v1"
 DEFAULT_BUNDLE_DIR = Path("/Data/lzp/plm-capability-boundaries/output/stage2_large_25m")
 DEFAULT_ARM_ID = "M2372_all_cath"
 
 
-def build_p2_s2lg_completion_and_muon_runs(
+def build_large_scale_completion_and_muon_runs(
     *,
     arm_id: str = DEFAULT_ARM_ID,
     seed: int = 20261128,
@@ -192,13 +192,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--muon-lr", type=float, default=0.02)
     args = parser.parse_args(argv)
 
-    runs = build_p2_s2lg_completion_and_muon_runs(
+    runs = build_large_scale_completion_and_muon_runs(
         arm_id=args.arm_id,
         seed=int(args.seed),
         muon_lr=float(args.muon_lr),
     )
     payload: dict[str, Any] = {
-        "schema": S2LG_P2_MANIFEST_SCHEMA,
+        "schema": LARGE_SCALE_MUON_MANIFEST_SCHEMA,
         "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "bundle_dir": str(args.bundle_dir),
         "arm_id": args.arm_id,

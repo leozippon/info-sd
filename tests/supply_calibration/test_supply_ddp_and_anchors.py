@@ -15,7 +15,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.supply_calibration.build_random_supply_anchors import (
-    build_p2_stage1_anchor_runs,
+    build_random_supply_anchor_runs,
     main as build_anchors_main,
 )
 from src.infosd.memory_capacity.spec import RunSpec
@@ -89,7 +89,7 @@ def test_stage1_ddp_world_size_2_cpu_gloo(tmp_path: Path) -> None:
 
 def test_p2_stage1_anchors_manifest_builder(tmp_path: Path) -> None:
     """Verify all 13 P2 Item 5 Stage-1 anchor runs are generated with exact scales/horizons/modes."""
-    runs = build_p2_stage1_anchor_runs()
+    runs = build_random_supply_anchor_runs()
     assert len(runs) == 13
 
     by_id = {r.run_id: r for r in runs}
