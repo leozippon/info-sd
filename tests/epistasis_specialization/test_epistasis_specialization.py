@@ -885,7 +885,7 @@ def test_converged_l0_50mlm15_puregeom_masking_aux_geom_and_resume_determinism(
     mini_hetero_bundle: Path,
     tmp_path: Path,
 ) -> None:
-    """Verify converged Stage-3 recipe `L0_50MLM15_PureGeom`:
+    """Verify converged flagship-fork recipe `L0_50MLM15_PureGeom`:
       1. 50/50 deterministic per-(step, sample) split between standard `MLM-15%` and `L0_PureGeom` `(0, 15%]`;
       2. Exact `(0, 15%]` spatial 3D pocket-clustered masking when 3D coords are present (and sequence-local
          patch fallback when pure-sequence), with L1/L2/L3 perturbations strictly forbidden;
@@ -893,19 +893,19 @@ def test_converged_l0_50mlm15_puregeom_masking_aux_geom_and_resume_determinism(
       4. Bit-exact training reproducibility across mid-epoch Spot preemption & checkpoint resume.
     """
     from src.infosd.epistasis_specialization import (
-        CANONICAL_STAGE3_EPISTASIS_LEVEL,
-        build_canonical_stage3_epistasis_run_spec,
+        CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL,
+        build_flagship_fork_epistasis_run_spec,
         sample_low_mask_positions,
     )
 
-    cfg = EpistasisObjectiveConfig.converged_stage3_recipe()
-    assert cfg.level == CANONICAL_STAGE3_EPISTASIS_LEVEL == "L0_50MLM15_PureGeom"
+    cfg = EpistasisObjectiveConfig.converged_flagship_fork_recipe()
+    assert cfg.level == CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL == "L0_50MLM15_PureGeom"
     assert cfg.mlm15_anchor_prob == pytest.approx(0.50)
     assert cfg.mlm15_mask_prob == pytest.approx(0.15)
     assert cfg.pocket_cluster_prob == pytest.approx(1.0)
     assert cfg.preserve_full_aux_geom is True
     assert cfg.is_pure_l0 is True
-    assert cfg.is_converged_stage3_recipe is True
+    assert cfg.is_converged_flagship_fork_recipe is True
     assert cfg.uses_deprecated_ablation is False
 
     # Round-trip dict serialization
@@ -1034,12 +1034,12 @@ def test_converged_l0_50mlm15_puregeom_masking_aux_geom_and_resume_determinism(
     assert "l2_sym_loss" not in metrics_g
     assert int(metrics_g["n_mlm15_anchor_rows"] + metrics_g["n_low_mask_rows"]) == bsz_g
 
-    # 4. Bit-exact checkpoint resume reproducibility for Stage-3 WSD fork `L0_50MLM15_PureGeom`
+    # 4. Bit-exact checkpoint resume reproducibility for the flagship WSD fork `L0_50MLM15_PureGeom`
     fork_p = tmp_path / "base_steady.wsd_fork.pt"
     save_wsd_fork_checkpoint(fork_p, PanModalArenaModel(spec), source_run_id="steady_mlm15", epoch=4, global_step=16)
 
-    spec_uninterrupted = build_canonical_stage3_epistasis_run_spec(
-        run_id="test_conv_stage3_uninterrupted",
+    spec_uninterrupted = build_flagship_fork_epistasis_run_spec(
+        run_id="test_conv_flagship_fork_uninterrupted",
         model_spec=spec,
         fork_checkpoint_name=fork_p.name,
         pool_type="hetero_synthetic",
@@ -1052,8 +1052,8 @@ def test_converged_l0_50mlm15_puregeom_masking_aux_geom_and_resume_determinism(
         max_eval_sequences=4,
         seed=20261230,
     )
-    spec_resumed = build_canonical_stage3_epistasis_run_spec(
-        run_id="test_conv_stage3_resumed",
+    spec_resumed = build_flagship_fork_epistasis_run_spec(
+        run_id="test_conv_flagship_fork_resumed",
         model_spec=spec,
         fork_checkpoint_name=fork_p.name,
         pool_type="hetero_synthetic",
@@ -1312,7 +1312,7 @@ def test_end_to_end_wetlab_enzyme_round1_to_high_order_closed_loop(tmp_path: Pat
     )
     model = PanModalArenaModel(spec).train()
     opt = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1.0e-2)
-    cfg_conv = EpistasisObjectiveConfig.converged_stage3_recipe()
+    cfg_conv = EpistasisObjectiveConfig.converged_flagship_fork_recipe()
 
     # Build 24 natural-like active homologs from the biophysical landscape (strictly k <= 2 variants + scaffold drift:
     # intact compensatory pairs AND active single-site variants 30/36, zero k >= 3 test combinations!)

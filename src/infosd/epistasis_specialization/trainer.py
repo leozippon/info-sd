@@ -87,7 +87,7 @@ from ..synthetic_pool.hetero_benchmark import (
     collate_hetero_padded_batch,
 )
 from .protocol import (
-    CANONICAL_STAGE3_EPISTASIS_LEVEL,
+    CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL,
     EpistasisObjectiveConfig,
     apply_continuous_moe_routing,
     compute_epistasis_step_loss,
@@ -249,7 +249,7 @@ class EpistasisRunSpec:
         )
 
 
-def build_canonical_stage3_epistasis_run_spec(
+def build_flagship_fork_epistasis_run_spec(
     *,
     run_id: str,
     model_spec: ArenaModelSpec,
@@ -270,7 +270,7 @@ def build_canonical_stage3_epistasis_run_spec(
     max_eval_sequences: int = 64,
     seed: int = 20261208,
 ) -> EpistasisRunSpec:
-    """Build the canonical Stage-3 WSD bifurcation specialization schedule (`L0_50MLM15_PureGeom`).
+    """Build the canonical flagship-fork WSD bifurcation specialization schedule (`L0_50MLM15_PureGeom`).
 
     Enforces `50%` standard `MLM-15%` + `50%` `L0_PureGeom` `(0, 15%]` with full-strength
     `aux_geom` supervision and strictly disables deprecated `L2 / L3a / L3b` perturbations.
@@ -286,7 +286,7 @@ def build_canonical_stage3_epistasis_run_spec(
         model_spec=model_spec,
         train_mode="midtrain_from_wsd_fork",
         fork_checkpoint_name=fork_checkpoint_name,
-        objective_cfg=EpistasisObjectiveConfig.converged_stage3_recipe(),
+        objective_cfg=EpistasisObjectiveConfig.converged_flagship_fork_recipe(),
         epochs=int(epochs),
         milestone_epochs=eff_ms,
         global_batch_size=int(global_batch_size),
@@ -302,7 +302,7 @@ def build_canonical_stage3_epistasis_run_spec(
         max_eval_sequences=int(max_eval_sequences),
         seed=int(seed),
         natural_arm_id=natural_arm_id,
-        extra_tags={"canonical_stage3_recipe": CANONICAL_STAGE3_EPISTASIS_LEVEL},
+        extra_tags={"canonical_stage3_recipe": CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL},
     )
 
 
@@ -1750,7 +1750,7 @@ __all__ = [
     "EPISTASIS_TRAIN_MODES",
     "EPISTASIS_WSD_FORK_SCHEMA",
     "EpistasisRunSpec",
-    "build_canonical_stage3_epistasis_run_spec",
+    "build_flagship_fork_epistasis_run_spec",
     "build_epistasis_optimizer",
     "evaluate_hetero_epistasis_milestone",
     "evaluate_pure_random_epistasis_milestone",

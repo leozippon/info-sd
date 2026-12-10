@@ -78,9 +78,9 @@ EPISTASIS_TRACKS: tuple[str, ...] = (
     "joint_3d_homolog",
 )
 
-CANONICAL_STAGE3_EPISTASIS_LEVEL: str = "L0_50MLM15_PureGeom"
+CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL: str = "L0_50MLM15_PureGeom"
 EPISTASIS_LEVELS: tuple[str, ...] = (
-    CANONICAL_STAGE3_EPISTASIS_LEVEL,
+    CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL,
     "L0",
     "L1",
     "L2",
@@ -94,9 +94,9 @@ DEPRECATED_EPISTASIS_LEVELS: tuple[str, ...] = ("L2", "L3")
 def _normalize_epistasis_level(level: str) -> str:
     key = str(level).strip().upper()
     canon_map = {
-        "L0_50MLM15_PUREGEOM": CANONICAL_STAGE3_EPISTASIS_LEVEL,
-        "L0_50MLM15": CANONICAL_STAGE3_EPISTASIS_LEVEL,
-        "L0_PUREGEOM_50MLM15": CANONICAL_STAGE3_EPISTASIS_LEVEL,
+        "L0_50MLM15_PUREGEOM": CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL,
+        "L0_50MLM15": CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL,
+        "L0_PUREGEOM_50MLM15": CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL,
         "L0": "L0",
         "L1": "L1",
         "L2": "L2",
@@ -143,7 +143,7 @@ class EpistasisObjectiveConfig:
     """Configuration for Multi-Mutant Epistasis specialization objectives.
 
     Supports:
-      - Canonical converged Stage-3 WSD bifurcation recipe `level="L0_50MLM15_PureGeom"`
+      - Canonical converged flagship-fork WSD bifurcation recipe `level="L0_50MLM15_PureGeom"`
         (`50%` standard `MLM-15%` independent random masking anchoring 1st-order single-mutant
         effects + `50%` `L0_PureGeom` `(0, 15%]` pocket-clustered low-mask Eq. (2) objective
         with full-strength `aux_geom` burial + long-range contact supervision and zero L1/L2/L3
@@ -181,7 +181,7 @@ class EpistasisObjectiveConfig:
         lvl = _normalize_epistasis_level(self.level)
         object.__setattr__(self, "level", lvl)
 
-        is_conv_lvl = lvl == CANONICAL_STAGE3_EPISTASIS_LEVEL
+        is_conv_lvl = lvl == CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL
         eff_mlm_anchor = (
             (0.50 if is_conv_lvl else 0.0)
             if self.mlm15_anchor_prob is None
@@ -220,12 +220,12 @@ class EpistasisObjectiveConfig:
 
         if is_conv_lvl and not self.is_pure_l0:
             raise ValueError(
-                f"{CANONICAL_STAGE3_EPISTASIS_LEVEL!r} forbids L1/L2/L3 perturbations "
+                f"{CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL!r} forbids L1/L2/L3 perturbations "
                 "(zero L2 path-sym loss, zero L3a pocket-geom/router perturbation, zero L3b modifications)."
             )
 
     @classmethod
-    def converged_stage3_recipe(
+    def converged_flagship_fork_recipe(
         cls,
         *,
         mlm15_anchor_prob: float = 0.50,
@@ -234,9 +234,9 @@ class EpistasisObjectiveConfig:
         pocket_cluster_prob: float = 1.0,
         pocket_dist_jitter_angstrom: float = 0.25,
     ) -> EpistasisObjectiveConfig:
-        """Return the canonical converged Stage-3 WSD bifurcation specialization recipe (`L0_50MLM15_PureGeom`)."""
+        """Return the canonical converged flagship-fork WSD bifurcation specialization recipe (`L0_50MLM15_PureGeom`)."""
         return cls(
-            level=CANONICAL_STAGE3_EPISTASIS_LEVEL,
+            level=CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL,
             max_mask_fraction=max_mask_fraction,
             pocket_cluster_prob=pocket_cluster_prob,
             pocket_dist_jitter_angstrom=pocket_dist_jitter_angstrom,
@@ -256,7 +256,7 @@ class EpistasisObjectiveConfig:
         )
 
     @property
-    def is_converged_stage3_recipe(self) -> bool:
+    def is_converged_flagship_fork_recipe(self) -> bool:
         return (
             self.is_pure_l0
             and abs(float(self.mlm15_anchor_prob or 0.0) - 0.50) <= 1.0e-9
@@ -299,7 +299,7 @@ class EpistasisObjectiveConfig:
         # Preserve exact config_sha256 for legacy pure-L0/L1/L2/L3 receipts while serializing
         # converged MLM-15% anchor + PureGeom parameters whenever active.
         if (
-            self.level == CANONICAL_STAGE3_EPISTASIS_LEVEL
+            self.level == CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL
             or float(self.mlm15_anchor_prob) > 0.0
             or bool(self.preserve_full_aux_geom)
         ):
@@ -4399,7 +4399,7 @@ class FewShotBoltzmannEpistasisExtrapolator:
 
 
 __all__ = [
-    "CANONICAL_STAGE3_EPISTASIS_LEVEL",
+    "CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL",
     "ContextStateKey",
     "DEPRECATED_EPISTASIS_LEVELS",
     "EPISTASIS_LEVELS",

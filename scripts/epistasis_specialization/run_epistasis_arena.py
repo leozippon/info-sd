@@ -4,7 +4,7 @@
 Supports:
   - `--pool-type {pure_random,hetero_synthetic,natural}`
   - `--train-mode {from_scratch,midtrain_from_wsd_fork}` (`--fork-checkpoint /path/to/*.wsd_fork.pt`)
-  - Canonical converged Stage-3 WSD bifurcation recipe `L0_50MLM15_PureGeom` (`50%` standard
+  - Canonical converged flagship-fork WSD bifurcation recipe `L0_50MLM15_PureGeom` (`50%` standard
     `MLM-15%` + `50%` `L0_PureGeom` `(0, 15%]` with full-strength `aux_geom` supervision),
     plus `L0` / `L1` backward-compatible modes (`L2` / `L3a` / `L3b` marked deprecated & disabled
     in default schedules after Step-2 `M=2000` empirical ablations).
@@ -32,7 +32,7 @@ from scripts.epistasis_specialization.eval_epistasis_head_to_head import (  # no
     main as run_head_to_head_eval_main,
 )
 from src.infosd.epistasis_specialization import (  # noqa: E402
-    CANONICAL_STAGE3_EPISTASIS_LEVEL,
+    CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL,
     EPISTASIS_LEVELS,
     EPISTASIS_POOL_TYPES,
     EPISTASIS_TRACKS,
@@ -99,9 +99,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--level",
         type=str,
         choices=EPISTASIS_LEVELS,
-        default=CANONICAL_STAGE3_EPISTASIS_LEVEL,
+        default=CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL,
         help=(
-            f"Canonical Stage-3 specialization recipe ({CANONICAL_STAGE3_EPISTASIS_LEVEL!r}, default) "
+            f"Canonical flagship-fork specialization recipe ({CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL!r}, default) "
             "or legacy L0/L1 baseline (L2/L3 deprecated)."
         ),
     )
@@ -125,20 +125,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--enable-l2-path-sym",
         action="store_true",
         default=False,
-        help="[DEPRECATED] Degraded Step-2 M=2000 overall ranking & NDCG@10%; disabled in canonical schedules.",
+        help="[DEPRECATED] Degraded Step-2 M=2000 overall ranking & NDCG@10%%; disabled in canonical schedules.",
     )
     p.add_argument("--l2-sym-weight", type=float, default=0.10)
     p.add_argument(
         "--enable-l3-pocket-geom-soften",
         action="store_true",
         default=False,
-        help="[DEPRECATED] Degraded Step-2 M=2000 overall ranking & NDCG@10%; disabled in canonical schedules.",
+        help="[DEPRECATED] Degraded Step-2 M=2000 overall ranking & NDCG@10%%; disabled in canonical schedules.",
     )
     p.add_argument(
         "--enable-l3-continuous-moe",
         action="store_true",
         default=False,
-        help="[DEPRECATED] Degraded Step-2 M=2000 overall ranking & NDCG@10%; disabled in canonical schedules.",
+        help="[DEPRECATED] Degraded Step-2 M=2000 overall ranking & NDCG@10%%; disabled in canonical schedules.",
     )
 
     # Optimization & Spot checkpointing
@@ -231,7 +231,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if obj_cfg.uses_deprecated_ablation:
         warnings.warn(
             f"Epistasis level/flag ({obj_cfg.level}) uses L2/L3a/L3b ablations that degraded Step-2 M=2000 "
-            f"ranking & NDCG@10%. Canonical Stage-3 schedule is {CANONICAL_STAGE3_EPISTASIS_LEVEL!r}.",
+            f"ranking & NDCG@10%. Canonical flagship-fork schedule is {CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL!r}.",
             DeprecationWarning,
             stacklevel=2,
         )

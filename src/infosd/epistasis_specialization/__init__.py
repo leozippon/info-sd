@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from .protocol import (
-    CANONICAL_STAGE3_EPISTASIS_LEVEL,
+    CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL,
     ContextStateKey,
     DEPRECATED_EPISTASIS_LEVELS,
     EPISTASIS_LEVELS,
@@ -43,7 +43,7 @@ from .trainer import (
     EPISTASIS_TRAIN_MODES,
     EPISTASIS_WSD_FORK_SCHEMA,
     EpistasisRunSpec,
-    build_canonical_stage3_epistasis_run_spec,
+    build_flagship_fork_epistasis_run_spec,
     build_epistasis_optimizer,
     evaluate_hetero_epistasis_milestone,
     evaluate_pure_random_epistasis_milestone,
@@ -67,7 +67,7 @@ from .wetlab_enzyme import (
 )
 
 __all__ = [
-    "CANONICAL_STAGE3_EPISTASIS_LEVEL",
+    "CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL",
     "ContextStateKey",
     "DEPRECATED_EPISTASIS_LEVELS",
     "EPISTASIS_CHECKPOINT_SCHEMA",
@@ -89,7 +89,7 @@ __all__ = [
     "WetLabPlateCandidate",
     "apply_continuous_moe_routing",
     "apply_l3_pocket_geometry_softening",
-    "build_canonical_stage3_epistasis_run_spec",
+    "build_flagship_fork_epistasis_run_spec",
     "build_epistasis_optimizer",
     "compute_epistasis_step_loss",
     "compute_exact_eq1_permutation_joint_bits",
