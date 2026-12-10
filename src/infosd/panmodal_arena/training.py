@@ -1099,8 +1099,8 @@ def execute_arena_run(
     if ctx.is_distributed:
         ddp_kwargs: dict[str, Any] = {"find_unused_parameters": False}
         if ctx.device.type == "cuda":
-            ddp_kwargs["device_ids"] = [ctx.local_rank]
-            ddp_kwargs["output_device"] = ctx.local_rank
+            ddp_kwargs["device_ids"] = [ctx.device.index]
+            ddp_kwargs["output_device"] = ctx.device.index
         model: nn.Module = DDP(raw_model, **ddp_kwargs)
     else:
         model = raw_model

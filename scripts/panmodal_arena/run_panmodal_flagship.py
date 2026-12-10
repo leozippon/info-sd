@@ -19,13 +19,36 @@ Track B (`--track track_b_open_comparable --track-b-mode fork_from_track_a_wsd_p
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import MutableMapping, Sequence
 import json
 import os
 from pathlib import Path
 import sys
 
-import torch.distributed as dist
+
+def keep_only_this_ranks_gpu(environ: MutableMapping[str, str]) -> None:
+    """Under torchrun, leave this rank's process one visible GPU: its own.
+
+    With all of a node's GPUs visible, every rank's process also holds 416 MiB on the node's first card (2.9 GiB from
+    the seven other ranks of an 8-GPU node), which the largest model cannot spare there. CUDA reads the variable
+    once, so this runs before torch is imported. An empty `CUDA_VISIBLE_DEVICES` (no GPU at all) is left as it is.
+    """
+    if "LOCAL_RANK" not in environ:
+        return
+    local_rank = int(environ["LOCAL_RANK"])
+    visible = environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        environ["CUDA_VISIBLE_DEVICES"] = str(local_rank)
+    elif visible.strip():
+        gpus = [g.strip() for g in visible.split(",")]
+        if local_rank >= len(gpus):
+            raise SystemExit(f"LOCAL_RANK={local_rank} has no GPU in CUDA_VISIBLE_DEVICES={visible!r}")
+        environ["CUDA_VISIBLE_DEVICES"] = gpus[local_rank]
+
+
+keep_only_this_ranks_gpu(os.environ)
+
+import torch.distributed as dist  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:

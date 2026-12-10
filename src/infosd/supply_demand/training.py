@@ -67,6 +67,11 @@ class DistributedContext:
     is_distributed: bool
 
 
+def _rank_gpu_index(local_rank: int) -> int:
+    """GPU of a rank: the only one its process can see, or among several the one at its local rank."""
+    return int(local_rank) if torch.cuda.device_count() > 1 else 0
+
+
 def setup_distributed(device: torch.device | str | None = None) -> DistributedContext:
     """Resolve single-GPU or initialize NCCL process group under torchrun."""
     env_world = int(os.environ.get("WORLD_SIZE", "1"))
@@ -77,7 +82,7 @@ def setup_distributed(device: torch.device | str | None = None) -> DistributedCo
             os.environ.get("LOCAL_RANK", str(rank % max(1, torch.cuda.device_count())))
         )
         dev = (
-            torch.device("cuda", local_rank)
+            torch.device("cuda", _rank_gpu_index(local_rank))
             if torch.cuda.is_available()
             else torch.device("cpu")
         )
@@ -100,8 +105,8 @@ def setup_distributed(device: torch.device | str | None = None) -> DistributedCo
             int(os.environ.get("PLM_DDP_TIMEOUT_MINUTES", str(DEFAULT_DDP_TIMEOUT_MINUTES))),
         )
         if use_cuda:
-            torch.cuda.set_device(local_rank)
-            dev = torch.device("cuda", local_rank)
+            dev = torch.device("cuda", _rank_gpu_index(local_rank))
+            torch.cuda.set_device(dev.index)
             dist.init_process_group(
                 backend="nccl",
                 device_id=dev,

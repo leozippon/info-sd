@@ -1,4 +1,4 @@
-"""20-minute DDP collective timeout with its environment override, and the live-heartbeat staleness watchdog."""
+"""DDP setup: each rank's GPU, the 20-minute collective timeout and its override; the live-heartbeat watchdog."""
 from __future__ import annotations
 
 import datetime
@@ -10,11 +10,13 @@ import sys
 from unittest.mock import patch
 
 import pytest
+import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.panmodal_arena.run_panmodal_flagship import keep_only_this_ranks_gpu  # noqa: E402
 import src.infosd.distributed_eval as dist_eval  # noqa: E402
 import src.infosd.memory_capacity.training as mc_training  # noqa: E402
 from src.infosd.supply_demand.heartbeat_watchdog import (  # noqa: E402
@@ -26,6 +28,36 @@ from src.infosd.supply_demand.training import (  # noqa: E402
     check_live_heartbeat_staleness,
 )
 
+
+
+def test_rank_with_one_visible_gpu_uses_it_and_ranks_sharing_a_node_take_their_own() -> None:
+    def _device_of_local_rank_3(visible_gpus: int) -> tuple[torch.device, list[int]]:
+        chosen: list[int] = []
+        with (
+            patch.dict(os.environ, {"WORLD_SIZE": "8", "RANK": "3", "LOCAL_RANK": "3"}, clear=False),
+            patch.object(sd_training.dist, "is_initialized", return_value=False),
+            patch.object(sd_training.torch.cuda, "is_available", return_value=True),
+            patch.object(sd_training.torch.cuda, "device_count", return_value=visible_gpus),
+            patch.object(sd_training.torch.cuda, "set_device", side_effect=chosen.append),
+            patch.object(sd_training.dist, "init_process_group"),
+        ):
+            return sd_training.setup_distributed().device, chosen
+
+    assert _device_of_local_rank_3(8) == (torch.device("cuda", 3), [3])
+    assert _device_of_local_rank_3(1) == (torch.device("cuda", 0), [0])
+
+    # The flagship CLI hides the other ranks' GPUs from each torchrun child before it imports torch
+    for before, after in (
+        ({"LOCAL_RANK": "3"}, "3"),
+        ({"LOCAL_RANK": "2", "CUDA_VISIBLE_DEVICES": "4,5,6,7"}, "6"),
+        ({"LOCAL_RANK": "2", "CUDA_VISIBLE_DEVICES": ""}, ""),  # no GPU at all stays no GPU
+        ({"CUDA_VISIBLE_DEVICES": "0,1"}, "0,1"),  # not under torchrun: untouched
+    ):
+        env = dict(before)
+        keep_only_this_ranks_gpu(env)
+        assert env.get("CUDA_VISIBLE_DEVICES") == after
+    with pytest.raises(SystemExit, match="has no GPU"):
+        keep_only_this_ranks_gpu({"LOCAL_RANK": "2", "CUDA_VISIBLE_DEVICES": "0,1"})
 
 
 def test_ddp_20_minute_default_timeout_and_env_override() -> None:
