@@ -193,6 +193,21 @@ print(sum(1 for spec in specs if not (out_dir / "runs" / f"{spec['run_id']}.json
 PY_COUNT
 }
 
+# worker_queue <queue> <out_dir>: the queue file this worker drains. Once the operator has split a sweep's queues into
+# disjoint per-worker shards (<out_dir>/queue_shards/<task key>/<queue file name>), each worker drains only its own
+# shard, so no two workers contend for one lease; without that directory every worker shares the queue.
+worker_queue() {
+  local shards="$2/queue_shards"
+  if [[ ! -d "${shards}" ]]; then
+    echo "$1"
+  elif [[ -f "${shards}/${TASK_KEY}/${1##*/}" ]]; then
+    echo "${shards}/${TASK_KEY}/${1##*/}"
+  else
+    echo "[ERROR] ${shards} holds no shard ${TASK_KEY}/${1##*/}" | tee -a "${RUN_LOG}" >&2
+    return 1
+  fi
+}
+
 # drain_queue <queue> <out_dir> <world_size|""> <runner> [args...]: re-run `<runner> [args...]` (one worker pass)
 # until every spec of that world size has a receipt, as described above.
 drain_queue() {
@@ -352,7 +367,7 @@ PY
       exit 1
     fi
     PROBE_OUT="${PROSP_ROOT}/prequential_demand_probe"
-    PROBE_QUEUE="${PROBE_OUT}/prequential_demand_probe_queue.json"
+    PROBE_QUEUE="$(worker_queue "${PROBE_OUT}/prequential_demand_probe_queue.json" "${PROBE_OUT}")" || exit 1
     drain_queue "${PROBE_QUEUE}" "${PROBE_OUT}" "" run_torchrun \
       "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" run-prequential-demand-probe-worker \
       --queue-json "${PROBE_QUEUE}" --out-dir "${PROBE_OUT}" --bundle-dir "${BUNDLE_DIR}"
@@ -365,7 +380,7 @@ PY
     # other key the 8-GPU lane under torchrun.
     KNEE_PY="${CODE_ROOT}/scripts/prospective_validation/run_three_objective_capacity_knee.py"
     KNEE_OUT="${PROSP_ROOT}/three_objective_capacity_knee"
-    KNEE_QUEUE="${KNEE_OUT}/three_objective_capacity_knee_queue.json"
+    KNEE_QUEUE="$(worker_queue "${KNEE_OUT}/three_objective_capacity_knee_queue.json" "${KNEE_OUT}")" || exit 1
     KNEE_ARGS=(run-worker --queue-json "${KNEE_QUEUE}" --out-dir "${KNEE_OUT}"
       --bundle-dir "${INPUTS_ROOT}/three_objective_capacity_knee_bundle" --checkpoint-interval-sec 240)
     # Per-GPU memory once a minute, to see how close the steps come to the 80 GB limit.
@@ -413,7 +428,9 @@ PY
     RETRAIN_OUT="${PROSP_ROOT}/demand_diversity_matrix_retraining"
     RETRAIN_ARGS=(--common-core-m 512 --registered-runs-dir "${RETRAIN_OUT}/registered_runs")
     for QUEUE_PHASE in calibration_to50m:calibration blind_registered:blind blind_reproduction:blind calibration_125m:calibration; do
-      run_queue_until_drained "${RETRAIN_OUT}/queues/demand_retrain_${QUEUE_PHASE%%:*}_queue.json" "${RETRAIN_OUT}" \
+      RETRAIN_QUEUE="$(worker_queue "${RETRAIN_OUT}/queues/demand_retrain_${QUEUE_PHASE%%:*}_queue.json" "${RETRAIN_OUT}")" \
+        || exit 1
+      run_queue_until_drained "${RETRAIN_QUEUE}" "${RETRAIN_OUT}" \
         "${QUEUE_PHASE##*:}" "${BUNDLE_DIR}" "${RETRAIN_ARGS[@]}" || exit $?
     done
     # Score any finished run whose common-core receipt is missing (the drain loop counts run receipts only)
@@ -435,6 +452,7 @@ PY
     fi
     SUITE_OUT="${PROSP_ROOT}/prequential_estimator_suite"
     for SUITE_QUEUE in "${SUITE_OUT}/application_queue.json" "${SUITE_OUT}/controls_queue.json"; do
+      SUITE_QUEUE="$(worker_queue "${SUITE_QUEUE}" "${SUITE_OUT}")" || exit 1
       drain_queue "${SUITE_QUEUE}" "${SUITE_OUT}" "" run_torchrun \
         "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
         run-prequential-estimator-suite-worker \
