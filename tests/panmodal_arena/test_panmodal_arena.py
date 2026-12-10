@@ -230,7 +230,6 @@ def test_solve_arena_scale_hits_iso_p_total_within_3pct() -> None:
             if fam in CHAMPION_ISD_CANDIDATE_FAMILIES:
                 tol_c = 0.006 if tier == "35m" else 0.02
                 assert rel_err <= tol_c, f"{fam} @ {tier}: P_total={brk['P_total']} ({rel_err:.3%} > {tol_c:.1%})"
-                assert spec.lambda_flow == pytest.approx(0.0)
                 assert spec.lambda_contact == pytest.approx(0.05)
                 assert spec.lambda_burial == pytest.approx(0.03)
                 assert spec.lambda_final_burial == pytest.approx(0.02)
@@ -393,7 +392,6 @@ def test_one_step_hybrid_muon_training_all_active_architectures() -> None:
             assert any(
                 not torch.all(kb.w_knn_out.weight == 0.0) for kb in model.se3_reader.knn_mp_layers
             ), f"w_knn_out stuck at 0 on {fam}"
-            assert metrics["loss_flow"] == 0.0
             assert metrics["loss_moe_aux"] > 0.0
             assert metrics["loss_contact"] > 0.0
             assert metrics["loss_burial"] > 0.0
@@ -1155,7 +1153,7 @@ def test_champion_fusion_pure_sequence_zero_impact_and_multimodal_conditioning()
 
 
 def test_champion_fusion_training_loss_wsd_cooldown_and_summarizer_flow_none() -> None:
-    """Verify Champion Fusion bifurcated aux losses (`loss_flow==0`, `loss_moe_aux==0`), WSD cooldown, & summarizer."""
+    """Verify Champion Fusion bifurcated aux losses, WSD cooldown, & the summarizer on historical flow receipts."""
     torch.manual_seed(20261211)
     bsz, seq_len = 6, 32
     tgt = torch.randint(0, 20, (bsz, seq_len))
@@ -1188,7 +1186,6 @@ def test_champion_fusion_training_loss_wsd_cooldown_and_summarizer_flow_none() -
         assert m_full["loss_contact"] > 0.0
         assert m_full["loss_burial"] > 0.0
         assert m_full["loss_final_burial"] > 0.0
-        assert m_full["loss_flow"] == 0.0
         assert m_full["loss_moe_aux"] > 0.0
         assert m_full["aux_cooldown_scale"] == pytest.approx(1.0)
 

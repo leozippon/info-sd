@@ -1272,10 +1272,6 @@ def evaluate_synthetic_probes_contacts_and_flow_ddp(
         "lr_contact_p_at_l5": float(np.mean(lr_p_at_l5s)) if lr_p_at_l5s else 0.0,
         "zero_shot_contact_auroc": float(np.mean(zs_aurocs)) if zs_aurocs else 0.5,
         "zero_shot_contact_p_at_l": float(np.mean(zs_p_at_ls)) if zs_p_at_ls else 0.0,
-        # Receipt fields of the retired flow heads; no active family predicts 3D coordinates
-        "flow_pairwise_dist_r2": None,
-        "flow_pairwise_dist_pearson_r": None,
-        "flow_kabsch_rmsd_angstrom": None,
     }
 
 
@@ -1984,9 +1980,6 @@ def evaluate_natural_panmodal_milestone(
         "erasure_drop": float(max(0.0, peak_bur - fin_bur)),
         "lr_contact_auroc": contact_auroc,
         "lr_contact_p_at_l": contact_p_at_l,
-        # Receipt fields of the retired flow heads; no active family predicts 3D coordinates
-        "flow_pairwise_dist_r2": None,
-        "flow_kabsch_rmsd_angstrom": None,
         "eval_wall_sec": round(time.perf_counter() - t0, 3),
     }
 

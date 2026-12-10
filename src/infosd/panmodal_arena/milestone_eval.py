@@ -458,7 +458,7 @@ def summarize_tier_record(record: Mapping[str, Any]) -> dict[str, Any]:
         "trainer_online_readouts": {
             "note": (
                 "Remaining outputs of the trainer's in-loop evaluator from the same call (pure-sequence MegaScale "
-                "zero-shot ddG, 75/25 burial ridge by tap, contact-head AUROC/P@L, flow); kept to cross-check the "
+                "zero-shot ddG, 75/25 burial ridge by tap, contact-head AUROC/P@L); kept to cross-check the "
                 "trainer's milestone records. The probes and megascale stages are the authoritative readouts."
             ),
             "conditioning": PURE_SEQUENCE,

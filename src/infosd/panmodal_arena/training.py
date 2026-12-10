@@ -720,7 +720,6 @@ def compute_arena_training_loss(
             "struct_doc_code_bits": struct_bits,
             "loss_z1_ce": 0.0,
             "loss_moe_aux": 0.0,
-            "loss_flow": 0.0,
             "loss_contact": 0.0,
             "loss_burial": 0.0,
             "loss_final_burial": 0.0,
@@ -742,8 +741,6 @@ def compute_arena_training_loss(
 
         if spec.is_isd_candidate and raw.aux_head is not None:
             if ca_for_targets is not None and out.has_gt_3d is not None and out.active_3d_input is not None:
-                flow_loss = total_loss * 0.0
-                flow_val = 0.0
                 b_loss_final = total_loss * 0.0
                 if aux_ca is None or aux_h_final is None or aux_has_gt_3d is None or aux_act_3d is None:
                     c_loss = total_loss * 0.0
@@ -766,12 +763,10 @@ def compute_arena_training_loss(
                     )
                 total_loss = (
                     total_loss
-                    + float(spec.lambda_flow) * flow_loss
                     + (float(spec.lambda_contact) * aux_scale) * c_loss
                     + (float(spec.lambda_burial) * aux_scale) * b_loss
                     + float(spec.lambda_final_burial) * b_loss_final
                 )
-                metrics["loss_flow"] = flow_val
                 metrics["loss_contact"] = aux_m["contact_bce"]
                 metrics["loss_burial"] = aux_m["burial_l1"]
                 metrics["loss_final_burial"] = aux_m.get("final_burial_l1", 0.0)
