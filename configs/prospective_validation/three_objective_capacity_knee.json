@@ -1,0 +1,60 @@
+{
+  "schema": "infosd_three_objective_capacity_knee_design",
+  "corpus": {
+    "m_superfamilies": 512,
+    "second_corpus_m_superfamilies": 2048,
+    "target_d_tokens": 12000000,
+    "subsample_seed": 20261210,
+    "n_train_eval": 1024
+  },
+  "objectives": ["ar", "mlm_15", "mdm"],
+  "seeds": [20261209, 20261219],
+  "core_scales": ["0.1m", "0.5m", "2m", "8m", "35m", "150m"],
+  "refinement_scales": ["0.2m", "1m", "4m", "16m", "70m"],
+  "extra_low_scales": {"ar": ["0.05m"]},
+  "deferred_second_seed_scales": ["150m"],
+  "single_gpu_max_params": 8000000,
+  "epochs": 150,
+  "trajectory_epochs": [2, 5, 14, 25, 40, 60, 80, 100, 150],
+  "extended_horizons": [
+    {"objective": "mdm", "max_target_params": 35000000, "epochs": 400, "extra_trajectory_epochs": [220, 300, 400]}
+  ],
+  "training": {
+    "multi_gpu_world_size": 8,
+    "global_batch_size": 512,
+    "warmup_steps": 250,
+    "optimizer": "muon",
+    "muon_lr": 0.02,
+    "weight_decay": 0.01,
+    "precision": "bf16",
+    "eval_draws": 16
+  },
+  "random_pool": {"scales": ["2m", "8m"], "tokens_per_param": 1.6},
+  "mlm_reference_runs_dir": "results/prospective_validation/demand_diversity_matrix/calibration_runs",
+  "prior_supply_receipts": {
+    "root": "results/supply_calibration/objective_capacity_window",
+    "optimizer_when_unrecorded": "adamw",
+    "sets": {
+      "muon_8m_pool_2x": {
+        "ar": "random_pool_scale_anchors/runs/p2_s1_muon_ar_8m_r2p00_e1500.json",
+        "mlm_15": "random_pool_scale_anchors/runs/p2_s1_muon_mlm_15_8m_r2p00_e3000.json",
+        "mdm": "random_pool_scale_anchors/runs/p2_s1_muon_oa_uniform_8m_r2p00_e5000.json"
+      },
+      "muon_8m_pool_1x": {
+        "ar": "random_pool_scale_anchors/runs/p2_s1_muon_ar_8m_r1p00_e1500.json",
+        "mlm_15": "random_pool_scale_anchors/runs/p2_s1_muon_mlm_15_8m_r1p00_e3000.json",
+        "mdm": "random_pool_scale_anchors/runs/p2_s1_muon_oa_uniform_8m_r1p00_e5000.json"
+      },
+      "adamw_long_horizon": {
+        "ar": "random_pool_wsd/runs/wsd_ar_2m_r2p00.json",
+        "mlm_15": "random_pool_wsd/runs/wsd_asymp_mlm_15_0p5m_r1p00.json",
+        "mdm": "random_pool_wsd/runs/wsd_asymp_oa_uniform_0p5m_r2p00.json"
+      },
+      "adamw_scale_anchor": {
+        "ar": "random_pool_scale_anchors/runs/p2_s1_anchor_ar_150m_r1p00_e800.json",
+        "mlm_15": "random_pool_scale_anchors/runs/p2_s1_anchor_mlm_15_8m_r1p00_e8000.json",
+        "mdm": "random_pool_scale_anchors/runs/p2_s1_anchor_oa_uniform_8m_r1p00_e16000.json"
+      }
+    }
+  }
+}

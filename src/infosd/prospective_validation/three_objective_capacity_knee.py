@@ -1,0 +1,2005 @@
+"""Three-objective capacity knee: AR, MLM-15% and MDM on one compact natural corpus.
+
+A direct measurement, with no freeze file, gate or verdict. One dense backbone family (the demand matrix's
+reference configuration) is trained with three objectives on a compact zero-leakage corpus (a seeded
+subsample of an existing fixed-D demand bundle that keeps every superfamily and every held-out set) at a
+constant learning rate, and read out at fixed trajectory epochs of one run.
+
+Likelihood readouts (`bits/res`), each objective scored by its own training objective:
+  - `ar`: exact per-residue negative log-likelihood (chain rule, one causal pass). A joint code length.
+  - `mlm_15`: masked-token loss on 16 deterministic 15% masks, the demand matrix's readout unchanged. A
+    conditional loss given 85% of the sequence, not a joint code length.
+  - `mdm`: absorbing-state masked-diffusion ELBO, `E_{m ~ U{1..L}} [(1/m) sum_{j masked} CE_j]`, estimated on
+    a fixed stratified grid of mask rates (one draw per stratum and sequence). An upper bound on the joint
+    code length of the model's any-order factorization.
+For every objective, with `L_F`, `L_H`, `L_T` its loss on the unseen-fold, unseen-homolog and train tiers and
+`T_F*` the scalar temperature fitted on the unseen-fold tier only:
+  `Delta_cal = L_F - L_F_cal`, `delta_h_shared_cal = log2(20) - L_F_cal`, `delta_h_family = L_F_cal - L_H_cal`,
+  `delta_h_reuse = delta_h_shared_cal + delta_h_family = log2(20) - L_H_cal`,
+  `delta_h_individual = L_H_cal - L_T_cal`.
+Levels are comparable between `ar` and `mdm` as achieved code lengths (`mdm` being a bound); `mlm_15` levels
+are conditional and are not comparable with either. Across objectives only positions along `log P` (knees,
+elbows, their ratios) and the frozen-representation probes are compared.
+
+Frozen-representation probes (never mixed with the likelihood readouts): fold-disjoint ridge probes of
+burial and long-range contacts on final-layer states of an unseen-fold 3D panel, when the bundle holds one.
+`ar` states are causal (each residue sees its left context only), which handicaps it on both probes.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
+import contextlib
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+from pathlib import Path
+import shutil
+import signal
+import time
+from typing import Any
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
+
+from ..architectures.spec import BOS_TOKEN_ID, DEFAULT_MAX_SEQ_LEN, LN2, LOG2_20, MASK_TOKEN_ID
+from ..core.io import sha256_file
+from ..core.notation import load_infosd_json
+from ..distributed_eval import (
+    all_reduce_sum_f64,
+    build_canonical_batches,
+    compute_distributed_temperature_calibrated_bits,
+    resolve_eval_dist_context,
+    stripe_canonical_batches,
+)
+from ..memory_capacity.optimizers import set_optimizer_lr
+from ..multimodal.data import compute_backbone_geom_features
+from ..panmodal_arena.evaluation import _compute_full_domain_contact_p_at_l, _fit_contact_ridge_weights
+from ..provenance import collect_runtime_provenance
+from ..pure_sequence_flagship.training import build_nextgen_optimizer
+from ..supply_demand.corpus import load_packed_split_npz
+from ..supply_demand.evaluation import _deterministic_valid_mask
+from ..supply_demand.objectives import (
+    PackedSequenceStore,
+    compute_objective_loss,
+    encode_aa_sequence,
+    prepare_ar_batch,
+    prepare_objective_batch,
+)
+from ..supply_demand.training import (
+    PREEMPT_EXIT_CODE,
+    ActiveLease,
+    DistributedContext,
+    SharedLeaseManager,
+    atomic_torch_save,
+    compute_peak_lr,
+    setup_distributed,
+)
+from .demand_supply_matrix import (
+    BUNDLE_SCHEMA,
+    CODE_ROOT,
+    CONFIG_A_ID,
+    DEFAULT_EVAL_DRAWS,
+    DEFAULT_UNIFIED_MASK_RATE,
+    PUBLISHED_SIZING_REL_PATH,
+    ProspectiveNaturalBundle,
+    _build_epoch_length_sorted_microbatches,
+    _build_or_load_frozen_random_aa_store,
+    _derive_fold_topology,
+    _eval_autocast_ctx,
+    _slice_store_to_npz,
+    build_prospective_model,
+    collect_aa20_split_masked_logits,
+    count_prospective_parameters,
+    evaluate_logits_at_fixed_temperature,
+    load_published_demand_prior,
+    parse_nominal_params,
+    solve_prospective_config_architecture,
+)
+
+# The receipt writer of this branch (canonical keys, infra guard, atomic, `.sha256` sidecar). On `main` the
+# same writer is `core.io.write_json_with_sha256`; this import is the one line to change at the merge.
+from .demand_supply_matrix import atomic_write_canonical_infosd_json as write_json_with_sha256
+
+EXPERIMENT: str = "three_objective_capacity_knee"
+DESIGN_SCHEMA: str = "infosd_three_objective_capacity_knee_design"
+QUEUE_SCHEMA: str = "infosd_three_objective_capacity_knee_queue"
+RUN_RECEIPT_SCHEMA: str = "infosd_three_objective_capacity_knee_run"
+CKPT_SCHEMA: str = "infosd_three_objective_capacity_knee_ckpt"
+ANALYSIS_SCHEMA: str = "infosd_three_objective_capacity_knee_analysis"
+DESIGN_REL_PATH: str = "configs/prospective_validation/three_objective_capacity_knee.json"
+
+OBJECTIVES: tuple[str, ...] = ("ar", "mlm_15", "mdm")
+# Objective id of `supply_demand.objectives` and of the backbone (`ar` selects causal attention).
+TRAINING_OBJECTIVE: dict[str, str] = {"ar": "ar", "mlm_15": "mlm_15", "mdm": "oa_uniform"}
+CORPUS_NATURAL: str = "natural"
+CORPUS_RANDOM_POOL: str = "random_pool"
+WAVES: tuple[str, ...] = ("core", "refinement", "random_pool", "deferred_seed", "second_corpus")
+
+# The demand matrix's readout seed and per-tier offsets, so `mlm_15` reproduces its three-tier readout.
+EVAL_SEED: int = 20261209
+TIER_SEED_OFFSETS: dict[str, int] = {"unseen_fold": 0, "unseen_homolog": 101, "train": 202}
+MDM_ELBO_STRATA: int = 16
+READOUT_LOSS: dict[str, str] = {
+    "ar": "exact_causal_nll",
+    "mlm_15": "masked_token_loss_15pct",
+    "mdm": "elbo_stratified_mask_rates",
+}
+RANDOM_POOL_SEQ_LEN: int = 256
+RANDOM_POOL_READOUT_SEQUENCES: int = 4096
+
+# Trajectory-epoch estimators, with the repository's existing definitions: `E_gen` is the first epoch at
+# which `delta_h_shared_cal` reaches 90% of its run peak (pure-sequence flagship calibration), `E_mem` the
+# first epoch at which `delta_h_individual` crosses 0.10 bits/res (multimodal write-dynamics fit).
+E_GEN_PEAK_FRACTION: float = 0.90
+E_MEM_INDIVIDUAL_BITS: float = 0.10
+DEFAULT_BOOTSTRAP_DRAWS: int = 2000
+DEFAULT_BOOTSTRAP_SEED: int = 20261210
+
+# Frozen linear probes: the structure-diversity arm's definitions (`geom_intervention`).
+PROBE_PANEL_META: str = "unseen_fold_contacts_meta.json"
+PROBE_PANEL_NPZ: str = "unseen_fold_contacts.npz"
+PROBE_CONTACT_MIN_SEP: int = 24
+PROBE_CONTACT_CUTOFF_A: float = 8.0
+PROBE_BURIAL_L2: float = 25.0
+PROBE_CONTACT_L2: float = 50.0
+PROBE_PAIRS_PER_TRAIN_DOMAIN: int = 512
+PROBE_MIN_LENGTH: int = 25
+PROBE_BURIAL_CHANNEL: int = 14  # non-local (|i - j| >= 6) contact density within 8 A
+
+
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _scale_slug(scale_id: str) -> str:
+    return str(scale_id).strip().lower().replace(".", "p")
+
+
+# --------------------------------------------------------------------------- #
+# 1. Design, run specs and queue
+# --------------------------------------------------------------------------- #
+
+
+def load_knee_design(design_json: Path | str | None = None) -> dict[str, Any]:
+    """Load the sweep design (the one source of grids, seeds, horizons and cited supply receipts)."""
+    path = Path(design_json) if design_json is not None else CODE_ROOT / DESIGN_REL_PATH
+    design = json.loads(path.read_text(encoding="utf-8"))
+    if design.get("schema") != DESIGN_SCHEMA:
+        raise ValueError(f"{path}: expected schema {DESIGN_SCHEMA!r}, got {design.get('schema')!r}")
+    unknown = sorted(set(design["objectives"]) - set(OBJECTIVES))
+    if unknown:
+        raise ValueError(f"{path}: unsupported objectives {unknown}; expected a subset of {OBJECTIVES}")
+    return design
+
+
+@dataclass(frozen=True)
+class KneeRunSpec:
+    """One run: a corpus, an objective, a capacity, a seed and its own horizon."""
+
+    run_id: str
+    wave: str
+    corpus: str
+    objective: str
+    scale_id: str
+    target_p_total: int
+    seed: int
+    epochs: int
+    trajectory_epochs: tuple[int, ...]
+    world_size: int
+    global_batch_size: int
+    warmup_steps: int
+    m_superfamilies: int = 0
+    random_pool_tokens: int = 0
+    optimizer: str = "muon"
+    muon_lr: float = 0.02
+    weight_decay: float = 0.01
+    precision: str = "bf16"
+    eval_draws: int = DEFAULT_EVAL_DRAWS
+
+    def __post_init__(self) -> None:
+        if self.objective not in OBJECTIVES:
+            raise ValueError(f"{self.run_id}: unsupported objective {self.objective!r}")
+        if self.wave not in WAVES:
+            raise ValueError(f"{self.run_id}: unsupported wave {self.wave!r}")
+        if self.corpus == CORPUS_NATURAL:
+            if int(self.m_superfamilies) < 2 or int(self.random_pool_tokens) != 0:
+                raise ValueError(f"{self.run_id}: a natural run needs m_superfamilies and no random pool")
+        elif self.corpus == CORPUS_RANDOM_POOL:
+            if int(self.random_pool_tokens) < RANDOM_POOL_SEQ_LEN or int(self.m_superfamilies) != 0:
+                raise ValueError(f"{self.run_id}: a random-pool run needs random_pool_tokens and no superfamilies")
+        else:
+            raise ValueError(f"{self.run_id}: unsupported corpus {self.corpus!r}")
+        traj = tuple(int(e) for e in self.trajectory_epochs)
+        if not traj or list(traj) != sorted(set(traj)) or traj[0] < 1 or traj[-1] != int(self.epochs):
+            raise ValueError(
+                f"{self.run_id}: trajectory_epochs must be increasing, positive and end at epochs={self.epochs}, got {traj}"
+            )
+        if int(self.world_size) < 1 or int(self.global_batch_size) % int(self.world_size) != 0:
+            raise ValueError(f"{self.run_id}: global_batch_size must be a multiple of world_size")
+
+    def to_dict(self) -> dict[str, Any]:
+        out = asdict(self)
+        out["trajectory_epochs"] = [int(e) for e in self.trajectory_epochs]
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> KneeRunSpec:
+        return cls(**{**data, "trajectory_epochs": tuple(int(e) for e in data["trajectory_epochs"])})
+
+
+def _horizon(design: Mapping[str, Any], objective: str, target_params: int) -> tuple[int, tuple[int, ...]]:
+    """`(epochs, trajectory_epochs)` of one objective and capacity: the default, or its extended horizon."""
+    epochs = int(design["epochs"])
+    trajectory = [int(e) for e in design["trajectory_epochs"]]
+    for ext in design.get("extended_horizons", []):
+        if ext["objective"] == objective and int(target_params) <= int(ext["max_target_params"]):
+            epochs = int(ext["epochs"])
+            trajectory = sorted(set(trajectory) | {int(e) for e in ext["extra_trajectory_epochs"]} | {epochs})
+    return epochs, tuple(e for e in trajectory if e <= epochs)
+
+
+def build_knee_queue(
+    design: Mapping[str, Any],
+    *,
+    m_superfamilies: int,
+    second_corpus_m: int | None = None,
+) -> list[KneeRunSpec]:
+    """All run specs in queue order.
+
+    Waves in order: the core grid, the refinement half-steps (first seed), the random-pool memorization
+    runs, the deferred second seed of the most expensive tiers, and optionally the core grid (first seed)
+    on a second corpus. Within a wave: first seed before second, small capacities first, objectives
+    interleaved, so that every objective's curve fills from the small end. A worker leases only specs of
+    its own world size, so single-GPU and 8-GPU workers drain disjoint parts of one queue.
+    """
+    objectives = [str(o) for o in design["objectives"]]
+    seeds = [int(s) for s in design["seeds"]]
+    training = design["training"]
+    single_gpu_max = int(design["single_gpu_max_params"])
+    deferred = {str(s) for s in design.get("deferred_second_seed_scales", [])}
+    extra_low = {str(k): [str(s) for s in v] for k, v in design.get("extra_low_scales", {}).items()}
+
+    def _spec(wave: str, corpus: str, objective: str, scale_id: str, seed: int, m: int, pool_tokens: int) -> KneeRunSpec:
+        _, target = parse_nominal_params(scale_id)
+        epochs, trajectory = _horizon(design, objective, target)
+        where = f"m{m}" if corpus == CORPUS_NATURAL else CORPUS_RANDOM_POOL
+        return KneeRunSpec(
+            run_id=f"knee_{where}_{objective}_{_scale_slug(scale_id)}_seed{seed}",
+            wave=wave,
+            corpus=corpus,
+            objective=objective,
+            scale_id=str(scale_id),
+            target_p_total=int(target),
+            seed=int(seed),
+            epochs=epochs,
+            trajectory_epochs=trajectory,
+            world_size=1 if target <= single_gpu_max else int(training["multi_gpu_world_size"]),
+            global_batch_size=int(training["global_batch_size"]),
+            warmup_steps=int(training["warmup_steps"]),
+            m_superfamilies=int(m),
+            random_pool_tokens=int(pool_tokens),
+            optimizer=str(training["optimizer"]),
+            muon_lr=float(training["muon_lr"]),
+            weight_decay=float(training["weight_decay"]),
+            precision=str(training["precision"]),
+            eval_draws=int(training["eval_draws"]),
+        )
+
+    def _natural(
+        wave: str, scales: Sequence[str], wave_seeds: Sequence[int], m: int, keep: Callable[[str, int], bool]
+    ) -> list[KneeRunSpec]:
+        cells = []
+        for seed_idx, seed in enumerate(wave_seeds):
+            for obj_idx, objective in enumerate(objectives):
+                for scale_id in list(scales) + (extra_low.get(objective, []) if wave == "core" else []):
+                    if keep(scale_id, seed_idx):
+                        spec = _spec(wave, CORPUS_NATURAL, objective, scale_id, seed, m, 0)
+                        cells.append(((seed_idx, spec.target_p_total, obj_idx), spec))
+        return [spec for _, spec in sorted(cells, key=lambda c: c[0])]
+
+    m = int(m_superfamilies)
+    core_scales = [str(s) for s in design["core_scales"]]
+    queue = _natural("core", core_scales, seeds, m, lambda s, i: not (i > 0 and s in deferred))
+    queue += _natural("refinement", [str(s) for s in design["refinement_scales"]], seeds[:1], m, lambda s, i: True)
+    pool = design["random_pool"]
+    pool_cells = []
+    for scale_id in pool["scales"]:
+        _, target = parse_nominal_params(scale_id)
+        n_seq = max(1, int(round(float(pool["tokens_per_param"]) * target / RANDOM_POOL_SEQ_LEN)))
+        for obj_idx, objective in enumerate(objectives):
+            spec = _spec("random_pool", CORPUS_RANDOM_POOL, objective, str(scale_id), seeds[0], 0, n_seq * RANDOM_POOL_SEQ_LEN)
+            pool_cells.append(((spec.target_p_total, obj_idx), spec))
+    queue += [spec for _, spec in sorted(pool_cells, key=lambda c: c[0])]
+    queue += _natural("deferred_seed", core_scales, seeds, m, lambda s, i: i > 0 and s in deferred)
+    if second_corpus_m is not None:
+        queue += _natural("second_corpus", core_scales, seeds[:1], int(second_corpus_m), lambda s, i: True)
+
+    run_ids = [spec.run_id for spec in queue]
+    if len(set(run_ids)) != len(run_ids):
+        raise RuntimeError("Duplicate run ids in the queue")
+    return queue
+
+
+def write_knee_queue(specs: Sequence[KneeRunSpec], queue_json: Path | str, *, design: Mapping[str, Any]) -> dict[str, Any]:
+    by_wave: dict[str, int] = defaultdict(int)
+    for spec in specs:
+        by_wave[f"{spec.wave}_world_size_{spec.world_size}"] += 1
+    doc = {
+        "schema": QUEUE_SCHEMA,
+        "experiment": EXPERIMENT,
+        "created_at_utc": _now_utc(),
+        "design": dict(design),
+        "n_specs": len(specs),
+        "n_specs_by_wave_and_world_size": dict(sorted(by_wave.items())),
+        "specs": [spec.to_dict() for spec in specs],
+    }
+    write_json_with_sha256(Path(queue_json), doc)
+    return doc
+
+
+# --------------------------------------------------------------------------- #
+# 2. Compact corpus: a seeded subsample of a fixed-D demand bundle
+# --------------------------------------------------------------------------- #
+
+
+def _sequence_digests(store: PackedSequenceStore) -> set[bytes]:
+    view = memoryview(store.tokens_flat)
+    off = store.offsets
+    return {
+        hashlib.blake2b(view[int(off[i]) : int(off[i + 1])], digest_size=16).digest()
+        for i in range(store.n_sequences)
+    }
+
+
+def _topologies(meta: Mapping[str, np.ndarray]) -> set[str]:
+    return {_derive_fold_topology(str(h), str(t)) for h, t in zip(meta["cath_h"], meta["cath_t"])} - {""}
+
+
+def _copy_identical(src: Path, dst: Path) -> str:
+    """Copy a held-out file byte for byte and return the digest both copies share."""
+    shutil.copyfile(src, dst)
+    digest = sha256_file(dst)
+    if digest != sha256_file(src):
+        raise RuntimeError(f"Copy of {src} to {dst} is not byte-identical")
+    return digest
+
+
+def proportional_superfamily_subsample(
+    lengths: np.ndarray,
+    superfamilies: Sequence[str],
+    target_tokens: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Sorted indices of a subsample that keeps every superfamily at the corpus-wide token fraction.
+
+    Each superfamily keeps a seeded random prefix of its sequences whose residue count is nearest to its
+    quota (its residues times `target_tokens / total`, plus the remainder carried from the previous
+    superfamily), and never fewer than one sequence, so the total lands within one sequence of the target.
+    """
+    total = int(np.asarray(lengths, dtype=np.int64).sum())
+    if not 0 < int(target_tokens) < total:
+        raise ValueError(f"target_tokens must lie in (0, {total}), got {target_tokens}")
+    fraction = float(target_tokens) / float(total)
+    members: dict[str, list[int]] = defaultdict(list)
+    for idx, fam in enumerate(superfamilies):
+        members[str(fam)].append(idx)
+    selected: list[int] = []
+    carry = 0.0
+    for fam in sorted(members):
+        idx = np.asarray(members[fam], dtype=np.int64)
+        order = idx[rng.permutation(idx.size)]
+        cum = np.cumsum(np.asarray(lengths, dtype=np.int64)[order])
+        quota = fraction * float(cum[-1]) + carry
+        keep = int(np.argmin(np.abs(cum.astype(np.float64) - quota))) + 1
+        selected.extend(int(i) for i in order[:keep])
+        carry = quota - float(cum[keep - 1])
+    return np.sort(np.asarray(selected, dtype=np.int64))
+
+
+def load_probe_panel(panel_dir: Path | str) -> list[dict[str, Any]]:
+    """Unseen-fold 3D domains (`sequence`, `cath_topology`, `cb_coords`, `cb_mask`) of a contact panel directory."""
+    root = Path(panel_dir)
+    meta = json.loads((root / PROBE_PANEL_META).read_text(encoding="utf-8"))
+    with np.load(root / PROBE_PANEL_NPZ, allow_pickle=False) as data:
+        return [
+            {
+                **entry,
+                "cb_coords": np.asarray(data[f"cb_{entry['domain_id']}"], dtype=np.float32),
+                "cb_mask": np.asarray(data[f"mask_{entry['domain_id']}"], dtype=np.bool_),
+            }
+            for entry in meta["domains"]
+        ]
+
+
+def _write_leak_filtered_probe_panel(
+    panel_dir: Path,
+    out_dir: Path,
+    *,
+    train_superfamilies: set[str],
+    train_topologies: set[str],
+    train_digests: set[bytes],
+) -> dict[str, Any]:
+    """Keep the panel domains that are unseen folds for this training set; write them under `out_dir`."""
+    kept: list[dict[str, Any]] = []
+    dropped: dict[str, int] = defaultdict(int)
+    domains = load_probe_panel(panel_dir)
+    for dom in domains:
+        superfamily = str(dom.get("cath_superfamily", "")).strip()
+        topology = _derive_fold_topology(superfamily, str(dom.get("cath_topology", "")))
+        try:
+            tokens = encode_aa_sequence(str(dom["sequence"]))
+        except ValueError:
+            dropped["non_canonical_residue"] += 1
+            continue
+        if not topology:
+            dropped["no_topology_annotation"] += 1
+        elif topology in train_topologies:
+            dropped["topology_in_training_set"] += 1
+        elif superfamily in train_superfamilies:
+            dropped["superfamily_in_training_set"] += 1
+        elif hashlib.blake2b(tokens.tobytes(), digest_size=16).digest() in train_digests:
+            dropped["sequence_in_training_set"] += 1
+        elif int(tokens.size) < PROBE_MIN_LENGTH:
+            dropped["shorter_than_probe_minimum"] += 1
+        else:
+            kept.append({**dom, "cath_topology": topology})
+    n_topologies = len({d["cath_topology"] for d in kept})
+    if n_topologies < 2:
+        raise RuntimeError(
+            f"{panel_dir}: {len(kept)} of {len(domains)} probe domains in {n_topologies} topologies remain after "
+            f"the leak filter (dropped: {dict(dropped)}); fold-disjoint probes need two unseen topologies"
+        )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    arrays: dict[str, np.ndarray] = {}
+    for dom in kept:
+        arrays[f"cb_{dom['domain_id']}"] = dom["cb_coords"]
+        arrays[f"mask_{dom['domain_id']}"] = dom["cb_mask"]
+    np.savez_compressed(out_dir / PROBE_PANEL_NPZ, **arrays)
+    entries = [{k: v for k, v in dom.items() if k not in ("cb_coords", "cb_mask")} for dom in kept]
+    meta_sha = write_json_with_sha256(
+        out_dir / PROBE_PANEL_META,
+        {"schema": "stage2_unseen_fold_contacts", "n_domains": len(entries), "npz_file": PROBE_PANEL_NPZ, "domains": entries},
+    )
+    return {
+        "leak_filter": "CATH topology, CATH superfamily and exact sequence absent from every training tier of this bundle",
+        "source_meta_sha256": sha256_file(panel_dir / PROBE_PANEL_META),
+        "source_npz_sha256": sha256_file(panel_dir / PROBE_PANEL_NPZ),
+        "n_source_domains": len(domains),
+        "n_domains": len(kept),
+        "n_distinct_topologies": n_topologies,
+        "dropped": dict(sorted(dropped.items())),
+        "meta_sha256": meta_sha,
+        "npz_sha256": sha256_file(out_dir / PROBE_PANEL_NPZ),
+    }
+
+
+def subsample_demand_bundle(
+    source_bundle_dir: Path | str,
+    output_bundle_dir: Path | str,
+    *,
+    m_tiers: Sequence[int],
+    target_d_tokens: int,
+    seed: int,
+    n_train_eval: int = 1024,
+    probe_panel_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Cut a fixed-D demand bundle down to `target_d_tokens` training residues per M tier.
+
+    Per tier the training set is subsampled proportionally within every superfamily
+    (`proportional_superfamily_subsample`) and the train-tier evaluation set is redrawn from the subsample.
+    The unseen-homolog and unseen-fold sets are copied byte for byte. The subsample is a subset of the
+    source training set, so the source's zero leakage carries over; exact-sequence and fold-topology
+    disjointness from the held-out sets is verified again and any violation raises. An optional
+    unseen-fold 3D panel is leak-filtered against the largest tier's training set and stored under `probes/`.
+    """
+    source = ProspectiveNaturalBundle(source_bundle_dir)
+    out_dir = Path(output_bundle_dir).resolve()
+    if out_dir == source.root:
+        raise ValueError("output_bundle_dir must differ from source_bundle_dir")
+    splits = out_dir / "splits"
+    splits.mkdir(parents=True, exist_ok=True)
+    tiers_sorted = sorted({int(m) for m in m_tiers})
+
+    fold_file = "eval_unseen_fold.npz"
+    fold_sha = _copy_identical(source.splits_dir / fold_file, splits / fold_file)
+    fold_store, fold_meta = load_packed_split_npz(splits / fold_file)
+    fold_digests = _sequence_digests(fold_store)
+    fold_topologies = _topologies(fold_meta)
+
+    tiers: dict[str, Any] = {}
+    train_superfamilies: set[str] = set()
+    train_topologies: set[str] = set()
+    train_digests: set[bytes] = set()
+    for m in tiers_sorted:
+        src_store, src_meta = load_packed_split_npz(source.splits_dir / f"train_M{m}.npz")
+        rng = np.random.default_rng([int(seed), int(m)])
+        keep = proportional_superfamily_subsample(src_store.lengths, src_meta["cath_h"], int(target_d_tokens), rng)
+        train_summary = _slice_store_to_npz(splits / f"train_M{m}.npz", src_store, src_meta, keep)
+        eval_pick = keep if keep.size <= int(n_train_eval) else np.sort(rng.choice(keep, size=int(n_train_eval), replace=False))
+        eval_summary = _slice_store_to_npz(splits / f"eval_train_M{m}.npz", src_store, src_meta, eval_pick)
+        hom_file = f"eval_unseen_homolog_M{m}.npz"
+        hom_sha = _copy_identical(source.splits_dir / hom_file, splits / hom_file)
+
+        sub_store, sub_meta = load_packed_split_npz(splits / f"train_M{m}.npz")
+        hom_store, _ = load_packed_split_npz(splits / hom_file)
+        digests = _sequence_digests(sub_store)
+        topologies = _topologies(sub_meta)
+        leakage = {
+            "train_sequences_in_unseen_homolog": len(digests & _sequence_digests(hom_store)),
+            "train_sequences_in_unseen_fold": len(digests & fold_digests),
+            "train_topologies_in_unseen_fold": len(topologies & fold_topologies),
+        }
+        if any(leakage.values()):
+            raise RuntimeError(f"M={m}: the subsample overlaps the held-out tiers: {leakage}")
+
+        src_fams = np.asarray(src_meta["cath_h"], dtype=str)
+        per_family: dict[str, dict[str, int]] = {}
+        for fam in sorted(set(src_fams.tolist())):
+            in_src = src_fams == fam
+            in_sub = in_src[keep]
+            per_family[fam] = {
+                "n_sequences": int(in_sub.sum()),
+                "residues": int(src_store.lengths[keep][in_sub].sum()),
+                "source_n_sequences": int(in_src.sum()),
+                "source_residues": int(src_store.lengths[in_src].sum()),
+            }
+        if min(v["n_sequences"] for v in per_family.values()) < 1:
+            raise RuntimeError(f"M={m}: a superfamily lost all its sequences")
+        train_superfamilies |= set(per_family)
+        train_topologies |= topologies
+        train_digests |= digests
+        tiers[str(m)] = {
+            "m_superfamilies": int(m),
+            "n_superfamilies": len(per_family),
+            "target_d_tokens": int(target_d_tokens),
+            "realized_d_tokens": int(train_summary["total_tokens"]),
+            "source_realized_d_tokens": int(src_store.total_tokens),
+            "train": train_summary,
+            "eval_train": eval_summary,
+            "eval_unseen_homolog": {"file": hom_file, "sha256": hom_sha, "identical_to_source": True},
+            "leakage_audit": leakage,
+            "per_superfamily": per_family,
+        }
+
+    manifest = {
+        "schema": BUNDLE_SCHEMA,
+        "created_at_utc": _now_utc(),
+        "experiment": EXPERIMENT,
+        "derived_from": {
+            "source_bundle_manifest_sha256": sha256_file(source.root / "bundle_manifest.json"),
+            "source_seed": source.manifest.get("seed"),
+            "source_target_d_tokens": source.manifest.get("target_d_tokens"),
+            "rule": (
+                "proportional within-superfamily subsample of the source training set; unseen-homolog and "
+                "unseen-fold sets byte-identical to the source; train-tier evaluation set redrawn from the subsample"
+            ),
+        },
+        "seed": int(seed),
+        "target_d_tokens": int(target_d_tokens),
+        "all_m_tiers": tiers_sorted,
+        "eval_unseen_fold": {"file": fold_file, "sha256": fold_sha, "identical_to_source": True},
+        "tiers": tiers,
+        "probe_panel": (
+            _write_leak_filtered_probe_panel(
+                Path(probe_panel_dir),
+                out_dir / "probes",
+                train_superfamilies=train_superfamilies,
+                train_topologies=train_topologies,
+                train_digests=train_digests,
+            )
+            if probe_panel_dir is not None
+            else None
+        ),
+    }
+    write_json_with_sha256(out_dir / "bundle_manifest.json", manifest)
+    return manifest
+
+
+# --------------------------------------------------------------------------- #
+# 3. Likelihood readouts (each objective's own loss) and frozen-representation probes
+# --------------------------------------------------------------------------- #
+
+
+@torch.no_grad()
+def collect_objective_logits(
+    model: nn.Module,
+    store: PackedSequenceStore,
+    *,
+    objective: str,
+    batch_size: int,
+    precision: str,
+    eval_seed: int,
+    n_draws: int = DEFAULT_EVAL_DRAWS,
+    rank: int | None = None,
+    world_size: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
+    """Local `(log_probs [N, 20], targets [N], weights [N], meta)` of one tier under the objective's own loss.
+
+    The weighted mean cross-entropy of the rows is the tier loss in nats/res: `ar` scores every residue once
+    (weight 1); `mlm_15` is the demand matrix's collector unchanged; `mdm` scores `MDM_ELBO_STRATA` masks per
+    sequence, stratum `s` masking `m = floor(u L) + 1` residues with `u` in `[s / S, (s + 1) / S)`, each
+    masked residue weighted `L / (m S)`, which is the stratified estimate of the ELBO.
+    """
+    if objective == "mlm_15":
+        return collect_aa20_split_masked_logits(
+            model,
+            store,
+            batch_size=batch_size,
+            precision=precision,
+            n_draws=n_draws,
+            eval_seed=eval_seed,
+            mask_rate=DEFAULT_UNIFIED_MASK_RATE,
+            rank=rank,
+            world_size=world_size,
+        )
+    if objective not in ("ar", "mdm"):
+        raise ValueError(f"Unsupported objective {objective!r}")
+    if store.n_sequences == 0:
+        raise ValueError("Cannot evaluate an empty store")
+    ctx = resolve_eval_dist_context(rank, world_size)
+    was_training = model.training
+    model.eval()
+    device = next(model.parameters()).device
+    autocast = _eval_autocast_ctx(device, precision)
+    order = np.argsort(store.lengths, kind="mergesort")
+    batches = stripe_canonical_batches(
+        build_canonical_batches(store.n_sequences, batch_size, order_idx=order), ctx.rank, ctx.world_size
+    )
+    rows: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    local = [0.0, 0.0, 0.0]  # residues, correct, scored
+
+    def _emit(logits: torch.Tensor, tokens: torch.Tensor, scored: torch.Tensor, row_weight: torch.Tensor) -> None:
+        log_probs = F.log_softmax(logits[scored].float(), dim=-1)
+        targets = tokens[scored].long()
+        weights = row_weight.to(dtype=torch.float32).unsqueeze(1).expand_as(tokens)[scored]
+        local[1] += float((log_probs.argmax(dim=-1) == targets).sum().item())
+        local[2] += float(targets.numel())
+        rows.append((log_probs.cpu(), targets.cpu(), weights.cpu()))
+
+    try:
+        for cb in batches:
+            tokens, lengths = store.collate_indices(cb.indices, device=device, pad_to_multiple=8)
+            local[0] += float(lengths.sum().item())
+            if objective == "ar":
+                prep = prepare_ar_batch(tokens, lengths)
+                with autocast:
+                    logits = model(prep.input_ids, prep.attention_mask, right_padded=True)
+                _emit(logits, tokens, prep.loss_mask, torch.ones_like(lengths))
+                continue
+            max_len = int(tokens.shape[1])
+            g_idx = torch.from_numpy(cb.indices).to(device=device, dtype=torch.int64)
+            valid = torch.arange(max_len, device=device).unsqueeze(0) < lengths.unsqueeze(1)
+            n_strata = MDM_ELBO_STRATA
+            for s in range(n_strata):
+                offset = torch.remainder(g_idx + 7 * s, n_strata).to(dtype=torch.float64)
+                u = (float(s) + (offset + 0.5) / float(n_strata)) / float(n_strata)
+                n_mask = torch.floor(u * lengths.to(dtype=torch.float64)).to(dtype=torch.int64) + 1
+                n_mask = torch.minimum(n_mask, lengths.to(dtype=torch.int64))
+                mask = _deterministic_valid_mask(g_idx, lengths, n_mask, max_len, draw_idx=s, eval_seed=int(eval_seed))
+                with autocast:
+                    logits = model(torch.where(mask, MASK_TOKEN_ID, tokens), valid, right_padded=True)
+                _emit(logits, tokens, mask, lengths.to(dtype=torch.float32) / (n_mask.to(dtype=torch.float32) * n_strata))
+    finally:
+        if was_training:
+            model.train()
+
+    red = all_reduce_sum_f64(local, device=device, is_distributed=ctx.is_distributed)
+    meta = {
+        "n_sequences": int(store.n_sequences),
+        "total_residues": int(round(float(red[0]))),
+        "token_accuracy": float(red[1]) / max(1.0, float(red[2])),
+        "n_positions_scored": int(round(float(red[2]))),
+    }
+    if not rows:
+        return torch.empty((0, 20)), torch.empty((0,), dtype=torch.long), torch.empty((0,)), meta
+    return (
+        torch.cat([r[0] for r in rows], dim=0),
+        torch.cat([r[1] for r in rows], dim=0),
+        torch.cat([r[2] for r in rows], dim=0),
+        meta,
+    )
+
+
+@torch.no_grad()
+def evaluate_three_tier_objective_readout(
+    model: nn.Module,
+    *,
+    objective: str,
+    eval_train_store: PackedSequenceStore,
+    unseen_homolog_store: PackedSequenceStore,
+    unseen_fold_store: PackedSequenceStore,
+    batch_size: int,
+    precision: str,
+    n_draws: int = DEFAULT_EVAL_DRAWS,
+    rank: int | None = None,
+    world_size: int | None = None,
+) -> dict[str, Any]:
+    """Three-tier readout of the objective's own loss (`bits/res`); the module docstring defines every gain.
+
+    The temperature `T_F*` is fitted on the unseen-fold tier only and applied to the other two tiers, as in
+    the demand matrix's readout, which this reproduces exactly for `mlm_15`.
+    """
+    ctx = resolve_eval_dist_context(rank, world_size)
+    device = next(model.parameters()).device
+    dist_kw: dict[str, Any] = {"device": device, "is_distributed": ctx.is_distributed}
+
+    def _collect(store: PackedSequenceStore, tier: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
+        return collect_objective_logits(
+            model,
+            store,
+            objective=objective,
+            batch_size=batch_size,
+            precision=precision,
+            eval_seed=EVAL_SEED + TIER_SEED_OFFSETS[tier],
+            n_draws=n_draws,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
+        )
+
+    lg, tg, wt, meta_f = _collect(unseen_fold_store, "unseen_fold")
+    cal = compute_distributed_temperature_calibrated_bits(lg, tg, weights=wt, **dist_kw)
+    l_f, l_f_cal, t_star = float(cal["raw_bits_per_tok"]), float(cal["calibrated_bits_per_tok"]), float(cal["optimal_temperature"])
+    del lg, tg, wt
+    raw: dict[str, float] = {}
+    calibrated: dict[str, float] = {}
+    metas: dict[str, Any] = {"unseen_fold": meta_f}
+    for tier, store in (("unseen_homolog", unseen_homolog_store), ("train", eval_train_store)):
+        lg, tg, wt, metas[tier] = _collect(store, tier)
+        raw[tier] = evaluate_logits_at_fixed_temperature(lg, tg, wt, temperature=1.0, **dist_kw)
+        calibrated[tier] = evaluate_logits_at_fixed_temperature(lg, tg, wt, temperature=t_star, **dist_kw)
+        del lg, tg, wt
+    return {
+        "readout_loss": READOUT_LOSS[objective],
+        "H_0": float(LOG2_20),
+        "T_F_star": t_star,
+        "L_F": l_f,
+        "L_F_cal": l_f_cal,
+        "Delta_cal": float(max(0.0, l_f - l_f_cal)),
+        "L_H": raw["unseen_homolog"],
+        "L_H_cal": calibrated["unseen_homolog"],
+        "L_T": raw["train"],
+        "L_T_cal": calibrated["train"],
+        "delta_h_shared_cal": float(LOG2_20 - l_f_cal),
+        "delta_h_family": float(l_f_cal - calibrated["unseen_homolog"]),
+        "delta_h_reuse": float(LOG2_20 - calibrated["unseen_homolog"]),
+        "delta_h_individual": float(calibrated["unseen_homolog"] - calibrated["train"]),
+        "splits": metas,
+    }
+
+
+@torch.no_grad()
+def evaluate_random_pool_readout(
+    model: nn.Module,
+    *,
+    objective: str,
+    pool_store: PackedSequenceStore,
+    parameter_counts: Mapping[str, int],
+    batch_size: int,
+    precision: str,
+    n_draws: int = DEFAULT_EVAL_DRAWS,
+    rank: int | None = None,
+    world_size: int | None = None,
+) -> dict[str, Any]:
+    """Bits memorized about an i.i.d. uniform pool: `c(t) = D_rand [log2(20) - L_T(t)]_+ / P`.
+
+    `L_T` is the eval-mode loss of the objective on the first `RANDOM_POOL_READOUT_SEQUENCES` pool sequences
+    (an i.i.d. pool, so a prefix is representative). The reference is the pool's entropy rate, `log2(20)`,
+    which no predictor beats on fresh draws.
+    """
+    k = min(int(pool_store.n_sequences), RANDOM_POOL_READOUT_SEQUENCES)
+    prefix = PackedSequenceStore(
+        tokens_flat=pool_store.tokens_flat[: int(pool_store.offsets[k])],
+        offsets=pool_store.offsets[: k + 1],
+        lengths=pool_store.lengths[:k],
+    )
+    ctx = resolve_eval_dist_context(rank, world_size)
+    lg, tg, wt, meta = collect_objective_logits(
+        model,
+        prefix,
+        objective=objective,
+        batch_size=batch_size,
+        precision=precision,
+        eval_seed=EVAL_SEED + TIER_SEED_OFFSETS["train"],
+        n_draws=n_draws,
+        rank=ctx.rank,
+        world_size=ctx.world_size,
+    )
+    l_t = evaluate_logits_at_fixed_temperature(
+        lg, tg, wt, temperature=1.0, device=next(model.parameters()).device, is_distributed=ctx.is_distributed
+    )
+    memorized = float(pool_store.total_tokens) * max(0.0, float(LOG2_20) - l_t)
+    return {
+        "L_T": l_t,
+        "H_ref": float(LOG2_20),
+        "memorized_bits": memorized,
+        "c_tot_t": memorized / float(parameter_counts["n_params_total"]),
+        "c_core_t": memorized / float(parameter_counts["n_params_core"]),
+        "splits": {"train": meta},
+    }
+
+
+@torch.no_grad()
+def evaluate_frozen_probes(
+    model: nn.Module,
+    domains: Sequence[Mapping[str, Any]],
+    *,
+    objective: str,
+    precision: str,
+) -> dict[str, Any]:
+    """Fold-disjoint ridge probes of burial and long-range contacts on frozen final-layer states.
+
+    The structure-diversity arm's probes with its constants: the folds of the panel are split 75/25 by sorted
+    topology, a ridge probe is fitted on the first part and scored on the second. Burial is the non-local
+    8 A contact density of a residue (`R^2`); contacts are `C_beta < 8 A` at `|i - j| >= 24` from the pair
+    features `[h_i h_j, |h_i - h_j|]` (`AUROC`, `P@L`, `P@L/5`, mean over held-out domains). `mlm_15` and
+    `mdm` read the unmasked sequence; `ar` reads `[BOS, sequence]` and residue `i` is the state that has just
+    consumed it, so its states carry left context only. Every objective is probed on the same domains
+    (those of `PROBE_MIN_LENGTH` to `max_seq_len - 1` residues).
+    """
+    was_training = model.training
+    model.eval()
+    device = next(model.parameters()).device
+    causal = objective == "ar"
+    max_len = int(model.max_seq_len) - 1  # room for the BOS of `ar`
+    records: list[dict[str, Any]] = []
+    try:
+        for dom in domains:
+            tokens = encode_aa_sequence(str(dom["sequence"]))
+            n = int(tokens.size)
+            if not PROBE_MIN_LENGTH <= n <= max_len:
+                continue
+            ids = torch.from_numpy(tokens.astype(np.int64)).unsqueeze(0).to(device=device)
+            if causal:
+                ids = torch.cat([torch.full((1, 1), BOS_TOKEN_ID, dtype=torch.long, device=device), ids], dim=1)
+            with _eval_autocast_ctx(device, precision):
+                _, hidden = model.forward_with_readout(ids, torch.ones_like(ids, dtype=torch.bool), right_padded=True)
+            states = hidden[0].float().cpu().numpy().astype(np.float64)[(1 if causal else 0) :]
+            cb = np.asarray(dom["cb_coords"], dtype=np.float32)[:n]
+            resolved = np.asarray(dom["cb_mask"], dtype=bool)[:n]
+            pos = np.arange(n)
+            with np.errstate(invalid="ignore"):
+                close = np.linalg.norm(cb[:, None, :] - cb[None, :, :], axis=-1) < PROBE_CONTACT_CUTOFF_A
+            long_range = np.abs(pos[:, None] - pos[None, :]) >= PROBE_CONTACT_MIN_SEP
+            records.append(
+                {
+                    "states": states,
+                    "resolved": resolved,
+                    "contacts": close & long_range & resolved[:, None] & resolved[None, :],
+                    "burial": compute_backbone_geom_features(cb, resolved)[:, PROBE_BURIAL_CHANNEL].astype(np.float64),
+                    "topology": str(dom["cath_topology"]),
+                }
+            )
+    finally:
+        if was_training:
+            model.train()
+
+    out: dict[str, Any] = {
+        "representation_context": "causal_left_context" if causal else "bidirectional",
+        "n_domains_used": len(records),
+        "burial_r2": None,
+        "contact_auroc": None,
+        "contact_p_at_l": None,
+        "contact_p_at_l5": None,
+    }
+    folds = sorted({r["topology"] for r in records})
+    if len(folds) < 2:
+        return out
+    fit_folds = set(folds[: min(len(folds) - 1, max(1, int(round(0.75 * len(folds)))))])
+    fit = [r for r in records if r["topology"] in fit_folds]
+    held = [r for r in records if r["topology"] not in fit_folds]
+    out["n_fit_domains"], out["n_heldout_domains"] = len(fit), len(held)
+
+    def _stack(group: Sequence[Mapping[str, Any]], key: str) -> np.ndarray:
+        return np.concatenate([r[key][r["resolved"]] for r in group], axis=0)
+
+    x_fit, y_fit, x_held, y_held = _stack(fit, "states"), _stack(fit, "burial"), _stack(held, "states"), _stack(held, "burial")
+    if x_fit.shape[0] >= 2 and x_held.shape[0] >= 2:
+        w, _, _, b = _fit_contact_ridge_weights(x_fit, y_fit, l2_reg=PROBE_BURIAL_L2)
+        resid = y_held - (x_held @ w + b)
+        out["burial_r2"] = float(1.0 - float(np.sum(resid**2)) / (float(np.sum((y_held - y_held.mean()) ** 2)) + 1.0e-12))
+
+    rng = np.random.Generator(np.random.PCG64([EVAL_SEED, 0xC047AC70]))
+    half = PROBE_PAIRS_PER_TRAIN_DOMAIN // 2
+    x_pairs: list[np.ndarray] = []
+    y_pairs: list[np.ndarray] = []
+    for r in fit:
+        ii, jj = np.triu_indices(r["states"].shape[0], k=PROBE_CONTACT_MIN_SEP)
+        ok = r["resolved"][ii] & r["resolved"][jj]
+        ii, jj = ii[ok], jj[ok]
+        labels = r["contacts"][ii, jj]
+        pos_idx, neg_idx = np.flatnonzero(labels), np.flatnonzero(~labels)
+        if pos_idx.size > half:
+            pos_idx = rng.choice(pos_idx, size=half, replace=False)
+        n_neg = min(int(neg_idx.size), PROBE_PAIRS_PER_TRAIN_DOMAIN - int(pos_idx.size))
+        if neg_idx.size > n_neg:
+            neg_idx = rng.choice(neg_idx, size=n_neg, replace=False)
+        sel = np.concatenate([pos_idx, neg_idx])
+        if sel.size == 0:
+            continue
+        h_i, h_j = r["states"][ii[sel]], r["states"][jj[sel]]
+        x_pairs.append(np.concatenate([h_i * h_j, np.abs(h_i - h_j)], axis=-1))
+        y_pairs.append(labels[sel].astype(np.float64))
+    if x_pairs:
+        w, _, _, b = _fit_contact_ridge_weights(np.concatenate(x_pairs), np.concatenate(y_pairs), l2_reg=PROBE_CONTACT_L2)
+        d_model = int(fit[0]["states"].shape[1])
+        scores: list[tuple[float, float, float]] = []
+        for r in held:
+            h = r["states"]
+            ii, jj = np.triu_indices(h.shape[0], k=PROBE_CONTACT_MIN_SEP)
+            if ii.size == 0:
+                continue
+            score = (h * w[None, :d_model]) @ h.T + b
+            score[ii, jj] += np.abs(h[ii] - h[jj]) @ w[d_model:]
+            scores.append(
+                _compute_full_domain_contact_p_at_l(score, r["contacts"], valid_res=r["resolved"], min_sep=PROBE_CONTACT_MIN_SEP)
+            )
+        if scores:
+            auroc, p_at_l, p_at_l5 = (float(np.mean([s[k] for s in scores])) for k in range(3))
+            out.update({"contact_auroc": auroc, "contact_p_at_l": p_at_l, "contact_p_at_l5": p_at_l5})
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# 4. Trainer (constant learning rate, trajectory readouts, exact resume) and queue worker
+# --------------------------------------------------------------------------- #
+
+
+def is_knee_run_completed(runs_dir: Path, run_id: str) -> bool:
+    """A completed run has a receipt under `runs/` whose `.sha256` sidecar matches."""
+    path = runs_dir / f"{run_id}.json"
+    sidecar = path.with_name(f"{path.name}.sha256")
+    if not (path.is_file() and sidecar.is_file()):
+        return False
+    recorded = sidecar.read_text(encoding="utf-8").split()
+    return bool(recorded) and recorded[0] == sha256_file(path)
+
+
+def build_knee_model(
+    objective: str,
+    scale_id: str,
+    *,
+    target_p_total: int,
+    max_seq_len: int,
+    device: torch.device,
+) -> tuple[nn.Module, Any, dict[str, Any]]:
+    """The demand matrix's reference backbone at one capacity; the objective only selects causal attention."""
+    arch_spec, vocab_kwargs, arch_meta = solve_prospective_config_architecture(
+        CONFIG_A_ID, scale_id, target_p_total=int(target_p_total)
+    )
+    model = build_prospective_model(
+        arch_spec,
+        vocab_kwargs,
+        objective=TRAINING_OBJECTIVE[objective],
+        max_seq_len=int(max_seq_len),
+        gradient_checkpointing=device.type == "cuda" and int(arch_meta["n_params_active_core"]) >= 100_000_000,
+    ).to(device=device)
+    return model, arch_spec, arch_meta
+
+
+def execute_knee_run(
+    spec: KneeRunSpec,
+    out_dir: Path | str,
+    *,
+    bundle: ProspectiveNaturalBundle | None = None,
+    device: torch.device | str | None = None,
+    resume: bool = True,
+    checkpoint_interval_sec: float = 300.0,
+    heartbeat_interval_sec: float = 30.0,
+    lease_manager: SharedLeaseManager | None = None,
+    active_lease: ActiveLease | None = None,
+    install_signal_handlers: bool = False,
+    stop_after_optimizer_steps: int | None = None,
+) -> dict[str, Any]:
+    """Train one spec for its own horizon and read it out at every trajectory epoch.
+
+    Linear warmup over `warmup_steps`, then a constant learning rate with no cooldown, so every trajectory epoch
+    is a snapshot of one run and a longer horizon extends a shorter one unchanged. The data order, the
+    masks and the learning rate are functions of `(seed, epoch, step)` only; with the model, the optimizer
+    and the trajectory in one rolling checkpoint, a resumed run continues the interrupted one exactly.
+    Every trajectory epoch rewrites a `running` receipt under `partial_runs/`; the `complete` receipt goes to
+    `runs/`, where a file means a finished run as in the demand matrix, and replaces the partial one.
+    `stop_after_optimizer_steps` checkpoints and returns as a preemption does (resume tests).
+    """
+    out_root = Path(out_dir).resolve()
+    ctx: DistributedContext = setup_distributed(device=device)
+    if int(ctx.world_size) != int(spec.world_size):
+        raise RuntimeError(f"{spec.run_id}: spec.world_size={spec.world_size} but this worker runs {ctx.world_size} ranks")
+    runs_dir = out_root / "runs"
+    ckpt_path = out_root / "checkpoints" / spec.run_id / "ckpt_latest.pt"
+    live_path = out_root / "live" / f"{spec.run_id}.json"
+    receipt_path = runs_dir / f"{spec.run_id}.json"
+    partial_path = out_root / "partial_runs" / f"{spec.run_id}.json"
+    if ctx.rank == 0:
+        for folder in (runs_dir, ckpt_path.parent, live_path.parent, partial_path.parent):
+            folder.mkdir(parents=True, exist_ok=True)
+    if ctx.is_distributed:
+        dist.barrier()
+    if is_knee_run_completed(runs_dir, spec.run_id):
+        return json.loads(receipt_path.read_text(encoding="utf-8"))
+
+    prov = collect_runtime_provenance(spec)
+    natural = spec.corpus == CORPUS_NATURAL
+    probe_domains: list[dict[str, Any]] | None = None
+    if natural:
+        if bundle is None:
+            raise ValueError(f"{spec.run_id}: a natural run needs the corpus bundle")
+        stores = bundle.load_tier_stores(spec.m_superfamilies)
+        train_store = stores["train"]
+        corpus_meta: dict[str, Any] = {
+            "kind": CORPUS_NATURAL,
+            "m_superfamilies": int(spec.m_superfamilies),
+            "bundle_manifest_sha256": sha256_file(bundle.root / "bundle_manifest.json"),
+        }
+        if ctx.rank == 0 and (bundle.root / "probes" / PROBE_PANEL_META).is_file():
+            probe_domains = load_probe_panel(bundle.root / "probes")
+    else:
+        train_store = _build_or_load_frozen_random_aa_store(
+            d_rand_tokens=int(spec.random_pool_tokens),
+            seq_len=RANDOM_POOL_SEQ_LEN,
+            data_seed=int(spec.seed),
+        )
+        corpus_meta = {"kind": CORPUS_RANDOM_POOL, "pool": "iid_uniform_aa20", "seq_len": RANDOM_POOL_SEQ_LEN}
+    corpus_meta.update({"realized_d_tokens": int(train_store.total_tokens), "n_sequences": int(train_store.n_sequences)})
+
+    torch.manual_seed(int(spec.seed))
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(int(spec.seed))
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    backbone, arch_spec, arch_meta = build_knee_model(
+        spec.objective,
+        spec.scale_id,
+        target_p_total=spec.target_p_total,
+        max_seq_len=max(int(DEFAULT_MAX_SEQ_LEN), int(train_store.lengths.max()) + 16),
+        device=ctx.device,
+    )
+    param_counts = count_prospective_parameters(backbone)
+
+    micro_bs = int(spec.global_batch_size) // int(ctx.world_size)
+    lengths_np = train_store.lengths
+
+    def _epoch_steps(epoch: int) -> list[list[np.ndarray]]:
+        return _build_epoch_length_sorted_microbatches(
+            lengths_np, micro_batch_size=micro_bs, world_size=ctx.world_size, seed=int(spec.seed), epoch_1based=epoch
+        )
+
+    steps_per_epoch = len(_epoch_steps(1))
+    warmup_steps = max(1, int(spec.warmup_steps))
+    peak_lr = compute_peak_lr(backbone.spec.base_lr, int(spec.global_batch_size))
+    d_model = int(backbone.spec.d_model)
+    optimizer, opt_meta = build_nextgen_optimizer(
+        list(backbone.named_parameters()),
+        optimizer_name=spec.optimizer,
+        peak_lr=peak_lr,
+        weight_decay=spec.weight_decay,
+        engram_weight_decay=arch_spec.engram.weight_decay,
+        attnres_weight_decay=arch_spec.attnres_weight_decay,
+        device=ctx.device,
+        muon_lr=float(spec.muon_lr) * (math.sqrt(d_model / 512.0) if d_model < 512 else 1.0),
+        muon_lr_scale=None,
+        d_model=d_model,
+        k_loop=1,
+        core_layer_range=(0, 0),
+        scale_muon_by_width_and_loop=True,
+    )
+    schedule_meta = {
+        "schedule": "linear_warmup_then_constant",
+        "peak_lr": float(peak_lr),
+        "warmup_steps": int(warmup_steps),
+        "steps_per_epoch": int(steps_per_epoch),
+    }
+
+    epoch, microstep, global_step, elapsed_prev = 1, 0, 0, 0.0
+    trajectory: list[dict[str, Any]] = []
+    has_ckpt = bool(resume and ckpt_path.is_file())
+    if ctx.is_distributed:
+        flag = torch.tensor([int(has_ckpt)], dtype=torch.int64, device=ctx.device)
+        dist.broadcast(flag, src=0)
+        has_ckpt = bool(flag.item())
+    if has_ckpt:
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if ckpt.get("schema") != CKPT_SCHEMA or ckpt.get("config_sha256") != prov["config_sha256"]:
+            raise RuntimeError(f"{ckpt_path} was not written by this run spec ({spec.run_id})")
+        backbone.load_state_dict(ckpt["model_state_dict"], strict=True)
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        epoch, microstep, global_step = int(ckpt["epoch"]), int(ckpt["microstep_in_epoch"]), int(ckpt["global_step"])
+        elapsed_prev = float(ckpt["wall_sec"])
+        trajectory = list(ckpt["trajectory"])
+
+    train_model: nn.Module = backbone
+    if ctx.is_distributed:
+        ddp_kw = {"device_ids": [ctx.local_rank], "output_device": ctx.local_rank} if ctx.device.type == "cuda" else {}
+        train_model = DDP(backbone, **ddp_kw)
+
+    preempt_requested = False
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        nonlocal preempt_requested
+        preempt_requested = True
+
+    previous_handlers = (
+        {sig: signal.signal(sig, _on_signal) for sig in (signal.SIGTERM, signal.SIGINT)} if install_signal_handlers else {}
+    )
+    autocast = _eval_autocast_ctx(ctx.device, spec.precision)
+    t_start = time.perf_counter()
+    last_ckpt_t = last_hb_t = t_start
+    last_loss_bits = float("nan")
+    eval_batch = max(8, micro_bs)
+
+    def _wall() -> float:
+        return float(elapsed_prev + (time.perf_counter() - t_start))
+
+    def _save_ckpt() -> None:
+        if ctx.rank == 0:
+            atomic_torch_save(
+                ckpt_path,
+                {
+                    "schema": CKPT_SCHEMA,
+                    "run_id": spec.run_id,
+                    "config_sha256": prov["config_sha256"],
+                    "epoch": int(epoch),
+                    "microstep_in_epoch": int(microstep),
+                    "global_step": int(global_step),
+                    "wall_sec": _wall(),
+                    "trajectory": trajectory,
+                    "model_state_dict": {k: v.detach().cpu() for k, v in backbone.state_dict().items()},
+                    "optimizer_state_dict": optimizer.state_dict(),
+                },
+            )
+        if ctx.is_distributed:
+            dist.barrier()
+
+    def _heartbeat() -> None:
+        if ctx.rank != 0:
+            return
+        write_json_with_sha256(
+            live_path,
+            {
+                "run_id": spec.run_id,
+                "epoch": int(epoch),
+                "epochs": int(spec.epochs),
+                "microstep_in_epoch": int(microstep),
+                "global_step": int(global_step),
+                "last_train_loss_bits": None if math.isnan(last_loss_bits) else round(last_loss_bits, 6),
+                "wall_sec": round(_wall(), 3),
+                "updated_at_utc": _now_utc(),
+            },
+        )
+        if lease_manager is not None and active_lease is not None:
+            lease_manager.heartbeat(active_lease)
+
+    def _write_receipt(status: str) -> dict[str, Any]:
+        receipt = {
+            "schema": RUN_RECEIPT_SCHEMA,
+            "experiment": EXPERIMENT,
+            "status": status,
+            "updated_at_utc": _now_utc(),
+            "run_id": spec.run_id,
+            "run_spec": spec.to_dict(),
+            "corpus": corpus_meta,
+            "parameter_counts": param_counts,
+            "architecture_meta": arch_meta,
+            "optimizer_meta": {**opt_meta, **schedule_meta},
+            "frozen_probe_panel": (
+                {"n_domains": len(probe_domains), "source": "bundle probes/ (leak-filtered unseen-fold 3D panel)"}
+                if probe_domains is not None
+                else None
+            ),
+            "stability_probe": {"status": "not_run", "reason": "no stability assay assets in the bundle or on the training cluster"},
+            "trajectory": trajectory,
+            "wall_sec": round(_wall(), 3),
+            "provenance": prov,
+        }
+        if ctx.rank != 0:
+            return receipt
+        if status != "complete":
+            write_json_with_sha256(partial_path, receipt)
+            return receipt
+        if lease_manager is not None and active_lease is not None and not lease_manager.verify_ownership(active_lease):
+            raise RuntimeError(f"Lost lease ownership before publishing {spec.run_id}")
+        write_json_with_sha256(receipt_path, receipt)
+        for stale in (partial_path, partial_path.with_name(f"{partial_path.name}.sha256")):
+            stale.unlink(missing_ok=True)
+        return receipt
+
+    def _readout() -> dict[str, Any]:
+        point: dict[str, Any] = {
+            "epoch": int(epoch),
+            "global_step": int(global_step),
+            "tokens_seen": int(epoch) * int(train_store.total_tokens),
+        }
+        common: dict[str, Any] = {
+            "objective": spec.objective,
+            "batch_size": eval_batch,
+            "precision": spec.precision,
+            "n_draws": int(spec.eval_draws),
+            "rank": ctx.rank,
+            "world_size": ctx.world_size,
+        }
+        if natural:
+            point.update(
+                evaluate_three_tier_objective_readout(
+                    backbone,
+                    eval_train_store=stores["eval_train"],
+                    unseen_homolog_store=stores["unseen_homolog"],
+                    unseen_fold_store=stores["unseen_fold"],
+                    **common,
+                )
+            )
+            point["frozen_probes"] = (
+                evaluate_frozen_probes(backbone, probe_domains, objective=spec.objective, precision=spec.precision)
+                if probe_domains is not None
+                else None
+            )
+        else:
+            point.update(evaluate_random_pool_readout(backbone, pool_store=train_store, parameter_counts=param_counts, **common))
+        point["wall_sec"] = round(_wall(), 3)
+        return point
+
+    def _preempted() -> dict[str, Any]:
+        _save_ckpt()
+        _heartbeat()
+        return {
+            "schema": RUN_RECEIPT_SCHEMA,
+            "status": "preempted",
+            "exit_code": PREEMPT_EXIT_CODE,
+            "run_id": spec.run_id,
+            "epoch": int(epoch),
+            "global_step": int(global_step),
+        }
+
+    steps_this_call = 0
+    optimizer.zero_grad(set_to_none=True)
+    try:
+        while epoch <= int(spec.epochs):
+            epoch_steps = _epoch_steps(epoch)
+            while microstep < len(epoch_steps):
+                rank_slices = epoch_steps[microstep]
+                my_indices = rank_slices[ctx.rank]
+                generator = torch.Generator(device=ctx.device)
+                generator.manual_seed(int(spec.seed) + 1_000_003 * epoch + 97 * microstep + ctx.rank)
+                if my_indices.size == 0:
+                    # A rank without sequences in the last step of an epoch still runs a zero-weight pass.
+                    tokens, lengths = train_store.collate_indices(np.zeros(1, dtype=np.int64), device=ctx.device, pad_to_multiple=8)
+                    valid = torch.arange(tokens.shape[1], device=ctx.device).unsqueeze(0) < lengths.unsqueeze(1)
+                    with autocast:
+                        loss = train_model(tokens, valid, right_padded=True).float().sum() * 0.0
+                else:
+                    tokens, lengths = train_store.collate_indices(my_indices, device=ctx.device, pad_to_multiple=8)
+                    prep = prepare_objective_batch(TRAINING_OBJECTIVE[spec.objective], tokens, lengths, generator=generator)
+                    with autocast:
+                        logits = train_model(prep.input_ids, prep.attention_mask, right_padded=True)
+                    raw_loss = compute_objective_loss(logits, prep)
+                    last_loss_bits = float(raw_loss.detach().item() / LN2)
+                    loss = raw_loss * (float(ctx.world_size) / float(sum(1 for s in rank_slices if s.size > 0)))
+                loss.backward()
+                global_step += 1
+                microstep += 1
+                steps_this_call += 1
+                set_optimizer_lr(optimizer, peak_lr * min(1.0, float(global_step) / float(warmup_steps)), peak_lr=peak_lr)
+                torch.nn.utils.clip_grad_norm_(backbone.parameters(), max_norm=1.0)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+
+                now = time.perf_counter()
+                if now - last_hb_t >= float(heartbeat_interval_sec):
+                    _heartbeat()
+                    last_hb_t = now
+                if now - last_ckpt_t >= float(checkpoint_interval_sec):
+                    _save_ckpt()
+                    last_ckpt_t = time.perf_counter()
+                stop = preempt_requested or (
+                    stop_after_optimizer_steps is not None and steps_this_call >= int(stop_after_optimizer_steps)
+                )
+                if ctx.is_distributed:
+                    stop_t = torch.tensor([int(stop)], dtype=torch.int64, device=ctx.device)
+                    dist.all_reduce(stop_t, op=dist.ReduceOp.MAX)
+                    stop = bool(stop_t.item())
+                if stop:
+                    return _preempted()
+
+            point = _readout() if epoch in spec.trajectory_epochs and epoch not in {int(p["epoch"]) for p in trajectory} else None
+            if point is not None:
+                trajectory.append(point)
+            epoch, microstep = epoch + 1, 0
+            if point is not None:
+                _save_ckpt()
+                last_ckpt_t = time.perf_counter()
+                if epoch <= int(spec.epochs):
+                    _write_receipt("running")
+                _heartbeat()
+    finally:
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
+    receipt = _write_receipt("complete")
+    if ctx.is_distributed:
+        dist.barrier()
+    return receipt
+
+
+def run_knee_worker(
+    queue_json: Path | str,
+    out_dir: Path | str,
+    *,
+    bundle_dir: Path | str,
+    max_runs: int | None = None,
+    device: torch.device | str | None = None,
+    resume: bool = True,
+    checkpoint_interval_sec: float = 300.0,
+    heartbeat_interval_sec: float = 30.0,
+    install_signal_handlers: bool = True,
+) -> dict[str, Any]:
+    """Lease and run, in queue order, the pending specs whose `world_size` is this worker's.
+
+    Single-GPU workers (eight per node, one per GPU) and 8-GPU `torchrun` workers share one queue and one
+    output directory on shared storage and never compete for a spec.
+    """
+    specs = [KneeRunSpec.from_dict(item) for item in json.loads(Path(queue_json).read_text(encoding="utf-8"))["specs"]]
+    ctx = setup_distributed(device=device)
+    out_root = Path(out_dir).resolve()
+    runs_dir = out_root / "runs"
+    lease_mgr = SharedLeaseManager(out_root / "leases") if ctx.rank == 0 else None
+    bundle = ProspectiveNaturalBundle(bundle_dir)
+    completed: list[str] = []
+    already_complete: list[str] = []
+    for spec in specs:
+        if int(spec.world_size) != int(ctx.world_size):
+            continue
+        if max_runs is not None and len(completed) >= int(max_runs):
+            break
+        if is_knee_run_completed(runs_dir, spec.run_id):
+            already_complete.append(spec.run_id)
+            continue
+        lease = lease_mgr.try_claim(spec.run_id) if lease_mgr is not None else None
+        claimed = lease is not None
+        if ctx.is_distributed:
+            claim_t = torch.tensor([int(claimed)], dtype=torch.int64, device=ctx.device)
+            dist.broadcast(claim_t, src=0)
+            claimed = bool(claim_t.item())
+        if not claimed:
+            continue
+        try:
+            receipt = execute_knee_run(
+                spec,
+                out_root,
+                bundle=bundle,
+                device=ctx.device,
+                resume=resume,
+                checkpoint_interval_sec=checkpoint_interval_sec,
+                heartbeat_interval_sec=heartbeat_interval_sec,
+                lease_manager=lease_mgr,
+                active_lease=lease,
+                install_signal_handlers=install_signal_handlers,
+            )
+        finally:
+            if lease is not None and lease.path.is_file():
+                with contextlib.suppress(OSError):
+                    lease.path.unlink()
+        if receipt.get("status") == "preempted":
+            return {"status": "preempted", "exit_code": PREEMPT_EXIT_CODE, "preempted_run_id": spec.run_id, "completed_run_ids": completed}
+        completed.append(spec.run_id)
+    return {
+        "status": "ok",
+        "world_size": int(ctx.world_size),
+        "completed_run_ids": completed,
+        "already_complete_run_ids": already_complete,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 5. Analysis: gain curves, knees, regimes, supply constants and their alignment
+# --------------------------------------------------------------------------- #
+
+# A maximum counts as a turnover (over capacities or along a trajectory) when the gain afterwards falls more
+# than this below it: about two seed standard deviations of `delta_h_reuse` in the finished demand calibration.
+TURNOVER_MIN_DROP_BITS: float = 0.01
+ELBOW_GRID_POINTS: int = 200
+CURVE_METRICS: tuple[str, ...] = (
+    "L_T", "L_H", "L_F", "L_F_cal", "Delta_cal",
+    "delta_h_shared_cal", "delta_h_family", "delta_h_reuse", "delta_h_individual",
+)  # fmt: skip
+PROBE_METRICS: tuple[str, ...] = ("burial_r2", "contact_auroc", "contact_p_at_l", "contact_p_at_l5")
+PARAMETER_COUNT_KEYS: tuple[str, ...] = ("n_params_total", "n_params_core", "n_params_active_core")
+# (slower, faster) objectives: InfoSD predicts `P*_slower / P*_faster = c_faster / c_slower`.
+KNEE_PAIRS: tuple[tuple[str, str], ...] = (("mlm_15", "ar"), ("mdm", "ar"), ("mdm", "mlm_15"))
+
+
+def interior_maximum(log_p: Sequence[float], y: Sequence[float]) -> dict[str, Any]:
+    """Where a gain curve over capacities peaks, and the over-capacity turnover when it has one.
+
+    `position` is `interior` when the maximum lies inside the grid and the gain at the largest capacity is
+    more than `TURNOVER_MIN_DROP_BITS` below it; `p` is then the vertex of the parabola in `log P` through
+    the maximum and its two neighbours. `below_smallest_capacity` means the curve only falls;
+    `none_up_to_largest_capacity` means it rises or plateaus to the end of the grid. `p` is None for both.
+    """
+    x, v = np.asarray(log_p, dtype=np.float64), np.asarray(y, dtype=np.float64)
+    i = int(np.argmax(v))
+    out: dict[str, Any] = {
+        "position": "none_up_to_largest_capacity",
+        "p": None,
+        "value": float(v[i]),
+        "grid_p": float(math.exp(x[i])),
+        "drop_to_largest_capacity": float(v[i] - v[-1]),
+    }
+    if out["drop_to_largest_capacity"] <= TURNOVER_MIN_DROP_BITS:
+        return out
+    if i == 0:
+        return {**out, "position": "below_smallest_capacity"}
+    h_lo, h_hi = x[i - 1] - x[i], x[i + 1] - x[i]
+    curvature = ((v[i + 1] - v[i]) / h_hi - (v[i - 1] - v[i]) / h_lo) / (h_hi - h_lo)
+    slope = (v[i + 1] - v[i]) / h_hi - curvature * h_hi
+    return {
+        **out,
+        "position": "interior",
+        "p": float(math.exp(x[i] - slope / (2.0 * curvature))),
+        "value": float(v[i] - slope * slope / (4.0 * curvature)),
+    }
+
+
+def _elbow_design(log_p: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Breakpoint candidates between the second and second-last capacity, with the least-squares solver and
+    the residual maker of `y = level + slope_below min(x - x0, 0) + slope_above max(x - x0, 0)` at each."""
+    grid = np.linspace(log_p[1], log_p[-2], ELBOW_GRID_POINTS)
+    d = log_p[None, :] - grid[:, None]
+    design = np.stack([np.ones_like(d), np.minimum(d, 0.0), np.maximum(d, 0.0)], axis=-1)
+    solver = np.linalg.pinv(design)
+    return grid, solver, np.eye(log_p.size)[None] - design @ solver
+
+
+def two_segment_elbow(log_p: Sequence[float], y: Sequence[float]) -> dict[str, Any] | None:
+    """Elbow of the continuous two-segment least-squares fit in `log P`; None below four capacities.
+
+    Slopes are in bits/res per decade of `P`. `rss_reduction` is the share of a straight line's residual sum
+    of squares that the elbow removes. On a log-linear curve the two slopes agree, the elbow position is
+    arbitrary and `rss_reduction` is None when the line already fits exactly.
+
+    The elbow locates a kink, not smooth curvature: on an exact parabola in `log P` the best breakpoint is
+    the centre of the grid wherever the vertex lies. `smooth_curvature` (a parabola, with one parameter
+    fewer, fits at least as well) marks elbows whose position therefore says little about the knee.
+    """
+    x, v = np.asarray(log_p, dtype=np.float64), np.asarray(y, dtype=np.float64)
+    if x.size < 4:
+        return None
+    grid, solver, residual_maker = _elbow_design(x)
+    rss = np.einsum("n,gnm,m->g", v, residual_maker, v)
+    k = int(np.argmin(rss))
+    level, slope_below, slope_above = (float(c) for c in solver[k] @ v)
+    rss_line, rss_parabola = (float(np.sum((v - np.polyval(np.polyfit(x, v, deg), x)) ** 2)) for deg in (1, 2))
+    return {
+        "p": float(math.exp(grid[k])),
+        "value": level,
+        "slope_below_per_decade": slope_below * math.log(10.0),
+        "slope_above_per_decade": slope_above * math.log(10.0),
+        "rss": float(max(0.0, rss[k])),
+        "rss_line": rss_line,
+        "rss_reduction": float(1.0 - max(0.0, rss[k]) / rss_line) if rss_line > 1.0e-12 else None,
+        "rss_parabola": rss_parabola,
+        "smooth_curvature": bool(rss_line > 1.0e-12 and rss_parabola <= max(0.0, rss[k])),
+    }
+
+
+def bootstrap_knees(
+    log_p: Sequence[float],
+    seed_values: Sequence[Sequence[float]],
+    *,
+    n_draws: int,
+    rng: np.random.Generator,
+) -> dict[str, Any]:
+    """Seed bootstrap of both knees: every capacity's seeds are resampled with replacement and averaged.
+
+    A capacity with one seed contributes no variation, so the intervals reflect seed noise only where
+    replicate seeds exist (`n_capacities_with_replicate_seeds`).
+    """
+    x = np.asarray(log_p, dtype=np.float64)
+    curves = np.stack(
+        [np.asarray(v, dtype=np.float64)[rng.integers(0, len(v), size=(int(n_draws), len(v)))].mean(axis=1) for v in seed_values],
+        axis=1,
+    )
+
+    def _interval(ps: Sequence[float]) -> list[float] | None:
+        return [float(q) for q in np.exp(np.percentile(np.log(ps), [2.5, 97.5]))] if len(ps) else None
+
+    maxima = [p for p in (interior_maximum(x, row)["p"] for row in curves) if p is not None]
+    out: dict[str, Any] = {
+        "n_draws": int(n_draws),
+        "n_capacities_with_replicate_seeds": sum(len(v) > 1 for v in seed_values),
+        "interior_maximum": {"fraction_of_draws": len(maxima) / float(n_draws), "p_interval_95": _interval(maxima)},
+        "elbow": None,
+    }
+    if x.size >= 4:
+        grid, _, residual_maker = _elbow_design(x)
+        best = np.argmin(np.einsum("dn,gnm,dm->dg", curves, residual_maker, curves), axis=1)
+        out["elbow"] = {"p_interval_95": _interval(np.exp(grid[best]))}
+    return out
+
+
+def _first_crossing(epochs: Sequence[int], values: Sequence[float], level: float) -> float | None:
+    """First epoch at which `values` reaches `level`, interpolated in log epoch between readouts."""
+    for i, value in enumerate(values):
+        if value >= level:
+            if i == 0:
+                return float(epochs[0])
+            frac = (level - values[i - 1]) / (value - values[i - 1])
+            return float(math.exp(math.log(epochs[i - 1]) + frac * (math.log(epochs[i]) - math.log(epochs[i - 1]))))
+    return None
+
+
+def trajectory_epoch_summary(
+    epochs: Sequence[int],
+    *,
+    shared: Sequence[float],
+    reuse: Sequence[float],
+    individual: Sequence[float],
+) -> dict[str, Any]:
+    """`E_gen`, `E_mem`, `W` and the turnover of held-out gain along one capacity's trajectory.
+
+    `E_gen`: first epoch at which `delta_h_shared_cal` reaches `E_GEN_PEAK_FRACTION` of its peak (an upper
+    bound when that is the first readout). `E_mem`: first epoch at which `delta_h_individual` reaches
+    `E_MEM_INDIVIDUAL_BITS`. `reuse_turned_over`: `delta_h_reuse` ends more than `TURNOVER_MIN_DROP_BITS`
+    below its trajectory peak, which sits at `epoch_of_peak_reuse`. `W = E_mem / E_gen` when both exist.
+    """
+    peak_shared = max(shared)
+    e_gen = _first_crossing(epochs, shared, E_GEN_PEAK_FRACTION * peak_shared) if peak_shared > 0.0 else None
+    e_mem = _first_crossing(epochs, individual, E_MEM_INDIVIDUAL_BITS)
+    i_peak = int(np.argmax(reuse))
+    return {
+        "epochs": [int(e) for e in epochs],
+        "E_gen": e_gen,
+        "E_gen_at_first_readout": e_gen is not None and e_gen == float(epochs[0]),
+        "E_mem": e_mem,
+        "max_delta_h_individual": float(max(individual)),
+        "W": e_mem / e_gen if e_mem is not None and e_gen is not None else None,
+        "epoch_of_peak_reuse": int(epochs[i_peak]),
+        "reuse_drop_after_peak": float(reuse[i_peak] - reuse[-1]),
+        "reuse_turned_over": bool(reuse[i_peak] - reuse[-1] > TURNOVER_MIN_DROP_BITS),
+    }
+
+
+def load_knee_receipts(out_dir: Path | str) -> list[dict[str, Any]]:
+    """Every run's latest receipt: the complete one under `runs/`, else the running one under `partial_runs/`."""
+    by_run: dict[str, dict[str, Any]] = {}
+    for folder in ("partial_runs", "runs"):
+        for path in sorted((Path(out_dir) / folder).glob("*.json")):
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if doc.get("schema") == RUN_RECEIPT_SCHEMA and doc["trajectory"]:
+                by_run[doc["run_id"]] = doc
+    return [by_run[k] for k in sorted(by_run)]
+
+
+def load_prior_supply_receipts(design: Mapping[str, Any], receipts_root: Path | str) -> dict[str, dict[str, Any]]:
+    """Source (i): the earlier study's random-pool receipts cited by the design, read as they are.
+
+    Per set and objective: file, optimizer, schedule, size, final `c_tot` / `c_core` (bits per total /
+    non-embedding parameter) and `c_tot` at every epoch the receipt evaluated. A missing file is reported
+    as `available: false`.
+    """
+    block = design["prior_supply_receipts"]
+    out: dict[str, dict[str, Any]] = {}
+    for set_name, by_objective in block["sets"].items():
+        out[set_name] = {}
+        for objective, rel in by_objective.items():
+            rel_path = f"{block['root']}/{rel}"
+            path = Path(receipts_root) / rel_path
+            entry: dict[str, Any] = {"path": rel_path, "available": path.is_file()}
+            if entry["available"]:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                entry.update(
+                    {
+                        "sha256": sha256_file(path),
+                        "optimizer": doc.get("optimizer", block["optimizer_when_unrecorded"]),
+                        "optimizer_recorded_in_receipt": "optimizer" in doc,
+                        "lr_schedule": doc.get("lr_schedule"),
+                        "n_params_total": int(doc["n_params_total"]),
+                        "pool_multiplier": doc.get("multiplier"),
+                        "epochs": int(doc["epoch_done"]),
+                        "takeoff_epoch": doc.get("e_takeoff"),
+                        "c_tot_final": float(doc["final_eval"]["bits_per_total_param"]),
+                        "c_core_final": float(doc["final_eval"]["bits_per_non_emb_param"]),
+                        "c_tot_by_epoch": {
+                            str(int(e["epoch"])): max(0.0, float(e["bits_per_total_param"])) for e in doc["evaluations"]
+                        },
+                    }
+                )
+            out[set_name][objective] = entry
+    return out
+
+
+def _mean(values: Sequence[float]) -> float:
+    return float(np.mean(np.asarray(values, dtype=np.float64)))
+
+
+def _curve_rows(cell: Mapping[str, Sequence[Mapping[str, Any]]]) -> list[dict[str, Any]]:
+    """Seed-mean row per capacity of one objective and epoch, sorted by realized total parameters."""
+    rows: list[dict[str, Any]] = []
+    for scale_id, points in cell.items():
+        row: dict[str, Any] = {"scale_id": scale_id, "n_seeds": len(points)}
+        row.update({key: _mean([p[key] for p in points]) for key in PARAMETER_COUNT_KEYS + CURVE_METRICS})
+        for key in PROBE_METRICS:
+            values = [p["frozen_probes"][key] for p in points if p.get("frozen_probes") and p["frozen_probes"][key] is not None]
+            row[key] = _mean(values) if values else None
+        d_tokens = float(points[0]["d_tokens"])
+        row["saved_traffic_bits_per_param"] = d_tokens * max(0.0, float(LOG2_20) - row["L_T"]) / row["n_params_total"]
+        row["individual_bits_per_param"] = d_tokens * max(0.0, row["delta_h_individual"]) / row["n_params_total"]
+        row["delta_h_reuse_by_seed"] = [float(p["delta_h_reuse"]) for p in points]
+        rows.append(row)
+    return sorted(rows, key=lambda r: r["n_params_total"])
+
+
+def _knees(rows: Sequence[Mapping[str, Any]], *, n_draws: int, rng: np.random.Generator) -> dict[str, Any]:
+    log_p = np.log([r["n_params_total"] for r in rows])
+    gain = [r["delta_h_reuse"] for r in rows]
+    enough = len(rows) >= 3
+    return {
+        "n_capacities": len(rows),
+        "interior_maximum": interior_maximum(log_p, gain) if enough else None,
+        "elbow": two_segment_elbow(log_p, gain),
+        "bootstrap": bootstrap_knees(log_p, [r["delta_h_reuse_by_seed"] for r in rows], n_draws=n_draws, rng=rng) if enough else None,
+    }
+
+
+def _objective_block(
+    receipts: Sequence[Mapping[str, Any]], objective: str, *, n_draws: int, rng: np.random.Generator
+) -> dict[str, Any]:
+    """Curves, knees, regimes, per-capacity trajectory epochs and in-sweep supply of one objective on one corpus."""
+    cells: dict[int, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    for receipt in sorted(receipts, key=lambda r: int(r["run_spec"]["seed"])):
+        if receipt["run_spec"]["objective"] == objective:
+            for point in receipt["trajectory"]:
+                cells[int(point["epoch"])][receipt["run_spec"]["scale_id"]].append(
+                    {**point, **receipt["parameter_counts"], "d_tokens": receipt["corpus"]["realized_d_tokens"]}
+                )
+    curves = {epoch: _curve_rows(cells[epoch]) for epoch in sorted(cells)}
+    knees = {epoch: _knees(rows, n_draws=n_draws, rng=rng) for epoch, rows in curves.items()}
+
+    def _has_turnover(epoch: int) -> bool:
+        found = knees[epoch]["interior_maximum"]
+        return found is not None and found["position"] == "interior"
+
+    first_turnover = next((epoch for epoch in knees if _has_turnover(epoch)), None)
+    capacities: dict[str, Any] = {}
+    for scale_id in sorted({r["scale_id"] for rows in curves.values() for r in rows}, key=lambda s: parse_nominal_params(s)[1]):
+        series = [(epoch, row) for epoch, rows in curves.items() for row in rows if row["scale_id"] == scale_id]
+        capacities[scale_id] = trajectory_epoch_summary(
+            [epoch for epoch, _ in series],
+            shared=[row["delta_h_shared_cal"] for _, row in series],
+            reuse=[row["delta_h_reuse"] for _, row in series],
+            individual=[row["delta_h_individual"] for _, row in series],
+        )
+    in_sweep: dict[str, Any] = {}
+    for epoch, rows in curves.items():
+        top = max(rows, key=lambda r: r["individual_bits_per_param"])
+        in_sweep[str(epoch)] = {
+            "individual_bits_per_param_max": top["individual_bits_per_param"],
+            "individual_bits_per_param_max_at": top["scale_id"],
+            "saved_traffic_bits_per_param_at_smallest_capacity": rows[0]["saved_traffic_bits_per_param"],
+            "smallest_capacity": rows[0]["scale_id"],
+        }
+    return {
+        "curves": {str(epoch): rows for epoch, rows in curves.items()},
+        "knees": {str(epoch): knee for epoch, knee in knees.items()},
+        "regimes": {
+            "first_epoch_with_interior_maximum": first_turnover,
+            "capacity_limited_elbow_p": {
+                str(e): k["elbow"]["p"] for e, k in knees.items() if k["elbow"] and (first_turnover is None or e < first_turnover)
+            },
+            "over_capacity_maximum_p": {str(e): k["interior_maximum"]["p"] for e, k in knees.items() if _has_turnover(e)},
+        },
+        "capacities": capacities,
+        "in_sweep_supply": in_sweep,
+    }
+
+
+def _random_pool_supply(receipts: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Source (iii): this trainer's random-pool memorization, `objective -> scale -> c(t)` by epoch."""
+    out: dict[str, dict[str, Any]] = defaultdict(dict)
+    for receipt in receipts:
+        spec = receipt["run_spec"]
+        out[spec["objective"]][spec["scale_id"]] = {
+            "n_params_total": int(receipt["parameter_counts"]["n_params_total"]),
+            "pool_tokens": int(receipt["corpus"]["realized_d_tokens"]),
+            "c_tot_by_epoch": {str(p["epoch"]): float(p["c_tot_t"]) for p in receipt["trajectory"]},
+            "c_core_by_epoch": {str(p["epoch"]): float(p["c_core_t"]) for p in receipt["trajectory"]},
+            "L_T_by_epoch": {str(p["epoch"]): float(p["L_T"]) for p in receipt["trajectory"]},
+        }
+    return dict(out)
+
+
+def _supply_sources(
+    epoch: int,
+    *,
+    prior: Mapping[str, Mapping[str, Any]],
+    pool: Mapping[str, Mapping[str, Any]],
+    objectives: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, float]]:
+    """`source -> objective -> c_tot` (bits/param) at one epoch, for every source with a value."""
+    key = str(epoch)
+    sources: dict[str, dict[str, float]] = {}
+    for set_name, by_objective in prior.items():
+        ready = {o: e for o, e in by_objective.items() if e["available"]}
+        sources[f"prior_receipts/{set_name}/final"] = {o: e["c_tot_final"] for o, e in ready.items()}
+        sources[f"prior_receipts/{set_name}/epoch_{key}"] = {
+            o: e["c_tot_by_epoch"][key] for o, e in ready.items() if key in e["c_tot_by_epoch"]
+        }
+    sources["in_sweep/individual_bits_per_param_max"] = {
+        o: block["in_sweep_supply"][key]["individual_bits_per_param_max"]
+        for o, block in objectives.items()
+        if key in block["in_sweep_supply"]
+    }
+    for scale_id in sorted({s for by_scale in pool.values() for s in by_scale}):
+        sources[f"random_pool/{scale_id}/epoch_{key}"] = {
+            o: by_scale[scale_id]["c_tot_by_epoch"][key]
+            for o, by_scale in pool.items()
+            if scale_id in by_scale and key in by_scale[scale_id]["c_tot_by_epoch"]
+        }
+    return {name: values for name, values in sources.items() if values}
+
+
+def _alignment(
+    knee_p: Mapping[str, float],
+    sources: Mapping[str, Mapping[str, float]],
+    *,
+    corpus_cap_bits: Mapping[str, float],
+    k_reuse_published_bits: float | None,
+) -> dict[str, Any]:
+    """Knee ratios against supply ratios, and the knees' spread in raw `P` against their spread in `c(t) P`.
+
+    `predicted_knee_ratio[a/b] = c_b / c_a` is what InfoSD predicts for `knee_ratio[a/b] = P*_a / P*_b`.
+    `eta_*` is `c(t) P*` over the demand: the published `K_reuse(M)` and the corpus cap `D delta_h_reuse`.
+    A source with zero supply for an objective predicts no finite knee for it and gives None.
+    """
+    def _spread(values: Sequence[float]) -> float | None:
+        return max(values) / min(values) if len(values) >= 2 and min(values) > 0.0 else None
+
+    by_source: dict[str, Any] = {}
+    for name, c in sources.items():
+        supplied = {o: c[o] * p for o, p in knee_p.items() if o in c}
+        by_source[name] = {
+            "c_tot": dict(c),
+            "predicted_knee_ratio": {
+                f"{a}/{b}": (c[b] / c[a] if c[a] > 0.0 else None) for a, b in KNEE_PAIRS if a in c and b in c
+            },
+            "c_times_knee_p_bits": supplied,
+            "spread_c_times_knee_p": _spread(list(supplied.values())),
+            "eta_published": (
+                {o: v / k_reuse_published_bits for o, v in supplied.items()} if k_reuse_published_bits else None
+            ),
+            "eta_corpus_cap": {o: v / corpus_cap_bits[o] for o, v in supplied.items() if corpus_cap_bits[o] > 0.0},
+        }
+    return {
+        "knee_p": dict(knee_p),
+        "knee_ratio": {f"{a}/{b}": knee_p[a] / knee_p[b] for a, b in KNEE_PAIRS if a in knee_p and b in knee_p},
+        "spread_raw_p": _spread(list(knee_p.values())),
+        "by_supply_source": by_source,
+    }
+
+
+def _mlm_reference_curve(runs_dir: Path, m_superfamilies: int) -> list[dict[str, Any]]:
+    """Seed-mean `mlm_15` curve of the finished demand calibration on the same superfamilies and held-out sets."""
+    by_scale: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for path in sorted(runs_dir.glob("*.json")):
+        doc = load_infosd_json(path, include_legacy_aliases=False)
+        if doc.get("m_superfamilies") == m_superfamilies and doc.get("config_id") == CONFIG_A_ID and doc.get("status") == "complete":
+            by_scale[doc["scale_id"]].append(doc)
+    rows = [
+        {
+            "scale_id": scale_id,
+            "n_seeds": len(docs),
+            "n_params_total": _mean([d["parameter_counts"]["n_params_total"] for d in docs]),
+            "d_tokens": int(docs[0]["realized_dataset_d_tokens"]),
+            "epochs": int(docs[0]["run_spec"]["epochs"]),
+            "delta_h_reuse": _mean([d["H_0"] - d["L_H_cal"] for d in docs]),
+            "delta_h_individual": _mean([d["delta_h_individual"] for d in docs]),
+            "Delta_cal": _mean([d["Delta_cal"] for d in docs]),
+        }
+        for scale_id, docs in by_scale.items()
+    ]
+    return sorted(rows, key=lambda r: r["n_params_total"])
+
+
+def _format_p(p: float) -> str:
+    return f"{p / 1.0e6:.3g}M"
+
+
+def _reading(result: Mapping[str, Any]) -> list[str]:
+    """Plain-language reading of the numbers above; it describes and concludes nothing beyond them."""
+    lines = [
+        f"{result['inputs']['n_receipts_complete']} complete and {result['inputs']['n_receipts_running']} running "
+        "receipts; a knee is read from an epoch once three capacities (interior maximum) or four (elbow) exist."
+    ]
+    for corpus_key, corpus in result["corpora"].items():
+        for objective, block in corpus["objectives"].items():
+            usable = [e for e, k in block["knees"].items() if k["interior_maximum"] is not None]
+            if not usable:
+                lines.append(f"{corpus_key} {objective}: fewer than three capacities so far.")
+                continue
+            epoch = usable[-1]
+            knee = block["knees"][epoch]
+            top, elbow = knee["interior_maximum"], knee["elbow"]
+            head = f"{corpus_key} {objective}, epoch {epoch}, {knee['n_capacities']} capacities: held-out reusable gain "
+            if top["position"] == "interior":
+                interval = knee["bootstrap"]["interior_maximum"]["p_interval_95"]
+                head += (
+                    f"peaks at P = {_format_p(top['p'])}"
+                    + (f" (seed bootstrap {_format_p(interval[0])} to {_format_p(interval[1])})" if interval else "")
+                    + f" and is {top['drop_to_largest_capacity']:.3f} bits/res lower at the largest capacity."
+                )
+            elif top["position"] == "below_smallest_capacity":
+                head += "is highest at the smallest capacity: the turnover lies below the grid."
+            else:
+                head += "has no over-capacity turnover up to the largest capacity."
+            if elbow is not None:
+                head += (
+                    f" Two-segment elbow at P = {_format_p(elbow['p'])}, slope {elbow['slope_below_per_decade']:+.3f} then "
+                    f"{elbow['slope_above_per_decade']:+.3f} bits/res per decade"
+                    + (" (smooth curvature: the elbow follows the grid centre, not the knee)." if elbow["smooth_curvature"] else ".")
+                )
+            first = block["regimes"]["first_epoch_with_interior_maximum"]
+            head += f" First epoch with an interior maximum: {first if first is not None else 'none yet'}."
+            lines.append(head)
+        for epoch in reversed(list(corpus["alignment"])):
+            shown = False
+            for estimator, table in corpus["alignment"][epoch].items():
+                if table["spread_raw_p"] is None:
+                    continue
+                shown = True
+                knees = ", ".join(f"{o} {_format_p(p)}" for o, p in table["knee_p"].items())
+                smooth = estimator == "elbow" and any(
+                    corpus["objectives"][o]["knees"][epoch]["elbow"]["smooth_curvature"] for o in table["knee_p"]
+                )
+                lines.append(
+                    f"{corpus_key}, epoch {epoch}, {estimator}: knees ({knees}) span {table['spread_raw_p']:.1f}x in raw P"
+                    + (" (smooth curvature: these elbows follow the grid centre)." if smooth else ".")
+                )
+                for source, entry in table["by_supply_source"].items():
+                    if len(entry["c_times_knee_p_bits"]) < 2:
+                        continue
+                    spread = entry["spread_c_times_knee_p"]
+                    lines.append(
+                        f"  {source}: "
+                        + (
+                            f"{spread:.1f}x in c(t) P."
+                            if spread is not None
+                            else "zero supply measured for an objective, so no finite spread."
+                        )
+                    )
+            if shown:
+                break
+        demand = corpus["demand"]
+        if demand["K_reuse_published_bits"] is not None and demand["corpus_cap_bits"]:
+            cap, law = max(demand["corpus_cap_bits"].values()), demand["K_reuse_published_bits"]
+            lines.append(
+                f"{corpus_key}: the largest corpus cap D * delta_h_reuse is {cap / 1.0e6:.1f} Mbit against a published "
+                f"K_reuse(M) of {law / 1.0e6:.1f} Mbit; the {'corpus cap' if cap < law else 'published law'} is the smaller demand."
+            )
+    return lines
+
+
+def analyze_knee_sweep(
+    out_dir: Path | str,
+    *,
+    design: Mapping[str, Any],
+    receipts_root: Path | str = CODE_ROOT,
+    bootstrap_draws: int = DEFAULT_BOOTSTRAP_DRAWS,
+    bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
+) -> dict[str, Any]:
+    """Analyse whatever receipts exist under `out_dir` (complete and running); nothing here refuses.
+
+    Per corpus and objective: seed-mean curves against `P` at every trajectory epoch; the knee of
+    `delta_h_reuse` in `log P` by `interior_maximum` and `two_segment_elbow` with seed-bootstrap intervals;
+    the two regimes (elbows before the first epoch with an interior maximum, maxima from then on);
+    `E_gen`, `E_mem`, `W` and the trajectory turnover per capacity. Supply constants from three sources:
+    (i) the earlier random-pool receipts under `receipts_root`, (ii) in-sweep, (iii) this trainer's
+    random-pool runs. In-sweep, `saved_traffic_bits_per_param = D [log2(20) - L_T]_+ / P` is reported but is
+    not a supply constant (a reusable bit is cashed in on many residues, so it grows without bound as `P`
+    shrinks); `individual_bits_per_param = D [L_H_cal - L_T_cal]_+ / P` counts only bits that do not
+    transfer to held-out homologs, a lower bound on `c(t)`, and its maximum over capacities enters the
+    alignment. Knees are aligned per epoch across objectives against every source.
+    """
+    receipts = load_knee_receipts(out_dir)
+    rng = np.random.default_rng(int(bootstrap_seed))
+    root = Path(receipts_root)
+    prior = load_prior_supply_receipts(design, root)
+    pool = _random_pool_supply([r for r in receipts if r["corpus"]["kind"] == CORPUS_RANDOM_POOL])
+    sizing_json = root / PUBLISHED_SIZING_REL_PATH
+    published = load_published_demand_prior(sizing_json) if sizing_json.is_file() else None
+    reference_dir = root / str(design["mlm_reference_runs_dir"])
+
+    corpora: dict[str, Any] = {}
+    natural = [r for r in receipts if r["corpus"]["kind"] == CORPUS_NATURAL]
+    for m in sorted({int(r["corpus"]["m_superfamilies"]) for r in natural}):
+        runs = [r for r in natural if int(r["corpus"]["m_superfamilies"]) == m]
+        d_tokens = int(runs[0]["corpus"]["realized_d_tokens"])
+        objectives = {
+            o: _objective_block(runs, o, n_draws=int(bootstrap_draws), rng=rng)
+            for o in OBJECTIVES
+            if any(r["run_spec"]["objective"] == o for r in runs)
+        }
+        k_reuse = (
+            float(published["K_shared_bits"] + published["A_bits"] * float(m) ** published["alpha"]) if published else None
+        )
+        alignment: dict[str, Any] = {}
+        caps_latest: dict[str, float] = {}
+        for epoch in sorted({int(e) for block in objectives.values() for e in block["knees"]}):
+            key = str(epoch)
+            caps = {
+                o: d_tokens * max(row["delta_h_reuse"] for row in block["curves"][key])
+                for o, block in objectives.items()
+                if key in block["curves"]
+            }
+            caps_latest.update(caps)
+            sources = _supply_sources(epoch, prior=prior, pool=pool, objectives=objectives)
+            alignment[key] = {}
+            for estimator in ("elbow", "interior_maximum"):
+                knee_p = {
+                    o: block["knees"][key][estimator]["p"]
+                    for o, block in objectives.items()
+                    if key in block["knees"] and block["knees"][key][estimator] and block["knees"][key][estimator]["p"] is not None
+                }
+                alignment[key][estimator] = _alignment(knee_p, sources, corpus_cap_bits=caps, k_reuse_published_bits=k_reuse)
+
+        contrast = None
+        reference = _mlm_reference_curve(reference_dir, m) if reference_dir.is_dir() else []
+        ours = objectives.get("mlm_15", {}).get("curves", {}).get(str(reference[0]["epochs"])) if reference else None
+        if ours:
+            def _side(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+                log_p, gain = np.log([r["n_params_total"] for r in rows]), [r["delta_h_reuse"] for r in rows]
+                columns = ("scale_id", "n_seeds", "n_params_total", "delta_h_reuse", "delta_h_individual", "Delta_cal")
+                return {
+                    "curve": [{k: r[k] for k in columns} for r in rows],
+                    "interior_maximum": interior_maximum(log_p, gain) if len(rows) >= 3 else None,
+                    "elbow": two_segment_elbow(log_p, gain),
+                }
+
+            contrast = {
+                "epoch": int(reference[0]["epochs"]),
+                "reference": {"d_tokens": reference[0]["d_tokens"], **_side(reference)},
+                "this_sweep": {"d_tokens": d_tokens, **_side(ours)},
+            }
+        corpora[f"m{m}"] = {
+            "m_superfamilies": m,
+            "d_tokens": d_tokens,
+            "demand": {
+                "K_reuse_published_bits": k_reuse,
+                "corpus_cap_bits": caps_latest,
+                "corpus_cap_definition": (
+                    "D times the largest delta_h_reuse over capacities at the objective's latest epoch, in its own loss"
+                ),
+            },
+            "objectives": objectives,
+            "alignment": alignment,
+            "mlm_15_contrast_with_demand_calibration": contrast,
+        }
+
+    result: dict[str, Any] = {
+        "schema": ANALYSIS_SCHEMA,
+        "experiment": EXPERIMENT,
+        "created_at_utc": _now_utc(),
+        "inputs": {
+            "n_receipts_complete": sum(r["status"] == "complete" for r in receipts),
+            "n_receipts_running": sum(r["status"] != "complete" for r in receipts),
+            "bootstrap_draws": int(bootstrap_draws),
+            "bootstrap_seed": int(bootstrap_seed),
+            "published_demand_law": published,
+        },
+        "definitions": {
+            "knee_axis": "n_params_total; knees are read from delta_h_reuse = log2(20) - L_H_cal",
+            "turnover_min_drop_bits": TURNOVER_MIN_DROP_BITS,
+            "E_gen_peak_fraction": E_GEN_PEAK_FRACTION,
+            "E_mem_individual_bits": E_MEM_INDIVIDUAL_BITS,
+            "level_comparability": (
+                "ar and mdm levels are code lengths (mdm a bound); mlm_15 levels are conditional losses; "
+                "only positions along log P are compared across objectives"
+            ),
+        },
+        "supply": {"prior_receipts": prior, "random_pool": pool},
+        "corpora": corpora,
+    }
+    result["reading"] = _reading(result)
+    return result

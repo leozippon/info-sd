@@ -1,0 +1,509 @@
+"""CPU tests of the three-objective capacity knee: corpus, objective readouts, resume, queue and knee estimators."""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import torch.nn as nn
+
+from scripts.prospective_validation.run_three_objective_capacity_knee import main as cli_main
+from src.infosd.architectures.spec import AA20, LOG2_20, MASK_TOKEN_ID
+from src.infosd.prospective_validation import three_objective_capacity_knee as knee
+from src.infosd.prospective_validation.demand_supply_matrix import (
+    BUNDLE_SCHEMA,
+    ProspectiveNaturalBundle,
+    atomic_write_canonical_infosd_json,
+    evaluate_logits_at_fixed_temperature,
+    evaluate_unified_three_tier_readout,
+)
+from src.infosd.supply_demand.corpus import AnnotatedSequence, load_packed_split_npz, save_packed_split_npz
+from src.infosd.supply_demand.objectives import PackedSequenceStore
+
+M_TIER = 6
+TINY_SCALE = "p20000"
+
+
+def _random_sequence(rng: np.random.Generator, low: int, high: int) -> str:
+    return "".join(rng.choice(np.asarray(list(AA20)), size=int(rng.integers(low, high))).tolist())
+
+
+def _source_bundle(root: Path) -> Path:
+    """A fixed-D demand bundle in miniature: six superfamilies, held-out homologs and two unseen folds."""
+    rng = np.random.default_rng(7)
+    splits = root / "source_bundle" / "splits"
+    train, homolog = [], []
+    for fam in range(M_TIER):
+        topology = f"{fam % 3 + 1}.{10 * (fam + 1)}.{10 * (fam + 2)}"
+        for i in range(30 + 10 * fam):
+            rec = AnnotatedSequence(f"tr_{fam}_{i}", _random_sequence(rng, 30, 60), f"{topology}.{fam + 5}", topology)
+            (homolog if i < 3 else train).append(rec)
+    fold = [
+        AnnotatedSequence(f"uf_{i}", _random_sequence(rng, 30, 60), f"9.90.{10 * (i % 2 + 1)}.1", f"9.90.{10 * (i % 2 + 1)}")
+        for i in range(16)
+    ]
+    save_packed_split_npz(splits / f"train_M{M_TIER}.npz", train)
+    save_packed_split_npz(splits / f"eval_train_M{M_TIER}.npz", train[:12])
+    save_packed_split_npz(splits / f"eval_unseen_homolog_M{M_TIER}.npz", homolog)
+    save_packed_split_npz(splits / "eval_unseen_fold.npz", fold)
+    atomic_write_canonical_infosd_json(
+        root / "source_bundle" / "bundle_manifest.json",
+        {"schema": BUNDLE_SCHEMA, "seed": 1, "target_d_tokens": sum(len(r.sequence) for r in train)},
+    )
+    return root / "source_bundle"
+
+
+def _probe_panel(root: Path, train_sequence: str) -> Path:
+    """An unseen-fold 3D panel with one domain per leak route (seen topology, seen sequence) to be filtered."""
+    rng = np.random.default_rng(11)
+    panel = root / "panel"
+    panel.mkdir(parents=True)
+    entries, arrays = [], {}
+    cases = [(f"8.80.{10 * (i % 4 + 1)}", None) for i in range(8)] + [("1.10.20", None), ("8.80.90", train_sequence)]
+    for i, (topology, forced) in enumerate(cases):
+        seq = forced if forced is not None else _random_sequence(rng, 40, 56)
+        entries.append({"domain_id": f"dom{i}", "sequence": seq, "cath_superfamily": f"{topology}.7", "cath_topology": topology})
+        arrays[f"cb_dom{i}"] = np.cumsum(rng.normal(scale=2.2, size=(len(seq), 3)), axis=0).astype(np.float32)
+        arrays[f"mask_dom{i}"] = np.ones(len(seq), dtype=np.bool_)
+    np.savez_compressed(panel / knee.PROBE_PANEL_NPZ, **arrays)
+    (panel / knee.PROBE_PANEL_META).write_text(json.dumps({"domains": entries}), encoding="utf-8")
+    return panel
+
+
+@pytest.fixture()
+def compact_bundle(tmp_path: Path) -> ProspectiveNaturalBundle:
+    source = _source_bundle(tmp_path)
+    src_store, _ = load_packed_split_npz(source / "splits" / f"train_M{M_TIER}.npz")
+    manifest = knee.subsample_demand_bundle(
+        source,
+        tmp_path / "compact_bundle",
+        m_tiers=[M_TIER],
+        target_d_tokens=src_store.total_tokens // 3,
+        seed=5,
+        n_train_eval=12,
+        probe_panel_dir=_probe_panel(tmp_path, src_store.get_sequence(0)),
+    )
+    assert manifest["probe_panel"]["dropped"] == {"sequence_in_training_set": 1, "topology_in_training_set": 1}
+    return ProspectiveNaturalBundle(tmp_path / "compact_bundle")
+
+
+def _spec(objective: str, **overrides: object) -> knee.KneeRunSpec:
+    fields: dict = dict(
+        run_id=f"knee_m{M_TIER}_{objective}_tiny_seed3",
+        wave="core",
+        corpus=knee.CORPUS_NATURAL,
+        objective=objective,
+        scale_id=TINY_SCALE,
+        target_p_total=20_000,
+        seed=3,
+        epochs=3,
+        trajectory_epochs=(1, 3),
+        world_size=1,
+        global_batch_size=16,
+        warmup_steps=4,
+        m_superfamilies=M_TIER,
+        precision="fp32",
+        eval_draws=4,
+    )
+    fields.update(overrides)
+    return knee.KneeRunSpec(**fields)
+
+
+def test_subsample_keeps_every_superfamily_and_the_held_out_sets(tmp_path: Path, compact_bundle: ProspectiveNaturalBundle) -> None:
+    source = tmp_path / "source_bundle" / "splits"
+    tier = compact_bundle.manifest["tiers"][str(M_TIER)]
+    src_store, src_meta = load_packed_split_npz(source / f"train_M{M_TIER}.npz")
+    sub_store, sub_meta = load_packed_split_npz(compact_bundle.splits_dir / f"train_M{M_TIER}.npz")
+
+    assert abs(sub_store.total_tokens - src_store.total_tokens // 3) < 60  # within one sequence of the target
+    assert set(sub_meta["cath_h"]) == set(src_meta["cath_h"]) and tier["n_superfamilies"] == M_TIER
+    for fam, row in tier["per_superfamily"].items():  # proportional within every superfamily
+        assert abs(row["residues"] / row["source_residues"] - 1.0 / 3.0) < 0.12, fam
+    assert set(sub_meta["ids"]) <= set(src_meta["ids"])
+    _, eval_meta = load_packed_split_npz(compact_bundle.splits_dir / f"eval_train_M{M_TIER}.npz")
+    assert set(eval_meta["ids"]) <= set(sub_meta["ids"])  # train-tier evaluation set redrawn from the subsample
+    for name in (f"eval_unseen_homolog_M{M_TIER}.npz", "eval_unseen_fold.npz"):
+        assert (compact_bundle.splits_dir / name).read_bytes() == (source / name).read_bytes()
+    assert not any(tier["leakage_audit"].values())
+    assert {d["cath_topology"][:4] for d in knee.load_probe_panel(compact_bundle.root / "probes")} == {"8.80"}
+
+    again = knee.proportional_superfamily_subsample(
+        src_store.lengths, src_meta["cath_h"], src_store.total_tokens // 3, np.random.default_rng([5, M_TIER])
+    )
+    assert [src_meta["ids"][i] for i in again] == list(sub_meta["ids"])  # seeded and reproducible
+
+
+def test_ar_attention_is_causal_and_its_readout_is_the_exact_nll(compact_bundle: ProspectiveNaturalBundle) -> None:
+    torch.manual_seed(0)
+    model, _, _ = knee.build_knee_model("ar", TINY_SCALE, target_p_total=20_000, max_seq_len=96, device=torch.device("cpu"))
+    model.eval()
+    store = compact_bundle.load_tier_stores(M_TIER)["unseen_fold"]
+    tokens, lengths = store.collate_indices(np.arange(4), pad_to_multiple=8)
+    prep = knee.prepare_ar_batch(tokens, lengths)
+    with torch.no_grad():
+        base = model(prep.input_ids, prep.attention_mask, right_padded=True)
+        changed_ids = prep.input_ids.clone()
+        changed_ids[:, 20] = (changed_ids[:, 20] + 1) % 20
+        changed = model(changed_ids, prep.attention_mask, right_padded=True)
+    assert torch.allclose(base[:, :20], changed[:, :20], atol=1e-5)  # positions before the edit never see it
+    assert not torch.allclose(base[:, 20:30], changed[:, 20:30], atol=1e-5)
+
+    lg, tg, wt, meta = knee.collect_objective_logits(model, store, objective="ar", batch_size=5, precision="fp32", eval_seed=1)
+    assert meta["n_positions_scored"] == store.total_tokens == int(tg.numel())
+    bits = evaluate_logits_at_fixed_temperature(lg, tg, wt, temperature=1.0)
+    with torch.no_grad():
+        all_tokens, all_lengths = store.collate_indices(np.arange(store.n_sequences), pad_to_multiple=8)
+        all_prep = knee.prepare_ar_batch(all_tokens, all_lengths)
+        nats = knee.compute_objective_loss(model(all_prep.input_ids, all_prep.attention_mask, right_padded=True), all_prep)
+    assert bits == pytest.approx(float(nats) / math.log(2.0), abs=1e-5)
+
+
+class _MaskCountOracle(nn.Module):
+    """Predicts residue 0 with probability `q[m]`, `m` the number of masked inputs: a known any-order model."""
+
+    def __init__(self, q: torch.Tensor) -> None:
+        super().__init__()
+        self.q = nn.Parameter(q, requires_grad=False)
+
+    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, *, right_padded: bool = True) -> torch.Tensor:
+        p0 = self.q[(input_ids == MASK_TOKEN_ID).sum(dim=1)]
+        probs = ((1.0 - p0) / 19.0)[:, None, None].expand(input_ids.shape[0], input_ids.shape[1], 20).clone()
+        probs[:, :, 0] = p0[:, None]
+        return probs.log()
+
+
+def test_mdm_elbo_estimator_matches_a_known_distribution() -> None:
+    """With `L == MDM_ELBO_STRATA` every mask count 1..L is drawn once, so the estimate is the exact ELBO."""
+    n = knee.MDM_ELBO_STRATA
+    q = torch.cat([torch.tensor([0.5]), torch.linspace(0.9, 0.3, n)])
+    store = PackedSequenceStore.from_encoded([np.zeros(n, dtype=np.uint8)] * 5)
+    lg, tg, wt, meta = knee.collect_objective_logits(
+        _MaskCountOracle(q), store, objective="mdm", batch_size=2, precision="fp32", eval_seed=9
+    )
+    assert float(wt.sum()) == pytest.approx(store.total_tokens)
+    assert meta["n_positions_scored"] == 5 * n * (n + 1) // 2
+    exact = float(-torch.log2(q[1:]).mean())  # (1 / L) sum_m -log2 q[m]
+    assert evaluate_logits_at_fixed_temperature(lg, tg, wt, temperature=1.0) == pytest.approx(exact, abs=1e-5)
+
+    # A mask-independent model: the ELBO is tight and equals the cross-entropy of the data under it.
+    flat = _MaskCountOracle(torch.full((41,), 0.25))
+    mixed = PackedSequenceStore.from_encoded([np.zeros(24, dtype=np.uint8), np.full(40, 3, dtype=np.uint8)])
+    lg, tg, wt, _ = knee.collect_objective_logits(flat, mixed, objective="mdm", batch_size=2, precision="fp32", eval_seed=9)
+    expected = (24 * -math.log2(0.25) + 40 * -math.log2(0.75 / 19.0)) / 64.0
+    assert evaluate_logits_at_fixed_temperature(lg, tg, wt, temperature=1.0) == pytest.approx(expected, abs=1e-5)
+
+
+def test_mlm_readout_reproduces_the_demand_matrix_readout(compact_bundle: ProspectiveNaturalBundle) -> None:
+    torch.manual_seed(0)
+    model, _, _ = knee.build_knee_model("mlm_15", TINY_SCALE, target_p_total=20_000, max_seq_len=96, device=torch.device("cpu"))
+    stores = compact_bundle.load_tier_stores(M_TIER)
+    tiers = dict(eval_train_store=stores["eval_train"], unseen_homolog_store=stores["unseen_homolog"], unseen_fold_store=stores["unseen_fold"])
+    mine = knee.evaluate_three_tier_objective_readout(model, objective="mlm_15", batch_size=8, precision="fp32", n_draws=4, **tiers)
+    reference = evaluate_unified_three_tier_readout(model, batch_size=8, precision="fp32", n_draws=4, **tiers)
+    for key in ("T_F_star", "L_F", "L_F_cal", "Delta_cal", "L_H_cal", "L_T_cal", "delta_h_shared_cal", "delta_h_family", "delta_h_individual"):
+        assert mine[key] == pytest.approx(reference[key], abs=1e-9), key
+    assert mine["delta_h_reuse"] == pytest.approx(mine["delta_h_shared_cal"] + mine["delta_h_family"], abs=1e-12)
+    assert mine["delta_h_reuse"] == pytest.approx(LOG2_20 - mine["L_H_cal"], abs=1e-12)
+
+
+def test_resumed_run_is_identical_to_an_uninterrupted_one(tmp_path: Path, compact_bundle: ProspectiveNaturalBundle) -> None:
+    spec = _spec("mdm")
+    straight = knee.execute_knee_run(spec, tmp_path / "straight", bundle=compact_bundle, device="cpu")
+    assert straight["status"] == "complete" and [p["epoch"] for p in straight["trajectory"]] == [1, 3]
+
+    out = tmp_path / "resumed"
+    first = knee.execute_knee_run(spec, out, bundle=compact_bundle, device="cpu", stop_after_optimizer_steps=5)
+    assert first["status"] == "preempted" and not knee.is_knee_run_completed(out / "runs", spec.run_id)
+    steps_per_epoch = straight["optimizer_meta"]["steps_per_epoch"]
+    second = knee.execute_knee_run(spec, out, bundle=compact_bundle, device="cpu", stop_after_optimizer_steps=steps_per_epoch)
+    assert second["status"] == "preempted"  # stops inside epoch 2, after the epoch-1 readout
+    partial = out / "partial_runs" / f"{spec.run_id}.json"
+    running = json.loads(partial.read_text(encoding="utf-8"))
+    assert running["status"] == "running" and [p["epoch"] for p in running["trajectory"]] == [1]
+    assert not (out / "runs" / f"{spec.run_id}.json").exists()  # a file under runs/ means a finished run
+    resumed = knee.execute_knee_run(spec, out, bundle=compact_bundle, device="cpu")
+    assert knee.is_knee_run_completed(out / "runs", spec.run_id) and not partial.exists()
+
+    def _weights(root: Path) -> dict[str, torch.Tensor]:
+        return torch.load(root / "checkpoints" / spec.run_id / "ckpt_latest.pt", weights_only=False)["model_state_dict"]
+
+    a, b = _weights(tmp_path / "straight"), _weights(out)
+    assert all(torch.equal(a[k], b[k]) for k in a)
+    for p_a, p_b in zip(straight["trajectory"], resumed["trajectory"]):
+        assert p_a["global_step"] == p_b["global_step"]
+        for key in ("L_T", "L_H", "L_F", "L_F_cal", "delta_h_reuse", "delta_h_individual", "Delta_cal"):
+            assert p_a[key] == p_b[key], key
+    probes = resumed["trajectory"][-1]["frozen_probes"]
+    assert probes["representation_context"] == "bidirectional" and probes["n_domains_used"] == 8
+    assert all(math.isfinite(probes[k]) for k in ("burial_r2", "contact_auroc", "contact_p_at_l", "contact_p_at_l5"))
+    assert resumed["stability_probe"]["status"] == "not_run"
+    assert resumed["parameter_counts"]["n_params_total"] == pytest.approx(20_000, rel=0.05)
+
+    other = _spec("mdm", seed=4)  # a checkpoint of another spec must not be resumed
+    (tmp_path / "clash" / "checkpoints" / other.run_id).mkdir(parents=True)
+    (tmp_path / "clash" / "checkpoints" / other.run_id / "ckpt_latest.pt").write_bytes(
+        (out / "checkpoints" / spec.run_id / "ckpt_latest.pt").read_bytes()
+    )
+    with pytest.raises(RuntimeError, match="was not written by this run spec"):
+        knee.execute_knee_run(other, tmp_path / "clash", bundle=compact_bundle, device="cpu")
+
+
+def test_ar_and_random_pool_runs_complete_with_their_own_readouts(tmp_path: Path, compact_bundle: ProspectiveNaturalBundle) -> None:
+    ar = knee.execute_knee_run(_spec("ar", epochs=1, trajectory_epochs=(1,)), tmp_path / "out", bundle=compact_bundle, device="cpu")
+    point = ar["trajectory"][0]
+    assert point["readout_loss"] == knee.READOUT_LOSS["ar"] and point["frozen_probes"]["representation_context"] == "causal_left_context"
+    assert point["splits"]["unseen_fold"]["n_positions_scored"] == point["splits"]["unseen_fold"]["total_residues"]
+
+    pool = _spec(
+        "mlm_15",
+        run_id="knee_random_pool_mlm_15_tiny_seed3",
+        wave="random_pool",
+        corpus=knee.CORPUS_RANDOM_POOL,
+        m_superfamilies=0,
+        random_pool_tokens=8 * knee.RANDOM_POOL_SEQ_LEN,
+        global_batch_size=4,
+        epochs=2,
+        trajectory_epochs=(1, 2),
+    )
+    receipt = knee.execute_knee_run(pool, tmp_path / "out", device="cpu")
+    last = receipt["trajectory"][-1]
+    assert receipt["corpus"]["realized_d_tokens"] == 8 * knee.RANDOM_POOL_SEQ_LEN
+    expected = receipt["corpus"]["realized_d_tokens"] * max(0.0, LOG2_20 - last["L_T"]) / receipt["parameter_counts"]["n_params_total"]
+    assert last["c_tot_t"] == pytest.approx(expected) and last["c_tot_t"] >= 0.0
+    with pytest.raises(RuntimeError, match="world_size"):
+        knee.execute_knee_run(_spec("ar", world_size=8), tmp_path / "out", bundle=compact_bundle, device="cpu")
+
+
+def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tmp_path: Path) -> None:
+    assert cli_main(["build-queue", "--queue-json", str(tmp_path / "queue.json"), "--with-second-corpus"]) == 0
+    doc = json.loads((tmp_path / "queue.json").read_text(encoding="utf-8"))
+    queue = [knee.KneeRunSpec.from_dict(item) for item in doc["specs"]]
+    design = knee.load_knee_design()
+    assert queue == knee.build_knee_queue(design, m_superfamilies=512, second_corpus_m=2048)
+    assert len({s.run_id for s in queue}) == len(queue) == doc["n_specs"]
+
+    waves = [knee.WAVES.index(s.wave) for s in queue]
+    assert waves == sorted(waves) and set(waves) == set(range(len(knee.WAVES)))  # core, refinement, pool, deferred, second
+    for wave in knee.WAVES:  # within a wave: first seed first, then small capacities first for every objective
+        cells = [(design["seeds"].index(s.seed), s.target_p_total) for s in queue if s.wave == wave]
+        assert cells == sorted(cells), wave
+    assert queue[0].run_id == "knee_m512_ar_0p05m_seed20261209"
+    assert {s.objective for s in queue if s.scale_id == "0.05m"} == {"ar"}
+
+    second_seed_150m = [s for s in queue if s.scale_id == "150m" and s.seed == design["seeds"][1]]
+    assert len(second_seed_150m) == 3 and {s.wave for s in second_seed_150m} == {"deferred_seed"}
+    assert all((s.world_size == 1) == (s.target_p_total <= 8_000_000) and s.world_size in (1, 8) for s in queue)
+    assert {s.scale_id for s in queue if s.wave == "random_pool"} == {"2m", "8m"}
+    assert all(s.random_pool_tokens == round(1.6 * s.target_p_total) for s in queue if s.wave == "random_pool")
+    for s in queue:  # one schedule; only the horizon differs, and every horizon shares the common readout epochs
+        extended = s.objective == "mdm" and s.target_p_total <= 35_000_000
+        assert s.epochs == (400 if extended else 150) and s.trajectory_epochs[:9] == (2, 5, 14, 25, 40, 60, 80, 100, 150)
+        assert s.trajectory_epochs[9:] == ((220, 300, 400) if extended else ())
+        assert (s.optimizer, s.global_batch_size, s.warmup_steps) == ("muon", 512, 250)
+
+
+def test_worker_runs_only_specs_of_its_world_size(tmp_path: Path, compact_bundle: ProspectiveNaturalBundle) -> None:
+    mine = _spec("mlm_15", epochs=1, trajectory_epochs=(1,))
+    other = _spec("ar", run_id="knee_needs_eight_gpus", world_size=8, epochs=1, trajectory_epochs=(1,))
+    knee.write_knee_queue([other, mine], tmp_path / "queue.json", design={})
+    argv = ["run-worker", "--queue-json", str(tmp_path / "queue.json"), "--out-dir", str(tmp_path / "out")]
+    argv += ["--bundle-dir", str(compact_bundle.root), "--device", "cpu"]
+    assert cli_main(argv) == 0
+    assert knee.is_knee_run_completed(tmp_path / "out" / "runs", mine.run_id)
+    assert not (tmp_path / "out" / "checkpoints" / other.run_id).exists() and not list((tmp_path / "out" / "leases").glob("*.json"))
+    again = knee.run_knee_worker(tmp_path / "queue.json", tmp_path / "out", bundle_dir=compact_bundle.root, device="cpu")
+    assert again["completed_run_ids"] == [] and again["already_complete_run_ids"] == [mine.run_id]
+
+
+GRID_P = np.asarray([0.1e6, 0.5e6, 2e6, 8e6, 35e6, 150e6])
+
+
+def _turnover_curve(p: np.ndarray, knee_p: float) -> np.ndarray:
+    return 0.40 - 0.015 * (np.log(p) - math.log(knee_p)) ** 2
+
+
+def _saturating_curve(p: np.ndarray, knee_p: float) -> np.ndarray:
+    return 0.35 + 0.05 * np.minimum(np.log(p) - math.log(knee_p), 0.0)
+
+
+def test_knee_estimators_on_curves_with_and_without_an_interior_maximum() -> None:
+    log_p = np.log(GRID_P)
+    turnover = knee.interior_maximum(log_p, _turnover_curve(GRID_P, 3.0e6))
+    assert turnover["position"] == "interior" and turnover["p"] == pytest.approx(3.0e6, rel=1e-9)
+    assert turnover["value"] == pytest.approx(0.40) and turnover["grid_p"] == pytest.approx(2.0e6)
+    # A two-segment fit locates kinks: on a parabola its breakpoint is the grid centre wherever the vertex is.
+    for vertex in (0.5e6, 3.0e6, 30.0e6):
+        smooth = knee.two_segment_elbow(log_p, _turnover_curve(GRID_P, vertex))
+        assert smooth["p"] == pytest.approx(math.sqrt(0.1e6 * 150e6), rel=0.05) and smooth["smooth_curvature"]
+
+    ripple = np.asarray([0.0, 0.0, 0.0, 0.004, -0.003, 0.0])  # seed-sized noise on the plateau is not a turnover
+    plateau = _saturating_curve(GRID_P, 1.5e6) + ripple
+    assert knee.interior_maximum(log_p, plateau) == {
+        "position": "none_up_to_largest_capacity",
+        "p": None,
+        "value": pytest.approx(0.354),
+        "grid_p": pytest.approx(8.0e6),
+        "drop_to_largest_capacity": pytest.approx(0.004),
+    }
+    elbow = knee.two_segment_elbow(log_p, _saturating_curve(GRID_P, 1.5e6))
+    assert elbow["p"] == pytest.approx(1.5e6, rel=0.03) and elbow["rss_reduction"] == pytest.approx(1.0, abs=1e-3)
+    assert not elbow["smooth_curvature"]
+    assert elbow["slope_below_per_decade"] == pytest.approx(0.05 * math.log(10.0), rel=0.02)
+    assert elbow["slope_above_per_decade"] == pytest.approx(0.0, abs=2e-3)
+
+    line = knee.two_segment_elbow(log_p, 0.3 + 0.03 * np.log10(GRID_P))  # log-linear: no curvature to locate
+    assert line["slope_below_per_decade"] == pytest.approx(line["slope_above_per_decade"]) == pytest.approx(0.03)
+    assert line["rss_reduction"] is None
+    assert knee.interior_maximum(log_p, 0.3 + 0.03 * np.log10(GRID_P))["position"] == "none_up_to_largest_capacity"
+    assert knee.interior_maximum(log_p, 0.5 - 0.03 * np.log10(GRID_P))["position"] == "below_smallest_capacity"
+    assert knee.two_segment_elbow(log_p[:3], [0.1, 0.2, 0.25]) is None
+
+    seeds = [[v - 0.004, v + 0.004] for v in _turnover_curve(GRID_P, 3.0e6)]
+    boot = knee.bootstrap_knees(log_p, seeds, n_draws=400, rng=np.random.default_rng(0))
+    low, high = boot["interior_maximum"]["p_interval_95"]
+    assert low < 3.0e6 < high and high / low < 1.5 and boot["interior_maximum"]["fraction_of_draws"] == 1.0
+    assert boot["n_capacities_with_replicate_seeds"] == 6 and boot["elbow"]["p_interval_95"][0] > 0.5e6
+
+    epochs = knee.trajectory_epoch_summary(
+        [2, 5, 14, 25, 40],
+        shared=[0.10, 0.27, 0.30, 0.30, 0.29],
+        reuse=[0.12, 0.33, 0.38, 0.37, 0.35],
+        individual=[0.0, 0.01, 0.04, 0.16, 0.40],
+    )
+    assert epochs["E_gen"] == pytest.approx(5.0) and not epochs["E_gen_at_first_readout"]  # 0.27 = 90% of the 0.30 peak
+    assert epochs["E_mem"] == pytest.approx(math.exp(math.log(14) + 0.5 * math.log(25 / 14)))  # 0.10 halfway in log epoch
+    assert epochs["W"] == pytest.approx(epochs["E_mem"] / 5.0)
+    assert epochs["epoch_of_peak_reuse"] == 14 and epochs["reuse_turned_over"]
+
+
+def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) -> None:
+    """Three objectives whose knees sit at `K / c`: raw knees spread 15x, `c(t) P*` does not."""
+    supply = {"ar": 3.0, "mlm_15": 0.6, "mdm": 0.2}
+    knee_p = {o: 3.0e6 / c for o, c in supply.items()}  # 1M, 5M, 15M
+    scales = ["0.1m", "0.5m", "2m", "8m", "35m", "150m"]
+    out = tmp_path / "sweep"
+
+    def _receipt(folder: str, run_id: str, spec: dict, corpus: dict, p: float, trajectory: list[dict]) -> None:
+        doc = {
+            "schema": knee.RUN_RECEIPT_SCHEMA,
+            "status": "complete" if folder == "runs" else "running",
+            "run_id": run_id,
+            "run_spec": spec,
+            "corpus": corpus,
+            "parameter_counts": {"n_params_total": int(p), "n_params_core": int(0.99 * p), "n_params_active_core": int(0.99 * p)},
+            "trajectory": trajectory,
+        }
+        atomic_write_canonical_infosd_json(out / folder / f"{run_id}.json", doc)
+
+    def _point(objective: str, p: float, epoch: int, offset: float) -> dict:
+        early = epoch < 40
+        reuse = float((_saturating_curve if early else _turnover_curve)(np.asarray(p), knee_p[objective])) + offset
+        individual = 0.02 if early else 0.05 + (0.10 if p > knee_p[objective] else 0.0)
+        l_h = LOG2_20 - reuse
+        return {
+            "epoch": epoch, "L_F": l_h + 0.08, "L_F_cal": l_h + 0.08, "Delta_cal": 0.0, "L_H": l_h, "L_T": l_h - individual,
+            "delta_h_shared_cal": reuse - 0.08, "delta_h_family": 0.08, "delta_h_reuse": reuse, "delta_h_individual": individual,
+            "frozen_probes": {"burial_r2": 0.2, "contact_auroc": 0.6, "contact_p_at_l": 0.1, "contact_p_at_l5": None},
+        }  # fmt: skip
+
+    natural = {"kind": knee.CORPUS_NATURAL, "m_superfamilies": 512, "realized_d_tokens": 12_000_000}
+    for objective in knee.OBJECTIVES:
+        for scale_id, p in zip(scales, GRID_P):
+            for seed, offset in ((1, 0.001), (2, -0.001)):
+                # The second seed of the two largest capacities is still running and has only reached epoch 14.
+                partial = seed == 2 and p >= 35e6
+                _receipt(
+                    "partial_runs" if partial else "runs",
+                    f"knee_m512_{objective}_{scale_id}_seed{seed}",
+                    {"objective": objective, "scale_id": scale_id, "seed": seed},
+                    natural,
+                    p,
+                    [_point(objective, p, epoch, offset) for epoch in ((14,) if partial else (14, 40))],
+                )
+        for scale_id, zero in (("2m", False), ("8m", objective == "mdm")):  # the 8m pool measured no MDM memorization
+            c = 0.0 if zero else supply[objective]
+            _receipt(
+                "runs",
+                f"knee_random_pool_{objective}_{scale_id}_seed1",
+                {"objective": objective, "scale_id": scale_id, "seed": 1},
+                {"kind": knee.CORPUS_RANDOM_POOL, "realized_d_tokens": 3_200_000},
+                2.0e6,
+                [{"epoch": e, "c_tot_t": c, "c_core_t": c, "L_T": 4.0} for e in (14, 40)],
+            )
+
+    root = tmp_path / "checkout"
+    for name, c in (("ar", 3.6), ("mlm", 0.7)):
+        (root / "prior").mkdir(parents=True, exist_ok=True)
+        prior = {
+            "n_params_total": 8_000_000, "epoch_done": 1500, "multiplier": 2.0, "lr_schedule": "wsd", "e_takeoff": 10,
+            "final_eval": {"bits_per_total_param": c, "bits_per_non_emb_param": c + 0.01},
+            "evaluations": [{"epoch": 40, "bits_per_total_param": c / 2.0}, {"epoch": 1500, "bits_per_total_param": c}],
+        }  # fmt: skip
+        (root / "prior" / f"{name}.json").write_text(json.dumps({**prior, **({"optimizer": "muon"} if name == "ar" else {})}), encoding="utf-8")
+    for i, p in enumerate((1e6, 4e6, 20e6, 125e6)):  # the finished 64M-token, 14-epoch demand calibration: log-linear
+        reference = {
+            "status": "complete", "m_superfamilies": 512, "config_id": "config_a_dense_attnres_mlm15", "scale_id": f"ref{i}",
+            "run_spec": {"epochs": 14}, "realized_dataset_d_tokens": 64_000_000, "parameter_counts": {"n_params_total": int(p)},
+            "H_0": LOG2_20, "L_H_cal": LOG2_20 - 0.39 - 0.04 * math.log10(p / 1e6), "delta_h_individual": 0.012, "Delta_cal": 0.0,
+        }  # fmt: skip
+        (root / "reference_runs").mkdir(parents=True, exist_ok=True)
+        (root / "reference_runs" / f"ref{i}.json").write_text(json.dumps(reference), encoding="utf-8")
+    design = {
+        **knee.load_knee_design(),
+        "mlm_reference_runs_dir": "reference_runs",
+        "prior_supply_receipts": {
+            "root": "prior",
+            "optimizer_when_unrecorded": "adamw",
+            "sets": {"toy": {"ar": "ar.json", "mlm_15": "mlm.json", "mdm": "absent.json"}},
+        },
+    }
+    (tmp_path / "design.json").write_text(json.dumps(design), encoding="utf-8")
+    argv = ["--design-json", str(tmp_path / "design.json"), "analyze", "--out-dir", str(out), "--receipts-root", str(root)]
+    assert cli_main(argv + ["--analysis-json", str(tmp_path / "analysis.json"), "--bootstrap-draws", "200"]) == 0
+    result = json.loads((tmp_path / "analysis.json").read_text(encoding="utf-8"))
+    assert (tmp_path / "analysis.json.sha256").is_file()
+    assert result["inputs"]["n_receipts_complete"] == 36 and result["inputs"]["n_receipts_running"] == 6
+
+    corpus = result["corpora"]["m512"]
+    for objective in knee.OBJECTIVES:
+        block = corpus["objectives"][objective]
+        assert [r["n_seeds"] for r in block["curves"]["14"]] == [2] * 6 and [r["n_seeds"] for r in block["curves"]["40"]] == [2, 2, 2, 2, 1, 1]
+        assert block["knees"]["14"]["interior_maximum"]["position"] == "none_up_to_largest_capacity"
+        assert block["knees"]["14"]["elbow"]["p"] == pytest.approx(knee_p[objective], rel=0.03)
+        assert block["regimes"]["first_epoch_with_interior_maximum"] == 40
+        assert list(block["regimes"]["capacity_limited_elbow_p"]) == ["14"] and list(block["regimes"]["over_capacity_maximum_p"]) == ["40"]
+        assert block["capacities"]["150m"]["E_mem"] is not None and block["capacities"]["0.1m"]["E_mem"] is None
+        row = block["curves"]["40"][-1]  # in-sweep supply: D [.]_+ / P with both references
+        assert row["individual_bits_per_param"] == pytest.approx(12e6 * 0.15 / 150e6)
+        assert row["saved_traffic_bits_per_param"] == pytest.approx(12e6 * (LOG2_20 - row["L_T"]) / 150e6)
+        assert row["burial_r2"] == pytest.approx(0.2) and row["contact_p_at_l5"] is None
+
+    late = corpus["alignment"]["40"]["interior_maximum"]
+    # The two largest capacities rest on one seed at epoch 40, which moves the fitted vertices by a few percent.
+    assert late["knee_ratio"] == pytest.approx({"mlm_15/ar": 5.0, "mdm/ar": 15.0, "mdm/mlm_15": 3.0}, rel=0.05)
+    assert late["spread_raw_p"] == pytest.approx(15.0, rel=0.05)
+    same_trainer = late["by_supply_source"]["random_pool/2m/epoch_40"]
+    assert same_trainer["predicted_knee_ratio"] == pytest.approx({"mlm_15/ar": 5.0, "mdm/ar": 15.0, "mdm/mlm_15": 3.0})
+    assert same_trainer["spread_c_times_knee_p"] == pytest.approx(1.0, abs=0.05)
+    assert same_trainer["eta_corpus_cap"]["ar"] == pytest.approx(3.0e6 / (12e6 * 0.40), rel=0.02) and same_trainer["eta_published"] is None
+    no_memorization = late["by_supply_source"]["random_pool/8m/epoch_40"]  # measured zero is reported, not hidden
+    assert no_memorization["predicted_knee_ratio"]["mdm/ar"] is None and no_memorization["spread_c_times_knee_p"] is None
+    assert late["by_supply_source"]["prior_receipts/toy/final"]["predicted_knee_ratio"] == {"mlm_15/ar": pytest.approx(3.6 / 0.7)}
+    assert late["by_supply_source"]["prior_receipts/toy/epoch_40"]["c_tot"] == {"ar": 1.8, "mlm_15": 0.35}
+    assert corpus["alignment"]["14"]["elbow"]["spread_raw_p"] == pytest.approx(15.0, rel=0.05)
+
+    prior = result["supply"]["prior_receipts"]["toy"]
+    assert prior["ar"]["optimizer"] == "muon" and prior["ar"]["optimizer_recorded_in_receipt"]
+    assert prior["mlm_15"]["optimizer"] == "adamw" and not prior["mlm_15"]["optimizer_recorded_in_receipt"]
+    assert prior["mdm"] == {"path": "prior/absent.json", "available": False}
+    contrast = corpus["mlm_15_contrast_with_demand_calibration"]
+    assert contrast["epoch"] == 14 and contrast["reference"]["d_tokens"] == 64_000_000 and contrast["this_sweep"]["d_tokens"] == 12_000_000
+    assert contrast["reference"]["elbow"]["slope_above_per_decade"] == pytest.approx(0.04)
+    assert contrast["this_sweep"]["elbow"]["p"] == pytest.approx(knee_p["mlm_15"], rel=0.03)
+    reading = "\n".join(result["reading"])
+    assert "interior_maximum: knees (ar 1M, mlm_15 5.02M, mdm 15.3M) span 15.3x in raw P." in reading
+    assert "random_pool/2m/epoch_40: 1.0x in c(t) P" in reading and "zero supply measured" in reading
+    assert "elbow: knees (ar 3.97M, mlm_15 3.97M, mdm 3.97M) span 1.0x in raw P (smooth curvature" in reading
