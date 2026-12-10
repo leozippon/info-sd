@@ -855,6 +855,7 @@ def _index_sequence_shards_stream(
                 "source_tag": str(doc.get("source_tag", "")),
                 "manifest_sha256": m_sha,
                 "sampling_component": components[str(doc.get("source_tag", ""))],
+                "family_ids_layer1": family_ids_description(str(doc.get("source_tag", ""))) == LAYER1_FAMILY_IDS,
                 "training_files": shard_training_files(doc),
                 "n_sequences_raw": n_raw,
                 "n_sequences_active": n_active,
@@ -881,12 +882,39 @@ def _index_sequence_shards_stream(
     return entries, sample_offsets, token_offsets, source_clusters
 
 
+# Sequence sources whose stored family ids are not Layer-1 protein families, and what they are instead (patterns as
+# in `--include-source-tags`). The dataset reads their family ids as absent, so their sequences are family-less, and
+# no family count or family-balanced draw ever takes them for protein families.
+NON_LAYER1_FAMILY_IDS: dict[str, str] = {
+    "omg_prot50*": "the assembly or sample prefix of the OMG record id (OMG:<prefix>), not a protein family",
+    "s3_4_expanded_seed": "Layer-1 families mixed with OMG assembly or sample groups (OMG:<prefix>), not separable",
+}
+LAYER1_FAMILY_IDS = "Layer-1 protein families"
+# Stated in an index whose sequence sources include any of these (patterns as above)
+METAGENOMIC_REDUNDANCY_SOURCES: tuple[str, ...] = ("omg_prot50*", "mgnify_proteins*", "jgi_gem*")
+METAGENOMIC_REDUNDANCY_LIMITATION = (
+    "Cross-source redundancy in the metagenomic space is known and unmeasured: OMG_prot50 (MMseqs2 linclust at 50% "
+    "identity and 90% coverage over MGnify and JGI IMG assemblies), MGnify protein cluster representatives (about 90% "
+    "identity) and JGI GEM proteins overlap, and index-time deduplication removes exact sequence copies only, so one "
+    "protein family can appear as distinct sequences in several of these sources."
+)
+
+
+def family_ids_description(source_tag: str) -> str:
+    """What a sequence source's stored family ids are: `LAYER1_FAMILY_IDS`, or why they are not."""
+    for pattern, what in NON_LAYER1_FAMILY_IDS.items():
+        if _source_tag_matches(source_tag, pattern):
+            return what
+    return LAYER1_FAMILY_IDS
+
+
 def _sampling_components_by_tag(docs: Sequence[Mapping[str, Any]]) -> dict[str, str]:
     """The sampling component of each sequence source, from its shard manifests.
 
     A source whose records carry its own cluster ids is `source_cluster`; otherwise it is `annotated_family` when at
-    least half of its sequences have a Layer-1 family and `cluster_less` when fewer do. The sampler still classifies
-    each sequence by its own ids; this names where a shard's sequences mostly belong, for staging plans.
+    least half of its sequences have a Layer-1 family and `cluster_less` when fewer do; a source whose family ids are
+    not Layer-1 families has none. The sampler still classifies each sequence by its own ids; this names where a
+    shard's sequences mostly belong, for staging plans.
     """
     counts: dict[str, list[int]] = {}
     for doc in docs:
@@ -894,7 +922,8 @@ def _sampling_components_by_tag(docs: Sequence[Mapping[str, Any]]) -> dict[str, 
         c[0] += 1
         c[1] += int(doc.get("source_cluster_kind") is not None)
         c[2] += int(doc["n_sequences"])
-        c[3] += int(doc["n_sequences"]) - int(doc["n_dark_sequences"])
+        if family_ids_description(str(doc.get("source_tag", ""))) == LAYER1_FAMILY_IDS:
+            c[3] += int(doc["n_sequences"]) - int(doc["n_dark_sequences"])
     out: dict[str, str] = {}
     for tag, (n_shards, n_clustered, n_seqs, n_annotated) in counts.items():
         if 0 < n_clustered < n_shards:
@@ -1314,6 +1343,7 @@ def _assemble_index_payload(
         )
         rec["n_shards"] += 1
         rec["sampling_component"] = str(e["sampling_component"])
+        rec["family_ids"] = family_ids_description(stag)
         rec["n_sequences_raw"] += int(e["n_sequences_raw"])
         rec["n_sequences_dropped_shield_delta"] += int(e.get("n_sequences_dropped_shield_delta", 0))
         rec["n_sequences_dropped_dedup"] += int(e["n_sequences_dropped_dedup"])
@@ -1377,6 +1407,8 @@ def _assemble_index_payload(
         # distinct source-defined clusters (e.g. BFD MSA entries) among active sequences, after shields and dedup
         "source_clusters": dict(source_clusters or {}),
     }
+    metagenomic = any(_source_tag_matches(t, pat) for t in seq_by_tag for pat in METAGENOMIC_REDUNDANCY_SOURCES)
+    known_limitations = [METAGENOMIC_REDUNDANCY_LIMITATION] if metagenomic else []
 
     payload = {
         "schema": schema,
@@ -1391,6 +1423,7 @@ def _assemble_index_payload(
         "total_combined_tokens": int(total_seq_tokens + total_3d_residues),
         **composition,
         "composition": composition,
+        "known_limitations": known_limitations,
         "shard_offsets": {
             "seq_sample_offsets": [int(x) for x in seq_sample_offsets],
             "seq_token_offsets": [int(x) for x in seq_token_offsets],
@@ -2141,6 +2174,13 @@ class IndexedPanModalDataset(_TorchDataset[dict[str, Any]]):
         self.seq_shards: list[SequenceMegacorpusShard] = [
             SequenceMegacorpusShard(index.resolve_shard_path(str(e["rel_path"]))) for e in index.seq_shards
         ]
+        for e, sh in zip(index.seq_shards, self.seq_shards):  # family ids that are not Layer-1 families read as absent
+            layer1 = family_ids_description(str(e.get("source_tag", ""))) == LAYER1_FAMILY_IDS
+            if e.get("family_ids_layer1", layer1) != layer1:
+                raise ValueError(f"{e['shard_id']}: the index declares family_ids_layer1={e['family_ids_layer1']}, "
+                                 f"but source {e.get('source_tag')!r} is now declared {layer1}; rebuild the index")
+            if not layer1:
+                sh.family_ids = np.broadcast_to(np.uint32(0), (sh.n_sequences,))
         self.struct3d_shards: list[Struct3DMegacorpusShard] = [
             Struct3DMegacorpusShard(index.resolve_shard_path(str(e["rel_path"]))) for e in index.struct3d_shards
         ]

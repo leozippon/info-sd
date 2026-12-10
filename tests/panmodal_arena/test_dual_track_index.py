@@ -46,6 +46,7 @@ from src.infosd.panmodal_arena.dual_track_index import (  # noqa: E402
     DataStreamCursorState,
     DualTrackCorpusIndex,
     IndexedPanModalDataset,
+    METAGENOMIC_REDUNDANCY_LIMITATION,
     ORIGIN_TRACK_A_BASE,
     ORIGIN_TRACK_B_COMPLEMENT,
     SEQ_BASE_DIRNAME,
@@ -1378,6 +1379,37 @@ def test_source_cluster_ids_are_counted_per_kind_and_tag_after_dedup(tmp_path: P
         "n_distinct_active": 3,
         "by_source_tag": {"bfd_metaclust": 2, "bfd_metaclust_homolog_complement": 1},
     }
+
+
+def test_family_ids_that_are_not_layer1_families_read_as_absent(tmp_path: Path) -> None:
+    """OMG's family ids are sample groups: the index declares them, counts the source family-less, states the
+    metagenomic redundancy, and the dataset reads them as 0; an index whose declaration the rule no longer gives is
+    refused."""
+    rng = np.random.default_rng(7)
+    root = tmp_path / "mc"
+    for name, tag in (("omg", "omg_prot50_00003"), ("u90", "uniref90")):
+        recs = []
+        for i in range(2):
+            t = encode_aa20_bytes(sq := _rand_seq(rng, 60 + i))
+            assert t is not None
+            recs.append((t, 5 + i, seq_hash64(sq)))
+        write_sequence_megacorpus_shard(
+            root / SEQ_BASE_DIRNAME / name, recs, shard_id=name, source_tag=tag,
+            decontamination_shields=_make_valid_shields_dict(include_l3=False), min_free_gib=0.05,
+            forbid_root_overlay=False,
+        )
+    doc = build_track_a_zero_leakage_index(root, verify_binary_sha256=True)
+    by_name = {e["shard_id"]: e for e in doc["seq_shards"]}
+    assert [(by_name[n]["family_ids_layer1"], by_name[n]["sampling_component"]) for n in ("omg", "u90")] == [
+        (False, "cluster_less"), (True, "annotated_family")]
+    assert doc["by_source_tag"]["sequences"]["omg_prot50_00003"]["family_ids"].startswith("the assembly or sample")
+    assert doc["known_limitations"] == [METAGENOMIC_REDUNDANCY_LIMITATION]
+
+    ds = IndexedPanModalDataset(DualTrackCorpusIndex(doc, megacorpus_root=root, index_sha256="f" * 64))
+    assert [ds.get_seq_family_id(i) for i in range(ds.n_seq_items)] == [0, 0, 5, 6]
+    by_name["u90"]["family_ids_layer1"] = False
+    with pytest.raises(ValueError, match="rebuild the index"):
+        IndexedPanModalDataset(DualTrackCorpusIndex(doc, megacorpus_root=root, index_sha256="f" * 64))
 
 
 def _staging_corpus(tmp_path: Path) -> tuple[Path, dict, list[str]]:
