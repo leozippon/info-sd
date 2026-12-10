@@ -42,6 +42,7 @@ import time
 from typing import Any
 
 import numpy as np
+from scipy.optimize import least_squares
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -1401,12 +1402,26 @@ def run_knee_worker(
 # than this below it: about two seed standard deviations of `delta_h_reuse` in the finished demand calibration.
 TURNOVER_MIN_DROP_BITS: float = 0.01
 ELBOW_GRID_POINTS: int = 200
+# Half-slope capacity: smooth-hinge fit scanned over transition centres across the grid and transition widths
+# from a kink (0.05 e-folds of `P`) to half the grid's span, then polished. Its reference is the hinge's
+# maximum slope, which the grid must show to within this fraction at its smallest capacity.
+HALF_SLOPE_MIN_CAPACITIES: int = 6
+HALF_SLOPE_CENTERS: int = 80
+HALF_SLOPE_WIDTHS: int = 12
+HALF_SLOPE_MIN_WIDTH: float = 0.05
+HALF_SLOPE_OBSERVED_FRACTION: float = 0.9
 CURVE_METRICS: tuple[str, ...] = (
     "L_T", "L_H", "L_F", "L_T_cal", "L_H_cal", "L_F_cal", "Delta_cal",
     "delta_h_shared_cal", "delta_h_family", "delta_h_reuse", "delta_h_individual",
 )  # fmt: skip
 PROBE_METRICS: tuple[str, ...] = ("burial_r2", "contact_auroc", "contact_p_at_l", "contact_p_at_l5")
 PARAMETER_COUNT_KEYS: tuple[str, ...] = ("n_params_total", "n_params_core", "n_params_active_core")
+KNEE_ESTIMATORS: tuple[str, ...] = ("interior_maximum", "half_slope", "elbow")
+# The cross-objective alignment statistic: per objective the interior maximum where one exists, else the
+# half-slope capacity. On one curve the two differ (the maximum lies above the half-slope capacity), so an
+# alignment that mixes them across objectives carries that offset; `half_slope` alone compares like with like.
+COMBINED_KNEE: str = "interior_maximum_else_half_slope"
+COMBINED_KNEE_ORDER: tuple[str, ...] = ("interior_maximum", "half_slope")
 # (slower, faster) objectives: InfoSD predicts `P*_slower / P*_faster = c_faster / c_slower`.
 KNEE_PAIRS: tuple[tuple[str, str], ...] = (("mlm_15", "ar"), ("mdm", "ar"), ("mdm", "mlm_15"))
 
@@ -1485,6 +1500,93 @@ def two_segment_elbow(log_p: Sequence[float], y: Sequence[float]) -> dict[str, A
     }
 
 
+def _smooth_hinge_basis(log_p: np.ndarray, center: Any, width: Any) -> np.ndarray:
+    """Columns `[1, x - x0, w softplus((x - x0) / w)]` of `y = level + slope_max (x - x0) + bend w softplus(.)`:
+    the slope falls from `slope_max` (small `P`) to `slope_max + bend` through a logistic of width `w` at `x0`."""
+    d = log_p - center
+    return np.stack([np.ones_like(d), d, width * np.logaddexp(0.0, d / width)], axis=-1)
+
+
+def _smooth_hinge_scan(log_p: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Scanned `(centers, widths)` with the least-squares solver and the residual maker at each."""
+    widths = np.geomspace(HALF_SLOPE_MIN_WIDTH, 0.5 * (log_p[-1] - log_p[0]), HALF_SLOPE_WIDTHS)
+    centers, widths = (a.ravel() for a in np.meshgrid(np.linspace(log_p[0], log_p[-1], HALF_SLOPE_CENTERS), widths))
+    design = _smooth_hinge_basis(log_p[None, :], centers[:, None], widths[:, None])
+    solver = np.linalg.pinv(design)
+    return centers, widths, solver, np.eye(log_p.size)[None] - design @ solver
+
+
+def _half_slope_reading(log_p: np.ndarray, center: float, width: float, coef: Sequence[float]) -> dict[str, Any]:
+    """Half-slope capacity of one fitted smooth hinge, or why it has none (`position`)."""
+    _, slope_max, bend = (float(c) for c in coef)
+    slope_end = slope_max + bend
+    out: dict[str, Any] = {
+        "position": "inside_grid",
+        "p": None,
+        "max_slope_per_decade": slope_max * math.log(10.0),
+        "end_slope_per_decade": slope_end * math.log(10.0),
+        "transition_center_p": float(math.exp(center)),
+        "transition_width_efolds": float(width),
+        "max_slope_observed_fraction": None,
+    }
+    if slope_max <= 0.0 or bend >= 0.0:  # never rising, or the slope is largest at the grid's upper edge
+        return {**out, "position": "no_slope_maximum"}
+    observed = 1.0 + (bend / slope_max) / (1.0 + math.exp(-(float(log_p[0]) - center) / width))
+    out["max_slope_observed_fraction"] = observed
+    if observed < HALF_SLOPE_OBSERVED_FRACTION:  # the slope is still rising towards small P, as on a parabola
+        return {**out, "position": "max_slope_not_observed"}
+    if slope_end >= 0.5 * slope_max:
+        return {**out, "position": "slope_never_halves"}
+    share = slope_max / (-2.0 * bend)  # share of the transition after which the slope is half its maximum
+    log_half = center + width * math.log(share / (1.0 - share))
+    if log_half > log_p[-1]:
+        return {**out, "position": "above_largest_capacity"}
+    if log_half < log_p[0]:
+        return {**out, "position": "below_smallest_capacity"}
+    return {**out, "p": float(math.exp(log_half))}
+
+
+def half_slope_capacity(log_p: Sequence[float], y: Sequence[float]) -> dict[str, Any] | None:
+    """Capacity at which the slope of a smooth-hinge fit has fallen to half its maximum; None below six capacities.
+
+    The fit is `y = level + slope_max (x - x0) + bend w softplus((x - x0) / w)` in `x = log P`: a rise at
+    `slope_max`, then a logistic transition of width `w` (e-folds of `P`) at `x0` to a free end slope
+    (a plateau, a turnover, or a slower rise); `w -> 0` is the two-segment fit. The knee is where the slope
+    equals `slope_max / 2`. It depends on the curve only, so it moves one-for-one with a horizontal shift
+    and is unchanged by rescaling the gain; for a plateau it is `x0`.
+
+    `p` is None, with the reason in `position`, when the fitted slope has no maximum to halve
+    (`no_slope_maximum`: the slope is largest at the grid's upper edge or the curve never rises), when the
+    grid's smallest capacity shows less than `HALF_SLOPE_OBSERVED_FRACTION` of `slope_max`
+    (`max_slope_not_observed`: the slope keeps rising towards small `P`, as on a parabola, which has a vertex
+    but no maximum slope), when the slope never halves, or when the knee falls outside the grid.
+    """
+    x, v = np.asarray(log_p, dtype=np.float64), np.asarray(y, dtype=np.float64)
+    if x.size < HALF_SLOPE_MIN_CAPACITIES:
+        return None
+    centers, widths, _, residual_maker = _smooth_hinge_scan(x)
+    k = int(np.argmin(np.einsum("n,gnm,m->g", v, residual_maker, v)))
+
+    def _fit(theta: Sequence[float]) -> tuple[np.ndarray, np.ndarray]:
+        basis = _smooth_hinge_basis(x, float(theta[0]), math.exp(float(theta[1])))
+        coef = np.linalg.lstsq(basis, v, rcond=None)[0]
+        return coef, v - basis @ coef
+
+    polished = least_squares(
+        lambda theta: _fit(theta)[1],
+        [centers[k], math.log(widths[k])],
+        bounds=([x[0], math.log(0.1 * HALF_SLOPE_MIN_WIDTH)], [x[-1], math.log(widths.max())]),
+        xtol=1.0e-15,
+        ftol=1.0e-15,
+        gtol=1.0e-15,
+    ).x
+    coef, residual = _fit(polished)
+    return {
+        **_half_slope_reading(x, float(polished[0]), math.exp(float(polished[1])), coef),
+        "rss": float(residual @ residual),
+    }
+
+
 def bootstrap_knees(
     log_p: Sequence[float],
     seed_values: Sequence[Sequence[float]],
@@ -1492,10 +1594,11 @@ def bootstrap_knees(
     n_draws: int,
     rng: np.random.Generator,
 ) -> dict[str, Any]:
-    """Seed bootstrap of both knees: every capacity's seeds are resampled with replacement and averaged.
+    """Seed bootstrap of the knees: every capacity's seeds are resampled with replacement and averaged.
 
     A capacity with one seed contributes no variation, so the intervals reflect seed noise only where
-    replicate seeds exist (`n_capacities_with_replicate_seeds`).
+    replicate seeds exist (`n_capacities_with_replicate_seeds`). Half-slope draws use the scan without the
+    final polish, which resolves `P` to about a tenth.
     """
     x = np.asarray(log_p, dtype=np.float64)
     curves = np.stack(
@@ -1512,11 +1615,21 @@ def bootstrap_knees(
         "n_capacities_with_replicate_seeds": sum(len(v) > 1 for v in seed_values),
         "interior_maximum": {"fraction_of_draws": len(maxima) / float(n_draws), "p_interval_95": _interval(maxima)},
         "elbow": None,
+        "half_slope": None,
     }
     if x.size >= 4:
         grid, _, residual_maker = _elbow_design(x)
         best = np.argmin(np.einsum("dn,gnm,dm->dg", curves, residual_maker, curves), axis=1)
         out["elbow"] = {"p_interval_95": _interval(np.exp(grid[best]))}
+    if x.size >= HALF_SLOPE_MIN_CAPACITIES:
+        centers, widths, solver, residual_maker = _smooth_hinge_scan(x)
+        best = np.argmin(np.einsum("dn,gnm,dm->dg", curves, residual_maker, curves), axis=1)
+        halves = [
+            p
+            for p in (_half_slope_reading(x, centers[k], widths[k], solver[k] @ row)["p"] for k, row in zip(best, curves))
+            if p is not None
+        ]
+        out["half_slope"] = {"fraction_of_draws": len(halves) / float(n_draws), "p_interval_95": _interval(halves)}
     return out
 
 
@@ -1640,6 +1753,7 @@ def _knees(rows: Sequence[Mapping[str, Any]], *, n_draws: int, rng: np.random.Ge
         "n_capacities": len(rows),
         "interior_maximum": interior_maximum(log_p, gain) if enough else None,
         "elbow": two_segment_elbow(log_p, gain),
+        "half_slope": half_slope_capacity(log_p, gain),
         "bootstrap": bootstrap_knees(log_p, [r["delta_h_reuse_by_seed"] for r in rows], n_draws=n_draws, rng=rng) if enough else None,
     }
 
@@ -1811,7 +1925,8 @@ def _reading(result: Mapping[str, Any]) -> list[str]:
     """Plain-language reading of the numbers above; it describes and concludes nothing beyond them."""
     lines = [
         f"{result['inputs']['n_receipts_complete']} complete and {result['inputs']['n_receipts_running']} running "
-        "receipts; a knee is read from an epoch once three capacities (interior maximum) or four (elbow) exist."
+        "receipts; a knee is read from an epoch once three capacities (interior maximum), four (elbow) or six "
+        "(half slope) exist."
     ]
     for corpus_key, corpus in result["corpora"].items():
         for objective, block in corpus["objectives"].items():
@@ -1840,37 +1955,58 @@ def _reading(result: Mapping[str, Any]) -> list[str]:
                     f"{elbow['slope_above_per_decade']:+.3f} bits/res per decade"
                     + (" (smooth curvature: the elbow follows the grid centre, not the knee)." if elbow["smooth_curvature"] else ".")
                 )
+            half = knee["half_slope"]
+            if half is not None and half["p"] is not None:
+                interval = knee["bootstrap"]["half_slope"]["p_interval_95"]
+                head += f" Half-slope capacity P = {_format_p(half['p'])}" + (
+                    f" (seed bootstrap {_format_p(interval[0])} to {_format_p(interval[1])})." if interval else "."
+                )
+            elif half is not None:
+                head += f" No half-slope capacity ({half['position']})."
             first = block["regimes"]["first_epoch_with_interior_maximum"]
             head += f" First epoch with an interior maximum: {first if first is not None else 'none yet'}."
             lines.append(head)
         for epoch in reversed(list(corpus["alignment"])):
-            shown = False
-            for estimator, table in corpus["alignment"][epoch].items():
+            tables = corpus["alignment"][epoch]
+            combined = tables[COMBINED_KNEE]
+            if combined["spread_raw_p"] is None:
+                continue
+            used = combined["estimator_used"]
+            knees = ", ".join(f"{o} {_format_p(p)} by {used[o]}" for o, p in combined["knee_p"].items())
+            lines.append(
+                f"{corpus_key}, epoch {epoch}, alignment: knees ({knees}) span {combined['spread_raw_p']:.1f}x in raw P."
+                + (
+                    " The estimators are mixed: on one curve the interior maximum lies above the half-slope capacity,"
+                    " so part of this spread is the estimators' offset; compare the half_slope row."
+                    if len(set(used.values())) > 1
+                    else ""
+                )
+            )
+            for source, entry in combined["by_supply_source"].items():
+                if len(entry["c_times_knee_p_bits"]) < 2:
+                    continue
+                spread = entry["spread_c_times_knee_p"]
+                lines.append(
+                    f"  {source}: "
+                    + (
+                        f"{spread:.1f}x in c(t) P."
+                        if spread is not None
+                        else "zero supply measured for an objective, so no finite spread."
+                    )
+                )
+            for estimator in KNEE_ESTIMATORS:
+                table = tables[estimator]
                 if table["spread_raw_p"] is None:
                     continue
-                shown = True
                 knees = ", ".join(f"{o} {_format_p(p)}" for o, p in table["knee_p"].items())
                 smooth = estimator == "elbow" and any(
                     corpus["objectives"][o]["knees"][epoch]["elbow"]["smooth_curvature"] for o in table["knee_p"]
                 )
                 lines.append(
-                    f"{corpus_key}, epoch {epoch}, {estimator}: knees ({knees}) span {table['spread_raw_p']:.1f}x in raw P"
+                    f"{corpus_key}, epoch {epoch}, {estimator} alone: knees ({knees}) span {table['spread_raw_p']:.1f}x in raw P"
                     + (" (smooth curvature: these elbows follow the grid centre)." if smooth else ".")
                 )
-                for source, entry in table["by_supply_source"].items():
-                    if len(entry["c_times_knee_p_bits"]) < 2:
-                        continue
-                    spread = entry["spread_c_times_knee_p"]
-                    lines.append(
-                        f"  {source}: "
-                        + (
-                            f"{spread:.1f}x in c(t) P."
-                            if spread is not None
-                            else "zero supply measured for an objective, so no finite spread."
-                        )
-                    )
-            if shown:
-                break
+            break
         demand = corpus["demand"]
         if demand["K_reuse_published_bits"] is not None and demand["corpus_cap_bits"]:
             cap, law = max(demand["corpus_cap_bits"].values()), demand["K_reuse_published_bits"]
@@ -1892,7 +2028,8 @@ def analyze_knee_sweep(
     """Analyse whatever receipts exist under `out_dir` (complete and running); nothing here refuses.
 
     Per corpus and objective: seed-mean curves against `P` at every trajectory epoch; the knee of
-    `delta_h_reuse` in `log P` by `interior_maximum` and `two_segment_elbow` with seed-bootstrap intervals;
+    `delta_h_reuse` in `log P` by `interior_maximum`, `half_slope_capacity` and `two_segment_elbow` with
+    seed-bootstrap intervals;
     the two regimes (elbows before the first epoch with an interior maximum, maxima from then on);
     `E_gen`, `E_mem`, `W` and the trajectory turnover per capacity. Supply constants from three sources:
     (i) the earlier random-pool receipts under `receipts_root`, (ii) in-sweep, (iii) this trainer's
@@ -1902,7 +2039,8 @@ def analyze_knee_sweep(
     (`individual_bits_per_param`; `L_T` is the uncalibrated loss the model achieves on its training set,
     `L_H_cal` what those residues cost without memorizing them) it counts only bits that do not transfer to
     held-out homologs, a lower bound on `c(t)`; its maximum over capacities enters the alignment. Knees are
-    aligned per epoch across objectives against every source.
+    aligned per epoch across objectives against every source, for each estimator alone and for the combined
+    statistic (`COMBINED_KNEE`), which records the estimator used per objective.
     """
     receipts = load_knee_receipts(out_dir)
     rng = np.random.default_rng(int(bootstrap_seed))
@@ -1937,14 +2075,25 @@ def analyze_knee_sweep(
             }
             caps_latest.update(caps)
             sources = _supply_sources(epoch, prior=prior, pool=pool, objectives=objectives)
-            alignment[key] = {}
-            for estimator in ("elbow", "interior_maximum"):
-                knee_p = {
+            found = {
+                estimator: {
                     o: block["knees"][key][estimator]["p"]
                     for o, block in objectives.items()
                     if key in block["knees"] and block["knees"][key][estimator] and block["knees"][key][estimator]["p"] is not None
                 }
-                alignment[key][estimator] = _alignment(knee_p, sources, corpus_cap_bits=caps, k_reuse_published_bits=k_reuse)
+                for estimator in KNEE_ESTIMATORS
+            }
+            used = {
+                o: next(e for e in COMBINED_KNEE_ORDER if o in found[e])
+                for o in objectives
+                if any(o in found[e] for e in COMBINED_KNEE_ORDER)
+            }
+            found[COMBINED_KNEE] = {o: found[estimator][o] for o, estimator in used.items()}
+            alignment[key] = {
+                estimator: _alignment(knee_p, sources, corpus_cap_bits=caps, k_reuse_published_bits=k_reuse)
+                for estimator, knee_p in found.items()
+            }
+            alignment[key][COMBINED_KNEE]["estimator_used"] = used
 
         contrast = None
         reference = _mlm_reference_curve(reference_dir, m) if reference_dir.is_dir() else []
@@ -1993,6 +2142,13 @@ def analyze_knee_sweep(
         "definitions": {
             "knee_axis": "n_params_total; knees are read from delta_h_reuse = log2(20) - L_H_cal",
             "turnover_min_drop_bits": TURNOVER_MIN_DROP_BITS,
+            "half_slope": (
+                "capacity at which the slope of a smooth-hinge fit in log P has fallen to half its maximum; reported "
+                f"when the smallest capacity shows at least {HALF_SLOPE_OBSERVED_FRACTION} of that maximum"
+            ),
+            "alignment_statistic": (
+                f"{COMBINED_KNEE}: per objective the interior maximum where one exists, else the half-slope capacity"
+            ),
             "E_gen_peak_fraction": E_GEN_PEAK_FRACTION,
             "E_mem_individual_bits": E_MEM_INDIVIDUAL_BITS,
             "level_comparability": (

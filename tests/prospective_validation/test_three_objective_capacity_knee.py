@@ -379,8 +379,57 @@ def test_knee_estimators_on_curves_with_and_without_an_interior_maximum() -> Non
     assert epochs["epoch_of_peak_reuse"] == 14 and epochs["reuse_turned_over"]
 
 
+def _smooth_hinge_curve(p: np.ndarray, knee_p: float, *, width: float, end_slope: float = 0.0) -> np.ndarray:
+    """A rise at 0.05 bits/res per e-fold that bends over `width` e-folds at `knee_p` to `end_slope`."""
+    u = np.log(p) - math.log(knee_p)
+    return 0.35 + 0.05 * u - (0.05 - end_slope) * width * np.logaddexp(0.0, u / width)
+
+
+def test_half_slope_capacity_moves_one_for_one_with_a_horizontal_shift() -> None:
+    log_p = np.log(GRID_P)
+    shifts = (1.0, 2.0, 3.7, 8.0)
+
+    # A smooth saturating curve has no interior maximum; its half-slope capacity is the centre of the bend.
+    saturating = [_smooth_hinge_curve(GRID_P, 2.5e6 * s, width=1.0) for s in shifts]
+    half = [knee.half_slope_capacity(log_p, y) for y in saturating]
+    assert all(h["position"] == "inside_grid" and h["max_slope_observed_fraction"] > 0.95 for h in half)
+    assert [h["p"] for h in half] == pytest.approx([2.5e6 * s for s in shifts], rel=1e-6)
+    assert all(knee.interior_maximum(log_p, y)["p"] is None for y in saturating)
+    assert knee.half_slope_capacity(log_p, 3.0 * saturating[0] + 0.1)["p"] == pytest.approx(2.5e6, rel=1e-6)  # gain rescaled
+    elbows = [knee.two_segment_elbow(log_p, y)["p"] for y in saturating]  # the two-segment breakpoint lags the shift
+    assert math.log(elbows[-1] / elbows[0]) < math.log(8.0) - 0.5
+
+    # A smooth turnover (end slope -3 times the rise): the slope halves a fixed 7^-0.7 below the centre of the
+    # bend wherever the curve sits, and the interior maximum lies above it, here by about 1.7x.
+    turnover = [_smooth_hinge_curve(GRID_P, 2.5e6 * s, width=0.7, end_slope=-0.15) for s in shifts]
+    half = [knee.half_slope_capacity(log_p, y)["p"] for y in turnover]
+    assert half == pytest.approx([2.5e6 * s * 7.0**-0.7 for s in shifts], rel=1e-6)
+    tops = [knee.interior_maximum(log_p, y)["p"] for y in turnover]
+    assert all(1.4 < top / h < 2.0 for top, h in zip(tops, half))
+
+    # A parabola has a vertex but no maximum slope: no half-slope capacity is reported, and its knee is the
+    # interior maximum, which moves one-for-one.
+    for vertex in (0.5e6, 3.0e6, 30.0e6, 600.0e6):
+        none = knee.half_slope_capacity(log_p, _turnover_curve(GRID_P, vertex))
+        assert none["p"] is None and none["position"] == "max_slope_not_observed" and none["max_slope_observed_fraction"] < 0.8
+    vertices = [knee.interior_maximum(log_p, _turnover_curve(GRID_P, 3.0e6 * s))["p"] for s in (1.0, 2.0, 3.7)]
+    assert vertices == pytest.approx([3.0e6, 6.0e6, 11.1e6], rel=1e-9)
+
+    assert knee.half_slope_capacity(log_p, _saturating_curve(GRID_P, 1.5e6))["p"] == pytest.approx(1.5e6, rel=1e-6)  # a kink
+    assert knee.half_slope_capacity(log_p, 0.3 + 0.03 * np.log10(GRID_P))["p"] is None  # log-linear: nothing to halve
+    assert knee.half_slope_capacity(log_p[:5], saturating[0][:5]) is None
+
+    seeds = [[v - 0.003, v + 0.003] for v in _smooth_hinge_curve(GRID_P, 2.5e6, width=0.8)]
+    boot = knee.bootstrap_knees(log_p, seeds, n_draws=400, rng=np.random.default_rng(0))["half_slope"]
+    assert boot["p_interval_95"][0] < 2.5e6 < boot["p_interval_95"][1] and boot["fraction_of_draws"] > 0.8
+
+
 def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) -> None:
-    """Three objectives whose knees sit at `K / c`: raw knees spread 15x, `c(t) P*` does not."""
+    """Three objectives whose knees sit at `K / c`: raw knees spread 15x, `c(t) P*` does not.
+
+    Epoch 14: every curve is capacity-limited (rise, then plateau). Epoch 40: every curve has turned over.
+    Epoch 60: `ar` has turned over while the masked objectives saturate smoothly, so the estimators mix.
+    """
     supply = {"ar": 3.0, "mlm_15": 0.6, "mdm": 0.2}
     knee_p = {o: 3.0e6 / c for o, c in supply.items()}  # 1M, 5M, 15M
     scales = ["0.1m", "0.5m", "2m", "8m", "35m", "150m"]
@@ -400,7 +449,10 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
 
     def _point(objective: str, p: float, epoch: int, offset: float) -> dict:
         early = epoch < 40
-        reuse = float((_saturating_curve if early else _turnover_curve)(np.asarray(p), knee_p[objective])) + offset
+        if epoch == 60 and objective != "ar":
+            reuse = float(_smooth_hinge_curve(np.asarray(p), knee_p[objective], width=0.5)) + offset
+        else:
+            reuse = float((_saturating_curve if early else _turnover_curve)(np.asarray(p), knee_p[objective])) + offset
         individual = 0.02 if early else 0.05 + (0.10 if p > knee_p[objective] else 0.0)
         l_h = LOG2_20 - reuse
         return {
@@ -422,7 +474,7 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
                     {"objective": objective, "scale_id": scale_id, "seed": seed},
                     natural,
                     p,
-                    [_point(objective, p, epoch, offset) for epoch in ((14,) if partial else (14, 40))],
+                    [_point(objective, p, epoch, offset) for epoch in ((14,) if partial else (14, 40, 60))],
                 )
         for scale_id, zero in (("2m", False), ("8m", objective == "mdm")):  # the 8m pool measured no MDM memorization
             c = 0.0 if zero else supply[objective]
@@ -432,7 +484,7 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
                 {"objective": objective, "scale_id": scale_id, "seed": 1},
                 {"kind": knee.CORPUS_RANDOM_POOL, "realized_d_tokens": 3_200_000},
                 2.0e6,
-                [{"epoch": e, "c_tot_t": c, "c_core_t": c, "L_T": 4.0} for e in (14, 40)],
+                [{"epoch": e, "c_tot_t": c, "c_core_t": c, "L_T": 4.0} for e in (14, 40, 60)],
             )
 
     root = tmp_path / "checkout"
@@ -474,15 +526,23 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
         assert [r["n_seeds"] for r in block["curves"]["14"]] == [2] * 6 and [r["n_seeds"] for r in block["curves"]["40"]] == [2, 2, 2, 2, 1, 1]
         assert block["knees"]["14"]["interior_maximum"]["position"] == "none_up_to_largest_capacity"
         assert block["knees"]["14"]["elbow"]["p"] == pytest.approx(knee_p[objective], rel=0.03)
+        assert block["knees"]["14"]["half_slope"]["p"] == pytest.approx(knee_p[objective], rel=0.01)
+        assert block["knees"]["40"]["half_slope"]["position"] == "max_slope_not_observed"  # a parabola: its knee is the vertex
         assert block["regimes"]["first_epoch_with_interior_maximum"] == 40
-        assert list(block["regimes"]["capacity_limited_elbow_p"]) == ["14"] and list(block["regimes"]["over_capacity_maximum_p"]) == ["40"]
+        assert list(block["regimes"]["capacity_limited_elbow_p"]) == ["14"]
+        assert list(block["regimes"]["over_capacity_maximum_p"]) == (["40", "60"] if objective == "ar" else ["40"])
         assert block["capacities"]["150m"]["E_mem"] is not None and block["capacities"]["0.1m"]["E_mem"] is None
         row = block["curves"]["40"][-1]  # in-sweep supply: D [.]_+ / P with both references
         assert row["individual_bits_per_param"] == pytest.approx(12e6 * 0.18 / 150e6)  # L_H_cal against the raw L_T
         assert row["saved_traffic_bits_per_param"] == pytest.approx(12e6 * (LOG2_20 - row["L_T"]) / 150e6)
         assert row["burial_r2"] == pytest.approx(0.2) and row["contact_p_at_l5"] is None
 
-    late = corpus["alignment"]["40"]["interior_maximum"]
+    late = corpus["alignment"]["40"]["interior_maximum_else_half_slope"]  # the alignment statistic
+    assert late["estimator_used"] == dict.fromkeys(knee.OBJECTIVES, "interior_maximum")
+    assert late["knee_p"] == corpus["alignment"]["40"]["interior_maximum"]["knee_p"]
+    early = corpus["alignment"]["14"]["interior_maximum_else_half_slope"]  # before any turnover: half-slope capacities
+    assert early["estimator_used"] == dict.fromkeys(knee.OBJECTIVES, "half_slope")
+    assert early["knee_ratio"] == pytest.approx({"mlm_15/ar": 5.0, "mdm/ar": 15.0, "mdm/mlm_15": 3.0}, rel=0.02)
     # The two largest capacities rest on one seed at epoch 40, which moves the fitted vertices by a few percent.
     assert late["knee_ratio"] == pytest.approx({"mlm_15/ar": 5.0, "mdm/ar": 15.0, "mdm/mlm_15": 3.0}, rel=0.05)
     assert late["spread_raw_p"] == pytest.approx(15.0, rel=0.05)
@@ -504,7 +564,13 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     assert contrast["epoch"] == 14 and contrast["reference"]["d_tokens"] == 64_000_000 and contrast["this_sweep"]["d_tokens"] == 12_000_000
     assert contrast["reference"]["elbow"]["slope_above_per_decade"] == pytest.approx(0.04)
     assert contrast["this_sweep"]["elbow"]["p"] == pytest.approx(knee_p["mlm_15"], rel=0.03)
+    mixed = corpus["alignment"]["60"]["interior_maximum_else_half_slope"]  # the latest epoch, which the reading reports
+    assert mixed["estimator_used"] == {"ar": "interior_maximum", "mlm_15": "half_slope", "mdm": "half_slope"}
+    assert mixed["knee_ratio"] == pytest.approx({"mlm_15/ar": 5.0, "mdm/ar": 15.0, "mdm/mlm_15": 3.0}, rel=0.1)
+    assert sorted(corpus["alignment"]["60"]["half_slope"]["knee_p"]) == ["mdm", "mlm_15"]  # `ar` is a parabola here
     reading = "\n".join(result["reading"])
-    assert "interior_maximum: knees (ar 1M, mlm_15 5.02M, mdm 15.3M) span 15.3x in raw P." in reading
-    assert "random_pool/2m/epoch_40: 1.0x in c(t) P" in reading and "zero supply measured" in reading
-    assert "elbow: knees (ar 3.97M, mlm_15 3.97M, mdm 3.97M) span 1.0x in raw P (smooth curvature" in reading
+    assert "m512, epoch 60, alignment: knees (ar 1M by interior_maximum, mlm_15 " in reading
+    assert "by half_slope) span" in reading and "The estimators are mixed" in reading
+    assert "random_pool/2m/epoch_60: 1." in reading and "zero supply measured" in reading
+    assert "elbow alone" in reading and "(smooth curvature: these elbows follow the grid centre)" in reading
+    assert "m512 ar, epoch 60" in reading and "No half-slope capacity (max_slope_not_observed)" in reading
