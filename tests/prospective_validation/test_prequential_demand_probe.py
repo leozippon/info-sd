@@ -31,6 +31,9 @@ from src.infosd.prospective_validation.demand_supply_matrix import (
     enforce_prospective_phase_and_blind_gate,
 )
 from src.infosd.prospective_validation.prequential_demand_probe import (
+    CONTAMINATED_FAMILY_UNITS_NOTE,
+    DEMAND_AXIS_NOTE,
+    RELABELLING_IS_INVALID_NOTE,
     PROBE_ANALYSIS_SCHEMA,
     PROBE_FAMILY_COUNT_NOTE,
     PROBE_INTERMEDIATE_EVAL_DRAWS,
@@ -555,28 +558,44 @@ def test_block_prequential_estimate_is_the_area_above_the_final_level_and_ignore
             prequential_demand.estimate_block_prequential_demand(bad_tokens, bad_levels, reference_level=4.2)
 
 
-def test_probe_analysis_reads_the_published_law_against_the_corpora_it_was_calibrated_on(tmp_path: Path) -> None:
-    """The refutation that needs no estimator: the law at each calibration corpus's own M against that corpus's raw
-    size. The sizes come from the sealed receipt the frozen prediction cites, and only when its digest matches."""
+def test_probe_analysis_reads_the_published_demand_against_the_corpora_it_was_calibrated_on(tmp_path: Path) -> None:
+    """The refutation that needs no estimator: the demand reported for each calibration corpus against that
+    corpus's raw size, with the law at the same family count beside it. The reported values are the basis; the law
+    is the slope through the outer arms, so it reproduces those and owes the middle one nothing."""
     m_tiers = (512, 1024, 2048, 4096, 8192)
     probe = tmp_path / "probe"
     for m_val in m_tiers:
         for seed, b in ((20261209, 0.0495), (20261219, 0.05), (20261229, 0.0505)):
             _write_synthetic_run(probe, m_val, "50m", seed, 50_000_000, lambda s, b=b: 4.2 - b * math.log(s))
 
-    # A corpus receipt in the shape of the flagship's, whose smallest corpus the law cannot possibly describe
+    # A source receipt in the shape of the flagship's: a shared term, a family term per arm, and the full corpus
+    shared, full_reported = 4.0e6, 2.868e8
+    arms = {500: (2.0e6, 800_000), 2_000: (2.0e7, 5_000_000)}
     corpus_json = tmp_path / "calibration_corpus.json"
     corpus_json.write_text(
         json.dumps(
             {
+                "superfamily_demand_extrapolation": {"K_univ_bits": shared, "K_useful_full_bits": full_reported},
                 "stage1c_expanded_zero_leakage_corpus": {
                     "m_full_effective_families": 40_000,
                     "full_total_tokens": 400_000_000,
-                    "nested_subsets": {
-                        "M500": {"n_families": 500, "total_tokens": 800_000},
-                        "M2000": {"n_families": 2_000, "total_tokens": 5_000_000},
+                    "family_breakdown": {
+                        "cath_h_superfamilies": 2_000,
+                        "pfam_interpro_substantive_families": 30_000,
+                        "novel_omg_substantive_groups": 8_000,
+                        "stratified_dark_clusters": 3_000_000,
                     },
-                }
+                },
+                "eq4b_optimal_sizing": {
+                    "c_eff_at_E_star_bpp": 0.8,
+                    "B_ext_bits": 0.0,
+                    "P_core_star_realized": 50_000_000,
+                    "P_core_star_analytical": 50_400_000.0,
+                },
+                "stage2_subset_saturation_rows": [
+                    {"m_superfamilies": m, "k_spec_subset_bits": spec, "subset_tokens": tokens}
+                    for m, (spec, tokens) in arms.items()
+                ],
             }
         ),
         encoding="utf-8",
@@ -596,29 +615,116 @@ def test_probe_analysis_reads_the_published_law_against_the_corpora_it_was_calib
     doc = analyze_prequential_demand_probe(
         probe, tmp_path / "analysis.json", frozen_demand_json=frozen_json, published_corpus_json=corpus_json
     )
-    own = doc["total_code"]["published_law_against_its_own_corpora"]
+    own = doc["total_code"]["published_demand_against_its_own_corpora"]
     assert own["source_sha256"] == sha256_file(corpus_json) and own["note"] == PUBLISHED_CORPUS_CROSSING_NOTE
+    assert (own["basis"], own["shared_term_bits"]) == ("reported", shared)
     assert set(own["by_corpus"]) == {"500", "2000", "40000"}
+    # The exponent is the slope through the outer arms, which is what `determined_by_arms` records
+    assert own["law"]["determined_by_arms"] == [500, 2_000]
+
+    expected = {m: shared + spec for m, (spec, _) in arms.items()} | {40_000: full_reported}
     for m_val, residues in ((500, 800_000), (2_000, 5_000_000), (40_000, 400_000_000)):
         row = own["by_corpus"][str(m_val)]
         raw = residues * math.log2(20.0)
-        # The law is read at the families the corpus holds, not at a nearby tier of the published table
-        assert row["K_reuse_bits"] == pytest.approx(k_shared + a_bits * m_val**alpha)
+        # Reported is the basis; the law at the same family count sits beside it and may disagree
+        assert row["K_reuse_reported_bits"] == pytest.approx(expected[m_val])
+        assert row["K_reuse_law_bits"] == pytest.approx(k_shared + a_bits * m_val**alpha)
         assert (row["residues"], row["raw_size_bits"]) == (residues, pytest.approx(raw))
-        assert row["K_reuse_over_raw_size"] == pytest.approx(row["K_reuse_bits"] / raw)
-        assert row["K_shared_over_raw_size"] == pytest.approx(k_shared / raw)
-        assert row["exceeds_raw_size"] is (row["K_reuse_bits"] > raw)
-    # Both small corpora are crossed, the smallest by the M-independent term on its own; the largest is not
+        assert row["K_reuse_reported_over_raw_size"] == pytest.approx(expected[m_val] / raw)
+        assert row["K_reuse_law_over_raw_size"] == pytest.approx(row["K_reuse_law_bits"] / raw)
+        assert row["shared_term_over_raw_size"] == pytest.approx(shared / raw)
+        assert row["exceeds_raw_size"] is (expected[m_val] > raw)
+    for m_val in arms:
+        residual = own["law"]["law_residual_at_arms"][str(m_val)]
+        assert residual == pytest.approx(own["by_corpus"][str(m_val)]["K_reuse_law_bits"] / expected[m_val] - 1.0)
+    # Both arms are crossed, the smaller by the shared term on its own; the full corpus is not crossed
     assert own["by_corpus"]["500"]["exceeds_raw_size"] and own["by_corpus"]["2000"]["exceeds_raw_size"]
-    assert own["by_corpus"]["500"]["K_shared_over_raw_size"] > 1.0
-    assert own["by_corpus"]["2000"]["K_shared_over_raw_size"] < 1.0
+    assert own["by_corpus"]["500"]["shared_term_over_raw_size"] > 1.0
+    assert own["by_corpus"]["2000"]["shared_term_over_raw_size"] < 1.0
     assert not own["by_corpus"]["40000"]["exceeds_raw_size"]
     assert any("exceeds the raw size of the corpora it was calibrated on" in line for line in doc["reading"])
-    assert any("K_shared already exceeds it on its own" in line for line in doc["reading"])
+    assert any("shared term alone" in line for line in doc["reading"])
+
+    # Sizing: a numerator bounded above by the corpus and not bounded below by anything measured, so no span
+    sizing = own["sizing_numerator"]
+    assert (sizing["m_superfamilies"], sizing["published_bits"]) == (40_000, pytest.approx(full_reported))
+    assert sizing["raw_size_ceiling_bits"] == pytest.approx(400_000_000 * math.log2(20.0))
+    assert sizing["ceiling_over_published"] == pytest.approx(sizing["raw_size_ceiling_bits"] / full_reported)
+    assert sizing["measured_lower_bound_bits"] is None and not sizing["published_is_a_code_length"]
+    assert "does not carry to a corpus of a different size" in sizing["lower_bound_unavailable_because"]
+
+    # The family count is the law's independent variable, so the output says what it is a count of: a fifth of
+    # this one is metagenomic groups, which are assemblies rather than families, and the law read on the
+    # remaining curated families is smaller. Dark clusters are not in the count and are reported apart.
+    prov = own["family_count_provenance"]
+    assert (prov["m_superfamilies"], prov["m_curated_families_only"]) == (40_000, 32_000)
+    assert prov["assembly_group_share_of_m"] == pytest.approx(0.2)
+    assert prov["components_not_counted"] == {"stratified_dark_clusters": 3_000_000}
+    assert prov["K_reuse_law_bits"] == pytest.approx(k_shared + a_bits * 40_000**alpha)
+    assert prov["K_reuse_law_at_curated_families_only_bits"] == pytest.approx(k_shared + a_bits * 32_000**alpha)
+    assert prov["K_reuse_law_at_curated_families_only_bits"] < prov["K_reuse_law_bits"]
+    # Whether the calibration arms carry the same groups is not in this receipt, and is not guessed at
+    assert prov["arms_contain_assembly_groups"] is None
+    # The argument that forecloses the cheap fix: the gain was measured over the mixed corpus, so relabelling
+    # the arms at their curated counts would correct one coordinate and leave the other wrong
+    assert "both coordinates" in prov["relabelling_is_invalid_because"]
+    assert prov["relabelling_is_invalid_because"] == RELABELLING_IS_INVALID_NOTE
+    # What the published model size becomes under the corrected count, flagged as no prediction
+    sizing = prov["published_sizing_read_at_each_count"]
+    assert (sizing["P_core_as_published_realized"], sizing["is_a_prediction"]) == (50_000_000, False)
+    assert sizing["P_core_as_published_analytical"] == 50_400_000.0
+    # The two bases are reported apart, so neither is quoted against the other by mistake
+    assert sizing["P_core_at_curated_families_only_realized_basis"] == round(
+        50_000_000 * sizing["ratio_curated_to_published"]
+    )
+    assert sizing["P_core_at_curated_families_only"] == round(
+        prov["K_reuse_law_at_curated_families_only_bits"] / 0.8
+    )
+    assert sizing["ratio_curated_to_published"] == pytest.approx(
+        prov["K_reuse_law_at_curated_families_only_bits"] / prov["K_reuse_law_bits"]
+    )
+    # The conclusion travels with the data, and its two halves are kept apart: family count is refuted here,
+    # data volume is a conjecture measured at one volume only, so it stays null rather than being asserted
+    axis = own["demand_axis"]
+    assert axis["family_count_carries_content"] is False
+    assert axis["data_volume_carries_content"] is None and axis["data_volumes_measured_here"] == 1
+    assert "three data volumes" in axis["data_volume_decided_by"]
+    # The ordering is the argument: what needs no family semantics is stated first and separately from what
+    # counts families, so the refutation visibly does not rest on how families were counted
+    clean = axis["refutations_without_family_semantics"]
+    assert set(clean) == {
+        "exceeds_the_raw_size_of_its_own_corpora",
+        "shared_term_alone_exceeds_two_of_them",
+        "exponent_is_a_two_point_slope_missing_its_third_point",
+    }
+    assert all("by_corpus" in v or "law." in v for v in clean.values())
+    dirty = axis["results_in_contaminated_family_units"]
+    assert dirty["family_count_effect"] == "by_scale.<size>.total_code.family_count_effect"
+    assert dirty["why"] == CONTAMINATED_FAMILY_UNITS_NOTE
+    # The clause that keeps the self-disclosure from being dropped as an awkward caveat
+    assert "both sides of the comparison are in the same" in CONTAMINATED_FAMILY_UNITS_NOTE
+    # And the clause refuting the rescue someone will attempt from the exponent barely moving
+    assert "is a two-point slope being scale-free" in DEMAND_AXIS_NOTE
+    assert axis["family_axis_retired_for_this_corpus"] is True and axis["note"] == DEMAND_AXIS_NOTE
+    # The clause that stops the positive half being strengthened ahead of the measurement
+    assert "is a conjecture and not a result" in DEMAND_AXIS_NOTE
+
+    # A breakdown whose known components do not account for the count is an error, not a partial reading
+    short = tmp_path / "short.json"
+    doc_json = json.loads(corpus_json.read_text(encoding="utf-8"))
+    doc_json["stage1c_expanded_zero_leakage_corpus"]["family_breakdown"]["novel_omg_substantive_groups"] = 7_999
+    short.write_text(json.dumps(doc_json), encoding="utf-8")
+    frozen["published_prior"]["source_sha256"] = sha256_file(short)
+    short_frozen = tmp_path / "short_frozen.json"
+    short_frozen.write_text(json.dumps(frozen), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="not the corpus's own family count"):
+        analyze_prequential_demand_probe(
+            probe, tmp_path / "short_out.json", frozen_demand_json=short_frozen, published_corpus_json=short
+        )
 
     # Without the receipt the crossing is not reported at all, rather than guessed at
     plain = analyze_prequential_demand_probe(probe, tmp_path / "plain.json", frozen_demand_json=frozen_json)
-    assert plain["total_code"]["published_law_against_its_own_corpora"] is None
+    assert plain["total_code"]["published_demand_against_its_own_corpora"] is None
     assert not any("calibrated on" in line for line in plain["reading"])
 
     # A receipt that is not the one the frozen prediction cites is refused, not read

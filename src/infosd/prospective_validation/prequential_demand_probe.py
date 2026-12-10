@@ -708,13 +708,80 @@ PROBE_TOTAL_CODE_NOTE: str = (
     "enough D therefore carries it past the raw size of the very corpus it claims to describe, which no "
     "description length can do, and `published_law_against_its_own_corpora` is where that happens."
 )
+# The family count is the independent variable of the whole demand law, so where it comes from is part of the
+# law. The sealed receipt breaks it down, and the components are not one kind of object: the corpus builder
+# groups metagenomic sequences by a prefix of the record id, which is the assembly the protein came from, and
+# counts those groups beside curated families. Such a group is not a protein family, so the count it
+# contributes is not a family count, and `M` is not measuring what the law says it measures.
+FAMILY_COUNT_CURATED_COMPONENTS: tuple[str, ...] = ("cath_h_superfamilies", "pfam_interpro_substantive_families")
+FAMILY_COUNT_ASSEMBLY_GROUP_COMPONENTS: tuple[str, ...] = ("novel_omg_substantive_groups",)
+RELABELLING_IS_INVALID_NOTE: str = (
+    "Once the assembly groups in each calibration arm are counted, the arms cannot simply be re-plotted at "
+    "their curated family counts. The contamination is not an error in the independent variable alone. Each "
+    "arm's gain was measured on a model trained on a corpus that contained the assembly groups' sequences, so "
+    "it is a gain over the mixed corpus and its curated part is not separable after the fact: both coordinates "
+    "of every arm are affected, not just the abscissa. Nor is there slack to absorb a correction, because "
+    "`alpha` and `A` are exactly the two-point slope through the outer arms and the law still misses the middle "
+    "arm, so the fit has no residual degrees of freedom. Re-fitting therefore requires new training runs on "
+    "curated-only subsets, not a re-analysis of these receipts, which hold three aggregate rows and no family "
+    "identifiers at all."
+)
+CONTAMINATED_FAMILY_UNITS_NOTE: str = (
+    "This result counts families, and the family counts of this corpus are not counts of families: about half "
+    "of each unit is a metagenomic assembly group. The tiers measured here are the same fixed-size bundles "
+    "built the way the law's own calibration arms were built, so both sides of the comparison are in the same "
+    "units and the comparison is internally consistent: a gap of three orders of magnitude between what the "
+    "law asserts and what is measured holds whatever those units denote. It is reported second, and labelled, "
+    "because unlike the refutations above it would change if the units were corrected."
+)
+DEMAND_AXIS_NOTE: str = (
+    "Family count demonstrably does not carry content, and data volume is the axis that could. These two "
+    "halves rest on very different evidence and must not be stated as one claim.\n"
+    "The negative half is settled, and the order it is stated in is part of the argument. Three results need "
+    "no family semantics at all and so cannot be touched by how families were counted "
+    "(`refutations_without_family_semantics`): the published demand exceeds the raw size of every corpus it "
+    "was calibrated on, which counts residues and involves no family notion; the M-independent shared term "
+    "alone exceeds two of those three corpora, which compares two numbers; and the exponent is exactly the "
+    "two-point slope through the outer arms while still missing the middle arm, which is arithmetic on the "
+    "receipt. Together those are a complete refutation, and none of them depends on the contamination.\n"
+    "Only then the result that does count families, labelled as such "
+    "(`results_in_contaminated_family_units`). Last, the axis itself is retired for this corpus: about half of "
+    "each calibration arm and a third of the full-corpus count are metagenomic assembly groups "
+    "(`family_count_provenance`), and the arms cannot be corrected by relabelling, because each arm's gain was "
+    "measured over the mixed corpus (`relabelling_is_invalid_because`). An exponent that barely moves when "
+    "both abscissae are divided by nearly the same factor is not a law surviving correction; it is a two-point "
+    "slope being scale-free, which is the same degeneracy that makes it meaningless.\n"
+    "The positive half is not established. Code length has been measured here at one data volume only, five "
+    "times over at fixed corpus size, so that data volume carries content is a conjecture and not a result. It "
+    "is decided by nested corpora at three data volumes scored on one reserved holdout no corpus trains on, "
+    "which has not run. Nothing in this receipt supports strengthening the positive half ahead of that "
+    "measurement, and `data_volume_carries_content` stays null until it is made."
+)
+FAMILY_COUNT_PROVENANCE_NOTE: str = (
+    "`M_full` is the sum of the annotated components of the corpus's family breakdown, and a third of it is "
+    "not families: `novel_omg_substantive_groups` counts metagenomic sequences grouped by a prefix of the "
+    "record id, which identifies the assembly a sequence came from rather than any protein family. A count of "
+    "assemblies does not belong on the same axis as a count of curated families, so `m_curated_families_only` "
+    "counts only the components that are curated (CATH H superfamilies and Pfam/InterPro families) and "
+    "`K_reuse_law_at_curated_families_only_bits` is the law read there. This "
+    "rescaling assumes the fitted `A` and `alpha` still hold, which they need not: the calibration arms were "
+    "drawn from the same mixed pool, so if they also contain assembly groups then the exponent is an "
+    "elasticity across a mixed population and refitting, not rescaling, is what is required. Whether they do "
+    "is not decidable from this receipt; it needs the arms' own family identifiers."
+)
 PUBLISHED_CORPUS_CROSSING_NOTE: str = (
-    "The published law `K_shared + A M^alpha` at the M of each corpus it was calibrated on, against that corpus's "
-    "raw size. This is the refutation that needs no estimator and no probe: a description length of a corpus cannot "
-    "exceed the residues the corpus holds, and on its own calibration corpora this one does. The corpus sizes come "
-    "from the sealed receipt the frozen prediction cites, read only and only when its digest is the one the frozen "
-    "prediction recorded; without that receipt the crossing is not reported, because the sizes are not in the "
-    "frozen prediction itself."
+    "The published demand for each corpus it was calibrated on, against that corpus's raw size. This is the "
+    "refutation that needs no estimator and no probe: a description length of a corpus cannot exceed the residues "
+    "the corpus holds, and on its own calibration corpora this one does. The basis is what the source reports for "
+    "each corpus, its shared term plus that corpus's own family term (`K_reuse_reported_bits`), because the crossing "
+    "is least arguable stated against the numbers the corpora were actually given; the law at the same family count "
+    "is printed beside it as `K_reuse_law_bits`. The two agree at the outer arms and differ at the middle one, and "
+    "`law.determined_by_arms` says why: the exponent and the coefficient are the slope through the outer two arms, "
+    "so the law reproduces those two exactly and was never fitted to the third (`law.law_residual_at_arms`). An "
+    "exponent fixed by two points is not evidence about a code length. The corpus sizes and the reported demands "
+    "come from the sealed receipt the frozen prediction cites, read only and only when its digest is the one the "
+    "frozen prediction recorded; without that receipt the crossing is not reported, because neither the sizes nor "
+    "the per-corpus demands are in the frozen prediction itself."
 )
 
 
@@ -856,14 +923,17 @@ def _total_code_over_m(
     }
 
 
-def _published_law_against_its_own_corpora(
+def _published_demand_against_its_own_corpora(
     demand: Mapping[str, Any], published_corpus_json: Path | str | None, bits_per_residue: float
 ) -> dict[str, Any] | None:
-    """`PUBLISHED_CORPUS_CROSSING_NOTE`: the law at each calibration corpus's own M against that corpus's raw size.
+    """`PUBLISHED_CORPUS_CROSSING_NOTE`: the published demand for each corpus it was calibrated on, against that
+    corpus's raw size.
 
-    The law is evaluated at the number of families the corpus actually holds, not at the nearest tier of
-    `K_reuse_by_m_bits`, so the comparison is the law against the data it was fitted to. `K_shared_over_raw_size`
-    is beside it because the M-independent term alone already crosses the smallest corpora.
+    The basis is what the source reports for each corpus, its own shared term plus its own family term
+    (`K_reuse_reported_bits`), because the crossing is least arguable stated against the numbers the corpora were
+    given. The law at the same family count is printed beside it (`K_reuse_law_bits`): the two agree at the outer
+    arms and not at the middle one, because the law's exponent is the slope between the outer two and was never
+    fitted to the third.
     """
     if published_corpus_json is None:
         return None
@@ -871,29 +941,172 @@ def _published_law_against_its_own_corpora(
     digest = sha256_file(path)
     if digest != str(prior["source_sha256"]):
         raise RuntimeError(f"{path} is not the receipt the published prior cites: its sha256 is {digest}")
-    corpus = json.loads(path.read_text(encoding="utf-8"))["stage1c_expanded_zero_leakage_corpus"]
+    source = json.loads(path.read_text(encoding="utf-8"))
+    extrapolation, corpus = source["superfamily_demand_extrapolation"], source["stage1c_expanded_zero_leakage_corpus"]
+    shared = float(extrapolation["K_univ_bits"])
     k_shared, a_bits, alpha = float(prior["K_shared_bits"]), float(prior["A_bits"]), float(prior["alpha"])
-    sizes = [(int(s["n_families"]), int(s["total_tokens"])) for s in corpus["nested_subsets"].values()]
-    sizes.append((int(corpus["m_full_effective_families"]), int(corpus["full_total_tokens"])))
+    rows = {int(r["m_superfamilies"]): r for r in source["stage2_subset_saturation_rows"]}
+    reported = {m: shared + float(r["k_spec_subset_bits"]) for m, r in rows.items()}
+    sizes = {m: int(r["subset_tokens"]) for m, r in rows.items()}
+    full_m = int(corpus["m_full_effective_families"])
+    reported[full_m] = float(extrapolation["K_useful_full_bits"])
+    sizes[full_m] = int(corpus["full_total_tokens"])
+
     by_corpus: dict[str, Any] = {}
-    for m_val, residues in sorted(sizes):
-        raw = float(residues) * float(bits_per_residue)
-        k_reuse = k_shared + a_bits * float(m_val) ** alpha
+    for m_val in sorted(sizes):
+        raw = float(sizes[m_val]) * float(bits_per_residue)
+        law = k_shared + a_bits * float(m_val) ** alpha
         by_corpus[str(m_val)] = {
             "m_superfamilies": m_val,
-            "residues": residues,
+            "residues": sizes[m_val],
             "raw_size_bits": raw,
-            "K_reuse_bits": k_reuse,
-            "K_reuse_over_raw_size": k_reuse / raw,
-            "exceeds_raw_size": bool(k_reuse > raw),
-            "K_shared_over_raw_size": k_shared / raw,
+            "K_reuse_reported_bits": reported[m_val],
+            "K_reuse_reported_over_raw_size": reported[m_val] / raw,
+            "K_reuse_law_bits": law,
+            "K_reuse_law_over_raw_size": law / raw,
+            "shared_term_over_raw_size": shared / raw,
+            "exceeds_raw_size": bool(reported[m_val] > raw),
         }
+    # The exponent and the coefficient are the slope through the outer two arms exactly, so the law reproduces
+    # those two and owes the middle one nothing; `law_residual_at_arms` is what that costs at each arm.
+    arms = sorted(rows)
+    outer = (arms[0], arms[-1]) if len(arms) >= 2 else None
     return {
         "note": PUBLISHED_CORPUS_CROSSING_NOTE,
         "source_sha256": digest,
-        "law": {"K_shared_bits": k_shared, "A_bits": a_bits, "alpha": alpha},
+        "basis": "reported",
+        "shared_term_bits": shared,
+        "law": {
+            "K_shared_bits": k_shared,
+            "A_bits": a_bits,
+            "alpha": alpha,
+            "determined_by_arms": list(outer) if outer is not None else None,
+            "law_residual_at_arms": {
+                str(m): by_corpus[str(m)]["K_reuse_law_bits"] / by_corpus[str(m)]["K_reuse_reported_bits"] - 1.0
+                for m in arms
+            },
+        },
         "bits_per_residue_raw": float(bits_per_residue),
         "by_corpus": by_corpus,
+        "sizing_numerator": _sizing_numerator(by_corpus, full_m),
+        "family_count_provenance": _family_count_provenance(source, full_m, k_shared, a_bits, alpha),
+        "demand_axis": {
+            "note": DEMAND_AXIS_NOTE,
+            # First: untouched by how families were counted, so stated before anything that counts families.
+            # Pointers, not restatements, so each fact keeps one home in this document.
+            "refutations_without_family_semantics": {
+                "exceeds_the_raw_size_of_its_own_corpora": "by_corpus.<M>.K_reuse_reported_over_raw_size",
+                "shared_term_alone_exceeds_two_of_them": "by_corpus.<M>.shared_term_over_raw_size",
+                "exponent_is_a_two_point_slope_missing_its_third_point": (
+                    "law.determined_by_arms with law.law_residual_at_arms"
+                ),
+            },
+            # Second, and labelled, because this one would change if the units were corrected
+            "results_in_contaminated_family_units": {
+                "family_count_effect": "by_scale.<size>.total_code.family_count_effect",
+                "why": CONTAMINATED_FAMILY_UNITS_NOTE,
+            },
+            "family_count_carries_content": False,
+            "data_volume_carries_content": None,
+            "data_volume_decided_by": (
+                "nested corpora at three data volumes, each scored on one reserved holdout no corpus trains on"
+            ),
+            "data_volumes_measured_here": 1,
+            "family_axis_retired_for_this_corpus": True,
+        },
+    }
+
+
+def _family_count_provenance(
+    source: Mapping[str, Any], full_m: int, k_shared: float, a_bits: float, alpha: float
+) -> dict[str, Any]:
+    """`FAMILY_COUNT_PROVENANCE_NOTE`: where the full corpus's family count comes from, component by component.
+
+    Reported only when the components of the receipt's own breakdown account for the count exactly, and only
+    when every component in that sum is one this classification knows; an unknown component is an error,
+    because a count whose parts cannot be named cannot be said to be a count of families.
+    """
+    corpus = source["stage1c_expanded_zero_leakage_corpus"]
+    breakdown = {str(k): int(v) for k, v in corpus["family_breakdown"].items()}
+    known = FAMILY_COUNT_CURATED_COMPONENTS + FAMILY_COUNT_ASSEMBLY_GROUP_COMPONENTS
+    counted = {k: v for k, v in breakdown.items() if k in known}
+    if sum(counted.values()) != int(full_m):
+        raise RuntimeError(
+            f"The family components this classification knows sum to {sum(counted.values())}, not the "
+            f"corpus's own family count {int(full_m)}; the breakdown is {sorted(breakdown)}"
+        )
+    layer1 = sum(v for k, v in counted.items() if k in FAMILY_COUNT_CURATED_COMPONENTS)
+    return {
+        "note": FAMILY_COUNT_PROVENANCE_NOTE,
+        "m_superfamilies": int(full_m),
+        "components": dict(sorted(counted.items())),
+        "components_not_counted": {k: v for k, v in sorted(breakdown.items()) if k not in known},
+        "curated_family_components": list(FAMILY_COUNT_CURATED_COMPONENTS),
+        "assembly_group_components": list(FAMILY_COUNT_ASSEMBLY_GROUP_COMPONENTS),
+        "m_curated_families_only": int(layer1),
+        "assembly_group_share_of_m": 1.0 - layer1 / float(full_m),
+        "K_reuse_law_bits": k_shared + a_bits * float(full_m) ** alpha,
+        "K_reuse_law_at_curated_families_only_bits": k_shared + a_bits * float(layer1) ** alpha,
+        "arms_contain_assembly_groups": None,
+        "relabelling_is_invalid_because": RELABELLING_IS_INVALID_NOTE,
+        "published_sizing_read_at_each_count": _sizing_at_each_count(
+            source, k_shared + a_bits * float(full_m) ** alpha, k_shared + a_bits * float(layer1) ** alpha
+        ),
+    }
+
+
+def _sizing_at_each_count(
+    source: Mapping[str, Any], published_bits: float, curated_bits: float
+) -> dict[str, Any]:
+    """The published model size, and that size read at the curated-only family count.
+
+    This reads the sealed receipt's own sizing expression and its own supply figure, to say what the published
+    number becomes under a corrected count; it is not a prediction. Supply is a function of capacity and
+    horizon, so no size here follows from a measured supply, and the numerator of that expression is not a
+    code length (`sizing_numerator`). Quoting either value as a predicted model size would repeat the error
+    this analysis documents.
+
+    The receipt sizes twice, analytically and then discretized to a realizable architecture. The curated-count
+    value is on the analytical basis, so compare it with `P_core_as_published_analytical`; the realized
+    counterpart is the published realized size times `ratio_curated_to_published`.
+    """
+    sizing = source["eq4b_optimal_sizing"]
+    c_eff = float(sizing["c_eff_at_E_star_bpp"])
+    return {
+        "c_eff_bits_per_param_as_published": c_eff,
+        "B_ext_bits_as_published": float(sizing["B_ext_bits"]),
+        "P_core_as_published_realized": int(sizing["P_core_star_realized"]),
+        "P_core_as_published_analytical": float(sizing["P_core_star_analytical"]),
+        "P_core_at_curated_families_only": int(round(curated_bits / c_eff)),
+        "ratio_curated_to_published": curated_bits / published_bits,
+        "P_core_at_curated_families_only_realized_basis": int(
+            round(float(sizing["P_core_star_realized"]) * curated_bits / published_bits)
+        ),
+        "is_a_prediction": False,
+    }
+
+
+def _sizing_numerator(by_corpus: Mapping[str, Any], full_m: int) -> dict[str, Any]:
+    """What the sizing rule's demand numerator can be bounded to for the full corpus.
+
+    Sizing needs a numerator in bits and a supply per parameter; the supply is a function of capacity and horizon,
+    not a constant, so no model size is quoted here. The numerator is bounded above by the corpus's raw size and
+    is not bounded below by anything measured: the probe's reusable part is a lower bound whose own value is set
+    by D (`plateau`), so carrying it to a corpus many times larger would be the extrapolation this work refutes.
+    """
+    full = by_corpus[str(int(full_m))]
+    return {
+        "m_superfamilies": int(full_m),
+        "published_bits": full["K_reuse_reported_bits"],
+        "raw_size_ceiling_bits": full["raw_size_bits"],
+        "ceiling_over_published": full["raw_size_bits"] / full["K_reuse_reported_bits"],
+        "measured_lower_bound_bits": None,
+        "lower_bound_unavailable_because": (
+            "The probe's reusable part is a lower bound that has not plateaued, so its value is set by the probe's "
+            "own D and does not carry to a corpus of a different size; no span of the numerator, and so no span of a "
+            "model size, is reproducible from it."
+        ),
+        "published_is_a_code_length": False,
     }
 
 
@@ -1206,6 +1419,32 @@ def analyze_prequential_demand_probe(
             for name in ("online_level", "L_H", "L_F", "L_H_minus_online_level", "common_core_L_H", "delta_h_family")
         }
         total_code = _total_code_over_m(m_tiers, summarize, published_k_reuse)
+        # The measured reusable part against the published demand. K_hat belongs to a level taken over a window
+        # of steps and moves with it, so the window is named wherever the ratio is quoted.
+        reusable = {
+            "level": PROBE_PRIMARY_LEVEL,
+            "reference_window_steps": int(reference_window_steps),
+            "window_steps_available": [int(w) for w in level_window_steps],
+            "bound": "lower",
+            "by_m": {
+                str(m): {
+                    "K_hat_bits": float(k),
+                    "published_K_reuse_bits": published_k_reuse[int(m)],
+                    "published_over_K_hat": published_k_reuse[int(m)] / float(k),
+                }
+                for m, k in zip(m_tiers, k_draws_by_scale[scale][1])
+                if int(m) in published_k_reuse
+            },
+        }
+        if reusable["by_m"]:
+            over = [row["published_over_K_hat"] for row in reusable["by_m"].values()]
+            hats = [row["K_hat_bits"] for row in reusable["by_m"].values()]
+            reading.append(
+                f"{scale}: the measured reusable part is {min(hats) / 1.0e6:.3f} to {max(hats) / 1.0e6:.3f} Mbit at "
+                f"the {reusable['reference_window_steps']}-step reference window, {min(over):.0f} to {max(over):.0f} "
+                "times under the published demand over the same tiers. It is a lower bound and it moves with the "
+                "window, so the window belongs with the ratio."
+            )
         by_scale[scale] = {
             "P_total": int(runs[0]["P_total"]),
             "m_tiers": m_tiers,
@@ -1219,6 +1458,7 @@ def analyze_prequential_demand_probe(
             "levels": levels,
             "end_of_pass": end_of_pass,
             "total_code": total_code,
+            "reusable_part_against_published": reusable,
         }
         fc, code_means = total_code["family_count_effect"], [
             total_code["code_bits"]["by_m"][str(m)]["mean"] for m in m_tiers
@@ -1294,18 +1534,26 @@ def analyze_prequential_demand_probe(
             "claimed description length to a conditional code for 15% of the corpus, and not a bound on demand."
         )
     raw_size = _corpus_raw_size(readings, published_k_reuse)
-    own_corpora = _published_law_against_its_own_corpora(demand, published_corpus_json, raw_size["bits_per_residue_raw"])
+    own_corpora = _published_demand_against_its_own_corpora(demand, published_corpus_json, raw_size["bits_per_residue_raw"])
     if own_corpora is not None:
         crossed = {m: row for m, row in own_corpora["by_corpus"].items() if row["exceeds_raw_size"]}
         if crossed:
-            ratios = ", ".join(f"{row['K_reuse_over_raw_size']:.2f}" for _, row in sorted(crossed.items(), key=lambda kv: int(kv[0])))
-            shared = [m for m, row in crossed.items() if row["K_shared_over_raw_size"] > 1.0]
+            ordered = sorted(crossed.items(), key=lambda kv: int(kv[0]))
+            ratios = ", ".join(f"{row['K_reuse_reported_over_raw_size']:.2f}" for _, row in ordered)
+            by_law = ", ".join(f"{row['K_reuse_law_over_raw_size']:.2f}" for _, row in ordered)
+            shared = [m for m, row in crossed.items() if row["shared_term_over_raw_size"] > 1.0]
             reading.append(
                 f"The published law exceeds the raw size of the corpora it was calibrated on: at M = "
                 f"{', '.join(sorted(crossed, key=int))} it claims {ratios} times the residues those corpora hold. A "
                 "reusable demand that contains no data volume at all cannot be the description length of any "
                 "particular corpus, and this one is a function of M alone."
-                + (f" At M = {', '.join(sorted(shared, key=int))} the M-independent term K_shared already exceeds it on its own." if shared else "")
+                + (
+                    f" The M-independent shared term alone, with no family contribution whatsoever, already exceeds "
+                    f"the corpora at M = {', '.join(sorted(shared, key=int))}."
+                    if shared
+                    else ""
+                )
+                + f" Those are the values reported for each corpus; the law at the same family counts gives {by_law}."
             )
     crossed = {m: row for m, row in raw_size["by_m"].items() if row.get("published_K_reuse_exceeds_raw_size")}
     shares = [row["published_K_reuse_over_raw_size"] for row in raw_size["by_m"].values() if "published_K_reuse_over_raw_size" in row]
@@ -1364,7 +1612,7 @@ def analyze_prequential_demand_probe(
             "published_K_reuse_by_m_bits": {str(m): k for m, k in sorted(published_k_reuse.items())},
             "probe_capacity_difference_bits": capacity_difference,
             "corpus_raw_size": raw_size,
-            "published_law_against_its_own_corpora": own_corpora,
+            "published_demand_against_its_own_corpora": own_corpora,
         },
         "reading": reading,
         "runs": sorted(readings, key=lambda r: r["run_id"]),
