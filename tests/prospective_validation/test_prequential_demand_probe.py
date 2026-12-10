@@ -32,12 +32,14 @@ from src.infosd.prospective_validation.demand_supply_matrix import (
 )
 from src.infosd.prospective_validation.prequential_demand_probe import (
     PROBE_ANALYSIS_SCHEMA,
+    PROBE_FAMILY_COUNT_NOTE,
     PROBE_INTERMEDIATE_EVAL_DRAWS,
     PROBE_LR_SCHEDULE,
     PROBE_MEASUREMENT_NOTE,
     PROBE_QUEUE_SCHEMA,
     PROBE_REFERENCE_WINDOW_STEPS,
     PROBE_RUN_RECEIPT_SCHEMA,
+    PROBE_TOTAL_CODE_NOTE,
     analyze_prequential_demand_probe,
     execute_probe_run,
     extrapolate_prequential_demand,
@@ -258,7 +260,16 @@ def _planted_k(m_val: float) -> float:
     return PLANTED["K_shared_bits"] + PLANTED["A_bits"] * float(m_val) ** PLANTED["alpha"]
 
 
-def _write_synthetic_run(out: Path, m_val: int, scale: str, seed: int, p_total: int, level: Callable[[int], float]) -> None:
+def _write_synthetic_run(
+    out: Path,
+    m_val: int,
+    scale: str,
+    seed: int,
+    p_total: int,
+    level: Callable[[int], float],
+    *,
+    step_tokens: int = 6_600,
+) -> None:
     """A finished probe run whose stream loss at step `s` is `level(s)`, in the files the worker writes."""
     run_id = probe_run_id(m_val, scale, seed)
     log_path = probe_step_log_path(out, run_id)
@@ -270,7 +281,6 @@ def _write_synthetic_run(out: Path, m_val: int, scale: str, seed: int, p_total: 
         "index_sha256": f"{m_val:064d}", "sampler_seed": seed, "global_batch_items": 512, "n_seq_per_global_batch": 512,
         "n_3d_per_global_batch": 0,
     }
-    step_tokens = 6_600
     records = [
         {
             "global_step": s, "realized_tokens_seen": s * step_tokens, "step_tokens": step_tokens, "sampler_epoch": 0,
@@ -294,6 +304,7 @@ def _write_synthetic_run(out: Path, m_val: int, scale: str, seed: int, p_total: 
         {
             "schema": PROBE_RUN_RECEIPT_SCHEMA, "status": "complete", "run_id": run_id, "scale_id": scale, "seed": seed,
             "m_superfamilies": m_val,
+            "architecture_meta": {"scale_id": scale, "output_vocab_size": 20, "n_params_total": p_total},
             "single_pass": {"n_steps": SYNTHETIC_STEPS, "realized_tokens_seen": SYNTHETIC_STEPS * step_tokens},
             "learner": {"global_batch_sequences": 512, "mean_step_tokens": float(step_tokens), "peak_lr": 1.0e-3, "warmup_steps": 13},
             "step_log": {"file": log_path.name, "sha256": sha256_file(log_path)},
@@ -387,6 +398,82 @@ def test_probe_analysis_recovers_a_planted_law_and_declines_to_fit_a_flat_unsatu
     with pytest.raises(RuntimeError, match="not the one its receipt records"):
         analyze_prequential_demand_probe(falling, tmp_path / "tampered.json")
     assert not (tmp_path / "wide.json").exists() and not (tmp_path / "tampered.json").exists()
+
+
+def test_probe_analysis_reads_the_total_code_length_against_the_published_demand(tmp_path: Path) -> None:
+    """The total single-pass code length is read over M as a lower bound on the family term, beside the noise it
+    has to clear, and the published K_reuse is set against the corpus's raw size rather than against that total."""
+    m_tiers = (512, 1024, 2048, 4096, 8192)
+    rise_per_doubling = 0.01  # bits per coded residue added by each doubling of M, planted in the stream
+    planted_rise = SYNTHETIC_CODED_PER_STEP * SYNTHETIC_STEPS * rise_per_doubling * math.log2(m_tiers[-1] / m_tiers[0])
+    residues, raw_bits = SYNTHETIC_STEPS * 6_600, SYNTHETIC_STEPS * 6_600 * math.log2(20.0)
+
+    probe = tmp_path / "probe"
+    for scale, p_total in (("50m", 50_000_000), ("125m", 125_000_000)):
+        for m_val in m_tiers:
+            offset = rise_per_doubling * math.log2(m_val / m_tiers[0])
+            for seed, b in ((20261209, 0.0495), (20261219, 0.05), (20261229, 0.0505)):
+                _write_synthetic_run(
+                    probe, m_val, scale, seed, p_total, lambda s, b=b, o=offset: 4.2 + o - b * math.log(s)
+                )
+    doc = analyze_prequential_demand_probe(probe, tmp_path / "analysis.json")
+
+    published = json.loads((CODE_ROOT / FROZEN_DEMAND_REL_PATH).read_text(encoding="utf-8"))["published_prior"]
+    published_rise = published["K_reuse_by_m_bits"]["8192"] - published["K_reuse_by_m_bits"]["512"]
+    for scale in ("50m", "125m"):
+        total = doc["by_scale"][scale]["total_code"]
+        curve = [total["code_bits"]["by_m"][str(m)] for m in m_tiers]
+        assert [cell["n_seeds"] for cell in curve] == [3] * len(m_tiers)
+        assert total["code_bits_per_coded_residue"]["by_m"]["512"]["mean"] == pytest.approx(
+            curve[0]["mean"] / (SYNTHETIC_CODED_PER_STEP * SYNTHETIC_STEPS)
+        )
+        effect = total["family_count_effect"]
+        assert (effect["tiers"], effect["bound"], effect["monotonic_in_m"]) == ([512, 8192], "lower", True)
+        assert effect["difference_bits"] == pytest.approx(planted_rise, rel=1.0e-6)
+        assert effect["interval95"][0] > 0.0 and effect["resolved"] is True
+        # The planted rise clears both scales of noise reported beside it
+        assert effect["seed_spread_bits_at_smallest_tier"] < 0.5 * effect["difference_bits"]
+        assert effect["published_difference_bits"] == pytest.approx(published_rise)
+        assert effect["published_over_measured"] == pytest.approx(published_rise / effect["difference_bits"])
+        comparison = total["published_comparison"]["8192"]
+        assert comparison["single_pass_code_bits"] == pytest.approx(curve[-1]["mean"])
+        assert comparison["published_K_reuse_over_single_pass_code"] == pytest.approx(
+            published["K_reuse_by_m_bits"]["8192"] / curve[-1]["mean"]
+        )
+    # Both sizes code the same stream, so the capacity difference is nil and the rise stands above it
+    difference = doc["total_code"]["probe_capacity_difference_bits"]["125m_minus_50m"]
+    assert set(difference) == {str(m) for m in m_tiers} and all(v == pytest.approx(0.0, abs=1.0e-6) for v in difference.values())
+
+    # The bound a description length cannot cross, which the published demand does cross on a corpus this small
+    raw = doc["total_code"]["corpus_raw_size"]
+    assert (raw["symbols"], raw["bits_per_residue_raw"]) == (20, pytest.approx(math.log2(20.0)))
+    for m_val in m_tiers:
+        row = raw["by_m"][str(m_val)]
+        assert (row["residues"], row["coded_residues"]) == (residues, SYNTHETIC_CODED_PER_STEP * SYNTHETIC_STEPS)
+        assert row["coded_fraction"] == pytest.approx(row["coded_residues"] / residues)
+        assert row["raw_size_bits"] == pytest.approx(raw_bits)
+        assert row["published_K_reuse_exceeds_raw_size"] is True
+        assert row["published_K_reuse_over_raw_size"] == pytest.approx(published["K_reuse_by_m_bits"][str(m_val)] / raw_bits)
+    assert doc["total_code"]["published_K_reuse_by_m_bits"]["512"] == pytest.approx(published["K_reuse_by_m_bits"]["512"])
+    assert PROBE_FAMILY_COUNT_NOTE in doc["reading"] and PROBE_TOTAL_CODE_NOTE in doc["reading"]
+    assert doc["reading"][-1] == PROBE_MEASUREMENT_NOTE
+    assert any("crosses it at M = 512, 1024, 2048, 4096, 8192" in line for line in doc["reading"])
+    assert any("not a bound on demand" in line for line in doc["reading"])
+
+    # Refusals: one tier whose runs did not pass over one corpus, and runs coded over different alphabets
+    mixed = tmp_path / "mixed"
+    for m_val in m_tiers:
+        for seed, tokens in ((20261209, 6_600), (20261219, 6_600), (20261229, 6_601 if m_val == 512 else 6_600)):
+            _write_synthetic_run(mixed, m_val, "50m", seed, 50_000_000, lambda s: 4.2 - 0.05 * math.log(s), step_tokens=tokens)
+    with pytest.raises(RuntimeError, match="not one corpus"):
+        analyze_prequential_demand_probe(mixed, tmp_path / "mixed.json")
+    receipt_path = probe_receipt_path(probe, probe_run_id(512, "50m", 20261209))
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt["architecture_meta"]["output_vocab_size"] = 21
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="share no raw-size bound"):
+        analyze_prequential_demand_probe(probe, tmp_path / "alphabets.json")
+    assert not (tmp_path / "mixed.json").exists() and not (tmp_path / "alphabets.json").exists()
 
 
 def test_probe_analysis_reads_the_trained_runs_through_the_flagship_estimator(tmp_path: Path) -> None:

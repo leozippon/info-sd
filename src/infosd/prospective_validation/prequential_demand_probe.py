@@ -684,6 +684,29 @@ PROBE_MEASUREMENT_NOTE: str = (
     "extrapolation in M keeps D, the learner and one pass as in the probe; the estimate along the pass "
     "(`along_pass`) is the same learner's reading on a prefix of the corpus."
 )
+PROBE_FAMILY_COUNT_NOTE: str = (
+    "The total single-pass code length rises with M at fixed D: the same residues carry more superfamilies, so the "
+    "stream is harder to code. That rise is a lower bound on the family term of a demand law. One pass under-learns "
+    "family structure -- K_hat is still rising at the end of the pass (`plateau`) -- so more passes over the same "
+    "families would pay more for them, never less. The rise is the family-count effect only where it exceeds both "
+    "scales of noise reported beside it: the seed spread at the smallest tier and the difference between the probe's "
+    "two capacities at a matched tier."
+)
+PROBE_TOTAL_CODE_NOTE: str = (
+    "The single-pass code length is not a description length of the corpus. It codes only the masked residues that "
+    "were scored (`coded_fraction`, about 15%), each one conditioned on the residues left visible, so it is a "
+    "conditional code for that subset and bounds no description of the whole corpus: "
+    "`published_K_reuse_over_single_pass_code` is reported for scale, not as a bound. What does bound demand from "
+    "above is the corpus's raw size, `residues * log2(symbols)`, which no description length exceeds; with "
+    "K = K_reuse + K_individual and both terms non-negative it gives K_reuse <= raw size "
+    "(`published_K_reuse_over_raw_size`). Demand's own target is the reusable part of the code, not the total, which "
+    "also holds K_individual, so bounding demand by the total is valid but loose by the ratio of the total to K_hat. "
+    "From one pass K_hat is itself a lower bound on the reusable part, its level not being converged. The probe "
+    "therefore bounds demand from below and the raw size bounds it from above; neither makes the total code the "
+    "upper bound. The published K_reuse itself depends only on M and not on the corpus's size, so it is not the "
+    "description length of any particular corpus: at fixed M a small enough D carries it past the raw size of the "
+    "very corpus it claims to describe, which no description length can do."
+)
 
 
 def _probe_run_reading(
@@ -735,6 +758,8 @@ def _probe_run_reading(
         "coded_tokens": int(end["seq_doc_coded_tokens_cum"]),
         "coded_tokens_at_half_pass": int(points[half_step]["seq_doc_coded_tokens_cum"]),
         "mean_bits_per_coded_token": float(end["mean_bits_per_coded_token"]),
+        "code_bits": float(end["mean_bits_per_coded_token"]) * float(end["seq_doc_coded_tokens_cum"]),
+        "output_vocab_size": int(receipt["architecture_meta"]["output_vocab_size"]),
         "K_hat_bits": k_hat(n_steps),
         "K_hat_bits_at_half_pass": k_hat(half_step),
         "K_hat_bits_by_window_steps": dict(end["K_hat_bits"]),
@@ -775,6 +800,84 @@ def _level_observables(reading: Mapping[str, Any], level: str) -> dict[str, floa
         "K_hat_half_pass_over_full_pass": k_half / k_end,
         "end_slope_bits_per_coded_residue": (k_end - k_half) / (n_end - n_half),
     }
+
+
+def _total_code_over_m(
+    m_tiers: Sequence[int],
+    summarize: Callable[..., tuple[dict[str, Any], np.ndarray, np.ndarray | None]],
+    published_k_reuse: Mapping[int, float],
+) -> dict[str, Any]:
+    """One size's total single-pass code length over M: the curve, the rise across the tiers it holds against the
+    published law's rise over the same tiers (`PROBE_FAMILY_COUNT_NOTE`), and the published demand beside the code
+    length it is set against (`PROBE_TOTAL_CODE_NOTE`)."""
+    code, means, draws = summarize(lambda r: r["code_bits"])
+    per_residue, _, _ = summarize(lambda r: r["code_bits"] / float(r["coded_tokens"]))
+    lo, hi = 0, len(m_tiers) - 1
+    interval = _pi95(draws[:, hi] - draws[:, lo]) if draws is not None and hi > lo else None
+    difference = float(means[hi] - means[lo])
+    smallest = code["by_m"][str(m_tiers[lo])]["values"]
+    published = {int(m): float(published_k_reuse[int(m)]) for m in m_tiers if int(m) in published_k_reuse}
+    ends = {int(m_tiers[lo]), int(m_tiers[hi])}
+    published_rise = published[int(m_tiers[hi])] - published[int(m_tiers[lo])] if ends <= set(published) else None
+    return {
+        "code_bits": code,
+        "code_bits_per_coded_residue": per_residue,
+        "family_count_effect": {
+            "tiers": [int(m_tiers[lo]), int(m_tiers[hi])],
+            "bound": "lower",
+            "difference_bits": difference,
+            "interval95": interval,
+            "resolved": bool(interval[0] > 0.0) if interval is not None else None,
+            "monotonic_in_m": bool(np.all(np.diff(means) > 0.0)) if hi > lo else None,
+            "seed_spread_bits_at_smallest_tier": float(max(smallest) - min(smallest)) if len(smallest) > 1 else None,
+            "published_difference_bits": published_rise,
+            "published_over_measured": (
+                published_rise / difference if published_rise is not None and difference > 0.0 else None
+            ),
+        },
+        "published_comparison": {
+            str(int(m)): {
+                "single_pass_code_bits": float(means[i]),
+                "published_K_reuse_bits": published[int(m)],
+                "published_K_reuse_over_single_pass_code": published[int(m)] / float(means[i]),
+            }
+            for i, m in enumerate(m_tiers)
+            if int(m) in published
+        },
+    }
+
+
+def _corpus_raw_size(readings: Sequence[Mapping[str, Any]], published_k_reuse: Mapping[int, float]) -> dict[str, Any]:
+    """Per tier, the bound no description length of that corpus crosses, and the published K_reuse against it.
+
+    Every run of a tier passes over the same corpus, so its residue and coded-residue counts are one value each;
+    a tier whose runs disagree is not one corpus and is refused rather than averaged.
+    """
+    symbols = sorted({int(r["output_vocab_size"]) for r in readings})
+    if len(symbols) != 1:
+        raise RuntimeError(f"Probe runs scored different output alphabets {symbols}; they share no raw-size bound")
+    by_m: dict[str, Any] = {}
+    for m in sorted({int(r["m_superfamilies"]) for r in readings}):
+        runs = [r for r in readings if int(r["m_superfamilies"]) == m]
+        residues = sorted({int(r["training_tokens"]) for r in runs})
+        coded = sorted({int(r["coded_tokens"]) for r in runs})
+        if len(residues) != 1 or len(coded) != 1:
+            raise RuntimeError(
+                f"The M={m} probe runs passed over {residues} residues and coded {coded} of them; not one corpus"
+            )
+        raw = float(residues[0]) * math.log2(float(symbols[0]))
+        row: dict[str, Any] = {
+            "residues": residues[0],
+            "coded_residues": coded[0],
+            "coded_fraction": coded[0] / residues[0],
+            "raw_size_bits": raw,
+        }
+        if m in published_k_reuse:
+            row["published_K_reuse_bits"] = float(published_k_reuse[m])
+            row["published_K_reuse_over_raw_size"] = float(published_k_reuse[m]) / raw
+            row["published_K_reuse_exceeds_raw_size"] = bool(float(published_k_reuse[m]) > raw)
+        by_m[str(m)] = row
+    return {"symbols": symbols[0], "bits_per_residue_raw": math.log2(float(symbols[0])), "by_m": by_m}
 
 
 def _summarize_over_m(
@@ -952,6 +1055,7 @@ def analyze_prequential_demand_probe(
     fit_m = [int(m) for m in demand["calibration_m_tiers"]]
     check_m = [int(m) for m in demand["blind_design"]["m_tiers"]]
     published_alpha = float(demand["published_prior"]["alpha"])
+    published_k_reuse = {int(m): float(k) for m, k in demand["published_prior"]["K_reuse_by_m_bits"].items()}
 
     root = Path(probe_dir).resolve()
     receipts = [
@@ -1050,6 +1154,7 @@ def analyze_prequential_demand_probe(
             name: summarize(lambda r, name=name: r["end_of_pass"][name])[0]
             for name in ("online_level", "L_H", "L_F", "L_H_minus_online_level", "common_core_L_H", "delta_h_family")
         }
+        total_code = _total_code_over_m(m_tiers, summarize, published_k_reuse)
         by_scale[scale] = {
             "P_total": int(runs[0]["P_total"]),
             "m_tiers": m_tiers,
@@ -1062,7 +1167,35 @@ def analyze_prequential_demand_probe(
             },
             "levels": levels,
             "end_of_pass": end_of_pass,
+            "total_code": total_code,
         }
+        fc, code_means = total_code["family_count_effect"], [
+            total_code["code_bits"]["by_m"][str(m)]["mean"] for m in m_tiers
+        ]
+        reading.append(
+            f"{scale}: the total single-pass code length is {min(code_means) / 1.0e6:.3f} to "
+            f"{max(code_means) / 1.0e6:.3f} Mbit over M = {m_tiers[0]}..{m_tiers[-1]}, "
+            + ("monotone" if fc["monotonic_in_m"] else "not monotone")
+            + f" in M, rising by {fc['difference_bits'] / 1.0e3:+.1f} kbit"
+            + (
+                ""
+                if fc["interval95"] is None
+                else f", 95% [{fc['interval95'][0] / 1.0e3:+.1f}, {fc['interval95'][1] / 1.0e3:+.1f}] kbit"
+            )
+            + (
+                ""
+                if fc["seed_spread_bits_at_smallest_tier"] is None
+                else f", against a seed spread of {fc['seed_spread_bits_at_smallest_tier'] / 1.0e3:.1f} kbit at M = {m_tiers[0]}"
+            )
+            + (
+                "."
+                if fc["published_over_measured"] is None
+                else (
+                    f". The published law rises by {fc['published_difference_bits'] / 1.0e6:.1f} Mbit over the same "
+                    f"tiers, {fc['published_over_measured']:,.0f} times the measured rise, which is a lower bound."
+                )
+            )
+        )
 
     size_agreement: list[dict[str, Any]] = []
     for small, large in zip(scales, scales[1:]):
@@ -1084,6 +1217,48 @@ def analyze_prequential_demand_probe(
                 f"{large} against {small}: K_hat differs by {min(rel):+.0%} to {max(rel):+.0%} over M"
                 + (f"; zero is inside the interval at {sum(agree)} of {len(agree)} tiers." if agree else ".")
             )
+    capacity_difference: dict[str, Any] = {}
+    for small, large in zip(scales, scales[1:]):
+        small_by_m = by_scale[small]["total_code"]["code_bits"]["by_m"]
+        large_by_m = by_scale[large]["total_code"]["code_bits"]["by_m"]
+        rows = {
+            m: float(large_by_m[m]["mean"] - small_by_m[m]["mean"]) for m in sorted(set(small_by_m) & set(large_by_m), key=int)
+        }
+        capacity_difference[f"{large}_minus_{small}"] = rows
+        if rows:
+            size = [abs(v) for v in rows.values()]
+            reading.append(
+                f"{large} against {small}: the total code length differs by {min(size) / 1.0e3:.1f} to "
+                f"{max(size) / 1.0e3:.1f} kbit at a matched tier, the scale of noise a family-count rise has to clear."
+            )
+    ratios = [
+        row["published_K_reuse_over_single_pass_code"]
+        for block in by_scale.values()
+        for row in block["total_code"]["published_comparison"].values()
+    ]
+    if ratios:
+        reading.append(
+            f"The published K_reuse is {min(ratios):.2f} to {max(ratios):.2f} times the total single-pass code "
+            "length, over every tier and size. The pass codes only the masked residues, so that is the ratio of a "
+            "claimed description length to a conditional code for 15% of the corpus, and not a bound on demand."
+        )
+    raw_size = _corpus_raw_size(readings, published_k_reuse)
+    crossed = {m: row for m, row in raw_size["by_m"].items() if row.get("published_K_reuse_exceeds_raw_size")}
+    shares = [row["published_K_reuse_over_raw_size"] for row in raw_size["by_m"].values() if "published_K_reuse_over_raw_size" in row]
+    if shares:
+        reading.append(
+            f"The tier corpus holds {raw_size['by_m'][str(min(int(m) for m in raw_size['by_m']))]['residues'] / 1.0e6:.1f}M "
+            f"residues over {raw_size['symbols']} symbols, a raw size of "
+            f"{raw_size['by_m'][str(min(int(m) for m in raw_size['by_m']))]['raw_size_bits'] / 1.0e6:.1f} Mbit that no "
+            f"description length of it can exceed. The published K_reuse is {min(shares):.0%} to {max(shares):.0%} of "
+            + (
+                f"it and crosses it at M = {', '.join(sorted(crossed, key=int))}."
+                if crossed
+                else "it and crosses it at no tier of the probe, whose corpus is far larger than the flagship's."
+            )
+        )
+    reading.append(PROBE_FAMILY_COUNT_NOTE)
+    reading.append(PROBE_TOTAL_CODE_NOTE)
     reading.append(PROBE_MEASUREMENT_NOTE)
 
     fit_runs = [r for r in readings if r["m_superfamilies"] in fit_m]
@@ -1119,6 +1294,13 @@ def analyze_prequential_demand_probe(
         "n_runs": len(readings),
         "by_scale": by_scale,
         "size_agreement": size_agreement,
+        "total_code": {
+            "family_count_note": PROBE_FAMILY_COUNT_NOTE,
+            "bound_note": PROBE_TOTAL_CODE_NOTE,
+            "published_K_reuse_by_m_bits": {str(m): k for m, k in sorted(published_k_reuse.items())},
+            "probe_capacity_difference_bits": capacity_difference,
+            "corpus_raw_size": raw_size,
+        },
         "reading": reading,
         "runs": sorted(readings, key=lambda r: r["run_id"]),
     }
@@ -1130,6 +1312,7 @@ __all__ = [
     "PROBE_ANALYSIS_SCHEMA",
     "PROBE_DEMAND_LAWS",
     "PROBE_EVALUATION_PASS_FRACTIONS",
+    "PROBE_FAMILY_COUNT_NOTE",
     "PROBE_INTERMEDIATE_EVAL_DRAWS",
     "PROBE_LEVELS",
     "PROBE_LEVEL_WINDOW_STEPS",
@@ -1141,6 +1324,7 @@ __all__ = [
     "PROBE_REFERENCE_WINDOW_STEPS",
     "PROBE_RUN_RECEIPT_SCHEMA",
     "PROBE_SCALE_GROUPS",
+    "PROBE_TOTAL_CODE_NOTE",
     "PROBE_WARMUP_PASS_FRACTION",
     "analyze_prequential_demand_probe",
     "build_probe_queue",
