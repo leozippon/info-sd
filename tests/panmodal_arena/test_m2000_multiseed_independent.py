@@ -52,7 +52,7 @@ from src.infosd.supply_demand.corpus import (
 from src.infosd.supply_demand.objectives import encode_aa_sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CANONICAL_NATURAL_SUBSETS_RUNS_DIR = REPO_ROOT / "results/flagship_sizing_and_pretraining/panmodal_flagship/step2_natural_subsets/runs"
+CANONICAL_NATURAL_SUBSETS_RUNS_DIR = REPO_ROOT / "results/flagship_sizing_and_pretraining/panmodal_flagship/natural_subsets/runs"
 N_PANEL1_CLEAN = MIN_UNSEEN_FOLD_PANEL_CHAINS
 TOY_TOTAL_STEPS = 1200
 

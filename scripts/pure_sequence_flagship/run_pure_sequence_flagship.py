@@ -39,7 +39,7 @@ from src.infosd.pure_sequence_flagship import (  # noqa: E402
 from src.infosd.supply_demand.corpus import NaturalBundle  # noqa: E402
 from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 
-DEFAULT_OUT_DIR = REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage1_dual_pool"
+DEFAULT_OUT_DIR = REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/dual_pool"
 DEFAULT_SYNTH_POOL_DIR = REPO_ROOT / "output/canonical/s1_0_frozen_pools/synthetic_gt_100m"
 
 

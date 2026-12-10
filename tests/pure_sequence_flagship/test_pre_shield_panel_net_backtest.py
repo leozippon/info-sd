@@ -385,7 +385,7 @@ def test_canonical_backtest_receipt_integrity_and_invariants() -> None:
 
     receipt_path = (
         REPO_ROOT
-        / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage3_flagship/s3_4_legacy_panel_net_backtest.json"
+        / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/flagship/s3_4_legacy_panel_net_backtest.json"
     )
     if not receipt_path.is_file():
         pytest.skip("Canonical pre-shield panel backtest receipt not present locally")

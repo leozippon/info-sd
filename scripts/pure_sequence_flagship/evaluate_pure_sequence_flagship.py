@@ -2004,24 +2004,24 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--open-sota-panel-json",
         type=Path,
-        default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage2_natural_subsets/s3_4_open_sota_panel.json",
+        default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/natural_subsets/s3_4_open_sota_panel.json",
     )
     p.add_argument(
         "--af3-work-dir",
         type=Path,
-        default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage3_flagship/af3_de_novo_staging",
+        default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/flagship/af3_de_novo_staging",
     )
     p.add_argument(
         "--diamond-cache-dir",
         type=Path,
-        default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage3_flagship/diamond_cache",
+        default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/flagship/diamond_cache",
     )
     p.add_argument("--diamond-bin", type=Path, default=None)
     p.add_argument("--diamond-threads", type=int, default=16)
     p.add_argument(
         "--out-summary-json",
         type=Path,
-        default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage3_flagship/s3_4_flagship_summary.json",
+        default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/flagship/s3_4_flagship_summary.json",
     )
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--gpus", type=str, default=None)

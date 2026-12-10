@@ -939,14 +939,14 @@ def parse_args() -> argparse.Namespace:
         "--ckpt-path",
         type=Path,
         default=REPO_ROOT
-        / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage3_flagship/checkpoints/"
+        / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/flagship/checkpoints/"
         "s3_4_flagship_pure_seq_nextgen_engram_2x_eq4b_977m_mlm_15_muon_e14_final.pt",
     )
     p.add_argument(
         "--flagship-summary-json",
         type=Path,
         default=REPO_ROOT
-        / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage3_flagship/s3_4_flagship_summary.json",
+        / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/flagship/s3_4_flagship_summary.json",
     )
     p.add_argument(
         "--track-a-index-json",
@@ -959,7 +959,7 @@ def parse_args() -> argparse.Namespace:
         "--out-json",
         type=Path,
         default=REPO_ROOT
-        / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage3_flagship/s3_4_legacy_panel_net_backtest.json",
+        / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/flagship/s3_4_legacy_panel_net_backtest.json",
     )
     p.add_argument("--diamond-bin", type=Path, default=None)
     p.add_argument("--diamond-sensitivity", type=str, default="ultra-sensitive")

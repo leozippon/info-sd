@@ -1082,17 +1082,17 @@ def test_compute_s3_5_flagship_sizing_cli_synthetic_and_live_receipts(tmp_path: 
     # Also verify live repository receipts (if present on disk) parse cleanly into tmp_path without touching output/!
     live_root = REPO_ROOT / "results" / "flagship_sizing_and_pretraining" / "panmodal_flagship"
     if (
-        (live_root / "step1_dual_pool" / "runs").is_dir()
-        and (live_root / "step2_natural_subsets" / "runs").is_dir()
-        and (live_root / "step2_natural_subsets" / "bundle" / "bundle_manifest.json").is_file()
+        (live_root / "dual_pool" / "runs").is_dir()
+        and (live_root / "natural_subsets" / "runs").is_dir()
+        and (live_root / "natural_subsets" / "bundle" / "bundle_manifest.json").is_file()
     ):
         live_out = tmp_path / "live_s3_5_sizing_check.json"
         rc_live = compute_flagship_sizing_cli(
             [
                 "--dual-pool-runs-dir",
-                str(live_root / "step1_dual_pool" / "runs"),
+                str(live_root / "dual_pool" / "runs"),
                 "--natural-subset-runs-dir",
-                str(live_root / "step2_natural_subsets" / "runs"),
+                str(live_root / "natural_subsets" / "runs"),
                 "--megacorpus-index-dir",
                 str(live_root / "megacorpus_indices"),
                 "--output-json",

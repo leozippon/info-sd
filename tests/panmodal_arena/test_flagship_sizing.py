@@ -642,7 +642,7 @@ def test_eq3_window_pool_provenance_and_live_panmodal_prequential_mdl_sizing(tmp
     # 3) Realistic end-to-end verification on actual repository dual-pool and natural-subset receipts + s3_4_expanded_bundle
     live_panmodal_root = REPO_ROOT / "results/flagship_sizing_and_pretraining/panmodal_flagship"
     live_bundle = REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_expanded_bundle"
-    if (live_panmodal_root / "step1_dual_pool/runs").is_dir() and (live_panmodal_root / "step2_natural_subsets/runs").is_dir() and live_bundle.is_dir():
+    if (live_panmodal_root / "dual_pool/runs").is_dir() and (live_panmodal_root / "natural_subsets/runs").is_dir() and live_bundle.is_dir():
         d_m500, src_m500 = resolve_natural_arm_real_tokens("M500", natural_bundle_dir=live_bundle)
         d_m1000, _ = resolve_natural_arm_real_tokens("M1000", natural_bundle_dir=live_bundle)
         d_m2000, _ = resolve_natural_arm_real_tokens("M2000", natural_bundle_dir=live_bundle)
@@ -653,9 +653,9 @@ def test_eq3_window_pool_provenance_and_live_panmodal_prequential_mdl_sizing(tmp
         rc_live = compute_flagship_sizing_cli(
             [
                 "--dual-pool-runs-dir",
-                str(live_panmodal_root / "step1_dual_pool/runs"),
+                str(live_panmodal_root / "dual_pool/runs"),
                 "--natural-subset-runs-dir",
-                str(live_panmodal_root / "step2_natural_subsets/runs"),
+                str(live_panmodal_root / "natural_subsets/runs"),
                 "--natural-bundle-dir",
                 str(live_bundle),
                 "--megacorpus-index-dir",

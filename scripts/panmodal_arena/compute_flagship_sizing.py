@@ -1632,13 +1632,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--dual-pool-runs-dir",
         type=Path,
-        default=DEFAULT_PANMODAL_FLAGSHIP_ROOT / "step1_dual_pool" / "runs",
+        default=DEFAULT_PANMODAL_FLAGSHIP_ROOT / "dual_pool" / "runs",
         help="Directory containing dual-pool pure_random (sat3600) & synthetic_gt_100m receipts",
     )
     p.add_argument(
         "--natural-subset-runs-dir",
         type=Path,
-        default=DEFAULT_PANMODAL_FLAGSHIP_ROOT / "step2_natural_subsets" / "runs",
+        default=DEFAULT_PANMODAL_FLAGSHIP_ROOT / "natural_subsets" / "runs",
         help="Directory containing natural-subset pan-modal M500/M1000/M2000 receipts",
     )
     p.add_argument(
@@ -1741,7 +1741,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else (
             default_pure_seq_sizing_path
             if Path(args.natural_subset_runs_dir).resolve()
-            == (REPO_ROOT / DEFAULT_PANMODAL_FLAGSHIP_ROOT / "step2_natural_subsets" / "runs").resolve()
+            == (REPO_ROOT / DEFAULT_PANMODAL_FLAGSHIP_ROOT / "natural_subsets" / "runs").resolve()
             else None
         )
     )

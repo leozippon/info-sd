@@ -660,12 +660,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--dual-pool-runs-dir",
         type=Path,
-        default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage1_dual_pool/runs",
+        default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/dual_pool/runs",
     )
     p.add_argument(
         "--natural-runs-dir",
         type=Path,
-        default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage2_natural_subsets/runs",
+        default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/natural_subsets/runs",
     )
     p.add_argument(
         "--bundle-dir",
@@ -675,14 +675,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--open-sota-json",
         type=Path,
-        default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage2_natural_subsets/s3_4_open_sota_panel.json",
+        default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/natural_subsets/s3_4_open_sota_panel.json",
     )
     p.add_argument("--build-natural-queues", type=Path, default=None)
     p.add_argument("--solve-and-write-sizing", action="store_true")
     p.add_argument(
         "--calibration-only",
         action="store_true",
-        help="Recompute and write ONLY s3_4_calibration_and_sizing.json without touching stage3_flagship/specs/.",
+        help="Recompute and write ONLY s3_4_calibration_and_sizing.json without touching flagship/specs/.",
     )
     p.add_argument(
         "--out-sizing-json",
@@ -692,7 +692,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--out-flagship-specs-dir",
         type=Path,
-        default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage3_flagship/specs",
+        default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/flagship/specs",
     )
     p.add_argument("--target-epochs", type=int, default=14)
     p.add_argument("--seed", type=int, default=20261203)
@@ -880,7 +880,7 @@ def main() -> None:
             eval_layerwise_probes_at_final=True,
         )
 
-        # NEVER touch stage3_flagship/specs/ when --calibration-only is active!
+        # NEVER touch flagship/specs/ when --calibration-only is active!
         if args.solve_and_write_sizing and not args.calibration_only:
             specs_dir = args.out_flagship_specs_dir.resolve()
             specs_dir.mkdir(parents=True, exist_ok=True)

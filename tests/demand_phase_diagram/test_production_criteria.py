@@ -120,7 +120,7 @@ def test_objective_phase_boundary_transitions() -> None:
 def test_monotone_envelope_and_synthesis_on_sealed_hub_receipts() -> None:
     """Supply profiles and production criteria from the sealed random-supply / natural-corpus summaries in `results/` (hub-local)."""
     random_supply = REPO_ROOT / "results/supply_calibration/objective_capacity_window/random_pool_wsd/stage1_combined_wave3_summary.json"
-    natural_summary = REPO_ROOT / "results/demand_and_phase_transitions/phase_diagram_63/stage2_inversion/stage2_wave3_analysis_summary.json"
+    natural_summary = REPO_ROOT / "results/demand_and_phase_transitions/phase_diagram_63/cath_inversion_5m/stage2_wave3_analysis_summary.json"
     if not (random_supply.is_file() and natural_summary.is_file()):
         pytest.skip("results/ is hub-local and not part of a clone")
 
