@@ -43,6 +43,7 @@ REPO_DIR = SHM_ROOT / "repo"
 CONTROL_FILENAMES = ("trigger_wsd_bifurcation.json", "stop_and_checkpoint.json")
 APPLIED_CONTROL_FILENAME = "applied.json"
 DEFAULT_INDEX_FILENAME = "track_a_zero_leakage_index.json"
+MILESTONE_CKPT_GLOB = "ckpt_tok_*.pt"
 RELAY_PORT = 18779
 LOOP_INTERVAL_SEC = 30.0
 CHUNK = 8 * 1024 * 1024
@@ -87,6 +88,14 @@ class Hub:
         dest.mkdir(parents=True, exist_ok=True)
         with self._open(f"/tar_exact/{rel}") as resp, tarfile.open(fileobj=resp, mode="r|") as tf:
             tf.extractall(dest)
+
+    def sha256(self, rel: str) -> str:
+        """Stream a stored file back from shared storage and return its SHA-256."""
+        digest = hashlib.sha256()
+        with self._open(f"/file/{rel}", timeout=7200) as resp:
+            for chunk in iter(lambda: resp.read(CHUNK), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
 
     def upload(self, rel: str, body, size: int) -> None:
         req = urllib.request.Request(
@@ -194,9 +203,26 @@ def _upload_file(hub: Hub, path: Path, rel: str) -> tuple[int, int] | None:
     return (st.st_mtime_ns, st.st_size)
 
 
+def verify_milestone_upload(hub: Hub, path: Path, rel: str, out_dir: Path) -> bool:
+    """Read an uploaded permanent milestone checkpoint back from shared storage and compare it with its sidecar."""
+    expected = Path(f"{path}.sha256").read_text("utf-8").split()[0]
+    t0 = time.monotonic()
+    ok = hub.sha256(rel) == expected
+    rec = {"file": path.name, "sha256": expected, "verified": ok, "verify_sec": round(time.monotonic() - t0, 1),
+           "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    (out_dir / "logs").mkdir(parents=True, exist_ok=True)
+    with (out_dir / "logs" / "milestone_uploads.jsonl").open("a") as fh:
+        fh.write(json.dumps(rec) + "\n")
+    log(f"milestone {path.name} on shared storage {'matches' if ok else 'DOES NOT match'} its digest")
+    return ok
+
+
 def sync_pass(hub: Hub, out_dir: Path, remote_prefix: str, include: str, exclude: list[str],
               seen: dict[str, tuple[int, int]]) -> None:
-    """Upload new or changed files matching `include` (minus `exclude`), each payload with its `.sha256` sidecar."""
+    """Upload new or changed files matching `include` (minus `exclude`), each payload with its `.sha256` sidecar.
+
+    A permanent milestone checkpoint is written once by the trainer, so it is uploaded once and then read back and
+    checked against its digest; a mismatch is uploaded again on the next pass."""
     for p in sorted(out_dir.rglob("*")):
         if not p.is_file() or p.name.startswith(".") or ".tmp" in p.name:
             continue
@@ -210,6 +236,9 @@ def sync_pass(hub: Hub, out_dir: Path, remote_prefix: str, include: str, exclude
             if seen.get(rel) == (st.st_mtime_ns, st.st_size):
                 continue
             sig = _upload_file(hub, p, f"{remote_prefix}/{rel}")
+            if sig is not None and fnmatch.fnmatch(p.name, MILESTONE_CKPT_GLOB):
+                if not verify_milestone_upload(hub, p, f"{remote_prefix}/{rel}", out_dir):
+                    sig = None  # upload it again on the next pass
             if sig is not None:
                 seen[rel] = sig
         except (OSError, urllib.error.URLError, RuntimeError) as exc:

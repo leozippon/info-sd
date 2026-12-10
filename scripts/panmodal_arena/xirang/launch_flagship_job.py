@@ -75,8 +75,11 @@ def hub_credentials(args: argparse.Namespace) -> tuple[str, str]:
             raise SystemExit(f"no job named {args.hub_from_job!r} in the project")
         job = xirang_api("getTrainingJob", {"projectId": PROJECT_ID, "trainingJobId": found[0]["trainingJobId"]})
         cmd = job["returnObj"]["trainingJob"]["nodeConfigs"][0]["startCommand"]
-        m_url = re.search(r"(http://[0-9A-Za-z.\-]+:\d+)/file/", cmd)
-        m_tok = re.search(r"X-Arena-Token['\"]?\s*[:=]\s*['\"]?([0-9a-f]{32})", cmd)
+        # Accept both the header-style start commands of other jobs and this launcher's own bootstrap
+        m_url = re.search(r"(http://[0-9A-Za-z.\-]+:\d+)/file/", cmd) or re.search(
+            r"INFOSD_HUB_URL=['\"](http://[0-9A-Za-z.\-]+:\d+)['\"]", cmd
+        )
+        m_tok = re.search(r"(?:X-Arena-Token|INFOSD_HUB_TOKEN)['\"]?\s*[:=]\s*['\"]?([0-9a-f]{32})", cmd)
         if not (m_url and m_tok):
             raise SystemExit(f"could not find a hub address and token in the start command of {args.hub_from_job!r}")
         return m_url.group(1), m_tok.group(1)
