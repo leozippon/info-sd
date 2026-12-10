@@ -526,7 +526,7 @@ def test_horizontal_log_shift_recovers_planted_shifts_with_every_tier_in_the_fit
     def saturating(p_val: float) -> float:
         return 0.5 * (1.0 - math.exp(-((p_val / 2.0e7) ** 0.4)))
 
-    unresolved = {"status": "unresolved", "delta_hat": None, "residual_mean_square": None, "n_tiers_inside_reference_range": None, "curve_slope_per_ln_P": None}
+    unresolved = {"status": "unresolved", "delta_hat": None, "residual_mean_square": None, "n_tiers_inside_reference_range": None, "curve_slope_per_ln_P": None, "pinned_end": None}
     for curve, tol in ((log_linear, 2.0e-4), (saturating, 5.0e-3)):
         ref = [curve(p) for p in P_TOTAL_A]
         for delta in (math.log(3.0), math.log(1.8), -math.log(2.0)):
@@ -537,9 +537,14 @@ def test_horizontal_log_shift_recovers_planted_shifts_with_every_tier_in_the_fit
         # Negative case: the same curve at the same parameter counts is no shift
         same = _shift(ref, [curve(p) for p in P_TOTAL_B])
         assert same["status"] == "resolved" and abs(same["delta_hat"]) < tol
-        # A shift beyond the admissible range is reported as unresolved at either end, never as the bound
-        for delta in (-math.log(6.0), math.log(12.0)):
-            assert _shift(ref, [curve(p * math.exp(delta)) for p in P_TOTAL_B]) == {**unresolved, "reason": "minimum_at_end_of_admissible_shifts"}
+        # A shift beyond the admissible range is reported as unresolved at either end, never as the bound,
+        # and names the end it pinned at so a bootstrap draw can be censored there rather than dropped
+        for delta, end in ((-math.log(6.0), "low"), (math.log(12.0), "high")):
+            assert _shift(ref, [curve(p * math.exp(delta)) for p in P_TOTAL_B]) == {
+                **unresolved,
+                "reason": "minimum_at_end_of_admissible_shifts",
+                "pinned_end": end,
+            }
     assert math.isclose(_shift(ref, ref)["curve_slope_per_ln_P"], 0.0636, abs_tol=1.0e-3)  # mean slope of `saturating`
 
     # Limit of the smooth curve: a knee that is flat above 50M is not a cubic in ln P. The shift is then
@@ -929,10 +934,14 @@ def test_supply_collapse_queue_and_direct_measurement_end_to_end(tmp_path: Path)
     assert abs(null["shift"]["delta_hat"]) < 1e-3 and null["shift"]["interval_covers"] == {"delta_pred": False, "delta_null": True}
     assert "The interval covers the null delta = 0 and excludes the prediction." in null["reading"]
 
-    # A shift the tiers cannot bracket stays unresolved in the estimate and in every draw
+    # A shift the tiers cannot bracket stays unresolved in the estimate and pins in every draw. A pinned draw
+    # is censored at its end rather than dropped, so none is unresolved; with every draw pinned the interval is
+    # open at both ends, which is no interval at all, and the pinned fraction is where that is said
     far = measure("far", [cal_a, work / "calibration_b_held"], config_b_runs("far", 0.1, q_doc["specs"]))
     assert far["shift"]["status"] == "unresolved" and far["shift"]["interval95"] is None
-    assert far["shift"]["bootstrap"]["n_unresolved_draws"] == 200 and far["delta_hat_minus_delta_null"] is None
+    pinned = far["shift"]["bootstrap"]["pinned_fraction"]
+    assert far["shift"]["bootstrap"]["n_unresolved_draws"] == 0 and far["delta_hat_minus_delta_null"] is None
+    assert pinned["low"] + pinned["high"] == 1.0 and 1.0 in set(pinned.values())
     assert far["vertical_offset_equivalent"]["offset_bits_per_res"] is None
     assert "delta_hat is unresolved (minimum_at_end_of_admissible_shifts)." in far["reading"]
 

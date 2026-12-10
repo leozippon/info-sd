@@ -4985,6 +4985,68 @@ def fit_demand_models(
     return fits
 
 
+CENSORED_SHIFT_INTERVAL_NOTE: str = (
+    "Bootstrap draws whose best shift pins at an end of the admissible range are kept, at that end, and the "
+    "percentiles are order statistics of the kept draws, so an end of the interval is `null` (open) when more "
+    "than 2.5% of draws pin there. Dropping pinned draws would pull both percentiles inward and could exclude a "
+    "reference value the draws do not exclude. `pinned_fraction` is the share at each end and belongs with the "
+    "interval: when a reference value lies beyond an end of `admissible_shift_range` the interval cannot cover "
+    "it whatever the data say, so `interval_covers` is `null` there and the pinned fraction at that end is what "
+    "bears on the comparison. Only draws with no admissible shift at all are unresolved and dropped."
+)
+
+
+def _censored_shift_interval(draws: np.ndarray | None) -> dict[str, Any]:
+    """`CENSORED_SHIFT_INTERVAL_NOTE`: the 95% interval of shift draws, with pinned draws kept at their end.
+
+    An open end is `None` rather than an infinity, so the receipt stays valid JSON; `_interval_covers` and
+    `_fmt_interval` read `None` as unbounded on that side.
+    """
+    if draws is None:
+        return {"interval95": None, "n_draws": None, "n_unresolved_draws": None, "pinned_fraction": None}
+    unresolved = np.isnan(draws)
+    kept = draws[~unresolved]
+    bounds = (
+        [float(np.quantile(kept, q, method=m)) for q, m in ((0.025, "lower"), (0.975, "higher"))]
+        if kept.size
+        else None
+    )
+    # Open at both ends is not an interval: every draw pinned, so the draws have located nothing.
+    if bounds is not None and not any(np.isfinite(b) for b in bounds):
+        bounds = None
+    return {
+        "interval95": [None if not np.isfinite(b) else b for b in bounds] if bounds is not None else None,
+        "n_draws": int(draws.size),
+        "n_unresolved_draws": int(unresolved.sum()),
+        "pinned_fraction": {
+            "low": float(np.mean(draws == -np.inf)),
+            "high": float(np.mean(draws == np.inf)),
+        },
+        "note": CENSORED_SHIFT_INTERVAL_NOTE,
+    }
+
+
+def _interval_covers(interval: Sequence[float | None] | None, reference: float | None) -> bool | None:
+    """Whether a possibly open-ended interval covers a reference value; `None` when either is absent."""
+    if interval is None or reference is None:
+        return None
+    lo, hi = interval
+    return bool((lo is None or lo <= reference) and (hi is None or reference <= hi))
+
+
+def _beyond_admissible_end(admissible: Sequence[float] | None, reference: float | None) -> str | None:
+    """Which end of the admissible shifts a reference value lies beyond, if any.
+
+    A value outside that range is one the estimator cannot return, so an interval that misses it is no
+    evidence about it; the pinned fraction at that end is.
+    """
+    if admissible is None or reference is None:
+        return None
+    if reference < admissible[0]:
+        return "low"
+    return "high" if reference > admissible[1] else None
+
+
 def _pi95(draws: np.ndarray) -> list[float] | None:
     if draws.shape[0] == 0:
         return None
@@ -5951,6 +6013,7 @@ def estimate_horizontal_log_shift(
         "residual_mean_square": None,
         "n_tiers_inside_reference_range": None,
         "curve_slope_per_ln_P": None,
+        "pinned_end": None,
     }
     if ref_log_p.size < 2:
         return {**unresolved, "reason": "fewer_than_two_reference_tiers"}
@@ -5969,7 +6032,14 @@ def estimate_horizontal_log_shift(
     _, rss = _shared_curve_fits(candidates, *curves)
     i = int(np.argmin(rss))
     if i == 0 or i == candidates.size - 1:
-        return {**unresolved, "reason": "minimum_at_end_of_admissible_shifts"}
+        # The best shift of these curves is at or beyond an end of the admissible range. `delta_hat` stays
+        # unresolved, because the bound is not an estimate, but which end it is bears on the direction and a
+        # bootstrap draw is censored there rather than missing.
+        return {
+            **unresolved,
+            "reason": "minimum_at_end_of_admissible_shifts",
+            "pinned_end": "low" if i == 0 else "high",
+        }
     n_fine = int(round((candidates[i + 1] - candidates[i - 1]) / SUPPLY_SHIFT_REFINEMENT_STEP))
     fine = np.linspace(candidates[i - 1], candidates[i + 1], n_fine + 1)
     coef, rss_fine = _shared_curve_fits(fine, *curves)
@@ -6033,12 +6103,19 @@ def _log_shift_draws(
     draws: np.ndarray,
     n_seeds: Sequence[int],
 ) -> np.ndarray:
-    """`delta_hat` of every joint draw of the two curves' tier means; `nan` for unresolved draws."""
+    """`delta_hat` of every joint draw of the two curves' tier means.
+
+    A draw whose best shift pins at an end of the admissible range is censored there, as `-inf` or `+inf`:
+    its data want a shift at least that extreme. Only a draw with no admissible shift at all, which says
+    nothing about direction, is missing (`nan`). `_censored_shift_interval` reads the three apart.
+    """
     out = np.full(ref_draws.shape[0], np.nan)
     for b, (ref_means, means) in enumerate(zip(ref_draws, draws)):
         res = estimate_horizontal_log_shift(ref_p_tiers, ref_means, p_tiers, means, ref_n_seeds=ref_n_seeds, n_seeds=n_seeds)
         if res["status"] == "resolved":
             out[b] = float(res["delta_hat"])
+        elif res.get("pinned_end") is not None:
+            out[b] = -np.inf if res["pinned_end"] == "low" else np.inf
     return out
 
 
@@ -6168,6 +6245,9 @@ def load_random_supply_records(calibration_dirs: Sequence[Path | str]) -> dict[s
     found: dict[bool, dict[str, dict[str, Any]]] = {True: {}, False: {}}
     for raw_dir in calibration_dirs:
         root = Path(raw_dir).resolve()
+        if not root.is_dir():
+            raise NotADirectoryError(f"No directory of random-supply records at {root}")
+        before = sum(len(v) for v in found.values())
         for complete, paths in ((True, root.glob("*.json")), (False, (root / "checkpoints").glob("*.pt"))):
             for path in sorted(paths):
                 tag = _RANDOM_SUPPLY_TAG_RE.fullmatch(path.stem)
@@ -6202,6 +6282,8 @@ def load_random_supply_records(calibration_dirs: Sequence[Path | str]) -> dict[s
                         "parameter_counts": {"n_params_total": int(arch_meta["n_params_total"])},
                     }
                 found[complete][cid] = {**rec, "source": path.name, "complete": complete}
+        if sum(len(v) for v in found.values()) == before:
+            raise FileNotFoundError(f"No random-supply record, finished or running, in {root}")
     return {**found[False], **found[True]}
 
 
@@ -6305,7 +6387,7 @@ def _supply_collapse_reading(
         else:
             parts.append(
                 f"delta_hat = {d_hat:+.3f}"
-                + (f", 95% interval [{interval[0]:+.3f}, {interval[1]:+.3f}]" if interval is not None else "")
+                + (f", {_fmt_interval(interval, '+.3f')}" if interval is not None else "")
                 + f" (seed noise pooled over {seed_sd[CONFIG_A_ID]['df']} degrees of freedom for Config A and "
                 f"{seed_sd[CONFIG_B_ID]['df']} for Config B; {boot['n_unresolved_draws']} of {boot['n_draws']} draws unresolved)."
             )
@@ -6419,8 +6501,9 @@ def evaluate_supply_collapse(
         n_draws=int(n_bootstrap),
         rng=np.random.default_rng(int(bootstrap_seed)),
     )
+    censored = _censored_shift_interval(draws)
+    interval = censored["interval95"]
     resolved = draws[np.isfinite(draws)] if draws is not None else np.empty(0)
-    interval = _pi95(resolved)
     d_hat = point["delta_hat"]
 
     # Prediction: supply ratio on the trajectory grid, from finished or still-running calibrations
@@ -6456,27 +6539,40 @@ def evaluate_supply_collapse(
             return None
         return {
             "value": d_hat - reference,
-            "interval95": [bound - reference for bound in interval] if interval is not None else None,
+            "interval95": (
+                [None if bound is None else bound - reference for bound in interval]
+                if interval is not None
+                else None
+            ),
         }
 
+    admissible = admissible_log_shift_range(p_a, p_b) if p_a else None
+
     def _covers(reference: float | None) -> bool | None:
-        if d_hat is None or interval is None or reference is None:
+        """`None` when the estimator could not have returned the reference value, so a miss is no evidence."""
+        if d_hat is None or _beyond_admissible_end(admissible, reference) is not None:
             return None
-        return bool(interval[0] <= reference <= interval[1])
+        return _interval_covers(interval, reference)
 
     shift = {
         **point,
         "interval95": interval,
         "interval_covers": {"delta_pred": _covers(d_pred), "delta_null": _covers(0.0)},
+        "beyond_admissible_end": {
+            "delta_pred": _beyond_admissible_end(admissible, d_pred),
+            "delta_null": _beyond_admissible_end(admissible, 0.0),
+        },
         "bootstrap": {
             "n_draws": int(n_bootstrap),
             "rng_seed": int(bootstrap_seed),
-            "n_unresolved_draws": int(draws.size - resolved.size) if draws is not None else None,
+            "n_unresolved_draws": censored["n_unresolved_draws"],
+            "pinned_fraction": censored["pinned_fraction"],
             "median": float(np.median(resolved)) if resolved.size else None,
             "seed_sd_by_config": {CONFIG_A_ID: _curve_seed_sd(vals_a), CONFIG_B_ID: _curve_seed_sd(vals_b)},
             "method": POOLED_SCALE_BOOTSTRAP_NOTE,
+            "censoring": CENSORED_SHIFT_INTERVAL_NOTE,
         },
-        "admissible_shift_range": admissible_log_shift_range(p_a, p_b) if p_a else None,
+        "admissible_shift_range": admissible,
         "residual_to_seed_variance": _residual_to_seed_variance(point, vals_a, vals_b),
     }
     offset = {
@@ -6715,10 +6811,27 @@ COMMON_CORE_ALIASING_NOTE: str = (
 )
 
 
+def _require_receipt_paths(directory: Path | str, pattern: str, what: str) -> list[Path]:
+    """The `pattern` files of one input directory, which must exist and hold at least one.
+
+    A directory that is missing, is not a directory, or holds nothing matching is an error and never an
+    empty contribution. Analyses here take their input directories one at a time and check only that the
+    receipts found in total are not empty, so a mistyped path among several would otherwise reduce the
+    sample in silence and the reading would be computed from whatever happened to be there.
+    """
+    root = Path(directory).resolve()
+    if not root.is_dir():
+        raise NotADirectoryError(f"No directory of {what}s at {root}")
+    paths = sorted(root.glob(pattern))
+    if not paths:
+        raise FileNotFoundError(f"No {what} matching {pattern} in {root}")
+    return paths
+
+
 def _load_common_core_receipts(common_core_dirs: Sequence[Path | str]) -> list[dict[str, Any]]:
     by_run: dict[str, dict[str, Any]] = {}
     for directory in common_core_dirs:
-        for path in sorted(Path(directory).resolve().glob("*.json")):
+        for path in _require_receipt_paths(directory, "*.json", "common-core receipt"):
             rec = _require_schema(json.loads(path.read_text(encoding="utf-8")), path, COMMON_CORE_HOLDOUT_RECEIPT_SCHEMA)
             if str(rec["run_id"]) in by_run:
                 raise RuntimeError(f"More than one common-core receipt for run {rec['run_id']!r} in {list(common_core_dirs)}")
@@ -6726,8 +6839,12 @@ def _load_common_core_receipts(common_core_dirs: Sequence[Path | str]) -> list[d
     return [by_run[rid] for rid in sorted(by_run)]
 
 
-def _fmt_interval(interval: Sequence[float] | None, spec: str) -> str:
-    return f"95% [{interval[0]:{spec}}, {interval[1]:{spec}}]" if interval is not None else "no interval"
+def _fmt_interval(interval: Sequence[float | None] | None, spec: str) -> str:
+    """An interval for a reading; an end that is `None` is open, which a censored shift interval can be."""
+    if interval is None:
+        return "no interval"
+    lo, hi = ("unbounded" if b is None else f"{b:{spec}}" for b in interval)
+    return f"95% [{lo}, {hi}]"
 
 
 def _common_core_comparison(
@@ -6796,21 +6913,31 @@ def _common_core_comparison(
     m_n, core_n = [v.size for v in m_vals], [v.size for v in core_vals]
     point = estimate_horizontal_log_shift(m_p, m_means, core_p, core_means, ref_n_seeds=m_n, n_seeds=core_n)
     draws = _log_shift_draws(m_p, m_draws, m_n, core_p, core_draws, core_n) if boot is not None else None
-    resolved = draws[np.isfinite(draws)] if draws is not None else np.empty(0)
+    censored = _censored_shift_interval(draws)
     d_hat = point["delta_hat"]
-    interval = _pi95(resolved) if d_hat is not None else None
+    interval = censored["interval95"] if d_hat is not None else None
+    admissible = admissible_log_shift_range(m_p, core_p) if len(m_p) >= 2 and core_p else None
 
     def _covers(reference: float) -> bool | None:
-        return bool(interval[0] <= reference <= interval[1]) if interval is not None else None
+        """`None` when the estimator could not have returned the reference value, so a miss is no evidence."""
+        if _beyond_admissible_end(admissible, reference) is not None:
+            return None
+        return _interval_covers(interval, reference)
 
     shift = {
         **point,
         "interval95": interval,
-        "n_unresolved_draws": int(draws.size - resolved.size) if draws is not None else None,
-        "admissible_shift_range": admissible_log_shift_range(m_p, core_p) if len(m_p) >= 2 and core_p else None,
+        "n_unresolved_draws": censored["n_unresolved_draws"],
+        "pinned_fraction": censored["pinned_fraction"],
+        "censoring": CENSORED_SHIFT_INTERVAL_NOTE,
+        "admissible_shift_range": admissible,
         "residual_to_seed_variance": _residual_to_seed_variance(point, m_vals, core_vals),
         "predicted_by_law": float(law_delta),
         "interval_covers": {"law": _covers(float(law_delta)), "no_shift": _covers(0.0)},
+        "beyond_admissible_end": {
+            "law": _beyond_admissible_end(admissible, float(law_delta)),
+            "no_shift": _beyond_admissible_end(admissible, 0.0),
+        },
     }
     mean_offset = float(offsets.mean()) if pairs else None
 
@@ -6823,7 +6950,7 @@ def _common_core_comparison(
             reading += f"; the difference changes by {float(slope):+.4f} per unit ln P"
             lo_hi = trend["interval95"]
             if lo_hi is not None:
-                if lo_hi[0] <= 0.0 <= lo_hi[1]:
+                if _interval_covers(lo_hi, 0.0):
                     words = "no resolved change with capacity"
                 else:
                     words = ("shrinking" if float(slope) * mean_offset < 0.0 else "growing") + " in magnitude towards large P"
