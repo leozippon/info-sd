@@ -24,7 +24,7 @@
       }
     }
   ],
-  "wave_order": ["core", "second_corpus", "replication", "random_pool", "refinement", "deferred_seed"],
+  "wave_order": ["core", "supply_configuration_b", "second_corpus", "replication", "random_pool", "refinement", "deferred_seed"],
   "single_gpu_max_params": 8000000,
   "epochs": 150,
   "trajectory_epochs": [2, 5, 14, 25, 40, 60, 80, 100, 150],

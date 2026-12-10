@@ -23,6 +23,13 @@ Levels are comparable between `ar` and `mdm` as achieved code lengths (`mdm` bei
 are conditional and are not comparable with either. Across objectives only positions along `log P` (knees,
 elbows, their ratios) and the frozen-representation probes are compared.
 
+Supply comparison (`supply_configuration_b`): the demand matrix's Config B, two thirds of whose parameters
+are sparse Engram tables, runs the `mlm_15` sweep of the reference configuration (same corpus, capacities in
+total parameters, seeds, schedule and readouts; the model constructor is the only difference) and its
+random-pool runs. The analysis compares where the two gain curves bend: at each readout epoch, at each run's
+calibrated peak over its trajectory and at equal `delta_h_individual`, beside the supply ratio at the same
+horizon and the asymptotic one (`_supply_configuration_b`).
+
 Frozen-representation probes (never mixed with the likelihood readouts): fold-disjoint ridge probes of
 burial and long-range contacts on final-layer states of an unseen-fold 3D panel, when the bundle holds one.
 `ar` states are causal (each residue sees its left context only), which handicaps it on both probes.
@@ -91,11 +98,14 @@ from .demand_supply_matrix import (
     BUNDLE_SCHEMA,
     CODE_ROOT,
     CONFIG_A_ID,
+    CONFIG_B_ID,
     DEFAULT_EVAL_DRAWS,
     DEFAULT_UNIFIED_MASK_RATE,
+    DROPOUT_SEED_OFFSET,
     POOLED_SCALE_BOOTSTRAP_NOTE,
     PUBLISHED_SIZING_REL_PATH,
     ProspectiveNaturalBundle,
+    _RANDOM_SUPPLY_TAG_RE,
     _build_epoch_length_sorted_microbatches,
     _build_or_load_frozen_random_aa_store,
     _curve_seed_sd,
@@ -108,8 +118,10 @@ from .demand_supply_matrix import (
     count_prospective_parameters,
     evaluate_logits_at_fixed_temperature,
     load_published_demand_prior,
+    load_random_supply_records,
     parse_nominal_params,
     solve_prospective_config_architecture,
+    supply_constants_from_trajectories,
 )
 
 # The receipt writer of this branch (canonical keys, infra guard, atomic, `.sha256` sidecar). On `main` the
@@ -129,7 +141,19 @@ OBJECTIVES: tuple[str, ...] = ("ar", "mlm_15", "mdm")
 TRAINING_OBJECTIVE: dict[str, str] = {"ar": "ar", "mlm_15": "mlm_15", "mdm": "oa_uniform"}
 CORPUS_NATURAL: str = "natural"
 CORPUS_RANDOM_POOL: str = "random_pool"
-WAVES: tuple[str, ...] = ("core", "refinement", "random_pool", "deferred_seed", "second_corpus", "replication")
+WAVES: tuple[str, ...] = (
+    "core",
+    "refinement",
+    "random_pool",
+    "deferred_seed",
+    "second_corpus",
+    "replication",
+    "supply_configuration_b",
+)
+# The supply comparison: the reference configuration against the demand matrix's Config B (two thirds of its
+# parameters in sparse Engram tables), both under the one objective Config B is built for.
+SUPPLY_COMPARISON_OBJECTIVE: str = "mlm_15"
+CONFIG_RUN_ID_TAGS: dict[str, str] = {CONFIG_A_ID: "", CONFIG_B_ID: "_engram2x"}
 
 # The demand matrix's readout seed and per-tier offsets, so `mlm_15` reproduces its three-tier readout.
 EVAL_SEED: int = 20261209
@@ -226,10 +250,15 @@ class KneeRunSpec:
     weight_decay: float = 0.01
     precision: str = "bf16"
     eval_draws: int = DEFAULT_EVAL_DRAWS
+    config_id: str = CONFIG_A_ID
 
     def __post_init__(self) -> None:
         if self.objective not in OBJECTIVES:
             raise ValueError(f"{self.run_id}: unsupported objective {self.objective!r}")
+        if self.config_id not in CONFIG_RUN_ID_TAGS or (
+            self.config_id != CONFIG_A_ID and self.objective != SUPPLY_COMPARISON_OBJECTIVE
+        ):
+            raise ValueError(f"{self.run_id}: unsupported configuration {self.config_id!r} for objective {self.objective!r}")
         if self.wave not in WAVES:
             raise ValueError(f"{self.run_id}: unsupported wave {self.wave!r}")
         if self.corpus == CORPUS_NATURAL:
@@ -251,6 +280,10 @@ class KneeRunSpec:
     def to_dict(self) -> dict[str, Any]:
         out = asdict(self)
         out["trajectory_epochs"] = [int(e) for e in self.trajectory_epochs]
+        # The reference configuration is not written: its specs, and the config hash a run resumes under, are
+        # those of the runs made before the sweep held a second configuration.
+        if self.config_id == CONFIG_A_ID:
+            del out["config_id"]
         return out
 
     @classmethod
@@ -279,8 +312,10 @@ def build_knee_queue(
 
     Waves, queued in the design's `wave_order`: the core grid, the refinement half-steps (first seed), the
     random-pool memorization runs, the deferred second seed of the most expensive tiers, optionally the core
-    grid (first seed) on a second corpus, and the design's `replication` entries (seeds and, per objective,
-    tiers on one corpus of this queue; a run another wave already queues is not repeated). Within
+    grid (first seed) on a second corpus, the design's `replication` entries (seeds and, per objective,
+    tiers on one corpus of this queue; a run another wave already queues is not repeated), and
+    `supply_configuration_b`: Config B under `SUPPLY_COMPARISON_OBJECTIVE` wherever the reference configuration
+    runs that objective on the first corpus (random pool; core grid at every seed; half-steps at the first). Within
     a wave: first seed before second, small capacities first, objectives interleaved, so that every
     objective's curve fills from the small end. A worker leases only specs of its own world size, so
     single-GPU and 8-GPU workers drain disjoint parts of one queue.
@@ -292,12 +327,14 @@ def build_knee_queue(
     deferred = {str(s) for s in design.get("deferred_second_seed_scales", [])}
     extra_low = {str(k): [str(s) for s in v] for k, v in design.get("extra_low_scales", {}).items()}
 
-    def _spec(wave: str, corpus: str, objective: str, scale_id: str, seed: int, m: int, pool_tokens: int) -> KneeRunSpec:
+    def _spec(
+        wave: str, corpus: str, objective: str, scale_id: str, seed: int, m: int, pool_tokens: int, config_id: str
+    ) -> KneeRunSpec:
         _, target = parse_nominal_params(scale_id)
         epochs, trajectory = _horizon(design, objective, target)
         where = f"m{m}" if corpus == CORPUS_NATURAL else CORPUS_RANDOM_POOL
         return KneeRunSpec(
-            run_id=f"knee_{where}_{objective}_{_scale_slug(scale_id)}_seed{seed}",
+            run_id=f"knee_{where}_{objective}{CONFIG_RUN_ID_TAGS[config_id]}_{_scale_slug(scale_id)}_seed{seed}",
             wave=wave,
             corpus=corpus,
             objective=objective,
@@ -316,6 +353,7 @@ def build_knee_queue(
             weight_decay=float(training["weight_decay"]),
             precision=str(training["precision"]),
             eval_draws=int(training["eval_draws"]),
+            config_id=config_id,
         )
 
     def _natural(
@@ -324,14 +362,25 @@ def build_knee_queue(
         wave_seeds: Sequence[int],
         m: int,
         keep: Callable[[str, int], bool] = lambda s, i: True,
+        config_id: str = CONFIG_A_ID,
     ) -> list[KneeRunSpec]:
         cells = []
         for seed_idx, seed in enumerate(wave_seeds):
             for obj_idx, objective in enumerate(objectives):
                 for scale_id in scales.get(objective, []):
                     if keep(scale_id, seed_idx):
-                        spec = _spec(wave, CORPUS_NATURAL, objective, str(scale_id), seed, m, 0)
+                        spec = _spec(wave, CORPUS_NATURAL, objective, str(scale_id), seed, m, 0, config_id)
                         cells.append(((seed_idx, spec.target_p_total, obj_idx), spec))
+        return [spec for _, spec in sorted(cells, key=lambda c: c[0])]
+
+    def _random_pool(wave: str, pool_objectives: Sequence[str], config_id: str = CONFIG_A_ID) -> list[KneeRunSpec]:
+        cells = []
+        for scale_id in design["random_pool"]["scales"]:
+            _, target = parse_nominal_params(scale_id)
+            n_seq = max(1, int(round(float(design["random_pool"]["tokens_per_param"]) * target / RANDOM_POOL_SEQ_LEN)))
+            for obj_idx, objective in enumerate(pool_objectives):
+                spec = _spec(wave, CORPUS_RANDOM_POOL, objective, str(scale_id), seeds[0], 0, n_seq * RANDOM_POOL_SEQ_LEN, config_id)
+                cells.append(((spec.target_p_total, obj_idx), spec))
         return [spec for _, spec in sorted(cells, key=lambda c: c[0])]
 
     m = int(m_superfamilies)
@@ -340,16 +389,20 @@ def build_knee_queue(
         "core": _natural("core", core, seeds, m, lambda s, i: not (i > 0 and s in deferred)),
         "refinement": _natural("refinement", dict.fromkeys(objectives, design["refinement_scales"]), seeds[:1], m),
     }
-    pool = design["random_pool"]
-    pool_cells = []
-    for scale_id in pool["scales"]:
-        _, target = parse_nominal_params(scale_id)
-        n_seq = max(1, int(round(float(pool["tokens_per_param"]) * target / RANDOM_POOL_SEQ_LEN)))
-        for obj_idx, objective in enumerate(objectives):
-            spec = _spec("random_pool", CORPUS_RANDOM_POOL, objective, str(scale_id), seeds[0], 0, n_seq * RANDOM_POOL_SEQ_LEN)
-            pool_cells.append(((spec.target_p_total, obj_idx), spec))
-    waves["random_pool"] = [spec for _, spec in sorted(pool_cells, key=lambda c: c[0])]
+    waves["random_pool"] = _random_pool("random_pool", objectives)
     waves["deferred_seed"] = _natural("deferred_seed", core, seeds, m, lambda s, i: i > 0 and s in deferred)
+    compared = [o for o in objectives if o == SUPPLY_COMPARISON_OBJECTIVE]
+    waves["supply_configuration_b"] = [
+        *_random_pool("supply_configuration_b", compared, config_id=CONFIG_B_ID),
+        *_natural(
+            "supply_configuration_b",
+            {o: [*core[o], *(str(s) for s in design["refinement_scales"])] for o in compared},
+            seeds,
+            m,
+            lambda s, i: i == 0 or s in core[SUPPLY_COMPARISON_OBJECTIVE],
+            config_id=CONFIG_B_ID,
+        ),
+    ]
     if second_corpus_m is not None:
         waves["second_corpus"] = _natural("second_corpus", core, seeds[:1], int(second_corpus_m))
     run_ids = [spec.run_id for wave in waves.values() for spec in wave]
@@ -1081,10 +1134,14 @@ def build_knee_model(
     target_p_total: int,
     max_seq_len: int,
     device: torch.device,
+    config_id: str = CONFIG_A_ID,
 ) -> tuple[nn.Module, Any, dict[str, Any]]:
-    """The demand matrix's reference backbone at one capacity; the objective only selects causal attention."""
+    """A demand-matrix configuration at one capacity; the objective only selects causal attention.
+
+    For `mlm_15` this is `build_prospective_config_model`, the constructor of the demand matrix's own runs.
+    """
     arch_spec, vocab_kwargs, arch_meta = solve_prospective_config_architecture(
-        CONFIG_A_ID, scale_id, target_p_total=int(target_p_total)
+        config_id, scale_id, target_p_total=int(target_p_total)
     )
     checkpointing = device.type == "cuda" and int(arch_meta["n_params_active_core"]) >= GRADIENT_CHECKPOINTING_MIN_ACTIVE_CORE
     model = build_prospective_model(
@@ -1118,7 +1175,7 @@ def execute_knee_run(
     step is too large for one pass (`forward_micro_batch_size`), the gradients of its micro-batches accumulate
     into the same full-batch update; the ranks of a distributed run then take the same number of passes and
     synchronize on the last. The data order, the
-    masks and the learning rate are functions of `(seed, epoch, step)` only; with the model, the optimizer
+    masks, Config B's dropout and the learning rate are functions of `(seed, epoch, step)` only; with the model, the optimizer
     and the trajectory in one rolling checkpoint, a resumed run continues the interrupted one exactly.
     Every trajectory epoch rewrites a `running` receipt under `partial_runs/`; the `complete` receipt goes to
     `runs/`, where a file means a finished run as in the demand matrix, and replaces the partial one.
@@ -1185,8 +1242,11 @@ def execute_knee_run(
         target_p_total=spec.target_p_total,
         max_seq_len=max(int(DEFAULT_MAX_SEQ_LEN), int(train_store.lengths.max()) + 16),
         device=ctx.device,
+        config_id=spec.config_id,
     )
     param_counts = count_prospective_parameters(backbone)
+    # Config B drops Engram outputs in training, from the global generator: seeded per step, it resumes exactly.
+    seeds_dropout = float(arch_spec.engram_dropout) > 0.0
 
     rank_batch = int(spec.global_batch_size) // int(ctx.world_size)
     pass_batch = forward_micro_batch_size(rank_batch, backbone.spec, gradient_checkpointing=arch_meta["gradient_checkpointing"])
@@ -1395,6 +1455,8 @@ def execute_knee_run(
                 my_indices = rank_slices[ctx.rank]
                 generator = torch.Generator(device=ctx.device)
                 generator.manual_seed(int(spec.seed) + 1_000_003 * epoch + 97 * microstep + ctx.rank)
+                if seeds_dropout:
+                    torch.manual_seed(int(spec.seed) + DROPOUT_SEED_OFFSET + 1_000_003 * epoch + 97 * microstep + ctx.rank)
                 parts: list[tuple[PreparedBatch, float]] = []
                 if my_indices.size > 0:
                     tokens, lengths = train_store.collate_indices(my_indices, device=ctx.device, pad_to_multiple=8)
@@ -1577,6 +1639,16 @@ PARAMETER_COUNT_KEYS: tuple[str, ...] = ("n_params_total", "n_params_core", "n_p
 KNEE_ESTIMATORS: tuple[str, ...] = ("bend_center", "interior_maximum", "half_slope", "elbow")
 # (slower, faster) objectives: InfoSD predicts `P*_slower / P*_faster = c_faster / c_slower`.
 KNEE_PAIRS: tuple[tuple[str, str], ...] = (("mlm_15", "ar"), ("mdm", "ar"), ("mdm", "mlm_15"))
+# The supply comparison. Each parameter axis has its supply constant: bits per total parameter, and bits per
+# active-core parameter (dense: without the embeddings and Config B's sparse tables).
+SUPPLY_CONFIGURATIONS: dict[str, str] = {"configuration_a": CONFIG_A_ID, "configuration_b": CONFIG_B_ID}
+SUPPLY_COMPARISON_PAIR: tuple[str, str] = ("configuration_b", "configuration_a")
+SUPPLY_AXES: dict[str, str] = {"n_params_total": "c_tot", "n_params_active_core": "c_core"}
+# The calibration guardrail of docs/foundational-plm-theory.md, and the values the calibrated peaks are also
+# read at (None: every readout) to show how far they depend on it.
+DELTA_CAL_MAX_BITS: float = 0.25
+DELTA_CAL_MAX_SENSITIVITY: tuple[float | None, ...] = (0.02, 0.05, 0.1, DELTA_CAL_MAX_BITS, 0.5, None)
+INDIVIDUAL_GAIN_SLICES_BITS: tuple[float, ...] = (0.02, 0.05, 0.1, 0.2)
 
 
 def interior_maximum(log_p: Sequence[float], y: Sequence[float]) -> dict[str, Any]:
@@ -2406,6 +2478,238 @@ def _cross_corpus(
     return out
 
 
+def calibrated_peak(points: Sequence[Mapping[str, Any]], delta_cal_max: float | None) -> dict[str, Any] | None:
+    """Largest `delta_h_reuse` of one run over its readouts with `Delta_cal <= delta_cal_max` (None: all of them).
+
+    `at_last_readout`: the peak is the run's last readout, so the gain may still be rising there and the peak
+    is a value at the horizon rather than a maximum the run has passed.
+    """
+    allowed = [p for p in points if delta_cal_max is None or float(p["Delta_cal"]) <= delta_cal_max]
+    if not allowed:
+        return None
+    top = max(allowed, key=lambda p: float(p["delta_h_reuse"]))
+    return {"value": float(top["delta_h_reuse"]), "epoch": int(top["epoch"]), "at_last_readout": top is points[-1]}
+
+
+def reuse_at_individual_gain(points: Sequence[Mapping[str, Any]], level: float) -> dict[str, Any] | None:
+    """`delta_h_reuse` of one run where its `delta_h_individual` first reaches `level`.
+
+    Interpolated between the two readouts that bracket the level, linearly in `delta_h_individual`; None when
+    the run is already above the level at its first readout or never reaches it.
+    """
+    if not points or float(points[0]["delta_h_individual"]) >= level:
+        return None
+    for before, after in zip(points, points[1:]):
+        low, high = float(before["delta_h_individual"]), float(after["delta_h_individual"])
+        if high >= level:
+            share = (level - low) / (high - low)
+            reuse = float(before["delta_h_reuse"]) + share * (float(after["delta_h_reuse"]) - float(before["delta_h_reuse"]))
+            return {"value": reuse, "epoch": int(after["epoch"])}
+    return None
+
+
+def load_asymptotic_supply(calibration_dirs: Sequence[Path | str]) -> dict[str, Any] | None:
+    """Long-horizon random-pool supply of the two configurations, from the demand matrix's calibration.
+
+    Reads `calibrate-random-supply` output directories, finished or still running
+    (`load_random_supply_records`), under their common memorization reference
+    (`supply_constants_from_trajectories`). The supply of a configuration is its memorized bits over each
+    parameter count of `SUPPLY_AXES`, at the last trajectory epoch both configurations have reached;
+    `asymptotic` says whether both calibrations are finished. None without a directory.
+    """
+    if not calibration_dirs:
+        return None
+    records = load_random_supply_records(calibration_dirs)
+    constants = supply_constants_from_trajectories(records)
+    configurations: dict[str, Any] = {}
+    for name, config_id in SUPPLY_CONFIGURATIONS.items():
+        if config_id not in records:
+            continue
+        record = records[config_id]
+        scale_id = _RANDOM_SUPPLY_TAG_RE.fullmatch(Path(record["source"]).stem)["scale_id"]
+        counts = solve_prospective_config_architecture(config_id, scale_id, target_p_total=parse_nominal_params(scale_id)[1])[2]
+        p_total = float(record["parameter_counts"]["n_params_total"])
+        configurations[name] = {
+            "source": record["source"],
+            "complete": bool(record["complete"]),
+            "scale_id": scale_id,
+            "pool_tokens": int(record["d_rand_tokens"]),
+            "epochs": int(record["epochs"]),
+            **{axis: int(counts[axis]) for axis in SUPPLY_AXES},
+            "memorized_bits_by_epoch": {
+                str(pt["epoch"]): float(pt["c_tot_t"]) * p_total for pt in constants["configs"][config_id]["c_trajectory"]
+            },
+        }
+    reached = [set(c["memorized_bits_by_epoch"]) for c in configurations.values()]
+    common = sorted(set.intersection(*reached), key=int) if len(reached) == len(SUPPLY_CONFIGURATIONS) else []
+    supply = {
+        axis: _supply_ratio({name: c["memorized_bits_by_epoch"][common[-1]] / c[axis] for name, c in configurations.items()})
+        for axis in SUPPLY_AXES
+        if common
+    }
+    return {
+        "H_ref": constants["H_ref"],
+        "configurations": configurations,
+        "epoch": int(common[-1]) if common else None,
+        "asymptotic": bool(common) and all(c["complete"] for c in configurations.values()),
+        "supply": supply,
+    }
+
+
+def _supply_ratio(c: Mapping[str, float]) -> dict[str, Any]:
+    """Supply of the two configurations and the location difference it predicts, `ln(P*_b / P*_a) = ln(c_a / c_b)`."""
+    b, a = (c.get(name) for name in SUPPLY_COMPARISON_PAIR)
+    return {**c, "predicted_log_knee_ratio": math.log(a / b) if a and b and a > 0.0 and b > 0.0 else None}
+
+
+def _location_difference(
+    curves: Mapping[str, Sequence[Mapping[str, Any]]], *, n_draws: int, rng: np.random.Generator
+) -> dict[str, Any]:
+    """`shared_shape_fit` of the two configurations' curves on each parameter axis (None where a curve is short)."""
+    return {
+        axis: shared_shape_fit(
+            {name: np.log([r[axis] for r in rows]) for name, rows in curves.items()},
+            {name: [r["values_by_seed"] for r in rows] for name, rows in curves.items()},
+            pairs=(SUPPLY_COMPARISON_PAIR,),
+            n_draws=n_draws,
+            rng=rng,
+        )
+        for axis in SUPPLY_AXES
+    }
+
+
+def _supply_configuration_b(
+    runs: Mapping[str, Sequence[Mapping[str, Any]]],
+    blocks: Mapping[str, Mapping[str, Any]],
+    pools: Mapping[str, Mapping[str, Any]],
+    asymptotic: Mapping[str, Any] | None,
+    *,
+    n_draws: int,
+    rng: np.random.Generator,
+) -> dict[str, Any]:
+    """Config B against the reference configuration on one corpus and objective: where the gain curve bends.
+
+    `runs` are each configuration's natural receipts, `blocks` their `_objective_block`, `pools` their
+    random-pool supply by size. Every comparison is one `shared_shape_fit` of the two configurations' curves
+    of `delta_h_reuse` against `log P`, on each axis of `SUPPLY_AXES`; its `log_knee_ratio` is the location
+    difference `ln(P*_b / P*_a)`, which a supply ratio predicts as `ln(c_a / c_b)`. Three views:
+
+    `calibrated_peaks`: per run `G(P) = max_E delta_h_reuse(P, E)` over the readouts with `Delta_cal` within
+    a limit (`calibrated_peak`), at `DELTA_CAL_MAX_BITS` and at every limit of `DELTA_CAL_MAX_SENSITIVITY`.
+    Beside it stand `asymptotic` (the long random-pool calibration: the prediction that does not depend on a
+    horizon) and, per matched-horizon source, the supply of each configuration at its own peak epoch
+    (`supply_at_peak_epochs`; the epoch is that of the capacity nearest its fitted location).
+    `matched_individual_gain`: per run `delta_h_reuse` where `delta_h_individual` reaches a level of
+    `INDIVIDUAL_GAIN_SLICES_BITS` (`reuse_at_individual_gain`); a capacity that never reaches it is absent.
+    `matched_horizon`: the curves at one readout epoch, beside `supply.matched_horizon` at that epoch.
+
+    Matched-horizon supply, per source, epoch and axis: this trainer's random-pool run of each size
+    (`random_pool/<size>`), and in-sweep the largest `D [L_H_cal - L_T]_+ / P` over capacities.
+
+    A larger asymptotic supply (capacity expansion) moves the calibrated peaks by the asymptotic ratio. A
+    faster write at an equal asymptote moves the matched-horizon curves by the matched-horizon ratio and
+    leaves the calibrated peaks where they are.
+    """
+    def _curves(reading: Callable[[Sequence[Mapping[str, Any]]], dict[str, Any] | None]) -> dict[str, list[dict[str, Any]]]:
+        curves: dict[str, list[dict[str, Any]]] = {}
+        for name, receipts in runs.items():
+            cells: dict[str, list[tuple[Mapping[str, Any], dict[str, Any]]]] = defaultdict(list)
+            for receipt in sorted(receipts, key=lambda r: int(r["run_spec"]["seed"])):
+                read = reading(receipt["trajectory"])
+                if read is not None:
+                    cells[receipt["run_spec"]["scale_id"]].append((receipt["parameter_counts"], read))
+            rows = [
+                {
+                    "scale_id": scale_id,
+                    **{axis: _mean([counts[axis] for counts, _ in cell]) for axis in SUPPLY_AXES},
+                    "values_by_seed": [read["value"] for _, read in cell],
+                    "epoch_by_seed": [read["epoch"] for _, read in cell],
+                    "n_at_last_readout": sum(bool(read.get("at_last_readout")) for _, read in cell),
+                }
+                for scale_id, cell in cells.items()
+            ]
+            curves[name] = sorted(rows, key=lambda r: r["n_params_total"])
+        return curves
+
+    def _view(reading: Callable[[Sequence[Mapping[str, Any]]], dict[str, Any] | None]) -> dict[str, Any]:
+        curves = _curves(reading)
+        return {"curves": curves, "fit": _location_difference(curves, n_draws=n_draws, rng=rng)}
+
+    epochs = sorted(set.intersection(*(set(block["curves"]) for block in blocks.values())), key=int)
+    matched_supply: dict[str, dict[str, Any]] = defaultdict(dict)
+    for epoch in sorted(set.union(*(set(block["curves"]) for block in blocks.values())), key=int):
+        in_sweep = {
+            axis: _supply_ratio(
+                {
+                    name: max(r["individual_bits_per_param"] * r["n_params_total"] / r[axis] for r in block["curves"][epoch])
+                    for name, block in blocks.items()
+                    if epoch in block["curves"]
+                }
+            )
+            for axis in SUPPLY_AXES
+        }
+        matched_supply["in_sweep/individual_bits_per_param_max"][epoch] = in_sweep
+        for scale_id in sorted({s for pool in pools.values() for s in pool}, key=lambda s: parse_nominal_params(s)[1]):
+            measured = {
+                axis: {
+                    name: pool[scale_id][f"{c}_by_epoch"][epoch]
+                    for name, pool in pools.items()
+                    if scale_id in pool and epoch in pool[scale_id][f"{c}_by_epoch"]
+                }
+                for axis, c in SUPPLY_AXES.items()
+            }
+            if any(measured.values()):
+                matched_supply[f"random_pool/{scale_id}"][epoch] = {axis: _supply_ratio(c) for axis, c in measured.items()}
+
+    peaks = {
+        "unconstrained" if limit is None else f"{limit:g}": _view(lambda points, limit=limit: calibrated_peak(points, limit))
+        for limit in DELTA_CAL_MAX_SENSITIVITY
+    }
+    guarded = peaks[f"{DELTA_CAL_MAX_BITS:g}"]
+    # Each configuration's supply at its own peak epoch: that of the capacity nearest its fitted location.
+    at_peak: dict[str, Any] = {}
+    located = guarded["fit"]["n_params_total"]
+    if located is not None:
+        peak_epoch: dict[str, str] = {}
+        for name, rows in guarded["curves"].items():
+            nearest = min(rows, key=lambda r: abs(math.log(r["n_params_total"] / located["locations"][name]["p"])))
+            peak_epoch[name] = str(sorted(nearest["epoch_by_seed"])[(len(nearest["epoch_by_seed"]) - 1) // 2])
+        at_peak["peak_epoch"] = {name: int(epoch) for name, epoch in peak_epoch.items()}
+        at_peak["by_source"] = {
+            source: {
+                axis: _supply_ratio(
+                    {name: by_epoch[epoch][axis][name] for name, epoch in peak_epoch.items() if name in by_epoch.get(epoch, {}).get(axis, {})}
+                )
+                for axis in SUPPLY_AXES
+            }
+            for source, by_epoch in matched_supply.items()
+        }
+    return {
+        "objective": SUPPLY_COMPARISON_OBJECTIVE,
+        "pair": "/".join(SUPPLY_COMPARISON_PAIR),
+        "n_runs": {name: len(receipts) for name, receipts in runs.items()},
+        "supply": {"asymptotic": asymptotic, "matched_horizon": dict(matched_supply)},
+        "calibrated_peaks": {"delta_cal_max_bits": DELTA_CAL_MAX_BITS, "supply_at_peak_epochs": at_peak, "by_delta_cal_max_bits": peaks},
+        "matched_individual_gain": {
+            f"{level:g}": _view(lambda points, level=level: reuse_at_individual_gain(points, level))
+            for level in INDIVIDUAL_GAIN_SLICES_BITS
+        },
+        "matched_horizon": {
+            epoch: {
+                "fit": _location_difference(
+                    {
+                        name: [{**{axis: r[axis] for axis in SUPPLY_AXES}, "values_by_seed": r["delta_h_reuse_by_seed"]} for r in blocks[name]["curves"][epoch]]
+                        for name in SUPPLY_COMPARISON_PAIR
+                    },
+                    n_draws=n_draws,
+                    rng=rng,
+                )
+            }
+            for epoch in epochs
+        },
+    }
+
+
 def _mlm_reference_curve(runs_dir: Path, m_superfamilies: int) -> list[dict[str, Any]]:
     """Seed-mean `mlm_15` curve of the finished demand calibration on the same superfamilies and held-out sets."""
     by_scale: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
@@ -2440,6 +2744,18 @@ def _format_factor(log_ratio: float) -> str:
 def _format_p_interval(entry: Mapping[str, Any] | None) -> str:
     interval = entry and entry["p_interval_95"]
     return f" (95% interval {_format_p(interval[0])} to {_format_p(interval[1])})" if interval else ""
+
+
+def _format_measured_ratio(entry: Mapping[str, Any], predictions: Sequence[tuple[str, float | None]]) -> str:
+    """A fitted log ratio with its interval and the predictions (label, log ratio) the interval covers."""
+    if entry["value"] is None:
+        return "not read"
+    text = _format_factor(entry["value"])
+    if entry["interval_95"] is None:
+        return f"{text} (no interval: a curve has no capacity with two seeds)"
+    low, high = entry["interval_95"]
+    covered = [label for label, value in predictions if value is not None and low <= value <= high]
+    return f"{text} (95% interval {_format_factor(low)} to {_format_factor(high)}; covers {' and '.join(covered) or 'neither prediction'})"
 
 
 def _shared_shape_reading(label: str, joint: Mapping[str, Any]) -> list[str]:
@@ -2511,16 +2827,7 @@ def _cross_corpus_reading(name: str, block: Mapping[str, Any]) -> list[str]:
         )
 
     def _ratio(entry: Mapping[str, Any]) -> str:
-        if entry["value"] is None:
-            return "not read"
-        text = _format_factor(entry["value"])
-        if entry["interval_95"] is None:
-            return f"{text} (no interval: a curve has no capacity with two seeds)"
-        low, high = entry["interval_95"]
-        covered = [
-            label for label, value in (("x1", 0.0), (_format_factor(law) if law is not None else "", law)) if value is not None and low <= value <= high
-        ]
-        return f"{text} (95% interval {_format_factor(low)} to {_format_factor(high)}; covers {' and '.join(covered) or 'neither prediction'})"
+        return _format_measured_ratio(entry, (("x1", 0.0), (_format_factor(law) if law is not None else "", law)))
 
     for objective, by_epoch in block["objectives"].items():
         epoch = list(by_epoch)[-1]
@@ -2542,6 +2849,101 @@ def _cross_corpus_reading(name: str, block: Mapping[str, Any]) -> list[str]:
                     else ""
                 )
             )
+    return lines
+
+
+def _supply_configuration_reading(name: str, block: Mapping[str, Any]) -> list[str]:
+    pair = block["pair"]
+    asymptotic, matched = block["supply"]["asymptotic"], block["supply"]["matched_horizon"]
+    peaks = block["calibrated_peaks"]
+    limit = f"{peaks['delta_cal_max_bits']:g}"
+    lines = [
+        f"{name}, {block['objective']}: Config B against Config A, {block['n_runs']['configuration_b']} and "
+        f"{block['n_runs']['configuration_a']} runs. Every ratio is P*_B / P*_A, where the gain curve bends, from one "
+        "shared-shape fit; a supply ratio c_A / c_B predicts it. A larger asymptotic supply (capacity expansion) moves "
+        "the calibrated peaks by the asymptotic ratio; a faster write at an equal asymptote moves the matched-horizon "
+        "curves by the matched-horizon ratio and leaves the calibrated peaks in place (x1)."
+    ]
+
+    def _predicted(entry: Mapping[str, Any] | None) -> float | None:
+        return entry["predicted_log_knee_ratio"] if entry else None
+
+    def _supplies(entry: Mapping[str, Any]) -> str:
+        return " and ".join(f"c_{label} = {entry[key]:.3g}" for label, key in (("A", "configuration_a"), ("B", "configuration_b")) if key in entry)
+
+    long_run = {axis: _predicted(asymptotic["supply"].get(axis)) for axis in SUPPLY_AXES} if asymptotic else dict.fromkeys(SUPPLY_AXES)
+    if asymptotic is None:
+        lines.append("  Asymptotic supply: no random-supply calibration was given, so the horizon-free prediction is absent.")
+    elif not asymptotic["supply"]:
+        lines.append("  Asymptotic supply: the calibration holds no epoch both configurations have reached.")
+    else:
+        total = asymptotic["supply"]["n_params_total"]
+        state = "both calibrations finished" if asymptotic["asymptotic"] else "a calibration still running, so not yet an asymptote"
+        lines.append(
+            f"  Asymptotic supply at epoch {asymptotic['epoch']} ({state}): {_supplies(total)} bits per total parameter"
+            + (
+                f", predicting {_format_factor(long_run['n_params_total'])} on total parameters and "
+                f"{_format_factor(long_run['n_params_active_core'])} on the active core."
+                if long_run["n_params_total"] is not None
+                else "; a configuration has memorized nothing, so it predicts no finite ratio."
+            )
+        )
+
+    def _measured(fit: Mapping[str, Any] | None, predictions: Sequence[tuple[str, float | None]]) -> str:
+        if fit is None:
+            return "not read (a configuration has fewer than six capacities)"
+        return _format_measured_ratio(fit["log_knee_ratio"][pair], predictions) + (
+            "; the two curves differ in shape" if fit["collapse"]["shapes_differ"] else ""
+        )
+
+    def _against(axis: str) -> tuple[tuple[str, float | None], ...]:
+        value = long_run[axis]
+        return (("x1", 0.0), (f"the asymptotic {_format_factor(value)}" if value is not None else "", value))
+
+    guarded = peaks["by_delta_cal_max_bits"][limit]
+    at_horizon = {
+        config: f"{sum(r['n_at_last_readout'] > 0 for r in rows)} of {len(rows)}" for config, rows in guarded["curves"].items()
+    }
+    lines.append(
+        f"  Calibrated peaks (Delta_cal <= {limit} bits/res): {_measured(guarded['fit']['n_params_total'], _against('n_params_total'))} "
+        f"on total parameters, {_measured(guarded['fit']['n_params_active_core'], _against('n_params_active_core'))} on the active "
+        f"core. The peak is the last readout, a value at the horizon and not a maximum the run has passed, for "
+        f"{at_horizon['configuration_a']} capacities of Config A and {at_horizon['configuration_b']} of Config B."
+    )
+    at_peak = peaks["supply_at_peak_epochs"]
+    if at_peak:
+        shown = [
+            f"{source} {_format_factor(_predicted(by_axis['n_params_total']))} ({_supplies(by_axis['n_params_total'])})"
+            if _predicted(by_axis["n_params_total"]) is not None
+            else f"{source} no finite ratio ({_supplies(by_axis['n_params_total']) or 'not measured'})"
+            for source, by_axis in at_peak["by_source"].items()
+        ]
+        lines.append(
+            f"    Supply at the peak epochs of the capacities nearest the bend (Config A epoch {at_peak['peak_epoch']['configuration_a']}, "
+            f"Config B epoch {at_peak['peak_epoch']['configuration_b']}), bits per total parameter, predicts: " + "; ".join(shown) + "."
+        )
+    sensitivity = "; ".join(
+        f"{key} {_format_factor(view['fit']['n_params_total']['log_knee_ratio'][pair]['value'])}"
+        if view["fit"]["n_params_total"] is not None and view["fit"]["n_params_total"]["log_knee_ratio"][pair]["value"] is not None
+        else f"{key} not read"
+        for key, view in peaks["by_delta_cal_max_bits"].items()
+    )
+    lines.append(f"    By the limit on Delta_cal (bits/res), on total parameters: {sensitivity}.")
+    for level, view in block["matched_individual_gain"].items():
+        counts = ", ".join(f"{len(view['curves'][config])} of Config {label}" for label, config in (("A", "configuration_a"), ("B", "configuration_b")))
+        lines.append(
+            f"  Equal delta_h_individual = {level} bits/res ({counts} capacities reach it between two readouts): "
+            f"{_measured(view['fit']['n_params_total'], _against('n_params_total'))} on total parameters."
+        )
+    for epoch, view in block["matched_horizon"].items():
+        predictions = [
+            (source, _predicted(by_epoch[epoch]["n_params_total"])) for source, by_epoch in matched.items() if epoch in by_epoch
+        ]
+        shown = "; ".join(f"{source} predicts {_format_factor(value) if value is not None else 'no finite ratio'}" for source, value in predictions)
+        lines.append(
+            f"  Matched horizon, epoch {epoch}, on total parameters: {_measured(view['fit']['n_params_total'], (('x1', 0.0), *predictions))}"
+            + (f"; {shown}." if shown else ".")
+        )
     return lines
 
 
@@ -2649,6 +3051,8 @@ def _reading(result: Mapping[str, Any]) -> list[str]:
             )
     for name, block in result["cross_corpus"].items():
         lines.extend(_cross_corpus_reading(name, block))
+    for name, block in result["supply_configuration_b"].items():
+        lines.extend(_supply_configuration_reading(name, block))
     return lines
 
 
@@ -2657,6 +3061,7 @@ def analyze_knee_sweep(
     *,
     design: Mapping[str, Any],
     receipts_root: Path | str = CODE_ROOT,
+    random_supply_dirs: Sequence[Path | str] = (),
     bootstrap_draws: int = DEFAULT_BOOTSTRAP_DRAWS,
     bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
 ) -> dict[str, Any]:
@@ -2676,12 +3081,19 @@ def analyze_knee_sweep(
     held-out homologs, a lower bound on `c(t)`; its maximum over capacities enters the alignment. Knees are
     aligned per epoch across objectives against every source, one estimator at a time (`alignment`), and the
     knee ratios are measured directly by `shared_shape_fit` and set beside every source's prediction. With a
-    second corpus, `cross_corpus` compares the two M per objective and epoch (`_cross_corpus`).
+    second corpus, `cross_corpus` compares the two M per objective and epoch (`_cross_corpus`). All of that is
+    the reference configuration; with Config B runs, `supply_configuration_b` compares the two configurations
+    on each corpus both ran (`_supply_configuration_b`), with the asymptotic supply of `random_supply_dirs`.
     """
     receipts = load_knee_receipts(out_dir)
     rng = np.random.default_rng(int(bootstrap_seed))
     root = Path(receipts_root)
     prior = load_prior_supply_receipts(design, root)
+    by_configuration = {
+        name: [r for r in receipts if r["run_spec"].get("config_id", CONFIG_A_ID) == config_id]
+        for name, config_id in SUPPLY_CONFIGURATIONS.items()
+    }
+    receipts = by_configuration["configuration_a"]
     pool = _random_pool_supply([r for r in receipts if r["corpus"]["kind"] == CORPUS_RANDOM_POOL])
     sizing_json = root / PUBLISHED_SIZING_REL_PATH
     published = load_published_demand_prior(sizing_json) if sizing_json.is_file() else None
@@ -2765,6 +3177,37 @@ def analyze_knee_sweep(
             "mlm_15_contrast_with_demand_calibration": contrast,
         }
 
+    compared = by_configuration["configuration_b"]
+    asymptotic = load_asymptotic_supply(random_supply_dirs)
+    supply_comparison: dict[str, Any] = {}
+    for m in sorted({int(r["corpus"]["m_superfamilies"]) for r in compared if r["corpus"]["kind"] == CORPUS_NATURAL}):
+        reference_block = corpora.get(f"m{m}", {}).get("objectives", {}).get(SUPPLY_COMPARISON_OBJECTIVE)
+        if reference_block is None:
+            continue
+        runs = {
+            name: [
+                r
+                for r in by_configuration[name]
+                if r["corpus"].get("m_superfamilies") == m and r["run_spec"]["objective"] == SUPPLY_COMPARISON_OBJECTIVE
+            ]
+            for name in SUPPLY_CONFIGURATIONS
+        }
+        blocks = {
+            "configuration_a": reference_block,
+            "configuration_b": _objective_block(runs["configuration_b"], SUPPLY_COMPARISON_OBJECTIVE, n_draws=int(bootstrap_draws), rng=rng),
+        }
+        pools = {
+            "configuration_a": pool.get(SUPPLY_COMPARISON_OBJECTIVE, {}),
+            "configuration_b": _random_pool_supply([r for r in compared if r["corpus"]["kind"] == CORPUS_RANDOM_POOL]).get(
+                SUPPLY_COMPARISON_OBJECTIVE, {}
+            ),
+        }
+        supply_comparison[f"m{m}"] = {
+            **_supply_configuration_b(runs, blocks, pools, asymptotic, n_draws=int(bootstrap_draws), rng=rng),
+            "configuration_b": blocks["configuration_b"],
+        }
+
+    receipts = [*receipts, *compared]
     result: dict[str, Any] = {
         "schema": ANALYSIS_SCHEMA,
         "experiment": EXPERIMENT,
@@ -2797,6 +3240,14 @@ def analyze_knee_sweep(
                 "log_knee_ratio and log_level_ratio, larger over smaller; common_holdout reads the larger corpus on the "
                 "smaller one's unseen homologs, own_holdouts each corpus on its own"
             ),
+            "supply_configuration_b": (
+                f"{CONFIG_B_ID} against {CONFIG_A_ID} under {SUPPLY_COMPARISON_OBJECTIVE}; log_knee_ratio "
+                "configuration_b/configuration_a = ln(P*_b / P*_a) from one shared-shape fit per view, on n_params_total "
+                "and on n_params_active_core (dense: without embeddings and sparse tables); a supply ratio predicts "
+                "ln(c_a / c_b), with c in bits per parameter of the same axis"
+            ),
+            "delta_cal_max_bits": DELTA_CAL_MAX_BITS,
+            "individual_gain_slices_bits": list(INDIVIDUAL_GAIN_SLICES_BITS),
             "E_gen_peak_fraction": E_GEN_PEAK_FRACTION,
             "E_mem_individual_bits": E_MEM_INDIVIDUAL_BITS,
             "level_comparability": (
@@ -2807,6 +3258,7 @@ def analyze_knee_sweep(
         "supply": {"prior_receipts": prior, "random_pool": pool},
         "corpora": corpora,
         "cross_corpus": _cross_corpus(corpora, n_draws=int(bootstrap_draws), rng=rng),
+        "supply_configuration_b": supply_comparison,
     }
     result["reading"] = _reading(result)
     return result

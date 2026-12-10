@@ -8,7 +8,8 @@ Subcommands:
                       it adds and reorders specs, drops them only on request and refuses to alter one
   - run-worker        lease and run the queue's specs of this worker's world size (one process per GPU for
                       the single-GPU specs, `torchrun` with 8 processes for the others); Spot-safe
-  - analyze           knees, regimes, supply constants and their alignment from whatever receipts exist
+  - analyze           knees, regimes, supply constants and their alignment from whatever receipts exist;
+                      with Config B runs, the comparison of the two configurations
 """
 from __future__ import annotations
 
@@ -79,6 +80,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=REPO_ROOT,
         help="Checkout whose results/ holds the earlier supply receipts, the published sizing and the demand calibration runs",
     )
+    p.add_argument(
+        "--random-supply-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help="A calibrate-random-supply output directory of Config A or B, finished or running (repeatable): the asymptotic supply",
+    )
     p.add_argument("--bootstrap-draws", type=int, default=DEFAULT_BOOTSTRAP_DRAWS)
     p.add_argument("--bootstrap-seed", type=int, default=DEFAULT_BOOTSTRAP_SEED)
     return parser
@@ -133,6 +141,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.out_dir,
             design=design,
             receipts_root=args.receipts_root,
+            random_supply_dirs=args.random_supply_dir,
             bootstrap_draws=args.bootstrap_draws,
             bootstrap_seed=args.bootstrap_seed,
         )

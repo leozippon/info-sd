@@ -15,7 +15,10 @@ from src.infosd.architectures.spec import AA20, LOG2_20, MASK_TOKEN_ID
 from src.infosd.prospective_validation import three_objective_capacity_knee as knee
 from src.infosd.prospective_validation.demand_supply_matrix import (
     BUNDLE_SCHEMA,
+    CONFIG_A_ID,
+    CONFIG_B_ID,
     PUBLISHED_SIZING_REL_PATH,
+    SUPPLY_REFERENCE_PROTOCOL,
     ProspectiveNaturalBundle,
     evaluate_logits_at_fixed_temperature,
     evaluate_unified_three_tier_readout,
@@ -216,8 +219,11 @@ def test_mlm_readout_reproduces_the_demand_matrix_readout(compact_bundle: Prospe
     assert mine["delta_h_reuse"] == pytest.approx(LOG2_20 - mine["L_H_cal"], abs=1e-12)
 
 
-def test_resumed_run_is_identical_to_an_uninterrupted_one(tmp_path: Path, compact_bundle: ProspectiveNaturalBundle) -> None:
-    spec = _spec("mdm")
+@pytest.mark.parametrize(("objective", "config_id"), [("mdm", CONFIG_A_ID), ("mlm_15", CONFIG_B_ID)])
+def test_resumed_run_is_identical_to_an_uninterrupted_one(
+    tmp_path: Path, compact_bundle: ProspectiveNaturalBundle, objective: str, config_id: str
+) -> None:
+    spec = _spec(objective, config_id=config_id)
     straight = knee.execute_knee_run(spec, tmp_path / "straight", bundle=compact_bundle, device="cpu")
     assert straight["status"] == "complete" and [p["epoch"] for p in straight["trajectory"]] == [1, 3]
 
@@ -248,8 +254,15 @@ def test_resumed_run_is_identical_to_an_uninterrupted_one(tmp_path: Path, compac
     assert all(math.isfinite(probes[k]) for k in ("burial_r2", "contact_auroc", "contact_p_at_l", "contact_p_at_l5"))
     assert resumed["stability_probe"]["status"] == "not_run"
     assert resumed["parameter_counts"]["n_params_total"] == pytest.approx(20_000, rel=0.05)
+    # Config B holds two thirds of its parameters in sparse tables and drops their output in training (the
+    # dropout is seeded per step, or the resumed run would differ); the reference spec does not name its configuration.
+    tables = resumed["parameter_counts"]["n_params_sparse_engram"]
+    if config_id == CONFIG_B_ID:
+        assert resumed["run_spec"]["config_id"] == CONFIG_B_ID and tables == pytest.approx(2.0 * resumed["parameter_counts"]["n_params_active_core"], rel=0.05)
+    else:
+        assert "config_id" not in resumed["run_spec"] and tables == 0
 
-    other = _spec("mdm", seed=4)  # a checkpoint of another spec must not be resumed
+    other = _spec(objective, config_id=config_id, seed=4)  # a checkpoint of another spec must not be resumed
     (tmp_path / "clash" / "checkpoints" / other.run_id).mkdir(parents=True)
     (tmp_path / "clash" / "checkpoints" / other.run_id / "ckpt_latest.pt").write_bytes(
         (out / "checkpoints" / spec.run_id / "ckpt_latest.pt").read_bytes()
@@ -415,7 +428,8 @@ def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tm
     assert queue[0].run_id == "knee_m512_ar_0p05m_seed20261209"
     assert {s.objective for s in queue if s.scale_id == "0.05m"} == {"ar"}
 
-    second_seed_150m = [s for s in queue if s.scale_id == "150m" and s.seed == design["seeds"][1]]
+    reference = [s for s in queue if s.config_id == CONFIG_A_ID]
+    second_seed_150m = [s for s in reference if s.scale_id == "150m" and s.seed == design["seeds"][1]]
     assert len(second_seed_150m) == 3 and {s.wave for s in second_seed_150m} == {"deferred_seed"} and queue[-1].wave == "deferred_seed"
     assert all((s.world_size == 1) == (s.target_p_total <= 8_000_000) and s.world_size in (1, 8) for s in queue)
     assert {s.scale_id for s in queue if s.wave == "random_pool"} == {"2m", "8m"}
@@ -435,6 +449,22 @@ def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tm
     assert {(s.objective, s.scale_id) for s in second if s.world_size == 1} <= {(s.objective, s.scale_id) for s in replicated if s.seed == seeds[1]}
     assert not any(s.m_superfamilies == 2048 for s in knee.build_knee_queue(design, m_superfamilies=512))  # nor without that corpus
 
+    # Config B runs wherever the reference configuration runs MLM-15% on the first corpus and on the random
+    # pool, under its own run ids; a reference spec is written as before the sweep held a second configuration.
+    compared = [s for s in queue if s.wave == "supply_configuration_b"]
+    assert compared == [s for s in queue if s.config_id == CONFIG_B_ID] and {s.objective for s in compared} == {"mlm_15"}
+    cells = {(s.corpus, s.m_superfamilies, s.scale_id, s.seed, s.random_pool_tokens, s.world_size, s.epochs) for s in compared}
+    assert len(cells) == len(compared) == 19 and cells == {
+        (s.corpus, s.m_superfamilies, s.scale_id, s.seed, s.random_pool_tokens, s.world_size, s.epochs)
+        for s in reference
+        if s.objective == "mlm_15" and s.m_superfamilies in (0, 512)
+    }
+    assert compared[0].run_id == "knee_random_pool_mlm_15_engram2x_2m_seed20261209" and compared[-1].run_id == "knee_m512_mlm_15_engram2x_150m_seed20261219"
+    assert all(("config_id" in item) == (item["wave"] == "supply_configuration_b") for item in doc["specs"])
+    assert not any(s.config_id == CONFIG_B_ID for s in knee.build_knee_queue({**design, "objectives": ["ar"]}, m_superfamilies=512))
+    with pytest.raises(ValueError, match="unsupported configuration"):
+        knee.KneeRunSpec.from_dict({**compared[0].to_dict(), "objective": "ar"})
+
 
 def test_queue_rebuild_adds_specs_drops_them_on_request_and_never_alters_one(tmp_path: Path) -> None:
     design = knee.load_knee_design()
@@ -442,17 +472,17 @@ def test_queue_rebuild_adds_specs_drops_them_on_request_and_never_alters_one(tmp
     first = knee.build_knee_queue({**design, "replication": []}, m_superfamilies=512, second_corpus_m=2048)
     knee.write_knee_queue(first, queue_json, design=design)
 
-    # Rebuilt with further seeds and without a wave: the specs that stay are the ones the workers already know,
-    # and the wave is dropped only on request.
+    # Rebuilt with further seeds and without the half-steps: the specs that stay are the ones the workers already
+    # know, and the half-steps (the refinement wave and Config B's) are dropped only on request.
     rebuilt = knee.build_knee_queue({**design, "refinement_scales": []}, m_superfamilies=512, second_corpus_m=2048)
     before = queue_json.read_bytes()
-    with pytest.raises(RuntimeError, match="drops 15 queued specs"):
+    with pytest.raises(RuntimeError, match="drops 20 queued specs"):
         knee.write_knee_queue(rebuilt, queue_json, design=design)
     assert queue_json.read_bytes() == before
     doc = knee.write_knee_queue(rebuilt, queue_json, design=design, drop_specs=True)
     known = {s.run_id: s for s in first}
-    refinement = [s.run_id for s in first if s.wave == "refinement"]
-    assert refinement and doc["dropped_run_ids"] == refinement
+    half_steps = [s.run_id for s in first if s.scale_id in design["refinement_scales"]]
+    assert {s.wave for s in first if s.run_id in half_steps} == {"refinement", "supply_configuration_b"} and doc["dropped_run_ids"] == half_steps
     assert {s.run_id for s in rebuilt} - set(known) == {s.run_id for s in rebuilt if s.wave == "replication"} != set()
     assert all(known[s.run_id] == s for s in rebuilt if s.run_id in known)
     assert json.loads(queue_json.read_text(encoding="utf-8"))["n_specs"] == len(rebuilt)
@@ -887,3 +917,135 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     assert "shared-shape fit of ar, mlm_15, mdm" in reading and "no knee ratio is read." in reading
     assert "The shapes differ: the shared shape costs an excess mean square of" in reading and "read the separate bend centres" in reading
     assert "epoch 60, elbow: knees (ar 3.97M" in reading and "(smooth curvature: these elbows follow the grid centre)" in reading
+
+
+def test_supply_comparison_separates_capacity_expansion_from_write_speed(tmp_path: Path) -> None:
+    """Config B writes twice as fast as Config A early and holds half as much per total parameter in the end.
+
+    The curve of each configuration bends at `demand / c(E)`. At a matched horizon Config B therefore bends at
+    half of Config A's capacity at epoch 14, at the same capacity at epoch 40 and at twice it at epoch 100;
+    the calibrated peaks sit at the last readout (below 35M parameters) and follow the asymptotic supply.
+    """
+    supply = {CONFIG_A_ID: {14: 0.25, 40: 0.5, 100: 1.0}, CONFIG_B_ID: {14: 0.5, 40: 0.5, 100: 0.5}}
+    dense = {CONFIG_A_ID: 0.99, CONFIG_B_ID: 1.0 / 3.0}  # the active core's share of the total parameters
+    grid = {"0.1m": 0.1e6, "0.2m": 0.2e6, "0.5m": 0.5e6, "1m": 1e6, "2m": 2e6, "4m": 4e6, "8m": 8e6, "16m": 16e6, "35m": 35e6, "70m": 70e6, "150m": 150e6}  # fmt: skip
+    out = tmp_path / "sweep"
+
+    def _receipt(run_id: str, config_id: str, scale_id: str, seed: int, corpus: dict, p: float, trajectory: list[dict]) -> None:
+        doc = {
+            "schema": knee.RUN_RECEIPT_SCHEMA, "status": "complete", "run_id": run_id, "corpus": corpus, "trajectory": trajectory,
+            "run_spec": {"objective": "mlm_15", "scale_id": scale_id, "seed": seed, **({"config_id": config_id} if config_id == CONFIG_B_ID else {})},
+            "parameter_counts": {"n_params_total": int(p), "n_params_core": int(dense[config_id] * p), "n_params_active_core": int(dense[config_id] * p)},
+        }  # fmt: skip
+        knee.write_json_with_sha256(out / "runs" / f"{run_id}.json", doc)
+
+    def _point(config_id: str, p: float, epoch: int, offset: float) -> dict:
+        reuse = float(_smooth_hinge_curve(np.asarray(p), 3.0e6 / supply[config_id][epoch], width=0.5)) + offset
+        individual = {14: 0.02, 40: 0.04, 100: 0.08 if p >= 0.5e6 else 0.045}[epoch]
+        l_h = LOG2_20 - reuse
+        return {
+            "epoch": epoch, "L_F": l_h + 0.08, "L_F_cal": l_h + 0.08, "L_H": l_h, "L_H_cal": l_h, "L_T": l_h - individual, "L_T_cal": l_h - individual,
+            "Delta_cal": 0.3 if epoch == 100 and p >= 35e6 else 0.0,  # the largest capacities end miscalibrated
+            "delta_h_shared_cal": reuse - 0.08, "delta_h_family": 0.08, "delta_h_reuse": reuse, "delta_h_individual": individual, "frozen_probes": None,
+        }  # fmt: skip
+
+    natural = {"kind": knee.CORPUS_NATURAL, "m_superfamilies": 512, "realized_d_tokens": 12_000_000}
+    for config_id, tag in knee.CONFIG_RUN_ID_TAGS.items():
+        for scale_id, p in grid.items():
+            for seed, offset in ((1, 0.001), (2, -0.001))[: 2 if scale_id in ("0.1m", "0.5m", "2m", "8m", "35m", "150m") else 1]:
+                trajectory = [_point(config_id, p, epoch, offset) for epoch in (14, 40, 100)]
+                _receipt(f"knee_m512_mlm_15{tag}_{scale_id}_seed{seed}", config_id, scale_id, seed, natural, p, trajectory)
+        pool = [{"epoch": e, "c_tot_t": c, "c_core_t": c / dense[config_id], "L_T": 4.0} for e, c in supply[config_id].items()]
+        _receipt(f"knee_random_pool_mlm_15{tag}_2m_seed1", config_id, "2m", 1, {"kind": knee.CORPUS_RANDOM_POOL, "realized_d_tokens": 3_200_000}, 2.0e6, pool)
+
+    # The demand matrix's long calibration of the two configurations: 1.0 and 0.5 bits per total parameter.
+    pool_tokens, p_total = 6_400_000, 8_000_000
+    (tmp_path / "random_supply").mkdir()
+    for config_id, c in ((CONFIG_A_ID, 1.0), (CONFIG_B_ID, 0.5)):
+        record = {
+            "config_id": config_id, "d_rand_tokens": pool_tokens, "seed": 1, "epochs": 8000, "trajectory_epoch_grid": [4000, 8000], "readout": {},
+            "memorization_reference": SUPPLY_REFERENCE_PROTOCOL, "parameter_counts": {"n_params_total": p_total},
+            "trajectory": [
+                {"epoch": e, "L_train": LOG2_20 - share * c * p_total / pool_tokens, "L_objective_epoch_mean": 4.0, "L_heldout_raw": 4.4,
+                 "L_heldout_cal": LOG2_20, "T_heldout": 2.0, "H_unigram": LOG2_20}
+                for e, share in ((4000, 0.8), (8000, 1.0))
+            ],
+        }  # fmt: skip
+        (tmp_path / "random_supply" / f"random_supply_{config_id}_8m_d{pool_tokens}_ep8000_s1.json").write_text(json.dumps(record), encoding="utf-8")
+
+    argv = ["analyze", "--out-dir", str(out), "--receipts-root", str(tmp_path), "--analysis-json", str(tmp_path / "analysis.json")]
+    assert cli_main(argv + ["--random-supply-dir", str(tmp_path / "random_supply"), "--bootstrap-draws", "200"]) == 0
+    result = json.loads((tmp_path / "analysis.json").read_text(encoding="utf-8"))
+
+    # The reference configuration's own analysis does not see Config B's runs.
+    assert result["inputs"]["n_receipts_complete"] == 36
+    assert [r["n_seeds"] for r in result["corpora"]["m512"]["objectives"]["mlm_15"]["curves"]["14"]] == [2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2]
+    assert result["supply"]["random_pool"]["mlm_15"]["2m"]["c_tot_by_epoch"] == {"14": 0.25, "40": 0.5, "100": 1.0}
+
+    block = result["supply_configuration_b"]["m512"]
+    pair, total, core = block["pair"], "n_params_total", "n_params_active_core"
+    assert pair == "configuration_b/configuration_a" and block["n_runs"] == {"configuration_a": 17, "configuration_b": 17}
+    to_core = math.log(dense[CONFIG_B_ID] / dense[CONFIG_A_ID])  # the same bend on the active-core axis
+
+    def _measured(view: dict, axis: str) -> dict:
+        return view["fit"][axis]["log_knee_ratio"][pair]
+
+    matched = block["supply"]["matched_horizon"]["random_pool/2m"]
+    for epoch, log_ratio in (("14", -math.log(2.0)), ("40", 0.0), ("100", math.log(2.0))):
+        assert matched[epoch][total]["predicted_log_knee_ratio"] == pytest.approx(log_ratio, abs=1e-12)
+        assert matched[epoch][core]["predicted_log_knee_ratio"] == pytest.approx(log_ratio + to_core, abs=1e-6)
+        assert _measured(block["matched_horizon"][epoch], total)["value"] == pytest.approx(log_ratio, abs=0.01)
+        assert _measured(block["matched_horizon"][epoch], core)["value"] == pytest.approx(log_ratio + to_core, abs=0.01)
+        low, high = _measured(block["matched_horizon"][epoch], total)["interval_95"]
+        assert low < log_ratio < high and high - low < 0.3
+    assert set(block["supply"]["matched_horizon"]) == {"random_pool/2m", "in_sweep/individual_bits_per_param_max"}
+
+    asymptotic = block["supply"]["asymptotic"]
+    assert asymptotic["asymptotic"] is True and asymptotic["epoch"] == 8000
+    assert asymptotic["supply"][total]["predicted_log_knee_ratio"] == pytest.approx(math.log(2.0), abs=0.002)  # realized 8m sizes
+    counts = asymptotic["configurations"]
+    assert asymptotic["supply"][core]["predicted_log_knee_ratio"] == pytest.approx(
+        math.log(2.0 * counts["configuration_b"][core] / counts["configuration_a"][core]), abs=1e-9
+    )
+
+    peaks = block["calibrated_peaks"]
+    assert peaks["delta_cal_max_bits"] == 0.25 and list(peaks["by_delta_cal_max_bits"]) == ["0.02", "0.05", "0.1", "0.25", "0.5", "unconstrained"]
+    guarded, free = peaks["by_delta_cal_max_bits"]["0.25"], peaks["by_delta_cal_max_bits"]["unconstrained"]
+    assert _measured(guarded, total)["value"] == pytest.approx(math.log(2.0), abs=0.02)
+    assert _measured(guarded, core)["value"] == pytest.approx(math.log(2.0) + to_core, abs=0.02)
+    low, high = _measured(guarded, total)["interval_95"]
+    assert 0.0 < low < math.log(2.0) < high  # the peaks moved by the asymptotic ratio, not by nothing
+    rows = {r["scale_id"]: r for r in guarded["curves"]["configuration_a"]}
+    assert rows["16m"]["epoch_by_seed"] == [100] and rows["16m"]["n_at_last_readout"] == 1
+    assert rows["150m"]["epoch_by_seed"] == [40, 40] and rows["150m"]["n_at_last_readout"] == 0  # its last readout is over the limit
+    assert {r["scale_id"]: r["epoch_by_seed"] for r in free["curves"]["configuration_a"]}["150m"] == [100, 100]
+    at_peak = peaks["supply_at_peak_epochs"]
+    assert at_peak["peak_epoch"]["configuration_a"] == 100
+    assert at_peak["by_source"]["random_pool/2m"][total]["configuration_a"] == 1.0
+
+    slices = block["matched_individual_gain"]
+    assert list(slices) == ["0.02", "0.05", "0.1", "0.2"]
+    # 0.02 is reached before the first readout and 0.1 never; 0.05 between epochs 40 and 100 from 0.5M parameters up.
+    assert all(slices[level]["curves"] == {"configuration_a": [], "configuration_b": []} and slices[level]["fit"][total] is None for level in ("0.02", "0.1", "0.2"))
+    assert [len(rows) for rows in slices["0.05"]["curves"].values()] == [9, 9]
+    assert 0.0 < _measured(slices["0.05"], total)["value"] < math.log(2.0)  # a quarter of the way from epoch 40 to epoch 100
+
+    points = [{"epoch": e, "delta_h_reuse": r, "Delta_cal": c, "delta_h_individual": i} for e, r, c, i in ((2, 0.1, 0.0, 0.0), (5, 0.3, 0.1, 0.04), (14, 0.2, 0.4, 0.12))]
+    assert knee.calibrated_peak(points, 0.25) == {"value": 0.3, "epoch": 5, "at_last_readout": False}
+    assert knee.calibrated_peak(points, 0.05) == {"value": 0.1, "epoch": 2, "at_last_readout": False}
+    assert knee.calibrated_peak(points[:2], None)["at_last_readout"] is True and knee.calibrated_peak(points[2:], 0.25) is None
+    assert knee.reuse_at_individual_gain(points, 0.08) == {"value": pytest.approx(0.25), "epoch": 14}
+    assert knee.reuse_at_individual_gain(points, 0.2) is None and knee.reuse_at_individual_gain(points[1:], 0.04) is None
+
+    reading = "\n".join(result["reading"])
+    assert "Asymptotic supply at epoch 8000 (both calibrations finished): c_A = 0.999 and c_B = 0.5 bits per total parameter, predicting x2 on total" in reading
+    assert "Calibrated peaks (Delta_cal <= 0.25 bits/res): x2.01 (95% interval" in reading and "covers the asymptotic x2) on total parameters" in reading
+    assert "for 8 of 11 capacities of Config A" in reading and "By the limit on Delta_cal (bits/res), on total parameters: 0.02 x2.01;" in reading
+    assert "Equal delta_h_individual = 0.1 bits/res (0 of Config A, 0 of Config B capacities reach it between two readouts): not read" in reading
+    assert "Matched horizon, epoch 14, on total parameters: x0.501 (95% interval" in reading and "random_pool/2m predicts x0.5." in reading
+
+    # Without the calibration the comparison stands and says the horizon-free prediction is absent.
+    assert cli_main(argv + ["--bootstrap-draws", "20"]) == 0
+    bare = json.loads((tmp_path / "analysis.json").read_text(encoding="utf-8"))
+    assert bare["supply_configuration_b"]["m512"]["supply"]["asymptotic"] is None
+    assert "no random-supply calibration was given" in "\n".join(bare["reading"])
