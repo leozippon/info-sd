@@ -15,7 +15,7 @@ Implements 100% all-rank parallel evaluation built on `src.infosd.distributed_ev
        layerwise `burial R^2` across `stem / loop1 / loop2 / final` (`peak_burial_r2`, `final_burial_r2`,
        `erasure_drop`), 3-hop circuit probe accuracy, and 16-step Euler Flow Matching 3D pairwise-distance
        reconstruction `R^2` & Kabsch RMSD on held-out `unseen_family`.
-  3. Step-2 Natural Pan-Modal Subsets (`M in {500, 1000, 2000}` via `Stage2Bundle`):
+  3. Natural Pan-Modal Subsets (`M in {500, 1000, 2000}` via `Stage2Bundle`):
      3-tier holdout calibration, `b_ext_3d_cal` / `b_ext_homolog_cal`, MegaScale `ddG`, unseen-fold
      contacts `AUROC` & `P@L`, layerwise `burial R^2` erasure, and 16-step Euler Flow 3D reconstruction.
 """
@@ -1376,7 +1376,7 @@ def evaluate_synthetic_arena_milestone(
     flow_steps: int = 16,
     eval_seed: int = 20261207,
 ) -> dict[str, Any]:
-    """Full Step-1 `synthetic_gt_100m` milestone evaluation across all DDP ranks."""
+    """Full dual-pool `synthetic_gt_100m` milestone evaluation across all DDP ranks."""
     t0 = time.perf_counter()
     raw_model = unwrap_arena_model(model)
     was_training = model.training
@@ -1647,7 +1647,7 @@ def extract_e_gen_and_window(
 
 
 # --------------------------------------------------------------------------- #
-# 4. Step 2: Natural Pan-Modal Subsets (M in {500, 1000, 2000}) DDP Evaluator
+# 4. Natural Pan-Modal Subsets (M in {500, 1000, 2000}) DDP Evaluator
 # --------------------------------------------------------------------------- #
 
 
@@ -1765,7 +1765,7 @@ def evaluate_natural_panmodal_milestone(
     flow_steps: int = 16,
     eval_seed: int = 20261207,
 ) -> dict[str, Any]:
-    """Full Step-2 Natural Pan-Modal Subsets (`M in {500, 1000, 2000}`) DDP evaluation."""
+    """Full Natural Pan-Modal Subsets (`M in {500, 1000, 2000}`) DDP evaluation."""
     t0 = time.perf_counter()
     raw_model = unwrap_arena_model(model)
     was_training = model.training

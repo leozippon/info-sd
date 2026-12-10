@@ -137,7 +137,7 @@ class EpistasisRunSpec:
     # Pure-random pool sizing
     capacity_ratio: float = 1.0
     pure_random_n_sequences: int | None = None
-    # Step-2 natural subset arm
+    # Natural subset arm
     natural_arm_id: str = "M500"
     extra_tags: dict[str, Any] = field(default_factory=dict)
 
@@ -893,7 +893,7 @@ def evaluate_hetero_epistasis_milestone(
     precision: str = "bf16",
     eval_seed: int = 20261208,
 ) -> dict[str, Any]:
-    """Full Step-1 `hetero_synthetic` (`synthetic_gt_hetero`) milestone evaluation across DDP ranks."""
+    """Full dual-pool `hetero_synthetic` (`synthetic_gt_hetero`) milestone evaluation across DDP ranks."""
     t0 = time.perf_counter()
     raw_model = unwrap_arena_model(model)
     was_tr = raw_model.training

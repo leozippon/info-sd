@@ -26,8 +26,8 @@ from scripts.panmodal_arena.build_panmodal_zero_leakage_corpus import (  # noqa:
     save_fast_packed_split_npz,
 )
 from scripts.panmodal_arena.compute_flagship_sizing import (  # noqa: E402
-    S3_5_SIZING_SCHEMA,
-    main as compute_s3_5_sizing_cli,
+    PANMODAL_SIZING_SCHEMA,
+    main as compute_flagship_sizing_cli,
 )
 from scripts.panmodal_arena.run_panmodal_flagship import (  # noqa: E402
     build_flagship_config_from_args,
@@ -35,7 +35,7 @@ from scripts.panmodal_arena.run_panmodal_flagship import (  # noqa: E402
     main as run_flagship_cli,
 )
 from scripts.panmodal_arena.run_panmodal_arena import (  # noqa: E402
-    main as run_step1_arena_cli,
+    main as run_arena_cli,
     write_arena_queue_json,
 )
 from src.infosd.panmodal_arena.dual_track_index import (  # noqa: E402
@@ -355,7 +355,7 @@ def _build_toy_dual_track_megacorpus(root: Path) -> dict[str, dict[str, Any]]:
 
 
 # --------------------------------------------------------------------------- #
-# 1. Step-1 / Step-2 WSD 75% Fork Checkpoint Retention, SHA-256 Invariance, & SIGTERM
+# 1. Arena WSD 75% Fork Checkpoint Retention, SHA-256 Invariance, & SIGTERM
 # --------------------------------------------------------------------------- #
 
 
@@ -510,7 +510,7 @@ def test_execute_arena_run_wsd_fork_retention_sha256_invariance_and_sigterm(tmp_
         seed=20261208,
     )
     write_arena_queue_json(cli_queue, [cli_spec], description="CLI WSD fork test queue")
-    rc_cli = run_step1_arena_cli(
+    rc_cli = run_arena_cli(
         [
             "--queue-json",
             str(cli_queue),
@@ -912,18 +912,18 @@ def test_compute_s3_5_flagship_sizing_cli_synthetic_and_live_receipts(tmp_path: 
     mega_root = tmp_path / "megacorpus_sizing"
     _build_toy_dual_track_megacorpus(mega_root)
 
-    step1_runs = tmp_path / "step1_runs"
-    step2_runs = tmp_path / "step2_runs"
+    dual_pool_runs = tmp_path / "dual_pool_runs"
+    natural_subset_runs = tmp_path / "natural_subset_runs"
     hetero_runs = tmp_path / "hetero_runs"
 
-    # Populate complete Step-1 `sat3600` pure-random, `synthetic_gt_100m`, `synthetic_gt_hetero`,
-    # and Step-2 `M500 / M1000 / M2000` natural receipts for both Champion families!
+    # Populate complete dual-pool `sat3600` pure-random, `synthetic_gt_100m`, `synthetic_gt_hetero`,
+    # and natural-subset `M500 / M1000 / M2000` natural receipts for both Champion families!
     for fam in CHAMPION_ISD_CANDIDATE_FAMILIES:
         is_no_engram = fam == "isd_champion_moe_attnres_se3"
         c_asym = 0.69 if is_no_engram else 0.63
 
         _write_fixture_receipt(
-            step1_runs,
+            dual_pool_runs,
             {
                 "schema": ARENA_RUN_RECEIPT_SCHEMA,
                 "status": "complete",
@@ -942,7 +942,7 @@ def test_compute_s3_5_flagship_sizing_cli_synthetic_and_live_receipts(tmp_path: 
         )
 
         for bench_dir, tag, dh_u in (
-            (step1_runs, "synthetic_gt_100m_arena", 1.38 if is_no_engram else 1.35),
+            (dual_pool_runs, "synthetic_gt_100m_arena", 1.38 if is_no_engram else 1.35),
             (hetero_runs, "synthetic_gt_hetero", 1.29 if is_no_engram else 1.26),
         ):
             fin_syn = {
@@ -1002,7 +1002,7 @@ def test_compute_s3_5_flagship_sizing_cli_synthetic_and_live_receipts(tmp_path: 
                 "erasure_drop": 0.0,
             }
             _write_fixture_receipt(
-                step2_runs,
+                natural_subset_runs,
                 {
                     "schema": ARENA_RUN_RECEIPT_SCHEMA,
                     "status": "complete",
@@ -1021,12 +1021,12 @@ def test_compute_s3_5_flagship_sizing_cli_synthetic_and_live_receipts(tmp_path: 
             )
 
     sizing_out = tmp_path / "s3_5_calibration_and_sizing.json"
-    rc = compute_s3_5_sizing_cli(
+    rc = compute_flagship_sizing_cli(
         [
-            "--step1-runs-dir",
-            str(step1_runs),
-            "--step2-runs-dir",
-            str(step2_runs),
+            "--dual-pool-runs-dir",
+            str(dual_pool_runs),
+            "--natural-subset-runs-dir",
+            str(natural_subset_runs),
             "--hetero-runs-dir",
             str(hetero_runs),
             "--track-a-index",
@@ -1044,7 +1044,7 @@ def test_compute_s3_5_flagship_sizing_cli_synthetic_and_live_receipts(tmp_path: 
     assert rc == 0
     assert sizing_out.is_file() and Path(f"{sizing_out}.sha256").is_file()
     doc = json.loads(sizing_out.read_text(encoding="utf-8"))
-    assert doc["schema"] == S3_5_SIZING_SCHEMA
+    assert doc["schema"] == PANMODAL_SIZING_SCHEMA
     assert doc["locked_champion_family"] == "isd_champion_moe_attnres_se3"
     assert doc["superfamily_demand_extrapolation"]["demand_fit_source"] == "locked_champion_subsets"
     assert doc["superfamily_demand_extrapolation"]["alpha_hat"] == pytest.approx(0.78, abs=0.02)
@@ -1087,11 +1087,11 @@ def test_compute_s3_5_flagship_sizing_cli_synthetic_and_live_receipts(tmp_path: 
         and (live_root / "step2_natural_subsets" / "bundle" / "bundle_manifest.json").is_file()
     ):
         live_out = tmp_path / "live_s3_5_sizing_check.json"
-        rc_live = compute_s3_5_sizing_cli(
+        rc_live = compute_flagship_sizing_cli(
             [
-                "--step1-runs-dir",
+                "--dual-pool-runs-dir",
                 str(live_root / "step1_dual_pool" / "runs"),
-                "--step2-runs-dir",
+                "--natural-subset-runs-dir",
                 str(live_root / "step2_natural_subsets" / "runs"),
                 "--megacorpus-index-dir",
                 str(live_root / "megacorpus_indices"),

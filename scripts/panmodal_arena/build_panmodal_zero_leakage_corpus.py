@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Upgraded Zero-Leakage Pan-Modal Natural Protein Corpus (Step 2 & Step 3).
+"""Build Upgraded Zero-Leakage Pan-Modal Natural Protein Corpus (natural subsets & flagship bundle).
 
 Constructs a deterministic, cross-benchmark zero-leakage pan-modal protein corpus on local CPU
 integrating:
@@ -30,7 +30,7 @@ integrating:
          and the `10,294`-entry `wt_backbones_3d` 4-atom WT benchmark cache (`unseen_fold`,
          `MegaScale`, `Domainome`, `ProteinGym-217`, and `CATH` contact WTs), strictly purging any
          structure with `alntmscore >= 0.50` or `lddt >= 0.60`
-  4. Deterministic Nested Step-2 Subsets & Full Step-3 Bundle:
+  4. Deterministic Nested Natural Subsets & Full Flagship Bundle:
      - `panmodal_3d_paired_subset` (100% 3D-paired + 100% `3Di`-aligned zero-leakage subset)
      - `M500 ⊂ M1000 ⊂ M2000` nested superfamily saturation subsets with matched 3D + homolog coverage
      - `panmodal_balanced_full` with memmap `PackedSequenceStore`, `coords_ncaco_packed.npz`,
@@ -3166,7 +3166,7 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
     )
 
     # ------------------------------------------------------------------ #
-    # Step 6: Assemble Nested Step-2 Subsets & Full Step-3 Pan-Modal Corpus
+    # Step 6: Assemble Nested Natural Subsets & Full Flagship Pan-Modal Corpus
     # ------------------------------------------------------------------ #
     print("[panmodal-corpus] Step 6/6: Assembling nested subsets & full pan-modal bundle...", flush=True)
     all_blocked_shas = all_holdout_shas | l2_evicted_shas | l3_evicted_shas

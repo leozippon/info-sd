@@ -7,7 +7,7 @@ Supports:
   - Canonical converged flagship-fork WSD bifurcation recipe `L0_50MLM15_PureGeom` (`50%` standard
     `MLM-15%` + `50%` `L0_PureGeom` `(0, 15%]` with full-strength `aux_geom` supervision),
     plus `L0` / `L1` backward-compatible modes (`L2` / `L3a` / `L3b` marked deprecated & disabled
-    in default schedules after Step-2 `M=2000` empirical ablations).
+    in default schedules after natural-subset `M=2000` empirical ablations).
   - High-frequency atomic checkpointing (`--checkpoint-interval-sec 60.0`), POSIX `SIGTERM`
     Spot preemption handling, and online `Delta_cal <= 0.25 bits/res` guardrail monitoring.
 """
@@ -125,20 +125,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--enable-l2-path-sym",
         action="store_true",
         default=False,
-        help="[DEPRECATED] Degraded Step-2 M=2000 overall ranking & NDCG@10%%; disabled in canonical schedules.",
+        help="[DEPRECATED] Degraded natural-subset M=2000 overall ranking & NDCG@10%%; disabled in canonical schedules.",
     )
     p.add_argument("--l2-sym-weight", type=float, default=0.10)
     p.add_argument(
         "--enable-l3-pocket-geom-soften",
         action="store_true",
         default=False,
-        help="[DEPRECATED] Degraded Step-2 M=2000 overall ranking & NDCG@10%%; disabled in canonical schedules.",
+        help="[DEPRECATED] Degraded natural-subset M=2000 overall ranking & NDCG@10%%; disabled in canonical schedules.",
     )
     p.add_argument(
         "--enable-l3-continuous-moe",
         action="store_true",
         default=False,
-        help="[DEPRECATED] Degraded Step-2 M=2000 overall ranking & NDCG@10%%; disabled in canonical schedules.",
+        help="[DEPRECATED] Degraded natural-subset M=2000 overall ranking & NDCG@10%%; disabled in canonical schedules.",
     )
 
     # Optimization & Spot checkpointing
@@ -230,7 +230,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     if obj_cfg.uses_deprecated_ablation:
         warnings.warn(
-            f"Epistasis level/flag ({obj_cfg.level}) uses L2/L3a/L3b ablations that degraded Step-2 M=2000 "
+            f"Epistasis level/flag ({obj_cfg.level}) uses L2/L3a/L3b ablations that degraded natural-subset M=2000 "
             f"ranking & NDCG@10%. Canonical flagship-fork schedule is {CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL!r}.",
             DeprecationWarning,
             stacklevel=2,

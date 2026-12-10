@@ -24,7 +24,7 @@ from scripts.panmodal_arena.build_dual_track_index import (  # noqa: E402
 )
 import scripts.panmodal_arena.compute_flagship_sizing as flagship_sizing_module  # noqa: E402
 from scripts.panmodal_arena.compute_flagship_sizing import (  # noqa: E402
-    S3_5_SIZING_SCHEMA,
+    PANMODAL_SIZING_SCHEMA,
     compute_prequential_mdl_demand_bits,
     compute_panmodal_calibration_and_sizing,
     fit_prequential_mdl_superfamily_extrapolation,
@@ -626,7 +626,7 @@ def test_eq3_window_pool_provenance_and_live_panmodal_prequential_mdl_sizing(tmp
         },
         n_bootstrap=200,
     )
-    assert sizing_doc["schema"] == S3_5_SIZING_SCHEMA
+    assert sizing_doc["schema"] == PANMODAL_SIZING_SCHEMA
     assert sizing_doc["m_full"] == 80_000
     assert sizing_doc["m_full_source"] == "index_manifest_composition"
     cand_a = sizing_doc["champion_head_to_head"]["candidates"][fam_a]
@@ -652,9 +652,9 @@ def test_eq3_window_pool_provenance_and_live_panmodal_prequential_mdl_sizing(tmp
         out_live = tmp_path / "live_panmodal_preq_sizing.json"
         rc_live = compute_flagship_sizing_cli(
             [
-                "--step1-runs-dir",
+                "--dual-pool-runs-dir",
                 str(live_panmodal_root / "step1_dual_pool/runs"),
-                "--step2-runs-dir",
+                "--natural-subset-runs-dir",
                 str(live_panmodal_root / "step2_natural_subsets/runs"),
                 "--natural-bundle-dir",
                 str(live_bundle),

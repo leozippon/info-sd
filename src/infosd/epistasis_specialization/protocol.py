@@ -86,7 +86,7 @@ EPISTASIS_LEVELS: tuple[str, ...] = (
     "L2",
     "L3",
 )
-# Step-2 M=2000 empirical ablations showed L2/L3a/L3b degraded overall multi-mutant ranking & NDCG@10%;
+# Natural-subset M=2000 empirical ablations showed L2/L3a/L3b degraded overall multi-mutant ranking & NDCG@10%;
 # kept strictly disabled in default/canonical schedules and retained only for historical receipt replay.
 DEPRECATED_EPISTASIS_LEVELS: tuple[str, ...] = ("L2", "L3")
 
@@ -149,8 +149,8 @@ class EpistasisObjectiveConfig:
         with full-strength `aux_geom` burial + long-range contact supervision and zero L1/L2/L3
         perturbations).
       - Pure `L0` minimal baseline (`level="L0"`, `mlm15_anchor_prob=0.0`, `pocket_cluster_prob=0.50`)
-        and `L1` sampling ablations for backward compatibility with Step-1/Step-2 receipts.
-      - Historical `L2` / `L3` flags (deprecated & disabled in canonical schedules after Step-2
+        and `L1` sampling ablations for backward compatibility with dual-pool and natural-subset receipts.
+      - Historical `L2` / `L3` flags (deprecated & disabled in canonical schedules after natural-subset
         `M=2000` ablations showed ranking & `NDCG@10%` degradation).
     """
 

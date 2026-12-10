@@ -1177,7 +1177,7 @@ def execute_arena_run(
     wsd_plateau_fraction: float = 0.75,
     init_from_checkpoint: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Execute a complete Step-1 or Step-2 Pan-Modal Arena run across 1..64 DDP GPUs (or CPU)."""
+    """Execute a complete dual-pool or natural-subset Pan-Modal Arena run across 1..64 DDP GPUs (or CPU)."""
     wsd_frac = float(wsd_plateau_fraction)
     if not (0.70 <= wsd_frac <= 0.80):
         raise ValueError(

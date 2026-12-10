@@ -104,7 +104,7 @@ from src.infosd.provenance import collect_runtime_provenance  # noqa: E402
 from src.infosd.pure_sequence_flagship.calibration import fit_superfamily_demand_and_extrapolate  # noqa: E402
 from src.infosd.supply_demand.corpus import sha256_file  # noqa: E402
 
-S3_5_SIZING_SCHEMA: str = "s3_5_calibration_and_sizing"
+PANMODAL_SIZING_SCHEMA: str = "s3_5_calibration_and_sizing"
 DEFAULT_PANMODAL_FLAGSHIP_ROOT = Path("results/flagship_sizing_and_pretraining/panmodal_flagship")
 DEFAULT_PURE_SEQ_NATURAL_BUNDLE_REL = Path("results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_expanded_bundle")
 CANONICAL_PRODUCTION_TIERS: tuple[str, ...] = ("350m_iso_active", "650m_iso_active", "1000m_iso_active")
@@ -1545,7 +1545,7 @@ def compute_panmodal_calibration_and_sizing(
     )
 
     payload: dict[str, Any] = {
-        "schema": S3_5_SIZING_SCHEMA,
+        "schema": PANMODAL_SIZING_SCHEMA,
         "created_utc": _now_utc(),
         "git_commit": prov["git_commit"],
         "config_sha256": prov["config_sha256"],
@@ -1623,20 +1623,20 @@ def compute_panmodal_calibration_and_sizing(
             "canonical_production_iso_active_tiers": production_tier_table,
         },
     }
-    assert_no_forbidden_infra_strings(payload, label=S3_5_SIZING_SCHEMA)
+    assert_no_forbidden_infra_strings(payload, label=PANMODAL_SIZING_SCHEMA)
     return payload
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Compute Stage-3 Eq. (4) Champion Selection & Prequential MDL Sizing")
     p.add_argument(
-        "--step1-runs-dir",
+        "--dual-pool-runs-dir",
         type=Path,
         default=DEFAULT_PANMODAL_FLAGSHIP_ROOT / "step1_dual_pool" / "runs",
         help="Directory containing dual-pool pure_random (sat3600) & synthetic_gt_100m receipts",
     )
     p.add_argument(
-        "--step2-runs-dir",
+        "--natural-subset-runs-dir",
         type=Path,
         default=DEFAULT_PANMODAL_FLAGSHIP_ROOT / "step2_natural_subsets" / "runs",
         help="Directory containing natural-subset pan-modal M500/M1000/M2000 receipts",
@@ -1699,8 +1699,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     enforce_cpu_only_worker_limits(max_threads=min(24, max(1, int(args.threads))), nice_level=15)
 
-    dual_pool_recs = load_verified_arena_receipts(Path(args.step1_runs_dir))
-    natural_subset_recs = load_verified_arena_receipts(Path(args.step2_runs_dir))
+    dual_pool_recs = load_verified_arena_receipts(Path(args.dual_pool_runs_dir))
+    natural_subset_recs = load_verified_arena_receipts(Path(args.natural_subset_runs_dir))
     hetero_recs = load_verified_arena_receipts(Path(args.hetero_runs_dir)) if args.hetero_runs_dir is not None else []
 
     idx_dir = Path(args.megacorpus_index_dir) if args.megacorpus_index_dir is not None else None
@@ -1740,7 +1740,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.pure_seq_saturated_demand_json is not None
         else (
             default_pure_seq_sizing_path
-            if Path(args.step2_runs_dir).resolve()
+            if Path(args.natural_subset_runs_dir).resolve()
             == (REPO_ROOT / DEFAULT_PANMODAL_FLAGSHIP_ROOT / "step2_natural_subsets" / "runs").resolve()
             else None
         )

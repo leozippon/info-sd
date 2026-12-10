@@ -2,7 +2,7 @@
 """Staged milestone evaluation of one `PanModalArenaModel` checkpoint into compact JSON receipts.
 
 Subcommands:
-  run      Evaluate a Stage-3 flagship `ckpt_tok_*.pt` or a Step-2 arena `<run_id>.ckpt.pt` (auto-spawns torchrun on
+  run      Evaluate a flagship `ckpt_tok_*.pt` or a natural-subset arena `<run_id>.ckpt.pt` (auto-spawns torchrun on
            all visible GPUs). Stages: tiers, probes, megascale, domainome, proteingym217 (`--preset standard`) and
            additionally cath42, pfmbench_core (`--preset key`). Each stage writes `<output-dir>/<stage>.json` (+ .sha256)
            and is skipped on rerun; `milestone_summary.json` lists every stage's status. Exit code 0 only when every
