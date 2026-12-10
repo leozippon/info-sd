@@ -1,11 +1,10 @@
-"""Specifications, parameter matchers, and run contracts for S1.1-1.4 & S2.2 multimodal design.
+"""Specifications, parameter matchers, and run contracts for S1.1-1.4 multimodal design.
 
 Aligned strictly to ``docs/foundational-plm-theory.md``:
   - Supply-side calibration curves (``1.1`` paradigms & cross-mask calibration; ``1.2`` optimizer & details)
   - Strict iso-``P_total`` (``<1%`` tolerance) vocabulary & multimodal fusion (``1.3``)
   - Multimodal conditioning dropout, input x output star orthogonal matrix, and read-write
     decoupled continuous-read / dual-write architecture (``1.4``)
-  - Real-protein ``3D / MSA / Env`` pan-modal star matrix & read-write decoupled validation (``2.2``)
 """
 from __future__ import annotations
 
@@ -113,26 +112,6 @@ DECOUPLED_ARCH_ARMS: tuple[str, ...] = (
     "read_write_decoupled",
 )
 
-# 2.2 Real-Protein Pan-Modal (3D / MSA / Env) Star & Decoupled axes
-PANMODAL_INPUT_AXES: tuple[str, ...] = (
-    "none",
-    "3d_disc",
-    "3d_cont",
-    "msa",
-    "env",
-    "3d_cont_msa",
-    "3d_cont_env",
-    "msa_env",
-    "3d_cont_msa_env",
-)
-PANMODAL_OUTPUT_AXES: tuple[str, ...] = (
-    "s",
-    "s_3d",
-    "s_msa",
-    "s_env",
-    "s_3d_msa_env",
-    "s_3d_decoupled_flow",
-)
 
 ISO_PTOTAL_TARGETS: dict[str, int] = {
     "8m": SCALE_SPECS["8m"].exact_total_params,
@@ -517,117 +496,6 @@ class S1MultimodalRunSpec:
         )
 
 
-@dataclass(frozen=True)
-class S2PanmodalRunSpec:
-    """Specification for 2.2 Real-Protein 3D / MSA / Env Star Matrix & Read-Write Decoupled runs."""
-
-    run_id: str
-    experiment_group: str  # "panmodal_star" or "panmodal_decoupled"
-    objective: str
-    scale_id: str
-    max_epochs: int
-    eval_epochs: tuple[int, ...] = ()
-    panmodal_input: str = "none"
-    panmodal_output: str = "s"
-    cond_drop_prob: float = 0.30
-    optimizer: str = "adamw"
-    muon_lr: float = 0.02
-    precision: str = "bf16"
-    weight_decay: float = 0.01
-    lr_schedule: str = "wsd"
-    batch_size: int = 64
-    grad_accum_steps: int = 1
-    seed: int = 20261129
-    max_seq_len: int = DEFAULT_MAX_SEQ_LEN
-    lambda_aux_3d: float = 1.0
-    lambda_aux_msa: float = 0.5
-    lambda_aux_env: float = 0.25
-    lambda_flow_3d: float = 1.0
-    checkpoint_interval_sec: float = 300.0
-    save_final_checkpoint: bool = True
-    eval_downstream: bool = True
-
-    def __post_init__(self) -> None:
-        assert_clean_identifier(self.run_id, label="run_id")
-        if self.experiment_group not in ("panmodal_star", "panmodal_decoupled"):
-            raise ValueError(f"Unsupported experiment_group {self.experiment_group!r}")
-        object.__setattr__(self, "objective", canonicalize_objective(self.objective))
-        if self.scale_id not in SCALE_SPECS:
-            raise ValueError(f"Unknown scale_id {self.scale_id!r}")
-        if self.panmodal_input not in PANMODAL_INPUT_AXES:
-            raise ValueError(f"Unsupported panmodal_input {self.panmodal_input!r}; expected {PANMODAL_INPUT_AXES}")
-        if self.panmodal_output not in PANMODAL_OUTPUT_AXES:
-            raise ValueError(f"Unsupported panmodal_output {self.panmodal_output!r}; expected {PANMODAL_OUTPUT_AXES}")
-        if not (0.0 <= float(self.cond_drop_prob) <= 1.0):
-            raise ValueError(f"cond_drop_prob must be in [0, 1], got {self.cond_drop_prob}")
-        if self.eval_epochs:
-            norm = tuple(sorted({int(e) for e in self.eval_epochs if 1 <= int(e) <= self.max_epochs}))
-            if not norm or norm[-1] != self.max_epochs:
-                norm = tuple(sorted({*norm, int(self.max_epochs)}))
-        else:
-            norm = choose_milestone_epochs(self.max_epochs)
-        object.__setattr__(self, "eval_epochs", norm)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "run_id": self.run_id,
-            "experiment_group": self.experiment_group,
-            "objective": self.objective,
-            "scale_id": self.scale_id,
-            "max_epochs": int(self.max_epochs),
-            "eval_epochs": [int(e) for e in self.eval_epochs],
-            "panmodal_input": self.panmodal_input,
-            "panmodal_output": self.panmodal_output,
-            "cond_drop_prob": float(self.cond_drop_prob),
-            "optimizer": self.optimizer,
-            "muon_lr": float(self.muon_lr),
-            "precision": self.precision,
-            "weight_decay": float(self.weight_decay),
-            "lr_schedule": self.lr_schedule,
-            "batch_size": int(self.batch_size),
-            "grad_accum_steps": int(self.grad_accum_steps),
-            "seed": int(self.seed),
-            "max_seq_len": int(self.max_seq_len),
-            "lambda_aux_3d": float(self.lambda_aux_3d),
-            "lambda_aux_msa": float(self.lambda_aux_msa),
-            "lambda_aux_env": float(self.lambda_aux_env),
-            "lambda_flow_3d": float(self.lambda_flow_3d),
-            "checkpoint_interval_sec": float(self.checkpoint_interval_sec),
-            "save_final_checkpoint": bool(self.save_final_checkpoint),
-            "eval_downstream": bool(self.eval_downstream),
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> S2PanmodalRunSpec:
-        return cls(
-            run_id=str(data["run_id"]),
-            experiment_group=str(data["experiment_group"]),
-            objective=str(data["objective"]),
-            scale_id=str(data["scale_id"]),
-            max_epochs=int(data["max_epochs"]),
-            eval_epochs=tuple(int(e) for e in data.get("eval_epochs", ())),
-            panmodal_input=str(data.get("panmodal_input", "none")),
-            panmodal_output=str(data.get("panmodal_output", "s")),
-            cond_drop_prob=float(data.get("cond_drop_prob", 0.30)),
-            optimizer=str(data.get("optimizer", "adamw")),
-            muon_lr=float(data.get("muon_lr", 0.02)),
-            precision=str(data.get("precision", "bf16")),
-            weight_decay=float(data.get("weight_decay", 0.01)),
-            lr_schedule=str(data.get("lr_schedule", "wsd")),
-            batch_size=int(data.get("batch_size", 64)),
-            grad_accum_steps=int(data.get("grad_accum_steps", 1)),
-            seed=int(data.get("seed", 20261129)),
-            max_seq_len=int(data.get("max_seq_len", DEFAULT_MAX_SEQ_LEN)),
-            lambda_aux_3d=float(data.get("lambda_aux_3d", 1.0)),
-            lambda_aux_msa=float(data.get("lambda_aux_msa", 0.5)),
-            lambda_aux_env=float(data.get("lambda_aux_env", 0.25)),
-            lambda_flow_3d=float(data.get("lambda_flow_3d", 1.0)),
-            checkpoint_interval_sec=float(data.get("checkpoint_interval_sec", 300.0)),
-            save_final_checkpoint=bool(data.get("save_final_checkpoint", True)),
-            eval_downstream=bool(data.get("eval_downstream", True)),
-        )
-
-
 __all__ = [
     "AA20",
     "AA_ID_TO_MURPHY10",
@@ -648,13 +516,10 @@ __all__ = [
     "MURPHY10_GROUPS",
     "OPTIMIZERS",
     "PAD_TOKEN_ID",
-    "PANMODAL_INPUT_AXES",
-    "PANMODAL_OUTPUT_AXES",
     "POOL_KINDS",
     "PRECISIONS",
     "S1MultimodalRunSpec",
     "S1_SUITES",
-    "S2PanmodalRunSpec",
     "SCALE_ORDER",
     "SCALE_SPECS",
     "STAR_INPUT_AXES",

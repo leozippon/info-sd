@@ -456,23 +456,6 @@ def configure_synthetic_star_flags(star_input: str, star_output: str) -> dict[st
     }
 
 
-def configure_panmodal_star_flags(panmodal_input: str, panmodal_output: str) -> dict[str, bool]:
-    """Map (panmodal_input, panmodal_output) strings to MultimodalStarTransformer flags for 2.2."""
-    return {
-        "use_z1_in": panmodal_input == "3d_disc",
-        "use_z2_in": False,
-        "use_x_cont_in": "3d_cont" in panmodal_input,
-        "use_msa_in": "msa" in panmodal_input,
-        "use_env_in": "env" in panmodal_input,
-        "has_4atom_backbone": True,
-        "use_z1_out": panmodal_output in ("s_3d", "s_3d_msa_env", "s_3d_decoupled_flow"),
-        "use_z2_out": False,
-        "use_msa_out": panmodal_output in ("s_msa", "s_3d_msa_env"),
-        "use_env_out": panmodal_output in ("s_env", "s_3d_msa_env"),
-        "use_flow_out": panmodal_output == "s_3d_decoupled_flow",
-    }
-
-
 __all__ = [
     "ConditionalChainHead",
     "ENV_NUM_SLOTS",
@@ -480,6 +463,5 @@ __all__ = [
     "MSA_FEATURE_DIM",
     "MultimodalStarTransformer",
     "StarForwardOutput",
-    "configure_panmodal_star_flags",
     "configure_synthetic_star_flags",
 ]

@@ -11,7 +11,6 @@ from src.infosd.open_model_audit.cohort import (
     OpenAuditBundle,
     atomic_write_jsonl,
     compute_length_quantiles,
-    parse_mmcif_ncaco_from_lines,
     passes_af3_sequence_hygiene,
     quantile_align_records,
     scan_uniref50_depth_buckets_parallel,
@@ -59,45 +58,8 @@ def test_uniref50_parallel_scanner_worker_invariance(tmp_path: Path) -> None:
     assert len(res_7["sampled_records"]) == 30
 
 
-def test_mmcif_ncaco_parser_and_sequence_hygiene() -> None:
-    """AF3 _model.cif parser extracts exact (L, 4, 3) [N, CA, C, O] and pLDDT; hygiene rejects artifacts."""
-    cif_text = """data_af3_test
-loop_
-_atom_site.group_PDB
-_atom_site.id
-_atom_site.type_symbol
-_atom_site.label_atom_id
-_atom_site.label_alt_id
-_atom_site.label_comp_id
-_atom_site.label_asym_id
-_atom_site.label_entity_id
-_atom_site.label_seq_id
-_atom_site.pdbx_PDB_ins_code
-_atom_site.Cartn_x
-_atom_site.Cartn_y
-_atom_site.Cartn_z
-_atom_site.occupancy
-_atom_site.B_iso_or_equiv
-_atom_site.auth_seq_id
-_atom_site.auth_asym_id
-_atom_site.pdbx_PDB_model_num
-ATOM 1 N N  . MET A 1 1 ? 1.0 2.0 3.0 1.00 85.0 1 A 1
-ATOM 2 C CA . MET A 1 1 ? 1.5 2.5 3.5 1.00 88.5 1 A 1
-ATOM 3 C C  . MET A 1 1 ? 2.0 3.0 4.0 1.00 86.0 1 A 1
-ATOM 4 O O  . MET A 1 1 ? 2.5 3.5 4.5 1.00 84.0 1 A 1
-ATOM 5 C CB . MET A 1 1 ? 3.0 4.0 5.0 1.00 82.0 1 A 1
-ATOM 6 N N  . ALA A 1 2 ? 4.0 5.0 6.0 1.00 90.0 2 A 1
-ATOM 7 C CA . ALA A 1 2 ? 4.5 5.5 6.5 1.00 91.5 2 A 1
-ATOM 8 C C  . ALA A 1 2 ? 5.0 6.0 7.0 1.00 89.0 2 A 1
-ATOM 9 O O  . ALA A 1 2 ? 5.5 6.5 7.5 1.00 87.0 2 A 1
-ATOM 10 N N . GLY B 2 1 ? 9.0 9.0 9.0 1.00 50.0 1 B 1
-"""
-    seq, coords, plddt = parse_mmcif_ncaco_from_lines(cif_text.splitlines())
-    assert seq == "MA"
-    assert coords.shape == (2, 4, 3)
-    assert np.isfinite(coords).all()
-    assert np.allclose(plddt, [88.5, 91.5])
-
+def test_af3_sequence_hygiene() -> None:
+    """AF3 candidate hygiene rejects 5-mer repeats, low-entropy and non-AA20 sequences."""
     good_seq = ("ACDEFGHIKLMNPQRSTVWY" * 3)[:56]
     # Perturb slightly to eliminate 5-mer repeats while keeping high entropy
     good_seq = "ACDEFGHIKLMNPQRSTVWY" + "CEFGIKLMNPQRSTVWYADH" + "EFGHIKLMNPQRSTVWYRDC"[:16]

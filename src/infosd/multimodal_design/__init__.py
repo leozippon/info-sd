@@ -1,6 +1,6 @@
 """Multimodal design, vocabulary fusion, star orthogonal matrix, and read-write decoupled suite.
 
-Covers Section 6.1 items ``1.1, 1.2, 1.3, 1.4`` and Section 6.2 item ``2.2`` of
+Covers Section 6.1 items ``1.1, 1.2, 1.3, 1.4`` of
 ``docs/foundational-plm-theory.md``.
 """
 from __future__ import annotations
@@ -33,12 +33,9 @@ from .spec import (
     DECOUPLED_ARCH_ARMS,
     ISO_PTOTAL_TARGETS,
     IsoTotalScaleResult,
-    PANMODAL_INPUT_AXES,
-    PANMODAL_OUTPUT_AXES,
     POOL_KINDS,
     S1MultimodalRunSpec,
     S1_SUITES,
-    S2PanmodalRunSpec,
     STAR_INPUT_AXES,
     STAR_OUTPUT_AXES,
     VOCAB_FUSION_ARMS,
@@ -52,16 +49,12 @@ from .star_matrix import (
     MSA_FEATURE_DIM,
     MultimodalStarTransformer,
     StarForwardOutput,
-    configure_panmodal_star_flags,
     configure_synthetic_star_flags,
 )
 from .training import (
     S1_CKPT_SCHEMA,
     S1_RECEIPT_SCHEMA,
-    S2_PANMODAL_CKPT_SCHEMA,
-    S2_PANMODAL_RECEIPT_SCHEMA,
     execute_s1_multimodal_run,
-    execute_s2_panmodal_run,
     is_design_run_completed,
     prepare_sequence_objective_batch,
 )
@@ -91,16 +84,11 @@ __all__ = [
     "MSA_FEATURE_DIM",
     "MultiTrackSplitData",
     "MultimodalStarTransformer",
-    "PANMODAL_INPUT_AXES",
-    "PANMODAL_OUTPUT_AXES",
     "POOL_KINDS",
     "S1MultimodalRunSpec",
     "S1_CKPT_SCHEMA",
     "S1_RECEIPT_SCHEMA",
     "S1_SUITES",
-    "S2PanmodalRunSpec",
-    "S2_PANMODAL_CKPT_SCHEMA",
-    "S2_PANMODAL_RECEIPT_SCHEMA",
     "SE3InvariantContinuousEncoder",
     "STAR_INPUT_AXES",
     "STAR_OUTPUT_AXES",
@@ -113,7 +101,6 @@ __all__ = [
     "build_so3_local_frames",
     "compute_murphy10_within_class_log_probs",
     "compute_three_tier_summary",
-    "configure_panmodal_star_flags",
     "configure_synthetic_star_flags",
     "evaluate_aa20_split_generic",
     "evaluate_cross_mask_ood_suite",
@@ -122,7 +109,6 @@ __all__ = [
     "evaluate_subword_vocab_arm_split",
     "evaluate_synthetic_ddg_zero_shot",
     "execute_s1_multimodal_run",
-    "execute_s2_panmodal_run",
     "extract_se3_invariant_local_features",
     "fit_write_dynamics_trajectory",
     "is_design_run_completed",

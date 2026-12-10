@@ -1,7 +1,6 @@
-"""Comprehensive unit & integration tests for S1.1-1.4 & S2.2 multimodal design suite."""
+"""Unit and integration tests for the S1.1-1.4 multimodal design suite."""
 from __future__ import annotations
 
-import math
 from pathlib import Path
 import sys
 
@@ -21,15 +20,12 @@ from src.infosd.multimodal_design import (
     DecoupledMultimodalTransformer,
     MultimodalStarTransformer,
     S1MultimodalRunSpec,
-    S2PanmodalRunSpec,
     SE3InvariantContinuousEncoder,
     VocabFusionTransformer,
     build_mini_synthetic_gt_bundle_in_memory,
     build_pure_random_multitrack_bundle,
-    configure_panmodal_star_flags,
     configure_synthetic_star_flags,
     execute_s1_multimodal_run,
-    execute_s2_panmodal_run,
 )
 from src.infosd.supply_demand.vocab_natural import train_protein_bpe_tokenizer
 
@@ -173,7 +169,7 @@ def test_decoupled_and_star_models_forward_and_zero_leakage() -> None:
     assert s1.z1_logits is not None and s1.z2_logits is not None
 
 
-def test_end_to_end_s1_and_s2_smoke_execution(tmp_path: Path) -> None:
+def test_end_to_end_s1_smoke_execution(tmp_path: Path) -> None:
     """Verify end-to-end training, evaluation, cross-mask OOD, probes, & SHA-256 receipts."""
     dev = "cuda:0" if torch.cuda.is_available() else "cpu"
     mini_bundle = build_mini_synthetic_gt_bundle_in_memory(n_train=48, n_eval=24, seq_len=32, m_families=8)
@@ -236,40 +232,6 @@ def test_end_to_end_s1_and_s2_smoke_execution(tmp_path: Path) -> None:
     r_rec = execute_s1_multimodal_run(spec_rec, rand_b, tmp_path / "s1_out", device=dev, eval_draws=2, install_signal_handlers=False)
     assert r_rec["status"] == "complete"
     assert r_rec["parameter_breakdown"]["total_param_rel_error"] < 0.01
-
-    # 4. S2.2 Real-Protein Panmodal Star + Flow smoke run
-    ncaco = np.random.default_rng(9).normal(size=(32, 32, 4, 3)).astype(np.float16)
-    cmask = np.ones((32, 32), dtype=np.bool_)
-    msa_f = np.full((32, 32, 22), 1.0 / 20.0, dtype=np.float16)
-    msa_p = np.ones((32,), dtype=np.bool_)
-    env_t = np.zeros((32, 4), dtype=np.uint8)
-    env_p = np.ones((32,), dtype=np.bool_)
-    for sp_obj in (mini_bundle.train, mini_bundle.eval_train, mini_bundle.eval_unseen_homolog, mini_bundle.eval_unseen_fold):
-        n_s = sp_obj.n_sequences
-        sp_obj.coords_ncaco = np.repeat(ncaco[:1], n_s, axis=0)
-        sp_obj.coord_mask = np.repeat(cmask[:1], n_s, axis=0)
-        sp_obj.msa_feats = np.repeat(msa_f[:1], n_s, axis=0)
-        sp_obj.msa_present = np.repeat(msa_p[:1], n_s, axis=0)
-        sp_obj.env_tags = np.repeat(env_t[:1], n_s, axis=0)
-        sp_obj.env_present = np.repeat(env_p[:1], n_s, axis=0)
-
-    spec_p2 = S2PanmodalRunSpec(
-        run_id="smoke_s2_2_panmodal",
-        experiment_group="panmodal_decoupled",
-        objective="oa_uniform",
-        scale_id="0.5m",
-        max_epochs=1,
-        eval_epochs=(1,),
-        panmodal_input="3d_cont_msa_env",
-        panmodal_output="s_3d_decoupled_flow",
-        batch_size=16,
-    )
-    flags_p = configure_panmodal_star_flags(spec_p2.panmodal_input, spec_p2.panmodal_output)
-    assert flags_p["use_x_cont_in"] and flags_p["use_msa_in"] and flags_p["use_env_in"] and flags_p["use_flow_out"]
-    rp2 = execute_s2_panmodal_run(spec_p2, mini_bundle, tmp_path / "s2_out", device=dev, eval_draws=2, install_signal_handlers=False)
-    assert rp2["status"] == "complete"
-    assert "b_ext_unseen_fold" in rp2["final_eval"]
-    assert math.isfinite(float(rp2["final_eval"]["output_chain_rule"]["flow_geometry_recon_rmse"]))
 
 
 def test_non20_vocab_arms_lease_heartbeat_and_suite_probes(tmp_path: Path) -> None:
