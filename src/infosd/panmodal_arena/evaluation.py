@@ -6,8 +6,8 @@ Implements 100% all-rank parallel evaluation built on `src.infosd.distributed_ev
      asymptotic `c_inf_per_p_total` (`bits/param`), and `5%` takeoff `E_mem`.
   2. 100M Multimodal Synthetic Arena Track (`synthetic_gt_100m`):
      - Pure-Sequence Mode (`B_ext = 0`): 3-tier holdouts (`train_eval`, `unseen_homolog`, `unseen_fold`),
-       distributed golden-section `H_unseen_fold_cal`, `Delta_cal`, `delta_h_univ_cal`, `delta_h_spec`,
-       `delta_h_res`, `E_gen` (`90%` of peak `delta_h_univ_cal`), `W = E_mem / E_gen`, plus MDM calibration.
+       distributed golden-section `H_unseen_fold_cal`, `Delta_cal`, `delta_h_shared_cal`, `delta_h_family`,
+       `delta_h_individual`, `E_gen` (`90%` of peak `delta_h_shared_cal`), `W = E_mem / E_gen`, plus MDM calibration.
      - Conditioned Mode (`3D` / `Homolog` / `Joint`): `H_cond_cal`, `b_ext_3d_cal = H_pure_cal - H_3d_cal`,
        `b_ext_vs_shuffled_3d`, `b_ext_homolog_cal`, `b_ext_vs_shuffled_homolog`, `b_ext_joint_cal`.
      - Downstream & Depth Erasure: Zero-shot `ddG` Spearman (`seen_family` & `unseen_family`),
@@ -33,6 +33,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ..core.notation import normalize_infosd_record
 from ..distributed_eval import (
     all_reduce_sum_f64,
     build_canonical_batches,
@@ -1560,11 +1561,11 @@ def evaluate_synthetic_arena_milestone(
         if was_training:
             raw_model.train()
 
-    delta_h_univ = float(LOG2_20 - h_uf_raw)
-    delta_h_univ_cal = float(LOG2_20 - h_uf_cal)
-    delta_h_spec = float(h_uf_raw - h_hom_raw)
-    delta_h_spec_cal = float(h_uf_cal - h_hom_at_t_uf)
-    delta_h_res = float(h_hom_raw - h_tr_raw)
+    delta_h_shared = float(LOG2_20 - h_uf_raw)
+    delta_h_shared_cal = float(LOG2_20 - h_uf_cal)
+    delta_h_family = float(h_uf_raw - h_hom_raw)
+    delta_h_family_cal = float(h_uf_cal - h_hom_at_t_uf)
+    delta_h_individual = float(h_hom_raw - h_tr_raw)
 
     # Primary realized external supply (3D if 3D-conditioned, else homolog if homolog-only, else 0.0)
     b_ext_primary = (
@@ -1583,11 +1584,11 @@ def evaluate_synthetic_arena_milestone(
         "optimal_temperature": t_opt_uf,
         "Delta_cal": delta_cal,
         "guardrail_violated": bool(delta_cal > ONLINE_DELTA_CAL_GUARDRAIL),
-        "delta_h_univ": delta_h_univ,
-        "delta_h_univ_cal": delta_h_univ_cal,
-        "delta_h_spec": delta_h_spec,
-        "delta_h_spec_cal": delta_h_spec_cal,
-        "delta_h_res": delta_h_res,
+        "delta_h_shared": delta_h_shared,
+        "delta_h_shared_cal": delta_h_shared_cal,
+        "delta_h_family": delta_h_family,
+        "delta_h_family_cal": delta_h_family_cal,
+        "delta_h_individual": delta_h_individual,
         "H_unseen_fold_mdm": h_uf_mdm_raw,
         "H_unseen_fold_mdm_cal": float(mdm_cal["calibrated_bits_per_tok"]),
         "Delta_cal_mdm": float(mdm_cal["Delta_cal"]),
@@ -1612,11 +1613,15 @@ def extract_e_gen_and_window(
     *,
     e_mem_epochs: float | None = None,
 ) -> dict[str, float | None]:
-    """Compute `E_gen` (`90%` of peak `delta_h_univ_cal`) and controlled window `W = E_mem / E_gen`."""
+    """Compute `E_gen` (`90%` of peak `delta_h_shared_cal`) and controlled window `W = E_mem / E_gen`.
+
+    Sealed receipts carry the legacy `delta_h_univ_cal` key; `normalize_infosd_record` maps it read-only.
+    """
+    records = [normalize_infosd_record(m) for m in milestones]
     pts = [
-        (float(m["epoch"]), float(m["delta_h_univ_cal"]))
-        for m in milestones
-        if m.get("epoch") is not None and m.get("delta_h_univ_cal") is not None
+        (float(m["epoch"]), float(m["delta_h_shared_cal"]))
+        for m in records
+        if m.get("epoch") is not None and m.get("delta_h_shared_cal") is not None
     ]
     pts.sort(key=lambda kv: kv[0])
     if not pts:
@@ -2088,11 +2093,11 @@ def evaluate_natural_panmodal_milestone(
         "optimal_temperature": t_opt_uf,
         "Delta_cal": delta_cal,
         "guardrail_violated": bool(delta_cal > ONLINE_DELTA_CAL_GUARDRAIL),
-        "delta_h_univ": float(LOG2_20 - h_uf_raw),
-        "delta_h_univ_cal": float(LOG2_20 - h_uf_cal),
-        "delta_h_spec": float(h_uf_raw - h_hom_raw),
-        "delta_h_spec_cal": float(h_uf_cal - h_hom_at_t_uf),
-        "delta_h_res": float(h_hom_raw - h_tr_raw),
+        "delta_h_shared": float(LOG2_20 - h_uf_raw),
+        "delta_h_shared_cal": float(LOG2_20 - h_uf_cal),
+        "delta_h_family": float(h_uf_raw - h_hom_raw),
+        "delta_h_family_cal": float(h_uf_cal - h_hom_at_t_uf),
+        "delta_h_individual": float(h_hom_raw - h_tr_raw),
         "b_ext_3d_cal": b_ext_3d_cal,
         "b_ext_homolog_cal": b_ext_homolog_cal,
         "b_ext_primary_cal": float(b_ext_prim),

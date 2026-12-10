@@ -27,6 +27,7 @@ from torch import nn
 from ..architectures.backbone import ArchitectureTransformer
 from ..architectures.spec import INPUT_VOCAB_SIZE
 from ..core.io import write_json_with_sha256
+from ..core.notation import normalize_infosd_record
 from ..distributed_eval import EvalDistContext, broadcast_object_from_rank0
 from ..provenance import canonical_config_snapshot_and_sha256
 from ..supply_demand.corpus import NaturalBundle, sha256_file
@@ -64,11 +65,11 @@ TIER_KEY_MAP: tuple[tuple[str, str], ...] = (
     ("H_h_at_T_f", "H_unseen_homolog_at_T_uf"),
     ("T_opt_f", "optimal_temperature"),
     ("Delta_cal", "Delta_cal"),
-    ("delta_h_shared", "delta_h_univ"),
-    ("delta_h_shared_cal", "delta_h_univ_cal"),
-    ("delta_h_family", "delta_h_spec"),
-    ("delta_h_family_cal", "delta_h_spec_cal"),
-    ("delta_h_individual", "delta_h_res"),
+    ("delta_h_shared", "delta_h_shared"),
+    ("delta_h_shared_cal", "delta_h_shared_cal"),
+    ("delta_h_family", "delta_h_family"),
+    ("delta_h_family_cal", "delta_h_family_cal"),
+    ("delta_h_individual", "delta_h_individual"),
 )
 B_EXT_KEYS: tuple[tuple[str, str], ...] = (("b_ext_3d_cal", STRUCTURE_3D), ("b_ext_homolog_cal", HOMOLOG))
 
@@ -467,6 +468,8 @@ def tier_in_loop_deltas(summary: Mapping[str, Any], in_loop: Mapping[str, Any] |
     """Recomputed-minus-recorded differences against the checkpoint's own in-loop milestone record."""
     if in_loop is None:
         return None
+    # Checkpoints saved before the canonical in-loop keys carry `delta_h_univ/spec/res`; map them read-only.
+    in_loop = normalize_infosd_record(in_loop)
     out: dict[str, Any] = {}
     for can, raw in TIER_KEY_MAP:
         if raw in in_loop and in_loop[raw] is not None:
