@@ -327,12 +327,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p_fs.add_argument("--frozen-demand-json", type=Path, default=None)
     p_fs.add_argument("--reference-m", type=int, default=1024, help="Must be an Exp-1 calibration M.")
-    p_fs.add_argument(
-        "--demand-blind-receipt-json",
-        type=Path,
-        default=None,
-        help="Exp-1 blind evaluation receipt; required only when --reference-m is an Exp-1 blind tier.",
-    )
     p_fs.add_argument("--supply-scale", type=str, default=None, help="Calibrated scale supplying c_j.")
     p_fs.add_argument(
         "--blind-configs",
@@ -545,7 +539,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 reference_m=args.reference_m,
                 supply_scale_id=args.supply_scale,
                 blind_configs=_parse_csv_strs(args.blind_configs),
-                demand_blind_receipt_json=args.demand_blind_receipt_json,
                 allow_unconverged=bool(args.allow_unconverged),
                 allow_scale_dependent_ratio=bool(args.allow_scale_dependent_ratio),
                 n_bootstrap=args.n_bootstrap,

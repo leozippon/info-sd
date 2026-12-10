@@ -27,7 +27,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -519,7 +519,11 @@ def _verify_committed_frozen_file(
     repo_root: Path | str | None,
     expected_schema: str,
 ) -> tuple[dict[str, Any], str, str]:
-    """Verify a committed frozen file of this protocol; return `(doc, repo_relative_path, sha256)`."""
+    """Verify a committed frozen file of this protocol; return `(doc, repo_relative_path, sha256)`.
+
+    The file must be identical to `HEAD` and touched by exactly one commit in its history, so queues,
+    the supply freeze and blind evaluations all read the predictions the blind runs were gated on.
+    """
     p_json = Path(pred_json).resolve()
     doc = verify_frozen_prediction_committed(p_json, repo_root, expected_schema=expected_schema)
     if doc.get("protocol") != FROZEN_PROTOCOL:
@@ -527,7 +531,17 @@ def _verify_committed_frozen_file(
             f"{p_json} was not written by the {FROZEN_PROTOCOL!r} freeze (protocol={doc.get('protocol')!r})"
         )
     eff_root = Path(repo_root).resolve() if repo_root is not None else _git_toplevel(p_json)
-    return doc, p_json.relative_to(eff_root).as_posix(), sha256_file(p_json)
+    rel = p_json.relative_to(eff_root).as_posix()
+    log = subprocess.run(
+        ["git", "log", "--format=%H", "--", rel], cwd=str(eff_root), capture_output=True, text=True, check=False
+    )
+    commits = log.stdout.split()
+    if log.returncode != 0 or len(commits) != 1:
+        raise RuntimeError(
+            f"{rel} must be committed exactly once and never modified afterwards (commits: {commits}); "
+            f"a re-freeze must be written to a new path"
+        )
+    return doc, rel, sha256_file(p_json)
 
 
 def verify_shipped_frozen_prediction(
@@ -3165,8 +3179,8 @@ def enforce_prospective_phase_and_blind_gate(
 ) -> None:
     """Enforce the calibration-vs-blind pre-registration gate before executing any training run.
 
-    Calibration specs may not touch M above `max_calibration_m` (for either experiment) and supply
-    calibration is Config A only. Blind specs run only if the frozen file shipped under `code_root`
+    Calibration specs (either experiment) must be Config A at M <= `max_calibration_m`. Blind specs run
+    only if the frozen file shipped under `code_root`
     hashes to the queue's `frozen_prediction_sha256`.
     """
     canon_exp = canonicalize_experiment_name(run_spec.experiment)
@@ -3187,11 +3201,11 @@ def enforce_prospective_phase_and_blind_gate(
                 f"m_superfamilies={run_spec.m_superfamilies} > {int(max_calibration_m)} "
                 f"is forbidden in calibration phase (blind demand tiers)."
             )
-        if canon_exp == EXPERIMENT_SUPPLY_COLLAPSE and run_spec.config_id != CONFIG_A_ID:
+        if run_spec.config_id != CONFIG_A_ID:
             raise RuntimeError(
-                f"Hard supply calibration blind guard violation on {run_spec.run_id!r}: "
-                f"only {CONFIG_A_ID!r} may run on natural data before frozen_supply_predictions.json "
-                f"is committed (got {run_spec.config_id!r})!"
+                f"Hard calibration blind guard violation on {run_spec.run_id!r}: only {CONFIG_A_ID!r} may train "
+                f"on natural data in the calibration phase; other configs run only as blind specs gated on "
+                f"frozen_supply_predictions.json (got {run_spec.config_id!r})!"
             )
         return
 
@@ -5236,6 +5250,29 @@ def _verify_realized_training(
     return sorted(rows, key=lambda r: r["run_id"])
 
 
+# Run-spec fields that legitimately differ between runs sharing one design cell's training recipe
+PER_RUN_SPEC_FIELDS: frozenset[str] = frozenset(
+    {"run_id", "seed", "m_superfamilies", "phase", "experiment", "frozen_prediction_rel_path"}
+)
+
+
+def _cell_training_fields(
+    design: Mapping[str, Any],
+    scale_id: str,
+    config: tuple[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Every non-per-run run-spec field of a design tier (optionally overridden for a blind supply config)."""
+    out = {**design["global"], **design["tier_templates"][scale_id], "scale_id": scale_id}
+    if config is not None:
+        cid, cfg = config
+        out.update(
+            config_id=cid,
+            training_mask_rate=float(cfg["training_mask_rate"]),
+            bpe_vocab_size=int(cfg["bpe_vocab_size"]),
+        )
+    return out
+
+
 def _load_design_receipts(
     runs_dir: Path,
     expected: Mapping[str, tuple[int, str, int]],
@@ -5243,19 +5280,23 @@ def _load_design_receipts(
     experiment: str,
     phase: str,
     config_id: str,
+    tier_fields: Mapping[str, Mapping[str, Any]],
     live_dir: Path,
     world_size: int,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[dict[str, Any]]]:
-    """Load every expected run receipt or fail listing the missing run ids; verify each matches its cell
-    and was trained canonically (`_verify_realized_training`)."""
+    """Load every expected run receipt or fail listing the missing run ids; verify each matches its cell,
+    recorded every non-per-run run-spec field of its tier (`tier_fields`), and was trained canonically
+    (`_verify_realized_training`)."""
     missing = sorted(rid for rid in expected if not is_prospective_run_completed(runs_dir, rid))
     if missing:
         raise RuntimeError(
             f"Incomplete design: {len(missing)} of {len(expected)} expected runs are missing or unsealed "
             f"in {runs_dir}: {missing}"
         )
+    spec_fields = [f.name for f in fields(ProspectiveRunSpec) if f.name not in PER_RUN_SPEC_FIELDS]
     receipts: list[dict[str, Any]] = []
     digests: list[dict[str, str]] = []
+    deviating: list[str] = []
     for rid in sorted(expected):
         path = runs_dir / f"{rid}.json"
         rec = json.loads(path.read_text(encoding="utf-8"))
@@ -5267,8 +5308,17 @@ def _load_design_receipts(
             or str(rec["config_id"]) != config_id
         ):
             raise RuntimeError(f"Receipt {path} does not match its design cell {expected[rid]} ({config_id}, {phase})")
+        got, want = rec.get("run_spec") or {}, tier_fields[cell[1]]
+        diff = {f: [got.get(f), want.get(f)] for f in spec_fields if got.get(f) != want.get(f)}
+        if diff:
+            deviating.append(f"{rid}: {diff}")
         receipts.append(rec)
         digests.append({"run_id": rid, "sha256": sha256_file(path)})
+    if deviating:
+        raise RuntimeError(
+            "Run specs differ from their design cell as {field: [receipt, design]} (exclude a run with "
+            "--exclude-run-id RUN_ID=REASON and rerun its cell under a new run id):\n" + "\n".join(deviating)
+        )
     return receipts, digests, _verify_realized_training(receipts, live_dir, world_size=world_size)
 
 
@@ -5536,6 +5586,7 @@ def freeze_demand_predictions(
             experiment=EXPERIMENT_DEMAND_MATRIX,
             phase=PHASE_CALIBRATION,
             config_id=CONFIG_A_ID,
+            tier_fields={t: _cell_training_fields(design, t) for t in design["tier_templates"]},
             live_dir=Path(live_dir).resolve() if live_dir is not None else r_dir.parent / "live",
             world_size=CANONICAL_TRAINING_WORLD_SIZE,
         )
@@ -5697,7 +5748,6 @@ def queue_demand_blind_specs(
     pred_p = Path(frozen_pred_json) if frozen_pred_json is not None else CODE_ROOT / FROZEN_DEMAND_REL_PATH
     frozen, rel_path, digest = _verify_committed_frozen_file(pred_p, repo_root, FROZEN_DEMAND_PREDICTION_SCHEMA)
     design = frozen["blind_design"]
-    glb = design["global"]
     specs: list[ProspectiveRunSpec] = []
     for m_val in design["m_tiers"]:
         for sc_id in design["tiers"]:
@@ -5707,16 +5757,10 @@ def queue_demand_blind_specs(
                         run_id=_demand_blind_run_id(m_val, sc_id, sd),
                         experiment=EXPERIMENT_DEMAND_MATRIX,
                         phase=PHASE_BLIND,
-                        config_id=str(glb["config_id"]),
-                        scale_id=sc_id,
                         m_superfamilies=int(m_val),
-                        target_d_tokens=int(glb["target_d_tokens"]),
-                        epochs=int(glb["epochs"]),
-                        target_realized_tokens=int(glb["target_realized_tokens"]),
                         seed=int(sd),
-                        training_mask_rate=float(glb["training_mask_rate"]),
                         frozen_prediction_rel_path=rel_path,
-                        **design["tier_templates"][sc_id],
+                        **_cell_training_fields(design, sc_id),
                     )
                 )
     payload = {
@@ -5764,6 +5808,7 @@ def evaluate_demand_blind(
         experiment=EXPERIMENT_DEMAND_MATRIX,
         phase=PHASE_BLIND,
         config_id=CONFIG_A_ID,
+        tier_fields={t: _cell_training_fields(design, t) for t in design["tiers"]},
         live_dir=Path(live_dir).resolve() if live_dir is not None else r_dir.parent / "live",
         world_size=int(design["canonical_world_size"]),
     )
@@ -5893,7 +5938,6 @@ def freeze_supply_predictions(
     reference_m: int = 1024,
     supply_scale_id: str | None = None,
     blind_configs: Sequence[str] = (CONFIG_B_ID, CONFIG_C_MLM40_ID),
-    demand_blind_receipt_json: Path | str | None = None,
     allow_unconverged: bool = False,
     allow_scale_dependent_ratio: bool = False,
     n_bootstrap: int = DEFAULT_BOOTSTRAP_DRAWS,
@@ -5902,12 +5946,13 @@ def freeze_supply_predictions(
 ) -> dict[str, Any]:
     """Freeze Exp-2 reciprocity predictions `P_hat_theta,j = (c_A / c_j) P_theta,A` at `reference_m`.
 
-    Config A's curve is the Exp-1 calibration cells of the committed frozen demand file (or, for a blind
-    reference M, the committed Exp-1 blind evaluation receipt); `c_j` comes from random-supply calibrations
+    Config A's curve is the Exp-1 calibration cells of the committed frozen demand file at a calibration
+    `reference_m` (supply predictions never read a blind tier); `c_j` comes from random-supply calibrations
     (one JSON per scale) with the common reference `H_ref` recomputed over all configs of that scale
-    (`supply_constants_from_trajectories`). Fails on unusable or unconverged supply records (unless
-    `allow_unconverged`) and when `c_A / c_j` varies by more than 25% across scales (unless
-    `allow_scale_dependent_ratio`); both overrides are recorded.
+    (`supply_constants_from_trajectories`). Fails when Config A's primary statistic resolves in fewer than
+    95% of bootstrap draws, on unusable or unconverged supply records (unless `allow_unconverged`), and
+    when `c_A / c_j` varies by more than 25% across scales (unless `allow_scale_dependent_ratio`); both
+    overrides are recorded.
     """
     out_path = (
         Path(output_pred_json).resolve() if output_pred_json is not None else (CODE_ROOT / FROZEN_SUPPLY_REL_PATH)
@@ -5917,27 +5962,11 @@ def freeze_supply_predictions(
     demand, demand_rel, demand_sha = _verify_committed_frozen_file(demand_p, repo_root, FROZEN_DEMAND_PREDICTION_SCHEMA)
 
     ref_m = int(reference_m)
-    if ref_m in demand["calibration_m_tiers"]:
-        if demand_blind_receipt_json is not None:
-            raise ValueError("--demand-blind-receipt-json applies only to a blind reference M")
-        ref_cells = demand["calibration_cells"][str(ref_m)]
-        ref_source: dict[str, Any] = {"kind": "demand_calibration_cells", "frozen_demand_sha256": demand_sha}
-    elif ref_m in demand["blind_m_tiers"]:
-        if demand_blind_receipt_json is None:
-            raise RuntimeError(
-                f"--reference-m {ref_m} is an Exp-1 blind tier; pass the Exp-1 blind evaluation receipt"
-            )
-        rp = Path(demand_blind_receipt_json).resolve()
-        receipt_sha = _require_sha256_sidecar(rp)
-        rdoc = _require_schema(json.loads(rp.read_text(encoding="utf-8")), rp, DEMAND_BLIND_RECEIPT_SCHEMA)
-        if rdoc.get("frozen_prediction_sha256") != demand_sha:
-            raise RuntimeError(f"{rp} evaluates a different frozen demand file")
-        ref_cells = rdoc["blind_cells"][str(ref_m)]
-        ref_source = {"kind": "demand_blind_receipt", "receipt_sha256": receipt_sha, "frozen_demand_sha256": demand_sha}
-    else:
-        raise ValueError(f"--reference-m {ref_m} is neither an Exp-1 calibration nor blind tier")
+    if ref_m not in demand["calibration_m_tiers"]:
+        raise ValueError(f"--reference-m {ref_m} must be an Exp-1 calibration M {demand['calibration_m_tiers']}")
+    ref_source: dict[str, Any] = {"kind": "demand_calibration_cells", "frozen_demand_sha256": demand_sha}
     tiers = list(demand["analysis_tiers"])
-    cells_a = _restrict_to_tiers(ref_cells, tiers, f"Config A at M={ref_m}")
+    cells_a = _restrict_to_tiers(demand["calibration_cells"][str(ref_m)], tiers, f"Config A at M={ref_m}")
 
     bld_cfgs = [str(c).strip().lower() for c in blind_configs]
     if CONFIG_A_ID in bld_cfgs or not bld_cfgs:
@@ -5995,6 +6024,12 @@ def freeze_supply_predictions(
         raise RuntimeError(
             f"Primary statistic unresolved for Config A at M={ref_m}: "
             f"{profiles_a[PRIMARY_OBSERVABLE]['P_theta'][prim_key]}"
+        )
+    prim_valid = float(np.mean(np.isfinite(boot_a[(PRIMARY_OBSERVABLE, PRIMARY_THRESHOLD)][:, 0])))
+    if prim_valid < MIN_VALID_BOOTSTRAP_FRACTION:
+        raise RuntimeError(
+            f"Primary statistic ({PRIMARY_OBSERVABLE}, theta={prim_key}) for Config A at M={ref_m} resolves in "
+            f"{prim_valid:.1%} of bootstrap draws, fewer than {MIN_VALID_BOOTSTRAP_FRACTION:.0%}"
         )
     sel_c = c_by_scale[sel_scale]
     predictions: dict[str, dict[str, dict[str, Any]]] = {}
@@ -6094,28 +6129,20 @@ def queue_supply_blind_specs(
     pred_p = Path(frozen_pred_json) if frozen_pred_json is not None else CODE_ROOT / FROZEN_SUPPLY_REL_PATH
     frozen, rel_path, digest = _verify_committed_frozen_file(pred_p, repo_root, FROZEN_SUPPLY_PREDICTION_SCHEMA)
     design = frozen["blind_design"]
-    glb = design["global"]
     m_val = int(design["m_superfamilies"])
     specs: list[ProspectiveRunSpec] = []
     for cid, cfg in design["configs"].items():
         for sc_id in design["tiers"]:
-            tmpl = {**design["tier_templates"][sc_id], "bpe_vocab_size": int(cfg["bpe_vocab_size"])}
             for sd in design["seeds_by_tier"][sc_id]:
                 specs.append(
                     ProspectiveRunSpec(
                         run_id=_supply_blind_run_id(cid, m_val, sc_id, sd),
                         experiment=EXPERIMENT_SUPPLY_COLLAPSE,
                         phase=PHASE_BLIND,
-                        config_id=cid,
-                        scale_id=sc_id,
                         m_superfamilies=m_val,
-                        target_d_tokens=int(glb["target_d_tokens"]),
-                        epochs=int(glb["epochs"]),
-                        target_realized_tokens=int(glb["target_realized_tokens"]),
                         seed=int(sd),
-                        training_mask_rate=float(cfg["training_mask_rate"]),
                         frozen_prediction_rel_path=rel_path,
-                        **tmpl,
+                        **_cell_training_fields(design, sc_id, (cid, cfg)),
                     )
                 )
     payload = {
@@ -6195,7 +6222,7 @@ def evaluate_supply_collapse(
     cells: dict[str, list[dict[str, Any]]] = {CONFIG_A_ID: list(frozen["config_a_cells"])}
     all_digests: list[dict[str, str]] = []
     all_realized: list[dict[str, Any]] = []
-    for cid in design["configs"]:
+    for cid, cfg in design["configs"].items():
         expected = {
             _supply_blind_run_id(cid, m_val, t, sd): (m_val, t, int(sd))
             for t in design["tiers"]
@@ -6207,6 +6234,7 @@ def evaluate_supply_collapse(
             experiment=EXPERIMENT_SUPPLY_COLLAPSE,
             phase=PHASE_BLIND,
             config_id=cid,
+            tier_fields={t: _cell_training_fields(design, t, (cid, cfg)) for t in design["tiers"]},
             live_dir=l_dir,
             world_size=int(design["canonical_world_size"]),
         )

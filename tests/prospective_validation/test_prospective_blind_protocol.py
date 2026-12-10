@@ -99,42 +99,28 @@ def _write_sizing_receipt(path: Path) -> Path:
 
 def _emit_receipt(
     runs_dir: Path,
-    run_id: str,
+    spec: dict[str, Any],
     *,
-    experiment: str,
-    phase: str,
-    config_id: str,
-    scale_id: str,
-    p_total: int,
-    m_val: int,
-    seed: int,
     scale_s: float,
-    target_d_tokens: int = 64_000_000,
     world_size: int = 8,
     global_step: int | None = None,
 ) -> None:
-    """Receipt on a planted saturating curve `y = 1 - exp(-P / s)` split 30/70 into shared/family gains,
-    plus the worker's final `live/<run_id>/live.json` (realized world size and optimizer steps)."""
+    """Receipt of queued `spec` on a planted saturating curve `y = 1 - exp(-P / s)` split 30/70 into
+    shared/family gains, plus the worker's final `live/<run_id>/live.json` (realized world size, steps)."""
+    run_id, scale_id, seed = spec["run_id"], spec["scale_id"], int(spec["seed"])
     jitter = 0.002 * (SEEDS.index(seed) - 1) if scale_id in MULTI_SEED_TIERS else 0.0
-    y_val = 1.0 - math.exp(-float(p_total) / float(scale_s))
-    tokens = 14 * int(target_d_tokens)
+    y_val = 1.0 - math.exp(-float(spec["target_p_total"]) / float(scale_s))
+    tokens = int(spec["target_realized_tokens"])
     atomic_write_canonical_infosd_json(
         runs_dir / f"{run_id}.json",
         {
             "schema": PROSPECTIVE_RUN_RECEIPT_SCHEMA,
             "status": "complete",
-            "run_id": run_id,
-            "experiment": experiment,
-            "phase": phase,
-            "config_id": config_id,
-            "scale_id": scale_id,
-            "seed": int(seed),
-            "m_superfamilies": int(m_val),
-            "target_d_tokens": int(target_d_tokens),
-            "target_realized_tokens": tokens,
+            **{k: spec[k] for k in ("run_id", "experiment", "phase", "config_id", "scale_id", "seed")},
+            **{k: spec[k] for k in ("m_superfamilies", "target_d_tokens", "target_realized_tokens")},
             "realized_tokens_seen": tokens,
-            "run_spec": {"batch_size": 64, "grad_accum_steps": 1},
-            "parameter_counts": {"n_params_total": int(p_total)},
+            "run_spec": dict(spec),
+            "parameter_counts": {"n_params_total": int(spec["target_p_total"])},
             "delta_h_shared_cal": 0.3 * y_val,
             "delta_h_family": 0.7 * y_val + jitter,
         },
@@ -148,19 +134,7 @@ def _emit_receipt(
 
 def _emit_specs(runs_dir: Path, specs: list[dict[str, Any]], scale_of_m: Callable[[int], float]) -> None:
     for sp in specs:
-        _emit_receipt(
-            runs_dir,
-            sp["run_id"],
-            experiment=sp["experiment"],
-            phase=sp["phase"],
-            config_id=sp["config_id"],
-            scale_id=sp["scale_id"],
-            p_total=int(sp["target_p_total"]),
-            m_val=int(sp["m_superfamilies"]),
-            seed=int(sp["seed"]),
-            scale_s=scale_of_m(int(sp["m_superfamilies"])),
-            target_d_tokens=int(sp["target_d_tokens"]),
-        )
+        _emit_receipt(runs_dir, sp, scale_s=scale_of_m(int(sp["m_superfamilies"])))
 
 
 def _calibration_queues(work: Path) -> list[Path]:
@@ -393,6 +367,10 @@ def test_demand_freeze_gate_and_blind_evaluation_end_to_end(tmp_path: Path) -> N
     (bundle / FROZEN_DEMAND_REL_PATH).write_text("{}", encoding="utf-8")
     with pytest.raises(RuntimeError, match="blind gate blocked"):
         enforce_prospective_phase_and_blind_gate(blind_spec, allow_phase="blind", frozen_prediction_sha256=sha, code_root=bundle)
+    # A non-A config labelled as calibration (a supply blind cell in disguise) never passes without a frozen file
+    cal_b = ProspectiveRunSpec.from_dict({**specs[0], "config_id": CONFIG_B_ID, "m_superfamilies": 1024})
+    with pytest.raises(RuntimeError, match=f"only '{CONFIG_A_ID}' may train on natural data in the calibration phase"):
+        enforce_prospective_phase_and_blind_gate(cal_b, allow_phase="calibration")
 
     # Post-commit tampering is refused on the hub
     original = pred.read_bytes()
@@ -418,6 +396,12 @@ def test_demand_freeze_gate_and_blind_evaluation_end_to_end(tmp_path: Path) -> N
     ev_inc = evaluate_demand_blind(inflated, work / "eval_inconclusive.json", frozen_pred_json=pred)
     assert ev_inc["verdict"] == "inconclusive"
     assert ev_inc["primary"]["mean_abs_log_error_by_model"]["infosd_prior"] > math.log(1.5)
+
+    # Predictions edited and re-committed after unblinding are refused (a re-freeze needs a new path)
+    atomic_write_canonical_infosd_json(pred, {**json.loads(pred.read_text(encoding="utf-8")), "frozen_at_utc": "edited"})
+    _commit(repo, [pred, Path(f"{pred}.sha256")])
+    with pytest.raises(RuntimeError, match="committed exactly once.*new path"):
+        evaluate_demand_blind(supported_runs, work / "eval_edited.json", frozen_pred_json=pred)
 
 
 def test_demand_refuted_world_and_unresolved_primary(tmp_path: Path) -> None:
@@ -476,14 +460,16 @@ def test_demand_freeze_rejects_noncanonical_training_and_records_exclusions(tmp_
     kw: dict[str, Any] = {"queue_jsons": queues, "sizing_receipt_json": _write_sizing_receipt(work / "s.json"), "n_bootstrap": 50}
     bad = next(sp for sp in specs if sp["run_id"] == "exp1_s1_m512_50m_seed20261229")
 
+    # A run trained with a training setting outside its design cell is rejected by name
+    _emit_receipt(runs, {**bad, "batch_size": 32}, scale_s=law(512))
+    with pytest.raises(RuntimeError, match=r"exp1_s1_m512_50m_seed20261229: \{'batch_size': \[32, 64\]\}"):
+        freeze_demand_predictions(runs, pred, **kw)
     # A run trained on 4 GPUs (half global batch, twice the steps) is rejected by name
-    _emit_receipt(runs, bad["run_id"], experiment=bad["experiment"], phase=bad["phase"], config_id=CONFIG_A_ID,
-                  scale_id="50m", p_total=50_000_000, m_val=512, seed=20261229, scale_s=law(512), world_size=4)
+    _emit_receipt(runs, bad, scale_s=law(512), world_size=4)
     with pytest.raises(RuntimeError, match=r"exp1_s1_m512_50m_seed20261229: world size 4 != 8 \(global batch 256 != 512\)"):
         freeze_demand_predictions(runs, pred, **kw)
     # A run resumed under another world size shows a step count unlike its M peers
-    _emit_receipt(runs, bad["run_id"], experiment=bad["experiment"], phase=bad["phase"], config_id=CONFIG_A_ID,
-                  scale_id="50m", p_total=50_000_000, m_val=512, seed=20261229, scale_s=law(512), global_step=13_251)
+    _emit_receipt(runs, bad, scale_s=law(512), global_step=13_251)
     with pytest.raises(RuntimeError, match=r"M=512, global batch 512: optimizer step counts differ"):
         freeze_demand_predictions(runs, pred, **kw)
 
@@ -602,10 +588,10 @@ def test_supply_freeze_guards_and_reciprocity_end_to_end(tmp_path: Path) -> None
     out = repo / FROZEN_SUPPLY_REL_PATH
     dem: dict[str, Any] = {"frozen_demand_json": env["pred"]}
 
-    with pytest.raises(RuntimeError, match="Exp-1 blind tier"):
-        freeze_supply_predictions([rand_20m], out, reference_m=4096, **dem)
-    with pytest.raises(ValueError, match="neither an Exp-1 calibration nor blind tier"):
-        freeze_supply_predictions([rand_20m], out, reference_m=777, **dem)
+    # Supply predictions never read a blind tier
+    for bad_m in (4096, 777):
+        with pytest.raises(ValueError, match=r"must be an Exp-1 calibration M \[512, 1024, 2048\]"):
+            freeze_supply_predictions([rand_20m], out, reference_m=bad_m, **dem)
     with pytest.raises(RuntimeError, match=f"lacks the {dsm.SUPPLY_REFERENCE_PROTOCOL} trajectory"):
         freeze_supply_predictions([_random_supply_doc(work / "legacy.json", "20m", c_vals, legacy=True)], out, **dem)
     unconv = _random_supply_doc(work / "unconv.json", "20m", c_vals, converged=False)
@@ -649,18 +635,7 @@ def test_supply_freeze_guards_and_reciprocity_end_to_end(tmp_path: Path) -> None
     blind = work / "supply_blind_runs"
     ratio = {cid: c_vals[CONFIG_A_ID] / c_vals[cid] for cid in c_vals}
     for sp in q_doc["specs"]:
-        _emit_receipt(
-            blind,
-            sp["run_id"],
-            experiment=sp["experiment"],
-            phase=sp["phase"],
-            config_id=sp["config_id"],
-            scale_id=sp["scale_id"],
-            p_total=int(sp["target_p_total"]),
-            m_val=1024,
-            seed=int(sp["seed"]),
-            scale_s=ratio[sp["config_id"]] * law(1024),
-        )
+        _emit_receipt(blind, sp, scale_s=ratio[sp["config_id"]] * law(1024))
     ev = evaluate_supply_collapse(blind, work / "supply_eval.json", frozen_pred_json=out)
     assert ev["verdict"] == "supported", ev["primary"]
     for cid in (CONFIG_B_ID, CONFIG_C_MLM40_ID):
