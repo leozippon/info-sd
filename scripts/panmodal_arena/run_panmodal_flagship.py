@@ -217,7 +217,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-per-family-per-epoch", type=int, default=64)
     p.add_argument("--dark-keep-fraction", type=float, default=0.35)
     p.add_argument("--length-bucket-window", type=int, default=64)
-    p.add_argument("--checkpoint-every-steps", type=int, default=1000)
+    p.add_argument("--checkpoint-every-steps", type=int, default=1000,
+                   help="Save ckpt_latest.pt every this many steps; 0 leaves --checkpoint-interval-sec as the only cadence")
     p.add_argument("--checkpoint-interval-sec", type=float, default=2100.0)
     p.add_argument("--heartbeat-interval-sec", type=float, default=30.0)
     p.add_argument(

@@ -90,6 +90,7 @@ from src.infosd.panmodal_arena.flagship import (  # noqa: E402
 )
 from src.infosd.panmodal_arena.prequential_demand import read_step_log, step_log_segment_path  # noqa: E402
 import src.infosd.panmodal_arena.dual_track_index as dual_track_index_mod  # noqa: E402
+import src.infosd.panmodal_arena.flagship as flagship_mod  # noqa: E402
 import src.infosd.panmodal_arena.training as panmodal_training_mod  # noqa: E402
 from src.infosd.panmodal_arena.training import (  # noqa: E402
     _atomic_write_sha256_sidecar,
@@ -651,7 +652,9 @@ def test_kept_checkpoint_counts_as_done_only_at_final_step_and_partial_one_resum
 # --------------------------------------------------------------------------- #
 
 
-def test_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork(tmp_path: Path) -> None:
+def test_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     mega_root = tmp_path / "megacorpus"
     idx_docs = _build_toy_dual_track_megacorpus(mega_root)
     assert idx_docs[TRACK_A_ID]["total_sequences"] == 16
@@ -695,9 +698,21 @@ def test_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork(tmp_pa
     ctx = setup_distributed(device="cpu")
     paths_a = resolve_flagship_paths(out_dir, track=TRACK_A_ID, run_id=cfg_a.run_id)
 
-    # Step 1: Run first 7 steps and simulate Spot slice boundary (`stop_after_steps=7`)
+    # Every write of `ckpt_latest.pt` is recorded with its step: the save triggers are pinned below
+    rolling_saves: list[int] = []
+    save_checkpoint = flagship_mod.atomic_torch_save_streaming_sha256
+
+    def _recording_save(path: Path, payload: Any, *args: Any, **kwargs: Any) -> str:
+        if Path(path) == paths_a.latest_checkpoint_path:
+            rolling_saves.append(int(payload["global_step"]))
+        return save_checkpoint(path, payload, *args, **kwargs)
+
+    monkeypatch.setattr(flagship_mod, "atomic_torch_save_streaming_sha256", _recording_save)
+
+    # Step 1: Run first 7 steps and simulate Spot slice boundary (`stop_after_steps=7`). With the step trigger off and
+    # an interval that has always elapsed, the time trigger alone saves after every step
     paused_a = execute_flagship_run(
-        cfg_a,
+        dc_replace(cfg_a, checkpoint_every_steps=0, checkpoint_interval_sec=1e-6),
         output_dir=out_dir,
         megacorpus_root=mega_root,
         natural_bundle_dir=bundle_dir,
@@ -709,6 +724,8 @@ def test_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork(tmp_pa
     assert paths_a.latest_checkpoint_path.is_file()
     assert Path(f"{paths_a.latest_checkpoint_path}.sha256").is_file()
     assert not paths_a.fork_checkpoint_path.exists()
+    assert rolling_saves == [1, 2, 3, 4, 5, 6, 7]
+    rolling_saves.clear()
 
     # Step 2: Resume from step 7 and trigger real POSIX `SIGTERM` during step 12 forward (after step 11 completes)
     orig_sigterm = signal.getsignal(signal.SIGTERM)
@@ -743,6 +760,8 @@ def test_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork(tmp_pa
     assert ckpt_after_sig["global_step"] == 11
     assert len(ckpt_after_sig["milestones"]) == 1  # milestone at step 10 persisted!
     assert ckpt_after_sig["milestones"][0]["global_step"] == 10
+    # Saved by the step trigger (every 4) and on SIGTERM; the evaluation at step 10 saved nothing by itself
+    assert rolling_saves == [8, 11]
 
     # A resume that changes what the run computes is refused; one that only retunes how it is saved is the same run
     with pytest.raises(RuntimeError, match="config_sha256"):

@@ -37,7 +37,7 @@
     "--online-slope-patience", "3",
     "--online-slope-min-tokens", "<MIN_TOKENS_BEFORE_SLOPE_STOP>",
     "--max-retained-milestone-checkpoints", "4",
-    "--eval-every-steps", "1000", "--checkpoint-interval-sec", "2100",
+    "--eval-every-steps", "1000", "--checkpoint-every-steps", "0", "--checkpoint-interval-sec", "2100",
     "--milestone-async-eval-cmd",
     "python3 scripts/panmodal_arena/eval_flagship_milestone.py request --checkpoint-path {ckpt_path} --output-dir {output_dir} --milestones-dir {milestones_dir} --run-id {run_id} --track {track} --milestone-stem {milestone_stem} --realized-tokens {realized_tokens} --global-step {global_step}"
   ]

@@ -14,8 +14,9 @@ Executes single-shot Eq. (4) pan-modal flagship training across 1..128 DDP GPUs 
       transitions DataLoader deterministically onto `track_b_open_comparable_index.json`, runs
       `plan.track_b_branch_steps` (`plateau_adapt_steps` at `peak_lr` + `cooldown_steps` decay),
       and writes `flagship_track_b_open_comparable_summary.json` (+ `.sha256`).
-  - Spot-safe `ckpt_latest.pt` (+ `.sha256`) every `checkpoint_every_steps` (`1000`),
-    every `checkpoint_interval_sec` (`2100s` / `35 min`), and immediately on `SIGTERM` (`SystemExit(143)`),
+  - Spot-safe `ckpt_latest.pt` (+ `.sha256`) every `checkpoint_every_steps` (`1000`; `0` leaves the time trigger alone),
+    every `checkpoint_interval_sec` (`2100s` / `35 min`), and immediately on `SIGTERM` (`SystemExit(143)`); an in-loop
+    evaluation never saves by itself,
     using single-pass streaming SHA-256 write-through (zero secondary disk re-read),
     resuming with zero duplicate steps and monitoring online `Delta_cal <= 0.25 bits/res`.
 """
@@ -385,8 +386,8 @@ class FlagshipConfig:
             raise ValueError(f"eval_batch_size must be >= 1, got {self.eval_batch_size}")
         if self.homolog_mode not in ("auto", "within_batch", "bundle", "none"):
             raise ValueError(f"Unsupported homolog_mode {self.homolog_mode!r}")
-        if int(self.checkpoint_every_steps) < 1:
-            raise ValueError(f"checkpoint_every_steps must be >= 1, got {self.checkpoint_every_steps}")
+        if int(self.checkpoint_every_steps) < 0:
+            raise ValueError(f"checkpoint_every_steps must be >= 0 (0: time trigger only), got {self.checkpoint_every_steps}")
         if float(self.checkpoint_interval_sec) <= 0.0:
             raise ValueError(f"checkpoint_interval_sec must be > 0, got {self.checkpoint_interval_sec}")
         if float(self.heartbeat_interval_sec) <= 0.0:
@@ -2288,8 +2289,7 @@ def execute_flagship_run(
                         # Known only after sealing, so it reaches the archive JSON and the next `ckpt_latest.pt`
                         ms_ckpt_sha256 = _seal_milestone_checkpoint(ms_ckpt_name)
                         ms_rec["milestone_checkpoint_sha256"] = ms_ckpt_sha256
-                    else:
-                        _save_rolling_latest_ckpt()
+                    # An evaluation alone saves nothing: the rolling checkpoint follows its own step and time triggers
                     _archive_standalone_milestone_json(ms_rec, sparse_ckpt_stem=sparse_stem)
                     if sparse_stem is not None:
                         _launch_milestone_async_eval(paths.track_checkpoint_dir / ms_ckpt_name, sparse_stem)
@@ -2361,7 +2361,8 @@ def execute_flagship_run(
             # Periodic step & 35-minute wall-clock Spot checkpointing + live heartbeat; rank 0's operator stop file
             # (flag 2) pauses every rank after sealing `ckpt_latest.pt`, since a container stop cannot wait for it
             now_mono = time.monotonic()
-            need_step_ckpt = (completed_branch_steps % int(config.checkpoint_every_steps)) == 0
+            every_steps = int(config.checkpoint_every_steps)
+            need_step_ckpt = every_steps > 0 and (completed_branch_steps % every_steps) == 0
             need_time_ckpt_local = (now_mono - last_ckpt_t) >= float(config.checkpoint_interval_sec)
             stop_file_p = paths.output_root / OPERATOR_STOP_FILENAME
             ckpt_flag = 0
