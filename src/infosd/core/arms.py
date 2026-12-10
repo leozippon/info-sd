@@ -18,7 +18,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any, Iterator
 
 import torch
@@ -28,7 +28,7 @@ import os
 
 from .amino_acids import AA20 as AA20
 from ..open_model_audit.adapters import proteinglm as _proteinglm
-from .scoring import TargetTokenShuffle, target_rule
+from .scoring import TargetTokenShuffle
 
 
 def env_path(variable: str, default: Path) -> Path:
@@ -150,18 +150,6 @@ _DTYPES = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torc
 #: one.
 PRETRAINING_UNDECLARED = "undeclared"
 
-#: Value of :attr:`ArmSpec.input_format` for a staged checkpoint whose native
-#: rendering -- what a scored record is wrapped in, and which of the resulting
-#: positions are cohort content -- this repository has **not** established from
-#: the checkpoint's own card. It is a sentinel for the same reason
-#: :data:`PRETRAINING_UNDECLARED` is: the alternative is to borrow another arm's
-#: rendering, which produces a number the checkpoint was never trained behind and
-#: no downstream check can see. Every renderer in this module raises on it by
-#: falling through to its own "unsupported input format" refusal, so a
-#: checkpoint declared this way is loadable and shape-checkable and cannot be
-#: scored until its rendering is evidenced and declared.
-INPUT_FORMAT_UNDECLARED = "undeclared_native_rendering"
-
 #: ProteinGLM continuation rendering. Single source:
 #: :data:`src.infosd.open_model_audit.adapters.proteinglm.INPUT_FORMAT`. Not ``raw`` and not EC-conditioned.
 INPUT_FORMAT_GMASK_SOP_EOS = _proteinglm.INPUT_FORMAT
@@ -224,24 +212,6 @@ SAMPLING_MODES = (
     "file_order",
     "seeded_permutation_group_disjoint",
 )
-GROUP_DISJOINT_SAMPLING_MODE = "seeded_permutation_group_disjoint"
-
-#: The seed every campaign stage draws its corpus under, declared once.
-#:
-#: Two facts make a shared constant the right object rather than a per-stage
-#: default. A stage's cohort must be comparable with the cohort
-#: ``cohort_power.py`` *qualified* its arms on, and cohorts drawn under
-#: different seeds are different populations -- EXP-R2-060 priced protein
-#: cohort-block sensitivity at 0.16-0.60 nats, which is the size of several
-#: effects this programme has reported. And a per-stage default is a second
-#: declaration of the same decision, which is the hazard Appendix B rule 12 was
-#: written about.
-#:
-#: A stage may still be pointed at a different draw from the command line, and
-#: ``0`` selects the historical file-order draw. Both are declared choices that
-#: reach the artefact through :attr:`Cohort.sampling`; neither is a default that
-#: nobody notices.
-DEFAULT_CORPUS_DRAW_SEED = 20260728
 
 #: Named in the sampling record of a file-order cohort so the hazard travels
 #: with the number rather than living only in a document.
@@ -1400,88 +1370,6 @@ def scoring_target_alphabet(
     }
 
 
-def require_scoring_target_ids(
-    target_ids: Any, alphabet: Mapping[str, Any], *, arm: str
-) -> None:
-    """Refuse target ids that fall outside the declared scoring alphabet."""
-
-    size = int(alphabet["size"])
-    if size < 1:
-        raise ValueError(f"{arm}: scoring-target alphabet size must be positive")
-    if hasattr(target_ids, "size"):
-        if int(target_ids.size) == 0:
-            return
-        lowest = int(target_ids.min())
-        highest = int(target_ids.max())
-    else:
-        values = [int(value) for value in target_ids]
-        if not values:
-            return
-        lowest = min(values)
-        highest = max(values)
-    if lowest < 0 or highest >= size:
-        raise ValueError(
-            f"{arm}: target token id outside the scoring-target alphabet of "
-            f"{size} (source {alphabet['source']}); range [{lowest}, {highest}]"
-        )
-
-
-def output_logit_width(arm: Arm) -> dict[str, Any]:
-    """Live output-column count of a loaded checkpoint.
-
-    This is the model's real interface width, not the scoring-target alphabet.
-    Truncation-curve memory guards and similar checks must use this, never 32
-    on a staged ProGen2 rung. The live head is preferred; config.vocab_size and
-    then config.vocab_size_lm_head are fallbacks. Tokenizer length is not a
-    substitute, and nothing here crops or renormalises logits.
-    """
-
-    name = arm.name
-    model = arm.model
-    head = getattr(model, "lm_head", None)
-    if head is not None:
-        out_features = getattr(head, "out_features", None)
-        if out_features is not None:
-            size = int(out_features)
-            source = "lm_head.out_features"
-        else:
-            weight = getattr(head, "weight", None)
-            shape = getattr(weight, "shape", None) if weight is not None else None
-            if shape is None or len(shape) < 1:
-                size = 0
-                source = ""
-            else:
-                size = int(shape[0])
-                source = "lm_head.weight.shape[0]"
-        if size >= 1:
-            return {"size": size, "source": source, "arm": name}
-    config = getattr(model, "config", None)
-    if config is not None:
-        if hasattr(config, "vocab_size"):
-            raw = config.vocab_size
-            if raw is not None:
-                size = int(raw)
-                if size >= 1:
-                    return {
-                        "size": size,
-                        "source": "config.vocab_size",
-                        "arm": name,
-                    }
-        lm_head = getattr(config, "vocab_size_lm_head", None)
-        if lm_head is not None:
-            size = int(lm_head)
-            if size >= 1:
-                return {
-                    "size": size,
-                    "source": "config.vocab_size_lm_head",
-                    "arm": name,
-                }
-    raise ValueError(
-        f"{name}: cannot resolve the live logit width from the output head or "
-        "config; tokenizer length is not a substitute"
-    )
-
-
 #: The four-rung protein scale ladder: one lineage, one 31-token residue
 #: tokenizer, one UniRef90+BFD30 mixture, 151M -> 765M -> 2.78B -> 6.44B.
 #:
@@ -1674,19 +1562,6 @@ _check_second_stage_arms()
 SCORING_TARGET_ALPHABET_CONFIG = "config.vocab_size"
 SCORING_TARGET_ALPHABET_DECLARED = "arm_spec.scoring_target_alphabet_size"
 
-#: Identification of a UniRef90+BFD30 pretraining mixture searched only through
-#: the staged UniRef50 snapshot. The bound runs in the model-favouring direction:
-#: an under-supported LOOKUP inflates MODEL - LOOKUP / weakens a retrieval
-#: exclusion. One note, reused by the retrieval-bound and designed-referent
-#: stages so the two cannot drift.
-UNIREF90_BFD30_INCOMPLETE_SEARCH = (
-    "UniRef90 and BFD30 are not fully searched. The staged snapshot is UniRef50, "
-    "whose representatives are members of both; LOOKUP and the homology certificate "
-    "therefore under-count retrievable support. That inflates MODEL - LOOKUP and "
-    "weakens a corpus-disjoint exclusion, so both bounds run in the model-favouring "
-    "direction and are not identified measurements"
-)
-
 
 def _check_scale_ladder() -> None:
     """A scale ladder must vary scale and nothing else it declares.
@@ -1719,11 +1594,6 @@ def _check_scale_ladder() -> None:
 
 
 _check_scale_ladder()
-
-#: The exactly matched pair. Depth, width and vocabulary size are identical, so
-#: any difference between these two is a modality difference, not an
-#: architecture difference.
-MATCHED_PAIR = ("gpt2-large", "protgpt2")
 
 
 def _check_corpus_contrast(pair: tuple[str, str]) -> None:
@@ -2290,49 +2160,6 @@ def require_declared_shape(spec: ArmSpec, config: Any) -> tuple[int, int]:
     return n_layer, d_model
 
 
-#: Config attributes that declare the position budget, in the order consulted.
-#: Four spellings among the checkpoints this module reaches: ``n_positions``
-#: (GPT-2, ProGen2), ``max_position_embeddings`` (Llama, Qwen2, OPT, ProGen3),
-#: ``max_seq_len`` (RITA) and ``seq_length`` (ProteinGLM).
-_CONTEXT_ATTRIBUTES = (
-    "n_positions",
-    "max_position_embeddings",
-    "max_seq_len",
-    "seq_length",
-)
-
-
-def config_context_length(config: Any) -> int:
-    """How many positions a checkpoint declares, from whichever key spells it.
-
-    :func:`config_shape`'s discipline, applied to the one other config quantity a
-    stage derives behaviour from. The order is a declaration rather than a
-    search: it is fixed, every candidate is named in the refusal, and a config
-    that spells the budget in none of them raises **before any weight loads**
-    rather than resolving to whichever attribute happened to exist. That last
-    property is the point of resolving it here. The two fitness stages used to
-    read ``n_positions or max_position_embeddings`` inline, which raises
-    ``AttributeError`` on ``rita-xl`` (``max_seq_len``) and on
-    ``proteinglm-7b-clm`` (``seq_length``) -- but only after the checkpoint has
-    been loaded onto a card, because the config is read off the loaded model.
-
-    **A declared budget is a ceiling, not a scoring window, and the two are not
-    interchangeable.** The protein arms here declare 1024 or 2048 and the panel's
-    own evaluation windows sit below that, so the distinction has never bitten;
-    ``qwen2.5-7b`` and ``qwen2.5-32b`` declare **131072**, and ProGen3 declares
-    65536. A caller that turns this number into a length must therefore cap it at
-    the window its own measurement is declared on. Today three call sites choose a
-    length from it -- ``retrieval_bound.py`` and ``designed_referent.py``,
-    which use it as the token budget a rendered variant may not exceed and as
-    ``tokenize_batch``'s ``max_len``, and ``epistasis_coupling.py``, which uses
-    it the same way -- and none of them admits a Qwen rung: stages 20 and 29 are
-    protein-only and stage 28 indexes :data:`PANEL` directly. The cap is owed the
-    moment one does.
-    """
-
-    return _first_declared(config, _CONTEXT_ATTRIBUTES, quantity="context length")
-
-
 def load_arm_spec(
     spec: ArmSpec,
     device: str = "cuda:0",
@@ -2841,7 +2668,7 @@ def rendering_marker_ids(arm: Arm) -> tuple[int, ...]:
     carries a marker id, so an exclusion stated by id removes that target as well:
     what is content there is the sequence's residues, which is the statement
     :data:`src.infosd.open_model_audit.adapters.progen3.NON_RESIDUE_TOKENS` makes for ProGen3's terminus
-    tokens and the one :func:`src.infosd.core.budget.scored_tokens` applies.
+    tokens.
 
     **A tokenizer's special ids do not cover this, and assuming they did was a
     defect.** ProGen2 declares only ``<|pad|>``, ``<|bos|>`` and ``<|eos|>``
@@ -3183,92 +3010,6 @@ def protein_cohort(
     return Cohort(name, "protein", records, min_len, max_len, metadata)
 
 
-def eligible_protein_population(
-    min_len: int,
-    max_len: int,
-    *,
-    with_ec: bool = False,
-) -> tuple[list[str], list[str] | None, str]:
-    """Every eligible protein record in file order, with optional EC labels.
-
-    Positions in the returned list are the source positions a group-disjoint
-    fill records. The generator is consumed once; callers that need a seeded
-    permutation apply it to these lists rather than opening the FASTA again.
-    """
-
-    records: list[str] = []
-    labels: list[str] = []
-    for sequence, label in _eligible_protein_records(min_len, max_len, with_ec=with_ec):
-        records.append(sequence)
-        if label is not None:
-            labels.append(label)
-    corpus = "ec_labelled_swissprot" if with_ec else "plain_swissprot"
-    if with_ec and len(labels) != len(records):
-        raise RuntimeError(
-            f"EC-labelled population {corpus!r} is missing labels on "
-            f"{len(records) - len(labels)} eligible records"
-        )
-    return records, (labels if with_ec else None), corpus
-
-
-def group_disjoint_sampling_record(
-    *,
-    seed: int,
-    requested: int,
-    eligible: int,
-    corpus: str,
-    algorithm: str,
-    algorithm_version: str,
-    containment_threshold: float,
-    shingle_length: int,
-    slot: str,
-    source_positions: Sequence[int],
-) -> dict[str, Any]:
-    """How a group-disjoint slot was filled, as a value that travels with it."""
-
-    if requested < 1:
-        raise ValueError("a cohort must request at least one record")
-    if int(seed) < 0:
-        raise ValueError("seed must be non-negative")
-    if GROUP_DISJOINT_SAMPLING_MODE not in SAMPLING_MODES:
-        raise AssertionError(
-            f"sampling mode {GROUP_DISJOINT_SAMPLING_MODE!r} is not in "
-            f"SAMPLING_MODES {SAMPLING_MODES}"
-        )
-    return {
-        "mode": GROUP_DISJOINT_SAMPLING_MODE,
-        "seed": int(seed),
-        "requested": int(requested),
-        "corpus": corpus,
-        "eligible_records": int(eligible),
-        "algorithm": str(algorithm),
-        "algorithm_version": str(algorithm_version),
-        "containment_threshold": float(containment_threshold),
-        "shingle_length": int(shingle_length),
-        "slot": str(slot),
-        "source_positions": [int(position) for position in source_positions],
-    }
-
-
-def protein_cohort_from_records(
-    records: Sequence[str],
-    min_len: int,
-    max_len: int,
-    *,
-    name: str,
-    sampling: Mapping[str, Any],
-    labels: Sequence[str] | None = None,
-) -> Cohort:
-    """Rebuild a protein cohort from already-chosen records and sampling."""
-
-    metadata: dict = {"sampling": dict(sampling)}
-    if labels is not None:
-        if len(labels) != len(records):
-            raise ValueError("EC labels must align with the frozen records")
-        metadata["ec_labels"] = list(labels)
-    return Cohort(name, "protein", list(records), min_len, max_len, metadata)
-
-
 def text_cohort(
     n: int,
     min_chars: int = 800,
@@ -3320,37 +3061,6 @@ def text_cohort(
         )
     }
     return Cohort(name, "text", records, min_chars, 0, metadata)
-
-
-def target_shuffle_for(arm: Arm, *, seed: int) -> TargetTokenShuffle:
-    """The E3 token-shuffle control declaration for one arm, at one seed.
-
-    Resolves the masking rule and the boundary ids from the same two
-    declarations :func:`src.infosd.core.budget.scored_tokens` resolves them from, so
-    the control permutes exactly the span that arm is scored on and cannot drift
-    from it. Attach the result to an arm with
-    ``dataclasses.replace(arm, target_token_shuffle=...)`` and the ids that reach
-    the model are shuffled; leave it unattached and nothing changes.
-
-    An EC-conditioned arm gets ``between_boundaries`` with its ``<start>`` and
-    ``<end>`` ids, so its EC tag stays in context, in place, and out of the
-    permuted span.
-
-    Every other rendering's marker ids travel with it too. The permuted set is
-    recomputed inside :meth:`TargetTokenShuffle.apply`, so a control that resolved
-    the rule but not the markers would permute a position the measurement does not
-    score -- which for a rendering whose prefix is two tokens means shuffling the
-    direction token into a residue's place.
-    """
-
-    start_id, end_id = conditioning_boundary_ids(arm)
-    return TargetTokenShuffle(
-        seed=int(seed),
-        rule=target_rule(arm.spec.input_format),
-        start_token_id=start_id,
-        end_token_id=end_id,
-        marker_token_ids=() if start_id is not None else rendering_marker_ids(arm),
-    )
 
 
 def tokenize_batch(

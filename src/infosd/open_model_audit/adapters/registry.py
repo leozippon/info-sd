@@ -551,11 +551,6 @@ GENERAL_PLM_REGISTRY: dict[str, GeneralPLMSpec] = dict(
 )
 
 
-def list_arms() -> tuple[str, ...]:
-    """Return every declared exploratory arm name in registry order."""
-    return tuple(GENERAL_PLM_REGISTRY.keys())
-
-
 def get_spec(arm: str) -> GeneralPLMSpec:
     """Look up a declared general-PLM arm or fail fast with available names."""
     if arm not in GENERAL_PLM_REGISTRY:
@@ -563,27 +558,6 @@ def get_spec(arm: str) -> GeneralPLMSpec:
             f"Unknown general-PLM arm {arm!r}. Registered arms: {list(GENERAL_PLM_REGISTRY)}"
         )
     return GENERAL_PLM_REGISTRY[arm]
-
-
-def arms_by_family(family: str) -> tuple[str, ...]:
-    """Return all declared arm names belonging to ``family``."""
-    return tuple(name for name, spec in GENERAL_PLM_REGISTRY.items() if spec.family == family)
-
-
-def arms_for_module(module: str) -> tuple[str, ...]:
-    """Return declared arms compatible with a scientific module (r1, r2, r3, r4, r5_infill, r5_diffusion, r5_causal)."""
-    mod = module.lower()
-    if mod in ("r1", "r2", "r3"):
-        return tuple(k for k, s in GENERAL_PLM_REGISTRY.items() if s.supports_r1_r3)
-    if mod == "r4":
-        return tuple(k for k, s in GENERAL_PLM_REGISTRY.items() if s.supports_r4_multiseq)
-    if mod == "r5_infill":
-        return tuple(k for k, s in GENERAL_PLM_REGISTRY.items() if s.supports_r5_infill)
-    if mod == "r5_diffusion":
-        return tuple(k for k, s in GENERAL_PLM_REGISTRY.items() if s.supports_r5_diffusion_full)
-    if mod == "r5_causal":
-        return tuple(k for k, s in GENERAL_PLM_REGISTRY.items() if s.supports_r5_causal_free)
-    raise ValueError(f"Unsupported module selector {module!r}")
 
 
 def _has_checkpoint_payload(directory: Path) -> bool:

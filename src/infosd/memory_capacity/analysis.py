@@ -28,7 +28,7 @@ from scipy.optimize import least_squares
 from scipy.special import expit
 
 from src.infosd.core.io import assert_no_forbidden_infra_strings, sha256_file, write_json_with_sha256
-from src.infosd.core.io_utils import load_json_file
+from ..core.notation import load_infosd_json
 from .spec import EXTENDED_SCALE_ORDER, LOG2_20, canonicalize_paradigm, paradigm_display_name
 
 SUMMARY_SCHEMA = "plm_parametric_capacity_summary_v1"
@@ -868,7 +868,7 @@ def _load_completed_runs(runs_dir: Path) -> tuple[list[dict[str, Any]], dict[str
         nonlocal n_sidecars_verified, n_non_complete, n_ignored_other_schema
         for jpath in files:
             sidecar_ok = _verify_sidecar_if_present(jpath)
-            doc = load_json_file(jpath)
+            doc = load_infosd_json(jpath)
             if not isinstance(doc, dict) or doc.get("schema") not in ACCEPTED_RUN_SCHEMAS:
                 n_ignored_other_schema += 1
                 continue

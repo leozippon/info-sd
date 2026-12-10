@@ -65,9 +65,6 @@ BPE_TEMP_GRID: np.ndarray = np.geomspace(
 BPE_TEMP_GRID[BPE_TEMP_UNIT_INDEX] = 1.0
 BPE_LOG_TEMP_GRID: np.ndarray = np.log(BPE_TEMP_GRID)
 BPE_LOG_TEMP_GRID[BPE_TEMP_UNIT_INDEX] = 0.0
-BPE_LOG_TEMP_STEP: float = float(
-    (math.log(BPE_TEMP_GRID_MAX) - math.log(BPE_TEMP_GRID_MIN)) / float(BPE_TEMP_GRID_SIZE - 1)
-)
 
 
 def assign_depth_bucket(cluster_size: int) -> str:
@@ -1529,124 +1526,6 @@ def compute_length_matched_ipw_weights(
         "reweighted_res_weighted_mean_len": rew_res_mean,
         "per_bin": per_bin,
     }
-
-
-def compute_length_matched_three_tier_from_sequences(
-    seen_records: Sequence[Any],
-    seen_seq_bits_per_res: Sequence[float] | np.ndarray,
-    unseen_homolog_records: Sequence[Any],
-    unseen_homolog_seq_bits_per_res: Sequence[float] | np.ndarray,
-    unseen_fold_records: Sequence[Any],
-    unseen_fold_seq_bits_per_res: Sequence[float] | np.ndarray,
-    *,
-    seen_cal_seq_bits_per_res: Sequence[float] | np.ndarray | None = None,
-    unseen_homolog_cal_seq_bits_per_res: Sequence[float] | np.ndarray | None = None,
-    unseen_fold_cal_seq_bits_per_res: Sequence[float] | np.ndarray | None = None,
-    length_bins: Sequence[tuple[str, int, int]] = DEFAULT_EQ3A_LENGTH_BINS,
-    n_draws: int = DEFAULT_BOOTSTRAP_DRAWS,
-    seed: int = DEFAULT_BOOTSTRAP_SEED,
-    h0_bits: float = H0_BITS,
-) -> dict[str, Any]:
-    """Compute exact 6-bin IPW length-matched Eq. (3a) decomposition from per-sequence entropies."""
-    def _lens(recs: Sequence[Any]) -> np.ndarray:
-        out_l = []
-        for r in recs:
-            val = r.get("seq_len") if isinstance(r, Mapping) else getattr(r, "seq_len", None)
-            if val is None:
-                seq = r.get("sequence", "") if isinstance(r, Mapping) else getattr(r, "sequence", "")
-                val = len(seq)
-            out_l.append(float(val))
-        return np.asarray(out_l, dtype=np.float64)
-
-    l_s = _lens(seen_records)
-    l_uh = _lens(unseen_homolog_records)
-    l_uf = _lens(unseen_fold_records)
-
-    ipw_uh = compute_length_matched_ipw_weights(l_s, l_uh, length_bins=length_bins)
-    ipw_uf = compute_length_matched_ipw_weights(l_s, l_uf, length_bins=length_bins)
-
-    w_s = l_s
-    w_uh = ipw_uh["weights"] * l_uh
-    w_uf = ipw_uf["weights"] * l_uf
-
-    b_s = np.asarray(seen_seq_bits_per_res, dtype=np.float64).reshape(-1)
-    b_uh = np.asarray(unseen_homolog_seq_bits_per_res, dtype=np.float64).reshape(-1)
-    b_uf = np.asarray(unseen_fold_seq_bits_per_res, dtype=np.float64).reshape(-1)
-
-    has_cal = (
-        seen_cal_seq_bits_per_res is not None
-        and unseen_homolog_cal_seq_bits_per_res is not None
-        and unseen_fold_cal_seq_bits_per_res is not None
-    )
-    c_s = np.asarray(seen_cal_seq_bits_per_res, dtype=np.float64).reshape(-1) if has_cal else None
-    c_uh = np.asarray(unseen_homolog_cal_seq_bits_per_res, dtype=np.float64).reshape(-1) if has_cal else None
-    c_uf = np.asarray(unseen_fold_cal_seq_bits_per_res, dtype=np.float64).reshape(-1) if has_cal else None
-
-    boot_s = compute_split_cluster_bootstrap(
-        seen_records,
-        b_s * w_s,
-        w_s,
-        seq_cal_bits=(c_s * w_s) if c_s is not None else None,
-        n_draws=n_draws,
-        seed=seed,
-        seed_tag="eq3a_lm_seen",
-    )
-    boot_uh = compute_split_cluster_bootstrap(
-        unseen_homolog_records,
-        b_uh * w_uh,
-        w_uh,
-        seq_cal_bits=(c_uh * w_uh) if c_uh is not None else None,
-        n_draws=n_draws,
-        seed=seed,
-        seed_tag="eq3a_lm_uh",
-    )
-    boot_uf = compute_split_cluster_bootstrap(
-        unseen_fold_records,
-        b_uf * w_uf,
-        w_uf,
-        seq_cal_bits=(c_uf * w_uf) if c_uf is not None else None,
-        n_draws=n_draws,
-        seed=seed,
-        seed_tag="eq3a_lm_uf",
-    )
-
-    h_s = float(np.sum(b_s * w_s) / np.sum(w_s))
-    h_uh = float(np.sum(b_uh * w_uh) / np.sum(w_uh))
-    h_uf = float(np.sum(b_uf * w_uf) / np.sum(w_uf))
-    hs_c = float(np.sum(c_s * w_s) / np.sum(w_s)) if c_s is not None else None
-    huh_c = float(np.sum(c_uh * w_uh) / np.sum(w_uh)) if c_uh is not None else None
-    huf_c = float(np.sum(c_uf * w_uf) / np.sum(w_uf)) if c_uf is not None else None
-
-    def _reps(bt: Mapping[str, Any]) -> dict[str, np.ndarray]:
-        d = {"raw": bt["_replicates_raw"]}
-        if "_replicates_cal" in bt:
-            d["cal"] = bt["_replicates_cal"]
-        return d
-
-    decomp = compute_three_tier_decomposition(
-        h_s,
-        h_uh,
-        h_uf,
-        h_seen_cal=hs_c,
-        h_unseen_homolog_cal=huh_c,
-        h_unseen_fold_cal=huf_c,
-        seen_replicates=_reps(boot_s),
-        unseen_homolog_replicates=_reps(boot_uh),
-        unseen_fold_replicates=_reps(boot_uf),
-        h0_bits=h0_bits,
-    )
-    decomp["length_matching_diagnostics"] = {
-        "method": "6_bin_inverse_propensity_to_seen_cath_matched",
-        "seen_seq_mean_len": ipw_uf["target_seq_mean_len"],
-        "seen_res_weighted_mean_len": ipw_uf["target_res_weighted_mean_len"],
-        "unseen_homolog_unweighted_seq_mean_len": ipw_uh["unweighted_seq_mean_len"],
-        "unseen_homolog_reweighted_seq_mean_len": ipw_uh["reweighted_seq_mean_len"],
-        "unseen_homolog_kish_ess": ipw_uh["effective_sample_size_kish"],
-        "unseen_fold_unweighted_seq_mean_len": ipw_uf["unweighted_seq_mean_len"],
-        "unseen_fold_reweighted_seq_mean_len": ipw_uf["reweighted_seq_mean_len"],
-        "unseen_fold_kish_ess": ipw_uf["effective_sample_size_kish"],
-    }
-    return decomp
 
 
 def reweight_split_summary_to_target_length(

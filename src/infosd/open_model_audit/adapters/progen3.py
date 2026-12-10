@@ -67,14 +67,12 @@ import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from collections.abc import Sequence
 from typing import Any, Callable, Iterator
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ...core.arms import MODEL_BASE_DIR, MODEL_ROOT, REPO, env_path
+from ...core.arms import MODEL_BASE_DIR, REPO, env_path
 
 #: The released ProGen3-112M checkpoint directory.
 PROGEN3_CHECKPOINT = env_path("PROGEN3_DIR", MODEL_BASE_DIR / "progen3-112m")
@@ -770,29 +768,6 @@ def router_probabilities(pg: ProGen3, layer: int, block_input: torch.Tensor) -> 
     return torch.softmax(gate(block_input).float(), dim=-1)
 
 
-def router_probabilities_agree(pg: ProGen3, layer: int, block_input: torch.Tensor, returned: torch.Tensor) -> dict[str, Any]:
-    """Whether the recomputed router matches the one the block handed back.
-
-    Not a duplicate of the computation but a check on the *addressing*: if
-    :attr:`ProGen3.moe_blocks` or the gate's name ever moved, the recomputation
-    would silently describe a different module, and every routing cell derived
-    from it would be a label for something else. The two are expected to differ
-    only by the dtype of their softmax, so the tolerance is a dtype tolerance and
-    the selected-set disagreement is reported rather than asserted away.
-    """
-
-    recomputed = router_probabilities(pg, layer, block_input).reshape(-1, returned.shape[-1])
-    reference = returned.float().reshape(-1, returned.shape[-1])
-    top_k = int(pg.config.num_experts_per_tok)
-    chosen = recomputed.topk(top_k, dim=-1).indices.sort(dim=-1).values
-    reference_choice = reference.topk(top_k, dim=-1).indices.sort(dim=-1).values
-    return {
-        "max_absolute_difference": float((recomputed - reference).abs().max()),
-        "selected_set_disagreement": float((chosen != reference_choice).any(dim=-1).float().mean()),
-        "n_tokens": int(reference.shape[0]),
-    }
-
-
 @dataclass(frozen=True)
 class Component:
     """One ablatable unit, named the same way in the original and a replacement.
@@ -884,10 +859,6 @@ def ablated(pg: ProGen3, component: Component) -> Iterator[None]:
 
 # ----------------------------------------------------- stage-01 N-to-C budget
 
-#: Directory of the 3B rung. The 112M stays on :data:`PROGEN3_CHECKPOINT` so a
-#: host that only relocates ``PROGEN3_DIR`` keeps the retrieval-bound dispatch.
-PROGEN3_3B_CHECKPOINT = MODEL_ROOT / "progen3-3b"
-
 PROGEN3_DTYPES = {"bfloat16": torch.bfloat16, "float16": torch.float16}
 
 
@@ -908,87 +879,6 @@ def require_progen3_handle(arm: Any) -> ProGen3:
             "random experts and is not this estimand"
         )
     return handle
-
-
-def n_to_c_target_rows(
-    pg: ProGen3, sequences: Sequence[str], *, max_len: int
-) -> list[np.ndarray]:
-    """Per-record N-to-C residue ids from the native preparer, no forward pass.
-
-    The same span :func:`scored_logits` scores, from the same
-    :func:`residue_target_mask`, so a held-out reference counted here and a
-    likelihood scored there are taken over one target set: the `"1"` marker,
-    the `"2"` terminator and `<eos>` are context, not counts.
-    """
-
-    if max_len < 2:
-        raise ValueError("max_len must admit at least one next-token target")
-    if not sequences:
-        raise ValueError("ProGen3 N-to-C scoring needs at least one sequence")
-    rows: list[np.ndarray] = []
-    for sequence in sequences:
-        batch = pg.batch([sequence], reverse=False)
-        width = int(batch["input_ids"].shape[-1])
-        if width > max_len:
-            raise ValueError(
-                f"ProGen3 native rendering is {width} tokens and max_len is {max_len}"
-            )
-        labels = batch["labels"][0]
-        targets = labels[1:]
-        mask = residue_target_mask(pg, labels)
-        ids = targets[mask].detach().cpu().numpy().astype(np.int64)
-        if ids.size < 1:
-            raise ValueError("a ProGen3 record produced no scored N-to-C targets")
-        rows.append(ids)
-    return rows
-
-
-@torch.no_grad()
-def n_to_c_scored_arrays(
-    pg: ProGen3,
-    sequences: Sequence[str],
-    *,
-    max_len: int,
-    batch_size: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """``(target_ids, nll_nats, sequence_index)`` for left-to-right scoring only.
-
-    Bidirectional mean NLL is a different estimand (stage 20 DMS). Context
-    information here is stage 01's left-to-right next-token NLL against a
-    held-out unigram of the same N-to-C targets.
-    """
-
-    if batch_size < 1:
-        raise ValueError("batch_size must be positive")
-    target_blocks: list[np.ndarray] = []
-    nll_blocks: list[np.ndarray] = []
-    index_blocks: list[np.ndarray] = []
-    for start in range(0, len(sequences), batch_size):
-        chunk = list(sequences[start : start + batch_size])
-        batch = pg.batch(chunk, reverse=False)
-        width = int(batch["input_ids"].shape[-1])
-        if width > max_len:
-            raise ValueError(
-                f"ProGen3 native rendering is {width} tokens and max_len is {max_len}"
-            )
-        logits, targets, mask = scored_logits(pg, batch)
-        nll = token_nll(logits, targets)
-        keep = mask.bool()
-        if not bool(torch.isfinite(nll[keep]).all()):
-            raise FloatingPointError("ProGen3: non-finite N-to-C NLL")
-        row = torch.arange(targets.shape[0], device=targets.device).unsqueeze(1).expand_as(
-            targets
-        )
-        target_blocks.append(targets[keep].detach().cpu().numpy().astype(np.int64))
-        nll_blocks.append(nll[keep].detach().float().cpu().numpy().astype(np.float64))
-        index_blocks.append(
-            (row[keep] + start).detach().cpu().numpy().astype(np.int64)
-        )
-    return (
-        np.concatenate(target_blocks),
-        np.concatenate(nll_blocks),
-        np.concatenate(index_blocks),
-    )
 
 
 def load_progen3_as_arm(

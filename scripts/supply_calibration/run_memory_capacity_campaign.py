@@ -53,7 +53,7 @@ from src.infosd.memory_capacity.training import (  # noqa: E402
     PREEMPTION_EXIT_CODE,
     execute_run,
 )
-from src.infosd.core.io_utils import load_json_file  # noqa: E402
+from src.infosd.core.notation import load_infosd_json  # noqa: E402
 
 VALID_TRACKS: tuple[str, ...] = (
     "primary",
@@ -82,7 +82,7 @@ def _is_run_complete(run_json: Path) -> bool:
         if not parts or parts[0] != sha256_file(run_json):
             return False
     try:
-        doc = load_json_file(run_json)
+        doc = load_infosd_json(run_json)
     except Exception:
         return False
     return isinstance(doc, dict) and doc.get("status") in COMPLETED_STATUSES
@@ -92,7 +92,7 @@ def _read_final_c_eff(run_json: Path) -> str:
     if not run_json.is_file():
         return "n/a"
     try:
-        doc = load_json_file(run_json)
+        doc = load_infosd_json(run_json)
         if isinstance(doc.get("final_eval"), dict):
             fe = doc["final_eval"]
             val = float(fe.get("memorized_bits_per_param", fe.get("bits_per_non_emb_param")))

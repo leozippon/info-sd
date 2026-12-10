@@ -39,7 +39,7 @@ These three are geometric comparisons of two predicted structures.
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -297,87 +297,3 @@ def window_rmsd_flank_superposed(
     }
 
 
-def confidence_readouts(
-    arrays: Mapping[str, Any], *, start: int | None = None, stop: int | None = None
-) -> dict[str, Any]:
-    """Confidence summaries from one stored prediction, window-resolved.
-
-    The pairwise field is kept pairwise: ``window_flank_mean_pae_angstrom`` is
-    the mean predicted aligned error of the window-against-flank block, which is
-    the part of the matrix that says whether the predictor knows where the new
-    window sits relative to the rest. Reducing PAE to one global mean would throw
-    exactly that away.
-    """
-
-    plddt = np.asarray(arrays["ca_plddt_0_100"], dtype=np.float64).reshape(-1)
-    pae = np.asarray(arrays["predicted_aligned_error_angstrom"], dtype=np.float64)
-    length = plddt.size
-    if pae.shape != (length, length):
-        raise ValueError("the stored PAE matrix does not match the stored pLDDT length")
-    off_diagonal = ~np.eye(length, dtype=bool)
-    readouts: dict[str, Any] = {
-        "length": int(length),
-        "mean_ca_plddt": float(plddt.mean()),
-        "fraction_ca_plddt_ge70": float((plddt >= 70.0).mean()),
-        "fraction_ca_plddt_ge90": float((plddt >= 90.0).mean()),
-        "mean_pae_angstrom": float(pae[off_diagonal].mean()),
-        "ptm": float(np.asarray(arrays["ptm"]).reshape(-1)[0]),
-    }
-    if start is not None and stop is not None:
-        start, stop = int(start), int(stop)
-        if not 0 <= start < stop <= length:
-            raise ValueError(f"window [{start}, {stop}) is not inside a {length}-residue prediction")
-        window = np.arange(start, stop)
-        flank = np.concatenate([np.arange(0, start), np.arange(stop, length)])
-        readouts["window_mean_ca_plddt"] = float(plddt[window].mean())
-        readouts["window_span"] = [start, stop]
-        if flank.size:
-            readouts["window_flank_mean_pae_angstrom"] = float(
-                pae[np.ix_(window, flank)].mean()
-            )
-            readouts["flank_mean_ca_plddt"] = float(plddt[flank].mean())
-    return readouts
-
-
-def compare_to_parent(
-    variant_pdb: str,
-    parent_pdb: str,
-    *,
-    start: int | None = None,
-    stop: int | None = None,
-) -> dict[str, Any]:
-    """Every parent-referenced geometric readout of one variant fold.
-
-    Raises when the two traces differ in length. That is not a tolerance: a
-    parent comparison at a differing length would need an inferred
-    correspondence, and the whole reason this experiment's main claim sits on the
-    window rungs is that it does not need one.
-    """
-
-    variant = parse_ca_trace(variant_pdb)
-    parent = parse_ca_trace(parent_pdb)
-    if variant.shape != parent.shape:
-        raise ValueError(
-            f"the variant trace has {variant.shape[0]} residues and the parent "
-            f"{parent.shape[0]}; a parent comparison at unequal length is refused "
-            "because it would require an inferred residue correspondence"
-        )
-    global_score = tm_score(variant, parent)
-    result: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        # Named for what it is a comparison *to*, because these rows are joined
-        # beside confidence readouts of the variant alone and a bare "tm_score"
-        # column would not say which structure it was measured against.
-        "tm_score_to_parent": global_score["tm_score"],
-        "identity_superposition_tm_score_to_parent": global_score["identity_superposition_tm_score"],
-        "tm_d0_angstrom": global_score["d0_angstrom"],
-        "n_residues_compared": global_score["n_residues"],
-        "correspondence": global_score["correspondence"],
-        "global_lddt_to_parent": lddt(variant, parent)["lddt"],
-    }
-    if start is not None and stop is not None:
-        window = lddt(variant, parent, positions=range(int(start), int(stop)))
-        result["window_lddt_to_parent"] = window["lddt"]
-        result["window_lddt_n_pairs"] = window["n_pairs"]
-        result.update(window_rmsd_flank_superposed(variant, parent, start=start, stop=stop))
-    return result

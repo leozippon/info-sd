@@ -922,19 +922,6 @@ def parse_mmcif_ncaco_from_lines(lines: Iterable[str]) -> tuple[str, np.ndarray,
     return seq, coords, bf
 
 
-def parse_structure_file_ncaco(path: Path) -> tuple[str, np.ndarray, np.ndarray]:
-    """Parse ``(seq, coords[L,4,3], ca_plddt[L])`` from ``.cif``, ``.cif.gz``, ``.pdb``, or ``.pdb.gz``."""
-    name_low = path.name.lower()
-    if name_low.endswith(".gz"):
-        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
-            text = fh.read()
-    else:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    if ".cif" in name_low:
-        return parse_mmcif_ncaco_from_lines(text.splitlines())
-    return parse_pdb_ncaco_from_lines(text.splitlines())
-
-
 def ensure_foldseek_binary(
     data_root: Path,
     scratch_dir: Path = Path("/tmp/open_model_audit_tools"),

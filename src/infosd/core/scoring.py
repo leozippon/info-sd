@@ -26,18 +26,12 @@ duplicate said layer 6. ``probe_and_erasure.py`` reached the duplicate and
 disagreed about what depth 0.25 meant on the two protein arms carrying the
 protein-side corpus contrast. See the EXP-R2-066 log entry for the blast radius.
 
-**Targets.** :func:`sequence_target_mask` used to dispatch on the arm's *name*:
-it stripped a conditioning prompt for the literal string ``"zymctrl"`` and, for
-every other name, discarded the boundary token ids it was handed without a word.
-An EC-conditioned arm named anything else would have had its EC tag, separator
-and terminator scored as cohort content -- the positions the model predicts most
-confidently -- which lowers clean cross-entropy and raises context information,
-with no exception anywhere. ``src/infosd/core/budget.py`` carried a guard against
-that (``require_boundary_masking_support``), and ``../d2/src/infosd/probes.py``
-worked around it by synthesising fake names (``f"{arm.name}_plain"``) to select a
-rule. The rule is now a parameter, derived from ``ArmSpec.input_format``, so the
-guard and the fake names are both gone and a second EC-conditioned arm is handled
-correctly by construction rather than refused by an allow-list.
+**Targets.** :func:`sequence_target_mask` takes its masking rule as a parameter
+derived from ``ArmSpec.input_format``, never from the arm's name, so an
+EC-conditioned arm's tag, separator and terminator are never scored as cohort
+content whatever the arm is called. Scoring them would lower clean cross-entropy
+and raise context information with no error anywhere, because they are the
+positions the model predicts most confidently.
 
 One negative control lives here too, because it is defined entirely in terms of
 those targets. :class:`TargetTokenShuffle` permutes exactly the positions

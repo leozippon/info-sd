@@ -518,33 +518,6 @@ def _dict_to_multitrack_split(raw: Mapping[str, Any], *, max_family_id: int | No
     )
 
 
-def _convert_synthetic_pool_slice_object(
-    sl: Any,
-    root: Path,
-    *,
-    d_tokens: int,
-    m_families: int,
-) -> DualPoolBenchmarkBundle:
-    if isinstance(sl, Mapping):
-        tr_raw = sl.get("train", sl)
-        etr_raw = sl.get("train_eval", sl.get("eval_train", tr_raw))
-        ehom_raw = sl.get("unseen_seq_seen_family", sl.get("unseen_homolog"))
-        eunf_raw = sl.get("unseen_family", sl.get("unseen_fold"))
-        if ehom_raw is not None and eunf_raw is not None:
-            ddg_s, ddg_u = _load_synthetic_ddg_benchmarks(root)
-            return DualPoolBenchmarkBundle(
-                pool_kind="synthetic_gt_100m",
-                train=_dict_to_multitrack_split(tr_raw),
-                eval_train=_dict_to_multitrack_split(etr_raw),
-                eval_unseen_homolog=_dict_to_multitrack_split(ehom_raw),
-                eval_unseen_fold=_dict_to_multitrack_split(eunf_raw),
-                ddg_seen=ddg_s,
-                ddg_unseen=ddg_u,
-                metadata={"d_tokens": int(d_tokens), "m_families": int(m_families), "pool_dir": str(root)},
-            )
-    return _load_synthetic_pool_direct(root, d_tokens=d_tokens, m_families=m_families)
-
-
 def _load_npz_or_dir(root: Path, stem_candidates: Sequence[str]) -> dict[str, Any]:
     for stem in stem_candidates:
         npz_p = root / f"{stem}.npz"

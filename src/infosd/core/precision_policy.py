@@ -18,11 +18,6 @@ NATIVE_DMS_V1 = "native-dms-v1"
 GALACTICA_FP32_V2 = "galactica-fp32-v2"
 TEXT_AA_FP32_V1 = "text-aa-fp32-v1"
 
-#: Per-target absolute ceiling for independent shifted-CE versus a public
-#: FP32 scorer, in nats. Native DMS re-exports this same constant; the numeric
-#: ceiling is not moved.
-FP32_PER_TARGET_ABS = 1e-4
-
 _POLICY_KEYS = (
     "cuda_matmul_allow_tf32",
     "cudnn_allow_tf32",

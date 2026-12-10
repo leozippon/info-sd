@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from ..core.io import sha256_file, assert_no_forbidden_infra_strings, write_json_with_sha256
-from ..core.io_utils import load_json_file
+from ..core.notation import load_infosd_json
 from .data import generate_vocab_mode_dataset
 from .evaluation import (
     DEFAULT_EVAL_MAX_SEQUENCES_MLM,
@@ -766,7 +766,7 @@ def _verified_existing_completed_run(
     expected_line = sidecar.read_text(encoding="utf-8").strip().split()
     if not expected_line or expected_line[0] != sha256_file(run_json_path):
         return None
-    payload = load_json_file(run_json_path)
+    payload = load_infosd_json(run_json_path)
     if not (
         isinstance(payload, dict)
         and payload.get("schema") == RUN_RECEIPT_SCHEMA
