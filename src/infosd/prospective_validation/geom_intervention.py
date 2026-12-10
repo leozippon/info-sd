@@ -2963,7 +2963,9 @@ def run_structure_diversity_arm(
     next_milestone_tokens = (realized_tokens_seen // milestone_every + 1) * milestone_every
 
     if eff_ctx.is_distributed:
-        ddp_kwargs: dict[str, Any] = {"find_unused_parameters": False}
+        # Buffers here are deterministic constants (RBF centers, RoPE tables). A rank grows its RoPE tables when one of
+        # its packed rows exceeds max_seq_len, so buffer sizes differ across ranks and a broadcast would hang in NCCL.
+        ddp_kwargs: dict[str, Any] = {"find_unused_parameters": False, "broadcast_buffers": False}
         if device.type == "cuda":
             ddp_kwargs["device_ids"] = [eff_ctx.local_rank]
             ddp_kwargs["output_device"] = eff_ctx.local_rank
