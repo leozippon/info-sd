@@ -75,12 +75,14 @@ from .dual_track_index import (
     load_verified_wsd_bifurcation_fork_checkpoint,
     save_atomic_wsd_bifurcation_fork_checkpoint,
 )
+from .epoch_shard_plan import EPOCH_BOUNDARY_FILENAME, EPOCH_BOUNDARY_SCHEMA, plan_epoch_shards
 from .evaluation import (
     FamilyHomologBank,
     evaluate_natural_panmodal_milestone,
     is_near_identical_homolog_tokens,
 )
 from .megacorpus import (
+    BudgetedEpochPanModalSampler,
     StratifiedPanModalMegacorpusSampler,
     family_str_to_uint32,
     partition_items_into_packed_bins,
@@ -117,6 +119,9 @@ FLAGSHIP_LATEST_CHECKPOINT_FILENAME: str = "ckpt_latest.pt"
 WSD_OPERATOR_TRIGGER_FILENAME: str = "trigger_wsd_bifurcation.json"
 OPERATOR_STOP_FILENAME: str = "stop_and_checkpoint.json"
 FLAGSHIP_PREEMPT_EXIT_CODE: int = 143
+EPOCH_PLAN_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {"staged_tokens", "sequence_token_budgets", "max_per_family", "max_per_source_cluster"}
+)
 
 
 def _format_milestone_token_checkpoint_filename(target_tokens: int) -> str:
@@ -318,6 +323,7 @@ class FlagshipConfig:
     online_slope_patience: int = 2
     online_slope_window: int = 6
     max_sampler_steps_per_epoch: int | None = None
+    epoch_plan: Mapping[str, Any] | None = None
     seed: int = 20261207
     extra_tags: dict[str, Any] = field(default_factory=dict)
 
@@ -403,6 +409,25 @@ class FlagshipConfig:
             raise ValueError(
                 f"max_sampler_steps_per_epoch must be >= 1 when specified, got {self.max_sampler_steps_per_epoch}"
             )
+        if self.epoch_plan is not None:
+            # The launch spec's `epoch_plan` object: which shards an epoch stages (`epoch_shard_plan`) and what the
+            # budgeted sampler draws from them; an epoch then ends with the milestone checkpoint and a clean exit
+            plan_keys = set(self.epoch_plan)
+            if not EPOCH_PLAN_REQUIRED_KEYS <= plan_keys <= EPOCH_PLAN_REQUIRED_KEYS | {"source_tag_components"}:
+                raise ValueError(
+                    f"epoch_plan needs {sorted(EPOCH_PLAN_REQUIRED_KEYS)} and optionally source_tag_components, "
+                    f"got {sorted(plan_keys)}"
+                )
+            if self.track != TRACK_A_ID:
+                raise ValueError("epoch_plan is defined for Track A only")
+            if self.global_batch_items is None:
+                raise ValueError("epoch_plan needs global_batch_items: the staged shards must not set the batch")
+            if int(self.milestone_checkpoint_every_tokens) != 0 or self.max_sampler_steps_per_epoch is not None:
+                raise ValueError(
+                    "with epoch_plan the epoch is the milestone and its length follows from the budgets; drop "
+                    "milestone_checkpoint_every_tokens and max_sampler_steps_per_epoch"
+                )
+            object.__setattr__(self, "epoch_plan", json.loads(json.dumps(self.epoch_plan)))
         if float(self.engram_weight_decay) < 0.0:
             default_ewd = (
                 0.01
@@ -462,6 +487,8 @@ class FlagshipConfig:
             payload["max_sampler_steps_per_epoch"] = int(self.max_sampler_steps_per_epoch)
         if self.global_batch_items is not None:
             payload["global_batch_items"] = int(self.global_batch_items)
+        if self.epoch_plan is not None:
+            payload["epoch_plan"] = dict(self.epoch_plan)
         assert_no_forbidden_infra_strings(payload, label="FlagshipConfig")
         return payload
 
@@ -513,6 +540,7 @@ class FlagshipConfig:
             online_slope_patience=int(data.get("online_slope_patience", 2)),
             online_slope_window=int(data.get("online_slope_window", 6)),
             max_sampler_steps_per_epoch=None if raw_max_sep is None else int(raw_max_sep),
+            epoch_plan=data.get("epoch_plan"),
             seed=int(data.get("seed", 20261207)),
             extra_tags=dict(data.get("extra_tags") or {}),
         )
@@ -862,6 +890,7 @@ def _open_positioned_sampler_iterator(
     completed_branch_steps: int,
 ) -> tuple[int, Iterator[list[int]]]:
     """Position `sampler` deterministically at `completed_branch_steps` with zero duplicate batches."""
+    sampler.set_epoch(int(base_sampler_epoch))
     steps_per_ep = max(1, len(sampler))
     cur_ep = int(base_sampler_epoch) + (int(completed_branch_steps) // steps_per_ep)
     skip_in_ep = int(completed_branch_steps) % steps_per_ep
@@ -870,6 +899,12 @@ def _open_positioned_sampler_iterator(
     for _ in range(skip_in_ep):
         next(it)
     return cur_ep, it
+
+
+def read_checkpoint_epoch(checkpoint_path: Path | str) -> int:
+    """Sampler epoch a flagship checkpoint resumes in, read without loading its tensors (they stay memory-mapped)."""
+    ckpt = torch.load(Path(checkpoint_path), map_location="cpu", weights_only=False, mmap=True)
+    return int(ckpt["data_stream_cursor"]["epoch"])
 
 
 def execute_flagship_run(
@@ -959,7 +994,23 @@ def execute_flagship_run(
         active_index = track_b_index
         active_index_relpath = config.bifurcation_spec.track_b_index_relpath
 
-    dataset = IndexedPanModalDataset(active_index)
+    # With an epoch plan the run trains on the shards staged for the epoch of its data cursor and on nothing else
+    epoch_shards: dict[str, Any] | None = None
+    if config.epoch_plan is not None:
+        if init_from_steady_checkpoint is not None:
+            raise ValueError("epoch_plan does not combine with init_from_steady_checkpoint")
+        epoch_shards = plan_epoch_shards(
+            active_index.payload,
+            active_index.index_sha256,
+            config.bifurcation_spec.seed,
+            read_checkpoint_epoch(paths.latest_checkpoint_path) if paths.latest_checkpoint_path.is_file() else 0,
+            config.epoch_plan,
+        )
+        dataset = IndexedPanModalDataset(
+            active_index.select_shards(epoch_shards["seq_shards"], epoch_shards["struct3d_shards"])
+        )
+    else:
+        dataset = IndexedPanModalDataset(active_index)
     active_corpus_tokens = max(1, dataset.total_seq_tokens + dataset.total_3d_residues)
 
     if config.target_global_real_tokens is not None or bool(config.use_sequence_packing):
@@ -1227,6 +1278,14 @@ def execute_flagship_run(
             last_saved_ms_bucket = int(
                 ckpt.get("last_saved_milestone_bucket", int(realized_tokens_seen) // ms_tok_interval)
             )
+        if epoch_shards is not None:
+            resumed_plan = (base_sampler_epoch, active_rng_seed, s_state.get("epoch_shard_plan_sha256"))
+            staged_plan = (int(epoch_shards["epoch"]), int(epoch_shards["seed"]), epoch_shards["plan_sha256"])
+            if resumed_plan != staged_plan:
+                raise RuntimeError(
+                    f"{paths.latest_checkpoint_path.name} continues (epoch, seed, plan) {resumed_plan}, but the index, "
+                    f"seed and epoch_plan given now make {staged_plan}"
+                )
         del ckpt
         resumed_from_latest = True
 
@@ -1399,26 +1458,44 @@ def execute_flagship_run(
 
     # Initialize and position the stratified memmap sampler BEFORE wrapping `DDP(raw_model)` so
     # 250M+ sequence superfamily stratification completes prior to starting NCCL collective timers.
-    sampler = StratifiedPanModalMegacorpusSampler(
-        dataset,  # type: ignore[arg-type]
-        global_batch_size=eff_global_samples,
-        max_seq_len=config.model_spec.max_seq_len,
-        p_3d_batch_ratio=config.struct_batch_ratio,
-        num_replicas=ctx.world_size,
-        rank=ctx.rank,
-        steps_per_epoch=sampler_steps_override,
-        max_per_family_per_epoch=config.max_per_family_per_epoch,
-        dark_keep_fraction=config.dark_keep_fraction,
-        length_bucket_window=config.length_bucket_window,
-        balance_packed_step_tokens=bool(config.use_sequence_packing),
-        seed=active_rng_seed,
-    )
-    steps_per_sampler_epoch = max(1, len(sampler))
+    sampler_geometry: dict[str, Any] = {
+        "global_batch_size": eff_global_samples,
+        "max_seq_len": config.model_spec.max_seq_len,
+        "p_3d_batch_ratio": config.struct_batch_ratio,
+        "num_replicas": ctx.world_size,
+        "rank": ctx.rank,
+        "length_bucket_window": config.length_bucket_window,
+        "balance_packed_step_tokens": bool(config.use_sequence_packing),
+        "seed": active_rng_seed,
+    }
+    sampler: StratifiedPanModalMegacorpusSampler
+    if config.epoch_plan is not None:
+        sampler = BudgetedEpochPanModalSampler(
+            dataset,  # type: ignore[arg-type]
+            sequence_token_budgets=config.epoch_plan["sequence_token_budgets"],
+            max_per_family_per_epoch=int(config.epoch_plan["max_per_family"]),
+            max_per_source_cluster_per_epoch=int(config.epoch_plan["max_per_source_cluster"]),
+            **sampler_geometry,
+        )
+    else:
+        sampler = StratifiedPanModalMegacorpusSampler(
+            dataset,  # type: ignore[arg-type]
+            steps_per_epoch=sampler_steps_override,
+            max_per_family_per_epoch=config.max_per_family_per_epoch,
+            dark_keep_fraction=config.dark_keep_fraction,
+            **sampler_geometry,
+        )
     cur_sampler_epoch, batch_iter = _open_positioned_sampler_iterator(
         sampler,
         base_sampler_epoch=base_sampler_epoch,
         completed_branch_steps=max(0, completed_branch_steps - sampler_branch_step_offset),
     )
+    steps_per_sampler_epoch = max(1, len(sampler))
+    if epoch_shards is not None and cur_sampler_epoch != base_sampler_epoch:
+        raise RuntimeError(
+            f"data cursor at step {completed_branch_steps - sampler_branch_step_offset} of epoch {base_sampler_epoch}, "
+            f"which has {steps_per_sampler_epoch} steps"
+        )
 
     if ctx.is_distributed:
         # Bucket-view gradients: without it DDP keeps a second fp32 gradient copy (~11 GiB at 1000m_iso_active).
@@ -1567,12 +1644,20 @@ def execute_flagship_run(
             return None
         return open_ended_cooldown_tokens(cooldown_start_realized_tokens, plan.spec.cooldown_fraction)
 
+    def _realized_epochs() -> float:
+        """Epochs completed: the plan's budgeted epochs, or without a plan passes over the corpus's tokens."""
+        if epoch_shards is None:
+            return float(realized_tokens_seen) / float(active_corpus_tokens)
+        return float(cur_sampler_epoch) + float(completed_branch_steps - sampler_branch_step_offset) / float(
+            steps_per_sampler_epoch
+        )
+
     def _write_live_heartbeat(phase_name: str) -> None:
         nonlocal last_heartbeat_t, hb_rate_anchor, hb_rates
         if ctx.rank != 0:
             return
         cur_c = _current_cursor()
-        realized_ep = float(realized_tokens_seen) / float(active_corpus_tokens)
+        realized_ep = _realized_epochs()
         # Wall-clock rates over the window since the last heartbeat that saw new steps (eval/checkpoint stalls
         # included); a heartbeat without new steps (e.g. at a pause) repeats the previous window's rates
         prev_t, prev_tokens, prev_step = hb_rate_anchor
@@ -1658,6 +1743,7 @@ def execute_flagship_run(
                 "steps_per_sampler_epoch": int(steps_per_sampler_epoch),
                 "sampler_branch_step_offset": int(sampler_branch_step_offset),
                 "active_rng_seed": int(active_rng_seed),
+                **({} if epoch_shards is None else {"epoch_shard_plan_sha256": epoch_shards["plan_sha256"]}),
             },
             "steady_init_meta": steady_init_meta,
             "fork_source_meta": fork_source_meta,
@@ -1792,8 +1878,19 @@ def execute_flagship_run(
             "n_seq_per_global_batch": int(sampler.n_seq_per_batch),
             "n_3d_per_global_batch": int(sampler.n_3d_per_batch),
             "steps_per_sampler_epoch": int(steps_per_sampler_epoch),
-            "max_per_family_per_epoch": int(config.max_per_family_per_epoch),
-            "dark_keep_fraction": float(config.dark_keep_fraction),
+            **(
+                {
+                    "max_per_family_per_epoch": int(config.max_per_family_per_epoch),
+                    "dark_keep_fraction": float(config.dark_keep_fraction),
+                }
+                if epoch_shards is None
+                else {
+                    "sampler_epoch": int(cur_sampler_epoch),
+                    "epoch_shard_plan_sha256": epoch_shards["plan_sha256"],
+                    "epoch_plan": dict(config.epoch_plan or {}),
+                    "epoch_pool": sampler.epoch_pool_summary,
+                }
+            ),
             "started_utc": _now_utc_iso(),
         }
         assert_no_forbidden_infra_strings(step_log_header, label="flagship_step_log_header")
@@ -2068,18 +2165,38 @@ def execute_flagship_run(
                 _save_rolling_latest_ckpt()
                 raise SystemExit(FLAGSHIP_PREEMPT_EXIT_CODE)
 
-            # Sparse token-interval milestone checkpoint trigger (e.g. every 25B realized tokens)
-            crossed_ms_bucket: int | None = None
+            # Permanent milestone checkpoint: at every token interval (e.g. 25B realized tokens), or with an epoch
+            # plan at the end of each epoch, sealed with the data cursor already at the next epoch's first step
+            ms_ckpt_name: str | None = None
+            crossed_ms_bucket = last_saved_ms_bucket
             if ms_tok_interval > 0:
-                cur_ms_bucket = int(realized_tokens_seen) // ms_tok_interval
-                if cur_ms_bucket > last_saved_ms_bucket:
-                    crossed_ms_bucket = cur_ms_bucket
+                crossed_ms_bucket = max(last_saved_ms_bucket, int(realized_tokens_seen) // ms_tok_interval)
+                if crossed_ms_bucket > last_saved_ms_bucket:
+                    ms_ckpt_name = _format_milestone_token_checkpoint_filename(crossed_ms_bucket * ms_tok_interval)
+            epoch_finished = (
+                epoch_shards is not None
+                and completed_branch_steps - sampler_branch_step_offset >= steps_per_sampler_epoch
+            )
+            if epoch_finished:
+                in_step_mutation = True  # a SIGTERM from here on waits until the epoch's milestone is sealed below
+                cur_sampler_epoch += 1
+                base_sampler_epoch = cur_sampler_epoch
+                sampler_branch_step_offset = completed_branch_steps
+                epoch_shards = plan_epoch_shards(
+                    active_index.payload,
+                    active_index.index_sha256,
+                    active_rng_seed,
+                    cur_sampler_epoch,
+                    config.epoch_plan,
+                )
+                ms_ckpt_name = _format_milestone_token_checkpoint_filename(realized_tokens_seen)
+            ms_ckpt_sha256: str | None = None
 
             # Online milestone DDP evaluation on zero-leakage NaturalBundle + marginal slope & Delta_cal guardrail
             is_eval_step = (
                 (completed_branch_steps % int(config.eval_every_steps)) == 0
                 or _training_budget_satisfied()
-                or crossed_ms_bucket is not None
+                or ms_ckpt_name is not None
             )
             if nat_bundle is not None and is_eval_step:
                 ms_rec = stamp_infosd_primary_keys(evaluate_natural_panmodal_milestone(
@@ -2093,20 +2210,25 @@ def execute_flagship_run(
                     eval_seed=config.seed,
                 ))
                 cur_c_eval = _current_cursor()
-                realized_ep = float(realized_tokens_seen) / float(active_corpus_tokens)
+                realized_ep = _realized_epochs()
                 realized_seq_ep = (
                     float(realized_tokens_seen)
                     * (1.0 - float(config.struct_batch_ratio))
-                    / float(max(1, dataset.total_seq_tokens))
+                    / float(max(1, active_index.total_sequence_tokens))
                 )
                 # Least-squares marginal slopes (bits/res per realized epoch) over the trailing evaluation window
                 window = [*milestones[-(int(config.online_slope_window) - 1) :], {**ms_rec, "realized_effective_epochs": realized_ep}]
                 slope_shared: tuple[float, float] | None = None
                 slope_family: tuple[float, float] | None = None
+                slope_tokens_per_epoch: float | None = None
                 if len(window) >= int(config.online_slope_window):
                     xs = [float(m["realized_effective_epochs"]) for m in window]
                     slope_shared = least_squares_slope(xs, [float(m["delta_h_shared_cal"]) for m in window])
                     slope_family = least_squares_slope(xs, [float(m["delta_h_family"]) for m in window])
+                    # Realized tokens per epoch over the fit window, which converts the slopes to bits/res per token
+                    slope_tokens_per_epoch = float(
+                        int(realized_tokens_seen) - int(window[0]["realized_tokens_seen"])
+                    ) / (xs[-1] - xs[0])
                 slope_hit = (
                     config.online_slope_threshold is not None
                     and slope_shared is not None
@@ -2135,6 +2257,7 @@ def execute_flagship_run(
                         "d_delta_h_shared_cal_dE_se": None if slope_shared is None else slope_shared[1],
                         "d_delta_h_family_dE": None if slope_family is None else slope_family[0],
                         "d_delta_h_family_dE_se": None if slope_family is None else slope_family[1],
+                        "slope_realized_tokens_per_epoch": slope_tokens_per_epoch,
                         "online_slope_hit": bool(slope_hit),
                         "online_slope_consecutive_hits": int(online_slope_consecutive_hits),
                     }
@@ -2144,15 +2267,13 @@ def execute_flagship_run(
                     max_delta_cal_observed = max(max_delta_cal_observed, float(ms_rec["Delta_cal"]))
                     sparse_stem: str | None = None
                     milestones.append(ms_rec)
-                    if crossed_ms_bucket is not None:
-                        last_saved_ms_bucket = int(crossed_ms_bucket)
-                        ms_ckpt_name = _format_milestone_token_checkpoint_filename(
-                            int(crossed_ms_bucket) * ms_tok_interval
-                        )
+                    if ms_ckpt_name is not None:
+                        last_saved_ms_bucket = crossed_ms_bucket
                         sparse_stem = Path(ms_ckpt_name).stem
                         ms_rec["milestone_checkpoint_file"] = ms_ckpt_name
                         # Known only after sealing, so it reaches the archive JSON and the next `ckpt_latest.pt`
-                        ms_rec["milestone_checkpoint_sha256"] = _seal_milestone_checkpoint(ms_ckpt_name)
+                        ms_ckpt_sha256 = _seal_milestone_checkpoint(ms_ckpt_name)
+                        ms_rec["milestone_checkpoint_sha256"] = ms_ckpt_sha256
                     else:
                         _save_rolling_latest_ckpt()
                     _archive_standalone_milestone_json(ms_rec, sparse_ckpt_stem=sparse_stem)
@@ -2165,14 +2286,11 @@ def execute_flagship_run(
                     dist.barrier()
                 if sigterm_pending:
                     raise SystemExit(FLAGSHIP_PREEMPT_EXIT_CODE)
-            elif crossed_ms_bucket is not None:
+            elif ms_ckpt_name is not None:
                 in_step_mutation = True
                 try:
-                    last_saved_ms_bucket = int(crossed_ms_bucket)
-                    ms_ckpt_name = _format_milestone_token_checkpoint_filename(
-                        int(crossed_ms_bucket) * ms_tok_interval
-                    )
-                    _seal_milestone_checkpoint(ms_ckpt_name)
+                    last_saved_ms_bucket = crossed_ms_bucket
+                    ms_ckpt_sha256 = _seal_milestone_checkpoint(ms_ckpt_name)
                     _launch_milestone_async_eval(paths.track_checkpoint_dir / ms_ckpt_name, Path(ms_ckpt_name).stem)
                 finally:
                     in_step_mutation = False
@@ -2257,7 +2375,7 @@ def execute_flagship_run(
                 _write_live_heartbeat(phase)
 
             stop_after_reached = stop_after_steps is not None and steps_executed_this_call >= int(stop_after_steps)
-            if (operator_stop or stop_after_reached) and not _training_budget_satisfied():
+            if (operator_stop or stop_after_reached or epoch_finished) and not _training_budget_satisfied():
                 in_step_mutation = True
                 try:
                     if last_ckpt_step != int(global_step):
@@ -2265,6 +2383,23 @@ def execute_flagship_run(
                     _write_live_heartbeat(phase)
                     if ctx.rank == 0:
                         stop_file_p.unlink(missing_ok=True)
+                        if epoch_finished and not operator_stop:
+                            # The boot stages the next epoch's shards and restarts on this file alone, so an
+                            # operator stop at the same step, which must end the job, leaves it unwritten
+                            boundary_doc = {
+                                "schema": EPOCH_BOUNDARY_SCHEMA,
+                                "run_id": config.run_id,
+                                "track": config.track,
+                                "completed_epoch": int(cur_sampler_epoch) - 1,
+                                "next_epoch": int(cur_sampler_epoch),
+                                "global_step": int(global_step),
+                                "realized_tokens_seen": int(realized_tokens_seen),
+                                "milestone_checkpoint": ms_ckpt_name,
+                                "milestone_checkpoint_sha256": ms_ckpt_sha256,
+                                "written_utc": _now_utc_iso(),
+                            }
+                            assert_no_forbidden_infra_strings(boundary_doc, label="flagship_epoch_boundary")
+                            write_json_with_sha256(paths.output_root / EPOCH_BOUNDARY_FILENAME, boundary_doc)
                 finally:
                     in_step_mutation = False
                 if ctx.is_distributed:
@@ -2272,7 +2407,9 @@ def execute_flagship_run(
                 paused_doc = {
                     "schema": expected_summary_schema,
                     "status": "paused",
-                    "pause_reason": "operator_stop_file" if operator_stop else "stop_after_steps",
+                    "pause_reason": (
+                        "operator_stop_file" if operator_stop else "epoch_boundary" if epoch_finished else "stop_after_steps"
+                    ),
                     "run_id": config.run_id,
                     "track": config.track,
                     "global_step": int(global_step),
@@ -2281,7 +2418,7 @@ def execute_flagship_run(
                     "realized_tokens_seen": int(realized_tokens_seen),
                     "branch_realized_tokens_seen": int(branch_realized_tokens_seen),
                     "target_branch_tokens": int(target_branch_tokens),
-                    "realized_effective_epochs": round(float(realized_tokens_seen) / float(active_corpus_tokens), 6),
+                    "realized_effective_epochs": round(_realized_epochs(), 6),
                     "cooldown_start_realized_tokens": cooldown_start_realized_tokens,
                     "cooldown_trigger_reason": cooldown_trigger_reason,
                     "data_stream_cursor": _current_cursor().to_dict(),
@@ -2294,7 +2431,7 @@ def execute_flagship_run(
         if config.track == TRACK_A_ID and fork_manifest_record is None and paths.fork_manifest_path.is_file():
             fork_manifest_record = json.loads(paths.fork_manifest_path.read_text(encoding="utf-8"))
 
-        final_realized_ep = round(float(realized_tokens_seen) / float(active_corpus_tokens), 6)
+        final_realized_ep = round(_realized_epochs(), 6)
         mean_real_toks_per_step = round(
             float(branch_realized_tokens_seen) / float(max(1, completed_branch_steps)),
             3,
@@ -2412,6 +2549,7 @@ __all__ = [
     "evaluate_flagship_realized_token_lr_multiplier",
     "execute_flagship_run",
     "is_flagship_completed",
+    "read_checkpoint_epoch",
     "resolve_flagship_batch_geometry",
     "resolve_flagship_paths",
     "retrieve_megacorpus_step_homologs",

@@ -37,9 +37,10 @@ from src.infosd.panmodal_arena.prequential_demand import (  # noqa: E402
 )
 
 READOUT_SCHEMA = "panmodal_flagship_prequential_readout"
+# Header fields that fix the data order; the last four depend on the sampler (stratified, or budgeted by `epoch_plan`)
 SAME_DATA_ORDER_KEYS = (
     "index_sha256", "sampler_seed", "global_batch_items", "n_seq_per_global_batch", "n_3d_per_global_batch",
-    "steps_per_sampler_epoch", "max_per_family_per_epoch", "dark_keep_fraction",
+    "steps_per_sampler_epoch", "max_per_family_per_epoch", "dark_keep_fraction", "epoch_plan",
 )
 COMPARED_LEVELS = ("online_level_bits_per_coded_token", "L_H", "L_F")
 EXTRAPOLATED_SIZE_FACTORS = (1.5, 2.0)
@@ -65,7 +66,7 @@ def read_run(run_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
             log, milestones, level_window_steps=args.reference_window_steps, grid_every_steps=args.grid_every_steps
         ),
         "segments": [
-            {k: h[k] for k in ("start_global_step", "world_size", "git_commit", "peak_lr", *SAME_DATA_ORDER_KEYS)}
+            {k: h[k] for k in ("start_global_step", "world_size", "git_commit", "peak_lr", *SAME_DATA_ORDER_KEYS) if k in h}
             for h in log.headers
         ],
         "steps_logged": log.n_steps,
@@ -121,7 +122,7 @@ def compare_sizes(runs: dict[str, dict[str, Any]], n_compute_marks: int) -> dict
     names = list(runs)
     first_segments = {n: runs[n]["segments"][0] for n in names}
     for key in SAME_DATA_ORDER_KEYS:
-        if len({json.dumps(first_segments[n][key]) for n in names}) != 1:
+        if len({json.dumps(first_segments[n].get(key), sort_keys=True) for n in names}) != 1:
             raise SystemExit(f"runs differ in {key}: not the same data order, no matched comparison")
     p_total = {n: int(runs[n]["prequential_demand"]["parameter_counts"]["P_total"]) for n in names}
     curves = {n: {p["global_step"]: p for p in runs[n]["training"]["curve"]} for n in names}

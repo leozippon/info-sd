@@ -201,7 +201,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--milestone-checkpoint-every-tokens",
         type=int,
         default=None,
-        help="Required: permanent ckpt_tok_*.pt + milestone JSON every N realized tokens (0 disables them explicitly)",
+        help=(
+            "Required without --epoch-plan-json: permanent ckpt_tok_*.pt + milestone JSON every N realized tokens "
+            "(0 disables them explicitly)"
+        ),
+    )
+    p.add_argument(
+        "--epoch-plan-json",
+        type=Path,
+        default=None,
+        help=(
+            "The launch spec's epoch_plan object as a file (see src/infosd/panmodal_arena/epoch_shard_plan.py): train "
+            "on the shards staged for the current epoch, drawn within its budgets; each epoch ends with the permanent "
+            "milestone checkpoint, epoch_boundary.json and a clean exit. Needs --global-batch-items"
+        ),
     )
     p.add_argument(
         "--max-retained-milestone-checkpoints",
@@ -283,7 +296,8 @@ def build_flagship_config_from_args(args: argparse.Namespace) -> FlagshipConfig:
             ("--arch-family", args.arch_family),
             ("--scale-tier", args.scale_tier),
             ("--total-tokens", args.total_tokens),
-            ("--milestone-checkpoint-every-tokens", args.milestone_checkpoint_every_tokens),
+            # With an epoch plan the epoch is the milestone, so there is no interval to choose
+            ("--milestone-checkpoint-every-tokens", 0 if args.epoch_plan_json else args.milestone_checkpoint_every_tokens),
         )
         if value is None
     ]
@@ -352,7 +366,7 @@ def build_flagship_config_from_args(args: argparse.Namespace) -> FlagshipConfig:
         checkpoint_every_steps=int(args.checkpoint_every_steps),
         checkpoint_interval_sec=float(args.checkpoint_interval_sec),
         heartbeat_interval_sec=float(args.heartbeat_interval_sec),
-        milestone_checkpoint_every_tokens=int(args.milestone_checkpoint_every_tokens),
+        milestone_checkpoint_every_tokens=int(args.milestone_checkpoint_every_tokens or 0),
         max_retained_milestone_checkpoints=int(args.max_retained_milestone_checkpoints),
         milestone_async_eval_cmd=str(args.milestone_async_eval_cmd),
         online_slope_min_tokens=int(args.online_slope_min_tokens),
@@ -360,6 +374,9 @@ def build_flagship_config_from_args(args: argparse.Namespace) -> FlagshipConfig:
         online_slope_patience=int(args.online_slope_patience),
         online_slope_window=int(args.online_slope_window),
         max_sampler_steps_per_epoch=args.max_sampler_steps_per_epoch,
+        epoch_plan=(
+            None if args.epoch_plan_json is None else json.loads(Path(args.epoch_plan_json).read_text(encoding="utf-8"))
+        ),
         seed=int(args.seed),
     )
 

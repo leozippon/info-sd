@@ -6,33 +6,45 @@ derive the plan from the same call. This module depends on the standard library 
 
 Contract between the staging step and the trainer
 -------------------------------------------------
-Launch spec: one object, written to a file by the boot and given unchanged to both sides::
+Launch spec: one top-level ``"seed"``, which the launcher gives to the trainer as ``--seed`` and to the plan, and one
+object, written to a file by the boot and given unchanged to both sides::
 
-    "epoch_plan": {"seed": <int, equal to the trainer's --seed>, "budgets": {...see `plan_epoch_shards`...}}
+    "epoch_plan": {
+        "staged_tokens": {<each of the four components>: <tokens staged per epoch, or null to keep it resident>},
+        "sequence_token_budgets": {<each of the three sequence components>: <tokens drawn per epoch, or null>},
+        "max_per_family": <int>, "max_per_source_cluster": <int>,
+        "source_tag_components": {<source_tag>: <sequence component>}      (optional)
+    }
 
-Staging, for epoch ``E`` (``E`` is 0 on a fresh run; on a resume it is ``data_stream_cursor.epoch`` of the hydrated
-``ckpt_latest.pt``, which `flagship.read_checkpoint_epoch` reads without loading the tensors):
+`plan_epoch_shards` reads ``staged_tokens`` and ``source_tag_components``; the trainer's sampler
+(`megacorpus.BudgetedEpochPanModalSampler`) reads the budgets and the two caps. An epoch is one traversal of the pool
+the sampler draws within those budgets from the staged shards, with structure chains mixed in at the trainer's
+``--struct-batch-ratio``; its length in tokens follows from these numbers and is set nowhere else.
 
-1. ``plan = plan_epoch_shards(index_payload, index_sha256, seed, E, budgets)``.
+Staging, for epoch ``E`` (``E`` is 0 on a fresh run; on a resume it is what `flagship.read_checkpoint_epoch` reads
+from the hydrated ``ckpt_latest.pt`` without loading its tensors):
+
+1. ``plan = plan_epoch_shards(index_payload, index_sha256, seed, E, epoch_plan)``.
 2. Every shard directory under the staged corpus root that ``plan["manifest_sha256"]`` does not name is removed
    first; then the training files of every named shard that is not already present are copied and verified
    (manifest digest against ``plan["manifest_sha256"][rel_path]``, each file against its manifest entry).
-3. The trainer is started with ``--epoch-plan-json <the launch spec's epoch_plan object as a file>``. It computes the
+3. The trainer is started with ``--seed <seed> --epoch-plan-json <the epoch_plan object as a file>``. It computes the
    same plan for the epoch of its data cursor, opens ``plan["seq_shards"]`` and ``plan["struct3d_shards"]`` only, and
    refuses to continue an epoch whose ``plan_sha256`` differs from the one its checkpoint recorded.
 
-Epoch boundary: when an epoch's token budget is consumed the trainer seals the permanent milestone checkpoint and
+Epoch boundary: after an epoch's last step the trainer seals the permanent milestone checkpoint, which is also
 ``ckpt_latest.pt`` (data cursor at the next epoch, position 0), writes `EPOCH_BOUNDARY_FILENAME` in its output root
-through ``write_json_with_sha256`` and exits 0 on every rank (torchrun exits 1 for any non-zero child, so the
-signal is this file, not an exit code)::
+through ``write_json_with_sha256`` and exits 0 on every rank, whether or not the next epoch stages other shards
+(torchrun exits 1 for any non-zero child, so the signal is this file, not an exit code)::
 
     {"schema": EPOCH_BOUNDARY_SCHEMA, "run_id": str, "track": str, "completed_epoch": E, "next_epoch": E + 1,
      "global_step": int, "realized_tokens_seen": int, "milestone_checkpoint": "<file name under checkpoints/<track>/>",
      "milestone_checkpoint_sha256": str, "written_utc": str}
 
 After a trainer exit 0 the boot restages and restarts if and only if this file's ``completed_epoch`` equals the epoch
-it has just run; any other exit 0 (operator pause, schedule complete) ends the job, and a non-zero exit is a failure.
-The file is overwritten at each boundary and never deleted.
+it has just run; any other exit 0 ends the job (an operator pause, also one that lands on an epoch's last step and
+therefore leaves the cursor at the next epoch without a new boundary file, or the completed schedule), and a
+non-zero exit is a failure. The file is overwritten at each boundary and never deleted.
 """
 from __future__ import annotations
 
@@ -90,7 +102,7 @@ def plan_epoch_shards(
     index_sha256: str,
     seed: int,
     epoch: int,
-    budgets: Mapping[str, Any],
+    settings: Mapping[str, Any],
 ) -> dict[str, Any]:
     """The shards of one epoch, as a pure function of the index, the seed, the epoch number and the budgets.
 
@@ -98,7 +110,7 @@ def plan_epoch_shards(
     sampling component: a structure shard to ``structure``, a sequence shard to the component its index entry names
     in ``sampling_component`` (``annotated_family``, ``source_cluster`` or ``cluster_less``).
 
-    `budgets` carries:
+    `settings` is the launch spec's ``epoch_plan`` object, of which this function reads:
 
     - ``staged_tokens``: for each of the four components either ``None``, which keeps every shard of the component
       in the pod for the whole run, or the number of active tokens (residues for structure) an epoch must have
@@ -109,7 +121,7 @@ def plan_epoch_shards(
       ``sampling_component`` for sequence shards of that source. An index without the field needs every source
       listed here.
 
-    Returns a JSON-serializable plan: ``schema``, ``index_sha256``, ``seed``, ``epoch``, the two budget entries as
+    Returns a JSON-serializable plan: ``schema``, ``index_sha256``, ``seed``, ``epoch``, the two entries read, as
     given, ``components`` (per component: ``resident``, ``pool_shards``, ``pool_tokens``, ``pool_pass``, ``shards`` in
     consumption order, ``tokens``), ``seq_shards`` and ``struct3d_shards`` (the staged ``rel_path`` lists in index
     order), ``manifest_sha256`` (``{rel_path: digest}`` for every staged shard) and ``plan_sha256``, the digest of
@@ -117,10 +129,10 @@ def plan_epoch_shards(
     """
     if int(epoch) < 0:
         raise ValueError(f"epoch must be >= 0, got {epoch}")
-    staged = budgets["staged_tokens"]
+    staged = settings["staged_tokens"]
     if set(staged) != set(SAMPLING_COMPONENTS):
         raise ValueError(f"staged_tokens needs exactly the components {list(SAMPLING_COMPONENTS)}, got {sorted(staged)}")
-    overrides = dict(budgets.get("source_tag_components") or {})
+    overrides = dict(settings.get("source_tag_components") or {})
     unknown = sorted(set(overrides.values()) - set(SEQUENCE_COMPONENTS))
     if unknown:
         raise ValueError(f"source_tag_components names unknown sequence components {unknown}")

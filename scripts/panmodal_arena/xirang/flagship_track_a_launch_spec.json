@@ -5,6 +5,22 @@
   "run_dir": "s3_5_panmodal_flagship/flagship_track_a",
   "index_dir": "<SEALED_INDEX_DIR>",
   "shard_root": "s3_5_panmodal_megacorpus",
+  "seed": 20261207,
+  "epoch_plan": {
+    "staged_tokens": {
+      "annotated_family": null,
+      "source_cluster": "<STAGED_SOURCE_CLUSTER_TOKENS>",
+      "cluster_less": "<STAGED_CLUSTER_LESS_TOKENS>",
+      "structure": "<STAGED_STRUCTURE_RESIDUES>"
+    },
+    "sequence_token_budgets": {
+      "annotated_family": "<EPOCH_ANNOTATED_FAMILY_TOKENS>",
+      "source_cluster": "<EPOCH_SOURCE_CLUSTER_TOKENS>",
+      "cluster_less": "<EPOCH_CLUSTER_LESS_TOKENS>"
+    },
+    "max_per_family": 64,
+    "max_per_source_cluster": "<MAX_PER_SOURCE_CLUSTER>"
+  },
   "eval_bundle_tar": "s3_5_panmodal_megacorpus/_staging/step2_bundle.tar.gz",
   "pydeps_tar": "_bundles/pydeps_cp311.tar",
   "ibverbs_tar": "_bundles/ibverbs_focal.tar",
@@ -20,7 +36,7 @@
     "--online-slope-threshold", "<SLOPE_THRESHOLD_BITS_PER_RES_PER_EPOCH>", "--online-slope-window", "24",
     "--online-slope-patience", "3",
     "--online-slope-min-tokens", "<MIN_TOKENS_BEFORE_SLOPE_STOP>",
-    "--milestone-checkpoint-every-tokens", "<MILESTONE_INTERVAL_TOKENS>", "--max-retained-milestone-checkpoints", "4",
+    "--max-retained-milestone-checkpoints", "4",
     "--eval-every-steps", "1000", "--checkpoint-interval-sec", "2100",
     "--milestone-async-eval-cmd",
     "python3 scripts/panmodal_arena/eval_flagship_milestone.py request --checkpoint-path {ckpt_path} --output-dir {output_dir} --milestones-dir {milestones_dir} --run-id {run_id} --track {track} --milestone-stem {milestone_stem} --realized-tokens {realized_tokens} --global-step {global_step}"

@@ -39,7 +39,6 @@ SEGMENT_INVARIANT_KEYS: tuple[str, ...] = (
     "global_batch_items",
     "n_seq_per_global_batch",
     "n_3d_per_global_batch",
-    "steps_per_sampler_epoch",
 )
 FIRST_PASS_PHASE: str = "mlm_15"
 

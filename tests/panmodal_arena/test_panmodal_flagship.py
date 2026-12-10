@@ -6,6 +6,7 @@ import gzip
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import sys
 from typing import Any
@@ -73,6 +74,7 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
     ArenaRunSpec,
     build_toy_arena_spec,
 )
+from src.infosd.panmodal_arena.epoch_shard_plan import EPOCH_BOUNDARY_FILENAME, plan_epoch_shards  # noqa: E402
 from src.infosd.panmodal_arena.flagship import (  # noqa: E402
     OPERATOR_STOP_FILENAME,
     FLAGSHIP_TRACK_A_SUMMARY_SCHEMA,
@@ -83,6 +85,7 @@ from src.infosd.panmodal_arena.flagship import (  # noqa: E402
     execute_flagship_run,
     least_squares_slope,
     open_ended_cooldown_tokens,
+    read_checkpoint_epoch,
     resolve_flagship_paths,
 )
 from src.infosd.panmodal_arena.prequential_demand import read_step_log, step_log_segment_path  # noqa: E402
@@ -1362,6 +1365,155 @@ def test_explicit_batch_item_count_fixes_the_data_order_at_every_world_size(tmp_
     assert _global_batches(1) == _global_batches(2) == _global_batches(3)
 
 
+def test_epoch_plan_trains_on_staged_shards_and_leaves_at_each_epoch_boundary(tmp_path: Path) -> None:
+    rng = np.random.Generator(np.random.PCG64(20261210))
+    corpus = tmp_path / "corpus"
+
+    def _seq_shard(source_tag: str, k: int, rows: list[tuple]) -> None:
+        clustered = len(rows[0]) > 3
+        write_sequence_megacorpus_shard(
+            corpus / SEQ_BASE_DIRNAME / f"seq_{source_tag}_shard{k:04d}", rows, shard_id=f"seq_{source_tag}_shard{k:04d}",
+            source_tag=source_tag, decontamination_shields=_make_valid_shields_dict(include_l3=False),
+            source_records="cluster_members" if clustered else None,
+            source_cluster_kind="toy_cluster" if clustered else None, min_free_gib=0.05, forbid_root_overlay=False,
+        )
+
+    def _row(family: str, *cluster: int) -> tuple:
+        sq = _rand_seq(rng, int(rng.integers(50, 70)))
+        tok = encode_aa20_bytes(sq)
+        assert tok is not None
+        return (tok, family_str_to_uint32(family), seq_hash64(sq), *cluster)
+
+    _seq_shard("annotated", 0, [_row(f"CATH:1.10.10.{i % 4}") for i in range(16)])
+    for k in range(4):
+        _seq_shard("clustered", k, [_row("", 100 * k + i // 3) for i in range(12)])  # four clusters of three
+    for k in range(3):
+        _seq_shard("plain", k, [_row("") for _ in range(12)])
+    for k in range(3):
+        chains = []
+        for i in range(4):
+            sq = _rand_seq(rng, 56 + 4 * i)
+            cand = parse_ncaco_pdb_bytes(
+                _make_synthetic_helical_pdb_text(sq, bfactor=90.0).encode("utf-8"), record_id=f"CHAIN_{k}_{i}",
+                min_plddt=75.0, family_str="",
+            )
+            assert cand is not None
+            chains.append((cand, np.zeros(len(sq), dtype=np.uint8)))
+        write_struct3d_megacorpus_shard(
+            corpus / STRUCT3D_BASE_DIRNAME / f"struct3d_shard{k:04d}", chains, shard_id=f"struct3d_shard{k:04d}",
+            decontamination_shields=_make_valid_shields_dict(include_l3=True), min_free_gib=0.05, forbid_root_overlay=False,
+        )
+    index_dir = tmp_path / "index"
+    build_stage3_dual_track_indices(corpus, output_dir=index_dir)
+    index_path = index_dir / TRACK_A_DEFAULT_INDEX_FILENAME
+    full_index = DualTrackCorpusIndex.load(index_path, megacorpus_root=corpus)
+
+    seed = 20261211
+    epoch_plan = {
+        # Families stay in the pod; clusters, plain sequences and structures rotate about half their pool per epoch
+        "staged_tokens": {"annotated_family": None, "source_cluster": 1_300, "cluster_less": 900, "structure": 300},
+        "sequence_token_budgets": {"annotated_family": None, "source_cluster": 400, "cluster_less": 600},
+        "max_per_family": 3,
+        "max_per_source_cluster": 1,
+        "source_tag_components": {"annotated": "annotated_family", "clustered": "source_cluster", "plain": "cluster_less"},
+    }
+    base: dict[str, Any] = {
+        "track": TRACK_A_ID,
+        "model_spec": build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128),
+        "bifurcation_spec": Stage3BifurcationSpec(
+            total_tokens=400_000, global_batch_tokens=500, open_ended_wsd_plateau=True, warmup_tokens_override=500, seed=seed,
+        ),
+        "struct_batch_ratio": 0.25,
+        "micro_batch_size": 2,
+        "pack_max_tokens": 1024,
+        "target_global_real_tokens": 500,
+        "global_batch_items": 8,
+        "online_slope_threshold": -1.0,
+        "precision": "fp32",
+        "seed": seed,
+    }
+    cfg = FlagshipConfig(**base, run_id="toy_epoch_plan", epoch_plan=epoch_plan)
+    assert FlagshipConfig.from_dict(cfg.to_dict()).epoch_plan == epoch_plan
+    assert "epoch_plan" not in FlagshipConfig(**base, run_id="toy_epoch_plan").to_dict()
+    with pytest.raises(ValueError, match="epoch_plan needs global_batch_items"):
+        FlagshipConfig(**{**base, "global_batch_items": None}, run_id="toy_epoch_plan", epoch_plan=epoch_plan)
+    with pytest.raises(ValueError, match="the epoch is the milestone"):
+        FlagshipConfig(**base, run_id="toy_epoch_plan", epoch_plan=epoch_plan, milestone_checkpoint_every_tokens=1_000)
+    with pytest.raises(ValueError, match="epoch_plan needs .* got"):
+        FlagshipConfig(**base, run_id="toy_epoch_plan", epoch_plan={**epoch_plan, "seed": seed})
+
+    bundle_dir = _build_mini_natural_bundle(tmp_path / "bundle", arm_id="M2000")
+    ctx = setup_distributed(device="cpu")
+
+    def _run_epoch(cfg_run: FlagshipConfig, out_dir: Path, epoch: int, **kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Stage exactly the epoch's shards, as the boot does, and train until the trainer leaves."""
+        plan = plan_epoch_shards(full_index.payload, full_index.index_sha256, seed, epoch, epoch_plan)
+        staged = tmp_path / "staged"
+        shutil.rmtree(staged, ignore_errors=True)
+        for rel_path in plan["manifest_sha256"]:
+            shutil.copytree(corpus / rel_path, staged / rel_path)
+        doc = execute_flagship_run(
+            cfg_run, output_dir=out_dir, megacorpus_root=staged, index_dir=index_dir, natural_bundle_dir=bundle_dir,
+            ctx=ctx, **kwargs,
+        )
+        return plan, doc
+
+    out_dir = tmp_path / "out"
+    paths = resolve_flagship_paths(out_dir, track=TRACK_A_ID, run_id=cfg.run_id)
+    plan0, end0 = _run_epoch(cfg, out_dir, 0)
+    assert len(plan0["seq_shards"]) < 8 and len(plan0["struct3d_shards"]) < 3  # part of the corpus is not in the pod
+    assert (end0["status"], end0["pause_reason"]) == ("paused", "epoch_boundary")
+    boundary = json.loads((out_dir / EPOCH_BOUNDARY_FILENAME).read_text(encoding="utf-8"))
+    assert (boundary["completed_epoch"], boundary["next_epoch"]) == (0, 1)
+    assert (boundary["global_step"], boundary["realized_tokens_seen"]) == (end0["global_step"], end0["realized_tokens_seen"])
+    milestone = paths.track_checkpoint_dir / boundary["milestone_checkpoint"]
+    assert milestone.is_file() and sha256_file(milestone) == boundary["milestone_checkpoint_sha256"]
+    # The milestone and the rolling checkpoint are one file, already positioned at the next epoch's first step
+    assert milestone.samefile(paths.latest_checkpoint_path) and read_checkpoint_epoch(milestone) == 1
+    assert end0["realized_effective_epochs"] == 1.0
+
+    # Epoch 1 on its own staged shards, interrupted after one step and resumed, equals the uninterrupted epoch
+    plan1, paused = _run_epoch(cfg, out_dir, 1, stop_after_steps=1)
+    assert plan1["plan_sha256"] != plan0["plan_sha256"] and set(plan1["seq_shards"]) != set(plan0["seq_shards"])
+    assert (paused["pause_reason"], paused["global_step"]) == ("stop_after_steps", end0["global_step"] + 1)
+    _, end1 = _run_epoch(cfg, out_dir, 1)
+    assert end1["pause_reason"] == "epoch_boundary" and end1["realized_effective_epochs"] == 2.0
+    assert json.loads((out_dir / EPOCH_BOUNDARY_FILENAME).read_text(encoding="utf-8"))["completed_epoch"] == 1
+    log = read_step_log(paths.step_log_dir, cfg.run_id)
+    assert [h["sampler_epoch"] for h in log.headers] == [0, 1, 1]
+    assert [h["epoch_shard_plan_sha256"] for h in log.headers] == [plan0["plan_sha256"], plan1["plan_sha256"], plan1["plan_sha256"]]
+    pool = log.headers[1]["epoch_pool"]
+    assert 400 <= pool["source_cluster"]["tokens"] < 400 + 70 and 600 <= pool["cluster_less"]["tokens"] < 600 + 70
+    assert pool["annotated_family"]["documents"] == 4 * 3  # every family at its cap, from the resident shard
+
+    cfg_ref = dc_replace(cfg, run_id="toy_epoch_plan_uninterrupted")
+    ref_dir = tmp_path / "ref"
+    _run_epoch(cfg_ref, ref_dir, 0)
+    _, ref1 = _run_epoch(cfg_ref, ref_dir, 1)
+    ref_log = read_step_log(resolve_flagship_paths(ref_dir, track=TRACK_A_ID, run_id=cfg_ref.run_id).step_log_dir, cfg_ref.run_id)
+    assert (ref1["global_step"], ref1["realized_tokens_seen"]) == (end1["global_step"], end1["realized_tokens_seen"])
+    # Same documents at every step (the masks differ: a restarted process reseeds them)
+    assert ref_log.steps["step_tokens"].tolist() == log.steps["step_tokens"].tolist()
+
+    # An operator stop that lands on an epoch's last step ends the job: the milestone is sealed and the cursor is
+    # at epoch 3, but the boundary file still names epoch 1, so the boot does not restage
+    _run_epoch(cfg, out_dir, 2, stop_after_steps=1)
+    steps_in_epoch = int(read_step_log(paths.step_log_dir, cfg.run_id).headers[-1]["steps_per_sampler_epoch"])
+    assert steps_in_epoch > 2
+    _run_epoch(cfg, out_dir, 2, stop_after_steps=steps_in_epoch - 2)
+    (out_dir / OPERATOR_STOP_FILENAME).write_text(json.dumps({"reason": "operator pause"}), encoding="utf-8")
+    _, stopped = _run_epoch(cfg, out_dir, 2)
+    assert stopped["pause_reason"] == "operator_stop_file" and stopped["realized_effective_epochs"] == 3.0
+    assert read_checkpoint_epoch(paths.latest_checkpoint_path) == 3
+    assert json.loads((out_dir / EPOCH_BOUNDARY_FILENAME).read_text(encoding="utf-8"))["completed_epoch"] == 1
+    assert len(list(paths.track_checkpoint_dir.glob("ckpt_tok_*.pt"))) == 3
+
+    # A changed index under the same configuration is refused instead of continuing on other shards
+    write_json_with_sha256(index_path, {**json.loads(index_path.read_text(encoding="utf-8")), "note": "resealed"})
+    with pytest.raises(RuntimeError, match=r"continues \(epoch, seed, plan\)"):
+        _run_epoch(cfg, out_dir, 3)
+
+
 # --------------------------------------------------------------------------- #
 # 6. Realized-Token WSD, Open-Ended Steady-State Plateau, Retention Cap, & Legacy Compat
 # --------------------------------------------------------------------------- #
@@ -1462,6 +1614,11 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
     ms_s = sum_slope["milestones"]  # one evaluation per step: least-squares slopes start with the 6th
     assert ms_s[4]["d_delta_h_shared_cal_dE"] is None
     assert ms_s[5]["d_delta_h_shared_cal_dE"] is not None and ms_s[5]["d_delta_h_family_dE_se"] >= 0.0
+    # Without an epoch plan an epoch is one pass over the corpus's tokens, and each slope says so
+    assert ms_s[4]["slope_realized_tokens_per_epoch"] is None
+    assert ms_s[5]["slope_realized_tokens_per_epoch"] == pytest.approx(
+        ms_s[5]["realized_tokens_seen"] / ms_s[5]["realized_effective_epochs"]
+    )
     assert sum_slope["realized_tokens_seen"] >= cd_start_s + t_geom_s["cooldown_tokens"]
     assert sum_slope["final_data_stream_cursor"]["consumed_tokens"] == sum_slope["realized_tokens_seen"]
     assert sum_slope["final_milestone"]["lr_multiplier"] == pytest.approx(0.05)
@@ -1664,7 +1821,7 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
     assert sum_trig_b["final_milestone"]["lr_multiplier"] == pytest.approx(0.05)
 
 
-def test_flagship_launch_settings_fail_fast_and_slope_fit() -> None:
+def test_flagship_launch_settings_fail_fast_and_slope_fit(tmp_path: Path) -> None:
     toy = build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128)
     open_spec = Stage3BifurcationSpec(
         total_tokens=40_000, global_batch_tokens=500, open_ended_wsd_plateau=True, warmup_tokens_override=500
@@ -1698,6 +1855,18 @@ def test_flagship_launch_settings_fail_fast_and_slope_fit() -> None:
          "--warmup-tokens", "500"]
     ))
     assert cfg.run_id.startswith("flagship_") and cfg.online_slope_window == 6
+    # With an epoch plan the epoch is the milestone: the interval is not asked for, and the batch must be explicit
+    plan_file = tmp_path / "epoch_plan.json"
+    plan_file.write_text(json.dumps({
+        "staged_tokens": dict.fromkeys(("annotated_family", "source_cluster", "cluster_less", "structure")),
+        "sequence_token_budgets": dict.fromkeys(("annotated_family", "source_cluster", "cluster_less")),
+        "max_per_family": 64, "max_per_source_cluster": 1,
+    }), encoding="utf-8")
+    plan_argv = [*base_argv, "--online-slope-threshold", "0.01", "--warmup-tokens", "500", "--epoch-plan-json", str(plan_file)]
+    with pytest.raises(ValueError, match="epoch_plan needs global_batch_items"):
+        build_flagship_config_from_args(build_flagship_parser().parse_args(plan_argv))
+    planned = build_flagship_config_from_args(build_flagship_parser().parse_args([*plan_argv, "--global-batch-items", "8"]))
+    assert planned.epoch_plan["max_per_family"] == 64 and planned.milestone_checkpoint_every_tokens == 0
 
     xs = [0.5, 1.0, 1.5, 2.0]
     assert least_squares_slope(xs, [2.0 * x + 1.0 for x in xs]) == (pytest.approx(2.0), pytest.approx(0.0, abs=1e-12))
