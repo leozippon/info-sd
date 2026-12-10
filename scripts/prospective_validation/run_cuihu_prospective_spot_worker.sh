@@ -6,7 +6,7 @@
 #   /bin/sh -lc 'INFOSD_STATE_ROOT=/mnt/c20250608_hs/liuzipeng exec bash /mnt/c20250608_hs/liuzipeng/scripts/run_cuihu_prospective_spot_worker.sh <task_key>'
 set -uo pipefail
 
-TASK_KEY="${1:?Usage: run_cuihu_prospective_spot_worker.sh <demand_cal*|demand_blind*|supply_cal_a|supply_cal_b|supply_collapse_*|capacity_knee_*|demand_common_core_eval|demand_retrain_*|prequential_demand_*|struct_div_*|m2000_multiseed*>}"
+TASK_KEY="${1:?Usage: run_cuihu_prospective_spot_worker.sh <demand_cal*|demand_blind*|supply_cal_a|supply_cal_b|supply_collapse_*|capacity_knee_*|demand_common_core_eval|demand_retrain_*|prequential_demand_*|prequential_estimator_suite_*|struct_div_*|m2000_multiseed*>}"
 
 export OMP_NUM_THREADS=4
 export NCCL_IB_DISABLE=1
@@ -31,6 +31,8 @@ CODE_ROOT="${STATE_ROOT}/infosd"
 [[ "${TASK_KEY}" == demand_common_core_eval || "${TASK_KEY}" == demand_retrain_* ]] \
   && CODE_ROOT="${STATE_ROOT}/code_bundles/infosd_demand_common_core"
 [[ "${TASK_KEY}" == prequential_demand_* ]] && CODE_ROOT="${STATE_ROOT}/code_bundles/infosd_prequential_demand_probe"
+[[ "${TASK_KEY}" == prequential_estimator_suite_* ]] \
+  && CODE_ROOT="${STATE_ROOT}/code_bundles/infosd_prequential_estimator_suite"
 ENV_BIN="${USER_ROOT}/envs/plm/bin"
 PYTHON_BIN="${ENV_BIN}/python"
 TORCHRUN_BIN="${ENV_BIN}/torchrun"
@@ -183,7 +185,9 @@ count_incomplete_queue_runs() {
   "${PYTHON_BIN}" - "$1" "$2" "${3:-}" <<'PY_COUNT'
 import json, pathlib, sys
 queue_path, out_dir, world_size = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
-specs = json.loads(queue_path.read_text(encoding="utf-8"))["specs"]
+queue = json.loads(queue_path.read_text(encoding="utf-8"))
+# Most queues list run specs; the prequential estimator suite lists runs, each carrying its run spec
+specs = queue["specs"] if "specs" in queue else [{**run["run_spec"], "world_size": queue["world_size"]} for run in queue["runs"]]
 specs = [s for s in specs if not world_size or int(s["world_size"]) == int(world_size)]
 print(sum(1 for spec in specs if not (out_dir / "runs" / f"{spec['run_id']}.json").is_file()))
 PY_COUNT
@@ -417,6 +421,26 @@ PY
       evaluate-common-core-holdout --out-dir "${RETRAIN_OUT}" --bundle-dir "${BUNDLE_DIR}" \
       --registered-runs-dir "${RETRAIN_OUT}/registered_runs"
     exit $?
+    ;;
+
+  prequential_estimator_suite_*)
+    # Prequential estimator suite on the fixed-D bundle: the application queue (its pilot tier first), then the
+    # controls. Several 8-GPU workers share one output directory through leases, so run ids common to both queues
+    # run once; a run keeps no checkpoint, so an interrupted run restarts from step 0.
+    require_eight_gpus
+    BUNDLE_DIR="$(resolve_demand_bundle_dir)"
+    if [[ -z "${BUNDLE_DIR}" ]]; then
+      echo "[ERROR] Missing fixed_d64m demand bundle_manifest.json under ${INPUTS_ROOT}" | tee -a "${RUN_LOG}"
+      exit 1
+    fi
+    SUITE_OUT="${PROSP_ROOT}/prequential_estimator_suite"
+    for SUITE_QUEUE in "${SUITE_OUT}/application_queue.json" "${SUITE_OUT}/controls_queue.json"; do
+      drain_queue "${SUITE_QUEUE}" "${SUITE_OUT}" "" run_torchrun \
+        "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
+        run-prequential-estimator-suite-worker \
+        --queue-json "${SUITE_QUEUE}" --out-dir "${SUITE_OUT}" --bundle-dir "${BUNDLE_DIR}" || exit $?
+    done
+    exit 0
     ;;
 
   struct_div_*)
