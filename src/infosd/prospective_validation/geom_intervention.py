@@ -505,23 +505,40 @@ def _stitch_ncaco_segment_se3(prefix_crd: np.ndarray, next_seg: np.ndarray) -> n
         u_c_n /= max(1e-8, float(np.linalg.norm(u_c_n)))
     n_target = c_prev + 1.329 * u_c_n
 
-    # Target local frame at N_target: e1 along N->CA in trans (omega=180 deg) peptide plane (~121.7 deg C-N-CA, CA-CA ~ 3.80 A)
+    # Target local frame at N_target: e1 along N->CA in trans (omega=180 deg) peptide plane (~121.7 deg C-N-CA, CA-CA ~ 3.83 A)
     f_term = _orthonormal_frame(u_c_n, u_ca_c)
     theta_cnca = math.radians(180.0 - 121.7)
     u_n_ca_target = math.cos(theta_cnca) * f_term[:, 0] + math.sin(theta_cnca) * f_term[:, 1]
-    r_target = _orthonormal_frame(u_n_ca_target, f_term[:, 2])
+    r_base = _orthonormal_frame(u_n_ca_target, f_term[:, 2])
 
     # Source local frame at next_seg[0]: e1 along N_0 -> CA_0, e2 orthogonalized from CA_0 -> C_0
     n0 = next_seg[0, 0, :]
     ca0 = next_seg[0, 1, :]
     c0 = next_seg[0, 2, :]
     r_src = _orthonormal_frame(ca0 - n0, c0 - ca0)
-
-    # Orthogonal rotation R = r_target @ r_src.T in SO(3) preserves all internal bond lengths/angles/fold
-    rot = r_target @ r_src.T
     centered = next_seg - n0[None, None, :]
-    transformed = (centered @ rot.T) + n_target[None, None, :]
-    return np.concatenate([prefix_crd, transformed], axis=0)
+
+    # Rotate around the N_target -> CA_next bond axis (Ramachandran phi dihedral: leaves N_target,
+    # CA_next, C-N=1.329 A, CA-CA~3.83 A, and all internal bond lengths/angles strictly invariant)
+    # to fold multi-stitched chains compactly near the origin and prevent float16 ULP drift at L~1024.
+    best_combined: np.ndarray | None = None
+    best_max_abs = float("inf")
+    e1 = r_base[:, 0]
+    e2_0 = r_base[:, 1]
+    e3_0 = r_base[:, 2]
+    for phi_deg in (0.0, 60.0, 120.0, 180.0, 240.0, 300.0):
+        rad = math.radians(phi_deg)
+        c_p, s_p = math.cos(rad), math.sin(rad)
+        r_target = np.stack([e1, c_p * e2_0 + s_p * e3_0, -s_p * e2_0 + c_p * e3_0], axis=-1)
+        rot = r_target @ r_src.T
+        transformed = (centered @ rot.T) + n_target[None, None, :]
+        cand = np.concatenate([prefix_crd, transformed], axis=0)
+        max_abs = float(np.max(np.abs(cand - cand.mean(axis=(0, 1), keepdims=True))))
+        if max_abs < best_max_abs:
+            best_max_abs = max_abs
+            best_combined = cand
+    assert best_combined is not None
+    return best_combined
 
 
 def adapt_donor_ncaco_to_target_length(

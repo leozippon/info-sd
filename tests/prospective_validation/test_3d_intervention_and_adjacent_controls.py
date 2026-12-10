@@ -233,6 +233,21 @@ def test_float16_large_offset_mean_centering_preserves_stitched_backbone_geometr
     assert short_audit["pep_in_frac"] == 1.0
     assert short_audit["caca_in_frac"] == 1.0
 
+    # 45-residue straight helix stitched 23x to L=1024 must fold compactly near origin without float16 ULP drift
+    long_crd, long_mask, _ = adapt_donor_ncaco_to_target_length(
+        donor_offset,
+        donor_mask,
+        donor_z1,
+        target_len=1024,
+        rng=rng,
+    )
+    assert float(np.max(np.abs(long_crd.astype(np.float64)))) < 250.0
+    long_audit = audit_ncaco_backbone_geometry(long_crd, long_mask)
+    assert long_audit["valid"] is True
+    assert long_audit["intra_in_frac"] >= 0.99
+    assert long_audit["pep_in_frac"] == 1.0
+    assert long_audit["caca_in_frac"] == 1.0
+
 
 def test_canonicalize_structure_arm_id_and_legacy_manifest_fallback(tmp_path: Path) -> None:
     """Verify legacy arm_a..arm_e aliases map to canonical semantic IDs and legacy manifest filename loads."""
