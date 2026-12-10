@@ -4,7 +4,7 @@
 #   /bin/sh -lc 'exec bash /mnt/c20250608/liuzipeng/scripts/run_cuihu_prospective_spot_worker.sh <task_key>'
 set -uo pipefail
 
-TASK_KEY="${1:?Usage: run_cuihu_prospective_spot_worker.sh <demand_cal*|demand_blind*|supply_cal_a|supply_cal_b|supply_collapse_*|capacity_knee_*|demand_common_core_eval|demand_retrain_*|struct_div_*|m2000_multiseed*>}"
+TASK_KEY="${1:?Usage: run_cuihu_prospective_spot_worker.sh <demand_cal*|demand_blind*|supply_cal_a|supply_cal_b|supply_collapse_*|capacity_knee_*|demand_common_core_eval|demand_retrain_*|prequential_demand_*|struct_div_*|m2000_multiseed*>}"
 
 export OMP_NUM_THREADS=4
 export NCCL_IB_DISABLE=1
@@ -25,6 +25,7 @@ CODE_ROOT="${USER_ROOT}/infosd"
 [[ "${TASK_KEY}" == capacity_knee_small ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_capacity_knee_single_gpu"
 [[ "${TASK_KEY}" == demand_common_core_eval || "${TASK_KEY}" == demand_retrain_* ]] \
   && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_demand_common_core"
+[[ "${TASK_KEY}" == prequential_demand_* ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_prequential_demand_probe"
 ENV_BIN="${USER_ROOT}/envs/plm/bin"
 PYTHON_BIN="${ENV_BIN}/python"
 TORCHRUN_BIN="${ENV_BIN}/torchrun"
@@ -329,6 +330,23 @@ PY
     fi
     SUPPLY_OUT="${PROSP_ROOT}/supply_data_collapse"
     run_queue_until_drained "${SUPPLY_OUT}/supply_collapse_queue.json" "${SUPPLY_OUT}" measurement "${BUNDLE_DIR}"
+    exit $?
+    ;;
+
+  prequential_demand_*)
+    # Single-pass prequential demand probe on the fixed-D bundle. Several 8-GPU workers share one queue and one
+    # output directory through leases; a run keeps no checkpoint, so an interrupted run restarts from step 0.
+    require_eight_gpus
+    BUNDLE_DIR="$(resolve_demand_bundle_dir)"
+    if [[ -z "${BUNDLE_DIR}" ]]; then
+      echo "[ERROR] Missing fixed_d64m demand bundle_manifest.json under ${INPUTS_ROOT}" | tee -a "${RUN_LOG}"
+      exit 1
+    fi
+    PROBE_OUT="${PROSP_ROOT}/prequential_demand_probe"
+    PROBE_QUEUE="${PROBE_OUT}/prequential_demand_probe_queue.json"
+    drain_queue "${PROBE_QUEUE}" "${PROBE_OUT}" "" run_torchrun \
+      "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" run-prequential-demand-probe-worker \
+      --queue-json "${PROBE_QUEUE}" --out-dir "${PROBE_OUT}" --bundle-dir "${BUNDLE_DIR}"
     exit $?
     ;;
 
