@@ -52,7 +52,7 @@ UPLOADS_TAG = "INFOSD_UPLOADS"
 EVAL_SUBDIR = "milestone_evals"
 SUMMARY_FILENAME = "milestone_summary.json"
 JOB_PREFIX = "infosd-mseval-"
-MAX_JOB_NAME_LEN = 63
+MAX_JOB_NAME_LEN = 32  # Xirang: 4-32 characters of [a-z0-9-]
 DEFAULT_RESULTS_ROOT = REPO_ROOT / "results/flagship_sizing_and_pretraining/panmodal_flagship/milestone_evals"
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -142,12 +142,13 @@ def parse_listing(text: str) -> tuple[list[Request], list[str]]:
 
 
 def job_base_name(doc: dict) -> str:
-    """`infosd-mseval-<run digest>-<track letter>-<stem>`; the run digest keeps reruns of a stem apart."""
+    """`infosd-mseval-<run digest>-<track letter>-<token count>`; the run digest keeps reruns of a stem apart."""
     run = hashlib.sha256(str(doc["run_id"]).encode("utf-8")).hexdigest()[:6]
     track = re.sub(r"^track_([a-z])_.*$", r"\1", str(doc["track"]))
-    slug = re.sub(r"[^a-z0-9]+", "-", f"{track}-{doc['milestone_stem']}".lower()).strip("-")
+    stem = re.sub(r"^ckpt_tok_", "", str(doc["milestone_stem"]))
+    slug = re.sub(r"[^a-z0-9]+", "-", f"{track}-{stem}".lower()).strip("-")
     name = f"{JOB_PREFIX}{run}-{slug}"
-    if len(name) + len("-a99") > MAX_JOB_NAME_LEN:
+    if len(name) + len("-a9") > MAX_JOB_NAME_LEN:
         raise ValueError(f"job name {name!r} exceeds {MAX_JOB_NAME_LEN} characters")
     return name
 
@@ -318,7 +319,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--log", type=Path, required=True, help="append-only decision log (outside the repository)")
     p.add_argument("--interval", type=float, default=600.0)
     p.add_argument("--max-active", type=int, default=1, help="evaluation jobs allowed to run or queue at once")
-    p.add_argument("--max-attempts", type=int, default=2, help="jobs per request before it is only reported")
+    p.add_argument("--max-attempts", type=int, default=2, choices=range(1, 10), metavar="1..9",
+                   help="jobs per request before it is only reported")
     p.add_argument("--dry-run", action="store_true", help="discover and log only: no jobs, no staging")
     p.add_argument("--once", action="store_true", help="run a single cycle; exit 1 if it hit any error")
     return p.parse_args(argv)

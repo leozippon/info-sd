@@ -37,6 +37,7 @@ STORAGE_ROOT = "/home/dataset-assist-0/liuzipeng"
 COMPUTE = str(Path.home() / "compute/bin/compute")
 TEMPLATE = Path(__file__).with_name("flagship_job_template.json")
 SAFE_VALUE = re.compile(r"^[A-Za-z0-9_.:/@+=,-]+$")
+JOB_NAME = re.compile(r"^[a-z][a-z0-9-]{2,30}[a-z0-9]$")  # Xirang accepts 4-32 characters of [a-z0-9-]
 TRAINING_SPEC_KEYS = ("nnodes", "track", "run_dir", "index_dir", "shard_root", "sizing_json")
 EVAL_SPEC_KEYS = ("nnodes", "run_dir", "milestone_eval")
 # Queue node types: 8 x A100 (training) and 4 x A100 (milestone evaluation; fits the CPU quota left by training)
@@ -130,6 +131,8 @@ def render_job_body(*, name: str, description: str, nodes: int, gpus_per_node: i
 def submit_job(*, name: str, spec_path: Path, bundle: str, hub: tuple[str, str], description: str,
                dry_run: bool = False) -> dict:
     """Upload the launch spec to `<run_dir>/launch_spec.json` and create the job; return a secret-free summary."""
+    if not JOB_NAME.match(name):
+        raise SystemExit(f"job name {name!r} must be 4-32 characters of [a-z0-9-], starting with a letter")
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
     validate_spec(spec)
     spec_rel = f"{spec['run_dir']}/launch_spec.json"
@@ -143,6 +146,8 @@ def submit_job(*, name: str, spec_path: Path, bundle: str, hub: tuple[str, str],
     if dry_run:
         body["nodeConfigs"][0]["startCommand"] = "<rendered at submission; contains the hub address and token>"
         return body
+    remote_dir = f"{STORAGE_ROOT}/{spec['run_dir']}"  # `compute xirang copy` needs the directory to exist
+    subprocess.run([COMPUTE, "xirang", "ssh", "mkdir", "-p", remote_dir], check=True, capture_output=True)
     subprocess.run(
         [COMPUTE, "xirang", "copy", str(Path(spec_path).resolve()), f"{STORAGE_ROOT}/{spec_rel}"],
         check=True, capture_output=True,
