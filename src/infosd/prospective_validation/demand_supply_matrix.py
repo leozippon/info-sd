@@ -5322,10 +5322,9 @@ def queue_demand_calibration_specs(
     eval_draws: int = DEFAULT_EVAL_DRAWS,
     eval_max_sequences: int | None = None,
     max_allowed_calibration_m: int = 2048,
-    max_allowed_stage1_m: int | None = None,
 ) -> dict[str, Any]:
     """Generate demand calibration queue (`M in {512, 1024, 2048}` ONLY; hard error if any `M > 2048`)."""
-    eff_max_m = int(max_allowed_stage1_m) if max_allowed_stage1_m is not None else int(max_allowed_calibration_m)
+    eff_max_m = int(max_allowed_calibration_m)
     m_list = [int(m) for m in calibration_m_tiers]
     for m_val in m_list:
         if m_val > eff_max_m:

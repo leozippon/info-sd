@@ -194,8 +194,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p_q1.add_argument(
         "--max-allowed-calibration-m",
-        "--max-allowed-stage1-m",
-        dest="max_allowed_calibration_m",
         type=int,
         default=2048,
     )
