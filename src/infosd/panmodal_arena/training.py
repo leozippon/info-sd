@@ -10,7 +10,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import signal
 import threading
 import time
@@ -60,7 +59,6 @@ from .evaluation import (
 )
 from .models import (
     PanModalArenaModel,
-    SE3FlashFlowHead,
     count_arena_parameters,
     extract_doc_spans_from_doc_ids,
 )
@@ -75,10 +73,7 @@ from .spec import (
     PAD_Z_ID,
     Z_VOCAB_SIZE,
     assert_no_forbidden_infra_strings,
-    resolve_flash_looped_partition,
 )
-
-_BLOCK_RE = re.compile(r"(?:^|\.)blocks\.(\d+)\.")
 
 
 def _now_utc_iso() -> str:
@@ -138,14 +133,11 @@ def _is_muon_eligible_arena_param(name: str, param: nn.Parameter) -> bool:
         "lookup",
         "attnres_queries",
         "attnres_gates",
-        "loop_step_emb",
-        "loop_pass_scale",
         "router",
         "experts.",
         "lm_head",
         "compound_head",
         "z1_head",
-        "flow_head",
         "aux_head",
         "final_burial_head",
         "se3_reader",
@@ -173,7 +165,7 @@ def build_arena_optimizer(
     if engram_weight_decay is None or float(engram_weight_decay) < 0.0:
         eff_engram_wd = (
             0.01
-            if ((spec.is_bifurcated_flash2_isd_candidate or spec.is_champion_fusion_isd_candidate) and spec.uses_engram)
+            if (spec.is_champion_fusion_isd_candidate and spec.uses_engram)
             else 0.0
         )
     else:
@@ -181,16 +173,8 @@ def build_arena_optimizer(
 
     width_scale = min(1.0, math.sqrt(512.0 / float(max(1, spec.d_model))))
     eff_muon_lr = float(muon_lr) * width_scale
-    if spec.uses_flash_looped_core and spec.k_loop > 1:
-        stem_l, core_l, _ = resolve_flash_looped_partition(spec.n_layers)
-        core_range = (stem_l, stem_l + core_l)
-        eff_muon_core_lr = eff_muon_lr / math.sqrt(float(spec.k_loop))
-    else:
-        core_range = (0, 0)
-        eff_muon_core_lr = eff_muon_lr
 
     muon_stem: list[nn.Parameter] = []
-    muon_core: list[nn.Parameter] = []
     engram_tables: list[nn.Parameter] = []
     adamw_decay: list[nn.Parameter] = []
     adamw_no_decay: list[nn.Parameter] = []
@@ -200,12 +184,8 @@ def build_arena_optimizer(
         "bias",
         "attnres_queries",
         "attnres_gates",
-        "loop_step_emb",
-        "loop_pass_scale",
         "router",
         "gate",
-        "ada_mod",
-        "final_ada",
         "hom_role_emb",
     )
 
@@ -217,25 +197,21 @@ def build_arena_optimizer(
         if "engram_embed" in lname:
             engram_tables.append(p)
         elif opt_key == "muon" and _is_muon_eligible_arena_param(name, p):
-            m = _BLOCK_RE.search(name)
-            if m is not None and core_range[0] <= int(m.group(1)) < core_range[1]:
-                muon_core.append(p)
-            else:
-                muon_stem.append(p)
+            muon_stem.append(p)
         elif p.ndim >= 2 and (is_ff_gate_weight or not any(tok in lname for tok in no_decay_tokens)):
             adamw_decay.append(p)
         else:
             adamw_no_decay.append(p)
 
-    eff_engram_lr = float(peak_lr) * (2.5 if spec.is_legacy_flash2_isd_candidate else 1.0)
+    eff_engram_lr = float(peak_lr)
     summary = {
         "optimizer": opt_key,
         "peak_adamw_lr": float(peak_lr),
         "eff_engram_lr": round(eff_engram_lr, 7),
         "eff_engram_weight_decay": round(eff_engram_wd, 6),
         "eff_muon_lr": round(eff_muon_lr, 7),
-        "eff_muon_core_lr": round(eff_muon_core_lr, 7),
-        "n_params_muon": int(sum(p.numel() for p in muon_stem) + sum(p.numel() for p in muon_core)),
+        "eff_muon_core_lr": round(eff_muon_lr, 7),  # receipt field; no active family has a looped core
+        "n_params_muon": int(sum(p.numel() for p in muon_stem)),
         "n_params_engram_adamw": int(sum(p.numel() for p in engram_tables)),
         "n_params_adamw_decay": int(sum(p.numel() for p in adamw_decay)),
         "n_params_adamw_no_decay": int(sum(p.numel() for p in adamw_no_decay)),
@@ -243,7 +219,7 @@ def build_arena_optimizer(
 
     if opt_key == "adamw":
         groups: list[dict[str, Any]] = []
-        all_decay = muon_stem + muon_core + adamw_decay
+        all_decay = muon_stem + adamw_decay
         if all_decay:
             groups.append({"params": all_decay, "weight_decay": float(weight_decay), "peak_lr": float(peak_lr)})
         if engram_tables:
@@ -276,19 +252,6 @@ def build_arena_optimizer(
                 "use_muon": True,
                 "lr": eff_muon_lr,
                 "peak_lr": eff_muon_lr,
-                "momentum": DEFAULT_MUON_MOMENTUM,
-                "nesterov": True,
-                "ns_steps": DEFAULT_MUON_NS_STEPS,
-                "weight_decay": float(weight_decay),
-            }
-        )
-    if muon_core:
-        groups.append(
-            {
-                "params": muon_core,
-                "use_muon": True,
-                "lr": eff_muon_core_lr,
-                "peak_lr": eff_muon_core_lr,
                 "momentum": DEFAULT_MUON_MOMENTUM,
                 "nesterov": True,
                 "ns_steps": DEFAULT_MUON_NS_STEPS,
@@ -588,12 +551,10 @@ def compute_arena_training_loss(
         if in_cooldown is None
         else (bool(in_cooldown) and (eff_lr_scale < 0.999))
     )
-    if spec.is_cd_bifurcated_flash2_isd_candidate or spec.is_champion_fusion_isd_candidate:
+    if spec.is_champion_fusion_isd_candidate:
         aux_scale = (eff_lr_scale * eff_lr_scale) if eff_in_cooldown else 1.0
-        flow_trunk_alpha = 0.05 * aux_scale
     else:
         aux_scale = 1.0
-        flow_trunk_alpha = 0.05
 
     inp_aa, seq_loss_mask, mask_rates = sample_masked_sequence_batch(
         targets_aa,
@@ -650,8 +611,6 @@ def compute_arena_training_loss(
         else coords_xyz
     )
 
-    flash_flow_loss: torch.Tensor | None = None
-    flash_flow_val: float = 0.0
     aux_h_mid: torch.Tensor | None = None
     aux_h_final: torch.Tensor | None = None
     aux_ca: torch.Tensor | None = None
@@ -696,49 +655,6 @@ def compute_arena_training_loss(
                 aux_ca = ca_for_targets
                 aux_has_gt_3d = out.has_gt_3d
                 aux_act_3d = out.active_3d_input
-
-        # Execute SE3FlashFlowHead inside BF16 autocast so its denoiser blocks hit 100% Native BF16 FlashAttention-2
-        # (95%-detached bifurcated 0.05*h_mid + 0.45*h_mid.detach() + 0.50*h_final.detach() for Round-3 candidates).
-        if (
-            spec.uses_flash_flow_head
-            and isinstance(raw.flow_head, SE3FlashFlowHead)
-            and raw.aux_head is not None
-            and ca_for_targets is not None
-            and out.has_gt_3d is not None
-            and out.active_3d_input is not None
-        ):
-            if aux_ca is None or aux_h_final is None or aux_has_gt_3d is None or aux_act_3d is None:
-                flash_flow_loss = out.h_final.float().sum() * 0.0
-                flash_flow_val = 0.0
-            else:
-                h_aux_cond = (
-                    aux_h_mid
-                    if (
-                        (spec.is_bifurcated_flash2_isd_candidate or spec.is_champion_fusion_isd_candidate)
-                        and aux_h_mid is not None
-                    )
-                    else aux_h_final
-                )
-                if spec.is_cd_bifurcated_flash2_isd_candidate and aux_h_mid is not None:
-                    alpha_f = max(0.0, min(1.0, float(flow_trunk_alpha)))
-                    h_flow_in = (
-                        aux_h_mid.detach()
-                        if alpha_f <= 0.0
-                        else (alpha_f * aux_h_mid + (1.0 - alpha_f) * aux_h_mid.detach())
-                    )
-                elif spec.is_bifurcated_flash2_isd_candidate and aux_h_mid is not None:
-                    h_flow_in = 0.05 * aux_h_mid + 0.45 * aux_h_mid.detach() + 0.50 * aux_h_final.detach()
-                else:
-                    h_flow_in = aux_h_final
-                cf_raw = raw.aux_head.extract_contact_factors(h_aux_cond.detach())
-                cf_det = cf_raw.detach() if spec.is_cd_bifurcated_flash2_isd_candidate else cf_raw
-                flash_flow_loss, flash_flow_val = raw.flow_head.compute_loss(
-                    h_flow_in,
-                    aux_ca,
-                    has_gt_3d=aux_has_gt_3d,
-                    active_3d_input=aux_act_3d,
-                    contact_factors=cf_det,
-                )
 
     # Exact float32 loss computation
     amp_dev = "cuda" if dev.type == "cuda" else "cpu"
@@ -813,7 +729,7 @@ def compute_arena_training_loss(
                         "burial_l1": 0.0,
                         "final_burial_l1": 0.0,
                     }
-                elif raw.flow_head is None:
+                else:
                     assert aux_h_mid is not None and raw.final_burial_head is not None
                     c_loss, b_loss, b_loss_final, aux_m = raw.aux_head.compute_bifurcated_loss(
                         aux_h_mid,
@@ -824,33 +740,6 @@ def compute_arena_training_loss(
                         supervise_res_mask=(~aux_act_3d),
                         long_range_emphasis=True,
                     )
-                else:
-                    assert flash_flow_loss is not None
-                    flow_loss = flash_flow_loss
-                    flow_val = flash_flow_val
-                    if (
-                        spec.is_bifurcated_flash2_isd_candidate
-                        and aux_h_mid is not None
-                        and raw.final_burial_head is not None
-                    ):
-                        c_loss, b_loss, b_loss_final, aux_m = raw.aux_head.compute_bifurcated_loss(
-                            aux_h_mid,
-                            aux_h_final,
-                            raw.final_burial_head,
-                            aux_ca,
-                            aux_has_gt_3d,
-                            supervise_res_mask=(~aux_act_3d),
-                            long_range_emphasis=True,
-                        )
-                    else:
-                        # Legacy Round-2 1.0x undamped biophysical aux gradients on out.h_final
-                        c_loss, b_loss, aux_m = raw.aux_head.compute_loss(
-                            aux_h_final,
-                            aux_ca,
-                            aux_has_gt_3d,
-                            supervise_res_mask=(~aux_act_3d),
-                            long_range_emphasis=True,
-                        )
                 total_loss = (
                     total_loss
                     + float(spec.lambda_flow) * flow_loss
@@ -1485,24 +1374,6 @@ def execute_arena_run(
                     z1_t: torch.Tensor | None = None
                     hom_ids_t: torch.Tensor | None = None
                     hom_val_t: torch.Tensor | None = None
-                    hom_pre_sampled = False
-
-                    flash_k_keep: int | None = None
-                    if (
-                        homolog_bank is not None
-                        and run_spec.model_spec.uses_flash_cross_homolog
-                        and not (
-                            run_spec.model_spec.is_bifurcated_flash2_isd_candidate
-                            or run_spec.model_spec.is_champion_fusion_isd_candidate
-                        )
-                    ):
-                        hom_pre_sampled = True
-                        p_h_drop = float(run_spec.model_spec.p_homolog_drop)
-                        step_rng = np.random.Generator(
-                            np.random.PCG64([int(run_spec.seed), int(epoch), int(global_step), int(acc_i), 0x7F4A7C15])
-                        )
-                        if float(step_rng.random()) >= p_h_drop:
-                            flash_k_keep = int(step_rng.integers(1, max(1, int(run_spec.model_spec.max_homologs)) + 1))
 
                     if run_spec.pool_type == "pure_random":
                         assert pr_seqs_cached is not None
@@ -1526,7 +1397,7 @@ def execute_arena_run(
                             z1_t = torch.from_numpy(np.asarray(syn_slice.z1[my_idxs], dtype=np.int64)).to(
                                 device=ctx.device, dtype=torch.long
                             )
-                        if homolog_bank is not None and ((not hom_pre_sampled) or (flash_k_keep is not None)):
+                        if homolog_bank is not None:
                             fids = [int(syn_slice.family_ids[int(i)]) for i in my_idxs.tolist()]
                             hom_ids_t, hom_val_t = homolog_bank.retrieve_batch(
                                 fids,
@@ -1535,7 +1406,6 @@ def execute_arena_run(
                                 exclude_bank_indices=my_idxs.tolist(),
                                 exclude_sequences=seqs_np,
                                 canonical_item_ids=(my_idxs + global_step * 13).tolist(),
-                                k_homologs=flash_k_keep,
                                 seed=run_spec.seed + epoch,
                             )
                     else:
@@ -1550,7 +1420,7 @@ def execute_arena_run(
                             coords_t, z1_t = nat_struct_helper.collate_batch(
                                 my_idxs, padded_t, ctx.device, need_z1=need_discrete_z1
                             )
-                        if homolog_bank is not None and ((not hom_pre_sampled) or (flash_k_keep is not None)):
+                        if homolog_bank is not None:
                             gks = [nat_cath_h[int(i)] for i in my_idxs.tolist()]
                             excl_nat_seqs = [tok_np[r_i, :ln] for r_i, ln in enumerate(nat_lens)]
                             hom_ids_t, hom_val_t = homolog_bank.retrieve_batch(
@@ -1560,7 +1430,6 @@ def execute_arena_run(
                                 exclude_bank_indices=my_idxs.tolist(),
                                 exclude_sequences=excl_nat_seqs,
                                 canonical_item_ids=(my_idxs + global_step * 13).tolist(),
-                                k_homologs=flash_k_keep,
                                 seed=run_spec.seed + epoch,
                             )
 
@@ -1580,7 +1449,6 @@ def execute_arena_run(
                             z1_targets=z1_t,
                             homolog_ids=hom_ids_t,
                             homolog_valid=hom_val_t,
-                            homolog_pre_sampled=hom_pre_sampled,
                             lr_scale=lr_scale,
                             in_cooldown=step_in_cooldown,
                             precision=run_spec.precision,

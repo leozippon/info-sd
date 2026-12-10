@@ -42,7 +42,7 @@ from src.infosd.epistasis_specialization import (  # noqa: E402
     run_epistasis_training,
 )
 from src.infosd.panmodal_arena.spec import (  # noqa: E402
-    ALL_ARENA_FAMILIES,
+    ALL_ACTIVE_ARENA_FAMILIES,
     build_toy_arena_spec,
     slugify_token,
     solve_arena_scale,
@@ -79,7 +79,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--arch-family",
         type=str,
         default="isd_champion_moe_attnres_se3",
-        help=f"PanModalArena architecture family (e.g. one of {ALL_ARENA_FAMILIES[:7]}).",
+        help=f"PanModalArena architecture family (e.g. one of {ALL_ACTIVE_ARENA_FAMILIES[:7]}).",
     )
     p.add_argument(
         "--scale-tier",

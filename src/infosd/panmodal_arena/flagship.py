@@ -399,13 +399,7 @@ class FlagshipConfig:
         if float(self.engram_weight_decay) < 0.0:
             default_ewd = (
                 0.01
-                if (
-                    (
-                        self.model_spec.is_bifurcated_flash2_isd_candidate
-                        or self.model_spec.is_champion_fusion_isd_candidate
-                    )
-                    and self.model_spec.uses_engram
-                )
+                if (self.model_spec.is_champion_fusion_isd_candidate and self.model_spec.uses_engram)
                 else 0.0
             )
             object.__setattr__(self, "engram_weight_decay", default_ewd)
@@ -734,7 +728,6 @@ def retrieve_megacorpus_step_homologs(
     doc_spans: Sequence[tuple[int, int, int]] | None = None,
     max_seq_len: int = 1024,
     max_homologs: int,
-    k_homologs: int | None,
     homolog_mode: str,
     bundle_u32_homolog_bank: FamilyHomologBank | None,
     global_step: int,
@@ -745,7 +738,7 @@ def retrieve_megacorpus_step_homologs(
     """Stateless, Spot-resume-deterministic superfamily homolog retrieval for an unpacked or packed micro-batch."""
     if homolog_mode == "none":
         return None, None
-    k_use = int(k_homologs if k_homologs is not None else max_homologs)
+    k_use = int(max_homologs)
     if k_use <= 0:
         return None, None
 
@@ -1892,39 +1885,23 @@ def execute_flagship_run(
 
                 hom_ids_t: torch.Tensor | None = None
                 hom_val_t: torch.Tensor | None = None
-                hom_pre_sampled = False
-                flash_k_keep: int | None = None
                 if config.model_spec.supports_homolog_conditioning and config.homolog_mode != "none":
-                    if config.model_spec.uses_flash_cross_homolog and not (
-                        config.model_spec.is_bifurcated_flash2_isd_candidate
-                        or config.model_spec.is_champion_fusion_isd_candidate
-                    ):
-                        hom_pre_sampled = True
-                        step_rng = np.random.Generator(
-                            np.random.PCG64([int(config.seed), int(next_global_step), int(acc_i), 0x7F4A7C15])
-                        )
-                        if float(step_rng.random()) >= float(config.model_spec.p_homolog_drop):
-                            flash_k_keep = int(
-                                step_rng.integers(1, max(1, int(config.model_spec.max_homologs)) + 1)
-                            )
-                    if (not hom_pre_sampled) or (flash_k_keep is not None):
-                        hom_ids_t, hom_val_t = retrieve_megacorpus_step_homologs(
-                            dataset,
-                            mb_item_ids,
-                            batch_cpu["targets_aa"],
-                            batch_cpu["valid_mask"],
-                            batch_cpu["family_ids"],
-                            doc_spans=doc_spans_mb,
-                            max_seq_len=int(config.model_spec.max_seq_len),
-                            max_homologs=config.model_spec.max_homologs,
-                            k_homologs=flash_k_keep,
-                            homolog_mode=config.homolog_mode,
-                            bundle_u32_homolog_bank=bundle_u32_homolog_bank,
-                            global_step=next_global_step,
-                            acc_i=acc_i,
-                            seed=config.seed,
-                            device=ctx.device,
-                        )
+                    hom_ids_t, hom_val_t = retrieve_megacorpus_step_homologs(
+                        dataset,
+                        mb_item_ids,
+                        batch_cpu["targets_aa"],
+                        batch_cpu["valid_mask"],
+                        batch_cpu["family_ids"],
+                        doc_spans=doc_spans_mb,
+                        max_seq_len=int(config.model_spec.max_seq_len),
+                        max_homologs=config.model_spec.max_homologs,
+                        homolog_mode=config.homolog_mode,
+                        bundle_u32_homolog_bank=bundle_u32_homolog_bank,
+                        global_step=next_global_step,
+                        acc_i=acc_i,
+                        seed=config.seed,
+                        device=ctx.device,
+                    )
 
                 micro_weight = (float(mb_real_toks) * float(ctx.world_size)) / float(step_tokens_global)
                 sync_ctx = (
@@ -1943,7 +1920,6 @@ def execute_flagship_run(
                         z1_targets=z1_t,
                         homolog_ids=hom_ids_t,
                         homolog_valid=hom_val_t,
-                        homolog_pre_sampled=hom_pre_sampled,
                         doc_ids=doc_ids_t,
                         pos_ids=pos_ids_t,
                         doc_spans=doc_spans_mb,

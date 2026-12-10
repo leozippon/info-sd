@@ -48,7 +48,6 @@ from ..panmodal_arena.models import (
     BatchedSparseTop2MoEFFN,
     PanModalArenaModel,
     SparseTop2MoEFFN,
-    build_canonical_se3_flow_targets,
 )
 from ..panmodal_arena.spec import (
     AA20,
@@ -1281,7 +1280,7 @@ def compute_epistasis_step_loss(
     )
     if bool(cfg.preserve_full_aux_geom):
         aux_scale = 1.0
-    elif spec.is_cd_bifurcated_flash2_isd_candidate or spec.is_champion_fusion_isd_candidate:
+    elif spec.is_champion_fusion_isd_candidate:
         aux_scale = (eff_lr_scale * eff_lr_scale) if eff_in_cooldown else 1.0
     else:
         aux_scale = 1.0
@@ -1300,60 +1299,25 @@ def compute_epistasis_step_loss(
         )
         sup_pure_mask = (~out.active_3d_input) if out.active_3d_input is not None else valid_mask
         if bool((has_gt_3d & sup_pure_mask).any().item()):
-            if raw_model.final_burial_head is not None and out.h_mid is not None:
-                c_loss, bur_mid, bur_fin, aux_m = raw_model.aux_head.compute_bifurcated_loss(
-                    out.h_mid,
-                    out.h_final,
-                    raw_model.final_burial_head,
-                    gt_ca,
-                    has_gt_3d,
-                    supervise_res_mask=sup_pure_mask,
-                    long_range_emphasis=True,
-                )
-                geom_loss = aux_scale * (
-                    float(spec.lambda_contact) * c_loss
-                    + float(spec.lambda_burial) * bur_mid
-                    + float(spec.lambda_final_burial) * bur_fin
-                )
-            else:
-                h_aux = raw_model.get_aux_conditioning(out)
-                c_loss, bur_loss, aux_m = raw_model.aux_head.compute_loss(
-                    h_aux,
-                    gt_ca,
-                    has_gt_3d,
-                    supervise_res_mask=sup_pure_mask,
-                )
-                geom_loss = aux_scale * (
-                    float(spec.lambda_contact) * c_loss + float(spec.lambda_burial) * bur_loss
-                )
+            assert raw_model.final_burial_head is not None and out.h_mid is not None
+            c_loss, bur_mid, bur_fin, aux_m = raw_model.aux_head.compute_bifurcated_loss(
+                out.h_mid,
+                out.h_final,
+                raw_model.final_burial_head,
+                gt_ca,
+                has_gt_3d,
+                supervise_res_mask=sup_pure_mask,
+                long_range_emphasis=True,
+            )
+            geom_loss = aux_scale * (
+                float(spec.lambda_contact) * c_loss
+                + float(spec.lambda_burial) * bur_mid
+                + float(spec.lambda_final_burial) * bur_fin
+            )
             total_loss = total_loss + geom_loss
             metrics.update(aux_m)
             metrics["aux_geom_loss"] = float(geom_loss.detach().item())
             metrics["aux_cooldown_scale"] = float(aux_scale)
-
-    if (
-        raw_model.flow_head is not None
-        and gt_ca is not None
-        and float(spec.lambda_flow) > 0.0
-    ):
-        has_gt_3d = valid_mask.to(torch.bool) & torch.isfinite(gt_ca).all(dim=-1)
-        row_3d_ok = has_gt_3d.sum(dim=1) >= 8
-        if bool(row_3d_ok.any().item()):
-            y1 = build_canonical_se3_flow_targets(gt_ca, has_gt_3d)
-            t_u = torch.rand((gt_ca.shape[0],), dtype=torch.float32, device=dev)
-            h_fl = raw_model.get_flow_conditioning(out, for_training=True)
-            assert raw_model.aux_head is not None
-            c_fac = raw_model.aux_head.extract_contact_factors(raw_model.get_aux_conditioning(out).detach())
-            v_pred, v_tgt = raw_model.flow_head.forward_velocity_loss_tensors(
-                h_fl, y1, t_u, has_gt_3d, contact_factors=c_fac
-            )
-            sup_fl = has_gt_3d & row_3d_ok.unsqueeze(1)
-            mse_fl = ((v_pred.float() - v_tgt.float()) ** 2).mean(dim=-1)
-            fl_loss = torch.where(sup_fl, mse_fl, torch.zeros_like(mse_fl)).sum() / sup_fl.sum().to(
-                torch.float32
-            ).clamp(min=1.0)
-            total_loss = total_loss + float(spec.lambda_flow) * fl_loss
-            metrics["flow_mse"] = float(fl_loss.detach().item())
 
     # Inherited MoE router z-loss + load-balancing loss
     if out.moe_aux_loss is not None:

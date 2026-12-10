@@ -160,13 +160,7 @@ class EpistasisRunSpec:
         if float(self.engram_weight_decay) < 0.0:
             default_ewd = (
                 0.01
-                if (
-                    (
-                        self.model_spec.is_bifurcated_flash2_isd_candidate
-                        or self.model_spec.is_champion_fusion_isd_candidate
-                    )
-                    and self.model_spec.uses_engram
-                )
+                if (self.model_spec.is_champion_fusion_isd_candidate and self.model_spec.uses_engram)
                 else 0.0
             )
             object.__setattr__(self, "engram_weight_decay", default_ewd)
@@ -454,8 +448,6 @@ def _is_muon_eligible_param(name: str, param: nn.Parameter) -> bool:
         "lookup",
         "attnres_queries",
         "attnres_gates",
-        "loop_step_emb",
-        "loop_pass_scale",
         "router",
         "experts.",
         "expert_w12",
@@ -463,7 +455,6 @@ def _is_muon_eligible_param(name: str, param: nn.Parameter) -> bool:
         "lm_head",
         "compound_head",
         "z1_head",
-        "flow_head",
         "aux_head",
         "final_burial_head",
         "se3_reader",
@@ -506,7 +497,7 @@ def build_epistasis_optimizer(
             muon_params.append(param)
         elif param.ndim >= 2 and not any(
             tok in lname
-            for tok in ("router", "attnres_", "loop_step", "loop_pass_scale", "hom_role_emb")
+            for tok in ("router", "attnres_", "hom_role_emb")
         ):
             adamw_decay.append(param)
         else:

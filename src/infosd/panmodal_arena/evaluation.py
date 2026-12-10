@@ -13,11 +13,10 @@ Implements 100% all-rank parallel evaluation built on `src.infosd.distributed_ev
      - Downstream & Depth Erasure: Zero-shot `ddG` Spearman (`seen_family` & `unseen_family`),
        `|i-j| >= 24` unseen-fold contact `AUROC` & `P@L` (linear-probe & zero-shot),
        layerwise `burial R^2` across `stem / loop1 / loop2 / final` (`peak_burial_r2`, `final_burial_r2`,
-       `erasure_drop`), 3-hop circuit probe accuracy, and 16-step Euler Flow Matching 3D pairwise-distance
-       reconstruction `R^2` & Kabsch RMSD on held-out `unseen_family`.
+       `erasure_drop`), and 3-hop circuit probe accuracy on held-out `unseen_family`.
   3. Natural Pan-Modal Subsets (`M in {500, 1000, 2000}` via `NaturalBundle`):
      3-tier holdout calibration, `b_ext_3d_cal` / `b_ext_homolog_cal`, MegaScale `ddG`, unseen-fold
-     contacts `AUROC` & `P@L`, layerwise `burial R^2` erasure, and 16-step Euler Flow 3D reconstruction.
+     contacts `AUROC` & `P@L`, and layerwise `burial R^2` erasure.
 """
 from __future__ import annotations
 
@@ -49,10 +48,9 @@ from ..synthetic_pool.dataset import PureRandomMultiTrackDataset, SyntheticPoolS
 from ..synthetic_pool.evaluation import (
     SyntheticEvalSuite,
     binary_auroc,
-    pearson_corr,
     spearman_corr,
 )
-from .models import PanModalArenaModel, SE3FlashFlowHead, count_arena_parameters
+from .models import PanModalArenaModel, count_arena_parameters
 from .spec import (
     AA_TO_ID,
     DEFAULT_HOMOLOG_K,
@@ -982,7 +980,7 @@ def _eval_bits_at_temperature_ddp(
 
 
 # --------------------------------------------------------------------------- #
-# 3. Synthetic Downstream: Zero-Shot ddG, Contact P@L, Layerwise Burial, Flow 3D
+# 3. Synthetic Downstream: Zero-Shot ddG, Contact P@L, Layerwise Burial
 # --------------------------------------------------------------------------- #
 
 
@@ -1042,25 +1040,6 @@ def evaluate_synthetic_ddg_ddp(
     gathered = gather_indexed_objects(local_scores)
     pred_flat = np.asarray([sc for _, sc in gathered], dtype=np.float64).reshape(n_wt, n_mut)
     return suite.evaluate_ddg_predictions(pred_flat, split=split)
-
-
-def kabsch_rmsd_angstrom(pred_xyz: np.ndarray, true_xyz: np.ndarray, valid_mask: np.ndarray) -> float:
-    """Compute exact optimal rigid-body SO(3) Kabsch-superimposed C_alpha RMSD in Angstroms."""
-    m = np.asarray(valid_mask, dtype=bool)
-    p = np.asarray(pred_xyz, dtype=np.float64)[m]
-    q = np.asarray(true_xyz, dtype=np.float64)[m]
-    if p.shape[0] < 4 or not (np.isfinite(p).all() and np.isfinite(q).all()):
-        return float("nan")
-    p_c = p - p.mean(axis=0, keepdims=True)
-    q_c = q - q.mean(axis=0, keepdims=True)
-    cov = p_c.T @ q_c
-    u, _, vt = np.linalg.svd(cov)
-    det_sign = 1.0 if float(np.linalg.det(u @ vt)) >= 0.0 else -1.0
-    d_mat = np.diag([1.0, 1.0, det_sign])
-    r_opt = u @ d_mat @ vt
-    aligned = p_c @ r_opt
-    sq_dist = np.sum((aligned - q_c) ** 2, axis=-1)
-    return float(math.sqrt(float(np.mean(sq_dist))))
 
 
 def _fit_contact_ridge_weights(
@@ -1143,10 +1122,8 @@ def evaluate_synthetic_probes_contacts_and_flow_ddp(
     *,
     batch_size: int = 64,
     precision: str = "bf16",
-    flow_steps: int = 16,
-    eval_seed: int = 20261207,
 ) -> dict[str, Any]:
-    """Single-pass DDP extraction of 4 depth taps, unseen-fold contact P@L, 3-hop, and 16-step Euler Flow 3D."""
+    """Single-pass DDP extraction of 4 depth taps, unseen-fold contact P@L, and 3-hop probes."""
     device = next(raw_model.parameters()).device
     ctx = resolve_eval_dist_context()
     ac_ctx = _eval_autocast(device, precision)
@@ -1158,9 +1135,6 @@ def evaluate_synthetic_probes_contacts_and_flow_ddp(
 
     local_taps: list[tuple[int, np.ndarray]] = []
     local_zs_contacts: list[tuple[int, np.ndarray]] = []
-    local_flow_stats: list[tuple[int, tuple[float, float, float]]] = []
-
-    ii_f, jj_f = np.triu_indices(seq_len, k=6)
 
     for cb in my_batches:
         idxs = cb.indices
@@ -1200,47 +1174,15 @@ def evaluate_synthetic_probes_contacts_and_flow_ddp(
             local_taps.append((int(s_idx), ordered_4[b_i]))
 
         # Zero-shot contact map predictions
-        c_logits_flow: torch.Tensor | None = None
-        c_factors_flow: torch.Tensor | None = None
         if raw_model.aux_head is not None:
             h_aux_eval = raw_model.get_aux_conditioning(out).detach()
-            c_logits_flow = raw_model.aux_head.predict_contact_logits(h_aux_eval)
-            if isinstance(raw_model.flow_head, SE3FlashFlowHead):
-                with ac_ctx:
-                    c_factors_flow = raw_model.aux_head.extract_contact_factors(h_aux_eval)
-            zs_mat = c_logits_flow.detach().cpu().numpy().astype(np.float16)
+            c_logits = raw_model.aux_head.predict_contact_logits(h_aux_eval)
+            zs_mat = c_logits.detach().cpu().numpy().astype(np.float16)
             for b_i, s_idx in enumerate(idxs.tolist()):
                 local_zs_contacts.append((int(s_idx), zs_mat[b_i]))
         else:
             for b_i, s_idx in enumerate(idxs.tolist()):
                 local_zs_contacts.append((int(s_idx), _apc_cosine_contact_matrix(h_fin_np[b_i]).astype(np.float16)))
-
-        # 16-step Euler Flow Matching 3D reconstruction on Pure-Sequence trunk states (0% input coords!)
-        if raw_model.flow_head is not None and view_unseen_fold.x_cont is not None:
-            h_flow_eval = raw_model.get_flow_conditioning(out, for_training=False)
-            with ac_ctx:
-                xyz_pred_t, _ = raw_model.flow_head.sample_euler_3d(
-                    h_flow_eval,
-                    valid_t,
-                    contact_factors=c_factors_flow,
-                    sequence_indices=idxs.tolist(),
-                    n_steps=flow_steps,
-                    seed=eval_seed,
-                )
-            xyz_pred_np = xyz_pred_t.detach().cpu().numpy()
-            xyz_true_np = np.asarray(view_unseen_fold.x_cont[idxs, :, :3], dtype=np.float64)
-            v_ones = np.ones(seq_len, dtype=bool)
-            for b_i, s_idx in enumerate(idxs.tolist()):
-                xp = xyz_pred_np[b_i].astype(np.float64)
-                xt = xyz_true_np[b_i]
-                dp = np.linalg.norm(xp[ii_f] - xp[jj_f], axis=-1)
-                dt = np.linalg.norm(xt[ii_f] - xt[jj_f], axis=-1)
-                ss_res = float(np.sum((dt - dp) ** 2))
-                ss_tot = float(np.sum((dt - dt.mean()) ** 2)) + 1.0e-12
-                r2_d = 1.0 - ss_res / ss_tot
-                r_d = pearson_corr(dp, dt)
-                rmsd_v = kabsch_rmsd_angstrom(xp, xt, v_ones)
-                local_flow_stats.append((int(s_idx), (float(r2_d), float(r_d), float(rmsd_v))))
 
     gathered_taps = gather_indexed_objects(local_taps)
     # Shape: [4, N_seq, L, d]
@@ -1315,23 +1257,6 @@ def evaluate_synthetic_probes_contacts_and_flow_ddp(
         zs_aurocs.append(auc_zs)
         zs_p_at_ls.append(pl_zs)
 
-    flow_summary: dict[str, float | None] = {
-        "flow_pairwise_dist_r2": None,
-        "flow_pairwise_dist_pearson_r": None,
-        "flow_kabsch_rmsd_angstrom": None,
-    }
-    if raw_model.flow_head is not None:
-        g_flow = gather_indexed_objects(local_flow_stats)
-        if g_flow:
-            r2_vals = [v[0] for _, v in g_flow if math.isfinite(v[0])]
-            r_vals = [v[1] for _, v in g_flow if math.isfinite(v[1])]
-            rmsd_vals = [v[2] for _, v in g_flow if math.isfinite(v[2])]
-            flow_summary = {
-                "flow_pairwise_dist_r2": float(np.mean(r2_vals)) if r2_vals else 0.0,
-                "flow_pairwise_dist_pearson_r": float(np.mean(r_vals)) if r_vals else 0.0,
-                "flow_kabsch_rmsd_angstrom": float(np.mean(rmsd_vals)) if rmsd_vals else None,
-            }
-
     return {
         "burial_r2_by_tap": burial_by_tap,
         "peak_burial_r2": float(peak_burial),
@@ -1347,7 +1272,10 @@ def evaluate_synthetic_probes_contacts_and_flow_ddp(
         "lr_contact_p_at_l5": float(np.mean(lr_p_at_l5s)) if lr_p_at_l5s else 0.0,
         "zero_shot_contact_auroc": float(np.mean(zs_aurocs)) if zs_aurocs else 0.5,
         "zero_shot_contact_p_at_l": float(np.mean(zs_p_at_ls)) if zs_p_at_ls else 0.0,
-        **flow_summary,
+        # Receipt fields of the retired flow heads; no active family predicts 3D coordinates
+        "flow_pairwise_dist_r2": None,
+        "flow_pairwise_dist_pearson_r": None,
+        "flow_kabsch_rmsd_angstrom": None,
     }
 
 
@@ -1364,7 +1292,6 @@ def evaluate_synthetic_arena_milestone(
     precision: str = "bf16",
     train_homolog_bank: FamilyHomologBank | None = None,
     mlm_num_draws: int = 2,
-    flow_steps: int = 16,
     eval_seed: int = 20261207,
 ) -> dict[str, Any]:
     """Full dual-pool `synthetic_gt_100m` milestone evaluation across all DDP ranks."""
@@ -1537,15 +1464,13 @@ def evaluate_synthetic_arena_milestone(
             raw_model, suite, split="unseen_family", batch_size=batch_size * 2, precision=precision
         )
 
-        # 4. Layerwise burial erasure, unseen-fold contact AUROC & P@L, 3-hop, and 16-step Euler Flow 3D
+        # 4. Layerwise burial erasure, unseen-fold contact AUROC & P@L, and 3-hop probes
         downstream = evaluate_synthetic_probes_contacts_and_flow_ddp(
             raw_model,
             v_uf,
             suite,
             batch_size=batch_size,
             precision=precision,
-            flow_steps=flow_steps,
-            eval_seed=eval_seed,
         )
     finally:
         if was_training:
@@ -1757,7 +1682,6 @@ def evaluate_natural_panmodal_milestone(
     precision: str = "bf16",
     train_homolog_bank: FamilyHomologBank | None = None,
     mlm_num_draws: int = 2,
-    flow_steps: int = 16,
     eval_seed: int = 20261207,
 ) -> dict[str, Any]:
     """Full Natural Pan-Modal Subsets (`M in {500, 1000, 2000}`) DDP evaluation."""
@@ -1821,14 +1745,12 @@ def evaluate_natural_panmodal_milestone(
                     hom_pure_in_cal["calibrated_bits_per_tok"] - hom_cond_cal["calibrated_bits_per_tok"]
                 )
 
-        # 2. Held-out Unseen-Fold 3D Domains: b_ext_3d_cal, Contact AUROC & P@L, Layerwise Burial, Flow 3D
+        # 2. Held-out Unseen-Fold 3D Domains: b_ext_3d_cal, Contact AUROC & P@L, Layerwise Burial
         domains = bundle.load_contacts()
         b_ext_3d_cal: float | None = None
         contact_p_at_l = 0.0
         contact_auroc = 0.5
         burial_by_tap = {"stem": 0.0, "loop1": 0.0, "loop2": 0.0, "final": 0.0}
-        flow_r2: float | None = None
-        flow_rmsd: float | None = None
 
         if domains:
             n_dom = len(domains)
@@ -1877,14 +1799,9 @@ def evaluate_natural_panmodal_milestone(
                     axis=0,
                 ).astype(np.float16)
 
-                c_logits_dom: torch.Tensor | None = None
-                c_factors_dom: torch.Tensor | None = None
                 if raw_model.aux_head is not None:
                     h_aux_dom = raw_model.get_aux_conditioning(out_pure).detach()
                     c_logits_dom = raw_model.aux_head.predict_contact_logits(h_aux_dom)
-                    if isinstance(raw_model.flow_head, SE3FlashFlowHead):
-                        with ac_ctx:
-                            c_factors_dom = raw_model.aux_head.extract_contact_factors(h_aux_dom)
                     zs_c = c_logits_dom[0].detach().cpu().numpy()
                 else:
                     zs_c = _apc_cosine_contact_matrix(h_fin)
@@ -1902,28 +1819,6 @@ def evaluate_natural_panmodal_milestone(
                     "zs_auroc": auc_d,
                     "zs_p_at_l": pl_d,
                 }
-
-                if raw_model.flow_head is not None and int(cb_mask.sum()) >= 8:
-                    h_flow_dom = raw_model.get_flow_conditioning(out_pure, for_training=False)
-                    with ac_ctx:
-                        xp_t, _ = raw_model.flow_head.sample_euler_3d(
-                            h_flow_dom,
-                            val_t,
-                            contact_factors=c_factors_dom,
-                            sequence_indices=[d_idx],
-                            n_steps=flow_steps,
-                            seed=eval_seed,
-                        )
-                    xp = xp_t[0].detach().cpu().numpy().astype(np.float64)
-                    ii_6, jj_6 = np.triu_indices(ln, k=6)
-                    ok_6 = cb_mask[ii_6] & cb_mask[jj_6]
-                    if np.any(ok_6):
-                        dp = np.linalg.norm(xp[ii_6[ok_6]] - xp[jj_6[ok_6]], axis=-1)
-                        dt = dmat[ii_6[ok_6], jj_6[ok_6]].astype(np.float64)
-                        ss_r = float(np.sum((dt - dp) ** 2))
-                        ss_t = float(np.sum((dt - dt.mean()) ** 2)) + 1.0e-12
-                        dom_rec["flow_r2"] = 1.0 - ss_r / ss_t
-                        dom_rec["flow_rmsd"] = kabsch_rmsd_angstrom(xp, cb_xyz, cb_mask)
 
                 loc_dom_payloads.append((d_idx, dom_rec))
 
@@ -1955,11 +1850,6 @@ def evaluate_natural_panmodal_milestone(
             if g_doms:
                 contact_auroc = float(np.mean([r["zs_auroc"] for r in g_doms]))
                 contact_p_at_l = float(np.mean([r["zs_p_at_l"] for r in g_doms]))
-                f_r2s = [r["flow_r2"] for r in g_doms if "flow_r2" in r and math.isfinite(r["flow_r2"])]
-                f_rmsds = [r["flow_rmsd"] for r in g_doms if "flow_rmsd" in r and math.isfinite(r["flow_rmsd"])]
-                if f_r2s:
-                    flow_r2 = float(np.mean(f_r2s))
-                    flow_rmsd = float(np.mean(f_rmsds)) if f_rmsds else None
 
                 # Domain-disjoint 75/25 ridge probe for burial R^2 across stem/loop1/loop2/final
                 n_tr_d = max(1, int(0.75 * len(g_doms)))
@@ -2094,8 +1984,9 @@ def evaluate_natural_panmodal_milestone(
         "erasure_drop": float(max(0.0, peak_bur - fin_bur)),
         "lr_contact_auroc": contact_auroc,
         "lr_contact_p_at_l": contact_p_at_l,
-        "flow_pairwise_dist_r2": flow_r2,
-        "flow_kabsch_rmsd_angstrom": flow_rmsd,
+        # Receipt fields of the retired flow heads; no active family predicts 3D coordinates
+        "flow_pairwise_dist_r2": None,
+        "flow_kabsch_rmsd_angstrom": None,
         "eval_wall_sec": round(time.perf_counter() - t0, 3),
     }
 
@@ -2112,7 +2003,6 @@ __all__ = [
     "fit_hill_saturation_curve",
     "is_near_identical_homolog_sequence",
     "is_near_identical_homolog_tokens",
-    "kabsch_rmsd_angstrom",
     "normalize_megascale_stratum",
     "parse_megascale_wt_entries",
     "unwrap_arena_model",
