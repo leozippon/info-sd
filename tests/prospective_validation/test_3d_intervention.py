@@ -20,6 +20,7 @@ import torch.nn as nn
 from scripts.prospective_validation.run_3d_diversity_intervention import (
     main as structure_intervention_cli_main,
 )
+from src.infosd.core.fold_geometry import superposed_ca_rmsd
 from src.infosd.panmodal_arena.dual_track_index import IndexedPanModalDataset
 from src.infosd.panmodal_arena.megacorpus import (
     EXPERIMENTAL_PLDDT_PROVENANCE,
@@ -115,6 +116,64 @@ def _make_physical_hairpin_ncaco(length: int, *, fold_seed: int) -> np.ndarray:
     return ncaco
 
 
+def _make_physical_helix_bundle_ncaco(length: int, *, fold_seed: int) -> np.ndarray:
+    """Synthesize an antiparallel two-helix bundle `[L, 4, 3]` backbone: the fixture's second, unrelated fold.
+
+    An ideal alpha helix (`2.3 A` radius, `1.5 A` rise, `3.6` residues per turn) wound around a hairpin *axis*,
+    so the two arms pack `~5 A` apart and the fold carries long-range contacts like the beta hairpin does while
+    sharing none of its geometry.
+    """
+    rng = np.random.Generator(np.random.PCG64([int(fold_seed), 0x4E11CE5]))
+    n = int(length)
+    n_turn = 4
+    arm_a = max(4, (n - n_turn) // 2)
+    radius, rise, twist = 2.30, 1.50, 2.0 * math.pi / 3.6
+    axis_turn_radius = 5.0
+
+    # 1. Axis: two antiparallel straight arms 2 * axis_turn_radius apart, joined by a semicircular turn
+    axis = np.zeros((n, 3), dtype=np.float64)
+    x_end = float(arm_a - 1) * rise
+    for i in range(n):
+        if i < arm_a:
+            axis[i] = np.array([float(i) * rise, 0.0, 0.0], dtype=np.float64)
+        elif i < arm_a + n_turn:
+            t_idx = i - arm_a + 1
+            ang = -0.5 * math.pi + (math.pi * float(t_idx) / float(n_turn + 1))
+            axis[i] = np.array(
+                [x_end + axis_turn_radius * math.cos(ang), axis_turn_radius * (1.0 + math.sin(ang)), 0.0],
+                dtype=np.float64,
+            )
+        else:
+            k = i - (arm_a + n_turn)
+            axis[i] = np.array([x_end - float(k) * rise, 2.0 * axis_turn_radius, 0.0], dtype=np.float64)
+
+    # 2. Wind the helix around that axis in the local (in-plane normal, z) frame
+    tangent = np.zeros_like(axis)
+    tangent[:-1] = axis[1:] - axis[:-1]
+    tangent[-1] = tangent[-2]
+    tangent /= np.maximum(np.linalg.norm(tangent, axis=-1, keepdims=True), 1e-9)
+    up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    in_plane = np.cross(up, tangent)
+    in_plane /= np.maximum(np.linalg.norm(in_plane, axis=-1, keepdims=True), 1e-9)
+    phase = twist * np.arange(n, dtype=np.float64)
+    ca = axis + radius * (np.cos(phase)[:, None] * in_plane + np.sin(phase)[:, None] * up[None, :])
+    ca += rng.normal(0.0, 0.02, size=ca.shape)
+
+    ncaco, _ = reconstruct_ncaco_from_ca_trace(ca)
+    return ncaco
+
+
+def _make_fixture_fold_ncaco(length: int, *, fold_id: int, chain_idx: int) -> np.ndarray:
+    """The backbone of one fixture chain: its fold family picks the fold, its own index only the `0.02 A` jitter.
+
+    Two unrelated folds rather than one, so that a cross-family donor is a geometrically wrong fold in the fixture
+    as it is in a production pool. With a single idealized fold the between-fold distance collapses to the jitter
+    and no assertion on the shuffled arm's materialized coordinates can tell a derangement from the identity.
+    """
+    fold = _make_physical_hairpin_ncaco if int(fold_id) % 2 == 0 else _make_physical_helix_bundle_ncaco
+    return fold(length, fold_seed=int(fold_id) * 100 + int(chain_idx))
+
+
 def _build_micro_zero_leakage_megacorpus(root: Path, *, seed: int = 20261209) -> Path:
     """Create a sealed micro zero-leakage megacorpus with a skewed 3D family distribution for fast CPU testing."""
     rng = np.random.Generator(np.random.PCG64([int(seed), 0x3ECAC020]))
@@ -143,7 +202,7 @@ def _build_micro_zero_leakage_megacorpus(root: Path, *, seed: int = 20261209) ->
     )
 
     # 2. Experimental 3D shard (no confidence): family 1 holds 190 chains, families 2..333 are singletons; one shared
-    # length law (38..56)
+    # length law (38..56) and two unrelated folds, alternating by family id
     fam_schedule = [1] * 190 + list(range(2, 334))
     chains_3d: list[tuple[StreamingCandidate3D, np.ndarray]] = []
     for idx, fid in enumerate(fam_schedule):
@@ -157,7 +216,7 @@ def _build_micro_zero_leakage_megacorpus(root: Path, *, seed: int = 20261209) ->
             record_id=f"s3d_{idx:04d}",
             sequence=seq_str,
             tokens_u8=toks,
-            coords_ncaco=_make_physical_hairpin_ncaco(ln, fold_seed=fid * 100 + idx),
+            coords_ncaco=_make_fixture_fold_ncaco(ln, fold_id=fid, chain_idx=idx),
             coord_mask=np.ones(ln, dtype=np.bool_),
             plddt=np.full(ln, np.nan, dtype=np.float32),
             mean_plddt=float("nan"),
@@ -437,11 +496,57 @@ def test_prepare_structure_diversity_arms_matched_selection_and_shared_geometry(
         assert np.array_equal(np.sort(perm), np.arange(MICRO_MATCHED_CHAINS))
         assert not bool(np.any(perm == np.arange(MICRO_MATCHED_CHAINS)))
         assert {bytes(r) for r in zmap["target_seq_sha256"]} == {bytes(r) for r in zmap["donor_struct_sha256"]}
+    # The fixture's own two geometric scales, measured at one length: the within-fold spread is the floor a
+    # shuffle collapsed toward the identity would sit at, the between-fold distance is what a wrong-fold donor
+    # reaches. The oracle below is only worth asserting because the two are far apart.
+    probe_len = 45
+    within_fold = max(
+        superposed_ca_rmsd(
+            _make_fixture_fold_ncaco(probe_len, fold_id=fid, chain_idx=a)[:, 1, :],
+            _make_fixture_fold_ncaco(probe_len, fold_id=fid, chain_idx=b)[:, 1, :],
+        )
+        for fid in (2, 3, 4, 5)
+        for a, b in ((0, 1), (0, 17), (3, 90))
+    )
+    between_fold = min(
+        superposed_ca_rmsd(
+            _make_fixture_fold_ncaco(probe_len, fold_id=2, chain_idx=a)[:, 1, :],
+            _make_fixture_fold_ncaco(probe_len, fold_id=3, chain_idx=b)[:, 1, :],
+        )
+        for a, b in ((0, 0), (1, 7), (5, 2))
+    )
+    assert between_fold > 50.0 * within_fold
+
+    # Oracle on the coordinates the SE(3) reader is actually fed: the shuffled arm must carry wrong-fold
+    # backbones, which the identity permutation (every distance exactly 0) and any near-identity collapse
+    # (every distance at the within-fold floor) cannot produce. Asserting the permutation and the recorded
+    # audit alone would leave the materialized geometry unchecked.
     sh_shuf = _shard(ARM_SHUFFLED_HIGH_DIV_ID)
+    donor_rmsd = np.empty(MICRO_MATCHED_CHAINS, dtype=np.float64)
     for i in range(MICRO_MATCHED_CHAINS):
         h0, h1 = int(sh_high.offsets[i]), int(sh_high.offsets[i + 1])
         s0, s1 = int(sh_shuf.offsets[i]), int(sh_shuf.offsets[i + 1])
         assert np.array_equal(sh_high.tokens[h0:h1], sh_shuf.tokens[s0:s1])
+        donor_rmsd[i] = superposed_ca_rmsd(
+            np.asarray(sh_shuf.coords_ncaco[s0:s1], dtype=np.float64)[:, 1, :],
+            np.asarray(sh_high.coords_ncaco[h0:h1], dtype=np.float64)[:, 1, :],
+        )
+    # Two folds over one chain set cap the cross-fold share of a derangement at 1/2, so the oracle reads the
+    # bulk of the distribution rather than its minimum: measured median 13.4 A, cross-fold share 0.58.
+    assert float(np.median(donor_rmsd)) > 10.0 * within_fold
+    assert float(np.mean(donor_rmsd > 0.5 * (within_fold + between_fold))) >= 0.40
+
+    # The manifest's own sampled statistic is the production path for this measurement, on real folds where no
+    # second arm is materialized to compare against; here the whole arm is sampled, so it must match exactly.
+    mat = d_audit["materialized_donor_geometry"]
+    assert (mat["n_sampled"], mat["sample_stride"], mat["n_arm_chains"]) == (MICRO_MATCHED_CHAINS, 1, MICRO_MATCHED_CHAINS)
+    assert mat["median_angstrom"] == pytest.approx(float(np.median(donor_rmsd)), abs=0.05)
+    assert mat["min_angstrom"] == pytest.approx(float(donor_rmsd.min()), abs=0.05)
+    assert mat["fraction_below_near_identity_threshold"] == pytest.approx(
+        float(np.mean(donor_rmsd < mat["near_identity_threshold_angstrom"])), abs=0.02
+    )
+    # A paired arm is its own donor, so it has no target-versus-donor distance to report
+    assert "materialized_donor_geometry" not in arms[ARM_PAIRED_HIGH_DIV_ID]["geometry_pipeline"]
 
     ds_pure = IndexedPanModalDataset.from_index_file(structure_arms / pure["index_relpath"], megacorpus_root=structure_arms)
     ds_shuf = IndexedPanModalDataset.from_index_file(

@@ -603,6 +603,26 @@ def test_bug2c_pure_seq_geometric_probes_homolog_near_identity_exclusion_and_per
     assert int(h_val_a.sum().item()) == 1
     assert np.array_equal(h_ids_a[0, 0].numpy(), encode_aa_sequence(distant_hom))
 
+    # The shuffled branch is the family-reuse contrast's negative condition, so its donors must leave the query's
+    # family entirely: `alt_rank` is never the query's own rank. Read against the same bank under the real
+    # condition, which must stay inside that family.
+    other_fam = "".join(aa_arr[np.random.default_rng(321).integers(0, 20, size=100)].tolist())
+    two_fam_seqs = np.stack([encode_aa_sequence(s) for s in (q_seq, distant_hom, other_fam)], axis=0)
+    fbank_two = FamilyHomologBank(two_fam_seqs, [10, 10, 77], max_homologs=4)
+    retrieve_kwargs: dict[str, Any] = {
+        "padded_len": 100,
+        "device": torch.device("cpu"),
+        "k_homologs": 4,
+        "seed": 7,
+    }
+    h_ids_s, h_val_s = fbank_two.retrieve_batch([10], shuffled=True, **retrieve_kwargs)
+    assert int(h_val_s.sum().item()) == 1
+    assert np.array_equal(h_ids_s[0, 0].numpy(), encode_aa_sequence(other_fam))
+    h_ids_o, h_val_o = fbank_two.retrieve_batch([10], **retrieve_kwargs)
+    own_family = {tuple(encode_aa_sequence(s).tolist()) for s in (q_seq, distant_hom)}
+    assert int(h_val_o.sum().item()) == 2
+    assert {tuple(h_ids_o[0, j].tolist()) for j in range(2)} == own_family
+
     # 3) `summarize_panmodal_arena.py`: zero `_composite_arena_score`, strict `sat3600` check, 5 track tables
     assert not hasattr(arena_summarizer, "_composite_arena_score")
 

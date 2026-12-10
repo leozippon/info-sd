@@ -301,6 +301,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_cr.add_argument("--eval-max-sequences", type=int, default=2048)
     p_cr.add_argument("--eval-draws", type=int, default=4)
     p_cr.add_argument("--seed", type=int, default=20261209)
+    p_cr.add_argument(
+        "--data-seed",
+        type=int,
+        default=None,
+        help="Seed of the random pools (training, held-out, BPE); --seed keeps weight init, masking and batch "
+        "order. Defaults to --seed, which reproduces the pool of the campaign on record.",
+    )
     p_cr.add_argument("--device", type=str, default=None)
     p_cr.add_argument("--cache-dir", type=Path, default=None)
     p_cr.add_argument("--trajectory-points", type=int, default=20, help="Evenly spaced epochs where c_j(E) is read.")
@@ -511,6 +518,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 eval_max_sequences=args.eval_max_sequences,
                 eval_draws=args.eval_draws,
                 seed=args.seed,
+                data_seed=args.data_seed,
                 device=args.device,
                 cache_dir=args.cache_dir,
                 trajectory_points=args.trajectory_points,

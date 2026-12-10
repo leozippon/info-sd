@@ -821,7 +821,13 @@ def count_model_parameters(model: nn.Module, config: Any = None) -> dict[str, An
 # --------------------------------------------------------------------------- #
 
 
-def _derive_seed(base_seed: int, tag: str) -> int:
+def derive_seed(base_seed: int, tag: str) -> int:
+    """A seed for one named purpose under `base_seed`.
+
+    Two purposes of one base seed get unrelated streams and each stays reproducible across base seeds, which seed
+    arithmetic cannot promise: `base + offset_a` and `base + offset_b` collide whenever the offsets meet, and with
+    a per-record offset they meet at one record.
+    """
     digest = hashlib.blake2b(f"{int(base_seed)}|{tag}".encode("utf-8"), digest_size=8).digest()
     return int.from_bytes(digest, byteorder="little", signed=False)
 
@@ -974,7 +980,7 @@ def cluster_bootstrap_ratio_matrix(
     np.add.at(cluster_num, gids, num)
     np.add.at(cluster_w, gids, w)
 
-    rng = np.random.default_rng(_derive_seed(int(seed), seed_tag))
+    rng = np.random.default_rng(derive_seed(int(seed), seed_tag))
     probs = np.full(n_clusters, 1.0 / float(n_clusters), dtype=np.float64)
     counts = rng.multinomial(n_clusters, probs, size=int(n_draws)).astype(np.float64)
     denom = np.maximum(counts @ cluster_w, 1e-12)

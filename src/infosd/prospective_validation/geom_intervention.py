@@ -52,6 +52,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from ..core.fold_geometry import superposed_ca_rmsd
 from ..core.notation import load_infosd_json, stamp_infosd_primary_keys
 from ..distributed_eval import (
     all_reduce_sum_f64,
@@ -176,6 +177,17 @@ LENGTH_BIN_WIDTH_RESIDUES: int = 25
 MIN_FAMILY_COUNT_RATIO: int = 10
 MAX_LOW_HIGH_CHAIN_OVERLAP_FRACTION: float = 0.05
 MAX_MATCHED_RESIDUE_DEVIATION: float = 0.02
+
+# The shuffled arm is the correspondence-destroying control of the whole sequence-structure comparison, so its
+# donors must come from another fold family. The high arm is a one-chain-per-family round robin and the derangement
+# maximizes family mismatch within each length window, which puts the realized rate at 1.0; a materially lower rate
+# means the derangement could not find cross-family donors and the control is weakened, which fails the build.
+MIN_SHUFFLED_CROSS_FAMILY_MISMATCH_RATE: float = 0.99
+# Target-versus-donor geometry is measured on a sample of the shuffled arm and recorded, never enforced: on a
+# production pool an unexpected value is a finding, not a reason to lose a running arm's work. The fail-fast
+# threshold on this quantity lives in the unit fixture, whose two folds are known.
+SHUFFLED_DONOR_GEOMETRY_SAMPLE_SIZE: int = 256
+SHUFFLED_DONOR_NEAR_IDENTITY_ANGSTROM: float = 1.0
 
 TRAIN_PROGRESS_EVERY_STEPS: int = 50
 # Pure-sequence milestone panels use one fixed MLM mask seed so arms and training seeds share identical eval masks.
@@ -1418,6 +1430,14 @@ def prepare_structure_diversity_arms(
     )
     idx_shuffled_donor = idx_high[perm_shuffled]
     n_cross_fam_shuffled = int(np.sum(eff_fams_pool[idx_high] != eff_fams_pool[idx_shuffled_donor]))
+    cross_family_mismatch_rate = float(n_cross_fam_shuffled) / float(idx_high.size)
+    if cross_family_mismatch_rate < MIN_SHUFFLED_CROSS_FAMILY_MISMATCH_RATE:
+        raise RuntimeError(
+            f"Shuffled arm donors are cross-family for only {cross_family_mismatch_rate:.4f} of "
+            f"{idx_high.size:,} chains (need >= {MIN_SHUFFLED_CROSS_FAMILY_MISMATCH_RATE}): the "
+            f"correspondence-destroying control would carry own-family folds and the "
+            f"sequence-structure contrast would be weakened"
+        )
     derange_npz_path = out_root / "shuffled_high_fold_diversity_derangement_map.npz"
     np.savez_compressed(
         derange_npz_path,
@@ -1469,6 +1489,16 @@ def prepare_structure_diversity_arms(
         bond_sums = np.zeros(len(bond_mean_keys), dtype=np.float64)
         n_valid_geometry = 0
         out_list: list[tuple[StreamingCandidate3D, np.ndarray]] = []
+        # A paired arm is its own donor, so only a cross-paired arm has a target-versus-donor distance to read.
+        # Sampled on a stride rather than measured per chain: the statistic is a check on the pairing, and a full
+        # pass would read every target's coordinates a second time for no extra evidence.
+        donor_distance_sample: list[float] = []
+        if np.array_equal(target_idx, donor_idx):
+            sample_stride = 0
+            sampled_positions: set[int] = set()
+        else:
+            sample_stride = max(1, int(target_idx.size) // int(SHUFFLED_DONOR_GEOMETRY_SAMPLE_SIZE))
+            sampled_positions = set(range(0, int(target_idx.size), sample_stride))
         for k_i, (i_tgt, i_don) in enumerate(zip(target_idx.tolist(), donor_idx.tolist())):
             tgt = cand_3d[i_tgt]
             don = cand_3d[i_don]
@@ -1489,6 +1519,16 @@ def prepare_structure_diversity_arms(
             audit = audit_ncaco_backbone_geometry(crd_f16, msk_b)
             n_valid_geometry += int(audit["valid_physical_geometry"])
             bond_sums += np.asarray([audit[key] for key in bond_mean_keys], dtype=np.float64)
+            if k_i in sampled_positions:
+                tgt_crd = np.asarray(sh_t.coords_ncaco[t0:t1], dtype=np.float64)
+                tgt_msk = np.asarray(sh_t.coord_mask[t0:t1], dtype=bool)
+                both = tgt_msk & msk_b & np.isfinite(tgt_crd).all(axis=(1, 2))
+                if int(both.sum()) >= 3:
+                    donor_distance_sample.append(
+                        superposed_ca_rmsd(
+                            np.asarray(crd_f16, dtype=np.float64)[both, 1, :], tgt_crd[both, 1, :]
+                        )
+                    )
             cand = StreamingCandidate3D(
                 record_id=f"{arm_id}_{k_i:07d}",
                 sequence=decode_tokens_u8(toks_u8),
@@ -1509,6 +1549,22 @@ def prepare_structure_diversity_arms(
             "fraction_valid_physical_geometry": float(n_valid_geometry) / float(max(1, len(out_list))),
             **{key: float(v) / float(max(1, len(out_list))) for key, v in zip(bond_mean_keys, bond_sums.tolist())},
         }
+        if donor_distance_sample:
+            d_sample = np.asarray(donor_distance_sample, dtype=np.float64)
+            geometry["materialized_donor_geometry"] = {
+                "metric": "superposed_ca_rmsd_target_own_structure_vs_materialized_donor_structure",
+                "n_sampled": int(d_sample.size),
+                "sample_stride": int(sample_stride),
+                "n_arm_chains": int(target_idx.size),
+                "median_angstrom": float(np.median(d_sample)),
+                "p10_angstrom": float(np.quantile(d_sample, 0.10)),
+                "min_angstrom": float(d_sample.min()),
+                "max_angstrom": float(d_sample.max()),
+                "near_identity_threshold_angstrom": float(SHUFFLED_DONOR_NEAR_IDENTITY_ANGSTROM),
+                "fraction_below_near_identity_threshold": float(
+                    np.mean(d_sample < SHUFFLED_DONOR_NEAR_IDENTITY_ANGSTROM)
+                ),
+            }
         return out_list, geometry
 
     parent_3d_shields = dict(s3d_shards[0].manifest.get("decontamination_shields") or _default_zero_leakage_shields())
@@ -1531,9 +1587,13 @@ def prepare_structure_diversity_arms(
         s3d_man: dict[str, Any] | None = None
         s3d_sha = ""
         geometry: dict[str, Any] | None = None
+        donor_geometry: dict[str, Any] | None = None
         if tgt_idx is not None and donor_idx is not None:
             source_kind = "shuffled_derangement_3d" if pairing_mode == "shuffled_derangement" else "paired_3d"
             arm_chains, geometry = _materialize_arm_chains(arm_id, tgt_idx, donor_idx, source_kind)
+            # The target-versus-donor distance is evidence about the pairing, so it is reported once, in the
+            # derangement audit, rather than beside the geometry pipeline's per-chain branch counts.
+            donor_geometry = geometry.pop("materialized_donor_geometry", None)
             # Arm chains carry their donor's confidence: null throughout when every donor is experimental
             all_experimental = all(cand_3d[int(i)].structure_kind == "experimental" for i in donor_idx.tolist())
             s3d_dir = out_root / "arm_struct3d_shards" / arm_id / "struct3d_0000"
@@ -1588,7 +1648,8 @@ def prepare_structure_diversity_arms(
                 "derangement_verified": True,
                 "n_fixed_points": 0,
                 "self_pairing_rate": 0.0,
-                "cross_family_mismatch_rate": float(n_cross_fam_shuffled) / float(idx_high.size),
+                "cross_family_mismatch_rate": cross_family_mismatch_rate,
+                "materialized_donor_geometry": donor_geometry,
                 "same_sequences_as_paired_high_fold_diversity": True,
                 "same_donor_structures_as_paired_high_fold_diversity": True,
             }

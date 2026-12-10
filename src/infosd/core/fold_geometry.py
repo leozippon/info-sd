@@ -35,6 +35,11 @@ the rest of the protein is where it was, did this window stay put".
 
 A confidence number is never a stability number and never a function number.
 These three are geometric comparisons of two predicted structures.
+
+``superposed_ca_rmsd`` is the plain whole-chain companion of those three and the
+module's one rigid-body superposition exposed on its own. It serves any caller
+that holds two equal-length CA traces at a known correspondence, the
+structure-diversity intervention's target-versus-donor audit included.
 """
 
 from __future__ import annotations
@@ -131,6 +136,28 @@ def _superpose(mobile: np.ndarray, reference: np.ndarray) -> tuple[np.ndarray, n
 
 def _apply(rotation: np.ndarray, translation: np.ndarray, points: np.ndarray) -> np.ndarray:
     return points @ rotation.T + translation
+
+
+def superposed_ca_rmsd(mobile: np.ndarray, reference: np.ndarray) -> float:
+    """CA RMSD in angstrom after the optimal rigid-body superposition of the two traces.
+
+    Superposed rather than raw, because a structure's stored frame is arbitrary:
+    two copies of one fold in different frames are far apart as coordinate arrays
+    and identical as structures. Any reader that is invariant to rigid motion --
+    the arena's SE(3) structure reader among them -- sees the superposed number,
+    so that is the one that says whether two backbones are different folds.
+    """
+
+    mobile = np.asarray(mobile, dtype=np.float64)
+    reference = np.asarray(reference, dtype=np.float64)
+    if mobile.shape != reference.shape:
+        raise ValueError(
+            f"a known-correspondence CA RMSD needs two traces of one length; got "
+            f"{mobile.shape} and {reference.shape}"
+        )
+    rotation, translation = _superpose(mobile, reference)
+    moved = _apply(rotation, translation, mobile)
+    return float(np.sqrt(np.mean(np.sum((moved - reference) ** 2, axis=1))))
 
 
 def tm_d0(length: int) -> float:

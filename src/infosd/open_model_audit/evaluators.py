@@ -80,6 +80,7 @@ from .metrics import (
     deterministic_fixed_rate_mask,
     deterministic_loo_positions,
     deterministic_mdm_stratum_mask,
+    derive_seed,
     evaluate_aa20_bits_at_temperature,
     evaluate_full_vocab_seq_bits_on_temp_grid,
     fit_bpe_temp_grid_calibration,
@@ -1858,8 +1859,15 @@ class ProteinMPNNOpenEvaluator(OpenModelAuditEvaluator):
                 y_np = np.asarray([AA20_INDEX[aa] for aa in seq], dtype=np.int64)
                 y_t = torch.as_tensor(y_np, dtype=torch.long, device=self.device)
 
-                # 1. Permutation-averaged exact AR joint entropy strictly over AA20 (logits[..., :20])
-                orders_np = _canonical_permutations(L, n_permutations=self.n_permutations, seed=eval_seed + idx)
+                # 1. Permutation-averaged exact AR joint entropy strictly over AA20 (logits[..., :20]).
+                # Seeded by purpose and record rather than `eval_seed + idx`, which meets the shuffled 3D panel's
+                # `eval_seed + 777` at record 777. One decoding-order set per record, shared by the true and
+                # shuffled conditions on purpose: it is the nuisance the paired contrast holds fixed.
+                orders_np = _canonical_permutations(
+                    L,
+                    n_permutations=self.n_permutations,
+                    seed=derive_seed(eval_seed, f"mpnn_decoding_order:{idx}"),
+                )
                 n_p = orders_np.shape[0]
                 orders_t = torch.from_numpy(orders_np).to(device=self.device, dtype=torch.long)
                 logits_ar, _ = self.adapter.model.decode_from_encoded(

@@ -198,6 +198,8 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
     )
     arms = manifest["arms"]
     sel = manifest["arm_selection"]
+    d_audit = arms[ARM_SHUFFLED_HIGH_DIV_ID]["derangement_audit"]
+    mat = d_audit["materialized_donor_geometry"] or {}
     print(
         f"[structure-diversity-prepare] seq_tokens={manifest['realized_seq_real_tokens']:,} | "
         f"matched_chains={sel['matched_3d_chains']:,} | "
@@ -205,7 +207,11 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         f"{arms[ARM_PAIRED_MID_DIV_ID]['n_distinct_3d_families']:,}/"
         f"{arms[ARM_PAIRED_HIGH_DIV_ID]['n_distinct_3d_families']:,} | "
         f"low_high_overlap={sel['low_high_chain_overlap_fraction']:.4f} | "
-        f"shuffled_cross_family={arms[ARM_SHUFFLED_HIGH_DIV_ID]['derangement_audit']['cross_family_mismatch_rate']:.4f} | "
+        f"shuffled_cross_family={d_audit['cross_family_mismatch_rate']:.4f} | "
+        f"shuffled_donor_rmsd_median={mat.get('median_angstrom', float('nan')):.2f}A "
+        f"below_{mat.get('near_identity_threshold_angstrom', float('nan')):g}A="
+        f"{mat.get('fraction_below_near_identity_threshold', float('nan')):.4f} "
+        f"(n={mat.get('n_sampled', 0):,}) | "
         f"full_pool_chains={arms[ARM_PAIRED_FULL_POOL_ID]['n_3d_chains']:,} -> {args.output_dir}",
         flush=True,
     )

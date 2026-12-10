@@ -4021,6 +4021,7 @@ def calibrate_pure_random_supply(
     eval_max_sequences: int = 2048,
     eval_draws: int = 4,
     seed: int = 20261209,
+    data_seed: int | None = None,
     device: torch.device | str | None = None,
     cache_dir: Path | str | None = None,
     trajectory_points: int = 20,
@@ -4044,8 +4045,17 @@ def calibrate_pure_random_supply(
     `checkpoint_interval_sec` at optimizer-step boundaries and resumes exactly after preemption.
     When `scale_pool_with_p=True`, `D_rand = pool_tokens_per_param * P` is a prefix slice of the frozen
     master pool; for bpe4096 Config C the BPE merges are trained on an independent disjoint random stream.
+
+    `data_seed` draws the random pools (training, held-out reference, BPE calibration) and `seed` everything a
+    model does with them (weight initialization, masking, batch order), as `--data-seed` and `--model-seed`
+    already separate those two roles in the memory-capacity campaign. It defaults to `seed`, the one integer the
+    campaign on record used for both, so the frozen pool of a run already on disk is reproduced byte for byte;
+    pass it only to vary the data while holding the model fixed, or the reverse. A separated data seed names
+    itself in every per-config artifact, because a pool is not interchangeable with another pool.
     """
     ctx = setup_distributed(device=device)
+    eff_data_seed = int(seed) if data_seed is None else int(data_seed)
+    data_tag = "" if eff_data_seed == int(seed) else f"_ds{eff_data_seed}"
     out_root = Path(out_dir).resolve()
     if ctx.rank == 0:
         out_root.mkdir(parents=True, exist_ok=True)
@@ -4066,7 +4076,7 @@ def calibrate_pure_random_supply(
         _build_or_load_frozen_random_aa_store(
             d_rand_tokens=eff_d_rand,
             seq_len=seq_len,
-            data_seed=seed,
+            data_seed=eff_data_seed,
             cache_dir=eff_cache,
         )
     if ctx.is_distributed:
@@ -4075,7 +4085,7 @@ def calibrate_pure_random_supply(
     rand_aa_store = _build_or_load_frozen_random_aa_store(
         d_rand_tokens=eff_d_rand,
         seq_len=seq_len,
-        data_seed=seed,
+        data_seed=eff_data_seed,
         cache_dir=eff_cache,
     )
     d_rand_realized = int(rand_aa_store.total_tokens)
@@ -4102,7 +4112,7 @@ def calibrate_pure_random_supply(
     heldout_store = _build_or_load_frozen_random_aa_store(
         d_rand_tokens=eval_end_off,
         seq_len=seq_len,
-        data_seed=int(seed) + HELDOUT_RANDOM_SEED_OFFSET,
+        data_seed=eff_data_seed + HELDOUT_RANDOM_SEED_OFFSET,
         cache_dir=None,
     )
     if not np.array_equal(heldout_store.lengths, eval_aa_slice.lengths):
@@ -4124,7 +4134,7 @@ def calibrate_pure_random_supply(
 
     for cfg_raw in configs:
         cid = str(cfg_raw).strip().lower()
-        cfg_tag = f"random_supply_{cid}_{canon_scale}_d{d_rand_realized}_ep{int(epochs)}_s{int(seed)}"
+        cfg_tag = f"random_supply_{cid}_{canon_scale}_d{d_rand_realized}_ep{int(epochs)}_s{int(seed)}{data_tag}"
         cfg_cache_json = out_root / f"{cfg_tag}.json"
         if cfg_cache_json.is_file() and Path(f"{cfg_cache_json}.sha256").is_file():
             cached_rec = json.loads(cfg_cache_json.read_text(encoding="utf-8"))
@@ -4147,7 +4157,7 @@ def calibrate_pure_random_supply(
         rand_tokenizer: NaturalProteinTokenizer | None = None
         rand_sub_store: SubwordSequenceStore | None = None
         if use_bpe:
-            tok_path = out_root / f"random_bpe{bpe_vocab_size}_{canon_scale}.json"
+            tok_path = out_root / f"random_bpe{bpe_vocab_size}_{canon_scale}{data_tag}.json"
             if ctx.rank == 0 and not tok_path.is_file():
                 # Train BPE merges on an independent disjoint i.i.d. uniform AA20 stream (zero natural data,
                 # zero overlap with `rand_aa_store`) so the tokenizer merge table stores 0 bits of the pool!
@@ -4155,7 +4165,7 @@ def calibrate_pure_random_supply(
                 indep_bpe_store = _build_or_load_frozen_random_aa_store(
                     d_rand_tokens=bpe_cal_tokens,
                     seq_len=max(32, int(seq_len)),
-                    data_seed=int(seed) + 999_983,
+                    data_seed=eff_data_seed + 999_983,
                     cache_dir=None,
                 )
                 r_seqs = [indep_bpe_store.get_sequence(i) for i in range(indep_bpe_store.n_sequences)]
