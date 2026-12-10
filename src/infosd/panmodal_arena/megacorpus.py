@@ -55,6 +55,8 @@ ATOM_ORDER: tuple[str, str, str, str] = ("N", "CA", "C", "O")
 # has no per-entry value; an experimental chain always carries NaN, because it has no pLDDT and B-factors are not
 # confidences. Each 3D shard manifest records `structure_kind` and `n_chains_confidence_null`.
 STRUCTURE_KINDS: tuple[str, str] = ("experimental", "predicted")
+# What a sequence source's records are with respect to its own clustering (recorded in shard manifests)
+SOURCE_RECORD_KINDS: tuple[str, str] = ("cluster_representatives", "cluster_members")
 EXPERIMENTAL_PLDDT_PROVENANCE: str = "experimental_structure"
 # 3D shards sealed before `structure_kind` was recorded: these PDB/CATH sources hold a placeholder (Foldseek DBs) or
 # crystallographic B-factors (CATH S40 PDB files) in `mean_plddt.bin`, which readers never expose.
@@ -1886,15 +1888,29 @@ def write_sequence_megacorpus_shard(
     decontamination_shields: Mapping[str, Mapping[str, Any]] | None = None,
     screened_count: int | None = None,
     evicted_counts: Mapping[str, int] | None = None,
+    source_records: str | None = None,
+    source_cluster_kind: str | None = None,
     min_free_gib: float = 80.0,
     forbid_root_overlay: bool = True,
 ) -> dict[str, Any]:
     """Write a compact zero-copy `uint8` memmap sequence shard (`tokens.bin`, `offsets.bin`, `family_id.bin`, `seq_hash64.bin`).
 
-    Each element of `records` is `(tokens_u8, family_id_u32, seq_hash64_u64)`.
+    Each element of `records` is `(tokens_u8, family_id_u32, seq_hash64_u64)`, optionally followed by the record's
+    source cluster id (`int` or `None`). `source_records` states what the source's records are (one of
+    `SOURCE_RECORD_KINDS`). Cluster members carry their source's own cluster id, named by `source_cluster_kind`, in
+    `source_cluster_ids.bin` (`uint64`), separate from the Layer-1 `family_id`; every record must then have one.
     """
     assert_safe_storage_mount(shard_dir, min_free_gib=min_free_gib, forbid_root_overlay=forbid_root_overlay)
+    if source_records is not None and source_records not in SOURCE_RECORD_KINDS:
+        raise ValueError(f"source_records must be one of {SOURCE_RECORD_KINDS}, got {source_records!r}")
+    if (source_records == "cluster_members") != (source_cluster_kind is not None):
+        raise ValueError("source_cluster_kind is required exactly when source_records='cluster_members'")
     n_seq = len(records)
+    has_cluster = [len(r) > 3 and r[3] is not None for r in records]
+    if source_cluster_kind is not None and not all(has_cluster):
+        raise ValueError(f"Shard {shard_id}: {has_cluster.count(False):,} records lack a {source_cluster_kind} id")
+    if source_cluster_kind is None and any(has_cluster):
+        raise ValueError(f"Shard {shard_id}: records carry source cluster ids but no source_cluster_kind")
     lengths = np.fromiter((int(r[0].size) for r in records), dtype=np.int64, count=n_seq)
     offsets = np.zeros(n_seq + 1, dtype=np.int64)
     if n_seq > 0:
@@ -1906,7 +1922,8 @@ def write_sequence_megacorpus_shard(
     seq_hashes = np.empty(n_seq, dtype=np.uint64)
 
     cur = 0
-    for i, (toks, fid, h64) in enumerate(records):
+    for i, rec in enumerate(records):
+        toks, fid, h64 = rec[0], rec[1], rec[2]
         ln = int(toks.size)
         tokens_flat[cur : cur + ln] = toks
         cur += ln
@@ -1926,6 +1943,13 @@ def write_sequence_megacorpus_shard(
         f_off = _write_raw_bin(tmp_dir / "offsets.bin", offsets)
         f_fam = _write_raw_bin(tmp_dir / "family_id.bin", family_ids)
         f_h64 = _write_raw_bin(tmp_dir / "seq_hash64.bin", seq_hashes)
+        source_meta: dict[str, Any] = {} if source_records is None else {"source_records": source_records}
+        cluster_files: dict[str, Any] = {}
+        if source_cluster_kind is not None:
+            cluster_ids = np.fromiter((int(r[3]) for r in records), dtype=np.uint64, count=n_seq)
+            cluster_files["source_cluster_ids"] = _write_raw_bin(tmp_dir / "source_cluster_ids.bin", cluster_ids)
+            source_meta["source_cluster_kind"] = str(source_cluster_kind)
+            source_meta["n_source_clusters"] = int(np.unique(cluster_ids).size)
 
         nz_fams = family_ids[family_ids > 0]
         norm_evicted = _normalize_shard_evicted_counts(evicted_counts, kept_count=int(n_seq))
@@ -1949,11 +1973,13 @@ def write_sequence_megacorpus_shard(
             "decontamination_shields": {str(k): dict(v) for k, v in (decontamination_shields or {}).items()},
             "screened_count": eff_screened,
             "evicted_counts": norm_evicted,
+            **source_meta,
             "files": {
                 "tokens": f_tok,
                 "offsets": f_off,
                 "family_id": f_fam,
                 "seq_hash64": f_h64,
+                **cluster_files,
             },
         }
         assert_no_forbidden_infra_strings(manifest, label="seq_shard_manifest")
@@ -3069,5 +3095,6 @@ __all__ = [
     "write_struct3d_megacorpus_shard",
     "struct3d_structure_kind",
     "STRUCTURE_KINDS",
+    "SOURCE_RECORD_KINDS",
     "EXPERIMENTAL_PLDDT_PROVENANCE",
 ]

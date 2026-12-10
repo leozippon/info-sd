@@ -39,8 +39,9 @@ queue)
     --quality-rel _staging/afdb_clu_v6_reps.tsv.gz --min-plddt 0 --parts 8 --priority 5
   ;;
 stage-local)
+  # MGnify records are the representatives of MGnify's own protein clustering (no member cluster ids)
   "${O[@]}" chunk-fasta --source-tag mgnify_proteins --source "$ROOT/_staging/_raw_protected/mgy_clusters.fa.gz" \
-    --split-fasta-fragments --priority 40
+    --split-fasta-fragments --source-records cluster_representatives --priority 40
   "${O[@]}" slice-esmatlas-db --db-prefix "$ROOT/_staging/pod_slices/_esmatlas30_extracted/highquality_clust30" \
     --tag-prefix esmatlas30_hq --n-slices 144 --quality-parquet "$ROOT/_staging/esmatlas_metadata/metadata-rc2.parquet" \
     --min-plddt 70 --min-ptm 0.70
@@ -51,16 +52,22 @@ stage-colabfold)
   SRC="$ROOT/_staging/seq_sources"
   fetch https://opendata.mmseqs.org/colabfold/colabfold_envdb_202108.db.tar.gz "$SRC/colabfold_envdb_202108.db.tar.gz"
   mkdir -p "$SRC/colabfold_envdb_extracted"
-  tar -xzf "$SRC/colabfold_envdb_202108.db.tar.gz" -C "$SRC/colabfold_envdb_extracted" --wildcards '*_db_seq*' '*_db_h*'
+  tar -xzf "$SRC/colabfold_envdb_202108.db.tar.gz" -C "$SRC/colabfold_envdb_extracted" \
+    --wildcards '*_db_seq*' '*_db_h*' '*_db_aln*'
+  # every member carries its cluster (representative) key from the membership DB `_db_aln`
   "${O[@]}" chunk-fasta --source-tag colabfold_envdb --source-format mmseqs_db \
-    --source "$SRC/colabfold_envdb_extracted/colabfold_envdb_202108_db_seq" --priority 70
+    --source "$SRC/colabfold_envdb_extracted/colabfold_envdb_202108_db_seq" \
+    --membership-db "$SRC/colabfold_envdb_extracted/colabfold_envdb_202108_db_aln" \
+    --source-records cluster_members --source-cluster-kind colabfold_envdb_cluster --priority 70
   ;;
 stage-bfd)
   SRC="$ROOT/_staging/seq_sources"
   fetch https://storage.googleapis.com/alphafold-databases/casp14_versions/bfd_metaclust_clu_complete_id30_c90_final_seq.sorted_opt.tar.gz \
     "$SRC/bfd_metaclust_clu_complete_id30_c90_final_seq.sorted_opt.tar.gz"
+  # one A3M entry is one BFD cluster; members carry its ordinal in `_a3m.ffdata`
   "${O[@]}" chunk-fasta --source-tag bfd_metaclust --source-format a3m_tar \
-    --source "$SRC/bfd_metaclust_clu_complete_id30_c90_final_seq.sorted_opt.tar.gz" --priority 80
+    --source "$SRC/bfd_metaclust_clu_complete_id30_c90_final_seq.sorted_opt.tar.gz" \
+    --source-records cluster_members --source-cluster-kind bfd_a3m_entry --priority 80
   ;;
 index)  # build a fully hashed dual-track index where the megacorpus root is mounted, at idle CPU/IO priority
   INDEX_DIR="${4:?index dir name}"

@@ -1050,3 +1050,68 @@ def test_hub_work_queue_lease_is_exclusive_and_expired_leases_are_reclaimed(tmp_
     assert not hub.ack_task("task_high", first["lease_token"], {"ok": True})
     assert hub.ack_task("task_high", reclaimed["lease_token"], {"ok": True})
     assert (hub.queue_root / "done/task_high.json").is_file()
+
+
+def test_source_cluster_ids_flow_from_mmseqs_and_a3m_sources_into_chunk_records(tmp_path: Path) -> None:
+    import json
+
+    from scripts.panmodal_arena.stream_xirang_panmodal_megacorpus import _iter_fasta_records
+    from scripts.panmodal_arena.xirang import megacorpus_ingest_orchestrator as orch
+
+    rng = np.random.default_rng(11)
+    seqs = ["".join(rng.choice(list("ACDEFGHIKLMNPQRSTVWY"), 60)) for _ in range(4)]
+
+    def _flat_db(prefix: Path, entries: dict[int, bytes], dbtype: int | None) -> None:
+        data, rows = b"", []
+        for key, body in entries.items():
+            rows.append(f"{key}\t{len(data)}\t{len(body)}\n")
+            data += body
+        prefix.write_bytes(data)
+        Path(f"{prefix}.index").write_text("".join(rows))
+        if dbtype is not None:
+            Path(f"{prefix}.dbtype").write_bytes(dbtype.to_bytes(4, "little"))
+
+    root = tmp_path / "mc"
+    for sub in ("_staging/seq_sources", "_work_queue/pending"):
+        (root / sub).mkdir(parents=True)
+    src = tmp_path / "db_seq"
+    _flat_db(src, {k: f"{sq}\n\0".encode() for k, sq in enumerate(seqs)}, 0)
+
+    def _parse(*extra: str) -> object:
+        return orch.build_parser().parse_args(
+            ["--megacorpus-root", str(root), "chunk-fasta", "--priority", "70", "--source-records", "cluster_members",
+             *extra]
+        )
+
+    def _chunk(tag: str, membership: Path) -> list[tuple]:
+        args = _parse("--source-tag", tag, "--source", str(src), "--source-format", "mmseqs_db",
+                      "--membership-db", str(membership), "--source-cluster-kind", "colabfold_envdb_cluster")
+        args.func(args)
+        return list(_iter_fasta_records(root / f"_staging/seq_sources/{tag}_chunk0000.fa.gz", source_cluster=True))
+
+    # ColabFoldDB: the membership DB lists each cluster's member keys (alignment or plain cluster format)
+    aln = tmp_path / "db_aln"
+    _flat_db(aln, {10: b"0\t99\t1.0\n1\t80\t0.9\n\0", 20: b"2\n3\n\0"}, None)
+    recs = _chunk("cf", aln)
+    assert [r[3] for r in recs] == [10, 10, 20, 20] and [r[2] for r in recs] == seqs
+    task = json.loads((root / "_work_queue/pending/seq_cf_zero_c0000.json").read_text())
+    assert (task["source_records"], task["source_cluster_kind"]) == ("cluster_members", "colabfold_envdb_cluster")
+    short = tmp_path / "db_aln_short"
+    _flat_db(short, {10: b"0\n1\n\0", 20: b"2\n\0"}, None)
+    with pytest.raises(RuntimeError, match="1 sequence keys have no cluster"):
+        _chunk("cf_short", short)
+    plain = tmp_path / "plain.fa"
+    plain.write_text(f">x\n{seqs[0]}\n")
+    with pytest.raises(ValueError, match="SC=<int>"):
+        list(_iter_fasta_records(plain, source_cluster=True))
+
+    # BFD: one A3M entry is one cluster, numbered by its ordinal in the ffdata stream
+    a3m = b">r0 desc\nACDEF\n>m1\nAC-def\n\0>r1\nGHIKL\n\0"
+    tar_p = tmp_path / "bfd.tar.gz"
+    with tarfile.open(tar_p, "w:gz") as tf:
+        info = tarfile.TarInfo("bfd_x_a3m.ffdata")
+        info.size = len(a3m)
+        tf.addfile(info, io.BytesIO(a3m))
+    args = _parse("--source-tag", "bfd", "--source", str(tar_p), "--source-format", "a3m_tar",
+                  "--source-cluster-kind", "bfd_a3m_entry")
+    assert b"".join(orch._iter_source_fasta_lines(args, 0)) == b">r0 SC=0\nACDEF\n>m1 SC=0\nACDEF\n>r1 SC=1\nGHIKL\n"

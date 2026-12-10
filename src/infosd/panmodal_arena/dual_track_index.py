@@ -367,6 +367,8 @@ def load_and_verify_shard_manifest(
             "family_id": n_items * 4,
             "seq_hash64": n_items * 8,
         }
+        if doc.get("source_cluster_kind") is not None:
+            required_sizes["source_cluster_ids"] = n_items * 8
     elif expected_schema == MEGACORPUS_STRUCT3D_SHARD_SCHEMA:
         n_items = int(doc.get("n_chains", -1))
         total_toks = int(doc.get("total_residues", -1))
@@ -675,8 +677,11 @@ def _index_sequence_shards_stream(
     index_base_dir: Path | None,
     dedup_log: dict[str, Any],
     shield_drops: Mapping[str, Sequence[int]] | None = None,
-) -> tuple[list[dict[str, Any]], list[int], list[int]]:
-    """Index sequence shards; `shield_drops[shard_id]` items are evicted first and never act as dedup survivors."""
+) -> tuple[list[dict[str, Any]], list[int], list[int], dict[str, Any]]:
+    """Index sequence shards; `shield_drops[shard_id]` items are evicted first and never act as dedup survivors.
+
+    Also returns the distinct source clusters among active sequences, per `source_cluster_kind` and source tag.
+    """
     valid_specs: list[tuple[Path, str, str, dict[str, Any], str]] = []
     for s_dir, origin_track, corpus_track, doc, m_sha in shard_specs:
         shard_id = str(doc["shard_id"])
@@ -753,6 +758,7 @@ def _index_sequence_shards_stream(
     entries: list[dict[str, Any]] = []
     sample_offsets: list[int] = [0]
     token_offsets: list[int] = [0]
+    cluster_uniques: dict[str, dict[str, list[np.ndarray]]] = {}  # kind -> source tag -> per-shard distinct ids
 
     for (s_dir, origin_track, corpus_track, doc, m_sha), d_mask, s_mask in zip(valid_specs, drop_masks, shield_masks):
         shard_id = str(doc["shard_id"])
@@ -786,6 +792,13 @@ def _index_sequence_shards_stream(
             sidecar_dir=sidecar_dir,
             index_base_dir=index_base_dir,
         )
+        cluster_meta: dict[str, Any] = {}
+        if doc.get("source_cluster_kind") is not None:
+            kind = str(doc["source_cluster_kind"])
+            sc = np.memmap(s_dir / str(files_map["source_cluster_ids"]["file"]), dtype=np.uint64, mode="r", shape=(n_raw,))
+            uniq = np.unique(sc[~d_mask])
+            cluster_uniques.setdefault(kind, {}).setdefault(str(doc.get("source_tag", "")), []).append(uniq)
+            cluster_meta = {"source_cluster_kind": kind, "n_source_clusters_active": int(uniq.size)}
         entries.append(
             {
                 "shard_index": len(entries),
@@ -805,11 +818,19 @@ def _index_sequence_shards_stream(
                 "sample_end": s_end,
                 "token_start": t_start,
                 "token_end": t_end,
+                **cluster_meta,
                 **drop_meta,
             }
         )
 
-    return entries, sample_offsets, token_offsets
+    source_clusters: dict[str, Any] = {}
+    for kind, by_tag in sorted(cluster_uniques.items()):
+        tag_uniques = {tag: np.unique(np.concatenate(parts)) for tag, parts in sorted(by_tag.items())}
+        source_clusters[kind] = {
+            "n_distinct_active": int(np.unique(np.concatenate(list(tag_uniques.values()))).size),
+            "by_source_tag": {tag: int(u.size) for tag, u in tag_uniques.items()},
+        }
+    return entries, sample_offsets, token_offsets, source_clusters
 
 
 def _structure_confidence_filter(min_plddt: float | None, null_confidence: str | None) -> dict[str, Any]:
@@ -971,6 +992,7 @@ def _assemble_index_payload(
     verify_binary_sha256: bool,
     shield_certification: Mapping[str, Any] | None = None,
     structure_confidence_filter: Mapping[str, Any] | None = None,
+    source_clusters: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     base_seq_toks = sum(int(e["total_tokens_active"]) for e in seq_entries if e["origin_track"] == ORIGIN_TRACK_A_BASE)
     comp_seq_toks = sum(
@@ -1015,6 +1037,10 @@ def _assemble_index_payload(
         rec["origin_tracks"].add(str(e["origin_track"]))
     for rec in seq_by_tag.values():
         rec["origin_tracks"] = sorted(rec["origin_tracks"])
+    for kind, summ in (source_clusters or {}).items():
+        for stag, n_clusters in summ["by_source_tag"].items():
+            seq_by_tag[stag]["source_cluster_kind"] = kind
+            seq_by_tag[stag]["n_source_clusters_active"] = int(n_clusters)
 
     s3d_by_tag: dict[str, dict[str, Any]] = {}
     for e in s3d_entries:
@@ -1060,6 +1086,8 @@ def _assemble_index_payload(
         "track_a_base_residues_3d": int(base_3d_res),
         "track_b_homolog_complement_residues_3d": int(comp_3d_res),
         "by_source_tag": by_source_tag,
+        # distinct source-defined clusters (e.g. BFD MSA entries) among active sequences, after shields and dedup
+        "source_clusters": dict(source_clusters or {}),
     }
 
     payload = {
@@ -1242,7 +1270,7 @@ def build_track_a_zero_leakage_index(
     index_base_dir = out_p.parent if out_p is not None else None
     dedup_log = _new_dedup_log()
 
-    seq_entries, seq_s_off, seq_t_off = _index_sequence_shards_stream(
+    seq_entries, seq_s_off, seq_t_off, source_clusters = _index_sequence_shards_stream(
         seq_specs,
         megacorpus_root=root,
         deduplicate_sequences=deduplicate_sequences,
@@ -1284,6 +1312,7 @@ def build_track_a_zero_leakage_index(
         verify_binary_sha256=verify_binary_sha256,
         shield_certification=cert,
         structure_confidence_filter=conf_filter,
+        source_clusters=source_clusters,
     )
     if out_p is not None:
         write_json_with_sha256(out_p, payload)
@@ -1373,7 +1402,7 @@ def build_track_b_open_comparable_index(
     index_base_dir = out_p.parent if out_p is not None else None
     dedup_log = _new_dedup_log()
 
-    seq_entries, seq_s_off, seq_t_off = _index_sequence_shards_stream(
+    seq_entries, seq_s_off, seq_t_off, source_clusters = _index_sequence_shards_stream(
         seq_specs,
         megacorpus_root=root,
         deduplicate_sequences=deduplicate_sequences,
@@ -1415,6 +1444,7 @@ def build_track_b_open_comparable_index(
         verify_binary_sha256=verify_binary_sha256,
         shield_certification=cert,
         structure_confidence_filter=conf_filter,
+        source_clusters=source_clusters,
     )
     if out_p is not None:
         write_json_with_sha256(out_p, payload)

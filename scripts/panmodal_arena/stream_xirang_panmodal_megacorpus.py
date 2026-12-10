@@ -134,6 +134,7 @@ from src.infosd.panmodal_arena.megacorpus import (  # noqa: E402
     write_sequence_megacorpus_shard,
     write_struct3d_megacorpus_shard,
     EXPERIMENTAL_PLDDT_PROVENANCE,
+    SOURCE_RECORD_KINDS,
 )
 from src.infosd.supply_demand.corpus import (  # noqa: E402
     AA20_SET,
@@ -3478,6 +3479,8 @@ def run_struct3d_streaming_worker(
 
 FASTA_FRAGMENT_HEADER_TOKEN: str = "FL=0"  # MGnify header flag for a fragment (not full-length) ORF
 FASTA_FRAGMENT_MODES: tuple[str, ...] = ("include", "exclude", "only")
+# Chunk-header token carrying a record's source-defined cluster id (written by the ingestion orchestrator)
+SOURCE_CLUSTER_HEADER_PREFIX: str = "SC="
 
 
 def _iter_fasta_records(
@@ -3487,11 +3490,13 @@ def _iter_fasta_records(
     member_mod_stride: int = 1,
     fragments: str = "include",
     stats: dict[str, int] | None = None,
-) -> Iterator[tuple[str, str, str]]:
+    source_cluster: bool = False,
+) -> Iterator[tuple[Any, ...]]:
     """Stream `(record_id, raw_fam, sequence)` from `.fasta` or `.fasta.gz` in O(1) memory.
 
     `fragments` selects records by the MGnify `FL=0` header flag (`include` all, `exclude` fragments, or `only`
     fragments). `stats["n_records_read"]` counts every parsed record before striping and fragment selection.
+    With `source_cluster`, every header must carry `SC=<int>` and records gain that id as a fourth element.
     """
     if fragments not in FASTA_FRAGMENT_MODES:
         raise ValueError(f"fragments must be one of {FASTA_FRAGMENT_MODES}, got {fragments!r}")
@@ -3504,6 +3509,16 @@ def _iter_fasta_records(
     rec_idx = -1
     hdr_toks: list[str] | None = None
     chunks: list[str] = []
+
+    def _record() -> tuple[Any, ...]:
+        assert hdr_toks is not None
+        rec = ((hdr_toks[0] if hdr_toks else ""), "", "".join(chunks))
+        if not source_cluster:
+            return rec
+        sc = [t[len(SOURCE_CLUSTER_HEADER_PREFIX) :] for t in hdr_toks[1:] if t.startswith(SOURCE_CLUSTER_HEADER_PREFIX)]
+        if len(sc) != 1 or not sc[0].isdigit():
+            raise ValueError(f"{path}: record {rec[0]!r} lacks one {SOURCE_CLUSTER_HEADER_PREFIX}<int> header token")
+        return (*rec, int(sc[0]))
 
     def _selected() -> bool:
         assert hdr_toks is not None
@@ -3520,7 +3535,7 @@ def _iter_fasta_records(
                 if hdr_toks is not None:
                     rec_idx += 1
                     if _selected():
-                        yield (hdr_toks[0] if hdr_toks else ""), "", "".join(chunks)
+                        yield _record()
                 hdr_toks = line[1:].split()
                 chunks = []
             else:
@@ -3528,7 +3543,7 @@ def _iter_fasta_records(
         if hdr_toks is not None:
             rec_idx += 1
             if _selected():
-                yield (hdr_toks[0] if hdr_toks else ""), "", "".join(chunks)
+                yield _record()
 
 
 def _iter_tsv_records(path: Path) -> Iterator[tuple[str, str, str]]:
@@ -3563,6 +3578,7 @@ def _iter_parquet_records(parquet_path: Path) -> Iterator[tuple[str, str, str]]:
 
 
 MMSEQS_DBTYPE_AMINO_ACIDS: int = 0
+NO_SOURCE_CLUSTER: int = 0xFFFFFFFF  # `cluster_of` sentinel for a member key no cluster lists
 # A source whose records mostly fail AA20 decoding (e.g. untranslated stop codons) is a parse failure, not data
 MAX_ALPHABET_REJECT_FRACTION: float = 0.5
 
@@ -3575,11 +3591,14 @@ def _iter_mmseqs_seq_flat_db(
     max_len: int = 1024,
     member_mod_offset: int = 0,
     member_mod_stride: int = 1,
-) -> Iterator[tuple[str, str, str]]:
+    cluster_of: np.ndarray | None = None,
+) -> Iterator[tuple[Any, ...]]:
     """Stream `(record_id, raw_fam, sequence)` from an MMseqs2 amino-acid flat DB (e.g. ColabFoldDB `*_db_seq`).
 
     Requires `<db>.dbtype` = amino acids (uncompressed); walks `<db>.index` and `<db>_h.index` in lockstep (both are
     key-sorted) so header RAM stays O(1). Every index entry is read (`stats` semantics match the FASTA reader).
+    With `cluster_of` (member key -> cluster key, `NO_SOURCE_CLUSTER` where unknown), records gain their cluster key as
+    a fourth element; a yielded member without a cluster raises.
     """
     seq_data_p = Path(str(db_prefix))
     seq_idx_p = Path(f"{db_prefix}.index")
@@ -3634,7 +3653,13 @@ def _iter_mmseqs_seq_flat_db(
                 hdr_h = f_h.read(h_cur[2]).rstrip(b"\x00\r\n ").decode("utf-8", errors="replace").split()
                 if hdr_h:
                     rid = hdr_h[0].lstrip(">")
-            yield rid, f"{tag_upper}:{key_id // 64}", sq
+            if cluster_of is None:
+                yield rid, f"{tag_upper}:{key_id // 64}", sq
+                continue
+            cid = int(cluster_of[key_id]) if key_id < cluster_of.size else NO_SOURCE_CLUSTER
+            if cid == NO_SOURCE_CLUSTER:
+                raise ValueError(f"Member key {key_id} of {seq_data_p} has no source cluster")
+            yield rid, f"{tag_upper}:{key_id // 64}", sq, cid
 
 
 def iter_a3m_ffdata_stream_records(ffdata_stream: Any, *, block_bytes: int = 16 << 20) -> Iterator[tuple[str, str, str]]:
@@ -3644,6 +3669,12 @@ def iter_a3m_ffdata_stream_records(ffdata_stream: Any, *, block_bytes: int = 16 
     removed and lowercase insertion states are upper-cased, so each member yields the residues present in the A3M
     (match + insert states). Only the ffdata byte stream is needed, so the tar member can be read without extraction.
     """
+    for entry in iter_a3m_ffdata_stream_entries(ffdata_stream, block_bytes=block_bytes):
+        yield from _parse_a3m_entry(entry)
+
+
+def iter_a3m_ffdata_stream_entries(ffdata_stream: Any, *, block_bytes: int = 16 << 20) -> Iterator[bytes]:
+    """Stream the NUL-separated A3M entries (one MSA, i.e. one source cluster, each) of an `*_a3m.ffdata`."""
     pending = b""
     while True:
         blk = ffdata_stream.read(block_bytes)
@@ -3651,10 +3682,9 @@ def iter_a3m_ffdata_stream_records(ffdata_stream: Any, *, block_bytes: int = 16 
             break
         parts = (pending + blk).split(b"\x00")
         pending = parts.pop()
-        for entry in parts:
-            yield from _parse_a3m_entry(entry)
+        yield from parts
     if pending.strip():
-        yield from _parse_a3m_entry(pending)
+        yield pending
 
 
 def _parse_a3m_entry(entry: bytes) -> Iterator[tuple[str, str, str]]:
@@ -3760,6 +3790,8 @@ def run_sequence_streaming_worker(
     omg_shard_indices: Sequence[int] | None = None,
     named_seq_sources: Sequence[str] | None = None,
     split_fasta_fragments: bool = False,
+    source_records: str | None = None,
+    source_cluster_kind: str | None = None,
     diamond_batch_sequences: int = 350000,
     first_shard_target_tokens: int = 80_000_000,
     shard_target_tokens: int = 400_000_000,
@@ -3848,8 +3880,9 @@ def run_sequence_streaming_worker(
 
     # Pre-DIAMOND candidate staging buffer & post-DIAMOND verified memmap shard accumulator. Both hold records of
     # exactly one source tag (`active_source["tag"]`); switching sources force-emits the previous source's shard.
-    cand_buf: list[tuple[str, np.ndarray, int, int]] = []  # (seq_str, tokens_u8, fam_u32, h64)
-    clean_accum: list[tuple[np.ndarray, int, int]] = []    # (tokens_u8, fam_u32, h64)
+    # `sc` is the record's source cluster id, or None when the source carries none (see `source_cluster_kind`)
+    cand_buf: list[tuple[str, np.ndarray, int, int, int | None]] = []  # (seq_str, tokens_u8, fam_u32, h64, sc)
+    clean_accum: list[tuple[np.ndarray, int, int, int | None]] = []    # (tokens_u8, fam_u32, h64, sc)
     clean_accum_tokens = 0
     active_source: dict[str, str] = {}
 
@@ -3884,6 +3917,8 @@ def run_sequence_streaming_worker(
             decontamination_shields=shield_fps,
             screened_count=shard_screened,
             evicted_counts=shard_evicted,
+            source_records=source_records,
+            source_cluster_kind=source_cluster_kind,
             min_free_gib=min_free_gib,
             forbid_root_overlay=forbid_root_overlay,
         )
@@ -3943,16 +3978,16 @@ def run_sequence_streaming_worker(
             if not is_complement:
                 totals["n_layer2_evicted"] += len(ev)
                 shard_l2_diamond += len(ev)
-                for i, (_sq_s, toks_u8, fam_u32, h64) in enumerate(cand_buf):
+                for i, (_sq_s, toks_u8, fam_u32, h64, sc) in enumerate(cand_buf):
                     if f"q{i}" in ev:
                         continue
-                    clean_accum.append((toks_u8, fam_u32, h64))
+                    clean_accum.append((toks_u8, fam_u32, h64, sc))
                     clean_accum_tokens += int(toks_u8.size)
             else:
                 # In complement_shield_evicted_only mode, admit ONLY candidates evicted by L2 DIAMOND!
-                for i, (_sq_s, toks_u8, fam_u32, h64) in enumerate(cand_buf):
+                for i, (_sq_s, toks_u8, fam_u32, h64, sc) in enumerate(cand_buf):
                     if f"q{i}" in ev:
-                        clean_accum.append((toks_u8, fam_u32, h64))
+                        clean_accum.append((toks_u8, fam_u32, h64, sc))
                         clean_accum_tokens += int(toks_u8.size)
             cand_buf.clear()
 
@@ -3961,12 +3996,14 @@ def run_sequence_streaming_worker(
             _emit_ready_shard()
 
     def _ingest_stream(
-        records_iter: Iterable[tuple[str, str, str]],
+        records_iter: Iterable[tuple[Any, ...]],
         source_tag: str,
         *,
         admit_all_l1_clean: bool = False,
     ) -> int:
         """Screen one source's records into the single-source buffers; return the number of records read.
+
+        Records are `(record_id, raw_fam, sequence)`, optionally followed by a source cluster id.
 
         Raises when more than `MAX_ALPHABET_REJECT_FRACTION` of the length-eligible records fail AA20 decoding
         (a parse/alphabet failure such as untranslated stop codons must never pass silently).
@@ -3977,7 +4014,8 @@ def run_sequence_streaming_worker(
         active_source["tag"] = source_tag
         n_read = 0
         n_alphabet_rejected = 0
-        for rid, raw_fam, sq in records_iter:
+        for rid, raw_fam, sq, *sc_opt in records_iter:
+            sc = sc_opt[0] if sc_opt else None
             n_read += 1
             totals["n_records_scanned"] += 1
             if sq.endswith("*"):
@@ -4018,7 +4056,7 @@ def run_sequence_streaming_worker(
                     shard_l1_ann += 1
                     continue
                 seen_h64.add(h64)
-                cand_buf.append((sq, toks, family_str_to_uint32(eff_fam), h64))
+                cand_buf.append((sq, toks, family_str_to_uint32(eff_fam), h64, sc))
                 if len(cand_buf) >= int(diamond_batch_sequences):
                     _flush_diamond_batch()
             else:
@@ -4028,11 +4066,11 @@ def run_sequence_streaming_worker(
                 if complement_shield_evicted_only and not admit_all_l1_clean:
                     ok_full_l1, _ = full_layer1.resolve_and_check(rid, raw_fam, b32)
                     if ok_full_l1:
-                        cand_buf.append((sq, toks, fam_u32, h64))
+                        cand_buf.append((sq, toks, fam_u32, h64, sc))
                         if len(cand_buf) >= int(diamond_batch_sequences):
                             _flush_diamond_batch()
                         continue
-                clean_accum.append((toks, fam_u32, h64))
+                clean_accum.append((toks, fam_u32, h64, sc))
                 clean_accum_tokens += int(toks.size)
                 target_tok = (
                     int(first_shard_target_tokens) if totals["n_shards_emitted"] == 0 else int(shard_target_tokens)
@@ -4105,6 +4143,7 @@ def run_sequence_streaming_worker(
                 member_mod_stride=mod_stride,
                 fragments="exclude" if split_fasta_fragments else "include",
                 stats=fa_stats,
+                source_cluster=source_cluster_kind is not None,
             ),
             src_tag,
         )
@@ -4116,6 +4155,7 @@ def run_sequence_streaming_worker(
                         member_mod_offset=mod_offset,
                         member_mod_stride=mod_stride,
                         fragments="only",
+                        source_cluster=source_cluster_kind is not None,
                     ),
                     f"{src_tag}_fragment",
                     admit_all_l1_clean=True,
@@ -4783,6 +4823,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="FASTA `FL=0` fragments: excluded from Track A; Track B ingests them under `<source_tag>_fragment`.",
     )
+    pq_cmd.add_argument(
+        "--source-records",
+        choices=SOURCE_RECORD_KINDS,
+        default=None,
+        help="What the source's records are with respect to its own clustering (recorded in shard manifests).",
+    )
+    pq_cmd.add_argument(
+        "--source-cluster-kind",
+        default=None,
+        help="Name of the source's own cluster id carried as `SC=<int>` in FASTA chunk headers (cluster members only).",
+    )
     pq_cmd.add_argument("--allow-root-overlay-scratch", action="store_true")
     pq_cmd.add_argument("--diamond-batch-sequences", type=int, default=350000)
     pq_cmd.add_argument("--first-shard-target-tokens", type=int, default=80_000_000)
@@ -4954,6 +5005,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             omg_url_template=args.omg_url_template,
             named_seq_sources=args.named_seq_source,
             split_fasta_fragments=bool(args.split_fasta_fragments),
+            source_records=args.source_records,
+            source_cluster_kind=args.source_cluster_kind,
             diamond_batch_sequences=args.diamond_batch_sequences,
             first_shard_target_tokens=args.first_shard_target_tokens,
             shard_target_tokens=args.shard_target_tokens,

@@ -206,6 +206,9 @@ def run_task(args: argparse.Namespace, hub: Hub, lease: LeasedTask, task: dict[s
                 cmd.append("--complement-shield-evicted-only")
             if task.get("split_fasta_fragments"):
                 cmd.append("--split-fasta-fragments")
+            for key in ("source_records", "source_cluster_kind"):
+                if task.get(key):
+                    cmd += [f"--{key.replace('_', '-')}", str(task[key])]
             lease.run(cmd, log_p)
 
         elif kind == "struct3d_foldseek_flat":

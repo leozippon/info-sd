@@ -1199,3 +1199,46 @@ def test_structure_confidence_is_null_for_experimental_chains_and_filtered_only_
     assert _active(min_plddt=70.0, null_confidence="drop") == {"afdb50": (1, 2, 0), "pdb_experimental": (2, 0, 2)}
     with pytest.raises(ValueError, match="null_confidence"):
         build_track_a_zero_leakage_index(root, verify_binary_sha256=False, min_plddt=70.0)
+
+
+def test_source_cluster_ids_are_counted_per_kind_and_tag_after_dedup(tmp_path: Path) -> None:
+    rng = np.random.default_rng(97)
+    root = tmp_path / "mc"
+    s = [_rand_seq(rng, 60 + i) for i in range(4)]
+
+    def _rec(sq: str, cluster: int | None) -> tuple[np.ndarray, int, int, int | None]:
+        t = encode_aa20_bytes(sq)
+        assert t is not None
+        return (t, 0, seq_hash64(sq), cluster)
+
+    def _write(path: Path, recs: list, tag: str, **kw: object) -> None:
+        write_sequence_megacorpus_shard(
+            path,
+            recs,
+            shard_id=path.name,
+            source_tag=tag,
+            decontamination_shields=_make_valid_shields_dict(include_l3=False),
+            min_free_gib=0.05,
+            forbid_root_overlay=False,
+            **kw,
+        )
+
+    members = {"source_records": "cluster_members", "source_cluster_kind": "bfd_a3m_entry"}
+    _write(root / SEQ_BASE_DIRNAME / "bfd_a", [_rec(s[0], 5), _rec(s[1], 5), _rec(s[2], 7)], "bfd_metaclust", **members)
+    comp = root / SEQ_COMPLEMENT_DIRNAME / "bfd_b"
+    _write(comp, [_rec(s[0], 5), _rec(s[3], 9)], "bfd_metaclust_homolog_complement", **members)
+    _stamp_complement_track(comp)
+    with pytest.raises(ValueError, match="lack a bfd_a3m_entry id"):
+        _write(tmp_path / "bad1", [_rec(s[0], None)], "bfd_metaclust", **members)
+    with pytest.raises(ValueError, match="no source_cluster_kind"):
+        _write(tmp_path / "bad2", [_rec(s[0], 5)], "bfd_metaclust")
+
+    ta = build_track_a_zero_leakage_index(root, verify_binary_sha256=True)
+    assert ta["source_clusters"] == {"bfd_a3m_entry": {"n_distinct_active": 2, "by_source_tag": {"bfd_metaclust": 2}}}
+    assert ta["by_source_tag"]["sequences"]["bfd_metaclust"]["n_source_clusters_active"] == 2
+    # Track B: the complement copy of s[0] is a duplicate, so only cluster 9 is new there
+    tb = build_track_b_open_comparable_index(root, verify_binary_sha256=True)
+    assert tb["source_clusters"]["bfd_a3m_entry"] == {
+        "n_distinct_active": 3,
+        "by_source_tag": {"bfd_metaclust": 2, "bfd_metaclust_homolog_complement": 1},
+    }
