@@ -608,7 +608,7 @@ def freeze_flagship_sizing_predictions(
             "target_global_real_tokens": int(control_cfg.target_global_real_tokens or target_global_real_tokens),
             "model_spec": mspec.to_dict(),
             "parameter_counts": brk,
-            "stage3_flagship_config": control_cfg.to_dict(),
+            "flagship_config": control_cfg.to_dict(),
         }
 
     # Build sparse realized-token milestone predictions (including marginal_control_real_tokens + 25B, 50B, 75B, ...)
@@ -893,9 +893,9 @@ def emit_flagship_prospective_control_manifests(
     emitted_controls: dict[str, dict[str, Any]] = {}
     for ctrl_key, ctrl_label, _ in CONTROL_SPECS_ORDER:
         c_entry = controls[ctrl_key]
-        cfg_obj = FlagshipConfig.from_dict(c_entry["stage3_flagship_config"])
+        cfg_obj = FlagshipConfig.from_dict(c_entry["flagship_config"])
         slug = slugify_token(ctrl_key.lower())
-        cfg_path = configs_dir / f"{slug}_stage3_config.json"
+        cfg_path = configs_dir / f"{slug}_flagship_config.json"
         cfg_sha = write_json_with_sha256(cfg_path, cfg_obj.to_dict())
         rel_cfg = os.path.relpath(cfg_path, out_root).replace(os.sep, "/")
 
@@ -926,7 +926,7 @@ def emit_flagship_prospective_control_manifests(
         "controls": emitted_controls,
     }
     write_json_with_sha256(
-        out_root / "stage3_prospective_controls_manifest.json",
+        out_root / "flagship_prospective_controls_manifest.json",
         manifest,
     )
     return manifest

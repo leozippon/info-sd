@@ -799,7 +799,7 @@ def test_freeze_flagship_sizing_adjacent_controls_and_git_commit_gate(tmp_path: 
     )
 
     freeze_path = repo_dir / "results" / "frozen_flagship_sizing_predictions.json"
-    manifests_out = repo_dir / "stage3_manifests"
+    manifests_out = repo_dir / "flagship_manifests"
 
     assert (
         controls_cli_main(
@@ -853,7 +853,7 @@ def test_freeze_flagship_sizing_adjacent_controls_and_git_commit_gate(tmp_path: 
         assert c["use_sequence_packing"] is True
         assert c["target_global_real_tokens"] == 1_048_576
         # Validate FlagshipConfig round-trips cleanly with semantic de-numbered experiment tag
-        control_cfg = FlagshipConfig.from_dict(c["stage3_flagship_config"])
+        control_cfg = FlagshipConfig.from_dict(c["flagship_config"])
         assert control_cfg.struct_batch_ratio == pytest.approx(0.40)
         assert control_cfg.extra_tags["prospective_experiment"] == "flagship_adjacent_scale_controls"
 
@@ -921,7 +921,7 @@ def test_freeze_flagship_sizing_adjacent_controls_and_git_commit_gate(tmp_path: 
         )
         == 0
     )
-    exec_manifest = json.loads((manifests_out / "stage3_prospective_controls_manifest.json").read_text(encoding="utf-8"))
+    exec_manifest = json.loads((manifests_out / "flagship_prospective_controls_manifest.json").read_text(encoding="utf-8"))
     assert exec_manifest["schema"] == PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA
     assert exec_manifest["pre_launch_freeze_verified"] is True
     assert exec_manifest["freeze_committed_in_git_head"] == head_sha
