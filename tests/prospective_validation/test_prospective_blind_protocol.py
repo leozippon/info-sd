@@ -1,4 +1,4 @@
-"""CPU tests for the pre-registered Exp-1 / Exp-2 freeze, blind gate, and blind evaluation protocol."""
+"""CPU tests for the pre-registered demand and supply freezes, blind gates, and blind evaluations."""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -11,14 +11,13 @@ from typing import Any
 
 import numpy as np
 import pytest
+import torch
 
 from src.infosd.prospective_validation import demand_supply_matrix as dsm
 from src.infosd.prospective_validation.demand_supply_matrix import (
     CONFIG_A_ID,
     CONFIG_B_ID,
-    CONFIG_C_MLM40_ID,
     DEMAND_FREEZE_DIAGNOSTIC_SCHEMA,
-    EXPERIMENT_DEMAND_MATRIX,
     EXPERIMENT_SUPPLY_COLLAPSE,
     FROZEN_DEMAND_PREDICTION_SCHEMA,
     FROZEN_DEMAND_REL_PATH,
@@ -28,11 +27,15 @@ from src.infosd.prospective_validation.demand_supply_matrix import (
     PROSPECTIVE_RUN_RECEIPT_SCHEMA,
     RANDOM_SUPPLY_CALIBRATION_SCHEMA,
     ProspectiveRunSpec,
-    assess_supply_convergence,
+    admissible_log_shift_range,
+    assess_supply_ratio_acceptance,
     atomic_write_canonical_infosd_json,
+    bootstrap_horizontal_log_shift,
     calibrate_pure_random_supply,
     classify_demand_verdict,
+    classify_supply_verdict,
     enforce_prospective_phase_and_blind_gate,
+    estimate_horizontal_log_shift,
     evaluate_demand_blind,
     evaluate_supply_collapse,
     fit_demand_models,
@@ -43,6 +46,7 @@ from src.infosd.prospective_validation.demand_supply_matrix import (
     queue_demand_blind_specs,
     queue_demand_calibration_specs,
     queue_supply_blind_specs,
+    supply_trajectory_epoch_grid,
     threshold_capacity,
 )
 
@@ -104,12 +108,15 @@ def _emit_receipt(
     scale_s: float,
     world_size: int = 8,
     global_step: int | None = None,
+    p_total: int | None = None,
 ) -> None:
     """Receipt of queued `spec` on a planted saturating curve `y = 1 - exp(-P / s)` split 30/70 into
-    shared/family gains, plus the worker's final `live/<run_id>/live.json` (realized world size, steps)."""
+    shared/family gains, plus the worker's final `live/<run_id>/live.json` (realized world size, steps).
+    `P` is the nominal tier size unless the built model's `p_total` is given."""
     run_id, scale_id, seed = spec["run_id"], spec["scale_id"], int(spec["seed"])
     jitter = 0.002 * (SEEDS.index(seed) - 1) if scale_id in MULTI_SEED_TIERS else 0.0
-    y_val = 1.0 - math.exp(-float(spec["target_p_total"]) / float(scale_s))
+    p_total = int(spec["target_p_total"]) if p_total is None else int(p_total)
+    y_val = 1.0 - math.exp(-float(p_total) / float(scale_s))
     tokens = int(spec["target_realized_tokens"])
     atomic_write_canonical_infosd_json(
         runs_dir / f"{run_id}.json",
@@ -119,8 +126,9 @@ def _emit_receipt(
             **{k: spec[k] for k in ("run_id", "experiment", "phase", "config_id", "scale_id", "seed")},
             **{k: spec[k] for k in ("m_superfamilies", "target_d_tokens", "target_realized_tokens")},
             "realized_tokens_seen": tokens,
+            "realized_dataset_d_tokens": int(spec["target_d_tokens"]),
             "run_spec": dict(spec),
-            "parameter_counts": {"n_params_total": int(spec["target_p_total"])},
+            "parameter_counts": {"n_params_total": p_total},
             "delta_h_shared_cal": 0.3 * y_val,
             "delta_h_family": 0.7 * y_val + jitter,
         },
@@ -501,168 +509,465 @@ def test_demand_freeze_rejects_noncanonical_training_and_records_exclusions(tmp_
     assert frozen["blind_design"]["canonical_world_size"] == 8
 
 
-def test_supply_convergence_rule() -> None:
-    def traj(vals: list[float]) -> list[dict[str, float]]:
-        return [{"epoch": e, "c_tot_t": v} for e, v in zip((25, 50, 75, 100), vals)]
-
-    ok = assess_supply_convergence(traj([0.2, 0.5, 0.70, 0.72]), 100)
-    assert ok["status"] == "converged" and ok["reference_epoch"] == 75
-    assert math.isclose(ok["relative_change"], 0.02 / 0.72)
-    slow = assess_supply_convergence(traj([0.2, 0.5, 0.60, 0.72]), 100)
-    assert slow["status"] == "not_converged"
-    dead = assess_supply_convergence(traj([0.0, 0.0, 0.0, 0.0]), 100)
-    assert dead["status"] == "not_converged" and dead["reason"] == "nonpositive_final_supply"
-    with pytest.raises(ValueError, match="final epoch"):
-        assess_supply_convergence(traj([0.1, 0.2, 0.3, 0.4])[:3], 100)
-
-
 LOG2_20 = math.log2(20.0)
+SUPPLY_TIERS = ("1m", "1.5m", "2m", "4m", "8m", "20m", "50m", "125m")
+SUPPLY_E_MAX = dsm.SUPPLY_CALIBRATION_EPOCHS
+# P_total of the registered design at M = 1024: Config A's receipts and Config B's constructor
+P_TOTAL_A = (1_003_680, 1_500_736, 1_999_392, 3_993_152, 8_010_048, 20_003_520, 49_865_216, 124_839_936)
+P_TOTAL_B = (999_166, 1_500_786, 1_999_296, 3_999_294, 8_000_118, 20_000_172, 49_996_684, 124_997_518)
 
 
-def _supply_record(
-    cid: str, l_train: list[float], *, l_cal: list[float], l_raw: list[float] | None = None, h_uni: float = LOG2_20
-) -> dict[str, Any]:
-    """Per-config random-supply record on the epoch grid (300, 600, 900, 1200) with D_rand = P = 1e6."""
-    traj = [
-        {
-            "epoch": e,
-            "L_train": lt,
-            "L_heldout_raw": lr,
-            "L_heldout_cal": lc,
-            "T_heldout": 1.0,
-            "H_unigram": h_uni,
-        }
-        for e, lt, lc, lr in zip((300, 600, 900, 1200), l_train, l_cal, l_raw or l_cal)
+def _shift(ref_means: list[float], means: list[float]) -> dict[str, Any]:
+    return estimate_horizontal_log_shift(P_TOTAL_A, ref_means, P_TOTAL_B, means)
+
+
+def test_horizontal_log_shift_recovers_planted_shifts_without_extrapolating() -> None:
+    def log_linear(p_val: float) -> float:
+        return 0.17 + 0.0167 * math.log(p_val)
+
+    def knee(p_val: float) -> float:
+        return 1.0 - math.exp(-p_val / 8.0e6)
+
+    for curve, tol in ((log_linear, 1.0e-4), (knee, 0.05)):
+        ref = [curve(p) for p in P_TOTAL_A]
+        for delta in (math.log(3.0), -math.log(2.0)):
+            res = _shift(ref, [curve(p * math.exp(delta)) for p in P_TOTAL_B])
+            assert res["status"] == "resolved" and abs(res["delta_hat"] - delta) < tol, (curve.__name__, delta, res)
+        # Shift ln 3 moves Config B's two largest tiers beyond Config A's range; the others carry the fit
+        assert _shift(ref, [curve(3.0 * p) for p in P_TOTAL_B])["n_tiers"] == 6
+        # Negative case: the same curve at the same parameter counts is no shift, whatever was predicted
+        same = _shift(ref, [curve(p) for p in P_TOTAL_B])
+        assert same["status"] == "resolved" and abs(same["delta_hat"]) < tol
+        assert classify_supply_verdict(math.log(3.0), same["delta_hat"], [-0.01, 0.01], 1.0)["verdict"] == "refuted"
+
+        # No extrapolation: a shift beyond the admissible range is unresolved, at either end
+        for delta in (-math.log(6.0), math.log(12.0)):
+            far = _shift(ref, [curve(p * math.exp(delta)) for p in P_TOTAL_B])
+            assert far == {
+                "status": "unresolved",
+                "reason": "minimum_at_end_of_admissible_shifts",
+                "delta_hat": None,
+                "mean_squared_residual": None,
+                "n_tiers": None,
+            }
+
+    # Admissible shifts keep five Config B tiers inside Config A's range: 4m must not fall below A's 1m tier
+    lo, hi = admissible_log_shift_range(P_TOTAL_A, P_TOTAL_B)
+    assert 0.0 <= lo - math.log(P_TOTAL_A[0] / P_TOTAL_B[3]) < dsm.SUPPLY_SHIFT_GRID_STEP
+    assert hi == dsm.SUPPLY_SHIFT_SEARCH_LOG_RANGE == math.log(8.0)
+    # Minimum-tier rule: four tiers can never locate a shift
+    ref = [log_linear(p) for p in P_TOTAL_A]
+    few = estimate_horizontal_log_shift(P_TOTAL_A, ref, P_TOTAL_B[2:6], [log_linear(p) for p in P_TOTAL_B[2:6]])
+    assert few["status"] == "unresolved" and few["reason"] == "fewer_than_min_tiers_inside_reference_range"
+    assert admissible_log_shift_range(P_TOTAL_A, P_TOTAL_B[2:6]) is None
+
+    # The reference curve is the isotonic fit: a dip in Config A's means is pooled before interpolation
+    dipped = [log_linear(p) for p in P_TOTAL_A]
+    dipped[3], dipped[4] = dipped[4], dipped[3]
+    pooled = isotonic_non_decreasing(dipped)
+    assert pooled[3] == pooled[4]
+    on_pooled = _shift(dipped, [float(np.interp(math.log(2.0 * p), np.log(P_TOTAL_A), pooled)) for p in P_TOTAL_B[:7]] + [0.0])
+    assert abs(on_pooled["delta_hat"] - math.log(2.0)) < 1.0e-4 and on_pooled["mean_squared_residual"] < 1.0e-12
+
+    cells = [{"P_total": float(p), "delta_h_shared_cal": [0.1, 0.1], "delta_h_family": [0.2, 0.21]} for p in P_TOTAL_A]
+    single = [{**c, "delta_h_shared_cal": [0.1], "delta_h_family": [0.2]} for c in cells]
+    with pytest.raises(RuntimeError, match=">= 2 seeds in every tier"):
+        bootstrap_horizontal_log_shift(cells, single, n_draws=2, rng=np.random.default_rng(0))
+
+
+def test_supply_verdict_classification_table() -> None:
+    pred = math.log(3.0)
+    table: list[tuple[float, float | None, list[float] | None, float, str]] = [
+        (math.log(1.4), 0.3, [0.2, 0.4], 1.0, "non_diagnostic"),
+        (-math.log(1.4), None, None, 0.0, "non_diagnostic"),
+        (pred, pred - 0.3, [0.5, 1.1], 1.0, "supported"),
+        (pred, pred + 0.4, [1.2, 1.8], 1.0, "supported"),
+        (-pred, -pred + 0.2, [-1.2, -0.6], 1.0, "supported"),
+        # Within ln 1.5 of the prediction and closer to it, but the interval reaches the null
+        (pred, pred - 0.3, [-0.1, 1.1], 1.0, "inconclusive"),
+        # Too few resolved bootstrap draws: the interval is unusable in either direction
+        (pred, pred - 0.3, [0.5, 1.1], 0.94, "inconclusive"),
+        (pred, 0.05, [-0.1, 0.2], 0.94, "inconclusive"),
+        (pred, None, None, 0.0, "inconclusive"),
+        (pred, 0.05, [-0.1, 0.2], 1.0, "refuted"),
+        (pred, -0.4, [-0.6, -0.2], 1.0, "refuted"),
+        # More than ln 1.5 from the prediction, yet still closer to it than to the null
+        (pred, 0.6, [0.5, 0.7], 1.0, "inconclusive"),
+        (pred, pred + 0.5, [1.4, 1.8], 1.0, "inconclusive"),
     ]
-    return {
-        "config_id": cid,
-        "memorization_reference": dsm.SUPPLY_REFERENCE_PROTOCOL,
-        "d_rand_tokens": 1_000_000,
-        "heldout_reference_tokens": 20_000,
-        "epochs": 1200,
-        "trajectory_epoch_grid": [300, 600, 900, 1200],
-        "trajectory": traj,
-        "parameter_counts": {"n_params_total": 1_000_000},
-        "training_mask_rate": 0.40 if cid == CONFIG_C_MLM40_ID else 0.15,
-        "bpe_vocab_size": 4096,
-    }
+    for delta_pred, delta_hat, interval, valid, expected in table:
+        got = classify_supply_verdict(delta_pred, delta_hat, interval, valid)
+        assert got["verdict"] == expected, (delta_pred, delta_hat, interval, valid, got)
+    assert math.isclose(classify_supply_verdict(pred, 0.6, [0.5, 0.7], 1.0)["log_error"], pred - 0.6)
 
 
-def _random_supply_doc(path: Path, scale_id: str, c_vals: dict[str, float], *, converged: bool = True, legacy: bool = False) -> Path:
-    """Scale calibration whose common reference is the unigram entropy and whose final c_j equals `c_vals`."""
+def _supply_calibration(
+    path: Path,
+    c_by_config: dict[str, tuple[float, float, float]],
+    *,
+    p_total: dict[str, int],
+    epochs: int = SUPPLY_E_MAX,
+    record_overrides: dict[str, Any] | None = None,
+) -> Path:
+    """Calibration file (registered protocol unless overridden) whose `c_j` at `(E / 2, 0.9 E, E)` equal
+    `c_by_config`; the common reference is the unigram entropy."""
+    grid = [epochs // 2, (9 * epochs) // 10, epochs]
+    d_rand = 6_400_000
     configs: dict[str, Any] = {}
-    for cid, c_val in c_vals.items():
-        shape = (0.5, 0.9, 1.0, 1.0) if converged or cid == CONFIG_A_ID else (0.2, 0.4, 0.6, 1.0)
-        rec = _supply_record(cid, [LOG2_20 - f * c_val for f in shape], l_cal=[LOG2_20 + 0.01] * 4)
-        if legacy:
-            rec = {**rec, "memorization_reference": "heldout_random", "trajectory": [{"epoch": 1200, "L_train_pool": 4.0}]}
-        configs[cid] = rec
+    for cid, c_vals in c_by_config.items():
+        configs[cid] = {
+            "config_id": cid,
+            "scale_id": "8m",
+            "target_p_total": 8_000_000,
+            "d_rand_tokens": d_rand,
+            "heldout_reference_tokens": 1_048_576,
+            "seq_len": 256,
+            "seed": 20261209,
+            "epochs": epochs,
+            "memorization_reference": dsm.SUPPLY_REFERENCE_PROTOCOL,
+            "training": {
+                "world_size": 8,
+                "micro_batch_size": 64,
+                "grad_accum_steps": 1,
+                "optimizer": "muon",
+                "lr_schedule": "wsd",
+                "peak_lr": 1.0e-3 if cid == CONFIG_A_ID else 2.0e-3,
+                "weight_decay": 0.0,
+                "precision": "bf16",
+                "training_mask_rate": 0.15,
+            },
+            "readout": {"mask_rate": 0.15, "n_sequences": 4096, "n_draws": 8, "eval_seed": 20261764, "heldout_seed": 21261212},
+            "trajectory_epoch_grid": grid,
+            "trajectory": [
+                {
+                    "epoch": e,
+                    "L_train": LOG2_20 - c_val * p_total[cid] / d_rand,
+                    "L_objective_epoch_mean": LOG2_20 - 0.9 * c_val * p_total[cid] / d_rand,
+                    "L_heldout_raw": LOG2_20 + 0.05,
+                    "L_heldout_cal": LOG2_20 + 0.01,
+                    "T_heldout": 1.2,
+                    "H_unigram": LOG2_20,
+                }
+                for e, c_val in zip(grid, c_vals)
+            ],
+            "parameter_counts": {"n_params_total": p_total[cid]},
+            **(record_overrides or {}),
+        }
     atomic_write_canonical_infosd_json(
-        path,
-        {"schema": RANDOM_SUPPLY_CALIBRATION_SCHEMA, "calibration_scale_id": scale_id, "epochs": 1200, "configs": configs},
+        path, {"schema": RANDOM_SUPPLY_CALIBRATION_SCHEMA, "calibration_scale_id": "8m", "epochs": epochs, "configs": configs}
     )
     return path
 
 
+def test_supply_ratio_acceptance_conditions() -> None:
+    def assess(c_a: tuple[float, float, float], c_b: tuple[float, float, float]) -> dict[str, Any]:
+        grid = (SUPPLY_E_MAX // 2, (9 * SUPPLY_E_MAX) // 10, SUPPLY_E_MAX)
+        configs = {
+            cid: {"c_trajectory": [{"epoch": 1, "c_tot_t": 0.0}] + [{"epoch": e, "c_tot_t": v} for e, v in zip(grid, c)]}
+            for cid, c in ((CONFIG_A_ID, c_a), (CONFIG_B_ID, c_b))
+        }
+        return assess_supply_ratio_acceptance({"configs": configs}, SUPPLY_E_MAX)
+
+    ok = assess((0.30, 0.40, 0.45), (0.60, 0.84, 0.99))
+    assert ok["accepted"] and ok["failed_conditions"] == []
+    assert ok["epochs"] == {"half": 4000, "pre_cooldown": 7200, "final": 8000}
+    assert math.isclose(ok["log_ratio_c_B_over_c_A"]["final"], math.log(2.2))
+    assert math.isclose(ok["pre_cooldown_log_ratio_change"], math.log(2.1 / 2.0))
+    # Each configuration's own pre-cooldown growth is recorded, never gated
+    assert math.isclose(ok["pre_cooldown_log_change_of_c"][CONFIG_A_ID], math.log(0.40 / 0.30))
+    assert math.isclose(ok["pre_cooldown_log_change_of_c"][CONFIG_B_ID], math.log(0.84 / 0.60))
+
+    assert assess((0.30, 0.40, 0.0), (0.60, 0.84, 0.99))["failed_conditions"] == ["config_a_final_supply_positive"]
+    assert assess((0.30, 0.40, 0.45), (0.60, 0.84, 0.0))["failed_conditions"] == ["config_b_final_supply_positive"]
+    # The ratio moves by a factor 1.2 between E_max / 2 and 0.9 E_max; 1.09 passes, the tolerance is ln 1.1
+    drift = assess((0.30, 0.40, 0.45), (0.60, 0.96, 0.99))
+    assert drift["failed_conditions"] == ["ratio_stable_before_cooldown"] and not drift["accepted"]
+    assert math.isclose(drift["pre_cooldown_log_ratio_change"], math.log(1.2))
+    assert assess((0.30, 0.40, 0.45), (0.60, 0.872, 0.99))["accepted"]
+    # A configuration that has not started memorizing at E_max / 2 leaves the ratio undefined there
+    late = assess((0.0, 0.40, 0.45), (0.60, 0.84, 0.99))
+    assert late["failed_conditions"] == ["ratio_stable_before_cooldown"]
+    assert late["log_ratio_c_B_over_c_A"]["half"] is None and late["pre_cooldown_log_ratio_change"] is None
+    with pytest.raises(RuntimeError, match="lacks the acceptance epochs"):
+        assess_supply_ratio_acceptance(
+            {"configs": {cid: {"c_trajectory": [{"epoch": SUPPLY_E_MAX, "c_tot_t": 0.5}]} for cid in (CONFIG_A_ID, CONFIG_B_ID)}},
+            SUPPLY_E_MAX,
+        )
+
+
 def test_supply_reference_follows_train_savings_under_overfitting() -> None:
-    # Config A: calibrated held-out loss dips just below the unigram entropy (the common reference)
-    rec_a = _supply_record(CONFIG_A_ID, [4.20, 3.90, 3.81, 3.80], l_cal=[4.320, 4.3195, 4.321, 4.3215], l_raw=[4.33, 4.40, 4.45, 4.46])
-    # Overfitting Config C: raw held-out loss rises far above the unigram entropy while train loss falls
-    rec_c = _supply_record(CONFIG_C_MLM40_ID, [4.17, 4.00, 3.92, 3.91], l_cal=[4.3219, 4.3219, 4.3219, 4.3219], l_raw=[4.74, 5.00, 5.20, 5.30])
+    def record(cid: str, l_train: list[float], l_cal: list[float], l_raw: list[float], h_uni: float = LOG2_20) -> dict[str, Any]:
+        traj = [
+            {"epoch": e, "L_train": lt, "L_objective_epoch_mean": lt + 0.02, "L_heldout_raw": lr, "L_heldout_cal": lc, "T_heldout": 1.0, "H_unigram": h_uni}
+            for e, lt, lc, lr in zip((300, 600, 900, 1200), l_train, l_cal, l_raw)
+        ]
+        return {
+            "config_id": cid,
+            "memorization_reference": dsm.SUPPLY_REFERENCE_PROTOCOL,
+            "d_rand_tokens": 1_000_000,
+            "heldout_reference_tokens": 20_000,
+            "epochs": 1200,
+            "trajectory_epoch_grid": [300, 600, 900, 1200],
+            "trajectory": traj,
+            "parameter_counts": {"n_params_total": 1_000_000},
+        }
+
+    # Config A overfits: its raw held-out loss rises far above the unigram entropy while its calibrated
+    # held-out loss dips just below it (the common reference) and its train loss keeps falling
+    rec_a = record(CONFIG_A_ID, [4.20, 3.90, 3.81, 3.80], [4.320, 4.3195, 4.321, 4.3215], [4.33, 4.40, 4.45, 4.46])
     # Config B memorized nothing: train loss never drops below the reference
-    rec_b = _supply_record(CONFIG_B_ID, [4.33, 4.325, 4.3222, 4.3221], l_cal=[4.3219] * 4, h_uni=4.3225)
-    sup = dsm.supply_constants_from_trajectories({CONFIG_A_ID: rec_a, CONFIG_B_ID: rec_b, CONFIG_C_MLM40_ID: rec_c})
+    rec_b = record(CONFIG_B_ID, [4.33, 4.325, 4.3222, 4.3221], [4.3219] * 4, [4.3219] * 4, h_uni=4.3225)
+    sup = dsm.supply_constants_from_trajectories({CONFIG_A_ID: rec_a, CONFIG_B_ID: rec_b})
     assert sup["H_ref"] == 4.3195
     assert sup["H_ref_source"] == {"source": "heldout_calibrated", "config_id": CONFIG_A_ID, "epoch": 600}
     assert math.isclose(sup["per_config_min_reference_spread"], 4.3219 - 4.3195)
-    c_fin = {cid: v["c_final"] for cid, v in sup["configs"].items()}
-    assert math.isclose(c_fin[CONFIG_A_ID], 4.3195 - 3.80) and math.isclose(c_fin[CONFIG_C_MLM40_ID], 4.3195 - 3.91)
-    assert c_fin[CONFIG_A_ID] > c_fin[CONFIG_C_MLM40_ID] > c_fin[CONFIG_B_ID] == 0.0
-    assert sup["configs"][CONFIG_A_ID]["convergence"]["status"] == "converged"
-    assert sup["configs"][CONFIG_B_ID]["c_infty"] is None
-    # Records without the raw trajectory are unusable, never silently re-interpreted
-    with pytest.raises(RuntimeError, match="lacks fields"):
-        dsm.supply_constants_from_trajectories({CONFIG_A_ID: {**rec_a, "trajectory": [{**rec_a["trajectory"][0], "T_heldout": None}]}})
+    assert math.isclose(sup["configs"][CONFIG_A_ID]["c_final"], 4.3195 - 3.80)
+    assert [pt["c_tot_t"] for pt in sup["configs"][CONFIG_B_ID]["c_trajectory"]] == [0.0] * 4
+    # Records without the full trajectory are unusable, never silently re-interpreted
+    for field in ("T_heldout", "L_objective_epoch_mean"):
+        with pytest.raises(RuntimeError, match="lacks fields"):
+            dsm.supply_constants_from_trajectories({CONFIG_A_ID: {**rec_a, "trajectory": [{**rec_a["trajectory"][0], field: None}]}})
+    with pytest.raises(RuntimeError, match="not the final epoch"):
+        dsm.supply_constants_from_trajectories({CONFIG_A_ID: {**rec_a, "trajectory": rec_a["trajectory"][:3]}})
 
 
-def test_supply_freeze_guards_and_reciprocity_end_to_end(tmp_path: Path) -> None:
+def _supply_repo(tmp_path: Path) -> dict[str, Any]:
+    """Committed demand freeze of a design with three seeds in each registered tier (planted saturating
+    curves), plus the parameter counts the registered calibration must report."""
+
     def law(m_val: int) -> float:
         return KAPPA * _k_reuse(m_val)
 
-    env = _frozen_demand_repo(tmp_path, law)
-    repo, work = env["repo"], env["work"]
-    c_vals = {CONFIG_A_ID: 0.72, CONFIG_B_ID: 0.45, CONFIG_C_MLM40_ID: 0.24}
-    rand_20m = _random_supply_doc(work / "rand_20m.json", "20m", c_vals)
-    rand_50m = _random_supply_doc(work / "rand_50m.json", "50m", {k: v * (1.1 if k == CONFIG_A_ID else 1.0) for k, v in c_vals.items()})
-    out = repo / FROZEN_SUPPLY_REL_PATH
-    dem: dict[str, Any] = {"frozen_demand_json": env["pred"]}
+    repo, work = tmp_path / "repo", tmp_path / "work"
+    _init_repo(repo)
+    work.mkdir()
+    queue = work / "demand_calibration_queue.json"
+    doc = queue_demand_calibration_specs(
+        queue, calibration_m_tiers=CAL_M, capacity_tiers=SUPPLY_TIERS, multi_seed_tiers=SUPPLY_TIERS, seeds=SEEDS
+    )
+    # The queue builder leaves the 1.5m tier single-seed; the registered design queue holds all three seeds
+    top_up = [
+        {**sp, "seed": sd, "run_id": sp["run_id"].replace(f"seed{SEEDS[0]}", f"seed{sd}")}
+        for sp in doc["specs"]
+        if sp["scale_id"] == "1.5m"
+        for sd in SEEDS[1:]
+    ]
+    assert len(doc["specs"]) + len(top_up) == len(CAL_M) * len(SUPPLY_TIERS) * len(SEEDS)
+    atomic_write_canonical_infosd_json(queue, {**doc, "n_specs": len(doc["specs"]) + len(top_up), "specs": doc["specs"] + top_up})
+    runs = work / "calibration_runs"
+    _emit_specs(runs, _all_calibration_specs([queue]), law)
+    demand = repo / FROZEN_DEMAND_REL_PATH
+    freeze_demand_predictions(
+        runs, demand, queue_jsons=[queue], sizing_receipt_json=_write_sizing_receipt(work / "sizing.json"), n_bootstrap=50, bootstrap_seed=7
+    )
+    _commit(repo, [demand, Path(f"{demand}.sha256")])
+    return {
+        "repo": repo,
+        "work": work,
+        "runs": runs,
+        "demand": demand,
+        "curve_scale": law(1024),
+        # Synthetic Config A receipts report their nominal size; Config B's comes from its constructor
+        "p_total": {CONFIG_A_ID: 8_000_000, CONFIG_B_ID: P_TOTAL_B[4]},
+    }
 
-    # Supply predictions never read a blind tier
-    for bad_m in (4096, 777):
-        with pytest.raises(ValueError, match=r"must be an Exp-1 calibration M \[512, 1024, 2048\]"):
-            freeze_supply_predictions([rand_20m], out, reference_m=bad_m, **dem)
-    with pytest.raises(RuntimeError, match=f"lacks the {dsm.SUPPLY_REFERENCE_PROTOCOL} trajectory"):
-        freeze_supply_predictions([_random_supply_doc(work / "legacy.json", "20m", c_vals, legacy=True)], out, **dem)
-    unconv = _random_supply_doc(work / "unconv.json", "20m", c_vals, converged=False)
-    with pytest.raises(RuntimeError, match="c_infty not converged"):
-        freeze_supply_predictions([unconv], out, **dem)
-    allowed = freeze_supply_predictions([unconv], repo / "configs/prospective_validation/allowed_unconverged.json", allow_unconverged=True, n_bootstrap=50, **dem)
-    assert allowed["supply"]["allow_unconverged"] is True
-    drift = _random_supply_doc(work / "rand_drift.json", "125m", {k: v * (1.4 if k == CONFIG_A_ID else 1.0) for k, v in c_vals.items()})
-    with pytest.raises(RuntimeError, match="more than 25% across scales"):
-        freeze_supply_predictions([rand_20m, drift], out, supply_scale_id="20m", **dem)
-    with pytest.raises(ValueError, match="choose one with --supply-scale"):
-        freeze_supply_predictions([rand_20m, rand_50m], out, **dem)
+
+def test_supply_freeze_refuses_unregistered_or_unstable_calibrations(tmp_path: Path) -> None:
+    env = _supply_repo(tmp_path)
+    work, out = env["work"], env["repo"] / FROZEN_SUPPLY_REL_PATH
+    kw: dict[str, Any] = {"frozen_demand_json": env["demand"], "n_bootstrap": 50}
+    stable_a, stable_b = (0.30, 0.40, 0.45), (0.60, 0.84, 0.99)
+
+    def calibration(name: str, c_a: tuple[float, float, float], c_b: tuple[float, float, float], **overrides: Any) -> Path:
+        return _supply_calibration(work / f"{name}.json", {CONFIG_A_ID: c_a, CONFIG_B_ID: c_b}, p_total=env["p_total"], **overrides)
+
+    # Acceptance: every failing condition refuses the freeze and is named; there is no override
+    for name, c_a, c_b in (
+        ("config_a_final_supply_positive", (0.30, 0.40, 0.0), stable_b),
+        ("config_b_final_supply_positive", stable_a, (0.60, 0.84, 0.0)),
+        ("ratio_stable_before_cooldown", stable_a, (0.60, 0.96, 0.99)),
+    ):
+        with pytest.raises(RuntimeError, match=rf"rejected, failed conditions \['{name}'\].*no override exists"):
+            freeze_supply_predictions([calibration(name, c_a, c_b)], env["runs"], out, **kw)
+
+    # Registered protocol: one scale, one epoch budget, one pool size, both configurations, equal settings
+    with pytest.raises(RuntimeError, match=r"registered \{'scale_id': '8m', 'target_p_total': 8000000, 'epochs': 8000"):
+        freeze_supply_predictions([calibration("short", stable_a, stable_b, epochs=1200)], env["runs"], out, **kw)
+    adamw = {"training": {"world_size": 8, "micro_batch_size": 64, "grad_accum_steps": 1, "optimizer": "adamw", "lr_schedule": "wsd", "peak_lr": 1.0e-3, "weight_decay": 0.0, "precision": "bf16", "training_mask_rate": 0.15}}
+    with pytest.raises(RuntimeError, match=r"training \{.*'optimizer': 'adamw'.*registered \{.*'optimizer': 'muon'"):
+        freeze_supply_predictions([calibration("adamw", stable_a, stable_b, record_overrides=adamw)], env["runs"], out, **kw)
+    with pytest.raises(RuntimeError, match="its natural-data 8m model"):
+        wrong_p = {**env["p_total"], CONFIG_B_ID: 8_000_000}
+        freeze_supply_predictions(
+            [_supply_calibration(work / "wrong_p.json", {CONFIG_A_ID: stable_a, CONFIG_B_ID: stable_b}, p_total=wrong_p)], env["runs"], out, **kw
+        )
+    only_a = _supply_calibration(work / "only_a.json", {CONFIG_A_ID: stable_a}, p_total=env["p_total"])
+    with pytest.raises(RuntimeError, match="must hold exactly"):
+        freeze_supply_predictions([only_a], env["runs"], out, **kw)
+    with pytest.raises(RuntimeError, match="calibrated in more than one file"):
+        freeze_supply_predictions([only_a, calibration("both", stable_a, stable_b)], env["runs"], out, **kw)
+    other_readout = _supply_calibration(
+        work / "only_b_other_readout.json",
+        {CONFIG_B_ID: stable_b},
+        p_total=env["p_total"],
+        record_overrides={"readout": {"mask_rate": 0.15, "n_sequences": 2048, "n_draws": 4, "eval_seed": 20261764, "heldout_seed": 21261212}},
+    )
+    with pytest.raises(RuntimeError, match="calibrated under different settings"):
+        freeze_supply_predictions([only_a, other_readout], env["runs"], out, **kw)
+
+    # Config A's curve must be the receipts the committed demand freeze hashed
+    moved = work / "moved" / "calibration_runs"
+    shutil.copytree(env["runs"], moved)
+    shutil.copytree(env["runs"].parent / "live", moved.parent / "live")
+    victim = moved / "demand_cal_m1024_8m_seed20261219.json"
+    doc = json.loads(victim.read_text(encoding="utf-8"))
+    atomic_write_canonical_infosd_json(victim, {**doc, "delta_h_family": doc["delta_h_family"] + 0.01})
+    with pytest.raises(RuntimeError, match="differ from the digests in the committed demand freeze.*demand_cal_m1024_8m_seed20261219"):
+        freeze_supply_predictions([calibration("stable", stable_a, stable_b)], moved, out, **kw)
     assert not out.exists()
 
-    frozen = freeze_supply_predictions([rand_20m, rand_50m], out, supply_scale_id="20m", n_bootstrap=200, bootstrap_seed=11, **dem)
-    assert frozen["schema"] == FROZEN_SUPPLY_PREDICTION_SCHEMA and frozen["reference_m"] == 1024
-    assert frozen["supply"]["scale_robustness_checked"] is True
-    ref_20m = frozen["supply"]["reference_by_scale"]["20m"]
-    assert ref_20m["H_ref"] == LOG2_20 and ref_20m["H_ref_source"]["source"] == "unigram"
-    for cid, c_val in c_vals.items():
-        assert math.isclose(frozen["supply"]["c_by_config"][cid], c_val, rel_tol=1e-12)
-    p_a = frozen["predictions"][CONFIG_B_ID]["reuse"]["0.90"]["P_theta_A"]
-    assert p_a == env["frozen"]["calibration_profiles"]["1024"]["reuse"]["P_theta"]["0.90"]["P_theta"]
-    for cid in (CONFIG_B_ID, CONFIG_C_MLM40_ID):
-        pr = frozen["predictions"][cid]["reuse"]["0.90"]
-        assert math.isclose(pr["reciprocity"]["P_hat"], c_vals[CONFIG_A_ID] / c_vals[cid] * p_a, rel_tol=1e-12)
-        assert pr["parameter_count_only"]["P_hat"] == p_a
 
+def test_supply_freeze_queue_and_evaluation_end_to_end(tmp_path: Path) -> None:
+    env = _supply_repo(tmp_path)
+    repo, work = env["repo"], env["work"]
+    ratio = 1.8
+    c_a = (0.30, 0.40, 0.45)
+    calibrations = [
+        _supply_calibration(work / "calibration_a.json", {CONFIG_A_ID: c_a}, p_total=env["p_total"]),
+        _supply_calibration(work / "calibration_b.json", {CONFIG_B_ID: tuple(1.02 * ratio * c for c in c_a[:2]) + (ratio * c_a[2],)}, p_total=env["p_total"]),
+    ]
+    out = repo / FROZEN_SUPPLY_REL_PATH
+    frozen = freeze_supply_predictions(calibrations, env["runs"], out, frozen_demand_json=env["demand"], n_bootstrap=200, bootstrap_seed=11)
+    assert frozen["schema"] == FROZEN_SUPPLY_PREDICTION_SCHEMA and frozen["protocol"] == dsm.FROZEN_SUPPLY_PROTOCOL
+    assert frozen["m_superfamilies"] == 1024 and frozen["analysis_tiers"] == list(SUPPLY_TIERS)
+    assert math.isclose(frozen["prediction"]["delta_pred"], math.log(ratio), rel_tol=1e-9)
+    assert frozen["prediction"]["delta_null"] == 0.0 and frozen["prediction"]["verdict_at_freeze"] is None
+    assert frozen["decision_rule"]["text"] == dsm.SUPPLY_DECISION_RULE_TEXT
+    acc = frozen["supply"]["acceptance"]
+    assert acc["accepted"] and math.isclose(acc["pre_cooldown_log_ratio_change"], 0.0, abs_tol=1e-9)
+    assert frozen["supply"]["reference"]["H_ref"] == LOG2_20
+    assert math.isclose(frozen["supply"]["c_by_config"][CONFIG_B_ID], ratio * c_a[2], rel_tol=1e-9)
+    assert [s["configs"] for s in frozen["supply"]["sources"]] == [[CONFIG_A_ID], [CONFIG_B_ID]]
+    # Config A's 24 receipts are recorded with the digests the demand freeze committed
+    demand = json.loads(env["demand"].read_text(encoding="utf-8"))
+    committed = {d["run_id"]: d["sha256"] for d in demand["calibration_receipts"]}
+    assert len(frozen["reference"]["receipts"]) == 24
+    assert all(committed[d["run_id"]] == d["sha256"] and "_m1024_" in d["run_id"] for d in frozen["reference"]["receipts"])
+    design = frozen["blind_design"]
+    assert design["global"]["config_id"] == CONFIG_B_ID and design["tier_templates"] == demand["blind_design"]["tier_templates"]
+    assert design["seeds_by_tier"] == demand["blind_design"]["seeds_by_tier"]
+    assert design["P_total_by_tier"] == dict(zip(SUPPLY_TIERS, P_TOTAL_B))
+    lo, hi = frozen["shift_statistic"]["admissible_shift_range"]
+    assert lo < -math.log(3.9) and hi == math.log(8.0)
+
+    # Hub gate: the frozen file must be committed, exactly once, before anything is queued
+    queue = work / "supply_blind_queue.json"
     with pytest.raises(RuntimeError, match="NOT committed to Git HEAD"):
-        queue_supply_blind_specs(work / "supply_blind_queue.json", frozen_pred_json=out)
+        queue_supply_blind_specs(queue, frozen_pred_json=out)
     _commit(repo, [out, Path(f"{out}.sha256")])
-    q_doc = queue_supply_blind_specs(work / "supply_blind_queue.json", frozen_pred_json=out)
-    cal_alloc = sorted({(sp["scale_id"], sp["seed"]) for sp in _all_calibration_specs(env["queues"])})
-    for cid in (CONFIG_B_ID, CONFIG_C_MLM40_ID):
-        mine = [sp for sp in q_doc["specs"] if sp["config_id"] == cid]
-        assert sorted((sp["scale_id"], sp["seed"]) for sp in mine) == cal_alloc
-        assert all(sp["m_superfamilies"] == 1024 and sp["experiment"] == EXPERIMENT_SUPPLY_COLLAPSE for sp in mine)
-        assert all(sp["frozen_prediction_rel_path"] == FROZEN_SUPPLY_REL_PATH for sp in mine)
-    assert {sp["training_mask_rate"] for sp in q_doc["specs"] if sp["config_id"] == CONFIG_C_MLM40_ID} == {0.40}
+    q_doc = queue_supply_blind_specs(queue, frozen_pred_json=out)
+    assert q_doc["frozen_prediction_sha256"] == dsm.sha256_file(out) and q_doc["n_specs"] == 24
+    assert sorted(sp["run_id"] for sp in q_doc["specs"]) == sorted(
+        f"supply_blind_config_b_m1024_{tier.replace('.', 'p')}_seed{seed}" for tier in SUPPLY_TIERS for seed in SEEDS
+    )
+    a_spec = next(sp for sp in _all_calibration_specs([work / "demand_calibration_queue.json"]) if sp["run_id"] == "demand_cal_m1024_8m_seed20261219")
+    b_spec = next(sp for sp in q_doc["specs"] if sp["run_id"] == "supply_blind_config_b_m1024_8m_seed20261219")
+    differing = {k for k in a_spec if a_spec[k] != b_spec[k]}
+    assert differing == {"run_id", "experiment", "phase", "config_id", "frozen_prediction_rel_path"}
+    assert (b_spec["experiment"], b_spec["phase"], b_spec["config_id"]) == (EXPERIMENT_SUPPLY_COLLAPSE, PHASE_BLIND, CONFIG_B_ID)
+    assert b_spec["frozen_prediction_rel_path"] == FROZEN_SUPPLY_REL_PATH
 
-    blind = work / "supply_blind_runs"
-    ratio = {cid: c_vals[CONFIG_A_ID] / c_vals[cid] for cid in c_vals}
-    for sp in q_doc["specs"]:
-        _emit_receipt(blind, sp, scale_s=ratio[sp["config_id"]] * law(1024))
-    ev = evaluate_supply_collapse(blind, work / "supply_eval.json", frozen_pred_json=out)
-    assert ev["verdict"] == "supported", ev["primary"]
-    for cid in (CONFIG_B_ID, CONFIG_C_MLM40_ID):
-        ent = ev["primary"]["per_config"][cid]
-        assert ent["e_reciprocity"] < ent["e_null"] and ent["e_reciprocity"] <= math.log(1.5)
-    assert ev["collapse"]["reuse"]["rmsd_ratio_rescaled_over_unrescaled"] < 1.0
-    assert EXPERIMENT_DEMAND_MATRIX not in {sp["experiment"] for sp in q_doc["specs"]}
+    # Worker gate: a Git-free code bundle runs a blind spec only with the frozen file the queue was built from
+    bundle = tmp_path / "code_bundle_without_git"
+    (bundle / FROZEN_SUPPLY_REL_PATH).parent.mkdir(parents=True)
+    shutil.copy(out, bundle / FROZEN_SUPPLY_REL_PATH)
+    blind_spec = ProspectiveRunSpec.from_dict(b_spec)
+    enforce_prospective_phase_and_blind_gate(blind_spec, allow_phase="blind", frozen_prediction_sha256=q_doc["frozen_prediction_sha256"], code_root=bundle)
+    with pytest.raises(RuntimeError, match="blind gate blocked"):
+        enforce_prospective_phase_and_blind_gate(blind_spec, allow_phase="blind", frozen_prediction_sha256="0" * 64, code_root=bundle)
+
+    def blind_runs(name: str, true_ratio: float, skip: int = 0) -> Path:
+        """Config B receipts on Config A's planted curve read at `true_ratio * P_total`."""
+        runs = work / name
+        for sp in q_doc["specs"][skip:]:
+            _emit_receipt(runs, sp, scale_s=env["curve_scale"] / true_ratio, p_total=design["P_total_by_tier"][sp["scale_id"]])
+        return runs
+
+    # Evaluation refuses incomplete blind data, then applies the frozen rule
+    with pytest.raises(RuntimeError, match="Incomplete design"):
+        evaluate_supply_collapse(blind_runs("blind_incomplete", ratio, skip=1), work / "eval_incomplete.json", frozen_pred_json=out)
+    ev = evaluate_supply_collapse(blind_runs("blind_supported", ratio), work / "eval_supported.json", frozen_pred_json=out)
+    prim = ev["primary"]
+    assert ev["verdict"] == "supported", prim
+    assert prim["status"] == "resolved" and abs(prim["delta_hat"] - math.log(ratio)) < 0.05
+    assert prim["bootstrap_valid_fraction"] == 1.0 and prim["interval95"][0] > 0.0
+    assert prim["interval95"][0] <= prim["delta_hat"] <= prim["interval95"][1]
+    assert ev["decision_rule"] == dsm.SUPPLY_DECISION_RULE_TEXT and len(ev["blind_receipts"]) == 24
+    collapse = ev["reported_only"]["collapse"]
+    assert collapse["rmsd_against_c_j_P"] < 0.2 * collapse["rmsd_against_P"]
+    assert set(ev["reported_only"]["P_theta"]) == {CONFIG_A_ID, CONFIG_B_ID}
+
+    # Null world: Config B's curve is Config A's at equal parameter counts
+    ev_null = evaluate_supply_collapse(blind_runs("blind_null", 1.0), work / "eval_null.json", frozen_pred_json=out)
+    assert ev_null["verdict"] == "refuted", ev_null["primary"]
+    assert abs(ev_null["primary"]["delta_hat"]) < 0.01 and ev_null["conditions"]["closer_to_null_than_prediction"]
+    # A shift the tiers cannot bracket is never extrapolated into a verdict
+    ev_far = evaluate_supply_collapse(blind_runs("blind_far", 0.1), work / "eval_far.json", frozen_pred_json=out)
+    assert ev_far["verdict"] == "inconclusive" and ev_far["primary"]["status"] == "unresolved"
+    assert ev_far["primary"]["bootstrap_valid_fraction"] == 0.0 and ev_far["primary"]["interval95"] is None
+    # Config B on another corpus, or at parameter counts other than the frozen design's, is not evaluated
+    other = blind_runs("blind_other_corpus", ratio)
+    victim = other / f"{b_spec['run_id']}.json"
+    doc = json.loads(victim.read_text(encoding="utf-8"))
+    atomic_write_canonical_infosd_json(victim, {**doc, "realized_dataset_d_tokens": doc["realized_dataset_d_tokens"] + 16})
+    with pytest.raises(RuntimeError, match="not trained on Config A's corpus"):
+        evaluate_supply_collapse(other, work / "eval_other.json", frozen_pred_json=out)
+    nominal = work / "blind_nominal_p"
+    _emit_specs(nominal, q_doc["specs"], lambda m: env["curve_scale"])
+    with pytest.raises(RuntimeError, match="differs from the frozen design"):
+        evaluate_supply_collapse(nominal, work / "eval_nominal.json", frozen_pred_json=out)
+
+    # A prediction too close to the null is declared non-diagnostic at freeze time and never queued
+    weak = repo / "configs/prospective_validation/frozen_supply_predictions_weak.json"
+    weak_b = _supply_calibration(work / "calibration_b_weak.json", {CONFIG_B_ID: tuple(1.2 * c for c in c_a)}, p_total=env["p_total"])
+    frozen_weak = freeze_supply_predictions([calibrations[0], weak_b], env["runs"], weak, frozen_demand_json=env["demand"], n_bootstrap=50)
+    assert frozen_weak["prediction"]["verdict_at_freeze"] == "non_diagnostic"
+    _commit(repo, [weak, Path(f"{weak}.sha256")])
+    with pytest.raises(RuntimeError, match="'non_diagnostic' at freeze time.*not queued"):
+        queue_supply_blind_specs(work / "weak_queue.json", frozen_pred_json=weak)
+    ev_weak = evaluate_supply_collapse(work / "no_runs", work / "eval_weak.json", frozen_pred_json=weak)
+    assert ev_weak["verdict"] == "non_diagnostic" and "primary" not in ev_weak
+
+    # A frozen file edited and re-committed is refused by the queue and the evaluation (a re-freeze needs a new path)
+    atomic_write_canonical_infosd_json(out, {**frozen, "frozen_at_utc": "2099-01-01T00:00:00+00:00"})
+    _commit(repo, [out, Path(f"{out}.sha256")])
+    for refused in (
+        lambda: evaluate_supply_collapse(work / "blind_supported", work / "eval_refrozen.json", frozen_pred_json=out),
+        lambda: queue_supply_blind_specs(work / "requeue.json", frozen_pred_json=out),
+    ):
+        with pytest.raises(RuntimeError, match="committed exactly once.*new path"):
+            refused()
+    # The demand freeze is not a supply freeze
+    with pytest.raises(RuntimeError, match="Schema mismatch"):
+        queue_supply_blind_specs(work / "wrong_file_queue.json", frozen_pred_json=env["demand"])
 
 
-def test_random_supply_heldout_reference_and_exact_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_random_supply_trajectory_weights_and_exact_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    registered = supply_trajectory_epoch_grid(dsm.SUPPLY_CALIBRATION_EPOCHS, 32)
+    assert registered[:4] == [1, 2, 3, 4] and registered[-5:] == [4000, 4480, 5987, 7200, 8000] and len(registered) == 32
+    assert supply_trajectory_epoch_grid(8000, 2) == [1, 4000, 7200, 8000]
+    with pytest.raises(ValueError, match="multiple of 10"):
+        supply_trajectory_epoch_grid(1205, 20)
+    with pytest.raises(ValueError, match="distinct members"):
+        calibrate_pure_random_supply(tmp_path / "config_c", configs=(dsm.CONFIG_C_MLM40_ID,), device="cpu")
+
     kw: dict[str, Any] = {
-        "configs": (CONFIG_A_ID, CONFIG_C_MLM40_ID),
-        "calibration_scale_id": 27_000,
+        "configs": (CONFIG_A_ID, CONFIG_B_ID),
+        "calibration_scale_id": 90_000,
         "d_rand_master_tokens": 1_536,
         "scale_pool_with_p": False,
-        "epochs": 12,
+        "epochs": 20,
         "seq_len": 16,
-        "bpe_vocab_size": 256,
         "batch_size": 32,
         "optimizer_name": "adamw",
         "peak_lr_override": 5.0e-3,
@@ -672,7 +977,9 @@ def test_random_supply_heldout_reference_and_exact_resume(tmp_path: Path, monkey
         "device": "cpu",
         "trajectory_points": 3,
     }
-    ref = calibrate_pure_random_supply(tmp_path / "uninterrupted", checkpoint_interval_sec=1.0e9, **kw)
+    grid = [1, 4, 10, 18, 20]
+    ref_dir = tmp_path / "uninterrupted"
+    ref = calibrate_pure_random_supply(ref_dir, checkpoint_interval_sec=1.0e9, **kw)
 
     class _Preempted(Exception):
         pass
@@ -683,7 +990,9 @@ def test_random_supply_heldout_reference_and_exact_resume(tmp_path: Path, monkey
     def _save_then_preempt(path: Path, payload: dict[str, Any]) -> None:
         real_save(path, payload)
         n_saves["n"] += 1
-        if n_saves["n"] == 14:  # mid-epoch 5 of Config A (3 optimizer steps per epoch), after the first grid point
+        # Config A, 3 optimizer steps per epoch, one checkpoint per step and one weight file at epoch 1:
+        # the 12th save is the checkpoint after the second step of trajectory epoch 4
+        if n_saves["n"] == 12:
             raise _Preempted
 
     monkeypatch.setattr(dsm, "atomic_torch_save", _save_then_preempt)
@@ -693,25 +1002,57 @@ def test_random_supply_heldout_reference_and_exact_resume(tmp_path: Path, monkey
     monkeypatch.setattr(dsm, "atomic_torch_save", real_save)
     ckpts = list((resumed_dir / "checkpoints").glob("*.pt"))
     assert len(ckpts) == 1 and CONFIG_A_ID in ckpts[0].name
+    ck = torch.load(ckpts[0], map_location="cpu", weights_only=False)
+    assert (ck["next_epoch"], ck["next_microstep"]) == (4, 2) and ck["epoch_objective_sums"][0][1] > 0.0
     with pytest.raises(RuntimeError, match="cannot be resumed exactly"):
         calibrate_pure_random_supply(resumed_dir, checkpoint_interval_sec=1.0e9, **{**kw, "peak_lr_override": 1.0e-3})
     resumed = calibrate_pure_random_supply(resumed_dir, checkpoint_interval_sec=1.0e9, **kw)
 
     sup = ref["supply"]
-    assert resumed["supply"] == sup
+    assert resumed["supply"] == sup and ref["trajectory_epoch_grid"] == grid
     h_ref = sup["H_ref"]
     for cid in kw["configs"]:
         rec, rec_r = ref["configs"][cid], resumed["configs"][cid]
         assert rec["memorization_reference"] == dsm.SUPPLY_REFERENCE_PROTOCOL
-        assert rec["trajectory_epoch_grid"] == [4, 8, 12] and [p["epoch"] for p in rec["trajectory"]] == [4, 8, 12]
+        assert rec["trajectory_epoch_grid"] == grid and [p["epoch"] for p in rec["trajectory"]] == grid
+        # Exact resume, including the training-loss mean of the epoch the preemption interrupted
         assert rec["trajectory"] == rec_r["trajectory"]
+        assert rec["training"]["training_mask_rate"] == rec["readout"]["mask_rate"] == 0.15
         assert len({pt["H_unigram"] for pt in rec["trajectory"]}) == 1  # one fixed held-out readout sample
         for pt, c_pt in zip(rec["trajectory"], sup["configs"][cid]["c_trajectory"]):
             assert pt["L_heldout_cal"] <= pt["L_heldout_raw"] and pt["T_heldout"] > 0.0
             assert h_ref <= min(pt["H_unigram"], pt["L_heldout_cal"])
+            assert 0.0 < pt["L_objective_epoch_mean"] and abs(pt["L_objective_epoch_mean"] - pt["L_train"]) < 1.0
             expect = rec["d_rand_tokens"] * max(0.0, h_ref - pt["L_train"]) / rec["parameter_counts"]["n_params_total"]
             assert math.isclose(c_pt["c_tot_t"], expect, rel_tol=1e-12, abs_tol=0.0)
         prov = rec["provisional_supply"]
         assert prov["H_ref"] >= h_ref and set(prov["configs"]) == {cid}
+
+        # The weights of every trajectory epoch are kept, identical after the resume, and reproduce the readout
+        for out_dir, record in ((ref_dir, rec), (resumed_dir, rec_r)):
+            kept = sorted((out_dir / record["trajectory_weights_dir"]).glob("epoch_*.pt"))
+            assert [p.name for p in kept] == [f"epoch_{e:02d}.pt" for e in grid]
+        for e in grid:
+            a, b = (torch.load(d / rec["trajectory_weights_dir"] / f"epoch_{e:02d}.pt", map_location="cpu", weights_only=False) for d in (ref_dir, resumed_dir))
+            assert a["epoch"] == e and a["model_state_dict"].keys() == b["model_state_dict"].keys()
+            assert all(torch.equal(v, b["model_state_dict"][k]) for k, v in a["model_state_dict"].items())
+        # A kept weight file, loaded into the configuration's constructor, reproduces the recorded readout
+        model, _, _ = dsm.build_prospective_config_model(
+            cid, rec["scale_id"], target_p_total=rec["target_p_total"], max_seq_len=32, device=torch.device("cpu")
+        )
+        model.load_state_dict(a["model_state_dict"], strict=True)
+        pool = dsm._build_or_load_frozen_random_aa_store(d_rand_tokens=1_536, seq_len=16, data_seed=rec["seed"], cache_dir=None)
+        n_eval = rec["readout"]["n_sequences"]
+        train_slice = dsm.PackedSequenceStore(
+            tokens_flat=pool.tokens_flat[: pool.offsets[n_eval]], offsets=pool.offsets[: n_eval + 1], lengths=pool.lengths[:n_eval]
+        )
+        again = dsm._random_pool_readout(
+            model, train_slice, forward_batch=32, precision="fp32", n_draws=1, eval_seed=rec["readout"]["eval_seed"], ctx=dsm.setup_distributed(device="cpu")
+        )
+        assert math.isclose(again["L"], rec["trajectory"][-1]["L_train"], rel_tol=1.0e-9)
     assert h_ref in {v for rec in ref["configs"].values() for pt in rec["trajectory"] for v in (pt["H_unigram"], pt["L_heldout_cal"])}
     assert not any((resumed_dir / "checkpoints").glob("*.pt"))
+
+    # A finished config is reused from its sealed record; the other one is calibrated alone and merged at freeze
+    only_b = calibrate_pure_random_supply(resumed_dir, checkpoint_interval_sec=1.0e9, **{**kw, "configs": (CONFIG_B_ID,)})
+    assert only_b["configs"][CONFIG_B_ID]["trajectory"] == ref["configs"][CONFIG_B_ID]["trajectory"]

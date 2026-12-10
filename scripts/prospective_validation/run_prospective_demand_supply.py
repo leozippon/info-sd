@@ -9,11 +9,13 @@ Subcommands (legacy `build-exp1-bundles` / `queue-exp1-stage1` aliases remain ac
     - queue-demand-blind          (hub; refuses unless the frozen file is committed and clean in Git HEAD)
     - evaluate-demand-blind       (hub; applies the frozen decision rule)
 
-  Supply Data Collapse (cross-supply reciprocity at a fixed natural corpus):
-    - calibrate-random-supply     (c_j(E) trajectory against H_ref = min(unigram, calibrated held-out); exact resume)
-    - freeze-supply-predictions   (Config A curve from the committed frozen demand file)
-    - queue-supply-blind
-    - evaluate-supply-collapse
+  Supply Data Collapse (Config B against the reference Config A on one natural corpus):
+    - calibrate-random-supply     (c_j(E) trajectory against H_ref = min(unigram, calibrated held-out); keeps the
+                                   weights of every trajectory epoch; exact resume)
+    - freeze-supply-predictions   (hub; delta_pred = ln[c_B / c_A] at E_max; refuses unless the ratio is stable
+                                   before the cooldown; Config A curve from the committed demand design)
+    - queue-supply-blind          (hub; refuses unless the frozen file is committed once and diagnostic)
+    - evaluate-supply-collapse    (hub; horizontal log-shift, seed-bootstrap interval, frozen decision rule)
 
   Shared Multi-GPU DDP / Spot-Safe Worker:
     - run-worker --allow-phase {calibration,blind,...}
@@ -35,12 +37,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.infosd.prospective_validation.demand_supply_matrix import (  # noqa: E402
     ALLOWED_PHASES,
-    CONFIG_A_ID,
-    CONFIG_B_ID,
-    CONFIG_C_MLM40_ID,
     DEFAULT_BOOTSTRAP_DRAWS,
     DEFAULT_BOOTSTRAP_SEED,
-    DEFAULT_BPE_VOCAB_SIZE,
     DEFAULT_D_RAND_TOKENS,
     DEFAULT_EVAL_DRAWS,
     DEFAULT_MULTI_SEED_TIERS,
@@ -50,6 +48,10 @@ from src.infosd.prospective_validation.demand_supply_matrix import (  # noqa: E4
     DEMAND_BLIND_M_TIERS,
     DEMAND_CALIBRATION_M_TIERS,
     PROSPECTIVE_CAPACITY_TIERS,
+    SUPPLY_CALIBRATION_EPOCHS,
+    SUPPLY_CALIBRATION_SCALE_ID,
+    SUPPLY_CONFIG_IDS,
+    SUPPLY_POOL_TOKENS_PER_PARAM,
     build_fixed_d_demand_bundles,
     calibrate_pure_random_supply,
     evaluate_demand_blind,
@@ -276,26 +278,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # 6. calibrate-random-supply
     p_cr = sub.add_parser(
         "calibrate-random-supply",
-        help="Measure pure-random c_j(E) (bits/param) for Configs A, B, C against H_ref (zero natural data).",
+        help="Measure pure-random c_j(E) (bits/param) for Configs A and B against H_ref (zero natural data).",
     )
     p_cr.add_argument("--out-dir", type=Path, required=True)
-    p_cr.add_argument(
-        "--configs",
-        type=str,
-        default=f"{CONFIG_A_ID},{CONFIG_B_ID},{CONFIG_C_MLM40_ID}",
-    )
-    p_cr.add_argument("--calibration-scale", type=str, default="20m")
+    p_cr.add_argument("--configs", type=str, default=",".join(SUPPLY_CONFIG_IDS))
+    p_cr.add_argument("--calibration-scale", type=str, default=SUPPLY_CALIBRATION_SCALE_ID)
     p_cr.add_argument("--d-rand-tokens", type=int, default=DEFAULT_D_RAND_TOKENS)
     p_cr.add_argument(
         "--no-scale-pool-with-p",
         action="store_true",
         help="Disable P-proportional slice of the master random pool.",
     )
-    p_cr.add_argument("--pool-tokens-per-param", type=float, default=0.80)
-    p_cr.add_argument("--epochs", type=int, default=DEFAULT_TARGET_EPOCHS)
+    p_cr.add_argument("--pool-tokens-per-param", type=float, default=SUPPLY_POOL_TOKENS_PER_PARAM)
+    p_cr.add_argument("--epochs", type=int, default=SUPPLY_CALIBRATION_EPOCHS, help="A multiple of 10.")
     p_cr.add_argument("--seq-len", type=int, default=256)
-    p_cr.add_argument("--bpe-vocab-size", type=int, default=DEFAULT_BPE_VOCAB_SIZE)
-    p_cr.add_argument("--config-c-mask-rate", type=float, default=None)
     p_cr.add_argument("--batch-size", type=int, default=64)
     p_cr.add_argument("--grad-accum-steps", type=int, default=1)
     p_cr.add_argument("--optimizer", type=str, choices=("muon", "adamw"), default="muon")
@@ -307,20 +303,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_cr.add_argument("--seed", type=int, default=20261209)
     p_cr.add_argument("--device", type=str, default=None)
     p_cr.add_argument("--cache-dir", type=Path, default=None)
-    p_cr.add_argument("--trajectory-points", type=int, default=20, help="Evenly spaced epochs where c_j(E) is read.")
+    p_cr.add_argument(
+        "--trajectory-points",
+        type=int,
+        default=32,
+        help="Log-spaced epochs where c_j(E) is read and the weights are kept (E/2, 0.9 E and E are always added).",
+    )
     p_cr.add_argument("--checkpoint-interval-sec", type=float, default=300.0)
 
     # 7. freeze-supply-predictions
     p_fs = sub.add_parser(
         "freeze-supply-predictions",
-        help="Freeze reciprocity P_hat_theta,j = (c_A / c_j) P_theta,A at --reference-m (Git-tracked output).",
+        help="Freeze the horizontal log-shift prediction delta_pred = ln[c_B / c_A] at E_max (Git-tracked output).",
     )
     p_fs.add_argument(
         "--random-supply-json",
         type=Path,
         action="append",
         required=True,
-        help="random_supply_calibration.json of one calibrated scale (repeatable for the scale-robustness check).",
+        help="random_supply_calibration.json (repeatable); together the files must hold exactly Configs A and B.",
+    )
+    p_fs.add_argument(
+        "--reference-runs-dir",
+        type=Path,
+        required=True,
+        help="Demand calibration receipts holding Config A's curve at the reference M.",
+    )
+    p_fs.add_argument(
+        "--live-dir",
+        type=Path,
+        default=None,
+        help="Directory of <run_id>/live.json records (default: live/ beside --reference-runs-dir).",
     )
     p_fs.add_argument(
         "--output-pred-json",
@@ -329,32 +342,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Default: configs/prospective_validation/frozen_supply_predictions.json (+ .sha256).",
     )
     p_fs.add_argument("--frozen-demand-json", type=Path, default=None)
-    p_fs.add_argument("--reference-m", type=int, default=1024, help="Must be an Exp-1 calibration M.")
-    p_fs.add_argument("--supply-scale", type=str, default=None, help="Calibrated scale supplying c_j.")
-    p_fs.add_argument(
-        "--blind-configs",
-        type=str,
-        default=f"{CONFIG_B_ID},{CONFIG_C_MLM40_ID}",
-    )
-    p_fs.add_argument("--allow-unconverged", action="store_true")
-    p_fs.add_argument("--allow-scale-dependent-ratio", action="store_true")
     p_fs.add_argument("--n-bootstrap", type=int, default=DEFAULT_BOOTSTRAP_DRAWS)
     p_fs.add_argument("--seed", type=int, default=DEFAULT_BOOTSTRAP_SEED, help="Bootstrap RNG seed.")
     p_fs.add_argument("--repo-root", type=Path, default=None)
 
     # 8. queue-supply-blind
-    p_e2q2 = sub.add_parser(
+    p_qs = sub.add_parser(
         "queue-supply-blind",
-        help="Verify the committed frozen supply file in Git HEAD, then emit the Config B / C blind queue.",
+        help="Verify the committed frozen supply file in Git HEAD, then emit the Config B blind queue.",
     )
-    p_e2q2.add_argument("--queue-json", type=Path, required=True)
-    p_e2q2.add_argument("--frozen-pred-json", type=Path, default=None)
-    p_e2q2.add_argument("--repo-root", type=Path, default=None)
+    p_qs.add_argument("--queue-json", type=Path, required=True)
+    p_qs.add_argument("--frozen-pred-json", type=Path, default=None)
+    p_qs.add_argument("--repo-root", type=Path, default=None)
 
     # 9. evaluate-supply-collapse
     p_es = sub.add_parser(
         "evaluate-supply-collapse",
-        help="Apply the frozen Exp-2 reciprocity decision rule to complete Config B / C blind receipts.",
+        help="Apply the frozen horizontal log-shift decision rule to the complete Config B blind receipts.",
     )
     p_es.add_argument("--runs-dir", type=Path, required=True)
     p_es.add_argument("--output-receipt-json", type=Path, required=True)
@@ -504,8 +508,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pool_tokens_per_param=args.pool_tokens_per_param,
                 epochs=args.epochs,
                 seq_len=args.seq_len,
-                bpe_vocab_size=args.bpe_vocab_size,
-                config_c_mask_rate=args.config_c_mask_rate,
                 batch_size=args.batch_size,
                 grad_accum_steps=args.grad_accum_steps,
                 optimizer_name=args.optimizer,
@@ -522,13 +524,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             if not (dist.is_available() and dist.is_initialized() and dist.get_rank() != 0):
                 sup = res["supply"]
+                key_epochs = {res["epochs"] // 2, (9 * res["epochs"]) // 10, res["epochs"]}
                 c_summary = {
-                    k: {"c_final": v["c_final"], "convergence": v["convergence"]["status"]}
+                    k: {str(pt["epoch"]): pt["c_tot_t"] for pt in v["c_trajectory"] if pt["epoch"] in key_epochs}
                     for k, v in sup["configs"].items()
                 }
                 print(
                     json.dumps(
-                        {"status": "ok", "H_ref": sup["H_ref"], "H_ref_source": sup["H_ref_source"], "configs": c_summary},
+                        {
+                            "status": "ok",
+                            "H_ref": sup["H_ref"],
+                            "H_ref_source": sup["H_ref_source"],
+                            "c_tot_t_by_epoch": c_summary,
+                        },
                         indent=2,
                     )
                 )
@@ -537,18 +545,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         if cmd == "freeze-supply-predictions":
             res = freeze_supply_predictions(
                 args.random_supply_json,
+                args.reference_runs_dir,
                 args.output_pred_json,
                 frozen_demand_json=args.frozen_demand_json,
-                reference_m=args.reference_m,
-                supply_scale_id=args.supply_scale,
-                blind_configs=_parse_csv_strs(args.blind_configs),
-                allow_unconverged=bool(args.allow_unconverged),
-                allow_scale_dependent_ratio=bool(args.allow_scale_dependent_ratio),
+                live_dir=args.live_dir,
                 n_bootstrap=args.n_bootstrap,
                 bootstrap_seed=args.seed,
                 repo_root=args.repo_root,
             )
-            print(json.dumps({"status": "ok", "supply": res["supply"]}, indent=2))
+            print(
+                json.dumps(
+                    {
+                        "status": "ok",
+                        "prediction": res["prediction"],
+                        "acceptance": res["supply"]["acceptance"],
+                        "admissible_shift_range": res["shift_statistic"]["admissible_shift_range"],
+                    },
+                    indent=2,
+                )
+            )
             return 0
 
         if cmd == "queue-supply-blind":
@@ -568,7 +583,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 repo_root=args.repo_root,
                 live_dir=args.live_dir,
             )
-            print(json.dumps({"status": "ok", "verdict": res["verdict"], "primary": res["primary"]}, indent=2))
+            print(json.dumps({"status": "ok", "verdict": res["verdict"], "primary": res.get("primary")}, indent=2))
             return 0
 
         if cmd == "run-worker":
