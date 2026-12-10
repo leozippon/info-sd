@@ -17,6 +17,8 @@ For every objective, with `L_F`, `L_H`, `L_T` its loss on the unseen-fold, unsee
   `Delta_cal = L_F - L_F_cal`, `delta_h_shared_cal = log2(20) - L_F_cal`, `delta_h_family = L_F_cal - L_H_cal`,
   `delta_h_reuse = delta_h_shared_cal + delta_h_family = log2(20) - L_H_cal`,
   `delta_h_individual = L_H_cal - L_T_cal`.
+A run on a larger M tier of the bundle is also read out on the smallest tier's unseen homologs
+(`common_holdout`: tiers are nested, so that set is held out for every tier), one test set for every corpus.
 Levels are comparable between `ar` and `mdm` as achieved code lengths (`mdm` being a bound); `mlm_15` levels
 are conditional and are not comparable with either. Across objectives only positions along `log P` (knees,
 elbows, their ratios) and the frozen-representation probes are compared.
@@ -726,11 +728,15 @@ def evaluate_three_tier_objective_readout(
     n_draws: int = DEFAULT_EVAL_DRAWS,
     rank: int | None = None,
     world_size: int | None = None,
+    common_homolog_store: PackedSequenceStore | None = None,
 ) -> dict[str, Any]:
     """Three-tier readout of the objective's own loss (`bits/res`); the module docstring defines every gain.
 
     The temperature `T_F*` is fitted on the unseen-fold tier only and applied to the other two tiers, as in
-    the demand matrix's readout, which this reproduces exactly for `mlm_15`.
+    the demand matrix's readout, which this reproduces exactly for `mlm_15`. With `common_homolog_store`
+    (the unseen homologs of another M tier's superfamilies) the homolog tier is read out a second time on that
+    set under the same masks and the same `T_F*` (`common_holdout`), so that corpora of different M are
+    compared on one test set.
     """
     ctx = resolve_eval_dist_context(rank, world_size)
     device = next(model.parameters()).device
@@ -761,7 +767,20 @@ def evaluate_three_tier_objective_readout(
         raw[tier] = evaluate_logits_at_fixed_temperature(lg, tg, wt, temperature=1.0, **dist_kw)
         calibrated[tier] = evaluate_logits_at_fixed_temperature(lg, tg, wt, temperature=t_star, **dist_kw)
         del lg, tg, wt
+    common: dict[str, Any] = {}
+    if common_homolog_store is not None:
+        lg, tg, wt, meta_c = _collect(common_homolog_store, "unseen_homolog")
+        l_h_cal = evaluate_logits_at_fixed_temperature(lg, tg, wt, temperature=t_star, **dist_kw)
+        common["common_holdout"] = {
+            "L_H": evaluate_logits_at_fixed_temperature(lg, tg, wt, temperature=1.0, **dist_kw),
+            "L_H_cal": l_h_cal,
+            "delta_h_family": float(l_f_cal - l_h_cal),
+            "delta_h_reuse": float(LOG2_20 - l_h_cal),
+            "split": meta_c,
+        }
+        del lg, tg, wt
     return {
+        **common,
         "readout_loss": READOUT_LOSS[objective],
         "H_0": float(LOG2_20),
         "T_F_star": t_star,
@@ -1033,6 +1052,7 @@ def execute_knee_run(
     prov = collect_runtime_provenance(spec)
     natural = spec.corpus == CORPUS_NATURAL
     probe_domains: list[dict[str, Any]] | None = None
+    common_homolog_store: PackedSequenceStore | None = None
     if natural:
         if bundle is None:
             raise ValueError(f"{spec.run_id}: a natural run needs the corpus bundle")
@@ -1043,6 +1063,14 @@ def execute_knee_run(
             "m_superfamilies": int(spec.m_superfamilies),
             "bundle_manifest_sha256": sha256_file(bundle.root / "bundle_manifest.json"),
         }
+        # Tiers are nested, so the unseen homologs of the smallest tier are held out for every tier: a run on a
+        # larger tier is also read out on them, which puts every corpus of the bundle on one test set.
+        common_m = min(int(m) for m in bundle.manifest["all_m_tiers"])
+        if common_m != int(spec.m_superfamilies):
+            common_homolog_store = bundle.load_tier_stores(common_m)["unseen_homolog"]
+            if _sequence_digests(train_store) & _sequence_digests(common_homolog_store):
+                raise RuntimeError(f"{spec.run_id}: the M={common_m} unseen homologs overlap the M={spec.m_superfamilies} training set")
+            corpus_meta["common_holdout_m_superfamilies"] = common_m
         if ctx.rank == 0 and (bundle.root / "probes" / PROBE_PANEL_META).is_file():
             probe_domains = load_probe_panel(bundle.root / "probes")
     else:
@@ -1236,6 +1264,7 @@ def execute_knee_run(
                     eval_train_store=stores["eval_train"],
                     unseen_homolog_store=stores["unseen_homolog"],
                     unseen_fold_store=stores["unseen_fold"],
+                    common_homolog_store=common_homolog_store,
                     **common,
                 )
             )

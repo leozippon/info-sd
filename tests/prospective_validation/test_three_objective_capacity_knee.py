@@ -23,6 +23,7 @@ from src.infosd.supply_demand.corpus import AnnotatedSequence, load_packed_split
 from src.infosd.supply_demand.objectives import PackedSequenceStore
 
 M_TIER = 6
+LARGER_TIER = 8  # a second corpus: the six superfamilies of `M_TIER` and two more
 TINY_SCALE = "p20000"
 
 
@@ -31,26 +32,32 @@ def _random_sequence(rng: np.random.Generator, low: int, high: int) -> str:
 
 
 def _source_bundle(root: Path) -> Path:
-    """A fixed-D demand bundle in miniature: six superfamilies, held-out homologs and two unseen folds."""
+    """A fixed-D demand bundle in miniature: two nested tiers of superfamilies, held-out homologs and two unseen folds."""
     rng = np.random.default_rng(7)
     splits = root / "source_bundle" / "splits"
-    train, homolog = [], []
-    for fam in range(M_TIER):
+    train: list[list[AnnotatedSequence]] = []
+    homolog: list[list[AnnotatedSequence]] = []
+    for fam in range(LARGER_TIER):
         topology = f"{fam % 3 + 1}.{10 * (fam + 1)}.{10 * (fam + 2)}"
-        for i in range(30 + 10 * fam):
-            rec = AnnotatedSequence(f"tr_{fam}_{i}", _random_sequence(rng, 30, 60), f"{topology}.{fam + 5}", topology)
-            (homolog if i < 3 else train).append(rec)
+        records = [
+            AnnotatedSequence(f"tr_{fam}_{i}", _random_sequence(rng, 30, 60), f"{topology}.{fam + 5}", topology)
+            for i in range(30 + 10 * fam)
+        ]
+        homolog.append(records[:3])
+        train.append(records[3:])
     fold = [
         AnnotatedSequence(f"uf_{i}", _random_sequence(rng, 30, 60), f"9.90.{10 * (i % 2 + 1)}.1", f"9.90.{10 * (i % 2 + 1)}")
         for i in range(16)
     ]
-    save_packed_split_npz(splits / f"train_M{M_TIER}.npz", train)
-    save_packed_split_npz(splits / f"eval_train_M{M_TIER}.npz", train[:12])
-    save_packed_split_npz(splits / f"eval_unseen_homolog_M{M_TIER}.npz", homolog)
+    for m in (M_TIER, LARGER_TIER):
+        tier_train = [rec for records in train[:m] for rec in records]
+        save_packed_split_npz(splits / f"train_M{m}.npz", tier_train)
+        save_packed_split_npz(splits / f"eval_train_M{m}.npz", tier_train[:12])
+        save_packed_split_npz(splits / f"eval_unseen_homolog_M{m}.npz", [rec for records in homolog[:m] for rec in records])
     save_packed_split_npz(splits / "eval_unseen_fold.npz", fold)
     knee.write_json_with_sha256(
         root / "source_bundle" / "bundle_manifest.json",
-        {"schema": BUNDLE_SCHEMA, "seed": 1, "target_d_tokens": sum(len(r.sequence) for r in train)},
+        {"schema": BUNDLE_SCHEMA, "seed": 1, "target_d_tokens": sum(len(r.sequence) for records in train[:M_TIER] for r in records)},
     )
     return root / "source_bundle"
 
@@ -79,7 +86,7 @@ def compact_bundle(tmp_path: Path) -> ProspectiveNaturalBundle:
     manifest = knee.subsample_demand_bundle(
         source,
         tmp_path / "compact_bundle",
-        m_tiers=[M_TIER],
+        m_tiers=[M_TIER, LARGER_TIER],
         target_d_tokens=src_store.total_tokens // 3,
         seed=5,
         n_train_eval=12,
@@ -274,6 +281,47 @@ def test_ar_and_random_pool_runs_complete_with_their_own_readouts(tmp_path: Path
     assert last["c_tot_t"] == pytest.approx(expected) and last["c_tot_t"] >= 0.0
     with pytest.raises(RuntimeError, match="world_size"):
         knee.execute_knee_run(_spec("ar", world_size=8), tmp_path / "out", bundle=compact_bundle, device="cpu")
+
+
+def test_larger_tier_is_also_read_out_on_the_smallest_tiers_unseen_homologs(tmp_path: Path, compact_bundle: ProspectiveNaturalBundle) -> None:
+    larger, smallest = compact_bundle.load_tier_stores(LARGER_TIER), compact_bundle.load_tier_stores(M_TIER)
+    assert smallest["unseen_homolog"].n_sequences < larger["unseen_homolog"].n_sequences  # two test sets
+    spec = _spec("mlm_15", run_id=f"knee_m{LARGER_TIER}_mlm_15_tiny_seed3", m_superfamilies=LARGER_TIER, epochs=1, trajectory_epochs=(1,))
+    receipt = knee.execute_knee_run(spec, tmp_path / "out", bundle=compact_bundle, device="cpu")
+    point = receipt["trajectory"][0]
+    common = point["common_holdout"]
+    assert receipt["corpus"]["common_holdout_m_superfamilies"] == M_TIER
+    assert common["split"]["n_sequences"] == smallest["unseen_homolog"].n_sequences != point["splits"]["unseen_homolog"]["n_sequences"]
+    assert common["delta_h_reuse"] == pytest.approx(LOG2_20 - common["L_H_cal"], abs=1e-12)
+    assert common["delta_h_family"] == pytest.approx(point["L_F_cal"] - common["L_H_cal"], abs=1e-12)
+    assert common["L_H_cal"] != point["L_H_cal"]
+
+    # A run on the smallest tier is already on the common test set and computes what it did before.
+    own = knee.execute_knee_run(_spec("mlm_15", epochs=1, trajectory_epochs=(1,)), tmp_path / "out", bundle=compact_bundle, device="cpu")
+    assert "common_holdout" not in own["trajectory"][0] and "common_holdout_m_superfamilies" not in own["corpus"]
+
+    # Same masks and same temperature: the second readout is what a smallest-tier run reports for that set.
+    for objective in knee.OBJECTIVES:
+        torch.manual_seed(0)
+        model, _, _ = knee.build_knee_model(objective, TINY_SCALE, target_p_total=20_000, max_seq_len=96, device=torch.device("cpu"))
+        shared = dict(objective=objective, batch_size=8, precision="fp32", n_draws=4, unseen_fold_store=larger["unseen_fold"])
+        both = knee.evaluate_three_tier_objective_readout(
+            model, eval_train_store=larger["eval_train"], unseen_homolog_store=larger["unseen_homolog"],
+            common_homolog_store=smallest["unseen_homolog"], **shared,
+        )  # fmt: skip
+        alone = knee.evaluate_three_tier_objective_readout(
+            model, eval_train_store=smallest["eval_train"], unseen_homolog_store=smallest["unseen_homolog"], **shared
+        )
+        assert {k: both["common_holdout"][k] for k in ("L_H", "L_H_cal", "delta_h_family", "delta_h_reuse")} == pytest.approx(
+            {k: alone[k] for k in ("L_H", "L_H_cal", "delta_h_family", "delta_h_reuse")}, abs=1e-12
+        )
+
+    # A training sequence among the common unseen homologs is a leak and stops the run.
+    train_store, train_meta = load_packed_split_npz(compact_bundle.splits_dir / f"train_M{LARGER_TIER}.npz")
+    knee._slice_store_to_npz(compact_bundle.splits_dir / f"eval_unseen_homolog_M{M_TIER}.npz", train_store, train_meta, np.arange(3))
+    leaky = _spec("ar", run_id=f"knee_m{LARGER_TIER}_ar_tiny_seed3", m_superfamilies=LARGER_TIER, epochs=1, trajectory_epochs=(1,))
+    with pytest.raises(RuntimeError, match="unseen homologs overlap"):
+        knee.execute_knee_run(leaky, tmp_path / "out", bundle=compact_bundle, device="cpu")
 
 
 def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tmp_path: Path) -> None:
