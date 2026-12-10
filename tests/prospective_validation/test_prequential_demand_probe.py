@@ -1,16 +1,20 @@
 """CPU tests for the single-pass prequential demand probe."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 import json
+import math
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 
 from scripts.prospective_validation.run_prospective_demand_supply import main as cli_main
 from src.infosd.architectures.spec import LN2, LOG2_20
+from src.infosd.panmodal_arena import prequential_demand
 from src.infosd.prospective_validation.demand_supply_matrix import (
     CODE_ROOT,
     CONFIG_A_ID,
@@ -27,17 +31,23 @@ from src.infosd.prospective_validation.demand_supply_matrix import (
     enforce_prospective_phase_and_blind_gate,
 )
 from src.infosd.prospective_validation.prequential_demand_probe import (
+    PROBE_ANALYSIS_SCHEMA,
     PROBE_INTERMEDIATE_EVAL_DRAWS,
     PROBE_LR_SCHEDULE,
+    PROBE_MEASUREMENT_NOTE,
     PROBE_QUEUE_SCHEMA,
+    PROBE_REFERENCE_WINDOW_STEPS,
     PROBE_RUN_RECEIPT_SCHEMA,
+    analyze_prequential_demand_probe,
     execute_probe_run,
+    extrapolate_prequential_demand,
     probe_evaluation_steps,
     probe_receipt_path,
     probe_run_id,
     probe_step_log_path,
     run_probe_worker_queue,
 )
+from src.infosd.supply_demand.corpus import sha256_file
 from src.infosd.supply_demand.objectives import compute_objective_loss, prepare_mlm15_batch
 from src.infosd.supply_demand.training import setup_distributed
 from tests.prospective_validation.test_prospective_demand_supply import _synthesize_source_bundle
@@ -233,3 +243,176 @@ def test_single_pass_scores_every_sequence_once_before_its_update(tmp_path: Path
     with pytest.raises(ValueError, match="not a probe run"):
         execute_probe_run(replace(sp, lr_schedule="wsd"), tmp_path / "decayed", bundle=bundle, ctx=setup_distributed(device="cpu"))
     assert not (tmp_path / "decayed").exists()
+
+
+# --------------------------------------------------------------------------- #
+# Analysis
+# --------------------------------------------------------------------------- #
+
+SYNTHETIC_STEPS = 256
+SYNTHETIC_CODED_PER_STEP = 1_000
+PLANTED = {"K_shared_bits": 20_000.0, "A_bits": 300.0, "alpha": 0.6}
+
+
+def _planted_k(m_val: float) -> float:
+    return PLANTED["K_shared_bits"] + PLANTED["A_bits"] * float(m_val) ** PLANTED["alpha"]
+
+
+def _write_synthetic_run(out: Path, m_val: int, scale: str, seed: int, p_total: int, level: Callable[[int], float]) -> None:
+    """A finished probe run whose stream loss at step `s` is `level(s)`, in the files the worker writes."""
+    run_id = probe_run_id(m_val, scale, seed)
+    log_path = probe_step_log_path(out, run_id)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    header = {
+        "record": "segment_header", "run_id": run_id, "arch_family": CONFIG_A_ID, "scale_tier": scale, "git_commit": "0" * 40,
+        "config_sha256": "c" * 64, "start_global_step": 0, "start_realized_tokens": 0, "world_size": 8,
+        "parameter_counts": {"P_total": p_total, "P_trunk": p_total - 4_000, "P_active": p_total},
+        "index_sha256": f"{m_val:064d}", "sampler_seed": seed, "global_batch_items": 512, "n_seq_per_global_batch": 512,
+        "n_3d_per_global_batch": 0,
+    }
+    step_tokens = 6_600
+    records = [
+        {
+            "global_step": s, "realized_tokens_seen": s * step_tokens, "step_tokens": step_tokens, "sampler_epoch": 0,
+            "phase": "mlm_15", "lr_multiplier": 1.0, "loss_total": level(s) * LN2, "seq_doc_coded_tokens": SYNTHETIC_CODED_PER_STEP,
+            "seq_doc_code_bits": SYNTHETIC_CODED_PER_STEP * level(s), "struct_doc_coded_tokens": 0, "struct_doc_code_bits": 0.0,
+            "step_wall_sec": 0.3, "unix_time": 1_800_000_000.0 + s,
+        }
+        for s in range(1, SYNTHETIC_STEPS + 1)
+    ]
+    log_path.write_text("".join(json.dumps(row) + "\n" for row in (header, *records)), encoding="utf-8")
+    # After step g the model stands at the loss of the next batch; unseen folds sit 0.1 bits above the homologs
+    evaluations = [
+        {
+            "global_step": g, "realized_tokens_seen": g * step_tokens, "n_draws": 4, "L_T": level(g + 1), "L_H": level(g + 1),
+            "L_F": level(g + 1) + 0.1, "delta_h_family": 0.1, "common_core": {"L_H": level(g + 1) + 0.01},
+        }
+        for g in probe_evaluation_steps(SYNTHETIC_STEPS)
+    ]
+    atomic_write_canonical_infosd_json(
+        probe_receipt_path(out, run_id),
+        {
+            "schema": PROBE_RUN_RECEIPT_SCHEMA, "status": "complete", "run_id": run_id, "scale_id": scale, "seed": seed,
+            "m_superfamilies": m_val,
+            "single_pass": {"n_steps": SYNTHETIC_STEPS, "realized_tokens_seen": SYNTHETIC_STEPS * step_tokens},
+            "learner": {"global_batch_sequences": 512, "mean_step_tokens": float(step_tokens), "peak_lr": 1.0e-3, "warmup_steps": 13},
+            "step_log": {"file": log_path.name, "sha256": sha256_file(log_path)},
+            "evaluations": evaluations,
+        },
+    )
+
+
+def test_probe_analysis_recovers_a_planted_law_and_declines_to_fit_a_flat_unsaturated_one(tmp_path: Path) -> None:
+    """With a saturating stream whose absorbed bits follow `K_shared + A M^alpha`, the analysis returns the planted
+    K_hat, exponent, check-tier predictions and extrapolation, and tells the laws apart; with a loss still falling
+    like `-b ln t` and no dependence on M it reports no plateau, the slope `b`, and no identified law."""
+    m_tiers = (512, 1024, 2048, 4096, 8192)
+    decay = np.exp(-np.arange(1, SYNTHETIC_STEPS + 1) / 8.0).sum()
+
+    saturating = tmp_path / "saturating"
+    for scale, p_total in (("50m", 50_000_000), ("125m", 125_000_000)):
+        for m_val in m_tiers:
+            for seed, jitter in ((20261209, -0.003), (20261219, 0.0), (20261229, 0.003)):
+                amplitude = _planted_k(m_val) * (1.0 + jitter) / (SYNTHETIC_CODED_PER_STEP * decay)
+                _write_synthetic_run(saturating, m_val, scale, seed, p_total, lambda s, c=amplitude: 3.9 + c * math.exp(-s / 8.0))
+    out_json = tmp_path / "saturating.json"
+    assert cli_main(["analyze-prequential-demand-probe", "--probe-dir", str(saturating), "--output-json", str(out_json), "--m-full", "57285"]) == 0
+    doc = json.loads(out_json.read_text(encoding="utf-8"))
+    assert doc["schema"] == PROBE_ANALYSIS_SCHEMA and doc["n_runs"] == 30 and doc["reading"][-1] == PROBE_MEASUREMENT_NOTE
+    assert doc["estimator"]["reference_window_steps"] == PROBE_REFERENCE_WINDOW_STEPS and doc["primary_level"] == "online_window"
+    assert (doc["fit_m_tiers"], doc["check_m_tiers"]) == ([512, 1024, 2048], [4096, 8192])
+    for scale in ("50m", "125m"):
+        for level in ("online_window", "L_H"):
+            block = doc["by_scale"][scale]["levels"][level]
+            for m_val in m_tiers:
+                cell = block["K_hat_bits"]["by_m"][str(m_val)]
+                assert cell["mean"] == pytest.approx(_planted_k(m_val), rel=1e-6) and cell["n_seeds"] == 3
+                assert cell["interval95"][0] < _planted_k(m_val) < cell["interval95"][1]
+                assert block["K_hat_bits_per_coded_residue"]["by_m"][str(m_val)]["mean"] == pytest.approx(
+                    _planted_k(m_val) / (SYNTHETIC_STEPS * SYNTHETIC_CODED_PER_STEP), rel=1e-6
+                )
+                assert block["K_hat_half_pass_over_full_pass"]["by_m"][str(m_val)]["mean"] == pytest.approx(1.0, abs=1e-4)
+            assert block["plateau"]["plateaued"] and block["m_dependence_over_calibration_tiers"]["resolved"]
+
+            # The exactly determined law returns what was planted and predicts the check tiers; the two
+            # one-degree-of-freedom laws, which the planted curve does not follow, miss them
+            exact = block["fits"]["three_parameter"]
+            assert {key: exact[key] for key in PLANTED} == pytest.approx(PLANTED, rel=1e-4)
+            assert exact["identified"] and exact["law_consistent"] and exact["fit_residual_rms_bits"] == pytest.approx(0.0, abs=1e-6)
+            assert exact["interval95"]["alpha"][0] < PLANTED["alpha"] < exact["interval95"]["alpha"][1]
+            assert exact["interval95"]["alpha"][1] - exact["interval95"]["alpha"][0] > 0.05  # seed noise reaches the exponent
+            for m_val in (4096, 8192):
+                row = exact["check"][str(m_val)]
+                assert row["predicted_bits"] == pytest.approx(_planted_k(m_val), rel=1e-4) and row["difference_covers_zero"]
+                assert row["predicted_interval95"][1] - row["predicted_interval95"][0] > row["measured_interval95"][1] - row["measured_interval95"][0]
+            assert block["fits"]["published_alpha"]["alpha"] == pytest.approx(doc["published_alpha"]) and doc["published_alpha"] == pytest.approx(0.7754, abs=1e-4)
+            assert block["fits"]["published_alpha"]["fit_residual_rms_bits"] > 50.0
+            assert 0.25 < block["fits"]["pure_power_law"]["alpha"] < 0.35 and block["fits"]["pure_power_law"]["K_shared_bits"] == 0.0
+            for law in ("published_alpha", "pure_power_law"):
+                assert block["fits"][law]["check"]["8192"]["difference_covers_zero"] is False
+
+            # Extrapolation: the law's value at M_full, by the public function and in the receipt
+            at_full = exact["at_m_full"]["57285"]
+            assert at_full["predicted_bits"] == extrapolate_prequential_demand(exact, 57_285) == pytest.approx(_planted_k(57_285), rel=1e-3)
+            assert at_full["interval95"][0] < _planted_k(57_285) < at_full["interval95"][1]
+    assert doc["extrapolation_assumes"]["training_tokens_d"] == SYNTHETIC_STEPS * 6_600 and doc["extrapolation_assumes"]["passes"] == 1
+    agreement = doc["size_agreement"][0]
+    assert (agreement["smaller"], agreement["larger"]) == ("50m", "125m")
+    assert all(abs(row["relative_difference"]) < 1e-9 and row["covers_zero"] for row in agreement["by_m"].values())
+    assert any("plateaued" in line and "not plateaued" not in line for line in doc["reading"])
+
+    # A loss still falling like -b ln t, the same for every M: K_hat doubles with the data and no law is identified
+    falling = tmp_path / "falling"
+    for m_val in m_tiers:
+        for seed, b in ((20261209, 0.0495), (20261219, 0.05), (20261229, 0.0505)):
+            _write_synthetic_run(falling, m_val, "50m", seed, 50_000_000, lambda s, b=b: 4.2 - b * math.log(s))
+    res = analyze_prequential_demand_probe(falling, tmp_path / "falling.json")
+    block = res["by_scale"]["50m"]["levels"]["L_H"]
+    assert not block["plateau"]["plateaued"]
+    assert all(0.9 < g < 1.1 for g in block["plateau"]["growth_over_last_doubling_by_m"].values())
+    assert all(cell["mean"] == pytest.approx(0.05, rel=0.02) for cell in block["end_slope_bits_per_coded_residue"]["by_m"].values())
+    primary = res["by_scale"]["50m"]["levels"]["online_window"]
+    assert not primary["plateau"]["plateaued"] and primary["m_dependence_over_calibration_tiers"]["resolved"] is False
+    exact = primary["fits"]["three_parameter"]
+    assert exact["alpha"] is None and not exact["identified"] and exact["interval95"]["alpha"] is None
+    assert exact["check"]["8192"]["predicted_bits"] is None and extrapolate_prequential_demand(exact, 57_285) is None
+    assert any("not plateaued" in line for line in res["reading"]) and any("no dependence on M is resolved" in line for line in res["reading"])
+    assert any("not identified" in line for line in res["reading"])
+
+    # Refusals: a step log that is not the one the receipt records, and a reference window longer than half a pass
+    with pytest.raises(RuntimeError, match="no reading at the middle"):
+        analyze_prequential_demand_probe(falling, tmp_path / "wide.json", level_window_steps=(64, 192), reference_window_steps=192)
+    log_path = probe_step_log_path(falling, probe_run_id(512, "50m", 20261209))
+    log_path.write_text(log_path.read_text(encoding="utf-8").replace('"lr_multiplier": 1.0', '"lr_multiplier": 0.5', 1), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="not the one its receipt records"):
+        analyze_prequential_demand_probe(falling, tmp_path / "tampered.json")
+    assert not (tmp_path / "wide.json").exists() and not (tmp_path / "tampered.json").exists()
+
+
+def test_probe_analysis_reads_the_trained_runs_through_the_flagship_estimator(tmp_path: Path) -> None:
+    """The worker's step logs go through the flagship's reader and estimator unchanged, and the analysis reports
+    that estimator's K_hat."""
+    bundle_dir = _micro_bundle(tmp_path)
+    specs = [_micro_spec(CORE_M), _micro_spec(10)]
+    out = tmp_path / "probe"
+    run_probe_worker_queue(_write_queue(tmp_path / "queue.json", specs), out, bundle_dir=bundle_dir, device="cpu")
+    res = analyze_prequential_demand_probe(out, tmp_path / "analysis.json", level_window_steps=(2, 4, 8), reference_window_steps=4)
+    assert res["n_runs"] == 2 and res["by_scale"]["27k"]["m_tiers"] == [CORE_M, 10]
+    for sp in specs:
+        receipt = json.loads(probe_receipt_path(out, sp.run_id).read_text(encoding="utf-8"))
+        n_steps = receipt["single_pass"]["n_steps"]
+        estimate = prequential_demand.estimate_prequential_demand(
+            prequential_demand.read_step_log(out / "step_logs", sp.run_id), receipt["evaluations"],
+            first_pass_steps=n_steps, window_steps=(2, 4, 8), reference_window_steps=4, grid_every_steps=1,
+        )
+        end = estimate["curve"][-1]
+        assert estimate["first_pass_complete"] and end["global_step"] == n_steps
+        assert end["seq_doc_coded_tokens_cum"] == receipt["single_pass"]["coded_tokens"]
+        assert estimate["parameter_counts"]["P_total"] == receipt["parameter_counts"]["n_params_total"]
+        levels = res["by_scale"]["27k"]["levels"]
+        cell = {level: levels[level]["K_hat_bits"]["by_m"][str(sp.m_superfamilies)] for level in levels}
+        assert cell["online_window"]["values"] == [end["K_hat_bits"]["4"]] and cell["L_H"]["values"] == [end["K_hat_bits_at_level_L_H"]]
+        # One seed per tier: a point estimate without an interval
+        assert cell["online_window"]["interval95"] is None and cell["online_window"]["n_seeds"] == 1
+    # The micro tiers are not the design's calibration tiers: nothing is fitted
+    assert all(block["fits"] is None for block in res["by_scale"]["27k"]["levels"].values())

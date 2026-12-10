@@ -27,6 +27,9 @@ Subcommands (legacy `build-exp1-bundles` / `queue-exp1-stage1` aliases remain ac
     - run-prequential-demand-probe-worker  (torchrun DDP at the design's world size; per run a step log in the
                                             flagship format under step_logs/ and a receipt under runs/; a run is
                                             minutes long and restarts from step 0 if interrupted)
+    - analyze-prequential-demand-probe     (K_hat per run from the flagship's estimate_prequential_demand, its
+                                            dependence on M, the demand laws fitted on the calibration tiers and
+                                            their predictions at the check tiers and at --m-full; no verdict)
 
   Shared Multi-GPU DDP / Spot-Safe Worker:
     - run-worker --allow-phase {calibration,blind,measurement,...}
@@ -78,6 +81,7 @@ from src.infosd.prospective_validation.demand_supply_matrix import (  # noqa: E4
     run_prospective_worker_queue,
 )
 from src.infosd.prospective_validation.prequential_demand_probe import (  # noqa: E402
+    analyze_prequential_demand_probe,
     build_probe_queue,
     run_probe_worker_queue,
 )
@@ -428,6 +432,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_pw.add_argument("--max-runs", type=int, default=None)
     p_pw.add_argument("--device", type=str, default=None)
 
+    p_pa = sub.add_parser(
+        "analyze-prequential-demand-probe",
+        help="K_hat(M) per size from the finished probe runs with the flagship's estimator, and the laws fitted to it.",
+    )
+    p_pa.add_argument("--probe-dir", type=Path, required=True, help="Worker output directory (runs/ and step_logs/).")
+    p_pa.add_argument("--output-json", type=Path, required=True)
+    p_pa.add_argument("--frozen-demand-json", type=Path, default=None, help="Source of the tier roles and the published exponent.")
+    p_pa.add_argument(
+        "--m-full",
+        type=float,
+        action="append",
+        default=[],
+        help="Superfamily count to extrapolate the fitted laws to, at the probe's corpus size (repeatable).",
+    )
+    p_pa.add_argument("--n-bootstrap", type=int, default=DEFAULT_BOOTSTRAP_DRAWS)
+    p_pa.add_argument("--seed", type=int, default=DEFAULT_BOOTSTRAP_SEED, help="Bootstrap RNG seed.")
+
     # 11. run-worker
     p_wk = sub.add_parser(
         "run-worker",
@@ -661,6 +682,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         if cmd == "queue-prequential-demand-probe":
             res = build_probe_queue(args.queue_json, frozen_demand_json=args.frozen_demand_json)
             print(json.dumps({key: val for key, val in res.items() if key != "specs"}, indent=2))
+            return 0
+
+        if cmd == "analyze-prequential-demand-probe":
+            res = analyze_prequential_demand_probe(
+                args.probe_dir,
+                args.output_json,
+                frozen_demand_json=args.frozen_demand_json,
+                m_full=args.m_full,
+                n_bootstrap=args.n_bootstrap,
+                bootstrap_seed=args.seed,
+            )
+            print(json.dumps({"n_runs": res["n_runs"], "reading": res["reading"]}, indent=2))
             return 0
 
         if cmd == "run-prequential-demand-probe-worker":

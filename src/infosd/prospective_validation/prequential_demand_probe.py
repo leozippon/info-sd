@@ -8,14 +8,15 @@ absorbed up to step `t` are `K_hat(t) = sum_{s<=t} b_s - level(t) * sum_{s<=t} n
 
 The step log has the format of the flagship trainer's, and the analysis reads it with
 `panmodal_arena.prequential_demand.read_step_log` and `estimate_prequential_demand`, so the probe and the
-flagship's first pass are computed by one function. A measurement: no frozen file, no gate, no verdict. A
+flagship's first pass are computed by one function, in the one estimator module. A measurement: no frozen file, no gate, no verdict. A
 prequential code length belongs to its learner, so batch, learning rate and warm-up are recorded in each receipt.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import contextlib
 from dataclasses import replace
+from functools import partial
 import json
 import math
 from pathlib import Path
@@ -30,6 +31,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from ..architectures.spec import LN2
 from ..memory_capacity.optimizers import set_optimizer_lr
+from ..panmodal_arena import prequential_demand
 from ..provenance import collect_runtime_provenance
 from ..supply_demand.corpus import sha256_file
 from ..supply_demand.objectives import PackedSequenceStore, compute_objective_loss, prepare_mlm15_batch
@@ -39,23 +41,31 @@ from .demand_supply_matrix import (
     COMMON_CORE_M,
     COMMON_CORE_METRICS,
     CONFIG_A_ID,
+    DEFAULT_BOOTSTRAP_DRAWS,
+    DEFAULT_BOOTSTRAP_SEED,
     EXPERIMENT_PREQUENTIAL_PROBE,
     FROZEN_DEMAND_PREDICTION_SCHEMA,
     FROZEN_DEMAND_REL_PATH,
+    MIN_VALID_BOOTSTRAP_FRACTION,
     PHASE_MEASUREMENT,
+    POOLED_SCALE_BOOTSTRAP_NOTE,
     ProspectiveNaturalBundle,
     ProspectiveRunSpec,
     _build_epoch_length_sorted_microbatches,
     _build_natural_run_model,
     _build_natural_run_optimizer,
     _cell_training_fields,
+    _curve_seed_sd,
     _eval_autocast_ctx,
     _now_utc,
+    _pi95,
     _registered_run_readout,
     _require_schema,
+    _tier_mean_draws,
     atomic_write_canonical_infosd_json,
     canonicalize_experiment_name,
     count_prospective_parameters,
+    resolve_git_head_commit,
 )
 
 PROBE_QUEUE_SCHEMA: str = "infosd_prequential_demand_probe_queue"
@@ -70,8 +80,6 @@ PROBE_WARMUP_PASS_FRACTION: float = 0.05
 PROBE_EVALUATION_PASS_FRACTIONS: tuple[float, ...] = tuple(2.0**-k for k in range(7, -1, -1))
 PROBE_INTERMEDIATE_EVAL_DRAWS: int = 4
 PROBE_GRAD_CLIP_MAX_NORM: float = 1.0
-# Phase tag of a step record whose masked residues are coded under MLM-15% (`FIRST_PASS_PHASE` of the reader)
-PROBE_STEP_PHASE: str = "mlm_15"
 PROBE_EVALUATION_KEYS: tuple[str, ...] = (
     "L_T",
     "L_H",
@@ -100,14 +108,17 @@ def probe_step_log_dir(out_dir: Path | str) -> Path:
 
 
 def probe_step_log_path(out_dir: Path | str, run_id: str) -> Path:
-    """The run's one step-log segment, named as the flagship reader's `step_log_segment_path` names a segment
-    that starts at step 0 (an interrupted run restarts from step 0 and rewrites it)."""
-    return probe_step_log_dir(out_dir) / f"{run_id}.from_step_{0:09d}.jsonl"
+    """The run's one step-log segment, starting at step 0 (an interrupted run restarts there and rewrites it)."""
+    return prequential_demand.step_log_segment_path(probe_step_log_dir(out_dir), run_id, 0)
+
+
+def _pass_step(n_steps: int, fraction: float) -> int:
+    return max(1, int(round(float(fraction) * int(n_steps))))
 
 
 def probe_evaluation_steps(n_steps: int) -> list[int]:
     """Steps after which a run is evaluated: `PROBE_EVALUATION_PASS_FRACTIONS` of the pass, the last at its end."""
-    return sorted({max(1, int(round(f * int(n_steps)))) for f in PROBE_EVALUATION_PASS_FRACTIONS})
+    return sorted({_pass_step(n_steps, f) for f in PROBE_EVALUATION_PASS_FRACTIONS})
 
 
 def build_probe_queue(
@@ -351,7 +362,7 @@ def execute_probe_run(
                     "realized_tokens_seen": realized_tokens_seen,
                     "step_tokens": step_tokens,
                     "sampler_epoch": 0,
-                    "phase": PROBE_STEP_PHASE,
+                    "phase": prequential_demand.FIRST_PASS_PHASE,
                     "lr_multiplier": lr_multiplier,
                     "loss_total": step_bits * LN2 / step_coded,
                     "seq_doc_coded_tokens": step_coded,
@@ -503,16 +514,500 @@ def run_probe_worker_queue(
     return {"status": "ok", "completed_run_ids": completed, "already_complete_run_ids": skipped}
 
 
+# --------------------------------------------------------------------------- #
+# Analysis: K_hat per run from the flagship's estimator, its dependence on M, and the demand laws fitted to it
+# --------------------------------------------------------------------------- #
+
+PROBE_ANALYSIS_SCHEMA: str = "infosd_prequential_demand_probe_analysis"
+# Trailing windows, in optimizer steps, for the estimator's online level (a pass of the design has about 600 steps)
+PROBE_LEVEL_WINDOW_STEPS: tuple[int, ...] = (8, 16, 32, 64)
+PROBE_REFERENCE_WINDOW_STEPS: int = 32
+# K_hat counts as plateaued when the last doubling of the data adds less than this share to it
+PROBE_PLATEAU_MAX_GROWTH: float = 0.10
+PROBE_PRIMARY_LEVEL: str = "online_window"
+PROBE_LEVELS: dict[str, str] = {
+    "online_window": "mean of the run's own prequential loss over the trailing reference window of steps",
+    "L_H": "held-out loss on the run's own unseen homologs after the same step (uncalibrated, as the stream is coded)",
+}
+PROBE_DEMAND_LAWS: dict[str, str] = {
+    "three_parameter": (
+        "K_shared + A M^alpha through the three calibration tier means: exactly determined (zero degrees of "
+        "freedom), so it reproduces those means whatever they are"
+    ),
+    "published_alpha": "K_shared + A M^alpha with alpha fixed at the published value: least squares, one degree of freedom",
+    "pure_power_law": "A M^alpha: least squares on ln K_hat, one degree of freedom",
+}
+PROBE_MEASUREMENT_NOTE: str = (
+    "K_hat is the code length a learner paid above its own level at the end of the pass. It belongs to that learner "
+    "(batch, learning rate, warm-up) and counts the masked residues that were scored, about 15% of the corpus. "
+    "Where the loss is still falling at the end of the pass K_hat has no limit and its value is set by D. At fixed "
+    "D the data per superfamily falls as 1/M, so K_hat(M) mixes the number of superfamilies with how far each "
+    "one's learning got: an exponent fitted here is not the exponent of K_family = A M^alpha at saturation. An "
+    "extrapolation in M keeps D, the learner and one pass as in the probe; the estimate along the pass "
+    "(`along_pass`) is the same learner's reading on a prefix of the corpus."
+)
+
+
+def _probe_run_reading(
+    receipt: Mapping[str, Any],
+    step_log_dir: Path,
+    *,
+    level_window_steps: Sequence[int],
+    reference_window_steps: int,
+) -> dict[str, Any]:
+    """`K_hat` of one finished run at the end and the middle of its pass, for each level, and along the pass."""
+    run_id = str(receipt["run_id"])
+    n_steps = int(receipt["single_pass"]["n_steps"])
+    if sha256_file(step_log_dir / str(receipt["step_log"]["file"])) != receipt["step_log"]["sha256"]:
+        raise RuntimeError(f"The step log of {run_id!r} is not the one its receipt records")
+    log = prequential_demand.read_step_log(step_log_dir, run_id)
+    if log.n_steps != n_steps:
+        raise RuntimeError(f"The step log of {run_id!r} holds {log.n_steps} steps, its receipt {n_steps}")
+    estimate = prequential_demand.estimate_prequential_demand(
+        log,
+        receipt["evaluations"],
+        first_pass_steps=n_steps,
+        window_steps=level_window_steps,
+        reference_window_steps=reference_window_steps,
+        grid_every_steps=1,
+    )
+    points = {int(p["global_step"]): p for p in estimate["curve"]}
+    evaluations = {int(e["global_step"]): e for e in receipt["evaluations"]}
+    reference = str(int(reference_window_steps))
+    half_step = _pass_step(n_steps, 0.5)
+    if not {half_step, n_steps} <= set(evaluations) or reference not in points[half_step]["K_hat_bits"]:
+        raise RuntimeError(
+            f"{run_id!r} has no reading at the middle of its pass (step {half_step}) for a reference window of {reference} steps"
+        )
+
+    def k_hat(step: int) -> dict[str, float | None]:
+        point = points[step]
+        return {"online_window": point["K_hat_bits"].get(reference), "L_H": point["K_hat_bits_at_level_L_H"]}
+
+    end, final = points[n_steps], evaluations[n_steps]
+    online_level = float(end["online_level_bits_per_coded_token"][reference])
+    return {
+        "run_id": run_id,
+        "m_superfamilies": int(receipt["m_superfamilies"]),
+        "scale_id": str(receipt["scale_id"]),
+        "seed": int(receipt["seed"]),
+        "P_total": int(estimate["parameter_counts"]["P_total"]),
+        "n_steps": n_steps,
+        "training_tokens": int(end["realized_tokens_seen"]),
+        "coded_tokens": int(end["seq_doc_coded_tokens_cum"]),
+        "coded_tokens_at_half_pass": int(points[half_step]["seq_doc_coded_tokens_cum"]),
+        "mean_bits_per_coded_token": float(end["mean_bits_per_coded_token"]),
+        "K_hat_bits": k_hat(n_steps),
+        "K_hat_bits_at_half_pass": k_hat(half_step),
+        "K_hat_bits_by_window_steps": dict(end["K_hat_bits"]),
+        "end_of_pass": {
+            "online_level": online_level,
+            "L_H": float(end["L_H"]),
+            "L_F": float(end["L_F"]),
+            "L_H_minus_online_level": float(end["L_H"]) - online_level,
+            "common_core_L_H": float(final["common_core"]["L_H"]),
+            "delta_h_family": float(final["delta_h_family"]),
+        },
+        "along_pass": [
+            {
+                "global_step": step,
+                "realized_tokens_seen": int(points[step]["realized_tokens_seen"]),
+                "coded_tokens": int(points[step]["seq_doc_coded_tokens_cum"]),
+                "K_hat_bits": k_hat(step),
+                "L_H": float(points[step]["L_H"]),
+                "L_F": float(points[step]["L_F"]),
+                "common_core_L_H": float(evaluations[step]["common_core"]["L_H"]),
+            }
+            for step in sorted(evaluations)
+        ],
+        "learner": {
+            key: receipt["learner"][key] for key in ("global_batch_sequences", "mean_step_tokens", "peak_lr", "warmup_steps")
+        },
+    }
+
+
+def _level_observables(reading: Mapping[str, Any], level: str) -> dict[str, float]:
+    """Per-run quantities of one level: `K_hat` at the end of the pass in bits and per coded residue, the share of
+    it already there at the middle of the pass, and its slope over the second half of the pass."""
+    k_end, k_half = float(reading["K_hat_bits"][level]), float(reading["K_hat_bits_at_half_pass"][level])
+    n_end, n_half = float(reading["coded_tokens"]), float(reading["coded_tokens_at_half_pass"])
+    return {
+        "K_hat_bits": k_end,
+        "K_hat_bits_per_coded_residue": k_end / n_end,
+        "K_hat_half_pass_over_full_pass": k_half / k_end,
+        "end_slope_bits_per_coded_residue": (k_end - k_half) / (n_end - n_half),
+    }
+
+
+def _summarize_over_m(
+    m_tiers: Sequence[int],
+    cell_runs: Sequence[Sequence[Mapping[str, Any]]],
+    value: Any,
+    *,
+    n_draws: int,
+    rng: np.random.Generator,
+) -> tuple[dict[str, Any], np.ndarray, np.ndarray | None]:
+    """One per-run quantity as a curve over M: `(summary, tier means, draws of the tier means)`, the draws by
+    `POOLED_SCALE_BOOTSTRAP_NOTE` with one seed noise for the curve (`None` without a replicated tier)."""
+    cells = [np.asarray([float(value(run)) for run in runs], dtype=np.float64) for runs in cell_runs]
+    draws = _tier_mean_draws(cells, n_draws=n_draws, rng=rng)
+    summary = {
+        "seed_sd": _curve_seed_sd(cells),
+        "by_m": {
+            str(m): {
+                "mean": float(v.mean()),
+                "interval95": _pi95(draws[:, i]) if draws is not None else None,
+                "n_seeds": int(v.size),
+                "values": [float(x) for x in v],
+            }
+            for i, (m, v) in enumerate(zip(m_tiers, cells))
+        },
+    }
+    return summary, np.asarray([float(v.mean()) for v in cells]), draws
+
+
+def _demand_law_parameters(
+    m_fit: np.ndarray, k_fit: np.ndarray, published_alpha: float
+) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """`(K_shared, A, alpha)` of every law of `PROBE_DEMAND_LAWS` for tier means `k_fit[..., 3]` at three tiers in
+    geometric progression; NaN where a law has no solution (differences of opposite sign or equal for the exact
+    law, a non-positive mean for the power law)."""
+    if m_fit.shape != (3,) or not math.isclose(m_fit[1] / m_fit[0], m_fit[2] / m_fit[1]):
+        raise ValueError(f"The demand laws are fitted on three M tiers in geometric progression, got {m_fit.tolist()}")
+    k_fit = np.asarray(k_fit, dtype=np.float64)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        d_low, d_high = k_fit[..., 1] - k_fit[..., 0], k_fit[..., 2] - k_fit[..., 1]
+        growth = d_high / d_low  # = (M2 / M1)^alpha
+        solvable = np.isfinite(growth) & (growth > 0.0) & (growth != 1.0)
+        alpha = np.where(solvable, np.log(np.where(solvable, growth, np.nan)) / math.log(m_fit[1] / m_fit[0]), np.nan)
+        a_exact = d_low / (m_fit[0] ** alpha * (growth - 1.0))
+        exact = (k_fit[..., 0] - a_exact * m_fit[0] ** alpha, a_exact, alpha)
+
+        design = np.stack([np.ones(3), m_fit ** float(published_alpha)], axis=1)
+        coef = k_fit @ np.linalg.pinv(design).T
+        fixed = (coef[..., 0], coef[..., 1], np.full(coef.shape[:-1], float(published_alpha)))
+
+        positive = (k_fit > 0.0).all(axis=-1)
+        log_coef = np.log(np.where(positive[..., None], k_fit, np.nan)) @ np.linalg.pinv(np.stack([np.ones(3), np.log(m_fit)], axis=1)).T
+        power = (np.zeros(log_coef.shape[:-1]), np.exp(log_coef[..., 0]), log_coef[..., 1])
+    return {"three_parameter": exact, "published_alpha": fixed, "pure_power_law": power}
+
+
+def _demand_law_value(k_shared: Any, a_bits: Any, alpha: Any, m_superfamilies: Any) -> Any:
+    return k_shared + a_bits * np.power(np.asarray(m_superfamilies, dtype=np.float64), alpha)
+
+
+def extrapolate_prequential_demand(fit: Mapping[str, Any], m_full: float) -> float | None:
+    """`K_preq(M_full)` of one fitted law of the analysis (an entry of `fits`), for a corpus of `M_full`
+    superfamilies at the probe's size D, coded in one pass by the probe's learner; `None` without a solution."""
+    if fit["alpha"] is None:
+        return None
+    return float(_demand_law_value(fit["K_shared_bits"], fit["A_bits"], fit["alpha"], m_full))
+
+
+def _interval_if(identified: bool, draws: np.ndarray) -> list[float] | None:
+    kept = draws[np.isfinite(draws)]
+    return _pi95(kept) if identified and kept.size else None
+
+
+def _demand_law_fits(
+    m_tiers: Sequence[int],
+    k_means: np.ndarray,
+    k_draws: np.ndarray | None,
+    *,
+    fit_m: Sequence[int],
+    check_m: Sequence[int],
+    m_full: Sequence[float],
+    published_alpha: float,
+) -> dict[str, Any] | None:
+    """Every law fitted to the calibration tier means, with seed noise propagated through the fit by refitting
+    every bootstrap draw, its predictions beside the measured means at the check tiers, and at `m_full`."""
+    if not set(fit_m) <= set(m_tiers):
+        return None
+    col = {int(m): i for i, m in enumerate(m_tiers)}
+    fit_cols = [col[int(m)] for m in fit_m]
+    m_arr = np.asarray(fit_m, dtype=np.float64)
+    point = _demand_law_parameters(m_arr, k_means[fit_cols], published_alpha)
+    drawn = _demand_law_parameters(m_arr, k_draws[:, fit_cols], published_alpha) if k_draws is not None else None
+    fits: dict[str, Any] = {}
+    for law, description in PROBE_DEMAND_LAWS.items():
+        k_shared, a_bits, alpha = (float(v) for v in point[law])
+        solved = math.isfinite(alpha) and math.isfinite(a_bits)
+        fit: dict[str, Any] = {
+            "law": description,
+            "K_shared_bits": k_shared if solved else None,
+            "A_bits": a_bits if solved else None,
+            "alpha": alpha if solved else None,
+            "law_consistent": bool(a_bits > 0.0 and alpha > 0.0 and k_shared >= 0.0) if solved else None,
+            "fit_residual_rms_bits": (
+                float(np.sqrt(np.mean((_demand_law_value(k_shared, a_bits, alpha, m_arr) - k_means[fit_cols]) ** 2)))
+                if solved
+                else None
+            ),
+        }
+        identified = False
+        if drawn is not None:
+            d_shared, d_a, d_alpha = drawn[law]
+            ok = np.isfinite(d_alpha) & np.isfinite(d_a)
+            identified = solved and float(ok.mean()) >= MIN_VALID_BOOTSTRAP_FRACTION
+            fit.update({
+                "solvable_draw_fraction": float(ok.mean()),
+                "law_consistent_draw_fraction": float(np.mean(ok & (d_a > 0.0) & (d_alpha > 0.0) & (d_shared >= 0.0))),
+                "interval95": {
+                    "K_shared_bits": _interval_if(identified, d_shared),
+                    "A_bits": _interval_if(identified, d_a),
+                    "alpha": _interval_if(identified, d_alpha),
+                },
+            })
+        fit["identified"] = identified
+        fit["check"] = {}
+        for m_val in check_m:
+            predicted = float(_demand_law_value(k_shared, a_bits, alpha, m_val)) if solved else None
+            row: dict[str, Any] = {"predicted_bits": predicted, "predicted_interval95": None}
+            if drawn is not None:
+                d_pred = _demand_law_value(*drawn[law], m_val)
+                row["predicted_interval95"] = _interval_if(identified, d_pred)
+            if int(m_val) in col:
+                measured = float(k_means[col[int(m_val)]])
+                row["measured_bits"] = measured
+                row["measured_minus_predicted_bits"] = (measured - predicted) if solved else None
+                if drawn is not None:
+                    row["measured_interval95"] = _pi95(k_draws[:, col[int(m_val)]])
+                    gap = _interval_if(identified, k_draws[:, col[int(m_val)]] - d_pred)
+                    row["difference_interval95"] = gap
+                    row["difference_covers_zero"] = bool(gap[0] <= 0.0 <= gap[1]) if gap is not None else None
+            fit["check"][str(int(m_val))] = row
+        fit["at_m_full"] = {
+            f"{float(m):g}": {
+                "predicted_bits": extrapolate_prequential_demand(fit, m),
+                "interval95": _interval_if(identified, _demand_law_value(*drawn[law], m)) if drawn is not None else None,
+            }
+            for m in m_full
+        }
+        fits[law] = fit
+    return fits
+
+
+def analyze_prequential_demand_probe(
+    probe_dir: Path | str,
+    output_json: Path | str,
+    *,
+    frozen_demand_json: Path | str | None = None,
+    m_full: Sequence[float] = (),
+    level_window_steps: Sequence[int] = PROBE_LEVEL_WINDOW_STEPS,
+    reference_window_steps: int = PROBE_REFERENCE_WINDOW_STEPS,
+    n_bootstrap: int = DEFAULT_BOOTSTRAP_DRAWS,
+    bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
+) -> dict[str, Any]:
+    """Read the probe from whatever finished runs `probe_dir` holds (`runs/`, `step_logs/`).
+
+    Per run, `K_hat` comes from the flagship's `estimate_prequential_demand` on the run's step log, at the end
+    and the middle of the pass, with the level taken from the run's own stream (`PROBE_PRIMARY_LEVEL`) and from
+    its unseen homologs. Per size and level: `K_hat(M)` with intervals (`POOLED_SCALE_BOOTSTRAP_NOTE`, one seed
+    noise per curve over M), whether it has plateaued, whether it depends on M over the calibration tiers, the
+    laws of `PROBE_DEMAND_LAWS` fitted on the calibration tiers with their predictions beside the measured check
+    tiers and at each `m_full`, and the agreement between sizes. A measurement without a verdict; the demand
+    predictions are read for the tier roles and the published exponent only.
+    """
+    demand_path = Path(frozen_demand_json) if frozen_demand_json is not None else CODE_ROOT / FROZEN_DEMAND_REL_PATH
+    demand = _require_schema(json.loads(demand_path.read_text(encoding="utf-8")), demand_path, FROZEN_DEMAND_PREDICTION_SCHEMA)
+    fit_m = [int(m) for m in demand["calibration_m_tiers"]]
+    check_m = [int(m) for m in demand["blind_design"]["m_tiers"]]
+    published_alpha = float(demand["published_prior"]["alpha"])
+
+    root = Path(probe_dir).resolve()
+    receipts = [
+        _require_schema(json.loads(path.read_text(encoding="utf-8")), path, PROBE_RUN_RECEIPT_SCHEMA)
+        for path in sorted((root / "runs").glob("*.json"))
+    ]
+    if not receipts:
+        raise RuntimeError(f"No probe receipts in {root / 'runs'}")
+    readings = [
+        _probe_run_reading(
+            rec, probe_step_log_dir(root), level_window_steps=level_window_steps, reference_window_steps=reference_window_steps
+        )
+        for rec in receipts
+    ]
+    batches = {r["learner"]["global_batch_sequences"] for r in readings}
+    if len(batches) != 1:
+        raise RuntimeError(f"Probe runs were trained with different global batches {sorted(batches)}; their code lengths are not comparable")
+
+    rng = np.random.default_rng(int(bootstrap_seed))
+    scales = sorted({r["scale_id"] for r in readings}, key=lambda s: min(r["P_total"] for r in readings if r["scale_id"] == s))
+    by_scale: dict[str, Any] = {}
+    k_draws_by_scale: dict[str, tuple[list[int], np.ndarray, np.ndarray | None]] = {}
+    reading: list[str] = []
+    for scale in scales:
+        runs = sorted((r for r in readings if r["scale_id"] == scale), key=lambda r: (r["m_superfamilies"], r["seed"]))
+        m_tiers = sorted({r["m_superfamilies"] for r in runs})
+        cell_runs = [[r for r in runs if r["m_superfamilies"] == m] for m in m_tiers]
+        summarize = partial(_summarize_over_m, m_tiers, cell_runs, n_draws=n_bootstrap, rng=rng)
+
+        levels: dict[str, Any] = {}
+        for level in PROBE_LEVELS:
+            block: dict[str, Any] = {}
+            for name in ("K_hat_bits", "K_hat_bits_per_coded_residue", "K_hat_half_pass_over_full_pass", "end_slope_bits_per_coded_residue"):
+                block[name], means, draws = summarize(lambda r, name=name, level=level: _level_observables(r, level)[name])
+                if name == "K_hat_bits":
+                    k_means, k_draws = means, draws
+                elif name == "K_hat_half_pass_over_full_pass":
+                    with np.errstate(divide="ignore"):
+                        growth = 1.0 / means - 1.0
+            block["plateau"] = {
+                "growth_over_last_doubling_by_m": {str(m): float(g) for m, g in zip(m_tiers, growth)},
+                "max_growth_for_a_plateau": PROBE_PLATEAU_MAX_GROWTH,
+                "plateaued": bool(np.all((growth >= 0.0) & (growth < PROBE_PLATEAU_MAX_GROWTH))),
+            }
+            m_dependence = None
+            if {fit_m[0], fit_m[-1]} <= set(m_tiers):
+                lo, hi = m_tiers.index(fit_m[0]), m_tiers.index(fit_m[-1])
+                interval = _pi95(k_draws[:, hi] - k_draws[:, lo]) if k_draws is not None else None
+                m_dependence = {
+                    "tiers": [fit_m[0], fit_m[-1]],
+                    "difference_bits": float(k_means[hi] - k_means[lo]),
+                    "interval95": interval,
+                    "resolved": bool(interval[0] > 0.0 or interval[1] < 0.0) if interval is not None else None,
+                }
+            block["m_dependence_over_calibration_tiers"] = m_dependence
+            block["fits"] = _demand_law_fits(
+                m_tiers, k_means, k_draws, fit_m=fit_m, check_m=check_m, m_full=m_full, published_alpha=published_alpha
+            )
+            levels[level] = block
+            if level == PROBE_PRIMARY_LEVEL:
+                k_draws_by_scale[scale] = (m_tiers, k_means, k_draws)
+                per_res = [block["K_hat_bits_per_coded_residue"]["by_m"][str(m)]["mean"] for m in m_tiers]
+                slope = [block["end_slope_bits_per_coded_residue"]["by_m"][str(m)]["mean"] for m in m_tiers]
+                reading.append(
+                    f"{scale}: K_hat at the end of the pass is {k_means.min():.4g} to {k_means.max():.4g} bits over M = "
+                    f"{m_tiers[0]}..{m_tiers[-1]} ({min(per_res):.4f} to {max(per_res):.4f} bits per coded residue). The last "
+                    f"doubling of the data added {growth.min():.0%} to {growth.max():.0%} to it (100% for a loss falling "
+                    f"like -b ln t, 0% at a plateau), at an end slope of {min(slope):.4f} to {max(slope):.4f} bits per coded "
+                    f"residue: {'plateaued' if block['plateau']['plateaued'] else 'not plateaued, so its value is set by D'}."
+                )
+                if m_dependence is not None and m_dependence["resolved"] is not None:
+                    reading.append(
+                        f"{scale}: K_hat(M={fit_m[-1]}) - K_hat(M={fit_m[0]}) = {m_dependence['difference_bits']:+.4g} bits, 95% "
+                        f"[{m_dependence['interval95'][0]:+.4g}, {m_dependence['interval95'][1]:+.4g}]: "
+                        + ("a dependence on M is resolved." if m_dependence["resolved"] else "no dependence on M is resolved, so a law fitted to these tiers fits seed noise.")
+                    )
+                exact = block["fits"]["three_parameter"] if block["fits"] is not None else None
+                if exact is not None:
+                    if exact["alpha"] is None or not exact["identified"]:
+                        reading.append(
+                            f"{scale}: the three-parameter law is not identified (its exact solution exists for "
+                            f"{exact.get('solvable_draw_fraction', float('nan')):.0%} of the draws of the three tier means)."
+                        )
+                    else:
+                        checks = "; ".join(
+                            f"M={m}: predicted {row['predicted_bits']:.4g}, measured {row['measured_bits']:.4g}"
+                            + ("" if row.get("difference_covers_zero") is None else (" (agree)" if row["difference_covers_zero"] else " (differ)"))
+                            for m, row in exact["check"].items()
+                            if "measured_bits" in row
+                        )
+                        reading.append(
+                            f"{scale}: three-parameter law alpha = {exact['alpha']:.3f}, 95% [{exact['interval95']['alpha'][0]:.3f}, "
+                            f"{exact['interval95']['alpha'][1]:.3f}] (published {published_alpha:.3f})" + (f"; {checks}." if checks else ".")
+                        )
+        end_of_pass = {
+            name: summarize(lambda r, name=name: r["end_of_pass"][name])[0]
+            for name in ("online_level", "L_H", "L_F", "L_H_minus_online_level", "common_core_L_H", "delta_h_family")
+        }
+        by_scale[scale] = {
+            "P_total": int(runs[0]["P_total"]),
+            "m_tiers": m_tiers,
+            "n_runs_by_m": {str(m): len(cell) for m, cell in zip(m_tiers, cell_runs)},
+            "learner": {
+                "global_batch_sequences": int(runs[0]["learner"]["global_batch_sequences"]),
+                "mean_step_tokens": float(np.mean([r["learner"]["mean_step_tokens"] for r in runs])),
+                "peak_lr": sorted({float(r["learner"]["peak_lr"]) for r in runs}),
+                "warmup_steps": sorted({int(r["learner"]["warmup_steps"]) for r in runs}),
+            },
+            "levels": levels,
+            "end_of_pass": end_of_pass,
+        }
+
+    size_agreement: list[dict[str, Any]] = []
+    for small, large in zip(scales, scales[1:]):
+        (m_s, means_s, draws_s), (m_l, means_l, draws_l) = k_draws_by_scale[small], k_draws_by_scale[large]
+        rows: dict[str, Any] = {}
+        for m_val in sorted(set(m_s) & set(m_l)):
+            i, j = m_s.index(m_val), m_l.index(m_val)
+            interval = _pi95(draws_l[:, j] / draws_s[:, i] - 1.0) if draws_s is not None and draws_l is not None else None
+            rows[str(m_val)] = {
+                "relative_difference": float(means_l[j] / means_s[i] - 1.0),
+                "interval95": interval,
+                "covers_zero": bool(interval[0] <= 0.0 <= interval[1]) if interval is not None else None,
+            }
+        size_agreement.append({"smaller": small, "larger": large, "level": PROBE_PRIMARY_LEVEL, "by_m": rows})
+        if rows:
+            rel = [row["relative_difference"] for row in rows.values()]
+            agree = [row["covers_zero"] for row in rows.values() if row["covers_zero"] is not None]
+            reading.append(
+                f"{large} against {small}: K_hat differs by {min(rel):+.0%} to {max(rel):+.0%} over M"
+                + (f"; zero is inside the interval at {sum(agree)} of {len(agree)} tiers." if agree else ".")
+            )
+    reading.append(PROBE_MEASUREMENT_NOTE)
+
+    fit_runs = [r for r in readings if r["m_superfamilies"] in fit_m]
+    payload: dict[str, Any] = {
+        "schema": PROBE_ANALYSIS_SCHEMA,
+        "analyzed_at_utc": _now_utc(),
+        "analyzed_at_git_commit": resolve_git_head_commit(CODE_ROOT),
+        "estimator": {
+            "function": "infosd.panmodal_arena.prequential_demand.estimate_prequential_demand",
+            "schema": prequential_demand.PREQUENTIAL_DEMAND_SCHEMA,
+            "level_window_steps": [int(w) for w in level_window_steps],
+            "reference_window_steps": int(reference_window_steps),
+            "grid_every_steps": 1,
+        },
+        "levels": PROBE_LEVELS,
+        "primary_level": PROBE_PRIMARY_LEVEL,
+        "fit_m_tiers": fit_m,
+        "check_m_tiers": check_m,
+        "published_alpha": published_alpha,
+        "demand_laws": PROBE_DEMAND_LAWS,
+        "bootstrap": {"n_draws": int(n_bootstrap), "rng_seed": int(bootstrap_seed), "method": POOLED_SCALE_BOOTSTRAP_NOTE},
+        "extrapolation_assumes": {
+            "m_full": [float(m) for m in m_full],
+            "training_tokens_d": float(np.mean([r["training_tokens"] for r in fit_runs])) if fit_runs else None,
+            "coded_tokens": float(np.mean([r["coded_tokens"] for r in fit_runs])) if fit_runs else None,
+            "passes": 1,
+            "statement": (
+                "K_preq(M_full) is the law's value for a corpus of M_full superfamilies with the probe's D training "
+                "tokens (D / M_full per superfamily), coded in one pass by the size's learner (`by_scale.<size>.learner`). "
+                "D was not varied."
+            ),
+        },
+        "n_runs": len(readings),
+        "by_scale": by_scale,
+        "size_agreement": size_agreement,
+        "reading": reading,
+        "runs": sorted(readings, key=lambda r: r["run_id"]),
+    }
+    atomic_write_canonical_infosd_json(Path(output_json).resolve(), payload)
+    return payload
+
+
 __all__ = [
+    "PROBE_ANALYSIS_SCHEMA",
+    "PROBE_DEMAND_LAWS",
     "PROBE_EVALUATION_PASS_FRACTIONS",
     "PROBE_INTERMEDIATE_EVAL_DRAWS",
+    "PROBE_LEVELS",
+    "PROBE_LEVEL_WINDOW_STEPS",
     "PROBE_LR_SCHEDULE",
+    "PROBE_MEASUREMENT_NOTE",
+    "PROBE_PLATEAU_MAX_GROWTH",
+    "PROBE_PRIMARY_LEVEL",
     "PROBE_QUEUE_SCHEMA",
+    "PROBE_REFERENCE_WINDOW_STEPS",
     "PROBE_RUN_RECEIPT_SCHEMA",
     "PROBE_SCALE_GROUPS",
     "PROBE_WARMUP_PASS_FRACTION",
+    "analyze_prequential_demand_probe",
     "build_probe_queue",
     "execute_probe_run",
+    "extrapolate_prequential_demand",
     "probe_evaluation_steps",
     "probe_receipt_path",
     "probe_run_id",
