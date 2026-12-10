@@ -3078,7 +3078,7 @@ def execute_prospective_run(
         torch.backends.cudnn.allow_tf32 = True
 
     eff_max_len = max(int(run_spec.max_seq_len), int(train_aa_store.lengths.max()) + 16)
-    use_grad_ckpt = ctx.device.type == "cuda" and int(arch_meta["n_params_active_core"]) >= 250_000_000
+    use_grad_ckpt = ctx.device.type == "cuda" and int(arch_meta["n_params_active_core"]) >= 100_000_000
     backbone = build_prospective_model(
         arch_spec,
         vocab_kwargs,
@@ -3778,11 +3778,13 @@ def calibrate_pure_random_supply(
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(int(seed))
 
+        use_rand_grad_ckpt = ctx.device.type == "cuda" and int(arch_meta["n_params_active_core"]) >= 100_000_000
         model = build_prospective_model(
             arch_spec,
             vocab_kwargs,
             objective="mlm_15",
             max_seq_len=max(32, int(seq_len) + 16),
+            gradient_checkpointing=use_rand_grad_ckpt,
         ).to(device=ctx.device)
         p_counts = count_prospective_parameters(model)
 
