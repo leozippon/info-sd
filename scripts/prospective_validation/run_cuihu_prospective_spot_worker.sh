@@ -367,14 +367,15 @@ PY
   demand_retrain_*)
     # Retraining, with weights kept and the common-core holdout scored after each run, of the demand-matrix runs
     # whose final weights are not kept, into their own output directory: the missing calibration runs up to 50m
-    # first (they complete the common-core cells), then the blind runs up to 50m, the 125m tier last. Registered
-    # receipts of the same run ids, where they exist, record the deviation.
+    # first (they complete the common-core cells), then the blind runs without a Xirang receipt (the registered
+    # receipts of the blind evaluation), then the blind runs Xirang completed (reproduction), the calibration
+    # 125m tier last. Registered receipts of the same run ids, where they exist, record the deviation.
     require_eight_gpus
     BUNDLE_DIR="$(resolve_demand_bundle_dir)"
     [[ -n "${BUNDLE_DIR}" ]] || { echo "[ERROR] Missing fixed_d64m demand bundle under ${INPUTS_ROOT}" | tee -a "${RUN_LOG}"; exit 1; }
     RETRAIN_OUT="${PROSP_ROOT}/demand_diversity_matrix_retraining"
     RETRAIN_ARGS=(--common-core-m 512 --registered-runs-dir "${RETRAIN_OUT}/registered_runs")
-    for QUEUE_PHASE in calibration_to50m:calibration blind_to50m:blind blind_125m:blind calibration_125m:calibration; do
+    for QUEUE_PHASE in calibration_to50m:calibration blind_registered:blind blind_reproduction:blind calibration_125m:calibration; do
       run_queue_until_drained "${RETRAIN_OUT}/queues/demand_retrain_${QUEUE_PHASE%%:*}_queue.json" "${RETRAIN_OUT}" \
         "${QUEUE_PHASE##*:}" "${BUNDLE_DIR}" "${RETRAIN_ARGS[@]}" || exit $?
     done
