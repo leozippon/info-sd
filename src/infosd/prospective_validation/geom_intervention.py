@@ -493,14 +493,15 @@ def _stitch_ncaco_segment_se3(prefix_crd: np.ndarray, next_seg: np.ndarray) -> n
     u_c_o = o_prev - c_prev
     u_c_o /= max(1e-8, float(np.linalg.norm(u_c_o)))
 
-    # Peptide C->N vector opposes C=O in the (CA, C, O) plane at ~116.2 deg from CA->C (bond length 1.329 A)
-    bis_oppose = -(u_ca_c + u_c_o)
+    # Outgoing carbonyl vectors from C_prev are C->CA = -u_ca_c and C->O = +u_c_o (~120.8 deg apart);
+    # the trigonal planar peptide C->N vector opposes their sum: -((-u_ca_c) + u_c_o) = u_ca_c - u_c_o.
+    bis_oppose = u_ca_c - u_c_o
     n_bis = float(np.linalg.norm(bis_oppose))
     if n_bis > 1e-6:
         u_c_n = bis_oppose / n_bis
     else:
         f_prev = _orthonormal_frame(u_ca_c, prefix_crd[-1, 0, :] - ca_prev)
-        u_c_n = -math.cos(math.radians(116.2)) * (-f_prev[:, 0]) + math.sin(math.radians(116.2)) * f_prev[:, 1]
+        u_c_n = math.cos(math.radians(180.0 - 116.2)) * f_prev[:, 0] - math.sin(math.radians(180.0 - 116.2)) * f_prev[:, 1]
         u_c_n /= max(1e-8, float(np.linalg.norm(u_c_n)))
     n_target = c_prev + 1.329 * u_c_n
 

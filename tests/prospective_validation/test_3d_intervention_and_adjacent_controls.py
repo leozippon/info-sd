@@ -217,6 +217,21 @@ def test_float16_large_offset_mean_centering_preserves_stitched_backbone_geometr
     assert audit["valid"] is True
     assert audit["valid_physical_geometry"] is True
     assert audit["intra_in_frac"] >= 0.99
+    assert audit["pep_in_frac"] == 1.0
+    assert audit["caca_in_frac"] == 1.0
+
+    # Short 12-residue donor tiled 5x to target_len=59 (4 SE(3) seams in 58 bonds) must also have 100% valid CA-CA
+    short_crd, short_mask, short_z1 = adapt_donor_ncaco_to_target_length(
+        donor_offset[:12],
+        donor_mask[:12],
+        donor_z1[:12],
+        target_len=59,
+        rng=rng,
+    )
+    short_audit = audit_ncaco_backbone_geometry(short_crd, short_mask)
+    assert short_audit["valid"] is True
+    assert short_audit["pep_in_frac"] == 1.0
+    assert short_audit["caca_in_frac"] == 1.0
 
 
 def test_canonicalize_structure_arm_id_and_legacy_manifest_fallback(tmp_path: Path) -> None:
