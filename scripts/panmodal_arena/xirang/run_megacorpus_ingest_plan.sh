@@ -1,0 +1,68 @@
+#!/bin/bash
+# The MegaCorpus ingestion plan, in priority order (lower runs first), as run on the dev box.
+# Usage: run_megacorpus_ingest_plan.sh <step> <code_dir> <megacorpus_root>
+#   queue      enqueue delta screens, UniRef, JGI, the provisional index build and AFDB50 (idempotent)
+#   stage-local      MGnify chunking (resumable), then ESM Atlas slicing + enqueue      (run detached)
+#   stage-colabfold  ColabFoldDB download (via $PROXY_URL), extraction, chunking         (run detached)
+#   stage-bfd        BFD download (via $PROXY_URL) and streaming chunking               (run detached)
+# Staging runs at low CPU priority so the hub on the same box stays responsive. Raw sources are never
+# deleted; every step fails fast and is safe to re-run (downloads and chunking resume).
+set -euo pipefail
+STEP="${1:?step}"
+CODE="${2:?code dir}"
+ROOT="${3:?megacorpus root}"
+PY=/opt/conda/bin/python3
+export PYTHONPATH="$CODE:${MEGACORPUS_PYDEPS:?}" CUDA_VISIBLE_DEVICES=""
+cd "$CODE"
+O=("$PY" -u scripts/panmodal_arena/xirang/megacorpus_ingest_orchestrator.py --megacorpus-root "$ROOT")
+SHIELD="$ROOT/shield_homolog_m500_m1000_cath42"
+PROVISIONAL_A="uniref90_stream,uniref50,s3_4_expanded_seed,foldseek_pdb100*,foldseek_cath50*,cath_s40*"
+PROVISIONAL_B="uniref90_homolog_complement,uniref50_homolog_complement"
+
+fetch() {  # resumable download through the dev-box proxy (direct egress measured at ~15 kB/s)
+  curl -fsSL -C - --retry 30 --retry-delay 30 --speed-limit 1000000 --speed-time 300 -x "${PROXY_URL:?}" -o "$2" "$1"
+}
+[ "$STEP" = queue ] || renice -n 15 $$ > /dev/null
+
+case "$STEP" in
+queue)
+  "${O[@]}" enqueue-delta-screens --shield-dir "$SHIELD" --include-source-tags "$PROVISIONAL_A" --priority 10
+  "${O[@]}" enqueue-seq-chunks --source-tag uniref90 --tracks open_comparable_complement --priority 20
+  "${O[@]}" enqueue-seq-chunks --source-tag uniref50 --priority 20
+  "${O[@]}" enqueue-index-build --index-dir indices_provisional_uniref_pdb_cath \
+    --include-source-tags "$PROVISIONAL_A,$PROVISIONAL_B" --wait-for-task-regex 'seq_uniref(50|90)_.*|delta_.*' --priority 25
+  "${O[@]}" enqueue-seq-chunks --source-tag jgi_gem_genomes --priority 30
+  "${O[@]}" enqueue-seq-chunks --source-tag jgi_gem --priority 30
+  "${O[@]}" enqueue-delta-screens --shield-dir "$SHIELD" --include-source-tags 'omg_prot50*' --priority 35
+  "${O[@]}" enqueue-foldseek-slices --tag-prefix afdb50 --source-tag foldseek_afdb50 --quality afdb_cluster_rep_plddt \
+    --quality-rel _staging/afdb_clu_v6_reps.tsv.gz --min-plddt 75 --priority 50
+  ;;
+stage-local)
+  "${O[@]}" chunk-fasta --source-tag mgnify_proteins --source "$ROOT/_staging/_raw_protected/mgy_clusters.fa.gz" \
+    --split-fasta-fragments --priority 40
+  "${O[@]}" slice-esmatlas-db --db-prefix "$ROOT/_staging/pod_slices/_esmatlas30_extracted/highquality_clust30" \
+    --tag-prefix esmatlas30_hq --n-slices 144 --quality-parquet "$ROOT/_staging/esmatlas_metadata/metadata-rc2.parquet" \
+    --min-plddt 70 --min-ptm 0.70
+  "${O[@]}" enqueue-foldseek-slices --tag-prefix esmatlas30_hq --source-tag foldseek_esmatlas_hq \
+    --quality per_entry_quality_tsv --min-plddt 70 --min-ptm 0.70 --priority 60
+  ;;
+stage-colabfold)
+  SRC="$ROOT/_staging/seq_sources"
+  fetch https://opendata.mmseqs.org/colabfold/colabfold_envdb_202108.db.tar.gz "$SRC/colabfold_envdb_202108.db.tar.gz"
+  mkdir -p "$SRC/colabfold_envdb_extracted"
+  tar -xzf "$SRC/colabfold_envdb_202108.db.tar.gz" -C "$SRC/colabfold_envdb_extracted" --wildcards '*_db_seq*' '*_db_h*'
+  "${O[@]}" chunk-fasta --source-tag colabfold_envdb --source-format mmseqs_db \
+    --source "$SRC/colabfold_envdb_extracted/colabfold_envdb_202108_db_seq" --priority 70
+  ;;
+stage-bfd)
+  SRC="$ROOT/_staging/seq_sources"
+  fetch https://storage.googleapis.com/alphafold-databases/casp14_versions/bfd_metaclust_clu_complete_id30_c90_final_seq.sorted_opt.tar.gz \
+    "$SRC/bfd_metaclust_clu_complete_id30_c90_final_seq.sorted_opt.tar.gz"
+  "${O[@]}" chunk-fasta --source-tag bfd_metaclust --source-format a3m_tar \
+    --source "$SRC/bfd_metaclust_clu_complete_id30_c90_final_seq.sorted_opt.tar.gz" --priority 80
+  ;;
+*)
+  echo "unknown step $STEP" >&2
+  exit 2
+  ;;
+esac
