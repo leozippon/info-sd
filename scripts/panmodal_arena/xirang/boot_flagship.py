@@ -16,6 +16,12 @@ Per node, the boot:
      their own logs), appends per-node GPU/host telemetry, and materializes operator control files placed under
      `<run_dir>/control/` (`trigger_wsd_bifurcation.json`, `stop_and_checkpoint.json`) into the trainer output root;
   4. launches `torchrun` across all nodes and exits with the trainer's return code after a final sync.
+
+A launch spec with a `milestone_eval` block instead runs one milestone evaluation on a single node
+(`run_milestone_eval`): it stages the evaluation assets and the checkpoint (digest-checked against its sidecar),
+reuses stage receipts an earlier attempt left in `<run_dir>`, runs `eval_flagship_milestone.py run` on all GPUs,
+uploads the receipts (`milestone_summary.json` last) with the log and GPU telemetry to `<run_dir>`, and exits with
+the evaluation's return code: 0 only when every requested stage has a receipt.
 """
 from __future__ import annotations
 
@@ -44,6 +50,18 @@ CONTROL_FILENAMES = ("trigger_wsd_bifurcation.json", "stop_and_checkpoint.json")
 APPLIED_CONTROL_FILENAME = "applied.json"
 DEFAULT_INDEX_FILENAME = "track_a_zero_leakage_index.json"
 MILESTONE_CKPT_GLOB = "ckpt_tok_*.pt"
+# Milestone-evaluation inputs, relative to the assets directory on shared storage
+EVAL_ASSET_ARGS = {
+    "--natural-bundle-dir": "natural_bundle",
+    "--domainome-cohort-json": "domainome_cohort.json",
+    "--proteingym-ref-csv": "proteingym/DMS_substitutions.csv",
+    "--proteingym-dms-dir": "proteingym/DMS_ProteinGym_substitutions",
+    "--cath42-dir": "cath42",
+}
+EVAL_SUMMARY_FILENAME = "milestone_summary.json"
+EVAL_TELEMETRY_INTERVAL_SEC = 10.0
+CHILD_ENV_DROP = ("WORLD_SIZE", "RANK", "LOCAL_RANK", "LOCAL_WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT",
+                  "GROUP_RANK", "ROLE_RANK", "ROLE_WORLD_SIZE")
 RELAY_PORT = 18779
 LOOP_INTERVAL_SEC = 30.0
 CHUNK = 8 * 1024 * 1024
@@ -291,6 +309,87 @@ def telemetry_line(node_rank: int) -> dict:
     }
 
 
+def child_env(extra: dict[str, str]) -> dict[str, str]:
+    """The platform's torch-elastic variables and the hub secrets removed, `extra` added."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PET_", "INFOSD_HUB_")) and k not in CHILD_ENV_DROP}
+    env.update(extra)
+    return env
+
+
+def run_logged(cmd: list[str], env: dict[str, str], log_path: Path) -> int:
+    """Run `cmd` from the repository, teeing timestamped output to `log_path`; SIGTERM is forwarded."""
+    with log_path.open("ab") as fh:
+        proc = subprocess.Popen(cmd, cwd=str(REPO_DIR), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        prev = signal.signal(signal.SIGTERM, lambda *_: proc.send_signal(signal.SIGTERM))
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            fh.write(time.strftime("[%Y-%m-%dT%H:%M:%S] ").encode() + line)
+            fh.flush()
+            sys.stdout.buffer.write(line)
+            sys.stdout.flush()
+        rc = proc.wait()
+        signal.signal(signal.SIGTERM, prev)
+    return rc
+
+
+def run_milestone_eval(hub: Hub, spec: dict) -> int:
+    """One milestone evaluation on this node; receipts go to `<run_dir>` on shared storage."""
+    ev, remote = spec["milestone_eval"], spec["run_dir"]
+    t0 = time.monotonic()
+    hub.untar_file(spec.get("pydeps_tar", "_bundles/pydeps_cp311.tar"), SHM_ROOT / "deps")
+    hub.untar_dir(ev["assets_dir"], SHM_ROOT / "assets")
+    log(f"staged evaluation assets in {time.monotonic() - t0:.0f}s")
+    t1 = time.monotonic()
+    ckpt = SHM_ROOT / "ckpt" / Path(ev["checkpoint"]).name
+    hub.download(ev["checkpoint"], ckpt)
+    hub.download(f"{ev['checkpoint']}.sha256", Path(f"{ckpt}.sha256"))  # the evaluator verifies the digest
+    log(f"fetched {ckpt.name} ({ckpt.stat().st_size / 2**30:.1f} GiB) in {time.monotonic() - t1:.0f}s")
+    out = SHM_ROOT / "out"
+    out.mkdir(parents=True, exist_ok=True)
+    if hub.read_bytes(f"{remote}/{EVAL_SUMMARY_FILENAME}") is not None:
+        hub.untar_dir(remote, out)  # completed stages of an earlier attempt are skipped on rerun
+    args = ["run", "--checkpoint", str(ckpt), "--output-dir", str(out), "--preset", str(ev["preset"])]
+    for flag, rel in EVAL_ASSET_ARGS.items():
+        args += [flag, str(SHM_ROOT / "assets" / rel)]
+    if ev.get("leakage_shield_manifest"):
+        hub.download(ev["leakage_shield_manifest"], SHM_ROOT / "leakage_shield_manifest.json")
+        args += ["--leakage-shield-manifest", str(SHM_ROOT / "leakage_shield_manifest.json")]
+    env = child_env({
+        "PYTHONPATH": f"{REPO_DIR}:{SHM_ROOT / 'deps'}",
+        "PYTHONUNBUFFERED": "1",
+        "OMP_NUM_THREADS": str(spec.get("omp_threads", 8)),
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        "TMPDIR": str(SHM_ROOT / "tmp"),
+    })
+    (SHM_ROOT / "tmp").mkdir(exist_ok=True)
+    stop = threading.Event()
+
+    def sample_gpus() -> None:
+        with (out / "eval_telemetry.jsonl").open("a") as fh:
+            while not stop.is_set():
+                fh.write(json.dumps(telemetry_line(0)) + "\n")
+                fh.flush()
+                stop.wait(EVAL_TELEMETRY_INTERVAL_SEC)
+
+    sampler = threading.Thread(target=sample_gpus, daemon=True)
+    sampler.start()
+    script = REPO_DIR / "scripts/panmodal_arena/eval_flagship_milestone.py"
+    cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nnodes=1", "--nproc_per_node=gpu",
+           str(script), *args]
+    log(f"evaluating {ckpt.name} with preset {ev['preset']}")
+    rc = run_logged(cmd, env, out / "milestone_eval.log")
+    stop.set()
+    sampler.join()
+    log(f"evaluation exited rc={rc}")
+    files = sorted(p for p in out.rglob("*") if p.is_file() and not p.name.endswith(".sha256"))
+    files.sort(key=lambda p: p.name == EVAL_SUMMARY_FILENAME)  # the summary marks completion: upload it last
+    for p in files:
+        if _upload_file(hub, p, f"{remote}/{p.relative_to(out).as_posix()}") is None:
+            raise RuntimeError(f"upload of {p.name} did not happen")
+    log(f"uploaded {len(files)} evaluation files to {remote}")
+    return rc
+
+
 def ib_environment(ib_root: Path, hca: str) -> dict[str, str]:
     lib = ib_root / "usr/lib/x86_64-linux-gnu"
     return {
@@ -304,12 +403,8 @@ def ib_environment(ib_root: Path, hca: str) -> dict[str, str]:
 class NodeContext:
     """One node's staged inputs, topology, trainer environment, and background telemetry/control/sync threads."""
 
-    def __init__(self) -> None:
-        self.hub = Hub(os.environ["INFOSD_HUB_URL"], os.environ["INFOSD_HUB_TOKEN"])
-        spec_bytes = self.hub.read_bytes(os.environ["INFOSD_LAUNCH_SPEC"])
-        if spec_bytes is None:
-            raise FileNotFoundError(f"launch spec {os.environ['INFOSD_LAUNCH_SPEC']} not found on the hub")
-        self.spec = json.loads(spec_bytes)
+    def __init__(self, hub: Hub, spec: dict) -> None:
+        self.hub, self.spec = hub, spec
         self.node_rank = int(os.environ.get("RANK") or os.environ.get("PET_NODE_RANK") or 0)
         self.nnodes = int(self.spec["nnodes"])
         self.master_addr = os.environ.get("MASTER_ADDR") or os.environ.get("PET_MASTER_ADDR") or "127.0.0.1"
@@ -394,11 +489,6 @@ class NodeContext:
 
     def torchrun(self, script: Path, script_args: list[str], *, port_offset: int = 0) -> int:
         """Run one multi-node torchrun invocation, teeing output to this node's log; SIGTERM is forwarded."""
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("PET_", "INFOSD_HUB_"))}
-        for k in ("WORLD_SIZE", "RANK", "LOCAL_RANK", "LOCAL_WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT",
-                  "GROUP_RANK", "ROLE_RANK", "ROLE_WORLD_SIZE"):
-            env.pop(k, None)
-        env.update(self.env)
         cmd = [
             sys.executable, "-m", "torch.distributed.run",
             f"--nnodes={self.nnodes}", f"--node_rank={self.node_rank}", "--nproc_per_node=gpu",
@@ -406,17 +496,7 @@ class NodeContext:
             str(script), *script_args,
         ]
         log(f"torchrun {script.name} nnodes={self.nnodes} node_rank={self.node_rank} args={' '.join(script_args)}")
-        with self.log_path.open("ab") as fh:
-            proc = subprocess.Popen(cmd, cwd=str(REPO_DIR), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            prev = signal.signal(signal.SIGTERM, lambda *_: proc.send_signal(signal.SIGTERM))
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                fh.write(line)
-                fh.flush()
-                sys.stdout.buffer.write(line)
-                sys.stdout.flush()
-            rc = proc.wait()
-            signal.signal(signal.SIGTERM, prev)
+        rc = run_logged(cmd, child_env(self.env), self.log_path)
         log(f"torchrun {script.name} exited rc={rc}")
         return rc
 
@@ -431,7 +511,15 @@ class NodeContext:
 
 
 def main() -> int:
-    node = NodeContext()
+    hub = Hub(os.environ["INFOSD_HUB_URL"], os.environ["INFOSD_HUB_TOKEN"])
+    spec_bytes = hub.read_bytes(os.environ["INFOSD_LAUNCH_SPEC"])
+    if spec_bytes is None:
+        raise FileNotFoundError(f"launch spec {os.environ['INFOSD_LAUNCH_SPEC']} not found on the hub")
+    spec = json.loads(spec_bytes)
+    if "milestone_eval" in spec:
+        log(f"milestone evaluation booting run_dir={spec['run_dir']}")
+        return run_milestone_eval(hub, spec)
+    node = NodeContext(hub, spec)
     log(f"node {node.node_rank}/{node.nnodes} ({socket.gethostname()}) booting run_dir={node.spec['run_dir']}")
     try:
         node.stage()

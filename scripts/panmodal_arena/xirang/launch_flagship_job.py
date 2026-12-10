@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Create or stop Xirang flagship training jobs from `flagship_job_template.json` + a launch spec (run on the hub).
+"""Create or stop Xirang flagship jobs from `flagship_job_template.json` + a launch spec (run on the hub).
 
 `create` uploads the launch spec to `<run_dir>/launch_spec.json` on shared storage, renders the job template with
-the node count, job name and a bootstrap start command, and submits it with `compute xirang api createTrainingJob`.
+the node count and shape (`gpus_per_node` in the spec: 8 for training nodes, 4 for the milestone-evaluation node
+type), job name and a bootstrap start command, and submits it with `compute xirang api createTrainingJob`. A spec
+with a `milestone_eval` block starts one milestone evaluation instead of training (see `boot_flagship.py`); the
+milestone-evaluation watcher (`scripts/cluster_ops/watch_milestone_eval_requests.py`) creates those through
+`submit_job`.
 The file-hub address and token are never stored in the repository: they are read from `INFOSD_HUB_URL` /
 `INFOSD_HUB_TOKEN` or, with `--hub-from-job NAME`, from the start command of an existing job in the project queue.
 The rendered job body exists only in a mode-600 temporary file that is deleted after submission, and nothing secret
@@ -33,7 +37,14 @@ STORAGE_ROOT = "/home/dataset-assist-0/liuzipeng"
 COMPUTE = str(Path.home() / "compute/bin/compute")
 TEMPLATE = Path(__file__).with_name("flagship_job_template.json")
 SAFE_VALUE = re.compile(r"^[A-Za-z0-9_.:/@+=,-]+$")
-REQUIRED_SPEC_KEYS = ("nnodes", "track", "run_dir", "index_dir", "shard_root", "sizing_json")
+TRAINING_SPEC_KEYS = ("nnodes", "track", "run_dir", "index_dir", "shard_root", "sizing_json")
+EVAL_SPEC_KEYS = ("nnodes", "run_dir", "milestone_eval")
+# Queue node types: 8 x A100 (training) and 4 x A100 (milestone evaluation; fits the CPU quota left by training)
+NODE_SHAPES = {
+    8: {"specId": 3241, "cpu": 96, "memory": 960, "gpu": 8},
+    4: {"specId": 3252, "cpu": 48, "memory": 480, "gpu": 4},
+}
+ACTIVE_STATES = ("Running", "Queuing", "Pending", "Starting")
 BOOTSTRAP = (
     "import os,shutil,sys,tarfile,urllib.request as u;e=os.environ;"
     "e.update(INFOSD_HUB_URL={url!r},INFOSD_HUB_TOKEN={token!r},INFOSD_LAUNCH_SPEC={spec!r});"
@@ -56,23 +67,28 @@ def xirang_api(endpoint: str, body: dict | Path) -> dict:
     return doc
 
 
-def find_jobs(name: str) -> list[dict]:
+def list_jobs() -> list[dict]:
+    """All jobs of the project (name, state, ids, times; start commands are never read here)."""
     jobs: list[dict] = []
     page = 1
     while True:
         ro = xirang_api("listTrainingJobs", {"projectId": PROJECT_ID, "pageNum": page, "pageSize": 100})["returnObj"]
         batch = ro.get("trainingJobs") or []
-        jobs += [j for j in batch if j.get("name") == name]
+        jobs += [{k: j.get(k) for k in ("name", "state", "trainingJobId", "createTime")} for j in batch]
         if len(batch) < 100:
-            return sorted(jobs, key=lambda j: j.get("createTime", ""), reverse=True)
+            return jobs
         page += 1
 
 
-def hub_credentials(args: argparse.Namespace) -> tuple[str, str]:
-    if args.hub_from_job:
-        found = find_jobs(args.hub_from_job)
+def find_jobs(name: str) -> list[dict]:
+    return sorted((j for j in list_jobs() if j["name"] == name), key=lambda j: j.get("createTime") or "", reverse=True)
+
+
+def hub_credentials(hub_from_job: str | None) -> tuple[str, str]:
+    if hub_from_job:
+        found = find_jobs(hub_from_job)
         if not found:
-            raise SystemExit(f"no job named {args.hub_from_job!r} in the project")
+            raise SystemExit(f"no job named {hub_from_job!r} in the project")
         job = xirang_api("getTrainingJob", {"projectId": PROJECT_ID, "trainingJobId": found[0]["trainingJobId"]})
         cmd = job["returnObj"]["trainingJob"]["nodeConfigs"][0]["startCommand"]
         # Accept both the header-style start commands of other jobs and this launcher's own bootstrap
@@ -81,7 +97,7 @@ def hub_credentials(args: argparse.Namespace) -> tuple[str, str]:
         )
         m_tok = re.search(r"(?:X-Arena-Token|INFOSD_HUB_TOKEN)['\"]?\s*[:=]\s*['\"]?([0-9a-f]{32})", cmd)
         if not (m_url and m_tok):
-            raise SystemExit(f"could not find a hub address and token in the start command of {args.hub_from_job!r}")
+            raise SystemExit(f"could not find a hub address and token in the start command of {hub_from_job!r}")
         return m_url.group(1), m_tok.group(1)
     url, token = os.environ.get("INFOSD_HUB_URL", ""), os.environ.get("INFOSD_HUB_TOKEN", "")
     if not (url and token):
@@ -89,36 +105,46 @@ def hub_credentials(args: argparse.Namespace) -> tuple[str, str]:
     return url, token
 
 
-def cmd_create(args: argparse.Namespace) -> int:
-    spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
-    missing = [k for k in REQUIRED_SPEC_KEYS if k not in spec]
+def validate_spec(spec: dict) -> None:
+    keys = EVAL_SPEC_KEYS if "milestone_eval" in spec else TRAINING_SPEC_KEYS
+    missing = [k for k in keys if k not in spec]
     if missing:
         raise SystemExit(f"launch spec lacks {missing}")
     unfilled = re.findall(r"<[A-Z_]+>", json.dumps(spec))
     if unfilled:
         raise SystemExit(f"launch spec still has placeholders {sorted(set(unfilled))}")
-    if int(spec["nnodes"]) != int(args.nodes):
-        raise SystemExit(f"--nodes {args.nodes} disagrees with spec nnodes={spec['nnodes']}")
-    if find_jobs(args.name) and not args.allow_duplicate_name:
-        raise SystemExit(f"a job named {args.name!r} already exists; choose a new name or pass --allow-duplicate-name")
+    if int(spec.get("gpus_per_node", 8)) not in NODE_SHAPES:
+        raise SystemExit(f"gpus_per_node must be one of {sorted(NODE_SHAPES)}")
+
+
+def render_job_body(*, name: str, description: str, nodes: int, gpus_per_node: int, start: str) -> dict:
+    body = json.loads(TEMPLATE.read_text(encoding="utf-8"))
+    body["name"] = name
+    body["description"] = description
+    body["nodeConfigs"][0].update(NODE_SHAPES[int(gpus_per_node)])
+    body["nodeConfigs"][0]["instanceCount"] = int(nodes)
+    body["nodeConfigs"][0]["startCommand"] = start
+    return body
+
+
+def submit_job(*, name: str, spec_path: Path, bundle: str, hub: tuple[str, str], description: str,
+               dry_run: bool = False) -> dict:
+    """Upload the launch spec to `<run_dir>/launch_spec.json` and create the job; return a secret-free summary."""
+    spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+    validate_spec(spec)
     spec_rel = f"{spec['run_dir']}/launch_spec.json"
-    url, token = hub_credentials(args)
-    for value in (url, token, spec_rel, args.bundle, args.name):
+    url, token = hub
+    for value in (url, token, spec_rel, bundle, name):
         if not SAFE_VALUE.match(value):
             raise SystemExit("refusing to render a start command from a value with shell-special characters")
-    start = 'python3 -c "' + BOOTSTRAP.format(url=url, token=token, spec=spec_rel, bundle=args.bundle) + '"'
-    body = json.loads(TEMPLATE.read_text(encoding="utf-8"))
-    body["name"] = args.name
-    body["description"] = args.description
-    body["nodeConfigs"][0]["instanceCount"] = int(args.nodes)
-    body["nodeConfigs"][0]["startCommand"] = start
-    if args.dry_run:
+    start = 'python3 -c "' + BOOTSTRAP.format(url=url, token=token, spec=spec_rel, bundle=bundle) + '"'
+    gpus = int(spec.get("gpus_per_node", 8))
+    body = render_job_body(name=name, description=description, nodes=int(spec["nnodes"]), gpus_per_node=gpus, start=start)
+    if dry_run:
         body["nodeConfigs"][0]["startCommand"] = "<rendered at submission; contains the hub address and token>"
-        print(json.dumps(body, indent=2))
-        return 0
-
+        return body
     subprocess.run(
-        [COMPUTE, "xirang", "copy", str(Path(args.spec).resolve()), f"{STORAGE_ROOT}/{spec_rel}"],
+        [COMPUTE, "xirang", "copy", str(Path(spec_path).resolve()), f"{STORAGE_ROOT}/{spec_rel}"],
         check=True, capture_output=True,
     )
     fd, tmp = tempfile.mkstemp(prefix="flagship_job_", suffix=".json")
@@ -130,13 +156,26 @@ def cmd_create(args: argparse.Namespace) -> int:
     finally:
         Path(tmp).unlink(missing_ok=True)
     ro = resp.get("returnObj") or {}
-    print(json.dumps({"created": args.name, "nodes": int(args.nodes), "launch_spec": spec_rel,
-                      "trainingJobId": ro.get("trainingJobId") or ro.get("jobId"), "status": ro.get("status")}))
+    return {"created": name, "nodes": int(spec["nnodes"]), "gpus_per_node": gpus, "launch_spec": spec_rel,
+            "trainingJobId": ro.get("trainingJobId") or ro.get("jobId"), "status": ro.get("status")}
+
+
+def cmd_create(args: argparse.Namespace) -> int:
+    spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    validate_spec(spec)
+    if int(spec["nnodes"]) != int(args.nodes):
+        raise SystemExit(f"--nodes {args.nodes} disagrees with spec nnodes={spec['nnodes']}")
+    if find_jobs(args.name) and not args.allow_duplicate_name:
+        raise SystemExit(f"a job named {args.name!r} already exists; choose a new name or pass --allow-duplicate-name")
+    hub = ("http://dry-run:1", "0" * 32) if args.dry_run else hub_credentials(args.hub_from_job)
+    out = submit_job(name=args.name, spec_path=args.spec, bundle=args.bundle, hub=hub,
+                     description=args.description, dry_run=args.dry_run)
+    print(json.dumps(out, indent=2 if args.dry_run else None))
     return 0
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
-    active = [j for j in find_jobs(args.name) if j.get("state") in ("Running", "Queuing", "Pending", "Starting")]
+    active = [j for j in find_jobs(args.name) if j.get("state") in ACTIVE_STATES]
     if not active:
         raise SystemExit(f"no active job named {args.name!r}")
     for job in active:
@@ -150,7 +189,7 @@ def main() -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("create")
     c.add_argument("--name", required=True, help="Job name, e.g. infosd-flagship-<suffix>")
-    c.add_argument("--nodes", type=int, required=True, help="Number of 8xA100 nodes")
+    c.add_argument("--nodes", type=int, required=True, help="Number of nodes (must equal the spec's nnodes)")
     c.add_argument("--spec", type=Path, required=True, help="Local launch spec JSON (no secrets)")
     c.add_argument("--bundle", required=True, help="Code bundle path relative to the shared storage root")
     c.add_argument("--description", default="InfoSD flagship pretraining")

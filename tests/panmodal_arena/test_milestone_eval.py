@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import time
 
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
@@ -287,73 +286,93 @@ def test_request_marker_format_and_rejections(tmp_path: Path) -> None:
     assert (out / "milestones" / "t_ckpt_tok_002b.eval_request.json").is_file()
 
 
-class _LocalCluster(watch.Cluster):
-    """Runs the watcher's remote shell locally, so listing and relay are exercised on real files."""
+class _LocalDev(watch.DevMachine):
+    """Runs the watcher's remote shell locally, so listing and receipt staging are exercised on real files."""
 
     def argv(self, script: str) -> list[str]:
         return ["bash", "-c", script]
 
 
-class _FakeSupervisor:
+class _FakeJobs:
     def __init__(self) -> None:
-        self.lines: list[str] = []
-        self.cycles = 0
+        self.jobs: list[dict] = []
+        self.specs: dict[str, dict] = {}
 
-    def log(self, message: str) -> None:
-        self.lines.append(message)
+    def list_jobs(self) -> list[dict]:
+        return [dict(j) for j in self.jobs]
 
-    def run_cycle(self, now: float) -> tuple[bool, bool]:
-        self.cycles += 1
-        return True, False
+    def submit(self, name: str, spec: dict) -> None:
+        self.jobs.append({"name": name, "state": "Queuing"})
+        self.specs[name] = spec
 
-
-def _seal(path: Path, data: bytes, *, age_sec: int) -> None:
-    path.write_bytes(data)
-    path.with_name(f"{path.name}.sha256").write_text(f"{sha256_file(path)}  {path.name}\n", encoding="utf-8")
-    old = time.time() - age_sec
-    os.utime(path, (old, old))
+    def finish_all(self, state: str) -> None:
+        for job in self.jobs:
+            job["state"] = state
 
 
-def test_watcher_lists_relays_verified_copies_and_writes_manifest(tmp_path: Path) -> None:
-    out, doc_old = _marker(tmp_path, "ckpt_tok_001b", 100)
-    _, doc_new = _marker(tmp_path, "ckpt_tok_002b", 200)
-    for doc in (doc_old, doc_new):
-        write_request(out / "milestones", doc)
+def _write_sealed_json(path: Path, doc: dict, *, sidecar_digest: str | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    Path(f"{path}.sha256").write_text(f"{sidecar_digest or sha256_file(path)}  {path.name}\n", encoding="utf-8")
+
+
+def test_watcher_creates_one_job_per_verified_request_retries_and_stages_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = tmp_path / "storage"
+    monkeypatch.setattr(watch.xirang, "STORAGE_ROOT", str(storage))
+    out, doc = _marker(storage)  # run dir "run" under the storage root
+    write_request(out / "milestones", doc)
     (out / "milestones" / "bad.eval_request.json").write_text("{}", encoding="utf-8")
-    _seal(out / doc_old["checkpoint_relpath"], b"settled-weights" * 1000, age_sec=3600)
-    _seal(out / doc_new["checkpoint_relpath"], b"fresh-weights", age_sec=0)
+    ckpt = out / doc["checkpoint_relpath"]
+    ckpt.write_bytes(b"weights" * 1000)
+    Path(f"{ckpt}.sha256").write_text(f"{sha256_file(ckpt)}  {ckpt.name}\n", encoding="utf-8")
 
-    local = _LocalCluster("xirang")
-    requests, errors = watch.parse_listing(local.ssh(watch.listing_script(str(out))), str(out))
-    assert len(errors) == 1 and errors[0].startswith("bad.eval_request.json")
-    by_stem = {r.stem: r for r in requests}
-    assert by_stem["ckpt_tok_001b"].settled(600) and not by_stem["ckpt_tok_002b"].settled(600)
-    assert by_stem["ckpt_tok_001b"].size == 15000
-
-    eval_root = tmp_path / "cuihu_eval"
+    jobs = _FakeJobs()
     args = watch.parse_args([
-        "--source-cluster", "xirang", "--source-root", str(out), "--eval-root", str(eval_root),
-        "--launcher", "/code/scripts/panmodal_arena/run_cuihu_milestone_eval.sh", "--code-root", "/code",
-        "--key-stems", "ckpt_tok_001b", "--manifest", str(tmp_path / "manifest.json"),
-        "--state", str(tmp_path / "state.json"), "--log", str(tmp_path / "watch.log"),
+        "--run-dir", "run", "--bundle", "_bundles/code.tar", "--key-stems", doc["milestone_stem"],
+        "--results-root", str(tmp_path / "results"), "--log", str(tmp_path / "watch.log"),
     ])
-    sup = _FakeSupervisor()
-    watcher = watch.Watcher(args, local, _LocalCluster("cuihu"), sup)
-    assert watcher.cycle(time.time())
-    staged, _ = watch.staged_paths(str(eval_root), doc_old)
-    assert sha256_file(Path(staged)) == sha256_file(out / doc_old["checkpoint_relpath"])
-    assert Path(staged + ".sha256").read_text(encoding="utf-8").split() == [sha256_file(Path(staged)), Path(staged).name]
-    tasks = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
-    assert [t["job_name"] for t in tasks] == ["c08-infosd-mseval-track-a-zero-leakage-ckpt-tok-001b"]
-    assert " key /code'" in tasks[0]["cmd"] and tasks[0]["gpus"] == 8
-    assert any("ALERT malformed marker bad.eval_request.json" in ln for ln in sup.lines)
+    watcher = watch.Watcher(args, _LocalDev(), jobs)
+    uploads = out / "logs" / "milestone_uploads.jsonl"
+    uploads.parent.mkdir(parents=True)
 
-    # Pruning the source checkpoint keeps the staged task; a corrupted source copy is never published.
-    (out / doc_old["checkpoint_relpath"]).unlink()
-    _seal(out / doc_new["checkpoint_relpath"], b"fresh-weights", age_sec=3600)
-    Path(str(out / doc_new["checkpoint_relpath"]) + ".sha256").write_text("0" * 64 + "  x\n", encoding="utf-8")
-    assert not watcher.cycle(time.time())
-    new_staged, _ = watch.staged_paths(str(eval_root), doc_new)
-    assert not Path(new_staged).exists() and not Path(new_staged + ".part").exists()
-    assert [t["job_name"] for t in json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))] == [tasks[0]["job_name"]]
-    assert sup.cycles == 2
+    # No job until the boot has read the stored checkpoint back and found the sidecar digest
+    assert watcher.cycle() and jobs.jobs == []
+    uploads.write_text(json.dumps({"file": ckpt.name, "sha256": "0" * 64, "verified": True}) + "\n", encoding="utf-8")
+    assert watcher.cycle() and jobs.jobs == []
+    with uploads.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"file": ckpt.name, "sha256": sha256_file(ckpt), "verified": True}) + "\n")
+    assert watcher.cycle()
+    [first] = jobs.jobs
+    base = watch.job_base_name(doc)
+    assert first["name"] == f"{base}-a1" and len(first["name"]) <= watch.MAX_JOB_NAME_LEN
+    spec = jobs.specs[first["name"]]
+    eval_dir = out / "milestone_evals" / f"{doc['track']}_{doc['milestone_stem']}"
+    assert spec["run_dir"] == f"run/milestone_evals/{eval_dir.name}" and spec["gpus_per_node"] == 4
+    assert spec["milestone_eval"]["checkpoint"] == f"run/{doc['checkpoint_relpath']}"
+    assert spec["milestone_eval"]["preset"] == "key"
+
+    # One job per request while it runs; a job that ends without a complete summary leaves the request retryable
+    jobs.jobs[0]["state"] = "Running"
+    assert watcher.cycle() and len(jobs.jobs) == 1
+    _write_sealed_json(eval_dir / "milestone_summary.json", {"status": "incomplete"})
+    jobs.finish_all("Failed")
+    assert watcher.cycle() and [j["name"] for j in jobs.jobs] == [f"{base}-a1", f"{base}-a2"]
+    jobs.finish_all("Failed")
+    assert watcher.cycle() and len(jobs.jobs) == 2  # attempt cap: reported, not resubmitted
+    lines = (tmp_path / "watch.log").read_text(encoding="utf-8")
+    assert "ALERT malformed marker bad.eval_request.json" in lines and f"ALERT {eval_dir.name}: 2 attempts" in lines
+
+    # A complete evaluation's receipts are published locally only when each matches its sidecar
+    _write_sealed_json(eval_dir / "tiers.json", {"status": "complete", "delta_h_shared_cal": 0.3}, sidecar_digest="0" * 64)
+    _write_sealed_json(eval_dir / "milestone_summary.json", {"status": "complete"})
+    (eval_dir / "milestone_eval.log").write_text("log\n", encoding="utf-8")
+    dest = tmp_path / "results" / doc["run_id"] / eval_dir.name
+    assert not watcher.cycle() and not dest.exists()
+    _write_sealed_json(eval_dir / "tiers.json", {"status": "complete", "delta_h_shared_cal": 0.3})
+    assert watcher.cycle()
+    assert sorted(f.name for f in dest.iterdir()) == [
+        "milestone_summary.json", "milestone_summary.json.sha256", "tiers.json", "tiers.json.sha256"
+    ]
+    assert sha256_file(dest / "tiers.json") == sha256_file(eval_dir / "tiers.json") and len(jobs.jobs) == 2
