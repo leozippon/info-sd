@@ -75,7 +75,8 @@ RELAY_PORT = 18779
 # MegaCorpus ingestion sidecar launcher on shared storage and its arguments: worker count, CPU list (the cores the
 # trainer's ranks leave idle on a 96-core training node); the job name is appended as the workers' label
 INGEST_SIDECAR_REL = "scripts/xirang_jobs/megacorpus_ingest_sidecar_boot.sh"
-INGEST_SIDECAR_ARGS = ("20", "16-95")
+INGEST_SIDECAR_ARGS_BY_GPUS = {8: ("20", "16-95"), 4: ("8", "16-47")}  # workers and CPU list for a 96/48-core pod
+INGEST_WORKER_SCRIPT = b"megacorpus_ingest_worker.py"
 INGEST_SIDECAR_FETCH_LIMIT_SEC = 30.0
 INGEST_SIDECAR_RETRY_SEC = 1800.0
 LOOP_INTERVAL_SEC = 30.0
@@ -148,7 +149,7 @@ class Hub:
                 raise RuntimeError(f"upload of {rel} returned HTTP {resp.status}")
 
 
-def start_ingest_sidecar(hub: Hub, job_name: str, record_path: Path) -> None:
+def start_ingest_sidecar(hub: Hub, job_name: str, args: tuple[str, str], record_path: Path) -> None:
     """Best-effort MegaCorpus ingestion sidecar on the cores training leaves idle; it never delays or fails the job.
 
     The sidecar launcher is fetched from the hub and started detached in its own directory with every stream on
@@ -174,11 +175,11 @@ def start_ingest_sidecar(hub: Hub, job_name: str, record_path: Path) -> None:
                 work = Path(tempfile.mkdtemp(prefix="infosd_sidecar.", dir="/tmp"))
                 (work / "boot.sh").write_bytes(body)
                 subprocess.Popen(
-                    ["bash", "boot.sh", *INGEST_SIDECAR_ARGS, job_name], cwd=work,
+                    ["bash", "boot.sh", *args, job_name], cwd=work,
                     env={**os.environ, "TMPDIR": str(work)}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL, start_new_session=True,
                 )
-                record("launcher_started", args=list(INGEST_SIDECAR_ARGS))
+                record("launcher_started", args=list(args))
                 return
             except Exception as exc:  # noqa: BLE001 - nothing the sidecar does may reach training
                 try:
@@ -410,6 +411,18 @@ def control_pass(hub: Hub, remote_control_dir: str, out_dir: Path, applied: dict
         log(f"materialized operator control file {name}")
 
 
+def count_ingest_workers() -> int:
+    """Ingestion worker processes running in this pod: Python processes whose command line names the worker script."""
+    n = 0
+    for entry in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            argv = entry.read_bytes().split(b"\0")
+        except OSError:  # the process ended meanwhile
+            continue
+        n += b"python" in os.path.basename(argv[0]) and any(a.endswith(INGEST_WORKER_SCRIPT) for a in argv[1:])
+    return n
+
+
 def telemetry_line(node_rank: int) -> dict:
     q = subprocess.run(
         ["nvidia-smi", "--query-gpu=memory.used,utilization.gpu", "--format=csv,noheader,nounits"],
@@ -428,6 +441,7 @@ def telemetry_line(node_rank: int) -> dict:
         "gpu_util_pct": [g[1] for g in gpus],
         **mem,
         "loadavg_1m": os.getloadavg()[0],
+        "ingest_worker_processes": count_ingest_workers(),
     }
 
 
@@ -782,7 +796,8 @@ def main() -> int:
         return run_milestone_eval(hub, spec)
     node = NodeContext(hub, spec)
     log(f"node {node.node_rank}/{node.nnodes} ({socket.gethostname()}) booting run_dir={node.spec['run_dir']}")
-    start_ingest_sidecar(hub, os.environ["INFOSD_JOB_NAME"],
+    sidecar_args = INGEST_SIDECAR_ARGS_BY_GPUS[int(spec.get("gpus_per_node", 8))]  # the launcher admits only these
+    start_ingest_sidecar(hub, os.environ["INFOSD_JOB_NAME"], sidecar_args,
                          node.out_dir / "logs" / f"node{node.node_rank}_ingest_sidecar.jsonl")
     try:
         node.stage()

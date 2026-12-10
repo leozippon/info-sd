@@ -6,7 +6,9 @@ from __future__ import annotations
 import hashlib
 import http.server
 import json
+import os
 from pathlib import Path
+import signal
 import sys
 import threading
 import time
@@ -229,21 +231,29 @@ def test_milestone_checkpoint_is_uploaded_once_and_verified_by_digest(tmp_path: 
     assert [r["verified"] for r in log] == [False, True]
 
 
-def test_ingest_sidecar_gets_worker_count_cpu_list_and_job_name(tmp_path: Path) -> None:
+def test_ingest_sidecar_gets_its_arguments_and_the_telemetry_counts_its_workers(tmp_path: Path) -> None:
     received = tmp_path / "received_args"
 
     class _Hub:
         def read_bytes(self, rel: str, timeout: float = 60.0) -> bytes:
             assert rel == boot_flagship.INGEST_SIDECAR_REL and timeout == boot_flagship.INGEST_SIDECAR_FETCH_LIMIT_SEC
-            return f'echo "$@" > {received}.part && mv {received}.part {received}\n'.encode()
+            return (f'echo "$$ $@" > {received}\n'
+                    f'exec {sys.executable} -c "import time; time.sleep(60)" megacorpus_ingest_worker.py\n').encode()
 
     record = tmp_path / "node0_ingest_sidecar.jsonl"
-    boot_flagship.start_ingest_sidecar(_Hub(), "infosd-capacity-pilot-base", record)
+    workers_before = boot_flagship.count_ingest_workers()
+    boot_flagship.start_ingest_sidecar(_Hub(), "infosd-capacity-pilot-base", ("8", "16-47"), record)
     deadline = time.monotonic() + 10.0
-    while not received.exists() and time.monotonic() < deadline:
+    while boot_flagship.count_ingest_workers() == workers_before and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert received.read_text().split() == [*boot_flagship.INGEST_SIDECAR_ARGS, "infosd-capacity-pilot-base"]
-    assert [json.loads(line)["event"] for line in record.read_text().splitlines()] == ["launcher_started"]
+    pid, *args = received.read_text().split()
+    try:
+        assert args == ["8", "16-47", "infosd-capacity-pilot-base"]
+        assert [json.loads(line)["event"] for line in record.read_text().splitlines()] == ["launcher_started"]
+        # A worker is a Python process whose command line names the worker script
+        assert boot_flagship.count_ingest_workers() == workers_before + 1
+    finally:
+        os.kill(int(pid), signal.SIGTERM)
 
 
 def _sidecar_events(record: Path, wait_for: str) -> list[str]:
@@ -284,7 +294,7 @@ def test_ingest_sidecar_never_fails_or_delays_the_boot_and_retries_a_busy_hub(tm
     hubs = {"missing": _Missing(), "broken": _Broken(), "hanging": _Hanging(), "busy": _BusyAtBoot()}
     t0 = time.monotonic()
     for name, hub in hubs.items():
-        boot_flagship.start_ingest_sidecar(hub, "infosd-flagship-shakedown", tmp_path / f"{name}.jsonl")
+        boot_flagship.start_ingest_sidecar(hub, "infosd-flagship-shakedown", ("20", "16-95"), tmp_path / f"{name}.jsonl")
     assert time.monotonic() - t0 < 2.0
     assert _sidecar_events(tmp_path / "missing.jsonl", "launcher_not_on_hub") == ["launcher_not_on_hub"]
     assert _sidecar_events(tmp_path / "busy.jsonl", "launcher_started") == [
