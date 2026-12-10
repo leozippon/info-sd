@@ -447,7 +447,6 @@ def _is_muon_eligible_param(name: str, param: nn.Parameter) -> bool:
         "tok_emb",
         "compound_emb",
         "z1_emb",
-        "null_3d_emb",
         "hom_role_emb",
         "prosst_pair_bias",
         "engram_embed",
@@ -456,7 +455,6 @@ def _is_muon_eligible_param(name: str, param: nn.Parameter) -> bool:
         "attnres_queries",
         "attnres_gates",
         "loop_step_emb",
-        "loop_gates",
         "loop_pass_scale",
         "router",
         "experts.",
@@ -469,7 +467,6 @@ def _is_muon_eligible_param(name: str, param: nn.Parameter) -> bool:
         "aux_head",
         "final_burial_head",
         "se3_reader",
-        "homolog_injector",
     )
     return not any(tok in lname for tok in excluded)
 
@@ -509,7 +506,7 @@ def build_epistasis_optimizer(
             muon_params.append(param)
         elif param.ndim >= 2 and not any(
             tok in lname
-            for tok in ("router", "attnres_", "loop_step", "loop_gate", "loop_pass_scale", "hom_role_emb")
+            for tok in ("router", "attnres_", "loop_step", "loop_pass_scale", "hom_role_emb")
         ):
             adamw_decay.append(param)
         else:

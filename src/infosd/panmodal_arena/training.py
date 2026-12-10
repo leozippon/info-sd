@@ -76,7 +76,6 @@ from .spec import (
     Z_VOCAB_SIZE,
     assert_no_forbidden_infra_strings,
     resolve_flash_looped_partition,
-    resolve_looped_partition,
 )
 
 _BLOCK_RE = re.compile(r"(?:^|\.)blocks\.(\d+)\.")
@@ -132,7 +131,6 @@ def _is_muon_eligible_arena_param(name: str, param: nn.Parameter) -> bool:
         "tok_emb",
         "compound_emb",
         "z1_emb",
-        "null_3d_emb",
         "hom_role_emb",
         "prosst_pair_bias",
         "engram_embed",
@@ -141,11 +139,9 @@ def _is_muon_eligible_arena_param(name: str, param: nn.Parameter) -> bool:
         "attnres_queries",
         "attnres_gates",
         "loop_step_emb",
-        "loop_gates",
         "loop_pass_scale",
         "router",
         "experts.",
-        "w_gate",  # keep SwiGLU w_gate in Muon, exclude homolog injector sigmoid w_gate below!
         "lm_head",
         "compound_head",
         "z1_head",
@@ -153,11 +149,8 @@ def _is_muon_eligible_arena_param(name: str, param: nn.Parameter) -> bool:
         "aux_head",
         "final_burial_head",
         "se3_reader",
-        "homolog_injector",
     )
     for tok in excluded:
-        if tok == "w_gate":
-            continue
         if tok in lname:
             return False
     return True
@@ -192,10 +185,6 @@ def build_arena_optimizer(
         stem_l, core_l, _ = resolve_flash_looped_partition(spec.n_layers)
         core_range = (stem_l, stem_l + core_l)
         eff_muon_core_lr = eff_muon_lr / math.sqrt(float(spec.k_loop))
-    elif spec.uses_looped and spec.k_loop > 1:
-        stem_l, core_l, _ = resolve_looped_partition(spec.n_layers)
-        core_range = (stem_l, stem_l + core_l)
-        eff_muon_core_lr = eff_muon_lr / math.sqrt(float(spec.k_loop))
     else:
         core_range = (0, 0)
         eff_muon_core_lr = eff_muon_lr
@@ -212,15 +201,11 @@ def build_arena_optimizer(
         "attnres_queries",
         "attnres_gates",
         "loop_step_emb",
-        "loop_gates",
         "loop_pass_scale",
-        "lambda_",
-        "pair_scale",
         "router",
         "gate",
         "ada_mod",
         "final_ada",
-        "null_3d_emb",
         "hom_role_emb",
     )
 
@@ -228,9 +213,7 @@ def build_arena_optimizer(
         if not p.requires_grad:
             continue
         lname = name.lower()
-        is_ff_gate_weight = lname.endswith(("w_gate.weight", "w_ctx_gate.weight")) and (
-            "homolog_injector" not in lname
-        )
+        is_ff_gate_weight = lname.endswith(("w_gate.weight", "w_ctx_gate.weight"))
         if "engram_embed" in lname:
             engram_tables.append(p)
         elif opt_key == "muon" and _is_muon_eligible_arena_param(name, p):
@@ -244,7 +227,7 @@ def build_arena_optimizer(
         else:
             adamw_no_decay.append(p)
 
-    eff_engram_lr = float(peak_lr) * (2.5 if spec.is_round2_isd_candidate else 1.0)
+    eff_engram_lr = float(peak_lr) * (2.5 if spec.is_legacy_flash2_isd_candidate else 1.0)
     summary = {
         "optimizer": opt_key,
         "peak_adamw_lr": float(peak_lr),
@@ -841,7 +824,7 @@ def compute_arena_training_loss(
                         supervise_res_mask=(~aux_act_3d),
                         long_range_emphasis=True,
                     )
-                elif spec.uses_flash_flow_head:
+                else:
                     assert flash_flow_loss is not None
                     flow_loss = flash_flow_loss
                     flow_val = flash_flow_val
@@ -868,35 +851,6 @@ def compute_arena_training_loss(
                             supervise_res_mask=(~aux_act_3d),
                             long_range_emphasis=True,
                         )
-                elif spec.uses_flowformer_head:
-                    h_flow_in = 0.10 * aux_h_final + 0.90 * aux_h_final.detach()
-                    c_logits_det = raw.aux_head.predict_contact_logits(aux_h_final.detach())
-                    flow_loss, flow_val = raw.flow_head.compute_loss(
-                        h_flow_in,
-                        aux_ca,
-                        has_gt_3d=aux_has_gt_3d,
-                        active_3d_input=aux_act_3d,
-                        contact_logits=c_logits_det,
-                    )
-                    pure_3d_mask = aux_has_gt_3d & (~aux_act_3d.any(dim=1, keepdim=True))
-                    h_aux_in = 0.15 * aux_h_final + 0.85 * aux_h_final.detach()
-                    c_loss, b_loss, aux_m = raw.aux_head.compute_loss(
-                        h_aux_in,
-                        aux_ca,
-                        pure_3d_mask,
-                    )
-                else:
-                    flow_loss, flow_val = raw.flow_head.compute_loss(
-                        aux_h_final,
-                        aux_ca,
-                        has_gt_3d=aux_has_gt_3d,
-                        active_3d_input=aux_act_3d,
-                    )
-                    c_loss, b_loss, aux_m = raw.aux_head.compute_loss(
-                        aux_h_final,
-                        aux_ca,
-                        aux_has_gt_3d,
-                    )
                 total_loss = (
                     total_loss
                     + float(spec.lambda_flow) * flow_loss

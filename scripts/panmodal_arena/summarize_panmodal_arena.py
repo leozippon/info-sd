@@ -53,13 +53,32 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
     ARENA_SUMMARY_SCHEMA,
     ISD_CANDIDATE_FAMILIES,
     ONLINE_DELTA_CAL_GUARDRAIL,
-    PRUNED_ISD_CANDIDATE_FAMILIES,
     SOTA_GATEKEEPER_FAMILIES,
 )
 from src.infosd.provenance import collect_runtime_provenance  # noqa: E402
 from src.infosd.pure_sequence_flagship.calibration import fit_superfamily_demand_and_extrapolate  # noqa: E402
 from src.infosd.supply_demand.corpus import sha256_file  # noqa: E402
 
+# ISD candidates retired from the arena: their models are no longer constructible, but their sealed receipts are
+# still read as data and excluded from summaries unless `include_pruned_candidates` is set.
+PRUNED_ISD_CANDIDATE_FAMILIES: tuple[str, ...] = (
+    "isd_flash_se3_flow",
+    "isd_looped_attnres_se3_flow",
+    "isd_compact_engram_se3_flow",
+    "isd_diff_pair_looped_se3_flow",
+    "isd_trimodal_homolog_se3_flow",
+    "isd_looped_gated_se3_flowformer",
+    "isd_engram_looped_gated_se3_flowformer",
+    "isd_flash_se3_knn_flow",
+    "isd_flash_looped_engram_se3_flow",
+    "isd_flash_trimodal_se3_flow",
+    "isd_flash_trimodal_looped_engram_se3_flow",
+    "isd_bifurcated_flash_se3_flow",
+    "isd_bifurcated_trimodal_flash_se3_flow",
+    "isd_bifurcated_trimodal_looped_engram_se3_flow",
+    "isd_bifurcated_cd_trimodal_flash_se3_flow",
+    "isd_bifurcated_cd_trimodal_looped_engram_se3_flow",
+)
 SAT3600_MIN_EPOCHS: int = 3600
 EQ3_E_MEM_SOURCE_POOL: str = "pure_random_sat3600"
 EQ3_W_DEFINITION: str = "eq3_dual_pool_E_mem_pure_random_over_E_gen_structured"

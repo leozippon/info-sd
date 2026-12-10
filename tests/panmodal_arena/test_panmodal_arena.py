@@ -38,10 +38,8 @@ from src.infosd.panmodal_arena import (  # noqa: E402
     ROUND3_BIFURCATED_ISD_CANDIDATE_FAMILIES,
     ROUND4_CD_BIFURCATED_ISD_CANDIDATE_FAMILIES,
     PanModalArenaModel,
-    SE3ContinuousReader,
     SE3FlashFlowHead,
     SE3FlashKNNReader,
-    SE3FlowFormerHead,
     SOTA_GATEKEEPER_FAMILIES,
     build_arena_optimizer,
     build_canonical_se3_flow_targets,
@@ -216,8 +214,8 @@ def test_solve_arena_scale_hits_iso_p_total_within_3pct() -> None:
     assert all(f in PRUNED_ISD_CANDIDATE_FAMILIES for f in ROUND4_CD_BIFURCATED_ISD_CANDIDATE_FAMILIES)
     assert ISD_CANDIDATE_FAMILIES == ACTIVE_ISD_CANDIDATE_FAMILIES
     assert len(ALL_ACTIVE_ARENA_FAMILIES) == 7
-    assert len(PRUNED_ISD_CANDIDATE_FAMILIES) == 16
-    assert len(ALL_ARENA_FAMILIES) == 23
+    assert len(PRUNED_ISD_CANDIDATE_FAMILIES) == 9
+    assert len(ALL_ARENA_FAMILIES) == 16
 
     for fam in CHAMPION_ISD_CANDIDATE_FAMILIES + ALL_BIFURCATED_ISD_CANDIDATE_FAMILIES + ROUND2_FLASH_ISD_CANDIDATE_FAMILIES:
         assert default_arena_objective_for_family(fam, pool_type="synthetic") == "mlm_15"
@@ -287,13 +285,9 @@ def test_solve_arena_scale_hits_iso_p_total_within_3pct() -> None:
             elif fam in (
                 "isd_flash_looped_engram_se3_flow",
                 "isd_flash_trimodal_looped_engram_se3_flow",
-                "isd_engram_looped_gated_se3_flowformer",
             ):
                 eng_frac = brk["P_engram_tables"] / float(brk["P_total"])
                 assert 0.13 <= eng_frac <= 0.17, f"{fam} engram_frac={eng_frac:.3f}"
-            elif fam == "isd_compact_engram_se3_flow":
-                eng_frac = brk["P_engram_tables"] / float(brk["P_total"])
-                assert 0.14 <= eng_frac <= 0.22
             if (
                 fam
                 in (
@@ -302,7 +296,6 @@ def test_solve_arena_scale_hits_iso_p_total_within_3pct() -> None:
                     "isd_bifurcated_trimodal_flash_se3_flow",
                     "isd_flash_se3_knn_flow",
                     "isd_flash_trimodal_se3_flow",
-                    "isd_looped_gated_se3_flowformer",
                 )
                 and tier in ("35m", "150m")
             ):
@@ -419,18 +412,6 @@ def test_struct_mask_zero_equivalence_and_se3_invariance_all_models() -> None:
             out_loc_corrupt = model(seq, valid, coords_xyz=xyz, local_geom=loc_masked_corrupt)
             assert torch.equal(out_opened.aa_logits, out_loc_corrupt.aa_logits), f"Masked local_geom leaked on {fam}"
 
-        elif spec.is_legacy_r2_isd_candidate:
-            assert isinstance(model.flow_head, SE3FlowFormerHead)
-            assert isinstance(model.se3_reader, SE3ContinuousReader)
-            assert model.se3_reader.se3_node_gate is not None
-            assert model.se3_reader.se3_pair_gate is not None
-            out_3d_init = model(seq, valid, coords_xyz=xyz, local_geom=loc)
-            assert torch.allclose(out_pure.aa_logits, out_3d_init.aa_logits, atol=1e-6)
-            out_hom_init = model(seq, valid, homolog_ids=hom, homolog_valid=hom_v_all)
-            assert torch.equal(out_pure.aa_logits, out_hom_init.aa_logits)
-            with torch.no_grad():
-                model.se3_reader.se3_node_gate.fill_(0.35)
-                model.se3_reader.se3_pair_gate.fill_(0.25)
 
         if spec.is_isd_candidate:
             # 1) Rigid-motion SE(3) invariance

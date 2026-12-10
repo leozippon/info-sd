@@ -47,7 +47,6 @@ from ..panmodal_arena.models import (
     ArenaTransformerBlock,
     BatchedSparseTop2MoEFFN,
     PanModalArenaModel,
-    SE3FlashFlowHead,
     SparseTop2MoEFFN,
     build_canonical_se3_flow_targets,
 )
@@ -1343,20 +1342,11 @@ def compute_epistasis_step_loss(
             y1 = build_canonical_se3_flow_targets(gt_ca, has_gt_3d)
             t_u = torch.rand((gt_ca.shape[0],), dtype=torch.float32, device=dev)
             h_fl = raw_model.get_flow_conditioning(out, for_training=True)
-            if isinstance(raw_model.flow_head, SE3FlashFlowHead) and raw_model.aux_head is not None:
-                c_fac = raw_model.aux_head.extract_contact_factors(raw_model.get_aux_conditioning(out).detach())
-                v_pred, v_tgt = raw_model.flow_head.forward_velocity_loss_tensors(
-                    h_fl, y1, t_u, has_gt_3d, contact_factors=c_fac
-                )
-            else:
-                c_lg = (
-                    raw_model.aux_head.predict_contact_logits(raw_model.get_aux_conditioning(out).detach())
-                    if raw_model.aux_head is not None
-                    else None
-                )
-                v_pred, v_tgt = raw_model.flow_head.forward_velocity_loss_tensors(
-                    h_fl, y1, t_u, has_gt_3d, contact_logits=c_lg
-                )
+            assert raw_model.aux_head is not None
+            c_fac = raw_model.aux_head.extract_contact_factors(raw_model.get_aux_conditioning(out).detach())
+            v_pred, v_tgt = raw_model.flow_head.forward_velocity_loss_tensors(
+                h_fl, y1, t_u, has_gt_3d, contact_factors=c_fac
+            )
             sup_fl = has_gt_3d & row_3d_ok.unsqueeze(1)
             mse_fl = ((v_pred.float() - v_tgt.float()) ** 2).mean(dim=-1)
             fl_loss = torch.where(sup_fl, mse_fl, torch.zeros_like(mse_fl)).sum() / sup_fl.sum().to(

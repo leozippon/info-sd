@@ -1218,21 +1218,11 @@ def evaluate_synthetic_probes_contacts_and_flow_ddp(
         # 16-step Euler Flow Matching 3D reconstruction on Pure-Sequence trunk states (0% input coords!)
         if raw_model.flow_head is not None and view_unseen_fold.x_cont is not None:
             h_flow_eval = raw_model.get_flow_conditioning(out, for_training=False)
-            if isinstance(raw_model.flow_head, SE3FlashFlowHead):
-                with ac_ctx:
-                    xyz_pred_t, _ = raw_model.flow_head.sample_euler_3d(
-                        h_flow_eval,
-                        valid_t,
-                        contact_factors=c_factors_flow,
-                        sequence_indices=idxs.tolist(),
-                        n_steps=flow_steps,
-                        seed=eval_seed,
-                    )
-            else:
+            with ac_ctx:
                 xyz_pred_t, _ = raw_model.flow_head.sample_euler_3d(
                     h_flow_eval,
                     valid_t,
-                    contact_logits=c_logits_flow,
+                    contact_factors=c_factors_flow,
                     sequence_indices=idxs.tolist(),
                     n_steps=flow_steps,
                     seed=eval_seed,
@@ -1915,21 +1905,11 @@ def evaluate_natural_panmodal_milestone(
 
                 if raw_model.flow_head is not None and int(cb_mask.sum()) >= 8:
                     h_flow_dom = raw_model.get_flow_conditioning(out_pure, for_training=False)
-                    if isinstance(raw_model.flow_head, SE3FlashFlowHead):
-                        with ac_ctx:
-                            xp_t, _ = raw_model.flow_head.sample_euler_3d(
-                                h_flow_dom,
-                                val_t,
-                                contact_factors=c_factors_dom,
-                                sequence_indices=[d_idx],
-                                n_steps=flow_steps,
-                                seed=eval_seed,
-                            )
-                    else:
+                    with ac_ctx:
                         xp_t, _ = raw_model.flow_head.sample_euler_3d(
                             h_flow_dom,
                             val_t,
-                            contact_logits=c_logits_dom,
+                            contact_factors=c_factors_dom,
                             sequence_indices=[d_idx],
                             n_steps=flow_steps,
                             seed=eval_seed,

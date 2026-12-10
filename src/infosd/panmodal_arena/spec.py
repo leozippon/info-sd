@@ -39,8 +39,6 @@ SE3_FLASH_NODE_IN_DIM: int = SE3_NODE_IN_DIM + SE3_RBF_KERNELS  # 62 = 46 local/
 SE3_KNN_K: int = 12
 SE3_KNN_RBF_KERNELS: int = 8
 SE3_KNN_EDGE_IN_DIM: int = SE3_KNN_RBF_KERNELS + 3 + 1  # 12 = 8 RBFs + 3 local-frame unit dir + 1 signed seq sep
-SE3_PAIR_IN_DIM: int = 23  # 16 RBFs (2..22 A) + 3 local unit dir + 4 clamped seq sep
-SE3_PAIR_HIDDEN_DIM: int = 32
 FLOW_TARGET_DIM: int = 12  # 3 canonical 3D coords + 1 log-radius + 8 internal local geometry
 FLOW_TIME_DIM: int = 64
 FLOW_FORMER_HEADS: int = 4
@@ -48,14 +46,12 @@ AUX_CONTACT_PROJ_DIM: int = 32
 AUX_BURIAL_DIM: int = 2
 PROSST_PAIR_RANK: int = 8
 PROSST_REL_POS_BINS: int = 65  # [-32..+32]
-ITER_PAIR_RANK: int = 8
 DEFAULT_HOMOLOG_K: int = 4
 DEFAULT_ENGRAM_ORDERS: tuple[int, ...] = (3, 4, 5)
 DEFAULT_ENGRAM_HEADS: int = 2
 CHAMPION_ATTNRES_BLOCKS: int = 4
 BIFURCATED_ENGRAM_FRACTION: float = 0.10
 DEFAULT_ENGRAM_FRACTION: float = 0.15
-LEGACY_ENGRAM_FRACTION: float = 0.18
 ONLINE_DELTA_CAL_GUARDRAIL: float = 0.25
 
 SOTA_GATEKEEPER_FAMILIES: tuple[str, ...] = (
@@ -96,13 +92,6 @@ ROUND2_FLASH_ISD_CANDIDATE_FAMILIES: tuple[str, ...] = (
 )
 
 PRUNED_ISD_CANDIDATE_FAMILIES: tuple[str, ...] = (
-    "isd_flash_se3_flow",
-    "isd_looped_attnres_se3_flow",
-    "isd_compact_engram_se3_flow",
-    "isd_diff_pair_looped_se3_flow",
-    "isd_trimodal_homolog_se3_flow",
-    "isd_looped_gated_se3_flowformer",
-    "isd_engram_looped_gated_se3_flowformer",
     *ROUND2_FLASH_ISD_CANDIDATE_FAMILIES,
     *ROUND3_BIFURCATED_ISD_CANDIDATE_FAMILIES,
     *ROUND4_CD_BIFURCATED_ISD_CANDIDATE_FAMILIES,
@@ -166,8 +155,6 @@ def default_arena_objective_for_family(arch_family: str, pool_type: str = "synth
         or fam in ROUND2_FLASH_ISD_CANDIDATE_FAMILIES
     ):
         return "mlm_15"
-    if fam in PRUNED_ISD_CANDIDATE_FAMILIES:
-        return "two_stage"
     if fam == "sota_dplm2_esm3":
         return "two_stage"
     return "mlm_15"
@@ -183,20 +170,6 @@ def canonicalize_arena_family(arch_family: str) -> str:
             f"Unknown arena architecture family {arch_family!r}; expected one of {ALL_ARENA_FAMILIES}"
         )
     return key
-
-
-def resolve_looped_partition(n_layers: int) -> tuple[int, int, int]:
-    """Return `(stem_layers, core_layers, readout_layers)` for legacy `Block-AttnRes` `Looped-k2` candidates."""
-    if n_layers < 3:
-        raise ValueError(f"Looped architecture requires n_layers >= 3, got {n_layers}")
-    if n_layers >= 6:
-        stem = 2
-        readout = 2
-    else:
-        stem = 1
-        readout = 1
-    core = n_layers - stem - readout
-    return stem, core, readout
 
 
 def resolve_flash_looped_partition(n_layers: int) -> tuple[int, int, int]:
@@ -300,9 +273,7 @@ class ArenaModelSpec:
         head_dim = self.d_model // self.n_heads
         if head_dim % 2 != 0:
             raise ValueError(f"RoPE requires even head_dim, got {head_dim}")
-        if self.uses_diff_attn and (self.n_heads % 2 != 0):
-            raise ValueError(f"DiffAttn requires even n_heads, got {self.n_heads}")
-        if (self.uses_looped or self.uses_flash_looped_core) and self.n_layers < 3:
+        if self.uses_flash_looped_core and self.n_layers < 3:
             raise ValueError(f"Looped candidates require n_layers >= 3, got {self.n_layers}")
         if self.is_champion_fusion_isd_candidate and self.n_layers < 1:
             raise ValueError(f"Champion Fusion candidates require n_layers >= 1, got {self.n_layers}")
@@ -334,17 +305,6 @@ class ArenaModelSpec:
     @property
     def is_flash2_isd_candidate(self) -> bool:
         return self.is_bifurcated_flash2_isd_candidate or self.is_legacy_flash2_isd_candidate
-
-    @property
-    def is_legacy_r2_isd_candidate(self) -> bool:
-        return self.arch_family in (
-            "isd_looped_gated_se3_flowformer",
-            "isd_engram_looped_gated_se3_flowformer",
-        )
-
-    @property
-    def is_round2_isd_candidate(self) -> bool:
-        return self.is_legacy_flash2_isd_candidate or self.is_legacy_r2_isd_candidate
 
     @property
     def lambda_final_burial(self) -> float:
@@ -408,19 +368,6 @@ class ArenaModelSpec:
         return self.is_isd_candidate and not self.is_champion_fusion_isd_candidate
 
     @property
-    def uses_looped(self) -> bool:
-        return self.is_legacy_r2_isd_candidate or self.arch_family in (
-            "isd_looped_attnres_se3_flow",
-            "isd_compact_engram_se3_flow",
-            "isd_diff_pair_looped_se3_flow",
-            "isd_trimodal_homolog_se3_flow",
-        )
-
-    @property
-    def uses_attnres(self) -> bool:
-        return self.uses_looped
-
-    @property
     def uses_engram(self) -> bool:
         return self.arch_family in (
             "isd_champion_moe_engram_attnres_se3",
@@ -428,32 +375,7 @@ class ArenaModelSpec:
             "isd_bifurcated_trimodal_looped_engram_se3_flow",
             "isd_flash_looped_engram_se3_flow",
             "isd_flash_trimodal_looped_engram_se3_flow",
-            "isd_engram_looped_gated_se3_flowformer",
-            "isd_compact_engram_se3_flow",
         )
-
-    @property
-    def uses_diff_attn(self) -> bool:
-        return self.arch_family in (
-            "isd_diff_pair_looped_se3_flow",
-            "isd_trimodal_homolog_se3_flow",
-        )
-
-    @property
-    def uses_iter_pair_update(self) -> bool:
-        return self.uses_diff_attn
-
-    @property
-    def uses_homolog_injector(self) -> bool:
-        return self.is_legacy_r2_isd_candidate or (self.arch_family == "isd_trimodal_homolog_se3_flow")
-
-    @property
-    def uses_zero_gated_tristate_se3(self) -> bool:
-        return self.is_legacy_r2_isd_candidate
-
-    @property
-    def uses_flowformer_head(self) -> bool:
-        return self.is_legacy_r2_isd_candidate
 
     @property
     def supports_3d_conditioning(self) -> bool:
@@ -464,11 +386,7 @@ class ArenaModelSpec:
 
     @property
     def supports_homolog_conditioning(self) -> bool:
-        return (
-            self.uses_flash_cross_homolog
-            or self.uses_homolog_injector
-            or (self.arch_family == "sota_profluent_e1")
-        )
+        return self.uses_flash_cross_homolog or (self.arch_family == "sota_profluent_e1")
 
     @property
     def knn_hidden_dim(self) -> int:
@@ -476,21 +394,11 @@ class ArenaModelSpec:
 
     @property
     def flow_hidden_dim(self) -> int:
-        if self.is_flash2_isd_candidate:
-            return min(128, max(64, (self.d_model // 4 // 32) * 32))
-        if self.is_legacy_r2_isd_candidate:
-            return min(160, max(64, (self.d_model // 3 // 32) * 32))
-        raw = max(64, self.d_model // 2)
-        return max(32, (raw // 32) * 32)
+        return min(128, max(64, (self.d_model // 4 // 32) * 32))
 
     @property
     def aux_hidden_dim(self) -> int:
-        if self.is_flash2_isd_candidate or self.is_champion_fusion_isd_candidate:
-            return min(128, max(64, (self.d_model // 4 // 32) * 32))
-        if self.is_legacy_r2_isd_candidate:
-            return min(160, max(64, (self.d_model // 3 // 32) * 32))
-        raw = max(64, self.d_model // 2)
-        return max(32, (raw // 32) * 32)
+        return min(128, max(64, (self.d_model // 4 // 32) * 32))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -618,36 +526,9 @@ def exact_arena_param_breakdown(spec: ArenaModelSpec) -> dict[str, int]:
             + d
             + 2 * p_knn_blk
         )
-    elif spec.is_isd_candidate:
-        pair_heads = (h // 2) if spec.uses_diff_attn else h
-        if spec.uses_zero_gated_tristate_se3:
-            # node_fc1 (46*d) + node_fc2 (d*d) + node_norm (d) + se3_node_gate (d)
-            # + pair_fc1 (23*32) + pair_fc2 (32*pair_heads) + se3_pair_gate (pair_heads)
-            p_reader = (
-                SE3_NODE_IN_DIM * d
-                + d * d
-                + d
-                + d
-                + SE3_PAIR_IN_DIM * SE3_PAIR_HIDDEN_DIM
-                + SE3_PAIR_HIDDEN_DIM * pair_heads
-                + pair_heads
-            )
-        else:
-            # null_3d_emb (d) + node_fc1 (46*d) + node_fc2 (d*d) + node_norm (d) + pair_fc1 (23*32) + pair_fc2 (32*pair_heads)
-            p_reader = (
-                d
-                + SE3_NODE_IN_DIM * d
-                + d * d
-                + d
-                + SE3_PAIR_IN_DIM * SE3_PAIR_HIDDEN_DIM
-                + SE3_PAIR_HIDDEN_DIM * pair_heads
-            )
 
     # 3. Attention + FFN per block
-    if spec.uses_diff_attn:
-        p_attn_per_blk = 4 * d * d + d + 10 * d_h
-    else:
-        p_attn_per_blk = 4 * d * d + d + 2 * d_h
+    p_attn_per_blk = 4 * d * d + d + 2 * d_h
 
     p_moe_experts_total = 0
     p_moe_experts_active = 0
@@ -694,18 +575,6 @@ def exact_arena_param_breakdown(spec: ArenaModelSpec) -> dict[str, int]:
         k_lp = int(spec.k_loop)
         # loop_step_emb (k_lp * d) + loop_pass_scale (k_lp * core_l)
         p_trunk_dense += k_lp * d + k_lp * core_l
-    elif spec.uses_looped:
-        stem_l, core_l, read_l = resolve_looped_partition(n_l)
-        k_lp = int(spec.k_loop)
-        # Looped step embeddings + FP32 gates
-        p_trunk_dense += k_lp * d + k_lp * core_l
-        # Block-AttnRes FP32 query bank (one per executed sublayer + 1 final readout query)
-        n_exec_sub = (
-            2 * (stem_l + k_lp * core_l + read_l)
-            + (1 if spec.uses_engram else 0)
-            + (1 if spec.uses_homolog_injector else 0)
-        )
-        p_trunk_dense += (n_exec_sub + 1) * d
 
     if spec.uses_engram:
         d_mem = int(spec.engram_d_mem)
@@ -719,18 +588,6 @@ def exact_arena_param_breakdown(spec: ArenaModelSpec) -> dict[str, int]:
         # mem_norm (d_mem) + ctx_norm (d) + w_ctx_gate (d*d_mem) + w_ctx_up (d*d_mem) + w_out (d_mem*d)
         p_trunk_dense += 3 * d * d_mem + d + d_mem
 
-    if spec.uses_iter_pair_update:
-        h_diff = h // 2
-        p_trunk_dense += 2 * d * (h_diff * ITER_PAIR_RANK) + d + h_diff
-
-    if spec.uses_homolog_injector:
-        p_trunk_dense += (
-            int(spec.max_homologs) * d
-            + 6 * d * d
-            + 4 * d
-            + 2 * d_h
-        )
-
     # 5. Output heads
     if fam == "sota_prosst_saprot":
         p_heads = PROSST_OUTPUT_VOCAB_SIZE * d
@@ -742,7 +599,7 @@ def exact_arena_param_breakdown(spec: ArenaModelSpec) -> dict[str, int]:
         p_aa_head = VOCAB_AA * d
         if not spec.has_flow_head:
             p_flow_head = 0
-        elif spec.uses_flash_flow_head:
+        else:
             dh_flow = fh // FLOW_FORMER_HEADS
             p_flow_blk = 16 * fh * fh + 6 * fh + 2 * dh_flow
             n_flow_blks = 1 if spec.is_bifurcated_flash2_isd_candidate else 2
@@ -753,28 +610,6 @@ def exact_arena_param_breakdown(spec: ArenaModelSpec) -> dict[str, int]:
                 + (FLOW_TIME_DIM * fh + fh)
                 + (FLOW_TARGET_DIM * fh + fh)
                 + n_flow_blks * p_flow_blk
-                + (2 * fh * fh + 2 * fh)
-                + (FLOW_TARGET_DIM * fh + FLOW_TARGET_DIM)
-            )
-        elif spec.uses_flowformer_head:
-            dh_flow = fh // FLOW_FORMER_HEADS
-            p_flow_blk = 16 * fh * fh + 6 * fh + 2 * dh_flow
-            p_flow_head = (
-                d
-                + d * fh
-                + (FLOW_TIME_DIM * fh + fh)
-                + (FLOW_TARGET_DIM * fh + fh)
-                + 2 * p_flow_blk
-                + (2 * fh * fh + 2 * fh)
-                + (FLOW_TARGET_DIM * fh + FLOW_TARGET_DIM)
-            )
-        else:
-            p_flow_head = (
-                d
-                + d * fh
-                + (FLOW_TIME_DIM * fh + fh)
-                + (FLOW_TARGET_DIM * fh + fh)
-                + 2 * (5 * fh * fh + 5 * fh)
                 + (2 * fh * fh + 2 * fh)
                 + (FLOW_TARGET_DIM * fh + FLOW_TARGET_DIM)
             )
@@ -801,10 +636,6 @@ def exact_arena_param_breakdown(spec: ArenaModelSpec) -> dict[str, int]:
 
     if spec.uses_flash_looped_core:
         _, core_l, _ = resolve_flash_looped_partition(n_l)
-        per_blk = p_attn_per_blk + (3 * d * d_ff + d)
-        p_compute_equiv = p_active + (int(spec.k_loop) - 1) * core_l * per_blk
-    elif spec.uses_looped:
-        _, core_l, _ = resolve_looped_partition(n_l)
         per_blk = p_attn_per_blk + (3 * d * d_ff + d)
         p_compute_equiv = p_active + (int(spec.k_loop) - 1) * core_l * per_blk
     else:
@@ -918,15 +749,11 @@ def solve_arena_scale(
         "isd_bifurcated_trimodal_looped_engram_se3_flow",
         "isd_flash_looped_engram_se3_flow",
         "isd_flash_trimodal_looped_engram_se3_flow",
-        "isd_engram_looped_gated_se3_flowformer",
-        "isd_compact_engram_se3_flow",
     )
     if engram_fraction is not None:
         eff_engram_fraction = float(engram_fraction)
     elif is_champion or is_bifurcated:
         eff_engram_fraction = BIFURCATED_ENGRAM_FRACTION
-    elif fam == "isd_compact_engram_se3_flow":
-        eff_engram_fraction = LEGACY_ENGRAM_FRACTION
     else:
         eff_engram_fraction = DEFAULT_ENGRAM_FRACTION
     target_metric_key = "P_active" if (is_iso_active and is_moe) else "P_total"
@@ -1113,8 +940,6 @@ def build_toy_arena_spec(
             "isd_bifurcated_trimodal_looped_engram_se3_flow",
             "isd_flash_looped_engram_se3_flow",
             "isd_flash_trimodal_looped_engram_se3_flow",
-            "isd_engram_looped_gated_se3_flowformer",
-            "isd_compact_engram_se3_flow",
         )
         else 0
     )
@@ -1444,8 +1269,6 @@ __all__ = [
     "FLOW_TARGET_DIM",
     "FLOW_TIME_DIM",
     "ISD_CANDIDATE_FAMILIES",
-    "ITER_PAIR_RANK",
-    "LEGACY_ENGRAM_FRACTION",
     "LN2",
     "LOG2_20",
     "MASK_AA_ID",
@@ -1468,8 +1291,6 @@ __all__ = [
     "SE3_KNN_K",
     "SE3_KNN_RBF_KERNELS",
     "SE3_NODE_IN_DIM",
-    "SE3_PAIR_HIDDEN_DIM",
-    "SE3_PAIR_IN_DIM",
     "SE3_RBF_KERNELS",
     "SEQ_INPUT_VOCAB_SIZE",
     "SOTA_GATEKEEPER_FAMILIES",
@@ -1487,6 +1308,5 @@ __all__ = [
     "resolve_champion_macro_block_ends",
     "resolve_cross_homolog_layers",
     "resolve_flash_looped_partition",
-    "resolve_looped_partition",
     "solve_arena_scale",
 ]
