@@ -105,8 +105,8 @@ from src.infosd.pure_sequence_flagship.calibration import fit_superfamily_demand
 from src.infosd.supply_demand.corpus import sha256_file  # noqa: E402
 
 S3_5_SIZING_SCHEMA: str = "s3_5_calibration_and_sizing"
-DEFAULT_S3_5_ROOT = Path("results/flagship_sizing_and_pretraining/panmodal_flagship")
-DEFAULT_S3_4_NATURAL_BUNDLE_REL = Path("results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_expanded_bundle")
+DEFAULT_PANMODAL_FLAGSHIP_ROOT = Path("results/flagship_sizing_and_pretraining/panmodal_flagship")
+DEFAULT_PURE_SEQ_NATURAL_BUNDLE_REL = Path("results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_expanded_bundle")
 CANONICAL_PRODUCTION_TIERS: tuple[str, ...] = ("350m_iso_active", "650m_iso_active", "1000m_iso_active")
 
 
@@ -326,7 +326,7 @@ def _auto_locate_natural_bundle_dir(natural_bundle_dir: Path | str | None = None
     if natural_bundle_dir is not None:
         p = Path(natural_bundle_dir)
         return p if p.is_dir() else None
-    default_p = REPO_ROOT / DEFAULT_S3_4_NATURAL_BUNDLE_REL
+    default_p = REPO_ROOT / DEFAULT_PURE_SEQ_NATURAL_BUNDLE_REL
     if default_p.is_dir():
         return default_p
     return None
@@ -972,7 +972,7 @@ def _solve_bounded_arena_spec(arch_family: str, target_p_total: float) -> tuple[
     return solve_arena_scale(arch_family, f"{iso_m}m_iso_active"), True
 
 
-def _build_s3_4_cross_validation_summary(
+def _build_pure_seq_cross_validation_summary(
     *,
     saturated_demand_anchor_doc: Mapping[str, Any] | None,
     best_champ_m_map: Mapping[int, Mapping[str, Any]],
@@ -984,9 +984,9 @@ def _build_s3_4_cross_validation_summary(
     """Build side-by-side S3.4 saturated 350M E=40 power-law cross-validation at resolved `m_full`."""
     if not isinstance(saturated_demand_anchor_doc, Mapping):
         return None
-    s34_extrap = dict(saturated_demand_anchor_doc.get("superfamily_demand_extrapolation") or {})
-    s34_kspec_by_m = dict(s34_extrap.get("K_spec_by_M_bits") or {})
-    if len(s34_kspec_by_m) < 2:
+    pure_seq_extrap = dict(saturated_demand_anchor_doc.get("superfamily_demand_extrapolation") or {})
+    pure_seq_kspec_by_m = dict(pure_seq_extrap.get("K_spec_by_M_bits") or {})
+    if len(pure_seq_kspec_by_m) < 2:
         return None
 
     anchor_nat_rec = (
@@ -994,21 +994,21 @@ def _build_s3_4_cross_validation_summary(
         if best_champ_m_map
         else {"delta_h_univ_cal": 0.28, "delta_h_spec_cal": 0.16}
     )
-    s34_spec_vals = list(s34_extrap.get("delta_h_spec_cal_by_M") or [])
-    s34_univ_vals = list(s34_extrap.get("delta_h_univ_cal_by_M") or [])
-    s34_m_vals = [int(x) for x in (s34_extrap.get("subset_M_values") or sorted(int(k) for k in s34_kspec_by_m))]
-    s34_kuniv = _opt_float(s34_extrap.get("K_univ_bits"))
+    pure_seq_spec_vals = list(pure_seq_extrap.get("delta_h_spec_cal_by_M") or [])
+    pure_seq_univ_vals = list(pure_seq_extrap.get("delta_h_univ_cal_by_M") or [])
+    pure_seq_m_vals = [int(x) for x in (pure_seq_extrap.get("subset_M_values") or sorted(int(k) for k in pure_seq_kspec_by_m))]
+    pure_seq_kuniv = _opt_float(pure_seq_extrap.get("K_univ_bits"))
     sat_rows: list[dict[str, Any]] = []
-    for idx_m, m_k in enumerate(sorted(int(k) for k in s34_kspec_by_m)):
+    for idx_m, m_k in enumerate(sorted(int(k) for k in pure_seq_kspec_by_m)):
         champ_m_rec = best_champ_m_map.get(m_k, anchor_nat_rec)
         dh_s = (
-            float(s34_spec_vals[idx_m])
-            if idx_m < len(s34_spec_vals) and len(s34_m_vals) == len(s34_spec_vals)
+            float(pure_seq_spec_vals[idx_m])
+            if idx_m < len(pure_seq_spec_vals) and len(pure_seq_m_vals) == len(pure_seq_spec_vals)
             else max(1.0e-6, float(champ_m_rec.get("delta_h_spec_cal") or 1.0e-6))
         )
         dh_u = (
-            float(s34_univ_vals[idx_m])
-            if idx_m < len(s34_univ_vals) and len(s34_m_vals) == len(s34_univ_vals)
+            float(pure_seq_univ_vals[idx_m])
+            if idx_m < len(pure_seq_univ_vals) and len(pure_seq_m_vals) == len(pure_seq_univ_vals)
             else float(champ_m_rec.get("delta_h_univ_cal") or 0.0)
         )
         row_d: dict[str, Any] = {
@@ -1016,11 +1016,11 @@ def _build_s3_4_cross_validation_summary(
             "delta_h_univ_cal": dh_u,
             "delta_h_spec_cal": dh_s,
             "k_spec_subset_bits": float(
-                s34_kspec_by_m[str(m_k)] if str(m_k) in s34_kspec_by_m else s34_kspec_by_m[m_k]
+                pure_seq_kspec_by_m[str(m_k)] if str(m_k) in pure_seq_kspec_by_m else pure_seq_kspec_by_m[m_k]
             ),
         }
-        if s34_kuniv is not None:
-            row_d["k_univ_knee_bits"] = float(s34_kuniv)
+        if pure_seq_kuniv is not None:
+            row_d["k_univ_knee_bits"] = float(pure_seq_kuniv)
         sat_rows.append(row_d)
 
     cv = fit_superfamily_demand_and_extrapolate(
@@ -1045,7 +1045,7 @@ def _build_s3_4_cross_validation_summary(
     }
 
 
-def compute_s3_5_calibration_and_sizing(
+def compute_panmodal_calibration_and_sizing(
     *,
     step1_receipts: Sequence[Mapping[str, Any]],
     step2_receipts: Sequence[Mapping[str, Any]],
@@ -1434,7 +1434,7 @@ def compute_s3_5_calibration_and_sizing(
     demand_extrap["m_full_source"] = m_full_source
 
     c_inf_locked = float(supply_table[locked_champion]["c_inf_per_p_total"])
-    s34_cross_val = _build_s3_4_cross_validation_summary(
+    pure_seq_cross_val = _build_pure_seq_cross_validation_summary(
         saturated_demand_anchor_doc=saturated_demand_anchor_doc,
         best_champ_m_map=best_champ_m_map,
         m_full=resolved_m_full,
@@ -1572,7 +1572,7 @@ def compute_s3_5_calibration_and_sizing(
             "pass1_online_mdl_excess": demand_extrap["pass1_online_mdl_excess"],
             "corpus_two_part_mdl_dictionary_gain": demand_extrap["corpus_two_part_mdl_dictionary_gain"],
         },
-        "s3_4_saturated_subset_cross_validation": s34_cross_val,
+        "s3_4_saturated_subset_cross_validation": pure_seq_cross_val,
         "stage3_megacorpus_tracks": megacorpus_summary,
         "wsd_bifurcation_plan_summary": dict(wsd_plan_doc) if isinstance(wsd_plan_doc, Mapping) else None,
         "eq4_single_shot_sizing": {
@@ -1586,10 +1586,10 @@ def compute_s3_5_calibration_and_sizing(
             "K_useful_full_bits": k_useful_bits,
             "K_useful_full_gbits": k_useful_bits / 1.0e9,
             "s3_4_cross_validation_K_useful_full_bits": (
-                s34_cross_val["K_useful_full_bits"] if s34_cross_val is not None else None
+                pure_seq_cross_val["K_useful_full_bits"] if pure_seq_cross_val is not None else None
             ),
             "s3_4_cross_validation_K_useful_full_gbits": (
-                s34_cross_val["K_useful_full_gbits"] if s34_cross_val is not None else None
+                pure_seq_cross_val["K_useful_full_gbits"] if pure_seq_cross_val is not None else None
             ),
             "online_delta_cal_guardrail_bits": ONLINE_DELTA_CAL_GUARDRAIL,
             "pure_sequence_b_ext_0_regime": {
@@ -1632,13 +1632,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--step1-runs-dir",
         type=Path,
-        default=DEFAULT_S3_5_ROOT / "step1_dual_pool" / "runs",
+        default=DEFAULT_PANMODAL_FLAGSHIP_ROOT / "step1_dual_pool" / "runs",
         help="Directory containing Step-1 pure_random (sat3600) & synthetic_gt_100m receipts",
     )
     p.add_argument(
         "--step2-runs-dir",
         type=Path,
-        default=DEFAULT_S3_5_ROOT / "step2_natural_subsets" / "runs",
+        default=DEFAULT_PANMODAL_FLAGSHIP_ROOT / "step2_natural_subsets" / "runs",
         help="Directory containing Step-2 natural pan-modal M500/M1000/M2000 receipts",
     )
     p.add_argument(
@@ -1662,7 +1662,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--megacorpus-index-dir",
         type=Path,
-        default=DEFAULT_S3_5_ROOT / "megacorpus_indices",
+        default=DEFAULT_PANMODAL_FLAGSHIP_ROOT / "megacorpus_indices",
         help="Directory containing track_a_zero_leakage_index.json & track_b_open_comparable_index.json",
     )
     p.add_argument("--track-a-index", type=Path, default=None, help="Explicit path to track_a_zero_leakage_index.json")
@@ -1670,7 +1670,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--output-json",
         type=Path,
-        default=DEFAULT_S3_5_ROOT / "s3_5_calibration_and_sizing.json",
+        default=DEFAULT_PANMODAL_FLAGSHIP_ROOT / "s3_5_calibration_and_sizing.json",
         help="Destination path for s3_5_calibration_and_sizing.json (+ .sha256)",
     )
     p.add_argument(
@@ -1680,7 +1680,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional explicit fallback M_full when neither index composition nor megacorpus family_id.bin is present",
     )
     p.add_argument(
-        "--s3-4-saturated-demand-json",
+        "--pure-seq-saturated-demand-json",
         type=Path,
         default=None,
         help="Optional sealed 350M E=40 saturated Step-2 superfamily demand anchor JSON for cross-validation",
@@ -1734,21 +1734,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         wsd_doc, _ = _load_verified_json_doc(eff_index_base_dir / WSD_BIFURCATION_DEFAULT_FILENAME)
 
     sat_anchor_doc: dict[str, Any] | None = None
-    default_s34_p = REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_calibration_and_sizing.json"
-    eff_s34_p = (
-        Path(args.s3_4_saturated_demand_json)
-        if args.s3_4_saturated_demand_json is not None
+    default_pure_seq_sizing_path = REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_calibration_and_sizing.json"
+    pure_seq_sizing_path = (
+        Path(args.pure_seq_saturated_demand_json)
+        if args.pure_seq_saturated_demand_json is not None
         else (
-            default_s34_p
+            default_pure_seq_sizing_path
             if Path(args.step2_runs_dir).resolve()
-            == (REPO_ROOT / DEFAULT_S3_5_ROOT / "step2_natural_subsets" / "runs").resolve()
+            == (REPO_ROOT / DEFAULT_PANMODAL_FLAGSHIP_ROOT / "step2_natural_subsets" / "runs").resolve()
             else None
         )
     )
-    if eff_s34_p is not None and eff_s34_p.is_file():
-        sat_anchor_doc, _ = _load_verified_json_doc(eff_s34_p)
+    if pure_seq_sizing_path is not None and pure_seq_sizing_path.is_file():
+        sat_anchor_doc, _ = _load_verified_json_doc(pure_seq_sizing_path)
 
-    payload = compute_s3_5_calibration_and_sizing(
+    payload = compute_panmodal_calibration_and_sizing(
         step1_receipts=step1_recs,
         step2_receipts=step2_recs,
         hetero_receipts=hetero_recs,

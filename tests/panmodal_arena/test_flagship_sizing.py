@@ -22,13 +22,13 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.panmodal_arena.build_dual_track_index import (  # noqa: E402
     main as build_dual_track_index_cli,
 )
-import scripts.panmodal_arena.compute_flagship_sizing as s35_sizing  # noqa: E402
+import scripts.panmodal_arena.compute_flagship_sizing as flagship_sizing_module  # noqa: E402
 from scripts.panmodal_arena.compute_flagship_sizing import (  # noqa: E402
     S3_5_SIZING_SCHEMA,
     compute_prequential_mdl_demand_bits,
-    compute_s3_5_calibration_and_sizing,
+    compute_panmodal_calibration_and_sizing,
     fit_prequential_mdl_superfamily_extrapolation,
-    main as compute_s3_5_sizing_cli,
+    main as compute_flagship_sizing_cli,
     resolve_natural_arm_real_tokens,
     resolve_real_m_full_from_megacorpus,
 )
@@ -122,7 +122,7 @@ def _make_helical_pdb(seq: str, *, bfactor: float = 91.0) -> bytes:
 def test_prequential_mdl_exact_closed_form_and_zero_empirical_constants() -> None:
     import ast
 
-    src_text = Path(s35_sizing.__file__).read_text(encoding="utf-8")
+    src_text = Path(flagship_sizing_module.__file__).read_text(encoding="utf-8")
     tree = ast.parse(src_text)
     numeric_constants = {
         float(node.value)
@@ -432,8 +432,8 @@ def test_live_heartbeat_staleness_helper_cli_and_cluster_watchdog(tmp_path: Path
     assert "stale_updated_utc" in rep_stale["reason"]
 
     # Fallback to file st_mtime when updated_utc is absent (e.g. S3.4 _live.json format)
-    mtime_p = tmp_path / "s34_live.json"
-    mtime_p.write_text(json.dumps({"run_id": "s34_run", "global_step": 88, "train_mode": "wsd"}), encoding="utf-8")
+    mtime_p = tmp_path / "pure_seq_live.json"
+    mtime_p.write_text(json.dumps({"run_id": "pure_seq_run", "global_step": 88, "train_mode": "wsd"}), encoding="utf-8")
     os.utime(mtime_p, (base_ts, base_ts))
     rep_mtime = check_live_heartbeat_staleness(mtime_p, max_stale_sec=900.0, now_epoch_sec=base_ts + 950.0)
     assert rep_mtime["is_stale"] is True
@@ -499,7 +499,7 @@ def test_live_heartbeat_staleness_helper_cli_and_cluster_watchdog(tmp_path: Path
 # --------------------------------------------------------------------------- #
 
 
-def test_eq3_window_pool_provenance_and_live_s3_5_prequential_mdl_sizing(tmp_path: Path) -> None:
+def test_eq3_window_pool_provenance_and_live_panmodal_prequential_mdl_sizing(tmp_path: Path) -> None:
     fam_a, fam_b = CHAMPION_ISD_CANDIDATE_FAMILIES
 
     # Build controlled pure_random sat3600 + synthetic_gt_100m + synthetic_gt_hetero + natural M500/M1000/M2000
@@ -608,8 +608,8 @@ def test_eq3_window_pool_provenance_and_live_s3_5_prequential_mdl_sizing(tmp_pat
     assert nat_arms["M2000"]["E_gen_source_pool"] == "natural_subset_M2000"
     assert nat_arms["M2000"]["W_definition"] == "eq3_dual_pool_E_mem_pure_random_over_E_gen_structured"
 
-    # 2) Verify `compute_s3_5_calibration_and_sizing` stamps Eq. (3) pool provenance across all 3 structured pools
-    sizing_doc = compute_s3_5_calibration_and_sizing(
+    # 2) Verify `compute_panmodal_calibration_and_sizing` stamps Eq. (3) pool provenance across all 3 structured pools
+    sizing_doc = compute_panmodal_calibration_and_sizing(
         step1_receipts=step1_recs,
         step2_receipts=step2_recs,
         hetero_receipts=hetero_recs,
@@ -640,26 +640,26 @@ def test_eq3_window_pool_provenance_and_live_s3_5_prequential_mdl_sizing(tmp_pat
     )
 
     # 3) Realistic end-to-end verification on actual repository Step-1/Step-2 receipts + s3_4_expanded_bundle
-    live_s35 = REPO_ROOT / "results/flagship_sizing_and_pretraining/panmodal_flagship"
+    live_panmodal_root = REPO_ROOT / "results/flagship_sizing_and_pretraining/panmodal_flagship"
     live_bundle = REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_expanded_bundle"
-    if (live_s35 / "step1_dual_pool/runs").is_dir() and (live_s35 / "step2_natural_subsets/runs").is_dir() and live_bundle.is_dir():
+    if (live_panmodal_root / "step1_dual_pool/runs").is_dir() and (live_panmodal_root / "step2_natural_subsets/runs").is_dir() and live_bundle.is_dir():
         d_m500, src_m500 = resolve_natural_arm_real_tokens("M500", natural_bundle_dir=live_bundle)
         d_m1000, _ = resolve_natural_arm_real_tokens("M1000", natural_bundle_dir=live_bundle)
         d_m2000, _ = resolve_natural_arm_real_tokens("M2000", natural_bundle_dir=live_bundle)
         assert (d_m500, d_m1000, d_m2000) == (3_131_043, 6_369_469, 12_659_061)
         assert src_m500 == "bundle_split_npz_offsets"
 
-        out_live = tmp_path / "live_s3_5_preq_sizing.json"
-        rc_live = compute_s3_5_sizing_cli(
+        out_live = tmp_path / "live_panmodal_preq_sizing.json"
+        rc_live = compute_flagship_sizing_cli(
             [
                 "--step1-runs-dir",
-                str(live_s35 / "step1_dual_pool/runs"),
+                str(live_panmodal_root / "step1_dual_pool/runs"),
                 "--step2-runs-dir",
-                str(live_s35 / "step2_natural_subsets/runs"),
+                str(live_panmodal_root / "step2_natural_subsets/runs"),
                 "--natural-bundle-dir",
                 str(live_bundle),
                 "--megacorpus-index-dir",
-                str(live_s35 / "megacorpus_indices"),
+                str(live_panmodal_root / "megacorpus_indices"),
                 "--output-json",
                 str(out_live),
                 "--n-bootstrap",
