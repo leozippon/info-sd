@@ -295,6 +295,7 @@ def test_ar_and_random_pool_runs_complete_with_their_own_readouts(tmp_path: Path
     receipt = knee.execute_knee_run(pool, tmp_path / "out", device="cpu")
     last = receipt["trajectory"][-1]
     assert receipt["corpus"]["realized_d_tokens"] == 8 * knee.RANDOM_POOL_SEQ_LEN
+    assert receipt["optimizer_meta"]["steps_per_epoch"] == math.ceil(8 / 4)  # the rule the supply clock counts steps by
     expected = receipt["corpus"]["realized_d_tokens"] * max(0.0, LOG2_20 - last["L_T"]) / receipt["parameter_counts"]["n_params_total"]
     assert last["c_tot_t"] == pytest.approx(expected) and last["c_tot_t"] >= 0.0
     with pytest.raises(RuntimeError, match="world_size"):
@@ -579,9 +580,13 @@ def test_queue_rebuild_adds_specs_drops_them_on_request_and_never_alters_one(tmp
         knee.write_knee_queue(altered, queue_json, design=design, drop_specs=True)
     assert queue_json.read_bytes() == before
 
-    for broken in ({"wave_order": design["wave_order"][:-1]}, {"replication": [{**design["replication"][0], "m_superfamilies": 1024}]}):
+    for broken in (
+        {"wave_order": design["wave_order"][:-1]},
+        {"replication": [{**design["replication"][0], "m_superfamilies": 1024}]},
+        {"supply_clock": {**design["supply_clock"], "reference_set": "uncited"}},
+    ):
         (tmp_path / "design.json").write_text(json.dumps({**design, **broken}), encoding="utf-8")
-        with pytest.raises(ValueError, match="wave_order|replication entry"):
+        with pytest.raises(ValueError, match="wave_order|replication entry|reference_set"):
             knee.load_knee_design(tmp_path / "design.json")
 
 
@@ -885,14 +890,16 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
         }  # fmt: skip
         (root / "reference_runs").mkdir(parents=True, exist_ok=True)
         (root / "reference_runs" / f"ref{i}.json").write_text(json.dumps(reference), encoding="utf-8")
+    design = knee.load_knee_design()
     design = {
-        **knee.load_knee_design(),
+        **design,
         "mlm_reference_runs_dir": "reference_runs",
         "prior_supply_receipts": {
             "root": "prior",
             "optimizer_when_unrecorded": "adamw",
             "sets": {"toy": {"ar": "ar.json", "mlm_15": "mlm.json", "mdm": "absent.json"}},
         },
+        "supply_clock": {**design["supply_clock"], "reference_set": "toy"},
     }
     (tmp_path / "design.json").write_text(json.dumps(design), encoding="utf-8")
     argv = ["--design-json", str(tmp_path / "design.json"), "analyze", "--out-dir", str(out), "--receipts-root", str(root)]
@@ -1005,6 +1012,87 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     assert "shared-shape fit of ar, mlm_15, mdm" in reading and "no knee ratio is read." in reading
     assert "The shapes differ: the shared shape costs an excess mean square of" in reading and "read the separate bend centres" in reading
     assert "epoch 60, elbow: knees (ar 3.97M" in reading and "(smooth curvature: these elbows follow the grid centre)" in reading
+
+
+def test_supply_clock_states_both_clocks_before_the_pool_and_reads_it_against_them(tmp_path: Path) -> None:
+    """A world in which supply follows optimizer steps: `c = 0.2 ln(steps / 1250)` once past 1,250 steps.
+
+    The reference receipt runs 25 steps per epoch, the 8M pool 98 and the 2M pool 25. A 2,000-step warmup
+    delays the 2M pool by 70 epochs.
+    """
+    def _c(steps: float) -> float:
+        return 0.2 * max(0.0, math.log(steps / 1250.0))
+
+    root, out = tmp_path / "checkout", tmp_path / "sweep"
+    (root / "prior").mkdir(parents=True)
+    evaluations = [{"epoch": e, "global_step": 25 * e, "bits_per_total_param": _c(25 * e)} for e in (10, 50, 100, 200, 400)]
+    evaluations.append({"epoch": 500, "global_step": 12_500, "bits_per_total_param": 0.9})  # after the cooldown: not this sweep's schedule
+    reference = {
+        "n_params_total": 8_000_000, "epoch_done": 500, "multiplier": 2.0, "lr_schedule": "wsd", "optimizer": "muon",
+        "warmup_steps": 2000, "batch_size_global": 2048, "cooldown_trigger_epoch": 400,
+        "final_eval": {"bits_per_total_param": 0.9, "bits_per_non_emb_param": 0.9}, "evaluations": evaluations,
+    }  # fmt: skip
+    (root / "prior" / "mlm.json").write_text(json.dumps(reference), encoding="utf-8")
+    design = knee.load_knee_design()
+    design = {
+        **design,
+        "prior_supply_receipts": {"root": "prior", "optimizer_when_unrecorded": "adamw", "sets": {"toy": {"mlm_15": "mlm.json"}}},
+        "supply_clock": {**design["supply_clock"], "reference_set": "toy"},
+    }
+
+    def _analysis() -> dict:
+        return knee.analyze_knee_sweep(out, design=design, receipts_root=root, bootstrap_draws=50)
+
+    # Before any pool receipt: both predictions, the epoch from which they differ, and the readings stated in advance.
+    block = _analysis()["supply_clock"]
+    assert block["steps_per_epoch"] == {"8m": 98, "2m": 25} and block["stated_before_the_pool_ran"] == design["supply_clock"]["stated_before_the_pool_ran"]
+    clock = block["objectives"]["mlm_15"]
+    assert clock["reference"]["steps_per_epoch"] == 25.0 and clock["separating_epoch"] == 25 and clock["measured"] == {}
+    assert clock["predicted"]["14"] == pytest.approx({"passes": 0.0, "steps": _c(98 * 14)})  # 0.02 bits/param apart: not yet
+    assert clock["predicted"]["60"] == pytest.approx({"passes": _c(25 * 60), "steps": _c(98 * 60)})
+    assert clock["predicted"]["150"] == {"passes": pytest.approx(_c(25 * 150)), "steps": None}  # past the receipt's cooldown
+    assert block["objectives"]["ar"] == {
+        "reference": None, "predicted": {}, "separating_epoch": None, "measured": {}, "against_step_matched_pool": {}, "warmup_control": None,
+    }  # fmt: skip
+
+    def _pool(run_id: str, scale_id: str, seed: int, warmup: int, epochs: tuple[int, ...], steps_per_epoch: int, delay: int = 0) -> None:
+        doc = {
+            "schema": knee.RUN_RECEIPT_SCHEMA, "status": "complete", "run_id": run_id,
+            "run_spec": {"objective": "mlm_15", "scale_id": scale_id, "seed": seed, "warmup_steps": warmup},
+            "corpus": {"kind": knee.CORPUS_RANDOM_POOL, "realized_d_tokens": 3_200_000},
+            "parameter_counts": {"n_params_total": 2_000_000},
+            "trajectory": [{"epoch": e, "c_tot_t": _c(steps_per_epoch * max(e - delay, 1)), "c_core_t": 0.0, "L_T": 4.0} for e in epochs],
+        }  # fmt: skip
+        knee.write_json_with_sha256(out / "runs" / f"{run_id}.json", doc)
+
+    first_corpus, nested = tuple(design["trajectory_epochs"]), tuple(design["nested_corpus"]["trajectory_epochs"])
+    _pool("knee_random_pool_mlm_15_8m_seed1", "8m", 1, 250, first_corpus, 98)
+    _pool("knee_random_pool_mlm_15_2m_seed1", "2m", 1, 250, first_corpus, 25)
+    _pool("knee_random_pool_mlm_15_2m_seed2", "2m", 2, 250, nested, 25)
+    _pool("knee_random_pool_mlm_15_2m_warmup2000_seed2", "2m", 2, 2000, nested, 25, delay=70)
+    result = _analysis()
+    clock = result["supply_clock"]["objectives"]["mlm_15"]
+    assert clock["predicted"] == block["objectives"]["mlm_15"]["predicted"]  # the receipts do not move what was predicted
+    assert {e: m["nearer"] for e, m in clock["measured"].items() if int(e) >= 25} == {"25": "steps", "40": "steps", "60": "steps", "80": "steps", "100": "steps", "150": None}
+    assert clock["measured"]["60"]["c_tot"] == pytest.approx(_c(98 * 60))
+    # Inside the sweep: the 8M pool at epoch 60 holds what the 2M pool holds at its epoch 240, not at its epoch 60.
+    matched = clock["against_step_matched_pool"]
+    assert matched["60"] == pytest.approx({"measured": _c(5880), "passes": _c(1500), "steps": _c(6000), "steps_at_epoch": 240, "nearer": "steps"})
+    assert matched["80"]["steps"] is None and matched["80"]["nearer"] is None  # the 2M pool has no readout at that step
+    assert result["supply"]["random_pool"]["mlm_15"]["2m"]["n_runs_by_epoch"]["150"] == 2  # the control is no supply source
+    assert result["supply"]["random_pool"]["mlm_15"]["2m"]["n_runs_by_epoch"]["600"] == 1
+    control = clock["warmup_control"]
+    assert (control["scale_id"], control["seed"]) == ("2m", 2) and control["onset_epoch"] == {"250": 80, "2000": 150, "reference": 100}
+    reading = "\n".join(result["reading"])
+    assert "Stated on 2026-12-10, before the pool ran." in reading and "  If it follows steps: the 8M pool holds" in reading
+    assert "mlm_15, 8m pool at 98 steps per epoch against toy at 25 (batch 2048, 2000 warmup steps)" in reading
+    assert "60: 0.036 / 0.310" in reading and "150: 0.220 / beyond the receipt; they differ by 0.05 bits/param from epoch 25." in reading
+    assert "60: 0.310 (steps)" in reading and "nearer steps at 5 and nearer passes at 0 of the 5 readouts since the clocks separate." in reading
+    assert (
+        "mlm_15, 8m pool at epoch 60: 0.310 against the 2m pool's 0.036 at the same epoch and 0.314 at the same optimizer step "
+        "(its epoch 240): nearer steps."
+    ) in reading
+    assert "mlm_15, 2m pool, a warmup of 250 against 2000 steps: reaches 0.05 bits/param at epoch 80 against epoch 150; the reference receipt at epoch 100." in reading
 
 
 def test_objective_knee_ratios_are_averaged_over_corpora_and_their_difference_is_tested() -> None:

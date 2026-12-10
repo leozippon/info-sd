@@ -57,6 +57,19 @@
     "eval_draws": 16
   },
   "random_pool": {"scales": ["8m", "2m"], "tokens_per_param": 1.6, "nested_horizon_scales": ["2m"], "warmup_control_steps": 2000},
+  "supply_clock": {
+    "scale": "8m",
+    "step_matched_scale": "2m",
+    "reference_set": "muon_8m_pool_2x",
+    "separation_bits_per_param": 0.05,
+    "stated_before_the_pool_ran": {
+      "date": "2026-12-10",
+      "evidence": "On the 12M corpus (119 optimizer steps per epoch) AR's held-out reusable gain is highest at the smallest capacity run, 0.05M, from epoch 40 on, and MLM-15%'s still rises to the largest capacity read at epoch 60, 35M: knees at least 700-fold apart unless the low-capacity AR runs put AR's knee far below 0.05M. MLM-15% at 2M holds 0.23 bits per parameter about its training set at epoch 100. The earlier random-pool receipts (25 to 51 steps per epoch) give MLM-15% 0.004 bits per parameter at their epoch 100 and 0.36 at the optimizer step this sweep reaches by then.",
+      "if_steps": "the 8M pool holds at epoch e what the earlier receipts and the 2M pool hold at the same optimizer step. Random-pool supply then agrees with the memorization of natural data, the AR to MLM-15% supply ratio at epochs 60 to 100 is 5 to 10, and a knee ratio of 700 or more is not explained by it: alignment of the objectives on eta = c(t) P / K_reuse fails at this scale.",
+      "if_passes": "the 8M pool holds at epoch e what the earlier receipts and the 2M pool hold at the same epoch, nothing for the masked objectives before about epoch 100. Alignment on c(t) P then survives the knees read so far, but MLM-15% memorizes natural data about fifty-fold ahead of its random-pool supply: the random pool is not a supply measure for the masked objectives, and the in-sweep estimate has to carry the alignment claim alone.",
+      "warmup_control": "the earlier receipts warmed up for 2,000 steps, 77 to 80 of their epochs for the masked objectives. If the 2M pool under that warmup starts to memorize as late as they did and under the sweep's 250 steps much earlier, their late onset is their warmup, their epoch axis predicts nothing for this sweep, and the clock is read from the 8M pool against the 2M pool alone."
+    }
+  },
   "mlm_reference_runs_dir": "results/prospective_validation/demand_diversity_matrix/calibration_runs",
   "prior_supply_receipts": {
     "root": "results/supply_calibration/objective_capacity_window",

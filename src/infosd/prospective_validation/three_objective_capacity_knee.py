@@ -221,6 +221,12 @@ def nested_corpus_dir(bundle_dir: Path | str, nested_d_tokens: int) -> Path:
 # --------------------------------------------------------------------------- #
 
 
+def random_pool_tokens(design: Mapping[str, Any], scale_id: str) -> int:
+    """Tokens of the random pool of one capacity: `tokens_per_param` per target parameter, in whole sequences."""
+    n_sequences = round(float(design["random_pool"]["tokens_per_param"]) * parse_nominal_params(scale_id)[1] / RANDOM_POOL_SEQ_LEN)
+    return max(1, int(n_sequences)) * RANDOM_POOL_SEQ_LEN
+
+
 def load_knee_design(design_json: Path | str | None = None) -> dict[str, Any]:
     """Load the sweep design (the one source of grids, seeds, horizons and cited supply receipts)."""
     path = Path(design_json) if design_json is not None else CODE_ROOT / DESIGN_REL_PATH
@@ -237,6 +243,8 @@ def load_knee_design(design_json: Path | str | None = None) -> dict[str, Any]:
     order = [str(w) for w in design["wave_order"]]
     if sorted(order) != sorted(WAVES):
         raise ValueError(f"{path}: wave_order {order} must name each of {WAVES} once")
+    if design["supply_clock"]["reference_set"] not in design["prior_supply_receipts"]["sets"]:
+        raise ValueError(f"{path}: supply_clock reference_set {design['supply_clock']['reference_set']!r} is not a cited set")
     return design
 
 
@@ -423,18 +431,14 @@ def build_knee_queue(
         nested_horizon: bool = False,
         warmup_control_steps: int | None = None,
     ) -> list[KneeRunSpec]:
-        specs = []
-        for scale_id in scales:
-            _, target = parse_nominal_params(scale_id)
-            pool_tokens = max(1, int(round(float(pool["tokens_per_param"]) * target / RANDOM_POOL_SEQ_LEN))) * RANDOM_POOL_SEQ_LEN
-            specs += [
-                _spec(
-                    wave, CORPUS_RANDOM_POOL, objective, str(scale_id), seed, 0, pool_tokens, config_id,
-                    nested_horizon=nested_horizon, warmup_control_steps=warmup_control_steps,
-                )
-                for objective in pool_objectives
-            ]
-        return specs
+        return [
+            _spec(
+                wave, CORPUS_RANDOM_POOL, objective, str(scale_id), seed, 0, random_pool_tokens(design, scale_id), config_id,
+                nested_horizon=nested_horizon, warmup_control_steps=warmup_control_steps,
+            )
+            for scale_id in scales
+            for objective in pool_objectives
+        ]
 
     m = int(m_superfamilies)
     core = {o: [str(s) for s in design["core_scales"]] + extra_low.get(o, []) for o in objectives}
@@ -1712,6 +1716,8 @@ ELBOW_GRID_POINTS: int = 200
 # grid and widths from a kink (0.05 e-folds of `P`) to twice the grid's span (constant curvature across the
 # grid, as on a parabola), then polished.
 SMOOTH_HINGE_MIN_CAPACITIES: int = 6
+# Two random pools are read at the same optimizer step when their step counts agree within this log ratio.
+STEP_MATCH_TOLERANCE: float = 0.05
 SMOOTH_HINGE_CENTERS: int = 80
 SMOOTH_HINGE_WIDTHS: int = 16
 SMOOTH_HINGE_MIN_WIDTH: float = 0.05
@@ -2256,7 +2262,8 @@ def load_knee_receipts(out_dir: Path | str) -> list[dict[str, Any]]:
 def load_prior_supply_receipts(design: Mapping[str, Any], receipts_root: Path | str) -> dict[str, dict[str, Any]]:
     """Source (i): the earlier study's random-pool receipts cited by the design, read as they are.
 
-    Per set and objective: file, optimizer, schedule, size, final `c_tot` / `c_core` (bits per total /
+    Per set and objective: file, optimizer, schedule (with its warmup, batch, optimizer steps per epoch and
+    the epoch its cooldown starts, where recorded), size, final `c_tot` / `c_core` (bits per total /
     non-embedding parameter) and `c_tot` at every epoch the receipt evaluated. A missing file is reported
     as `available: false`.
     """
@@ -2270,12 +2277,19 @@ def load_prior_supply_receipts(design: Mapping[str, Any], receipts_root: Path | 
             entry: dict[str, Any] = {"path": rel_path, "available": path.is_file()}
             if entry["available"]:
                 doc = json.loads(path.read_text(encoding="utf-8"))
+                last = doc["evaluations"][-1]
                 entry.update(
                     {
                         "sha256": sha256_file(path),
                         "optimizer": doc.get("optimizer", block["optimizer_when_unrecorded"]),
                         "optimizer_recorded_in_receipt": "optimizer" in doc,
                         "lr_schedule": doc.get("lr_schedule"),
+                        "warmup_steps": doc.get("warmup_steps"),
+                        "batch_size_global": doc.get("batch_size_global"),
+                        "cooldown_trigger_epoch": doc.get("cooldown_trigger_epoch"),
+                        "steps_per_epoch": (
+                            float(last["global_step"]) / float(last["epoch"]) if "global_step" in last else None
+                        ),
                         "n_params_total": int(doc["n_params_total"]),
                         "pool_multiplier": doc.get("multiplier"),
                         "epochs": int(doc["epoch_done"]),
@@ -2442,6 +2456,186 @@ def _supply_sources(
             if scale_id in by_scale and key in by_scale[scale_id]["c_tot_by_epoch"]
         }
     return {name: values for name, values in sources.items() if values}
+
+
+def _reference_supply_at(entry: Mapping[str, Any], epoch: float) -> float | None:
+    """An earlier receipt's `c_tot` at an epoch of its own, whole or not: linear in log epoch between its readouts
+    up to its cooldown, proportional to the epoch before the first, and None past the last (not extrapolated)."""
+    cooldown = entry["cooldown_trigger_epoch"]
+    points = sorted((int(e), c) for e, c in entry["c_tot_by_epoch"].items() if cooldown is None or int(e) <= int(cooldown))
+    epochs, values = [e for e, _ in points], [c for _, c in points]
+    if epoch > epochs[-1]:
+        return None
+    if epoch <= epochs[0]:
+        return float(values[0] * epoch / epochs[0])
+    return float(np.interp(math.log(epoch), np.log(epochs), values))
+
+
+def _nearer_clock(measured: float, by_clock: Mapping[str, float | None]) -> str | None:
+    """The clock whose value lies nearer the measured one in bits/param; None without both or on a tie."""
+    if None in by_clock.values() or len(set(by_clock.values())) < 2:
+        return None
+    return min(by_clock, key=lambda clock: abs(measured - by_clock[clock]))
+
+
+def _supply_clock(
+    design: Mapping[str, Any],
+    prior: Mapping[str, Mapping[str, Any]],
+    pool: Mapping[str, Mapping[str, Any]],
+    pool_receipts: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Whether random-pool supply follows passes over the pool or optimizer steps, with both predictions stated.
+
+    The earlier receipts all ran 25 to 51 optimizer steps per epoch, so they cannot tell a supply that grows
+    with passes from one that grows with steps. The design's clock pool (`supply_clock.scale`) takes more steps
+    per epoch on a pool of the reference receipts' size. Per objective and readout epoch `e` of that pool:
+
+    - `predicted`: the reference receipt's `c_tot` at its epoch `e` (`passes`) and at the optimizer step the
+      pool has reached, its epoch `e * steps_per_epoch / reference steps_per_epoch` (`steps`); available with
+      the reference receipts alone, before any run of this sweep. `separating_epoch` is the first readout at
+      which the two differ by `separation_bits_per_param`.
+    - `measured`: the pool's `c_tot` (`_random_pool_supply`) and the clock it lies nearer.
+    - `against_step_matched_pool`: the same test inside this sweep, free of the reference receipts' schedule.
+      The step-matched pool is smaller at the same tokens per parameter, batch and warmup steps, so it takes
+      fewer steps per epoch; the clock pool at epoch `e` is set beside it at epoch `e` (`passes`) and at the
+      readout within `STEP_MATCH_TOLERANCE` of the same optimizer step (`steps`).
+    - `warmup_control`: the pair of runs that differ only in their warmup, the sweep's against the reference
+      receipts', with the first readout at which each, and the reference receipt, reaches
+      `separation_bits_per_param` (`onset_epoch`).
+
+    `stated_before_the_pool_ran` is the design's text, written before any pool receipt existed.
+    """
+    clock = design["supply_clock"]
+    scale, matched_scale = str(clock["scale"]), str(clock["step_matched_scale"])
+    margin = float(clock["separation_bits_per_param"])
+    batch, sweep_warmup = int(design["training"]["global_batch_size"]), int(design["training"]["warmup_steps"])
+    steps = {s: math.ceil(random_pool_tokens(design, s) / RANDOM_POOL_SEQ_LEN / batch) for s in (scale, matched_scale)}
+    reference = prior[str(clock["reference_set"])]
+    control_warmup = int(design["random_pool"]["warmup_control_steps"])
+    runs = {
+        (r["run_spec"]["objective"], r["run_spec"]["scale_id"], int(r["run_spec"]["seed"]), int(r["run_spec"]["warmup_steps"])): r
+        for r in pool_receipts
+    }
+
+    def _onset(curve: Mapping[str, float]) -> int | None:
+        return next((e for e in sorted(int(x) for x in curve) if curve[str(e)] >= margin), None)
+
+    objectives: dict[str, Any] = {}
+    for objective in (str(o) for o in design["objectives"]):
+        ref = reference.get(objective, {"available": False})
+        timed = ref["available"] and ref["steps_per_epoch"] is not None
+        predicted = {
+            str(e): {
+                "passes": _reference_supply_at(ref, e),
+                "steps": _reference_supply_at(ref, e * steps[scale] / ref["steps_per_epoch"]),
+            }
+            for e in (_horizon(design, objective, parse_nominal_params(scale)[1])[1] if timed else ())
+        }
+        by_scale = pool.get(objective, {})
+        measured = by_scale.get(scale, {}).get("c_tot_by_epoch", {})
+        matched = by_scale.get(matched_scale, {}).get("c_tot_by_epoch", {})
+        in_sweep: dict[str, Any] = {}
+        for e, c in measured.items():
+            same_step = min(matched, key=lambda x: abs(math.log(int(x) * steps[matched_scale] / (int(e) * steps[scale]))), default=None)
+            if same_step is not None and abs(math.log(int(same_step) * steps[matched_scale] / (int(e) * steps[scale]))) > STEP_MATCH_TOLERANCE:
+                same_step = None
+            by_clock = {"passes": matched.get(e), "steps": matched[same_step] if same_step is not None else None}
+            if any(v is not None for v in by_clock.values()):
+                in_sweep[e] = {
+                    "measured": c,
+                    **by_clock,
+                    "steps_at_epoch": int(same_step) if same_step is not None else None,
+                    "nearer": _nearer_clock(c, by_clock),
+                }
+        control = next(
+            (
+                {"scale_id": s, "seed": seed, "c_tot_by_epoch": {str(w): {str(p["epoch"]): float(p["c_tot_t"]) for p in runs[o, s, seed, w]["trajectory"]} for w in (sweep_warmup, control_warmup)}}
+                for (o, s, seed, w) in runs
+                if o == objective and w == control_warmup and (o, s, seed, sweep_warmup) in runs
+            ),
+            None,
+        )
+        if control is not None:
+            control["onset_epoch"] = {
+                **{w: _onset(curve) for w, curve in control["c_tot_by_epoch"].items()},
+                "reference": _onset(ref["c_tot_by_epoch"]) if ref["available"] else None,
+            }
+        objectives[objective] = {
+            "reference": (
+                {k: ref[k] for k in ("path", "steps_per_epoch", "warmup_steps", "batch_size_global", "n_params_total")} if ref["available"] else None
+            ),
+            "predicted": predicted,
+            "separating_epoch": next(
+                (int(e) for e, p in predicted.items() if None not in p.values() and abs(p["steps"] - p["passes"]) >= margin), None
+            ),
+            "measured": {e: {"c_tot": c, "nearer": _nearer_clock(c, predicted[e]) if e in predicted else None} for e, c in measured.items()},
+            "against_step_matched_pool": in_sweep,
+            "warmup_control": control,
+        }
+    return {
+        "scale_id": scale,
+        "step_matched_scale_id": matched_scale,
+        "steps_per_epoch": steps,
+        "global_batch_size": batch,
+        "warmup_steps": sweep_warmup,
+        "warmup_control_steps": control_warmup,
+        "reference_set": str(clock["reference_set"]),
+        "separation_bits_per_param": margin,
+        "stated_before_the_pool_ran": dict(clock["stated_before_the_pool_ran"]),
+        "objectives": objectives,
+    }
+
+
+def _supply_clock_reading(block: Mapping[str, Any]) -> list[str]:
+    stated, scale, matched_scale = block["stated_before_the_pool_ran"], block["scale_id"], block["step_matched_scale_id"]
+    lines = [
+        f"Supply clock: does random-pool supply follow passes over the pool or optimizer steps? Stated on {stated['date']}, "
+        f"before the pool ran. {stated['evidence']}",
+        f"  If it follows steps: {stated['if_steps']}",
+        f"  If it follows passes: {stated['if_passes']}",
+        f"  Warmup control: {stated['warmup_control']}",
+    ]
+    for objective, entry in block["objectives"].items():
+        if entry["predicted"]:
+            ref = entry["reference"]
+            table = ", ".join(
+                f"{e}: " + " / ".join("beyond the receipt" if p[clock] is None else f"{p[clock]:.3f}" for clock in ("passes", "steps"))
+                for e, p in entry["predicted"].items()
+            )
+            separating = entry["separating_epoch"]
+            lines.append(
+                f"  {objective}, {scale} pool at {block['steps_per_epoch'][scale]} steps per epoch against {block['reference_set']} at "
+                f"{ref['steps_per_epoch']:.0f} (batch {ref['batch_size_global']}, {ref['warmup_steps']} warmup steps): predicted bits/param "
+                f"by epoch, passes / steps: {table}; "
+                + (
+                    f"they differ by {block['separation_bits_per_param']} bits/param from epoch {separating}."
+                    if separating is not None
+                    else f"they never differ by {block['separation_bits_per_param']} bits/param."
+                )
+            )
+        read = {e: m for e, m in entry["measured"].items() if m["nearer"] is not None and entry["separating_epoch"] is not None and int(e) >= entry["separating_epoch"]}
+        if entry["measured"]:
+            shown = ", ".join(f"{e}: {m['c_tot']:.3f}" + (f" ({m['nearer']})" if e in read else "") for e, m in entry["measured"].items())
+            count = {clock: sum(m["nearer"] == clock for m in read.values()) for clock in ("passes", "steps")}
+            lines.append(
+                f"  {objective}, measured: {shown}"
+                + (f"; nearer steps at {count['steps']} and nearer passes at {count['passes']} of the {len(read)} readouts since the clocks separate." if read else ".")
+            )
+        for e, row in entry["against_step_matched_pool"].items():
+            if row["nearer"] is not None:
+                lines.append(
+                    f"  {objective}, {scale} pool at epoch {e}: {row['measured']:.3f} against the {matched_scale} pool's {row['passes']:.3f} at the "
+                    f"same epoch and {row['steps']:.3f} at the same optimizer step (its epoch {row['steps_at_epoch']}): nearer {row['nearer']}."
+                )
+        control = entry["warmup_control"]
+        if control is not None:
+            onset = {k: (f"epoch {e}" if e is not None else "not yet") for k, e in control["onset_epoch"].items()}
+            own, other = (str(block[k]) for k in ("warmup_steps", "warmup_control_steps"))
+            lines.append(
+                f"  {objective}, {control['scale_id']} pool, a warmup of {own} against {other} steps: reaches "
+                f"{block['separation_bits_per_param']} bits/param at {onset[own]} against {onset[other]}; the reference receipt at {onset['reference']}."
+            )
+    return lines
 
 
 def _alignment(
@@ -3333,6 +3527,7 @@ def _reading(result: Mapping[str, Any]) -> list[str]:
         "(bend centre, half slope, shared-shape fit) exist. Measured over predicted is the knee ratio on the eta "
         "axis, where InfoSD predicts x1."
     ]
+    lines.extend(_supply_clock_reading(result["supply_clock"]))
     for corpus_key, corpus in result["corpora"].items():
         for objective, block in corpus["objectives"].items():
             usable = [e for e, k in block["knees"].items() if k["interior_maximum"] is not None]
@@ -3452,7 +3647,7 @@ def analyze_knee_sweep(
     the two regimes (elbows before the first epoch with an interior maximum, maxima from then on);
     `E_gen`, `E_mem`, `W` and the trajectory turnover per capacity. Supply constants from three sources:
     (i) the earlier random-pool receipts under `receipts_root`, (ii) in-sweep, (iii) this trainer's
-    random-pool runs. In-sweep, `D [H_ref - L_T]_+ / P` is reported for two references. With
+    random-pool runs, which `supply_clock` also reads against (i) under two clocks (`_supply_clock`). In-sweep, `D [H_ref - L_T]_+ / P` is reported for two references. With
     `H_ref = log2(20)` (`saved_traffic_bits_per_param`) it is not a supply constant: a reusable bit is cashed
     in on many residues, so it grows without bound as `P` shrinks. With `H_ref = L_H_cal`
     (`individual_bits_per_param`; `L_T` is the uncalibrated loss the model achieves on its training set,
@@ -3476,7 +3671,8 @@ def analyze_knee_sweep(
     }
     receipts = by_configuration["configuration_a"]
     warmup_steps = int(design["training"]["warmup_steps"])
-    pool = _random_pool_supply([r for r in receipts if r["corpus"]["kind"] == CORPUS_RANDOM_POOL], warmup_steps=warmup_steps)
+    pool_receipts = [r for r in receipts if r["corpus"]["kind"] == CORPUS_RANDOM_POOL]
+    pool = _random_pool_supply(pool_receipts, warmup_steps=warmup_steps)
     sizing_json = root / PUBLISHED_SIZING_REL_PATH
     published = load_published_demand_prior(sizing_json) if sizing_json.is_file() else None
     reference_dir = root / str(design["mlm_reference_runs_dir"])
@@ -3651,6 +3847,7 @@ def analyze_knee_sweep(
             ),
         },
         "supply": {"prior_receipts": prior, "random_pool": pool},
+        "supply_clock": _supply_clock(design, prior, pool, pool_receipts),
         "corpora": corpora,
         "objective_knee_ratios_across_corpora": _objective_knee_ratios_across_corpora(corpora),
         "cross_corpus": _cross_corpus(corpora, natural, n_draws=int(bootstrap_draws), rng=rng),
