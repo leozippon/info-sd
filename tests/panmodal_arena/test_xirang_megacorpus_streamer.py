@@ -1039,6 +1039,8 @@ def test_hub_work_queue_lease_is_exclusive_and_expired_leases_are_reclaimed(tmp_
     second = hub.pop_task("w1")
     assert first is not None and second is not None
     assert [first["task_id"], second["task_id"]] == ["task_high", "task_low"]
+    again = hub.pop_task("w0")  # w0 pops only when idle: a lease it took a moment ago is a pop whose response it lost
+    assert again is not None and again["lease_token"] == first["lease_token"]
     assert hub.pop_task("w2") is None  # a leased task is never handed out twice
     assert not hub.ack_task("task_high", "wrong-token", {"ok": True})
     assert hub.renew_lease("task_high", first["lease_token"])

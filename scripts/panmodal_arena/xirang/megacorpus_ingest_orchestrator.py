@@ -212,7 +212,8 @@ def cmd_retire_legacy_queue(args: argparse.Namespace) -> None:
 def cmd_requeue_failed(args: argparse.Namespace) -> None:
     """Return failed tasks to pending after their root cause is fixed; each failure is kept in a ledger."""
     q, pat = args.megacorpus_root / "_work_queue", re.compile(args.task_regex)
-    runtime_fields = ("ack", "claimed_by", "claimed_utc", "completed_utc", "lease_token", "lease_expires_unix", "n_claims")
+    runtime_fields = ("ack", "claimed_by", "claimed_utc", "claimed_unix", "completed_utc", "lease_token",
+                      "lease_expires_unix", "n_claims")
     n = 0
     for p in sorted((q / "failed").glob("*.json")):
         if not pat.fullmatch(p.stem):

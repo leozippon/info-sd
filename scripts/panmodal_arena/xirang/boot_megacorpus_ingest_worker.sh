@@ -46,12 +46,21 @@ code_dir() {  # code_dir <bundle_rel>: unpack a code bundle once, atomically, an
   fi
   echo "$dir"
 }
+retry() {  # retry <what> <cmd...>: a hub too busy to serve a bundle is retried every 60 s for 30 min, then fatal
+  local waited=0
+  until "${@:2}"; do
+    [ "$waited" -lt 1800 ] || { echo "$1 failed for ${waited} s; giving up" >&2; return 1; }
+    echo "$1 failed; retrying in 60 s" >&2
+    sleep 60; waited=$(( waited + 60 ))
+  done
+}
+code_now() { code_dir "$(hub_get "$POINTER")" > /dev/null; }
 POINTER="${CODE_BUNDLE}.current"
 mkdir -p "$ROOT/code"
-fetch "_bundles/pydeps_cp311.tar" "$ROOT/deps" || exit 1
-fetch "$SHIELD_BUNDLE" "$ROOT/shield" || exit 1
+retry "fetch _bundles/pydeps_cp311.tar" fetch "_bundles/pydeps_cp311.tar" "$ROOT/deps" || exit 1
+retry "fetch $SHIELD_BUNDLE" fetch "$SHIELD_BUNDLE" "$ROOT/shield" || exit 1
 chmod +x "$ROOT/shield/bin/diamond" "$ROOT/shield/bin/foldseek"
-code_dir "$(hub_get "$POINTER")" > /dev/null || { echo "no code bundle behind $POINTER" >&2; exit 1; }
+retry "code bundle behind $POINTER" code_now || exit 1
 
 WRAP=()
 if [ -n "${MEGACORPUS_CPUS:-}" ]; then WRAP+=(taskset -c "$MEGACORPUS_CPUS" nice -n 19 ionice -c3); fi

@@ -4,8 +4,10 @@
 #   bash megacorpus_ingest_sidecar.sh <n_workers> [cpu_list=16-95] [job_label=$(hostname)]
 # It returns at once and always exits 0; training is never waited on or touched. Everything runs detached in its own
 # session (a boot script's `wait` does not wait for it) and dies with the pod. Nothing happens unless
-# MEGACORPUS_HUB_URL and MEGACORPUS_HUB_TOKEN are set and the hub answers within 10 s. Log:
-# /var/tmp/megacorpus_sidecar/sidecar.log. Workers are named sc-<job_label>-<random><s|q>-<k> on the hub.
+# MEGACORPUS_HUB_URL and MEGACORPUS_HUB_TOKEN are set and the hub serves the code-bundle pointer; a hub too busy to
+# answer (GPU jobs moving checkpoints through the same network) is retried every 30 s for MEGACORPUS_HUB_WAIT_SEC
+# (default 1800) before the sidecar gives up. Log: MEGACORPUS_SIDECAR_LOG (default
+# /var/tmp/megacorpus_sidecar/sidecar.log). Workers are named sc-<job_label>-<random><h|s|q>-<k> on the hub.
 #
 # At most MEGACORPUS_MAX_WORKERS (default 18, i.e. 72 of the pod-wide CPU quota) workers run, whatever is requested.
 # Every sidecar process has oom_score_adj 1000, so under memory pressure the kernel kills it before training.
@@ -29,8 +31,8 @@ N="${1:-0}"
 CPUS="${2:-16-95}"
 LABEL="$(printf '%s' "${3:-$(hostname)}" | tr -c 'a-zA-Z0-9-' '-' | cut -c1-48)"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOG_DIR=/var/tmp/megacorpus_sidecar
-mkdir -p "$LOG_DIR" 2>/dev/null || exit 0
+LOG="${MEGACORPUS_SIDECAR_LOG:-/var/tmp/megacorpus_sidecar/sidecar.log}"
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || exit 0
 setsid bash -c '
   N=$1 CPUS=$2 LABEL=$3 HERE=$4
   log() { echo "[$(date -u +%FT%TZ)] [megacorpus-sidecar] $*"; }
@@ -39,11 +41,15 @@ setsid bash -c '
   max_workers="${MEGACORPUS_MAX_WORKERS:-18}"
   N=$(( N < max_workers ? N : max_workers ))
   if [ -z "${MEGACORPUS_HUB_URL:-}" ] || [ -z "${MEGACORPUS_HUB_TOKEN:-}" ]; then log "hub env not set; inert"; exit 0; fi
-  if ! curl -fs -m 10 --noproxy "*" -H "X-Megacorpus-Token: ${MEGACORPUS_HUB_TOKEN}" -o /dev/null \
-      "${MEGACORPUS_HUB_URL}/status"; then  # curl errors stay unprinted: they would show the hub address
-    log "hub unreachable; inert"
-    exit 0
-  fi
+  code_bundle="${MEGACORPUS_CODE_BUNDLE:-_bundles/infosd_megacorpus_ingest.tar}"
+  waited=0 wait_max="${MEGACORPUS_HUB_WAIT_SEC:-1800}"
+  until curl -fs -m 30 --noproxy "*" -H "X-Megacorpus-Token: ${MEGACORPUS_HUB_TOKEN}" -o /dev/null \
+      "${MEGACORPUS_HUB_URL}/file/${code_bundle}.current"; do  # curl errors stay unprinted: they show the hub address
+    [ "$waited" -lt "$wait_max" ] || { log "hub not answering for ${waited} s; inert"; exit 0; }
+    [ "$waited" -gt 0 ] || log "hub not answering; retrying every 30 s for up to ${wait_max} s"
+    sleep 30; waited=$(( waited + 30 ))
+  done
+  [ "$waited" -eq 0 ] || log "hub answered after ${waited} s"
   free_gib() { df -P -BG "$1" 2>/dev/null | awk "NR == 2 {sub(\"G\", \"\", \$4); print \$4 + 0}"; }
   reserve="${MEGACORPUS_RESERVE_GIB:-100}"
   scratch="${MEGACORPUS_MAX_SCRATCH_GIB:-32}"
@@ -61,8 +67,7 @@ setsid bash -c '
     env HOME="$base/home" MEGACORPUS_SCRATCH_ROOT="$base" MEGACORPUS_WORKERS="$1" MEGACORPUS_CPUS="$CPUS" \
       MEGACORPUS_MEM_GIB="${MEGACORPUS_MEM_GIB:-$5}" MEGACORPUS_MIN_FREE_GIB="$min_free" \
       MEGACORPUS_MAX_SCRATCH_GIB="$4" MEGACORPUS_TASK_KINDS="$3" nice -n 19 \
-      bash "$HERE/boot_megacorpus_ingest_worker.sh" "${id}$2" \
-      "${MEGACORPUS_CODE_BUNDLE:-_bundles/infosd_megacorpus_ingest.tar}" \
+      bash "$HERE/boot_megacorpus_ingest_worker.sh" "${id}$2" "$code_bundle" \
       "${MEGACORPUS_SHIELD_BUNDLE:-_bundles/shield_homolog_m500_m1000_cath42.tar}" &
   }
   heavy_scratch=32 heavy_mem=48
@@ -95,5 +100,5 @@ setsid bash -c '
     group "$(( n - n_heavy - n_struct ))" q named_seq_chunk,shield_delta_screen 8 16
   fi
   wait
-' megacorpus-sidecar "$N" "$CPUS" "$LABEL" "$HERE" < /dev/null >> "$LOG_DIR/sidecar.log" 2>&1 &
+' megacorpus-sidecar "$N" "$CPUS" "$LABEL" "$HERE" < /dev/null >> "$LOG" 2>&1 &
 exit 0

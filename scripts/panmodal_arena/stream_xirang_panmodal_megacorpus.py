@@ -1439,6 +1439,9 @@ def _load_cached_3di_map(shield_dir: Path) -> dict[bytes, np.ndarray]:
 
 DEFAULT_TASK_PRIORITY: int = 100
 MAX_TASK_LEASE_EXPIRIES: int = 3
+# `build_progress.json` lists every shard, so it is rewritten at most this often rather than on every upload and
+# heartbeat: that rewrite runs under the lock every queue call takes, and its cost grows with the corpus.
+PROGRESS_WRITE_INTERVAL_SEC: float = 60.0
 
 
 class MegacorpusHubState:
@@ -1491,6 +1494,8 @@ class MegacorpusHubState:
         self.seen_3d_sha: set[bytes] = set()
         self.unique_3d_residues = 0
         self.task_meta: dict[str, tuple[int, str]] = {}  # pending file name -> (priority, kind)
+        self.progress: dict[str, Any] = {}
+        self.progress_written = 0.0  # time.monotonic() of the last progress write
         self.refresh_progress()
 
     # -- shard cache ------------------------------------------------------- #
@@ -1568,11 +1573,14 @@ class MegacorpusHubState:
             "partitions": dict(sorted(self.partitions.items())),
         }
 
-    def _write_progress_locked(self) -> dict[str, Any]:
-        progress = self._progress_doc_locked()
-        assert_no_forbidden_infra_strings(progress, label="build_progress.json")
-        write_json_with_sha256(self.progress_path, progress)
-        return progress
+    def _write_progress_locked(self, *, force: bool = False) -> dict[str, Any]:
+        """Rewrite `build_progress.json` at most every PROGRESS_WRITE_INTERVAL_SEC (unless forced); return the last one."""
+        if force or not self.progress or time.monotonic() - self.progress_written >= PROGRESS_WRITE_INTERVAL_SEC:
+            progress = self._progress_doc_locked()
+            assert_no_forbidden_infra_strings(progress, label="build_progress.json")
+            write_json_with_sha256(self.progress_path, progress)
+            self.progress, self.progress_written = progress, time.monotonic()
+        return self.progress
 
     def refresh_progress(self) -> dict[str, Any]:
         """Rescan every shard directory (manifest seal + byte sizes) and rewrite `build_progress.json`."""
@@ -1591,7 +1599,7 @@ class MegacorpusHubState:
                         doc = verify_sealed_shard_dir(d)
                         if doc is not None and doc.get("schema") == exp_schema:
                             self._register_shard_locked(kind, d, doc)
-            return self._write_progress_locked()
+            return self._write_progress_locked(force=True)
 
     def install_verified_shard(self, kind: str, shard_id: str, verified_dir: Path, doc: Mapping[str, Any]) -> dict[str, Any]:
         """Atomically install a shard whose per-file SHA-256 seals were already verified by the caller."""
@@ -1626,8 +1634,10 @@ class MegacorpusHubState:
         tmp.write_text(json.dumps(doc, indent=2, sort_keys=True), encoding="utf-8")
         os.replace(tmp, path)
 
-    def _reclaim_expired_leases_locked(self) -> None:
+    def _reclaim_expired_leases_locked(self) -> list[dict[str, Any]]:
+        """Move expired leases back to pending (or to failed); return the tasks whose leases are still live."""
         now = time.time()
+        live: list[dict[str, Any]] = []
         for run_p in sorted((self.queue_root / "running").glob("*.json")):
             try:
                 doc = json.loads(run_p.read_text(encoding="utf-8"))
@@ -1635,9 +1645,10 @@ class MegacorpusHubState:
                 continue
             expires = float(doc.get("lease_expires_unix", run_p.stat().st_mtime + self.lease_sec))
             if expires >= now:
+                live.append(doc)
                 continue
             n_exp = int(doc.get("n_lease_expiries", 0)) + 1
-            for k in ("lease_token", "lease_expires_unix", "claimed_by", "claimed_utc"):
+            for k in ("lease_token", "lease_expires_unix", "claimed_by", "claimed_utc", "claimed_unix"):
                 doc.pop(k, None)
             doc["n_lease_expiries"] = n_exp
             dest_sub = "failed" if n_exp >= MAX_TASK_LEASE_EXPIRIES else "pending"
@@ -1646,6 +1657,7 @@ class MegacorpusHubState:
             self._write_task_locked(self.queue_root / dest_sub / run_p.name, doc)
             run_p.unlink(missing_ok=True)
             _log(f"[megacorpus-hub] Reclaimed expired lease {run_p.stem} -> {dest_sub} (expiry #{n_exp})")
+        return live
 
     def _task_meta_locked(self, pend_p: Path) -> tuple[int, str]:
         meta = self.task_meta.get(pend_p.name)
@@ -1659,9 +1671,19 @@ class MegacorpusHubState:
         return meta
 
     def pop_task(self, worker_id: str, kinds: Sequence[str] = ()) -> dict[str, Any] | None:
-        """Lease the highest-priority pending task, restricted to `kinds` when given."""
+        """Lease the highest-priority pending task, restricted to `kinds` when given.
+
+        A worker pops only while it holds no task, so a task leased to the same worker id less than one renewal
+        interval (a third of the lease) ago is a pop whose response never reached it (a client timeout on a busy hub).
+        That lease is handed back unchanged rather than left idle until it expires, which would also count against the
+        task's expiry allowance. The window runs from the original claim, so a task that keeps killing its worker
+        still expires as before.
+        """
         with self.lock:
-            self._reclaim_expired_leases_locked()
+            now = time.time()
+            for doc in self._reclaim_expired_leases_locked():
+                if doc.get("claimed_by") == worker_id and float(doc.get("claimed_unix", 0.0)) > now - self.lease_sec / 3:
+                    return doc
             pend_d = self.queue_root / "pending"
             for pend_p in sorted(pend_d.glob("*.json"), key=lambda p: (self._task_meta_locked(p)[0], p.name)):
                 if kinds and self._task_meta_locked(pend_p)[1] not in kinds:
@@ -1672,8 +1694,9 @@ class MegacorpusHubState:
                     continue
                 doc["claimed_by"] = worker_id
                 doc["claimed_utc"] = _now_utc()
+                doc["claimed_unix"] = now
                 doc["lease_token"] = uuid.uuid4().hex
-                doc["lease_expires_unix"] = time.time() + self.lease_sec
+                doc["lease_expires_unix"] = now + self.lease_sec
                 doc["n_claims"] = int(doc.get("n_claims", 0)) + 1
                 self._write_task_locked(self.queue_root / "running" / pend_p.name, doc)
                 pend_p.unlink(missing_ok=True)
@@ -1830,7 +1853,7 @@ def _make_hub_handler(state: MegacorpusHubState) -> type[BaseHTTPRequestHandler]
             if parsed.path == "/reset_partitions":
                 with state.lock:
                     state.partitions.clear()
-                    prog = state._write_progress_locked()
+                    prog = state._write_progress_locked(force=True)
                 self._send_json(200, {"ok": True, "progress": prog})
                 return
             if parsed.path.startswith("/u90_ack/"):
