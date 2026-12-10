@@ -364,12 +364,14 @@ def test_watcher_creates_one_job_per_verified_request_retries_and_stages_receipt
     lines = (tmp_path / "watch.log").read_text(encoding="utf-8")
     assert "ALERT malformed marker bad.eval_request.json" in lines and f"ALERT {eval_dir.name}: 2 attempts" in lines
 
-    # A complete evaluation's receipts are published locally only when each matches its sidecar
+    # Receipts of an ended evaluation are staged (the incomplete one above already was) and replaced only by a
+    # copy whose every receipt matches its sidecar
+    dest = tmp_path / "results" / doc["run_id"] / eval_dir.name
+    assert json.loads((dest / "milestone_summary.json").read_text(encoding="utf-8")) == {"status": "incomplete"}
     _write_sealed_json(eval_dir / "tiers.json", {"status": "complete", "delta_h_shared_cal": 0.3}, sidecar_digest="0" * 64)
     _write_sealed_json(eval_dir / "milestone_summary.json", {"status": "complete"})
     (eval_dir / "milestone_eval.log").write_text("log\n", encoding="utf-8")
-    dest = tmp_path / "results" / doc["run_id"] / eval_dir.name
-    assert not watcher.cycle() and not dest.exists()
+    assert not watcher.cycle() and not (dest / "tiers.json").exists()
     _write_sealed_json(eval_dir / "tiers.json", {"status": "complete", "delta_h_shared_cal": 0.3})
     assert watcher.cycle()
     assert sorted(f.name for f in dest.iterdir()) == [

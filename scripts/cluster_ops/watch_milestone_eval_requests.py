@@ -13,8 +13,9 @@ and matched its digest. This single hub-side process does the rest, once per ``-
    ``standard``). Job names end in ``-a<attempt>``: a job that ends without a complete summary leaves the request
    retryable, the next cycle starts the next attempt (completed stages are reused), and after ``--max-attempts`` the
    request is reported once with an ``ALERT`` line until the cap is raised;
-3. copy the JSON receipts of every complete evaluation into ``--results-root/<run_id>/<track>_<stem>/``, publishing the
-   directory only when every receipt matches its ``.sha256`` sidecar.
+3. whenever an evaluation has no job running and its summary changed, copy its JSON receipts (complete or not; the
+   summary records each stage's status) into ``--results-root/<run_id>/<track>_<stem>/``, publishing the directory
+   only when every receipt matches its ``.sha256`` sidecar.
 
 Stdlib only; start once with ``nohup`` and keep ``--log`` outside the repository. The hub address and token for job
 creation come from ``--hub-from-job`` or ``INFOSD_HUB_URL``/``INFOSD_HUB_TOKEN`` and are never written anywhere.
@@ -266,17 +267,17 @@ class Watcher:
         for req in sorted(requests, key=lambda r: r.doc["global_step"]):
             base = job_base_name(req.doc)
             attempts = [j for j in jobs if re.fullmatch(rf"{re.escape(base)}-a\d+", str(j["name"]))]
-            if req.complete:
-                if not self.staged_summary_matches(req):
-                    dest = Path(self.args.results_root) / str(req.doc["run_id"]) / req.eval_dirname
-                    try:
-                        n = stage_receipts(self.dev, f"{run_root}/{EVAL_SUBDIR}/{req.eval_dirname}", dest)
-                        self.log(f"staged {n} receipts of {req.eval_dirname} into {dest}")
-                    except (ClusterError, OSError, ValueError, tarfile.TarError) as err:
-                        self.log(f"ERROR staging receipts of {req.eval_dirname}: {err}")
-                        ok = False
-                continue
             if any(j["state"] in xirang.ACTIVE_STATES for j in attempts):
+                continue
+            if req.summary is not None and not self.staged_summary_matches(req):
+                dest = Path(self.args.results_root) / str(req.doc["run_id"]) / req.eval_dirname
+                try:
+                    n = stage_receipts(self.dev, f"{run_root}/{EVAL_SUBDIR}/{req.eval_dirname}", dest)
+                    self.log(f"staged {n} receipts of {req.eval_dirname} ({req.summary.get('status')}) into {dest}")
+                except (ClusterError, OSError, ValueError, tarfile.TarError) as err:
+                    self.log(f"ERROR staging receipts of {req.eval_dirname}: {err}")
+                    ok = False
+            if req.complete:
                 continue
             if not req.verified:
                 self.note_once(f"waiting for the boot to verify the stored checkpoint of {req.marker_name}")
