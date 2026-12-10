@@ -48,6 +48,7 @@ from src.infosd.panmodal_arena.dual_track_index import (  # noqa: E402
     IndexedPanModalDataset,
     METAGENOMIC_REDUNDANCY_LIMITATION,
     ORIGIN_TRACK_A_BASE,
+    STRUCT3D_FAMILY_COUNT_LIMITATION,
     ORIGIN_TRACK_B_COMPLEMENT,
     SEQ_BASE_DIRNAME,
     SEQ_COMPLEMENT_DIRNAME,
@@ -1414,7 +1415,7 @@ def test_family_ids_that_are_not_layer1_families_read_as_absent(tmp_path: Path) 
     assert [(by_name[n]["family_ids_layer1"], by_name[n]["sampling_component"]) for n in ("omg", "u90")] == [
         (False, "cluster_less"), (True, "annotated_family")]
     assert doc["by_source_tag"]["sequences"]["omg_prot50_00003"]["family_ids"].startswith("the assembly or sample")
-    assert doc["known_limitations"] == [METAGENOMIC_REDUNDANCY_LIMITATION]
+    assert doc["known_limitations"] == [METAGENOMIC_REDUNDANCY_LIMITATION, STRUCT3D_FAMILY_COUNT_LIMITATION]
     assert doc["by_source_tag"]["structures_3d"]["foldseek_afdb50"]["n_chains_pseudo_family_active"] == 1
 
     ds = IndexedPanModalDataset(DualTrackCorpusIndex(doc, megacorpus_root=root, index_sha256="f" * 64))

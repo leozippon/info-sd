@@ -904,9 +904,18 @@ LAYER1_FAMILY_IDS = "Layer-1 protein families"
 # up to 32-bit hash collisions with real families, and read as absent.
 STRUCT3D_PSEUDO_FAMILY_IDS = (
     "Layer-1 protein families where the chain's accession maps to one; the AF3D:<first four characters of the "
-    "accession> buckets other chains carry are accession prefixes, not families, and read as absent"
+    "accession> buckets other chains carry are accession prefixes, not families, and read as absent; chains some older "
+    "writers labelled STRUCT3D:<full id> keep a one-chain id that groups nothing but is not a family either, and "
+    "cannot be enumerated"
 )
 _PSEUDO_FAMILY_ALPHABET = string.ascii_letters + string.digits + "_."
+# Stated in an index with structure chains
+STRUCT3D_FAMILY_COUNT_LIMITATION = (
+    "No structure family count is computed: 91-100% of the AFDB50 and Foldseek PDB100/CATH50 chains carry "
+    "accession-prefix buckets (AF3D:<four characters>) rather than families, and STRUCT3D:<id> singletons cannot be "
+    "told apart from families by their hashed ids. Structure family counts reported before 2026-12-10 counted these "
+    "buckets as families and are inflated."
+)
 
 
 @functools.lru_cache(maxsize=1)
@@ -1447,6 +1456,8 @@ def _assemble_index_payload(
     }
     metagenomic = any(_source_tag_matches(t, pat) for t in seq_by_tag for pat in METAGENOMIC_REDUNDANCY_SOURCES)
     known_limitations = [METAGENOMIC_REDUNDANCY_LIMITATION] if metagenomic else []
+    if s3d_by_tag:
+        known_limitations.append(STRUCT3D_FAMILY_COUNT_LIMITATION)
 
     payload = {
         "schema": schema,
