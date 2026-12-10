@@ -304,6 +304,18 @@ def load_knee_design(design_json: Path | str | None = None) -> dict[str, Any]:
             f"{path}: depth_matched_corpus holds {int(depth['target_d_tokens']) / int(depth['m_superfamilies']):g} residues per "
             f"superfamily, not the compact corpus's {int(corpus['target_d_tokens']) / int(corpus['m_superfamilies']):g}"
         )
+    # Every family count the queue runs must have its composition on record, accounting for every unit. A
+    # composition stated as a matter of record is worth nothing if it can drift from the corpora it describes.
+    composition = design["nominal_diversity_composition"]["by_m_superfamilies"]
+    for m_tier in sorted(corpora):
+        counted = composition.get(str(m_tier))
+        if counted is None:
+            raise ValueError(f"{path}: nominal_diversity_composition records no composition for M = {m_tier}")
+        total = sum(int(counted[kind]) for kind in NOMINAL_UNIT_KINDS)
+        if total != m_tier:
+            raise ValueError(
+                f"{path}: nominal_diversity_composition for M = {m_tier} accounts for {total} units, not {m_tier}"
+            )
     repeated = sorted({int(s) for s in design.get("low_capacity_extra_seeds", [])} & {int(s) for s in design["seeds"]})
     if repeated:
         raise ValueError(f"{path}: low_capacity_extra_seeds repeats the design's own seeds {repeated}")
@@ -1927,6 +1939,10 @@ STEP_MATCH_TOLERANCE: float = 0.05
 # a pass can *address* is a further and different quantity: the fractions that isolate it are properties of
 # the keyed-payload geometry that measures them, not of a natural corpus, so none of them appears here.
 SCORED_FRACTION_PER_PASS: dict[str, float] = {"ar": 1.0, "mlm_15": 0.15, "mdm": 0.5}
+
+# What a nominal diversity unit of these corpora can be. The corpora are near-pure metagenome assembly
+# groups, so a count of units is not a count of protein families; every reading of a unit count says so.
+NOMINAL_UNIT_KINDS: tuple[str, ...] = ("assembly_groups", "curated_families", "unattributed")
 
 # Every field the storage-against-scored-fraction comparison reads from a pool run's last readout.
 POOL_READOUT_FIELDS: tuple[str, ...] = ("epoch", "global_step", "c_tot_t", "memorized_bits", "H_ref", "H_t")
@@ -4109,7 +4125,46 @@ def _corpus_size_reading(name: str, block: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def _cross_corpus_reading(name: str, block: Mapping[str, Any]) -> list[str]:
+def _composition_reading(pair: tuple[str, str], composition: Mapping[str, Any], record: Mapping[str, Any]) -> list[str]:
+    """What each corpus's units are, and what a count of them therefore supports.
+
+    Printed wherever a family-count ratio is read. These corpora vary the number of nominal labelled units in
+    a near-pure metagenome-assembly population, which is neither a count of protein families nor the
+    population the published law was calibrated on.
+    """
+    counted = {key: composition.get(key) for key in pair}
+    if any(c is None for c in counted.values()):
+        return ["Composition of the two corpora is not recorded, so what their unit count counts is unknown."]
+    totals = {key: sum(int(c[kind]) for kind in NOMINAL_UNIT_KINDS) for key, c in counted.items()}
+    shown = "; ".join(
+        f"{key} {c['assembly_groups']} metagenome assembly groups, {c['curated_families']} curated protein "
+        f"families, {c['unattributed']} unattributed, of {totals[key]}"
+        for key, c in counted.items()
+    )
+    shares = {key: counted[key]["assembly_groups"] / float(totals[key]) for key in pair}
+    shared, fold = record["shared_holdout"], record["unseen_fold_holdout"]
+    return [
+        f"Composition of the two corpora, as a matter of record: {shown}. Every unit draws the same token quota, "
+        "so these are shares of training residues too.",
+        f"So this pair varies the number of nominal labelled units in a population that is {shares[pair[0]]:.1%} and "
+        f"{shares[pair[1]]:.1%} metagenome assembly groups and holds no curated protein family at all. Assembly "
+        "groups are still distinct sequence populations, so if unit count carried demand, more of them should have "
+        "raised it. It is not a test of the published law in the law's own composition: those calibration arms are "
+        "about half curated families and come from a different source pool, and that population difference limits "
+        "the inference rather than qualifying it.",
+        f"The two corpora are composition-matched to {abs(shares[pair[0]] - shares[pair[1]]):.2%}, so composition "
+        "cannot account for the offset in either direction.",
+        f"Both coordinates sit in that population: the offset is read on {shared['name']}, which holds held-out "
+        f"sequences of the training units themselves and is {shared['assembly_groups']:,} of {shared['n_sequences']:,} "
+        f"assembly groups. The unseen-fold set is the design's only curated-labelled evaluation set, "
+        f"{fold['n_from_cath']:,} sequences across {fold['cath_superfamilies']} real superfamilies, so the shared-tier "
+        "gain and the fold probes rest on curated data where this offset does not.",
+    ]
+
+
+def _cross_corpus_reading(
+    name: str, block: Mapping[str, Any], composition: Mapping[str, Any], record: Mapping[str, Any]
+) -> list[str]:
     if block["kind"] == "corpus_size":
         return _corpus_size_reading(name, block)
     larger, smaller = block["pair"].split("/")
@@ -4128,28 +4183,30 @@ def _cross_corpus_reading(name: str, block: Mapping[str, Any]) -> list[str]:
             + (f" and at most {max(measured):.2f} bits/res measured" if measured else "")
             + ", so only the law's ratio can be confronted with the data, not its levels."
         )
-        depth = predictions["residues_per_superfamily"]
-        size = predictions["b_corpus_proportional_log_ratio"]
-        if block["kind"] == "superfamilies":
-            lines.append(
-                f"  What the pair varies: the two corpora hold the same residues, so {larger} has as many times the "
-                f"superfamilies as it has a fraction of the sequences per superfamily ({depth[larger]:.0f} residues per "
-                f"superfamily against {depth[smaller]:.0f}). The published law reads K_reuse from M alone and carries no "
-                "term for how deeply each family is sampled, so on its own terms this is its comparison; if demand depends "
-                "on that depth too, the pair moves both at once and cannot separate them, and a knee ratio near 1 is then "
-                "equally consistent with no family-count dependence and with one cancelled by the shallower sampling. "
-                "Separating them needs a corpus at the larger M and the larger D, which keeps the sequences per "
-                "superfamily of the smaller one; where this analysis holds one, its pair is reported at matched depth."
-            )
-        else:
-            lines.append(
-                f"  What the pair varies: the two corpora hold the same {depth[larger]:.0f} residues per superfamily, so "
-                f"{larger} has as many times the superfamilies as it has times the residues and the family count is the "
-                "only thing that moves. The published law carries no depth term, so this is its comparison on its own "
-                "terms as much as the fixed-size pair is; what differs is that here nothing else moves with the family "
-                f"count. A demand proportional to the corpus size predicts the knee {_format_factor(size)} higher for "
-                f"{larger}, a prediction the fixed-size pair cannot make at all."
-            )
+    depth = predictions["residues_per_superfamily"]
+    size = predictions["b_corpus_proportional_log_ratio"]
+    if block["kind"] == "superfamilies":
+        lines.append(
+            f"  What the pair varies: the two corpora hold the same residues, so {larger} has as many times the "
+            f"nominal units as it has a fraction of the sequences per unit ({depth[larger]:.0f} residues per "
+            f"unit against {depth[smaller]:.0f}). The published law reads K_reuse from M alone and carries no "
+            "term for how deeply each family is sampled, so on its own terms this is its comparison; if demand depends "
+            "on that depth too, the pair moves both at once and cannot separate them, and a knee ratio near 1 is then "
+            "equally consistent with no family-count dependence and with one cancelled by the shallower sampling. "
+            "Separating them needs a corpus at the larger M and the larger D, which keeps the sequences per "
+            "superfamily of the smaller one; where this analysis holds one, its pair is reported at matched depth."
+        )
+    else:
+        lines.append(
+            f"  What the pair varies: the two corpora hold the same {depth[larger]:.0f} residues per superfamily, so "
+            f"{larger} has as many times the nominal units as it has times the residues and the unit count is the "
+            "only thing that moves. The published law carries no depth term, so this is its comparison on its own "
+            "terms as much as the fixed-size pair is; what differs is that here nothing else moves with the family "
+            f"count. A demand proportional to the corpus size predicts the knee {_format_factor(size)} higher for "
+            f"{larger}, a prediction the fixed-size pair cannot make at all."
+        )
+
+    lines.extend(f"  {line}" for line in _composition_reading((larger, smaller), composition, record))
 
     def _ratio(entry: Mapping[str, Any]) -> str:
         return _format_measured_ratio(entry, (("x1", 0.0), (_format_factor(law) if law is not None else "", law)))
@@ -4437,12 +4494,19 @@ def _reading(result: Mapping[str, Any]) -> list[str]:
     constant somewhere.
     """
     lines = [
-        f"{result['inputs']['n_receipts_complete']} complete and {result['inputs']['n_receipts_running']} running "
+        ("SYNTHETIC FIXTURE RECEIPTS, NOT MEASUREMENTS. " if result["inputs"]["synthetic"] else "")
+        + f"{result['inputs']['n_receipts_complete']} complete and {result['inputs']['n_receipts_running']} running "
         "receipts; a knee is read from an epoch once three capacities (interior maximum), four (elbow) or six "
         "(bend centre, half slope, shared-shape fit) exist. Measured over predicted is the knee ratio on the eta "
         "axis, where InfoSD predicts x1."
     ]
-    demand_ratios = [line for name, block in result["cross_corpus"].items() for line in _cross_corpus_reading(name, block)]
+    composition = {key: corpus.get("composition") for key, corpus in result["corpora"].items()}
+    record = result["nominal_diversity_composition"]
+    demand_ratios = [
+        line
+        for name, block in result["cross_corpus"].items()
+        for line in _cross_corpus_reading(name, block, composition, record)
+    ]
     if demand_ratios:
         lines.append(
             "Demand-side ratio tests first, because they need no supply measurement: at one objective and one horizon a "
@@ -4622,6 +4686,7 @@ def analyze_knee_sweep(
                 grouped[(int(corpus["m_superfamilies"]), other_d)].append(receipt)
         return {_corpus_key(*where): grouped[where] for where in sorted(grouped, key=lambda w: (w[0], w[1] != 0, -w[1]))}
 
+    composition_record = design["nominal_diversity_composition"]
     corpora: dict[str, Any] = {}
     natural = _natural_by_corpus(receipts)
     for corpus_key, runs in natural.items():
@@ -4689,6 +4754,7 @@ def analyze_knee_sweep(
         corpora[corpus_key] = {
             "m_superfamilies": m,
             "d_tokens": d_tokens,
+            "composition": composition_record["by_m_superfamilies"].get(str(m)),
             "demand": {
                 "K_reuse_published_bits": k_reuse,
                 "B_corpus_bits": caps_latest,
@@ -4732,6 +4798,12 @@ def analyze_knee_sweep(
         }
 
     receipts = [*receipts, *compared]
+    synthetic = sum(bool(r.get("synthetic")) for r in receipts)
+    if receipts and synthetic not in (0, len(receipts)):
+        raise ValueError(
+            f"{synthetic} of {len(receipts)} receipts are synthetic: a reading is over measurements or over "
+            f"fixtures, never a mix of the two"
+        )
     result: dict[str, Any] = {
         "schema": ANALYSIS_SCHEMA,
         "experiment": EXPERIMENT,
@@ -4739,6 +4811,7 @@ def analyze_knee_sweep(
         "inputs": {
             "n_receipts_complete": sum(r["status"] == "complete" for r in receipts),
             "n_receipts_running": sum(r["status"] != "complete" for r in receipts),
+            "synthetic": bool(synthetic),
             "bootstrap_draws": int(bootstrap_draws),
             "bootstrap_seed": int(bootstrap_seed),
             "published_demand_law": published,
@@ -4799,6 +4872,7 @@ def analyze_knee_sweep(
         "supply": {"prior_receipts": prior, "random_pool": pool},
         "supply_clock": _supply_clock(design, prior, pool, pool_receipts),
         "corpora": corpora,
+        "nominal_diversity_composition": composition_record,
         "objective_knee_ratios_across_corpora": _objective_knee_ratios_across_corpora(corpora),
         "cross_corpus": _cross_corpus(corpora, natural, n_draws=int(bootstrap_draws), rng=rng),
         "supply_configuration_b": supply_comparison,

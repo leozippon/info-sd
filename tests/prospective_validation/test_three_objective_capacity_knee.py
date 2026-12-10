@@ -584,6 +584,8 @@ def test_queue_rebuild_adds_specs_drops_them_on_request_and_never_alters_one(tmp
     pool_design = design["random_pool"]
     at_knee, clock_batch = pool_design["at_knee_capacities"], pool_design["batch_size_clock"]
     depth_design = design["depth_matched_corpus"]
+    composition = design["nominal_diversity_composition"]
+    by_m = composition["by_m_superfamilies"]
     queue_json = tmp_path / "queue.json"
     first = knee.build_knee_queue({**design, "replication": []}, m_superfamilies=512, second_corpus_m=2048)
     knee.write_knee_queue(first, queue_json, design=design)
@@ -627,12 +629,22 @@ def test_queue_rebuild_adds_specs_drops_them_on_request_and_never_alters_one(tmp
         {"depth_matched_corpus": {**depth_design, "m_superfamilies": 1024}},
         {"depth_matched_corpus": {**depth_design, "scales": {"nonesuch": ["2m"]}}},
         {"low_capacity_extra_seeds": [design["seeds"][1], 20261249]},
+        # A composition stated as a matter of record has to account for every unit of every corpus the queue
+        # runs, or the record can drift from the corpora it describes while the reading still cites it.
+        {"nominal_diversity_composition": {**composition, "by_m_superfamilies": {"512": by_m["512"]}}},
+        {
+            "nominal_diversity_composition": {
+                **composition,
+                "by_m_superfamilies": {**by_m, "2048": {**by_m["2048"], "unattributed": 12}},
+            }
+        },
     ):
         (tmp_path / "design.json").write_text(json.dumps({**design, **broken}), encoding="utf-8")
         with pytest.raises(
             ValueError,
             match="wave_order|replication entry|reference_set|objectives outside|sized for|random-pool scales|batch no"
-            "|repeats the sweep|residues per superfamily|not a corpus of the design|repeats the design's own seeds",
+            "|repeats the sweep|residues per superfamily|not a corpus of the design|repeats the design's own seeds"
+            "|records no composition|accounts for",
         ):
             knee.load_knee_design(tmp_path / "design.json")
 
@@ -1064,7 +1076,7 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
 
     def _receipt(folder: str, run_id: str, spec: dict, corpus: dict, p: float, trajectory: list[dict]) -> None:
         doc = {
-            "schema": knee.RUN_RECEIPT_SCHEMA,
+            "schema": knee.RUN_RECEIPT_SCHEMA, "synthetic": True,
             "status": "complete" if folder == "runs" else "running",
             "run_id": run_id,
             "run_spec": spec,
@@ -1304,6 +1316,16 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
         "m2048_against_m512, ar, epoch 14, common_holdout: knee ratio x1.8 (95% interval x1.6 to x1.95; covers x1.8); level ratio x1 "
         "(95% interval x0.995 to x1.01; covers x1). Along the m512 rise in log P a knee x1.8 higher raises the level by x1.08"
     ) in reading
+
+    # A dumped reading has been read as a measurement once already, so a synthetic one says so in its first words.
+    assert reading.startswith("SYNTHETIC FIXTURE RECEIPTS, NOT MEASUREMENTS. ") and result["inputs"]["synthetic"] is True
+
+    # A unit-count ratio is read in a population, and the reading says which. These corpora hold no curated
+    # protein family, so the count is of nominal labelled units, and the law's own arms are composed otherwise.
+    assert "Composition of the two corpora, as a matter of record: m2048 2035 metagenome assembly groups, 0 curated protein families" in reading
+    assert "varies the number of nominal labelled units in a population that is 99.4% and 99.4% metagenome assembly groups" in reading
+    assert "composition-matched to 0.05%, so composition cannot account for the offset in either direction" in reading
+    assert "It is not a test of the published law in the law's own composition" in reading
     assert "m512 ar, epoch 60, 6 capacities: held-out reusable gain has no bend centre (bend_not_resolved). It peaks at P = 1M" in reading
     assert "m512, epoch 60, bend_center: knees (mlm_15 5.06M, mdm 15.6M; none for ar bend_not_resolved) span 3.1x in raw P." in reading
     assert "random_pool/2m/epoch_60: 1.0x in c(t) P." in reading and "zero supply measured" in reading
@@ -1402,7 +1424,7 @@ def test_supply_clock_states_both_clocks_before_the_pool_and_reads_it_against_th
                 "splits": {"train": split},
             })  # fmt: skip
         doc = {
-            "schema": knee.RUN_RECEIPT_SCHEMA, "status": "complete", "run_id": run_id,
+            "schema": knee.RUN_RECEIPT_SCHEMA, "synthetic": True, "status": "complete", "run_id": run_id,
             "run_spec": {"objective": objective, "scale_id": scale_id, "seed": seed, "warmup_steps": warmup, "eval_draws": draws},
             "corpus": {"kind": knee.CORPUS_RANDOM_POOL, "realized_d_tokens": pool_tokens},
             "architecture_meta": {"output_vocab_size": 20},
@@ -1576,7 +1598,7 @@ def test_supply_comparison_separates_capacity_expansion_from_write_speed(tmp_pat
 
     def _receipt(run_id: str, config_id: str, scale_id: str, seed: int, corpus: dict, p: float, trajectory: list[dict]) -> None:
         doc = {
-            "schema": knee.RUN_RECEIPT_SCHEMA, "status": "complete", "run_id": run_id, "corpus": corpus, "trajectory": trajectory,
+            "schema": knee.RUN_RECEIPT_SCHEMA, "synthetic": True, "status": "complete", "run_id": run_id, "corpus": corpus, "trajectory": trajectory,
             "run_spec": {
                 "objective": "mlm_15", "scale_id": scale_id, "seed": seed, "warmup_steps": 250,
                 **({"config_id": config_id} if config_id == CONFIG_B_ID else {}),
@@ -1732,7 +1754,7 @@ def test_corpus_size_pair_is_read_at_equal_epochs_equal_tokens_and_on_the_peaks(
                     })  # fmt: skip
                 run_id = f"knee_{corpus}_ar_{scale_id}_seed{seed}"
                 doc = {
-                    "schema": knee.RUN_RECEIPT_SCHEMA, "status": "complete", "run_id": run_id, "corpus": meta, "trajectory": trajectory,
+                    "schema": knee.RUN_RECEIPT_SCHEMA, "synthetic": True, "status": "complete", "run_id": run_id, "corpus": meta, "trajectory": trajectory,
                     "run_spec": {"objective": "ar", "scale_id": scale_id, "seed": seed},
                     "parameter_counts": {"n_params_total": int(p), "n_params_core": int(0.99 * p), "n_params_active_core": int(0.99 * p)},
                 }  # fmt: skip

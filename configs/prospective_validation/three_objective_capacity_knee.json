@@ -51,6 +51,29 @@
     "epochs": 25,
     "trajectory_epochs": [2, 5, 14, 25]
   },
+  "nominal_diversity_composition": {
+    "resolved_by": "resolution of the bundles' anonymized ZLFAM family ids against the source corpus labels and, for the remainder, against IMG and ERZ assembly accession ranges, 2026-12-10",
+    "note": "The families of these corpora are nominal labelled units, not protein families. They were drawn from a 9,200-unit pool that is itself 9,009 metagenome assembly groups, whose ids name an assembly rather than anything about the protein. Every unit draws the same token quota, so the counts below are shares of training residues as well as of units. The published law's calibration arms are about half curated families and come from a different source pool, so this sweep does not vary diversity in the law's own population.",
+    "by_m_superfamilies": {
+      "512": {"assembly_groups": 509, "curated_families": 0, "unattributed": 3},
+      "2048": {"assembly_groups": 2035, "curated_families": 0, "unattributed": 13}
+    },
+    "assembly_group_residue_share": [0.976, 0.994],
+    "shared_holdout": {
+      "name": "eval_unseen_homolog_M512",
+      "n_sequences": 2048,
+      "assembly_groups": 2036,
+      "unattributed": 12,
+      "drawn_from": "the 512 training units themselves, reserved before selection"
+    },
+    "unseen_fold_holdout": {
+      "n_sequences": 2048,
+      "cath_superfamilies": 475,
+      "n_from_cath": 2042,
+      "unlabelled": 6,
+      "note": "the design's only curated-labelled evaluation set; no training unit appears in it"
+    }
+  },
   "wave_order": [
     "random_pool", "low_capacity", "second_corpus", "replication", "depth_matched_corpus",
     "batch_size_clock", "supply_at_knee_capacity", "nested_corpus", "source_corpus", "core",
