@@ -463,6 +463,15 @@ PY
     KNEE_QUEUE="${KNEE_OUT}/three_objective_capacity_knee_queue.json"
     KNEE_ARGS=(run-worker --out-dir "${KNEE_OUT}"
       --bundle-dir "${INPUTS_ROOT}/three_objective_capacity_knee_bundle" --checkpoint-interval-sec 240)
+    # Specs on a corpus of another size train only on a worker given that corpus, so every lane gets both: the
+    # fixed-D bundle the compact corpus was cut from and the depth-matched corpus.
+    for KNEE_SOURCE in exp1_fixed_d64m_bundle three_objective_capacity_knee_depth_matched_bundle; do
+      if [[ ! -f "${INPUTS_ROOT}/${KNEE_SOURCE}/bundle_manifest.json" ]]; then
+        echo "[ERROR] Missing ${INPUTS_ROOT}/${KNEE_SOURCE}/bundle_manifest.json" | tee -a "${RUN_LOG}"
+        exit 1
+      fi
+      KNEE_ARGS+=(--source-bundle-dir "${INPUTS_ROOT}/${KNEE_SOURCE}")
+    done
     # Per-GPU memory once a minute, to see how close the steps come to the 80 GB limit.
     if command -v nvidia-smi >/dev/null 2>&1; then
       nvidia-smi --query-gpu=timestamp,index,memory.used,memory.total --format=csv,noheader -l 60 \
