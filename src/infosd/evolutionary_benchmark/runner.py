@@ -58,7 +58,7 @@ from .models import (
 )
 from ..core.notation import load_infosd_json
 
-S2_4_SCHEMA = "s2_4_explicit_evolutionary_benchmark_v1"
+EXPLICIT_EVOLUTIONARY_BENCHMARK_SCHEMA = "s2_4_explicit_evolutionary_benchmark_v1"
 
 DEPTH_BINS: tuple[tuple[str, int, int], ...] = (
     ("depth_0", 0, 0),
@@ -1236,7 +1236,7 @@ def _extrapolate_k_spec_across_M(
     return rows
 
 
-def run_s2_4_explicit_evolutionary_benchmark(
+def run_explicit_evolutionary_benchmark(
     *,
     repo_root: Path,
     canonical_out_json: Path,
@@ -1412,7 +1412,7 @@ def run_s2_4_explicit_evolutionary_benchmark(
     )
 
     payload = {
-        "schema": S2_4_SCHEMA,
+        "schema": EXPLICIT_EVOLUTIONARY_BENCHMARK_SCHEMA,
         "generated_utc": _now_utc(),
         "protocol": {
             "H0_bits_per_res": LOG2_20,

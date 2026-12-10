@@ -123,7 +123,7 @@ def build_query_anchored_msas_diamond(
         for tid, tseq in train_records:
             train_hashes[tid] = seq_sha256(tseq)
 
-    with tempfile.TemporaryDirectory(prefix="s24_diamond_") as td_str:
+    with tempfile.TemporaryDirectory(prefix="explicit_evolutionary_diamond_") as td_str:
         td = Path(td_str)
         q_fa = td / "queries.faa"
         with q_fa.open("w", encoding="utf-8") as fq:

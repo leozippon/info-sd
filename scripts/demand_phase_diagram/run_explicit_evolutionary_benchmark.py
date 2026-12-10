@@ -37,7 +37,7 @@ from src.infosd.evolutionary_benchmark.models import (
 )
 from src.infosd.evolutionary_benchmark.runner import (
     _select_potts_subset_indices,
-    run_s2_4_explicit_evolutionary_benchmark,
+    run_explicit_evolutionary_benchmark,
 )
 from src.infosd.supply_demand.spec import LN2, LOG2_20, VOCAB_AA
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
@@ -60,7 +60,7 @@ def _resolve_git_commit(explicit: str | None = None) -> str:
     return "unknown"
 
 
-def _resolve_s2_4_bundle_sha256(repo_root: Path) -> str:
+def _resolve_explicit_evolutionary_bundle_sha256(repo_root: Path) -> str:
     h = hashlib.sha256()
     for rel in (
         "output/stage2_large_25m/bundle_manifest.json",
@@ -516,7 +516,7 @@ def _compute_or_load_m2372_potts128_logits(
     }
 
 
-def run_s2_4_oof_calibration_update(
+def run_explicit_evolutionary_oof_calibration_update(
     *,
     repo_root: Path,
     canonical_out_json: Path,
@@ -574,7 +574,7 @@ def run_s2_4_oof_calibration_update(
         )
 
     git_c = _resolve_git_commit(git_commit)
-    b_sha = _resolve_s2_4_bundle_sha256(repo_root)
+    b_sha = _resolve_explicit_evolutionary_bundle_sha256(repo_root)
 
     full_doc["generated_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     full_doc["git_commit"] = git_c
@@ -609,7 +609,7 @@ def run_s2_4_oof_calibration_update(
             comp_doc["suite2_stage2_large_25m_summary"]["M2372_all_cath"]["potts_full_subset"][
                 "oof_temperature_calibration"
             ] = oof_cal
-        assert_no_forbidden_infra_strings(comp_doc, label="s2_4_evolutionary_explicit_summary")
+        assert_no_forbidden_infra_strings(comp_doc, label="explicit_evolutionary_summary")
         write_json_with_sha256(eff_compact, comp_doc)
 
     return oof_cal
@@ -665,7 +665,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.oof_calibration_only:
-        oof = run_s2_4_oof_calibration_update(
+        oof = run_explicit_evolutionary_oof_calibration_update(
             repo_root=args.repo_root,
             canonical_out_json=args.canonical_out_json,
             results_out_json=args.results_out_json,
@@ -689,7 +689,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    run_s2_4_explicit_evolutionary_benchmark(
+    run_explicit_evolutionary_benchmark(
         repo_root=args.repo_root,
         canonical_out_json=args.canonical_out_json,
         results_out_json=args.results_out_json,

@@ -240,7 +240,7 @@ def test_takeoff_abs005_deduplication_and_endpoint_only_bootstrap() -> None:
     assert fp32_blk["milestone_pooling_used"] is False
 
 
-def test_s2_4_two_fold_oof_temperature_calibration() -> None:
+def test_explicit_evolutionary_two_fold_oof_temperature_calibration() -> None:
     """2.4: Verify residue-level and family-disjoint 2-fold OOF scalar temperature calibration."""
     rng = np.random.default_rng(123)
     potts_lg = []
