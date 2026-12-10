@@ -6472,6 +6472,11 @@ def evaluate_common_core_holdout(
     the final state of the run are refused (`NotFinalCheckpointError`). With `registered_runs_dir`, for a
     retrained run, the difference of this training's receipt from the registered receipt of the same run id
     is recorded when that receipt exists. Writes `common_core_holdout/<run_id>.json` under `out_dir`.
+
+    The receipt names its training protocol (`training_protocol`): `retrained` with `registered_runs_dir`, which
+    only the retraining worker passes (it refuses its own runs directory there), `registered` without it, for the
+    kept weights of the registered training. The same run id can have a receipt of each protocol, so a run's
+    common-core receipt is identified by the pair of run id and protocol, not by its directory.
     """
     out_root = Path(out_dir).resolve()
     runs_dir = out_root / "runs"
@@ -6524,6 +6529,7 @@ def evaluate_common_core_holdout(
         "schema": COMMON_CORE_HOLDOUT_RECEIPT_SCHEMA,
         "evaluated_at_utc": _now_utc(),
         "run_id": run_id,
+        "training_protocol": "retrained" if registered_runs_dir is not None else "registered",
         "experiment": canonicalize_experiment_name(str(run_receipt["experiment"])),
         "config_id": str(run_receipt["config_id"]),
         "scale_id": str(run_receipt["scale_id"]),

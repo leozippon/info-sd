@@ -138,6 +138,7 @@ def test_common_core_holdout_reloads_the_trained_model_and_follows_retraining_wo
         assert rec["common_core_m_superfamilies"] == CORE_M
         assert rec["checkpoint"]["realized_tokens_seen"] == 2_400
         assert rec["reproduction"] is None
+        assert rec["training_protocol"] == "registered"
         # Reload identity: the weights on disk are the model the receipt was evaluated from
         assert max(abs(v) for v in rec["own_holdout"]["rescored_minus_receipt"].values()) < 1.0e-9
         core = rec["common_core"]
@@ -185,6 +186,7 @@ def test_common_core_holdout_reloads_the_trained_model_and_follows_retraining_wo
     assert res["completed_run_ids"] == [run_core, run_m8]
     for rid in (run_core, run_m8):
         rec = _read(common_core_receipt_path(retrained, rid))
+        assert rec["training_protocol"] == "retrained"
         deviation = rec["reproduction"]["retrained_minus_registered"]
         assert set(COMMON_CORE_METRICS) <= set(deviation)
         assert max(abs(v) for v in deviation.values()) < 1.0e-9  # CPU retraining is deterministic
