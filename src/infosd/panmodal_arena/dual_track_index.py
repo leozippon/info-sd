@@ -5,10 +5,14 @@ from collections.abc import Mapping, Sequence
 import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import functools
+import hashlib
+import itertools
 import json
 import math
 import os
 from pathlib import Path
+import string
 from typing import Any
 
 import numpy as np
@@ -885,11 +889,38 @@ def _index_sequence_shards_stream(
 # Sequence sources whose stored family ids are not Layer-1 protein families, and what they are instead (patterns as
 # in `--include-source-tags`). The dataset reads their family ids as absent, so their sequences are family-less, and
 # no family count or family-balanced draw ever takes them for protein families.
+# Unlike the structure-side buckets below, these cannot be told apart from real families: a family id is a 32-bit hash
+# of its label, and a record-id prefix of up to 24 characters spans a space far too large to enumerate.
 NON_LAYER1_FAMILY_IDS: dict[str, str] = {
     "omg_prot50*": "the assembly or sample prefix of the OMG record id (OMG:<prefix>), not a protein family",
-    "s3_4_expanded_seed": "Layer-1 families mixed with OMG assembly or sample groups (OMG:<prefix>), not separable",
+    "s3_4_expanded_seed": "Layer-1 families mixed with OMG assembly or sample groups (OMG:<prefix>); the groups' "
+                          "record-id prefixes (up to 24 characters) cannot be enumerated, so the two cannot be told "
+                          "apart by their hashed ids",
 }
 LAYER1_FAMILY_IDS = "Layer-1 protein families"
+# A structure chain whose accession maps to no Layer-1 family carries `AF3D:<first four characters of the accession>`:
+# an accession-prefix bucket (e.g. every `A0A0...` AFDB entry, every chain of one PDB entry, all ESM Atlas `MGYP...`
+# entries), not a protein family. Four characters are few enough to enumerate, so these ids are recognised exactly,
+# up to 32-bit hash collisions with real families, and read as absent.
+STRUCT3D_PSEUDO_FAMILY_IDS = (
+    "Layer-1 protein families where the chain's accession maps to one; the AF3D:<first four characters of the "
+    "accession> buckets other chains carry are accession prefixes, not families, and read as absent"
+)
+_PSEUDO_FAMILY_ALPHABET = string.ascii_letters + string.digits + "_."
+
+
+@functools.lru_cache(maxsize=1)
+def struct3d_pseudo_family_ids() -> np.ndarray:
+    """Sorted family ids (`family_str_to_uint32`) of every `AF3D:<1 to 4 characters>` bucket; about a minute once."""
+    b2, alphabet = hashlib.blake2b, _PSEUDO_FAMILY_ALPHABET.encode()
+    labels = (b"AF3D:" + bytes(t) for k in range(1, 5) for t in itertools.product(alphabet, repeat=k))
+    ids = np.fromiter((int.from_bytes(b2(b, digest_size=4).digest(), "little") or 1 for b in labels), dtype=np.uint32)
+    return np.unique(ids)
+
+
+def _in_sorted(values: np.ndarray, sorted_ids: np.ndarray) -> np.ndarray:
+    pos = np.minimum(np.searchsorted(sorted_ids, values), sorted_ids.size - 1)
+    return sorted_ids[pos] == values
 # Stated in an index whose sequence sources include any of these (patterns as above)
 METAGENOMIC_REDUNDANCY_SOURCES: tuple[str, ...] = ("omg_prot50*", "mgnify_proteins*", "jgi_gem*")
 METAGENOMIC_REDUNDANCY_LIMITATION = (
@@ -1143,6 +1174,7 @@ def _index_struct3d_shards_stream(
     shard order with a given sequence hash is kept (`_struct3d_duplicate_mask`). Per-chain state is held in flat arrays
     (about 12 bytes per chain), so tens of millions of chains index within a few GiB."""
     conf_filter = confidence_filter or _structure_confidence_filter(None, None)
+    pseudo_ids = struct3d_pseudo_family_ids()
     shards: list[tuple[Path, str, str, dict[str, Any], str, str, int]] = []  # spec, structure kind, first chain
     pre_parts: list[np.ndarray] = []  # per chain: 0 candidate, 1 shield drop, 2 confidence drop
     null_parts: list[np.ndarray] = []
@@ -1244,6 +1276,8 @@ def _index_struct3d_shards_stream(
             continue
         offs = np.memmap(s_dir / str(doc["files"]["offsets"]["file"]), dtype=np.int64, mode="r", shape=(n_raw + 1,))
         active_residues = int(np.diff(offs)[active].sum())
+        fam = np.memmap(s_dir / str(doc["files"]["family_id"]["file"]), dtype=np.uint32, mode="r", shape=(n_raw,))
+        n_pseudo_family = int(np.sum(_in_sorted(np.asarray(fam), pseudo_ids) & active))
 
         s_start = sample_offsets[-1]
         s_end = s_start + n_active
@@ -1270,6 +1304,7 @@ def _index_struct3d_shards_stream(
                 "structure_kind": kind,
                 "mean_plddt_avg": doc.get("mean_plddt_avg") if kind == "predicted" else None,
                 "n_chains_confidence_null_active": int(np.sum(null_all[c0 : c0 + n_raw] & active)),
+                "n_chains_pseudo_family_active": n_pseudo_family,
                 "n_chains_dropped_confidence": n_conf,
                 "manifest_sha256": m_sha,
                 "training_files": shard_training_files(doc),
@@ -1370,6 +1405,7 @@ def _assemble_index_payload(
                 "n_chains_dropped_dedup": 0,
                 "n_chains_active": 0,
                 "n_chains_confidence_null_active": 0,
+                "n_chains_pseudo_family_active": 0,
                 "total_residues_active": 0,
                 "origin_tracks": set(),
             },
@@ -1381,6 +1417,8 @@ def _assemble_index_payload(
         rec["n_chains_dropped_dedup"] += int(e["n_chains_dropped_dedup"])
         rec["n_chains_active"] += int(e["n_chains_active"])
         rec["n_chains_confidence_null_active"] += int(e.get("n_chains_confidence_null_active", 0))
+        rec["n_chains_pseudo_family_active"] += int(e["n_chains_pseudo_family_active"])
+        rec["family_ids"] = STRUCT3D_PSEUDO_FAMILY_IDS
         rec["total_residues_active"] += int(e["total_residues_active"])
         rec["origin_tracks"].add(str(e["origin_track"]))
     for rec in s3d_by_tag.values():
@@ -2184,6 +2222,13 @@ class IndexedPanModalDataset(_TorchDataset[dict[str, Any]]):
         self.struct3d_shards: list[Struct3DMegacorpusShard] = [
             Struct3DMegacorpusShard(index.resolve_shard_path(str(e["rel_path"]))) for e in index.struct3d_shards
         ]
+        if self.struct3d_shards:  # accession-prefix buckets in 3D family ids read as absent
+            pseudo_ids = struct3d_pseudo_family_ids()
+            for sh3 in self.struct3d_shards:
+                fam = np.asarray(sh3.family_ids)
+                hit = _in_sorted(fam, pseudo_ids)
+                if hit.any():
+                    sh3.family_ids = np.where(hit, np.uint32(0), fam).astype(np.uint32)
 
         seq_raw_cum = [0]
         has_any_seq_drops = False

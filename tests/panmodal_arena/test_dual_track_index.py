@@ -1398,15 +1398,28 @@ def test_family_ids_that_are_not_layer1_families_read_as_absent(tmp_path: Path) 
             decontamination_shields=_make_valid_shields_dict(include_l3=False), min_free_gib=0.05,
             forbid_root_overlay=False,
         )
+    # structure chains: an accession-prefix bucket (AF3D:<4 characters>) and a real family
+    for name, fam in (("s3_bucket", "AF3D:A0A0"), ("s3_family", "CATH:1.10.10.10")):
+        sq = _rand_seq(rng, 64)
+        c = parse_ncaco_pdb_bytes(_make_synthetic_helical_pdb_text(sq, bfactor=88.0).encode(), record_id=name,
+                                  min_plddt=0.0, family_str=fam)
+        assert c is not None
+        write_struct3d_megacorpus_shard(
+            root / STRUCT3D_BASE_DIRNAME / name, [(c, np.zeros(len(sq), dtype=np.uint8))], shard_id=name,
+            source_tag="foldseek_afdb50", decontamination_shields=_make_valid_shields_dict(include_l3=True),
+            min_free_gib=0.05, forbid_root_overlay=False,
+        )
     doc = build_track_a_zero_leakage_index(root, verify_binary_sha256=True)
     by_name = {e["shard_id"]: e for e in doc["seq_shards"]}
     assert [(by_name[n]["family_ids_layer1"], by_name[n]["sampling_component"]) for n in ("omg", "u90")] == [
         (False, "cluster_less"), (True, "annotated_family")]
     assert doc["by_source_tag"]["sequences"]["omg_prot50_00003"]["family_ids"].startswith("the assembly or sample")
     assert doc["known_limitations"] == [METAGENOMIC_REDUNDANCY_LIMITATION]
+    assert doc["by_source_tag"]["structures_3d"]["foldseek_afdb50"]["n_chains_pseudo_family_active"] == 1
 
     ds = IndexedPanModalDataset(DualTrackCorpusIndex(doc, megacorpus_root=root, index_sha256="f" * 64))
     assert [ds.get_seq_family_id(i) for i in range(ds.n_seq_items)] == [0, 0, 5, 6]
+    assert [int(sh3.family_ids[0]) for sh3 in ds.struct3d_shards] == [0, family_str_to_uint32("CATH:1.10.10.10")]
     by_name["u90"]["family_ids_layer1"] = False
     with pytest.raises(ValueError, match="rebuild the index"):
         IndexedPanModalDataset(DualTrackCorpusIndex(doc, megacorpus_root=root, index_sha256="f" * 64))
