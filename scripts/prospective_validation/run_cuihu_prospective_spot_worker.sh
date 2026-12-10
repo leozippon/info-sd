@@ -4,7 +4,7 @@
 #   /bin/sh -lc 'exec bash /mnt/c20250608/liuzipeng/scripts/run_cuihu_prospective_spot_worker.sh <task_key>'
 set -uo pipefail
 
-TASK_KEY="${1:?Usage: run_cuihu_prospective_spot_worker.sh <demand_cal*|demand_blind*|supply_rand_*|supply_cal*|supply_blind*|struct_div_*|m2000_multiseed*>}"
+TASK_KEY="${1:?Usage: run_cuihu_prospective_spot_worker.sh <demand_cal*|demand_blind*|supply_rand_*|supply_blind*|struct_div_*|m2000_multiseed*>}"
 
 export OMP_NUM_THREADS=4
 export NCCL_IB_DISABLE=1
@@ -232,18 +232,6 @@ case "${TASK_KEY}" in
       --eval-max-sequences 4096 \
       --eval-draws 8 \
       --cache-dir "${CACHE_DIR}"
-    exit $?
-    ;;
-
-  supply_cal*)
-    BUNDLE_DIR="$(resolve_demand_bundle_dir)"
-    if [[ -z "${BUNDLE_DIR}" ]]; then
-      echo "[ERROR] Missing fixed_d64m demand bundle_manifest.json under ${INPUTS_ROOT}" | tee -a "${RUN_LOG}"
-      exit 1
-    fi
-    SUPPLY_OUT="${PROSP_ROOT}/supply_data_collapse"
-    mkdir -p "${SUPPLY_OUT}"
-    run_queue_until_drained "${SUPPLY_OUT}/supply_calibration_queue.json" "${SUPPLY_OUT}" calibration "${BUNDLE_DIR}"
     exit $?
     ;;
 

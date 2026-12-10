@@ -27,7 +27,6 @@ from .demand_supply_matrix import (
     queue_demand_blind_specs,
     queue_demand_calibration_specs,
     queue_supply_blind_specs,
-    queue_supply_calibration_specs,
     run_prospective_worker_queue,
 )
 from .flagship_adjacent_controls import (
@@ -116,7 +115,6 @@ __all__ = [
     "queue_demand_blind_specs",
     "queue_demand_calibration_specs",
     "queue_supply_blind_specs",
-    "queue_supply_calibration_specs",
     "run_prospective_worker_queue",
     "run_structure_diversity_arm",
     "summarize_structure_diversity_intervention",

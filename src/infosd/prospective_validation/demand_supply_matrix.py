@@ -1,28 +1,26 @@
-"""Prospective Blind-Validation Suite for InfoSD Demand Scaling & Supply Data Collapse.
+"""Prospective Blind-Validation Suite for InfoSD Demand Scaling & Cross-Supply Reciprocity.
 
-Implements two strictly pre-registered prospective blind-prediction experiments:
-  1. Demand Diversity Matrix — Fixed-D (D = 64,000,000 deduplicated true AA residues) Superfamily Diversity
-     M x Capacity P Blind Matrix:
-       - Calibration Phase: M in {512, 1024, 2048} across P in {8M, 20M, 50M, 125M, 300M}
-         trained for 14 epochs (896,000,000 realized non-padding AA residues).
-       - Pre-Registration Freeze: Fits Hill saturation of total reusable gain
-         delta_h_shared_cal + delta_h_family (= log2(20) - L_H_cal, with L_H_cal = L_H(T_F_star))
-         to extract P_90(M) (and cross-check P_85(M)), fits InfoSD sublinear demand scaling
-         P_90(M) = p_shared + a * M^alpha (= [K_shared + A * M^alpha] / c(14)), and commits
-         frozen_demand_predictions.json (+ .sha256) to Git HEAD before blind runs.
-       - Blind Phase: M in {4096, 8192}, blocked by hard Git HEAD + SHA-256 verification.
-  2. Supply Data Collapse — Fixed-Corpus Varying Per-Parameter Supply c(14) Blind Test & Zero-Refit Collapse:
-       - Config A (config_a_dense_attnres_mlm15): High c_A(14) — Dense Block AttnRes (V=20) + MLM-15%.
-       - Config B (config_b_engram2x_mlm15): Medium c_B(14) — Block AttnRes + 2x Engram + MLM-15%.
-       - Config C (config_c_bpe4096_mlm40 / config_c_bpe4096_mlm15): Low c_C(14) — Block AttnRes +
-         bpe4096 static subword vocabulary + MLM-40% (or MLM-15%).
-       - Unified Readout Invariant: All 3 configs (including bpe4096 Config C) are evaluated on F
-         and H under the exact same 16 deterministic 15% single-residue AA20 masks and unseen-fold
-         convex scalar temperature T_F_star.
-       - Pure-Random Calibration & Zero-Free-Parameter Collapse: Calibrates c_j(14) on a frozen
-         pure-random AA20 pool with zero natural data, freezes P_hat_{90,j} = [c_A(14)/c_j(14)] P_{90,A}
-         in Git HEAD before running Configs B & C on natural data, and evaluates zero-refit data
-         collapse along eta(14) = c_j(14) * P_total / K_reuse.
+Implements two pre-registered prospective blind-prediction experiments:
+  1. Demand Diversity Matrix — fixed D (64,000,000 deduplicated AA residues, 14 epochs), superfamily
+     diversity M x capacity P with Config A:
+       - Calibration phase: M in {512, 1024, 2048} over the capacity tiers of the queued design.
+       - Freeze: the model-free threshold capacity P_theta(M) (first crossing of theta * y_top(M) on the
+         isotonic tier-mean curve, log-P interpolation, never extrapolated) for the observables
+         reuse = delta_h_shared_cal + delta_h_family (primary), family and shared; competing prediction
+         models for P_theta at the blind tiers (InfoSD prior with published (K_shared, A, alpha) and one
+         fitted scale, fixed-alpha and free InfoSD forms, the fixed-D constant null, power law and
+         log-linear in M) with seed-bootstrap prediction intervals; and the verbatim decision rule.
+       - Blind phase: M in {4096, 8192}; queues are built only from a frozen file committed in Git HEAD
+         and workers verify the shipped frozen file against the queue's SHA-256 (no Git needed).
+  2. Cross-Supply Reciprocity — fixed natural corpus at a calibration M, varying per-parameter supply:
+       - Config A (config_a_dense_attnres_mlm15), Config B (config_b_engram2x_mlm15), Config C
+         (config_c_bpe4096_mlm40 / config_c_bpe4096_mlm15), all read out with the same deterministic
+         15% single-residue AA20 masks.
+       - c_j is measured on a frozen pure-random AA20 pool, c_j(E) = D_rand [H_ref - L_train(E)]_+ / P_total,
+         with H_ref the lowest held-out loss of any non-memorizing predictor (unigram cross-entropy or
+         temperature-calibrated held-out loss over all configs and epochs) and a convergence rule for c_infty.
+       - Freeze: P_hat_theta,j = (c_A / c_j) P_theta,A from Exp-1 Config A calibration cells, against the
+         parameter-count-only null, before Configs B and C touch natural data.
 """
 from __future__ import annotations
 
@@ -71,7 +69,7 @@ from ..architectures.spec import (
     assert_no_forbidden_infra_strings,
     slugify_token,
 )
-from ..core.notation import compute_supply_demand_ledger, stamp_infosd_primary_keys
+from ..core.notation import load_infosd_json, stamp_infosd_primary_keys
 from ..distributed_eval import (
     all_reduce_sum_f64,
     build_canonical_batches,
@@ -164,6 +162,91 @@ ACCEPTED_FROZEN_SUPPLY_SCHEMAS: frozenset[str] = frozenset(
     {FROZEN_SUPPLY_PREDICTION_SCHEMA, "infosd_exp2_frozen_supply_predictions"}
 )
 SUPPLY_COLLAPSE_RECEIPT_SCHEMA: str = "infosd_supply_collapse_validation_receipt"
+DEMAND_FREEZE_DIAGNOSTIC_SCHEMA: str = "infosd_demand_freeze_diagnostic"
+
+# Frozen files written by this protocol carry this tag; files from the superseded Hill-fit freeze do not.
+FROZEN_PROTOCOL: str = "isotonic_threshold_capacity"
+
+# Repository root of the executing code bundle (works with or without `.git`, on every cluster).
+CODE_ROOT: Path = Path(__file__).resolve().parents[3]
+FROZEN_DEMAND_REL_PATH: str = "configs/prospective_validation/frozen_demand_predictions.json"
+FROZEN_SUPPLY_REL_PATH: str = "configs/prospective_validation/frozen_supply_predictions.json"
+PUBLISHED_SIZING_REL_PATH: str = (
+    "results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_calibration_and_sizing.json"
+)
+
+# Model-free threshold-capacity statistic
+DEMAND_OBSERVABLES: dict[str, tuple[str, ...]] = {
+    "reuse": ("delta_h_shared_cal", "delta_h_family"),
+    "family": ("delta_h_family",),
+    "shared": ("delta_h_shared_cal",),
+}
+PRIMARY_OBSERVABLE: str = "reuse"
+THRESHOLD_GRID: tuple[float, ...] = (0.80, 0.90, 0.95)
+PRIMARY_THRESHOLD: float = 0.90
+DEFAULT_BOOTSTRAP_DRAWS: int = 2000
+DEFAULT_BOOTSTRAP_SEED: int = 20261209
+MIN_VALID_BOOTSTRAP_FRACTION: float = 0.95
+
+# Pre-registered decision thresholds (the Exp-1 refutation slope ceiling is half the slope implied by the
+# published prior and is computed into each frozen file, never hard-coded)
+DECISION_LOG_ERROR_TOLERANCE: float = math.log(1.5)
+SUPPLY_RATIO_SCALE_TOLERANCE: float = 0.25
+SUPPLY_CONVERGENCE_TAIL_FRACTION: float = 0.25
+SUPPLY_CONVERGENCE_REL_TOL: float = 0.05
+HELDOUT_RANDOM_SEED_OFFSET: int = 1_000_003
+DROPOUT_SEED_OFFSET: int = 2_000_003
+
+# Random-supply memorization reference: `H_ref` = min(unigram held-out cross-entropy, temperature-calibrated
+# held-out loss) over every trajectory point of every config of one random-data specification and scale.
+SUPPLY_REFERENCE_PROTOCOL: str = "min_unigram_or_calibrated_heldout"
+SUPPLY_TRAJECTORY_FIELDS: tuple[str, ...] = (
+    "epoch",
+    "L_train",
+    "L_heldout_raw",
+    "L_heldout_cal",
+    "T_heldout",
+    "H_unigram",
+)
+
+# Every pre-registered natural run trains on one 8-GPU node: global batch = batch_size * grad_accum_steps * 8,
+# and the peak LR (`compute_peak_lr(base_lr, global batch)`) and optimizer step count follow from it.
+CANONICAL_TRAINING_WORLD_SIZE: int = 8
+
+DEMAND_MODEL_IDS: tuple[str, ...] = (
+    "infosd_prior",
+    "infosd_fixed_alpha",
+    "infosd_free",
+    "fixed_d_constant",
+    "power_law_m",
+    "log_linear_m",
+)
+# `infosd_free` is exactly determined on three calibration M and is reported for completeness only.
+DECISIVE_DEMAND_MODEL_IDS: tuple[str, ...] = tuple(m for m in DEMAND_MODEL_IDS if m != "infosd_free")
+FREE_EXPONENT_BOUNDS: tuple[float, float] = (0.0, 2.0)
+
+# Per-tier training settings copied verbatim from the calibration design into every blind spec
+DESIGN_TEMPLATE_FIELDS: tuple[str, ...] = (
+    "target_p_total",
+    "bpe_vocab_size",
+    "max_seq_len",
+    "batch_size",
+    "grad_accum_steps",
+    "optimizer",
+    "lr_schedule",
+    "weight_decay",
+    "muon_lr",
+    "precision",
+    "eval_draws",
+    "eval_max_sequences",
+)
+DESIGN_GLOBAL_FIELDS: tuple[str, ...] = (
+    "config_id",
+    "target_d_tokens",
+    "epochs",
+    "target_realized_tokens",
+    "training_mask_rate",
+)
 
 DEMAND_CALIBRATION_M_TIERS: tuple[int, ...] = (512, 1024, 2048)
 DEMAND_BLIND_M_TIERS: tuple[int, ...] = (4096, 8192)
@@ -331,116 +414,154 @@ def resolve_git_head_commit(cwd: Path | str | None = None) -> str:
     return "uncommitted"
 
 
+def _git_toplevel(path: Path) -> Path:
+    """Return the Git work-tree root containing `path` (raises when `path` is not inside a work tree)."""
+    proc = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=str(path if path.is_dir() else path.parent),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError(
+            f"{path} is not inside a Git work tree (git rev-parse --show-toplevel: {proc.stderr.strip()})"
+        )
+    return Path(proc.stdout.strip()).resolve()
+
+
+def _require_sha256_sidecar(path: Path) -> str:
+    """Return the SHA-256 of `path` after checking that its `.sha256` sidecar exists and matches."""
+    sha_path = path.with_name(f"{path.name}.sha256")
+    if not path.is_file():
+        raise RuntimeError(f"Missing file {path}")
+    if not sha_path.is_file():
+        raise RuntimeError(f"Missing .sha256 sidecar {sha_path}")
+    actual = sha256_file(path)
+    tokens = sha_path.read_text(encoding="utf-8").strip().split()
+    if not tokens or tokens[0] != actual:
+        raise RuntimeError(
+            f"SHA-256 mismatch on {path} (disk={actual}, sidecar={tokens[0] if tokens else 'empty'})"
+        )
+    return actual
+
+
+def _require_schema(doc: Any, path: Path, expected_schema: str | Collection[str]) -> dict[str, Any]:
+    allowed = {expected_schema} if isinstance(expected_schema, str) else {str(s) for s in expected_schema}
+    if not isinstance(doc, dict) or doc.get("schema") not in allowed:
+        got = doc.get("schema") if isinstance(doc, dict) else type(doc).__name__
+        raise RuntimeError(f"Schema mismatch in {path}: expected {sorted(allowed)!r}, got {got!r}")
+    return doc
+
+
 def verify_frozen_prediction_committed(
     pred_json: Path | str,
     repo_root: Path | str | None = None,
     *,
     expected_schema: str | Collection[str] | None = None,
-    skip_git_head_check: bool = False,
 ) -> dict[str, Any]:
-    """Hard pre-registration blind gate verifying SHA-256 sidecar AND Git `HEAD` blob commitment.
+    """Hub-side pre-registration gate: the frozen file must be committed in Git `HEAD` and unmodified.
 
-    Enforces:
-      1. `pred_json` and `pred_json.sha256` exist on disk and match SHA-256 exactly.
-      2. JSON parses cleanly and matches `expected_schema` when provided.
-      3. Unless `skip_git_head_check=True` (strictly for isolated non-git unit-test fixtures),
-         `git cat-file -e HEAD:<rel_path>` succeeds (`returncode == 0`) AND the committed
-         `HEAD:<rel_path>` blob's SHA-256 matches `pred_json`'s on-disk SHA-256 (blocking both
-         uncommitted predictions and post-commit tampering).
+    Enforces that `pred_json` and its `.sha256` sidecar agree, that the JSON matches `expected_schema`,
+    and that `HEAD:<rel_path>` exists with a blob whose SHA-256 equals the on-disk file (blocking both
+    uncommitted predictions and post-commit edits). Runs only where Git exists (queue building and
+    evaluation on the hub); cluster workers use `verify_shipped_frozen_prediction` instead.
     """
     p_json = Path(pred_json).resolve()
-    sha_path = p_json.with_name(f"{p_json.name}.sha256")
-    if not p_json.is_file():
-        raise RuntimeError(
-            f"Pre-registration blind gate blocked execution: missing frozen prediction file {p_json}"
-        )
-    if not sha_path.is_file():
-        raise RuntimeError(
-            f"Pre-registration blind gate blocked execution: missing .sha256 sidecar {sha_path}"
-        )
-
-    actual_sha = sha256_file(p_json)
-    sha_tokens = sha_path.read_text(encoding="utf-8").strip().split()
-    if not sha_tokens or sha_tokens[0] != actual_sha:
-        raise RuntimeError(
-            f"Pre-registration blind gate blocked execution: SHA-256 mismatch on {p_json} "
-            f"(disk={actual_sha}, sidecar={sha_tokens[0] if sha_tokens else 'empty'})."
-        )
-
     try:
-        doc = json.loads(p_json.read_text(encoding="utf-8"))
-    except Exception as exc:
-        raise RuntimeError(f"Invalid JSON in frozen prediction file {p_json}: {exc}") from exc
-    if not isinstance(doc, dict):
-        raise RuntimeError(f"Expected JSON object in {p_json}, got {type(doc).__name__}")
+        actual_sha = _require_sha256_sidecar(p_json)
+    except RuntimeError as exc:
+        raise RuntimeError(f"Pre-registration blind gate blocked execution: {exc}") from exc
+    doc = json.loads(p_json.read_text(encoding="utf-8"))
     if expected_schema is not None:
-        allowed_schemas = (
-            {expected_schema}
-            if isinstance(expected_schema, str)
-            else {str(s) for s in expected_schema}
+        _require_schema(doc, p_json, expected_schema)
+
+    eff_root = Path(repo_root).resolve() if repo_root is not None else _git_toplevel(p_json)
+    try:
+        rel_path = p_json.relative_to(eff_root).as_posix()
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Pre-registration blind gate blocked execution: {p_json} lies outside repo_root {eff_root}"
+        ) from exc
+
+    exists_proc = subprocess.run(
+        ["git", "cat-file", "-e", f"HEAD:{rel_path}"],
+        cwd=str(eff_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if exists_proc.returncode != 0:
+        raise RuntimeError(
+            f"Pre-registration blind gate blocked execution: {rel_path} is NOT committed to Git HEAD "
+            f"(git cat-file -e HEAD:{rel_path} returned {exists_proc.returncode}). "
+            f"Commit frozen predictions before building blind queues or evaluating blind runs."
         )
-        if doc.get("schema") not in allowed_schemas:
-            raise RuntimeError(
-                f"Schema mismatch in {p_json}: expected {sorted(allowed_schemas)!r}, got {doc.get('schema')!r}"
-            )
-
-    if not skip_git_head_check:
-        if repo_root is not None:
-            eff_root = Path(repo_root).resolve()
-        else:
-            top_proc = subprocess.run(
-                ["git", "rev-parse", "--show-toplevel"],
-                cwd=str(p_json.parent),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if top_proc.returncode != 0 or not top_proc.stdout.strip():
-                raise RuntimeError(
-                    f"Pre-registration blind gate blocked execution: {p_json} is not inside a Git "
-                    f"repository (git rev-parse --show-toplevel failed: {top_proc.stderr.strip()})."
-                )
-            eff_root = Path(top_proc.stdout.strip()).resolve()
-
-        try:
-            rel_path = p_json.relative_to(eff_root).as_posix()
-        except ValueError as exc:
-            raise RuntimeError(
-                f"Pre-registration blind gate blocked execution: {p_json} lies outside repo_root {eff_root}"
-            ) from exc
-
-        exists_proc = subprocess.run(
-            ["git", "cat-file", "-e", f"HEAD:{rel_path}"],
-            cwd=str(eff_root),
-            capture_output=True,
-            text=True,
-            check=False,
+    blob_proc = subprocess.run(
+        ["git", "cat-file", "blob", f"HEAD:{rel_path}"],
+        cwd=str(eff_root),
+        capture_output=True,
+        check=False,
+    )
+    if blob_proc.returncode != 0:
+        raise RuntimeError(f"Pre-registration blind gate failed reading committed blob HEAD:{rel_path}")
+    head_blob_sha = hashlib.sha256(blob_proc.stdout).hexdigest()
+    if head_blob_sha != actual_sha:
+        raise RuntimeError(
+            f"Pre-registration blind gate detected uncommitted tampering of {rel_path}: "
+            f"disk sha256={actual_sha} != committed HEAD blob sha256={head_blob_sha}."
         )
-        if exists_proc.returncode != 0:
-            raise RuntimeError(
-                f"Pre-registration blind gate blocked execution: {rel_path} is NOT committed to Git HEAD "
-                f"(git cat-file -e HEAD:{rel_path} returned {exists_proc.returncode}). "
-                f"Commit frozen predictions before launching or evaluating Stage-2 blind runs."
-            )
-
-        blob_proc = subprocess.run(
-            ["git", "cat-file", "blob", f"HEAD:{rel_path}"],
-            cwd=str(eff_root),
-            capture_output=True,
-            check=False,
-        )
-        if blob_proc.returncode != 0:
-            raise RuntimeError(
-                f"Pre-registration blind gate failed reading committed blob HEAD:{rel_path}"
-            )
-        head_blob_sha = hashlib.sha256(blob_proc.stdout).hexdigest()
-        if head_blob_sha != actual_sha:
-            raise RuntimeError(
-                f"Pre-registration blind gate detected uncommitted tampering of {rel_path}: "
-                f"disk sha256={actual_sha} != committed HEAD blob sha256={head_blob_sha}."
-            )
-
     return doc
+
+
+def _verify_committed_frozen_file(
+    pred_json: Path | str,
+    repo_root: Path | str | None,
+    expected_schema: str,
+) -> tuple[dict[str, Any], str, str]:
+    """Verify a committed frozen file of this protocol; return `(doc, repo_relative_path, sha256)`."""
+    p_json = Path(pred_json).resolve()
+    doc = verify_frozen_prediction_committed(p_json, repo_root, expected_schema=expected_schema)
+    if doc.get("protocol") != FROZEN_PROTOCOL:
+        raise RuntimeError(
+            f"{p_json} was not written by the {FROZEN_PROTOCOL!r} freeze (protocol={doc.get('protocol')!r})"
+        )
+    eff_root = Path(repo_root).resolve() if repo_root is not None else _git_toplevel(p_json)
+    return doc, p_json.relative_to(eff_root).as_posix(), sha256_file(p_json)
+
+
+def verify_shipped_frozen_prediction(
+    rel_path: str | None,
+    expected_sha256: str | None,
+    *,
+    code_root: Path | str | None = None,
+    expected_schema: str | Collection[str],
+) -> dict[str, Any]:
+    """Run-time blind gate: the frozen file shipped in the code bundle must hash to the queue's SHA-256.
+
+    Needs no `.git`; `rel_path` is repository-relative and resolved against `code_root` (default: the
+    root of the executing code bundle).
+    """
+    if not rel_path:
+        raise RuntimeError("Blind spec carries no frozen_prediction_rel_path; rebuild the blind queue.")
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise RuntimeError(f"frozen_prediction_rel_path must be repository-relative, got {rel_path!r}")
+    if not expected_sha256 or not re.fullmatch(r"[0-9a-f]{64}", str(expected_sha256)):
+        raise RuntimeError(
+            "Blind queue carries no valid frozen_prediction_sha256; rebuild it with queue-*-blind on the hub."
+        )
+    root = Path(code_root).resolve() if code_root is not None else CODE_ROOT
+    path = root / rel
+    if not path.is_file():
+        raise RuntimeError(f"Pre-registration blind gate blocked execution: {rel_path} not shipped under {root}")
+    actual = sha256_file(path)
+    if actual != expected_sha256:
+        raise RuntimeError(
+            f"Pre-registration blind gate blocked execution: shipped {rel_path} sha256={actual} "
+            f"!= queue frozen_prediction_sha256={expected_sha256}"
+        )
+    return _require_schema(json.loads(path.read_text(encoding="utf-8")), path, expected_schema)
 
 
 # --------------------------------------------------------------------------- #
@@ -3038,16 +3159,18 @@ def enforce_prospective_phase_and_blind_gate(
     run_spec: ProspectiveRunSpec,
     *,
     allow_phase: str | None,
-    out_root: Path,
-    repo_root: Path | None = None,
+    frozen_prediction_sha256: str | None = None,
+    code_root: Path | str | None = None,
     max_calibration_m: int = 2048,
-    max_exp1_calibration_m: int | None = None,
-    skip_git_head_check: bool = False,
 ) -> None:
-    """Enforce strict Calibration vs Blind prospective pre-registration gate before executing any training run."""
+    """Enforce the calibration-vs-blind pre-registration gate before executing any training run.
+
+    Calibration specs may not touch M above `max_calibration_m` (for either experiment) and supply
+    calibration is Config A only. Blind specs run only if the frozen file shipped under `code_root`
+    hashes to the queue's `frozen_prediction_sha256`.
+    """
     canon_exp = canonicalize_experiment_name(run_spec.experiment)
     canon_phase = canonicalize_prospective_phase(run_spec.phase)
-    eff_max_cal_m = int(max_exp1_calibration_m) if max_exp1_calibration_m is not None else int(max_calibration_m)
 
     if allow_phase is not None:
         canon_allow = canonicalize_prospective_phase(str(allow_phase))
@@ -3057,45 +3180,32 @@ def enforce_prospective_phase_and_blind_gate(
                 f"(canonical={canon_phase!r}) != --allow-phase={allow_phase!r} (canonical={canon_allow!r})."
             )
 
-    if canon_exp == EXPERIMENT_DEMAND_MATRIX:
-        if canon_phase == PHASE_CALIBRATION:
-            if int(run_spec.m_superfamilies) > eff_max_cal_m:
-                raise RuntimeError(
-                    f"Hard calibration blind guard violation on {run_spec.run_id!r}: "
-                    f"m_superfamilies={run_spec.m_superfamilies} > {eff_max_cal_m} "
-                    f"is strictly forbidden in calibration phase!"
-                )
-        elif canon_phase == PHASE_BLIND:
-            rel = run_spec.frozen_prediction_rel_path or "frozen_demand_predictions.json"
-            pred_path = (out_root / rel) if not Path(rel).is_absolute() else Path(rel)
-            verify_frozen_prediction_committed(
-                pred_path,
-                repo_root=repo_root,
-                expected_schema=ACCEPTED_FROZEN_DEMAND_SCHEMAS,
-                skip_git_head_check=skip_git_head_check,
+    if canon_phase == PHASE_CALIBRATION:
+        if int(run_spec.m_superfamilies) > int(max_calibration_m):
+            raise RuntimeError(
+                f"Hard calibration blind guard violation on {run_spec.run_id!r}: "
+                f"m_superfamilies={run_spec.m_superfamilies} > {int(max_calibration_m)} "
+                f"is forbidden in calibration phase (blind demand tiers)."
             )
-        else:
-            raise RuntimeError(f"Invalid phase {run_spec.phase!r} for {run_spec.experiment!r}")
+        if canon_exp == EXPERIMENT_SUPPLY_COLLAPSE and run_spec.config_id != CONFIG_A_ID:
+            raise RuntimeError(
+                f"Hard supply calibration blind guard violation on {run_spec.run_id!r}: "
+                f"only {CONFIG_A_ID!r} may run on natural data before frozen_supply_predictions.json "
+                f"is committed (got {run_spec.config_id!r})!"
+            )
+        return
 
-    elif canon_exp == EXPERIMENT_SUPPLY_COLLAPSE:
-        if canon_phase == PHASE_CALIBRATION:
-            if run_spec.config_id != CONFIG_A_ID:
-                raise RuntimeError(
-                    f"Hard supply calibration blind guard violation on {run_spec.run_id!r}: "
-                    f"only {CONFIG_A_ID!r} may run on natural data before frozen_supply_predictions.json "
-                    f"is committed (got {run_spec.config_id!r})!"
-                )
-        elif canon_phase == PHASE_BLIND:
-            rel = run_spec.frozen_prediction_rel_path or "frozen_supply_predictions.json"
-            pred_path = (out_root / rel) if not Path(rel).is_absolute() else Path(rel)
-            verify_frozen_prediction_committed(
-                pred_path,
-                repo_root=repo_root,
-                expected_schema=ACCEPTED_FROZEN_SUPPLY_SCHEMAS,
-                skip_git_head_check=skip_git_head_check,
-            )
-        else:
-            raise RuntimeError(f"Invalid phase {run_spec.phase!r} for {run_spec.experiment!r}")
+    expected = (
+        FROZEN_DEMAND_PREDICTION_SCHEMA
+        if canon_exp == EXPERIMENT_DEMAND_MATRIX
+        else FROZEN_SUPPLY_PREDICTION_SCHEMA
+    )
+    verify_shipped_frozen_prediction(
+        run_spec.frozen_prediction_rel_path,
+        frozen_prediction_sha256,
+        code_root=code_root,
+        expected_schema=expected,
+    )
 
 
 def execute_prospective_run(
@@ -3104,8 +3214,8 @@ def execute_prospective_run(
     *,
     bundle: ProspectiveNaturalBundle,
     allow_phase: str | None = None,
-    repo_root: Path | str | None = None,
-    skip_git_head_check: bool = False,
+    frozen_prediction_sha256: str | None = None,
+    code_root: Path | str | None = None,
     device: torch.device | str | None = None,
     resume: bool = True,
     checkpoint_interval_sec: float = 300.0,
@@ -3116,13 +3226,11 @@ def execute_prospective_run(
 ) -> dict[str, Any]:
     """Execute one prospective natural training + unified 3-tier evaluation cell (`DDP` + Spot resume)."""
     out_root = Path(out_dir).resolve()
-    eff_repo_root = Path(repo_root).resolve() if repo_root is not None else None
     enforce_prospective_phase_and_blind_gate(
         run_spec,
         allow_phase=allow_phase,
-        out_root=out_root,
-        repo_root=eff_repo_root,
-        skip_git_head_check=skip_git_head_check,
+        frozen_prediction_sha256=frozen_prediction_sha256,
+        code_root=code_root,
     )
 
     ctx: DistributedContext = setup_distributed(device=device)
@@ -3592,8 +3700,7 @@ def run_prospective_worker_queue(
     *,
     bundle_dir: Path | str,
     allow_phase: str,
-    repo_root: Path | str | None = None,
-    skip_git_head_check: bool = False,
+    code_root: Path | str | None = None,
     max_runs: int | None = None,
     device: torch.device | str | None = None,
     resume: bool = True,
@@ -3606,17 +3713,16 @@ def run_prospective_worker_queue(
     q_doc = json.loads(q_path.read_text(encoding="utf-8"))
     raw_specs = list(q_doc.get("specs", []))
     specs = [ProspectiveRunSpec.from_dict(item) for item in raw_specs]
+    frozen_sha = q_doc.get("frozen_prediction_sha256")
 
     # Validate EVERY spec in the queue up front against --allow-phase and blind gate!
     out_root = Path(out_dir).resolve()
-    eff_repo = Path(repo_root).resolve() if repo_root is not None else None
     for sp in specs:
         enforce_prospective_phase_and_blind_gate(
             sp,
             allow_phase=allow_phase,
-            out_root=out_root,
-            repo_root=eff_repo,
-            skip_git_head_check=skip_git_head_check,
+            frozen_prediction_sha256=frozen_sha,
+            code_root=code_root,
         )
 
     ctx = setup_distributed(device=device)
@@ -3654,8 +3760,8 @@ def run_prospective_worker_queue(
                 out_root,
                 bundle=bundle,
                 allow_phase=allow_phase,
-                repo_root=eff_repo,
-                skip_git_head_check=skip_git_head_check,
+                frozen_prediction_sha256=frozen_sha,
+                code_root=code_root,
                 device=ctx.device,
                 resume=resume,
                 checkpoint_interval_sec=checkpoint_interval_sec,
@@ -3733,6 +3839,182 @@ def _build_or_load_frozen_random_aa_store(
     return PackedSequenceStore(tokens_flat=flat, offsets=offsets, lengths=lengths)
 
 
+def _trajectory_epoch_grid(epochs: int, points: int) -> list[int]:
+    """Fixed trajectory epoch grid `ceil(k E / n)` for `k = 1..n` (always ends at the final epoch `E`)."""
+    e_total = int(epochs)
+    if e_total < 1:
+        raise ValueError(f"epochs must be >= 1, got {epochs}")
+    n_pts = max(1, min(int(points), e_total))
+    return sorted({int(math.ceil(k * e_total / n_pts)) for k in range(1, n_pts + 1)})
+
+
+def assess_supply_convergence(trajectory: Sequence[Mapping[str, Any]], epochs: int) -> dict[str, Any]:
+    """Pre-registered `c_infty` convergence rule on the fixed epoch grid.
+
+    Converged iff `|c(E) - c(E_ref)| / c(E) < 5%`, where `E` is the final epoch and `E_ref` the last grid
+    epoch at or before `0.75 E` (relative change over the last 25% of epochs).
+    """
+    final = trajectory[-1] if trajectory else None
+    if final is None or int(final["epoch"]) != int(epochs):
+        raise ValueError(f"Trajectory must end at the final epoch {epochs}")
+    limit = (1.0 - SUPPLY_CONVERGENCE_TAIL_FRACTION) * float(epochs)
+    refs = [pt for pt in trajectory if float(pt["epoch"]) <= limit]
+    out: dict[str, Any] = {
+        "rule": (
+            f"converged iff |c(E) - c(E_ref)| / c(E) < {SUPPLY_CONVERGENCE_REL_TOL} with E_ref the last grid "
+            f"epoch <= {1.0 - SUPPLY_CONVERGENCE_TAIL_FRACTION} E"
+        ),
+        "final_epoch": int(epochs),
+        "reference_epoch": None,
+        "relative_change": None,
+        "reason": None,
+    }
+    c_final = float(final["c_tot_t"])
+    if not refs:
+        return {**out, "status": "not_converged", "reason": "no_grid_epoch_before_final_quarter"}
+    ref = refs[-1]
+    out["reference_epoch"] = int(ref["epoch"])
+    if c_final <= 0.0:
+        return {**out, "status": "not_converged", "reason": "nonpositive_final_supply"}
+    rel = abs(c_final - float(ref["c_tot_t"])) / c_final
+    out["relative_change"] = float(rel)
+    return {**out, "status": "converged" if rel < SUPPLY_CONVERGENCE_REL_TOL else "not_converged"}
+
+
+def _supply_record_problem(rec: Mapping[str, Any]) -> str | None:
+    """Why a per-config random-supply record cannot enter `supply_constants_from_trajectories`, if it cannot."""
+    traj = rec.get("trajectory") or []
+    if rec.get("memorization_reference") != SUPPLY_REFERENCE_PROTOCOL or not traj:
+        return f"lacks the {SUPPLY_REFERENCE_PROTOCOL} trajectory (recalibrate with the current calibrate-random-supply)"
+    missing = sorted({f for pt in traj for f in SUPPLY_TRAJECTORY_FIELDS if pt.get(f) is None})
+    if missing:
+        return f"trajectory lacks fields {missing}"
+    if int(traj[-1]["epoch"]) != int(rec["epochs"]):
+        return f"trajectory ends at epoch {traj[-1]['epoch']}, not the final epoch {rec['epochs']}"
+    return None
+
+
+def supply_constants_from_trajectories(records: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Common memorization reference `H_ref` and per-config supply `c_j(E)` for one random-data spec and scale.
+
+    `H_ref` (`bits/res`) is the lowest held-out loss of any non-memorizing predictor available: the minimum
+    over every config and trajectory point of the unigram cross-entropy `H_unigram` and of the
+    temperature-calibrated held-out loss `L_heldout_cal`. Then `c_j(E) = D_rand [H_ref - L_train,j(E)]_+ /
+    P_total,j` with the raw (`T = 1`) train-slice loss (never temperature-scaled); `c_infty,j` is the
+    final-epoch value only when `assess_supply_convergence` passes. The spread of the per-config minima
+    is recorded as a diagnostic only.
+    """
+    problems = {cid: why for cid, rec in records.items() if (why := _supply_record_problem(rec)) is not None}
+    if problems or not records:
+        raise RuntimeError(f"Unusable random-supply records: {problems or 'none given'}")
+    spec_keys = ("d_rand_tokens", "heldout_reference_tokens", "epochs", "trajectory_epoch_grid")
+    specs = {json.dumps([rec[k] for k in spec_keys]) for rec in records.values()}
+    if len(specs) != 1:
+        raise RuntimeError(f"Random-supply records differ in their random-data specification {spec_keys}: {specs}")
+
+    candidates: list[tuple[float, dict[str, Any]]] = []
+    per_config_min: dict[str, float] = {}
+    for cid, rec in records.items():
+        own = [
+            (float(pt[field]), {"source": source, "config_id": cid, "epoch": int(pt["epoch"])})
+            for pt in rec["trajectory"]
+            for field, source in (("H_unigram", "unigram"), ("L_heldout_cal", "heldout_calibrated"))
+        ]
+        per_config_min[cid] = min(v for v, _ in own)
+        candidates.extend(own)
+    h_ref, h_src = min(candidates, key=lambda c: c[0])
+
+    configs: dict[str, Any] = {}
+    for cid, rec in records.items():
+        d_rand = float(rec["d_rand_tokens"])
+        p_tot = float(rec["parameter_counts"]["n_params_total"])
+        c_traj = [
+            {"epoch": int(pt["epoch"]), "c_tot_t": d_rand * max(0.0, h_ref - float(pt["L_train"])) / p_tot}
+            for pt in rec["trajectory"]
+        ]
+        conv = assess_supply_convergence(c_traj, int(rec["epochs"]))
+        c_final = float(c_traj[-1]["c_tot_t"])
+        configs[cid] = {
+            "c_trajectory": c_traj,
+            "convergence": conv,
+            "c_final": c_final,
+            "c_infty": c_final if conv["status"] == "converged" else None,
+            "memorized_bits_final": c_final * p_tot,
+        }
+    return {
+        "protocol": SUPPLY_REFERENCE_PROTOCOL,
+        "H_ref": float(h_ref),
+        "H_ref_source": h_src,
+        "per_config_min_reference": per_config_min,
+        "per_config_min_reference_spread": float(max(per_config_min.values()) - min(per_config_min.values())),
+        "configs": configs,
+    }
+
+
+def _random_pool_readout(
+    model: nn.Module,
+    store: PackedSequenceStore,
+    tokenizer: NaturalProteinTokenizer | None,
+    *,
+    forward_batch: int,
+    precision: str,
+    n_draws: int,
+    eval_seed: int,
+    ctx: DistributedContext,
+    unigram_log_q: torch.Tensor | None = None,
+) -> dict[str, float]:
+    """Unified 15% single-residue AA20 readout (`bits/res`) shared by Configs A, B, and C.
+
+    Returns the raw (`T = 1`) loss `L`. With `unigram_log_q` (the held-out reference) it also returns the
+    loss `L_cal` at the scalar temperature `T` fitted on this same sample, and the cross-entropy
+    `H_unigram` of the same masked targets and weights under the residue distribution `unigram_log_q`.
+    """
+    if tokenizer is not None:
+        lg, tg, wt, _ = collect_bpe_split_unified_aa20_logits(
+            model,
+            store,
+            tokenizer,
+            forward_batch_size=max(64, 2 * int(forward_batch)),
+            precision=precision,
+            n_draws=max(1, int(n_draws)),
+            eval_seed=int(eval_seed),
+            mask_rate=DEFAULT_UNIFIED_MASK_RATE,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
+        )
+    else:
+        lg, tg, wt, _ = collect_aa20_split_masked_logits(
+            model,
+            store,
+            batch_size=max(8, int(forward_batch)),
+            precision=precision,
+            n_draws=max(1, int(n_draws)),
+            eval_seed=int(eval_seed),
+            mask_rate=DEFAULT_UNIFIED_MASK_RATE,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
+        )
+    dist_kw: dict[str, Any] = {"device": ctx.device, "is_distributed": ctx.is_distributed}
+    if unigram_log_q is None:
+        return {"L": evaluate_logits_at_fixed_temperature(lg, tg, wt, temperature=1.0, **dist_kw)}
+    cal = compute_distributed_temperature_calibrated_bits(lg, tg, weights=wt, **dist_kw)
+    uni = unigram_log_q.to(dtype=torch.float32).unsqueeze(0).expand(int(tg.numel()), -1)
+    return {
+        "L": float(cal["raw_bits_per_tok"]),
+        "L_cal": float(cal["calibrated_bits_per_tok"]),
+        "T": float(cal["optimal_temperature"]),
+        "H_unigram": evaluate_logits_at_fixed_temperature(uni, tg, wt, temperature=1.0, **dist_kw),
+    }
+
+
+def _broadcast_rank0_flag(flag: bool, ctx: DistributedContext) -> bool:
+    if not ctx.is_distributed:
+        return bool(flag)
+    t = torch.tensor([1 if flag else 0], dtype=torch.int64, device=ctx.device)
+    dist.broadcast(t, src=0)
+    return bool(int(t.item()))
+
+
 def calibrate_pure_random_supply(
     out_dir: Path | str,
     *,
@@ -3757,18 +4039,27 @@ def calibrate_pure_random_supply(
     seed: int = 20261209,
     device: torch.device | str | None = None,
     cache_dir: Path | str | None = None,
+    trajectory_points: int = 20,
+    checkpoint_interval_sec: float = 300.0,
 ) -> dict[str, Any]:
-    """Calibrate per-parameter effective supply `c_j` (`bits/param`) on a frozen pure-random AA20 pool.
+    """Calibrate per-parameter effective supply `c_j(E)` (`bits/param`) on a frozen pure-random AA20 pool.
 
-    Uses ZERO natural protein data:
-      - Generates/loads frozen i.i.d. uniform AA20 sequences (`K_reuse = 0`, true entropy `D_rand * log2(20)`).
-      - When `scale_pool_with_p=True`, draws a deterministic prefix slice of `D_rand = pool_tokens_per_param * P`
-        from the frozen `300M`-residue master random pool (`D_rand * H_0 >= 3.46 * P >> c_infty * P`).
-        When `scale_pool_with_p=False`, uses the full `d_rand_master_tokens` pool directly.
-      - For `bpe4096` Config C, trains BPE merges on an independent disjoint i.i.d. random AA20 stream
-        (zero overlap with `rand_aa_store`, zero natural data) and measures exact sequence compression bits
-        `[D_rand * H_0 - NLL_bits(pool)]_+` stored in `P_total` via the unified zero-leakage 15%
-        single-residue AA20 conditional readout.
+    Uses ZERO natural protein data. At each epoch of a fixed grid (`trajectory_points` evenly spaced
+    epochs) every config records, under the unified 15% single-residue AA20 readout: the raw (`T = 1`)
+    eval-mode loss `L_train` on a fixed slice of the training pool; on an independent i.i.d. uniform AA20
+    pool with the same length structure, the raw loss `L_heldout_raw`, the temperature `T_heldout`
+    fitted on that held-out sample and the calibrated loss `L_heldout_cal`; and the cross-entropy
+    `H_unigram` of the same held-out targets under the training pool's residue frequencies. Supply is
+    `c_j(E) = D_rand * [H_ref - L_train(E)]_+ / P_total` with `H_ref` the lowest of those non-memorizing
+    references (`supply_constants_from_trajectories`): each per-config record stores its own provisional
+    reference, and the summary (and `freeze_supply_predictions`) the common reference over all configs.
+    A held-out loss above the unigram entropy (overfitting, or bpe4096 Config C reading above `log2(20)`)
+    therefore never removes memorized bits.
+
+    Each config checkpoints (model, optimizer, counters, trajectory, generator state) every
+    `checkpoint_interval_sec` at optimizer-step boundaries and resumes exactly after preemption.
+    When `scale_pool_with_p=True`, `D_rand = pool_tokens_per_param * P` is a prefix slice of the frozen
+    master pool; for bpe4096 Config C the BPE merges are trained on an independent disjoint random stream.
     """
     ctx = setup_distributed(device=device)
     out_root = Path(out_dir).resolve()
@@ -3805,6 +4096,8 @@ def calibrate_pure_random_supply(
     )
     d_rand_realized = int(rand_aa_store.total_tokens)
     target_realized_toks = int(epochs) * d_rand_realized
+    grid = _trajectory_epoch_grid(epochs, trajectory_points)
+    grid_set = set(grid)
 
     # Keep Engram k-mer orders in the collided regime (20^k <= D_rand / 6):
     # resolves to canonical (3, 4, 5) for all pools D_rand >= 20M (including production 300M),
@@ -3814,7 +4107,7 @@ def calibrate_pure_random_supply(
     )
     eff_engram_orders: tuple[int, ...] = collided_orders if collided_orders else (2,)
 
-    # Shared eval slice of the frozen random training pool for unbiased pool NLL estimation
+    # Fixed slice of the training pool and an independent held-out random pool with identical lengths
     n_eval_seq = min(int(rand_aa_store.n_sequences), int(eval_max_sequences))
     eval_end_off = int(rand_aa_store.offsets[n_eval_seq])
     eval_aa_slice = PackedSequenceStore(
@@ -3822,19 +4115,41 @@ def calibrate_pure_random_supply(
         offsets=rand_aa_store.offsets[: n_eval_seq + 1].copy(),
         lengths=rand_aa_store.lengths[:n_eval_seq].copy(),
     )
+    heldout_store = _build_or_load_frozen_random_aa_store(
+        d_rand_tokens=eval_end_off,
+        seq_len=seq_len,
+        data_seed=int(seed) + HELDOUT_RANDOM_SEED_OFFSET,
+        cache_dir=None,
+    )
+    if not np.array_equal(heldout_store.lengths, eval_aa_slice.lengths):
+        raise RuntimeError("Held-out random reference must share the training-slice length structure")
+    # Unigram reference: residue frequencies of the training pool (the stream every config trains on)
+    pool_flat = rand_aa_store.tokens_flat
+    aa_counts = np.zeros(VOCAB_AA, dtype=np.int64)
+    for s in range(0, int(pool_flat.size), 1 << 24):
+        chunk_counts = np.bincount(pool_flat[s : s + (1 << 24)], minlength=VOCAB_AA)
+        if chunk_counts.size != VOCAB_AA:
+            raise RuntimeError(f"Training pool holds token ids outside the 20 AAs (max {chunk_counts.size - 1})")
+        aa_counts += chunk_counts
+    if np.any(aa_counts == 0):
+        raise RuntimeError(f"Training pool residue counts must cover exactly the 20 AAs, got {aa_counts.tolist()}")
+    unigram_log_q = torch.from_numpy(np.log(aa_counts / float(aa_counts.sum())))
 
     per_config_results: dict[str, Any] = {}
     ac_ctx = _eval_autocast_ctx(ctx.device, precision)
 
     for cfg_raw in configs:
         cid = str(cfg_raw).strip().lower()
-        cfg_cache_json = out_root / f"random_supply_{cid}_{canon_scale}_d{d_rand_realized}_ep{int(epochs)}_s{int(seed)}.json"
+        cfg_tag = f"random_supply_{cid}_{canon_scale}_d{d_rand_realized}_ep{int(epochs)}_s{int(seed)}"
+        cfg_cache_json = out_root / f"{cfg_tag}.json"
         if cfg_cache_json.is_file() and Path(f"{cfg_cache_json}.sha256").is_file():
             cached_rec = json.loads(cfg_cache_json.read_text(encoding="utf-8"))
             if (
                 cached_rec.get("config_id") == cid
+                and cached_rec.get("memorization_reference") == SUPPLY_REFERENCE_PROTOCOL
                 and int(cached_rec.get("d_rand_tokens", -1)) == d_rand_realized
                 and int(cached_rec.get("epochs", -1)) == int(epochs)
+                and list(cached_rec.get("trajectory_epoch_grid", [])) == grid
             ):
                 per_config_results[cid] = cached_rec
                 continue
@@ -3927,6 +4242,45 @@ def calibrate_pure_random_supply(
             scale_muon_by_width_and_loop=True,
         )
 
+        # Exact resume from the per-config checkpoint (saved only at optimizer-step boundaries)
+        ckpt_path = out_root / "checkpoints" / f"{cfg_tag}.pt"
+        resume_contract = {
+            "world_size": int(ctx.world_size),
+            "micro_batch_size": int(mbs),
+            "grad_accum_steps": int(g_acc),
+            "optimizer": str(optimizer_name),
+            "lr_schedule": str(lr_schedule),
+            "peak_lr": float(peak_lr),
+            "weight_decay": float(weight_decay),
+            "precision": str(precision),
+            "training_mask_rate": float(mask_rate),
+            "trajectory_epoch_grid": grid,
+            "trajectory_fields": list(SUPPLY_TRAJECTORY_FIELDS),
+        }
+        seen_toks = 0
+        g_step = 0
+        cur_ep = 1
+        ms_start = 0
+        trajectory: list[dict[str, Any]] = []
+        wall_prev = 0.0
+        full_gen_state: torch.Tensor | None = None
+        if ckpt_path.is_file():
+            ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            if ck.get("cfg_tag") != cfg_tag or ck.get("resume_contract") != resume_contract:
+                raise RuntimeError(
+                    f"Checkpoint {ckpt_path} cannot be resumed exactly: written for {ck.get('cfg_tag')!r} "
+                    f"{ck.get('resume_contract')}, requested {cfg_tag!r} {resume_contract}"
+                )
+            model.load_state_dict(ck["model_state_dict"], strict=True)
+            opt.load_state_dict(ck["optimizer_state_dict"])
+            seen_toks = int(ck["seen_toks"])
+            g_step = int(ck["g_step"])
+            cur_ep = int(ck["next_epoch"])
+            ms_start = int(ck["next_microstep"])
+            trajectory = [dict(pt) for pt in ck["trajectory"]]
+            wall_prev = float(ck["wall_sec"])
+            full_gen_state = ck.get("full_gen_state")
+
         train_mod: nn.Module = model
         if ctx.is_distributed:
             ddp_kw = (
@@ -3936,12 +4290,62 @@ def calibrate_pure_random_supply(
             )
             train_mod = DDP(model, **ddp_kw)
 
-        seen_toks = 0
-        g_step = 0
         acc_cnt = 0
-        cur_ep = 1
         t0 = time.perf_counter()
+        last_ckpt_t = t0
         opt.zero_grad(set_to_none=True)
+
+        def _save_ckpt(
+            net: nn.Module,
+            optim: torch.optim.Optimizer,
+            next_epoch: int,
+            next_microstep: int,
+            gen_state: torch.Tensor | None,
+        ) -> None:
+            if ctx.rank == 0:
+                atomic_torch_save(
+                    ckpt_path,
+                    {
+                        "cfg_tag": cfg_tag,
+                        "resume_contract": resume_contract,
+                        "model_state_dict": {k: v.detach().cpu() for k, v in net.state_dict().items()},
+                        "optimizer_state_dict": optim.state_dict(),
+                        "seen_toks": int(seen_toks),
+                        "g_step": int(g_step),
+                        "next_epoch": int(next_epoch),
+                        "next_microstep": int(next_microstep),
+                        "trajectory": list(trajectory),
+                        "wall_sec": float(wall_prev + (time.perf_counter() - t0)),
+                        "full_gen_state": gen_state,
+                    },
+                )
+            if ctx.is_distributed:
+                dist.barrier()
+
+        def _record_epoch(net: nn.Module, epoch: int) -> None:
+            if epoch not in grid_set:
+                return
+            readout_kw: dict[str, Any] = {
+                "forward_batch": mbs,
+                "precision": precision,
+                "n_draws": eval_draws,
+                "eval_seed": int(seed) + 555,
+                "ctx": ctx,
+            }
+            train_rd = _random_pool_readout(net, eval_aa_slice, rand_tokenizer, **readout_kw)
+            held_rd = _random_pool_readout(
+                net, heldout_store, rand_tokenizer, unigram_log_q=unigram_log_q, **readout_kw
+            )
+            trajectory.append(
+                {
+                    "epoch": int(epoch),
+                    "L_train": float(train_rd["L"]),
+                    "L_heldout_raw": float(held_rd["L"]),
+                    "L_heldout_cal": float(held_rd["L_cal"]),
+                    "T_heldout": float(held_rd["T"]),
+                    "H_unigram": float(held_rd["H_unigram"]),
+                }
+            )
 
         # Fast pre-collated full-pool path for single-rank compact calibration pools
         full_pool_single_step = (
@@ -3954,6 +4358,8 @@ def calibrate_pure_random_supply(
             all_pool_idx = np.arange(rand_aa_store.n_sequences, dtype=np.int64)
             gen_full = torch.Generator(device=ctx.device)
             gen_full.manual_seed(int(seed) + 7919)
+            if full_gen_state is not None:
+                gen_full.set_state(full_gen_state)
             if use_bpe:
                 assert rand_sub_store is not None and rand_tokenizer is not None
                 f_bt, f_btl, f_baal = rand_sub_store.collate_indices(
@@ -3965,7 +4371,9 @@ def calibrate_pure_random_supply(
                 )
             n_full_epochs = target_realized_toks // d_rand_realized
             v_warm = max(1, int(round(0.04 * float(n_full_epochs))))
-            for ep_i in range(1, n_full_epochs + 1):
+            for ep_i in range(cur_ep, n_full_epochs + 1):
+                # Global RNG (Engram dropout) is a pure function of the step so resume is exact
+                torch.manual_seed(int(seed) + DROPOUT_SEED_OFFSET + 7919 * ep_i)
                 if use_bpe:
                     assert rand_tokenizer is not None
                     ps = prepare_subword_objective_batch(
@@ -4005,8 +4413,13 @@ def calibrate_pure_random_supply(
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 opt.step()
                 opt.zero_grad(set_to_none=True)
+                cur_ep = ep_i + 1
+                _record_epoch(model, ep_i)
+                if (time.perf_counter() - last_ckpt_t) >= float(checkpoint_interval_sec):
+                    _save_ckpt(model, opt, cur_ep, 0, gen_full.get_state())
+                    last_ckpt_t = time.perf_counter()
 
-        while seen_toks < target_realized_toks:
+        while cur_ep <= int(epochs):
             ep_steps = _build_epoch_length_sorted_microbatches(
                 rand_aa_store.lengths,
                 micro_batch_size=mbs,
@@ -4015,6 +4428,8 @@ def calibrate_pure_random_supply(
                 epoch_1based=cur_ep,
             )
             for ms_i, r_slices in enumerate(ep_steps):
+                if ms_i < ms_start:
+                    continue
                 if seen_toks >= target_realized_toks:
                     break
                 full_aa = int(sum(int(rand_aa_store.lengths[s].sum()) for s in r_slices if s.size > 0))
@@ -4030,6 +4445,7 @@ def calibrate_pure_random_supply(
                 act_r = sum(1 for s in eff_sl if s.size > 0)
                 gen = torch.Generator(device=ctx.device)
                 gen.manual_seed(int(seed) + 7919 * cur_ep + 37 * ms_i + ctx.rank)
+                torch.manual_seed(int(seed) + DROPOUT_SEED_OFFSET + 7919 * cur_ep + 37 * ms_i + ctx.rank)
 
                 if my_idx.size == 0:
                     d_i = np.asarray([0], dtype=np.int64)
@@ -4098,70 +4514,39 @@ def calibrate_pure_random_supply(
                     opt.step()
                     opt.zero_grad(set_to_none=True)
                     acc_cnt = 0
+                    due = (time.perf_counter() - last_ckpt_t) >= float(checkpoint_interval_sec)
+                    if _broadcast_rank0_flag(due, ctx):
+                        _save_ckpt(model, opt, cur_ep, ms_i + 1, None)
+                        last_ckpt_t = time.perf_counter()
+            ms_start = 0
+            _record_epoch(model, cur_ep)
             cur_ep += 1
 
-        # Evaluate sequence compression NLL_bits(pool) on the frozen random pool under the EXACT SAME
-        # zero-leakage unified 15% single-residue AA20 conditional readout across Configs A, B, and C!
-        if use_bpe:
-            assert rand_tokenizer is not None
-            lg_r, tg_r, wt_r, _ = collect_bpe_split_unified_aa20_logits(
-                model,
-                eval_aa_slice,
-                rand_tokenizer,
-                forward_batch_size=max(64, mbs * 2),
-                precision=precision,
-                n_draws=max(1, int(eval_draws)),
-                eval_seed=int(seed) + 555,
-                mask_rate=DEFAULT_UNIFIED_MASK_RATE,
-                rank=ctx.rank,
-                world_size=ctx.world_size,
-            )
-        else:
-            lg_r, tg_r, wt_r, _ = collect_aa20_split_masked_logits(
-                model,
-                eval_aa_slice,
-                batch_size=max(8, mbs),
-                precision=precision,
-                n_draws=max(1, int(eval_draws)),
-                eval_seed=int(seed) + 555,
-                mask_rate=DEFAULT_UNIFIED_MASK_RATE,
-                rank=ctx.rank,
-                world_size=ctx.world_size,
-            )
-        nll_bits_per_res = evaluate_logits_at_fixed_temperature(
-            lg_r, tg_r, wt_r, temperature=1.0, device=ctx.device, is_distributed=ctx.is_distributed
-        )
-
-        d_rand_h0_bits = float(d_rand_realized) * float(LOG2_20)
-        nll_bits_pool = float(d_rand_realized) * float(nll_bits_per_res)
-        memorized_bits = max(0.0, d_rand_h0_bits - nll_bits_pool)
-        p_tot = int(p_counts["n_params_total"])
-        p_core = int(p_counts["n_params_active_core"])
-        c_tot = memorized_bits / float(max(1, p_tot))
-        c_core = memorized_bits / float(max(1, p_core))
-
-        per_config_results[cid] = {
+        if not trajectory or int(trajectory[-1]["epoch"]) != int(epochs):
+            raise RuntimeError(f"Random-supply trajectory for {cid} did not reach the final epoch {epochs}")
+        rec = {
             "config_id": cid,
             "scale_id": canon_scale,
             "training_mask_rate": float(mask_rate),
             "vocab_mode": rand_tokenizer.mode if rand_tokenizer is not None else "aa20",
+            "bpe_vocab_size": int(bpe_vocab_size),
             "d_rand_tokens": d_rand_realized,
+            "heldout_reference_tokens": int(heldout_store.total_tokens),
             "epochs": int(epochs),
             "realized_tokens_seen": int(seen_toks),
             "H_0": float(LOG2_20),
-            "L_T": float(nll_bits_per_res),
-            "pool_entropy_bits": d_rand_h0_bits,
-            "pool_nll_bits": nll_bits_pool,
-            "memorized_bits": memorized_bits,
-            "c_t": float(c_tot),
-            "c_tot_t": float(c_tot),
-            "c_core_t": float(c_core),
+            "memorization_reference": SUPPLY_REFERENCE_PROTOCOL,
+            "trajectory_epoch_grid": grid,
+            "trajectory": trajectory,
             "parameter_counts": p_counts,
             "architecture_meta": arch_meta,
-            "wall_sec": round(float(time.perf_counter() - t0), 4),
+            "wall_sec": round(float(wall_prev + (time.perf_counter() - t0)), 4),
         }
+        rec["provisional_supply"] = supply_constants_from_trajectories({cid: rec})
+        per_config_results[cid] = rec
         if ctx.rank == 0:
             atomic_write_canonical_infosd_json(cfg_cache_json, per_config_results[cid])
+            ckpt_path.unlink(missing_ok=True)
         if ctx.is_distributed:
             dist.barrier()
         del model, train_mod, opt
@@ -4170,13 +4555,16 @@ def calibrate_pure_random_supply(
         "schema": RANDOM_SUPPLY_CALIBRATION_SCHEMA,
         "calibrated_at_utc": _now_utc(),
         "natural_data_used": False,
+        "memorization_reference": SUPPLY_REFERENCE_PROTOCOL,
         "calibration_scale_id": canon_scale,
         "target_p_total": int(nominal_p),
         "d_rand_master_tokens": int(d_rand_master_tokens),
         "d_rand_realized_tokens": int(d_rand_realized),
         "epochs": int(epochs),
+        "trajectory_epoch_grid": grid,
         "realized_tokens_per_config": int(target_realized_toks),
         "configs": per_config_results,
+        "supply": supply_constants_from_trajectories(per_config_results),
     }
     if (
         CONFIG_A_ID in per_config_results
@@ -4184,10 +4572,8 @@ def calibrate_pure_random_supply(
         and any(k in per_config_results for k in (CONFIG_C_MLM40_ID, CONFIG_C_MLM15_ID))
     ):
         c_key = CONFIG_C_MLM40_ID if CONFIG_C_MLM40_ID in per_config_results else CONFIG_C_MLM15_ID
-        ca = float(per_config_results[CONFIG_A_ID]["c_t"])
-        cb = float(per_config_results[CONFIG_B_ID]["c_t"])
-        cc = float(per_config_results[c_key]["c_t"])
-        summary["supply_ordering_verified"] = bool(ca > cb > cc > 0.0)
+        c_final = {cid: float(v["c_final"]) for cid, v in summary["supply"]["configs"].items()}
+        summary["supply_ordering_verified"] = bool(c_final[CONFIG_A_ID] > c_final[CONFIG_B_ID] > c_final[c_key] > 0.0)
 
     if ctx.rank == 0:
         atomic_write_canonical_infosd_json(out_root / "random_supply_calibration.json", summary)
@@ -4200,198 +4586,549 @@ calibrate_random_supply = calibrate_pure_random_supply
 
 
 # --------------------------------------------------------------------------- #
-# 6. Saturation Curve Fitting, Pre-Registration Freeze, & Zero-Refit Collapse
+# 6. Model-Free Threshold Capacity, Competing Predictions, Freeze & Blind Evaluation
 # --------------------------------------------------------------------------- #
 
+DEMAND_DECISION_RULE_TEXT: str = (
+    "Primary statistic: observable reuse = delta_h_shared_cal + delta_h_family at theta = 0.90. After "
+    "unblinding, P_theta_obs(M) is computed for all five M with the frozen model-free definition (tier "
+    "means over seeds, equal-weight isotonic non-decreasing regression over the frozen analysis tiers, "
+    "y_top(M) = isotonic value at the largest analysis tier, first crossing of theta * y_top(M) linearly "
+    "interpolated in ln P, unresolved when at or below the smallest tier). s = OLS slope of ln P_theta_obs "
+    "on ln M over all five M; CI(s) = 2.5 and 97.5 percentiles of its seed bootstrap (frozen B and RNG "
+    "seed; draws with any unresolved P_theta are discarded; CI(s) is usable only if at least 95% of draws "
+    "are valid). For each model m, e_m = mean over the blind M of |ln(P_hat_m / P_theta_obs)| using the "
+    "frozen point predictions. supported: CI(s) lower bound > 0 AND min(e_infosd_prior, "
+    "e_infosd_fixed_alpha) < e_fixed_d_constant AND that InfoSD error <= ln 1.5. refuted_at_fixed_D: "
+    "e_fixed_d_constant is the smallest error, i.e. e_fixed_d_constant <= e_m for every other decisive model "
+    "(infosd_prior, infosd_fixed_alpha, power_law_m, log_linear_m) AND CI(s) upper bound < half_implied_slope, "
+    "half the slope of ln K_reuse on ln M implied by the published prior between the smallest and largest "
+    "design M (both numbers stored in this file). Otherwise inconclusive, including any "
+    "unresolved primary P_theta_obs or an unusable CI(s). infosd_free is exactly determined on three "
+    "calibration M and is reported only. Secondary (reported, not decisive): the same statistics for "
+    "family and shared and for the other theta, 95% prediction-interval coverage, and the collapse RMSD "
+    "ratio of normalized curves with P rescaled by K_reuse(M) versus unrescaled."
+)
 
-def fit_reusable_gain_saturation_curve(
-    p_values: Sequence[float],
-    reusable_gains: Sequence[float],
-) -> dict[str, float]:
-    """Fit Hill / Michaelis-Menten saturation curve of `delta_h_shared_cal + delta_h_family` vs `P`.
+SUPPLY_DECISION_RULE_TEXT: str = (
+    "Primary statistic: observable reuse at theta = 0.90 at the frozen reference M. After unblinding, "
+    "P_theta_obs_j is computed for each blind config j with the frozen model-free definition over the "
+    "frozen analysis tiers. e_recip_j = |ln(P_hat_recip_j / P_theta_obs_j)| with P_hat_recip_j = "
+    "(c_A / c_j) P_theta_A; e_null_j = |ln(P_theta_A / P_theta_obs_j)| (parameter_count_only null). "
+    "supported: for every blind config e_recip_j < e_null_j AND e_recip_j <= ln 1.5. refuted: for every "
+    "blind config e_null_j < e_recip_j AND e_recip_j > ln 1.5 (the observed ratio P_theta_obs_j / "
+    "P_theta_A differs from c_A / c_j by more than a factor 1.5). Otherwise inconclusive, including any "
+    "unresolved primary P_theta. Secondary (reported, not decisive): family and shared, the other theta, "
+    "95% prediction-interval coverage, and the collapse RMSD ratio of normalized curves against ln(c_j P) "
+    "versus ln P."
+)
 
-    Model:
-      `y(P) = y_max * P^gamma / (P_50^gamma + P^gamma)`
-    Extracts:
-      - `P_90 = P_50 * 9^(1 / gamma)` where `y(P_90) = 0.90 * y_max`,
-      - `P_85 = P_50 * (0.85 / 0.15)^(1 / gamma)` where `y(P_85) = 0.85 * y_max` (cross-check),
-      - `y_max`, `P_50`, `hill_gamma`, and fit `R^2`.
-    """
-    pairs = [
-        (float(p), max(0.0, float(y)))
-        for p, y in zip(p_values, reusable_gains)
-        if float(p) > 0.0 and math.isfinite(float(p)) and math.isfinite(float(y))
-    ]
-    if len(pairs) < 2:
-        raise ValueError(f"Need >= 2 finite (P, gain) points to fit saturation curve, got {len(pairs)}")
 
-    pairs.sort(key=lambda kv: kv[0])
-    p_arr = np.asarray([kv[0] for kv in pairs], dtype=np.float64)
-    y_arr = np.asarray([kv[1] for kv in pairs], dtype=np.float64)
-    y_obs_max = float(np.max(y_arr))
-    if y_obs_max <= 1e-8:
-        p_med = float(np.median(p_arr))
+def _theta_key(theta: float) -> str:
+    return f"{float(theta):.2f}"
+
+
+def isotonic_non_decreasing(values: Sequence[float]) -> np.ndarray:
+    """Equal-weight pool-adjacent-violators fit: the closest non-decreasing sequence in least squares."""
+    sums: list[float] = []
+    counts: list[int] = []
+    for v in values:
+        sums.append(float(v))
+        counts.append(1)
+        while len(sums) > 1 and sums[-2] * counts[-1] > sums[-1] * counts[-2]:
+            s_last, c_last = sums.pop(), counts.pop()
+            sums[-1] += s_last
+            counts[-1] += c_last
+    return np.repeat(np.asarray(sums, dtype=np.float64) / np.asarray(counts, dtype=np.float64), counts)
+
+
+def _crossing_from_isotonic(p_tiers: np.ndarray, iso: np.ndarray, theta: float) -> dict[str, Any]:
+    y_top = float(iso[-1])
+    if not y_top > 0.0:
+        return {"status": "unresolved", "reason": "nonpositive_y_top", "y_top": y_top, "P_theta": None}
+    target = float(theta) * y_top
+    idx = int(np.argmax(iso >= target))
+    if idx == 0:
         return {
-            "y_max_bits_per_res": 0.0,
-            "P_50": p_med,
-            "P_90": p_med * (9.0 ** (1.0 / 1.5)),
-            "P_85": p_med * ((0.85 / 0.15) ** (1.0 / 1.5)),
-            "hill_gamma": 1.5,
-            "hill_r2": 0.0,
-            "rmse_bits_per_res": 0.0,
-            "observed_peak_gain_bits_per_res": 0.0,
+            "status": "unresolved",
+            "reason": "crossing_at_or_below_smallest_tier",
+            "y_top": y_top,
+            "P_theta": None,
+        }
+    lo, hi = float(iso[idx - 1]), float(iso[idx])
+    frac = (target - lo) / (hi - lo)
+    log_p = math.log(p_tiers[idx - 1]) + frac * (math.log(p_tiers[idx]) - math.log(p_tiers[idx - 1]))
+    return {"status": "resolved", "reason": None, "y_top": y_top, "P_theta": float(math.exp(log_p))}
+
+
+def threshold_capacity(p_tiers: Sequence[float], tier_means: Sequence[float], theta: float) -> dict[str, Any]:
+    """Model-free threshold capacity `P_theta` on one capacity curve.
+
+    `tier_means` (one value per tier, ordered by strictly increasing `p_tiers`) are fitted by equal-weight
+    isotonic non-decreasing regression; `y_top` is the isotonic value at the largest tier; `P_theta` is the
+    first crossing of `theta * y_top`, linearly interpolated in `ln P` between adjacent tiers. The result is
+    `unresolved` (never extrapolated) when the crossing is at or below the smallest tier or `y_top <= 0`.
+    """
+    p = np.asarray(p_tiers, dtype=np.float64)
+    if p.size < 2 or np.any(np.diff(p) <= 0.0) or np.any(p <= 0.0):
+        raise ValueError(f"Capacity tiers must be >= 2 strictly increasing positive values, got {p.tolist()}")
+    return _crossing_from_isotonic(p, isotonic_non_decreasing(tier_means), theta)
+
+
+def _cell_observable(cell: Mapping[str, Any], observable: str) -> np.ndarray:
+    return np.sum([np.asarray(cell[k], dtype=np.float64) for k in DEMAND_OBSERVABLES[observable]], axis=0)
+
+
+def _cells_from_receipts(receipts: Sequence[Mapping[str, Any]]) -> dict[int, list[dict[str, Any]]]:
+    """Group run receipts into per-(M, capacity tier) cells carrying per-seed observable components."""
+    grouped: dict[tuple[int, str], list[Mapping[str, Any]]] = defaultdict(list)
+    for rec in receipts:
+        grouped[(int(rec["m_superfamilies"]), str(rec["scale_id"]))].append(rec)
+    out: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for (m_val, sc_id), recs in grouped.items():
+        recs_sorted = sorted(recs, key=lambda r: int(r["seed"]))
+        seeds = [int(r["seed"]) for r in recs_sorted]
+        if len(set(seeds)) != len(seeds):
+            raise RuntimeError(f"Duplicate seeds in cell M={m_val} tier={sc_id}: {seeds}")
+        p_set = {int(r["parameter_counts"]["n_params_total"]) for r in recs_sorted}
+        if len(p_set) != 1:
+            raise RuntimeError(f"Inconsistent P_total within cell M={m_val} tier={sc_id}: {sorted(p_set)}")
+        out[m_val].append(
+            {
+                "scale_id": sc_id,
+                "P_total": float(p_set.pop()),
+                "seeds": seeds,
+                "run_ids": [str(r["run_id"]) for r in recs_sorted],
+                "delta_h_shared_cal": [float(r["delta_h_shared_cal"]) for r in recs_sorted],
+                "delta_h_family": [float(r["delta_h_family"]) for r in recs_sorted],
+            }
+        )
+    for cells in out.values():
+        cells.sort(key=lambda c: float(c["P_total"]))
+    return dict(out)
+
+
+def _restrict_to_tiers(cells: Sequence[Mapping[str, Any]], tiers: Sequence[str], label: str) -> list[dict[str, Any]]:
+    by_tier = {str(c["scale_id"]): dict(c) for c in cells}
+    missing = [t for t in tiers if t not in by_tier]
+    if missing:
+        raise RuntimeError(f"{label} lacks analysis tiers {missing}")
+    out = [by_tier[t] for t in tiers]
+    if any(float(a["P_total"]) >= float(b["P_total"]) for a, b in zip(out, out[1:])):
+        raise RuntimeError(f"{label}: analysis tiers {list(tiers)} are not ordered by increasing P_total")
+    return out
+
+
+def _common_analysis_tiers(cells_by_m: Mapping[int, Sequence[Mapping[str, Any]]]) -> list[str]:
+    """Capacity tiers present for every M, ordered by `P_total` (statistics use only these tiers)."""
+    common = set.intersection(*[{str(c["scale_id"]) for c in cells} for cells in cells_by_m.values()])
+    first = cells_by_m[min(cells_by_m)]
+    tiers = [str(c["scale_id"]) for c in first if str(c["scale_id"]) in common]
+    if len(tiers) < 2:
+        raise RuntimeError(f"Need >= 2 capacity tiers common to all M, got {tiers}")
+    return tiers
+
+
+def _threshold_profile(cells: Sequence[Mapping[str, Any]], observable: str) -> dict[str, Any]:
+    p = np.asarray([float(c["P_total"]) for c in cells], dtype=np.float64)
+    means = [float(np.mean(_cell_observable(c, observable))) for c in cells]
+    iso = isotonic_non_decreasing(means)
+    return {
+        "scale_ids": [str(c["scale_id"]) for c in cells],
+        "P_total": p.tolist(),
+        "tier_means": means,
+        "isotonic": iso.tolist(),
+        "y_top": float(iso[-1]),
+        "P_theta": {_theta_key(t): threshold_capacity(p, means, t) for t in THRESHOLD_GRID},
+    }
+
+
+def _pooled_seed_sd(cells_by_m: Mapping[int, Sequence[Mapping[str, Any]]], observable: str) -> float:
+    num = 0.0
+    den = 0
+    for cells in cells_by_m.values():
+        for c in cells:
+            v = _cell_observable(c, observable)
+            if v.size >= 2:
+                num += float(np.sum((v - v.mean()) ** 2))
+                den += int(v.size) - 1
+    if den <= 0:
+        raise RuntimeError("No multi-seed tier: cannot form the pooled within-tier seed sd for the bootstrap")
+    return math.sqrt(num / float(den))
+
+
+def bootstrap_threshold_capacities(
+    cells_by_m: Mapping[int, Sequence[Mapping[str, Any]]],
+    *,
+    n_draws: int,
+    rng: np.random.Generator,
+) -> dict[tuple[str, float], np.ndarray]:
+    """Seed bootstrap of `P_theta(M)` for every observable and theta.
+
+    Multi-seed tiers resample seeds with replacement (jointly for all observables); single-seed tiers add
+    Gaussian noise with the pooled within-tier seed sd of that observable. Returns arrays
+    `[n_draws, n_M]` in sorted-M order, with `nan` for unresolved draws.
+    """
+    m_list = sorted(cells_by_m)
+    sds = {y: _pooled_seed_sd(cells_by_m, y) for y in DEMAND_OBSERVABLES}
+    vals = {m: [{y: _cell_observable(c, y) for y in DEMAND_OBSERVABLES} for c in cells_by_m[m]] for m in m_list}
+    p_tiers = {m: np.asarray([float(c["P_total"]) for c in cells_by_m[m]], dtype=np.float64) for m in m_list}
+    out = {(y, t): np.full((int(n_draws), len(m_list)), np.nan) for y in DEMAND_OBSERVABLES for t in THRESHOLD_GRID}
+    for b in range(int(n_draws)):
+        for j, m_val in enumerate(m_list):
+            means: dict[str, list[float]] = {y: [] for y in DEMAND_OBSERVABLES}
+            for cell_vals in vals[m_val]:
+                n_seed = int(cell_vals[PRIMARY_OBSERVABLE].size)
+                if n_seed >= 2:
+                    idx = rng.integers(0, n_seed, size=n_seed)
+                    for y in DEMAND_OBSERVABLES:
+                        means[y].append(float(cell_vals[y][idx].mean()))
+                else:
+                    for y in DEMAND_OBSERVABLES:
+                        means[y].append(float(cell_vals[y][0]) + float(rng.normal(0.0, sds[y])))
+            for y in DEMAND_OBSERVABLES:
+                iso = isotonic_non_decreasing(means[y])
+                for t in THRESHOLD_GRID:
+                    res = _crossing_from_isotonic(p_tiers[m_val], iso, t)
+                    if res["status"] == "resolved":
+                        out[(y, t)][b, j] = float(res["P_theta"])
+    return out
+
+
+def _code_relative_path(path: Path) -> str:
+    """Repository-relative provenance path when `path` lies in this checkout, else the resolved path."""
+    try:
+        return path.resolve().relative_to(CODE_ROOT).as_posix()
+    except ValueError:
+        return str(path.resolve())
+
+
+def load_published_demand_prior(sizing_receipt_json: Path | str | None = None) -> dict[str, Any]:
+    """Load the sealed pure-sequence flagship demand parameters `(K_shared, A, alpha)` verbatim.
+
+    Reads `superfamily_demand_extrapolation` through the `core.notation` legacy-key reader (`K_univ_bits`
+    -> `K_shared_bits`); `K_spec_full_bits` and `K_useful_full_bits` have no canonical mapping there and
+    are read under their sealed names. `A = K_family(M_full) / M_full^alpha`.
+    """
+    path = (
+        Path(sizing_receipt_json).resolve()
+        if sizing_receipt_json is not None
+        else (CODE_ROOT / PUBLISHED_SIZING_REL_PATH)
+    )
+    digest = _require_sha256_sidecar(path)
+    block = load_infosd_json(path, include_legacy_aliases=False)["superfamily_demand_extrapolation"]
+    k_shared = float(block["K_shared_bits"])
+    alpha = float(block["alpha_hat"])
+    m_full = int(block["M_full"])
+    k_family_full = float(block["K_spec_full_bits"])
+    k_reuse_full = float(block["K_useful_full_bits"])
+    if not math.isclose(k_shared + k_family_full, k_reuse_full, rel_tol=1.0e-9):
+        raise RuntimeError(f"{path}: K_shared + K_family(M_full) != K_reuse(M_full)")
+    return {
+        "K_shared_bits": k_shared,
+        "A_bits": k_family_full / (float(m_full) ** alpha),
+        "alpha": alpha,
+        "M_full": m_full,
+        "K_reuse_at_M_full_bits": k_reuse_full,
+        "source_path": _code_relative_path(path),
+        "source_sha256": digest,
+    }
+
+
+def _prior_log_k_reuse(prior: Mapping[str, Any], m_values: Sequence[float] | np.ndarray) -> np.ndarray:
+    m_arr = np.asarray(m_values, dtype=np.float64)
+    return np.log(float(prior["K_shared_bits"]) + float(prior["A_bits"]) * m_arr ** float(prior["alpha"]))
+
+
+def _best_shape_rows(log_p: np.ndarray, log_shapes: np.ndarray, chunk: int = 64) -> np.ndarray:
+    """Per row of `log_p [B, n]`, index of the candidate `log_shapes [G, n]` minimizing log-space SSE
+    with a free log scale."""
+    best = np.empty(log_p.shape[0], dtype=np.int64)
+    for s in range(0, log_p.shape[0], chunk):
+        r = log_p[s : s + chunk, None, :] - log_shapes[None, :, :]
+        sse = np.sum((r - r.mean(axis=-1, keepdims=True)) ** 2, axis=-1)
+        best[s : s + chunk] = np.argmin(sse, axis=1)
+    return best
+
+
+def _fit_shape_family(
+    log_p: np.ndarray,
+    log_shape_fn: Any,
+    grids: Sequence[np.ndarray],
+    bounds: Sequence[tuple[float, float]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit `ln P = ln S + log_shape(theta)` over a bounded parameter box by grid search + two local
+    refinements; `S` is closed-form. Returns `(params [B, k], ln_S [B])`."""
+    mesh = np.stack([g.ravel() for g in np.meshgrid(*grids, indexing="ij")], axis=-1)
+    params = mesh[_best_shape_rows(log_p, log_shape_fn(mesh))]
+    steps = [((hi - lo) / max(1, len(g) - 1)) if len(g) > 1 else 0.0 for g, (lo, hi) in zip(grids, bounds)]
+    for shrink in (1.0, 1.0 / 40.0):
+        for i in range(log_p.shape[0]):
+            loc = [
+                np.unique(np.clip(np.linspace(c - st * shrink, c + st * shrink, 41), lo, hi)) if st > 0 else np.array([c])
+                for c, st, (lo, hi) in zip(params[i], steps, bounds)
+            ]
+            loc_mesh = np.stack([g.ravel() for g in np.meshgrid(*loc, indexing="ij")], axis=-1)
+            params[i] = loc_mesh[_best_shape_rows(log_p[i : i + 1], log_shape_fn(loc_mesh))[0]]
+    ln_s = np.mean(log_p - log_shape_fn(params), axis=-1) if params.shape[0] else np.zeros(0)
+    return params, ln_s
+
+
+def fit_demand_models(
+    m_cal: Sequence[int],
+    log_p: np.ndarray,
+    *,
+    prior: Mapping[str, Any],
+    m_design: Sequence[int],
+) -> dict[str, dict[str, Any]]:
+    """Fit every competing `P_theta(M)` model in log space to each row of `log_p [B, n_cal]`.
+
+    Returns per model `params` (arrays `[B]`), `bound_hit` (bool `[B]`), `n_params`, and
+    `log_predict(m) -> [B, len(m)]`. `m_design` (calibration + blind M) bounds the log-linear slope so its
+    predictions stay positive at every design M.
+    """
+    lp = np.atleast_2d(np.asarray(log_p, dtype=np.float64))
+    m_arr = np.asarray(m_cal, dtype=np.float64)
+    x = np.log(m_arr)
+    ln_m_ref = float(x.mean())
+    u = x - ln_m_ref
+    n_rows = lp.shape[0]
+    fits: dict[str, dict[str, Any]] = {}
+
+    lk_cal = _prior_log_k_reuse(prior, m_arr)
+    ln_kappa = np.mean(lp - lk_cal[None, :], axis=1)
+    fits["infosd_prior"] = {
+        "n_params": 1,
+        "params": {"kappa": np.exp(ln_kappa)},
+        "bound_hit": np.zeros(n_rows, dtype=bool),
+        "log_predict": lambda m, lk=ln_kappa: lk[:, None] + _prior_log_k_reuse(prior, m)[None, :],
+    }
+
+    alpha = float(prior["alpha"])
+
+    def _mix_shape(params: np.ndarray) -> np.ndarray:
+        w, beta = params[:, :1], params[:, 1:2]
+        return np.log(w + (1.0 - w) * np.exp(beta * u[None, :]))
+
+    def _mix_fit(params: np.ndarray, ln_s: np.ndarray, n_params: int, b_lo: float, b_hi: float, free: bool) -> dict[str, Any]:
+        w, beta = params[:, 0], params[:, 1]
+        scale = np.exp(ln_s)
+        bound = (w <= 0.0) | (w >= 1.0)
+        if free:
+            bound = bound | (beta <= b_lo) | (beta >= b_hi)
+
+        def _pred(m: Any, w: np.ndarray = w, beta: np.ndarray = beta, ln_s: np.ndarray = ln_s) -> np.ndarray:
+            um = np.log(np.asarray(m, dtype=np.float64)) - ln_m_ref
+            return ln_s[:, None] + np.log(w[:, None] + (1.0 - w[:, None]) * np.exp(beta[:, None] * um[None, :]))
+
+        return {
+            "n_params": n_params,
+            "params": {
+                "p_0": scale * w,
+                "a": scale * (1.0 - w) * np.exp(-beta * ln_m_ref),
+                "exponent": beta,
+            },
+            "bound_hit": bound,
+            "log_predict": _pred,
         }
 
-    log_p = np.log(p_arr)
-    lp_min = float(np.min(log_p)) - 2.0
-    lp_max = float(np.max(log_p)) + 2.5
-    y_lo = 0.92 * y_obs_max
-    y_hi = max(y_lo, min(float(LOG2_20), 1.60 * y_obs_max))
+    w_grid = np.linspace(0.0, 1.0, 201)
+    fa_params, fa_ln_s = _fit_shape_family(lp, _mix_shape, [w_grid, np.array([alpha])], [(0.0, 1.0), (alpha, alpha)])
+    fits["infosd_fixed_alpha"] = _mix_fit(fa_params, fa_ln_s, 2, alpha, alpha, free=False)
 
-    def _eval_grid(gammas: np.ndarray, log_p50s: np.ndarray) -> tuple[float, float, float, float]:
-        g_col = gammas[:, None, None]
-        lp50_col = log_p50s[None, :, None]
-        z = np.clip(g_col * (log_p[None, None, :] - lp50_col), -50.0, 50.0)
-        f = 1.0 / (1.0 + np.exp(-z))
-        denom = np.sum(f * f, axis=-1) + 1.0e-15
-        numer = np.sum(f * y_arr[None, None, :], axis=-1)
-        y_hat = np.clip(numer / denom, y_lo, y_hi)
-        resid = y_hat[:, :, None] * f - y_arr[None, None, :]
-        sse = np.sum(resid * resid, axis=-1)
-        flat_idx = int(np.argmin(sse))
-        gi, mi = divmod(flat_idx, len(log_p50s))
-        return float(sse[gi, mi]), float(y_hat[gi, mi]), float(gammas[gi]), float(log_p50s[mi])
+    b_lo, b_hi = FREE_EXPONENT_BOUNDS
+    fr_params, fr_ln_s = _fit_shape_family(
+        lp, _mix_shape, [np.linspace(0.0, 1.0, 101), np.linspace(b_lo, b_hi, 101)], [(0.0, 1.0), (b_lo, b_hi)]
+    )
+    fits["infosd_free"] = _mix_fit(fr_params, fr_ln_s, 3, b_lo, b_hi, free=True)
 
-    g_coarse = np.linspace(0.45, 4.0, 60, dtype=np.float64)
-    lp_coarse = np.linspace(lp_min, lp_max, 140, dtype=np.float64)
-    _, _, bg, blp = _eval_grid(g_coarse, lp_coarse)
-
-    g_fine = np.linspace(max(0.35, bg - 0.20), min(5.0, bg + 0.20), 81, dtype=np.float64)
-    lp_fine = np.linspace(max(lp_min, blp - 0.30), min(lp_max, blp + 0.30), 101, dtype=np.float64)
-    best_sse, best_ymax, best_g, best_lp50 = _eval_grid(g_fine, lp_fine)
-
-    # Third ultra-fine zoom for sub-0.05% precision on synthetic & smooth natural curves
-    g_uf = np.linspace(max(0.35, best_g - 0.03), min(5.0, best_g + 0.03), 61, dtype=np.float64)
-    lp_uf = np.linspace(max(lp_min, best_lp50 - 0.04), min(lp_max, best_lp50 + 0.04), 81, dtype=np.float64)
-    best_sse, best_ymax, best_g, best_lp50 = _eval_grid(g_uf, lp_uf)
-
-    p_50 = float(math.exp(best_lp50))
-    p_90 = float(p_50 * (9.0 ** (1.0 / max(0.25, best_g))))
-    p_85 = float(p_50 * ((0.85 / 0.15) ** (1.0 / max(0.25, best_g))))
-    ss_tot = float(np.sum((y_arr - float(np.mean(y_arr))) ** 2))
-    r2 = 1.0 - (best_sse / ss_tot) if ss_tot > 1e-12 else 1.0
-    rmse = math.sqrt(best_sse / float(len(pairs)))
-
-    return {
-        "y_max_bits_per_res": float(best_ymax),
-        "P_50": p_50,
-        "P_90": p_90,
-        "P_85": p_85,
-        "hill_gamma": float(best_g),
-        "hill_r2": float(max(0.0, min(1.0, r2))),
-        "rmse_bits_per_res": float(rmse),
-        "observed_peak_gain_bits_per_res": y_obs_max,
+    ln_const = np.mean(lp, axis=1)
+    fits["fixed_d_constant"] = {
+        "n_params": 1,
+        "params": {"P_constant": np.exp(ln_const)},
+        "bound_hit": np.zeros(n_rows, dtype=bool),
+        "log_predict": lambda m, lc=ln_const: np.repeat(lc[:, None], np.asarray(m).size, axis=1),
     }
 
+    beta_pl = ((lp - lp.mean(axis=1, keepdims=True)) @ u) / float(u @ u)
+    ln_a_pl = lp.mean(axis=1) - beta_pl * x.mean()
+    fits["power_law_m"] = {
+        "n_params": 2,
+        "params": {"a": np.exp(ln_a_pl), "exponent": beta_pl},
+        "bound_hit": np.zeros(n_rows, dtype=bool),
+        "log_predict": lambda m, la=ln_a_pl, bp=beta_pl: la[:, None]
+        + bp[:, None] * np.log(np.asarray(m, dtype=np.float64))[None, :],
+    }
 
-def evaluate_hill_curve(
-    p_values: np.ndarray | Sequence[float],
+    u_design = np.log(np.asarray(m_design, dtype=np.float64)) - ln_m_ref
+    r_lo = -0.999 / float(u_design.max()) if float(u_design.max()) > 0.0 else -10.0
+    r_hi = 0.999 / float(-u_design.min()) if float(u_design.min()) < 0.0 else 10.0
+    ll_params, ll_ln_s = _fit_shape_family(
+        lp,
+        lambda prm: np.log(1.0 + prm[:, :1] * u[None, :]),
+        [np.linspace(r_lo, r_hi, 2001)],
+        [(r_lo, r_hi)],
+    )
+    r_ll = ll_params[:, 0]
+    s_ll = np.exp(ll_ln_s)
+
+    def _ll_pred(m: Any, r: np.ndarray = r_ll, ln_s: np.ndarray = ll_ln_s) -> np.ndarray:
+        um = np.log(np.asarray(m, dtype=np.float64)) - ln_m_ref
+        return ln_s[:, None] + np.log(1.0 + r[:, None] * um[None, :])
+
+    fits["log_linear_m"] = {
+        "n_params": 2,
+        "params": {"a": s_ll * (1.0 - r_ll * ln_m_ref), "b": s_ll * r_ll},
+        "bound_hit": (r_ll <= r_lo) | (r_ll >= r_hi),
+        "log_predict": _ll_pred,
+    }
+    return fits
+
+
+def _pi95(draws: np.ndarray) -> list[float] | None:
+    if draws.shape[0] == 0:
+        return None
+    lo, hi = np.quantile(draws, [0.025, 0.975])
+    return [float(lo), float(hi)]
+
+
+def _demand_statistic_predictions(
+    m_cal: Sequence[int],
+    p_point: Sequence[float],
+    boot: np.ndarray,
     *,
-    y_max: float,
-    p_50: float,
-    gamma: float,
-) -> np.ndarray:
-    p_arr = np.maximum(1.0e-9, np.asarray(p_values, dtype=np.float64))
-    z = np.clip(float(gamma) * (np.log(p_arr) - math.log(max(1.0e-9, float(p_50)))), -50.0, 50.0)
-    return float(y_max) / (1.0 + np.exp(-z))
+    blind_m: Sequence[int],
+    prior: Mapping[str, Any],
+    rng: np.random.Generator,
+) -> dict[str, Any]:
+    """Point fits, calibration residuals, and 95% bootstrap prediction intervals of every model.
 
-
-def fit_infosd_sublinear_demand_law(
-    m_values: Sequence[int | float],
-    p_star_values: Sequence[float],
-) -> dict[str, float]:
-    """Fit canonical InfoSD superfamily demand sizing law `P*(M, t) = p_shared + a * M^alpha`.
-
-    Directly corresponds to Eq. (4) `P*(M, t) = [K_shared + A * M^alpha] / c(t)` (`B_ext = 0`),
-    with `p_shared = K_shared / c(t) >= 0`, `a = A / c(t) >= 0`, and `alpha > 0` (zero extra variables!).
+    Prediction-interval draws combine the refit on each valid bootstrap draw of calibration `P_theta`
+    with an observation-noise term resampled from the pooled calibration bootstrap log-deviations
+    `ln P_theta^b(M) - ln P_theta(M)`.
     """
-    pairs = sorted((float(m), float(p)) for m, p in zip(m_values, p_star_values))
-    if len(pairs) < 3:
-        raise ValueError(f"Need >= 3 calibration M tiers to fit (p_shared, a, alpha), got {len(pairs)}")
-    m_arr = np.asarray([kv[0] for kv in pairs], dtype=np.float64)
-    p_arr = np.asarray([kv[1] for kv in pairs], dtype=np.float64)
-    if np.any(m_arr <= 0.0) or np.any(p_arr <= 0.0):
-        raise ValueError("M and P*(M) must be strictly positive")
-
-    log_p = np.log(p_arr)
-    p_min = float(np.min(p_arr))
-
-    def _search_2d(alphas: np.ndarray, p_shareds: np.ndarray) -> tuple[float, float, float, float]:
-        # m_pow: [A, N]
-        m_pow = m_arr[None, :] ** alphas[:, None]
-        # rem: [P, N] = max(1e-6, p_arr - p_shared)
-        rem = np.maximum(1.0e-6 * p_min, p_arr[None, :] - p_shareds[:, None])
-        # Optimal log(a) in log-residual space: mean_m(log(rem) - log(m_pow)) -> [A, P]
-        log_a = np.mean(np.log(rem)[None, :, :] - np.log(m_pow)[:, None, :], axis=-1)
-        a_mat = np.maximum(0.0, np.exp(log_a))
-        pred = p_shareds[None, :, None] + a_mat[:, :, None] * m_pow[:, None, :]
-        log_resid = np.log(np.maximum(1.0e-9, pred)) - log_p[None, None, :]
-        sse = np.sum(log_resid * log_resid, axis=-1)
-        flat_idx = int(np.argmin(sse))
-        ai, pi = divmod(flat_idx, len(p_shareds))
-        best_a = float(a_mat[ai, pi])
-        # Refine `a` via 1D golden-section at fixed `(alpha, p_shared)` in exact log(p_shared + a*M^alpha)
-        al_val = float(alphas[ai])
-        ps_val = float(p_shareds[pi])
-        mp_vec = m_arr ** al_val
-        lo_a = max(0.0, best_a * 0.75)
-        hi_a = max(1.0e-9, best_a * 1.35)
-        inv_phi = (math.sqrt(5.0) - 1.0) / 2.0
-        c_pt = hi_a - inv_phi * (hi_a - lo_a)
-        d_pt = lo_a + inv_phi * (hi_a - lo_a)
-
-        def _loss_a(a_cand: float) -> float:
-            pr = np.maximum(1.0e-9, ps_val + a_cand * mp_vec)
-            lr = np.log(pr) - log_p
-            return float(np.sum(lr * lr))
-
-        fc, fd = _loss_a(c_pt), _loss_a(d_pt)
-        for _ in range(28):
-            if fc < fd:
-                hi_a, d_pt, fd = d_pt, c_pt, fc
-                c_pt = hi_a - inv_phi * (hi_a - lo_a)
-                fc = _loss_a(c_pt)
-            else:
-                lo_a, c_pt, fc = c_pt, d_pt, fd
-                d_pt = lo_a + inv_phi * (hi_a - lo_a)
-                fd = _loss_a(d_pt)
-        opt_a = 0.5 * (lo_a + hi_a)
-        return _loss_a(opt_a), ps_val, opt_a, al_val
-
-    al_coarse = np.linspace(0.08, 1.45, 140, dtype=np.float64)
-    ps_coarse = np.linspace(0.0, 0.96 * p_min, 140, dtype=np.float64)
-    _, ps1, _, al1 = _search_2d(al_coarse, ps_coarse)
-
-    al_fine = np.linspace(max(0.05, al1 - 0.04), min(1.50, al1 + 0.04), 121, dtype=np.float64)
-    ps_fine = np.linspace(max(0.0, ps1 - 0.06 * p_min), min(0.98 * p_min, ps1 + 0.06 * p_min), 121, dtype=np.float64)
-    _, ps2, _, al2 = _search_2d(al_fine, ps_fine)
-
-    al_uf = np.linspace(max(0.05, al2 - 0.005), min(1.50, al2 + 0.005), 81, dtype=np.float64)
-    ps_uf = np.linspace(max(0.0, ps2 - 0.008 * p_min), min(0.985 * p_min, ps2 + 0.008 * p_min), 81, dtype=np.float64)
-    best_log_sse, best_ps, best_a, best_alpha = _search_2d(al_uf, ps_uf)
-
-    pred_p = best_ps + best_a * (m_arr ** best_alpha)
-    ss_res_lin = float(np.sum((pred_p - p_arr) ** 2))
-    ss_tot_lin = float(np.sum((p_arr - float(np.mean(p_arr))) ** 2))
-    r2_lin = 1.0 - (ss_res_lin / ss_tot_lin) if ss_tot_lin > 1e-12 else 1.0
-
+    m_design = [*m_cal, *blind_m]
+    log_point = np.log(np.asarray(p_point, dtype=np.float64))[None, :]
+    valid = np.all(np.isfinite(boot), axis=1)
+    log_boot = np.log(boot[valid])
+    eps_pool = (log_boot - log_point).ravel()
+    point = fit_demand_models(m_cal, log_point, prior=prior, m_design=m_design)
+    boot_fits = fit_demand_models(m_cal, log_boot, prior=prior, m_design=m_design) if log_boot.shape[0] else None
+    models: dict[str, Any] = {}
+    for mid in DEMAND_MODEL_IDS:
+        pf = point[mid]
+        pred = np.exp(pf["log_predict"](blind_m))[0]
+        resid = (log_point - pf["log_predict"](m_cal))[0]
+        pis: dict[str, list[float] | None] = {str(m): None for m in blind_m}
+        boot_bound_frac = None
+        if boot_fits is not None:
+            bp = boot_fits[mid]["log_predict"](blind_m)
+            draws = np.exp(bp + rng.choice(eps_pool, size=bp.shape))
+            pis = {str(m): _pi95(draws[:, k]) for k, m in enumerate(blind_m)}
+            boot_bound_frac = float(np.mean(boot_fits[mid]["bound_hit"]))
+        models[mid] = {
+            "n_params": int(pf["n_params"]),
+            "exactly_determined": bool(int(pf["n_params"]) == len(m_cal)),
+            "decisive": mid in DECISIVE_DEMAND_MODEL_IDS,
+            "params": {k: float(v[0]) for k, v in pf["params"].items()},
+            "bound_hit": bool(pf["bound_hit"][0]),
+            "bootstrap_bound_hit_fraction": boot_bound_frac,
+            "calibration_log_residuals": {str(m): float(r) for m, r in zip(m_cal, resid)},
+            "predicted_P_theta": {str(m): float(p) for m, p in zip(blind_m, pred)},
+            "predicted_P_theta_pi95": pis,
+        }
     return {
-        "p_shared_params": float(best_ps),
-        "a_family_coeff_params": float(best_a),
-        "alpha": float(best_alpha),
-        "calibration_r2": float(max(0.0, min(1.0, r2_lin))),
-        "calibration_log_rmse": float(math.sqrt(best_log_sse / float(len(pairs)))),
+        "valid_bootstrap_draws": int(valid.sum()),
+        "valid_bootstrap_fraction": float(valid.mean()) if valid.size else 0.0,
+        "models": models,
     }
+
+
+def _normalized_curve_rmsd(
+    curves: Mapping[Any, tuple[Sequence[float], Sequence[float]]],
+    log10_shift: Mapping[Any, float] | None = None,
+) -> float | None:
+    """Inter-curve RMSD of `y / y_top` curves on the common log10-x overlap (`x = P / shift`)."""
+    prepared: list[tuple[np.ndarray, np.ndarray]] = []
+    for key, (p_vals, means) in curves.items():
+        y_top = float(isotonic_non_decreasing(means)[-1])
+        if not y_top > 0.0:
+            return None
+        lx = np.log10(np.asarray(p_vals, dtype=np.float64)) - (float(log10_shift[key]) if log10_shift else 0.0)
+        prepared.append((lx, np.asarray(means, dtype=np.float64) / y_top))
+    return float(_pairwise_inter_curve_dispersion(prepared)["inter_curve_rmsd"])
+
+
+def _demand_collapse(
+    cells_by_m: Mapping[int, Sequence[Mapping[str, Any]]],
+    prior: Mapping[str, Any],
+) -> dict[str, Any]:
+    m_list = sorted(cells_by_m)
+    shift = dict(zip(m_list, (_prior_log_k_reuse(prior, m_list) / math.log(10.0)).tolist()))
+    out: dict[str, Any] = {}
+    for y in DEMAND_OBSERVABLES:
+        curves = {
+            m: ([float(c["P_total"]) for c in cells_by_m[m]], [float(np.mean(_cell_observable(c, y))) for c in cells_by_m[m]])
+            for m in m_list
+        }
+        raw = _normalized_curve_rmsd(curves)
+        rescaled = _normalized_curve_rmsd(curves, shift)
+        out[y] = {
+            "rmsd_unrescaled": raw,
+            "rmsd_rescaled_by_K_reuse": rescaled,
+            "rmsd_ratio_rescaled_over_unrescaled": (
+                rescaled / raw if raw is not None and rescaled is not None and raw > 0.0 else None
+            ),
+        }
+    return out
+
+
+def _ols_slope_rows(x: np.ndarray, y_rows: np.ndarray) -> np.ndarray:
+    xc = x - x.mean()
+    return ((y_rows - y_rows.mean(axis=1, keepdims=True)) @ xc) / float(xc @ xc)
+
+
+def classify_demand_verdict(
+    errors: Mapping[str, float | None],
+    slope_ci: Sequence[float] | None,
+    valid_fraction: float,
+    *,
+    slope_ceiling: float,
+) -> dict[str, Any]:
+    """Apply the pre-registered Exp-1 decision rule (`DEMAND_DECISION_RULE_TEXT`).
+
+    `slope_ceiling` is the frozen file's `decision_rule.half_implied_slope`.
+    """
+    ci_ok = slope_ci is not None and float(valid_fraction) >= MIN_VALID_BOOTSTRAP_FRACTION
+    dec = {m: errors.get(m) for m in DECISIVE_DEMAND_MODEL_IDS}
+    complete = all(v is not None for v in dec.values())
+    infosd_err = min(float(dec["infosd_prior"]), float(dec["infosd_fixed_alpha"])) if complete else None
+    e_const = dec["fixed_d_constant"]
+    cond = {
+        "slope_ci_usable": bool(ci_ok),
+        "slope_ci_lower_gt_0": bool(ci_ok and float(slope_ci[0]) > 0.0),
+        "slope_ci_upper_lt_ceiling": bool(ci_ok and float(slope_ci[1]) < float(slope_ceiling)),
+        "infosd_beats_constant": bool(complete and infosd_err < float(e_const)),
+        "infosd_within_ln1p5": bool(complete and infosd_err <= DECISION_LOG_ERROR_TOLERANCE),
+        "constant_smallest_error": bool(
+            complete and all(float(e_const) <= float(v) for k, v in dec.items() if k != "fixed_d_constant")
+        ),
+    }
+    if cond["slope_ci_lower_gt_0"] and cond["infosd_beats_constant"] and cond["infosd_within_ln1p5"]:
+        verdict = "supported"
+    elif cond["constant_smallest_error"] and cond["slope_ci_upper_lt_ceiling"]:
+        verdict = "refuted_at_fixed_D"
+    else:
+        verdict = "inconclusive"
+    return {"verdict": verdict, "infosd_error": infosd_err, "conditions": cond}
+
+
+def _demand_blind_run_id(m_val: int, scale_id: str, seed: int) -> str:
+    return slugify_token(f"demand_blind_m{int(m_val)}_{scale_id}_seed{int(seed)}")
+
+
+def _supply_blind_run_id(config_id: str, m_val: int, scale_id: str, seed: int) -> str:
+    return slugify_token(f"supply_blind_{config_id}_m{int(m_val)}_{scale_id}_seed{int(seed)}")
 
 
 def _load_completed_receipts(
@@ -4434,48 +5171,105 @@ def _load_completed_receipts(
     return receipts
 
 
-def _extract_reusable_gain_from_receipt(rec: Mapping[str, Any]) -> float:
-    """Return canonical total per-residue reusable gain `delta_h_shared_cal + delta_h_family`."""
-    return float(rec["delta_h_shared_cal"]) + float(rec["delta_h_family"])
+REALIZED_TRAINING_RULE_TEXT: str = (
+    "Receipts do not record realized world size or optimizer steps; both are read from the run's final "
+    "live/<run_id>/live.json. A run is canonical iff its world size equals the frozen canonical world size "
+    "(so global batch = batch_size * grad_accum_steps * world size and peak LR = compute_peak_lr(base_lr, "
+    "global batch) match the design), it consumed exactly target_realized_tokens, and its final optimizer "
+    "step count equals that of every other run with the same M and global batch (same bundle, batch and "
+    "epochs), which also exposes runs resumed under a different world size."
+)
 
 
-def _group_tier_observations(
+def _verify_realized_training(
     receipts: Sequence[Mapping[str, Any]],
-) -> tuple[list[float], list[float], list[dict[str, Any]]]:
-    """Group receipts by `scale_id` returning sorted `(p_means, gain_means, cell_summaries)`."""
-    by_scale: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    live_dir: Path,
+    *,
+    world_size: int,
+) -> list[dict[str, Any]]:
+    """Reject receipts whose realized training differs from the canonical spec (`REALIZED_TRAINING_RULE_TEXT`)."""
+    rows: list[dict[str, Any]] = []
+    bad: list[str] = []
     for rec in receipts:
-        by_scale[str(rec["scale_id"])].append(rec)
-
-    cells: list[dict[str, Any]] = []
-    for sc_id, recs in by_scale.items():
-        p_vals = [float(r["parameter_counts"]["n_params_total"]) for r in recs]
-        gains = [_extract_reusable_gain_from_receipt(r) for r in recs]
-        sh_vals = [float(r["delta_h_shared_cal"]) for r in recs]
-        fm_vals = [float(r["delta_h_family"]) for r in recs]
-        ind_vals = [float(r["delta_h_individual"]) for r in recs]
-        dcal_vals = [float(r["Delta_cal"]) for r in recs]
-        cells.append(
-            {
-                "scale_id": sc_id,
-                "n_seeds": len(recs),
-                "seeds": sorted(int(r["seed"]) for r in recs),
-                "P_total": float(np.mean(p_vals)),
-                "delta_h_shared_cal_mean": float(np.mean(sh_vals)),
-                "delta_h_family_mean": float(np.mean(fm_vals)),
-                "delta_h_individual_mean": float(np.mean(ind_vals)),
-                "Delta_cal_mean": float(np.mean(dcal_vals)),
-                "reusable_gain_per_seed": [float(g) for g in gains],
-                "reusable_gain_mean": float(np.mean(gains)),
-                "reusable_gain_sd": float(np.std(gains, ddof=1)) if len(gains) >= 2 else 0.0,
-            }
+        rid = str(rec["run_id"])
+        lp = live_dir / rid / "live.json"
+        if not lp.is_file():
+            bad.append(f"{rid}: no live record at {lp}")
+            continue
+        live = json.loads(lp.read_text(encoding="utf-8"))
+        spec = rec["run_spec"]
+        ws = int(live["world_size"])
+        per_step = int(spec["batch_size"]) * int(spec["grad_accum_steps"])
+        target = int(rec["target_realized_tokens"])
+        row = {
+            "run_id": rid,
+            "m_superfamilies": int(rec["m_superfamilies"]),
+            "world_size": ws,
+            "global_batch_size": per_step * ws,
+            "global_step": int(live["global_step"]),
+            "realized_tokens_seen": int(rec["realized_tokens_seen"]),
+            "live_sha256": sha256_file(lp),
+        }
+        why = []
+        if str(live.get("run_id")) != rid:
+            why.append(f"live record belongs to {live.get('run_id')!r}")
+        if ws != int(world_size):
+            why.append(f"world size {ws} != {world_size} (global batch {per_step * ws} != {per_step * int(world_size)})")
+        if row["realized_tokens_seen"] != target or int(live["realized_tokens_seen"]) != target:
+            why.append(f"realized tokens {row['realized_tokens_seen']} / live {live['realized_tokens_seen']} != {target}")
+        if why:
+            bad.append(f"{rid}: " + "; ".join(why))
+        else:
+            rows.append(row)
+    groups: dict[tuple[int, int], dict[int, list[str]]] = {}
+    for row in rows:
+        key = (row["m_superfamilies"], row["global_batch_size"])
+        groups.setdefault(key, {}).setdefault(row["global_step"], []).append(row["run_id"])
+    for (m_val, gbs), by_step in sorted(groups.items()):
+        if len(by_step) > 1:
+            bad.append(f"M={m_val}, global batch {gbs}: optimizer step counts differ: {by_step}")
+    if bad:
+        raise RuntimeError(
+            "Realized training differs from the canonical design (exclude a run with --exclude-run-id "
+            "RUN_ID=REASON and rerun its cell under a new run id):\n" + "\n".join(bad)
         )
-    cells.sort(key=lambda c: float(c["P_total"]))
-    return (
-        [float(c["P_total"]) for c in cells],
-        [float(c["reusable_gain_mean"]) for c in cells],
-        cells,
-    )
+    return sorted(rows, key=lambda r: r["run_id"])
+
+
+def _load_design_receipts(
+    runs_dir: Path,
+    expected: Mapping[str, tuple[int, str, int]],
+    *,
+    experiment: str,
+    phase: str,
+    config_id: str,
+    live_dir: Path,
+    world_size: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[dict[str, Any]]]:
+    """Load every expected run receipt or fail listing the missing run ids; verify each matches its cell
+    and was trained canonically (`_verify_realized_training`)."""
+    missing = sorted(rid for rid in expected if not is_prospective_run_completed(runs_dir, rid))
+    if missing:
+        raise RuntimeError(
+            f"Incomplete design: {len(missing)} of {len(expected)} expected runs are missing or unsealed "
+            f"in {runs_dir}: {missing}"
+        )
+    receipts: list[dict[str, Any]] = []
+    digests: list[dict[str, str]] = []
+    for rid in sorted(expected):
+        path = runs_dir / f"{rid}.json"
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        cell = (int(rec["m_superfamilies"]), str(rec["scale_id"]), int(rec["seed"]))
+        if (
+            cell != tuple(expected[rid])
+            or canonicalize_experiment_name(str(rec["experiment"])) != experiment
+            or canonicalize_prospective_phase(str(rec["phase"])) != phase
+            or str(rec["config_id"]) != config_id
+        ):
+            raise RuntimeError(f"Receipt {path} does not match its design cell {expected[rid]} ({config_id}, {phase})")
+        receipts.append(rec)
+        digests.append({"run_id": rid, "sha256": sha256_file(path)})
+    return receipts, digests, _verify_realized_training(receipts, live_dir, world_size=world_size)
 
 
 def _build_seed_map_for_tiers(
@@ -4568,242 +5362,370 @@ def queue_demand_calibration_specs(
 queue_exp1_stage1_specs = queue_demand_calibration_specs
 
 
+def _validated_exclusions(exclude_run_ids: Mapping[str, str], known_run_ids: Collection[str]) -> dict[str, str]:
+    excluded = {str(rid): str(why).strip() for rid, why in exclude_run_ids.items()}
+    blank = sorted(rid for rid, why in excluded.items() if not why)
+    unknown = sorted(set(excluded) - set(known_run_ids))
+    if blank or unknown:
+        raise ValueError(f"Exclusions need a reason and a known run id: no reason {blank}, unknown {unknown}")
+    return excluded
+
+
+def _demand_design_from_queues(
+    queue_jsons: Sequence[Path | str],
+    exclude_run_ids: Mapping[str, str],
+) -> dict[str, Any]:
+    """Expected calibration design (M x tiers x seeds, per-tier training template) from queue files.
+
+    Excluded run ids are removed before cell ownership is resolved, so their cells count as missing
+    until a replacement run id (from another queue file) claims them.
+    """
+    specs: dict[str, ProspectiveRunSpec] = {}
+    for qp in queue_jsons:
+        q_path = Path(qp).resolve()
+        doc = json.loads(q_path.read_text(encoding="utf-8"))
+        if doc.get("schema") != PROSPECTIVE_QUEUE_SCHEMA:
+            raise RuntimeError(f"{q_path} is not a prospective run queue (schema={doc.get('schema')!r})")
+        for item in doc.get("specs", []):
+            sp = ProspectiveRunSpec.from_dict(item)
+            if (
+                canonicalize_experiment_name(sp.experiment) != EXPERIMENT_DEMAND_MATRIX
+                or canonicalize_prospective_phase(sp.phase) != PHASE_CALIBRATION
+                or sp.config_id != CONFIG_A_ID
+            ):
+                raise RuntimeError(f"{q_path}: spec {sp.run_id!r} is not a Config A demand calibration spec")
+            prev = specs.get(sp.run_id)
+            if prev is not None and prev.to_dict() != sp.to_dict():
+                raise RuntimeError(f"Conflicting specs for run id {sp.run_id!r} across queue files")
+            specs[sp.run_id] = sp
+    excluded = _validated_exclusions(exclude_run_ids, specs)
+    excluded_rows = [
+        {
+            "run_id": rid,
+            "reason": why,
+            "cell": [int(specs[rid].m_superfamilies), str(specs[rid].scale_id), int(specs[rid].seed)],
+        }
+        for rid, why in sorted(excluded.items())
+    ]
+    for rid in excluded:
+        del specs[rid]
+    if not specs:
+        raise RuntimeError("Queue files contain no calibration specs")
+
+    cell_owner: dict[tuple[int, str, int], str] = {}
+    for rid, sp in specs.items():
+        cell = (int(sp.m_superfamilies), str(sp.scale_id), int(sp.seed))
+        if cell in cell_owner:
+            raise RuntimeError(f"Design cell {cell} is claimed by two run ids: {cell_owner[cell]!r}, {rid!r}")
+        cell_owner[cell] = rid
+    unfilled = [row["cell"] for row in excluded_rows if tuple(row["cell"]) not in cell_owner]
+    if unfilled:
+        raise RuntimeError(
+            f"Incomplete design: excluded cells {unfilled} have no replacement run id; queue each under a new run "
+            f"id and pass that queue file"
+        )
+
+    global_fields: dict[str, Any] = {}
+    for f in DESIGN_GLOBAL_FIELDS:
+        vals = {getattr(sp, f) for sp in specs.values()}
+        if len(vals) != 1:
+            raise RuntimeError(f"Calibration design is not uniform in {f}: {sorted(vals, key=str)}")
+        global_fields[f] = vals.pop()
+    templates: dict[str, dict[str, Any]] = {}
+    for sp in specs.values():
+        tmpl = {f: getattr(sp, f) for f in DESIGN_TEMPLATE_FIELDS}
+        prev_t = templates.setdefault(str(sp.scale_id), tmpl)
+        if prev_t != tmpl:
+            raise RuntimeError(f"Tier {sp.scale_id!r} has non-uniform training settings: {prev_t} vs {tmpl}")
+    return {
+        "expected_cells": {rid: cell for cell, rid in cell_owner.items()},
+        "global": global_fields,
+        "tier_templates": templates,
+        "excluded_runs": excluded_rows,
+    }
+
+
+def _prepare_frozen_output(out_path: Path) -> Path:
+    """Refuse to overwrite a frozen file and require a Git-tracked (non-ignored) location."""
+    if out_path.exists():
+        raise RuntimeError(f"{out_path} already exists; refusing to overwrite a frozen prediction file")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    top = _git_toplevel(out_path.parent)
+    if subprocess.run(["git", "check-ignore", "-q", str(out_path)], cwd=str(top), check=False).returncode == 0:
+        raise RuntimeError(f"{out_path} is Git-ignored; frozen predictions must be committed (use configs/)")
+    return top
+
+
 def freeze_demand_predictions(
     runs_dir: Path | str,
-    output_pred_json: Path | str,
+    output_pred_json: Path | str | None = None,
     *,
-    calibration_m_tiers: Sequence[int] = DEMAND_CALIBRATION_M_TIERS,
+    queue_jsons: Sequence[Path | str] = (),
     blind_m_tiers: Sequence[int] = DEMAND_BLIND_M_TIERS,
-    c_t_bpp: float | None = None,
-    n_bootstrap: int = 1000,
-    seed: int = 20261209,
-    repo_root: Path | str | None = None,
+    sizing_receipt_json: Path | str | None = None,
+    n_bootstrap: int = DEFAULT_BOOTSTRAP_DRAWS,
+    bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
+    live_dir: Path | str | None = None,
+    exclude_run_ids: Mapping[str, str] | None = None,
+    diagnostic: bool = False,
 ) -> dict[str, Any]:
-    """Fit InfoSD demand scaling strictly on calibration M tiers and freeze blind predictions."""
-    r_dir = Path(runs_dir).resolve()
-    cal_m = tuple(sorted(int(m) for m in calibration_m_tiers))
-    bld_m = tuple(sorted(int(m) for m in blind_m_tiers))
-    if max(cal_m) >= min(bld_m):
-        raise ValueError(f"Blind M tiers {bld_m} must exceed calibration M tiers {cal_m}")
+    """Freeze Exp-1 blind predictions of the model-free threshold capacity `P_theta(M)`.
 
-    # Refuse to run if ANY blind M receipt already exists in runs_dir!
-    blind_existing = _load_completed_receipts(
-        r_dir, experiment=EXPERIMENT_DEMAND_MATRIX, allowed_m_set=set(bld_m)
+    The calibration design comes from `queue_jsons` minus `exclude_run_ids` (run id -> reason, recorded);
+    every expected receipt must be complete (missing run ids are listed) and canonically trained per its
+    `live_dir/<run_id>/live.json` (default: `live/` beside `runs_dir`), and the primary statistic (reuse,
+    theta = 0.90) must resolve with >= 95% valid bootstrap draws at every calibration M. Writes
+    `configs/prospective_validation/frozen_demand_predictions.json` (+ `.sha256`) by default.
+
+    `diagnostic=True` derives the design from whatever receipts exist (minus exclusions), checks realized
+    training only when `live_dir` is given, never fails on unresolved statistics, requires an explicit
+    output path, and writes a non-frozen schema flagged `diagnostic_incomplete_design` that no blind
+    queue accepts.
+    """
+    r_dir = Path(runs_dir).resolve()
+    exclusions = dict(exclude_run_ids or {})
+    bld_m = sorted({int(m) for m in blind_m_tiers})
+    default_out = (CODE_ROOT / FROZEN_DEMAND_REL_PATH).resolve()
+    out_path = Path(output_pred_json).resolve() if output_pred_json is not None else default_out
+    if diagnostic:
+        if output_pred_json is None or out_path == default_out:
+            raise ValueError("Diagnostic mode requires an explicit output path away from the frozen location")
+        if queue_jsons:
+            raise ValueError("Diagnostic mode derives the design from existing receipts; omit queue files")
+        repo_top = None
+    else:
+        if not queue_jsons:
+            raise ValueError("Freezing requires the calibration design: pass every calibration queue file")
+        repo_top = _prepare_frozen_output(out_path)
+
+    prior = load_published_demand_prior(sizing_receipt_json)
+    blind_existing = sorted(
+        str(r.get("run_id"))
+        for r in _load_completed_receipts(r_dir)
+        if int(r.get("m_superfamilies", -1)) in set(bld_m)
     )
     if blind_existing:
         raise RuntimeError(
-            f"Prospective pre-registration violation: found {len(blind_existing)} completed "
-            f"blind receipts in {r_dir} BEFORE freezing calibration demand predictions!"
+            f"Prospective pre-registration violation: receipts at blind M exist before freezing: {blind_existing}"
         )
 
-    all_stage1 = _load_completed_receipts(
-        r_dir, experiment=EXPERIMENT_DEMAND_MATRIX, allowed_m_set=set(cal_m)
+    design: dict[str, Any] | None = None
+    realized: list[dict[str, Any]] | None = None
+    if diagnostic:
+        found = [
+            r
+            for r in _load_completed_receipts(
+                r_dir, experiment=EXPERIMENT_DEMAND_MATRIX, phase=PHASE_CALIBRATION, allowed_configs={CONFIG_A_ID}
+            )
+            if int(r["m_superfamilies"]) < min(bld_m)
+        ]
+        excluded = _validated_exclusions(exclusions, {str(r["run_id"]) for r in found})
+        receipts = [r for r in found if str(r["run_id"]) not in excluded]
+        excluded_rows = [{"run_id": rid, "reason": why} for rid, why in sorted(excluded.items())]
+        digests = [{"run_id": str(r["run_id"]), "sha256": sha256_file(r_dir / f"{r['run_id']}.json")} for r in receipts]
+        if live_dir is not None:
+            realized = _verify_realized_training(
+                receipts, Path(live_dir).resolve(), world_size=CANONICAL_TRAINING_WORLD_SIZE
+            )
+    else:
+        design = _demand_design_from_queues(queue_jsons, exclusions)
+        excluded_rows = design["excluded_runs"]
+        receipts, digests, realized = _load_design_receipts(
+            r_dir,
+            design["expected_cells"],
+            experiment=EXPERIMENT_DEMAND_MATRIX,
+            phase=PHASE_CALIBRATION,
+            config_id=CONFIG_A_ID,
+            live_dir=Path(live_dir).resolve() if live_dir is not None else r_dir.parent / "live",
+            world_size=CANONICAL_TRAINING_WORLD_SIZE,
+        )
+        for rec in receipts:
+            if int(rec["target_d_tokens"]) != int(design["global"]["target_d_tokens"]):
+                raise RuntimeError(f"Receipt {rec['run_id']} target_d_tokens differs from the design")
+
+    cells_by_m = _cells_from_receipts(receipts)
+    cal_m = sorted(cells_by_m)
+    if len(cal_m) < 3:
+        raise RuntimeError(f"Need >= 3 calibration M with receipts, got {cal_m}")
+    if max(cal_m) >= min(bld_m):
+        raise ValueError(f"Blind M tiers {bld_m} must exceed calibration M tiers {cal_m}")
+    tiers = _common_analysis_tiers(cells_by_m)
+    analysis = {m: _restrict_to_tiers(cells_by_m[m], tiers, f"calibration M={m}") for m in cal_m}
+    seeds_by_tier = {t: analysis[cal_m[0]][k]["seeds"] for k, t in enumerate(tiers)}
+    if not diagnostic:
+        uneven = {
+            f"M={m} {t}": analysis[m][k]["seeds"]
+            for m in cal_m
+            for k, t in enumerate(tiers)
+            if analysis[m][k]["seeds"] != seeds_by_tier[t]
+        }
+        if uneven:
+            raise RuntimeError(f"Seed allocation differs across calibration M on analysis tiers: {uneven}")
+
+    profiles = {str(m): {y: _threshold_profile(analysis[m], y) for y in DEMAND_OBSERVABLES} for m in cal_m}
+    prim_key = _theta_key(PRIMARY_THRESHOLD)
+    prim_unresolved = [m for m in cal_m if profiles[str(m)][PRIMARY_OBSERVABLE]["P_theta"][prim_key]["status"] != "resolved"]
+    if prim_unresolved and not diagnostic:
+        raise RuntimeError(
+            f"Primary statistic ({PRIMARY_OBSERVABLE}, theta={prim_key}) is unresolved at calibration M "
+            f"{prim_unresolved}: {[profiles[str(m)][PRIMARY_OBSERVABLE]['P_theta'][prim_key] for m in prim_unresolved]}"
+        )
+
+    rng = np.random.default_rng(int(bootstrap_seed))
+    boot = bootstrap_threshold_capacities(analysis, n_draws=int(n_bootstrap), rng=rng)
+    valid_by_m = {
+        key: {str(m): float(np.mean(np.isfinite(rows[:, k]))) for k, m in enumerate(cal_m)} for key, rows in boot.items()
+    }
+    prim_low = {
+        m: f for m, f in valid_by_m[(PRIMARY_OBSERVABLE, PRIMARY_THRESHOLD)].items() if f < MIN_VALID_BOOTSTRAP_FRACTION
+    }
+    if prim_low and not diagnostic:
+        raise RuntimeError(
+            f"Primary statistic ({PRIMARY_OBSERVABLE}, theta={prim_key}) resolves in fewer than "
+            f"{MIN_VALID_BOOTSTRAP_FRACTION:.0%} of bootstrap draws at calibration M: {prim_low}"
+        )
+    statistics: dict[str, dict[str, Any]] = {}
+    for y in DEMAND_OBSERVABLES:
+        statistics[y] = {}
+        for t in THRESHOLD_GRID:
+            tk = _theta_key(t)
+            res = [profiles[str(m)][y]["P_theta"][tk] for m in cal_m]
+            unresolved = [m for m, r in zip(cal_m, res) if r["status"] != "resolved"]
+            if unresolved:
+                statistics[y][tk] = {
+                    "status": "unresolved",
+                    "unresolved_calibration_m": unresolved,
+                    "valid_bootstrap_fraction_by_m": valid_by_m[(y, t)],
+                }
+                continue
+            p_point = [float(r["P_theta"]) for r in res]
+            statistics[y][tk] = {
+                "status": "resolved",
+                "calibration_P_theta": {str(m): p for m, p in zip(cal_m, p_point)},
+                "valid_bootstrap_fraction_by_m": valid_by_m[(y, t)],
+                **_demand_statistic_predictions(cal_m, p_point, boot[(y, t)], blind_m=bld_m, prior=prior, rng=rng),
+            }
+
+    all_m = [*cal_m, *bld_m]
+    implied_slope = float(
+        (_prior_log_k_reuse(prior, [max(all_m)])[0] - _prior_log_k_reuse(prior, [min(all_m)])[0])
+        / (math.log(max(all_m)) - math.log(min(all_m)))
     )
-    by_m: dict[int, list[dict[str, Any]]] = defaultdict(list)
-    for rec in all_stage1:
-        by_m[int(rec["m_superfamilies"])].append(rec)
-
-    per_m_fits: dict[str, Any] = {}
-    p90_cal: list[float] = []
-    p85_cal: list[float] = []
-    cells_by_m: dict[int, list[dict[str, Any]]] = {}
-
-    for m_val in cal_m:
-        recs_m = by_m.get(m_val, [])
-        if len(recs_m) < 3:
-            raise RuntimeError(
-                f"Stage-1 M={m_val} has only {len(recs_m)} completed receipts; need >= 3 capacity tiers."
-            )
-        p_vec, g_vec, cell_rows = _group_tier_observations(recs_m)
-        if len(p_vec) < 3:
-            raise RuntimeError(f"Stage-1 M={m_val} has only {len(p_vec)} distinct capacity tiers; need >= 3.")
-        h_fit = fit_reusable_gain_saturation_curve(p_vec, g_vec)
-        p90_cal.append(float(h_fit["P_90"]))
-        p85_cal.append(float(h_fit["P_85"]))
-        cells_by_m[m_val] = cell_rows
-        per_m_fits[str(m_val)] = {
-            "m_superfamilies": m_val,
-            "saturation_fit": h_fit,
-            "cells": cell_rows,
-        }
-
-    law_p90 = fit_infosd_sublinear_demand_law(cal_m, p90_cal)
-    law_p85 = fit_infosd_sublinear_demand_law(cal_m, p85_cal)
-    p_trad_p90 = float(np.mean(p90_cal))
-    p_trad_p85 = float(np.mean(p85_cal))
-
-    # Parametric + multi-seed bootstrap for 95% blind prediction intervals
-    rng = np.random.default_rng(int(seed))
-    boot_preds_p90: dict[int, list[float]] = {m_b: [] for m_b in bld_m}
-    boot_alphas: list[float] = []
-
-    for _ in range(max(100, int(n_bootstrap))):
-        b_p90_cal: list[float] = []
-        rel_obs_jitters: list[float] = []
-        for idx_m, m_val in enumerate(cal_m):
-            c_rows = cells_by_m[m_val]
-            fit_ref = per_m_fits[str(m_val)]["saturation_fit"]
-            sigma_fit = max(0.002, float(fit_ref["rmse_bits_per_res"]))
-            p_b: list[float] = []
-            y_b: list[float] = []
-            for cr in c_rows:
-                p_b.append(float(cr["P_total"]))
-                seeds_g = cr["reusable_gain_per_seed"]
-                if len(seeds_g) >= 2:
-                    drawn = rng.choice(seeds_g, size=len(seeds_g), replace=True)
-                    val_g = float(np.mean(drawn)) + float(rng.normal(0.0, 0.5 * sigma_fit))
-                else:
-                    val_g = float(seeds_g[0]) + float(rng.normal(0.0, sigma_fit))
-                y_b.append(max(1.0e-5, val_g))
-            bf = fit_reusable_gain_saturation_curve(p_b, y_b)
-            b_p90 = float(bf["P_90"])
-            b_p90_cal.append(b_p90)
-            rel_obs_jitters.append(math.log(max(1.0, b_p90) / max(1.0, p90_cal[idx_m])))
-
-        blaw = fit_infosd_sublinear_demand_law(cal_m, b_p90_cal)
-        boot_alphas.append(float(blaw["alpha"]))
-        obs_sd_log = max(0.03, float(np.std(rel_obs_jitters)))
-        for m_b in bld_m:
-            mean_pred = float(blaw["p_shared_params"]) + float(blaw["a_family_coeff_params"]) * (
-                float(m_b) ** float(blaw["alpha"])
-            )
-            # Predictive draw includes Stage-2 finite-seed curve estimation noise
-            pred_draw = mean_pred * math.exp(float(rng.normal(0.0, obs_sd_log)))
-            boot_preds_p90[m_b].append(pred_draw)
-
-    blind_predictions: dict[str, Any] = {}
-    for m_b in bld_m:
-        pred_p90 = float(law_p90["p_shared_params"]) + float(law_p90["a_family_coeff_params"]) * (
-            float(m_b) ** float(law_p90["alpha"])
-        )
-        pred_p85 = float(law_p85["p_shared_params"]) + float(law_p85["a_family_coeff_params"]) * (
-            float(m_b) ** float(law_p85["alpha"])
-        )
-        arr_b = np.asarray(boot_preds_p90[m_b], dtype=np.float64)
-        pi_lo, pi_hi = np.quantile(arr_b, [0.025, 0.975]).tolist()
-
-        entry_b: dict[str, Any] = {
-            "m_superfamilies": int(m_b),
-            "P_star_M_t": pred_p90,
-            "predicted_P_90": pred_p90,
-            "predicted_P_90_pi95": [float(pi_lo), float(pi_hi)],
-            "predicted_P_85_crosscheck": pred_p85,
-            "traditional_fixed_d_baseline_P_90": p_trad_p90,
-            "traditional_fixed_d_baseline_P_85": p_trad_p85,
-        }
-        if c_t_bpp is not None and float(c_t_bpp) > 0.0:
-            ct = float(c_t_bpp)
-            k_sh = ct * float(law_p90["p_shared_params"])
-            k_fm = ct * float(law_p90["a_family_coeff_params"]) * (float(m_b) ** float(law_p90["alpha"]))
-            entry_b["infosd_ledger"] = compute_supply_demand_ledger(
-                c_t=ct,
-                total_params=pred_p90,
-                k_shared_bits=k_sh,
-                k_family_bits=k_fm,
-            )
-        blind_predictions[str(m_b)] = entry_b
-
-    alpha_ci = np.quantile(np.asarray(boot_alphas, dtype=np.float64), [0.025, 0.975]).tolist()
-    git_head = resolve_git_head_commit(repo_root if repo_root is not None else Path(output_pred_json).parent)
-
     payload: dict[str, Any] = {
-        "schema": FROZEN_DEMAND_PREDICTION_SCHEMA,
+        "schema": DEMAND_FREEZE_DIAGNOSTIC_SCHEMA if diagnostic else FROZEN_DEMAND_PREDICTION_SCHEMA,
+        "protocol": FROZEN_PROTOCOL,
         "experiment": EXPERIMENT_DEMAND_MATRIX,
         "frozen_at_utc": _now_utc(),
-        "frozen_at_git_commit": git_head,
-        "calibration_m_tiers": list(cal_m),
-        "blind_m_tiers": list(bld_m),
-        "calibration_fits": per_m_fits,
-        "infosd_demand_law_P90": {
-            **law_p90,
-            "alpha_ci95": [float(alpha_ci[0]), float(alpha_ci[1])],
+        "frozen_at_git_commit": resolve_git_head_commit(repo_top) if repo_top is not None else None,
+        "diagnostic_incomplete_design": bool(diagnostic),
+        "calibration_m_tiers": cal_m,
+        "blind_m_tiers": bld_m,
+        "analysis_tiers": tiers,
+        "non_analysis_tiers": {
+            str(m): [str(c["scale_id"]) for c in cells_by_m[m] if str(c["scale_id"]) not in tiers] for m in cal_m
         },
-        "infosd_demand_law_P85_crosscheck": law_p85,
-        "traditional_fixed_d_constant_baseline": {
-            "P_90_constant": p_trad_p90,
-            "P_85_constant": p_trad_p85,
+        "observables": {y: list(c) for y, c in DEMAND_OBSERVABLES.items()},
+        "threshold_grid": [_theta_key(t) for t in THRESHOLD_GRID],
+        "primary": {"observable": PRIMARY_OBSERVABLE, "theta": prim_key},
+        "bootstrap": {
+            "n_draws": int(n_bootstrap),
+            "rng_seed": int(bootstrap_seed),
+            "method": (
+                "resample seeds with replacement within each (M, tier); single-seed tiers add Gaussian noise "
+                "with the pooled within-tier seed sd of the observable; prediction intervals add an "
+                "observation-noise draw from the pooled calibration log-deviations"
+            ),
+            "min_valid_fraction_for_decisions": MIN_VALID_BOOTSTRAP_FRACTION,
         },
-        "blind_predictions": blind_predictions,
+        "published_prior": {
+            **prior,
+            "K_reuse_by_m_bits": {str(m): float(np.exp(_prior_log_k_reuse(prior, [m])[0])) for m in all_m},
+        },
+        "free_exponent_bounds": list(FREE_EXPONENT_BOUNDS),
+        "calibration_receipts": sorted(digests, key=lambda d: d["run_id"]),
+        "excluded_runs": excluded_rows,
+        "realized_training": {
+            "rule": REALIZED_TRAINING_RULE_TEXT,
+            "canonical_world_size": CANONICAL_TRAINING_WORLD_SIZE,
+            "verified": realized is not None,
+            "runs": realized,
+        },
+        "calibration_cells": {str(m): cells_by_m[m] for m in cal_m},
+        "calibration_profiles": profiles,
+        "statistics": statistics,
+        "collapse_prediction": {
+            "method": (
+                "inter-curve RMSD of y(P; M) / y_top(M) on the common log10 grid with P rescaled by "
+                "K_reuse(M) from the published prior versus unrescaled; evaluated over all five M after "
+                "unblinding"
+            ),
+            "calibration": _demand_collapse(analysis, prior),
+        },
+        "decision_rule": {
+            "text": DEMAND_DECISION_RULE_TEXT,
+            "log_error_tolerance": DECISION_LOG_ERROR_TOLERANCE,
+            "implied_slope_published_prior": implied_slope,
+            "half_implied_slope": 0.5 * implied_slope,
+            "implied_slope_m_range": [min(all_m), max(all_m)],
+            "decisive_models": list(DECISIVE_DEMAND_MODEL_IDS),
+        },
     }
-    if c_t_bpp is not None and float(c_t_bpp) > 0.0:
-        ct = float(c_t_bpp)
-        payload["c_t"] = ct
-        payload["K_shared"] = ct * float(law_p90["p_shared_params"])
-        payload["A_family_bits_coeff"] = ct * float(law_p90["a_family_coeff_params"])
-
-    atomic_write_canonical_infosd_json(Path(output_pred_json).resolve(), payload)
+    if design is not None:
+        payload["blind_design"] = {
+            "m_tiers": bld_m,
+            "tiers": tiers,
+            "seeds_by_tier": seeds_by_tier,
+            "tier_templates": {t: design["tier_templates"][t] for t in tiers},
+            "global": design["global"],
+            "canonical_world_size": CANONICAL_TRAINING_WORLD_SIZE,
+        }
+    atomic_write_canonical_infosd_json(out_path, payload)
     return payload
-
-
-freeze_exp1_demand_predictions = freeze_demand_predictions
 
 
 def queue_demand_blind_specs(
     queue_json: Path | str,
     *,
-    frozen_pred_json: Path | str,
+    frozen_pred_json: Path | str | None = None,
     repo_root: Path | str | None = None,
-    skip_git_head_check: bool = False,
-    blind_m_tiers: Sequence[int] = DEMAND_BLIND_M_TIERS,
-    capacity_tiers: Sequence[str] = PROSPECTIVE_CAPACITY_TIERS,
-    multi_seed_tiers: Sequence[str] = DEFAULT_MULTI_SEED_TIERS,
-    seeds: Sequence[int] = DEFAULT_PROSPECTIVE_SEEDS,
-    target_d_tokens: int = DEFAULT_TARGET_D_TOKENS,
-    epochs: int = DEFAULT_TARGET_EPOCHS,
-    batch_size: int = 64,
-    grad_accum_steps: int = 1,
-    precision: str = "bf16",
-    eval_draws: int = DEFAULT_EVAL_DRAWS,
-    eval_max_sequences: int | None = None,
 ) -> dict[str, Any]:
-    """Verify committed `frozen_demand_predictions.json` in Git HEAD, then emit blind demand queue."""
-    pred_p = Path(frozen_pred_json).resolve()
-    verify_frozen_prediction_committed(
-        pred_p,
-        repo_root=repo_root,
-        expected_schema=ACCEPTED_FROZEN_DEMAND_SCHEMAS,
-        skip_git_head_check=skip_git_head_check,
-    )
+    """Build the blind demand queue from a frozen file committed in Git `HEAD` (hub only).
 
-    seed_map = _build_seed_map_for_tiers(capacity_tiers, multi_seed_tiers, seeds)
-    target_realized = int(target_d_tokens) * int(epochs)
+    Specs replicate the frozen calibration design (analysis tiers, seed allocation, per-tier training
+    settings) at the blind M and carry the repository-relative frozen path; the queue carries its SHA-256.
+    """
+    pred_p = Path(frozen_pred_json) if frozen_pred_json is not None else CODE_ROOT / FROZEN_DEMAND_REL_PATH
+    frozen, rel_path, digest = _verify_committed_frozen_file(pred_p, repo_root, FROZEN_DEMAND_PREDICTION_SCHEMA)
+    design = frozen["blind_design"]
+    glb = design["global"]
     specs: list[ProspectiveRunSpec] = []
-
-    for m_val in sorted(int(m) for m in blind_m_tiers):
-        for raw_tier in capacity_tiers:
-            sc_id, p_nom = parse_nominal_params(raw_tier)
-            for sd in seed_map[sc_id]:
-                run_id = slugify_token(f"demand_blind_m{m_val}_{sc_id}_seed{sd}")
+    for m_val in design["m_tiers"]:
+        for sc_id in design["tiers"]:
+            for sd in design["seeds_by_tier"][sc_id]:
                 specs.append(
                     ProspectiveRunSpec(
-                        run_id=run_id,
+                        run_id=_demand_blind_run_id(m_val, sc_id, sd),
                         experiment=EXPERIMENT_DEMAND_MATRIX,
                         phase=PHASE_BLIND,
-                        config_id=CONFIG_A_ID,
+                        config_id=str(glb["config_id"]),
                         scale_id=sc_id,
-                        target_p_total=p_nom,
-                        m_superfamilies=m_val,
-                        target_d_tokens=int(target_d_tokens),
-                        epochs=int(epochs),
-                        target_realized_tokens=target_realized,
+                        m_superfamilies=int(m_val),
+                        target_d_tokens=int(glb["target_d_tokens"]),
+                        epochs=int(glb["epochs"]),
+                        target_realized_tokens=int(glb["target_realized_tokens"]),
                         seed=int(sd),
-                        training_mask_rate=0.15,
-                        batch_size=int(batch_size),
-                        grad_accum_steps=int(grad_accum_steps),
-                        precision=precision,
-                        eval_draws=int(eval_draws),
-                        eval_max_sequences=eval_max_sequences,
-                        frozen_prediction_rel_path=str(pred_p),
+                        training_mask_rate=float(glb["training_mask_rate"]),
+                        frozen_prediction_rel_path=rel_path,
+                        **design["tier_templates"][sc_id],
                     )
                 )
-
     payload = {
         "schema": PROSPECTIVE_QUEUE_SCHEMA,
         "experiment": EXPERIMENT_DEMAND_MATRIX,
         "phase": PHASE_BLIND,
         "created_at_utc": _now_utc(),
-        "frozen_prediction_sha256": sha256_file(pred_p),
-        "blind_m_tiers": sorted(int(m) for m in blind_m_tiers),
+        "frozen_prediction_sha256": digest,
+        "blind_m_tiers": list(design["m_tiers"]),
         "n_specs": len(specs),
         "specs": [sp.to_dict() for sp in specs],
     }
@@ -4811,432 +5733,404 @@ def queue_demand_blind_specs(
     return payload
 
 
-queue_exp1_stage2_specs = queue_demand_blind_specs
-
-
 def evaluate_demand_blind(
     runs_dir: Path | str,
-    frozen_pred_json: Path | str,
     output_receipt_json: Path | str,
     *,
+    frozen_pred_json: Path | str | None = None,
     repo_root: Path | str | None = None,
-    skip_git_head_check: bool = False,
+    live_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Verify Git-committed demand predictions, evaluate blind M observations, & emit receipt."""
-    pred_p = Path(frozen_pred_json).resolve()
-    frozen_doc = verify_frozen_prediction_committed(
-        pred_p,
-        repo_root=repo_root,
-        expected_schema=ACCEPTED_FROZEN_DEMAND_SCHEMAS,
-        skip_git_head_check=skip_git_head_check,
-    )
+    """Unblind Exp-1: apply the frozen decision rule to the committed frozen file + blind receipts.
 
-    bld_m = [int(m) for m in frozen_doc["blind_m_tiers"]]
+    Refuses to run unless every blind (M, tier, seed) of the frozen design has a sealed, canonically
+    trained receipt (`live_dir` defaults to `live/` beside `runs_dir`).
+    """
+    pred_p = Path(frozen_pred_json) if frozen_pred_json is not None else CODE_ROOT / FROZEN_DEMAND_REL_PATH
+    frozen, rel_path, digest = _verify_committed_frozen_file(pred_p, repo_root, FROZEN_DEMAND_PREDICTION_SCHEMA)
+    design = frozen["blind_design"]
+    tiers = list(frozen["analysis_tiers"])
+    bld_m = [int(m) for m in design["m_tiers"]]
+    expected = {
+        _demand_blind_run_id(m, t, sd): (m, t, int(sd))
+        for m in bld_m
+        for t in design["tiers"]
+        for sd in design["seeds_by_tier"][t]
+    }
     r_dir = Path(runs_dir).resolve()
-    blind_recs = _load_completed_receipts(
-        r_dir, experiment=EXPERIMENT_DEMAND_MATRIX, allowed_m_set=set(bld_m)
+    receipts, digests, realized = _load_design_receipts(
+        r_dir,
+        expected,
+        experiment=EXPERIMENT_DEMAND_MATRIX,
+        phase=PHASE_BLIND,
+        config_id=CONFIG_A_ID,
+        live_dir=Path(live_dir).resolve() if live_dir is not None else r_dir.parent / "live",
+        world_size=int(design["canonical_world_size"]),
     )
-    by_m: dict[int, list[dict[str, Any]]] = defaultdict(list)
-    for rec in blind_recs:
-        by_m[int(rec["m_superfamilies"])].append(rec)
+    blind_cells = _cells_from_receipts(receipts)
+    all_cells = {int(m): cells for m, cells in frozen["calibration_cells"].items()}
+    all_cells.update(blind_cells)
+    analysis = {m: _restrict_to_tiers(all_cells[m], tiers, f"M={m}") for m in sorted(all_cells)}
+    m_all = sorted(analysis)
+    ln_m = np.log(np.asarray(m_all, dtype=np.float64))
+    boot = bootstrap_threshold_capacities(
+        analysis,
+        n_draws=int(frozen["bootstrap"]["n_draws"]),
+        rng=np.random.default_rng(int(frozen["bootstrap"]["rng_seed"])),
+    )
 
-    comparisons: dict[str, Any] = {}
-    infosd_rel_errors: list[float] = []
-    trad_rel_errors: list[float] = []
-    pi_covered_flags: list[bool] = []
-
-    for m_val in bld_m:
-        recs_m = by_m.get(m_val, [])
-        if len(recs_m) < 3:
-            raise RuntimeError(
-                f"Blind M={m_val} has only {len(recs_m)} completed receipts; need >= 3 capacity tiers."
+    results: dict[str, dict[str, Any]] = {}
+    for y in DEMAND_OBSERVABLES:
+        results[y] = {}
+        profile = {m: _threshold_profile(analysis[m], y) for m in m_all}
+        for t in THRESHOLD_GRID:
+            tk = _theta_key(t)
+            observed = {m: profile[m]["P_theta"][tk] for m in m_all}
+            p_obs = {m: observed[m]["P_theta"] for m in m_all}
+            slope = (
+                float(_ols_slope_rows(ln_m, np.log(np.asarray([[p_obs[m] for m in m_all]])))[0])
+                if all(v is not None for v in p_obs.values())
+                else None
             )
-        p_vec, g_vec, cell_rows = _group_tier_observations(recs_m)
-        obs_fit = fit_reusable_gain_saturation_curve(p_vec, g_vec)
-        obs_p90 = float(obs_fit["P_90"])
-        obs_p85 = float(obs_fit["P_85"])
+            rows = boot[(y, t)]
+            valid = np.all(np.isfinite(rows), axis=1)
+            slopes = _ols_slope_rows(ln_m, np.log(rows[valid])) if valid.any() else np.zeros(0)
+            slope_ci = _pi95(slopes)
+            stat = frozen["statistics"][y][tk]
+            errors: dict[str, float | None] = {m: None for m in DEMAND_MODEL_IDS}
+            coverage: dict[str, dict[str, bool | None]] = {}
+            if stat["status"] == "resolved" and all(p_obs[m] is not None for m in bld_m):
+                for mid, mdl in stat["models"].items():
+                    errors[mid] = float(
+                        np.mean([abs(math.log(float(mdl["predicted_P_theta"][str(m)]) / float(p_obs[m]))) for m in bld_m])
+                    )
+                    coverage[mid] = {
+                        str(m): (
+                            None
+                            if mdl["predicted_P_theta_pi95"][str(m)] is None
+                            else bool(
+                                mdl["predicted_P_theta_pi95"][str(m)][0]
+                                <= float(p_obs[m])
+                                <= mdl["predicted_P_theta_pi95"][str(m)][1]
+                            )
+                        )
+                        for m in bld_m
+                    }
+            results[y][tk] = {
+                "observed_P_theta": {str(m): observed[m] for m in m_all},
+                "blind_profiles": {str(m): profile[m] for m in bld_m},
+                "slope_ln_P_on_ln_M": slope,
+                "slope_ci95": slope_ci,
+                "slope_valid_bootstrap_fraction": float(valid.mean()),
+                "mean_abs_log_error_by_model": errors,
+                "pi95_coverage_by_model": coverage,
+                **classify_demand_verdict(
+                    errors,
+                    slope_ci,
+                    float(valid.mean()),
+                    slope_ceiling=float(frozen["decision_rule"]["half_implied_slope"]),
+                ),
+            }
 
-        f_entry = frozen_doc["blind_predictions"][str(m_val)]
-        pred_p90 = float(f_entry["predicted_P_90"])
-        trad_p90 = float(f_entry["traditional_fixed_d_baseline_P_90"])
-        pi_lo, pi_hi = [float(x) for x in f_entry["predicted_P_90_pi95"]]
-
-        rel_err_infosd = abs(pred_p90 - obs_p90) / max(1.0, obs_p90)
-        rel_err_trad = abs(trad_p90 - obs_p90) / max(1.0, obs_p90)
-        in_pi95 = bool(pi_lo <= obs_p90 <= pi_hi)
-
-        pred_p85 = float(f_entry["predicted_P_85_crosscheck"])
-        trad_p85 = float(f_entry["traditional_fixed_d_baseline_P_85"])
-        rel_err_p85 = abs(pred_p85 - obs_p85) / max(1.0, obs_p85)
-        rel_err_trad_p85 = abs(trad_p85 - obs_p85) / max(1.0, obs_p85)
-
-        infosd_rel_errors.append(rel_err_infosd)
-        trad_rel_errors.append(rel_err_trad)
-        pi_covered_flags.append(in_pi95)
-
-        comparisons[str(m_val)] = {
-            "m_superfamilies": m_val,
-            "predicted_P_90": pred_p90,
-            "observed_P_90": obs_p90,
-            "predicted_P_90_pi95": [pi_lo, pi_hi],
-            "within_pi95": in_pi95,
-            "infosd_rel_error_pct": round(100.0 * rel_err_infosd, 3),
-            "traditional_baseline_P_90": trad_p90,
-            "traditional_rel_error_pct": round(100.0 * rel_err_trad, 3),
-            "error_reduction_vs_traditional_factor": round(
-                rel_err_trad / max(1.0e-9, rel_err_infosd), 3
-            ),
-            "crosscheck_P_85": {
-                "predicted_P_85": pred_p85,
-                "observed_P_85": obs_p85,
-                "infosd_rel_error_pct": round(100.0 * rel_err_p85, 3),
-                "traditional_rel_error_pct": round(100.0 * rel_err_trad_p85, 3),
-            },
-            "observed_saturation_fit": obs_fit,
-            "cells": cell_rows,
-        }
-
-    mean_infosd_err = float(np.mean(infosd_rel_errors))
-    mean_trad_err = float(np.mean(trad_rel_errors))
+    prim = results[PRIMARY_OBSERVABLE][_theta_key(PRIMARY_THRESHOLD)]
     receipt = {
         "schema": DEMAND_BLIND_RECEIPT_SCHEMA,
+        "protocol": FROZEN_PROTOCOL,
         "experiment": EXPERIMENT_DEMAND_MATRIX,
         "evaluated_at_utc": _now_utc(),
-        "frozen_prediction_sha256": sha256_file(pred_p),
-        "frozen_at_git_commit": frozen_doc.get("frozen_at_git_commit", "unknown"),
-        "evaluated_at_git_commit": resolve_git_head_commit(repo_root if repo_root is not None else pred_p.parent),
-        "blind_m_tiers": bld_m,
-        "mean_infosd_rel_error_pct": round(100.0 * mean_infosd_err, 3),
-        "mean_traditional_rel_error_pct": round(100.0 * mean_trad_err, 3),
-        "mean_error_reduction_fraction": round(
-            1.0 - (mean_infosd_err / max(1.0e-9, mean_trad_err)), 4
-        ),
-        "pi95_coverage_rate": float(np.mean([1.0 if f else 0.0 for f in pi_covered_flags])),
-        "blind_comparisons": comparisons,
+        "frozen_prediction_sha256": digest,
+        "frozen_prediction_rel_path": rel_path,
+        "frozen_at_git_commit": frozen.get("frozen_at_git_commit"),
+        "evaluated_at_git_commit": resolve_git_head_commit(repo_root if repo_root is not None else pred_p.resolve().parent),
+        "verdict": prim["verdict"],
+        "decision_rule": frozen["decision_rule"]["text"],
+        "primary": {"observable": PRIMARY_OBSERVABLE, "theta": _theta_key(PRIMARY_THRESHOLD), **prim},
+        "statistics": results,
+        "collapse": _demand_collapse(analysis, frozen["published_prior"]),
+        "blind_receipts": digests,
+        "blind_realized_training": realized,
+        "blind_cells": {str(m): blind_cells[m] for m in bld_m},
     }
     atomic_write_canonical_infosd_json(Path(output_receipt_json).resolve(), receipt)
     return receipt
 
 
-evaluate_exp1_demand_blind = evaluate_demand_blind
+def _supply_constant(sup: Mapping[str, Any], *, allow_unconverged: bool) -> tuple[float | None, str | None]:
+    """Supply constant of one config from `supply_constants_from_trajectories` output, or why it is unusable."""
+    if sup["convergence"]["status"] == "converged":
+        c_val = float(sup["c_infty"])
+    elif allow_unconverged:
+        c_val = float(sup["c_final"])
+    else:
+        return None, f"c_infty not converged ({sup['convergence']})"
+    if not c_val > 0.0:
+        return None, f"non-positive supply constant {c_val}"
+    return c_val, None
 
 
-# --------------------------------------------------------------------------- #
-# Supply Data Collapse: Zero-Free-Parameter Freeze & Zero-Refit Data Collapse
-# --------------------------------------------------------------------------- #
-
-
-def queue_supply_calibration_specs(
-    queue_json: Path | str,
-    *,
-    m_superfamilies: int = 4096,
-    capacity_tiers: Sequence[str] = PROSPECTIVE_CAPACITY_TIERS,
-    multi_seed_tiers: Sequence[str] = DEFAULT_MULTI_SEED_TIERS,
-    seeds: Sequence[int] = DEFAULT_PROSPECTIVE_SEEDS,
-    target_d_tokens: int = DEFAULT_TARGET_D_TOKENS,
-    epochs: int = DEFAULT_TARGET_EPOCHS,
-    batch_size: int = 64,
-    grad_accum_steps: int = 1,
-    precision: str = "bf16",
-    eval_draws: int = DEFAULT_EVAL_DRAWS,
-    eval_max_sequences: int | None = None,
-) -> dict[str, Any]:
-    """Generate Supply Data Collapse calibration queue (`Config A` ONLY on the fixed `(D, M)` natural corpus)."""
-    seed_map = _build_seed_map_for_tiers(capacity_tiers, multi_seed_tiers, seeds)
-    target_realized = int(target_d_tokens) * int(epochs)
-    specs: list[ProspectiveRunSpec] = []
-
-    for raw_tier in capacity_tiers:
-        sc_id, p_nom = parse_nominal_params(raw_tier)
-        for sd in seed_map[sc_id]:
-            run_id = slugify_token(f"supply_cal_cfga_m{int(m_superfamilies)}_{sc_id}_seed{sd}")
-            specs.append(
-                ProspectiveRunSpec(
-                    run_id=run_id,
-                    experiment=EXPERIMENT_SUPPLY_COLLAPSE,
-                    phase=PHASE_CALIBRATION,
-                    config_id=CONFIG_A_ID,
-                    scale_id=sc_id,
-                    target_p_total=p_nom,
-                    m_superfamilies=int(m_superfamilies),
-                    target_d_tokens=int(target_d_tokens),
-                    epochs=int(epochs),
-                    target_realized_tokens=target_realized,
-                    seed=int(sd),
-                    training_mask_rate=0.15,
-                    batch_size=int(batch_size),
-                    grad_accum_steps=int(grad_accum_steps),
-                    precision=precision,
-                    eval_draws=int(eval_draws),
-                    eval_max_sequences=eval_max_sequences,
-                )
-            )
-
-    payload = {
-        "schema": PROSPECTIVE_QUEUE_SCHEMA,
-        "experiment": EXPERIMENT_SUPPLY_COLLAPSE,
-        "phase": PHASE_CALIBRATION,
-        "created_at_utc": _now_utc(),
-        "config_id": CONFIG_A_ID,
-        "m_superfamilies": int(m_superfamilies),
-        "n_specs": len(specs),
-        "specs": [sp.to_dict() for sp in specs],
-    }
-    atomic_write_canonical_infosd_json(Path(queue_json).resolve(), payload)
-    return payload
-
-
-queue_exp2_stage1_specs = queue_supply_calibration_specs
+def classify_supply_verdict(per_config: Mapping[str, Mapping[str, float | None]]) -> dict[str, Any]:
+    """Apply the pre-registered Exp-2 decision rule (`SUPPLY_DECISION_RULE_TEXT`)."""
+    complete = bool(per_config) and all(
+        v.get("e_reciprocity") is not None and v.get("e_null") is not None for v in per_config.values()
+    )
+    supported = complete and all(
+        float(v["e_reciprocity"]) < float(v["e_null"]) and float(v["e_reciprocity"]) <= DECISION_LOG_ERROR_TOLERANCE
+        for v in per_config.values()
+    )
+    refuted = complete and all(
+        float(v["e_null"]) < float(v["e_reciprocity"]) and float(v["e_reciprocity"]) > DECISION_LOG_ERROR_TOLERANCE
+        for v in per_config.values()
+    )
+    verdict = "supported" if supported else ("refuted" if refuted else "inconclusive")
+    return {"verdict": verdict, "complete": complete}
 
 
 def freeze_supply_predictions(
-    runs_dir: Path | str,
-    random_supply_json: Path | str,
-    output_pred_json: Path | str,
+    random_supply_jsons: Sequence[Path | str],
+    output_pred_json: Path | str | None = None,
     *,
-    m_superfamilies: int = 4096,
+    frozen_demand_json: Path | str | None = None,
+    reference_m: int = 1024,
+    supply_scale_id: str | None = None,
     blind_configs: Sequence[str] = (CONFIG_B_ID, CONFIG_C_MLM40_ID),
-    allow_reuse_demand_config_a: bool = True,
-    allow_reuse_exp1_config_a: bool | None = None,
-    n_bootstrap: int = 1000,
-    seed: int = 20261209,
+    demand_blind_receipt_json: Path | str | None = None,
+    allow_unconverged: bool = False,
+    allow_scale_dependent_ratio: bool = False,
+    n_bootstrap: int = DEFAULT_BOOTSTRAP_DRAWS,
+    bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
     repo_root: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Freeze zero-free-parameter supply predictions `P_hat_{90,j} = [c_A(14)/c_j(14)] P_{90,A}`.
+    """Freeze Exp-2 reciprocity predictions `P_hat_theta,j = (c_A / c_j) P_theta,A` at `reference_m`.
 
-    Uses ONLY:
-      1. Pure-random calibrated `c_A(14), c_B(14), c_C(14)` (zero natural data!), and
-      2. Config A's natural saturation curve on `(D, M = 4096)`.
-    Refuses to execute if any blind Config B or Config C natural receipt already exists!
+    Config A's curve is the Exp-1 calibration cells of the committed frozen demand file (or, for a blind
+    reference M, the committed Exp-1 blind evaluation receipt); `c_j` comes from random-supply calibrations
+    (one JSON per scale) with the common reference `H_ref` recomputed over all configs of that scale
+    (`supply_constants_from_trajectories`). Fails on unusable or unconverged supply records (unless
+    `allow_unconverged`) and when `c_A / c_j` varies by more than 25% across scales (unless
+    `allow_scale_dependent_ratio`); both overrides are recorded.
     """
-    eff_reuse_demand = (
-        bool(allow_reuse_exp1_config_a)
-        if allow_reuse_exp1_config_a is not None
-        else bool(allow_reuse_demand_config_a)
+    out_path = (
+        Path(output_pred_json).resolve() if output_pred_json is not None else (CODE_ROOT / FROZEN_SUPPLY_REL_PATH)
     )
-    r_dir = Path(runs_dir).resolve()
+    repo_top = _prepare_frozen_output(out_path)
+    demand_p = Path(frozen_demand_json) if frozen_demand_json is not None else CODE_ROOT / FROZEN_DEMAND_REL_PATH
+    demand, demand_rel, demand_sha = _verify_committed_frozen_file(demand_p, repo_root, FROZEN_DEMAND_PREDICTION_SCHEMA)
+
+    ref_m = int(reference_m)
+    if ref_m in demand["calibration_m_tiers"]:
+        if demand_blind_receipt_json is not None:
+            raise ValueError("--demand-blind-receipt-json applies only to a blind reference M")
+        ref_cells = demand["calibration_cells"][str(ref_m)]
+        ref_source: dict[str, Any] = {"kind": "demand_calibration_cells", "frozen_demand_sha256": demand_sha}
+    elif ref_m in demand["blind_m_tiers"]:
+        if demand_blind_receipt_json is None:
+            raise RuntimeError(
+                f"--reference-m {ref_m} is an Exp-1 blind tier; pass the Exp-1 blind evaluation receipt"
+            )
+        rp = Path(demand_blind_receipt_json).resolve()
+        receipt_sha = _require_sha256_sidecar(rp)
+        rdoc = _require_schema(json.loads(rp.read_text(encoding="utf-8")), rp, DEMAND_BLIND_RECEIPT_SCHEMA)
+        if rdoc.get("frozen_prediction_sha256") != demand_sha:
+            raise RuntimeError(f"{rp} evaluates a different frozen demand file")
+        ref_cells = rdoc["blind_cells"][str(ref_m)]
+        ref_source = {"kind": "demand_blind_receipt", "receipt_sha256": receipt_sha, "frozen_demand_sha256": demand_sha}
+    else:
+        raise ValueError(f"--reference-m {ref_m} is neither an Exp-1 calibration nor blind tier")
+    tiers = list(demand["analysis_tiers"])
+    cells_a = _restrict_to_tiers(ref_cells, tiers, f"Config A at M={ref_m}")
+
     bld_cfgs = [str(c).strip().lower() for c in blind_configs]
-    existing_blind = _load_completed_receipts(
-        r_dir,
-        allowed_m_set={int(m_superfamilies)},
-        allowed_configs=set(bld_cfgs),
-    )
-    if existing_blind:
-        raise RuntimeError(
-            f"Prospective pre-registration violation: found {len(existing_blind)} completed natural "
-            f"receipts for blind configs {bld_cfgs} BEFORE freezing supply predictions!"
-        )
-
-    rand_doc = json.loads(Path(random_supply_json).resolve().read_text(encoding="utf-8"))
-    if rand_doc.get("schema") not in ACCEPTED_RANDOM_SUPPLY_SCHEMAS:
-        raise ValueError(
-            f"Invalid random supply calibration schema {rand_doc.get('schema')!r} in {random_supply_json}"
-        )
-    rand_cfgs = rand_doc["configs"]
-    if CONFIG_A_ID not in rand_cfgs:
-        raise KeyError(f"Missing {CONFIG_A_ID!r} in {random_supply_json}")
-    c_a = float(rand_cfgs[CONFIG_A_ID]["c_t"])
-    if c_a <= 0.0:
-        raise ValueError(f"Pure-random calibrated c_A(14) must be > 0, got {c_a}")
-
-    # Load Config A natural receipts (accepting either supply_data_collapse calibration or shared demand Config A)
-    cfga_recs = _load_completed_receipts(
-        r_dir,
-        experiment=EXPERIMENT_SUPPLY_COLLAPSE,
-        allowed_m_set={int(m_superfamilies)},
-        allowed_configs={CONFIG_A_ID},
-    )
-    if len(cfga_recs) < 3 and eff_reuse_demand:
-        cfga_recs = _load_completed_receipts(
-            r_dir,
-            experiment=EXPERIMENT_DEMAND_MATRIX,
-            allowed_m_set={int(m_superfamilies)},
-            allowed_configs={CONFIG_A_ID},
-        )
-    if len(cfga_recs) < 3:
-        raise RuntimeError(
-            f"Config A on M={m_superfamilies} has only {len(cfga_recs)} completed receipts; need >= 3 tiers."
-        )
-
-    p_vec_a, g_vec_a, cells_a = _group_tier_observations(cfga_recs)
-    fit_a = fit_reusable_gain_saturation_curve(p_vec_a, g_vec_a)
-    p90_a = float(fit_a["P_90"])
-    p85_a = float(fit_a["P_85"])
-    k_reuse_hat = float(c_a * p90_a)
-
-    # Bootstrap uncertainty from Config A seed/curve residuals
-    rng = np.random.default_rng(int(seed))
-    sigma_a = max(0.002, float(fit_a["rmse_bits_per_res"]))
-    boot_p90_a: list[float] = []
-    for _ in range(max(100, int(n_bootstrap))):
-        pb: list[float] = []
-        yb: list[float] = []
-        for cr in cells_a:
-            pb.append(float(cr["P_total"]))
-            sg = cr["reusable_gain_per_seed"]
-            if len(sg) >= 2:
-                val = float(np.mean(rng.choice(sg, size=len(sg), replace=True))) + float(
-                    rng.normal(0.0, 0.5 * sigma_a)
-                )
+    if CONFIG_A_ID in bld_cfgs or not bld_cfgs:
+        raise ValueError(f"Blind configs must be non-empty and exclude {CONFIG_A_ID}")
+    scales: dict[str, tuple[Path, dict[str, Any]]] = {}
+    for raw_p in random_supply_jsons:
+        p = Path(raw_p).resolve()
+        sha_rand = _require_sha256_sidecar(p)
+        doc = _require_schema(json.loads(p.read_text(encoding="utf-8")), p, ACCEPTED_RANDOM_SUPPLY_SCHEMAS)
+        sc_id = str(doc["calibration_scale_id"])
+        if sc_id in scales:
+            raise RuntimeError(f"Two random-supply calibrations for scale {sc_id!r}")
+        doc["_sha256"] = sha_rand
+        scales[sc_id] = (p, doc)
+    if not scales:
+        raise ValueError("Pass at least one random-supply calibration JSON")
+    c_by_scale: dict[str, dict[str, float]] = {}
+    reference_by_scale: dict[str, dict[str, Any]] = {}
+    unusable: list[str] = []
+    for sc_id, (p, doc) in scales.items():
+        recs = doc["configs"]
+        bad = {cid: why for cid, rec in recs.items() if (why := _supply_record_problem(rec)) is not None}
+        bad.update({cid: "missing" for cid in (CONFIG_A_ID, *bld_cfgs) if cid not in recs})
+        if bad:
+            unusable.extend(f"{p} [{cid}]: {why}" for cid, why in sorted(bad.items()))
+            continue
+        reference_by_scale[sc_id] = supply_constants_from_trajectories(recs)
+        for cid in (CONFIG_A_ID, *bld_cfgs):
+            c_val, why = _supply_constant(reference_by_scale[sc_id]["configs"][cid], allow_unconverged=allow_unconverged)
+            if why is not None:
+                unusable.append(f"{p} [{cid}]: {why}")
             else:
-                val = float(sg[0]) + float(rng.normal(0.0, sigma_a))
-            yb.append(max(1.0e-5, val))
-        bf = fit_reusable_gain_saturation_curve(pb, yb)
-        boot_p90_a.append(float(bf["P_90"]))
+                c_by_scale.setdefault(sc_id, {})[cid] = float(c_val)
+    if unusable:
+        raise RuntimeError("Unusable random-supply calibration records:\n" + "\n".join(unusable))
+    if supply_scale_id is None:
+        if len(scales) != 1:
+            raise ValueError(f"Several calibrated scales {sorted(scales)}; choose one with --supply-scale")
+        sel_scale = next(iter(scales))
+    else:
+        sel_scale = parse_nominal_params(supply_scale_id)[0]
+        if sel_scale not in scales:
+            raise ValueError(f"--supply-scale {supply_scale_id!r} not among calibrated scales {sorted(scales)}")
+    ratios = {cid: {sc: c_by_scale[sc][CONFIG_A_ID] / c_by_scale[sc][cid] for sc in sorted(scales)} for cid in bld_cfgs}
+    spread = {cid: max(r.values()) / min(r.values()) - 1.0 for cid, r in ratios.items()}
+    violations = {cid: s for cid, s in spread.items() if s > SUPPLY_RATIO_SCALE_TOLERANCE}
+    if violations and not allow_scale_dependent_ratio:
+        raise RuntimeError(f"c_A / c_j differs by more than 25% across scales: {violations} (ratios {ratios})")
 
-    obs_sd_log_a = max(
-        0.04,
-        float(np.std([math.log(max(1.0, x) / max(1.0, p90_a)) for x in boot_p90_a])),
-    )
-
-    blind_preds: dict[str, Any] = {}
-    c_map: dict[str, float] = {CONFIG_A_ID: c_a}
+    rng = np.random.default_rng(int(bootstrap_seed))
+    boot_a = bootstrap_threshold_capacities({ref_m: cells_a}, n_draws=int(n_bootstrap), rng=rng)
+    profiles_a = {y: _threshold_profile(cells_a, y) for y in DEMAND_OBSERVABLES}
+    prim_key = _theta_key(PRIMARY_THRESHOLD)
+    if profiles_a[PRIMARY_OBSERVABLE]["P_theta"][prim_key]["status"] != "resolved":
+        raise RuntimeError(
+            f"Primary statistic unresolved for Config A at M={ref_m}: "
+            f"{profiles_a[PRIMARY_OBSERVABLE]['P_theta'][prim_key]}"
+        )
+    sel_c = c_by_scale[sel_scale]
+    predictions: dict[str, dict[str, dict[str, Any]]] = {}
     for cid in bld_cfgs:
-        if cid not in rand_cfgs:
-            raise KeyError(f"Missing pure-random calibration for blind config {cid!r}")
-        c_j = float(rand_cfgs[cid]["c_t"])
-        if c_j <= 0.0:
-            raise ValueError(f"Pure-random calibrated c_j(14) for {cid!r} must be > 0, got {c_j}")
-        c_map[cid] = c_j
-        ratio = c_a / c_j
-        pred_p90_j = ratio * p90_a
-        pred_p85_j = ratio * p85_a
-        draws_j = [
-            ratio * b_pa * math.exp(float(rng.normal(0.0, obs_sd_log_a)))
-            for b_pa in boot_p90_a
-        ]
-        pi_lo, pi_hi = np.quantile(np.asarray(draws_j, dtype=np.float64), [0.025, 0.975]).tolist()
-        blind_preds[cid] = {
-            "config_id": cid,
-            "c_t": c_j,
-            "supply_ratio_c_A_over_c_j": ratio,
-            "P_star_M_t": pred_p90_j,
-            "predicted_P_90": pred_p90_j,
-            "predicted_P_90_pi95": [float(pi_lo), float(pi_hi)],
-            "predicted_P_85_crosscheck": pred_p85_j,
-            "traditional_c_blind_baseline_P_90": p90_a,
-        }
+        ratio = sel_c[CONFIG_A_ID] / sel_c[cid]
+        predictions[cid] = {}
+        for y in DEMAND_OBSERVABLES:
+            predictions[cid][y] = {}
+            for t in THRESHOLD_GRID:
+                tk = _theta_key(t)
+                pa = profiles_a[y]["P_theta"][tk]
+                if pa["status"] != "resolved":
+                    predictions[cid][y][tk] = {"status": "unresolved", "config_a": pa}
+                    continue
+                draws_a = boot_a[(y, t)][:, 0]
+                draws_a = draws_a[np.isfinite(draws_a)]
+                eps_pool = np.log(draws_a) - math.log(float(pa["P_theta"]))
+                recip = ratio * draws_a * np.exp(rng.choice(eps_pool, size=draws_a.size)) if draws_a.size else draws_a
+                null = draws_a * np.exp(rng.choice(eps_pool, size=draws_a.size)) if draws_a.size else draws_a
+                predictions[cid][y][tk] = {
+                    "status": "resolved",
+                    "P_theta_A": float(pa["P_theta"]),
+                    "valid_bootstrap_fraction": float(draws_a.size) / float(n_bootstrap),
+                    "reciprocity": {"P_hat": ratio * float(pa["P_theta"]), "pi95": _pi95(recip)},
+                    "parameter_count_only": {"P_hat": float(pa["P_theta"]), "pi95": _pi95(null)},
+                }
 
-    git_head = resolve_git_head_commit(repo_root if repo_root is not None else Path(output_pred_json).parent)
+    tmpl_a = demand["blind_design"]["tier_templates"]
+    sel_doc = scales[sel_scale][1]
     payload: dict[str, Any] = {
         "schema": FROZEN_SUPPLY_PREDICTION_SCHEMA,
+        "protocol": FROZEN_PROTOCOL,
         "experiment": EXPERIMENT_SUPPLY_COLLAPSE,
         "frozen_at_utc": _now_utc(),
-        "frozen_at_git_commit": git_head,
-        "m_superfamilies": int(m_superfamilies),
+        "frozen_at_git_commit": resolve_git_head_commit(repo_top),
+        "reference_m": ref_m,
         "reference_config_id": CONFIG_A_ID,
         "blind_configs": bld_cfgs,
-        "random_supply_sha256": sha256_file(Path(random_supply_json).resolve()),
-        "c_t_by_config": c_map,
-        "c_t": c_a,
-        "K_reuse": k_reuse_hat,
-        "config_a_natural_fit": {
-            "P_90_A": p90_a,
-            "P_85_A": p85_a,
-            "saturation_fit": fit_a,
-            "cells": cells_a,
+        "frozen_demand": {"rel_path": demand_rel, "sha256": demand_sha},
+        "reference_source": ref_source,
+        "analysis_tiers": tiers,
+        "threshold_grid": [_theta_key(t) for t in THRESHOLD_GRID],
+        "primary": {"observable": PRIMARY_OBSERVABLE, "theta": prim_key},
+        "bootstrap": {"n_draws": int(n_bootstrap), "rng_seed": int(bootstrap_seed)},
+        "config_a_cells": cells_a,
+        "config_a_profiles": profiles_a,
+        "supply": {
+            "selected_scale_id": sel_scale,
+            "reference_by_scale": reference_by_scale,
+            "c_by_scale": c_by_scale,
+            "c_by_config": sel_c,
+            "ratio_c_A_over_c_j_by_scale": ratios,
+            "ratio_relative_spread_by_config": spread,
+            "scale_robustness_checked": len(scales) >= 2,
+            "allow_scale_dependent_ratio": bool(allow_scale_dependent_ratio),
+            "allow_unconverged": bool(allow_unconverged),
+            "sources": {
+                sc: {"path": _code_relative_path(p), "sha256": doc["_sha256"], "epochs": int(doc["epochs"])}
+                for sc, (p, doc) in scales.items()
+            },
         },
-        # Pre-registered zero-refit dimensionless master curve y_master(eta) = y_max_A * 9*eta^gamma_A / (1 + 9*eta^gamma_A)
-        "zero_refit_master_curve": {
-            "y_max_bits_per_res": float(fit_a["y_max_bits_per_res"]),
-            "hill_gamma": float(fit_a["hill_gamma"]),
-            "eta_50": float(1.0 / (9.0 ** (1.0 / max(0.25, float(fit_a["hill_gamma"]))))),
+        "predictions": predictions,
+        "collapse_prediction": {
+            "method": (
+                "inter-curve RMSD of y(P) / y_top for Configs A, B, C on the common log10 grid against c_j P "
+                "versus against P"
+            ),
         },
-        "blind_predictions": blind_preds,
+        "decision_rule": {"text": SUPPLY_DECISION_RULE_TEXT, "log_error_tolerance": DECISION_LOG_ERROR_TOLERANCE},
+        "blind_design": {
+            "m_superfamilies": ref_m,
+            "configs": {
+                cid: {
+                    "training_mask_rate": float(sel_doc["configs"][cid]["training_mask_rate"]),
+                    "bpe_vocab_size": int(sel_doc["configs"][cid]["bpe_vocab_size"]),
+                }
+                for cid in bld_cfgs
+            },
+            "tiers": tiers,
+            "seeds_by_tier": demand["blind_design"]["seeds_by_tier"],
+            "tier_templates": {t: tmpl_a[t] for t in tiers},
+            "global": demand["blind_design"]["global"],
+            "canonical_world_size": int(demand["blind_design"]["canonical_world_size"]),
+        },
     }
-    atomic_write_canonical_infosd_json(Path(output_pred_json).resolve(), payload)
+    atomic_write_canonical_infosd_json(out_path, payload)
     return payload
-
-
-freeze_exp2_supply_predictions = freeze_supply_predictions
 
 
 def queue_supply_blind_specs(
     queue_json: Path | str,
     *,
-    frozen_pred_json: Path | str,
+    frozen_pred_json: Path | str | None = None,
     repo_root: Path | str | None = None,
-    skip_git_head_check: bool = False,
-    blind_configs: Sequence[str] = (CONFIG_B_ID, CONFIG_C_MLM40_ID),
-    m_superfamilies: int = 4096,
-    capacity_tiers: Sequence[str] = PROSPECTIVE_CAPACITY_TIERS,
-    multi_seed_tiers: Sequence[str] = DEFAULT_MULTI_SEED_TIERS,
-    seeds: Sequence[int] = DEFAULT_PROSPECTIVE_SEEDS,
-    target_d_tokens: int = DEFAULT_TARGET_D_TOKENS,
-    epochs: int = DEFAULT_TARGET_EPOCHS,
-    bpe_vocab_size: int = DEFAULT_BPE_VOCAB_SIZE,
-    config_c_mask_rate: float | None = None,
-    batch_size: int = 64,
-    grad_accum_steps: int = 1,
-    precision: str = "bf16",
-    eval_draws: int = DEFAULT_EVAL_DRAWS,
-    eval_max_sequences: int | None = None,
 ) -> dict[str, Any]:
-    """Verify Git-committed `frozen_supply_predictions.json` in HEAD, then emit Config B & C blind queue."""
-    pred_p = Path(frozen_pred_json).resolve()
-    verify_frozen_prediction_committed(
-        pred_p,
-        repo_root=repo_root,
-        expected_schema=ACCEPTED_FROZEN_SUPPLY_SCHEMAS,
-        skip_git_head_check=skip_git_head_check,
-    )
-
-    seed_map = _build_seed_map_for_tiers(capacity_tiers, multi_seed_tiers, seeds)
-    target_realized = int(target_d_tokens) * int(epochs)
+    """Build the Config B / C blind queue at the frozen reference M from a committed frozen supply file."""
+    pred_p = Path(frozen_pred_json) if frozen_pred_json is not None else CODE_ROOT / FROZEN_SUPPLY_REL_PATH
+    frozen, rel_path, digest = _verify_committed_frozen_file(pred_p, repo_root, FROZEN_SUPPLY_PREDICTION_SCHEMA)
+    design = frozen["blind_design"]
+    glb = design["global"]
+    m_val = int(design["m_superfamilies"])
     specs: list[ProspectiveRunSpec] = []
-
-    for raw_cfg in blind_configs:
-        cid = str(raw_cfg).strip().lower()
-        if cid == CONFIG_A_ID:
-            raise ValueError("Blind supply queue must only include blind configs (e.g. Config B & C)")
-        m_rate = default_training_mask_rate_for_config(
-            cid,
-            override=config_c_mask_rate if is_bpe_config(cid) else None,
-        )
-        for raw_tier in capacity_tiers:
-            sc_id, p_nom = parse_nominal_params(raw_tier)
-            for sd in seed_map[sc_id]:
-                run_id = slugify_token(f"supply_blind_{cid}_m{int(m_superfamilies)}_{sc_id}_seed{sd}")
+    for cid, cfg in design["configs"].items():
+        for sc_id in design["tiers"]:
+            tmpl = {**design["tier_templates"][sc_id], "bpe_vocab_size": int(cfg["bpe_vocab_size"])}
+            for sd in design["seeds_by_tier"][sc_id]:
                 specs.append(
                     ProspectiveRunSpec(
-                        run_id=run_id,
+                        run_id=_supply_blind_run_id(cid, m_val, sc_id, sd),
                         experiment=EXPERIMENT_SUPPLY_COLLAPSE,
                         phase=PHASE_BLIND,
                         config_id=cid,
                         scale_id=sc_id,
-                        target_p_total=p_nom,
-                        m_superfamilies=int(m_superfamilies),
-                        target_d_tokens=int(target_d_tokens),
-                        epochs=int(epochs),
-                        target_realized_tokens=target_realized,
+                        m_superfamilies=m_val,
+                        target_d_tokens=int(glb["target_d_tokens"]),
+                        epochs=int(glb["epochs"]),
+                        target_realized_tokens=int(glb["target_realized_tokens"]),
                         seed=int(sd),
-                        training_mask_rate=m_rate,
-                        bpe_vocab_size=int(bpe_vocab_size),
-                        batch_size=int(batch_size),
-                        grad_accum_steps=int(grad_accum_steps),
-                        precision=precision,
-                        eval_draws=int(eval_draws),
-                        eval_max_sequences=eval_max_sequences,
-                        frozen_prediction_rel_path=str(pred_p),
+                        training_mask_rate=float(cfg["training_mask_rate"]),
+                        frozen_prediction_rel_path=rel_path,
+                        **tmpl,
                     )
                 )
-
     payload = {
         "schema": PROSPECTIVE_QUEUE_SCHEMA,
         "experiment": EXPERIMENT_SUPPLY_COLLAPSE,
         "phase": PHASE_BLIND,
         "created_at_utc": _now_utc(),
-        "frozen_prediction_sha256": sha256_file(pred_p),
-        "blind_configs": [str(c).strip().lower() for c in blind_configs],
-        "m_superfamilies": int(m_superfamilies),
+        "frozen_prediction_sha256": digest,
+        "blind_configs": list(design["configs"]),
+        "m_superfamilies": m_val,
         "n_specs": len(specs),
         "specs": [sp.to_dict() for sp in specs],
     }
     atomic_write_canonical_infosd_json(Path(queue_json).resolve(), payload)
     return payload
-
-
-queue_exp2_stage2_specs = queue_supply_blind_specs
 
 
 def _pairwise_inter_curve_dispersion(
@@ -5278,214 +6172,116 @@ def _pairwise_inter_curve_dispersion(
 
 def evaluate_supply_collapse(
     runs_dir: Path | str,
-    frozen_pred_json: Path | str,
     output_receipt_json: Path | str,
     *,
-    allow_reuse_demand_config_a: bool = True,
-    allow_reuse_exp1_config_a: bool | None = None,
+    frozen_pred_json: Path | str | None = None,
     repo_root: Path | str | None = None,
-    skip_git_head_check: bool = False,
+    live_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Evaluate zero-free-parameter supply blind predictions AND zero-refit `eta(14)` data collapse."""
-    eff_reuse_demand = (
-        bool(allow_reuse_exp1_config_a)
-        if allow_reuse_exp1_config_a is not None
-        else bool(allow_reuse_demand_config_a)
-    )
-    pred_p = Path(frozen_pred_json).resolve()
-    frozen_doc = verify_frozen_prediction_committed(
-        pred_p,
-        repo_root=repo_root,
-        expected_schema=ACCEPTED_FROZEN_SUPPLY_SCHEMAS,
-        skip_git_head_check=skip_git_head_check,
-    )
+    """Unblind Exp-2: apply the frozen reciprocity decision rule to Config B / C blind receipts.
 
-    m_val = int(frozen_doc["m_superfamilies"])
-    bld_cfgs = [str(c) for c in frozen_doc["blind_configs"]]
-    all_cfgs = [CONFIG_A_ID, *bld_cfgs]
-    c_map = {str(k): float(v) for k, v in frozen_doc["c_t_by_config"].items()}
-    k_reuse_hat = float(frozen_doc["K_reuse"])
-    p90_a_frozen = float(frozen_doc["config_a_natural_fit"]["P_90_A"])
-
+    Refuses to run unless every blind (config, tier, seed) of the frozen design has a sealed, canonically
+    trained receipt (`live_dir` defaults to `live/` beside `runs_dir`).
+    """
+    pred_p = Path(frozen_pred_json) if frozen_pred_json is not None else CODE_ROOT / FROZEN_SUPPLY_REL_PATH
+    frozen, rel_path, digest = _verify_committed_frozen_file(pred_p, repo_root, FROZEN_SUPPLY_PREDICTION_SCHEMA)
+    design = frozen["blind_design"]
+    m_val = int(design["m_superfamilies"])
+    tiers = list(frozen["analysis_tiers"])
     r_dir = Path(runs_dir).resolve()
-    curves_by_cfg: dict[str, dict[str, Any]] = {}
-    raw_logp_curves: list[tuple[np.ndarray, np.ndarray]] = []
-    eta_log_curves: list[tuple[np.ndarray, np.ndarray]] = []
+    l_dir = Path(live_dir).resolve() if live_dir is not None else r_dir.parent / "live"
+    c_map = {str(k): float(v) for k, v in frozen["supply"]["c_by_config"].items()}
 
-    all_p_joint: list[float] = []
-    all_eta_joint: list[float] = []
-    all_y_joint: list[float] = []
-    blind_eta_points: list[float] = []
-    blind_y_points: list[float] = []
-
-    for cid in all_cfgs:
-        recs_c = _load_completed_receipts(
+    cells: dict[str, list[dict[str, Any]]] = {CONFIG_A_ID: list(frozen["config_a_cells"])}
+    all_digests: list[dict[str, str]] = []
+    all_realized: list[dict[str, Any]] = []
+    for cid in design["configs"]:
+        expected = {
+            _supply_blind_run_id(cid, m_val, t, sd): (m_val, t, int(sd))
+            for t in design["tiers"]
+            for sd in design["seeds_by_tier"][t]
+        }
+        recs, digests, realized = _load_design_receipts(
             r_dir,
+            expected,
             experiment=EXPERIMENT_SUPPLY_COLLAPSE,
-            allowed_m_set={m_val},
-            allowed_configs={cid},
+            phase=PHASE_BLIND,
+            config_id=cid,
+            live_dir=l_dir,
+            world_size=int(design["canonical_world_size"]),
         )
-        if cid == CONFIG_A_ID and len(recs_c) < 3 and eff_reuse_demand:
-            recs_c = _load_completed_receipts(
-                r_dir,
-                experiment=EXPERIMENT_DEMAND_MATRIX,
-                allowed_m_set={m_val},
-                allowed_configs={CONFIG_A_ID},
-            )
-        if len(recs_c) < 3:
-            raise RuntimeError(
-                f"Config {cid!r} on M={m_val} has only {len(recs_c)} completed receipts; need >= 3 tiers."
-            )
-        p_vec, g_vec, cell_rows = _group_tier_observations(recs_c)
-        sat_fit = fit_reusable_gain_saturation_curve(p_vec, g_vec)
-        c_j = float(c_map[cid])
-        p_np = np.asarray(p_vec, dtype=np.float64)
-        y_np = np.asarray(g_vec, dtype=np.float64)
-        eta_np = (c_j * p_np) / max(1.0e-9, k_reuse_hat)
+        cells[cid] = _restrict_to_tiers(_cells_from_receipts(recs)[m_val], tiers, f"{cid} at M={m_val}")
+        all_digests.extend(digests)
+        all_realized.extend(realized)
 
-        for cr, eta_val in zip(cell_rows, eta_np.tolist()):
-            cr["c_t"] = c_j
-            cr["eta_t"] = float(eta_val)
+    results: dict[str, dict[str, Any]] = {}
+    for y in DEMAND_OBSERVABLES:
+        results[y] = {}
+        for t in THRESHOLD_GRID:
+            tk = _theta_key(t)
+            per_cfg: dict[str, dict[str, Any]] = {}
+            for cid in design["configs"]:
+                pred = frozen["predictions"][cid][y][tk]
+                obs = _threshold_profile(cells[cid], y)["P_theta"][tk]
+                entry: dict[str, Any] = {"observed": obs, "e_reciprocity": None, "e_null": None}
+                if pred["status"] == "resolved" and obs["status"] == "resolved":
+                    p_obs = float(obs["P_theta"])
+                    rp, nl = pred["reciprocity"], pred["parameter_count_only"]
+                    entry.update(
+                        {
+                            "e_reciprocity": abs(math.log(float(rp["P_hat"]) / p_obs)),
+                            "e_null": abs(math.log(float(nl["P_hat"]) / p_obs)),
+                            "observed_ratio_over_A": p_obs / float(pred["P_theta_A"]),
+                            "predicted_ratio_c_A_over_c_j": float(rp["P_hat"]) / float(pred["P_theta_A"]),
+                            "reciprocity_pi95_covers": (
+                                None if rp["pi95"] is None else bool(rp["pi95"][0] <= p_obs <= rp["pi95"][1])
+                            ),
+                            "null_pi95_covers": (
+                                None if nl["pi95"] is None else bool(nl["pi95"][0] <= p_obs <= nl["pi95"][1])
+                            ),
+                        }
+                    )
+                per_cfg[cid] = entry
+            results[y][tk] = {"per_config": per_cfg, **classify_supply_verdict(per_cfg)}
 
-        raw_logp_curves.append((np.log10(p_np), y_np))
-        eta_log_curves.append((np.log10(eta_np), y_np))
-
-        all_p_joint.extend(p_np.tolist())
-        all_eta_joint.extend(eta_np.tolist())
-        all_y_joint.extend(y_np.tolist())
-        if cid != CONFIG_A_ID:
-            blind_eta_points.extend(eta_np.tolist())
-            blind_y_points.extend(y_np.tolist())
-
-        curves_by_cfg[cid] = {
-            "config_id": cid,
-            "c_t": c_j,
-            "saturation_fit": sat_fit,
-            "cells": cell_rows,
+    collapse: dict[str, Any] = {}
+    for y in DEMAND_OBSERVABLES:
+        curves = {
+            cid: ([float(c["P_total"]) for c in cl], [float(np.mean(_cell_observable(c, y))) for c in cl])
+            for cid, cl in cells.items()
         }
-
-    # 1. Blind P_90 prediction comparisons for Config B & Config C
-    blind_comparisons: dict[str, Any] = {}
-    infosd_errs: list[float] = []
-    trad_errs: list[float] = []
-    pi_hits: list[bool] = []
-
-    for cid in bld_cfgs:
-        obs_fit = curves_by_cfg[cid]["saturation_fit"]
-        obs_p90 = float(obs_fit["P_90"])
-        obs_p85 = float(obs_fit["P_85"])
-        f_pred = frozen_doc["blind_predictions"][cid]
-        pred_p90 = float(f_pred["predicted_P_90"])
-        pred_p85 = float(f_pred["predicted_P_85_crosscheck"])
-        pi_lo, pi_hi = [float(x) for x in f_pred["predicted_P_90_pi95"]]
-
-        err_infosd = abs(pred_p90 - obs_p90) / max(1.0, obs_p90)
-        err_trad = abs(p90_a_frozen - obs_p90) / max(1.0, obs_p90)
-        in_pi = bool(pi_lo <= obs_p90 <= pi_hi)
-
-        infosd_errs.append(err_infosd)
-        trad_errs.append(err_trad)
-        pi_hits.append(in_pi)
-
-        blind_comparisons[cid] = {
-            "config_id": cid,
-            "c_t": float(c_map[cid]),
-            "predicted_P_90": pred_p90,
-            "observed_P_90": obs_p90,
-            "predicted_P_90_pi95": [pi_lo, pi_hi],
-            "within_pi95": in_pi,
-            "infosd_rel_error_pct": round(100.0 * err_infosd, 3),
-            "traditional_c_blind_P_90": p90_a_frozen,
-            "traditional_rel_error_pct": round(100.0 * err_trad, 3),
-            "error_reduction_vs_traditional_factor": round(
-                err_trad / max(1.0e-9, err_infosd), 3
+        raw = _normalized_curve_rmsd(curves)
+        rescaled = _normalized_curve_rmsd(curves, {cid: -math.log10(c_map[cid]) for cid in cells})
+        collapse[y] = {
+            "rmsd_against_P": raw,
+            "rmsd_against_c_j_P": rescaled,
+            "rmsd_ratio_rescaled_over_unrescaled": (
+                rescaled / raw if raw is not None and rescaled is not None and raw > 0.0 else None
             ),
-            "crosscheck_P_85": {
-                "predicted_P_85": pred_p85,
-                "observed_P_85": obs_p85,
-                "infosd_rel_error_pct": round(100.0 * abs(pred_p85 - obs_p85) / max(1.0, obs_p85), 3),
-            },
         }
 
-    # 2. Zero-Refit Data Collapse Evaluation
-    disp_raw = _pairwise_inter_curve_dispersion(raw_logp_curves)
-    disp_eta = _pairwise_inter_curve_dispersion(eta_log_curves)
-
-    mc = frozen_doc["zero_refit_master_curve"]
-    y_max_a = float(mc["y_max_bits_per_res"])
-    gamma_a = float(mc["hill_gamma"])
-    eta_50_a = float(mc["eta_50"])
-
-    eta_all_np = np.asarray(all_eta_joint, dtype=np.float64)
-    y_all_np = np.asarray(all_y_joint, dtype=np.float64)
-    y_master_all = evaluate_hill_curve(eta_all_np, y_max=y_max_a, p_50=eta_50_a, gamma=gamma_a)
-    ss_res_master_all = float(np.sum((y_all_np - y_master_all) ** 2))
-    ss_tot_all = float(np.sum((y_all_np - float(np.mean(y_all_np))) ** 2))
-    zero_refit_joint_r2 = 1.0 - (ss_res_master_all / ss_tot_all) if ss_tot_all > 1e-12 else 1.0
-    zero_refit_joint_rmse = math.sqrt(ss_res_master_all / float(max(1, y_all_np.size)))
-
-    # Blind-only points (Configs B & C ONLY) against Config A's frozen master curve (0 refit params!)
-    eta_bld_np = np.asarray(blind_eta_points, dtype=np.float64)
-    y_bld_np = np.asarray(blind_y_points, dtype=np.float64)
-    y_master_bld = evaluate_hill_curve(eta_bld_np, y_max=y_max_a, p_50=eta_50_a, gamma=gamma_a)
-    ss_res_bld = float(np.sum((y_bld_np - y_master_bld) ** 2))
-    ss_tot_bld = float(np.sum((y_bld_np - float(np.mean(y_bld_np))) ** 2))
-    zero_refit_blind_r2 = 1.0 - (ss_res_bld / ss_tot_bld) if ss_tot_bld > 1e-12 else 1.0
-    zero_refit_blind_rmse = math.sqrt(ss_res_bld / float(max(1, y_bld_np.size)))
-
-    # Compare against unrescaled raw P_total against Config A's curve y_A(P_total)
-    p_all_np = np.asarray(all_p_joint, dtype=np.float64)
-    p50_a_raw = float(frozen_doc["config_a_natural_fit"]["saturation_fit"]["P_50"])
-    y_unrescaled_all = evaluate_hill_curve(p_all_np, y_max=y_max_a, p_50=p50_a_raw, gamma=gamma_a)
-    ss_res_unrescaled = float(np.sum((y_all_np - y_unrescaled_all) ** 2))
-    raw_unrescaled_r2 = 1.0 - (ss_res_unrescaled / ss_tot_all) if ss_tot_all > 1e-12 else 0.0
-    raw_joint_refit = fit_reusable_gain_saturation_curve(all_p_joint, all_y_joint)
-
-    rmsd_before = float(disp_raw["inter_curve_rmsd"])
-    rmsd_after = float(disp_eta["inter_curve_rmsd"])
-    var_before = float(disp_raw["mean_inter_curve_variance"])
-    var_after = float(disp_eta["mean_inter_curve_variance"])
-
+    prim = results[PRIMARY_OBSERVABLE][_theta_key(PRIMARY_THRESHOLD)]
     receipt = {
         "schema": SUPPLY_COLLAPSE_RECEIPT_SCHEMA,
+        "protocol": FROZEN_PROTOCOL,
         "experiment": EXPERIMENT_SUPPLY_COLLAPSE,
         "evaluated_at_utc": _now_utc(),
-        "frozen_prediction_sha256": sha256_file(pred_p),
-        "frozen_at_git_commit": frozen_doc.get("frozen_at_git_commit", "unknown"),
-        "evaluated_at_git_commit": resolve_git_head_commit(repo_root if repo_root is not None else pred_p.parent),
+        "frozen_prediction_sha256": digest,
+        "frozen_prediction_rel_path": rel_path,
+        "frozen_at_git_commit": frozen.get("frozen_at_git_commit"),
+        "evaluated_at_git_commit": resolve_git_head_commit(repo_root if repo_root is not None else pred_p.resolve().parent),
         "m_superfamilies": m_val,
-        "K_reuse": k_reuse_hat,
-        "c_t_by_config": c_map,
-        "mean_infosd_rel_error_pct": round(100.0 * float(np.mean(infosd_errs)), 3),
-        "mean_traditional_rel_error_pct": round(100.0 * float(np.mean(trad_errs)), 3),
-        "pi95_coverage_rate": float(np.mean([1.0 if h else 0.0 for h in pi_hits])),
-        "blind_saturation_comparisons": blind_comparisons,
-        "zero_refit_data_collapse": {
-            "n_refitted_parameters": 0,
-            "inter_curve_rmsd_before_rescaling_bits_per_res": rmsd_before,
-            "inter_curve_rmsd_after_eta_rescaling_bits_per_res": rmsd_after,
-            "rmsd_reduction_fraction": (
-                1.0 - (rmsd_after / rmsd_before) if rmsd_before > 1.0e-12 else 0.0
-            ),
-            "inter_curve_variance_before_rescaling": var_before,
-            "inter_curve_variance_after_eta_rescaling": var_after,
-            "variance_reduction_fraction": (
-                1.0 - (var_after / var_before) if var_before > 1.0e-15 else 0.0
-            ),
-            "raw_p_total_vs_config_a_r2": float(raw_unrescaled_r2),
-            "raw_p_total_best_single_curve_r2": float(raw_joint_refit["hill_r2"]),
-            "zero_refit_eta_joint_master_r2": float(zero_refit_joint_r2),
-            "zero_refit_eta_joint_master_rmse_bits_per_res": float(zero_refit_joint_rmse),
-            "zero_refit_eta_blind_only_r2": float(zero_refit_blind_r2),
-            "zero_refit_eta_blind_only_rmse_bits_per_res": float(zero_refit_blind_rmse),
-        },
-        "curves_by_config": curves_by_cfg,
+        "c_by_config": c_map,
+        "verdict": prim["verdict"],
+        "decision_rule": frozen["decision_rule"]["text"],
+        "primary": {"observable": PRIMARY_OBSERVABLE, "theta": _theta_key(PRIMARY_THRESHOLD), **prim},
+        "statistics": results,
+        "collapse": collapse,
+        "blind_receipts": all_digests,
+        "blind_realized_training": all_realized,
     }
     atomic_write_canonical_infosd_json(Path(output_receipt_json).resolve(), receipt)
     return receipt
-
-
-evaluate_exp2_supply_collapse = evaluate_supply_collapse
 
 
 __all__ = [
@@ -5494,8 +6290,8 @@ __all__ = [
     "ACCEPTED_FROZEN_SUPPLY_SCHEMAS",
     "ACCEPTED_RANDOM_SUPPLY_SCHEMAS",
     "ACCEPTED_RUN_RECEIPT_SCHEMAS",
-    "ALL_PROSPECTIVE_CONFIG_IDS",
     "ALLOWED_PHASES",
+    "ALL_PROSPECTIVE_CONFIG_IDS",
     "BUNDLE_SCHEMA",
     "CANONICAL_PHASES",
     "CONFIG_A_ID",
@@ -5521,7 +6317,9 @@ __all__ = [
     "EXPERIMENT_DEMAND_MATRIX",
     "EXPERIMENT_SUPPLY_COLLAPSE",
     "FROZEN_DEMAND_PREDICTION_SCHEMA",
+    "FROZEN_DEMAND_REL_PATH",
     "FROZEN_SUPPLY_PREDICTION_SCHEMA",
+    "FROZEN_SUPPLY_REL_PATH",
     "LEGACY_EXP1_BUNDLE_SCHEMA",
     "LEGACY_PHASE_EXP1_STAGE1",
     "LEGACY_PHASE_EXP1_STAGE2",
@@ -5540,12 +6338,14 @@ __all__ = [
     "PROSPECTIVE_NOMINAL_PARAMS",
     "PROSPECTIVE_QUEUE_SCHEMA",
     "PROSPECTIVE_RUN_RECEIPT_SCHEMA",
+    "RANDOM_SUPPLY_CALIBRATION_SCHEMA",
+    "SUPPLY_COLLAPSE_RECEIPT_SCHEMA",
     "ProspectiveNaturalBundle",
     "ProspectiveRunSpec",
     "ProspectiveSequenceModel",
-    "RANDOM_SUPPLY_CALIBRATION_SCHEMA",
-    "SUPPLY_COLLAPSE_RECEIPT_SCHEMA",
+    "assess_supply_convergence",
     "atomic_write_canonical_infosd_json",
+    "bootstrap_threshold_capacities",
     "build_exp1_controlled_bundles",
     "build_fixed_d_demand_bundles",
     "build_prospective_model",
@@ -5553,6 +6353,8 @@ __all__ = [
     "calibrate_random_supply",
     "canonicalize_experiment_name",
     "canonicalize_prospective_phase",
+    "classify_demand_verdict",
+    "classify_supply_verdict",
     "collect_aa20_split_masked_logits",
     "collect_bpe_split_unified_aa20_logits",
     "compute_bpe_single_residue_20aa_logprobs",
@@ -5560,32 +6362,27 @@ __all__ = [
     "deterministic_residue_15pct_mask",
     "enforce_prospective_phase_and_blind_gate",
     "evaluate_demand_blind",
-    "evaluate_exp1_demand_blind",
-    "evaluate_exp2_supply_collapse",
-    "evaluate_hill_curve",
     "evaluate_logits_at_fixed_temperature",
     "evaluate_supply_collapse",
     "evaluate_unified_three_tier_readout",
     "execute_prospective_run",
-    "fit_infosd_sublinear_demand_law",
-    "fit_reusable_gain_saturation_curve",
+    "fit_demand_models",
     "freeze_demand_predictions",
-    "freeze_exp1_demand_predictions",
-    "freeze_exp2_supply_predictions",
     "freeze_supply_predictions",
     "is_bpe_config",
     "is_prospective_run_completed",
+    "isotonic_non_decreasing",
+    "load_published_demand_prior",
     "parse_nominal_params",
     "queue_demand_blind_specs",
     "queue_demand_calibration_specs",
     "queue_exp1_stage1_specs",
-    "queue_exp1_stage2_specs",
-    "queue_exp2_stage1_specs",
-    "queue_exp2_stage2_specs",
     "queue_supply_blind_specs",
-    "queue_supply_calibration_specs",
     "run_prospective_worker_queue",
     "solve_prospective_config_architecture",
+    "supply_constants_from_trajectories",
+    "threshold_capacity",
     "total_variation_distance",
     "verify_frozen_prediction_committed",
+    "verify_shipped_frozen_prediction",
 ]
