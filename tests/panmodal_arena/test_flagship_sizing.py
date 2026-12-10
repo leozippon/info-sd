@@ -495,7 +495,7 @@ def test_live_heartbeat_staleness_helper_cli_and_cluster_watchdog(tmp_path: Path
 
 
 # --------------------------------------------------------------------------- #
-# 3. Eq. (3) W = E_mem / E_gen Pool Provenance & Live S3.5 Step-2 Sizing Tests
+# 3. Eq. (3) W = E_mem / E_gen Pool Provenance & Live Pan-Modal Natural-Subset Sizing Tests
 # --------------------------------------------------------------------------- #
 
 
@@ -503,12 +503,12 @@ def test_eq3_window_pool_provenance_and_live_panmodal_prequential_mdl_sizing(tmp
     fam_a, fam_b = CHAMPION_ISD_CANDIDATE_FAMILIES
 
     # Build controlled pure_random sat3600 + synthetic_gt_100m + synthetic_gt_hetero + natural M500/M1000/M2000
-    step1_recs: list[dict[str, Any]] = []
-    step2_recs: list[dict[str, Any]] = []
+    dual_pool_recs: list[dict[str, Any]] = []
+    natural_subset_recs: list[dict[str, Any]] = []
     hetero_recs: list[dict[str, Any]] = []
 
     for fam, c_asym in ((fam_a, 0.69), (fam_b, 0.63)):
-        step1_recs.append(
+        dual_pool_recs.append(
             {
                 "schema": ARENA_RUN_RECEIPT_SCHEMA,
                 "status": "complete",
@@ -526,7 +526,7 @@ def test_eq3_window_pool_provenance_and_live_panmodal_prequential_mdl_sizing(tmp
             }
         )
         for container, tag, dh_u in (
-            (step1_recs, "synthetic_gt_100m_arena", 1.36 if fam == fam_a else 1.32),
+            (dual_pool_recs, "synthetic_gt_100m_arena", 1.36 if fam == fam_a else 1.32),
             (hetero_recs, "synthetic_gt_hetero", 1.25 if fam == fam_a else 1.21),
         ):
             m1 = {"epoch": 4, "delta_h_univ_cal": dh_u * 0.90, "Delta_cal": 0.002}
@@ -571,7 +571,7 @@ def test_eq3_window_pool_provenance_and_live_panmodal_prequential_mdl_sizing(tmp
                     "b_ext_homolog_cal": 0.03,
                 },
             ]
-            step2_recs.append(
+            natural_subset_recs.append(
                 {
                     "schema": ARENA_RUN_RECEIPT_SCHEMA,
                     "status": "complete",
@@ -591,7 +591,7 @@ def test_eq3_window_pool_provenance_and_live_panmodal_prequential_mdl_sizing(tmp
             )
 
     # 1) Verify `summarize_arena_receipts` stamps Eq. (3) pool provenance on synthetic & natural tables
-    arena_sum = summarize_arena_receipts([*step1_recs, *hetero_recs, *step2_recs])
+    arena_sum = summarize_arena_receipts([*dual_pool_recs, *hetero_recs, *natural_subset_recs])
     syn_by_id = {r["run_id"]: r for r in arena_sum["synthetic_arena_results"]}
     r_100m = syn_by_id[f"synthetic_gt_100m_arena_{fam_a}"]
     r_het = syn_by_id[f"synthetic_gt_hetero_{fam_a}"]
@@ -610,8 +610,8 @@ def test_eq3_window_pool_provenance_and_live_panmodal_prequential_mdl_sizing(tmp
 
     # 2) Verify `compute_panmodal_calibration_and_sizing` stamps Eq. (3) pool provenance across all 3 structured pools
     sizing_doc = compute_panmodal_calibration_and_sizing(
-        step1_receipts=step1_recs,
-        step2_receipts=step2_recs,
+        dual_pool_receipts=dual_pool_recs,
+        natural_subset_receipts=natural_subset_recs,
         hetero_receipts=hetero_recs,
         track_a_index_doc={
             "schema": "panmodal_stage3_track_a_zero_leakage_index",
@@ -639,7 +639,7 @@ def test_eq3_window_pool_provenance_and_live_panmodal_prequential_mdl_sizing(tmp
         == "eq3_dual_pool_E_mem_pure_random_over_E_gen_structured"
     )
 
-    # 3) Realistic end-to-end verification on actual repository Step-1/Step-2 receipts + s3_4_expanded_bundle
+    # 3) Realistic end-to-end verification on actual repository dual-pool and natural-subset receipts + s3_4_expanded_bundle
     live_panmodal_root = REPO_ROOT / "results/flagship_sizing_and_pretraining/panmodal_flagship"
     live_bundle = REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_expanded_bundle"
     if (live_panmodal_root / "step1_dual_pool/runs").is_dir() and (live_panmodal_root / "step2_natural_subsets/runs").is_dir() and live_bundle.is_dir():

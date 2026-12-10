@@ -2,9 +2,9 @@
 """Data-Driven Eq. (4) Single-Shot Champion Selection & Constant-Free Prequential MDL Sizing CLI (`s3_5_calibration_and_sizing.json`).
 
 Reads:
-  1. Step-1 `sat3600` (`>= 3,600` epochs) pure-random receipts (`c_inf_per_p_total`, `E_mem_epochs`).
-  2. Step-1 `synthetic_gt_100m` & `synthetic_gt_hetero` receipts.
-  3. Step-2 natural pan-modal `M500 / M1000 / M2000` receipts (`delta_h_univ_cal`, `delta_h_spec_cal`,
+  1. Dual-pool `sat3600` (`>= 3,600` epochs) pure-random receipts (`c_inf_per_p_total`, `E_mem_epochs`).
+  2. Dual-pool `synthetic_gt_100m` & `synthetic_gt_hetero` receipts.
+  3. Natural-subset pan-modal `M500 / M1000 / M2000` receipts (`delta_h_univ_cal`, `delta_h_spec_cal`,
      `b_ext_3d_cal`, `b_ext_homolog_cal`, `Delta_cal`, `ddg_unseen_spearman`, `lr_contact_p_at_l`,
      `final_burial_r2`, `erasure_drop`) + exact non-padding subset token counts from `Stage2Bundle`.
   4. Stage-3 zero-copy dual-track indices (`track_a_zero_leakage_index.json` &
@@ -1047,8 +1047,8 @@ def _build_pure_seq_cross_validation_summary(
 
 def compute_panmodal_calibration_and_sizing(
     *,
-    step1_receipts: Sequence[Mapping[str, Any]],
-    step2_receipts: Sequence[Mapping[str, Any]],
+    dual_pool_receipts: Sequence[Mapping[str, Any]],
+    natural_subset_receipts: Sequence[Mapping[str, Any]],
     hetero_receipts: Sequence[Mapping[str, Any]] = (),
     track_a_index_doc: Mapping[str, Any] | None = None,
     track_a_index_sha256: str = "",
@@ -1088,17 +1088,17 @@ def compute_panmodal_calibration_and_sizing(
     resolved_m_full = int(m_full_info["m_full"])
     m_full_source = str(m_full_info["m_full_source"])
 
-    pure_random_recs = [r for r in step1_receipts if r.get("pool_type") == "pure_random"]
+    pure_random_recs = [r for r in dual_pool_receipts if r.get("pool_type") == "pure_random"]
     syn100m_recs = [
-        r for r in step1_receipts if r.get("pool_type") == "synthetic" and not _is_hetero_synthetic_receipt(r)
+        r for r in dual_pool_receipts if r.get("pool_type") == "synthetic" and not _is_hetero_synthetic_receipt(r)
     ]
     syn_hetero_recs = [
-        *[r for r in step1_receipts if r.get("pool_type") == "synthetic" and _is_hetero_synthetic_receipt(r)],
+        *[r for r in dual_pool_receipts if r.get("pool_type") == "synthetic" and _is_hetero_synthetic_receipt(r)],
         *[r for r in hetero_receipts if r.get("pool_type") == "synthetic"],
     ]
     nat_recs = [
-        *[r for r in step2_receipts if r.get("pool_type") == "natural"],
-        *[r for r in step1_receipts if r.get("pool_type") == "natural"],
+        *[r for r in natural_subset_receipts if r.get("pool_type") == "natural"],
+        *[r for r in dual_pool_receipts if r.get("pool_type") == "natural"],
     ]
 
     supply_table = calibrate_sat3600_supply(
@@ -1225,7 +1225,7 @@ def compute_panmodal_calibration_and_sizing(
 
     if rec_a_cmp is None or rec_b_cmp is None:
         raise RuntimeError(
-            "Cannot compare Champion families: no matched Step-2 natural or Step-1 synthetic receipts found for both "
+            "Cannot compare Champion families: no matched natural-subset or dual-pool synthetic receipts found for both "
             f"{fam_a!r} and {fam_b!r}"
         )
 
@@ -1382,7 +1382,7 @@ def compute_panmodal_calibration_and_sizing(
                     donor_candidates.append((len(m_dict), u_score, d_fam, d_tier, m_dict))
         if not donor_candidates:
             raise RuntimeError(
-                "At least 2 completed Step-2 natural superfamily subsets (e.g. M500, M1000, M2000) "
+                "At least 2 completed natural superfamily subsets (e.g. M500, M1000, M2000) "
                 "are required to fit sublinear superfamily exponent alpha_hat"
             )
         donor_candidates.sort(key=lambda x: (-x[0], -x[1], x[2], x[3]))
@@ -1633,19 +1633,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--step1-runs-dir",
         type=Path,
         default=DEFAULT_PANMODAL_FLAGSHIP_ROOT / "step1_dual_pool" / "runs",
-        help="Directory containing Step-1 pure_random (sat3600) & synthetic_gt_100m receipts",
+        help="Directory containing dual-pool pure_random (sat3600) & synthetic_gt_100m receipts",
     )
     p.add_argument(
         "--step2-runs-dir",
         type=Path,
         default=DEFAULT_PANMODAL_FLAGSHIP_ROOT / "step2_natural_subsets" / "runs",
-        help="Directory containing Step-2 natural pan-modal M500/M1000/M2000 receipts",
+        help="Directory containing natural-subset pan-modal M500/M1000/M2000 receipts",
     )
     p.add_argument(
         "--hetero-runs-dir",
         type=Path,
         default=None,
-        help="Optional directory containing Step-1 synthetic_gt_hetero receipts",
+        help="Optional directory containing dual-pool synthetic_gt_hetero receipts",
     )
     p.add_argument(
         "--natural-bundle-dir",
@@ -1683,7 +1683,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--pure-seq-saturated-demand-json",
         type=Path,
         default=None,
-        help="Optional sealed 350M E=40 saturated Step-2 superfamily demand anchor JSON for cross-validation",
+        help="Optional sealed 350M E=40 saturated natural-subset superfamily demand anchor JSON for cross-validation",
     )
     p.add_argument("--struct-batch-ratio", type=float, default=0.40)
     p.add_argument("--lock-champion-family", type=str, default=None)
@@ -1699,8 +1699,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     enforce_cpu_only_worker_limits(max_threads=min(24, max(1, int(args.threads))), nice_level=15)
 
-    step1_recs = load_verified_arena_receipts(Path(args.step1_runs_dir))
-    step2_recs = load_verified_arena_receipts(Path(args.step2_runs_dir))
+    dual_pool_recs = load_verified_arena_receipts(Path(args.step1_runs_dir))
+    natural_subset_recs = load_verified_arena_receipts(Path(args.step2_runs_dir))
     hetero_recs = load_verified_arena_receipts(Path(args.hetero_runs_dir)) if args.hetero_runs_dir is not None else []
 
     idx_dir = Path(args.megacorpus_index_dir) if args.megacorpus_index_dir is not None else None
@@ -1749,8 +1749,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         sat_anchor_doc, _ = _load_verified_json_doc(pure_seq_sizing_path)
 
     payload = compute_panmodal_calibration_and_sizing(
-        step1_receipts=step1_recs,
-        step2_receipts=step2_recs,
+        dual_pool_receipts=dual_pool_recs,
+        natural_subset_receipts=natural_subset_recs,
         hetero_receipts=hetero_recs,
         track_a_index_doc=ta_doc,
         track_a_index_sha256=ta_sha,

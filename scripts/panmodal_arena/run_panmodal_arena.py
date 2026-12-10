@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Step 1 & Step 2 Pan-Modal Architecture Arena queue builder, single-run launcher, and DDP queue drainer.
+"""Dual-pool and natural-subset Pan-Modal Architecture Arena queue builder, single-run launcher, and DDP queue drainer.
 
 Modes:
-  1. Generate canonical Step-1 Dual-Pool Arena queue JSON (`2M`/`8M` pure_random + `35M` synthetic_gt_100m):
-       python scripts/panmodal_arena/run_panmodal_arena.py --build-queue-json output/arena/step1_queue.json
-  2. Generate Step-2 Natural Pan-Modal Subsets (`M in {500, 1000, 2000}`) queue JSON:
-       python scripts/panmodal_arena/run_panmodal_arena.py --build-step2-queue-json output/arena/step2_queue.json
+  1. Generate canonical dual-pool arena queue JSON (`2M`/`8M` pure_random + `35M` synthetic_gt_100m):
+       python scripts/panmodal_arena/run_panmodal_arena.py --build-queue-json output/arena/dual_pool_queue.json
+  2. Generate natural pan-modal subsets (`M in {500, 1000, 2000}`) queue JSON:
+       python scripts/panmodal_arena/run_panmodal_arena.py --build-natural-subset-queue-json output/arena/natural_subset_queue.json
   3. Execute a single run (by `--run-id` from `--queue-json` or ad-hoc `--arch-family` / `--scale-tier`):
        torchrun --standalone --nproc_per_node=8 scripts/panmodal_arena/run_panmodal_arena.py \
-         --queue-json output/arena/step1_queue.json --run-id <RUN_ID> --output-dir output/arena
+         --queue-json output/arena/dual_pool_queue.json --run-id <RUN_ID> --output-dir output/arena
   4. Drain a shared queue across multiple independent single-GPU or multi-GPU DDP workers via atomic leases:
        python scripts/panmodal_arena/run_panmodal_arena.py \
-         --queue-json output/arena/step1_queue.json --output-dir output/arena --gpus 0,1,2,3,4,5,6,7
+         --queue-json output/arena/dual_pool_queue.json --output-dir output/arena --gpus 0,1,2,3,4,5,6,7
 """
 from __future__ import annotations
 
@@ -40,8 +40,8 @@ from src.infosd.distributed_eval import (  # noqa: E402
 from src.infosd.panmodal_arena.spec import (  # noqa: E402
     ARENA_QUEUE_SCHEMA,
     ArenaRunSpec,
-    build_step1_arena_queue_specs,
-    build_step2_natural_queue_specs,
+    build_dual_pool_arena_queue_specs,
+    build_natural_subset_queue_specs,
     default_arena_objective_for_family,
     exact_arena_param_breakdown,
     solve_arena_scale,
@@ -133,9 +133,9 @@ def _spawn_subdivided_gpu_workers(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Pan-Modal Architecture Arena Step-1 & Step-2 Runner")
-    p.add_argument("--build-queue-json", type=Path, default=None, help="Write canonical Step-1 queue JSON and exit")
-    p.add_argument("--build-step2-queue-json", type=Path, default=None, help="Write Step-2 Natural Subsets queue JSON and exit")
+    p = argparse.ArgumentParser(description="Pan-Modal Architecture Arena dual-pool and natural-subset runner")
+    p.add_argument("--build-queue-json", type=Path, default=None, help="Write canonical dual-pool queue JSON and exit")
+    p.add_argument("--build-natural-subset-queue-json", type=Path, default=None, help="Write natural-subset queue JSON and exit")
     p.add_argument("--queue-json", type=Path, default=None, help="Path to queue JSON to drain or select --run-id from")
     p.add_argument("--run-id", type=str, default=None, help="Run single specific run_id")
     p.add_argument("--output-dir", type=Path, default=None, help="Arena output root (runs/, checkpoints/, leases/, live/)")
@@ -201,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # 1. Queue generation modes (pure CPU metadata operation, no GPU needed)
     if args.build_queue_json is not None:
-        specs = build_step1_arena_queue_specs(
+        specs = build_dual_pool_arena_queue_specs(
             objective_override=args.objective,
             d_tokens=args.d_tokens,
             m_families=args.m_families,
@@ -210,24 +210,24 @@ def main(argv: list[str] | None = None) -> int:
         doc = write_arena_queue_json(
             args.build_queue_json,
             specs,
-            description="Step-1 Pan-Modal Architecture Arena Dual-Pool Queue (2M/8M pure_random + 35M synthetic_gt_100m)",
+            description="Pan-Modal Architecture Arena Dual-Pool Queue (2M/8M pure_random + 35M synthetic_gt_100m)",
         )
-        print(f"[panmodal-arena] Wrote {doc['n_runs']} Step-1 queue runs to {args.build_queue_json}", flush=True)
+        print(f"[panmodal-arena] Wrote {doc['n_runs']} dual-pool queue runs to {args.build_queue_json}", flush=True)
         if args.queue_json is None and args.run_id is None and args.arch_family is None:
             return 0
 
-    if args.build_step2_queue_json is not None:
-        specs_s2 = build_step2_natural_queue_specs(
+    if args.build_natural_subset_queue_json is not None:
+        specs_s2 = build_natural_subset_queue_specs(
             scale_tier=args.scale_tier,
             objective_override=args.objective,
             seed=args.seed,
         )
-        doc_s2 = write_arena_queue_json(
-            args.build_step2_queue_json,
+        doc_natural = write_arena_queue_json(
+            args.build_natural_subset_queue_json,
             specs_s2,
-            description="Step-2 Natural Pan-Modal Subsets Queue (M in {500, 1000, 2000})",
+            description="Natural Pan-Modal Subsets Queue (M in {500, 1000, 2000})",
         )
-        print(f"[panmodal-arena] Wrote {doc_s2['n_runs']} Step-2 queue runs to {args.build_step2_queue_json}", flush=True)
+        print(f"[panmodal-arena] Wrote {doc_natural['n_runs']} natural-subset queue runs to {args.build_natural_subset_queue_json}", flush=True)
         if args.queue_json is None and args.run_id is None and args.arch_family is None:
             return 0
 

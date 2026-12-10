@@ -45,7 +45,7 @@ from src.infosd.panmodal_arena import (  # noqa: E402
     SOTA_GATEKEEPER_FAMILIES,
     build_arena_optimizer,
     build_canonical_se3_flow_targets,
-    build_step1_arena_queue_specs,
+    build_dual_pool_arena_queue_specs,
     build_toy_arena_spec,
     compute_arena_training_loss,
     count_arena_parameters,
@@ -223,7 +223,7 @@ def test_solve_arena_scale_hits_iso_p_total_within_3pct() -> None:
         assert default_arena_objective_for_family(fam, pool_type="synthetic") == "mlm_15"
         assert default_arena_objective_for_family(fam, pool_type="natural") == "mlm_15"
 
-    # Historical SOTA Gatekeeper Step-1 SHA-256 hashes MUST remain 100% unchanged for existing receipt reuse
+    # Historical SOTA Gatekeeper dual-pool SHA-256 hashes MUST remain 100% unchanged for existing receipt reuse
     expected_sota_hashes = {
         "step1_purerand_2m_sat3600_sota_hyplm_esmc_mlm_15": "36079ea91a3c0b86971894618aee674f18fe070cfac7ba5ccd9807b0bf23b460",
         "step1_purerand_2m_sat3600_sota_aido_moe_mlm_15": "13957221e456040500194854727f47a3ecb0eddb84d6d867bc4db1a37989d35f",
@@ -237,9 +237,9 @@ def test_solve_arena_scale_hits_iso_p_total_within_3pct() -> None:
         "step1_syn100m_35m_sota_profluent_e1_mlm_15": "dc442a08d1bffe4fdad26143fecdcecd1465b76a8505ed253db1af8a6a371770",
         "step1_syn100m_35m_iso_active_sota_aido_moe_iso_active_mlm_15": "890e5cf67362d03f77542f32a9641ead63f1065ad904732425e7c4187158a096",
     }
-    step1_q = build_step1_arena_queue_specs()
-    assert len({r.run_id for r in step1_q}) == len(step1_q) == 15
-    for r in step1_q:
+    dual_pool_q = build_dual_pool_arena_queue_specs()
+    assert len({r.run_id for r in dual_pool_q}) == len(dual_pool_q) == 15
+    for r in dual_pool_q:
         if r.model_spec.arch_family in SOTA_GATEKEEPER_FAMILIES:
             _, cfg_sha = canonical_config_snapshot_and_sha256(r)
             assert cfg_sha == expected_sota_hashes[r.run_id]
@@ -722,7 +722,7 @@ def test_world_size_1_vs_2_gloo_ddp_eval_equivalence_all_active_architectures(tm
 
 
 def test_hill_curve_fit_and_end_to_end_queue_and_summary_cli(tmp_path: Path) -> None:
-    """Verify Hill `c_inf / E_mem` recovery, Step-1 Round-2 queue CLI draining, and `summarize_panmodal_arena.py`."""
+    """Verify Hill `c_inf / E_mem` recovery, dual-pool queue CLI draining, and `summarize_panmodal_arena.py`."""
     epochs = [10.0, 30.0, 80.0, 160.0, 320.0, 640.0, 1280.0]
     true_c_inf, true_e50, true_gamma = 0.84, 150.0, 1.8
     c_vals = [true_c_inf * (e ** true_gamma) / (true_e50 ** true_gamma + e ** true_gamma) for e in epochs]
@@ -732,8 +732,8 @@ def test_hill_curve_fit_and_end_to_end_queue_and_summary_cli(tmp_path: Path) -> 
     expected_emem = true_e50 * ((0.05 / 0.95) ** (1.0 / true_gamma))
     assert abs(fit["e_mem_epochs"] - expected_emem) / expected_emem < 0.03
 
-    # Build canonical Step-1 Cooldown-Annealed Bifurcated Flash-2 Finalist queue JSON via CLI
-    full_q_path = tmp_path / "canonical_step1_queue.json"
+    # Build canonical dual-pool Cooldown-Annealed Bifurcated Flash-2 Finalist queue JSON via CLI
+    full_q_path = tmp_path / "canonical_dual_pool_queue.json"
     assert run_arena_cli(["--build-queue-json", str(full_q_path)]) == 0
     full_q_doc = json.loads(full_q_path.read_text(encoding="utf-8"))
     # 7 deep-saturation 2M pure_random (5 SOTA + 2 CD Bifurcated ISD) + 8 synthetic 35M (5 SOTA + iso_active + 2 CD Bifurcated ISD) = 15 runs
@@ -1458,11 +1458,11 @@ def test_champion_fusion_pure_sequence_zero_impact_and_multimodal_conditioning()
 
         # After 1 training step, supplying 3D or homologs in eval() produces non-zero conditioning shifts
         model.eval()
-        out_pure_step1 = model(seq, valid, coords_xyz=None, homolog_ids=None)
-        out_3d_step1 = model(seq, valid, coords_xyz=xyz, local_geom=loc)
-        out_hom_step1 = model(seq, valid, homolog_ids=hom, homolog_valid=hom_v)
-        assert not torch.allclose(out_pure_step1.aa_logits, out_3d_step1.aa_logits, atol=1e-6)
-        assert not torch.allclose(out_pure_step1.aa_logits, out_hom_step1.aa_logits, atol=1e-6)
+        out_pure_first = model(seq, valid, coords_xyz=None, homolog_ids=None)
+        out_3d_first = model(seq, valid, coords_xyz=xyz, local_geom=loc)
+        out_hom_first = model(seq, valid, homolog_ids=hom, homolog_valid=hom_v)
+        assert not torch.allclose(out_pure_first.aa_logits, out_3d_first.aa_logits, atol=1e-6)
+        assert not torch.allclose(out_pure_first.aa_logits, out_hom_first.aa_logits, atol=1e-6)
 
         # Now heavily perturb ALL `se3_reader`, `homolog_ctx`, and `cross_homolog_layers` weights:
         # Pure-sequence (`coords_xyz=None, homolog_ids=None`) MUST remain bit-for-bit `torch.equal`!
@@ -1477,7 +1477,7 @@ def test_champion_fusion_pure_sequence_zero_impact_and_multimodal_conditioning()
                 p.add_(torch.randn_like(p) * 5.0)
 
         out_pure_after_perturb = model(seq, valid, coords_xyz=None, homolog_ids=None)
-        assert torch.equal(out_pure_step1.aa_logits, out_pure_after_perturb.aa_logits), (
+        assert torch.equal(out_pure_first.aa_logits, out_pure_after_perturb.aa_logits), (
             f"Pure-sequence logits depended on 3D/homolog weights on {fam}"
         )
 

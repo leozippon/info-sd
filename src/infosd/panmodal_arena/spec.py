@@ -1149,7 +1149,7 @@ def build_toy_arena_spec(
 
 @dataclass(frozen=True)
 class ArenaRunSpec:
-    """Serializable run specification for Step 1 (Dual-Pool) and Step 2 (Natural Pan-Modal Subsets)."""
+    """Serializable run specification for the dual-pool arena and the natural pan-modal subsets."""
 
     run_id: str
     pool_type: str  # "pure_random" | "synthetic" | "natural"
@@ -1176,7 +1176,7 @@ class ArenaRunSpec:
     d_tokens: int = 100_000_000
     m_families: int = 4096
     max_eval_sequences: int = 512
-    # Step 2 Natural Pan-Modal Subset knobs (M in {500, 1000, 2000})
+    # Natural pan-modal subset knobs (M in {500, 1000, 2000})
     natural_arm_id: str = "M500"
     extra_tags: dict[str, Any] = field(default_factory=dict)
 
@@ -1284,7 +1284,7 @@ class ArenaRunSpec:
         )
 
 
-def build_step1_arena_queue_specs(
+def build_dual_pool_arena_queue_specs(
     *,
     pure_random_scales: Sequence[str] = ("2m",),
     pure_random_epochs: int = 3600,
@@ -1300,7 +1300,7 @@ def build_step1_arena_queue_specs(
     objective_override: str | None = None,
     seed: int = 20261207,
 ) -> list[ArenaRunSpec]:
-    """Generate canonical Step-1 Dual-Pool Arena queue specs (`2M` deep-saturation pure_random + `35M` synthetic_gt_100m).
+    """Generate canonical dual-pool arena queue specs (`2M` deep-saturation pure_random + `35M` synthetic_gt_100m).
 
     Covers all 5 SOTA Gatekeepers + `sota_aido_moe` at `35m_iso_active` + the 2 active Round-2 ISD Candidates.
     """
@@ -1376,7 +1376,7 @@ def build_step1_arena_queue_specs(
     return runs
 
 
-def build_step2_natural_queue_specs(
+def build_natural_subset_queue_specs(
     *,
     arch_families: Sequence[str] = ALL_ACTIVE_ARENA_FAMILIES,
     natural_arms: Sequence[str] = ("M500", "M1000", "M2000"),
@@ -1386,7 +1386,7 @@ def build_step2_natural_queue_specs(
     objective_override: str | None = None,
     seed: int = 20261207,
 ) -> list[ArenaRunSpec]:
-    """Generate Step-2 Natural Pan-Modal Subsets (`M in {500, 1000, 2000}`) queue specs."""
+    """Generate natural pan-modal subsets (`M in {500, 1000, 2000}`) queue specs."""
     runs: list[ArenaRunSpec] = []
     nat_ms = tuple(int(e) for e in milestone_epochs)
     for arm_id in natural_arms:
@@ -1476,8 +1476,8 @@ __all__ = [
     "VOCAB_AA",
     "Z_INPUT_VOCAB_SIZE",
     "Z_VOCAB_SIZE",
-    "build_step1_arena_queue_specs",
-    "build_step2_natural_queue_specs",
+    "build_dual_pool_arena_queue_specs",
+    "build_natural_subset_queue_specs",
     "build_toy_arena_spec",
     "canonicalize_arena_family",
     "default_arena_objective_for_family",

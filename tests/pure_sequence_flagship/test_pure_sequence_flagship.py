@@ -297,7 +297,7 @@ def test_defect_b_synth100m_alignment_and_two_level_fail_fast(tmp_path: Path) ->
     np.save(pool_nan_coords / "train_z1.npy", np.zeros((8, 32), dtype=np.uint8))
 
     spec_nan = NextGenRunSpec(
-        run_id="test_failfast_step1",
+        run_id="test_failfast_first_step",
         stage="stage1",
         pool_type="synthetic_gt",
         architecture=arch,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aggregate completed Step-1 (and optional Step-2) Pan-Modal Arena receipts into `s3_5_step1_arena_summary.json`.
+"""Aggregate completed dual-pool (and optional natural-subset) Pan-Modal Arena receipts into `s3_5_step1_arena_summary.json`.
 
 Emits strictly separated, transparent per-track / per-endpoint summaries (zero composite sum scores,
 zero missing-metric zero-imputation, and strict `3,600`-epoch `sat3600` pure-random `c_inf` calibration):
@@ -164,7 +164,7 @@ def summarize_arena_receipts(
     *,
     include_pruned_round1: bool = False,
 ) -> dict[str, Any]:
-    """Aggregate pure-random (`sat3600`), `synthetic_gt_100m`, and optional Step-2 natural receipts."""
+    """Aggregate pure-random (`sat3600`), `synthetic_gt_100m`, and optional natural-subset receipts."""
     pure_random_by_fam: dict[str, list[dict[str, Any]]] = defaultdict(list)
     synthetic_runs: list[dict[str, Any]] = []
     natural_by_arm_and_arch: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -599,8 +599,8 @@ def summarize_arena_receipts(
                 "isd_beats_all_sota": bool(margin > 0.0),
             }
 
-    # 6. Optional Step-2 Natural Pan-Modal Subset summary (`M in {500, 1000, 2000}`)
-    step2_summary: dict[str, Any] = {}
+    # 6. Optional natural pan-modal subset summary (`M in {500, 1000, 2000}`)
+    natural_subset_summary: dict[str, Any] = {}
     for arch_lbl, nat_recs in sorted(natural_by_arm_and_arch.items()):
         by_m_rows: list[dict[str, Any]] = []
         arms_detail: dict[str, Any] = {}
@@ -651,7 +651,7 @@ def summarize_arena_receipts(
         extrap = None
         if len(by_m_rows) >= 2:
             extrap = fit_superfamily_demand_and_extrapolate(by_m_rows, m_full=57_285, n_bootstrap=200)
-        step2_summary[arch_lbl] = {
+        natural_subset_summary[arch_lbl] = {
             "arms": arms_detail,
             "superfamily_demand_extrapolation": extrap,
         }
@@ -691,14 +691,14 @@ def summarize_arena_receipts(
         "overall_leaderboard": overall_leaderboard,
         "metric_rankings": rankings,
         "isd_vs_sota_head_to_head": isd_vs_sota_margins,
-        "step2_natural_subsets": step2_summary,
+        "step2_natural_subsets": natural_subset_summary,
     }
     assert_no_forbidden_infra_strings(payload, label="s3_5_step1_arena_summary")
     return payload
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Summarize Pan-Modal Architecture Arena Step-1 & Step-2 runs")
+    p = argparse.ArgumentParser(description="Summarize Pan-Modal Architecture Arena dual-pool and natural-subset runs")
     p.add_argument("--output-dir", type=Path, required=True, help="Arena output root containing runs/")
     p.add_argument(
         "--summary-json",

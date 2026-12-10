@@ -1,4 +1,4 @@
-"""Unit tests for Step-2 M=2000 Top-3 Finalists 3-Seed Queue Builder & Independent Held-Out DDP Evaluator."""
+"""Unit tests for natural-subset M=2000 Top-3 Finalists 3-Seed Queue Builder & Independent Held-Out DDP Evaluator."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -21,7 +21,7 @@ from scripts.panmodal_arena.eval_m2000_multiseed_independent import (
     LEGACY_CHECKPOINT_EVAL_CACHE_SCHEMA,
     MIN_UNSEEN_FOLD_PANEL_CHAINS,
     NATURAL_M2000_TOP3_FINALISTS,
-    STEP2_M2000_TOP3_FINALISTS,
+    NATURAL_M2000_FINALISTS,
     SUMMARY_SCHEMA,
     build_independent_holdout_panels,
     candidate_finalist_run_ids,
@@ -52,7 +52,7 @@ from src.infosd.supply_demand.corpus import (
 from src.infosd.supply_demand.objectives import encode_aa_sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CANONICAL_STEP2_RUNS_DIR = REPO_ROOT / "results/flagship_sizing_and_pretraining/panmodal_flagship/step2_natural_subsets/runs"
+CANONICAL_NATURAL_SUBSETS_RUNS_DIR = REPO_ROOT / "results/flagship_sizing_and_pretraining/panmodal_flagship/step2_natural_subsets/runs"
 N_PANEL1_CLEAN = MIN_UNSEEN_FOLD_PANEL_CHAINS
 TOY_TOTAL_STEPS = 1200
 
@@ -362,7 +362,7 @@ def test_build_3seed_queue_json_canonical_ids_and_config_hashes(tmp_path: Path) 
         "results/flagship_sizing_and_pretraining/panmodal_flagship/natural_m2000_multiseed_independent/"
         "natural_m2000_multiseed_independent_summary.json"
     )
-    assert NATURAL_M2000_TOP3_FINALISTS == STEP2_M2000_TOP3_FINALISTS
+    assert NATURAL_M2000_TOP3_FINALISTS == NATURAL_M2000_FINALISTS
 
     q_path = tmp_path / "natural_m2000_top3_3seed_queue.json"
     rc = main(["--build-3seed-queue-json", str(q_path)])
@@ -407,9 +407,9 @@ def test_build_3seed_queue_json_canonical_ids_and_config_hashes(tmp_path: Path) 
         _, cfg_sha = canonical_config_snapshot_and_sha256(sp)
         cfg_shas_by_fam[sp.model_spec.arch_family].add(cfg_sha)
 
-        if sp.seed == CANONICAL_SEED1 and CANONICAL_STEP2_RUNS_DIR.is_dir():
+        if sp.seed == CANONICAL_SEED1 and CANONICAL_NATURAL_SUBSETS_RUNS_DIR.is_dir():
             legacy_rid = f"step2_{sp.run_id}"
-            rec_path = CANONICAL_STEP2_RUNS_DIR / f"{legacy_rid}.json"
+            rec_path = CANONICAL_NATURAL_SUBSETS_RUNS_DIR / f"{legacy_rid}.json"
             if rec_path.is_file():
                 _, legacy_cfg_sha = canonical_config_snapshot_and_sha256(replace(sp, run_id=legacy_rid))
                 verify_run_id_config_integrity(
@@ -523,7 +523,7 @@ def test_end_to_end_multiseed_independent_eval_signed_spearman_b_ext_0_and_cachi
     models_by_key: dict[tuple[str, int], PanModalArenaModel] = {}
     sel_univ_expected: dict[tuple[str, int], float] = {}
 
-    for f_i, fin in enumerate(STEP2_M2000_TOP3_FINALISTS):
+    for f_i, fin in enumerate(NATURAL_M2000_FINALISTS):
         mspec = build_toy_arena_spec(fin.arch_family, max_seq_len=64)
         for s_i, s in enumerate(seeds):
             torch.manual_seed(int(s) + 31 * f_i)
@@ -762,10 +762,10 @@ def test_defective_checkpoint_fails_fast(tmp_path: Path, defect: str) -> None:
     ckpt_dir = tmp_path / "checkpoints"
     runs_dir.mkdir()
     ckpt_dir.mkdir()
-    bad_rid = resolve_finalist_run_id(STEP2_M2000_TOP3_FINALISTS[-1].arch_family, CANONICAL_SEED1)
+    bad_rid = resolve_finalist_run_id(NATURAL_M2000_FINALISTS[-1].arch_family, CANONICAL_SEED1)
 
     fx = _build_synthetic_bundles(tmp_path)
-    for fin in STEP2_M2000_TOP3_FINALISTS:
+    for fin in NATURAL_M2000_FINALISTS:
         mspec = build_toy_arena_spec(fin.arch_family, max_seq_len=64)
         model = PanModalArenaModel(mspec)
         rid = resolve_finalist_run_id(fin.arch_family, CANONICAL_SEED1)
@@ -834,7 +834,7 @@ def test_defective_checkpoint_fails_fast(tmp_path: Path, defect: str) -> None:
     assert not out_json.exists()
 
 
-def test_legacy_inflight_step2_and_s2_m2000_ms3_receipt_and_checkpoint_loading(tmp_path: Path) -> None:
+def test_legacy_natural_subset_and_m2000_multiseed_receipt_and_checkpoint_loading(tmp_path: Path) -> None:
     """Verify backward-read compatibility with in-flight Cuihu `step2_nat_m2000_*` and `s2_m2000_ms3_*` runs."""
     seeds = (20261207, 20261217)
     runs_dir = tmp_path / "inflight_runs"

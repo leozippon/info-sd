@@ -138,13 +138,13 @@ DEFAULT_SUMMARY_OUT_JSON: Path = Path(
 CANONICAL_SEED1: int = 20261207
 DEFAULT_SEEDS: tuple[int, ...] = (20261207, 20261217, 20261227)
 FINALIST_SCALE_TIER: str = "35m_iso_active"
-# Seed of the Step-2 arena runs on which the three finalist architectures were selected.
+# Seed of the natural-subset arena runs on which the three finalist architectures were selected.
 FINALIST_SELECTION_SEED: int = CANONICAL_SEED1
 MIN_UNSEEN_FOLD_PANEL_CHAINS: int = 30
 # `decontamination_audit_receipt.json` source name under which the unseen-fold panel domains were DIAMOND targets.
 UNSEEN_FOLD_PANEL_DECONTAM_SOURCE: str = "cath_contacts_mm"
 SECONDARY_SELECTION_UF_CAVEAT: str = (
-    "This panel is the Step-2 selection split eval_unseen_fold. The finalist architectures were selected on it "
+    "This panel is the natural-subset selection split eval_unseen_fold. The finalist architectures were selected on it "
     f"using seed-{FINALIST_SELECTION_SEED} runs, so it is scored only for seeds that took no part in that selection: "
     "their values carry no seed-level selection bias, but the architecture choice itself was made on this split."
 )
@@ -206,7 +206,7 @@ NATURAL_M2000_TOP3_FINALISTS: tuple[FinalistSpec, ...] = (
     ),
 )
 
-STEP2_M2000_TOP3_FINALISTS: tuple[FinalistSpec, ...] = NATURAL_M2000_TOP3_FINALISTS
+NATURAL_M2000_FINALISTS: tuple[FinalistSpec, ...] = NATURAL_M2000_TOP3_FINALISTS
 FINALIST_BY_FAMILY: dict[str, FinalistSpec] = {f.arch_family: f for f in NATURAL_M2000_TOP3_FINALISTS}
 
 SELECTION_SUMMARY_METRICS: tuple[str, ...] = (
@@ -508,7 +508,7 @@ def _packed_store_sequences_and_shas(npz_path: Path) -> tuple[list[str], list[st
 def build_forbidden_selection_shas(
     natural_bundle_dir: Path,
 ) -> tuple[frozenset[str], dict[str, int], dict[str, frozenset[str]]]:
-    """Build exact SHA-256 union of all sequences used in Step-2 M=2000 training or model selection.
+    """Build exact SHA-256 union of all sequences used in natural-subset M=2000 training or model selection.
 
     Returns `(forbidden_union, counts, per_source_shas)`.
     """
