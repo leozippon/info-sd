@@ -96,7 +96,8 @@ def test_epoch_is_one_traversal_within_caps_and_budgets() -> None:
         # With no budget the family component takes every family up to the cap (family 7 has members in shard 0)
         assert summary["annotated_family"]["documents"] == summary["annotated_family"]["candidate_documents"]
         assert per_key[("annotated_family", 7)] == FAMILY_CAP
-        assert sum(s["documents"] for s in summary.values()) // n_seq == len(batches)
+        assert sum(summary[name]["documents"] for name in budgets) // n_seq == len(batches)
+        assert summary["structure"] == {"candidate_documents": 17, "documents": len(batches) * 6}  # chains repeat
         seen_by_epoch.append(set(seq))
     assert seen_by_epoch[0] != seen_by_epoch[1] != seen_by_epoch[2]  # a fresh pool every epoch
 

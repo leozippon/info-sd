@@ -44,7 +44,7 @@ from ..supply_demand.corpus import (
     sha256_file,
 )
 from ..supply_demand.spec import AA20, AA_TO_ID, assert_no_forbidden_infra_strings
-from .epoch_shard_plan import SEQUENCE_COMPONENTS
+from .epoch_shard_plan import SEQUENCE_COMPONENTS, STRUCTURE_COMPONENT
 from .spec import PAD_AA_ID
 
 MEGACORPUS_SEQ_SHARD_SCHEMA: str = "panmodal_megacorpus_seq_shard"
@@ -3124,7 +3124,8 @@ class BudgetedEpochPanModalSampler(StratifiedPanModalMegacorpusSampler):
     permutations of their pool at `p_3d_batch_ratio` documents per batch.
 
     `epoch_pool_summary` describes the current epoch's pool per component (candidates under the caps and what was
-    taken, in documents and tokens).
+    taken, in documents and tokens), and for structure chains how many the dataset holds and how many draws the
+    epoch makes of them: more draws than chains means chains repeat inside the epoch.
     """
 
     def __init__(
@@ -3232,6 +3233,10 @@ class BudgetedEpochPanModalSampler(StratifiedPanModalMegacorpusSampler):
                 f"epoch {self.epoch}: a pool of {ids_all.size:,} sequences does not fill one batch of {self.n_seq_per_batch:,}"
             )
         order = rng.permutation(ids_all.size)[: steps * self.n_seq_per_batch]
+        summary[STRUCTURE_COMPONENT] = {
+            "candidate_documents": int(self.dataset.n_3d_items),
+            "documents": steps * self.n_3d_per_batch,
+        }
         self.epoch_pool_summary = summary
         self._pool = (self.epoch, ids_all[order], lens_all[order])
         return self._pool[1], self._pool[2]
