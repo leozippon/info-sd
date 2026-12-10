@@ -651,6 +651,35 @@ def test_queue_rebuild_adds_specs_drops_them_on_request_and_never_alters_one(tmp
             knee.load_knee_design(tmp_path / "design.json")
 
 
+def test_marginal_only_baseline_is_measured_where_recorded_and_expected_where_not() -> None:
+    """An argmax accuracy has to beat the most frequent letter it was read on, not one in twenty.
+
+    On a finite uniform pool those differ by about the size of the effects this sweep looks for, so comparing
+    against 1/20 would credit the pool's own sampling as stored content.
+    """
+    n = 1_048_576
+    expected = knee._marginal_only_baseline({"total_residues": n})
+    assert expected["marginal_only_basis"].startswith(f"expected over {n} residues")
+    # Above 1/20 by roughly the expected maximum of twenty multinomial proportions, about 1.87 standard errors.
+    se = math.sqrt(0.05 * 0.95 / n)
+    assert expected["marginal_only_accuracy"] - 0.05 == pytest.approx(1.87 * se, rel=0.1)
+
+    # The diffusion readout's excess over 1/20 is almost all of it this baseline, which is the point of having
+    # it: 5.06e-4 above 1/20 becomes 9.8e-5 above the baseline, under half a standard error.
+    assert 0.0505061168151143 - expected["marginal_only_accuracy"] < 0.5 * se
+
+    # Recorded counts give the baseline exactly, and say so rather than claiming an expectation.
+    counts = [52_000] + [49_000] * 19
+    measured = knee._marginal_only_baseline({"total_residues": n, "scored_token_counts": counts})
+    assert measured["marginal_only_accuracy"] == pytest.approx(52_000 / sum(counts))
+    assert measured["marginal_only_basis"].startswith("measured:")
+
+    # No residue count and no letter counts: no baseline is invented.
+    assert knee._marginal_only_baseline({}) == {"marginal_only_accuracy": None, "marginal_only_basis": None}
+    with pytest.raises(ValueError, match="at least one residue"):
+        knee._marginal_only_accuracy(0)
+
+
 def test_offset_across_horizons_states_the_conclusion_the_horizons_support() -> None:
     """One horizon's unanimity is not the quantity's behaviour, so the reading is over all of them.
 
@@ -1701,6 +1730,7 @@ def test_supply_comparison_separates_capacity_expansion_from_write_speed(tmp_pat
 
     argv = ["analyze", "--out-dir", str(out), "--receipts-root", str(tmp_path), "--analysis-json", str(tmp_path / "analysis.json")]
     assert cli_main(argv + ["--random-supply-dir", str(tmp_path / "random_supply"), "--bootstrap-draws", "200"]) == 0
+
     result = json.loads((tmp_path / "analysis.json").read_text(encoding="utf-8"))
 
     # The reference configuration's own analysis does not see Config B's runs.

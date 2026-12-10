@@ -41,6 +41,7 @@ from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timezone
+import functools
 import hashlib
 import json
 import math
@@ -1240,13 +1241,21 @@ def evaluate_random_pool_readout(
         lg, tg, wt, temperature=1.0, device=next(model.parameters()).device, is_distributed=ctx.is_distributed
     )
     memorized = float(pool_store.total_tokens) * max(0.0, float(LOG2_20) - l_t)
+    # The letters this readout actually scored. An argmax accuracy has to beat the most frequent letter of the
+    # positions it was read on, not 1/20: on a finite uniform pool those differ by about the size of the
+    # effects looked for here. Counted from the targets the collector returns, so no collector changes and
+    # every objective is counted the same way.
+    counts = torch.bincount(tg.to(dtype=torch.int64).reshape(-1), minlength=20).to(dtype=torch.float64).cpu().numpy()
+    scored_counts = all_reduce_sum_f64(
+        counts, device=next(model.parameters()).device, is_distributed=ctx.is_distributed
+    )
     return {
         "L_T": l_t,
         "H_ref": float(LOG2_20),
         "memorized_bits": memorized,
         "c_tot_t": memorized / float(parameter_counts["n_params_total"]),
         "c_core_t": memorized / float(parameter_counts["n_params_core"]),
-        "splits": {"train": meta},
+        "splits": {"train": {**meta, "scored_token_counts": [int(round(float(v))) for v in scored_counts]}},
     }
 
 
@@ -1945,6 +1954,11 @@ STEP_MATCH_TOLERANCE: float = 0.05
 # a pass can *address* is a further and different quantity: the fractions that isolate it are properties of
 # the keyed-payload geometry that measures them, not of a natural corpus, so none of them appears here.
 SCORED_FRACTION_PER_PASS: dict[str, float] = {"ar": 1.0, "mlm_15": 0.15, "mdm": 0.5}
+
+# Draws used to find the accuracy a one-letter prediction reaches on a finite uniform pool. The quantity is
+# an expectation over the pool's own sampling, so it is simulated once per sample size and cached.
+MARGINAL_BASELINE_DRAWS: int = 20_000
+MARGINAL_BASELINE_SEED: int = 20261210
 
 # What a nominal diversity unit of these corpora can be. The corpora are near-pure metagenome assembly
 # groups, so a count of units is not a count of protein families; every reading of a unit count says so.
@@ -2837,6 +2851,51 @@ def _reference_supply_at(entry: Mapping[str, Any], epoch: float) -> float | None
     return float(np.interp(math.log(epoch), np.log(epochs), values))
 
 
+def _marginal_only_baseline(train: Mapping[str, Any]) -> dict[str, Any]:
+    """The baseline an argmax accuracy has to beat, measured where the counts were recorded and expected otherwise.
+
+    A run that recorded the letter counts of the positions it scored gives the baseline exactly. One that did
+    not gives it in expectation from the number of residues evaluated, which is a property of the pool and
+    needs nothing from the run -- so every receipt already on disk is read against a baseline rather than
+    against an assumed `1 / 20`.
+    """
+    counts = train.get("scored_token_counts")
+    if counts:
+        total = sum(int(c) for c in counts)
+        return {
+            "marginal_only_accuracy": max(int(c) for c in counts) / float(total),
+            "marginal_only_basis": "measured: the letter counts of the positions this run scored",
+        }
+    if "total_residues" not in train:
+        return {"marginal_only_accuracy": None, "marginal_only_basis": None}
+    return {
+        "marginal_only_accuracy": _marginal_only_accuracy(int(train["total_residues"])),
+        "marginal_only_basis": (
+            f"expected over {int(train['total_residues'])} residues of a uniform pool; this run recorded no "
+            f"letter counts"
+        ),
+    }
+
+
+@functools.lru_cache(maxsize=64)
+def _marginal_only_accuracy(n_residues: int, n_bins: int = 20) -> float:
+    """The accuracy reached by predicting one letter, knowing only the pool's realized composition.
+
+    A pool of independent uniform draws has a most frequent letter above `1 / n_bins` by sampling alone, so a
+    model that learned the letter marginal and nothing about any individual residue still beats `1 / n_bins`.
+    Measuring an argmax accuracy against `1 / n_bins` credits that sampling excess as stored content, and at
+    the sizes evaluated here the excess is the size of the effects being looked for.
+
+    Read over the distinct residues evaluated, not the scored predictions: re-masking one residue across draws
+    does not add an independent letter, so the scored count would understate the excess.
+    """
+    if n_residues <= 0:
+        raise ValueError("A marginal-only baseline needs at least one residue")
+    rng = np.random.default_rng(MARGINAL_BASELINE_SEED)
+    draws = rng.multinomial(int(n_residues), [1.0 / n_bins] * n_bins, size=MARGINAL_BASELINE_DRAWS)
+    return float((draws.max(axis=1) / float(n_residues)).mean())
+
+
 def _scored_fraction(receipts: Sequence[Mapping[str, Any]], objectives: Sequence[str]) -> dict[str, Any]:
     """`SCORED_FRACTION_PER_PASS` beside the fraction the receipts' own readouts scored, and the passes that
     equalizing scored residues puts to one autoregressive pass.
@@ -2902,6 +2961,7 @@ def _storage_against_scored_fraction(
             "readout_bits_per_res_below_uniform": float(point["H_ref"]) - float(point["H_t"]),
             "train_token_accuracy": float(train["token_accuracy"]) if "token_accuracy" in train else None,
             "chance_token_accuracy": 2.0 ** -float(point["H_ref"]),
+            **_marginal_only_baseline(train),
         }
     inversions = [
         [more, less]
@@ -3084,7 +3144,16 @@ def _supply_clock_reading(block: Mapping[str, Any]) -> list[str]:
         each = "; ".join(
             f"{o} scores {e['scored_fraction']:.3f} and holds {e['bits_per_param']:.4f} bits/param"
             + (
-                f" at training-set token accuracy {e['train_token_accuracy']:.4f} against {e['chance_token_accuracy']:.4f} by chance"
+                f" at training-set token accuracy {e['train_token_accuracy']:.4f} against "
+                f"{e['chance_token_accuracy']:.4f} by chance and {e['marginal_only_accuracy']:.4f} by predicting "
+                f"one letter ({e['marginal_only_basis']}), so it is "
+                + (
+                    f"{e['train_token_accuracy'] - e['marginal_only_accuracy']:+.6f} over the latter"
+                    if e["marginal_only_accuracy"] is not None
+                    else "unreadable without a baseline"
+                )
+                if e["train_token_accuracy"] is not None and e["marginal_only_accuracy"] is not None
+                else f" at training-set token accuracy {e['train_token_accuracy']:.4f} against {e['chance_token_accuracy']:.4f} by chance"
                 if e["train_token_accuracy"] is not None
                 else ""
             )
@@ -3644,13 +3713,26 @@ def load_asymptotic_supply(calibration_dirs: Sequence[Path | str]) -> dict[str, 
         if config_id not in records:
             continue
         record = records[config_id]
-        scale_id = _RANDOM_SUPPLY_TAG_RE.fullmatch(Path(record["source"]).stem)["scale_id"]
+        # A calibration drawn on a separately seeded pool is named with a trailing `_ds<seed>`, and a record
+        # drawn on a different pool is a different measurement, so the seed is carried to the reading rather
+        # than tolerated. `groupdict` keeps this working whether or not the shared pattern exposes the group.
+        stem = Path(record["source"]).stem
+        parsed = _RANDOM_SUPPLY_TAG_RE.fullmatch(stem)
+        if parsed is None:
+            raise ValueError(
+                f"{stem}: this reader cannot parse the random-supply artifact name, so neither its capacity "
+                f"nor the pool it was drawn on can be read; a calibration on a separately seeded pool carries "
+                f"a trailing _ds<seed>"
+            )
+        scale_id = parsed["scale_id"]
+        data_seed = parsed.groupdict().get("data_seed")
         counts = solve_prospective_config_architecture(config_id, scale_id, target_p_total=parse_nominal_params(scale_id)[1])[2]
         p_total = float(record["parameter_counts"]["n_params_total"])
         configurations[name] = {
             "source": record["source"],
             "complete": bool(record["complete"]),
             "scale_id": scale_id,
+            "data_seed": int(data_seed) if data_seed else None,
             "pool_tokens": int(record["d_rand_tokens"]),
             "epochs": int(record["epochs"]),
             **{axis: int(counts[axis]) for axis in SUPPLY_AXES},
@@ -3665,12 +3747,14 @@ def load_asymptotic_supply(calibration_dirs: Sequence[Path | str]) -> dict[str, 
         for axis in SUPPLY_AXES
         if common
     }
+    separately_seeded = {name: c["data_seed"] for name, c in configurations.items() if c["data_seed"] is not None}
     return {
         "H_ref": constants["H_ref"],
         "configurations": configurations,
         "epoch": int(common[-1]) if common else None,
         "asymptotic": bool(common) and all(c["complete"] for c in configurations.values()),
         "supply": supply,
+        "separately_seeded_pools": separately_seeded,
     }
 
 
@@ -4418,6 +4502,11 @@ def _supply_configuration_reading(name: str, block: Mapping[str, Any]) -> list[s
     else:
         total = asymptotic["supply"]["n_params_total"]
         state = "both calibrations finished" if asymptotic["asymptotic"] else "a calibration still running, so not yet an asymptote"
+        # A pool drawn on its own seed is a different pool, so the comparison is between two measurements and
+        # not two settings of one. Named here rather than left in the receipt.
+        seeded = asymptotic.get("separately_seeded_pools") or {}
+        if seeded:
+            state += "; " + ", ".join(f"{name} drawn on its own pool, data seed {s}" for name, s in sorted(seeded.items()))
         lines.append(
             f"  Asymptotic supply at epoch {asymptotic['epoch']} ({state}): {_supplies(total)} bits per total parameter"
             + (
