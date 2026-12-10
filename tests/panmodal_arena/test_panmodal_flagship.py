@@ -79,6 +79,7 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
     build_toy_arena_spec,
 )
 from src.infosd.panmodal_arena.flagship import (  # noqa: E402
+    OPERATOR_STOP_FILENAME,
     STAGE3_TRACK_A_SUMMARY_SCHEMA,
     STAGE3_TRACK_B_SUMMARY_SCHEMA,
     WSD_OPERATOR_TRIGGER_FILENAME,
@@ -1626,8 +1627,28 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
         stop_after_steps=3,
     )
     assert p1["status"] == "paused"
+    assert p1["pause_reason"] == "stop_after_steps"
     assert p1["cooldown_start_realized_tokens"] is None
     assert not paths_trig_a.fork_checkpoint_path.exists()
+
+    # 1b) The operator stop file pauses after exactly one more step, seals `ckpt_latest.pt` and is consumed
+    stop_p = trig_out_dir / OPERATOR_STOP_FILENAME
+    stop_p.write_text(json.dumps({"reason": "operator pause"}), encoding="utf-8")
+    p1b = run_stage3_panmodal_flagship(
+        cfg_trig_a,
+        output_dir=trig_out_dir,
+        megacorpus_root=mega_root,
+        natural_bundle_dir=bundle_dir,
+        ctx=ctx,
+    )
+    assert p1b["status"] == "paused" and p1b["pause_reason"] == "operator_stop_file"
+    assert p1b["global_step"] == p1["global_step"] + 1
+    assert not stop_p.exists()
+    resumed_ck = torch.load(paths_trig_a.latest_checkpoint_path, map_location="cpu", weights_only=False)
+    assert int(resumed_ck["realized_tokens_seen"]) == p1b["realized_tokens_seen"]
+    hb_p1b = json.loads(paths_trig_a.live_heartbeat_path.read_text(encoding="utf-8"))
+    assert hb_p1b["realized_tokens_seen"] == p1b["realized_tokens_seen"]
+    assert hb_p1b["realized_tokens_per_sec"] > 0.0 and hb_p1b["rank0_cuda_max_allocated_gib"] is None
 
     # 2) Strip all new checkpoint fields from `ckpt_latest.pt` to prove backward-compatible legacy checkpoint resume!
     legacy_ckpt = torch.load(paths_trig_a.latest_checkpoint_path, map_location="cpu", weights_only=False)

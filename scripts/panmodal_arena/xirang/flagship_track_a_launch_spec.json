@@ -1,0 +1,27 @@
+{
+  "nnodes": 7,
+  "master_port": 29500,
+  "track": "track_a_zero_leakage",
+  "run_dir": "s3_5_panmodal_flagship/flagship_track_a_1000m",
+  "index_dir": "<SEALED_INDEX_DIR>",
+  "shard_root": "s3_5_panmodal_megacorpus",
+  "eval_bundle_tar": "s3_5_panmodal_megacorpus/_staging/step2_bundle.tar.gz",
+  "sizing_json": "<SIZING_JSON>",
+  "pydeps_tar": "_bundles/pydeps_cp311.tar",
+  "ibverbs_tar": "_bundles/ibverbs_focal.tar",
+  "sync_exclude_globs": [],
+  "trainer_args": [
+    "--arch-family", "isd_champion_moe_attnres_se3", "--scale-tier", "1000m_iso_active",
+    "--run-id", "flagship_track_a_zero_leakage_1000m",
+    "--use-sequence-packing", "--pack-max-tokens", "2048", "--micro-batch-size", "2",
+    "--target-global-real-tokens", "1048576", "--struct-batch-ratio", "0.20",
+    "--open-ended-wsd-plateau", "--total-tokens", "<SAFETY_CEILING_TOKENS>",
+    "--warmup-tokens", "<WARMUP_TOKENS>", "--cooldown-tokens", "<COOLDOWN_TOKENS>",
+    "--online-slope-threshold", "<SLOPE_THRESHOLD_BITS_PER_RES_PER_EPOCH>", "--online-slope-patience", "2",
+    "--online-slope-min-tokens", "<MIN_TOKENS_BEFORE_SLOPE_STOP>",
+    "--milestone-checkpoint-every-tokens", "<MILESTONE_INTERVAL_TOKENS>", "--max-retained-milestone-checkpoints", "4",
+    "--eval-every-steps", "1000", "--checkpoint-interval-sec", "2100",
+    "--milestone-async-eval-cmd",
+    "python3 scripts/panmodal_arena/eval_flagship_milestone.py request --checkpoint-path {ckpt_path} --output-dir {output_dir} --milestones-dir {milestones_dir} --run-id {run_id} --track {track} --milestone-stem {milestone_stem} --realized-tokens {realized_tokens} --global-step {global_step}"
+  ]
+}

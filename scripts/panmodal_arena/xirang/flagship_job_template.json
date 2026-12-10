@@ -1,0 +1,25 @@
+{
+  "projectId": "0ce30509a8d1455e93590648f0eb1dd9",
+  "queueId": 81150,
+  "regionId": 187,
+  "regionName": "sc-neijiang-1",
+  "trainingMode": "PyTorch",
+  "name": "<set by launch_flagship_job.py>",
+  "description": "<set by launch_flagship_job.py>",
+  "nodeConfigs": [
+    {
+      "cpu": 96,
+      "gpu": 8,
+      "gpuModel": "NVIDIA-A100-SXM4-80GB-InfiniBand",
+      "imageAddress": "ehub.ctcdn.cn/esx-batchcom/jupyter-pytorch2.6.0-cuda12.4:latest",
+      "instanceCount": 0,
+      "memory": 960,
+      "nodeRole": "Worker",
+      "specId": 3241,
+      "specType": "GPU",
+      "startCommand": "<rendered by launch_flagship_job.py at submission>"
+    }
+  ],
+  "storageConfigs": [],
+  "envConfigs": {}
+}

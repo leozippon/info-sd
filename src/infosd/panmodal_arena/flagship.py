@@ -109,6 +109,7 @@ TRACK_A_SUMMARY_FILENAME: str = "s3_5_track_a_zero_leakage_flagship_summary.json
 TRACK_B_SUMMARY_FILENAME: str = "s3_5_track_b_open_comparable_flagship_summary.json"
 STAGE3_LATEST_CHECKPOINT_FILENAME: str = "ckpt_latest.pt"
 WSD_OPERATOR_TRIGGER_FILENAME: str = "trigger_wsd_bifurcation.json"
+OPERATOR_STOP_FILENAME: str = "stop_and_checkpoint.json"
 STAGE3_PREEMPT_EXIT_CODE: int = 143
 
 
@@ -1054,7 +1055,9 @@ def execute_stage3_flagship_run(
             raise RuntimeError(
                 f"Corrupt or unsealed rolling checkpoint {paths.latest_checkpoint_path} (.sha256 mismatch)"
             )
-        ckpt = torch.load(paths.latest_checkpoint_path, map_location=ctx.device, weights_only=False)
+        # Memory-map on CPU: `load_state_dict` copies into the live GPU tensors, so mapping the checkpoint onto
+        # the GPU would pin a second full model+optimizer copy (~34 GB at 1000m_iso_active) for the whole run.
+        ckpt = torch.load(paths.latest_checkpoint_path, map_location="cpu", weights_only=False, mmap=True)
         if not isinstance(ckpt, dict) or ckpt.get("schema") != STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA:
             raise RuntimeError(f"Invalid checkpoint schema in {paths.latest_checkpoint_path}")
         if ckpt.get("track") != config.track:
@@ -1144,13 +1147,14 @@ def execute_stage3_flagship_run(
             last_saved_ms_bucket = int(
                 ckpt.get("last_saved_milestone_bucket", int(realized_tokens_seen) // ms_tok_interval)
             )
+        del ckpt
         resumed_from_latest = True
 
     if not resumed_from_latest and init_from_steady_checkpoint is not None:
         steady_p = Path(init_from_steady_checkpoint)
         if not _is_verified_file_with_sha256(steady_p):
             raise RuntimeError(f"Missing or unverified steady-state checkpoint (.sha256 required): {steady_p}")
-        steady_ckpt = torch.load(steady_p, map_location=ctx.device, weights_only=False)
+        steady_ckpt = torch.load(steady_p, map_location="cpu", weights_only=False, mmap=True)
         if not isinstance(steady_ckpt, dict) or steady_ckpt.get("schema") != STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA:
             raise RuntimeError(f"Invalid Stage-3 checkpoint schema in {steady_p}")
         raw_model.load_state_dict(steady_ckpt["model_state_dict"], strict=True)
@@ -1216,6 +1220,7 @@ def execute_stage3_flagship_run(
             "resumed_global_step": int(global_step),
             "resumed_realized_tokens_seen": int(realized_tokens_seen),
         }
+        del steady_ckpt
 
     if (
         not resumed_from_latest
@@ -1229,7 +1234,7 @@ def execute_stage3_flagship_run(
         )
         fork_payload, b_entry_cursor = load_verified_wsd_bifurcation_fork_checkpoint(
             resolved_fork_p,
-            map_location=str(ctx.device),
+            map_location="cpu",
         )
         fork_meta = fork_payload["wsd_bifurcation"]
         recorded_bif_step = int(fork_meta["bifurcation_step"])
@@ -1277,6 +1282,20 @@ def execute_stage3_flagship_run(
             "lr_multiplier_at_bifurcation": recorded_lr_mult,
             "track_b_entry_cursor": b_entry_cursor.to_dict(),
         }
+        del fork_payload
+
+    if ctx.is_distributed:
+        # Each rank restores from its own output root (rank 0 alone writes checkpoints): fail fast when the ranks do
+        # not start from one state, e.g. a node lacking `ckpt_latest.pt`, instead of hanging in mismatched collectives
+        start_t = torch.tensor([int(global_step), int(realized_tokens_seen)], dtype=torch.int64, device=ctx.device)
+        lo_t, hi_t = start_t.clone(), start_t.clone()
+        dist.all_reduce(lo_t, op=dist.ReduceOp.MIN)
+        dist.all_reduce(hi_t, op=dist.ReduceOp.MAX)
+        if not torch.equal(lo_t, hi_t):
+            raise RuntimeError(
+                f"Ranks start from different (global_step, realized_tokens_seen): min {lo_t.tolist()}, max "
+                f"{hi_t.tolist()}; every node needs the same {paths.latest_checkpoint_path.name} before launch"
+            )
 
     if resumed_from_latest and isinstance(s_state, Mapping) and "steps_per_sampler_epoch" in s_state:
         sampler_steps_override: int | None = max(1, int(s_state["steps_per_sampler_epoch"]))
@@ -1322,7 +1341,20 @@ def execute_stage3_flagship_run(
     )
 
     if ctx.is_distributed:
-        ddp_kwargs: dict[str, Any] = {"find_unused_parameters": False}
+        # Bucket-view gradients: without it DDP keeps a second fp32 gradient copy (~11 GiB at 1000m_iso_active).
+        # Gradients defined at wrap time are adopted as bucket views, so the first step's `no_sync` micro-steps
+        # (beside a resumed optimizer state) accumulate in place instead of allocating that copy transiently.
+        for p in raw_model.parameters():
+            if p.requires_grad and p.grad is None:
+                p.grad = torch.zeros_like(p)
+        # No buffer broadcast: the buffers are deterministic tables (RoPE cos/sin, RBF grids) that packed rows wider
+        # than `max_seq_len` grow rank-locally to rank-dependent widths (128-aligned), so a broadcast could mismatch;
+        # `router_bias` (aux-loss-free MoE only) is kept identical by `step_moe_router_biases` all-reducing its counts
+        ddp_kwargs: dict[str, Any] = {
+            "find_unused_parameters": False,
+            "gradient_as_bucket_view": True,
+            "broadcast_buffers": False,
+        }
         if ctx.device.type == "cuda":
             ddp_kwargs["device_ids"] = [ctx.local_rank]
             ddp_kwargs["output_device"] = ctx.local_rank
@@ -1439,16 +1471,29 @@ def execute_stage3_flagship_run(
     last_lr_mult = 1.0
     in_step_mutation = False
     sigterm_pending = False
+    hb_rate_anchor = (time.monotonic(), int(realized_tokens_seen), int(global_step))
+    hb_rates: tuple[float | None, float | None] = (None, None)
 
     def _elapsed_total_wall() -> float:
         return float(prior_wall_sec + (time.perf_counter() - t_invoc_start))
 
     def _write_live_heartbeat(phase_name: str) -> None:
-        nonlocal last_heartbeat_t
+        nonlocal last_heartbeat_t, hb_rate_anchor, hb_rates
         if ctx.rank != 0:
             return
         cur_c = _current_cursor()
         realized_ep = float(realized_tokens_seen) / float(active_corpus_tokens)
+        # Wall-clock rates over the window since the last heartbeat that saw new steps (eval/checkpoint stalls
+        # included); a heartbeat without new steps (e.g. at a pause) repeats the previous window's rates
+        prev_t, prev_tokens, prev_step = hb_rate_anchor
+        if int(global_step) > prev_step:
+            now_t = time.monotonic()
+            dt_hb = max(1e-9, now_t - prev_t)
+            hb_rates = (
+                round(float(int(realized_tokens_seen) - prev_tokens) / dt_hb, 1),
+                round(float(int(global_step) - prev_step) / dt_hb, 5),
+            )
+            hb_rate_anchor = (now_t, int(realized_tokens_seen), int(global_step))
         hb = {
             "run_id": config.run_id,
             "track": config.track,
@@ -1476,6 +1521,14 @@ def execute_stage3_flagship_run(
             "last_train_loss": round(float(last_step_loss), 5),
             "max_delta_cal_observed": round(float(max_delta_cal_observed), 6),
             "guardrail_violated": bool(max_delta_cal_observed > ONLINE_DELTA_CAL_GUARDRAIL),
+            "realized_tokens_per_sec": hb_rates[0],
+            "steps_per_sec": hb_rates[1],
+            "rank0_cuda_max_allocated_gib": (
+                round(torch.cuda.max_memory_allocated(ctx.device) / 2**30, 3) if ctx.device.type == "cuda" else None
+            ),
+            "rank0_cuda_max_reserved_gib": (
+                round(torch.cuda.max_memory_reserved(ctx.device) / 2**30, 3) if ctx.device.type == "cuda" else None
+            ),
             "data_stream_cursor": cur_c.to_dict(),
             "updated_utc": _now_utc_iso(),
         }
@@ -1723,7 +1776,9 @@ def execute_stage3_flagship_run(
                     two_stage_mlm_fraction=config.two_stage_mlm_fraction,
                 )
 
-            optimizer.zero_grad(set_to_none=True)
+            # Zero in place so gradients stay DDP bucket views: freeing them would make the `no_sync` micro-steps
+            # allocate a fresh fp32 gradient set beside the buckets (every parameter receives a gradient each step)
+            optimizer.zero_grad(set_to_none=False)
             accum_loss_val = 0.0
             n_micro = len(micro_batches_cpu)
 
@@ -2065,20 +2120,21 @@ def execute_stage3_flagship_run(
                     if sigterm_pending:
                         raise SystemExit(STAGE3_PREEMPT_EXIT_CODE)
 
-            # Periodic step & 35-minute wall-clock Spot checkpointing + live heartbeat
+            # Periodic step & 35-minute wall-clock Spot checkpointing + live heartbeat; rank 0's operator stop file
+            # (flag 2) pauses every rank after sealing `ckpt_latest.pt`, since a container stop cannot wait for it
             now_mono = time.monotonic()
             need_step_ckpt = (completed_branch_steps % int(config.checkpoint_every_steps)) == 0
             need_time_ckpt_local = (now_mono - last_ckpt_t) >= float(config.checkpoint_interval_sec)
+            stop_file_p = paths.output_root / OPERATOR_STOP_FILENAME
+            ckpt_flag = 0
+            if ctx.rank == 0:
+                ckpt_flag = 2 if stop_file_p.is_file() else int(bool(need_step_ckpt or need_time_ckpt_local))
             if ctx.is_distributed:
-                flag_t = torch.tensor(
-                    [1 if (ctx.rank == 0 and (need_step_ckpt or need_time_ckpt_local)) else 0],
-                    dtype=torch.int64,
-                    device=ctx.device,
-                )
+                flag_t = torch.tensor([ckpt_flag], dtype=torch.int64, device=ctx.device)
                 dist.broadcast(flag_t, src=0)
-                should_save_ckpt = bool(flag_t.item() > 0)
-            else:
-                should_save_ckpt = bool(need_step_ckpt or need_time_ckpt_local)
+                ckpt_flag = int(flag_t.item())
+            should_save_ckpt = ckpt_flag == 1
+            operator_stop = ckpt_flag == 2
 
             if should_save_ckpt and not (nat_bundle is not None and is_eval_step):
                 in_step_mutation = True
@@ -2094,15 +2150,14 @@ def execute_stage3_flagship_run(
             if (now_mono - last_heartbeat_t) >= float(config.heartbeat_interval_sec):
                 _write_live_heartbeat(phase)
 
-            if (
-                stop_after_steps is not None
-                and steps_executed_this_call >= int(stop_after_steps)
-                and not _training_budget_satisfied()
-            ):
+            stop_after_reached = stop_after_steps is not None and steps_executed_this_call >= int(stop_after_steps)
+            if (operator_stop or stop_after_reached) and not _training_budget_satisfied():
                 in_step_mutation = True
                 try:
                     _save_rolling_latest_ckpt()
                     _write_live_heartbeat(phase)
+                    if ctx.rank == 0:
+                        stop_file_p.unlink(missing_ok=True)
                 finally:
                     in_step_mutation = False
                 if ctx.is_distributed:
@@ -2110,6 +2165,7 @@ def execute_stage3_flagship_run(
                 paused_doc = {
                     "schema": expected_summary_schema,
                     "status": "paused",
+                    "pause_reason": "operator_stop_file" if operator_stop else "stop_after_steps",
                     "run_id": config.run_id,
                     "track": config.track,
                     "global_step": int(global_step),
@@ -2242,6 +2298,7 @@ __all__ = [
     "Stage3FlagshipPaths",
     "TRACK_A_SUMMARY_FILENAME",
     "TRACK_B_SUMMARY_FILENAME",
+    "OPERATOR_STOP_FILENAME",
     "TRACK_B_BRANCH_MODES",
     "WSD_OPERATOR_TRIGGER_FILENAME",
     "evaluate_stage3_realized_token_lr_multiplier",

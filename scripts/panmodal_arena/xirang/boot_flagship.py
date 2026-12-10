@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Xirang GPU-node boot for the multi-node flagship trainer (`run_panmodal_flagship.py`).
+
+Xirang GPU pods mount no shared storage: every input and output moves through the authenticated HTTP file hub that
+serves `/home/dataset-assist-0/liuzipeng` from the lightweight dev machine (`/file/<rel>` GET/PUT, `/tar_exact/<dir>`).
+The job's start command (rendered by `launch_flagship_job.py`) downloads the code bundle, puts `INFOSD_HUB_URL`,
+`INFOSD_HUB_TOKEN` and `INFOSD_LAUNCH_SPEC` into the environment and executes this file; the secrets stay in that
+environment, are stripped from the trainer's environment, and are never written to disk or logs.
+
+Per node, the boot:
+  1. reads the launch spec JSON (no secrets) from the hub;
+  2. stages Python deps, InfiniBand user-space libraries, the corpus index + its shards, the evaluation bundle, the
+     sizing JSON and, when `<run_dir>/checkpoints/<track>/ckpt_latest.pt` is sealed on shared storage, the resume
+     checkpoint into `/dev/shm`; node 0 pulls from the hub and relays its staged tree to the other nodes;
+  3. streams outputs back to `<run_dir>` (node 0: the whole output tree minus `sync_exclude_globs`; other nodes:
+     their own logs), appends per-node GPU/host telemetry, and materializes operator control files placed under
+     `<run_dir>/control/` (`trigger_wsd_bifurcation.json`, `stop_and_checkpoint.json`) into the trainer output root;
+  4. launches `torchrun` across all nodes and exits with the trainer's return code after a final sync.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import fnmatch
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+SHM_ROOT = Path("/dev/shm/infosd_flagship")
+REPO_DIR = SHM_ROOT / "repo"
+CONTROL_FILENAMES = ("trigger_wsd_bifurcation.json", "stop_and_checkpoint.json")
+APPLIED_CONTROL_FILENAME = "applied.json"
+DEFAULT_INDEX_FILENAME = "track_a_zero_leakage_index.json"
+RELAY_PORT = 18779
+LOOP_INTERVAL_SEC = 30.0
+CHUNK = 8 * 1024 * 1024
+
+
+def log(msg: str) -> None:
+    print(f"[flagship-boot {time.strftime('%Y-%m-%dT%H:%M:%S')}] {msg}", flush=True)
+
+
+class Hub:
+    """Minimal client for the shared-storage file hub; the token is only ever sent as a request header."""
+
+    def __init__(self, url: str, token: str) -> None:
+        self.url = url.rstrip("/")
+        self._hdr = {"X-Arena-Token": token}
+
+    def _open(self, path: str, timeout: float = 600.0):
+        return urllib.request.urlopen(urllib.request.Request(f"{self.url}{path}", headers=self._hdr), timeout=timeout)
+
+    def read_bytes(self, rel: str) -> bytes | None:
+        try:
+            with self._open(f"/file/{rel}", timeout=60.0) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise
+
+    def download(self, rel: str, dest: Path) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f".{dest.name}.part")
+        with self._open(f"/file/{rel}") as resp, tmp.open("wb") as fh:
+            shutil.copyfileobj(resp, fh, CHUNK)
+        os.replace(tmp, dest)
+
+    def untar_file(self, rel: str, dest: Path) -> None:
+        dest.mkdir(parents=True, exist_ok=True)
+        with self._open(f"/file/{rel}") as resp, tarfile.open(fileobj=resp, mode="r|*") as tf:
+            tf.extractall(dest)
+
+    def untar_dir(self, rel: str, dest: Path) -> None:
+        dest.mkdir(parents=True, exist_ok=True)
+        with self._open(f"/tar_exact/{rel}") as resp, tarfile.open(fileobj=resp, mode="r|") as tf:
+            tf.extractall(dest)
+
+    def upload(self, rel: str, body, size: int) -> None:
+        req = urllib.request.Request(
+            f"{self.url}/file/{rel}", data=body, method="PUT", headers={**self._hdr, "Content-Length": str(size)}
+        )
+        with urllib.request.urlopen(req, timeout=7200) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"upload of {rel} returned HTTP {resp.status}")
+
+
+def stage_from_hub(hub: Hub, spec: dict) -> None:
+    """Node 0: pull the index, its shards, the eval bundle, the sizing JSON and any resume checkpoint from the hub."""
+    t0 = time.monotonic()
+    mc = SHM_ROOT / "mc"
+    hub.untar_dir(spec["index_dir"], mc / "indices")
+    index_doc = json.loads((mc / "indices" / spec.get("index_file", DEFAULT_INDEX_FILENAME)).read_text("utf-8"))
+    rels = [str(e["rel_path"]) for e in list(index_doc["seq_shards"]) + list(index_doc["struct3d_shards"])]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda r: hub.untar_dir(f"{spec['shard_root']}/{r}", mc / r), rels))
+    log(f"staged index + {len(rels)} shards in {time.monotonic() - t0:.0f}s")
+    if spec.get("eval_bundle_tar"):
+        hub.untar_file(spec["eval_bundle_tar"], SHM_ROOT / "eval_bundle")
+    for suffix in ("", ".sha256"):
+        hub.download(f"{spec['sizing_json']}{suffix}", SHM_ROOT / f"sizing.json{suffix}")
+    ckpt_rel = f"{spec['run_dir']}/checkpoints/{spec['track']}/ckpt_latest.pt"
+    if hub.read_bytes(f"{ckpt_rel}.sha256") is not None:
+        t1 = time.monotonic()
+        local_ckpt = SHM_ROOT / "out" / "checkpoints" / spec["track"] / "ckpt_latest.pt"
+        hub.download(ckpt_rel, local_ckpt)
+        hub.download(f"{ckpt_rel}.sha256", Path(f"{local_ckpt}.sha256"))
+        log(f"hydrated resume checkpoint ({local_ckpt.stat().st_size / 2**30:.1f} GiB) in {time.monotonic() - t1:.0f}s")
+    log(f"node-0 staging complete in {time.monotonic() - t0:.0f}s")
+
+
+class _RelayHandler(http.server.BaseHTTPRequestHandler):
+    """Node-0 relay: streams the staged inputs (+ resume checkpoint) to peers and records which peers finished."""
+
+    staged_peers: set[int] = set()
+
+    def log_message(self, fmt: str, *args) -> None:  # noqa: ARG002
+        return
+
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path.startswith("/staged/"):
+            _RelayHandler.staged_peers.add(int(path.rsplit("/", 1)[1]))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path != "/tar":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-tar")
+        self.end_headers()
+        members = [
+            m for m in ("mc", "eval_bundle", "sizing.json", "sizing.json.sha256", "out/checkpoints")
+            if (SHM_ROOT / m).exists()
+        ]
+        proc = subprocess.Popen(["tar", "-cf", "-", "-C", str(SHM_ROOT), *members], stdout=subprocess.PIPE)
+        assert proc.stdout is not None
+        shutil.copyfileobj(proc.stdout, self.wfile, CHUNK)
+        proc.wait()
+
+
+def stage_from_peer(master_addr: str, node_rank: int) -> None:
+    """Nodes 1..N-1: wait for node 0's relay, then copy its staged tree over the pod network."""
+    t0 = time.monotonic()
+    url = f"http://{master_addr}:{RELAY_PORT}"
+    while True:
+        try:
+            with urllib.request.urlopen(f"{url}/tar", timeout=3600) as resp, tarfile.open(fileobj=resp, mode="r|") as tf:
+                tf.extractall(SHM_ROOT)
+            break
+        except (urllib.error.URLError, OSError):
+            if time.monotonic() - t0 > 4 * 3600:
+                raise
+            time.sleep(10)
+    urllib.request.urlopen(f"{url}/staged/{node_rank}", timeout=60).read()
+    log(f"node-{node_rank} relay staging complete in {time.monotonic() - t0:.0f}s")
+
+
+def _upload_file(hub: Hub, path: Path, rel: str) -> tuple[int, int] | None:
+    """Upload `path` (and its `.sha256` sidecar as a consistent pair); return the uploaded (mtime_ns, size) or None."""
+    st = path.stat()
+    side = Path(f"{path}.sha256")
+    side_bytes = None
+    if side.is_file():
+        if side.stat().st_mtime_ns < st.st_mtime_ns:
+            return None  # payload replaced, sidecar not yet rewritten: retry next pass
+        side_bytes = side.read_bytes()
+    with path.open("rb") as fh:
+        if os.fstat(fh.fileno()).st_ino != st.st_ino:
+            return None
+        t0 = time.monotonic()
+        hub.upload(rel, fh, st.st_size)
+        dt = time.monotonic() - t0
+    if side_bytes is not None:
+        hub.upload(f"{rel}.sha256", side_bytes, len(side_bytes))
+    if st.st_size > 2**30:
+        log(f"synced {path.name} ({st.st_size / 2**30:.2f} GiB) in {dt:.0f}s ({st.st_size / 2**20 / max(dt, 1e-9):.0f} MiB/s)")
+    return (st.st_mtime_ns, st.st_size)
+
+
+def sync_pass(hub: Hub, out_dir: Path, remote_prefix: str, include: str, exclude: list[str],
+              seen: dict[str, tuple[int, int]]) -> None:
+    """Upload new or changed files matching `include` (minus `exclude`), each payload with its `.sha256` sidecar."""
+    for p in sorted(out_dir.rglob("*")):
+        if not p.is_file() or p.name.startswith(".") or ".tmp" in p.name:
+            continue
+        if p.name.endswith(".sha256") and p.with_suffix("").is_file():
+            continue  # uploaded with its payload
+        rel = p.relative_to(out_dir).as_posix()
+        if not fnmatch.fnmatch(rel, include) or any(fnmatch.fnmatch(rel, pat) for pat in exclude):
+            continue
+        try:
+            st = p.stat()
+            if seen.get(rel) == (st.st_mtime_ns, st.st_size):
+                continue
+            sig = _upload_file(hub, p, f"{remote_prefix}/{rel}")
+            if sig is not None:
+                seen[rel] = sig
+        except (OSError, urllib.error.URLError, RuntimeError) as exc:
+            log(f"sync warning for {rel}: {exc}")
+
+
+def control_pass(hub: Hub, remote_control_dir: str, out_dir: Path, applied: dict[str, str]) -> None:
+    """Materialize each operator control file once per distinct content (the trainer consumes the stop file).
+
+    The applied digests persist in `<control>/applied.json`, so a stop file left on shared storage (the hub cannot
+    delete) is not applied again by the next launch of the same run directory."""
+    for name in CONTROL_FILENAMES:
+        try:
+            body = hub.read_bytes(f"{remote_control_dir}/{name}")
+        except (OSError, urllib.error.URLError) as exc:
+            log(f"control poll warning for {name}: {exc}")
+            continue
+        if body is None:
+            continue
+        digest = hashlib.sha256(body).hexdigest()
+        if applied.get(name) == digest:
+            continue
+        tmp = out_dir / f".{name}.part"
+        tmp.write_bytes(body)
+        os.replace(tmp, out_dir / name)
+        applied[name] = digest
+        record = json.dumps(applied, sort_keys=True).encode()
+        hub.upload(f"{remote_control_dir}/{APPLIED_CONTROL_FILENAME}", record, len(record))
+        log(f"materialized operator control file {name}")
+
+
+def telemetry_line(node_rank: int) -> dict:
+    q = subprocess.run(
+        ["nvidia-smi", "--query-gpu=memory.used,utilization.gpu", "--format=csv,noheader,nounits"],
+        capture_output=True, text=True, check=False,
+    )
+    gpus = [[int(x) for x in line.split(",")] for line in q.stdout.strip().splitlines() if line.strip()]
+    mem = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        k, v = line.split(":", 1)
+        if k in ("MemTotal", "MemAvailable", "Shmem"):
+            mem[f"{k}_gib"] = round(int(v.split()[0]) / 2**20, 1)
+    return {
+        "t": round(time.time(), 1),
+        "node": node_rank,
+        "gpu_mem_used_mib": [g[0] for g in gpus],
+        "gpu_util_pct": [g[1] for g in gpus],
+        **mem,
+        "loadavg_1m": os.getloadavg()[0],
+    }
+
+
+def ib_environment(ib_root: Path, hca: str) -> dict[str, str]:
+    lib = ib_root / "usr/lib/x86_64-linux-gnu"
+    return {
+        "LD_LIBRARY_PATH": ":".join(p for p in (str(lib), f"{lib}/libibverbs", os.environ.get("LD_LIBRARY_PATH")) if p),
+        "LD_PRELOAD": f"{lib}/libibverbs.so.1:{lib}/libibverbs/libmlx5-rdmav25.so",
+        "NCCL_IB_DISABLE": "0",
+        "NCCL_IB_HCA": hca,
+    }
+
+
+class NodeContext:
+    """One node's staged inputs, topology, trainer environment, and background telemetry/control/sync threads."""
+
+    def __init__(self) -> None:
+        self.hub = Hub(os.environ["INFOSD_HUB_URL"], os.environ["INFOSD_HUB_TOKEN"])
+        spec_bytes = self.hub.read_bytes(os.environ["INFOSD_LAUNCH_SPEC"])
+        if spec_bytes is None:
+            raise FileNotFoundError(f"launch spec {os.environ['INFOSD_LAUNCH_SPEC']} not found on the hub")
+        self.spec = json.loads(spec_bytes)
+        self.node_rank = int(os.environ.get("RANK") or os.environ.get("PET_NODE_RANK") or 0)
+        self.nnodes = int(self.spec["nnodes"])
+        self.master_addr = os.environ.get("MASTER_ADDR") or os.environ.get("PET_MASTER_ADDR") or "127.0.0.1"
+        self.master_port = int(self.spec.get("master_port", 29500))
+        self.out_dir = SHM_ROOT / "out"
+        for sub in ("logs", "runs", "live", "milestones", "checkpoints"):
+            (self.out_dir / sub).mkdir(parents=True, exist_ok=True)
+        (SHM_ROOT / "tmp").mkdir(exist_ok=True)
+        self.log_path = self.out_dir / "logs" / f"node{self.node_rank}_train.log"
+        self.stop = threading.Event()
+        self.threads: list[threading.Thread] = []
+        self.env: dict[str, str] = {}
+
+    def stage(self) -> None:
+        spec, hub = self.spec, self.hub
+        hub.untar_file(spec.get("pydeps_tar", "_bundles/pydeps_cp311.tar"), SHM_ROOT / "deps")
+        hub.untar_file(spec.get("ibverbs_tar", "_bundles/ibverbs_focal.tar"), SHM_ROOT / "ib")
+        if self.node_rank == 0:
+            stage_from_hub(hub, spec)
+            server = http.server.ThreadingHTTPServer(("0.0.0.0", RELAY_PORT), _RelayHandler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            while len(_RelayHandler.staged_peers) < self.nnodes - 1:
+                time.sleep(5)
+            log(f"all {self.nnodes - 1} peer node(s) staged from the relay")
+        else:
+            stage_from_peer(self.master_addr, self.node_rank)
+        self.env = {
+            "PYTHONPATH": f"{REPO_DIR}:{SHM_ROOT / 'deps'}",
+            "PYTHONUNBUFFERED": "1",
+            "OMP_NUM_THREADS": str(spec.get("omp_threads", 6)),
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "TORCH_NCCL_ASYNC_ERROR_HANDLING": "1",
+            "TMPDIR": str(SHM_ROOT / "tmp"),
+            "NCCL_DEBUG": "INFO",
+            "NCCL_DEBUG_SUBSYS": "INIT,NET",
+            "NCCL_DEBUG_FILE": str(self.out_dir / "logs" / f"node{self.node_rank}_nccl.%p.log"),
+            **ib_environment(SHM_ROOT / "ib", spec.get("nccl_ib_hca", "mlx5_0,mlx5_1,mlx5_2,mlx5_7")),
+        }
+        self._start_background()
+
+    def _start_background(self) -> None:
+        remote = self.spec["run_dir"]
+        # Node 0 owns every trainer output (rank 0 writes them all); each node also owns its `logs/node<r>_*` files
+        include = "*" if self.node_rank == 0 else f"logs/node{self.node_rank}_*"
+        exclude = [*CONTROL_FILENAMES, *(f"logs/node{r}_*" for r in range(1, 64))] if self.node_rank == 0 else []
+        exclude += list(self.spec.get("sync_exclude_globs") or [])
+        seen: dict[str, tuple[int, int]] = {}
+        applied: dict[str, str] = json.loads(self.hub.read_bytes(f"{remote}/control/{APPLIED_CONTROL_FILENAME}") or b"{}")
+        telem_path = self.out_dir / "logs" / f"node{self.node_rank}_telemetry.jsonl"
+
+        def monitor_loop() -> None:
+            while not self.stop.is_set():
+                with telem_path.open("a") as fh:
+                    fh.write(json.dumps(telemetry_line(self.node_rank)) + "\n")
+                if self.node_rank == 0:
+                    control_pass(self.hub, f"{remote}/control", self.out_dir, applied)
+                self.stop.wait(LOOP_INTERVAL_SEC)
+
+        def sync_loop() -> None:
+            while not self.stop.is_set():
+                sync_pass(self.hub, self.out_dir, remote, include, exclude, seen)
+                self.stop.wait(LOOP_INTERVAL_SEC)
+            sync_pass(self.hub, self.out_dir, remote, include, exclude, seen)
+
+        log(f"syncing outputs matching {include!r} to {remote} (extra excludes: {self.spec.get('sync_exclude_globs')})")
+        for fn in (monitor_loop, sync_loop):
+            th = threading.Thread(target=fn, name=fn.__name__, daemon=True)
+            th.start()
+            self.threads.append(th)
+
+    def base_trainer_args(self) -> list[str]:
+        args = [
+            "--track", self.spec["track"],
+            "--sizing-json", str(SHM_ROOT / "sizing.json"),
+            "--megacorpus-root", str(SHM_ROOT / "mc"),
+            "--index-dir", str(SHM_ROOT / "mc" / "indices"),
+            "--output-dir", str(self.out_dir),
+        ]
+        if self.spec.get("eval_bundle_tar"):
+            args += ["--natural-bundle-dir", str(SHM_ROOT / "eval_bundle")]
+        return args + list(self.spec.get("trainer_args") or [])
+
+    def torchrun(self, script: Path, script_args: list[str], *, port_offset: int = 0) -> int:
+        """Run one multi-node torchrun invocation, teeing output to this node's log; SIGTERM is forwarded."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("PET_", "INFOSD_HUB_"))}
+        for k in ("WORLD_SIZE", "RANK", "LOCAL_RANK", "LOCAL_WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT",
+                  "GROUP_RANK", "ROLE_RANK", "ROLE_WORLD_SIZE"):
+            env.pop(k, None)
+        env.update(self.env)
+        cmd = [
+            sys.executable, "-m", "torch.distributed.run",
+            f"--nnodes={self.nnodes}", f"--node_rank={self.node_rank}", "--nproc_per_node=gpu",
+            f"--master_addr={self.master_addr}", f"--master_port={self.master_port + port_offset}",
+            str(script), *script_args,
+        ]
+        log(f"torchrun {script.name} nnodes={self.nnodes} node_rank={self.node_rank} args={' '.join(script_args)}")
+        with self.log_path.open("ab") as fh:
+            proc = subprocess.Popen(cmd, cwd=str(REPO_DIR), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            prev = signal.signal(signal.SIGTERM, lambda *_: proc.send_signal(signal.SIGTERM))
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                fh.write(line)
+                fh.flush()
+                sys.stdout.buffer.write(line)
+                sys.stdout.flush()
+            rc = proc.wait()
+            signal.signal(signal.SIGTERM, prev)
+        log(f"torchrun {script.name} exited rc={rc}")
+        return rc
+
+    def train(self, extra_args: list[str] | None = None, *, port_offset: int = 0) -> int:
+        script = REPO_DIR / "scripts/panmodal_arena/run_panmodal_flagship.py"
+        return self.torchrun(script, self.base_trainer_args() + list(extra_args or []), port_offset=port_offset)
+
+    def finish(self) -> None:
+        self.stop.set()
+        for th in self.threads:
+            th.join(timeout=4 * 3600)
+
+
+def main() -> int:
+    node = NodeContext()
+    log(f"node {node.node_rank}/{node.nnodes} ({socket.gethostname()}) booting run_dir={node.spec['run_dir']}")
+    try:
+        node.stage()
+        driver_rel = node.spec.get("driver")
+        if driver_rel:
+            # Engineering shakedowns run a multi-phase driver kept beside their run directory against this node context
+            node.hub.download(driver_rel, SHM_ROOT / "driver.py")
+            rc = int(runpy.run_path(str(SHM_ROOT / "driver.py"))["run"](node))
+        else:
+            rc = node.train()
+    finally:
+        node.finish()
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
