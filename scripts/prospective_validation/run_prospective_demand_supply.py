@@ -240,7 +240,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="RUN_ID=REASON",
-        help="Drop a non-canonical run from the design (repeatable; recorded with its reason; its cell counts as missing).",
+        help=(
+            "Drop a run from the design (repeatable; recorded with its reason): a queued run's cell counts as missing "
+            "until a replacement fills it; a completed receipt outside the queue files is only recorded."
+        ),
     )
     p_fd.add_argument(
         "--diagnostic",
