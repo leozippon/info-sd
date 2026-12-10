@@ -1,7 +1,8 @@
 #!/bin/bash
 # The MegaCorpus ingestion plan, in priority order (lower runs first), as run on the dev box.
 # Usage: run_megacorpus_ingest_plan.sh <step> <code_dir> <megacorpus_root>
-#   queue      enqueue delta screens, UniRef, JGI, the provisional index build and AFDB50 (idempotent)
+#   queue      enqueue delta screens, UniRef, JGI and AFDB50 (idempotent)
+#   index        build a dual-track index here; two more args: <index_dir> <tags> (provisional: "$PROVISIONAL_A,$PROVISIONAL_B")
 #   stage-local      MGnify chunking (resumable), then ESM Atlas slicing + enqueue      (run detached)
 #   stage-colabfold  ColabFoldDB download (via $PROXY_URL), extraction, chunking         (run detached)
 #   stage-bfd        BFD download (via $PROXY_URL) and streaming chunking               (run detached)
@@ -29,8 +30,6 @@ queue)
   "${O[@]}" enqueue-delta-screens --shield-dir "$SHIELD" --include-source-tags "$PROVISIONAL_A" --priority 10
   "${O[@]}" enqueue-seq-chunks --source-tag uniref90 --tracks open_comparable_complement --priority 20
   "${O[@]}" enqueue-seq-chunks --source-tag uniref50 --priority 20
-  "${O[@]}" enqueue-index-build --index-dir indices_provisional_uniref_pdb_cath \
-    --include-source-tags "$PROVISIONAL_A,$PROVISIONAL_B" --wait-for-task-regex 'seq_uniref(50|90)_.*|delta_.*' --priority 25
   "${O[@]}" enqueue-seq-chunks --source-tag jgi_gem_genomes --priority 30
   "${O[@]}" enqueue-seq-chunks --source-tag jgi_gem --priority 30
   "${O[@]}" enqueue-delta-screens --shield-dir "$SHIELD" --include-source-tags 'omg_prot50*' --priority 35
@@ -60,6 +59,13 @@ stage-bfd)
     "$SRC/bfd_metaclust_clu_complete_id30_c90_final_seq.sorted_opt.tar.gz"
   "${O[@]}" chunk-fasta --source-tag bfd_metaclust --source-format a3m_tar \
     --source "$SRC/bfd_metaclust_clu_complete_id30_c90_final_seq.sorted_opt.tar.gz" --priority 80
+  ;;
+index)  # build a fully hashed dual-track index where the megacorpus root is mounted, at idle CPU/IO priority
+  INDEX_DIR="${4:?index dir name}"
+  TAGS="${5:?comma-separated exact source tags or explicit prefixes (tag*)}"
+  nice -n 19 ionice -c3 "$PY" -u scripts/panmodal_arena/build_dual_track_index.py --megacorpus-root "$ROOT" \
+    --output-dir "$ROOT/$INDEX_DIR" --shield-dir "$SHIELD" --tracks both --require-nonempty \
+    --require-nonempty-complement --skip-bifurcation-plan --threads 1 --include-source-tags "$TAGS"
   ;;
 *)
   echo "unknown step $STEP" >&2

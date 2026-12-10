@@ -12,7 +12,6 @@ shard or an index: superseded shards and task files are moved into `_quarantine/
   slice-esmatlas-db     contiguous-range ESM Atlas Foldseek slicer (8 open files) + per-slice quality TSVs
   enqueue-foldseek-slices  enqueue struct3d tasks for slice tars or slice directories
   enqueue-delta-screens enqueue delta screens for Track A shards sealed against a predecessor shield
-  enqueue-index-build   enqueue a fully hashed dual-track index build over an exact/prefix source-tag selection
   progress-log          append one compact progress line every `--interval-sec` (run as one background process)
 
 Task ids keep the legacy `seq_<tag>_<trk4>_cNNNN` / `s3d_<prefix>_sNNN` forms so completed tasks are recognised.
@@ -458,7 +457,7 @@ def cmd_enqueue_foldseek_slices(args: argparse.Namespace) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Shield delta screens and index builds
+# Shield delta screens
 # --------------------------------------------------------------------------- #
 
 
@@ -501,31 +500,6 @@ def cmd_enqueue_delta_screens(args: argparse.Namespace) -> None:
             priority=args.priority,
         )
     log(f"enqueued {n} delta-screen tasks")
-
-
-def cmd_enqueue_index_build(args: argparse.Namespace) -> None:
-    """Enqueue an index build that runs once every task matching `--wait-for-task-regex` is done; the worker selects
-    shards by source tag at run time and waits for the delta-screen receipts the selected Track A shards need."""
-    root = args.megacorpus_root
-    if (root / args.index_dir).exists():
-        raise FileExistsError(f"Index directory {root / args.index_dir} already exists")
-    pat = re.compile(args.wait_for_task_regex) if args.wait_for_task_regex else None
-    wait_ids = sorted(
-        p.stem for sub in ("pending", "running", "done") for p in (root / "_work_queue" / sub).glob("*.json")
-        if pat is not None and pat.fullmatch(p.stem)
-    )
-    builder_args = ["--tracks", "both", "--require-nonempty", "--require-nonempty-complement", "--skip-bifurcation-plan",
-                    "--include-source-tags", ",".join(args.include_source_tags), "--threads", "4"]
-    if args.certify_delta_layer1_only:
-        builder_args.append("--certify-delta-layer1-only")
-    Queue(root).enqueue(
-        f"index_{args.index_dir}",
-        {"kind": "build_dual_track_index", "index_dir": args.index_dir, "include_source_tags": args.include_source_tags,
-         "wait_for_done_task_ids": wait_ids, "certify_delta_layer1_only": bool(args.certify_delta_layer1_only),
-         "builder_args": builder_args, "source_tag": "dual_track_index"},
-        priority=args.priority,
-    )
-    log(f"enqueued index build {args.index_dir} waiting for {len(wait_ids)} tasks")
 
 
 # --------------------------------------------------------------------------- #
@@ -634,14 +608,6 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--include-source-tags", type=_csv, required=True)
     d.add_argument("--priority", type=int, required=True)
     d.set_defaults(func=cmd_enqueue_delta_screens)
-
-    ib = sub.add_parser("enqueue-index-build")
-    ib.add_argument("--index-dir", required=True)
-    ib.add_argument("--include-source-tags", type=_csv, required=True)
-    ib.add_argument("--wait-for-task-regex", default="", help="Tasks (pending/running/done now) that must be done first.")
-    ib.add_argument("--certify-delta-layer1-only", action="store_true")
-    ib.add_argument("--priority", type=int, required=True)
-    ib.set_defaults(func=cmd_enqueue_index_build)
 
     pl = sub.add_parser("progress-log")
     pl.add_argument("--log", type=Path, required=True)

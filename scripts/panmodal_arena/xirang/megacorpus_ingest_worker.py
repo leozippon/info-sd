@@ -14,8 +14,13 @@ Task kinds:
   named_seq_chunk          one FASTA chunk -> `stream-sequences` (Track A, or Track B complement-evicted-only)
   struct3d_foldseek_flat   one Foldseek flat-DB slice tar -> `stream-struct3d` with an explicit quality source
   shield_delta_screen      one sealed Track A shard -> `delta-screen` receipt under `shield_delta_screens/`
-  build_dual_track_index   after its prerequisite tasks are done, mirror the shards selected by exact/prefix source
-                           tags (plus required delta-screen receipts), build a fully hashed index, upload it
+
+Dual-track indices are not queue tasks: they read every selected shard (~40 GB for the provisional index), more
+scratch than a 4C/8G pod has, so they are built where the megacorpus root is mounted (`run_megacorpus_ingest_plan.sh
+index`).
+
+Before popping a task the worker requires `--min-free-gib + --max-scratch-gib` free on its scratch filesystem, so a
+worker sharing a disk (for example a sidecar in a GPU pod) never takes work that could eat into the reserve.
 """
 from __future__ import annotations
 
@@ -37,7 +42,6 @@ import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 STREAMER = REPO_ROOT / "scripts/panmodal_arena/stream_xirang_panmodal_megacorpus.py"
-INDEX_BUILDER = REPO_ROOT / "scripts/panmodal_arena/build_dual_track_index.py"
 TRACK_A = "zero_leakage"
 TRACK_B = "open_comparable_complement"
 LOG_UPLOAD_SEC = 300.0
@@ -163,59 +167,6 @@ def _shard_rels(hub: Hub, kind: str, shard_id: str, dest_root: Path) -> None:
         hub.fetch(f"{base}/{meta['file']}", dest_root / base / str(meta["file"]))
 
 
-PROGRESS_POOLS = {
-    "sequence_pool": "seq_shards",
-    "struct3d_pool": "struct3d_shards",
-    "open_complement_sequence_pool": "seq_open_complement_shards",
-    "open_complement_struct3d_pool": "struct3d_open_complement_shards",
-}
-
-
-def _wait_for(lease: LeasedTask, what: str, missing_fn: Any, poll_sec: float = 300.0) -> None:
-    while missing := missing_fn():
-        if lease.lost.is_set():
-            raise LeaseLost(f"lease lost while waiting for {what}")
-        print(f"[index] waiting for {len(missing)} {what} (e.g. {missing[0]})", flush=True)
-        time.sleep(poll_sec)
-
-
-def _missing_done_tasks(hub: Hub, task_ids: list[str]) -> list[str]:
-    missing = [t for t in task_ids if not hub.exists(f"_work_queue/done/{t}.json")]
-    failed = [t for t in missing if hub.exists(f"_work_queue/failed/{t}.json")]
-    if failed:
-        raise RuntimeError(f"{len(failed)} prerequisite tasks failed (e.g. {failed[0]}); index not built")
-    return missing
-
-
-def _select_index_shards(hub: Hub, include_tags: list[str], mirror: Path) -> dict[str, list[str]]:
-    from src.infosd.panmodal_arena.dual_track_index import _source_tag_allowed
-
-    prog = json.loads(hub.fetch("build_progress.json", mirror / ".build_progress.json").read_text(encoding="utf-8"))
-    selection = {
-        kind: [m["shard_id"] for m in prog[pool]["shards"] if _source_tag_allowed(m["source_tag"], include_source_tags=include_tags)]
-        for pool, kind in PROGRESS_POOLS.items()
-    }
-    for kind in ("seq_shards", "struct3d_shards"):
-        for shard_id in selection[kind]:
-            hub.fetch(f"{kind}/{shard_id}/shard_manifest.json", mirror / kind / shard_id / "shard_manifest.json")
-    return selection
-
-
-def _required_receipts(selection: dict[str, list[str]], mirror: Path, shield_dir: Path) -> list[str]:
-    """Delta-screen receipts needed by Track A shards sealed against a predecessor of the sealed shield."""
-    from src.infosd.panmodal_arena.dual_track_index import SHIELD_DELTA_RECEIPTS_DIRNAME, load_shield_lineage
-
-    lineage = load_shield_lineage(shield_dir)
-    rels = []
-    for kind in ("seq_shards", "struct3d_shards"):
-        for shard_id in selection[kind]:
-            man = mirror / kind / shard_id / "shard_manifest.json"
-            holdout = json.loads(man.read_text(encoding="utf-8"))["decontamination_shields"]["holdout_sha256.bin"]["sha256"]
-            if holdout != lineage.current_holdout_sha256:
-                rels += [f"{SHIELD_DELTA_RECEIPTS_DIRNAME}/{d}/{kind}/{shard_id}.json" for d in lineage.delta_ids_since[holdout]]
-    return rels
-
-
 def _common_stream_args(args: argparse.Namespace, hub: Hub, tid: str, work: Path, log_p: Path) -> list[str]:
     return [
         "--shield-dir", str(args.shield_dir),
@@ -318,24 +269,6 @@ def run_task(args: argparse.Namespace, hub: Hub, lease: LeasedTask, task: dict[s
             hub.stage(f"{receipt_rel}.sha256", receipt.with_name(f"{receipt.name}.sha256"))
             hub.stage(receipt_rel, receipt)
 
-        elif kind == "build_dual_track_index":
-            mirror = src / "megacorpus"
-            _wait_for(lease, "prerequisite tasks", lambda: _missing_done_tasks(hub, task["wait_for_done_task_ids"]))
-            selection = _select_index_shards(hub, task["include_source_tags"], mirror)
-            receipts = [] if task["certify_delta_layer1_only"] else _required_receipts(selection, mirror, args.shield_dir)
-            _wait_for(lease, "delta-screen receipts", lambda: [r for r in receipts if not hub.exists(r)])
-            for rel in receipts:
-                hub.fetch(rel, mirror / rel)
-            for shard_kind, ids in selection.items():
-                for shard_id in ids:
-                    _shard_rels(hub, shard_kind, shard_id, mirror)
-            out_dir = mirror / str(task["index_dir"])
-            lease.run([*py, str(INDEX_BUILDER), *task["builder_args"], "--megacorpus-root", str(mirror),
-                       "--output-dir", str(out_dir), "--shield-dir", str(args.shield_dir),
-                       "--min-free-gib", str(args.min_free_gib), "--allow-root-overlay"], log_p)
-            files = sorted(p for p in out_dir.rglob("*") if p.is_file())
-            for p in sorted(files, key=lambda q: q.name.endswith(".json")):  # sidecars first, index JSONs last
-                hub.stage(f"{task['index_dir']}/{p.relative_to(out_dir)}", p)
         else:
             raise ValueError(f"Unknown task kind {kind!r}")
     finally:
@@ -349,8 +282,8 @@ def main() -> int:
     ap.add_argument("--scratch", type=Path, required=True)
     ap.add_argument("--shield-dir", type=Path, required=True)
     ap.add_argument("--threads", type=int, default=4)
-    ap.add_argument("--min-free-gib", type=float, default=2.0)
-    ap.add_argument("--max-scratch-gib", type=float, default=36.0)
+    ap.add_argument("--min-free-gib", type=float, default=2.0, help="Free space every task must leave untouched.")
+    ap.add_argument("--max-scratch-gib", type=float, default=36.0, help="Largest scratch one task may use.")
     ap.add_argument("--lease-sec", type=float, default=900.0)
     ap.add_argument("--max-idle-sec", type=float, default=4 * 3600.0)
     args = ap.parse_args()
@@ -373,9 +306,22 @@ def main() -> int:
                 pass
 
     threading.Thread(target=upload_log_loop, daemon=True).start()
-    wlog(f"worker started (threads={args.threads}, scratch={args.scratch})")
-    idle_since = time.time()
+    as_cap = resource.getrlimit(resource.RLIMIT_AS)[0]
+    wlog(
+        f"worker started (threads={args.threads}, scratch={args.scratch}, nice={os.nice(0)}, "
+        f"cpus={sorted(os.sched_getaffinity(0))}, as_cap_gib={'none' if as_cap < 0 else round(as_cap / 2**30, 1)})"
+    )
+    idle_since, disk_gated = time.time(), False
+    need_gib = args.min_free_gib + args.max_scratch_gib
     while time.time() - idle_since < args.max_idle_sec:
+        free_gib = shutil.disk_usage(args.scratch).free / 2**30
+        if free_gib < need_gib:  # never pop work that could eat into the reserve; counts as idle time
+            if not disk_gated:
+                wlog(f"scratch free {free_gib:.1f} GiB < {need_gib:.1f} GiB needed; not taking tasks")
+            disk_gated = True
+            time.sleep(60.0)
+            continue
+        disk_gated = False
         try:
             code, doc = hub.post_json(f"/work_pop/{args.worker_id}", {})
         except Exception as exc:
