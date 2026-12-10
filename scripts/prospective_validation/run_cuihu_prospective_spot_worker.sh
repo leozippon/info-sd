@@ -4,7 +4,7 @@
 #   /bin/sh -lc 'exec bash /mnt/c20250608/liuzipeng/scripts/run_cuihu_prospective_spot_worker.sh <task_key>'
 set -uo pipefail
 
-TASK_KEY="${1:?Usage: run_cuihu_prospective_spot_worker.sh <demand_cal*|demand_blind*|supply_rand_*|supply_blind*|struct_div_*|m2000_multiseed*>}"
+TASK_KEY="${1:?Usage: run_cuihu_prospective_spot_worker.sh <demand_cal*|demand_blind*|supply_cal_a|supply_cal_b|supply_blind*|struct_div_*|m2000_multiseed*>}"
 
 export OMP_NUM_THREADS=4
 export NCCL_IB_DISABLE=1
@@ -16,6 +16,8 @@ CODE_ROOT="${USER_ROOT}/infosd"
 # Blind demand workers run the code bundle of the commit that froze the predictions: the run-worker gate requires the
 # frozen file shipped in it to hash to the blind queue's frozen_prediction_sha256.
 [[ "${TASK_KEY}" == demand_blind* ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_demand_blind"
+# The supply calibration runs its own code bundle: a clean `git archive` with its .git_provenance.json.
+[[ "${TASK_KEY}" == supply_cal_* ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_supply_calibration"
 ENV_BIN="${USER_ROOT}/envs/plm/bin"
 PYTHON_BIN="${ENV_BIN}/python"
 TORCHRUN_BIN="${ENV_BIN}/torchrun"
@@ -221,24 +223,43 @@ case "${TASK_KEY}" in
     exit $?
     ;;
 
-  supply_rand_*|exp2_rand_*)
-    if [[ "${TASK_KEY}" == supply_rand_* ]]; then
-      SCALE_ID="${TASK_KEY#supply_rand_}"
-      RAND_OUT="${PROSP_ROOT}/random_supply_calibration/${SCALE_ID}"
-      CACHE_DIR="${PROSP_ROOT}/random_supply_calibration/random_pool_cache"
-    else
-      SCALE_ID="${TASK_KEY#exp2_rand_}"
-      RAND_OUT="${PROSP_ROOT}/exp2_random_supply/${SCALE_ID}"
-      CACHE_DIR="${PROSP_ROOT}/exp2_random_supply/random_pool_cache"
+  supply_cal_a|supply_cal_b)
+    # Random-data supply calibration of one configuration at the registered 8m scale and 8,000 epochs, with the
+    # arguments of run_xirang_random_supply_calibration.sh. Its output directory on shared storage holds the latest
+    # checkpoint (every 120 s), so a task restarted after an eviction resumes exactly, the random pool cache and the
+    # weights of every trajectory epoch under trajectory_weights/; the job's summary is random_supply_calibration.json.
+    case "${TASK_KEY}" in
+      supply_cal_a) CONFIG_ID="config_a_dense_attnres_mlm15" ;;
+      supply_cal_b) CONFIG_ID="config_b_engram2x_mlm15" ;;
+    esac
+    SCALE_ID="8m"
+    if [[ "${NGPUS}" != "8" ]]; then
+      echo "[ERROR] The supply calibration trains at world size 8; ${NGPUS} GPUs are visible" | tee -a "${RUN_LOG}"
+      exit 1
     fi
+    RAND_OUT="${PROSP_ROOT}/supply_data_collapse/random_supply_calibration/${SCALE_ID}/${CONFIG_ID}"
     mkdir -p "${RAND_OUT}"
+    # The architecture this config trains, from the solver its one model constructor calls
+    ARCH="$("${PYTHON_BIN}" - "${SCALE_ID}" "${CONFIG_ID}" <<'PY'
+import json, sys
+from src.infosd.prospective_validation.demand_supply_matrix import parse_nominal_params, solve_prospective_config_architecture
+scale, cid = sys.argv[1], sys.argv[2]
+spec, _, meta = solve_prospective_config_architecture(cid, scale, target_p_total=parse_nominal_params(scale)[1])
+print(json.dumps({cid: {
+    "n_params_total": meta["n_params_total"], "n_params_sparse_engram": meta["n_params_sparse_engram"],
+    "engram_orders": list(spec.engram.orders) if spec.engram is not None else None,
+}}))
+PY
+)" || exit 1
+    echo "[$(date -Is)] [${TASK_KEY}] epochs=8000 world_size=${NGPUS} out=${RAND_OUT} architecture ${ARCH}" | tee -a "${RUN_LOG}"
     run_torchrun \
       "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
       calibrate-random-supply \
       --out-dir "${RAND_OUT}" \
+      --configs "${CONFIG_ID}" \
       --calibration-scale "${SCALE_ID}" \
       --pool-tokens-per-param 0.80 \
-      --epochs 1200 \
+      --epochs 8000 \
       --weight-decay 0.0 \
       --seq-len 256 \
       --batch-size 64 \
@@ -246,7 +267,7 @@ case "${TASK_KEY}" in
       --precision bf16 \
       --eval-max-sequences 4096 \
       --eval-draws 8 \
-      --cache-dir "${CACHE_DIR}"
+      --checkpoint-interval-sec 120
     exit $?
     ;;
 
