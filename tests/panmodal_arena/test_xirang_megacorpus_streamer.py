@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import os
@@ -1281,3 +1282,73 @@ def test_heavy_staging_fails_fast_on_unstreamable_data_small_budgets_and_dev_box
         orch.cmd_enqueue_heavy_staging(orch.build_parser().parse_args(
             ["--megacorpus-root", str(root), "enqueue-heavy-staging", "--task-id", "x", "--priority", "1",
              "--mem-gib", "1", "--scratch-gib", "1", "quarantine", "--reason", "r"]))
+
+
+def test_afdb50_confidence_table_joins_cluster_confidence_by_sequence_hash(staging_hub: Path, tmp_path: Path) -> None:
+    import json
+
+    from scripts.panmodal_arena.xirang import megacorpus_ingest_orchestrator as orch
+    from src.infosd.panmodal_arena.megacorpus import seq_sha256_bytes32
+
+    root = staging_hub
+    seq = {c: c * 60 for c in "ABCDEF"}
+    entries = [  # accession, sequence as stored (one lower-cased, as the shard writer upper-cases it)
+        ("P00001", seq["A"]), ("P00002", seq["B"]), ("F00004", seq["D"]), ("P00005", seq["C"]),
+        ("P00006", seq["B"].lower()), ("P00007", seq["C"]), ("P00008", seq["E"]), ("P00010", seq["F"]),
+    ]
+    stage = root / "_staging/pod_slices"
+    for i, part in enumerate((entries[:4], entries[4:])):
+        name = f"afdb50_s{i:03d}"
+        d = stage / name if i == 0 else tmp_path / name
+        _write_flat_db(d / name, {k: f"{s}\n\0".encode() for k, (_, s) in enumerate(part)}, 0)
+        _write_flat_db(d / f"{name}_h", {k: f"AF-{a}-F1-model_v4 x\n\0".encode() for k, (a, _) in enumerate(part)}, 12)
+        _write_flat_db(d / f"{name}_ca", {k: b"\1" * 64 for k in range(len(part))}, 101)
+        if i == 1:  # the second slice is a tar, as the AFDB50 slices may be
+            with tarfile.open(stage / "afdb50_slice_001.tar", "w") as tf:
+                for f in sorted(d.iterdir()):
+                    tf.add(f, arcname=f.name)
+    # file 2: two non-singleton clusters; file 5 flags: 1 representative, 2 structural member, 3 sequence member
+    # (not an AFDB50 entry), 4 an entry nMem does not count (it must not get the cluster average)
+    reps = "P00001\t0\t2\t60\t60\t90.0\t80.0\t9606\nP00005\t0\t3\t60\t60\t65.0\t72.0\t9606\n"
+    members = [("P00001", "P00001", 1), ("P00001", "P00002", 2), ("P00001", "Q00009", 3), ("P00001", "F00004", 4),
+               ("P00005", "P00005", 1), ("P00005", "P00006", 2), ("P00005", "P00007", 2), ("P00008", "P00008", 1)]
+
+    def _write_inputs(rows: list[tuple[str, str, int]]) -> None:
+        (root / "_staging/reps.tsv.gz").write_bytes(gzip.compress(reps.encode()))
+        (root / "_staging/members.tsv.gz").write_bytes(gzip.compress("".join(f"{r}\t{e}\t{f}\t9606\n" for r, e, f in rows).encode()))
+
+    def _build(out: str) -> None:
+        import tempfile
+
+        d = tempfile.mkdtemp(dir=tmp_path)
+        args = orch.build_parser().parse_args(
+            ["build-afdb50-confidence-table", "--scratch-dir", d, "--mem-gib", "4", "--scratch-gib", "1",
+             "--reps-tsv", "_staging/reps.tsv.gz", "--members-tsv", "_staging/members.tsv.gz",
+             "--foldseek-tag-prefix", "afdb50", "--foldseek-slices",
+             "_staging/pod_slices/afdb50_s000,_staging/pod_slices/afdb50_slice_001.tar", "--output-rel", out])
+        args.func(args)
+
+    _write_inputs(members)
+    _build("_staging/conf")
+    table = np.fromfile(root / "_staging/conf/afdb50_confidence.bin", dtype=orch.CONFIDENCE_TABLE_DTYPE)
+    got = {bytes(r["seq_sha256"]): (int(r["kind"]), float(r["plddt"])) for r in table}
+    assert got == {  # B: two cluster averages, the minimum; C: exact beats the cluster average
+        seq_sha256_bytes32(seq["A"]): (1, 90.0), seq_sha256_bytes32(seq["B"]): (2, 72.0),
+        seq_sha256_bytes32(seq["C"]): (1, 65.0)}
+    assert [bytes(r["seq_sha256"]) for r in table] == sorted(got)
+    man_p = root / "_staging/conf/afdb50_confidence_manifest.json"
+    man = json.loads(man_p.read_text())
+    assert man["table"]["sha256"] == hashlib.sha256((root / "_staging/conf/afdb50_confidence.bin").read_bytes()).hexdigest()
+    assert (root / "_staging/conf/afdb50_confidence_manifest.json.sha256").read_text().split()[0] == hashlib.sha256(
+        man_p.read_bytes()).hexdigest()
+    assert (man["n_rows"], man["rows_per_kind"], man["coverage"]) == (3, {"exact": 2, "cluster_average": 1}, 5 / 8)
+    assert man["afdb50_entries"] == {"n": 8, "exact": 2, "cluster_average": 3, "none": 3, "not_in_members_file": 1,
+                                     "without_header": 0}
+    assert (man["cluster_flags"]["representative"], man["cluster_flags"]["member"]) == (1, [2])
+    with pytest.raises(RuntimeError, match="already built"):
+        _build("_staging/conf")
+
+    # a release whose representatives' own rows carry two flags is refused rather than guessed
+    _write_inputs([(r, e, 2 if e == "P00005" else f) for r, e, f in members])
+    with pytest.raises(RuntimeError, match=r"own rows carry cluFlag \[1, 2\]"):
+        _build("_staging/conf_other")

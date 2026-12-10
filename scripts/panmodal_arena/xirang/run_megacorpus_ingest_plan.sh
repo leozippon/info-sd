@@ -5,6 +5,7 @@
 #   queue-staged     enqueue the work on outputs of heavy staging tasks once they exist (idempotent; re-run)
 #   index        build a dual-track index here; two more args: <index_dir> <tags> (provisional: "$PROVISIONAL_A,$PROVISIONAL_B")
 #   stage-local      enqueue ESM Atlas slicing as a heavy staging task, then MGnify chunking (resumable)
+#   stage-afdb50-confidence  enqueue the AFDB50 confidence table as a heavy staging task
 #   stage-colabfold  ColabFoldDB download (via $PROXY_URL), extraction, chunking         (run detached)
 #   stage-bfd        BFD download (via $PROXY_URL) and streaming chunking               (run detached)
 # Staging runs at low CPU priority so the hub on the same box stays responsive. Memory-heavy steps run as
@@ -55,6 +56,19 @@ stage-local)
   # MGnify records are the representatives of MGnify's own protein clustering (no member cluster ids)
   "${O[@]}" chunk-fasta --source-tag mgnify_proteins --source "$ROOT/_staging/_raw_protected/mgy_clusters.fa.gz" \
     --split-fasta-fragments --source-records cluster_representatives --priority 40
+  ;;
+stage-afdb50-confidence)
+  # needs AFDB-cluster v6 file 5 (5-allmembers-repId-entryId-cluFlag-taxId.tsv.gz) fetched to the path below;
+  # peak memory about 14 GiB for 67M AFDB50 entries; scratch holds one slice's sequences, then the table
+  test -f "$ROOT/_staging/afdb_clu_v6_allmembers.tsv.gz" || { echo "AFDB-cluster file 5 not fetched" >&2; exit 1; }
+  shopt -s nullglob
+  slices=("$ROOT"/_staging/pod_slices/afdb50_slice_[0-9][0-9][0-9].tar "$ROOT"/_staging/pod_slices/afdb50_s[0-9][0-9][0-9])
+  shopt -u nullglob
+  [ "${#slices[@]}" -gt 0 ] || { echo "no AFDB50 slices" >&2; exit 1; }
+  "${O[@]}" enqueue-heavy-staging --task-id stage_afdb50_confidence_table --priority 2 --mem-gib 24 --scratch-gib 8 \
+    build-afdb50-confidence-table --reps-tsv _staging/afdb_clu_v6_reps.tsv.gz \
+    --members-tsv _staging/afdb_clu_v6_allmembers.tsv.gz --foldseek-tag-prefix afdb50 \
+    --foldseek-slices "$(printf '%s\n' "${slices[@]#"$ROOT"/}" | paste -sd, -)" --output-rel _staging/afdb50_confidence
   ;;
 stage-colabfold)
   SRC="$ROOT/_staging/seq_sources"
