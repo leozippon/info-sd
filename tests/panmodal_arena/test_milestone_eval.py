@@ -90,6 +90,7 @@ def test_stage_receipts_resume_failure_and_conflict(tmp_path: Path) -> None:
     assert summary["stages"]["tiers"]["status"] == "complete"
     assert summary["stages"]["probes"] == {"status": "failed", "error": "FileNotFoundError: asset missing", "wall_sec": pytest.approx(0.0, abs=5.0)}
     assert summary["stages"]["cath42"] == {"status": "not_requested"}
+    assert summary["benchmarks_not_run"] == {"pfmbench_core": "no evaluator exists in this repository"}
     assert not (tmp_path / "probes.json").exists()
     on_disk = json.loads((tmp_path / SUMMARY_FILENAME).read_text(encoding="utf-8"))
     assert on_disk["stages"]["probes"]["status"] == "failed"

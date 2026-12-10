@@ -4,7 +4,8 @@ One milestone checkpoint (a flagship `ckpt_tok_*.pt` or a natural-subset arena `
 independent stages. Each stage writes `<output_dir>/<stage>.json` (+ `.sha256`) once it completes on every rank, and a
 rerun skips a stage whose verified receipt matches the checkpoint digest and the stage configuration digest.
 `milestone_summary.json` lists every stage as `complete`, `failed`, `pending` or `not_requested`; a stage that raised
-on any rank never gets a receipt, so no partial number is ever presented as complete.
+on any rank never gets a receipt, so no partial number is ever presented as complete. Under `benchmarks_not_run` it
+also names the planned benchmarks that have no stage (`BENCHMARKS_NOT_RUN`), so their absence is not read as a result.
 
 `PanModalSequenceAdapter` exposes the pure-sequence (`B_ext = 0`) interface the sequence-model evaluators of
 `scripts/pure_sequence_flagship/` and `src/infosd/architectures/evaluation.py` call, so those evaluators run unchanged.
@@ -49,6 +50,8 @@ STAGE_ORDER: tuple[str, ...] = (
     "cath42",
 )
 PRESETS: dict[str, tuple[str, ...]] = {"standard": STAGE_ORDER[:5], "key": STAGE_ORDER}
+# Benchmarks the evaluation plan names that no stage here runs, with the reason; every summary carries them
+BENCHMARKS_NOT_RUN: dict[str, str] = {"pfmbench_core": "no evaluator exists in this repository"}
 
 # Conditioning-track labels attached to every reported number.
 PURE_SEQUENCE: str = "pure_sequence_b_ext_0"
@@ -346,6 +349,7 @@ def run_stage_plans(
             "status": "complete" if all_done else "incomplete",
             "requested_stages": requested,
             "stages": stages,
+            "benchmarks_not_run": dict(BENCHMARKS_NOT_RUN),
             "checkpoint": checkpoint.identity(),
             "eval_context": dict(eval_context),
             "updated_utc": utc_now(),
@@ -507,6 +511,7 @@ def run_tiers_stage(
 
 
 __all__ = [
+    "BENCHMARKS_NOT_RUN",
     "B_EXT_KEYS",
     "HOMOLOG",
     "MilestoneCheckpoint",
