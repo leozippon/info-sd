@@ -16,7 +16,8 @@
 # - tmpfs (/dev/shm/megacorpus_sidecar): at most half of /dev/shm's free space, and processes plus tmpfs within
 #   MEGACORPUS_BUDGET_GIB (default 400) per pod, counting 6 GiB of memory per worker (measured peak 3.6 GiB).
 #   Structure workers (16 GiB each: a 4.5 GB slice tar and its extraction, then work space) take structure slices
-#   first and sequence chunks when none are left; as many as fit, the rest take sequence chunks only (9 GiB each).
+#   first and sequence chunks when none are left; as many as fit, the rest take sequence chunks and shield delta
+#   screens of single shards (9 GiB each).
 #   Workers stop taking tasks if training's own /dev/shm use eats into that half.
 # Each worker is pinned to <cpu_list> at nice 19 / idle I/O priority, and every process it starts is capped at
 # MEGACORPUS_MEM_GIB (default 16; 32 for structure workers, whose Foldseek reserves more address space) of address
@@ -78,7 +79,7 @@ setsid bash -c '
     group "$n" q "" "$scratch" 16
   else
     group "$n_struct" s struct3d_foldseek_flat,named_seq_chunk 16 32
-    group "$(( n - n_struct ))" q named_seq_chunk 8 16
+    group "$(( n - n_struct ))" q named_seq_chunk,shield_delta_screen 8 16
   fi
   wait
 ' megacorpus-sidecar "$N" "$CPUS" "$LABEL" "$HERE" < /dev/null >> "$LOG_DIR/sidecar.log" 2>&1 &
