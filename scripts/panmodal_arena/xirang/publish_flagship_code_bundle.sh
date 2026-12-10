@@ -8,7 +8,10 @@
 # `.git_provenance.json`, which is how the trainer resolves the commit it records in every step-log header: without
 # it a fourteen-day run logs `git_commit: unknown` and loses the field every audit of its segments reads. The
 # recorded worktree state is clean, which describes the artifact rather than the machine that built it -- the bundle
-# is exactly HEAD whatever the tree looked like.
+# is exactly HEAD whatever the tree looked like. That distinction is worth reading twice before "fixing" it to
+# report the live tree: on the night this was written the tree was dirty continuously, several agents holding
+# uncommitted work in it, and every bundle published from it was still exactly HEAD. Recording the tree's
+# dirtiness here would describe a machine nobody will ever look at, against code that does not contain it.
 set -euo pipefail
 REMOTE="${1:-/home/dataset-assist-0/liuzipeng}"
 COMMIT_SHORT=$(git rev-parse --short=7 HEAD)
