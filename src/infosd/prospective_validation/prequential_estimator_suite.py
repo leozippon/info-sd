@@ -258,6 +258,27 @@ def _unigram_entropy_bits(store: PackedSequenceStore) -> float:
     return float(-(p * np.log2(p)).sum())
 
 
+def _key_block(family: np.ndarray, key_digits: int, key_copies: int) -> np.ndarray:
+    """The key of each sequence: its family index in `key_digits` base-A digits, written `key_copies` times.
+
+    Repetition is what makes a key survive masking: a masked objective reaches the payload whenever all the
+    digits of any one copy are still visible (`keyed_payload_reachability`).
+    """
+    digits, copies = int(key_digits), int(key_copies)
+    powers = VOCAB_AA ** np.arange(digits - 1, -1, -1, dtype=np.int64)
+    block = (np.asarray(family, dtype=np.int64)[:, None] // powers) % VOCAB_AA
+    return np.tile(block, (1, copies)).astype(np.uint8)
+
+
+def _point_mass_profiles(rng: np.random.Generator, keys: int, length: int) -> np.ndarray:
+    """Profiles that put all their mass on one residue per position: one uniform payload per key, so the
+    payload is incompressible across keys and deterministic given its own key."""
+    payload = rng.integers(0, VOCAB_AA, size=(int(keys), int(length)))
+    profiles = np.zeros((int(keys), int(length), VOCAB_AA), dtype=np.float64)
+    np.put_along_axis(profiles, payload[:, :, None], 1.0, axis=-1)
+    return profiles
+
+
 def _pack_rows(tokens: np.ndarray) -> PackedSequenceStore:
     n_seq, length = tokens.shape
     return PackedSequenceStore(
@@ -284,7 +305,12 @@ def load_probe_corpus(corpus: Mapping[str, Any], bundle: ProspectiveNaturalBundl
     `natural`: tier `m_superfamilies` of the bundle, its training sequences in a seeded random order, the last
     `reserved_residues` of it reserved. `planted_families`: `m_superfamilies` families of one length, each an
     independent profile per position drawn from a symmetric Dirichlet; unseen homologs are new sequences of those
-    families, unseen folds new families. `random_unigram`: sequences with the lengths of the stream of the corpus
+    families, unseen folds new families. With `key_digits` and `key_copies` the same corpus becomes a keyed
+    payload: each profile is a point mass, so a family is one uniform payload, and every sequence carries its
+    family index in front as `key_digits` base-A digits written `key_copies` times. The payload is then
+    incompressible across keys and addressable from any position that can still see one copy of a key, which a
+    Dirichlet profile is not: unseen homologs become fresh sequences of trained keys, whose payload a model may
+    have stored, and unseen folds sequences of keys it never saw, whose payload it cannot know. `random_unigram`: sequences with the lengths of the stream of the corpus
     `like`, whose residues are independent draws from that stream's residue frequencies, so nothing beyond the
     frequencies can be learned.
     """
@@ -292,18 +318,37 @@ def load_probe_corpus(corpus: Mapping[str, Any], bundle: ProspectiveNaturalBundl
     rng = np.random.default_rng(int(corpus["seed"]))
     if kind == CORPUS_PLANTED_FAMILIES:
         m_val, length, n_reserved = int(corpus["m_superfamilies"]), int(corpus["length"]), int(corpus["reserved_sequences"])
+        key_digits, key_copies = int(corpus.get("key_digits", 0)), int(corpus.get("key_copies", 0))
+        if bool(key_digits) != bool(key_copies):
+            raise ValueError(f"A keyed payload needs both key_digits and key_copies, got {key_digits} and {key_copies}")
+        if key_digits and m_val > VOCAB_AA**key_digits:
+            raise ValueError(f"{m_val} keys cannot be told apart by {key_digits} base-{VOCAB_AA} digits")
         concentration = np.full(VOCAB_AA, float(corpus["concentration"]))
-        profiles = rng.dirichlet(concentration, size=(m_val, length))
+        # A keyed payload is this corpus with a point mass for a profile: one payload per key, addressed by a
+        # key the sequence carries, so every objective can reach it instead of inferring the family
+        profiles = _point_mass_profiles(rng, m_val, length) if key_digits else rng.dirichlet(concentration, size=(m_val, length))
         family = rng.permutation(np.arange(m_val * int(corpus["sequences_per_family"]) + n_reserved) % m_val)
-        tokens = _sample_profiles(rng, profiles, family)
-        fold_profiles = rng.dirichlet(concentration, size=(int(corpus["unseen_fold_families"]), length))
+        n_folds = int(corpus["unseen_fold_families"])
+        fold_profiles = _point_mass_profiles(rng, n_folds, length) if key_digits else rng.dirichlet(concentration, size=(n_folds, length))
         held_out = np.arange(int(corpus["held_out_sequences"]))
+
+        def _rows(which: np.ndarray, from_profiles: np.ndarray, *, fold: bool = False) -> np.ndarray:
+            """Sequences of the given families; keyed, each carries the key of its family in front."""
+            payload = _sample_profiles(rng, from_profiles, which)
+            if not key_digits:
+                return payload
+            # An unseen key is one no training sequence carried, so its digits continue past the trained keys
+            return np.concatenate([_key_block(which + (m_val if fold else 0), key_digits, key_copies), payload], axis=1)
+
+        if key_digits and n_folds and m_val + n_folds > VOCAB_AA**key_digits:
+            raise ValueError(f"{m_val} keys and {n_folds} unseen keys do not fit {key_digits} base-{VOCAB_AA} digits")
+        tokens = _rows(family, profiles)
         stream = _pack_rows(tokens[:-n_reserved])
         return ProbeCorpus(
             stream=stream,
             reserved=_pack_rows(tokens[-n_reserved:]),
-            unseen_homolog=_pack_rows(_sample_profiles(rng, profiles, held_out % m_val)),
-            unseen_fold=_pack_rows(_sample_profiles(rng, fold_profiles, held_out % fold_profiles.shape[0])),
+            unseen_homolog=_pack_rows(_rows(held_out % m_val, profiles)),
+            unseen_fold=_pack_rows(_rows(held_out % fold_profiles.shape[0], fold_profiles, fold=True)),
             unigram_entropy_bits=_unigram_entropy_bits(stream),
             stream_family=family[:-n_reserved],
             reserved_family=family[-n_reserved:],

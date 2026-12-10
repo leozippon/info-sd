@@ -650,3 +650,52 @@ def test_keyed_payload_content_is_exact_and_its_reachability_differs_by_objectiv
         suite.supply_slope([1.0e6], [1.0e5], content)
     with pytest.raises(ValueError, match="positive capacities"):
         suite.supply_slope(capacities, [0.0, 1.0, 2.0, 3.0], content)
+
+
+def test_keyed_payload_corpus_is_one_uniform_payload_addressed_by_a_key_the_sequence_carries() -> None:
+    """With `key_digits` and `key_copies` the planted corpus becomes a keyed payload: every profile is a point
+    mass, so a key owns one payload, every sequence carries that key in front in full and in every copy, trained
+    and unseen keys never collide, and the payload content is the closed form `K L log2 A`."""
+    keys, payload, digits, copies, reserved = 40, 12, 2, 3, 8
+    descriptor = {
+        "kind": suite.CORPUS_PLANTED_FAMILIES, "m_superfamilies": keys, "length": payload,
+        "sequences_per_family": 6, "reserved_sequences": reserved, "held_out_sequences": 20,
+        "unseen_fold_families": 5, "concentration": suite.KEYED_PAYLOAD_CONCENTRATION,
+        "key_digits": digits, "key_copies": copies, "seed": 20261209,
+    }
+    corpus = suite.load_probe_corpus(descriptor, None)
+    width = digits * copies + payload
+    assert int(corpus.stream.lengths[0]) == width
+
+    rows = corpus.stream.tokens_flat.reshape(-1, width)
+    families = corpus.stream_family
+    # The key is the family index in base-A digits, and every copy of it is the same block
+    assert np.array_equal(rows[:, : digits * copies], suite._key_block(families, digits, copies))
+    for copy in range(1, copies):
+        assert np.array_equal(rows[:, :digits], rows[:, copy * digits : (copy + 1) * digits])
+    # One payload per key, and payloads of different keys differ: incompressible across keys, free within one
+    payloads = {}
+    for row, family in zip(rows, families):
+        stored = payloads.setdefault(int(family), row[digits * copies :])
+        assert np.array_equal(stored, row[digits * copies :])
+    assert len(payloads) == keys and len(np.unique(np.stack(list(payloads.values())), axis=0)) == keys
+
+    def key_ids(store: Any) -> set[int]:
+        block = store.tokens_flat.reshape(-1, width)[:, :digits].astype(np.int64)
+        return {int(v) for v in block @ (suite.VOCAB_AA ** np.arange(digits - 1, -1, -1, dtype=np.int64))}
+
+    trained = {int(f) for f in np.unique(families)}
+    # A model may have stored a trained key's payload; an unseen key's payload it cannot know
+    assert key_ids(corpus.unseen_homolog) <= trained
+    assert not (key_ids(corpus.unseen_fold) & trained)
+    assert suite.keyed_payload_code_lengths(keys, payload, 6)["content_bits"] == pytest.approx(
+        keys * payload * math.log2(suite.VOCAB_AA)
+    )
+    # A Dirichlet profile and no key block is the corpus the suite already had
+    plain = suite.load_probe_corpus({**descriptor, "key_digits": 0, "key_copies": 0, "concentration": 0.1}, None)
+    assert int(plain.stream.lengths[0]) == payload
+    for digits_val, copies_val in ((2, 0), (0, 3)):
+        with pytest.raises(ValueError, match="needs both key_digits and key_copies"):
+            suite.load_probe_corpus({**descriptor, "key_digits": digits_val, "key_copies": copies_val}, None)
+    with pytest.raises(ValueError, match="cannot be told apart"):
+        suite.load_probe_corpus({**descriptor, "key_digits": 1, "m_superfamilies": suite.VOCAB_AA + 1}, None)

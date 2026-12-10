@@ -40,6 +40,7 @@ from src.infosd.prospective_validation.prequential_demand_probe import (
     PROBE_REFERENCE_WINDOW_STEPS,
     PROBE_RUN_RECEIPT_SCHEMA,
     PROBE_TOTAL_CODE_NOTE,
+    PUBLISHED_CORPUS_CROSSING_NOTE,
     analyze_prequential_demand_probe,
     execute_probe_run,
     extrapolate_prequential_demand,
@@ -552,3 +553,79 @@ def test_block_prequential_estimate_is_the_area_above_the_final_level_and_ignore
     for bad_tokens, bad_levels in (([2.0, 1.0], [4.0, 3.9]), ([1.0, 2.0], [4.0]), ([0.0, 2.0], [4.0, 3.9]), ([1.0, 2.0], [4.0, float("nan")])):
         with pytest.raises(ValueError):
             prequential_demand.estimate_block_prequential_demand(bad_tokens, bad_levels, reference_level=4.2)
+
+
+def test_probe_analysis_reads_the_published_law_against_the_corpora_it_was_calibrated_on(tmp_path: Path) -> None:
+    """The refutation that needs no estimator: the law at each calibration corpus's own M against that corpus's raw
+    size. The sizes come from the sealed receipt the frozen prediction cites, and only when its digest matches."""
+    m_tiers = (512, 1024, 2048, 4096, 8192)
+    probe = tmp_path / "probe"
+    for m_val in m_tiers:
+        for seed, b in ((20261209, 0.0495), (20261219, 0.05), (20261229, 0.0505)):
+            _write_synthetic_run(probe, m_val, "50m", seed, 50_000_000, lambda s, b=b: 4.2 - b * math.log(s))
+
+    # A corpus receipt in the shape of the flagship's, whose smallest corpus the law cannot possibly describe
+    corpus_json = tmp_path / "calibration_corpus.json"
+    corpus_json.write_text(
+        json.dumps(
+            {
+                "stage1c_expanded_zero_leakage_corpus": {
+                    "m_full_effective_families": 40_000,
+                    "full_total_tokens": 400_000_000,
+                    "nested_subsets": {
+                        "M500": {"n_families": 500, "total_tokens": 800_000},
+                        "M2000": {"n_families": 2_000, "total_tokens": 5_000_000},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    k_shared, a_bits, alpha = 4.0e6, 1.0e5, 0.75
+    frozen = json.loads((CODE_ROOT / FROZEN_DEMAND_REL_PATH).read_text(encoding="utf-8"))
+    frozen["published_prior"] = {
+        **frozen["published_prior"],
+        "K_shared_bits": k_shared,
+        "A_bits": a_bits,
+        "alpha": alpha,
+        "source_sha256": sha256_file(corpus_json),
+    }
+    frozen_json = tmp_path / "frozen.json"
+    frozen_json.write_text(json.dumps(frozen), encoding="utf-8")
+
+    doc = analyze_prequential_demand_probe(
+        probe, tmp_path / "analysis.json", frozen_demand_json=frozen_json, published_corpus_json=corpus_json
+    )
+    own = doc["total_code"]["published_law_against_its_own_corpora"]
+    assert own["source_sha256"] == sha256_file(corpus_json) and own["note"] == PUBLISHED_CORPUS_CROSSING_NOTE
+    assert set(own["by_corpus"]) == {"500", "2000", "40000"}
+    for m_val, residues in ((500, 800_000), (2_000, 5_000_000), (40_000, 400_000_000)):
+        row = own["by_corpus"][str(m_val)]
+        raw = residues * math.log2(20.0)
+        # The law is read at the families the corpus holds, not at a nearby tier of the published table
+        assert row["K_reuse_bits"] == pytest.approx(k_shared + a_bits * m_val**alpha)
+        assert (row["residues"], row["raw_size_bits"]) == (residues, pytest.approx(raw))
+        assert row["K_reuse_over_raw_size"] == pytest.approx(row["K_reuse_bits"] / raw)
+        assert row["K_shared_over_raw_size"] == pytest.approx(k_shared / raw)
+        assert row["exceeds_raw_size"] is (row["K_reuse_bits"] > raw)
+    # Both small corpora are crossed, the smallest by the M-independent term on its own; the largest is not
+    assert own["by_corpus"]["500"]["exceeds_raw_size"] and own["by_corpus"]["2000"]["exceeds_raw_size"]
+    assert own["by_corpus"]["500"]["K_shared_over_raw_size"] > 1.0
+    assert own["by_corpus"]["2000"]["K_shared_over_raw_size"] < 1.0
+    assert not own["by_corpus"]["40000"]["exceeds_raw_size"]
+    assert any("exceeds the raw size of the corpora it was calibrated on" in line for line in doc["reading"])
+    assert any("K_shared already exceeds it on its own" in line for line in doc["reading"])
+
+    # Without the receipt the crossing is not reported at all, rather than guessed at
+    plain = analyze_prequential_demand_probe(probe, tmp_path / "plain.json", frozen_demand_json=frozen_json)
+    assert plain["total_code"]["published_law_against_its_own_corpora"] is None
+    assert not any("calibrated on" in line for line in plain["reading"])
+
+    # A receipt that is not the one the frozen prediction cites is refused, not read
+    other = tmp_path / "other.json"
+    other.write_text(corpus_json.read_text(encoding="utf-8").replace("800000", "800001"), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="not the receipt the published prior cites"):
+        analyze_prequential_demand_probe(
+            probe, tmp_path / "wrong.json", frozen_demand_json=frozen_json, published_corpus_json=other
+        )
+    assert not (tmp_path / "wrong.json").exists()

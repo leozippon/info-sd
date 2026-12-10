@@ -703,9 +703,18 @@ PROBE_TOTAL_CODE_NOTE: str = (
     "also holds K_individual, so bounding demand by the total is valid but loose by the ratio of the total to K_hat. "
     "From one pass K_hat is itself a lower bound on the reusable part, its level not being converged. The probe "
     "therefore bounds demand from below and the raw size bounds it from above; neither makes the total code the "
-    "upper bound. The published K_reuse itself depends only on M and not on the corpus's size, so it is not the "
-    "description length of any particular corpus: at fixed M a small enough D carries it past the raw size of the "
-    "very corpus it claims to describe, which no description length can do."
+    "upper bound. A reusable demand that contains no data volume at all cannot be the description length of any "
+    "particular corpus, and the published K_reuse contains none: it is a function of M alone. At fixed M a small "
+    "enough D therefore carries it past the raw size of the very corpus it claims to describe, which no "
+    "description length can do, and `published_law_against_its_own_corpora` is where that happens."
+)
+PUBLISHED_CORPUS_CROSSING_NOTE: str = (
+    "The published law `K_shared + A M^alpha` at the M of each corpus it was calibrated on, against that corpus's "
+    "raw size. This is the refutation that needs no estimator and no probe: a description length of a corpus cannot "
+    "exceed the residues the corpus holds, and on its own calibration corpora this one does. The corpus sizes come "
+    "from the sealed receipt the frozen prediction cites, read only and only when its digest is the one the frozen "
+    "prediction recorded; without that receipt the crossing is not reported, because the sizes are not in the "
+    "frozen prediction itself."
 )
 
 
@@ -844,6 +853,47 @@ def _total_code_over_m(
             for i, m in enumerate(m_tiers)
             if int(m) in published
         },
+    }
+
+
+def _published_law_against_its_own_corpora(
+    demand: Mapping[str, Any], published_corpus_json: Path | str | None, bits_per_residue: float
+) -> dict[str, Any] | None:
+    """`PUBLISHED_CORPUS_CROSSING_NOTE`: the law at each calibration corpus's own M against that corpus's raw size.
+
+    The law is evaluated at the number of families the corpus actually holds, not at the nearest tier of
+    `K_reuse_by_m_bits`, so the comparison is the law against the data it was fitted to. `K_shared_over_raw_size`
+    is beside it because the M-independent term alone already crosses the smallest corpora.
+    """
+    if published_corpus_json is None:
+        return None
+    path, prior = Path(published_corpus_json).resolve(), demand["published_prior"]
+    digest = sha256_file(path)
+    if digest != str(prior["source_sha256"]):
+        raise RuntimeError(f"{path} is not the receipt the published prior cites: its sha256 is {digest}")
+    corpus = json.loads(path.read_text(encoding="utf-8"))["stage1c_expanded_zero_leakage_corpus"]
+    k_shared, a_bits, alpha = float(prior["K_shared_bits"]), float(prior["A_bits"]), float(prior["alpha"])
+    sizes = [(int(s["n_families"]), int(s["total_tokens"])) for s in corpus["nested_subsets"].values()]
+    sizes.append((int(corpus["m_full_effective_families"]), int(corpus["full_total_tokens"])))
+    by_corpus: dict[str, Any] = {}
+    for m_val, residues in sorted(sizes):
+        raw = float(residues) * float(bits_per_residue)
+        k_reuse = k_shared + a_bits * float(m_val) ** alpha
+        by_corpus[str(m_val)] = {
+            "m_superfamilies": m_val,
+            "residues": residues,
+            "raw_size_bits": raw,
+            "K_reuse_bits": k_reuse,
+            "K_reuse_over_raw_size": k_reuse / raw,
+            "exceeds_raw_size": bool(k_reuse > raw),
+            "K_shared_over_raw_size": k_shared / raw,
+        }
+    return {
+        "note": PUBLISHED_CORPUS_CROSSING_NOTE,
+        "source_sha256": digest,
+        "law": {"K_shared_bits": k_shared, "A_bits": a_bits, "alpha": alpha},
+        "bits_per_residue_raw": float(bits_per_residue),
+        "by_corpus": by_corpus,
     }
 
 
@@ -1039,6 +1089,7 @@ def analyze_prequential_demand_probe(
     reference_window_steps: int = PROBE_REFERENCE_WINDOW_STEPS,
     n_bootstrap: int = DEFAULT_BOOTSTRAP_DRAWS,
     bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
+    published_corpus_json: Path | str | None = None,
 ) -> dict[str, Any]:
     """Read the probe from whatever finished runs `probe_dir` holds (`runs/`, `step_logs/`).
 
@@ -1243,6 +1294,19 @@ def analyze_prequential_demand_probe(
             "claimed description length to a conditional code for 15% of the corpus, and not a bound on demand."
         )
     raw_size = _corpus_raw_size(readings, published_k_reuse)
+    own_corpora = _published_law_against_its_own_corpora(demand, published_corpus_json, raw_size["bits_per_residue_raw"])
+    if own_corpora is not None:
+        crossed = {m: row for m, row in own_corpora["by_corpus"].items() if row["exceeds_raw_size"]}
+        if crossed:
+            ratios = ", ".join(f"{row['K_reuse_over_raw_size']:.2f}" for _, row in sorted(crossed.items(), key=lambda kv: int(kv[0])))
+            shared = [m for m, row in crossed.items() if row["K_shared_over_raw_size"] > 1.0]
+            reading.append(
+                f"The published law exceeds the raw size of the corpora it was calibrated on: at M = "
+                f"{', '.join(sorted(crossed, key=int))} it claims {ratios} times the residues those corpora hold. A "
+                "reusable demand that contains no data volume at all cannot be the description length of any "
+                "particular corpus, and this one is a function of M alone."
+                + (f" At M = {', '.join(sorted(shared, key=int))} the M-independent term K_shared already exceeds it on its own." if shared else "")
+            )
     crossed = {m: row for m, row in raw_size["by_m"].items() if row.get("published_K_reuse_exceeds_raw_size")}
     shares = [row["published_K_reuse_over_raw_size"] for row in raw_size["by_m"].values() if "published_K_reuse_over_raw_size" in row]
     if shares:
@@ -1300,6 +1364,7 @@ def analyze_prequential_demand_probe(
             "published_K_reuse_by_m_bits": {str(m): k for m, k in sorted(published_k_reuse.items())},
             "probe_capacity_difference_bits": capacity_difference,
             "corpus_raw_size": raw_size,
+            "published_law_against_its_own_corpora": own_corpora,
         },
         "reading": reading,
         "runs": sorted(readings, key=lambda r: r["run_id"]),
@@ -1326,6 +1391,7 @@ __all__ = [
     "PROBE_SCALE_GROUPS",
     "PROBE_TOTAL_CODE_NOTE",
     "PROBE_WARMUP_PASS_FRACTION",
+    "PUBLISHED_CORPUS_CROSSING_NOTE",
     "analyze_prequential_demand_probe",
     "build_probe_queue",
     "execute_probe_run",

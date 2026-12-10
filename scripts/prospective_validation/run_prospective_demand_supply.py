@@ -475,6 +475,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p_pa.add_argument("--n-bootstrap", type=int, default=DEFAULT_BOOTSTRAP_DRAWS)
     p_pa.add_argument("--seed", type=int, default=DEFAULT_BOOTSTRAP_SEED, help="Bootstrap RNG seed.")
+    p_pa.add_argument(
+        "--published-corpus-json",
+        type=Path,
+        default=None,
+        help=(
+            "The sealed receipt the frozen prediction cites (`published_prior.source_path`), read only to size the "
+            "corpora the published law was calibrated on; without it the law is not read against their raw size."
+        ),
+    )
 
     # Prequential estimator suite (controls and application; no frozen file)
     p_sq = sub.add_parser(
@@ -781,6 +790,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 m_full=args.m_full,
                 n_bootstrap=args.n_bootstrap,
                 bootstrap_seed=args.seed,
+                published_corpus_json=args.published_corpus_json,
             )
             print(json.dumps({"n_runs": res["n_runs"], "reading": res["reading"]}, indent=2))
             return 0
