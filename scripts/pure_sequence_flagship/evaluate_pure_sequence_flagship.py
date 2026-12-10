@@ -1903,8 +1903,8 @@ def build_historical_step_and_flops_ledger(
     r_spec: NextGenRunSpec,
     *,
     tokens_seen: int,
-    phase1_ws64_steps: int = 4300,
-    phase2_ws56_steps: int = 2478,
+    ws64_steps: int = 4300,
+    ws56_steps: int = 2478,
     mean_seq_len: float = 184.786,
     git_commit: str = "unknown",
     bundle_manifest_sha256: str = "",
@@ -1929,7 +1929,7 @@ def build_historical_step_and_flops_ledger(
     flops_attn = 12.0 * float(n_layers_eff) * float(d_model) * float(mean_seq_len) * float(tok)
     flops_total = flops_6nd + flops_attn
 
-    total_actual_steps = int(phase1_ws64_steps) + int(phase2_ws56_steps)
+    total_actual_steps = int(ws64_steps) + int(ws56_steps)
     return {
         "git_commit": str(git_commit),
         "bundle_manifest_sha256": str(bundle_manifest_sha256),
@@ -1944,7 +1944,7 @@ def build_historical_step_and_flops_ledger(
                 "grad_accum_steps": int(r_spec.grad_accum_steps),
                 "effective_sequences_per_step": 64 * int(r_spec.batch_size) * int(r_spec.grad_accum_steps),
                 "steps_per_epoch_nominal": 462,
-                "optimizer_steps_executed": int(phase1_ws64_steps),
+                "optimizer_steps_executed": int(ws64_steps),
             },
             {
                 "phase": 2,
@@ -1953,7 +1953,7 @@ def build_historical_step_and_flops_ledger(
                 "grad_accum_steps": int(r_spec.grad_accum_steps),
                 "effective_sequences_per_step": 56 * int(r_spec.batch_size) * int(r_spec.grad_accum_steps),
                 "steps_per_epoch_nominal": 528,
-                "optimizer_steps_executed": int(phase2_ws56_steps),
+                "optimizer_steps_executed": int(ws56_steps),
             },
         ],
         "compute_accounting": {
@@ -2037,8 +2037,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--gen-unmask-steps", type=int, default=64)
     p.add_argument("--gen-gibbs-steps", type=int, default=20)
     p.add_argument("--run-af3", action="store_true")
-    p.add_argument("--phase1-ws64-steps", type=int, default=4300)
-    p.add_argument("--phase2-ws56-steps", type=int, default=2478)
+    p.add_argument("--ws64-steps", type=int, default=4300)
+    p.add_argument("--ws56-steps", type=int, default=2478)
     p.add_argument("--git-commit", type=str, default=None)
     p.add_argument("--max-domainome-domains", type=int, default=0)
     p.add_argument("--max-proteingym-assays", type=int, default=0)
@@ -2304,8 +2304,8 @@ def main() -> None:
             ledger = build_historical_step_and_flops_ledger(
                 r_spec,
                 tokens_seen=tokens_seen,
-                phase1_ws64_steps=args.phase1_ws64_steps,
-                phase2_ws56_steps=args.phase2_ws56_steps,
+                ws64_steps=args.ws64_steps,
+                ws56_steps=args.ws56_steps,
                 mean_seq_len=mean_len_corpus,
                 git_commit=git_sha,
                 bundle_manifest_sha256=manifest_sha,

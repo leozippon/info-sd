@@ -255,7 +255,7 @@ def filter_decontaminated_candidates(
     all_forbidden_hashes = {seq_sha256(s) for s in all_forbidden_seqs}
     kmer_idx = build_kmer_index(all_forbidden_seqs, kmer_size=12)
 
-    stage1_kept: list[AnnotatedSequence] = []
+    prefilter_kept: list[AnnotatedSequence] = []
     removed_fold = 0
     removed_exact_sub = 0
     seen_cand_hashes: set[str] = set()
@@ -275,15 +275,15 @@ def filter_decontaminated_candidates(
             removed_exact_sub += 1
             continue
         seen_cand_hashes.add(h)
-        stage1_kept.append(rec)
+        prefilter_kept.append(rec)
 
     removed_diamond_30 = 0
     removed_diamond_95 = 0
     diamond_used = False
 
-    if diamond_bin is not None and stage1_kept:
+    if diamond_bin is not None and prefilter_kept:
         diamond_used = True
-        target_pairs = [(r.seq_id, r.sequence) for r in stage1_kept]
+        target_pairs = [(r.seq_id, r.sequence) for r in prefilter_kept]
         hits_30 = run_diamond_blastp_hits(
             diamond_bin,
             query_records=strict_30pct_queries,
@@ -305,7 +305,7 @@ def filter_decontaminated_candidates(
             sensitive=False,
         )
         final_kept: list[AnnotatedSequence] = []
-        for rec in stage1_kept:
+        for rec in prefilter_kept:
             if rec.seq_id in hits_30:
                 removed_diamond_30 += 1
                 continue
@@ -314,7 +314,7 @@ def filter_decontaminated_candidates(
                 continue
             final_kept.append(rec)
     else:
-        final_kept = stage1_kept
+        final_kept = prefilter_kept
 
     audit = {
         "n_candidates_in": len(candidates),

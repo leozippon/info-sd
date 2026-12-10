@@ -209,7 +209,7 @@ def test_natural_analysis_peaks_absorption_inversion_and_random_supply_alignment
     assert comp_only["n_runs_analyzed"] == 1
 
     # End-to-end CLI script
-    out_json = tmp_path / "stage2_summary.json"
+    out_json = tmp_path / "natural_summary.json"
     cli = REPO_ROOT / "scripts/demand_phase_diagram/analyse_supply_demand.py"
     proc = subprocess.run(
         [

@@ -296,18 +296,18 @@ def _run_orchestrator(args: argparse.Namespace, skip_existing: bool) -> int:
 
     multi_gpu_available = (not use_cpu) and (len(worker_slots) > 1)
     if multi_gpu_available:
-        phase1_runs = [r for r in pending_runs if not r.ddp_preferred]
-        phase2_runs = [r for r in pending_runs if r.ddp_preferred]
+        single_gpu_runs = [r for r in pending_runs if not r.ddp_preferred]
+        ddp_runs = [r for r in pending_runs if r.ddp_preferred]
     else:
-        phase1_runs = list(pending_runs)
-        phase2_runs = []
+        single_gpu_runs = list(pending_runs)
+        ddp_runs = []
 
     # Phase 1: Descending by estimated_tokens (Longest-Processing-Time-First)
-    phase1_runs.sort(
+    single_gpu_runs.sort(
         key=lambda r: (-int(r.estimated_tokens), -(int(r.n_sequences) * int(r.max_epochs)), r.run_id)
     )
     # Phase 2: Ascending by scale order (35m before 150m), then ascending by estimated_tokens
-    phase2_runs.sort(
+    ddp_runs.sort(
         key=lambda r: (
             SCALE_ORDER.index(r.scale_id) if r.scale_id in SCALE_ORDER else len(SCALE_ORDER),
             int(r.estimated_tokens),
@@ -315,8 +315,8 @@ def _run_orchestrator(args: argparse.Namespace, skip_existing: bool) -> int:
         )
     )
 
-    p1_tokens = sum(int(r.estimated_tokens) for r in phase1_runs)
-    p2_tokens = sum(int(r.estimated_tokens) for r in phase2_runs)
+    p1_tokens = sum(int(r.estimated_tokens) for r in single_gpu_runs)
+    p2_tokens = sum(int(r.estimated_tokens) for r in ddp_runs)
     total_matched_tokens = sum(int(r.estimated_tokens) for r in matched_runs)
 
     if args.dry_run:
@@ -328,17 +328,17 @@ def _run_orchestrator(args: argparse.Namespace, skip_existing: bool) -> int:
         print(f"Matched jobs:         {len(matched_runs)} (total_tokens={total_matched_tokens:,})")
         print(f"Already complete:     {len(skipped_ids)}")
         print(f"Pending jobs:         {len(pending_runs)} (pending_tokens={p1_tokens + p2_tokens:,})")
-        print(f"Phase 1 (1-GPU LPT):  {len(phase1_runs)} jobs (tokens={p1_tokens:,})")
-        for idx, r in enumerate(phase1_runs, start=1):
+        print(f"Phase 1 (1-GPU LPT):  {len(single_gpu_runs)} jobs (tokens={p1_tokens:,})")
+        for idx, r in enumerate(single_gpu_runs, start=1):
             print(
-                f"  [P1 {idx:03d}/{len(phase1_runs):03d}] {r.run_id} "
+                f"  [P1 {idx:03d}/{len(single_gpu_runs):03d}] {r.run_id} "
                 f"scale={r.scale_id} paradigm={r.paradigm} mult={r.multiplier:g}x "
                 f"epochs={r.max_epochs} est_tokens={int(r.estimated_tokens):,}"
             )
-        print(f"Phase 2 (DDP {len(worker_slots)}-GPU): {len(phase2_runs)} jobs (tokens={p2_tokens:,})")
-        for idx, r in enumerate(phase2_runs, start=1):
+        print(f"Phase 2 (DDP {len(worker_slots)}-GPU): {len(ddp_runs)} jobs (tokens={p2_tokens:,})")
+        for idx, r in enumerate(ddp_runs, start=1):
             print(
-                f"  [P2 {idx:03d}/{len(phase2_runs):03d}] {r.run_id} "
+                f"  [P2 {idx:03d}/{len(ddp_runs):03d}] {r.run_id} "
                 f"scale={r.scale_id} paradigm={r.paradigm} mult={r.multiplier:g}x "
                 f"epochs={r.max_epochs} est_tokens={int(r.estimated_tokens):,}"
             )
@@ -358,13 +358,13 @@ def _run_orchestrator(args: argparse.Namespace, skip_existing: bool) -> int:
         "n_matched_runs": len(matched_runs),
         "n_skipped_existing": len(skipped_ids),
         "n_pending_runs": len(pending_runs),
-        "phase1_n_runs": len(phase1_runs),
-        "phase2_n_runs": len(phase2_runs),
+        "phase1_n_runs": len(single_gpu_runs),
+        "phase2_n_runs": len(ddp_runs),
         "phase1_estimated_tokens": p1_tokens,
         "phase2_estimated_tokens": p2_tokens,
         "total_matched_estimated_tokens": total_matched_tokens,
-        "phase1_run_ids": [r.run_id for r in phase1_runs],
-        "phase2_run_ids": [r.run_id for r in phase2_runs],
+        "phase1_run_ids": [r.run_id for r in single_gpu_runs],
+        "phase2_run_ids": [r.run_id for r in ddp_runs],
         "runs": [r.to_dict() for r in matched_runs],
     }
     write_json_with_sha256(out_dir / "campaign_manifest.json", manifest_payload)
@@ -403,13 +403,13 @@ def _run_orchestrator(args: argparse.Namespace, skip_existing: bool) -> int:
 
     try:
         # Phase 1: Single-GPU Dynamic LPT Queue
-        if phase1_runs:
+        if single_gpu_runs:
             print(
-                f"{_utc_now()} [PHASE 1 START] {len(phase1_runs)} single-worker jobs across "
+                f"{_utc_now()} [PHASE 1 START] {len(single_gpu_runs)} single-worker jobs across "
                 f"{len(worker_slots)} slot(s) (LPT order)",
                 flush=True,
             )
-            queue: deque[RunSpec] = deque(phase1_runs)
+            queue: deque[RunSpec] = deque(single_gpu_runs)
             while queue or active_procs:
                 # Fill all idle slots immediately
                 for slot in worker_slots:
@@ -480,16 +480,16 @@ def _run_orchestrator(args: argparse.Namespace, skip_existing: bool) -> int:
                     time.sleep(1.0)
 
         # Phase 2: Multi-GPU torchrun DDP Executor
-        if phase2_runs:
+        if ddp_runs:
             torchrun_bin = _resolve_torchrun_binary()
             nproc = len(worker_slots)
             vis_gpus = ",".join(worker_slots)
             print(
-                f"{_utc_now()} [PHASE 2 START] {len(phase2_runs)} multi-GPU DDP jobs "
+                f"{_utc_now()} [PHASE 2 START] {len(ddp_runs)} multi-GPU DDP jobs "
                 f"(nproc_per_node={nproc})",
                 flush=True,
             )
-            for spec in phase2_runs:
+            for spec in ddp_runs:
                 log_path = logs_dir / f"{spec.run_id}.log"
                 log_fh = log_path.open("wb")
                 env = os.environ.copy()

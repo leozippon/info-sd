@@ -183,7 +183,7 @@ def _extract_h_uf_cal_strict(
     return None
 
 
-def _extract_stage2_milestone(m: Mapping[str, Any]) -> dict[str, Any]:
+def _extract_natural_milestone(m: Mapping[str, Any]) -> dict[str, Any]:
     tt_all = m.get("three_tier_bits") or {}
     native = tt_all.get("native") or {}
     tcal = tt_all.get("temperature_calibration") or {}
@@ -301,7 +301,7 @@ def summarize_phase_diagram_63(
         d_bucket = _infer_d_bucket(int(d_exact) if d_exact is not None else None, run_id)
         m_fam = _infer_m_families(rec.get("arm_id"), run_id)
 
-        milestones = [_extract_stage2_milestone(m) for m in (rec.get("milestones") or [])]
+        milestones = [_extract_natural_milestone(m) for m in (rec.get("milestones") or [])]
         milestones.sort(key=lambda x: x["epoch"])
         final = milestones[-1] if milestones else {}
 
@@ -1156,7 +1156,7 @@ def summarize_uniref50_240m(
         obj = _normalize_objective(rec.get("objective"))
         pc = rec.get("parameter_counts") or {}
         rs = rec.get("run_spec") or {}
-        milestones = [_extract_stage2_milestone(m) for m in (rec.get("milestones") or [])]
+        milestones = [_extract_natural_milestone(m) for m in (rec.get("milestones") or [])]
         milestones.sort(key=lambda x: x["epoch"])
         final = milestones[-1] if milestones else {}
 

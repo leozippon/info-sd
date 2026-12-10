@@ -570,8 +570,8 @@ def test_pure_seq_flagship_7pillar_endgame_and_provenance_ledger(tmp_path: Path,
             "--gen-max-len", "90",
             "--gen-unmask-steps", "4",
             "--gen-gibbs-steps", "2",
-            "--phase1-ws64-steps", "4300",
-            "--phase2-ws56-steps", "2478",
+            "--ws64-steps", "4300",
+            "--ws56-steps", "2478",
         ],
     )
     eg.main()
