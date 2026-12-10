@@ -2,6 +2,8 @@
 # Spot-resilient multi-GPU Prospective Validation & Multi-Seed Independent Arena Worker for Cuihu (c20250608).
 # Invoked inside Cuihu container via:
 #   /bin/sh -lc 'exec bash /mnt/c20250608/liuzipeng/scripts/run_cuihu_prospective_spot_worker.sh <task_key>'
+# or, with its state on another volume (see STATE_ROOT below):
+#   /bin/sh -lc 'INFOSD_STATE_ROOT=/mnt/c20250608_hs/liuzipeng exec bash /mnt/c20250608_hs/liuzipeng/scripts/run_cuihu_prospective_spot_worker.sh <task_key>'
 set -uo pipefail
 
 TASK_KEY="${1:?Usage: run_cuihu_prospective_spot_worker.sh <demand_cal*|demand_blind*|supply_cal_a|supply_cal_b|supply_collapse_*|capacity_knee_*|demand_common_core_eval|demand_retrain_*|prequential_demand_*|struct_div_*|m2000_multiseed*>}"
@@ -12,29 +14,32 @@ export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 export PYTHONUNBUFFERED=1
 
 USER_ROOT="/mnt/c20250608/liuzipeng"
-CODE_ROOT="${USER_ROOT}/infosd"
+# Everything the launcher deploys or writes (code bundles, prepared inputs, queues and outputs, logs and exit markers)
+# lives under STATE_ROOT; the Python environment and the older read-only bundles stay under USER_ROOT.
+STATE_ROOT="${INFOSD_STATE_ROOT:-${USER_ROOT}}"
+CODE_ROOT="${STATE_ROOT}/infosd"
 # Blind demand workers run the code bundle of the commit that froze the predictions: the run-worker gate requires the
 # frozen file shipped in it to hash to the blind queue's frozen_prediction_sha256.
-[[ "${TASK_KEY}" == demand_blind* ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_demand_blind"
+[[ "${TASK_KEY}" == demand_blind* ]] && CODE_ROOT="${STATE_ROOT}/code_bundles/infosd_demand_blind"
 # The supply, capacity-knee and common-core tasks each run their own code bundle: a clean `git archive` with its
 # .git_provenance.json.
-[[ "${TASK_KEY}" == supply_cal_* ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_supply_calibration"
-[[ "${TASK_KEY}" == supply_collapse_* ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_supply_collapse"
-[[ "${TASK_KEY}" == capacity_knee_* ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_capacity_knee"
+[[ "${TASK_KEY}" == supply_cal_* ]] && CODE_ROOT="${STATE_ROOT}/code_bundles/infosd_supply_calibration"
+[[ "${TASK_KEY}" == supply_collapse_* ]] && CODE_ROOT="${STATE_ROOT}/code_bundles/infosd_supply_collapse"
+[[ "${TASK_KEY}" == capacity_knee_* ]] && CODE_ROOT="${STATE_ROOT}/code_bundles/infosd_capacity_knee"
 # The single-GPU lane has its own bundle so that it can take a fix without touching the eight-GPU lanes' code.
-[[ "${TASK_KEY}" == capacity_knee_small ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_capacity_knee_single_gpu"
+[[ "${TASK_KEY}" == capacity_knee_small ]] && CODE_ROOT="${STATE_ROOT}/code_bundles/infosd_capacity_knee_single_gpu"
 [[ "${TASK_KEY}" == demand_common_core_eval || "${TASK_KEY}" == demand_retrain_* ]] \
-  && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_demand_common_core"
-[[ "${TASK_KEY}" == prequential_demand_* ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_prequential_demand_probe"
+  && CODE_ROOT="${STATE_ROOT}/code_bundles/infosd_demand_common_core"
+[[ "${TASK_KEY}" == prequential_demand_* ]] && CODE_ROOT="${STATE_ROOT}/code_bundles/infosd_prequential_demand_probe"
 ENV_BIN="${USER_ROOT}/envs/plm/bin"
 PYTHON_BIN="${ENV_BIN}/python"
 TORCHRUN_BIN="${ENV_BIN}/torchrun"
 
-PROSP_ROOT="${USER_ROOT}/prospective_validation"
-INPUTS_ROOT="${USER_ROOT}/data/prospective_inputs"
+PROSP_ROOT="${STATE_ROOT}/prospective_validation"
+INPUTS_ROOT="${STATE_ROOT}/data/prospective_inputs"
 STEP2_BUNDLE="${USER_ROOT}/s3_5_epistasis_inputs/step2_natural_bundle"
 OPEN_AUDIT_DIR="${USER_ROOT}/data/open_audit_bundle"
-LOG_DIR="${USER_ROOT}/logs/prospective_validation"
+LOG_DIR="${STATE_ROOT}/logs/prospective_validation"
 mkdir -p "${PROSP_ROOT}" "${LOG_DIR}"
 
 # Exit marker read by the hub supervisor: "running" from here on, rewritten as "exited" with the exit code by the EXIT
