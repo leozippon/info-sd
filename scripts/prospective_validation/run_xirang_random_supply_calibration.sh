@@ -1,21 +1,22 @@
 #!/usr/bin/env bash
 # Xirang 8xA100 worker for the random-data supply calibration (`calibrate-random-supply`) of the cross-supply
-# experiment, with the production settings of the `supply_rand_*` case in run_cuihu_prospective_spot_worker.sh.
+# experiment, at the registered 8,000 epochs and the library's defaults for the pool and the trajectory grid.
 #
 #   run_xirang_random_supply_calibration.sh <scale> <config_id|all>
 #
-# `all` trains Configs A, B and C one after another and writes the scale summary random_supply_calibration.json.
-# A single config id trains only that config in its own subdirectory, so concurrent jobs of one scale never write
-# the same file. Output directory, relative to the shared storage root:
+# `all` trains Configs A and B one after another. A single config id trains only that config in its own
+# subdirectory, so concurrent jobs of one scale never write the same file. Output directory, relative to the
+# shared storage root:
 #   prospective_validation/supply_data_collapse/random_supply_calibration/<scale>[/<config_id>]/
-# A config is finished when random_supply_<config_id>_<scale>_d<D_rand>_ep1200_s20261209.json and its .sha256
-# sidecar exist there.
+# A config is finished when random_supply_<config_id>_<scale>_d<D_rand>_ep8000_s20261209.json and its .sha256
+# sidecar exist there; the job's summary is random_supply_calibration.json (+ .sha256), and the weights of every
+# trajectory epoch are kept under trajectory_weights/.
 #
 # Xirang training jobs mount no shared storage; the dev-machine file hub serves it (GET/PUT /file/<rel>, GET
 # /tar_exact/<dir>). The job's start command fetches this script and runs it with INFOSD_HUB_URL and
 # INFOSD_HUB_TOKEN in the environment; neither is stored in the repository. The output directory is restored from
-# the hub at start (finished configs, the latest checkpoint and the Config C tokenizer, so a restarted job resumes
-# exactly), uploaded every minute while training and once more at exit; a final upload that keeps failing fails
+# the hub at start (finished configs, the latest checkpoint and the kept trajectory weights, so a restarted job
+# resumes exactly), uploaded every minute while training and once more at exit; a final upload that keeps failing fails
 # the job.
 set -euo pipefail
 
@@ -34,6 +35,7 @@ if [[ "${CONFIG}" != "all" ]]; then
   CONFIG_ARGS=(--configs "${CONFIG}")
 fi
 WORLD_SIZE=8
+EPOCHS=8000
 
 WORK="$(mktemp -d /dev/shm/infosd_supply_cal.XXXXXX)"
 OUT="${WORK}/out"
@@ -111,7 +113,26 @@ export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
 export PYTHONUNBUFFERED=1
 
-log "Random-supply calibration scale=${SCALE} config=${CONFIG} world_size=${NGPUS} git=${GIT_COMMIT} out=${REMOTE}"
+log "Random-supply calibration scale=${SCALE} config=${CONFIG} world_size=${NGPUS} epochs=${EPOCHS} git=${GIT_COMMIT} out=${REMOTE}"
+# The architecture each config trains, from the solver its one model constructor calls
+ARCH="$("${PY}" - "${SCALE}" "${CONFIG}" <<'PY'
+import json, sys
+from src.infosd.prospective_validation.demand_supply_matrix import (
+    SUPPLY_CONFIG_IDS, parse_nominal_params, solve_prospective_config_architecture,
+)
+scale, config = sys.argv[1], sys.argv[2]
+nominal = parse_nominal_params(scale)[1]
+out = {}
+for cid in SUPPLY_CONFIG_IDS if config == "all" else [config]:
+    spec, _, meta = solve_prospective_config_architecture(cid, scale, target_p_total=nominal)
+    out[cid] = {
+        "n_params_total": meta["n_params_total"], "n_params_sparse_engram": meta["n_params_sparse_engram"],
+        "engram_orders": list(spec.engram.orders) if spec.engram is not None else None,
+    }
+print(json.dumps(out))
+PY
+)"
+log "architecture ${ARCH}"
 env -u INFOSD_HUB_URL -u INFOSD_HUB_TOKEN "$(dirname "${PY}")/torchrun" \
   --standalone \
   --nnodes=1 \
@@ -122,7 +143,7 @@ env -u INFOSD_HUB_URL -u INFOSD_HUB_TOKEN "$(dirname "${PY}")/torchrun" \
   ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"} \
   --calibration-scale "${SCALE}" \
   --pool-tokens-per-param 0.80 \
-  --epochs 1200 \
+  --epochs "${EPOCHS}" \
   --weight-decay 0.0 \
   --seq-len 256 \
   --batch-size 64 \
