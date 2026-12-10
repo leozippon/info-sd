@@ -23,12 +23,9 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from ..core.io import write_json_with_sha256
 from ..memory_capacity.optimizers import build_named_optimizer, set_optimizer_lr
-from .corpus import (
-    NaturalBundle,
-    atomic_write_json_with_sha256,
-    sha256_file,
-)
+from .corpus import NaturalBundle, sha256_file
 from .evaluation import (
     evaluate_megascale_ddg,
     evaluate_proteingym_substitutions,
@@ -1071,7 +1068,7 @@ def execute_natural_run(
                         payload["preempt_signal"] = preempt_state["signal"]
                         payload["exit_code"] = PREEMPT_EXIT_CODE
                         if ctx.rank == 0:
-                            atomic_write_json_with_sha256(run_json_path, payload)
+                            write_json_with_sha256(run_json_path, payload)
                             if lease_manager is not None and active_lease is not None:
                                 lease_manager.release(active_lease)
                         if ctx.is_distributed:
@@ -1114,7 +1111,7 @@ def execute_natural_run(
                         epoch_done=epoch,
                         step_in_epoch=steps_per_epoch,
                     )
-                    atomic_write_json_with_sha256(run_json_path, payload)
+                    write_json_with_sha256(run_json_path, payload)
 
             # Persist immutable milestone snapshot (<run_id>_eXXXX.pt) on rank 0 without deleting on advance
             if epoch in milestone_ckpt_set:
