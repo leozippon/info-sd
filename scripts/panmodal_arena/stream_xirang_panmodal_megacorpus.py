@@ -1489,7 +1489,7 @@ class MegacorpusHubState:
         self.shards: dict[str, dict[str, dict[str, Any]]] = {}
         self.seen_3d_sha: set[bytes] = set()
         self.unique_3d_residues = 0
-        self.task_priority: dict[str, int] = {}
+        self.task_meta: dict[str, tuple[int, str]] = {}  # pending file name -> (priority, kind)
         self.refresh_progress()
 
     # -- shard cache ------------------------------------------------------- #
@@ -1646,21 +1646,25 @@ class MegacorpusHubState:
             run_p.unlink(missing_ok=True)
             _log(f"[megacorpus-hub] Reclaimed expired lease {run_p.stem} -> {dest_sub} (expiry #{n_exp})")
 
-    def _task_priority_locked(self, pend_p: Path) -> int:
-        prio = self.task_priority.get(pend_p.name)
-        if prio is None:
+    def _task_meta_locked(self, pend_p: Path) -> tuple[int, str]:
+        meta = self.task_meta.get(pend_p.name)
+        if meta is None:
             try:
-                prio = int(json.loads(pend_p.read_text(encoding="utf-8")).get("priority", DEFAULT_TASK_PRIORITY))
+                doc = json.loads(pend_p.read_text(encoding="utf-8"))
             except (FileNotFoundError, json.JSONDecodeError):
-                return DEFAULT_TASK_PRIORITY
-            self.task_priority[pend_p.name] = prio
-        return prio
+                return DEFAULT_TASK_PRIORITY, ""
+            meta = (int(doc.get("priority", DEFAULT_TASK_PRIORITY)), str(doc.get("kind", "")))
+            self.task_meta[pend_p.name] = meta
+        return meta
 
-    def pop_task(self, worker_id: str) -> dict[str, Any] | None:
+    def pop_task(self, worker_id: str, kinds: Sequence[str] = ()) -> dict[str, Any] | None:
+        """Lease the highest-priority pending task, restricted to `kinds` when given."""
         with self.lock:
             self._reclaim_expired_leases_locked()
             pend_d = self.queue_root / "pending"
-            for pend_p in sorted(pend_d.glob("*.json"), key=lambda p: (self._task_priority_locked(p), p.name)):
+            for pend_p in sorted(pend_d.glob("*.json"), key=lambda p: (self._task_meta_locked(p)[0], p.name)):
+                if kinds and self._task_meta_locked(pend_p)[1] not in kinds:
+                    continue
                 try:
                     doc = json.loads(pend_p.read_text(encoding="utf-8"))
                 except (FileNotFoundError, json.JSONDecodeError):
@@ -1672,7 +1676,7 @@ class MegacorpusHubState:
                 doc["n_claims"] = int(doc.get("n_claims", 0)) + 1
                 self._write_task_locked(self.queue_root / "running" / pend_p.name, doc)
                 pend_p.unlink(missing_ok=True)
-                self.task_priority.pop(pend_p.name, None)
+                self.task_meta.pop(pend_p.name, None)
                 return doc
         return None
 
@@ -1850,9 +1854,9 @@ def _make_hub_handler(state: MegacorpusHubState) -> type[BaseHTTPRequestHandler]
             if parsed.path.startswith("/work_pop/"):
                 wid = re.sub(r"[^A-Za-z0-9_.-]+", "_", parsed.path[len("/work_pop/") :].strip("/")) or "worker"
                 clen = int(self.headers.get("Content-Length", "0"))
-                if clen > 0:
-                    self.rfile.read(clen)
-                self._send_json(200, {"ok": True, "task": state.pop_task(wid)})
+                body_p = json.loads(self.rfile.read(clen).decode("utf-8")) if clen > 0 else {}
+                kinds_p = [str(k) for k in body_p.get("kinds") or ()]
+                self._send_json(200, {"ok": True, "task": state.pop_task(wid, kinds_p)})
                 return
             if parsed.path.startswith(("/work_renew/", "/work_ack/")):
                 route = "/work_renew/" if parsed.path.startswith("/work_renew/") else "/work_ack/"

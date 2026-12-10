@@ -284,6 +284,11 @@ def main() -> int:
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--min-free-gib", type=float, default=2.0, help="Free space every task must leave untouched.")
     ap.add_argument("--max-scratch-gib", type=float, default=36.0, help="Largest scratch one task may use.")
+    ap.add_argument(
+        "--task-kinds",
+        default="",
+        help="Comma-separated task kinds to take (e.g. named_seq_chunk where scratch is small); empty takes any.",
+    )
     ap.add_argument("--lease-sec", type=float, default=900.0)
     ap.add_argument("--max-idle-sec", type=float, default=4 * 3600.0)
     args = ap.parse_args()
@@ -313,6 +318,7 @@ def main() -> int:
     )
     idle_since, disk_gated = time.time(), False
     need_gib = args.min_free_gib + args.max_scratch_gib
+    task_kinds = [k.strip() for k in str(args.task_kinds).split(",") if k.strip()]
     while time.time() - idle_since < args.max_idle_sec:
         free_gib = shutil.disk_usage(args.scratch).free / 2**30
         if free_gib < need_gib:  # never pop work that could eat into the reserve; counts as idle time
@@ -323,7 +329,7 @@ def main() -> int:
             continue
         disk_gated = False
         try:
-            code, doc = hub.post_json(f"/work_pop/{args.worker_id}", {})
+            code, doc = hub.post_json(f"/work_pop/{args.worker_id}", {"kinds": task_kinds})
         except Exception as exc:
             wlog(f"work_pop transient error: {exc}")
             time.sleep(30.0)

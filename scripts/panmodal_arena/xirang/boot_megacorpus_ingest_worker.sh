@@ -11,6 +11,7 @@
 #   MEGACORPUS_MEM_GIB=           address-space cap per process (prlimit --as)
 #   MEGACORPUS_MIN_FREE_GIB=2     free disk every task must leave untouched
 #   MEGACORPUS_MAX_SCRATCH_GIB=36 largest scratch one task may use
+#   MEGACORPUS_TASK_KINDS=        comma-separated task kinds to take (empty: any)
 set -euo pipefail
 WORKER_ID="${1:?worker_id}"
 CODE_BUNDLE="${2:?code bundle rel path}"
@@ -43,7 +44,8 @@ worker() {  # worker <id>
   mkdir -p "$ROOT/scratch/$1"
   ${WRAP[@]+"${WRAP[@]}"} "$PY" -u scripts/panmodal_arena/xirang/megacorpus_ingest_worker.py --worker-id "$1" \
     --scratch "$ROOT/scratch/$1" --shield-dir "$ROOT/shield" \
-    --min-free-gib "${MEGACORPUS_MIN_FREE_GIB:-2}" --max-scratch-gib "${MEGACORPUS_MAX_SCRATCH_GIB:-36}"
+    --min-free-gib "${MEGACORPUS_MIN_FREE_GIB:-2}" --max-scratch-gib "${MEGACORPUS_MAX_SCRATCH_GIB:-36}" \
+    --task-kinds "${MEGACORPUS_TASK_KINDS:-}"
 }
 if [ "$N" -eq 1 ]; then
   worker "$WORKER_ID"

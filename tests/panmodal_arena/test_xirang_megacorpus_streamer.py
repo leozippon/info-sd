@@ -1023,8 +1023,16 @@ def test_hub_work_queue_lease_is_exclusive_and_expired_leases_are_reclaimed(tmp_
 
     hub = MegacorpusHubState(tmp_path / "hub", min_free_gib=0.01, forbid_root_overlay=False, lease_sec=0.3)
     pending = hub.queue_root / "pending"
-    (pending / "task_low.json").write_text(json.dumps({"task_id": "task_low", "priority": 50}), encoding="utf-8")
-    (pending / "task_high.json").write_text(json.dumps({"task_id": "task_high", "priority": 10}), encoding="utf-8")
+    for tid, prio, kind in (("task_low", 50, "named_seq_chunk"), ("task_high", 10, "struct3d_foldseek_flat")):
+        doc = {"task_id": tid, "priority": prio, "kind": kind}
+        (pending / f"{tid}.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    seq_only = hub.pop_task("w_seq", ["named_seq_chunk"])  # a kind filter skips higher-priority tasks of other kinds
+    assert seq_only is not None and seq_only["task_id"] == "task_low"
+    assert hub.ack_task("task_low", seq_only["lease_token"], {"ok": True})
+    (pending / "task_low.json").write_text(
+        json.dumps({"task_id": "task_low", "priority": 50, "kind": "named_seq_chunk"}), encoding="utf-8"
+    )
 
     first = hub.pop_task("w0")
     second = hub.pop_task("w1")
