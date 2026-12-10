@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tarfile
 import threading
@@ -1008,6 +1009,80 @@ def test_open_comparable_complement_streaming_rejects_l1_exact_and_admits_homolo
         with pytest.raises(RuntimeError, match="0 records from non-empty source"):
             run_sequence_streaming_worker(
                 work_dir=tmp_path / "work_empty", named_seq_sources=[f"jgi_gem={empty_src}"], **seq_worker_kwargs
+            )
+
+        # Same-pass Track B: a Track A run over a Foldseek flat DB also publishes every shield-evicted chain (L1
+        # annotation, L2, L3; never an L1 exact holdout) as complement shards, and its Track A output is unchanged
+        pdb_dir = tmp_path / "same_pass_pdbs"
+        pdb_dir.mkdir()
+        for acc, txt in [
+            ("EXACTUF", _make_beta_sheet_pdb_text(unseen_fold_test_seq, bfactor=94.0)),
+            ("BADACC1", _make_synthetic_helical_pdb_text(l1_ann_homolog_seq, bfactor=90.0)),
+            ("MIMIC3D", _make_beta_sheet_pdb_text(l3_fold_mimic_3d_seq, bfactor=92.0)),
+            ("HOM2D3D", _make_synthetic_helical_pdb_text(l2_homolog_3d_seq, bfactor=89.0)),
+            *[
+                (f"CLN3D{i:02d}", _make_synthetic_helical_pdb_text(sq, bfactor=88.0))
+                for i, sq in enumerate(clean_track_a_3d_seqs)
+            ],
+        ]:
+            (pdb_dir / f"AF-{acc}-F1-model_v6.pdb").write_text(txt, encoding="utf-8")
+        fs_db = tmp_path / "same_pass_db" / "mini"
+        fs_db.parent.mkdir()
+        subprocess.run([str(shield_dir / "bin/foldseek"), "createdb", str(pdb_dir), str(fs_db), "-v", "0"], check=True)
+        s3d_kwargs = {
+            "partition_idx": 0,
+            "num_partitions": 1,
+            "shield_dir": shield_dir,
+            "foldseek_db_sources": [f"foldseek_mini={fs_db}"],
+            "experimental_structures": True,
+            "skip_default_ebi_tarballs": True,
+            "batch_size": 8,
+            "first_shard_batch_size": 8,
+            "threads": 4,
+            "min_free_gib": 0.05,
+            "forbid_root_overlay": False,
+        }
+        plain_root, same_root = tmp_path / "track_a_only", tmp_path / "same_pass"
+        res_plain = run_struct3d_streaming_worker(
+            work_dir=tmp_path / "work_plain", dest_megacorpus_dir=plain_root, worker_tag="t_zero", **s3d_kwargs
+        )
+        res_same = run_struct3d_streaming_worker(
+            work_dir=tmp_path / "work_same",
+            dest_megacorpus_dir=same_root,
+            worker_tag="t_zero",
+            same_pass_complement_tag="t_open",
+            **s3d_kwargs,
+        )
+        assert res_plain["n_3d_chains_emitted"] == res_same["n_3d_chains_emitted"] == 3
+        assert res_same["n_complement_chains_emitted"] == 3
+        a_plain, a_same = (
+            sorted(
+                (json.loads(m.read_text(encoding="utf-8")) for m in r.glob("struct3d_shards/*/shard_manifest.json")),
+                key=lambda m: m["shard_id"],
+            )
+            for r in (plain_root, same_root)
+        )
+        for key in ("shard_id", "n_chains", "screened_count", "evicted_counts", "decontamination_shields"):
+            assert [m[key] for m in a_plain] == [m[key] for m in a_same]
+        comp_manifests = [
+            json.loads(m.read_text(encoding="utf-8"))
+            for m in same_root.glob("struct3d_open_complement_shards/*/shard_manifest.json")
+        ]
+        assert [m["shard_id"] for m in comp_manifests] == ["struct3d_open_comp_t_open_part00_shard0000"]
+        tb_same_path = same_root / TRACK_B_DEFAULT_INDEX_FILENAME
+        build_track_b_open_comparable_index(
+            same_root, output_path=tb_same_path, shield_dir=shield_dir, require_nonempty_complement=True
+        )
+        ds_same = IndexedPanModalDataset.from_index_file(tb_same_path)
+        s3d_same = {decode_tokens_u8(ds_same[ds_same.encode_3d_item_id(i)]["tokens"]) for i in range(ds_same.n_3d_items)}
+        assert s3d_same == set(clean_track_a_3d_seqs) | {l1_ann_homolog_seq, l3_fold_mimic_3d_seq, l2_homolog_3d_seq}
+        with pytest.raises(ValueError, match="same_pass_complement_tag needs a Track A run"):
+            run_struct3d_streaming_worker(
+                work_dir=tmp_path / "work_bad",
+                dest_megacorpus_dir=tmp_path / "bad",
+                tarball_sources=[str(tar_3d)],
+                same_pass_complement_tag="t_open",
+                **{**s3d_kwargs, "foldseek_db_sources": None},
             )
 
         # Verify real shield fingerprints helper still works untouched

@@ -270,7 +270,9 @@ def run_task(args: argparse.Namespace, hub: Hub, lease: LeasedTask, task: dict[s
                 quality = ["--entry-quality-tsv", str(tsv), "--min-ptm", str(task["min_ptm"])]
             else:
                 raise ValueError(f"Unknown quality source {task['quality']!r}")
-            for track in task["tracks"]:
+            # both tracks come from one pass: Track A publishes its shield-evicted chains as the Track B complement
+            same_pass = set(task["tracks"]) == {TRACK_A, TRACK_B}
+            for track in [TRACK_A] if same_pass else task["tracks"]:
                 cmd = [
                     *py, str(STREAMER), "stream-struct3d",
                     "--corpus-track", track,
@@ -283,6 +285,8 @@ def run_task(args: argparse.Namespace, hub: Hub, lease: LeasedTask, task: dict[s
                     *quality,
                     *_common_stream_args(args, hub, f"{tid}_{track[:4]}", work / track, log_p),
                 ]
+                if same_pass:
+                    cmd += ["--same-pass-complement-tag", f"{tid}_{TRACK_B[:4]}"]
                 if track == TRACK_B:
                     cmd.append("--complement-shield-evicted-only")
                 lease.run(cmd, log_p)

@@ -2661,12 +2661,23 @@ def run_struct3d_streaming_worker(
     max_scratch_gib: float = 120.0,
     forbid_root_overlay: bool = True,
     worker_tag: str = "",
+    same_pass_complement_tag: str = "",
     log_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Stream universe-wide 3D archives through Layer-1/2/3 shields (or open_comparable_complement) with fail-fast integrity."""
+    """Stream universe-wide 3D archives through Layer-1/2/3 shields (or open_comparable_complement) with fail-fast integrity.
+
+    `same_pass_complement_tag` (Track A over Foldseek flat DBs only) also publishes the Track B complement of the same
+    pass: every chain the Layer-1 annotation, Layer-2 or Layer-3 shield evicts (never a Layer-1 exact holdout), under
+    the part label a separate complement run with that worker tag would use. Track A output is unchanged.
+    """
     if corpus_track not in VALID_CORPUS_TRACKS:
         raise ValueError(f"Unsupported corpus_track={corpus_track!r}; expected {VALID_CORPUS_TRACKS}")
     is_complement = corpus_track == CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT
+    same_pass = bool(str(same_pass_complement_tag).strip())
+    if same_pass and (
+        is_complement or tarball_sources or cath_s40_tgz or enable_afdb50_cdn_4atom or not skip_default_ebi_tarballs
+    ):
+        raise ValueError("same_pass_complement_tag needs a Track A run over Foldseek flat DB sources only")
 
     enforce_cpu_only_worker_limits(max_threads=threads, nice_level=15)
     assert_safe_storage_mount(work_dir, min_free_gib=min_free_gib, forbid_root_overlay=forbid_root_overlay)
@@ -2681,7 +2692,9 @@ def run_struct3d_streaming_worker(
         if is_complement
         else f"struct3d{wtag_suffix}_part{partition_idx:02d}"
     )
-    target_shard_kind = STRUCT3D_COMPLEMENT_DIRNAME if is_complement else STRUCT3D_BASE_DIRNAME
+    comp_part_label = (
+        f"struct3d_open_comp_{slugify_source_tag(same_pass_complement_tag)}_part{partition_idx:02d}" if same_pass else ""
+    )
     p_work = work_dir / part_label
     ckpt_dir = p_work / "completed_sources"
     p_work.mkdir(parents=True, exist_ok=True)
@@ -2714,6 +2727,7 @@ def run_struct3d_streaming_worker(
         tkey_is_unseen = json.loads(tmap_p.read_text(encoding="utf-8"))
         track_a_existing_b32 = set()
 
+    comp_shield_fps = _collect_l1_exact_holdout_fingerprint(shield_dir) if same_pass else {}
     cached_3di = _load_cached_3di_map(shield_dir)
     seen_b32: set[bytes] = set()
 
@@ -2729,6 +2743,12 @@ def run_struct3d_streaming_worker(
     }
     if is_complement:
         totals["n_track_a_existing_skipped"] = 0
+    if same_pass:
+        totals["n_complement_chains_emitted"] = 0
+        totals["n_complement_shards_emitted"] = 0
+    comp_counter = 0
+    comp_buf: list[StreamingCandidate3D] = []
+    comp_owner: dict[str, str] = {}
     pending_l1_exact = 0
     pending_l1_ann = 0
     pending_l2_evicted = 0
@@ -2773,6 +2793,9 @@ def run_struct3d_streaming_worker(
             pending_l2_evicted += len(ev_l2)
             pending_l3_evicted += n_l3_here
             pending_screened += len(cands)
+            if same_pass:
+                kept_shas = {c_ok.seq_sha256_b32 for c_ok, _ in chains_to_emit}
+                _queue_complement([c for c in cands if c.seq_sha256_b32 not in kept_shas], source_tag, plddt_provenance)
         elif complement_shield_evicted_only:
             comp_selected: list[StreamingCandidate3D] = []
             l1_survivors: list[StreamingCandidate3D] = []
@@ -2850,26 +2873,48 @@ def run_struct3d_streaming_worker(
         pending_l3_evicted = 0
         pending_screened = 0
 
+        _publish_shard(
+            chains_to_emit,
+            shard_id,
+            source_tag,
+            plddt_provenance,
+            complement=is_complement,
+            shields=shield_fps,
+            screened_count=shard_screened,
+            evicted_counts=shard_evicted,
+        )
+
+    def _publish_shard(
+        chains: list[tuple[StreamingCandidate3D, np.ndarray]],
+        shard_id: str,
+        source_tag: str,
+        plddt_provenance: str,
+        *,
+        complement: bool,
+        shields: Mapping[str, Any],
+        screened_count: int | None,
+        evicted_counts: Mapping[str, int] | None,
+    ) -> None:
         local_shard = p_work / shard_id
         manifest = write_struct3d_megacorpus_shard(
             local_shard,
-            chains_to_emit,
+            chains,
             shard_id=shard_id,
             source_tag=source_tag,
-            decontamination_shields=shield_fps,
-            screened_count=shard_screened,
-            evicted_counts=shard_evicted,
+            decontamination_shields=shields,
+            screened_count=screened_count,
+            evicted_counts=evicted_counts,
             plddt_provenance=plddt_provenance,
             min_free_gib=min_free_gib,
             forbid_root_overlay=forbid_root_overlay,
         )
-        if is_complement:
+        if complement:
             manifest["corpus_track"] = CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT
             assert_no_forbidden_infra_strings(manifest, label="struct3d_open_complement_shard_manifest")
             write_json_with_sha256(local_shard / "shard_manifest.json", manifest)
         publish_shard_to_hub_or_dir(
             local_shard,
-            kind=target_shard_kind,
+            kind=STRUCT3D_COMPLEMENT_DIRNAME if complement else STRUCT3D_BASE_DIRNAME,
             shard_id=shard_id,
             hub_url=hub_url,
             hub_token=hub_token,
@@ -2878,9 +2923,13 @@ def run_struct3d_streaming_worker(
             min_free_gib=min_free_gib,
             forbid_root_overlay=forbid_root_overlay,
         )
-        totals["n_3d_chains_emitted"] += int(manifest["n_chains"])
-        totals["n_3d_residues_emitted"] += int(manifest["total_residues"])
-        totals["n_shards_emitted"] += 1
+        if same_pass and complement:
+            totals["n_complement_chains_emitted"] += int(manifest["n_chains"])
+            totals["n_complement_shards_emitted"] += 1
+        else:
+            totals["n_3d_chains_emitted"] += int(manifest["n_chains"])
+            totals["n_3d_residues_emitted"] += int(manifest["total_residues"])
+            totals["n_shards_emitted"] += 1
         _log(
             f"[{part_label}] Published {shard_id} ({source_tag}): chains={manifest['n_chains']:,}, "
             f"residues={manifest['total_residues']:,}, cum_chains={totals['n_3d_chains_emitted']:,}",
@@ -2899,6 +2948,41 @@ def run_struct3d_streaming_worker(
             },
             hub_token=hub_token,
         )
+
+    def _flush_complement() -> None:
+        """Publish the buffered same-pass complement as one Track B shard (Layer-1 exact holdouts never reach it)."""
+        nonlocal comp_counter
+        if not comp_buf:
+            return
+        chains = _extract_complement_3di_batch(
+            foldseek_bin, comp_buf, p_work, threads=threads, existing_3di_by_b32=cached_3di
+        )
+        n_cands = len(comp_buf)
+        comp_buf.clear()
+        if not chains:
+            return
+        shard_id = f"{comp_part_label}_shard{comp_counter:04d}"
+        comp_counter += 1
+        _publish_shard(
+            chains,
+            shard_id,
+            comp_owner["source_tag"],
+            comp_owner["plddt_provenance"],
+            complement=True,
+            shields=comp_shield_fps,
+            screened_count=n_cands,
+            evicted_counts=None,
+        )
+
+    def _queue_complement(cands: Sequence[StreamingCandidate3D], source_tag: str, plddt_provenance: str) -> None:
+        if comp_buf and comp_owner.get("source_tag") != source_tag:
+            _flush_complement()
+        comp_owner["source_tag"] = source_tag
+        comp_owner["plddt_provenance"] = plddt_provenance
+        for cand in cands:
+            comp_buf.append(cand)
+            if len(comp_buf) >= int(batch_size):
+                _flush_complement()
 
     # Candidate buffer holds chains of exactly one source tag (and one pLDDT provenance) at a time
     buf_3d: list[StreamingCandidate3D] = []
@@ -2923,6 +3007,9 @@ def run_struct3d_streaming_worker(
         buf_owner["plddt_provenance"] = plddt_provenance
         seen_b32.update(source_seen_b32)
         for cand in source_cands:
+            if cand.l1_annotation_evicted:
+                _queue_complement([cand], source_tag, plddt_provenance)
+                continue
             if is_complement and cand.seq_sha256_b32 in track_a_existing_b32:
                 totals["n_track_a_existing_skipped"] += 1
                 continue
@@ -3209,6 +3296,7 @@ def run_struct3d_streaming_worker(
                     member_mod_offset=f_off,
                     member_mod_stride=f_stride,
                     stats_out=st_fs,
+                    keep_l1_annotation_evicted=same_pass,
                 ):
                     source_cands_fs.append(cand)
                     if not is_remote_fs and len(source_cands_fs) >= stream_batch_cap:
@@ -3456,6 +3544,7 @@ def run_struct3d_streaming_worker(
         )
 
     _flush_buffer()
+    _flush_complement()
 
     post_hub_heartbeat(
         hub_url,
@@ -4747,6 +4836,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p3.add_argument("--track-a-megacorpus-dir", type=Path, default=None)
     p3.add_argument("--complement-shield-evicted-only", action="store_true")
+    p3.add_argument(
+        "--same-pass-complement-tag",
+        type=str,
+        default="",
+        help="Track A over Foldseek flat DBs: also publish the shield-evicted Track B complement under this worker tag",
+    )
     p3.add_argument("--cath-s40-tgz", type=str, default=None)
     p3.add_argument("--stripe-cath-s40", action="store_true")
     p3.add_argument("--foldseek-db-source", action="append", default=None)
@@ -4954,6 +5049,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             corpus_track=args.corpus_track,
             track_a_megacorpus_dir=args.track_a_megacorpus_dir,
             complement_shield_evicted_only=bool(args.complement_shield_evicted_only),
+            same_pass_complement_tag=args.same_pass_complement_tag,
             cath_s40_tgz=args.cath_s40_tgz,
             stripe_cath_s40=bool(args.stripe_cath_s40),
             foldseek_db_sources=args.foldseek_db_source,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from array import array
+from collections import defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
@@ -696,6 +697,7 @@ class StreamingCandidate3D:
     source_kind: str
     is_ca_reconstructed: bool = False
     precomputed_3di_u8: np.ndarray | None = None
+    l1_annotation_evicted: bool = False  # yielded only for a same-pass Track B complement, never for Track A
 
 
 def _reconstruct_missing_carbonyl_oxygen(coords: np.ndarray, valid_ncac: np.ndarray) -> None:
@@ -1100,8 +1102,13 @@ def iter_foldseek_flat_db(
     member_mod_offset: int = 0,
     member_mod_stride: int = 1,
     stats_out: dict[str, int] | None = None,
+    keep_l1_annotation_evicted: bool = False,
 ) -> Iterator[StreamingCandidate3D]:
     """Stream `(id, sequence, 3Di, Coordinate16 C_alpha)` from a Foldseek flat DB with `is_ca_reconstructed=True`.
+
+    With `keep_l1_annotation_evicted`, entries evicted by the Layer-1 annotation shield are also yielded, flagged
+    `l1_annotation_evicted` and with the family an exact-only shield would give them, for a Track B complement
+    built in the same pass; they leave `stats_out` and the duplicate set exactly as if they had been dropped.
 
     Foldseek flat DBs store no confidence values, so predicted structures take them from the supplied per-entry
     maps: an entry whose values are known must pass `min_plddt` (and `min_ptm`); an entry missing from a map is
@@ -1184,17 +1191,21 @@ def iter_foldseek_flat_db(
                 st["n_plddt_or_len_filtered"] += 1
                 continue
             acc = extract_uniprot_accession(hdr_raw)
-            if acc in layer1.forbidden_accs:
-                st["n_layer1_evicted"] += 1
-                st["n_layer1_annotation_evicted"] += 1
-                continue
             mapped_fam = layer1.clean_acc_to_fam.get(acc, "")
-            if mapped_fam in ("FORBIDDEN", "FORBIDDEN_BRIDGE") or is_family_forbidden(
-                mapped_fam, layer1.forbidden_sigs
-            ):
+            ann_evicted = (
+                acc in layer1.forbidden_accs
+                or mapped_fam in ("FORBIDDEN", "FORBIDDEN_BRIDGE")
+                or is_family_forbidden(mapped_fam, layer1.forbidden_sigs)
+            )
+            cnt = st
+            if ann_evicted:
                 st["n_layer1_evicted"] += 1
                 st["n_layer1_annotation_evicted"] += 1
-                continue
+                if not keep_l1_annotation_evicted:
+                    continue
+                cnt = defaultdict(int)  # later filters of an evicted entry do not count
+                if mapped_fam in ("FORBIDDEN", "FORBIDDEN_BRIDGE"):
+                    mapped_fam = ""
 
             mean_p = float("nan")
             if not experimental_structures:
@@ -1204,50 +1215,51 @@ def iter_foldseek_flat_db(
                 if (entry_plddt is not None and float(entry_plddt) < float(min_plddt)) or (
                     entry_ptm is not None and float(entry_ptm) < float(min_ptm)
                 ):
-                    st["n_plddt_or_len_filtered"] += 1
+                    cnt["n_plddt_or_len_filtered"] += 1
                     continue
                 if entry_plddt is None or (ptm_by_entry is not None and entry_ptm is None):
-                    st["n_confidence_null_kept"] += 1  # incomplete confidence is null, never a guessed value
+                    cnt["n_confidence_null_kept"] += 1  # incomplete confidence is null, never a guessed value
                 else:
                     mean_p = float(entry_plddt)
 
             seq_str = bytes(seq_mm[s_off : s_off + s_len]).rstrip(b"\x00\r\n ").decode("ascii", errors="ignore").upper()
             L = len(seq_str)
             if L < int(min_len) or L > int(max_len):
-                st["n_plddt_or_len_filtered"] += 1
+                cnt["n_plddt_or_len_filtered"] += 1
                 continue
             toks = encode_aa20_bytes(seq_str)
             if toks is None:
-                st["n_plddt_or_len_filtered"] += 1
+                cnt["n_plddt_or_len_filtered"] += 1
                 continue
 
             b32 = seq_sha256_bytes32(seq_str)
             if b32 in layer1.holdout_sha256_b32:
-                st["n_layer1_evicted"] += 1
-                st["n_layer1_exact_evicted"] += 1
+                cnt["n_layer1_evicted"] += 1
+                cnt["n_layer1_exact_evicted"] += 1
                 continue
-            if b32 in seen_sha256_b32:
-                st["n_duplicate_sha"] += 1
+            if not ann_evicted and b32 in seen_sha256_b32:
+                cnt["n_duplicate_sha"] += 1
                 continue
 
             ca_off, ca_len = ca_idx[key_id]
             ca_xyz = decode_foldseek_ca_entry(memoryview(ca_mm)[ca_off : ca_off + ca_len], L)
             if ca_xyz is None:
-                st["n_plddt_or_len_filtered"] += 1
+                cnt["n_plddt_or_len_filtered"] += 1
                 continue
             coords_ncaco, coord_mask = reconstruct_ncaco_from_ca_trace(ca_xyz)
             if float(coord_mask.mean()) < float(min_valid_frac):
-                st["n_plddt_or_len_filtered"] += 1
+                cnt["n_plddt_or_len_filtered"] += 1
                 continue
 
             ss_off, ss_len = ss_idx[key_id]
             ss_str = bytes(ss_mm[ss_off : ss_off + ss_len]).rstrip(b"\x00\r\n ").decode("ascii", errors="ignore").upper()
             z1_pre = encode_3di_sequence(ss_str) if len(ss_str) == L else None
 
-            seen_sha256_b32.add(b32)
+            if not ann_evicted:
+                seen_sha256_b32.add(b32)
             eff_fam = normalize_family_id(mapped_fam) or f"AF3D:{acc[:4] or 'UNKN'}"
             plddt_arr = np.full(L, mean_p, dtype=np.float32)
-            st["n_candidates_yielded"] += 1
+            cnt["n_candidates_yielded"] += 1
             yield StreamingCandidate3D(
                 record_id=f"AFDB50_{acc}",
                 sequence=seq_str,
@@ -1262,6 +1274,7 @@ def iter_foldseek_flat_db(
                 source_kind=source_kind,
                 is_ca_reconstructed=True,
                 precomputed_3di_u8=z1_pre,
+                l1_annotation_evicted=ann_evicted,
             )
     if n_entries_here == 0:
         raise RuntimeError(f"Foldseek flat DB {db_prefix} yielded 0 index entries (corrupt or empty .index)")
