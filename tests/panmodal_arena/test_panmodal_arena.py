@@ -580,11 +580,11 @@ def test_hill_curve_fit_and_end_to_end_queue_and_summary_cli(tmp_path: Path) -> 
     expected_emem = true_e50 * ((0.05 / 0.95) ** (1.0 / true_gamma))
     assert abs(fit["e_mem_epochs"] - expected_emem) / expected_emem < 0.03
 
-    # Build canonical dual-pool Cooldown-Annealed Bifurcated Flash-2 Finalist queue JSON via CLI
+    # Build the canonical dual-pool queue JSON via CLI
     full_q_path = tmp_path / "canonical_dual_pool_queue.json"
     assert run_arena_cli(["--build-queue-json", str(full_q_path)]) == 0
     full_q_doc = json.loads(full_q_path.read_text(encoding="utf-8"))
-    # 7 deep-saturation 2M pure_random (5 SOTA + 2 CD Bifurcated ISD) + 8 synthetic 35M (5 SOTA + iso_active + 2 CD Bifurcated ISD) = 15 runs
+    # 7 deep-saturation 2M pure_random (5 SOTA + 2 Champion ISD) + 8 synthetic 35M (5 SOTA + iso_active + 2 Champion ISD) = 15 runs
     assert full_q_doc["n_runs"] == 15
 
     # Execute a mini-queue (1 SOTA + 1 Champion Fusion ISD Finalist across pure_random & synthetic) and summarize
