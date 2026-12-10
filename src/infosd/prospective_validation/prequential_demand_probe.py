@@ -726,13 +726,34 @@ RELABELLING_IS_INVALID_NOTE: str = (
     "curated-only subsets, not a re-analysis of these receipts, which hold three aggregate rows and no family "
     "identifiers at all."
 )
-CONTAMINATED_FAMILY_UNITS_NOTE: str = (
-    "This result counts families, and the family counts of this corpus are not counts of families: about half "
-    "of each unit is a metagenomic assembly group. The tiers measured here are the same fixed-size bundles "
-    "built the way the law's own calibration arms were built, so both sides of the comparison are in the same "
-    "units and the comparison is internally consistent: a gap of three orders of magnitude between what the "
-    "law asserts and what is measured holds whatever those units denote. It is reported second, and labelled, "
-    "because unlike the refutations above it would change if the units were corrected."
+FLAT_DATA_VOLUME_SLOPE_NOTE: str = (
+    "What to read if the deciding measurement returns a flat slope, so that neither group count nor data "
+    "volume is found to carry content.\n"
+    "That outcome would not leave the demand side empty. It would leave a measured decomposition without a "
+    "predictive scaling law: how much of a corpus's content is reusable can be stated, as saved traffic "
+    "against individually stored content on held-out data, with no supply constant and no family semantics in "
+    "either term, while how that quantity grows with anything would remain unpredicted. Those are different "
+    "conclusions and the second is a defensible place to stand. That decomposition is measured elsewhere in "
+    "this project and not here, so no figure for it is quoted in this receipt.\n"
+    "The axis to try next is diversity in sequence space rather than in label space: the number of distinct "
+    "clusters at a stated identity threshold, or the corpus's effective entropy. Both are computed from the "
+    "sequences themselves, need no annotation, and are therefore immune to the contamination that destroyed "
+    "the label axis, which is the specific reason to prefer them over any further attempt to count families."
+)
+PROBE_TIER_UNITS_NOTE: str = (
+    "This result counts families, and the tiers it counts are not families: they are 98 to 99 per cent "
+    "metagenomic assembly groups by count, and 97.6 to 99.4 per cent by training residues, with essentially no "
+    "curated family in them. That is not the population the law was fitted on, whose arms are about half "
+    "curated families. So evaluating the law at these tiers applies it outside the population it was fitted "
+    "on, and the ratio between what it asserts and what is measured here is not a test of the law on its own "
+    "terms. An earlier reading of this analysis claimed the two sides shared one set of units and were "
+    "therefore internally consistent; the composition measurement withdrew that, and the ratio must not be "
+    "quoted as a refutation.\n"
+    "What the measurement does establish stands on its own: over a corpus of fixed size, total code length is "
+    "nearly independent of how many groups the corpus is partitioned into. That bears on whether data volume "
+    "rather than group count is the axis carrying content, and it is reported for that reason. The refutations "
+    "in `refutations_without_family_semantics` are untouched by any of this, which is why they are stated "
+    "first and why the refutation does not depend on this result."
 )
 DEMAND_AXIS_NOTE: str = (
     "Family count demonstrably does not carry content, and data volume is the axis that could. These two "
@@ -744,8 +765,9 @@ DEMAND_AXIS_NOTE: str = (
     "alone exceeds two of those three corpora, which compares two numbers; and the exponent is exactly the "
     "two-point slope through the outer arms while still missing the middle arm, which is arithmetic on the "
     "receipt. Together those are a complete refutation, and none of them depends on the contamination.\n"
-    "Only then the result that does count families, labelled as such "
-    "(`results_in_contaminated_family_units`). Last, the axis itself is retired for this corpus: about half of "
+    "Only then the result that does count families, which is measured on tiers that are almost entirely "
+    "assembly groups and so is not a test of the law "
+    "(`results_in_units_the_law_was_not_fitted_on`). Last, the axis itself is retired for this corpus: about half of "
     "each calibration arm and a third of the full-corpus count are metagenomic assembly groups "
     "(`family_count_provenance`), and the arms cannot be corrected by relabelling, because each arm's gain was "
     "measured over the mixed corpus (`relabelling_is_invalid_because`). An exponent that barely moves when "
@@ -1001,10 +1023,12 @@ def _published_demand_against_its_own_corpora(
                     "law.determined_by_arms with law.law_residual_at_arms"
                 ),
             },
-            # Second, and labelled, because this one would change if the units were corrected
-            "results_in_contaminated_family_units": {
+            # Second, and labelled: measured on tiers that are almost entirely assembly groups, which is not
+            # the population the law was fitted on, so it is not a test of the law
+            "results_in_units_the_law_was_not_fitted_on": {
                 "family_count_effect": "by_scale.<size>.total_code.family_count_effect",
-                "why": CONTAMINATED_FAMILY_UNITS_NOTE,
+                "why": PROBE_TIER_UNITS_NOTE,
+                "is_a_test_of_the_published_law": False,
             },
             "family_count_carries_content": False,
             "data_volume_carries_content": None,
@@ -1012,6 +1036,13 @@ def _published_demand_against_its_own_corpora(
                 "nested corpora at three data volumes, each scored on one reserved holdout no corpus trains on"
             ),
             "data_volumes_measured_here": 1,
+            "if_data_volume_is_flat": {
+                "next_axis": (
+                    "diversity in sequence space: distinct clusters at a stated identity threshold, or the "
+                    "corpus's effective entropy"
+                ),
+                "note": FLAT_DATA_VOLUME_SLOPE_NOTE,
+            },
             "family_axis_retired_for_this_corpus": True,
         },
     }

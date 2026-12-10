@@ -31,8 +31,9 @@ from src.infosd.prospective_validation.demand_supply_matrix import (
     enforce_prospective_phase_and_blind_gate,
 )
 from src.infosd.prospective_validation.prequential_demand_probe import (
-    CONTAMINATED_FAMILY_UNITS_NOTE,
+    PROBE_TIER_UNITS_NOTE,
     DEMAND_AXIS_NOTE,
+    FLAT_DATA_VOLUME_SLOPE_NOTE,
     RELABELLING_IS_INVALID_NOTE,
     PROBE_ANALYSIS_SCHEMA,
     PROBE_FAMILY_COUNT_NOTE,
@@ -689,6 +690,13 @@ def test_probe_analysis_reads_the_published_demand_against_the_corpora_it_was_ca
     assert axis["family_count_carries_content"] is False
     assert axis["data_volume_carries_content"] is None and axis["data_volumes_measured_here"] == 1
     assert "three data volumes" in axis["data_volume_decided_by"]
+    # A reader who reaches a flat slope is given somewhere to go, and told that a flat slope leaves a measured
+    # decomposition rather than nothing. Both clauses state limits on what this receipt concludes, not findings
+    onward = axis["if_data_volume_is_flat"]
+    assert "distinct clusters" in onward["next_axis"] and "effective entropy" in onward["next_axis"]
+    assert onward["note"] == FLAT_DATA_VOLUME_SLOPE_NOTE
+    assert "without a predictive scaling law" in FLAT_DATA_VOLUME_SLOPE_NOTE
+    assert "measured elsewhere in this project and not here" in FLAT_DATA_VOLUME_SLOPE_NOTE
     # The ordering is the argument: what needs no family semantics is stated first and separately from what
     # counts families, so the refutation visibly does not rest on how families were counted
     clean = axis["refutations_without_family_semantics"]
@@ -698,11 +706,14 @@ def test_probe_analysis_reads_the_published_demand_against_the_corpora_it_was_ca
         "exponent_is_a_two_point_slope_missing_its_third_point",
     }
     assert all("by_corpus" in v or "law." in v for v in clean.values())
-    dirty = axis["results_in_contaminated_family_units"]
+    dirty = axis["results_in_units_the_law_was_not_fitted_on"]
     assert dirty["family_count_effect"] == "by_scale.<size>.total_code.family_count_effect"
-    assert dirty["why"] == CONTAMINATED_FAMILY_UNITS_NOTE
-    # The clause that keeps the self-disclosure from being dropped as an awkward caveat
-    assert "both sides of the comparison are in the same" in CONTAMINATED_FAMILY_UNITS_NOTE
+    assert dirty["why"] == PROBE_TIER_UNITS_NOTE
+    # The probe tiers are almost purely assembly groups while the law was fitted on half-curated arms, so
+    # the ratio between them is not a test of the law, and the output has to say so rather than imply it
+    assert dirty["is_a_test_of_the_published_law"] is False
+    assert "not a test of the law on its own" in PROBE_TIER_UNITS_NOTE
+    assert "must not be quoted as a refutation" in PROBE_TIER_UNITS_NOTE
     # And the clause refuting the rescue someone will attempt from the exponent barely moving
     assert "is a two-point slope being scale-free" in DEMAND_AXIS_NOTE
     assert axis["family_axis_retired_for_this_corpus"] is True and axis["note"] == DEMAND_AXIS_NOTE

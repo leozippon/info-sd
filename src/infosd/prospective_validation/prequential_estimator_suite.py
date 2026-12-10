@@ -199,6 +199,28 @@ KEYED_PAYLOAD_READOUT_BATCH: int = 256
 # any corpus: a payload table is itself the first uniform draw of its corpus's stream, so the same seed hands the
 # filler the very payload it is meant to replace and the control silently reads nil for every model.
 KEYED_PAYLOAD_FILLER_SEED: int = 20261231
+# Why the keyed-payload components below are unit-tested but have never been run on a cluster.
+#
+# They were built to separate two explanations of why masked objectives store less than autoregressive ones:
+# that they reach less of the content, or that they have less capacity for it. A keyed payload makes the
+# content's code length exact in closed form and its addressable share exact per objective, so the two come
+# apart. `keyed_payload_code_lengths`, `keyed_payload_reachability`, `supply_slope`, the point-mass corpus in
+# `load_probe_corpus` and `read_keyed_payload_codes` are complete and tested, including against an oracle that
+# has stored the map and against a model that answers only from the prefix it was shown.
+#
+# They were not run because a more direct test of the same question became available on infrastructure that
+# already exists. Autoregressive training conditions on a deterministic path, so memorizing is a lookup on one
+# fixed key; a masked objective resamples the visible context every pass, so storing the same content needs a
+# function robust to an enormous family of keys. Freezing the mask per sequence across all passes tests that
+# directly, in minutes on one GPU, and needs no new corpus type, queue or executor. Building a second executor
+# to measure what a running queue can measure would have put two sources behind one quantity.
+#
+# They are kept rather than deleted: the closed-form reference and the reachability weights are the only exact
+# ones available here, and the readout is the only instrument that scores all three objectives under a single
+# order. If the frozen-mask result needs a storage ceiling to be read against, this is it, already validated.
+# One confound remains designed and unimplemented: autoregressive scoring also conditions on the payload
+# prefix, which is vacuous once the key is read but a real shortcut before it, and `filler_prefix` measures
+# only the prefix's contribution at readout, not during training.
 KEYED_PAYLOAD_READOUT_NOTE: str = (
     "Stored bits are `content_bits` less the code length of the payload given its key, read on fresh sequences of "
     "keys the run trained on. The code is a joint one: the chain rule over payload positions, each conditioned on "

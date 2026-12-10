@@ -16,6 +16,16 @@ Two worked examples, both in `prequential_demand_probe.py`:
 
 The probe's family-count effect carries `bound: "lower"`, and a test asserts the label. A single pass under-learns family structure, so the measured effect bounds the true one from below only. Labelled, the figure says the law overstates by at least that factor; unlabelled, the same number would be quoted as a two-sided estimate, which the measurement does not support in the other direction.
 
+### Guard a limit, not a finding
+
+A guard protects wording against drift. It does not protect a claim against being wrong, and on a false clause it makes the error harder to remove rather than easier to find.
+
+This rule found its own limit within hours of being written. The probe's family-count effect was reported with a clause asserting that the measured tiers and the law's calibration arms shared one set of units, so that the comparison between them held whatever those units denoted, and a test asserted that clause so a later reader could not soften it. A composition measurement then showed the tiers were almost entirely metagenomic assembly groups while the arms were about half curated families, so the clause was false and the comparison was not a test of the law at all. The guard would have preserved the false clause faithfully.
+
+So guard the clause that states a limit, not the clause that states a finding. A limit — this is a lower bound, this is not a test of the law, this cannot be corrected by relabelling — stays true as evidence accumulates, and guarding it prevents the failure that actually happens, which is someone quietly dropping an inconvenient qualification. A finding can be overturned, and guarding it entrenches it against the evidence that should overturn it. Of the guards in `prequential_demand_probe.py`, the two that survived contact with new evidence both state limits; the one that failed stated a finding.
+
+When a guarded clause does turn out false, replace the constant and record the withdrawal inside it. Do not loosen the test until it passes: that leaves the module asserting a weakened version of something that should have been removed.
+
 ## Keep halves of a claim apart when they rest on different evidence
 
 A conclusion whose negative and positive halves have different support should say so in its own fields, not merge into one assertion. Report what is measured as measured, and what is conjectured as null, with a field naming the measurement that would settle it.
