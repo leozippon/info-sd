@@ -149,6 +149,7 @@ WAVES: tuple[str, ...] = (
     "second_corpus",
     "replication",
     "supply_configuration_b",
+    "nested_corpus",
 )
 # The supply comparison: the reference configuration against the demand matrix's Config B (two thirds of its
 # parameters in sparse Engram tables), both under the one objective Config B is built for.
@@ -203,6 +204,16 @@ def _scale_slug(scale_id: str) -> str:
     return str(scale_id).strip().lower().replace(".", "p")
 
 
+def _corpus_key(m_superfamilies: int, nested_d_tokens: int = 0) -> str:
+    """Name of a natural corpus in run ids and in the analysis: its M and, for a nested subsample, its target D."""
+    return f"m{int(m_superfamilies)}" + (f"_d{int(nested_d_tokens) / 1.0e6:g}m" if nested_d_tokens else "")
+
+
+def nested_corpus_dir(bundle_dir: Path | str, nested_d_tokens: int) -> Path:
+    """Where the compact bundle keeps its nested subsample of `nested_d_tokens` residues, a bundle of its own."""
+    return Path(bundle_dir) / f"nested_d{int(nested_d_tokens)}"
+
+
 # --------------------------------------------------------------------------- #
 # 1. Design, run specs and queue
 # --------------------------------------------------------------------------- #
@@ -251,6 +262,7 @@ class KneeRunSpec:
     precision: str = "bf16"
     eval_draws: int = DEFAULT_EVAL_DRAWS
     config_id: str = CONFIG_A_ID
+    nested_d_tokens: int = 0
 
     def __post_init__(self) -> None:
         if self.objective not in OBJECTIVES:
@@ -265,8 +277,8 @@ class KneeRunSpec:
             if int(self.m_superfamilies) < 2 or int(self.random_pool_tokens) != 0:
                 raise ValueError(f"{self.run_id}: a natural run needs m_superfamilies and no random pool")
         elif self.corpus == CORPUS_RANDOM_POOL:
-            if int(self.random_pool_tokens) < RANDOM_POOL_SEQ_LEN or int(self.m_superfamilies) != 0:
-                raise ValueError(f"{self.run_id}: a random-pool run needs random_pool_tokens and no superfamilies")
+            if int(self.random_pool_tokens) < RANDOM_POOL_SEQ_LEN or int(self.m_superfamilies) != 0 or int(self.nested_d_tokens) != 0:
+                raise ValueError(f"{self.run_id}: a random-pool run needs random_pool_tokens and no natural corpus")
         else:
             raise ValueError(f"{self.run_id}: unsupported corpus {self.corpus!r}")
         traj = tuple(int(e) for e in self.trajectory_epochs)
@@ -280,10 +292,12 @@ class KneeRunSpec:
     def to_dict(self) -> dict[str, Any]:
         out = asdict(self)
         out["trajectory_epochs"] = [int(e) for e in self.trajectory_epochs]
-        # The reference configuration is not written: its specs, and the config hash a run resumes under, are
-        # those of the runs made before the sweep held a second configuration.
+        # The reference configuration and the corpus that is not nested are not written: their specs, and the
+        # config hash a run resumes under, are those of the runs made before the sweep held either.
         if self.config_id == CONFIG_A_ID:
             del out["config_id"]
+        if not self.nested_d_tokens:
+            del out["nested_d_tokens"]
         return out
 
     @classmethod
@@ -291,8 +305,11 @@ class KneeRunSpec:
         return cls(**{**data, "trajectory_epochs": tuple(int(e) for e in data["trajectory_epochs"])})
 
 
-def _horizon(design: Mapping[str, Any], objective: str, target_params: int) -> tuple[int, tuple[int, ...]]:
-    """`(epochs, trajectory_epochs)` of one objective and capacity: the default, or its extended horizon."""
+def _horizon(design: Mapping[str, Any], objective: str, target_params: int, nested: bool = False) -> tuple[int, tuple[int, ...]]:
+    """`(epochs, trajectory_epochs)` of one objective and capacity: the default or its extended horizon, or the
+    nested corpus's own."""
+    if nested:
+        return int(design["nested_corpus"]["epochs"]), tuple(int(e) for e in design["nested_corpus"]["trajectory_epochs"])
     epochs = int(design["epochs"])
     trajectory = [int(e) for e in design["trajectory_epochs"]]
     for ext in design.get("extended_horizons", []):
@@ -315,7 +332,9 @@ def build_knee_queue(
     grid (first seed) on a second corpus, the design's `replication` entries (seeds and, per objective,
     tiers on one corpus of this queue; a run another wave already queues is not repeated), and
     `supply_configuration_b`: Config B under `SUPPLY_COMPARISON_OBJECTIVE` wherever the reference configuration
-    runs that objective on the first corpus (random pool; core grid at every seed; half-steps at the first). Within
+    runs that objective on the first corpus (random pool; core grid at every seed; half-steps at the first); and
+    `nested_corpus`: every objective on the first corpus's nested subsample, at the capacities and the horizon
+    the design gives that subsample, at every seed where a run takes one GPU and at the first seed otherwise. Within
     a wave: first seed before second, small capacities first, objectives interleaved, so that every
     objective's curve fills from the small end. A worker leases only specs of its own world size, so
     single-GPU and 8-GPU workers drain disjoint parts of one queue.
@@ -328,11 +347,11 @@ def build_knee_queue(
     extra_low = {str(k): [str(s) for s in v] for k, v in design.get("extra_low_scales", {}).items()}
 
     def _spec(
-        wave: str, corpus: str, objective: str, scale_id: str, seed: int, m: int, pool_tokens: int, config_id: str
+        wave: str, corpus: str, objective: str, scale_id: str, seed: int, m: int, pool_tokens: int, config_id: str, nested_d: int = 0
     ) -> KneeRunSpec:
         _, target = parse_nominal_params(scale_id)
-        epochs, trajectory = _horizon(design, objective, target)
-        where = f"m{m}" if corpus == CORPUS_NATURAL else CORPUS_RANDOM_POOL
+        epochs, trajectory = _horizon(design, objective, target, nested=bool(nested_d))
+        where = _corpus_key(m, nested_d) if corpus == CORPUS_NATURAL else CORPUS_RANDOM_POOL
         return KneeRunSpec(
             run_id=f"knee_{where}_{objective}{CONFIG_RUN_ID_TAGS[config_id]}_{_scale_slug(scale_id)}_seed{seed}",
             wave=wave,
@@ -354,6 +373,7 @@ def build_knee_queue(
             precision=str(training["precision"]),
             eval_draws=int(training["eval_draws"]),
             config_id=config_id,
+            nested_d_tokens=int(nested_d),
         )
 
     def _natural(
@@ -363,13 +383,14 @@ def build_knee_queue(
         m: int,
         keep: Callable[[str, int], bool] = lambda s, i: True,
         config_id: str = CONFIG_A_ID,
+        nested_d: int = 0,
     ) -> list[KneeRunSpec]:
         cells = []
         for seed_idx, seed in enumerate(wave_seeds):
             for obj_idx, objective in enumerate(objectives):
                 for scale_id in scales.get(objective, []):
                     if keep(scale_id, seed_idx):
-                        spec = _spec(wave, CORPUS_NATURAL, objective, str(scale_id), seed, m, 0, config_id)
+                        spec = _spec(wave, CORPUS_NATURAL, objective, str(scale_id), seed, m, 0, config_id, nested_d)
                         cells.append(((seed_idx, spec.target_p_total, obj_idx), spec))
         return [spec for _, spec in sorted(cells, key=lambda c: c[0])]
 
@@ -403,6 +424,15 @@ def build_knee_queue(
             config_id=CONFIG_B_ID,
         ),
     ]
+    nested = design["nested_corpus"]
+    waves["nested_corpus"] = _natural(
+        "nested_corpus",
+        dict.fromkeys(objectives, nested["scales"]),
+        seeds,
+        m,
+        lambda s, i: i == 0 or parse_nominal_params(s)[1] <= single_gpu_max,
+        nested_d=int(nested["target_d_tokens"]),
+    )
     if second_corpus_m is not None:
         waves["second_corpus"] = _natural("second_corpus", core, seeds[:1], int(second_corpus_m))
     run_ids = [spec.run_id for wave in waves.values() for spec in wave]
@@ -715,6 +745,27 @@ def subsample_demand_bundle(
     }
     write_json_with_sha256(out_dir / "bundle_manifest.json", manifest)
     return manifest
+
+
+def subsample_nested_corpus(bundle_dir: Path | str, design: Mapping[str, Any]) -> dict[str, Any]:
+    """Cut the design's nested corpus out of the compact bundle, as a bundle of its own inside it.
+
+    The compact bundle's first tier is the source of `subsample_demand_bundle`, so the nested training set is a
+    per-superfamily subsample of the compact one and the held-out sets are the compact bundle's, audited
+    again. The probe panel is the compact bundle's too: filtered against a training set, it stays whole
+    against a subset. Being the only tier of its bundle, the nested corpus is read out on the unseen homologs
+    it shares with the corpus it is nested in.
+    """
+    nested, root = design["nested_corpus"], Path(bundle_dir)
+    return subsample_demand_bundle(
+        root,
+        nested_corpus_dir(root, nested["target_d_tokens"]),
+        m_tiers=[int(design["corpus"]["m_superfamilies"])],
+        target_d_tokens=int(nested["target_d_tokens"]),
+        seed=int(nested["subsample_seed"]),
+        n_train_eval=int(design["corpus"]["n_train_eval"]),
+        probe_panel_dir=root / "probes" if (root / "probes" / PROBE_PANEL_META).is_file() else None,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -1205,12 +1256,15 @@ def execute_knee_run(
     if natural:
         if bundle is None:
             raise ValueError(f"{spec.run_id}: a natural run needs the corpus bundle")
+        if spec.nested_d_tokens:
+            bundle = ProspectiveNaturalBundle(nested_corpus_dir(bundle.root, spec.nested_d_tokens))
         stores = bundle.load_tier_stores(spec.m_superfamilies)
         train_store = stores["train"]
         corpus_meta: dict[str, Any] = {
             "kind": CORPUS_NATURAL,
             "m_superfamilies": int(spec.m_superfamilies),
             "bundle_manifest_sha256": sha256_file(bundle.root / "bundle_manifest.json"),
+            **({"nested_d_tokens": int(spec.nested_d_tokens)} if spec.nested_d_tokens else {}),
         }
         # Tiers are nested, so the unseen homologs of the smallest tier are held out for every tier: a run on a
         # larger tier is also read out on them, which puts every corpus of the bundle on one test set.
@@ -2402,9 +2456,16 @@ def _log_knee_ratio_against_supply(
 
 
 def _cross_corpus(
-    corpora: Mapping[str, Mapping[str, Any]], *, n_draws: int, rng: np.random.Generator
+    corpora: Mapping[str, Mapping[str, Any]],
+    runs: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    n_draws: int,
+    rng: np.random.Generator,
 ) -> dict[str, Any]:
-    """Every larger-M corpus against the smallest, per objective and epoch: where the curve bends and how high.
+    """Every larger-M corpus against the smallest, and every nested subsample against the corpus it is cut from.
+
+    A nested subsample is the pair of `_corpus_size_pair` (`kind: corpus_size`) and enters no other. A larger-M
+    corpus is compared per objective and epoch, as follows (`kind: superfamilies`).
 
     One `shared_shape_fit` of the two corpora's curves of one objective gives the knee ratio and the level
     ratio (larger M over smaller) with intervals. Two predictions stand beside both: the published sizing law,
@@ -2423,7 +2484,7 @@ def _cross_corpus(
     where the levels also carry the difference between the two test sets. A basis is present once six
     capacities of the larger corpus have it.
     """
-    keys = sorted(corpora, key=lambda k: int(corpora[k]["m_superfamilies"]))
+    keys = sorted((k for k in corpora if "nested_in" not in corpora[k]), key=lambda k: int(corpora[k]["m_superfamilies"]))
     out: dict[str, Any] = {}
     for key in keys[1:]:
         reference, other = corpora[keys[0]], corpora[key]
@@ -2463,6 +2524,7 @@ def _cross_corpus(
                 objectives[objective] = by_epoch
         out[f"{key}_against_{keys[0]}"] = {
             "pair": f"{key}/{keys[0]}",
+            "kind": "superfamilies",
             "predictions": {
                 "sizing_law_log_ratio": law_log_ratio,
                 "data_capped_log_ratio": 0.0,
@@ -2475,6 +2537,10 @@ def _cross_corpus(
             },
             "objectives": objectives,
         }
+    for key, corpus in corpora.items():
+        if corpus.get("nested_in") in corpora:
+            names = (corpus["nested_in"], key)
+            out[f"{names[0]}_against_{key}"] = _corpus_size_pair(names, corpora, runs, n_draws=n_draws, rng=rng)
     return out
 
 
@@ -2562,19 +2628,153 @@ def _supply_ratio(c: Mapping[str, float]) -> dict[str, Any]:
     return {**c, "predicted_log_knee_ratio": math.log(a / b) if a and b and a > 0.0 and b > 0.0 else None}
 
 
+def _run_reading_curves(
+    runs: Mapping[str, Sequence[Mapping[str, Any]]], reading: Callable[[Sequence[Mapping[str, Any]]], dict[str, Any] | None]
+) -> dict[str, list[dict[str, Any]]]:
+    """Per curve name, one row per capacity holding what `reading` takes from the trajectory of every seed's run.
+
+    `reading` is `calibrated_peak` or `reuse_at_individual_gain` at one setting; a run it reads nothing from
+    is absent, and so is a capacity none of whose runs is read.
+    """
+    curves: dict[str, list[dict[str, Any]]] = {}
+    for name, receipts in runs.items():
+        cells: dict[str, list[tuple[Mapping[str, Any], dict[str, Any]]]] = defaultdict(list)
+        for receipt in sorted(receipts, key=lambda r: int(r["run_spec"]["seed"])):
+            read = reading(receipt["trajectory"])
+            if read is not None:
+                cells[receipt["run_spec"]["scale_id"]].append((receipt["parameter_counts"], read))
+        rows = [
+            {
+                "scale_id": scale_id,
+                **{axis: _mean([counts[axis] for counts, _ in cell]) for axis in SUPPLY_AXES},
+                "values_by_seed": [read["value"] for _, read in cell],
+                "epoch_by_seed": [read["epoch"] for _, read in cell],
+                "n_at_last_readout": sum(bool(read.get("at_last_readout")) for _, read in cell),
+            }
+            for scale_id, cell in cells.items()
+        ]
+        curves[name] = sorted(rows, key=lambda r: r["n_params_total"])
+    return curves
+
+
 def _location_difference(
-    curves: Mapping[str, Sequence[Mapping[str, Any]]], *, n_draws: int, rng: np.random.Generator
+    curves: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    n_draws: int,
+    rng: np.random.Generator,
+    pair: tuple[str, str] = SUPPLY_COMPARISON_PAIR,
+    axes: Sequence[str] = tuple(SUPPLY_AXES),
+    level_ratios: bool = False,
 ) -> dict[str, Any]:
-    """`shared_shape_fit` of the two configurations' curves on each parameter axis (None where a curve is short)."""
+    """`shared_shape_fit` of the two curves of `pair` on each parameter axis (None where a curve is short)."""
     return {
         axis: shared_shape_fit(
             {name: np.log([r[axis] for r in rows]) for name, rows in curves.items()},
             {name: [r["values_by_seed"] for r in rows] for name, rows in curves.items()},
-            pairs=(SUPPLY_COMPARISON_PAIR,),
+            pairs=(pair,),
+            level_ratios=level_ratios,
             n_draws=n_draws,
             rng=rng,
         )
-        for axis in SUPPLY_AXES
+        for axis in axes
+    }
+
+
+def _corpus_size_pair(
+    names: tuple[str, str],
+    corpora: Mapping[str, Mapping[str, Any]],
+    runs: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    n_draws: int,
+    rng: np.random.Generator,
+) -> dict[str, Any]:
+    """A corpus against its nested subsample (`names`: larger, smaller): the same superfamilies and held-out
+    sets at two corpus sizes, per objective where the gain curve bends and how high it reaches.
+
+    Every comparison is one `shared_shape_fit` of the two corpora's curves; `log_knee_ratio` and
+    `log_level_ratio` are larger over smaller. A demand capped by the data, `K = D delta_h_reuse`, puts the
+    knee at `K / c` and so predicts `ln(D_larger / D_smaller)`, plus the log ratio of the plateau gains,
+    minus the log ratio of the supplies; a knee set by M alone predicts zero. `data_capped` lists those terms
+    with what is measured for them: the plateau gain as the fit's level ratio, the supply as the in-sweep
+    `individual_bits_per_param_max` of each corpus at its epoch (a lower bound on `c(t)`, the only supply
+    measured per corpus), and `corrected_log_ratio` their sum where both are read.
+
+    Four views, because the two corpora do not share a clock. `matched_epochs`: one readout epoch, the same
+    number of passes over each corpus, where the smaller corpus has taken fewer optimizer steps in proportion
+    to its size; if supply grows with steps the data-capped ratio at equal epochs falls below
+    `ln(D_larger / D_smaller)`, to zero for a supply proportional to steps. `matched_training_tokens`: the
+    readout epochs at which the two corpora have seen the same number of residues (within 2%), keyed
+    `<epoch of larger>/<epoch of smaller>`: equal steps, unequal passes. `calibrated_peaks`: per run the
+    largest gain over its trajectory with `Delta_cal <= DELTA_CAL_MAX_BITS` (`calibrated_peak`), which needs
+    no common clock once the runs have passed their peaks. `matched_individual_gain`: per run the gain where
+    `delta_h_individual` reaches a level (`reuse_at_individual_gain`), an equal stage of memorization, which
+    is an equal epoch where memorization follows the passes. The last two carry no supply term.
+    """
+    larger, smaller = names
+    d_tokens = {name: float(corpora[name]["d_tokens"]) for name in names}
+    log_d_ratio = math.log(d_tokens[larger] / d_tokens[smaller])
+
+    def _data_capped(fit: Mapping[str, Any] | None, supply: Mapping[str, float] | None) -> dict[str, Any]:
+        level = fit["log_level_ratio"]["/".join(names)]["value"] if fit is not None else None
+        log_supply = (
+            math.log(supply[larger] / supply[smaller]) if supply is not None and min(supply.values()) > 0.0 else None
+        )
+        return {
+            "log_d_ratio": log_d_ratio,
+            "log_plateau_gain_ratio": level,
+            "log_supply_ratio_in_sweep": log_supply,
+            "corrected_log_ratio": (
+                log_d_ratio + level - (log_supply or 0.0) if level is not None and (supply is None or log_supply is not None) else None
+            ),
+        }
+
+    def _fit(curves: Mapping[str, Sequence[Mapping[str, Any]]]) -> dict[str, Any] | None:
+        return _location_difference(curves, pair=names, axes=("n_params_total",), level_ratios=True, n_draws=n_draws, rng=rng)["n_params_total"]
+
+    objectives: dict[str, Any] = {}
+    for objective in corpora[larger]["objectives"]:
+        if objective not in corpora[smaller]["objectives"]:
+            continue
+        blocks = {name: corpora[name]["objectives"][objective] for name in names}
+
+        def _at_epochs(epoch_of: Mapping[str, str], blocks: Mapping[str, Mapping[str, Any]] = blocks) -> dict[str, Any]:
+            fit = _fit(
+                {
+                    name: [{"n_params_total": r["n_params_total"], "values_by_seed": r["delta_h_reuse_by_seed"]} for r in blocks[name]["curves"][epoch_of[name]]]
+                    for name in names
+                }
+            )
+            supply = {name: blocks[name]["in_sweep_supply"][epoch_of[name]]["individual_bits_per_param_max"] for name in names}
+            return {"fit": fit, "data_capped": _data_capped(fit, supply)}
+
+        def _over_trajectory(
+            reading: Callable[[Sequence[Mapping[str, Any]]], dict[str, Any] | None], objective: str = objective
+        ) -> dict[str, Any]:
+            curves = _run_reading_curves({name: [r for r in runs[name] if r["run_spec"]["objective"] == objective] for name in names}, reading)
+            fit = _fit(curves)
+            return {"curves": curves, "fit": fit, "data_capped": _data_capped(fit, None)}
+
+        epochs = {name: sorted(blocks[name]["curves"], key=int) for name in names}
+        same_tokens = [
+            (e_large, e_small)
+            for e_large in epochs[larger]
+            for e_small in epochs[smaller]
+            if abs(math.log(int(e_large) * d_tokens[larger] / (int(e_small) * d_tokens[smaller]))) < 0.02
+        ]
+        objectives[objective] = {
+            "matched_epochs": {e: _at_epochs({larger: e, smaller: e}) for e in epochs[larger] if e in epochs[smaller]},
+            "matched_training_tokens": {f"{e_l}/{e_s}": _at_epochs({larger: e_l, smaller: e_s}) for e_l, e_s in same_tokens},
+            "calibrated_peaks": _over_trajectory(lambda points: calibrated_peak(points, DELTA_CAL_MAX_BITS)),
+            "matched_individual_gain": {
+                f"{level:g}": _over_trajectory(lambda points, level=level: reuse_at_individual_gain(points, level))
+                for level in INDIVIDUAL_GAIN_SLICES_BITS
+            },
+        }
+    return {
+        "pair": "/".join(names),
+        "kind": "corpus_size",
+        "predictions": {"data_capped_log_ratio": log_d_ratio, "m_alone_log_ratio": 0.0, "d_tokens": d_tokens},
+        "objectives": objectives,
     }
 
 
@@ -2610,29 +2810,8 @@ def _supply_configuration_b(
     faster write at an equal asymptote moves the matched-horizon curves by the matched-horizon ratio and
     leaves the calibrated peaks where they are.
     """
-    def _curves(reading: Callable[[Sequence[Mapping[str, Any]]], dict[str, Any] | None]) -> dict[str, list[dict[str, Any]]]:
-        curves: dict[str, list[dict[str, Any]]] = {}
-        for name, receipts in runs.items():
-            cells: dict[str, list[tuple[Mapping[str, Any], dict[str, Any]]]] = defaultdict(list)
-            for receipt in sorted(receipts, key=lambda r: int(r["run_spec"]["seed"])):
-                read = reading(receipt["trajectory"])
-                if read is not None:
-                    cells[receipt["run_spec"]["scale_id"]].append((receipt["parameter_counts"], read))
-            rows = [
-                {
-                    "scale_id": scale_id,
-                    **{axis: _mean([counts[axis] for counts, _ in cell]) for axis in SUPPLY_AXES},
-                    "values_by_seed": [read["value"] for _, read in cell],
-                    "epoch_by_seed": [read["epoch"] for _, read in cell],
-                    "n_at_last_readout": sum(bool(read.get("at_last_readout")) for _, read in cell),
-                }
-                for scale_id, cell in cells.items()
-            ]
-            curves[name] = sorted(rows, key=lambda r: r["n_params_total"])
-        return curves
-
     def _view(reading: Callable[[Sequence[Mapping[str, Any]]], dict[str, Any] | None]) -> dict[str, Any]:
-        curves = _curves(reading)
+        curves = _run_reading_curves(runs, reading)
         return {"curves": curves, "fit": _location_difference(curves, n_draws=n_draws, rng=rng)}
 
     epochs = sorted(set.intersection(*(set(block["curves"]) for block in blocks.values())), key=int)
@@ -2808,7 +2987,66 @@ def _shared_shape_reading(label: str, joint: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _corpus_size_reading(name: str, block: Mapping[str, Any]) -> list[str]:
+    pair = block["pair"]
+    larger, smaller = pair.split("/")
+    d_tokens, capped = block["predictions"]["d_tokens"], block["predictions"]["data_capped_log_ratio"]
+    lines = [
+        f"{name}: the same superfamilies and held-out sets at D = {d_tokens[larger] / 1.0e6:.3g}M and "
+        f"{d_tokens[smaller] / 1.0e6:.3g}M residues; every ratio is {larger} over {smaller}. A demand capped by the data predicts "
+        f"the knee {_format_factor(capped)} higher, before the measured plateau gain and supply are taken in; a knee set by M "
+        "alone predicts x1. At equal epochs the smaller corpus has taken fewer optimizer steps in proportion to its size: if "
+        "supply grows with steps the data-capped ratio at equal epochs falls below that, to x1 for a supply proportional to "
+        "steps. Equal training tokens put the two corpora at equal steps; the calibrated peaks need no common clock once the "
+        "runs have passed them; equal delta_h_individual is an equal stage of memorization, on whichever clock memorization runs."
+    ]
+
+    def _view(label: str, view: Mapping[str, Any]) -> str:
+        fit, terms = view["fit"], view["data_capped"]
+        if fit is None:
+            return f"  {label}: not read (a corpus has fewer than six capacities)."
+        corrected = terms["corrected_log_ratio"]
+        predictions = (
+            ("x1", 0.0),
+            (f"the data-capped {_format_factor(capped)}", capped),
+            (f"the corrected {_format_factor(corrected)}" if corrected is not None else "", corrected),
+        )
+        level, supply = fit["log_level_ratio"][pair]["value"], terms["log_supply_ratio_in_sweep"]
+        return (
+            f"  {label}: knee ratio {_format_measured_ratio(fit['log_knee_ratio'][pair], predictions)}"
+            + (f"; plateau gain ratio {_format_factor(level)}" if level is not None else "")
+            + (f"; in-sweep supply ratio {_format_factor(supply)}" if supply is not None else "")
+            + (f"; data-capped prediction with those {_format_factor(corrected)}" if corrected is not None else "")
+            + "."
+            + (" The two curves differ in shape, so these ratios describe no common curve." if fit["collapse"]["shapes_differ"] else "")
+        )
+
+    for objective, views in block["objectives"].items():
+        for kind, text in (("matched_epochs", "equal epochs, epoch {}"), ("matched_training_tokens", "equal training tokens, epochs {}")):
+            if views[kind]:
+                key = list(views[kind])[-1]
+                lines.append(_view(f"{objective}, {text.format(key)}", views[kind][key]))
+        peaks = views["calibrated_peaks"]
+        at_horizon = " and ".join(
+            f"{sum(r['n_at_last_readout'] > 0 for r in rows)} of {len(rows)} capacities of {corpus}" for corpus, rows in peaks["curves"].items()
+        )
+        lines.append(
+            _view(f"{objective}, calibrated peaks (Delta_cal <= {DELTA_CAL_MAX_BITS:g} bits/res)", peaks)
+            + f" The peak is the last readout, a value at the horizon and not a maximum the run has passed, for {at_horizon}."
+        )
+        read = {level: view for level, view in views["matched_individual_gain"].items() if view["fit"] is not None}
+        lines.extend(_view(f"{objective}, equal delta_h_individual = {level} bits/res", view) for level, view in read.items())
+        if not read:
+            lines.append(
+                f"  {objective}, equal delta_h_individual: no level of {', '.join(views['matched_individual_gain'])} bits/res is "
+                "reached between two readouts by six capacities of both corpora."
+            )
+    return lines
+
+
 def _cross_corpus_reading(name: str, block: Mapping[str, Any]) -> list[str]:
+    if block["kind"] == "corpus_size":
+        return _corpus_size_reading(name, block)
     larger, smaller = block["pair"].split("/")
     predictions = block["predictions"]
     law = predictions["sizing_law_log_ratio"]
@@ -3081,7 +3319,8 @@ def analyze_knee_sweep(
     held-out homologs, a lower bound on `c(t)`; its maximum over capacities enters the alignment. Knees are
     aligned per epoch across objectives against every source, one estimator at a time (`alignment`), and the
     knee ratios are measured directly by `shared_shape_fit` and set beside every source's prediction. With a
-    second corpus, `cross_corpus` compares the two M per objective and epoch (`_cross_corpus`). All of that is
+    second corpus, `cross_corpus` compares the two M per objective and epoch; with the nested corpus, it also
+    compares the two D (`_cross_corpus`). All of that is
     the reference configuration; with Config B runs, `supply_configuration_b` compares the two configurations
     on each corpus both ran (`_supply_configuration_b`), with the asymptotic supply of `random_supply_dirs`.
     """
@@ -3099,11 +3338,20 @@ def analyze_knee_sweep(
     published = load_published_demand_prior(sizing_json) if sizing_json.is_file() else None
     reference_dir = root / str(design["mlm_reference_runs_dir"])
 
+    def _natural_by_corpus(found: Sequence[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:
+        """Natural receipts by corpus name, each M's own corpus before its nested subsample."""
+        grouped: dict[tuple[int, int], list[Mapping[str, Any]]] = defaultdict(list)
+        for receipt in found:
+            if receipt["corpus"]["kind"] == CORPUS_NATURAL:
+                grouped[(int(receipt["corpus"]["m_superfamilies"]), int(receipt["corpus"].get("nested_d_tokens", 0)))].append(receipt)
+        return {_corpus_key(*where): grouped[where] for where in sorted(grouped, key=lambda w: (w[0], w[1] > 0, -w[1]))}
+
     corpora: dict[str, Any] = {}
-    natural = [r for r in receipts if r["corpus"]["kind"] == CORPUS_NATURAL]
-    for m in sorted({int(r["corpus"]["m_superfamilies"]) for r in natural}):
-        runs = [r for r in natural if int(r["corpus"]["m_superfamilies"]) == m]
+    natural = _natural_by_corpus(receipts)
+    for corpus_key, runs in natural.items():
+        m = int(runs[0]["corpus"]["m_superfamilies"])
         d_tokens = int(runs[0]["corpus"]["realized_d_tokens"])
+        nested_in = {"nested_in": _corpus_key(m)} if runs[0]["corpus"].get("nested_d_tokens") else {}
         objectives = {
             o: _objective_block(runs, o, n_draws=int(bootstrap_draws), rng=rng)
             for o in OBJECTIVES
@@ -3161,9 +3409,10 @@ def analyze_knee_sweep(
                 "reference": {"d_tokens": reference[0]["d_tokens"], **_side(reference)},
                 "this_sweep": {"d_tokens": d_tokens, **_side(ours)},
             }
-        corpora[f"m{m}"] = {
+        corpora[corpus_key] = {
             "m_superfamilies": m,
             "d_tokens": d_tokens,
+            **nested_in,
             "demand": {
                 "K_reuse_published_bits": k_reuse,
                 "corpus_cap_bits": caps_latest,
@@ -3180,17 +3429,13 @@ def analyze_knee_sweep(
     compared = by_configuration["configuration_b"]
     asymptotic = load_asymptotic_supply(random_supply_dirs)
     supply_comparison: dict[str, Any] = {}
-    for m in sorted({int(r["corpus"]["m_superfamilies"]) for r in compared if r["corpus"]["kind"] == CORPUS_NATURAL}):
-        reference_block = corpora.get(f"m{m}", {}).get("objectives", {}).get(SUPPLY_COMPARISON_OBJECTIVE)
+    for corpus_key, compared_runs in _natural_by_corpus(compared).items():
+        reference_block = corpora.get(corpus_key, {}).get("objectives", {}).get(SUPPLY_COMPARISON_OBJECTIVE)
         if reference_block is None:
             continue
         runs = {
-            name: [
-                r
-                for r in by_configuration[name]
-                if r["corpus"].get("m_superfamilies") == m and r["run_spec"]["objective"] == SUPPLY_COMPARISON_OBJECTIVE
-            ]
-            for name in SUPPLY_CONFIGURATIONS
+            name: [r for r in found if r["run_spec"]["objective"] == SUPPLY_COMPARISON_OBJECTIVE]
+            for name, found in (("configuration_a", natural[corpus_key]), ("configuration_b", compared_runs))
         }
         blocks = {
             "configuration_a": reference_block,
@@ -3202,7 +3447,7 @@ def analyze_knee_sweep(
                 SUPPLY_COMPARISON_OBJECTIVE, {}
             ),
         }
-        supply_comparison[f"m{m}"] = {
+        supply_comparison[corpus_key] = {
             **_supply_configuration_b(runs, blocks, pools, asymptotic, n_draws=int(bootstrap_draws), rng=rng),
             "configuration_b": blocks["configuration_b"],
         }
@@ -3238,7 +3483,9 @@ def analyze_knee_sweep(
             "cross_corpus": (
                 "per objective and epoch, one shared-shape fit of a larger-M corpus's curve with the smallest-M corpus's: "
                 "log_knee_ratio and log_level_ratio, larger over smaller; common_holdout reads the larger corpus on the "
-                "smaller one's unseen homologs, own_holdouts each corpus on its own"
+                "smaller one's unseen homologs, own_holdouts each corpus on its own. For a corpus and its nested "
+                "subsample (kind corpus_size; one test set for both) the same fit at equal epochs, at equal training "
+                "tokens, on the calibrated peaks and at equal delta_h_individual"
             ),
             "supply_configuration_b": (
                 f"{CONFIG_B_ID} against {CONFIG_A_ID} under {SUPPLY_COMPARISON_OBJECTIVE}; log_knee_ratio "
@@ -3257,7 +3504,7 @@ def analyze_knee_sweep(
         },
         "supply": {"prior_receipts": prior, "random_pool": pool},
         "corpora": corpora,
-        "cross_corpus": _cross_corpus(corpora, n_draws=int(bootstrap_draws), rng=rng),
+        "cross_corpus": _cross_corpus(corpora, natural, n_draws=int(bootstrap_draws), rng=rng),
         "supply_configuration_b": supply_comparison,
     }
     result["reading"] = _reading(result)

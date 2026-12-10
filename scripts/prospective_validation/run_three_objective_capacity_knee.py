@@ -4,6 +4,8 @@
 Subcommands:
   - subsample-bundle  cut an existing fixed-D demand bundle down to the design's D (all superfamilies and
                       held-out sets kept; optional leak-filtered unseen-fold 3D probe panel)
+  - subsample-nested-corpus  cut the design's nested corpus (same superfamilies and held-out sets, fewer
+                      residues) out of the compact bundle, into a bundle directory inside it
   - build-queue       write the run queue, its waves in the design's order; over the queue of a running sweep
                       it adds and reorders specs, drops them only on request and refuses to alter one
   - run-worker        lease and run the queue's specs of this worker's world size (one process per GPU for
@@ -35,6 +37,7 @@ from src.infosd.prospective_validation.three_objective_capacity_knee import (  #
     load_knee_design,
     run_knee_worker,
     subsample_demand_bundle,
+    subsample_nested_corpus,
     write_json_with_sha256,
     write_knee_queue,
 )
@@ -51,6 +54,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output-bundle-dir", type=Path, required=True)
     p.add_argument("--probe-panel-dir", type=Path, default=None, help="Directory holding unseen_fold_contacts{_meta.json,.npz}")
     p.add_argument("--with-second-corpus", action="store_true", help="Also cut the design's second M tier")
+
+    p = sub.add_parser("subsample-nested-corpus", help="Nested corpus from the compact bundle")
+    p.add_argument("--bundle-dir", type=Path, required=True, help="The compact bundle (output of subsample-bundle)")
 
     p = sub.add_parser("build-queue", help="Write the run queue")
     p.add_argument("--queue-json", type=Path, required=True)
@@ -98,15 +104,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     corpus = design["corpus"]
     second_m = int(corpus["second_corpus_m_superfamilies"]) if getattr(args, "with_second_corpus", False) else None
     try:
-        if args.command == "subsample-bundle":
-            manifest = subsample_demand_bundle(
-                args.source_bundle_dir,
-                args.output_bundle_dir,
-                m_tiers=[int(corpus["m_superfamilies"])] + ([second_m] if second_m is not None else []),
-                target_d_tokens=int(corpus["target_d_tokens"]),
-                seed=int(corpus["subsample_seed"]),
-                n_train_eval=int(corpus["n_train_eval"]),
-                probe_panel_dir=args.probe_panel_dir,
+        if args.command in ("subsample-bundle", "subsample-nested-corpus"):
+            manifest = (
+                subsample_nested_corpus(args.bundle_dir, design)
+                if args.command == "subsample-nested-corpus"
+                else subsample_demand_bundle(
+                    args.source_bundle_dir,
+                    args.output_bundle_dir,
+                    m_tiers=[int(corpus["m_superfamilies"])] + ([second_m] if second_m is not None else []),
+                    target_d_tokens=int(corpus["target_d_tokens"]),
+                    seed=int(corpus["subsample_seed"]),
+                    n_train_eval=int(corpus["n_train_eval"]),
+                    probe_panel_dir=args.probe_panel_dir,
+                )
             )
             summary = {
                 m: {k: tier[k] for k in ("n_superfamilies", "realized_d_tokens", "leakage_audit")} | {"n_sequences": tier["train"]["n_sequences"]}

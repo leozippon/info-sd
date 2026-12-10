@@ -409,6 +409,42 @@ def test_larger_tier_is_also_read_out_on_the_smallest_tiers_unseen_homologs(tmp_
         knee.execute_knee_run(leaky, tmp_path / "out", bundle=compact_bundle, device="cpu")
 
 
+def test_nested_corpus_keeps_the_held_out_sets_and_runs_under_its_own_name(tmp_path: Path, compact_bundle: ProspectiveNaturalBundle) -> None:
+    parent_store, parent_meta = load_packed_split_npz(compact_bundle.splits_dir / f"train_M{M_TIER}.npz")
+    target = parent_store.total_tokens // 2
+    design = knee.load_knee_design()
+    design = {
+        **design,
+        "corpus": {**design["corpus"], "m_superfamilies": M_TIER, "n_train_eval": 12},
+        "nested_corpus": {**design["nested_corpus"], "target_d_tokens": target},
+    }
+    manifest = knee.subsample_nested_corpus(compact_bundle.root, design)
+    nested = ProspectiveNaturalBundle(knee.nested_corpus_dir(compact_bundle.root, target))
+    nested_store, nested_meta = load_packed_split_npz(nested.splits_dir / f"train_M{M_TIER}.npz")
+
+    # Half the residues of every superfamily of the corpus it is cut from, and that corpus's held-out sets and probes.
+    assert manifest["all_m_tiers"] == [M_TIER] and abs(nested_store.total_tokens - target) < 60
+    assert set(nested_meta["ids"]) < set(parent_meta["ids"]) and set(nested_meta["cath_h"]) == set(parent_meta["cath_h"])
+    assert not any(manifest["tiers"][str(M_TIER)]["leakage_audit"].values())
+    for name in (f"eval_unseen_homolog_M{M_TIER}.npz", "eval_unseen_fold.npz"):
+        assert (nested.splits_dir / name).read_bytes() == (compact_bundle.splits_dir / name).read_bytes()
+    assert manifest["probe_panel"]["n_domains"] == manifest["probe_panel"]["n_source_domains"] == 8
+    assert manifest["derived_from"]["source_bundle_manifest_sha256"] == knee.sha256_file(compact_bundle.root / "bundle_manifest.json")
+
+    # A nested spec is handed the compact bundle like every other spec and trains on the nested corpus.
+    spec = _spec("ar", run_id="knee_nested_ar_tiny_seed3", nested_d_tokens=target, epochs=1, trajectory_epochs=(1,))
+    receipt = knee.execute_knee_run(spec, tmp_path / "out", bundle=compact_bundle, device="cpu")
+    assert receipt["corpus"]["nested_d_tokens"] == target and receipt["corpus"]["realized_d_tokens"] == nested_store.total_tokens
+    assert receipt["corpus"]["bundle_manifest_sha256"] == knee.sha256_file(nested.root / "bundle_manifest.json")
+    point = receipt["trajectory"][0]
+    assert "common_holdout" not in point and point["frozen_probes"]["n_domains_used"] == 8
+    own = knee.execute_knee_run(_spec("ar", epochs=1, trajectory_epochs=(1,)), tmp_path / "out", bundle=compact_bundle, device="cpu")
+    sizes = [{k: v for k, v in p["splits"]["unseen_homolog"].items() if k != "token_accuracy"} for p in (point, own["trajectory"][0])]
+    assert sizes[0] == sizes[1] and sizes[0]["n_sequences"] > 0  # one test set for both
+    assert "nested_d_tokens" not in own["corpus"] and "nested_d_tokens" not in own["run_spec"] and receipt["run_spec"]["nested_d_tokens"] == target
+    assert point["L_T"] != own["trajectory"][0]["L_T"]
+
+
 def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tmp_path: Path) -> None:
     queue_json = tmp_path / "queue.json"
     assert cli_main(["build-queue", "--queue-json", str(queue_json), "--with-second-corpus"]) == 0
@@ -434,11 +470,14 @@ def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tm
     assert all((s.world_size == 1) == (s.target_p_total <= 8_000_000) and s.world_size in (1, 8) for s in queue)
     assert {s.scale_id for s in queue if s.wave == "random_pool"} == {"2m", "8m"}
     assert all(s.random_pool_tokens == round(1.6 * s.target_p_total) for s in queue if s.wave == "random_pool")
+    common_epochs = (2, 5, 14, 25, 40, 60, 80, 100, 150)
     for s in queue:  # one schedule; only the horizon differs, and every horizon shares the common readout epochs
-        extended = s.objective == "mdm" and s.target_p_total <= 35_000_000
-        assert s.epochs == (400 if extended else 150) and s.trajectory_epochs[:9] == (2, 5, 14, 25, 40, 60, 80, 100, 150)
-        assert s.trajectory_epochs[9:] == ((220, 300, 400) if extended else ())
         assert (s.optimizer, s.global_batch_size, s.warmup_steps) == ("muon", 512, 250)
+        if s.nested_d_tokens:
+            continue
+        extended = s.objective == "mdm" and s.target_p_total <= 35_000_000
+        assert s.epochs == (400 if extended else 150) and s.trajectory_epochs[:9] == common_epochs
+        assert s.trajectory_epochs[9:] == ((220, 300, 400) if extended else ())
 
     # The second corpus is read against the first, so each of its curves needs a replicated capacity: the
     # replication wave gives every single-GPU tier of the second corpus a second seed, next after its first.
@@ -457,13 +496,28 @@ def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tm
     assert len(cells) == len(compared) == 19 and cells == {
         (s.corpus, s.m_superfamilies, s.scale_id, s.seed, s.random_pool_tokens, s.world_size, s.epochs)
         for s in reference
-        if s.objective == "mlm_15" and s.m_superfamilies in (0, 512)
+        if s.objective == "mlm_15" and s.m_superfamilies in (0, 512) and not s.nested_d_tokens
     }
     assert compared[0].run_id == "knee_random_pool_mlm_15_engram2x_2m_seed20261209" and compared[-1].run_id == "knee_m512_mlm_15_engram2x_150m_seed20261219"
     assert all(("config_id" in item) == (item["wave"] == "supply_configuration_b") for item in doc["specs"])
     assert not any(s.config_id == CONFIG_B_ID for s in knee.build_knee_queue({**design, "objectives": ["ar"]}, m_superfamilies=512))
     with pytest.raises(ValueError, match="unsupported configuration"):
         knee.KneeRunSpec.from_dict({**compared[0].to_dict(), "objective": "ar"})
+
+    # The nested corpus: every objective on a grid one tier lower, two seeds where a run takes one GPU, and four
+    # times the epochs, so that it takes the first corpus's optimizer steps; read out at that corpus's epochs
+    # and at four times each of the later ones (equal residues seen).
+    nested = [s for s in queue if s.wave == "nested_corpus"]
+    assert nested == [s for s in queue if s.nested_d_tokens] and {s.nested_d_tokens for s in nested} == {3_000_000}
+    assert nested[0].run_id == "knee_m512_d3m_ar_0p025m_seed20261209" and {s.m_superfamilies for s in nested} == {512}
+    assert {s.objective for s in nested} == set(knee.OBJECTIVES) and len(nested) == 3 * (7 * 2 + 1)
+    assert {(s.scale_id, s.world_size) for s in nested if s.seed == seeds[1]} == {(x, 1) for x in ("0.025m", "0.1m", "0.5m", "1m", "2m", "4m", "8m")}
+    assert {s.scale_id for s in nested if s.world_size == 8} == {"35m"}
+    assert all(s.epochs == 600 and set(common_epochs) < set(s.trajectory_epochs) for s in nested)
+    assert all({4 * e for e in common_epochs if e >= 14 and e != 80} <= set(s.trajectory_epochs) for s in nested)
+    assert all(("nested_d_tokens" in item) == (item["wave"] == "nested_corpus") for item in doc["specs"])
+    waves = [s.wave for s in queue]
+    assert waves.index("replication") < waves.index("nested_corpus") < waves.index("random_pool")
 
 
 def test_queue_rebuild_adds_specs_drops_them_on_request_and_never_alters_one(tmp_path: Path) -> None:
@@ -481,7 +535,7 @@ def test_queue_rebuild_adds_specs_drops_them_on_request_and_never_alters_one(tmp
     assert queue_json.read_bytes() == before
     doc = knee.write_knee_queue(rebuilt, queue_json, design=design, drop_specs=True)
     known = {s.run_id: s for s in first}
-    half_steps = [s.run_id for s in first if s.scale_id in design["refinement_scales"]]
+    half_steps = [s.run_id for s in first if s.scale_id in design["refinement_scales"] and s.wave != "nested_corpus"]  # which has its own grid
     assert {s.wave for s in first if s.run_id in half_steps} == {"refinement", "supply_configuration_b"} and doc["dropped_run_ids"] == half_steps
     assert {s.run_id for s in rebuilt} - set(known) == {s.run_id for s in rebuilt if s.wave == "replication"} != set()
     assert all(known[s.run_id] == s for s in rebuilt if s.run_id in known)
@@ -1049,3 +1103,90 @@ def test_supply_comparison_separates_capacity_expansion_from_write_speed(tmp_pat
     bare = json.loads((tmp_path / "analysis.json").read_text(encoding="utf-8"))
     assert bare["supply_configuration_b"]["m512"]["supply"]["asymptotic"] is None
     assert "no random-supply calibration was given" in "\n".join(bare["reading"])
+
+
+def test_corpus_size_pair_is_read_at_equal_epochs_equal_tokens_and_on_the_peaks(tmp_path: Path) -> None:
+    """A demand capped by the data, `K = 0.35 D`, and a supply that grows with the square root of the residues seen.
+
+    The knee sits at `K / c`: four times higher on the 12M corpus than on its 3M subsample once both have
+    seen the same residues, and only twice higher at equal epochs, where the subsample has seen a quarter.
+    """
+    d_tokens = {"m512": 12_000_000, "m512_d3m": 3_000_000}
+    epochs = {"m512": (14, 40, 150), "m512_d3m": (14, 40, 56, 150, 160, 600)}
+    individual = {14: 0.02, 40: 0.06, 56: 0.08, 150: 0.2, 160: 0.21, 600: 0.5}  # memorization follows the passes
+    grids = {
+        "m512": {"0.1m": 0.1e6, "0.2m": 0.2e6, "0.5m": 0.5e6, "1m": 1e6, "2m": 2e6, "4m": 4e6, "8m": 8e6, "16m": 16e6, "35m": 35e6, "70m": 70e6, "150m": 150e6},
+        "m512_d3m": {"0.025m": 0.025e6, "0.1m": 0.1e6, "0.5m": 0.5e6, "1m": 1e6, "2m": 2e6, "4m": 4e6, "8m": 8e6, "35m": 35e6},
+    }  # fmt: skip
+    out = tmp_path / "sweep"
+
+    def _knee_p(corpus: str, epoch: int) -> float:
+        return 0.35 * d_tokens[corpus] / (3.0 * math.sqrt(epoch * d_tokens[corpus] / (150 * 12_000_000)))
+
+    for corpus, grid in grids.items():
+        meta = {"kind": knee.CORPUS_NATURAL, "m_superfamilies": 512, "realized_d_tokens": d_tokens[corpus]}
+        if corpus == "m512_d3m":
+            meta["nested_d_tokens"] = 3_000_000
+        for scale_id, p in grid.items():
+            for seed, offset in ((1, 0.001), (2, -0.001))[: 2 if p <= 8e6 and scale_id not in ("0.2m", "1m", "4m") else 1]:
+                trajectory = []
+                for epoch in epochs[corpus]:
+                    reuse = float(_smooth_hinge_curve(np.asarray(p), _knee_p(corpus, epoch), width=0.5)) + offset
+                    l_h = LOG2_20 - reuse
+                    trajectory.append({
+                        "epoch": epoch, "L_F": l_h + 0.08, "L_F_cal": l_h + 0.08, "Delta_cal": 0.0, "L_H": l_h, "L_H_cal": l_h,
+                        "L_T": l_h - individual[epoch], "L_T_cal": l_h - individual[epoch], "delta_h_shared_cal": reuse - 0.08,
+                        "delta_h_family": 0.08, "delta_h_reuse": reuse, "delta_h_individual": individual[epoch], "frozen_probes": None,
+                    })  # fmt: skip
+                run_id = f"knee_{corpus}_ar_{scale_id}_seed{seed}"
+                doc = {
+                    "schema": knee.RUN_RECEIPT_SCHEMA, "status": "complete", "run_id": run_id, "corpus": meta, "trajectory": trajectory,
+                    "run_spec": {"objective": "ar", "scale_id": scale_id, "seed": seed},
+                    "parameter_counts": {"n_params_total": int(p), "n_params_core": int(0.99 * p), "n_params_active_core": int(0.99 * p)},
+                }  # fmt: skip
+                knee.write_json_with_sha256(out / "runs" / f"{run_id}.json", doc)
+
+    result = knee.analyze_knee_sweep(out, design=knee.load_knee_design(), receipts_root=tmp_path, bootstrap_draws=200)
+    assert list(result["corpora"]) == ["m512", "m512_d3m"] and result["corpora"]["m512_d3m"]["d_tokens"] == 3_000_000
+    assert list(result["cross_corpus"]) == ["m512_against_m512_d3m"]
+    block = result["cross_corpus"]["m512_against_m512_d3m"]
+    assert block["kind"] == "corpus_size" and block["pair"] == "m512/m512_d3m"
+    assert block["predictions"]["data_capped_log_ratio"] == pytest.approx(math.log(4.0)) and block["predictions"]["m_alone_log_ratio"] == 0.0
+    views = block["objectives"]["ar"]
+
+    def _knee_ratio(view: dict) -> dict:
+        return view["fit"]["log_knee_ratio"]["m512/m512_d3m"]
+
+    assert list(views["matched_epochs"]) == ["14", "40", "150"] and list(views["matched_training_tokens"]) == ["14/56", "40/160", "150/600"]
+    for view in views["matched_epochs"].values():  # a quarter of the residues: the data-capped knee is only twice as high
+        assert _knee_ratio(view)["value"] == pytest.approx(math.log(2.0), abs=0.03)
+    for view in views["matched_training_tokens"].values():
+        assert _knee_ratio(view)["value"] == pytest.approx(math.log(4.0), abs=0.03)
+        low, high = _knee_ratio(view)["interval_95"]
+        assert 0.0 < low < math.log(4.0) < high
+        assert view["fit"]["log_level_ratio"]["m512/m512_d3m"]["value"] == pytest.approx(0.0, abs=0.01)  # both plateau at 0.35 bits/res
+    peaks = views["calibrated_peaks"]  # every run peaks at its last readout, where the two corpora have seen the same residues
+    assert _knee_ratio(peaks)["value"] == pytest.approx(math.log(4.0), abs=0.03)
+    assert all(r["epoch_by_seed"][0] == 600 for r in peaks["curves"]["m512_d3m"]) and all(r["epoch_by_seed"][0] == 150 for r in peaks["curves"]["m512"])
+    slices = views["matched_individual_gain"]
+    assert slices["0.02"]["fit"] is None and math.log(2.0) < _knee_ratio(slices["0.1"])["value"] < math.log(4.0)
+
+    # The data-capped prediction with what is measured: ln 4, plus the plateau gain ratio, minus the in-sweep supply ratio.
+    terms = views["matched_training_tokens"]["150/600"]["data_capped"]
+    in_sweep = {c: result["corpora"][c]["objectives"]["ar"]["in_sweep_supply"][e]["individual_bits_per_param_max"] for c, e in (("m512", "150"), ("m512_d3m", "600"))}
+    assert in_sweep == pytest.approx({"m512": 12e6 * 0.2 / 0.1e6, "m512_d3m": 3e6 * 0.5 / 0.025e6})
+    assert terms["log_supply_ratio_in_sweep"] == pytest.approx(math.log(in_sweep["m512"] / in_sweep["m512_d3m"]))
+    assert terms["corrected_log_ratio"] == pytest.approx(math.log(4.0) + terms["log_plateau_gain_ratio"] - terms["log_supply_ratio_in_sweep"])
+    assert peaks["data_capped"]["log_supply_ratio_in_sweep"] is None
+    assert peaks["data_capped"]["corrected_log_ratio"] == pytest.approx(math.log(4.0) + peaks["data_capped"]["log_plateau_gain_ratio"])
+
+    reading = "\n".join(result["reading"])
+    assert "m512_against_m512_d3m: the same superfamilies and held-out sets at D = 12M and 3M residues" in reading
+    assert "A demand capped by the data predicts the knee x4 higher" in reading and "a knee set by M alone predicts x1" in reading
+    assert "ar, equal epochs, epoch 150: knee ratio x1.98 (95% interval" in reading and "covers neither prediction); plateau gain ratio x1" in reading
+    assert "ar, equal training tokens, epochs 150/600: knee ratio x3.95 (95% interval" in reading
+    assert "ar, calibrated peaks (Delta_cal <= 0.25 bits/res): knee ratio x3.95 (95% interval" in reading
+    assert (
+        "covers the data-capped x4 and the corrected x4); plateau gain ratio x1; data-capped prediction with those x4. The peak is the "
+        "last readout, a value at the horizon and not a maximum the run has passed, for 11 of 11 capacities of m512 and 8 of 8 capacities of m512_d3m."
+    ) in reading
