@@ -1,4 +1,4 @@
-"""Prospective blind-prediction validation suite for InfoSD (demand, supply collapse, 3D intervention, flagship controls)."""
+"""Prospective blind-prediction validation suite for InfoSD (demand, supply collapse, 3D intervention)."""
 from __future__ import annotations
 
 from .demand_supply_matrix import (
@@ -28,16 +28,6 @@ from .demand_supply_matrix import (
     queue_demand_calibration_specs,
     queue_supply_blind_specs,
     run_prospective_worker_queue,
-)
-from .flagship_adjacent_controls import (
-    FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA,
-    PROSPECTIVE_CONTROLS_AUDIT_SCHEMA,
-    PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA,
-    PreLaunchFreezeError,
-    audit_prospective_control_receipts,
-    emit_flagship_prospective_control_manifests,
-    freeze_flagship_sizing_predictions,
-    verify_flagship_freeze_committed,
 )
 from .geom_intervention import (
     ARM_PAIRED_FULL_POOL_ID,
@@ -76,15 +66,11 @@ __all__ = [
     "EXPERIMENT_DEMAND_MATRIX",
     "EXPERIMENT_SUPPLY_COLLAPSE",
     "FROZEN_DEMAND_PREDICTION_SCHEMA",
-    "FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA",
     "FROZEN_SUPPLY_PREDICTION_SCHEMA",
     "PHASE_BLIND",
     "PHASE_CALIBRATION",
-    "PROSPECTIVE_CONTROLS_AUDIT_SCHEMA",
-    "PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA",
     "PROSPECTIVE_QUEUE_SCHEMA",
     "PROSPECTIVE_RUN_RECEIPT_SCHEMA",
-    "PreLaunchFreezeError",
     "ProspectiveNaturalBundle",
     "ProspectiveRunSpec",
     "RANDOM_SUPPLY_CALIBRATION_SCHEMA",
@@ -97,19 +83,16 @@ __all__ = [
     "StructureDiversityArmTrainConfig",
     "adapt_donor_ncaco_to_target_length",
     "audit_ncaco_backbone_geometry",
-    "audit_prospective_control_receipts",
     "build_fixed_d_demand_bundles",
     "calibrate_pure_random_supply",
     "canonicalize_experiment_name",
     "canonicalize_prospective_phase",
     "canonicalize_structure_arm_id",
-    "emit_flagship_prospective_control_manifests",
     "evaluate_demand_blind",
     "evaluate_structure_diversity_arm",
     "evaluate_structure_diversity_arm_checkpoint",
     "evaluate_supply_collapse",
     "freeze_demand_predictions",
-    "freeze_flagship_sizing_predictions",
     "freeze_supply_predictions",
     "prepare_structure_diversity_arms",
     "queue_demand_blind_specs",
@@ -118,5 +101,4 @@ __all__ = [
     "run_prospective_worker_queue",
     "run_structure_diversity_arm",
     "summarize_structure_diversity_intervention",
-    "verify_flagship_freeze_committed",
 ]

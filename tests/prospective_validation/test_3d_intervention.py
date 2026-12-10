@@ -1,4 +1,4 @@
-"""CPU unit tests for Experiment 3 (3D diversity & shuffled-pairing intervention) and Experiment 4 (flagship controls)."""
+"""CPU unit tests for the 3D diversity and shuffled-pairing intervention."""
 from __future__ import annotations
 
 from collections import Counter
@@ -8,7 +8,6 @@ import math
 import os
 from pathlib import Path
 import socket
-import subprocess
 from typing import Any
 
 import numpy as np
@@ -18,9 +17,6 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn as nn
 
-from scripts.prospective_validation.prepare_flagship_prospective_controls import (
-    main as controls_cli_main,
-)
 from scripts.prospective_validation.run_3d_diversity_intervention import (
     main as structure_intervention_cli_main,
 )
@@ -36,24 +32,13 @@ from src.infosd.panmodal_arena.megacorpus import (
     write_sequence_megacorpus_shard,
     write_struct3d_megacorpus_shard,
 )
-from src.infosd.panmodal_arena.models import PanModalArenaModel, count_arena_parameters
+from src.infosd.panmodal_arena.models import PanModalArenaModel
 from src.infosd.panmodal_arena.spec import (
     LOG2_20,
     MASK_AA_ID,
     VOCAB_AA,
     ArenaModelSpec,
     build_toy_arena_spec,
-)
-from src.infosd.panmodal_arena.flagship import FlagshipConfig
-from src.infosd.prospective_validation.flagship_adjacent_controls import (
-    FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA,
-    PROSPECTIVE_CONTROLS_AUDIT_SCHEMA,
-    PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA,
-    PreLaunchFreezeError,
-    audit_prospective_control_receipts,
-    emit_flagship_prospective_control_manifests,
-    freeze_flagship_sizing_predictions,
-    verify_flagship_freeze_committed,
 )
 from src.infosd.prospective_validation.geom_intervention import (
     ARM_PAIRED_FULL_POOL_ID,
@@ -763,225 +748,3 @@ def test_structure_arm_ddp_two_rank_gloo_training_stays_synchronized(structure_a
             tmp_path / "checkpoints" / structure_arm_run_key(arm_id, 20261209) / "ckpt_latest.pt", weights_only=False
         )
         assert (ckpt["world_size"], ckpt["global_step"]) == (2, 3)
-
-
-# --------------------------------------------------------------------------- #
-# 4. Test Experiment 4: 0.5 P* / 1.0 P* / 2.0 P* Freeze & Pre-Launch Git Gate
-# --------------------------------------------------------------------------- #
-
-
-def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "-C", str(cwd), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-
-
-def test_freeze_flagship_sizing_adjacent_controls_and_git_commit_gate(tmp_path: Path) -> None:
-    repo_dir = tmp_path / "isolated_repo"
-    repo_dir.mkdir(parents=True, exist_ok=True)
-
-    # 1. Production-scale sizing receipt where P* = 2.40B -> 2.0 P* = 4.80B (exercising >3.5B extended MoE grid!)
-    # K_shared = 60 Mbit, K_family = 1,572 Mbit => K_reuse = 1,632 Mbit; c_infty = c_t = 0.68 bits/param; B_ext = 0
-    # => P*(M_full, t) = 1,632,000,000 / 0.68 = 2,400,000,000 (2.40B total parameters!)
-    sizing_path = repo_dir / "sizing_receipt.json"
-    write_json_with_sha256(
-        sizing_path,
-        {
-            "schema": "s3_5_calibration_and_sizing",
-            "M_full": 48_500,
-            "m_full_source": "exact_megacorpus_family_id_union",
-            "locked_champion_family": "isd_champion_moe_attnres_se3",
-            "K_shared": 60_000_000.0,
-            "K_family": 1_572_000_000.0,
-            "K_reuse": 1_632_000_000.0,
-            "alpha_hat": 0.78,
-            "c_infty": 0.68,
-            "c_t": 0.68,
-            "B_ext": 0.0,
-        },
-    )
-
-    freeze_path = repo_dir / "results" / "frozen_flagship_sizing_predictions.json"
-    manifests_out = repo_dir / "flagship_manifests"
-
-    assert (
-        controls_cli_main(
-            [
-                "freeze-flagship-sizing",
-                "--sizing-json",
-                str(sizing_path),
-                "--output-json",
-                str(freeze_path),
-                "--flagship-real-tokens",
-                "100000000000",
-                "--marginal-control-real-tokens",
-                "20000000000",
-                "--struct-batch-ratio",
-                "0.40",
-                "--target-global-real-tokens",
-                "1048576",
-                "--repo-root",
-                str(repo_dir),
-            ]
-        )
-        == 0
-    )
-    assert freeze_path.is_file() and Path(f"{freeze_path}.sha256").is_file()
-    fdoc = json.loads(freeze_path.read_text(encoding="utf-8"))
-    assert fdoc["schema"] == FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA
-
-    # Strict canonical InfoSD keys ONLY (no legacy K_univ / K_useful keys)
-    assert "K_shared" in fdoc and "K_family" in fdoc and "K_reuse" in fdoc
-    assert "K_univ" not in fdoc and "K_useful" not in fdoc
-    assert fdoc["P_star_M_t"] == pytest.approx(2_400_000_000.0)
-
-    ctrls = fdoc["adjacent_scale_controls"]
-    expected_mults = {"0.5_P_star": 0.50, "1.0_P_star": 1.00, "2.0_P_star": 2.00}
-    ref_mspec = ctrls["1.0_P_star"]["model_spec"]
-
-    for ck, mult in expected_mults.items():
-        c = ctrls[ck]
-        tgt = mult * 2_400_000_000.0
-        rel_err = abs(float(c["realized_p_total"]) - tgt) / tgt
-        assert rel_err <= 0.03
-        assert c["eta_t"] == pytest.approx(mult, rel=0.035)
-        # Zero-confound architectural & training invariants across all 3 scales
-        ms = c["model_spec"]
-        assert ms["arch_family"] == "isd_champion_moe_attnres_se3"
-        assert ms["moe_n_experts"] == 8 and ms["moe_top_k"] == 2
-        assert ms["lambda_flow"] == 0.0
-        assert ms["lambda_contact"] == pytest.approx(ref_mspec["lambda_contact"])
-        assert ms["lambda_burial"] == pytest.approx(ref_mspec["lambda_burial"])
-        assert c["struct_batch_ratio"] == pytest.approx(0.40)
-        assert c["use_sequence_packing"] is True
-        assert c["target_global_real_tokens"] == 1_048_576
-        # Validate FlagshipConfig round-trips cleanly with semantic de-numbered experiment tag
-        control_cfg = FlagshipConfig.from_dict(c["flagship_config"])
-        assert control_cfg.struct_batch_ratio == pytest.approx(0.40)
-        assert control_cfg.extra_tags["prospective_experiment"] == "flagship_adjacent_scale_controls"
-
-    assert ctrls["0.5_P_star"]["planned_realized_tokens"] == 100_000_000_000
-    assert ctrls["1.0_P_star"]["planned_realized_tokens"] == 100_000_000_000
-    assert ctrls["2.0_P_star"]["planned_realized_tokens"] == 20_000_000_000
-
-    # Also verify live PyTorch instantiation parameter-count exactness on a micro P* = 800,000 sizing receipt
-    micro_freeze = freeze_flagship_sizing_predictions(
-        sizing_receipt_Or_path={
-            "M_full": 500,
-            "locked_champion_family": "isd_champion_moe_attnres_se3",
-            "K_shared": 100_000.0,
-            "K_family": 444_000.0,
-            "K_reuse": 544_000.0,
-            "c_infty": 0.68,
-            "c_t": 0.68,
-            "B_ext": 0.0,
-        },
-        flagship_real_tokens=100_000,
-        marginal_control_real_tokens=20_000,
-        target_global_real_tokens=1_000,
-        repo_root=repo_dir,
-    )
-    for ck in ("0.5_P_star", "1.0_P_star", "2.0_P_star"):
-        mc_entry = micro_freeze["adjacent_scale_controls"][ck]
-        live_model = PanModalArenaModel(ArenaModelSpec.from_dict(mc_entry["model_spec"]))
-        live_counts = count_arena_parameters(live_model)
-        assert live_counts["P_total"] == mc_entry["realized_p_total"]
-
-    # 2. Enforce the HARD pre-launch Git-commit gate!
-    # (a) Before `git init`: must refuse
-    with pytest.raises(PreLaunchFreezeError, match="not inside a Git repository"):
-        emit_flagship_prospective_control_manifests(freeze_json_path=freeze_path, output_dir=manifests_out)
-
-    # (b) After `git init` with unborn HEAD: must refuse
-    _git(repo_dir, "init")
-    _git(repo_dir, "config", "user.email", "test@infosd.local")
-    _git(repo_dir, "config", "user.name", "InfoSD Test")
-    with pytest.raises(PreLaunchFreezeError, match="no committed HEAD"):
-        verify_flagship_freeze_committed(freeze_path)
-
-    # (c) Commit unrelated file; stage freeze_path (`git add`) WITHOUT committing: must STILL refuse!
-    _git(repo_dir, "add", "sizing_receipt.json")
-    _git(repo_dir, "commit", "-m", "Add sizing receipt only")
-    _git(repo_dir, "add", str(freeze_path))
-    with pytest.raises(PreLaunchFreezeError, match="NOT committed in git HEAD"):
-        emit_flagship_prospective_control_manifests(freeze_json_path=freeze_path, output_dir=manifests_out)
-    assert not manifests_out.exists()
-
-    # (d) Commit `frozen_flagship_sizing_predictions.json` in `git HEAD`: gate now unlocks cleanly!
-    _git(repo_dir, "add", str(freeze_path), f"{freeze_path}.sha256")
-    _git(repo_dir, "commit", "-m", "Freeze prospective flagship sizing predictions")
-    head_sha = _git(repo_dir, "rev-parse", "HEAD").stdout.strip()
-
-    assert (
-        controls_cli_main(
-            [
-                "emit-flagship-manifests",
-                "--freeze-json",
-                str(freeze_path),
-                "--output-dir",
-                str(manifests_out),
-            ]
-        )
-        == 0
-    )
-    exec_manifest = json.loads((manifests_out / "flagship_prospective_controls_manifest.json").read_text(encoding="utf-8"))
-    assert exec_manifest["schema"] == PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA
-    assert exec_manifest["pre_launch_freeze_verified"] is True
-    assert exec_manifest["freeze_committed_in_git_head"] == head_sha
-    for ck in ("0.5_P_star", "1.0_P_star", "2.0_P_star"):
-        cfg_file = manifests_out / exec_manifest["controls"][ck]["config_relpath"]
-        assert cfg_file.is_file() and Path(f"{cfg_file}.sha256").is_file()
-
-    # (e) Post-commit tampering (even if `.sha256` sidecar is re-forged!) MUST be caught against `HEAD:<relpath>`!
-    tampered = dict(fdoc)
-    tampered["M_full"] = 99_999
-    write_json_with_sha256(freeze_path, tampered)
-    with pytest.raises(PreLaunchFreezeError, match="differs from committed git HEAD"):
-        verify_flagship_freeze_committed(freeze_path)
-
-    # Restore committed file and verify post-run prospective receipt audit helper
-    _git(repo_dir, "checkout", "--", str(freeze_path), f"{freeze_path}.sha256")
-    audit = audit_prospective_control_receipts(
-        freeze_path,
-        {
-            "0.5_P_star": {
-                "milestones": [
-                    {
-                        "realized_tokens_seen": 20_000_000_000,
-                        "delta_h_shared_cal": 0.29,
-                        "delta_h_family": 0.08,
-                        "Delta_cal": 0.012,
-                    }
-                ]
-            },
-            "1.0_P_star": {
-                "milestones": [
-                    {
-                        "realized_tokens_seen": 20_000_000_000,
-                        "delta_h_shared_cal": 0.31,
-                        "delta_h_family": 0.19,
-                        "Delta_cal": 0.015,
-                    }
-                ]
-            },
-            "2.0_P_star": {
-                "milestones": [
-                    {
-                        "realized_tokens_seen": 20_000_000_000,
-                        "delta_h_shared_cal": 0.315,
-                        "delta_h_family": 0.205,
-                        "Delta_cal": 0.018,
-                    }
-                ]
-            },
-        },
-    )
-    assert audit["schema"] == PROSPECTIVE_CONTROLS_AUDIT_SCHEMA
-    checks = audit["hypothesis_checks"]
-    assert checks["all_controls_pass_Delta_cal_guardrail"] is True
-    assert checks["delta_h_family_1p0_gt_0p5"] is True
-    assert checks["delta_h_reuse_1p0_gt_0p5"] is True
-    assert checks["diminishing_marginal_return_verified"] is True
