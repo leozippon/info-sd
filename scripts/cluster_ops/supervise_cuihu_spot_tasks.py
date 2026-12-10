@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Resubmit preempted Cuihu Spot tasks until each one completes.
+
+Preempted Spot jobs on Cuihu end as ``Failed`` without a traceback and the platform never restarts them.
+Workers resume from their own checkpoints and leases, so this supervisor only resubmits the same entry
+command under the same job name. It is stdlib-only, drives the ``compute cuihu`` CLI, and is meant to be
+launched once on the hub with ``nohup``.
+
+Every cycle re-reads ``--manifest``, a JSON list of tasks::
+
+    [{"job_name": "c08-infosd-<x>", "cmd": "<entry command>", "gpus": 8,
+      "done_remote_path": "<optional absolute cluster path whose existence means the task is complete>"}]
+
+and decides each task from the most recent pool job named exactly ``job_name``:
+
+* done path exists or latest job Succeeded: complete, never touched again;
+* latest job Creating, Queued, Starting, Running, Stopping, Recovering or Cleaning: left alone;
+* latest job Stopped, Deleting or Deleted: operator-stopped, never resubmitted;
+* latest job Failed or Unschedulable, or no such job: resubmitted with ``--spot --unique-active``, unless
+  the last two jobs both failed within ``--fast-fail-sec`` (a crash loop, not preemption) or
+  ``--max-resubmits`` is used up, either of which halts the task with an ``ALERT`` line, or the task's
+  previous submit is younger than ``--min-gap-sec``.
+
+Listing, SSH or parsing errors and unknown status codes skip the affected tasks for that cycle, so nothing
+is resubmitted on uncertainty. A task whose latest job is older than the newest ``MAX_LIST_PAGES`` pages
+of pool jobs counts as having no job (``--unique-active`` still refuses a duplicate of an active job).
+Resubmit counts, last submit times and complete/halted reasons persist atomically in ``--state``; to clear
+a halt, stop the supervisor and delete the task's entry there. ``--log`` receives one UTC line per decision
+change, never entry commands or credentials. The process exits 0 once every task is complete, halted or
+operator-stopped.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import datetime as dt
+import fcntl
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import time
+from typing import NamedTuple
+
+POOL_ID = "po-dcj4oiargw57zy4s"
+JOB_NAME_PREFIX = "c08-infosd-"
+COMPUTE_BIN = str(Path.home() / "compute" / "bin" / "compute")
+CLI_TIMEOUT_SEC = 300
+PAGE_SIZE = 100
+MAX_LIST_PAGES = 10
+PAGE_PAUSE_SEC = 0.25
+DONE_MARKER = "INFOSD_DONE_PATH"
+
+STATUS_LABELS = {
+    10000: "Creating", 10001: "Queued", 10002: "Starting", 10003: "Running", 10004: "Stopping",
+    10005: "Stopped", 10006: "Deleting", 10007: "Deleted", 10008: "Unschedulable", 10009: "Succeeded",
+    10010: "Failed", 10012: "Recovering", 10013: "Cleaning",
+}
+SUCCEEDED, FAILED = 10009, 10010
+ACTIVE_STATUSES = {10000, 10001, 10002, 10003, 10004, 10012, 10013}
+OPERATOR_STOPPED_STATUSES = {10005, 10006, 10007}
+SETTLED_ACTIONS = {"complete", "halted", "operator-stopped"}
+TASK_KEYS = {"job_name", "cmd", "gpus", "done_remote_path"}
+
+
+class ClusterError(RuntimeError):
+    """A cluster CLI call failed or returned output that cannot be trusted."""
+
+
+@dataclass(frozen=True)
+class Policy:
+    max_resubmits: int = 12
+    fast_fail_sec: int = 300
+    min_gap_sec: int = 240
+
+
+class Decision(NamedTuple):
+    action: str  # complete | halted | operator-stopped | active | backoff | submit | skip
+    detail: str
+
+
+def utc_iso(ts: float) -> str:
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def new_task_state() -> dict:
+    return {"resubmits": 0, "last_submit_ts": 0.0, "complete": "", "halted": ""}
+
+
+def _failed_fast(job: dict, fast_fail_sec: int) -> bool | None:
+    """Whether ``job`` Failed after running under ``fast_fail_sec``; None when its run time is missing."""
+    if job.get("status") != FAILED:
+        return False
+    elapsed = job.get("elapsed")
+    if type(elapsed) is not int:
+        return None
+    return elapsed < fast_fail_sec
+
+
+def decide(task_state: dict, jobs: list[dict] | None, done: bool | None, now: float, policy: Policy) -> Decision:
+    """Choose the action for one task.
+
+    ``jobs`` are the pool jobs named exactly like the task, newest first, or None when the listing failed;
+    ``done`` tells whether the task's done path exists and is None when it could not be checked.
+    """
+    if task_state["complete"]:
+        return Decision("complete", task_state["complete"])
+    if task_state["halted"]:
+        return Decision("halted", task_state["halted"])
+    if done:
+        return Decision("complete", "done path exists")
+    if jobs is None:
+        return Decision("skip", "job listing unavailable")
+    seen = "no job with this name"
+    if jobs:
+        latest, status = jobs[0], jobs[0].get("status")
+        if type(status) is not int or status not in STATUS_LABELS:
+            return Decision("skip", f"latest job {latest.get('job_id')} has unknown status {status!r}")
+        seen = f"latest job {latest.get('job_id')} {STATUS_LABELS[status]}"
+        if status == SUCCEEDED:
+            return Decision("complete", seen)
+        if status in ACTIVE_STATUSES:
+            return Decision("active", seen)
+        if status in OPERATOR_STOPPED_STATUSES:
+            return Decision("operator-stopped", f"{seen}; not resubmitting")
+    # Only Failed, Unschedulable or no job at all remain: resubmit unless a guard intervenes.
+    if done is None:
+        return Decision("skip", f"{seen}; done-path check unavailable")
+    fast = [_failed_fast(job, policy.fast_fail_sec) for job in jobs[:2]]
+    if None in fast:
+        return Decision("skip", f"{seen}; a failed job lacks its elapsed run time")
+    if fast == [True, True]:
+        ids = ", ".join(str(job.get("job_id")) for job in jobs[:2])
+        return Decision("halted", f"last two jobs ({ids}) each failed within {policy.fast_fail_sec}s: crash loop, not preemption")
+    if task_state["resubmits"] >= policy.max_resubmits:
+        return Decision("halted", f"resubmit cap {policy.max_resubmits} reached; {seen}")
+    if now < task_state["last_submit_ts"] + policy.min_gap_sec:
+        last = utc_iso(task_state["last_submit_ts"])
+        return Decision("backoff", f"{seen}; waiting {policy.min_gap_sec}s after the submit at {last}")
+    return Decision("submit", seen)
+
+
+def load_manifest(path: Path) -> list[dict]:
+    tasks = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(tasks, list):
+        raise ValueError("manifest must be a JSON list of tasks")
+    names = set()
+    for index, task in enumerate(tasks):
+        if not isinstance(task, dict) or not set(task) <= TASK_KEYS:
+            raise ValueError(f"task {index} must be an object with keys among {sorted(TASK_KEYS)}")
+        name, cmd, gpus, done = (task.get(key) for key in ("job_name", "cmd", "gpus", "done_remote_path"))
+        if not isinstance(name, str) or not name.startswith(JOB_NAME_PREFIX) or name != name.strip() or name in names:
+            raise ValueError(f"task {index}: job_name must be a unique {JOB_NAME_PREFIX}* name")
+        if not isinstance(cmd, str) or not cmd.strip():
+            raise ValueError(f"task {name}: cmd must be a non-empty string")
+        if type(gpus) is not int or gpus not in (1, 2, 4, 8):
+            raise ValueError(f"task {name}: gpus must be 1, 2, 4 or 8")
+        if done is not None and (not isinstance(done, str) or not done.startswith("/")):
+            raise ValueError(f"task {name}: done_remote_path must be an absolute path")
+        names.add(name)
+    return tasks
+
+
+def load_state(path: Path) -> dict[str, dict]:
+    """Load persisted per-task state; a missing file is empty and a malformed one is fatal."""
+    if not path.exists():
+        return {}
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict) or any(set(entry) != set(new_task_state()) for entry in state.values()):
+        raise ValueError(f"malformed supervisor state {path}")
+    return state
+
+
+def save_state(path: Path, state: dict[str, dict]) -> None:
+    tmp = path.with_name(f".{path.name}.tmp")
+    with tmp.open("w", encoding="utf-8") as handle:
+        json.dump(state, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+def _needs_more(jobs: list[dict]) -> bool:
+    """Whether a name still lacks its latest job, or the predecessor a Failed latest job needs for the fast-fail check."""
+    return not jobs or (len(jobs) == 1 and jobs[0].get("status") == FAILED)
+
+
+class CuihuClient:
+    """The ``compute cuihu`` CLI calls the supervisor needs; every failure raises ClusterError."""
+
+    def _run(self, *args: str) -> str:
+        try:
+            proc = subprocess.run(
+                [COMPUTE_BIN, "cuihu", *args], capture_output=True, encoding="utf-8", errors="replace",
+                timeout=CLI_TIMEOUT_SEC, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise ClusterError(f"cuihu {args[0]} timed out after {CLI_TIMEOUT_SEC}s") from None
+        except OSError as err:
+            raise ClusterError(f"cuihu {args[0]}: {err}") from None
+        if proc.returncode != 0:
+            raise ClusterError(f"cuihu {args[0]} exited {proc.returncode}: {proc.stderr.strip()[-300:]}")
+        return proc.stdout
+
+    def list_jobs(self, names: set[str]) -> dict[str, list[dict]]:
+        """Return this pool's jobs for each name, newest first, paging only while some name needs more."""
+        jobs: dict[str, list[dict]] = {name: [] for name in names}
+        seen_ids: set[str] = set()
+        for page in range(MAX_LIST_PAGES):
+            if page:
+                time.sleep(PAGE_PAUSE_SEC)
+            body = {"pool_id_list": [POOL_ID], "order_by": ["-job.created_at"], "offset": page * PAGE_SIZE, "limit": PAGE_SIZE}
+            try:
+                batch = json.loads(self._run("api", "job/list", json.dumps(body)))["data"]["job_info_list"] or []
+            except (ValueError, KeyError, TypeError) as err:
+                raise ClusterError(f"unparseable job/list response ({type(err).__name__})") from None
+            if not isinstance(batch, list):
+                raise ClusterError("job/list job_info_list is not a list")
+            for item in batch:
+                name = item.get("job_name") if isinstance(item, dict) else None
+                if isinstance(name, str) and name in jobs and item.get("pool_id") == POOL_ID and item.get("job_id") not in seen_ids:
+                    seen_ids.add(item.get("job_id"))
+                    jobs[name].append(item)
+            if len(batch) < PAGE_SIZE or not any(_needs_more(found) for found in jobs.values()):
+                break
+        for found in jobs.values():
+            found.sort(key=lambda job: str(job.get("created_at") or ""), reverse=True)
+        return jobs
+
+    def existing_paths(self, paths: list[str]) -> set[str]:
+        """Check every path in one SSH call and return those that exist on the cluster."""
+        script = "\n".join(
+            f"if [ -e {shlex.quote(path)} ]; then echo {DONE_MARKER} 1 {index}; else echo {DONE_MARKER} 0 {index}; fi"
+            for index, path in enumerate(paths)
+        )
+        answers: dict[str, str] = {}
+        for line in self._run("ssh", "bash", "-lc", script).splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[0] == DONE_MARKER:
+                answers[parts[2]] = parts[1]
+        if set(answers) != {str(index) for index in range(len(paths))}:
+            raise ClusterError("done-path check returned incomplete output")
+        return {path for index, path in enumerate(paths) if answers[str(index)] == "1"}
+
+    def submit(self, task: dict) -> str:
+        out = self._run(
+            "submit", "--name", task["job_name"], "--cmd", task["cmd"], "--gpus", str(task["gpus"]),
+            "--spot", "--unique-active",
+        )
+        return out.strip().splitlines()[-1] if out.strip() else "(no output)"
+
+
+class Supervisor:
+    def __init__(self, manifest: Path, state_path: Path, log_path: Path, client, policy: Policy, dry_run: bool):
+        self.manifest, self.state_path, self.log_path = manifest, state_path, log_path
+        self.client, self.policy, self.dry_run = client, policy, dry_run
+        self.state = load_state(state_path)
+        self.last_logged: dict[str, Decision] = {}
+
+    def log(self, message: str) -> None:
+        with self.log_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{utc_iso(time.time())} {message}\n")
+
+    def save(self) -> None:
+        if not self.dry_run:
+            save_state(self.state_path, self.state)
+
+    def run_cycle(self, now: float) -> tuple[bool, bool]:
+        """Run one cycle; return whether it saw no errors and whether every task is settled."""
+        try:
+            tasks = load_manifest(self.manifest)
+        except (OSError, ValueError) as err:
+            self.log(f"ERROR manifest {self.manifest}: {err}")
+            return False, False
+        for task in tasks:
+            self.state.setdefault(task["job_name"], new_task_state())
+        pending = [task for task in tasks if not (self.state[task["job_name"]]["complete"] or self.state[task["job_name"]]["halted"])]
+        ok = True
+        jobs_by_name: dict[str, list[dict]] | None = {}
+        if pending:
+            try:
+                jobs_by_name = self.client.list_jobs({task["job_name"] for task in pending})
+            except ClusterError as err:
+                self.log(f"ERROR job listing: {err}")
+                ok, jobs_by_name = False, None
+        done_paths = sorted({task["done_remote_path"] for task in pending if task.get("done_remote_path")})
+        existing: set[str] | None = set()
+        if done_paths:
+            try:
+                existing = self.client.existing_paths(done_paths)
+            except ClusterError as err:
+                self.log(f"ERROR done-path check: {err}")
+                ok, existing = False, None
+        settled = True
+        for task in tasks:
+            name, path = task["job_name"], task.get("done_remote_path")
+            done = False if not path else (None if existing is None else path in existing)
+            jobs = None if jobs_by_name is None else jobs_by_name.get(name, [])
+            decision = decide(self.state[name], jobs, done, now, self.policy)
+            settled = settled and decision.action in SETTLED_ACTIONS
+            ok = self.apply(task, decision, now) and ok
+        return ok, settled
+
+    def apply(self, task: dict, decision: Decision, now: float) -> bool:
+        name, entry = task["job_name"], self.state[task["job_name"]]
+        if decision.action == "submit" and not self.dry_run:
+            entry["resubmits"] += 1
+            entry["last_submit_ts"] = now
+            self.save()
+            self.last_logged[name] = decision
+            try:
+                receipt = self.client.submit(task)
+            except ClusterError as err:
+                self.log(f"ERROR {name} submit #{entry['resubmits']} failed ({decision.detail}): {err}")
+                return False
+            self.log(f"{name} submit #{entry['resubmits']} ({decision.detail}): {receipt}")
+            return True
+        if decision.action in ("complete", "halted") and not entry[decision.action]:
+            entry[decision.action] = decision.detail
+            self.save()
+        if self.last_logged.get(name) != decision:
+            self.last_logged[name] = decision
+            prefix = "ALERT " if decision.action == "halted" else ("DRY-RUN " if decision.action == "submit" else "")
+            self.log(f"{prefix}{name} {decision.action}: {decision.detail}")
+        return True
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Resubmit preempted Cuihu Spot tasks until each one completes.")
+    parser.add_argument("--manifest", type=Path, required=True, help="JSON task list, re-read every cycle")
+    parser.add_argument("--state", type=Path, required=True, help="persisted resubmit counts and complete/halted flags")
+    parser.add_argument("--log", type=Path, required=True, help="append-only decision log")
+    parser.add_argument("--interval", type=float, default=180.0, help="seconds between cycles")
+    parser.add_argument("--max-resubmits", type=int, default=12, help="per-task submit cap before halting")
+    parser.add_argument("--fast-fail-sec", type=int, default=300, help="two consecutive Failed jobs shorter than this halt the task")
+    parser.add_argument("--min-gap-sec", type=int, default=240, help="minimum seconds between submits of one task")
+    parser.add_argument("--dry-run", action="store_true", help="log decisions without submitting or writing state")
+    parser.add_argument("--once", action="store_true", help="run a single cycle; exit 1 if it hit any error")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    lock_path = args.state.with_name(f"{args.state.name}.lock")
+    lock = lock_path.open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit(f"another supervisor holds {lock_path}") from None
+    policy = Policy(args.max_resubmits, args.fast_fail_sec, args.min_gap_sec)
+    supervisor = Supervisor(args.manifest, args.state, args.log, CuihuClient(), policy, args.dry_run)
+    supervisor.log(f"start pid={os.getpid()} manifest={args.manifest} dry_run={args.dry_run} once={args.once} {policy}")
+    while True:
+        ok, settled = supervisor.run_cycle(time.time())
+        if args.once:
+            return 0 if ok else 1
+        if settled:
+            supervisor.log("exit: every task is complete, halted or operator-stopped")
+            return 0
+        time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
