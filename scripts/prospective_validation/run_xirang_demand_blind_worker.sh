@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Xirang 8xA100 worker for the demand calibration runs that remain from the Cuihu queue.
+# Xirang 8xA100 worker for the blind demand runs (the blind queue's share on this cluster).
 #
-#   run_xirang_demand_calibration_worker.sh <worker>
+#   run_xirang_demand_blind_worker.sh <worker>
 #
 # Several workers (one job each, distinct <worker> names) share one queue on the shared storage:
-#   prospective_validation/demand_diversity_matrix/demand_calibration_remainder_queue.json (+ .sha256)
+#   prospective_validation/demand_diversity_matrix/demand_blind_queue.json (+ .sha256)
+# built by `queue-demand-blind` from the committed frozen predictions. The code bundle is a `git archive` of the
+# commit that froze them, so it ships the frozen file; `run-worker --allow-phase blind` refuses every spec unless
+# that file hashes to the queue's frozen_prediction_sha256.
+#
 # Xirang training jobs mount no shared storage, so the library's file leases cannot coordinate them. Workers claim
 # runs through the dev-machine file hub (GET/PUT /file/<rel>, GET /tar_exact/<dir>) instead: a worker writes
 # claims/<run_id>/<worker>.json, reads that directory back and keeps the run only if its claim is the sole active
@@ -20,21 +24,23 @@
 # environment; neither is stored in the repository.
 set -euo pipefail
 
-WORKER="${1:?Usage: run_xirang_demand_calibration_worker.sh <worker>}"
+WORKER="${1:?Usage: run_xirang_demand_blind_worker.sh <worker>}"
 : "${INFOSD_HUB_URL:?INFOSD_HUB_URL must be set by the job start command}"
 : "${INFOSD_HUB_TOKEN:?INFOSD_HUB_TOKEN must be set by the job start command}"
 [[ "${WORKER}" =~ ^[a-z0-9_]+$ ]] || { echo "[ERROR] Worker name must match [a-z0-9_]+" >&2; exit 2; }
 
 SHARE="prospective_validation/demand_diversity_matrix"
-QUEUE_REL="${SHARE}/demand_calibration_remainder_queue.json"
-CODE_REL="_bundles/infosd_demand_calibration.tar"
+QUEUE_REL="${SHARE}/demand_blind_queue.json"
+CODE_REL="_bundles/infosd_demand_blind.tar"
 DATA_REL="_bundles/exp1_fixed_d64m_bundle.tar"
 PYDEPS_REL="_bundles/pydeps_cp311.tar"
 WORLD_SIZE=8
 
-WORK="$(mktemp -d /dev/shm/infosd_demand_cal.XXXXXX)"
+WORK="$(mktemp -d /dev/shm/infosd_demand_blind.XXXXXX)"
 OUT="${WORK}/out"
-LOG="${OUT}/logs/worker_${WORKER}.log"
+# Blind logs are named apart from the calibration workers' logs/worker_<worker>.log in the same share.
+LOG_NAME="demand_blind_worker_${WORKER}.log"
+LOG="${OUT}/logs/${LOG_NAME}"
 mkdir -p "${WORK}/repo" "${WORK}/deps" "${WORK}/bundle" "${WORK}/queues" "${WORK}/tmp" "${OUT}/logs"
 export TMPDIR="${WORK}/tmp"
 
@@ -44,7 +50,7 @@ hub_get() { curl -fsS --noproxy '*' -H "X-Arena-Token: ${INFOSD_HUB_TOKEN}" "${I
 PY="$(command -v python3)"
 "${PY}" -c 'import torch; assert torch.cuda.is_available()' || { log "[ERROR] ${PY} has no CUDA-enabled torch"; exit 1; }
 NGPUS="$(nvidia-smi -L | wc -l)"
-[[ "${NGPUS}" == "${WORLD_SIZE}" ]] || { log "[ERROR] Calibration runs train at world size ${WORLD_SIZE}; ${NGPUS} GPUs are visible"; exit 1; }
+[[ "${NGPUS}" == "${WORLD_SIZE}" ]] || { log "[ERROR] Demand runs train at world size ${WORLD_SIZE}; ${NGPUS} GPUs are visible"; exit 1; }
 
 hub_get "${CODE_REL}" | tar -xf - -C "${WORK}/repo"
 hub_get "${PYDEPS_REL}" | tar -xf - -C "${WORK}/deps"
@@ -184,7 +190,7 @@ if __name__ == "__main__":
     sys.exit(COMMANDS[sys.argv[1]](*sys.argv[2:]))
 PY
 coord() { "${PY}" -I "${COORD}" "$@"; }
-trap 'coord sync "${OUT}" "${SHARE}" none "worker_${WORKER}.log" || true' EXIT
+trap 'coord sync "${OUT}" "${SHARE}" none "${LOG_NAME}" || true' EXIT
 
 GIT_COMMIT="$("${PY}" -c 'import json, sys; d = json.load(open(sys.argv[1])); assert not d["git_worktree_dirty"]; print(d["git_commit"])' \
   "${WORK}/repo/.git_provenance.json")"
@@ -193,7 +199,7 @@ export OMP_NUM_THREADS=6
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
 export PYTHONUNBUFFERED=1
-log "Demand calibration worker | world_size=${NGPUS} | git=${GIT_COMMIT} | queue sha256=$(cut -d' ' -f1 "${WORK}/queue.json.sha256")"
+log "Demand blind worker | world_size=${NGPUS} | git=${GIT_COMMIT} | queue sha256=$(cut -d' ' -f1 "${WORK}/queue.json.sha256")"
 
 while :; do
   RC=0
@@ -215,13 +221,13 @@ while :; do
     --queue-json "${WORK}/queues/${RUN_ID}.json" \
     --out-dir "${OUT}" \
     --bundle-dir "${WORK}/bundle" \
-    --allow-phase calibration \
+    --allow-phase blind \
     --repo-root "${WORK}/repo" \
     --checkpoint-interval-sec 240 >> "${LOG}" 2>&1 &
   TRAIN_PID=$!
   while kill -0 "${TRAIN_PID}" 2>/dev/null; do
     sleep 30
-    coord sync "${OUT}" "${SHARE}" "${RUN_ID}" "worker_${WORKER}.log" || log "[WARN] Progress upload failed; retrying"
+    coord sync "${OUT}" "${SHARE}" "${RUN_ID}" "${LOG_NAME}" || log "[WARN] Progress upload failed; retrying"
   done
   wait "${TRAIN_PID}" || RC=$?
   if [[ "${RC}" != "0" ]]; then

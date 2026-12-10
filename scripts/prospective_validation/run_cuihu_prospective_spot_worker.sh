@@ -13,6 +13,9 @@ export PYTHONUNBUFFERED=1
 
 USER_ROOT="/mnt/c20250608/liuzipeng"
 CODE_ROOT="${USER_ROOT}/infosd"
+# Blind demand workers run the code bundle of the commit that froze the predictions: the run-worker gate requires the
+# frozen file shipped in it to hash to the blind queue's frozen_prediction_sha256.
+[[ "${TASK_KEY}" == demand_blind* ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_demand_blind"
 ENV_BIN="${USER_ROOT}/envs/plm/bin"
 PYTHON_BIN="${ENV_BIN}/python"
 TORCHRUN_BIN="${ENV_BIN}/torchrun"
