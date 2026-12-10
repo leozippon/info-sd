@@ -5,18 +5,22 @@
 # It returns at once and always exits 0; training is never waited on or touched. Everything runs detached in its own
 # session (a boot script's `wait` does not wait for it) and dies with the pod. Nothing happens unless
 # MEGACORPUS_HUB_URL and MEGACORPUS_HUB_TOKEN are set and the hub answers within 10 s. Log:
-# /var/tmp/megacorpus_sidecar/sidecar.log. Workers are named sc-<job_label>-<random>-<k> on the hub.
+# /var/tmp/megacorpus_sidecar/sidecar.log. Workers are named sc-<job_label>-<random><s|q>-<k> on the hub.
 #
+# At most MEGACORPUS_MAX_WORKERS (default 18, i.e. 72 of the pod-wide CPU quota) workers run, whatever is requested.
+# Every sidecar process has oom_score_adj 1000, so under memory pressure the kernel kills it before training.
 # Scratch follows what the pod has; the sidecar writes nowhere but its log directory and one scratch directory:
 # - disk (/var/tmp/megacorpus_sidecar), any task kind: each worker may use MEGACORPUS_MAX_SCRATCH_GIB (default 32,
 #   enforced by the streamer) plus up to 8 GiB of inputs, and MEGACORPUS_RESERVE_GIB (default 100) of the disk is
 #   never used; chosen when it fits all requested workers or more workers than tmpfs would.
-# - tmpfs (/dev/shm/megacorpus_sidecar), sequence chunks only (8 GiB work space plus 1 GiB input each): at most half
-#   of /dev/shm's free space, and processes plus tmpfs within MEGACORPUS_BUDGET_GIB (default 400) per pod, counting
-#   6 GiB of memory per worker (measured peak 3.6 GiB); workers stop taking tasks if training's own /dev/shm use
-#   eats into that half.
+# - tmpfs (/dev/shm/megacorpus_sidecar): at most half of /dev/shm's free space, and processes plus tmpfs within
+#   MEGACORPUS_BUDGET_GIB (default 400) per pod, counting 6 GiB of memory per worker (measured peak 3.6 GiB).
+#   Structure workers (16 GiB each: a 4.5 GB slice tar and its extraction, then work space) take structure slices
+#   first and sequence chunks when none are left; as many as fit, the rest take sequence chunks only (9 GiB each).
+#   Workers stop taking tasks if training's own /dev/shm use eats into that half.
 # Each worker is pinned to <cpu_list> at nice 19 / idle I/O priority, and every process it starts is capped at
-# MEGACORPUS_MEM_GIB (default 16) of address space.
+# MEGACORPUS_MEM_GIB (default 16; 32 for structure workers, whose Foldseek reserves more address space) of address
+# space.
 N="${1:-0}"
 CPUS="${2:-16-95}"
 LABEL="$(printf '%s' "${3:-$(hostname)}" | tr -c 'a-zA-Z0-9-' '-' | cut -c1-48)"
@@ -26,7 +30,10 @@ mkdir -p "$LOG_DIR" 2>/dev/null || exit 0
 setsid bash -c '
   N=$1 CPUS=$2 LABEL=$3 HERE=$4
   log() { echo "[$(date -u +%FT%TZ)] [megacorpus-sidecar] $*"; }
+  echo 1000 > /proc/self/oom_score_adj 2>/dev/null || log "could not raise oom_score_adj"  # inherited by every child
   [ "$N" -gt 0 ] 2>/dev/null || { log "no workers requested"; exit 0; }
+  max_workers="${MEGACORPUS_MAX_WORKERS:-18}"
+  N=$(( N < max_workers ? N : max_workers ))
   if [ -z "${MEGACORPUS_HUB_URL:-}" ] || [ -z "${MEGACORPUS_HUB_TOKEN:-}" ]; then log "hub env not set; inert"; exit 0; fi
   if ! curl -fs -m 10 --noproxy "*" -H "X-Megacorpus-Token: ${MEGACORPUS_HUB_TOKEN}" -o /dev/null \
       "${MEGACORPUS_HUB_URL}/status"; then  # curl errors stay unprinted: they would show the hub address
@@ -44,21 +51,35 @@ setsid bash -c '
   n_shm=$(( (${shm:-0} / 2 - 2) / 9 ))
   n_shm_budget=$(( (budget - 2) / (9 + 6) ))
   n_shm=$(( n_shm < n_shm_budget ? n_shm : n_shm_budget ))
+  id="sc-${LABEL}-$(od -An -N3 -tx1 /dev/urandom | tr -d " \n")"
+  group() {  # <n_workers> <id_suffix> <task_kinds> <max_scratch_gib> <mem_gib>: one boot script per worker group
+    [ "$1" -gt 0 ] || return 0
+    env HOME="$base/home" MEGACORPUS_SCRATCH_ROOT="$base" MEGACORPUS_WORKERS="$1" MEGACORPUS_CPUS="$CPUS" \
+      MEGACORPUS_MEM_GIB="${MEGACORPUS_MEM_GIB:-$5}" MEGACORPUS_MIN_FREE_GIB="$min_free" \
+      MEGACORPUS_MAX_SCRATCH_GIB="$4" MEGACORPUS_TASK_KINDS="$3" nice -n 19 \
+      bash "$HERE/boot_megacorpus_ingest_worker.sh" "${id}$2" \
+      "${MEGACORPUS_CODE_BUNDLE:-_bundles/infosd_megacorpus_ingest.tar}" \
+      "${MEGACORPUS_SHIELD_BUNDLE:-_bundles/shield_homolog_m500_m1000_cath42.tar}" &
+  }
   if [ "$n_disk" -ge "$N" ] || [ "$n_disk" -ge "$n_shm" ]; then
-    n=$(( N < n_disk ? N : n_disk )); base=/var/tmp/megacorpus_sidecar; kinds=""; min_free=$reserve
+    n=$(( N < n_disk ? N : n_disk )); base=/var/tmp/megacorpus_sidecar; min_free=$reserve; n_struct=0
   else
-    n=$(( N < n_shm ? N : n_shm )); base=/dev/shm/megacorpus_sidecar; kinds=named_seq_chunk; scratch=8
-    min_free=$(( shm - n * 9 - 2 ))  # the rest of /dev/shm stays with training
+    n=$(( N < n_shm ? N : n_shm )); base=/dev/shm/megacorpus_sidecar
+    # each structure worker needs 7 GiB more tmpfs than a sequence worker (16 vs 9), within both limits
+    n_struct=$(( (shm / 2 - 2 - n * 9) / 7 )); n_mem=$(( (budget - 2 - n * 15) / 7 ))
+    n_struct=$(( n_struct < n_mem ? n_struct : n_mem )); n_struct=$(( n_struct < n ? n_struct : n ))
+    min_free=$(( shm - n_struct * 16 - (n - n_struct) * 9 - 2 ))  # the rest of /dev/shm stays with training
   fi
   [ "$n" -gt 0 ] || { log "no room: /var/tmp free ${disk:-?} GiB, /dev/shm free ${shm:-?} GiB; inert"; exit 0; }
   mkdir -p "$base/home" || { log "cannot create $base; inert"; exit 0; }
-  log "starting $n workers in $base (task kinds: ${kinds:-any}) on cpus $CPUS as sc-$LABEL (requested $N;" \
+  log "starting $n workers in $base ($n_struct structure-first) on cpus $CPUS as $id (requested $N;" \
     "/var/tmp free ${disk} GiB, /dev/shm free ${shm} GiB)"
-  exec env HOME="$base/home" MEGACORPUS_SCRATCH_ROOT="$base" MEGACORPUS_WORKERS="$n" MEGACORPUS_CPUS="$CPUS" \
-    MEGACORPUS_MEM_GIB="${MEGACORPUS_MEM_GIB:-16}" MEGACORPUS_MIN_FREE_GIB="$min_free" \
-    MEGACORPUS_MAX_SCRATCH_GIB="$scratch" MEGACORPUS_TASK_KINDS="$kinds" nice -n 19 \
-    bash "$HERE/boot_megacorpus_ingest_worker.sh" "sc-${LABEL}-$(od -An -N3 -tx1 /dev/urandom | tr -d " \n")" \
-    "${MEGACORPUS_CODE_BUNDLE:-_bundles/infosd_megacorpus_ingest.tar}" \
-    "${MEGACORPUS_SHIELD_BUNDLE:-_bundles/shield_homolog_m500_m1000_cath42.tar}"
+  if [ "$base" = /var/tmp/megacorpus_sidecar ]; then
+    group "$n" q "" "$scratch" 16
+  else
+    group "$n_struct" s struct3d_foldseek_flat,named_seq_chunk 16 32
+    group "$(( n - n_struct ))" q named_seq_chunk 8 16
+  fi
+  wait
 ' megacorpus-sidecar "$N" "$CPUS" "$LABEL" "$HERE" < /dev/null >> "$LOG_DIR/sidecar.log" 2>&1 &
 exit 0
