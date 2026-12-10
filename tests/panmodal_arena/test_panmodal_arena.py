@@ -18,8 +18,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.panmodal_arena.run_step1_arena import main as run_arena_cli  # noqa: E402
-from scripts.panmodal_arena.summarize_step1_arena import (  # noqa: E402
+from scripts.panmodal_arena.run_panmodal_arena import main as run_arena_cli  # noqa: E402
+from scripts.panmodal_arena.summarize_panmodal_arena import (  # noqa: E402
     main as summarize_arena_cli,
     summarize_arena_receipts,
 )
@@ -722,7 +722,7 @@ def test_world_size_1_vs_2_gloo_ddp_eval_equivalence_all_active_architectures(tm
 
 
 def test_hill_curve_fit_and_end_to_end_queue_and_summary_cli(tmp_path: Path) -> None:
-    """Verify Hill `c_inf / E_mem` recovery, Step-1 Round-2 queue CLI draining, and `summarize_step1_arena.py`."""
+    """Verify Hill `c_inf / E_mem` recovery, Step-1 Round-2 queue CLI draining, and `summarize_panmodal_arena.py`."""
     epochs = [10.0, 30.0, 80.0, 160.0, 320.0, 640.0, 1280.0]
     true_c_inf, true_e50, true_gamma = 0.84, 150.0, 1.8
     c_vals = [true_c_inf * (e ** true_gamma) / (true_e50 ** true_gamma + e ** true_gamma) for e in epochs]
@@ -985,7 +985,7 @@ def test_round3_bifurcated_gradients_per_row_homologs_thermal_jitter_and_summari
             e_tr2 = model.compact_engram(h_dummy, seq, valid)
             assert not torch.allclose(e_tr1, e_tr2)
 
-    # 5) `summarize_step1_arena.py` compatibility across ALL 3 new `isd_bifurcated_*` families
+    # 5) `summarize_panmodal_arena.py` compatibility across ALL 3 new `isd_bifurcated_*` families
     #    (plus automatic exclusion of pruned Round-2 `isd_flash_*` unless `include_pruned_round1=True`)
     mock_receipts: list[dict[str, Any]] = []
     all_test_fams = ("sota_hyplm_esmc", *ACTIVE_ISD_CANDIDATE_FAMILIES, "isd_flash_trimodal_looped_engram_se3_flow")

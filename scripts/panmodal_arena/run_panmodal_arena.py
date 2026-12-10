@@ -3,14 +3,14 @@
 
 Modes:
   1. Generate canonical Step-1 Dual-Pool Arena queue JSON (`2M`/`8M` pure_random + `35M` synthetic_gt_100m):
-       python scripts/panmodal_arena/run_step1_arena.py --build-queue-json output/arena/step1_queue.json
+       python scripts/panmodal_arena/run_panmodal_arena.py --build-queue-json output/arena/step1_queue.json
   2. Generate Step-2 Natural Pan-Modal Subsets (`M in {500, 1000, 2000}`) queue JSON:
-       python scripts/panmodal_arena/run_step1_arena.py --build-step2-queue-json output/arena/step2_queue.json
+       python scripts/panmodal_arena/run_panmodal_arena.py --build-step2-queue-json output/arena/step2_queue.json
   3. Execute a single run (by `--run-id` from `--queue-json` or ad-hoc `--arch-family` / `--scale-tier`):
-       torchrun --standalone --nproc_per_node=8 scripts/panmodal_arena/run_step1_arena.py \
+       torchrun --standalone --nproc_per_node=8 scripts/panmodal_arena/run_panmodal_arena.py \
          --queue-json output/arena/step1_queue.json --run-id <RUN_ID> --output-dir output/arena
   4. Drain a shared queue across multiple independent single-GPU or multi-GPU DDP workers via atomic leases:
-       python scripts/panmodal_arena/run_step1_arena.py \
+       python scripts/panmodal_arena/run_panmodal_arena.py \
          --queue-json output/arena/step1_queue.json --output-dir output/arena --gpus 0,1,2,3,4,5,6,7
 """
 from __future__ import annotations
@@ -323,16 +323,19 @@ def main(argv: list[str] | None = None) -> int:
             _, target_cfg_sha = canonical_config_snapshot_and_sha256(target_spec)
             lease: ActiveLease | None = None
             if ctx.rank == 0:
+                target_ckpt_p = ckpt_dir / f"{target_spec.run_id}.ckpt.pt"
                 target_fork_p = ckpt_dir / f"{target_spec.run_id}.wsd_fork.pt"
                 verify_run_id_config_integrity(
                     run_id=target_spec.run_id,
                     expected_config_sha256=target_cfg_sha,
                     receipt_paths=[runs_dir / f"{target_spec.run_id}.json"],
-                    checkpoint_paths=[ckpt_dir / f"{target_spec.run_id}.ckpt.pt", target_fork_p],
+                    checkpoint_paths=[target_ckpt_p, target_fork_p],
                 )
-                already_done = is_arena_run_completed(
-                    runs_dir, target_spec.run_id, expected_config_sha256=target_cfg_sha
-                ) and ((not bool(args.save_wsd_plateau_checkpoint)) or target_fork_p.is_file())
+                already_done = (
+                    is_arena_run_completed(runs_dir, target_spec.run_id, expected_config_sha256=target_cfg_sha)
+                    and ((not bool(args.save_wsd_plateau_checkpoint)) or target_fork_p.is_file())
+                    and ((not bool(args.keep_checkpoint)) or target_ckpt_p.is_file())
+                )
                 if not already_done:
                     lease = lease_mgr.try_claim(target_spec.run_id)
                     claimed_ok = lease is not None
@@ -374,16 +377,19 @@ def main(argv: list[str] | None = None) -> int:
             if ctx.rank == 0:
                 for cand in queue_specs:
                     _, cand_cfg_sha = canonical_config_snapshot_and_sha256(cand)
+                    cand_ckpt_p = ckpt_dir / f"{cand.run_id}.ckpt.pt"
                     cand_fork_p = ckpt_dir / f"{cand.run_id}.wsd_fork.pt"
                     verify_run_id_config_integrity(
                         run_id=cand.run_id,
                         expected_config_sha256=cand_cfg_sha,
                         receipt_paths=[runs_dir / f"{cand.run_id}.json"],
-                        checkpoint_paths=[ckpt_dir / f"{cand.run_id}.ckpt.pt", cand_fork_p],
+                        checkpoint_paths=[cand_ckpt_p, cand_fork_p],
                     )
-                    cand_done = is_arena_run_completed(
-                        runs_dir, cand.run_id, expected_config_sha256=cand_cfg_sha
-                    ) and ((not bool(args.save_wsd_plateau_checkpoint)) or cand_fork_p.is_file())
+                    cand_done = (
+                        is_arena_run_completed(runs_dir, cand.run_id, expected_config_sha256=cand_cfg_sha)
+                        and ((not bool(args.save_wsd_plateau_checkpoint)) or cand_fork_p.is_file())
+                        and ((not bool(args.keep_checkpoint)) or cand_ckpt_p.is_file())
+                    )
                     if cand_done:
                         continue
                     ls = lease_mgr.try_claim(cand.run_id)

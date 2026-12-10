@@ -480,7 +480,7 @@ def test_struct_cond_dropout_rates_ddp_safety_and_p2_manifests_rescore(
 
     # 3. P2 manifest builder CLI
     man_dir = tmp_path / "manifests"
-    build_cli = REPO_ROOT / "scripts/multimodal/build_p2_multimodal_manifests.py"
+    build_cli = REPO_ROOT / "scripts/multimodal/build_multimodal_manifests.py"
     subprocess.run(
         [sys.executable, str(build_cli), "--out-dir", str(man_dir)],
         cwd=str(REPO_ROOT),

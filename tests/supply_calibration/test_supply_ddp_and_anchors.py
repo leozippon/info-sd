@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.supply_calibration.build_p2_stage1_anchors import (
+from scripts.supply_calibration.build_random_supply_anchors import (
     build_p2_stage1_anchor_runs,
     main as build_anchors_main,
 )

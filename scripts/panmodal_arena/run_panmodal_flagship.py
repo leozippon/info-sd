@@ -3,7 +3,7 @@
 
 Usage examples:
   1. Multi-node 64-GPU Track A Zero-Leakage Flagship (seals `ckpt_wsd_bifurcation_fork.pt` at 75% WSD plateau):
-       torchrun --nnodes=8 --nproc_per_node=8 scripts/panmodal_arena/run_stage3_panmodal_flagship.py \
+       torchrun --nnodes=8 --nproc_per_node=8 scripts/panmodal_arena/run_panmodal_flagship.py \
          --track track_a_zero_leakage \
          --sizing-json results/flagship_sizing_and_pretraining/panmodal_flagship/s3_5_calibration_and_sizing.json \
          --megacorpus-root /data/megacorpus \
@@ -12,7 +12,7 @@ Usage examples:
          --output-dir results/flagship_sizing_and_pretraining/panmodal_flagship/stage3_flagship
 
   2. Track B Open-Comparable Flagship forked from Track A's 75% WSD constant-peak-LR plateau checkpoint:
-       torchrun --nnodes=8 --nproc_per_node=8 scripts/panmodal_arena/run_stage3_panmodal_flagship.py \
+       torchrun --nnodes=8 --nproc_per_node=8 scripts/panmodal_arena/run_panmodal_flagship.py \
          --track track_b_open_comparable \
          --track-b-mode fork_from_track_a_wsd_plateau \
          --sizing-json results/flagship_sizing_and_pretraining/panmodal_flagship/s3_5_calibration_and_sizing.json \
@@ -54,7 +54,7 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
     default_arena_objective_for_family,
     solve_arena_scale,
 )
-from src.infosd.panmodal_arena.stage3_flagship import (  # noqa: E402
+from src.infosd.panmodal_arena.flagship import (  # noqa: E402
     Stage3FlagshipConfig,
     run_stage3_panmodal_flagship,
 )

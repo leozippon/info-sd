@@ -2,7 +2,7 @@
 """Generate the P2 Items 7 & 10a completion + milestone-snapshot + 150M/650M Muon manifest.
 
 Produces ``p2_s2lg_completion_and_muon_manifest.json`` (+ ``.sha256``) compatible with
-``scripts/demand_phase_diagram/run_stage2_spot_worker.py`` (including ``torchrun`` DDP
+``scripts/demand_phase_diagram/run_demand_phase_spot_worker.py`` (including ``torchrun`` DDP
 with ``WORLD_SIZE=8``) and resume-compatible with existing ``stage2_large_25m`` checkpoints:
   1. Completion of 150M MLM-15% & MDM to ep=80 (with milestone checkpoints e0001..e0020)
   2. Completion of 650M MLM-15% & MDM to ep=25 (with milestone checkpoints e0001,e0005,e0010,e0020)

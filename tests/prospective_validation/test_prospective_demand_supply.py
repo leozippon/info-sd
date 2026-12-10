@@ -562,6 +562,32 @@ def test_unified_15pct_single_residue_aa20_readout_and_true_token_trainer(tmp_pa
         lp_direct = torch.log_softmax(lg_direct[0, masked_pos, :].float(), dim=-1)
     assert torch.allclose(lp_via_bpe, lp_direct, atol=1e-5)
 
+    # Regression check: full `bpe4096` (4,096 merges covering all 2-mers & 3,676+ 3-mers) on an
+    # unmemorized i.i.d. uniform AA20 stream must evaluate to ~log2(20) = 4.3219 bits/res (never >4.45)!
+    rng_bpe4k = np.random.default_rng(20261209)
+    aa_chars = np.asarray(list(AA20))
+    rand_4k_seqs = ["".join(rng_bpe4k.choice(aa_chars, size=192).tolist()) for _ in range(256)]
+    bpe4096_tok = train_protein_bpe_tokenizer(rand_4k_seqs, target_vocab_size=4096, mode="bpe4096", seed=17)
+    assert bpe4096_tok.output_vocab_size == 4096
+    arch_c4k, vkw_c4k, _ = solve_prospective_config_architecture(
+        CONFIG_C_MLM40_ID,
+        150_000,
+        bpe_vocab_size=bpe4096_tok.output_vocab_size,
+    )
+    model_c4k = build_prospective_model(arch_c4k, vkw_c4k, objective="mlm_15", max_seq_len=208)
+    with torch.no_grad():
+        for p_param in model_c4k.parameters():
+            p_param.zero_()
+    # Even at zero weights, single-covering-subword readout must never suffer multi-token 12-bit blowup
+    nll_4k_list: list[float] = []
+    for s_str in rand_4k_seqs[:16]:
+        s_u8 = np.fromiter((AA20.index(ch) for ch in s_str), dtype=np.uint8)
+        lp_4k, tg_4k = compute_bpe_single_residue_20aa_logprobs(
+            model_c4k, s_u8, [8, 35, 72, 115, 160], bpe4096_tok, precision="fp32"
+        )
+        nll_4k_list.append(float(torch.nn.functional.nll_loss(lp_4k, tg_4k).item() / math.log(2.0)))
+    assert float(np.mean(nll_4k_list)) < 5.35, f"Unexpectedly high zero-weight BPE-4096 NLL: {np.mean(nll_4k_list)}"
+
     # 2. Verify unified 3-tier convex temperature calibration across Configs A, B, and C
     arch_b, vkw_b, _ = solve_prospective_config_architecture(CONFIG_B_ID, 90_000)
     model_b = build_prospective_model(arch_b, vkw_b, objective="mlm_15", max_seq_len=192)

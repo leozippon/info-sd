@@ -1,4 +1,4 @@
-"""Unit and real-output regression tests for summarize_p1_p2_completed.py and clean multimodal rescore merge."""
+"""Unit and real-output regression tests for summarize_supply_demand_campaigns.py and clean multimodal rescore merge."""
 from __future__ import annotations
 
 import json
@@ -11,7 +11,7 @@ import pytest
 from scripts.multimodal.summarize_multimodal_supply_demand import (
     merge_clean_rescore_into_summary,
 )
-from scripts.demand_phase_diagram.summarize_p1_p2_completed import (
+from scripts.demand_phase_diagram.summarize_supply_demand_campaigns import (
     MAX_SUMMARY_BYTES,
     UNIREF50_ALL_RESIDUES,
     UNIREF50_ELIGIBLE_RESIDUES,
@@ -34,7 +34,7 @@ def _assert_clean_and_bounded(obj: dict) -> None:
 
 def test_cli_help_succeeds() -> None:
     proc = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "scripts/demand_phase_diagram/summarize_p1_p2_completed.py"), "--help"],
+        [sys.executable, str(REPO_ROOT / "scripts/demand_phase_diagram/summarize_supply_demand_campaigns.py"), "--help"],
         capture_output=True,
         text=True,
         check=False,

@@ -46,10 +46,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.panmodal_arena.build_stage3_dual_track_index import (  # noqa: E402
+from scripts.panmodal_arena.build_dual_track_index import (  # noqa: E402
     count_index_distinct_annotated_families,
 )
-from scripts.panmodal_arena.summarize_step1_arena import (  # noqa: E402
+from scripts.panmodal_arena.summarize_panmodal_arena import (  # noqa: E402
     EQ3_E_MEM_SOURCE_POOL,
     EQ3_W_DEFINITION,
     SAT3600_MIN_EPOCHS,

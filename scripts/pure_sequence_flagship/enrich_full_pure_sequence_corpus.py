@@ -42,7 +42,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.pure_sequence_flagship.build_s3_4_expanded_corpus import (  # noqa: E402
+from scripts.pure_sequence_flagship.build_expanded_pure_sequence_corpus import (  # noqa: E402
     AA20_BYTES,
     _det_hash64,
     _extract_uniprot_acc,

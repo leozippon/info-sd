@@ -24,16 +24,16 @@ from scripts.panmodal_arena.build_panmodal_zero_leakage_corpus import (  # noqa:
     _make_synthetic_helical_pdb_text,
     save_fast_packed_split_npz,
 )
-from scripts.panmodal_arena.compute_s3_5_flagship_sizing import (  # noqa: E402
+from scripts.panmodal_arena.compute_flagship_sizing import (  # noqa: E402
     S3_5_SIZING_SCHEMA,
     main as compute_s3_5_sizing_cli,
 )
-from scripts.panmodal_arena.run_stage3_panmodal_flagship import (  # noqa: E402
+from scripts.panmodal_arena.run_panmodal_flagship import (  # noqa: E402
     build_flagship_config_from_args,
     build_parser as build_stage3_flagship_parser,
     main as run_stage3_flagship_cli,
 )
-from scripts.panmodal_arena.run_step1_arena import (  # noqa: E402
+from scripts.panmodal_arena.run_panmodal_arena import (  # noqa: E402
     main as run_step1_arena_cli,
     write_arena_queue_json,
 )
@@ -78,7 +78,7 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
     ArenaRunSpec,
     build_toy_arena_spec,
 )
-from src.infosd.panmodal_arena.stage3_flagship import (  # noqa: E402
+from src.infosd.panmodal_arena.flagship import (  # noqa: E402
     STAGE3_TRACK_A_SUMMARY_SCHEMA,
     STAGE3_TRACK_B_SUMMARY_SCHEMA,
     WSD_OPERATOR_TRIGGER_FILENAME,
@@ -487,7 +487,7 @@ def test_execute_arena_run_wsd_fork_retention_sha256_invariance_and_sigterm(tmp_
     )
     assert rec_init["status"] == "complete"
 
-    # Verify CLI forwarding (`--save-wsd-plateau-checkpoint --wsd-plateau-fraction 0.75`) in `run_step1_arena.py`
+    # Verify CLI forwarding (`--save-wsd-plateau-checkpoint --wsd-plateau-fraction 0.75`) in `run_panmodal_arena.py`
     cli_out = tmp_path / "cli_arena_out"
     cli_queue = tmp_path / "cli_queue.json"
     cli_spec = ArenaRunSpec(
@@ -845,7 +845,7 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
 
 
 # --------------------------------------------------------------------------- #
-# 3. Data-Driven Eq. (4) Single-Shot Sizing CLI (`compute_s3_5_flagship_sizing.py`)
+# 3. Data-Driven Eq. (4) Single-Shot Sizing CLI (`compute_flagship_sizing.py`)
 # --------------------------------------------------------------------------- #
 
 
@@ -1003,7 +1003,7 @@ def test_compute_s3_5_flagship_sizing_cli_synthetic_and_live_receipts(tmp_path: 
     assert TRACK_A_ID in doc["stage3_megacorpus_tracks"]
     assert TRACK_B_ID in doc["stage3_megacorpus_tracks"]
 
-    # Verify `run_stage3_panmodal_flagship.py --sizing-json` dry-run consumes `s3_5_calibration_and_sizing.json`!
+    # Verify `run_panmodal_flagship.py --sizing-json` dry-run consumes `s3_5_calibration_and_sizing.json`!
     emitted_cfg = tmp_path / "emitted_flagship_cfg.json"
     rc_dry = run_stage3_flagship_cli(
         [

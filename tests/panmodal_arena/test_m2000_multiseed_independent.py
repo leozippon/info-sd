@@ -14,7 +14,7 @@ import torch
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 
-from scripts.panmodal_arena.eval_step2_m2000_multiseed_independent import (
+from scripts.panmodal_arena.eval_m2000_multiseed_independent import (
     CANONICAL_SEED1,
     DEFAULT_SEEDS,
     STEP2_M2000_TOP3_FINALISTS,
@@ -23,7 +23,7 @@ from scripts.panmodal_arena.eval_step2_m2000_multiseed_independent import (
     main,
     resolve_finalist_run_id,
 )
-from scripts.panmodal_arena.run_step1_arena import load_arena_queue_json
+from scripts.panmodal_arena.run_panmodal_arena import load_arena_queue_json
 from src.infosd.architectures.spec import AA20, LOG2_20, assert_no_forbidden_infra_strings
 from src.infosd.panmodal_arena.models import PanModalArenaModel
 from src.infosd.panmodal_arena.spec import (

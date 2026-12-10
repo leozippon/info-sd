@@ -993,7 +993,7 @@ def summarize_s2_3_equal_backbone_eval(
         "source_bundle_sha256s": splits_manifest["source_bundle_sha256s"],
         "legacy_bug_audit": {
             "description": (
-                "build_semisynthetic_knob3.py sliced train_recs[:1024] where 64 sequences per "
+                "build_semisynthetic_depth_pool.py sliced train_recs[:1024] where 64 sequences per "
                 "backbone were appended contiguously across 256 backbones, so legacy eval_train_sub "
                 "covered only 16/256 backbones (mean L=164.25 AA) whereas eval_unseen_homolog "
                 "sampled 4 sequences from each of all 256/256 backbones (mean L=184.64 AA)."

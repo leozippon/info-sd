@@ -554,7 +554,7 @@ def test_sigterm_preemption_atomic_checkpoint_and_exact_resume(tmp_path: Path) -
     queue_path = tmp_path / "queue.json"
     queue_path.write_text(json.dumps([spec.to_dict()]), encoding="utf-8")
 
-    worker_script = REPO_ROOT / "scripts/demand_phase_diagram/run_stage2_spot_worker.py"
+    worker_script = REPO_ROOT / "scripts/demand_phase_diagram/run_demand_phase_spot_worker.py"
     cmd = [
         sys.executable,
         str(worker_script),

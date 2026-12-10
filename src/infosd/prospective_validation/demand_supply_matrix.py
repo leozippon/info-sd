@@ -2276,18 +2276,54 @@ def collect_aa20_split_masked_logits(
     return local_lg, local_tg, local_wt, meta
 
 
+def _get_iid_uniform_bpe_log_prior(tokenizer: NaturalProteinTokenizer) -> np.ndarray:
+    """Return stationary subword log-prior `log q_0(v)` on an i.i.d. uniform AA20 reference stream.
+
+    Uses ZERO natural or evaluation data:
+      - For `aa20`, returns uniform `-ln(20)` across all 20 amino acids (constant offset that cancels
+        identically under `log_softmax`, preserving bit-identical reduction to standard V=20 logits).
+      - For subword/BPE tokenizers (`bpe1024`, `bpe4096`, fixed k-mers), estimates `q_0(v)` on a
+        deterministic synthetic i.i.d. uniform AA20 stream with theoretical `20^{-|v|}` Dirichlet
+        smoothing and caches the float64 log-prior vector on `tokenizer`.
+    """
+    cached = getattr(tokenizer, "_cached_iid_uniform_log_q0", None)
+    if isinstance(cached, np.ndarray) and cached.shape == (tokenizer.output_vocab_size,):
+        return cached
+
+    v_out = int(tokenizer.output_vocab_size)
+    if tokenizer.mode == "aa20":
+        log_q0 = np.full(v_out, -math.log(float(VOCAB_AA)), dtype=np.float64)
+        setattr(tokenizer, "_cached_iid_uniform_log_q0", log_q0)
+        return log_q0
+
+    rng = np.random.default_rng(20261209)
+    aa_arr = np.asarray(list(AA20))
+    tok_char_lens = np.asarray([max(1, len(tok)) for tok in tokenizer.id_to_token], dtype=np.float64)
+    counts = 16.0 * np.power(float(VOCAB_AA), -tok_char_lens)
+    for _ in range(1024):
+        s_rand = "".join(rng.choice(aa_arr, size=256).tolist())
+        tids = tokenizer.encode(s_rand).token_ids
+        np.add.at(counts, np.asarray(tids, dtype=np.int64), 1.0)
+    log_q0 = np.log(counts / float(counts.sum()))
+    setattr(tokenizer, "_cached_iid_uniform_log_q0", log_q0)
+    return log_q0
+
+
 def _prepare_bpe_masked_residue_queries_for_draw(
     seq_tokens_u8: np.ndarray,
     masked_positions: Sequence[int],
     tokenizer: NaturalProteinTokenizer,
-) -> list[tuple[int, float, dict[int, tuple[tuple[int, ...], int, list[tuple[int, tuple[int, ...]]]]]]]:
-    """Build zero-leakage BPE masked subword queries for one sequence & draw.
+) -> list[tuple[int, float, list[tuple[tuple[int, ...], int, list[tuple[int, int]]]]]]:
+    """Build zero-leakage single-covering-BPE-token queries for one sequence & draw.
 
     Strictly ignores `seq_tokens_u8[j]` at ALL masked positions `j in masked_positions` when
-    constructing subword contexts and overlapping subword spans!
+    constructing subword contexts! For each candidate amino acid `aa_id in {0..19}` at `pos_i`,
+    locates the unique single BPE token `t*(aa_id)` whose character span covers `loc_pos`
+    (keeping all tokens strictly outside `t*(aa_id)` in observed `left_str` / `right_str` unmasked),
+    and groups candidates sharing identical `(masked_input_token_ids, mask_pos)`.
+
     Returns a list over `pos_i in masked_positions` of:
-      `(true_target_aa_id, residue_weight, queries_by_k)`
-    where `queries_by_k[k] = (masked_input_token_ids, mask_start_offset, [(aa_id, subword_tuple_len_k), ...])`.
+      `(true_target_aa_id, residue_weight, [(masked_input_token_ids, mask_pos, [(aa_id, cov_tok_id), ...]), ...])`.
     """
     seq_len = int(seq_tokens_u8.size)
     m_sorted = sorted(int(p) for p in masked_positions)
@@ -2334,7 +2370,7 @@ def _prepare_bpe_masked_residue_queries_for_draw(
             suffix_after_seg[idx_m] = tuple(flat_r)
 
     out_items: list[
-        tuple[int, float, dict[int, tuple[tuple[int, ...], int, list[tuple[int, tuple[int, ...]]]]]]
+        tuple[int, float, list[tuple[tuple[int, ...], int, list[tuple[int, int]]]]]
     ] = []
     for idx_m, pos_i in enumerate(m_sorted):
         true_aa_id = int(seq_tokens_u8[pos_i])
@@ -2342,56 +2378,31 @@ def _prepare_bpe_masked_residue_queries_for_draw(
         right_str = unmasked_strs[idx_m + 1]
         loc_pos = len(left_str)
 
-        enc_per_aa = [tokenizer.encode(f"{left_str}{aa_ch}{right_str}") for aa_ch in AA20]
-        ref_enc = enc_per_aa[0]
-        min_tlen = min(e.token_length for e in enc_per_aa)
+        pre_seg = prefix_before_seg[idx_m]
+        suf_seg = suffix_after_seg[idx_m]
+        grouped_cands: dict[tuple[tuple[int, ...], int], list[tuple[int, int]]] = defaultdict(list)
 
-        # Common unmasked token prefix strictly ending <= loc_pos
-        n_pre = 0
-        while n_pre < min_tlen - 1:
-            sp0 = ref_enc.spans[n_pre]
-            tid0 = ref_enc.token_ids[n_pre]
-            if sp0[1] > loc_pos:
-                break
-            if all(e.token_ids[n_pre] == tid0 and e.spans[n_pre] == sp0 for e in enc_per_aa[1:]):
-                n_pre += 1
-            else:
-                break
+        for aa_id, aa_ch in enumerate(AA20):
+            enc_a = tokenizer.encode(f"{left_str}{aa_ch}{right_str}")
+            t_star = -1
+            for t_idx, (sp0, sp1) in enumerate(enc_a.spans):
+                if sp0 <= loc_pos < sp1:
+                    t_star = t_idx
+                    break
+            if t_star < 0:
+                raise AssertionError(f"No BPE token span covered loc_pos={loc_pos} for aa_id={aa_id}")
+            cov_tok_id = int(enc_a.token_ids[t_star])
+            loc_pre_toks = enc_a.token_ids[:t_star]
+            loc_suf_toks = enc_a.token_ids[t_star + 1 :]
+            inp_toks = pre_seg + loc_pre_toks + mask_tok_Tuple + loc_suf_toks + suf_seg
+            mask_pos = len(pre_seg) + len(loc_pre_toks)
+            grouped_cands[(inp_toks, mask_pos)].append((aa_id, cov_tok_id))
 
-        # Common unmasked token suffix strictly starting >= loc_pos + 1
-        n_suf = 0
-        while n_pre + n_suf < min_tlen - 1:
-            off_r = -1 - n_suf
-            sp0 = ref_enc.spans[off_r]
-            tid0 = ref_enc.token_ids[off_r]
-            if sp0[0] < loc_pos + 1:
-                break
-            if all(e.token_ids[off_r] == tid0 and e.spans[off_r] == sp0 for e in enc_per_aa[1:]):
-                n_suf += 1
-            else:
-                break
-
-        loc_pre_toks = ref_enc.token_ids[:n_pre]
-        loc_suf_toks = ref_enc.token_ids[ref_enc.token_length - n_suf :] if n_suf > 0 else ()
-        full_left = prefix_before_seg[idx_m] + loc_pre_toks
-        full_right = loc_suf_toks + suffix_after_seg[idx_m]
-        mask_start = len(full_left)
-
-        by_k_cands: dict[int, list[tuple[int, tuple[int, ...]]]] = defaultdict(list)
-        for aa_id, enc_a in enumerate(enc_per_aa):
-            end_a = enc_a.token_length - n_suf
-            span_toks = enc_a.token_ids[n_pre:end_a]
-            k_len = len(span_toks)
-            if k_len < 1:
-                raise AssertionError("Overlapping BPE subword span must have length >= 1")
-            by_k_cands[k_len].append((aa_id, span_toks))
-
-        queries_by_k: dict[int, tuple[tuple[int, ...], int, list[tuple[int, tuple[int, ...]]]]] = {}
-        for k_len, cand_list in sorted(by_k_cands.items()):
-            inp_toks = full_left + (mask_tok_Tuple * k_len) + full_right
-            queries_by_k[k_len] = (inp_toks, mask_start, cand_list)
-
-        out_items.append((true_aa_id, 1.0, queries_by_k))
+        site_queries = [
+            (inp_toks, mask_pos, cand_list)
+            for (inp_toks, mask_pos), cand_list in grouped_cands.items()
+        ]
+        out_items.append((true_aa_id, 1.0, site_queries))
     return out_items
 
 
@@ -2407,17 +2418,20 @@ def compute_bpe_single_residue_20aa_logprobs(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute exact zero-leakage normalized `[len(masked_positions), 20]` AA20 conditional log-probs for BPE.
 
-    Guaranteed properties:
+    Applies Bayes' single-covering-subword likelihood ratio relative to the stationary i.i.d. uniform
+    AA20 subword prior `q_0(v)` (`score(a) = log P_theta(tok*(a) | left(a), <MASK>, right(a)) - log q_0(tok*(a))`):
       1. Zero target leakage: replacing `seq_tokens_u8[j]` at any/all `j in masked_positions` before
          calling this function produces bit-identical `[M, 20]` log-probabilities.
       2. Exact probability normalization: `sum_{a=0..19} exp(log_probs[m, a]) == 1` at every masked site.
-      3. Reduces identically to standard V=20 15% masked log-probs when `tokenizer.mode == 'aa20'`.
+      3. Exact zero-memorization null baseline: `L == log2(20) == 4.3219 bits/res` when `P_theta == q_0`.
+      4. Reduces identically to standard V=20 15% masked log-probs when `tokenizer.mode == 'aa20'`.
     """
     items = _prepare_bpe_masked_residue_queries_for_draw(seq_tokens_u8, masked_positions, tokenizer)
     n_sites = len(items)
     if n_sites == 0:
         return torch.empty((0, VOCAB_AA), dtype=torch.float32), torch.empty((0,), dtype=torch.long)
 
+    log_q0 = _get_iid_uniform_bpe_log_prior(tokenizer)
     device = next(model.parameters()).device
     ac_ctx = _eval_autocast_ctx(device, precision)
     was_training = model.training
@@ -2426,20 +2440,20 @@ def compute_bpe_single_residue_20aa_logprobs(
     # Flatten unique forward queries (deduplicating identical masked token tuples within the draw!)
     unique_inputs: list[tuple[int, ...]] = []
     input_to_qidx: dict[tuple[int, ...], int] = {}
-    site_tasks: list[list[tuple[int, int, int, list[tuple[int, tuple[int, ...]]]]]] = [
+    site_tasks: list[list[tuple[int, int, list[tuple[int, int]]]]] = [
         [] for _ in range(n_sites)
     ]
     targets = torch.empty((n_sites,), dtype=torch.long)
 
-    for site_idx, (true_aa, _w, q_by_k) in enumerate(items):
+    for site_idx, (true_aa, _w, site_queries) in enumerate(items):
         targets[site_idx] = int(true_aa)
-        for k_len, (inp_toks, mask_start, cand_list) in q_by_k.items():
+        for inp_toks, mask_pos, cand_list in site_queries:
             q_idx = input_to_qidx.get(inp_toks)
             if q_idx is None:
                 q_idx = len(unique_inputs)
                 input_to_qidx[inp_toks] = q_idx
                 unique_inputs.append(inp_toks)
-            site_tasks[site_idx].append((q_idx, mask_start, k_len, cand_list))
+            site_tasks[site_idx].append((q_idx, mask_pos, cand_list))
 
     scores_20 = torch.full((n_sites, VOCAB_AA), -1.0e9, dtype=torch.float64)
     pad_id = int(tokenizer.pad_token_id)
@@ -2468,13 +2482,12 @@ def compute_bpe_single_residue_20aa_logprobs(
                 q_logprobs[start + r_i] = lp[r_i, :tl, :]
 
         for site_idx in range(n_sites):
-            for q_idx, mask_start, k_len, cand_list in site_tasks[site_idx]:
-                lp_mat = q_logprobs[q_idx]
-                for aa_id, span_toks in cand_list:
-                    s_val = 0.0
-                    for r_off in range(k_len):
-                        s_val += float(lp_mat[mask_start + r_off, int(span_toks[r_off])].item())
-                    scores_20[site_idx, int(aa_id)] = s_val
+            for q_idx, mask_pos, cand_list in site_tasks[site_idx]:
+                lp_row = q_logprobs[q_idx][mask_pos]
+                for aa_id, cov_tok_id in cand_list:
+                    scores_20[site_idx, int(aa_id)] = (
+                        float(lp_row[int(cov_tok_id)].item()) - float(log_q0[int(cov_tok_id)])
+                    )
     finally:
         if was_training:
             model.train()
@@ -2501,6 +2514,7 @@ def collect_bpe_split_unified_aa20_logits(
     if store.n_sequences == 0:
         raise ValueError("Cannot evaluate empty PackedSequenceStore")
     ctx = resolve_eval_dist_context(rank, world_size)
+    log_q0 = _get_iid_uniform_bpe_log_prior(tokenizer)
     was_training = model.training
     model.eval()
     device = next(model.parameters()).device
@@ -2531,7 +2545,7 @@ def collect_bpe_split_unified_aa20_logits(
             unique_inputs: list[tuple[int, ...]] = []
             input_to_qidx: dict[tuple[int, ...], int] = {}
             site_records: list[
-                tuple[int, float, list[tuple[int, int, int, list[tuple[int, tuple[int, ...]]]]]]
+                tuple[int, float, list[tuple[int, int, list[tuple[int, int]]]]]
             ] = []
 
             for draw_i in range(int(n_draws)):
@@ -2551,15 +2565,15 @@ def collect_bpe_split_unified_aa20_logits(
                     seq_u8 = store.get_tokens(int(seq_idx))
                     m_pos = np.flatnonzero(mask_np[row_i, :ln]).tolist()
                     items = _prepare_bpe_masked_residue_queries_for_draw(seq_u8, m_pos, tokenizer)
-                    for true_aa, _unused_w, q_by_k in items:
-                        tasks_here: list[tuple[int, int, int, list[tuple[int, tuple[int, ...]]]]] = []
-                        for k_len, (inp_toks, mask_start, cand_list) in q_by_k.items():
+                    for true_aa, _unused_w, site_queries in items:
+                        tasks_here: list[tuple[int, int, list[tuple[int, int]]]] = []
+                        for inp_toks, mask_pos, cand_list in site_queries:
                             q_idx = input_to_qidx.get(inp_toks)
                             if q_idx is None:
                                 q_idx = len(unique_inputs)
                                 input_to_qidx[inp_toks] = q_idx
                                 unique_inputs.append(inp_toks)
-                            tasks_here.append((q_idx, mask_start, k_len, cand_list))
+                            tasks_here.append((q_idx, mask_pos, cand_list))
                         site_records.append((true_aa, w_site, tasks_here))
 
             if not site_records:
@@ -2569,9 +2583,8 @@ def collect_bpe_split_unified_aa20_logits(
             q_order = sorted(range(len(unique_inputs)), key=lambda i: len(unique_inputs[i]))
             q_needed_positions: list[set[int]] = [set() for _ in range(len(unique_inputs))]
             for _aa, _ws, tasks_here in site_records:
-                for q_idx, mask_start, k_len, _cands in tasks_here:
-                    for r_off in range(k_len):
-                        q_needed_positions[q_idx].add(mask_start + r_off)
+                for q_idx, mask_pos, _cands in tasks_here:
+                    q_needed_positions[q_idx].add(mask_pos)
 
             q_pos_logprobs: list[dict[int, np.ndarray]] = [{} for _ in range(len(unique_inputs))]
             f_bs = max(1, int(forward_batch_size))
@@ -2610,14 +2623,12 @@ def collect_bpe_split_unified_aa20_logits(
             for site_i, (true_aa, w_site, tasks_here) in enumerate(site_records):
                 b_tgts[site_i] = int(true_aa)
                 b_wts[site_i] = float(w_site)
-                for q_idx, mask_start, k_len, cand_list in tasks_here:
-                    pos_map = q_pos_logprobs[q_idx]
-                    rows_k = [pos_map[mask_start + r_off] for r_off in range(k_len)]
-                    for aa_id, span_toks in cand_list:
-                        val = 0.0
-                        for r_off in range(k_len):
-                            val += float(rows_k[r_off][int(span_toks[r_off])])
-                        b_scores[site_i, int(aa_id)] = val
+                for q_idx, mask_pos, cand_list in tasks_here:
+                    lp_row = q_pos_logprobs[q_idx][mask_pos]
+                    for aa_id, cov_tok_id in cand_list:
+                        b_scores[site_i, int(aa_id)] = (
+                            float(lp_row[int(cov_tok_id)]) - float(log_q0[int(cov_tok_id)])
+                        )
 
             b_scores_t = torch.from_numpy(b_scores)
             b_logp_t = F.log_softmax(b_scores_t, dim=-1).to(dtype=torch.float32)
@@ -3794,7 +3805,7 @@ def calibrate_pure_random_supply(
             optimizer_name=optimizer_name,
             peak_lr=peak_lr,
             weight_decay=float(weight_decay),
-            engram_weight_decay=0.0,
+            engram_weight_decay=arch_spec.engram.weight_decay if float(weight_decay) > 0.0 else 0.0,
             attnres_weight_decay=0.0,
             device=ctx.device,
             muon_lr=0.02 * narrow_muon_factor,

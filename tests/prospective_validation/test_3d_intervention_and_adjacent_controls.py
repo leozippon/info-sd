@@ -37,7 +37,7 @@ from src.infosd.panmodal_arena.spec import (
     ArenaModelSpec,
     build_toy_arena_spec,
 )
-from src.infosd.panmodal_arena.stage3_flagship import Stage3FlagshipConfig
+from src.infosd.panmodal_arena.flagship import Stage3FlagshipConfig
 from src.infosd.prospective_validation.flagship_adjacent_controls import (
     PreLaunchFreezeError,
     audit_prospective_control_receipts,

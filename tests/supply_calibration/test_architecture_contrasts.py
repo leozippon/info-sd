@@ -6,11 +6,11 @@ from typing import Any
 
 import pytest
 
-from scripts.supply_calibration.run_s1_architecture_suite import (
+from scripts.supply_calibration.run_architecture_supply_suite import (
     build_canonical_s1_architecture_queues,
     build_s1_7_attnres_expansion_queue,
 )
-from scripts.supply_calibration.summarize_s1_architecture_suite import (
+from scripts.supply_calibration.summarize_architecture_supply_suite import (
     summarize_architecture_receipts,
 )
 from src.infosd.architectures import ARCH_RUN_RECEIPT_SCHEMA, ArchitectureRunSpec

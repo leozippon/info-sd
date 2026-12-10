@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.demand_phase_diagram.build_large_scale_stage2_bundle import (
+from scripts.demand_phase_diagram.build_large_scale_natural_bundle import (
     build_bundle_command,
     parse_args as parse_large_bundle_args,
 )

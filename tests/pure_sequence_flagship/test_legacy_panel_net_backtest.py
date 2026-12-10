@@ -22,7 +22,7 @@ from scripts.panmodal_arena.build_panmodal_zero_leakage_corpus import (  # noqa:
 from scripts.panmodal_arena.stream_xirang_panmodal_megacorpus import (  # noqa: E402
     prepare_consolidated_3layer_shield,
 )
-from scripts.pure_sequence_flagship.audit_s3_4_legacy_panel_net_backtest import (  # noqa: E402
+from scripts.pure_sequence_flagship.audit_legacy_panel_net_backtest import (  # noqa: E402
     SHIELDED_HOMOLOG_HOLDOUT_SPLITS,
     audit_s3_5_track_a_shield_status,
     detect_exact_and_diamond_overlaps,
@@ -77,7 +77,7 @@ def test_shield_split_lists_include_m500_and_m1000_and_end_to_end_shield(tmp_pat
     )
     assert SHIELDED_HOMOLOG_HOLDOUT_SPLITS == expected
 
-    enrich_py = REPO_ROOT / "scripts/pure_sequence_flagship/enrich_s3_4_full_corpus.py"
+    enrich_py = REPO_ROOT / "scripts/pure_sequence_flagship/enrich_full_pure_sequence_corpus.py"
     streamer_py = REPO_ROOT / "scripts/panmodal_arena/stream_xirang_panmodal_megacorpus.py"
     assert expected in _extract_string_tuples_from_for_loops(enrich_py)
     assert expected in _extract_string_tuples_from_for_loops(streamer_py)

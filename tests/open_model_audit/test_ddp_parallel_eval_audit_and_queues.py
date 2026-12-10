@@ -869,7 +869,7 @@ def _import_queue_clis() -> SimpleNamespace:
     from scripts.supply_calibration import eval_unbiased_multihop_on_checkpoints as s1_multihop_cli
     from scripts.demand_phase_diagram import (
         evaluate_phase_diagram_true_unseen_fold as s2_1_true_uf_cli,
-        evaluate_s2_3_equal_backbone_train_entropy as s2_3_equal_bb_cli,
+        evaluate_equal_backbone_train_entropy as s2_3_equal_bb_cli,
     )
     from scripts.demand_phase_diagram import (
         run_controlled_generation_eval as gen_eval_cli,
@@ -1176,7 +1176,7 @@ def test_s1_multihop_s2_1_and_s2_3_multi_gpu_shard_merging(
         "p2_mdiv_m256_ar_final.pt",
     ]
 
-    # 3. s2_demand/evaluate_s2_3_equal_backbone_train_entropy.py 39-checkpoint queue merge
+    # 3. s2_demand/evaluate_equal_backbone_train_entropy.py 39-checkpoint queue merge
     s2b_dir = tmp_path / "s2b_ckpts"
     m2k_dir = tmp_path / "m2k_ckpts"
     eq_dir = tmp_path / "eq_splits"

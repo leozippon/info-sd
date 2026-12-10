@@ -15,14 +15,14 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.supply_calibration.run_s1_architecture_suite import (
+from scripts.supply_calibration.run_architecture_supply_suite import (
     build_canonical_s1_architecture_queues,
     build_s1_7_attnres_expansion_queue,
 )
-from scripts.supply_calibration.summarize_s1_architecture_suite import (
+from scripts.supply_calibration.summarize_architecture_supply_suite import (
     summarize_architecture_receipts,
 )
-from scripts.demand_phase_diagram.run_s2_natural_arch_validation import (
+from scripts.demand_phase_diagram.run_natural_arch_validation import (
     build_canonical_s2_natural_arch_queue,
     build_s2_natural_attnres_queue,
 )

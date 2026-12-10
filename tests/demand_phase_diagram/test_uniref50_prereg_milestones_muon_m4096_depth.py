@@ -23,13 +23,13 @@ from scripts.demand_phase_diagram.build_family_diversity_m4096_bundle import (
     build_pfam_diversity_splits,
     fit_family_diversity_scaling,
 )
-from scripts.demand_phase_diagram.build_knob3_m2000_bundle import (
+from scripts.demand_phase_diagram.build_depth_controlled_m2000_bundle import (
     build_knob3_m2000_run_manifest,
     extract_cath_s40_backbones_from_tgz,
     package_cath_s40_unseen_contacts,
     parse_pdb_backbone_text,
 )
-from scripts.demand_phase_diagram.build_p2_s2lg_completion_and_muon_manifest import (
+from scripts.demand_phase_diagram.build_large_scale_muon_manifest import (
     build_p2_s2lg_completion_and_muon_runs,
     main as build_s2lg_manifest_main,
 )
@@ -38,7 +38,7 @@ from scripts.demand_phase_diagram.build_uniref50_large_bundle import (
     filter_decontaminated_candidates,
     locate_diamond_binary,
 )
-from scripts.demand_phase_diagram.generate_preregistered_eq4b_forecast import (
+from scripts.demand_phase_diagram.generate_preregistered_demand_forecast import (
     main as prereg_main,
 )
 from src.infosd.supply_demand.corpus import (

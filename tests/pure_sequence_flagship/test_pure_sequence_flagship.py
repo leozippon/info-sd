@@ -382,7 +382,7 @@ def test_stage3_flagship_7pillar_endgame_and_provenance_ledger(tmp_path: Path, m
     import csv
     import json
     import sys
-    from scripts.pure_sequence_flagship import evaluate_stage3_flagship_endgame as eg
+    from scripts.pure_sequence_flagship import evaluate_pure_sequence_flagship as eg
     from src.infosd.pure_sequence_flagship import assert_no_forbidden_infra_strings
     from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256
 
@@ -547,7 +547,7 @@ def test_stage3_flagship_7pillar_endgame_and_provenance_ledger(tmp_path: Path, m
         sys,
         "argv",
         [
-            "evaluate_stage3_flagship_endgame.py",
+            "evaluate_pure_sequence_flagship.py",
             "--ckpt-path", str(ckpt_path),
             "--run-receipt-json", str(receipt_path),
             "--bundle-dir", str(mini_bundle),

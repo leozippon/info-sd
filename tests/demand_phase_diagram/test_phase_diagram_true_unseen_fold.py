@@ -13,7 +13,7 @@ from scripts.demand_phase_diagram.evaluate_phase_diagram_true_unseen_fold import
     evaluate_d5m_saved_checkpoints,
     filter_true_unseen_fold_indices,
 )
-from scripts.demand_phase_diagram.evaluate_s2_3_equal_backbone_train_entropy import (
+from scripts.demand_phase_diagram.evaluate_equal_backbone_train_entropy import (
     audit_split_backbone_coverage,
     build_equal_weight_backbone_split,
     build_s2_3_equal_backbone_splits,
@@ -21,7 +21,7 @@ from scripts.demand_phase_diagram.evaluate_s2_3_equal_backbone_train_entropy imp
     extract_knob3_backbone_id,
     summarize_s2_3_equal_backbone_eval,
 )
-from scripts.demand_phase_diagram.summarize_s2_phase_and_panmodal import (
+from scripts.demand_phase_diagram.summarize_demand_phase_and_panmodal import (
     summarize_phase_diagram_63,
 )
 from scripts.demand_phase_diagram.build_family_diversity_m4096_bundle import (

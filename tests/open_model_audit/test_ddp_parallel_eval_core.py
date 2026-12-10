@@ -15,7 +15,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from scripts.pure_sequence_flagship.evaluate_open_sota_panel import _wrap_nextgen_ckpt_as_evaluator
-from scripts.pure_sequence_flagship.evaluate_stage3_flagship_endgame import (
+from scripts.pure_sequence_flagship.evaluate_pure_sequence_flagship import (
     _evaluate_nextgen_open_audit_split_ddp,
     evaluate_domainome_pillar,
     evaluate_full_217_proteingym,
@@ -507,7 +507,7 @@ def test_core_evaluators_world_size_1_vs_3_gloo_equivalence(tmp_path: Path) -> N
 
 
 def _run_subword_and_gen_evaluators(sub_paths: dict[str, str], *, is_ws3: bool = False) -> dict[str, Any]:
-    from scripts.pure_sequence_flagship.evaluate_stage3_flagship_endgame import (
+    from scripts.pure_sequence_flagship.evaluate_pure_sequence_flagship import (
         sample_entropy_guided_cosine_mlm,
     )
     from src.infosd.supply_demand.generation_eval import (

@@ -35,8 +35,8 @@ from scripts.panmodal_arena.stream_xirang_panmodal_megacorpus import (  # noqa: 
     download_url_parallel_ranges,
     prepare_consolidated_3layer_shield,
 )
-import scripts.panmodal_arena.summarize_step1_arena as arena_summarizer  # noqa: E402
-from scripts.pure_sequence_flagship.evaluate_stage3_flagship_endgame import (  # noqa: E402
+import scripts.panmodal_arena.summarize_panmodal_arena as arena_summarizer  # noqa: E402
+from scripts.pure_sequence_flagship.evaluate_pure_sequence_flagship import (  # noqa: E402
     _evaluate_nextgen_open_audit_split_ddp,
     attach_and_summarize_af3_by_temperature,
     evaluate_denovo_generation_pillar,
@@ -603,7 +603,7 @@ def test_bug2c_pure_seq_geometric_probes_homolog_near_identity_exclusion_and_per
     assert int(h_val_a.sum().item()) == 1
     assert np.array_equal(h_ids_a[0, 0].numpy(), encode_aa_sequence(distant_hom))
 
-    # 3) `summarize_step1_arena.py`: zero `_composite_arena_score`, strict `sat3600` check, 5 track tables
+    # 3) `summarize_panmodal_arena.py`: zero `_composite_arena_score`, strict `sat3600` check, 5 track tables
     assert not hasattr(arena_summarizer, "_composite_arena_score")
 
     def _mk_pr_rec(run_id: str, fam: str, epochs: int, c_bpp: float) -> dict[str, Any]:

@@ -7,7 +7,7 @@ Subcommands:
   - `verify-freeze-committed`: Hard pre-launch Git-commit gate checking `frozen_flagship_sizing_predictions.json`
     is committed cleanly in `git HEAD`.
   - `emit-stage3-manifests`: Enforce `verify_flagship_freeze_committed` and emit Stage-3 `0.5 P* / 1.0 P* / 2.0 P*`
-    execution manifests compatible with `scripts/panmodal_arena/run_stage3_panmodal_flagship.py`.
+    execution manifests compatible with `scripts/panmodal_arena/run_panmodal_flagship.py`.
   - `audit-control-receipts`: Audit completed `0.5 P* / 1.0 P* / 2.0 P*` receipts against sealed pre-launch predictions.
 """
 from __future__ import annotations

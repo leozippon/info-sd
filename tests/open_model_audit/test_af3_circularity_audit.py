@@ -4,12 +4,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from scripts.af3_audit.prepare_s3_2_main_study_af3 import (
+from scripts.af3_audit.prepare_multimodal_af3_candidates import (
     build_balanced_af3_shards,
     canonical_seq_sha256,
     prepare_s3_2_main_study_af3,
 )
-from scripts.af3_audit.summarize_s3_2_main_study_af3 import (
+from scripts.af3_audit.summarize_multimodal_af3_results import (
     summarize_s3_2_main_study_af3,
 )
 

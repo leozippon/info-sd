@@ -57,7 +57,7 @@ from src.infosd.memory_capacity.analysis import (
 )
 from src.infosd.core.io_utils import write_json_with_sha256
 
-SPOT_WORKER_SCRIPT = REPO_ROOT / "scripts/supply_calibration/run_stage1_spot_worker.py"
+SPOT_WORKER_SCRIPT = REPO_ROOT / "scripts/supply_calibration/run_supply_calibration_spot_worker.py"
 
 
 def test_three_paradigms_legacy_alias_and_tiny_batch_capping() -> None:
@@ -1115,7 +1115,7 @@ def test_stage1_wsd_calibration_manifest_grid_and_lpt_priority(tmp_path: Path) -
     }
 
     # CLI manifest builder roundtrip via load_run_manifest
-    manifest_script = REPO_ROOT / "scripts/supply_calibration/build_stage1_wsd_manifest.py"
+    manifest_script = REPO_ROOT / "scripts/supply_calibration/build_random_supply_wsd_manifest.py"
     out_manifest = tmp_path / "stage1_wsd_manifest.json"
     proc = subprocess.run(
         [sys.executable, str(manifest_script), "--out", str(out_manifest)],

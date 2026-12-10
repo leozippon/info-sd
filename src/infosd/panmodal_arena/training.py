@@ -1163,11 +1163,12 @@ def execute_arena_run(
         receipt_paths=[receipt_path],
         checkpoint_paths=[ckpt_path, wsd_fork_path],
     )
+    already_sealed_receipt = is_arena_run_completed(
+        runs_dir, run_spec.run_id, expected_config_sha256=prov["config_sha256"]
+    )
     wsd_fork_ready = (not bool(save_wsd_plateau_checkpoint)) or _is_verified_file_with_sha256(wsd_fork_path)
-    if (
-        is_arena_run_completed(runs_dir, run_spec.run_id, expected_config_sha256=prov["config_sha256"])
-        and wsd_fork_ready
-    ):
+    ckpt_ready = (not bool(keep_checkpoint)) or ckpt_path.is_file()
+    if already_sealed_receipt and wsd_fork_ready and ckpt_ready:
         return json.loads(receipt_path.read_text(encoding="utf-8"))
 
     torch.manual_seed(int(run_spec.seed) + ctx.rank)
@@ -1737,7 +1738,8 @@ def execute_arena_run(
         if ctx.rank == 0:
             if lease_manager is not None and active_lease is not None and not lease_manager.verify_ownership(active_lease):
                 raise RuntimeError(f"Lost lease ownership before publishing receipt for {run_spec.run_id}")
-            atomic_write_json_with_sha256(receipt_path, receipt)
+            if not already_sealed_receipt:
+                atomic_write_json_with_sha256(receipt_path, receipt)
             if not keep_checkpoint and ckpt_path.exists():
                 ckpt_path.unlink(missing_ok=True)
                 Path(f"{ckpt_path}.sha256").unlink(missing_ok=True)

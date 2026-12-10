@@ -38,7 +38,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.pure_sequence_flagship.evaluate_stage3_flagship_endgame import (  # noqa: E402
+from scripts.pure_sequence_flagship.evaluate_pure_sequence_flagship import (  # noqa: E402
     load_flagship_backbone,
 )
 from src.infosd.distributed_eval import (  # noqa: E402
@@ -838,7 +838,7 @@ def audit_s3_5_track_a_shield_status(
     megacorpus_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Audit S3.5 Track-A `seq_shards` / shield status and verify code-level shield split coverage."""
-    enrich_script = REPO_ROOT / "scripts/pure_sequence_flagship/enrich_s3_4_full_corpus.py"
+    enrich_script = REPO_ROOT / "scripts/pure_sequence_flagship/enrich_full_pure_sequence_corpus.py"
     streamer_script = REPO_ROOT / "scripts/panmodal_arena/stream_xirang_panmodal_megacorpus.py"
 
     enrich_src = enrich_script.read_text(encoding="utf-8") if enrich_script.is_file() else ""
@@ -924,7 +924,7 @@ def audit_s3_5_track_a_shield_status(
     out["operational_note"] = (
         "S3.5 canonical evaluation uses eval_unseen_fold and eval_unseen_homolog_s3_4_expanded_balanced_full "
         "(0 overlaps). Track-A seq_shards seeded from pre-patch s3_4_expanded_seed inherit the 6 (M500) and "
-        "24 (M1000) legacy CATH homolog records unless filtered at evaluation time; both enrich_s3_4_full_corpus.py "
+        "24 (M1000) legacy CATH homolog records unless filtered at evaluation time; both enrich_full_pure_sequence_corpus.py "
         "and prepare_consolidated_3layer_shield now include eval_unseen_homolog_M500 and eval_unseen_homolog_M1000 "
         "automatically for all future shield builds."
     )

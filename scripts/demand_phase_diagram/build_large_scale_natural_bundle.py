@@ -83,7 +83,7 @@ def build_bundle_command(args: argparse.Namespace) -> list[str]:
         if args.prejoined_parquet is not None
         else (data_root / "output/stage2_cache/uniref50_cath_l50_384.parquet")
     )
-    base_script = Path(__file__).resolve().with_name("build_stage2_bundle.py")
+    base_script = Path(__file__).resolve().with_name("build_natural_subset_bundle.py")
     cmd = [
         sys.executable,
         str(base_script),

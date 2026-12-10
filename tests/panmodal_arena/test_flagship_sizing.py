@@ -19,11 +19,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.panmodal_arena.build_stage3_dual_track_index import (  # noqa: E402
+from scripts.panmodal_arena.build_dual_track_index import (  # noqa: E402
     main as build_dual_track_index_cli,
 )
-import scripts.panmodal_arena.compute_s3_5_flagship_sizing as s35_sizing  # noqa: E402
-from scripts.panmodal_arena.compute_s3_5_flagship_sizing import (  # noqa: E402
+import scripts.panmodal_arena.compute_flagship_sizing as s35_sizing  # noqa: E402
+from scripts.panmodal_arena.compute_flagship_sizing import (  # noqa: E402
     S3_5_SIZING_SCHEMA,
     compute_prequential_mdl_demand_bits,
     compute_s3_5_calibration_and_sizing,
@@ -32,7 +32,7 @@ from scripts.panmodal_arena.compute_s3_5_flagship_sizing import (  # noqa: E402
     resolve_natural_arm_real_tokens,
     resolve_real_m_full_from_megacorpus,
 )
-from scripts.panmodal_arena.summarize_step1_arena import (  # noqa: E402
+from scripts.panmodal_arena.summarize_panmodal_arena import (  # noqa: E402
     EQ3_E_MEM_SOURCE_POOL,
     EQ3_W_DEFINITION,
     summarize_arena_receipts,
@@ -308,7 +308,7 @@ def test_direct_m_full_resolution_and_dual_track_index_family_stamping(tmp_path:
     assert res_union["m_full"] == 4
     assert res_union["m_full_source"] == "exact_megacorpus_family_id_union"
 
-    # 2) Build via CLI `build_stage3_dual_track_index.py` -> stamps exact count into composition & seals .sha256
+    # 2) Build via CLI `build_dual_track_index.py` -> stamps exact count into composition & seals .sha256
     rc = build_dual_track_index_cli(
         [
             "--megacorpus-root",

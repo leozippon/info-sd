@@ -3,13 +3,13 @@
 
 Modes:
   1. Generate canonical 3-seed Step-2 `M=2000` (`35m_iso_active`) training queue JSON (+ `.sha256`)
-     compatible with `scripts/panmodal_arena/run_step1_arena.py --queue-json ...`:
-       python scripts/panmodal_arena/eval_step2_m2000_multiseed_independent.py \
+     compatible with `scripts/panmodal_arena/run_panmodal_arena.py --queue-json ...`:
+       python scripts/panmodal_arena/eval_m2000_multiseed_independent.py \
          --build-3seed-queue-json output/arena/step2_m2000_top3_3seed_queue.json
 
   2. All-rank DDP evaluation across 4 strictly selection-disjoint held-out panels + 3-seed summary:
        torchrun --standalone --nproc_per_node=8 \
-         scripts/panmodal_arena/eval_step2_m2000_multiseed_independent.py \
+         scripts/panmodal_arena/eval_m2000_multiseed_independent.py \
          --eval-independent-and-summarize \
          --runs-dir results/flagship_sizing_and_pretraining/panmodal_flagship/step2_natural_subsets/runs \
          --checkpoints-dir output/arena/checkpoints \

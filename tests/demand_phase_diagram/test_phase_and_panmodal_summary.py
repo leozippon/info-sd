@@ -1,4 +1,4 @@
-"""Focused unit tests for scripts/demand_phase_diagram/summarize_s2_phase_and_panmodal.py."""
+"""Focused unit tests for scripts/demand_phase_diagram/summarize_demand_phase_and_panmodal.py."""
 from __future__ import annotations
 
 import hashlib
@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.demand_phase_diagram.summarize_s2_phase_and_panmodal import (
+from scripts.demand_phase_diagram.summarize_demand_phase_and_panmodal import (
     main,
     summarize_panmodal_star_and_decoupled,
     summarize_phase_diagram_63,

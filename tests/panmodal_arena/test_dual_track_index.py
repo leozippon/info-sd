@@ -25,7 +25,7 @@ from scripts.panmodal_arena.build_panmodal_zero_leakage_corpus import (  # noqa:
     parse_ncaco_pdb_lines,
     save_fast_packed_split_npz,
 )
-from scripts.panmodal_arena.build_stage3_dual_track_index import (  # noqa: E402
+from scripts.panmodal_arena.build_dual_track_index import (  # noqa: E402
     main as build_dual_track_cli_main,
 )
 from scripts.panmodal_arena.stream_xirang_panmodal_megacorpus import (  # noqa: E402
@@ -408,7 +408,7 @@ def test_track_b_zero_copy_union_dedup_and_ologn_prefix_lookup(tmp_path: Path) -
     )
     _stamp_complement_track(c_3d_0)
 
-    # Run the CLI (`build_stage3_dual_track_index.py`) end-to-end on CPU
+    # Run the CLI (`build_dual_track_index.py`) end-to-end on CPU
     rc = build_dual_track_cli_main(
         [
             "--megacorpus-root",

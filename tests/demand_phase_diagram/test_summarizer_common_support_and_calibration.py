@@ -8,17 +8,17 @@ from typing import Any
 import numpy as np
 import pytest
 
-from scripts.supply_calibration.run_s1_multimodal_suite import (
+from scripts.supply_calibration.run_multimodal_supply_suite import (
     _compute_deduplicated_write_dynamics,
     compute_s1_2_endpoint_paired_contrasts,
 )
-from scripts.supply_calibration.summarize_s1_architecture_suite import (
+from scripts.supply_calibration.summarize_architecture_supply_suite import (
     _estimate_onset_epochs,
 )
-from scripts.demand_phase_diagram.run_s2_4_explicit_evolutionary_benchmark import (
+from scripts.demand_phase_diagram.run_explicit_evolutionary_benchmark import (
     compute_2fold_oof_temperature_calibration,
 )
-from scripts.af3_audit.summarize_s3_2_main_study_af3 import (
+from scripts.af3_audit.summarize_multimodal_af3_results import (
     _aggregate_group,
 )
 from scripts.demand_phase_diagram.summarize_generation_and_memory_trap import (

@@ -2,7 +2,7 @@
 
 Implements:
   1. Prospective Pre-Launch Freeze Generator (`freeze_flagship_sizing_predictions`):
-     - Consumes the calibrated full-corpus sizing receipt (`compute_s3_5_flagship_sizing.py`) containing
+     - Consumes the calibrated full-corpus sizing receipt (`compute_flagship_sizing.py`) containing
        measured `M_full`, nested-saturation & constant-free Prequential MDL `K_shared`, `K_family(M_full)`,
        `K_reuse`, external 3D/homolog supply `B_ext`, and finite-horizon / asymptotic `c(t)`, `c_infty`.
      - Solves prospective optimal total parameter scale:
@@ -53,7 +53,7 @@ from ..panmodal_arena.spec import (
     interpolate_arena_base_lr,
     solve_arena_scale,
 )
-from ..panmodal_arena.stage3_flagship import Stage3FlagshipConfig
+from ..panmodal_arena.flagship import Stage3FlagshipConfig
 from ..provenance import collect_runtime_provenance
 from ..supply_demand.corpus import sha256_file
 from .geom_intervention import load_infosd_json_obj, write_canonical_infosd_json_with_sha256
@@ -904,7 +904,7 @@ def emit_stage3_prospective_control_manifests(
             "realized_p_active": int(c_entry["realized_p_active"]),
             "eta_t": float(c_entry["eta_t"]),
             "planned_realized_tokens": int(c_entry["planned_realized_tokens"]),
-            "cli_entrypoint": "scripts/panmodal_arena/run_stage3_panmodal_flagship.py",
+            "cli_entrypoint": "scripts/panmodal_arena/run_panmodal_flagship.py",
         }
 
     manifest = {
