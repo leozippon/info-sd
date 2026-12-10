@@ -520,12 +520,18 @@ def compute_arena_training_loss(
     doc_ids: torch.Tensor | None = None,
     pos_ids: torch.Tensor | None = None,
     doc_spans: Sequence[tuple[int, int, int]] | None = None,
+    structure_token_mask: torch.Tensor | None = None,
     lr_scale: float = 1.0,
     in_cooldown: bool | None = None,
     precision: str = "bf16",
     is_distributed: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Run forward pass and compute architecture-exact training loss across all Pan-Modal Arena families."""
+    """Run forward pass and compute architecture-exact training loss across all Pan-Modal Arena families.
+
+    The metrics also carry the code length this call realized on its masked amino acids, as counts and summed bits
+    (`seq_doc_coded_tokens` / `seq_doc_code_bits`), with the tokens selected by `structure_token_mask` (`[B, L]`
+    bool, tokens of documents that carry 3D coordinates) reported apart as `struct_doc_*`.
+    """
     raw = unwrap_arena_model(model)
     spec = raw.spec
     dev = targets_aa.device
@@ -690,10 +696,28 @@ def compute_arena_training_loss(
             )
             seq_bpr = float(loss_seq.detach().item() / LN2)
 
+        with torch.no_grad():
+            token_bits = F.cross_entropy(
+                out.aa_logits[seq_loss_mask].double(), targets_aa[seq_loss_mask], reduction="none"
+            ) / LN2
+            in_struct_doc = (
+                structure_token_mask.to(device=dev, dtype=torch.bool)[seq_loss_mask]
+                if structure_token_mask is not None
+                else torch.zeros_like(token_bits, dtype=torch.bool)
+            )
+            struct_coded, struct_bits, all_coded, all_bits = torch.stack([
+                in_struct_doc.sum().double(), token_bits[in_struct_doc].sum(),
+                token_bits.new_tensor(float(token_bits.numel())), token_bits.sum(),
+            ]).tolist()
+
         total_loss = loss_seq
         metrics: dict[str, float] = {
             "loss_seq_ce": float(loss_seq.detach().item()),
             "seq_bits_per_res": seq_bpr,
+            "seq_doc_coded_tokens": all_coded - struct_coded,
+            "seq_doc_code_bits": all_bits - struct_bits,
+            "struct_doc_coded_tokens": struct_coded,
+            "struct_doc_code_bits": struct_bits,
             "loss_z1_ce": 0.0,
             "loss_moe_aux": 0.0,
             "loss_flow": 0.0,

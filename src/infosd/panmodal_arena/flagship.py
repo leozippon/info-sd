@@ -88,6 +88,7 @@ from .megacorpus import (
 )
 from .milestone_eval import FLAGSHIP_CHECKPOINT_SCHEMA
 from .models import PanModalArenaModel, count_arena_parameters
+from .prequential_demand import STEP_CODE_KEYS, step_log_segment_path
 from .spec import (
     ARENA_OBJECTIVES,
     ONLINE_DELTA_CAL_GUARDRAIL,
@@ -521,6 +522,7 @@ class FlagshipPaths:
     latest_checkpoint_path: Path
     milestones_dir: Path
     live_heartbeat_path: Path
+    step_log_dir: Path
 
 
 def resolve_flagship_paths(
@@ -546,6 +548,7 @@ def resolve_flagship_paths(
         latest_checkpoint_path=track_ckpt_dir / FLAGSHIP_LATEST_CHECKPOINT_FILENAME,
         milestones_dir=out_root / "milestones",
         live_heartbeat_path=out_root / "live" / f"{run_id}.live.json",
+        step_log_dir=out_root / "step_logs",
     )
 
 
@@ -892,6 +895,7 @@ def execute_flagship_run(
             paths.track_checkpoint_dir,
             paths.milestones_dir,
             paths.live_heartbeat_path.parent,
+            paths.step_log_dir,
         ):
             d_p.mkdir(parents=True, exist_ok=True)
     if ctx.is_distributed:
@@ -1742,9 +1746,47 @@ def execute_flagship_run(
     if is_main_thread:
         signal.signal(signal.SIGTERM, _handle_sigterm)
 
+    # Per-step log (rank 0): one header record, then one record per optimizer step with the realized code length of
+    # the masked amino acids split by document modality; the prequential demand estimate reads these files
+    step_log_fh = None
+    if ctx.rank == 0:
+        step_log_header = {
+            "record": "segment_header",
+            "run_id": config.run_id,
+            "track": config.track,
+            "arch_family": config.model_spec.arch_family,
+            "scale_tier": config.model_spec.scale_tier,
+            "git_commit": prov["git_commit"],
+            "config_sha256": prov["config_sha256"],
+            "start_global_step": int(global_step),
+            "start_realized_tokens": int(realized_tokens_seen),
+            "world_size": int(ctx.world_size),
+            "parameter_counts": param_counts,
+            "peak_lr": float(peak_lr),
+            "index_sha256": active_index.index_sha256,
+            "total_sequences": int(dataset.n_seq_items),
+            "total_sequence_tokens": int(dataset.total_seq_tokens),
+            "total_structures_3d": int(dataset.n_3d_items),
+            "total_residues_3d": int(dataset.total_3d_residues),
+            "sampler_seed": int(active_rng_seed),
+            "global_batch_items": int(eff_global_samples),
+            "n_seq_per_global_batch": int(sampler.n_seq_per_batch),
+            "n_3d_per_global_batch": int(sampler.n_3d_per_batch),
+            "steps_per_sampler_epoch": int(steps_per_sampler_epoch),
+            "max_per_family_per_epoch": int(config.max_per_family_per_epoch),
+            "dark_keep_fraction": float(config.dark_keep_fraction),
+            "started_utc": _now_utc_iso(),
+        }
+        assert_no_forbidden_infra_strings(step_log_header, label="flagship_step_log_header")
+        step_log_fh = step_log_segment_path(paths.step_log_dir, config.run_id, global_step).open(
+            "w", encoding="utf-8", buffering=1
+        )
+        step_log_fh.write(json.dumps(step_log_header) + "\n")
+
     try:
         steps_executed_this_call = 0
         while not _training_budget_satisfied():
+            step_t0 = time.monotonic()
             model.train()
             try:
                 rank_item_ids = next(batch_iter)
@@ -1863,6 +1905,7 @@ def execute_flagship_run(
             # allocate a fresh fp32 gradient set beside the buckets (every parameter receives a gradient each step)
             optimizer.zero_grad(set_to_none=False)
             accum_loss_val = 0.0
+            step_code = np.zeros(len(STEP_CODE_KEYS), dtype=np.float64)
             n_micro = len(micro_batches_cpu)
 
             for acc_i, batch_cpu in enumerate(micro_batches_cpu):
@@ -1882,6 +1925,12 @@ def execute_flagship_run(
                 coords_ncaco_t = batch_cpu["coords_ncaco"].to(ctx.device) if has_any_3d else None
                 coords_xyz_t = batch_cpu["coords_xyz"].to(ctx.device) if has_any_3d else None
                 z1_t = batch_cpu["z1_targets"].to(ctx.device) if (has_any_3d and need_discrete_z1) else None
+                # Tokens of documents that carry coordinates (`has_3d` is per packed document, else per row)
+                struct_tok_t = (
+                    batch_cpu["has_3d"][batch_cpu["doc_ids"].clamp(min=0)]
+                    if "doc_ids" in batch_cpu
+                    else batch_cpu["has_3d"][:, None].expand_as(batch_cpu["valid_mask"])
+                ).to(ctx.device)
 
                 hom_ids_t: torch.Tensor | None = None
                 hom_val_t: torch.Tensor | None = None
@@ -1923,6 +1972,7 @@ def execute_flagship_run(
                         doc_ids=doc_ids_t,
                         pos_ids=pos_ids_t,
                         doc_spans=doc_spans_mb,
+                        structure_token_mask=struct_tok_t,
                         lr_scale=lr_mult,
                         in_cooldown=step_in_cooldown,
                         precision=config.precision,
@@ -1930,10 +1980,12 @@ def execute_flagship_run(
                     )
                     (loss * micro_weight).backward()
                     accum_loss_val += step_m["loss_total"] * micro_weight
+                    step_code += [step_m[k] for k in STEP_CODE_KEYS]
 
             if ctx.is_distributed:
-                red_loss = all_reduce_sum_f64([accum_loss_val], device=ctx.device)
-                step_loss_global = float(red_loss[0]) / float(ctx.world_size)
+                red_step = all_reduce_sum_f64([accum_loss_val, *step_code], device=ctx.device)
+                step_loss_global = float(red_step[0]) / float(ctx.world_size)
+                step_code = red_step[1:]
             else:
                 step_loss_global = float(accum_loss_val)
 
@@ -1975,6 +2027,23 @@ def execute_flagship_run(
                         cooldown_trigger_reason = "bounded_wsd_schedule"
             finally:
                 in_step_mutation = False
+
+            if step_log_fh is not None:
+                step_log_fh.write(json.dumps({
+                    "global_step": int(global_step),
+                    "realized_tokens_seen": int(realized_tokens_seen),
+                    "step_tokens": int(step_tokens_global),
+                    "sampler_epoch": int(cur_sampler_epoch),
+                    "phase": phase,
+                    "lr_multiplier": float(lr_mult),
+                    "loss_total": float(step_loss_global),
+                    **{
+                        k: (int(round(v)) if k.endswith("_tokens") else float(v))
+                        for k, v in zip(STEP_CODE_KEYS, step_code)
+                    },
+                    "step_wall_sec": round(time.monotonic() - step_t0, 4),
+                    "unix_time": round(time.time(), 3),
+                }) + "\n")
 
             if sigterm_pending:
                 _save_rolling_latest_ckpt()
@@ -2300,6 +2369,8 @@ def execute_flagship_run(
             dist.barrier()
         return summary
     finally:
+        if step_log_fh is not None:
+            step_log_fh.close()
         if is_main_thread and prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)
 

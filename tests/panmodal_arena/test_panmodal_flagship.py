@@ -91,6 +91,7 @@ from src.infosd.panmodal_arena.flagship import (  # noqa: E402
     open_ended_cooldown_tokens,
     resolve_flagship_paths,
 )
+from src.infosd.panmodal_arena.prequential_demand import read_step_log, step_log_segment_path  # noqa: E402
 import src.infosd.panmodal_arena.dual_track_index as dual_track_index_mod  # noqa: E402
 import src.infosd.panmodal_arena.training as panmodal_training_mod  # noqa: E402
 from src.infosd.panmodal_arena.training import (  # noqa: E402
@@ -763,6 +764,18 @@ def test_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork(tmp_pa
     final_step_a = int(summary_a["training_geometry"]["final_global_step"])
     assert summary_a["training_geometry"]["completed_branch_steps"] == final_step_a
     assert paths_a.summary_path.is_file() and Path(f"{paths_a.summary_path}.sha256").is_file()
+
+    # One step-log segment per process; joined, they hold every step once with exact token accounting
+    assert sorted(p.name for p in paths_a.step_log_dir.iterdir()) == [
+        step_log_segment_path(paths_a.step_log_dir, cfg_a.run_id, s).name for s in (0, 7, 11)
+    ]
+    step_log = read_step_log(paths_a.step_log_dir, cfg_a.run_id)
+    assert step_log.steps["global_step"].tolist() == list(range(1, final_step_a + 1))
+    assert int(step_log.steps["realized_tokens_seen"][-1]) == summary_a["realized_tokens_seen"]
+    assert step_log.headers[0]["parameter_counts"] == summary_a["parameter_counts"]
+    coded_per_step = step_log.steps["seq_doc_coded_tokens"] + step_log.steps["struct_doc_coded_tokens"]
+    assert (coded_per_step > 0).all() and (coded_per_step < step_log.steps["step_tokens"]).all()
+    assert step_log.steps["seq_doc_coded_tokens"].sum() > 0 and step_log.steps["struct_doc_coded_tokens"].sum() > 0
     assert paths_a.fork_checkpoint_path.is_file() and Path(f"{paths_a.fork_checkpoint_path}.sha256").is_file()
     assert paths_a.fork_manifest_path.is_file() and Path(f"{paths_a.fork_manifest_path}.sha256").is_file()
 
@@ -1375,6 +1388,34 @@ def test_strict_packed_vs_unpacked_forward_equivalence_and_finite_backward(tmp_p
                 selected_seed = trial_seed
                 break
         assert selected_seed is not None, f"{arch_fam} did not exercise every conditional parameter with finite grads"
+
+        # The realized code length is the masked cross-entropy itself, split by document modality without loss
+        code_m: list[dict[str, float]] = []
+        for struct_mask in (packed["has_3d"][packed["doc_ids"].clamp(min=0)], None):
+            torch.manual_seed(selected_seed)
+            with torch.no_grad():
+                _, m_code = compute_arena_training_loss(
+                    model,
+                    targets_aa=packed["targets_aa"],
+                    valid_mask=packed["valid_mask"],
+                    phase="mlm_15",
+                    doc_ids=packed["doc_ids"],
+                    pos_ids=packed["pos_ids"],
+                    doc_spans=packed["doc_spans"],
+                    structure_token_mask=struct_mask,
+                    precision="fp32",
+                )
+            code_m.append(m_code)
+        split, whole = code_m
+        assert split["seq_doc_coded_tokens"] > 0 and split["struct_doc_coded_tokens"] > 0
+        assert whole["struct_doc_coded_tokens"] == 0 and whole["struct_doc_code_bits"] == 0.0
+        assert whole["seq_doc_coded_tokens"] == split["seq_doc_coded_tokens"] + split["struct_doc_coded_tokens"]
+        assert whole["seq_doc_code_bits"] == pytest.approx(
+            split["seq_doc_code_bits"] + split["struct_doc_code_bits"], rel=1e-9
+        )
+        assert whole["seq_doc_code_bits"] / whole["seq_doc_coded_tokens"] == pytest.approx(
+            whole["loss_seq_ce"] / float(np.log(2.0)), rel=1e-5
+        )
 
 
 # --------------------------------------------------------------------------- #
