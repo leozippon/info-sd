@@ -108,6 +108,16 @@ from .training import (
 )
 
 FLAGSHIP_CONFIG_SCHEMA: str = "panmodal_flagship_config"
+# How often a run is saved and reports that it is alive, how many milestone checkpoints it keeps and what it starts
+# beside itself change nothing it computes. They stay out of the configuration digest (which covers the objective, the
+# data plan, the architecture and the seed), so an operator may retune them between resumes of one run.
+OPERATIONAL_CONFIG_FIELDS: tuple[str, ...] = (
+    "checkpoint_every_steps",
+    "checkpoint_interval_sec",
+    "heartbeat_interval_sec",
+    "max_retained_milestone_checkpoints",
+    "milestone_async_eval_cmd",
+)
 FLAGSHIP_MILESTONE_ARCHIVE_SCHEMA: str = "flagship_milestone_archive"
 FLAGSHIP_TRACK_A_SUMMARY_SCHEMA: str = "flagship_track_a_zero_leakage_summary"
 FLAGSHIP_TRACK_B_SUMMARY_SCHEMA: str = "flagship_track_b_open_comparable_summary"
@@ -491,6 +501,10 @@ class FlagshipConfig:
             payload["epoch_plan"] = dict(self.epoch_plan)
         assert_no_forbidden_infra_strings(payload, label="FlagshipConfig")
         return payload
+
+    def digest_payload(self) -> dict[str, Any]:
+        """What `config_sha256` identifies this run by: `to_dict()` without `OPERATIONAL_CONFIG_FIELDS`."""
+        return {k: v for k, v in self.to_dict().items() if k not in OPERATIONAL_CONFIG_FIELDS}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FlagshipConfig:
@@ -949,7 +963,7 @@ def execute_flagship_run(
     expected_summary_schema = (
         FLAGSHIP_TRACK_A_SUMMARY_SCHEMA if config.track == TRACK_A_ID else FLAGSHIP_TRACK_B_SUMMARY_SCHEMA
     )
-    prov = collect_runtime_provenance(config)
+    prov = collect_runtime_provenance(config.digest_payload())
     ckpt_integrity_targets = [paths.latest_checkpoint_path]
     if config.track == TRACK_A_ID:
         ckpt_integrity_targets.append(paths.fork_checkpoint_path)

@@ -744,6 +744,17 @@ def test_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork(tmp_pa
     assert len(ckpt_after_sig["milestones"]) == 1  # milestone at step 10 persisted!
     assert ckpt_after_sig["milestones"][0]["global_step"] == 10
 
+    # A resume that changes what the run computes is refused; one that only retunes how it is saved is the same run
+    with pytest.raises(RuntimeError, match="config_sha256"):
+        execute_flagship_run(
+            dc_replace(cfg_a, weight_decay=cfg_a.weight_decay * 2.0),
+            output_dir=out_dir,
+            megacorpus_root=mega_root,
+            natural_bundle_dir=bundle_dir,
+            ctx=ctx,
+        )
+    cfg_a = dc_replace(cfg_a, checkpoint_every_steps=3, checkpoint_interval_sec=60.0, heartbeat_interval_sec=5.0)
+
     # Step 3: Resume Track A from step 11 -> seals `ckpt_wsd_bifurcation_fork.pt` at >=15k realized tokens -> completes >=20k realized tokens!
     summary_a = execute_flagship_run(
         cfg_a,
