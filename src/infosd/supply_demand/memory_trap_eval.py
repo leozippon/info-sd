@@ -44,7 +44,8 @@ from ..evolutionary_benchmark.family_potts import FamilyModel, encode as encode_
 from ..core import pdb_utils as fr
 from ..core import fold_geometry as fg
 from ..probing.extractor import LoadedCheckpoint, load_stage2_checkpoint
-from .corpus import atomic_write_json_with_sha256, seq_sha256
+from .corpus import seq_sha256
+from ..core.io import write_json_with_sha256
 from .generation_eval import (
     CONFIDENT_MIN_PLDDT,
     CONFIDENT_MIN_PTM,
@@ -1536,6 +1537,6 @@ def run_memory_trap_pipeline(
         by_model[m_id] = summarize_memory_trap_benchmark(m_rows, benchmark_label=f"model:{m_id}")
     overall["by_model"] = by_model
 
-    atomic_write_json_with_sha256(out_dir / "memory_trap_summary.json", overall)
+    write_json_with_sha256(out_dir / "memory_trap_summary.json", overall)
     return overall
 

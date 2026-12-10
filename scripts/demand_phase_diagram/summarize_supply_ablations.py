@@ -15,9 +15,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.core.io_utils import write_json_with_sha256
 from src.infosd.supply_demand.analysis import _canonical_objective, _extract_milestone_point, _safe_float
-from src.infosd.core.io import assert_no_forbidden_infra_strings
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 from src.infosd.core.notation import load_infosd_json
 
 SCHEMA_VERSION = "supply_ablations_phase2_summary_v1"

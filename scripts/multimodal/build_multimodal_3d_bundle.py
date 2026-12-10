@@ -50,12 +50,8 @@ from src.infosd.multimodal.data import (  # noqa: E402
     search_foldseek_structural_overlap,
     verify_external_benchmark_decontamination,
 )
-from src.infosd.supply_demand.corpus import (  # noqa: E402
-    atomic_write_gzip_json,
-    atomic_write_json_with_sha256,
-    cath_topology_of,
-    seq_sha256,
-)
+from src.infosd.supply_demand.corpus import atomic_write_gzip_json, cath_topology_of, seq_sha256  # noqa: E402
+from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 from src.infosd.core.pdb_utils import (  # noqa: E402
     load_backbone_npz,
     parse_pdb_backbone_lines,
@@ -451,7 +447,7 @@ def main(argv: list[str] | None = None) -> int:
                     }
                 )
             np.savez_compressed(bench_dir / "unseen_fold_contacts.npz", **npz_payload)
-            atomic_write_json_with_sha256(
+            write_json_with_sha256(
                 bench_dir / "unseen_fold_contacts_meta.json",
                 {
                     "schema": "multimodal_unseen_fold_contacts_v1",
@@ -724,7 +720,7 @@ def main(argv: list[str] | None = None) -> int:
         "benchmarks": benchmarks_manifest,
         "build_wall_sec": round(time.perf_counter() - t0, 2),
     }
-    atomic_write_json_with_sha256(out_dir / "bundle_manifest.json", manifest)
+    write_json_with_sha256(out_dir / "bundle_manifest.json", manifest)
     print(f"[mm3d-bundle] Complete! Wrote clean decontaminated bundle manifest to {out_dir}", flush=True)
     return 0
 

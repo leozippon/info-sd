@@ -44,13 +44,12 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     BUNDLE_SCHEMA,
     AnnotatedSequence,
     Stage2Bundle,
-    atomic_write_json_with_sha256,
     cath_topology_of,
     seq_sha256,
     sha256_file,
 )
 from src.infosd.supply_demand.spec import AA20  # noqa: E402
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 
 
 def _make_distinct_beta_zigzag_pdb_text(sequence: str, *, bfactor: float = 90.0) -> str:
@@ -365,7 +364,7 @@ def test_nested_m500_m1000_m2000_full_and_zero_leakage_on_synthetic_mini_corpus(
             )
         ],
     )
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         s34_dir / "bundle_manifest.json",
         {"schema": BUNDLE_SCHEMA, "unseen_fold_topologies": ["9.90.90"], "benchmarks": {}},
     )
@@ -466,7 +465,7 @@ def test_nested_m500_m1000_m2000_full_and_zero_leakage_on_synthetic_mini_corpus(
         res_mask=np.ones(len(unseen_fold_seq), dtype=np.bool_),
         sequence=np.asarray(unseen_fold_seq),
     )
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         wt_dir / "manifest.json",
         {
             "schema": "wt_backbones_3d_manifest_v1",

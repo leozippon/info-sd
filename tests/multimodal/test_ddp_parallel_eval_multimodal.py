@@ -63,10 +63,8 @@ from src.infosd.multimodal_design.star_matrix import (  # noqa: E402
 )
 from src.infosd.multimodal_design.training import execute_s1_multimodal_run  # noqa: E402
 from src.infosd.multimodal_design.vocab_fusion import VocabFusionTransformer  # noqa: E402
-from src.infosd.supply_demand.corpus import (  # noqa: E402
-    atomic_write_gzip_json,
-    atomic_write_json_with_sha256,
-)
+from src.infosd.supply_demand.corpus import atomic_write_gzip_json  # noqa: E402
+from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 from src.infosd.supply_demand.panmodal_b_ext import (  # noqa: E402
     GenericPrefixTagCausalBExtEvaluator,
     MSARecord,
@@ -741,7 +739,7 @@ def test_standalone_track_bits_multi_worker_queue_equivalence(tmp_path: Path) ->
     bundle_dir = tmp_path / "mm_bundle"
     for s_name in ("train", "eval_train_sub", "eval_unseen_homolog", "eval_unseen_fold"):
         save_packed_multimodal_npz(bundle_dir / "splits" / f"{s_name}.npz", splits[s_name])
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         bundle_dir / "bundle_manifest.json",
         {"schema": MULTIMODAL_BUNDLE_SCHEMA, "fold_disjointness_verified": True},
     )
@@ -852,7 +850,7 @@ def _make_full_tiny_mm_bundle(bundle_dir: Path, *, seed: int = 88) -> Multimodal
             f"three_di_{ct_rec.domain_id}": encode_3di_sequence(ct_rec.three_di),
         },
     )
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         bench_dir / "unseen_fold_contacts_meta.json",
         {
             "schema": "multimodal_unseen_fold_contacts_v1",
@@ -868,7 +866,7 @@ def _make_full_tiny_mm_bundle(bundle_dir: Path, *, seed: int = 88) -> Multimodal
             ],
         },
     )
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         bundle_dir / "bundle_manifest.json",
         {"schema": MULTIMODAL_BUNDLE_SCHEMA, "fold_disjointness_verified": True},
     )

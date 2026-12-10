@@ -56,7 +56,8 @@ from ..panmodal_arena.spec import (
 from ..panmodal_arena.flagship import Stage3FlagshipConfig
 from ..provenance import collect_runtime_provenance
 from ..supply_demand.corpus import sha256_file
-from .geom_intervention import load_infosd_json_obj, write_canonical_infosd_json_with_sha256
+from .geom_intervention import load_infosd_json_obj
+from ..core.io import write_json_with_sha256
 
 FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA: str = "infosd_frozen_flagship_sizing_predictions"
 LEGACY_FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA: str = "prospective_frozen_flagship_sizing_predictions"
@@ -752,7 +753,7 @@ def freeze_flagship_sizing_predictions(
     }
 
     if output_json_path is not None:
-        write_canonical_infosd_json_with_sha256(output_json_path, payload)
+        write_json_with_sha256(output_json_path, payload)
     return payload
 
 
@@ -896,7 +897,7 @@ def emit_stage3_prospective_control_manifests(
         cfg_obj = Stage3FlagshipConfig.from_dict(c_entry["stage3_flagship_config"])
         slug = slugify_token(ctrl_key.lower())
         cfg_path = configs_dir / f"{slug}_stage3_config.json"
-        cfg_sha = write_canonical_infosd_json_with_sha256(cfg_path, cfg_obj.to_dict())
+        cfg_sha = write_json_with_sha256(cfg_path, cfg_obj.to_dict())
         rel_cfg = os.path.relpath(cfg_path, out_root).replace(os.sep, "/")
 
         emitted_controls[ctrl_key] = {
@@ -925,7 +926,7 @@ def emit_stage3_prospective_control_manifests(
         "P_star_M_t": float(freeze_doc["P_star_M_t"]),
         "controls": emitted_controls,
     }
-    write_canonical_infosd_json_with_sha256(
+    write_json_with_sha256(
         out_root / "stage3_prospective_controls_manifest.json",
         manifest,
     )

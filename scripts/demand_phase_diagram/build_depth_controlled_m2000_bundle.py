@@ -40,11 +40,10 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     AnnotatedSequence,
     _now_utc,
     _trim_records_to_token_budget,
-    atomic_write_json_with_sha256,
     save_packed_split_npz,
 )
 from src.infosd.supply_demand.spec import Stage2RunSpec  # noqa: E402
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.open_model_audit.adapters.proteinmpnn_adapter import ProteinMPNNAdapter  # noqa: E402
 
 KNOB3_M2000_MANIFEST_SCHEMA = "stage2_p2_knob3_m2000_t0p1_manifest_v1"
@@ -312,7 +311,7 @@ def package_cath_s40_unseen_contacts(
         "n_distinct_topologies": len({d["cath_topology"] for d in domains_meta}),
         "domains": domains_meta,
     }
-    atomic_write_json_with_sha256(output_meta_json, meta_doc)
+    write_json_with_sha256(output_meta_json, meta_doc)
     return meta_doc
 
 
@@ -557,7 +556,7 @@ def main(argv: list[str] | None = None) -> int:
         },
         "build_wall_sec": round(time.perf_counter() - t0, 2),
     }
-    atomic_write_json_with_sha256(out_dir / "bundle_manifest.json", bundle_manifest)
+    write_json_with_sha256(out_dir / "bundle_manifest.json", bundle_manifest)
 
     runs = build_knob3_m2000_run_manifest(arm_id=arm_id, scale_id="2m", max_epochs=300, seed=int(args.seed))
     probe_hook_cmd = (
@@ -576,7 +575,7 @@ def main(argv: list[str] | None = None) -> int:
         "runs": [r.to_dict() for r in runs],
     }
     assert_no_forbidden_infra_strings(run_manifest, label="p2_knob3_m2000_manifest")
-    atomic_write_json_with_sha256(out_dir / "p2_knob3_m2000_manifest.json", run_manifest)
+    write_json_with_sha256(out_dir / "p2_knob3_m2000_manifest.json", run_manifest)
     print(
         f"[knob3-m2000] Complete at {out_dir}: {tr_meta['n_sequences']:,} seqs "
         f"({tr_meta['total_tokens']:,} AA tokens), H_mpnn={np.mean(h_tr_list):.4f} bits/res, "

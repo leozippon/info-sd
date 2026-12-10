@@ -61,7 +61,6 @@ from src.infosd.supply_demand.corpus import (
     BUNDLE_SCHEMA,
     AnnotatedSequence,
     atomic_write_gzip_json,
-    atomic_write_json_with_sha256,
     save_packed_split_npz,
 )
 from src.infosd.supply_demand.evaluation import evaluate_split_native
@@ -73,7 +72,7 @@ from src.infosd.supply_demand.objectives import (
     prepare_ar_batch,
 )
 from src.infosd.supply_demand.spec import AA20, SCALE_SPECS, Stage2RunSpec
-from src.infosd.core.io import assert_no_forbidden_infra_strings
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 from src.infosd.supply_demand.training import CHECKPOINT_SCHEMA, atomic_torch_save
 
 
@@ -188,7 +187,7 @@ def _build_mini_stage2_bundle(tmp_path: Path) -> Path:
         npz_arrays[f"mask_{did}"] = dom["cb_mask"]
         meta_entries.append({k: v for k, v in dom.items() if k not in ("cb_coords", "cb_mask")})
     np.savez_compressed(bench_dir / "unseen_fold_contacts.npz", **npz_arrays)
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         bench_dir / "unseen_fold_contacts_meta.json",
         {
             "schema": "stage2_unseen_fold_contacts",
@@ -201,7 +200,7 @@ def _build_mini_stage2_bundle(tmp_path: Path) -> Path:
         "schema": BUNDLE_SCHEMA,
         "arms": {arm_id: {"n_train_sequences": 16}},
     }
-    atomic_write_json_with_sha256(bundle_root / "bundle_manifest.json", manifest)
+    write_json_with_sha256(bundle_root / "bundle_manifest.json", manifest)
     return bundle_root
 
 

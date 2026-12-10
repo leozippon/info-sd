@@ -33,7 +33,7 @@ from scripts.panmodal_arena.eval_m2000_multiseed_independent import (
 )
 from scripts.panmodal_arena.run_panmodal_arena import load_arena_queue_json
 from src.infosd.architectures.spec import AA20, LOG2_20
-from src.infosd.core.io import assert_no_forbidden_infra_strings
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 from src.infosd.panmodal_arena.models import PanModalArenaModel
 from src.infosd.panmodal_arena.spec import (
     ARENA_CHECKPOINT_SCHEMA,
@@ -48,7 +48,6 @@ from src.infosd.provenance import canonical_config_snapshot_and_sha256, verify_r
 from src.infosd.supply_demand.corpus import (
     AnnotatedSequence,
     atomic_write_gzip_json,
-    atomic_write_json_with_sha256,
     save_packed_split_npz,
     seq_sha256,
     sha256_file,
@@ -178,7 +177,7 @@ def _build_synthetic_bundles(
             ],
         },
     )
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         nat_dir / "benchmarks" / "unseen_fold_contacts_meta.json",
         {
             "schema": "stage2_unseen_fold_contacts",
@@ -215,15 +214,15 @@ def _build_synthetic_bundles(
         for i in range(N_PANEL1_CLEAN)
     ]
     panel1_meta = base_dir / "multimodal_3d_bundle" / "benchmarks" / "unseen_fold_contacts_meta.json"
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         panel1_meta,
         {"schema": "multimodal_unseen_fold_contacts", "n_domains": len(panel1_domains), "domains": panel1_domains},
     )
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         nat_dir / "bundle_manifest.json",
         {"unseen_fold_topologies": ["2.40.50", "2.60.40", *clean_topologies]},
     )
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         nat_dir / "decontamination_audit_receipt.json",
         {
             "layer1_annotation_shield": {"held_out_cath_t_topologies": 5, "held_out_cath_h_superfamilies": 9},
@@ -491,7 +490,7 @@ def test_forbidden_selection_shas_strict_eviction_across_all_4_panels(tmp_path: 
     # Panel 1 fails fast once filtering leaves fewer than MIN_UNSEEN_FOLD_PANEL_CHAINS domains
     meta_doc = json.loads(fx["unseen_fold_panel_meta"].read_text(encoding="utf-8"))
     meta_doc["domains"] = meta_doc["domains"][:-2]
-    atomic_write_json_with_sha256(fx["unseen_fold_panel_meta"], meta_doc)
+    write_json_with_sha256(fx["unseen_fold_panel_meta"], meta_doc)
     with pytest.raises(RuntimeError, match=f"fewer than the required {MIN_UNSEEN_FOLD_PANEL_CHAINS}"):
         build_independent_holdout_panels(fx["natural_bundle_dir"], fx["open_audit_dir"], fx["unseen_fold_panel_meta"])
 
@@ -608,7 +607,7 @@ def test_end_to_end_multiseed_independent_eval_signed_spearman_b_ext_0_and_cachi
                 },
             }
             target_rdir = runs_dir_seed1 if s == CANONICAL_SEED1 else runs_dir_extra
-            atomic_write_json_with_sha256(target_rdir / f"{rid}.json", receipt_doc)
+            write_json_with_sha256(target_rdir / f"{rid}.json", receipt_doc)
 
             ckpt_payload = {
                 "schema": ARENA_CHECKPOINT_SCHEMA,
@@ -792,7 +791,7 @@ def test_defective_checkpoint_fails_fast(tmp_path: Path, defect: str) -> None:
         rid = resolve_finalist_run_id(fin.arch_family, CANONICAL_SEED1)
         rspec = ArenaRunSpec(run_id=rid, pool_type="natural", model_spec=mspec, natural_arm_id="M2000", seed=seeds[0])
         _, cfg_sha = canonical_config_snapshot_and_sha256(rspec)
-        atomic_write_json_with_sha256(
+        write_json_with_sha256(
             runs_dir / f"{rid}.json",
             {
                 "schema": ARENA_RUN_RECEIPT_SCHEMA,
@@ -871,7 +870,7 @@ def test_two_rank_gloo_ddp_3seed_equivalence_with_single_rank(tmp_path: Path) ->
             rid = resolve_finalist_run_id(fin.arch_family, s)
             rspec = ArenaRunSpec(run_id=rid, pool_type="natural", model_spec=mspec, natural_arm_id="M2000", seed=s)
             _, cfg_sha = canonical_config_snapshot_and_sha256(rspec)
-            atomic_write_json_with_sha256(
+            write_json_with_sha256(
                 runs_dir / f"{rid}.json",
                 {
                     "schema": ARENA_RUN_RECEIPT_SCHEMA,
@@ -988,7 +987,7 @@ def test_legacy_inflight_step2_and_s2_m2000_ms3_receipt_and_checkpoint_loading(t
                 seed=s,
             )
             _, cfg_sha = canonical_config_snapshot_and_sha256(rspec)
-            atomic_write_json_with_sha256(
+            write_json_with_sha256(
                 runs_dir / f"{legacy_rid}.json",
                 {
                     "schema": ARENA_RUN_RECEIPT_SCHEMA,
@@ -1055,7 +1054,7 @@ def test_legacy_inflight_step2_and_s2_m2000_ms3_receipt_and_checkpoint_loading(t
     c0_doc = json.loads(cache_files[0].read_text(encoding="utf-8"))
     assert c0_doc["schema"] == CHECKPOINT_EVAL_CACHE_SCHEMA
     c0_doc["schema"] = LEGACY_CHECKPOINT_EVAL_CACHE_SCHEMA
-    atomic_write_json_with_sha256(cache_files[0], c0_doc)
+    write_json_with_sha256(cache_files[0], c0_doc)
     assert main(cli_args) == 0
 
 

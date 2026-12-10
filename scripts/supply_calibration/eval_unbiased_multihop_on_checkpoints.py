@@ -31,7 +31,7 @@ from src.infosd.architectures import (  # noqa: E402
     evaluate_synthetic_layerwise_probes,
     load_synthetic_pool_slice,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.multimodal_design.evaluation import (  # noqa: E402
     DualPoolBenchmarkBundle,
     evaluate_layerwise_ridge_probes,
@@ -50,10 +50,7 @@ from src.infosd.multimodal_design.vocab_fusion import (  # noqa: E402
     VocabFusionTransformer,
     map_aa_tokens_to_murphy10,
 )
-from src.infosd.supply_demand.corpus import (  # noqa: E402
-    atomic_write_json_with_sha256,
-    sha256_file,
-)
+from src.infosd.supply_demand.corpus import sha256_file  # noqa: E402
 
 CKPT_EVAL_SCHEMA = "s1_unbiased_multihop_checkpoint_eval"
 DEFAULT_CANONICAL_ROOT = Path("/Data/lzp/plm-capability-boundaries/output/canonical")
@@ -418,7 +415,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "evaluations": merged_evals,
         }
         assert_no_forbidden_infra_strings(report, label="unbiased_multihop_checkpoint_eval")
-        atomic_write_json_with_sha256(out_path, report)
+        write_json_with_sha256(out_path, report)
         print(
             f"[unbiased-multihop-eval] Scanned {report['n_checkpoints_found']} checkpoints across "
             f"{n_shards} shard workers, evaluated {report['n_synthetic_evaluated']} synthetic checkpoints -> {out_path}",
@@ -434,7 +431,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         batch_size=int(args.batch_size),
         max_probe_seqs=int(args.max_probe_seqs),
     )
-    atomic_write_json_with_sha256(out_path, report)
+    write_json_with_sha256(out_path, report)
     print(
         f"[unbiased-multihop-eval] Scanned {report['n_checkpoints_found']} checkpoints, "
         f"evaluated {report['n_synthetic_evaluated']} synthetic checkpoints -> {out_path}",

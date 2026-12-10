@@ -99,10 +99,10 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
     exact_arena_param_breakdown,
     solve_arena_scale,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.provenance import collect_runtime_provenance  # noqa: E402
 from src.infosd.pure_sequence_flagship.calibration import fit_superfamily_demand_and_extrapolate  # noqa: E402
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256, sha256_file  # noqa: E402
+from src.infosd.supply_demand.corpus import sha256_file  # noqa: E402
 
 S3_5_SIZING_SCHEMA: str = "s3_5_calibration_and_sizing"
 DEFAULT_S3_5_ROOT = Path("results/flagship_sizing_and_pretraining/panmodal_flagship")
@@ -1770,7 +1770,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=int(args.seed),
     )
     out_p = Path(args.output_json)
-    atomic_write_json_with_sha256(out_p, payload)
+    write_json_with_sha256(out_p, payload)
     eq4_pure = payload["eq4_single_shot_sizing"]["pure_sequence_b_ext_0_regime"]
     print(
         f"[s3.5-sizing] Locked Champion={payload['locked_champion_family']} | "

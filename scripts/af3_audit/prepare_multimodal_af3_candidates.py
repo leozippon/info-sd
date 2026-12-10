@@ -30,7 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.supply_demand.generation_eval import (
     assign_af3_length_bucket,
     is_canonical_aa20,
@@ -977,7 +977,7 @@ export PYTHONPATH="${REPO_ROOT}"
         "wall_sec": round(time.perf_counter() - t0, 2),
     }
 
-    digest = atomic_write_json_with_sha256(out_dir / "manifest.json", manifest)
+    digest = write_json_with_sha256(out_dir / "manifest.json", manifest)
     print(
         f"[prepare_s3_2] Done in {manifest['wall_sec']:.1f}s: "
         f"records={manifest['counts']['n_total_provenance_records']:,}, "

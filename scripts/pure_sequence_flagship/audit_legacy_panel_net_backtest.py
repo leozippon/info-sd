@@ -54,12 +54,8 @@ from src.infosd.pure_sequence_flagship import (  # noqa: E402
     compute_active_compute_equivalent_params,
     count_architecture_parameters,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
-from src.infosd.supply_demand.corpus import (  # noqa: E402
-    atomic_write_json_with_sha256,
-    load_packed_split_npz,
-    sha256_file,
-)
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
+from src.infosd.supply_demand.corpus import load_packed_split_npz, sha256_file  # noqa: E402
 from src.infosd.supply_demand.evaluation import (  # noqa: E402
     NUM_EVAL_STRATA,
     _deterministic_valid_mask,
@@ -1259,7 +1255,7 @@ def main() -> None:
 
     assert_no_forbidden_infra_strings(payload, label="s3_4_legacy_panel_net_backtest.json")
     out_path = args.out_json.resolve()
-    out_sha = atomic_write_json_with_sha256(out_path, payload)
+    out_sha = write_json_with_sha256(out_path, payload)
     print(
         f"[s3.4-net-backtest] Atomically wrote {out_path} (+ .sha256: {out_sha}) "
         f"in {payload['total_wall_sec']:.2f}s.",

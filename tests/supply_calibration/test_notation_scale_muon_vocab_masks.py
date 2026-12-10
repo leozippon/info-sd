@@ -35,7 +35,7 @@ from src.infosd.memory_capacity import (
     zeropower_via_newtonschulz5,
 )
 from src.infosd.memory_capacity.analysis import summarize_memory_capacity_campaign
-from src.infosd.core.io_utils import write_json_with_sha256
+from src.infosd.core.io import write_json_with_sha256
 
 
 def test_mdm_alias_and_run_spec_hash_backward_compatibility() -> None:

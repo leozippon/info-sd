@@ -42,7 +42,6 @@ import json
 import math
 import os
 from pathlib import Path
-import tempfile
 import time
 from typing import Any
 
@@ -109,7 +108,7 @@ from ..panmodal_arena.spec import (
     exact_arena_param_breakdown,
     solve_arena_scale,
 )
-from ..core.io import assert_no_forbidden_infra_strings
+from ..core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 from ..panmodal_arena.training import (
     _extract_packed_3d_document_tensors,
     atomic_torch_save_streaming_sha256,
@@ -235,27 +234,6 @@ _DARK_3DI_CLUSTER_FLAG: int = 0x80000000
 
 def _now_utc() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def write_canonical_infosd_json_with_sha256(path: Path | str, payload: Mapping[str, Any]) -> str:
-    """Atomically write JSON stamped purely with canonical InfoSD symbols (no legacy alias keys) + `.sha256`."""
-    out_p = Path(path)
-    stamped = stamp_infosd_primary_keys(payload)
-    assert_no_forbidden_infra_strings(stamped, label=out_p.name)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{out_p.name}.", suffix=".tmp", dir=str(out_p.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(stamped, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-        os.replace(tmp_path, out_p)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    digest = sha256_file(out_p)
-    out_p.with_name(f"{out_p.name}.sha256").write_text(f"{digest}  {out_p.name}\n", encoding="utf-8")
-    return digest
 
 
 def resolve_structure_diversity_backbone_spec(
@@ -1158,7 +1136,7 @@ def _synthesize_zero_leakage_eval_bundle(
         "npz_file": "unseen_fold_contacts.npz",
         "domains": contact_meta_domains,
     }
-    write_canonical_infosd_json_with_sha256(bench_dir / "unseen_fold_contacts_meta.json", contacts_meta)
+    write_json_with_sha256(bench_dir / "unseen_fold_contacts_meta.json", contacts_meta)
 
     bundle_manifest = {
         "schema": BUNDLE_SCHEMA,
@@ -1178,7 +1156,7 @@ def _synthesize_zero_leakage_eval_bundle(
             "eval_unseen_fold": sp_uf,
         },
     }
-    write_canonical_infosd_json_with_sha256(eval_bundle_out / "bundle_manifest.json", bundle_manifest)
+    write_json_with_sha256(eval_bundle_out / "bundle_manifest.json", bundle_manifest)
     return eval_bundle_out, unseen_fold_fams, forbidden_seq_b32
 
 
@@ -1576,7 +1554,7 @@ def prepare_structure_diversity_arms(
             s3d_manifest_sha256=s3d_sha,
         )
         idx_path = indices_dir / f"{arm_id}_index.json"
-        idx_sha = write_canonical_infosd_json_with_sha256(idx_path, idx_doc)
+        idx_sha = write_json_with_sha256(idx_path, idx_doc)
 
         arm_entry: dict[str, Any] = {
             "arm_id": arm_id,
@@ -1653,7 +1631,7 @@ def prepare_structure_diversity_arms(
         },
         "arms": arms_summary,
     }
-    write_canonical_infosd_json_with_sha256(
+    write_json_with_sha256(
         out_root / STRUCTURE_DIVERSITY_ARMS_MANIFEST_FILENAME,
         manifest,
     )
@@ -2322,7 +2300,7 @@ def evaluate_structure_diversity_arm_checkpoint(
         eval_seed=int(eval_seed),
     )
     if output_json is not None:
-        write_canonical_infosd_json_with_sha256(output_json, res)
+        write_json_with_sha256(output_json, res)
     return res
 
 
@@ -3146,7 +3124,7 @@ def run_structure_diversity_arm(
         "final_milestone": milestones[-1] if milestones else None,
     }
     if is_rank0:
-        write_canonical_infosd_json_with_sha256(runs_dir / f"{run_key}.json", receipt)
+        write_json_with_sha256(runs_dir / f"{run_key}.json", receipt)
     return receipt
 
 
@@ -3212,5 +3190,4 @@ __all__ = [
     "structure_arm_run_key",
     "summarize_exp3_intervention",
     "summarize_structure_diversity_intervention",
-    "write_canonical_infosd_json_with_sha256",
 ]

@@ -29,7 +29,6 @@ from src.infosd.prospective_validation.demand_supply_matrix import (
     RANDOM_SUPPLY_CALIBRATION_SCHEMA,
     ProspectiveRunSpec,
     assess_supply_convergence,
-    atomic_write_canonical_infosd_json,
     calibrate_pure_random_supply,
     classify_demand_verdict,
     enforce_prospective_phase_and_blind_gate,
@@ -45,6 +44,7 @@ from src.infosd.prospective_validation.demand_supply_matrix import (
     queue_supply_blind_specs,
     threshold_capacity,
 )
+from src.infosd.core.io import write_json_with_sha256
 
 CAL_M = (512, 1024, 2048)
 BLIND_M = (4096, 8192)
@@ -81,7 +81,7 @@ def _commit(repo: Path, paths: list[Path]) -> None:
 def _write_sizing_receipt(path: Path) -> Path:
     m_full = 57_285
     k_family = PRIOR["A_bits"] * m_full ** PRIOR["alpha"]
-    atomic_write_canonical_infosd_json(
+    write_json_with_sha256(
         path,
         {
             "schema": "synthetic_sizing_receipt",
@@ -111,7 +111,7 @@ def _emit_receipt(
     jitter = 0.002 * (SEEDS.index(seed) - 1) if scale_id in MULTI_SEED_TIERS else 0.0
     y_val = 1.0 - math.exp(-float(spec["target_p_total"]) / float(scale_s))
     tokens = int(spec["target_realized_tokens"])
-    atomic_write_canonical_infosd_json(
+    write_json_with_sha256(
         runs_dir / f"{run_id}.json",
         {
             "schema": PROSPECTIVE_RUN_RECEIPT_SCHEMA,
@@ -126,7 +126,7 @@ def _emit_receipt(
         },
     )
     steps = global_step if global_step is not None else 8834 * 8 // int(world_size)
-    atomic_write_canonical_infosd_json(
+    write_json_with_sha256(
         runs_dir.parent / "live" / run_id / "live.json",
         {"run_id": run_id, "world_size": int(world_size), "global_step": int(steps), "realized_tokens_seen": tokens},
     )
@@ -157,7 +157,7 @@ def _calibration_queues(work: Path) -> list[Path]:
         {**sp, "run_id": sp["run_id"].replace("demand_cal_", "exp1_s1_"), "experiment": "exp1_demand", "phase": "stage1_calibrate"}
         for sp in leg_doc["specs"]
     ]
-    atomic_write_canonical_infosd_json(work / "exp1_stage1_queue.json", {**leg_doc, "specs": legacy_specs})
+    write_json_with_sha256(work / "exp1_stage1_queue.json", {**leg_doc, "specs": legacy_specs})
     assert q_doc["n_specs"] == 2 * (3 + 3 * 3)
     return [work / "demand_calibration_queue.json", work / "exp1_stage1_queue.json"]
 
@@ -398,7 +398,7 @@ def test_demand_freeze_gate_and_blind_evaluation_end_to_end(tmp_path: Path) -> N
     assert ev_inc["primary"]["mean_abs_log_error_by_model"]["infosd_prior"] > math.log(1.5)
 
     # Predictions edited and re-committed after unblinding are refused (a re-freeze needs a new path)
-    atomic_write_canonical_infosd_json(pred, {**json.loads(pred.read_text(encoding="utf-8")), "frozen_at_utc": "edited"})
+    write_json_with_sha256(pred, {**json.loads(pred.read_text(encoding="utf-8")), "frozen_at_utc": "edited"})
     _commit(repo, [pred, Path(f"{pred}.sha256")])
     with pytest.raises(RuntimeError, match="committed exactly once.*new path"):
         evaluate_demand_blind(supported_runs, work / "eval_edited.json", frozen_pred_json=pred)
@@ -548,7 +548,7 @@ def _random_supply_doc(path: Path, scale_id: str, c_vals: dict[str, float], *, c
         if legacy:
             rec = {**rec, "memorization_reference": "heldout_random", "trajectory": [{"epoch": 1200, "L_train_pool": 4.0}]}
         configs[cid] = rec
-    atomic_write_canonical_infosd_json(
+    write_json_with_sha256(
         path,
         {"schema": RANDOM_SUPPLY_CALIBRATION_SCHEMA, "calibration_scale_id": scale_id, "epochs": 1200, "configs": configs},
     )

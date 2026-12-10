@@ -33,7 +33,8 @@ from src.infosd.architectures import (
     setup_distributed,
     slugify_token,
 )
-from src.infosd.supply_demand.corpus import Stage2Bundle, atomic_write_json_with_sha256
+from src.infosd.supply_demand.corpus import Stage2Bundle
+from src.infosd.core.io import write_json_with_sha256
 
 DEFAULT_NATURAL_BUNDLE = Path("/Data/lzp/plm-capability-boundaries/output/stage2_large_25m")
 DEFAULT_NATURAL_OUT_DIR = Path(
@@ -208,7 +209,7 @@ def main() -> None:
         )
         rows: list[dict[str, Any]] = [sp.to_dict() for sp in q_specs]
         out_q = args.write_canonical_queue.resolve()
-        atomic_write_json_with_sha256(
+        write_json_with_sha256(
             out_q,
             {
                 "schema": "s2_1_natural_arch_queue",
@@ -229,7 +230,7 @@ def main() -> None:
         out_q = args.write_attnres_queue.resolve()
         if out_q.is_dir():
             out_q = out_q / "s2_1_attnres_arch_queue.json"
-        atomic_write_json_with_sha256(
+        write_json_with_sha256(
             out_q,
             {
                 "schema": "s2_1_natural_arch_queue",

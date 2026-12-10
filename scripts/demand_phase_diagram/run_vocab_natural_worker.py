@@ -36,10 +36,7 @@ from src.infosd.probing.probes import (  # noqa: E402
     evaluate_burial_layerwise_probe,
     evaluate_contact_layerwise_probe,
 )
-from src.infosd.supply_demand.corpus import (  # noqa: E402
-    Stage2Bundle,
-    atomic_write_json_with_sha256,
-)
+from src.infosd.supply_demand.corpus import Stage2Bundle  # noqa: E402
 from src.infosd.supply_demand.model import VariableLengthProteinTransformer  # noqa: E402
 from src.infosd.supply_demand.spec import (  # noqa: E402
     canonicalize_objective,
@@ -47,7 +44,7 @@ from src.infosd.supply_demand.spec import (  # noqa: E402
     objective_display_name,
     slugify_token,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.supply_demand.training import (  # noqa: E402
     SharedLeaseManager,
     atomic_torch_save,
@@ -137,7 +134,7 @@ def execute_vocab_natural_run(
         tokenizer = NaturalProteinTokenizer.from_dict(json.loads(tok_cache_path.read_text(encoding="utf-8")))
     else:
         tokenizer = build_natural_tokenizer(vocab_mode, train_sequences=train_seqs, seed=int(seed))
-        atomic_write_json_with_sha256(tok_cache_path, tokenizer.to_dict())
+        write_json_with_sha256(tok_cache_path, tokenizer.to_dict())
 
     # Match iso-P_total architecture (<2% tolerance on 8.0M or 35.0M)
     iso_spec, iso_meta = match_iso_total_param_scale_spec(
@@ -399,7 +396,7 @@ def execute_vocab_natural_run(
         "final_eval": milestones[-1] if milestones else None,
     }
     assert_no_forbidden_infra_strings(payload, label=run_id)
-    atomic_write_json_with_sha256(run_json_path, payload)
+    write_json_with_sha256(run_json_path, payload)
     return payload
 
 

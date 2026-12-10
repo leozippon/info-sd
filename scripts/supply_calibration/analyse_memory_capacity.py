@@ -18,9 +18,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.infosd.core.io import sha256_file  # noqa: E402
+from src.infosd.core.io import sha256_file, write_json_with_sha256  # noqa: E402
 from src.infosd.memory_capacity.analysis import summarize_memory_capacity_campaign  # noqa: E402
-from src.infosd.core.io_utils import write_json_with_sha256  # noqa: E402
 
 
 def _compact_stage1_summary(summary: dict[str, Any]) -> dict[str, Any]:

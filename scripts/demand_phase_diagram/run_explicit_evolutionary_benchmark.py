@@ -39,9 +39,8 @@ from src.infosd.evolutionary_benchmark.runner import (
     _select_potts_subset_indices,
     run_s2_4_explicit_evolutionary_benchmark,
 )
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256
 from src.infosd.supply_demand.spec import LN2, LOG2_20, VOCAB_AA
-from src.infosd.core.io import assert_no_forbidden_infra_strings
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 
 
 def _resolve_git_commit(explicit: str | None = None) -> str:
@@ -585,9 +584,9 @@ def run_s2_4_oof_calibration_update(
         "oof_temperature_calibration"
     ] = oof_cal
     assert_no_forbidden_infra_strings(full_doc, label="explicit_evolutionary_benchmark_summary")
-    atomic_write_json_with_sha256(canonical_out_json, full_doc)
+    write_json_with_sha256(canonical_out_json, full_doc)
     if results_out_json is not None:
-        atomic_write_json_with_sha256(results_out_json, full_doc)
+        write_json_with_sha256(results_out_json, full_doc)
 
     eff_compact = (
         compact_canonical_json
@@ -611,7 +610,7 @@ def run_s2_4_oof_calibration_update(
                 "oof_temperature_calibration"
             ] = oof_cal
         assert_no_forbidden_infra_strings(comp_doc, label="s2_4_evolutionary_explicit_summary")
-        atomic_write_json_with_sha256(eff_compact, comp_doc)
+        write_json_with_sha256(eff_compact, comp_doc)
 
     return oof_cal
 

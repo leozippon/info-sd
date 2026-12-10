@@ -98,9 +98,9 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     AnnotatedSequence,
     BUNDLE_SCHEMA,
     Stage2Bundle,
-    atomic_write_json_with_sha256,
     save_packed_split_npz,
 )
+from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 from src.infosd.supply_demand.objectives import encode_aa_sequence  # noqa: E402
 from src.infosd.supply_demand.spec import AA20  # noqa: E402
 
@@ -334,7 +334,7 @@ def test_bug2b_decontamination_fail_fast_manifest_stamping_and_truncated_targz_g
             )
         ],
     )
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         inc_s34 / "bundle_manifest.json",
         {"schema": BUNDLE_SCHEMA, "unseen_fold_topologies": ["9.90.90"], "benchmarks": {}},
     )
@@ -802,7 +802,7 @@ def test_provenance_stamping_run_id_collision_guard_and_s3_4_spot_autoresume(tmp
 
     # 2) `verify_run_id_config_integrity` fails fast when `run_id` is reused with different config
     rec_p = tmp_path / "runs/same_run.json"
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         rec_p,
         {"run_id": "same_run", "config_sha256": prov_live["config_sha256"]},
     )

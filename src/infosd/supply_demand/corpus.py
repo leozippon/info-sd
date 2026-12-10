@@ -21,9 +21,13 @@ import numpy as np
 
 from .objectives import PackedSequenceStore
 from .spec import AA20, DEFAULT_MAX_SEQ_LEN, DEFAULT_MIN_SEQ_LEN
-from ..core.io import assert_no_forbidden_infra_strings
+from ..core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 
 AA20_SET: frozenset[str] = frozenset(AA20)
+
+# Deferred: flagship.py, panmodal_arena/training.py, supply_demand/training.py, megacorpus.py,
+# dual_track_index.py and their scripts and tests still import this name; repoint them and delete it.
+atomic_write_json_with_sha256 = write_json_with_sha256
 BUNDLE_SCHEMA = "stage2_supply_demand_bundle"
 SINGLE_MUT_RE = re.compile(r"^([ACDEFGHIKLMNPQRSTVWY])(\d+)([ACDEFGHIKLMNPQRSTVWY])$")
 CATH_H_RE = re.compile(r"^\d+\.\d+\.\d+\.\d+$")
@@ -51,29 +55,6 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
-
-
-def atomic_write_json_with_sha256(path: Path, payload: Any) -> str:
-    """Atomically write JSON with canonical InfoSD primary keys and a .sha256 sidecar."""
-    from ..core.notation import stamp_infosd_primary_keys
-
-    if isinstance(payload, Mapping) and "specs" not in payload:
-        payload = stamp_infosd_primary_keys(payload)
-    assert_no_forbidden_infra_strings(payload, label=path.name)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    digest = sha256_file(path)
-    path.with_name(f"{path.name}.sha256").write_text(f"{digest}  {path.name}\n", encoding="utf-8")
-    return digest
 
 
 def atomic_write_gzip_json(path: Path, payload: Any) -> str:
@@ -1483,7 +1464,7 @@ def package_unseen_fold_contacts(
         "npz_file": output_npz.name,
         "domains": meta_entries,
     }
-    atomic_write_json_with_sha256(output_meta_json, meta_payload)
+    write_json_with_sha256(output_meta_json, meta_payload)
     return meta_payload
 
 

@@ -43,7 +43,7 @@ from src.infosd.distributed_eval import (  # noqa: E402
 from src.infosd.multimodal.data import Multimodal3DBundle  # noqa: E402
 from src.infosd.multimodal.model import MultiTrackProteinTransformer, count_multimodal_parameters  # noqa: E402
 from src.infosd.multimodal.spec import MultimodalRunSpec  # noqa: E402
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.multimodal.track_bits import (  # noqa: E402
     DPLM2_STRUCT_CODEBOOK_SIZE,
     ESM3_STRUCT_CODEBOOK_SIZE,
@@ -57,11 +57,7 @@ from src.infosd.multimodal.track_bits import (  # noqa: E402
     sample_cath_s40_reference_backbones,
     save_codebook_histogram,
 )
-from src.infosd.open_model_audit.cohort import (  # noqa: E402
-    OpenAuditBundle,
-    Paired3DRecord,
-    atomic_write_json_with_sha256,
-)
+from src.infosd.open_model_audit.cohort import OpenAuditBundle, Paired3DRecord  # noqa: E402
 from src.infosd.open_model_audit.metrics import (  # noqa: E402
     DEFAULT_LOO_PROBES,
     DEFAULT_MDM_STRATA,
@@ -637,7 +633,7 @@ def _run_esm3(
 
         slug = model_id.replace("/", "_").replace(":", "_")
         if ctx.is_rank0:
-            atomic_write_json_with_sha256(out_dir / f"track_bits_{slug}.json", res)
+            write_json_with_sha256(out_dir / f"track_bits_{slug}.json", res)
 
         hl = _headline_from_esm3_report(model_id, res)
         headlines.append(hl)
@@ -755,7 +751,7 @@ def _run_dplm2(
 
         slug = model_id.replace("/", "_").replace(":", "_")
         if ctx.is_rank0:
-            atomic_write_json_with_sha256(out_dir / f"track_bits_{slug}.json", res)
+            write_json_with_sha256(out_dir / f"track_bits_{slug}.json", res)
 
         hl = _headline_from_dplm2_report(model_id, res)
         headlines.append(hl)
@@ -838,7 +834,7 @@ def _run_joint_to_seq(
         assert_no_forbidden_infra_strings(res, label=f"track_bits_{spec.run_id}")
 
         if ctx.is_rank0:
-            atomic_write_json_with_sha256(out_dir / f"track_bits_{spec.run_id}.json", res)
+            write_json_with_sha256(out_dir / f"track_bits_{spec.run_id}.json", res)
 
         hl = _headline_from_joint_report(res)
         headlines.append(hl)
@@ -1044,7 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
                     "models": queued_headlines,
                 }
                 assert_no_forbidden_infra_strings(summary, label="track_bits_summary")
-                atomic_write_json_with_sha256(out_dir / f"track_bits_summary_{args.family}.json", summary)
+                write_json_with_sha256(out_dir / f"track_bits_summary_{args.family}.json", summary)
             return 0
         # Single-model job with >=2 real GPUs: autospawn DDP torchrun across all visible GPUs.
         if not str(args.device).strip().lower().startswith("cpu") and all(g not in ("", "-1") for g in vis_gpus):
@@ -1077,7 +1073,7 @@ def main(argv: list[str] | None = None) -> int:
                 "models": headlines,
             }
             assert_no_forbidden_infra_strings(summary, label="track_bits_summary")
-            atomic_write_json_with_sha256(out_dir / f"track_bits_summary_{args.family}.json", summary)
+            write_json_with_sha256(out_dir / f"track_bits_summary_{args.family}.json", summary)
     finally:
         cleanup_standalone_eval_dist(owns_pg)
     return 0

@@ -35,11 +35,11 @@ from src.infosd.pure_sequence_flagship import AA20, LOG2_20  # noqa: E402
 from src.infosd.supply_demand.corpus import (  # noqa: E402
     BUNDLE_SCHEMA,
     AnnotatedSequence,
-    atomic_write_json_with_sha256,
     save_packed_split_npz,
     seq_sha256,
     sha256_file,
 )
+from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 
 
 def _rand_aa20_seq(rng: np.random.Generator, length: int) -> str:
@@ -102,7 +102,7 @@ def test_shield_split_lists_include_m500_and_m1000_and_end_to_end_shield(tmp_pat
         s34_dir / "splits/eval_unseen_homolog_M1000.npz",
         [AnnotatedSequence(seq_id="M1000_H01", sequence=m1000_seq, cath_h="2.40.50.10", cath_t="2.40.50")],
     )
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         s34_dir / "bundle_manifest.json",
         {"schema": BUNDLE_SCHEMA, "unseen_fold_topologies": ["9.90.90"], "benchmarks": {}},
     )
@@ -135,7 +135,7 @@ def test_shield_split_lists_include_m500_and_m1000_and_end_to_end_shield(tmp_pat
         res_mask=np.ones(len(uf_seq), dtype=np.bool_),
         sequence=np.asarray(uf_seq),
     )
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         wt_dir / "manifest.json",
         {
             "schema": "wt_backbones_3d_manifest_v1",

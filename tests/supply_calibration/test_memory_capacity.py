@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -42,7 +43,7 @@ from src.infosd.memory_capacity import (
     train_memory_capacity_run,
 )
 from src.infosd.memory_capacity.analysis import summarize_memory_capacity_campaign
-from src.infosd.core.io_utils import write_json_with_sha256
+from src.infosd.core.io import write_json_with_sha256
 
 CAMPAIGN_SCRIPT = REPO_ROOT / "scripts/supply_calibration/run_memory_capacity_campaign.py"
 ANALYSE_SCRIPT = REPO_ROOT / "scripts/supply_calibration/analyse_memory_capacity.py"
@@ -561,7 +562,10 @@ def test_cli_dry_run_and_forbidden_infra_hygiene(tmp_path: Path) -> None:
         e_50_true=10.0,
     )
     bad_doc["leaked_host"] = "plm-train-worker-0"
-    write_json_with_sha256(bad_dir / "bad.json", bad_doc)
+    # The writer refuses this payload, so seal it by hand to exercise the reader-side guard.
+    bad_bytes = (json.dumps(bad_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    (bad_dir / "bad.json").write_bytes(bad_bytes)
+    (bad_dir / "bad.json.sha256").write_text(f"{hashlib.sha256(bad_bytes).hexdigest()}  bad.json\n", encoding="utf-8")
     bad_out = tmp_path / "should_not_exist.json"
     with pytest.raises(ValueError, match="forbidden"):
         summarize_memory_capacity_campaign(bad_dir, out_path=bad_out)

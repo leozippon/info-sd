@@ -45,7 +45,7 @@ class _InfoSDJsonLoader:
     def dump(obj, fp, *a, **kw):
         return _raw_json.dump(obj, fp, *a, **kw)
 json = _InfoSDJsonLoader()
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.panmodal_arena.evaluation import extract_e_gen_and_window, fit_hill_saturation_curve  # noqa: E402
 from src.infosd.panmodal_arena.spec import (  # noqa: E402
     ACTIVE_ISD_CANDIDATE_FAMILIES,
@@ -58,7 +58,7 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
 )
 from src.infosd.provenance import collect_runtime_provenance  # noqa: E402
 from src.infosd.pure_sequence_flagship.calibration import fit_superfamily_demand_and_extrapolate  # noqa: E402
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256, sha256_file  # noqa: E402
+from src.infosd.supply_demand.corpus import sha256_file  # noqa: E402
 
 SAT3600_MIN_EPOCHS: int = 3600
 EQ3_E_MEM_SOURCE_POOL: str = "pure_random_sat3600"
@@ -722,7 +722,7 @@ def main(argv: list[str] | None = None) -> int:
 
     receipts = load_verified_arena_receipts(runs_dir)
     summary = summarize_arena_receipts(receipts, include_pruned_round1=args.include_pruned_round1)
-    atomic_write_json_with_sha256(dest, summary)
+    write_json_with_sha256(dest, summary)
     print(
         f"[panmodal-arena] Summarized {len(receipts)} receipts into {dest} "
         f"(per-track entries={len(summary['overall_leaderboard'])})",

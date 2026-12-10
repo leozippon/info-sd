@@ -34,9 +34,8 @@ from src.infosd.multimodal.spec import (  # noqa: E402
     default_struct_drop_prob_for_mode,
     format_multimodal_run_id,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.multimodal.training import is_multimodal_run_completed  # noqa: E402
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256  # noqa: E402
 
 P2_MANIFEST_SCHEMA = "multimodal_3d_p2_manifest_v1"
 CANONICAL_MODES: tuple[str, ...] = ("pure_seq", "struct_cond", "joint_to_seq")
@@ -332,8 +331,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_comp = out_dir / "p2_mm_completion_manifest.json"
     p_sdrop = out_dir / "p2_mm_struct_dropout_manifest.json"
-    atomic_write_json_with_sha256(p_comp, comp)
-    atomic_write_json_with_sha256(p_sdrop, sdrop)
+    write_json_with_sha256(p_comp, comp)
+    write_json_with_sha256(p_sdrop, sdrop)
     print(
         f"[p2-manifests] Wrote {p_comp.name} ({comp['n_runs']} runs: {comp['n_runs_by_scale']}) "
         f"and {p_sdrop.name} ({sdrop['n_runs']} runs)",

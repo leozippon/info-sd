@@ -33,7 +33,8 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 
 from src.infosd.core.amino_acids import AA20
-from src.infosd.open_model_audit.cohort import AuditSequenceRecord, atomic_write_json_with_sha256
+from src.infosd.open_model_audit.cohort import AuditSequenceRecord
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.open_model_audit.evaluators import (
     CausalAROpenEvaluator,
     MaskedLMOpenEvaluator,
@@ -992,7 +993,7 @@ def test_open_model_audit_wave1_to_wave2_seq_ref_multi_gpu_dispatch(
                 "seq_ref_received": seq_ref_used,
                 "wall_seconds": 0.1,
             }
-            atomic_write_json_with_sha256(out_dir / f"audit_{slug}.json", rep)
+            write_json_with_sha256(out_dir / f"audit_{slug}.json", rep)
         return [{"job_index": i, "returncode": 0} for i in range(len(jobs))]
 
     monkeypatch.setattr(open_audit_cli, "run_multi_gpu_job_queue", _fake_queue)
@@ -1145,7 +1146,7 @@ def test_s1_multihop_s2_1_and_s2_3_multi_gpu_shard_merging(
         (s21_ckpts / f"p2_mdiv_m{m}_ar_final.pt").write_bytes(b"stub")
     holdout_dir = tmp_path / "holdout"
     holdout_dir.mkdir()
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         holdout_dir / "true_unseen_fold_audit_manifest.json",
         {"bundle_sha256": "deadbeef" * 8},
     )
@@ -1158,7 +1159,7 @@ def test_s1_multihop_s2_1_and_s2_3_multi_gpu_shard_merging(
             shard_out = Path(cmd[cmd.index("--out-eval-json") + 1])
             n_sh = int(cmd[cmd.index("--num-shards") + 1])
             runs = [{"run_id": ckpt_names[k]} for k in range(s_idx, len(ckpt_names), n_sh)]
-            atomic_write_json_with_sha256(shard_out, {"runs": runs})
+            write_json_with_sha256(shard_out, {"runs": runs})
         return [{"job_index": i, "returncode": 0} for i in range(len(jobs))]
 
     monkeypatch.setattr(s2_1_true_uf_cli, "run_multi_gpu_job_queue", _fake_s21_queue)
@@ -1183,7 +1184,7 @@ def test_s1_multihop_s2_1_and_s2_3_multi_gpu_shard_merging(
     s2b_dir.mkdir()
     m2k_dir.mkdir()
     eq_dir.mkdir()
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         eq_dir / "equal_backbone_splits_manifest.json",
         {"bundle_sha256": "cafebabe" * 8},
     )
@@ -1214,7 +1215,7 @@ def test_s1_multihop_s2_1_and_s2_3_multi_gpu_shard_merging(
                 for nm, is_ms in all_39[s_idx::n_sh]
                 if is_ms
             ]
-            atomic_write_json_with_sha256(
+            write_json_with_sha256(
                 shard_out,
                 {"final_models": f_rows, "m2000_milestones": m_rows},
             )

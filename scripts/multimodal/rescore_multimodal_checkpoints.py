@@ -52,9 +52,8 @@ from src.infosd.multimodal.spec import (  # noqa: E402
     canonicalize_mode,
     canonicalize_objective,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.multimodal.track_bits import evaluate_joint_to_seq_structure_track  # noqa: E402
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256  # noqa: E402
 from src.infosd.supply_demand.evaluation import (  # noqa: E402
     evaluate_proteingym_substitutions,
     evaluate_unseen_fold_contacts,
@@ -554,7 +553,7 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
             assert_no_forbidden_infra_strings(summary, label="rescore_summary")
-            atomic_write_json_with_sha256(out_dir / "rescore_summary.json", summary)
+            write_json_with_sha256(out_dir / "rescore_summary.json", summary)
             print(f"[rescore] Completed {len(rows)} checkpoints in {summary['total_wall_sec']:.1f}s", flush=True)
         return 0
 
@@ -607,7 +606,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             assert_no_forbidden_infra_strings(rec, label=f"rescore_{cp.stem}")
             if ctx.is_rank0:
-                atomic_write_json_with_sha256(out_dir / _rescore_output_filename(cp), rec)
+                write_json_with_sha256(out_dir / _rescore_output_filename(cp), rec)
             row = _compact_row(rec)
             rows.append(row)
             if ctx.is_rank0:
@@ -629,7 +628,7 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
             assert_no_forbidden_infra_strings(summary, label="rescore_summary")
-            atomic_write_json_with_sha256(out_dir / "rescore_summary.json", summary)
+            write_json_with_sha256(out_dir / "rescore_summary.json", summary)
             print(f"[rescore] Completed {len(rows)} checkpoints in {summary['total_wall_sec']:.1f}s", flush=True)
     finally:
         cleanup_standalone_eval_dist(owns_pg)

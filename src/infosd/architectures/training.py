@@ -23,7 +23,7 @@ from ..memory_capacity.optimizers import (
     MuonWithAdamW,
     set_optimizer_lr,
 )
-from ..supply_demand.corpus import Stage2Bundle, atomic_write_json_with_sha256, sha256_file
+from ..supply_demand.corpus import Stage2Bundle, sha256_file
 from ..supply_demand.objectives import (
     PackedSequenceStore,
     compute_objective_loss,
@@ -53,7 +53,7 @@ from .evaluation import (
     load_synthetic_pool_slice,
 )
 from .spec import INPUT_VOCAB_SIZE, LN2, OPTIMIZERS, VOCAB_AA, ArchitectureRunSpec, objective_display_name
-from ..core.io import assert_no_forbidden_infra_strings
+from ..core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 
 ARCH_RUN_RECEIPT_SCHEMA = "architecture_suite_run"
 ARCH_CHECKPOINT_SCHEMA = "architecture_suite_ckpt"
@@ -798,7 +798,7 @@ def execute_architecture_run(
                 "final_eval": final_eval,
             }
             assert_no_forbidden_infra_strings(receipt, label=run_spec.run_id)
-            atomic_write_json_with_sha256(runs_dir / f"{run_spec.run_id}.json", receipt)
+            write_json_with_sha256(runs_dir / f"{run_spec.run_id}.json", receipt)
             if latest_ckpt_path.is_file():
                 latest_ckpt_path.unlink(missing_ok=True)
 

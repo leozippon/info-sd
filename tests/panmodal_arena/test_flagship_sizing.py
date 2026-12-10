@@ -63,7 +63,7 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
     CHAMPION_ISD_CANDIDATE_FAMILIES,
     LOG2_20,
 )
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256  # noqa: E402
+from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 from src.infosd.supply_demand.heartbeat_watchdog import (  # noqa: E402
     main as heartbeat_watchdog_cli,
 )
@@ -299,7 +299,7 @@ def test_direct_m_full_resolution_and_dual_track_index_family_stamping(tmp_path:
     cm_p = comp_dir / "shard_manifest.json"
     cm_doc = json.loads(cm_p.read_text(encoding="utf-8"))
     cm_doc["corpus_track"] = CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT
-    atomic_write_json_with_sha256(cm_p, cm_doc)
+    write_json_with_sha256(cm_p, cm_doc)
 
     # 1) Raw library index (without pre-stamped composition count) -> resolves via exact_megacorpus_family_id_union
     raw_ta_doc = build_track_a_zero_leakage_index(mega_root, verify_binary_sha256=True)

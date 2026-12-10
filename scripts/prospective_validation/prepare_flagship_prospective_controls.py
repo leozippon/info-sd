@@ -33,9 +33,7 @@ from src.infosd.prospective_validation.flagship_adjacent_controls import (  # no
     freeze_flagship_sizing_predictions,
     verify_flagship_freeze_committed,
 )
-from src.infosd.prospective_validation.geom_intervention import (  # noqa: E402
-    write_canonical_infosd_json_with_sha256,
-)
+from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 
 DEFAULT_CONTROLS_ROOT = Path("results/prospective_validation/flagship_controls")
 
@@ -196,7 +194,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             rec_map,
             comparison_realized_tokens=args.comparison_realized_tokens,
         )
-        write_canonical_infosd_json_with_sha256(args.output_json, audit)
+        write_json_with_sha256(args.output_json, audit)
         print(
             f"[audit-controls] checks={audit['hypothesis_checks']} -> {args.output_json}",
             flush=True,

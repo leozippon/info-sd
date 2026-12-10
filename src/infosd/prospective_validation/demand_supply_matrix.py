@@ -68,8 +68,8 @@ from ..architectures.spec import (
     VOCAB_AA,
     slugify_token,
 )
-from ..core.io import assert_no_forbidden_infra_strings
-from ..core.notation import load_infosd_json, stamp_infosd_primary_keys
+from ..core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
+from ..core.notation import load_infosd_json
 from ..distributed_eval import (
     all_reduce_sum_f64,
     build_canonical_batches,
@@ -376,27 +376,6 @@ _SCALE_SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([kmb])?$")
 
 def _now_utc() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def atomic_write_canonical_infosd_json(path: Path, payload: Any) -> str:
-    """Atomically write JSON with strictly canonical InfoSD symbols and a `.sha256` sidecar."""
-    if isinstance(payload, Mapping) and "specs" not in payload:
-        payload = stamp_infosd_primary_keys(payload)
-    assert_no_forbidden_infra_strings(payload, label=path.name)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    digest = sha256_file(path)
-    path.with_name(f"{path.name}.sha256").write_text(f"{digest}  {path.name}\n", encoding="utf-8")
-    return digest
 
 
 def resolve_git_head_commit(cwd: Path | str | None = None) -> str:
@@ -2224,7 +2203,7 @@ def build_fixed_d_demand_bundles(
 
         # Persist exact active superfamily list for strict nesting audits
         sf_list_path = splits_dir / f"superfamilies_M{m_tier}.json"
-        atomic_write_canonical_infosd_json(
+        write_json_with_sha256(
             sf_list_path,
             {
                 "m_superfamilies": int(m_tier),
@@ -2331,7 +2310,7 @@ def build_fixed_d_demand_bundles(
         "eval_unseen_fold": unf_summary,
         "tiers": tier_manifests,
     }
-    atomic_write_canonical_infosd_json(out_dir / "bundle_manifest.json", manifest)
+    write_json_with_sha256(out_dir / "bundle_manifest.json", manifest)
     return manifest
 
 
@@ -2928,7 +2907,7 @@ def evaluate_logits_at_fixed_temperature(
     red = all_reduce_sum_f64([local_nll, local_w_sum], device=device, is_distributed=is_distributed)
     tot_nll, tot_w = float(red[0]), float(red[1])
     if tot_w <= 0.0:
-        return float("nan")
+        raise ValueError("No scored positions: L(T) is undefined on an empty evaluation split")
     return float((tot_nll / tot_w) / LN2)
 
 
@@ -3286,7 +3265,7 @@ def execute_prospective_run(
                 mode="bpe4096" if int(run_spec.bpe_vocab_size) == 4096 else "bpe1024",
                 seed=int(run_spec.seed),
             )
-            atomic_write_canonical_infosd_json(tok_cache_path, tok_built.to_dict())
+            write_json_with_sha256(tok_cache_path, tok_built.to_dict())
         if ctx.is_distributed:
             dist.barrier()
         tokenizer = NaturalProteinTokenizer.from_dict(
@@ -3436,7 +3415,7 @@ def execute_prospective_run(
             "world_size": int(ctx.world_size),
             "updated_at_utc": _now_utc(),
         }
-        atomic_write_canonical_infosd_json(live_json_path, live_payload)
+        write_json_with_sha256(live_json_path, live_payload)
 
     def _save_latest_ckpt(ep: int, ms_idx: int) -> None:
         if ctx.rank == 0:
@@ -3701,7 +3680,7 @@ def execute_prospective_run(
         if lease_manager is not None and active_lease is not None:
             if not lease_manager.verify_ownership(active_lease):
                 raise RuntimeError(f"Lost lease ownership before publishing {run_spec.run_id}")
-        atomic_write_canonical_infosd_json(receipt_json_path, receipt)
+        write_json_with_sha256(receipt_json_path, receipt)
         _write_live(cur_epoch, 0)
     if ctx.is_distributed:
         dist.barrier()
@@ -4195,7 +4174,7 @@ def calibrate_pure_random_supply(
                     mode="bpe4096" if int(bpe_vocab_size) == 4096 else "bpe1024",
                     seed=int(seed),
                 )
-                atomic_write_canonical_infosd_json(tok_path, built_tok.to_dict())
+                write_json_with_sha256(tok_path, built_tok.to_dict())
             if ctx.is_distributed:
                 dist.barrier()
             rand_tokenizer = NaturalProteinTokenizer.from_dict(
@@ -4559,7 +4538,7 @@ def calibrate_pure_random_supply(
         rec["provisional_supply"] = supply_constants_from_trajectories({cid: rec})
         per_config_results[cid] = rec
         if ctx.rank == 0:
-            atomic_write_canonical_infosd_json(cfg_cache_json, per_config_results[cid])
+            write_json_with_sha256(cfg_cache_json, per_config_results[cid])
             ckpt_path.unlink(missing_ok=True)
         if ctx.is_distributed:
             dist.barrier()
@@ -4590,7 +4569,7 @@ def calibrate_pure_random_supply(
         summary["supply_ordering_verified"] = bool(c_final[CONFIG_A_ID] > c_final[CONFIG_B_ID] > c_final[c_key] > 0.0)
 
     if ctx.rank == 0:
-        atomic_write_canonical_infosd_json(out_root / "random_supply_calibration.json", summary)
+        write_json_with_sha256(out_root / "random_supply_calibration.json", summary)
     if ctx.is_distributed:
         dist.barrier()
     return summary
@@ -5405,7 +5384,7 @@ def queue_demand_calibration_specs(
         "n_specs": len(specs),
         "specs": [sp.to_dict() for sp in specs],
     }
-    atomic_write_canonical_infosd_json(Path(queue_json).resolve(), payload)
+    write_json_with_sha256(Path(queue_json).resolve(), payload)
     return payload
 
 
@@ -5730,7 +5709,7 @@ def freeze_demand_predictions(
             "global": design["global"],
             "canonical_world_size": CANONICAL_TRAINING_WORLD_SIZE,
         }
-    atomic_write_canonical_infosd_json(out_path, payload)
+    write_json_with_sha256(out_path, payload)
     return payload
 
 
@@ -5773,7 +5752,7 @@ def queue_demand_blind_specs(
         "n_specs": len(specs),
         "specs": [sp.to_dict() for sp in specs],
     }
-    atomic_write_canonical_infosd_json(Path(queue_json).resolve(), payload)
+    write_json_with_sha256(Path(queue_json).resolve(), payload)
     return payload
 
 
@@ -5896,7 +5875,7 @@ def evaluate_demand_blind(
         "blind_realized_training": realized,
         "blind_cells": {str(m): blind_cells[m] for m in bld_m},
     }
-    atomic_write_canonical_infosd_json(Path(output_receipt_json).resolve(), receipt)
+    write_json_with_sha256(Path(output_receipt_json).resolve(), receipt)
     return receipt
 
 
@@ -6115,7 +6094,7 @@ def freeze_supply_predictions(
             "canonical_world_size": int(demand["blind_design"]["canonical_world_size"]),
         },
     }
-    atomic_write_canonical_infosd_json(out_path, payload)
+    write_json_with_sha256(out_path, payload)
     return payload
 
 
@@ -6156,7 +6135,7 @@ def queue_supply_blind_specs(
         "n_specs": len(specs),
         "specs": [sp.to_dict() for sp in specs],
     }
-    atomic_write_canonical_infosd_json(Path(queue_json).resolve(), payload)
+    write_json_with_sha256(Path(queue_json).resolve(), payload)
     return payload
 
 
@@ -6308,7 +6287,7 @@ def evaluate_supply_collapse(
         "blind_receipts": all_digests,
         "blind_realized_training": all_realized,
     }
-    atomic_write_canonical_infosd_json(Path(output_receipt_json).resolve(), receipt)
+    write_json_with_sha256(Path(output_receipt_json).resolve(), receipt)
     return receipt
 
 
@@ -6372,7 +6351,6 @@ __all__ = [
     "ProspectiveRunSpec",
     "ProspectiveSequenceModel",
     "assess_supply_convergence",
-    "atomic_write_canonical_infosd_json",
     "bootstrap_threshold_capacities",
     "build_exp1_controlled_bundles",
     "build_fixed_d_demand_bundles",

@@ -15,9 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
-import tempfile
 import time
 import traceback
 from typing import Any
@@ -28,7 +26,7 @@ from torch import nn
 
 from ..architectures.backbone import ArchitectureTransformer
 from ..architectures.spec import INPUT_VOCAB_SIZE
-from ..core.io import assert_no_forbidden_infra_strings
+from ..core.io import write_json_with_sha256
 from ..distributed_eval import EvalDistContext, broadcast_object_from_rank0
 from ..provenance import canonical_config_snapshot_and_sha256
 from ..supply_demand.corpus import Stage2Bundle, sha256_file
@@ -263,27 +261,6 @@ class PanModalSequenceAdapter(ArchitectureTransformer):
 # --------------------------------------------------------------------------- #
 # Receipts and stage orchestration
 # --------------------------------------------------------------------------- #
-
-
-def write_json_with_sha256(path: Path, payload: Mapping[str, Any]) -> str:
-    """Atomically write `payload` exactly as given (canonical keys, no legacy aliases) plus a `.sha256` sidecar.
-
-    `supply_demand.corpus.atomic_write_json_with_sha256` re-adds legacy alias keys, which new emitters must not do.
-    """
-    assert_no_forbidden_infra_strings(payload, label=path.name)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, sort_keys=True, allow_nan=False)
-            fh.write("\n")
-        os.replace(tmp_name, path)
-    except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
-    digest = sha256_file(path)
-    path.with_name(f"{path.name}.sha256").write_text(f"{digest}  {path.name}\n", encoding="utf-8")
-    return digest
 
 
 def json_safe(obj: Any) -> Any:
@@ -553,5 +530,4 @@ __all__ = [
     "summarize_tier_record",
     "tier_in_loop_deltas",
     "verified_file_sha256",
-    "write_json_with_sha256",
 ]

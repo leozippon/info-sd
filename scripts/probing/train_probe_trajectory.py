@@ -28,7 +28,8 @@ from src.infosd.probing.extractor import (
     load_stage2_checkpoint,
     paradigm_display_name,
 )
-from src.infosd.supply_demand.corpus import Stage2Bundle, atomic_write_json_with_sha256
+from src.infosd.supply_demand.corpus import Stage2Bundle
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.supply_demand.model import (
     VariableLengthProteinTransformer,
     count_model_parameters,
@@ -401,7 +402,7 @@ def train_probe_trajectory(
             "wall_time_sec": float(prior_wall + (time.perf_counter() - t0)),
         }
         manifest_path = out_root / f"{run_id}_trajectory_manifest.json"
-        atomic_write_json_with_sha256(manifest_path, manifest)
+        write_json_with_sha256(manifest_path, manifest)
         return manifest
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_tf32_mm
@@ -462,10 +463,10 @@ def main(argv: list[str] | None = None) -> int:
                 preloaded_contacts=ct_data,
                 preloaded_unseen_fold_store=unseen_store,
             )
-            atomic_write_json_with_sha256(per_ckpt_dir / f"{cp.stem}.probe.json", doc)
+            write_json_with_sha256(per_ckpt_dir / f"{cp.stem}.probe.json", doc)
             docs.append(doc)
         summary = aggregate_probe_results(docs)
-        atomic_write_json_with_sha256(probes_out / "probe_summary.json", summary)
+        write_json_with_sha256(probes_out / "probe_summary.json", summary)
         print(
             f"[train_probe_trajectory] probed {summary['n_checkpoints']} snapshots -> "
             f"{probes_out / 'probe_summary.json'}",

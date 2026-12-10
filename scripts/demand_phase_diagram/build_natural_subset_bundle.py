@@ -30,7 +30,6 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     AnnotatedSequence,
     _now_utc,
     atomic_write_gzip_json,
-    atomic_write_json_with_sha256,
     build_controlled_natural_splits,
     cath_topology_of,
     extract_uniref50_cath_table,
@@ -43,6 +42,7 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     save_packed_split_npz,
     seq_sha256,
 )
+from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -459,7 +459,7 @@ def main() -> None:
         "bundle_size_mb": round(float(total_bytes) / (1024.0 * 1024.0), 3),
         "build_wall_sec": round(time.perf_counter() - t0, 2),
     }
-    atomic_write_json_with_sha256(out_dir / "bundle_manifest.json", manifest)
+    write_json_with_sha256(out_dir / "bundle_manifest.json", manifest)
     print(
         f"[stage2-bundle] Complete! Bundle at {out_dir} ({manifest['bundle_size_mb']} MB, "
         f"{manifest['build_wall_sec']}s)",

@@ -45,14 +45,13 @@ from src.infosd.multimodal_design.spec import (  # noqa: E402
     choose_milestone_epochs,
     slugify_token,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.multimodal_design.training import (  # noqa: E402
     S1_RECEIPT_SCHEMA,
     execute_s1_multimodal_run,
     is_design_run_completed,
 )
 from src.infosd.core.notation import normalize_infosd_record  # noqa: E402
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256  # noqa: E402
 from src.infosd.supply_demand.training import (  # noqa: E402
     PREEMPT_EXIT_CODE,
     SharedLeaseManager,
@@ -488,7 +487,7 @@ def write_queue_manifest(path: Path, suite_id: str, specs: list[S1MultimodalRunS
         "runs": [s.to_dict() for s in specs],
     }
     assert_no_forbidden_infra_strings(payload, label=path.name)
-    return atomic_write_json_with_sha256(path, payload)
+    return write_json_with_sha256(path, payload)
 
 
 def generate_all_s1_queues(canonical_root: Path, *, seed: int = 20261129) -> dict[str, Any]:
@@ -921,7 +920,7 @@ def summarize_s1_runs_dir(
         payload["paired_endpoint_contrasts"] = paired_s12
     payload["runs"] = rows
     assert_no_forbidden_infra_strings(payload, label=out_json.name)
-    atomic_write_json_with_sha256(out_json, payload)
+    write_json_with_sha256(out_json, payload)
     return payload
 
 

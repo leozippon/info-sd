@@ -384,7 +384,7 @@ def test_stage3_flagship_7pillar_endgame_and_provenance_ledger(tmp_path: Path, m
     import sys
     from scripts.pure_sequence_flagship import evaluate_pure_sequence_flagship as eg
     from src.infosd.core.io import assert_no_forbidden_infra_strings
-    from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256
+    from src.infosd.core.io import write_json_with_sha256
 
     bundle_dir = REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_expanded_bundle"
     if not (bundle_dir / "bundle_manifest.json").is_file():
@@ -423,7 +423,7 @@ def test_stage3_flagship_7pillar_endgame_and_provenance_ledger(tmp_path: Path, m
     from src.infosd.supply_demand.corpus import sha256_file
 
     receipt_path = tmp_path / f"{spec.run_id}.json"
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         receipt_path,
         {
             "schema": "s3_4_nextgen_run_receipt",

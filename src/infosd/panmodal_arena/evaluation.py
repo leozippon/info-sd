@@ -1338,7 +1338,7 @@ def evaluate_synthetic_probes_contacts_and_flow_ddp(
             flow_summary = {
                 "flow_pairwise_dist_r2": float(np.mean(r2_vals)) if r2_vals else 0.0,
                 "flow_pairwise_dist_pearson_r": float(np.mean(r_vals)) if r_vals else 0.0,
-                "flow_kabsch_rmsd_angstrom": float(np.mean(rmsd_vals)) if rmsd_vals else float("nan"),
+                "flow_kabsch_rmsd_angstrom": float(np.mean(rmsd_vals)) if rmsd_vals else None,
             }
 
     return {

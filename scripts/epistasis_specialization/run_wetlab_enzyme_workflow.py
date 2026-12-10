@@ -34,12 +34,9 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
     build_toy_arena_spec,
     solve_arena_scale,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.provenance import collect_runtime_provenance  # noqa: E402
-from src.infosd.supply_demand.corpus import (  # noqa: E402
-    atomic_write_json_with_sha256,
-    parse_pdb_cb_coords,
-)
+from src.infosd.supply_demand.corpus import parse_pdb_cb_coords  # noqa: E402
 
 WETLAB_WORKFLOW_RECEIPT_SCHEMA = "wetlab_enzyme_round1_to_high_order_receipt"
 
@@ -166,7 +163,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     assert_no_forbidden_infra_strings(payload, label="wetlab_workflow_receipt")
-    atomic_write_json_with_sha256(args.out_json, payload)
+    write_json_with_sha256(args.out_json, payload)
     return 0
 
 

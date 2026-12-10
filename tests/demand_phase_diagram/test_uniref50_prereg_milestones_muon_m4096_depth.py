@@ -41,12 +41,8 @@ from scripts.demand_phase_diagram.build_uniref50_large_bundle import (
 from scripts.demand_phase_diagram.generate_preregistered_demand_forecast import (
     main as prereg_main,
 )
-from src.infosd.supply_demand.corpus import (
-    BUNDLE_SCHEMA,
-    AnnotatedSequence,
-    atomic_write_json_with_sha256,
-    save_packed_split_npz,
-)
+from src.infosd.supply_demand.corpus import BUNDLE_SCHEMA, AnnotatedSequence, save_packed_split_npz
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.supply_demand.spec import AA20, Stage2RunSpec
 from src.infosd.supply_demand.training import execute_stage2_run
 
@@ -94,7 +90,7 @@ def _make_mini_stage2_bundle(root: Path, seed: int = 7) -> Path:
         },
         "benchmarks": {},
     }
-    atomic_write_json_with_sha256(root / "bundle_manifest.json", manifest)
+    write_json_with_sha256(root / "bundle_manifest.json", manifest)
     return root
 
 

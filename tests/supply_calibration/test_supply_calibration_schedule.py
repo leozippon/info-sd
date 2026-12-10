@@ -55,7 +55,7 @@ from src.infosd.memory_capacity.analysis import (
     fit_delayed_hill_exposure_curve,
     summarize_memory_capacity_campaign,
 )
-from src.infosd.core.io_utils import write_json_with_sha256
+from src.infosd.core.io import write_json_with_sha256
 
 SPOT_WORKER_SCRIPT = REPO_ROOT / "scripts/supply_calibration/run_supply_calibration_spot_worker.py"
 

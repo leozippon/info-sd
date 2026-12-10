@@ -22,9 +22,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256  # noqa: E402
 from src.infosd.supply_demand.spec import Stage2RunSpec  # noqa: E402
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 
 S2LG_P2_MANIFEST_SCHEMA = "stage2_p2_s2lg_completion_and_muon_manifest_v1"
 DEFAULT_BUNDLE_DIR = Path("/Data/lzp/plm-capability-boundaries/output/stage2_large_25m")
@@ -210,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     assert_no_forbidden_infra_strings(payload, label=args.out.name)
     json.dumps(payload, sort_keys=True, allow_nan=False)
-    digest = atomic_write_json_with_sha256(args.out, payload)
+    digest = write_json_with_sha256(args.out, payload)
     print(
         f"[p2-s2lg-manifest] Wrote {len(runs)} runs "
         f"(completion={payload['n_adamw_completion_runs']}, muon={payload['n_muon_runs']}) "

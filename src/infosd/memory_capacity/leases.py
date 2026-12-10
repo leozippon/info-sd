@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from ..core.io import sha256_file, assert_no_forbidden_infra_strings
+from ..core.io import assert_no_forbidden_infra_strings, sha256_file, write_json
 from .spec import RunSpec
 
 LEASE_SCHEMA = "plm_parametric_capacity_lease_v1"
@@ -75,25 +75,6 @@ def load_run_manifest(manifest_path: Path | str) -> list[RunSpec]:
         seen.add(spec.run_id)
         specs.append(spec)
     return specs
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    assert_no_forbidden_infra_strings(payload, label=path.name)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = (json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}")
-    try:
-        with tmp.open("wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
 
 
 def _create_exclusive_json(path: Path, payload: dict[str, Any]) -> bool:
@@ -277,7 +258,7 @@ class SharedFSLeaseManager:
                 lease_ttl_sec=self.lease_ttl_sec,
                 path=path,
             )
-            _atomic_write_json(path, stolen.to_dict())
+            write_json(path, stolen.to_dict())
             return stolen
         finally:
             self._release_steal_lock(run_id)
@@ -308,7 +289,7 @@ class SharedFSLeaseManager:
         updated = dict(existing)
         updated["heartbeat_epoch_sec"] = now
         updated["lease_ttl_sec"] = float(self.lease_ttl_sec)
-        _atomic_write_json(lease.path, updated)
+        write_json(lease.path, updated)
         return True
 
     def release(self, lease: LeaseRecord) -> bool:

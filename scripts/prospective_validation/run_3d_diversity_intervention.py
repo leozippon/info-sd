@@ -46,8 +46,8 @@ from src.infosd.prospective_validation.geom_intervention import (  # noqa: E402
     run_structure_diversity_arm,
     structure_arm_run_key,
     summarize_structure_diversity_intervention,
-    write_canonical_infosd_json_with_sha256,
 )
+from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 from src.infosd.supply_demand.corpus import sha256_file  # noqa: E402
 from src.infosd.supply_demand.training import setup_distributed  # noqa: E402
 
@@ -342,7 +342,7 @@ def _cmd_summarize(args: argparse.Namespace) -> int:
 
     fracs = [float(x.strip()) for x in str(args.threshold_fractions).split(",") if x.strip()]
     summary = summarize_structure_diversity_intervention(receipts, threshold_fractions=fracs)
-    write_canonical_infosd_json_with_sha256(out_json, summary)
+    write_json_with_sha256(out_json, summary)
     print(
         f"[structure-diversity-summarize] Summarized {summary['n_arms_summarized']} arms -> {out_json}",
         flush=True,

@@ -81,7 +81,6 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     CATH_H_RE,
     THREE_TO_ONE,
     AnnotatedSequence,
-    atomic_write_json_with_sha256,
     cath_topology_of,
     load_packed_split_npz,
     seq_sha256,
@@ -89,7 +88,7 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
 )
 from src.infosd.supply_demand.objectives import PackedSequenceStore  # noqa: E402
 from src.infosd.supply_demand.spec import AA20, AA_TO_ID  # noqa: E402
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 
 PANMODAL_CORPUS_SCHEMA = "panmodal_zero_leakage_corpus_bundle"
 PANMODAL_AUDIT_SCHEMA = "panmodal_zero_leakage_audit_receipt"
@@ -1923,7 +1922,7 @@ def write_memmap_packed_sequence_store(
             "lengths": {"file": "lengths.npy", "sha256": sha256_file(lengths_path)},
         },
     }
-    atomic_write_json_with_sha256(memmap_dir / "store_manifest.json", meta)
+    write_json_with_sha256(memmap_dir / "store_manifest.json", meta)
     return meta
 
 
@@ -3704,7 +3703,7 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
         "arms": arms_manifest,
         "benchmarks": s34_manifest.get("benchmarks", {}),
     }
-    manifest_sha = atomic_write_json_with_sha256(out_dir / "bundle_manifest.json", bundle_manifest)
+    manifest_sha = write_json_with_sha256(out_dir / "bundle_manifest.json", bundle_manifest)
 
     audit_receipt = {
         "schema": PANMODAL_AUDIT_SCHEMA,
@@ -3811,7 +3810,7 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
     }
     assert_no_forbidden_infra_strings(bundle_manifest, label="bundle_manifest.json")
     assert_no_forbidden_infra_strings(audit_receipt, label="decontamination_audit_receipt.json")
-    audit_sha = atomic_write_json_with_sha256(out_dir / "decontamination_audit_receipt.json", audit_receipt)
+    audit_sha = write_json_with_sha256(out_dir / "decontamination_audit_receipt.json", audit_receipt)
 
     shutil.rmtree(work_dir, ignore_errors=True)
     print(
@@ -3946,7 +3945,7 @@ def run_synthetic_smoke_test(base_dir: Path | None = None) -> dict[str, Any]:
             s34_dir / "splits/eval_unseen_fold.npz",
             [AnnotatedSequence(seq_id="UniRef50_U99999", sequence=unseen_seq, cath_h="9.90.90.10", cath_t="9.90.90.10"[:7])],
         )
-        atomic_write_json_with_sha256(
+        write_json_with_sha256(
             s34_dir / "bundle_manifest.json",
             {"schema": BUNDLE_SCHEMA, "unseen_fold_topologies": ["9.90.90"], "benchmarks": {}},
         )
@@ -4007,7 +4006,7 @@ def run_synthetic_smoke_test(base_dir: Path | None = None) -> dict[str, Any]:
             res_mask=np.ones(len(unseen_seq), dtype=np.bool_),
             sequence=np.asarray(unseen_seq),
         )
-        atomic_write_json_with_sha256(
+        write_json_with_sha256(
             wt_dir / "manifest.json",
             {
                 "schema": "wt_backbones_3d_manifest_v1",

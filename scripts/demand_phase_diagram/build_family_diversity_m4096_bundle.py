@@ -43,7 +43,6 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     _now_utc,
     _trim_records_to_token_budget,
     atomic_write_gzip_json,
-    atomic_write_json_with_sha256,
     cath_topology_of,
     iter_uniref50_fasta,
     load_single_cath_mapping_tsv,
@@ -54,7 +53,7 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     seq_sha256,
 )
 from src.infosd.supply_demand.spec import Stage2RunSpec, canonicalize_objective, slugify_token  # noqa: E402
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.core.notation import load_infosd_json  # noqa: E402
 
 M_DIVERSITY_ARMS: tuple[int, ...] = (64, 128, 256, 512, 1024, 2048, 4096)
@@ -728,7 +727,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.fit_runs_dir is not None:
         fit = fit_from_stage2_runs_dir(args.fit_runs_dir)
         out_fit = args.out_fit or (args.fit_runs_dir.parent / "family_diversity_scaling_fit.json")
-        digest = atomic_write_json_with_sha256(out_fit, fit)
+        digest = write_json_with_sha256(out_fit, fit)
         print(f"[m4096-fit] Wrote scaling fit -> {out_fit} (sha256={digest[:16]}...)", flush=True)
         return 0
 
@@ -924,7 +923,7 @@ def main(argv: list[str] | None = None) -> int:
         "benchmarks": benchmarks_manifest,
         "build_wall_sec": round(time.perf_counter() - t0, 2),
     }
-    atomic_write_json_with_sha256(out_dir / "bundle_manifest.json", bundle_manifest)
+    write_json_with_sha256(out_dir / "bundle_manifest.json", bundle_manifest)
 
     runs = build_family_diversity_run_manifest(
         arm_family_targets=arm_targets,
@@ -940,7 +939,7 @@ def main(argv: list[str] | None = None) -> int:
         "runs": [r.to_dict() for r in runs],
     }
     assert_no_forbidden_infra_strings(run_manifest, label="p2_m4096_manifest")
-    atomic_write_json_with_sha256(out_dir / "p2_m4096_manifest.json", run_manifest)
+    write_json_with_sha256(out_dir / "p2_m4096_manifest.json", run_manifest)
     print(
         f"[m4096] Complete at {out_dir}: {len(arms_manifest)} arms ({list(arms_manifest)}), "
         f"{len(splits['unseen_families'])} unseen Pfam families, {len(runs)} runs in "

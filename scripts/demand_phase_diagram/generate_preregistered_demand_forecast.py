@@ -18,10 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.supply_demand.corpus import (  # noqa: E402
-    atomic_write_json_with_sha256,
-    sha256_file,
-)
+from src.infosd.supply_demand.corpus import sha256_file  # noqa: E402
 from src.infosd.supply_demand.production_criteria import (  # noqa: E402
     DEFAULT_K_FAM_PROFILE_BITS,
     DEFAULT_K_UNIV_BITS,
@@ -34,7 +31,7 @@ from src.infosd.supply_demand.production_criteria import (  # noqa: E402
     load_calibrated_supply_profiles,
 )
 from src.infosd.supply_demand.spec import SCALE_SPECS, objective_display_name  # noqa: E402
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 
 PREREG_FORECAST_SCHEMA = "plm_preregistered_eq4b_uniref50_240m_forecast_v1"
 DEFAULT_STAGE1_SUMMARY = Path(
@@ -314,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
         stage1_summary_sha256=s1_sha,
     )
     json.dumps(payload, sort_keys=True, allow_nan=False)
-    digest = atomic_write_json_with_sha256(args.out, payload)
+    digest = write_json_with_sha256(args.out, payload)
     print(
         f"[eq4b-prereg] Sealed blind pre-registered forecast ({len(payload['predictions'])} cells) "
         f"-> {args.out} (sha256={digest[:16]}...)",

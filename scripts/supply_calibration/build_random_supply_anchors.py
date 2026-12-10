@@ -32,8 +32,7 @@ from src.infosd.memory_capacity.spec import (  # noqa: E402
     slugify_token,
     solve_sequence_count_for_entropy,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
-from src.infosd.core.io_utils import write_json_with_sha256  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 
 MANIFEST_SCHEMA = "plm_parametric_capacity_p2_stage1_anchors_v1"
 

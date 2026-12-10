@@ -34,7 +34,11 @@ if str(ROOT) not in sys.path:
 
 import torch  # noqa: E402
 
-from src.infosd.core.io import FORBIDDEN_INFRA_RE, assert_no_forbidden_infra_strings, sha256_file  # noqa: E402
+from src.infosd.core.io import (  # noqa: E402
+    FORBIDDEN_INFRA_RE,
+    sha256_file,
+    write_json_with_sha256,
+)
 from src.infosd.memory_capacity.analysis import summarize_memory_capacity_campaign  # noqa: E402
 from src.infosd.memory_capacity.spec import (  # noqa: E402
     LR_SCHEDULES,
@@ -49,7 +53,7 @@ from src.infosd.memory_capacity.training import (  # noqa: E402
     PREEMPTION_EXIT_CODE,
     execute_run,
 )
-from src.infosd.core.io_utils import load_json_file, write_json_with_sha256  # noqa: E402
+from src.infosd.core.io_utils import load_json_file  # noqa: E402
 
 VALID_TRACKS: tuple[str, ...] = (
     "primary",
@@ -67,11 +71,6 @@ def _utc_now() -> str:
 
 def _redact_infra(text: str) -> str:
     return FORBIDDEN_INFRA_RE.sub("<redacted-infra>", text)
-
-
-def _write_checked_json(path: Path, payload: dict[str, Any]) -> str:
-    assert_no_forbidden_infra_strings(payload, label=path.name)
-    return write_json_with_sha256(path, payload)
 
 
 def _is_run_complete(run_json: Path) -> bool:
@@ -368,7 +367,7 @@ def _run_orchestrator(args: argparse.Namespace, skip_existing: bool) -> int:
         "phase2_run_ids": [r.run_id for r in phase2_runs],
         "runs": [r.to_dict() for r in matched_runs],
     }
-    _write_checked_json(out_dir / "campaign_manifest.json", manifest_payload)
+    write_json_with_sha256(out_dir / "campaign_manifest.json", manifest_payload)
 
     total_pending = len(pending_runs)
     completed_so_far = 0

@@ -31,8 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256  # noqa: E402
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.synthetic_pool.hetero_benchmark import (  # noqa: E402
     HETERO_BENCHMARK_SCHEMA,
     HeteroBenchmarkConfig,
@@ -162,7 +161,7 @@ def run_build(args: argparse.Namespace) -> dict[str, Any]:
             "zero_leakage_audit": manifest["zero_leakage_audit"],
         }
         assert_no_forbidden_infra_strings(receipt, label="build_receipt_json")
-        atomic_write_json_with_sha256(Path(args.receipt_json), receipt)
+        write_json_with_sha256(Path(args.receipt_json), receipt)
 
     tr = manifest["splits"]["train"]
     uf = manifest["splits"]["eval_unseen_fold"]

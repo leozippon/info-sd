@@ -110,13 +110,8 @@ from src.infosd.pure_sequence_flagship import (  # noqa: E402
     compute_active_compute_equivalent_params,
     count_architecture_parameters,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
-from src.infosd.supply_demand.corpus import (  # noqa: E402
-    Stage2Bundle,
-    atomic_write_json_with_sha256,
-    seq_sha256,
-    sha256_file,
-)
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
+from src.infosd.supply_demand.corpus import Stage2Bundle, seq_sha256, sha256_file  # noqa: E402
 from src.infosd.supply_demand.evaluation import (  # noqa: E402
     _score_ar_sequences_nll_sum,
     evaluate_megascale_ddg,
@@ -2327,7 +2322,7 @@ def main() -> None:
                 if not reused_cached_final_eval:
                     existing_receipt["final_eval"] = nat_eval
                 assert_no_forbidden_infra_strings(existing_receipt, label="flagship_run_receipt")
-                atomic_write_json_with_sha256(args.run_receipt_json.resolve(), existing_receipt)
+                write_json_with_sha256(args.run_receipt_json.resolve(), existing_receipt)
 
             summary = _strip_private_arrays(
                 {
@@ -2380,7 +2375,7 @@ def main() -> None:
                 }
             )
             assert_no_forbidden_infra_strings(summary, label="s3_4_flagship_summary.json")
-            atomic_write_json_with_sha256(args.out_summary_json.resolve(), summary)
+            write_json_with_sha256(args.out_summary_json.resolve(), summary)
             print(
                 f"[s3.4-endgame] Wrote {args.out_summary_json} (+ .sha256) in {summary['eval_wall_sec']}s "
                 f"(world_size={ctx.world_size}) | "

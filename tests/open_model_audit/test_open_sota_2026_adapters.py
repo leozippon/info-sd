@@ -677,7 +677,7 @@ def test_stage_and_eval_cli_3track_7pillar_stage2_bundle(tmp_path: Path) -> None
     m_rep = rep["models"]["profluent-e1-150m"]
     assert set(m_rep["evaluated_modes"]) == {"pure_seq", "homolog_cond"}
     pure_tr = m_rep["tracks"]["pure_seq"]
-    assert np.isfinite(pure_tr["H_unseen_fold_cal"])
+    assert np.isfinite(pure_tr["H_f_cal"])
     assert np.isfinite(pure_tr["H_unseen_fold_mdm_cal"])
     assert np.isfinite(pure_tr["ddg_unseen_spearman"])
     assert np.isfinite(pure_tr["lr_contact_auroc"])

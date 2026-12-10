@@ -11,7 +11,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.core.io_utils import write_json_with_sha256
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.supply_demand.production_criteria import synthesize_production_criteria
 
 

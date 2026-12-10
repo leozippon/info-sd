@@ -29,9 +29,9 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     BUNDLE_SCHEMA,
     AnnotatedSequence,
     _now_utc,
-    atomic_write_json_with_sha256,
     save_packed_split_npz,
 )
+from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 from src.infosd.supply_demand.spec import LN2  # noqa: E402
 from src.infosd.open_model_audit.adapters.proteinmpnn_adapter import (  # noqa: E402
     MPNN_ALPHABET,
@@ -381,7 +381,7 @@ def main() -> None:
         "benchmarks": {},
         "build_wall_sec": round(time.perf_counter() - t0, 2),
     }
-    atomic_write_json_with_sha256(out_dir / "bundle_manifest.json", manifest)
+    write_json_with_sha256(out_dir / "bundle_manifest.json", manifest)
     print(f"[knob3] Complete at {out_dir} in {manifest['build_wall_sec']}s", flush=True)
 
 

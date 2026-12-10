@@ -4,11 +4,10 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Sequence
 
 import numpy as np
 
-from .io import sha256_file, write_json
 
 LN2 = math.log(2.0)
 
@@ -187,21 +186,6 @@ MODEL_MODALITY: dict[str, str] = {
     "saprot-1.3b": "protein_3di_aa",
     "esm3-1.4b": "protein_multimodal",
 }
-
-
-def write_json_with_sha256(path: Path, payload: Mapping[str, Any]) -> str:
-    """Atomically write JSON with canonical InfoSD primary keys (rejecting NaN/Inf) and a .sha256 file."""
-    from .notation import stamp_infosd_primary_keys
-
-    target = Path(path)
-    stamped = stamp_infosd_primary_keys(payload) if isinstance(payload, Mapping) else payload
-    write_json(target, stamped)
-    digest = sha256_file(target)
-    sidecar = target.with_name(target.name + ".sha256")
-    tmp = sidecar.with_name(f".{sidecar.name}.tmp")
-    tmp.write_text(f"{digest}  {target.name}\n", encoding="utf-8")
-    tmp.replace(sidecar)
-    return digest
 
 
 def load_json_file(path: Path) -> Any:

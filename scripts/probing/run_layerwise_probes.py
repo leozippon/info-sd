@@ -41,11 +41,8 @@ from src.infosd.probing.analysis import (
 )
 from src.infosd.probing.extractor import load_stage2_checkpoint
 from src.infosd.probing.probes import DEFAULT_RIDGE_LAMBDAS
-from src.infosd.supply_demand.corpus import (
-    Stage2Bundle,
-    atomic_write_json_with_sha256,
-    sha256_file,
-)
+from src.infosd.supply_demand.corpus import Stage2Bundle, sha256_file
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.supply_demand.objectives import PackedSequenceStore
 from src.infosd.core.notation import load_infosd_json
 
@@ -165,7 +162,7 @@ def _aggregate_directory(per_ckpt_dir: Path, summary_path: Path) -> dict[str, An
             if isinstance(doc, dict) and doc.get("schema") == PROBE_CHECKPOINT_SCHEMA:
                 docs.append(doc)
     summary = aggregate_probe_results(docs)
-    atomic_write_json_with_sha256(summary_path, summary)
+    write_json_with_sha256(summary_path, summary)
     return summary
 
 
@@ -338,7 +335,7 @@ def main(argv: list[str] | None = None) -> int:
             preloaded_contacts=contacts_data,
             preloaded_unseen_fold_store=unseen_store,
         )
-        atomic_write_json_with_sha256(out_json, doc)
+        write_json_with_sha256(out_json, doc)
 
         hl = doc.get("headlines") or {}
         ms_unf = hl.get("megascale_unseen_fold_natural_spearman") or {}

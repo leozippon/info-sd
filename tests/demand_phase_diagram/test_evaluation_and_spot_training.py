@@ -21,9 +21,9 @@ from src.infosd.supply_demand.corpus import (
     AnnotatedSequence,
     Stage2Bundle,
     atomic_write_gzip_json,
-    atomic_write_json_with_sha256,
     save_packed_split_npz,
 )
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.supply_demand.evaluation import (
     compute_categorical_jacobian_contact_map,
     compute_contact_metrics_for_domain,
@@ -143,7 +143,7 @@ def _make_tiny_bundle(bundle_dir: Path, *, n_train: int = 32, seed: int = 7) -> 
             cb[i] = [float(39 - i) * 3.8, 5.0, 0.0]
     cb_mask = np.ones(L_c, dtype=np.bool_)
     np.savez_compressed(bench_dir / "unseen_fold_contacts.npz", cb_DOM0=cb, mask_DOM0=cb_mask)
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         bench_dir / "unseen_fold_contacts_meta.json",
         {
             "schema": "stage2_unseen_fold_contacts",
@@ -162,7 +162,7 @@ def _make_tiny_bundle(bundle_dir: Path, *, n_train: int = 32, seed: int = 7) -> 
         },
     )
 
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         bundle_dir / "bundle_manifest.json",
         {
             "schema": BUNDLE_SCHEMA,

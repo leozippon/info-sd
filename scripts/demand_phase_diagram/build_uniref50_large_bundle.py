@@ -40,7 +40,6 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     AnnotatedSequence,
     _now_utc,
     atomic_write_gzip_json,
-    atomic_write_json_with_sha256,
     cath_topology_of,
     iter_uniref50_fasta,
     load_single_cath_mapping_tsv,
@@ -52,7 +51,7 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     seq_sha256,
 )
 from src.infosd.supply_demand.spec import Stage2RunSpec, slugify_token  # noqa: E402
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 
 UNIREF50_LARGE_MANIFEST_SCHEMA = "stage2_p2_uniref50_240m_manifest_v1"
 DEFAULT_MILESTONES: tuple[int, ...] = (1, 2, 5, 8, 10, 12, 15, 20, 25)
@@ -820,7 +819,7 @@ def main(argv: list[str] | None = None) -> int:
         "benchmarks": benchmarks_manifest,
         "build_wall_sec": round(time.perf_counter() - t0, 2),
     }
-    atomic_write_json_with_sha256(out_dir / "bundle_manifest.json", bundle_manifest)
+    write_json_with_sha256(out_dir / "bundle_manifest.json", bundle_manifest)
 
     runs = build_uniref50_large_run_manifest(
         arm_id=arm_id,
@@ -836,7 +835,7 @@ def main(argv: list[str] | None = None) -> int:
         "runs": [r.to_dict() for r in runs],
     }
     assert_no_forbidden_infra_strings(run_manifest, label="p2_uniref50_240m_manifest")
-    atomic_write_json_with_sha256(out_dir / "p2_uniref50_240m_manifest.json", run_manifest)
+    write_json_with_sha256(out_dir / "p2_uniref50_240m_manifest.json", run_manifest)
 
     print(
         f"[u50-240m] Built bundle at {out_dir}: train={tr_meta['n_sequences']:,} seqs "

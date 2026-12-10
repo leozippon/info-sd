@@ -52,11 +52,7 @@ from ..distributed_eval import (
     stripe_canonical_batches,
 )
 from ..probing.extractor import LoadedCheckpoint, load_stage2_checkpoint
-from .corpus import (
-    atomic_write_json_with_sha256,
-    load_packed_split_npz,
-    seq_sha256,
-)
+from .corpus import load_packed_split_npz, seq_sha256
 from .evaluation import NUM_EVAL_STRATA, _deterministic_valid_mask, evaluate_split_native
 from .objectives import (
     PackedSequenceStore,
@@ -84,7 +80,7 @@ from .spec import (
     objective_display_name,
     slugify_token,
 )
-from ..core.io import assert_no_forbidden_infra_strings
+from ..core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 
 GENERATION_EVAL_CHECKPOINT_SCHEMA = "controlled_generation_checkpoint_eval_v1"
 GENERATION_EVAL_CAMPAIGN_SCHEMA = "controlled_generation_campaign_summary_v1"
@@ -2300,7 +2296,7 @@ def evaluate_checkpoint_generation_pipeline(
                 merged_rows.append(dict(r))
 
         summary = summarize_checkpoint_generation_eval(merged_rows, context=ctx)
-        atomic_write_json_with_sha256(summary_json, summary)
+        write_json_with_sha256(summary_json, summary)
         summaries.append(summary)
 
     return summaries
@@ -2413,13 +2409,13 @@ def refresh_generation_eval_with_af3(
                 merged,
                 checkpoint_meta=prev_meta or None,
             )
-            atomic_write_json_with_sha256(prev_json, summary)
+            write_json_with_sha256(prev_json, summary)
             updated_summaries.append(summary)
     else:
         for jp in sorted(ckpts_out_dir.glob("*.gen_eval.json")):
             updated_summaries.append(json.loads(jp.read_text(encoding="utf-8")))
 
     campaign_summary = aggregate_generation_eval_campaign(updated_summaries)
-    atomic_write_json_with_sha256(out_dir / "generation_eval_summary.json", campaign_summary)
+    write_json_with_sha256(out_dir / "generation_eval_summary.json", campaign_summary)
     return campaign_summary
 

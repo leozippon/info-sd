@@ -42,7 +42,7 @@ from ..distributed_eval import (
     resolve_eval_dist_context,
     stripe_canonical_batches,
 )
-from ..open_model_audit.cohort import Paired3DRecord, atomic_write_json_with_sha256
+from ..open_model_audit.cohort import Paired3DRecord
 from ..open_model_audit.metrics import (
     DEFAULT_LOO_PROBES,
     DEFAULT_MDM_STRATA,
@@ -52,7 +52,7 @@ from ..open_model_audit.metrics import (
     deterministic_mdm_stratum_mask,
 )
 from ..supply_demand.objectives import prepare_ar_batch
-from ..core.io import assert_no_forbidden_infra_strings
+from ..core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 from .data import PackedMultimodalStore
 from .model import MultiTrackProteinTransformer
 from .spec import LN2, VOCAB_3DI
@@ -160,7 +160,7 @@ def save_codebook_histogram(
     }
     assert_no_forbidden_infra_strings(payload, label="codebook_histogram")
     out_path = Path(path)
-    atomic_write_json_with_sha256(out_path, payload)
+    write_json_with_sha256(out_path, payload)
     return out_path
 
 

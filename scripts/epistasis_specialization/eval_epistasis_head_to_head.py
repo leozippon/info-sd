@@ -58,13 +58,9 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
     slugify_token,
     solve_arena_scale,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.provenance import collect_runtime_provenance  # noqa: E402
-from src.infosd.supply_demand.corpus import (  # noqa: E402
-    Stage2Bundle,
-    atomic_write_json_with_sha256,
-    sha256_file,
-)
+from src.infosd.supply_demand.corpus import Stage2Bundle, sha256_file  # noqa: E402
 from src.infosd.supply_demand.objectives import (  # noqa: E402
     PackedSequenceStore,
     encode_aa_sequence,
@@ -509,7 +505,7 @@ def _evaluate_natural_multimutant_assays_ddp(
             "double_mutant_cycles": cycle_metrics,
         }
         if cache_file is not None:
-            atomic_write_json_with_sha256(
+            write_json_with_sha256(
                 cache_file,
                 {"cache_key": expected_cache_key, "a_idx": int(a_idx), "record": rec_out},
             )
@@ -742,7 +738,7 @@ def _evaluate_one_checkpoint(
             "wall_sec": round(time.perf_counter() - t0, 3),
         }
         if model_cache_dir is not None and ctx.rank == 0:
-            atomic_write_json_with_sha256(
+            write_json_with_sha256(
                 model_cache_dir / "model_eval_complete.json",
                 {"cache_key": cache_key, "result": result_het},
             )
@@ -785,7 +781,7 @@ def _evaluate_one_checkpoint(
         )
         ledgers_by_track[trk] = l_res
         if trk_cache is not None and ctx.rank == 0:
-            atomic_write_json_with_sha256(trk_cache, {"cache_key": cache_key, "ledger": l_res})
+            write_json_with_sha256(trk_cache, {"cache_key": cache_key, "ledger": l_res})
         if ctx.is_distributed:
             dist.barrier()
         p_epi = l_res.get("ledgers", {}).get("patch", {}).get("delta_h_epi", 0.0)
@@ -828,7 +824,7 @@ def _evaluate_one_checkpoint(
         "wall_sec": round(time.perf_counter() - t0, 3),
     }
     if model_cache_dir is not None and ctx.rank == 0:
-        atomic_write_json_with_sha256(
+        write_json_with_sha256(
             model_cache_dir / "model_eval_complete.json",
             {"cache_key": cache_key, "result": result_nat},
         )
@@ -948,7 +944,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if ctx.rank == 0:
             args.out_json.parent.mkdir(parents=True, exist_ok=True)
             assert_no_forbidden_infra_strings(payload, label="head_to_head_eval_receipt")
-            atomic_write_json_with_sha256(args.out_json, payload)
+            write_json_with_sha256(args.out_json, payload)
             _log_progress(f"Wrote verified receipt {args.out_json}", rank=0, rank0_only=True)
         if ctx.is_distributed:
             dist.barrier()

@@ -21,7 +21,8 @@ from src.infosd.distributed_eval import (  # noqa: E402
     resolve_visible_gpu_ids,
     run_multi_gpu_job_queue,
 )
-from src.infosd.open_model_audit.cohort import OpenAuditBundle, atomic_write_json_with_sha256  # noqa: E402
+from src.infosd.open_model_audit.cohort import OpenAuditBundle  # noqa: E402
+from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 from src.infosd.open_model_audit.evaluators import (  # noqa: E402
     _detect_family_from_dir,
     _resolve_local_dir,
@@ -410,7 +411,7 @@ def main(argv: list[str] | None = None) -> None:
                 "n_models": len(headlines),
                 "headlines": headlines,
             }
-            atomic_write_json_with_sha256(out_dir / "audit_summary.json", summary_payload)
+            write_json_with_sha256(out_dir / "audit_summary.json", summary_payload)
             print(json.dumps(summary_payload, indent=2), flush=True)
         return
 
@@ -445,7 +446,7 @@ def main(argv: list[str] | None = None) -> None:
                 inferred_seq_ref = cand_ref
 
         slug = _model_slug(model_spec)
-        atomic_write_json_with_sha256(out_dir / f"audit_{slug}.json", report)
+        write_json_with_sha256(out_dir / f"audit_{slug}.json", report)
         hl = _compact_headline(report)
         headlines.append(hl)
         print(f"[open-audit] Finished {model_spec}: {json.dumps(hl)}", flush=True)
@@ -461,7 +462,7 @@ def main(argv: list[str] | None = None) -> None:
             "n_models": len(headlines),
             "headlines": headlines,
         }
-        atomic_write_json_with_sha256(out_dir / "audit_summary.json", summary_payload)
+        write_json_with_sha256(out_dir / "audit_summary.json", summary_payload)
         print(json.dumps(summary_payload, indent=2), flush=True)
 
 

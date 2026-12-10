@@ -58,7 +58,7 @@ from src.infosd.multimodal_design.spec import (  # noqa: E402
     choose_milestone_epochs,
     slugify_token,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.multimodal_design.star_matrix import (  # noqa: E402
     ENV_NUM_SLOTS,
     MSA_FEATURE_DIM,
@@ -74,7 +74,6 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     Stage2Bundle,
     _now_utc,
     _trim_records_to_token_budget,
-    atomic_write_json_with_sha256,
     load_packed_split_npz,
     save_packed_split_npz,
     seq_sha256,
@@ -313,7 +312,7 @@ def build_s2_1_phase_diagram_bundles_and_queues(
             "benchmarks": d5m_manifest.get("benchmarks", {}),
             "build_wall_sec": round(time.perf_counter() - t0, 2),
         }
-        atomic_write_json_with_sha256(b_dir / "bundle_manifest.json", b_manifest)
+        write_json_with_sha256(b_dir / "bundle_manifest.json", b_manifest)
 
         # Build 21-run 8M Stage2RunSpec queue for this D slice
         eval_eps = choose_milestone_epochs(max_ep)
@@ -362,7 +361,7 @@ def build_s2_1_phase_diagram_bundles_and_queues(
             "n_runs": len(runs_21),
             "runs": [r.to_dict() for r in runs_21],
         }
-        q_sha = atomic_write_json_with_sha256(q_path, q_payload)
+        q_sha = write_json_with_sha256(q_path, q_payload)
         bundle_summaries[d_tag] = {
             "bundle_dir": str(b_dir),
             "queue_json": str(q_path),
@@ -372,7 +371,7 @@ def build_s2_1_phase_diagram_bundles_and_queues(
         }
 
     comb_path = out_root / "s2_1_phase_diagram_42_queue.json"
-    comb_sha = atomic_write_json_with_sha256(
+    comb_sha = write_json_with_sha256(
         comb_path,
         {
             "schema": PHASE_QUEUE_SCHEMA,
@@ -884,7 +883,7 @@ def build_s2_2_panmodal_bundle_and_queues(
         )
 
     manifest_path = bundle_dir / "panmodal_bundle_manifest.json"
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         manifest_path,
         {
             "schema": PANMODAL_BUNDLE_SCHEMA,
@@ -966,7 +965,7 @@ def build_s2_2_panmodal_bundle_and_queues(
             "runs": [r.to_dict() for r in r_list],
         }
         assert_no_forbidden_infra_strings(payload, label=q_p.name)
-        return atomic_write_json_with_sha256(q_p, payload)
+        return write_json_with_sha256(q_p, payload)
 
     p_star = out_root / "s2_2_panmodal_star_queue.json"
     p_dec = out_root / "s2_2_panmodal_decoupled_queue.json"

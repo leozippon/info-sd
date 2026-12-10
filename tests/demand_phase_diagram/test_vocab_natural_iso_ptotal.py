@@ -20,9 +20,9 @@ from src.infosd.supply_demand.corpus import (
     BUNDLE_SCHEMA,
     AnnotatedSequence,
     atomic_write_gzip_json,
-    atomic_write_json_with_sha256,
     save_packed_split_npz,
 )
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.supply_demand.model import VariableLengthProteinTransformer
 from src.infosd.supply_demand.spec import AA20, ScaleSpec
 from src.infosd.supply_demand.vocab_natural import (
@@ -295,7 +295,7 @@ def test_vocab_natural_worker_saves_final_checkpoint_before_eval_failure(
     save_packed_split_npz(splits_dir / "eval_train_sub_M_test.npz", _make_ann(4))
     save_packed_split_npz(splits_dir / "eval_unseen_homolog_M_test.npz", _make_ann(4))
     save_packed_split_npz(splits_dir / "eval_unseen_fold.npz", _make_ann(4))
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         bundle_dir / "bundle_manifest.json",
         {"schema": BUNDLE_SCHEMA, "arms": {"M_test": {"arm_id": "M_test"}}},
     )

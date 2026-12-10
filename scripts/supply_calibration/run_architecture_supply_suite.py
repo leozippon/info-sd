@@ -34,7 +34,7 @@ from src.infosd.architectures import (
     setup_distributed,
     slugify_token,
 )
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256
+from src.infosd.core.io import write_json_with_sha256
 
 DEFAULT_CANONICAL_ROOT = Path("/Data/lzp/plm-capability-boundaries/output/canonical")
 DEFAULT_SYNTH_POOL_DIR = (
@@ -388,7 +388,7 @@ def main() -> None:
         out_q = args.write_attnres_queue.resolve()
         if out_q.is_dir():
             out_q = out_q / "s1_7_attnres_expansion_queue.json"
-        atomic_write_json_with_sha256(
+        write_json_with_sha256(
             out_q,
             {
                 "schema": "s1_architecture_queue",
@@ -417,11 +417,11 @@ def main() -> None:
                 "runs": rows,
             }
             q_path = sub_dir / f"{campaign_id}_queue.json"
-            atomic_write_json_with_sha256(q_path, payload)
+            write_json_with_sha256(q_path, payload)
             print(f"[s1-arch] Wrote {q_path} ({len(rows)} runs)", flush=True)
 
         all_path = target_root / "s1_architecture_full_queue.json"
-        atomic_write_json_with_sha256(
+        write_json_with_sha256(
             all_path,
             {
                 "schema": "s1_architecture_queue",

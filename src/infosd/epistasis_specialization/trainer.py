@@ -7,7 +7,7 @@ Supports:
   - POSIX `SIGTERM` / `SIGINT` Spot preemption trap with exact mid-epoch step-level resume
   - Online `Delta_cal <= 0.25 bits/res` calibration guardrail
   - Provenance-stamped & SHA-256-verified run receipts (`assert_no_forbidden_infra_strings`,
-    `collect_runtime_provenance`, `verify_run_id_config_integrity`, `atomic_write_json_with_sha256`).
+    `collect_runtime_provenance`, `verify_run_id_config_integrity`, `write_json_with_sha256`).
 """
 from __future__ import annotations
 
@@ -63,13 +63,13 @@ from ..panmodal_arena.spec import (
     VOCAB_AA,
     exact_arena_param_breakdown,
 )
-from ..core.io import assert_no_forbidden_infra_strings
+from ..core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 from ..provenance import (
     collect_runtime_provenance,
     extract_recorded_config_sha256,
     verify_run_id_config_integrity,
 )
-from ..supply_demand.corpus import Stage2Bundle, atomic_write_json_with_sha256, sha256_file
+from ..supply_demand.corpus import Stage2Bundle, sha256_file
 from ..supply_demand.training import (
     PREEMPT_EXIT_CODE,
     DistributedContext,
@@ -1368,7 +1368,7 @@ def run_epistasis_training(
                 "updated_utc": _now_utc_iso(),
             }
             assert_no_forbidden_infra_strings(live_payload, label="live_status")
-            atomic_write_json_with_sha256(live_path, live_payload)
+            write_json_with_sha256(live_path, live_payload)
         last_ckpt_t = time.monotonic()
 
     def _evaluate_and_append_milestone(eval_ep: int) -> None:
@@ -1655,7 +1655,7 @@ def run_epistasis_training(
                     }
                     if ctx.rank == 0:
                         assert_no_forbidden_infra_strings(preempt_receipt, label="preempt_receipt")
-                        atomic_write_json_with_sha256(receipt_path, preempt_receipt)
+                        write_json_with_sha256(receipt_path, preempt_receipt)
                     if ctx.is_distributed:
                         dist.barrier()
                     return preempt_receipt
@@ -1737,7 +1737,7 @@ def run_epistasis_training(
 
     if ctx.rank == 0:
         assert_no_forbidden_infra_strings(receipt, label="epistasis_run_receipt")
-        atomic_write_json_with_sha256(receipt_path, receipt)
+        write_json_with_sha256(receipt_path, receipt)
     if ctx.is_distributed:
         dist.barrier()
     return receipt

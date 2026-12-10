@@ -19,12 +19,10 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-import json
 import os
 from pathlib import Path
 import re
 import sys
-import tempfile
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -105,19 +103,11 @@ def validate_request(doc: Any) -> dict[str, Any]:
 
 def write_request(milestones_dir: Path, doc: Mapping[str, Any]) -> Path:
     """Atomically write the marker as `<milestones_dir>/<track>_<stem>.eval_request.json`."""
+    from src.infosd.core.io import write_json
+
     validate_request(doc)
-    out_dir = Path(milestones_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / request_marker_name(str(doc["track"]), str(doc["milestone_stem"]))
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(out_dir))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(dict(doc), fh, indent=2, sort_keys=True)
-            fh.write("\n")
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+    path = Path(milestones_dir) / request_marker_name(str(doc["track"]), str(doc["milestone_stem"]))
+    write_json(path, dict(doc))
     return path
 
 

@@ -49,7 +49,6 @@ from src.infosd.distributed_eval import (  # noqa: E402
 )
 from src.infosd.supply_demand.corpus import (  # noqa: E402
     AnnotatedSequence,
-    atomic_write_json_with_sha256,
     load_packed_split_npz,
     save_packed_split_npz,
     sha256_file,
@@ -70,7 +69,7 @@ from src.infosd.supply_demand.spec import (  # noqa: E402
     canonicalize_objective,
     objective_display_name,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.core.notation import load_infosd_json  # noqa: E402
 
 SPLITS_MANIFEST_SCHEMA = "s2_3_equal_backbone_eval_splits_manifest"
@@ -361,7 +360,7 @@ def build_s2_3_equal_backbone_splits(
         "build_wall_sec": round(time.perf_counter() - t0, 2),
     }
     assert_no_forbidden_infra_strings(manifest, label=SPLITS_MANIFEST_SCHEMA)
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         splits_out_dir / "equal_backbone_splits_manifest.json", manifest
     )
     return manifest
@@ -563,7 +562,7 @@ def evaluate_s2_3_checkpoints(
             "total_wall_sec": round(time.perf_counter() - t0, 2),
         }
         assert_no_forbidden_infra_strings(payload, label=EVAL_RECEIPTS_SCHEMA)
-        atomic_write_json_with_sha256(out_eval_json, payload)
+        write_json_with_sha256(out_eval_json, payload)
         return payload
 
     dev = (
@@ -771,7 +770,7 @@ def evaluate_s2_3_checkpoints(
         "total_wall_sec": round(time.perf_counter() - t0, 2),
     }
     assert_no_forbidden_infra_strings(payload, label=EVAL_RECEIPTS_SCHEMA)
-    atomic_write_json_with_sha256(out_eval_json, payload)
+    write_json_with_sha256(out_eval_json, payload)
     return payload
 
 
@@ -1032,9 +1031,9 @@ def summarize_s2_3_equal_backbone_eval(
         "m2000_milestone_trajectories": dict(sorted(m2000_trajectories.items())),
     }
     assert_no_forbidden_infra_strings(summary, label=SUMMARY_SCHEMA)
-    atomic_write_json_with_sha256(out_canonical_json, summary)
+    write_json_with_sha256(out_canonical_json, summary)
     if out_results_mirror_json is not None:
-        atomic_write_json_with_sha256(out_results_mirror_json, summary)
+        write_json_with_sha256(out_results_mirror_json, summary)
     return summary
 
 

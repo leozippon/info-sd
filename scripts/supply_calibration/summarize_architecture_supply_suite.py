@@ -17,8 +17,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.infosd.architectures import ARCH_RUN_RECEIPT_SCHEMA, OPTIMIZERS
-from src.infosd.core.io import assert_no_forbidden_infra_strings
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 from src.infosd.core.notation import load_infosd_json
 
 SUMMARY_SCHEMA = "s1_architecture_suite_summary"
@@ -388,7 +387,7 @@ def main() -> None:
         if args.out_json is not None
         else (args.canonical_root.resolve() / "s1_7_residual_routing" / "s1_architecture_suite_summary.json")
     )
-    atomic_write_json_with_sha256(out_path, summary)
+    write_json_with_sha256(out_path, summary)
     print(
         f"[s1-arch-summary] Summarized {summary['n_completed_runs']} completed runs -> {out_path}",
         flush=True,

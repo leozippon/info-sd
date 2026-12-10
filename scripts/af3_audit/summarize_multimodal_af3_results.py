@@ -29,13 +29,13 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256, sha256_file
+from src.infosd.supply_demand.corpus import sha256_file
 from src.infosd.supply_demand.generation_eval import (
     CONFIDENT_MIN_PLDDT,
     CONFIDENT_MIN_PTM,
     REGULAR_SEQUENCE_MIN_H_BITS,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 
 S3_2_SUMMARY_SCHEMA = "s3_2_main_study_af3_summary_v1"
 
@@ -324,7 +324,7 @@ def summarize_s3_2_main_study_af3(
     }
 
     assert_no_forbidden_infra_strings(summary, label="s3_2_main_study_af3_summary")
-    digest = atomic_write_json_with_sha256(out_json, summary)
+    digest = write_json_with_sha256(out_json, summary)
     print(
         f"[summarize_s3_2] Done in {summary['wall_sec']:.1f}s: "
         f"unique_scored={unique_scored:,}/{len(unique_shas):,} "
@@ -332,7 +332,7 @@ def summarize_s3_2_main_study_af3(
         flush=True,
     )
     if results_out_json is not None:
-        atomic_write_json_with_sha256(results_out_json, summary)
+        write_json_with_sha256(results_out_json, summary)
     return summary
 
 

@@ -49,11 +49,10 @@ from src.infosd.pure_sequence_flagship import (  # noqa: E402
     slugify_token,
     solve_eq4b_optimal_sizing,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.pure_sequence_flagship.calibration import (  # noqa: E402
     audit_stage2_holdout_temperature_and_peak_leakage,
 )
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256  # noqa: E402
 from src.infosd.core.notation import load_infosd_json  # noqa: E402
 
 
@@ -718,7 +717,7 @@ def main() -> None:
         for box_name, sp_list in box_qs.items():
             rows = [sp.to_dict() for sp in sp_list]
             all_rows.extend(rows)
-            atomic_write_json_with_sha256(
+            write_json_with_sha256(
                 q_dir / f"s3_4_stage2_{box_name}_queue.json",
                 {
                     "schema": "s3_4_nextgen_queue",
@@ -729,7 +728,7 @@ def main() -> None:
                     "runs": rows,
                 },
             )
-        atomic_write_json_with_sha256(
+        write_json_with_sha256(
             q_dir / "s3_4_stage2_full_queue.json",
             {
                 "schema": "s3_4_nextgen_queue",
@@ -885,9 +884,9 @@ def main() -> None:
         if args.solve_and_write_sizing and not args.calibration_only:
             specs_dir = args.out_stage3_specs_dir.resolve()
             specs_dir.mkdir(parents=True, exist_ok=True)
-            atomic_write_json_with_sha256(specs_dir / "s3_4_flagship_candidate_spec.json", cand_spec_s3.to_dict())
-            atomic_write_json_with_sha256(specs_dir / "s3_4_flagship_iso_dense_spec.json", dense_spec_s3.to_dict())
-            atomic_write_json_with_sha256(
+            write_json_with_sha256(specs_dir / "s3_4_flagship_candidate_spec.json", cand_spec_s3.to_dict())
+            write_json_with_sha256(specs_dir / "s3_4_flagship_iso_dense_spec.json", dense_spec_s3.to_dict())
+            write_json_with_sha256(
                 specs_dir / "s3_4_flagship_queue.json",
                 {
                     "schema": "s3_4_nextgen_queue",
@@ -927,7 +926,7 @@ def main() -> None:
             },
         }
         assert_no_forbidden_infra_strings(final_doc, label="s3_4_calibration_and_sizing.json")
-        atomic_write_json_with_sha256(args.out_sizing_json.resolve(), final_doc)
+        write_json_with_sha256(args.out_sizing_json.resolve(), final_doc)
         print(
             f"[s3.4-sizing] Wrote {args.out_sizing_json} (calibration_only={args.calibration_only}) | "
             f"K_useful(D_full)={extrap['K_useful_full_gbits']:.3f} Gbit (alpha={extrap['alpha_hat']:.3f}, "

@@ -41,7 +41,7 @@ from ..provenance import (
     extract_recorded_config_sha256,
     verify_run_id_config_integrity,
 )
-from ..supply_demand.corpus import Stage2Bundle, atomic_write_json_with_sha256, sha256_file
+from ..supply_demand.corpus import Stage2Bundle, sha256_file
 from ..supply_demand.objectives import (
     PackedSequenceStore,
     compute_objective_loss,
@@ -72,7 +72,7 @@ from .spec import (
     compute_active_compute_equivalent_params,
     objective_display_name,
 )
-from ..core.io import assert_no_forbidden_infra_strings
+from ..core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 from ..core.notation import load_infosd_json
 
 NEXTGEN_RUN_RECEIPT_SCHEMA: str = "s3_4_nextgen_run_receipt"
@@ -1278,7 +1278,7 @@ def execute_nextgen_run(
         }
         if last_loss_b is not None:
             payload_live["last_train_loss_bits"] = round(float(last_loss_b), 5)
-        atomic_write_json_with_sha256(live_dir / f"{run_spec.run_id}_live.json", payload_live)
+        write_json_with_sha256(live_dir / f"{run_spec.run_id}_live.json", payload_live)
 
     def _save_ckpt(
         path: Path,
@@ -1800,7 +1800,7 @@ def execute_nextgen_run(
                 "final_eval": final_eval,
             }
             assert_no_forbidden_infra_strings(receipt, label=run_spec.run_id)
-            atomic_write_json_with_sha256(runs_dir / f"{run_spec.run_id}.json", receipt)
+            write_json_with_sha256(runs_dir / f"{run_spec.run_id}.json", receipt)
             _cleanup_rolling_ckpts()
 
         if ctx.is_distributed:

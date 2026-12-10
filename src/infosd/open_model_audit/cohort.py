@@ -47,6 +47,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 
+from ..core.io import write_json_with_sha256
 from .metrics import AA20_SET, DEPTH_BUCKET_ORDER, assign_depth_bucket
 
 BUNDLE_SCHEMA_VERSION = "open_model_audit_bundle_v1"
@@ -93,23 +94,6 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
-
-
-def atomic_write_json_with_sha256(path: Path, payload: Any) -> str:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    digest = sha256_file(path)
-    path.with_name(f"{path.name}.sha256").write_text(f"{digest}  {path.name}\n", encoding="utf-8")
-    return digest
 
 
 def write_sha256_sidecar(path: Path) -> str:
@@ -2037,7 +2021,7 @@ def build_open_audit_bundle(
         "bundle_size_bytes": int(total_bytes),
         "bundle_size_mb": round(float(total_bytes) / (1024.0 * 1024.0), 3),
     }
-    atomic_write_json_with_sha256(out_dir / "bundle_manifest.json", manifest)
+    write_json_with_sha256(out_dir / "bundle_manifest.json", manifest)
     return manifest
 
 

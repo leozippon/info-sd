@@ -37,8 +37,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256, sha256_file
-from src.infosd.core.io import assert_no_forbidden_infra_strings
+from src.infosd.supply_demand.corpus import sha256_file
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 from src.infosd.core.notation import load_infosd_json
 
 LOG2_20 = math.log2(20.0)
@@ -1368,7 +1368,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     manifest: dict[str, Any] = {}
     for fname, payload in outputs:
         out_path = args.out_dir / fname
-        digest = atomic_write_json_with_sha256(out_path, payload)
+        digest = write_json_with_sha256(out_path, payload)
         manifest[fname] = {
             "path": str(out_path),
             "size_bytes": out_path.stat().st_size,

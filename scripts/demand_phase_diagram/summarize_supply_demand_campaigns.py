@@ -40,9 +40,8 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.multimodal.summarize_multimodal_supply_demand import (
     merge_clean_rescore_into_summary,
 )
-from src.infosd.core.io_utils import write_json_with_sha256
 from src.infosd.supply_demand.spec import LOG2_20, canonicalize_objective
-from src.infosd.core.io import assert_no_forbidden_infra_strings
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 from src.infosd.core.notation import load_infosd_json
 
 MAX_SUMMARY_BYTES = 800 * 1024

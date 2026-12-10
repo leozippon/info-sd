@@ -27,8 +27,8 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.special import expit
 
-from src.infosd.core.io import assert_no_forbidden_infra_strings, sha256_file
-from src.infosd.core.io_utils import load_json_file, write_json_with_sha256
+from src.infosd.core.io import assert_no_forbidden_infra_strings, sha256_file, write_json_with_sha256
+from src.infosd.core.io_utils import load_json_file
 from .spec import EXTENDED_SCALE_ORDER, LOG2_20, canonicalize_paradigm, paradigm_display_name
 
 SUMMARY_SCHEMA = "plm_parametric_capacity_summary_v1"

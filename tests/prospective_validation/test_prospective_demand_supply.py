@@ -25,7 +25,6 @@ from src.infosd.prospective_validation.demand_supply_matrix import (
     PHASE_CALIBRATION,
     ProspectiveNaturalBundle,
     ProspectiveRunSpec,
-    atomic_write_canonical_infosd_json,
     build_fixed_d_demand_bundles,
     build_prospective_model,
     canonicalize_experiment_name,
@@ -38,6 +37,7 @@ from src.infosd.prospective_validation.demand_supply_matrix import (
     solve_prospective_config_architecture,
     total_variation_distance,
 )
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.supply_demand.corpus import (
     AnnotatedSequence,
     load_packed_split_npz,
@@ -399,7 +399,7 @@ def test_unified_15pct_single_residue_aa20_readout_and_true_token_trainer(tmp_pa
     # 3. End-to-end true-token execution + atomic ckpt_latest.pt Spot resume + live.json for Config C
     out_run_dir = tmp_path / "e2e_runs"
     dummy_supply_pred = out_run_dir / "frozen_supply_predictions.json"
-    dummy_supply_sha = atomic_write_canonical_infosd_json(
+    dummy_supply_sha = write_json_with_sha256(
         dummy_supply_pred,
         {"schema": FROZEN_SUPPLY_PREDICTION_SCHEMA, "m_superfamilies": 4},
     )
@@ -516,7 +516,7 @@ def test_inflight_legacy_exp1_and_exp2_backward_compatibility(tmp_path: Path) ->
     manifest_p = legacy_bundle_dir / "bundle_manifest.json"
     legacy_manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
     legacy_manifest["schema"] = LEGACY_EXP1_BUNDLE_SCHEMA
-    atomic_write_canonical_infosd_json(manifest_p, legacy_manifest)
+    write_json_with_sha256(manifest_p, legacy_manifest)
     loaded_legacy_bundle = ProspectiveNaturalBundle(legacy_bundle_dir)
     assert loaded_legacy_bundle.manifest["schema"] == LEGACY_EXP1_BUNDLE_SCHEMA
 
@@ -550,7 +550,7 @@ def test_inflight_legacy_exp1_and_exp2_backward_compatibility(tmp_path: Path) ->
     # Execute 1 micro run via CLI `run-worker --allow-phase stage1_calibrate` against legacy queue JSON
     inflight_out = tmp_path / "inflight_worker_out"
     legacy_q_path = tmp_path / "inflight_stage1_queue.json"
-    atomic_write_canonical_infosd_json(
+    write_json_with_sha256(
         legacy_q_path,
         {
             "schema": "infosd_prospective_run_queue",

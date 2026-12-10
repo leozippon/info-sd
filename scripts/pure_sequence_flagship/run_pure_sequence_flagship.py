@@ -36,10 +36,8 @@ from src.infosd.pure_sequence_flagship import (  # noqa: E402
     setup_distributed,
     slugify_token,
 )
-from src.infosd.supply_demand.corpus import (  # noqa: E402
-    Stage2Bundle,
-    atomic_write_json_with_sha256,
-)
+from src.infosd.supply_demand.corpus import Stage2Bundle  # noqa: E402
+from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 
 DEFAULT_OUT_DIR = REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage1_dual_pool"
 DEFAULT_SYNTH_POOL_DIR = REPO_ROOT / "output/canonical/s1_0_frozen_pools/synthetic_gt_100m"
@@ -244,7 +242,7 @@ def main() -> None:
             rows = [sp.to_dict() for sp in spec_list]
             all_rows.extend(rows)
             q_path = q_dir / f"s3_4_stage1_{box_name}_queue.json"
-            atomic_write_json_with_sha256(
+            write_json_with_sha256(
                 q_path,
                 {
                     "schema": "s3_4_nextgen_queue",
@@ -256,7 +254,7 @@ def main() -> None:
             )
             print(f"[s3.4] Wrote {q_path} ({len(rows)} runs)", flush=True)
         full_path = q_dir / "s3_4_stage1_full_queue.json"
-        atomic_write_json_with_sha256(
+        write_json_with_sha256(
             full_path,
             {
                 "schema": "s3_4_nextgen_queue",
@@ -311,7 +309,7 @@ def main() -> None:
             if ctx.rank == 0:
                 print(json.dumps(res, indent=2), flush=True)
                 if args.canary_out_json is not None:
-                    atomic_write_json_with_sha256(args.canary_out_json.resolve(), res)
+                    write_json_with_sha256(args.canary_out_json.resolve(), res)
             return
 
         if args.spec_json is not None:

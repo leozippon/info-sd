@@ -14,10 +14,10 @@ from src.infosd.open_model_audit.cohort import (
     AuditSequenceRecord,
     OpenAuditBundle,
     Paired3DRecord,
-    atomic_write_json_with_sha256,
     atomic_write_jsonl,
     seq_sha256,
 )
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.open_model_audit.evaluators import (
     CausalAROpenEvaluator,
     DPLM2OpenEvaluator,
@@ -120,7 +120,7 @@ def _make_mini_bundle(tmp_path: Path) -> OpenAuditBundle:
     np.savez_compressed(splits / "panel_3d_coords.npz", **coords_pack)
 
     pop = {b: {"n_clusters": 1000, "total_residues": 50_000} for b in DEPTH_BUCKET_ORDER}
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         tmp_path / "bundle_manifest.json",
         {
             "schema_version": "open_model_audit_bundle_v1",

@@ -13,12 +13,12 @@ from src.infosd.open_model_audit.cohort import (
     AuditSequenceRecord,
     OpenAuditBundle,
     Paired3DRecord,
-    atomic_write_json_with_sha256,
     atomic_write_jsonl,
     parse_pdb_ncaco_from_lines,
     scan_uniref50_depth_buckets,
     seq_sha256,
 )
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.open_model_audit.metrics import (
     DEPTH_BUCKET_ORDER,
     H0_BITS,
@@ -245,7 +245,7 @@ def test_parse_pdb_ncaco_and_bundle_roundtrip(tmp_path: Path):
     atomic_write_jsonl(splits / "paired_3d_panel.jsonl", [p3.to_dict()])
     np.savez_compressed(splits / "panel_3d_coords.npz", nat_000=coords)
     pop = {b: {"n_clusters": 10, "total_residues": 600} for b in DEPTH_BUCKET_ORDER}
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         tmp_path / "bundle_manifest.json",
         {
             "schema_version": "open_model_audit_bundle_v1",

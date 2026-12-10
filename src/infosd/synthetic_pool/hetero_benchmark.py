@@ -61,13 +61,12 @@ from ..provenance import collect_runtime_provenance
 from ..supply_demand.corpus import (
     BUNDLE_SCHEMA,
     AnnotatedSequence,
-    atomic_write_json_with_sha256,
     save_packed_split_npz,
     seq_sha256,
     sha256_file,
 )
 from ..supply_demand.objectives import PackedSequenceStore, encode_aa_sequence
-from ..core.io import assert_no_forbidden_infra_strings
+from ..core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 from .evaluation import binary_auroc, pearson_corr, spearman_corr
 
 HETERO_BENCHMARK_SCHEMA: str = "synthetic_gt_hetero_bundle"
@@ -3250,7 +3249,7 @@ def build_hetero_synthetic_bundle(
     mut_summary["panel_npz_sha256"] = mut_npz_info["sha256"]
     mut_json_path = benchmarks_dir / "mutational_assay_summary.json"
     assert_no_forbidden_infra_strings(mut_summary, label="mutational_assay_summary.json")
-    mut_json_sha = atomic_write_json_with_sha256(mut_json_path, mut_summary)
+    mut_json_sha = write_json_with_sha256(mut_json_path, mut_summary)
 
     # 8. Also materialize Stage2Bundle-compatible aliases so PanModalArena natural loaders work seamlessly
     _write_stage2_compatibility_views(
@@ -3351,7 +3350,7 @@ def build_hetero_synthetic_bundle(
 
     manifest_path = out_root / "manifest.json"
     assert_no_forbidden_infra_strings(manifest, label="manifest.json")
-    atomic_write_json_with_sha256(manifest_path, manifest)
+    write_json_with_sha256(manifest_path, manifest)
     return manifest
 
 
@@ -3434,7 +3433,7 @@ def _write_stage2_compatibility_views(
         "npz_file": "unseen_fold_contacts.npz",
         "domains": contact_meta_domains,
     }
-    atomic_write_json_with_sha256(benchmarks_dir / "unseen_fold_contacts_meta.json", contacts_meta)
+    write_json_with_sha256(benchmarks_dir / "unseen_fold_contacts_meta.json", contacts_meta)
 
     # Single-mutant MegaScale-style JSON.gz view over unseen_fold & seen_family WTs
     # MegaScale convention is folding stability (more stable = positive, i.e. -Delta E_total),
@@ -3499,7 +3498,7 @@ def _write_stage2_compatibility_views(
             }
         },
     }
-    atomic_write_json_with_sha256(out_root / "bundle_manifest.json", bundle_manifest)
+    write_json_with_sha256(out_root / "bundle_manifest.json", bundle_manifest)
 
 
 class HeteroSplitDataset(Dataset):

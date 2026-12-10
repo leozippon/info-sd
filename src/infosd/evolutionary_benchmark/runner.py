@@ -28,7 +28,7 @@ import numpy as np
 import torch
 from scipy.stats import spearmanr
 
-from ..supply_demand.corpus import atomic_write_json_with_sha256
+from ..core.io import write_json_with_sha256
 from ..supply_demand.memory_trap_eval import load_domain_gemme_matrix
 from ..supply_demand.spec import LOG2_20, VOCAB_AA
 from .alignment import (
@@ -1443,10 +1443,10 @@ def run_s2_4_explicit_evolutionary_benchmark(
         "total_wall_sec": round(time.perf_counter() - t_start, 2),
     }
 
-    digest = atomic_write_json_with_sha256(canonical_out_json, payload)
+    digest = write_json_with_sha256(canonical_out_json, payload)
     print(f"[s2.4] Wrote canonical summary: {canonical_out_json} (sha256={digest[:16]}...)", flush=True)
     if results_out_json is not None:
-        digest2 = atomic_write_json_with_sha256(results_out_json, payload)
+        digest2 = write_json_with_sha256(results_out_json, payload)
         print(f"[s2.4] Wrote results summary: {results_out_json} (sha256={digest2[:16]}...)", flush=True)
 
     return payload

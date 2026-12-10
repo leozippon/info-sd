@@ -80,7 +80,6 @@ from src.infosd.open_model_audit.cohort import (
     AuditSequenceRecord,
     OpenAuditBundle,
     Paired3DRecord,
-    atomic_write_json_with_sha256,
     is_valid_aa20,
     seq_sha256,
 )
@@ -103,7 +102,7 @@ from src.infosd.open_model_audit.metrics import (
     deterministic_mdm_stratum_mask,
     per_position_aa20_bits_at_temperature,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 
 PANMODAL_REPORT_SCHEMA = "panmodal_b_ext_report_v1"
 PANMODAL_SUMMARY_SCHEMA = "panmodal_b_ext_summary_v1"
@@ -4173,4 +4172,4 @@ def render_panmodal_markdown_table(summary: Mapping[str, Any]) -> str:
 def write_panmodal_report(path: Path, report: Mapping[str, Any]) -> str:
     """Validate infrastructure hygiene and atomically persist a pan-modal JSON report with `.sha256`."""
     assert_no_forbidden_infra_strings(report, label=path.name)
-    return atomic_write_json_with_sha256(path, report)
+    return write_json_with_sha256(path, report)

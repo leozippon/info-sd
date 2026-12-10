@@ -86,8 +86,8 @@ from src.infosd.prospective_validation.geom_intervention import (
     select_structure_diversity_arm_chains,
     structure_arm_run_key,
     summarize_structure_diversity_intervention,
-    write_canonical_infosd_json_with_sha256,
 )
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.supply_demand.corpus import Stage2Bundle
 from src.infosd.supply_demand.training import DistributedContext, setup_distributed
 
@@ -326,7 +326,7 @@ def test_structure_arm_ids_run_keys_and_stale_manifest_guard(tmp_path: Path) -> 
     assert structure_arm_run_key(ARM_PAIRED_HIGH_DIV_ID, 20261219) == "paired_high_fold_diversity_seed20261219"
 
     legacy_dir = tmp_path / "legacy_arms"
-    write_canonical_infosd_json_with_sha256(
+    write_json_with_sha256(
         legacy_dir / LEGACY_EXP3_ARMS_MANIFEST_FILENAME,
         {"schema": LEGACY_EXP3_ARMS_MANIFEST_SCHEMA, "arms": {ARM_PURE_SEQ_0STRUCT_ID: {}, "paired_300k_low_fold_diversity": {}}},
     )
@@ -781,7 +781,7 @@ def test_freeze_flagship_sizing_adjacent_controls_and_git_commit_gate(tmp_path: 
     # K_shared = 60 Mbit, K_family = 1,572 Mbit => K_reuse = 1,632 Mbit; c_infty = c_t = 0.68 bits/param; B_ext = 0
     # => P*(M_full, t) = 1,632,000,000 / 0.68 = 2,400,000,000 (2.40B total parameters!)
     sizing_path = repo_dir / "sizing_receipt.json"
-    write_canonical_infosd_json_with_sha256(
+    write_json_with_sha256(
         sizing_path,
         {
             "schema": "s3_5_calibration_and_sizing",
@@ -932,7 +932,7 @@ def test_freeze_flagship_sizing_adjacent_controls_and_git_commit_gate(tmp_path: 
     # (e) Post-commit tampering (even if `.sha256` sidecar is re-forged!) MUST be caught against `HEAD:<relpath>`!
     tampered = dict(fdoc)
     tampered["M_full"] = 99_999
-    write_canonical_infosd_json_with_sha256(freeze_path, tampered)
+    write_json_with_sha256(freeze_path, tampered)
     with pytest.raises(PreLaunchFreezeError, match="differs from committed git HEAD"):
         verify_flagship_freeze_committed(freeze_path)
 

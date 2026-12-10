@@ -46,10 +46,8 @@ from src.infosd.pure_sequence_flagship import (  # noqa: E402
     NextGenRunSpec,
     PureSeqNextGenModel,
 )
-from src.infosd.supply_demand.corpus import (  # noqa: E402
-    Stage2Bundle,
-    atomic_write_json_with_sha256,
-)
+from src.infosd.supply_demand.corpus import Stage2Bundle  # noqa: E402
+from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 
 
 def _split_to_audit_records(
@@ -253,7 +251,7 @@ def main() -> None:
             "models": results_mgpu,
             "wall_sec": round(time.perf_counter() - t0, 2),
         }
-        atomic_write_json_with_sha256(args.out_json.resolve(), payload)
+        write_json_with_sha256(args.out_json.resolve(), payload)
         print(
             f"[s3.4-sota] Wrote {args.out_json} ({len(results_mgpu)} models across {len(vis_gpus)} GPUs).",
             flush=True,
@@ -392,7 +390,7 @@ def main() -> None:
         "models": results,
         "wall_sec": round(time.perf_counter() - t0, 2),
     }
-    atomic_write_json_with_sha256(args.out_json.resolve(), payload)
+    write_json_with_sha256(args.out_json.resolve(), payload)
     print(f"[s3.4-sota] Wrote {args.out_json} ({len(results)} models).", flush=True)
 
 

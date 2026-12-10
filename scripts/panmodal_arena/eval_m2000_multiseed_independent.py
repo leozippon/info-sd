@@ -62,7 +62,7 @@ class _InfoSDJsonLoader:
         return _raw_json.dump(obj, fp, *a, **kw)
 json = _InfoSDJsonLoader()
 from src.infosd.architectures.spec import AA20, AA_TO_ID, LOG2_20, VOCAB_AA, slugify_token  # noqa: E402
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.distributed_eval import (  # noqa: E402
     EvalDistContext,
     broadcast_object_from_rank0,
@@ -113,7 +113,6 @@ from src.infosd.provenance import (  # noqa: E402
     collect_runtime_provenance,
 )
 from src.infosd.supply_demand.corpus import (  # noqa: E402
-    atomic_write_json_with_sha256,
     load_packed_split_npz,
     seq_sha256,
     sha256_file,
@@ -434,7 +433,7 @@ def write_natural_m2000_3seed_queue_json(
         "runs": entries,
     }
     assert_no_forbidden_infra_strings(payload, label="natural_m2000_3seed_queue_json")
-    atomic_write_json_with_sha256(out_path, payload)
+    write_json_with_sha256(out_path, payload)
     return payload
 
 
@@ -1667,7 +1666,7 @@ def evaluate_single_checkpoint_independent_ddp(
             "created_utc": _now_utc(),
             "metrics": metrics_out,
         }
-        atomic_write_json_with_sha256(cache_file, cache_payload)
+        write_json_with_sha256(cache_file, cache_payload)
     if ctx.is_distributed:
         dist.barrier()
 
@@ -2091,7 +2090,7 @@ def run_independent_eval_and_summarize(
         assert_no_forbidden_infra_strings(summary_payload, label="natural_m2000_top3_multiseed_independent_summary")
 
         if ctx.is_rank0:
-            atomic_write_json_with_sha256(Path(out_json), summary_payload)
+            write_json_with_sha256(Path(out_json), summary_payload)
             print(
                 f"[m2000-ind-eval] Wrote verified 3-seed summary receipt to {out_json}",
                 flush=True,

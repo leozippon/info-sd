@@ -62,12 +62,11 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     AnnotatedSequence,
     BUNDLE_SCHEMA,
     THREE_TO_ONE,
-    atomic_write_json_with_sha256,
     cath_topology_of,
     save_packed_split_npz,
     seq_sha256,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 
 AA20_BYTES = b"ACDEFGHIKLMNPQRSTVWY"
 PFAM_RE = re.compile(r"_(PF\d{5})_(\d+)$")
@@ -1542,7 +1541,7 @@ def main() -> None:
         "arms": arms_manifest,
         "benchmarks": s2_manifest["benchmarks"],
     }
-    manifest_sha = atomic_write_json_with_sha256(out_dir / "bundle_manifest.json", bundle_manifest)
+    manifest_sha = write_json_with_sha256(out_dir / "bundle_manifest.json", bundle_manifest)
 
     ledger = {
         "schema": "s3_4_zero_leakage_shield_ledger",
@@ -1608,7 +1607,7 @@ def main() -> None:
         "wall_sec": wall_sec,
     }
     assert_no_forbidden_infra_strings(ledger, label="decontamination_ledger.json")
-    atomic_write_json_with_sha256(out_dir / "decontamination_ledger.json", ledger)
+    write_json_with_sha256(out_dir / "decontamination_ledger.json", ledger)
 
     shutil.rmtree(work_dir, ignore_errors=True)
     print(

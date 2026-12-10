@@ -58,13 +58,12 @@ from scripts.pure_sequence_flagship.build_expanded_pure_sequence_corpus import (
 from src.infosd.supply_demand.corpus import (  # noqa: E402
     AA20_SET,
     AnnotatedSequence,
-    atomic_write_json_with_sha256,
     cath_topology_of,
     load_packed_split_npz,
     save_packed_split_npz,
     seq_sha256,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 
 
 def _now_utc() -> str:
@@ -729,7 +728,7 @@ def main() -> None:
             "arms": arms_manifest,
         }
     )
-    m_sha = atomic_write_json_with_sha256(bundle_dir / "bundle_manifest.json", prev_manifest)
+    m_sha = write_json_with_sha256(bundle_dir / "bundle_manifest.json", prev_manifest)
 
     prev_ledger["bundle_manifest_sha256"] = m_sha
     prev_ledger["created_utc"] = _now_utc()
@@ -756,7 +755,7 @@ def main() -> None:
         },
     }
     assert_no_forbidden_infra_strings(prev_ledger, label="decontamination_ledger.json")
-    atomic_write_json_with_sha256(bundle_dir / "decontamination_ledger.json", prev_ledger)
+    write_json_with_sha256(bundle_dir / "decontamination_ledger.json", prev_ledger)
     shutil.rmtree(work_dir, ignore_errors=True)
     print(
         f"[s3.4-enrich] DONE in {time.perf_counter() - t0:.1f}s | "

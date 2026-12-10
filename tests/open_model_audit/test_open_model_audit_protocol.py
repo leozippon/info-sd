@@ -22,12 +22,8 @@ from src.infosd.multimodal.track_bits import (
     compute_general_temperature_calibrated_bits,
     evaluate_dplm2_structure_track,
 )
-from src.infosd.open_model_audit.cohort import (
-    AuditSequenceRecord,
-    OpenAuditBundle,
-    Paired3DRecord,
-    atomic_write_json_with_sha256,
-)
+from src.infosd.open_model_audit.cohort import AuditSequenceRecord, OpenAuditBundle, Paired3DRecord
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.open_model_audit.evaluators import (
     CausalAROpenEvaluator,
     MaskedLMOpenEvaluator,
@@ -529,7 +525,7 @@ def _build_upgraded_substratum_bundle(
         "population_buckets_all": pop_all,
         "population_buckets_eligible": pop_elig,
     }
-    atomic_write_json_with_sha256(root / "bundle_manifest.json", manifest)
+    write_json_with_sha256(root / "bundle_manifest.json", manifest)
     return OpenAuditBundle(root)
 
 
@@ -623,8 +619,8 @@ def test_substratum_isolation_mdm16_curve_and_dynamic_population_summary(tmp_pat
     # 5. Write receipts and verify summarize_open_model_audit uses dynamic census & preserves 16-stratum curves!
     audit_dir = tmp_path / "audit_out"
     audit_dir.mkdir()
-    atomic_write_json_with_sha256(audit_dir / "audit_esm2-8m.json", report)
-    atomic_write_json_with_sha256(audit_dir / "audit_galactica-125m.json", gal_report)
+    write_json_with_sha256(audit_dir / "audit_esm2-8m.json", report)
+    write_json_with_sha256(audit_dir / "audit_galactica-125m.json", gal_report)
 
     summary = summarize_open_model_audit(audit_dir, bundle_dir=bundle_dir)
     dumped = json.dumps(summary, allow_nan=False)
@@ -960,7 +956,7 @@ def test_prodit_evaluator_unconditional_and_3d_conditioned_protocol(tmp_path: Pa
 
     audit_dir = tmp_path / "prodit_audit"
     audit_dir.mkdir()
-    atomic_write_json_with_sha256(audit_dir / "audit_prodit-321m.json", report)
+    write_json_with_sha256(audit_dir / "audit_prodit-321m.json", report)
     summary = summarize_open_model_audit(audit_dir, bundle_dir=bundle_dir)
     prodit_row = next(r for r in summary["models"] if r["model_id"] == "prodit-321m")
     assert prodit_row["family_group"] == "ProDiT"

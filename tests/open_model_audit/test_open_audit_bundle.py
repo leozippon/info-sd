@@ -9,7 +9,6 @@ import pytest
 
 from src.infosd.open_model_audit.cohort import (
     OpenAuditBundle,
-    atomic_write_json_with_sha256,
     atomic_write_jsonl,
     compute_length_quantiles,
     parse_mmcif_ncaco_from_lines,
@@ -21,6 +20,7 @@ from src.infosd.open_model_audit.cohort import (
     validate_canonical_open_audit_bundle,
     write_sha256_sidecar,
 )
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.open_model_audit.metrics import DEPTH_BUCKET_ORDER
 from src.infosd.supply_demand.panmodal_b_ext import load_msa_panel, load_tag_panel_jsonl
 
@@ -138,7 +138,7 @@ def test_quantile_alignment_and_negative_validation_guards(tmp_path: Path) -> No
         atomic_write_jsonl(splits_dir / fn, [], write_sidecar=True)
     np.savez_compressed(splits_dir / "panel_3d_coords.npz")
     write_sha256_sidecar(splits_dir / "panel_3d_coords.npz")
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         tmp_path / "bundle_manifest.json",
         {
             "population_buckets_all": {b: {"n_clusters": 1, "total_residues": 50, "sum_cluster_members": 1} for b in DEPTH_BUCKET_ORDER},

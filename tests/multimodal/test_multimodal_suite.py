@@ -31,10 +31,8 @@ from src.infosd.multimodal import (
     save_packed_multimodal_npz,
     summarize_multimodal_campaign,
 )
-from src.infosd.supply_demand.corpus import (
-    atomic_write_gzip_json,
-    atomic_write_json_with_sha256,
-)
+from src.infosd.supply_demand.corpus import atomic_write_gzip_json
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.supply_demand.spec import AA20, SCALE_SPECS
 
 
@@ -142,7 +140,7 @@ def _make_tiny_multimodal_bundle(bundle_dir: Path, *, seed: int = 19) -> Multimo
             f"three_di_{ct_rec.domain_id}": encode_3di_sequence(ct_rec.three_di),
         },
     )
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         bench_dir / "unseen_fold_contacts_meta.json",
         {
             "schema": "multimodal_unseen_fold_contacts_v1",
@@ -158,7 +156,7 @@ def _make_tiny_multimodal_bundle(bundle_dir: Path, *, seed: int = 19) -> Multimo
             ],
         },
     )
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         bundle_dir / "bundle_manifest.json",
         {"schema": MULTIMODAL_BUNDLE_SCHEMA, "fold_disjointness_verified": True},
     )

@@ -31,9 +31,9 @@ from src.infosd.supply_demand.corpus import (
     BUNDLE_SCHEMA,
     AnnotatedSequence,
     atomic_write_gzip_json,
-    atomic_write_json_with_sha256,
     save_packed_split_npz,
 )
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.supply_demand.model import VariableLengthProteinTransformer
 from src.infosd.supply_demand.spec import AA20, Stage2RunSpec
 
@@ -161,7 +161,7 @@ def test_filter_true_unseen_fold_and_honest_null_phase63_integration(tmp_path: P
         cb_dom1=cb,
         mask_dom1=mask,
     )
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         d5m_bundle / "benchmarks/unseen_fold_contacts_meta.json",
         {
             "domains": [
@@ -190,7 +190,7 @@ def test_filter_true_unseen_fold_and_honest_null_phase63_integration(tmp_path: P
             ]
         },
     )
-    b_sha = atomic_write_json_with_sha256(
+    b_sha = write_json_with_sha256(
         d5m_bundle / "bundle_manifest.json",
         {"schema": BUNDLE_SCHEMA, "splits": {"eval_unseen_fold": unf_m}, "arms": {"M64": {"eval_train_sub": sub_m, "eval_unseen_homolog": hom_m}}},
     )
@@ -220,7 +220,7 @@ def test_filter_true_unseen_fold_and_honest_null_phase63_integration(tmp_path: P
                     "total_tokens": tuf_m["total_tokens"],
                 },
             }
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         holdout_dir / "true_unseen_fold_audit_manifest.json",
         {
             "schema": "s2_1_true_unseen_fold_audit_manifest",
@@ -231,7 +231,7 @@ def test_filter_true_unseen_fold_and_honest_null_phase63_integration(tmp_path: P
             "per_arm": per_arm,
         },
     )
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         holdout_dir / "benchmarks_zero_overlap_index.json",
         {
             "D5M_M64": {
@@ -285,7 +285,7 @@ def test_filter_true_unseen_fold_and_honest_null_phase63_integration(tmp_path: P
     pfam_h_cal = r0["unseen_pfam_recheck"]["H_unseen_pfam_cal"]
     pfam_dcal = r0["unseen_pfam_recheck"]["Delta_cal"]
 
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         d5m_runs / "p2_mdiv_m64_ar_0p5m_e2.json",
         {
             "run_id": "p2_mdiv_m64_ar_0p5m_e2",
@@ -317,7 +317,7 @@ def test_filter_true_unseen_fold_and_honest_null_phase63_integration(tmp_path: P
             ],
         },
     )
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         p63_runs / "s2_1_phase_d25m_m64_ar_8m_e60.json",
         {
             "run_id": "s2_1_phase_d25m_m64_ar_8m_e60",
@@ -451,7 +451,7 @@ def test_s2_3_equal_backbone_split_builder_and_eval_summary(tmp_path: Path) -> N
             "H_mpnn_homolog_bits_per_res": 0.25,
             "H_mpnn_unseen_fold_bits_per_res": 0.24,
         }
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         s2_bundle / "bundle_manifest.json",
         {"schema": BUNDLE_SCHEMA, "arms": s2_arms_manifest},
     )
@@ -473,7 +473,7 @@ def test_s2_3_equal_backbone_split_builder_and_eval_summary(tmp_path: Path) -> N
     save_packed_split_npz(m2k_bundle / "splits/eval_train_sub_T0p1_M2000.npz", tr_m2k[:4])
     save_packed_split_npz(m2k_bundle / "splits/eval_unseen_homolog_T0p1_M2000.npz", hm_m2k)
     save_packed_split_npz(m2k_bundle / "splits/eval_unseen_fold_T0p1_M2000.npz", uf_m2k)
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         m2k_bundle / "bundle_manifest.json",
         {
             "schema": BUNDLE_SCHEMA,

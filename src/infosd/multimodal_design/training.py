@@ -33,7 +33,8 @@ from ..distributed_eval import (
 )
 from ..memory_capacity.optimizers import build_named_optimizer, set_optimizer_lr
 from ..multimodal.training import _sync_ddp_grads
-from ..supply_demand.corpus import atomic_write_json_with_sha256, sha256_file
+from ..supply_demand.corpus import sha256_file
+from ..core.io import write_json_with_sha256
 from ..supply_demand.objectives import (
     PreparedBatch,
     compute_objective_loss,
@@ -1053,7 +1054,7 @@ def execute_s1_multimodal_run(
             "trajectory": trajectory,
             "wall_sec": round(time.perf_counter() - t_run_start, 3),
         }
-        atomic_write_json_with_sha256(runs_dir / f"{spec.run_id}.json", receipt)
+        write_json_with_sha256(runs_dir / f"{spec.run_id}.json", receipt)
         return receipt
     finally:
         if prev_sigterm is not None:
@@ -1489,7 +1490,7 @@ def execute_s2_panmodal_run(
             "trajectory": trajectory,
             "wall_sec": round(time.perf_counter() - t_start, 3),
         }
-        atomic_write_json_with_sha256(runs_dir / f"{spec.run_id}.json", receipt)
+        write_json_with_sha256(runs_dir / f"{spec.run_id}.json", receipt)
         return receipt
     finally:
         if prev_sigterm is not None:

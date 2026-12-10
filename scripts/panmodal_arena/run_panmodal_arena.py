@@ -31,7 +31,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.infosd.architectures.spec import slugify_token  # noqa: E402
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.distributed_eval import (  # noqa: E402
     broadcast_object_from_rank0,
     maybe_autospawn_torchrun,
@@ -54,7 +54,6 @@ from src.infosd.provenance import (  # noqa: E402
     canonical_config_snapshot_and_sha256,
     verify_run_id_config_integrity,
 )
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256  # noqa: E402
 from src.infosd.supply_demand.training import (  # noqa: E402
     ActiveLease,
     SharedLeaseManager,
@@ -82,7 +81,7 @@ def write_arena_queue_json(path: Path, specs: list[ArenaRunSpec], *, description
         "runs": entries,
     }
     assert_no_forbidden_infra_strings(payload, label="arena_queue_json")
-    atomic_write_json_with_sha256(path, payload)
+    write_json_with_sha256(path, payload)
     return payload
 
 

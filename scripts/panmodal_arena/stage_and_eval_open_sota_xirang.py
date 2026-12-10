@@ -52,7 +52,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 
 DEFAULT_HF_MIRROR = "https://hf-mirror.com"
 DEFAULT_GITHUB_API = "https://api.github.com"
@@ -68,24 +68,6 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(4 * 1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
-
-
-def _atomic_write_json_with_sha256(path: Path, payload: Any) -> str:
-    assert_no_forbidden_infra_strings(payload, label=path.name)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    digest = _sha256_file(path)
-    path.with_name(f"{path.name}.sha256").write_text(f"{digest}  {path.name}\n", encoding="utf-8")
-    return digest
 
 
 def _load_open_sota_roster_specs() -> tuple[str, dict[str, Any], tuple[str, ...], Any, Any]:
@@ -880,10 +862,10 @@ def run_stage_mode(args: argparse.Namespace) -> dict[str, Any]:
 
     def _flush_inventory() -> dict[str, Any]:
         doc = _build_inventory_doc()
-        _atomic_write_json_with_sha256(inv_path, doc)
+        write_json_with_sha256(inv_path, doc)
         root_inv = weights_root / "open_sota_inventory.json"
         if root_inv.resolve() != inv_path.resolve() and not args.dry_run:
-            _atomic_write_json_with_sha256(root_inv, doc)
+            write_json_with_sha256(root_inv, doc)
         return doc
 
     n_failures = 0
@@ -1661,7 +1643,7 @@ def run_eval_mode(args: argparse.Namespace) -> dict[str, Any]:
             assert_no_forbidden_infra_strings(payload)
             if args.output_json:
                 out_p = Path(args.output_json).expanduser()
-                _atomic_write_json_with_sha256(out_p, payload)
+                write_json_with_sha256(out_p, payload)
                 print(f"Wrote 3-track x 7-pillar Open-SOTA arena report -> {out_p}", flush=True)
         return payload
     finally:

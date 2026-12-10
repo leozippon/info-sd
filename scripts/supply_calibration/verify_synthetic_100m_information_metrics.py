@@ -35,8 +35,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256, sha256_file
-from src.infosd.core.io import assert_no_forbidden_infra_strings
+from src.infosd.supply_demand.corpus import sha256_file
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 from src.infosd.synthetic_pool import (
     CANONICAL_LOCAL_FROZEN_ROOT,
     ExactBlockTreeSolver,
@@ -612,8 +612,8 @@ def main() -> None:
     }
 
     assert_no_forbidden_infra_strings(payload, label=SCHEMA_NAME)
-    atomic_write_json_with_sha256(args.verified_pool_out, payload)
-    atomic_write_json_with_sha256(args.summary_out, payload)
+    write_json_with_sha256(args.verified_pool_out, payload)
+    write_json_with_sha256(args.summary_out, payload)
 
     print(
         json.dumps(

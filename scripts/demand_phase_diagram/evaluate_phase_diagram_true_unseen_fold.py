@@ -60,7 +60,6 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     AA20_SET,
     THREE_TO_ONE,
     AnnotatedSequence,
-    atomic_write_json_with_sha256,
     cath_topology_of,
     load_packed_split_npz,
     save_packed_split_npz,
@@ -84,7 +83,7 @@ from src.infosd.supply_demand.spec import (  # noqa: E402
     canonicalize_objective,
     objective_display_name,
 )
-from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.core.notation import load_infosd_json  # noqa: E402
 
 AUDIT_MANIFEST_SCHEMA = "s2_1_true_unseen_fold_audit_manifest"
@@ -1132,7 +1131,7 @@ def build_and_audit_true_unseen_fold(
         ],
     }
     bench_idx_path = holdout_out_dir / "benchmarks_zero_overlap_index.json"
-    bench_idx_sha = atomic_write_json_with_sha256(bench_idx_path, bench_zero_overlap_index)
+    bench_idx_sha = write_json_with_sha256(bench_idx_path, bench_zero_overlap_index)
 
     # Expand 21-arm audit to all 63 `(D, M, objective)` grid cells
     cells_63: list[dict[str, Any]] = []
@@ -1201,7 +1200,7 @@ def build_and_audit_true_unseen_fold(
     }
     assert_no_forbidden_infra_strings(audit_manifest, label=AUDIT_MANIFEST_SCHEMA)
     manifest_path = holdout_out_dir / "true_unseen_fold_audit_manifest.json"
-    atomic_write_json_with_sha256(manifest_path, audit_manifest)
+    write_json_with_sha256(manifest_path, audit_manifest)
     print(
         f"[true-uf] Wrote audit manifest -> {manifest_path} "
         f"(common_all21 retained={common_uf_stats['n_true_unseen_fold_retained']}/{n_uf}, "
@@ -1501,7 +1500,7 @@ def build_zero_overlap_contacts_panel(
         "domains": domains_meta,
         "build_wall_sec": round(time.perf_counter() - t0, 2),
     }
-    meta_sha = atomic_write_json_with_sha256(out_meta, meta_doc)
+    meta_sha = write_json_with_sha256(out_meta, meta_doc)
 
     manifest_path = holdout_out_dir / "true_unseen_fold_audit_manifest.json"
     if manifest_path.is_file():
@@ -1514,7 +1513,7 @@ def build_zero_overlap_contacts_panel(
             "n_domains": len(domains_meta),
             "strictly_disjoint_from_all_21_arms": True,
         }
-        atomic_write_json_with_sha256(manifest_path, aud)
+        write_json_with_sha256(manifest_path, aud)
 
     print(
         f"[true-uf-contacts] Packaged {len(domains_meta)} strictly zero-overlap CATH-S40 3D contact domains "
@@ -1634,7 +1633,7 @@ def evaluate_d5m_saved_checkpoints(
             "total_wall_sec": round(time.perf_counter() - t0, 2),
         }
         assert_no_forbidden_infra_strings(payload, label=EVAL_RECEIPTS_SCHEMA)
-        atomic_write_json_with_sha256(out_eval_json, payload)
+        write_json_with_sha256(out_eval_json, payload)
         return payload
 
     dev = (
@@ -1894,7 +1893,7 @@ def evaluate_d5m_saved_checkpoints(
         "total_wall_sec": round(time.perf_counter() - t0, 2),
     }
     assert_no_forbidden_infra_strings(payload, label=EVAL_RECEIPTS_SCHEMA)
-    atomic_write_json_with_sha256(out_eval_json, payload)
+    write_json_with_sha256(out_eval_json, payload)
     return payload
 
 
@@ -2254,7 +2253,7 @@ def build_phase63_true_unseen_fold_comparison_summary(
         "cells": cells_out,
     }
     assert_no_forbidden_infra_strings(summary, label=COMPARISON_SUMMARY_SCHEMA)
-    atomic_write_json_with_sha256(out_comparison_json, summary)
+    write_json_with_sha256(out_comparison_json, summary)
 
     # Also enrich `family_diversity_m4096_summary.json` if requested and present
     if m4096_summary_json is not None and m4096_summary_json.is_file():
@@ -2281,7 +2280,7 @@ def build_phase63_true_unseen_fold_comparison_summary(
                     "true_unseen_fold_vs_unseen_pfam_delta"
                 ]
         assert_no_forbidden_infra_strings(m4096_doc, label="family_diversity_m4096_summary")
-        atomic_write_json_with_sha256(m4096_summary_json, m4096_doc)
+        write_json_with_sha256(m4096_summary_json, m4096_doc)
 
     return summary
 

@@ -180,7 +180,8 @@ def test_adapter_equivalence_and_cli_end_to_end_on_toy_checkpoint(tmp_path: Path
     assert not {"H_train", "delta_h_univ", "delta_h_spec", "delta_h_res"} & set(three)
     assert three["conditioning"] == "pure_sequence_b_ext_0"
     assert tiers["metrics"]["b_ext"]["b_ext_3d_cal"]["conditioning"] == "structure_3d_conditioned"
-    assert tiers["metrics"]["recomputed_minus_in_loop_record"] == {"L_T": pytest.approx(three["L_T"] - 4.0)}
+    d_t = pytest.approx(three["L_T"] - 4.0)
+    assert tiers["metrics"]["recomputed_minus_in_loop_record"] == {"L_T": d_t, "H_t": d_t}
     assert tiers["stage_config"]["assets"]["bundle_manifest_sha256"] == sha256_file(bundle / "bundle_manifest.json")
     mega = load_complete_receipt(out / "megascale.json")["metrics"]
     assert set(mega) == {"zero_shot_likelihood_ranking", "frozen_representation_ridge"}

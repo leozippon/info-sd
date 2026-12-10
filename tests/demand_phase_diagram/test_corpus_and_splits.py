@@ -10,12 +10,12 @@ from src.infosd.supply_demand.corpus import (
     BUNDLE_SCHEMA,
     AnnotatedSequence,
     Stage2Bundle,
-    atomic_write_json_with_sha256,
     build_controlled_natural_splits,
     save_packed_split_npz,
     seq_sha256,
     verify_fold_disjointness,
 )
+from src.infosd.core.io import write_json_with_sha256
 from src.infosd.supply_demand.spec import AA20
 
 
@@ -104,7 +104,7 @@ def test_fold_disjoint_splits_and_token_budget_matching(tmp_path: Path) -> None:
         )
         arms_manifest[arm_id] = {"arm_id": arm_id}
 
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         tmp_path / "bundle_manifest.json",
         {"schema": BUNDLE_SCHEMA, "arms": arms_manifest},
     )
