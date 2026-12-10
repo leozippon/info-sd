@@ -1073,12 +1073,19 @@ SHARD_TASK_RE = re.compile(
 )
 
 
+def _task_family(task_id: str) -> str:
+    """A queue task's source family: its id without the slice/part or chunk suffix."""
+    return re.sub(r"_(s\d{3}_p\d+of\d+|c\d+|s\d+)$", "", task_id)
+
+
 def cmd_final_shard_list(args: argparse.Namespace) -> None:
     """Write the shard `rel_path`s an index build may use: a queue task's shards only once the task is done, and only
     those its final run wrote (manifest written after the task's last claim, so a shard left by an interrupted earlier
     run is never mixed in); a shard named after no queue task only when its source tag matches `--legacy-source-tags`.
     Dot-prefixed directories (uploads in flight) are never listed. A JSON summary beside the list counts what was
-    listed and what was left out, by shard kind, task family or legacy tag, and reason."""
+    listed and what was left out, by shard kind, task family or legacy tag, and reason, and records each shard task
+    family's coverage: its tasks by queue state and the done task ids (partitions are uniform, so done/total is the
+    ingested fraction of the source)."""
     root, q = args.megacorpus_root, args.megacorpus_root / "_work_queue"
     state = {p.stem: sub for sub in QUEUE_SUBDIRS for p in (q / sub).glob("*.json")}
     listed: list[str] = []
@@ -1093,7 +1100,7 @@ def cmd_final_shard_list(args: argparse.Namespace) -> None:
                 ok = bool(args.legacy_source_tags) and _source_tag_allowed(tag, include_source_tags=args.legacy_source_tags)
                 counts[f"{kind}|legacy:{tag}|{'listed' if ok else 'legacy_tag_not_allowed'}"] += 1
             else:
-                family = re.sub(r"_(s\d{3}_p\d+of\d+|c\d+|s\d+)$", "", task)
+                family = _task_family(task)
                 if state[task] != "done":
                     ok, why = False, f"task_{state[task]}"
                 else:
@@ -1110,8 +1117,16 @@ def cmd_final_shard_list(args: argparse.Namespace) -> None:
         raise RuntimeError("No shard qualifies for the index")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text("".join(f"{r}\n" for r in listed), encoding="utf-8")
+    coverage: dict[str, dict[str, Any]] = {}
+    for task, st in sorted(state.items()):
+        if task.startswith(("s3d_", "seq_")):
+            fam = coverage.setdefault(_task_family(task), {"tasks_by_state": Counter(), "done_tasks": []})
+            fam["tasks_by_state"][st] += 1
+            if st == "done":
+                fam["done_tasks"].append(task)
     summary = {"created_utc": _now(), "n_listed": len(listed), "legacy_source_tags": args.legacy_source_tags,
-               "counts": {k: counts[k] for k in sorted(counts)}}
+               "counts": {k: counts[k] for k in sorted(counts)},
+               "task_coverage": {f: {**c, "tasks_by_state": dict(c["tasks_by_state"])} for f, c in coverage.items()}}
     write_json_with_sha256(args.output.with_suffix(".summary.json"), summary)
     log(f"{len(listed)} shards listed in {args.output.name}; {sum(v for k, v in counts.items() if not k.endswith('|listed'))} left out")
 

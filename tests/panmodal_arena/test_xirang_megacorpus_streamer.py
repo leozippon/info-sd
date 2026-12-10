@@ -1422,7 +1422,12 @@ def test_final_shard_list_takes_only_the_final_run_of_done_tasks_and_allowed_leg
     args.func(args)
     assert out.read_text().split() == [
         "seq_shards/seq_part00_shard0000", "struct3d_shards/struct3d_s3d_afdb50_s000_p0of64_zero_part00_shard0000"]
-    counts = json.loads(out.with_suffix(".summary.json").read_text())["counts"]
+    summary = json.loads(out.with_suffix(".summary.json").read_text())
+    assert summary["task_coverage"] == {
+        "s3d_afdb50": {"tasks_by_state": {"done": 1}, "done_tasks": ["s3d_afdb50_s000_p0of64"]},
+        "seq_mgnify_proteins_zero": {"tasks_by_state": {"pending": 1}, "done_tasks": []},
+    }
+    counts = summary["counts"]
     assert counts == {
         "seq_shards|legacy:omg_prot50_00001|legacy_tag_not_allowed": 1,
         "seq_shards|legacy:uniref90_stream|listed": 1,
