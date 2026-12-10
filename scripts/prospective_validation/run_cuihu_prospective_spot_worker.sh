@@ -99,6 +99,54 @@ run_torchrun() {
   return "${RC}"
 }
 
+# A worker makes one pass over a lease-based run queue and skips runs whose lease is still fresh, e.g. one held by
+# a preempted sibling. Re-pass until every spec has a receipt; after a pass without progress, wait out the lease
+# staleness window once and retry before concluding that the remaining runs belong to live workers.
+count_incomplete_queue_runs() {
+  "${PYTHON_BIN}" - "$1" "$2" <<'PY_COUNT'
+import json, pathlib, sys
+queue_path, out_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+specs = json.loads(queue_path.read_text(encoding="utf-8"))["specs"]
+print(sum(1 for spec in specs if not (out_dir / "runs" / f"{spec['run_id']}.json").is_file()))
+PY_COUNT
+}
+
+run_queue_until_drained() {
+  local queue_json="$1" out_dir="$2" phase="$3" bundle_dir="$4"
+  local before after rc waited_for_stale_leases=0
+  while :; do
+    before="$(count_incomplete_queue_runs "${queue_json}" "${out_dir}")" || return 1
+    if [[ "${before}" == "0" ]]; then
+      echo "[$(date -Is)] [${TASK_KEY}] Queue drained: every spec has a receipt." | tee -a "${RUN_LOG}"
+      return 0
+    fi
+    run_torchrun \
+      "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
+      run-worker \
+      --queue-json "${queue_json}" \
+      --out-dir "${out_dir}" \
+      --bundle-dir "${bundle_dir}" \
+      --allow-phase "${phase}" \
+      --repo-root "${CODE_ROOT}" \
+      --checkpoint-interval-sec 240
+    rc=$?
+    [[ "${rc}" != "0" ]] && return "${rc}"
+    after="$(count_incomplete_queue_runs "${queue_json}" "${out_dir}")" || return 1
+    if (( after < before )); then
+      waited_for_stale_leases=0
+      continue
+    fi
+    if [[ "${waited_for_stale_leases}" == "1" ]]; then
+      echo "[$(date -Is)] [${TASK_KEY}] ${after} runs remain leased by live workers; exiting." | tee -a "${RUN_LOG}"
+      return 0
+    fi
+    waited_for_stale_leases=1
+    echo "[$(date -Is)] [${TASK_KEY}] ${after} runs remain leased; waiting 960s for stale leases before a final pass." | tee -a "${RUN_LOG}"
+    sleep 960 &
+    wait $!
+  done
+}
+
 resolve_demand_bundle_dir() {
   if [[ -f "${INPUTS_ROOT}/fixed_d64m_demand_bundle/bundle_manifest.json" ]]; then
     echo "${INPUTS_ROOT}/fixed_d64m_demand_bundle"
@@ -126,15 +174,7 @@ case "${TASK_KEY}" in
       mkdir -p "${DEMAND_OUT}"
       QUEUE_PATH="${DEMAND_OUT}/demand_calibration_queue.json"
     fi
-    run_torchrun \
-      "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
-      run-worker \
-      --queue-json "${QUEUE_PATH}" \
-      --out-dir "${DEMAND_OUT}" \
-      --bundle-dir "${BUNDLE_DIR}" \
-      --allow-phase calibration \
-      --repo-root "${CODE_ROOT}" \
-      --checkpoint-interval-sec 240
+    run_queue_until_drained "${QUEUE_PATH}" "${DEMAND_OUT}" calibration "${BUNDLE_DIR}"
     exit $?
     ;;
 
@@ -148,15 +188,7 @@ case "${TASK_KEY}" in
     DEMAND_OUT="${PROSP_ROOT}/demand_diversity_matrix"
     mkdir -p "${DEMAND_OUT}"
     QUEUE_PATH="${DEMAND_OUT}/demand_blind_queue.json"
-    run_torchrun \
-      "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
-      run-worker \
-      --queue-json "${QUEUE_PATH}" \
-      --out-dir "${DEMAND_OUT}" \
-      --bundle-dir "${BUNDLE_DIR}" \
-      --allow-phase blind \
-      --repo-root "${CODE_ROOT}" \
-      --checkpoint-interval-sec 240
+    run_queue_until_drained "${QUEUE_PATH}" "${DEMAND_OUT}" blind "${BUNDLE_DIR}"
     exit $?
     ;;
 
@@ -197,15 +229,7 @@ case "${TASK_KEY}" in
     fi
     SUPPLY_OUT="${PROSP_ROOT}/supply_data_collapse"
     mkdir -p "${SUPPLY_OUT}"
-    run_torchrun \
-      "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
-      run-worker \
-      --queue-json "${SUPPLY_OUT}/supply_calibration_queue.json" \
-      --out-dir "${SUPPLY_OUT}" \
-      --bundle-dir "${BUNDLE_DIR}" \
-      --allow-phase calibration \
-      --repo-root "${CODE_ROOT}" \
-      --checkpoint-interval-sec 240
+    run_queue_until_drained "${SUPPLY_OUT}/supply_calibration_queue.json" "${SUPPLY_OUT}" calibration "${BUNDLE_DIR}"
     exit $?
     ;;
 
@@ -217,15 +241,7 @@ case "${TASK_KEY}" in
     fi
     SUPPLY_OUT="${PROSP_ROOT}/supply_data_collapse"
     mkdir -p "${SUPPLY_OUT}"
-    run_torchrun \
-      "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
-      run-worker \
-      --queue-json "${SUPPLY_OUT}/supply_blind_queue.json" \
-      --out-dir "${SUPPLY_OUT}" \
-      --bundle-dir "${BUNDLE_DIR}" \
-      --allow-phase blind \
-      --repo-root "${CODE_ROOT}" \
-      --checkpoint-interval-sec 240
+    run_queue_until_drained "${SUPPLY_OUT}/supply_blind_queue.json" "${SUPPLY_OUT}" blind "${BUNDLE_DIR}"
     exit $?
     ;;
 
