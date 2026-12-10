@@ -4,7 +4,7 @@
 Subcommands:
   run      Evaluate a flagship `ckpt_tok_*.pt` or a natural-subset arena `<run_id>.ckpt.pt` (auto-spawns torchrun on
            all visible GPUs). Stages: tiers, probes, megascale, domainome, proteingym217 (`--preset standard`) and
-           additionally cath42, pfmbench_core (`--preset key`). Each stage writes `<output-dir>/<stage>.json` (+ .sha256)
+           additionally cath42 (`--preset key`). Each stage writes `<output-dir>/<stage>.json` (+ .sha256)
            and is skipped on rerun; `milestone_summary.json` lists every stage's status. Exit code 0 only when every
            requested stage is complete.
              python scripts/panmodal_arena/eval_flagship_milestone.py run --checkpoint <ckpt.pt> \
@@ -318,9 +318,6 @@ def build_stage_plans(
             batch_size=bs, precision=args.precision,
         )
 
-    def _pfmbench_core() -> dict[str, Any]:
-        raise NotImplementedError("pfmbench_core has no implementation yet; see the PFMBench core plan")
-
     runners = {
         "tiers": lambda cfg: _tiers(),
         "probes": lambda cfg: _probes(),
@@ -328,7 +325,6 @@ def build_stage_plans(
         "domainome": lambda cfg: _domainome(),
         "proteingym217": _proteingym217,
         "cath42": lambda cfg: _cath42(),
-        "pfmbench_core": lambda cfg: _pfmbench_core(),
     }
     plans = []
     for name in stages:

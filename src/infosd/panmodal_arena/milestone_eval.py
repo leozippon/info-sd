@@ -47,7 +47,6 @@ STAGE_ORDER: tuple[str, ...] = (
     "domainome",
     "proteingym217",
     "cath42",
-    "pfmbench_core",
 )
 PRESETS: dict[str, tuple[str, ...]] = {"standard": STAGE_ORDER[:5], "key": STAGE_ORDER}
 

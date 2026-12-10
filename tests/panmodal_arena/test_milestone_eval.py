@@ -64,7 +64,7 @@ def _meta(model: PanModalArenaModel, sha: str = "a" * 64) -> MilestoneCheckpoint
 
 def test_resolve_stages_presets_order_and_errors() -> None:
     assert resolve_stages("standard", None) == ("tiers", "probes", "megascale", "domainome", "proteingym217")
-    assert resolve_stages("key", None)[-2:] == ("cath42", "pfmbench_core")
+    assert resolve_stages("key", None) == (*resolve_stages("standard", None), "cath42")
     assert resolve_stages(None, ["cath42", "tiers"]) == ("tiers", "cath42")
     for preset, stages in (("standard", ["tiers"]), (None, None), (None, ["tiers", "bogus"])):
         with pytest.raises(ValueError):
@@ -166,7 +166,7 @@ def test_adapter_equivalence_and_cli_end_to_end_on_toy_checkpoint(tmp_path: Path
     status = {k: v["status"] for k, v in summary["stages"].items()}
     assert status == {
         "tiers": "complete", "probes": "complete", "megascale": "complete", "domainome": "failed",
-        "proteingym217": "not_requested", "cath42": "not_requested", "pfmbench_core": "not_requested",
+        "proteingym217": "not_requested", "cath42": "not_requested",
     }
     assert summary["stages"]["domainome"]["error"] == (
         "RuntimeError: stage configuration failed: FileNotFoundError: --domainome-cohort-json was not given"
