@@ -16,7 +16,6 @@ from src.infosd.prospective_validation import three_objective_capacity_knee as k
 from src.infosd.prospective_validation.demand_supply_matrix import (
     BUNDLE_SCHEMA,
     ProspectiveNaturalBundle,
-    atomic_write_canonical_infosd_json,
     evaluate_logits_at_fixed_temperature,
     evaluate_unified_three_tier_readout,
 )
@@ -49,7 +48,7 @@ def _source_bundle(root: Path) -> Path:
     save_packed_split_npz(splits / f"eval_train_M{M_TIER}.npz", train[:12])
     save_packed_split_npz(splits / f"eval_unseen_homolog_M{M_TIER}.npz", homolog)
     save_packed_split_npz(splits / "eval_unseen_fold.npz", fold)
-    atomic_write_canonical_infosd_json(
+    knee.write_json_with_sha256(
         root / "source_bundle" / "bundle_manifest.json",
         {"schema": BUNDLE_SCHEMA, "seed": 1, "target_d_tokens": sum(len(r.sequence) for r in train)},
     )
@@ -445,7 +444,7 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
             "parameter_counts": {"n_params_total": int(p), "n_params_core": int(0.99 * p), "n_params_active_core": int(0.99 * p)},
             "trajectory": trajectory,
         }
-        atomic_write_canonical_infosd_json(out / folder / f"{run_id}.json", doc)
+        knee.write_json_with_sha256(out / folder / f"{run_id}.json", doc)
 
     def _point(objective: str, p: float, epoch: int, offset: float) -> dict:
         early = epoch < 40
