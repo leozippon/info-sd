@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.panmodal_arena.xirang import boot_flagship  # noqa: E402
+from scripts.panmodal_arena.xirang import check_index_family_declaration as decl_check  # noqa: E402
 from scripts.panmodal_arena.xirang import stage_epoch_shards as stager  # noqa: E402
 from src.infosd.panmodal_arena.epoch_shard_plan import EPOCH_BOUNDARY_FILENAME, EPOCH_BOUNDARY_SCHEMA  # noqa: E402
 from src.infosd.panmodal_arena.megacorpus import SequenceMegacorpusShard  # noqa: E402
@@ -238,6 +239,31 @@ def test_ingest_sidecar_asks_for_fewer_workers_on_the_node_that_holds_the_checkp
     assert boot_flagship.ingest_sidecar_args({"gpus_per_node": 8}, 6) == ("20", "16-95")
     assert boot_flagship.ingest_sidecar_args({"gpus_per_node": 4}, 0) == ("8", "16-47")
     assert boot_flagship.ingest_sidecar_args({}, 3) == ("20", "16-95")  # eight GPUs per node by default
+
+
+def test_the_family_declaration_check_finds_before_boot_what_the_dataset_would_refuse() -> None:
+    # The dataset refuses a disagreeing index minutes into a boot; this is the same comparison on the document alone
+    doc = {
+        "seq_shards": [
+            {"shard_id": "a", "source_tag": "uniref50", "family_ids_layer1": True},
+            {"shard_id": "b", "source_tag": "omg_prot50_part3", "family_ids_layer1": False},
+        ]
+    }
+    bad, layer1, other = decl_check.check_index_document(doc)
+    assert bad == []
+    assert any("uniref50" in line for line in layer1)
+    assert any("omg_prot50_part3" in line for line in other)
+
+    doc["seq_shards"][1]["family_ids_layer1"] = True  # the index claims OMG's assembly prefixes are families
+    bad, _, _ = decl_check.check_index_document(doc)
+    assert len(bad) == 1 and "omg_prot50_part3" in bad[0]
+
+    # An index predating the declaration records nothing, which is reported rather than passed over in silence
+    bare, layer1_bare, _ = decl_check.check_index_document(
+        {"seq_shards": [{"shard_id": "c", "source_tag": "uniref90_stream"}]}
+    )
+    assert bare == []
+    assert any("no declaration recorded" in line for line in layer1_bare)
 
 
 def test_a_job_that_keeps_its_cores_for_training_asks_for_no_ingestion_sidecar() -> None:
