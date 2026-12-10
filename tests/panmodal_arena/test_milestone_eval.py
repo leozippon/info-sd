@@ -374,9 +374,20 @@ def test_watcher_creates_one_job_per_verified_request_retries_and_stages_receipt
     _write_sealed_json(eval_dir / "milestone_summary.json", {"status": "complete"})
     (eval_dir / "milestone_eval.log").write_text("log\n", encoding="utf-8")
     assert not watcher.cycle() and not (dest / "tiers.json").exists()
-    _write_sealed_json(eval_dir / "tiers.json", {"status": "complete", "delta_h_shared_cal": 0.3})
+    tiers = {"Delta_cal": 0.0131, "delta_h_shared_cal": 0.3, "delta_h_family": 0.04, "delta_h_individual": 0.01,
+             "H_unseen_homolog": 3.9, "optimal_temperature": 1.4, "guardrail_violated": False}
+    _write_sealed_json(eval_dir / "tiers.json", {"status": "complete", "stage": "tiers",
+                                                "metrics": {"three_tier": tiers}})
     assert watcher.cycle()
     assert sorted(f.name for f in dest.iterdir()) == [
         "milestone_summary.json", "milestone_summary.json.sha256", "tiers.json", "tiers.json.sha256"
     ]
     assert sha256_file(dest / "tiers.json") == sha256_file(eval_dir / "tiers.json") and len(jobs.jobs) == 2
+
+    # Every milestone's calibration error and gains reach the watcher's log, and leaving the floor raises an alert
+    lines = (tmp_path / "watch.log").read_text(encoding="utf-8")
+    assert f"readout {eval_dir.name}: Delta_cal=0.0131 delta_h_shared_cal=0.3 delta_h_family=0.04" in lines
+    assert f"ALERT {eval_dir.name}: Delta_cal 0.0131 bits/res is above the" in lines
+    watcher.report_tier_readouts(tmp_path / "absent")
+    assert f"readout absent: no {watch.TIER_RECEIPT_FILENAME} staged" in (
+        tmp_path / "watch.log").read_text(encoding="utf-8")

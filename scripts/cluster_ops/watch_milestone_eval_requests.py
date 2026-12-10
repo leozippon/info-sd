@@ -54,6 +54,14 @@ SUMMARY_FILENAME = "milestone_summary.json"
 JOB_PREFIX = "infosd-mseval-"
 DEFAULT_RESULTS_ROOT = REPO_ROOT / "results/flagship_sizing_and_pretraining/panmodal_flagship/milestone_evals"
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
+# Readouts of the `tiers` stage reported for every milestone, calibration error first: on a capacity sweep
+# `Delta_cal` stays at or below 0.001 bits/res up to the knee and reaches 0.0075, 0.143, 0.694 and 2.600 above it,
+# so climbing off that floor while the reusable gains flatten is how a too-large model shows itself inside one run.
+TIER_RECEIPT_FILENAME = "tiers.json"
+REPORTED_TIER_KEYS = ("Delta_cal", "delta_h_shared_cal", "delta_h_family", "delta_h_individual",
+                      "H_unseen_homolog", "optimal_temperature")
+# In-loop values of the healthy pilots reach 8e-4 bits/res; the sweep's first over-capacity rung is 7.5e-3
+DELTA_CAL_FLOOR_BITS_PER_RES = 0.002
 
 
 class ClusterError(RuntimeError):
@@ -248,6 +256,32 @@ class Watcher:
         local = Path(self.args.results_root) / str(req.doc["run_id"]) / req.eval_dirname / SUMMARY_FILENAME
         return local.is_file() and json.loads(local.read_text(encoding="utf-8")) == req.summary
 
+    def report_tier_readouts(self, dest: Path) -> None:
+        """Log the milestone's three-tier readouts, and alert when calibration error leaves its floor."""
+        receipt = dest / TIER_RECEIPT_FILENAME
+        if not receipt.is_file():
+            self.log(f"readout {dest.name}: no {TIER_RECEIPT_FILENAME} staged")
+            return
+        try:
+            tiers = (json.loads(receipt.read_text(encoding="utf-8")).get("metrics") or {}).get("three_tier") or {}
+        except (OSError, ValueError) as err:
+            self.log(f"ERROR reading {receipt}: {err}")
+            return
+        shown = " ".join(
+            f"{k}={tiers[k]:.6g}" if isinstance(tiers.get(k), (int, float)) else f"{k}={tiers.get(k)}"
+            for k in REPORTED_TIER_KEYS
+        )
+        self.log(f"readout {dest.name}: {shown}")
+        d_cal = tiers.get("Delta_cal")
+        if isinstance(d_cal, (int, float)) and float(d_cal) > DELTA_CAL_FLOOR_BITS_PER_RES:
+            self.log(
+                f"ALERT {dest.name}: Delta_cal {float(d_cal):.4g} bits/res is above the {DELTA_CAL_FLOOR_BITS_PER_RES} "
+                "floor of a model inside its capacity; read it with the reusable gains, which flatten when the "
+                "model is over capacity"
+            )
+        if tiers.get("guardrail_violated"):
+            self.log(f"ALERT {dest.name}: the in-loop calibration guardrail is violated")
+
     def cycle(self) -> bool:
         """One discovery / job-creation / receipt-staging pass; returns False when any step hit an error."""
         run_root = f"{xirang.STORAGE_ROOT}/{self.args.run_dir}"
@@ -271,6 +305,7 @@ class Watcher:
                 try:
                     n = stage_receipts(self.dev, f"{run_root}/{EVAL_SUBDIR}/{req.eval_dirname}", dest)
                     self.log(f"staged {n} receipts of {req.eval_dirname} ({req.summary.get('status')}) into {dest}")
+                    self.report_tier_readouts(dest)
                 except (ClusterError, OSError, ValueError, tarfile.TarError) as err:
                     self.log(f"ERROR staging receipts of {req.eval_dirname}: {err}")
                     ok = False
