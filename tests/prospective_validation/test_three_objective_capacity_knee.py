@@ -365,15 +365,20 @@ def test_queue_runs_small_capacities_first_and_the_expensive_second_seed_last(tm
     assert not any(s.m_superfamilies == 2048 for s in knee.build_knee_queue(design, m_superfamilies=512))  # nor without that corpus
 
 
-def test_queue_rebuild_adds_and_drops_specs_and_never_alters_one(tmp_path: Path) -> None:
+def test_queue_rebuild_adds_specs_drops_them_on_request_and_never_alters_one(tmp_path: Path) -> None:
     design = knee.load_knee_design()
     queue_json = tmp_path / "queue.json"
     first = knee.build_knee_queue({**design, "replication": []}, m_superfamilies=512, second_corpus_m=2048)
     knee.write_knee_queue(first, queue_json, design=design)
 
-    # Rebuilt with further seeds and without a wave: the specs that stay are the ones the workers already know.
+    # Rebuilt with further seeds and without a wave: the specs that stay are the ones the workers already know,
+    # and the wave is dropped only on request.
     rebuilt = knee.build_knee_queue({**design, "refinement_scales": []}, m_superfamilies=512, second_corpus_m=2048)
-    doc = knee.write_knee_queue(rebuilt, queue_json, design=design)
+    before = queue_json.read_bytes()
+    with pytest.raises(RuntimeError, match="drops 15 queued specs"):
+        knee.write_knee_queue(rebuilt, queue_json, design=design)
+    assert queue_json.read_bytes() == before
+    doc = knee.write_knee_queue(rebuilt, queue_json, design=design, drop_specs=True)
     known = {s.run_id: s for s in first}
     refinement = [s.run_id for s in first if s.wave == "refinement"]
     assert refinement and doc["dropped_run_ids"] == refinement
@@ -385,7 +390,7 @@ def test_queue_rebuild_adds_and_drops_specs_and_never_alters_one(tmp_path: Path)
     before = queue_json.read_bytes()
     altered = knee.build_knee_queue({**design, "epochs": 100}, m_superfamilies=512, second_corpus_m=2048)
     with pytest.raises(RuntimeError, match="alters .* queued specs"):
-        knee.write_knee_queue(altered, queue_json, design=design)
+        knee.write_knee_queue(altered, queue_json, design=design, drop_specs=True)
     assert queue_json.read_bytes() == before
 
     for broken in ({"wave_order": design["wave_order"][:-1]}, {"replication": [{**design["replication"][0], "m_superfamilies": 1024}]}):

@@ -359,12 +359,15 @@ def build_knee_queue(
     return [spec for wave in design["wave_order"] for spec in waves.get(wave, [])]
 
 
-def write_knee_queue(specs: Sequence[KneeRunSpec], queue_json: Path | str, *, design: Mapping[str, Any]) -> dict[str, Any]:
+def write_knee_queue(
+    specs: Sequence[KneeRunSpec], queue_json: Path | str, *, design: Mapping[str, Any], drop_specs: bool = False
+) -> dict[str, Any]:
     """Write the queue; over an existing queue, without disturbing the runs of its output directory.
 
-    A run is found by its run id and resumes only under an identical spec, so a rebuild may add specs, reorder
-    them and drop them, and never alters one. A dropped spec (`dropped_run_ids`) is no longer started or
-    resumed; what it has written (a finished or a running receipt) stays as data for the analysis.
+    A run is found by its run id and resumes only under an identical spec, so a rebuild may add and reorder
+    specs and never alters one. It drops queued specs only with `drop_specs`: a dropped spec
+    (`dropped_run_ids`) is no longer started or resumed, and what it has written (a finished or a running
+    receipt) stays as data for the analysis.
     """
     path = Path(queue_json)
     dropped: list[str] = []
@@ -375,6 +378,8 @@ def write_knee_queue(specs: Sequence[KneeRunSpec], queue_json: Path | str, *, de
         if altered:
             raise RuntimeError(f"{path}: this design alters {len(altered)} queued specs, for example {altered[:3]}")
         dropped = [item["run_id"] for item in previous if item["run_id"] not in rebuilt]
+        if dropped and not drop_specs:
+            raise RuntimeError(f"{path}: this design drops {len(dropped)} queued specs, for example {dropped[:3]}")
     by_wave: dict[str, int] = defaultdict(int)
     for spec in specs:
         by_wave[f"{spec.wave}_world_size_{spec.world_size}"] += 1
