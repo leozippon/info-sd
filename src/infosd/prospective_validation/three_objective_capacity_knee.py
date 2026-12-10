@@ -32,7 +32,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -72,6 +72,7 @@ from ..supply_demand.corpus import load_packed_split_npz
 from ..supply_demand.evaluation import _deterministic_valid_mask
 from ..supply_demand.objectives import (
     PackedSequenceStore,
+    PreparedBatch,
     compute_objective_loss,
     encode_aa_sequence,
     prepare_ar_batch,
@@ -140,6 +141,12 @@ READOUT_LOSS: dict[str, str] = {
     "mdm": "elbo_stratified_mask_rates",
 }
 RANDOM_POOL_SEQ_LEN: int = 256
+
+# Memory of a training pass. The activations kept for the backward pass grow with the token positions of the
+# pass times `n_layers * (4 d_model + d_ff)` (CPU measurements of the 1M to 8M tiers agree within 5%), not with
+# the parameter count. One 80 GiB GPU holds the 512-sequence step of the 2M and 4M tiers, 7,552 per position,
+# and not that of the 8M tier, 13,440.
+SINGLE_PASS_MAX_FOOTPRINT: int = 512 * 7_552
 RANDOM_POOL_READOUT_SEQUENCES: int = 4096
 
 # Trajectory-epoch estimators, with the repository's existing definitions: `E_gen` is the first epoch at
@@ -1031,6 +1038,39 @@ def is_knee_run_completed(runs_dir: Path, run_id: str) -> bool:
     return bool(recorded) and recorded[0] == sha256_file(path)
 
 
+def forward_micro_batch_size(step_batch_size: int, scale: Any) -> int:
+    """Sequences per forward and backward pass of a single-GPU step of `step_batch_size` sequences.
+
+    A step within `SINGLE_PASS_MAX_FOOTPRINT` is one pass. A larger one is split into the fewest equal
+    micro-batches that each stay within half of it, whose gradients accumulate into the same full-batch update.
+    """
+    footprint = int(step_batch_size) * int(scale.n_layers) * (4 * int(scale.d_model) + int(scale.d_ff))
+    if footprint <= SINGLE_PASS_MAX_FOOTPRINT:
+        return int(step_batch_size)
+    return math.ceil(step_batch_size / math.ceil(2.0 * footprint / SINGLE_PASS_MAX_FOOTPRINT))
+
+
+def split_prepared_batch(prep: PreparedBatch, micro_batch_size: int) -> list[tuple[PreparedBatch, float]]:
+    """`prep` in micro-batches of at most `micro_batch_size` sequences, each with its share of the batch loss.
+
+    The batch loss of `compute_objective_loss` is a ratio of sums over sequences, of supervised positions for
+    `ar` and `mlm_15` and of sequence lengths for the masked-diffusion objective. A micro-batch's loss times its
+    share of that denominator therefore sums to the batch loss, and the gradients to the batch gradient. The
+    masks and the padding are the batch's own, and a batch that fits is returned whole with share 1.
+    """
+    n_sequences = int(prep.lengths.shape[0])
+    if micro_batch_size >= n_sequences:
+        return [(prep, 1.0)]
+    weights = (prep.lengths if prep.objective == TRAINING_OBJECTIVE["mdm"] else prep.loss_mask.sum(dim=1)).to(dtype=torch.float64)
+    total = float(weights.sum().item())
+    parts = []
+    for start in range(0, n_sequences, int(micro_batch_size)):
+        rows = slice(start, start + int(micro_batch_size))
+        part = replace(prep, **{f.name: getattr(prep, f.name)[rows] for f in fields(prep) if f.name != "objective"})
+        parts.append((part, float(weights[rows].sum().item()) / total))
+    return parts
+
+
 def build_knee_model(
     objective: str,
     scale_id: str,
@@ -1070,7 +1110,9 @@ def execute_knee_run(
     """Train one spec for its own horizon and read it out at every trajectory epoch.
 
     Linear warmup over `warmup_steps`, then a constant learning rate with no cooldown, so every trajectory epoch
-    is a snapshot of one run and a longer horizon extends a shorter one unchanged. The data order, the
+    is a snapshot of one run and a longer horizon extends a shorter one unchanged. A single-GPU step too large
+    for one pass (`forward_micro_batch_size`) accumulates the gradients of its micro-batches into the same
+    full-batch update; the ranks of a distributed run each take their share of the step in one pass. The data order, the
     masks and the learning rate are functions of `(seed, epoch, step)` only; with the model, the optimizer
     and the trajectory in one rolling checkpoint, a resumed run continues the interrupted one exactly.
     Every trajectory epoch rewrites a `running` receipt under `partial_runs/`; the `complete` receipt goes to
@@ -1141,12 +1183,13 @@ def execute_knee_run(
     )
     param_counts = count_prospective_parameters(backbone)
 
-    micro_bs = int(spec.global_batch_size) // int(ctx.world_size)
+    rank_batch = int(spec.global_batch_size) // int(ctx.world_size)
+    pass_batch = forward_micro_batch_size(rank_batch, backbone.spec) if int(ctx.world_size) == 1 else rank_batch
     lengths_np = train_store.lengths
 
     def _epoch_steps(epoch: int) -> list[list[np.ndarray]]:
         return _build_epoch_length_sorted_microbatches(
-            lengths_np, micro_batch_size=micro_bs, world_size=ctx.world_size, seed=int(spec.seed), epoch_1based=epoch
+            lengths_np, micro_batch_size=rank_batch, world_size=ctx.world_size, seed=int(spec.seed), epoch_1based=epoch
         )
 
     steps_per_epoch = len(_epoch_steps(1))
@@ -1173,6 +1216,7 @@ def execute_knee_run(
         "peak_lr": float(peak_lr),
         "warmup_steps": int(warmup_steps),
         "steps_per_epoch": int(steps_per_epoch),
+        "forward_micro_batch_size": int(pass_batch),
     }
 
     epoch, microstep, global_step, elapsed_prev = 1, 0, 0, 0.0
@@ -1210,7 +1254,7 @@ def execute_knee_run(
     t_start = time.perf_counter()
     last_ckpt_t = last_hb_t = t_start
     last_loss_bits = float("nan")
-    eval_batch = max(8, micro_bs)
+    eval_batch = max(8, rank_batch)  # one pass: an evaluation keeps no activations for a backward pass
 
     def _wall() -> float:
         return float(elapsed_prev + (time.perf_counter() - t_start))
@@ -1351,15 +1395,19 @@ def execute_knee_run(
                     valid = torch.arange(tokens.shape[1], device=ctx.device).unsqueeze(0) < lengths.unsqueeze(1)
                     with autocast:
                         loss = train_model(tokens, valid, right_padded=True).float().sum() * 0.0
+                    loss.backward()
                 else:
                     tokens, lengths = train_store.collate_indices(my_indices, device=ctx.device, pad_to_multiple=8)
                     prep = prepare_objective_batch(TRAINING_OBJECTIVE[spec.objective], tokens, lengths, generator=generator)
-                    with autocast:
-                        logits = train_model(prep.input_ids, prep.attention_mask, right_padded=True)
-                    raw_loss = compute_objective_loss(logits, prep)
-                    last_loss_bits = float(raw_loss.detach().item() / LN2)
-                    loss = raw_loss * (float(ctx.world_size) / float(sum(1 for s in rank_slices if s.size > 0)))
-                loss.backward()
+                    rank_weight = float(ctx.world_size) / float(sum(1 for s in rank_slices if s.size > 0))
+                    step_loss = 0.0
+                    for part, share in split_prepared_batch(prep, pass_batch):
+                        with autocast:
+                            logits = train_model(part.input_ids, part.attention_mask, right_padded=True)
+                        part_loss = compute_objective_loss(logits, part) * share
+                        step_loss += float(part_loss.detach().item())
+                        (part_loss * rank_weight).backward()
+                    last_loss_bits = step_loss / LN2
                 global_step += 1
                 microstep += 1
                 steps_this_call += 1

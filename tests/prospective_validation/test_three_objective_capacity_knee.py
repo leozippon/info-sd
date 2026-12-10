@@ -21,7 +21,7 @@ from src.infosd.prospective_validation.demand_supply_matrix import (
     evaluate_unified_three_tier_readout,
 )
 from src.infosd.supply_demand.corpus import AnnotatedSequence, load_packed_split_npz, save_packed_split_npz
-from src.infosd.supply_demand.objectives import PackedSequenceStore
+from src.infosd.supply_demand.objectives import PackedSequenceStore, compute_objective_loss, prepare_objective_batch
 
 M_TIER = 6
 LARGER_TIER = 8  # a second corpus: the six superfamilies of `M_TIER` and two more
@@ -282,6 +282,67 @@ def test_ar_and_random_pool_runs_complete_with_their_own_readouts(tmp_path: Path
     assert last["c_tot_t"] == pytest.approx(expected) and last["c_tot_t"] >= 0.0
     with pytest.raises(RuntimeError, match="world_size"):
         knee.execute_knee_run(_spec("ar", world_size=8), tmp_path / "out", bundle=compact_bundle, device="cpu")
+
+
+def test_accumulated_micro_batches_take_the_full_batch_step(
+    tmp_path: Path, compact_bundle: ProspectiveNaturalBundle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The single-GPU tiers that hold their 512-sequence step in one pass keep it; the 8M tier takes four passes.
+    design = knee.load_knee_design()
+    tiers = {s for s in design["core_scales"] + design["refinement_scales"] + design["extra_low_scales"]["ar"]}
+    tiers = {s for s in tiers if knee.parse_nominal_params(s)[1] <= design["single_gpu_max_params"]}
+    per_pass = {}
+    for scale in tiers:
+        target = knee.parse_nominal_params(scale)[1]
+        model, _, _ = knee.build_knee_model("mlm_15", scale, target_p_total=target, max_seq_len=64, device=torch.device("cpu"))
+        per_pass[scale] = knee.forward_micro_batch_size(design["training"]["global_batch_size"], model.spec)
+    assert per_pass == {**dict.fromkeys(("0.05m", "0.1m", "0.2m", "0.5m", "1m", "2m", "4m"), 512), "8m": 128}
+
+    # Micro-batches of a prepared batch keep its masks and padding, and their weighted losses and gradients sum to
+    # the batch's, for each objective's own normalisation.
+    store = compact_bundle.load_tier_stores(M_TIER)["train"]
+    longest = np.argsort(store.lengths, kind="mergesort")[-13:]
+    for objective in knee.OBJECTIVES:
+        torch.manual_seed(0)
+        model, _, _ = knee.build_knee_model(objective, TINY_SCALE, target_p_total=20_000, max_seq_len=96, device=torch.device("cpu"))
+        tokens, lengths = store.collate_indices(longest, device=torch.device("cpu"), pad_to_multiple=8)
+        prep = prepare_objective_batch(knee.TRAINING_OBJECTIVE[objective], tokens, lengths, generator=torch.Generator().manual_seed(1))
+        assert knee.split_prepared_batch(prep, 13) == [(prep, 1.0)]
+
+        def _gradient() -> torch.Tensor:
+            flat = torch.cat([p.grad.flatten() for p in model.parameters() if p.grad is not None]).clone()
+            model.zero_grad()
+            return flat
+
+        whole = compute_objective_loss(model(prep.input_ids, prep.attention_mask, right_padded=True), prep)
+        whole.backward()
+        whole_gradient = _gradient()
+        parts = knee.split_prepared_batch(prep, 5)
+        assert [int(part.lengths.shape[0]) for part, _ in parts] == [5, 5, 3] and sum(share for _, share in parts) == pytest.approx(1.0, abs=1e-12)
+        assert torch.equal(torch.cat([part.input_ids for part, _ in parts]), prep.input_ids)
+        accumulated = 0.0
+        for part, share in parts:
+            loss = compute_objective_loss(model(part.input_ids, part.attention_mask, right_padded=True), part) * share
+            loss.backward()
+            accumulated += float(loss.detach())
+        assert accumulated == pytest.approx(float(whole.detach()), rel=1e-6)
+        assert float((_gradient() - whole_gradient).abs().max()) < 1e-5 * float(whole_gradient.abs().max())
+
+    # A run whose steps are split takes the same optimizer steps as one that holds them whole, and records its micro-batch.
+    spec = _spec("mdm", epochs=1, trajectory_epochs=(1,))
+    whole_run = knee.execute_knee_run(spec, tmp_path / "whole", bundle=compact_bundle, device="cpu")
+    monkeypatch.setattr(knee, "forward_micro_batch_size", lambda step_batch_size, scale: 5)
+    split_run = knee.execute_knee_run(spec, tmp_path / "split", bundle=compact_bundle, device="cpu")
+    assert whole_run["optimizer_meta"]["forward_micro_batch_size"] == 16 and split_run["optimizer_meta"]["forward_micro_batch_size"] == 5
+    assert whole_run["trajectory"][0]["global_step"] == split_run["trajectory"][0]["global_step"]
+    weights = [
+        torch.load(tmp_path / name / "checkpoints" / spec.run_id / "ckpt_latest.pt", weights_only=False)["model_state_dict"]
+        for name in ("whole", "split")
+    ]
+    assert whole_run["optimizer_meta"]["steps_per_epoch"] >= 4
+    assert max(float((weights[0][k] - weights[1][k]).abs().max()) for k in weights[0]) < 1e-5  # weights of order one
+    for key in ("L_T", "L_H", "L_F", "delta_h_reuse"):
+        assert whole_run["trajectory"][0][key] == pytest.approx(split_run["trajectory"][0][key], abs=1e-6), key
 
 
 def test_larger_tier_is_also_read_out_on_the_smallest_tiers_unseen_homologs(tmp_path: Path, compact_bundle: ProspectiveNaturalBundle) -> None:
