@@ -494,15 +494,18 @@ def cmd_chunk_fasta(args: argparse.Namespace) -> None:
         hub.stage(f"{SEQ_STAGE_REL}/{tag}_chunk{idx:04d}.fa.gz", chunk_p)
         _stage_progress(n_chunks=idx + 1, n_records=n_records)
 
+    def _open_chunk() -> gzip.GzipFile:  # no timestamp in the header: a resumed run writes byte-identical chunks
+        return gzip.GzipFile(chunk_p, "wb", compresslevel=1, mtime=0)
+
     idx, count, n_total = progress["n_chunks"], 0, n_skip
-    out = gzip.open(chunk_p, "wb", compresslevel=1)
+    out = _open_chunk()
     for line in _iter_source_fasta_lines(hub, args, n_skip, cluster_of):
         if line.startswith(b">"):
             if count >= rpc:
                 out.close()
                 _stage_chunk(idx, n_total)
                 idx, count = idx + 1, 0
-                out = gzip.open(chunk_p, "wb", compresslevel=1)
+                out = _open_chunk()
             count += 1
             n_total += 1
         out.write(line)
