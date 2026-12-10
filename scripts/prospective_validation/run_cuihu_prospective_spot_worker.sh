@@ -65,7 +65,7 @@ CHILD_PID=""
 PREEMPTED=0
 _forward_term() {
   PREEMPTED=1
-  echo "[$(date -Is)] Caught SIGTERM/SIGINT; forwarding SIGTERM to torchrun (pid=${CHILD_PID:-none}) for emergency atomic checkpoint..."
+  echo "[$(date -Is)] Caught SIGTERM/SIGINT; forwarding SIGTERM to torchrun (pid=${CHILD_PID:-none}) for emergency atomic checkpoint..." | tee -a "${RUN_LOG:-/dev/null}"
   if [[ -n "${CHILD_PID}" ]] && kill -0 "${CHILD_PID}" 2>/dev/null; then
     kill -TERM "${CHILD_PID}" 2>/dev/null || true
     wait "${CHILD_PID}" 2>/dev/null || true
@@ -245,7 +245,27 @@ case "${TASK_KEY}" in
     exit $?
     ;;
 
-  struct_div_pureseq|struct_div_lowfold|struct_div_highfold|struct_div_shuffled)
+  struct_div_*)
+    # Task key: struct_div_<pureseq|low|mid|high|shuffled|fullpool>[_seed<digits>]; the arms are built once (prepare
+    # seed fixed) and the optional suffix only changes the training seed, keying receipts and checkpoints per seed.
+    ARM_KEY="${TASK_KEY#struct_div_}"
+    SEED_ARGS=()
+    if [[ "${ARM_KEY}" =~ ^(.+)_seed([0-9]+)$ ]]; then
+      ARM_KEY="${BASH_REMATCH[1]}"
+      SEED_ARGS=(--seed "${BASH_REMATCH[2]}")
+    fi
+    case "${ARM_KEY}" in
+      pureseq)  ARM_ID="pure_seq_0struct" ;;
+      low)      ARM_ID="paired_low_fold_diversity" ;;
+      mid)      ARM_ID="paired_mid_fold_diversity" ;;
+      high)     ARM_ID="paired_high_fold_diversity" ;;
+      shuffled) ARM_ID="shuffled_high_fold_diversity" ;;
+      fullpool) ARM_ID="paired_full_pool" ;;
+      *)
+        echo "[ERROR] Unknown structure diversity task key '${TASK_KEY}' (arm must be pureseq|low|mid|high|shuffled|fullpool)" | tee -a "${RUN_LOG}" >&2
+        exit 2
+        ;;
+    esac
     STRUCT_OUT="${PROSP_ROOT}/structure_diversity_intervention"
     ARMS_DIR="${INPUTS_ROOT}/structure_diversity_arms"
     MEGA_SRC="${INPUTS_ROOT}/zero_leakage_3d_pool"
@@ -257,7 +277,7 @@ case "${TASK_KEY}" in
       if mkdir "${STRUCT_LOCK}" 2>/dev/null; then
         date +%s > "${STRUCT_LOCK}/hb"
         if [[ ! -f "${STRUCT_SENTINEL}" ]]; then
-          echo "[$(date -Is)] [${TASK_KEY}] Acquired lock; building 300k 3D structure diversity & shuffled-pairing arms..." >> "${RUN_LOG}"
+          echo "[$(date -Is)] [${TASK_KEY}] Acquired lock; building length-matched 100k-chain fold-diversity, shuffled-pairing and full-pool 3D arms..." >> "${RUN_LOG}"
           ( while [[ -d "${STRUCT_LOCK}" ]]; do date +%s > "${STRUCT_LOCK}/hb" 2>/dev/null || true; sleep 30; done ) &
           HB_PID=$!
           rm -rf "${ARMS_DIR}"
@@ -266,8 +286,7 @@ case "${TASK_KEY}" in
             --output-dir "${ARMS_DIR}" \
             --eval-bundle-dir "${STEP2_BUNDLE}" \
             --target-seq-real-tokens 100000000 \
-            --medium-3d-chains 300000 \
-            --large-3d-chains 300000 \
+            --matched-3d-chains 100000 \
             --total-realized-tokens 1400000000 \
             --milestone-every-realized-tokens 100000000 >> "${RUN_LOG}" 2>&1
           PREP_RC=$?
@@ -294,35 +313,13 @@ case "${TASK_KEY}" in
       fi
     done
 
-    case "${TASK_KEY}" in
-      struct_div_pureseq)  ARM_ID="pure_seq_0struct" ;;
-      struct_div_lowfold)  ARM_ID="paired_300k_low_fold_diversity" ;;
-      struct_div_highfold) ARM_ID="paired_300k_high_fold_diversity" ;;
-      struct_div_shuffled) ARM_ID="shuffled_300k_high_fold_diversity" ;;
-    esac
     run_torchrun \
       "${CODE_ROOT}/scripts/prospective_validation/run_3d_diversity_intervention.py" \
       run-structure-arm \
       --arms-dir "${ARMS_DIR}" \
       --output-dir "${STRUCT_OUT}" \
       --arm-id "${ARM_ID}" \
-      --eval-bundle-dir "${STEP2_BUNDLE}" \
-      --target-global-real-tokens 131072 \
-      --micro-batch-size 8 \
-      --precision bf16 \
-      --checkpoint-every-steps 400
-    exit $?
-    ;;
-
-  struct_div_highfold_1m)
-    STRUCT_OUT="${PROSP_ROOT}/structure_diversity_intervention"
-    mkdir -p "${STRUCT_OUT}"
-    run_torchrun \
-      "${CODE_ROOT}/scripts/prospective_validation/run_3d_diversity_intervention.py" \
-      run-structure-arm \
-      --arms-dir "${INPUTS_ROOT}/structure_diversity_arms_1m" \
-      --output-dir "${STRUCT_OUT}" \
-      --arm-id "paired_1m_high_fold_diversity" \
+      ${SEED_ARGS[@]+"${SEED_ARGS[@]}"} \
       --eval-bundle-dir "${STEP2_BUNDLE}" \
       --target-global-real-tokens 131072 \
       --micro-batch-size 8 \

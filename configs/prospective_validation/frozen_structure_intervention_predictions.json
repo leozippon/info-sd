@@ -1,0 +1,86 @@
+{
+  "schema": "infosd_frozen_structure_intervention_predictions",
+  "experiment": "structure_diversity_intervention",
+  "frozen_at_utc": "2026-12-10T08:37:41Z",
+  "frozen_before_any_valid_arm_result": true,
+  "prior_runs_note": "All structure-intervention runs before this freeze trained without cross-rank gradient synchronization on arms that shared 299,931 of 300,000 chains; they were stopped, are invalid, and inform nothing here.",
+  "design": {
+    "question": "At matched structure exposure, does the pure-sequence benefit of paired 3D supervision depend on correct sequence-structure pairing and on the number of distinct structural families rather than the number of chains?",
+    "evaluation_mode": "pure-sequence at test time (B_ext = 0) on the unseen-fold and unseen-homolog panels of the natural evaluation bundle",
+    "training_budget_realized_tokens": 1400000000,
+    "sequence_pool_realized_tokens": 100000000,
+    "structure_pool": {
+      "sequence_unique_chains": 300071,
+      "distinct_families": 58387,
+      "total_residues": 88386959
+    },
+    "arms": {
+      "pure_seq_0struct": {"n_3d_chains": 0, "pairing": "none"},
+      "paired_low_fold_diversity": {"n_3d_chains": 100000, "n_distinct_families": 37, "total_3d_residues": 25800678, "effective_families": 11.9, "pairing": "paired"},
+      "paired_mid_fold_diversity": {"n_3d_chains": 100000, "n_distinct_families": 1470, "total_3d_residues": 25798222, "effective_families": 536.6, "pairing": "paired"},
+      "paired_high_fold_diversity": {"n_3d_chains": 100000, "n_distinct_families": 58387, "total_3d_residues": 25787674, "effective_families": 47177.6, "pairing": "paired"},
+      "shuffled_high_fold_diversity": {"n_3d_chains": 100000, "n_distinct_families": 58387, "pairing": "derangement of paired_high_fold_diversity (zero fixed points, every pairing cross-family)"},
+      "paired_full_pool": {"n_3d_chains": 300071, "n_distinct_families": 58387, "total_3d_residues": 88386959, "pairing": "paired", "length_matched": false}
+    },
+    "matched_arm_controls": "low, mid and high share an identical chain-length histogram (25-residue bins) and total residues within 0.05%; low/high chain overlap is 0.24%; every arm's coordinates pass through one donor-adaptation geometry pipeline; structure exposure per step is fixed by struct_batch_ratio.",
+    "seeds": [20261209, 20261219]
+  },
+  "endpoints": {
+    "co_primary": [
+      {"key": "final_milestone.delta_h_shared_cal", "unit": "bits/res", "kind": "likelihood", "higher_is_better": true},
+      {"key": "final_milestone.final_burial_r2", "unit": "R^2", "kind": "frozen-representation probe", "higher_is_better": true}
+    ],
+    "secondary": [
+      "final_milestone.delta_h_reuse",
+      "final_milestone.delta_h_family",
+      "final_milestone.peak_burial_r2",
+      "final_milestone.frozen_linear_contact_p_at_l5",
+      "final_milestone.frozen_linear_contact_auroc",
+      "final_milestone.Delta_cal"
+    ],
+    "no_composite_scores": true
+  },
+  "contrast_rule": {
+    "contrast": "C(A, B) = mean over seeds of y_A minus mean over seeds of y_B",
+    "noise": "s_pooled = square root of the mean across the six arms of the between-seed sample variance of y; SE(C) = s_pooled for two seeds per arm",
+    "positive": "C > 2 * SE(C) and the per-seed differences share the positive sign",
+    "negative": "C < -2 * SE(C) and the per-seed differences share the negative sign",
+    "null": "anything else"
+  },
+  "hypotheses": [
+    {
+      "id": "paired_structure_helps",
+      "statement": "C(paired_high_fold_diversity, pure_seq_0struct) is positive.",
+      "supported_if": "positive", "contradicted_if": "negative", "otherwise": "unresolved"
+    },
+    {
+      "id": "pairing_is_necessary",
+      "statement": "C(paired_high_fold_diversity, shuffled_high_fold_diversity) is positive, and C(shuffled_high_fold_diversity, pure_seq_0struct) is not positive.",
+      "supported_if": "first contrast positive and second contrast null or negative",
+      "contradicted_if": "second contrast positive, or first contrast negative",
+      "otherwise": "unresolved"
+    },
+    {
+      "id": "diversity_dose_response",
+      "statement": "C(paired_high_fold_diversity, paired_low_fold_diversity) is positive and the mid arm lies between low and high: mean_low - SE <= mean_mid <= mean_high + SE.",
+      "supported_if": "both conditions hold",
+      "contradicted_if": "C(high, low) is negative",
+      "otherwise": "unresolved"
+    },
+    {
+      "id": "diversity_outweighs_chain_count",
+      "statement": "C(paired_high_fold_diversity, paired_low_fold_diversity) exceeds C(paired_full_pool, paired_high_fold_diversity) by more than 2 * SE.",
+      "supported_if": "difference of contrasts > 2 * SE",
+      "contradicted_if": "difference of contrasts < -2 * SE",
+      "otherwise": "unresolved",
+      "caveat": "paired_full_pool is not length-matched to the 100,000-chain arms."
+    }
+  ],
+  "verdicts_are_reported_per_endpoint": true,
+  "known_limitations": [
+    "97.9% of pool chains carry backbone N/C/O atoms reconstructed from a C-alpha trace, so the intervention is on reconstructed backbone geometry.",
+    "The mid arm shares 36,345 chains with the low arm and 8,858 with the high arm.",
+    "A 1,000,000-chain arm is infeasible on this pool; paired_full_pool replaces it as the chain-count reference.",
+    "Two seeds per arm give six pooled degrees of freedom for the noise estimate."
+  ]
+}

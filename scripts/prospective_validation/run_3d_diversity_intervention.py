@@ -2,8 +2,8 @@
 """CLI for Medium-Scale (150M Model, 100M Natural True Tokens) 3D Structure Diversity & Shuffled-Pairing Intervention.
 
 Subcommands (legacy `*-exp3*` aliases remain accepted):
-  - `prepare-structure-arms`: Build fixed 100M-true-residue natural pool + 5 controlled 3D structural intervention arms.
-  - `run-structure-arm`: Train one arm strictly by realized non-padding tokens with pure-sequence milestones.
+  - `prepare-structure-arms`: Build fixed 100M-true-residue natural pool + 6 controlled 3D structural intervention arms.
+  - `run-structure-arm`: Train one arm (one seed) strictly by realized non-padding tokens with pure-sequence milestones.
   - `evaluate-structure-arm`: Evaluate a checkpoint strictly in pure-sequence mode (`B_ext = 0`).
   - `summarize-structure-intervention`: Aggregate multi-endpoint trajectories, falsification contrasts, and crossovers.
 """
@@ -27,11 +27,13 @@ from src.infosd.panmodal_arena.megacorpus import enforce_cpu_only_worker_limits 
 from src.infosd.panmodal_arena.spec import ArenaModelSpec  # noqa: E402
 from src.infosd.prospective_validation.geom_intervention import (  # noqa: E402
     ACCEPTED_STRUCTURE_DIVERSITY_RECEIPT_SCHEMAS,
-    ARM_PAIRED_1M_HIGH_DIV_ID,
-    ARM_PAIRED_300K_HIGH_DIV_ID,
-    ARM_PAIRED_300K_LOW_DIV_ID,
-    ARM_SHUFFLED_300K_HIGH_DIV_ID,
+    ARM_PAIRED_FULL_POOL_ID,
+    ARM_PAIRED_HIGH_DIV_ID,
+    ARM_PAIRED_LOW_DIV_ID,
+    ARM_PAIRED_MID_DIV_ID,
+    ARM_SHUFFLED_HIGH_DIV_ID,
     DEFAULT_CROSSOVER_FRACTIONS,
+    DEFAULT_MATCHED_3D_CHAINS,
     DEFAULT_STRUCTURE_DIVERSITY_SUMMARY_FILENAME,
     STRUCTURE_DIVERSITY_ARM_IDS,
     StructureDiversityArmTrainConfig,
@@ -42,6 +44,7 @@ from src.infosd.prospective_validation.geom_intervention import (  # noqa: E402
     lookup_structure_arm_manifest_entry,
     prepare_structure_diversity_arms,
     run_structure_diversity_arm,
+    structure_arm_run_key,
     summarize_structure_diversity_intervention,
     write_canonical_infosd_json_with_sha256,
 )
@@ -59,15 +62,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep = sub.add_parser(
         "prepare-structure-arms",
         aliases=["prepare-exp3-arms"],
-        help="Build fixed 100M true-residue natural sequence pool + 5 controlled structural intervention arms",
+        help="Build fixed 100M true-residue natural sequence pool + 6 controlled structural intervention arms",
     )
     p_prep.add_argument("--megacorpus-root", type=Path, required=True, help="Zero-leakage megacorpus root")
-    p_prep.add_argument("--output-dir", type=Path, required=True, help="Destination directory for 5-arm indices")
+    p_prep.add_argument("--output-dir", type=Path, required=True, help="Destination directory for 6-arm indices")
     p_prep.add_argument("--eval-bundle-dir", type=Path, default=None, help="Optional zero-leakage Stage2Bundle dir")
     p_prep.add_argument("--eval-arm-id", type=str, default="M2000")
     p_prep.add_argument("--target-seq-real-tokens", type=int, default=100_000_000)
-    p_prep.add_argument("--medium-3d-chains", type=int, default=300_000)
-    p_prep.add_argument("--large-3d-chains", type=int, default=1_000_000)
+    p_prep.add_argument(
+        "--matched-3d-chains",
+        type=int,
+        default=DEFAULT_MATCHED_3D_CHAINS,
+        help="Chain count N shared by the low/mid/high fold-diversity (and shuffled) arms",
+    )
     p_prep.add_argument("--arch-family", type=str, default="isd_champion_moe_attnres_se3")
     p_prep.add_argument("--scale-tier", type=str, default="150m")
     p_prep.add_argument("--max-seq-len", type=int, default=1024)
@@ -90,7 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
         aliases=["run-exp3-arm"],
         help="Train one structural diversity intervention arm",
     )
-    p_run.add_argument("--arms-dir", type=Path, required=True, help="Prepared 5-arm corpus directory")
+    p_run.add_argument("--arms-dir", type=Path, required=True, help="Prepared 6-arm corpus directory")
     p_run.add_argument("--output-dir", type=Path, required=True, help="Output directory for receipts & checkpoints")
     p_run.add_argument(
         "--arm-id",
@@ -122,7 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--stop-after-steps", type=int, default=None)
     p_run.add_argument("--device", type=str, default=None)
     p_run.add_argument("--single-gpu", action="store_true")
-    p_run.add_argument("--seed", type=int, default=20261209)
+    p_run.add_argument("--seed", type=int, default=20261209, help="Training seed; receipts/checkpoints are keyed by it")
 
     # 3. evaluate-structure-arm (legacy alias: evaluate-exp3-arm)
     p_eval = sub.add_parser(
@@ -151,7 +158,8 @@ def build_parser() -> argparse.ArgumentParser:
         aliases=["summarize-exp3"],
         help="Summarize completed structure-diversity arm receipts & interpolate token-efficiency crossovers",
     )
-    p_sum.add_argument("--runs-dir", type=Path, required=True, help="Directory containing <arm_id>.json receipts")
+    p_sum.add_argument("--runs-dir", type=Path, required=True, help="Directory containing <arm_id>_seed<seed>.json receipts")
+    p_sum.add_argument("--seed", type=int, default=20261209, help="Training seed whose arm receipts are summarized")
     p_sum.add_argument(
         "--output-json",
         type=Path,
@@ -176,8 +184,7 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         eval_bundle_dir=args.eval_bundle_dir,
         eval_arm_id=args.eval_arm_id,
         target_seq_real_tokens=int(args.target_seq_real_tokens),
-        medium_3d_chains=int(args.medium_3d_chains),
-        large_3d_chains=int(args.large_3d_chains),
+        matched_3d_chains=int(args.matched_3d_chains),
         arch_family=args.arch_family,
         scale_tier=args.scale_tier,
         max_seq_len=int(args.max_seq_len),
@@ -194,12 +201,16 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         seed=int(args.seed),
     )
     arms = manifest["arms"]
+    sel = manifest["arm_selection"]
     print(
         f"[structure-diversity-prepare] seq_tokens={manifest['realized_seq_real_tokens']:,} | "
-        f"low_div_fams={arms[ARM_PAIRED_300K_LOW_DIV_ID]['n_distinct_3d_families']:,} | "
-        f"high_div_fams={arms[ARM_PAIRED_300K_HIGH_DIV_ID]['n_distinct_3d_families']:,} | "
-        f"shuffled_self_pair={arms[ARM_SHUFFLED_300K_HIGH_DIV_ID]['derangement_audit']['self_pairing_rate']:.4f} | "
-        f"large_chains={arms[ARM_PAIRED_1M_HIGH_DIV_ID]['n_3d_chains']:,} -> {args.output_dir}",
+        f"matched_chains={sel['matched_3d_chains']:,} | "
+        f"families low/mid/high={arms[ARM_PAIRED_LOW_DIV_ID]['n_distinct_3d_families']:,}/"
+        f"{arms[ARM_PAIRED_MID_DIV_ID]['n_distinct_3d_families']:,}/"
+        f"{arms[ARM_PAIRED_HIGH_DIV_ID]['n_distinct_3d_families']:,} | "
+        f"low_high_overlap={sel['low_high_chain_overlap_fraction']:.4f} | "
+        f"shuffled_cross_family={arms[ARM_SHUFFLED_HIGH_DIV_ID]['derangement_audit']['cross_family_mismatch_rate']:.4f} | "
+        f"full_pool_chains={arms[ARM_PAIRED_FULL_POOL_ID]['n_3d_chains']:,} -> {args.output_dir}",
         flush=True,
     )
     return 0
@@ -265,7 +276,7 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
         if ctx.rank == 0:
             fin = rec.get("final_milestone") or {}
             print(
-                f"[structure-diversity-run] {cfg.arm_id} status={rec['status']} "
+                f"[structure-diversity-run] {structure_arm_run_key(cfg.arm_id, cfg.seed)} status={rec['status']} "
                 f"realized_tokens={rec['realized_tokens_seen']:,} "
                 f"delta_h_shared_cal={fin.get('delta_h_shared_cal')} "
                 f"jacobian_p_at_l5={fin.get('jacobian_contact_p_at_l5')}",
@@ -316,7 +327,7 @@ def _cmd_summarize(args: argparse.Namespace) -> int:
     )
 
     receipts: list[dict[str, Any]] = []
-    for jp in sorted(runs_dir.glob("*.json")):
+    for jp in sorted(runs_dir.glob(f"*_seed{int(args.seed)}.json")):
         sidecar = Path(f"{jp}.sha256")
         if sidecar.is_file():
             parts = sidecar.read_text(encoding="utf-8").strip().split()

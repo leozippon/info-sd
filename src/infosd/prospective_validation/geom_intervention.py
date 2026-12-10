@@ -1,21 +1,23 @@
 """Medium-scale (150M model, 100M natural true tokens) 3D structure diversity & shuffled-pairing intervention.
 
 Implements:
-  1. Controlled 5-Arm Corpus & 3D Pool Indexer (`prepare_structure_diversity_arms`):
+  1. Controlled 6-Arm Corpus & 3D Pool Indexer (`prepare_structure_diversity_arms`):
      - Fixed zero-leakage natural sequence pool counted strictly by true non-padding residues (`100M` in production).
-     - Five zero-confound structural intervention arms sharing the identical `150M` Block-AttnRes + zero-gated
-       `SE(3)` reader backbone and `MLM-15%` sequence objective across identical realized non-padding tokens:
+     - Six structural intervention arms sharing the identical `150M` Block-AttnRes + zero-gated `SE(3)` reader
+       backbone and `MLM-15%` sequence objective across identical realized non-padding tokens. 3D chains come from
+       the sequence-deduplicated pool, and every 3D arm's coordinates pass through one geometry pipeline
+       (`adapt_donor_ncaco_to_target_length`, a paired chain being its own donor) that keeps each donor's own
+       backbone geometry, so paired and shuffled arms carry identical geometry statistics:
          * `pure_seq_0struct`: 0 structures (`struct_batch_ratio = 0.0`, `aux_geom` disabled).
-         * `paired_300k_low_fold_diversity`: `N_mid` (`300,000`) 3D chains concentrated in the highest-membership
-           superfamilies/3Di clusters (`n_distinct_families` minimized), correctly paired.
-         * `paired_300k_high_fold_diversity`: `N_mid` (`300,000`) 3D chains stratified round-robin across
-           maximum distinct superfamilies/folds, length-distribution matched to low-diversity arm, correctly paired.
-         * `shuffled_300k_high_fold_diversity`: exact same `N_mid` sequences and exact same `N_mid` 3D donor
-           structures as `paired_300k_high_fold_diversity` under a deterministic seeded 0%-self-paired derangement
-           (`perm[i] != i`) with valid physical `[N, CA, C, O]` backbone bond geometry of a wrong fold fed to both
-           `SE(3)` conditioning and `aux_geom`.
-         * `paired_1m_high_fold_diversity`: `N_large` (`1,000,000`) 3D chains spanning maximum distinct
-           superfamilies/folds, correctly paired.
+         * `paired_low_fold_diversity`: `N` (`100,000`) chains from the fewest largest families reaching `N`.
+         * `paired_mid_fold_diversity`: `N` chains, family round-robin over the `round(sqrt(F_low * F_pool))`
+           largest families.
+         * `paired_high_fold_diversity`: `N` chains, family round-robin over the whole pool.
+           Mid and high fill per-length-bin quotas equal to the low arm's chain-length histogram.
+         * `shuffled_high_fold_diversity`: the high arm's sequences and donor structures under a deterministic
+           seeded length-matched cross-family derangement (`perm[i] != i`), so a wrong fold's `[N, CA, C, O]`
+           backbone is fed to both `SE(3)` conditioning and `aux_geom`.
+         * `paired_full_pool`: every sequence-unique pool chain (chain-count reference, not length matched).
   2. Pure-Sequence (`B_ext = 0`) Multi-Endpoint Evaluator (`evaluate_structure_diversity_arm`,
      `evaluate_structure_diversity_arm_checkpoint`, & `summarize_structure_diversity_intervention`):
      - Strictly pure-sequence inference (`B_ext = 0`, zero 3D coordinates and zero homologs at test time).
@@ -29,12 +31,13 @@ Implements:
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 import contextlib
 from dataclasses import dataclass, field, replace as dc_replace
 from datetime import datetime, timezone
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -45,8 +48,10 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 from ..core.notation import load_infosd_json, stamp_infosd_primary_keys
 from ..distributed_eval import (
@@ -83,7 +88,6 @@ from ..panmodal_arena.megacorpus import (
     StreamingCandidate3D,
     Struct3DMegacorpusShard,
     decode_tokens_u8,
-    reconstruct_ncaco_from_ca_trace,
     seq_sha256_bytes32,
     verify_sealed_shard_dir,
     write_sequence_megacorpus_shard,
@@ -151,60 +155,47 @@ EXP3_SUMMARY_SCHEMA: str = STRUCTURE_DIVERSITY_SUMMARY_SCHEMA
 EXP3_CHECKPOINT_SCHEMA: str = STRUCTURE_DIVERSITY_CHECKPOINT_SCHEMA
 
 ARM_PURE_SEQ_0STRUCT_ID: str = "pure_seq_0struct"
-ARM_PAIRED_300K_LOW_DIV_ID: str = "paired_300k_low_fold_diversity"
-ARM_PAIRED_300K_HIGH_DIV_ID: str = "paired_300k_high_fold_diversity"
-ARM_SHUFFLED_300K_HIGH_DIV_ID: str = "shuffled_300k_high_fold_diversity"
-ARM_PAIRED_1M_HIGH_DIV_ID: str = "paired_1m_high_fold_diversity"
+ARM_PAIRED_LOW_DIV_ID: str = "paired_low_fold_diversity"
+ARM_PAIRED_MID_DIV_ID: str = "paired_mid_fold_diversity"
+ARM_PAIRED_HIGH_DIV_ID: str = "paired_high_fold_diversity"
+ARM_SHUFFLED_HIGH_DIV_ID: str = "shuffled_high_fold_diversity"
+ARM_PAIRED_FULL_POOL_ID: str = "paired_full_pool"
 
-# Legacy symbol aliases pointing to canonical semantic arm IDs
-ARM_A_ID: str = ARM_PURE_SEQ_0STRUCT_ID
-ARM_B_ID: str = ARM_PAIRED_300K_LOW_DIV_ID
-ARM_C_ID: str = ARM_PAIRED_300K_HIGH_DIV_ID
-ARM_D_ID: str = ARM_SHUFFLED_300K_HIGH_DIV_ID
-ARM_E_ID: str = ARM_PAIRED_1M_HIGH_DIV_ID
-
-STRUCTURE_DIVERSITY_ARM_IDS: tuple[str, str, str, str, str] = (
+STRUCTURE_DIVERSITY_ARM_IDS: tuple[str, ...] = (
     ARM_PURE_SEQ_0STRUCT_ID,
-    ARM_PAIRED_300K_LOW_DIV_ID,
-    ARM_PAIRED_300K_HIGH_DIV_ID,
-    ARM_SHUFFLED_300K_HIGH_DIV_ID,
-    ARM_PAIRED_1M_HIGH_DIV_ID,
+    ARM_PAIRED_LOW_DIV_ID,
+    ARM_PAIRED_MID_DIV_ID,
+    ARM_PAIRED_HIGH_DIV_ID,
+    ARM_SHUFFLED_HIGH_DIV_ID,
+    ARM_PAIRED_FULL_POOL_ID,
 )
-EXP3_ARM_IDS: tuple[str, str, str, str, str] = STRUCTURE_DIVERSITY_ARM_IDS
 
-_STRUCTURE_ARM_ALIASES: dict[str, str] = {
-    "pure_seq_0struct": ARM_PURE_SEQ_0STRUCT_ID,
-    "arm_a_pure_seq_0struct": ARM_PURE_SEQ_0STRUCT_ID,
-    "arm_a": ARM_PURE_SEQ_0STRUCT_ID,
-    "paired_300k_low_fold_diversity": ARM_PAIRED_300K_LOW_DIV_ID,
-    "arm_b_300k_low_fold_diversity_paired": ARM_PAIRED_300K_LOW_DIV_ID,
-    "300k_low_fold_diversity_paired": ARM_PAIRED_300K_LOW_DIV_ID,
-    "arm_b": ARM_PAIRED_300K_LOW_DIV_ID,
-    "paired_300k_high_fold_diversity": ARM_PAIRED_300K_HIGH_DIV_ID,
-    "arm_c_300k_high_fold_diversity_paired": ARM_PAIRED_300K_HIGH_DIV_ID,
-    "300k_high_fold_diversity_paired": ARM_PAIRED_300K_HIGH_DIV_ID,
-    "arm_c": ARM_PAIRED_300K_HIGH_DIV_ID,
-    "shuffled_300k_high_fold_diversity": ARM_SHUFFLED_300K_HIGH_DIV_ID,
-    "arm_d_300k_high_fold_diversity_shuffled": ARM_SHUFFLED_300K_HIGH_DIV_ID,
-    "300k_high_fold_diversity_shuffled": ARM_SHUFFLED_300K_HIGH_DIV_ID,
-    "arm_d": ARM_SHUFFLED_300K_HIGH_DIV_ID,
-    "paired_1m_high_fold_diversity": ARM_PAIRED_1M_HIGH_DIV_ID,
-    "arm_e_1m_high_fold_diversity_paired": ARM_PAIRED_1M_HIGH_DIV_ID,
-    "1m_high_fold_diversity_paired": ARM_PAIRED_1M_HIGH_DIV_ID,
-    "arm_e": ARM_PAIRED_1M_HIGH_DIV_ID,
-}
+# Matched fold-diversity arm selection contract (`select_structure_diversity_arm_chains`)
+DEFAULT_MATCHED_3D_CHAINS: int = 100_000
+LENGTH_BIN_WIDTH_RESIDUES: int = 25
+MIN_FAMILY_COUNT_RATIO: int = 10
+MAX_LOW_HIGH_CHAIN_OVERLAP_FRACTION: float = 0.05
+MAX_MATCHED_RESIDUE_DEVIATION: float = 0.02
+
+TRAIN_PROGRESS_EVERY_STEPS: int = 50
+# Pure-sequence milestone panels use one fixed MLM mask seed so arms and training seeds share identical eval masks.
+STRUCTURE_DIVERSITY_EVAL_SEED: int = 20261209
 
 
 def canonicalize_structure_arm_id(arm_id: str) -> str:
-    """Map canonical or legacy (`arm_a_...` .. `arm_e_...`) structure intervention arm IDs to canonical semantic IDs."""
+    """Normalize and validate a structure intervention arm ID against `STRUCTURE_DIVERSITY_ARM_IDS`."""
     key = str(arm_id).strip().lower()
-    canon = _STRUCTURE_ARM_ALIASES.get(key)
-    if canon is None:
+    if key not in STRUCTURE_DIVERSITY_ARM_IDS:
         raise ValueError(
             f"Unrecognized structure intervention arm_id {arm_id!r}; "
             f"expected one of {STRUCTURE_DIVERSITY_ARM_IDS}"
         )
-    return canon
+    return key
+
+
+def structure_arm_run_key(arm_id: str, seed: int) -> str:
+    """Key receipts and checkpoints by arm and training seed so several seeds of one arm coexist."""
+    return f"{canonicalize_structure_arm_id(arm_id)}_seed{int(seed)}"
 
 
 def load_structure_diversity_arms_manifest(arms_dir: Path | str) -> tuple[Path, dict[str, Any]]:
@@ -226,20 +217,17 @@ def load_structure_diversity_arms_manifest(arms_dir: Path | str) -> tuple[Path, 
 
 
 def lookup_structure_arm_manifest_entry(manifest_doc: Mapping[str, Any], arm_id: str) -> dict[str, Any]:
-    """Resolve an arm metadata mapping from `manifest_doc['arms']` across canonical and legacy arm keys."""
+    """Return `manifest_doc['arms'][arm_id]`, refusing manifests built for a different arm set (stale builds)."""
     canon_id = canonicalize_structure_arm_id(arm_id)
     arms_map = manifest_doc.get("arms")
     if not isinstance(arms_map, Mapping):
         raise KeyError("Manifest missing 'arms' mapping")
-    if canon_id in arms_map:
-        return dict(arms_map[canon_id])
-    for raw_k, entry in arms_map.items():
-        try:
-            if canonicalize_structure_arm_id(str(raw_k)) == canon_id:
-                return dict(entry)
-        except ValueError:
-            continue
-    raise KeyError(f"Arm {canon_id!r} (from {arm_id!r}) not found in manifest arms {tuple(arms_map.keys())}")
+    if set(arms_map) != set(STRUCTURE_DIVERSITY_ARM_IDS):
+        raise ValueError(
+            f"Stale structure diversity arms manifest: arms {sorted(arms_map)} != {sorted(STRUCTURE_DIVERSITY_ARM_IDS)}; "
+            "rebuild with prepare-structure-arms"
+        )
+    return dict(arms_map[canon_id])
 
 DEFAULT_CROSSOVER_FRACTIONS: tuple[float, ...] = (0.80, 0.90, 0.95, 1.00)
 _DARK_3DI_CLUSTER_FLAG: int = 0x80000000
@@ -550,8 +538,16 @@ def adapt_donor_ncaco_to_target_length(
     target_length: int | None = None,
     target_len: int | None = None,
     rng: np.random.Generator | None = None,
+    branch_counts: Counter[str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Crop or SE(3)-seam-tile a donor `[N, CA, C, O]` chain to `target_length` with 100% valid physical bond geometry."""
+    """Fit a donor `[N, CA, C, O]` chain to `target_length` while keeping the donor's own backbone geometry.
+
+    Branches (counted into `branch_counts` when given): `identity` keeps the whole chain, `crop` keeps a seeded
+    contiguous window, and `stitch` appends seeded windows of the donor's longest physically valid segment through
+    ideal trans-peptide SE(3) seams. Coordinates are mean-centred in float64 before the float16 cast and no other
+    repair is applied, so a paired chain passed as its own donor keeps its exact geometry and shuffled donors keep the
+    geometry statistics of the paired chains they come from. Raises `ValueError` on non-finite masked coordinates.
+    """
     if target_length is not None and target_len is not None and int(target_length) != int(target_len):
         raise ValueError(f"Conflicting target_length={target_length} vs target_len={target_len}")
     resolved_tgt = target_length if target_length is not None else target_len
@@ -561,56 +557,45 @@ def adapt_donor_ncaco_to_target_length(
     if tgt_l <= 0:
         raise ValueError(f"target_length must be > 0, got {tgt_l}")
 
-    n_donor = int(np.asarray(donor_coords_ncaco).shape[0])
-    eff_mask = np.ones(n_donor, dtype=bool) if donor_coord_mask is None else donor_coord_mask
-    eff_z1 = np.zeros(n_donor, dtype=np.uint8) if donor_z1_3di is None else donor_z1_3di
+    crd = np.asarray(donor_coords_ncaco, dtype=np.float64)
+    n_donor = int(crd.shape[0])
+    if n_donor == 0:
+        raise ValueError("Donor 3D chain is empty")
+    msk = np.ones(n_donor, dtype=bool) if donor_coord_mask is None else np.asarray(donor_coord_mask, dtype=bool)
+    z1 = np.zeros(n_donor, dtype=np.uint8) if donor_z1_3di is None else np.asarray(donor_z1_3di, dtype=np.uint8)
     eff_rng = rng if rng is not None else np.random.Generator(np.random.PCG64(20261209))
 
-    seg_crd, seg_z1 = _extract_longest_valid_ncaco_segment(donor_coords_ncaco, eff_mask, eff_z1)
-    seg_l = int(seg_crd.shape[0])
-
-    if seg_l == tgt_l:
-        out_crd = seg_crd
-        out_z1 = seg_z1.copy()
-    elif seg_l > tgt_l:
-        start = int(eff_rng.integers(0, seg_l - tgt_l + 1))
-        out_crd = seg_crd[start : start + tgt_l]
-        out_z1 = seg_z1[start : start + tgt_l].copy()
+    if n_donor == tgt_l:
+        branch = "identity"
+        out_crd, out_mask, out_z1 = crd, msk, z1
+    elif n_donor > tgt_l:
+        branch = "crop"
+        start = int(eff_rng.integers(0, n_donor - tgt_l + 1))
+        out_crd, out_mask, out_z1 = crd[start : start + tgt_l], msk[start : start + tgt_l], z1[start : start + tgt_l]
     else:
-        out_crd = seg_crd.copy()
-        z1_parts = [seg_z1]
+        branch = "stitch"
+        seg_crd, seg_z1 = _extract_longest_valid_ncaco_segment(crd, msk, z1)
+        seg_l = int(seg_crd.shape[0])
+        out_crd = crd
+        mask_parts = [msk]
+        z1_parts = [z1]
         while int(out_crd.shape[0]) < tgt_l:
-            rem = tgt_l - int(out_crd.shape[0])
-            take = min(seg_l, rem)
+            take = min(seg_l, tgt_l - int(out_crd.shape[0]))
             start = int(eff_rng.integers(0, seg_l - take + 1)) if seg_l > take else 0
             out_crd = _stitch_ncaco_segment_se3(out_crd, seg_crd[start : start + take])
+            mask_parts.append(np.ones(take, dtype=bool))
             z1_parts.append(seg_z1[start : start + take])
-        out_z1 = np.concatenate(z1_parts, axis=0)[:tgt_l]
+        out_mask = np.concatenate(mask_parts, axis=0)
+        out_z1 = np.concatenate(z1_parts, axis=0)
 
+    valid = out_mask & np.isfinite(out_crd).all(axis=(1, 2))
+    if not bool(valid.any()):
+        raise ValueError(f"Donor chain has no finite masked [N, CA, C, O] residues ({branch} branch)")
     # Mean-center float64 coordinates around (0, 0, 0) prior to float16 cast to eliminate large-offset ULP quantization.
-    out_crd = out_crd - out_crd.mean(axis=(0, 1), keepdims=True)
-    # If an unstitched extended coiled-coil spans >220 A from origin, fold rigid 128-res domains into float16 precision zone.
-    if float(np.max(np.abs(out_crd))) > 220.0 and tgt_l > 128:
-        folded = out_crd[:128].copy()
-        for s0 in range(128, tgt_l, 128):
-            folded = _stitch_ncaco_segment_se3(folded, out_crd[s0 : min(tgt_l, s0 + 128)])
-        out_crd = folded - folded.mean(axis=(0, 1), keepdims=True)
-
-    out_f16 = np.clip(out_crd, -16000.0, 16000.0).astype(np.float16)
-    out_mask = np.ones(tgt_l, dtype=np.bool_)
-    if not bool(audit_ncaco_backbone_geometry(out_f16, out_mask)["valid"]):
-        # Preserve exact C-alpha 3D fold while regularizing aberrant cryo-EM intra-residue bond distances (e.g. compressed N-CA).
-        reg_f16, _ = reconstruct_ncaco_from_ca_trace(out_crd[:, 1, :])
-        reg_f64 = reg_f16.astype(np.float64)
-        reg_f64 = reg_f64 - reg_f64.mean(axis=(0, 1), keepdims=True)
-        out_f16 = np.clip(reg_f64, -16000.0, 16000.0).astype(np.float16)
-        if not bool(audit_ncaco_backbone_geometry(out_f16, out_mask)["valid"]):
-            folded_ca = reg_f64[: min(64, tgt_l)].copy()
-            for s0 in range(64, tgt_l, 64):
-                folded_ca = _stitch_ncaco_segment_se3(folded_ca, reg_f64[s0 : min(tgt_l, s0 + 64)])
-            folded_ca = folded_ca - folded_ca.mean(axis=(0, 1), keepdims=True)
-            out_f16 = np.clip(folded_ca, -16000.0, 16000.0).astype(np.float16)
-    return out_f16, out_mask, out_z1.astype(np.uint8)
+    centred = np.where(valid[:, None, None], out_crd - out_crd[valid].mean(axis=(0, 1)), 0.0)
+    if branch_counts is not None:
+        branch_counts[branch] += 1
+    return centred.astype(np.float16), valid, out_z1.astype(np.uint8)
 
 
 def build_length_matched_derangement(
@@ -692,13 +677,13 @@ def build_length_matched_derangement(
 
 
 # --------------------------------------------------------------------------- #
-# 2. Controlled 5-Arm Corpus & 3D Pool Indexer (`prepare_exp3_arms`)
+# 2. Controlled 6-Arm Corpus & 3D Pool Indexer (`prepare_structure_diversity_arms`)
 # --------------------------------------------------------------------------- #
 
 
 @dataclass(frozen=True)
 class _Chain3DRecord:
-    """In-memory handle to a deduplicated zero-leakage 3D chain during 5-arm selection."""
+    """In-memory handle to a deduplicated zero-leakage 3D chain during arm selection."""
 
     shard_idx: int
     local_idx: int
@@ -723,154 +708,176 @@ def _derive_dark_3di_cluster_id(z1_3di: np.ndarray) -> int:
     return _DARK_3DI_CLUSTER_FLAG | (h31 if h31 != 0 else 1)
 
 
-def _select_low_fold_diversity_chains(
-    records: Sequence[_Chain3DRecord],
-    target_chains: int,
+def _fill_length_quotas_by_family_round_robin(
+    family_members: Sequence[np.ndarray],
+    length_bins: np.ndarray,
+    quotas: np.ndarray,
+    rng: np.random.Generator,
     *,
-    seed: int,
-) -> list[int]:
-    """Select `target_chains` concentrated in the highest-membership families (`n_distinct_families` minimized)."""
-    if int(target_chains) <= 0:
-        return []
-    if len(records) < int(target_chains):
-        raise ValueError(
-            f"Requested {target_chains:,} 3D chains for low-diversity arm, but only {len(records):,} available"
-        )
-    by_fam: dict[int, list[int]] = defaultdict(list)
-    for idx, rec in enumerate(records):
-        by_fam[int(rec.effective_family_id)].append(idx)
-
-    rng = np.random.Generator(np.random.PCG64([int(seed), 0x10F01DD1]))
-    # Sort families by descending membership count so greedy packing uses the minimum possible distinct families
-    ordered_fams = sorted(by_fam.keys(), key=lambda f: (-len(by_fam[f]), int(f)))
-    selected: list[int] = []
-    for fam in ordered_fams:
-        members = list(by_fam[fam])
-        if len(members) > 1:
-            perm = rng.permutation(len(members)).tolist()
-            members = [members[i] for i in perm]
-        rem = int(target_chains) - len(selected)
-        if len(members) <= rem:
-            selected.extend(members)
-        else:
-            selected.extend(members[:rem])
-        if len(selected) >= int(target_chains):
-            break
-    return selected
-
-
-def _select_high_fold_diversity_chains(
-    records: Sequence[_Chain3DRecord],
-    target_chains: int,
-    *,
-    reference_lengths: np.ndarray | None = None,
-    n_length_bins: int = 16,
-    seed: int,
-) -> list[int]:
-    """Select `target_chains` via round-robin across maximum distinct families, matching `reference_lengths`."""
-    n_req = int(target_chains)
-    if n_req <= 0:
-        return []
-    if len(records) < n_req:
-        raise ValueError(
-            f"Requested {n_req:,} 3D chains for high-diversity arm, but only {len(records):,} available"
-        )
-
-    rng = np.random.Generator(np.random.PCG64([int(seed), 0x41F01DD1]))
-    all_lengths = np.asarray([r.length for r in records], dtype=np.int64)
-
-    if reference_lengths is not None and reference_lengths.size > 0:
-        eff_bins = max(2, min(int(n_length_bins), int(reference_lengths.size)))
-        quantiles = np.linspace(0.0, 1.0, eff_bins + 1)[1:-1]
-        edges = np.unique(np.quantile(reference_lengths.astype(np.float64), quantiles))
-        n_b = int(edges.size) + 1
-        ref_b = np.searchsorted(edges, reference_lengths, side="right")
-        bin_quotas = np.bincount(ref_b, minlength=n_b).astype(np.int64)
-        # Scale quotas if target_chains differs from reference_lengths.size
-        if int(bin_quotas.sum()) != n_req:
-            scaled = np.floor(bin_quotas.astype(np.float64) * float(n_req) / float(reference_lengths.size)).astype(
-                np.int64
+    arm_label: str,
+) -> np.ndarray:
+    """Fill per-length-bin `quotas` taking one chain per family per pass (seeded family and member order)."""
+    remaining = np.asarray(quotas, dtype=np.int64).copy()
+    left = int(remaining.sum())
+    bins_list = length_bins.tolist()
+    pools = [rng.permutation(family_members[int(k)]).tolist() for k in rng.permutation(len(family_members))]
+    ptrs = [0] * len(pools)
+    active = list(range(len(pools)))
+    picked: list[int] = []
+    while left > 0:
+        if not active:
+            short = {int(b): int(r) for b, r in enumerate(remaining.tolist()) if r > 0}
+            raise RuntimeError(
+                f"{arm_label} arm cannot fill length-bin quotas (bin width {LENGTH_BIN_WIDTH_RESIDUES}); "
+                f"missing chains per bin: {short}"
             )
-            diff = n_req - int(scaled.sum())
-            if diff > 0:
-                frac = (bin_quotas.astype(np.float64) * float(n_req) / float(reference_lengths.size)) - scaled
-                for b_i in np.argsort(-frac)[:diff].tolist():
-                    scaled[int(b_i)] += 1
-            bin_quotas = scaled
-        rec_bins = np.searchsorted(edges, all_lengths, side="right")
-    else:
-        n_b = 1
-        bin_quotas = np.asarray([n_req], dtype=np.int64)
-        rec_bins = np.zeros(len(records), dtype=np.int64)
-
-    by_fam: dict[int, list[int]] = defaultdict(list)
-    for idx, rec in enumerate(records):
-        by_fam[int(rec.effective_family_id)].append(idx)
-
-    # Shuffle intra-family order deterministically
-    fam_pools: dict[int, list[int]] = {}
-    for fam, members in by_fam.items():
-        if len(members) > 1:
-            p = rng.permutation(len(members)).tolist()
-            fam_pools[fam] = [members[i] for i in p]
-        else:
-            fam_pools[fam] = list(members)
-
-    # Order families starting from smallest membership so singleton/rare families enter in Pass 1 before bin quotas fill
-    fam_order_base = sorted(fam_pools.keys(), key=lambda f: (len(fam_pools[f]), int(f)))
-    rem_quotas = bin_quotas.copy()
-    selected: list[int] = []
-    active_fams = list(fam_order_base)
-
-    while len(selected) < n_req and active_fams:
         next_active: list[int] = []
-        # Mildly permute equal-priority order on passes > 1 while visiting EVERY active family once per round
-        if len(selected) >= len(fam_order_base) and len(active_fams) > 1:
-            p_f = rng.permutation(len(active_fams)).tolist()
-            pass_fams = [active_fams[i] for i in p_f]
-        else:
-            pass_fams = active_fams
-
-        for fam in pass_fams:
-            if len(selected) >= n_req:
-                break
-            pool = fam_pools[fam]
-            if not pool:
+        for k in active:
+            pool = pools[k]
+            p = ptrs[k]
+            # Members whose bin is already full can never be used again (quotas only decrease)
+            while p < len(pool) and remaining[bins_list[pool[p]]] == 0:
+                p += 1
+            if p == len(pool):
                 continue
-            # Pick member whose length bin has remaining quota, or closest open length bin
-            best_pos = 0
-            if n_b > 1:
-                best_dist = n_b + 10
-                for pos_k, r_idx in enumerate(pool):
-                    b_k = int(rec_bins[r_idx])
-                    if rem_quotas[b_k] > 0:
-                        best_pos = pos_k
-                        best_dist = 0
-                        break
-                    # Distance to nearest bin with positive remaining quota
-                    open_bins = np.flatnonzero(rem_quotas > 0)
-                    if open_bins.size > 0:
-                        d_min = int(np.min(np.abs(open_bins - b_k)))
-                        if d_min < best_dist:
-                            best_dist = d_min
-                            best_pos = pos_k
-            chosen_idx = pool.pop(best_pos)
-            b_chosen = int(rec_bins[chosen_idx])
-            if rem_quotas[b_chosen] > 0:
-                rem_quotas[b_chosen] -= 1
-            else:
-                open_bins = np.flatnonzero(rem_quotas > 0)
-                if open_bins.size > 0:
-                    nearest = int(open_bins[int(np.argmin(np.abs(open_bins - b_chosen)))])
-                    rem_quotas[nearest] -= 1
-            selected.append(chosen_idx)
-            if pool:
-                next_active.append(fam)
-        active_fams = next_active
+            idx = pool[p]
+            ptrs[k] = p + 1
+            remaining[bins_list[idx]] -= 1
+            left -= 1
+            picked.append(idx)
+            if p + 1 < len(pool):
+                next_active.append(k)
+            if left == 0:
+                break
+        active = next_active
+    return np.asarray(picked, dtype=np.int64)
 
-    if len(selected) != n_req:
-        raise RuntimeError(f"High-diversity selector collected {len(selected)} != {n_req} chains")
-    return selected
+
+def select_structure_diversity_arm_chains(
+    lengths: Sequence[int] | np.ndarray,
+    family_ids: Sequence[int] | np.ndarray,
+    *,
+    matched_chains: int,
+    seed: int,
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """Select matched low/mid/high fold-diversity arms and the full-pool arm from a sequence-unique 3D pool.
+
+    - low: the fewest largest families (`F_low`) whose members reach `matched_chains`.
+    - mid: family round-robin over the `round(sqrt(F_low * F_pool))` largest families.
+    - high: family round-robin over every pool family.
+    Mid and high fill per-length-bin quotas (`LENGTH_BIN_WIDTH_RESIDUES`) equal to the low arm's histogram, so the
+    three matched arms share chain count and length distribution. Raises `RuntimeError` unless
+    `F_mid >= 10 F_low`, `F_high >= 10 F_mid`, low/high chain overlap `<= 5%` and matched total residues lie within
+    `2%` of the low arm. Returns pool indices per arm (`low`, `mid`, `high`, `full_pool`) and selection statistics.
+    """
+    lens = np.asarray(lengths, dtype=np.int64)
+    fams = np.asarray(family_ids, dtype=np.int64)
+    if lens.ndim != 1 or fams.shape != lens.shape:
+        raise ValueError(f"lengths {lens.shape} and family_ids {fams.shape} must be equal-length 1D arrays")
+    n_pool = int(lens.size)
+    n_req = int(matched_chains)
+    if n_req < 2:
+        raise ValueError(f"matched_chains must be >= 2 (required for the derangement), got {n_req}")
+    if n_pool < n_req:
+        raise RuntimeError(f"3D pool holds {n_pool:,} sequence-unique chains < matched_chains {n_req:,}")
+
+    uniq_fams, fam_inverse, fam_counts = np.unique(fams, return_inverse=True, return_counts=True)
+    member_order = np.argsort(fam_inverse, kind="stable")
+    members_by_fam = np.split(member_order, np.cumsum(fam_counts)[:-1])
+    fam_rank = np.lexsort((uniq_fams, -fam_counts))  # largest families first, ties by family id
+    f_pool = int(uniq_fams.size)
+    f_low = int(np.searchsorted(np.cumsum(fam_counts[fam_rank]), n_req, side="left")) + 1
+
+    rng_low = np.random.Generator(np.random.PCG64([int(seed), 0x10F01DD1]))
+    low_parts: list[np.ndarray] = []
+    need = n_req
+    for r in fam_rank[:f_low].tolist():
+        take = min(need, int(fam_counts[r]))
+        low_parts.append(rng_low.permutation(members_by_fam[r])[:take])
+        need -= take
+    idx_low = np.concatenate(low_parts).astype(np.int64)
+
+    length_bins = lens // LENGTH_BIN_WIDTH_RESIDUES
+    quotas = np.bincount(length_bins[idx_low], minlength=int(length_bins.max()) + 1)
+
+    f_mid_eligible = int(round(math.sqrt(float(f_low) * float(f_pool))))
+    idx_mid = _fill_length_quotas_by_family_round_robin(
+        [members_by_fam[r] for r in fam_rank[:f_mid_eligible].tolist()],
+        length_bins,
+        quotas,
+        np.random.Generator(np.random.PCG64([int(seed), 0x31D01DD1])),
+        arm_label="mid fold-diversity",
+    )
+    idx_high = _fill_length_quotas_by_family_round_robin(
+        members_by_fam,
+        length_bins,
+        quotas,
+        np.random.Generator(np.random.PCG64([int(seed), 0x41F01DD1])),
+        arm_label="high fold-diversity",
+    )
+
+    n_fams = {name: int(np.unique(fams[idx]).size) for name, idx in (("low", idx_low), ("mid", idx_mid), ("high", idx_high))}
+    if n_fams["mid"] < MIN_FAMILY_COUNT_RATIO * n_fams["low"] or n_fams["high"] < MIN_FAMILY_COUNT_RATIO * n_fams["mid"]:
+        raise RuntimeError(
+            f"Fold-diversity contrast too weak: F_low={n_fams['low']}, F_mid={n_fams['mid']}, F_high={n_fams['high']} "
+            f"(need F_mid >= {MIN_FAMILY_COUNT_RATIO} F_low and F_high >= {MIN_FAMILY_COUNT_RATIO} F_mid)"
+        )
+    overlap_low_high = int(np.intersect1d(idx_low, idx_high).size)
+    if overlap_low_high > MAX_LOW_HIGH_CHAIN_OVERLAP_FRACTION * n_req:
+        raise RuntimeError(
+            f"Low/high fold-diversity arms share {overlap_low_high:,} of {n_req:,} chains "
+            f"(> {MAX_LOW_HIGH_CHAIN_OVERLAP_FRACTION:.0%})"
+        )
+    res_low = int(lens[idx_low].sum())
+    residue_deviation: dict[str, float] = {}
+    for name, idx in (("mid", idx_mid), ("high", idx_high)):
+        residue_deviation[name] = float(int(lens[idx].sum()) - res_low) / float(res_low)
+        if abs(residue_deviation[name]) > MAX_MATCHED_RESIDUE_DEVIATION:
+            raise RuntimeError(
+                f"{name} fold-diversity arm total residues deviate {residue_deviation[name]:+.2%} from the low arm "
+                f"(tolerance {MAX_MATCHED_RESIDUE_DEVIATION:.0%})"
+            )
+
+    arms = {"low": idx_low, "mid": idx_mid, "high": idx_high, "full_pool": np.arange(n_pool, dtype=np.int64)}
+    stats: dict[str, Any] = {
+        "seed": int(seed),
+        "matched_3d_chains": n_req,
+        "length_bin_width_residues": LENGTH_BIN_WIDTH_RESIDUES,
+        "n_pool_chains": n_pool,
+        "n_pool_families": f_pool,
+        "n_low_families": n_fams["low"],
+        "n_mid_eligible_families": f_mid_eligible,
+        "n_mid_families": n_fams["mid"],
+        "n_high_families": n_fams["high"],
+        "min_family_count_ratio": MIN_FAMILY_COUNT_RATIO,
+        "low_high_chain_overlap_fraction": float(overlap_low_high) / float(n_req),
+        "max_low_high_chain_overlap_fraction": MAX_LOW_HIGH_CHAIN_OVERLAP_FRACTION,
+        "matched_residue_deviation_vs_low": residue_deviation,
+        "max_matched_residue_deviation": MAX_MATCHED_RESIDUE_DEVIATION,
+    }
+    return arms, stats
+
+
+def _summarize_arm_chain_set(lengths: np.ndarray, family_ids: np.ndarray, annotated_ids: np.ndarray) -> dict[str, Any]:
+    """Chain count, residues, length quantiles and family-size concentration of one 3D arm."""
+    lens = np.asarray(lengths, dtype=np.float64)
+    _, fam_counts = np.unique(np.asarray(family_ids, dtype=np.int64), return_counts=True)
+    shares = fam_counts.astype(np.float64) / float(lens.size)
+    q = np.quantile(lens, [0.10, 0.25, 0.50, 0.75, 0.90])
+    return {
+        "n_3d_chains": int(lens.size),
+        "total_3d_residues": int(lens.sum()),
+        "n_distinct_3d_families": int(fam_counts.size),
+        "n_distinct_annotated_3d_families": int(np.unique(annotated_ids[annotated_ids > 0]).size),
+        "mean_3d_chain_length": float(lens.mean()),
+        "std_3d_chain_length": float(lens.std(ddof=0)),
+        "length_quantiles": {k: float(v) for k, v in zip(("p10", "p25", "p50", "p75", "p90"), q.tolist())},
+        "family_size_summary": {
+            "largest_family_n_chains": int(fam_counts.max()),
+            "top1_family_share": float(shares.max()),
+            "effective_n_families": float(np.exp(-np.sum(shares * np.log(shares)))),
+        },
+    }
 
 
 def _default_zero_leakage_shields() -> dict[str, dict[str, Any]]:
@@ -1215,8 +1222,7 @@ def prepare_structure_diversity_arms(
     eval_bundle_dir: Path | str | None = None,
     eval_arm_id: str = "M2000",
     target_seq_real_tokens: int = 100_000_000,
-    medium_3d_chains: int = 300_000,
-    large_3d_chains: int = 1_000_000,
+    matched_3d_chains: int = DEFAULT_MATCHED_3D_CHAINS,
     arch_family: str = "isd_champion_moe_attnres_se3",
     scale_tier: str | int = "150m",
     max_seq_len: int = 1024,
@@ -1232,15 +1238,9 @@ def prepare_structure_diversity_arms(
     forbid_root_overlay: bool = False,
     seed: int = 20261209,
 ) -> dict[str, Any]:
-    """Build fixed `100M`-true-residue zero-leakage sequence pool + 5 controlled structural intervention arms."""
+    """Build fixed `100M`-true-residue zero-leakage sequence pool + 6 controlled structural intervention arms."""
     if int(target_seq_real_tokens) <= 0:
         raise ValueError(f"target_seq_real_tokens must be > 0, got {target_seq_real_tokens}")
-    if int(medium_3d_chains) < 2:
-        raise ValueError(f"medium_3d_chains must be >= 2 (required for 0%-self-paired derangement), got {medium_3d_chains}")
-    if int(large_3d_chains) < int(medium_3d_chains):
-        raise ValueError(
-            f"large_3d_chains ({large_3d_chains}) must be >= medium_3d_chains ({medium_3d_chains})"
-        )
     if not (0.0 < float(struct_batch_ratio) < 1.0):
         raise ValueError(f"struct_batch_ratio for 3D arms must lie in (0.0, 1.0), got {struct_batch_ratio}")
     if not (0.0 <= float(struct_dropout_prob) < 1.0):
@@ -1416,134 +1416,119 @@ def prepare_structure_diversity_arms(
                 )
             )
 
-    if len(cand_3d) < int(large_3d_chains):
-        raise ValueError(
-            f"Available deduplicated zero-leakage 3D chains ({len(cand_3d):,}) "
-            f"< required large_3d_chains ({int(large_3d_chains):,})"
-        )
-
-    # Select indices for Arms B, C, E
-    idx_b = _select_low_fold_diversity_chains(cand_3d, int(medium_3d_chains), seed=int(seed) + 11)
-    lens_b = np.asarray([cand_3d[i].length for i in idx_b], dtype=np.int64)
-    idx_c = _select_high_fold_diversity_chains(
-        cand_3d,
-        int(medium_3d_chains),
-        reference_lengths=lens_b,
-        seed=int(seed) + 22,
+    # 3. Select the matched low/mid/high fold-diversity arms + the full-pool arm over the sequence-unique pool
+    lens_pool = np.asarray([r.length for r in cand_3d], dtype=np.int64)
+    eff_fams_pool = np.asarray([r.effective_family_id for r in cand_3d], dtype=np.int64)
+    ann_fams_pool = np.asarray([r.annotated_family_id for r in cand_3d], dtype=np.int64)
+    sel_idx, selection_stats = select_structure_diversity_arm_chains(
+        lens_pool,
+        eff_fams_pool,
+        matched_chains=int(matched_3d_chains),
+        seed=int(seed),
     )
-    idx_e = _select_high_fold_diversity_chains(
-        cand_3d,
-        int(large_3d_chains),
-        reference_lengths=None,
-        seed=int(seed) + 33,
-    )
+    idx_high = sel_idx["high"]
 
-    fams_b = {cand_3d[i].effective_family_id for i in idx_b}
-    fams_c = {cand_3d[i].effective_family_id for i in idx_c}
-    total_avail_fams = len({r.effective_family_id for r in cand_3d})
-    if total_avail_fams > len(fams_b) and not (len(fams_b) < len(fams_c)):
-        raise RuntimeError(
-            f"Fold-diversity separation failed: Arm B distinct families ({len(fams_b)}) "
-            f"not strictly less than Arm C ({len(fams_c)})"
-        )
-
-    def _materialize_paired_candidates(sel_indices: Sequence[int]) -> list[tuple[StreamingCandidate3D, np.ndarray]]:
-        out_list: list[tuple[StreamingCandidate3D, np.ndarray]] = []
-        for k_i, r_idx in enumerate(sel_indices):
-            rec = cand_3d[r_idx]
-            sh3 = s3d_shards[rec.shard_idx]
-            s0 = int(sh3.offsets[rec.local_idx])
-            s1 = int(sh3.offsets[rec.local_idx + 1])
-            toks_u8 = np.asarray(sh3.tokens[s0:s1], dtype=np.uint8).copy()
-            seq_str = decode_tokens_u8(toks_u8)
-            crd_f16 = np.asarray(sh3.coords_ncaco[s0:s1], dtype=np.float16).copy()
-            msk_b = np.asarray(sh3.coord_mask[s0:s1], dtype=np.bool_).copy()
-            z1_u8 = np.asarray(sh3.z1_3di[s0:s1], dtype=np.uint8).copy()
-            cand = StreamingCandidate3D(
-                record_id=f"c3d_{k_i:07d}",
-                sequence=seq_str,
-                tokens_u8=toks_u8,
-                coords_ncaco=crd_f16,
-                coord_mask=msk_b,
-                plddt=np.full(toks_u8.size, rec.mean_plddt, dtype=np.float32),
-                mean_plddt=rec.mean_plddt,
-                family_str=f"FAM:{rec.annotated_family_id}" if rec.annotated_family_id > 0 else "",
-                family_id_u32=rec.annotated_family_id,
-                seq_sha256_b32=rec.seq_sha256_b32,
-                source_kind="paired_3d",
-            )
-            out_list.append((cand, z1_u8))
-        return out_list
-
-    chains_b = _materialize_paired_candidates(idx_b)
-    chains_c = _materialize_paired_candidates(idx_c)
-    chains_e = _materialize_paired_candidates(idx_e)
-
-    # Construct Arm D: EXACT same sequences & EXACT same 3D donor structures as Arm C under 0%-self-paired derangement
-    c_lengths = np.asarray([int(c.tokens_u8.size) for c, _ in chains_c], dtype=np.int64)
-    c_eff_fams = np.asarray([cand_3d[i].effective_family_id for i in idx_c], dtype=np.int64)
-    perm_d = build_length_matched_derangement(
-        c_lengths,
-        c_eff_fams,
+    # Shuffled arm: the high arm's sequences and donor structures under a 0%-self-paired cross-family derangement
+    perm_shuffled = build_length_matched_derangement(
+        lens_pool[idx_high],
+        eff_fams_pool[idx_high],
         window_size=int(derangement_window_size),
         seed=int(seed) + 44,
     )
-
-    rng_d = np.random.Generator(np.random.PCG64([int(seed), 0xD04003D0]))
-    chains_d: list[tuple[StreamingCandidate3D, np.ndarray]] = []
-    bond_audits_d: list[dict[str, Any]] = []
-    n_cross_fam_d = 0
-    for i_tgt in range(len(chains_c)):
-        j_donor = int(perm_d[i_tgt])
-        assert j_donor != i_tgt
-        tgt_cand, _ = chains_c[i_tgt]
-        donor_cand, donor_z1 = chains_c[j_donor]
-        if c_eff_fams[i_tgt] != c_eff_fams[j_donor]:
-            n_cross_fam_d += 1
-
-        shuf_crd, shuf_msk, shuf_z1 = adapt_donor_ncaco_to_target_length(
-            donor_cand.coords_ncaco,
-            donor_cand.coord_mask,
-            donor_z1,
-            target_length=int(tgt_cand.tokens_u8.size),
-            rng=rng_d,
-        )
-        audit = audit_ncaco_backbone_geometry(shuf_crd, shuf_msk)
-        if not audit["all_finite"] or not audit["valid_physical_geometry"]:
-            raise RuntimeError(f"Shuffled structure #{i_tgt} (donor #{j_donor}) failed bond geometry audit: {audit}")
-        bond_audits_d.append(audit)
-
-        cand_d = StreamingCandidate3D(
-            record_id=f"c3d_shuf_{i_tgt:07d}",
-            sequence=tgt_cand.sequence,
-            tokens_u8=tgt_cand.tokens_u8.copy(),
-            coords_ncaco=shuf_crd,
-            coord_mask=shuf_msk,
-            plddt=np.full(tgt_cand.tokens_u8.size, donor_cand.mean_plddt, dtype=np.float32),
-            mean_plddt=donor_cand.mean_plddt,
-            family_str=tgt_cand.family_str,
-            family_id_u32=tgt_cand.family_id_u32,
-            seq_sha256_b32=tgt_cand.seq_sha256_b32,
-            source_kind="shuffled_derangement_3d",
-        )
-        chains_d.append((cand_d, shuf_z1))
-
-    # Save exact derangement permutation & donor audit archive for shuffled_300k_high_fold_diversity
-    derange_npz_path = out_root / "shuffled_300k_derangement_map.npz"
+    idx_shuffled_donor = idx_high[perm_shuffled]
+    n_cross_fam_shuffled = int(np.sum(eff_fams_pool[idx_high] != eff_fams_pool[idx_shuffled_donor]))
+    derange_npz_path = out_root / "shuffled_high_fold_diversity_derangement_map.npz"
     np.savez_compressed(
         derange_npz_path,
-        perm=perm_d,
-        paired_high_div_source_indices=np.asarray(idx_c, dtype=np.int64),
-        target_lengths=c_lengths,
-        donor_lengths=c_lengths[perm_d],
-        target_effective_family_ids=c_eff_fams,
-        donor_effective_family_ids=c_eff_fams[perm_d],
-        target_seq_sha256=np.stack([np.frombuffer(c.seq_sha256_b32, dtype=np.uint8) for c, _ in chains_c], axis=0),
+        perm=perm_shuffled,
+        paired_high_div_source_indices=idx_high,
+        target_lengths=lens_pool[idx_high],
+        donor_lengths=lens_pool[idx_shuffled_donor],
+        target_effective_family_ids=eff_fams_pool[idx_high],
+        donor_effective_family_ids=eff_fams_pool[idx_shuffled_donor],
+        target_seq_sha256=np.stack([np.frombuffer(cand_3d[i].seq_sha256_b32, dtype=np.uint8) for i in idx_high.tolist()]),
         donor_struct_sha256=np.stack(
-            [np.frombuffer(chains_c[int(j)][0].seq_sha256_b32, dtype=np.uint8) for j in perm_d.tolist()],
-            axis=0,
+            [np.frombuffer(cand_3d[i].seq_sha256_b32, dtype=np.uint8) for i in idx_shuffled_donor.tolist()]
         ),
     )
+
+    # (arm_id, pairing_mode, target pool indices, donor pool indices); a paired chain is its own donor
+    arm_plan: list[tuple[str, str, np.ndarray | None, np.ndarray | None]] = [
+        (ARM_PURE_SEQ_0STRUCT_ID, "none", None, None),
+        (ARM_PAIRED_LOW_DIV_ID, "paired", sel_idx["low"], sel_idx["low"]),
+        (ARM_PAIRED_MID_DIV_ID, "paired", sel_idx["mid"], sel_idx["mid"]),
+        (ARM_PAIRED_HIGH_DIV_ID, "paired", idx_high, idx_high),
+        (ARM_SHUFFLED_HIGH_DIV_ID, "shuffled_derangement", idx_high, idx_shuffled_donor),
+        (ARM_PAIRED_FULL_POOL_ID, "paired", sel_idx["full_pool"], sel_idx["full_pool"]),
+    ]
+    arm_chain_sets = {arm_id: tgt for arm_id, _, tgt, _ in arm_plan if tgt is not None}
+    chain_overlap_counts = {
+        a: {b: int(np.intersect1d(ia, ib).size) for b, ib in arm_chain_sets.items()}
+        for a, ia in arm_chain_sets.items()
+    }
+    bond_mean_keys = (
+        "mean_n_ca_angstrom",
+        "mean_ca_c_angstrom",
+        "mean_c_o_angstrom",
+        "mean_peptide_c_n_angstrom",
+        "mean_ca_ca_angstrom",
+    )
+
+    def _materialize_arm_chains(
+        arm_id: str,
+        target_idx: np.ndarray,
+        donor_idx: np.ndarray,
+        source_kind: str,
+    ) -> tuple[list[tuple[StreamingCandidate3D, np.ndarray]], dict[str, Any]]:
+        """Pass every chain of one arm through the single donor-adaptation geometry pipeline."""
+        rng_geom = np.random.Generator(
+            np.random.PCG64([int(seed), 0xD04003D0, STRUCTURE_DIVERSITY_ARM_IDS.index(arm_id)])
+        )
+        branch_counts: Counter[str] = Counter()
+        bond_sums = np.zeros(len(bond_mean_keys), dtype=np.float64)
+        n_valid_geometry = 0
+        out_list: list[tuple[StreamingCandidate3D, np.ndarray]] = []
+        for k_i, (i_tgt, i_don) in enumerate(zip(target_idx.tolist(), donor_idx.tolist())):
+            tgt = cand_3d[i_tgt]
+            don = cand_3d[i_don]
+            sh_t = s3d_shards[tgt.shard_idx]
+            sh_d = s3d_shards[don.shard_idx]
+            t0, t1 = int(sh_t.offsets[tgt.local_idx]), int(sh_t.offsets[tgt.local_idx + 1])
+            d0, d1 = int(sh_d.offsets[don.local_idx]), int(sh_d.offsets[don.local_idx + 1])
+            toks_u8 = np.asarray(sh_t.tokens[t0:t1], dtype=np.uint8).copy()
+            crd_f16, msk_b, z1_u8 = adapt_donor_ncaco_to_target_length(
+                np.asarray(sh_d.coords_ncaco[d0:d1], dtype=np.float32),
+                np.asarray(sh_d.coord_mask[d0:d1], dtype=bool),
+                np.asarray(sh_d.z1_3di[d0:d1], dtype=np.uint8),
+                target_length=int(toks_u8.size),
+                rng=rng_geom,
+                branch_counts=branch_counts,
+            )
+            # Measured, not enforced: paired chains keep their natural breaks, so both pairings report the same rate
+            audit = audit_ncaco_backbone_geometry(crd_f16, msk_b)
+            n_valid_geometry += int(audit["valid_physical_geometry"])
+            bond_sums += np.asarray([audit[key] for key in bond_mean_keys], dtype=np.float64)
+            cand = StreamingCandidate3D(
+                record_id=f"{arm_id}_{k_i:07d}",
+                sequence=decode_tokens_u8(toks_u8),
+                tokens_u8=toks_u8,
+                coords_ncaco=crd_f16,
+                coord_mask=msk_b,
+                plddt=np.full(toks_u8.size, don.mean_plddt, dtype=np.float32),
+                mean_plddt=don.mean_plddt,
+                family_str=f"FAM:{tgt.annotated_family_id}" if tgt.annotated_family_id > 0 else "",
+                family_id_u32=tgt.annotated_family_id,
+                seq_sha256_b32=tgt.seq_sha256_b32,
+                source_kind=source_kind,
+            )
+            out_list.append((cand, z1_u8))
+        geometry = {
+            "pipeline": "adapt_donor_ncaco_to_target_length",
+            "branch_counts": dict(sorted(branch_counts.items())),
+            "fraction_valid_physical_geometry": float(n_valid_geometry) / float(max(1, len(out_list))),
+            **{key: float(v) / float(max(1, len(out_list))) for key, v in zip(bond_mean_keys, bond_sums.tolist())},
+        }
+        return out_list, geometry
 
     parent_3d_shields = dict(s3d_shards[0].manifest.get("decontamination_shields") or _default_zero_leakage_shields())
     backbone_spec = resolve_structure_diversity_backbone_spec(
@@ -1555,24 +1540,19 @@ def prepare_structure_diversity_arms(
     )
     param_counts = exact_arena_param_breakdown(backbone_spec)
 
-    arm_Specs_raw: list[tuple[str, str, list[tuple[StreamingCandidate3D, np.ndarray]] | None, list[int]]] = [
-        (ARM_PURE_SEQ_0STRUCT_ID, "none", None, []),
-        (ARM_PAIRED_300K_LOW_DIV_ID, "paired", chains_b, idx_b),
-        (ARM_PAIRED_300K_HIGH_DIV_ID, "paired", chains_c, idx_c),
-        (ARM_SHUFFLED_300K_HIGH_DIV_ID, "shuffled_derangement", chains_d, idx_c),
-        (ARM_PAIRED_1M_HIGH_DIV_ID, "paired", chains_e, idx_e),
-    ]
-
     arms_summary: dict[str, dict[str, Any]] = {}
     indices_dir = out_root / "indices"
     indices_dir.mkdir(parents=True, exist_ok=True)
 
-    for arm_id, pairing_mode, arm_chains, src_3d_idxs in arm_Specs_raw:
-        is_pure_seq = arm_id == ARM_PURE_SEQ_0STRUCT_ID
+    for arm_id, pairing_mode, tgt_idx, donor_idx in arm_plan:
+        is_pure_seq = tgt_idx is None
         s3d_dir: Path | None = None
         s3d_man: dict[str, Any] | None = None
         s3d_sha = ""
-        if not is_pure_seq and arm_chains is not None:
+        geometry: dict[str, Any] | None = None
+        if tgt_idx is not None and donor_idx is not None:
+            source_kind = "shuffled_derangement_3d" if pairing_mode == "shuffled_derangement" else "paired_3d"
+            arm_chains, geometry = _materialize_arm_chains(arm_id, tgt_idx, donor_idx, source_kind)
             s3d_dir = out_root / "arm_struct3d_shards" / arm_id / "struct3d_0000"
             s3d_man = write_struct3d_megacorpus_shard(
                 s3d_dir,
@@ -1583,6 +1563,7 @@ def prepare_structure_diversity_arms(
                 min_free_gib=min_free_gib,
                 forbid_root_overlay=forbid_root_overlay,
             )
+            del arm_chains
             s3d_sha = sha256_file(s3d_dir / "shard_manifest.json")
 
         idx_doc = _build_arm_dual_track_index_doc(
@@ -1597,24 +1578,6 @@ def prepare_structure_diversity_arms(
         idx_path = indices_dir / f"{arm_id}_index.json"
         idx_sha = write_canonical_infosd_json_with_sha256(idx_path, idx_doc)
 
-        if is_pure_seq or arm_chains is None:
-            n_c = 0
-            tot_res = 0
-            n_dist_eff = 0
-            n_dist_ann = 0
-            mean_l = 0.0
-            std_l = 0.0
-            q_10_50_90 = [0.0, 0.0, 0.0]
-        else:
-            lens_arr = np.asarray([int(c.tokens_u8.size) for c, _ in arm_chains], dtype=np.float64)
-            n_c = len(arm_chains)
-            tot_res = int(lens_arr.sum())
-            n_dist_eff = len({cand_3d[i].effective_family_id for i in src_3d_idxs})
-            n_dist_ann = len({cand_3d[i].annotated_family_id for i in src_3d_idxs if cand_3d[i].annotated_family_id > 0})
-            mean_l = float(lens_arr.mean())
-            std_l = float(lens_arr.std(ddof=0))
-            q_10_50_90 = [float(x) for x in np.quantile(lens_arr, [0.10, 0.50, 0.90]).tolist()]
-
         arm_entry: dict[str, Any] = {
             "arm_id": arm_id,
             "pairing_mode": pairing_mode,
@@ -1622,13 +1585,6 @@ def prepare_structure_diversity_arms(
             "index_sha256": idx_sha,
             "n_seq_pool_items": len(selected_seq_tuples),
             "realized_seq_pool_tokens": realized_seq_tokens,
-            "n_3d_chains": n_c,
-            "total_3d_residues": tot_res,
-            "n_distinct_3d_families": n_dist_eff,
-            "n_distinct_annotated_3d_families": n_dist_ann,
-            "mean_3d_chain_length": mean_l,
-            "std_3d_chain_length": std_l,
-            "length_quantiles_p10_p50_p90": q_10_50_90,
             "struct_batch_ratio": 0.0 if is_pure_seq else float(struct_batch_ratio),
             "struct_dropout_prob": 0.0 if is_pure_seq else float(struct_dropout_prob),
             "aux_geom_enabled": not is_pure_seq,
@@ -1636,30 +1592,29 @@ def prepare_structure_diversity_arms(
             "lambda_burial": 0.0 if is_pure_seq else float(backbone_spec.lambda_burial),
             "lambda_final_burial": 0.0 if is_pure_seq else float(backbone_spec.lambda_final_burial),
         }
-        if arm_id == ARM_SHUFFLED_300K_HIGH_DIV_ID:
+        if tgt_idx is None:
+            arm_entry.update({"n_3d_chains": 0, "total_3d_residues": 0})
+        else:
+            arm_entry.update(_summarize_arm_chain_set(lens_pool[tgt_idx], eff_fams_pool[tgt_idx], ann_fams_pool[tgt_idx]))
+            arm_entry["geometry_pipeline"] = geometry
+        if arm_id == ARM_SHUFFLED_HIGH_DIV_ID:
             arm_entry["derangement_audit"] = {
                 "derangement_map_relpath": derange_npz_path.name,
                 "derangement_map_sha256": sha256_file(derange_npz_path),
                 "derangement_verified": True,
                 "n_fixed_points": 0,
                 "self_pairing_rate": 0.0,
-                "cross_family_mismatch_rate": float(n_cross_fam_d) / float(max(1, len(chains_d))),
-                "same_sequences_as_paired_300k_high_fold_diversity": True,
-                "same_donor_structures_as_paired_300k_high_fold_diversity": True,
-                "all_coords_finite": True,
-                "all_valid_physical_bond_geometry": True,
-                "mean_n_ca_angstrom": float(np.mean([a["mean_n_ca_angstrom"] for a in bond_audits_d])),
-                "mean_ca_c_angstrom": float(np.mean([a["mean_ca_c_angstrom"] for a in bond_audits_d])),
-                "mean_c_o_angstrom": float(np.mean([a["mean_c_o_angstrom"] for a in bond_audits_d])),
-                "mean_peptide_c_n_angstrom": float(np.mean([a["mean_peptide_c_n_angstrom"] for a in bond_audits_d])),
-                "mean_ca_ca_angstrom": float(np.mean([a["mean_ca_ca_angstrom"] for a in bond_audits_d])),
+                "cross_family_mismatch_rate": float(n_cross_fam_shuffled) / float(idx_high.size),
+                "same_sequences_as_paired_high_fold_diversity": True,
+                "same_donor_structures_as_paired_high_fold_diversity": True,
             }
         arms_summary[arm_id] = arm_entry
 
     cfg_for_prov = {
         "target_seq_real_tokens": int(target_seq_real_tokens),
-        "medium_3d_chains": int(medium_3d_chains),
-        "large_3d_chains": int(large_3d_chains),
+        "matched_3d_chains": int(matched_3d_chains),
+        "length_bin_width_residues": LENGTH_BIN_WIDTH_RESIDUES,
+        "derangement_window_size": int(derangement_window_size),
         "model_spec": backbone_spec.to_dict(),
         "struct_batch_ratio": float(struct_batch_ratio),
         "struct_dropout_prob": float(struct_dropout_prob),
@@ -1681,8 +1636,7 @@ def prepare_structure_diversity_arms(
         "realized_seq_real_tokens": int(realized_seq_tokens),
         "n_seq_pool_items": len(selected_seq_tuples),
         "n_distinct_seq_families": int(seq_distinct_fams),
-        "medium_3d_chains": int(medium_3d_chains),
-        "large_3d_chains": int(large_3d_chains),
+        "arm_selection": {**selection_stats, "chain_overlap_counts": chain_overlap_counts},
         "shared_backbone": {
             "arch_family": backbone_spec.arch_family,
             "scale_tier": backbone_spec.scale_tier,
@@ -2386,22 +2340,8 @@ def interpolate_tokens_to_reach_thresholds(
     delta_cal_max: float = ONLINE_DELTA_CAL_GUARDRAIL,
 ) -> dict[str, Any]:
     """Interpolate realized non-padding training tokens required by each arm to reach matched milestone thresholds."""
-    resolved_ref = reference_arm_id
-    if resolved_ref not in arm_milestones:
-        try:
-            canon_ref = canonicalize_structure_arm_id(reference_arm_id)
-            for k in arm_milestones:
-                try:
-                    if canonicalize_structure_arm_id(str(k)) == canon_ref:
-                        resolved_ref = str(k)
-                        break
-                except ValueError:
-                    continue
-        except ValueError:
-            pass
-    if resolved_ref not in arm_milestones:
+    if reference_arm_id not in arm_milestones:
         raise KeyError(f"Reference arm {reference_arm_id!r} missing from arm_milestones: {tuple(arm_milestones)}")
-    reference_arm_id = resolved_ref
 
     def _extract_curve(ms_list: Sequence[Mapping[str, Any]]) -> list[tuple[float, float]]:
         pts: list[tuple[float, float]] = [(0.0, 0.0)]
@@ -2496,14 +2436,15 @@ def summarize_structure_diversity_intervention(
     *,
     threshold_fractions: Sequence[float] = DEFAULT_CROSSOVER_FRACTIONS,
 ) -> dict[str, Any]:
-    """Aggregate pure-sequence (`B_ext = 0`) multi-endpoint trajectories and falsification tests across structure arms."""
+    """Aggregate pure-sequence (`B_ext = 0`) multi-endpoint trajectories and falsification tests across structure arms.
+
+    Expects at most one receipt per arm (one training seed); raises `ValueError` on duplicate arm receipts.
+    """
     norm_recs: dict[str, dict[str, Any]] = {}
     for r in arm_receipts:
-        raw_id = str(r["arm_id"])
-        try:
-            canon_id = canonicalize_structure_arm_id(raw_id)
-        except ValueError:
-            canon_id = raw_id
+        canon_id = canonicalize_structure_arm_id(str(r["arm_id"]))
+        if canon_id in norm_recs:
+            raise ValueError(f"Duplicate receipts for arm {canon_id!r}; summarize one training seed at a time")
         norm_recs[canon_id] = load_infosd_json_obj(r)
     if not norm_recs:
         raise ValueError("arm_receipts must be non-empty")
@@ -2573,22 +2514,12 @@ def summarize_structure_diversity_intervention(
         "final_pure_sequence_endpoints": final_endpoints,
         "token_efficiency_crossover_delta_h_shared_cal": crossover_shared,
         "controlled_contrasts": {
-            "fold_diversity_300k_high_minus_low": _pair_diff(
-                ARM_PAIRED_300K_HIGH_DIV_ID,
-                ARM_PAIRED_300K_LOW_DIV_ID,
-            ),
-            "true_pairing_vs_shuffled_300k_paired_minus_shuffled": _pair_diff(
-                ARM_PAIRED_300K_HIGH_DIV_ID,
-                ARM_SHUFFLED_300K_HIGH_DIV_ID,
-            ),
-            "shuffled_3d_vs_pure_seq_shuffled_minus_pure_seq": _pair_diff(
-                ARM_SHUFFLED_300K_HIGH_DIV_ID,
-                ARM_PURE_SEQ_0STRUCT_ID,
-            ),
-            "high_diversity_scale_1m_minus_300k": _pair_diff(
-                ARM_PAIRED_1M_HIGH_DIV_ID,
-                ARM_PAIRED_300K_HIGH_DIV_ID,
-            ),
+            "fold_diversity_high_minus_low": _pair_diff(ARM_PAIRED_HIGH_DIV_ID, ARM_PAIRED_LOW_DIV_ID),
+            "fold_diversity_mid_minus_low": _pair_diff(ARM_PAIRED_MID_DIV_ID, ARM_PAIRED_LOW_DIV_ID),
+            "fold_diversity_high_minus_mid": _pair_diff(ARM_PAIRED_HIGH_DIV_ID, ARM_PAIRED_MID_DIV_ID),
+            "true_pairing_paired_high_minus_shuffled_high": _pair_diff(ARM_PAIRED_HIGH_DIV_ID, ARM_SHUFFLED_HIGH_DIV_ID),
+            "shuffled_3d_shuffled_high_minus_pure_seq": _pair_diff(ARM_SHUFFLED_HIGH_DIV_ID, ARM_PURE_SEQ_0STRUCT_ID),
+            "chain_count_full_pool_minus_high": _pair_diff(ARM_PAIRED_FULL_POOL_ID, ARM_PAIRED_HIGH_DIV_ID),
         },
     }
 
@@ -2884,6 +2815,11 @@ def compute_structure_diversity_arm_step_loss(
                 b_val = float(aux_m["burial_l1"])
                 bf_val = float(aux_m.get("final_burial_l1", 0.0))
 
+        if isinstance(model, DDP) and raw._ddp_conditional_params:
+            # Touch conditionally used (3D / aux / flow) parameters so DDP(find_unused_parameters=False) never hangs
+            zero_touch = sum((p.sum() * 0.0 for p in raw._ddp_conditional_params), total_loss * 0.0)
+            total_loss = total_loss + zero_touch
+
     return total_loss, {
         "loss_total": float(total_loss.detach().item()),
         "loss_seq_ce": float(loss_seq.detach().item()),
@@ -2898,6 +2834,33 @@ def compute_structure_diversity_arm_step_loss(
 compute_exp3_arm_step_loss = compute_structure_diversity_arm_step_loss
 
 
+def _rank_step_seeds(seed: int, rank: int, step: int) -> tuple[int, int]:
+    """Derive `(global torch RNG seed, explicit generator seed)` purely from `(seed, rank, optimizer step)`."""
+    state = np.random.SeedSequence([int(seed), int(rank), int(step)]).generate_state(2, dtype=np.uint64)
+    return int(state[0] >> np.uint64(1)), int(state[1] >> np.uint64(1))
+
+
+@torch.no_grad()
+def assert_ranks_hold_identical_parameters(raw_model: nn.Module, *, context: str, rel_tol: float = 1.0e-7) -> None:
+    """All-reduce a float64 parameter checksum (MIN and MAX across ranks); raise if ranks hold different weights."""
+    if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
+        return
+    dev = next(raw_model.parameters()).device
+    sums = torch.zeros(2, dtype=torch.float64, device=dev)
+    for p in raw_model.parameters():
+        p64 = p.detach().to(dtype=torch.float64)
+        sums[0] += p64.sum()
+        sums[1] += p64.square().sum()
+    lo = sums.clone()
+    hi = sums.clone()
+    dist.all_reduce(lo, op=dist.ReduceOp.MIN)
+    dist.all_reduce(hi, op=dist.ReduceOp.MAX)
+    if bool(((hi - lo).abs() > rel_tol * (1.0 + torch.maximum(hi.abs(), lo.abs()))).any().item()):
+        raise RuntimeError(
+            f"Ranks hold different parameters at {context}: checksum (sum, sum_sq) min={lo.tolist()} max={hi.tolist()}"
+        )
+
+
 def run_structure_diversity_arm(
     config: StructureDiversityArmTrainConfig,
     *,
@@ -2908,14 +2871,23 @@ def run_structure_diversity_arm(
     ctx: DistributedContext | None = None,
     stop_after_steps: int | None = None,
 ) -> dict[str, Any]:
-    """Train one structural diversity intervention arm strictly by realized non-padding tokens."""
+    """Train one structural diversity intervention arm strictly by realized non-padding tokens.
+
+    All ranks train one `DistributedDataParallel` replica with exactly one gradient all-reduce per optimizer step;
+    a cross-rank parameter checksum guard runs before every milestone eval and checkpoint. Checkpoints store the
+    sampler epoch and in-epoch batch position, and per-step randomness is a pure function of `(seed, rank, step)`,
+    so a resumed run continues the uninterrupted data order and trajectory. Receipts and checkpoints are keyed by
+    `structure_arm_run_key(arm_id, seed)`; `stop_after_steps` checkpoints before returning a `partial` receipt.
+    """
     eff_ctx = ctx if ctx is not None else setup_distributed()
     device = eff_ctx.device
+    is_rank0 = eff_ctx.rank == 0
     arms_root = Path(arms_dir).resolve()
     out_root = Path(output_dir).resolve()
+    run_key = structure_arm_run_key(config.arm_id, config.seed)
     runs_dir = out_root / "runs"
-    ckpt_dir = out_root / "checkpoints" / config.arm_id
-    if eff_ctx.rank == 0:
+    ckpt_dir = out_root / "checkpoints" / run_key
+    if is_rank0:
         runs_dir.mkdir(parents=True, exist_ok=True)
         ckpt_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2941,13 +2913,14 @@ def run_structure_diversity_arm(
         rank=eff_ctx.rank,
         seed=config.seed,
     )
+    steps_per_epoch = len(sampler)
 
     torch.manual_seed(int(config.seed))
-    model = PanModalArenaModel(config.model_spec).to(device=device)
-    param_counts = count_arena_parameters(model)
+    raw_model = PanModalArenaModel(config.model_spec).to(device=device)
+    param_counts = count_arena_parameters(raw_model)
     peak_lr = float(config.model_spec.base_lr)
     opt, opt_summary = build_arena_optimizer(
-        model,
+        raw_model,
         optimizer_name=config.optimizer,
         peak_lr=peak_lr,
         muon_lr=float(config.muon_lr),
@@ -2957,47 +2930,78 @@ def run_structure_diversity_arm(
 
     warmup_tokens = int(round(float(config.warmup_fraction) * float(config.total_realized_tokens)))
     cooldown_tokens = int(round(float(config.cooldown_fraction) * float(config.total_realized_tokens)))
+    milestone_every = int(config.milestone_every_realized_tokens)
     latest_ckpt_p = ckpt_dir / "ckpt_latest.pt"
+    run_identity = {
+        "arm_id": config.arm_id,
+        "seed": int(config.seed),
+        "world_size": int(eff_ctx.world_size),
+        "global_batch_size": int(sampler.global_batch_size),
+    }
 
     global_step = 0
     realized_tokens_seen = 0
     sampler_epoch = 0
-    next_milestone_tokens = int(config.milestone_every_realized_tokens)
+    epoch_step = 0
     milestones: list[dict[str, Any]] = []
 
     if latest_ckpt_p.is_file():
         ckpt = torch.load(latest_ckpt_p, map_location="cpu", weights_only=False)
-        model.load_state_dict(ckpt["model_state_dict"])
+        found_identity = {k: ckpt.get(k) for k in run_identity}
+        if found_identity != run_identity:
+            raise RuntimeError(
+                f"Checkpoint {latest_ckpt_p} was written for {found_identity}; cannot resume {run_identity} exactly"
+            )
+        raw_model.load_state_dict(ckpt["model_state_dict"])
         opt.load_state_dict(ckpt["optimizer_state_dict"])
         global_step = int(ckpt["global_step"])
         realized_tokens_seen = int(ckpt["realized_tokens_seen"])
-        sampler_epoch = int(ckpt.get("sampler_epoch", 0))
-        milestones = list(ckpt.get("milestones") or [])
-        next_milestone_tokens = (
-            (realized_tokens_seen // int(config.milestone_every_realized_tokens)) + 1
-        ) * int(config.milestone_every_realized_tokens)
+        sampler_epoch = int(ckpt["sampler_epoch"])
+        epoch_step = int(ckpt["epoch_step"])
+        milestones = list(ckpt["milestones"])
+        del ckpt
+    next_milestone_tokens = (realized_tokens_seen // milestone_every + 1) * milestone_every
+
+    if eff_ctx.is_distributed:
+        ddp_kwargs: dict[str, Any] = {"find_unused_parameters": False}
+        if device.type == "cuda":
+            ddp_kwargs["device_ids"] = [eff_ctx.local_rank]
+            ddp_kwargs["output_device"] = eff_ctx.local_rank
+        model: nn.Module = DDP(raw_model, **ddp_kwargs)
+    else:
+        model = raw_model
 
     gen = torch.Generator(device=device)
-    gen.manual_seed(int(config.seed) + 1009 * (eff_ctx.rank + 1) + global_step)
-
     sampler.set_epoch(sampler_epoch)
-    batch_iter = iter(sampler)
+    batch_iter = itertools.islice(iter(sampler), epoch_step, None)
     steps_this_call = 0
     last_step_metrics: dict[str, float] = {}
+    progress_t = time.perf_counter()
+    progress_tokens = realized_tokens_seen
+    if is_rank0:
+        print(
+            f"[structure-diversity-train] {run_key} start step={global_step} realized_tokens={realized_tokens_seen:,} "
+            f"epoch={sampler_epoch} epoch_step={epoch_step}/{steps_per_epoch} world_size={eff_ctx.world_size} "
+            f"global_batch_size={sampler.global_batch_size}",
+            flush=True,
+        )
 
     while realized_tokens_seen < int(config.total_realized_tokens):
         if stop_after_steps is not None and steps_this_call >= int(stop_after_steps):
             break
-        try:
-            rank_item_ids = next(batch_iter)
-        except StopIteration:
+        if epoch_step >= steps_per_epoch:
             sampler_epoch += 1
+            epoch_step = 0
             sampler.set_epoch(sampler_epoch)
             batch_iter = iter(sampler)
-            rank_item_ids = next(batch_iter)
-
+        rank_item_ids = next(batch_iter)
+        epoch_step += 1
         global_step += 1
         steps_this_call += 1
+
+        torch_seed, gen_seed = _rank_step_seeds(config.seed, eff_ctx.rank, global_step)
+        torch.manual_seed(torch_seed)
+        gen.manual_seed(gen_seed)
         lr_mult, in_cd = compute_wsd_token_lr_multiplier(
             realized_tokens_seen,
             total_tokens=config.total_realized_tokens,
@@ -3008,13 +3012,14 @@ def run_structure_diversity_arm(
         set_optimizer_lr(opt, lr_mult * peak_lr, peak_lr=peak_lr)
         opt.zero_grad(set_to_none=True)
 
-        # Split rank_item_ids across micro-batches for bounded memory
+        # Split rank_item_ids across micro-batches for bounded memory; only the last one all-reduces gradients
         mb_sz = max(1, int(config.micro_batch_size))
         sub_slices = [rank_item_ids[s : s + mb_sz] for s in range(0, len(rank_item_ids), mb_sz)]
         n_acc = max(1, len(sub_slices))
         local_real_tokens = 0
+        local_seq_bits_sum = 0.0
 
-        for sub_ids in sub_slices:
+        for mb_i, sub_ids in enumerate(sub_slices):
             if config.use_sequence_packing:
                 batch = dataset.collate_packed_batch(
                     sub_ids,
@@ -3030,29 +3035,43 @@ def run_structure_diversity_arm(
                     device=device,
                 )
             local_real_tokens += int(batch["valid_mask"].sum().item())
-            loss, step_m = compute_structure_diversity_arm_step_loss(
-                model,
-                batch,
-                aux_geom_enabled=config.aux_geom_enabled,
-                struct_dropout_prob=config.struct_dropout_prob,
-                lr_scale=lr_mult,
-                in_cooldown=in_cd,
-                precision=config.precision,
-                generator=gen,
-            )
-            (loss / float(n_acc)).backward()
+            sync_ctx = model.no_sync() if (isinstance(model, DDP) and mb_i < n_acc - 1) else contextlib.nullcontext()
+            with sync_ctx:
+                loss, step_m = compute_structure_diversity_arm_step_loss(
+                    model,
+                    batch,
+                    aux_geom_enabled=config.aux_geom_enabled,
+                    struct_dropout_prob=config.struct_dropout_prob,
+                    lr_scale=lr_mult,
+                    in_cooldown=in_cd,
+                    precision=config.precision,
+                    generator=gen,
+                )
+                (loss / float(n_acc)).backward()
+            local_seq_bits_sum += float(step_m["seq_bits_per_res"])
             last_step_metrics = step_m
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
         opt.step()
 
-        step_real_tokens = int(round(float(all_reduce_sum_f64([float(local_real_tokens)], device=device)[0])))
-        realized_tokens_seen += step_real_tokens
+        step_red = all_reduce_sum_f64([float(local_real_tokens), local_seq_bits_sum, float(n_acc)], device=device)
+        realized_tokens_seen += int(round(float(step_red[0])))
+        if is_rank0 and global_step % TRAIN_PROGRESS_EVERY_STEPS == 0:
+            now = time.perf_counter()
+            tok_rate = float(realized_tokens_seen - progress_tokens) / max(1.0e-9, now - progress_t)
+            print(
+                f"[structure-diversity-train] {run_key} step={global_step} realized_tokens={realized_tokens_seen:,} "
+                f"loss_bits={float(step_red[1]) / max(1.0, float(step_red[2])):.4f} tokens_per_s={tok_rate:,.0f}",
+                flush=True,
+            )
+            progress_t, progress_tokens = now, realized_tokens_seen
 
         is_final = realized_tokens_seen >= int(config.total_realized_tokens)
         if realized_tokens_seen >= next_milestone_tokens or is_final:
+            assert_ranks_hold_identical_parameters(raw_model, context=f"milestone eval at step {global_step}")
+            # Every rank evaluates the unwrapped (identical) model: no DDP collectives inside the eval forwards
             ev = evaluate_structure_diversity_arm(
-                model,
+                raw_model,
                 bundle=bundle,
                 eval_arm_id=eff_eval_arm_id,
                 realized_tokens_seen=realized_tokens_seen,
@@ -3061,29 +3080,40 @@ def run_structure_diversity_arm(
                 jacobian_mode=config.jacobian_mode,
                 max_jacobian_domains=config.max_jacobian_domains,
                 precision=config.precision,
-                eval_seed=config.seed,
+                eval_seed=STRUCTURE_DIVERSITY_EVAL_SEED,
             )
             ev["global_step"] = global_step
             ev["lr_multiplier"] = float(lr_mult)
             ev["train_step_metrics"] = dict(last_step_metrics)
             milestones.append(ev)
             while next_milestone_tokens <= realized_tokens_seen:
-                next_milestone_tokens += int(config.milestone_every_realized_tokens)
+                next_milestone_tokens += milestone_every
+            if is_rank0:
+                print(
+                    f"[structure-diversity-train] {run_key} milestone step={global_step} "
+                    f"realized_tokens={realized_tokens_seen:,} delta_h_shared_cal={ev['delta_h_shared_cal']:.4f} "
+                    f"Delta_cal={ev['Delta_cal']:.4f} eval_wall_sec={ev['eval_wall_sec']}",
+                    flush=True,
+                )
 
-        if eff_ctx.rank == 0 and (global_step % max(1, int(config.checkpoint_every_steps)) == 0 or is_final):
-            atomic_torch_save_streaming_sha256(
-                latest_ckpt_p,
-                {
-                    "schema": STRUCTURE_DIVERSITY_CHECKPOINT_SCHEMA,
-                    "arm_id": config.arm_id,
-                    "global_step": global_step,
-                    "realized_tokens_seen": realized_tokens_seen,
-                    "sampler_epoch": sampler_epoch,
-                    "milestones": milestones,
-                    "model_state_dict": model.state_dict(),
-                    "optimizer_state_dict": opt.state_dict(),
-                },
-            )
+        stopping = stop_after_steps is not None and steps_this_call >= int(stop_after_steps)
+        if global_step % max(1, int(config.checkpoint_every_steps)) == 0 or is_final or stopping:
+            assert_ranks_hold_identical_parameters(raw_model, context=f"checkpoint at step {global_step}")
+            if is_rank0:
+                atomic_torch_save_streaming_sha256(
+                    latest_ckpt_p,
+                    {
+                        "schema": STRUCTURE_DIVERSITY_CHECKPOINT_SCHEMA,
+                        **run_identity,
+                        "global_step": global_step,
+                        "realized_tokens_seen": realized_tokens_seen,
+                        "sampler_epoch": sampler_epoch,
+                        "epoch_step": epoch_step,
+                        "milestones": milestones,
+                        "model_state_dict": raw_model.state_dict(),
+                        "optimizer_state_dict": opt.state_dict(),
+                    },
+                )
 
     status = "complete" if realized_tokens_seen >= int(config.total_realized_tokens) else "partial"
     max_dcal = max((float(m.get("Delta_cal") or 0.0) for m in milestones), default=0.0)
@@ -3093,6 +3123,7 @@ def run_structure_diversity_arm(
         "created_utc": _now_utc(),
         "status": status,
         "arm_id": config.arm_id,
+        "run_key": run_key,
         "git_commit": prov["git_commit"],
         "config_sha256": prov["config_sha256"],
         "provenance": prov,
@@ -3100,6 +3131,8 @@ def run_structure_diversity_arm(
         "arm_corpus_metadata": dict(arm_meta),
         "parameter_counts": param_counts,
         "optimizer_summary": opt_summary,
+        "world_size": int(eff_ctx.world_size),
+        "global_batch_size": int(sampler.global_batch_size),
         "realized_tokens_seen": realized_tokens_seen,
         "final_global_step": global_step,
         "online_guardrail": {
@@ -3110,8 +3143,8 @@ def run_structure_diversity_arm(
         "milestones": milestones,
         "final_milestone": milestones[-1] if milestones else None,
     }
-    if eff_ctx.rank == 0:
-        write_canonical_infosd_json_with_sha256(runs_dir / f"{config.arm_id}.json", receipt)
+    if is_rank0:
+        write_canonical_infosd_json_with_sha256(runs_dir / f"{run_key}.json", receipt)
     return receipt
 
 
@@ -3122,20 +3155,16 @@ run_exp3_arm_training = run_structure_diversity_arm
 __all__ = [
     "ACCEPTED_STRUCTURE_DIVERSITY_MANIFEST_SCHEMAS",
     "ACCEPTED_STRUCTURE_DIVERSITY_RECEIPT_SCHEMAS",
-    "ARM_A_ID",
-    "ARM_B_ID",
-    "ARM_C_ID",
-    "ARM_D_ID",
-    "ARM_E_ID",
-    "ARM_PAIRED_1M_HIGH_DIV_ID",
-    "ARM_PAIRED_300K_HIGH_DIV_ID",
-    "ARM_PAIRED_300K_LOW_DIV_ID",
+    "ARM_PAIRED_FULL_POOL_ID",
+    "ARM_PAIRED_HIGH_DIV_ID",
+    "ARM_PAIRED_LOW_DIV_ID",
+    "ARM_PAIRED_MID_DIV_ID",
     "ARM_PURE_SEQ_0STRUCT_ID",
-    "ARM_SHUFFLED_300K_HIGH_DIV_ID",
+    "ARM_SHUFFLED_HIGH_DIV_ID",
     "DEFAULT_CROSSOVER_FRACTIONS",
+    "DEFAULT_MATCHED_3D_CHAINS",
     "DEFAULT_STRUCTURE_DIVERSITY_SUMMARY_FILENAME",
     "EXP3_ARMS_MANIFEST_SCHEMA",
-    "EXP3_ARM_IDS",
     "EXP3_ARM_RUN_RECEIPT_SCHEMA",
     "EXP3_CHECKPOINT_SCHEMA",
     "EXP3_SUMMARY_SCHEMA",
@@ -3154,6 +3183,7 @@ __all__ = [
     "StructureDiversityArmTrainConfig",
     "adapt_donor_ncaco_to_target_length",
     "apply_average_product_correction",
+    "assert_ranks_hold_identical_parameters",
     "audit_ncaco_backbone_geometry",
     "audit_ncaco_bond_geometry",
     "build_length_matched_derangement",
@@ -3176,6 +3206,8 @@ __all__ = [
     "run_exp3_arm_training",
     "run_structure_diversity_arm",
     "run_structure_diversity_arm_training",
+    "select_structure_diversity_arm_chains",
+    "structure_arm_run_key",
     "summarize_exp3_intervention",
     "summarize_structure_diversity_intervention",
     "write_canonical_infosd_json_with_sha256",

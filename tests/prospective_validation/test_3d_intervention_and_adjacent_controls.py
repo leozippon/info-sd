@@ -1,15 +1,21 @@
 """CPU unit tests for Experiment 3 (3D diversity & shuffled-pairing intervention) and Experiment 4 (flagship controls)."""
 from __future__ import annotations
 
+from collections import Counter
+from dataclasses import replace as dc_replace
 import json
 import math
+import os
 from pathlib import Path
+import socket
 import subprocess
 from typing import Any
 
 import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 import torch.nn as nn
 
 from scripts.prospective_validation.prepare_flagship_prospective_controls import (
@@ -49,30 +55,46 @@ from src.infosd.prospective_validation.flagship_adjacent_controls import (
     verify_flagship_freeze_committed,
 )
 from src.infosd.prospective_validation.geom_intervention import (
-    ARM_PAIRED_1M_HIGH_DIV_ID,
-    ARM_PAIRED_300K_HIGH_DIV_ID,
-    ARM_PAIRED_300K_LOW_DIV_ID,
+    ARM_PAIRED_FULL_POOL_ID,
+    ARM_PAIRED_HIGH_DIV_ID,
+    ARM_PAIRED_LOW_DIV_ID,
+    ARM_PAIRED_MID_DIV_ID,
     ARM_PURE_SEQ_0STRUCT_ID,
-    ARM_SHUFFLED_300K_HIGH_DIV_ID,
+    ARM_SHUFFLED_HIGH_DIV_ID,
     DEFAULT_STRUCTURE_DIVERSITY_SUMMARY_FILENAME,
     LEGACY_EXP3_ARMS_MANIFEST_FILENAME,
     LEGACY_EXP3_ARMS_MANIFEST_SCHEMA,
+    LENGTH_BIN_WIDTH_RESIDUES,
     STRUCTURE_DIVERSITY_ARMS_MANIFEST_FILENAME,
     STRUCTURE_DIVERSITY_ARMS_MANIFEST_SCHEMA,
     STRUCTURE_DIVERSITY_ARM_IDS,
     STRUCTURE_DIVERSITY_ARM_RECEIPT_SCHEMA,
     STRUCTURE_DIVERSITY_SUMMARY_SCHEMA,
+    StructureDiversityArmTrainConfig,
     adapt_donor_ncaco_to_target_length,
+    assert_ranks_hold_identical_parameters,
     audit_ncaco_backbone_geometry,
+    build_length_matched_derangement,
     canonicalize_structure_arm_id,
     compute_categorical_jacobian_apc_matrix,
     evaluate_structure_diversity_arm,
     evaluate_structure_diversity_arm_checkpoint,
     interpolate_tokens_to_reach_thresholds,
     load_structure_diversity_arms_manifest,
+    lookup_structure_arm_manifest_entry,
+    run_structure_diversity_arm,
+    select_structure_diversity_arm_chains,
+    structure_arm_run_key,
+    summarize_structure_diversity_intervention,
     write_canonical_infosd_json_with_sha256,
 )
 from src.infosd.supply_demand.corpus import Stage2Bundle
+from src.infosd.supply_demand.training import DistributedContext, setup_distributed
+
+# Micro pool: one 190-chain 3D family + 332 singleton families; the 32 smallest families become unseen-fold holdouts,
+# leaving F_pool = 301, so the 180-chain arms give F_low = 1, F_mid = round(sqrt(301)) = 17 and F_high = 180.
+MICRO_MATCHED_CHAINS = 180
+CPU_CTX = DistributedContext(rank=0, local_rank=0, world_size=1, device=torch.device("cpu"), is_distributed=False)
 
 
 def _make_physical_hairpin_ncaco(length: int, *, fold_seed: int) -> np.ndarray:
@@ -108,7 +130,7 @@ def _make_physical_hairpin_ncaco(length: int, *, fold_seed: int) -> np.ndarray:
 
 
 def _build_micro_zero_leakage_megacorpus(root: Path, *, seed: int = 20261209) -> Path:
-    """Create a sealed micro zero-leakage megacorpus with skewed 3D family counts for fast CPU testing."""
+    """Create a sealed micro zero-leakage megacorpus with a skewed 3D family distribution for fast CPU testing."""
     rng = np.random.Generator(np.random.PCG64([int(seed), 0x3ECAC020]))
     shields = {
         "l1": {"active": True, "verified": True},
@@ -116,19 +138,15 @@ def _build_micro_zero_leakage_megacorpus(root: Path, *, seed: int = 20261209) ->
         "l3_foldseek": {"active": True, "verified": True},
     }
 
-    # 1. Sequence shard: 220 sequences across families 1..28, variable lengths 36..58
+    # 1. Sequence shard: 220 sequences across families 1001..1028 (disjoint from 3D family IDs), lengths 36..58
     seq_records: list[tuple[np.ndarray, int, int]] = []
     for idx in range(220):
         ln = int(rng.integers(36, 59))
-        fid = (idx % 28) + 1
         toks = rng.integers(0, VOCAB_AA, size=ln, dtype=np.uint8)
-        # Ensure unique sequence fingerprint
         toks[0] = np.uint8(idx % VOCAB_AA)
         toks[1] = np.uint8((idx // VOCAB_AA) % VOCAB_AA)
         toks[2] = np.uint8((idx * 7 + 3) % VOCAB_AA)
-        seq_str = decode_tokens_u8(toks)
-        seq_records.append((toks, fid, seq_hash64(seq_str)))
-
+        seq_records.append((toks, 1001 + idx % 28, seq_hash64(decode_tokens_u8(toks))))
     write_sequence_megacorpus_shard(
         root / "seq_shards" / "seq_0000",
         seq_records,
@@ -138,31 +156,22 @@ def _build_micro_zero_leakage_megacorpus(root: Path, *, seed: int = 20261209) ->
         forbid_root_overlay=False,
     )
 
-    # 2. 3D shard: skewed family memberships!
-    # Families 1..3 have 24 chains each (72 chains in just 3 families -> Arm B low diversity!);
-    # Families 4..24 have 4 chains each (84 chains across 21 families -> Arm C high diversity + unseen folds!).
-    fam_schedule: list[int] = [1] * 24 + [2] * 24 + [3] * 24
-    for f_id in range(4, 25):
-        fam_schedule.extend([f_id] * 4)
-
+    # 2. 3D shard: family 1 holds 190 chains, families 2..333 are singletons; one shared length law (38..56)
+    fam_schedule = [1] * 190 + list(range(2, 334))
     chains_3d: list[tuple[StreamingCandidate3D, np.ndarray]] = []
     for idx, fid in enumerate(fam_schedule):
-        ln = int(rng.integers(38, 56))
+        ln = 38 + (idx * 7) % 19
         toks = rng.integers(0, VOCAB_AA, size=ln, dtype=np.uint8)
-        toks[0] = np.uint8((idx + 5) % VOCAB_AA)
-        toks[1] = np.uint8(((idx + 5) // VOCAB_AA) % VOCAB_AA)
-        toks[2] = np.uint8((idx * 11 + 9) % VOCAB_AA)
-        toks[3] = np.uint8(fid % VOCAB_AA)
+        toks[0] = np.uint8(idx % VOCAB_AA)
+        toks[1] = np.uint8((idx // VOCAB_AA) % VOCAB_AA)
+        toks[2] = np.uint8((idx // (VOCAB_AA * VOCAB_AA)) % VOCAB_AA)
         seq_str = decode_tokens_u8(toks)
-        crd = _make_physical_hairpin_ncaco(ln, fold_seed=fid * 100 + idx)
-        msk = np.ones(ln, dtype=np.bool_)
-        z1 = rng.integers(0, 20, size=ln, dtype=np.uint8)
         cand = StreamingCandidate3D(
             record_id=f"s3d_{idx:04d}",
             sequence=seq_str,
             tokens_u8=toks,
-            coords_ncaco=crd,
-            coord_mask=msk,
+            coords_ncaco=_make_physical_hairpin_ncaco(ln, fold_seed=fid * 100 + idx),
+            coord_mask=np.ones(ln, dtype=np.bool_),
             plddt=np.full(ln, 91.5, dtype=np.float32),
             mean_plddt=91.5,
             family_str=f"CATH:1.10.{fid}.10",
@@ -170,8 +179,7 @@ def _build_micro_zero_leakage_megacorpus(root: Path, *, seed: int = 20261209) ->
             seq_sha256_b32=seq_sha256_bytes32(seq_str),
             source_kind="afdb_v6",
         )
-        chains_3d.append((cand, z1))
-
+        chains_3d.append((cand, rng.integers(0, 20, size=ln, dtype=np.uint8)))
     write_struct3d_megacorpus_shard(
         root / "struct3d_shards" / "struct3d_0000",
         chains_3d,
@@ -183,125 +191,12 @@ def _build_micro_zero_leakage_megacorpus(root: Path, *, seed: int = 20261209) ->
     return root
 
 
-# --------------------------------------------------------------------------- #
-# 1. Test 3D Structure Diversity Intervention: Centering, 5-Arm Build & Legacy Compat
-# --------------------------------------------------------------------------- #
-
-
-def test_float16_large_offset_mean_centering_preserves_stitched_backbone_geometry() -> None:
-    """Verify +650.0 A donor offset adapted across multiple SE(3) seam stitches to L=380 avoids float16 ULP corruption."""
-    donor_len = 45
-    idx = np.arange(donor_len, dtype=np.float64)
-    theta = idx * (2.0 * math.pi / 3.6)
-    ca_helix = np.stack([2.3 * np.cos(theta), 2.3 * np.sin(theta), 1.5 * idx], axis=-1)
-    ncaco_base, donor_mask = reconstruct_ncaco_from_ca_trace(ca_helix)
-    donor_offset = (ncaco_base.astype(np.float64) + 650.0).astype(np.float32)
-    donor_z1 = np.arange(donor_len, dtype=np.uint8) % 20
-
-    rng = np.random.Generator(np.random.PCG64(20261209))
-    adapted_crd, adapted_mask, adapted_z1 = adapt_donor_ncaco_to_target_length(
-        donor_offset,
-        donor_mask,
-        donor_z1,
-        target_len=380,
-        rng=rng,
-    )
-    assert adapted_crd.dtype == np.float16
-    assert adapted_crd.shape == (380, 4, 3)
-    assert adapted_mask.shape == (380,) and bool(adapted_mask.all())
-    assert adapted_z1.shape == (380,)
-    # Mean-centered coordinates sit near (0, 0, 0) rather than +650..+1100 A
-    assert float(np.linalg.norm(adapted_crd.astype(np.float64).mean(axis=(0, 1)))) < 0.25
-
-    audit = audit_ncaco_backbone_geometry(adapted_crd)
-    assert audit["valid"] is True
-    assert audit["valid_physical_geometry"] is True
-    assert audit["intra_in_frac"] >= 0.99
-    assert audit["pep_in_frac"] == 1.0
-    assert audit["caca_in_frac"] == 1.0
-
-    # Short 12-residue donor tiled 5x to target_len=59 (4 SE(3) seams in 58 bonds) must also have 100% valid CA-CA
-    short_crd, short_mask, short_z1 = adapt_donor_ncaco_to_target_length(
-        donor_offset[:12],
-        donor_mask[:12],
-        donor_z1[:12],
-        target_len=59,
-        rng=rng,
-    )
-    short_audit = audit_ncaco_backbone_geometry(short_crd, short_mask)
-    assert short_audit["valid"] is True
-    assert short_audit["pep_in_frac"] == 1.0
-    assert short_audit["caca_in_frac"] == 1.0
-
-    # 45-residue straight helix stitched 23x to L=1024 must fold compactly near origin without float16 ULP drift
-    long_crd, long_mask, _ = adapt_donor_ncaco_to_target_length(
-        donor_offset,
-        donor_mask,
-        donor_z1,
-        target_len=1024,
-        rng=rng,
-    )
-    assert float(np.max(np.abs(long_crd.astype(np.float64)))) < 250.0
-    long_audit = audit_ncaco_backbone_geometry(long_crd, long_mask)
-    assert long_audit["valid"] is True
-    assert long_audit["intra_in_frac"] >= 0.99
-    assert long_audit["pep_in_frac"] == 1.0
-    assert long_audit["caca_in_frac"] == 1.0
-
-    # Unstitched 950-residue extended coiled-coil rod (~1,425 A span) AND compressed cryo-EM N-CA (~1.12 A) must both pass
-    idx_rod = np.arange(950, dtype=np.float64)
-    th_rod = idx_rod * (2.0 * math.pi / 3.6)
-    ca_rod = np.stack([2.3 * np.cos(th_rod), 2.3 * np.sin(th_rod), 1.5 * idx_rod], axis=-1)
-    rod_ncaco, rod_mask = reconstruct_ncaco_from_ca_trace(ca_rod)
-    rod_f64 = rod_ncaco.astype(np.float64)
-    # Compress N toward CA so raw median(d_n_ca) ~ 1.12 A (< 1.15 A cryo-EM artifact) while still inside [0.95, 2.05]
-    rod_f64[:, 0, :] = rod_f64[:, 1, :] + 0.77 * (rod_f64[:, 0, :] - rod_f64[:, 1, :])
-    rod_out, rod_out_mask, _ = adapt_donor_ncaco_to_target_length(
-        rod_f64.astype(np.float32),
-        rod_mask,
-        np.zeros(950, dtype=np.uint8),
-        target_len=891,
-        rng=rng,
-    )
-    rod_audit = audit_ncaco_backbone_geometry(rod_out, rod_out_mask)
-    assert rod_audit["valid"] is True
-    assert rod_audit["intra_in_frac"] >= 0.99
-
-
-def test_canonicalize_structure_arm_id_and_legacy_manifest_fallback(tmp_path: Path) -> None:
-    """Verify legacy arm_a..arm_e aliases map to canonical semantic IDs and legacy manifest filename loads."""
-    expected_map = {
-        "pure_seq_0struct": ARM_PURE_SEQ_0STRUCT_ID,
-        "arm_a_pure_seq_0struct": ARM_PURE_SEQ_0STRUCT_ID,
-        "arm_a": ARM_PURE_SEQ_0STRUCT_ID,
-        "paired_300k_low_fold_diversity": ARM_PAIRED_300K_LOW_DIV_ID,
-        "arm_b_300k_low_fold_diversity_paired": ARM_PAIRED_300K_LOW_DIV_ID,
-        "paired_300k_high_fold_diversity": ARM_PAIRED_300K_HIGH_DIV_ID,
-        "arm_c_300k_high_fold_diversity_paired": ARM_PAIRED_300K_HIGH_DIV_ID,
-        "shuffled_300k_high_fold_diversity": ARM_SHUFFLED_300K_HIGH_DIV_ID,
-        "arm_d_300k_high_fold_diversity_shuffled": ARM_SHUFFLED_300K_HIGH_DIV_ID,
-        "paired_1m_high_fold_diversity": ARM_PAIRED_1M_HIGH_DIV_ID,
-        "arm_e_1m_high_fold_diversity_paired": ARM_PAIRED_1M_HIGH_DIV_ID,
-    }
-    for raw_alias, canon_id in expected_map.items():
-        assert canonicalize_structure_arm_id(raw_alias) == canon_id
-    with pytest.raises(ValueError, match="Unrecognized structure intervention arm_id"):
-        canonicalize_structure_arm_id("unknown_arm_xyz")
-
-    legacy_dir = tmp_path / "legacy_arms"
-    write_canonical_infosd_json_with_sha256(
-        legacy_dir / LEGACY_EXP3_ARMS_MANIFEST_FILENAME,
-        {"schema": LEGACY_EXP3_ARMS_MANIFEST_SCHEMA, "arms": {}},
-    )
-    loaded_p, loaded_doc = load_structure_diversity_arms_manifest(legacy_dir)
-    assert loaded_p.name == LEGACY_EXP3_ARMS_MANIFEST_FILENAME
-    assert loaded_doc["schema"] == LEGACY_EXP3_ARMS_MANIFEST_SCHEMA
-
-
-def test_prepare_structure_diversity_arms_derangement_and_bond_geometry(tmp_path: Path) -> None:
-    mc_root = _build_micro_zero_leakage_megacorpus(tmp_path / "megacorpus")
-    arms_out = tmp_path / "structure_arms"
-
+@pytest.fixture(scope="module")
+def structure_arms(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Prepare the six structure-diversity arms once from the micro megacorpus (tiny sequence pool: short epochs)."""
+    root = tmp_path_factory.mktemp("structure_diversity")
+    mc_root = _build_micro_zero_leakage_megacorpus(root / "megacorpus")
+    arms_out = root / "structure_arms"
     rc = exp3_cli_main(
         [
             "prepare-structure-arms",
@@ -310,21 +205,15 @@ def test_prepare_structure_diversity_arms_derangement_and_bond_geometry(tmp_path
             "--output-dir",
             str(arms_out),
             "--target-seq-real-tokens",
-            "3000",
-            "--medium-3d-chains",
-            "48",
-            "--large-3d-chains",
-            "96",
+            "400",
+            "--matched-3d-chains",
+            str(MICRO_MATCHED_CHAINS),
             "--scale-tier",
             "toy_64d",
-            "--struct-batch-ratio",
-            "0.25",
-            "--struct-dropout-prob",
-            "0.50",
             "--total-realized-tokens",
-            "6000",
+            "600",
             "--milestone-every-realized-tokens",
-            "3000",
+            "300",
             "--derangement-window-size",
             "16",
             "--min-free-gib",
@@ -332,103 +221,243 @@ def test_prepare_structure_diversity_arms_derangement_and_bond_geometry(tmp_path
         ]
     )
     assert rc == 0
+    return arms_out
 
-    manifest_path = arms_out / STRUCTURE_DIVERSITY_ARMS_MANIFEST_FILENAME
+
+def _train_config(arms_dir: Path, arm_id: str, **overrides: Any) -> StructureDiversityArmTrainConfig:
+    """Tiny CPU training config for `arm_id` from the prepared manifest; a 20k-token horizon keeps the LR far from zero
+    (warmup ends after ~3 steps) and places the first milestone eval beyond the few steps the tests run."""
+    _, manifest = load_structure_diversity_arms_manifest(arms_dir)
+    meta = lookup_structure_arm_manifest_entry(manifest, arm_id)
+    kwargs: dict[str, Any] = {
+        "arm_id": arm_id,
+        "model_spec": ArenaModelSpec.from_dict(manifest["shared_backbone"]["model_spec"]),
+        "total_realized_tokens": 20_000,
+        "milestone_every_realized_tokens": 20_000,
+        "target_global_real_tokens": 160,
+        "micro_batch_size": 2,
+        "pack_max_tokens": 256,
+        "struct_batch_ratio": float(meta["struct_batch_ratio"]),
+        "struct_dropout_prob": float(meta["struct_dropout_prob"]),
+        "aux_geom_enabled": bool(meta["aux_geom_enabled"]),
+        "precision": "fp32",
+        "checkpoint_every_steps": 10**6,
+    }
+    kwargs.update(overrides)
+    return StructureDiversityArmTrainConfig(**kwargs)
+
+
+# --------------------------------------------------------------------------- #
+# 1. Test 3D Structure Diversity Intervention: Geometry Pipeline, Arm Selection & 6-Arm Build
+# --------------------------------------------------------------------------- #
+
+
+def test_donor_adaptation_keeps_own_geometry_and_stitches_valid_seams() -> None:
+    """Identity/crop keep the donor's raw geometry (gaps included); only shorter donors are SE(3)-seam stitched."""
+    donor_len = 45
+    idx = np.arange(donor_len, dtype=np.float64)
+    theta = idx * (2.0 * math.pi / 3.6)
+    ca_helix = np.stack([2.3 * np.cos(theta), 2.3 * np.sin(theta), 1.5 * idx], axis=-1)
+    ncaco_base, donor_mask = reconstruct_ncaco_from_ca_trace(ca_helix)
+    donor_offset = (ncaco_base.astype(np.float64) + 650.0).astype(np.float32)
+    donor_z1 = np.arange(donor_len, dtype=np.uint8) % 20
+    rng = np.random.Generator(np.random.PCG64(20261209))
+
+    # Paired chains are their own donor: identity branch, mean-centred float16 copy of the exact input geometry,
+    # including a genuine 9 A chain break that must not be trimmed or self-tiled.
+    gapped = donor_offset.astype(np.float64)
+    gapped[20:] += np.array([9.0, 0.0, 0.0])
+    counts: Counter[str] = Counter()
+    same_crd, same_mask, same_z1 = adapt_donor_ncaco_to_target_length(
+        gapped, donor_mask, donor_z1, target_length=donor_len, rng=rng, branch_counts=counts
+    )
+    assert counts == Counter({"identity": 1})
+    assert same_crd.dtype == np.float16 and bool(same_mask.all())
+    assert np.allclose(same_crd.astype(np.float64), gapped - gapped.mean(axis=(0, 1)), atol=0.02)
+    assert np.array_equal(same_z1, donor_z1)
+
+    # Longer donors are cropped to a raw contiguous window
+    crop_crd, _, crop_z1 = adapt_donor_ncaco_to_target_length(
+        gapped, donor_mask, donor_z1, target_length=30, rng=rng, branch_counts=counts
+    )
+    assert counts["crop"] == 1 and crop_crd.shape == (30, 4, 3)
+    start = int(np.flatnonzero(np.all(donor_z1[np.arange(30)[None, :] + np.arange(16)[:, None]] == crop_z1, axis=1))[0])
+    window = gapped[start : start + 30]
+    assert np.allclose(crop_crd.astype(np.float64), window - window.mean(axis=(0, 1)), atol=0.02)
+
+    # Shorter donors: +650 A offset tiled to L=380 through SE(3) seams stays centred with valid bonds
+    adapted_crd, adapted_mask, adapted_z1 = adapt_donor_ncaco_to_target_length(
+        donor_offset, donor_mask, donor_z1, target_len=380, rng=rng, branch_counts=counts
+    )
+    assert counts["stitch"] == 1
+    assert adapted_crd.shape == (380, 4, 3) and adapted_z1.shape == (380,) and bool(adapted_mask.all())
+    assert float(np.linalg.norm(adapted_crd.astype(np.float64).mean(axis=(0, 1)))) < 0.25
+    audit = audit_ncaco_backbone_geometry(adapted_crd)
+    assert audit["valid"] is True
+    assert audit["intra_in_frac"] >= 0.99
+    assert audit["pep_in_frac"] == 1.0
+    assert audit["caca_in_frac"] == 1.0
+
+    # Short 12-residue donor tiled 5x to target_len=59 (4 SE(3) seams in 58 bonds) must also have 100% valid CA-CA
+    short_crd, short_mask, _ = adapt_donor_ncaco_to_target_length(
+        donor_offset[:12], donor_mask[:12], donor_z1[:12], target_len=59, rng=rng
+    )
+    short_audit = audit_ncaco_backbone_geometry(short_crd, short_mask)
+    assert short_audit["valid"] is True
+    assert short_audit["pep_in_frac"] == 1.0
+    assert short_audit["caca_in_frac"] == 1.0
+
+    # 45-residue straight helix stitched 23x to L=1024 must fold compactly near origin without float16 ULP drift
+    long_crd, long_mask, _ = adapt_donor_ncaco_to_target_length(
+        donor_offset, donor_mask, donor_z1, target_len=1024, rng=rng
+    )
+    assert float(np.max(np.abs(long_crd.astype(np.float64)))) < 250.0
+    long_audit = audit_ncaco_backbone_geometry(long_crd, long_mask)
+    assert long_audit["valid"] is True
+    assert long_audit["pep_in_frac"] == 1.0
+    assert long_audit["caca_in_frac"] == 1.0
+
+
+def test_structure_arm_ids_run_keys_and_stale_manifest_guard(tmp_path: Path) -> None:
+    assert canonicalize_structure_arm_id(" Paired_High_Fold_Diversity ") == ARM_PAIRED_HIGH_DIV_ID
+    for retired in ("paired_300k_low_fold_diversity", "paired_1m_high_fold_diversity", "arm_b"):
+        with pytest.raises(ValueError, match="Unrecognized structure intervention arm_id"):
+            canonicalize_structure_arm_id(retired)
+    assert structure_arm_run_key(ARM_PAIRED_HIGH_DIV_ID, 20261219) == "paired_high_fold_diversity_seed20261219"
+
+    legacy_dir = tmp_path / "legacy_arms"
+    write_canonical_infosd_json_with_sha256(
+        legacy_dir / LEGACY_EXP3_ARMS_MANIFEST_FILENAME,
+        {"schema": LEGACY_EXP3_ARMS_MANIFEST_SCHEMA, "arms": {ARM_PURE_SEQ_0STRUCT_ID: {}, "paired_300k_low_fold_diversity": {}}},
+    )
+    loaded_p, loaded_doc = load_structure_diversity_arms_manifest(legacy_dir)
+    assert loaded_p.name == LEGACY_EXP3_ARMS_MANIFEST_FILENAME
+    with pytest.raises(ValueError, match="Stale structure diversity arms manifest"):
+        lookup_structure_arm_manifest_entry(loaded_doc, ARM_PURE_SEQ_0STRUCT_ID)
+
+
+def test_select_structure_diversity_arm_chains_invariants_and_fail_fast() -> None:
+    # Skewed pool: 3 families x 400 chains, 40 x 30, 3,000 singletons; one length law across families
+    fams = np.concatenate([np.repeat([1, 2, 3], 400), np.repeat(np.arange(10, 50), 30), np.arange(1000, 4000)])
+    lens = np.random.Generator(np.random.PCG64(0)).integers(30, 330, size=fams.size)
+    n = 1000
+    arms, stats = select_structure_diversity_arm_chains(lens, fams, matched_chains=n, seed=7)
+
+    bins = lens // LENGTH_BIN_WIDTH_RESIDUES
+    low_hist = np.bincount(bins[arms["low"]], minlength=int(bins.max()) + 1)
+    low_res = int(lens[arms["low"]].sum())
+    for name in ("low", "mid", "high"):
+        idx = arms[name]
+        assert idx.size == n and np.unique(idx).size == n
+        assert np.array_equal(np.bincount(bins[idx], minlength=int(bins.max()) + 1), low_hist)
+        assert abs(int(lens[idx].sum()) - low_res) <= 0.02 * low_res
+    n_fams = {k: int(np.unique(fams[arms[k]]).size) for k in ("low", "mid", "high")}
+    assert set(fams[arms["low"]].tolist()) == {1, 2, 3} and stats["n_low_families"] == 3
+    assert stats["n_mid_eligible_families"] == round(math.sqrt(3 * 3043))
+    assert n_fams["mid"] == stats["n_mid_families"] >= 10 * n_fams["low"]
+    assert n_fams["high"] == stats["n_high_families"] >= 10 * n_fams["mid"]
+    assert np.intersect1d(arms["low"], arms["high"]).size <= 0.05 * n
+    assert np.array_equal(arms["full_pool"], np.arange(lens.size))
+
+    # Deterministic given the seed; another seed draws another high arm
+    again, _ = select_structure_diversity_arm_chains(lens, fams, matched_chains=n, seed=7)
+    assert all(np.array_equal(arms[k], again[k]) for k in arms)
+    other, _ = select_structure_diversity_arm_chains(lens, fams, matched_chains=n, seed=8)
+    assert not np.array_equal(np.sort(arms["high"]), np.sort(other["high"]))
+
+    # Shuffled arm derangement of the mid arm (repeated families): bijection, zero fixed points, cross-family
+    mid = arms["mid"]
+    perm = build_length_matched_derangement(lens[mid], fams[mid], window_size=64, seed=11)
+    assert np.array_equal(np.sort(perm), np.arange(n)) and not bool(np.any(perm == np.arange(n)))
+    assert float(np.mean(fams[mid] != fams[mid[perm]])) > 0.95
+
+    # Fail fast: pool smaller than N, flat family sizes (weak contrast), low families longer within length bins
+    with pytest.raises(RuntimeError, match="sequence-unique chains"):
+        select_structure_diversity_arm_chains(lens[:500], fams[:500], matched_chains=n, seed=7)
+    with pytest.raises(RuntimeError, match="contrast too weak"):
+        select_structure_diversity_arm_chains(lens, np.arange(lens.size) // 10, matched_chains=n, seed=7)
+    with pytest.raises(RuntimeError, match="deviate"):
+        select_structure_diversity_arm_chains(np.where(fams <= 3, 49, 25), fams, matched_chains=n, seed=7)
+
+
+def test_prepare_structure_diversity_arms_matched_selection_and_shared_geometry(structure_arms: Path) -> None:
+    manifest_path = structure_arms / STRUCTURE_DIVERSITY_ARMS_MANIFEST_FILENAME
     assert manifest_path.is_file() and Path(f"{manifest_path}.sha256").is_file()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["schema"] == STRUCTURE_DIVERSITY_ARMS_MANIFEST_SCHEMA
-    assert manifest["realized_seq_real_tokens"] >= 3000
     arms = manifest["arms"]
-    assert set(arms.keys()) == set(STRUCTURE_DIVERSITY_ARM_IDS)
-    for aid in STRUCTURE_DIVERSITY_ARM_IDS:
-        assert not aid.startswith(("arm_", "exp3_"))
+    assert set(arms) == set(STRUCTURE_DIVERSITY_ARM_IDS)
 
-    seq_shard_man = json.loads(
-        (arms_out / "shared_seq_shards" / "seq_pool_fixed" / "shard_manifest.json").read_text(encoding="utf-8")
-    )
-    assert seq_shard_man["shard_id"] == "fixed_natural_seq_pool"
-    assert seq_shard_man["source_tag"] == "zero_leakage_natural_seq_pool"
+    sel = manifest["arm_selection"]
+    assert sel["matched_3d_chains"] == MICRO_MATCHED_CHAINS
+    assert (sel["n_pool_chains"], sel["n_pool_families"]) == (490, 301)
+    assert (sel["n_low_families"], sel["n_mid_eligible_families"], sel["n_mid_families"]) == (1, 17, 17)
+    assert sel["n_high_families"] >= 10 * sel["n_mid_families"]
+    overlap = sel["chain_overlap_counts"]
+    assert overlap[ARM_PAIRED_LOW_DIV_ID][ARM_PAIRED_HIGH_DIV_ID] <= 0.05 * MICRO_MATCHED_CHAINS
+    assert overlap[ARM_SHUFFLED_HIGH_DIV_ID][ARM_PAIRED_HIGH_DIV_ID] == MICRO_MATCHED_CHAINS
+    assert overlap[ARM_PAIRED_FULL_POOL_ID][ARM_PAIRED_FULL_POOL_ID] == 490
 
-    # pure_seq_0struct: 0 structures, struct_batch_ratio == 0.0, aux_geom disabled, identical sequence pool
-    arm_a = arms[ARM_PURE_SEQ_0STRUCT_ID]
-    assert arm_a["n_3d_chains"] == 0
-    assert arm_a["struct_batch_ratio"] == 0.0
-    assert arm_a["aux_geom_enabled"] is False
+    pure = arms[ARM_PURE_SEQ_0STRUCT_ID]
+    assert pure["n_3d_chains"] == 0 and pure["struct_batch_ratio"] == 0.0 and pure["aux_geom_enabled"] is False
 
-    # 3D arms share identical sequence pool, struct_batch_ratio, struct_dropout_prob, and aux_geom weights
-    for aid in (
-        ARM_PAIRED_300K_LOW_DIV_ID,
-        ARM_PAIRED_300K_HIGH_DIV_ID,
-        ARM_SHUFFLED_300K_HIGH_DIV_ID,
-        ARM_PAIRED_1M_HIGH_DIV_ID,
-    ):
-        a_rec = arms[aid]
-        assert a_rec["realized_seq_pool_tokens"] == arm_a["realized_seq_pool_tokens"]
-        assert a_rec["n_seq_pool_items"] == arm_a["n_seq_pool_items"]
-        assert a_rec["struct_batch_ratio"] == pytest.approx(0.25)
-        assert a_rec["struct_dropout_prob"] == pytest.approx(0.50)
-        assert a_rec["aux_geom_enabled"] is True
-        assert a_rec["lambda_contact"] == pytest.approx(0.05)
-        assert a_rec["lambda_burial"] == pytest.approx(0.03)
+    def _shard(arm_id: str) -> Struct3DMegacorpusShard:
+        return Struct3DMegacorpusShard(structure_arms / "arm_struct3d_shards" / arm_id / "struct3d_0000")
 
-    # Low fold diversity has strictly fewer distinct families than high fold diversity at equal N=48
-    arm_b = arms[ARM_PAIRED_300K_LOW_DIV_ID]
-    arm_c = arms[ARM_PAIRED_300K_HIGH_DIV_ID]
-    assert arm_b["n_3d_chains"] == 48
-    assert arm_c["n_3d_chains"] == 48
-    assert arm_b["n_distinct_3d_families"] <= 3
-    assert arm_b["n_distinct_3d_families"] < arm_c["n_distinct_3d_families"]
-    assert arm_c["n_distinct_3d_families"] >= 15
-    assert abs(arm_b["mean_3d_chain_length"] - arm_c["mean_3d_chain_length"]) < 3.0
+    def _bin_hist(shard: Struct3DMegacorpusShard) -> np.ndarray:
+        return np.bincount(np.diff(np.asarray(shard.offsets)) // LENGTH_BIN_WIDTH_RESIDUES, minlength=4)
 
-    # Shuffled arm: exact same sequences & donor structures as paired high-diversity, 0% self-pairing, valid geometry
-    arm_d = arms[ARM_SHUFFLED_300K_HIGH_DIV_ID]
-    assert arm_d["n_3d_chains"] == 48
-    d_audit = arm_d["derangement_audit"]
-    assert d_audit["derangement_verified"] is True
-    assert d_audit["n_fixed_points"] == 0
-    assert d_audit["self_pairing_rate"] == 0.0
-    assert d_audit["all_coords_finite"] is True
-    assert d_audit["all_valid_physical_bond_geometry"] is True
+    matched = (ARM_PAIRED_LOW_DIV_ID, ARM_PAIRED_MID_DIV_ID, ARM_PAIRED_HIGH_DIV_ID, ARM_SHUFFLED_HIGH_DIV_ID)
+    low_hist = _bin_hist(_shard(ARM_PAIRED_LOW_DIV_ID))
+    for aid in matched + (ARM_PAIRED_FULL_POOL_ID,):
+        rec = arms[aid]
+        assert rec["realized_seq_pool_tokens"] == pure["realized_seq_pool_tokens"]
+        assert rec["struct_batch_ratio"] == pytest.approx(0.25) and rec["aux_geom_enabled"] is True
+        assert set(rec["length_quantiles"]) == {"p10", "p25", "p50", "p75", "p90"}
+        fam = rec["family_size_summary"]
+        assert 0.0 < fam["top1_family_share"] <= 1.0
+        assert 1.0 <= fam["effective_n_families"] <= rec["n_distinct_3d_families"] + 1e-9
+        geo = rec["geometry_pipeline"]
+        assert sum(geo["branch_counts"].values()) == rec["n_3d_chains"] == _shard(aid).n_chains
+        assert geo["fraction_valid_physical_geometry"] == 1.0
+        if aid in matched:
+            assert rec["n_3d_chains"] == MICRO_MATCHED_CHAINS
+            assert np.array_equal(_bin_hist(_shard(aid)), low_hist)
+        if aid != ARM_SHUFFLED_HIGH_DIV_ID:
+            assert geo["branch_counts"] == {"identity": rec["n_3d_chains"]}
+    assert arms[ARM_PAIRED_LOW_DIV_ID]["family_size_summary"]["top1_family_share"] == 1.0
+    assert arms[ARM_PAIRED_FULL_POOL_ID]["n_3d_chains"] == 490
 
-    with np.load(arms_out / d_audit["derangement_map_relpath"], allow_pickle=False) as zmap:
+    # Paired chains keep their exact source geometry (mean-centred float16)
+    src = Struct3DMegacorpusShard(structure_arms.parent / "megacorpus" / "struct3d_shards" / "struct3d_0000")
+    src_by_sha = {bytes(src.seq_sha256[i]): i for i in range(src.n_chains)}
+    sh_high = _shard(ARM_PAIRED_HIGH_DIV_ID)
+    for i in range(sh_high.n_chains):
+        j = src_by_sha[bytes(sh_high.seq_sha256[i])]
+        raw = np.asarray(src.coords_ncaco[int(src.offsets[j]) : int(src.offsets[j + 1])], dtype=np.float64)
+        got = np.asarray(sh_high.coords_ncaco[int(sh_high.offsets[i]) : int(sh_high.offsets[i + 1])], dtype=np.float64)
+        assert np.allclose(got, raw - raw.mean(axis=(0, 1)), atol=0.07)
+
+    # Shuffled arm: the high arm's sequences with deranged cross-family donor structures
+    d_audit = arms[ARM_SHUFFLED_HIGH_DIV_ID]["derangement_audit"]
+    assert d_audit["n_fixed_points"] == 0 and d_audit["cross_family_mismatch_rate"] == 1.0
+    with np.load(structure_arms / d_audit["derangement_map_relpath"], allow_pickle=False) as zmap:
         perm = zmap["perm"]
-        assert perm.shape == (48,)
-        assert set(perm.tolist()) == set(range(48))
-        assert not bool(np.any(perm == np.arange(48)))
-        tgt_shas = {bytes(row) for row in zmap["target_seq_sha256"]}
-        donor_shas = {bytes(row) for row in zmap["donor_struct_sha256"]}
-        assert tgt_shas == donor_shas
+        assert np.array_equal(np.sort(perm), np.arange(MICRO_MATCHED_CHAINS))
+        assert not bool(np.any(perm == np.arange(MICRO_MATCHED_CHAINS)))
+        assert {bytes(r) for r in zmap["target_seq_sha256"]} == {bytes(r) for r in zmap["donor_struct_sha256"]}
+    sh_shuf = _shard(ARM_SHUFFLED_HIGH_DIV_ID)
+    for i in range(MICRO_MATCHED_CHAINS):
+        h0, h1 = int(sh_high.offsets[i]), int(sh_high.offsets[i + 1])
+        s0, s1 = int(sh_shuf.offsets[i]), int(sh_shuf.offsets[i + 1])
+        assert np.array_equal(sh_high.tokens[h0:h1], sh_shuf.tokens[s0:s1])
 
-    sh_c = Struct3DMegacorpusShard(
-        arms_out / "arm_struct3d_shards" / ARM_PAIRED_300K_HIGH_DIV_ID / "struct3d_0000"
+    ds_pure = IndexedPanModalDataset.from_index_file(structure_arms / pure["index_relpath"], megacorpus_root=structure_arms)
+    ds_shuf = IndexedPanModalDataset.from_index_file(
+        structure_arms / arms[ARM_SHUFFLED_HIGH_DIV_ID]["index_relpath"], megacorpus_root=structure_arms
     )
-    sh_d = Struct3DMegacorpusShard(
-        arms_out / "arm_struct3d_shards" / ARM_SHUFFLED_300K_HIGH_DIV_ID / "struct3d_0000"
-    )
-    assert sh_c.manifest.get("source_kind_counts", {}).get("paired_3d", 48) == 48
-    assert sh_d.manifest.get("source_kind_counts", {}).get("shuffled_derangement_3d", 48) == 48
-    assert sh_c.n_chains == sh_d.n_chains == 48
-    for i in range(48):
-        c0, c1 = int(sh_c.offsets[i]), int(sh_c.offsets[i + 1])
-        d0, d1 = int(sh_d.offsets[i]), int(sh_d.offsets[i + 1])
-        assert np.array_equal(sh_c.tokens[c0:c1], sh_d.tokens[d0:d1])
-        crd_d = np.asarray(sh_d.coords_ncaco[d0:d1], dtype=np.float32)
-        msk_d = np.asarray(sh_d.coord_mask[d0:d1], dtype=bool)
-        geom = audit_ncaco_backbone_geometry(crd_d, msk_d)
-        assert geom["all_finite"] is True
-        assert geom["valid"] is True
-
-    # 1M arm scales up cleanly to 96 chains with maximum fold diversity
-    arm_e = arms[ARM_PAIRED_1M_HIGH_DIV_ID]
-    assert arm_e["n_3d_chains"] == 96
-    assert arm_e["n_distinct_3d_families"] >= arm_c["n_distinct_3d_families"]
-
-    # Verify IndexedPanModalDataset loads cleanly for both 0-struct and shuffled 3D arms
-    ds_a = IndexedPanModalDataset.from_index_file(arms_out / arm_a["index_relpath"], megacorpus_root=arms_out)
-    ds_d = IndexedPanModalDataset.from_index_file(arms_out / arm_d["index_relpath"], megacorpus_root=arms_out)
-    assert ds_a.n_3d_items == 0 and ds_a.n_seq_items == arm_a["n_seq_pool_items"]
-    assert ds_d.n_3d_items == 48 and ds_d.n_seq_items == arm_a["n_seq_pool_items"]
+    assert ds_pure.n_3d_items == 0 and ds_pure.n_seq_items == pure["n_seq_pool_items"]
+    assert ds_shuf.n_3d_items == MICRO_MATCHED_CHAINS and ds_shuf.n_seq_items == pure["n_seq_pool_items"]
 
 
 # --------------------------------------------------------------------------- #
@@ -490,37 +519,8 @@ def test_apc_categorical_jacobian_recovers_planted_long_range_contact() -> None:
         assert (int(ii[top_flat]), int(jj[top_flat])) == (3, 30)
 
 
-def test_evaluate_structure_diversity_arm_pure_sequence_and_crossover_summary(tmp_path: Path) -> None:
-    mc_root = _build_micro_zero_leakage_megacorpus(tmp_path / "megacorpus")
-    arms_out = tmp_path / "structure_arms"
-    assert (
-        exp3_cli_main(
-            [
-                "prepare-structure-arms",
-                "--megacorpus-root",
-                str(mc_root),
-                "--output-dir",
-                str(arms_out),
-                "--target-seq-real-tokens",
-                "1200",
-                "--medium-3d-chains",
-                "24",
-                "--large-3d-chains",
-                "48",
-                "--scale-tier",
-                "toy_64d",
-                "--total-realized-tokens",
-                "600",
-                "--milestone-every-realized-tokens",
-                "300",
-                "--min-free-gib",
-                "0.01",
-            ]
-        )
-        == 0
-    )
-
-    bundle = Stage2Bundle(arms_out / "eval_bundle")
+def test_evaluate_structure_diversity_arm_pure_sequence_and_crossover_summary(structure_arms: Path, tmp_path: Path) -> None:
+    bundle = Stage2Bundle(structure_arms / "eval_bundle")
     toy_spec = build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128)
     torch.manual_seed(20261209)
     model = PanModalArenaModel(toy_spec)
@@ -572,22 +572,19 @@ def test_evaluate_structure_diversity_arm_pure_sequence_and_crossover_summary(tm
     assert ev2["frozen_linear_burial_r2"] == pytest.approx(ev1["frozen_linear_burial_r2"], abs=1e-7)
     assert ev2["jacobian_contact_p_at_l5"] == pytest.approx(ev1["jacobian_contact_p_at_l5"], abs=1e-7)
 
-    # Run 2 micro training steps on pure_seq_0struct (via canonical subcommand) and shuffled arm (via legacy alias!)
+    # Train pure_seq_0struct and the shuffled arm to completion via the CLI; receipts are keyed by arm and seed
     runs_root = tmp_path / "structure_train_out"
-    for subcmd, raw_aid, expected_aid in (
-        ("run-structure-arm", ARM_PURE_SEQ_0STRUCT_ID, ARM_PURE_SEQ_0STRUCT_ID),
-        ("run-exp3-arm", "arm_d_300k_high_fold_diversity_shuffled", ARM_SHUFFLED_300K_HIGH_DIV_ID),
-    ):
+    for arm_id in (ARM_PURE_SEQ_0STRUCT_ID, ARM_SHUFFLED_HIGH_DIV_ID):
         assert (
             exp3_cli_main(
                 [
-                    subcmd,
+                    "run-structure-arm",
                     "--arms-dir",
-                    str(arms_out),
+                    str(structure_arms),
                     "--output-dir",
                     str(runs_root),
                     "--arm-id",
-                    raw_aid,
+                    arm_id,
                     "--total-realized-tokens",
                     "300",
                     "--milestone-every-realized-tokens",
@@ -609,19 +606,21 @@ def test_evaluate_structure_diversity_arm_pure_sequence_and_crossover_summary(tm
             )
             == 0
         )
-        raw_rec = json.loads((runs_root / "runs" / f"{expected_aid}.json").read_text(encoding="utf-8"))
+        run_key = structure_arm_run_key(arm_id, 20261209)
+        raw_rec = json.loads((runs_root / "runs" / f"{run_key}.json").read_text(encoding="utf-8"))
         assert raw_rec["schema"] == STRUCTURE_DIVERSITY_ARM_RECEIPT_SCHEMA
-        assert raw_rec["status"] == "complete"
-        assert raw_rec["arm_id"] == expected_aid
+        assert raw_rec["status"] == "complete" and raw_rec["run_key"] == run_key
+        assert raw_rec["arm_id"] == arm_id
         assert raw_rec["realized_tokens_seen"] >= 300
+        assert len(raw_rec["milestones"]) == 2
         fin_ms = raw_rec["final_milestone"]
         assert "delta_h_shared_cal" in fin_ms and "delta_h_univ_cal" not in fin_ms
 
     # Exercise evaluate_structure_diversity_arm_checkpoint / evaluate-structure-arm CLI
     ckpt_eval_json = tmp_path / "ckpt_eval.json"
     ev_ckpt = evaluate_structure_diversity_arm_checkpoint(
-        runs_root / "checkpoints" / ARM_PURE_SEQ_0STRUCT_ID / "ckpt_latest.pt",
-        eval_bundle_dir=arms_out / "eval_bundle",
+        runs_root / "checkpoints" / structure_arm_run_key(ARM_PURE_SEQ_0STRUCT_ID, 20261209) / "ckpt_latest.pt",
+        eval_bundle_dir=structure_arms / "eval_bundle",
         output_json=ckpt_eval_json,
         eval_arm_id="STRUCT_DIV",
         scale_tier="toy_64d",
@@ -640,57 +639,128 @@ def test_evaluate_structure_diversity_arm_pure_sequence_and_crossover_summary(tm
             {"realized_tokens_seen": 500_000_000, "delta_h_shared_cal": 0.20, "Delta_cal": 0.01},
             {"realized_tokens_seen": 1_000_000_000, "delta_h_shared_cal": 0.40, "Delta_cal": 0.02},
         ],
-        ARM_PAIRED_300K_HIGH_DIV_ID: [
+        ARM_PAIRED_HIGH_DIV_ID: [
             {"realized_tokens_seen": 250_000_000, "delta_h_shared_cal": 0.32, "Delta_cal": 0.01},
             {"realized_tokens_seen": 500_000_000, "delta_h_shared_cal": 0.48, "Delta_cal": 0.02},
         ],
-        ARM_SHUFFLED_300K_HIGH_DIV_ID: [
+        ARM_SHUFFLED_HIGH_DIV_ID: [
             {"realized_tokens_seen": 500_000_000, "delta_h_shared_cal": 0.18, "Delta_cal": 0.02},
             {"realized_tokens_seen": 1_000_000_000, "delta_h_shared_cal": 0.35, "Delta_cal": 0.02},
         ],
     }
-    cross = interpolate_tokens_to_reach_thresholds(
-        synth_trajectories,
-        reference_arm_id="arm_a_pure_seq_0struct",
-    )
-    assert cross["arms"][ARM_PURE_SEQ_0STRUCT_ID]["milestones"]["80pct"]["tokens_to_reach_threshold"] == pytest.approx(
-        800_000_000.0
-    )
-    assert cross["arms"][ARM_PURE_SEQ_0STRUCT_ID]["milestones"]["100pct"][
-        "tokens_to_reach_threshold"
-    ] == pytest.approx(1_000_000_000.0)
-    assert cross["arms"][ARM_PAIRED_300K_HIGH_DIV_ID]["milestones"]["80pct"][
-        "tokens_to_reach_threshold"
-    ] == pytest.approx(250_000_000.0)
-    assert cross["arms"][ARM_PAIRED_300K_HIGH_DIV_ID]["milestones"]["100pct"][
-        "tokens_to_reach_threshold"
-    ] == pytest.approx(375_000_000.0)
-    assert cross["arms"][ARM_PAIRED_300K_HIGH_DIV_ID]["milestones"]["80pct"][
-        "token_speedup_vs_reference"
-    ] == pytest.approx(3.2)
-    assert cross["arms"][ARM_SHUFFLED_300K_HIGH_DIV_ID]["milestones"]["100pct"]["reached"] is False
-    assert (
-        cross["arms"][ARM_SHUFFLED_300K_HIGH_DIV_ID]["milestones"]["100pct"]["tokens_to_reach_threshold"] is None
-    )
+    cross = interpolate_tokens_to_reach_thresholds(synth_trajectories, reference_arm_id=ARM_PURE_SEQ_0STRUCT_ID)
+    pure_ms = cross["arms"][ARM_PURE_SEQ_0STRUCT_ID]["milestones"]
+    high_ms = cross["arms"][ARM_PAIRED_HIGH_DIV_ID]["milestones"]
+    shuf_ms = cross["arms"][ARM_SHUFFLED_HIGH_DIV_ID]["milestones"]
+    assert pure_ms["80pct"]["tokens_to_reach_threshold"] == pytest.approx(800_000_000.0)
+    assert pure_ms["100pct"]["tokens_to_reach_threshold"] == pytest.approx(1_000_000_000.0)
+    assert high_ms["80pct"]["tokens_to_reach_threshold"] == pytest.approx(250_000_000.0)
+    assert high_ms["100pct"]["tokens_to_reach_threshold"] == pytest.approx(375_000_000.0)
+    assert high_ms["80pct"]["token_speedup_vs_reference"] == pytest.approx(3.2)
+    assert shuf_ms["100pct"]["reached"] is False and shuf_ms["100pct"]["tokens_to_reach_threshold"] is None
 
-    assert (
-        exp3_cli_main(
-            [
-                "summarize-structure-intervention",
-                "--runs-dir",
-                str(runs_root / "runs"),
-            ]
-        )
-        == 0
-    )
+    assert exp3_cli_main(["summarize-structure-intervention", "--runs-dir", str(runs_root / "runs")]) == 0
     default_summary = runs_root / DEFAULT_STRUCTURE_DIVERSITY_SUMMARY_FILENAME
     assert default_summary.is_file() and Path(f"{default_summary}.sha256").is_file()
     sdoc = json.loads(default_summary.read_text(encoding="utf-8"))
     assert sdoc["schema"] == STRUCTURE_DIVERSITY_SUMMARY_SCHEMA
+    assert sdoc["n_arms_summarized"] == 2
+    assert sdoc["controlled_contrasts"]["shuffled_3d_shuffled_high_minus_pure_seq"] is not None
+    pure_rec = json.loads(
+        (runs_root / "runs" / f"{structure_arm_run_key(ARM_PURE_SEQ_0STRUCT_ID, 20261209)}.json").read_text(encoding="utf-8")
+    )
+    with pytest.raises(ValueError, match="Duplicate receipts"):
+        summarize_structure_diversity_intervention([pure_rec, pure_rec])
 
 
 # --------------------------------------------------------------------------- #
-# 3. Test Experiment 4: 0.5 P* / 1.0 P* / 2.0 P* Freeze & Pre-Launch Git Gate
+# 3. Test Synchronized Training, Rank-Consistency Guard & Exact Resume
+# --------------------------------------------------------------------------- #
+
+
+def test_structure_arm_training_resume_matches_uninterrupted_run(structure_arms: Path, tmp_path: Path) -> None:
+    cfg = _train_config(structure_arms, ARM_PAIRED_HIGH_DIV_ID)
+    total_steps, split = 7, 5
+    straight_rec = run_structure_diversity_arm(
+        cfg, arms_dir=structure_arms, output_dir=tmp_path / "straight", ctx=CPU_CTX, stop_after_steps=total_steps
+    )
+    run_structure_diversity_arm(
+        cfg, arms_dir=structure_arms, output_dir=tmp_path / "resumed", ctx=CPU_CTX, stop_after_steps=split
+    )
+    run_key = structure_arm_run_key(cfg.arm_id, cfg.seed)
+    mid_ckpt = torch.load(tmp_path / "resumed" / "checkpoints" / run_key / "ckpt_latest.pt", weights_only=False)
+    resumed_rec = run_structure_diversity_arm(
+        cfg, arms_dir=structure_arms, output_dir=tmp_path / "resumed", ctx=CPU_CTX, stop_after_steps=total_steps - split
+    )
+    straight = torch.load(tmp_path / "straight" / "checkpoints" / run_key / "ckpt_latest.pt", weights_only=False)
+    resumed = torch.load(tmp_path / "resumed" / "checkpoints" / run_key / "ckpt_latest.pt", weights_only=False)
+
+    # The interruption falls mid-epoch after an epoch boundary, so resume must skip consumed batches exactly
+    assert mid_ckpt["global_step"] == split and mid_ckpt["sampler_epoch"] >= 1 and mid_ckpt["epoch_step"] >= 1
+    for key in ("global_step", "realized_tokens_seen", "sampler_epoch", "epoch_step", "world_size", "global_batch_size"):
+        assert straight[key] == resumed[key], key
+    assert straight["global_step"] == total_steps
+    assert straight_rec["status"] == resumed_rec["status"] == "partial"
+    assert straight_rec["realized_tokens_seen"] == resumed_rec["realized_tokens_seen"] == straight["realized_tokens_seen"]
+    for name, tensor in straight["model_state_dict"].items():
+        assert torch.equal(tensor, resumed["model_state_dict"][name]), name
+
+    # A checkpoint written under a different global batch cannot be resumed exactly
+    with pytest.raises(RuntimeError, match="cannot resume"):
+        run_structure_diversity_arm(
+            dc_replace(cfg, target_global_real_tokens=480),
+            arms_dir=structure_arms,
+            output_dir=tmp_path / "resumed",
+            ctx=CPU_CTX,
+            stop_after_steps=1,
+        )
+
+
+def _ddp_two_rank_worker(rank: int, port: int, arms_dir: str, out_dir: str) -> None:
+    os.environ.update(
+        {
+            "MASTER_ADDR": "127.0.0.1",
+            "MASTER_PORT": str(port),
+            "RANK": str(rank),
+            "LOCAL_RANK": str(rank),
+            "WORLD_SIZE": "2",
+            "PLM_DDP_TIMEOUT_MINUTES": "2",
+        }
+    )
+    torch.set_num_threads(1)
+    ctx = setup_distributed(device="cpu")
+    try:
+        # Pure-sequence (3D modules unused: zero-touch) and paired 3D arms; the guard runs at every step's checkpoint
+        for arm_id in (ARM_PURE_SEQ_0STRUCT_ID, ARM_PAIRED_HIGH_DIV_ID):
+            cfg = _train_config(Path(arms_dir), arm_id, micro_batch_size=1, checkpoint_every_steps=1)
+            rec = run_structure_diversity_arm(cfg, arms_dir=arms_dir, output_dir=out_dir, ctx=ctx, stop_after_steps=3)
+            assert rec["world_size"] == 2 and rec["final_global_step"] == 3
+        torch.manual_seed(0)
+        model = PanModalArenaModel(build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128))
+        assert_ranks_hold_identical_parameters(model, context="identical init")
+        if rank == 1:
+            with torch.no_grad():
+                next(model.parameters()).add_(1.0e-3)
+        with pytest.raises(RuntimeError, match="Ranks hold different parameters"):
+            assert_ranks_hold_identical_parameters(model, context="perturbed rank 1")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_structure_arm_ddp_two_rank_gloo_training_stays_synchronized(structure_arms: Path, tmp_path: Path) -> None:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    mp.spawn(_ddp_two_rank_worker, args=(port, str(structure_arms), str(tmp_path)), nprocs=2, join=True)
+    for arm_id in (ARM_PURE_SEQ_0STRUCT_ID, ARM_PAIRED_HIGH_DIV_ID):
+        ckpt = torch.load(
+            tmp_path / "checkpoints" / structure_arm_run_key(arm_id, 20261209) / "ckpt_latest.pt", weights_only=False
+        )
+        assert (ckpt["world_size"], ckpt["global_step"]) == (2, 3)
+
+
+# --------------------------------------------------------------------------- #
+# 4. Test Experiment 4: 0.5 P* / 1.0 P* / 2.0 P* Freeze & Pre-Launch Git Gate
 # --------------------------------------------------------------------------- #
 
 
