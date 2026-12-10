@@ -3916,7 +3916,7 @@ def calibrate_pure_random_supply(
             optimizer_name=optimizer_name,
             peak_lr=peak_lr,
             weight_decay=float(weight_decay),
-            engram_weight_decay=arch_spec.engram.weight_decay if float(weight_decay) > 0.0 else 0.0,
+            engram_weight_decay=arch_spec.engram.weight_decay,
             attnres_weight_decay=0.0,
             device=ctx.device,
             muon_lr=0.02 * narrow_muon_factor,
