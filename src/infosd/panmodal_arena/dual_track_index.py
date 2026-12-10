@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -29,11 +30,14 @@ from .megacorpus import (
     ATOM_ORDER,
     MEGACORPUS_SEQ_SHARD_SCHEMA,
     MEGACORPUS_STRUCT3D_SHARD_SCHEMA,
+    SHARD_MANIFEST_FILENAME,
+    SHARD_MANIFEST_SIDECAR_FILENAME,
     SequenceMegacorpusShard,
     Struct3DMegacorpusShard,
     decode_tokens_u8,
     pack_panmodal_items_ffd,
     seq_sha256_bytes32,
+    shard_training_files,
     struct3d_structure_kind,
 )
 from .spec import PAD_AA_ID
@@ -302,6 +306,47 @@ def _new_shield_certification(lineage: ShieldLineage | None) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # 1. Fail-Fast Shard Manifest & Decontamination Provenance Validators
 # --------------------------------------------------------------------------- #
+
+
+def verify_staged_shard(
+    entry: Mapping[str, Any], root: Path | str, *, file_sha256: Mapping[str, str] | None = None
+) -> None:
+    """Raise unless `root / entry["rel_path"]` is exactly the shard its index entry names, ready for training.
+
+    The directory must hold the manifest, its sidecar and the entry's `training_files`, nothing else; the manifest
+    digest must equal the entry's `manifest_sha256` and its sidecar; the manifest must list the same training files
+    with the same sizes and digests as the entry; and every file must have that size and digest. `file_sha256` gives
+    digests the caller computed while writing the files (for example hashing the stream as it staged them); those
+    files are not read again.
+    """
+    shard_dir = Path(root) / str(entry["rel_path"])
+    want = {str(k): dict(v) for k, v in entry["training_files"].items()}
+    present = {p.name for p in shard_dir.iterdir()} if shard_dir.is_dir() else set()
+    expected = {SHARD_MANIFEST_FILENAME, SHARD_MANIFEST_SIDECAR_FILENAME, *want}
+    if present != expected:
+        raise RuntimeError(
+            f"Staged shard {shard_dir} holds {sorted(present)}; expected exactly {sorted(expected)}"
+        )
+    m_path = shard_dir / SHARD_MANIFEST_FILENAME
+    m_sha = sha256_file(m_path)
+    sidecar = (shard_dir / SHARD_MANIFEST_SIDECAR_FILENAME).read_text(encoding="utf-8").split()
+    if m_sha != str(entry["manifest_sha256"]) or sidecar[:1] != [m_sha]:
+        raise RuntimeError(
+            f"Staged manifest {m_path} has SHA-256 {m_sha}; index entry has {entry['manifest_sha256']}, "
+            f"sidecar has {sidecar[:1]}"
+        )
+    listed = shard_training_files(json.loads(m_path.read_text(encoding="utf-8")))
+    if listed != want:
+        raise RuntimeError(f"Index entry training_files of {entry['rel_path']} disagree with its shard manifest")
+    for name, info in want.items():
+        f_path = shard_dir / name
+        size = f_path.stat().st_size
+        digest = file_sha256[name] if file_sha256 is not None and name in file_sha256 else sha256_file(f_path)
+        if size != int(info["size_bytes"]) or digest != str(info["sha256"]):
+            raise RuntimeError(
+                f"Staged file {f_path}: {size} bytes with SHA-256 {digest}; "
+                f"index has {info['size_bytes']} bytes with SHA-256 {info['sha256']}"
+            )
 
 
 def _locate_shard_manifest_path(shard_dir: Path) -> Path:
@@ -701,6 +746,7 @@ def _index_sequence_shards_stream(
             continue
         valid_specs.append((s_dir, origin_track, corpus_track, doc, m_sha))
 
+    components = _sampling_components_by_tag([doc for _, _, _, doc, _ in valid_specs])
     shield_masks: list[np.ndarray] = []
     for _, _, _, doc, _ in valid_specs:
         sm = np.zeros(int(doc["n_sequences"]), dtype=bool)
@@ -808,6 +854,8 @@ def _index_sequence_shards_stream(
                 "corpus_track": corpus_track,
                 "source_tag": str(doc.get("source_tag", "")),
                 "manifest_sha256": m_sha,
+                "sampling_component": components[str(doc.get("source_tag", ""))],
+                "training_files": shard_training_files(doc),
                 "n_sequences_raw": n_raw,
                 "n_sequences_active": n_active,
                 "n_sequences_dropped_dedup": n_dedup,
@@ -831,6 +879,31 @@ def _index_sequence_shards_stream(
             "by_source_tag": {tag: int(u.size) for tag, u in tag_uniques.items()},
         }
     return entries, sample_offsets, token_offsets, source_clusters
+
+
+def _sampling_components_by_tag(docs: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    """The sampling component of each sequence source, from its shard manifests.
+
+    A source whose records carry its own cluster ids is `source_cluster`; otherwise it is `annotated_family` when at
+    least half of its sequences have a Layer-1 family and `cluster_less` when fewer do. The sampler still classifies
+    each sequence by its own ids; this names where a shard's sequences mostly belong, for staging plans.
+    """
+    counts: dict[str, list[int]] = {}
+    for doc in docs:
+        c = counts.setdefault(str(doc.get("source_tag", "")), [0, 0, 0, 0])
+        c[0] += 1
+        c[1] += int(doc.get("source_cluster_kind") is not None)
+        c[2] += int(doc["n_sequences"])
+        c[3] += int(doc["n_sequences"]) - int(doc["n_dark_sequences"])
+    out: dict[str, str] = {}
+    for tag, (n_shards, n_clustered, n_seqs, n_annotated) in counts.items():
+        if 0 < n_clustered < n_shards:
+            raise RuntimeError(f"Source {tag!r}: {n_clustered} of {n_shards} shards carry source cluster ids")
+        if n_clustered:
+            out[tag] = "source_cluster"
+        else:
+            out[tag] = "annotated_family" if 2 * n_annotated >= n_seqs else "cluster_less"
+    return out
 
 
 def _structure_confidence_filter(min_plddt: float | None, null_confidence: str | None) -> dict[str, Any]:
@@ -961,6 +1034,7 @@ def _index_struct3d_shards_stream(
                 "n_chains_confidence_null_active": n_null_active,
                 "n_chains_dropped_confidence": len(conf_set),
                 "manifest_sha256": m_sha,
+                "training_files": shard_training_files(doc),
                 "n_chains_raw": n_raw,
                 "n_chains_active": n_active,
                 "n_chains_dropped_dedup": n_dedup,
@@ -1029,6 +1103,7 @@ def _assemble_index_payload(
             },
         )
         rec["n_shards"] += 1
+        rec["sampling_component"] = str(e["sampling_component"])
         rec["n_sequences_raw"] += int(e["n_sequences_raw"])
         rec["n_sequences_dropped_shield_delta"] += int(e.get("n_sequences_dropped_shield_delta", 0))
         rec["n_sequences_dropped_dedup"] += int(e["n_sequences_dropped_dedup"])
@@ -1639,6 +1714,65 @@ class DualTrackCorpusIndex:
 
     def resolve_shard_path(self, rel_path: str) -> Path:
         return (self.megacorpus_root / rel_path).resolve()
+
+    def select_shards(self, seq_rel_paths: Sequence[str], struct3d_rel_paths: Sequence[str]) -> DualTrackCorpusIndex:
+        """A view over the named shards only, in index order, for one epoch's staged subset.
+
+        Offsets, totals and each entry's position fields are recomputed over the selection; dedup drops are carried
+        and `index_sha256` stays the parent's. An unknown or repeated `rel_path` raises.
+        """
+
+        def pick(entries: list[dict[str, Any]], rel_paths: Sequence[str], what: str) -> list[int]:
+            pos = {str(e["rel_path"]): i for i, e in enumerate(entries)}
+            wanted = [str(r) for r in rel_paths]
+            unknown = sorted(set(wanted) - set(pos))
+            if unknown or len(set(wanted)) != len(wanted):
+                raise ValueError(f"select_shards: {what} rel_paths unknown {unknown[:5]} or repeated")
+            return sorted(pos[r] for r in wanted)
+
+        def renumber(
+            entries: list[dict[str, Any]], count: str, size: str, unit: str
+        ) -> tuple[list[dict[str, Any]], list[int], list[int]]:
+            out, n_off, t_off = [], [0], [0]
+            for i, e in enumerate(entries):
+                n_off.append(n_off[-1] + int(e[count]))
+                t_off.append(t_off[-1] + int(e[size]))
+                out.append({**e, "shard_index": i, "sample_start": n_off[-2], "sample_end": n_off[-1],
+                            f"{unit}_start": t_off[-2], f"{unit}_end": t_off[-1]})
+            return out, n_off, t_off
+
+        seq_keep = pick(self.seq_shards, seq_rel_paths, "sequence")
+        s3d_keep = pick(self.struct3d_shards, struct3d_rel_paths, "struct3d")
+        seq_entries, seq_n, seq_t = renumber(
+            [self.seq_shards[i] for i in seq_keep], "n_sequences_active", "total_tokens_active", "token"
+        )
+        s3d_entries, s3d_n, s3d_r = renumber(
+            [self.struct3d_shards[i] for i in s3d_keep], "n_chains_active", "total_residues_active", "residue"
+        )
+        view = copy.copy(self)
+        view.seq_shards, view.struct3d_shards = seq_entries, s3d_entries
+        view.seq_sample_offsets, view.seq_token_offsets = np.asarray(seq_n, np.int64), np.asarray(seq_t, np.int64)
+        view.struct3d_sample_offsets = np.asarray(s3d_n, np.int64)
+        view.struct3d_residue_offsets = np.asarray(s3d_r, np.int64)
+        view._seq_dropped_gaps = [self._seq_dropped_gaps[i] for i in seq_keep]
+        view._s3d_dropped_gaps = [self._s3d_dropped_gaps[i] for i in s3d_keep]
+        view.payload = {
+            **self.payload,
+            "seq_shards": seq_entries,
+            "struct3d_shards": s3d_entries,
+            "shard_offsets": {
+                "seq_sample_offsets": seq_n,
+                "seq_token_offsets": seq_t,
+                "struct3d_sample_offsets": s3d_n,
+                "struct3d_residue_offsets": s3d_r,
+            },
+            "total_sequences": seq_n[-1],
+            "total_sequence_tokens": seq_t[-1],
+            "total_structures_3d": s3d_n[-1],
+            "total_residues_3d": s3d_r[-1],
+            "total_combined_tokens": seq_t[-1] + s3d_r[-1],
+        }
+        return view
 
     def locate_sequence_sample(self, global_seq_idx: int) -> ShardSampleLocation:
         """Resolve `global_seq_idx` in $O(\\log N_{\\mathrm{shards}})$ time via `seq_sample_offsets`."""
@@ -2839,4 +2973,5 @@ __all__ = [
     "save_atomic_wsd_bifurcation_fork_checkpoint",
     "validate_open_complement_shard",
     "validate_track_a_zero_leakage_shard",
+    "verify_staged_shard",
 ]

@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from array import array
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from datetime import datetime, timezone
 import gzip
 import hashlib
@@ -2118,8 +2119,50 @@ def write_struct3d_megacorpus_shard(
         raise
 
 
-def verify_sealed_shard_dir(shard_dir: Path, *, check_file_hashes: bool = False) -> dict[str, Any] | None:
-    """Return parsed `shard_manifest.json` iff `.sha256` sidecar and binary file sizes match."""
+# Files a training job reads from a shard. A staged shard directory holds the ones its manifest lists (a sequence shard
+# has `source_cluster_ids.bin` only with source clusters), the manifest and its sidecar, and nothing else; the
+# sequence digests the index build deduplicates with stay in the corpus.
+SEQ_SHARD_TRAINING_FILES: tuple[str, ...] = ("tokens.bin", "offsets.bin", "family_id.bin", "source_cluster_ids.bin")
+STRUCT3D_SHARD_TRAINING_FILES: tuple[str, ...] = (
+    "tokens.bin",
+    "offsets.bin",
+    "coords_ncaco.bin",
+    "coord_mask.bin",
+    "z1_3di.bin",
+    "mean_plddt.bin",
+    "family_id.bin",
+)
+SHARD_MANIFEST_FILENAME: str = "shard_manifest.json"
+SHARD_MANIFEST_SIDECAR_FILENAME: str = "shard_manifest.json.sha256"
+
+
+def shard_training_files(manifest: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """`{file name: {"size_bytes", "sha256"}}` of the training files a sealed shard manifest lists."""
+    schema = manifest.get("schema")
+    if schema == MEGACORPUS_SEQ_SHARD_SCHEMA:
+        names, optional = SEQ_SHARD_TRAINING_FILES, {"source_cluster_ids.bin"}
+    elif schema == MEGACORPUS_STRUCT3D_SHARD_SCHEMA:
+        names, optional = STRUCT3D_SHARD_TRAINING_FILES, set()
+    else:
+        raise ValueError(f"Not a megacorpus shard manifest: schema {schema!r}")
+    out = {
+        str(f["file"]): {"size_bytes": int(f["size_bytes"]), "sha256": str(f["sha256"])}
+        for f in manifest["files"].values()
+        if str(f["file"]) in names
+    }
+    missing = sorted(set(names) - optional - set(out))
+    if missing:
+        raise ValueError(f"Shard {manifest.get('shard_id')!r} manifest lists no {missing}")
+    return out
+
+
+def verify_sealed_shard_dir(
+    shard_dir: Path, *, check_file_hashes: bool = False, files: Collection[str] | None = None
+) -> dict[str, Any] | None:
+    """Return parsed `shard_manifest.json` iff `.sha256` sidecar and binary file sizes match.
+
+    With `files`, only the manifest's files of those names are checked (a staged shard holds no others).
+    """
     m_path = Path(shard_dir) / "shard_manifest.json"
     s_path = Path(shard_dir) / "shard_manifest.json.sha256"
     if not (m_path.is_file() and s_path.is_file()):
@@ -2129,6 +2172,8 @@ def verify_sealed_shard_dir(shard_dir: Path, *, check_file_hashes: bool = False)
         return None
     doc = json.loads(m_path.read_text(encoding="utf-8"))
     for finfo in doc.get("files", {}).values():
+        if files is not None and finfo["file"] not in files:
+            continue
         fp = Path(shard_dir) / finfo["file"]
         if not fp.is_file() or int(fp.stat().st_size) != int(finfo["size_bytes"]):
             return None
@@ -2140,12 +2185,13 @@ def verify_sealed_shard_dir(shard_dir: Path, *, check_file_hashes: bool = False)
 class SequenceMegacorpusShard:
     """Zero-copy read-only `np.memmap` view over a single `seq_shards/<shard_id>/` directory.
 
-    `source_cluster_ids` holds each sequence's source cluster id + 1, and zeros when the shard has none.
+    Opens a directory holding only `SEQ_SHARD_TRAINING_FILES` and the sealed manifest; `seq_hash64` is read on first
+    use. `source_cluster_ids` holds each sequence's source cluster id + 1, and zeros when the shard has none.
     """
 
     def __init__(self, shard_dir: Path) -> None:
         self.shard_dir = Path(shard_dir)
-        manifest = verify_sealed_shard_dir(self.shard_dir)
+        manifest = verify_sealed_shard_dir(self.shard_dir, files=SEQ_SHARD_TRAINING_FILES)
         if manifest is None or manifest.get("schema") != MEGACORPUS_SEQ_SHARD_SCHEMA:
             raise ValueError(f"Invalid or unsealed sequence megacorpus shard: {self.shard_dir}")
         self.manifest = manifest
@@ -2165,24 +2211,29 @@ class SequenceMegacorpusShard:
             if self.n_sequences > 0
             else np.zeros((0,), dtype=np.uint32)
         )
-        self.seq_hash64: np.ndarray = (
-            np.memmap(self.shard_dir / "seq_hash64.bin", dtype=np.uint64, mode="r", shape=(self.n_sequences,))
-            if self.n_sequences > 0
-            else np.zeros((0,), dtype=np.uint64)
-        )
         self.source_cluster_ids: np.ndarray = (
             np.memmap(self.shard_dir / "source_cluster_ids.bin", dtype=np.uint64, mode="r", shape=(self.n_sequences,))
             if manifest.get("source_cluster_kind") is not None and self.n_sequences > 0
             else np.zeros((self.n_sequences,), dtype=np.uint64)
         )
 
+    @cached_property
+    def seq_hash64(self) -> np.ndarray:
+        if self.n_sequences == 0:
+            return np.zeros((0,), dtype=np.uint64)
+        return np.memmap(self.shard_dir / "seq_hash64.bin", dtype=np.uint64, mode="r", shape=(self.n_sequences,))
+
 
 class Struct3DMegacorpusShard:
-    """Zero-copy read-only `np.memmap` view over a single `struct3d_shards/<shard_id>/` directory."""
+    """Zero-copy read-only `np.memmap` view over a single `struct3d_shards/<shard_id>/` directory.
+
+    Opens a directory holding only `STRUCT3D_SHARD_TRAINING_FILES` and the sealed manifest; `seq_sha256` is read on
+    first use.
+    """
 
     def __init__(self, shard_dir: Path) -> None:
         self.shard_dir = Path(shard_dir)
-        manifest = verify_sealed_shard_dir(self.shard_dir)
+        manifest = verify_sealed_shard_dir(self.shard_dir, files=STRUCT3D_SHARD_TRAINING_FILES)
         if manifest is None or manifest.get("schema") != MEGACORPUS_STRUCT3D_SHARD_SCHEMA:
             raise ValueError(f"Invalid or unsealed struct3d megacorpus shard: {self.shard_dir}")
         self.manifest = manifest
@@ -2229,11 +2280,12 @@ class Struct3DMegacorpusShard:
             if self.n_chains > 0
             else np.zeros((0,), dtype=np.uint32)
         )
-        self.seq_sha256: np.ndarray = (
-            np.memmap(self.shard_dir / "seq_sha256.bin", dtype=np.uint8, mode="r", shape=(self.n_chains, 32))
-            if self.n_chains > 0
-            else np.zeros((0, 32), dtype=np.uint8)
-        )
+
+    @cached_property
+    def seq_sha256(self) -> np.ndarray:
+        if self.n_chains == 0:
+            return np.zeros((0, 32), dtype=np.uint8)
+        return np.memmap(self.shard_dir / "seq_sha256.bin", dtype=np.uint8, mode="r", shape=(self.n_chains, 32))
 
 
 # --------------------------------------------------------------------------- #
@@ -3219,11 +3271,16 @@ __all__ = [
     "OMG_PROT50_NUM_SHARDS",
     "PanModalMegacorpusDataset",
     "SWISSPROT_AFDB_V6_TARBALL",
+    "SEQ_SHARD_TRAINING_FILES",
+    "SHARD_MANIFEST_FILENAME",
+    "SHARD_MANIFEST_SIDECAR_FILENAME",
+    "STRUCT3D_SHARD_TRAINING_FILES",
     "SequenceMegacorpusShard",
     "StorageSafetyError",
     "StratifiedPanModalMegacorpusSampler",
     "StreamingCandidate3D",
     "Struct3DMegacorpusShard",
+    "shard_training_files",
     "UNIREF90_EBI_HTTPS_URL",
     "UNIREF90_UNIPROT_HTTPS_URL",
     "assert_safe_storage_mount",

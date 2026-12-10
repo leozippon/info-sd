@@ -66,9 +66,12 @@ from src.infosd.panmodal_arena.dual_track_index import (  # noqa: E402
     save_atomic_wsd_bifurcation_fork_checkpoint,
     validate_open_complement_shard,
     validate_track_a_zero_leakage_shard,
+    verify_staged_shard,
 )
 from src.infosd.panmodal_arena.megacorpus import (  # noqa: E402
     EXPERIMENTAL_PLDDT_PROVENANCE,
+    SEQ_SHARD_TRAINING_FILES,
+    STRUCT3D_SHARD_TRAINING_FILES,
     SequenceMegacorpusShard,
     StratifiedPanModalMegacorpusSampler,
     Struct3DMegacorpusShard,
@@ -1247,3 +1250,109 @@ def test_source_cluster_ids_are_counted_per_kind_and_tag_after_dedup(tmp_path: P
         "n_distinct_active": 3,
         "by_source_tag": {"bfd_metaclust": 2, "bfd_metaclust_homolog_complement": 1},
     }
+
+
+def _staging_corpus(tmp_path: Path) -> tuple[Path, dict, list[str]]:
+    """Three sequence sources (annotated, dark, source-clustered; one cross-shard duplicate) and two 3D shards."""
+    rng = np.random.default_rng(2026)
+    root = tmp_path / "mc"
+    seqs = [_rand_seq(rng, 50 + i) for i in range(5)]
+
+    def _rec(sq: str, fam: int, *cluster: int) -> tuple:
+        t = encode_aa20_bytes(sq)
+        assert t is not None
+        return (t, fam, seq_hash64(sq), *cluster)
+
+    def _seq(name: str, recs: list, tag: str, **kw: object) -> None:
+        write_sequence_megacorpus_shard(
+            root / SEQ_BASE_DIRNAME / name, recs, shard_id=name, source_tag=tag,
+            decontamination_shields=_make_valid_shields_dict(include_l3=False), min_free_gib=0.05,
+            forbid_root_overlay=False, **kw,
+        )
+
+    _seq("ann", [_rec(seqs[0], 3), _rec(seqs[1], 4)], "uniref90")
+    _seq("clu", [_rec(seqs[3], 0, 0), _rec(seqs[4], 0, 9)], "bfd_metaclust",
+         source_records="cluster_members", source_cluster_kind="bfd_a3m_entry")
+    _seq("dark", [_rec(seqs[2], 0), _rec(seqs[0], 0)], "jgi_gem")  # seqs[0] repeats "ann": dropped by dedup
+    for name in ("s3a", "s3b"):
+        sq = _rand_seq(rng, 64)
+        c = parse_ncaco_pdb_bytes(
+            _make_synthetic_helical_pdb_text(sq, bfactor=88.0).encode(), record_id=name, min_plddt=0.0
+        )
+        assert c is not None
+        write_struct3d_megacorpus_shard(
+            root / STRUCT3D_BASE_DIRNAME / name, [(c, np.zeros(len(sq), dtype=np.uint8))], shard_id=name,
+            source_tag="afdb50", decontamination_shields=_make_valid_shields_dict(include_l3=True),
+            min_free_gib=0.05, forbid_root_overlay=False,
+        )
+    return root, build_track_a_zero_leakage_index(root, verify_binary_sha256=True), seqs
+
+
+def _stage(root: Path, entry: dict, staged: Path) -> None:
+    d = staged / entry["rel_path"]
+    d.mkdir(parents=True)
+    for name in ("shard_manifest.json", "shard_manifest.json.sha256", *entry["training_files"]):
+        shutil.copyfile(root / entry["rel_path"] / name, d / name)
+
+
+def test_select_shards_view_trains_from_staged_training_files_only(tmp_path: Path) -> None:
+    root, doc, seqs = _staging_corpus(tmp_path)
+    by_name = {Path(e["rel_path"]).name: e for e in doc["seq_shards"] + doc["struct3d_shards"]}
+    assert {n: by_name[n]["sampling_component"] for n in ("ann", "clu", "dark")} == {
+        "ann": "annotated_family", "clu": "source_cluster", "dark": "cluster_less"
+    }
+    assert set(by_name["ann"]["training_files"]) == set(SEQ_SHARD_TRAINING_FILES) - {"source_cluster_ids.bin"}
+    assert set(by_name["clu"]["training_files"]) == set(SEQ_SHARD_TRAINING_FILES)
+    assert set(by_name["s3b"]["training_files"]) == set(STRUCT3D_SHARD_TRAINING_FILES)
+
+    staged = tmp_path / "staged"
+    chosen = [by_name[n] for n in ("dark", "clu", "s3b")]
+    for e in chosen:
+        _stage(root, e, staged)
+        verify_staged_shard(e, staged)
+    index = DualTrackCorpusIndex(doc, megacorpus_root=staged, index_sha256="f" * 64)
+    view = index.select_shards([by_name["dark"]["rel_path"], by_name["clu"]["rel_path"]], [by_name["s3b"]["rel_path"]])
+    assert [Path(e["rel_path"]).name for e in view.seq_shards] == ["clu", "dark"]  # index order, not request order
+    assert view.index_sha256 == "f" * 64 and view.total_sequences == 3 and view.total_structures_3d == 1
+    assert view.total_sequence_tokens == len(seqs[2]) + len(seqs[3]) + len(seqs[4])
+    assert view.payload["shard_offsets"]["seq_sample_offsets"] == [0, 2, 3]
+
+    ds = IndexedPanModalDataset(view)  # opens only the staged shards, which hold no sequence digests
+    got = {decode_tokens_u8(ds[i]["tokens"]) for i in range(ds.n_seq_items)}
+    assert got == {seqs[2], seqs[3], seqs[4]}  # the duplicate stays dropped in the view
+    assert ds.seq_shards[0].source_cluster_ids.tolist() == [1, 10] and ds.seq_shards[1].source_cluster_ids.tolist() == [0, 0]
+    assert ds[ds.encode_3d_item_id(0)]["coords_ncaco"].shape == (64, 4, 3)
+    for bad in ([by_name["clu"]["rel_path"], by_name["clu"]["rel_path"]], ["seq_shards/absent"]):
+        with pytest.raises(ValueError, match="select_shards"):
+            index.select_shards(bad, [])
+
+
+def test_verify_staged_shard_rejects_tampered_files_and_a_mismatched_manifest(tmp_path: Path) -> None:
+    root, doc, _ = _staging_corpus(tmp_path)
+    by_name = {Path(e["rel_path"]).name: e for e in doc["seq_shards"] + doc["struct3d_shards"]}
+    entry, staged = by_name["s3a"], tmp_path / "staged"
+    _stage(root, entry, staged)
+    d = staged / entry["rel_path"]
+    verify_staged_shard(entry, staged)
+    with pytest.raises(RuntimeError, match="Staged file"):  # a precomputed digest is checked like a read one
+        verify_staged_shard(entry, staged, file_sha256={"coords_ncaco.bin": "0" * 64})
+
+    raw = bytearray((d / "coords_ncaco.bin").read_bytes())
+    raw[7] ^= 0xFF
+    (d / "coords_ncaco.bin").write_bytes(bytes(raw))
+    with pytest.raises(RuntimeError, match="Staged file .*coords_ncaco.bin"):
+        verify_staged_shard(entry, staged)
+
+    shutil.rmtree(d)
+    _stage(root, entry, staged)
+    other = root / by_name["s3b"]["rel_path"]
+    for name in ("shard_manifest.json", "shard_manifest.json.sha256"):
+        shutil.copyfile(other / name, d / name)
+    with pytest.raises(RuntimeError, match="Staged manifest"):
+        verify_staged_shard(entry, staged)
+
+    shutil.rmtree(d)
+    _stage(root, entry, staged)
+    shutil.copyfile(root / entry["rel_path"] / "seq_sha256.bin", d / "seq_sha256.bin")
+    with pytest.raises(RuntimeError, match="expected exactly"):
+        verify_staged_shard(entry, staged)
