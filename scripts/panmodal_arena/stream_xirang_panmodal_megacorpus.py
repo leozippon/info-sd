@@ -2032,6 +2032,9 @@ def _make_hub_handler(state: MegacorpusHubState) -> type[BaseHTTPRequestHandler]
     return HubHandler
 
 
+UPLOAD_RETRY_SEC: float = 600.0  # how long a shard upload is retried while the hub does not answer
+
+
 def publish_shard_to_hub_or_dir(
     local_shard_dir: Path,
     *,
@@ -2091,8 +2094,11 @@ def publish_shard_to_hub_or_dir(
                         tf.add(fp, arcname=fp.name)
             tar_size = int(tar_tmp.stat().st_size)
             url = f"{hub_url.rstrip('/')}/upload/{kind}/{shard_id}"
-            last_err: Exception | None = None
-            for attempt in range(5):
+            # A hub restart or a stall under load must not fail a task after hours of work: retry for
+            # UPLOAD_RETRY_SEC (the worker keeps renewing the lease meanwhile); a 4xx refusal is final at once.
+            deadline, attempt = time.monotonic() + UPLOAD_RETRY_SEC, 0
+            while True:
+                attempt += 1
                 try:
                     with tar_tmp.open("rb") as fh:
                         headers = {
@@ -2107,13 +2113,12 @@ def publish_shard_to_hub_or_dir(
                             if not resp_doc.get("ok"):
                                 raise RuntimeError(f"Hub rejected upload: {resp_doc}")
                             result["hub_receipt"] = resp_doc
-                            last_err = None
                             break
                 except Exception as exc:
-                    last_err = exc
-                    time.sleep(2.0 * (attempt + 1))
-            if last_err is not None:
-                raise RuntimeError(f"Failed uploading shard {shard_id} after 5 attempts: {last_err}") from last_err
+                    refused = isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500
+                    if refused or time.monotonic() >= deadline:
+                        raise RuntimeError(f"Failed uploading shard {shard_id} after {attempt} attempts: {exc}") from exc
+                    time.sleep(min(60.0, 2.0 * attempt))
         finally:
             tar_tmp.unlink(missing_ok=True)
 

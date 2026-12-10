@@ -1331,7 +1331,7 @@ def test_afdb50_confidence_table_joins_cluster_confidence_by_sequence_hash(stagi
     # file 2: two non-singleton clusters; file 5 flags: 1 representative, 2 structural member, 3 sequence member
     # (not an AFDB50 entry), 4 an entry nMem does not count (it must not get the cluster average)
     reps = "P00001\t0\t2\t60\t60\t90.0\t80.0\t9606\nP00005\t0\t3\t60\t60\t65.0\t72.0\t9606\n"
-    members = [("P00001", "P00001", 1), ("P00001", "P00002", 2), ("P00001", "Q00009", 3), ("P00001", "F00004", 4),
+    members = [("P00001", "P00001", 1), ("P00001", "P00002", 2), ("P00001", "A0A131MBU3-12", 3), ("P00001", "F00004", 4),
                ("P00005", "P00005", 1), ("P00005", "P00006", 2), ("P00005", "P00007", 2), ("P00008", "P00008", 1)]
 
     def _write_inputs(rows: list[tuple[str, str, int]]) -> None:

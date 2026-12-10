@@ -725,7 +725,7 @@ def cmd_enqueue_foldseek_slices(args: argparse.Namespace) -> None:
 CONFIDENCE_TABLE_DTYPE = np.dtype([("seq_sha256", "u1", (32,)), ("kind", "u1"), ("plddt", "<f4")])  # 37-byte rows
 CONFIDENCE_KINDS = {1: "exact", 2: "cluster_average"}
 AFDB50_CONFIDENCE_BYTES_PER_ENTRY = 200  # accessions, digests, the join's per-entry arrays and the final sort
-MAX_ACCESSION_BYTES = 10  # UniProt accessions have 6 or 10 characters
+MAX_ACCESSION_BYTES = 16  # UniProt accessions have 6 or 10 characters; isoform entries add -<n> (A0A131MBU3-2)
 MAX_CLUSTER_FLAGS = 16
 
 
