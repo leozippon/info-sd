@@ -91,6 +91,8 @@ def test_continuation_run_spec_and_training_take_the_parent_spec(tmp_path: Path)
     run_spec, parent = build_parent_continuation_run_spec(
         run_id="parent_continuation_smoke",
         parent_checkpoint=ckpt,
+        # A quarter of the parent's tokens is far beyond this corpus, so the epoch schedule ends the run.
+        branch_token_fraction=0.25,
         epochs=1,
         global_batch_size=4,
         micro_batch_size=2,
@@ -131,3 +133,4 @@ def test_continuation_run_spec_and_training_take_the_parent_spec(tmp_path: Path)
     assert receipt["status"] == "complete"
     assert receipt["fork_provenance"]["parent_checkpoint_sha256"] == digest
     assert receipt["fork_provenance"]["parent_realized_tokens_seen"] == PARENT_TOKENS
+    assert receipt["stop_reason"] == "schedule_completed" and receipt["completed_epoch"] == 1
