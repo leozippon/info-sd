@@ -25,9 +25,6 @@ from ..core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 
 AA20_SET: frozenset[str] = frozenset(AA20)
 
-# Deferred: the ingestion modules (megacorpus.py, dual_track_index.py, build_dual_track_index.py,
-# stream_xirang_panmodal_megacorpus.py and their tests) still import this name; repoint them and delete it.
-atomic_write_json_with_sha256 = write_json_with_sha256
 BUNDLE_SCHEMA = "stage2_supply_demand_bundle"
 SINGLE_MUT_RE = re.compile(r"^([ACDEFGHIKLMNPQRSTVWY])(\d+)([ACDEFGHIKLMNPQRSTVWY])$")
 CATH_H_RE = re.compile(r"^\d+\.\d+\.\d+\.\d+$")

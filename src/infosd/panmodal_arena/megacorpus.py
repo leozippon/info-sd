@@ -35,10 +35,10 @@ except ImportError:  # pragma: no cover - lightweight storage hub nodes without 
         def __class_getitem__(cls, _item: Any) -> Any:
             return cls
 
+from ..core.io import write_json_with_sha256
 from ..supply_demand.corpus import (
     CATH_H_RE,
     THREE_TO_ONE,
-    atomic_write_json_with_sha256,
     cath_topology_of,
     sha256_file,
 )
@@ -1937,7 +1937,7 @@ def write_sequence_megacorpus_shard(
             },
         }
         assert_no_forbidden_infra_strings(manifest, label="seq_shard_manifest")
-        atomic_write_json_with_sha256(tmp_dir / "shard_manifest.json", manifest)
+        write_json_with_sha256(tmp_dir / "shard_manifest.json", manifest)
         if shard_dir.exists():
             shutil.rmtree(shard_dir)
         os.replace(tmp_dir, shard_dir)
@@ -2050,7 +2050,7 @@ def write_struct3d_megacorpus_shard(
             },
         }
         assert_no_forbidden_infra_strings(manifest, label="struct3d_shard_manifest")
-        atomic_write_json_with_sha256(tmp_dir / "shard_manifest.json", manifest)
+        write_json_with_sha256(tmp_dir / "shard_manifest.json", manifest)
         if shard_dir.exists():
             shutil.rmtree(shard_dir)
         os.replace(tmp_dir, shard_dir)

@@ -82,6 +82,7 @@ if importlib.util.find_spec("torch") is None:
             _mod.__path__ = [str(REPO_ROOT / _pkg_rel)]  # type: ignore[attr-defined]
             sys.modules[_pkg_name] = _mod
 
+from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 from src.infosd.panmodal_arena.dual_track_index import (  # noqa: E402
     CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT,
     CORPUS_TRACK_ZERO_LEAKAGE,
@@ -137,7 +138,6 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     AA20_SET,
     CATH_H_RE,
     AnnotatedSequence,
-    atomic_write_json_with_sha256,
     cath_topology_of,
     load_packed_split_npz,
     seq_sha256,
@@ -951,7 +951,7 @@ def prepare_consolidated_3layer_shield(
         check=True,
     )
     shutil.rmtree(tgt_pdb_dir, ignore_errors=True)
-    atomic_write_json_with_sha256(shield_dir / "foldseek_target_unseen_map.json", tkey_is_unseen)
+    write_json_with_sha256(shield_dir / "foldseek_target_unseen_map.json", tkey_is_unseen)
 
     # Optional cached 3Di table from s2_2 bundle
     n_cached_3di = 0
@@ -1019,7 +1019,7 @@ def prepare_consolidated_3layer_shield(
         },
     }
     assert_no_forbidden_infra_strings(manifest, label="shield_manifest.json")
-    atomic_write_json_with_sha256(shield_dir / "shield_manifest.json", manifest)
+    write_json_with_sha256(shield_dir / "shield_manifest.json", manifest)
     return manifest
 
 
@@ -1222,7 +1222,7 @@ def extend_shield_with_delta_targets(
          "--threads", str(max(1, int(threads))), "-v", "0"],
         check=True,
     )
-    atomic_write_json_with_sha256(delta_dir / "foldseek_target_unseen_map.json", delta_tmap)
+    write_json_with_sha256(delta_dir / "foldseek_target_unseen_map.json", delta_tmap)
     fs_old = shield_dir / "foldseek_target_db/shield_db"
     fs_new = out / "foldseek_target_db/shield_db"
     for p_old in (out / "foldseek_target_db").iterdir():
@@ -1234,7 +1234,7 @@ def extend_shield_with_delta_targets(
             check=True,
         )
     full_tmap = {**json.loads((shield_dir / "foldseek_target_unseen_map.json").read_text(encoding="utf-8")), **delta_tmap}
-    atomic_write_json_with_sha256(out / "foldseek_target_unseen_map.json", full_tmap)
+    write_json_with_sha256(out / "foldseek_target_unseen_map.json", full_tmap)
 
     std_rels = (
         "holdout_sha256.bin",
@@ -1285,7 +1285,7 @@ def extend_shield_with_delta_targets(
         },
     ]
     assert_no_forbidden_infra_strings(manifest, label="shield_manifest.json")
-    atomic_write_json_with_sha256(out / "shield_manifest.json", manifest)
+    write_json_with_sha256(out / "shield_manifest.json", manifest)
     shutil.rmtree(tgt_pdb_dir, ignore_errors=True)
     return manifest
 
@@ -1412,7 +1412,7 @@ def run_shield_delta_screen(
         "created_utc": _now_utc(),
     }
     assert_no_forbidden_infra_strings(receipt, label="shield_delta_screen_receipt")
-    atomic_write_json_with_sha256(receipt_path, receipt)
+    write_json_with_sha256(receipt_path, receipt)
     return receipt
 
 
@@ -1569,7 +1569,7 @@ class MegacorpusHubState:
     def _write_progress_locked(self) -> dict[str, Any]:
         progress = self._progress_doc_locked()
         assert_no_forbidden_infra_strings(progress, label="build_progress.json")
-        atomic_write_json_with_sha256(self.progress_path, progress)
+        write_json_with_sha256(self.progress_path, progress)
         return progress
 
     def refresh_progress(self) -> dict[str, Any]:
@@ -2860,7 +2860,7 @@ def run_struct3d_streaming_worker(
         if is_complement:
             manifest["corpus_track"] = CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT
             assert_no_forbidden_infra_strings(manifest, label="struct3d_open_complement_shard_manifest")
-            atomic_write_json_with_sha256(local_shard / "shard_manifest.json", manifest)
+            write_json_with_sha256(local_shard / "shard_manifest.json", manifest)
         publish_shard_to_hub_or_dir(
             local_shard,
             kind=target_shard_kind,
@@ -3885,7 +3885,7 @@ def run_sequence_streaming_worker(
         if is_complement:
             manifest["corpus_track"] = CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT
             assert_no_forbidden_infra_strings(manifest, label="seq_open_complement_shard_manifest")
-            atomic_write_json_with_sha256(local_shard / "shard_manifest.json", manifest)
+            write_json_with_sha256(local_shard / "shard_manifest.json", manifest)
         publish_shard_to_hub_or_dir(
             local_shard,
             kind=target_shard_kind,

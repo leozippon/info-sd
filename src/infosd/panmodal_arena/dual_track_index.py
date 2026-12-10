@@ -22,7 +22,8 @@ except ImportError:  # pragma: no cover - lightweight CPU index nodes without Py
         def __class_getitem__(cls, _item: Any) -> Any:
             return cls
 
-from ..supply_demand.corpus import atomic_write_json_with_sha256, sha256_file
+from ..core.io import write_json_with_sha256
+from ..supply_demand.corpus import sha256_file
 from ..supply_demand.spec import assert_no_forbidden_infra_strings
 from .megacorpus import (
     ATOM_ORDER,
@@ -1238,7 +1239,7 @@ def build_track_a_zero_leakage_index(
         shield_certification=cert,
     )
     if out_p is not None:
-        atomic_write_json_with_sha256(out_p, payload)
+        write_json_with_sha256(out_p, payload)
     return payload
 
 
@@ -1364,7 +1365,7 @@ def build_track_b_open_comparable_index(
         shield_certification=cert,
     )
     if out_p is not None:
-        atomic_write_json_with_sha256(out_p, payload)
+        write_json_with_sha256(out_p, payload)
     return payload
 
 
@@ -2601,7 +2602,7 @@ def build_wsd_bifurcation_plan(
         track_b_branch_tokens=tb_branch_tokens,
     )
     if output_path is not None:
-        atomic_write_json_with_sha256(Path(output_path), plan.to_dict())
+        write_json_with_sha256(Path(output_path), plan.to_dict())
     return plan
 
 
@@ -2680,7 +2681,7 @@ def save_atomic_wsd_bifurcation_fork_checkpoint(
         "track_b_entry_cursor": eff_b_cursor.to_dict(),
     }
     assert_no_forbidden_infra_strings(fork_manifest, label="ckpt_wsd_bifurcation_fork_manifest")
-    atomic_write_json_with_sha256(manifest_path, fork_manifest)
+    write_json_with_sha256(manifest_path, fork_manifest)
     return fork_manifest
 
 

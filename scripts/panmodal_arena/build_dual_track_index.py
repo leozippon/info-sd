@@ -51,7 +51,8 @@ from src.infosd.panmodal_arena.megacorpus import (  # noqa: E402
     assert_safe_storage_mount,
     enforce_cpu_only_worker_limits,
 )
-from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256, sha256_file  # noqa: E402
+from src.infosd.core.io import write_json_with_sha256  # noqa: E402
+from src.infosd.supply_demand.corpus import sha256_file  # noqa: E402
 from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings  # noqa: E402
 
 
@@ -289,7 +290,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
         ta_comp.update(ta_fam_counts)
         ta_doc["composition"] = ta_comp
         ta_doc["n_distinct_annotated_families"] = ta_fam_counts["n_distinct_annotated_families"]
-        atomic_write_json_with_sha256(ta_path, ta_doc)
+        write_json_with_sha256(ta_path, ta_doc)
         track_a_idx_obj = DualTrackCorpusIndex.load(ta_path, megacorpus_root=root)
         summary["tracks"][TRACK_A_ID] = {
             "index_file": ta_path.name,
@@ -329,7 +330,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
         tb_comp.update(tb_fam_counts)
         tb_doc["composition"] = tb_comp
         tb_doc["n_distinct_annotated_families"] = tb_fam_counts["n_distinct_annotated_families"]
-        atomic_write_json_with_sha256(tb_path, tb_doc)
+        write_json_with_sha256(tb_path, tb_doc)
         track_b_idx_obj = DualTrackCorpusIndex.load(tb_path, megacorpus_root=root)
         summary["tracks"][TRACK_B_ID] = {
             "index_file": tb_path.name,

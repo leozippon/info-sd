@@ -79,10 +79,10 @@ from src.infosd.panmodal_arena.megacorpus import (  # noqa: E402
     write_sequence_megacorpus_shard,
     write_struct3d_megacorpus_shard,
 )
+from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 from src.infosd.supply_demand.corpus import (  # noqa: E402
     AnnotatedSequence,
     BUNDLE_SCHEMA,
-    atomic_write_json_with_sha256,
     seq_sha256,
     sha256_file,
 )
@@ -128,7 +128,7 @@ def _stamp_complement_track(shard_dir: Path) -> None:
     m_path = shard_dir / "shard_manifest.json"
     doc = json.loads(m_path.read_text(encoding="utf-8"))
     doc["corpus_track"] = CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT
-    atomic_write_json_with_sha256(m_path, doc)
+    write_json_with_sha256(m_path, doc)
 
 
 # --------------------------------------------------------------------------- #
@@ -674,7 +674,7 @@ def test_open_comparable_complement_streaming_rejects_l1_exact_and_admits_homolo
             )
         ],
     )
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         s34_dir / "bundle_manifest.json",
         {"schema": BUNDLE_SCHEMA, "unseen_fold_topologies": ["9.90.90"], "benchmarks": {}},
     )
@@ -702,7 +702,7 @@ def test_open_comparable_complement_streaming_rejects_l1_exact_and_admits_homolo
         res_mask=np.ones(len(unseen_fold_test_seq), dtype=np.bool_),
         sequence=np.asarray(unseen_fold_test_seq),
     )
-    atomic_write_json_with_sha256(
+    write_json_with_sha256(
         wt_dir / "manifest.json",
         {
             "schema": "wt_backbones_3d_manifest_v1",
@@ -1130,7 +1130,7 @@ def test_shield_extension_gates_legacy_shards_on_delta_screen_or_layer1_certific
 
     stale = json.loads((receipts / SEQ_BASE_DIRNAME / "seq_legacy.json").read_text(encoding="utf-8"))
     stale["manifest_sha256"] = "0" * 64
-    atomic_write_json_with_sha256(receipts / SEQ_BASE_DIRNAME / "seq_legacy.json", stale)
+    write_json_with_sha256(receipts / SEQ_BASE_DIRNAME / "seq_legacy.json", stale)
     with pytest.raises(RuntimeError, match="does not match"):
         build_track_a_zero_leakage_index(root, shield_dir=new_shield)
 
