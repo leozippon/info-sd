@@ -12,6 +12,9 @@ Implements a pre-registered blind-prediction experiment (1) and a direct measure
          log-linear in M) with seed-bootstrap prediction intervals; and the verbatim decision rule.
        - Blind phase: M in {4096, 8192}; queues are built only from a frozen file committed in Git HEAD
          and workers verify the shipped frozen file against the queue's SHA-256 (no Git needed).
+       - Common-core holdout (supplementary, outside the registered evaluation): the final weights of a run
+         are also scored on the unseen-homolog split of M = 512, whose superfamilies every tier contains,
+         so that curves of different M are compared on one test set.
   2. Supply Data Collapse — fixed natural corpus (M = 1024), two training configurations on one corpus:
        - Config A (config_a_dense_attnres_mlm15, the reference) and Config B (config_b_engram2x_mlm15), each
          built by one constructor for natural and random data.
@@ -153,6 +156,9 @@ DEMAND_BLIND_RECEIPT_SCHEMA: str = "infosd_demand_blind_validation_receipt"
 RANDOM_SUPPLY_CALIBRATION_SCHEMA: str = "infosd_random_supply_calibration"
 
 SUPPLY_COLLAPSE_RECEIPT_SCHEMA: str = "infosd_supply_collapse_validation_receipt"
+COMMON_CORE_HOLDOUT_RECEIPT_SCHEMA: str = "infosd_common_core_holdout_receipt"
+COMMON_CORE_ANALYSIS_SCHEMA: str = "infosd_common_core_holdout_analysis"
+COMMON_CORE_HOLDOUT_DIRNAME: str = "common_core_holdout"
 DEMAND_FREEZE_DIAGNOSTIC_SCHEMA: str = "infosd_demand_freeze_diagnostic"
 
 # Frozen files written by this protocol carry this tag; files from the superseded Hill-fit freeze do not.
@@ -239,6 +245,17 @@ DESIGN_GLOBAL_FIELDS: tuple[str, ...] = (
 DEMAND_CALIBRATION_M_TIERS: tuple[int, ...] = (512, 1024, 2048)
 DEMAND_BLIND_M_TIERS: tuple[int, ...] = (4096, 8192)
 DEMAND_ALL_M_TIERS: tuple[int, ...] = (512, 1024, 2048, 4096, 8192)
+# Common-core holdout: the unseen-homolog split of the smallest tier, and the readout metrics compared on it
+COMMON_CORE_M: int = min(DEMAND_CALIBRATION_M_TIERS)
+COMMON_CORE_METRICS: tuple[str, ...] = (
+    "T_F_star",
+    "L_F_cal",
+    "L_H",
+    "L_H_cal",
+    "L_T_cal",
+    "delta_h_shared_cal",
+    "delta_h_family",
+)
 EXP1_CALIBRATION_M_TIERS: tuple[int, ...] = DEMAND_CALIBRATION_M_TIERS
 EXP1_BLIND_M_TIERS: tuple[int, ...] = DEMAND_BLIND_M_TIERS
 EXP1_ALL_M_TIERS: tuple[int, ...] = DEMAND_ALL_M_TIERS
@@ -3254,6 +3271,48 @@ def enforce_prospective_phase_and_blind_gate(
     )
 
 
+def _build_natural_run_model(
+    run_spec: ProspectiveRunSpec,
+    train_store: PackedSequenceStore,
+    *,
+    tokenizer: NaturalProteinTokenizer | None,
+    device: torch.device,
+) -> tuple[nn.Module, Any, dict[str, Any]]:
+    """The model of one natural-data run as its training builds it (the caller seeds the initialization)."""
+    return build_prospective_config_model(
+        run_spec.config_id,
+        run_spec.scale_id,
+        target_p_total=run_spec.target_p_total,
+        max_seq_len=max(int(run_spec.max_seq_len), int(train_store.lengths.max()) + 16),
+        device=device,
+        bpe_vocab_size=tokenizer.output_vocab_size if tokenizer is not None else run_spec.bpe_vocab_size,
+    )
+
+
+def _registered_run_readout(
+    run_spec: ProspectiveRunSpec,
+    model: nn.Module,
+    stores: Mapping[str, PackedSequenceStore],
+    *,
+    tokenizer: NaturalProteinTokenizer | None,
+    ctx: DistributedContext,
+) -> dict[str, Any]:
+    """The registered held-out readout of one natural-data run: the evaluation its receipt reports."""
+    return evaluate_unified_three_tier_readout(
+        model,
+        eval_train_store=stores["eval_train"],
+        unseen_homolog_store=stores["unseen_homolog"],
+        unseen_fold_store=stores["unseen_fold"],
+        tokenizer=tokenizer,
+        batch_size=max(8, int(run_spec.batch_size)),
+        precision=run_spec.precision,
+        n_draws=int(run_spec.eval_draws),
+        eval_seed=20261209,
+        rank=ctx.rank,
+        world_size=ctx.world_size,
+    )
+
+
 def execute_prospective_run(
     run_spec: ProspectiveRunSpec,
     out_dir: Path | str,
@@ -3333,13 +3392,8 @@ def execute_prospective_run(
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    backbone, arch_spec, arch_meta = build_prospective_config_model(
-        run_spec.config_id,
-        run_spec.scale_id,
-        target_p_total=run_spec.target_p_total,
-        max_seq_len=max(int(run_spec.max_seq_len), int(train_aa_store.lengths.max()) + 16),
-        device=ctx.device,
-        bpe_vocab_size=tokenizer.output_vocab_size if tokenizer is not None else run_spec.bpe_vocab_size,
+    backbone, arch_spec, arch_meta = _build_natural_run_model(
+        run_spec, train_aa_store, tokenizer=tokenizer, device=ctx.device
     )
     param_counts = count_prospective_parameters(backbone)
 
@@ -3665,19 +3719,7 @@ def execute_prospective_run(
 
     # Save final checkpoint and run unified 15% single-residue AA20 calibrated 3-tier readout
     _save_latest_ckpt(cur_epoch, 0)
-    three_tier = evaluate_unified_three_tier_readout(
-        backbone,
-        eval_train_store=stores["eval_train"],
-        unseen_homolog_store=stores["unseen_homolog"],
-        unseen_fold_store=stores["unseen_fold"],
-        tokenizer=tokenizer,
-        batch_size=max(8, micro_bs),
-        precision=run_spec.precision,
-        n_draws=int(run_spec.eval_draws),
-        eval_seed=20261209,
-        rank=ctx.rank,
-        world_size=ctx.world_size,
-    )
+    three_tier = _registered_run_readout(run_spec, backbone, stores, tokenizer=tokenizer, ctx=ctx)
 
     total_wall_sec = float(elapsed_prev_sec + (time.perf_counter() - t_start))
     d_realized_dataset = int(train_aa_store.total_tokens)
@@ -3745,8 +3787,14 @@ def run_prospective_worker_queue(
     checkpoint_interval_sec: float = 300.0,
     heartbeat_interval_sec: float = 30.0,
     install_signal_handlers: bool = True,
+    common_core_m: int | None = None,
+    registered_runs_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Claim and execute pending `ProspectiveRunSpec` items under strict `--allow-phase` & blind gate."""
+    """Claim and execute pending `ProspectiveRunSpec` items under strict `--allow-phase` & blind gate.
+
+    With `common_core_m`, a run is finished only once `evaluate_common_core_holdout` has also scored its
+    final weights (under the run's lease, right after training, or on a later pass from the kept weights).
+    """
     q_path = Path(queue_json).resolve()
     q_doc = json.loads(q_path.read_text(encoding="utf-8"))
     raw_specs = list(q_doc.get("specs", []))
@@ -3763,9 +3811,12 @@ def run_prospective_worker_queue(
             code_root=code_root,
         )
 
+    runs_dir = out_root / "runs"
+    if registered_runs_dir is not None and Path(registered_runs_dir).resolve() == runs_dir:
+        raise ValueError(f"Retrained runs need an output directory of their own, not the registered receipts' {out_root}")
+
     ctx = setup_distributed(device=device)
     bundle = ProspectiveNaturalBundle(bundle_dir)
-    runs_dir = out_root / "runs"
     lease_mgr = SharedLeaseManager(out_root / "leases") if ctx.rank == 0 else None
 
     completed_ids: list[str] = []
@@ -3775,7 +3826,9 @@ def run_prospective_worker_queue(
     for sp in specs:
         if max_runs is not None and n_executed >= int(max_runs):
             break
-        if is_prospective_run_completed(runs_dir, sp.run_id):
+        if is_prospective_run_completed(runs_dir, sp.run_id) and (
+            common_core_m is None or common_core_receipt_path(out_root, sp.run_id).is_file()
+        ):
             skipped_ids.append(sp.run_id)
             continue
 
@@ -3816,6 +3869,17 @@ def run_prospective_worker_queue(
                     "preempted_run_id": sp.run_id,
                     "completed_run_ids": completed_ids,
                 }
+            if common_core_m is not None:
+                if lease_mgr is not None and lease is not None:
+                    lease_mgr.heartbeat(lease)
+                evaluate_common_core_holdout(
+                    sp.run_id,
+                    out_root,
+                    bundle=bundle,
+                    core_m=common_core_m,
+                    registered_runs_dir=registered_runs_dir,
+                    device=ctx.device,
+                )
             completed_ids.append(sp.run_id)
         finally:
             if ctx.rank == 0 and lease is not None and lease.path.is_file():
@@ -6375,6 +6439,435 @@ def evaluate_supply_collapse(
     return receipt
 
 
+# --------------------------------------------------------------------------- #
+# 7. Common-Core Holdout of the Demand Diversity Matrix (supplementary, inference only)
+# --------------------------------------------------------------------------- #
+
+
+class NotFinalCheckpointError(RuntimeError):
+    """The kept weights of a run are not the state its receipt was evaluated from."""
+
+
+def common_core_receipt_path(out_dir: Path | str, run_id: str) -> Path:
+    return Path(out_dir).resolve() / COMMON_CORE_HOLDOUT_DIRNAME / f"{run_id}.json"
+
+
+def evaluate_common_core_holdout(
+    run_id: str,
+    out_dir: Path | str,
+    *,
+    bundle: ProspectiveNaturalBundle,
+    core_m: int = COMMON_CORE_M,
+    registered_runs_dir: Path | str | None = None,
+    device: torch.device | str | None = None,
+) -> dict[str, Any]:
+    """Score the final weights of one finished natural-data run on the common-core holdout (inference only).
+
+    `out_dir` is the worker output directory of the training that produced the weights (`runs/<run_id>.json`,
+    `checkpoints/<run_id>/ckpt_latest.pt`). The model is rebuilt as the run built it and read out twice with
+    the run's registered readout: on the run's own splits, which reproduces the receipt when the weights are
+    the trained ones (the differences are recorded, not gated), and with the unseen-homolog split of tier
+    `core_m` in place of the run's own, so that runs of every M are compared on one test set under the same
+    masking seeds, the same unseen-fold temperature and the same `log2(20)` reference. Weights that are not
+    the final state of the run are refused (`NotFinalCheckpointError`). With `registered_runs_dir`, for a
+    retrained run, the difference of this training's receipt from the registered receipt of the same run id
+    is recorded when that receipt exists. Writes `common_core_holdout/<run_id>.json` under `out_dir`.
+    """
+    out_root = Path(out_dir).resolve()
+    runs_dir = out_root / "runs"
+    if not is_prospective_run_completed(runs_dir, run_id):
+        raise RuntimeError(f"No finished run receipt for {run_id!r} in {runs_dir}")
+    receipt_path = runs_dir / f"{run_id}.json"
+    run_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    run_spec = ProspectiveRunSpec.from_dict(run_receipt["run_spec"])
+    if is_bpe_config(run_spec.config_id):
+        raise RuntimeError(f"The common-core evaluation covers residue-vocabulary configurations, not {run_spec.config_id!r}")
+
+    # The final checkpoint is the only one that has seen every token the receipt reports
+    ckpt_path = out_root / "checkpoints" / run_id / "ckpt_latest.pt"
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    expected = {
+        "run_id": run_id,
+        "config_sha256": str(run_receipt["provenance"]["config_sha256"]),
+        "realized_tokens_seen": int(run_receipt["realized_tokens_seen"]),
+    }
+    found = {key: ckpt.get(key) for key in expected}
+    if found != expected:
+        raise NotFinalCheckpointError(
+            f"{ckpt_path} is not the final state of run {run_id!r}: the checkpoint records {found}, the receipt {expected}"
+        )
+
+    ctx: DistributedContext = setup_distributed(device=device)
+    stores = bundle.load_tier_stores(run_spec.m_superfamilies, eval_max_sequences=run_spec.eval_max_sequences)
+    backbone, _, _ = _build_natural_run_model(run_spec, stores["train"], tokenizer=None, device=ctx.device)
+    backbone.load_state_dict(ckpt["model_state_dict"], strict=True)
+    own = _registered_run_readout(run_spec, backbone, stores, tokenizer=None, ctx=ctx)
+    if int(run_spec.m_superfamilies) == int(core_m):
+        core = own
+    else:
+        core_holdout = bundle.load_tier_stores(core_m, eval_max_sequences=run_spec.eval_max_sequences)["unseen_homolog"]
+        core = _registered_run_readout(run_spec, backbone, {**stores, "unseen_homolog": core_holdout}, tokenizer=None, ctx=ctx)
+
+    reproduction: dict[str, Any] | None = None
+    if registered_runs_dir is not None:
+        registered_dir = Path(registered_runs_dir).resolve()
+        if is_prospective_run_completed(registered_dir, run_id):
+            registered_path = registered_dir / f"{run_id}.json"
+            registered = json.loads(registered_path.read_text(encoding="utf-8"))
+            reproduction = {
+                "registered_receipt_sha256": sha256_file(registered_path),
+                "retrained_minus_registered": {
+                    key: float(run_receipt[key]) - float(registered[key]) for key in COMMON_CORE_METRICS
+                },
+            }
+    receipt: dict[str, Any] = {
+        "schema": COMMON_CORE_HOLDOUT_RECEIPT_SCHEMA,
+        "evaluated_at_utc": _now_utc(),
+        "run_id": run_id,
+        "experiment": canonicalize_experiment_name(str(run_receipt["experiment"])),
+        "config_id": str(run_receipt["config_id"]),
+        "scale_id": str(run_receipt["scale_id"]),
+        "seed": int(run_receipt["seed"]),
+        "m_superfamilies": int(run_receipt["m_superfamilies"]),
+        "parameter_counts": run_receipt["parameter_counts"],
+        "common_core_m_superfamilies": int(core_m),
+        "run_receipt_sha256": sha256_file(receipt_path),
+        "checkpoint": {
+            "global_step": int(ckpt["global_step"]),
+            "realized_tokens_seen": int(ckpt["realized_tokens_seen"]),
+        },
+        "evaluation_world_size": int(ctx.world_size),
+        "common_core": {
+            **{key: float(core[key]) for key in COMMON_CORE_METRICS},
+            "n_sequences": int(core["splits"]["unseen_homolog"]["n_sequences"]),
+            "total_residues": int(core["splits"]["unseen_homolog"]["total_residues"]),
+        },
+        "own_holdout": {
+            "receipt": {key: float(run_receipt[key]) for key in COMMON_CORE_METRICS},
+            "rescored_minus_receipt": {key: float(own[key]) - float(run_receipt[key]) for key in COMMON_CORE_METRICS},
+        },
+        "reproduction": reproduction,
+    }
+    if ctx.rank == 0:
+        atomic_write_canonical_infosd_json(common_core_receipt_path(out_root, run_id), receipt)
+    if ctx.is_distributed:
+        dist.barrier()
+    return receipt
+
+
+def evaluate_common_core_holdouts(
+    out_dir: Path | str,
+    *,
+    bundle_dir: Path | str,
+    core_m: int = COMMON_CORE_M,
+    registered_runs_dir: Path | str | None = None,
+    run_ids: Sequence[str] | None = None,
+    device: torch.device | str | None = None,
+) -> dict[str, Any]:
+    """`evaluate_common_core_holdout` for the finished runs under `out_dir` (all, or `run_ids`) that lack their
+    common-core receipt. Runs without kept weights and refused checkpoints are listed and do not stop the rest;
+    the status is `refused` when any checkpoint was refused."""
+    out_root = Path(out_dir).resolve()
+    runs_dir = out_root / "runs"
+    bundle = ProspectiveNaturalBundle(bundle_dir)
+    wanted = (
+        [str(rid) for rid in run_ids]
+        if run_ids
+        else sorted(p.stem for p in runs_dir.glob("*.json") if is_prospective_run_completed(runs_dir, p.stem))
+    )
+    evaluated: list[str] = []
+    already_evaluated: list[str] = []
+    without_kept_weights: list[str] = []
+    refused: dict[str, str] = {}
+    for rid in wanted:
+        if common_core_receipt_path(out_root, rid).is_file():
+            already_evaluated.append(rid)
+        elif not (out_root / "checkpoints" / rid / "ckpt_latest.pt").is_file():
+            without_kept_weights.append(rid)
+        else:
+            try:
+                evaluate_common_core_holdout(
+                    rid, out_root, bundle=bundle, core_m=core_m, registered_runs_dir=registered_runs_dir, device=device
+                )
+                evaluated.append(rid)
+            except NotFinalCheckpointError as exc:
+                refused[rid] = str(exc)
+    return {
+        "status": "refused" if refused else "ok",
+        "evaluated": evaluated,
+        "already_evaluated": already_evaluated,
+        "without_kept_weights": without_kept_weights,
+        "refused": refused,
+    }
+
+
+COMMON_CORE_SHIFT_CONVENTION: str = (
+    "y_core(P) = y_M(P e^delta): the curve of M is the reference and the common-core tier's curve is shifted "
+    "onto it, so delta > 0 when M needs more capacity for the same reusable gain. The K_reuse law predicts "
+    "delta = ln[K_reuse(M) / K_reuse(M_core)]; delta = 0 is no capacity shift."
+)
+COMMON_CORE_ALIASING_NOTE: str = (
+    "A capacity shift and a capacity-independent offset (at fixed D a larger M leaves fewer training sequences "
+    "per common-core family) both lower the common-core gain of M. They differ only where the common-core "
+    "tier's curve bends: on a curve that is linear in ln P a shift delta is a constant offset of delta x slope, "
+    "the offset trend is flat under both, and delta_hat absorbs any offset as offset / slope. Read the measured "
+    "trend against the slope the law predicts on the same tiers (computed from the tier means of the "
+    "common-core tier's curve), not against zero."
+)
+
+
+def _load_common_core_receipts(common_core_dirs: Sequence[Path | str]) -> list[dict[str, Any]]:
+    by_run: dict[str, dict[str, Any]] = {}
+    for directory in common_core_dirs:
+        for path in sorted(Path(directory).resolve().glob("*.json")):
+            rec = _require_schema(json.loads(path.read_text(encoding="utf-8")), path, COMMON_CORE_HOLDOUT_RECEIPT_SCHEMA)
+            if str(rec["run_id"]) in by_run:
+                raise RuntimeError(f"More than one common-core receipt for run {rec['run_id']!r} in {list(common_core_dirs)}")
+            by_run[str(rec["run_id"])] = rec
+    return [by_run[rid] for rid in sorted(by_run)]
+
+
+def _fmt_interval(interval: Sequence[float] | None, spec: str) -> str:
+    return f"95% [{interval[0]:{spec}}, {interval[1]:{spec}}]" if interval is not None else "no interval"
+
+
+def _common_core_comparison(
+    m_val: int,
+    core_m: int,
+    cells: Sequence[Mapping[str, Any]],
+    core_cells: Sequence[Mapping[str, Any]],
+    *,
+    law_delta: float,
+    n_bootstrap: int,
+    rng: np.random.Generator,
+) -> dict[str, Any]:
+    """Common-core reusable gain of tier M against the common-core tier: per-capacity offsets, their trend
+    with `ln P`, and the horizontal log-shift, each beside what the K_reuse law predicts."""
+    core_by_tier = {str(c["scale_id"]): c for c in core_cells}
+    pairs = [(c, core_by_tier[str(c["scale_id"])]) for c in cells if str(c["scale_id"]) in core_by_tier]
+    differing = [str(c["scale_id"]) for c, k in pairs if float(c["P_total"]) != float(k["P_total"])]
+    if differing:
+        raise RuntimeError(f"P_total differs between M={m_val} and M={core_m} at capacity tiers {differing}")
+    log_p = np.log(np.asarray([float(c["P_total"]) for c, _ in pairs], dtype=np.float64))
+    vals = [(_cell_observable(c, PRIMARY_OBSERVABLE), _cell_observable(k, PRIMARY_OBSERVABLE)) for c, k in pairs]
+    offsets = np.asarray([float(a.mean() - k.mean()) for a, k in vals], dtype=np.float64)
+    boot = np.stack(
+        [
+            a[rng.integers(0, a.size, size=(int(n_bootstrap), a.size))].mean(axis=1)
+            - k[rng.integers(0, k.size, size=(int(n_bootstrap), k.size))].mean(axis=1)
+            for a, k in vals
+        ],
+        axis=1,
+    ) if pairs else np.empty((int(n_bootstrap), 0))
+
+    # What the law predicts at each tier: the common-core tier's curve read at P e^-delta, minus its value at P
+    core_p, core_vals = _curve_of_cells(core_cells)
+    predicted: list[float | None] = [None] * len(pairs)
+    if core_cells:
+        core_log_p = np.log(np.asarray(core_p, dtype=np.float64))
+        core_iso = isotonic_non_decreasing([float(v.mean()) for v in core_vals])
+        for i, (x, (_, k)) in enumerate(zip(log_p - float(law_delta), vals)):
+            if core_log_p[0] <= x <= core_log_p[-1]:
+                predicted[i] = float(np.interp(x, core_log_p, core_iso) - k.mean())
+
+    def _slope(idx: Sequence[int], values: np.ndarray) -> np.ndarray | None:
+        """Least-squares slope per unit `ln P` over the tiers `idx` of `values[..., tier]`."""
+        if len(idx) < 2:
+            return None
+        x = log_p[list(idx)] - log_p[list(idx)].mean()
+        return values[..., list(idx)] @ (x / float(x @ x))
+
+    all_idx = list(range(len(pairs)))
+    law_idx = [i for i in all_idx if predicted[i] is not None]
+    slope = _slope(all_idx, offsets)
+    slope_boot = _slope(all_idx, boot)
+    law_slope = _slope(law_idx, np.asarray([np.nan if v is None else v for v in predicted], dtype=np.float64))
+    measured_on_law_tiers = _slope(law_idx, offsets)
+    trend = {
+        "slope_per_ln_P": float(slope) if slope is not None else None,
+        "interval95": _pi95(slope_boot) if slope_boot is not None else None,
+        "predicted_by_law": {
+            "scale_ids": [str(pairs[i][0]["scale_id"]) for i in law_idx],
+            "slope_per_ln_P": float(law_slope) if law_slope is not None else None,
+            "measured_slope_on_these_tiers": float(measured_on_law_tiers) if measured_on_law_tiers is not None else None,
+        },
+    }
+
+    ref_p, ref_vals = _curve_of_cells(cells)
+    point = estimate_horizontal_log_shift(ref_p, [float(v.mean()) for v in ref_vals], core_p, [float(v.mean()) for v in core_vals])
+    draws = bootstrap_horizontal_log_shift(cells, core_cells, n_draws=n_bootstrap, rng=rng)
+    resolved = draws[np.isfinite(draws)]
+    d_hat = point["delta_hat"]
+    interval = _pi95(resolved) if d_hat is not None else None
+
+    def _covers(reference: float) -> bool | None:
+        return bool(interval[0] <= reference <= interval[1]) if interval is not None else None
+
+    shift = {
+        **point,
+        "interval95": interval,
+        "n_unresolved_draws": int(draws.size - resolved.size),
+        "admissible_shift_range": admissible_log_shift_range(ref_p, core_p) if len(ref_p) >= 2 and core_p else None,
+        "predicted_by_law": float(law_delta),
+        "interval_covers": {"law": _covers(float(law_delta)), "no_shift": _covers(0.0)},
+    }
+    mean_offset = float(offsets.mean()) if pairs else None
+    single_seed = [str(c["scale_id"]) for (c, k), (a, b) in zip(pairs, vals) if min(a.size, b.size) < 2]
+
+    head = f"M={m_val} against M={core_m} on the common-core holdout"
+    if not pairs:
+        reading = f"{head}: no capacity tier has receipts for both."
+    else:
+        reading = f"{head}: reusable gain differs by {mean_offset:+.4f} bits/res on average over {len(pairs)} tiers"
+        if slope is not None:
+            lo_hi = trend["interval95"]
+            if lo_hi[0] <= 0.0 <= lo_hi[1]:
+                words = "no resolved change with capacity"
+            else:
+                words = ("shrinking" if float(slope) * mean_offset < 0.0 else "growing") + " in magnitude towards large P"
+            reading += f"; the difference changes by {float(slope):+.4f} per unit ln P ({_fmt_interval(lo_hi, '+.4f')}), {words}"
+            if law_slope is not None:
+                reading += (
+                    f" (the K_reuse law predicts {float(law_slope):+.4f} over the {len(law_idx)} tiers it covers, "
+                    f"measured there {float(measured_on_law_tiers):+.4f})"
+                )
+        if d_hat is not None:
+            reading += f". Horizontal shift delta_hat = {d_hat:+.3f} ({_fmt_interval(interval, '+.3f')})"
+        else:
+            reading += f". Horizontal shift unresolved ({point['reason']})"
+        reading += f" against {float(law_delta):+.3f} from the K_reuse law and 0 for no capacity shift."
+        if single_seed:
+            reading += f" {len(single_seed)} tiers have a single seed in one of the two cells, so the intervals understate the noise."
+    return {
+        "m_superfamilies": int(m_val),
+        "reading": reading,
+        "tiers": [
+            {
+                "scale_id": str(c["scale_id"]),
+                "P_total": float(c["P_total"]),
+                "n_seeds": {"m": int(a.size), "common_core_m": int(k_vals.size)},
+                "offset_bits_per_res": float(offsets[i]),
+                "interval95": _pi95(boot[:, i]),
+                "offset_predicted_by_law": predicted[i],
+            }
+            for i, ((c, _), (a, k_vals)) in enumerate(zip(pairs, vals))
+        ],
+        "single_seed_tiers": single_seed,
+        "mean_offset": {
+            "offset_bits_per_res": mean_offset,
+            "interval95": _pi95(boot.mean(axis=1)) if pairs else None,
+        },
+        "offset_trend": trend,
+        "shift": shift,
+    }
+
+
+def analyze_common_core_holdout(
+    common_core_dirs: Sequence[Path | str],
+    output_json: Path | str,
+    *,
+    frozen_demand_json: Path | str | None = None,
+    n_bootstrap: int = DEFAULT_BOOTSTRAP_DRAWS,
+    bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
+) -> dict[str, Any]:
+    """Compare the demand matrix across M on the common-core holdout, from whatever receipts exist.
+
+    Per M other than the common-core tier: the offset of the common-core reusable gain at every capacity tier
+    with seed-bootstrap intervals, the least-squares trend of that offset with `ln P`, and the horizontal
+    log-shift between the two curves (`estimate_horizontal_log_shift`), each beside the prediction of the
+    published `K_reuse(M)` law recorded in the committed demand predictions. The trend separates a capacity
+    shift from a capacity-independent offset only where the common-core tier's curve bends
+    (`COMMON_CORE_ALIASING_NOTE`). A supplementary measurement with no gate and no verdict: it reads the
+    frozen demand file for the law and the run ids of the registered design (receipts of other runs, such as
+    the excluded ones, are listed and left out) and does not enter the registered demand evaluation.
+    """
+    demand_path = Path(frozen_demand_json) if frozen_demand_json is not None else CODE_ROOT / FROZEN_DEMAND_REL_PATH
+    demand = _require_schema(json.loads(demand_path.read_text(encoding="utf-8")), demand_path, FROZEN_DEMAND_PREDICTION_SCHEMA)
+    prior, design = demand["published_prior"], demand["blind_design"]
+    registered = {str(rid) for cells in demand["calibration_cells"].values() for c in cells for rid in c["run_ids"]} | {
+        _demand_blind_run_id(int(m), t, sd) for m in design["m_tiers"] for t in design["tiers"] for sd in design["seeds_by_tier"][t]
+    }
+    found = _load_common_core_receipts(common_core_dirs)
+    receipts = [r for r in found if str(r["run_id"]) in registered]
+    if not receipts:
+        raise RuntimeError(f"No common-core receipts of the registered design in {[str(d) for d in common_core_dirs]}")
+    core_ms = sorted({int(r["common_core_m_superfamilies"]) for r in receipts})
+    if len(core_ms) != 1:
+        raise RuntimeError(f"Common-core receipts were scored on more than one holdout tier: {core_ms}")
+    core_m = core_ms[0]
+    cells_by_m = _cells_from_receipts(
+        [
+            {
+                **{key: rec[key] for key in ("run_id", "m_superfamilies", "scale_id", "seed", "parameter_counts")},
+                "delta_h_shared_cal": rec["common_core"]["delta_h_shared_cal"],
+                "delta_h_family": rec["common_core"]["delta_h_family"],
+            }
+            for rec in receipts
+        ]
+    )
+    other_m = sorted(m for m in cells_by_m if m != core_m)
+    law = {m: float(d) for m, d in zip(other_m, _prior_log_k_reuse(prior, other_m) - _prior_log_k_reuse(prior, [core_m]))}
+    by_m = {
+        str(m): _common_core_comparison(
+            m,
+            core_m,
+            cells_by_m[m],
+            cells_by_m.get(core_m, []),
+            law_delta=law[m],
+            n_bootstrap=n_bootstrap,
+            rng=np.random.default_rng([int(bootstrap_seed), int(m)]),
+        )
+        for m in other_m
+    }
+    reproduced = [r["reproduction"] for r in receipts if r["reproduction"] is not None]
+    analysis: dict[str, Any] = {
+        "schema": COMMON_CORE_ANALYSIS_SCHEMA,
+        "experiment": EXPERIMENT_DEMAND_MATRIX,
+        "analyzed_at_utc": _now_utc(),
+        "analyzed_at_git_commit": resolve_git_head_commit(CODE_ROOT),
+        "config_id": str(design["global"]["config_id"]),
+        "common_core_m_superfamilies": core_m,
+        "observable": PRIMARY_OBSERVABLE,
+        "shift_convention": COMMON_CORE_SHIFT_CONVENTION,
+        "aliasing_note": COMMON_CORE_ALIASING_NOTE,
+        "reading": [by_m[str(m)]["reading"] for m in other_m],
+        "K_reuse_law": {
+            "frozen_demand_sha256": sha256_file(demand_path),
+            **{key: float(prior[key]) for key in ("K_shared_bits", "A_bits", "alpha")},
+            "log_shift_by_m": {str(m): law[m] for m in other_m},
+        },
+        "by_m": by_m,
+        "bootstrap": {
+            "n_draws": int(n_bootstrap),
+            "rng_seed": int(bootstrap_seed),
+            "method": (
+                "resample seeds with replacement within each (M, capacity tier) cell; percentile intervals, which "
+                "with three seeds per cell are narrower than their nominal 95% level"
+            ),
+        },
+        "n_runs_by_m": {str(m): sum(len(c["seeds"]) for c in cells_by_m[m]) for m in sorted(cells_by_m)},
+        "outside_registered_design": sorted(str(r["run_id"]) for r in found if str(r["run_id"]) not in registered),
+        "cells": {str(m): cells_by_m[m] for m in sorted(cells_by_m)},
+        "reload_check": {
+            "n_runs": len(receipts),
+            "max_abs_rescored_minus_receipt": {
+                key: max(abs(float(r["own_holdout"]["rescored_minus_receipt"][key])) for r in receipts)
+                for key in COMMON_CORE_METRICS
+            },
+        },
+        "reproduction": {
+            "n_retrained_runs_with_registered_receipt": len(reproduced),
+            "max_abs_retrained_minus_registered": (
+                {key: max(abs(float(r["retrained_minus_registered"][key])) for r in reproduced) for key in COMMON_CORE_METRICS}
+                if reproduced
+                else None
+            ),
+        },
+    }
+    atomic_write_canonical_infosd_json(Path(output_json).resolve(), analysis)
+    return analysis
+
+
 __all__ = [
     "ACCEPTED_BUNDLE_SCHEMAS",
     "ACCEPTED_FROZEN_DEMAND_SCHEMAS",
@@ -6383,6 +6876,10 @@ __all__ = [
     "ALL_PROSPECTIVE_CONFIG_IDS",
     "BUNDLE_SCHEMA",
     "CANONICAL_PHASES",
+    "COMMON_CORE_ANALYSIS_SCHEMA",
+    "COMMON_CORE_HOLDOUT_DIRNAME",
+    "COMMON_CORE_HOLDOUT_RECEIPT_SCHEMA",
+    "COMMON_CORE_M",
     "CONFIG_A_ID",
     "CONFIG_B_ID",
     "CONFIG_C_MLM15_ID",
@@ -6434,7 +6931,9 @@ __all__ = [
     "ProspectiveNaturalBundle",
     "ProspectiveRunSpec",
     "ProspectiveSequenceModel",
+    "NotFinalCheckpointError",
     "admissible_log_shift_range",
+    "analyze_common_core_holdout",
     "atomic_write_canonical_infosd_json",
     "bootstrap_horizontal_log_shift",
     "bootstrap_threshold_capacities",
@@ -6449,11 +6948,14 @@ __all__ = [
     "classify_demand_verdict",
     "collect_aa20_split_masked_logits",
     "collect_bpe_split_unified_aa20_logits",
+    "common_core_receipt_path",
     "compute_bpe_single_residue_20aa_logprobs",
     "count_prospective_parameters",
     "deterministic_residue_15pct_mask",
     "enforce_prospective_phase_and_blind_gate",
     "estimate_horizontal_log_shift",
+    "evaluate_common_core_holdout",
+    "evaluate_common_core_holdouts",
     "evaluate_demand_blind",
     "evaluate_logits_at_fixed_temperature",
     "evaluate_supply_collapse",

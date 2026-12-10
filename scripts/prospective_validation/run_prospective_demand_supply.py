@@ -8,6 +8,10 @@ Subcommands (legacy `build-exp1-bundles` / `queue-exp1-stage1` aliases remain ac
     - freeze-demand-predictions   (hub; calibration design from --queue-json; writes configs/...; --diagnostic for dry runs)
     - queue-demand-blind          (hub; refuses unless the frozen file is committed and clean in Git HEAD)
     - evaluate-demand-blind       (hub; applies the frozen decision rule)
+    - evaluate-common-core-holdout (supplementary, inference only: scores the kept final weights of finished runs on
+                                   the unseen-homolog split of M = 512 with each run's registered readout)
+    - analyze-common-core-holdout (supplementary: offsets, their trend with ln P and the horizontal shift of every M
+                                   against M = 512 on that holdout, beside the K_reuse law; no gate)
 
   Supply Data Collapse (Config B against the reference Config A on one natural corpus):
     - calibrate-random-supply     (c_j(E) trajectory against H_ref = min(unigram, calibrated held-out); keeps the
@@ -20,7 +24,8 @@ Subcommands (legacy `build-exp1-bundles` / `queue-exp1-stage1` aliases remain ac
 
   Shared Multi-GPU DDP / Spot-Safe Worker:
     - run-worker --allow-phase {calibration,blind,measurement,...}
-      (blind specs verify that the frozen file shipped under --repo-root hashes to the queue's SHA-256; no Git needed)
+      (blind specs verify that the frozen file shipped under --repo-root hashes to the queue's SHA-256; no Git needed;
+       --common-core-m 512 also scores every run on the common-core holdout right after it finishes)
 """
 from __future__ import annotations
 
@@ -38,6 +43,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.infosd.prospective_validation.demand_supply_matrix import (  # noqa: E402
     ALLOWED_PHASES,
+    COMMON_CORE_M,
     DEFAULT_BOOTSTRAP_DRAWS,
     DEFAULT_BOOTSTRAP_SEED,
     DEFAULT_D_RAND_TOKENS,
@@ -53,8 +59,10 @@ from src.infosd.prospective_validation.demand_supply_matrix import (  # noqa: E4
     SUPPLY_CALIBRATION_SCALE_ID,
     SUPPLY_CONFIG_IDS,
     SUPPLY_POOL_TOKENS_PER_PARAM,
+    analyze_common_core_holdout,
     build_fixed_d_demand_bundles,
     calibrate_pure_random_supply,
+    evaluate_common_core_holdouts,
     evaluate_demand_blind,
     evaluate_supply_collapse,
     freeze_demand_predictions,
@@ -348,7 +356,51 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_es.add_argument("--n-bootstrap", type=int, default=DEFAULT_BOOTSTRAP_DRAWS)
     p_es.add_argument("--seed", type=int, default=DEFAULT_BOOTSTRAP_SEED, help="Bootstrap RNG seed.")
 
-    # 9. run-worker
+    # 9. evaluate-common-core-holdout
+    p_cc = sub.add_parser(
+        "evaluate-common-core-holdout",
+        help="Score the kept final weights of finished runs on the common-core holdout (inference only).",
+    )
+    p_cc.add_argument(
+        "--out-dir",
+        type=Path,
+        required=True,
+        help="Worker output directory with runs/ and checkpoints/; receipts go to its common_core_holdout/.",
+    )
+    p_cc.add_argument("--bundle-dir", type=Path, required=True)
+    p_cc.add_argument("--core-m", type=int, default=COMMON_CORE_M, help="Tier whose unseen-homolog split is the holdout.")
+    p_cc.add_argument(
+        "--registered-runs-dir",
+        type=Path,
+        default=None,
+        help="For retrained runs: registered receipts of the same run ids, to record the retraining deviation.",
+    )
+    p_cc.add_argument(
+        "--run-id",
+        action="append",
+        default=[],
+        help="Evaluate only this run (repeatable). Default: every finished run that lacks its common-core receipt.",
+    )
+    p_cc.add_argument("--device", type=str, default=None)
+
+    # 10. analyze-common-core-holdout
+    p_ca = sub.add_parser(
+        "analyze-common-core-holdout",
+        help="Compare every M against the common-core tier on the common-core holdout, from whatever receipts exist.",
+    )
+    p_ca.add_argument(
+        "--common-core-dir",
+        type=Path,
+        action="append",
+        required=True,
+        help="A common_core_holdout/ directory of receipts (repeatable).",
+    )
+    p_ca.add_argument("--output-json", type=Path, required=True)
+    p_ca.add_argument("--frozen-demand-json", type=Path, default=None, help="Source of the published K_reuse law.")
+    p_ca.add_argument("--n-bootstrap", type=int, default=DEFAULT_BOOTSTRAP_DRAWS)
+    p_ca.add_argument("--seed", type=int, default=DEFAULT_BOOTSTRAP_SEED, help="Bootstrap RNG seed.")
+
+    # 11. run-worker
     p_wk = sub.add_parser(
         "run-worker",
         help="Execute queued prospective runs under multi-GPU torchrun DDP + Spot resume + blind gate.",
@@ -373,6 +425,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_wk.add_argument("--no-resume", action="store_true")
     p_wk.add_argument("--checkpoint-interval-sec", type=float, default=300.0)
     p_wk.add_argument("--heartbeat-interval-sec", type=float, default=30.0)
+    p_wk.add_argument(
+        "--common-core-m",
+        type=int,
+        default=None,
+        help="Also score each run's final weights on the unseen-homolog split of this tier (retraining workers: 512).",
+    )
+    p_wk.add_argument(
+        "--registered-runs-dir",
+        type=Path,
+        default=None,
+        help="With --common-core-m: registered receipts of the same run ids, to record the retraining deviation.",
+    )
 
     return parser
 
@@ -542,6 +606,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({k: res[k] for k in ("reading", "prediction", "shift")}, indent=2))
             return 0
 
+        if cmd == "evaluate-common-core-holdout":
+            res = evaluate_common_core_holdouts(
+                args.out_dir,
+                bundle_dir=args.bundle_dir,
+                core_m=args.core_m,
+                registered_runs_dir=args.registered_runs_dir,
+                run_ids=args.run_id,
+                device=args.device,
+            )
+            if not (dist.is_available() and dist.is_initialized() and dist.get_rank() != 0):
+                print(json.dumps(res, indent=2))
+            return 1 if res["refused"] else 0
+
+        if cmd == "analyze-common-core-holdout":
+            res = analyze_common_core_holdout(
+                args.common_core_dir,
+                args.output_json,
+                frozen_demand_json=args.frozen_demand_json,
+                n_bootstrap=args.n_bootstrap,
+                bootstrap_seed=args.seed,
+            )
+            print(json.dumps({key: res[key] for key in ("reading", "n_runs_by_m", "outside_registered_design", "reload_check", "reproduction")}, indent=2))
+            return 0
+
         if cmd == "run-worker":
             res = run_prospective_worker_queue(
                 args.queue_json,
@@ -555,6 +643,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 checkpoint_interval_sec=args.checkpoint_interval_sec,
                 heartbeat_interval_sec=args.heartbeat_interval_sec,
                 install_signal_handlers=True,
+                common_core_m=args.common_core_m,
+                registered_runs_dir=args.registered_runs_dir,
             )
             if not (dist.is_available() and dist.is_initialized() and dist.get_rank() != 0):
                 print(json.dumps(res, indent=2))
