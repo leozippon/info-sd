@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+import time
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -75,3 +76,39 @@ def test_milestone_checkpoint_is_uploaded_once_and_verified_by_digest(tmp_path: 
     assert hub.files[remote] == ckpt.read_bytes() and hub.ckpt_uploads == 2  # re-sent once after the mismatch
     log = [json.loads(line) for line in (tmp_path / "logs" / "milestone_uploads.jsonl").read_text().splitlines()]
     assert [r["verified"] for r in log] == [False, True]
+
+
+def test_ingest_sidecar_gets_worker_count_cpu_list_and_job_name(tmp_path: Path) -> None:
+    received = tmp_path / "received_args"
+
+    class _Hub:
+        def read_bytes(self, rel: str, timeout: float = 60.0) -> bytes:
+            assert rel == boot_flagship.INGEST_SIDECAR_REL and timeout == boot_flagship.INGEST_SIDECAR_FETCH_LIMIT_SEC
+            return f'echo "$@" > {received}.part && mv {received}.part {received}\n'.encode()
+
+    boot_flagship.start_ingest_sidecar(_Hub(), "infosd-capacity-pilot-base")
+    deadline = time.monotonic() + 10.0
+    while not received.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert received.read_text().split() == [*boot_flagship.INGEST_SIDECAR_ARGS, "infosd-capacity-pilot-base"]
+
+
+def test_ingest_sidecar_never_fails_or_delays_the_boot(monkeypatch) -> None:
+    class _Missing:
+        def read_bytes(self, rel: str, timeout: float = 60.0) -> None:
+            return None
+
+    class _Broken:
+        def read_bytes(self, rel: str, timeout: float = 60.0) -> bytes:
+            raise OSError("hub unreachable")
+
+    class _Hanging:
+        def read_bytes(self, rel: str, timeout: float = 60.0) -> bytes:
+            time.sleep(5.0)
+            return b"exit 1\n"
+
+    monkeypatch.setattr(boot_flagship, "INGEST_SIDECAR_FETCH_LIMIT_SEC", 0.2)
+    t0 = time.monotonic()
+    for hub in (_Missing(), _Broken(), _Hanging()):
+        boot_flagship.start_ingest_sidecar(hub, "infosd-flagship-shakedown")
+    assert time.monotonic() - t0 < 2.0

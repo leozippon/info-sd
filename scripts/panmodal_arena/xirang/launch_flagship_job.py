@@ -48,7 +48,7 @@ NODE_SHAPES = {
 ACTIVE_STATES = ("Running", "Queuing", "Pending", "Starting")
 BOOTSTRAP = (
     "import os,shutil,sys,tarfile,urllib.request as u;e=os.environ;"
-    "e.update(INFOSD_HUB_URL={url!r},INFOSD_HUB_TOKEN={token!r},INFOSD_LAUNCH_SPEC={spec!r});"
+    "e.update(INFOSD_HUB_URL={url!r},INFOSD_HUB_TOKEN={token!r},INFOSD_LAUNCH_SPEC={spec!r},INFOSD_JOB_NAME={name!r});"
     "r='/dev/shm/infosd_flagship';shutil.rmtree(r,True);d=r+'/repo';os.makedirs(d);"
     "q=u.Request(e['INFOSD_HUB_URL']+'/file/'+{bundle!r},headers={{'X-Arena-Token':e['INFOSD_HUB_TOKEN']}});"
     "tarfile.open(fileobj=u.urlopen(q,timeout=900),mode='r|').extractall(d);"
@@ -140,7 +140,7 @@ def submit_job(*, name: str, spec_path: Path, bundle: str, hub: tuple[str, str],
     for value in (url, token, spec_rel, bundle, name):
         if not SAFE_VALUE.match(value):
             raise SystemExit("refusing to render a start command from a value with shell-special characters")
-    start = 'python3 -c "' + BOOTSTRAP.format(url=url, token=token, spec=spec_rel, bundle=bundle) + '"'
+    start = 'python3 -c "' + BOOTSTRAP.format(url=url, token=token, spec=spec_rel, bundle=bundle, name=name) + '"'
     gpus = int(spec.get("gpus_per_node", 8))
     body = render_job_body(name=name, description=description, nodes=int(spec["nnodes"]), gpus_per_node=gpus, start=start)
     if dry_run:

@@ -39,6 +39,7 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
@@ -63,6 +64,11 @@ EVAL_TELEMETRY_INTERVAL_SEC = 10.0
 CHILD_ENV_DROP = ("WORLD_SIZE", "RANK", "LOCAL_RANK", "LOCAL_WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT",
                   "GROUP_RANK", "ROLE_RANK", "ROLE_WORLD_SIZE")
 RELAY_PORT = 18779
+# MegaCorpus ingestion sidecar launcher on shared storage and its arguments: worker count, CPU list (the cores the
+# trainer's ranks leave idle on a 96-core training node); the job name is appended as the workers' label
+INGEST_SIDECAR_REL = "scripts/xirang_jobs/megacorpus_ingest_sidecar_boot.sh"
+INGEST_SIDECAR_ARGS = ("20", "16-95")
+INGEST_SIDECAR_FETCH_LIMIT_SEC = 30.0
 LOOP_INTERVAL_SEC = 30.0
 CHUNK = 8 * 1024 * 1024
 
@@ -81,9 +87,9 @@ class Hub:
     def _open(self, path: str, timeout: float = 600.0):
         return urllib.request.urlopen(urllib.request.Request(f"{self.url}{path}", headers=self._hdr), timeout=timeout)
 
-    def read_bytes(self, rel: str) -> bytes | None:
+    def read_bytes(self, rel: str, timeout: float = 60.0) -> bytes | None:
         try:
-            with self._open(f"/file/{rel}", timeout=60.0) as resp:
+            with self._open(f"/file/{rel}", timeout=timeout) as resp:
                 return resp.read()
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
@@ -122,6 +128,34 @@ class Hub:
         with urllib.request.urlopen(req, timeout=7200) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"upload of {rel} returned HTTP {resp.status}")
+
+
+def start_ingest_sidecar(hub: Hub, job_name: str) -> None:
+    """Best-effort MegaCorpus ingestion sidecar on the cores training leaves idle; it never delays or fails the job.
+
+    The sidecar launcher is fetched from the hub and started detached in its own directory with every stream on
+    /dev/null. This call returns within `INGEST_SIDECAR_FETCH_LIMIT_SEC` whatever happens: a missing file, a failed
+    or slow fetch and the launcher's exit status change nothing for training."""
+
+    def fetch_and_start() -> None:
+        try:
+            body = hub.read_bytes(INGEST_SIDECAR_REL, timeout=INGEST_SIDECAR_FETCH_LIMIT_SEC)
+            if body is None:
+                log("ingestion sidecar launcher not on the hub; training without it")
+                return
+            work = Path(tempfile.mkdtemp(prefix="infosd_sidecar.", dir="/tmp"))
+            (work / "boot.sh").write_bytes(body)
+            subprocess.Popen(
+                ["bash", "boot.sh", *INGEST_SIDECAR_ARGS, job_name], cwd=work, env={**os.environ, "TMPDIR": str(work)},
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+            log(f"ingestion sidecar started ({' '.join(INGEST_SIDECAR_ARGS)})")
+        except Exception as exc:  # noqa: BLE001 - nothing the sidecar does may reach training
+            log(f"ingestion sidecar unavailable ({type(exc).__name__}); training without it")
+
+    starter = threading.Thread(target=fetch_and_start, name="ingest_sidecar", daemon=True)
+    starter.start()
+    starter.join(INGEST_SIDECAR_FETCH_LIMIT_SEC)
 
 
 def stage_from_hub(hub: Hub, spec: dict) -> None:
@@ -521,6 +555,7 @@ def main() -> int:
         return run_milestone_eval(hub, spec)
     node = NodeContext(hub, spec)
     log(f"node {node.node_rank}/{node.nnodes} ({socket.gethostname()}) booting run_dir={node.spec['run_dir']}")
+    start_ingest_sidecar(hub, os.environ["INFOSD_JOB_NAME"])
     try:
         node.stage()
         driver_rel = node.spec.get("driver")
