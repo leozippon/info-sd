@@ -1901,7 +1901,7 @@ def _make_hub_handler(state: MegacorpusHubState) -> type[BaseHTTPRequestHandler]
                     {
                         "ok": True,
                         "total_seq_tokens": prog["sequence_pool"]["total_tokens"],
-                        "total_3d_chains": prog["struct3d_pool"]["total_chains_dedup"],
+                        "total_3d_chains": prog["struct3d_pool"]["total_chains_raw"],
                     },
                 )
                 return
@@ -2012,7 +2012,7 @@ def _make_hub_handler(state: MegacorpusHubState) -> type[BaseHTTPRequestHandler]
                         "shard_id": shard_id,
                         "manifest_sha256": state.shards[kind][shard_id]["manifest_sha256"],
                         "total_seq_tokens": prog["sequence_pool"]["total_tokens"],
-                        "total_3d_chains": prog["struct3d_pool"]["total_chains_dedup"],
+                        "total_3d_chains": prog["struct3d_pool"]["total_chains_raw"],
                     },
                 )
             except Exception as exc:
