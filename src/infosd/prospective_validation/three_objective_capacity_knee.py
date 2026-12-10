@@ -1740,43 +1740,45 @@ def _shared_shape_scan(
     log_ps: Sequence[np.ndarray], widths: np.ndarray, shares: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, list[tuple[np.ndarray, ...]]]:
     """Every scanned shape `(width, bend share)` and, per objective, its scanned locations with the centred
-    unit-rise curve and that curve's sum of squares at every `(shape, location)`."""
+    unit-rise curve, that curve's sum of squares and its mean at every `(shape, location)`."""
     widths, shares = (a.ravel() for a in np.meshgrid(widths, shares))
     per_objective = []
     for x in log_ps:
         margin = SHARED_SHAPE_LOCATION_MARGIN_SPANS * (x[-1] - x[0])
         locations = np.linspace(x[0] - margin, x[-1] + margin, SMOOTH_HINGE_CENTERS)
         g = _shared_shape_curve(x[None, None, :] - locations[None, :, None], widths[:, None, None], shares[:, None, None])
-        g = g - g.mean(axis=-1, keepdims=True)
-        per_objective.append((locations, g, np.sum(g * g, axis=-1)))
+        mean = g.mean(axis=-1)
+        g = g - mean[..., None]
+        per_objective.append((locations, g, np.sum(g * g, axis=-1), mean))
     return widths, shares, per_objective
 
 
 def _shared_shape_scan_fit(
     scan: tuple[np.ndarray, np.ndarray, list[tuple[np.ndarray, ...]]], curves: Sequence[np.ndarray]
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Per draw the best scanned shape, every objective's location under it and whether its curve rises there.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Per draw the best scanned shape and every objective's location, rise and level under it.
 
     `curves` holds one `(n_draws, n_capacities)` array per objective. Given a shape the objectives decouple:
     each takes its own best location (refined between scan points by a parabola through the explained sum of
-    squares), with its level and rise solved linearly; a falling fit counts as flat.
+    squares), with its level and rise solved linearly; a falling fit counts as flat (rise 0).
     """
     widths, _, per_objective = scan
     n_draws = curves[0].shape[0]
     rows = np.arange(n_draws)
     total = np.zeros((n_draws, widths.size))
     picks = []
-    for (locations, g, sgg), y in zip(per_objective, curves):
-        yc = y - y.mean(axis=1, keepdims=True)
+    for (locations, g, sgg, g_mean), y in zip(per_objective, curves):
+        y_mean = y.mean(axis=1)
+        yc = y - y_mean[:, None]
         sgy = np.tensordot(yc, g, axes=([1], [2]))  # (draw, shape, location)
         explained = np.zeros_like(sgy)
         np.divide(sgy * sgy, sgg[None], out=explained, where=(sgy > 0.0) & (sgg[None] > 1.0e-12))
         index = np.argmax(explained, axis=2)
         total += np.sum(yc * yc, axis=1)[:, None] - np.take_along_axis(explained, index[..., None], axis=2)[..., 0]
-        picks.append((locations, explained, index))
+        picks.append((locations, explained, index, sgg, g_mean, y_mean))
     shape = np.argmin(total, axis=1)
-    where, rising = [], []
-    for locations, explained, index in picks:
+    where, rises, levels = [], [], []
+    for locations, explained, index, sgg, g_mean, y_mean in picks:
         k = index[rows, shape]
         inner = np.clip(k, 1, locations.size - 2)
         below, here, above = (explained[rows, shape, inner + step] for step in (-1, 0, 1))
@@ -1784,8 +1786,11 @@ def _shared_shape_scan_fit(
         shift = np.zeros(n_draws)
         np.divide(0.5 * (below - above), curvature, out=shift, where=(curvature < 0.0) & (k == inner))
         where.append(locations[k] + np.clip(shift, -0.5, 0.5) * (locations[1] - locations[0]))
-        rising.append(explained[rows, shape, k] > 0.0)
-    return shape, np.stack(where, axis=1), np.stack(rising, axis=1)
+        rise = np.zeros(n_draws)
+        np.divide(explained[rows, shape, k], sgg[shape, k], out=rise, where=explained[rows, shape, k] > 0.0)
+        rises.append(np.sqrt(rise))
+        levels.append(y_mean - rises[-1] * g_mean[shape, k])
+    return shape, np.stack(where, axis=1), np.stack(rises, axis=1), np.stack(levels, axis=1)
 
 
 def shared_shape_fit(
@@ -1794,26 +1799,31 @@ def shared_shape_fit(
     *,
     n_draws: int,
     rng: np.random.Generator,
+    pairs: Sequence[tuple[str, str]] = KNEE_PAIRS,
+    level_ratios: bool = False,
 ) -> dict[str, Any] | None:
-    """Knee ratios between objectives from one joint fit of their curves; None below two objectives with six capacities.
+    """Knee ratios between curves from one joint fit with a shared shape; None below two curves with six capacities.
 
     `y_j = level_j + rise_j f(x - location_j; w, q)` in `x = log P`, where `f` is the unit-rise smooth hinge of
     `smooth_hinge_knees`: the width `w` and the end-to-rise slope ratio `1 - q` are shared, the location
-    (bend centre), rise and level are per objective. `log_knee_ratio[a/b] = location_a - location_b` is then
-    one fitted quantity rather than a quotient of separately located knees, and a curve that shows only part
-    of its bend is located through the shape the others resolve. Intervals are the parametric bootstrap of
+    (bend centre), rise and level are per curve (per objective, or per corpus of one objective).
+    `log_knee_ratio[a/b] = location_a - location_b` for `pairs` is then one fitted quantity rather than a
+    quotient of separately located knees, and a curve that shows only part of its bend is located through the
+    shape the others resolve. `level_j` is where the two asymptotes of curve `j` meet (its plateau when the end
+    slope is zero): the gain at the knee if the bend were sharp. With `level_ratios`, where the curves' levels
+    are in one unit, `log_level_ratio[a/b] = ln(level_a / level_b)`. Intervals are the parametric bootstrap of
     `bootstrap_knees` (none unless every curve has a replicated capacity), each draw scanned over shapes near
     the fitted one without a final polish.
 
     A ratio is read only when both curves rise, both locations lie inside their grids, and at least one
-    objective resolves the bend (`shape.bend_resolved_by`, as for a separate bend centre); with none the shape,
+    curve resolves the bend (`shape.bend_resolved_by`, as for a separate bend centre); with none the shape,
     and with it every location, is undetermined.
 
     `collapse` is the test of the shared shape itself: the excess of this fit's residual sum of squares over the
-    separate smooth-hinge fits (two more shape parameters per further objective), as a mean square per
+    separate smooth-hinge fits (two more shape parameters per further curve), as a mean square per
     constraint over the seed variance of a capacity mean pooled from replicate seeds. It is about 1 when the
     curves are shifted copies of one shape and `shapes_differ` when it exceeds the `SHAPES_DIFFER_LEVEL`
-    critical value of the F distribution; the knee ratios then describe no common curve.
+    critical value of the F distribution; the ratios then describe no common curve.
     """
     names = [o for o in log_ps if len(log_ps[o]) >= SMOOTH_HINGE_MIN_CAPACITIES]
     if len(names) < 2:
@@ -1824,36 +1834,37 @@ def shared_shape_fit(
     lows, highs = np.asarray([x[0] for x in xs]), np.asarray([x[-1] for x in xs])
     width_bounds = (0.1 * SMOOTH_HINGE_MIN_WIDTH, SMOOTH_HINGE_MAX_WIDTH_SPANS * float(np.min(highs - lows)))
     share_bounds = (0.1 * SHARED_SHAPE_BEND_SHARES[0], 10.0 * SHARED_SHAPE_BEND_SHARES[1])
+    index_pairs = [(f"{a}/{b}", names.index(a), names.index(b)) for a, b in pairs if a in names and b in names]
 
-    def _fit(theta: Sequence[float]) -> tuple[list[float], list[np.ndarray]]:
-        rises, residuals = [], []
+    def _fit(theta: Sequence[float]) -> tuple[np.ndarray, list[np.ndarray]]:
+        coefs, residuals = [], []
         for x, v, location in zip(xs, vs, theta[2:]):
             curve = _shared_shape_curve(x - float(location), math.exp(float(theta[0])), math.exp(float(theta[1])))
             basis = np.stack([np.ones_like(x), curve], axis=-1)
-            coef = np.linalg.lstsq(basis, v, rcond=None)[0]
-            rises.append(float(coef[1]))
-            residuals.append(v - basis @ coef)
-        return rises, residuals
+            coefs.append(np.linalg.lstsq(basis, v, rcond=None)[0])
+            residuals.append(v - basis @ coefs[-1])
+        return np.asarray(coefs), residuals
 
-    def _log_ratios(width: np.ndarray, location: np.ndarray, rising: np.ndarray) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray]:
-        """Per draw `location_a - location_b` (NaN where it is not read), located and bend-resolving objectives."""
+    def _ratios(width: np.ndarray, location: np.ndarray, rise: np.ndarray, level: np.ndarray) -> tuple[dict[str, dict[str, np.ndarray]], np.ndarray]:
+        """Per draw the log ratios of `index_pairs` (NaN where one is not read) and the bend-resolving curves."""
         margin = np.minimum(location - lows, highs - location)
-        located = rising & (margin >= 0.0)
+        located = (rise > 0.0) & (margin >= 0.0)
         resolving = located & (margin >= BEND_RESOLVED_MIN_WIDTHS * width[:, None])
-        ratios = {}
-        for a, b in KNEE_PAIRS:
-            if a in names and b in names:
-                i, j = names.index(a), names.index(b)
-                read = located[:, i] & located[:, j] & resolving.any(axis=1)
-                ratios[f"{a}/{b}"] = np.where(read, location[:, i] - location[:, j], np.nan)
-        return ratios, located, resolving
+        out: dict[str, dict[str, np.ndarray]] = {"log_knee_ratio": {}, "log_level_ratio": {}}
+        for pair, i, j in index_pairs:
+            read = located[:, i] & located[:, j] & resolving.any(axis=1)
+            out["log_knee_ratio"][pair] = np.where(read, location[:, i] - location[:, j], np.nan)
+            positive = read & (level[:, i] > 0.0) & (level[:, j] > 0.0)
+            out["log_level_ratio"][pair] = np.full(read.shape, np.nan)
+            np.log(level[:, i] / level[:, j], out=out["log_level_ratio"][pair], where=positive)
+        return out, resolving
 
     scan = _shared_shape_scan(
         xs,
         np.geomspace(SMOOTH_HINGE_MIN_WIDTH, width_bounds[1], SMOOTH_HINGE_WIDTHS),
         np.geomspace(*SHARED_SHAPE_BEND_SHARES),
     )
-    shape, start, _ = _shared_shape_scan_fit(scan, [v[None] for v in vs])
+    shape, start, _, _ = _shared_shape_scan_fit(scan, [v[None] for v in vs])
     margins = SHARED_SHAPE_LOCATION_MARGIN_SPANS * (highs - lows)
     polished = least_squares(
         lambda theta: np.concatenate(_fit(theta)[1]),
@@ -1867,32 +1878,36 @@ def shared_shape_fit(
         gtol=1.0e-15,
     ).x
     width, share, location = math.exp(float(polished[0])), math.exp(float(polished[1])), np.asarray(polished[2:])
-    rises, residuals = _fit(polished)
-    point, located, resolving = _log_ratios(np.asarray([width]), location[None], np.asarray(rises)[None] > 0.0)
+    coefs, residuals = _fit(polished)
+    point, resolving = _ratios(np.asarray([width]), location[None], coefs[None, :, 1], coefs[None, :, 0])
 
     factor, count = SHARED_SHAPE_BOOTSTRAP_SHAPES
     nearby = np.geomspace(1.0 / factor, factor, count)
     scan = _shared_shape_scan(xs, np.clip(width * nearby, *width_bounds), np.clip(share * nearby, *share_bounds))
     drawn = [_tier_mean_draws(curve, n_draws=n_draws, rng=rng) for curve in cells]
     n_drawn = int(n_draws) if all(curves is not None for curves in drawn) else 0
-    draws: dict[str, list[np.ndarray]] = {pair: [] for pair in point}
+    draws: dict[str, dict[str, list[np.ndarray]]] = {kind: {pair: [] for pair in values} for kind, values in point.items()}
     for first in range(0, n_drawn, SHARED_SHAPE_DRAW_CHUNK):
-        best, where, rising = _shared_shape_scan_fit(scan, [curves[first : first + SHARED_SHAPE_DRAW_CHUNK] for curves in drawn])
-        for pair, values in _log_ratios(scan[0][best], where, rising)[0].items():
-            draws[pair].append(values)
-    log_knee_ratio = {}
-    for pair, value in point.items():
-        found = np.concatenate(draws[pair]) if draws[pair] else np.empty(0)
-        found = found[np.isfinite(found)]
-        read = bool(np.isfinite(value[0]))
-        log_knee_ratio[pair] = {
-            "value": float(value[0]) if read else None,
-            "interval_95": [float(q) for q in np.percentile(found, [2.5, 97.5])] if read and found.size else None,
-            "fraction_of_draws": found.size / float(n_drawn) if n_drawn else None,
-        }
+        best, where, rise, level = _shared_shape_scan_fit(scan, [curves[first : first + SHARED_SHAPE_DRAW_CHUNK] for curves in drawn])
+        for kind, values in _ratios(scan[0][best], where, rise, level)[0].items():
+            for pair, value in values.items():
+                draws[kind][pair].append(value)
+
+    def _reported(kind: str) -> dict[str, Any]:
+        out = {}
+        for pair, value in point[kind].items():
+            found = np.concatenate(draws[kind][pair]) if draws[kind][pair] else np.empty(0)
+            found = found[np.isfinite(found)]
+            read = bool(np.isfinite(value[0]))
+            out[pair] = {
+                "value": float(value[0]) if read else None,
+                "interval_95": [float(q) for q in np.percentile(found, [2.5, 97.5])] if read and found.size else None,
+                "fraction_of_draws": found.size / float(n_drawn) if n_drawn else None,
+            }
+        return out
 
     def _position(i: int) -> str:
-        if rises[i] <= 0.0:
+        if coefs[i, 1] <= 0.0:
             return "no_rise"
         if location[i] > highs[i]:
             return "above_largest_capacity"
@@ -1907,7 +1922,7 @@ def shared_shape_fit(
     excess_over_noise = (rss_shared - rss_separate) / constraints / variance_of_mean if judged else None
     critical = float(f_distribution.ppf(1.0 - SHAPES_DIFFER_LEVEL, constraints, pooled["df"])) if judged else None
     return {
-        "objectives": names,
+        "curves": names,
         "n_points": int(sum(x.size for x in xs)),
         "n_parameters": {"shared_shape": 2 + 3 * len(names), "separate_shapes": 5 * len(names)},
         "shape": {
@@ -1919,12 +1934,14 @@ def shared_shape_fit(
             o: {
                 "position": _position(i),
                 "p": float(math.exp(location[i])),
-                "rise_slope_per_decade": rises[i] * math.log(10.0),
+                "rise_slope_per_decade": float(coefs[i, 1]) * math.log(10.0),
+                "level": float(coefs[i, 0]),
                 "rss": float(residuals[i] @ residuals[i]),
             }
             for i, o in enumerate(names)
         },
-        "log_knee_ratio": log_knee_ratio,
+        "log_knee_ratio": _reported("log_knee_ratio"),
+        **({"log_level_ratio": _reported("log_level_ratio")} if level_ratios else {}),
         "collapse": {
             "rss_shared_shape": rss_shared,
             "rss_separate_shapes": rss_separate,
@@ -2049,6 +2066,9 @@ def _curve_rows(cell: Mapping[str, Sequence[Mapping[str, Any]]]) -> list[dict[st
         row["saved_traffic_bits_per_param"] = d_tokens * max(0.0, float(LOG2_20) - row["L_T"]) / row["n_params_total"]
         row["individual_bits_per_param"] = d_tokens * max(0.0, row["L_H_cal"] - row["L_T"]) / row["n_params_total"]
         row["delta_h_reuse_by_seed"] = [float(p["delta_h_reuse"]) for p in points]
+        row["common_holdout_delta_h_reuse_by_seed"] = [
+            float(p["common_holdout"]["delta_h_reuse"]) for p in points if p.get("common_holdout")
+        ]
         rows.append(row)
     return sorted(rows, key=lambda r: r["n_params_total"])
 
@@ -2242,6 +2262,83 @@ def _log_knee_ratio_against_supply(
     return by_source
 
 
+def _cross_corpus(
+    corpora: Mapping[str, Mapping[str, Any]], *, n_draws: int, rng: np.random.Generator
+) -> dict[str, Any]:
+    """Every larger-M corpus against the smallest, per objective and epoch: where the curve bends and how high.
+
+    One `shared_shape_fit` of the two corpora's curves of one objective gives the knee ratio and the level
+    ratio (larger M over smaller) with intervals. Two predictions stand beside both: the published sizing law,
+    `K_reuse(M_larger) / K_reuse(M_smaller)` for the knee and, as gain per residue at the knee, for the level;
+    and a demand capped by the data, 1 for both. The law's own levels `K_reuse / D` are listed with the
+    `log2(20)` bits/res a residue can yield at all, because at a small `D` they exceed it.
+
+    The law's level ratio presumes a gain proportional to `P` below the knee. Where the gain instead rises
+    with `log P` and the corpora share that rise, a knee higher by the law's ratio raises the level only by
+    `rise * ln(ratio)`: `sizing_law_log_level_ratio_along_one_rise`, from the smaller corpus's fitted rise and
+    level, is the level ratio the law's knee ratio then implies, and a level ratio near 1 does not by itself
+    contradict a shifted knee.
+
+    `common_holdout` reads the larger corpus on the smaller one's unseen homologs (runs record it under
+    `common_holdout`), one test set for both; `own_holdouts` reads each corpus on its own unseen homologs,
+    where the levels also carry the difference between the two test sets. A basis is present once six
+    capacities of the larger corpus have it.
+    """
+    keys = sorted(corpora, key=lambda k: int(corpora[k]["m_superfamilies"]))
+    out: dict[str, Any] = {}
+    for key in keys[1:]:
+        reference, other = corpora[keys[0]], corpora[key]
+        pair = {keys[0]: reference, key: other}
+        law = {k: c["demand"]["K_reuse_published_bits"] for k, c in pair.items()}
+        caps = {k: c["demand"]["corpus_cap_bits"] for k, c in pair.items()}
+        law_log_ratio = math.log(law[key] / law[keys[0]]) if all(law.values()) else None
+        objectives: dict[str, Any] = {}
+        for objective, block in other["objectives"].items():
+            ref_curves = reference["objectives"].get(objective, {}).get("curves", {})
+            by_epoch: dict[str, Any] = {}
+            for epoch, curve in block["curves"].items():
+                ref_curve = ref_curves.get(epoch, [])
+                fits = {}
+                for basis, column in (("common_holdout", "common_holdout_delta_h_reuse_by_seed"), ("own_holdouts", "delta_h_reuse_by_seed")):
+                    rows = [r for r in curve if r[column]]
+                    fit = shared_shape_fit(
+                        {key: np.log([r["n_params_total"] for r in rows]), keys[0]: np.log([r["n_params_total"] for r in ref_curve])},
+                        {key: [r[column] for r in rows], keys[0]: [r["delta_h_reuse_by_seed"] for r in ref_curve]},
+                        pairs=((key, keys[0]),),
+                        level_ratios=True,
+                        n_draws=n_draws,
+                        rng=rng,
+                    )
+                    if fit is not None:
+                        at = fit["locations"][keys[0]]
+                        rise_per_efold = at["rise_slope_per_decade"] / math.log(10.0)
+                        fit["sizing_law_log_level_ratio_along_one_rise"] = (
+                            math.log1p(rise_per_efold * law_log_ratio / at["level"])
+                            if law_log_ratio is not None and at["level"] > 0.0 and rise_per_efold > 0.0
+                            else None
+                        )
+                        fits[basis] = fit
+                if fits:
+                    by_epoch[epoch] = fits
+            if by_epoch:
+                objectives[objective] = by_epoch
+        out[f"{key}_against_{keys[0]}"] = {
+            "pair": f"{key}/{keys[0]}",
+            "predictions": {
+                "sizing_law_log_ratio": law_log_ratio,
+                "data_capped_log_ratio": 0.0,
+                "K_reuse_published_bits": law,
+                "K_reuse_published_over_d_bits_per_res": {k: (law[k] / c["d_tokens"] if law[k] else None) for k, c in pair.items()},
+                "available_bits_per_res": float(LOG2_20),
+                "largest_measured_delta_h_reuse_bits_per_res": {
+                    k: (max(caps[k].values()) / c["d_tokens"] if caps[k] else None) for k, c in pair.items()
+                },
+            },
+            "objectives": objectives,
+        }
+    return out
+
+
 def _mlm_reference_curve(runs_dir: Path, m_superfamilies: int) -> list[dict[str, Any]]:
     """Seed-mean `mlm_15` curve of the finished demand calibration on the same superfamilies and held-out sets."""
     by_scale: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
@@ -2287,7 +2384,7 @@ def _shared_shape_reading(label: str, joint: Mapping[str, Any]) -> list[str]:
         if r["value"] is not None
     )
     lines = [
-        f"{label}, shared-shape fit of {', '.join(joint['objectives'])} (width {shape['transition_width_efolds']:.2g} e-folds, "
+        f"{label}, shared-shape fit of {', '.join(joint['curves'])} (width {shape['transition_width_efolds']:.2g} e-folds, "
         f"end-to-rise slope ratio {shape['end_to_rise_slope_ratio']:+.2f}, bend resolved by "
         f"{', '.join(shape['bend_resolved_by']) or 'no objective'}): " + (f"knee ratios {ratios}." if ratios else "no knee ratio is read.")
     ]
@@ -2325,6 +2422,59 @@ def _shared_shape_reading(label: str, joint: Mapping[str, Any]) -> list[str]:
             if collapse["shapes_differ"]
             else f"  The shapes agree within seed noise: the shared shape costs {measure}."
         )
+    return lines
+
+
+def _cross_corpus_reading(name: str, block: Mapping[str, Any]) -> list[str]:
+    larger, smaller = block["pair"].split("/")
+    predictions = block["predictions"]
+    law = predictions["sizing_law_log_ratio"]
+    lines = []
+    if law is not None:
+        k, levels = predictions["K_reuse_published_bits"], predictions["K_reuse_published_over_d_bits_per_res"]
+        measured = [v for v in predictions["largest_measured_delta_h_reuse_bits_per_res"].values() if v is not None]
+        lines.append(
+            f"{name}: the published law gives K_reuse {k[larger] / 1.0e6:.1f} against {k[smaller] / 1.0e6:.1f} Mbit and so "
+            f"predicts the knee and, for a gain proportional to P below it, the level {_format_factor(law)} higher for {larger}; "
+            f"a demand capped by the data predicts x1 for "
+            f"both. At this D the law's own levels K_reuse / D would be {levels[larger]:.2f} and {levels[smaller]:.2f} bits/res "
+            f"against {predictions['available_bits_per_res']:.2f} bits/res available in a residue at all"
+            + (f" and at most {max(measured):.2f} bits/res measured" if measured else "")
+            + ", so only the law's ratio can be confronted with the data, not its levels."
+        )
+
+    def _ratio(entry: Mapping[str, Any]) -> str:
+        if entry["value"] is None:
+            return "not read"
+        text = _format_factor(entry["value"])
+        if entry["interval_95"] is None:
+            return f"{text} (no interval: a curve has no capacity with two seeds)"
+        low, high = entry["interval_95"]
+        covered = [
+            label for label, value in (("x1", 0.0), (_format_factor(law) if law is not None else "", law)) if value is not None and low <= value <= high
+        ]
+        return f"{text} (95% interval {_format_factor(low)} to {_format_factor(high)}; covers {' and '.join(covered) or 'neither prediction'})"
+
+    for objective, by_epoch in block["objectives"].items():
+        epoch = list(by_epoch)[-1]
+        for basis, fit in by_epoch[epoch].items():
+            collapse = fit["collapse"]
+            lines.append(
+                f"{name}, {objective}, epoch {epoch}, {basis}: knee ratio {_ratio(fit['log_knee_ratio'][block['pair']])}; level "
+                f"ratio {_ratio(fit['log_level_ratio'][block['pair']])}."
+                + (
+                    f" Along the {smaller} rise in log P a knee {_format_factor(law)} higher raises the level by "
+                    f"{_format_factor(fit['sizing_law_log_level_ratio_along_one_rise'])}, so the level separates the predictions only that far."
+                    if fit["sizing_law_log_level_ratio_along_one_rise"] is not None
+                    else ""
+                )
+                + (" The two curves differ in shape, so these ratios describe no common curve." if collapse["shapes_differ"] else "")
+                + (
+                    " Each corpus is read on its own unseen homologs here, so the levels also carry the difference between the test sets."
+                    if basis == "own_holdouts"
+                    else ""
+                )
+            )
     return lines
 
 
@@ -2430,6 +2580,8 @@ def _reading(result: Mapping[str, Any]) -> list[str]:
                 f"{corpus_key}: the largest corpus cap D * delta_h_reuse is {cap / 1.0e6:.1f} Mbit against a published "
                 f"K_reuse(M) of {law / 1.0e6:.1f} Mbit; the {'corpus cap' if cap < law else 'published law'} is the smaller demand."
             )
+    for name, block in result["cross_corpus"].items():
+        lines.extend(_cross_corpus_reading(name, block))
     return lines
 
 
@@ -2456,7 +2608,8 @@ def analyze_knee_sweep(
     `L_H_cal` what those residues cost without memorizing them) it counts only bits that do not transfer to
     held-out homologs, a lower bound on `c(t)`; its maximum over capacities enters the alignment. Knees are
     aligned per epoch across objectives against every source, one estimator at a time (`alignment`), and the
-    knee ratios are measured directly by `shared_shape_fit` and set beside every source's prediction.
+    knee ratios are measured directly by `shared_shape_fit` and set beside every source's prediction. With a
+    second corpus, `cross_corpus` compares the two M per objective and epoch (`_cross_corpus`).
     """
     receipts = load_knee_receipts(out_dir)
     rng = np.random.default_rng(int(bootstrap_seed))
@@ -2572,6 +2725,11 @@ def analyze_knee_sweep(
                 "one fit of all objectives' curves with a shared width and end-to-rise slope ratio and a location, rise "
                 "and level per objective; log_knee_ratio[a/b] = ln(P_a / P_b) of the locations, natural logarithm"
             ),
+            "cross_corpus": (
+                "per objective and epoch, one shared-shape fit of a larger-M corpus's curve with the smallest-M corpus's: "
+                "log_knee_ratio and log_level_ratio, larger over smaller; common_holdout reads the larger corpus on the "
+                "smaller one's unseen homologs, own_holdouts each corpus on its own"
+            ),
             "E_gen_peak_fraction": E_GEN_PEAK_FRACTION,
             "E_mem_individual_bits": E_MEM_INDIVIDUAL_BITS,
             "level_comparability": (
@@ -2581,6 +2739,7 @@ def analyze_knee_sweep(
         },
         "supply": {"prior_receipts": prior, "random_pool": pool},
         "corpora": corpora,
+        "cross_corpus": _cross_corpus(corpora, n_draws=int(bootstrap_draws), rng=rng),
     }
     result["reading"] = _reading(result)
     return result

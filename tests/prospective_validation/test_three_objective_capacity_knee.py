@@ -15,6 +15,7 @@ from src.infosd.architectures.spec import AA20, LOG2_20, MASK_TOKEN_ID
 from src.infosd.prospective_validation import three_objective_capacity_knee as knee
 from src.infosd.prospective_validation.demand_supply_matrix import (
     BUNDLE_SCHEMA,
+    PUBLISHED_SIZING_REL_PATH,
     ProspectiveNaturalBundle,
     evaluate_logits_at_fixed_temperature,
     evaluate_unified_three_tier_readout,
@@ -576,12 +577,34 @@ def test_shared_shape_fit_measures_knee_ratios_and_tests_the_shared_shape() -> N
 
     assert knee.shared_shape_fit({"ar": log_p, "mdm": log_p[:5]}, {"ar": [[0.1]] * 6, "mdm": [[0.1]] * 5}, n_draws=10, rng=rng) is None
 
+    # Two corpora of one objective on grids of their own. The larger follows the same rise to a knee 1.8 times
+    # higher, so the curves coincide below the knee and its level is higher by that stretch of the rise only.
+    smaller_p = np.concatenate([[0.05e6], GRID_P])
+    curves = {"m2048": _smooth_hinge_curve(GRID_P, 1.8 * 1.4e6, width=1.0) + 0.05 * math.log(1.8), "m512": _smooth_hinge_curve(smaller_p, 1.4e6, width=1.0)}
+    assert curves["m2048"][0] == pytest.approx(curves["m512"][1], abs=2e-3)
+    corpora = knee.shared_shape_fit(
+        {"m2048": log_p, "m512": np.log(smaller_p)},
+        {o: [[v - 0.001, v + 0.001] for v in y] for o, y in curves.items()},
+        pairs=(("m2048", "m512"),),
+        level_ratios=True,
+        n_draws=200,
+        rng=rng,
+    )
+    assert corpora["curves"] == ["m2048", "m512"] and list(corpora["log_knee_ratio"]) == ["m2048/m512"] and "log_level_ratio" not in fit
+    assert math.exp(corpora["log_knee_ratio"]["m2048/m512"]["value"]) == pytest.approx(1.8, rel=1e-5)
+    levels = {o: entry["level"] for o, entry in corpora["locations"].items()}
+    assert levels == pytest.approx({"m2048": 0.35 + 0.05 * math.log(1.8), "m512": 0.35}, abs=1e-6)
+    level = corpora["log_level_ratio"]["m2048/m512"]
+    assert level["value"] == pytest.approx(math.log(levels["m2048"] / levels["m512"]), abs=1e-9)
+    assert level["interval_95"][0] < level["value"] < level["interval_95"][1] < math.log(1.8)
+
 
 def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) -> None:
     """Three objectives whose knees sit at `K / c`: raw knees spread 15x, `c(t) P*` does not.
 
     Epoch 14: every curve is capacity-limited (rise, then plateau). Epoch 40: every curve has turned over.
     Epoch 60: `ar` has turned over while the masked objectives saturate smoothly, so the shapes differ.
+    A second corpus (`ar` only, epoch 14) bends 1.8 times higher in `P` and reaches the same level.
     """
     supply = {"ar": 3.0, "mlm_15": 0.6, "mdm": 0.2}
     knee_p = {o: 3.0e6 / c for o, c in supply.items()}  # 1M, 5M, 15M
@@ -600,12 +623,12 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
         }
         knee.write_json_with_sha256(out / folder / f"{run_id}.json", doc)
 
-    def _point(objective: str, p: float, epoch: int, offset: float) -> dict:
+    def _point(objective: str, p: float, epoch: int, offset: float, knee_shift: float = 1.0) -> dict:
         early = epoch < 40
         if epoch == 60 and objective != "ar":
             reuse = float(_smooth_hinge_curve(np.asarray(p), knee_p[objective], width=0.5)) + offset
         else:
-            reuse = float((_saturating_curve if early else _turnover_curve)(np.asarray(p), knee_p[objective])) + offset
+            reuse = float((_saturating_curve if early else _turnover_curve)(np.asarray(p), knee_shift * knee_p[objective])) + offset
         individual = 0.02 if early else 0.05 + (0.10 if p > knee_p[objective] else 0.0)
         l_h = LOG2_20 - reuse
         return {
@@ -640,7 +663,21 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
                 [{"epoch": e, "c_tot_t": c, "c_core_t": c, "L_T": 4.0} for e in (14, 40, 60)],
             )
 
+    second = {"kind": knee.CORPUS_NATURAL, "m_superfamilies": 2048, "realized_d_tokens": 12_000_000}
+    for scale_id, p in zip(scales, GRID_P):
+        for seed, offset in ((1, 0.001), (2, -0.001)):
+            point = _point("ar", p, 14, offset, knee_shift=1.8)
+            # Its own unseen homologs are 0.02 bits/res harder than the first corpus's, which it also reads out.
+            point["common_holdout"] = {"delta_h_reuse": point["delta_h_reuse"]}
+            point.update({"delta_h_reuse": point["delta_h_reuse"] - 0.02, "L_H": point["L_H"] + 0.02, "L_H_cal": point["L_H_cal"] + 0.02})
+            _receipt("runs", f"knee_m2048_ar_{scale_id}_seed{seed}", {"objective": "ar", "scale_id": scale_id, "seed": seed}, second, p, [point])
+
     root = tmp_path / "checkout"
+    law = {"K_shared_bits": 28_527_267.0, "alpha_hat": 0.77537, "M_full": 4096, "K_spec_full_bits": 158_744.0 * 4096**0.77537}
+    knee.write_json_with_sha256(
+        root / PUBLISHED_SIZING_REL_PATH,
+        {"superfamily_demand_extrapolation": {**law, "K_useful_full_bits": law["K_shared_bits"] + law["K_spec_full_bits"]}},
+    )
     for name, c in (("ar", 3.6), ("mlm", 0.7)):
         (root / "prior").mkdir(parents=True, exist_ok=True)
         prior = {
@@ -671,7 +708,7 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     assert cli_main(argv + ["--analysis-json", str(tmp_path / "analysis.json"), "--bootstrap-draws", "200"]) == 0
     result = json.loads((tmp_path / "analysis.json").read_text(encoding="utf-8"))
     assert (tmp_path / "analysis.json.sha256").is_file()
-    assert result["inputs"]["n_receipts_complete"] == 36 and result["inputs"]["n_receipts_running"] == 6
+    assert result["inputs"]["n_receipts_complete"] == 48 and result["inputs"]["n_receipts_running"] == 6
 
     corpus = result["corpora"]["m512"]
     for objective in knee.OBJECTIVES:
@@ -704,7 +741,9 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     same_trainer = late["by_supply_source"]["random_pool/2m/epoch_40"]
     assert same_trainer["predicted_knee_ratio"] == pytest.approx({"mlm_15/ar": 5.0, "mdm/ar": 15.0, "mdm/mlm_15": 3.0})
     assert same_trainer["spread_c_times_knee_p"] == pytest.approx(1.0, abs=0.05)
-    assert same_trainer["eta_corpus_cap"]["ar"] == pytest.approx(3.0e6 / (12e6 * 0.40), rel=0.02) and same_trainer["eta_published"] is None
+    k_reuse = {m: 28_527_267.0 + 158_744.0 * m**0.77537 for m in (512, 2048)}  # 48.5 and 87.2 Mbit
+    assert same_trainer["eta_corpus_cap"]["ar"] == pytest.approx(3.0e6 / (12e6 * 0.40), rel=0.02)
+    assert same_trainer["eta_published"]["ar"] == pytest.approx(3.0e6 / k_reuse[512], rel=0.02)
     no_memorization = late["by_supply_source"]["random_pool/8m/epoch_40"]  # measured zero is reported, not hidden
     assert no_memorization["predicted_knee_ratio"]["mdm/ar"] is None and no_memorization["spread_c_times_knee_p"] is None
     assert late["by_supply_source"]["prior_receipts/toy/final"]["predicted_knee_ratio"] == {"mlm_15/ar": pytest.approx(3.6 / 0.7)}
@@ -721,7 +760,7 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     assert contrast["this_sweep"]["elbow"]["p"] == pytest.approx(knee_p["mlm_15"], rel=0.03)
 
     joint = corpus["shared_shape_fit"]["14"]  # the knee ratios measured directly, beside every source's prediction
-    assert joint["objectives"] == list(knee.OBJECTIVES) and joint["collapse"]["shapes_differ"] is False
+    assert joint["curves"] == list(knee.OBJECTIVES) and joint["collapse"]["shapes_differ"] is False
     assert {pair: math.exp(r["value"]) for pair, r in joint["log_knee_ratio"].items()} == pytest.approx(
         {"mlm_15/ar": 5.0, "mdm/ar": 15.0, "mdm/mlm_15": 3.0}, rel=1e-3
     )
@@ -738,7 +777,34 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     assert unlike["collapse"]["shapes_differ"] is True and unlike["log_knee_ratio"]["mdm/ar"]["value"] is None
     separate = corpus["alignment"]["60"]["bend_center"]  # the fallback: the bend centres the curves have of their own
     assert sorted(separate["knee_p"]) == ["mdm", "mlm_15"] and separate["knee_ratio"] == {"mdm/mlm_15": pytest.approx(3.0, rel=0.05)}
+
+    # The second corpus against the first, per objective: one fit gives where it bends and how high.
+    cross = result["cross_corpus"]["m2048_against_m512"]
+    predictions = cross["predictions"]
+    assert predictions["sizing_law_log_ratio"] == pytest.approx(math.log(k_reuse[2048] / k_reuse[512])) and predictions["data_capped_log_ratio"] == 0.0
+    assert predictions["K_reuse_published_over_d_bits_per_res"] == pytest.approx({"m512": k_reuse[512] / 12e6, "m2048": k_reuse[2048] / 12e6})
+    assert predictions["K_reuse_published_over_d_bits_per_res"]["m2048"] > predictions["available_bits_per_res"] == pytest.approx(LOG2_20)
+    assert list(cross["objectives"]) == ["ar"] and list(cross["objectives"]["ar"]) == ["14"]
+    common, own = (cross["objectives"]["ar"]["14"][basis] for basis in ("common_holdout", "own_holdouts"))
+    for fit in (common, own):
+        assert fit["curves"] == ["m2048", "m512"] and fit["collapse"]["shapes_differ"] is False
+        assert math.exp(fit["log_knee_ratio"]["m2048/m512"]["value"]) == pytest.approx(1.8, rel=1e-3)
+        low, high = fit["log_knee_ratio"]["m2048/m512"]["interval_95"]
+        assert 0.0 < low < math.log(1.8) < high  # the interval covers the law's ratio and excludes a demand capped by the data
+    assert math.exp(common["log_level_ratio"]["m2048/m512"]["value"]) == pytest.approx(1.0, abs=1e-3)
+    assert math.exp(own["log_level_ratio"]["m2048/m512"]["value"]) == pytest.approx(0.33 / 0.35, abs=1e-3)  # the harder test set
+    assert common["log_level_ratio"]["m2048/m512"]["interval_95"][1] < predictions["sizing_law_log_ratio"]
+    # The fixture rises 0.05 bits/res per e-fold to a level of 0.35: along that rise the law's knee adds only 8%.
+    assert common["sizing_law_log_level_ratio_along_one_rise"] == pytest.approx(
+        math.log1p(0.05 * predictions["sizing_law_log_ratio"] / 0.35), abs=1e-4
+    )
+
     reading = "\n".join(result["reading"])
+    assert "would be 7.26 and 4.05 bits/res against 4.32 bits/res available in a residue at all" in reading
+    assert (
+        "m2048_against_m512, ar, epoch 14, common_holdout: knee ratio x1.8 (95% interval x1.58 to x1.93; covers x1.8); level ratio x1 "
+        "(95% interval x0.996 to x1; covers x1). Along the m512 rise in log P a knee x1.8 higher raises the level by x1.08"
+    ) in reading
     assert "m512 ar, epoch 60, 6 capacities: held-out reusable gain has no bend centre (bend_not_resolved). It peaks at P = 1M" in reading
     assert "m512, epoch 60, bend_center: knees (mlm_15 5.06M, mdm 15.6M; none for ar bend_not_resolved) span 3.1x in raw P." in reading
     assert "random_pool/2m/epoch_60: 1.0x in c(t) P." in reading and "zero supply measured" in reading
