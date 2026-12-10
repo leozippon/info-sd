@@ -45,8 +45,8 @@ from ..panmodal_arena.spec import ONLINE_DELTA_CAL_GUARDRAIL
 from .three_objective_capacity_knee import OBJECTIVES, TRAINING_OBJECTIVE
 from ..provenance import collect_runtime_provenance
 from ..supply_demand.corpus import sha256_file
-from ..supply_demand.objectives import PackedSequenceStore, PreparedBatch
-from ..supply_demand.spec import MASK_TOKEN_ID, PAD_TOKEN_ID, VOCAB_AA
+from ..supply_demand.objectives import PackedSequenceStore, PreparedBatch, prepare_ar_batch
+from ..supply_demand.spec import MASK_TOKEN_ID, PAD_TOKEN_ID, VOCAB_AA, canonicalize_objective
 from ..supply_demand.training import ActiveLease, DistributedContext, SharedLeaseManager
 from .demand_supply_matrix import (
     CODE_ROOT,
@@ -193,6 +193,27 @@ KEYED_PAYLOAD_KEY_COPIES: int = 4
 KEYED_PAYLOAD_CAPACITY_SLOPE_TOLERANCE: float = 0.15
 # Above this share of the content stored, a capacity has taken what the corpus holds and bounds nothing
 KEYED_PAYLOAD_CONTENT_BOUND_SHARE: float = 0.9
+# Sequences per forward pass of a readout, and the orders a payload is coded under
+KEYED_PAYLOAD_READOUT_BATCH: int = 256
+# The filler readout draws residues that must carry no key information. It therefore must not share a seed with
+# any corpus: a payload table is itself the first uniform draw of its corpus's stream, so the same seed hands the
+# filler the very payload it is meant to replace and the control silently reads nil for every model.
+KEYED_PAYLOAD_FILLER_SEED: int = 20261231
+KEYED_PAYLOAD_READOUT_NOTE: str = (
+    "Stored bits are `content_bits` less the code length of the payload given its key, read on fresh sequences of "
+    "keys the run trained on. The code is a joint one: the chain rule over payload positions, each conditioned on "
+    "the key and the payload residues already coded. Per-position conditionals given the rest of the payload are "
+    "not used, because a pseudo-likelihood does not sum to a code length and `content` less its total is not bits "
+    "of anything. `left_to_right` is the common reading: it is the one order all three objectives can express, "
+    "since causal attention fixes `ar` to it, so the three are compared under one code and no order difference "
+    "enters. `random_order` is a second reading for the masked objectives only, which can condition on any subset. "
+    "A caveat the common order does not remove: scoring left to right sweeps the masked share of the payload from "
+    "1 down to 1/L, which is where `mdm` was trained and far from where `mlm_15` was, so a large `mlm_15` code is "
+    "partly its readout channel rather than its storage. `filler_prefix` replaces the payload residues the model is "
+    "shown with uniform draws, which carry no key information: `prefix_information_bits` is how much the true "
+    "prefix bought beyond the key, and it is nil when the key alone addresses the payload, as it should be once "
+    "the map is stored."
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -1376,6 +1397,118 @@ def tabulate_planted_code_lengths(
     return payload
 
 
+def _fixed_width_rows(store: PackedSequenceStore) -> np.ndarray:
+    """The store as `(n_sequences, width)`; a keyed-payload store packs one width, and a readout needs it."""
+    widths = np.unique(np.asarray(store.lengths))
+    if widths.size != 1:
+        raise ValueError(f"A keyed-payload readout needs one sequence width, got {widths.tolist()}")
+    return np.asarray(store.tokens_flat, dtype=np.int64).reshape(-1, int(widths[0]))
+
+
+def _position_bits(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    """Bits to code each target under the logits at its own position."""
+    return F.cross_entropy(logits.float(), targets, reduction="none") / LN2
+
+
+def read_keyed_payload_codes(
+    model: nn.Module,
+    store: PackedSequenceStore,
+    *,
+    key_residues: int,
+    objective: str,
+    device: torch.device,
+    batch_sequences: int = KEYED_PAYLOAD_READOUT_BATCH,
+    filler_seed: int = KEYED_PAYLOAD_FILLER_SEED,
+    random_order_seed: int = PROBE_MASK_SEED,
+) -> dict[str, Any]:
+    """`KEYED_PAYLOAD_READOUT_NOTE`: the joint code of each payload given its key, under each order the
+    objective can express, and under a prefix that carries no key information.
+
+    `ar` is coded in one forward pass, because causal attention already hides every position after the one
+    being coded; a masked objective needs one pass per payload position, to hide them itself.
+    """
+    canon = canonicalize_objective(objective)
+    rows = _fixed_width_rows(store)
+    key, width = int(key_residues), rows.shape[1]
+    payload = width - key
+    if payload < 1 or key < 1:
+        raise ValueError(f"A keyed payload needs a key and a payload, got {key} key residues of {width}")
+    filler_rng = np.random.default_rng(int(filler_seed))
+    order_rng = np.random.default_rng(int(random_order_seed))
+    readings: dict[str, list[np.ndarray]] = {"left_to_right": [], "filler_prefix": [], "random_order": []}
+    model.eval()
+    with torch.no_grad():
+        for start in range(0, rows.shape[0], int(batch_sequences)):
+            block = rows[start : start + int(batch_sequences)]
+            truth = torch.as_tensor(block, dtype=torch.long, device=device)
+            filler = truth.clone()
+            filler[:, key:] = torch.as_tensor(
+                filler_rng.integers(0, VOCAB_AA, size=(block.shape[0], payload)), dtype=torch.long, device=device
+            )
+            if bool((filler[:, key:] == truth[:, key:]).all(dim=1).any()):
+                raise RuntimeError(
+                    f"The filler payload of seed {int(filler_seed)} reproduces a payload of this corpus, so it "
+                    "carries the key information the control exists to withhold; give the readout a seed no corpus uses"
+                )
+            if canon == "ar":
+                for name, shown in (("left_to_right", truth), ("filler_prefix", filler)):
+                    lengths = torch.full((block.shape[0],), width, dtype=torch.long, device=device)
+                    prepared = prepare_ar_batch(shown, lengths)
+                    logits = model(prepared.input_ids, prepared.attention_mask, right_padded=True)
+                    bits = _position_bits(logits[:, key:width].transpose(1, 2), truth[:, key:width])
+                    readings[name].append(bits.sum(dim=-1).double().cpu().numpy())
+                continue
+            valid = torch.ones_like(truth, dtype=torch.bool)
+            for name, shown in (("left_to_right", truth), ("filler_prefix", filler)):
+                total = torch.zeros(block.shape[0], dtype=torch.float64, device=device)
+                for j in range(payload):
+                    inp = shown.clone()
+                    inp[:, key + j :] = MASK_TOKEN_ID
+                    logits = model(inp, valid, right_padded=True)
+                    total += _position_bits(logits[:, key + j], truth[:, key + j]).double()
+                readings[name].append(total.cpu().numpy())
+            # Any order the objective can condition on: reveal a random permutation of the payload one at a time
+            order = torch.as_tensor(
+                np.argsort(order_rng.random((block.shape[0], payload)), axis=1) + key, dtype=torch.long, device=device
+            )
+            total = torch.zeros(block.shape[0], dtype=torch.float64, device=device)
+            revealed = torch.zeros_like(truth, dtype=torch.bool)
+            revealed[:, :key] = True
+            for k in range(payload):
+                inp = torch.where(revealed, truth, torch.full_like(truth, MASK_TOKEN_ID))
+                logits = model(inp, valid, right_padded=True)
+                at = order[:, k]
+                picked = logits[torch.arange(block.shape[0], device=device), at]
+                target = truth[torch.arange(block.shape[0], device=device), at]
+                total += _position_bits(picked, target).double()
+                revealed[torch.arange(block.shape[0], device=device), at] = True
+            readings["random_order"].append(total.cpu().numpy())
+
+    out: dict[str, Any] = {
+        "note": KEYED_PAYLOAD_READOUT_NOTE,
+        "objective": canon,
+        "sequences": int(rows.shape[0]),
+        "key_residues": key,
+        "payload_residues": payload,
+        "payload_residues_total": int(rows.shape[0]) * payload,
+    }
+    for name, parts in readings.items():
+        if not parts:
+            out[name] = None
+            continue
+        per_sequence = np.concatenate(parts)
+        out[name] = {
+            "code_bits": float(per_sequence.sum()),
+            "bits_per_payload_residue": float(per_sequence.sum() / (per_sequence.size * payload)),
+        }
+    out["prefix_information_bits"] = (
+        out["filler_prefix"]["code_bits"] - out["left_to_right"]["code_bits"]
+        if out["left_to_right"] is not None and out["filler_prefix"] is not None
+        else None
+    )
+    return out
+
+
 def keyed_payload_code_lengths(
     keys: int,
     payload_residues: int,
@@ -1803,6 +1936,8 @@ __all__ = [
     "ESTIMATOR_BLOCK",
     "ESTIMATOR_ONLINE",
     "KEYED_PAYLOAD_CONCENTRATION",
+    "KEYED_PAYLOAD_FILLER_SEED",
+    "KEYED_PAYLOAD_READOUT_NOTE",
     "KEYED_PAYLOAD_TABLE_SCHEMA",
     "PLANTED_CODE_TABLE_CONCENTRATIONS",
     "PLANTED_CODE_TABLE_SCHEMA",
@@ -1824,6 +1959,7 @@ __all__ = [
     "mask_group_ids",
     "keyed_payload_code_lengths",
     "keyed_payload_reachability",
+    "read_keyed_payload_codes",
     "planted_code_lengths",
     "probe_ladder",
     "run_prequential_suite_worker",

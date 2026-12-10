@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,8 @@ import pytest
 import torch
 
 from src.infosd.architectures.spec import LN2
+from src.infosd.supply_demand.objectives import PackedSequenceStore
+from src.infosd.supply_demand.spec import BOS_TOKEN_ID
 from src.infosd.panmodal_arena import prequential_demand
 from src.infosd.prospective_validation import prequential_estimator_suite as suite
 from src.infosd.prospective_validation.demand_supply_matrix import (
@@ -699,3 +702,120 @@ def test_keyed_payload_corpus_is_one_uniform_payload_addressed_by_a_key_the_sequ
             suite.load_probe_corpus({**descriptor, "key_digits": digits_val, "key_copies": copies_val}, None)
     with pytest.raises(ValueError, match="cannot be told apart"):
         suite.load_probe_corpus({**descriptor, "key_digits": 1, "m_superfamilies": suite.VOCAB_AA + 1}, None)
+
+
+class _KeyedPayloadStub(torch.nn.Module):
+    """A model that returns the payload a key addresses, from the key or only from an intact payload prefix.
+
+    `mode` is "key" for a model that has stored the map, "uniform" for one that has stored nothing, and "prefix"
+    for one that answers only when it is shown the true payload residues before the position it is coding, which
+    is what the filler readout is there to catch.
+    """
+
+    def __init__(self, payloads: dict[int, np.ndarray], key_digits: int, key_residues: int, mode: str) -> None:
+        super().__init__()
+        self.payloads, self.digits, self.key, self.mode = payloads, key_digits, key_residues, mode
+
+    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, right_padded: bool = True) -> torch.Tensor:
+        out = torch.zeros(input_ids.shape[0], input_ids.shape[1], suite.VOCAB_AA)
+        if self.mode == "uniform":
+            return out
+        offset = 1 if int(input_ids[0, 0]) == BOS_TOKEN_ID else 0
+        for b in range(input_ids.shape[0]):
+            digits = [int(input_ids[b, offset + i]) for i in range(self.digits)]
+            key = sum(d * suite.VOCAB_AA ** (self.digits - 1 - i) for i, d in enumerate(digits))
+            payload = self.payloads.get(key)
+            if payload is None:
+                continue
+            for j, symbol in enumerate(payload):
+                at = self.key + j
+                if at >= input_ids.shape[1]:
+                    break
+                if self.mode == "prefix":
+                    shown = input_ids[b, self.key + offset : at + offset].tolist()
+                    if shown != [int(s) for s in payload[:j]]:
+                        continue
+                out[b, at, int(symbol)] = 40.0
+        return out
+
+
+def test_keyed_payload_readout_codes_the_payload_under_every_order_each_objective_can_express() -> None:
+    """A model that has stored the map codes the payload at nil bits under every order and every objective, and one
+    that has stored nothing at log2 A; `ar` has no random order to be read under, because causal attention fixes
+    it to one. The filler readout reads nil for a model that answers from the key and the whole payload for one
+    that answers only from the prefix it was shown."""
+    keys, payload, digits, copies = 24, 6, 2, 2
+    descriptor = {
+        "kind": suite.CORPUS_PLANTED_FAMILIES, "m_superfamilies": keys, "length": payload,
+        "sequences_per_family": 4, "reserved_sequences": 4, "held_out_sequences": 12,
+        "unseen_fold_families": 4, "concentration": suite.KEYED_PAYLOAD_CONCENTRATION,
+        "key_digits": digits, "key_copies": copies, "seed": 20261209,
+    }
+    corpus = suite.load_probe_corpus(descriptor, None)
+    key_residues = digits * copies
+    powers = suite.VOCAB_AA ** np.arange(digits - 1, -1, -1, dtype=np.int64)
+    payloads = {
+        int(row[:digits] @ powers): row[key_residues:] for row in suite._fixed_width_rows(corpus.stream)
+    }
+    assert len(payloads) == keys
+    uniform_bits = math.log2(suite.VOCAB_AA)
+    device = torch.device("cpu")
+
+    for objective in suite.OBJECTIVES:
+        canon = suite.TRAINING_OBJECTIVE[objective]
+        read = partial(
+            suite.read_keyed_payload_codes,
+            store=corpus.unseen_homolog,
+            key_residues=key_residues,
+            objective=canon,
+            device=device,
+        )
+        stored = read(_KeyedPayloadStub(payloads, digits, key_residues, "key"))
+        empty = read(_KeyedPayloadStub(payloads, digits, key_residues, "uniform"))
+        assert stored["objective"] == canon and stored["payload_residues"] == payload
+        assert stored["payload_residues_total"] == payload * int(corpus.unseen_homolog.lengths.size)
+        # The one order all three can express, so the three are compared under one code
+        assert stored["left_to_right"]["bits_per_payload_residue"] == pytest.approx(0.0, abs=1.0e-9)
+        assert empty["left_to_right"]["bits_per_payload_residue"] == pytest.approx(uniform_bits)
+        # Only a masked objective can condition on an arbitrary subset, so only it has a random-order reading
+        if canon == "ar":
+            assert stored["random_order"] is None and empty["random_order"] is None
+        else:
+            assert stored["random_order"]["bits_per_payload_residue"] == pytest.approx(0.0, abs=1.0e-9)
+            assert empty["random_order"]["bits_per_payload_residue"] == pytest.approx(uniform_bits)
+        # A model that answers from the key owes the prefix nothing; the control says so in bits
+        assert stored["prefix_information_bits"] == pytest.approx(0.0, abs=1.0e-9)
+        assert empty["prefix_information_bits"] == pytest.approx(0.0, abs=1.0e-9)
+        # A model that answers only from the prefix it was shown is caught by the same control
+        leaning = read(_KeyedPayloadStub(payloads, digits, key_residues, "prefix"))
+        assert leaning["left_to_right"]["bits_per_payload_residue"] == pytest.approx(0.0, abs=1.0e-9)
+        assert leaning["filler_prefix"]["bits_per_payload_residue"] > 0.5 * uniform_bits
+        assert leaning["prefix_information_bits"] > 0.0
+
+    # A filler drawn from the corpus's own seed is the corpus's own payload table, which would withhold nothing
+    # and read nil for every model; the readout refuses that rather than reporting a control it does not have
+    with pytest.raises(RuntimeError, match="reproduces a payload of this corpus"):
+        suite.read_keyed_payload_codes(
+            _KeyedPayloadStub(payloads, digits, key_residues, "uniform"),
+            corpus.unseen_homolog,
+            key_residues=key_residues,
+            objective="mlm_15",
+            device=device,
+            filler_seed=int(descriptor["seed"]),
+        )
+    assert suite.KEYED_PAYLOAD_FILLER_SEED != descriptor["seed"]
+
+    # A readout needs one sequence width, and says so rather than reshaping whatever it was handed
+    ragged = PackedSequenceStore(
+        tokens_flat=np.zeros(key_residues + payload + 3, dtype=np.uint8),
+        offsets=np.array([0, key_residues + payload, key_residues + payload + 3], dtype=np.int64),
+        lengths=np.array([key_residues + payload, 3], dtype=np.int32),
+    )
+    with pytest.raises(ValueError, match="one sequence width"):
+        suite.read_keyed_payload_codes(
+            _KeyedPayloadStub(payloads, digits, key_residues, "uniform"),
+            ragged,
+            key_residues=key_residues,
+            objective="mlm_15",
+            device=device,
+        )
