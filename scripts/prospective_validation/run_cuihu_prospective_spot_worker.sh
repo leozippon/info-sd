@@ -137,13 +137,10 @@ require_eight_gpus() {
   exit 1
 }
 
-run_torchrun() {
-  "${TORCHRUN_BIN}" \
-    --standalone \
-    --nnodes=1 \
-    --nproc_per_node="${NGPUS}" \
-    --master_port="${MASTER_PORT}" \
-    "$@" >> "${RUN_LOG}" 2>&1 &
+# run_child <command>...: run one child process, logged to RUN_LOG, that SIGTERM reaches through _forward_term. A
+# preempted child (rc 75 or 143) ends the worker with its exit code; any other code is returned.
+run_child() {
+  "$@" >> "${RUN_LOG}" 2>&1 &
   CHILD_PID=$!
   wait "${CHILD_PID}"
   RC=$?
@@ -155,26 +152,8 @@ run_torchrun() {
   return "${RC}"
 }
 
-# One copy of a single-process command per visible GPU (CUDA_VISIBLE_DEVICES=<g>, no torchrun, WORLD_SIZE unset);
-# SIGTERM reaches every copy through _forward_term. Returns the first nonzero exit code once all copies have exited.
-run_per_gpu() {
-  local g pid r rc=0
-  CHILD_PIDS=()
-  for (( g = 0; g < NGPUS; g++ )); do
-    env -u WORLD_SIZE -u RANK -u LOCAL_RANK CUDA_VISIBLE_DEVICES="${g}" "$@" >> "${RUN_LOG}" 2>&1 &
-    CHILD_PIDS+=("$!")
-  done
-  for pid in "${CHILD_PIDS[@]}"; do
-    wait "${pid}"
-    r=$?
-    [[ "${rc}" == "0" ]] && rc="${r}"
-  done
-  CHILD_PIDS=()
-  if [[ "${PREEMPTED}" == "1" || "${rc}" == "75" || "${rc}" == "143" ]]; then
-    echo "[$(date -Is)] Preempted cleanly (rc=${rc}); atomic checkpoints sealed." | tee -a "${RUN_LOG}"
-    exit "${rc}"
-  fi
-  return "${rc}"
+run_torchrun() {
+  run_child "${TORCHRUN_BIN}" --standalone --nnodes=1 --nproc_per_node="${NGPUS}" --master_port="${MASTER_PORT}" "$@"
 }
 
 # A worker makes one pass over a lease-based run queue and skips runs whose lease is still fresh, e.g. one held by
@@ -237,6 +216,36 @@ drain_queue() {
     sleep 960 &
     wait $!
   done
+}
+
+# drain_per_gpu <queue> <out_dir> <command>...: one single-process worker per visible GPU (CUDA_VISIBLE_DEVICES=<g>,
+# no torchrun, WORLD_SIZE unset), each draining its own queue file at world size 1 with
+# `<command> --queue-json <file>`. Once the sweep is split, GPU g drains the shard of task key <task key>_gpu<g>, so
+# no two processes contend for one lease. SIGTERM reaches every copy through _forward_term. Returns the first
+# nonzero exit code once all copies have exited.
+drain_per_gpu() {
+  local queue="$1" out_dir="$2" g pid r rc=0
+  shift 2
+  CHILD_PIDS=()
+  for (( g = 0; g < NGPUS; g++ )); do
+    (
+      CHILD_PIDS=()
+      trap _forward_term TERM INT
+      TASK_KEY="${TASK_KEY}_gpu${g}"
+      gpu_queue="$(worker_queue "${queue}" "${out_dir}")" || exit 1
+      export CUDA_VISIBLE_DEVICES="${g}"
+      unset WORLD_SIZE RANK LOCAL_RANK
+      drain_queue "${gpu_queue}" "${out_dir}" 1 run_child "$@" --queue-json "${gpu_queue}"
+    ) &
+    CHILD_PIDS+=("$!")
+  done
+  for pid in "${CHILD_PIDS[@]}"; do
+    wait "${pid}"
+    r=$?
+    [[ "${rc}" == "0" ]] && rc="${r}"
+  done
+  CHILD_PIDS=()
+  return "${rc}"
 }
 
 # run_queue_until_drained <queue> <out_dir> <phase> <bundle_dir> [run-worker options]: the demand/supply run-worker
@@ -376,12 +385,12 @@ PY
 
   capacity_knee_*)
     # Three-objective capacity-knee sweep. One queue and one output directory serve two lanes and a worker leases
-    # only specs of its own world size: capacity_knee_small runs the single-GPU lane as one process per GPU, every
-    # other key the 8-GPU lane under torchrun.
+    # only specs of its own world size: capacity_knee_small runs the single-GPU lane as one process per GPU, each on
+    # its own queue shard (drain_per_gpu), every other key the 8-GPU lane under torchrun.
     KNEE_PY="${CODE_ROOT}/scripts/prospective_validation/run_three_objective_capacity_knee.py"
     KNEE_OUT="${PROSP_ROOT}/three_objective_capacity_knee"
-    KNEE_QUEUE="$(worker_queue "${KNEE_OUT}/three_objective_capacity_knee_queue.json" "${KNEE_OUT}")" || exit 1
-    KNEE_ARGS=(run-worker --queue-json "${KNEE_QUEUE}" --out-dir "${KNEE_OUT}"
+    KNEE_QUEUE="${KNEE_OUT}/three_objective_capacity_knee_queue.json"
+    KNEE_ARGS=(run-worker --out-dir "${KNEE_OUT}"
       --bundle-dir "${INPUTS_ROOT}/three_objective_capacity_knee_bundle" --checkpoint-interval-sec 240)
     # Per-GPU memory once a minute, to see how close the steps come to the 80 GB limit.
     if command -v nvidia-smi >/dev/null 2>&1; then
@@ -390,10 +399,11 @@ PY
       GPU_MEM_PID=$!
     fi
     if [[ "${TASK_KEY}" == capacity_knee_small ]]; then
-      drain_queue "${KNEE_QUEUE}" "${KNEE_OUT}" 1 run_per_gpu "${PYTHON_BIN}" "${KNEE_PY}" "${KNEE_ARGS[@]}"
+      drain_per_gpu "${KNEE_QUEUE}" "${KNEE_OUT}" "${PYTHON_BIN}" "${KNEE_PY}" "${KNEE_ARGS[@]}"
     else
       require_eight_gpus
-      drain_queue "${KNEE_QUEUE}" "${KNEE_OUT}" 8 run_torchrun "${KNEE_PY}" "${KNEE_ARGS[@]}"
+      KNEE_QUEUE="$(worker_queue "${KNEE_QUEUE}" "${KNEE_OUT}")" || exit 1
+      drain_queue "${KNEE_QUEUE}" "${KNEE_OUT}" 8 run_torchrun "${KNEE_PY}" "${KNEE_ARGS[@]}" --queue-json "${KNEE_QUEUE}"
     fi
     rc=$?
     [[ -n "${GPU_MEM_PID:-}" ]] && kill "${GPU_MEM_PID}" 2>/dev/null
