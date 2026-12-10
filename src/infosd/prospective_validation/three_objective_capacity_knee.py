@@ -1402,7 +1402,7 @@ def run_knee_worker(
 TURNOVER_MIN_DROP_BITS: float = 0.01
 ELBOW_GRID_POINTS: int = 200
 CURVE_METRICS: tuple[str, ...] = (
-    "L_T", "L_H", "L_F", "L_F_cal", "Delta_cal",
+    "L_T", "L_H", "L_F", "L_T_cal", "L_H_cal", "L_F_cal", "Delta_cal",
     "delta_h_shared_cal", "delta_h_family", "delta_h_reuse", "delta_h_individual",
 )  # fmt: skip
 PROBE_METRICS: tuple[str, ...] = ("burial_r2", "contact_auroc", "contact_p_at_l", "contact_p_at_l5")
@@ -1626,7 +1626,7 @@ def _curve_rows(cell: Mapping[str, Sequence[Mapping[str, Any]]]) -> list[dict[st
             row[key] = _mean(values) if values else None
         d_tokens = float(points[0]["d_tokens"])
         row["saved_traffic_bits_per_param"] = d_tokens * max(0.0, float(LOG2_20) - row["L_T"]) / row["n_params_total"]
-        row["individual_bits_per_param"] = d_tokens * max(0.0, row["delta_h_individual"]) / row["n_params_total"]
+        row["individual_bits_per_param"] = d_tokens * max(0.0, row["L_H_cal"] - row["L_T"]) / row["n_params_total"]
         row["delta_h_reuse_by_seed"] = [float(p["delta_h_reuse"]) for p in points]
         rows.append(row)
     return sorted(rows, key=lambda r: r["n_params_total"])
@@ -1896,11 +1896,13 @@ def analyze_knee_sweep(
     the two regimes (elbows before the first epoch with an interior maximum, maxima from then on);
     `E_gen`, `E_mem`, `W` and the trajectory turnover per capacity. Supply constants from three sources:
     (i) the earlier random-pool receipts under `receipts_root`, (ii) in-sweep, (iii) this trainer's
-    random-pool runs. In-sweep, `saved_traffic_bits_per_param = D [log2(20) - L_T]_+ / P` is reported but is
-    not a supply constant (a reusable bit is cashed in on many residues, so it grows without bound as `P`
-    shrinks); `individual_bits_per_param = D [L_H_cal - L_T_cal]_+ / P` counts only bits that do not
-    transfer to held-out homologs, a lower bound on `c(t)`, and its maximum over capacities enters the
-    alignment. Knees are aligned per epoch across objectives against every source.
+    random-pool runs. In-sweep, `D [H_ref - L_T]_+ / P` is reported for two references. With
+    `H_ref = log2(20)` (`saved_traffic_bits_per_param`) it is not a supply constant: a reusable bit is cashed
+    in on many residues, so it grows without bound as `P` shrinks. With `H_ref = L_H_cal`
+    (`individual_bits_per_param`; `L_T` is the uncalibrated loss the model achieves on its training set,
+    `L_H_cal` what those residues cost without memorizing them) it counts only bits that do not transfer to
+    held-out homologs, a lower bound on `c(t)`; its maximum over capacities enters the alignment. Knees are
+    aligned per epoch across objectives against every source.
     """
     receipts = load_knee_receipts(out_dir)
     rng = np.random.default_rng(int(bootstrap_seed))

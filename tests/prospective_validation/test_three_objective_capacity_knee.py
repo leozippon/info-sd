@@ -404,7 +404,8 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
         individual = 0.02 if early else 0.05 + (0.10 if p > knee_p[objective] else 0.0)
         l_h = LOG2_20 - reuse
         return {
-            "epoch": epoch, "L_F": l_h + 0.08, "L_F_cal": l_h + 0.08, "Delta_cal": 0.0, "L_H": l_h, "L_T": l_h - individual,
+            "epoch": epoch, "L_F": l_h + 0.08, "L_F_cal": l_h + 0.08, "Delta_cal": 0.0, "L_H": l_h, "L_H_cal": l_h,
+            "L_T": l_h - individual - 0.03, "L_T_cal": l_h - individual,  # calibration deflates the memorized part
             "delta_h_shared_cal": reuse - 0.08, "delta_h_family": 0.08, "delta_h_reuse": reuse, "delta_h_individual": individual,
             "frozen_probes": {"burial_r2": 0.2, "contact_auroc": 0.6, "contact_p_at_l": 0.1, "contact_p_at_l5": None},
         }  # fmt: skip
@@ -477,7 +478,7 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
         assert list(block["regimes"]["capacity_limited_elbow_p"]) == ["14"] and list(block["regimes"]["over_capacity_maximum_p"]) == ["40"]
         assert block["capacities"]["150m"]["E_mem"] is not None and block["capacities"]["0.1m"]["E_mem"] is None
         row = block["curves"]["40"][-1]  # in-sweep supply: D [.]_+ / P with both references
-        assert row["individual_bits_per_param"] == pytest.approx(12e6 * 0.15 / 150e6)
+        assert row["individual_bits_per_param"] == pytest.approx(12e6 * 0.18 / 150e6)  # L_H_cal against the raw L_T
         assert row["saved_traffic_bits_per_param"] == pytest.approx(12e6 * (LOG2_20 - row["L_T"]) / 150e6)
         assert row["burial_r2"] == pytest.approx(0.2) and row["contact_p_at_l5"] is None
 
