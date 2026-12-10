@@ -66,7 +66,6 @@ ACCEPTED_FROZEN_FLAGSHIP_PREDICTIONS_SCHEMAS: frozenset[str] = frozenset(
 )
 
 PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA: str = "infosd_flagship_adjacent_controls_manifest"
-STAGE3_PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA: str = PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA
 PROSPECTIVE_CONTROLS_AUDIT_SCHEMA: str = "infosd_flagship_adjacent_controls_audit"
 
 DEFAULT_FROZEN_PREDICTIONS_FILENAME: str = "frozen_flagship_sizing_predictions.json"
@@ -404,7 +403,7 @@ def extract_canonical_sizing_inputs(
     }
 
 
-def _build_control_stage3_config(
+def _build_control_flagship_config(
     *,
     control_key: str,
     model_spec: ArenaModelSpec,
@@ -574,7 +573,7 @@ def freeze_flagship_sizing_predictions(
             b_ext_bits=inputs["B_ext"],
         )
         planned_toks = int(marginal_control_real_tokens) if ctrl_key == "2.0_P_star" else int(flagship_real_tokens)
-        s3_cfg = _build_control_stage3_config(
+        control_cfg = _build_control_flagship_config(
             control_key=ctrl_key,
             model_spec=mspec,
             planned_real_tokens=planned_toks,
@@ -601,15 +600,15 @@ def freeze_flagship_sizing_predictions(
             "B_ext": float(ctrl_ledger["B_ext"]),
             "eta_t": float(ctrl_ledger["eta_t"]),
             "planned_realized_tokens": planned_toks,
-            "struct_batch_ratio": float(s3_cfg.struct_batch_ratio),
+            "struct_batch_ratio": float(control_cfg.struct_batch_ratio),
             "lambda_contact": float(mspec.lambda_contact),
             "lambda_burial": float(mspec.lambda_burial),
             "lambda_final_burial": float(mspec.lambda_final_burial),
-            "use_sequence_packing": bool(s3_cfg.use_sequence_packing),
-            "target_global_real_tokens": int(s3_cfg.target_global_real_tokens or target_global_real_tokens),
+            "use_sequence_packing": bool(control_cfg.use_sequence_packing),
+            "target_global_real_tokens": int(control_cfg.target_global_real_tokens or target_global_real_tokens),
             "model_spec": mspec.to_dict(),
             "parameter_counts": brk,
-            "stage3_flagship_config": s3_cfg.to_dict(),
+            "stage3_flagship_config": control_cfg.to_dict(),
         }
 
     # Build sparse realized-token milestone predictions (including marginal_control_real_tokens + 25B, 50B, 75B, ...)
@@ -758,7 +757,7 @@ def freeze_flagship_sizing_predictions(
 
 
 # --------------------------------------------------------------------------- #
-# 3. Hard Pre-Launch Git-Commit Verifier & Stage-3 Manifest Emitter
+# 3. Hard Pre-Launch Git-Commit Verifier & Flagship Control Manifest Emitter
 # --------------------------------------------------------------------------- #
 
 
@@ -843,7 +842,7 @@ def verify_flagship_freeze_committed(
     if blob_proc.returncode != 0:
         raise PreLaunchFreezeError(
             f"Pre-launch freeze gate refused launch: {rel_freeze!r} is NOT committed in git HEAD ({head_commit[:12]}). "
-            f"Commit {fp.name} before emitting or launching Stage-3 0.5 P* / 1.0 P* / 2.0 P* manifests!"
+            f"Commit {fp.name} before emitting or launching flagship 0.5 P* / 1.0 P* / 2.0 P* manifests!"
         )
 
     head_blob_sha = hashlib.sha256(blob_proc.stdout).hexdigest()
@@ -875,13 +874,13 @@ def verify_flagship_freeze_committed(
     }
 
 
-def emit_stage3_prospective_control_manifests(
+def emit_flagship_prospective_control_manifests(
     *,
     freeze_json_path: Path | str,
     output_dir: Path | str,
     repo_root: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Enforce `verify_flagship_freeze_committed` and emit Stage-3 `0.5 P* / 1.0 P* / 2.0 P*` execution manifests."""
+    """Enforce `verify_flagship_freeze_committed` and emit flagship `0.5 P* / 1.0 P* / 2.0 P*` execution manifests."""
     verification = verify_flagship_freeze_committed(freeze_json_path, repo_root=repo_root)
 
     fp = Path(freeze_json_path).resolve()
@@ -931,9 +930,6 @@ def emit_stage3_prospective_control_manifests(
         manifest,
     )
     return manifest
-
-
-emit_flagship_prospective_control_manifests = emit_stage3_prospective_control_manifests
 
 
 def audit_prospective_control_receipts(
@@ -1015,10 +1011,8 @@ __all__ = [
     "PROSPECTIVE_CONTROLS_AUDIT_SCHEMA",
     "PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA",
     "PreLaunchFreezeError",
-    "STAGE3_PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA",
     "audit_prospective_control_receipts",
     "emit_flagship_prospective_control_manifests",
-    "emit_stage3_prospective_control_manifests",
     "extract_canonical_sizing_inputs",
     "freeze_flagship_sizing_predictions",
     "solve_champion_control_model_spec",

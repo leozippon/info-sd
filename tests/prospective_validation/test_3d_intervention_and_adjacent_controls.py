@@ -853,9 +853,9 @@ def test_freeze_flagship_sizing_adjacent_controls_and_git_commit_gate(tmp_path: 
         assert c["use_sequence_packing"] is True
         assert c["target_global_real_tokens"] == 1_048_576
         # Validate Stage3FlagshipConfig round-trips cleanly with semantic de-numbered experiment tag
-        s3_cfg = Stage3FlagshipConfig.from_dict(c["stage3_flagship_config"])
-        assert s3_cfg.struct_batch_ratio == pytest.approx(0.40)
-        assert s3_cfg.extra_tags["prospective_experiment"] == "flagship_adjacent_scale_controls"
+        control_cfg = Stage3FlagshipConfig.from_dict(c["stage3_flagship_config"])
+        assert control_cfg.struct_batch_ratio == pytest.approx(0.40)
+        assert control_cfg.extra_tags["prospective_experiment"] == "flagship_adjacent_scale_controls"
 
     assert ctrls["0.5_P_star"]["planned_realized_tokens"] == 100_000_000_000
     assert ctrls["1.0_P_star"]["planned_realized_tokens"] == 100_000_000_000

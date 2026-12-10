@@ -6,7 +6,7 @@ Subcommands:
     and emit `frozen_flagship_sizing_predictions.json` (+ `.sha256` + `git_commit`).
   - `verify-freeze-committed`: Hard pre-launch Git-commit gate checking `frozen_flagship_sizing_predictions.json`
     is committed cleanly in `git HEAD`.
-  - `emit-flagship-manifests` (`emit-stage3-manifests`): Enforce `verify_flagship_freeze_committed` and emit
+  - `emit-flagship-manifests`: Enforce `verify_flagship_freeze_committed` and emit
     `0.5 P* / 1.0 P* / 2.0 P*` execution manifests compatible with `scripts/panmodal_arena/run_panmodal_flagship.py`.
   - `audit-control-receipts`: Audit completed `0.5 P* / 1.0 P* / 2.0 P*` receipts against sealed pre-launch predictions.
 """
@@ -29,7 +29,7 @@ from src.infosd.prospective_validation.flagship_adjacent_controls import (  # no
     DEFAULT_FROZEN_PREDICTIONS_FILENAME,
     DEFAULT_SPARSE_MILESTONE_REAL_TOKENS,
     audit_prospective_control_receipts,
-    emit_stage3_prospective_control_manifests,
+    emit_flagship_prospective_control_manifests,
     freeze_flagship_sizing_predictions,
     verify_flagship_freeze_committed,
 )
@@ -96,10 +96,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--freeze-json", type=Path, required=True)
     p_ver.add_argument("--repo-root", type=Path, default=None)
 
-    # 3. emit-flagship-manifests (alias: emit-stage3-manifests)
+    # 3. emit-flagship-manifests
     p_emit = sub.add_parser(
         "emit-flagship-manifests",
-        aliases=["emit-stage3-manifests"],
         help="Enforce git HEAD commit verification and emit 0.5 P* / 1.0 P* / 2.0 P* execution manifests",
     )
     p_emit.add_argument("--freeze-json", type=Path, required=True)
@@ -169,8 +168,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
-    if args.subcommand in ("emit-flagship-manifests", "emit-stage3-manifests"):
-        man = emit_stage3_prospective_control_manifests(
+    if args.subcommand == "emit-flagship-manifests":
+        man = emit_flagship_prospective_control_manifests(
             freeze_json_path=args.freeze_json,
             output_dir=args.output_dir,
             repo_root=args.repo_root,
