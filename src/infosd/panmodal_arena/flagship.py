@@ -291,6 +291,7 @@ class FlagshipConfig:
     use_sequence_packing: bool = True
     pack_max_tokens: int = 4096
     target_global_real_tokens: int | None = None
+    global_batch_items: int | None = None
     open_ended_wsd_plateau: bool = False
     optimizer: str = "muon"
     peak_lr_override: float | None = None
@@ -340,6 +341,11 @@ class FlagshipConfig:
             raise ValueError(
                 f"target_global_real_tokens must be > 0 when specified, got {self.target_global_real_tokens}"
             )
+        if self.global_batch_items is not None:
+            if not bool(self.use_sequence_packing):
+                raise ValueError("global_batch_items is defined for packed training only")
+            if int(self.global_batch_items) < 1:
+                raise ValueError(f"global_batch_items must be >= 1 when specified, got {self.global_batch_items}")
         eff_open = bool(self.open_ended_wsd_plateau) or bool(self.bifurcation_spec.open_ended_wsd_plateau)
         if bool(self.open_ended_wsd_plateau) != eff_open:
             object.__setattr__(self, "open_ended_wsd_plateau", eff_open)
@@ -454,6 +460,8 @@ class FlagshipConfig:
             payload["milestone_checkpoint_every_tokens"] = int(self.milestone_checkpoint_every_tokens)
         if self.max_sampler_steps_per_epoch is not None:
             payload["max_sampler_steps_per_epoch"] = int(self.max_sampler_steps_per_epoch)
+        if self.global_batch_items is not None:
+            payload["global_batch_items"] = int(self.global_batch_items)
         assert_no_forbidden_infra_strings(payload, label="FlagshipConfig")
         return payload
 
@@ -464,6 +472,7 @@ class FlagshipConfig:
         raw_plr = data.get("peak_lr_override")
         raw_max_sep = data.get("max_sampler_steps_per_epoch")
         raw_tgt_toks = data.get("target_global_real_tokens")
+        raw_items = data.get("global_batch_items")
         raw_slope_thr = data.get("online_slope_threshold")
         return cls(
             run_id=str(data["run_id"]),
@@ -477,6 +486,7 @@ class FlagshipConfig:
             use_sequence_packing=bool(data.get("use_sequence_packing", True)),
             pack_max_tokens=int(data.get("pack_max_tokens", 4096)),
             target_global_real_tokens=None if raw_tgt_toks is None else int(raw_tgt_toks),
+            global_batch_items=None if raw_items is None else int(raw_items),
             open_ended_wsd_plateau=bool(data.get("open_ended_wsd_plateau", bspec.open_ended_wsd_plateau)),
             optimizer=str(data.get("optimizer", "muon")),
             peak_lr_override=None if raw_plr is None else float(raw_plr),
@@ -958,13 +968,22 @@ def execute_flagship_run(
             if config.target_global_real_tokens is not None
             else config.bifurcation_spec.global_batch_tokens
         )
-        eff_global_samples = resolve_real_token_global_batch_size(
-            dataset,
-            target_global_real_tokens=eff_target_real_tokens,
-            p_3d_batch_ratio=config.struct_batch_ratio,
-            num_replicas=ctx.world_size,
-            max_seq_len=config.model_spec.max_seq_len,
-        )
+        if config.global_batch_items is not None:
+            # An explicit item count fixes the data order whatever the world size, which must stripe it evenly;
+            # the token target then only sets the learning-rate scale and the nominal step count
+            if int(config.global_batch_items) % ctx.world_size != 0:
+                raise ValueError(
+                    f"global_batch_items={config.global_batch_items} does not divide across {ctx.world_size} ranks"
+                )
+            eff_global_samples = int(config.global_batch_items)
+        else:
+            eff_global_samples = resolve_real_token_global_batch_size(
+                dataset,
+                target_global_real_tokens=eff_target_real_tokens,
+                p_3d_batch_ratio=config.struct_batch_ratio,
+                num_replicas=ctx.world_size,
+                max_seq_len=config.model_spec.max_seq_len,
+            )
         per_rank_micro = max(1, int(config.micro_batch_size))
         if bool(config.use_sequence_packing):
             packed_rows_per_micro = max(

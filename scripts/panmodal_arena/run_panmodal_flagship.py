@@ -188,6 +188,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Target cross-rank real non-padding tokens per optimizer step (e.g. 1200000)",
     )
+    p.add_argument(
+        "--global-batch-items",
+        type=int,
+        default=None,
+        help=(
+            "Exact documents per optimizer step across all ranks (packed training; must divide by the world size). "
+            "Fixes the data order at every world size; without it the count is rounded from the token target per rank"
+        ),
+    )
     p.add_argument("--struct-batch-ratio", type=float, default=0.20)
     p.add_argument("--warmup-fraction", type=float, default=0.02)
     p.add_argument(
@@ -365,6 +374,7 @@ def build_flagship_config_from_args(args: argparse.Namespace) -> FlagshipConfig:
         use_sequence_packing=bool(args.use_sequence_packing),
         pack_max_tokens=int(args.pack_max_tokens),
         target_global_real_tokens=args.target_global_real_tokens,
+        global_batch_items=args.global_batch_items,
         open_ended_wsd_plateau=bool(args.open_ended_wsd_plateau),
         optimizer=str(args.optimizer),
         peak_lr_override=args.peak_lr,

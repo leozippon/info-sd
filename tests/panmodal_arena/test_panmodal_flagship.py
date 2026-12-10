@@ -111,7 +111,7 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     sha256_file,
 )
 from src.infosd.supply_demand.spec import AA20  # noqa: E402
-from src.infosd.supply_demand.training import setup_distributed  # noqa: E402
+from src.infosd.supply_demand.training import DistributedContext, setup_distributed  # noqa: E402
 
 torch.set_num_threads(2)
 
@@ -1514,6 +1514,67 @@ def test_60gpu_token_aware_sampler_and_sub_3pct_packing_waste(tmp_path: Path) ->
     pad_waste = 1.0 - (float(global_real_tokens) / float(max(1, global_padded_slots)))
     assert 1_000_000 <= global_real_tokens <= 2_000_000, f"Expected 1.0M-2.0M real tokens/step, got {global_real_tokens}"
     assert pad_waste < 0.03, f"Expected <3% padding waste across 60 GPUs, got {pad_waste * 100.0:.2f}%"
+
+
+def test_explicit_batch_item_count_fixes_the_data_order_at_every_world_size(tmp_path: Path) -> None:
+    mega_root = tmp_path / "megacorpus"
+    _build_toy_dual_track_megacorpus(mega_root)
+    base: dict[str, Any] = {
+        "run_id": "toy_item_count",
+        "track": TRACK_A_ID,
+        "model_spec": build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128),
+        "bifurcation_spec": Stage3BifurcationSpec(
+            total_tokens=40_000, global_batch_tokens=500, open_ended_wsd_plateau=True, warmup_tokens_override=500,
+            seed=20261209,
+        ),
+        "struct_batch_ratio": 0.50,
+        "micro_batch_size": 2,
+        "pack_max_tokens": 1024,
+        "target_global_real_tokens": 500,
+        "online_slope_threshold": -1.0,
+        "precision": "fp32",
+        "seed": 20261209,
+    }
+    cfg = FlagshipConfig(**base, global_batch_items=6)
+    assert FlagshipConfig.from_dict(cfg.to_dict()).global_batch_items == 6
+    assert "global_batch_items" not in FlagshipConfig(**base).to_dict()  # digests of runs without it are unchanged
+    with pytest.raises(ValueError, match="packed training only"):
+        FlagshipConfig(**base, global_batch_items=6, use_sequence_packing=False)
+
+    # The token target would give 4 items here; the explicit count wins and reaches the sampler unchanged
+    out_dir = tmp_path / "out"
+    paused = execute_flagship_run(
+        cfg, output_dir=out_dir, megacorpus_root=mega_root, ctx=setup_distributed(device="cpu"), stop_after_steps=2
+    )
+    assert paused["global_step"] == 2
+    header = read_step_log(
+        resolve_flagship_paths(out_dir, track=TRACK_A_ID, run_id=cfg.run_id).step_log_dir, cfg.run_id
+    ).headers[0]
+    assert (header["global_batch_items"], header["n_seq_per_global_batch"], header["n_3d_per_global_batch"]) == (6, 3, 3)
+
+    four_ranks = DistributedContext(rank=0, local_rank=0, world_size=4, device=torch.device("cpu"), is_distributed=False)
+    with pytest.raises(ValueError, match="does not divide across 4 ranks"):
+        execute_flagship_run(
+            dc_replace(cfg, run_id="toy_item_count_uneven"), output_dir=tmp_path / "uneven", megacorpus_root=mega_root,
+            ctx=four_ranks,
+        )
+
+    # The sampler stripes one global batch across the ranks, so its content is the same at every world size
+    dataset = IndexedPanModalDataset(
+        DualTrackCorpusIndex.load(mega_root / TRACK_A_DEFAULT_INDEX_FILENAME, megacorpus_root=mega_root)
+    )
+
+    def _global_batches(world_size: int) -> list[list[int]]:
+        rank_iters = [
+            iter(StratifiedPanModalMegacorpusSampler(
+                dataset, global_batch_size=6, max_seq_len=128, p_3d_batch_ratio=0.50, num_replicas=world_size,
+                rank=rank, seed=20261209,
+            ))
+            for rank in range(world_size)
+        ]
+        return [sorted(int(i) for it in rank_iters for i in next(it)) for _ in range(3)]
+
+    assert _global_batches(1) == _global_batches(2) == _global_batches(3)
 
 
 # --------------------------------------------------------------------------- #
