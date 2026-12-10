@@ -152,8 +152,51 @@ run_child() {
   return "${RC}"
 }
 
+# On a Spot pool a SIGTERM can land on one training rank while the launcher survives (per-GPU reclamation is the
+# working hypothesis, unconfirmed platform-side). A checkpointing worker then stops cleanly: rank 0 writes its
+# preemption checkpoint and prints the pass result with "status": "preempted", and every rank exits 143; but torchrun
+# reports a rank's 143 as a failure (rc 1) and terminates the ranks still running. run_torchrun records such a stop as
+# an eviction (exit 75) only if every rank that exited on its own exited 143 and rank 0 reported the preempted status
+# (printed after its atomic checkpoint save); ranks torchrun terminated have no exit code of their own. Ranks exiting
+# 143 without that report, or a stop within SIGNAL_STOP_MIN_SEC of the launcher's start (the supervisor's
+# --fast-fail-sec, so its crash-loop halt still applies), stay crashes. Each such stop appends one line to
+# ${LOG_DIR}/signal_stops/<task key>.jsonl.
+SIGNAL_STOP_MIN_SEC=300
+
 run_torchrun() {
+  local log_offset rc stop recorded_as
+  log_offset="$(stat -c %s "${RUN_LOG}")"
   run_child "${TORCHRUN_BIN}" --standalone --nnodes=1 --nproc_per_node="${NGPUS}" --master_port="${MASTER_PORT}" "$@"
+  rc=$?
+  [[ "${rc}" == "0" ]] && return 0
+  stop="$(torchrun_signal_stop "${log_offset}")" || return "${rc}"
+  recorded_as=crash
+  [[ "${stop}" == *'"checkpointed": true'* ]] && (( SECONDS >= SIGNAL_STOP_MIN_SEC )) && recorded_as=eviction
+  mkdir -p "${LOG_DIR}/signal_stops"
+  printf '{"at_utc": "%s", "task_key": "%s", "launcher_seconds": %d, "recorded_as": "%s", %s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${TASK_KEY}" "${SECONDS}" "${recorded_as}" "${stop#\{}" \
+    >> "${LOG_DIR}/signal_stops/${TASK_KEY}.jsonl"
+  echo "[$(date -Is)] [${TASK_KEY}] torchrun ranks exited 143 (${stop}); recorded as ${recorded_as}." | tee -a "${RUN_LOG}"
+  [[ "${recorded_as}" == eviction ]] && exit 75
+  return "${rc}"
+}
+
+# torchrun_signal_stop <log offset>: succeeds, printing {"rank_exit_codes", "checkpointed", "preempted_run_id"}, when
+# every rank exit code torchrun reported after <offset> in RUN_LOG is 143; "checkpointed" tells whether rank 0 printed a
+# pass result with "status": "preempted".
+torchrun_signal_stop() {
+  "${PYTHON_BIN}" - "${RUN_LOG}" "$1" <<'PY_STOP'
+import json, re, sys
+with open(sys.argv[1], "rb") as fh:
+    fh.seek(int(sys.argv[2]))
+    text = fh.read().decode("utf-8", "replace")
+# torchrun's failure summary lists every rank that exited on its own before it terminated the rest
+codes = [int(c) for c in re.findall(r"exitcode\s*:\s*(-?\d+)", text)]
+if not codes or any(c != 143 for c in codes):
+    sys.exit(1)
+run = re.search(r'"preempted_run_id": "([^"]+)"', text) if '"status": "preempted"' in text else None
+print(json.dumps({"rank_exit_codes": codes, "checkpointed": run is not None, "preempted_run_id": run and run.group(1)}))
+PY_STOP
 }
 
 # A worker makes one pass over a lease-based run queue and skips runs whose lease is still fresh, e.g. one held by
