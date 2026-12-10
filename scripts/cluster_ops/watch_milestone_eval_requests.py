@@ -52,7 +52,6 @@ UPLOADS_TAG = "INFOSD_UPLOADS"
 EVAL_SUBDIR = "milestone_evals"
 SUMMARY_FILENAME = "milestone_summary.json"
 JOB_PREFIX = "infosd-mseval-"
-MAX_JOB_NAME_LEN = 32  # Xirang: 4-32 characters of [a-z0-9-]
 DEFAULT_RESULTS_ROOT = REPO_ROOT / "results/flagship_sizing_and_pretraining/panmodal_flagship/milestone_evals"
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -130,7 +129,6 @@ def parse_listing(text: str) -> tuple[list[Request], list[str]]:
         name, marker_b64, digest, summary_b64 = parts[1:]
         try:
             doc = validate_request(_decode_json(marker_b64))
-            job_base_name(doc)
             summary = None if summary_b64 == "-" else _decode_json(summary_b64)
         except ValueError as err:  # includes JSON and UTF-8 decoding errors
             errors.append(f"{name}: {err}")
@@ -142,15 +140,13 @@ def parse_listing(text: str) -> tuple[list[Request], list[str]]:
 
 
 def job_base_name(doc: dict) -> str:
-    """`infosd-mseval-<run digest>-<track letter>-<token count>`; the run digest keeps reruns of a stem apart."""
-    run = hashlib.sha256(str(doc["run_id"]).encode("utf-8")).hexdigest()[:6]
-    track = re.sub(r"^track_([a-z])_.*$", r"\1", str(doc["track"]))
-    stem = re.sub(r"^ckpt_tok_", "", str(doc["milestone_stem"]))
-    slug = re.sub(r"[^a-z0-9]+", "-", f"{track}-{stem}".lower()).strip("-")
-    name = f"{JOB_PREFIX}{run}-{slug}"
-    if len(name) + len("-a9") > MAX_JOB_NAME_LEN:
-        raise ValueError(f"job name {name!r} exceeds {MAX_JOB_NAME_LEN} characters")
-    return name
+    """`infosd-mseval-<digest of run, track and stem>`: 26 characters, so `-a<attempt>` fits Xirang's 32 for any stem.
+
+    An epoch milestone's stem is its exact realized-token count, too long to spell out; the decision log names the
+    marker each job was created for.
+    """
+    identity = "\n".join(str(doc[k]) for k in ("run_id", "track", "milestone_stem"))
+    return JOB_PREFIX + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
 
 
 def eval_launch_spec(req: Request, *, run_dir: str, preset: str, assets_dir: str, shield: str | None) -> dict:

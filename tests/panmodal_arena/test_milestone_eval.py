@@ -322,7 +322,8 @@ def test_watcher_creates_one_job_per_verified_request_retries_and_stages_receipt
 ) -> None:
     storage = tmp_path / "storage"
     monkeypatch.setattr(watch.xirang, "STORAGE_ROOT", str(storage))
-    out, doc = _marker(storage)  # run dir "run" under the storage root
+    # Run dir "run" under the storage root; an epoch milestone's stem is its exact realized-token count
+    out, doc = _marker(storage, stem="ckpt_tok_123456789012")
     write_request(out / "milestones", doc)
     (out / "milestones" / "bad.eval_request.json").write_text("{}", encoding="utf-8")
     ckpt = out / doc["checkpoint_relpath"]
@@ -347,7 +348,7 @@ def test_watcher_creates_one_job_per_verified_request_retries_and_stages_receipt
     assert watcher.cycle()
     [first] = jobs.jobs
     base = watch.job_base_name(doc)
-    assert first["name"] == f"{base}-a1" and len(first["name"]) <= watch.MAX_JOB_NAME_LEN
+    assert first["name"] == f"{base}-a1" and watch.xirang.JOB_NAME.match(f"{base}-a9")  # any allowed attempt
     spec = jobs.specs[first["name"]]
     eval_dir = out / "milestone_evals" / f"{doc['track']}_{doc['milestone_stem']}"
     assert spec["run_dir"] == f"run/milestone_evals/{eval_dir.name}" and spec["gpus_per_node"] == 4
