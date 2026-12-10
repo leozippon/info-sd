@@ -1,21 +1,23 @@
-"""Experiment 3: Medium-scale (150M model, 100M natural true tokens) 3D diversity & shuffled-pairing intervention.
+"""Medium-scale (150M model, 100M natural true tokens) 3D structure diversity & shuffled-pairing intervention.
 
 Implements:
-  1. Controlled 5-Arm Corpus & 3D Pool Indexer (`prepare_exp3_arms`):
+  1. Controlled 5-Arm Corpus & 3D Pool Indexer (`prepare_structure_diversity_arms`):
      - Fixed zero-leakage natural sequence pool counted strictly by true non-padding residues (`100M` in production).
      - Five zero-confound structural intervention arms sharing the identical `150M` Block-AttnRes + zero-gated
        `SE(3)` reader backbone and `MLM-15%` sequence objective across identical realized non-padding tokens:
-         * `arm_a_pure_seq_0struct`: 0 structures (`struct_batch_ratio = 0.0`, `aux_geom` disabled).
-         * `arm_b_300k_low_fold_diversity_paired`: `N_mid` (`300,000`) 3D chains concentrated in the highest-membership
+         * `pure_seq_0struct`: 0 structures (`struct_batch_ratio = 0.0`, `aux_geom` disabled).
+         * `paired_300k_low_fold_diversity`: `N_mid` (`300,000`) 3D chains concentrated in the highest-membership
            superfamilies/3Di clusters (`n_distinct_families` minimized), correctly paired.
-         * `arm_c_300k_high_fold_diversity_paired`: `N_mid` (`300,000`) 3D chains stratified round-robin across
-           maximum distinct superfamilies/folds, length-distribution matched to Arm B, correctly paired.
-         * `arm_d_300k_high_fold_diversity_shuffled`: exact same `N_mid` sequences and exact same `N_mid` 3D donor
-           structures as Arm C under a deterministic seeded 0%-self-paired derangement (`perm[i] != i`) with valid
-           physical `[N, CA, C, O]` backbone bond geometry of a wrong fold fed to both `SE(3)` conditioning and `aux_geom`.
-         * `arm_e_1m_high_fold_diversity_paired`: `N_large` (`1,000,000`) 3D chains spanning maximum distinct
+         * `paired_300k_high_fold_diversity`: `N_mid` (`300,000`) 3D chains stratified round-robin across
+           maximum distinct superfamilies/folds, length-distribution matched to low-diversity arm, correctly paired.
+         * `shuffled_300k_high_fold_diversity`: exact same `N_mid` sequences and exact same `N_mid` 3D donor
+           structures as `paired_300k_high_fold_diversity` under a deterministic seeded 0%-self-paired derangement
+           (`perm[i] != i`) with valid physical `[N, CA, C, O]` backbone bond geometry of a wrong fold fed to both
+           `SE(3)` conditioning and `aux_geom`.
+         * `paired_1m_high_fold_diversity`: `N_large` (`1,000,000`) 3D chains spanning maximum distinct
            superfamilies/folds, correctly paired.
-  2. Pure-Sequence (`B_ext = 0`) Multi-Endpoint Evaluator (`evaluate_exp3_arm` & `summarize_exp3_intervention`):
+  2. Pure-Sequence (`B_ext = 0`) Multi-Endpoint Evaluator (`evaluate_structure_diversity_arm`,
+     `evaluate_structure_diversity_arm_checkpoint`, & `summarize_structure_diversity_intervention`):
      - Strictly pure-sequence inference (`B_ext = 0`, zero 3D coordinates and zero homologs at test time).
      - Calibrated holdout gains (`delta_h_shared_cal`, `delta_h_family`, `delta_h_reuse`, `Delta_cal`).
      - Leak-free frozen final-layer Ridge burial `R^2` and long-range (`|i - j| >= 24`, `C_beta < 8 A`) contact
@@ -23,7 +25,7 @@ Implements:
      - Fast batched unsupervised Categorical Jacobian + Average Product Correction (APC) contact coupling
        (`jacobian_contact_p_at_l5`, `jacobian_contact_p_at_l2`, `jacobian_contact_auroc`) from `V = 20` logits.
      - Realized non-padding token crossover interpolation (`tokens_to_reach_threshold`) across `80%, 90%, 95%, 100%`
-       of Arm A's final `delta_h_shared_cal`.
+       of `pure_seq_0struct`'s final `delta_h_shared_cal`.
 """
 from __future__ import annotations
 
@@ -120,24 +122,123 @@ from ..supply_demand.corpus import (
 from ..supply_demand.objectives import PackedSequenceStore, encode_aa_sequence
 from ..supply_demand.training import DistributedContext, setup_distributed
 
-EXP3_ARMS_MANIFEST_SCHEMA: str = "prospective_exp3_3d_diversity_arms_manifest"
-EXP3_ARM_RUN_RECEIPT_SCHEMA: str = "prospective_exp3_3d_diversity_arm_receipt"
-EXP3_SUMMARY_SCHEMA: str = "prospective_exp3_3d_diversity_summary"
-EXP3_CHECKPOINT_SCHEMA: str = "prospective_exp3_3d_diversity_checkpoint"
+STRUCTURE_DIVERSITY_ARMS_MANIFEST_FILENAME: str = "structure_diversity_arms_manifest.json"
+LEGACY_EXP3_ARMS_MANIFEST_FILENAME: str = "exp3_arms_manifest.json"
+DEFAULT_STRUCTURE_DIVERSITY_SUMMARY_FILENAME: str = "structure_diversity_summary.json"
 
-ARM_A_ID: str = "arm_a_pure_seq_0struct"
-ARM_B_ID: str = "arm_b_300k_low_fold_diversity_paired"
-ARM_C_ID: str = "arm_c_300k_high_fold_diversity_paired"
-ARM_D_ID: str = "arm_d_300k_high_fold_diversity_shuffled"
-ARM_E_ID: str = "arm_e_1m_high_fold_diversity_paired"
-
-EXP3_ARM_IDS: tuple[str, str, str, str, str] = (
-    ARM_A_ID,
-    ARM_B_ID,
-    ARM_C_ID,
-    ARM_D_ID,
-    ARM_E_ID,
+STRUCTURE_DIVERSITY_ARMS_MANIFEST_SCHEMA: str = "infosd_structure_diversity_arms_manifest"
+LEGACY_EXP3_ARMS_MANIFEST_SCHEMA: str = "prospective_exp3_3d_diversity_arms_manifest"
+ACCEPTED_STRUCTURE_DIVERSITY_MANIFEST_SCHEMAS: frozenset[str] = frozenset(
+    {STRUCTURE_DIVERSITY_ARMS_MANIFEST_SCHEMA, LEGACY_EXP3_ARMS_MANIFEST_SCHEMA}
 )
+
+STRUCTURE_DIVERSITY_ARM_RECEIPT_SCHEMA: str = "infosd_structure_diversity_arm_receipt"
+LEGACY_EXP3_ARM_RUN_RECEIPT_SCHEMA: str = "prospective_exp3_3d_diversity_arm_receipt"
+ACCEPTED_STRUCTURE_DIVERSITY_RECEIPT_SCHEMAS: frozenset[str] = frozenset(
+    {STRUCTURE_DIVERSITY_ARM_RECEIPT_SCHEMA, LEGACY_EXP3_ARM_RUN_RECEIPT_SCHEMA}
+)
+
+STRUCTURE_DIVERSITY_SUMMARY_SCHEMA: str = "infosd_structure_diversity_summary"
+LEGACY_EXP3_SUMMARY_SCHEMA: str = "prospective_exp3_3d_diversity_summary"
+STRUCTURE_DIVERSITY_CHECKPOINT_SCHEMA: str = "infosd_structure_diversity_checkpoint"
+LEGACY_EXP3_CHECKPOINT_SCHEMA: str = "prospective_exp3_3d_diversity_checkpoint"
+
+# Legacy constant aliases pointing to canonical semantic schemas
+EXP3_ARMS_MANIFEST_SCHEMA: str = STRUCTURE_DIVERSITY_ARMS_MANIFEST_SCHEMA
+EXP3_ARM_RUN_RECEIPT_SCHEMA: str = STRUCTURE_DIVERSITY_ARM_RECEIPT_SCHEMA
+EXP3_SUMMARY_SCHEMA: str = STRUCTURE_DIVERSITY_SUMMARY_SCHEMA
+EXP3_CHECKPOINT_SCHEMA: str = STRUCTURE_DIVERSITY_CHECKPOINT_SCHEMA
+
+ARM_PURE_SEQ_0STRUCT_ID: str = "pure_seq_0struct"
+ARM_PAIRED_300K_LOW_DIV_ID: str = "paired_300k_low_fold_diversity"
+ARM_PAIRED_300K_HIGH_DIV_ID: str = "paired_300k_high_fold_diversity"
+ARM_SHUFFLED_300K_HIGH_DIV_ID: str = "shuffled_300k_high_fold_diversity"
+ARM_PAIRED_1M_HIGH_DIV_ID: str = "paired_1m_high_fold_diversity"
+
+# Legacy symbol aliases pointing to canonical semantic arm IDs
+ARM_A_ID: str = ARM_PURE_SEQ_0STRUCT_ID
+ARM_B_ID: str = ARM_PAIRED_300K_LOW_DIV_ID
+ARM_C_ID: str = ARM_PAIRED_300K_HIGH_DIV_ID
+ARM_D_ID: str = ARM_SHUFFLED_300K_HIGH_DIV_ID
+ARM_E_ID: str = ARM_PAIRED_1M_HIGH_DIV_ID
+
+STRUCTURE_DIVERSITY_ARM_IDS: tuple[str, str, str, str, str] = (
+    ARM_PURE_SEQ_0STRUCT_ID,
+    ARM_PAIRED_300K_LOW_DIV_ID,
+    ARM_PAIRED_300K_HIGH_DIV_ID,
+    ARM_SHUFFLED_300K_HIGH_DIV_ID,
+    ARM_PAIRED_1M_HIGH_DIV_ID,
+)
+EXP3_ARM_IDS: tuple[str, str, str, str, str] = STRUCTURE_DIVERSITY_ARM_IDS
+
+_STRUCTURE_ARM_ALIASES: dict[str, str] = {
+    "pure_seq_0struct": ARM_PURE_SEQ_0STRUCT_ID,
+    "arm_a_pure_seq_0struct": ARM_PURE_SEQ_0STRUCT_ID,
+    "arm_a": ARM_PURE_SEQ_0STRUCT_ID,
+    "paired_300k_low_fold_diversity": ARM_PAIRED_300K_LOW_DIV_ID,
+    "arm_b_300k_low_fold_diversity_paired": ARM_PAIRED_300K_LOW_DIV_ID,
+    "300k_low_fold_diversity_paired": ARM_PAIRED_300K_LOW_DIV_ID,
+    "arm_b": ARM_PAIRED_300K_LOW_DIV_ID,
+    "paired_300k_high_fold_diversity": ARM_PAIRED_300K_HIGH_DIV_ID,
+    "arm_c_300k_high_fold_diversity_paired": ARM_PAIRED_300K_HIGH_DIV_ID,
+    "300k_high_fold_diversity_paired": ARM_PAIRED_300K_HIGH_DIV_ID,
+    "arm_c": ARM_PAIRED_300K_HIGH_DIV_ID,
+    "shuffled_300k_high_fold_diversity": ARM_SHUFFLED_300K_HIGH_DIV_ID,
+    "arm_d_300k_high_fold_diversity_shuffled": ARM_SHUFFLED_300K_HIGH_DIV_ID,
+    "300k_high_fold_diversity_shuffled": ARM_SHUFFLED_300K_HIGH_DIV_ID,
+    "arm_d": ARM_SHUFFLED_300K_HIGH_DIV_ID,
+    "paired_1m_high_fold_diversity": ARM_PAIRED_1M_HIGH_DIV_ID,
+    "arm_e_1m_high_fold_diversity_paired": ARM_PAIRED_1M_HIGH_DIV_ID,
+    "1m_high_fold_diversity_paired": ARM_PAIRED_1M_HIGH_DIV_ID,
+    "arm_e": ARM_PAIRED_1M_HIGH_DIV_ID,
+}
+
+
+def canonicalize_structure_arm_id(arm_id: str) -> str:
+    """Map canonical or legacy (`arm_a_...` .. `arm_e_...`) structure intervention arm IDs to canonical semantic IDs."""
+    key = str(arm_id).strip().lower()
+    canon = _STRUCTURE_ARM_ALIASES.get(key)
+    if canon is None:
+        raise ValueError(
+            f"Unrecognized structure intervention arm_id {arm_id!r}; "
+            f"expected one of {STRUCTURE_DIVERSITY_ARM_IDS}"
+        )
+    return canon
+
+
+def load_structure_diversity_arms_manifest(arms_dir: Path | str) -> tuple[Path, dict[str, Any]]:
+    """Load `structure_diversity_arms_manifest.json` with transparent fallback to `exp3_arms_manifest.json`."""
+    root = Path(arms_dir).resolve()
+    primary = root / STRUCTURE_DIVERSITY_ARMS_MANIFEST_FILENAME
+    legacy = root / LEGACY_EXP3_ARMS_MANIFEST_FILENAME
+    manifest_path = primary if primary.is_file() else legacy
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"Missing {STRUCTURE_DIVERSITY_ARMS_MANIFEST_FILENAME} (and legacy {LEGACY_EXP3_ARMS_MANIFEST_FILENAME}) in {root}"
+        )
+    doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or doc.get("schema") not in ACCEPTED_STRUCTURE_DIVERSITY_MANIFEST_SCHEMAS:
+        raise ValueError(
+            f"Unexpected structure diversity arms manifest schema {doc.get('schema') if isinstance(doc, dict) else None!r} in {manifest_path}"
+        )
+    return manifest_path, doc
+
+
+def lookup_structure_arm_manifest_entry(manifest_doc: Mapping[str, Any], arm_id: str) -> dict[str, Any]:
+    """Resolve an arm metadata mapping from `manifest_doc['arms']` across canonical and legacy arm keys."""
+    canon_id = canonicalize_structure_arm_id(arm_id)
+    arms_map = manifest_doc.get("arms")
+    if not isinstance(arms_map, Mapping):
+        raise KeyError("Manifest missing 'arms' mapping")
+    if canon_id in arms_map:
+        return dict(arms_map[canon_id])
+    for raw_k, entry in arms_map.items():
+        try:
+            if canonicalize_structure_arm_id(str(raw_k)) == canon_id:
+                return dict(entry)
+        except ValueError:
+            continue
+    raise KeyError(f"Arm {canon_id!r} (from {arm_id!r}) not found in manifest arms {tuple(arms_map.keys())}")
 
 DEFAULT_CROSSOVER_FRACTIONS: tuple[float, ...] = (0.80, 0.90, 0.95, 1.00)
 _DARK_3DI_CLUSTER_FLAG: int = 0x80000000
@@ -168,7 +269,7 @@ def write_canonical_infosd_json_with_sha256(path: Path | str, payload: Mapping[s
     return digest
 
 
-def resolve_exp3_backbone_spec(
+def resolve_structure_diversity_backbone_spec(
     *,
     arch_family: str = "isd_champion_moe_attnres_se3",
     scale_tier: str | int = "150m",
@@ -191,6 +292,9 @@ def resolve_exp3_backbone_spec(
     )
 
 
+resolve_exp3_backbone_spec = resolve_structure_diversity_backbone_spec
+
+
 # --------------------------------------------------------------------------- #
 # 1. Physical [N, CA, C, O] Geometry Audit, Seam Stitching & Derangement
 # --------------------------------------------------------------------------- #
@@ -210,7 +314,7 @@ def reconstruct_cb_from_ncaco(coords_ncaco: np.ndarray, coord_mask: np.ndarray) 
     return np.where(msk[:, None], cb, 0.0).astype(np.float32)
 
 
-def audit_ncaco_bond_geometry(
+def audit_ncaco_backbone_geometry(
     coords_ncaco: np.ndarray,
     coord_mask: np.ndarray | None = None,
 ) -> dict[str, Any]:
@@ -228,8 +332,12 @@ def audit_ncaco_bond_geometry(
     if not all_finite:
         return {
             "all_finite": False,
+            "valid": False,
             "valid_physical_geometry": False,
             "n_valid_residues": int(msk.sum()),
+            "intra_in_frac": 0.0,
+            "pep_in_frac": 0.0,
+            "caca_in_frac": 0.0,
         }
 
     d_n_ca = np.linalg.norm(valid_coords[:, 1, :] - valid_coords[:, 0, :], axis=-1)
@@ -248,6 +356,8 @@ def audit_ncaco_bond_geometry(
         pep_ok = bool(pep_in_frac >= 0.95 and (0.90 <= mean_pep <= 1.90))
         caca_ok = bool(caca_in_frac >= 0.95 and (3.15 <= mean_caca <= 4.35))
     else:
+        pep_in_frac = 1.0
+        caca_in_frac = 1.0
         pep_ok = True
         caca_ok = True
         mean_pep = 1.329
@@ -269,16 +379,24 @@ def audit_ncaco_bond_geometry(
         and (1.20 <= float(np.median(d_ca_c)) <= 1.85)
         and (0.98 <= float(np.median(d_c_o)) <= 1.55)
     )
+    is_valid = bool(intra_ok and pep_ok and caca_ok)
     return {
         "all_finite": True,
-        "valid_physical_geometry": bool(intra_ok and pep_ok and caca_ok),
+        "valid": is_valid,
+        "valid_physical_geometry": is_valid,
         "n_valid_residues": int(msk.sum()),
+        "intra_in_frac": intra_in_frac,
+        "pep_in_frac": pep_in_frac,
+        "caca_in_frac": caca_in_frac,
         "mean_n_ca_angstrom": float(d_n_ca.mean()),
         "mean_ca_c_angstrom": float(d_ca_c.mean()),
         "mean_c_o_angstrom": float(d_c_o.mean()),
         "mean_peptide_c_n_angstrom": mean_pep,
         "mean_ca_ca_angstrom": mean_caca,
     }
+
+
+audit_ncaco_bond_geometry = audit_ncaco_backbone_geometry
 
 
 def _orthonormal_frame(u1: np.ndarray, u2: np.ndarray, *, eps: float = 1e-8) -> np.ndarray:
@@ -407,24 +525,36 @@ def _stitch_ncaco_segment_se3(prefix_crd: np.ndarray, next_seg: np.ndarray) -> n
 
 def adapt_donor_ncaco_to_target_length(
     donor_coords_ncaco: np.ndarray,
-    donor_coord_mask: np.ndarray,
-    donor_z1_3di: np.ndarray,
+    donor_coord_mask: np.ndarray | None = None,
+    donor_z1_3di: np.ndarray | None = None,
     *,
-    target_length: int,
-    rng: np.random.Generator,
+    target_length: int | None = None,
+    target_len: int | None = None,
+    rng: np.random.Generator | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Crop or SE(3)-seam-tile a donor `[N, CA, C, O]` chain to `target_length` with 100% valid physical bond geometry."""
-    tgt_l = int(target_length)
+    if target_length is not None and target_len is not None and int(target_length) != int(target_len):
+        raise ValueError(f"Conflicting target_length={target_length} vs target_len={target_len}")
+    resolved_tgt = target_length if target_length is not None else target_len
+    if resolved_tgt is None:
+        raise ValueError("Specify target_length (or target_len)")
+    tgt_l = int(resolved_tgt)
     if tgt_l <= 0:
         raise ValueError(f"target_length must be > 0, got {tgt_l}")
-    seg_crd, seg_z1 = _extract_longest_valid_ncaco_segment(donor_coords_ncaco, donor_coord_mask, donor_z1_3di)
+
+    n_donor = int(np.asarray(donor_coords_ncaco).shape[0])
+    eff_mask = np.ones(n_donor, dtype=bool) if donor_coord_mask is None else donor_coord_mask
+    eff_z1 = np.zeros(n_donor, dtype=np.uint8) if donor_z1_3di is None else donor_z1_3di
+    eff_rng = rng if rng is not None else np.random.Generator(np.random.PCG64(20261209))
+
+    seg_crd, seg_z1 = _extract_longest_valid_ncaco_segment(donor_coords_ncaco, eff_mask, eff_z1)
     seg_l = int(seg_crd.shape[0])
 
     if seg_l == tgt_l:
         out_crd = seg_crd
         out_z1 = seg_z1.copy()
     elif seg_l > tgt_l:
-        start = int(rng.integers(0, seg_l - tgt_l + 1))
+        start = int(eff_rng.integers(0, seg_l - tgt_l + 1))
         out_crd = seg_crd[start : start + tgt_l]
         out_z1 = seg_z1[start : start + tgt_l].copy()
     else:
@@ -433,12 +563,13 @@ def adapt_donor_ncaco_to_target_length(
         while int(out_crd.shape[0]) < tgt_l:
             rem = tgt_l - int(out_crd.shape[0])
             take = min(seg_l, rem)
-            start = int(rng.integers(0, seg_l - take + 1)) if seg_l > take else 0
+            start = int(eff_rng.integers(0, seg_l - take + 1)) if seg_l > take else 0
             out_crd = _stitch_ncaco_segment_se3(out_crd, seg_crd[start : start + take])
             z1_parts.append(seg_z1[start : start + take])
         out_z1 = np.concatenate(z1_parts, axis=0)[:tgt_l]
 
-    # Store in float16 matching Struct3DMegacorpusShard binary layout, clamping range safely
+    # Mean-center float64 coordinates around (0, 0, 0) prior to float16 cast to eliminate large-offset ULP quantization
+    out_crd = out_crd - out_crd.mean(axis=(0, 1), keepdims=True)
     out_f16 = np.clip(out_crd, -16000.0, 16000.0).astype(np.float16)
     out_mask = np.ones(tgt_l, dtype=np.bool_)
     return out_f16, out_mask, out_z1.astype(np.uint8)
@@ -733,7 +864,7 @@ def _build_arm_dual_track_index_doc(
             "rel_path": rel_seq,
             "origin_track": ORIGIN_TRACK_A_BASE,
             "corpus_track": CORPUS_TRACK_ZERO_LEAKAGE,
-            "source_tag": str(seq_manifest.get("source_tag", "exp3_zero_leakage_seq")),
+            "source_tag": str(seq_manifest.get("source_tag", "zero_leakage_natural_seq_pool")),
             "manifest_sha256": seq_manifest_sha256,
             "n_sequences_raw": n_seq,
             "n_sequences_active": n_seq,
@@ -764,7 +895,7 @@ def _build_arm_dual_track_index_doc(
                     "rel_path": rel_3d,
                     "origin_track": ORIGIN_TRACK_A_BASE,
                     "corpus_track": CORPUS_TRACK_ZERO_LEAKAGE,
-                    "source_tag": str(s3d_manifest.get("source_tag", "exp3_zero_leakage_3d")),
+                    "source_tag": str(s3d_manifest.get("source_tag", "zero_leakage_3d")),
                     "is_ca_reconstructed": bool(s3d_manifest.get("is_ca_reconstructed", False)),
                     "mean_plddt_avg": float(s3d_manifest.get("mean_plddt_avg", 90.0)),
                     "manifest_sha256": s3d_manifest_sha256,
@@ -968,7 +1099,7 @@ def _synthesize_zero_leakage_eval_bundle(
     splits_dir.mkdir(parents=True, exist_ok=True)
     bench_dir.mkdir(parents=True, exist_ok=True)
 
-    arm_key = "EXP3"
+    arm_key = "STRUCT_DIV"
     sp_tr = save_packed_split_npz(splits_dir / f"train_{arm_key}.npz", tr_sub_records)
     sp_tr_sub = save_packed_split_npz(splits_dir / f"eval_train_sub_{arm_key}.npz", tr_sub_records)
     sp_uh = save_packed_split_npz(splits_dir / f"eval_unseen_homolog_{arm_key}.npz", uh_records)
@@ -1039,7 +1170,7 @@ def _collect_existing_bundle_holdout_filters(
     return holdout_b32, unseen_topos
 
 
-def prepare_exp3_arms(
+def prepare_structure_diversity_arms(
     *,
     megacorpus_root: Path | str,
     output_dir: Path | str,
@@ -1120,7 +1251,7 @@ def prepare_exp3_arms(
             n_train_sub_seqs=64,
             seed=int(seed),
         )
-        eff_eval_arm_id = "EXP3"
+        eff_eval_arm_id = "STRUCT_DIV"
 
     forbidden_h64: set[int] = {int.from_bytes(b[:8], "little", signed=False) for b in forbidden_b32}
 
@@ -1199,8 +1330,8 @@ def prepare_exp3_arms(
     seq_manifest = write_sequence_megacorpus_shard(
         shared_seq_shard_dir,
         selected_seq_tuples,
-        shard_id="exp3_fixed_natural_seq_pool",
-        source_tag="exp3_zero_leakage_natural_seq_pool",
+        shard_id="fixed_natural_seq_pool",
+        source_tag="zero_leakage_natural_seq_pool",
         decontamination_shields=parent_seq_shields,
         min_free_gib=min_free_gib,
         forbid_root_overlay=forbid_root_overlay,
@@ -1301,7 +1432,7 @@ def prepare_exp3_arms(
                 family_str=f"FAM:{rec.annotated_family_id}" if rec.annotated_family_id > 0 else "",
                 family_id_u32=rec.annotated_family_id,
                 seq_sha256_b32=rec.seq_sha256_b32,
-                source_kind="exp3_paired_3d",
+                source_kind="paired_3d",
             )
             out_list.append((cand, z1_u8))
         return out_list
@@ -1339,9 +1470,9 @@ def prepare_exp3_arms(
             target_length=int(tgt_cand.tokens_u8.size),
             rng=rng_d,
         )
-        audit = audit_ncaco_bond_geometry(shuf_crd, shuf_msk)
+        audit = audit_ncaco_backbone_geometry(shuf_crd, shuf_msk)
         if not audit["all_finite"] or not audit["valid_physical_geometry"]:
-            raise RuntimeError(f"Arm D shuffled structure #{i_tgt} (donor #{j_donor}) failed bond geometry audit: {audit}")
+            raise RuntimeError(f"Shuffled structure #{i_tgt} (donor #{j_donor}) failed bond geometry audit: {audit}")
         bond_audits_d.append(audit)
 
         cand_d = StreamingCandidate3D(
@@ -1355,16 +1486,16 @@ def prepare_exp3_arms(
             family_str=tgt_cand.family_str,
             family_id_u32=tgt_cand.family_id_u32,
             seq_sha256_b32=tgt_cand.seq_sha256_b32,
-            source_kind="exp3_shuffled_derangement_3d",
+            source_kind="shuffled_derangement_3d",
         )
         chains_d.append((cand_d, shuf_z1))
 
-    # Save exact derangement permutation & donor audit archive for Arm D
-    derange_npz_path = out_root / "arm_d_derangement_map.npz"
+    # Save exact derangement permutation & donor audit archive for shuffled_300k_high_fold_diversity
+    derange_npz_path = out_root / "shuffled_300k_derangement_map.npz"
     np.savez_compressed(
         derange_npz_path,
         perm=perm_d,
-        arm_c_source_indices=np.asarray(idx_c, dtype=np.int64),
+        paired_high_div_source_indices=np.asarray(idx_c, dtype=np.int64),
         target_lengths=c_lengths,
         donor_lengths=c_lengths[perm_d],
         target_effective_family_ids=c_eff_fams,
@@ -1377,7 +1508,7 @@ def prepare_exp3_arms(
     )
 
     parent_3d_shields = dict(s3d_shards[0].manifest.get("decontamination_shields") or _default_zero_leakage_shields())
-    backbone_spec = resolve_exp3_backbone_spec(
+    backbone_spec = resolve_structure_diversity_backbone_spec(
         arch_family=arch_family,
         scale_tier=scale_tier,
         max_seq_len=max_seq_len,
@@ -1387,11 +1518,11 @@ def prepare_exp3_arms(
     param_counts = exact_arena_param_breakdown(backbone_spec)
 
     arm_Specs_raw: list[tuple[str, str, list[tuple[StreamingCandidate3D, np.ndarray]] | None, list[int]]] = [
-        (ARM_A_ID, "none", None, []),
-        (ARM_B_ID, "paired", chains_b, idx_b),
-        (ARM_C_ID, "paired", chains_c, idx_c),
-        (ARM_D_ID, "shuffled_derangement", chains_d, idx_c),
-        (ARM_E_ID, "paired", chains_e, idx_e),
+        (ARM_PURE_SEQ_0STRUCT_ID, "none", None, []),
+        (ARM_PAIRED_300K_LOW_DIV_ID, "paired", chains_b, idx_b),
+        (ARM_PAIRED_300K_HIGH_DIV_ID, "paired", chains_c, idx_c),
+        (ARM_SHUFFLED_300K_HIGH_DIV_ID, "shuffled_derangement", chains_d, idx_c),
+        (ARM_PAIRED_1M_HIGH_DIV_ID, "paired", chains_e, idx_e),
     ]
 
     arms_summary: dict[str, dict[str, Any]] = {}
@@ -1399,7 +1530,7 @@ def prepare_exp3_arms(
     indices_dir.mkdir(parents=True, exist_ok=True)
 
     for arm_id, pairing_mode, arm_chains, src_3d_idxs in arm_Specs_raw:
-        is_pure_seq = arm_id == ARM_A_ID
+        is_pure_seq = arm_id == ARM_PURE_SEQ_0STRUCT_ID
         s3d_dir: Path | None = None
         s3d_man: dict[str, Any] | None = None
         s3d_sha = ""
@@ -1409,7 +1540,7 @@ def prepare_exp3_arms(
                 s3d_dir,
                 arm_chains,
                 shard_id=f"{arm_id}_struct3d",
-                source_tag=f"exp3_{pairing_mode}",
+                source_tag=f"structure_diversity_{pairing_mode}",
                 decontamination_shields=parent_3d_shields,
                 min_free_gib=min_free_gib,
                 forbid_root_overlay=forbid_root_overlay,
@@ -1467,7 +1598,7 @@ def prepare_exp3_arms(
             "lambda_burial": 0.0 if is_pure_seq else float(backbone_spec.lambda_burial),
             "lambda_final_burial": 0.0 if is_pure_seq else float(backbone_spec.lambda_final_burial),
         }
-        if arm_id == ARM_D_ID:
+        if arm_id == ARM_SHUFFLED_300K_HIGH_DIV_ID:
             arm_entry["derangement_audit"] = {
                 "derangement_map_relpath": derange_npz_path.name,
                 "derangement_map_sha256": sha256_file(derange_npz_path),
@@ -1475,8 +1606,8 @@ def prepare_exp3_arms(
                 "n_fixed_points": 0,
                 "self_pairing_rate": 0.0,
                 "cross_family_mismatch_rate": float(n_cross_fam_d) / float(max(1, len(chains_d))),
-                "same_sequences_as_arm_c": True,
-                "same_donor_structures_as_arm_c": True,
+                "same_sequences_as_paired_300k_high_fold_diversity": True,
+                "same_donor_structures_as_paired_300k_high_fold_diversity": True,
                 "all_coords_finite": True,
                 "all_valid_physical_bond_geometry": True,
                 "mean_n_ca_angstrom": float(np.mean([a["mean_n_ca_angstrom"] for a in bond_audits_d])),
@@ -1500,7 +1631,7 @@ def prepare_exp3_arms(
     }
     prov = collect_runtime_provenance(cfg_for_prov)
     manifest = {
-        "schema": EXP3_ARMS_MANIFEST_SCHEMA,
+        "schema": STRUCTURE_DIVERSITY_ARMS_MANIFEST_SCHEMA,
         "created_utc": _now_utc(),
         "git_commit": prov["git_commit"],
         "config_sha256": prov["config_sha256"],
@@ -1530,8 +1661,14 @@ def prepare_exp3_arms(
         },
         "arms": arms_summary,
     }
-    write_canonical_infosd_json_with_sha256(out_root / "exp3_arms_manifest.json", manifest)
+    write_canonical_infosd_json_with_sha256(
+        out_root / STRUCTURE_DIVERSITY_ARMS_MANIFEST_FILENAME,
+        manifest,
+    )
     return manifest
+
+
+prepare_exp3_arms = prepare_structure_diversity_arms
 
 
 # --------------------------------------------------------------------------- #
@@ -1799,7 +1936,7 @@ def _partition_domains_fold_disjoint(domains: Sequence[Mapping[str, Any]]) -> tu
 
 
 @torch.no_grad()
-def evaluate_exp3_arm(
+def evaluate_structure_diversity_arm(
     model: nn.Module,
     *,
     bundle: Stage2Bundle | None = None,
@@ -1818,7 +1955,7 @@ def evaluate_exp3_arm(
     precision: str = "bf16",
     eval_seed: int = 20261209,
 ) -> dict[str, Any]:
-    """Evaluate an Experiment-3 model checkpoint strictly in pure-sequence mode (`B_ext = 0`).
+    """Evaluate a structure-diversity intervention model checkpoint strictly in pure-sequence mode (`B_ext = 0`).
 
     Computes:
       1. Calibrated unseen-fold & unseen-homolog gains (`delta_h_shared_cal`, `delta_h_family`,
@@ -2141,6 +2278,62 @@ def evaluate_exp3_arm(
     return out_metrics
 
 
+evaluate_exp3_arm = evaluate_structure_diversity_arm
+
+
+@torch.no_grad()
+def evaluate_structure_diversity_arm_checkpoint(
+    checkpoint_path: Path | str,
+    *,
+    eval_bundle_dir: Path | str,
+    output_json: Path | str | None = None,
+    eval_arm_id: str = "M2000",
+    arch_family: str = "isd_champion_moe_attnres_se3",
+    scale_tier: str | int = "150m",
+    max_seq_len: int = 1024,
+    eval_batch_size: int = 32,
+    jacobian_batch_size: int = 64,
+    jacobian_mode: str = "masked",
+    max_jacobian_domains: int | None = None,
+    precision: str = "bf16",
+    device: torch.device | str = "cpu",
+    eval_seed: int = 20261209,
+) -> dict[str, Any]:
+    """Load a saved `.pt` checkpoint and evaluate strictly in pure-sequence mode (`B_ext = 0`)."""
+    ckpt = torch.load(Path(checkpoint_path), map_location="cpu", weights_only=False)
+    if isinstance(ckpt, dict) and isinstance(ckpt.get("model_spec"), dict):
+        mspec = ArenaModelSpec.from_dict(ckpt["model_spec"])
+    elif isinstance(ckpt, dict) and isinstance(ckpt.get("run_spec"), dict) and isinstance(ckpt["run_spec"].get("model_spec"), dict):
+        mspec = ArenaModelSpec.from_dict(ckpt["run_spec"]["model_spec"])
+    else:
+        mspec = resolve_structure_diversity_backbone_spec(
+            arch_family=arch_family,
+            scale_tier=scale_tier,
+            max_seq_len=int(max_seq_len),
+        )
+    dev = torch.device(device)
+    model = PanModalArenaModel(mspec).to(device=dev)
+    state_dict = ckpt["model_state_dict"] if (isinstance(ckpt, dict) and "model_state_dict" in ckpt) else ckpt
+    model.load_state_dict(state_dict)
+    tok_seen = int(ckpt.get("realized_tokens_seen", 0)) if isinstance(ckpt, dict) else 0
+    bundle = Stage2Bundle(Path(eval_bundle_dir))
+    res = evaluate_structure_diversity_arm(
+        model,
+        bundle=bundle,
+        eval_arm_id=eval_arm_id,
+        realized_tokens_seen=tok_seen,
+        batch_size=int(eval_batch_size),
+        jacobian_batch_size=int(jacobian_batch_size),
+        jacobian_mode=str(jacobian_mode),
+        max_jacobian_domains=max_jacobian_domains,
+        precision=str(precision),
+        eval_seed=int(eval_seed),
+    )
+    if output_json is not None:
+        write_canonical_infosd_json_with_sha256(output_json, res)
+    return res
+
+
 # --------------------------------------------------------------------------- #
 # 4. Token-Efficiency Crossover Trajectory & Multi-Arm Hypothesis Summary
 # --------------------------------------------------------------------------- #
@@ -2149,14 +2342,28 @@ def evaluate_exp3_arm(
 def interpolate_tokens_to_reach_thresholds(
     arm_milestones: Mapping[str, Sequence[Mapping[str, Any]]],
     *,
-    reference_arm_id: str = ARM_A_ID,
+    reference_arm_id: str = ARM_PURE_SEQ_0STRUCT_ID,
     metric_key: str = "delta_h_shared_cal",
     threshold_fractions: Sequence[float] = DEFAULT_CROSSOVER_FRACTIONS,
     delta_cal_max: float = ONLINE_DELTA_CAL_GUARDRAIL,
 ) -> dict[str, Any]:
     """Interpolate realized non-padding training tokens required by each arm to reach matched milestone thresholds."""
-    if reference_arm_id not in arm_milestones:
+    resolved_ref = reference_arm_id
+    if resolved_ref not in arm_milestones:
+        try:
+            canon_ref = canonicalize_structure_arm_id(reference_arm_id)
+            for k in arm_milestones:
+                try:
+                    if canonicalize_structure_arm_id(str(k)) == canon_ref:
+                        resolved_ref = str(k)
+                        break
+                except ValueError:
+                    continue
+        except ValueError:
+            pass
+    if resolved_ref not in arm_milestones:
         raise KeyError(f"Reference arm {reference_arm_id!r} missing from arm_milestones: {tuple(arm_milestones)}")
+    reference_arm_id = resolved_ref
 
     def _extract_curve(ms_list: Sequence[Mapping[str, Any]]) -> list[tuple[float, float]]:
         pts: list[tuple[float, float]] = [(0.0, 0.0)]
@@ -2246,18 +2453,29 @@ def interpolate_tokens_to_reach_thresholds(
     }
 
 
-def summarize_exp3_intervention(
+def summarize_structure_diversity_intervention(
     arm_receipts: Sequence[Mapping[str, Any]],
     *,
     threshold_fractions: Sequence[float] = DEFAULT_CROSSOVER_FRACTIONS,
 ) -> dict[str, Any]:
-    """Aggregate pure-sequence (`B_ext = 0`) multi-endpoint trajectories and falsification tests across Arms A..E."""
-    norm_recs = {str(r["arm_id"]): load_infosd_json_obj(r) for r in arm_receipts}
+    """Aggregate pure-sequence (`B_ext = 0`) multi-endpoint trajectories and falsification tests across structure arms."""
+    norm_recs: dict[str, dict[str, Any]] = {}
+    for r in arm_receipts:
+        raw_id = str(r["arm_id"])
+        try:
+            canon_id = canonicalize_structure_arm_id(raw_id)
+        except ValueError:
+            canon_id = raw_id
+        norm_recs[canon_id] = load_infosd_json_obj(r)
     if not norm_recs:
         raise ValueError("arm_receipts must be non-empty")
 
     milestones_by_arm = {arm_id: list(rec.get("milestones") or []) for arm_id, rec in norm_recs.items()}
-    ref_arm = ARM_A_ID if ARM_A_ID in milestones_by_arm else sorted(milestones_by_arm.keys())[0]
+    ref_arm = (
+        ARM_PURE_SEQ_0STRUCT_ID
+        if ARM_PURE_SEQ_0STRUCT_ID in milestones_by_arm
+        else sorted(milestones_by_arm.keys())[0]
+    )
     crossover_shared = interpolate_tokens_to_reach_thresholds(
         milestones_by_arm,
         reference_arm_id=ref_arm,
@@ -2309,7 +2527,7 @@ def summarize_exp3_intervention(
         }
 
     return {
-        "schema": EXP3_SUMMARY_SCHEMA,
+        "schema": STRUCTURE_DIVERSITY_SUMMARY_SCHEMA,
         "created_utc": _now_utc(),
         "accounting_unit": "realized_non_pad_tokens",
         "pure_sequence_eval_b_ext": 0.0,
@@ -2317,12 +2535,27 @@ def summarize_exp3_intervention(
         "final_pure_sequence_endpoints": final_endpoints,
         "token_efficiency_crossover_delta_h_shared_cal": crossover_shared,
         "controlled_contrasts": {
-            "fold_diversity_300k_arm_c_minus_arm_b": _pair_diff(ARM_C_ID, ARM_B_ID),
-            "true_pairing_vs_shuffled_aux_reg_arm_c_minus_arm_d": _pair_diff(ARM_C_ID, ARM_D_ID),
-            "shuffled_3d_vs_pure_seq_arm_d_minus_arm_a": _pair_diff(ARM_D_ID, ARM_A_ID),
-            "high_diversity_scale_1m_minus_300k_arm_e_minus_arm_c": _pair_diff(ARM_E_ID, ARM_C_ID),
+            "fold_diversity_300k_high_minus_low": _pair_diff(
+                ARM_PAIRED_300K_HIGH_DIV_ID,
+                ARM_PAIRED_300K_LOW_DIV_ID,
+            ),
+            "true_pairing_vs_shuffled_300k_paired_minus_shuffled": _pair_diff(
+                ARM_PAIRED_300K_HIGH_DIV_ID,
+                ARM_SHUFFLED_300K_HIGH_DIV_ID,
+            ),
+            "shuffled_3d_vs_pure_seq_shuffled_minus_pure_seq": _pair_diff(
+                ARM_SHUFFLED_300K_HIGH_DIV_ID,
+                ARM_PURE_SEQ_0STRUCT_ID,
+            ),
+            "high_diversity_scale_1m_minus_300k": _pair_diff(
+                ARM_PAIRED_1M_HIGH_DIV_ID,
+                ARM_PAIRED_300K_HIGH_DIV_ID,
+            ),
         },
     }
+
+
+summarize_exp3_intervention = summarize_structure_diversity_intervention
 
 
 def load_infosd_json_obj(obj_or_path: Mapping[str, Any] | Path | str) -> dict[str, Any]:
@@ -2337,13 +2570,13 @@ def load_infosd_json_obj(obj_or_path: Mapping[str, Any] | Path | str) -> dict[st
 
 
 # --------------------------------------------------------------------------- #
-# 5. Controlled Realized-Token Arm Trainer (`run_exp3_arm_training`)
+# 5. Controlled Realized-Token Arm Trainer (`run_structure_diversity_arm`)
 # --------------------------------------------------------------------------- #
 
 
 @dataclass(frozen=True)
-class Exp3ArmTrainConfig:
-    """Controlled training configuration for one Experiment-3 structural intervention arm."""
+class StructureDiversityArmTrainConfig:
+    """Controlled training configuration for one structural diversity intervention arm."""
 
     arm_id: str
     model_spec: ArenaModelSpec
@@ -2373,15 +2606,15 @@ class Exp3ArmTrainConfig:
     extra_tags: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.arm_id not in EXP3_ARM_IDS:
-            raise ValueError(f"arm_id must be one of {EXP3_ARM_IDS}, got {self.arm_id!r}")
+        canon_arm = canonicalize_structure_arm_id(self.arm_id)
+        object.__setattr__(self, "arm_id", canon_arm)
         if int(self.total_realized_tokens) <= 0:
             raise ValueError(f"total_realized_tokens must be > 0, got {self.total_realized_tokens}")
         if int(self.milestone_every_realized_tokens) <= 0:
             raise ValueError("milestone_every_realized_tokens must be > 0")
         if int(self.target_global_real_tokens) <= 0:
             raise ValueError("target_global_real_tokens must be > 0")
-        if self.arm_id == ARM_A_ID:
+        if self.arm_id == ARM_PURE_SEQ_0STRUCT_ID:
             object.__setattr__(self, "struct_batch_ratio", 0.0)
             object.__setattr__(self, "struct_dropout_prob", 0.0)
             object.__setattr__(self, "aux_geom_enabled", False)
@@ -2417,8 +2650,11 @@ class Exp3ArmTrainConfig:
             "seed": int(self.seed),
             "extra_tags": dict(self.extra_tags),
         }
-        assert_no_forbidden_infra_strings(payload, label="Exp3ArmTrainConfig")
+        assert_no_forbidden_infra_strings(payload, label="StructureDiversityArmTrainConfig")
         return payload
+
+
+Exp3ArmTrainConfig = StructureDiversityArmTrainConfig
 
 
 def _sample_explicit_struct_dropout_mask(
@@ -2455,7 +2691,7 @@ def _sample_explicit_struct_dropout_mask(
     return valid_mask.to(dtype=torch.bool) & (keep_full_b | (keep_part_b & part_tok_b))
 
 
-def compute_exp3_arm_step_loss(
+def compute_structure_diversity_arm_step_loss(
     model: nn.Module,
     batch: Mapping[str, Any],
     *,
@@ -2466,7 +2702,7 @@ def compute_exp3_arm_step_loss(
     precision: str,
     generator: torch.Generator,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Compute MLM-15% + controlled SE(3)/aux_geom step loss for an Experiment-3 arm."""
+    """Compute MLM-15% + controlled SE(3)/aux_geom step loss for a structure-diversity intervention arm."""
     raw = unwrap_arena_model(model)
     spec = raw.spec
     targets_aa = batch["targets_aa"]
@@ -2621,8 +2857,11 @@ def compute_exp3_arm_step_loss(
     }
 
 
-def run_exp3_arm_training(
-    config: Exp3ArmTrainConfig,
+compute_exp3_arm_step_loss = compute_structure_diversity_arm_step_loss
+
+
+def run_structure_diversity_arm(
+    config: StructureDiversityArmTrainConfig,
     *,
     arms_dir: Path | str,
     output_dir: Path | str,
@@ -2631,7 +2870,7 @@ def run_exp3_arm_training(
     ctx: DistributedContext | None = None,
     stop_after_steps: int | None = None,
 ) -> dict[str, Any]:
-    """Train one Experiment-3 structural intervention arm strictly by realized non-padding tokens."""
+    """Train one structural diversity intervention arm strictly by realized non-padding tokens."""
     eff_ctx = ctx if ctx is not None else setup_distributed()
     device = eff_ctx.device
     arms_root = Path(arms_dir).resolve()
@@ -2642,9 +2881,8 @@ def run_exp3_arm_training(
         runs_dir.mkdir(parents=True, exist_ok=True)
         ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-    manifest_path = arms_root / "exp3_arms_manifest.json"
-    manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-    arm_meta = manifest_doc["arms"][config.arm_id]
+    _, manifest_doc = load_structure_diversity_arms_manifest(arms_root)
+    arm_meta = lookup_structure_arm_manifest_entry(manifest_doc, config.arm_id)
     idx_path = arms_root / str(arm_meta["index_relpath"])
 
     resolved_eval_dir = (
@@ -2754,7 +2992,7 @@ def run_exp3_arm_training(
                     device=device,
                 )
             local_real_tokens += int(batch["valid_mask"].sum().item())
-            loss, step_m = compute_exp3_arm_step_loss(
+            loss, step_m = compute_structure_diversity_arm_step_loss(
                 model,
                 batch,
                 aux_geom_enabled=config.aux_geom_enabled,
@@ -2775,7 +3013,7 @@ def run_exp3_arm_training(
 
         is_final = realized_tokens_seen >= int(config.total_realized_tokens)
         if realized_tokens_seen >= next_milestone_tokens or is_final:
-            ev = evaluate_exp3_arm(
+            ev = evaluate_structure_diversity_arm(
                 model,
                 bundle=bundle,
                 eval_arm_id=eff_eval_arm_id,
@@ -2798,7 +3036,7 @@ def run_exp3_arm_training(
             atomic_torch_save_streaming_sha256(
                 latest_ckpt_p,
                 {
-                    "schema": EXP3_CHECKPOINT_SCHEMA,
+                    "schema": STRUCTURE_DIVERSITY_CHECKPOINT_SCHEMA,
                     "arm_id": config.arm_id,
                     "global_step": global_step,
                     "realized_tokens_seen": realized_tokens_seen,
@@ -2813,7 +3051,7 @@ def run_exp3_arm_training(
     max_dcal = max((float(m.get("Delta_cal") or 0.0) for m in milestones), default=0.0)
     prov = collect_runtime_provenance(config.to_dict())
     receipt = {
-        "schema": EXP3_ARM_RUN_RECEIPT_SCHEMA,
+        "schema": STRUCTURE_DIVERSITY_ARM_RECEIPT_SCHEMA,
         "created_utc": _now_utc(),
         "status": status,
         "arm_id": config.arm_id,
@@ -2839,32 +3077,68 @@ def run_exp3_arm_training(
     return receipt
 
 
+run_structure_diversity_arm_training = run_structure_diversity_arm
+run_exp3_arm_training = run_structure_diversity_arm
+
+
 __all__ = [
+    "ACCEPTED_STRUCTURE_DIVERSITY_MANIFEST_SCHEMAS",
+    "ACCEPTED_STRUCTURE_DIVERSITY_RECEIPT_SCHEMAS",
     "ARM_A_ID",
     "ARM_B_ID",
     "ARM_C_ID",
     "ARM_D_ID",
     "ARM_E_ID",
+    "ARM_PAIRED_1M_HIGH_DIV_ID",
+    "ARM_PAIRED_300K_HIGH_DIV_ID",
+    "ARM_PAIRED_300K_LOW_DIV_ID",
+    "ARM_PURE_SEQ_0STRUCT_ID",
+    "ARM_SHUFFLED_300K_HIGH_DIV_ID",
     "DEFAULT_CROSSOVER_FRACTIONS",
+    "DEFAULT_STRUCTURE_DIVERSITY_SUMMARY_FILENAME",
     "EXP3_ARMS_MANIFEST_SCHEMA",
     "EXP3_ARM_IDS",
     "EXP3_ARM_RUN_RECEIPT_SCHEMA",
     "EXP3_CHECKPOINT_SCHEMA",
     "EXP3_SUMMARY_SCHEMA",
     "Exp3ArmTrainConfig",
+    "LEGACY_EXP3_ARMS_MANIFEST_FILENAME",
+    "LEGACY_EXP3_ARMS_MANIFEST_SCHEMA",
+    "LEGACY_EXP3_ARM_RUN_RECEIPT_SCHEMA",
+    "LEGACY_EXP3_CHECKPOINT_SCHEMA",
+    "LEGACY_EXP3_SUMMARY_SCHEMA",
+    "STRUCTURE_DIVERSITY_ARMS_MANIFEST_FILENAME",
+    "STRUCTURE_DIVERSITY_ARMS_MANIFEST_SCHEMA",
+    "STRUCTURE_DIVERSITY_ARM_IDS",
+    "STRUCTURE_DIVERSITY_ARM_RECEIPT_SCHEMA",
+    "STRUCTURE_DIVERSITY_CHECKPOINT_SCHEMA",
+    "STRUCTURE_DIVERSITY_SUMMARY_SCHEMA",
+    "StructureDiversityArmTrainConfig",
     "adapt_donor_ncaco_to_target_length",
     "apply_average_product_correction",
+    "audit_ncaco_backbone_geometry",
     "audit_ncaco_bond_geometry",
     "build_length_matched_derangement",
+    "canonicalize_structure_arm_id",
     "compute_categorical_jacobian_apc_matrix",
     "compute_exp3_arm_step_loss",
+    "compute_structure_diversity_arm_step_loss",
     "evaluate_exp3_arm",
+    "evaluate_structure_diversity_arm",
+    "evaluate_structure_diversity_arm_checkpoint",
     "interpolate_tokens_to_reach_thresholds",
     "load_infosd_json_obj",
+    "load_structure_diversity_arms_manifest",
+    "lookup_structure_arm_manifest_entry",
     "prepare_exp3_arms",
+    "prepare_structure_diversity_arms",
     "reconstruct_cb_from_ncaco",
     "resolve_exp3_backbone_spec",
+    "resolve_structure_diversity_backbone_spec",
     "run_exp3_arm_training",
+    "run_structure_diversity_arm",
+    "run_structure_diversity_arm_training",
     "summarize_exp3_intervention",
+    "summarize_structure_diversity_intervention",
     "write_canonical_infosd_json_with_sha256",
 ]

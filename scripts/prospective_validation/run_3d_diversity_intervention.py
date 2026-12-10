@@ -1,23 +1,21 @@
 #!/usr/bin/env python3
-"""CLI for Experiment 3: Medium-Scale (150M Model, 100M Natural True Tokens) 3D Diversity & Shuffled-Pairing Intervention.
+"""CLI for Medium-Scale (150M Model, 100M Natural True Tokens) 3D Structure Diversity & Shuffled-Pairing Intervention.
 
-Subcommands:
-  - `prepare-exp3-arms`: Build fixed 100M-true-residue natural pool + 5 controlled 3D structural intervention arms.
-  - `run-exp3-arm`: Train one arm (`arm_a`..`arm_e`) strictly by realized non-padding tokens with pure-sequence milestones.
-  - `evaluate-exp3-arm`: Evaluate a checkpoint strictly in pure-sequence mode (`B_ext = 0`).
-  - `summarize-exp3`: Aggregate multi-endpoint trajectories, falsification contrasts, and token-efficiency crossovers.
+Subcommands (legacy `*-exp3*` aliases remain accepted):
+  - `prepare-structure-arms`: Build fixed 100M-true-residue natural pool + 5 controlled 3D structural intervention arms.
+  - `run-structure-arm`: Train one arm strictly by realized non-padding tokens with pure-sequence milestones.
+  - `evaluate-structure-arm`: Evaluate a checkpoint strictly in pure-sequence mode (`B_ext = 0`).
+  - `summarize-structure-intervention`: Aggregate multi-endpoint trajectories, falsification contrasts, and crossovers.
 """
 from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
-import json
 import os
 from pathlib import Path
 import sys
 from typing import Any
 
-import torch
 import torch.distributed as dist
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -26,34 +24,41 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.infosd.distributed_eval import maybe_autospawn_torchrun  # noqa: E402
 from src.infosd.panmodal_arena.megacorpus import enforce_cpu_only_worker_limits  # noqa: E402
-from src.infosd.panmodal_arena.models import PanModalArenaModel  # noqa: E402
 from src.infosd.panmodal_arena.spec import ArenaModelSpec  # noqa: E402
 from src.infosd.prospective_validation.geom_intervention import (  # noqa: E402
+    ACCEPTED_STRUCTURE_DIVERSITY_RECEIPT_SCHEMAS,
+    ARM_PAIRED_1M_HIGH_DIV_ID,
+    ARM_PAIRED_300K_HIGH_DIV_ID,
+    ARM_PAIRED_300K_LOW_DIV_ID,
+    ARM_SHUFFLED_300K_HIGH_DIV_ID,
     DEFAULT_CROSSOVER_FRACTIONS,
-    EXP3_ARM_IDS,
-    EXP3_ARM_RUN_RECEIPT_SCHEMA,
-    Exp3ArmTrainConfig,
-    evaluate_exp3_arm,
+    DEFAULT_STRUCTURE_DIVERSITY_SUMMARY_FILENAME,
+    STRUCTURE_DIVERSITY_ARM_IDS,
+    StructureDiversityArmTrainConfig,
+    canonicalize_structure_arm_id,
+    evaluate_structure_diversity_arm_checkpoint,
     load_infosd_json_obj,
-    prepare_exp3_arms,
-    resolve_exp3_backbone_spec,
-    run_exp3_arm_training,
-    summarize_exp3_intervention,
+    load_structure_diversity_arms_manifest,
+    lookup_structure_arm_manifest_entry,
+    prepare_structure_diversity_arms,
+    run_structure_diversity_arm,
+    summarize_structure_diversity_intervention,
     write_canonical_infosd_json_with_sha256,
 )
-from src.infosd.supply_demand.corpus import Stage2Bundle, sha256_file  # noqa: E402
+from src.infosd.supply_demand.corpus import sha256_file  # noqa: E402
 from src.infosd.supply_demand.training import setup_distributed  # noqa: E402
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Experiment 3: 150M / 100M-True-Token 3D Structural Diversity & Shuffled-Pairing Intervention"
+        description="150M / 100M-True-Token 3D Structural Diversity & Shuffled-Pairing Intervention"
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
-    # 1. prepare-exp3-arms
+    # 1. prepare-structure-arms (legacy alias: prepare-exp3-arms)
     p_prep = sub.add_parser(
-        "prepare-exp3-arms",
+        "prepare-structure-arms",
+        aliases=["prepare-exp3-arms"],
         help="Build fixed 100M true-residue natural sequence pool + 5 controlled structural intervention arms",
     )
     p_prep.add_argument("--megacorpus-root", type=Path, required=True, help="Zero-leakage megacorpus root")
@@ -79,11 +84,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--threads", type=int, default=8)
     p_prep.add_argument("--seed", type=int, default=20261209)
 
-    # 2. run-exp3-arm
-    p_run = sub.add_parser("run-exp3-arm", help="Train one Experiment-3 structural intervention arm")
+    # 2. run-structure-arm (legacy alias: run-exp3-arm)
+    p_run = sub.add_parser(
+        "run-structure-arm",
+        aliases=["run-exp3-arm"],
+        help="Train one structural diversity intervention arm",
+    )
     p_run.add_argument("--arms-dir", type=Path, required=True, help="Prepared 5-arm corpus directory")
     p_run.add_argument("--output-dir", type=Path, required=True, help="Output directory for receipts & checkpoints")
-    p_run.add_argument("--arm-id", type=str, required=True, choices=EXP3_ARM_IDS)
+    p_run.add_argument(
+        "--arm-id",
+        type=canonicalize_structure_arm_id,
+        required=True,
+        choices=STRUCTURE_DIVERSITY_ARM_IDS,
+    )
     p_run.add_argument("--eval-bundle-dir", type=Path, default=None)
     p_run.add_argument("--eval-arm-id", type=str, default=None)
     p_run.add_argument("--total-realized-tokens", type=int, default=None)
@@ -110,10 +124,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--single-gpu", action="store_true")
     p_run.add_argument("--seed", type=int, default=20261209)
 
-    # 3. evaluate-exp3-arm
+    # 3. evaluate-structure-arm (legacy alias: evaluate-exp3-arm)
     p_eval = sub.add_parser(
-        "evaluate-exp3-arm",
-        help="Evaluate an Experiment-3 checkpoint strictly in pure-sequence mode (B_ext = 0)",
+        "evaluate-structure-arm",
+        aliases=["evaluate-exp3-arm"],
+        help="Evaluate a structure-diversity intervention checkpoint strictly in pure-sequence mode (B_ext = 0)",
     )
     p_eval.add_argument("--checkpoint", type=Path, required=True)
     p_eval.add_argument("--eval-bundle-dir", type=Path, required=True)
@@ -130,18 +145,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--device", type=str, default="cpu")
     p_eval.add_argument("--seed", type=int, default=20261209)
 
-    # 4. summarize-exp3
+    # 4. summarize-structure-intervention (legacy alias: summarize-exp3)
     p_sum = sub.add_parser(
-        "summarize-exp3",
-        help="Summarize completed Experiment-3 arm receipts & interpolate token-efficiency crossovers",
+        "summarize-structure-intervention",
+        aliases=["summarize-exp3"],
+        help="Summarize completed structure-diversity arm receipts & interpolate token-efficiency crossovers",
     )
     p_sum.add_argument("--runs-dir", type=Path, required=True, help="Directory containing <arm_id>.json receipts")
-    p_sum.add_argument("--output-json", type=Path, required=True, help="Destination summary JSON path")
+    p_sum.add_argument(
+        "--output-json",
+        type=Path,
+        default=None,
+        help=f"Destination summary JSON path (defaults to <runs-dir>/../{DEFAULT_STRUCTURE_DIVERSITY_SUMMARY_FILENAME})",
+    )
     p_sum.add_argument(
         "--threshold-fractions",
         type=str,
         default=",".join(f"{x:.2f}" for x in DEFAULT_CROSSOVER_FRACTIONS),
-        help="Comma-separated fractions of Arm A final delta_h_shared_cal",
+        help="Comma-separated fractions of pure_seq_0struct final delta_h_shared_cal",
     )
 
     return parser
@@ -149,7 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _cmd_prepare(args: argparse.Namespace) -> int:
     enforce_cpu_only_worker_limits(max_threads=min(24, max(1, int(args.threads))), nice_level=15)
-    manifest = prepare_exp3_arms(
+    manifest = prepare_structure_diversity_arms(
         megacorpus_root=args.megacorpus_root,
         output_dir=args.output_dir,
         eval_bundle_dir=args.eval_bundle_dir,
@@ -174,11 +195,11 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
     )
     arms = manifest["arms"]
     print(
-        f"[exp3-prepare] seq_tokens={manifest['realized_seq_real_tokens']:,} | "
-        f"ArmB_fams={arms['arm_b_300k_low_fold_diversity_paired']['n_distinct_3d_families']:,} | "
-        f"ArmC_fams={arms['arm_c_300k_high_fold_diversity_paired']['n_distinct_3d_families']:,} | "
-        f"ArmD_self_pair={arms['arm_d_300k_high_fold_diversity_shuffled']['derangement_audit']['self_pairing_rate']:.4f} | "
-        f"ArmE_chains={arms['arm_e_1m_high_fold_diversity_paired']['n_3d_chains']:,} -> {args.output_dir}",
+        f"[structure-diversity-prepare] seq_tokens={manifest['realized_seq_real_tokens']:,} | "
+        f"low_div_fams={arms[ARM_PAIRED_300K_LOW_DIV_ID]['n_distinct_3d_families']:,} | "
+        f"high_div_fams={arms[ARM_PAIRED_300K_HIGH_DIV_ID]['n_distinct_3d_families']:,} | "
+        f"shuffled_self_pair={arms[ARM_SHUFFLED_300K_HIGH_DIV_ID]['derangement_audit']['self_pairing_rate']:.4f} | "
+        f"large_chains={arms[ARM_PAIRED_1M_HIGH_DIV_ID]['n_3d_chains']:,} -> {args.output_dir}",
         flush=True,
     )
     return 0
@@ -190,9 +211,9 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
         if rc_spawn is not None:
             return int(rc_spawn)
 
-    arms_manifest = json.loads((Path(args.arms_dir) / "exp3_arms_manifest.json").read_text(encoding="utf-8"))
+    _, arms_manifest = load_structure_diversity_arms_manifest(args.arms_dir)
     shared_bb = arms_manifest["shared_backbone"]
-    arm_meta = arms_manifest["arms"][args.arm_id]
+    arm_meta = lookup_structure_arm_manifest_entry(arms_manifest, args.arm_id)
     mspec = ArenaModelSpec.from_dict(shared_bb["model_spec"])
 
     tot_toks = int(
@@ -205,7 +226,7 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
         if args.milestone_every_realized_tokens is not None
         else shared_bb["milestone_every_realized_tokens"]
     )
-    cfg = Exp3ArmTrainConfig(
+    cfg = StructureDiversityArmTrainConfig(
         arm_id=args.arm_id,
         model_spec=mspec,
         total_realized_tokens=tot_toks,
@@ -232,7 +253,7 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
     ctx = setup_distributed(device=args.device)
     owns_pg = dist.is_available() and dist.is_initialized() and int(os.environ.get("WORLD_SIZE", "1")) > 1
     try:
-        rec = run_exp3_arm_training(
+        rec = run_structure_diversity_arm(
             cfg,
             arms_dir=args.arms_dir,
             output_dir=args.output_dir,
@@ -244,7 +265,7 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
         if ctx.rank == 0:
             fin = rec.get("final_milestone") or {}
             print(
-                f"[exp3-run] {cfg.arm_id} status={rec['status']} "
+                f"[structure-diversity-run] {cfg.arm_id} status={rec['status']} "
                 f"realized_tokens={rec['realized_tokens_seen']:,} "
                 f"delta_h_shared_cal={fin.get('delta_h_shared_cal')} "
                 f"jacobian_p_at_l5={fin.get('jacobian_contact_p_at_l5')}",
@@ -257,37 +278,24 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
-    ckpt = torch.load(Path(args.checkpoint), map_location="cpu", weights_only=False)
-    if isinstance(ckpt, dict) and isinstance(ckpt.get("model_spec"), dict):
-        mspec = ArenaModelSpec.from_dict(ckpt["model_spec"])
-    else:
-        mspec = resolve_exp3_backbone_spec(
-            arch_family=args.arch_family,
-            scale_tier=args.scale_tier,
-            max_seq_len=int(args.max_seq_len),
-        )
-    dev = torch.device(args.device)
-    model = PanModalArenaModel(mspec).to(device=dev)
-    state_dict = ckpt["model_state_dict"] if (isinstance(ckpt, dict) and "model_state_dict" in ckpt) else ckpt
-    model.load_state_dict(state_dict)
-    tok_seen = int(ckpt.get("realized_tokens_seen", 0)) if isinstance(ckpt, dict) else 0
-    bundle = Stage2Bundle(args.eval_bundle_dir)
-
-    res = evaluate_exp3_arm(
-        model,
-        bundle=bundle,
+    res = evaluate_structure_diversity_arm_checkpoint(
+        args.checkpoint,
+        eval_bundle_dir=args.eval_bundle_dir,
+        output_json=args.output_json,
         eval_arm_id=args.eval_arm_id,
-        realized_tokens_seen=tok_seen,
-        batch_size=int(args.eval_batch_size),
+        arch_family=args.arch_family,
+        scale_tier=args.scale_tier,
+        max_seq_len=int(args.max_seq_len),
+        eval_batch_size=int(args.eval_batch_size),
         jacobian_batch_size=int(args.jacobian_batch_size),
         jacobian_mode=str(args.jacobian_mode),
         max_jacobian_domains=args.max_jacobian_domains,
         precision=str(args.precision),
+        device=args.device,
         eval_seed=int(args.seed),
     )
-    write_canonical_infosd_json_with_sha256(args.output_json, res)
     print(
-        f"[exp3-eval] B_ext={res['B_ext']} delta_h_shared_cal={res['delta_h_shared_cal']:.4f} "
+        f"[structure-diversity-eval] B_ext={res['B_ext']} delta_h_shared_cal={res['delta_h_shared_cal']:.4f} "
         f"delta_h_family={res['delta_h_family']:.4f} jacobian_p_at_l5={res['jacobian_contact_p_at_l5']:.4f} "
         f"-> {args.output_json}",
         flush=True,
@@ -301,6 +309,12 @@ def _cmd_summarize(args: argparse.Namespace) -> int:
     if not runs_dir.is_dir():
         raise FileNotFoundError(f"Runs directory does not exist: {runs_dir}")
 
+    out_json = (
+        Path(args.output_json)
+        if args.output_json is not None
+        else (runs_dir.resolve().parent / DEFAULT_STRUCTURE_DIVERSITY_SUMMARY_FILENAME)
+    )
+
     receipts: list[dict[str, Any]] = []
     for jp in sorted(runs_dir.glob("*.json")):
         sidecar = Path(f"{jp}.sha256")
@@ -309,17 +323,17 @@ def _cmd_summarize(args: argparse.Namespace) -> int:
             if not parts or parts[0] != sha256_file(jp):
                 raise RuntimeError(f"SHA-256 mismatch for receipt {jp}")
         doc = load_infosd_json_obj(jp)
-        if doc.get("schema") == EXP3_ARM_RUN_RECEIPT_SCHEMA or "arm_id" in doc:
+        if doc.get("schema") in ACCEPTED_STRUCTURE_DIVERSITY_RECEIPT_SCHEMAS or "arm_id" in doc:
             receipts.append(doc)
 
     if not receipts:
-        raise RuntimeError(f"No Experiment-3 arm receipts found in {runs_dir}")
+        raise RuntimeError(f"No structure diversity arm receipts found in {runs_dir}")
 
     fracs = [float(x.strip()) for x in str(args.threshold_fractions).split(",") if x.strip()]
-    summary = summarize_exp3_intervention(receipts, threshold_fractions=fracs)
-    write_canonical_infosd_json_with_sha256(args.output_json, summary)
+    summary = summarize_structure_diversity_intervention(receipts, threshold_fractions=fracs)
+    write_canonical_infosd_json_with_sha256(out_json, summary)
     print(
-        f"[exp3-summarize] Summarized {summary['n_arms_summarized']} arms -> {args.output_json}",
+        f"[structure-diversity-summarize] Summarized {summary['n_arms_summarized']} arms -> {out_json}",
         flush=True,
     )
     return 0
@@ -328,13 +342,13 @@ def _cmd_summarize(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(raw_argv)
-    if args.subcommand == "prepare-exp3-arms":
+    if args.subcommand in ("prepare-structure-arms", "prepare-exp3-arms"):
         return _cmd_prepare(args)
-    if args.subcommand == "run-exp3-arm":
+    if args.subcommand in ("run-structure-arm", "run-exp3-arm"):
         return _cmd_run(args, raw_argv)
-    if args.subcommand == "evaluate-exp3-arm":
+    if args.subcommand in ("evaluate-structure-arm", "evaluate-exp3-arm"):
         return _cmd_eval(args)
-    if args.subcommand == "summarize-exp3":
+    if args.subcommand in ("summarize-structure-intervention", "summarize-exp3"):
         return _cmd_summarize(args)
     raise ValueError(f"Unknown subcommand {args.subcommand!r}")
 

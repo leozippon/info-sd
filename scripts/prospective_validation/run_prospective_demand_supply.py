@@ -1,31 +1,31 @@
 #!/usr/bin/env python3
 """CLI Orchestrator & Multi-GPU DDP Worker for Prospective InfoSD Demand & Supply Blind Validation.
 
-Subcommands:
-  Experiment 1 (Fixed-D = 25M Superfamily Diversity M x Capacity P Blind Matrix):
-    - build-exp1-bundles
-    - queue-exp1-stage1
+Subcommands (legacy `*-exp1*` / `*-exp2*` aliases remain accepted):
+  Demand Diversity Matrix (Fixed-D = 64M Superfamily Diversity M x Capacity P Blind Matrix):
+    - build-demand-bundles
+    - queue-demand-calibration
     - freeze-demand-predictions
-    - queue-exp1-stage2
+    - queue-demand-blind
     - evaluate-demand-blind
 
-  Experiment 2 (Fixed-Corpus Varying Per-Parameter Supply c(14) Blind Test & Zero-Refit Collapse):
+  Supply Data Collapse (Fixed-Corpus Varying Per-Parameter Supply c(14) Blind Test & Zero-Refit Collapse):
     - calibrate-random-supply
-    - queue-exp2-stage1
+    - queue-supply-calibration
     - freeze-supply-predictions
-    - queue-exp2-stage2
+    - queue-supply-blind
     - evaluate-supply-collapse
 
   Shared Multi-GPU DDP / Spot-Safe Worker:
-    - run-worker --allow-phase {stage1_calibrate,stage2_blind,exp2_stage1_config_a,exp2_stage2_blind}
+    - run-worker --allow-phase {calibration,blind,...}
 """
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import json
 from pathlib import Path
 import sys
-from typing import Sequence
 
 import torch.distributed as dist
 
@@ -45,19 +45,19 @@ from src.infosd.prospective_validation.demand_supply_matrix import (  # noqa: E4
     DEFAULT_PROSPECTIVE_SEEDS,
     DEFAULT_TARGET_D_TOKENS,
     DEFAULT_TARGET_EPOCHS,
-    EXP1_BLIND_M_TIERS,
-    EXP1_CALIBRATION_M_TIERS,
+    DEMAND_BLIND_M_TIERS,
+    DEMAND_CALIBRATION_M_TIERS,
     PROSPECTIVE_CAPACITY_TIERS,
-    build_exp1_controlled_bundles,
+    build_fixed_d_demand_bundles,
     calibrate_pure_random_supply,
-    evaluate_exp1_demand_blind,
-    evaluate_exp2_supply_collapse,
-    freeze_exp1_demand_predictions,
-    freeze_exp2_supply_predictions,
-    queue_exp1_stage1_specs,
-    queue_exp1_stage2_specs,
-    queue_exp2_stage1_specs,
-    queue_exp2_stage2_specs,
+    evaluate_demand_blind,
+    evaluate_supply_collapse,
+    freeze_demand_predictions,
+    freeze_supply_predictions,
+    queue_demand_blind_specs,
+    queue_demand_calibration_specs,
+    queue_supply_blind_specs,
+    queue_supply_calibration_specs,
     run_prospective_worker_queue,
 )
 from src.infosd.supply_demand.training import PREEMPT_EXIT_CODE  # noqa: E402
@@ -98,13 +98,13 @@ def _add_shared_queue_flags(p: argparse.ArgumentParser) -> None:
         "--target-d-tokens",
         type=int,
         default=DEFAULT_TARGET_D_TOKENS,
-        help="True non-padding residue budget D per dataset split (default: 25,000,000).",
+        help="True non-padding residue budget D per dataset split (default: 64,000,000).",
     )
     p.add_argument(
         "--epochs",
         type=int,
         default=DEFAULT_TARGET_EPOCHS,
-        help="True-token epoch multiplier (default: 14 -> 350,000,000 realized tokens).",
+        help="True-token epoch multiplier (default: 14 -> 896,000,000 realized tokens).",
     )
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--grad-accum-steps", type=int, default=1)
@@ -115,14 +115,15 @@ def _add_shared_queue_flags(p: argparse.ArgumentParser) -> None:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Prospective InfoSD Demand Scaling (Exp 1) & Supply Data-Collapse (Exp 2) Runner."
+        description="Prospective InfoSD Demand Diversity Matrix & Supply Data-Collapse Runner."
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
-    # 1. build-exp1-bundles
+    # 1. build-demand-bundles (legacy alias: build-exp1-bundles)
     p_bnd = sub.add_parser(
-        "build-exp1-bundles",
-        help="Build 5 fixed-D (D=25M), nested-M, length-matched natural protein bundles + holdouts.",
+        "build-demand-bundles",
+        aliases=["build-exp1-bundles"],
+        help="Build 5 fixed-D, nested-M, length-matched natural protein bundles + holdouts.",
     )
     p_bnd.add_argument("--output-bundle-dir", type=Path, required=True)
     p_bnd.add_argument("--source-bundle-dir", type=Path, default=None)
@@ -142,12 +143,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_bnd.add_argument(
         "--calibration-m-tiers",
         type=str,
-        default=",".join(str(m) for m in EXP1_CALIBRATION_M_TIERS),
+        default=",".join(str(m) for m in DEMAND_CALIBRATION_M_TIERS),
     )
     p_bnd.add_argument(
         "--blind-m-tiers",
         type=str,
-        default=",".join(str(m) for m in EXP1_BLIND_M_TIERS),
+        default=",".join(str(m) for m in DEMAND_BLIND_M_TIERS),
     )
     p_bnd.add_argument("--token-abs-tol", type=int, default=500)
     p_bnd.add_argument("--n-length-bins", type=int, default=8)
@@ -161,46 +162,54 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_bnd.add_argument("--diamond-bin", type=Path, default=None)
     p_bnd.add_argument("--seed", type=int, default=20261209)
 
-    # 2. queue-exp1-stage1
+    # 2. queue-demand-calibration (legacy alias: queue-exp1-stage1)
     p_q1 = sub.add_parser(
-        "queue-exp1-stage1",
-        help="Emit Experiment-1 Stage-1 calibration queue (M in {512, 1024, 2048} ONLY).",
+        "queue-demand-calibration",
+        aliases=["queue-exp1-stage1"],
+        help="Emit demand calibration queue (M in {512, 1024, 2048} ONLY).",
     )
     p_q1.add_argument("--queue-json", type=Path, required=True)
     p_q1.add_argument(
         "--calibration-m-tiers",
         type=str,
-        default=",".join(str(m) for m in EXP1_CALIBRATION_M_TIERS),
+        default=",".join(str(m) for m in DEMAND_CALIBRATION_M_TIERS),
     )
-    p_q1.add_argument("--max-allowed-stage1-m", type=int, default=2048)
+    p_q1.add_argument(
+        "--max-allowed-calibration-m",
+        "--max-allowed-stage1-m",
+        dest="max_allowed_calibration_m",
+        type=int,
+        default=2048,
+    )
     _add_shared_queue_flags(p_q1)
 
     # 3. freeze-demand-predictions
     p_fd = sub.add_parser(
         "freeze-demand-predictions",
-        help="Fit Stage-1 calibration M curves and write pre-registered frozen_demand_predictions.json.",
+        help="Fit calibration M curves and write pre-registered frozen_demand_predictions.json.",
     )
     p_fd.add_argument("--runs-dir", type=Path, required=True)
     p_fd.add_argument("--output-pred-json", type=Path, required=True)
     p_fd.add_argument(
         "--calibration-m-tiers",
         type=str,
-        default=",".join(str(m) for m in EXP1_CALIBRATION_M_TIERS),
+        default=",".join(str(m) for m in DEMAND_CALIBRATION_M_TIERS),
     )
     p_fd.add_argument(
         "--blind-m-tiers",
         type=str,
-        default=",".join(str(m) for m in EXP1_BLIND_M_TIERS),
+        default=",".join(str(m) for m in DEMAND_BLIND_M_TIERS),
     )
     p_fd.add_argument("--c-t-bpp", type=float, default=None)
     p_fd.add_argument("--n-bootstrap", type=int, default=1000)
     p_fd.add_argument("--seed", type=int, default=20261209)
     p_fd.add_argument("--repo-root", type=Path, default=None)
 
-    # 4. queue-exp1-stage2
+    # 4. queue-demand-blind (legacy alias: queue-exp1-stage2)
     p_q2 = sub.add_parser(
-        "queue-exp1-stage2",
-        help="Verify Git-committed frozen_demand_predictions.json, then emit Stage-2 blind queue.",
+        "queue-demand-blind",
+        aliases=["queue-exp1-stage2"],
+        help="Verify Git-committed frozen_demand_predictions.json, then emit blind demand queue.",
     )
     p_q2.add_argument("--queue-json", type=Path, required=True)
     p_q2.add_argument("--frozen-pred-json", type=Path, required=True)
@@ -209,14 +218,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_q2.add_argument(
         "--blind-m-tiers",
         type=str,
-        default=",".join(str(m) for m in EXP1_BLIND_M_TIERS),
+        default=",".join(str(m) for m in DEMAND_BLIND_M_TIERS),
     )
     _add_shared_queue_flags(p_q2)
 
     # 5. evaluate-demand-blind
     p_ed = sub.add_parser(
         "evaluate-demand-blind",
-        help="Compare Git-committed demand predictions against Stage-2 blind observations.",
+        help="Compare Git-committed demand predictions against blind M observations.",
     )
     p_ed.add_argument("--runs-dir", type=Path, required=True)
     p_ed.add_argument("--frozen-pred-json", type=Path, required=True)
@@ -240,7 +249,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_cr.add_argument(
         "--no-scale-pool-with-p",
         action="store_true",
-        help="Disable P-proportional slice of the 300M master random pool.",
+        help="Disable P-proportional slice of the master random pool.",
     )
     p_cr.add_argument("--pool-tokens-per-param", type=float, default=0.80)
     p_cr.add_argument("--epochs", type=int, default=DEFAULT_TARGET_EPOCHS)
@@ -259,10 +268,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_cr.add_argument("--device", type=str, default=None)
     p_cr.add_argument("--cache-dir", type=Path, default=None)
 
-    # 7. queue-exp2-stage1
+    # 7. queue-supply-calibration (legacy alias: queue-exp2-stage1)
     p_e2q1 = sub.add_parser(
-        "queue-exp2-stage1",
-        help="Emit Experiment-2 Stage-1 queue (Config A ONLY on fixed natural corpus).",
+        "queue-supply-calibration",
+        aliases=["queue-exp2-stage1"],
+        help="Emit supply calibration queue (Config A ONLY on fixed natural corpus).",
     )
     p_e2q1.add_argument("--queue-json", type=Path, required=True)
     p_e2q1.add_argument("--m-superfamilies", type=int, default=4096)
@@ -286,9 +296,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_fs.add_argument("--seed", type=int, default=20261209)
     p_fs.add_argument("--repo-root", type=Path, default=None)
 
-    # 9. queue-exp2-stage2
+    # 9. queue-supply-blind (legacy alias: queue-exp2-stage2)
     p_e2q2 = sub.add_parser(
-        "queue-exp2-stage2",
+        "queue-supply-blind",
+        aliases=["queue-exp2-stage2"],
         help="Verify Git-committed frozen_supply_predictions.json, then emit Config B & C blind queue.",
     )
     p_e2q2.add_argument("--queue-json", type=Path, required=True)
@@ -342,8 +353,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     cmd = str(args.subcommand)
 
     try:
-        if cmd == "build-exp1-bundles":
-            res = build_exp1_controlled_bundles(
+        if cmd in ("build-demand-bundles", "build-exp1-bundles"):
+            res = build_fixed_d_demand_bundles(
                 args.output_bundle_dir,
                 source_bundle_dir=args.source_bundle_dir,
                 train_npz=args.train_npz,
@@ -370,8 +381,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({"status": "ok", "all_m_tiers": res["all_m_tiers"]}, indent=2))
             return 0
 
-        if cmd == "queue-exp1-stage1":
-            res = queue_exp1_stage1_specs(
+        if cmd in ("queue-demand-calibration", "queue-exp1-stage1"):
+            res = queue_demand_calibration_specs(
                 args.queue_json,
                 calibration_m_tiers=_parse_csv_ints(args.calibration_m_tiers),
                 capacity_tiers=_parse_csv_strs(args.capacity_tiers),
@@ -384,13 +395,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 precision=args.precision,
                 eval_draws=args.eval_draws,
                 eval_max_sequences=args.eval_max_sequences,
-                max_allowed_stage1_m=args.max_allowed_stage1_m,
+                max_allowed_calibration_m=args.max_allowed_calibration_m,
             )
             print(json.dumps({"status": "ok", "n_specs": res["n_specs"]}, indent=2))
             return 0
 
         if cmd == "freeze-demand-predictions":
-            res = freeze_exp1_demand_predictions(
+            res = freeze_demand_predictions(
                 args.runs_dir,
                 args.output_pred_json,
                 calibration_m_tiers=_parse_csv_ints(args.calibration_m_tiers),
@@ -412,8 +423,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
 
-        if cmd == "queue-exp1-stage2":
-            res = queue_exp1_stage2_specs(
+        if cmd in ("queue-demand-blind", "queue-exp1-stage2"):
+            res = queue_demand_blind_specs(
                 args.queue_json,
                 frozen_pred_json=args.frozen_pred_json,
                 repo_root=args.repo_root,
@@ -434,7 +445,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if cmd == "evaluate-demand-blind":
-            res = evaluate_exp1_demand_blind(
+            res = evaluate_demand_blind(
                 args.runs_dir,
                 args.frozen_pred_json,
                 args.output_receipt_json,
@@ -483,8 +494,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps({"status": "ok", "c_t": c_summary}, indent=2))
             return 0
 
-        if cmd == "queue-exp2-stage1":
-            res = queue_exp2_stage1_specs(
+        if cmd in ("queue-supply-calibration", "queue-exp2-stage1"):
+            res = queue_supply_calibration_specs(
                 args.queue_json,
                 m_superfamilies=args.m_superfamilies,
                 capacity_tiers=_parse_csv_strs(args.capacity_tiers),
@@ -502,7 +513,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if cmd == "freeze-supply-predictions":
-            res = freeze_exp2_supply_predictions(
+            res = freeze_supply_predictions(
                 args.runs_dir,
                 args.random_supply_json,
                 args.output_pred_json,
@@ -524,8 +535,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
 
-        if cmd == "queue-exp2-stage2":
-            res = queue_exp2_stage2_specs(
+        if cmd in ("queue-supply-blind", "queue-exp2-stage2"):
+            res = queue_supply_blind_specs(
                 args.queue_json,
                 frozen_pred_json=args.frozen_pred_json,
                 repo_root=args.repo_root,
@@ -549,7 +560,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if cmd == "evaluate-supply-collapse":
-            res = evaluate_exp2_supply_collapse(
+            res = evaluate_supply_collapse(
                 args.runs_dir,
                 args.frozen_pred_json,
                 args.output_receipt_json,

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""CLI for Experiment 4: Prospective Full-Corpus Sizing Freeze & Iso-Architecture `0.5 P* / 1.0 P* / 2.0 P*` Controls.
+"""CLI for Prospective Full-Corpus Sizing Freeze & Iso-Architecture `0.5 P* / 1.0 P* / 2.0 P*` Controls.
 
 Subcommands:
   - `freeze-flagship-sizing`: Solve prospective `P*(M_full, t)`, synthesize `0.5 P* / 1.0 P* / 2.0 P*` controls,
     and emit `frozen_flagship_sizing_predictions.json` (+ `.sha256` + `git_commit`).
   - `verify-freeze-committed`: Hard pre-launch Git-commit gate checking `frozen_flagship_sizing_predictions.json`
     is committed cleanly in `git HEAD`.
-  - `emit-stage3-manifests`: Enforce `verify_flagship_freeze_committed` and emit Stage-3 `0.5 P* / 1.0 P* / 2.0 P*`
-    execution manifests compatible with `scripts/panmodal_arena/run_panmodal_flagship.py`.
+  - `emit-flagship-manifests` (`emit-stage3-manifests`): Enforce `verify_flagship_freeze_committed` and emit
+    `0.5 P* / 1.0 P* / 2.0 P*` execution manifests compatible with `scripts/panmodal_arena/run_panmodal_flagship.py`.
   - `audit-control-receipts`: Audit completed `0.5 P* / 1.0 P* / 2.0 P*` receipts against sealed pre-launch predictions.
 """
 from __future__ import annotations
@@ -42,7 +42,7 @@ DEFAULT_CONTROLS_ROOT = Path("results/prospective_validation/flagship_controls")
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Experiment 4: Prospective Full-Corpus Sizing Freeze & 0.5 P* / 1.0 P* / 2.0 P* Controls"
+        description="Prospective Full-Corpus Sizing Freeze & 0.5 P* / 1.0 P* / 2.0 P* Controls"
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -98,10 +98,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--freeze-json", type=Path, required=True)
     p_ver.add_argument("--repo-root", type=Path, default=None)
 
-    # 3. emit-stage3-manifests
+    # 3. emit-flagship-manifests (alias: emit-stage3-manifests)
     p_emit = sub.add_parser(
-        "emit-stage3-manifests",
-        help="Enforce git HEAD commit verification and emit Stage-3 0.5 P* / 1.0 P* / 2.0 P* execution manifests",
+        "emit-flagship-manifests",
+        aliases=["emit-stage3-manifests"],
+        help="Enforce git HEAD commit verification and emit 0.5 P* / 1.0 P* / 2.0 P* execution manifests",
     )
     p_emit.add_argument("--freeze-json", type=Path, required=True)
     p_emit.add_argument("--output-dir", type=Path, required=True)
@@ -170,15 +171,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
-    if args.subcommand == "emit-stage3-manifests":
+    if args.subcommand in ("emit-flagship-manifests", "emit-stage3-manifests"):
         man = emit_stage3_prospective_control_manifests(
             freeze_json_path=args.freeze_json,
             output_dir=args.output_dir,
             repo_root=args.repo_root,
         )
         print(
-            f"[emit-stage3-manifests] Verified HEAD={man['freeze_committed_in_git_head'][:12]} -> "
-            f"emitted 3 Stage-3 control configs under {args.output_dir}",
+            f"[emit-flagship-manifests] Verified HEAD={man['freeze_committed_in_git_head'][:12]} -> "
+            f"emitted 3 flagship control configs under {args.output_dir}",
             flush=True,
         )
         return 0

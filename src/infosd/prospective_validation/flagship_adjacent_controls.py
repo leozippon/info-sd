@@ -1,4 +1,4 @@
-"""Experiment 4: Prospective Full-Corpus Sizing Freeze & Iso-Architecture `0.5 P* / 1.0 P* / 2.0 P*` Controls.
+"""Prospective Full-Corpus Sizing Freeze & Iso-Architecture `0.5 P* / 1.0 P* / 2.0 P*` Controls.
 
 Implements:
   1. Prospective Pre-Launch Freeze Generator (`freeze_flagship_sizing_predictions`):
@@ -8,7 +8,7 @@ Implements:
      - Solves prospective optimal total parameter scale:
          P*(M_full, t) = [K_shared + A * M_full^alpha - B_ext]_+ / c(t)
      - Synthesizes three strictly matched, zero-confound Champion Fusion (`8-expert Top-2 MoE + FP32 Block
-       AttnRes + zero-gated SE(3) & homolog + aux_geom`) model & Stage-3 run specifications within ±3% of
+       AttnRes + zero-gated SE(3) & homolog + aux_geom`) model & flagship run specifications within ±3% of
        target total parameters:
          * `0.5_P_star` (`scale_mult = 0.50`, `eta(t) ~ 0.50`): Under-Capacity Control
          * `1.0_P_star` (`scale_mult = 1.00`, `eta(t) ~ 1.00`): Prospective Optimal Flagship
@@ -16,9 +16,9 @@ Implements:
            first-stage `15B-25B` realized non-padding token trajectory (`20B` default).
      - Emits `frozen_flagship_sizing_predictions.json` (+ `.sha256` + `git_commit`) containing sparse
        realized-token milestone predictions (`20B, 25B, 50B, 75B, ...`).
-  2. Hard Pre-Launch Git-Commit Verifier (`verify_flagship_freeze_committed`) & Stage-3 Manifest Emitter
-     (`emit_stage3_prospective_control_manifests`):
-     - Refuses to emit or launch Stage-3 `0.5 P* / 1.0 P* / 2.0 P*` execution manifests unless
+  2. Hard Pre-Launch Git-Commit Verifier (`verify_flagship_freeze_committed`) & Flagship Manifest Emitter
+     (`emit_flagship_prospective_control_manifests`):
+     - Refuses to emit or launch `0.5 P* / 1.0 P* / 2.0 P*` execution manifests unless
        `frozen_flagship_sizing_predictions.json` is committed cleanly in `git HEAD` with byte-identical SHA-256.
 """
 from __future__ import annotations
@@ -58,9 +58,15 @@ from ..provenance import collect_runtime_provenance
 from ..supply_demand.corpus import sha256_file
 from .geom_intervention import load_infosd_json_obj, write_canonical_infosd_json_with_sha256
 
-FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA: str = "prospective_frozen_flagship_sizing_predictions"
-STAGE3_PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA: str = "prospective_stage3_adjacent_controls_manifest"
-PROSPECTIVE_CONTROLS_AUDIT_SCHEMA: str = "prospective_stage3_adjacent_controls_audit"
+FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA: str = "infosd_frozen_flagship_sizing_predictions"
+LEGACY_FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA: str = "prospective_frozen_flagship_sizing_predictions"
+ACCEPTED_FROZEN_FLAGSHIP_PREDICTIONS_SCHEMAS: frozenset[str] = frozenset(
+    {FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA, LEGACY_FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA}
+)
+
+PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA: str = "infosd_flagship_adjacent_controls_manifest"
+STAGE3_PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA: str = PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA
+PROSPECTIVE_CONTROLS_AUDIT_SCHEMA: str = "infosd_flagship_adjacent_controls_audit"
 
 DEFAULT_FROZEN_PREDICTIONS_FILENAME: str = "frozen_flagship_sizing_predictions.json"
 
@@ -461,7 +467,7 @@ def _build_control_stage3_config(
         max_retained_milestone_checkpoints=8,
         seed=int(seed),
         extra_tags={
-            "prospective_experiment": "exp4_flagship_adjacent_scale_controls",
+            "prospective_experiment": "flagship_adjacent_scale_controls",
             "control_key": control_key,
             "P_star_M_t_analytical": round(float(p_star_analytical), 2),
             "eta_t": round(float(eta_t), 6),
@@ -786,10 +792,10 @@ def verify_flagship_freeze_committed(
         doc = json.loads(fp.read_text(encoding="utf-8"))
     except Exception as exc:
         raise PreLaunchFreezeError(f"Corrupt JSON in {fp}: {exc}") from exc
-    if not isinstance(doc, dict) or doc.get("schema") != FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA:
+    if not isinstance(doc, dict) or doc.get("schema") not in ACCEPTED_FROZEN_FLAGSHIP_PREDICTIONS_SCHEMAS:
         raise PreLaunchFreezeError(
             f"Invalid schema in {fp}: got {doc.get('schema') if isinstance(doc, dict) else None!r}, "
-            f"expected {FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA!r}"
+            f"expected {sorted(ACCEPTED_FROZEN_FLAGSHIP_PREDICTIONS_SCHEMAS)!r}"
         )
 
     git_cwd = Path(repo_root).resolve() if repo_root is not None else fp.parent
@@ -908,7 +914,7 @@ def emit_stage3_prospective_control_manifests(
         }
 
     manifest = {
-        "schema": STAGE3_PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA,
+        "schema": PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA,
         "created_utc": _now_utc(),
         "pre_launch_freeze_verified": True,
         "freeze_committed_in_git_head": verification["head_commit"],
@@ -924,6 +930,9 @@ def emit_stage3_prospective_control_manifests(
         manifest,
     )
     return manifest
+
+
+emit_flagship_prospective_control_manifests = emit_stage3_prospective_control_manifests
 
 
 def audit_prospective_control_receipts(
@@ -996,14 +1005,18 @@ def audit_prospective_control_receipts(
 
 
 __all__ = [
+    "ACCEPTED_FROZEN_FLAGSHIP_PREDICTIONS_SCHEMAS",
     "CONTROL_SPECS_ORDER",
     "DEFAULT_FROZEN_PREDICTIONS_FILENAME",
     "DEFAULT_SPARSE_MILESTONE_REAL_TOKENS",
     "FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA",
+    "LEGACY_FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA",
     "PROSPECTIVE_CONTROLS_AUDIT_SCHEMA",
+    "PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA",
     "PreLaunchFreezeError",
     "STAGE3_PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA",
     "audit_prospective_control_receipts",
+    "emit_flagship_prospective_control_manifests",
     "emit_stage3_prospective_control_manifests",
     "extract_canonical_sizing_inputs",
     "freeze_flagship_sizing_predictions",

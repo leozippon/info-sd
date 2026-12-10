@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""Step-2 M=2000 Top-3 Finalists 3-Seed Queue Builder & Independent Held-Out Split DDP Evaluator.
+"""Natural M=2000 Top-3 Finalists 3-Seed Queue Builder & Independent Held-Out Split DDP Evaluator.
 
 Modes:
-  1. Generate canonical 3-seed Step-2 `M=2000` (`35m_iso_active`) training queue JSON (+ `.sha256`)
+  1. Generate canonical 3-seed Natural `M=2000` (`35m_iso_active`) training queue JSON (+ `.sha256`)
      compatible with `scripts/panmodal_arena/run_panmodal_arena.py --queue-json ...`:
        python scripts/panmodal_arena/eval_m2000_multiseed_independent.py \
-         --build-3seed-queue-json output/arena/step2_m2000_top3_3seed_queue.json
+         --build-3seed-queue-json output/arena/natural_m2000_top3_3seed_queue.json
 
   2. All-rank DDP evaluation across 4 strictly selection-disjoint held-out panels + 3-seed summary:
        torchrun --standalone --nproc_per_node=8 \
          scripts/panmodal_arena/eval_m2000_multiseed_independent.py \
          --eval-independent-and-summarize \
-         --runs-dir results/flagship_sizing_and_pretraining/panmodal_flagship/step2_natural_subsets/runs \
+         --runs-dir results/flagship_sizing_and_pretraining/panmodal_flagship/natural_subsets/runs \
          --checkpoints-dir output/arena/checkpoints \
          --natural-bundle-dir results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_expanded_bundle \
          --open-audit-dir results/open_model_audit/uniref50_bit_absorption/open_audit_bundle \
-         --cache-dir output/arena/eval_step2_m2000_3seed.cache \
-         --out-json output/arena/s3_5_step2_m2000_top3_multiseed_independent_summary.json
+         --cache-dir output/arena/eval_natural_m2000_3seed.cache \
+         --out-json results/flagship_sizing_and_pretraining/panmodal_flagship/natural_m2000_multiseed_independent_summary.json
 """
 from __future__ import annotations
 
@@ -125,8 +125,16 @@ from src.infosd.supply_demand.objectives import (  # noqa: E402
 )
 from src.infosd.synthetic_pool.evaluation import spearman_corr  # noqa: E402
 
-SUMMARY_SCHEMA: str = "s3_5_step2_m2000_top3_multiseed_independent_summary"
-CHECKPOINT_EVAL_CACHE_SCHEMA: str = "s3_5_step2_m2000_independent_ckpt_eval_cache"
+SUMMARY_SCHEMA: str = "infosd_natural_m2000_top3_multiseed_independent_summary"
+LEGACY_SUMMARY_SCHEMA: str = "s3_5_step2_m2000_top3_multiseed_independent_summary"
+CHECKPOINT_EVAL_CACHE_SCHEMA: str = "infosd_natural_m2000_independent_ckpt_eval_cache"
+LEGACY_CHECKPOINT_EVAL_CACHE_SCHEMA: str = "s3_5_step2_m2000_independent_ckpt_eval_cache"
+ACCEPTED_CHECKPOINT_EVAL_CACHE_SCHEMAS: frozenset[str] = frozenset(
+    {CHECKPOINT_EVAL_CACHE_SCHEMA, LEGACY_CHECKPOINT_EVAL_CACHE_SCHEMA}
+)
+DEFAULT_SUMMARY_OUT_JSON: Path = Path(
+    "results/flagship_sizing_and_pretraining/panmodal_flagship/natural_m2000_multiseed_independent_summary.json"
+)
 CANONICAL_SEED1: int = 20261207
 DEFAULT_SEEDS: tuple[int, ...] = (20261207, 20261217, 20261227)
 FINALIST_SCALE_TIER: str = "35m_iso_active"
@@ -139,36 +147,56 @@ _SINGLE_MUT_RE = re.compile(r"^([ACDEFGHIKLMNPQRSTVWY])(\d+)([ACDEFGHIKLMNPQRSTV
 
 @dataclass(frozen=True)
 class FinalistSpec:
-    """Canonical descriptor for one of the 3 Step-2 M=2000 `35m_iso_active` finalists."""
+    """Canonical descriptor for one of the 3 Natural M=2000 `35m_iso_active` finalists."""
 
     arch_family: str
     arch_label: str
     base_run_id: str
     cohort: str
+    legacy_base_run_ids: tuple[str, ...] = ()
 
 
-STEP2_M2000_TOP3_FINALISTS: tuple[FinalistSpec, ...] = (
+NATURAL_M2000_TOP3_FINALISTS: tuple[FinalistSpec, ...] = (
     FinalistSpec(
         arch_family="isd_champion_moe_attnres_se3",
         arch_label="isd_champion_moe_attnres_se3_iso_active",
-        base_run_id="step2_nat_m2000_35m_iso_active_isd_champion_moe_attnres_se3_mlm_15",
+        base_run_id="nat_m2000_35m_iso_active_isd_champion_moe_attnres_se3_mlm_15",
         cohort="isd_candidate",
+        legacy_base_run_ids=(
+            "step2_nat_m2000_35m_iso_active_isd_champion_moe_attnres_se3_mlm_15",
+            "s2_m2000_ms3_isd_champion_moe_attnres_se3",
+            "s2_m2000_ms3_isd_champion_moe_attnres_se3_iso_active",
+            "s2_m2000_ms3_isd_champion_moe_attnres_se3_mlm_15",
+        ),
     ),
     FinalistSpec(
         arch_family="isd_champion_moe_engram_attnres_se3",
         arch_label="isd_champion_moe_engram_attnres_se3_iso_active",
-        base_run_id="step2_nat_m2000_35m_iso_active_isd_champion_moe_engram_attnres_se3_mlm_15",
+        base_run_id="nat_m2000_35m_iso_active_isd_champion_moe_engram_attnres_se3_mlm_15",
         cohort="isd_candidate",
+        legacy_base_run_ids=(
+            "step2_nat_m2000_35m_iso_active_isd_champion_moe_engram_attnres_se3_mlm_15",
+            "s2_m2000_ms3_isd_champion_moe_engram_attnres_se3",
+            "s2_m2000_ms3_isd_champion_moe_engram_attnres_se3_iso_active",
+            "s2_m2000_ms3_isd_champion_moe_engram_attnres_se3_mlm_15",
+        ),
     ),
     FinalistSpec(
         arch_family="sota_aido_moe",
         arch_label="sota_aido_moe_iso_active",
-        base_run_id="step2_nat_m2000_35m_iso_active_sota_aido_moe_iso_active_mlm_15",
+        base_run_id="nat_m2000_35m_iso_active_sota_aido_moe_iso_active_mlm_15",
         cohort="sota_gatekeeper",
+        legacy_base_run_ids=(
+            "step2_nat_m2000_35m_iso_active_sota_aido_moe_iso_active_mlm_15",
+            "s2_m2000_ms3_sota_aido_moe",
+            "s2_m2000_ms3_sota_aido_moe_iso_active",
+            "s2_m2000_ms3_sota_aido_moe_iso_active_mlm_15",
+        ),
     ),
 )
 
-FINALIST_BY_FAMILY: dict[str, FinalistSpec] = {f.arch_family: f for f in STEP2_M2000_TOP3_FINALISTS}
+STEP2_M2000_TOP3_FINALISTS: tuple[FinalistSpec, ...] = NATURAL_M2000_TOP3_FINALISTS
+FINALIST_BY_FAMILY: dict[str, FinalistSpec] = {f.arch_family: f for f in NATURAL_M2000_TOP3_FINALISTS}
 
 SELECTION_SUMMARY_METRICS: tuple[str, ...] = (
     "delta_h_univ_cal",
@@ -268,23 +296,45 @@ def _flatten_path_args(raw_paths: Sequence[Any] | None) -> list[Path]:
 
 
 def resolve_finalist_run_id(arch_family: str, seed: int) -> str:
-    """Resolve canonical Step-2 M=2000 `35m_iso_active` `run_id` for `(arch_family, seed)`."""
+    """Resolve canonical Natural M=2000 `35m_iso_active` `run_id` for `(arch_family, seed)`."""
     fam = canonicalize_arena_family(arch_family)
     if fam not in FINALIST_BY_FAMILY:
         raise ValueError(
-            f"Unsupported Step-2 M=2000 finalist {arch_family!r}; expected one of {tuple(FINALIST_BY_FAMILY)}"
+            f"Unsupported M=2000 finalist {arch_family!r}; expected one of {tuple(FINALIST_BY_FAMILY)}"
         )
     base_rid = FINALIST_BY_FAMILY[fam].base_run_id
     s = int(seed)
     return base_rid if s == CANONICAL_SEED1 else f"{base_rid}_seed{s}"
 
 
+def candidate_finalist_run_ids(arch_family: str, seed: int) -> tuple[str, ...]:
+    """Return canonical + legacy (`step2_nat_m2000_*`, `s2_m2000_ms3_*`) candidate `run_id`s in priority order."""
+    fam = canonicalize_arena_family(arch_family)
+    if fam not in FINALIST_BY_FAMILY:
+        raise ValueError(
+            f"Unsupported M=2000 finalist {arch_family!r}; expected one of {tuple(FINALIST_BY_FAMILY)}"
+        )
+    fin = FINALIST_BY_FAMILY[fam]
+    s = int(seed)
+    out: list[str] = []
+    for base in (fin.base_run_id, *fin.legacy_base_run_ids):
+        if s == CANONICAL_SEED1:
+            for cand in (base, f"{base}_seed{s}", f"{base}_s{s}"):
+                if cand not in out:
+                    out.append(cand)
+        else:
+            for cand in (f"{base}_seed{s}", f"{base}_s{s}"):
+                if cand not in out:
+                    out.append(cand)
+    return tuple(out)
+
+
 # --------------------------------------------------------------------------- #
-# Mode 1: 3-Seed Step-2 M=2000 Finalists Queue Builder
+# Mode 1: 3-Seed Natural M=2000 Finalists Queue Builder
 # --------------------------------------------------------------------------- #
 
 
-def build_step2_m2000_top3_multiseed_queue_specs(
+def build_natural_m2000_top3_multiseed_queue_specs(
     *,
     seeds: Sequence[int] = DEFAULT_SEEDS,
 ) -> list[ArenaRunSpec]:
@@ -293,10 +343,10 @@ def build_step2_m2000_top3_multiseed_queue_specs(
     specs: list[ArenaRunSpec] = []
     solved_by_fam = {
         fin.arch_family: solve_arena_scale(fin.arch_family, FINALIST_SCALE_TIER)
-        for fin in STEP2_M2000_TOP3_FINALISTS
+        for fin in NATURAL_M2000_TOP3_FINALISTS
     }
     for s in seed_tup:
-        for fin in STEP2_M2000_TOP3_FINALISTS:
+        for fin in NATURAL_M2000_TOP3_FINALISTS:
             rid = resolve_finalist_run_id(fin.arch_family, s)
             specs.append(
                 ArenaRunSpec(
@@ -325,13 +375,16 @@ def build_step2_m2000_top3_multiseed_queue_specs(
     return specs
 
 
-def write_step2_m2000_3seed_queue_json(
+build_step2_m2000_top3_multiseed_queue_specs = build_natural_m2000_top3_multiseed_queue_specs
+
+
+def write_natural_m2000_3seed_queue_json(
     out_path: Path,
     *,
     seeds: Sequence[int] = DEFAULT_SEEDS,
 ) -> dict[str, Any]:
     """Write `ARENA_QUEUE_SCHEMA` JSON + `.sha256` sidecar for the 3 finalists across `seeds`."""
-    specs = build_step2_m2000_top3_multiseed_queue_specs(seeds=seeds)
+    specs = build_natural_m2000_top3_multiseed_queue_specs(seeds=seeds)
     entries: list[dict[str, Any]] = []
     for sp in specs:
         brk = exact_arena_param_breakdown(sp.model_spec)
@@ -343,15 +396,18 @@ def write_step2_m2000_3seed_queue_json(
     payload = {
         "schema": ARENA_QUEUE_SCHEMA,
         "description": (
-            f"Step-2 M=2000 Top-3 Finalists (35m_iso_active) {len(parse_seeds_arg(seeds))}-Seed Queue"
+            f"Natural M=2000 Top-3 Finalists (35m_iso_active) {len(parse_seeds_arg(seeds))}-Seed Queue"
         ),
         "created_utc": _now_utc(),
         "n_runs": len(entries),
         "runs": entries,
     }
-    assert_no_forbidden_infra_strings(payload, label="step2_m2000_3seed_queue_json")
+    assert_no_forbidden_infra_strings(payload, label="natural_m2000_3seed_queue_json")
     atomic_write_json_with_sha256(out_path, payload)
     return payload
+
+
+write_step2_m2000_3seed_queue_json = write_natural_m2000_3seed_queue_json
 
 
 # --------------------------------------------------------------------------- #
@@ -1192,7 +1248,7 @@ def _load_verified_cache_doc(cache_path: Path, expected_cache_key: str) -> dict[
         return None
     if (
         isinstance(doc, dict)
-        and doc.get("schema") == CHECKPOINT_EVAL_CACHE_SCHEMA
+        and doc.get("schema") in ACCEPTED_CHECKPOINT_EVAL_CACHE_SCHEMAS
         and doc.get("status") == "complete"
         and doc.get("cache_key") == expected_cache_key
         and isinstance(doc.get("metrics"), dict)
@@ -1201,21 +1257,25 @@ def _load_verified_cache_doc(cache_path: Path, expected_cache_key: str) -> dict[
     return None
 
 
-def _find_checkpoint_path(checkpoints_dirs: Sequence[Path], run_id: str) -> Path:
-    found: list[Path] = []
-    for cdir in checkpoints_dirs:
-        cand = Path(cdir) / f"{run_id}.ckpt.pt"
-        if cand.is_file():
-            found.append(cand)
-    if not found:
-        raise FileNotFoundError(
-            f"Checkpoint '{run_id}.ckpt.pt' not found in any --checkpoints-dir ({len(checkpoints_dirs)} scanned)"
-        )
-    if len(found) > 1:
-        shas = {_verify_file_sha256_if_sidecar_present(p) for p in found}
-        if len(shas) > 1:
-            raise RuntimeError(f"Conflicting checkpoint binaries found across --checkpoints-dir for {run_id!r}")
-    return found[0]
+def _find_checkpoint_path(checkpoints_dirs: Sequence[Path], run_ids: str | Sequence[str]) -> Path:
+    cand_rids = (run_ids,) if isinstance(run_ids, str) else tuple(dict.fromkeys(str(r) for r in run_ids))
+    for rid in cand_rids:
+        found: list[Path] = []
+        for cdir in checkpoints_dirs:
+            cand = Path(cdir) / f"{rid}.ckpt.pt"
+            if cand.is_file():
+                found.append(cand)
+        if found:
+            if len(found) > 1:
+                shas = {_verify_file_sha256_if_sidecar_present(p) for p in found}
+                if len(shas) > 1:
+                    raise RuntimeError(f"Conflicting checkpoint binaries found across --checkpoints-dir for {rid!r}")
+            return found[0]
+    primary = cand_rids[0] if cand_rids else "<empty>"
+    raise FileNotFoundError(
+        f"Checkpoint '{primary}.ckpt.pt' (or aliases {cand_rids[1:]}) not found in any --checkpoints-dir "
+        f"({len(checkpoints_dirs)} scanned)"
+    )
 
 
 def _resolve_model_spec_from_ckpt_or_receipt(
@@ -1292,7 +1352,7 @@ def evaluate_single_checkpoint_independent_ddp(
     cached_metrics = broadcast_object_from_rank0(cached_metrics, is_distributed=ctx.is_distributed)
     if cached_metrics is not None:
         if ctx.is_rank0:
-            print(f"[step2-m2000-ind-eval] CACHE-HIT {run_id} (sha256={ckpt_sha[:12]}...)", flush=True)
+            print(f"[m2000-ind-eval] CACHE-HIT {run_id} (sha256={ckpt_sha[:12]}...)", flush=True)
         return cached_metrics
 
     t0 = time.perf_counter()
@@ -1415,7 +1475,7 @@ def evaluate_single_checkpoint_independent_ddp(
 
     if ctx.is_rank0:
         print(
-            f"[step2-m2000-ind-eval] DONE {run_id} in {metrics_out['eval_wall_sec']:.2f}s | "
+            f"[m2000-ind-eval] DONE {run_id} in {metrics_out['eval_wall_sec']:.2f}s | "
             f"dh_univ_ind={delta_h_univ_cal_ind:.4f} | P@L_ind={metrics_out['lr_contact_p_at_l_ind']:.4f} | "
             f"PG_rho_ind={metrics_out['proteingym_overall_spearman_ind']:.4f}",
             flush=True,
@@ -1428,25 +1488,80 @@ def evaluate_single_checkpoint_independent_ddp(
 # --------------------------------------------------------------------------- #
 
 
+def _receipt_matches_finalist_and_seed(doc: Mapping[str, Any], arch_family: str, seed: int) -> bool:
+    """Verify whether a completed `ARENA_RUN_RECEIPT_SCHEMA` payload matches `(arch_family, M2000, 35m_iso_active, seed)`."""
+    if doc.get("schema") != ARENA_RUN_RECEIPT_SCHEMA or doc.get("status") != "complete":
+        return False
+    rspec = doc.get("run_spec")
+    if not isinstance(rspec, Mapping):
+        return False
+    if str(rspec.get("natural_arm_id") or "") != "M2000":
+        return False
+    try:
+        if int(rspec.get("seed", -1)) != int(seed):
+            return False
+    except (TypeError, ValueError):
+        return False
+    mspec = rspec.get("model_spec")
+    if not isinstance(mspec, Mapping):
+        return False
+    if str(mspec.get("scale_tier") or "") != FINALIST_SCALE_TIER:
+        return False
+    try:
+        rec_fam = canonicalize_arena_family(str(mspec.get("arch_family") or ""))
+    except ValueError:
+        return False
+    return rec_fam == arch_family
+
+
 def load_verified_finalist_receipts(
     runs_dirs: Sequence[Path],
     seeds: Sequence[int],
 ) -> dict[tuple[str, int], dict[str, Any]]:
-    """Scan one or more `--runs-dir` paths for verified Step-2 M=2000 finalist receipts."""
+    """Scan one or more `--runs-dir` paths for verified Natural M=2000 finalist receipts (canonical or legacy IDs)."""
     seed_tup = parse_seeds_arg(seeds)
     out: dict[tuple[str, int], dict[str, Any]] = {}
-    for fin in STEP2_M2000_TOP3_FINALISTS:
+    for fin in NATURAL_M2000_TOP3_FINALISTS:
         for s in seed_tup:
-            rid = resolve_finalist_run_id(fin.arch_family, s)
+            cand_rids = candidate_finalist_run_ids(fin.arch_family, s)
             candidates: list[Path] = []
-            for rdir in runs_dirs:
-                p = Path(rdir) / f"{rid}.json"
-                if p.is_file():
-                    candidates.append(p)
+            matched_rid: str | None = None
+            for cand_rid in cand_rids:
+                hits_for_rid: list[Path] = []
+                for rdir in runs_dirs:
+                    p = Path(rdir) / f"{cand_rid}.json"
+                    if p.is_file():
+                        hits_for_rid.append(p)
+                if hits_for_rid:
+                    candidates = hits_for_rid
+                    matched_rid = cand_rid
+                    break
+
             if not candidates:
+                # Fallback metadata scan across *.json in runs_dirs (e.g. s2_m2000_ms3_* custom run_ids)
+                for rdir in runs_dirs:
+                    rpath = Path(rdir)
+                    if not rpath.is_dir():
+                        continue
+                    for jp in sorted(rpath.glob("*.json")):
+                        try:
+                            raw_doc = json.loads(jp.read_text(encoding="utf-8"))
+                        except Exception:
+                            continue
+                        if isinstance(raw_doc, dict) and _receipt_matches_finalist_and_seed(
+                            raw_doc, fin.arch_family, int(s)
+                        ):
+                            candidates.append(jp)
+                            if matched_rid is None:
+                                matched_rid = str(raw_doc.get("run_id") or jp.stem)
+
+            if not candidates:
+                primary_rid = cand_rids[0]
                 raise FileNotFoundError(
-                    f"Selection receipt '{rid}.json' not found in any --runs-dir ({len(runs_dirs)} scanned)"
+                    f"Selection receipt '{primary_rid}.json' (or legacy aliases {cand_rids[1:]}) "
+                    f"not found in any --runs-dir ({len(runs_dirs)} scanned)"
                 )
+
             chosen_doc: dict[str, Any] | None = None
             chosen_cfg_sha: str | None = None
             for p in candidates:
@@ -1462,7 +1577,7 @@ def load_verified_finalist_receipts(
                     chosen_cfg_sha = c_sha
                 elif chosen_cfg_sha and c_sha and chosen_cfg_sha != c_sha:
                     raise RuntimeError(
-                        f"Conflicting config_sha256 across --runs-dir for {rid!r}: {chosen_cfg_sha} vs {c_sha}"
+                        f"Conflicting config_sha256 across --runs-dir for {matched_rid!r}: {chosen_cfg_sha} vs {c_sha}"
                     )
             assert chosen_doc is not None
             out[(fin.arch_family, int(s))] = chosen_doc
@@ -1548,6 +1663,8 @@ def build_3seed_comparison_table(
     rows_by_model_and_seed: Mapping[str, Mapping[int, Mapping[str, Any]]],
     metric_keys: Sequence[str],
     seeds: Sequence[int],
+    *,
+    resolved_run_ids: Mapping[tuple[str, int], str] | None = None,
 ) -> dict[str, Any]:
     """Assemble per-model 3-seed statistics + paired seed-wise differences vs `sota_aido_moe` and `engram - no_engram`."""
     sota_by_seed = rows_by_model_and_seed["sota_aido_moe"]
@@ -1555,7 +1672,7 @@ def build_3seed_comparison_table(
     champ_eng = rows_by_model_and_seed["isd_champion_moe_engram_attnres_se3"]
 
     by_model: dict[str, Any] = {}
-    for fin in STEP2_M2000_TOP3_FINALISTS:
+    for fin in NATURAL_M2000_TOP3_FINALISTS:
         fam = fin.arch_family
         m_seed_rows = rows_by_model_and_seed[fam]
         metrics_agg: dict[str, Any] = {}
@@ -1564,11 +1681,21 @@ def build_3seed_comparison_table(
                 {int(s): _opt_float(m_seed_rows[int(s)].get(m_key)) for s in seeds},
                 seeds,
             )
+        run_ids_map: dict[str, str] = {}
+        for s in seeds:
+            si = int(s)
+            if resolved_run_ids is not None and (fam, si) in resolved_run_ids:
+                run_ids_map[str(si)] = str(resolved_run_ids[(fam, si)])
+            elif m_seed_rows.get(si, {}).get("run_id"):
+                run_ids_map[str(si)] = str(m_seed_rows[si]["run_id"])
+            else:
+                run_ids_map[str(si)] = resolve_finalist_run_id(fam, si)
+
         by_model[fam] = {
             "arch_family": fam,
             "arch_label": fin.arch_label,
             "cohort": fin.cohort,
-            "run_ids_by_seed": {str(int(s)): resolve_finalist_run_id(fam, int(s)) for s in seeds},
+            "run_ids_by_seed": run_ids_map,
             "metrics": metrics_agg,
             "delta_vs_sota_aido_moe": summarize_paired_seed_differences(
                 m_seed_rows, sota_by_seed, metric_keys, seeds
@@ -1638,7 +1765,7 @@ def run_independent_eval_and_summarize(
             p4_n = panels.disjointness_audit["panel4_independent_proteingym_dms"]["n_post_filter"]
             n_forb = panels.disjointness_audit["selection_exclusion_sources"]["n_forbidden_selection_shas_total"]
             print(
-                f"[step2-m2000-ind-eval] Built strictly disjoint independent panels "
+                f"[m2000-ind-eval] Built strictly disjoint independent panels "
                 f"(forbidden_selection_shas={n_forb}, panel1_uf={p1_n}, panel2_hom_glob={p2_n}, "
                 f"panel3_3d={p3_n}, panel4_pg_assays={p4_n}; world_size={ctx.world_size})",
                 flush=True,
@@ -1646,17 +1773,20 @@ def run_independent_eval_and_summarize(
 
         selection_rows: dict[str, dict[int, dict[str, Any]]] = defaultdict(dict)
         independent_rows: dict[str, dict[int, dict[str, Any]]] = defaultdict(dict)
+        resolved_rids: dict[tuple[str, int], str] = {}
         per_checkpoint_records: list[dict[str, Any]] = []
 
-        for fin in STEP2_M2000_TOP3_FINALISTS:
+        for fin in NATURAL_M2000_TOP3_FINALISTS:
             for s in seed_tup:
-                rid = resolve_finalist_run_id(fin.arch_family, s)
                 rec = receipts_map[(fin.arch_family, int(s))]
+                actual_rid = str(rec.get("run_id") or resolve_finalist_run_id(fin.arch_family, s))
+                resolved_rids[(fin.arch_family, int(s))] = actual_rid
                 selection_rows[fin.arch_family][int(s)] = extract_selection_metrics_from_receipt(rec)
 
-                ckpt_path = _find_checkpoint_path(checkpoints_dirs, rid)
+                ckpt_cands = (actual_rid, *candidate_finalist_run_ids(fin.arch_family, s))
+                ckpt_path = _find_checkpoint_path(checkpoints_dirs, ckpt_cands)
                 ind_res = evaluate_single_checkpoint_independent_ddp(
-                    run_id=rid,
+                    run_id=actual_rid,
                     arch_family=fin.arch_family,
                     seed=int(s),
                     ckpt_path=ckpt_path,
@@ -1674,14 +1804,20 @@ def run_independent_eval_and_summarize(
                 per_checkpoint_records.append(ind_res)
 
         selection_table = build_3seed_comparison_table(
-            selection_rows, SELECTION_SUMMARY_METRICS, seed_tup
+            selection_rows,
+            SELECTION_SUMMARY_METRICS,
+            seed_tup,
+            resolved_run_ids=resolved_rids,
         )
         independent_table = build_3seed_comparison_table(
-            independent_rows, INDEPENDENT_SUMMARY_METRICS, seed_tup
+            independent_rows,
+            INDEPENDENT_SUMMARY_METRICS,
+            seed_tup,
+            resolved_run_ids=resolved_rids,
         )
 
         cfg_snapshot = {
-            "finalists": [f.arch_family for f in STEP2_M2000_TOP3_FINALISTS],
+            "finalists": [f.arch_family for f in NATURAL_M2000_TOP3_FINALISTS],
             "scale_tier": FINALIST_SCALE_TIER,
             "natural_arm_id": "M2000",
             "seeds": [int(s) for s in seed_tup],
@@ -1707,12 +1843,12 @@ def run_independent_eval_and_summarize(
             "per_checkpoint_independent_evaluations": per_checkpoint_records,
             "total_eval_wall_sec": round(time.perf_counter() - t_start, 3),
         }
-        assert_no_forbidden_infra_strings(summary_payload, label="s3_5_step2_m2000_top3_multiseed_independent_summary")
+        assert_no_forbidden_infra_strings(summary_payload, label="natural_m2000_top3_multiseed_independent_summary")
 
         if ctx.is_rank0:
             atomic_write_json_with_sha256(Path(out_json), summary_payload)
             print(
-                f"[step2-m2000-ind-eval] Wrote verified 3-seed summary receipt to {out_json}",
+                f"[m2000-ind-eval] Wrote verified 3-seed summary receipt to {out_json}",
                 flush=True,
             )
         if ctx.is_distributed:
@@ -1729,13 +1865,13 @@ def run_independent_eval_and_summarize(
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Step-2 M=2000 Top-3 Finalists 3-Seed Queue Builder & Independent Held-Out DDP Evaluator"
+        description="Natural M=2000 Top-3 Finalists 3-Seed Queue Builder & Independent Held-Out DDP Evaluator"
     )
     p.add_argument(
         "--build-3seed-queue-json",
         type=Path,
         default=None,
-        help="Write canonical 3-seed Step-2 M=2000 (35m_iso_active) queue JSON (+ .sha256) and exit",
+        help="Write canonical 3-seed Natural M=2000 (35m_iso_active) queue JSON (+ .sha256) and exit",
     )
     p.add_argument(
         "--eval-independent-and-summarize",
@@ -1748,7 +1884,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="append",
         nargs="+",
         default=None,
-        help="Directory (or multiple directories) containing Step-2 M=2000 training receipts (<run_id>.json)",
+        help="Directory (or multiple directories) containing Natural M=2000 training receipts (<run_id>.json)",
     )
     p.add_argument(
         "--checkpoints-dir",
@@ -1762,7 +1898,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--natural-bundle-dir",
         type=Path,
         default=None,
-        help="Step-2 natural bundle directory (splits/ + benchmarks/)",
+        help="Natural bundle directory (splits/ + benchmarks/)",
     )
     p.add_argument(
         "--open-audit-dir",
@@ -1779,8 +1915,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--out-json",
         type=Path,
-        default=None,
-        help="Output summary JSON path (+ .sha256 sidecar)",
+        default=DEFAULT_SUMMARY_OUT_JSON,
+        help=f"Output summary JSON path (+ .sha256 sidecar; default: {DEFAULT_SUMMARY_OUT_JSON})",
     )
     p.add_argument(
         "--seeds",
@@ -1805,9 +1941,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     seeds = parse_seeds_arg(args.seeds)
 
     if args.build_3seed_queue_json is not None:
-        doc = write_step2_m2000_3seed_queue_json(args.build_3seed_queue_json, seeds=seeds)
+        doc = write_natural_m2000_3seed_queue_json(args.build_3seed_queue_json, seeds=seeds)
         print(
-            f"[step2-m2000-ind-eval] Wrote {doc['n_runs']} Step-2 M=2000 3-seed queue runs to {args.build_3seed_queue_json}",
+            f"[m2000-ind-eval] Wrote {doc['n_runs']} Natural M=2000 3-seed queue runs to {args.build_3seed_queue_json}",
             flush=True,
         )
         if not args.eval_independent_and_summarize:

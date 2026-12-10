@@ -1,17 +1,17 @@
-"""Prospective Blind-Validation Suite for InfoSD Demand Scaling (Exp 1) & Supply Collapse (Exp 2).
+"""Prospective Blind-Validation Suite for InfoSD Demand Scaling & Supply Data Collapse.
 
 Implements two strictly pre-registered prospective blind-prediction experiments:
-  1. Experiment 1 — Fixed-D (D = 64,000,000 deduplicated true AA residues) Superfamily Diversity
+  1. Demand Diversity Matrix — Fixed-D (D = 64,000,000 deduplicated true AA residues) Superfamily Diversity
      M x Capacity P Blind Matrix:
-       - Stage 1 (Calibration): M in {512, 1024, 2048} across P in {8M, 20M, 50M, 125M, 300M}
+       - Calibration Phase: M in {512, 1024, 2048} across P in {8M, 20M, 50M, 125M, 300M}
          trained for 14 epochs (896,000,000 realized non-padding AA residues).
        - Pre-Registration Freeze: Fits Hill saturation of total reusable gain
          delta_h_shared_cal + delta_h_family (= log2(20) - L_H_cal, with L_H_cal = L_H(T_F_star))
          to extract P_90(M) (and cross-check P_85(M)), fits InfoSD sublinear demand scaling
          P_90(M) = p_shared + a * M^alpha (= [K_shared + A * M^alpha] / c(14)), and commits
-         frozen_demand_predictions.json (+ .sha256) to Git HEAD before Stage 2 runs.
-       - Stage 2 (Blind Test): M in {4096, 8192}, blocked by hard Git HEAD + SHA-256 verification.
-  2. Experiment 2 — Fixed-Corpus Varying Per-Parameter Supply c(14) Blind Test & Zero-Refit Collapse:
+         frozen_demand_predictions.json (+ .sha256) to Git HEAD before blind runs.
+       - Blind Phase: M in {4096, 8192}, blocked by hard Git HEAD + SHA-256 verification.
+  2. Supply Data Collapse — Fixed-Corpus Varying Per-Parameter Supply c(14) Blind Test & Zero-Refit Collapse:
        - Config A (config_a_dense_attnres_mlm15): High c_A(14) — Dense Block AttnRes (V=20) + MLM-15%.
        - Config B (config_b_engram2x_mlm15): Medium c_B(14) — Block AttnRes + 2x Engram + MLM-15%.
        - Config C (config_c_bpe4096_mlm40 / config_c_bpe4096_mlm15): Low c_C(14) — Block AttnRes +
@@ -27,7 +27,7 @@ Implements two strictly pre-registered prospective blind-prediction experiments:
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -127,19 +127,50 @@ from ..memory_capacity.optimizers import set_optimizer_lr
 # 1. Canonical Schemas, Constants, Atomic JSON I/O, & Pre-Registration Gate
 # --------------------------------------------------------------------------- #
 
-EXP1_BUNDLE_SCHEMA: str = "infosd_prospective_exp1_fixed_d_bundle"
+BUNDLE_SCHEMA: str = "infosd_prospective_fixed_d_demand_bundle"
+LEGACY_EXP1_BUNDLE_SCHEMA: str = "infosd_prospective_exp1_fixed_d_bundle"
+EXP1_BUNDLE_SCHEMA: str = BUNDLE_SCHEMA
+ACCEPTED_BUNDLE_SCHEMAS: frozenset[str] = frozenset({BUNDLE_SCHEMA, LEGACY_EXP1_BUNDLE_SCHEMA})
+
 PROSPECTIVE_QUEUE_SCHEMA: str = "infosd_prospective_run_queue"
 PROSPECTIVE_RUN_RECEIPT_SCHEMA: str = "infosd_prospective_run_receipt"
+ACCEPTED_RUN_RECEIPT_SCHEMAS: frozenset[str] = frozenset(
+    {
+        PROSPECTIVE_RUN_RECEIPT_SCHEMA,
+        "infosd_prospective_exp1_run_receipt",
+        "infosd_prospective_exp2_run_receipt",
+    }
+)
 PROSPECTIVE_CKPT_SCHEMA: str = "infosd_prospective_ckpt"
+
 FROZEN_DEMAND_PREDICTION_SCHEMA: str = "infosd_frozen_demand_predictions"
+ACCEPTED_FROZEN_DEMAND_SCHEMAS: frozenset[str] = frozenset(
+    {FROZEN_DEMAND_PREDICTION_SCHEMA, "infosd_exp1_frozen_demand_predictions"}
+)
 DEMAND_BLIND_RECEIPT_SCHEMA: str = "infosd_demand_blind_validation_receipt"
-RANDOM_SUPPLY_CALIBRATION_SCHEMA: str = "infosd_pure_random_supply_calibration"
+
+RANDOM_SUPPLY_CALIBRATION_SCHEMA: str = "infosd_random_supply_calibration"
+LEGACY_RANDOM_SUPPLY_CALIBRATION_SCHEMA: str = "infosd_pure_random_supply_calibration"
+ACCEPTED_RANDOM_SUPPLY_SCHEMAS: frozenset[str] = frozenset(
+    {
+        RANDOM_SUPPLY_CALIBRATION_SCHEMA,
+        LEGACY_RANDOM_SUPPLY_CALIBRATION_SCHEMA,
+        "infosd_exp2_random_supply_calibration",
+    }
+)
+
 FROZEN_SUPPLY_PREDICTION_SCHEMA: str = "infosd_frozen_supply_predictions"
+ACCEPTED_FROZEN_SUPPLY_SCHEMAS: frozenset[str] = frozenset(
+    {FROZEN_SUPPLY_PREDICTION_SCHEMA, "infosd_exp2_frozen_supply_predictions"}
+)
 SUPPLY_COLLAPSE_RECEIPT_SCHEMA: str = "infosd_supply_collapse_validation_receipt"
 
-EXP1_CALIBRATION_M_TIERS: tuple[int, ...] = (512, 1024, 2048)
-EXP1_BLIND_M_TIERS: tuple[int, ...] = (4096, 8192)
-EXP1_ALL_M_TIERS: tuple[int, ...] = (512, 1024, 2048, 4096, 8192)
+DEMAND_CALIBRATION_M_TIERS: tuple[int, ...] = (512, 1024, 2048)
+DEMAND_BLIND_M_TIERS: tuple[int, ...] = (4096, 8192)
+DEMAND_ALL_M_TIERS: tuple[int, ...] = (512, 1024, 2048, 4096, 8192)
+EXP1_CALIBRATION_M_TIERS: tuple[int, ...] = DEMAND_CALIBRATION_M_TIERS
+EXP1_BLIND_M_TIERS: tuple[int, ...] = DEMAND_BLIND_M_TIERS
+EXP1_ALL_M_TIERS: tuple[int, ...] = DEMAND_ALL_M_TIERS
 
 PROSPECTIVE_CAPACITY_TIERS: tuple[str, ...] = ("8m", "20m", "50m", "125m", "300m")
 DEFAULT_MULTI_SEED_TIERS: tuple[str, ...] = ("20m", "50m", "125m")
@@ -181,17 +212,81 @@ ALL_PROSPECTIVE_CONFIG_IDS: tuple[str, ...] = (
     CONFIG_C_MLM15_ID,
 )
 
-PHASE_EXP1_STAGE1: str = "stage1_calibrate"
-PHASE_EXP1_STAGE2: str = "stage2_blind"
-PHASE_EXP2_STAGE1: str = "exp2_stage1_config_a"
-PHASE_EXP2_STAGE2: str = "exp2_stage2_blind"
+EXPERIMENT_DEMAND_MATRIX: str = "demand_diversity_matrix"
+EXPERIMENT_SUPPLY_COLLAPSE: str = "supply_data_collapse"
+
+PHASE_CALIBRATION: str = "calibration"
+PHASE_BLIND: str = "blind"
+CANONICAL_PHASES: tuple[str, str] = (PHASE_CALIBRATION, PHASE_BLIND)
+
+# Legacy constant aliases pointing to canonical phase names
+PHASE_EXP1_STAGE1: str = PHASE_CALIBRATION
+PHASE_EXP1_STAGE2: str = PHASE_BLIND
+PHASE_EXP2_STAGE1: str = PHASE_CALIBRATION
+PHASE_EXP2_STAGE2: str = PHASE_BLIND
+
+LEGACY_PHASE_EXP1_STAGE1: str = "stage1_calibrate"
+LEGACY_PHASE_EXP1_STAGE2: str = "stage2_blind"
+LEGACY_PHASE_EXP2_CALIBRATE_A: str = "exp2_calibrate_a"
+LEGACY_PHASE_EXP2_BLIND_BC: str = "exp2_blind_bc"
+LEGACY_PHASE_EXP2_STAGE1: str = "exp2_stage1_config_a"
+LEGACY_PHASE_EXP2_STAGE2: str = "exp2_stage2_blind"
 
 ALLOWED_PHASES: tuple[str, ...] = (
-    PHASE_EXP1_STAGE1,
-    PHASE_EXP1_STAGE2,
-    PHASE_EXP2_STAGE1,
-    PHASE_EXP2_STAGE2,
+    PHASE_CALIBRATION,
+    PHASE_BLIND,
+    LEGACY_PHASE_EXP1_STAGE1,
+    LEGACY_PHASE_EXP1_STAGE2,
+    LEGACY_PHASE_EXP2_CALIBRATE_A,
+    LEGACY_PHASE_EXP2_BLIND_BC,
+    LEGACY_PHASE_EXP2_STAGE1,
+    LEGACY_PHASE_EXP2_STAGE2,
 )
+
+_EXPERIMENT_NAME_ALIASES: dict[str, str] = {
+    EXPERIMENT_DEMAND_MATRIX: EXPERIMENT_DEMAND_MATRIX,
+    "exp1_demand": EXPERIMENT_DEMAND_MATRIX,
+    "demand_matrix": EXPERIMENT_DEMAND_MATRIX,
+    "demand": EXPERIMENT_DEMAND_MATRIX,
+    EXPERIMENT_SUPPLY_COLLAPSE: EXPERIMENT_SUPPLY_COLLAPSE,
+    "exp2_supply": EXPERIMENT_SUPPLY_COLLAPSE,
+    "supply_collapse": EXPERIMENT_SUPPLY_COLLAPSE,
+    "supply": EXPERIMENT_SUPPLY_COLLAPSE,
+}
+
+_PROSPECTIVE_PHASE_ALIASES: dict[str, str] = {
+    PHASE_CALIBRATION: PHASE_CALIBRATION,
+    LEGACY_PHASE_EXP1_STAGE1: PHASE_CALIBRATION,
+    LEGACY_PHASE_EXP2_CALIBRATE_A: PHASE_CALIBRATION,
+    LEGACY_PHASE_EXP2_STAGE1: PHASE_CALIBRATION,
+    PHASE_BLIND: PHASE_BLIND,
+    LEGACY_PHASE_EXP1_STAGE2: PHASE_BLIND,
+    LEGACY_PHASE_EXP2_BLIND_BC: PHASE_BLIND,
+    LEGACY_PHASE_EXP2_STAGE2: PHASE_BLIND,
+}
+
+
+def canonicalize_experiment_name(experiment: str) -> str:
+    """Map canonical or legacy (`exp1_demand`, `exp2_supply`) experiment tags to canonical semantic names."""
+    key = str(experiment).strip().lower()
+    canon = _EXPERIMENT_NAME_ALIASES.get(key)
+    if canon is None:
+        raise ValueError(
+            f"Unsupported prospective experiment {experiment!r}; expected "
+            f"{(EXPERIMENT_DEMAND_MATRIX, EXPERIMENT_SUPPLY_COLLAPSE)}"
+        )
+    return canon
+
+
+def canonicalize_prospective_phase(phase: str) -> str:
+    """Map canonical (`calibration`, `blind`) or legacy (`stage1_calibrate`, `exp2_*`) phases to canonical phases."""
+    key = str(phase).strip().lower()
+    canon = _PROSPECTIVE_PHASE_ALIASES.get(key)
+    if canon is None:
+        raise ValueError(
+            f"Unsupported prospective phase {phase!r}; expected one of {ALLOWED_PHASES}"
+        )
+    return canon
 
 _SCALE_SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([kmb])?$")
 
@@ -240,7 +335,7 @@ def verify_frozen_prediction_committed(
     pred_json: Path | str,
     repo_root: Path | str | None = None,
     *,
-    expected_schema: str | None = None,
+    expected_schema: str | Collection[str] | None = None,
     skip_git_head_check: bool = False,
 ) -> dict[str, Any]:
     """Hard pre-registration blind gate verifying SHA-256 sidecar AND Git `HEAD` blob commitment.
@@ -278,10 +373,16 @@ def verify_frozen_prediction_committed(
         raise RuntimeError(f"Invalid JSON in frozen prediction file {p_json}: {exc}") from exc
     if not isinstance(doc, dict):
         raise RuntimeError(f"Expected JSON object in {p_json}, got {type(doc).__name__}")
-    if expected_schema is not None and doc.get("schema") != expected_schema:
-        raise RuntimeError(
-            f"Schema mismatch in {p_json}: expected {expected_schema!r}, got {doc.get('schema')!r}"
+    if expected_schema is not None:
+        allowed_schemas = (
+            {expected_schema}
+            if isinstance(expected_schema, str)
+            else {str(s) for s in expected_schema}
         )
+        if doc.get("schema") not in allowed_schemas:
+            raise RuntimeError(
+                f"Schema mismatch in {p_json}: expected {sorted(allowed_schemas)!r}, got {doc.get('schema')!r}"
+            )
 
     if not skip_git_head_check:
         if repo_root is not None:
@@ -821,11 +922,11 @@ def solve_prospective_config_architecture(
 
 @dataclass(frozen=True)
 class ProspectiveRunSpec:
-    """Self-contained run contract for Experiment 1 (Demand Matrix) and Experiment 2 (Supply Collapse)."""
+    """Self-contained run contract for Demand Diversity Matrix and Supply Data Collapse."""
 
     run_id: str
-    experiment: str  # "exp1_demand" | "exp2_supply"
-    phase: str  # PHASE_EXP1_STAGE1 | PHASE_EXP1_STAGE2 | PHASE_EXP2_STAGE1 | PHASE_EXP2_STAGE2
+    experiment: str  # "demand_diversity_matrix" | "supply_data_collapse" (or legacy "exp1_demand" | "exp2_supply")
+    phase: str  # "calibration" | "blind" (or legacy "stage1_calibrate", "stage2_blind", "exp2_*")
     config_id: str
     scale_id: str
     target_p_total: int
@@ -850,10 +951,8 @@ class ProspectiveRunSpec:
 
     def __post_init__(self) -> None:
         assert_no_forbidden_infra_strings(self.run_id, label="run_id")
-        if self.experiment not in ("exp1_demand", "exp2_supply"):
-            raise ValueError(f"Unsupported experiment {self.experiment!r}")
-        if self.phase not in ALLOWED_PHASES:
-            raise ValueError(f"Unsupported phase {self.phase!r}; expected {ALLOWED_PHASES}")
+        canonicalize_experiment_name(self.experiment)
+        canonicalize_prospective_phase(self.phase)
         if self.config_id not in ALL_PROSPECTIVE_CONFIG_IDS:
             raise ValueError(f"Unsupported config_id {self.config_id!r}")
         if int(self.m_superfamilies) < 2:
@@ -1291,7 +1390,7 @@ def _resolve_source_stores(
     return tr_store, tr_meta, unf_store, unf_meta
 
 
-def build_exp1_controlled_bundles(
+def build_fixed_d_demand_bundles(
     output_bundle_dir: Path | str,
     *,
     source_bundle_dir: Path | str | None = None,
@@ -1302,8 +1401,8 @@ def build_exp1_controlled_bundles(
     cath_tsv: Path | str | None = None,
     unseen_fold_fasta: Path | str | None = None,
     target_d_tokens: int = DEFAULT_TARGET_D_TOKENS,
-    calibration_m_tiers: Sequence[int] = EXP1_CALIBRATION_M_TIERS,
-    blind_m_tiers: Sequence[int] = EXP1_BLIND_M_TIERS,
+    calibration_m_tiers: Sequence[int] = DEMAND_CALIBRATION_M_TIERS,
+    blind_m_tiers: Sequence[int] = DEMAND_BLIND_M_TIERS,
     token_abs_tol: int = 500,
     n_length_bins: int = 8,
     max_tv_distance: float = 0.03,
@@ -1994,7 +2093,7 @@ def build_exp1_controlled_bundles(
             sf_list_path,
             {
                 "m_superfamilies": int(m_tier),
-                "phase_role": "stage1_calibrate" if m_tier in cal_tiers else "stage2_blind",
+                "phase_role": PHASE_CALIBRATION if m_tier in cal_tiers else PHASE_BLIND,
                 "superfamilies": active_fams,
             },
         )
@@ -2031,7 +2130,7 @@ def build_exp1_controlled_bundles(
 
         tier_manifests[str(m_tier)] = {
             "m_superfamilies": int(m_tier),
-            "phase_role": "stage1_calibrate" if m_tier in cal_tiers else "stage2_blind",
+            "phase_role": PHASE_CALIBRATION if m_tier in cal_tiers else PHASE_BLIND,
             "target_d_tokens": int(d_target),
             "realized_d_tokens": int(train_summary["total_tokens"]),
             "abs_token_error": abs(int(train_summary["total_tokens"]) - int(d_target)),
@@ -2076,7 +2175,7 @@ def build_exp1_controlled_bundles(
         )
 
     manifest: dict[str, Any] = {
-        "schema": EXP1_BUNDLE_SCHEMA,
+        "schema": BUNDLE_SCHEMA,
         "created_at_utc": _now_utc(),
         "seed": int(seed),
         "target_d_tokens": int(d_target),
@@ -2101,8 +2200,11 @@ def build_exp1_controlled_bundles(
     return manifest
 
 
+build_exp1_controlled_bundles = build_fixed_d_demand_bundles
+
+
 class ProspectiveNaturalBundle:
-    """Reader for `build_exp1_controlled_bundles` output directories."""
+    """Reader for `build_fixed_d_demand_bundles` output directories (compatible with legacy exp1 manifests)."""
 
     def __init__(self, bundle_dir: Path | str) -> None:
         self.root = Path(bundle_dir).resolve()
@@ -2110,9 +2212,9 @@ class ProspectiveNaturalBundle:
         if not manifest_path.is_file():
             raise FileNotFoundError(f"Missing bundle_manifest.json in {self.root}")
         self.manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if self.manifest.get("schema") != EXP1_BUNDLE_SCHEMA:
+        if self.manifest.get("schema") not in ACCEPTED_BUNDLE_SCHEMAS:
             raise ValueError(
-                f"Expected schema {EXP1_BUNDLE_SCHEMA!r} in {manifest_path}, "
+                f"Expected schema in {sorted(ACCEPTED_BUNDLE_SCHEMAS)!r} in {manifest_path}, "
                 f"got {self.manifest.get('schema')!r}"
             )
         self.splits_dir = self.root / "splits"
@@ -2927,7 +3029,7 @@ def is_prospective_run_completed(runs_dir: Path, run_id: str) -> bool:
         return False
     return (
         isinstance(doc, dict)
-        and doc.get("schema") == PROSPECTIVE_RUN_RECEIPT_SCHEMA
+        and doc.get("schema") in ACCEPTED_RUN_RECEIPT_SCHEMAS
         and doc.get("status") == "complete"
     )
 
@@ -2938,55 +3040,62 @@ def enforce_prospective_phase_and_blind_gate(
     allow_phase: str | None,
     out_root: Path,
     repo_root: Path | None = None,
-    max_exp1_calibration_m: int = 2048,
+    max_calibration_m: int = 2048,
+    max_exp1_calibration_m: int | None = None,
     skip_git_head_check: bool = False,
 ) -> None:
-    """Enforce strict Stage-1 vs Stage-2 prospective blind gate before executing any training run."""
-    if allow_phase is not None and run_spec.phase != str(allow_phase):
-        raise RuntimeError(
-            f"Worker phase guard blocked run {run_spec.run_id!r}: run_spec.phase={run_spec.phase!r} "
-            f"!= --allow-phase={allow_phase!r}."
-        )
+    """Enforce strict Calibration vs Blind prospective pre-registration gate before executing any training run."""
+    canon_exp = canonicalize_experiment_name(run_spec.experiment)
+    canon_phase = canonicalize_prospective_phase(run_spec.phase)
+    eff_max_cal_m = int(max_exp1_calibration_m) if max_exp1_calibration_m is not None else int(max_calibration_m)
 
-    if run_spec.experiment == "exp1_demand":
-        if run_spec.phase == PHASE_EXP1_STAGE1:
-            if int(run_spec.m_superfamilies) > int(max_exp1_calibration_m):
+    if allow_phase is not None:
+        canon_allow = canonicalize_prospective_phase(str(allow_phase))
+        if canon_phase != canon_allow:
+            raise RuntimeError(
+                f"Worker phase guard blocked run {run_spec.run_id!r}: run_spec.phase={run_spec.phase!r} "
+                f"(canonical={canon_phase!r}) != --allow-phase={allow_phase!r} (canonical={canon_allow!r})."
+            )
+
+    if canon_exp == EXPERIMENT_DEMAND_MATRIX:
+        if canon_phase == PHASE_CALIBRATION:
+            if int(run_spec.m_superfamilies) > eff_max_cal_m:
                 raise RuntimeError(
-                    f"Hard Stage-1 blind guard violation on {run_spec.run_id!r}: "
-                    f"m_superfamilies={run_spec.m_superfamilies} > {max_exp1_calibration_m} "
-                    f"is strictly forbidden in Stage 1!"
+                    f"Hard calibration blind guard violation on {run_spec.run_id!r}: "
+                    f"m_superfamilies={run_spec.m_superfamilies} > {eff_max_cal_m} "
+                    f"is strictly forbidden in calibration phase!"
                 )
-        elif run_spec.phase == PHASE_EXP1_STAGE2:
+        elif canon_phase == PHASE_BLIND:
             rel = run_spec.frozen_prediction_rel_path or "frozen_demand_predictions.json"
             pred_path = (out_root / rel) if not Path(rel).is_absolute() else Path(rel)
             verify_frozen_prediction_committed(
                 pred_path,
                 repo_root=repo_root,
-                expected_schema=FROZEN_DEMAND_PREDICTION_SCHEMA,
+                expected_schema=ACCEPTED_FROZEN_DEMAND_SCHEMAS,
                 skip_git_head_check=skip_git_head_check,
             )
         else:
-            raise RuntimeError(f"Invalid phase {run_spec.phase!r} for exp1_demand")
+            raise RuntimeError(f"Invalid phase {run_spec.phase!r} for {run_spec.experiment!r}")
 
-    elif run_spec.experiment == "exp2_supply":
-        if run_spec.phase == PHASE_EXP2_STAGE1:
+    elif canon_exp == EXPERIMENT_SUPPLY_COLLAPSE:
+        if canon_phase == PHASE_CALIBRATION:
             if run_spec.config_id != CONFIG_A_ID:
                 raise RuntimeError(
-                    f"Hard Exp-2 Stage-1 blind guard violation on {run_spec.run_id!r}: "
+                    f"Hard supply calibration blind guard violation on {run_spec.run_id!r}: "
                     f"only {CONFIG_A_ID!r} may run on natural data before frozen_supply_predictions.json "
                     f"is committed (got {run_spec.config_id!r})!"
                 )
-        elif run_spec.phase == PHASE_EXP2_STAGE2:
+        elif canon_phase == PHASE_BLIND:
             rel = run_spec.frozen_prediction_rel_path or "frozen_supply_predictions.json"
             pred_path = (out_root / rel) if not Path(rel).is_absolute() else Path(rel)
             verify_frozen_prediction_committed(
                 pred_path,
                 repo_root=repo_root,
-                expected_schema=FROZEN_SUPPLY_PREDICTION_SCHEMA,
+                expected_schema=ACCEPTED_FROZEN_SUPPLY_SCHEMAS,
                 skip_git_head_check=skip_git_head_check,
             )
         else:
-            raise RuntimeError(f"Invalid phase {run_spec.phase!r} for exp2_supply")
+            raise RuntimeError(f"Invalid phase {run_spec.phase!r} for {run_spec.experiment!r}")
 
 
 def execute_prospective_run(
@@ -4087,6 +4196,9 @@ def calibrate_pure_random_supply(
     return summary
 
 
+calibrate_random_supply = calibrate_pure_random_supply
+
+
 # --------------------------------------------------------------------------- #
 # 6. Saturation Curve Fitting, Pre-Registration Freeze, & Zero-Refit Collapse
 # --------------------------------------------------------------------------- #
@@ -4286,18 +4398,34 @@ def _load_completed_receipts(
     runs_dir: Path,
     *,
     experiment: str | None = None,
+    phase: str | None = None,
     allowed_m_set: set[int] | None = None,
     allowed_configs: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     receipts: list[dict[str, Any]] = []
     if not runs_dir.is_dir():
         return receipts
+    canon_exp_filter = canonicalize_experiment_name(experiment) if experiment is not None else None
+    canon_phase_filter = canonicalize_prospective_phase(phase) if phase is not None else None
+
     for jp in sorted(runs_dir.glob("*.json")):
         if not is_prospective_run_completed(runs_dir, jp.stem):
             continue
         doc = json.loads(jp.read_text(encoding="utf-8"))
-        if experiment is not None and doc.get("experiment") != experiment:
-            continue
+        if canon_exp_filter is not None:
+            try:
+                rec_exp = canonicalize_experiment_name(str(doc.get("experiment", "")))
+            except ValueError:
+                continue
+            if rec_exp != canon_exp_filter:
+                continue
+        if canon_phase_filter is not None:
+            try:
+                rec_phase = canonicalize_prospective_phase(str(doc.get("phase", "")))
+            except ValueError:
+                continue
+            if rec_phase != canon_phase_filter:
+                continue
         if allowed_m_set is not None and int(doc.get("m_superfamilies", -1)) not in allowed_m_set:
             continue
         if allowed_configs is not None and str(doc.get("config_id", "")) not in allowed_configs:
@@ -4366,10 +4494,10 @@ def _build_seed_map_for_tiers(
     return out
 
 
-def queue_exp1_stage1_specs(
+def queue_demand_calibration_specs(
     queue_json: Path | str,
     *,
-    calibration_m_tiers: Sequence[int] = EXP1_CALIBRATION_M_TIERS,
+    calibration_m_tiers: Sequence[int] = DEMAND_CALIBRATION_M_TIERS,
     capacity_tiers: Sequence[str] = PROSPECTIVE_CAPACITY_TIERS,
     multi_seed_tiers: Sequence[str] = DEFAULT_MULTI_SEED_TIERS,
     seeds: Sequence[int] = DEFAULT_PROSPECTIVE_SEEDS,
@@ -4380,15 +4508,17 @@ def queue_exp1_stage1_specs(
     precision: str = "bf16",
     eval_draws: int = DEFAULT_EVAL_DRAWS,
     eval_max_sequences: int | None = None,
-    max_allowed_stage1_m: int = 2048,
+    max_allowed_calibration_m: int = 2048,
+    max_allowed_stage1_m: int | None = None,
 ) -> dict[str, Any]:
-    """Generate Stage-1 calibration queue (`M in {512, 1024, 2048}` ONLY; hard error if any `M > 2048`)."""
+    """Generate demand calibration queue (`M in {512, 1024, 2048}` ONLY; hard error if any `M > 2048`)."""
+    eff_max_m = int(max_allowed_stage1_m) if max_allowed_stage1_m is not None else int(max_allowed_calibration_m)
     m_list = [int(m) for m in calibration_m_tiers]
     for m_val in m_list:
-        if m_val > int(max_allowed_stage1_m):
+        if m_val > eff_max_m:
             raise RuntimeError(
-                f"Stage-1 blind guard blocked queue generation: M={m_val} > {max_allowed_stage1_m} "
-                f"belongs to blind Stage 2!"
+                f"Calibration blind guard blocked queue generation: M={m_val} > {eff_max_m} "
+                f"belongs to blind phase!"
             )
 
     seed_map = _build_seed_map_for_tiers(capacity_tiers, multi_seed_tiers, seeds)
@@ -4399,12 +4529,12 @@ def queue_exp1_stage1_specs(
         for raw_tier in capacity_tiers:
             sc_id, p_nom = parse_nominal_params(raw_tier)
             for sd in seed_map[sc_id]:
-                run_id = slugify_token(f"exp1_s1_m{m_val}_{sc_id}_seed{sd}")
+                run_id = slugify_token(f"demand_cal_m{m_val}_{sc_id}_seed{sd}")
                 specs.append(
                     ProspectiveRunSpec(
                         run_id=run_id,
-                        experiment="exp1_demand",
-                        phase=PHASE_EXP1_STAGE1,
+                        experiment=EXPERIMENT_DEMAND_MATRIX,
+                        phase=PHASE_CALIBRATION,
                         config_id=CONFIG_A_ID,
                         scale_id=sc_id,
                         target_p_total=p_nom,
@@ -4424,8 +4554,8 @@ def queue_exp1_stage1_specs(
 
     payload = {
         "schema": PROSPECTIVE_QUEUE_SCHEMA,
-        "experiment": "exp1_demand",
-        "phase": PHASE_EXP1_STAGE1,
+        "experiment": EXPERIMENT_DEMAND_MATRIX,
+        "phase": PHASE_CALIBRATION,
         "created_at_utc": _now_utc(),
         "calibration_m_tiers": sorted(m_list),
         "n_specs": len(specs),
@@ -4435,18 +4565,21 @@ def queue_exp1_stage1_specs(
     return payload
 
 
-def freeze_exp1_demand_predictions(
+queue_exp1_stage1_specs = queue_demand_calibration_specs
+
+
+def freeze_demand_predictions(
     runs_dir: Path | str,
     output_pred_json: Path | str,
     *,
-    calibration_m_tiers: Sequence[int] = EXP1_CALIBRATION_M_TIERS,
-    blind_m_tiers: Sequence[int] = EXP1_BLIND_M_TIERS,
+    calibration_m_tiers: Sequence[int] = DEMAND_CALIBRATION_M_TIERS,
+    blind_m_tiers: Sequence[int] = DEMAND_BLIND_M_TIERS,
     c_t_bpp: float | None = None,
     n_bootstrap: int = 1000,
     seed: int = 20261209,
     repo_root: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Fit InfoSD demand scaling strictly on Stage-1 calibration M tiers and freeze blind predictions."""
+    """Fit InfoSD demand scaling strictly on calibration M tiers and freeze blind predictions."""
     r_dir = Path(runs_dir).resolve()
     cal_m = tuple(sorted(int(m) for m in calibration_m_tiers))
     bld_m = tuple(sorted(int(m) for m in blind_m_tiers))
@@ -4455,16 +4588,16 @@ def freeze_exp1_demand_predictions(
 
     # Refuse to run if ANY blind M receipt already exists in runs_dir!
     blind_existing = _load_completed_receipts(
-        r_dir, experiment="exp1_demand", allowed_m_set=set(bld_m)
+        r_dir, experiment=EXPERIMENT_DEMAND_MATRIX, allowed_m_set=set(bld_m)
     )
     if blind_existing:
         raise RuntimeError(
-            f"Prospective pre-registration violation: found {len(blind_existing)} completed Stage-2 "
-            f"blind receipts in {r_dir} BEFORE freezing Stage-1 demand predictions!"
+            f"Prospective pre-registration violation: found {len(blind_existing)} completed "
+            f"blind receipts in {r_dir} BEFORE freezing calibration demand predictions!"
         )
 
     all_stage1 = _load_completed_receipts(
-        r_dir, experiment="exp1_demand", allowed_m_set=set(cal_m)
+        r_dir, experiment=EXPERIMENT_DEMAND_MATRIX, allowed_m_set=set(cal_m)
     )
     by_m: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for rec in all_stage1:
@@ -4575,11 +4708,12 @@ def freeze_exp1_demand_predictions(
 
     payload: dict[str, Any] = {
         "schema": FROZEN_DEMAND_PREDICTION_SCHEMA,
+        "experiment": EXPERIMENT_DEMAND_MATRIX,
         "frozen_at_utc": _now_utc(),
         "frozen_at_git_commit": git_head,
         "calibration_m_tiers": list(cal_m),
         "blind_m_tiers": list(bld_m),
-        "stage1_calibration_fits": per_m_fits,
+        "calibration_fits": per_m_fits,
         "infosd_demand_law_P90": {
             **law_p90,
             "alpha_ci95": [float(alpha_ci[0]), float(alpha_ci[1])],
@@ -4601,13 +4735,16 @@ def freeze_exp1_demand_predictions(
     return payload
 
 
-def queue_exp1_stage2_specs(
+freeze_exp1_demand_predictions = freeze_demand_predictions
+
+
+def queue_demand_blind_specs(
     queue_json: Path | str,
     *,
     frozen_pred_json: Path | str,
     repo_root: Path | str | None = None,
     skip_git_head_check: bool = False,
-    blind_m_tiers: Sequence[int] = EXP1_BLIND_M_TIERS,
+    blind_m_tiers: Sequence[int] = DEMAND_BLIND_M_TIERS,
     capacity_tiers: Sequence[str] = PROSPECTIVE_CAPACITY_TIERS,
     multi_seed_tiers: Sequence[str] = DEFAULT_MULTI_SEED_TIERS,
     seeds: Sequence[int] = DEFAULT_PROSPECTIVE_SEEDS,
@@ -4619,12 +4756,12 @@ def queue_exp1_stage2_specs(
     eval_draws: int = DEFAULT_EVAL_DRAWS,
     eval_max_sequences: int | None = None,
 ) -> dict[str, Any]:
-    """Verify committed `frozen_demand_predictions.json` in Git HEAD, then emit Stage-2 blind queue."""
+    """Verify committed `frozen_demand_predictions.json` in Git HEAD, then emit blind demand queue."""
     pred_p = Path(frozen_pred_json).resolve()
     verify_frozen_prediction_committed(
         pred_p,
         repo_root=repo_root,
-        expected_schema=FROZEN_DEMAND_PREDICTION_SCHEMA,
+        expected_schema=ACCEPTED_FROZEN_DEMAND_SCHEMAS,
         skip_git_head_check=skip_git_head_check,
     )
 
@@ -4636,12 +4773,12 @@ def queue_exp1_stage2_specs(
         for raw_tier in capacity_tiers:
             sc_id, p_nom = parse_nominal_params(raw_tier)
             for sd in seed_map[sc_id]:
-                run_id = slugify_token(f"exp1_s2_blind_m{m_val}_{sc_id}_seed{sd}")
+                run_id = slugify_token(f"demand_blind_m{m_val}_{sc_id}_seed{sd}")
                 specs.append(
                     ProspectiveRunSpec(
                         run_id=run_id,
-                        experiment="exp1_demand",
-                        phase=PHASE_EXP1_STAGE2,
+                        experiment=EXPERIMENT_DEMAND_MATRIX,
+                        phase=PHASE_BLIND,
                         config_id=CONFIG_A_ID,
                         scale_id=sc_id,
                         target_p_total=p_nom,
@@ -4662,8 +4799,8 @@ def queue_exp1_stage2_specs(
 
     payload = {
         "schema": PROSPECTIVE_QUEUE_SCHEMA,
-        "experiment": "exp1_demand",
-        "phase": PHASE_EXP1_STAGE2,
+        "experiment": EXPERIMENT_DEMAND_MATRIX,
+        "phase": PHASE_BLIND,
         "created_at_utc": _now_utc(),
         "frozen_prediction_sha256": sha256_file(pred_p),
         "blind_m_tiers": sorted(int(m) for m in blind_m_tiers),
@@ -4674,7 +4811,10 @@ def queue_exp1_stage2_specs(
     return payload
 
 
-def evaluate_exp1_demand_blind(
+queue_exp1_stage2_specs = queue_demand_blind_specs
+
+
+def evaluate_demand_blind(
     runs_dir: Path | str,
     frozen_pred_json: Path | str,
     output_receipt_json: Path | str,
@@ -4682,19 +4822,19 @@ def evaluate_exp1_demand_blind(
     repo_root: Path | str | None = None,
     skip_git_head_check: bool = False,
 ) -> dict[str, Any]:
-    """Verify Git-committed demand predictions, evaluate Stage-2 blind M observations, & emit receipt."""
+    """Verify Git-committed demand predictions, evaluate blind M observations, & emit receipt."""
     pred_p = Path(frozen_pred_json).resolve()
     frozen_doc = verify_frozen_prediction_committed(
         pred_p,
         repo_root=repo_root,
-        expected_schema=FROZEN_DEMAND_PREDICTION_SCHEMA,
+        expected_schema=ACCEPTED_FROZEN_DEMAND_SCHEMAS,
         skip_git_head_check=skip_git_head_check,
     )
 
     bld_m = [int(m) for m in frozen_doc["blind_m_tiers"]]
     r_dir = Path(runs_dir).resolve()
     blind_recs = _load_completed_receipts(
-        r_dir, experiment="exp1_demand", allowed_m_set=set(bld_m)
+        r_dir, experiment=EXPERIMENT_DEMAND_MATRIX, allowed_m_set=set(bld_m)
     )
     by_m: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for rec in blind_recs:
@@ -4760,6 +4900,7 @@ def evaluate_exp1_demand_blind(
     mean_trad_err = float(np.mean(trad_rel_errors))
     receipt = {
         "schema": DEMAND_BLIND_RECEIPT_SCHEMA,
+        "experiment": EXPERIMENT_DEMAND_MATRIX,
         "evaluated_at_utc": _now_utc(),
         "frozen_prediction_sha256": sha256_file(pred_p),
         "frozen_at_git_commit": frozen_doc.get("frozen_at_git_commit", "unknown"),
@@ -4777,12 +4918,15 @@ def evaluate_exp1_demand_blind(
     return receipt
 
 
+evaluate_exp1_demand_blind = evaluate_demand_blind
+
+
 # --------------------------------------------------------------------------- #
-# Experiment 2: Zero-Free-Parameter Supply Freeze & Zero-Refit Data Collapse
+# Supply Data Collapse: Zero-Free-Parameter Freeze & Zero-Refit Data Collapse
 # --------------------------------------------------------------------------- #
 
 
-def queue_exp2_stage1_specs(
+def queue_supply_calibration_specs(
     queue_json: Path | str,
     *,
     m_superfamilies: int = 4096,
@@ -4797,7 +4941,7 @@ def queue_exp2_stage1_specs(
     eval_draws: int = DEFAULT_EVAL_DRAWS,
     eval_max_sequences: int | None = None,
 ) -> dict[str, Any]:
-    """Generate Experiment-2 Stage-1 queue (`Config A` ONLY on the fixed `(D, M)` natural corpus)."""
+    """Generate Supply Data Collapse calibration queue (`Config A` ONLY on the fixed `(D, M)` natural corpus)."""
     seed_map = _build_seed_map_for_tiers(capacity_tiers, multi_seed_tiers, seeds)
     target_realized = int(target_d_tokens) * int(epochs)
     specs: list[ProspectiveRunSpec] = []
@@ -4805,12 +4949,12 @@ def queue_exp2_stage1_specs(
     for raw_tier in capacity_tiers:
         sc_id, p_nom = parse_nominal_params(raw_tier)
         for sd in seed_map[sc_id]:
-            run_id = slugify_token(f"exp2_s1_cfga_m{int(m_superfamilies)}_{sc_id}_seed{sd}")
+            run_id = slugify_token(f"supply_cal_cfga_m{int(m_superfamilies)}_{sc_id}_seed{sd}")
             specs.append(
                 ProspectiveRunSpec(
                     run_id=run_id,
-                    experiment="exp2_supply",
-                    phase=PHASE_EXP2_STAGE1,
+                    experiment=EXPERIMENT_SUPPLY_COLLAPSE,
+                    phase=PHASE_CALIBRATION,
                     config_id=CONFIG_A_ID,
                     scale_id=sc_id,
                     target_p_total=p_nom,
@@ -4830,8 +4974,8 @@ def queue_exp2_stage1_specs(
 
     payload = {
         "schema": PROSPECTIVE_QUEUE_SCHEMA,
-        "experiment": "exp2_supply",
-        "phase": PHASE_EXP2_STAGE1,
+        "experiment": EXPERIMENT_SUPPLY_COLLAPSE,
+        "phase": PHASE_CALIBRATION,
         "created_at_utc": _now_utc(),
         "config_id": CONFIG_A_ID,
         "m_superfamilies": int(m_superfamilies),
@@ -4842,14 +4986,18 @@ def queue_exp2_stage1_specs(
     return payload
 
 
-def freeze_exp2_supply_predictions(
+queue_exp2_stage1_specs = queue_supply_calibration_specs
+
+
+def freeze_supply_predictions(
     runs_dir: Path | str,
     random_supply_json: Path | str,
     output_pred_json: Path | str,
     *,
     m_superfamilies: int = 4096,
     blind_configs: Sequence[str] = (CONFIG_B_ID, CONFIG_C_MLM40_ID),
-    allow_reuse_exp1_config_a: bool = True,
+    allow_reuse_demand_config_a: bool = True,
+    allow_reuse_exp1_config_a: bool | None = None,
     n_bootstrap: int = 1000,
     seed: int = 20261209,
     repo_root: Path | str | None = None,
@@ -4858,9 +5006,14 @@ def freeze_exp2_supply_predictions(
 
     Uses ONLY:
       1. Pure-random calibrated `c_A(14), c_B(14), c_C(14)` (zero natural data!), and
-      2. Config A's natural saturation curve on `(D = 25M, M = 4096)`.
+      2. Config A's natural saturation curve on `(D, M = 4096)`.
     Refuses to execute if any blind Config B or Config C natural receipt already exists!
     """
+    eff_reuse_demand = (
+        bool(allow_reuse_exp1_config_a)
+        if allow_reuse_exp1_config_a is not None
+        else bool(allow_reuse_demand_config_a)
+    )
     r_dir = Path(runs_dir).resolve()
     bld_cfgs = [str(c).strip().lower() for c in blind_configs]
     existing_blind = _load_completed_receipts(
@@ -4875,8 +5028,10 @@ def freeze_exp2_supply_predictions(
         )
 
     rand_doc = json.loads(Path(random_supply_json).resolve().read_text(encoding="utf-8"))
-    if rand_doc.get("schema") != RANDOM_SUPPLY_CALIBRATION_SCHEMA:
-        raise ValueError(f"Invalid random supply calibration schema in {random_supply_json}")
+    if rand_doc.get("schema") not in ACCEPTED_RANDOM_SUPPLY_SCHEMAS:
+        raise ValueError(
+            f"Invalid random supply calibration schema {rand_doc.get('schema')!r} in {random_supply_json}"
+        )
     rand_cfgs = rand_doc["configs"]
     if CONFIG_A_ID not in rand_cfgs:
         raise KeyError(f"Missing {CONFIG_A_ID!r} in {random_supply_json}")
@@ -4884,17 +5039,17 @@ def freeze_exp2_supply_predictions(
     if c_a <= 0.0:
         raise ValueError(f"Pure-random calibrated c_A(14) must be > 0, got {c_a}")
 
-    # Load Config A natural receipts (accepting either exp2_supply Stage 1 or shared exp1_demand M=4096 Config A)
+    # Load Config A natural receipts (accepting either supply_data_collapse calibration or shared demand Config A)
     cfga_recs = _load_completed_receipts(
         r_dir,
-        experiment="exp2_supply",
+        experiment=EXPERIMENT_SUPPLY_COLLAPSE,
         allowed_m_set={int(m_superfamilies)},
         allowed_configs={CONFIG_A_ID},
     )
-    if len(cfga_recs) < 3 and allow_reuse_exp1_config_a:
+    if len(cfga_recs) < 3 and eff_reuse_demand:
         cfga_recs = _load_completed_receipts(
             r_dir,
-            experiment="exp1_demand",
+            experiment=EXPERIMENT_DEMAND_MATRIX,
             allowed_m_set={int(m_superfamilies)},
             allowed_configs={CONFIG_A_ID},
         )
@@ -4965,6 +5120,7 @@ def freeze_exp2_supply_predictions(
     git_head = resolve_git_head_commit(repo_root if repo_root is not None else Path(output_pred_json).parent)
     payload: dict[str, Any] = {
         "schema": FROZEN_SUPPLY_PREDICTION_SCHEMA,
+        "experiment": EXPERIMENT_SUPPLY_COLLAPSE,
         "frozen_at_utc": _now_utc(),
         "frozen_at_git_commit": git_head,
         "m_superfamilies": int(m_superfamilies),
@@ -4992,7 +5148,10 @@ def freeze_exp2_supply_predictions(
     return payload
 
 
-def queue_exp2_stage2_specs(
+freeze_exp2_supply_predictions = freeze_supply_predictions
+
+
+def queue_supply_blind_specs(
     queue_json: Path | str,
     *,
     frozen_pred_json: Path | str,
@@ -5018,7 +5177,7 @@ def queue_exp2_stage2_specs(
     verify_frozen_prediction_committed(
         pred_p,
         repo_root=repo_root,
-        expected_schema=FROZEN_SUPPLY_PREDICTION_SCHEMA,
+        expected_schema=ACCEPTED_FROZEN_SUPPLY_SCHEMAS,
         skip_git_head_check=skip_git_head_check,
     )
 
@@ -5029,7 +5188,7 @@ def queue_exp2_stage2_specs(
     for raw_cfg in blind_configs:
         cid = str(raw_cfg).strip().lower()
         if cid == CONFIG_A_ID:
-            raise ValueError("Stage-2 blind queue must only include blind configs (e.g. Config B & C)")
+            raise ValueError("Blind supply queue must only include blind configs (e.g. Config B & C)")
         m_rate = default_training_mask_rate_for_config(
             cid,
             override=config_c_mask_rate if is_bpe_config(cid) else None,
@@ -5037,12 +5196,12 @@ def queue_exp2_stage2_specs(
         for raw_tier in capacity_tiers:
             sc_id, p_nom = parse_nominal_params(raw_tier)
             for sd in seed_map[sc_id]:
-                run_id = slugify_token(f"exp2_s2_blind_{cid}_m{int(m_superfamilies)}_{sc_id}_seed{sd}")
+                run_id = slugify_token(f"supply_blind_{cid}_m{int(m_superfamilies)}_{sc_id}_seed{sd}")
                 specs.append(
                     ProspectiveRunSpec(
                         run_id=run_id,
-                        experiment="exp2_supply",
-                        phase=PHASE_EXP2_STAGE2,
+                        experiment=EXPERIMENT_SUPPLY_COLLAPSE,
+                        phase=PHASE_BLIND,
                         config_id=cid,
                         scale_id=sc_id,
                         target_p_total=p_nom,
@@ -5064,8 +5223,8 @@ def queue_exp2_stage2_specs(
 
     payload = {
         "schema": PROSPECTIVE_QUEUE_SCHEMA,
-        "experiment": "exp2_supply",
-        "phase": PHASE_EXP2_STAGE2,
+        "experiment": EXPERIMENT_SUPPLY_COLLAPSE,
+        "phase": PHASE_BLIND,
         "created_at_utc": _now_utc(),
         "frozen_prediction_sha256": sha256_file(pred_p),
         "blind_configs": [str(c).strip().lower() for c in blind_configs],
@@ -5075,6 +5234,9 @@ def queue_exp2_stage2_specs(
     }
     atomic_write_canonical_infosd_json(Path(queue_json).resolve(), payload)
     return payload
+
+
+queue_exp2_stage2_specs = queue_supply_blind_specs
 
 
 def _pairwise_inter_curve_dispersion(
@@ -5114,21 +5276,27 @@ def _pairwise_inter_curve_dispersion(
     }
 
 
-def evaluate_exp2_supply_collapse(
+def evaluate_supply_collapse(
     runs_dir: Path | str,
     frozen_pred_json: Path | str,
     output_receipt_json: Path | str,
     *,
-    allow_reuse_exp1_config_a: bool = True,
+    allow_reuse_demand_config_a: bool = True,
+    allow_reuse_exp1_config_a: bool | None = None,
     repo_root: Path | str | None = None,
     skip_git_head_check: bool = False,
 ) -> dict[str, Any]:
     """Evaluate zero-free-parameter supply blind predictions AND zero-refit `eta(14)` data collapse."""
+    eff_reuse_demand = (
+        bool(allow_reuse_exp1_config_a)
+        if allow_reuse_exp1_config_a is not None
+        else bool(allow_reuse_demand_config_a)
+    )
     pred_p = Path(frozen_pred_json).resolve()
     frozen_doc = verify_frozen_prediction_committed(
         pred_p,
         repo_root=repo_root,
-        expected_schema=FROZEN_SUPPLY_PREDICTION_SCHEMA,
+        expected_schema=ACCEPTED_FROZEN_SUPPLY_SCHEMAS,
         skip_git_head_check=skip_git_head_check,
     )
 
@@ -5153,14 +5321,14 @@ def evaluate_exp2_supply_collapse(
     for cid in all_cfgs:
         recs_c = _load_completed_receipts(
             r_dir,
-            experiment="exp2_supply",
+            experiment=EXPERIMENT_SUPPLY_COLLAPSE,
             allowed_m_set={m_val},
             allowed_configs={cid},
         )
-        if cid == CONFIG_A_ID and len(recs_c) < 3 and allow_reuse_exp1_config_a:
+        if cid == CONFIG_A_ID and len(recs_c) < 3 and eff_reuse_demand:
             recs_c = _load_completed_receipts(
                 r_dir,
-                experiment="exp1_demand",
+                experiment=EXPERIMENT_DEMAND_MATRIX,
                 allowed_m_set={m_val},
                 allowed_configs={CONFIG_A_ID},
             )
@@ -5280,6 +5448,7 @@ def evaluate_exp2_supply_collapse(
 
     receipt = {
         "schema": SUPPLY_COLLAPSE_RECEIPT_SCHEMA,
+        "experiment": EXPERIMENT_SUPPLY_COLLAPSE,
         "evaluated_at_utc": _now_utc(),
         "frozen_prediction_sha256": sha256_file(pred_p),
         "frozen_at_git_commit": frozen_doc.get("frozen_at_git_commit", "unknown"),
@@ -5316,9 +5485,19 @@ def evaluate_exp2_supply_collapse(
     return receipt
 
 
+evaluate_exp2_supply_collapse = evaluate_supply_collapse
+
+
 __all__ = [
+    "ACCEPTED_BUNDLE_SCHEMAS",
+    "ACCEPTED_FROZEN_DEMAND_SCHEMAS",
+    "ACCEPTED_FROZEN_SUPPLY_SCHEMAS",
+    "ACCEPTED_RANDOM_SUPPLY_SCHEMAS",
+    "ACCEPTED_RUN_RECEIPT_SCHEMAS",
     "ALL_PROSPECTIVE_CONFIG_IDS",
     "ALLOWED_PHASES",
+    "BUNDLE_SCHEMA",
+    "CANONICAL_PHASES",
     "CONFIG_A_ID",
     "CONFIG_B_ID",
     "CONFIG_C_MLM15_ID",
@@ -5331,13 +5510,28 @@ __all__ = [
     "DEFAULT_REALIZED_TOKENS",
     "DEFAULT_TARGET_D_TOKENS",
     "DEFAULT_TARGET_EPOCHS",
+    "DEMAND_ALL_M_TIERS",
+    "DEMAND_BLIND_M_TIERS",
     "DEMAND_BLIND_RECEIPT_SCHEMA",
+    "DEMAND_CALIBRATION_M_TIERS",
     "EXP1_ALL_M_TIERS",
     "EXP1_BLIND_M_TIERS",
     "EXP1_BUNDLE_SCHEMA",
     "EXP1_CALIBRATION_M_TIERS",
+    "EXPERIMENT_DEMAND_MATRIX",
+    "EXPERIMENT_SUPPLY_COLLAPSE",
     "FROZEN_DEMAND_PREDICTION_SCHEMA",
     "FROZEN_SUPPLY_PREDICTION_SCHEMA",
+    "LEGACY_EXP1_BUNDLE_SCHEMA",
+    "LEGACY_PHASE_EXP1_STAGE1",
+    "LEGACY_PHASE_EXP1_STAGE2",
+    "LEGACY_PHASE_EXP2_BLIND_BC",
+    "LEGACY_PHASE_EXP2_CALIBRATE_A",
+    "LEGACY_PHASE_EXP2_STAGE1",
+    "LEGACY_PHASE_EXP2_STAGE2",
+    "LEGACY_RANDOM_SUPPLY_CALIBRATION_SCHEMA",
+    "PHASE_BLIND",
+    "PHASE_CALIBRATION",
     "PHASE_EXP1_STAGE1",
     "PHASE_EXP1_STAGE2",
     "PHASE_EXP2_STAGE1",
@@ -5353,31 +5547,43 @@ __all__ = [
     "SUPPLY_COLLAPSE_RECEIPT_SCHEMA",
     "atomic_write_canonical_infosd_json",
     "build_exp1_controlled_bundles",
+    "build_fixed_d_demand_bundles",
     "build_prospective_model",
     "calibrate_pure_random_supply",
+    "calibrate_random_supply",
+    "canonicalize_experiment_name",
+    "canonicalize_prospective_phase",
     "collect_aa20_split_masked_logits",
     "collect_bpe_split_unified_aa20_logits",
     "compute_bpe_single_residue_20aa_logprobs",
     "count_prospective_parameters",
     "deterministic_residue_15pct_mask",
     "enforce_prospective_phase_and_blind_gate",
+    "evaluate_demand_blind",
     "evaluate_exp1_demand_blind",
     "evaluate_exp2_supply_collapse",
     "evaluate_hill_curve",
     "evaluate_logits_at_fixed_temperature",
+    "evaluate_supply_collapse",
     "evaluate_unified_three_tier_readout",
     "execute_prospective_run",
     "fit_infosd_sublinear_demand_law",
     "fit_reusable_gain_saturation_curve",
+    "freeze_demand_predictions",
     "freeze_exp1_demand_predictions",
     "freeze_exp2_supply_predictions",
+    "freeze_supply_predictions",
     "is_bpe_config",
     "is_prospective_run_completed",
     "parse_nominal_params",
+    "queue_demand_blind_specs",
+    "queue_demand_calibration_specs",
     "queue_exp1_stage1_specs",
     "queue_exp1_stage2_specs",
     "queue_exp2_stage1_specs",
     "queue_exp2_stage2_specs",
+    "queue_supply_blind_specs",
+    "queue_supply_calibration_specs",
     "run_prospective_worker_queue",
     "solve_prospective_config_architecture",
     "total_variation_distance",

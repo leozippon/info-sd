@@ -14,33 +14,44 @@ import torch
 from scripts.prospective_validation.run_prospective_demand_supply import main as cli_main
 from src.infosd.architectures.spec import AA20, LOG2_20
 from src.infosd.prospective_validation.demand_supply_matrix import (
+    BUNDLE_SCHEMA,
     CONFIG_A_ID,
     CONFIG_B_ID,
     CONFIG_C_MLM40_ID,
     DEMAND_BLIND_RECEIPT_SCHEMA,
+    EXPERIMENT_DEMAND_MATRIX,
+    EXPERIMENT_SUPPLY_COLLAPSE,
     FROZEN_DEMAND_PREDICTION_SCHEMA,
     FROZEN_SUPPLY_PREDICTION_SCHEMA,
-    PHASE_EXP1_STAGE1,
-    PHASE_EXP1_STAGE2,
+    LEGACY_EXP1_BUNDLE_SCHEMA,
+    LEGACY_RANDOM_SUPPLY_CALIBRATION_SCHEMA,
+    PHASE_BLIND,
+    PHASE_CALIBRATION,
     PROSPECTIVE_RUN_RECEIPT_SCHEMA,
+    RANDOM_SUPPLY_CALIBRATION_SCHEMA,
     SUPPLY_COLLAPSE_RECEIPT_SCHEMA,
     ProspectiveNaturalBundle,
     ProspectiveRunSpec,
     atomic_write_canonical_infosd_json,
-    build_exp1_controlled_bundles,
+    build_fixed_d_demand_bundles,
     build_prospective_model,
-    calibrate_pure_random_supply,
+    calibrate_random_supply,
+    canonicalize_experiment_name,
+    canonicalize_prospective_phase,
     compute_bpe_single_residue_20aa_logprobs,
     count_prospective_parameters,
-    evaluate_exp2_supply_collapse,
+    enforce_prospective_phase_and_blind_gate,
+    evaluate_demand_blind,
     evaluate_hill_curve,
+    evaluate_supply_collapse,
     evaluate_unified_three_tier_readout,
     execute_prospective_run,
-    freeze_exp1_demand_predictions,
-    freeze_exp2_supply_predictions,
-    queue_exp1_stage1_specs,
-    queue_exp1_stage2_specs,
-    queue_exp2_stage2_specs,
+    freeze_demand_predictions,
+    freeze_supply_predictions,
+    queue_demand_blind_specs,
+    queue_demand_calibration_specs,
+    queue_supply_blind_specs,
+    queue_supply_calibration_specs,
     solve_prospective_config_architecture,
     total_variation_distance,
     verify_frozen_prediction_committed,
@@ -192,6 +203,7 @@ def _emit_synthetic_run_receipt(
     reusable_gain: float,
     shared_gain: float = 0.55,
     delta_cal: float = 0.012,
+    schema: str = PROSPECTIVE_RUN_RECEIPT_SCHEMA,
 ) -> None:
     runs_dir.mkdir(parents=True, exist_ok=True)
     fam_gain = float(reusable_gain) - float(shared_gain)
@@ -200,7 +212,7 @@ def _emit_synthetic_run_receipt(
     l_h_cal = float(LOG2_20) - float(reusable_gain)
     l_t_cal = l_h_cal - 0.03
     doc = {
-        "schema": PROSPECTIVE_RUN_RECEIPT_SCHEMA,
+        "schema": schema,
         "status": "complete",
         "run_id": run_id,
         "experiment": experiment,
@@ -237,16 +249,16 @@ def _emit_synthetic_run_receipt(
     atomic_write_canonical_infosd_json(runs_dir / f"{run_id}.json", doc)
 
 
-def test_build_exp1_bundles_fixed_d_nesting_length_tv_and_zero_leakage(tmp_path: Path) -> None:
+def test_build_demand_bundles_fixed_d_nesting_length_tv_and_zero_leakage(tmp_path: Path) -> None:
     """Verify fixed-D residue invariance, strict M nesting, TV < 0.03, and zero fold/sequence leakage."""
     src_bundle = _synthesize_source_bundle(tmp_path)
-    out_bundle = tmp_path / "exp1_bundles"
+    out_bundle = tmp_path / "demand_bundles"
     target_d = 15_000
     cal_m = (4, 8, 12)
     bld_m = (16, 24)
     all_m = cal_m + bld_m
 
-    manifest = build_exp1_controlled_bundles(
+    manifest = build_fixed_d_demand_bundles(
         out_bundle,
         source_bundle_dir=src_bundle,
         target_d_tokens=target_d,
@@ -263,6 +275,8 @@ def test_build_exp1_bundles_fixed_d_nesting_length_tv_and_zero_leakage(tmp_path:
         n_train_eval=24,
         seed=20261209,
     )
+    assert manifest["schema"] == BUNDLE_SCHEMA
+    assert not manifest["schema"].startswith("infosd_prospective_exp")
     _assert_only_canonical_infosd_keys(manifest)
     assert manifest["is_strictly_nested"] is True
     assert manifest["length_matching"]["max_pairwise_seq_tv_distance"] < 0.03
@@ -349,22 +363,22 @@ def test_iso_p_total_architecture_solver_across_configs_and_scales() -> None:
                 assert cnt["n_params_sparse_engram"] == mt["n_params_sparse_engram"]
 
 
-def test_two_stage_blind_gate_and_git_commit_preregistration_exp1(tmp_path: Path) -> None:
-    """Verify Stage-1 M<=2048 hard guard, Git HEAD pre-registration gate, tamper detection, & blind fit."""
-    repo_dir = tmp_path / "exp1_repo"
+def test_two_stage_blind_gate_and_git_commit_preregistration_demand(tmp_path: Path) -> None:
+    """Verify calibration M<=2048 hard guard, semantic run_ids, Git HEAD pre-registration gate, & blind fit."""
+    repo_dir = tmp_path / "demand_repo"
     _init_git_repo(repo_dir)
-    out_dir = repo_dir / "results" / "exp1"
+    out_dir = repo_dir / "results" / "demand_diversity"
     runs_dir = out_dir / "runs"
 
-    # 1. Stage-1 queue hard-rejects any M > 2048
-    with pytest.raises(RuntimeError, match="Stage-1 blind guard"):
-        queue_exp1_stage1_specs(
-            out_dir / "bad_q1.json",
+    # 1. Calibration queue hard-rejects any M > 2048
+    with pytest.raises(RuntimeError, match="blind guard"):
+        queue_demand_calibration_specs(
+            out_dir / "bad_q_cal.json",
             calibration_m_tiers=(512, 1024, 4096),
         )
 
-    q1_doc = queue_exp1_stage1_specs(
-        out_dir / "stage1_queue.json",
+    q1_doc = queue_demand_calibration_specs(
+        out_dir / "calibration_queue.json",
         calibration_m_tiers=(512, 1024, 2048),
         capacity_tiers=("8m", "20m", "50m", "125m", "300m"),
         multi_seed_tiers=("20m", "50m", "125m"),
@@ -372,6 +386,13 @@ def test_two_stage_blind_gate_and_git_commit_preregistration_exp1(tmp_path: Path
     )
     # 3 M tiers * (2 single-seed + 3 * 3-seed) = 3 * 11 = 33 runs
     assert q1_doc["n_specs"] == 33
+    assert q1_doc["experiment"] == EXPERIMENT_DEMAND_MATRIX
+    assert q1_doc["phase"] == PHASE_CALIBRATION
+    for sp_d in q1_doc["specs"]:
+        assert sp_d["run_id"].startswith("demand_cal_m")
+        assert not sp_d["run_id"].startswith("exp")
+        assert sp_d["experiment"] == EXPERIMENT_DEMAND_MATRIX
+        assert sp_d["phase"] == PHASE_CALIBRATION
 
     # 2. Ground-truth InfoSD demand law: P_90(M) = p_shared + a * M^alpha
     true_p_shared = 6_000_000.0
@@ -390,6 +411,7 @@ def test_two_stage_blind_gate_and_git_commit_preregistration_exp1(tmp_path: Path
         p90_true = true_p_shared + true_a * (float(m_val) ** true_alpha)
         p50_true = p90_true / (9.0 ** (1.0 / true_gamma))
         y_max = 0.95 + 0.05 * math.log2(float(m_val) / 512.0)
+        tag = "cal" if canonicalize_prospective_phase(phase) == PHASE_CALIBRATION else "blind"
         for sc_id, p_val in p_tiers:
             seeds = (20261209, 20261219, 20261229) if sc_id in ("20m", "50m", "125m") else (20261209,)
             y_clean = float(
@@ -399,8 +421,8 @@ def test_two_stage_blind_gate_and_git_commit_preregistration_exp1(tmp_path: Path
                 jitter = (s_idx - 1) * 0.0015 if len(seeds) == 3 else 0.0
                 _emit_synthetic_run_receipt(
                     runs_dir,
-                    run_id=f"exp1_{phase}_m{m_val}_{sc_id}_seed{sd}",
-                    experiment="exp1_demand",
+                    run_id=f"demand_{tag}_m{m_val}_{sc_id}_seed{sd}",
+                    experiment=EXPERIMENT_DEMAND_MATRIX,
                     phase=phase,
                     config_id=CONFIG_A_ID,
                     scale_id=sc_id,
@@ -412,11 +434,11 @@ def test_two_stage_blind_gate_and_git_commit_preregistration_exp1(tmp_path: Path
         return p90_true
 
     for m_cal in (512, 1024, 2048):
-        _populate_m_tier(m_cal, PHASE_EXP1_STAGE1)
+        _populate_m_tier(m_cal, PHASE_CALIBRATION)
 
     pred_json = out_dir / "frozen_demand_predictions.json"
     pred_sha = out_dir / "frozen_demand_predictions.json.sha256"
-    frozen = freeze_exp1_demand_predictions(
+    frozen = freeze_demand_predictions(
         runs_dir,
         pred_json,
         calibration_m_tiers=(512, 1024, 2048),
@@ -427,13 +449,14 @@ def test_two_stage_blind_gate_and_git_commit_preregistration_exp1(tmp_path: Path
         repo_root=repo_dir,
     )
     assert frozen["schema"] == FROZEN_DEMAND_PREDICTION_SCHEMA
+    assert frozen["experiment"] == EXPERIMENT_DEMAND_MATRIX
     _assert_only_canonical_infosd_keys(frozen)
     assert abs(float(frozen["infosd_demand_law_P90"]["alpha"]) - true_alpha) < 0.03
 
-    # 3. BEFORE `git commit`: Stage-2 queue and blind evaluation MUST raise RuntimeError!
+    # 3. BEFORE `git commit`: blind queue and blind evaluation MUST raise RuntimeError!
     with pytest.raises(RuntimeError, match="NOT committed to Git HEAD"):
-        queue_exp1_stage2_specs(
-            out_dir / "stage2_queue.json",
+        queue_demand_blind_specs(
+            out_dir / "blind_queue.json",
             frozen_pred_json=pred_json,
             repo_root=repo_dir,
         )
@@ -441,7 +464,7 @@ def test_two_stage_blind_gate_and_git_commit_preregistration_exp1(tmp_path: Path
         verify_frozen_prediction_committed(pred_json, repo_root=repo_dir)
 
     # 4. Commit frozen_demand_predictions.json (+ .sha256) to Git HEAD -> gate unlocks!
-    _git_commit_files(repo_dir, [pred_json, pred_sha], "Pre-register Exp 1 frozen demand predictions")
+    _git_commit_files(repo_dir, [pred_json, pred_sha], "Pre-register frozen demand predictions")
     verified_doc = verify_frozen_prediction_committed(
         pred_json,
         repo_root=repo_dir,
@@ -460,16 +483,21 @@ def test_two_stage_blind_gate_and_git_commit_preregistration_exp1(tmp_path: Path
     pred_json.write_bytes(orig_bytes)
     pred_sha.write_bytes(orig_sha_bytes)
 
-    # 6. Queue Stage 2, populate blind M in {4096, 8192}, and evaluate blind predictions
-    q2_doc = queue_exp1_stage2_specs(
-        out_dir / "stage2_queue.json",
+    # 6. Queue blind phase, populate blind M in {4096, 8192}, and evaluate blind predictions
+    q2_doc = queue_demand_blind_specs(
+        out_dir / "blind_queue.json",
         frozen_pred_json=pred_json,
         repo_root=repo_dir,
     )
     assert q2_doc["n_specs"] == 22
+    assert q2_doc["experiment"] == EXPERIMENT_DEMAND_MATRIX
+    assert q2_doc["phase"] == PHASE_BLIND
+    for sp_d in q2_doc["specs"]:
+        assert sp_d["run_id"].startswith("demand_blind_m")
+        assert not sp_d["run_id"].startswith("exp")
 
     for m_bld in (4096, 8192):
-        _populate_m_tier(m_bld, PHASE_EXP1_STAGE2)
+        _populate_m_tier(m_bld, PHASE_BLIND)
 
     blind_receipt_path = out_dir / "demand_blind_validation_receipt.json"
     rc = cli_main(
@@ -488,6 +516,7 @@ def test_two_stage_blind_gate_and_git_commit_preregistration_exp1(tmp_path: Path
     assert rc == 0
     blind_receipt = json.loads(blind_receipt_path.read_text(encoding="utf-8"))
     assert blind_receipt["schema"] == DEMAND_BLIND_RECEIPT_SCHEMA
+    assert blind_receipt["experiment"] == EXPERIMENT_DEMAND_MATRIX
     _assert_only_canonical_infosd_keys(blind_receipt)
     assert blind_receipt["mean_infosd_rel_error_pct"] < 3.0
     assert blind_receipt["mean_traditional_rel_error_pct"] > 50.0
@@ -498,7 +527,7 @@ def test_unified_15pct_single_residue_aa20_readout_and_true_token_trainer(tmp_pa
     """Verify exact AA20 probability normalization, zero BPE leakage, convex calibration, & trainer."""
     src_bundle = _synthesize_source_bundle(tmp_path, seed=20261211)
     bundle_dir = tmp_path / "micro_bundle"
-    build_exp1_controlled_bundles(
+    build_fixed_d_demand_bundles(
         bundle_dir,
         source_bundle_dir=src_bundle,
         target_d_tokens=10_000,
@@ -632,8 +661,8 @@ def test_unified_15pct_single_residue_aa20_readout_and_true_token_trainer(tmp_pa
     # First run 2,400 realized true tokens and write atomic ckpt_latest.pt
     spec_c_half = ProspectiveRunSpec(
         run_id="micro_cfgc_m4",
-        experiment="exp2_supply",
-        phase="exp2_stage2_blind",
+        experiment=EXPERIMENT_SUPPLY_COLLAPSE,
+        phase=PHASE_BLIND,
         config_id=CONFIG_C_MLM40_ID,
         scale_id="120k",
         target_p_total=120_000,
@@ -654,7 +683,7 @@ def test_unified_15pct_single_residue_aa20_readout_and_true_token_trainer(tmp_pa
         spec_c_half,
         out_run_dir,
         bundle=bundle,
-        allow_phase="exp2_stage2_blind",
+        allow_phase=PHASE_BLIND,
         skip_git_head_check=True,
         device="cpu",
         checkpoint_interval_sec=0.0,
@@ -668,8 +697,8 @@ def test_unified_15pct_single_residue_aa20_readout_and_true_token_trainer(tmp_pa
     (out_run_dir / "runs" / "micro_cfgc_m4.json.sha256").unlink()
     spec_c = ProspectiveRunSpec(
         run_id="micro_cfgc_m4",
-        experiment="exp2_supply",
-        phase="exp2_stage2_blind",
+        experiment=EXPERIMENT_SUPPLY_COLLAPSE,
+        phase=PHASE_BLIND,
         config_id=CONFIG_C_MLM40_ID,
         scale_id="120k",
         target_p_total=120_000,
@@ -690,7 +719,7 @@ def test_unified_15pct_single_residue_aa20_readout_and_true_token_trainer(tmp_pa
         spec_c,
         out_run_dir,
         bundle=bundle,
-        allow_phase="exp2_stage2_blind",
+        allow_phase=PHASE_BLIND,
         skip_git_head_check=True,
         device="cpu",
         resume=True,
@@ -711,7 +740,7 @@ def test_pure_random_c_separation_zero_free_param_freeze_and_eta_data_collapse(t
     assert 50_000_000 <= DEFAULT_TARGET_D_TOKENS <= 80_000_000
     # 1. Real PyTorch training on a frozen pure-random AA20 pool (zero natural data!)
     rand_dir = tmp_path / "random_cal"
-    cal_doc = calibrate_pure_random_supply(
+    cal_doc = calibrate_random_supply(
         rand_dir,
         configs=(CONFIG_A_ID, CONFIG_B_ID, CONFIG_C_MLM40_ID),
         calibration_scale_id=27_000,
@@ -729,6 +758,7 @@ def test_pure_random_c_separation_zero_free_param_freeze_and_eta_data_collapse(t
         seed=20261209,
         device="cpu",
     )
+    assert cal_doc["schema"] == RANDOM_SUPPLY_CALIBRATION_SCHEMA
     _assert_only_canonical_infosd_keys(cal_doc)
     assert cal_doc["natural_data_used"] is False
     c_a = float(cal_doc["configs"][CONFIG_A_ID]["c_t"])
@@ -738,12 +768,19 @@ def test_pure_random_c_separation_zero_free_param_freeze_and_eta_data_collapse(t
     assert cal_doc["supply_ordering_verified"] is True
 
     # 2. Zero-free-parameter supply blind freeze + Git HEAD pre-registration + zero-refit collapse
-    repo_dir = tmp_path / "exp2_repo"
+    repo_dir = tmp_path / "supply_repo"
     _init_git_repo(repo_dir)
-    exp2_dir = repo_dir / "results" / "exp2"
-    runs_dir = exp2_dir / "runs"
-    rand_json_in_repo = exp2_dir / "random_supply_calibration.json"
+    supply_dir = repo_dir / "results" / "supply_collapse"
+    runs_dir = supply_dir / "runs"
+    rand_json_in_repo = supply_dir / "random_supply_calibration.json"
     atomic_write_canonical_infosd_json(rand_json_in_repo, cal_doc)
+
+    q_cal_s = queue_supply_calibration_specs(supply_dir / "supply_calibration_queue.json", m_superfamilies=4096)
+    assert q_cal_s["experiment"] == EXPERIMENT_SUPPLY_COLLAPSE
+    assert q_cal_s["phase"] == PHASE_CALIBRATION
+    for sp_d in q_cal_s["specs"]:
+        assert sp_d["run_id"].startswith("supply_cal_cfga_m")
+        assert not sp_d["run_id"].startswith("exp")
 
     # Underlying fixed natural corpus (D=25M, M=4096) has intrinsic net reusable demand K_reuse_true
     k_reuse_true = c_a * 42_000_000.0  # => P_{90,A} = 42.0M
@@ -760,6 +797,7 @@ def test_pure_random_c_separation_zero_free_param_freeze_and_eta_data_collapse(t
     def _populate_config_curve(cid: str, c_val: float, phase: str) -> None:
         p90_cfg = k_reuse_true / c_val
         p50_cfg = p90_cfg / (9.0 ** (1.0 / gamma_true))
+        tag = "cal_cfga" if canonicalize_prospective_phase(phase) == PHASE_CALIBRATION else f"blind_{cid}"
         for sc_id, p_val in p_tiers:
             seeds = (20261209, 20261219, 20261229) if sc_id in ("20m", "50m", "125m") else (20261209,)
             y_val = float(
@@ -769,8 +807,8 @@ def test_pure_random_c_separation_zero_free_param_freeze_and_eta_data_collapse(t
                 jit = (s_i - 1) * 0.0012 if len(seeds) == 3 else 0.0
                 _emit_synthetic_run_receipt(
                     runs_dir,
-                    run_id=f"exp2_{cid}_{sc_id}_seed{sd}",
-                    experiment="exp2_supply",
+                    run_id=f"supply_{tag}_m4096_{sc_id}_seed{sd}",
+                    experiment=EXPERIMENT_SUPPLY_COLLAPSE,
                     phase=phase,
                     config_id=cid,
                     scale_id=sc_id,
@@ -780,12 +818,12 @@ def test_pure_random_c_separation_zero_free_param_freeze_and_eta_data_collapse(t
                     reusable_gain=y_val + jit,
                 )
 
-    # Stage 1: ONLY Config A has natural receipts
-    _populate_config_curve(CONFIG_A_ID, c_a, "exp2_stage1_config_a")
+    # Calibration phase: ONLY Config A has natural receipts
+    _populate_config_curve(CONFIG_A_ID, c_a, PHASE_CALIBRATION)
 
-    supply_pred_json = exp2_dir / "frozen_supply_predictions.json"
-    supply_pred_sha = exp2_dir / "frozen_supply_predictions.json.sha256"
-    frozen_s = freeze_exp2_supply_predictions(
+    supply_pred_json = supply_dir / "frozen_supply_predictions.json"
+    supply_pred_sha = supply_dir / "frozen_supply_predictions.json.sha256"
+    frozen_s = freeze_supply_predictions(
         runs_dir,
         rand_json_in_repo,
         supply_pred_json,
@@ -795,6 +833,8 @@ def test_pure_random_c_separation_zero_free_param_freeze_and_eta_data_collapse(t
         seed=20261209,
         repo_root=repo_dir,
     )
+    assert frozen_s["schema"] == FROZEN_SUPPLY_PREDICTION_SCHEMA
+    assert frozen_s["experiment"] == EXPERIMENT_SUPPLY_COLLAPSE
     _assert_only_canonical_infosd_keys(frozen_s)
     assert math.isclose(
         frozen_s["blind_predictions"][CONFIG_B_ID]["predicted_P_90"],
@@ -809,37 +849,43 @@ def test_pure_random_c_separation_zero_free_param_freeze_and_eta_data_collapse(t
 
     # Blocked BEFORE `git commit`!
     with pytest.raises(RuntimeError, match="NOT committed to Git HEAD"):
-        queue_exp2_stage2_specs(
-            exp2_dir / "exp2_stage2_queue.json",
+        queue_supply_blind_specs(
+            supply_dir / "supply_blind_queue.json",
             frozen_pred_json=supply_pred_json,
             repo_root=repo_dir,
         )
 
-    # Commit frozen_supply_predictions.json -> unlocks Config B & Config C Stage-2 execution!
+    # Commit frozen_supply_predictions.json -> unlocks Config B & Config C blind execution!
     _git_commit_files(
         repo_dir,
         [rand_json_in_repo, supply_pred_json, supply_pred_sha],
-        "Pre-register Exp 2 zero-free-parameter supply predictions",
+        "Pre-register zero-free-parameter supply predictions",
     )
-    q2_s = queue_exp2_stage2_specs(
-        exp2_dir / "exp2_stage2_queue.json",
+    q2_s = queue_supply_blind_specs(
+        supply_dir / "supply_blind_queue.json",
         frozen_pred_json=supply_pred_json,
         repo_root=repo_dir,
     )
     assert q2_s["n_specs"] == 22
+    assert q2_s["experiment"] == EXPERIMENT_SUPPLY_COLLAPSE
+    assert q2_s["phase"] == PHASE_BLIND
+    for sp_d in q2_s["specs"]:
+        assert sp_d["run_id"].startswith("supply_blind_")
+        assert not sp_d["run_id"].startswith("exp")
 
-    # Populate Stage-2 blind natural runs for Config B and Config C
-    _populate_config_curve(CONFIG_B_ID, c_b, "exp2_stage2_blind")
-    _populate_config_curve(CONFIG_C_MLM40_ID, c_c, "exp2_stage2_blind")
+    # Populate blind natural runs for Config B and Config C
+    _populate_config_curve(CONFIG_B_ID, c_b, PHASE_BLIND)
+    _populate_config_curve(CONFIG_C_MLM40_ID, c_c, PHASE_BLIND)
 
-    collapse_json = exp2_dir / "supply_collapse_validation_receipt.json"
-    collapse_doc = evaluate_exp2_supply_collapse(
+    collapse_json = supply_dir / "supply_collapse_validation_receipt.json"
+    collapse_doc = evaluate_supply_collapse(
         runs_dir,
         supply_pred_json,
         collapse_json,
         repo_root=repo_dir,
     )
     assert collapse_doc["schema"] == SUPPLY_COLLAPSE_RECEIPT_SCHEMA
+    assert collapse_doc["experiment"] == EXPERIMENT_SUPPLY_COLLAPSE
     _assert_only_canonical_infosd_keys(collapse_doc)
     assert collapse_doc["mean_infosd_rel_error_pct"] < 3.0
     assert collapse_doc["mean_traditional_rel_error_pct"] > 20.0
@@ -856,3 +902,212 @@ def test_pure_random_c_separation_zero_free_param_freeze_and_eta_data_collapse(t
     assert dc["variance_reduction_fraction"] > 0.98
     assert dc["zero_refit_eta_joint_master_r2"] > 0.99
     assert dc["zero_refit_eta_blind_only_r2"] > 0.99
+
+
+def test_inflight_legacy_exp1_and_exp2_backward_compatibility(tmp_path: Path) -> None:
+    """Verify 100% transparent compatibility with in-flight Cuihu/Xirang queues, workers, bundles, & receipts."""
+    # 1. Canonicalization maps all legacy experiment & phase names cleanly
+    assert canonicalize_experiment_name("exp1_demand") == EXPERIMENT_DEMAND_MATRIX
+    assert canonicalize_experiment_name("demand_diversity_matrix") == EXPERIMENT_DEMAND_MATRIX
+    assert canonicalize_experiment_name("exp2_supply") == EXPERIMENT_SUPPLY_COLLAPSE
+    assert canonicalize_experiment_name("supply_data_collapse") == EXPERIMENT_SUPPLY_COLLAPSE
+
+    for cal_alias in ("calibration", "stage1_calibrate", "exp2_calibrate_a", "exp2_stage1_config_a"):
+        assert canonicalize_prospective_phase(cal_alias) == PHASE_CALIBRATION
+    for bld_alias in ("blind", "stage2_blind", "exp2_blind_bc", "exp2_stage2_blind"):
+        assert canonicalize_prospective_phase(bld_alias) == PHASE_BLIND
+
+    # 2. Bundle loader accepts legacy `infosd_prospective_exp1_fixed_d_bundle` manifest schema
+    src_bundle = _synthesize_source_bundle(tmp_path, seed=20261221)
+    legacy_bundle_dir = tmp_path / "legacy_exp1_bundle"
+    build_fixed_d_demand_bundles(
+        legacy_bundle_dir,
+        source_bundle_dir=src_bundle,
+        target_d_tokens=10_000,
+        calibration_m_tiers=(4, 6),
+        blind_m_tiers=(8,),
+        token_abs_tol=140,
+        n_length_bins=4,
+        min_len=50,
+        max_len=160,
+        n_unseen_fold_eval=6,
+        n_unseen_homolog_eval=6,
+        n_train_eval=6,
+        seed=20261221,
+    )
+    manifest_p = legacy_bundle_dir / "bundle_manifest.json"
+    legacy_manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    legacy_manifest["schema"] = LEGACY_EXP1_BUNDLE_SCHEMA
+    atomic_write_canonical_infosd_json(manifest_p, legacy_manifest)
+    loaded_legacy_bundle = ProspectiveNaturalBundle(legacy_bundle_dir)
+    assert loaded_legacy_bundle.manifest["schema"] == LEGACY_EXP1_BUNDLE_SCHEMA
+
+    # 3. `run-worker --allow-phase` & `enforce_prospective_phase_and_blind_gate` cross-compatibility:
+    #    An in-flight queue item with `"experiment": "exp1_demand"` and `"phase": "stage1_calibrate"`
+    #    must be accepted under BOTH `--allow-phase stage1_calibrate` AND `--allow-phase calibration`,
+    #    while being rejected under `--allow-phase blind` / `--allow-phase stage2_blind`.
+    inflight_spec = ProspectiveRunSpec(
+        run_id="exp1_s1_m4_27k_seed20261209",
+        experiment="exp1_demand",
+        phase="stage1_calibrate",
+        config_id=CONFIG_A_ID,
+        scale_id="27k",
+        target_p_total=27_000,
+        m_superfamilies=4,
+        target_d_tokens=1_200,
+        epochs=1,
+        target_realized_tokens=1_200,
+        seed=20261209,
+        max_seq_len=192,
+        batch_size=4,
+        precision="fp32",
+        eval_draws=1,
+        eval_max_sequences=4,
+    )
+    enforce_prospective_phase_and_blind_gate(
+        inflight_spec,
+        allow_phase="stage1_calibrate",
+        out_root=tmp_path / "inflight_out",
+    )
+    enforce_prospective_phase_and_blind_gate(
+        inflight_spec,
+        allow_phase="calibration",
+        out_root=tmp_path / "inflight_out",
+    )
+    with pytest.raises(RuntimeError, match="Worker phase guard blocked"):
+        enforce_prospective_phase_and_blind_gate(
+            inflight_spec,
+            allow_phase="blind",
+            out_root=tmp_path / "inflight_out",
+        )
+
+    # Execute 1 micro run via CLI `run-worker --allow-phase stage1_calibrate` against legacy queue JSON
+    inflight_out = tmp_path / "inflight_worker_out"
+    legacy_q_path = tmp_path / "inflight_stage1_queue.json"
+    atomic_write_canonical_infosd_json(
+        legacy_q_path,
+        {
+            "schema": "infosd_prospective_run_queue",
+            "experiment": "exp1_demand",
+            "phase": "stage1_calibrate",
+            "n_specs": 1,
+            "specs": [inflight_spec.to_dict()],
+        },
+    )
+    rc_w = cli_main(
+        [
+            "run-worker",
+            "--queue-json",
+            str(legacy_q_path),
+            "--bundle-dir",
+            str(legacy_bundle_dir),
+            "--out-dir",
+            str(inflight_out),
+            "--allow-phase",
+            "stage1_calibrate",
+            "--device",
+            "cpu",
+            "--max-runs",
+            "1",
+        ]
+    )
+    assert rc_w == 0
+    assert (inflight_out / "runs" / "exp1_s1_m4_27k_seed20261209.json").is_file()
+
+    # 4. Mixed legacy Stage-1 receipts (`exp1_demand` / `stage1_calibrate`) + canonical Blind receipts
+    #    (`demand_diversity_matrix` / `blind`) + legacy `infosd_pure_random_supply_calibration` schema!
+    repo_dir = tmp_path / "mixed_compat_repo"
+    _init_git_repo(repo_dir)
+    compat_dir = repo_dir / "results" / "compat"
+    runs_dir = compat_dir / "runs"
+
+    p_tiers = [("8m", 8_000_000), ("20m", 20_000_000), ("50m", 50_000_000), ("125m", 125_000_000), ("300m", 300_000_000)]
+    for m_cal in (512, 1024, 2048):
+        p90 = 5_000_000.0 + 160_000.0 * (float(m_cal) ** 0.75)
+        p50 = p90 / (9.0 ** (1.0 / 1.55))
+        for sc_id, p_val in p_tiers:
+            y_v = float(evaluate_hill_curve([float(p_val)], y_max=1.02, p_50=p50, gamma=1.55)[0])
+            _emit_synthetic_run_receipt(
+                runs_dir,
+                run_id=f"exp1_s1_m{m_cal}_{sc_id}_seed20261209",
+                experiment="exp1_demand",
+                phase="stage1_calibrate",
+                config_id=CONFIG_A_ID,
+                scale_id=sc_id,
+                p_total=p_val,
+                m_superfamilies=m_cal,
+                seed=20261209,
+                reusable_gain=y_v,
+                schema="infosd_prospective_exp1_run_receipt",
+            )
+
+    pred_d = compat_dir / "frozen_demand_predictions.json"
+    frozen_d = freeze_demand_predictions(
+        runs_dir,
+        pred_d,
+        calibration_m_tiers=(512, 1024, 2048),
+        blind_m_tiers=(4096,),
+        n_bootstrap=64,
+        repo_root=repo_dir,
+    )
+    assert frozen_d["schema"] == FROZEN_DEMAND_PREDICTION_SCHEMA
+    _git_commit_files(
+        repo_dir,
+        [pred_d, compat_dir / "frozen_demand_predictions.json.sha256"],
+        "Commit frozen demand from legacy stage1 receipts",
+    )
+
+    # Emit canonical blind M=4096 receipts (`demand_diversity_matrix` / `blind`)
+    p90_4k = 5_000_000.0 + 160_000.0 * (4096.0 ** 0.75)
+    p50_4k = p90_4k / (9.0 ** (1.0 / 1.55))
+    for sc_id, p_val in p_tiers:
+        y_v = float(evaluate_hill_curve([float(p_val)], y_max=1.08, p_50=p50_4k, gamma=1.55)[0])
+        _emit_synthetic_run_receipt(
+            runs_dir,
+            run_id=f"demand_blind_m4096_{sc_id}_seed20261209",
+            experiment=EXPERIMENT_DEMAND_MATRIX,
+            phase=PHASE_BLIND,
+            config_id=CONFIG_A_ID,
+            scale_id=sc_id,
+            p_total=p_val,
+            m_superfamilies=4096,
+            seed=20261209,
+            reusable_gain=y_v,
+        )
+
+    eval_d = evaluate_demand_blind(
+        runs_dir,
+        pred_d,
+        compat_dir / "demand_blind_receipt.json",
+        repo_root=repo_dir,
+    )
+    assert eval_d["mean_infosd_rel_error_pct"] < 3.0
+
+    # Also verify legacy `infosd_pure_random_supply_calibration` + shared M=4096 Config A demand receipts
+    # are accepted seamlessly by `freeze_supply_predictions`!
+    legacy_rand_json = compat_dir / "legacy_random_cal.json"
+    atomic_write_canonical_infosd_json(
+        legacy_rand_json,
+        {
+            "schema": LEGACY_RANDOM_SUPPLY_CALIBRATION_SCHEMA,
+            "natural_data_used": False,
+            "supply_ordering_verified": True,
+            "configs": {
+                CONFIG_A_ID: {"c_t": 0.72},
+                CONFIG_B_ID: {"c_t": 0.45},
+                CONFIG_C_MLM40_ID: {"c_t": 0.24},
+            },
+        },
+    )
+    pred_s = compat_dir / "frozen_supply_predictions.json"
+    frozen_s = freeze_supply_predictions(
+        runs_dir,
+        legacy_rand_json,
+        pred_s,
+        m_superfamilies=4096,
+        blind_configs=(CONFIG_B_ID, CONFIG_C_MLM40_ID),
+        n_bootstrap=64,
+        repo_root=repo_dir,
+    )
+    assert frozen_s["schema"] == FROZEN_SUPPLY_PREDICTION_SCHEMA
+

@@ -39,23 +39,37 @@ from src.infosd.panmodal_arena.spec import (
 )
 from src.infosd.panmodal_arena.flagship import Stage3FlagshipConfig
 from src.infosd.prospective_validation.flagship_adjacent_controls import (
+    FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA,
+    PROSPECTIVE_CONTROLS_AUDIT_SCHEMA,
+    PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA,
     PreLaunchFreezeError,
     audit_prospective_control_receipts,
-    emit_stage3_prospective_control_manifests,
+    emit_flagship_prospective_control_manifests,
     freeze_flagship_sizing_predictions,
     verify_flagship_freeze_committed,
 )
 from src.infosd.prospective_validation.geom_intervention import (
-    ARM_A_ID,
-    ARM_B_ID,
-    ARM_C_ID,
-    ARM_D_ID,
-    ARM_E_ID,
-    EXP3_ARM_IDS,
-    audit_ncaco_bond_geometry,
+    ARM_PAIRED_1M_HIGH_DIV_ID,
+    ARM_PAIRED_300K_HIGH_DIV_ID,
+    ARM_PAIRED_300K_LOW_DIV_ID,
+    ARM_PURE_SEQ_0STRUCT_ID,
+    ARM_SHUFFLED_300K_HIGH_DIV_ID,
+    DEFAULT_STRUCTURE_DIVERSITY_SUMMARY_FILENAME,
+    LEGACY_EXP3_ARMS_MANIFEST_FILENAME,
+    LEGACY_EXP3_ARMS_MANIFEST_SCHEMA,
+    STRUCTURE_DIVERSITY_ARMS_MANIFEST_FILENAME,
+    STRUCTURE_DIVERSITY_ARMS_MANIFEST_SCHEMA,
+    STRUCTURE_DIVERSITY_ARM_IDS,
+    STRUCTURE_DIVERSITY_ARM_RECEIPT_SCHEMA,
+    STRUCTURE_DIVERSITY_SUMMARY_SCHEMA,
+    adapt_donor_ncaco_to_target_length,
+    audit_ncaco_backbone_geometry,
+    canonicalize_structure_arm_id,
     compute_categorical_jacobian_apc_matrix,
-    evaluate_exp3_arm,
+    evaluate_structure_diversity_arm,
+    evaluate_structure_diversity_arm_checkpoint,
     interpolate_tokens_to_reach_thresholds,
+    load_structure_diversity_arms_manifest,
     write_canonical_infosd_json_with_sha256,
 )
 from src.infosd.supply_demand.corpus import Stage2Bundle
@@ -170,17 +184,78 @@ def _build_micro_zero_leakage_megacorpus(root: Path, *, seed: int = 20261209) ->
 
 
 # --------------------------------------------------------------------------- #
-# 1. Test Experiment 3: 5-Arm Construction, Diversity, Derangement & Geometry
+# 1. Test 3D Structure Diversity Intervention: Centering, 5-Arm Build & Legacy Compat
 # --------------------------------------------------------------------------- #
 
 
-def test_prepare_exp3_arms_diversity_derangement_and_bond_geometry(tmp_path: Path) -> None:
+def test_float16_large_offset_mean_centering_preserves_stitched_backbone_geometry() -> None:
+    """Verify +650.0 A donor offset adapted across multiple SE(3) seam stitches to L=380 avoids float16 ULP corruption."""
+    donor_len = 45
+    idx = np.arange(donor_len, dtype=np.float64)
+    theta = idx * (2.0 * math.pi / 3.6)
+    ca_helix = np.stack([2.3 * np.cos(theta), 2.3 * np.sin(theta), 1.5 * idx], axis=-1)
+    ncaco_base, donor_mask = reconstruct_ncaco_from_ca_trace(ca_helix)
+    donor_offset = (ncaco_base.astype(np.float64) + 650.0).astype(np.float32)
+    donor_z1 = np.arange(donor_len, dtype=np.uint8) % 20
+
+    rng = np.random.Generator(np.random.PCG64(20261209))
+    adapted_crd, adapted_mask, adapted_z1 = adapt_donor_ncaco_to_target_length(
+        donor_offset,
+        donor_mask,
+        donor_z1,
+        target_len=380,
+        rng=rng,
+    )
+    assert adapted_crd.dtype == np.float16
+    assert adapted_crd.shape == (380, 4, 3)
+    assert adapted_mask.shape == (380,) and bool(adapted_mask.all())
+    assert adapted_z1.shape == (380,)
+    # Mean-centered coordinates sit near (0, 0, 0) rather than +650..+1100 A
+    assert float(np.linalg.norm(adapted_crd.astype(np.float64).mean(axis=(0, 1)))) < 0.25
+
+    audit = audit_ncaco_backbone_geometry(adapted_crd)
+    assert audit["valid"] is True
+    assert audit["valid_physical_geometry"] is True
+    assert audit["intra_in_frac"] >= 0.99
+
+
+def test_canonicalize_structure_arm_id_and_legacy_manifest_fallback(tmp_path: Path) -> None:
+    """Verify legacy arm_a..arm_e aliases map to canonical semantic IDs and legacy manifest filename loads."""
+    expected_map = {
+        "pure_seq_0struct": ARM_PURE_SEQ_0STRUCT_ID,
+        "arm_a_pure_seq_0struct": ARM_PURE_SEQ_0STRUCT_ID,
+        "arm_a": ARM_PURE_SEQ_0STRUCT_ID,
+        "paired_300k_low_fold_diversity": ARM_PAIRED_300K_LOW_DIV_ID,
+        "arm_b_300k_low_fold_diversity_paired": ARM_PAIRED_300K_LOW_DIV_ID,
+        "paired_300k_high_fold_diversity": ARM_PAIRED_300K_HIGH_DIV_ID,
+        "arm_c_300k_high_fold_diversity_paired": ARM_PAIRED_300K_HIGH_DIV_ID,
+        "shuffled_300k_high_fold_diversity": ARM_SHUFFLED_300K_HIGH_DIV_ID,
+        "arm_d_300k_high_fold_diversity_shuffled": ARM_SHUFFLED_300K_HIGH_DIV_ID,
+        "paired_1m_high_fold_diversity": ARM_PAIRED_1M_HIGH_DIV_ID,
+        "arm_e_1m_high_fold_diversity_paired": ARM_PAIRED_1M_HIGH_DIV_ID,
+    }
+    for raw_alias, canon_id in expected_map.items():
+        assert canonicalize_structure_arm_id(raw_alias) == canon_id
+    with pytest.raises(ValueError, match="Unrecognized structure intervention arm_id"):
+        canonicalize_structure_arm_id("unknown_arm_xyz")
+
+    legacy_dir = tmp_path / "legacy_arms"
+    write_canonical_infosd_json_with_sha256(
+        legacy_dir / LEGACY_EXP3_ARMS_MANIFEST_FILENAME,
+        {"schema": LEGACY_EXP3_ARMS_MANIFEST_SCHEMA, "arms": {}},
+    )
+    loaded_p, loaded_doc = load_structure_diversity_arms_manifest(legacy_dir)
+    assert loaded_p.name == LEGACY_EXP3_ARMS_MANIFEST_FILENAME
+    assert loaded_doc["schema"] == LEGACY_EXP3_ARMS_MANIFEST_SCHEMA
+
+
+def test_prepare_structure_diversity_arms_derangement_and_bond_geometry(tmp_path: Path) -> None:
     mc_root = _build_micro_zero_leakage_megacorpus(tmp_path / "megacorpus")
-    arms_out = tmp_path / "exp3_arms"
+    arms_out = tmp_path / "structure_arms"
 
     rc = exp3_cli_main(
         [
-            "prepare-exp3-arms",
+            "prepare-structure-arms",
             "--megacorpus-root",
             str(mc_root),
             "--output-dir",
@@ -209,21 +284,35 @@ def test_prepare_exp3_arms_diversity_derangement_and_bond_geometry(tmp_path: Pat
     )
     assert rc == 0
 
-    manifest_path = arms_out / "exp3_arms_manifest.json"
+    manifest_path = arms_out / STRUCTURE_DIVERSITY_ARMS_MANIFEST_FILENAME
     assert manifest_path.is_file() and Path(f"{manifest_path}.sha256").is_file()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["schema"] == STRUCTURE_DIVERSITY_ARMS_MANIFEST_SCHEMA
     assert manifest["realized_seq_real_tokens"] >= 3000
     arms = manifest["arms"]
-    assert set(arms.keys()) == set(EXP3_ARM_IDS)
+    assert set(arms.keys()) == set(STRUCTURE_DIVERSITY_ARM_IDS)
+    for aid in STRUCTURE_DIVERSITY_ARM_IDS:
+        assert not aid.startswith(("arm_", "exp3_"))
 
-    # Arm A: 0 structures, struct_batch_ratio == 0.0, aux_geom disabled, identical sequence pool
-    arm_a = arms[ARM_A_ID]
+    seq_shard_man = json.loads(
+        (arms_out / "shared_seq_shards" / "seq_pool_fixed" / "shard_manifest.json").read_text(encoding="utf-8")
+    )
+    assert seq_shard_man["shard_id"] == "fixed_natural_seq_pool"
+    assert seq_shard_man["source_tag"] == "zero_leakage_natural_seq_pool"
+
+    # pure_seq_0struct: 0 structures, struct_batch_ratio == 0.0, aux_geom disabled, identical sequence pool
+    arm_a = arms[ARM_PURE_SEQ_0STRUCT_ID]
     assert arm_a["n_3d_chains"] == 0
     assert arm_a["struct_batch_ratio"] == 0.0
     assert arm_a["aux_geom_enabled"] is False
 
-    # Arms B, C, D, E share identical sequence pool, struct_batch_ratio, struct_dropout_prob, and aux_geom weights
-    for aid in (ARM_B_ID, ARM_C_ID, ARM_D_ID, ARM_E_ID):
+    # 3D arms share identical sequence pool, struct_batch_ratio, struct_dropout_prob, and aux_geom weights
+    for aid in (
+        ARM_PAIRED_300K_LOW_DIV_ID,
+        ARM_PAIRED_300K_HIGH_DIV_ID,
+        ARM_SHUFFLED_300K_HIGH_DIV_ID,
+        ARM_PAIRED_1M_HIGH_DIV_ID,
+    ):
         a_rec = arms[aid]
         assert a_rec["realized_seq_pool_tokens"] == arm_a["realized_seq_pool_tokens"]
         assert a_rec["n_seq_pool_items"] == arm_a["n_seq_pool_items"]
@@ -233,9 +322,9 @@ def test_prepare_exp3_arms_diversity_derangement_and_bond_geometry(tmp_path: Pat
         assert a_rec["lambda_contact"] == pytest.approx(0.05)
         assert a_rec["lambda_burial"] == pytest.approx(0.03)
 
-    # Arm B (low fold diversity) has strictly fewer distinct families than Arm C (high fold diversity) at equal N=48
-    arm_b = arms[ARM_B_ID]
-    arm_c = arms[ARM_C_ID]
+    # Low fold diversity has strictly fewer distinct families than high fold diversity at equal N=48
+    arm_b = arms[ARM_PAIRED_300K_LOW_DIV_ID]
+    arm_c = arms[ARM_PAIRED_300K_HIGH_DIV_ID]
     assert arm_b["n_3d_chains"] == 48
     assert arm_c["n_3d_chains"] == 48
     assert arm_b["n_distinct_3d_families"] <= 3
@@ -243,8 +332,8 @@ def test_prepare_exp3_arms_diversity_derangement_and_bond_geometry(tmp_path: Pat
     assert arm_c["n_distinct_3d_families"] >= 15
     assert abs(arm_b["mean_3d_chain_length"] - arm_c["mean_3d_chain_length"]) < 3.0
 
-    # Arm D (shuffled): exact same sequences & donor structures as Arm C, 0% self-pairing, valid finite [N, CA, C, O]
-    arm_d = arms[ARM_D_ID]
+    # Shuffled arm: exact same sequences & donor structures as paired high-diversity, 0% self-pairing, valid geometry
+    arm_d = arms[ARM_SHUFFLED_300K_HIGH_DIV_ID]
     assert arm_d["n_3d_chains"] == 48
     d_audit = arm_d["derangement_audit"]
     assert d_audit["derangement_verified"] is True
@@ -258,32 +347,35 @@ def test_prepare_exp3_arms_diversity_derangement_and_bond_geometry(tmp_path: Pat
         assert perm.shape == (48,)
         assert set(perm.tolist()) == set(range(48))
         assert not bool(np.any(perm == np.arange(48)))
-        # Donor structure SHA-256 multiset equals Arm C target sequence SHA-256 multiset
         tgt_shas = {bytes(row) for row in zmap["target_seq_sha256"]}
         donor_shas = {bytes(row) for row in zmap["donor_struct_sha256"]}
         assert tgt_shas == donor_shas
 
-    sh_c = Struct3DMegacorpusShard(arms_out / "arm_struct3d_shards" / ARM_C_ID / "struct3d_0000")
-    sh_d = Struct3DMegacorpusShard(arms_out / "arm_struct3d_shards" / ARM_D_ID / "struct3d_0000")
+    sh_c = Struct3DMegacorpusShard(
+        arms_out / "arm_struct3d_shards" / ARM_PAIRED_300K_HIGH_DIV_ID / "struct3d_0000"
+    )
+    sh_d = Struct3DMegacorpusShard(
+        arms_out / "arm_struct3d_shards" / ARM_SHUFFLED_300K_HIGH_DIV_ID / "struct3d_0000"
+    )
+    assert sh_c.manifest.get("source_kind_counts", {}).get("paired_3d", 48) == 48
+    assert sh_d.manifest.get("source_kind_counts", {}).get("shuffled_derangement_3d", 48) == 48
     assert sh_c.n_chains == sh_d.n_chains == 48
     for i in range(48):
         c0, c1 = int(sh_c.offsets[i]), int(sh_c.offsets[i + 1])
         d0, d1 = int(sh_d.offsets[i]), int(sh_d.offsets[i + 1])
-        # Exact same sequence i as Arm C
         assert np.array_equal(sh_c.tokens[c0:c1], sh_d.tokens[d0:d1])
-        # Valid physical [N, CA, C, O] bond geometry on every chain in Arm D (including cropped/SE(3)-stitched chains)
         crd_d = np.asarray(sh_d.coords_ncaco[d0:d1], dtype=np.float32)
         msk_d = np.asarray(sh_d.coord_mask[d0:d1], dtype=bool)
-        geom = audit_ncaco_bond_geometry(crd_d, msk_d)
+        geom = audit_ncaco_backbone_geometry(crd_d, msk_d)
         assert geom["all_finite"] is True
-        assert geom["valid_physical_geometry"] is True
+        assert geom["valid"] is True
 
-    # Arm E scales up cleanly to 96 chains with maximum fold diversity
-    arm_e = arms[ARM_E_ID]
+    # 1M arm scales up cleanly to 96 chains with maximum fold diversity
+    arm_e = arms[ARM_PAIRED_1M_HIGH_DIV_ID]
     assert arm_e["n_3d_chains"] == 96
     assert arm_e["n_distinct_3d_families"] >= arm_c["n_distinct_3d_families"]
 
-    # Verify IndexedPanModalDataset loads cleanly for both 0-struct Arm A and 3D Arm D
+    # Verify IndexedPanModalDataset loads cleanly for both 0-struct and shuffled 3D arms
     ds_a = IndexedPanModalDataset.from_index_file(arms_out / arm_a["index_relpath"], megacorpus_root=arms_out)
     ds_d = IndexedPanModalDataset.from_index_file(arms_out / arm_d["index_relpath"], megacorpus_root=arms_out)
     assert ds_a.n_3d_items == 0 and ds_a.n_seq_items == arm_a["n_seq_pool_items"]
@@ -349,13 +441,13 @@ def test_apc_categorical_jacobian_recovers_planted_long_range_contact() -> None:
         assert (int(ii[top_flat]), int(jj[top_flat])) == (3, 30)
 
 
-def test_evaluate_exp3_arm_pure_sequence_and_crossover_summary(tmp_path: Path) -> None:
+def test_evaluate_structure_diversity_arm_pure_sequence_and_crossover_summary(tmp_path: Path) -> None:
     mc_root = _build_micro_zero_leakage_megacorpus(tmp_path / "megacorpus")
-    arms_out = tmp_path / "exp3_arms"
+    arms_out = tmp_path / "structure_arms"
     assert (
         exp3_cli_main(
             [
-                "prepare-exp3-arms",
+                "prepare-structure-arms",
                 "--megacorpus-root",
                 str(mc_root),
                 "--output-dir",
@@ -384,10 +476,10 @@ def test_evaluate_exp3_arm_pure_sequence_and_crossover_summary(tmp_path: Path) -
     torch.manual_seed(20261209)
     model = PanModalArenaModel(toy_spec)
 
-    ev1 = evaluate_exp3_arm(
+    ev1 = evaluate_structure_diversity_arm(
         model,
         bundle=bundle,
-        eval_arm_id="EXP3",
+        eval_arm_id="STRUCT_DIV",
         realized_tokens_seen=500,
         batch_size=8,
         jacobian_batch_size=32,
@@ -416,10 +508,10 @@ def test_evaluate_exp3_arm_pure_sequence_and_crossover_summary(tmp_path: Path) -
             p.fill_(99.0)
         for p in model.aux_head.parameters():
             p.fill_(-77.0)
-    ev2 = evaluate_exp3_arm(
+    ev2 = evaluate_structure_diversity_arm(
         model,
         bundle=bundle,
-        eval_arm_id="EXP3",
+        eval_arm_id="STRUCT_DIV",
         realized_tokens_seen=500,
         batch_size=8,
         jacobian_batch_size=32,
@@ -431,19 +523,22 @@ def test_evaluate_exp3_arm_pure_sequence_and_crossover_summary(tmp_path: Path) -
     assert ev2["frozen_linear_burial_r2"] == pytest.approx(ev1["frozen_linear_burial_r2"], abs=1e-7)
     assert ev2["jacobian_contact_p_at_l5"] == pytest.approx(ev1["jacobian_contact_p_at_l5"], abs=1e-7)
 
-    # Run 2 micro training steps on Arm A and Arm D via CLI to verify end-to-end trainer + receipt canonical keys
-    runs_root = tmp_path / "exp3_train_out"
-    for aid in (ARM_A_ID, ARM_D_ID):
+    # Run 2 micro training steps on pure_seq_0struct (via canonical subcommand) and shuffled arm (via legacy alias!)
+    runs_root = tmp_path / "structure_train_out"
+    for subcmd, raw_aid, expected_aid in (
+        ("run-structure-arm", ARM_PURE_SEQ_0STRUCT_ID, ARM_PURE_SEQ_0STRUCT_ID),
+        ("run-exp3-arm", "arm_d_300k_high_fold_diversity_shuffled", ARM_SHUFFLED_300K_HIGH_DIV_ID),
+    ):
         assert (
             exp3_cli_main(
                 [
-                    "run-exp3-arm",
+                    subcmd,
                     "--arms-dir",
                     str(arms_out),
                     "--output-dir",
                     str(runs_root),
                     "--arm-id",
-                    aid,
+                    raw_aid,
                     "--total-realized-tokens",
                     "300",
                     "--milestone-every-realized-tokens",
@@ -465,53 +560,84 @@ def test_evaluate_exp3_arm_pure_sequence_and_crossover_summary(tmp_path: Path) -
             )
             == 0
         )
-        raw_rec = json.loads((runs_root / "runs" / f"{aid}.json").read_text(encoding="utf-8"))
+        raw_rec = json.loads((runs_root / "runs" / f"{expected_aid}.json").read_text(encoding="utf-8"))
+        assert raw_rec["schema"] == STRUCTURE_DIVERSITY_ARM_RECEIPT_SCHEMA
         assert raw_rec["status"] == "complete"
+        assert raw_rec["arm_id"] == expected_aid
         assert raw_rec["realized_tokens_seen"] >= 300
-        # Strictly canonical InfoSD symbols ONLY (no legacy delta_h_univ_cal or invented G_R/R_reuse keys)
         fin_ms = raw_rec["final_milestone"]
         assert "delta_h_shared_cal" in fin_ms and "delta_h_univ_cal" not in fin_ms
 
-    # Verify exact token-efficiency crossover interpolation (`tokens_to_reach_threshold`) & summarize-exp3 CLI
+    # Exercise evaluate_structure_diversity_arm_checkpoint / evaluate-structure-arm CLI
+    ckpt_eval_json = tmp_path / "ckpt_eval.json"
+    ev_ckpt = evaluate_structure_diversity_arm_checkpoint(
+        runs_root / "checkpoints" / ARM_PURE_SEQ_0STRUCT_ID / "ckpt_latest.pt",
+        eval_bundle_dir=arms_out / "eval_bundle",
+        output_json=ckpt_eval_json,
+        eval_arm_id="STRUCT_DIV",
+        scale_tier="toy_64d",
+        max_seq_len=128,
+        eval_batch_size=8,
+        jacobian_batch_size=32,
+        max_jacobian_domains=2,
+        precision="fp32",
+        device="cpu",
+    )
+    assert ckpt_eval_json.is_file() and ev_ckpt["B_ext"] == 0.0
+
+    # Verify exact token-efficiency crossover interpolation & default structure_diversity_summary.json output
     synth_trajectories = {
-        ARM_A_ID: [
+        ARM_PURE_SEQ_0STRUCT_ID: [
             {"realized_tokens_seen": 500_000_000, "delta_h_shared_cal": 0.20, "Delta_cal": 0.01},
             {"realized_tokens_seen": 1_000_000_000, "delta_h_shared_cal": 0.40, "Delta_cal": 0.02},
         ],
-        ARM_C_ID: [
+        ARM_PAIRED_300K_HIGH_DIV_ID: [
             {"realized_tokens_seen": 250_000_000, "delta_h_shared_cal": 0.32, "Delta_cal": 0.01},
             {"realized_tokens_seen": 500_000_000, "delta_h_shared_cal": 0.48, "Delta_cal": 0.02},
         ],
-        ARM_D_ID: [
+        ARM_SHUFFLED_300K_HIGH_DIV_ID: [
             {"realized_tokens_seen": 500_000_000, "delta_h_shared_cal": 0.18, "Delta_cal": 0.02},
             {"realized_tokens_seen": 1_000_000_000, "delta_h_shared_cal": 0.35, "Delta_cal": 0.02},
         ],
     }
-    cross = interpolate_tokens_to_reach_thresholds(synth_trajectories, reference_arm_id=ARM_A_ID)
-    # Arm A final = 0.40 -> 80% = 0.32, 100% = 0.40
-    assert cross["arms"][ARM_A_ID]["milestones"]["80pct"]["tokens_to_reach_threshold"] == pytest.approx(800_000_000.0)
-    assert cross["arms"][ARM_A_ID]["milestones"]["100pct"]["tokens_to_reach_threshold"] == pytest.approx(1_000_000_000.0)
-    assert cross["arms"][ARM_C_ID]["milestones"]["80pct"]["tokens_to_reach_threshold"] == pytest.approx(250_000_000.0)
-    assert cross["arms"][ARM_C_ID]["milestones"]["100pct"]["tokens_to_reach_threshold"] == pytest.approx(375_000_000.0)
-    assert cross["arms"][ARM_C_ID]["milestones"]["80pct"]["token_speedup_vs_reference"] == pytest.approx(3.2)
-    # Shuffled Arm D peaks at 0.35 < 0.40 -> 100pct must cleanly report reached=False, None
-    assert cross["arms"][ARM_D_ID]["milestones"]["100pct"]["reached"] is False
-    assert cross["arms"][ARM_D_ID]["milestones"]["100pct"]["tokens_to_reach_threshold"] is None
+    cross = interpolate_tokens_to_reach_thresholds(
+        synth_trajectories,
+        reference_arm_id="arm_a_pure_seq_0struct",
+    )
+    assert cross["arms"][ARM_PURE_SEQ_0STRUCT_ID]["milestones"]["80pct"]["tokens_to_reach_threshold"] == pytest.approx(
+        800_000_000.0
+    )
+    assert cross["arms"][ARM_PURE_SEQ_0STRUCT_ID]["milestones"]["100pct"][
+        "tokens_to_reach_threshold"
+    ] == pytest.approx(1_000_000_000.0)
+    assert cross["arms"][ARM_PAIRED_300K_HIGH_DIV_ID]["milestones"]["80pct"][
+        "tokens_to_reach_threshold"
+    ] == pytest.approx(250_000_000.0)
+    assert cross["arms"][ARM_PAIRED_300K_HIGH_DIV_ID]["milestones"]["100pct"][
+        "tokens_to_reach_threshold"
+    ] == pytest.approx(375_000_000.0)
+    assert cross["arms"][ARM_PAIRED_300K_HIGH_DIV_ID]["milestones"]["80pct"][
+        "token_speedup_vs_reference"
+    ] == pytest.approx(3.2)
+    assert cross["arms"][ARM_SHUFFLED_300K_HIGH_DIV_ID]["milestones"]["100pct"]["reached"] is False
+    assert (
+        cross["arms"][ARM_SHUFFLED_300K_HIGH_DIV_ID]["milestones"]["100pct"]["tokens_to_reach_threshold"] is None
+    )
 
-    summary_json = tmp_path / "exp3_summary.json"
     assert (
         exp3_cli_main(
             [
-                "summarize-exp3",
+                "summarize-structure-intervention",
                 "--runs-dir",
                 str(runs_root / "runs"),
-                "--output-json",
-                str(summary_json),
             ]
         )
         == 0
     )
-    assert summary_json.is_file() and Path(f"{summary_json}.sha256").is_file()
+    default_summary = runs_root / DEFAULT_STRUCTURE_DIVERSITY_SUMMARY_FILENAME
+    assert default_summary.is_file() and Path(f"{default_summary}.sha256").is_file()
+    sdoc = json.loads(default_summary.read_text(encoding="utf-8"))
+    assert sdoc["schema"] == STRUCTURE_DIVERSITY_SUMMARY_SCHEMA
 
 
 # --------------------------------------------------------------------------- #
@@ -580,6 +706,7 @@ def test_freeze_flagship_sizing_adjacent_controls_and_git_commit_gate(tmp_path: 
     )
     assert freeze_path.is_file() and Path(f"{freeze_path}.sha256").is_file()
     fdoc = json.loads(freeze_path.read_text(encoding="utf-8"))
+    assert fdoc["schema"] == FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA
 
     # Strict canonical InfoSD keys ONLY (no legacy K_univ / K_useful keys)
     assert "K_shared" in fdoc and "K_family" in fdoc and "K_reuse" in fdoc
@@ -606,9 +733,10 @@ def test_freeze_flagship_sizing_adjacent_controls_and_git_commit_gate(tmp_path: 
         assert c["struct_batch_ratio"] == pytest.approx(0.40)
         assert c["use_sequence_packing"] is True
         assert c["target_global_real_tokens"] == 1_048_576
-        # Validate Stage3FlagshipConfig round-trips cleanly
+        # Validate Stage3FlagshipConfig round-trips cleanly with semantic de-numbered experiment tag
         s3_cfg = Stage3FlagshipConfig.from_dict(c["stage3_flagship_config"])
         assert s3_cfg.struct_batch_ratio == pytest.approx(0.40)
+        assert s3_cfg.extra_tags["prospective_experiment"] == "flagship_adjacent_scale_controls"
 
     assert ctrls["0.5_P_star"]["planned_realized_tokens"] == 100_000_000_000
     assert ctrls["1.0_P_star"]["planned_realized_tokens"] == 100_000_000_000
@@ -640,7 +768,7 @@ def test_freeze_flagship_sizing_adjacent_controls_and_git_commit_gate(tmp_path: 
     # 2. Enforce the HARD pre-launch Git-commit gate!
     # (a) Before `git init`: must refuse
     with pytest.raises(PreLaunchFreezeError, match="not inside a Git repository"):
-        emit_stage3_prospective_control_manifests(freeze_json_path=freeze_path, output_dir=manifests_out)
+        emit_flagship_prospective_control_manifests(freeze_json_path=freeze_path, output_dir=manifests_out)
 
     # (b) After `git init` with unborn HEAD: must refuse
     _git(repo_dir, "init")
@@ -654,7 +782,7 @@ def test_freeze_flagship_sizing_adjacent_controls_and_git_commit_gate(tmp_path: 
     _git(repo_dir, "commit", "-m", "Add sizing receipt only")
     _git(repo_dir, "add", str(freeze_path))
     with pytest.raises(PreLaunchFreezeError, match="NOT committed in git HEAD"):
-        emit_stage3_prospective_control_manifests(freeze_json_path=freeze_path, output_dir=manifests_out)
+        emit_flagship_prospective_control_manifests(freeze_json_path=freeze_path, output_dir=manifests_out)
     assert not manifests_out.exists()
 
     # (d) Commit `frozen_flagship_sizing_predictions.json` in `git HEAD`: gate now unlocks cleanly!
@@ -665,7 +793,7 @@ def test_freeze_flagship_sizing_adjacent_controls_and_git_commit_gate(tmp_path: 
     assert (
         controls_cli_main(
             [
-                "emit-stage3-manifests",
+                "emit-flagship-manifests",
                 "--freeze-json",
                 str(freeze_path),
                 "--output-dir",
@@ -675,6 +803,7 @@ def test_freeze_flagship_sizing_adjacent_controls_and_git_commit_gate(tmp_path: 
         == 0
     )
     exec_manifest = json.loads((manifests_out / "stage3_prospective_controls_manifest.json").read_text(encoding="utf-8"))
+    assert exec_manifest["schema"] == PROSPECTIVE_CONTROLS_MANIFEST_SCHEMA
     assert exec_manifest["pre_launch_freeze_verified"] is True
     assert exec_manifest["freeze_committed_in_git_head"] == head_sha
     for ck in ("0.5_P_star", "1.0_P_star", "2.0_P_star"):
@@ -725,6 +854,7 @@ def test_freeze_flagship_sizing_adjacent_controls_and_git_commit_gate(tmp_path: 
             },
         },
     )
+    assert audit["schema"] == PROSPECTIVE_CONTROLS_AUDIT_SCHEMA
     checks = audit["hypothesis_checks"]
     assert checks["all_controls_pass_Delta_cal_guardrail"] is True
     assert checks["delta_h_family_1p0_gt_0p5"] is True

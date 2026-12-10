@@ -1,6 +1,7 @@
 """Unit tests for Step-2 M=2000 Top-3 Finalists 3-Seed Queue Builder & Independent Held-Out DDP Evaluator."""
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -16,10 +17,15 @@ import torch.nn.functional as F
 
 from scripts.panmodal_arena.eval_m2000_multiseed_independent import (
     CANONICAL_SEED1,
+    CHECKPOINT_EVAL_CACHE_SCHEMA,
     DEFAULT_SEEDS,
+    DEFAULT_SUMMARY_OUT_JSON,
+    LEGACY_CHECKPOINT_EVAL_CACHE_SCHEMA,
+    NATURAL_M2000_TOP3_FINALISTS,
     STEP2_M2000_TOP3_FINALISTS,
     SUMMARY_SCHEMA,
     build_independent_holdout_panels,
+    candidate_finalist_run_ids,
     main,
     resolve_finalist_run_id,
 )
@@ -327,8 +333,15 @@ def _build_synthetic_bundles(
 
 
 def test_build_3seed_queue_json_canonical_ids_and_config_hashes(tmp_path: Path) -> None:
-    """Verify `--build-3seed-queue-json` emits 9 valid `ArenaRunSpec` entries matching canonical seed-1 receipts."""
-    q_path = tmp_path / "step2_m2000_top3_3seed_queue.json"
+    """Verify `--build-3seed-queue-json` emits 9 semantic `ArenaRunSpec` entries matching sealed seed-1 configs."""
+    assert SUMMARY_SCHEMA == "infosd_natural_m2000_top3_multiseed_independent_summary"
+    assert CHECKPOINT_EVAL_CACHE_SCHEMA == "infosd_natural_m2000_independent_ckpt_eval_cache"
+    assert DEFAULT_SUMMARY_OUT_JSON == Path(
+        "results/flagship_sizing_and_pretraining/panmodal_flagship/natural_m2000_multiseed_independent_summary.json"
+    )
+    assert NATURAL_M2000_TOP3_FINALISTS == STEP2_M2000_TOP3_FINALISTS
+
+    q_path = tmp_path / "natural_m2000_top3_3seed_queue.json"
     rc = main(["--build-3seed-queue-json", str(q_path)])
     assert rc == 0
     assert q_path.is_file()
@@ -345,7 +358,7 @@ def test_build_3seed_queue_json_canonical_ids_and_config_hashes(tmp_path: Path) 
     assert len(specs) == 9
 
     seen_run_ids: set[str] = set()
-    cfg_shas_by_fam: dict[str, set[str]] = {f.arch_family: set() for f in STEP2_M2000_TOP3_FINALISTS}
+    cfg_shas_by_fam: dict[str, set[str]] = {f.arch_family: set() for f in NATURAL_M2000_TOP3_FINALISTS}
 
     for sp in specs:
         assert sp.pool_type == "natural"
@@ -364,26 +377,30 @@ def test_build_3seed_queue_json_canonical_ids_and_config_hashes(tmp_path: Path) 
         assert sp.max_eval_sequences == 512
         assert sp.seed in DEFAULT_SEEDS
         assert sp.run_id == resolve_finalist_run_id(sp.model_spec.arch_family, sp.seed)
+        assert not sp.run_id.startswith("step2_")
+        assert not sp.run_id.startswith("s3_5_")
 
         seen_run_ids.add(sp.run_id)
         _, cfg_sha = canonical_config_snapshot_and_sha256(sp)
         cfg_shas_by_fam[sp.model_spec.arch_family].add(cfg_sha)
 
         if sp.seed == CANONICAL_SEED1 and CANONICAL_STEP2_RUNS_DIR.is_dir():
-            rec_path = CANONICAL_STEP2_RUNS_DIR / f"{sp.run_id}.json"
+            legacy_rid = f"step2_{sp.run_id}"
+            rec_path = CANONICAL_STEP2_RUNS_DIR / f"{legacy_rid}.json"
             if rec_path.is_file():
+                _, legacy_cfg_sha = canonical_config_snapshot_and_sha256(replace(sp, run_id=legacy_rid))
                 verify_run_id_config_integrity(
-                    run_id=sp.run_id,
-                    expected_config_sha256=cfg_sha,
+                    run_id=legacy_rid,
+                    expected_config_sha256=legacy_cfg_sha,
                     receipt_paths=[rec_path],
                 )
 
     assert len(seen_run_ids) == 9
-    assert "step2_nat_m2000_35m_iso_active_isd_champion_moe_attnres_se3_mlm_15" in seen_run_ids
-    assert "step2_nat_m2000_35m_iso_active_isd_champion_moe_engram_attnres_se3_mlm_15" in seen_run_ids
-    assert "step2_nat_m2000_35m_iso_active_sota_aido_moe_iso_active_mlm_15" in seen_run_ids
-    assert "step2_nat_m2000_35m_iso_active_sota_aido_moe_iso_active_mlm_15_seed20261217" in seen_run_ids
-    assert "step2_nat_m2000_35m_iso_active_isd_champion_moe_attnres_se3_mlm_15_seed20261227" in seen_run_ids
+    assert "nat_m2000_35m_iso_active_isd_champion_moe_attnres_se3_mlm_15" in seen_run_ids
+    assert "nat_m2000_35m_iso_active_isd_champion_moe_engram_attnres_se3_mlm_15" in seen_run_ids
+    assert "nat_m2000_35m_iso_active_sota_aido_moe_iso_active_mlm_15" in seen_run_ids
+    assert "nat_m2000_35m_iso_active_sota_aido_moe_iso_active_mlm_15_seed20261217" in seen_run_ids
+    assert "nat_m2000_35m_iso_active_isd_champion_moe_attnres_se3_mlm_15_seed20261227" in seen_run_ids
 
     for fam, shas in cfg_shas_by_fam.items():
         assert len(shas) == 3, f"Expected 3 distinct config_sha256 values across seeds for {fam}"
@@ -448,7 +465,7 @@ def test_end_to_end_multiseed_independent_eval_signed_spearman_b_ext_0_and_cachi
     runs_dir_extra = tmp_path / "runs_extra"
     ckpt_dir = tmp_path / "checkpoints"
     cache_dir = tmp_path / "eval_cache"
-    out_json = tmp_path / "summary" / "s3_5_step2_m2000_top3_multiseed_independent_summary.json"
+    out_json = tmp_path / "summary" / "natural_m2000_multiseed_independent_summary.json"
     runs_dir_seed1.mkdir(parents=True)
     runs_dir_extra.mkdir(parents=True)
     ckpt_dir.mkdir(parents=True)
@@ -846,4 +863,108 @@ def test_canonical_bundles_disjointness_audit_when_present() -> None:
     assert aud["panel2_independent_unseen_homolog_and_global_natural"]["n_post_filter"] >= 4_000
     assert aud["panel3_independent_paired_3d_and_contacts"]["n_post_filter"] >= 500
     assert aud["panel4_independent_proteingym_dms"]["n_post_filter"] >= 50
+
+
+def test_legacy_inflight_step2_and_s2_m2000_ms3_receipt_and_checkpoint_loading(tmp_path: Path) -> None:
+    """Verify backward-read compatibility with in-flight Cuihu `step2_nat_m2000_*` and `s2_m2000_ms3_*` runs."""
+    seeds = (20261207, 20261217)
+    runs_dir = tmp_path / "inflight_runs"
+    ckpt_dir = tmp_path / "inflight_ckpts"
+    cache_dir = tmp_path / "inflight_cache"
+    out_json = tmp_path / "natural_m2000_multiseed_independent_summary.json"
+    runs_dir.mkdir()
+    ckpt_dir.mkdir()
+
+    fx = _build_synthetic_bundles(tmp_path)
+
+    # Mix `step2_nat_m2000_*` (seed 20261207) and `s2_m2000_ms3_*` (seed 20261217) IDs across all 3 finalists!
+    for f_i, fin in enumerate(NATURAL_M2000_TOP3_FINALISTS):
+        cands_s1 = candidate_finalist_run_ids(fin.arch_family, seeds[0])
+        cands_s2 = candidate_finalist_run_ids(fin.arch_family, seeds[1])
+        assert f"step2_{fin.base_run_id}" in cands_s1
+        assert any(c.startswith("s2_m2000_ms3_") for c in cands_s2)
+
+        mspec = build_toy_arena_spec(fin.arch_family, max_seq_len=64)
+        for s_i, s in enumerate(seeds):
+            torch.manual_seed(int(s) + 19 * f_i)
+            model = PanModalArenaModel(mspec)
+            if s == seeds[0]:
+                legacy_rid = f"step2_{fin.base_run_id}"
+            else:
+                legacy_rid = f"s2_m2000_ms3_{fin.arch_family}_seed{s}"
+
+            rspec = ArenaRunSpec(
+                run_id=legacy_rid,
+                pool_type="natural",
+                model_spec=mspec,
+                natural_arm_id="M2000",
+                seed=s,
+            )
+            _, cfg_sha = canonical_config_snapshot_and_sha256(rspec)
+            atomic_write_json_with_sha256(
+                runs_dir / f"{legacy_rid}.json",
+                {
+                    "schema": ARENA_RUN_RECEIPT_SCHEMA,
+                    "status": "complete",
+                    "run_id": legacy_rid,
+                    "pool_type": "natural",
+                    "config_sha256": cfg_sha,
+                    "run_spec": rspec.to_dict(),
+                    "final_milestone": {
+                        "epoch": 24,
+                        "arm_id": "M2000",
+                        "delta_h_univ_cal": 0.31 + 0.01 * s_i - 0.005 * f_i,
+                    },
+                },
+            )
+            atomic_torch_save_streaming_sha256(
+                ckpt_dir / f"{legacy_rid}.ckpt.pt",
+                {
+                    "schema": ARENA_CHECKPOINT_SCHEMA,
+                    "run_id": legacy_rid,
+                    "run_spec": rspec.to_dict(),
+                    "model_state_dict": model.state_dict(),
+                },
+            )
+
+    cli_args = [
+        "--eval-independent-and-summarize",
+        "--runs-dir",
+        str(runs_dir),
+        "--checkpoints-dir",
+        str(ckpt_dir),
+        "--natural-bundle-dir",
+        str(fx["natural_bundle_dir"]),
+        "--open-audit-dir",
+        str(fx["open_audit_dir"]),
+        "--cache-dir",
+        str(cache_dir),
+        "--out-json",
+        str(out_json),
+        "--seeds",
+        "20261207,20261217",
+        "--num-mlm-draws",
+        "1",
+        "--batch-size",
+        "4",
+        "--precision",
+        "fp32",
+        "--device",
+        "cpu",
+        "--single-gpu",
+    ]
+    assert main(cli_args) == 0
+    doc = json.loads(out_json.read_text(encoding="utf-8"))
+    assert doc["schema"] == SUMMARY_SCHEMA
+    assert len(doc["per_checkpoint_independent_evaluations"]) == 6
+
+    # Downgrade one cache file to LEGACY_CHECKPOINT_EVAL_CACHE_SCHEMA and verify re-run accepts it
+    cache_files = sorted(cache_dir.glob("*.eval.json"))
+    assert len(cache_files) == 6
+    c0_doc = json.loads(cache_files[0].read_text(encoding="utf-8"))
+    assert c0_doc["schema"] == CHECKPOINT_EVAL_CACHE_SCHEMA
+    c0_doc["schema"] = LEGACY_CHECKPOINT_EVAL_CACHE_SCHEMA
+    atomic_write_json_with_sha256(cache_files[0], c0_doc)
+    assert main(cli_args) == 0
+
 
