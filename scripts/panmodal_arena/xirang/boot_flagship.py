@@ -150,13 +150,21 @@ class Hub:
                 raise RuntimeError(f"upload of {rel} returned HTTP {resp.status}")
 
 
-def ingest_sidecar_args(gpus_per_node: int, node_rank: int) -> tuple[str, str]:
-    """Worker count and CPU list to ask the ingestion sidecar launcher for on this pod.
+def ingest_sidecar_args(spec: dict, node_rank: int) -> tuple[str, str] | None:
+    """Worker count and CPU list to ask the ingestion sidecar launcher for on this pod, or None for no sidecar.
 
     Node 0 keeps the run's rolling and milestone checkpoints in the same `/dev/shm` the sidecar takes its scratch
     from (about 270 GiB of 480 at flagship size), so it asks for fewer workers than a peer node. The sidecar caps
-    whatever is asked for by its own free-memory rule, which is what holds a peer node to about 18."""
-    workers, cpus = INGEST_SIDECAR_ARGS_BY_GPUS[int(gpus_per_node)]
+    whatever is asked for by its own free-memory rule, which is what holds a peer node to about 18.
+
+    A job that sets `"ingest_sidecar": false` runs without one. The sidecar earns its place by using cores training
+    leaves idle, but its bursts land on the trainer's tail rather than its median: every rank of a synchronous step
+    waits for the slowest, so one node's stall is the whole step's stall, and the chance that some node is stalling
+    grows with the node count. A run whose own throughput is worth more than the ingestion it displaces says so
+    here, per job, rather than by stopping a fleet other jobs share."""
+    if not bool(spec.get("ingest_sidecar", True)):
+        return None
+    workers, cpus = INGEST_SIDECAR_ARGS_BY_GPUS[int(spec.get("gpus_per_node", 8))]
     return (INGEST_SIDECAR_LEAD_WORKERS if int(node_rank) == 0 else workers, cpus)
 
 
@@ -807,9 +815,12 @@ def main() -> int:
         return run_milestone_eval(hub, spec)
     node = NodeContext(hub, spec)
     log(f"node {node.node_rank}/{node.nnodes} ({socket.gethostname()}) booting run_dir={node.spec['run_dir']}")
-    sidecar_args = ingest_sidecar_args(int(spec.get("gpus_per_node", 8)), node.node_rank)
-    start_ingest_sidecar(hub, os.environ["INFOSD_JOB_NAME"], sidecar_args,
-                         node.out_dir / "logs" / f"node{node.node_rank}_ingest_sidecar.jsonl")
+    sidecar_args = ingest_sidecar_args(spec, node.node_rank)
+    if sidecar_args is None:
+        log("ingestion sidecar: off by launch spec, this job keeps its cores for training")
+    else:
+        start_ingest_sidecar(hub, os.environ["INFOSD_JOB_NAME"], sidecar_args,
+                             node.out_dir / "logs" / f"node{node.node_rank}_ingest_sidecar.jsonl")
     try:
         node.stage()
         driver_rel = node.spec.get("driver")

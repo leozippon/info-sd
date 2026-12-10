@@ -233,10 +233,18 @@ def test_milestone_checkpoint_is_uploaded_once_and_verified_by_digest(tmp_path: 
 
 def test_ingest_sidecar_asks_for_fewer_workers_on_the_node_that_holds_the_checkpoints() -> None:
     # Node 0 shares its /dev/shm with the run's checkpoints, so it asks for 8 where a peer asks for the full 20
-    assert boot_flagship.ingest_sidecar_args(8, 0) == ("8", "16-95")
-    assert boot_flagship.ingest_sidecar_args(8, 1) == ("20", "16-95")
-    assert boot_flagship.ingest_sidecar_args(8, 6) == ("20", "16-95")
-    assert boot_flagship.ingest_sidecar_args(4, 0) == ("8", "16-47")
+    assert boot_flagship.ingest_sidecar_args({"gpus_per_node": 8}, 0) == ("8", "16-95")
+    assert boot_flagship.ingest_sidecar_args({"gpus_per_node": 8}, 1) == ("20", "16-95")
+    assert boot_flagship.ingest_sidecar_args({"gpus_per_node": 8}, 6) == ("20", "16-95")
+    assert boot_flagship.ingest_sidecar_args({"gpus_per_node": 4}, 0) == ("8", "16-47")
+    assert boot_flagship.ingest_sidecar_args({}, 3) == ("20", "16-95")  # eight GPUs per node by default
+
+
+def test_a_job_that_keeps_its_cores_for_training_asks_for_no_ingestion_sidecar() -> None:
+    # The flagship trades the sidecar's ingestion for its own step-time tail, and says so per job in its launch spec
+    for rank in (0, 1, 6):
+        assert boot_flagship.ingest_sidecar_args({"gpus_per_node": 8, "ingest_sidecar": False}, rank) is None
+    assert boot_flagship.ingest_sidecar_args({"gpus_per_node": 8, "ingest_sidecar": True}, 1) == ("20", "16-95")
 
 
 def test_ingest_sidecar_gets_its_arguments_and_the_telemetry_counts_its_workers(tmp_path: Path) -> None:
