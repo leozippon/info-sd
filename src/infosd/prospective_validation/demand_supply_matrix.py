@@ -730,6 +730,37 @@ def build_prospective_model(
     )
 
 
+def build_prospective_config_model(
+    config_id: str,
+    scale_id: str | int | float,
+    *,
+    target_p_total: int,
+    max_seq_len: int,
+    device: torch.device,
+    bpe_vocab_size: int = DEFAULT_BPE_VOCAB_SIZE,
+) -> tuple[ProspectiveSequenceModel, NextGenArchitectureSpec, dict[str, Any]]:
+    """The one constructor of a configuration's model: `(model on device, arch_spec, arch_meta)`.
+
+    Natural-data runs and the random-data supply calibration both build through it, so a configuration's
+    supply is measured on the architecture that trains on natural data. Only `max_seq_len` (no parameters)
+    follows the data.
+    """
+    arch_spec, vocab_kwargs, arch_meta = solve_prospective_config_architecture(
+        config_id,
+        scale_id,
+        target_p_total=target_p_total,
+        bpe_vocab_size=bpe_vocab_size,
+    )
+    model = build_prospective_model(
+        arch_spec,
+        vocab_kwargs,
+        objective="mlm_15",
+        max_seq_len=max_seq_len,
+        gradient_checkpointing=device.type == "cuda" and int(arch_meta["n_params_active_core"]) >= 100_000_000,
+    ).to(device=device)
+    return model, arch_spec, arch_meta
+
+
 def count_prospective_parameters(model: nn.Module) -> dict[str, int]:
     """Compute exact parameter breakdown across active core, sparse Engram, and static lexical/embedding tables."""
     unwrapped: Any = model
@@ -793,7 +824,6 @@ def solve_prospective_config_architecture(
     target_p_total: int | None = None,
     bpe_vocab_size: int = DEFAULT_BPE_VOCAB_SIZE,
     target_bpe_static_fraction: float = 0.42,
-    engram_orders_override: tuple[int, ...] | None = None,
 ) -> tuple[NextGenArchitectureSpec, dict[str, int], dict[str, Any]]:
     """Deterministically solve `(NextGenArchitectureSpec, vocab_kwargs, arch_meta)` at iso-`P_total`.
 
@@ -817,7 +847,6 @@ def solve_prospective_config_architecture(
     v_out = int(bpe_vocab_size) if use_bpe else int(VOCAB_AA)
     v_in = (v_out + 3) if use_bpe else int(INPUT_VOCAB_SIZE)
 
-    eff_orders = tuple(int(k) for k in engram_orders_override) if engram_orders_override is not None else DEFAULT_ENGRAM_ORDERS
     if use_engram:
         if target_tot >= 180_000:
             d_mem = int(DEFAULT_ENGRAM_D_MEM)
@@ -825,10 +854,8 @@ def solve_prospective_config_architecture(
             d_mem = 64
         else:
             d_mem = 48
-        n_eng_heads = DEFAULT_ENGRAM_HEADS if d_mem >= len(eff_orders) * DEFAULT_ENGRAM_HEADS else 2
     else:
         d_mem = int(DEFAULT_ENGRAM_D_MEM)
-        n_eng_heads = int(DEFAULT_ENGRAM_HEADS)
 
     width_candidates: tuple[tuple[int, int], ...] = (
         (12, 2),
@@ -975,9 +1002,8 @@ def solve_prospective_config_architecture(
         tuned_mult = round(float(desired_table_params) / float(max(1, p_core_scale_ref)), 6)
         engram_cfg = EngramConfig(
             enabled=True,
-            orders=eff_orders,
-            include_6mer=(6 in eff_orders),
-            n_heads=n_eng_heads,
+            orders=DEFAULT_ENGRAM_ORDERS,
+            n_heads=DEFAULT_ENGRAM_HEADS,
             d_mem=d_mem,
             table_multiplier=max(0.25, tuned_mult),
             inject_layers=inj_layers,
@@ -3295,28 +3321,20 @@ def execute_prospective_run(
         all_tr_seqs = [train_aa_store.get_sequence(i) for i in range(train_aa_store.n_sequences)]
         subword_train_store = SubwordSequenceStore.from_sequences(all_tr_seqs, tokenizer)
 
-    arch_spec, vocab_kwargs, arch_meta = solve_prospective_config_architecture(
-        run_spec.config_id,
-        run_spec.scale_id,
-        target_p_total=run_spec.target_p_total,
-        bpe_vocab_size=tokenizer.output_vocab_size if tokenizer is not None else run_spec.bpe_vocab_size,
-    )
-
     torch.manual_seed(int(run_spec.seed))
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(int(run_spec.seed))
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    eff_max_len = max(int(run_spec.max_seq_len), int(train_aa_store.lengths.max()) + 16)
-    use_grad_ckpt = ctx.device.type == "cuda" and int(arch_meta["n_params_active_core"]) >= 100_000_000
-    backbone = build_prospective_model(
-        arch_spec,
-        vocab_kwargs,
-        objective="mlm_15",
-        max_seq_len=eff_max_len,
-        gradient_checkpointing=use_grad_ckpt,
-    ).to(device=ctx.device)
+    backbone, arch_spec, arch_meta = build_prospective_config_model(
+        run_spec.config_id,
+        run_spec.scale_id,
+        target_p_total=run_spec.target_p_total,
+        max_seq_len=max(int(run_spec.max_seq_len), int(train_aa_store.lengths.max()) + 16),
+        device=ctx.device,
+        bpe_vocab_size=tokenizer.output_vocab_size if tokenizer is not None else run_spec.bpe_vocab_size,
+    )
     param_counts = count_prospective_parameters(backbone)
 
     micro_bs = max(1, int(run_spec.batch_size))
@@ -4113,14 +4131,6 @@ def calibrate_pure_random_supply(
     grid = _trajectory_epoch_grid(epochs, trajectory_points)
     grid_set = set(grid)
 
-    # Keep Engram k-mer orders in the collided regime (20^k <= D_rand / 6):
-    # resolves to canonical (3, 4, 5) for all pools D_rand >= 20M (including production 300M),
-    # while preventing primary-key hash-table cheating on tiny unit-test micro-pools.
-    collided_orders = tuple(
-        int(k) for k in DEFAULT_ENGRAM_ORDERS if (VOCAB_AA ** int(k)) <= max(1, d_rand_realized // 6)
-    )
-    eff_engram_orders: tuple[int, ...] = collided_orders if collided_orders else (2,)
-
     # Fixed slice of the training pool and an independent held-out random pool with identical lengths
     n_eval_seq = min(int(rand_aa_store.n_sequences), int(eval_max_sequences))
     eval_end_off = int(rand_aa_store.offsets[n_eval_seq])
@@ -4204,26 +4214,18 @@ def calibrate_pure_random_supply(
             all_r_seqs = [rand_aa_store.get_sequence(i) for i in range(rand_aa_store.n_sequences)]
             rand_sub_store = SubwordSequenceStore.from_sequences(all_r_seqs, rand_tokenizer)
 
-        arch_spec, vocab_kwargs, arch_meta = solve_prospective_config_architecture(
-            cid,
-            canon_scale,
-            target_p_total=nominal_p,
-            bpe_vocab_size=rand_tokenizer.output_vocab_size if rand_tokenizer is not None else bpe_vocab_size,
-            engram_orders_override=eff_engram_orders if cid == CONFIG_B_ID else None,
-        )
-
         torch.manual_seed(int(seed))
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(int(seed))
 
-        use_rand_grad_ckpt = ctx.device.type == "cuda" and int(arch_meta["n_params_active_core"]) >= 100_000_000
-        model = build_prospective_model(
-            arch_spec,
-            vocab_kwargs,
-            objective="mlm_15",
+        model, arch_spec, arch_meta = build_prospective_config_model(
+            cid,
+            canon_scale,
+            target_p_total=nominal_p,
             max_seq_len=max(32, int(seq_len) + 16),
-            gradient_checkpointing=use_rand_grad_ckpt,
-        ).to(device=ctx.device)
+            device=ctx.device,
+            bpe_vocab_size=rand_tokenizer.output_vocab_size if rand_tokenizer is not None else bpe_vocab_size,
+        )
         p_counts = count_prospective_parameters(model)
 
         mbs = max(1, min(int(batch_size), max(1, int(rand_aa_store.n_sequences) // max(1, ctx.world_size))))
@@ -6380,6 +6382,7 @@ __all__ = [
     "bootstrap_threshold_capacities",
     "build_exp1_controlled_bundles",
     "build_fixed_d_demand_bundles",
+    "build_prospective_config_model",
     "build_prospective_model",
     "calibrate_pure_random_supply",
     "calibrate_random_supply",

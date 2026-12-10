@@ -12,6 +12,7 @@ import torch
 
 from scripts.prospective_validation.run_prospective_demand_supply import main as cli_main
 from src.infosd.architectures.spec import AA20, LOG2_20
+from src.infosd.prospective_validation import demand_supply_matrix as dsm
 from src.infosd.prospective_validation.demand_supply_matrix import (
     BUNDLE_SCHEMA,
     CONFIG_A_ID,
@@ -28,6 +29,7 @@ from src.infosd.prospective_validation.demand_supply_matrix import (
     atomic_write_canonical_infosd_json,
     build_fixed_d_demand_bundles,
     build_prospective_model,
+    calibrate_pure_random_supply,
     canonicalize_experiment_name,
     canonicalize_prospective_phase,
     compute_bpe_single_residue_20aa_logprobs,
@@ -242,11 +244,8 @@ def test_iso_p_total_architecture_solver_across_configs_and_scales() -> None:
     """Verify Config A (V=20), Config B (2x Engram), and Config C (bpe4096) match P_total cleanly."""
     for tier in ("27k", "0.4m", "8m", "20m", "50m", "125m", "300m"):
         bpe_v = 768 if tier == "27k" else 4096
-        eng_ord = (2,) if tier == "27k" else None
         spec_a, vkw_a, meta_a = solve_prospective_config_architecture(CONFIG_A_ID, tier)
-        spec_b, vkw_b, meta_b = solve_prospective_config_architecture(
-            CONFIG_B_ID, tier, engram_orders_override=eng_ord
-        )
+        spec_b, vkw_b, meta_b = solve_prospective_config_architecture(CONFIG_B_ID, tier)
         spec_c, vkw_c, meta_c = solve_prospective_config_architecture(
             CONFIG_C_MLM40_ID, tier, bpe_vocab_size=bpe_v
         )
@@ -480,6 +479,101 @@ def test_unified_15pct_single_residue_aa20_readout_and_true_token_trainer(tmp_pa
     assert rec_c["realized_tokens_seen"] == 4_800
     assert ckpt_file.is_file()
     assert (out_run_dir / "live" / "micro_cfgc_m4" / "live.json").is_file()
+
+
+def test_config_b_supply_is_calibrated_on_its_natural_data_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Natural-data runs and the random-data calibration build Config B through one constructor, identically."""
+    built: list[dict[str, Any]] = []
+    direct_builds = {"n": 0}
+    real_constructor, real_build = dsm.build_prospective_config_model, dsm.build_prospective_model
+
+    def _constructor_spy(config_id: str, scale_id: Any, **kw: Any) -> Any:
+        model, arch_spec, arch_meta = real_constructor(config_id, scale_id, **kw)
+        shapes = {name: tuple(p.shape) for name, p in model.named_parameters()}
+        built.append({"config_id": config_id, "target_p_total": kw["target_p_total"], "arch_spec": arch_spec, "shapes": shapes})
+        return model, arch_spec, arch_meta
+
+    def _build_spy(*args: Any, **kw: Any) -> Any:
+        direct_builds["n"] += 1
+        return real_build(*args, **kw)
+
+    monkeypatch.setattr(dsm, "build_prospective_config_model", _constructor_spy)
+    monkeypatch.setattr(dsm, "build_prospective_model", _build_spy)
+
+    bundle_dir = tmp_path / "micro_bundle"
+    build_fixed_d_demand_bundles(
+        bundle_dir,
+        source_bundle_dir=_synthesize_source_bundle(tmp_path, seed=20261211),
+        target_d_tokens=10_000,
+        calibration_m_tiers=(4, 6, 8),
+        blind_m_tiers=(10, 12),
+        token_abs_tol=140,
+        n_length_bins=4,
+        min_len=50,
+        max_len=160,
+        n_unseen_fold_eval=8,
+        n_unseen_homolog_eval=8,
+        n_train_eval=8,
+        seed=20261211,
+    )
+    run_dir = tmp_path / "natural"
+    frozen_sha = atomic_write_canonical_infosd_json(
+        run_dir / "frozen_supply_predictions.json", {"schema": FROZEN_SUPPLY_PREDICTION_SCHEMA}
+    )
+    natural_rec = execute_prospective_run(
+        ProspectiveRunSpec(
+            run_id="micro_config_b_m4",
+            experiment=EXPERIMENT_SUPPLY_COLLAPSE,
+            phase=PHASE_BLIND,
+            config_id=CONFIG_B_ID,
+            scale_id="90k",
+            target_p_total=90_000,
+            m_superfamilies=4,
+            target_d_tokens=1_200,
+            epochs=1,
+            target_realized_tokens=1_200,
+            seed=20261209,
+            max_seq_len=192,
+            batch_size=4,
+            precision="fp32",
+            eval_draws=1,
+            eval_max_sequences=4,
+            frozen_prediction_rel_path="frozen_supply_predictions.json",
+        ),
+        run_dir,
+        bundle=ProspectiveNaturalBundle(bundle_dir),
+        allow_phase=PHASE_BLIND,
+        frozen_prediction_sha256=frozen_sha,
+        code_root=run_dir,
+        device="cpu",
+    )
+    random_rec = calibrate_pure_random_supply(
+        tmp_path / "random",
+        configs=(CONFIG_B_ID,),
+        calibration_scale_id=90_000,
+        d_rand_master_tokens=1_536,
+        scale_pool_with_p=False,
+        epochs=10,
+        seq_len=16,
+        batch_size=32,
+        optimizer_name="adamw",
+        peak_lr_override=5.0e-3,
+        precision="fp32",
+        eval_max_sequences=24,
+        eval_draws=1,
+        device="cpu",
+        trajectory_points=2,
+    )["configs"][CONFIG_B_ID]
+
+    natural, random = built
+    assert direct_builds["n"] == 2  # neither path builds a model outside the constructor
+    assert natural["config_id"] == random["config_id"] == CONFIG_B_ID
+    assert natural["arch_spec"] == random["arch_spec"] and natural["shapes"] == random["shapes"]
+    assert natural["arch_spec"].engram.orders == (3, 4, 5)
+    assert natural_rec["parameter_counts"] == random_rec["parameter_counts"]
+    assert natural_rec["architecture_meta"] == random_rec["architecture_meta"]
+    with pytest.raises(TypeError, match="engram_orders_override"):
+        solve_prospective_config_architecture(CONFIG_B_ID, "90k", engram_orders_override=(3, 4))  # type: ignore[call-arg]
 
 
 def test_inflight_legacy_exp1_and_exp2_backward_compatibility(tmp_path: Path) -> None:
