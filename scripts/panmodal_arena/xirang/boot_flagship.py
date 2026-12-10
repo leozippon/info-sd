@@ -77,6 +77,7 @@ RELAY_PORT = 18779
 INGEST_SIDECAR_REL = "scripts/xirang_jobs/megacorpus_ingest_sidecar_boot.sh"
 INGEST_SIDECAR_ARGS = ("20", "16-95")
 INGEST_SIDECAR_FETCH_LIMIT_SEC = 30.0
+INGEST_SIDECAR_RETRY_SEC = 1800.0
 LOOP_INTERVAL_SEC = 30.0
 # Node 0 and its peers wait up to RELAY_WAIT_SEC for each other (an epoch's staging included), polling every
 # RELAY_POLL_SEC; node 0 keeps its relay up for STOP_NOTICE_SEC after ending the job so that every peer learns of it
@@ -147,28 +148,46 @@ class Hub:
                 raise RuntimeError(f"upload of {rel} returned HTTP {resp.status}")
 
 
-def start_ingest_sidecar(hub: Hub, job_name: str) -> None:
+def start_ingest_sidecar(hub: Hub, job_name: str, record_path: Path) -> None:
     """Best-effort MegaCorpus ingestion sidecar on the cores training leaves idle; it never delays or fails the job.
 
     The sidecar launcher is fetched from the hub and started detached in its own directory with every stream on
     /dev/null. This call returns within `INGEST_SIDECAR_FETCH_LIMIT_SEC` whatever happens: a missing file, a failed
-    or slow fetch and the launcher's exit status change nothing for training."""
+    or slow fetch and the launcher's exit status change nothing for training. A hub too busy to serve the launcher
+    at boot is asked again in the background for `INGEST_SIDECAR_RETRY_SEC`. Each attempt's outcome is appended to
+    `record_path`, which is synced with the node's logs: it is the only trace of whether this node started one."""
+
+    def record(event: str, **detail: object) -> None:
+        log(f"ingestion sidecar: {event} {detail or ''}")
+        line = {"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": event, **detail}
+        with record_path.open("a") as fh:
+            fh.write(json.dumps(line) + "\n")
 
     def fetch_and_start() -> None:
-        try:
-            body = hub.read_bytes(INGEST_SIDECAR_REL, timeout=INGEST_SIDECAR_FETCH_LIMIT_SEC)
-            if body is None:
-                log("ingestion sidecar launcher not on the hub; training without it")
+        give_up = time.monotonic() + INGEST_SIDECAR_RETRY_SEC
+        while True:
+            try:
+                body = hub.read_bytes(INGEST_SIDECAR_REL, timeout=INGEST_SIDECAR_FETCH_LIMIT_SEC)
+                if body is None:
+                    record("launcher_not_on_hub")
+                    return
+                work = Path(tempfile.mkdtemp(prefix="infosd_sidecar.", dir="/tmp"))
+                (work / "boot.sh").write_bytes(body)
+                subprocess.Popen(
+                    ["bash", "boot.sh", *INGEST_SIDECAR_ARGS, job_name], cwd=work,
+                    env={**os.environ, "TMPDIR": str(work)}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+                record("launcher_started", args=list(INGEST_SIDECAR_ARGS))
                 return
-            work = Path(tempfile.mkdtemp(prefix="infosd_sidecar.", dir="/tmp"))
-            (work / "boot.sh").write_bytes(body)
-            subprocess.Popen(
-                ["bash", "boot.sh", *INGEST_SIDECAR_ARGS, job_name], cwd=work, env={**os.environ, "TMPDIR": str(work)},
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-            )
-            log(f"ingestion sidecar started ({' '.join(INGEST_SIDECAR_ARGS)})")
-        except Exception as exc:  # noqa: BLE001 - nothing the sidecar does may reach training
-            log(f"ingestion sidecar unavailable ({type(exc).__name__}); training without it")
+            except Exception as exc:  # noqa: BLE001 - nothing the sidecar does may reach training
+                try:
+                    record("launcher_start_failed", error=type(exc).__name__)
+                except OSError:
+                    return
+                if time.monotonic() >= give_up:
+                    return
+                time.sleep(INGEST_SIDECAR_FETCH_LIMIT_SEC)
 
     starter = threading.Thread(target=fetch_and_start, name="ingest_sidecar", daemon=True)
     starter.start()
@@ -763,7 +782,8 @@ def main() -> int:
         return run_milestone_eval(hub, spec)
     node = NodeContext(hub, spec)
     log(f"node {node.node_rank}/{node.nnodes} ({socket.gethostname()}) booting run_dir={node.spec['run_dir']}")
-    start_ingest_sidecar(hub, os.environ["INFOSD_JOB_NAME"])
+    start_ingest_sidecar(hub, os.environ["INFOSD_JOB_NAME"],
+                         node.out_dir / "logs" / f"node{node.node_rank}_ingest_sidecar.jsonl")
     try:
         node.stage()
         driver_rel = node.spec.get("driver")

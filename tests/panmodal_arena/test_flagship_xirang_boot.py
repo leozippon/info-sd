@@ -237,14 +237,26 @@ def test_ingest_sidecar_gets_worker_count_cpu_list_and_job_name(tmp_path: Path) 
             assert rel == boot_flagship.INGEST_SIDECAR_REL and timeout == boot_flagship.INGEST_SIDECAR_FETCH_LIMIT_SEC
             return f'echo "$@" > {received}.part && mv {received}.part {received}\n'.encode()
 
-    boot_flagship.start_ingest_sidecar(_Hub(), "infosd-capacity-pilot-base")
+    record = tmp_path / "node0_ingest_sidecar.jsonl"
+    boot_flagship.start_ingest_sidecar(_Hub(), "infosd-capacity-pilot-base", record)
     deadline = time.monotonic() + 10.0
     while not received.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     assert received.read_text().split() == [*boot_flagship.INGEST_SIDECAR_ARGS, "infosd-capacity-pilot-base"]
+    assert [json.loads(line)["event"] for line in record.read_text().splitlines()] == ["launcher_started"]
 
 
-def test_ingest_sidecar_never_fails_or_delays_the_boot(monkeypatch) -> None:
+def _sidecar_events(record: Path, wait_for: str) -> list[str]:
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        events = [json.loads(line)["event"] for line in record.read_text().splitlines()] if record.exists() else []
+        if wait_for in events:
+            return events
+        time.sleep(0.05)
+    raise AssertionError(f"no {wait_for!r} in {record.name}")
+
+
+def test_ingest_sidecar_never_fails_or_delays_the_boot_and_retries_a_busy_hub(tmp_path: Path, monkeypatch) -> None:
     class _Missing:
         def read_bytes(self, rel: str, timeout: float = 60.0) -> None:
             return None
@@ -258,11 +270,29 @@ def test_ingest_sidecar_never_fails_or_delays_the_boot(monkeypatch) -> None:
             time.sleep(5.0)
             return b"exit 1\n"
 
+    class _BusyAtBoot:
+        calls = 0
+
+        def read_bytes(self, rel: str, timeout: float = 60.0) -> bytes:
+            self.calls += 1
+            if self.calls < 3:
+                raise TimeoutError("timed out")
+            return b"exit 0\n"
+
     monkeypatch.setattr(boot_flagship, "INGEST_SIDECAR_FETCH_LIMIT_SEC", 0.2)
+    monkeypatch.setattr(boot_flagship, "INGEST_SIDECAR_RETRY_SEC", 0.5)
+    hubs = {"missing": _Missing(), "broken": _Broken(), "hanging": _Hanging(), "busy": _BusyAtBoot()}
     t0 = time.monotonic()
-    for hub in (_Missing(), _Broken(), _Hanging()):
-        boot_flagship.start_ingest_sidecar(hub, "infosd-flagship-shakedown")
+    for name, hub in hubs.items():
+        boot_flagship.start_ingest_sidecar(hub, "infosd-flagship-shakedown", tmp_path / f"{name}.jsonl")
     assert time.monotonic() - t0 < 2.0
+    assert _sidecar_events(tmp_path / "missing.jsonl", "launcher_not_on_hub") == ["launcher_not_on_hub"]
+    assert _sidecar_events(tmp_path / "busy.jsonl", "launcher_started") == [
+        "launcher_start_failed", "launcher_start_failed", "launcher_started",
+    ]
+    time.sleep(1.2)  # past the retry window: a hub that stays unreachable is given up, with every attempt on record
+    broken = [json.loads(line) for line in (tmp_path / "broken.jsonl").read_text().splitlines()]
+    assert 2 <= len(broken) <= 5 and {(r["event"], r["error"]) for r in broken} == {("launcher_start_failed", "OSError")}
 
 
 def test_both_nodes_advance_on_the_boundary_file_only(tmp_path: Path, monkeypatch, epoch_loop) -> None:
