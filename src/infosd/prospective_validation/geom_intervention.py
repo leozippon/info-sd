@@ -1232,8 +1232,6 @@ def prepare_exp3_arms(
             ok = msk & np.isfinite(crd).all(axis=(1, 2))
             if int(ok.sum()) < max(8, int(0.80 * ln)):
                 continue
-            if not audit_ncaco_bond_geometry(crd, msk)["valid_physical_geometry"]:
-                continue
             z1 = np.asarray(sh3.z1_3di[s0:s1], dtype=np.uint8)
             eff_fid = fid if fid > 0 else _derive_dark_3di_cluster_id(z1)
             seen_3d_b32.add(b32)
