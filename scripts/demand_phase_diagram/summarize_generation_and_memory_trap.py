@@ -2015,7 +2015,7 @@ def summarize_evolutionary_memory_trap_3way(
         for mid in STAGE2_LARGE_650M_IDS
         if mid in raw_by_model
     ]
-    open_exp42_rows = [
+    open_phase_space_rows = [
         _extract_model_stratum_row(mid, model_metas[mid], raw_by_model[mid])
         for mid in OPEN_EXP42_MODELS
         if mid in raw_by_model
@@ -2185,7 +2185,7 @@ def summarize_evolutionary_memory_trap_3way(
                 "scale_150m": s2lg_150m_rows,
                 "scale_650m": s2lg_650m_rows,
             },
-            "open_exp42_models": open_exp42_rows,
+            "open_exp42_models": open_phase_space_rows,
             "delta_cal_vs_fwl_partial_rho": delta_cal_vs_fwl,
         },
         "by_model": by_model_compact,

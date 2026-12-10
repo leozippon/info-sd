@@ -653,7 +653,7 @@ def sample_controlled_family_continuation_and_infilling(
 # --------------------------------------------------------------------------- #
 
 
-def load_exp42_family_pool_records(
+def load_phase_space_family_pool_records(
     *,
     repo_root: Path,
     models: Sequence[str] | None = None,
@@ -1384,10 +1384,10 @@ def run_memory_trap_pipeline(
     repo_root: Path,
     out_dir: Path,
     controlled_checkpoints: Sequence[Path] = (),
-    include_exp42_pools: bool = True,
-    exp42_models: Sequence[str] | None = ("progen2-medium", "protgpt2", "progen3-112m-bfloat16", "progen3-3b-bfloat16"),
-    exp42_arms: Sequence[str] = ("N", "Pr", "Pr_strong", "C"),
-    exp42_max_per_cell: int | None = 50,
+    include_phase_space_pools: bool = True,
+    phase_space_models: Sequence[str] | None = ("progen2-medium", "protgpt2", "progen3-112m-bfloat16", "progen3-3b-bfloat16"),
+    phase_space_arms: Sequence[str] = ("N", "Pr", "Pr_strong", "C"),
+    phase_space_max_per_cell: int | None = 50,
     domains: Sequence[str] = SEALED_8_DOMAINS,
     n_per_stratum_target: int = 12,
     keep_fractions: Sequence[float] = (0.80, 0.50, 0.25, 0.05),
@@ -1422,13 +1422,13 @@ def run_memory_trap_pipeline(
 
     if all_candidates is None:
         built: list[dict[str, Any]] = []
-        if include_exp42_pools:
-            raw_exp42 = load_exp42_family_pool_records(
+        if include_phase_space_pools:
+            raw_phase_space = load_phase_space_family_pool_records(
                 repo_root=repo_root,
-                models=exp42_models,
-                arms=exp42_arms,
+                models=phase_space_models,
+                arms=phase_space_arms,
                 domains=domains,
-                max_per_cell=exp42_max_per_cell,
+                max_per_cell=phase_space_max_per_cell,
             )
             # If controlled checkpoints are provided and raw records lack PLM likelihood, score with first checkpoint
             first_ckpt = (
@@ -1436,8 +1436,8 @@ def run_memory_trap_pipeline(
                 if controlled_checkpoints
                 else None
             )
-            need_score = [r for r in raw_exp42 if r.get("plm_loglik_bits_per_res") is None]
-            has_score = [r for r in raw_exp42 if r.get("plm_loglik_bits_per_res") is not None]
+            need_score = [r for r in raw_phase_space if r.get("plm_loglik_bits_per_res") is None]
+            has_score = [r for r in raw_phase_space if r.get("plm_loglik_bits_per_res") is not None]
             if has_score:
                 built.extend(
                     enrich_memory_trap_candidates(

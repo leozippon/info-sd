@@ -74,18 +74,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--glob", type=str, default="*.pt")
 
     p.add_argument(
-        "--skip-exp42-pools",
+        "--skip-phase-space-pools",
         action="store_true",
         help="Evaluate only controlled checkpoint family pools without Exp 4.2 pools.",
     )
     p.add_argument(
-        "--exp42-models",
+        "--phase-space-models",
         type=str,
         default="progen2-medium,protgpt2,progen3-112m-bfloat16,progen3-3b-bfloat16",
         help="Comma-separated Experiment 4.2 models to include ('all' for all available).",
     )
-    p.add_argument("--exp42-arms", type=str, default="N,Pr,Pr_strong,C")
-    p.add_argument("--exp42-max-per-cell", type=int, default=50, help="Max candidates per (model, domain, arm); 0=all.")
+    p.add_argument("--phase-space-arms", type=str, default="N,Pr,Pr_strong,C")
+    p.add_argument("--phase-space-max-per-cell", type=int, default=50, help="Max candidates per (model, domain, arm); 0=all.")
     p.add_argument("--domains", type=str, default=",".join(SEALED_8_DOMAINS))
     p.add_argument("--n-per-stratum-target", type=int, default=12)
     p.add_argument("--keep-fractions", type=str, default="0.80,0.50,0.25,0.05")
@@ -181,12 +181,12 @@ def _build_common_worker_flags(args: argparse.Namespace) -> list[str]:
     flags = [
         "--assets-root",
         str(args.assets_root),
-        "--exp42-models",
-        str(args.exp42_models),
-        "--exp42-arms",
-        str(args.exp42_arms),
-        "--exp42-max-per-cell",
-        str(args.exp42_max_per_cell),
+        "--phase-space-models",
+        str(args.phase_space_models),
+        "--phase-space-arms",
+        str(args.phase_space_arms),
+        "--phase-space-max-per-cell",
+        str(args.phase_space_max_per_cell),
         "--domains",
         str(args.domains),
         "--n-per-stratum-target",
@@ -235,13 +235,13 @@ def main(argv: list[str] | None = None) -> int:
     ckpts = _discover_checkpoints(args)
     domains = tuple(d.strip() for d in args.domains.split(",") if d.strip())
     keep_fracs = tuple(float(x.strip()) for x in args.keep_fractions.split(",") if x.strip())
-    exp42_arms = tuple(a.strip() for a in args.exp42_arms.split(",") if a.strip())
-    exp42_models = (
+    phase_space_arms = tuple(a.strip() for a in args.phase_space_arms.split(",") if a.strip())
+    phase_space_models = (
         None
-        if args.exp42_models.strip().lower() == "all"
-        else tuple(m.strip() for m in args.exp42_models.split(",") if m.strip())
+        if args.phase_space_models.strip().lower() == "all"
+        else tuple(m.strip() for m in args.phase_space_models.split(",") if m.strip())
     )
-    max_cell = None if int(args.exp42_max_per_cell) <= 0 else int(args.exp42_max_per_cell)
+    max_cell = None if int(args.phase_space_max_per_cell) <= 0 else int(args.phase_space_max_per_cell)
 
     buckets = tuple(int(x.strip()) for x in args.af3_buckets.split(",") if x.strip())
     af3_cfg = AF3RunnerConfig(
@@ -312,8 +312,8 @@ def main(argv: list[str] | None = None) -> int:
                         "--no-multi-gpu",
                         "--shard-work-only",
                     ]
-                    if args.skip_exp42_pools or idx > 0:
-                        cmd.append("--skip-exp42-pools")
+                    if args.skip_phase_space_pools or idx > 0:
+                        cmd.append("--skip-phase-space-pools")
                     return cmd
 
                 run_multi_gpu_job_queue(
@@ -338,10 +338,10 @@ def main(argv: list[str] | None = None) -> int:
                     repo_root=Path(args.assets_root),
                     out_dir=out_dir,
                     controlled_checkpoints=ckpts,
-                    include_exp42_pools=not bool(args.skip_exp42_pools),
-                    exp42_models=exp42_models,
-                    exp42_arms=exp42_arms,
-                    exp42_max_per_cell=max_cell,
+                    include_phase_space_pools=not bool(args.skip_phase_space_pools),
+                    phase_space_models=phase_space_models,
+                    phase_space_arms=phase_space_arms,
+                    phase_space_max_per_cell=max_cell,
                     domains=domains,
                     n_per_stratum_target=args.n_per_stratum_target,
                     keep_fractions=keep_fracs,
@@ -376,8 +376,8 @@ def main(argv: list[str] | None = None) -> int:
                 "--no-multi-gpu",
                 "--shard-work-only",
             ]
-            if args.skip_exp42_pools:
-                cmd.append("--skip-exp42-pools")
+            if args.skip_phase_space_pools:
+                cmd.append("--skip-phase-space-pools")
             if args.execute_af3:
                 cmd.append("--execute-af3")
             return cmd
@@ -394,10 +394,10 @@ def main(argv: list[str] | None = None) -> int:
             repo_root=Path(args.assets_root),
             out_dir=out_dir,
             controlled_checkpoints=ckpts,
-            include_exp42_pools=not bool(args.skip_exp42_pools),
-            exp42_models=exp42_models,
-            exp42_arms=exp42_arms,
-            exp42_max_per_cell=max_cell,
+            include_phase_space_pools=not bool(args.skip_phase_space_pools),
+            phase_space_models=phase_space_models,
+            phase_space_arms=phase_space_arms,
+            phase_space_max_per_cell=max_cell,
             domains=domains,
             n_per_stratum_target=args.n_per_stratum_target,
             keep_fractions=keep_fracs,
@@ -424,10 +424,10 @@ def main(argv: list[str] | None = None) -> int:
         repo_root=Path(args.assets_root),
         out_dir=out_dir,
         controlled_checkpoints=ckpts,
-        include_exp42_pools=not bool(args.skip_exp42_pools),
-        exp42_models=exp42_models,
-        exp42_arms=exp42_arms,
-        exp42_max_per_cell=max_cell,
+        include_phase_space_pools=not bool(args.skip_phase_space_pools),
+        phase_space_models=phase_space_models,
+        phase_space_arms=phase_space_arms,
+        phase_space_max_per_cell=max_cell,
         domains=domains,
         n_per_stratum_target=args.n_per_stratum_target,
         keep_fractions=keep_fracs,

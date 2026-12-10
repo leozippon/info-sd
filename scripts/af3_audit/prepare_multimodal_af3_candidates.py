@@ -324,15 +324,15 @@ def extract_all_main_study_sequences(
             )
 
     # 1c. Unified Exp 4.1 pools (progen3-219m/339m/762m/1b, markov_order4, natural_fragments)
-    exp41_dir = uy / "exp4_1_pools"
-    if exp41_dir.is_dir():
+    generation_evidence_pools_dir = uy / "exp4_1_pools"
+    if generation_evidence_pools_dir.is_dir():
         fold_by_sha_41: dict[str, tuple[float | None, float | None, float | None]] = {}
-        for fp in sorted(exp41_dir.glob("*_esmfold2_*.jsonl")):
+        for fp in sorted(generation_evidence_pools_dir.glob("*_esmfold2_*.jsonl")):
             for doc in _iter_jsonl(fp):
                 seq = str(doc.get("sequence") or "").strip().upper()
                 if seq and is_canonical_aa20(seq):
                     fold_by_sha_41[canonical_seq_sha256(seq)] = _extract_legacy_scores(doc)
-        for fp in sorted(exp41_dir.glob("*_pool_*.jsonl")):
+        for fp in sorted(generation_evidence_pools_dir.glob("*_pool_*.jsonl")):
             model_guess = fp.stem.replace("_pool_800", "")
             for doc in _iter_jsonl(fp):
                 seq = str(doc.get("sequence") or "").strip().upper()
@@ -401,14 +401,14 @@ def extract_all_main_study_sequences(
                 )
 
     # 1e. DPLM-2 / ProteinMPNN / DiMA Exp 4.1 pools (dplm2_mpnn_generation_pools/exp4_1)
-    d41_root = uy / "dplm2_mpnn_generation_pools/exp4_1"
-    if d41_root.is_dir():
-        d41_id_sc, d41_sha_sc = _load_folded_index_by_id_and_sha(d41_root / "folded")
-        for fp in sorted((d41_root / "generated").glob("*.jsonl")):
+    dplm2_generation_evidence_root = uy / "dplm2_mpnn_generation_pools/exp4_1"
+    if dplm2_generation_evidence_root.is_dir():
+        dplm2_generation_evidence_by_id, dplm2_generation_evidence_by_sha = _load_folded_index_by_id_and_sha(dplm2_generation_evidence_root / "folded")
+        for fp in sorted((dplm2_generation_evidence_root / "generated").glob("*.jsonl")):
             for doc in _iter_jsonl(fp):
                 sid = str(doc.get("seq_id") or doc.get("id") or "")
                 sha = str(doc.get("sequence_sha256") or "").strip().lower()
-                plddt, ptm, tm = d41_id_sc.get(sid) or d41_sha_sc.get(sha) or _extract_legacy_scores(doc)
+                plddt, ptm, tm = dplm2_generation_evidence_by_id.get(sid) or dplm2_generation_evidence_by_sha.get(sha) or _extract_legacy_scores(doc)
                 regime = str(doc.get("conditioning_regime") or doc.get("diffusion_mode") or "unconditioned")
                 _add(
                     seq_raw=doc.get("sequence"),
@@ -428,9 +428,9 @@ def extract_all_main_study_sequences(
     # 2. R5–R6 / Exp 4.2 8-Domain Conditioned Generation
     # ------------------------------------------------------------------ #
     # 2a. 22 core PLMs x 8 domains x 5 guidance arms (exp4_2_phase_space/folded)
-    e42_dir = uy / "exp4_2_phase_space/folded"
-    if e42_dir.is_dir():
-        for fp in sorted(e42_dir.rglob("*.jsonl")):
+    phase_space_folded_dir = uy / "exp4_2_phase_space/folded"
+    if phase_space_folded_dir.is_dir():
+        for fp in sorted(phase_space_folded_dir.rglob("*.jsonl")):
             model_dir = fp.parent.name
             for doc in _iter_jsonl(fp):
                 plddt, ptm, tm = _extract_legacy_scores(doc)
@@ -451,9 +451,9 @@ def extract_all_main_study_sequences(
                 )
 
     # 2b. DPLM-2 / ProteinMPNN / DiMA Exp 4.2 pools (dplm2_mpnn_generation_pools/exp4_2/folded)
-    d42_dir = uy / "dplm2_mpnn_generation_pools/exp4_2/folded"
-    if d42_dir.is_dir():
-        for fp in sorted(d42_dir.glob("*.jsonl")):
+    dplm2_phase_space_dir = uy / "dplm2_mpnn_generation_pools/exp4_2/folded"
+    if dplm2_phase_space_dir.is_dir():
+        for fp in sorted(dplm2_phase_space_dir.glob("*.jsonl")):
             for doc in _iter_jsonl(fp):
                 plddt, ptm, tm = _extract_legacy_scores(doc)
                 dom = str(doc.get("domain") or "")
