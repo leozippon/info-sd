@@ -1297,7 +1297,7 @@ def build_paired_3d_panel(
         # 4. Fallback: if fold_denovo=False and no cached de novo PDBs exist, optionally populate
         # secondary natural MegaScale backbones from wt_backbones_3d so 3D panel stays non-empty.
         if not denovo_candidates and not fold_denovo:
-            wb_dir = data_root / "results/extensions/unified_yardstick_20261124/wt_backbones_3d"
+            wb_dir = data_root / "results/open_model_audit/representation_vs_head/unified_yardstick/wt_backbones_3d"
             wb_manifest_p = wb_dir / "manifest.json"
             if wb_manifest_p.is_file():
                 wb = json.loads(wb_manifest_p.read_text(encoding="utf-8"))

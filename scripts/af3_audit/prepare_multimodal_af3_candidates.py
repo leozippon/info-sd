@@ -276,7 +276,7 @@ def extract_all_main_study_sequences(
             }
         )
 
-    uy = repo_root / "results/extensions/unified_yardstick_20261124"
+    uy = repo_root / "results/open_model_audit/representation_vs_head/unified_yardstick"
 
     # ------------------------------------------------------------------ #
     # 1. R5 / Exp 4.1 Unconditional Generation (84-model main study)
@@ -994,11 +994,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Inventory, deduplicate, and shard all R1-R3 & R5-R6 main-study sequences for AF3."
     )
-    p.add_argument("--repo-root", type=Path, default=Path("/Data/lzp/plm-capability-boundaries"))
+    p.add_argument("--repo-root", type=Path, default=REPO_ROOT)
     p.add_argument(
         "--out-dir",
         type=Path,
-        default=Path("/Data/lzp/plm-capability-boundaries/results/open_model_audit/af3_circularity_audit"),
+        default=REPO_ROOT / "results/open_model_audit/af3_circularity_audit",
     )
     p.add_argument("--num-shards", type=int, default=64)
     p.add_argument("--min-len", type=int, default=MIN_VALID_LEN)

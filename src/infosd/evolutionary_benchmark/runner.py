@@ -846,7 +846,7 @@ def _extract_2_1_plm_baselines(repo_root: Path) -> dict[str, Any]:
     out: dict[str, Any] = {"p2_m4096_8m": {}, "stage2_large_25m": {}, "p2_uniref50_240m": {}}
 
     # 1. p2_m4096 summary (8M across M64..M4096)
-    m4096_path = repo_root / "results/extensions/supply_demand_phase2_20261128/family_diversity_m4096_summary.json"
+    m4096_path = repo_root / "results/demand_and_phase_transitions/phase_diagram_63/campaign_summaries/family_diversity_m4096_summary.json"
     if m4096_path.is_file():
         doc = load_infosd_json(m4096_path)
         for run in doc.get("runs") or []:

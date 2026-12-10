@@ -639,9 +639,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--results-out-json",
         type=Path,
-        default=Path(
-            "/Data/lzp/plm-capability-boundaries/results/extensions/supply_demand_phase2_20261128/explicit_evolutionary_benchmark_summary.json"
-        ),
+        required=True,
         help="Results mirror summary JSON output path.",
     )
     p.add_argument("--device", type=str, default="cpu", help="PyTorch device (default cpu).")

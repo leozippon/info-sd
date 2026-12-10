@@ -473,7 +473,7 @@ def main(argv: list[str] | None = None) -> int:
         wt_cache = (
             args.wt_backbones_dir
             if args.wt_backbones_dir is not None
-            else (data_root / "results/extensions/unified_yardstick_20261124/wt_backbones_3d")
+            else (data_root / "results/open_model_audit/representation_vs_head/unified_yardstick/wt_backbones_3d")
         )
         filtered_ms_payload: dict[str, Any] | None = None
         filtered_pg_payload: dict[str, Any] | None = None

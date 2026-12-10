@@ -1078,8 +1078,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--out-results-mirror-json",
         type=Path,
-        default=REPO_ROOT
-        / "results/extensions/supply_demand_phase2_20261128/s2_3_equal_256backbone_train_eval_summary.json",
+        required=True,
     )
     p.add_argument("--skip-m2000-milestones", action="store_true")
     p.add_argument("--device", type=str, default="auto")

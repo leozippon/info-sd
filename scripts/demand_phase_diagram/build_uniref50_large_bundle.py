@@ -545,7 +545,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Collect priority unseen topologies from contact domains + MegaScale/ProteinGym
     topo_scores: dict[str, int] = defaultdict(int)
-    kv_path = data_root / "results/extensions/memory_theory_20261120/cath_3d_kv_cohort.json"
+    kv_path = data_root / "results/open_model_audit/representation_vs_head/memory_theory/cath_3d_kv_cohort.json"
     if kv_path.is_file():
         kv = json.loads(kv_path.read_text(encoding="utf-8"))
         for rec in kv.get("domains", {}).values():

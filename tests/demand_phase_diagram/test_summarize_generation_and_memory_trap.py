@@ -20,7 +20,7 @@ from scripts.demand_phase_diagram.summarize_generation_and_memory_trap import (
 from src.infosd.core.io import sha256_file, assert_no_forbidden_infra_strings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-RESULTS_DIR = REPO_ROOT / "results/demand_and_phase_transitions/phase_diagram_63/phase2_summaries"
+RESULTS_DIR = REPO_ROOT / "results/demand_and_phase_transitions/phase_diagram_63/campaign_summaries"
 
 
 def _make_gen_ckpt(

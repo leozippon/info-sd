@@ -1323,7 +1323,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--results-dir",
         type=Path,
-        default=REPO_ROOT / "results/extensions/supply_demand_phase2_20261128",
+        required=True,
     )
     p.add_argument(
         "--skip-multimodal-merge",

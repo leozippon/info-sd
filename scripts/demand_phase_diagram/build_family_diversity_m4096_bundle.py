@@ -765,7 +765,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Collect downstream WT hashes to guarantee zero exact overlap
     excl_hashes: set[str] = set()
-    kv_path = data_root / "results/extensions/memory_theory_20261120/cath_3d_kv_cohort.json"
+    kv_path = data_root / "results/open_model_audit/representation_vs_head/memory_theory/cath_3d_kv_cohort.json"
     if kv_path.is_file():
         for rec in json.loads(kv_path.read_text(encoding="utf-8")).get("domains", {}).values():
             if rec.get("aa_seq"):

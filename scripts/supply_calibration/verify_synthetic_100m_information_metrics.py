@@ -60,10 +60,6 @@ from src.infosd.synthetic_pool.multimodal_tracks import (
 SCHEMA_NAME = "s1_0_synthetic_100m_information_ground_truth"
 DEFAULT_POOL_DIR = CANONICAL_LOCAL_FROZEN_ROOT / "synthetic_gt_100m"
 DEFAULT_VERIFIED_POOL_OUT = DEFAULT_POOL_DIR / "multimodal_information_ground_truth_verified.json"
-DEFAULT_SUMMARY_OUT = (
-    REPO_ROOT
-    / "results/extensions/supply_demand_phase2_20261128/s1_0_synthetic_100m_information_ground_truth.json"
-)
 
 
 def _resolve_git_commit(explicit_commit: str | None) -> str:
@@ -386,7 +382,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--summary-out",
         type=Path,
-        default=DEFAULT_SUMMARY_OUT,
+        required=True,
         help="Canonical phase-2 result summary JSON path.",
     )
     p.add_argument(

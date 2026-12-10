@@ -2206,7 +2206,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--results-dir",
         type=Path,
-        default=Path("/Data/lzp/plm-capability-boundaries/results/extensions/supply_demand_phase2_20261128"),
+        required=True,
         help="Destination directory for publication-grade summary JSONs and .sha256 sidecars.",
     )
     p.add_argument(

@@ -2,7 +2,7 @@
 """Deterministic local summarizer for Section 6.2 completed suites.
 
 Generates four SHA-256-sealed summary JSON artifacts under
-``results/extensions/supply_demand_phase2_20261128/`` (zero GPU compute):
+``results/demand_and_phase_transitions/phase_diagram_63/campaign_summaries/`` (zero GPU compute):
 
 1. ``s2_1_phase_diagram_63_summary.json`` (+ ``.sha256``):
    Unified 63-run 2D ``(D, M, objective)`` phase diagram combining ``21/21``
@@ -1313,7 +1313,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--out-dir",
         type=Path,
-        default=REPO_ROOT / "results/extensions/supply_demand_phase2_20261128",
+        required=True,
         help="Output directory for the four summary JSONs (+ .sha256).",
     )
     p.add_argument(

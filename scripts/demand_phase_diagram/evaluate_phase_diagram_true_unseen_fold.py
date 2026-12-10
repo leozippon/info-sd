@@ -469,7 +469,7 @@ def build_and_audit_true_unseen_fold(
                         continue
                     acc_to_cath_ts[parts[0].strip()].add(ct)
 
-    kv_path = data_root / "results/extensions/memory_theory_20261120/cath_3d_kv_cohort.json"
+    kv_path = data_root / "results/open_model_audit/representation_vs_head/memory_theory/cath_3d_kv_cohort.json"
     kv_domains: dict[str, Any] = {}
     if kv_path.is_file():
         kv_domains = json.loads(kv_path.read_text(encoding="utf-8")).get("domains", {})
@@ -2339,7 +2339,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--m4096-summary-json",
         type=Path,
         default=REPO_ROOT
-        / "results/extensions/supply_demand_phase2_20261128/family_diversity_m4096_summary.json",
+        / "results/demand_and_phase_transitions/phase_diagram_63/campaign_summaries/family_diversity_m4096_summary.json",
     )
     p.add_argument("--device", type=str, default="auto")
     p.add_argument(

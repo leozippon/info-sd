@@ -341,12 +341,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--bundle-dir",
         type=Path,
-        default=Path("/Data/lzp/plm-capability-boundaries/results/open_model_audit/af3_circularity_audit"),
+        default=REPO_ROOT / "results/open_model_audit/af3_circularity_audit",
     )
     p.add_argument(
         "--out-json",
         type=Path,
-        default=Path("/Data/lzp/plm-capability-boundaries/results/open_model_audit/af3_circularity_audit/s3_2_main_study_af3_summary.json"),
+        required=True,
+        help="Destination summary JSON; required so a rerun never overwrites the sealed main-study AF3 summary.",
     )
     p.add_argument("--results-out-json", type=Path, default=None)
     p.add_argument("--extra-af3-dir", type=Path, action="append", default=[])

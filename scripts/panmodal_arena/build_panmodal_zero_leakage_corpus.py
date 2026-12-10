@@ -4093,7 +4093,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--wt-backbones-3d-dir",
         type=Path,
-        default=REPO_ROOT / "results/extensions/unified_yardstick_20261124/wt_backbones_3d",
+        default=REPO_ROOT / "results/open_model_audit/representation_vs_head/unified_yardstick/wt_backbones_3d",
     )
     p.add_argument(
         "--panmodal-panels-dir",

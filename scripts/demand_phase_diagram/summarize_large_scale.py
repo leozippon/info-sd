@@ -151,7 +151,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--out",
         type=Path,
-        default=REPO_ROOT / "results/extensions/supply_demand_phase2_20261128/large_scale_150m_650m_summary.json",
+        required=True,
     )
     return p.parse_args()
 

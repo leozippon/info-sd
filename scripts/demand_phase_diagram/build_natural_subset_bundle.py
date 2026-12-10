@@ -108,7 +108,7 @@ def _collect_eval_wt_hashes_and_priority_topos(
     topo_scores: dict[str, int] = defaultdict(int)
 
     # 1. cath_3d_kv_cohort.json -> prioritize folds with 50<=L<=256 high-pLDDT AFDB domains
-    kv_path = data_root / "results/extensions/memory_theory_20261120/cath_3d_kv_cohort.json"
+    kv_path = data_root / "results/open_model_audit/representation_vs_head/memory_theory/cath_3d_kv_cohort.json"
     if kv_path.is_file():
         kv = json.loads(kv_path.read_text(encoding="utf-8"))
         for rec in kv.get("domains", {}).values():
@@ -427,7 +427,7 @@ def main() -> None:
 
         print("[natural-bundle] Packaging unseen-fold 3D contacts ...", flush=True)
         ct_meta = package_unseen_fold_contacts(
-            cath_3d_kv_path=data_root / "results/extensions/memory_theory_20261120/cath_3d_kv_cohort.json",
+            cath_3d_kv_path=data_root / "results/open_model_audit/representation_vs_head/memory_theory/cath_3d_kv_cohort.json",
             alphafold_dir=data_root / "data/alphafold",
             unseen_topologies=unseen_topos_set,
             output_npz=bench_dir / "unseen_fold_contacts.npz",

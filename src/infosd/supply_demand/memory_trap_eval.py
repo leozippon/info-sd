@@ -112,7 +112,7 @@ DEFAULT_PG3RB_PER_SEQ_REL = Path(
     "results/R6/progen3_robustness_20261015/pg3rb_bfloat16_measure_cpu/per_sequence.jsonl"
 )
 DEFAULT_EXP42_FOLDED_REL = Path(
-    "results/extensions/unified_yardstick_20261124/exp4_2_phase_space/folded"
+    "results/open_model_audit/representation_vs_head/unified_yardstick/exp4_2_phase_space/folded"
 )
 
 

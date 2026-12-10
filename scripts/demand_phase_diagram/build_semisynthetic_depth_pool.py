@@ -173,7 +173,7 @@ def _load_fold_disjoint_backbones(
     seed: int,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Load fold-disjoint 3D backbones (N,CA,C,O) from cath_3d_kv_cohort + AFDB."""
-    kv_path = data_root / "results/extensions/memory_theory_20261120/cath_3d_kv_cohort.json"
+    kv_path = data_root / "results/open_model_audit/representation_vs_head/memory_theory/cath_3d_kv_cohort.json"
     af_dir = data_root / "data/alphafold"
     kv = json.loads(kv_path.read_text(encoding="utf-8"))
 

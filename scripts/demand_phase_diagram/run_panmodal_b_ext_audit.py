@@ -96,7 +96,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--multimodal-summary",
         type=Path,
-        default=data_root / "results/extensions/supply_demand_phase2_20261128/multimodal_supply_demand_summary.json",
+        default=data_root / "results/demand_and_phase_transitions/phase_diagram_63/campaign_summaries/multimodal_supply_demand_summary.json",
         help="Path to multimodal_supply_demand_summary.json for controlled struct_cond reference rows.",
     )
     p.add_argument("--device", type=str, default="auto", help="Torch device (auto, cuda:0, cpu).")

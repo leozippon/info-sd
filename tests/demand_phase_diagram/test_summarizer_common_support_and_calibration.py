@@ -311,7 +311,7 @@ def test_real_regenerated_summaries_provenance_and_invariants() -> None:
         pytest.skip("Canonical results directory not mounted")
 
     # 3.3: Paired common-support FWL ratio (~1.83x on n=4,800)
-    mt_path = REPO_ROOT / "results/demand_and_phase_transitions/phase_diagram_63/phase2_summaries/evolutionary_memory_trap_3way_summary.json"
+    mt_path = REPO_ROOT / "results/demand_and_phase_transitions/phase_diagram_63/campaign_summaries/evolutionary_memory_trap_3way_summary.json"
     mt = json.loads(mt_path.read_text(encoding="utf-8"))
     assert len(mt["git_commit"]) >= 7 and len(mt["bundle_sha256"]) == 64
     assert_no_forbidden_infra_strings(mt, label="mt_3way")
@@ -322,7 +322,7 @@ def test_real_regenerated_summaries_provenance_and_invariants() -> None:
     assert "af3_full_pool_unpaired_n9792" in audit_33
 
     # 2.6: Stratified memorization breakdown by T=1.0 and T=0.7
-    cg_path = REPO_ROOT / "results/demand_and_phase_transitions/phase_diagram_63/phase2_summaries/controlled_generation_af3_summary.json"
+    cg_path = REPO_ROOT / "results/demand_and_phase_transitions/phase_diagram_63/campaign_summaries/controlled_generation_af3_summary.json"
     cg = json.loads(cg_path.read_text(encoding="utf-8"))
     bst = cg["stratified_memorization_and_endpoint_breakdown"]["by_sampling_temperature"]
     assert "T_1p0" in bst and "T_0p7" in bst
