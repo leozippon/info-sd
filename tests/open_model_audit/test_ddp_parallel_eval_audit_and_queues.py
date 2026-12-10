@@ -268,7 +268,7 @@ def test_layerwise_probes_and_controlled_generation_auto_gpus_detection(
     assert captured_gen_gpus == [["0", "1"]]
 
 
-def test_s1_multihop_s2_1_and_s2_3_multi_gpu_shard_merging(
+def test_multihop_natural_arch_and_equal_backbone_multi_gpu_shard_merging(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

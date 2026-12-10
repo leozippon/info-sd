@@ -3185,21 +3185,21 @@ def score_multimutant_eq5(
             )
 
         # --- Batched Prefix-Trie Cache Execution (`use_trie_cache=True`) ---
-        # Wave 1: Evaluate all single-site masked marginals (for Delta E_add & k=1) + all-M initial masks!
-        wave1_keys: list[ContextStateKey] = []
+        # Initial masks: evaluate all single-site masked marginals (for Delta E_add & k=1) + all-M initial masks!
+        initial_mask_keys: list[ContextStateKey] = []
         all_single_sites = sorted({p for m in parsed for p in m.positions})
         for p_i in all_single_sites:
-            wave1_keys.append(trie.make_key((p_i,), ()))
+            initial_mask_keys.append(trie.make_key((p_i,), ()))
 
         low_k_site_sets = sorted({m.positions for m in parsed if 2 <= len(m.positions) <= low_mask_cap})
         for s_tup in low_k_site_sets:
-            wave1_keys.append(trie.make_key(s_tup, ()))
+            initial_mask_keys.append(trie.make_key(s_tup, ()))
 
         high_k_indices = [idx for idx, m in enumerate(parsed) if len(m.positions) > low_mask_cap]
         for idx in high_k_indices:
-            wave1_keys.append(trie.make_key(parsed[idx].positions, ()))
+            initial_mask_keys.append(trie.make_key(parsed[idx].positions, ()))
 
-        trie.evaluate_keys(wave1_keys)
+        trie.evaluate_keys(initial_mask_keys)
 
         # Compute exact single-site additive baseline Delta E_add for every mutant
         single_lp_map: dict[int, np.ndarray] = {
@@ -3285,8 +3285,8 @@ def score_multimutant_eq5(
         if block_init_keys:
             trie.evaluate_keys(block_init_keys)
 
-        # Wave 2: Collect ALL step-(t >= 1) intermediate prefix keys across ALL low-k mutants AND high-k blocks!
-        wave2_keys: list[ContextStateKey] = []
+        # Collect ALL step-(t >= 1) intermediate prefix keys across ALL low-k mutants AND high-k blocks!
+        intermediate_prefix_keys: list[ContextStateKey] = []
         for m in parsed:
             k = len(m.positions)
             if 2 <= k <= low_mask_cap:
@@ -3297,8 +3297,8 @@ def score_multimutant_eq5(
                         still_m = perm[t_i:]
                         rev_mut = [(p, pos_to_mut[p]) for p in perm[:t_i]]
                         rev_wt = [(p, pos_to_wt[p]) for p in perm[:t_i]]
-                        wave2_keys.append(trie.make_key(still_m, rev_mut))
-                        wave2_keys.append(trie.make_key(still_m, rev_wt))
+                        intermediate_prefix_keys.append(trie.make_key(still_m, rev_mut))
+                        intermediate_prefix_keys.append(trie.make_key(still_m, rev_wt))
 
         high_block_perms: dict[tuple[tuple[int, ...], tuple[tuple[int, int], ...]], list[tuple[int, ...]]] = {}
         for idx in high_k_indices:
@@ -3317,11 +3317,11 @@ def score_multimutant_eq5(
                         still_m = perm[t_i:]
                         rev_tgt = list(bg_tuple) + [(p, tgt_b[p]) for p in perm[:t_i]]
                         rev_st = list(bg_tuple) + [(p, start_b[p]) for p in perm[:t_i]]
-                        wave2_keys.append(trie.make_key(still_m, rev_tgt))
-                        wave2_keys.append(trie.make_key(still_m, rev_st))
+                        intermediate_prefix_keys.append(trie.make_key(still_m, rev_tgt))
+                        intermediate_prefix_keys.append(trie.make_key(still_m, rev_st))
 
         # Execute all unique intermediate prefix nodes in chunked batched GPU/CPU passes!
-        trie.evaluate_keys(wave2_keys)
+        trie.evaluate_keys(intermediate_prefix_keys)
 
         # Final assembly from cached log-probabilities (zero further model forward passes!)
         def _assemble_transition_from_trie(

@@ -881,7 +881,7 @@ def test_attnres_end_to_end_run_milestone_probes_and_summary(tmp_path: Path) -> 
     assert "vs_dense_delta_h_univ_cal" in row_ar
 
 
-def test_s1_7_and_s2_attnres_queue_builders_exact_counts_and_uniqueness() -> None:
+def test_attnres_expansion_and_natural_attnres_queue_builders_exact_counts_and_uniqueness() -> None:
     """Verify exact 112 + 154 S1 runs and 42 S2 natural runs with zero duplicates or infra leaks."""
     base_queues = build_canonical_architecture_queues()
     base_runs = [sp for q in base_queues.values() for sp in q]

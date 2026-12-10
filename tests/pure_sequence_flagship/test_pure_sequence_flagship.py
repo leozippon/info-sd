@@ -377,7 +377,7 @@ def test_defects_a1_a4_stem_engram_stage_aligned_blocks_and_muon_scaling() -> No
     assert muon_lrs[1] == pytest.approx(exp_stem_lr, rel=1e-4)
 
 
-def test_stage3_flagship_7pillar_endgame_and_provenance_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pure_seq_flagship_7pillar_endgame_and_provenance_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """End-to-end CPU verification of all 7 endgame pillars + historical step/FLOPs provenance ledger."""
     import csv
     import json

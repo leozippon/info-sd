@@ -354,20 +354,20 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     if use_multi_gpu_queue:
-        wave1_models = [
+        sequence_models = [
             m
             for m in model_list
             if not _is_structure_only_model(m, family=args.family, model_root=args.model_root)
         ]
-        wave2_models = [
+        structure_only_models = [
             m
             for m in model_list
             if _is_structure_only_model(m, family=args.family, model_root=args.model_root)
         ]
 
-        if wave1_models:
+        if sequence_models:
             run_multi_gpu_job_queue(
-                wave1_models,
+                sequence_models,
                 lambda _idx, m_spec, _gpu_tok: _build_single_model_worker_cmd(
                     args,
                     m_spec,
@@ -375,10 +375,10 @@ def main(argv: list[str] | None = None) -> None:
                     seq_reference_bits=inferred_seq_ref,
                 ),
                 gpus=gpu_ids,
-                label="open-model-audit-wave1",
+                label="open-model-audit-sequence-models",
             )
             if inferred_seq_ref is None:
-                for m_spec in wave1_models:
+                for m_spec in sequence_models:
                     rep_path = out_dir / f"audit_{_model_slug(m_spec)}.json"
                     if rep_path.is_file():
                         rep_doc = load_infosd_json(rep_path)
@@ -387,9 +387,9 @@ def main(argv: list[str] | None = None) -> None:
                             inferred_seq_ref = cand_ref
                             break
 
-        if wave2_models:
+        if structure_only_models:
             run_multi_gpu_job_queue(
-                wave2_models,
+                structure_only_models,
                 lambda _idx, m_spec, _gpu_tok: _build_single_model_worker_cmd(
                     args,
                     m_spec,
@@ -397,7 +397,7 @@ def main(argv: list[str] | None = None) -> None:
                     seq_reference_bits=inferred_seq_ref,
                 ),
                 gpus=gpu_ids,
-                label="open-model-audit-wave2",
+                label="open-model-audit-structure-only-models",
             )
 
         for m_spec in model_list:

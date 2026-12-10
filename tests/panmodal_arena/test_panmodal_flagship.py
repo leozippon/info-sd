@@ -908,7 +908,7 @@ def _write_fixture_receipt(runs_dir: Path, payload: dict[str, Any]) -> None:
     write_json_with_sha256(runs_dir / f"{payload['run_id']}.json", payload)
 
 
-def test_compute_s3_5_flagship_sizing_cli_synthetic_and_live_receipts(tmp_path: Path) -> None:
+def test_compute_flagship_sizing_cli_synthetic_and_live_receipts(tmp_path: Path) -> None:
     mega_root = tmp_path / "megacorpus_sizing"
     _build_toy_dual_track_megacorpus(mega_root)
 
