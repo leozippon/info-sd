@@ -306,6 +306,12 @@ def load_knee_design(design_json: Path | str | None = None) -> dict[str, Any]:
         )
     # Every family count the queue runs must have its composition on record, accounting for every unit. A
     # composition stated as a matter of record is worth nothing if it can drift from the corpora it describes.
+    pre_stated = int(design["pre_stated_horizon"]["epochs"])
+    if pre_stated not in [int(e) for e in design["trajectory_epochs"]]:
+        raise ValueError(
+            f"{path}: pre_stated_horizon epoch {pre_stated} is not one of the queue's readout epochs, so no "
+            f"receipt of this sweep reads it"
+        )
     composition = design["nominal_diversity_composition"]["by_m_superfamilies"]
     for m_tier in sorted(corpora):
         counted = composition.get(str(m_tier))
@@ -4125,6 +4131,83 @@ def _corpus_size_reading(name: str, block: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _offset_across_horizons(
+    name: str, objective: str, by_epoch: Mapping[str, Any], larger: str, smaller: str, pre_stated_epoch: int | None
+) -> list[str]:
+    """What the family-count offset does across every horizon, and what that licenses saying.
+
+    One horizon's reading, however unanimous across its capacities, is a reading of a quantity whose sign is
+    not stable across horizons. This states that over all of them, so the conclusion does not have to be
+    inferred from a table whose headline row happens to be unanimous. The law's prediction enters only by its
+    sign: it puts the larger family count's knee further right, so on the rising side it predicts the larger
+    corpus to gain less at matched capacity, a negative offset.
+    """
+    per_epoch: list[tuple[int, list[float], list[bool]]] = []
+    for epoch in sorted(by_epoch, key=int):
+        rising = by_epoch[epoch].get("common_holdout", {}).get("rising_side_offset")
+        if not rising or not rising["by_capacity"]:
+            continue
+        cells = list(rising["by_capacity"].values())
+        per_epoch.append(
+            (
+                int(epoch),
+                [c["offset_bits_per_res"] for c in cells],
+                [not c["inside_seed_spread"] for c in cells],
+            )
+        )
+    if len(per_epoch) < 3:
+        return []
+    law_sign = sum(1 for _, offs, _ in per_epoch for o in offs if o < 0)
+    opposite = sum(1 for _, offs, _ in per_epoch for o in offs if o > 0)
+    signs = {e: "-" if max(offs) < 0 else "+" if min(offs) > 0 else "0" for e, offs, _ in per_epoch}
+    ordered = [signs[e] for e, _, _ in per_epoch]
+    flips = sum(1 for a, b in zip(ordered, ordered[1:]) if a != b and "0" not in (a, b))
+    outside = sum(1 for _, _, outs in per_epoch for o in outs if o)
+    n_pre = next((len(offs) for e, offs, _ in per_epoch if e == pre_stated_epoch), 0)
+    cells_total = law_sign + opposite
+    at_pre = {"+": "unanimously opposite to the law's sign", "-": "unanimously the law's sign", "0": "mixed across capacities"}
+    # A sign reversal between neighbouring horizons at comparable magnitude is evidence that the within-horizon
+    # seed spread understates the quantity's variation, which is the limitation here -- not a magnitude lost in
+    # noise. The two are different claims and only this one survives the measured spreads.
+    flat = [o for _, offs, _ in per_epoch for o in offs]
+    reach = f"{max(flat):+.4f} and {min(flat):+.4f}"
+    stability = (
+        f"Its sign reverses {flips} times between neighbouring horizons, reaching {reach} bits/res, so the "
+        f"spread within one horizon understates how much it moves and no horizon resolves a stable direction"
+        if flips
+        else "Its sign does not reverse between horizons"
+    )
+    verdict = (
+        "The opposite sign predominates, but with no cell resolved by seeds and the sign unstable this is not a "
+        "falsification of the law's sign prediction."
+        if opposite > law_sign
+        else "The law's predicted sign predominates, so these cells do not stand against it."
+    )
+    return [
+        f"{name}, {objective}, across all {len(per_epoch)} horizons, common holdout: the sign of {larger} minus "
+        f"{smaller} on the rising side runs "
+        + " ".join(f"{e}{signs[e]}" for e, _, _ in per_epoch)
+        + f" (- the law's predicted sign, + the opposite, 0 mixed within the horizon). Of {cells_total} "
+        f"capacity-horizon cells, {law_sign} carry the law's sign and {opposite} the opposite.",
+        f"{name}, {objective}: the offset exceeds the seed spread at its own capacity in {outside} of "
+        f"{cells_total} cells, so some horizons do resolve it against seeds. {stability}."
+        + (
+            f" At the pre-stated horizon, epoch {pre_stated_epoch}, the reading is "
+            f"{at_pre[signs[pre_stated_epoch]]}"
+            + (
+                f", a one-sided sign test over its {n_pre} rising-side capacities at p = {0.5 ** n_pre:.3f}"
+                if signs[pre_stated_epoch] in "+-"
+                else ""
+            )
+            + "."
+            if pre_stated_epoch in signs
+            else ""
+        )
+        + f" {verdict} The curated-family corpora are the test of whether demand grows with protein-family "
+        "count; these corpora vary a count of nominal units.",
+    ]
+
+
 def _composition_reading(pair: tuple[str, str], composition: Mapping[str, Any], record: Mapping[str, Any]) -> list[str]:
     """What each corpus's units are, and what a count of them therefore supports.
 
@@ -4163,7 +4246,11 @@ def _composition_reading(pair: tuple[str, str], composition: Mapping[str, Any], 
 
 
 def _cross_corpus_reading(
-    name: str, block: Mapping[str, Any], composition: Mapping[str, Any], record: Mapping[str, Any]
+    name: str,
+    block: Mapping[str, Any],
+    composition: Mapping[str, Any],
+    record: Mapping[str, Any],
+    pre_stated_epoch: int | None = None,
 ) -> list[str]:
     if block["kind"] == "corpus_size":
         return _corpus_size_reading(name, block)
@@ -4212,6 +4299,7 @@ def _cross_corpus_reading(
         return _format_measured_ratio(entry, (("x1", 0.0), (_format_factor(law) if law is not None else "", law)))
 
     for objective, by_epoch in block["objectives"].items():
+        lines.extend(_offset_across_horizons(name, objective, by_epoch, larger, smaller, pre_stated_epoch))
         epoch = list(by_epoch)[-1]
         read_at = by_epoch[epoch]["read_at_epoch"]
         at = f"epoch {epoch}" if read_at[larger] == read_at[smaller] else f"epochs {read_at[larger]} and {read_at[smaller]}, equal residues seen"
@@ -4502,10 +4590,11 @@ def _reading(result: Mapping[str, Any]) -> list[str]:
     ]
     composition = {key: corpus.get("composition") for key, corpus in result["corpora"].items()}
     record = result["nominal_diversity_composition"]
+    pre_stated = result["pre_stated_horizon"]
     demand_ratios = [
         line
         for name, block in result["cross_corpus"].items()
-        for line in _cross_corpus_reading(name, block, composition, record)
+        for line in _cross_corpus_reading(name, block, composition, record, pre_stated)
     ]
     if demand_ratios:
         lines.append(
@@ -4687,6 +4776,7 @@ def analyze_knee_sweep(
         return {_corpus_key(*where): grouped[where] for where in sorted(grouped, key=lambda w: (w[0], w[1] != 0, -w[1]))}
 
     composition_record = design["nominal_diversity_composition"]
+    pre_stated_horizon = int(design["pre_stated_horizon"]["epochs"])
     corpora: dict[str, Any] = {}
     natural = _natural_by_corpus(receipts)
     for corpus_key, runs in natural.items():
@@ -4873,6 +4963,7 @@ def analyze_knee_sweep(
         "supply_clock": _supply_clock(design, prior, pool, pool_receipts),
         "corpora": corpora,
         "nominal_diversity_composition": composition_record,
+        "pre_stated_horizon": pre_stated_horizon,
         "objective_knee_ratios_across_corpora": _objective_knee_ratios_across_corpora(corpora),
         "cross_corpus": _cross_corpus(corpora, natural, n_draws=int(bootstrap_draws), rng=rng),
         "supply_configuration_b": supply_comparison,

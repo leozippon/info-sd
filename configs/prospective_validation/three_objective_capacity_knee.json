@@ -51,6 +51,11 @@
     "epochs": 25,
     "trajectory_epochs": [2, 5, 14, 25]
   },
+  "pre_stated_horizon": {
+    "epochs": 14,
+    "from": "E_star_epochs of the sealed fixed-capacity receipt, which predates every receipt of this sweep",
+    "note": "this project's operational readout epoch, fixed independently of any family-count result; it is one of the queue's nine readout epochs and was not chosen after the fact"
+  },
   "nominal_diversity_composition": {
     "resolved_by": "resolution of the bundles' anonymized ZLFAM family ids against the source corpus labels and, for the remainder, against IMG and ERZ assembly accession ranges, 2026-12-10",
     "note": "The families of these corpora are nominal labelled units, not protein families. They were drawn from a 9,200-unit pool that is itself 9,009 metagenome assembly groups, whose ids name an assembly rather than anything about the protein. Every unit draws the same token quota, so the counts below are shares of training residues as well as of units. The published law's calibration arms are about half curated families and come from a different source pool, so this sweep does not vary diversity in the law's own population.",

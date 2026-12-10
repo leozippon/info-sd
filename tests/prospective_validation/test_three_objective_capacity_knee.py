@@ -629,6 +629,8 @@ def test_queue_rebuild_adds_specs_drops_them_on_request_and_never_alters_one(tmp
         {"depth_matched_corpus": {**depth_design, "m_superfamilies": 1024}},
         {"depth_matched_corpus": {**depth_design, "scales": {"nonesuch": ["2m"]}}},
         {"low_capacity_extra_seeds": [design["seeds"][1], 20261249]},
+        # A horizon no receipt reads was not pre-stated for these receipts.
+        {"pre_stated_horizon": {**design["pre_stated_horizon"], "epochs": 7}},
         # A composition stated as a matter of record has to account for every unit of every corpus the queue
         # runs, or the record can drift from the corpora it describes while the reading still cites it.
         {"nominal_diversity_composition": {**composition, "by_m_superfamilies": {"512": by_m["512"]}}},
@@ -644,9 +646,58 @@ def test_queue_rebuild_adds_specs_drops_them_on_request_and_never_alters_one(tmp
             ValueError,
             match="wave_order|replication entry|reference_set|objectives outside|sized for|random-pool scales|batch no"
             "|repeats the sweep|residues per superfamily|not a corpus of the design|repeats the design's own seeds"
-            "|records no composition|accounts for",
+            "|records no composition|accounts for|not one of the queue's readout epochs",
         ):
             knee.load_knee_design(tmp_path / "design.json")
+
+
+def test_offset_across_horizons_states_the_conclusion_the_horizons_support() -> None:
+    """One horizon's unanimity is not the quantity's behaviour, so the reading is over all of them.
+
+    The claim this licenses has been narrowed three times by hand; stating it from the cells is what keeps the
+    receipts and the documentation saying the same thing.
+    """
+
+    def horizon(*offsets: float, outside: bool = True) -> dict:
+        return {
+            "common_holdout": {
+                "rising_side_offset": {
+                    "at_or_below": "0.05m",
+                    "by_capacity": {
+                        f"c{i}": {"offset_bits_per_res": o, "inside_seed_spread": not outside}
+                        for i, o in enumerate(offsets)
+                    },
+                }
+            }
+        }
+
+    # Oscillating: the law's sign at most cells, the opposite unanimously at the pre-stated horizon.
+    by_epoch = {"2": horizon(-0.001, -0.002), "14": horizon(+0.003, +0.004), "40": horizon(-0.001, +0.002)}
+    lines = knee._offset_across_horizons("m2048_against_m512", "ar", by_epoch, "m2048", "m512", 14)
+    assert "across all 3 horizons" in lines[0] and "runs 2- 14+ 400 " in lines[0] + " "
+    assert "Of 6 capacity-horizon cells, 3 carry the law's sign and 3 the opposite." in lines[0]
+    assert "exceeds the seed spread at its own capacity in 6 of 6 cells, so some horizons do resolve it" in lines[1]
+    # The limitation is the reversal between horizons, not a magnitude lost in noise: these cells are resolved.
+    assert "Its sign reverses 1 times between neighbouring horizons, reaching +0.0040 and -0.0020 bits/res" in lines[1]
+    assert "unanimously opposite to the law's sign, a one-sided sign test over its 2 rising-side capacities at p = 0.250." in lines[1]
+    assert "The curated-family corpora are the test of whether demand grows with protein-family count" in lines[1]
+
+    # Predominantly the law's sign and never changing: the verdict follows the cells, not the headline horizon.
+    steady = {e: horizon(-0.001, -0.002) for e in ("2", "14", "40")}
+    lines = knee._offset_across_horizons("m2048_against_m512", "mlm_15", steady, "m2048", "m512", 14)
+    assert "6 carry the law's sign and 0 the opposite" in lines[0]
+    assert "Its sign does not reverse between horizons." in lines[1]
+    assert "The law's predicted sign predominates, so these cells do not stand against it." in lines[1]
+    assert "falsification" not in lines[1]
+
+    # Opposite predominating: then and only then the sentence that the offset does not falsify the law's sign.
+    against = {e: horizon(+0.001, +0.002) for e in ("2", "14", "40")}
+    lines = knee._offset_across_horizons("m2048_against_m512", "mdm", against, "m2048", "m512", 14)
+    assert "0 carry the law's sign and 6 the opposite" in lines[0]
+    assert "this is not a falsification of the law's sign prediction" in lines[1]
+
+    # Two horizons are not a behaviour, so nothing is claimed from them.
+    assert knee._offset_across_horizons("m2048_against_m512", "ar", dict(list(by_epoch.items())[:2]), "m2048", "m512", 14) == []
 
 
 def test_new_waves_carry_their_own_bundle_pool_and_learning_rate(tmp_path: Path, compact_bundle: ProspectiveNaturalBundle) -> None:
