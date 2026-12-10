@@ -20,10 +20,10 @@ from src.infosd.prospective_validation.demand_supply_matrix import (
     CONFIG_C_MLM40_ID,
     EXPERIMENT_DEMAND_MATRIX,
     EXPERIMENT_SUPPLY_COLLAPSE,
-    FROZEN_SUPPLY_PREDICTION_SCHEMA,
     LEGACY_EXP1_BUNDLE_SCHEMA,
     PHASE_BLIND,
     PHASE_CALIBRATION,
+    PHASE_MEASUREMENT,
     ProspectiveNaturalBundle,
     ProspectiveRunSpec,
     atomic_write_canonical_infosd_json,
@@ -397,16 +397,11 @@ def test_unified_15pct_single_residue_aa20_readout_and_true_token_trainer(tmp_pa
 
     # 3. End-to-end true-token execution + atomic ckpt_latest.pt Spot resume + live.json for Config C
     out_run_dir = tmp_path / "e2e_runs"
-    dummy_supply_pred = out_run_dir / "frozen_supply_predictions.json"
-    dummy_supply_sha = atomic_write_canonical_infosd_json(
-        dummy_supply_pred,
-        {"schema": FROZEN_SUPPLY_PREDICTION_SCHEMA, "m_superfamilies": 4},
-    )
     # First run 2,400 realized true tokens and write atomic ckpt_latest.pt
     spec_c_half = ProspectiveRunSpec(
         run_id="micro_cfgc_m4",
         experiment=EXPERIMENT_SUPPLY_COLLAPSE,
-        phase=PHASE_BLIND,
+        phase=PHASE_MEASUREMENT,
         config_id=CONFIG_C_MLM40_ID,
         scale_id="120k",
         target_p_total=120_000,
@@ -422,14 +417,12 @@ def test_unified_15pct_single_residue_aa20_readout_and_true_token_trainer(tmp_pa
         precision="fp32",
         eval_draws=2,
         eval_max_sequences=4,
-        frozen_prediction_rel_path="frozen_supply_predictions.json",
     )
     rec_c_half = execute_prospective_run(
         spec_c_half,
         out_run_dir,
         bundle=bundle,
-        allow_phase=PHASE_BLIND,
-        frozen_prediction_sha256=dummy_supply_sha,
+        allow_phase=PHASE_MEASUREMENT,
         code_root=out_run_dir,
         device="cpu",
         checkpoint_interval_sec=0.0,
@@ -444,7 +437,7 @@ def test_unified_15pct_single_residue_aa20_readout_and_true_token_trainer(tmp_pa
     spec_c = ProspectiveRunSpec(
         run_id="micro_cfgc_m4",
         experiment=EXPERIMENT_SUPPLY_COLLAPSE,
-        phase=PHASE_BLIND,
+        phase=PHASE_MEASUREMENT,
         config_id=CONFIG_C_MLM40_ID,
         scale_id="120k",
         target_p_total=120_000,
@@ -460,14 +453,12 @@ def test_unified_15pct_single_residue_aa20_readout_and_true_token_trainer(tmp_pa
         precision="fp32",
         eval_draws=2,
         eval_max_sequences=4,
-        frozen_prediction_rel_path="frozen_supply_predictions.json",
     )
     rec_c = execute_prospective_run(
         spec_c,
         out_run_dir,
         bundle=bundle,
-        allow_phase=PHASE_BLIND,
-        frozen_prediction_sha256=dummy_supply_sha,
+        allow_phase=PHASE_MEASUREMENT,
         code_root=out_run_dir,
         device="cpu",
         resume=True,
@@ -517,14 +508,11 @@ def test_config_b_supply_is_calibrated_on_its_natural_data_model(tmp_path: Path,
         seed=20261211,
     )
     run_dir = tmp_path / "natural"
-    frozen_sha = atomic_write_canonical_infosd_json(
-        run_dir / "frozen_supply_predictions.json", {"schema": FROZEN_SUPPLY_PREDICTION_SCHEMA}
-    )
     natural_rec = execute_prospective_run(
         ProspectiveRunSpec(
             run_id="micro_config_b_m4",
             experiment=EXPERIMENT_SUPPLY_COLLAPSE,
-            phase=PHASE_BLIND,
+            phase=PHASE_MEASUREMENT,
             config_id=CONFIG_B_ID,
             scale_id="90k",
             target_p_total=90_000,
@@ -538,12 +526,10 @@ def test_config_b_supply_is_calibrated_on_its_natural_data_model(tmp_path: Path,
             precision="fp32",
             eval_draws=1,
             eval_max_sequences=4,
-            frozen_prediction_rel_path="frozen_supply_predictions.json",
         ),
         run_dir,
         bundle=ProspectiveNaturalBundle(bundle_dir),
-        allow_phase=PHASE_BLIND,
-        frozen_prediction_sha256=frozen_sha,
+        allow_phase=PHASE_MEASUREMENT,
         code_root=run_dir,
         device="cpu",
     )

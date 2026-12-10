@@ -12,13 +12,14 @@ Subcommands (legacy `build-exp1-bundles` / `queue-exp1-stage1` aliases remain ac
   Supply Data Collapse (Config B against the reference Config A on one natural corpus):
     - calibrate-random-supply     (c_j(E) trajectory against H_ref = min(unigram, calibrated held-out); keeps the
                                    weights of every trajectory epoch; exact resume)
-    - freeze-supply-predictions   (hub; delta_pred = ln[c_B / c_A] at E_max; refuses unless the ratio is stable
-                                   before the cooldown; Config A curve from the committed demand design)
-    - queue-supply-blind          (hub; refuses unless the frozen file is committed once and diagnostic)
-    - evaluate-supply-collapse    (hub; horizontal log-shift, seed-bootstrap interval, frozen decision rule)
+    - queue-supply-collapse       (Config B's natural-data runs at M = 1024 from the demand design; needs no
+                                   calibration output; workers run them under --allow-phase measurement)
+    - evaluate-supply-collapse    (direct measurement from whatever exists: delta_pred = ln[c_B / c_A] at the
+                                   latest common calibration epoch, horizontal log-shift delta_hat with its
+                                   seed-bootstrap interval, and a plain-language reading; no gate)
 
   Shared Multi-GPU DDP / Spot-Safe Worker:
-    - run-worker --allow-phase {calibration,blind,...}
+    - run-worker --allow-phase {calibration,blind,measurement,...}
       (blind specs verify that the frozen file shipped under --repo-root hashes to the queue's SHA-256; no Git needed)
 """
 from __future__ import annotations
@@ -57,10 +58,9 @@ from src.infosd.prospective_validation.demand_supply_matrix import (  # noqa: E4
     evaluate_demand_blind,
     evaluate_supply_collapse,
     freeze_demand_predictions,
-    freeze_supply_predictions,
     queue_demand_blind_specs,
     queue_demand_calibration_specs,
-    queue_supply_blind_specs,
+    queue_supply_collapse_specs,
     run_prospective_worker_queue,
 )
 from src.infosd.supply_demand.training import PREEMPT_EXIT_CODE  # noqa: E402
@@ -311,62 +311,44 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p_cr.add_argument("--checkpoint-interval-sec", type=float, default=300.0)
 
-    # 7. freeze-supply-predictions
-    p_fs = sub.add_parser(
-        "freeze-supply-predictions",
-        help="Freeze the horizontal log-shift prediction delta_pred = ln[c_B / c_A] at E_max (Git-tracked output).",
+    # 7. queue-supply-collapse
+    p_qs = sub.add_parser(
+        "queue-supply-collapse",
+        help="Emit Config B's natural-data runs at the reference M: the demand design's tiers, seeds and template.",
     )
-    p_fs.add_argument(
-        "--random-supply-json",
+    p_qs.add_argument("--queue-json", type=Path, required=True)
+    p_qs.add_argument(
+        "--frozen-demand-json",
+        type=Path,
+        default=None,
+        help="Default: configs/prospective_validation/frozen_demand_predictions.json of this checkout.",
+    )
+
+    # 8. evaluate-supply-collapse
+    p_es = sub.add_parser(
+        "evaluate-supply-collapse",
+        help="Measure delta_pred and the horizontal log-shift delta_hat from whatever epochs and receipts exist.",
+    )
+    p_es.add_argument(
+        "--calibration-dir",
         type=Path,
         action="append",
-        required=True,
-        help="random_supply_calibration.json (repeatable); together the files must hold exactly Configs A and B.",
+        default=[],
+        help="calibrate-random-supply output directory (repeatable): finished records and running checkpoints.",
     )
-    p_fs.add_argument(
+    p_es.add_argument(
         "--reference-runs-dir",
         type=Path,
         required=True,
-        help="Demand calibration receipts holding Config A's curve at the reference M.",
+        help="Demand calibration receipts holding Config A's curve at the reference M (live/ beside it).",
     )
-    p_fs.add_argument(
-        "--live-dir",
-        type=Path,
-        default=None,
-        help="Directory of <run_id>/live.json records (default: live/ beside --reference-runs-dir).",
-    )
-    p_fs.add_argument(
-        "--output-pred-json",
-        type=Path,
-        default=None,
-        help="Default: configs/prospective_validation/frozen_supply_predictions.json (+ .sha256).",
-    )
-    p_fs.add_argument("--frozen-demand-json", type=Path, default=None)
-    p_fs.add_argument("--n-bootstrap", type=int, default=DEFAULT_BOOTSTRAP_DRAWS)
-    p_fs.add_argument("--seed", type=int, default=DEFAULT_BOOTSTRAP_SEED, help="Bootstrap RNG seed.")
-    p_fs.add_argument("--repo-root", type=Path, default=None)
-
-    # 8. queue-supply-blind
-    p_qs = sub.add_parser(
-        "queue-supply-blind",
-        help="Verify the committed frozen supply file in Git HEAD, then emit the Config B blind queue.",
-    )
-    p_qs.add_argument("--queue-json", type=Path, required=True)
-    p_qs.add_argument("--frozen-pred-json", type=Path, default=None)
-    p_qs.add_argument("--repo-root", type=Path, default=None)
-
-    # 9. evaluate-supply-collapse
-    p_es = sub.add_parser(
-        "evaluate-supply-collapse",
-        help="Apply the frozen horizontal log-shift decision rule to the complete Config B blind receipts.",
-    )
-    p_es.add_argument("--runs-dir", type=Path, required=True)
+    p_es.add_argument("--runs-dir", type=Path, required=True, help="Config B receipts (live/ beside it).")
     p_es.add_argument("--output-receipt-json", type=Path, required=True)
-    p_es.add_argument("--frozen-pred-json", type=Path, default=None)
-    p_es.add_argument("--repo-root", type=Path, default=None)
-    _add_live_dir_flag(p_es)
+    p_es.add_argument("--frozen-demand-json", type=Path, default=None)
+    p_es.add_argument("--n-bootstrap", type=int, default=DEFAULT_BOOTSTRAP_DRAWS)
+    p_es.add_argument("--seed", type=int, default=DEFAULT_BOOTSTRAP_SEED, help="Bootstrap RNG seed.")
 
-    # 10. run-worker
+    # 9. run-worker
     p_wk = sub.add_parser(
         "run-worker",
         help="Execute queued prospective runs under multi-GPU torchrun DDP + Spot resume + blind gate.",
@@ -542,48 +524,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             return 0
 
-        if cmd == "freeze-supply-predictions":
-            res = freeze_supply_predictions(
-                args.random_supply_json,
-                args.reference_runs_dir,
-                args.output_pred_json,
-                frozen_demand_json=args.frozen_demand_json,
-                live_dir=args.live_dir,
-                n_bootstrap=args.n_bootstrap,
-                bootstrap_seed=args.seed,
-                repo_root=args.repo_root,
-            )
-            print(
-                json.dumps(
-                    {
-                        "status": "ok",
-                        "prediction": res["prediction"],
-                        "acceptance": res["supply"]["acceptance"],
-                        "admissible_shift_range": res["shift_statistic"]["admissible_shift_range"],
-                    },
-                    indent=2,
-                )
-            )
-            return 0
-
-        if cmd == "queue-supply-blind":
-            res = queue_supply_blind_specs(
-                args.queue_json,
-                frozen_pred_json=args.frozen_pred_json,
-                repo_root=args.repo_root,
-            )
-            print(json.dumps({"status": "ok", "n_specs": res["n_specs"]}, indent=2))
+        if cmd == "queue-supply-collapse":
+            res = queue_supply_collapse_specs(args.queue_json, frozen_demand_json=args.frozen_demand_json)
+            print(json.dumps({"status": "ok", "phase": res["phase"], "n_specs": res["n_specs"]}, indent=2))
             return 0
 
         if cmd == "evaluate-supply-collapse":
             res = evaluate_supply_collapse(
+                args.calibration_dir,
+                args.reference_runs_dir,
                 args.runs_dir,
                 args.output_receipt_json,
-                frozen_pred_json=args.frozen_pred_json,
-                repo_root=args.repo_root,
-                live_dir=args.live_dir,
+                frozen_demand_json=args.frozen_demand_json,
+                n_bootstrap=args.n_bootstrap,
+                bootstrap_seed=args.seed,
             )
-            print(json.dumps({"status": "ok", "verdict": res["verdict"], "primary": res.get("primary")}, indent=2))
+            print(json.dumps({k: res[k] for k in ("reading", "prediction", "shift")}, indent=2))
             return 0
 
         if cmd == "run-worker":
