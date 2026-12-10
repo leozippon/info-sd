@@ -5,7 +5,7 @@ Supports:
   1. Single-run execution (`--spec-json`) across 1..64 GPUs (`torchrun`)
   2. Queue-driven multi-run execution (`--queue-json`) with atomic `.json + .sha256` receipts
   3. Multi-host / single-host VRAM & throughput canary (`--canary-scale 1b --canary-steps 20`)
-  4. Stage-1A/1B dual-pool queue generation (`--write-stage1-queues <dir>`) across 8 x (8xA100) boxes
+  4. Dual-pool (pure-random and synthetic-GT) queue generation (`--write-dual-pool-queues <dir>`) across 8 x (8xA100) boxes
 """
 from __future__ import annotations
 
@@ -43,19 +43,19 @@ DEFAULT_OUT_DIR = REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequ
 DEFAULT_SYNTH_POOL_DIR = REPO_ROOT / "output/canonical/s1_0_frozen_pools/synthetic_gt_100m"
 
 
-def build_stage1_dual_pool_box_queues(
+def build_dual_pool_box_queues(
     *,
     seed: int = 20261203,
 ) -> dict[str, list[NextGenRunSpec]]:
-    """Construct load-balanced Stage-1A (Pure-Random) & Stage-1B (Synthetic GT) `MLM-15%` queues across 8 boxes.
+    """Construct load-balanced pure-random & synthetic-GT `MLM-15%` queues across 8 boxes.
 
     Every box (`box_a..box_h`, `8 x A100-80GB` each) completes its assigned queue in ~30-45 minutes:
-      - Stage 1A (`pure_random`, `mlm_15 + Muon`):
+      - Pure-random pool (`pure_random`, `mlm_15 + Muon`):
           * `0.5m e6000` & `2m e3000` (`Candidate` 2x, `Candidate` core-only, and `Dense`) -> crosses `E_mem ~ 436`
             all the way to asymptotic saturation (`c_inf ~ 0.79 bits/param`) in minutes!
           * `8m rand1p0x e800` (`Candidate 2x` & `Candidate 1x`, paired against completed `Dense 8m e1200`)
           * `35m` & `150m` (`mlm15`-capacity-matched `capacity_ratio=0.25`, `e500` / `e200` covering safe window & onset)
-      - Stage 1B (`synthetic_gt`, `synth25m` & `synth100m`, `mlm_15 + Muon`):
+      - Synthetic-GT pool (`synthetic_gt`, `synth25m` & `synth100m`, `mlm_15 + Muon`):
           * `Engram` ratio & anti-shortcut calibration on `synth25m` `35m e80`:
             `1x / 2x / 4x` with `(engram_dropout=0.1, engram_context_mask_prob=0.25)` vs `core_only` & `+aux_geom_head`
           * Scale scan `8m e80`, `35m e80`, `150m e40` on `synth25m` (`Candidate ± aux_geom` vs `Dense`)
@@ -148,7 +148,7 @@ def build_stage1_dual_pool_box_queues(
             eval_layerwise_probes_at_final=True,
         )
 
-    # Box A: Stage 1A asymptotic saturation anchors (0.5m e6000, 2m e3000) + 8m rand1p0x e800 (~32 min)
+    # Box A: pure-random asymptotic saturation anchors (0.5m e6000, 2m e3000) + 8m rand1p0x e800 (~32 min)
     boxes["box_a"].extend([
         _mk_rand("dense", "0.5m", 6000, cap_ratio=1.0, bs=128),
         _mk_rand("pure_seq_nextgen_core_only", "0.5m", 6000, cap_ratio=1.0, bs=128),
@@ -158,7 +158,7 @@ def build_stage1_dual_pool_box_queues(
         _mk_rand("pure_seq_nextgen_engram_2x", "8m", 800, cap_ratio=1.0, bs=128, eng_drop=0.1, ctx_mask=0.25),
     ])
 
-    # Box B: Stage 1A 35M & 150M MLM-15% pure-random write curve & E_mem onset (~38 min)
+    # Box B: pure-random 35M & 150M MLM-15% pure-random write curve & E_mem onset (~38 min)
     boxes["box_b"].extend([
         _mk_rand("dense", "35m", 600, cap_ratio=0.25, bs=128),
         _mk_rand("pure_seq_nextgen_engram_2x", "35m", 600, cap_ratio=0.25, bs=128, eng_drop=0.1, ctx_mask=0.25),
@@ -166,7 +166,7 @@ def build_stage1_dual_pool_box_queues(
         _mk_rand("pure_seq_nextgen_engram_2x", "150m", 120, cap_ratio=0.25, bs=64, eng_drop=0.1, ctx_mask=0.25),
     ])
 
-    # Box C: Stage 1B Engram 1x vs 2x vs 4x & regularization calibration on synth25m 35M + 8M (~34 min)
+    # Box C: synthetic-GT Engram 1x vs 2x vs 4x & regularization calibration on synth25m 35M + 8M (~34 min)
     boxes["box_c"].extend([
         _mk_synth("pure_seq_nextgen_core_only", "35m", 25_000_000, 80, bs=64),
         _mk_synth("pure_seq_nextgen_engram_1x", "35m", 25_000_000, 80, bs=64, eng_drop=0.1, ctx_mask=0.25),
@@ -174,34 +174,34 @@ def build_stage1_dual_pool_box_queues(
         _mk_synth("pure_seq_nextgen_engram_4x", "35m", 25_000_000, 80, bs=64, eng_drop=0.1, ctx_mask=0.25),
     ])
 
-    # Box D: Stage 1B AuxGeom ablation at 8M & 35M on synth25m (~32 min)
+    # Box D: synthetic-GT AuxGeom ablation at 8M & 35M on synth25m (~32 min)
     boxes["box_d"].extend([
         _mk_synth("pure_seq_nextgen_engram_2x", "8m", 25_000_000, 80, aux_geom=False, bs=128),
         _mk_synth("pure_seq_nextgen_engram_2x", "8m", 25_000_000, 80, aux_geom=True, bs=128),
         _mk_synth("pure_seq_nextgen_engram_2x", "35m", 25_000_000, 80, aux_geom=True, bs=64),
     ])
 
-    # Box E: Stage 1B 150M Candidate (with & without AuxGeom) on synth25m (~40 min)
+    # Box E: synthetic-GT 150M Candidate (with & without AuxGeom) on synth25m (~40 min)
     boxes["box_e"].extend([
         _mk_synth("pure_seq_nextgen_engram_2x", "150m", 25_000_000, 40, aux_geom=False, bs=48),
         _mk_synth("pure_seq_nextgen_engram_2x", "150m", 25_000_000, 40, aux_geom=True, bs=48),
     ])
 
-    # Box F: Stage 1B synth100m 35M Candidate (± AuxGeom) vs Dense (~42 min)
+    # Box F: synthetic-GT synth100m 35M Candidate (± AuxGeom) vs Dense (~42 min)
     boxes["box_f"].extend([
         _mk_synth("dense", "35m", 100_000_000, 30, aux_geom=False, bs=96),
         _mk_synth("pure_seq_nextgen_engram_2x", "35m", 100_000_000, 30, aux_geom=False, bs=64),
         _mk_synth("pure_seq_nextgen_engram_2x", "35m", 100_000_000, 30, aux_geom=True, bs=64),
     ])
 
-    # Box G: Stage 1B synth100m 150M Candidate (pure) + synth100m 8M Dense/Candidate (~42 min)
+    # Box G: synthetic-GT synth100m 150M Candidate (pure) + synth100m 8M Dense/Candidate (~42 min)
     boxes["box_g"].extend([
         _mk_synth("dense", "8m", 100_000_000, 30, aux_geom=False, bs=128),
         _mk_synth("pure_seq_nextgen_engram_2x", "8m", 100_000_000, 30, aux_geom=True, bs=128),
         _mk_synth("pure_seq_nextgen_engram_2x", "150m", 100_000_000, 20, aux_geom=False, bs=48),
     ])
 
-    # Box H: Stage 1B synth100m 150M Candidate (+AuxGeom) + Dense 150M (~44 min)
+    # Box H: synthetic-GT synth100m 150M Candidate (+AuxGeom) + Dense 150M (~44 min)
     boxes["box_h"].extend([
         _mk_synth("dense", "150m", 100_000_000, 20, aux_geom=False, bs=64),
         _mk_synth("pure_seq_nextgen_engram_2x", "150m", 100_000_000, 20, aux_geom=True, bs=48),
@@ -218,7 +218,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--synthetic-pool-dir", type=Path, default=DEFAULT_SYNTH_POOL_DIR)
     p.add_argument("--natural-bundle-dir", type=Path, default=None)
     p.add_argument("--data-cache-dir", type=Path, default=None)
-    p.add_argument("--write-stage1-queues", type=Path, default=None)
+    p.add_argument("--write-dual-pool-queues", type=Path, default=None)
     p.add_argument("--canary-scale", type=str, default=None, help="Run 20-step throughput/VRAM canary for scale (e.g., 1b, 1.3b).")
     p.add_argument("--canary-steps", type=int, default=20)
     p.add_argument("--canary-batch-size", type=int, default=48)
@@ -233,15 +233,15 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
 
-    if args.write_stage1_queues is not None:
-        q_dir = args.write_stage1_queues.resolve()
+    if args.write_dual_pool_queues is not None:
+        q_dir = args.write_dual_pool_queues.resolve()
         q_dir.mkdir(parents=True, exist_ok=True)
-        box_queues = build_stage1_dual_pool_box_queues()
+        box_queues = build_dual_pool_box_queues()
         all_rows: list[dict[str, Any]] = []
         for box_name, spec_list in box_queues.items():
             rows = [sp.to_dict() for sp in spec_list]
             all_rows.extend(rows)
-            q_path = q_dir / f"s3_4_stage1_{box_name}_queue.json"
+            q_path = q_dir / f"dual_pool_{box_name}_queue.json"
             write_json_with_sha256(
                 q_path,
                 {
@@ -253,7 +253,7 @@ def main() -> None:
                 },
             )
             print(f"[s3.4] Wrote {q_path} ({len(rows)} runs)", flush=True)
-        full_path = q_dir / "s3_4_stage1_full_queue.json"
+        full_path = q_dir / "dual_pool_full_queue.json"
         write_json_with_sha256(
             full_path,
             {
@@ -319,7 +319,7 @@ def main() -> None:
             items = doc["runs"] if isinstance(doc, dict) and "runs" in doc else doc
             specs = [NextGenRunSpec.from_dict(it) for it in items]
         else:
-            raise ValueError("Provide --spec-json, --queue-json, --canary-scale, or --write-stage1-queues")
+            raise ValueError("Provide --spec-json, --queue-json, --canary-scale, or --write-dual-pool-queues")
 
         out_dir = args.out_dir.resolve()
         runs_dir = out_dir / "runs"

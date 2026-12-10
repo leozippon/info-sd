@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""Stage-2 Queue Builder & Eq. (4b) Calibration/Sizing + Stage-3 Flagship Spec Generator (3.4).
+"""Pure-sequence natural-subset queue builder & Eq. (4b) calibration/sizing + flagship spec generator.
 
 Modes:
-  1. `--build-stage2-queues <dir>`:
-     Reads completed Stage-1A/1B receipts, locks the empirically optimal `(engram_multiplier,
+  1. `--build-natural-queues <dir>`:
+     Reads completed dual-pool (pure-random and synthetic-GT) receipts, locks the empirically optimal `(engram_multiplier,
      engram_dropout, engram_context_mask_prob, aux_geom)` configuration under `MLM-15%`
      (`Delta_cal < 0.005` + highest composite `delta_h_univ_cal + delta_h_spec + probes`), and
-     emits load-balanced 8-box (`box_a..box_h`) Stage-2 natural superfamily saturation queues
+     emits load-balanced 8-box (`box_a..box_h`) natural superfamily saturation queues
      (`8m, 35m, 150m, 350m` Candidate + `Dense` controls across nested `M500, M1000, M2000`
      trained to capacity saturation `eta >= 1`).
 
   2. `--solve-and-write-sizing`:
-     Reads Stage-1A, Stage-1B, Stage-2 (`M500, M1000, M2000`), and Open-SOTA panel receipts plus
+     Reads pure-random, synthetic-GT, natural-subset (`M500, M1000, M2000`), and Open-SOTA panel receipts plus
      `s3_4_expanded_bundle/bundle_manifest.json` (`M_full`, `D_full`), separates `O(1)` `K_univ`
      and `O(M^alpha)` `K_spec(M)` (`B = 2,000` bootstrap `95% CI`), extrapolates `K_useful(D_full)`,
      solves Eq. (4b) `(P_core^*, E^*)`, writes canonical
      `results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_calibration_and_sizing.json` (+ `.sha256`),
-     and emits Stage-3 multi-host (`64xA100`) flagship `NextGenRunSpec` JSONs (`Candidate` and
+     and emits multi-host (`64xA100`) flagship `NextGenRunSpec` JSONs (`Candidate` and
      iso-data, iso-FLOPs `Dense MLM-15%` control).
 """
 from __future__ import annotations
@@ -91,13 +91,13 @@ def _load_receipts(runs_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
-def select_stage1b_winner(stage1_receipts: list[dict[str, Any]]) -> dict[str, Any]:
-    """Select optimal `Engram` multiplier (`1x / 2x / 4x`) & `aux_geom` flag from Stage-1B receipts."""
-    s1b = [r for r in stage1_receipts if r.get("pool_type") == "synthetic_gt"]
+def select_synthetic_gt_winner(dual_pool_receipts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Select optimal `Engram` multiplier (`1x / 2x / 4x`) & `aux_geom` flag from synthetic-GT receipts."""
+    synthetic_gt_receipts = [r for r in dual_pool_receipts if r.get("pool_type") == "synthetic_gt"]
     engram_cands: list[dict[str, Any]] = []
     aux_pairs: dict[tuple[str, str], dict[bool, dict[str, Any]]] = {}
 
-    for r in s1b:
+    for r in synthetic_gt_receipts:
         arch = r.get("architecture") or {}
         scale_id = str(arch.get("scale_id", ""))
         d_tok = int((r.get("run_spec") or {}).get("d_tokens", 0))
@@ -200,13 +200,13 @@ def select_stage1b_winner(stage1_receipts: list[dict[str, Any]]) -> dict[str, An
     }
 
 
-def build_stage2_box_queues(
+def build_natural_box_queues(
     *,
     engram_mult: float,
     aux_geom_default: bool,
     seed: int = 20261203,
 ) -> dict[str, list[NextGenRunSpec]]:
-    """Build 8-box (`64xA100`) Stage-2 natural subset (`M500, M1000, M2000`) saturation queues.
+    """Build 8-box (`64xA100`) natural subset (`M500, M1000, M2000`) saturation queues.
 
     At `MLM-15%` (`c_inf ~ 0.79 bits/param`), `M500` (~3.5M tok), `M1000` (~7.0M tok), and `M2000`
     (~14.0M tok) reach `eta >= 1` saturation across `8M -> 35M -> 150M -> 350M` (`276 Mbit` supply!)
@@ -361,7 +361,7 @@ def _measure_corpus_potts_dof(bundle_dir: Path | None, *, max_chains: int = 2000
 
 
 def extract_subset_saturation_rows(
-    stage2_receipts: list[dict[str, Any]],
+    natural_receipts: list[dict[str, Any]],
     bundle_manifest: dict[str, Any],
     *,
     bundle_dir: Path | None = None,
@@ -371,7 +371,7 @@ def extract_subset_saturation_rows(
     by_arm_dense: dict[str, list[dict[str, Any]]] = {}
     z_bar_potts, d_potts_dof = _measure_corpus_potts_dof(bundle_dir)
 
-    for r in stage2_receipts:
+    for r in natural_receipts:
         if r.get("pool_type") != "natural":
             continue
         arm = str(r.get("arm_id") or (r.get("run_spec") or {}).get("arm_id", ""))
@@ -592,7 +592,7 @@ def _build_superfamily_cluster_inputs(
         return None
 
     # Scale empirical LOO & MLM-15% cluster SEs from s3_4_open_sota_panel (measured on 512-seq subsamples)
-    # to the full Stage-2 evaluation split superfamily counts
+    # to the full natural-subset evaluation split superfamily counts
     se_uf_loo = 0.020639 * math.sqrt(109.0 / max(1.0, float(uf_tok.size)))
     se_uf_cal = 0.018978 * math.sqrt(109.0 / max(1.0, float(uf_tok.size)))
     se_uh_419 = 0.018537
@@ -658,12 +658,12 @@ def _build_superfamily_cluster_inputs(
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
-        "--stage1-runs-dir",
+        "--dual-pool-runs-dir",
         type=Path,
         default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage1_dual_pool/runs",
     )
     p.add_argument(
-        "--stage2-runs-dir",
+        "--natural-runs-dir",
         type=Path,
         default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage2_natural_subsets/runs",
     )
@@ -677,7 +677,7 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage2_natural_subsets/s3_4_open_sota_panel.json",
     )
-    p.add_argument("--build-stage2-queues", type=Path, default=None)
+    p.add_argument("--build-natural-queues", type=Path, default=None)
     p.add_argument("--solve-and-write-sizing", action="store_true")
     p.add_argument(
         "--calibration-only",
@@ -690,7 +690,7 @@ def parse_args() -> argparse.Namespace:
         default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_calibration_and_sizing.json",
     )
     p.add_argument(
-        "--out-stage3-specs-dir",
+        "--out-flagship-specs-dir",
         type=Path,
         default=REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage3_flagship/specs",
     )
@@ -702,13 +702,13 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    s1_receipts = _load_receipts(args.stage1_runs_dir.resolve())
-    winner = select_stage1b_winner(s1_receipts)
+    dual_pool_receipts = _load_receipts(args.dual_pool_runs_dir.resolve())
+    winner = select_synthetic_gt_winner(dual_pool_receipts)
 
-    if args.build_stage2_queues is not None:
-        q_dir = args.build_stage2_queues.resolve()
+    if args.build_natural_queues is not None:
+        q_dir = args.build_natural_queues.resolve()
         q_dir.mkdir(parents=True, exist_ok=True)
-        box_qs = build_stage2_box_queues(
+        box_qs = build_natural_box_queues(
             engram_mult=float(winner["selected_engram_multiplier"]),
             aux_geom_default=bool(winner["selected_aux_geom_enabled"]),
             seed=args.seed,
@@ -718,7 +718,7 @@ def main() -> None:
             rows = [sp.to_dict() for sp in sp_list]
             all_rows.extend(rows)
             write_json_with_sha256(
-                q_dir / f"s3_4_stage2_{box_name}_queue.json",
+                q_dir / f"natural_subsets_{box_name}_queue.json",
                 {
                     "schema": "s3_4_nextgen_queue",
                     "stage": "stage2_natural_subsets",
@@ -729,7 +729,7 @@ def main() -> None:
                 },
             )
         write_json_with_sha256(
-            q_dir / "s3_4_stage2_full_queue.json",
+            q_dir / "natural_subsets_full_queue.json",
             {
                 "schema": "s3_4_nextgen_queue",
                 "stage": "stage2_natural_subsets",
@@ -739,7 +739,7 @@ def main() -> None:
             },
         )
         print(
-            f"[s3.4-stage2] Wrote 8 box queues ({len(all_rows)} runs) -> {q_dir} | "
+            f"[pure-seq-natural] Wrote 8 box queues ({len(all_rows)} runs) -> {q_dir} | "
             f"engram={winner['selected_engram_multiplier']}x, aux_geom={winner['selected_aux_geom_enabled']}",
             flush=True,
         )
@@ -747,7 +747,7 @@ def main() -> None:
             return
 
     if args.solve_and_write_sizing or args.calibration_only:
-        s2_receipts = _load_receipts(args.stage2_runs_dir.resolve())
+        natural_receipts = _load_receipts(args.natural_runs_dir.resolve())
         bmanifest_path = args.bundle_dir.resolve() / "bundle_manifest.json"
         bundle_manifest = json.loads(bmanifest_path.read_text(encoding="utf-8"))
         bundle_sha = hashlib.sha256(bmanifest_path.read_bytes()).hexdigest()
@@ -758,41 +758,41 @@ def main() -> None:
         if args.open_sota_json.is_file():
             open_sota_summary = load_infosd_json(args.open_sota_json)
 
-        # Filter Stage-1A pure-random receipts for candidate architecture
-        s1a_cand = [
+        # Filter pure-random receipts for candidate architecture
+        pure_random_cand = [
             r
-            for r in s1_receipts
+            for r in dual_pool_receipts
             if r.get("pool_type") == "pure_random"
             and str((r.get("architecture") or {}).get("arch_id", "")) != "dense"
         ]
-        s1a_dense = [
+        pure_random_dense = [
             r
-            for r in s1_receipts
+            for r in dual_pool_receipts
             if r.get("pool_type") == "pure_random"
             and str((r.get("architecture") or {}).get("arch_id", "")) == "dense"
         ]
-        s1b_cand = [
+        synthetic_gt_cand = [
             r
-            for r in s1_receipts
+            for r in dual_pool_receipts
             if r.get("pool_type") == "synthetic_gt"
             and str((r.get("architecture") or {}).get("arch_id", "")) != "dense"
         ]
 
         supply_cand = fit_supply_curve_from_receipts(
-            s1a_cand,
-            s1b_cand + [r for r in s2_receipts if str((r.get("architecture") or {}).get("arch_id", "")) != "dense"],
+            pure_random_cand,
+            synthetic_gt_cand + [r for r in natural_receipts if str((r.get("architecture") or {}).get("arch_id", "")) != "dense"],
             arch_id="pure_seq_nextgen",
             objective="mlm_15",
         )
         supply_dense = fit_supply_curve_from_receipts(
-            s1a_dense,
-            [r for r in s2_receipts if str((r.get("architecture") or {}).get("arch_id", "")) == "dense"],
+            pure_random_dense,
+            [r for r in natural_receipts if str((r.get("architecture") or {}).get("arch_id", "")) == "dense"],
             arch_id="dense",
             objective="mlm_15",
         )
 
-        sat_rows, s2_comparisons = extract_subset_saturation_rows(
-            s2_receipts,
+        sat_rows, candidate_vs_dense_comparisons = extract_subset_saturation_rows(
+            natural_receipts,
             bundle_manifest,
             bundle_dir=args.bundle_dir.resolve(),
         )
@@ -817,7 +817,7 @@ def main() -> None:
         )
 
         holdout_leakage_audit = audit_natural_holdout_temperature_and_peak_leakage(
-            s2_receipts,
+            natural_receipts,
             open_sota_summary=open_sota_summary,
             sat_rows=sat_rows,
             supply_cand=supply_cand,
@@ -882,7 +882,7 @@ def main() -> None:
 
         # NEVER touch stage3_flagship/specs/ when --calibration-only is active!
         if args.solve_and_write_sizing and not args.calibration_only:
-            specs_dir = args.out_stage3_specs_dir.resolve()
+            specs_dir = args.out_flagship_specs_dir.resolve()
             specs_dir.mkdir(parents=True, exist_ok=True)
             write_json_with_sha256(specs_dir / "s3_4_flagship_candidate_spec.json", cand_spec_s3.to_dict())
             write_json_with_sha256(specs_dir / "s3_4_flagship_iso_dense_spec.json", dense_spec_s3.to_dict())
@@ -906,15 +906,15 @@ def main() -> None:
             "stage1a_supply_calibration": {
                 "candidate": supply_cand.to_dict(),
                 "dense_control": supply_dense.to_dict(),
-                "n_pure_random_receipts": len(s1a_cand) + len(s1a_dense),
-                "n_synthetic_gt_receipts": len(s1b_cand),
+                "n_pure_random_receipts": len(pure_random_cand) + len(pure_random_dense),
+                "n_synthetic_gt_receipts": len(synthetic_gt_cand),
             },
             "stage1c_expanded_zero_leakage_corpus": ledger.get("final_corpus_summary") or {
                 "m_full_effective_families": m_full,
                 "full_total_tokens": bundle_manifest.get("target_unique_tokens"),
             },
             "stage2_subset_saturation_rows": sat_rows,
-            "stage2_candidate_vs_dense_ladders": s2_comparisons,
+            "stage2_candidate_vs_dense_ladders": candidate_vs_dense_comparisons,
             "stage2_open_sota_panel": open_sota_summary,
             "stage2_holdout_calibration_and_leakage_audit": holdout_leakage_audit,
             "superfamily_demand_extrapolation": extrap,
