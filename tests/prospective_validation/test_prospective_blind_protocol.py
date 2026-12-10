@@ -565,7 +565,7 @@ def test_horizontal_log_shift_recovers_planted_shifts_without_extrapolating() ->
     on_pooled = _shift(dipped, [float(np.interp(math.log(2.0 * p), np.log(P_TOTAL_A), pooled)) for p in P_TOTAL_B[:7]] + [0.0])
     assert abs(on_pooled["delta_hat"] - math.log(2.0)) < 1.0e-4 and on_pooled["mean_squared_residual"] < 1.0e-12
 
-    # Seed bootstrap: both curves are resampled; a tier with one seed adds no variance
+    # Bootstrap: both curves are drawn from their own pooled seed noise; a curve without a replicated cell has none
     def cells(p_tiers: tuple[int, ...], factor: float, spread: tuple[float, ...]) -> list[dict[str, Any]]:
         return [
             {"P_total": float(p), "delta_h_shared_cal": [0.0] * len(spread), "delta_h_family": [log_linear(factor * p) + s for s in spread]}
@@ -573,10 +573,73 @@ def test_horizontal_log_shift_recovers_planted_shifts_without_extrapolating() ->
         ]
 
     rng = np.random.default_rng(0)
-    noisy = bootstrap_horizontal_log_shift(cells(P_TOTAL_A, 1.0, (-0.002, 0.0, 0.002)), cells(P_TOTAL_B, 2.0, (0.0,)), n_draws=40, rng=rng)
+    spread = (-0.002, 0.0, 0.002)
+    noisy = bootstrap_horizontal_log_shift(cells(P_TOTAL_A, 1.0, spread), cells(P_TOTAL_B, 2.0, spread), n_draws=40, rng=rng)
     assert np.isfinite(noisy).all() and noisy.std() > 0.0 and abs(float(np.median(noisy)) - math.log(2.0)) < 0.1
-    exact = bootstrap_horizontal_log_shift(cells(P_TOTAL_A, 1.0, (0.0,)), cells(P_TOTAL_B, 2.0, (0.0,)), n_draws=3, rng=rng)
-    assert np.ptp(exact) == 0.0 and abs(exact[0] - math.log(2.0)) < 1.0e-4
+    assert bootstrap_horizontal_log_shift(cells(P_TOTAL_A, 1.0, spread), cells(P_TOTAL_B, 2.0, (0.0,)), n_draws=3, rng=rng) is None
+    # A single-seed tier takes the curve's pooled seed noise: its mean is sqrt(3) times as uncertain as a three-seed tier's
+    mixed = [np.asarray([0.0]), *(np.asarray(spread) for _ in range(7))]
+    assert dsm._curve_seed_sd(mixed) == {"sd": 0.002, "df": 14}
+    sd_by_tier = dsm._tier_mean_draws(mixed, n_draws=20_000, rng=rng).std(axis=0)
+    assert abs(sd_by_tier[0] / sd_by_tier[1:].mean() - math.sqrt(3.0)) < 0.05
+
+
+def test_pooled_seed_noise_bootstrap_covers_at_its_nominal_level_with_three_seeds() -> None:
+    """Simulated coverage of the 95% intervals of the supply shift and of the common-core offsets and trends,
+    for two eight-tier curves with three seeds per cell and a known shift.
+
+    The same simulation with 4,000 replicates of 1,000 draws (shift: 1,000 replicates of 500 draws) gave, with
+    equal Gaussian seed noise at every tier, 0.956 for a tier offset, 0.951 for the mean offset, 0.961 for the
+    trend and 0.959 for the shift; resampling the three seeds of each cell, the method this one replaced, gave
+    0.80, 0.88, 0.88 and 0.89. With the per-tier seed noise of the registered demand cells the pooled method
+    gave 0.94, 0.95 and 0.95 for the mean offset, the trend and the shift (resampling: 0.86, 0.87, 0.87), and
+    for the offset of one tier between 0.75 at the noisiest tier and 1.00 at the quietest.
+    """
+    slope, delta = 0.0172, 0.5
+    log_p = np.log(np.asarray(P_TOTAL_A, dtype=np.float64))
+    truth_a = 0.394 + slope * (log_p - math.log(1.0e6))
+    truth_b = truth_a + slope * delta  # the same log-linear curve read at P e^delta
+    trend_weights = (log_p - log_p.mean()) / float(((log_p - log_p.mean()) ** 2).sum())
+    truths = np.r_[np.full(log_p.size, slope * delta), slope * delta, 0.0]  # tier offsets, mean offset, trend
+    equal_sd = np.full(log_p.size, 0.005)
+    # Seed SD of the reusable gain in the registered demand cells by capacity tier (bits/res, pooled over M)
+    registered_sd = 1.0e-3 * np.asarray([2.31, 2.69, 5.23, 1.44, 3.15, 8.17, 9.24, 3.65])
+    rng = np.random.default_rng(20261210)
+
+    def curves(seed_sd: np.ndarray) -> tuple[np.ndarray, ...]:
+        return tuple(truth[:, None] + seed_sd[:, None] * rng.standard_normal((log_p.size, 3)) for truth in (truth_a, truth_b))
+
+    def offset_coverage(seed_sd: np.ndarray, n_replicates: int = 1500) -> dict[str, Any]:
+        hits = np.zeros(truths.size)
+        for _ in range(n_replicates):
+            a, b = curves(seed_sd)
+            offsets = dsm._tier_mean_draws(list(b), n_draws=400, rng=rng) - dsm._tier_mean_draws(list(a), n_draws=400, rng=rng)
+            statistics = np.column_stack([offsets, offsets.mean(axis=1), offsets @ trend_weights])
+            lo, hi = np.quantile(statistics, [0.025, 0.975], axis=0)
+            hits += (lo <= truths) & (truths <= hi)
+        rate = hits / n_replicates
+        return {"tier_offset": rate[:-2], "mean_offset": float(rate[-2]), "trend": float(rate[-1])}
+
+    equal = offset_coverage(equal_sd)
+    assert 0.935 <= equal["tier_offset"].min() and equal["tier_offset"].max() <= 0.975, equal
+    assert 0.935 <= equal["mean_offset"] <= 0.975 and 0.935 <= equal["trend"] <= 0.975, equal
+    # Limitation of one seed SD per curve: unequal noise leaves the whole-curve intervals near their level and
+    # makes the interval of one tier too narrow at the noisiest tier, too wide at the quietest
+    unequal = offset_coverage(registered_sd)
+    assert 0.925 <= unequal["mean_offset"] <= 0.975 and 0.925 <= unequal["trend"] <= 0.975, unequal
+    assert unequal["tier_offset"][registered_sd.argmax()] < 0.85 and unequal["tier_offset"][registered_sd.argmin()] > 0.99, unequal
+
+    def as_cells(values: np.ndarray) -> list[dict[str, Any]]:
+        return [{"P_total": float(p), "delta_h_shared_cal": [0.0] * 3, "delta_h_family": v.tolist()} for p, v in zip(P_TOTAL_A, values)]
+
+    n_replicates, hits = 120, 0
+    for _ in range(n_replicates):
+        a, b = curves(equal_sd)
+        draws = bootstrap_horizontal_log_shift(as_cells(a), as_cells(b), n_draws=120, rng=rng)
+        assert np.isfinite(draws).all()
+        lo, hi = np.quantile(draws, [0.025, 0.975])
+        hits += bool(lo <= delta <= hi)
+    assert hits / n_replicates >= 0.92, hits / n_replicates
 
 
 SUPPLY_GRID = supply_trajectory_epoch_grid(SUPPLY_E_MAX, 32)
@@ -770,12 +833,27 @@ def test_supply_collapse_queue_and_direct_measurement_end_to_end(tmp_path: Path)
     runs_b = interim["natural_runs"][CONFIG_B_ID]
     assert (runs_b["n_present"], len(runs_b["missing"]), len(runs_b["receipts"])) == (10, 14, 10)
     assert runs_b["missing"][0] == {"scale_id": "20m", "seed": SEEDS[1], "run_id": f"supply_collapse_config_b_m1024_20m_seed{SEEDS[1]}"}
-    assert runs_b["single_seed_tiers"] == list(SUPPLY_TIERS[:6])
     assert interim["natural_runs"][CONFIG_A_ID]["n_present"] == 24 and interim["natural_runs"][CONFIG_A_ID]["missing"] == []
     assert shift["status"] == "resolved" and abs(shift["delta_hat"] - math.log(ratio)) < 0.05
-    assert shift["interval_covers"]["delta_null"] is False and shift["bootstrap"]["n_unresolved_draws"] == 0
-    for phrase in ("at epoch 3353 (calibration not finished)", "14 of 24 Config B runs are missing", "6 Config B tiers have one seed"):
+    # Interval: each curve's seed noise is pooled over its replicated cells (Config B: its two tiers with two seeds)
+    boot = shift["bootstrap"]
+    assert boot["method"] == dsm.POOLED_SCALE_BOOTSTRAP_NOTE and (boot["n_draws"], boot["n_unresolved_draws"]) == (200, 0)
+    assert {cid: sd["df"] for cid, sd in boot["seed_sd_by_config"].items()} == {CONFIG_A_ID: 16, CONFIG_B_ID: 2}
+    assert math.isclose(boot["seed_sd_by_config"][CONFIG_B_ID]["sd"], 0.001, rel_tol=1e-6)
+    assert shift["interval95"][0] < shift["delta_hat"] < shift["interval95"][1] and shift["interval_covers"]["delta_null"] is False
+    for phrase in (
+        "at epoch 3353 (calibration not finished)",
+        "14 of 24 Config B runs are missing",
+        "seed noise pooled over 16 degrees of freedom for Config A and 2 for Config B",
+    ):
         assert phrase in interim["reading"], interim["reading"]
+    # With one seed in every Config B tier there is a point estimate and no interval
+    first_seed = measure("first_seed", [cal_a, cal_b_running], config_b_runs("first_seed", ratio, q_doc["specs"][:8]))
+    assert abs(first_seed["shift"]["delta_hat"] - math.log(ratio)) < 0.05 and first_seed["shift"]["interval95"] is None
+    assert first_seed["shift"]["bootstrap"]["seed_sd_by_config"][CONFIG_B_ID] == {"sd": None, "df": 0}
+    assert first_seed["shift"]["bootstrap"]["n_unresolved_draws"] is None
+    assert first_seed["shift"]["interval_covers"] == {"delta_pred": None, "delta_null": None}
+    assert "without an interval: no tier of Config B has two seeds yet." in first_seed["reading"]
 
     # Without a usable prediction the measurement still stands: a checkpoint written before the first trajectory epoch
     full = config_b_runs("full", ratio, q_doc["specs"])
@@ -789,7 +867,7 @@ def test_supply_collapse_queue_and_direct_measurement_end_to_end(tmp_path: Path)
     d_hat, (lo, hi) = bare["shift"]["delta_hat"], bare["shift"]["interval95"]
     assert lo <= d_hat <= hi and abs(d_hat - math.log(ratio)) < 0.05
     assert bare["delta_hat_minus_delta_null"] == {"value": d_hat, "interval95": [lo, hi]}
-    assert bare["natural_runs"][CONFIG_B_ID]["missing"] == [] and bare["natural_runs"][CONFIG_B_ID]["single_seed_tiers"] == []
+    assert bare["natural_runs"][CONFIG_B_ID]["missing"] == []
 
     # Final reading, prediction inside the interval: both calibrations finished
     def final_reading(name: str, log_ratio: float, runs: Path) -> dict[str, Any]:

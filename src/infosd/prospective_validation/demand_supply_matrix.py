@@ -25,8 +25,9 @@ Implements a pre-registered blind-prediction experiment (1) and a direct measure
          and training template and run alongside the calibrations. The zero-parameter prediction is the
          horizontal log-shift delta_pred = ln[c_B(E) / c_A(E)] between the two reusable-gain curves over
          ln P_total, against the parameter-count-only null delta = 0; the evaluation reports delta_pred
-         with its drift over the last octave of epochs, the measured shift delta_hat with its seed-bootstrap
-         interval, and which of the two the interval covers, from whatever epochs and receipts exist.
+         with its drift over the last octave of epochs, the measured shift delta_hat with its interval
+         (parametric bootstrap from the seed noise pooled along each curve), and which of the two the
+         interval covers, from whatever epochs and receipts exist.
 """
 from __future__ import annotations
 
@@ -5944,26 +5945,68 @@ def _curve_of_cells(cells: Sequence[Mapping[str, Any]]) -> tuple[list[float], li
     return [float(c["P_total"]) for c in cells], [_cell_observable(c, PRIMARY_OBSERVABLE) for c in cells]
 
 
+POOLED_SCALE_BOOTSTRAP_NOTE: str = (
+    "Parametric bootstrap with percentile intervals. Seed noise along a curve is taken as Gaussian with one "
+    "standard deviation s, estimated from the within-cell sums of squares pooled over the curve's cells (df = "
+    "runs minus cells). Each draw first draws the scale, s*^2 = s^2 df / chi2_df, then every tier mean as its "
+    "observed mean plus s* z / sqrt(seeds in the tier): the interval of a tier mean is its Student-t interval "
+    "with df degrees of freedom, and a single-seed tier is drawn with the curve's s. A curve without a "
+    "replicated cell gives no interval. One s per curve is an assumption: where seed noise differs between "
+    "capacity tiers, the interval of one tier's offset is too narrow at a noisy tier and too wide at a quiet "
+    "one, while whole-curve quantities (shift, mean offset, trend) keep close to nominal coverage. Simulated "
+    "coverage: test_pooled_seed_noise_bootstrap_covers_at_its_nominal_level_with_three_seeds."
+)
+
+
+def _curve_seed_sd(cell_values: Sequence[np.ndarray]) -> dict[str, Any]:
+    """Within-cell seed standard deviation pooled over the cells of one curve (`None` without a replicated
+    cell) and its degrees of freedom."""
+    df = int(sum(v.size - 1 for v in cell_values))
+    ss = float(sum(float(np.sum((v - v.mean()) ** 2)) for v in cell_values))
+    return {"sd": math.sqrt(ss / df) if df > 0 else None, "df": df}
+
+
+def _tier_mean_draws(cell_values: Sequence[np.ndarray], *, n_draws: int, rng: np.random.Generator) -> np.ndarray | None:
+    """Draws `[n_draws, n_tiers]` of one curve's tier means (`POOLED_SCALE_BOOTSTRAP_NOTE`); `None` when the
+    curve has no replicated cell."""
+    seed_sd = _curve_seed_sd(cell_values)
+    if seed_sd["sd"] is None:
+        return None
+    means = np.asarray([float(v.mean()) for v in cell_values], dtype=np.float64)
+    n_seeds = np.asarray([v.size for v in cell_values], dtype=np.float64)
+    scale = seed_sd["sd"] * np.sqrt(seed_sd["df"] / rng.chisquare(seed_sd["df"], size=(int(n_draws), 1)))
+    return means + scale * rng.standard_normal((int(n_draws), means.size)) / np.sqrt(n_seeds)
+
+
+def _log_shift_draws(
+    ref_p_tiers: Sequence[float], ref_draws: np.ndarray, p_tiers: Sequence[float], draws: np.ndarray
+) -> np.ndarray:
+    """`delta_hat` of every joint draw of the two curves' tier means; `nan` for unresolved draws."""
+    out = np.full(ref_draws.shape[0], np.nan)
+    for b, (ref_means, means) in enumerate(zip(ref_draws, draws)):
+        res = estimate_horizontal_log_shift(ref_p_tiers, ref_means, p_tiers, means)
+        if res["status"] == "resolved":
+            out[b] = float(res["delta_hat"])
+    return out
+
+
 def bootstrap_horizontal_log_shift(
     ref_cells: Sequence[Mapping[str, Any]],
     cells: Sequence[Mapping[str, Any]],
     *,
     n_draws: int,
     rng: np.random.Generator,
-) -> np.ndarray:
-    """Seed bootstrap of `delta_hat`: seeds are resampled with replacement within every tier of both curves
-    (reference tiers first, in tier order, within each draw); a tier with one seed adds no variance. Returns
-    `[n_draws]`, `nan` for unresolved draws."""
+) -> np.ndarray | None:
+    """Parametric bootstrap of `delta_hat` (`POOLED_SCALE_BOOTSTRAP_NOTE`): the tier means of both curves are
+    drawn, the reference curve first. Returns `[n_draws]` with `nan` for unresolved draws, or `None` when a
+    curve has no replicated cell."""
     ref_p, ref_vals = _curve_of_cells(ref_cells)
     p, vals = _curve_of_cells(cells)
-    out = np.full(int(n_draws), np.nan)
-    for b in range(int(n_draws)):
-        ref_means = [float(v[rng.integers(0, v.size, size=v.size)].mean()) for v in ref_vals]
-        means = [float(v[rng.integers(0, v.size, size=v.size)].mean()) for v in vals]
-        res = estimate_horizontal_log_shift(ref_p, ref_means, p, means)
-        if res["status"] == "resolved":
-            out[b] = float(res["delta_hat"])
-    return out
+    ref_draws = _tier_mean_draws(ref_vals, n_draws=n_draws, rng=rng)
+    draws = _tier_mean_draws(vals, n_draws=n_draws, rng=rng)
+    if ref_draws is None or draws is None:
+        return None
+    return _log_shift_draws(ref_p, ref_draws, p, draws)
 
 
 def _supply_collapse_design(frozen_demand_json: Path | str | None = None) -> dict[str, Any]:
@@ -6205,11 +6248,17 @@ def _supply_collapse_reading(
         parts.append(f"delta_hat is unresolved ({shift['reason']}).")
     else:
         boot = shift["bootstrap"]
-        parts.append(
-            f"delta_hat = {d_hat:+.3f}"
-            + (f", 95% seed-bootstrap interval [{interval[0]:+.3f}, {interval[1]:+.3f}]" if interval is not None else "")
-            + f" ({boot['n_unresolved_draws']} of {boot['n_draws']} draws unresolved)."
-        )
+        seed_sd = boot["seed_sd_by_config"]
+        if boot["n_unresolved_draws"] is None:
+            lacking = [name for name, cid in (("Config A", CONFIG_A_ID), ("Config B", CONFIG_B_ID)) if seed_sd[cid]["sd"] is None]
+            parts.append(f"delta_hat = {d_hat:+.3f}, without an interval: no tier of {' and '.join(lacking)} has two seeds yet.")
+        else:
+            parts.append(
+                f"delta_hat = {d_hat:+.3f}"
+                + (f", 95% interval [{interval[0]:+.3f}, {interval[1]:+.3f}]" if interval is not None else "")
+                + f" (seed noise pooled over {seed_sd[CONFIG_A_ID]['df']} degrees of freedom for Config A and "
+                f"{seed_sd[CONFIG_B_ID]['df']} for Config B; {boot['n_unresolved_draws']} of {boot['n_draws']} draws unresolved)."
+            )
         covers = shift["interval_covers"]
         if covers["delta_null"] is not None:
             named = [name for name, key in (("the prediction", "delta_pred"), ("the null delta = 0", "delta_null")) if covers[key]]
@@ -6230,15 +6279,8 @@ def _supply_collapse_reading(
             f"A uniform vertical offset of {offset['offset_bits_per_res']:+.4f} bits/res between the two curves "
             f"would give the same delta_hat."
         )
-    caveats = []
     if runs_b["missing"]:
-        caveats.append(f"{len(runs_b['missing'])} of {runs_b['n_expected']} Config B runs are missing")
-    if runs_b["single_seed_tiers"]:
-        caveats.append(
-            f"{len(runs_b['single_seed_tiers'])} Config B tiers have one seed, so the interval understates seed noise"
-        )
-    if caveats:
-        parts.append("; ".join(caveats) + ".")
+        parts.append(f"{len(runs_b['missing'])} of {runs_b['n_expected']} Config B runs are missing.")
     return " ".join(parts)
 
 
@@ -6265,9 +6307,9 @@ def evaluate_supply_collapse(
     calibrations have reached (`load_random_supply_records` over `calibration_dirs`), with the change of `ln r`
     since the common epoch nearest `E / 2` beside it as its uncertainty. Measurement: the horizontal log-shift
     `delta_hat` of Config B's reusable-gain curve (`runs_dir`) against Config A's (`reference_runs_dir`) at
-    M = `SUPPLY_REFERENCE_M`, with its seed-bootstrap interval. Nothing is gated: missing cells, unresolved
-    estimates and unresolved draws are counted and reported, and `reading` states in words which of the
-    prediction and the null `delta = 0` the interval covers.
+    M = `SUPPLY_REFERENCE_M`, with its interval (`POOLED_SCALE_BOOTSTRAP_NOTE`). Nothing is gated: missing
+    cells, unresolved estimates and unresolved draws are counted and reported, and `reading` states in words
+    which of the prediction and the null `delta = 0` the interval covers.
 
     Raises only on inconsistent inputs: a receipt that contradicts its design cell or was not trained
     canonically (`_load_design_receipts`, with `live/` beside each runs directory), receipts from more than
@@ -6300,7 +6342,6 @@ def evaluate_supply_collapse(
             "missing": [
                 {"scale_id": t, "seed": sd, "run_id": rid} for rid, (_, t, sd) in expected.items() if rid not in present
             ],
-            "single_seed_tiers": [str(c["scale_id"]) for c in cells if len(c["seeds"]) < 2],
             "realized_dataset_d_tokens": sorted({int(r["realized_dataset_d_tokens"]) for r in receipts}),
             "cells": cells,
             "receipts": digests,
@@ -6320,7 +6361,7 @@ def evaluate_supply_collapse(
         n_draws=int(n_bootstrap),
         rng=np.random.default_rng(int(bootstrap_seed)),
     )
-    resolved = draws[np.isfinite(draws)]
+    resolved = draws[np.isfinite(draws)] if draws is not None else np.empty(0)
     interval = _pi95(resolved)
     d_hat = point["delta_hat"]
 
@@ -6370,11 +6411,12 @@ def evaluate_supply_collapse(
         "interval95": interval,
         "interval_covers": {"delta_pred": _covers(d_pred), "delta_null": _covers(0.0)},
         "bootstrap": {
-            "n_draws": int(draws.size),
+            "n_draws": int(n_bootstrap),
             "rng_seed": int(bootstrap_seed),
-            "n_unresolved_draws": int(draws.size - resolved.size),
+            "n_unresolved_draws": int(draws.size - resolved.size) if draws is not None else None,
             "median": float(np.median(resolved)) if resolved.size else None,
-            "method": "resample seeds with replacement within each tier of both configurations",
+            "seed_sd_by_config": {CONFIG_A_ID: _curve_seed_sd(vals_a), CONFIG_B_ID: _curve_seed_sd(vals_b)},
+            "method": POOLED_SCALE_BOOTSTRAP_NOTE,
         },
         "admissible_shift_range": admissible_log_shift_range(p_a, p_b) if p_a else None,
     }
@@ -6642,33 +6684,34 @@ def _common_core_comparison(
     rng: np.random.Generator,
 ) -> dict[str, Any]:
     """Common-core reusable gain of tier M against the common-core tier: per-capacity offsets, their trend
-    with `ln P`, and the horizontal log-shift, each beside what the K_reuse law predicts."""
-    core_by_tier = {str(c["scale_id"]): c for c in core_cells}
-    pairs = [(c, core_by_tier[str(c["scale_id"])]) for c in cells if str(c["scale_id"]) in core_by_tier]
-    differing = [str(c["scale_id"]) for c, k in pairs if float(c["P_total"]) != float(k["P_total"])]
+    with `ln P`, and the horizontal log-shift, each beside what the K_reuse law predicts. Every interval comes
+    from one set of joint draws of the two curves' tier means (`POOLED_SCALE_BOOTSTRAP_NOTE`)."""
+    m_p, m_vals = _curve_of_cells(cells)
+    core_p, core_vals = _curve_of_cells(core_cells)
+    m_means = np.asarray([float(v.mean()) for v in m_vals], dtype=np.float64)
+    core_means = np.asarray([float(v.mean()) for v in core_vals], dtype=np.float64)
+    core_index = {str(c["scale_id"]): j for j, c in enumerate(core_cells)}
+    pairs = [(i, core_index[str(c["scale_id"])]) for i, c in enumerate(cells) if str(c["scale_id"]) in core_index]
+    i_m, i_core = [i for i, _ in pairs], [j for _, j in pairs]
+    scale_ids = [str(cells[i]["scale_id"]) for i in i_m]
+    differing = [str(cells[i]["scale_id"]) for i, j in pairs if m_p[i] != core_p[j]]
     if differing:
         raise RuntimeError(f"P_total differs between M={m_val} and M={core_m} at capacity tiers {differing}")
-    log_p = np.log(np.asarray([float(c["P_total"]) for c, _ in pairs], dtype=np.float64))
-    vals = [(_cell_observable(c, PRIMARY_OBSERVABLE), _cell_observable(k, PRIMARY_OBSERVABLE)) for c, k in pairs]
-    offsets = np.asarray([float(a.mean() - k.mean()) for a, k in vals], dtype=np.float64)
-    boot = np.stack(
-        [
-            a[rng.integers(0, a.size, size=(int(n_bootstrap), a.size))].mean(axis=1)
-            - k[rng.integers(0, k.size, size=(int(n_bootstrap), k.size))].mean(axis=1)
-            for a, k in vals
-        ],
-        axis=1,
-    ) if pairs else np.empty((int(n_bootstrap), 0))
+    log_p = np.log(np.asarray([m_p[i] for i in i_m], dtype=np.float64))
+    offsets = m_means[i_m] - core_means[i_core]
+
+    m_draws = _tier_mean_draws(m_vals, n_draws=n_bootstrap, rng=rng)
+    core_draws = _tier_mean_draws(core_vals, n_draws=n_bootstrap, rng=rng)
+    boot = m_draws[:, i_m] - core_draws[:, i_core] if m_draws is not None and core_draws is not None else None
 
     # What the law predicts at each tier: the common-core tier's curve read at P e^-delta, minus its value at P
-    core_p, core_vals = _curve_of_cells(core_cells)
     predicted: list[float | None] = [None] * len(pairs)
     if core_cells:
         core_log_p = np.log(np.asarray(core_p, dtype=np.float64))
-        core_iso = isotonic_non_decreasing([float(v.mean()) for v in core_vals])
-        for i, (x, (_, k)) in enumerate(zip(log_p - float(law_delta), vals)):
+        core_iso = isotonic_non_decreasing(core_means)
+        for t, (x, j) in enumerate(zip(log_p - float(law_delta), i_core)):
             if core_log_p[0] <= x <= core_log_p[-1]:
-                predicted[i] = float(np.interp(x, core_log_p, core_iso) - k.mean())
+                predicted[t] = float(np.interp(x, core_log_p, core_iso) - core_means[j])
 
     def _slope(idx: Sequence[int], values: np.ndarray) -> np.ndarray | None:
         """Least-squares slope per unit `ln P` over the tiers `idx` of `values[..., tier]`."""
@@ -6678,25 +6721,24 @@ def _common_core_comparison(
         return values[..., list(idx)] @ (x / float(x @ x))
 
     all_idx = list(range(len(pairs)))
-    law_idx = [i for i in all_idx if predicted[i] is not None]
+    law_idx = [t for t in all_idx if predicted[t] is not None]
     slope = _slope(all_idx, offsets)
-    slope_boot = _slope(all_idx, boot)
+    slope_boot = _slope(all_idx, boot) if boot is not None else None
     law_slope = _slope(law_idx, np.asarray([np.nan if v is None else v for v in predicted], dtype=np.float64))
     measured_on_law_tiers = _slope(law_idx, offsets)
     trend = {
         "slope_per_ln_P": float(slope) if slope is not None else None,
         "interval95": _pi95(slope_boot) if slope_boot is not None else None,
         "predicted_by_law": {
-            "scale_ids": [str(pairs[i][0]["scale_id"]) for i in law_idx],
+            "scale_ids": [scale_ids[t] for t in law_idx],
             "slope_per_ln_P": float(law_slope) if law_slope is not None else None,
             "measured_slope_on_these_tiers": float(measured_on_law_tiers) if measured_on_law_tiers is not None else None,
         },
     }
 
-    ref_p, ref_vals = _curve_of_cells(cells)
-    point = estimate_horizontal_log_shift(ref_p, [float(v.mean()) for v in ref_vals], core_p, [float(v.mean()) for v in core_vals])
-    draws = bootstrap_horizontal_log_shift(cells, core_cells, n_draws=n_bootstrap, rng=rng)
-    resolved = draws[np.isfinite(draws)]
+    point = estimate_horizontal_log_shift(m_p, m_means, core_p, core_means)
+    draws = _log_shift_draws(m_p, m_draws, core_p, core_draws) if boot is not None else None
+    resolved = draws[np.isfinite(draws)] if draws is not None else np.empty(0)
     d_hat = point["delta_hat"]
     interval = _pi95(resolved) if d_hat is not None else None
 
@@ -6706,13 +6748,12 @@ def _common_core_comparison(
     shift = {
         **point,
         "interval95": interval,
-        "n_unresolved_draws": int(draws.size - resolved.size),
-        "admissible_shift_range": admissible_log_shift_range(ref_p, core_p) if len(ref_p) >= 2 and core_p else None,
+        "n_unresolved_draws": int(draws.size - resolved.size) if draws is not None else None,
+        "admissible_shift_range": admissible_log_shift_range(m_p, core_p) if len(m_p) >= 2 and core_p else None,
         "predicted_by_law": float(law_delta),
         "interval_covers": {"law": _covers(float(law_delta)), "no_shift": _covers(0.0)},
     }
     mean_offset = float(offsets.mean()) if pairs else None
-    single_seed = [str(c["scale_id"]) for (c, k), (a, b) in zip(pairs, vals) if min(a.size, b.size) < 2]
 
     head = f"M={m_val} against M={core_m} on the common-core holdout"
     if not pairs:
@@ -6720,12 +6761,14 @@ def _common_core_comparison(
     else:
         reading = f"{head}: reusable gain differs by {mean_offset:+.4f} bits/res on average over {len(pairs)} tiers"
         if slope is not None:
+            reading += f"; the difference changes by {float(slope):+.4f} per unit ln P"
             lo_hi = trend["interval95"]
-            if lo_hi[0] <= 0.0 <= lo_hi[1]:
-                words = "no resolved change with capacity"
-            else:
-                words = ("shrinking" if float(slope) * mean_offset < 0.0 else "growing") + " in magnitude towards large P"
-            reading += f"; the difference changes by {float(slope):+.4f} per unit ln P ({_fmt_interval(lo_hi, '+.4f')}), {words}"
+            if lo_hi is not None:
+                if lo_hi[0] <= 0.0 <= lo_hi[1]:
+                    words = "no resolved change with capacity"
+                else:
+                    words = ("shrinking" if float(slope) * mean_offset < 0.0 else "growing") + " in magnitude towards large P"
+                reading += f" ({_fmt_interval(lo_hi, '+.4f')}), {words}"
             if law_slope is not None:
                 reading += (
                     f" (the K_reuse law predicts {float(law_slope):+.4f} over the {len(law_idx)} tiers it covers, "
@@ -6736,26 +6779,26 @@ def _common_core_comparison(
         else:
             reading += f". Horizontal shift unresolved ({point['reason']})"
         reading += f" against {float(law_delta):+.3f} from the K_reuse law and 0 for no capacity shift."
-        if single_seed:
-            reading += f" {len(single_seed)} tiers have a single seed in one of the two cells, so the intervals understate the noise."
+        if boot is None:
+            reading += " No intervals: one of the two curves has no capacity tier with two seeds."
     return {
         "m_superfamilies": int(m_val),
         "reading": reading,
+        "seed_sd": {"m": _curve_seed_sd(m_vals), "common_core_m": _curve_seed_sd(core_vals)},
         "tiers": [
             {
-                "scale_id": str(c["scale_id"]),
-                "P_total": float(c["P_total"]),
-                "n_seeds": {"m": int(a.size), "common_core_m": int(k_vals.size)},
-                "offset_bits_per_res": float(offsets[i]),
-                "interval95": _pi95(boot[:, i]),
-                "offset_predicted_by_law": predicted[i],
+                "scale_id": scale_ids[t],
+                "P_total": float(m_p[i]),
+                "n_seeds": {"m": int(m_vals[i].size), "common_core_m": int(core_vals[j].size)},
+                "offset_bits_per_res": float(offsets[t]),
+                "interval95": _pi95(boot[:, t]) if boot is not None else None,
+                "offset_predicted_by_law": predicted[t],
             }
-            for i, ((c, _), (a, k_vals)) in enumerate(zip(pairs, vals))
+            for t, (i, j) in enumerate(pairs)
         ],
-        "single_seed_tiers": single_seed,
         "mean_offset": {
             "offset_bits_per_res": mean_offset,
-            "interval95": _pi95(boot.mean(axis=1)) if pairs else None,
+            "interval95": _pi95(boot.mean(axis=1)) if boot is not None and pairs else None,
         },
         "offset_trend": trend,
         "shift": shift,
@@ -6772,12 +6815,12 @@ def analyze_common_core_holdout(
 ) -> dict[str, Any]:
     """Compare the demand matrix across M on the common-core holdout, from whatever receipts exist.
 
-    Per M other than the common-core tier: the offset of the common-core reusable gain at every capacity tier
-    with seed-bootstrap intervals, the least-squares trend of that offset with `ln P`, and the horizontal
-    log-shift between the two curves (`estimate_horizontal_log_shift`), each beside the prediction of the
-    published `K_reuse(M)` law recorded in the committed demand predictions. The trend separates a capacity
-    shift from a capacity-independent offset only where the common-core tier's curve bends
-    (`COMMON_CORE_ALIASING_NOTE`). A supplementary measurement with no gate and no verdict: it reads the
+    Per M other than the common-core tier: the offset of the common-core reusable gain at every capacity tier,
+    the least-squares trend of that offset with `ln P`, and the horizontal log-shift between the two curves
+    (`estimate_horizontal_log_shift`), each with its interval (`POOLED_SCALE_BOOTSTRAP_NOTE`) and beside the
+    prediction of the published `K_reuse(M)` law recorded in the committed demand predictions. The trend
+    separates a capacity shift from a capacity-independent offset only where the common-core tier's curve
+    bends (`COMMON_CORE_ALIASING_NOTE`). A supplementary measurement with no gate and no verdict: it reads the
     frozen demand file for the law and the run ids of the registered design (receipts of other runs, such as
     the excluded ones, are listed and left out) and does not enter the registered demand evaluation.
     """
@@ -6840,10 +6883,7 @@ def analyze_common_core_holdout(
         "bootstrap": {
             "n_draws": int(n_bootstrap),
             "rng_seed": int(bootstrap_seed),
-            "method": (
-                "resample seeds with replacement within each (M, capacity tier) cell; percentile intervals, which "
-                "with three seeds per cell are narrower than their nominal 95% level"
-            ),
+            "method": POOLED_SCALE_BOOTSTRAP_NOTE,
         },
         "n_runs_by_m": {str(m): sum(len(c["seeds"]) for c in cells_by_m[m]) for m in sorted(cells_by_m)},
         "outside_registered_design": sorted(str(r["run_id"]) for r in found if str(r["run_id"]) not in registered),
@@ -6918,6 +6958,7 @@ __all__ = [
     "PHASE_EXP2_STAGE1",
     "PHASE_EXP2_STAGE2",
     "PHASE_MEASUREMENT",
+    "POOLED_SCALE_BOOTSTRAP_NOTE",
     "PROSPECTIVE_CAPACITY_TIERS",
     "PROSPECTIVE_NOMINAL_PARAMS",
     "PROSPECTIVE_QUEUE_SCHEMA",

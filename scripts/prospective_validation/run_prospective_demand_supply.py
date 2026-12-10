@@ -20,7 +20,7 @@ Subcommands (legacy `build-exp1-bundles` / `queue-exp1-stage1` aliases remain ac
                                    calibration output; workers run them under --allow-phase measurement)
     - evaluate-supply-collapse    (direct measurement from whatever exists: delta_pred = ln[c_B / c_A] at the
                                    latest common calibration epoch, horizontal log-shift delta_hat with its
-                                   seed-bootstrap interval, and a plain-language reading; no gate)
+                                   pooled-seed-noise bootstrap interval, and a plain-language reading; no gate)
 
   Shared Multi-GPU DDP / Spot-Safe Worker:
     - run-worker --allow-phase {calibration,blind,measurement,...}

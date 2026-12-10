@@ -22,6 +22,7 @@ from src.infosd.prospective_validation.demand_supply_matrix import (
     EXPERIMENT_DEMAND_MATRIX,
     FROZEN_DEMAND_REL_PATH,
     PHASE_CALIBRATION,
+    POOLED_SCALE_BOOTSTRAP_NOTE,
     PROSPECTIVE_QUEUE_SCHEMA,
     NotFinalCheckpointError,
     ProspectiveNaturalBundle,
@@ -287,13 +288,15 @@ def test_common_core_analysis_separates_a_capacity_shift_from_a_constant_offset(
     assert res["n_runs_by_m"] == {"512": 24, "1024": 24, "2048": 24, "4096": 4}
     assert res["outside_registered_design"] == [excluded["run_id"]]
     assert math.isclose(res["K_reuse_law"]["log_shift_by_m"]["2048"], law_2048, rel_tol=1.0e-12)
-    assert len(res["reading"]) == 3
+    assert len(res["reading"]) == 3 and res["bootstrap"]["method"] == POOLED_SCALE_BOOTSTRAP_NOTE
     assert math.isclose(res["reload_check"]["max_abs_rescored_minus_receipt"]["L_H_cal"], 1.0e-7)
     assert res["reproduction"]["n_retrained_runs_with_registered_receipt"] == 4
     assert math.isclose(res["reproduction"]["max_abs_retrained_minus_registered"]["delta_h_family"], 0.002)
 
     # Capacity shift: recovered beside the law, with an offset that shrinks towards large P as the law predicts
     shifted = res["by_m"]["2048"]
+    assert {key: sd["df"] for key, sd in shifted["seed_sd"].items()} == {"m": 16, "common_core_m": 16}
+    assert all(abs(sd["sd"] - 4.0e-4) < 1.5e-4 for sd in shifted["seed_sd"].values())
     lo, hi = shifted["shift"]["interval95"]
     assert abs(shifted["shift"]["delta_hat"] - law_2048) < 0.06 and hi - lo < 0.1
     assert shifted["shift"]["interval_covers"] == {"law": lo <= law_2048 <= hi, "no_shift": False}
@@ -316,20 +319,22 @@ def test_common_core_analysis_separates_a_capacity_shift_from_a_constant_offset(
     flat = constant["offset_trend"]
     assert abs(flat["slope_per_ln_P"]) < 2.5e-4 < flat["predicted_by_law"]["slope_per_ln_P"]
     assert flat["predicted_by_law"]["slope_per_ln_P"] > flat["interval95"][1]
-    # The wording follows the interval (a three-seed percentile interval, narrower than its nominal level)
+    # The wording follows the interval
     covers_zero = flat["interval95"][0] <= 0.0 <= flat["interval95"][1]
     assert ("no resolved change with capacity" in constant["reading"]) == covers_zero
     # The shift statistic alone cannot tell the two apart: below the knee an offset is a shift of offset / slope
     assert abs(constant["shift"]["delta_hat"] + CONSTANT_OFFSET / CURVE_SLOPE) < 0.08
     assert constant["shift"]["interval_covers"]["no_shift"] is False
 
-    # Partial tier: four capacity tiers with one seed give offsets but no shift
+    # Partial tier: four capacity tiers with one seed give offsets, no shift, and no interval (no replicated cell)
     partial = res["by_m"]["4096"]
     assert [t["scale_id"] for t in partial["tiers"]] == ["8m", "20m", "50m", "125m"]
     assert abs(partial["mean_offset"]["offset_bits_per_res"] + 0.01) < 1.0e-3
     assert partial["shift"]["status"] == "unresolved" and partial["shift"]["interval95"] is None
-    assert partial["single_seed_tiers"] == ["8m", "20m", "50m", "125m"]
-    assert "unresolved" in partial["reading"] and "single seed" in partial["reading"]
+    assert partial["seed_sd"]["m"] == {"sd": None, "df": 0} and partial["seed_sd"]["common_core_m"]["df"] == 16
+    assert partial["mean_offset"]["interval95"] is None and partial["offset_trend"]["interval95"] is None
+    assert all(t["interval95"] is None for t in partial["tiers"])
+    assert "unresolved" in partial["reading"] and "No intervals" in partial["reading"]
 
     # Inconsistent inputs are errors: one run scored twice, or nothing to analyze
     with pytest.raises(RuntimeError, match="More than one common-core receipt"):
