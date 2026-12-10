@@ -7,6 +7,7 @@ from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -516,25 +517,47 @@ def _compute_or_load_m2372_potts128_logits(
     }
 
 
+def refuse_existing_outputs(*paths: Path | None) -> None:
+    """Fail before any compute unless every output path is distinct and neither it nor its sidecar exists.
+
+    A written receipt is sealed: a rerun writes new files and never replaces one.
+    """
+    given = [p.resolve() for p in paths if p is not None]
+    if len(set(given)) != len(given):
+        raise ValueError(f"Output paths must be distinct: {[str(p) for p in given]}")
+    for path in given:
+        if path.exists() or path.with_name(f"{path.name}.sha256").exists():
+            raise FileExistsError(f"Refusing to overwrite existing receipt {path}; write to a new path")
+
+
 def run_explicit_evolutionary_oof_calibration_update(
     *,
     repo_root: Path,
+    source_summary_json: Path,
     canonical_out_json: Path,
     results_out_json: Path | None,
-    compact_canonical_json: Path | None = None,
+    source_compact_json: Path | None = None,
+    compact_out_json: Path | None = None,
     threads: int = 16,
     potts_max_iter: int = 70,
     seed: int = 20261129,
     git_commit: str | None = None,
     recompute_cache: bool = False,
 ) -> dict[str, Any]:
-    """Compute 2-fold OOF scalar temperature calibration on M2372_all_cath (15,521 residues) on CPU and update S2.4 summaries."""
+    """Compute 2-fold OOF scalar temperature calibration on M2372_all_cath (15,521 residues) on CPU.
+
+    The source summaries are only read; the calibrated full summary (and, when a source compact
+    summary is given, the calibrated compact summary) are written as new receipts.
+    """
+    if (source_compact_json is None) != (compact_out_json is None):
+        raise ValueError("source_compact_json and compact_out_json must be given together")
+    refuse_existing_outputs(canonical_out_json, results_out_json, compact_out_json)
     t0 = time.perf_counter()
     cache_npz = (
         repo_root
         / "output/canonical/s2_4_evolutionary_explicit/_diamond_cache/m2372_potts128_oof_logits_cache.npz"
     )
-    full_doc = json.loads(canonical_out_json.read_text(encoding="utf-8"))
+    full_doc = json.loads(source_summary_json.read_text(encoding="utf-8"))
     m2372 = full_doc["suite2_stage2_large_25m"]["M2372_all_cath"]
     cv_alpha = float(m2372["profile"]["cv_alpha"])
     gemme_temp = float(m2372["gemme"]["train_calibrated_temperature"])
@@ -584,18 +607,20 @@ def run_explicit_evolutionary_oof_calibration_update(
         "oof_temperature_calibration"
     ] = oof_cal
     assert_no_forbidden_infra_strings(full_doc, label="explicit_evolutionary_benchmark_summary")
-    write_json_with_sha256(canonical_out_json, full_doc)
+    full_digest = write_json_with_sha256(canonical_out_json, full_doc)
     if results_out_json is not None:
         write_json_with_sha256(results_out_json, full_doc)
 
-    eff_compact = (
-        compact_canonical_json
-        if compact_canonical_json is not None
-        else (canonical_out_json.parent / "s2_4_evolutionary_explicit_summary.json")
-    )
-    if eff_compact.is_file():
-        comp_doc = json.loads(eff_compact.read_text(encoding="utf-8"))
+    if source_compact_json is not None and compact_out_json is not None:
+        comp_doc = json.loads(source_compact_json.read_text(encoding="utf-8"))
         comp_doc["generated_utc"] = full_doc["generated_utc"]
+        comp_doc["source_artifact"] = {
+            **comp_doc.get("source_artifact", {}),
+            "canonical_mirror_path": os.path.relpath(canonical_out_json, repo_root),
+            "results_path": None if results_out_json is None else os.path.relpath(results_out_json, repo_root),
+            "sha256": full_digest,
+            "source_generated_utc": full_doc["generated_utc"],
+        }
         comp_doc["git_commit"] = git_c
         comp_doc["bundle_sha256"] = b_sha
         comp_doc["oof_temperature_calibration_m2372_15521"] = oof_cal
@@ -610,7 +635,7 @@ def run_explicit_evolutionary_oof_calibration_update(
                 "oof_temperature_calibration"
             ] = oof_cal
         assert_no_forbidden_infra_strings(comp_doc, label="explicit_evolutionary_summary")
-        write_json_with_sha256(eff_compact, comp_doc)
+        write_json_with_sha256(compact_out_json, comp_doc)
 
     return oof_cal
 
@@ -634,13 +659,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=Path(
             "/Data/lzp/plm-capability-boundaries/output/canonical/s2_4_evolutionary_explicit/explicit_evolutionary_benchmark_summary.json"
         ),
-        help="Canonical summary JSON output path.",
+        help="Canonical summary JSON output path; must not exist.",
     )
     p.add_argument(
         "--results-out-json",
         type=Path,
         required=True,
-        help="Results mirror summary JSON output path.",
+        help="Results mirror summary JSON output path; must not exist.",
     )
     p.add_argument("--device", type=str, default="cpu", help="PyTorch device (default cpu).")
     p.add_argument("--threads", type=int, default=16, help="CPU threads for DIAMOND alignments and parallel CPU Potts fits.")
@@ -653,11 +678,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--oof-calibration-only",
         action="store_true",
-        help="Run CPU-only 2-fold out-of-fold temperature calibration on M2372_all_cath (15,521 residues) and update summaries.",
+        help=(
+            "Run CPU-only 2-fold out-of-fold temperature calibration on M2372_all_cath (15,521 residues), "
+            "reading --source-summary-json and writing the calibrated summaries as new files."
+        ),
+    )
+    p.add_argument(
+        "--source-summary-json",
+        type=Path,
+        default=None,
+        help="With --oof-calibration-only (required there): existing full benchmark summary to calibrate; only read.",
+    )
+    p.add_argument(
+        "--source-compact-json",
+        type=Path,
+        default=None,
+        help="With --oof-calibration-only: existing compact summary to carry the calibration; only read.",
+    )
+    p.add_argument(
+        "--compact-out-json",
+        type=Path,
+        default=None,
+        help="With --source-compact-json: calibrated compact summary output path; must not exist.",
     )
     p.add_argument("--recompute-oof-cache", action="store_true")
     p.add_argument("--git-commit", type=str, default=None)
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.oof_calibration_only and args.source_summary_json is None:
+        p.error("--oof-calibration-only requires --source-summary-json")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -665,8 +714,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.oof_calibration_only:
         oof = run_explicit_evolutionary_oof_calibration_update(
             repo_root=args.repo_root,
+            source_summary_json=args.source_summary_json,
             canonical_out_json=args.canonical_out_json,
             results_out_json=args.results_out_json,
+            source_compact_json=args.source_compact_json,
+            compact_out_json=args.compact_out_json,
             threads=args.threads,
             potts_max_iter=args.potts_max_iter,
             seed=args.seed,
@@ -687,6 +739,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    refuse_existing_outputs(args.canonical_out_json, args.results_out_json)
     run_explicit_evolutionary_benchmark(
         repo_root=args.repo_root,
         canonical_out_json=args.canonical_out_json,
