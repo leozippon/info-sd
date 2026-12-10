@@ -42,6 +42,7 @@ from ..architectures.spec import LN2
 from ..distributed_eval import all_reduce_sum_f64
 from ..panmodal_arena import prequential_demand
 from ..panmodal_arena.spec import ONLINE_DELTA_CAL_GUARDRAIL
+from .three_objective_capacity_knee import OBJECTIVES, TRAINING_OBJECTIVE
 from ..provenance import collect_runtime_provenance
 from ..supply_demand.corpus import sha256_file
 from ..supply_demand.objectives import PackedSequenceStore, PreparedBatch
@@ -178,6 +179,20 @@ PROBE_STREAM_SIZE: str = "50m"
 PLANTED_CODE_TABLE_SCHEMA: str = "infosd_planted_code_length_table"
 PLANTED_CODE_TABLE_CONCENTRATIONS: tuple[float, ...] = (0.03, 0.1, 0.3, 0.5, 1.0, 3.0)
 PLANTED_CODE_TABLE_SEQUENCES: tuple[int, ...] = tuple(2**k for k in range(14))
+
+# Keyed payloads: a planted family whose profile is a point mass, so its sequences are one payload addressed by
+# the family's key. The concentration below which the exact code is within a thousandth of the deterministic
+# limit K L log2 A, which is also the content the map holds
+KEYED_PAYLOAD_TABLE_SCHEMA: str = "infosd_keyed_payload_supply_table"
+KEYED_PAYLOAD_CONCENTRATION: float = 1.0e-6
+# A key is `key_digits` residues, so A^key_digits keys can be told apart, written `key_copies` times in the
+# sequence: a masked objective reaches the payload when any one copy survives its masking
+KEYED_PAYLOAD_KEY_DIGITS: int = 4
+KEYED_PAYLOAD_KEY_COPIES: int = 4
+# A supply slope this close to 1 means stored bits track parameters, so the measurement is capacity-bound
+KEYED_PAYLOAD_CAPACITY_SLOPE_TOLERANCE: float = 0.15
+# Above this share of the content stored, a capacity has taken what the corpus holds and bounds nothing
+KEYED_PAYLOAD_CONTENT_BOUND_SHARE: float = 0.9
 
 
 # --------------------------------------------------------------------------- #
@@ -1316,6 +1331,133 @@ def tabulate_planted_code_lengths(
     return payload
 
 
+def keyed_payload_code_lengths(
+    keys: int,
+    payload_residues: int,
+    sequences_per_key: int,
+    *,
+    concentration: float = KEYED_PAYLOAD_CONCENTRATION,
+) -> dict[str, float]:
+    """Exact code lengths in bits of a keyed-payload corpus: `keys` payloads of `payload_residues` residues,
+    each drawn uniformly over the alphabet and addressed by its own key, each written `sequences_per_key` times.
+
+    The payload is deterministic given the key, so the count at a position is always the whole run of
+    observations and no expectation over counts is needed: the learner that is told the key is the address and
+    predicts with a symmetric Dirichlet posterior of concentration `concentration` pays exactly
+    `sum_{j<r} log2((j + A b) / (j + b))` per position of per key. The first observation of each costs log2 A and
+    the rest tend to nothing, so the code tends to `content_bits = keys * payload_residues * log2 A` from above as
+    the concentration falls. That content is the reference a measured estimate is judged against, and the ceiling
+    on what any model can store from this corpus; `code_over_content` is how far the exact code sits above it.
+    """
+    a, n, k_val, length = float(concentration), int(sequences_per_key), int(keys), int(payload_residues)
+    if a <= 0.0 or n < 1 or k_val < 1 or length < 1:
+        raise ValueError(f"Need a positive concentration and positive keys, payload and sequences, got {concentration}, {keys}, {payload_residues} and {sequences_per_key}")
+    positions = float(k_val) * float(length)
+    per_position = float(gammaln(n + VOCAB_AA * a) - gammaln(VOCAB_AA * a) - gammaln(n + a) + gammaln(a)) / LN2
+    content = positions * math.log2(VOCAB_AA)
+    # The level the learner reaches once it has seen the payload n times: the posterior puts (n + a) / (n + A a)
+    # on the payload residue and a / (n + A a) on each of the others
+    hit, miss = (n + a) / (n + VOCAB_AA * a), a / (n + VOCAB_AA * a)
+    level = float(-(hit * math.log2(hit) + (VOCAB_AA - 1) * miss * math.log2(miss)))
+    code = positions * per_position
+    return {
+        "content_bits": content,
+        "code_bits": code,
+        "code_over_content": code / content,
+        "first_observation_bits_per_residue": math.log2(VOCAB_AA),
+        "level_bits_per_residue": level,
+        "prequential_bits": code - positions * float(n) * level,
+        "key_code_bits": float(k_val) * float(n) * math.log2(float(k_val)),
+        "payload_residues_in_corpus": positions * float(n),
+    }
+
+
+def keyed_payload_reachability(
+    key_digits: int = KEYED_PAYLOAD_KEY_DIGITS, key_copies: int = KEYED_PAYLOAD_KEY_COPIES
+) -> dict[str, dict[str, float]]:
+    """Per objective, the share of a payload's positions one forward pass both scores and can address.
+
+    A key is readable when all `key_digits` residues of at least one of its `key_copies` copies are visible, so
+    at an independent mask ratio r a key is readable with probability `1 - (1 - (1 - r)^digits)^copies` and a
+    payload position is both scored and addressable with probability `r` times that. `ar` scores every position
+    and masks nothing, so its key is always in the prefix and its share is 1. `mlm_15` takes r = 0.15. `mdm`
+    draws r uniformly on (0, 1], which integrates in closed form to
+    `sum_j (-1)^(j+1) C(copies, j) / ((digits j + 1)(digits j + 2))`.
+
+    `passes_to_match_ar` is how many passes an objective needs to score as many addressable payload residues as
+    one `ar` pass: equalize that, not steps or residues, or a comparison of stored bits per parameter is a
+    comparison of how much supervision each objective happened to get.
+    """
+    digits, copies = int(key_digits), int(key_copies)
+    if digits < 1 or copies < 1:
+        raise ValueError(f"A key needs at least one digit and one copy, got {key_digits} and {key_copies}")
+
+    def readable(ratio: float) -> float:
+        return 1.0 - (1.0 - (1.0 - ratio) ** digits) ** copies
+
+    mlm_ratio = 0.15
+    all_ratio = math.fsum(
+        (-1.0) ** (j + 1) * math.comb(copies, j) / ((digits * j + 1) * (digits * j + 2)) for j in range(1, copies + 1)
+    )
+    shares = {
+        "ar": {"mask_ratio": 0.0, "key_readable": 1.0, "scored_addressable_share": 1.0},
+        "mlm_15": {"mask_ratio": mlm_ratio, "key_readable": readable(mlm_ratio), "scored_addressable_share": mlm_ratio * readable(mlm_ratio)},
+        "mdm": {"mask_ratio": 0.5, "key_readable": None, "scored_addressable_share": all_ratio},
+    }
+    if sorted(shares) != sorted(OBJECTIVES):
+        raise RuntimeError(f"The reachability weights cover {sorted(shares)}, the project's objectives are {sorted(OBJECTIVES)}")
+    for name, row in shares.items():
+        row["passes_to_match_ar"] = shares["ar"]["scored_addressable_share"] / row["scored_addressable_share"]
+        row["training_objective"] = TRAINING_OBJECTIVE[name]
+    return shares
+
+
+def supply_slope(
+    parameters: Sequence[float],
+    stored_bits: Sequence[float],
+    content_bits: float,
+    *,
+    capacity_bound_tolerance: float = KEYED_PAYLOAD_CAPACITY_SLOPE_TOLERANCE,
+) -> dict[str, Any]:
+    """The slope of stored bits against parameters, in logs, over a ladder of capacities, and what binds it.
+
+    Supply per parameter is not a constant, so a probe reports the slope rather than one number. A slope near 1
+    means stored bits track parameters and the measurement is capacity-bound, which is the only regime in which
+    `stored_bits / parameters` is a supply. A slope well below 1 means the capacities are not what binds: either
+    the corpus has been taken whole (`content_bound`, above `KEYED_PAYLOAD_CONTENT_BOUND_SHARE` of the content
+    stored at some capacity) or the data and the horizon offer less than the parameters could hold.
+    """
+    p_vals = np.asarray([float(x) for x in parameters], dtype=np.float64)
+    bits = np.asarray([float(x) for x in stored_bits], dtype=np.float64)
+    if p_vals.size != bits.size or p_vals.size < 2:
+        raise ValueError(f"A slope needs at least two capacities and one reading each, got {p_vals.size} and {bits.size}")
+    if not (np.all(p_vals > 0.0) and np.all(bits > 0.0) and float(content_bits) > 0.0):
+        raise ValueError("A slope in logs needs positive capacities, stored bits and content")
+    slope, intercept = np.polyfit(np.log(p_vals), np.log(bits), 1)
+    shares = bits / float(content_bits)
+    if float(shares.max()) > KEYED_PAYLOAD_CONTENT_BOUND_SHARE:
+        verdict = "content_bound"
+    elif abs(float(slope) - 1.0) <= float(capacity_bound_tolerance):
+        verdict = "capacity_bound"
+    else:
+        verdict = "horizon_or_data_bound"
+    return {
+        "slope": float(slope),
+        "intercept_ln_bits": float(intercept),
+        "verdict": verdict,
+        "content_bits": float(content_bits),
+        "by_parameters": {
+            f"{int(p)}": {
+                "stored_bits": float(b),
+                "bits_per_parameter": float(b / p),
+                "share_of_content": float(s),
+            }
+            for p, b, s in zip(p_vals, bits, shares)
+        },
+        "bits_per_parameter_range": [float((bits / p_vals).min()), float((bits / p_vals).max())],
+    }
+
+
 def _corpus_label(corpus: Mapping[str, Any]) -> str:
     if corpus["kind"] == CORPUS_RANDOM_UNIGRAM:
         return f"random pool with the lengths and residue frequencies of ({_corpus_label(corpus['like'])})"
@@ -1615,6 +1757,8 @@ __all__ = [
     "CORPUS_RANDOM_UNIGRAM",
     "ESTIMATOR_BLOCK",
     "ESTIMATOR_ONLINE",
+    "KEYED_PAYLOAD_CONCENTRATION",
+    "KEYED_PAYLOAD_TABLE_SCHEMA",
     "PLANTED_CODE_TABLE_CONCENTRATIONS",
     "PLANTED_CODE_TABLE_SCHEMA",
     "PLANTED_CODE_TABLE_SEQUENCES",
@@ -1633,10 +1777,13 @@ __all__ = [
     "execute_online_run",
     "load_probe_corpus",
     "mask_group_ids",
+    "keyed_payload_code_lengths",
+    "keyed_payload_reachability",
     "planted_code_lengths",
     "probe_ladder",
     "run_prequential_suite_worker",
     "score_mask_groups",
     "stream_prefix",
+    "supply_slope",
     "tabulate_planted_code_lengths",
 ]

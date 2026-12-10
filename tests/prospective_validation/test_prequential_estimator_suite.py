@@ -589,3 +589,64 @@ def test_planted_code_is_exact_and_planted_ladders_are_read_against_it(tmp_path:
     assert against_m["exponent_in_m"]["reference_K_bits_sequential"] == pytest.approx(1.0, abs=0.1) and against_m["exponent_in_m"]["parameter_count_value_bits"] == pytest.approx(1.0)
     assert any(line.startswith("Planted families at 128 sequences each") for line in analysis["reading"])
     assert any("of the exact code and" in line for line in analysis["reading"])
+
+
+def test_keyed_payload_content_is_exact_and_its_reachability_differs_by_objective() -> None:
+    """A keyed payload's content and exact code are closed forms: the code is the term-by-term sequential cost and
+    falls to the content `K L log2 A` as the prior flattens out. Its reachability is the share of payload positions
+    an objective both scores and can address, which differs about sevenfold between `ar` and the masked objectives."""
+    keys, payload, alphabet = 64, 32, suite.VOCAB_AA
+    for sequences in (1, 2, 8, 128):
+        for concentration in (1.0e-6, 1.0e-2, 0.1):
+            exact = suite.keyed_payload_code_lengths(keys, payload, sequences, concentration=concentration)
+            direct = sum(math.log2((j + alphabet * concentration) / (j + concentration)) for j in range(sequences))
+            assert exact["code_bits"] == pytest.approx(keys * payload * direct, rel=1.0e-12)
+            assert exact["content_bits"] == pytest.approx(keys * payload * math.log2(alphabet))
+            # The first observation of a payload residue costs log2 A whatever the prior and the rest only ever
+            # less, so the code sits at the content for one sequence per key and strictly above it for more
+            assert exact["code_over_content"] >= 1.0 - 1.0e-12
+            assert (exact["code_over_content"] > 1.0 + 1.0e-12) is (sequences > 1)
+            assert exact["first_observation_bits_per_residue"] == math.log2(alphabet)
+            assert exact["payload_residues_in_corpus"] == keys * payload * sequences
+    # A flat enough prior makes the exact code the content itself, which is the ceiling on what a model can store
+    assert suite.keyed_payload_code_lengths(keys, payload, 64)["code_over_content"] == pytest.approx(1.0, abs=1.0e-4)
+    # More sequences per key cost more to code but add no content: the map is the same size
+    many = suite.keyed_payload_code_lengths(keys, payload, 1024, concentration=0.1)
+    few = suite.keyed_payload_code_lengths(keys, payload, 8, concentration=0.1)
+    assert many["code_bits"] > few["code_bits"] and many["content_bits"] == few["content_bits"]
+    assert many["level_bits_per_residue"] < few["level_bits_per_residue"]
+
+    shares = suite.keyed_payload_reachability(4, 4)
+    assert sorted(shares) == sorted(suite.OBJECTIVES)
+    assert shares["ar"]["scored_addressable_share"] == 1.0 and shares["ar"]["passes_to_match_ar"] == 1.0
+    assert shares["mlm_15"]["scored_addressable_share"] == pytest.approx(0.15 * shares["mlm_15"]["key_readable"])
+    # A masked objective reaches far less of the payload per pass, so passes, not steps, are what must be equalized
+    assert shares["mlm_15"]["passes_to_match_ar"] == pytest.approx(7.03, abs=0.01)
+    assert shares["mdm"]["passes_to_match_ar"] == pytest.approx(11.71, abs=0.01)
+    # The all-ratio integral in closed form, against its value for a single one-residue key
+    assert suite.keyed_payload_reachability(1, 1)["mdm"]["scored_addressable_share"] == pytest.approx(1.0 / 6.0)
+    assert shares["mdm"]["training_objective"] == suite.TRAINING_OBJECTIVE["mdm"]
+    for digits, copies in ((0, 1), (1, 0)):
+        with pytest.raises(ValueError, match="at least one digit and one copy"):
+            suite.keyed_payload_reachability(digits, copies)
+
+    # Supply against capacity: a slope of 1 is the only regime in which bits per parameter is a supply
+    content = suite.keyed_payload_code_lengths(1 << 16, 128, 8)["content_bits"]
+    capacities = [5.0e4, 5.0e5, 5.0e6, 3.5e7]
+    tracking = suite.supply_slope(capacities, [0.2 * p for p in capacities], content)
+    assert tracking["slope"] == pytest.approx(1.0) and tracking["verdict"] == "capacity_bound"
+    assert tracking["bits_per_parameter_range"] == [pytest.approx(0.2), pytest.approx(0.2)]
+    # Bits per parameter that fall by `drop` across the ladder, as they do on natural data, are not a supply:
+    # the slope is 1 - ln(drop) / ln(span), well below 1, and nothing here is near the content
+    drop, span = 20.0, capacities[-1] / capacities[0]
+    expected = 1.0 - math.log(drop) / math.log(span)
+    falling = suite.supply_slope(capacities, [0.2 * capacities[0] * (p / capacities[0]) ** expected for p in capacities], content)
+    assert falling["slope"] == pytest.approx(expected, abs=1.0e-9) and falling["verdict"] == "horizon_or_data_bound"
+    lo, hi = falling["bits_per_parameter_range"]
+    assert lo == pytest.approx(0.2 / drop) and hi == pytest.approx(0.2)
+    # A capacity that has taken the corpus whole measures the corpus, not itself
+    assert suite.supply_slope(capacities, [0.95 * content] * 4, content)["verdict"] == "content_bound"
+    with pytest.raises(ValueError, match="at least two capacities"):
+        suite.supply_slope([1.0e6], [1.0e5], content)
+    with pytest.raises(ValueError, match="positive capacities"):
+        suite.supply_slope(capacities, [0.0, 1.0, 2.0, 3.0], content)
