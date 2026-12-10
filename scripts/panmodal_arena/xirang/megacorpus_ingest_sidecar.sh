@@ -10,7 +10,7 @@
 # mount, so once the hub answers, the log up to the start decision (or the reason for staying inert) is also staged on
 # the hub as logs/ingest_sidecars/sc-<job_label>-<random>.log. Workers are named sc-<job_label>-<random><h|s|q>-<k>.
 #
-# At most MEGACORPUS_MAX_WORKERS (default 18, i.e. 72 of the pod-wide CPU quota) workers run, whatever is requested.
+# At most MEGACORPUS_MAX_WORKERS (default 20, i.e. the 80 cores of 16-95) workers run, whatever is requested.
 # Every sidecar process has oom_score_adj 1000, so under memory pressure the kernel kills it before training.
 # Scratch follows what the pod has; the sidecar writes nowhere but its log directory and one scratch directory:
 # - disk (/var/tmp/megacorpus_sidecar), any task kind: each worker may use MEGACORPUS_MAX_SCRATCH_GIB (default 32,
@@ -44,7 +44,7 @@ setsid bash -c '
   }
   echo 1000 > /proc/self/oom_score_adj 2>/dev/null || log "could not raise oom_score_adj"  # inherited by every child
   [ "$N" -gt 0 ] 2>/dev/null || { log "no workers requested"; exit 0; }
-  max_workers="${MEGACORPUS_MAX_WORKERS:-18}"
+  max_workers="${MEGACORPUS_MAX_WORKERS:-20}"
   N=$(( N < max_workers ? N : max_workers ))
   if [ -z "${MEGACORPUS_HUB_URL:-}" ] || [ -z "${MEGACORPUS_HUB_TOKEN:-}" ]; then log "hub env not set; inert"; exit 0; fi
   code_bundle="${MEGACORPUS_CODE_BUNDLE:-_bundles/infosd_megacorpus_ingest.tar}"
