@@ -23,7 +23,7 @@ build/
 /logs/
 /models/
 /output/
-/results/
+/results/*
 /tools/
 *.pt
 *.pth
@@ -32,6 +32,14 @@ build/
 *.dmnd
 *.npz
 *.npy
+
+# The two sealed receipts a tracked document cites; every other receipt under results/ stays untracked
+!/results/corpus_family_composition/
+/results/corpus_family_composition/*
+!/results/corpus_family_composition/assembly_group_share_audit.json
+!/results/corpus_family_composition/assembly_group_share_audit.json.sha256
+!/results/corpus_family_composition/curated_family_availability.json
+!/results/corpus_family_composition/curated_family_availability.json.sha256
 
 # Untracked internal docs (only foundational-plm-theory.md and downstream-plm-design.md are tracked)
 /docs/*

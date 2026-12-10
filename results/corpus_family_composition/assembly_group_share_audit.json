@@ -1,0 +1,473 @@
+{
+ "schema": "infosd_corpus_family_composition_audit",
+ "generated_utc": "2026-12-10T22:37:39Z",
+ "finding": "Metagenome assembly groups (`OMG:` ids) are 49-53% of the families of every calibration arm of the published law and 98-99% of the families of every fixed-size demand bundle (64M, M = 512..8192) and capacity-knee corpus; the fixed-size bundles hold no curated family at M <= 2048 and at most 42 at M = 8192. Each family draws an equal token quota, so the assembly share of families is also the assembly share of training residues.",
+ "bound": "`omg_by_corpus_label` is an exact lower bound on the assembly share; `omg_including_enumerated_ids` adds ids recovered by enumerating OMG accession ranges, whose chance-match expectation is given in `method.id_range_enumeration`.",
+ "calibration_arms": {
+  "bundle": "s3_4_expanded_bundle (Xirang)",
+  "bundle_manifest_sha256": "77a92276212dd288ea5597876061e5deed7c914ec58419542b0a33a9196d7524",
+  "matches_receipt": "results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_calibration_and_sizing.json (bundle_sha256)",
+  "label_source": "per-sequence `cath_h` of splits/train_<arm>.npz; the manifest records counts only. Unprefixed CATH superfamily codes are counted as CATH.",
+  "arms": {
+   "M500": {
+    "n_families": 500,
+    "omg_count": 267,
+    "omg_fraction": 0.534,
+    "curated_by_kind": {
+     "PF": 171,
+     "IPR": 46,
+     "CATH": 16
+    },
+    "n_sequences": 16000,
+    "sequences_by_kind": {
+     "IPR": 1472,
+     "OMG": 8544,
+     "PF": 5472,
+     "CATH": 512
+    }
+   },
+   "M1000": {
+    "n_families": 1000,
+    "omg_count": 488,
+    "omg_fraction": 0.488,
+    "curated_by_kind": {
+     "PF": 358,
+     "IPR": 109,
+     "CATH": 45
+    },
+    "n_sequences": 32000,
+    "sequences_by_kind": {
+     "IPR": 3488,
+     "OMG": 15616,
+     "PF": 11456,
+     "CATH": 1440
+    }
+   },
+   "M2000": {
+    "n_families": 2000,
+    "omg_count": 991,
+    "omg_fraction": 0.4955,
+    "curated_by_kind": {
+     "PF": 688,
+     "IPR": 231,
+     "CATH": 90
+    },
+    "n_sequences": 64000,
+    "sequences_by_kind": {
+     "IPR": 7392,
+     "OMG": 31712,
+     "PF": 22016,
+     "CATH": 2880
+    }
+   }
+  }
+ },
+ "fixed_size_and_knee_bundles": {
+  "label_source": "anonymized `ZLFAM_<n>` ids in splits/superfamilies_M<m>.json (fixed-size) and tiers.<m>.per_superfamily (knee); source pool exp1_zero_leakage_strict28_9200fams.npz (9,200 families)",
+  "bundles": {
+   "fixed_d64m_M512": {
+    "n_families": 512,
+    "omg_by_corpus_label": 336,
+    "omg_including_enumerated_ids": 509,
+    "omg_fraction_lower_bound_corpus_label": 0.6562,
+    "omg_fraction_including_enumerated_ids": 0.9941,
+    "curated_by_kind": {
+     "PF": 0,
+     "IPR": 0,
+     "CATH": 0
+    },
+    "ambiguous": 0,
+    "chance_match_non_omg": 0,
+    "unattributed": 3,
+    "train_split_sequences_by_kind": {
+     "OMG": 320985,
+     "unattributed": 1823
+    },
+    "train_split_residues_by_kind": {
+     "OMG": 63634049,
+     "unattributed": 366121
+    },
+    "train_split_omg_residue_fraction": 0.9943,
+    "median_source_residues_per_family": {
+     "attributed_by_corpus_label": 180112.5,
+     "not_attributed_by_corpus_label": 180110.0
+    }
+   },
+   "fixed_d64m_M1024": {
+    "n_families": 1024,
+    "omg_by_corpus_label": 640,
+    "omg_including_enumerated_ids": 1017,
+    "omg_fraction_lower_bound_corpus_label": 0.625,
+    "omg_fraction_including_enumerated_ids": 0.9932,
+    "curated_by_kind": {
+     "PF": 0,
+     "IPR": 0,
+     "CATH": 0
+    },
+    "ambiguous": 0,
+    "chance_match_non_omg": 0,
+    "unattributed": 7,
+    "train_split_sequences_by_kind": {
+     "OMG": 320731,
+     "unattributed": 2156
+    },
+    "train_split_residues_by_kind": {
+     "OMG": 63602893,
+     "unattributed": 397123
+    },
+    "train_split_omg_residue_fraction": 0.9938,
+    "median_source_residues_per_family": {
+     "attributed_by_corpus_label": 180023.0,
+     "not_attributed_by_corpus_label": 180006.0
+    }
+   },
+   "fixed_d64m_M2048": {
+    "n_families": 2048,
+    "omg_by_corpus_label": 1231,
+    "omg_including_enumerated_ids": 2035,
+    "omg_fraction_lower_bound_corpus_label": 0.6011,
+    "omg_fraction_including_enumerated_ids": 0.9937,
+    "curated_by_kind": {
+     "PF": 0,
+     "IPR": 0,
+     "CATH": 0
+    },
+    "ambiguous": 0,
+    "chance_match_non_omg": 0,
+    "unattributed": 13,
+    "train_split_sequences_by_kind": {
+     "OMG": 320996,
+     "unattributed": 2013
+    },
+    "train_split_residues_by_kind": {
+     "OMG": 63590756,
+     "unattributed": 409462
+    },
+    "train_split_omg_residue_fraction": 0.9936,
+    "median_source_residues_per_family": {
+     "attributed_by_corpus_label": 90064.0,
+     "not_attributed_by_corpus_label": 90018.0
+    }
+   },
+   "fixed_d64m_M4096": {
+    "n_families": 4096,
+    "omg_by_corpus_label": 2274,
+    "omg_including_enumerated_ids": 4036,
+    "omg_fraction_lower_bound_corpus_label": 0.5552,
+    "omg_fraction_including_enumerated_ids": 0.9854,
+    "curated_by_kind": {
+     "PF": 10,
+     "IPR": 0,
+     "CATH": 0
+    },
+    "ambiguous": 0,
+    "chance_match_non_omg": 1,
+    "unattributed": 49,
+    "train_split_sequences_by_kind": {
+     "OMG": 319244,
+     "PF": 205,
+     "unattributed": 3352,
+     "chance_match_non_OMG": 61
+    },
+    "train_split_residues_by_kind": {
+     "OMG": 63082793,
+     "PF": 158365,
+     "unattributed": 742948,
+     "chance_match_non_OMG": 16027
+    },
+    "train_split_omg_residue_fraction": 0.9857,
+    "median_source_residues_per_family": {
+     "attributed_by_corpus_label": 45060.0,
+     "not_attributed_by_corpus_label": 18547.5
+    }
+   },
+   "fixed_d64m_M8192": {
+    "n_families": 8192,
+    "omg_by_corpus_label": 4291,
+    "omg_including_enumerated_ids": 8034,
+    "omg_fraction_lower_bound_corpus_label": 0.5238,
+    "omg_fraction_including_enumerated_ids": 0.9807,
+    "curated_by_kind": {
+     "PF": 39,
+     "IPR": 1,
+     "CATH": 2
+    },
+    "ambiguous": 0,
+    "chance_match_non_omg": 2,
+    "unattributed": 114,
+    "train_split_sequences_by_kind": {
+     "OMG": 316967,
+     "unattributed": 4472,
+     "PF": 768,
+     "CATH": 78,
+     "chance_match_non_OMG": 79,
+     "IPR": 19
+    },
+    "train_split_residues_by_kind": {
+     "OMG": 62432177,
+     "unattributed": 978156,
+     "PF": 539443,
+     "CATH": 19309,
+     "chance_match_non_OMG": 15276,
+     "IPR": 15860
+    },
+    "train_split_omg_residue_fraction": 0.9755,
+    "median_source_residues_per_family": {
+     "attributed_by_corpus_label": 18228.0,
+     "not_attributed_by_corpus_label": 18186.0
+    }
+   },
+   "knee_compact_d12m_M2048": {
+    "n_families": 2048,
+    "omg_by_corpus_label": 1231,
+    "omg_including_enumerated_ids": 2035,
+    "omg_fraction_lower_bound_corpus_label": 0.6011,
+    "omg_fraction_including_enumerated_ids": 0.9937,
+    "curated_by_kind": {
+     "PF": 0,
+     "IPR": 0,
+     "CATH": 0
+    },
+    "ambiguous": 0,
+    "chance_match_non_omg": 0,
+    "unattributed": 13,
+    "train_split_sequences_by_kind": {
+     "OMG": 60353,
+     "unattributed": 415
+    },
+    "train_split_residues_by_kind": {
+     "OMG": 11922853,
+     "unattributed": 77262
+    },
+    "train_split_omg_residue_fraction": 0.9936,
+    "median_source_residues_per_family": {
+     "attributed_by_corpus_label": 90064.0,
+     "not_attributed_by_corpus_label": 90018.0
+    }
+   },
+   "knee_compact_d12m_M512": {
+    "n_families": 512,
+    "omg_by_corpus_label": 336,
+    "omg_including_enumerated_ids": 509,
+    "omg_fraction_lower_bound_corpus_label": 0.6562,
+    "omg_fraction_including_enumerated_ids": 0.9941,
+    "curated_by_kind": {
+     "PF": 0,
+     "IPR": 0,
+     "CATH": 0
+    },
+    "ambiguous": 0,
+    "chance_match_non_omg": 0,
+    "unattributed": 3,
+    "train_split_sequences_by_kind": {
+     "OMG": 60215,
+     "unattributed": 337
+    },
+    "train_split_residues_by_kind": {
+     "OMG": 11931708,
+     "unattributed": 68317
+    },
+    "train_split_omg_residue_fraction": 0.9943,
+    "median_source_residues_per_family": {
+     "attributed_by_corpus_label": 180112.5,
+     "not_attributed_by_corpus_label": 180110.0
+    }
+   },
+   "knee_nested_d3000000_M512": {
+    "n_families": 512,
+    "omg_by_corpus_label": 336,
+    "omg_including_enumerated_ids": 509,
+    "omg_fraction_lower_bound_corpus_label": 0.6562,
+    "omg_fraction_including_enumerated_ids": 0.9941,
+    "curated_by_kind": {
+     "PF": 0,
+     "IPR": 0,
+     "CATH": 0
+    },
+    "ambiguous": 0,
+    "chance_match_non_omg": 0,
+    "unattributed": 3,
+    "train_split_sequences_by_kind": {
+     "OMG": 15174,
+     "unattributed": 91
+    },
+    "train_split_residues_by_kind": {
+     "OMG": 2982901,
+     "unattributed": 17113
+    },
+    "train_split_omg_residue_fraction": 0.9943,
+    "median_source_residues_per_family": {
+     "attributed_by_corpus_label": 180112.5,
+     "not_attributed_by_corpus_label": 180110.0
+    }
+   }
+  },
+  "source_pool_9200_families": {
+   "OMG": 4799,
+   "OMG_enumerated": 4210,
+   "unattributed": 130,
+   "PF": 52,
+   "chance_match_non_OMG": 4,
+   "CATH": 3,
+   "IPR": 2
+  }
+ },
+ "heldout_sets": {
+  "builder_rule": "`build_fixed_d_demand_bundles` reserves the unseen-homolog set per training family before selection (min(5, max(1, n // 8)) sequences per family), so it holds sequences of the training families; the unseen-fold set is CATH-labelled structures whose superfamilies and fold topologies are excluded from training.",
+  "splits": {
+   "fixed_d64m/eval_unseen_homolog_M1024.npz": {
+    "n_sequences": 2048,
+    "n_families": 1024,
+    "sequences_by_kind": {
+     "OMG": 1280,
+     "OMG_enumerated": 754,
+     "unattributed": 14
+    }
+   },
+   "fixed_d64m/eval_unseen_homolog_M2048.npz": {
+    "n_sequences": 2048,
+    "n_families": 2048,
+    "sequences_by_kind": {
+     "OMG": 1231,
+     "OMG_enumerated": 804,
+     "unattributed": 13
+    }
+   },
+   "fixed_d64m/eval_unseen_homolog_M4096.npz": {
+    "n_sequences": 2048,
+    "n_families": 2048,
+    "sequences_by_kind": {
+     "OMG": 1120,
+     "OMG_enumerated": 894,
+     "PF": 6,
+     "unattributed": 28
+    }
+   },
+   "fixed_d64m/eval_unseen_homolog_M512.npz": {
+    "n_sequences": 2048,
+    "n_families": 512,
+    "sequences_by_kind": {
+     "OMG": 1344,
+     "OMG_enumerated": 692,
+     "unattributed": 12
+    }
+   },
+   "fixed_d64m/eval_unseen_homolog_M8192.npz": {
+    "n_sequences": 2048,
+    "n_families": 2048,
+    "sequences_by_kind": {
+     "OMG": 1083,
+     "OMG_enumerated": 919,
+     "unattributed": 36,
+     "PF": 10
+    }
+   },
+   "fixed_d64m/eval_unseen_fold.npz": {
+    "n_sequences": 2048,
+    "n_families": 475,
+    "sequences_by_kind": {
+     "empty_label": 6,
+     "CATH_superfamily_code": 2042
+    }
+   },
+   "knee_compact_d12m/eval_unseen_homolog_M2048.npz": {
+    "n_sequences": 2048,
+    "n_families": 2048,
+    "sequences_by_kind": {
+     "OMG": 1231,
+     "OMG_enumerated": 804,
+     "unattributed": 13
+    }
+   },
+   "knee_compact_d12m/eval_unseen_homolog_M512.npz": {
+    "n_sequences": 2048,
+    "n_families": 512,
+    "sequences_by_kind": {
+     "OMG": 1344,
+     "OMG_enumerated": 692,
+     "unattributed": 12
+    }
+   },
+   "knee_compact_d12m/eval_unseen_fold.npz": {
+    "n_sequences": 2048,
+    "n_families": 475,
+    "sequences_by_kind": {
+     "empty_label": 6,
+     "CATH_superfamily_code": 2042
+    }
+   },
+   "knee_nested_d3000000/eval_unseen_homolog_M512.npz": {
+    "n_sequences": 2048,
+    "n_families": 512,
+    "sequences_by_kind": {
+     "OMG": 1344,
+     "OMG_enumerated": 692,
+     "unattributed": 12
+    }
+   },
+   "knee_nested_d3000000/eval_unseen_fold.npz": {
+    "n_sequences": 2048,
+    "n_families": 475,
+    "sequences_by_kind": {
+     "empty_label": 6,
+     "CATH_superfamily_code": 2042
+    }
+   }
+  }
+ },
+ "method": {
+  "hash": "ZLFAM_<n>: n = blake2b(normalize_family_id(label), digest_size=4) read little-endian (`family_str_to_uint32`, src/infosd/panmodal_arena/megacorpus.py); 0 is reserved for unannotated (dark) sequences",
+  "identification": {
+   "test_labels": "2,000 distinct labels of the M2000 calibration arm",
+   "exact_landings_on_9200_codes": 461,
+   "chance_expectation": 0.0043,
+   "other_hashes_tried_with_zero_landings": [
+    "crc32",
+    "adler32",
+    "blake2b-4 big-endian",
+    "blake2b-8 low/high 32 bits",
+    "md5/sha1/sha256 first 4 bytes",
+    "md5/sha256 first 8 hex"
+   ]
+  },
+  "resolution_corpora": [
+   "s3_4_expanded_bundle/splits/train_s3_4_expanded_balanced_full.npz",
+   "s3_4_expanded_bundle/splits/eval_unseen_homolog_s3_4_expanded_balanced_full.npz",
+   "s3_5_panmodal_megacorpus/step2_bundle/splits/train_panmodal_balanced_full.npz",
+   "s3_5_panmodal_megacorpus/step2_bundle/splits/eval_unseen_homolog_panmodal_balanced_full.npz"
+  ],
+  "distinct_corpus_labels": 103087,
+  "codes_resolved_by_corpus_label": 4856,
+  "codes_matching_more_than_one_corpus_label": 0,
+  "id_range_enumeration": {
+   "OMG:3300000000..OMG:3300199999": {
+    "candidates": 200000,
+    "matches_on_unresolved_codes": 3633,
+    "chance_expectation": 0.2
+   },
+   "OMG:ERZ0..OMG:ERZ9999999": {
+    "candidates": 10000000,
+    "matches_on_unresolved_codes": 589,
+    "chance_expectation": 10.11
+   },
+   "PF:PF00000..PF:PF99999": {
+    "candidates": 100000,
+    "matches_on_unresolved_codes": 0,
+    "chance_expectation": 0.1
+   },
+   "IPR:IPR000000..IPR:IPR999999": {
+    "candidates": 1000000,
+    "matches_on_unresolved_codes": 4,
+    "chance_expectation": 1.01
+   }
+  },
+  "sequence_level_check": {
+   "rule": "blake2b-8 digests of up to 16 member sequences per family, matched exactly against the two training corpora",
+   "families_with_a_sequence_match": 4883,
+   "families_with_both": 4856,
+   "label_agrees_with_sequence_match": 4856,
+   "label_disagrees": 0
+  },
+  "ambiguous": "a code reached by a corpus label and a different enumerated id (all candidates OMG); counted separately, not as OMG"
+ }
+}
