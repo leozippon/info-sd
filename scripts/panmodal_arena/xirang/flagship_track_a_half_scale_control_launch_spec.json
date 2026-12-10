@@ -1,0 +1,42 @@
+{
+  "nnodes": 1,
+  "master_port": 29500,
+  "track": "track_a_zero_leakage",
+  "run_dir": "s3_5_panmodal_flagship/capacity_control_half_scale",
+  "index_dir": "<SEALED_INDEX_DIR>",
+  "shard_root": "s3_5_panmodal_megacorpus",
+  "seed": 20261207,
+  "epoch_plan": {
+    "staged_tokens": {
+      "annotated_family": null,
+      "source_cluster": "<STAGED_SOURCE_CLUSTER_TOKENS>",
+      "cluster_less": "<STAGED_CLUSTER_LESS_TOKENS>",
+      "structure": "<STAGED_STRUCTURE_RESIDUES>"
+    },
+    "sequence_token_budgets": {
+      "annotated_family": "<EPOCH_ANNOTATED_FAMILY_TOKENS>",
+      "source_cluster": "<EPOCH_SOURCE_CLUSTER_TOKENS>",
+      "cluster_less": "<EPOCH_CLUSTER_LESS_TOKENS>"
+    },
+    "max_per_family": 64,
+    "max_per_source_cluster": "<MAX_PER_SOURCE_CLUSTER>"
+  },
+  "eval_bundle_tar": "s3_5_panmodal_megacorpus/_staging/step2_bundle.tar.gz",
+  "pydeps_tar": "_bundles/pydeps_cp311.tar",
+  "ibverbs_tar": "_bundles/ibverbs_focal.tar",
+  "sync_exclude_globs": [],
+  "trainer_args": [
+    "--arch-family", "isd_champion_moe_attnres_se3", "--scale-tier", "500m_iso_active",
+    "--run-id", "capacity_control_half_scale",
+    "--use-sequence-packing", "--pack-max-tokens", "2048", "--micro-batch-size", "4",
+    "--target-global-real-tokens", "1048576", "--global-batch-items", "4480",
+    "--struct-batch-ratio", "0.20",
+    "--open-ended-wsd-plateau", "--total-tokens", "500000000000",
+    "--warmup-tokens", "2400000000",
+    "--online-slope-window", "24",
+    "--max-retained-milestone-checkpoints", "4",
+    "--eval-every-steps", "1000", "--checkpoint-every-steps", "0", "--checkpoint-interval-sec", "2100",
+    "--milestone-async-eval-cmd",
+    "python3 scripts/panmodal_arena/eval_flagship_milestone.py request --checkpoint-path {ckpt_path} --output-dir {output_dir} --milestones-dir {milestones_dir} --run-id {run_id} --track {track} --milestone-stem {milestone_stem} --realized-tokens {realized_tokens} --global-step {global_step}"
+  ]
+}

@@ -1,5 +1,5 @@
 {
-  "nnodes": 7,
+  "nnodes": 6,
   "master_port": 29500,
   "track": "track_a_zero_leakage",
   "run_dir": "s3_5_panmodal_flagship/flagship_track_a",

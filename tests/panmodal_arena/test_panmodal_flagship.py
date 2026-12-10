@@ -1651,6 +1651,47 @@ def test_public_sampler_builder_draws_the_run_s_own_item_ids(tmp_path: Path, mon
         )
 
 
+def test_a_global_step_draws_the_same_documents_however_many_replicas_split_it(tmp_path: Path) -> None:
+    """A step's documents are a property of the seed, plan and global batch size, not of the node count.
+
+    The adjacent-capacity control runs on one node while the flagship runs on six, and reading them against each
+    other at matched realized tokens assumes each global step draws the same documents in both. That holds only if
+    the sampler assigns a step its items before sharding them across ranks, which is what this pins.
+    """
+    corpus, index_dir, full_index = _build_toy_epoch_plan_corpus(tmp_path)
+    seed, epoch_plan = 20261211, _toy_epoch_plan()
+    cfg = FlagshipConfig(
+        track=TRACK_A_ID,
+        run_id="toy_order_invariance",
+        model_spec=build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128),
+        bifurcation_spec=Stage3BifurcationSpec(
+            total_tokens=400_000, global_batch_tokens=500, open_ended_wsd_plateau=True, warmup_tokens_override=500,
+            seed=seed,
+        ),
+        struct_batch_ratio=0.25, micro_batch_size=2, pack_max_tokens=1024, target_global_real_tokens=500,
+        global_batch_items=8, online_slope_threshold=-1.0, precision="fp32", seed=seed, epoch_plan=epoch_plan,
+    )
+    plan = plan_epoch_shards(full_index.payload, full_index.index_sha256, seed, 0, epoch_plan)
+
+    def global_steps(num_replicas: int) -> list[list[int]]:
+        """The item ids each global step draws, gathered over every rank that holds part of it."""
+        per_rank = []
+        for rank in range(num_replicas):
+            sampler = flagship_mod.build_flagship_step_sampler(
+                IndexedPanModalDataset(full_index.select_shards(plan["seq_shards"], plan["struct3d_shards"])),
+                cfg, global_batch_size=8, num_replicas=num_replicas, rank=rank, seed=seed,
+            )
+            sampler.set_epoch(0)
+            per_rank.append([list(b) for b in sampler])
+        assert len({len(r) for r in per_rank}) == 1, "ranks disagree on the step count"
+        return [sorted(i for r in per_rank for i in r[s]) for s in range(len(per_rank[0]))]
+
+    one_node = global_steps(1)
+    assert one_node and all(len(step) == 8 for step in one_node)
+    for num_replicas in (2, 4, 8):
+        assert global_steps(num_replicas) == one_node, f"data order changed at num_replicas={num_replicas}"
+
+
 # --------------------------------------------------------------------------- #
 # 6. Realized-Token WSD, Open-Ended Steady-State Plateau, Retention Cap, & Legacy Compat
 # --------------------------------------------------------------------------- #
