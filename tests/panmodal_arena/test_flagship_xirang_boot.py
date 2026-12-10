@@ -1,17 +1,119 @@
-"""Xirang flagship boot: control files apply once per content; milestone checkpoints are uploaded once and verified."""
+"""Xirang flagship boot: control files apply once per content; milestone checkpoints are uploaded once and verified;
+epoch shards are staged file by file, verified against the index, freed when the plan drops them and relayed."""
 from __future__ import annotations
 
 import hashlib
+import http.server
 import json
 from pathlib import Path
 import sys
+import threading
 import time
+import urllib.error
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.panmodal_arena.xirang import boot_flagship  # noqa: E402
+from scripts.panmodal_arena.xirang import stage_epoch_shards as stager  # noqa: E402
+
+# Stand-in for the index contract (per-file sizes and digests in each entry, `verify_staged_shard`) until it lands
+TRAINING_FILES = ("offsets.bin", "tokens.bin")
+
+
+def _sha(body: bytes) -> str:
+    return hashlib.sha256(body).hexdigest()
+
+
+def _write_shard(source_root: Path, rel: str, fill: bytes) -> dict:
+    """A sealed shard on the source, with one file training does not read; return its index entry."""
+    d = source_root / rel
+    d.mkdir(parents=True)
+    files = {"tokens.bin": fill * 4096, "offsets.bin": fill[:1] * 64, "source_cluster_ids.bin": b"\x07" * 32}
+    for name, body in files.items():
+        (d / name).write_bytes(body)
+    manifest = json.dumps({"shard_id": d.name, "files": {n: {"sha256": _sha(b)} for n, b in files.items()}}).encode()
+    (d / stager.MANIFEST_FILENAME).write_bytes(manifest)
+    (d / stager.MANIFEST_SIDECAR_FILENAME).write_text(f"{_sha(manifest)}  {stager.MANIFEST_FILENAME}\n")
+    return {"rel_path": rel, "manifest_sha256": _sha(manifest),
+            "training_files": {n: {"size_bytes": len(files[n]), "sha256": _sha(files[n])} for n in TRAINING_FILES}}
+
+
+def _verify_staged_shard(entry: dict, root: Path) -> None:
+    d = root / entry["rel_path"]
+    if {p.name for p in d.iterdir()} != {stager.MANIFEST_FILENAME, stager.MANIFEST_SIDECAR_FILENAME, *TRAINING_FILES}:
+        raise RuntimeError(f"unexpected files in {d}")
+    if (d / stager.MANIFEST_SIDECAR_FILENAME).read_text().split()[0] != entry["manifest_sha256"]:
+        raise RuntimeError(f"manifest sidecar of {d} disagrees with the index")
+
+
+class _LocalSource:
+    """A directory standing in for the hub; records every file opened."""
+
+    def __init__(self, root: Path) -> None:
+        self.root, self.opened = root, []
+
+    def __call__(self, rel: str):
+        self.opened.append(rel)
+        return (self.root / rel).open("rb")
+
+
+def test_a_tampered_shard_file_is_refused(tmp_path: Path) -> None:
+    source = _LocalSource(tmp_path / "hub")
+    entry = _write_shard(source.root, "seq_shards/a", b"ACDE")
+    tokens = source.root / "seq_shards/a/tokens.bin"
+    body = bytearray(tokens.read_bytes())
+    body[100] ^= 1  # same size, one bit flipped
+    tokens.write_bytes(bytes(body))
+    shm = tmp_path / "shm"
+    with pytest.raises(RuntimeError, match="does not match the corpus index"):
+        stager.stage_planned_shards(source, [entry], shm, verify=_verify_staged_shard)
+    staged = shm / "seq_shards/a"
+    assert not (staged / "tokens.bin").exists() and not list(staged.glob(".*.part"))
+    assert stager.read_ledger(shm) == {}
+
+
+def test_rotation_frees_unplanned_shards_and_never_refetches_a_verified_one(tmp_path: Path) -> None:
+    source = _LocalSource(tmp_path / "hub")
+    a, b, c = (_write_shard(source.root, f"seq_shards/{n}", n.encode() * 3) for n in "abc")
+    shm = tmp_path / "shm"
+    first = stager.stage_planned_shards(source, [a, b], shm, verify=_verify_staged_shard)
+    assert first["n_shards_fetched"] == 2 and first["bytes_verified"] == first["bytes_fetched"] > 0
+    assert not (shm / "seq_shards/a/source_cluster_ids.bin").exists()  # only what training reads is staged
+
+    source.opened.clear()
+    second = stager.stage_planned_shards(source, [b, c], shm, verify=_verify_staged_shard)
+    assert not (shm / "seq_shards/a").exists() and second["bytes_freed"] > 0
+    assert source.opened and all(rel.startswith("seq_shards/c/") for rel in source.opened)
+    assert [second[k] for k in ("n_shards_planned", "n_shards_fetched", "n_shards_kept", "n_shards_freed")] == [2, 1, 1, 1]
+    assert sorted(stager.read_ledger(shm)) == ["seq_shards/b", "seq_shards/c"]
+
+
+def test_peers_stage_verified_files_through_the_node0_relay(tmp_path: Path, monkeypatch) -> None:
+    node0 = tmp_path / "node0"
+    monkeypatch.setattr(boot_flagship, "SHM_ROOT", node0)
+    hub = _LocalSource(tmp_path / "hub")
+    entries = [_write_shard(hub.root, f"struct3d_shards/{n}", n.encode() * 5) for n in "xy"]
+    stager.stage_planned_shards(hub, entries, node0 / "mc", verify=_verify_staged_shard)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), boot_flagship._RelayHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(boot_flagship, "RELAY_PORT", server.server_address[1])
+    try:
+        relay = boot_flagship.shard_source(None, {}, 1, "127.0.0.1")
+        peer_mc = tmp_path / "node1" / "mc"
+        record = stager.stage_planned_shards(relay, entries, peer_mc, verify=_verify_staged_shard)
+        assert record["n_shards_fetched"] == 2
+        for p in (node0 / "mc").rglob("*.bin"):
+            assert (peer_mc / p.relative_to(node0 / "mc")).read_bytes() == p.read_bytes()
+        with pytest.raises(urllib.error.HTTPError):  # nothing outside the node's staged tree is served
+            relay("../../hub/struct3d_shards/x/tokens.bin")
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 class _MemoryHub:

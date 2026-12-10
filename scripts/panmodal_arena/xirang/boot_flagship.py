@@ -43,6 +43,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 SHM_ROOT = Path("/dev/shm/infosd_flagship")
@@ -86,6 +87,10 @@ class Hub:
 
     def _open(self, path: str, timeout: float = 600.0):
         return urllib.request.urlopen(urllib.request.Request(f"{self.url}{path}", headers=self._hdr), timeout=timeout)
+
+    def open_file(self, rel: str):
+        """A readable stream of one stored file; HTTP errors (404 included) raise."""
+        return self._open(f"/file/{rel}")
 
     def read_bytes(self, rel: str, timeout: float = 60.0) -> bytes | None:
         try:
@@ -181,25 +186,44 @@ def stage_from_hub(hub: Hub, spec: dict) -> None:
 
 
 class _RelayHandler(http.server.BaseHTTPRequestHandler):
-    """Node-0 relay: streams the staged inputs (+ resume checkpoint) to peers and records which peers finished."""
+    """Node-0 relay: streams the staged inputs (+ resume checkpoint) to peers and records which peers finished.
+
+    `/tar` streams the staged tree; `/file/<rel>` streams one file under `SHM_ROOT` (404 for anything else)."""
 
     staged_peers: set[int] = set()
 
     def log_message(self, fmt: str, *args) -> None:  # noqa: ARG002
         return
 
+    def _empty(self, code: int) -> None:
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _send_file(self, rel: str) -> None:
+        root = SHM_ROOT.resolve()
+        target = (root / rel).resolve()
+        if root not in target.parents or not target.is_file():
+            self._empty(404)
+            return
+        with target.open("rb") as fh:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(os.fstat(fh.fileno()).st_size))
+            self.end_headers()
+            shutil.copyfileobj(fh, self.wfile, CHUNK)
+
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
+        if path.startswith("/file/"):
+            self._send_file(urllib.parse.unquote(path[len("/file/"):]))
+            return
         if path.startswith("/staged/"):
             _RelayHandler.staged_peers.add(int(path.rsplit("/", 1)[1]))
-            self.send_response(200)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            self._empty(200)
             return
         if path != "/tar":
-            self.send_response(404)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            self._empty(404)
             return
         self.send_response(200)
         self.send_header("Content-Type", "application/x-tar")
@@ -209,6 +233,17 @@ class _RelayHandler(http.server.BaseHTTPRequestHandler):
         assert proc.stdout is not None
         shutil.copyfileobj(proc.stdout, self.wfile, CHUNK)
         proc.wait()
+
+
+def shard_source(hub: Hub, spec: dict, node_rank: int, master_addr: str):
+    """Where this node reads corpus shard files (`rel` under the corpus root) for `stage_epoch_shards`.
+
+    Node 0 reads the shard root on shared storage through the hub; the other nodes read node 0's staged `mc/` tree
+    through its relay. A shared-storage mount would be one more branch here, opening `<mount>/<shard_root>/<rel>`."""
+    if node_rank == 0:
+        return lambda rel: hub.open_file(f"{spec['shard_root']}/{rel}")
+    relay = f"http://{master_addr}:{RELAY_PORT}/file/mc"
+    return lambda rel: urllib.request.urlopen(f"{relay}/{rel}", timeout=600)
 
 
 def stage_from_peer(master_addr: str, node_rank: int) -> None:
