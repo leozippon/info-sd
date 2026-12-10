@@ -21,6 +21,10 @@ index`).
 
 Before popping a task the worker requires `--min-free-gib + --max-scratch-gib` free on its scratch filesystem, so a
 worker sharing a disk (for example a sidecar in a GPU pod) never takes work that could eat into the reserve.
+
+Workers outlive code updates (a sidecar runs as long as its GPU job). With `--code-pointer`, a hub file naming the
+current code bundle, the worker checks it between tasks and exits with `EXIT_CODE_MOVED` when it names a bundle other
+than `--code-rel`, its own; the boot script then restarts it on the new bundle.
 """
 from __future__ import annotations
 
@@ -45,6 +49,8 @@ STREAMER = REPO_ROOT / "scripts/panmodal_arena/stream_xirang_panmodal_megacorpus
 TRACK_A = "zero_leakage"
 TRACK_B = "open_comparable_complement"
 LOG_UPLOAD_SEC = 300.0
+CODE_CHECK_SEC = 300.0
+EXIT_CODE_MOVED = 75
 
 
 def _peak_child_rss() -> str:
@@ -109,6 +115,11 @@ class Hub:
             raise RuntimeError(f"Truncated hub download {rel}: {got} of {want} bytes")
         os.replace(tmp, dest)
         return dest
+
+    def read_text(self, rel: str) -> str:
+        req = urllib.request.Request(f"{self.url}/file/{urllib.parse.quote(rel)}", headers=self.headers, method="GET")
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.read().decode("utf-8")
 
     def extract_tar(self, rel: str, dest_dir: Path) -> None:
         """Extract a tar from the hub while it streams in, so no copy of the tar itself takes scratch space; an
@@ -319,6 +330,8 @@ def main() -> int:
     )
     ap.add_argument("--lease-sec", type=float, default=900.0)
     ap.add_argument("--max-idle-sec", type=float, default=4 * 3600.0)
+    ap.add_argument("--code-pointer", default="", help="Hub file naming the current code bundle (empty: no checks).")
+    ap.add_argument("--code-rel", default="", help="The code bundle this worker runs.")
     args = ap.parse_args()
     hub = Hub(os.environ["MEGACORPUS_HUB_URL"], os.environ["MEGACORPUS_HUB_TOKEN"])
     log_p = args.scratch / "logs" / f"{args.worker_id}.log"
@@ -344,10 +357,21 @@ def main() -> int:
         f"worker started (threads={args.threads}, scratch={args.scratch}, nice={os.nice(0)}, "
         f"cpus={sorted(os.sched_getaffinity(0))}, as_cap_gib={'none' if as_cap < 0 else round(as_cap / 2**30, 1)})"
     )
-    idle_since, disk_gated = time.time(), False
+    idle_since, disk_gated, code_checked = time.time(), False, 0.0
     need_gib = args.min_free_gib + args.max_scratch_gib
     task_kinds = [k.strip() for k in str(args.task_kinds).split(",") if k.strip()]
     while time.time() - idle_since < args.max_idle_sec:
+        if args.code_pointer and time.time() - code_checked >= CODE_CHECK_SEC:
+            code_checked = time.time()
+            try:
+                current = hub.read_text(args.code_pointer).strip()
+            except Exception as exc:  # the hub may be restarting; keep the running code
+                wlog(f"code pointer unreadable ({exc}); keeping {args.code_rel}")
+                current = args.code_rel
+            if current != args.code_rel:
+                wlog(f"code bundle is now {current}; exiting to restart on it")
+                hub.stage(f"logs/ingest_workers/{args.worker_id}.log", log_p)
+                return EXIT_CODE_MOVED
         free_gib = shutil.disk_usage(args.scratch).free / 2**30
         if free_gib < need_gib:  # never pop work that could eat into the reserve; counts as idle time
             if not disk_gated:
