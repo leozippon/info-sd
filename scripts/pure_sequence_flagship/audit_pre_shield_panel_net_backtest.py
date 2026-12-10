@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-Retrain Legacy-Panel Overlap Audit & Net S3.4 Backtest (`M500`, `M1000`, `M2000`, `D_full`).
+"""Zero-Retrain Pre-Shield Panel Overlap Audit & Net Pure-Sequence Flagship Backtest (`M500`, `M1000`, `M2000`, `D_full`).
 
 Audits `train_s3_4_expanded_balanced_full.npz` against all five holdout splits in
 `s3_4_expanded_bundle` (`eval_unseen_fold`, `eval_unseen_homolog_s3_4_expanded_balanced_full`,
@@ -7,7 +7,7 @@ Audits `train_s3_4_expanded_balanced_full.npz` against all five holdout splits i
   1. Exact sequence SHA-256 overlap, and
   2. Sequence identity `>= 50%` overlap (`>= 30%` on `eval_unseen_fold`) via `DIAMOND blastp`.
 
-Evaluates the verified `S3.4` flagship checkpoint (`eq4b_977m`, `B_ext(Z) = 0`) under the exact
+Evaluates the verified pure-sequence flagship checkpoint (`eq4b_977m`, `B_ext(Z) = 0`) under the exact
 16-draw deterministic MLM-15% protocol and unseen-fold optimal temperature `T_uf^*` from
 `evaluate_three_tier_bits`, reporting both unfiltered ("all records") and strict zero-overlap
 ("net") cross-entropy (`bits/res`), calibrated `delta_h_spec_cal`, and `net - raw` deltas without
@@ -81,10 +81,10 @@ AUDITED_HOLDOUT_SPLITS: tuple[str, ...] = (
     "eval_unseen_homolog_M500",
 )
 
-S3_4_BASE_EVAL_SEED: int = 20261129
-S3_4_TRAIN_EVAL_SEED: int = S3_4_BASE_EVAL_SEED + 0 * 101  # 20261129
-S3_4_HOMOLOG_EVAL_SEED: int = S3_4_BASE_EVAL_SEED + 1 * 101  # 20261230
-S3_4_UNSEEN_FOLD_EVAL_SEED: int = S3_4_BASE_EVAL_SEED + 2 * 101  # 20261331
+PURE_SEQ_BASE_EVAL_SEED: int = 20261129
+PURE_SEQ_TRAIN_EVAL_SEED: int = PURE_SEQ_BASE_EVAL_SEED + 0 * 101  # 20261129
+PURE_SEQ_HOMOLOG_EVAL_SEED: int = PURE_SEQ_BASE_EVAL_SEED + 1 * 101  # 20261230
+PURE_SEQ_UNSEEN_FOLD_EVAL_SEED: int = PURE_SEQ_BASE_EVAL_SEED + 2 * 101  # 20261331
 
 
 def _now_utc() -> str:
@@ -225,7 +225,7 @@ def detect_exact_and_diamond_overlaps(
         )
         base_tmp = Path(work_dir) if work_dir is not None else Path(tempfile.gettempdir())
         base_tmp.mkdir(parents=True, exist_ok=True)
-        tmp_dir = Path(tempfile.mkdtemp(prefix="s3_4_overlap_audit_", dir=str(base_tmp)))
+        tmp_dir = Path(tempfile.mkdtemp(prefix="pre_shield_overlap_audit_", dir=str(base_tmp)))
         try:
             train_faa = tmp_dir / "train_target.fasta"
             query_faa = tmp_dir / "holdouts_query.fasta"
@@ -828,7 +828,7 @@ def summarize_filtered_panel_bits(
     }
 
 
-def audit_s3_5_track_a_shield_status(
+def audit_track_a_shield_status(
     holdout_panels: Mapping[str, Mapping[str, Any]],
     *,
     track_a_index_json: Path | None = None,
@@ -860,7 +860,7 @@ def audit_s3_5_track_a_shield_status(
         idx_sha = verify_sha256_sidecar(idx_p) if Path(f"{idx_p}.sha256").is_file() else sha256_file(idx_p)
         idx_doc = json.loads(idx_p.read_text(encoding="utf-8"))
         seq_shards = list(idx_doc.get("seq_shards") or [])
-        s34_seed_shards = [s for s in seq_shards if str(s.get("source_tag", "")) == "s3_4_expanded_seed"]
+        pure_seq_seed_shards = [s for s in seq_shards if str(s.get("source_tag", "")) == "s3_4_expanded_seed"]
         out.update(
             {
                 "track_a_index_inspected": True,
@@ -868,9 +868,9 @@ def audit_s3_5_track_a_shield_status(
                 "track_a_total_sequences": int(idx_doc.get("total_sequences", 0)),
                 "track_a_total_sequence_tokens": int(idx_doc.get("total_sequence_tokens", 0)),
                 "track_a_n_seq_shards": len(seq_shards),
-                "track_a_n_s3_4_seed_shards": len(s34_seed_shards),
+                "track_a_n_s3_4_seed_shards": len(pure_seq_seed_shards),
                 "track_a_s3_4_seed_sequences_active": int(
-                    sum(int(s.get("n_sequences_active", 0)) for s in s34_seed_shards)
+                    sum(int(s.get("n_sequences_active", 0)) for s in pure_seq_seed_shards)
                 ),
             }
         )
@@ -949,12 +949,12 @@ def parse_args() -> argparse.Namespace:
         / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage3_flagship/s3_4_flagship_summary.json",
     )
     p.add_argument(
-        "--s3-5-track-a-index-json",
+        "--track-a-index-json",
         type=Path,
         default=REPO_ROOT
         / "results/flagship_sizing_and_pretraining/panmodal_flagship/megacorpus_indices/track_a_zero_leakage_index.json",
     )
-    p.add_argument("--s3-5-megacorpus-dir", type=Path, default=None)
+    p.add_argument("--megacorpus-dir", type=Path, default=None)
     p.add_argument(
         "--out-json",
         type=Path,
@@ -985,7 +985,7 @@ def main() -> None:
     ckpt_path = args.ckpt_path.resolve()
     ckpt_sha256 = verify_sha256_sidecar(ckpt_path)
     print(
-        f"[s3.4-net-backtest] Verified SHA-256 seals:\n"
+        f"[pre-shield-net-backtest] Verified SHA-256 seals:\n"
         f"  bundle_manifest: {bundle_manifest_sha256}\n"
         f"  checkpoint:      {ckpt_sha256}",
         flush=True,
@@ -1013,7 +1013,7 @@ def main() -> None:
 
     diamond_bin = resolve_diamond_binary(args.diamond_bin)
     print(
-        f"[s3.4-net-backtest] Auditing 5 holdout splits against train_s3_4_expanded_balanced_full "
+        f"[pre-shield-net-backtest] Auditing 5 holdout splits against train_s3_4_expanded_balanced_full "
         f"({train_store.n_sequences:,} seqs; diamond={'enabled' if diamond_bin else 'unavailable'})...",
         flush=True,
     )
@@ -1040,20 +1040,20 @@ def main() -> None:
             flush=True,
         )
 
-    s3_5_shield_audit = audit_s3_5_track_a_shield_status(
+    track_a_shield_audit = audit_track_a_shield_status(
         holdout_panels,
-        track_a_index_json=args.s3_5_track_a_index_json,
-        megacorpus_dir=args.s3_5_megacorpus_dir,
+        track_a_index_json=args.track_a_index_json,
+        megacorpus_dir=args.megacorpus_dir,
     )
 
-    # 2. Load S3.4 flagship checkpoint onto 1 GPU and run 16-draw deterministic MLM-15% backtest
+    # 2. Load pure-sequence flagship checkpoint onto 1 GPU and run 16-draw deterministic MLM-15% backtest
     dev = torch.device(args.device)
     use_bf16 = args.dtype in ("bf16", "bfloat16") and dev.type == "cuda"
     torch_dt = torch.bfloat16 if use_bf16 else torch.float32
     precision_str = "bf16" if use_bf16 else "fp32"
 
     print(
-        f"[s3.4-net-backtest] Loading S3.4 flagship backbone on {dev} ({precision_str})...",
+        f"[pre-shield-net-backtest] Loading pure-sequence flagship backbone on {dev} ({precision_str})...",
         flush=True,
     )
     backbone, r_spec, ckpt_meta = load_flagship_backbone(
@@ -1070,7 +1070,7 @@ def main() -> None:
     train_sub_eval = evaluate_split_per_sequence_mlm15(
         backbone,
         train_sub_store,
-        eval_seed=S3_4_TRAIN_EVAL_SEED,
+        eval_seed=PURE_SEQ_TRAIN_EVAL_SEED,
         batch_size=args.batch_size,
         precision=precision_str,
         n_draws=args.n_draws,
@@ -1081,7 +1081,7 @@ def main() -> None:
     uf_eval = evaluate_split_per_sequence_mlm15(
         backbone,
         holdout_stores["eval_unseen_fold"],
-        eval_seed=S3_4_UNSEEN_FOLD_EVAL_SEED,
+        eval_seed=PURE_SEQ_UNSEEN_FOLD_EVAL_SEED,
         batch_size=args.batch_size,
         precision=precision_str,
         n_draws=args.n_draws,
@@ -1141,7 +1141,7 @@ def main() -> None:
             }
 
     print(
-        f"[s3.4-net-backtest] eval_unseen_fold: H_raw={h_uf_raw:.6f}, "
+        f"[pre-shield-net-backtest] eval_unseen_fold: H_raw={h_uf_raw:.6f}, "
         f"H_cal={h_uf_cal:.6f}, T_uf*={t_opt_uf:.6f}, Delta_cal={delta_cal_uf:.6e}",
         flush=True,
     )
@@ -1152,7 +1152,7 @@ def main() -> None:
         h_eval = evaluate_split_per_sequence_mlm15(
             backbone,
             holdout_stores[h_split],
-            eval_seed=S3_4_HOMOLOG_EVAL_SEED,
+            eval_seed=PURE_SEQ_HOMOLOG_EVAL_SEED,
             batch_size=args.batch_size,
             precision=precision_str,
             n_draws=args.n_draws,
@@ -1214,9 +1214,9 @@ def main() -> None:
             "n_draws": int(args.n_draws),
             "precision": precision_str,
             "batch_size": int(args.batch_size),
-            "train_eval_seed": S3_4_TRAIN_EVAL_SEED,
-            "homolog_eval_seed": S3_4_HOMOLOG_EVAL_SEED,
-            "unseen_fold_eval_seed": S3_4_UNSEEN_FOLD_EVAL_SEED,
+            "train_eval_seed": PURE_SEQ_TRAIN_EVAL_SEED,
+            "homolog_eval_seed": PURE_SEQ_HOMOLOG_EVAL_SEED,
+            "unseen_fold_eval_seed": PURE_SEQ_UNSEEN_FOLD_EVAL_SEED,
             "H0_bits_aa20": float(LOG2_20),
             "calibration_transfer_rule": (
                 "Scalar temperature T_uf^* fit via 32-step golden-section search on eval_unseen_fold "
@@ -1248,7 +1248,7 @@ def main() -> None:
             "flagship_summary_reproduction_check": summary_repro_check,
         },
         "overlap_audit_vs_train_s3_4_expanded_balanced_full": overlap_audit,
-        "s3_5_track_a_and_shield_audit": s3_5_shield_audit,
+        "s3_5_track_a_and_shield_audit": track_a_shield_audit,
         "homolog_panels_zero_retrain_backtest": homolog_panels_backtest,
         "total_wall_sec": round(time.perf_counter() - t0, 2),
     }
@@ -1257,7 +1257,7 @@ def main() -> None:
     out_path = args.out_json.resolve()
     out_sha = write_json_with_sha256(out_path, payload)
     print(
-        f"[s3.4-net-backtest] Atomically wrote {out_path} (+ .sha256: {out_sha}) "
+        f"[pre-shield-net-backtest] Atomically wrote {out_path} (+ .sha256: {out_sha}) "
         f"in {payload['total_wall_sec']:.2f}s.",
         flush=True,
     )

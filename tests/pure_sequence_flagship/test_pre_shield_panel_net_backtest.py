@@ -1,4 +1,4 @@
-"""Unit and real-binary integration tests for S3.4 legacy-panel overlap audit, shield split lists, and net backtest."""
+"""Unit and real-binary integration tests for the pre-shield panel overlap audit, shield split lists, and net backtest."""
 from __future__ import annotations
 
 import ast
@@ -22,9 +22,9 @@ from scripts.panmodal_arena.build_panmodal_zero_leakage_corpus import (  # noqa:
 from scripts.panmodal_arena.stream_xirang_panmodal_megacorpus import (  # noqa: E402
     prepare_consolidated_3layer_shield,
 )
-from scripts.pure_sequence_flagship.audit_legacy_panel_net_backtest import (  # noqa: E402
+from scripts.pure_sequence_flagship.audit_pre_shield_panel_net_backtest import (  # noqa: E402
     SHIELDED_HOMOLOG_HOLDOUT_SPLITS,
-    audit_s3_5_track_a_shield_status,
+    audit_track_a_shield_status,
     detect_exact_and_diamond_overlaps,
     load_split_with_decoded_sequences,
     resolve_diamond_binary,
@@ -84,26 +84,26 @@ def test_shield_split_lists_include_m500_and_m1000_and_end_to_end_shield(tmp_pat
 
     # End-to-end check that `prepare_consolidated_3layer_shield` ingests M500 & M1000 into holdout_sha256.bin & homolog_50.dmnd
     rng = np.random.Generator(np.random.PCG64(20261209))
-    s34_dir = tmp_path / "s3_4_mini"
-    (s34_dir / "splits").mkdir(parents=True)
+    pure_seq_dir = tmp_path / "pure_seq_mini"
+    (pure_seq_dir / "splits").mkdir(parents=True)
     uf_seq = _rand_aa20_seq(rng, 72)
     m500_seq = _rand_aa20_seq(rng, 76)
     m1000_seq = _rand_aa20_seq(rng, 80)
 
     save_fast_packed_split_npz(
-        s34_dir / "splits/eval_unseen_fold.npz",
+        pure_seq_dir / "splits/eval_unseen_fold.npz",
         [AnnotatedSequence(seq_id="UF_0001", sequence=uf_seq, cath_h="9.90.90.10", cath_t="9.90.90")],
     )
     save_fast_packed_split_npz(
-        s34_dir / "splits/eval_unseen_homolog_M500.npz",
+        pure_seq_dir / "splits/eval_unseen_homolog_M500.npz",
         [AnnotatedSequence(seq_id="M500_H01", sequence=m500_seq, cath_h="1.10.10.10", cath_t="1.10.10")],
     )
     save_fast_packed_split_npz(
-        s34_dir / "splits/eval_unseen_homolog_M1000.npz",
+        pure_seq_dir / "splits/eval_unseen_homolog_M1000.npz",
         [AnnotatedSequence(seq_id="M1000_H01", sequence=m1000_seq, cath_h="2.40.50.10", cath_t="2.40.50")],
     )
     write_json_with_sha256(
-        s34_dir / "bundle_manifest.json",
+        pure_seq_dir / "bundle_manifest.json",
         {"schema": BUNDLE_SCHEMA, "unseen_fold_topologies": ["9.90.90"], "benchmarks": {}},
     )
 
@@ -154,7 +154,7 @@ def test_shield_split_lists_include_m500_and_m1000_and_end_to_end_shield(tmp_pat
     manifest = prepare_consolidated_3layer_shield(
         shield_dir=shield_dir,
         work_dir=tmp_path / "work",
-        s3_4_bundle_dir=s34_dir,
+        s3_4_bundle_dir=pure_seq_dir,
         diamond_bin=REPO_ROOT / "external/tools/diamond/diamond",
         foldseek_tarball_or_bin=REPO_ROOT / "external/tools/foldseek-linux-avx2.tar.gz",
         wt_backbones_3d_dir=wt_dir,
@@ -166,7 +166,7 @@ def test_shield_split_lists_include_m500_and_m1000_and_end_to_end_shield(tmp_pat
     assert manifest["layer2"]["homolog_50_by_source"]["eval_unseen_homolog_M500"] == 1
     assert manifest["layer2"]["homolog_50_by_source"]["eval_unseen_homolog_M1000"] == 1
 
-    shield_audit = audit_s3_5_track_a_shield_status(
+    shield_audit = audit_track_a_shield_status(
         {
             "eval_unseen_homolog_M500": {"seq_ids": ["M500_H01"], "sequences": [m500_seq]},
             "eval_unseen_homolog_M1000": {"seq_ids": ["M1000_H01"], "sequences": [m1000_seq]},
@@ -179,7 +179,7 @@ def test_shield_split_lists_include_m500_and_m1000_and_end_to_end_shield(tmp_pat
 
 def test_verify_sha256_sidecar_happy_and_negative_paths(tmp_path: Path) -> None:
     payload = tmp_path / "artifact.bin"
-    payload.write_bytes(b"canonical_s3_4_payload_bytes")
+    payload.write_bytes(b"canonical_pure_seq_payload_bytes")
     digest = sha256_file(payload)
 
     # Missing sidecar -> FileNotFoundError
@@ -191,7 +191,7 @@ def test_verify_sha256_sidecar_happy_and_negative_paths(tmp_path: Path) -> None:
     assert verify_sha256_sidecar(payload) == digest
 
     # Corrupted payload -> ValueError
-    payload.write_bytes(b"corrupted_s3_4_payload_bytes")
+    payload.write_bytes(b"corrupted_pure_seq_payload_bytes")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         verify_sha256_sidecar(payload)
 
@@ -272,7 +272,7 @@ def test_overlap_detector_exact_and_real_diamond_homology(tmp_path: Path) -> Non
     assert uf["overlapping_union_seq_ids"] == ["UF_LEAK45_1"]
 
     # Temporary DIAMOND scratch directory must be cleaned up unconditionally
-    assert list(work_dir.glob("s3_4_overlap_audit_*")) == []
+    assert list(work_dir.glob("pre_shield_overlap_audit_*")) == []
 
 
 def test_net_metric_filtering_and_three_tier_conservation() -> None:
@@ -388,7 +388,7 @@ def test_canonical_backtest_receipt_integrity_and_invariants() -> None:
         / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage3_flagship/s3_4_legacy_panel_net_backtest.json"
     )
     if not receipt_path.is_file():
-        pytest.skip("Canonical S3.4 legacy-panel backtest receipt not present locally")
+        pytest.skip("Canonical pre-shield panel backtest receipt not present locally")
 
     verify_sha256_sidecar(receipt_path)
     doc = json.loads(receipt_path.read_text(encoding="utf-8"))
