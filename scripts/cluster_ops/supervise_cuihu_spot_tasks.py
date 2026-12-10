@@ -157,7 +157,8 @@ def decide(
     ``jobs`` are the pool jobs named exactly like the task, newest first, or None when the listing failed;
     ``done`` tells whether the task's done path exists and is None when it could not be checked.
     ``failure_kinds`` maps Failed job ids to ``crashed`` or ``killed`` for a task with an exit marker; then a
-    Failed latest job without a kind is undecided and only crashes count toward the crash-loop halt.
+    Failed latest job without a kind is undecided and only crashes count toward the crash-loop halt, so a
+    ``killed`` job needs no elapsed run time.
     """
     if task_state["complete"]:
         return Decision("complete", task_state["complete"])
@@ -187,7 +188,8 @@ def decide(
         if kind is None:
             return Decision("skip", f"{seen}; exit marker unavailable")
         seen = f"{seen} ({kind})"
-    fast = [_failed_fast(job, policy.fast_fail_sec) for job in jobs[:2]]
+    kinds = failure_kinds or {}
+    fast = [False if kinds.get(job.get("job_id")) == "killed" else _failed_fast(job, policy.fast_fail_sec) for job in jobs[:2]]
     if None in fast:
         return Decision("skip", f"{seen}; a failed job lacks its elapsed run time")
     if failure_kinds is not None:

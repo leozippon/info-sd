@@ -78,6 +78,12 @@ def test_only_marker_crashes_count_toward_the_crash_loop_halt() -> None:
     assert sup.decide(state(), jobs, False, NOW, POLICY, {"j1": "crashed"}).detail == "latest job j2 Failed; exit marker unavailable"
 
 
+def test_killed_job_without_elapsed_time_does_not_block_the_resubmit() -> None:
+    jobs = [{**job("j1", 10010), "elapsed": None}]
+    assert sup.decide(state(), jobs, False, NOW, POLICY, {"j1": "killed"}).action == "submit"
+    assert sup.decide(state(), jobs, False, NOW, POLICY, {"j1": "crashed"}).action == "skip"
+
+
 class FakeClient:
     """``held`` is the pool's non-terminal GPU count and ``markers`` the exit markers by path; None makes either
     check fail, so tests without a cap or marker task prove it unused."""
