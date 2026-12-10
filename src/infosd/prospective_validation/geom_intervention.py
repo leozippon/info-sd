@@ -83,6 +83,7 @@ from ..panmodal_arena.megacorpus import (
     StreamingCandidate3D,
     Struct3DMegacorpusShard,
     decode_tokens_u8,
+    reconstruct_ncaco_from_ca_trace,
     seq_sha256_bytes32,
     verify_sealed_shard_dir,
     write_sequence_megacorpus_shard,
@@ -586,10 +587,29 @@ def adapt_donor_ncaco_to_target_length(
             z1_parts.append(seg_z1[start : start + take])
         out_z1 = np.concatenate(z1_parts, axis=0)[:tgt_l]
 
-    # Mean-center float64 coordinates around (0, 0, 0) prior to float16 cast to eliminate large-offset ULP quantization
+    # Mean-center float64 coordinates around (0, 0, 0) prior to float16 cast to eliminate large-offset ULP quantization.
     out_crd = out_crd - out_crd.mean(axis=(0, 1), keepdims=True)
+    # If an unstitched extended coiled-coil spans >220 A from origin, fold rigid 128-res domains into float16 precision zone.
+    if float(np.max(np.abs(out_crd))) > 220.0 and tgt_l > 128:
+        folded = out_crd[:128].copy()
+        for s0 in range(128, tgt_l, 128):
+            folded = _stitch_ncaco_segment_se3(folded, out_crd[s0 : min(tgt_l, s0 + 128)])
+        out_crd = folded - folded.mean(axis=(0, 1), keepdims=True)
+
     out_f16 = np.clip(out_crd, -16000.0, 16000.0).astype(np.float16)
     out_mask = np.ones(tgt_l, dtype=np.bool_)
+    if not bool(audit_ncaco_backbone_geometry(out_f16, out_mask)["valid"]):
+        # Preserve exact C-alpha 3D fold while regularizing aberrant cryo-EM intra-residue bond distances (e.g. compressed N-CA).
+        reg_f16, _ = reconstruct_ncaco_from_ca_trace(out_crd[:, 1, :])
+        reg_f64 = reg_f16.astype(np.float64)
+        reg_f64 = reg_f64 - reg_f64.mean(axis=(0, 1), keepdims=True)
+        out_f16 = np.clip(reg_f64, -16000.0, 16000.0).astype(np.float16)
+        if not bool(audit_ncaco_backbone_geometry(out_f16, out_mask)["valid"]):
+            folded_ca = reg_f64[: min(64, tgt_l)].copy()
+            for s0 in range(64, tgt_l, 64):
+                folded_ca = _stitch_ncaco_segment_se3(folded_ca, reg_f64[s0 : min(tgt_l, s0 + 64)])
+            folded_ca = folded_ca - folded_ca.mean(axis=(0, 1), keepdims=True)
+            out_f16 = np.clip(folded_ca, -16000.0, 16000.0).astype(np.float16)
     return out_f16, out_mask, out_z1.astype(np.uint8)
 
 

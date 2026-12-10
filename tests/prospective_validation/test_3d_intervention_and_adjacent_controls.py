@@ -248,6 +248,25 @@ def test_float16_large_offset_mean_centering_preserves_stitched_backbone_geometr
     assert long_audit["pep_in_frac"] == 1.0
     assert long_audit["caca_in_frac"] == 1.0
 
+    # Unstitched 950-residue extended coiled-coil rod (~1,425 A span) AND compressed cryo-EM N-CA (~1.12 A) must both pass
+    idx_rod = np.arange(950, dtype=np.float64)
+    th_rod = idx_rod * (2.0 * math.pi / 3.6)
+    ca_rod = np.stack([2.3 * np.cos(th_rod), 2.3 * np.sin(th_rod), 1.5 * idx_rod], axis=-1)
+    rod_ncaco, rod_mask = reconstruct_ncaco_from_ca_trace(ca_rod)
+    rod_f64 = rod_ncaco.astype(np.float64)
+    # Compress N toward CA so raw median(d_n_ca) ~ 1.12 A (< 1.15 A cryo-EM artifact) while still inside [0.95, 2.05]
+    rod_f64[:, 0, :] = rod_f64[:, 1, :] + 0.77 * (rod_f64[:, 0, :] - rod_f64[:, 1, :])
+    rod_out, rod_out_mask, _ = adapt_donor_ncaco_to_target_length(
+        rod_f64.astype(np.float32),
+        rod_mask,
+        np.zeros(950, dtype=np.uint8),
+        target_len=891,
+        rng=rng,
+    )
+    rod_audit = audit_ncaco_backbone_geometry(rod_out, rod_out_mask)
+    assert rod_audit["valid"] is True
+    assert rod_audit["intra_in_frac"] >= 0.99
+
 
 def test_canonicalize_structure_arm_id_and_legacy_manifest_fallback(tmp_path: Path) -> None:
     """Verify legacy arm_a..arm_e aliases map to canonical semantic IDs and legacy manifest filename loads."""
