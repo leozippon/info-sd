@@ -51,7 +51,7 @@ from ..distributed_eval import (
     resolve_eval_dist_context,
     stripe_canonical_batches,
 )
-from ..probing.extractor import LoadedCheckpoint, load_stage2_checkpoint
+from ..probing.extractor import LoadedCheckpoint, load_natural_checkpoint
 from .corpus import load_packed_split_npz, seq_sha256
 from .evaluation import NUM_EVAL_STRATA, _deterministic_valid_mask, evaluate_split_native
 from .objectives import (
@@ -246,7 +246,7 @@ class CheckpointEvalContext:
 
 
 def _extract_milestone_delta_cal(receipt_doc: Mapping[str, Any], target_epoch: int) -> float | None:
-    """Extract ``Delta_cal`` at ``target_epoch`` from a Stage-2 run receipt JSON if present."""
+    """Extract ``Delta_cal`` at ``target_epoch`` from a natural-corpus run receipt JSON if present."""
     candidates: list[Mapping[str, Any]] = []
     init_ev = receipt_doc.get("init_eval")
     if isinstance(init_ev, Mapping):
@@ -363,8 +363,8 @@ def resolve_checkpoint_eval_context(
     objective_override: str | None = None,
     scale_id_override: str | None = None,
 ) -> CheckpointEvalContext:
-    """Load a controlled Stage-2 checkpoint and attach corpus, ``Delta_cal``, and Eq. (4b) ``E_max``."""
-    loaded = load_stage2_checkpoint(
+    """Load a controlled natural-corpus checkpoint and attach corpus, ``Delta_cal``, and Eq. (4b) ``E_max``."""
+    loaded = load_natural_checkpoint(
         checkpoint_path,
         device=device,
         objective_override=objective_override,

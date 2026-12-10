@@ -1,4 +1,4 @@
-"""Frozen layerwise hidden-state linear probe suite for Stage-2 PLM checkpoints.
+"""Frozen layerwise hidden-state linear probe suite for natural-corpus PLM checkpoints.
 
 Tests H1 (Output-Head / Top-Layer Pollution) vs H2 (Deep Representation Overwriting)
 across matched AR, MLM-15%, and MDM (``oa_uniform``) checkpoints using:
@@ -21,7 +21,7 @@ from .extractor import (
     canonical_objective,
     extract_layerwise_hidden_states,
     get_layer_names,
-    load_stage2_checkpoint,
+    load_natural_checkpoint,
     paradigm_display_name,
 )
 from .probes import (
@@ -53,6 +53,6 @@ __all__ = [
     "fit_ridge_from_stats_cv",
     "fit_ridge_svd_cv",
     "get_layer_names",
-    "load_stage2_checkpoint",
+    "load_natural_checkpoint",
     "paradigm_display_name",
 ]

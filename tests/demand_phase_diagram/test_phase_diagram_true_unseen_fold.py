@@ -35,7 +35,7 @@ from src.infosd.supply_demand.corpus import (
 )
 from src.infosd.core.io import write_json_with_sha256
 from src.infosd.supply_demand.model import VariableLengthProteinTransformer
-from src.infosd.supply_demand.spec import AA20, Stage2RunSpec
+from src.infosd.supply_demand.spec import AA20, NaturalRunSpec
 
 
 def _verify_sha256_sidecar(path: Path) -> None:
@@ -245,7 +245,7 @@ def test_filter_true_unseen_fold_and_honest_null_phase_diagram_integration(tmp_p
     # Save 1 tiny 0.5m checkpoint as p2_mdiv_m64_ar_0p5m_e2_final.pt
     ckpts_dir = tmp_path / "ckpts"
     ckpts_dir.mkdir()
-    spec = Stage2RunSpec(
+    spec = NaturalRunSpec(
         run_id="p2_mdiv_m64_ar_0p5m_e2",
         arm_id="M64",
         objective="ar",
@@ -490,7 +490,7 @@ def test_equal_backbone_split_builder_and_eval_summary(tmp_path: Path) -> None:
 
     eq_splits_dir = tmp_path / "eq_splits"
     sp_manifest = build_equal_backbone_splits(
-        stage2_bundle_dir=s2_bundle,
+        natural_bundle_dir=s2_bundle,
         knob3_m2000_bundle_dir=m2k_bundle,
         splits_out_dir=eq_splits_dir,
         seed=20261128,
@@ -511,18 +511,18 @@ def test_equal_backbone_split_builder_and_eval_summary(tmp_path: Path) -> None:
     for arm_id in ("T0p1", "T0p3", "T0p7", "T1p2"):
         for obj in ("ar", "mlm_15", "oa_uniform"):
             rid = f"s2b_{arm_id.lower()}_{obj}_0p5m_e2"
-            sp = Stage2RunSpec(run_id=rid, arm_id=arm_id, objective=obj, scale_id="0.5m", max_epochs=2, precision="fp32_strict")
+            sp = NaturalRunSpec(run_id=rid, arm_id=arm_id, objective=obj, scale_id="0.5m", max_epochs=2, precision="fp32_strict")
             torch.save({"run_spec": sp.to_dict(), "epoch": 2, "model_state_dict": base_models[obj]}, s2b_ckpts / f"{rid}_final.pt")
     for slug, obj in (("ar", "ar"), ("mdm", "oa_uniform"), ("mlm_15", "mlm_15")):
         rid = f"p2_knob3_m2000_t0p1_{slug}_0p5m_e2"
-        sp = Stage2RunSpec(run_id=rid, arm_id="T0p1_M2000", objective=obj, scale_id="0.5m", max_epochs=2, precision="fp32_strict")
+        sp = NaturalRunSpec(run_id=rid, arm_id="T0p1_M2000", objective=obj, scale_id="0.5m", max_epochs=2, precision="fp32_strict")
         torch.save({"run_spec": sp.to_dict(), "epoch": 2, "model_state_dict": base_models[obj]}, m2k_ckpts / f"{rid}_final.pt")
 
     out_eval = tmp_path / "equal_backbone_eval.json"
     ev_res = evaluate_equal_backbone_checkpoints(
         s2b_checkpoints_dir=s2b_ckpts,
         m2000_checkpoints_dir=m2k_ckpts,
-        stage2_bundle_dir=s2_bundle,
+        natural_bundle_dir=s2_bundle,
         knob3_m2000_bundle_dir=m2k_bundle,
         equal_splits_dir=eq_splits_dir,
         out_eval_json=out_eval,

@@ -5,7 +5,7 @@ Sources paired 3D structures from:
   1. CATH-S40 non-redundant 3D domains (``/Data/public/datasets/cath-s40/cath-dataset-nonredundant-S40.pdb.tgz``
      + ``cath-dataset-nonredundant-S40.list``),
   2. Foldseek 3Di tokenizer (``external/tools/foldseek-linux-avx2.tar.gz``),
-  3. Optional existing Stage-2 benchmarks + ``wt_backbones_3d`` cache so MegaScale domains carry
+  3. Optional existing natural-corpus benchmarks + ``wt_backbones_3d`` cache so MegaScale domains carry
      paired WT ``(three_di, cb_coords, cb_mask)`` for ``struct_cond`` conditioning!
 """
 from __future__ import annotations
@@ -75,10 +75,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional wt_backbones_3d cache directory for attaching WT 3D structures to MegaScale domains.",
     )
     p.add_argument(
-        "--stage2-bundle-dir",
+        "--natural-bundle-dir",
         type=Path,
         default=None,
-        help="Optional existing Stage-2 bundle dir whose MegaScale/ProteinGym benchmarks will be enriched & bundled.",
+        help="Optional existing natural-corpus bundle dir whose MegaScale/ProteinGym benchmarks will be enriched & bundled.",
     )
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--min-seq-len", type=int, default=50)
@@ -274,12 +274,12 @@ def main(argv: list[str] | None = None) -> int:
             raise FileNotFoundError(f"--reuse-existing-splits requires existing {mf_path}")
         existing_manifest = json.loads(mf_path.read_text(encoding="utf-8"))
 
-    # Pre-read Stage-2 MegaScale WT hashes before splitting so exact WT hashes are excluded from CATH splits
+    # Pre-read natural-corpus MegaScale WT hashes before splitting so exact WT hashes are excluded from CATH splits
     excluded_hashes: set[str] = set()
     ms_src_payload: dict[str, Any] | None = None
     pg_src_payload: dict[str, Any] | None = None
-    if args.stage2_bundle_dir is not None:
-        s2_bench = args.stage2_bundle_dir.resolve() / "benchmarks"
+    if args.natural_bundle_dir is not None:
+        s2_bench = args.natural_bundle_dir.resolve() / "benchmarks"
         ms_src = s2_bench / "megascale_ddg.json.gz"
         if ms_src.is_file():
             with gzip.open(ms_src, "rt", encoding="utf-8") as fh:

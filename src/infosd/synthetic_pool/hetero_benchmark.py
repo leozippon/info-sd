@@ -3252,7 +3252,7 @@ def build_hetero_synthetic_bundle(
     mut_json_sha = write_json_with_sha256(mut_json_path, mut_summary)
 
     # 8. Also materialize Stage2Bundle-compatible aliases so PanModalArena natural loaders work seamlessly
-    _write_stage2_compatibility_views(
+    _write_natural_compatibility_views(
         out_root=out_root,
         splits_dir=splits_dir,
         benchmarks_dir=benchmarks_dir,
@@ -3354,7 +3354,7 @@ def build_hetero_synthetic_bundle(
     return manifest
 
 
-def _write_stage2_compatibility_views(
+def _write_natural_compatibility_views(
     *,
     out_root: Path,
     splits_dir: Path,

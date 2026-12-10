@@ -100,12 +100,12 @@ UNIREF50_CONTEXT_IDS = (
     "p2_u50_240m_mlm_15_35m_e25_e0010",
     "p2_u50_240m_ar_150m_e20_e0005",
 )
-STAGE2_LARGE_150M_IDS = (
+CATH_25M_150M_IDS = (
     "s2lg_m2372_all_cath_ar_150m_e80_final",
     "s2lg_m2372_all_cath_mlm_15_150m_e80_final",
     "s2lg_m2372_all_cath_mdm_150m_e80_final",
 )
-STAGE2_LARGE_650M_IDS = (
+CATH_25M_650M_IDS = (
     "s2lg_m2372_all_cath_ar_650m_e80_e0010",
     "s2lg_m2372_all_cath_ar_650m_e80_latest",
     "s2lg_m2372_all_cath_mlm_15_650m_e80_latest",
@@ -2007,12 +2007,12 @@ def summarize_evolutionary_memory_trap_3way(
 
     s2lg_150m_rows = [
         _extract_model_stratum_row(mid, model_metas[mid], raw_by_model[mid])
-        for mid in STAGE2_LARGE_150M_IDS
+        for mid in CATH_25M_150M_IDS
         if mid in raw_by_model
     ]
     s2lg_650m_rows = [
         _extract_model_stratum_row(mid, model_metas[mid], raw_by_model[mid])
-        for mid in STAGE2_LARGE_650M_IDS
+        for mid in CATH_25M_650M_IDS
         if mid in raw_by_model
     ]
     open_phase_space_rows = [

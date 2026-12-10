@@ -22,7 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.supply_demand.spec import Stage2RunSpec  # noqa: E402
+from src.infosd.supply_demand.spec import NaturalRunSpec  # noqa: E402
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 
 LARGE_SCALE_MUON_MANIFEST_SCHEMA = "stage2_p2_s2lg_completion_and_muon_manifest_v1"
@@ -36,11 +36,11 @@ def build_large_scale_completion_and_muon_runs(
     seed: int = 20261128,
     muon_lr: float = 0.02,
     milestone_epochs: tuple[int, ...] = (1, 5, 10, 20),
-) -> list[Stage2RunSpec]:
-    """Construct the 11 P2 Items 7 & 10a Stage-2 large-scale completion and Muon runs."""
-    runs: list[Stage2RunSpec] = [
+) -> list[NaturalRunSpec]:
+    """Construct the 11 P2 Items 7 & 10a natural-corpus large-scale completion and Muon runs."""
+    runs: list[NaturalRunSpec] = [
         # 1. Resume/complete 150M MLM-15% & MDM to ep=80 (exact run_id/bs/ga for checkpoint resume)
-        Stage2RunSpec(
+        NaturalRunSpec(
             run_id="s2lg_m2372_all_cath_mlm_15_150m_e80",
             arm_id=arm_id,
             objective="mlm_15",
@@ -54,7 +54,7 @@ def build_large_scale_completion_and_muon_runs(
             save_final_checkpoint=True,
             save_milestone_epochs=milestone_epochs,
         ),
-        Stage2RunSpec(
+        NaturalRunSpec(
             run_id="s2lg_m2372_all_cath_mdm_150m_e80",
             arm_id=arm_id,
             objective="oa_uniform",
@@ -69,7 +69,7 @@ def build_large_scale_completion_and_muon_runs(
             save_milestone_epochs=milestone_epochs,
         ),
         # 2. Resume/complete 650M MLM-15% & MDM to ep=25
-        Stage2RunSpec(
+        NaturalRunSpec(
             run_id="s2lg_m2372_all_cath_mlm_15_650m_e80",
             arm_id=arm_id,
             objective="mlm_15",
@@ -83,7 +83,7 @@ def build_large_scale_completion_and_muon_runs(
             save_final_checkpoint=True,
             save_milestone_epochs=milestone_epochs,
         ),
-        Stage2RunSpec(
+        NaturalRunSpec(
             run_id="s2lg_m2372_all_cath_mdm_650m_e80",
             arm_id=arm_id,
             objective="oa_uniform",
@@ -98,7 +98,7 @@ def build_large_scale_completion_and_muon_runs(
             save_milestone_epochs=milestone_epochs,
         ),
         # 3. Complete 650M AR ep=10 -> ep=20 + fast 650M AR ep=1,5 milestone snapshot pass
-        Stage2RunSpec(
+        NaturalRunSpec(
             run_id="s2lg_m2372_all_cath_ar_650m_e80",
             arm_id=arm_id,
             objective="ar",
@@ -112,7 +112,7 @@ def build_large_scale_completion_and_muon_runs(
             save_final_checkpoint=True,
             save_milestone_epochs=milestone_epochs,
         ),
-        Stage2RunSpec(
+        NaturalRunSpec(
             run_id="s2lg_m2372_all_cath_ar_650m_snap_e5",
             arm_id=arm_id,
             objective="ar",
@@ -131,7 +131,7 @@ def build_large_scale_completion_and_muon_runs(
     # 4. 150M {AR, MLM-15%, MDM} Muon (DDP-compatible)
     for obj_slug, obj in (("ar", "ar"), ("mlm_15", "mlm_15"), ("mdm", "oa_uniform")):
         runs.append(
-            Stage2RunSpec(
+            NaturalRunSpec(
                 run_id=f"s2lg_m2372_all_cath_{obj_slug}_150m_muon_e40",
                 arm_id=arm_id,
                 objective=obj,
@@ -152,7 +152,7 @@ def build_large_scale_completion_and_muon_runs(
     # 5. 650M {AR, MDM} Muon (DDP-compatible)
     for obj_slug, obj in (("ar", "ar"), ("mdm", "oa_uniform")):
         runs.append(
-            Stage2RunSpec(
+            NaturalRunSpec(
                 run_id=f"s2lg_m2372_all_cath_{obj_slug}_650m_muon_e20",
                 arm_id=arm_id,
                 objective=obj,

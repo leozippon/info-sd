@@ -11,7 +11,7 @@ tokens) with strict two-tier decontamination:
   3. Same-family ``eval_unseen_homolog`` split (30-50% DIAMOND identity to training families)
      for exact Eq. (3a)-(3b) three-tier bit + Delta_cal readout.
 
-Also generates the 9-run Stage-2 training manifest (8M under-capacity control, 35M, 150M x
+Also generates the 9-run natural-corpus training manifest (8M under-capacity control, 35M, 150M x
 {AR, MLM-15%, MDM}) with milestones [1, 2, 5, 8, 10, 12, 15, 20, 25].
 """
 from __future__ import annotations
@@ -50,7 +50,7 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     save_packed_split_npz,
     seq_sha256,
 )
-from src.infosd.supply_demand.spec import Stage2RunSpec, slugify_token  # noqa: E402
+from src.infosd.supply_demand.spec import NaturalRunSpec, slugify_token  # noqa: E402
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 
 UNIREF50_LARGE_MANIFEST_SCHEMA = "stage2_p2_uniref50_240m_manifest_v1"
@@ -339,7 +339,7 @@ def build_uniref50_large_run_manifest(
     max_seq_len: int = 512,
     seed: int = 20261128,
     save_milestone_epochs: tuple[int, ...] = (1, 5, 10, 20),
-) -> list[Stage2RunSpec]:
+) -> list[NaturalRunSpec]:
     """Generate the 9-run P2 Item 6 training manifest: {8m, 35m, 150m} x {AR, MLM-15%, MDM}."""
     scale_configs: tuple[tuple[str, int, int, int, bool | None], ...] = (
         # (scale_id, max_epochs, batch_size, grad_accum_steps, gradient_checkpointing)
@@ -347,7 +347,7 @@ def build_uniref50_large_run_manifest(
         ("35m", 25, 64, 2, False),
         ("150m", 20, 32, 4, False),
     )
-    runs: list[Stage2RunSpec] = []
+    runs: list[NaturalRunSpec] = []
     for scale_id, max_ep, bs, accum, gc in scale_configs:
         eval_eps = tuple(e for e in DEFAULT_MILESTONES if 1 <= e <= max_ep)
         if eval_eps[-1] != max_ep:
@@ -358,7 +358,7 @@ def build_uniref50_large_run_manifest(
                 f"p2_u50_240m_{slugify_token(obj)}_{slugify_token(scale_id)}_e{max_ep}"
             )
             runs.append(
-                Stage2RunSpec(
+                NaturalRunSpec(
                     run_id=run_id,
                     arm_id=arm_id,
                     objective=obj,
@@ -771,7 +771,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         eval_unseen_homolog = hom_clean[: int(args.n_homolog_eval)]
 
-    # 6. Persist compact packed splits + bundle manifest + 9-run Stage-2 training manifest
+    # 6. Persist compact packed splits + bundle manifest + 9-run natural-corpus training manifest
     arm_id = str(args.arm_id)
     tr_meta = save_packed_split_npz(splits_dir / f"train_{arm_id}.npz", train_records)
     sub_meta = save_packed_split_npz(splits_dir / f"eval_train_sub_{arm_id}.npz", eval_train_sub)

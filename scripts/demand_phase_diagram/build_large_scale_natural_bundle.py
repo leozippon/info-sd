@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Build large-scale (25M / 50M unique AA token) Stage-2 bundles for 150M / 650M runs.
+"""Build large-scale (25M / 50M unique AA token) natural-corpus bundles for 150M / 650M runs.
 
 Streams directly from ``output/stage2_cache/uniref50_cath_l50_384.parquet`` (with configurable
 ``--target-tokens``, e.g. ``25000000`` or ``50000000``), raises per-superfamily reservoir caps
 so deep arms stay well-supplied, and optionally reuses pre-packaged benchmark assets from an
-existing Stage-2 bundle to avoid redundant I/O.
+existing natural-corpus bundle to avoid redundant I/O.
 """
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--out-dir",
         type=Path,
         required=True,
-        help="Destination directory for the large-scale Stage-2 bundle.",
+        help="Destination directory for the large-scale natural-corpus bundle.",
     )
     p.add_argument(
         "--target-tokens",
@@ -69,7 +69,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--reuse-benchmarks-from",
         type=Path,
         default=None,
-        help="Optional existing Stage-2 bundle dir whose benchmarks/ folder can be copied instead of rebuilt.",
+        help="Optional existing natural-corpus bundle dir whose benchmarks/ folder can be copied instead of rebuilt.",
     )
     p.add_argument("--seed", type=int, default=20261128)
     p.add_argument("--skip-benchmarks", action="store_true")
@@ -113,7 +113,7 @@ def build_bundle_command(args: argparse.Namespace) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     cmd = build_bundle_command(args)
-    print(f"[stage2-large-bundle] Executing: {' '.join(cmd)}", flush=True)
+    print(f"[large-natural-bundle] Executing: {' '.join(cmd)}", flush=True)
     subprocess.run(cmd, check=True)
 
     if args.reuse_benchmarks_from is not None:
@@ -124,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
             for item in src_bench.iterdir():
                 if item.is_file():
                     shutil.copy2(item, dst_bench / item.name)
-            print(f"[stage2-large-bundle] Copied benchmarks from {src_bench} -> {dst_bench}", flush=True)
+            print(f"[large-natural-bundle] Copied benchmarks from {src_bench} -> {dst_bench}", flush=True)
     return 0
 
 

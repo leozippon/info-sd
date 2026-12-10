@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train a Stage-2 arm while saving frozen milestone .pt snapshots for 2D (E, layer l) probing.
+"""Train a natural-corpus arm while saving frozen milestone .pt snapshots for 2D (E, layer l) probing.
 
 Uses the exact matched ``VariableLengthProteinTransformer``, objectives, AdamW optimizer,
 WSD/cosine LR schedule, and deterministic batch/mask seeds from ``src.infosd.supply_demand``,
@@ -25,7 +25,7 @@ if str(REPO_ROOT) not in sys.path:
 from src.infosd.probing.analysis import aggregate_probe_results, evaluate_checkpoint_probes
 from src.infosd.probing.extractor import (
     canonical_objective,
-    load_stage2_checkpoint,
+    load_natural_checkpoint,
     paradigm_display_name,
 )
 from src.infosd.supply_demand.corpus import Stage2Bundle
@@ -41,7 +41,7 @@ from src.infosd.supply_demand.objectives import (
 from src.infosd.supply_demand.spec import (
     LN2,
     SCALE_SPECS,
-    Stage2RunSpec,
+    NaturalRunSpec,
     slugify_token,
 )
 from src.infosd.supply_demand.training import (
@@ -60,7 +60,7 @@ TRAJECTORY_MANIFEST_SCHEMA: str = "stage2_probe_trajectory_manifest_v1"
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Train a Stage-2 arm and save frozen milestone .pt snapshots for layerwise probing."
+        description="Train a natural-corpus arm and save frozen milestone .pt snapshots for layerwise probing."
     )
     p.add_argument("--bundle-dir", type=Path, required=True)
     p.add_argument("--out-dir", type=Path, required=True)
@@ -132,7 +132,7 @@ def train_probe_trajectory(
     use_compile: bool = False,
     resume: bool = False,
 ) -> dict[str, Any]:
-    """Train one Stage-2 arm and persist frozen milestone ``.pt`` snapshots."""
+    """Train one natural-corpus arm and persist frozen milestone ``.pt`` snapshots."""
     obj = canonical_objective(objective)
     paradigm_disp = paradigm_display_name(obj)
     scale_spec = SCALE_SPECS[scale_id]
@@ -148,7 +148,7 @@ def train_probe_trajectory(
             f"_{slugify_token(scale_id)}_e{int(max_epochs)}"
         )
 
-    run_spec = Stage2RunSpec(
+    run_spec = NaturalRunSpec(
         run_id=run_id,
         arm_id=arm_id,
         objective=obj,
@@ -451,7 +451,7 @@ def main(argv: list[str] | None = None) -> int:
         docs: list[dict[str, Any]] = []
         for snap in manifest["snapshots"]:
             cp = ckpt_dir / snap["checkpoint_file"]
-            loaded = load_stage2_checkpoint(cp, device=dev)
+            loaded = load_natural_checkpoint(cp, device=dev)
             doc = evaluate_checkpoint_probes(
                 loaded,
                 bundle,

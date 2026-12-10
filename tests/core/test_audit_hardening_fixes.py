@@ -182,8 +182,8 @@ def test_bug2a_megascale_schema_signed_spearman_and_no_missing_stratum_imputatio
         neg_rep = _evaluate_model_3tracks_7pillars(
             sota_spec,
             fake_ev,
-            stage2_bundle=Stage2Bundle(b_dir),
-            stage2_arm_id="M500",
+            natural_bundle=Stage2Bundle(b_dir),
+            natural_arm_id="M500",
             open_audit_bundle=None,
             eval_modes=("pure_seq",),
             batch_size=8,
@@ -210,8 +210,8 @@ def test_bug2a_megascale_schema_signed_spearman_and_no_missing_stratum_imputatio
         pos_rep = _evaluate_model_3tracks_7pillars(
             sota_spec,
             fake_ev,
-            stage2_bundle=Stage2Bundle(b_dir),
-            stage2_arm_id="M500",
+            natural_bundle=Stage2Bundle(b_dir),
+            natural_arm_id="M500",
             open_audit_bundle=None,
             eval_modes=("pure_seq",),
             batch_size=8,
@@ -520,8 +520,8 @@ def test_bug2c_pure_seq_geometric_probes_homolog_near_identity_exclusion_and_per
         rep_geom = _evaluate_model_3tracks_7pillars(
             venus_spec,
             fake_ev,
-            stage2_bundle=Stage2Bundle(b_dir),
-            stage2_arm_id="M500",
+            natural_bundle=Stage2Bundle(b_dir),
+            natural_arm_id="M500",
             open_audit_bundle=None,
             eval_modes=("pure_seq", "3d_cond", "homolog_cond"),
             batch_size=8,

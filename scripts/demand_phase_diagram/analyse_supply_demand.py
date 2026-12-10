@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Analyze Stage-2 supply-demand inversion runs and emit summary JSON + .sha256 sidecar."""
+"""Analyze natural-corpus supply-demand inversion runs and emit summary JSON + .sha256 sidecar."""
 from __future__ import annotations
 
 import argparse
@@ -15,12 +15,12 @@ from src.infosd.supply_demand.analysis import summarize_supply_demand_campaign
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Analyze Stage-2 supply-demand campaign runs.")
+    p = argparse.ArgumentParser(description="Analyze natural-corpus supply-demand campaign runs.")
     p.add_argument(
         "--runs-dir",
         type=Path,
         required=True,
-        help="Directory containing Stage-2 run JSON receipts.",
+        help="Directory containing natural-corpus run JSON receipts.",
     )
     p.add_argument(
         "--out",
@@ -77,7 +77,7 @@ def main() -> None:
     digest = write_json_with_sha256(args.out, summary)
 
     print(
-        f"Analyzed {summary['n_runs_analyzed']} Stage-2 runs "
+        f"Analyzed {summary['n_runs_analyzed']} natural-corpus runs "
         f"({summary['n_runs_complete']} complete) -> {args.out} (sha256={digest[:16]}...)"
     )
     print(

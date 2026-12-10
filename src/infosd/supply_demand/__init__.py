@@ -1,12 +1,12 @@
-"""Stage-2 Right-Hand-Side Controlled Sampling & Three-Tier Bit Inversion package."""
+"""Natural-corpus Right-Hand-Side Controlled Sampling & Three-Tier Bit Inversion package."""
 from __future__ import annotations
 
 from .analysis import (
     ANALYSIS_SCHEMA,
-    analyze_stage2_run,
+    analyze_natural_run,
     interpolate_random_supply_c_t,
     load_random_supply_capacity_lookup,
-    load_stage2_run_receipts,
+    load_natural_run_receipts,
     summarize_supply_demand_campaign,
 )
 from .corpus import (
@@ -92,7 +92,7 @@ from .spec import (
     SCALE_SPECS,
     VOCAB_AA,
     ScaleSpec,
-    Stage2RunSpec,
+    NaturalRunSpec,
     canonicalize_objective,
     choose_milestone_epochs,
     default_mask_rate_for_objective,
@@ -115,7 +115,7 @@ from .training import (
     compute_lr,
     compute_peak_lr,
     compute_warmup_steps,
-    execute_stage2_run,
+    execute_natural_run,
     is_run_completed,
     setup_distributed,
 )
@@ -204,13 +204,13 @@ __all__ = [
     "SelfAttention",
     "SharedLeaseManager",
     "Stage2Bundle",
-    "Stage2RunSpec",
+    "NaturalRunSpec",
     "SwiGLUFFN",
     "TransformerBlock",
     "VOCAB_AA",
     "VariableLengthProteinTransformer",
     "analyze_probing_erasure",
-    "analyze_stage2_run",
+    "analyze_natural_run",
     "apply_apc",
     "apply_rotary_pos_emb",
     "build_controlled_natural_splits",
@@ -244,14 +244,14 @@ __all__ = [
     "evaluate_split_native",
     "evaluate_three_tier_bits",
     "evaluate_unseen_fold_contacts",
-    "execute_stage2_run",
+    "execute_natural_run",
     "interpolate_random_supply_c_t",
     "is_fixed_mask_objective",
     "is_run_completed",
     "load_calibrated_supply_profiles",
     "load_packed_split_npz",
     "load_random_supply_capacity_lookup",
-    "load_stage2_run_receipts",
+    "load_natural_run_receipts",
     "objective_display_name",
     "precompute_rope_cos_sin",
     "prepare_ar_batch",

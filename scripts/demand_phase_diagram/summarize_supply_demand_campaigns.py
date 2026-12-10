@@ -1047,7 +1047,7 @@ def summarize_knob3_wide_backbone_m2000(
     knob3_m2000_dir: Path,
     *,
     prior_layerwise_summary_path: Path | None = None,
-    prior_stage2_summary_path: Path | None = None,
+    prior_natural_summary_path: Path | None = None,
     git_commit: str | None = None,
 ) -> dict[str, Any]:
     """Compare wide-backbone T=0.1, M=2,000 Knob-3 runs + 27 probes against prior T=0.1, M=256 baseline."""
@@ -1071,8 +1071,8 @@ def summarize_knob3_wide_backbone_m2000(
                 prior_probe_t0p1[canonicalize_objective(str(ck.get("objective") or ""))] = ck
 
     prior_run_t0p1: dict[str, Mapping[str, Any]] = {}
-    if prior_stage2_summary_path is not None and prior_stage2_summary_path.is_file():
-        s2 = load_infosd_json(prior_stage2_summary_path)
+    if prior_natural_summary_path is not None and prior_natural_summary_path.is_file():
+        s2 = load_infosd_json(prior_natural_summary_path)
         for r in s2.get("runs") or []:
             if r.get("arm_id") == "T0p1" and str(r.get("scale_id")) == "2m":
                 prior_run_t0p1[canonicalize_objective(str(r.get("objective") or ""))] = r
@@ -1363,7 +1363,7 @@ def main() -> None:
     k3_report = summarize_knob3_wide_backbone_m2000(
         out_root / "knob3_m2000",
         prior_layerwise_summary_path=res_dir / "layerwise_probing_summary.json",
-        prior_stage2_summary_path=out_root / "stage2_inversion" / "stage2_wave3_analysis_summary.json",
+        prior_natural_summary_path=out_root / "stage2_inversion" / "stage2_wave3_analysis_summary.json",
         git_commit=git_c,
     )
     receipts.append(_write_and_verify(res_dir / "knob3_wide_backbone_m2000_summary.json", k3_report))

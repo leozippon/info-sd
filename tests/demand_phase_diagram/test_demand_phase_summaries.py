@@ -139,13 +139,13 @@ def test_multimodal_summary_synthetic_b_ext_identity(tmp_path: Path) -> None:
 
 
 def test_supply_ablations_synthetic_vocab_and_muon_identities(tmp_path: Path) -> None:
-    s1 = tmp_path / "supply_stage1" / "runs"
-    s2 = tmp_path / "supply_stage2_muon" / "runs"
-    s1.mkdir(parents=True)
-    s2.mkdir(parents=True)
+    ablation_runs_dir = tmp_path / "supply_stage1" / "runs"
+    natural_muon_runs_dir = tmp_path / "supply_stage2_muon" / "runs"
+    ablation_runs_dir.mkdir(parents=True)
+    natural_muon_runs_dir.mkdir(parents=True)
 
     # Vocab run with high embedding fraction (P_ne=500k, P_tot=2.5M -> c_tot == c_ne * 0.2)
-    (s1 / "sup_vocab_tripeptide8000_0p5m_r4p0.json").write_text(
+    (ablation_runs_dir / "sup_vocab_tripeptide8000_0p5m_r4p0.json").write_text(
         json.dumps(
             {
                 "run_id": "sup_vocab_tripeptide8000_0p5m_r4p0",
@@ -169,7 +169,7 @@ def test_supply_ablations_synthetic_vocab_and_muon_identities(tmp_path: Path) ->
         )
     )
     for opt, c_val in (("adamw", 2.80), ("muon", 2.94)):
-        (s1 / f"sup_opt_{opt}_ar_0p5m_r1p0.json").write_text(
+        (ablation_runs_dir / f"sup_opt_{opt}_ar_0p5m_r1p0.json").write_text(
             json.dumps(
                 {
                     "run_id": f"sup_opt_{opt}_ar_0p5m_r1p0",
@@ -235,8 +235,8 @@ def test_large_scale_summary_clamps_negative_random_supply_noise(tmp_path: Path)
             }
         )
     )
-    s1 = REPO_ROOT / "output/stage1_wsd/stage1_combined_wave3_summary.json"
-    rep = summarize_large_scale_suite(tmp_path, random_supply_summary_path=s1 if s1.is_file() else None)
+    random_supply_summary = REPO_ROOT / "output/stage1_wsd/stage1_combined_wave3_summary.json"
+    rep = summarize_large_scale_suite(tmp_path, random_supply_summary_path=random_supply_summary if random_supply_summary.is_file() else None)
     _assert_clean_rfc8259_and_size(rep)
     pt = rep["runs"][0]["trajectory"][0]
     if pt["stage1_c_eff_bpp"] is not None:

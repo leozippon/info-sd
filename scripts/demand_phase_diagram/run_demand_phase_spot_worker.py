@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Spot-safe Stage-2 shared-storage lease worker for Cuihu H100 / multi-GPU queues.
+"""Spot-safe natural-corpus shared-storage lease worker for Cuihu H100 / multi-GPU queues.
 
 Claims unclaimed runs atomically from a shared run-queue directory via O_CREAT|O_EXCL
 leases, runs Spot-safe training with periodic (300s) and immediate SIGTERM atomic
@@ -27,7 +27,7 @@ from src.infosd.supply_demand.spec import (  # noqa: E402
     ALL_OBJECTIVES,
     OPTIMIZERS,
     SCALE_SPECS,
-    Stage2RunSpec,
+    NaturalRunSpec,
     canonicalize_objective,
     choose_milestone_epochs,
     slugify_token,
@@ -35,21 +35,21 @@ from src.infosd.supply_demand.spec import (  # noqa: E402
 from src.infosd.supply_demand.training import (  # noqa: E402
     PREEMPT_EXIT_CODE,
     SharedLeaseManager,
-    execute_stage2_run,
+    execute_natural_run,
     is_run_completed,
     setup_distributed,
 )
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Stage-2 Spot-safe shared-storage lease worker.")
+    p = argparse.ArgumentParser(description="Natural-corpus Spot-safe shared-storage lease worker.")
     p.add_argument("--bundle-dir", type=Path, required=True)
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument(
         "--queue-json",
         type=Path,
         default=None,
-        help="Optional JSON file containing a list of Stage2RunSpec dicts. "
+        help="Optional JSON file containing a list of NaturalRunSpec dicts. "
         "If omitted, builds the grid from --arms, --objectives, --scales.",
     )
     p.add_argument("--arms", type=str, default="", help="Comma-separated arm IDs (default: all bundle arms).")
@@ -89,11 +89,11 @@ def _parse_milestone_epochs(raw: str) -> tuple[int, ...]:
     return tuple(sorted({int(tok.strip()) for tok in raw.split(",") if tok.strip()}))
 
 
-def _build_run_queue(args: argparse.Namespace, bundle: Stage2Bundle) -> list[Stage2RunSpec]:
+def _build_run_queue(args: argparse.Namespace, bundle: Stage2Bundle) -> list[NaturalRunSpec]:
     if args.queue_json is not None:
         raw = json.loads(args.queue_json.read_text(encoding="utf-8"))
         items = raw["runs"] if isinstance(raw, dict) and "runs" in raw else raw
-        return [Stage2RunSpec.from_dict(item) for item in items]
+        return [NaturalRunSpec.from_dict(item) for item in items]
 
     arms = (
         [a.strip() for a in args.arms.split(",") if a.strip()]
@@ -112,7 +112,7 @@ def _build_run_queue(args: argparse.Namespace, bundle: Stage2Bundle) -> list[Sta
 
     eval_epochs = choose_milestone_epochs(int(args.max_epochs))
     cli_milestone_ckpts = _parse_milestone_epochs(args.save_milestone_epochs)
-    queue: list[Stage2RunSpec] = []
+    queue: list[NaturalRunSpec] = []
     for scale_id in scales:
         for obj in objectives:
             for arm_id in arms:
@@ -122,7 +122,7 @@ def _build_run_queue(args: argparse.Namespace, bundle: Stage2Bundle) -> list[Sta
                     f"_{slugify_token(scale_id)}{opt_suffix}_e{int(args.max_epochs)}"
                 )
                 queue.append(
-                    Stage2RunSpec(
+                    NaturalRunSpec(
                         run_id=run_id,
                         arm_id=arm_id,
                         objective=obj,
@@ -188,13 +188,13 @@ def main() -> None:
 
             if ctx.rank == 0:
                 print(
-                    f"[stage2-worker] Claimed {spec.run_id} "
+                    f"[natural-worker] Claimed {spec.run_id} "
                     f"(arm={spec.arm_id}, obj={spec.objective}, scale={spec.scale_id}, "
                     f"world_size={ctx.world_size})",
                     flush=True,
                 )
             try:
-                res: dict[str, Any] = execute_stage2_run(
+                res: dict[str, Any] = execute_natural_run(
                     spec,
                     bundle,
                     out_dir,
@@ -213,7 +213,7 @@ def main() -> None:
             if res.get("status") == "preempted":
                 if ctx.rank == 0:
                     print(
-                        f"[stage2-worker] Preempted cleanly on {spec.run_id} at "
+                        f"[natural-worker] Preempted cleanly on {spec.run_id} at "
                         f"epoch={res.get('epoch_done')} step_in_epoch={res.get('step_in_epoch')}; exiting {PREEMPT_EXIT_CODE}",
                         flush=True,
                     )
@@ -223,7 +223,7 @@ def main() -> None:
             if ctx.rank == 0:
                 final_eq4 = (res.get("final_eval") or {}).get("three_tier_bits", {}).get("native", {})
                 print(
-                    f"[stage2-worker] Completed {spec.run_id}: "
+                    f"[natural-worker] Completed {spec.run_id}: "
                     f"dh_univ={final_eq4.get('delta_h_univ')}, "
                     f"dh_spec={final_eq4.get('delta_h_spec')}, "
                     f"dh_res={final_eq4.get('delta_h_res')}, "
@@ -232,7 +232,7 @@ def main() -> None:
                 )
 
         if ctx.rank == 0:
-            print(f"[stage2-worker] Queue pass complete (finished {completed_by_me} runs).", flush=True)
+            print(f"[natural-worker] Queue pass complete (finished {completed_by_me} runs).", flush=True)
     finally:
         if ctx.is_distributed and dist.is_initialized():
             dist.destroy_process_group()

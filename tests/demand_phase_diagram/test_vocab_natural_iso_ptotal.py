@@ -201,8 +201,8 @@ def test_project_subword_hidden_exact_broadcast() -> None:
     np.testing.assert_allclose(h_aa[4], [3.0, 4.0])
 
 
-def test_real_stage2_bundle_compact_benchmark_schema_across_vocabs() -> None:
-    """Verify real stage2_bundle compact tuple schemas across aa20, dipeptide400, and bpe1024."""
+def test_real_natural_bundle_compact_benchmark_schema_across_vocabs() -> None:
+    """Verify real natural_bundle compact tuple schemas across aa20, dipeptide400, and bpe1024."""
     bench_dir = Path("/Data/lzp/plm-capability-boundaries/output/stage2_bundle/benchmarks")
     ms_path = bench_dir / "megascale_ddg.json.gz"
     pg_path = bench_dir / "proteingym_substitutions.json.gz"

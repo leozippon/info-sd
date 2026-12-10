@@ -8,7 +8,7 @@ InterPro Family IDs) to construct:
   - 7 exact iso-token (5,000,000 AA tokens, <0.2% budget error) nested arms:
       M in {64, 128, 256, 512, 1024, 2048, 4096}
     each paired with ``eval_train_sub`` and exact same-family ``eval_unseen_homolog``.
-  - 21-run Stage-2 training manifest: 7 arms x 8M {AR, MLM-15%, MDM} at max_epochs=150.
+  - 21-run natural-corpus training manifest: 7 arms x 8M {AR, MLM-15%, MDM} at max_epochs=150.
   - Sublinear family scaling fitter for ``M_min`` (universal cross-fold diversity knee) and
     ``K_spec(M) = c * M^alpha`` (power-law exponent alpha with bootstrap 95% CI).
 """
@@ -52,7 +52,7 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     save_packed_split_npz,
     seq_sha256,
 )
-from src.infosd.supply_demand.spec import Stage2RunSpec, canonicalize_objective, slugify_token  # noqa: E402
+from src.infosd.supply_demand.spec import NaturalRunSpec, canonicalize_objective, slugify_token  # noqa: E402
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.core.notation import load_infosd_json  # noqa: E402
 
@@ -464,12 +464,12 @@ def build_family_diversity_run_manifest(
     scale_id: str = "8m",
     max_epochs: int = 150,
     seed: int = 20261128,
-) -> list[Stage2RunSpec]:
+) -> list[NaturalRunSpec]:
     """Generate the 21-run manifest: 7 arms M in {64..4096} x 8M {AR, MLM-15%, MDM} at E=150."""
     eval_eps = tuple(e for e in (1, 2, 5, 10, 20, 40, 80, 150) if e <= int(max_epochs))
     if not eval_eps or eval_eps[-1] != int(max_epochs):
         eval_eps = tuple(sorted({*eval_eps, int(max_epochs)}))
-    runs: list[Stage2RunSpec] = []
+    runs: list[NaturalRunSpec] = []
     for m_val in sorted(int(m) for m in arm_family_targets):
         arm_id = f"M{m_val}"
         for obj in ("ar", "mlm_15", "oa_uniform"):
@@ -478,7 +478,7 @@ def build_family_diversity_run_manifest(
                 f"_{slugify_token(scale_id)}_e{int(max_epochs)}"
             )
             runs.append(
-                Stage2RunSpec(
+                NaturalRunSpec(
                     run_id=run_id,
                     arm_id=arm_id,
                     objective=obj,
@@ -655,8 +655,8 @@ def fit_family_diversity_scaling(
     }
 
 
-def fit_from_stage2_runs_dir(runs_dir: Path, *, bootstrap_draws: int = 500) -> dict[str, Any]:
-    """Load completed Stage-2 run receipts from ``runs_dir`` and run ``fit_family_diversity_scaling``."""
+def fit_from_natural_runs_dir(runs_dir: Path, *, bootstrap_draws: int = 500) -> dict[str, Any]:
+    """Load completed natural-corpus run receipts from ``runs_dir`` and run ``fit_family_diversity_scaling``."""
     obs: list[dict[str, Any]] = []
     m_re = re.compile(r"^M(\d+)$")
     for jp in sorted(Path(runs_dir).glob("*.json")):
@@ -725,7 +725,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
 
     if args.fit_runs_dir is not None:
-        fit = fit_from_stage2_runs_dir(args.fit_runs_dir)
+        fit = fit_from_natural_runs_dir(args.fit_runs_dir)
         out_fit = args.out_fit or (args.fit_runs_dir.parent / "family_diversity_scaling_fit.json")
         digest = write_json_with_sha256(out_fit, fit)
         print(f"[m4096-fit] Wrote scaling fit -> {out_fit} (sha256={digest[:16]}...)", flush=True)

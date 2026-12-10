@@ -381,7 +381,7 @@ def fit_superfamily_demand_and_extrapolate(
     n_bootstrap: int = 2000,
     seed: int = 20261203,
 ) -> dict[str, Any]:
-    """Separate `O(1)` `K_univ` and `O(M^alpha)` `K_spec(M)` from saturated Stage-2 subsets & extrapolate.
+    """Separate `O(1)` `K_univ` and `O(M^alpha)` `K_spec(M)` from saturated natural-corpus subsets & extrapolate.
 
     Each element of `subset_saturation_rows` corresponds to a saturated (`eta >= 1`) subset `M` and supplies:
       - `m_superfamilies`: int (e.g., `500, 1000, 2000`)
@@ -719,8 +719,8 @@ def evaluate_superfamily_2fold_oof_temperature_calibration(
     }
 
 
-def audit_stage2_holdout_temperature_and_peak_leakage(
-    stage2_receipts: Sequence[Mapping[str, Any]],
+def audit_natural_holdout_temperature_and_peak_leakage(
+    natural_receipts: Sequence[Mapping[str, Any]],
     *,
     open_sota_summary: Mapping[str, Any] | None = None,
     sat_rows: Sequence[Mapping[str, Any]] | None = None,
@@ -729,11 +729,11 @@ def audit_stage2_holdout_temperature_and_peak_leakage(
     target_epochs: int = 14,
     engram_multiplier: float = 2.0,
 ) -> dict[str, Any]:
-    """Verify zero milestone-peak selection leakage and OOF superfamily temperature stability on Stage-2."""
+    """Verify zero milestone-peak selection leakage and OOF superfamily temperature stability on natural-corpus."""
     per_run_peak_checks: list[dict[str, Any]] = []
     anchors_350m_checks: list[dict[str, Any]] = []
 
-    for r in sorted(stage2_receipts, key=lambda x: str(x.get("run_id", ""))):
+    for r in sorted(natural_receipts, key=lambda x: str(x.get("run_id", ""))):
         if r.get("pool_type") != "natural":
             continue
         ms = [m for m in (r.get("milestones") or []) if "epoch" in m and m.get("delta_h_univ") is not None]
@@ -900,7 +900,7 @@ def audit_stage2_holdout_temperature_and_peak_leakage(
 __all__ = [
     "CalibratedCandidateSupply",
     "SIZING_RECEIPT_SCHEMA",
-    "audit_stage2_holdout_temperature_and_peak_leakage",
+    "audit_natural_holdout_temperature_and_peak_leakage",
     "evaluate_superfamily_2fold_oof_temperature_calibration",
     "fit_superfamily_demand_and_extrapolate",
     "fit_supply_curve_from_receipts",

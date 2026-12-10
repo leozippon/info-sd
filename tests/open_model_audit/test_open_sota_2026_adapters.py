@@ -566,7 +566,7 @@ def test_pure_pytorch_esmc_fallback_and_stager_guardrails(tmp_path: Path) -> Non
     assert inv_doc["models"]["profluent-e1-150m"]["primary_weight_sha256"] == st_sha
 
 
-def test_stage_and_eval_cli_3track_7pillar_stage2_bundle(tmp_path: Path) -> None:
+def test_stage_and_eval_cli_3track_7pillar_natural_bundle(tmp_path: Path) -> None:
     import gzip
     from src.infosd.supply_demand.corpus import AnnotatedSequence, BUNDLE_SCHEMA, save_packed_split_npz
 
@@ -655,7 +655,7 @@ def test_stage_and_eval_cli_3track_7pillar_stage2_bundle(tmp_path: Path) -> None
             str(weights_root),
             "--models",
             "profluent-e1-150m",
-            "--stage2-bundle",
+            "--natural-bundle",
             str(b_dir),
             "--output-json",
             str(out_json),

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quantify Section-IV production engineering criteria across random-supply, Stage-2, Probing, and Open-PLM suites."""
+"""Quantify Section-IV production engineering criteria across random-supply, natural-corpus, Probing, and Open-PLM suites."""
 from __future__ import annotations
 
 import argparse
@@ -24,16 +24,16 @@ def parse_args() -> argparse.Namespace:
         help="Path to calibrated random-supply parametric capacity summary JSON.",
     )
     p.add_argument(
-        "--stage2-summary",
+        "--natural-summary",
         type=Path,
         default=REPO_ROOT / "output/stage2_inversion/stage2_wave3_analysis_summary.json",
-        help="Optional Stage-2 supply-demand analysis summary JSON.",
+        help="Optional natural-corpus supply-demand analysis summary JSON.",
     )
     p.add_argument(
-        "--stage2-bundle-manifest",
+        "--natural-bundle-manifest",
         type=Path,
         default=REPO_ROOT / "output/stage2_bundle/bundle_manifest.json",
-        help="Optional Stage-2 bundle manifest JSON for exact family counts M.",
+        help="Optional natural-corpus bundle manifest JSON for exact family counts M.",
     )
     p.add_argument(
         "--probing-dir",
@@ -42,10 +42,10 @@ def parse_args() -> argparse.Namespace:
         help="Optional directory containing layerwise probing checkpoints/*.probe.json.",
     )
     p.add_argument(
-        "--stage2-large-dir",
+        "--natural-large-dir",
         type=Path,
         default=REPO_ROOT / "output/stage2_large_25m",
-        help="Optional directory containing 25M Stage-2 large-scale run receipts (checks runs/ subdir).",
+        help="Optional directory containing 25M natural-corpus large-scale run receipts (checks runs/ subdir).",
     )
     p.add_argument(
         "--open-model-audit-dir",
@@ -69,7 +69,7 @@ def parse_args() -> argparse.Namespace:
         "--supply-ablations-dir",
         type=Path,
         default=REPO_ROOT / "output/supply_stage2_muon",
-        help="Optional directory containing Stage-2 Muon supply ablation receipts.",
+        help="Optional directory containing natural-corpus Muon supply ablation receipts.",
     )
     p.add_argument(
         "--out",
@@ -84,10 +84,10 @@ def main() -> None:
     args = parse_args()
     report = synthesize_production_criteria(
         random_supply_summary_path=args.random_supply_summary,
-        stage2_summary_path=args.stage2_summary if args.stage2_summary.is_file() else None,
-        stage2_bundle_manifest_path=args.stage2_bundle_manifest if args.stage2_bundle_manifest.is_file() else None,
+        natural_summary_path=args.natural_summary if args.natural_summary.is_file() else None,
+        natural_bundle_manifest_path=args.natural_bundle_manifest if args.natural_bundle_manifest.is_file() else None,
         probing_dir=args.probing_dir if args.probing_dir.is_dir() else None,
-        stage2_large_dir=args.stage2_large_dir,
+        natural_large_dir=args.natural_large_dir,
         open_model_audit_dir=args.open_model_audit_dir,
         multimodal_3d_dir=args.multimodal_3d_dir,
         supply_ablation_dir=args.supply_ablation_dir,

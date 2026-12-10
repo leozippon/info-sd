@@ -13,10 +13,10 @@ if str(REPO_ROOT) not in sys.path:
 from src.infosd.probing.extractor import (
     _infer_scale_id_from_state_dict,
     get_layer_names,
-    load_stage2_checkpoint,
+    load_natural_checkpoint,
 )
 from src.infosd.supply_demand.model import VariableLengthProteinTransformer
-from src.infosd.supply_demand.spec import SCALE_SPECS, Stage2RunSpec, vram_safe_micro_batch_cap
+from src.infosd.supply_demand.spec import SCALE_SPECS, NaturalRunSpec, vram_safe_micro_batch_cap
 
 
 def test_650m_scale_inference_and_layer_names_meta() -> None:
@@ -35,8 +35,8 @@ def test_650m_scale_inference_and_layer_names_meta() -> None:
 
 
 def test_load_milestone_snapshot_checkpoint_filename_and_epoch(tmp_path: Path) -> None:
-    """Verify load_stage2_checkpoint loads <run_id>_e0005.pt milestone snapshots with exact epoch."""
-    spec = Stage2RunSpec(
+    """Verify load_natural_checkpoint loads <run_id>_e0005.pt milestone snapshots with exact epoch."""
+    spec = NaturalRunSpec(
         run_id="s2lg_m2372_all_cath_ar_0p5m_e20",
         arm_id="M2372_all_cath",
         objective="ar",
@@ -56,7 +56,7 @@ def test_load_milestone_snapshot_checkpoint_filename_and_epoch(tmp_path: Path) -
         },
         ckpt_path,
     )
-    loaded = load_stage2_checkpoint(ckpt_path, device="cpu")
+    loaded = load_natural_checkpoint(ckpt_path, device="cpu")
     assert loaded.epoch == 5
     assert loaded.scale_id == "0.5m"
     assert loaded.objective == "ar"

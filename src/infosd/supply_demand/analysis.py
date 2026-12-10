@@ -1,4 +1,4 @@
-"""Stage-2 supply-demand campaign analysis: peaks, bit allocation, and master-equation fit."""
+"""Natural-corpus supply-demand campaign analysis: peaks, bit allocation, and master-equation fit."""
 from __future__ import annotations
 
 import math
@@ -109,15 +109,15 @@ def _canonical_objective(raw: str) -> str:
         return s
 
 
-def load_stage2_run_receipts(
+def load_natural_run_receipts(
     runs_dir: Path | str,
     *,
     include_in_progress: bool = True,
 ) -> list[dict[str, Any]]:
-    """Load all Stage-2 run JSON receipts (skipping .sha256 sidecars) in deterministic order."""
+    """Load all natural-corpus run JSON receipts (skipping .sha256 sidecars) in deterministic order."""
     root = Path(runs_dir)
     if not root.is_dir():
-        raise FileNotFoundError(f"Stage-2 runs directory does not exist: {root}")
+        raise FileNotFoundError(f"Natural-corpus runs directory does not exist: {root}")
     docs: list[dict[str, Any]] = []
     for path in sorted(root.glob("*.json")):
         try:
@@ -382,7 +382,7 @@ TRACKED_METRICS: tuple[str, ...] = (
 )
 
 
-def analyze_stage2_run(
+def analyze_natural_run(
     doc: Mapping[str, Any],
     *,
     random_supply_lookup: Mapping[str, Mapping[str, Any]] | None = None,
@@ -608,12 +608,12 @@ def summarize_supply_demand_campaign(
     include_in_progress: bool = True,
     res_takeoff_threshold_bpr: float = 0.05,
 ) -> dict[str, Any]:
-    """Aggregate Stage-2 runs into absorption-order, inversion, and supply-demand master summaries."""
-    docs = load_stage2_run_receipts(runs_dir, include_in_progress=include_in_progress)
+    """Aggregate natural-corpus runs into absorption-order, inversion, and supply-demand master summaries."""
+    docs = load_natural_run_receipts(runs_dir, include_in_progress=include_in_progress)
     random_supply_lookup = load_random_supply_capacity_lookup(random_supply_path) if random_supply_path is not None else {}
 
     per_run = [
-        analyze_stage2_run(
+        analyze_natural_run(
             doc,
             random_supply_lookup=random_supply_lookup,
             res_takeoff_threshold_bpr=res_takeoff_threshold_bpr,

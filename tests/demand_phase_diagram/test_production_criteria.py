@@ -118,13 +118,13 @@ def test_objective_phase_boundary_transitions() -> None:
 
 
 def test_monotone_envelope_and_synthesis_on_sealed_hub_receipts() -> None:
-    """Supply profiles and production criteria from the sealed random-supply / Stage-2 summaries in `results/` (hub-local)."""
+    """Supply profiles and production criteria from the sealed random-supply / natural-corpus summaries in `results/` (hub-local)."""
     random_supply = REPO_ROOT / "results/supply_calibration/objective_capacity_window/random_pool_wsd/stage1_combined_wave3_summary.json"
-    s2 = REPO_ROOT / "results/demand_and_phase_transitions/phase_diagram_63/stage2_inversion/stage2_wave3_analysis_summary.json"
-    if not (random_supply.is_file() and s2.is_file()):
+    natural_summary = REPO_ROOT / "results/demand_and_phase_transitions/phase_diagram_63/stage2_inversion/stage2_wave3_analysis_summary.json"
+    if not (random_supply.is_file() and natural_summary.is_file()):
         pytest.skip("results/ is hub-local and not part of a clone")
 
-    profiles = load_calibrated_supply_profiles(random_supply, stage2_summary_path=s2)
+    profiles = load_calibrated_supply_profiles(random_supply, natural_summary_path=natural_summary)
     assert set(profiles.keys()) >= {"ar", "mlm_15", "oa_uniform"}
     # Monotone envelope must be strictly non-decreasing (eliminating any single-epoch dip)
     for prof in profiles.values():
@@ -134,7 +134,7 @@ def test_monotone_envelope_and_synthesis_on_sealed_hub_receipts() -> None:
     assert profiles["ar"].c_inf_bpp > profiles["mlm_15"].c_inf_bpp > profiles["oa_uniform"].c_inf_bpp
     assert profiles["oa_uniform"].e_mem_epochs > profiles["mlm_15"].e_mem_epochs > profiles["ar"].e_mem_epochs
 
-    report = synthesize_production_criteria(random_supply_summary_path=random_supply, stage2_summary_path=s2)
+    report = synthesize_production_criteria(random_supply_summary_path=random_supply, natural_summary_path=natural_summary)
     assert report["schema"] == PRODUCTION_CRITERIA_SCHEMA
     assert len(report["production_scenarios"]) >= 5
     # Strict RFC-8259 JSON (no NaN/Infinity)

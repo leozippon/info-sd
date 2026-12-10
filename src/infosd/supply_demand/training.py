@@ -44,7 +44,7 @@ from .objectives import (
 from .spec import (
     LN2,
     SCALE_SPECS,
-    Stage2RunSpec,
+    NaturalRunSpec,
     assert_no_forbidden_infra_strings,
     objective_display_name,
     should_enable_gradient_checkpointing,
@@ -61,7 +61,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class DistributedContext:
-    """Active single-GPU or torchrun DDP execution context for Stage-2 runs."""
+    """Active single-GPU or torchrun DDP execution context for natural-corpus runs."""
 
     rank: int
     local_rank: int
@@ -486,7 +486,7 @@ def _build_epoch_batches(
     return batches
 
 
-def _validate_checkpoint_spec(ckpt: dict[str, Any], run_spec: Stage2RunSpec) -> None:
+def _validate_checkpoint_spec(ckpt: dict[str, Any], run_spec: NaturalRunSpec) -> None:
     """Fail fast if a resume checkpoint belongs to a different run configuration."""
     saved = ckpt.get("run_spec")
     if not isinstance(saved, dict):
@@ -499,8 +499,8 @@ def _validate_checkpoint_spec(ckpt: dict[str, Any], run_spec: Stage2RunSpec) -> 
             )
 
 
-def execute_stage2_run(
-    run_spec: Stage2RunSpec,
+def execute_natural_run(
+    run_spec: NaturalRunSpec,
     bundle: Stage2Bundle | Path | str,
     out_dir: Path | str,
     *,
@@ -517,7 +517,7 @@ def execute_stage2_run(
     gradient_checkpointing: bool | None = None,
     save_milestone_epochs: Sequence[int] | None = None,
 ) -> dict[str, Any]:
-    """Execute one Stage-2 controlled sampling run with Spot-safe step-level checkpoint/resume and optional torchrun DDP."""
+    """Execute one natural-corpus controlled sampling run with Spot-safe step-level checkpoint/resume and optional torchrun DDP."""
     ctx = setup_distributed(device=device)
     dev = ctx.device
     b_obj = bundle if isinstance(bundle, Stage2Bundle) else Stage2Bundle(bundle)

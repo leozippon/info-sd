@@ -1,4 +1,4 @@
-"""Tests for Stage-2 upgrades: 650M scale, MDM alias, Muon, mask schedules, Eq. (3b) temp cal, large bundles."""
+"""Tests for natural-corpus upgrades: 650M scale, MDM alias, Muon, mask schedules, Eq. (3b) temp cal, large bundles."""
 from __future__ import annotations
 
 import math
@@ -21,15 +21,15 @@ from src.infosd.supply_demand import (
     LN2,
     LOG2_20,
     SCALE_SPECS,
-    Stage2RunSpec,
+    NaturalRunSpec,
     VariableLengthProteinTransformer,
-    analyze_stage2_run,
+    analyze_natural_run,
     canonicalize_objective,
     collate_variable_length_sequences,
     compute_objective_loss,
     count_model_parameters,
     evaluate_three_tier_bits,
-    execute_stage2_run,
+    execute_natural_run,
     objective_display_name,
     prepare_objective_batch,
     should_enable_gradient_checkpointing,
@@ -37,7 +37,7 @@ from src.infosd.supply_demand import (
 from tests.demand_phase_diagram.test_evaluation_and_spot_training import _make_tiny_bundle
 
 
-def test_stage2_650m_param_parity_and_mdm_alias() -> None:
+def test_natural_650m_param_parity_and_mdm_alias() -> None:
     assert canonicalize_objective("mdm") == "oa_uniform"
     assert objective_display_name("mdm") == "MDM"
     assert objective_display_name("oa_uniform") == "MDM"
@@ -52,7 +52,7 @@ def test_stage2_650m_param_parity_and_mdm_alias() -> None:
 
 
 @pytest.mark.parametrize("objective", ["mlm_30", "mlm_50", "mdm_cosine", "mdm"])
-def test_stage2_extended_mask_schedules_pad_exclusion_and_uniform_baseline(objective: str) -> None:
+def test_natural_extended_mask_schedules_pad_exclusion_and_uniform_baseline(objective: str) -> None:
     seqs = ["".join(AA20[(i + j) % 20] for j in range(16 + 4 * i)) for i in range(8)]
     tokens, lengths = collate_variable_length_sequences(seqs, pad_to_multiple=8)
     gen = torch.Generator().manual_seed(77)
@@ -66,8 +66,8 @@ def test_stage2_extended_mask_schedules_pad_exclusion_and_uniform_baseline(objec
     assert math.isclose(loss_bits, LOG2_20, rel_tol=1e-5, abs_tol=1e-5)
 
 
-def test_stage2_eq3b_temperature_calibration_muon_and_canonical_analysis(tmp_path: Path) -> None:
-    """Verify exact Eq. (3b) H_unseen_fold_cal + Delta_cal in Stage-2 eval, Muon training, & analysis fields."""
+def test_natural_eq3b_temperature_calibration_muon_and_canonical_analysis(tmp_path: Path) -> None:
+    """Verify exact Eq. (3b) H_unseen_fold_cal + Delta_cal in natural-corpus eval, Muon training, & analysis fields."""
     bundle = _make_tiny_bundle(tmp_path / "bundle", n_train=16, seed=31)
     splits = bundle.load_arm_splits("M4")
 
@@ -111,8 +111,8 @@ def test_stage2_eq3b_temperature_calibration_muon_and_canonical_analysis(tmp_pat
         tt_base["native"]["H_unseen_fold_cal"], abs=0.05
     )
 
-    # 2. End-to-end Stage-2 run with MDM alias + Muon + gradient_checkpointing + temperature calibration
-    spec = Stage2RunSpec(
+    # 2. End-to-end natural-corpus run with MDM alias + Muon + gradient_checkpointing + temperature calibration
+    spec = NaturalRunSpec(
         run_id="e2e_mdm_muon",
         arm_id="M4",
         objective="mdm",
@@ -129,7 +129,7 @@ def test_stage2_eq3b_temperature_calibration_muon_and_canonical_analysis(tmp_pat
         eval_full_proteingym_at_final=False,
         eval_temperature_calibration=True,
     )
-    receipt = execute_stage2_run(
+    receipt = execute_natural_run(
         spec,
         bundle,
         tmp_path / "out",
@@ -147,13 +147,13 @@ def test_stage2_eq3b_temperature_calibration_muon_and_canonical_analysis(tmp_pat
     assert "H_unseen_fold_cal" in final_tt and "Delta_cal" in final_tt
 
     # 3. Canonical unified-notation fields in supply_demand/analysis.py
-    analyzed = analyze_stage2_run(receipt)
+    analyzed = analyze_natural_run(receipt)
     assert analyzed["paradigm_display"] == "MDM"
     assert "E_gen" in analyzed and "E_mem" in analyzed and "W_window" in analyzed and "Delta_cal" in analyzed
     assert analyzed["H_unseen_fold_cal"] is not None
 
 
-def test_large_scale_stage2_bundle_cli_command_builder(tmp_path: Path) -> None:
+def test_large_scale_natural_bundle_cli_command_builder(tmp_path: Path) -> None:
     args = parse_large_bundle_args(
         [
             "--out-dir",

@@ -1,4 +1,4 @@
-"""Stage-2 supply-demand specifications, matched model scales, and run contracts."""
+"""Natural-corpus supply-demand specifications, matched model scales, and run contracts."""
 from __future__ import annotations
 
 import math
@@ -58,7 +58,7 @@ LOW_VRAM_THRESHOLD_BYTES: int = 32 * (1024 ** 3)
 
 
 def canonicalize_objective(objective: str) -> str:
-    """Canonicalize Stage-2 objective identifier, aliasing 'mdm'/'mlm' -> 'oa_uniform'."""
+    """Canonicalize natural-corpus objective identifier, aliasing 'mdm'/'mlm' -> 'oa_uniform'."""
     raw = str(objective).strip().lower()
     canon = OBJECTIVE_ALIASES.get(raw, raw)
     if canon not in ALL_OBJECTIVES:
@@ -101,7 +101,7 @@ def vram_safe_micro_batch_cap(
     total_vram_bytes: int | None,
     default_cap: int,
 ) -> int:
-    """Return a VRAM-safe per-GPU micro-batch cap for Stage-2 variable-length runs (L<=384)."""
+    """Return a VRAM-safe per-GPU micro-batch cap for natural-corpus variable-length runs (L<=384)."""
     cap = max(1, int(default_cap))
     if total_vram_bytes is None or total_vram_bytes <= 0:
         return cap
@@ -237,8 +237,8 @@ def choose_milestone_epochs(
 
 
 @dataclass(frozen=True)
-class Stage2RunSpec:
-    """Immutable specification for one Stage-2 controlled sampling training run."""
+class NaturalRunSpec:
+    """Immutable specification for one natural-corpus controlled sampling training run."""
 
     run_id: str
     arm_id: str
@@ -386,7 +386,7 @@ class Stage2RunSpec:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> Stage2RunSpec:
+    def from_dict(cls, data: Mapping[str, Any]) -> NaturalRunSpec:
         raw_gc = data.get("gradient_checkpointing", None)
         return cls(
             run_id=str(data["run_id"]),

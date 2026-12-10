@@ -43,8 +43,8 @@ from scripts.demand_phase_diagram.generate_preregistered_demand_forecast import 
 )
 from src.infosd.supply_demand.corpus import BUNDLE_SCHEMA, AnnotatedSequence, save_packed_split_npz
 from src.infosd.core.io import write_json_with_sha256
-from src.infosd.supply_demand.spec import AA20, Stage2RunSpec
-from src.infosd.supply_demand.training import execute_stage2_run
+from src.infosd.supply_demand.spec import AA20, NaturalRunSpec
+from src.infosd.supply_demand.training import execute_natural_run
 
 
 def _find_free_port() -> int:
@@ -108,7 +108,7 @@ def _ddp_stage2_muon_worker(
     os.environ["WORLD_SIZE"] = str(world_size)
     os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
     try:
-        spec = Stage2RunSpec(
+        spec = NaturalRunSpec(
             run_id="test_ddp_muon_milestones",
             arm_id="M4",
             objective="oa_uniform",
@@ -124,7 +124,7 @@ def _ddp_stage2_muon_worker(
             eval_downstream_at_milestones=False,
             eval_contacts_at_milestones=False,
         )
-        res = execute_stage2_run(
+        res = execute_natural_run(
             spec,
             Path(bundle_dir),
             Path(out_dir),

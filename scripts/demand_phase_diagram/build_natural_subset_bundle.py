@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a compact, deterministic Stage-2 Knob-2 dataset + downstream benchmark bundle.
+"""Build a compact, deterministic natural-corpus Knob-2 dataset + downstream benchmark bundle.
 
 Produces a portable output directory (target <400 MB) containing:
   - Strict C.A.T fold-disjoint ``eval_unseen_fold`` (2,048 seqs across >=80 held-out folds)
@@ -46,7 +46,7 @@ from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Build deterministic Stage-2 Knob-2 dataset + benchmark bundle.")
+    p = argparse.ArgumentParser(description="Build deterministic natural-corpus Knob-2 dataset + benchmark bundle.")
     p.add_argument("--data-root", type=Path, default=Path("/Data/lzp/plm-capability-boundaries"))
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument(
@@ -186,24 +186,24 @@ def main() -> None:
     default_cath_tsv = data_root / "data/interpro/cath_superfamily.tsv"
     swissprot_gz = data_root / "data/swissprot/uniprot_sprot.fasta.gz"
 
-    print(f"[stage2-bundle] Loading Swiss-Prot entry->acc map from {swissprot_gz}", flush=True)
+    print(f"[natural-bundle] Loading Swiss-Prot entry->acc map from {swissprot_gz}", flush=True)
     entry_to_acc = load_swissprot_entry_to_accession(swissprot_gz)
 
     all_cath_annotated_accs: set[str] = set()
     if args.cath_table is not None:
-        print(f"[stage2-bundle] Loading CATH table from {args.cath_table}", flush=True)
+        print(f"[natural-bundle] Loading CATH table from {args.cath_table}", flush=True)
         acc_to_cath_h, all_cath_annotated_accs = load_single_cath_mapping_tsv(
             args.cath_table, return_all_annotated=True
         )
     elif args.use_full_protein2ipr and args.prejoined_parquet is None:
-        print(f"[stage2-bundle] Pass 1: collecting UniRef50 UniProt accessions ({args.min_seq_len}<=L<={args.max_seq_len})", flush=True)
+        print(f"[natural-bundle] Pass 1: collecting UniRef50 UniProt accessions ({args.min_seq_len}<=L<={args.max_seq_len})", flush=True)
         uniref_accs: set[str] = set()
         for _cid, acc, _seq in iter_uniref50_fasta(
             uniref_fasta, min_len=args.min_seq_len, max_len=args.max_seq_len
         ):
             if not acc.startswith("UPI"):
                 uniref_accs.add(acc)
-        print(f"[stage2-bundle] Collected {len(uniref_accs):,} non-UniParc UniRef50 accessions; streaming {protein2ipr_gz}", flush=True)
+        print(f"[natural-bundle] Collected {len(uniref_accs):,} non-UniParc UniRef50 accessions; streaming {protein2ipr_gz}", flush=True)
         acc_to_cath_h, all_cath_annotated_accs = extract_uniref50_cath_table(
             protein2ipr_gz,
             uniref_accs,
@@ -211,7 +211,7 @@ def main() -> None:
             return_all_annotated=True,
         )
     else:
-        print(f"[stage2-bundle] Loading Swiss-Prot CATH table from {default_cath_tsv}", flush=True)
+        print(f"[natural-bundle] Loading Swiss-Prot CATH table from {default_cath_tsv}", flush=True)
         acc_to_cath_h, all_cath_annotated_accs = load_single_cath_mapping_tsv(
             default_cath_tsv, return_all_annotated=True
         )
@@ -228,7 +228,7 @@ def main() -> None:
     if args.prejoined_parquet is not None:
         import pandas as pd
 
-        print(f"[stage2-bundle] Loading pre-joined UniRef50-CATH parquet from {args.prejoined_parquet}", flush=True)
+        print(f"[natural-bundle] Loading pre-joined UniRef50-CATH parquet from {args.prejoined_parquet}", flush=True)
         pq_df = pd.read_parquet(args.prejoined_parquet)
         # Track ALL parquet-annotated accessions (including multi-topology n_cath_t > 1)
         # so multi-domain proteins containing held-out folds NEVER enter singleton_reservoir.
@@ -259,7 +259,7 @@ def main() -> None:
             total_scanned += 1
 
     print(
-        f"[stage2-bundle] Loaded {len(acc_to_cath_h):,} unambiguous single-CATH-H accessions "
+        f"[natural-bundle] Loaded {len(acc_to_cath_h):,} unambiguous single-CATH-H accessions "
         f"({len(all_cath_annotated_accs):,} total CATH-annotated excluded from singletons)",
         flush=True,
     )
@@ -268,7 +268,7 @@ def main() -> None:
         data_root, acc_to_cath_h, entry_to_acc
     )
     print(
-        f"[stage2-bundle] Excluding {len(excluded_hashes):,} downstream WT hashes; "
+        f"[natural-bundle] Excluding {len(excluded_hashes):,} downstream WT hashes; "
         f"{len(priority_topos):,} priority unseen-fold candidates",
         flush=True,
     )
@@ -277,7 +277,7 @@ def main() -> None:
         # Collect disjoint unannotated UniRef50 singleton reps for M_max_singleton (fast early-exit scan)
         target_sing_scan = max(args.singleton_pool_cap * 3, 100_000)
         if uniref_fasta.is_file():
-            print(f"[stage2-bundle] Sampling {args.singleton_pool_cap:,} UniRef50 singletons from {uniref_fasta} ...", flush=True)
+            print(f"[natural-bundle] Sampling {args.singleton_pool_cap:,} UniRef50 singletons from {uniref_fasta} ...", flush=True)
             for cid, acc, seq in iter_uniref50_fasta(
                 uniref_fasta, min_len=args.min_seq_len, max_len=args.max_seq_len
             ):
@@ -297,7 +297,7 @@ def main() -> None:
                 if singleton_seen >= target_sing_scan:
                     break
     else:
-        print(f"[stage2-bundle] Streaming {uniref_fasta} ...", flush=True)
+        print(f"[natural-bundle] Streaming {uniref_fasta} ...", flush=True)
         for cid, acc, seq in iter_uniref50_fasta(
             uniref_fasta, min_len=args.min_seq_len, max_len=args.max_seq_len
         ):
@@ -333,7 +333,7 @@ def main() -> None:
 
     cath_records = [rec for recs in fam_reservoirs.values() for rec in recs]
     print(
-        f"[stage2-bundle] Scanned {total_scanned:,} valid UniRef50 seqs -> "
+        f"[natural-bundle] Scanned {total_scanned:,} valid UniRef50 seqs -> "
         f"{len(cath_records):,} CATH-annotated across {len(fam_reservoirs):,} H-superfamilies "
         f"+ {len(singleton_reservoir):,} singleton reps",
         flush=True,
@@ -390,7 +390,7 @@ def main() -> None:
 
     benchmarks_manifest: dict[str, Any] = {}
     if not args.skip_benchmarks:
-        print("[stage2-bundle] Packaging MegaScale ddG benchmark ...", flush=True)
+        print("[natural-bundle] Packaging MegaScale ddG benchmark ...", flush=True)
         ms_payload = package_megascale_benchmark(
             megascale_parquet_dir=data_root / "data/megascale_tsuboyama2023/dataset2/data",
             disjointness_dir=data_root / "results/shared/megascale_disjointness_20260813",
@@ -406,7 +406,7 @@ def main() -> None:
             "stratum_counts": ms_payload["stratum_counts"],
         }
 
-        print("[stage2-bundle] Packaging ProteinGym L<=384 benchmark ...", flush=True)
+        print("[natural-bundle] Packaging ProteinGym L<=384 benchmark ...", flush=True)
         pg_payload = package_proteingym_benchmark(
             reference_csv=data_root / "data/proteingym_raw/DMS_substitutions.csv",
             substitutions_dir=data_root / "data/proteingym/DMS_ProteinGym_substitutions",
@@ -425,7 +425,7 @@ def main() -> None:
             "stratum_counts": pg_payload["stratum_counts"],
         }
 
-        print("[stage2-bundle] Packaging unseen-fold 3D contacts ...", flush=True)
+        print("[natural-bundle] Packaging unseen-fold 3D contacts ...", flush=True)
         ct_meta = package_unseen_fold_contacts(
             cath_3d_kv_path=data_root / "results/extensions/memory_theory_20261120/cath_3d_kv_cohort.json",
             alphafold_dir=data_root / "data/alphafold",
@@ -461,7 +461,7 @@ def main() -> None:
     }
     write_json_with_sha256(out_dir / "bundle_manifest.json", manifest)
     print(
-        f"[stage2-bundle] Complete! Bundle at {out_dir} ({manifest['bundle_size_mb']} MB, "
+        f"[natural-bundle] Complete! Bundle at {out_dir} ({manifest['bundle_size_mb']} MB, "
         f"{manifest['build_wall_sec']}s)",
         flush=True,
     )

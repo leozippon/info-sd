@@ -399,7 +399,7 @@ def test_s1_multihop_s2_1_and_s2_3_multi_gpu_shard_merging(
     equal_backbone_payload = equal_backbone_cli.evaluate_equal_backbone_checkpoints(
         s2b_checkpoints_dir=s2b_dir,
         m2000_checkpoints_dir=m2k_dir,
-        stage2_bundle_dir=tmp_path,
+        natural_bundle_dir=tmp_path,
         knob3_m2000_bundle_dir=tmp_path,
         equal_splits_dir=eq_dir,
         out_eval_json=equal_backbone_out,

@@ -1020,12 +1020,12 @@ def _packed_store_to_audit_records(
     return records
 
 
-def _detect_stage2_arm_id(stage2_bundle: Any, requested_arm: str) -> str:
+def _detect_natural_arm_id(natural_bundle: Any, requested_arm: str) -> str:
     if requested_arm and requested_arm != "auto":
         return requested_arm
-    if getattr(stage2_bundle, "arm_ids", None):
-        return str(stage2_bundle.arm_ids[0])
-    splits_dir = stage2_bundle.root / "splits"
+    if getattr(natural_bundle, "arm_ids", None):
+        return str(natural_bundle.arm_ids[0])
+    splits_dir = natural_bundle.root / "splits"
     found = sorted(splits_dir.glob("train_*.npz"))
     if found:
         return found[0].stem.removeprefix("train_")
@@ -1036,8 +1036,8 @@ def _evaluate_model_3tracks_7pillars(
     spec: Any,
     evaluator: Any,
     *,
-    stage2_bundle: Any | None,
-    stage2_arm_id: str | None,
+    natural_bundle: Any | None,
+    natural_arm_id: str | None,
     open_audit_bundle: Any | None,
     eval_modes: Sequence[str],
     batch_size: int,
@@ -1116,20 +1116,20 @@ def _evaluate_model_3tracks_7pillars(
             audit_rep["model"].pop("checkpoint_dir", None)
         out["open_audit_bundle_report"] = audit_rep
 
-    if stage2_bundle is None:
+    if natural_bundle is None:
         out["wall_sec"] = round(time.perf_counter() - t0, 3)
         return _strip_private_arrays(out)
 
-    assert stage2_arm_id is not None
-    splits = stage2_bundle.load_arm_splits(stage2_arm_id)
-    _, tr_meta = stage2_bundle.load_split(f"train_{stage2_arm_id}")
-    _, hom_meta = stage2_bundle.load_split(f"eval_unseen_homolog_{stage2_arm_id}")
+    assert natural_arm_id is not None
+    splits = natural_bundle.load_arm_splits(natural_arm_id)
+    _, tr_meta = natural_bundle.load_split(f"train_{natural_arm_id}")
+    _, hom_meta = natural_bundle.load_split(f"eval_unseen_homolog_{natural_arm_id}")
     uf_split_name = (
-        f"eval_unseen_fold_{stage2_arm_id}"
-        if (stage2_bundle.root / "splits" / f"eval_unseen_fold_{stage2_arm_id}.npz").is_file()
+        f"eval_unseen_fold_{natural_arm_id}"
+        if (natural_bundle.root / "splits" / f"eval_unseen_fold_{natural_arm_id}.npz").is_file()
         else "eval_unseen_fold"
     )
-    _, uf_meta = stage2_bundle.load_split(uf_split_name)
+    _, uf_meta = natural_bundle.load_split(uf_split_name)
 
     tr_recs = _packed_store_to_audit_records(splits["eval_train_sub"], "eval_train_sub", max_seqs=max_seqs_per_split)
     hom_recs = _packed_store_to_audit_records(
@@ -1186,7 +1186,7 @@ def _evaluate_model_3tracks_7pillars(
             res_strs.append(row_h)
         return res_strs
 
-    domains = stage2_bundle.load_contacts()
+    domains = natural_bundle.load_contacts()
     if max_seqs_per_split > 0 and len(domains) > max_seqs_per_split:
         domains = domains[:max_seqs_per_split]
 
@@ -1295,7 +1295,7 @@ def _evaluate_model_3tracks_7pillars(
         return broadcast_object_from_rank0(summary_p, is_distributed=ctx.is_distributed)
 
     def _eval_megascale_ddg(track_mode: str) -> dict[str, Any]:
-        ms_doc = stage2_bundle.load_megascale()
+        ms_doc = natural_bundle.load_megascale()
         if ms_doc is None:
             return {}
         if isinstance(evaluator, AIDOProteinOpenEvaluator) and not evaluator.has_mlm_head:
@@ -1563,15 +1563,15 @@ def run_eval_mode(args: argparse.Namespace) -> dict[str, Any]:
         target_ids = [m for m in expand_fn(args.models) if resolve_fn(m).supported_eval_modes]
         eval_modes = [m.strip().lower() for m in args.eval_modes.split(",") if m.strip()]
 
-        stage2_bundle = Stage2Bundle(Path(args.stage2_bundle).expanduser()) if args.stage2_bundle else None
-        stage2_arm = (
-            _detect_stage2_arm_id(stage2_bundle, args.arm_id)
-            if stage2_bundle is not None
+        natural_bundle = Stage2Bundle(Path(args.natural_bundle).expanduser()) if args.natural_bundle else None
+        natural_arm = (
+            _detect_natural_arm_id(natural_bundle, args.arm_id)
+            if natural_bundle is not None
             else None
         )
         open_bundle = OpenAuditBundle(Path(args.open_audit_bundle).expanduser()) if args.open_audit_bundle else None
-        if stage2_bundle is None and open_bundle is None:
-            raise ValueError("--mode eval requires at least one of --stage2-bundle or --open-audit-bundle")
+        if natural_bundle is None and open_bundle is None:
+            raise ValueError("--mode eval requires at least one of --natural-bundle or --open-audit-bundle")
 
         results_by_model: dict[str, Any] = {}
         for idx, m_id in enumerate(target_ids, start=1):
@@ -1593,8 +1593,8 @@ def run_eval_mode(args: argparse.Namespace) -> dict[str, Any]:
             rep = _evaluate_model_3tracks_7pillars(
                 spec,
                 ev,
-                stage2_bundle=stage2_bundle,
-                stage2_arm_id=stage2_arm,
+                natural_bundle=natural_bundle,
+                natural_arm_id=natural_arm,
                 open_audit_bundle=open_bundle,
                 eval_modes=eval_modes,
                 batch_size=int(args.batch_size),
@@ -1616,8 +1616,8 @@ def run_eval_mode(args: argparse.Namespace) -> dict[str, Any]:
         eval_cfg_dict: dict[str, Any] = {
             "eval_modes": eval_modes,
             "target_models": target_ids,
-            "stage2_arm_id": stage2_arm,
-            "has_stage2_bundle": stage2_bundle is not None,
+            "stage2_arm_id": natural_arm,
+            "has_stage2_bundle": natural_bundle is not None,
             "has_open_audit_bundle": open_bundle is not None,
             "dtype": str(args.dtype),
             "batch_size": int(args.batch_size),
@@ -1672,7 +1672,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--fail-fast", action="store_true")
     p.add_argument("--strict-all", action="store_true")
     # Eval-mode options
-    p.add_argument("--stage2-bundle", default="")
+    p.add_argument("--natural-bundle", default="")
     p.add_argument("--arm-id", default="auto")
     p.add_argument("--open-audit-bundle", default="")
     p.add_argument("--eval-modes", default="pure_seq,3d_cond,homolog_cond")

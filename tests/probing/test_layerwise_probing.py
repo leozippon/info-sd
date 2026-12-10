@@ -42,7 +42,7 @@ from src.infosd.probing.extractor import (
     canonical_objective,
     extract_layerwise_hidden_states,
     forward_layerwise_hidden_states,
-    load_stage2_checkpoint,
+    load_natural_checkpoint,
     paradigm_display_name,
 )
 from src.infosd.probing.probes import (
@@ -71,7 +71,7 @@ from src.infosd.supply_demand.objectives import (
     encode_aa_sequence,
     prepare_ar_batch,
 )
-from src.infosd.supply_demand.spec import AA20, SCALE_SPECS, Stage2RunSpec
+from src.infosd.supply_demand.spec import AA20, SCALE_SPECS, NaturalRunSpec
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 from src.infosd.supply_demand.training import CHECKPOINT_SCHEMA, atomic_torch_save
 
@@ -150,7 +150,7 @@ def _make_synthetic_megascale(rng: np.random.Generator) -> dict[str, Any]:
     }
 
 
-def _build_mini_stage2_bundle(tmp_path: Path) -> Path:
+def _build_mini_natural_bundle(tmp_path: Path) -> Path:
     rng = np.random.default_rng(12345)
     bundle_root = tmp_path / "mini_bundle"
     splits_dir = bundle_root / "splits"
@@ -280,7 +280,7 @@ def test_checkpoint_loader_aliases_and_compiled_prefix(tmp_path: Path) -> None:
 
     model = VariableLengthProteinTransformer("0.5m", "oa_uniform", max_seq_len=64)
     compiled_sd = {f"_orig_mod.{k}": v for k, v in model.state_dict().items()}
-    run_spec = Stage2RunSpec(
+    run_spec = NaturalRunSpec(
         run_id="stage2_M64_oa_uniform_0p5m_e10",
         arm_id="M64",
         objective="oa_uniform",
@@ -299,7 +299,7 @@ def test_checkpoint_loader_aliases_and_compiled_prefix(tmp_path: Path) -> None:
             "model_state_dict": compiled_sd,
         },
     )
-    loaded = load_stage2_checkpoint(ckpt_path, device="cpu")
+    loaded = load_natural_checkpoint(ckpt_path, device="cpu")
     assert loaded.objective == "oa_uniform"
     assert loaded.paradigm_display == "MDM"
     assert loaded.epoch == 5
@@ -537,7 +537,7 @@ def test_h1_vs_h2_degradation_diagnostics() -> None:
 
 
 def test_end_to_end_trajectory_trainer_and_batch_runner(tmp_path: Path) -> None:
-    bundle_dir = _build_mini_stage2_bundle(tmp_path)
+    bundle_dir = _build_mini_natural_bundle(tmp_path)
     traj_out = tmp_path / "traj_out"
     probe_out = tmp_path / "probe_out"
 

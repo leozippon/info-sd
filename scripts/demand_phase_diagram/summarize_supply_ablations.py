@@ -95,7 +95,7 @@ def _extract_random_supply_ablation_run(doc: Mapping[str, Any]) -> dict[str, Any
     }
 
 
-def _extract_stage2_muon_run(doc: Mapping[str, Any]) -> dict[str, Any]:
+def _extract_natural_muon_run(doc: Mapping[str, Any]) -> dict[str, Any]:
     ms = [_extract_milestone_point(m) for m in doc.get("milestones", []) if isinstance(m, Mapping)]
     ms.sort(key=lambda x: x["epoch"])
     final = ms[-1] if ms else {}
@@ -139,10 +139,10 @@ def _extract_stage2_muon_run(doc: Mapping[str, Any]) -> dict[str, Any]:
 
 def summarize_supply_ablations(
     supply_ablation_dir: Path,
-    supply_stage2_muon_dir: Path,
+    natural_muon_dir: Path,
     *,
     random_supply_baseline_summary: Path | None = None,
-    stage2_baseline_summary: Path | None = None,
+    natural_baseline_summary: Path | None = None,
 ) -> dict[str, Any]:
     ablation_runs_dir = supply_ablation_dir / "runs" if (supply_ablation_dir / "runs").is_dir() else supply_ablation_dir
     ablation_files = sorted(f for f in ablation_runs_dir.glob("*.json") if not f.name.endswith(".sha256"))
@@ -200,24 +200,24 @@ def summarize_supply_ablations(
                 }
             )
 
-    # Axis 1b: Stage-2 Muon vs AdamW natural-corpus comparison
-    s2_muon_runs: list[dict[str, Any]] = []
-    s2_muon_rdir = supply_stage2_muon_dir / "runs" if (supply_stage2_muon_dir / "runs").is_dir() else supply_stage2_muon_dir
-    if s2_muon_rdir.is_dir():
-        for f in sorted(p for p in s2_muon_rdir.glob("*.json") if not p.name.endswith(".sha256")):
-            s2_muon_runs.append(_extract_stage2_muon_run(load_infosd_json(f)))
+    # Axis 1b: natural-corpus Muon vs AdamW comparison
+    natural_muon_runs: list[dict[str, Any]] = []
+    natural_muon_runs_dir = natural_muon_dir / "runs" if (natural_muon_dir / "runs").is_dir() else natural_muon_dir
+    if natural_muon_runs_dir.is_dir():
+        for f in sorted(p for p in natural_muon_runs_dir.glob("*.json") if not p.name.endswith(".sha256")):
+            natural_muon_runs.append(_extract_natural_muon_run(load_infosd_json(f)))
 
-    s2_adamw_by_cell: dict[tuple[str, str, str], Mapping[str, Any]] = {}
-    if stage2_baseline_summary is not None and stage2_baseline_summary.is_file():
-        s2b = load_infosd_json(stage2_baseline_summary)
-        for r in s2b.get("runs", []):
+    natural_adamw_by_cell: dict[tuple[str, str, str], Mapping[str, Any]] = {}
+    if natural_baseline_summary is not None and natural_baseline_summary.is_file():
+        natural_baseline_doc = load_infosd_json(natural_baseline_summary)
+        for r in natural_baseline_doc.get("runs", []):
             key = (str(r.get("arm_id", "")), str(r.get("scale_id", "")), _canonical_objective(str(r.get("objective", ""))))
-            s2_adamw_by_cell[key] = r
+            natural_adamw_by_cell[key] = r
 
     muon_vs_adamw_s2: list[dict[str, Any]] = []
-    for mr in s2_muon_runs:
+    for mr in natural_muon_runs:
         key = (mr["arm_id"], mr["scale_id"], mr["objective"])
-        ar_base = s2_adamw_by_cell.get(key)
+        ar_base = natural_adamw_by_cell.get(key)
         base_summary = None
         if ar_base is not None:
             ft = ar_base.get("final_three_tier") or {}
@@ -376,8 +376,8 @@ def summarize_supply_ablations(
             "n_vocab_runs": len(vocab_runs),
             "n_opt_runs": len(opt_runs),
             "n_mask_runs": len(mask_runs),
-            "n_supply_stage2_muon_runs": len(s2_muon_runs),
-            "n_supply_stage2_muon_complete": sum(1 for r in s2_muon_runs if r["status"] == "complete"),
+            "n_supply_stage2_muon_runs": len(natural_muon_runs),
+            "n_supply_stage2_muon_complete": sum(1 for r in natural_muon_runs if r["status"] == "complete"),
         },
         "axis1_muon_vs_adamw": {
             "stage1_paired": muon_vs_adamw_random_supply,
@@ -403,14 +403,14 @@ def summarize_supply_ablations(
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--supply-ablation-dir", type=Path, default=REPO_ROOT / "output/supply_stage1")
-    p.add_argument("--supply-stage2-muon-dir", type=Path, default=REPO_ROOT / "output/supply_stage2_muon")
+    p.add_argument("--natural-muon-dir", type=Path, default=REPO_ROOT / "output/supply_stage2_muon")
     p.add_argument(
         "--random-supply-baseline",
         type=Path,
         default=REPO_ROOT / "output/stage1_wsd/stage1_combined_wave3_summary.json",
     )
     p.add_argument(
-        "--stage2-baseline",
+        "--natural-baseline",
         type=Path,
         default=REPO_ROOT / "output/stage2_inversion/stage2_wave3_analysis_summary.json",
     )
@@ -426,9 +426,9 @@ def main() -> None:
     args = parse_args()
     report = summarize_supply_ablations(
         args.supply_ablation_dir,
-        args.supply_stage2_muon_dir,
+        args.natural_muon_dir,
         random_supply_baseline_summary=args.random_supply_baseline if args.random_supply_baseline.is_file() else None,
-        stage2_baseline_summary=args.stage2_baseline if args.stage2_baseline.is_file() else None,
+        natural_baseline_summary=args.natural_baseline if args.natural_baseline.is_file() else None,
     )
     write_json_with_sha256(args.out, report)
     print(

@@ -43,7 +43,7 @@ from scipy.stats import pearsonr, rankdata
 from ..evolutionary_benchmark.family_potts import FamilyModel, encode as encode_aa20, load_family_model
 from ..core import pdb_utils as fr
 from ..core import fold_geometry as fg
-from ..probing.extractor import LoadedCheckpoint, load_stage2_checkpoint
+from ..probing.extractor import LoadedCheckpoint, load_natural_checkpoint
 from .corpus import seq_sha256
 from ..core.io import write_json_with_sha256
 from .generation_eval import (
@@ -1432,7 +1432,7 @@ def run_memory_trap_pipeline(
             )
             # If controlled checkpoints are provided and raw records lack PLM likelihood, score with first checkpoint
             first_ckpt = (
-                load_stage2_checkpoint(controlled_checkpoints[0], device=device)
+                load_natural_checkpoint(controlled_checkpoints[0], device=device)
                 if controlled_checkpoints
                 else None
             )
@@ -1460,7 +1460,7 @@ def run_memory_trap_pipeline(
                 )
 
         for ckpt_path in controlled_checkpoints:
-            loaded_ck = load_stage2_checkpoint(ckpt_path, device=device)
+            loaded_ck = load_natural_checkpoint(ckpt_path, device=device)
             gen_cands = sample_controlled_family_continuation_and_infilling(
                 loaded_ck,
                 scorers,

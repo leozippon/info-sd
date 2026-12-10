@@ -27,7 +27,7 @@ from src.infosd.supply_demand.spec import vram_safe_micro_batch_cap
 from .extractor import (
     LoadedCheckpoint,
     extract_layerwise_hidden_states,
-    load_stage2_checkpoint,
+    load_natural_checkpoint,
 )
 from .probes import (
     DEFAULT_RIDGE_LAMBDAS,
@@ -186,12 +186,12 @@ def evaluate_checkpoint_probes(
     preloaded_contacts: Sequence[Mapping[str, Any]] | None = None,
     preloaded_unseen_fold_store: PackedSequenceStore | None = None,
 ) -> dict[str, Any]:
-    """Run Eq. (3b) temperature calibration + Probes 1, 2, 3 on one frozen Stage-2 checkpoint."""
+    """Run Eq. (3b) temperature calibration + Probes 1, 2, 3 on one frozen natural-corpus checkpoint."""
     t0 = time.perf_counter()
     loaded = (
         checkpoint
         if isinstance(checkpoint, LoadedCheckpoint)
-        else load_stage2_checkpoint(checkpoint, device=device)
+        else load_natural_checkpoint(checkpoint, device=device)
     )
     b_obj = bundle if isinstance(bundle, Stage2Bundle) else Stage2Bundle(bundle)
     model_dev = next(loaded.model.parameters()).device

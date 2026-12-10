@@ -65,7 +65,7 @@ from src.infosd.supply_demand.objectives import PackedSequenceStore  # noqa: E40
 from src.infosd.supply_demand.spec import (  # noqa: E402
     AA20,
     LOG2_20,
-    Stage2RunSpec,
+    NaturalRunSpec,
     canonicalize_objective,
     objective_display_name,
 )
@@ -208,7 +208,7 @@ def audit_split_backbone_coverage(
 
 def build_equal_backbone_splits(
     *,
-    stage2_bundle_dir: Path,
+    natural_bundle_dir: Path,
     knob3_m2000_bundle_dir: Path,
     splits_out_dir: Path,
     seed: int = 20261128,
@@ -217,17 +217,17 @@ def build_equal_backbone_splits(
     """Construct equal-weight `eval_train` splits across all 256 (`M=256`) and 2,000 (`M=2000`) backbones."""
     t0 = time.perf_counter()
     commit = resolve_git_commit(git_commit)
-    stage2_bundle_dir = stage2_bundle_dir.resolve()
+    natural_bundle_dir = natural_bundle_dir.resolve()
     knob3_m2000_bundle_dir = knob3_m2000_bundle_dir.resolve()
     splits_out_dir = splits_out_dir.resolve()
     splits_out_dir.mkdir(parents=True, exist_ok=True)
 
-    s2_manifest = json.loads((stage2_bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+    s2_manifest = json.loads((natural_bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
     m2k_manifest = json.loads(
         (knob3_m2000_bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8")
     )
     bundle_shas = {
-        "stage2_bundle": sha256_file(stage2_bundle_dir / "bundle_manifest.json"),
+        "stage2_bundle": sha256_file(natural_bundle_dir / "bundle_manifest.json"),
         "knob3_m2000_bundle": sha256_file(knob3_m2000_bundle_dir / "bundle_manifest.json"),
     }
     combined_sha = compute_combined_sha256(bundle_shas)
@@ -236,15 +236,15 @@ def build_equal_backbone_splits(
 
     # 1. M=256 arms (T0p1, T0p3, T0p7, T1p2): 4 seqs x 256 backbones = 1,024 seqs
     for arm_id in M256_ARMS:
-        tr_store, tr_meta = load_packed_split_npz(stage2_bundle_dir / f"splits/train_{arm_id}.npz")
+        tr_store, tr_meta = load_packed_split_npz(natural_bundle_dir / f"splits/train_{arm_id}.npz")
         sub_store, sub_meta = load_packed_split_npz(
-            stage2_bundle_dir / f"splits/eval_train_sub_{arm_id}.npz"
+            natural_bundle_dir / f"splits/eval_train_sub_{arm_id}.npz"
         )
         hm_store, hm_meta = load_packed_split_npz(
-            stage2_bundle_dir / f"splits/eval_unseen_homolog_{arm_id}.npz"
+            natural_bundle_dir / f"splits/eval_unseen_homolog_{arm_id}.npz"
         )
         uf_store, uf_meta = load_packed_split_npz(
-            stage2_bundle_dir / f"splits/eval_unseen_fold_{arm_id}.npz"
+            natural_bundle_dir / f"splits/eval_unseen_fold_{arm_id}.npz"
         )
 
         tr_recs = decode_store_to_records(tr_store, tr_meta)
@@ -421,7 +421,7 @@ def evaluate_equal_backbone_checkpoints(
     *,
     s2b_checkpoints_dir: Path,
     m2000_checkpoints_dir: Path,
-    stage2_bundle_dir: Path,
+    natural_bundle_dir: Path,
     knob3_m2000_bundle_dir: Path,
     equal_splits_dir: Path,
     out_eval_json: Path,
@@ -488,8 +488,8 @@ def evaluate_equal_backbone_checkpoints(
                 script_path,
                 "--mode",
                 "eval_checkpoints",
-                "--stage2-bundle-dir",
-                str(stage2_bundle_dir),
+                "--natural-bundle-dir",
+                str(natural_bundle_dir),
                 "--knob3-m2000-bundle-dir",
                 str(knob3_m2000_bundle_dir),
                 "--equal-splits-dir",
@@ -578,19 +578,19 @@ def evaluate_equal_backbone_checkpoints(
     for arm_id in M256_ARMS:
         stores_by_arm[arm_id] = {
             "legacy_sub": load_packed_split_npz(
-                stage2_bundle_dir / f"splits/eval_train_sub_{arm_id}.npz"
+                natural_bundle_dir / f"splits/eval_train_sub_{arm_id}.npz"
             )[0],
             "equal_bb": load_packed_split_npz(
                 equal_splits_dir / f"eval_train_equal256_{arm_id}.npz"
             )[0],
             "train_full": load_packed_split_npz(
-                stage2_bundle_dir / f"splits/train_{arm_id}.npz"
+                natural_bundle_dir / f"splits/train_{arm_id}.npz"
             )[0],
             "unseen_homolog": load_packed_split_npz(
-                stage2_bundle_dir / f"splits/eval_unseen_homolog_{arm_id}.npz"
+                natural_bundle_dir / f"splits/eval_unseen_homolog_{arm_id}.npz"
             )[0],
             "unseen_fold": load_packed_split_npz(
-                stage2_bundle_dir / f"splits/eval_unseen_fold_{arm_id}.npz"
+                natural_bundle_dir / f"splits/eval_unseen_fold_{arm_id}.npz"
             )[0],
         }
 
@@ -618,7 +618,7 @@ def evaluate_equal_backbone_checkpoints(
     def _eval_ckpt(ckpt_path: Path, *, is_milestone: bool = False) -> dict[str, Any]:
         t_c = time.perf_counter()
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        run_spec = Stage2RunSpec(**ckpt["run_spec"])
+        run_spec = NaturalRunSpec(**ckpt["run_spec"])
         arm_id = run_spec.arm_id
         arm_stores = stores_by_arm[arm_id]
 
@@ -1044,7 +1044,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         choices=("build_splits", "eval_checkpoints", "summarize", "all"),
         required=True,
     )
-    p.add_argument("--stage2-bundle-dir", type=Path, default=REPO_ROOT / "output/stage2_bundle")
+    p.add_argument("--natural-bundle-dir", type=Path, default=REPO_ROOT / "output/stage2_bundle")
     p.add_argument("--knob3-m2000-bundle-dir", type=Path, required=False, default=None)
     p.add_argument(
         "--equal-splits-dir",
@@ -1110,7 +1110,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.knob3_m2000_bundle_dir is None:
             raise SystemExit("--knob3-m2000-bundle-dir is required for --mode build_splits")
         build_equal_backbone_splits(
-            stage2_bundle_dir=args.stage2_bundle_dir,
+            natural_bundle_dir=args.natural_bundle_dir,
             knob3_m2000_bundle_dir=args.knob3_m2000_bundle_dir,
             splits_out_dir=args.equal_splits_dir,
             seed=args.seed,
@@ -1129,7 +1129,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         evaluate_equal_backbone_checkpoints(
             s2b_checkpoints_dir=args.s2b_checkpoints_dir,
             m2000_checkpoints_dir=args.m2000_checkpoints_dir,
-            stage2_bundle_dir=args.stage2_bundle_dir,
+            natural_bundle_dir=args.natural_bundle_dir,
             knob3_m2000_bundle_dir=args.knob3_m2000_bundle_dir,
             equal_splits_dir=args.equal_splits_dir,
             out_eval_json=args.out_eval_json,

@@ -1,4 +1,4 @@
-"""Unit and CLI tests for Stage-2 supply-demand campaign analysis."""
+"""Unit and CLI tests for natural-corpus supply-demand campaign analysis."""
 from __future__ import annotations
 
 import json
@@ -15,7 +15,7 @@ if str(REPO_ROOT) not in sys.path:
 from src.infosd.supply_demand import (
     ANALYSIS_SCHEMA,
     RUN_RECEIPT_SCHEMA,
-    analyze_stage2_run,
+    analyze_natural_run,
     compute_temperature_calibrated_bits,
     interpolate_random_supply_c_t,
     load_random_supply_capacity_lookup,
@@ -115,7 +115,7 @@ def _make_receipt(
     }
 
 
-def test_stage2_analysis_peaks_absorption_inversion_and_stage1_alignment(tmp_path: Path) -> None:
+def test_natural_analysis_peaks_absorption_inversion_and_random_supply_alignment(tmp_path: Path) -> None:
     runs_dir = tmp_path / "runs"
     runs_dir.mkdir()
 
@@ -187,8 +187,8 @@ def test_stage2_analysis_peaks_absorption_inversion_and_stage1_alignment(tmp_pat
     random_supply_lookup = load_random_supply_capacity_lookup(random_supply_summary)
     assert interpolate_random_supply_c_t(random_supply_lookup, "ar", 5.0) == pytest.approx(0.025)
 
-    ar_res = analyze_stage2_run(ar_doc, random_supply_lookup=random_supply_lookup)
-    mlm_res = analyze_stage2_run(mlm_doc, random_supply_lookup=random_supply_lookup)
+    ar_res = analyze_natural_run(ar_doc, random_supply_lookup=random_supply_lookup)
+    mlm_res = analyze_natural_run(mlm_doc, random_supply_lookup=random_supply_lookup)
     assert ar_res["peaks_and_drops"]["megascale_overall"]["peak_epoch"] == 5
     assert ar_res["peaks_and_drops"]["megascale_overall"]["overfitting_drop"] == pytest.approx(-0.11)
     assert ar_res["peaks_and_drops"]["megascale_overall"]["max_post_peak_drop"] == pytest.approx(-0.16)
@@ -227,7 +227,7 @@ def test_stage2_analysis_peaks_absorption_inversion_and_stage1_alignment(tmp_pat
         text=True,
         check=True,
     )
-    assert "Analyzed 2 Stage-2 runs" in proc.stdout
+    assert "Analyzed 2 natural-corpus runs" in proc.stdout
     assert out_json.is_file()
     assert out_json.with_name(out_json.name + ".sha256").is_file()
 
@@ -248,7 +248,7 @@ def test_clipped_bits_sustained_takeoff_adiabatic_window_and_temperature_calibra
             (300, -0.95, 2.70, 0.13, -0.05, 0.05, 0.51),
         ],
     )
-    oa_res = analyze_stage2_run(oa_doc)
+    oa_res = analyze_natural_run(oa_doc)
     assert oa_res["e_crit_res"] is not None and oa_res["e_crit_res"] > 100.0
     assert oa_res["e_conv_univ"] is not None and oa_res["e_conv_univ"] <= 2.0
     assert oa_res["adiabatic_window_gamma"] is not None and oa_res["adiabatic_window_gamma"] > 100.0
@@ -264,7 +264,7 @@ def test_clipped_bits_sustained_takeoff_adiabatic_window_and_temperature_calibra
             (300, -24.0, 3.50, 24.75, -0.01, 0.01, 0.54),
         ],
     )
-    b_res = analyze_stage2_run(blowup_doc)
+    b_res = analyze_natural_run(blowup_doc)
     ft = b_res["final_three_tier"]
     assert ft["positive_univ_bits"] == pytest.approx(0.0)
     assert ft["ood_miscalibration_excess"] == pytest.approx(24.0, abs=0.05)

@@ -42,7 +42,7 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     _trim_records_to_token_budget,
     save_packed_split_npz,
 )
-from src.infosd.supply_demand.spec import Stage2RunSpec  # noqa: E402
+from src.infosd.supply_demand.spec import NaturalRunSpec  # noqa: E402
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.open_model_audit.adapters.proteinmpnn_adapter import ProteinMPNNAdapter  # noqa: E402
 
@@ -231,18 +231,18 @@ def build_knob3_m2000_run_manifest(
     scale_id: str = "2m",
     max_epochs: int = 300,
     seed: int = 20261128,
-) -> list[Stage2RunSpec]:
+) -> list[NaturalRunSpec]:
     """Generate the 3-run manifest: ``2M {MDM, AR, MLM-15%} E=300`` with trajectory milestone ckpts."""
     eval_eps = tuple(e for e in (1, 2, 5, 10, 20, 40, 80, 150, 300) if e <= int(max_epochs))
     if not eval_eps or eval_eps[-1] != int(max_epochs):
         eval_eps = tuple(sorted({*eval_eps, int(max_epochs)}))
     ckpt_eps = tuple(e for e in (1, 5, 10, 20, 40, 80, 150, 300) if e <= int(max_epochs))
 
-    runs: list[Stage2RunSpec] = []
+    runs: list[NaturalRunSpec] = []
     for obj_slug, obj in (("mdm", "oa_uniform"), ("ar", "ar"), ("mlm_15", "mlm_15")):
         run_id = f"p2_knob3_m2000_t0p1_{obj_slug}_{scale_id}_e{int(max_epochs)}"
         runs.append(
-            Stage2RunSpec(
+            NaturalRunSpec(
                 run_id=run_id,
                 arm_id=arm_id,
                 objective=obj,

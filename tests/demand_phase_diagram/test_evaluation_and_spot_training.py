@@ -37,14 +37,14 @@ from src.infosd.supply_demand.spec import (
     AA20,
     LOG2_20,
     OBJECTIVES,
-    Stage2RunSpec,
+    NaturalRunSpec,
 )
 from src.infosd.supply_demand.training import (
     PREEMPT_EXIT_CODE,
     ActiveLease,
     SharedLeaseManager,
     compute_lr,
-    execute_stage2_run,
+    execute_natural_run,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -391,7 +391,7 @@ def test_shared_lease_manager_exclusivity_and_stale_reclaim(tmp_path: Path) -> N
     assert not lease3.path.is_file()
 
 
-def test_stage2_pre_publish_fencing_blocks_stolen_lease_and_allows_valid_owner(
+def test_natural_pre_publish_fencing_blocks_stolen_lease_and_allows_valid_owner(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Fenced-out worker MUST abort before writing <run_id>.json or _final.pt; valid owner publishes."""
@@ -399,7 +399,7 @@ def test_stage2_pre_publish_fencing_blocks_stolen_lease_and_allows_valid_owner(
     out_dir = tmp_path / "out_fenced"
     lease_mgr = SharedLeaseManager(out_dir / "leases", stale_after_sec=0.05)
 
-    spec = Stage2RunSpec(
+    spec = NaturalRunSpec(
         run_id="fenced_stage2_run",
         arm_id="M4",
         objective="ar",
@@ -422,7 +422,7 @@ def test_stage2_pre_publish_fencing_blocks_stolen_lease_and_allows_valid_owner(
     assert lease_mgr.verify_ownership(new_owner_lease) is True
 
     # 1) Stale worker running with stolen `stale_lease` must abort cleanly without publishing!
-    res_fenced = execute_stage2_run(
+    res_fenced = execute_natural_run(
         spec,
         bundle,
         out_dir,
@@ -445,7 +445,7 @@ def test_stage2_pre_publish_fencing_blocks_stolen_lease_and_allows_valid_owner(
     assert lease_mgr.verify_ownership(new_owner_lease) is True
 
     # 2) Valid owner (`new_owner_lease`) publishes receipt JSON + _final.pt normally!
-    res_valid = execute_stage2_run(
+    res_valid = execute_natural_run(
         spec,
         bundle,
         out_dir,
@@ -470,7 +470,7 @@ def test_resume_from_final_step_preemption_completes_eval_and_receipt(tmp_path: 
     """P0 regression test: preempting on the final step of max_epochs must still finalize eval & receipt on resume."""
     bundle = _make_tiny_bundle(tmp_path / "bundle", n_train=16, seed=13)
     out_dir = tmp_path / "out"
-    spec = Stage2RunSpec(
+    spec = NaturalRunSpec(
         run_id="final_step_preempt_run",
         arm_id="M4",
         objective="ar",
@@ -508,7 +508,7 @@ def test_resume_from_final_step_preemption_completes_eval_and_receipt(tmp_path: 
         ckpt_dir / f"{spec.run_id}_latest.pt",
     )
 
-    res = execute_stage2_run(
+    res = execute_natural_run(
         spec,
         bundle,
         out_dir,
@@ -537,7 +537,7 @@ def test_sigterm_preemption_atomic_checkpoint_and_exact_resume(tmp_path: Path) -
     out_dir = tmp_path / "out"
     _make_tiny_bundle(bundle_dir, n_train=48, seed=99)
 
-    spec = Stage2RunSpec(
+    spec = NaturalRunSpec(
         run_id="spot_preempt_test_run",
         arm_id="M4",
         objective="oa_uniform",
@@ -613,7 +613,7 @@ def test_end_to_end_training_all_three_objectives_cpu(tmp_path: Path) -> None:
     """End-to-end training & milestone eval smoke test across ar, mlm_15, and oa_uniform."""
     bundle = _make_tiny_bundle(tmp_path / "bundle", n_train=16, seed=5)
     for obj in OBJECTIVES:
-        spec = Stage2RunSpec(
+        spec = NaturalRunSpec(
             run_id=f"e2e_{obj}",
             arm_id="M4",
             objective=obj,
@@ -626,7 +626,7 @@ def test_end_to_end_training_all_three_objectives_cpu(tmp_path: Path) -> None:
             eval_contacts_at_milestones=True,
             eval_full_proteingym_at_final=True,
         )
-        res = execute_stage2_run(
+        res = execute_natural_run(
             spec,
             bundle,
             tmp_path / "runs_out",

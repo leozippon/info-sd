@@ -51,7 +51,7 @@ from src.infosd.pure_sequence_flagship import (  # noqa: E402
 )
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.pure_sequence_flagship.calibration import (  # noqa: E402
-    audit_stage2_holdout_temperature_and_peak_leakage,
+    audit_natural_holdout_temperature_and_peak_leakage,
 )
 from src.infosd.core.notation import load_infosd_json  # noqa: E402
 
@@ -816,7 +816,7 @@ def main() -> None:
             b_ext_bits=0.0,
         )
 
-        holdout_leakage_audit = audit_stage2_holdout_temperature_and_peak_leakage(
+        holdout_leakage_audit = audit_natural_holdout_temperature_and_peak_leakage(
             s2_receipts,
             open_sota_summary=open_sota_summary,
             sat_rows=sat_rows,

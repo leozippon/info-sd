@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Batch layerwise hidden-state probe runner & aggregator for Stage-2 checkpoints.
+"""Batch layerwise hidden-state probe runner & aggregator for natural-corpus checkpoints.
 
-Scans a directory of Stage-2 ``.pt`` checkpoints (``_final.pt``, ``_latest.pt``, or
+Scans a directory of natural-corpus ``.pt`` checkpoints (``_final.pt``, ``_latest.pt``, or
 milestone snapshots ``_e0000.pt .. _e0300.pt``), runs:
   - Eq. (3b) temperature calibration on ``eval_unseen_fold`` (``H_cal``, ``T_opt``, ``Delta_cal``)
   - Probe 1: MegaScale ddG numerical Ridge probe (train ``seen_pool_natural``, eval
@@ -39,7 +39,7 @@ from src.infosd.probing.analysis import (
     aggregate_probe_results,
     evaluate_checkpoint_probes,
 )
-from src.infosd.probing.extractor import load_stage2_checkpoint
+from src.infosd.probing.extractor import load_natural_checkpoint
 from src.infosd.probing.probes import DEFAULT_RIDGE_LAMBDAS
 from src.infosd.supply_demand.corpus import Stage2Bundle, sha256_file
 from src.infosd.core.io import write_json_with_sha256
@@ -49,13 +49,13 @@ from src.infosd.core.notation import load_infosd_json
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Run frozen layerwise hidden-state linear probes across Stage-2 checkpoints."
+        description="Run frozen layerwise hidden-state linear probes across natural-corpus checkpoints."
     )
     p.add_argument(
         "--checkpoints-dir",
         type=Path,
         default=None,
-        help="Directory containing Stage-2 .pt checkpoints to scan.",
+        help="Directory containing natural-corpus .pt checkpoints to scan.",
     )
     p.add_argument(
         "--checkpoint",
@@ -70,7 +70,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="*.pt",
         help="Glob pattern inside --checkpoints-dir (default: '*.pt').",
     )
-    p.add_argument("--bundle-dir", type=Path, required=True, help="Path to Stage-2 bundle directory.")
+    p.add_argument("--bundle-dir", type=Path, required=True, help="Path to natural-corpus bundle directory.")
     p.add_argument("--out-dir", type=Path, required=True, help="Output directory for probe JSONs.")
     p.add_argument(
         "--gpus",
@@ -315,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             continue
 
-        loaded = load_stage2_checkpoint(ckpt_path, device=device)
+        loaded = load_natural_checkpoint(ckpt_path, device=device)
         unseen_store = _get_unseen_store(loaded.arm_id)
         doc = evaluate_checkpoint_probes(
             loaded,

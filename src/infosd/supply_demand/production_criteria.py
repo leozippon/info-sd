@@ -20,7 +20,7 @@ Implements quantitative production design rules aligned strictly to
   5. Parameter-Equivalence of Structural Conditioning
      ``Delta P_saved(Z) = B_ext(Z) / c_eff(A, O, E)``.
 - Cross-Experiment Synthesis:
-  Ingests random-supply, Stage-2 (5M & optional 25M), Layerwise Probing (43 checkpoints & optional
+  Ingests random-supply, natural-corpus (5M & optional 25M), Layerwise Probing (43 checkpoints & optional
   trajectories), and optional Open-PLM Audit / Multimodal-3D / Supply-Ablation outputs.
 """
 from __future__ import annotations
@@ -263,9 +263,9 @@ def _monotone_envelope(points: Sequence[tuple[float, float]]) -> tuple[tuple[flo
 def load_calibrated_supply_profiles(
     random_supply_summary_path: Path | str,
     *,
-    stage2_summary_path: Path | str | None = None,
+    natural_summary_path: Path | str | None = None,
 ) -> dict[str, ObjectiveSupplyProfile]:
-    """Load empirically calibrated ``ObjectiveSupplyProfile``s from random-supply (+ optional Stage-2) summaries."""
+    """Load empirically calibrated ``ObjectiveSupplyProfile``s from random-supply (+ optional natural-corpus) summaries."""
     random_supply_path = Path(random_supply_summary_path)
     if not random_supply_path.is_file():
         raise FileNotFoundError(f"Random-supply summary JSON not found: {random_supply_path}")
@@ -275,14 +275,14 @@ def load_calibrated_supply_profiles(
     if not exp_curves:
         raise ValueError(f"Random-supply summary missing 'exposure_discount_curves': {random_supply_path}")
 
-    # Optional Stage-2 E_gen & natural-corpus W medians
+    # Optional natural-corpus E_gen & natural-corpus W medians
     e_gen_by_obj: dict[str, list[float]] = defaultdict(list)
-    if stage2_summary_path is not None:
-        s2_path = Path(stage2_summary_path)
-        if not s2_path.is_file():
-            raise FileNotFoundError(f"Stage-2 summary JSON not found: {s2_path}")
-        s2 = load_infosd_json(s2_path)
-        for r in s2.get("runs", []):
+    if natural_summary_path is not None:
+        natural_path = Path(natural_summary_path)
+        if not natural_path.is_file():
+            raise FileNotFoundError(f"Natural-corpus summary JSON not found: {natural_path}")
+        natural_summary = load_infosd_json(natural_path)
+        for r in natural_summary.get("runs", []):
             if str(r.get("arm_id", "")).startswith("T"):
                 continue
             obj = _canonical_objective(str(r.get("objective", "")))
@@ -335,7 +335,7 @@ def load_calibrated_supply_profiles(
             w_window=w_window,
             exposure_epochs=es,
             c_mem_envelope_bpp=cs,
-            source=f"{random_supply_path.name}" + (f"+{Path(stage2_summary_path).name}" if stage2_summary_path else ""),
+            source=f"{random_supply_path.name}" + (f"+{Path(natural_summary_path).name}" if natural_summary_path else ""),
         )
 
     return profiles
@@ -938,17 +938,17 @@ def analyze_probing_erasure(probing_dir: Path | str) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
-# 3. Cross-Experiment Orchestrator (Random-supply + Stage-2 + Probing + Optional Suites)
+# 3. Cross-Experiment Orchestrator (Random-supply + natural-corpus + Probing + Optional Suites)
 # --------------------------------------------------------------------------- #
 
 
-def _extract_stage2_empirical_demand(
-    stage2_summary_path: Path | str,
+def _extract_natural_empirical_demand(
+    natural_summary_path: Path | str,
     bundle_manifest_path: Path | str | None = None,
     *,
     supply_profiles: Mapping[str, ObjectiveSupplyProfile] | None = None,
 ) -> dict[str, Any]:
-    s2 = load_infosd_json(Path(stage2_summary_path))
+    natural_summary = load_infosd_json(Path(natural_summary_path))
     arm_families: dict[str, int] = {}
     if bundle_manifest_path is not None and Path(bundle_manifest_path).is_file():
         bm = json.loads(Path(bundle_manifest_path).read_text(encoding="utf-8"))
@@ -958,7 +958,7 @@ def _extract_stage2_empirical_demand(
                 arm_families[str(ak)] = int(nf)
 
     natural_arms: list[dict[str, Any]] = []
-    for r in s2.get("runs", []):
+    for r in natural_summary.get("runs", []):
         arm = str(r.get("arm_id", ""))
         if arm.startswith("T"):
             continue
@@ -999,10 +999,10 @@ def _extract_stage2_empirical_demand(
         )
 
     return {
-        "n_runs_analyzed": int(s2.get("n_runs_analyzed", 0)),
-        "n_runs_complete": int(s2.get("n_runs_complete", 0)),
+        "n_runs_analyzed": int(natural_summary.get("n_runs_analyzed", 0)),
+        "n_runs_complete": int(natural_summary.get("n_runs_complete", 0)),
         "natural_runs": natural_arms,
-        "master_equation_alignment": s2.get("master_equation_alignment", []),
+        "master_equation_alignment": natural_summary.get("master_equation_alignment", []),
     }
 
 
@@ -1251,10 +1251,10 @@ def _ingest_optional_directory(
 def synthesize_production_criteria(
     *,
     random_supply_summary_path: Path | str,
-    stage2_summary_path: Path | str | None = None,
-    stage2_bundle_manifest_path: Path | str | None = None,
+    natural_summary_path: Path | str | None = None,
+    natural_bundle_manifest_path: Path | str | None = None,
     probing_dir: Path | str | None = None,
-    stage2_large_dir: Path | str | None = None,
+    natural_large_dir: Path | str | None = None,
     open_model_audit_dir: Path | str | None = None,
     multimodal_3d_dir: Path | str | None = None,
     supply_ablation_dir: Path | str | None = None,
@@ -1262,7 +1262,7 @@ def synthesize_production_criteria(
 ) -> dict[str, Any]:
     """Assemble the complete Section-IV quantitative production-engineering specification."""
     profiles = load_calibrated_supply_profiles(
-        random_supply_summary_path, stage2_summary_path=stage2_summary_path
+        random_supply_summary_path, natural_summary_path=natural_summary_path
     )
 
     # Canonical engineering scenarios demonstrating Eq. (4) sizing, stopping, phase boundary & B_ext(Z)
@@ -1360,10 +1360,10 @@ def synthesize_production_criteria(
         "production_scenarios": scenarios,
         "structural_parameter_equivalence_table": b_ext_equiv,
         "stage2_empirical_demand": (
-            _extract_stage2_empirical_demand(
-                stage2_summary_path, stage2_bundle_manifest_path, supply_profiles=profiles
+            _extract_natural_empirical_demand(
+                natural_summary_path, natural_bundle_manifest_path, supply_profiles=profiles
             )
-            if stage2_summary_path is not None and Path(stage2_summary_path).is_file()
+            if natural_summary_path is not None and Path(natural_summary_path).is_file()
             else {"status": "not_provided"}
         ),
         "probing_erasure_synthesis": (
@@ -1372,7 +1372,7 @@ def synthesize_production_criteria(
             else {"status": "not_provided"}
         ),
         "optional_suites": {
-            "stage2_large_25m": _ingest_optional_directory(stage2_large_dir, kind="stage2_large_25m"),
+            "stage2_large_25m": _ingest_optional_directory(natural_large_dir, kind="stage2_large_25m"),
             "open_model_audit": _ingest_optional_directory(open_model_audit_dir, kind="open_model_audit"),
             "multimodal_3d": _ingest_optional_directory(multimodal_3d_dir, kind="multimodal_3d"),
             "supply_stage1": _ingest_optional_directory(supply_ablation_dir, kind="supply_stage1"),

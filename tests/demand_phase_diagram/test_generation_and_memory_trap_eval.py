@@ -43,7 +43,7 @@ from src.infosd.supply_demand.memory_trap_eval import (
 )
 from src.infosd.supply_demand.model import VariableLengthProteinTransformer
 from src.infosd.supply_demand.objectives import PackedSequenceStore
-from src.infosd.supply_demand.spec import AA20, SCALE_SPECS, Stage2RunSpec
+from src.infosd.supply_demand.spec import AA20, SCALE_SPECS, NaturalRunSpec
 from src.infosd.supply_demand.training import (
     CHECKPOINT_SCHEMA as TRAIN_CKPT_SCHEMA,
     RUN_RECEIPT_SCHEMA,
@@ -60,7 +60,7 @@ def _save_tiny_checkpoint(
     seed: int = 1234,
 ) -> Path:
     torch.manual_seed(seed)
-    spec = Stage2RunSpec(
+    spec = NaturalRunSpec(
         run_id=run_id,
         arm_id=arm_id,
         objective=objective,
@@ -251,7 +251,7 @@ def test_af3_staging_normalization_and_end_to_end_generation_cli(tmp_path: Path)
     with pytest.raises(ValueError):
         normalize_plddt_to_100([float("nan")])
 
-    # Build a synthetic Stage-2 bundle + 2 checkpoints (calibrated E=2 vs miscalibrated E=80)
+    # Build a synthetic natural-corpus bundle + 2 checkpoints (calibrated E=2 vs miscalibrated E=80)
     bundle_dir = tmp_path / "bundle"
     splits_dir = bundle_dir / "splits"
     rng = np.random.default_rng(77)

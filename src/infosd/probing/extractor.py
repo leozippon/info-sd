@@ -1,4 +1,4 @@
-"""Exact layerwise hidden-state extractor for Stage-2 VariableLengthProteinTransformer checkpoints.
+"""Exact layerwise hidden-state extractor for natural-corpus VariableLengthProteinTransformer checkpoints.
 
 Supports:
   - Frozen extraction of post-embedding (``l = 0``, ``"emb"``), post-block
@@ -120,7 +120,7 @@ def _infer_scale_id_from_state_dict(state_dict: Mapping[str, torch.Tensor]) -> s
 
 @dataclass(frozen=True)
 class LoadedCheckpoint:
-    """Loaded frozen Stage-2 model plus normalized checkpoint metadata."""
+    """Loaded frozen natural-corpus model plus normalized checkpoint metadata."""
 
     model: VariableLengthProteinTransformer
     checkpoint_path: Path
@@ -139,14 +139,14 @@ class LoadedCheckpoint:
     run_spec: dict[str, Any]
 
 
-def load_stage2_checkpoint(
+def load_natural_checkpoint(
     checkpoint_path: Path | str,
     *,
     device: torch.device | str = "cpu",
     objective_override: str | None = None,
     scale_id_override: str | None = None,
 ) -> LoadedCheckpoint:
-    """Load a Stage-2 ``_final.pt``, ``_latest.pt``, or milestone ``.pt`` into eval mode."""
+    """Load a natural-corpus ``_final.pt``, ``_latest.pt``, or milestone ``.pt`` into eval mode."""
     path = Path(checkpoint_path)
     if not path.is_file():
         raise FileNotFoundError(f"Checkpoint not found: {path}")

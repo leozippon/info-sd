@@ -79,7 +79,7 @@ from src.infosd.supply_demand.objectives import PackedSequenceStore  # noqa: E40
 from src.infosd.supply_demand.spec import (  # noqa: E402
     AA20,
     LOG2_20,
-    Stage2RunSpec,
+    NaturalRunSpec,
     canonicalize_objective,
     objective_display_name,
 )
@@ -1671,7 +1671,7 @@ def evaluate_d5m_saved_checkpoints(
         t_ck = time.perf_counter()
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         spec_dict = ckpt["run_spec"]
-        run_spec = Stage2RunSpec(**spec_dict)
+        run_spec = NaturalRunSpec(**spec_dict)
         arm_id = run_spec.arm_id  # e.g. "M64"
         m_val = int(arm_id.lstrip("M"))
         arm_key = f"D5M_M{m_val}"
