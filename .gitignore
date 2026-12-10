@@ -33,7 +33,7 @@ build/
 *.npz
 *.npy
 
-# Untracked internal docs (only foundational-plm-theory.md and multi-mutant-plm-design.md are tracked)
+# Untracked internal docs (only foundational-plm-theory.md and downstream-plm-design.md are tracked)
 /docs/*
 !/docs/foundational-plm-theory.md
-!/docs/multi-mutant-plm-design.md
+!/docs/downstream-plm-design.md

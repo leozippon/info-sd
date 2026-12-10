@@ -60,7 +60,7 @@ $$
 ## Documentation
 
 - [docs/foundational-plm-theory.md](docs/foundational-plm-theory.md): Complete InfoSD mathematical formulation, dynamic loss transitions, and empirical reference constants.
-- [docs/multi-mutant-plm-design.md](docs/multi-mutant-plm-design.md): Specialized multi-mutant epistasis mid-training and wet-lab enzyme activity optimization design.
+- [docs/downstream-plm-design.md](docs/downstream-plm-design.md): General InfoSD downstream mid-training specialization framework and multi-mutant enzyme optimization track.
 - `docs/summary.md` (kept locally, not tracked in git): Concise architectural overview and milestone ledger.
 
 ## Verification

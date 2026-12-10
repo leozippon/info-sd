@@ -1,6 +1,6 @@
 """Multi-Mutant Epistasis Specialization Protocol (Eq. 1–Eq. 6).
 
-Implements the exact mathematical & engineering specification of `docs/multi-mutant-plm-design.md`
+Implements the exact mathematical & engineering specification of `docs/downstream-plm-design.md`
 atop `PanModalArenaModel` (`isd_champion_moe_attnres_se3`, `isd_champion_moe_engram_attnres_se3`,
 and SOTA gatekeepers) without duplicating backbone code:
 
@@ -3625,7 +3625,7 @@ def evaluate_double_mutant_cycles(
 ) -> dict[str, Any]:
     """Evaluate double-mutant thermodynamic / DMS cycles with floor filtering & internal non-linearity controls.
 
-    Implements Section 4.3 of `docs/multi-mutant-plm-design.md`:
+    Implements Section 4.3 of `docs/downstream-plm-design.md`:
       1. Pre-filters single-mutant dead-floor truncated cycles (`y_A <= dead_floor` or `y_B <= dead_floor`)
          before computing continuous non-additive residual rank correlation.
       2. Identifies compensatory sign-epistasis pairs (`Delta y_A < -tau`, `Delta y_B < -tau`, and
