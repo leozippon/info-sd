@@ -288,6 +288,7 @@ def test_accumulated_micro_batches_take_the_full_batch_step(
     tmp_path: Path, compact_bundle: ProspectiveNaturalBundle, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The single-GPU tiers that hold their 512-sequence step in one pass keep it; the 8M tier takes four passes.
+    # Of the eight-GPU tiers at 64 sequences per rank only 70M is split; 150M is gradient-checkpointed on a GPU.
     design = knee.load_knee_design()
     tiers = {s for s in design["core_scales"] + design["refinement_scales"] + design["extra_low_scales"]["ar"]}
     tiers = {s for s in tiers if knee.parse_nominal_params(s)[1] <= design["single_gpu_max_params"]}
@@ -295,8 +296,16 @@ def test_accumulated_micro_batches_take_the_full_batch_step(
     for scale in tiers:
         target = knee.parse_nominal_params(scale)[1]
         model, _, _ = knee.build_knee_model("mlm_15", scale, target_p_total=target, max_seq_len=64, device=torch.device("cpu"))
-        per_pass[scale] = knee.forward_micro_batch_size(design["training"]["global_batch_size"], model.spec)
+        assert model.spec == knee.solve_prospective_config_architecture(knee.CONFIG_A_ID, scale, target_p_total=target)[0].scale
+        per_pass[scale] = knee.forward_micro_batch_size(design["training"]["global_batch_size"], model.spec, gradient_checkpointing=False)
     assert per_pass == {**dict.fromkeys(("0.05m", "0.1m", "0.2m", "0.5m", "1m", "2m", "4m"), 512), "8m": 128}
+    per_rank = {}
+    for scale in ("16m", "35m", "70m", "150m"):
+        arch_spec, _, meta = knee.solve_prospective_config_architecture(knee.CONFIG_A_ID, scale, target_p_total=knee.parse_nominal_params(scale)[1])
+        checkpointed = meta["n_params_active_core"] >= knee.GRADIENT_CHECKPOINTING_MIN_ACTIVE_CORE
+        per_rank[scale] = knee.forward_micro_batch_size(64, arch_spec.scale, gradient_checkpointing=checkpointed)
+    assert per_rank == {"16m": 64, "35m": 64, "70m": 22, "150m": 64}
+    assert knee.forward_micro_batch_size(64, arch_spec.scale, gradient_checkpointing=False) == 13  # what checkpointing spares 150M
 
     # Micro-batches of a prepared batch keep its masks and padding, and their weighted losses and gradients sum to
     # the batch's, for each objective's own normalisation.
@@ -331,9 +340,10 @@ def test_accumulated_micro_batches_take_the_full_batch_step(
     # A run whose steps are split takes the same optimizer steps as one that holds them whole, and records its micro-batch.
     spec = _spec("mdm", epochs=1, trajectory_epochs=(1,))
     whole_run = knee.execute_knee_run(spec, tmp_path / "whole", bundle=compact_bundle, device="cpu")
-    monkeypatch.setattr(knee, "forward_micro_batch_size", lambda step_batch_size, scale: 5)
+    monkeypatch.setattr(knee, "forward_micro_batch_size", lambda step_batch_size, scale, *, gradient_checkpointing: 5)
     split_run = knee.execute_knee_run(spec, tmp_path / "split", bundle=compact_bundle, device="cpu")
     assert whole_run["optimizer_meta"]["forward_micro_batch_size"] == 16 and split_run["optimizer_meta"]["forward_micro_batch_size"] == 5
+    assert whole_run["architecture_meta"]["gradient_checkpointing"] is False
     assert whole_run["trajectory"][0]["global_step"] == split_run["trajectory"][0]["global_step"]
     weights = [
         torch.load(tmp_path / name / "checkpoints" / spec.run_id / "ckpt_latest.pt", weights_only=False)["model_state_dict"]
