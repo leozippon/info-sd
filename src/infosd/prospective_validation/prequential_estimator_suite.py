@@ -36,6 +36,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from scipy.special import betaln, digamma, gammaln
 
 from ..architectures.spec import LN2
 from ..distributed_eval import all_reduce_sum_f64
@@ -129,13 +130,16 @@ PROBE_PILOT_M: int = 1024
 # The two control stages. `controls` runs under the design's world size on GPUs and compares learners on the first
 # residues of the pilot tier; `cpu_controls` runs in one process on corpora small enough for a CPU, where the
 # middle planted corpus takes the natural control's place and lends the random pool its lengths and frequencies.
-# Per stage: the two model sizes, the per-rank batch of block runs (None for the design's), the smallest rung,
-# the planted corpora, and the residues of the random pool and of the natural control
+# A CPU step costs about half a second at any batch size (the optimizer's orthogonalization), so that stage keeps
+# its steps few: closer model sizes, a larger online batch and a shorter random pool.
+# Per stage: the two model sizes, the per-rank batch of block runs (None for the design's) and of the online
+# controls, the smallest rung, the planted corpora, and the residues of the random pool and the natural control
 PROBE_CONTROL_SCALES: dict[str, dict[str, Any]] = {
     "controls": {
         "world_size": None,
         "sizes": ("8m", "50m"),
         "batch_size": None,
+        "online_batch": 4,
         "ladder_min_residues": PROBE_LADDER_MIN_RESIDUES,
         "planted_m": (16, 64, 256),
         "planted": {"sequences_per_family": 256, "length": 64, "reserved_sequences": 2048, "held_out_sequences": 2048, "unseen_fold_families": 64},
@@ -145,20 +149,20 @@ PROBE_CONTROL_SCALES: dict[str, dict[str, Any]] = {
     },
     "cpu_controls": {
         "world_size": 1,
-        "sizes": ("1m", "4m"),
+        "sizes": ("1m", "2m"),
         "batch_size": 16,
+        "online_batch": 16,
         "ladder_min_residues": 1024,
         "planted_m": (4, 16, 64),
         "planted": {"sequences_per_family": 128, "length": 32, "reserved_sequences": 2048, "held_out_sequences": 512, "unseen_fold_families": 16},
-        "pool_residues": 65_536,
+        "pool_residues": 16_384,
         "pool_reserved_residues": 65_536,
         "natural_control": False,
     },
 }
 PROBE_CONTROL_LR_SCALES: tuple[float, ...] = (0.5, 2.0)
-# Per-rank batch sizes of the single pass across which its estimate is compared, and that of the other online controls
+# Per-rank batch sizes of the single pass across which its estimate is compared
 PROBE_CONTROL_BATCHES: tuple[int, ...] = (64, 16, 4, 1)
-PROBE_CONTROL_ONLINE_BATCH: int = 4
 # The random pool's rungs train this long, to show what a reading of the training loss returns
 PROBE_CONTROL_OVERTRAINED_EPOCHS: int = 100
 # Application: model sizes of a rung by its prefix size (upper bounds in residues), the size added on the top two
@@ -170,6 +174,10 @@ PROBE_LADDER_SIZES: tuple[tuple[float, tuple[str, ...]], ...] = (
 )
 PROBE_LARGE_SIZE: str = "125m"
 PROBE_STREAM_SIZE: str = "50m"
+# The exact code of a planted position is tabulated at these profile concentrations and sequences per family
+PLANTED_CODE_TABLE_SCHEMA: str = "infosd_planted_code_length_table"
+PLANTED_CODE_TABLE_CONCENTRATIONS: tuple[float, ...] = (0.03, 0.1, 0.3, 0.5, 1.0, 3.0)
+PLANTED_CODE_TABLE_SEQUENCES: tuple[int, ...] = tuple(2**k for k in range(14))
 
 
 # --------------------------------------------------------------------------- #
@@ -787,9 +795,10 @@ def _suite_run(
     batch_size: int | None = None,
     lr_scale: float = 1.0,
     horizon_epochs: int | None = None,
+    seed_index: int = 0,
 ) -> PrequentialRun:
-    """A suite run with the demand design's training settings of `scale` and its first seed. The run id names the
-    estimator, the corpus, the prefix, the size and every departure from the default learner."""
+    """A suite run with the demand design's training settings of `scale` and its seed of rank `seed_index`. The
+    run id names the estimator, the corpus, the prefix, the size and every departure from the default learner."""
     fields = {
         **_cell_training_fields(design, scale),
         "epochs": 1,
@@ -798,7 +807,7 @@ def _suite_run(
     }
     if batch_size is not None:
         fields["batch_size"] = int(batch_size)
-    seed = int(min(design["seeds_by_tier"][scale]))
+    seed = sorted(int(seed) for seed in design["seeds_by_tier"][scale])[seed_index]
     parts = [
         "prequential",
         estimator if mask_passes == 1 else f"{estimator}_{mask_passes}pass",
@@ -833,47 +842,67 @@ def build_prequential_suite_queue(
     *,
     stage: str,
     frozen_demand_json: Path | str | None = None,
+    m_tiers: Sequence[int] | None = None,
     large_size_m_tiers: Sequence[int] = (PROBE_PILOT_M,),
     horizon_epochs: int = PROBE_BLOCK_HORIZON_EPOCHS,
+    n_seeds: int = 1,
 ) -> dict[str, Any]:
-    """Queue one stage of the suite, with the demand design's training settings and first seed (the committed
-    demand predictions are read, not modified).
+    """Queue one stage of the suite, with the demand design's training settings and seeds (the committed demand
+    predictions are read, not modified).
 
     `controls` and `cpu_controls` (`PROBE_CONTROL_SCALES`), with the stage's first model size unless said:
     - a random pool: the block ladder over a long horizon, the single pass and the disjoint-mask passes;
     - planted families at three family counts: the block ladder, the single pass, the disjoint-mask passes;
     - learners compared on one corpus, the first residues of the pilot tier or the middle planted corpus: the
       block ladder with both model sizes and at the learning rates of `PROBE_CONTROL_LR_SCALES`, the single pass
-      at the batch sizes of `PROBE_CONTROL_BATCHES`, and the disjoint-mask passes at two of them.
-    `application`: the block ladder on every M tier of the demand design up to the whole stream, with the model
-    sizes of `PROBE_LADDER_SIZES` per rung and `PROBE_LARGE_SIZE` added on the top two rungs of
-    `large_size_m_tiers`, then the disjoint-mask passes over every whole stream. The pilot tier comes first; its
-    lower rungs are the natural control's, so a shared output directory runs them once. Rungs whose horizon
-    proved too short are queued again with a larger `horizon_epochs`, under their own run ids.
+      at the batch sizes of `PROBE_CONTROL_BATCHES`, and the disjoint-mask passes at two batch sizes.
+    `application`: the block ladder on the M tiers of the demand design (all, or `m_tiers`) up to the whole
+    stream, with the model sizes of `PROBE_LADDER_SIZES` per rung and `PROBE_LARGE_SIZE` added on the top two
+    rungs of `large_size_m_tiers`, then the disjoint-mask passes over every whole stream. The pilot tier comes
+    first; its lower rungs are the natural control's, so a shared output directory runs them once.
+
+    The block ladders of the default learner run at the design's first `n_seeds` seeds, the replicates after
+    everything else; every other run uses the first seed. Rungs whose horizon proved too short are queued again
+    with a larger `horizon_epochs`, under their own run ids.
     """
     demand_path = Path(frozen_demand_json) if frozen_demand_json is not None else CODE_ROOT / FROZEN_DEMAND_REL_PATH
     demand = _require_schema(json.loads(demand_path.read_text(encoding="utf-8")), demand_path, FROZEN_DEMAND_PREDICTION_SCHEMA)
     design = demand["blind_design"]
-    queued: dict[str, PrequentialRun] = {}
+    available = min(len(seeds) for seeds in design["seeds_by_tier"].values())
+    if not 1 <= int(n_seeds) <= available:
+        raise ValueError(f"n_seeds must be between 1 and the design's {available} seeds, got {n_seeds}")
+    first: dict[str, PrequentialRun] = {}
+    replicates: dict[str, PrequentialRun] = {}
     world_size = int(design["canonical_world_size"])
 
-    def add(run: PrequentialRun) -> None:
+    def add(run: PrequentialRun, replicate: bool = False) -> None:
         # A control that is also part of another control is queued once
-        if queued.setdefault(run.run_id, run).to_dict() != run.to_dict():
+        if (replicates if replicate else first).setdefault(run.run_id, run).to_dict() != run.to_dict():
             raise RuntimeError(f"Two different suite runs share the id {run.run_id!r}")
 
     def ladder(
-        corpus: Mapping[str, Any], top: int, sizes: Callable[[int], Sequence[str]], *, top_is_stream: bool, smallest: int = PROBE_LADDER_MIN_RESIDUES, **learner: Any
+        corpus: Mapping[str, Any],
+        top: int,
+        sizes: Callable[[int], Sequence[str]],
+        *,
+        top_is_stream: bool,
+        smallest: int = PROBE_LADDER_MIN_RESIDUES,
+        every_seed: bool = False,
+        **learner: Any,
     ) -> None:
         rungs = probe_ladder(top, smallest)
-        for n_res in rungs:
-            prefix = None if top_is_stream and n_res == rungs[-1] else n_res
-            for scale in sizes(n_res):
-                add(_suite_run(design, ESTIMATOR_BLOCK, corpus, scale, prefix_residues=prefix, **{"horizon_epochs": int(horizon_epochs), **learner}))
+        for seed_index in range(int(n_seeds) if every_seed else 1):
+            for n_res in rungs:
+                prefix = None if top_is_stream and n_res == rungs[-1] else n_res
+                for scale in sizes(n_res):
+                    fields = {"horizon_epochs": int(horizon_epochs), **learner, "seed_index": seed_index}
+                    add(_suite_run(design, ESTIMATOR_BLOCK, corpus, scale, prefix_residues=prefix, **fields), replicate=seed_index > 0)
 
     def online(corpus: Mapping[str, Any], scale: str, prefix: int | None, **kw: Any) -> None:
         add(_suite_run(design, ESTIMATOR_ONLINE, corpus, scale, prefix_residues=prefix, **kw))
 
+    if m_tiers is not None and stage != "application":
+        raise ValueError("m_tiers selects tiers of the application; the control stages have fixed corpora")
     if stage in PROBE_CONTROL_SCALES:
         preset = PROBE_CONTROL_SCALES[stage]
         world_size = int(preset["world_size"] or world_size)
@@ -899,45 +928,48 @@ def build_prequential_suite_queue(
             "held_out_sequences": preset["planted"]["held_out_sequences"],
             "seed": PROBE_CORPUS_SEED,
         }
-        ladder(pool, preset["pool_residues"], lambda _n: (small,), top_is_stream=False, **{**block, "horizon_epochs": PROBE_CONTROL_OVERTRAINED_EPOCHS})
+        overtrained = {**block, "horizon_epochs": PROBE_CONTROL_OVERTRAINED_EPOCHS}
+        ladder(pool, preset["pool_residues"], lambda _n: (small,), top_is_stream=False, every_seed=True, **overtrained)
         for passes in (1, PROBE_MASK_GROUPS):
-            online(pool, small, preset["pool_residues"], mask_passes=passes, batch_size=PROBE_CONTROL_ONLINE_BATCH)
+            online(pool, small, preset["pool_residues"], mask_passes=passes, batch_size=preset["online_batch"])
         for corpus in planted:
-            ladder(corpus, residues[corpus["m_superfamilies"]], lambda _n: (small,), top_is_stream=True, **block)
+            ladder(corpus, residues[corpus["m_superfamilies"]], lambda _n: (small,), top_is_stream=True, every_seed=True, **block)
             for passes in (1, PROBE_MASK_GROUPS):
-                online(corpus, small, None, mask_passes=passes, batch_size=PROBE_CONTROL_ONLINE_BATCH)
+                online(corpus, small, None, mask_passes=passes, batch_size=preset["online_batch"])
         subject_prefix = None if whole else subject_top
-        ladder(subject, subject_top, lambda _n: (small, second), top_is_stream=whole, **block)
+        ladder(subject, subject_top, lambda _n: (small,), top_is_stream=whole, every_seed=True, **block)
+        ladder(subject, subject_top, lambda _n: (second,), top_is_stream=whole, **block)
         for lr_scale in PROBE_CONTROL_LR_SCALES:
             ladder(subject, subject_top, lambda _n: (small,), top_is_stream=whole, lr_scale=lr_scale, **block)
         for batch in PROBE_CONTROL_BATCHES:
             online(subject, small, subject_prefix, batch_size=batch)
-        for batch in (PROBE_CONTROL_BATCHES[0], PROBE_CONTROL_ONLINE_BATCH):
+        for batch in (PROBE_CONTROL_BATCHES[0], preset["online_batch"]):
             online(subject, small, subject_prefix, mask_passes=PROBE_MASK_GROUPS, batch_size=batch)
     elif stage == "application":
-        m_tiers = sorted({int(m) for m in (*demand["calibration_m_tiers"], *design["m_tiers"])}, key=lambda m: (m != PROBE_PILOT_M, m))
+        design_m = sorted({int(m) for m in (*demand["calibration_m_tiers"], *design["m_tiers"])}, key=lambda m: (m != PROBE_PILOT_M, m))
+        chosen = design_m if m_tiers is None else [m for m in design_m if m in {int(m) for m in m_tiers}]
+        if m_tiers is not None and len(chosen) != len({int(m) for m in m_tiers}):
+            raise ValueError(f"m_tiers {sorted(int(m) for m in m_tiers)} are not all tiers of the design {sorted(design_m)}")
         stream_residues = int(design["global"]["target_d_tokens"]) - PROBE_RESERVED_RESIDUES
         top_two = set(probe_ladder(stream_residues)[-2:])
-        for m_val in m_tiers:
-            large = (PROBE_LARGE_SIZE,) if m_val in {int(m) for m in large_size_m_tiers} else ()
-            ladder(
-                _natural_corpus(m_val),
-                stream_residues,
-                lambda n, large=large: (*next(sizes for limit, sizes in PROBE_LADDER_SIZES if n <= limit), *(large if n in top_two else ())),
-                top_is_stream=True,
-            )
-        for m_val in m_tiers:
+        for m_val in chosen:
+            corpus = _natural_corpus(m_val)
+            ladder(corpus, stream_residues, lambda n: next(sizes for limit, sizes in PROBE_LADDER_SIZES if n <= limit), top_is_stream=True, every_seed=True)
+            if m_val in {int(m) for m in large_size_m_tiers}:
+                ladder(corpus, stream_residues, lambda n: (PROBE_LARGE_SIZE,) if n in top_two else (), top_is_stream=True)
+        for m_val in chosen:
             online(_natural_corpus(m_val), PROBE_STREAM_SIZE, None, mask_passes=PROBE_MASK_GROUPS)
     else:
         raise ValueError(f"Unknown stage {stage!r}; expected one of {[*PROBE_CONTROL_SCALES, 'application']}")
+    runs = [*first.values(), *replicates.values()]
     payload = {
         "schema": PREQUENTIAL_SUITE_QUEUE_SCHEMA,
         "experiment": EXPERIMENT_PREQUENTIAL_PROBE,
         "stage": stage,
         "created_at_utc": _now_utc(),
         "world_size": world_size,
-        "n_runs": len(queued),
-        "runs": [run.to_dict() for run in queued.values()],
+        "n_runs": len(runs),
+        "runs": [run.to_dict() for run in runs],
     }
     atomic_write_canonical_infosd_json(Path(queue_json).resolve(), payload)
     return payload
@@ -963,13 +995,17 @@ SUITE_ESTIMATORS: dict[str, str] = {
     ),
 }
 SUITE_MEASUREMENT_NOTE: str = (
-    "Every figure is one seed, so no interval is given: a rung's level moves from seed to seed, and the top rung's "
-    "level multiplies the whole stream. `K_reuse_bits` is the decodable left sum, which charges each block at the "
-    "level of its start; `K_reuse_bits_log_interpolated` is what a learner retrained after every residue would pay "
-    "if the level is linear in ln n between rungs. A rung that had not bottomed out at its horizon has too high a "
-    "level. At fixed D the data per superfamily falls as 1/M, so K_hat(M) at the whole stream mixes the number of "
-    "superfamilies with how far each one's learning got; `at_fixed_residues_per_superfamily` holds the latter fixed."
+    "`K_reuse_bits` integrates the level above the one reached with the level taken as linear in ln n between "
+    "rungs, which is what a learner retrained after every residue would pay; `K_reuse_bits_left_sum` charges each "
+    "block at the level of its start, the code a decoder can run, and reads about 1.4 times as much while the level "
+    "falls like ln n. A spread is the standard deviation of the whole estimate over the seeds of a ladder; with one "
+    "seed there is no interval, and the top rung's level multiplies the whole stream. A rung that had not bottomed "
+    "out at its horizon has too high a level. At fixed D the data per superfamily falls as 1/M, so K_hat(M) at the "
+    "whole stream mixes the number of superfamilies with how far each one's learning got; "
+    "`at_fixed_residues_per_superfamily` holds the latter fixed."
 )
+# The estimates of a ladder row that are compared across seeds, learners and M
+BLOCK_QUANTITIES: tuple[str, ...] = ("K_reuse_bits", "K_reuse_bits_left_sum", "K_shared_bits", "K_family_bits")
 
 
 def _variant(run: Mapping[str, Any]) -> str:
@@ -984,9 +1020,10 @@ def _variant(run: Mapping[str, Any]) -> str:
 
 def _block_ladder(rungs: Sequence[Mapping[str, Any]], h_ref: float) -> list[dict[str, Any]]:
     """The block estimate at every rung of a ladder (one receipt per rung, ascending): the reusable part from the
-    reserved block, the fold-transferable part from the unseen folds, their difference, the same sum with every
-    block charged at the level of the stream's literal next sequences, what the selected learner saves on its own
-    prefix, and the reading that the last weights' loss on the prefix would give."""
+    reserved block, the fold-transferable part from the unseen folds and their difference, each with the level
+    interpolated in ln n between rungs; the reusable part as a left sum, and that sum with every block charged at
+    the level of the stream's literal next sequences; what the selected learner saves on its own prefix, and the
+    reading that the last weights' loss on the prefix would give."""
     n = np.asarray([float(r["prefix"]["residues"]) for r in rungs])
     level = {
         key: np.asarray([float(r["scores_at_selected"][key]["bits_per_residue"]) for r in rungs])
@@ -1002,6 +1039,7 @@ def _block_ladder(rungs: Sequence[Mapping[str, Any]], h_ref: float) -> list[dict
         rows.append({
             "run_id": rec["run_id"],
             "learner": _variant(rec["run"]),
+            "seed": _seed_of(rec),
             "prefix_residues": int(n[j]),
             "prefix_sequences": int(rec["prefix"]["sequences"]),
             "selected_step": int(rec["selected"]["global_step"]),
@@ -1015,18 +1053,20 @@ def _block_ladder(rungs: Sequence[Mapping[str, Any]], h_ref: float) -> list[dict
                 "next_block": float(next_block[j]) if j < next_block.size else None,
                 "train_sample_at_last_step": last_train,
             },
-            "K_reuse_bits": reuse[j]["K_hat_bits"],
-            "K_reuse_bits_log_interpolated": reuse[j]["K_hat_bits_log_interpolated"],
-            "K_reuse_bits_per_residue": reuse[j]["K_hat_bits"] / n[j],
+            "K_reuse_bits": reuse[j]["K_hat_bits_log_interpolated"],
+            "K_reuse_bits_per_residue": reuse[j]["K_hat_bits_log_interpolated"] / n[j],
+            "K_reuse_bits_left_sum": reuse[j]["K_hat_bits"],
             "K_reuse_bits_next_block_code": reuse[j]["K_hat_bits"] + float(literal_minus_reserved[j]),
-            "K_shared_bits": shared[j]["K_hat_bits"],
-            "K_shared_bits_log_interpolated": shared[j]["K_hat_bits_log_interpolated"],
-            "K_family_bits": reuse[j]["K_hat_bits"] - shared[j]["K_hat_bits"],
-            "K_family_bits_log_interpolated": reuse[j]["K_hat_bits_log_interpolated"] - shared[j]["K_hat_bits_log_interpolated"],
+            "K_shared_bits": shared[j]["K_hat_bits_log_interpolated"],
+            "K_family_bits": reuse[j]["K_hat_bits_log_interpolated"] - shared[j]["K_hat_bits_log_interpolated"],
             "K_individual_bits": float(n[j] * (level["reserved"][j] - level["train_sample"][j])),
             "training_loss_reading_bits": float(n[j] * (h_ref - last_train)),
         })
     return rows
+
+
+def _seed_of(rec: Mapping[str, Any]) -> int:
+    return int(rec["run"]["run_spec"]["seed"])
 
 
 def _best_rungs(block: Sequence[Mapping[str, Any]], learners: set[str] | None = None) -> list[Mapping[str, Any]]:
@@ -1040,6 +1080,50 @@ def _best_rungs(block: Sequence[Mapping[str, Any]], learners: set[str] | None = 
         ):
             best[size] = rec
     return [best[size] for size in sorted(best)]
+
+
+def _ladder_group(block: Sequence[Mapping[str, Any]], h_ref: float, learners: set[str], smallest: int | None) -> dict[str, Any] | None:
+    """The ladder of the best calibrated of `learners` per rung, for every seed that has one from the smallest
+    rung; across those seeds, the mean and standard deviation of the estimate at every rung up to which their
+    ladders have the same prefixes (None with one seed). None when no seed has a ladder."""
+    by_seed: dict[int, list[dict[str, Any]]] = {}
+    for seed in sorted({_seed_of(r) for r in block}):
+        rungs = _best_rungs([r for r in block if _seed_of(r) == seed], learners)
+        if len(rungs) >= 2 and int(rungs[0]["prefix"]["residues"]) == smallest:
+            by_seed[seed] = _block_ladder(rungs, h_ref)
+    if not by_seed:
+        return None
+    across = None
+    if len(by_seed) >= 2:
+        across = []
+        for rows in zip(*by_seed.values()):
+            if len({row["prefix_residues"] for row in rows}) != 1:
+                break
+            values = {name: np.asarray([row[name] for row in rows]) for name in BLOCK_QUANTITIES}
+            values["reserved_level_bits_per_residue"] = np.asarray([row["level_bits_per_residue"]["reserved"] for row in rows])
+            across.append({
+                "prefix_residues": rows[0]["prefix_residues"],
+                "n_seeds": len(rows),
+                **{name: {"mean": float(v.mean()), "sd": float(v.std(ddof=1))} for name, v in values.items()},
+            })
+    return {"seeds": sorted(by_seed), "by_seed": {str(seed): rows for seed, rows in by_seed.items()}, "across_seeds": across}
+
+
+def _first_ladder(group: Mapping[str, Any]) -> list[dict[str, Any]]:
+    return group["by_seed"][str(group["seeds"][0])]
+
+
+def _estimate(group: Mapping[str, Any], prefix_residues: int, name: str = "K_reuse_bits") -> tuple[float, float | None, int]:
+    """A quantity of a ladder group at a rung: its mean over the seeds, their standard deviation and their number
+    where the seeds' ladders agree up to that rung, else the first seed's value alone."""
+    across = next((row for row in group["across_seeds"] or [] if row["prefix_residues"] == prefix_residues), None)
+    if across is not None:
+        return across[name]["mean"], across[name]["sd"], across["n_seeds"]
+    return float(next(row[name] for row in _first_ladder(group) if row["prefix_residues"] == prefix_residues)), None, 1
+
+
+def _with_spread(mean: float, sd: float | None, n_seeds: int) -> str:
+    return f"{mean:.4g}" + ("" if sd is None else f" ± {sd:.2g} over {n_seeds} seeds")
 
 
 def _online_reading(rec: Mapping[str, Any], step_log_dir: Path) -> dict[str, Any]:
@@ -1122,8 +1206,8 @@ def _online_reading(rec: Mapping[str, Any], step_log_dir: Path) -> dict[str, Any
 def _planted_reference(corpus: Mapping[str, Any], rung_sequences: Sequence[int]) -> dict[str, Any]:
     """What a learner that is told every sequence's family and predicts with the exact posterior of its profiles
     pays on the planted corpus: its level on the reserved block after each rung's prefix, the block estimate of
-    those levels, its exact sequence-by-sequence code above them, and the parameter-count value
-    `(M L 19 / 2) log2(sequences per family)`."""
+    those levels (interpolated and as a left sum), its exact sequence-by-sequence code above them, and the
+    parameter count `(M L 19 / 2) log2(sequences per family)`."""
     data = load_probe_corpus(corpus, None)
     m_val, length, alpha = int(corpus["m_superfamilies"]), int(corpus["length"]), float(corpus["concentration"])
     stream = data.stream.tokens_flat.reshape(-1, length)
@@ -1156,14 +1240,80 @@ def _planted_reference(corpus: Mapping[str, Any], rung_sequences: Sequence[int])
                 "prefix_residues": int(tokens),
                 "sequences_per_family": tokens / length / m_val,
                 "level_bits_per_residue": lvl,
-                "K_bits": point["K_hat_bits"],
-                "K_bits_log_interpolated": point["K_hat_bits_log_interpolated"],
+                "K_bits": point["K_hat_bits_log_interpolated"],
+                "K_bits_left_sum": point["K_hat_bits"],
                 "K_bits_sequential": bits - tokens * lvl,
                 "parameter_count_value_bits": m_val * length * (VOCAB_AA - 1) / 2.0 * math.log2(max(tokens / length / m_val, 1.0)),
             }
             for (tokens, lvl, bits), point in zip(rows, estimate)
         ],
     }
+
+
+def planted_code_lengths(concentration: float, sequences_per_family: int) -> dict[str, float]:
+    """Expected code lengths in bits, per position of one planted family, of the learner that is told the family
+    and predicts with the posterior of its profile, after `sequences_per_family` sequences: the level it then pays
+    per residue, the code of those sequences, that code above the profile's entropy (the information the sequences
+    hold about the profile), the code above the level reached (what a prequential estimate returns), and the
+    parameter count `(19 / 2) log2 n`. Exact: the count of one residue at a position is beta-binomial."""
+    a, n = float(concentration), int(sequences_per_family)
+    if a <= 0.0 or n < 1:
+        raise ValueError(f"Need a positive concentration and at least one sequence, got {concentration} and {sequences_per_family}")
+    counts = np.arange(n + 1, dtype=np.float64)
+    rest = (VOCAB_AA - 1) * a
+    weight = np.exp(gammaln(n + 1) - gammaln(counts + 1) - gammaln(n - counts + 1) + betaln(counts + a, n - counts + rest) - betaln(a, rest))
+    predictive = (counts + a) / (n + VOCAB_AA * a)
+    level = float(-VOCAB_AA * np.sum(weight * predictive * np.log2(predictive)))
+    code = float((gammaln(n + VOCAB_AA * a) - gammaln(VOCAB_AA * a) - VOCAB_AA * np.sum(weight * (gammaln(counts + a) - gammaln(a)))) / LN2)
+    floor = float((digamma(VOCAB_AA * a + 1.0) - digamma(a + 1.0)) / LN2)
+    return {
+        "level_bits_per_residue": level,
+        "entropy_floor_bits_per_residue": floor,
+        "code_bits": code,
+        "redundancy_bits": code - n * floor,
+        "prequential_bits": code - n * level,
+        "parameter_count_value_bits": (VOCAB_AA - 1) / 2.0 * math.log2(n),
+    }
+
+
+def tabulate_planted_code_lengths(
+    output_json: Path | str,
+    *,
+    concentrations: Sequence[float] = PLANTED_CODE_TABLE_CONCENTRATIONS,
+    sequences_per_family: Sequence[int] = PLANTED_CODE_TABLE_SEQUENCES,
+) -> dict[str, Any]:
+    """`planted_code_lengths` over a grid, with what it implies against M. Families are independent, so at equal
+    sequences per family every quantity is proportional to M. At fixed total data the sequences per family fall as
+    1/M, and between two grid sizes n_low < n_high the demand then grows from M to M n_high / n_low with the
+    exponent `1 + ln(K(n_low) / K(n_high)) / ln(n_high / n_low)`, recorded against the next smaller grid size."""
+    sizes = sorted({int(n) for n in sequences_per_family})
+    names = ("prequential_bits", "redundancy_bits", "parameter_count_value_bits")
+    table: dict[str, list[dict[str, Any]]] = {}
+    for a in concentrations:
+        rows: list[dict[str, Any]] = []
+        for n in sizes:
+            row: dict[str, Any] = {"sequences_per_family": n, **planted_code_lengths(a, n)}
+            count = row["parameter_count_value_bits"]
+            row["prequential_over_parameter_count"] = row["prequential_bits"] / count if count > 0.0 else None
+            row["redundancy_over_parameter_count"] = row["redundancy_bits"] / count if count > 0.0 else None
+            if rows:
+                low = rows[-1]
+                row["exponent_in_m_at_fixed_total_data"] = {
+                    name: 1.0 + math.log(low[name] / row[name]) / math.log(n / low["sequences_per_family"]) if low[name] > 0.0 else None
+                    for name in names
+                }
+            rows.append(row)
+        table[f"{float(a):g}"] = rows
+    payload = {
+        "schema": PLANTED_CODE_TABLE_SCHEMA,
+        "computed_at_utc": _now_utc(),
+        "computed_at_git_commit": resolve_git_head_commit(CODE_ROOT),
+        "alphabet": VOCAB_AA,
+        "unit": "bits per position of one family; multiply by M and by the family length for a corpus",
+        "by_concentration": table,
+    }
+    atomic_write_canonical_infosd_json(Path(output_json).resolve(), payload)
+    return payload
 
 
 def _corpus_label(corpus: Mapping[str, Any]) -> str:
@@ -1189,14 +1339,15 @@ def analyze_prequential_suite(
 ) -> dict[str, Any]:
     """Read the suite from whatever finished runs `suite_dir` holds (`runs/`, `step_logs/`).
 
-    Per corpus: the block ladder of every learner that was run from the smallest rung, the ladder of the best
-    calibrated learner per rung, and every online run. Then the three controls where their corpora are present
-    (the random pool, the planted families against the reference learner, the natural control across learners),
-    and for natural corpora with a whole-stream rung the estimate against M: `K_hat` at the top, how much the last
-    doubling of the data added, the demand laws of the single-pass analysis fitted on the calibration tiers with
-    their predictions at the check tiers and at each `m_full`, and the estimate at equal data per superfamily.
-    Across M every rung uses the learners run on all of those tiers. A measurement without a verdict; the demand
-    predictions are read for the tier roles and the published exponent only.
+    Per corpus: the block ladder of every learner run from the smallest rung, the ladder of the best calibrated
+    learner per rung among the learners run at every seed, each per seed and across seeds, and every online run.
+    Then the controls where their corpora are present: the random pool, the planted families against the learner
+    that is told the families and against M, the learners of one corpus side by side. For natural corpora with a
+    whole-stream rung, the estimate against M at the first seed every tier has: `K_hat` at the top, how much the
+    last doubling of the data added, the demand laws of the single-pass analysis fitted on the calibration tiers
+    with their predictions at the check tiers and at each `m_full`, and the estimate at equal data per
+    superfamily. Across M every rung uses the learners run on all of those tiers. A measurement without a
+    verdict; the demand predictions are read for the tier roles and the published exponent only.
     """
     demand_path = Path(frozen_demand_json) if frozen_demand_json is not None else CODE_ROOT / FROZEN_DEMAND_REL_PATH
     demand = _require_schema(json.loads(demand_path.read_text(encoding="utf-8")), demand_path, FROZEN_DEMAND_PREDICTION_SCHEMA)
@@ -1224,24 +1375,27 @@ def analyze_prequential_suite(
         block = [r for r in runs if r["run"]["estimator"] == ESTIMATOR_BLOCK]
         online = [_online_reading(r, probe_step_log_dir(root)) for r in runs if r["run"]["estimator"] == ESTIMATOR_ONLINE]
         smallest = min((int(r["prefix"]["residues"]) for r in block), default=None)
-        ladders = {}
-        for learner in sorted({_variant(r["run"]) for r in block}):
-            rungs = _best_rungs(block, {learner})
-            if len(rungs) >= 2 and int(rungs[0]["prefix"]["residues"]) == smallest:
-                ladders[learner] = _block_ladder(rungs, h_ref)
-        best = _block_ladder(_best_rungs(block), h_ref) if len({int(r["prefix"]["residues"]) for r in block}) >= 2 else None
+        ladders = {
+            learner: group
+            for learner in sorted({_variant(r["run"]) for r in block})
+            if (group := _ladder_group(block, h_ref, {learner}, smallest)) is not None
+        }
+        # The best calibrated learner per rung is chosen among the learners every seed has, so seeds compare like with like
+        at_every_seed = set.intersection(*({_variant(r["run"]) for r in block if _seed_of(r) == seed} for seed in {_seed_of(r) for r in block})) if block else set()
+        best = _ladder_group(block, h_ref, at_every_seed, smallest)
         entry: dict[str, Any] = {
             "corpus": corpus,
             "label": _corpus_label(corpus),
             "reference_level_bits_per_residue": h_ref,
             "stream_residues": int(runs[0]["prefix"]["stream_residues"]),
             "reserved_residues": int(runs[0]["prefix"]["reserved_residues"]),
-            "block": {"best_calibrated": best, "by_learner": ladders},
+            "block": {"best_calibrated": None if best is None else {"learners": sorted(at_every_seed), **best}, "by_learner": ladders},
             "block_runs": sorted(
                 (
                     {
                         "run_id": r["run_id"],
                         "learner": _variant(r["run"]),
+                        "seed": _seed_of(r),
                         "prefix_residues": int(r["prefix"]["residues"]),
                         "selected_L_H": float(r["selected"]["L_H"]),
                         "reserved_level_bits": float(r["scores_at_selected"]["reserved"]["bits_per_residue"]),
@@ -1249,35 +1403,49 @@ def analyze_prequential_suite(
                     }
                     for r in block
                 ),
-                key=lambda row: (row["prefix_residues"], row["learner"]),
+                key=lambda row: (row["prefix_residues"], row["learner"], row["seed"]),
             ),
             "online": sorted(online, key=lambda o: (o["prefix_residues"], o["n_passes"], -o["global_batch_sequences"])),
         }
         if corpus["kind"] == CORPUS_PLANTED_FAMILIES and best is not None:
-            entry["reference_learner"] = _planted_reference(corpus, [row["prefix_sequences"] for row in best])
+            entry["reference_learner"] = _planted_reference(corpus, [row["prefix_sequences"] for row in _first_ladder(best)])
         if corpus["kind"] == CORPUS_NATURAL:
             natural[int(corpus["m_superfamilies"])] = block
         corpora.append(entry)
 
         if best is not None:
-            top = best[-1]
+            rows = _first_ladder(best)
+            top = rows[-1]
+            mean, sd, n_seeds = _estimate(best, top["prefix_residues"])
             line = (
                 f"{entry['label']}: block estimate at {top['prefix_residues']:,} residues K_reuse = {top['K_reuse_bits']:.4g} bits "
-                f"({top['K_reuse_bits_per_residue']:.4f} per residue; {top['K_reuse_bits_log_interpolated']:.4g} log-interpolated; "
+                f"({top['K_reuse_bits_per_residue']:.4f} per residue; {top['K_reuse_bits_left_sum']:.4g} as a left sum, "
                 f"{top['K_reuse_bits_next_block_code']:.4g} with the literal next blocks), K_shared = {top['K_shared_bits']:.4g}, "
                 f"K_family = {top['K_family_bits']:.4g}, K_individual = {top['K_individual_bits']:.4g}; the last weights' training "
                 f"loss would read {top['training_loss_reading_bits']:.4g} bits."
             )
-            if not all(row["bottomed_out"] for row in best):
-                line += f" {sum(not row['bottomed_out'] for row in best)} of {len(best)} rungs had not bottomed out at their horizon."
+            if sd is not None:
+                line += f" K_reuse = {_with_spread(mean, sd, n_seeds)}."
+            if not all(row["bottomed_out"] for row in rows):
+                line += f" {sum(not row['bottomed_out'] for row in rows)} of {len(rows)} rungs had not bottomed out at their horizon."
             reading.append(line)
             if "reference_learner" in entry:
                 ref = entry["reference_learner"]["rungs"][-1]
+                count = ref["parameter_count_value_bits"]
                 reading.append(
-                    f"{entry['label']}: the reference learner's block estimate is {ref['K_bits']:.4g} bits "
-                    f"({ref['K_bits_sequential']:.4g} coded sequence by sequence; parameter-count value "
-                    f"{ref['parameter_count_value_bits']:.4g}), so the model's is {top['K_reuse_bits'] / ref['K_bits']:.2f} of it."
+                    f"{entry['label']}: a learner told every family codes the same prefix in {ref['K_bits_sequential']:.4g} bits above "
+                    f"its final level sequence by sequence ({ref['K_bits']:.4g} by the ladder's integral, {ref['K_bits_left_sum']:.4g} as "
+                    f"a left sum); the parameter count (M L 19/2) log2(sequences per family) gives {count:.4g}. The model's estimate "
+                    f"is {mean / ref['K_bits_sequential']:.2f} of the exact code"
+                    + (f" and {mean / count:.2f} of the parameter count." if count > 0.0 else ".")
                 )
+        if len(ladders) > 1:
+            shared_top = max(set.intersection(*({row["prefix_residues"] for row in _first_ladder(group)} for group in ladders.values())))
+            reading.append(
+                f"{entry['label']}: K_reuse by learner at {shared_top:,} residues: "
+                + "; ".join(f"{learner}: {_with_spread(*_estimate(group, shared_top))}" for learner, group in ladders.items())
+                + " bits."
+            )
         for o in entry["online"]:
             k = o["K_hat_bits_per_coded_residue"]
             line = (
@@ -1293,10 +1461,50 @@ def analyze_prequential_suite(
                 )
             reading.append(line + ".")
 
-    # Against M: natural corpora with a rung on the whole stream, every rung from the learners run on all of them
+    # Planted families against M: corpora of one design, each read at its whole stream, where every family has
+    # the same number of sequences
+    planted_tops: dict[str, dict[int, dict[str, Any]]] = {}
+    for entry in corpora:
+        corpus, best = entry["corpus"], entry["block"]["best_calibrated"]
+        if corpus["kind"] != CORPUS_PLANTED_FAMILIES or best is None or _first_ladder(best)[-1]["prefix_residues"] != entry["stream_residues"]:
+            continue
+        mean, sd, n_seeds = _estimate(best, entry["stream_residues"])
+        ref = entry["reference_learner"]["rungs"][-1]
+        design_key = json.dumps({name: corpus[name] for name in ("sequences_per_family", "length", "concentration")}, sort_keys=True)
+        planted_tops.setdefault(design_key, {})[int(corpus["m_superfamilies"])] = {
+            "K_reuse_bits": mean,
+            "K_reuse_bits_sd": sd,
+            "n_seeds": n_seeds,
+            "reference_K_bits_sequential": ref["K_bits_sequential"],
+            "reference_K_bits": ref["K_bits"],
+            "parameter_count_value_bits": ref["parameter_count_value_bits"],
+        }
+    across_planted_m = []
+    for design_key, tops in planted_tops.items():
+        if len(tops) < 2:
+            continue
+        ms = sorted(tops)
+        compared = ("K_reuse_bits", "reference_K_bits_sequential", "reference_K_bits", "parameter_count_value_bits")
+        exponents = {name: _log_slope(ms, [tops[m][name] for m in ms]) for name in compared}
+        across_planted_m.append({**json.loads(design_key), "m_tiers": ms, "at_whole_stream": {str(m): tops[m] for m in ms}, "exponent_in_m": exponents})
+        model = exponents["K_reuse_bits"]
+        reading.append(
+            f"Planted families at {json.loads(design_key)['sequences_per_family']} sequences each: K_reuse = "
+            + ", ".join(f"{_with_spread(tops[m]['K_reuse_bits'], tops[m]['K_reuse_bits_sd'], tops[m]['n_seeds'])} (M={m})" for m in ms)
+            + " bits against "
+            + ", ".join(f"{tops[m]['reference_K_bits_sequential']:.4g}" for m in ms)
+            + " for the learner told every family; exponent in M "
+            + ("undefined (a non-positive estimate)" if model is None else f"{model:+.2f}")
+            + f" against {exponents['reference_K_bits_sequential']:+.2f}, and 1 for independent families."
+        )
+
+    # Against M: natural corpora with a rung on the whole stream at one seed, every rung from the learners run on all of them
     whole = {m: block for m, block in natural.items() if any(r["run"]["prefix_residues"] is None for r in block)}
+    seeds = set.intersection(*({_seed_of(r) for r in block if r["run"]["prefix_residues"] is None} for block in whole.values())) if whole else set()
     across_m = None
-    if whole:
+    if seeds:
+        seed = min(seeds)
+        whole = {m: [r for r in block if _seed_of(r) == seed] for m, block in whole.items()}
         m_tiers = sorted(whole)
         common = set.intersection(*(
             {(r["run"]["prefix_residues"], _variant(r["run"])) for r in block} for block in whole.values()
@@ -1307,12 +1515,11 @@ def analyze_prequential_suite(
             h_ref = float(rungs[0]["unigram_entropy_bits"])
             ladder_by_m[m] = _block_ladder(_best_rungs(rungs), h_ref)
         tops = {m: ladder_by_m[m][-1] for m in m_tiers}
-        quantities = ("K_reuse_bits", "K_reuse_bits_log_interpolated", "K_shared_bits", "K_family_bits")
         fits = {
             name: _demand_law_fits(
                 m_tiers, np.asarray([tops[m][name] for m in m_tiers]), None, fit_m=fit_m, check_m=check_m, m_full=m_full, published_alpha=published_alpha
             )
-            for name in quantities
+            for name in BLOCK_QUANTITIES
         }
         # Equal data per superfamily: the most data per superfamily at which every tier has a rung
         diagonal: dict[int, dict[str, Any]] = {}
@@ -1325,10 +1532,11 @@ def analyze_prequential_suite(
         on_diagonal = sorted(diagonal)
         across_m = {
             "m_tiers": m_tiers,
+            "seed": seed,
             "learners_common_to_every_tier": sorted({learner for _, learner in common}),
             "at_whole_stream": {
                 str(m): {
-                    **{name: tops[m][name] for name in (*quantities, "K_reuse_bits_per_residue", "K_individual_bits", "prefix_residues", "bottomed_out")},
+                    **{name: tops[m][name] for name in (*BLOCK_QUANTITIES, "K_reuse_bits_per_residue", "K_individual_bits", "prefix_residues", "bottomed_out")},
                     "reserved_level_bits_per_residue": tops[m]["level_bits_per_residue"]["reserved"],
                     "growth_over_last_rung": ladder_by_m[m][-1]["K_reuse_bits"] / ladder_by_m[m][-2]["K_reuse_bits"] - 1.0,
                     "data_ratio_of_last_rung": ladder_by_m[m][-1]["prefix_residues"] / ladder_by_m[m][-2]["prefix_residues"],
@@ -1336,15 +1544,15 @@ def analyze_prequential_suite(
                 }
                 for m in m_tiers
             },
-            "exponent_in_m_at_whole_stream": {name: _log_slope(m_tiers, [tops[m][name] for m in m_tiers]) for name in quantities},
+            "exponent_in_m_at_whole_stream": {name: _log_slope(m_tiers, [tops[m][name] for m in m_tiers]) for name in BLOCK_QUANTITIES},
             "fit_m_tiers": fit_m,
             "check_m_tiers": check_m,
             "published_alpha": published_alpha,
             "fits": fits,
             "at_fixed_residues_per_superfamily": {
                 "residues_per_superfamily": per_family,
-                "by_m": {str(m): {name: diagonal[m][name] for name in (*quantities, "prefix_residues", "K_reuse_bits_per_residue")} for m in on_diagonal},
-                "exponent_in_m": {name: _log_slope(on_diagonal, [diagonal[m][name] for m in on_diagonal]) for name in quantities},
+                "by_m": {str(m): {name: diagonal[m][name] for name in (*BLOCK_QUANTITIES, "prefix_residues", "K_reuse_bits_per_residue")} for m in on_diagonal},
+                "exponent_in_m": {name: _log_slope(on_diagonal, [diagonal[m][name] for m in on_diagonal]) for name in BLOCK_QUANTITIES},
                 "exponent_in_m_reads": "0 for a demand that does not depend on M, 1 for independent families, the published alpha for the law's family term",
             } if diagonal else None,
         }
@@ -1392,6 +1600,7 @@ def analyze_prequential_suite(
         "calibration_guardrail_bits_on_natural_corpora": ONLINE_DELTA_CAL_GUARDRAIL,
         "n_runs": len(receipts),
         "corpora": corpora,
+        "across_planted_m": across_planted_m,
         "across_m": across_m,
         "reading": reading,
     }
@@ -1406,6 +1615,9 @@ __all__ = [
     "CORPUS_RANDOM_UNIGRAM",
     "ESTIMATOR_BLOCK",
     "ESTIMATOR_ONLINE",
+    "PLANTED_CODE_TABLE_CONCENTRATIONS",
+    "PLANTED_CODE_TABLE_SCHEMA",
+    "PLANTED_CODE_TABLE_SEQUENCES",
     "PREQUENTIAL_SUITE_ANALYSIS_SCHEMA",
     "PREQUENTIAL_SUITE_QUEUE_SCHEMA",
     "PREQUENTIAL_SUITE_RUN_SCHEMA",
@@ -1421,8 +1633,10 @@ __all__ = [
     "execute_online_run",
     "load_probe_corpus",
     "mask_group_ids",
+    "planted_code_lengths",
     "probe_ladder",
     "run_prequential_suite_worker",
     "score_mask_groups",
     "stream_prefix",
+    "tabulate_planted_code_lengths",
 ]

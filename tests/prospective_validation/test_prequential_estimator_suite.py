@@ -35,10 +35,12 @@ from src.infosd.prospective_validation.prequential_estimator_suite import (
     build_prequential_suite_queue,
     load_probe_corpus,
     mask_group_ids,
+    planted_code_lengths,
     probe_ladder,
     run_prequential_suite_worker,
     score_mask_groups,
     stream_prefix,
+    tabulate_planted_code_lengths,
 )
 from src.infosd.supply_demand.training import setup_distributed
 from tests.prospective_validation.test_prequential_demand_probe import _micro_bundle
@@ -102,6 +104,31 @@ def _write_queue(path: Path, runs: list[PrequentialRun], *, world_size: int = 1)
     return path
 
 
+def _write_block_receipt(
+    root: Path, run: PrequentialRun, *, residues: int, sequences: int, stream: int, h_ref: float, reserved: float, unseen_fold: float
+) -> None:
+    """A block rung's receipt with given levels, as far as the analysis reads it."""
+    score = lambda value: {"bits": value * residues, "residues": residues, "bits_per_residue": value}  # noqa: E731
+    atomic_write_canonical_infosd_json(root / "runs" / f"{run.run_id}.json", {
+        "schema": suite.PREQUENTIAL_SUITE_RUN_SCHEMA,
+        "run_id": run.run_id,
+        "run": run.to_dict(),
+        "scale_id": run.run_spec.scale_id,
+        "prefix": {"residues": residues, "sequences": sequences, "stream_residues": stream, "reserved_residues": 2_000_000},
+        "unigram_entropy_bits": h_ref,
+        "selected": {"global_step": 100, "epochs": 5.0, "L_H": reserved + 0.02, "Delta_cal": 0.01},
+        "horizon": {"epochs_trained": 30.0, "bottomed_out": True},
+        "scores_at_selected": {
+            "reserved": score(reserved),
+            "unseen_fold": score(unseen_fold),
+            "unseen_homolog": score(reserved + 0.02),
+            "train_sample": score(reserved - 0.01),
+            "next_block": None if run.prefix_residues is None else score(reserved + 0.003),
+        },
+        "train_sample_bits_per_residue_at_last_step": reserved - 0.3,
+    })
+
+
 @pytest.fixture
 def small_suite(monkeypatch: pytest.MonkeyPatch) -> None:
     """The suite's sample sizes and training lengths at a scale that trains in seconds on a CPU."""
@@ -151,11 +178,18 @@ def test_suite_queues_hold_the_controls_and_the_ladder_of_every_tier(tmp_path: P
         subject = next(same for key, same in by_corpus.items() if (json.loads(key)["kind"], json.loads(key).get("m_superfamilies")) == (subject_kind, subject_m))
         assert {(r.run_spec.scale_id, r.lr_scale) for r in subject if r.estimator == ESTIMATOR_BLOCK} == {(small, 1.0), (second, 1.0), (small, 0.5), (small, 2.0)}
         assert sorted(r.run_spec.batch_size for r in subject if r.estimator == ESTIMATOR_ONLINE and r.mask_passes == 1) == [1, 4, 16, 64]
-        assert sorted(r.run_spec.batch_size for r in subject if r.mask_passes == PROBE_MASK_GROUPS) == [4, 64]
+        assert sorted(r.run_spec.batch_size for r in subject if r.mask_passes == PROBE_MASK_GROUPS) == [preset["online_batch"], 64]
         others = [r for same in by_corpus.values() if same is not subject for r in same]
         assert {(r.run_spec.scale_id, r.lr_scale) for r in others} == {(small, 1.0)}
         if preset["natural_control"]:
             natural = subject
+        # More seeds repeat the default learner's block ladders and nothing else, after every first-seed run
+        seeded = [PrequentialRun.from_dict(item) for item in build_prequential_suite_queue(tmp_path / "seeded.json", stage=stage, n_seeds=3)["runs"]]
+        assert seeded[: len(runs)] == runs
+        default = [r for r in runs if r.estimator == ESTIMATOR_BLOCK and (r.run_spec.scale_id, r.lr_scale) == (small, 1.0)]
+        replicates = seeded[len(runs) :]
+        assert len(replicates) == 2 * len(default) and sorted({r.run_spec.seed for r in replicates}) == [SEED + 10, SEED + 20]
+        assert {r.run_id.replace(f"seed{r.run_spec.seed}", f"seed{SEED}") for r in replicates} == {r.run_id for r in default}
 
     application = build_prequential_suite_queue(tmp_path / "application.json", stage="application")
     app = [PrequentialRun.from_dict(item) for item in application["runs"]]
@@ -175,6 +209,17 @@ def test_suite_queues_hold_the_controls_and_the_ladder_of_every_tier(tmp_path: P
     # The natural control is the foot of the pilot tier's ladder
     control_ids = {r.run_id for r in natural if r.estimator == ESTIMATOR_BLOCK and r.lr_scale == 1.0 and r.run_spec.scale_id == "8m"}
     assert control_ids <= {r.run_id for r in blocks}
+
+    # One tier at two seeds: its ladder twice, the largest size and the disjoint-mask passes once
+    pilot = [PrequentialRun.from_dict(item) for item in build_prequential_suite_queue(tmp_path / "pilot.json", stage="application", m_tiers=[1024], n_seeds=2)["runs"]]
+    assert pilot[:17] == [r for r in blocks if r.corpus["m_superfamilies"] == 1024] and pilot[17].estimator == ESTIMATOR_ONLINE
+    assert len(pilot) == 33 and {(r.run_spec.seed, r.run_spec.scale_id) for r in pilot[18:]} == {(SEED + 10, "8m"), (SEED + 10, "50m")}
+    with pytest.raises(ValueError, match="not all tiers"):
+        build_prequential_suite_queue(tmp_path / "none.json", stage="application", m_tiers=[1000])
+    with pytest.raises(ValueError, match="m_tiers selects"):
+        build_prequential_suite_queue(tmp_path / "none.json", stage="controls", m_tiers=[1024])
+    with pytest.raises(ValueError, match="n_seeds"):
+        build_prequential_suite_queue(tmp_path / "none.json", stage="application", n_seeds=4)
 
     everywhere = build_prequential_suite_queue(tmp_path / "large.json", stage="application", large_size_m_tiers=(512, 8192), horizon_epochs=60)
     large = [PrequentialRun.from_dict(item) for item in everywhere["runs"]]
@@ -360,11 +405,12 @@ def test_suite_runs_code_unseen_sequences_and_the_block_estimate_ignores_memoriz
     assert rec["evaluations"][-1]["reserved_block"]["residues"] == planted.reserved.total_tokens
 
     analysis = analyze_prequential_suite(out, tmp_path / "analysis.json")
-    assert analysis["n_runs"] == 7 and analysis["across_m"] is None
+    assert analysis["n_runs"] == 7 and analysis["across_m"] is None and analysis["across_planted_m"] == []
     pool = next(c for c in analysis["corpora"] if c["corpus"]["kind"] == CORPUS_RANDOM_UNIGRAM)
-    rows = pool["block"]["best_calibrated"]
+    group = {"seeds": [SEED], "by_seed": pool["block"]["best_calibrated"]["by_seed"], "across_seeds": None}
+    assert pool["block"]["best_calibrated"] == {"learners": ["27k, horizon 150"], **group} and pool["block"]["by_learner"] == {"27k, horizon 150": group}
+    rows = group["by_seed"][str(SEED)]
     assert [row["prefix_residues"] for row in rows] == [receipt(run)["prefix"]["residues"] for run in ladder]
-    assert pool["block"]["by_learner"] == {"27k, horizon 150": rows}
     top = rows[-1]
     # The block estimate of a pool with nothing to learn is a small share of what the training loss would read
     assert abs(top["K_reuse_bits_per_residue"]) < 0.05 and abs(top["K_reuse_bits_next_block_code"]) < 0.08 * top["prefix_residues"]
@@ -373,7 +419,7 @@ def test_suite_runs_code_unseen_sequences_and_the_block_estimate_ignores_memoriz
     levels = [row["level_bits_per_residue"]["reserved"] for row in rows]
     sizes = [row["prefix_residues"] for row in rows]
     by_hand = sizes[0] * pool["reference_level_bits_per_residue"] + sum((sizes[k + 1] - sizes[k]) * levels[k] for k in range(2)) - sizes[2] * levels[2]
-    assert top["K_reuse_bits"] == pytest.approx(by_hand, rel=1e-9, abs=1e-6)
+    assert top["K_reuse_bits_left_sum"] == pytest.approx(by_hand, rel=1e-9, abs=1e-6)
     families = next(c for c in analysis["corpora"] if c["corpus"]["kind"] == CORPUS_PLANTED_FAMILIES)
     assert families["block"]["best_calibrated"] is None and "reference_learner" not in families
     one, seven = families["online"]
@@ -406,30 +452,14 @@ def test_suite_analysis_reads_demand_against_m_at_the_whole_stream_and_at_equal_
     def level(n: float, m_val: int) -> float:
         return 3.8 + (h_ref - 3.8) / (1.0 + n / (2000.0 * m_val))
 
-    def write(run: PrequentialRun, root: Path) -> None:
-        m_val, scale = int(run.corpus["m_superfamilies"]), run.run_spec.scale_id
+    def write(run: PrequentialRun, root: Path, offset: float = 0.0) -> None:
+        m_val = int(run.corpus["m_superfamilies"])
         n = float(stream if run.prefix_residues is None else run.prefix_residues)
-        bonus = {"8m": 0.0, "50m": 0.001, "125m": 0.011}[scale]  # larger models reach a slightly lower level
-        reserved = level(n, m_val) - bonus
-        score = lambda value: {"bits": value * n, "residues": int(n), "bits_per_residue": value}  # noqa: E731
-        atomic_write_canonical_infosd_json(root / "runs" / f"{run.run_id}.json", {
-            "schema": suite.PREQUENTIAL_SUITE_RUN_SCHEMA,
-            "run_id": run.run_id,
-            "run": run.to_dict(),
-            "scale_id": scale,
-            "prefix": {"residues": int(n), "sequences": int(n // 250), "stream_residues": stream, "reserved_residues": 2_000_000},
-            "unigram_entropy_bits": h_ref,
-            "selected": {"global_step": 100, "epochs": 5.0, "L_H": reserved + 0.02, "Delta_cal": 0.01},
-            "horizon": {"epochs_trained": 30.0, "bottomed_out": True},
-            "scores_at_selected": {
-                "reserved": score(reserved),
-                "unseen_fold": score(4.0 + 0.19 / (1.0 + n / 1.0e6)),
-                "unseen_homolog": score(reserved + 0.02),
-                "train_sample": score(reserved - 0.01),
-                "next_block": None if run.prefix_residues is None else score(reserved + 0.003),
-            },
-            "train_sample_bits_per_residue_at_last_step": reserved - 0.3,
-        })
+        bonus = {"8m": 0.0, "50m": 0.001, "125m": 0.011}[run.run_spec.scale_id]  # larger models reach a slightly lower level
+        _write_block_receipt(
+            root, run, residues=int(n), sequences=int(n // 250), stream=stream, h_ref=h_ref,
+            reserved=level(n, m_val) - bonus + offset, unseen_fold=4.0 + 0.19 / (1.0 + n / 1.0e6),
+        )
 
     out = tmp_path / "suite"
     for run in runs:
@@ -442,19 +472,20 @@ def test_suite_analysis_reads_demand_against_m_at_the_whole_stream_and_at_equal_
 
     # Per corpus the best calibrated learner of every rung; the pilot tier's top two rungs are the largest size's
     pilot = next(c for c in analysis["corpora"] if c["corpus"]["m_superfamilies"] == 1024)
-    best = pilot["block"]["best_calibrated"]
+    best = pilot["block"]["best_calibrated"]["by_seed"][str(SEED)]
     assert [row["learner"] for row in best[-4:]] == ["50m", "50m", "125m", "125m"] and [row["learner"] for row in best[:8]] == ["8m"] * 8
     assert len(best) == 13 and best[-1]["prefix_residues"] == stream and set(pilot["block"]["by_learner"]) == {"8m"}
     sizes = [row["prefix_residues"] for row in best]
     levels = [row["level_bits_per_residue"]["reserved"] for row in best]
     direct = prequential_demand.estimate_block_prequential_demand(sizes, levels, reference_level=h_ref)["curve"]
     for row, point in zip(best, direct):
-        assert row["K_reuse_bits"] == pytest.approx(point["K_hat_bits"]) and row["K_reuse_bits_log_interpolated"] == pytest.approx(point["K_hat_bits_log_interpolated"])
+        # The estimate interpolates the level in ln n between rungs; the decodable left sum is kept beside it
+        assert row["K_reuse_bits"] == pytest.approx(point["K_hat_bits_log_interpolated"]) and row["K_reuse_bits_left_sum"] == pytest.approx(point["K_hat_bits"])
         assert row["K_family_bits"] == pytest.approx(row["K_reuse_bits"] - row["K_shared_bits"])
         assert row["K_individual_bits"] == pytest.approx(0.01 * row["prefix_residues"])
         assert row["training_loss_reading_bits"] == pytest.approx((h_ref - row["level_bits_per_residue"]["reserved"] + 0.3) * row["prefix_residues"])
     # Every block charged at its literal next block's level, which sits 0.003 bits above the reserved block's here
-    assert best[-1]["K_reuse_bits_next_block_code"] - best[-1]["K_reuse_bits"] == pytest.approx(0.003 * (stream - sizes[0]))
+    assert best[-1]["K_reuse_bits_next_block_code"] - best[-1]["K_reuse_bits_left_sum"] == pytest.approx(0.003 * (stream - sizes[0]))
     # Across M the pilot tier is read with the learners every tier has
     top = across["at_whole_stream"]["1024"]
     assert top["K_reuse_bits"] < best[-1]["K_reuse_bits"] and top["prefix_residues"] == stream
@@ -485,3 +516,76 @@ def test_suite_analysis_reads_demand_against_m_at_the_whole_stream_and_at_equal_
     assert full["m_tiers"] == [512, 1024, 2048, 4096, 8192] and full["at_fixed_residues_per_superfamily"]["residues_per_superfamily"] == pytest.approx(4000.0)
     assert full["at_fixed_residues_per_superfamily"]["exponent_in_m"]["K_reuse_bits"] == pytest.approx(1.0, abs=0.03)
     assert full["fits"]["K_reuse_bits"]["three_parameter"]["check"]["8192"]["measured_bits"] == pytest.approx(full["at_whole_stream"]["8192"]["K_reuse_bits"])
+
+    # A second seed of the pilot tier's ladder. The largest size has one seed, so the best calibrated ladder now
+    # leaves it out and the spread compares like ladders; across M the first seed is read as before
+    again = build_prequential_suite_queue(tmp_path / "pilot.json", stage="application", m_tiers=[1024], n_seeds=2)
+    for run in map(PrequentialRun.from_dict, again["runs"]):
+        if run.run_spec.seed != SEED:
+            write(run, out, offset=0.002 * math.log2(run.prefix_residues or stream) / 26.0)
+    seeded = analyze_prequential_suite(out, tmp_path / "seeded.json")
+    best = next(c for c in seeded["corpora"] if c["corpus"]["m_superfamilies"] == 1024)["block"]["best_calibrated"]
+    assert best["learners"] == ["50m", "8m"] and best["seeds"] == [SEED, SEED + 10] and len(best["across_seeds"]) == 13
+    k_top = [best["by_seed"][str(seed)][-1]["K_reuse_bits"] for seed in best["seeds"]]
+    spread = best["across_seeds"][-1]
+    assert spread["prefix_residues"] == stream and spread["n_seeds"] == 2 and k_top[0] != k_top[1]
+    assert spread["K_reuse_bits"] == {"mean": pytest.approx(np.mean(k_top)), "sd": pytest.approx(abs(k_top[0] - k_top[1]) / math.sqrt(2.0))}
+    assert k_top[0] == pytest.approx(full["at_whole_stream"]["1024"]["K_reuse_bits"])
+    assert seeded["across_m"]["seed"] == SEED and seeded["across_m"]["at_whole_stream"] == full["at_whole_stream"]
+    assert any(line.startswith("natural, M = 1024: block estimate") and "over 2 seeds" in line for line in seeded["reading"])
+
+
+def test_planted_code_is_exact_and_planted_ladders_are_read_against_it(tmp_path: Path) -> None:
+    """The closed form of a planted position's code obeys the chain rule, agrees with the learner told every
+    family on a sampled corpus, and stays far below the parameter count while approaching its slope. Ladders with
+    that learner's own levels are read as its code, against M with the exponent of independent families."""
+    by_n = {n: planted_code_lengths(0.1, n) for n in range(1, 34)}
+    assert by_n[1]["code_bits"] == pytest.approx(math.log2(20.0))
+    assert by_n[33]["code_bits"] == pytest.approx(math.log2(20.0) + sum(by_n[n]["level_bits_per_residue"] for n in range(1, 33)), rel=1e-9)
+    assert by_n[33]["prequential_bits"] == pytest.approx(by_n[33]["code_bits"] - 33 * by_n[33]["level_bits_per_residue"])
+    assert by_n[33]["entropy_floor_bits_per_residue"] < by_n[33]["level_bits_per_residue"] < by_n[1]["level_bits_per_residue"] < math.log2(20.0)
+    # A uniform prior over profiles: half a bit per parameter and doubling in the limit, yet two thirds of (19/2) log2 n
+    high, low = planted_code_lengths(1.0, 8192), planted_code_lengths(1.0, 4096)
+    assert high["redundancy_bits"] - low["redundancy_bits"] == pytest.approx(9.5, rel=0.02)
+    assert high["prequential_bits"] < high["redundancy_bits"] < 0.7 * high["parameter_count_value_bits"]
+    with pytest.raises(ValueError, match="positive concentration"):
+        planted_code_lengths(0.0, 4)
+    table = tabulate_planted_code_lengths(tmp_path / "table.json", concentrations=[0.1], sequences_per_family=[512, 32])
+    small, large = table["by_concentration"]["0.1"]
+    assert (small["sequences_per_family"], large["sequences_per_family"]) == (32, 512) and "exponent_in_m_at_fixed_total_data" not in small
+    # Sixteen times the families on the same data: the parameter count grows with exponent 0.79, the exact code more slowly
+    exponents = large["exponent_in_m_at_fixed_total_data"]
+    assert exponents["parameter_count_value_bits"] == pytest.approx(1.0 + math.log(5.0 / 9.0) / math.log(16.0))
+    assert exponents["prequential_bits"] == pytest.approx(1.0 + math.log(small["prequential_bits"] / large["prequential_bits"]) / math.log(16.0))
+    assert 0.5 < exponents["prequential_bits"] < exponents["redundancy_bits"] < exponents["parameter_count_value_bits"] < 1.0
+    assert large["prequential_over_parameter_count"] == pytest.approx(large["prequential_bits"] / large["parameter_count_value_bits"]) and 0.3 < large["prequential_over_parameter_count"] < 0.4
+
+    out = tmp_path / "suite"
+    exact = planted_code_lengths(0.1, 128)["prequential_bits"]
+    for m_val in (8, 32):
+        # A large reserved block: the level it measures multiplies the whole stream
+        corpus = {**PLANTED, "m_superfamilies": m_val, "sequences_per_family": 128, "reserved_sequences": 8192, "concentration": 0.1}
+        stream = load_probe_corpus(corpus, None).stream
+        rungs = probe_ladder(stream.total_tokens, 384)
+        reference = suite._planted_reference(corpus, [n // 24 for n in rungs])
+        # The sampled corpus agrees with the closed form at the whole stream, where every family has about 128 sequences
+        assert reference["rungs"][-1]["K_bits_sequential"] == pytest.approx(m_val * 24 * exact, rel=0.1)
+        for n, row in zip(rungs, reference["rungs"]):
+            run = PrequentialRun(ESTIMATOR_BLOCK, corpus, _spec(f"block_m{m_val}_n{n}", m_val), None if n == rungs[-1] else n, horizon_epochs=4)
+            _write_block_receipt(
+                out, run, residues=n, sequences=n // 24, stream=stream.total_tokens, h_ref=suite._unigram_entropy_bits(stream),
+                reserved=row["level_bits_per_residue"], unseen_fold=math.log2(20.0),
+            )
+    analysis = analyze_prequential_suite(out, tmp_path / "analysis.json")
+    (against_m,) = analysis["across_planted_m"]
+    assert against_m["m_tiers"] == [8, 32] and (against_m["sequences_per_family"], against_m["concentration"]) == (128, 0.1)
+    for m_val in (8, 32):
+        top = against_m["at_whole_stream"][str(m_val)]
+        assert top["K_reuse_bits"] == pytest.approx(top["reference_K_bits"]) and top["K_reuse_bits_sd"] is None and top["n_seeds"] == 1
+        # The ladder's integral is close to the exact code, and both are far below the parameter count
+        assert top["reference_K_bits"] == pytest.approx(top["reference_K_bits_sequential"], rel=0.15)
+        assert top["reference_K_bits_sequential"] < 0.4 * top["parameter_count_value_bits"]
+    assert against_m["exponent_in_m"]["K_reuse_bits"] == pytest.approx(against_m["exponent_in_m"]["reference_K_bits"])
+    assert against_m["exponent_in_m"]["reference_K_bits_sequential"] == pytest.approx(1.0, abs=0.1) and against_m["exponent_in_m"]["parameter_count_value_bits"] == pytest.approx(1.0)
+    assert any(line.startswith("Planted families at 128 sequences each") for line in analysis["reading"])
+    assert any("of the exact code and" in line for line in analysis["reading"])

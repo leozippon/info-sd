@@ -35,14 +35,17 @@ Subcommands (legacy `build-exp1-bundles` / `queue-exp1-stage1` aliases remain ac
   prefixes trained to their calibrated optimum; validated on a random pool and on planted families; no gate):
     - queue-prequential-estimator-suite       (--stage controls: small corpora, minutes per run on GPUs;
                                                --stage cpu_controls: synthetic corpora for one CPU process;
-                                               --stage application: the ladder on every M tier of the design)
+                                               --stage application: the ladder on the design's M tiers, all
+                                               or --m-tiers; --seeds N repeats the default learner's ladders)
     - run-prequential-estimator-suite-worker  (torchrun DDP at the design's world size; a receipt per run under
                                                runs/, a step log per online run under step_logs/; a run restarts
                                                from step 0 if interrupted)
-    - analyze-prequential-estimator-suite     (per corpus the block ladder and every online run, the planted
-                                               families against their reference learner, and against M the
-                                               estimate at the whole stream and at equal data per superfamily
-                                               with the fitted demand laws; one seed, no interval, no verdict)
+    - analyze-prequential-estimator-suite     (per corpus the block ladder per seed and across seeds and every
+                                               online run, the planted families against the learner told every
+                                               family, and against M the estimate at the whole stream and at
+                                               equal data per superfamily with the fitted laws; no verdict)
+    - tabulate-planted-code-lengths           (exact code of a planted position against its parameter count,
+                                               by profile concentration and sequences per family; no training)
 
   Shared Multi-GPU DDP / Spot-Safe Worker:
     - run-worker --allow-phase {calibration,blind,measurement,...}
@@ -99,12 +102,15 @@ from src.infosd.prospective_validation.prequential_demand_probe import (  # noqa
     run_probe_worker_queue,
 )
 from src.infosd.prospective_validation.prequential_estimator_suite import (  # noqa: E402
+    PLANTED_CODE_TABLE_CONCENTRATIONS,
+    PLANTED_CODE_TABLE_SEQUENCES,
     PROBE_BLOCK_HORIZON_EPOCHS,
     PROBE_CONTROL_SCALES,
     PROBE_PILOT_M,
     analyze_prequential_suite,
     build_prequential_suite_queue,
     run_prequential_suite_worker,
+    tabulate_planted_code_lengths,
 )
 from src.infosd.supply_demand.training import PREEMPT_EXIT_CODE  # noqa: E402
 
@@ -478,6 +484,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_sq.add_argument("--queue-json", type=Path, required=True)
     p_sq.add_argument("--stage", choices=(*PROBE_CONTROL_SCALES, "application"), required=True)
     p_sq.add_argument("--frozen-demand-json", type=Path, default=None, help="Source of the demand design (read only).")
+    p_sq.add_argument("--m-tiers", type=int, nargs="+", default=None, help="Application: the M tiers to queue (default: every tier of the design).")
+    p_sq.add_argument(
+        "--seeds",
+        type=int,
+        default=1,
+        help="Number of design seeds at which the default learner's block ladders run; every other run uses the first.",
+    )
     p_sq.add_argument(
         "--large-size-m",
         type=int,
@@ -516,6 +529,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=[],
         help="Superfamily count to extrapolate the fitted laws to, at the suite's corpus size (repeatable).",
     )
+
+    p_pt = sub.add_parser(
+        "tabulate-planted-code-lengths",
+        help="Tabulate the exact code of a planted position against its parameter count (closed form, no training).",
+    )
+    p_pt.add_argument("--output-json", type=Path, required=True)
+    p_pt.add_argument("--concentrations", type=float, nargs="+", default=list(PLANTED_CODE_TABLE_CONCENTRATIONS))
+    p_pt.add_argument("--sequences-per-family", type=int, nargs="+", default=list(PLANTED_CODE_TABLE_SEQUENCES))
 
     # 11. run-worker
     p_wk = sub.add_parser(
@@ -781,8 +802,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.queue_json,
                 stage=args.stage,
                 frozen_demand_json=args.frozen_demand_json,
+                m_tiers=args.m_tiers,
                 large_size_m_tiers=args.large_size_m,
                 horizon_epochs=args.horizon_epochs,
+                n_seeds=args.seeds,
             )
             print(json.dumps({**{key: val for key, val in res.items() if key != "runs"}, "run_ids": [r["run_spec"]["run_id"] for r in res["runs"]]}, indent=2))
             return 0
@@ -790,6 +813,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if cmd == "analyze-prequential-estimator-suite":
             res = analyze_prequential_suite(args.suite_dir, args.output_json, frozen_demand_json=args.frozen_demand_json, m_full=args.m_full)
             print(json.dumps({"n_runs": res["n_runs"], "reading": res["reading"]}, indent=2))
+            return 0
+
+        if cmd == "tabulate-planted-code-lengths":
+            res = tabulate_planted_code_lengths(args.output_json, concentrations=args.concentrations, sequences_per_family=args.sequences_per_family)
+            print(json.dumps({"schema": res["schema"], "concentrations": list(res["by_concentration"])}, indent=2))
             return 0
 
         if cmd == "run-prequential-estimator-suite-worker":
