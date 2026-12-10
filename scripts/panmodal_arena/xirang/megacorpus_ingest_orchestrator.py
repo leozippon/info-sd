@@ -452,8 +452,13 @@ def cmd_enqueue_foldseek_slices(args: argparse.Namespace) -> None:
             payload["quality_rel"] = str((p / "entry_quality.tsv").relative_to(root))
         elif args.quality == "afdb_cluster_rep_plddt":
             payload["quality_rel"] = args.quality_rel
-        queue.enqueue(f"s3d_{args.tag_prefix}_s{i:03d}", payload, priority=args.priority)
-    log(f"{args.tag_prefix}: {len(slices)} slices offered to the queue")
+        if args.parts == 1:
+            queue.enqueue(f"s3d_{args.tag_prefix}_s{i:03d}", payload, priority=args.priority)
+            continue
+        for k in range(args.parts):  # entry stripes of one slice, so a slice spreads over several workers
+            part = {**payload, "partition_idx": k, "num_partitions": args.parts}
+            queue.enqueue(f"s3d_{args.tag_prefix}_s{i:03d}_p{k}of{args.parts}", part, priority=args.priority)
+    log(f"{args.tag_prefix}: {len(slices)} slices x {args.parts} parts offered to the queue")
 
 
 # --------------------------------------------------------------------------- #
@@ -600,6 +605,7 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--min-plddt", type=float, default=75.0)
     e.add_argument("--min-ptm", type=float, default=0.0)
     e.add_argument("--tracks", type=_csv, default=[TRACK_A, TRACK_B])
+    e.add_argument("--parts", type=int, default=1, help="Split each slice into this many entry-striped tasks.")
     e.add_argument("--priority", type=int, required=True)
     e.set_defaults(func=cmd_enqueue_foldseek_slices)
 

@@ -33,8 +33,10 @@ queue)
   "${O[@]}" enqueue-seq-chunks --source-tag jgi_gem_genomes --priority 30
   "${O[@]}" enqueue-seq-chunks --source-tag jgi_gem --priority 30
   "${O[@]}" enqueue-delta-screens --shield-dir "$SHIELD" --include-source-tags 'omg_prot50*' --priority 35
+  # AFDB50 keeps every entry at ingest (pLDDT known only for cluster representatives, null otherwise); the
+  # confidence threshold is applied or waived at index time. Structure sources run first.
   "${O[@]}" enqueue-foldseek-slices --tag-prefix afdb50 --source-tag foldseek_afdb50 --quality afdb_cluster_rep_plddt \
-    --quality-rel _staging/afdb_clu_v6_reps.tsv.gz --min-plddt 75 --priority 50
+    --quality-rel _staging/afdb_clu_v6_reps.tsv.gz --min-plddt 0 --parts 8 --priority 5
   ;;
 stage-local)
   "${O[@]}" chunk-fasta --source-tag mgnify_proteins --source "$ROOT/_staging/_raw_protected/mgy_clusters.fa.gz" \
@@ -43,7 +45,7 @@ stage-local)
     --tag-prefix esmatlas30_hq --n-slices 144 --quality-parquet "$ROOT/_staging/esmatlas_metadata/metadata-rc2.parquet" \
     --min-plddt 70 --min-ptm 0.70
   "${O[@]}" enqueue-foldseek-slices --tag-prefix esmatlas30_hq --source-tag foldseek_esmatlas_hq \
-    --quality per_entry_quality_tsv --min-plddt 70 --min-ptm 0.70 --priority 60
+    --quality per_entry_quality_tsv --min-plddt 70 --min-ptm 0.70 --parts 2 --priority 6
   ;;
 stage-colabfold)
   SRC="$ROOT/_staging/seq_sources"

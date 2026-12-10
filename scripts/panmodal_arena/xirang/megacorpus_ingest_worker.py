@@ -236,7 +236,8 @@ def run_task(args: argparse.Namespace, hub: Hub, lease: LeasedTask, task: dict[s
                 cmd = [
                     *py, str(STREAMER), "stream-struct3d",
                     "--corpus-track", track,
-                    "--partition-idx", "0", "--num-partitions", "1",
+                    "--partition-idx", str(task.get("partition_idx", 0)),
+                    "--num-partitions", str(task.get("num_partitions", 1)),
                     "--foldseek-db-source", f"{task['source_tag']}={db_dir / task['db_prefix_name']}",
                     "--skip-default-ebi-tarballs",
                     "--min-plddt", str(task["min_plddt"]),
