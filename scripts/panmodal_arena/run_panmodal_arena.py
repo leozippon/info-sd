@@ -140,7 +140,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--run-id", type=str, default=None, help="Run single specific run_id")
     p.add_argument("--output-dir", type=Path, default=None, help="Arena output root (runs/, checkpoints/, leases/, live/)")
     p.add_argument("--pool-dir", type=Path, default=None, help="Optional override for frozen pools directory")
-    p.add_argument("--natural-bundle-dir", type=Path, default=None, help="Stage2Bundle root for natural pan-modal subsets")
+    p.add_argument("--natural-bundle-dir", type=Path, default=None, help="NaturalBundle root for natural pan-modal subsets")
 
     # Ad-hoc single-run construction flags (when --queue-json is not used)
     p.add_argument("--arch-family", type=str, default=None, help="Architecture family name")

@@ -51,7 +51,7 @@ from ..provenance import (
     extract_recorded_config_sha256,
     verify_run_id_config_integrity,
 )
-from ..supply_demand.corpus import Stage2Bundle, sha256_file
+from ..supply_demand.corpus import NaturalBundle, sha256_file
 from ..supply_demand.training import (
     DistributedContext,
     compute_peak_lr,
@@ -827,7 +827,7 @@ def retrieve_megacorpus_step_homologs(
                     hom_val[r_i, slot_j] = True
                     any_valid = True
 
-        # Top up remaining empty slots from Stage2Bundle homolog bank if available
+        # Top up remaining empty slots from NaturalBundle homolog bank if available
         if b_ids_np is not None and b_val_np is not None:
             filled = int(hom_val[r_i].sum())
             if filled < k_use:
@@ -1026,12 +1026,12 @@ def execute_flagship_run(
             plan.to_dict(),
         )
 
-    # Optional zero-leakage Stage2Bundle for online milestone evaluation & superfamily homolog bank
-    nat_bundle: Stage2Bundle | None = None
+    # Optional zero-leakage NaturalBundle for online milestone evaluation & superfamily homolog bank
+    nat_bundle: NaturalBundle | None = None
     eval_homolog_bank: FamilyHomologBank | None = None
     bundle_u32_homolog_bank: FamilyHomologBank | None = None
     if natural_bundle_dir is not None:
-        nat_bundle = Stage2Bundle(natural_bundle_dir)
+        nat_bundle = NaturalBundle(natural_bundle_dir)
         if config.model_spec.supports_homolog_conditioning:
             nat_train_store, nat_meta = nat_bundle.load_split(f"train_{config.eval_arm_id}")
             nat_cath_h = nat_meta["cath_h"].tolist()
@@ -2011,7 +2011,7 @@ def execute_flagship_run(
                 if cur_ms_bucket > last_saved_ms_bucket:
                     crossed_ms_bucket = cur_ms_bucket
 
-            # Online milestone DDP evaluation on zero-leakage Stage2Bundle + marginal slope & Delta_cal guardrail
+            # Online milestone DDP evaluation on zero-leakage NaturalBundle + marginal slope & Delta_cal guardrail
             is_eval_step = (
                 (completed_branch_steps % int(config.eval_every_steps)) == 0
                 or _training_budget_satisfied()

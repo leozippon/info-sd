@@ -23,7 +23,7 @@ from ..memory_capacity.optimizers import (
     MuonWithAdamW,
     set_optimizer_lr,
 )
-from ..supply_demand.corpus import Stage2Bundle, sha256_file
+from ..supply_demand.corpus import NaturalBundle, sha256_file
 from ..supply_demand.objectives import (
     PackedSequenceStore,
     compute_objective_loss,
@@ -251,7 +251,7 @@ def execute_architecture_run(
     out_dir: Path | str,
     *,
     synthetic_pool_dir: Path | str | None = None,
-    natural_bundle: Stage2Bundle | None = None,
+    natural_bundle: NaturalBundle | None = None,
     data_cache_dir: Path | str | None = None,
     device: torch.device | str | None = None,
     use_compile: bool = False,

@@ -69,7 +69,7 @@ from ..provenance import (
     extract_recorded_config_sha256,
     verify_run_id_config_integrity,
 )
-from ..supply_demand.corpus import Stage2Bundle, sha256_file
+from ..supply_demand.corpus import NaturalBundle, sha256_file
 from ..supply_demand.training import (
     PREEMPT_EXIT_CODE,
     DistributedContext,
@@ -1182,7 +1182,7 @@ def run_epistasis_training(
     hetero_store: HeteroSyntheticBenchmarkStore | None = None
     hetero_suite: HeteroSyntheticEvalSuite | None = None
     hetero_train_ds: HeteroSplitDataset | None = None
-    nat_bundle: Stage2Bundle | None = None
+    nat_bundle: NaturalBundle | None = None
     nat_train_store: Any = None
     nat_train_cath: list[str] = []
     nat_struct_targets: dict[str, np.ndarray] | None = None
@@ -1226,7 +1226,7 @@ def run_epistasis_training(
     else:
         if natural_bundle_dir is None:
             raise ValueError("pool_type='natural' requires `natural_bundle_dir`")
-        nat_bundle = Stage2Bundle(Path(natural_bundle_dir))
+        nat_bundle = NaturalBundle(Path(natural_bundle_dir))
         nat_train_store, tr_meta = nat_bundle.load_split(f"train_{run_spec.natural_arm_id}")
         nat_train_cath = tr_meta["cath_h"].tolist()
         nat_struct_targets = _load_natural_arm_struct_targets(Path(natural_bundle_dir), run_spec.natural_arm_id)

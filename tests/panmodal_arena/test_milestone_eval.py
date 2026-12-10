@@ -41,7 +41,7 @@ from src.infosd.panmodal_arena.milestone_eval import (  # noqa: E402
 from src.infosd.panmodal_arena.models import PanModalArenaModel  # noqa: E402
 from src.infosd.panmodal_arena.spec import ARENA_CHECKPOINT_SCHEMA, build_toy_arena_spec  # noqa: E402
 from src.infosd.supply_demand.corpus import sha256_file  # noqa: E402
-from tests.panmodal_arena.test_panmodal_flagship import _build_mini_stage2_natural_bundle  # noqa: E402
+from tests.panmodal_arena.test_panmodal_flagship import _build_mini_natural_bundle  # noqa: E402
 
 torch.set_num_threads(2)
 CHAMPION = "isd_champion_moe_attnres_se3"
@@ -144,7 +144,7 @@ def test_adapter_equivalence_and_cli_end_to_end_on_toy_checkpoint(tmp_path: Path
         torch.testing.assert_close(tap_logits, ref.aa_logits)
     assert [name for name, _ in taps][-1] == "final" and all(t.shape[:2] == ids.shape for _, t in taps)
 
-    bundle = _build_mini_stage2_natural_bundle(tmp_path / "bundle")
+    bundle = _build_mini_natural_bundle(tmp_path / "bundle")
     ms_path = bundle / "benchmarks" / "megascale_ddg.json.gz"
     with gzip.open(ms_path, "rt", encoding="utf-8") as fh:
         ms = json.load(fh)

@@ -43,7 +43,7 @@ from src.infosd.multimodal.data import ensure_foldseek_binary  # noqa: E402
 from src.infosd.supply_demand.corpus import (  # noqa: E402
     BUNDLE_SCHEMA,
     AnnotatedSequence,
-    Stage2Bundle,
+    NaturalBundle,
     cath_topology_of,
     seq_sha256,
     sha256_file,
@@ -538,8 +538,8 @@ def test_nested_m500_m1000_m2000_full_and_zero_leakage_on_synthetic_mini_corpus(
     summary = build_panmodal_zero_leakage_corpus(cfg)
     assert Path(summary["out_bundle_dir"]) == out_bundle.resolve()
 
-    # Verify Stage2Bundle compatibility across all 5 arms
-    bundle = Stage2Bundle(out_bundle)
+    # Verify NaturalBundle compatibility across all 5 arms
+    bundle = NaturalBundle(out_bundle)
     expected_arms = {"M500", "M1000", "M2000", PAIR_3D_SUBSET_ARM, FULL_BALANCED_ARM}
     assert expected_arms.issubset(set(bundle.arm_ids))
 

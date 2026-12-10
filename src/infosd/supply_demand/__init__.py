@@ -12,7 +12,7 @@ from .analysis import (
 from .corpus import (
     BUNDLE_SCHEMA,
     AnnotatedSequence,
-    Stage2Bundle,
+    NaturalBundle,
     build_controlled_natural_splits,
     cath_topology_of,
     load_packed_split_npz,
@@ -203,7 +203,7 @@ __all__ = [
     "ScaleSpec",
     "SelfAttention",
     "SharedLeaseManager",
-    "Stage2Bundle",
+    "NaturalBundle",
     "NaturalRunSpec",
     "SwiGLUFFN",
     "TransformerBlock",

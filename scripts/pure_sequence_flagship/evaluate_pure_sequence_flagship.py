@@ -111,7 +111,7 @@ from src.infosd.pure_sequence_flagship import (  # noqa: E402
     count_architecture_parameters,
 )
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
-from src.infosd.supply_demand.corpus import Stage2Bundle, seq_sha256, sha256_file  # noqa: E402
+from src.infosd.supply_demand.corpus import NaturalBundle, seq_sha256, sha256_file  # noqa: E402
 from src.infosd.supply_demand.evaluation import (  # noqa: E402
     _score_ar_sequences_nll_sum,
     evaluate_megascale_ddg,
@@ -1645,7 +1645,7 @@ def should_reuse_cached_final_eval(
 def evaluate_denovo_generation_pillar(
     model: PureSeqNextGenModel,
     r_spec: NextGenRunSpec,
-    bundle: Stage2Bundle,
+    bundle: NaturalBundle,
     *,
     arm_id: str,
     af3_work_dir: Path,
@@ -2059,7 +2059,7 @@ def main() -> None:
         torch_dt = torch.bfloat16 if args.dtype in ("bf16", "bfloat16") and dev.type == "cuda" else torch.float32
 
         bundle_dir = args.bundle_dir.resolve()
-        bundle = Stage2Bundle(bundle_dir)
+        bundle = NaturalBundle(bundle_dir)
         manifest_path = bundle_dir / "bundle_manifest.json"
         manifest_sha = sha256_file(manifest_path) if manifest_path.is_file() else ""
         manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}

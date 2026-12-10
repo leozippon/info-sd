@@ -65,7 +65,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_prep.add_argument("--megacorpus-root", type=Path, required=True, help="Zero-leakage megacorpus root")
     p_prep.add_argument("--output-dir", type=Path, required=True, help="Destination directory for 6-arm indices")
-    p_prep.add_argument("--eval-bundle-dir", type=Path, default=None, help="Optional zero-leakage Stage2Bundle dir")
+    p_prep.add_argument("--eval-bundle-dir", type=Path, default=None, help="Optional zero-leakage NaturalBundle dir")
     p_prep.add_argument("--eval-arm-id", type=str, default="M2000")
     p_prep.add_argument("--target-seq-real-tokens", type=int, default=100_000_000)
     p_prep.add_argument(

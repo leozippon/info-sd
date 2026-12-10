@@ -46,12 +46,12 @@ from src.infosd.pure_sequence_flagship import (  # noqa: E402
     NextGenRunSpec,
     PureSeqNextGenModel,
 )
-from src.infosd.supply_demand.corpus import Stage2Bundle  # noqa: E402
+from src.infosd.supply_demand.corpus import NaturalBundle  # noqa: E402
 from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 
 
 def _split_to_audit_records(
-    bundle: Stage2Bundle,
+    bundle: NaturalBundle,
     split_name: str,
     *,
     split_tag: str,
@@ -263,7 +263,7 @@ def main() -> None:
         if args.device in ("auto", "")
         else str(args.device)
     )
-    bundle = Stage2Bundle(args.bundle_dir.resolve())
+    bundle = NaturalBundle(args.bundle_dir.resolve())
 
     seen_recs = _split_to_audit_records(
         bundle, f"eval_train_sub_{args.arm_id}", split_tag="seen_train_sub", limit=args.max_seqs_per_split

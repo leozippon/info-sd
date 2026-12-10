@@ -9,7 +9,7 @@ import pytest
 from src.infosd.supply_demand.corpus import (
     BUNDLE_SCHEMA,
     AnnotatedSequence,
-    Stage2Bundle,
+    NaturalBundle,
     build_controlled_natural_splits,
     save_packed_split_npz,
     seq_sha256,
@@ -91,7 +91,7 @@ def test_fold_disjoint_splits_and_token_budget_matching(tmp_path: Path) -> None:
             assert h_rec.cath_h in train_hs
             assert h_rec.cath_t not in unseen_topos
 
-    # Round-trip save & load via Stage2Bundle
+    # Round-trip save & load via NaturalBundle
     splits_dir = tmp_path / "splits"
     save_packed_split_npz(splits_dir / "eval_unseen_fold.npz", res["eval_unseen_fold"])
     save_packed_split_npz(splits_dir / "eval_global_natural.npz", res["eval_global_natural"])
@@ -108,7 +108,7 @@ def test_fold_disjoint_splits_and_token_budget_matching(tmp_path: Path) -> None:
         tmp_path / "bundle_manifest.json",
         {"schema": BUNDLE_SCHEMA, "arms": arms_manifest},
     )
-    bundle = Stage2Bundle(tmp_path)
+    bundle = NaturalBundle(tmp_path)
     loaded = bundle.load_arm_splits("M4")
     assert loaded["train"].total_tokens == res["arms"]["M4"]["realized_tokens"]
     assert loaded["eval_unseen_fold"].n_sequences == 120

@@ -97,7 +97,7 @@ from src.infosd.pure_sequence_flagship import (  # noqa: E402
 from src.infosd.supply_demand.corpus import (  # noqa: E402
     AnnotatedSequence,
     BUNDLE_SCHEMA,
-    Stage2Bundle,
+    NaturalBundle,
     save_packed_split_npz,
 )
 from src.infosd.core.io import write_json_with_sha256  # noqa: E402
@@ -146,7 +146,7 @@ def test_bug2a_megascale_schema_signed_spearman_and_no_missing_stratum_imputatio
     assert len(entries) == 2
     assert {e["stratum"] for e in entries} == {"unseen_fold_natural", "de_novo_design"}
 
-    # Build a minimal Stage2Bundle with production `"domains"` MegaScale schema (0 `seen` domains!)
+    # Build a minimal NaturalBundle with production `"domains"` MegaScale schema (0 `seen` domains!)
     b_dir = tmp_path / "ms_bundle"
     (b_dir / "splits").mkdir(parents=True)
     (b_dir / "benchmarks").mkdir(parents=True)
@@ -182,7 +182,7 @@ def test_bug2a_megascale_schema_signed_spearman_and_no_missing_stratum_imputatio
         neg_rep = _evaluate_model_3tracks_7pillars(
             sota_spec,
             fake_ev,
-            natural_bundle=Stage2Bundle(b_dir),
+            natural_bundle=NaturalBundle(b_dir),
             natural_arm_id="M500",
             open_audit_bundle=None,
             eval_modes=("pure_seq",),
@@ -210,7 +210,7 @@ def test_bug2a_megascale_schema_signed_spearman_and_no_missing_stratum_imputatio
         pos_rep = _evaluate_model_3tracks_7pillars(
             sota_spec,
             fake_ev,
-            natural_bundle=Stage2Bundle(b_dir),
+            natural_bundle=NaturalBundle(b_dir),
             natural_arm_id="M500",
             open_audit_bundle=None,
             eval_modes=("pure_seq",),
@@ -520,7 +520,7 @@ def test_bug2c_pure_seq_geometric_probes_homolog_near_identity_exclusion_and_per
         rep_geom = _evaluate_model_3tracks_7pillars(
             venus_spec,
             fake_ev,
-            natural_bundle=Stage2Bundle(b_dir),
+            natural_bundle=NaturalBundle(b_dir),
             natural_arm_id="M500",
             open_audit_bundle=None,
             eval_modes=("pure_seq", "3d_cond", "homolog_cond"),
@@ -1079,7 +1079,7 @@ def test_pure_seq_endgame_causal_ar_all_five_pillars_cpu_smoke(tmp_path: Path) -
     p7_out = evaluate_denovo_generation_pillar(
         ar_model,
         r_spec,
-        Stage2Bundle(b_dir),
+        NaturalBundle(b_dir),
         arm_id="M_AR",
         af3_work_dir=tmp_path / "af3_ar",
         diamond_cache_dir=tmp_path / "dmnd_ar",

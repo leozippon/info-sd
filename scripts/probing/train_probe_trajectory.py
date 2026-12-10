@@ -28,7 +28,7 @@ from src.infosd.probing.extractor import (
     load_natural_checkpoint,
     paradigm_display_name,
 )
-from src.infosd.supply_demand.corpus import Stage2Bundle
+from src.infosd.supply_demand.corpus import NaturalBundle
 from src.infosd.core.io import write_json_with_sha256
 from src.infosd.supply_demand.model import (
     VariableLengthProteinTransformer,
@@ -179,7 +179,7 @@ def train_probe_trajectory(
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     latest_path = ckpt_dir / f"{run_id}_latest.pt"
 
-    bundle = Stage2Bundle(bundle_dir)
+    bundle = NaturalBundle(bundle_dir)
     splits = bundle.load_arm_splits(arm_id)
     train_store = splits["train"]
 
@@ -438,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
         dev = torch.device(args.device) if args.device else (
             torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
         )
-        bundle = Stage2Bundle(args.bundle_dir)
+        bundle = NaturalBundle(args.bundle_dir)
         ms_data = bundle.load_megascale()
         ct_data = bundle.load_contacts()
         unseen_store = bundle.load_arm_splits(args.arm_id)["eval_unseen_fold"]

@@ -27,7 +27,7 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
     VOCAB_AA,
     build_toy_arena_spec,
 )
-from src.infosd.supply_demand.corpus import Stage2Bundle, sha256_file  # noqa: E402
+from src.infosd.supply_demand.corpus import NaturalBundle, sha256_file  # noqa: E402
 from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.synthetic_pool.hetero_benchmark import (  # noqa: E402
     BIOPHYSICAL_REGIMES,
@@ -365,7 +365,7 @@ def test_end_to_end_cli_bundle_generation_zero_leakage_and_reload(tmp_path: Path
     ev0 = fam0.evaluate_sequence(sample0["tokens"])
     assert ev0["log_p_gt"] == pytest.approx(sample0["exact_log_p_gt"], abs=1e-5)
 
-    # Verify HeteroSyntheticEvalSuite oracle scoring & Stage2Bundle compatibility
+    # Verify HeteroSyntheticEvalSuite oracle scoring & NaturalBundle compatibility
     suite = HeteroSyntheticEvalSuite(out_dir)
     for stratum in ("seen_family", "unseen_fold"):
         panel = suite.get_mutational_panel(stratum)
@@ -377,7 +377,7 @@ def test_end_to_end_cli_bundle_generation_zero_leakage_and_reload(tmp_path: Path
     assert excess["token_weighted_kl_excess_bits_per_res"] == pytest.approx(0.0, abs=1e-6)
     assert set(excess["excess_bits_per_res_by_regime"].keys()) == set(BIOPHYSICAL_REGIMES)
 
-    s2 = Stage2Bundle(out_dir)
+    s2 = NaturalBundle(out_dir)
     s2_splits = s2.load_arm_splits("hetero_full")
     assert s2_splits["train"].n_sequences == ds_train.n_sequences
     assert len(s2.load_contacts()) >= 4
@@ -485,7 +485,7 @@ def test_megascale_ddg_physical_sign_alignment_new_and_legacy_without_abs(tmp_pa
     wrong_sign_model = _SignedHamiltonianOracleArenaModel(spec, site_neg_energy_table=site_table, sign=-1.0).eval()
 
     # 1. Newly exported `megascale_ddg.json.gz` (`stability_positive_neg_delta_e`)
-    s2_new = Stage2Bundle(bundle_dir)
+    s2_new = NaturalBundle(bundle_dir)
     res_new_pos = evaluate_natural_panmodal_milestone(
         phys_model,
         s2_new,
@@ -525,7 +525,7 @@ def test_megascale_ddg_physical_sign_alignment_new_and_legacy_without_abs(tmp_pa
     with gzip.open(ms_gz_path, "wt", encoding="utf-8", compresslevel=6) as fh:
         json.dump(legacy_doc, fh, separators=(",", ":"), sort_keys=True)
 
-    s2_legacy = Stage2Bundle(bundle_dir)
+    s2_legacy = NaturalBundle(bundle_dir)
     res_leg_pos = evaluate_natural_panmodal_milestone(
         phys_model,
         s2_legacy,

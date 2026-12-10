@@ -41,7 +41,7 @@ from src.infosd.probing.analysis import (
 )
 from src.infosd.probing.extractor import load_natural_checkpoint
 from src.infosd.probing.probes import DEFAULT_RIDGE_LAMBDAS
-from src.infosd.supply_demand.corpus import Stage2Bundle, sha256_file
+from src.infosd.supply_demand.corpus import NaturalBundle, sha256_file
 from src.infosd.core.io import write_json_with_sha256
 from src.infosd.supply_demand.objectives import PackedSequenceStore
 from src.infosd.core.notation import load_infosd_json
@@ -287,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
     lambdas = tuple(float(tok.strip()) for tok in args.lambdas.split(",") if tok.strip())
     max_vars = None if int(args.max_variants_per_wt) <= 0 else int(args.max_variants_per_wt)
 
-    bundle = Stage2Bundle(args.bundle_dir)
+    bundle = NaturalBundle(args.bundle_dir)
     megascale_data = bundle.load_megascale()
     contacts_data = bundle.load_contacts()
     unseen_cache: dict[str, PackedSequenceStore] = {}

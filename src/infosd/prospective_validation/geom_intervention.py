@@ -119,7 +119,7 @@ from ..provenance import collect_runtime_provenance
 from ..supply_demand.corpus import (
     BUNDLE_SCHEMA,
     AnnotatedSequence,
-    Stage2Bundle,
+    NaturalBundle,
     save_packed_split_npz,
     sha256_file,
 )
@@ -988,7 +988,7 @@ def _synthesize_zero_leakage_eval_bundle(
     n_train_sub_seqs: int,
     seed: int,
 ) -> tuple[Path, set[int], set[bytes]]:
-    """Carve a strictly zero-leakage fold-disjoint `Stage2Bundle` when an external bundle is not supplied.
+    """Carve a strictly zero-leakage fold-disjoint `NaturalBundle` when an external bundle is not supplied.
 
     Returns `(eval_bundle_dir, forbidden_unseen_family_ids, holdout_seq_sha256_b32)`.
     """
@@ -1159,7 +1159,7 @@ def _synthesize_zero_leakage_eval_bundle(
 
 
 def _collect_existing_bundle_holdout_filters(
-    bundle: Stage2Bundle,
+    bundle: NaturalBundle,
     *,
     eval_arm_id: str,
 ) -> tuple[set[bytes], set[str]]:
@@ -1252,7 +1252,7 @@ def prepare_structure_diversity_arms(
     forbidden_b32: set[bytes] = set()
     if eval_bundle_dir is not None:
         resolved_eval_dir = Path(eval_bundle_dir).resolve()
-        bundle = Stage2Bundle(resolved_eval_dir)
+        bundle = NaturalBundle(resolved_eval_dir)
         eff_eval_arm_id = eval_arm_id if eval_arm_id in bundle.arm_ids else bundle.arm_ids[0]
         forbidden_b32, _ = _collect_existing_bundle_holdout_filters(bundle, eval_arm_id=eff_eval_arm_id)
     else:
@@ -1906,7 +1906,7 @@ def _partition_domains_fold_disjoint(domains: Sequence[Mapping[str, Any]]) -> tu
 def evaluate_structure_diversity_arm(
     model: nn.Module,
     *,
-    bundle: Stage2Bundle | None = None,
+    bundle: NaturalBundle | None = None,
     eval_arm_id: str = "M2000",
     eval_unseen_fold_store: PackedSequenceStore | None = None,
     eval_unseen_homolog_store: PackedSequenceStore | None = None,
@@ -2282,7 +2282,7 @@ def evaluate_structure_diversity_arm_checkpoint(
     state_dict = ckpt["model_state_dict"] if (isinstance(ckpt, dict) and "model_state_dict" in ckpt) else ckpt
     model.load_state_dict(state_dict)
     tok_seen = int(ckpt.get("realized_tokens_seen", 0)) if isinstance(ckpt, dict) else 0
-    bundle = Stage2Bundle(Path(eval_bundle_dir))
+    bundle = NaturalBundle(Path(eval_bundle_dir))
     res = evaluate_structure_diversity_arm(
         model,
         bundle=bundle,
@@ -2872,7 +2872,7 @@ def run_structure_diversity_arm(
         else (arms_root / str(manifest_doc["eval_bundle_dir_relpath"])).resolve()
     )
     eff_eval_arm_id = eval_arm_id or str(manifest_doc.get("eval_arm_id", "M2000"))
-    bundle = Stage2Bundle(resolved_eval_dir)
+    bundle = NaturalBundle(resolved_eval_dir)
 
     dataset = IndexedPanModalDataset.from_index_file(idx_path, megacorpus_root=arms_root)
     sampler = StratifiedPanModalMegacorpusSampler(

@@ -33,7 +33,7 @@ from src.infosd.architectures import (
     setup_distributed,
     slugify_token,
 )
-from src.infosd.supply_demand.corpus import Stage2Bundle
+from src.infosd.supply_demand.corpus import NaturalBundle
 from src.infosd.core.io import write_json_with_sha256
 
 DEFAULT_NATURAL_BUNDLE = Path("/Data/lzp/plm-capability-boundaries/output/stage2_large_25m")
@@ -43,7 +43,7 @@ DEFAULT_NATURAL_OUT_DIR = Path(
 
 
 def build_canonical_natural_arch_queue(
-    bundle: Stage2Bundle,
+    bundle: NaturalBundle,
     *,
     arm_id: str | None = None,
     scales: tuple[str, ...] = ("35m", "150m"),
@@ -108,7 +108,7 @@ def build_canonical_natural_arch_queue(
 
 
 def build_natural_attnres_queue(
-    bundle: Stage2Bundle,
+    bundle: NaturalBundle,
     *,
     arm_id: str | None = None,
     scales: tuple[str, ...] = ("35m", "150m"),
@@ -200,7 +200,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    bundle = Stage2Bundle(args.bundle_dir)
+    bundle = NaturalBundle(args.bundle_dir)
 
     if args.write_canonical_queue is not None:
         q_specs = build_canonical_natural_arch_queue(

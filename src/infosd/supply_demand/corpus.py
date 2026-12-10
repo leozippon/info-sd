@@ -1473,7 +1473,7 @@ def package_unseen_fold_contacts(
 # --------------------------------------------------------------------------- #
 
 
-class Stage2Bundle:
+class NaturalBundle:
     """Reader for a portable Stage-2 dataset + benchmark bundle directory."""
 
     def __init__(self, bundle_dir: Path | str) -> None:

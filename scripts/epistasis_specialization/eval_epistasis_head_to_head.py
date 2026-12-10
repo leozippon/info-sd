@@ -60,7 +60,7 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
 )
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.provenance import collect_runtime_provenance  # noqa: E402
-from src.infosd.supply_demand.corpus import Stage2Bundle, sha256_file  # noqa: E402
+from src.infosd.supply_demand.corpus import NaturalBundle, sha256_file  # noqa: E402
 from src.infosd.supply_demand.objectives import (  # noqa: E402
     PackedSequenceStore,
     encode_aa_sequence,
@@ -252,7 +252,7 @@ def _estimate_assay_work_weight(assay: Mapping[str, Any]) -> int:
 @torch.no_grad()
 def _evaluate_natural_multimutant_assays_ddp(
     raw_model: PanModalArenaModel,
-    bundle: Stage2Bundle,
+    bundle: NaturalBundle,
     *,
     model_label: str,
     cache_dir: Path | None = None,
@@ -747,7 +747,7 @@ def _evaluate_one_checkpoint(
         return result_het
 
     assert natural_bundle_dir is not None
-    nat_bundle = Stage2Bundle(natural_bundle_dir)
+    nat_bundle = NaturalBundle(natural_bundle_dir)
     nat_train_store, tr_meta = nat_bundle.load_split(f"train_{natural_arm_id}")
     hom_bank_nat = FamilyHomologBank(
         nat_train_store,

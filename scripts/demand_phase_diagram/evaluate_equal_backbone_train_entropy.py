@@ -631,7 +631,7 @@ def evaluate_equal_backbone_checkpoints(
         model.eval()
 
         base_seed = int(run_spec.seed) + 7919
-        # Note: in Stage2Bundle training, `s2b_t*` passed `global_natural_store` (4 splits: train=0, homolog=1, fold=2)
+        # Note: in NaturalBundle training, `s2b_t*` passed `global_natural_store` (4 splits: train=0, homolog=1, fold=2)
         # so train uses `base_seed + 0`, unseen_homolog uses `base_seed + 101`, unseen_fold uses `base_seed + 202`.
         # Evaluate equal_bb with `base_seed + 101` (identical seed to `unseen_homolog`) AND `base_seed + 0`.
         res_legacy = _eval_single_split_full(

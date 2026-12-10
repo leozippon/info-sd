@@ -63,7 +63,7 @@ from ..panmodal_arena.spec import (
     Z_VOCAB_SIZE,
 )
 from ..core.io import assert_no_forbidden_infra_strings
-from ..supply_demand.corpus import Stage2Bundle
+from ..supply_demand.corpus import NaturalBundle
 from ..supply_demand.objectives import encode_aa_sequence
 from ..synthetic_pool.evaluation import binary_auroc, pearson_corr, spearman_corr
 from ..synthetic_pool.hetero_benchmark import (
@@ -2081,7 +2081,7 @@ def evaluate_epistasis_ledger_ddp(
     *,
     hetero_store: HeteroSyntheticBenchmarkStore | None = None,
     hetero_split: str = "eval_unseen_fold",
-    natural_bundle: Stage2Bundle | None = None,
+    natural_bundle: NaturalBundle | None = None,
     protein_records: Sequence[Mapping[str, Any]] | None = None,
     track: str = "pure_seq",
     homolog_bank: FamilyHomologBank | None = None,

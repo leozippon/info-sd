@@ -20,7 +20,7 @@ from typing import Any
 
 import torch
 
-from src.infosd.supply_demand.corpus import Stage2Bundle
+from src.infosd.supply_demand.corpus import NaturalBundle
 from src.infosd.supply_demand.objectives import PackedSequenceStore
 from src.infosd.supply_demand.spec import vram_safe_micro_batch_cap
 
@@ -169,7 +169,7 @@ def _extract_checkpoint_headlines(doc: Mapping[str, Any]) -> dict[str, Any]:
 @torch.no_grad()
 def evaluate_checkpoint_probes(
     checkpoint: LoadedCheckpoint | Path | str,
-    bundle: Stage2Bundle | Path | str,
+    bundle: NaturalBundle | Path | str,
     *,
     device: torch.device | str = "cpu",
     precision: str = "bf16",
@@ -193,7 +193,7 @@ def evaluate_checkpoint_probes(
         if isinstance(checkpoint, LoadedCheckpoint)
         else load_natural_checkpoint(checkpoint, device=device)
     )
-    b_obj = bundle if isinstance(bundle, Stage2Bundle) else Stage2Bundle(bundle)
+    b_obj = bundle if isinstance(bundle, NaturalBundle) else NaturalBundle(bundle)
     model_dev = next(loaded.model.parameters()).device
     total_vram_bytes = (
         int(torch.cuda.get_device_properties(model_dev).total_memory)

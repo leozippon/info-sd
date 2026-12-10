@@ -19,7 +19,7 @@ import torch
 from src.infosd.supply_demand.corpus import (
     BUNDLE_SCHEMA,
     AnnotatedSequence,
-    Stage2Bundle,
+    NaturalBundle,
     atomic_write_gzip_json,
     save_packed_split_npz,
 )
@@ -50,7 +50,7 @@ from src.infosd.supply_demand.training import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _make_tiny_bundle(bundle_dir: Path, *, n_train: int = 32, seed: int = 7) -> Stage2Bundle:
+def _make_tiny_bundle(bundle_dir: Path, *, n_train: int = 32, seed: int = 7) -> NaturalBundle:
     rng = np.random.default_rng(seed)
 
     def _rand_recs(prefix: str, n: int, topo: str, sf: str) -> list[AnnotatedSequence]:
@@ -169,7 +169,7 @@ def _make_tiny_bundle(bundle_dir: Path, *, n_train: int = 32, seed: int = 7) -> 
             "arms": {"M4": {"arm_id": "M4"}},
         },
     )
-    return Stage2Bundle(bundle_dir)
+    return NaturalBundle(bundle_dir)
 
 
 @pytest.mark.parametrize("objective", list(OBJECTIVES))

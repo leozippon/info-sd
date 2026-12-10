@@ -586,8 +586,8 @@ def test_stage_and_eval_cli_3track_7pillar_natural_bundle(tmp_path: Path) -> Non
     (e1_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
     save_file(ProfluentE1ForMaskedLM.from_config_dict(cfg).eval().state_dict(), str(e1_dir / "model.safetensors"))
 
-    # 2. Build a minimal Stage2Bundle with splits + unseen_fold_contacts + megascale_ddg
-    b_dir = tmp_path / "mini_stage2_bundle"
+    # 2. Build a minimal NaturalBundle with splits + unseen_fold_contacts + megascale_ddg
+    b_dir = tmp_path / "mini_natural_bundle"
     (b_dir / "splits").mkdir(parents=True)
     (b_dir / "benchmarks").mkdir(parents=True)
     (b_dir / "bundle_manifest.json").write_text(

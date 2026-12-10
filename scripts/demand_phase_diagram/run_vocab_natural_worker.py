@@ -36,7 +36,7 @@ from src.infosd.probing.probes import (  # noqa: E402
     evaluate_burial_layerwise_probe,
     evaluate_contact_layerwise_probe,
 )
-from src.infosd.supply_demand.corpus import Stage2Bundle  # noqa: E402
+from src.infosd.supply_demand.corpus import NaturalBundle  # noqa: E402
 from src.infosd.supply_demand.model import VariableLengthProteinTransformer  # noqa: E402
 from src.infosd.supply_demand.spec import (  # noqa: E402
     canonicalize_objective,
@@ -73,7 +73,7 @@ VOCAB_NATURAL_RUN_SCHEMA = "stage2_p2_vocab_natural_iso_ptotal_run_v1"
 
 def execute_vocab_natural_run(
     *,
-    bundle: Stage2Bundle | Path | str,
+    bundle: NaturalBundle | Path | str,
     out_dir: Path | str,
     arm_id: str,
     vocab_mode: str,
@@ -97,7 +97,7 @@ def execute_vocab_natural_run(
     """Execute one iso-P_total natural protein vocabulary & BPE training + eval run."""
     t0 = time.perf_counter()
     canon_obj = canonicalize_objective(objective)
-    b_obj = bundle if isinstance(bundle, Stage2Bundle) else Stage2Bundle(bundle)
+    b_obj = bundle if isinstance(bundle, NaturalBundle) else NaturalBundle(bundle)
     out_root = Path(out_dir)
     runs_dir = out_root / "runs"
     ckpt_dir = out_root / "checkpoints"
@@ -511,7 +511,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    bundle = Stage2Bundle(args.bundle_dir)
+    bundle = NaturalBundle(args.bundle_dir)
     lease_mgr = SharedLeaseManager(out_dir / "leases")
 
     for sc in scales:

@@ -15,7 +15,7 @@ Implements 100% all-rank parallel evaluation built on `src.infosd.distributed_ev
        layerwise `burial R^2` across `stem / loop1 / loop2 / final` (`peak_burial_r2`, `final_burial_r2`,
        `erasure_drop`), 3-hop circuit probe accuracy, and 16-step Euler Flow Matching 3D pairwise-distance
        reconstruction `R^2` & Kabsch RMSD on held-out `unseen_family`.
-  3. Natural Pan-Modal Subsets (`M in {500, 1000, 2000}` via `Stage2Bundle`):
+  3. Natural Pan-Modal Subsets (`M in {500, 1000, 2000}` via `NaturalBundle`):
      3-tier holdout calibration, `b_ext_3d_cal` / `b_ext_homolog_cal`, MegaScale `ddG`, unseen-fold
      contacts `AUROC` & `P@L`, layerwise `burial R^2` erasure, and 16-step Euler Flow 3D reconstruction.
 """
@@ -42,7 +42,7 @@ from ..distributed_eval import (
     stripe_canonical_batches,
 )
 from ..multimodal.data import compute_backbone_geom_features, discretize_local_3di_fallback, encode_3di_sequence
-from ..supply_demand.corpus import Stage2Bundle
+from ..supply_demand.corpus import NaturalBundle
 from ..supply_demand.objectives import PackedSequenceStore, encode_aa_sequence
 from ..synthetic_pool.dataset import PureRandomMultiTrackDataset, SyntheticPoolStore, SyntheticSliceView
 from ..synthetic_pool.evaluation import (
@@ -1754,7 +1754,7 @@ def _score_natural_split_ddp(
 @torch.no_grad()
 def evaluate_natural_panmodal_milestone(
     model: nn.Module,
-    bundle: Stage2Bundle,
+    bundle: NaturalBundle,
     *,
     arm_id: str,
     epoch: int,

@@ -16,7 +16,7 @@ Supports two execution modes:
          * ``pure_seq``     (Pure-Sequence Mode, $Z = \\varnothing$)
          * ``3d_cond``      (3D Structure-Conditioned Mode, $Z_{\\mathrm{3D}}$)
          * ``homolog_cond`` (Homolog-Context Mode, $K=4$ homologs $Z_{\\mathrm{hom}}$)
-     - Measures all 7 quantitative capability pillars on ``Stage2Bundle`` and/or ``OpenAuditBundle``:
+     - Measures all 7 quantitative capability pillars on ``NaturalBundle`` and/or ``OpenAuditBundle``:
          (1) 3-tier calibrated entropies ($H_{\\mathrm{train}}, H_{\\mathrm{hom}}, H_{\\mathrm{uf,cal}}, \\Delta_{\\mathrm{cal}}, \\Delta h_{\\mathrm{univ,cal}}$),
          (2) 16-stratum MDM generative NELBO & high-mask OOD jump,
          (3) Realized 3D external supply ($b_{\\mathrm{ext,3D}}$, $b_{\\mathrm{ext}}$ vs shuffled 3D),
@@ -1029,7 +1029,7 @@ def _detect_natural_arm_id(natural_bundle: Any, requested_arm: str) -> str:
     found = sorted(splits_dir.glob("train_*.npz"))
     if found:
         return found[0].stem.removeprefix("train_")
-    raise FileNotFoundError(f"Could not auto-detect Stage2Bundle arm_id under {splits_dir}")
+    raise FileNotFoundError(f"Could not auto-detect NaturalBundle arm_id under {splits_dir}")
 
 
 def _evaluate_model_3tracks_7pillars(
@@ -1553,7 +1553,7 @@ def run_eval_mode(args: argparse.Namespace) -> dict[str, Any]:
     )
     from src.infosd.open_model_audit.cohort import OpenAuditBundle
     from src.infosd.open_model_audit.evaluators import load_open_audit_evaluator
-    from src.infosd.supply_demand.corpus import Stage2Bundle
+    from src.infosd.supply_demand.corpus import NaturalBundle
 
     ctx, dev_obj, owns_pg = init_standalone_eval_dist(preferred_device=args.device)
     dev = str(dev_obj)
@@ -1563,7 +1563,7 @@ def run_eval_mode(args: argparse.Namespace) -> dict[str, Any]:
         target_ids = [m for m in expand_fn(args.models) if resolve_fn(m).supported_eval_modes]
         eval_modes = [m.strip().lower() for m in args.eval_modes.split(",") if m.strip()]
 
-        natural_bundle = Stage2Bundle(Path(args.natural_bundle).expanduser()) if args.natural_bundle else None
+        natural_bundle = NaturalBundle(Path(args.natural_bundle).expanduser()) if args.natural_bundle else None
         natural_arm = (
             _detect_natural_arm_id(natural_bundle, args.arm_id)
             if natural_bundle is not None

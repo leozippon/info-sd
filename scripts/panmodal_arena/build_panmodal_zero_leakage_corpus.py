@@ -1833,7 +1833,7 @@ def save_fast_packed_split_npz(
     path: Path,
     records: Sequence[AnnotatedSequence],
 ) -> dict[str, Any]:
-    """Save `Stage2Bundle`-compatible `.npz` split using fast vectorized C byte-table encoding."""
+    """Save `NaturalBundle`-compatible `.npz` split using fast vectorized C byte-table encoding."""
     tokens_flat, offsets, lengths = encode_sequences_fast_to_arrays([r.sequence for r in records])
     ids = np.asarray([r.seq_id for r in records], dtype=str)
     cath_h = np.asarray([r.cath_h for r in records], dtype=str)

@@ -36,7 +36,7 @@ from ..provenance import (
     extract_recorded_config_sha256,
     verify_run_id_config_integrity,
 )
-from ..supply_demand.corpus import Stage2Bundle, sha256_file
+from ..supply_demand.corpus import NaturalBundle, sha256_file
 from ..supply_demand.training import (
     ActiveLease,
     DistributedContext,
@@ -1245,7 +1245,7 @@ def execute_arena_run(
     syn_store: SyntheticPoolStore | None = None
     syn_suite: SyntheticEvalSuite | None = None
     syn_slice = None
-    nat_bundle: Stage2Bundle | None = None
+    nat_bundle: NaturalBundle | None = None
     nat_train_store = None
     nat_cath_h: list[str] = []
     nat_struct_helper: _NaturalStructAndZ1Helper | None = None
@@ -1292,7 +1292,7 @@ def execute_arena_run(
     else:
         if natural_bundle_dir is None:
             raise ValueError("natural_bundle_dir is required when pool_type == 'natural'")
-        nat_bundle = Stage2Bundle(natural_bundle_dir)
+        nat_bundle = NaturalBundle(natural_bundle_dir)
         nat_train_store, nat_meta = nat_bundle.load_split(f"train_{run_spec.natural_arm_id}")
         nat_cath_h = nat_meta["cath_h"].tolist()
         n_train_sequences = int(nat_train_store.n_sequences)

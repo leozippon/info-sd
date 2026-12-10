@@ -274,7 +274,7 @@ def package_cath_s40_unseen_contacts(
     output_meta_json: Path,
     max_domains: int = 64,
 ) -> dict[str, Any]:
-    """Save unseen-fold CATH-S40 3D backbones in exact ``Stage2Bundle`` contact/burial probe format."""
+    """Save unseen-fold CATH-S40 3D backbones in exact ``NaturalBundle`` contact/burial probe format."""
     chosen = unseen_bbs[: int(max_domains)]
     arrays: dict[str, np.ndarray] = {}
     domains_meta: list[dict[str, Any]] = []

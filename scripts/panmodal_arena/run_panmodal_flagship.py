@@ -157,7 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--track-b-index-relpath", type=str, default=TRACK_B_DEFAULT_INDEX_FILENAME)
     p.add_argument("--fork-checkpoint-filename", type=str, default=WSD_FORK_CHECKPOINT_FILENAME)
     p.add_argument("--fork-checkpoint", type=Path, default=None, help="Explicit path to ckpt_wsd_bifurcation_fork.pt")
-    p.add_argument("--natural-bundle-dir", type=Path, default=None, help="Zero-leakage Stage2Bundle root for eval")
+    p.add_argument("--natural-bundle-dir", type=Path, default=None, help="Zero-leakage NaturalBundle root for eval")
     p.add_argument("--output-dir", type=Path, default=None, help="Flagship output root")
 
     # Token budget, batching, sequence packing, optimizer, & realized-token WSD schedule

@@ -167,9 +167,9 @@ def _proteingym_strata_payload(bundle_dir: Path, ref_csv: Path) -> dict[str, Any
     """
     import csv
 
-    from src.infosd.supply_demand.corpus import Stage2Bundle
+    from src.infosd.supply_demand.corpus import NaturalBundle
 
-    bundle_pg = Stage2Bundle(bundle_dir).load_proteingym() or {}
+    bundle_pg = NaturalBundle(bundle_dir).load_proteingym() or {}
     fold = {str(a["dms_id"]): str(a.get("fold_stratum") or "unannotated") for a in bundle_pg.get("assays") or []}
     with Path(ref_csv).open("r", encoding="utf-8") as fh:
         ids = [str(row["DMS_id"]).strip() for row in csv.DictReader(fh)]
@@ -203,7 +203,7 @@ def build_stage_plans(
         StagePlan,
         run_tiers_stage,
     )
-    from src.infosd.supply_demand.corpus import Stage2Bundle
+    from src.infosd.supply_demand.corpus import NaturalBundle
     from src.infosd.supply_demand.evaluation import evaluate_megascale_ddg
 
     adapter = PanModalSequenceAdapter(model)
@@ -248,7 +248,7 @@ def build_stage_plans(
 
     def _probes() -> dict[str, Any]:
         res = evaluate_natural_layerwise_probes(
-            adapter, Stage2Bundle(args.natural_bundle_dir), objective="mlm_15", batch_size=min(64, bs), precision=args.precision
+            adapter, NaturalBundle(args.natural_bundle_dir), objective="mlm_15", batch_size=min(64, bs), precision=args.precision
         )
         return {
             "conditioning": PURE_SEQUENCE,
@@ -263,7 +263,7 @@ def build_stage_plans(
         }
 
     def _megascale() -> dict[str, Any]:
-        payload = Stage2Bundle(args.natural_bundle_dir).load_megascale()
+        payload = NaturalBundle(args.natural_bundle_dir).load_megascale()
         if not payload:
             raise FileNotFoundError("tier bundle has no benchmarks/megascale_ddg.json.gz")
         zs = evaluate_megascale_ddg(adapter, payload, objective="mlm_15", batch_size=bs, precision=args.precision)
@@ -396,7 +396,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--output-dir", type=Path, required=True)
     r.add_argument("--preset", choices=("standard", "key"), default=None)
     r.add_argument("--stages", type=str, default=None, help="Comma-separated subset of the stage names")
-    r.add_argument("--natural-bundle-dir", type=Path, required=True, help="Tier/probe/MegaScale Stage2Bundle")
+    r.add_argument("--natural-bundle-dir", type=Path, required=True, help="Tier/probe/MegaScale NaturalBundle")
     r.add_argument("--domainome-cohort-json", type=Path, default=None)
     r.add_argument("--proteingym-ref-csv", type=Path, default=None)
     r.add_argument("--proteingym-dms-dir", type=Path, default=None)

@@ -3251,7 +3251,7 @@ def build_hetero_synthetic_bundle(
     assert_no_forbidden_infra_strings(mut_summary, label="mutational_assay_summary.json")
     mut_json_sha = write_json_with_sha256(mut_json_path, mut_summary)
 
-    # 8. Also materialize Stage2Bundle-compatible aliases so PanModalArena natural loaders work seamlessly
+    # 8. Also materialize NaturalBundle-compatible aliases so PanModalArena natural loaders work seamlessly
     _write_natural_compatibility_views(
         out_root=out_root,
         splits_dir=splits_dir,
@@ -3364,7 +3364,7 @@ def _write_natural_compatibility_views(
     train_struct_arrays: Mapping[str, np.ndarray],
     mut_npz_dict: Mapping[str, np.ndarray],
 ) -> None:
-    """Materialize lightweight Stage2Bundle views so existing PanModalArena natural loaders work directly."""
+    """Materialize lightweight NaturalBundle views so existing PanModalArena natural loaders work directly."""
     arm_id = HETERO_DEFAULT_ARM_ID
     arm_files: dict[str, Any] = {}
     for key, fname in (

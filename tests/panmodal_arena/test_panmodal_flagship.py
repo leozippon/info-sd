@@ -158,8 +158,8 @@ def _build_mini_pure_random_pool(pool_dir: Path, *, n_seqs: int = 32, seq_len: i
     return pool_dir
 
 
-def _build_mini_stage2_natural_bundle(bundle_dir: Path, *, arm_id: str = "M2000") -> Path:
-    """Create a compact zero-leakage `Stage2Bundle` with 3-tier splits, 4 3D domains, and MegaScale WTs."""
+def _build_mini_natural_bundle(bundle_dir: Path, *, arm_id: str = "M2000") -> Path:
+    """Create a compact zero-leakage `NaturalBundle` with 3-tier splits, 4 3D domains, and MegaScale WTs."""
     rng = np.random.Generator(np.random.PCG64(990011))
     splits_dir = bundle_dir / "splits"
     bench_dir = bundle_dir / "benchmarks"
@@ -661,7 +661,7 @@ def test_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork(tmp_pa
     assert idx_docs[TRACK_B_ID]["total_sequences"] == 24
     assert idx_docs[TRACK_B_ID]["total_structures_3d"] == 12
 
-    bundle_dir = _build_mini_stage2_natural_bundle(tmp_path / "nat_bundle", arm_id="M2000")
+    bundle_dir = _build_mini_natural_bundle(tmp_path / "nat_bundle", arm_id="M2000")
     out_dir = tmp_path / "flagship_out"
     toy_champ = build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128)
 
@@ -1483,7 +1483,7 @@ def test_60gpu_token_aware_sampler_and_sub_3pct_packing_waste(tmp_path: Path) ->
 def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(tmp_path: Path) -> None:
     mega_root = tmp_path / "megacorpus_open_wsd"
     _build_toy_dual_track_megacorpus(mega_root)
-    bundle_dir = _build_mini_stage2_natural_bundle(tmp_path / "nat_bundle_open", arm_id="M2000")
+    bundle_dir = _build_mini_natural_bundle(tmp_path / "nat_bundle_open", arm_id="M2000")
     toy_champ = build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128)
     ctx = setup_distributed(device="cpu")
 

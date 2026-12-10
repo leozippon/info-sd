@@ -41,7 +41,7 @@ from ..provenance import (
     extract_recorded_config_sha256,
     verify_run_id_config_integrity,
 )
-from ..supply_demand.corpus import Stage2Bundle, sha256_file
+from ..supply_demand.corpus import NaturalBundle, sha256_file
 from ..supply_demand.objectives import (
     PackedSequenceStore,
     compute_objective_loss,
@@ -886,7 +886,7 @@ def execute_nextgen_run(
     out_dir: Path | str,
     *,
     synthetic_pool_dir: Path | str | None = None,
-    natural_bundle: Stage2Bundle | None = None,
+    natural_bundle: NaturalBundle | None = None,
     data_cache_dir: Path | str | None = None,
     device: torch.device | str | None = None,
     resume: bool = True,

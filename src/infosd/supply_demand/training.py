@@ -25,7 +25,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from ..memory_capacity.optimizers import build_named_optimizer, set_optimizer_lr
 from .corpus import (
-    Stage2Bundle,
+    NaturalBundle,
     atomic_write_json_with_sha256,
     sha256_file,
 )
@@ -501,7 +501,7 @@ def _validate_checkpoint_spec(ckpt: dict[str, Any], run_spec: NaturalRunSpec) ->
 
 def execute_natural_run(
     run_spec: NaturalRunSpec,
-    bundle: Stage2Bundle | Path | str,
+    bundle: NaturalBundle | Path | str,
     out_dir: Path | str,
     *,
     device: torch.device | str | None = None,
@@ -520,7 +520,7 @@ def execute_natural_run(
     """Execute one natural-corpus controlled sampling run with Spot-safe step-level checkpoint/resume and optional torchrun DDP."""
     ctx = setup_distributed(device=device)
     dev = ctx.device
-    b_obj = bundle if isinstance(bundle, Stage2Bundle) else Stage2Bundle(bundle)
+    b_obj = bundle if isinstance(bundle, NaturalBundle) else NaturalBundle(bundle)
     out_root = Path(out_dir)
     runs_dir = out_root / "runs"
     ckpt_dir = out_root / "checkpoints"

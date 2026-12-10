@@ -88,7 +88,7 @@ from src.infosd.prospective_validation.geom_intervention import (
     summarize_structure_diversity_intervention,
 )
 from src.infosd.core.io import write_json_with_sha256
-from src.infosd.supply_demand.corpus import Stage2Bundle
+from src.infosd.supply_demand.corpus import NaturalBundle
 from src.infosd.supply_demand.training import DistributedContext, setup_distributed
 
 # Micro pool: one 190-chain 3D family + 332 singleton families; the 32 smallest families become unseen-fold holdouts,
@@ -520,7 +520,7 @@ def test_apc_categorical_jacobian_recovers_planted_long_range_contact() -> None:
 
 
 def test_evaluate_structure_diversity_arm_pure_sequence_and_crossover_summary(structure_arms: Path, tmp_path: Path) -> None:
-    bundle = Stage2Bundle(structure_arms / "eval_bundle")
+    bundle = NaturalBundle(structure_arms / "eval_bundle")
     toy_spec = build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128)
     torch.manual_seed(20261209)
     model = PanModalArenaModel(toy_spec)

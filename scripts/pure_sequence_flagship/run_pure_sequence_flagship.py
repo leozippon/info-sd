@@ -36,7 +36,7 @@ from src.infosd.pure_sequence_flagship import (  # noqa: E402
     setup_distributed,
     slugify_token,
 )
-from src.infosd.supply_demand.corpus import Stage2Bundle  # noqa: E402
+from src.infosd.supply_demand.corpus import NaturalBundle  # noqa: E402
 from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 
 DEFAULT_OUT_DIR = REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/stage1_dual_pool"
@@ -331,7 +331,7 @@ def main() -> None:
             dist.barrier()
 
         nat_bundle = (
-            Stage2Bundle(args.natural_bundle_dir.resolve())
+            NaturalBundle(args.natural_bundle_dir.resolve())
             if args.natural_bundle_dir is not None
             else None
         )

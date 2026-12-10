@@ -22,7 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.supply_demand.corpus import Stage2Bundle  # noqa: E402
+from src.infosd.supply_demand.corpus import NaturalBundle  # noqa: E402
 from src.infosd.supply_demand.spec import (  # noqa: E402
     ALL_OBJECTIVES,
     OPTIMIZERS,
@@ -89,7 +89,7 @@ def _parse_milestone_epochs(raw: str) -> tuple[int, ...]:
     return tuple(sorted({int(tok.strip()) for tok in raw.split(",") if tok.strip()}))
 
 
-def _build_run_queue(args: argparse.Namespace, bundle: Stage2Bundle) -> list[NaturalRunSpec]:
+def _build_run_queue(args: argparse.Namespace, bundle: NaturalBundle) -> list[NaturalRunSpec]:
     if args.queue_json is not None:
         raw = json.loads(args.queue_json.read_text(encoding="utf-8"))
         items = raw["runs"] if isinstance(raw, dict) and "runs" in raw else raw
@@ -153,7 +153,7 @@ def main() -> None:
     args = parse_args()
     is_ddp_env = int(os.environ.get("WORLD_SIZE", "1")) > 1
     ctx = setup_distributed(device=None if is_ddp_env else args.device)
-    bundle = Stage2Bundle(args.bundle_dir)
+    bundle = NaturalBundle(args.bundle_dir)
     out_dir = args.out_dir.resolve()
     runs_dir = out_dir / "runs"
     leases_dir = out_dir / "leases"

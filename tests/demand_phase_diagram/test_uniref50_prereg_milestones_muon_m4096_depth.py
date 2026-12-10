@@ -53,7 +53,7 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _make_mini_stage2_bundle(root: Path, seed: int = 7) -> Path:
+def _make_mini_natural_bundle(root: Path, seed: int = 7) -> Path:
     rng = np.random.default_rng(seed)
     splits_dir = root / "splits"
     splits_dir.mkdir(parents=True, exist_ok=True)
@@ -94,7 +94,7 @@ def _make_mini_stage2_bundle(root: Path, seed: int = 7) -> Path:
     return root
 
 
-def _ddp_stage2_muon_worker(
+def _ddp_natural_muon_worker(
     rank: int,
     world_size: int,
     port: int,
@@ -142,13 +142,13 @@ def _ddp_stage2_muon_worker(
             torch.distributed.destroy_process_group()
 
 
-def test_stage2_ddp_muon_and_immutable_milestone_checkpoints(tmp_path: Path) -> None:
+def test_natural_ddp_muon_and_immutable_milestone_checkpoints(tmp_path: Path) -> None:
     """Verify Muon + DDP (WORLD_SIZE=2) and immutable _e0001.pt/_e0002.pt milestone snapshots."""
-    bundle_dir = _make_mini_stage2_bundle(tmp_path / "bundle")
+    bundle_dir = _make_mini_natural_bundle(tmp_path / "bundle")
     out_dir = tmp_path / "out_ddp_muon"
     port = _find_free_port()
     mp.spawn(
-        _ddp_stage2_muon_worker,
+        _ddp_natural_muon_worker,
         args=(2, port, str(bundle_dir), str(out_dir)),
         nprocs=2,
         join=True,

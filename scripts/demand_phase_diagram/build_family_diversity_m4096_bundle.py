@@ -243,7 +243,7 @@ def build_pfam_diversity_splits(
       - ``"unseen_pfam"`` (legacy default): ``AnnotatedSequence.cath_h`` carries the Pfam family ID
         (and ``cath_t`` carries ``pf`` when CATH topology annotations are not supplied), guaranteeing
         zero shared Pfam family with training (``eval_unseen_pfam``, stored in ``eval_unseen_fold.npz``
-        for ``Stage2Bundle`` schema compatibility) while permitting distant Pfam families in the same
+        for ``NaturalBundle`` schema compatibility) while permitting distant Pfam families in the same
         fold/clan to share a CATH ``C.A.T`` topology.
       - ``"true_unseen_fold"``: additionally enforces strict zero CATH ``C.A.T`` topology overlap
         between held-out families/sequences and all ``train_eligible_fams[:max_arm_m]`` training
@@ -802,7 +802,7 @@ def main(argv: list[str] | None = None) -> int:
         fam_seen[pf] += 1
         bucket = fam_res[pf]
         # NOTE: In legacy `unseen_pfam` mode (without CATH topology map), `cath_t=pf` stores the Pfam ID
-        # for Stage2Bundle compatibility and only guarantees Pfam-family disjointness (`eval_unseen_pfam`),
+        # for NaturalBundle compatibility and only guarantees Pfam-family disjointness (`eval_unseen_pfam`),
         # NOT CATH C.A.T fold disjointness. When `acc_to_cath_t` is loaded (required for `true_unseen_fold`),
         # `cath_t` stores the resolved CATH C.A.T topology (or `""` if unannotated / `"MULTI_TOPOLOGY"`).
         resolved_cath_t = acc_to_cath_t.get(acc, "") if acc_to_cath_t else pf

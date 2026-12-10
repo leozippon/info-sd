@@ -29,7 +29,7 @@ from ..architectures.spec import INPUT_VOCAB_SIZE
 from ..core.io import write_json_with_sha256
 from ..distributed_eval import EvalDistContext, broadcast_object_from_rank0
 from ..provenance import canonical_config_snapshot_and_sha256
-from ..supply_demand.corpus import Stage2Bundle, sha256_file
+from ..supply_demand.corpus import NaturalBundle, sha256_file
 from .evaluation import FamilyHomologBank, evaluate_natural_panmodal_milestone
 from .models import ArenaForwardOutput, PanModalArenaModel
 from .spec import ARENA_CHECKPOINT_SCHEMA, ArenaModelSpec
@@ -431,7 +431,7 @@ def run_stage_plans(
 # --------------------------------------------------------------------------- #
 
 
-def build_tier_homolog_bank(bundle: Stage2Bundle, arm_id: str, spec: ArenaModelSpec) -> FamilyHomologBank | None:
+def build_tier_homolog_bank(bundle: NaturalBundle, arm_id: str, spec: ArenaModelSpec) -> FamilyHomologBank | None:
     """The training-arm superfamily bank, built exactly as the arena and flagship trainers build it."""
     if not spec.supports_homolog_conditioning:
         return None
@@ -486,7 +486,7 @@ def run_tiers_stage(
     batch_size: int,
     precision: str,
 ) -> dict[str, Any]:
-    bundle = Stage2Bundle(bundle_dir)
+    bundle = NaturalBundle(bundle_dir)
     bank = build_tier_homolog_bank(bundle, checkpoint.eval_arm_id, checkpoint.model_spec)
     record = evaluate_natural_panmodal_milestone(
         model,

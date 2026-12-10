@@ -4,7 +4,7 @@
 Samples sequences on real 3D backbones (50 <= L <= 256) using local ``ProteinMPNN``
 at controlled sampling temperatures ``T in {0.1, 0.3, 0.7, 1.2}`` while recording exact
 ground-truth conditional Shannon entropy ``H_mpnn_bits_per_res`` and sampled NLL for
-every temperature arm. Output uses the identical ``Stage2Bundle`` format as Knob 2.
+every temperature arm. Output uses the identical ``NaturalBundle`` format as Knob 2.
 """
 from __future__ import annotations
 

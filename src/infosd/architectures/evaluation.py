@@ -48,7 +48,7 @@ from ..probing.probes import (
     fit_ridge_from_stats_cv,
     fit_ridge_svd_cv,
 )
-from ..supply_demand.corpus import Stage2Bundle
+from ..supply_demand.corpus import NaturalBundle
 from ..supply_demand.evaluation import (
     _fast_binary_auroc,
     compute_temperature_calibrated_bits,
@@ -2298,7 +2298,7 @@ def evaluate_synthetic_layerwise_probes(
 @torch.no_grad()
 def evaluate_natural_layerwise_probes(
     model: torch.nn.Module,
-    bundle: Stage2Bundle,
+    bundle: NaturalBundle,
     *,
     objective: str,
     batch_size: int = 64,
@@ -2571,7 +2571,7 @@ def evaluate_natural_layerwise_probes(
 
 def evaluate_natural_pool(
     model: torch.nn.Module,
-    bundle: Stage2Bundle,
+    bundle: NaturalBundle,
     arm_id: str,
     *,
     objective: str,

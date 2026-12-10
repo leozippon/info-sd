@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build Section 3.4 Expanded Multi-Source Zero-Leakage Pretraining Corpus & Nested Subsets.
 
-Constructs `results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_expanded_bundle/` (`Stage2Bundle`-compatible)
+Constructs `results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_expanded_bundle/` (`NaturalBundle`-compatible)
 exclusively on local CPU (`CUDA_VISIBLE_DEVICES=""`), integrating:
   1. Full `UniRef50` (`60.3M` clusters) + `InterPro / Pfam / Gene3D-CATH` (`protein2ipr.dat.gz`,
      `pfam_residue.tsv`, `cath_superfamily.tsv`, `uniref50_cath_l50_384.parquet`)

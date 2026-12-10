@@ -6,7 +6,7 @@ Reads:
   2. Dual-pool `synthetic_gt_100m` & `synthetic_gt_hetero` receipts.
   3. Natural-subset pan-modal `M500 / M1000 / M2000` receipts (`delta_h_univ_cal`, `delta_h_spec_cal`,
      `b_ext_3d_cal`, `b_ext_homolog_cal`, `Delta_cal`, `ddg_unseen_spearman`, `lr_contact_p_at_l`,
-     `final_burial_r2`, `erasure_drop`) + exact non-padding subset token counts from `Stage2Bundle`.
+     `final_burial_r2`, `erasure_drop`) + exact non-padding subset token counts from `NaturalBundle`.
   4. Stage-3 zero-copy dual-track indices (`track_a_zero_leakage_index.json` &
      `track_b_open_comparable_index.json`) and/or megacorpus `family_id.bin` memmaps.
 
@@ -1651,7 +1651,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--natural-bundle-dir",
         type=Path,
         default=None,
-        help="Natural subset Stage2Bundle directory for exact non-padding D_arm_real_tokens",
+        help="Natural subset NaturalBundle directory for exact non-padding D_arm_real_tokens",
     )
     p.add_argument(
         "--megacorpus-dir",
