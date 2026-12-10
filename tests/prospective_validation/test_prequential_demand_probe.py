@@ -416,3 +416,52 @@ def test_probe_analysis_reads_the_trained_runs_through_the_flagship_estimator(tm
         assert cell["online_window"]["interval95"] is None and cell["online_window"]["n_seeds"] == 1
     # The micro tiers are not the design's calibration tiers: nothing is fitted
     assert all(block["fits"] is None for block in res["by_scale"]["27k"]["levels"].values())
+
+
+# --------------------------------------------------------------------------- #
+# Block prequential estimator
+# --------------------------------------------------------------------------- #
+
+
+def test_block_prequential_estimate_is_the_area_above_the_final_level_and_ignores_a_constant_offset() -> None:
+    """On a level falling like `-b ln n` the left sum is the decodable code and tends to `2 ln 2 b n` on a ladder of
+    ratio 2, the log-interpolated figure is `b n` exactly past the first rung; a level that stops falling gives an
+    estimate that stops growing, a flat level gives zero, and a learner worse by a constant gives the same bits."""
+    b, n_top = 0.05, 64_000_000.0
+    rungs = [n_top / 2.0**j for j in range(12, -1, -1)]
+    falling = [4.0 - b * math.log(n) for n in rungs]
+    reference = falling[0]  # no charge for the first block, so the closed forms below are exact
+    est = prequential_demand.estimate_block_prequential_demand(rungs, falling, reference_level=reference)
+    assert est["schema"] == prequential_demand.BLOCK_PREQUENTIAL_DEMAND_SCHEMA and len(est["curve"]) == 13
+    for j, point in enumerate(est["curve"]):
+        n_j = rungs[j]
+        left = sum((rungs[k + 1] - rungs[k]) * (falling[k] - falling[j]) for k in range(j)) + rungs[0] * (reference - falling[j])
+        continuous = b * ((n_j - rungs[0]) - rungs[0] * math.log(n_j / rungs[0])) + rungs[0] * (reference - falling[j])
+        assert point["K_hat_bits"] == pytest.approx(left, rel=1e-9, abs=1e-6)
+        assert point["K_hat_bits_log_interpolated"] == pytest.approx(continuous, rel=1e-9, abs=1e-6)
+        assert point["code_length_bits"] - n_j * point["level_bits_per_token"] == pytest.approx(point["K_hat_bits"], rel=1e-9, abs=1e-3)
+    top = est["curve"][-1]
+    assert top["K_hat_bits_log_interpolated"] == pytest.approx(b * n_top, rel=0.01)
+    assert top["K_hat_bits"] / top["K_hat_bits_log_interpolated"] == pytest.approx(2.0 * math.log(2.0), rel=0.01)
+    # It doubles with the data while the level keeps falling
+    assert top["K_hat_bits"] / est["curve"][-2]["K_hat_bits"] == pytest.approx(2.0, rel=0.01)
+
+    # A level that reaches its floor at 4M tokens: nothing is added by the data past it
+    floor = [max(level, 4.0 - b * math.log(4_000_000.0)) for level in falling]
+    saturated = prequential_demand.estimate_block_prequential_demand(rungs, floor, reference_level=reference)["curve"]
+    at_floor = [p for p in saturated if p["tokens"] >= 4_000_000.0]
+    assert len(at_floor) == 5 and all(p["K_hat_bits"] == pytest.approx(at_floor[0]["K_hat_bits"], rel=1e-12) for p in at_floor)
+    assert all(p["K_hat_bits_log_interpolated"] == pytest.approx(at_floor[0]["K_hat_bits_log_interpolated"], rel=1e-12) for p in at_floor)
+
+    # No learning, no bits; a constant offset of every level and the reference changes nothing
+    flat = prequential_demand.estimate_block_prequential_demand(rungs, [4.19] * 13, reference_level=4.19)["curve"]
+    assert all(abs(p["K_hat_bits"]) < 1e-6 and abs(p["K_hat_bits_log_interpolated"]) < 1e-6 for p in flat)
+    shifted = prequential_demand.estimate_block_prequential_demand(rungs, [v + 0.3 for v in falling], reference_level=reference + 0.3)["curve"]
+    assert [p["K_hat_bits"] for p in shifted] == pytest.approx([p["K_hat_bits"] for p in est["curve"]], rel=1e-9, abs=1e-4)
+    # The reference enters through the first block only
+    uniform = prequential_demand.estimate_block_prequential_demand(rungs, falling, reference_level=reference + 0.13)["curve"]
+    assert all(u["K_hat_bits"] - p["K_hat_bits"] == pytest.approx(0.13 * rungs[0], rel=1e-9) for u, p in zip(uniform, est["curve"]))
+
+    for bad_tokens, bad_levels in (([2.0, 1.0], [4.0, 3.9]), ([1.0, 2.0], [4.0]), ([0.0, 2.0], [4.0, 3.9]), ([1.0, 2.0], [4.0, float("nan")])):
+        with pytest.raises(ValueError):
+            prequential_demand.estimate_block_prequential_demand(bad_tokens, bad_levels, reference_level=4.2)
