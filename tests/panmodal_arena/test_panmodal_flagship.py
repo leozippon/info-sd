@@ -1395,7 +1395,8 @@ def test_explicit_batch_item_count_fixes_the_data_order_at_every_world_size(tmp_
     assert _global_batches(1) == _global_batches(2) == _global_batches(3)
 
 
-def test_epoch_plan_trains_on_staged_shards_and_leaves_at_each_epoch_boundary(tmp_path: Path) -> None:
+def _build_toy_epoch_plan_corpus(tmp_path: Path) -> tuple[Path, Path, DualTrackCorpusIndex]:
+    """Build a corpus whose sequences carry all three epoch-plan components (families, source clusters, neither)."""
     rng = np.random.Generator(np.random.PCG64(20261210))
     corpus = tmp_path / "corpus"
 
@@ -1436,17 +1437,26 @@ def test_epoch_plan_trains_on_staged_shards_and_leaves_at_each_epoch_boundary(tm
     index_dir = tmp_path / "index"
     build_stage3_dual_track_indices(corpus, output_dir=index_dir)
     index_path = index_dir / TRACK_A_DEFAULT_INDEX_FILENAME
-    full_index = DualTrackCorpusIndex.load(index_path, megacorpus_root=corpus)
+    return corpus, index_dir, DualTrackCorpusIndex.load(index_path, megacorpus_root=corpus)
 
-    seed = 20261211
-    epoch_plan = {
-        # Families stay in the pod; clusters, plain sequences and structures rotate about half their pool per epoch
+
+def _toy_epoch_plan() -> dict[str, Any]:
+    """The epoch plan of the toy corpus: families stay in the pod, the other components rotate about half a pool."""
+    return {
         "staged_tokens": {"annotated_family": None, "source_cluster": 1_300, "cluster_less": 900, "structure": 300},
         "sequence_token_budgets": {"annotated_family": None, "source_cluster": 400, "cluster_less": 600},
         "max_per_family": 3,
         "max_per_source_cluster": 1,
         "source_tag_components": {"annotated": "annotated_family", "clustered": "source_cluster", "plain": "cluster_less"},
     }
+
+
+def test_epoch_plan_trains_on_staged_shards_and_leaves_at_each_epoch_boundary(tmp_path: Path) -> None:
+    corpus, index_dir, full_index = _build_toy_epoch_plan_corpus(tmp_path)
+    index_path = index_dir / TRACK_A_DEFAULT_INDEX_FILENAME
+
+    seed = 20261211
+    epoch_plan = _toy_epoch_plan()
     base: dict[str, Any] = {
         "track": TRACK_A_ID,
         "model_spec": build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128),
@@ -1542,6 +1552,103 @@ def test_epoch_plan_trains_on_staged_shards_and_leaves_at_each_epoch_boundary(tm
     write_json_with_sha256(index_path, {**json.loads(index_path.read_text(encoding="utf-8")), "note": "resealed"})
     with pytest.raises(RuntimeError, match=r"continues \(epoch, seed, plan\)"):
         _run_epoch(cfg, out_dir, 3)
+
+
+def test_public_sampler_builder_draws_the_run_s_own_item_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A continuation that rebuilds the sampler publicly draws the documents the run itself drew, step for step.
+
+    `build_flagship_step_sampler` is the run's only sampler construction, so the mix ratio and the per-family and
+    per-source-cluster caps of a step are reproducible outside the run from its recorded seed, plan and geometry.
+    """
+    corpus, index_dir, full_index = _build_toy_epoch_plan_corpus(tmp_path)
+    seed, epoch_plan = 20261211, _toy_epoch_plan()
+    cfg = FlagshipConfig(
+        track=TRACK_A_ID,
+        run_id="toy_sampler_exposure",
+        model_spec=build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128),
+        bifurcation_spec=Stage3BifurcationSpec(
+            total_tokens=400_000, global_batch_tokens=500, open_ended_wsd_plateau=True, warmup_tokens_override=500,
+            seed=seed,
+        ),
+        struct_batch_ratio=0.25,
+        micro_batch_size=2,
+        pack_max_tokens=1024,
+        target_global_real_tokens=500,
+        global_batch_items=8,
+        online_slope_threshold=-1.0,
+        precision="fp32",
+        seed=seed,
+        epoch_plan=epoch_plan,
+    )
+
+    drawn: list[list[int]] = []
+
+    class _RecordingSampler:
+        """Records what the run draws, delegating everything else to the sampler the builder returned."""
+
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def __iter__(self) -> Any:
+            for batch in self._inner:
+                drawn.append(list(batch))
+                yield batch
+
+        def __len__(self) -> int:
+            return len(self._inner)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    real_builder = flagship_mod.build_flagship_step_sampler
+    build_calls: list[dict[str, Any]] = []
+
+    def _recording_builder(*args: Any, **kwargs: Any) -> Any:
+        build_calls.append(dict(kwargs))
+        return _RecordingSampler(real_builder(*args, **kwargs))
+
+    monkeypatch.setattr(flagship_mod, "build_flagship_step_sampler", _recording_builder)
+
+    plan = plan_epoch_shards(full_index.payload, full_index.index_sha256, seed, 0, epoch_plan)
+    staged = tmp_path / "staged"
+    for rel_path in plan["manifest_sha256"]:
+        shutil.copytree(corpus / rel_path, staged / rel_path)
+    n_steps = 3
+    doc = execute_flagship_run(
+        cfg, output_dir=tmp_path / "out", megacorpus_root=staged, index_dir=index_dir,
+        natural_bundle_dir=_build_mini_natural_bundle(tmp_path / "bundle", arm_id="M2000"),
+        ctx=setup_distributed(device="cpu"), stop_after_steps=n_steps,
+    )
+    assert (doc["global_step"], len(build_calls), len(drawn)) == (n_steps, 1, n_steps)
+    # The run asks for its own geometry and the seed it records, and leaves the epoch size to the plan's budgets
+    assert build_calls[0] == {
+        "global_batch_size": 8, "num_replicas": 1, "rank": 0, "seed": seed, "steps_per_epoch": None,
+    }
+
+    # Rebuilt from the run's recorded seed, plan and geometry alone, as a continuation would
+    header = read_step_log(
+        resolve_flagship_paths(tmp_path / "out", track=TRACK_A_ID, run_id=cfg.run_id).step_log_dir, cfg.run_id
+    ).headers[-1]
+    assert (header["sampler_seed"], header["epoch_shard_plan_sha256"]) == (seed, plan["plan_sha256"])
+    rebuilt = real_builder(
+        IndexedPanModalDataset(full_index.select_shards(plan["seq_shards"], plan["struct3d_shards"])),
+        cfg,
+        global_batch_size=int(header["global_batch_items"]),
+        num_replicas=1,
+        rank=0,
+        seed=int(header["sampler_seed"]),
+    )
+    rebuilt.set_epoch(int(header["sampler_epoch"]))
+    assert [list(b) for _, b in zip(range(n_steps), rebuilt)] == drawn
+    assert (int(rebuilt.n_seq_per_batch), int(rebuilt.n_3d_per_batch)) == (
+        int(header["n_seq_per_global_batch"]), int(header["n_3d_per_global_batch"])
+    )
+    # A caller that also asks for an epoch size under a plan is refused rather than silently given the plan's
+    with pytest.raises(ValueError, match="steps_per_epoch does not apply"):
+        real_builder(
+            IndexedPanModalDataset(full_index.select_shards(plan["seq_shards"], plan["struct3d_shards"])), cfg,
+            global_batch_size=8, num_replicas=1, rank=0, seed=seed, steps_per_epoch=4,
+        )
 
 
 # --------------------------------------------------------------------------- #

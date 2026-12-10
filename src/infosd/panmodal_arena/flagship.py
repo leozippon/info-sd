@@ -898,6 +898,54 @@ def retrieve_megacorpus_step_homologs(
     )
 
 
+def build_flagship_step_sampler(
+    dataset: IndexedPanModalDataset,
+    config: FlagshipConfig,
+    *,
+    global_batch_size: int,
+    num_replicas: int,
+    rank: int,
+    seed: int,
+    steps_per_epoch: int | None = None,
+) -> StratifiedPanModalMegacorpusSampler:
+    """Build the batch sampler a flagship run draws its steps from: the single source of its data order.
+
+    `execute_flagship_run` trains on exactly this sampler, so anything that has to reproduce a step's item ids --
+    the structure-to-sequence mix and the per-family and per-source-cluster caps included -- builds it here from the
+    run's recorded `seed` (`sampler_seed` in the step-log header, `active_rng_seed` in the checkpoint), its batch
+    geometry (`global_batch_size`, `num_replicas`, `rank`) and `config.epoch_plan`, instead of re-deriving it.
+    Position the returned sampler with `set_epoch` before iterating. `steps_per_epoch` sizes an epoch of the
+    unbudgeted sampler and has no meaning under an epoch plan, whose token budgets size the epoch themselves.
+    """
+    geometry: dict[str, Any] = {
+        "global_batch_size": global_batch_size,
+        "max_seq_len": config.model_spec.max_seq_len,
+        "p_3d_batch_ratio": config.struct_batch_ratio,
+        "num_replicas": num_replicas,
+        "rank": rank,
+        "length_bucket_window": config.length_bucket_window,
+        "balance_packed_step_tokens": bool(config.use_sequence_packing),
+        "seed": seed,
+    }
+    if config.epoch_plan is not None:
+        if steps_per_epoch is not None:
+            raise ValueError("steps_per_epoch does not apply under an epoch plan: its token budgets size the epoch")
+        return BudgetedEpochPanModalSampler(
+            dataset,  # type: ignore[arg-type]
+            sequence_token_budgets=config.epoch_plan["sequence_token_budgets"],
+            max_per_family_per_epoch=int(config.epoch_plan["max_per_family"]),
+            max_per_source_cluster_per_epoch=int(config.epoch_plan["max_per_source_cluster"]),
+            **geometry,
+        )
+    return StratifiedPanModalMegacorpusSampler(
+        dataset,  # type: ignore[arg-type]
+        steps_per_epoch=steps_per_epoch,
+        max_per_family_per_epoch=config.max_per_family_per_epoch,
+        dark_keep_fraction=config.dark_keep_fraction,
+        **geometry,
+    )
+
+
 def _open_positioned_sampler_iterator(
     sampler: StratifiedPanModalMegacorpusSampler,
     *,
@@ -1473,33 +1521,15 @@ def execute_flagship_run(
 
     # Initialize and position the stratified memmap sampler BEFORE wrapping `DDP(raw_model)` so
     # 250M+ sequence superfamily stratification completes prior to starting NCCL collective timers.
-    sampler_geometry: dict[str, Any] = {
-        "global_batch_size": eff_global_samples,
-        "max_seq_len": config.model_spec.max_seq_len,
-        "p_3d_batch_ratio": config.struct_batch_ratio,
-        "num_replicas": ctx.world_size,
-        "rank": ctx.rank,
-        "length_bucket_window": config.length_bucket_window,
-        "balance_packed_step_tokens": bool(config.use_sequence_packing),
-        "seed": active_rng_seed,
-    }
-    sampler: StratifiedPanModalMegacorpusSampler
-    if config.epoch_plan is not None:
-        sampler = BudgetedEpochPanModalSampler(
-            dataset,  # type: ignore[arg-type]
-            sequence_token_budgets=config.epoch_plan["sequence_token_budgets"],
-            max_per_family_per_epoch=int(config.epoch_plan["max_per_family"]),
-            max_per_source_cluster_per_epoch=int(config.epoch_plan["max_per_source_cluster"]),
-            **sampler_geometry,
-        )
-    else:
-        sampler = StratifiedPanModalMegacorpusSampler(
-            dataset,  # type: ignore[arg-type]
-            steps_per_epoch=sampler_steps_override,
-            max_per_family_per_epoch=config.max_per_family_per_epoch,
-            dark_keep_fraction=config.dark_keep_fraction,
-            **sampler_geometry,
-        )
+    sampler = build_flagship_step_sampler(
+        dataset,
+        config,
+        global_batch_size=eff_global_samples,
+        num_replicas=ctx.world_size,
+        rank=ctx.rank,
+        seed=active_rng_seed,
+        steps_per_epoch=None if config.epoch_plan is not None else sampler_steps_override,
+    )
     cur_sampler_epoch, batch_iter = _open_positioned_sampler_iterator(
         sampler,
         base_sampler_epoch=base_sampler_epoch,
