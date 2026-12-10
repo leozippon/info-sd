@@ -1,0 +1,47 @@
+{
+  "nnodes": 1,
+  "gpus_per_node": 4,
+  "master_port": 29500,
+  "track": "track_a_zero_leakage",
+  "run_dir": "s3_5_panmodal_flagship/flagship_smoke_test",
+  "index_dir": "s3_5_panmodal_megacorpus/indices_provisional_uniref_pdb_cath_staging",
+  "shard_root": "s3_5_panmodal_megacorpus",
+  "seed": 20261207,
+  "epoch_plan": {
+    "staged_tokens": {
+      "annotated_family": null,
+      "source_cluster": null,
+      "cluster_less": 2000000000,
+      "structure": 3000000
+    },
+    "sequence_token_budgets": {
+      "annotated_family": 6000000,
+      "source_cluster": 0,
+      "cluster_less": 14000000
+    },
+    "max_per_family": 64,
+    "max_per_source_cluster": 4,
+    "source_tag_components": {
+      "uniref50": "annotated_family"
+    }
+  },
+  "eval_bundle_tar": "s3_5_panmodal_megacorpus/_staging/step2_bundle.tar.gz",
+  "pydeps_tar": "_bundles/pydeps_cp311.tar",
+  "ibverbs_tar": "_bundles/ibverbs_focal.tar",
+  "sync_exclude_globs": [],
+  "trainer_args": [
+    "--arch-family", "isd_champion_moe_attnres_se3", "--scale-tier", "1000m_iso_active",
+    "--run-id", "flagship_smoke_test",
+    "--use-sequence-packing", "--pack-max-tokens", "2048", "--micro-batch-size", "4",
+    "--target-global-real-tokens", "1048576", "--global-batch-items", "448",
+    "--struct-batch-ratio", "0.20",
+    "--open-ended-wsd-plateau", "--total-tokens", "1000000000000",
+    "--warmup-tokens", "2400000000",
+    "--online-slope-threshold", "-1", "--online-slope-window", "24", "--online-slope-patience", "3",
+    "--online-slope-min-tokens", "1000000000000",
+    "--max-retained-milestone-checkpoints", "4",
+    "--eval-every-steps", "60", "--checkpoint-interval-sec", "600",
+    "--milestone-async-eval-cmd",
+    "python3 scripts/panmodal_arena/eval_flagship_milestone.py request --checkpoint-path {ckpt_path} --output-dir {output_dir} --milestones-dir {milestones_dir} --run-id {run_id} --track {track} --milestone-stem {milestone_stem} --realized-tokens {realized_tokens} --global-step {global_step}"
+  ]
+}
