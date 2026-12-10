@@ -69,6 +69,7 @@ from src.infosd.panmodal_arena.dual_track_index import (  # noqa: E402
 )
 from src.infosd.panmodal_arena.megacorpus import (  # noqa: E402
     EXPERIMENTAL_PLDDT_PROVENANCE,
+    SequenceMegacorpusShard,
     StratifiedPanModalMegacorpusSampler,
     Struct3DMegacorpusShard,
     collect_decontamination_shield_fingerprints,
@@ -1232,6 +1233,10 @@ def test_source_cluster_ids_are_counted_per_kind_and_tag_after_dedup(tmp_path: P
         _write(tmp_path / "bad1", [_rec(s[0], None)], "bfd_metaclust", **members)
     with pytest.raises(ValueError, match="no source_cluster_kind"):
         _write(tmp_path / "bad2", [_rec(s[0], 5)], "bfd_metaclust")
+    _write(tmp_path / "plain", [_rec(s[0], None)], "uniref50")
+    # readers see id + 1 (cluster 0 stays distinct from "none") and zeros for a shard without source clusters
+    assert SequenceMegacorpusShard(root / SEQ_BASE_DIRNAME / "bfd_a").source_cluster_ids.tolist() == [6, 6, 8]
+    assert SequenceMegacorpusShard(tmp_path / "plain").source_cluster_ids.tolist() == [0]
 
     ta = build_track_a_zero_leakage_index(root, verify_binary_sha256=True)
     assert ta["source_clusters"] == {"bfd_a3m_entry": {"n_distinct_active": 2, "by_source_tag": {"bfd_metaclust": 2}}}

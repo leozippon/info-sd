@@ -1899,7 +1899,8 @@ def write_sequence_megacorpus_shard(
     Each element of `records` is `(tokens_u8, family_id_u32, seq_hash64_u64)`, optionally followed by the record's
     source cluster id (`int` or `None`). `source_records` states what the source's records are (one of
     `SOURCE_RECORD_KINDS`). Cluster members carry their source's own cluster id, named by `source_cluster_kind`, in
-    `source_cluster_ids.bin` (`uint64`), separate from the Layer-1 `family_id`; every record must then have one.
+    `source_cluster_ids.bin` (`uint64`, stored as id + 1 so that 0 always means "no source cluster"), separate from
+    the Layer-1 `family_id`; every record must then have one.
     """
     assert_safe_storage_mount(shard_dir, min_free_gib=min_free_gib, forbid_root_overlay=forbid_root_overlay)
     if source_records is not None and source_records not in SOURCE_RECORD_KINDS:
@@ -1947,7 +1948,7 @@ def write_sequence_megacorpus_shard(
         source_meta: dict[str, Any] = {} if source_records is None else {"source_records": source_records}
         cluster_files: dict[str, Any] = {}
         if source_cluster_kind is not None:
-            cluster_ids = np.fromiter((int(r[3]) for r in records), dtype=np.uint64, count=n_seq)
+            cluster_ids = np.fromiter((int(r[3]) + 1 for r in records), dtype=np.uint64, count=n_seq)
             cluster_files["source_cluster_ids"] = _write_raw_bin(tmp_dir / "source_cluster_ids.bin", cluster_ids)
             source_meta["source_cluster_kind"] = str(source_cluster_kind)
             source_meta["n_source_clusters"] = int(np.unique(cluster_ids).size)
@@ -2137,7 +2138,10 @@ def verify_sealed_shard_dir(shard_dir: Path, *, check_file_hashes: bool = False)
 
 
 class SequenceMegacorpusShard:
-    """Zero-copy read-only `np.memmap` view over a single `seq_shards/<shard_id>/` directory."""
+    """Zero-copy read-only `np.memmap` view over a single `seq_shards/<shard_id>/` directory.
+
+    `source_cluster_ids` holds each sequence's source cluster id + 1, and zeros when the shard has none.
+    """
 
     def __init__(self, shard_dir: Path) -> None:
         self.shard_dir = Path(shard_dir)
@@ -2165,6 +2169,11 @@ class SequenceMegacorpusShard:
             np.memmap(self.shard_dir / "seq_hash64.bin", dtype=np.uint64, mode="r", shape=(self.n_sequences,))
             if self.n_sequences > 0
             else np.zeros((0,), dtype=np.uint64)
+        )
+        self.source_cluster_ids: np.ndarray = (
+            np.memmap(self.shard_dir / "source_cluster_ids.bin", dtype=np.uint64, mode="r", shape=(self.n_sequences,))
+            if manifest.get("source_cluster_kind") is not None and self.n_sequences > 0
+            else np.zeros((self.n_sequences,), dtype=np.uint64)
         )
 
 
