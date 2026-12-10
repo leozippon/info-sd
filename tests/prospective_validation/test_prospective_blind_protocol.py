@@ -514,37 +514,41 @@ P_TOTAL_B = (999_166, 1_500_786, 1_999_296, 3_999_294, 8_000_118, 20_000_172, 49
 
 
 def _shift(ref_means: list[float], means: list[float]) -> dict[str, Any]:
-    return estimate_horizontal_log_shift(P_TOTAL_A, ref_means, P_TOTAL_B, means)
+    return estimate_horizontal_log_shift(
+        P_TOTAL_A, ref_means, P_TOTAL_B, means, ref_n_seeds=[3] * len(P_TOTAL_A), n_seeds=[3] * len(P_TOTAL_B)
+    )
 
 
-def test_horizontal_log_shift_recovers_planted_shifts_without_extrapolating() -> None:
+def test_horizontal_log_shift_recovers_planted_shifts_with_every_tier_in_the_fit() -> None:
     def log_linear(p_val: float) -> float:
         return 0.17 + 0.0167 * math.log(p_val)
 
-    def knee(p_val: float) -> float:
-        return 1.0 - math.exp(-p_val / 8.0e6)
+    def saturating(p_val: float) -> float:
+        return 0.5 * (1.0 - math.exp(-((p_val / 2.0e7) ** 0.4)))
 
-    for curve, tol in ((log_linear, 1.0e-4), (knee, 0.05)):
+    unresolved = {"status": "unresolved", "delta_hat": None, "residual_mean_square": None, "n_tiers_inside_reference_range": None, "curve_slope_per_ln_P": None}
+    for curve, tol in ((log_linear, 2.0e-4), (saturating, 5.0e-3)):
         ref = [curve(p) for p in P_TOTAL_A]
-        for delta in (math.log(3.0), -math.log(2.0)):
+        for delta in (math.log(3.0), math.log(1.8), -math.log(2.0)):
             res = _shift(ref, [curve(p * math.exp(delta)) for p in P_TOTAL_B])
             assert res["status"] == "resolved" and abs(res["delta_hat"] - delta) < tol, (curve.__name__, delta, res)
-        # Shift ln 3 moves Config B's two largest tiers beyond Config A's range; the others carry the fit
-        assert _shift(ref, [curve(3.0 * p) for p in P_TOTAL_B])["n_tiers"] == 6
+        # Shift ln 3 moves Config B's two largest tiers beyond Config A's range; they stay in the fit
+        assert _shift(ref, [curve(3.0 * p) for p in P_TOTAL_B])["n_tiers_inside_reference_range"] == 6
         # Negative case: the same curve at the same parameter counts is no shift
         same = _shift(ref, [curve(p) for p in P_TOTAL_B])
         assert same["status"] == "resolved" and abs(same["delta_hat"]) < tol
-
-        # No extrapolation: a shift beyond the admissible range is unresolved, at either end
+        # A shift beyond the admissible range is reported as unresolved at either end, never as the bound
         for delta in (-math.log(6.0), math.log(12.0)):
-            far = _shift(ref, [curve(p * math.exp(delta)) for p in P_TOTAL_B])
-            assert far == {
-                "status": "unresolved",
-                "reason": "minimum_at_end_of_admissible_shifts",
-                "delta_hat": None,
-                "mean_squared_residual": None,
-                "n_tiers": None,
-            }
+            assert _shift(ref, [curve(p * math.exp(delta)) for p in P_TOTAL_B]) == {**unresolved, "reason": "minimum_at_end_of_admissible_shifts"}
+    assert math.isclose(_shift(ref, ref)["curve_slope_per_ln_P"], 0.0636, abs_tol=1.0e-3)  # mean slope of `saturating`
+
+    # Limit of the smooth curve: a knee that is flat above 50M is not a cubic in ln P. The shift is then
+    # underestimated, and the residual of the fit shows it
+    def sharp_knee(p_val: float) -> float:
+        return 1.0 - math.exp(-p_val / 8.0e6)
+
+    sharp = _shift([sharp_knee(p) for p in P_TOTAL_A], [sharp_knee(1.8 * p) for p in P_TOTAL_B])
+    assert 0.03 < math.log(1.8) - sharp["delta_hat"] < 0.1 and sharp["residual_mean_square"] > 1.0e-3
 
     # Admissible shifts keep five Config B tiers inside Config A's range: 4m must not fall below A's 1m tier
     lo, hi = admissible_log_shift_range(P_TOTAL_A, P_TOTAL_B)
@@ -552,36 +556,53 @@ def test_horizontal_log_shift_recovers_planted_shifts_without_extrapolating() ->
     assert hi == dsm.SUPPLY_SHIFT_SEARCH_LOG_RANGE == math.log(8.0)
     # Minimum-tier rule: four tiers can never locate a shift, and one reference tier is no curve
     ref = [log_linear(p) for p in P_TOTAL_A]
-    few = estimate_horizontal_log_shift(P_TOTAL_A, ref, P_TOTAL_B[2:6], [log_linear(p) for p in P_TOTAL_B[2:6]])
-    assert few["status"] == "unresolved" and few["reason"] == "fewer_than_min_tiers_inside_reference_range"
+    few = estimate_horizontal_log_shift(
+        P_TOTAL_A, ref, P_TOTAL_B[2:6], [log_linear(p) for p in P_TOTAL_B[2:6]], ref_n_seeds=[3] * 8, n_seeds=[3] * 4
+    )
+    assert few == {**unresolved, "reason": "fewer_than_min_tiers_inside_reference_range"}
     assert admissible_log_shift_range(P_TOTAL_A, P_TOTAL_B[2:6]) is None
-    assert estimate_horizontal_log_shift(P_TOTAL_A[:1], ref[:1], P_TOTAL_B, ref)["reason"] == "fewer_than_two_reference_tiers"
-
-    # The reference curve is the isotonic fit: a dip in Config A's means is pooled before interpolation
-    dipped = [log_linear(p) for p in P_TOTAL_A]
-    dipped[3], dipped[4] = dipped[4], dipped[3]
-    pooled = isotonic_non_decreasing(dipped)
-    assert pooled[3] == pooled[4]
-    on_pooled = _shift(dipped, [float(np.interp(math.log(2.0 * p), np.log(P_TOTAL_A), pooled)) for p in P_TOTAL_B[:7]] + [0.0])
-    assert abs(on_pooled["delta_hat"] - math.log(2.0)) < 1.0e-4 and on_pooled["mean_squared_residual"] < 1.0e-12
+    one_tier = estimate_horizontal_log_shift(P_TOTAL_A[:1], ref[:1], P_TOTAL_B, ref, ref_n_seeds=[3], n_seeds=[3] * 8)
+    assert one_tier["reason"] == "fewer_than_two_reference_tiers"
 
     # Bootstrap: both curves are drawn from their own pooled seed noise; a curve without a replicated cell has none
-    def cells(p_tiers: tuple[int, ...], factor: float, spread: tuple[float, ...]) -> list[dict[str, Any]]:
+    spread = (-0.004, 0.0, 0.004)
+
+    def cells(p_tiers: tuple[int, ...], factor: float, outlier: float | None = None) -> list[dict[str, Any]]:
+        """Three seeds per tier around `log_linear(factor * P)`; with `outlier`, the largest tier has one seed
+        displaced by it."""
+        seeds = [spread] * (len(p_tiers) - 1) + [spread if outlier is None else (outlier,)]
         return [
-            {"P_total": float(p), "delta_h_shared_cal": [0.0] * len(spread), "delta_h_family": [log_linear(factor * p) + s for s in spread]}
-            for p in p_tiers
+            {"P_total": float(p), "delta_h_shared_cal": [0.0] * len(s), "delta_h_family": [log_linear(factor * p) + e for e in s]}
+            for p, s in zip(p_tiers, seeds)
         ]
 
     rng = np.random.default_rng(0)
-    spread = (-0.002, 0.0, 0.002)
-    noisy = bootstrap_horizontal_log_shift(cells(P_TOTAL_A, 1.0, spread), cells(P_TOTAL_B, 2.0, spread), n_draws=40, rng=rng)
+    noisy = bootstrap_horizontal_log_shift(cells(P_TOTAL_A, 1.0), cells(P_TOTAL_B, 2.0), n_draws=40, rng=rng)
     assert np.isfinite(noisy).all() and noisy.std() > 0.0 and abs(float(np.median(noisy)) - math.log(2.0)) < 0.1
-    assert bootstrap_horizontal_log_shift(cells(P_TOTAL_A, 1.0, spread), cells(P_TOTAL_B, 2.0, (0.0,)), n_draws=3, rng=rng) is None
+    single_seeds = [{**c, "delta_h_shared_cal": c["delta_h_shared_cal"][:1], "delta_h_family": c["delta_h_family"][1:2]} for c in cells(P_TOTAL_B, 2.0)]
+    assert bootstrap_horizontal_log_shift(cells(P_TOTAL_A, 1.0), single_seeds, n_draws=3, rng=rng) is None
     # A single-seed tier takes the curve's pooled seed noise: its mean is sqrt(3) times as uncertain as a three-seed tier's
     mixed = [np.asarray([0.0]), *(np.asarray(spread) for _ in range(7))]
-    assert dsm._curve_seed_sd(mixed) == {"sd": 0.002, "df": 14}
+    assert dsm._curve_seed_sd(mixed) == {"sd": 0.004, "df": 14}
     sd_by_tier = dsm._tier_mean_draws(mixed, n_draws=20_000, rng=rng).std(axis=0)
     assert abs(sd_by_tier[0] / sd_by_tier[1:].mean() - math.sqrt(3.0)) < 0.05
+
+    # One outlying end tier (a single seed 0.015 below its curve, on one tier grid shared by both curves) moves
+    # the estimate by that run's weight in the fit and no further: nothing pins it, with or without a shift
+    shared = P_TOTAL_A[:7]
+    admissible = admissible_log_shift_range(shared, shared)
+    for delta, displaced in ((0.0, 0.051), (math.log(1.8), 0.071)):
+        for outlier, moved in ((None, 0.0), (-0.015, displaced)):
+            ref_cells, shifted_cells = cells(shared, 1.0, outlier), cells(shared, math.exp(delta))
+            (ref_p, ref_vals), (p, vals) = dsm._curve_of_cells(ref_cells), dsm._curve_of_cells(shifted_cells)
+            point = estimate_horizontal_log_shift(
+                ref_p, [v.mean() for v in ref_vals], p, [v.mean() for v in vals], ref_n_seeds=[v.size for v in ref_vals], n_seeds=[v.size for v in vals]
+            )
+            assert abs(point["delta_hat"] - delta - moved) < 5.0e-3, (delta, outlier, point)
+            draws = bootstrap_horizontal_log_shift(ref_cells, shifted_cells, n_draws=400, rng=rng)
+            lo, hi = np.quantile(draws, [0.025, 0.975])
+            assert admissible[0] < lo < delta < hi < admissible[1] and hi - lo > 0.25, (delta, outlier, lo, hi)
+            assert np.mean(np.abs(draws - np.median(draws)) < 1.0e-3) < 0.05  # no atom in the draws
 
 
 def test_pooled_seed_noise_bootstrap_covers_at_its_nominal_level_with_three_seeds() -> None:
@@ -590,10 +611,11 @@ def test_pooled_seed_noise_bootstrap_covers_at_its_nominal_level_with_three_seed
 
     The same simulation with 4,000 replicates of 1,000 draws (shift: 1,000 replicates of 500 draws) gave, with
     equal Gaussian seed noise at every tier, 0.956 for a tier offset, 0.951 for the mean offset, 0.961 for the
-    trend and 0.959 for the shift; resampling the three seeds of each cell, the method this one replaced, gave
-    0.80, 0.88, 0.88 and 0.89. With the per-tier seed noise of the registered demand cells the pooled method
-    gave 0.94, 0.95 and 0.95 for the mean offset, the trend and the shift (resampling: 0.86, 0.87, 0.87), and
-    for the offset of one tier between 0.75 at the noisiest tier and 1.00 at the quietest.
+    trend and 0.952 for the shift; resampling the three seeds of each cell, the method this one replaced, gave
+    0.80, 0.88, 0.88 and 0.87. With the per-tier seed noise of the registered demand cells the pooled method
+    gave 0.94, 0.95 and 0.94 for the mean offset, the trend and the shift (resampling: 0.86, 0.87, 0.86), and
+    for the offset of one tier between 0.75 at the noisiest tier and 1.00 at the quietest. The shift estimate
+    itself is unbiased there (mean error -0.002 at a standard deviation of 0.09).
     """
     slope, delta = 0.0172, 0.5
     log_p = np.log(np.asarray(P_TOTAL_A, dtype=np.float64))
@@ -632,14 +654,19 @@ def test_pooled_seed_noise_bootstrap_covers_at_its_nominal_level_with_three_seed
     def as_cells(values: np.ndarray) -> list[dict[str, Any]]:
         return [{"P_total": float(p), "delta_h_shared_cal": [0.0] * 3, "delta_h_family": v.tolist()} for p, v in zip(P_TOTAL_A, values)]
 
-    n_replicates, hits = 120, 0
+    n_replicates, hits, errors = 120, 0, []
     for _ in range(n_replicates):
         a, b = curves(equal_sd)
+        estimate = estimate_horizontal_log_shift(
+            P_TOTAL_A, a.mean(axis=1), P_TOTAL_A, b.mean(axis=1), ref_n_seeds=[3] * log_p.size, n_seeds=[3] * log_p.size
+        )
+        errors.append(estimate["delta_hat"] - delta)
         draws = bootstrap_horizontal_log_shift(as_cells(a), as_cells(b), n_draws=120, rng=rng)
         assert np.isfinite(draws).all()
         lo, hi = np.quantile(draws, [0.025, 0.975])
         hits += bool(lo <= delta <= hi)
     assert hits / n_replicates >= 0.92, hits / n_replicates
+    assert abs(float(np.mean(errors))) < 0.03, np.mean(errors)  # three standard errors of the mean error
 
 
 SUPPLY_GRID = supply_trajectory_epoch_grid(SUPPLY_E_MAX, 32)
@@ -834,7 +861,8 @@ def test_supply_collapse_queue_and_direct_measurement_end_to_end(tmp_path: Path)
     assert (runs_b["n_present"], len(runs_b["missing"]), len(runs_b["receipts"])) == (10, 14, 10)
     assert runs_b["missing"][0] == {"scale_id": "20m", "seed": SEEDS[1], "run_id": f"supply_collapse_config_b_m1024_20m_seed{SEEDS[1]}"}
     assert interim["natural_runs"][CONFIG_A_ID]["n_present"] == 24 and interim["natural_runs"][CONFIG_A_ID]["missing"] == []
-    assert shift["status"] == "resolved" and abs(shift["delta_hat"] - math.log(ratio)) < 0.05
+    # The planted curve is flat above 50M, which the cubic shared curve reads as a slightly smaller shift
+    assert shift["status"] == "resolved" and -0.1 < shift["delta_hat"] - math.log(ratio) < 0.0
     # Interval: each curve's seed noise is pooled over its replicated cells (Config B: its two tiers with two seeds)
     boot = shift["bootstrap"]
     assert boot["method"] == dsm.POOLED_SCALE_BOOTSTRAP_NOTE and (boot["n_draws"], boot["n_unresolved_draws"]) == (200, 0)
@@ -849,7 +877,7 @@ def test_supply_collapse_queue_and_direct_measurement_end_to_end(tmp_path: Path)
         assert phrase in interim["reading"], interim["reading"]
     # With one seed in every Config B tier there is a point estimate and no interval
     first_seed = measure("first_seed", [cal_a, cal_b_running], config_b_runs("first_seed", ratio, q_doc["specs"][:8]))
-    assert abs(first_seed["shift"]["delta_hat"] - math.log(ratio)) < 0.05 and first_seed["shift"]["interval95"] is None
+    assert abs(first_seed["shift"]["delta_hat"] - math.log(ratio)) < 0.1 and first_seed["shift"]["interval95"] is None
     assert first_seed["shift"]["bootstrap"]["seed_sd_by_config"][CONFIG_B_ID] == {"sd": None, "df": 0}
     assert first_seed["shift"]["bootstrap"]["n_unresolved_draws"] is None
     assert first_seed["shift"]["interval_covers"] == {"delta_pred": None, "delta_null": None}
@@ -865,7 +893,7 @@ def test_supply_collapse_queue_and_direct_measurement_end_to_end(tmp_path: Path)
     assert bare["collapse"]["rmsd_against_c_j_P"] is None and bare["collapse"]["rmsd_against_P"] > 0.0
     assert bare["reading"].startswith("No prediction yet: no trajectory epoch is reached by both calibrations.")
     d_hat, (lo, hi) = bare["shift"]["delta_hat"], bare["shift"]["interval95"]
-    assert lo <= d_hat <= hi and abs(d_hat - math.log(ratio)) < 0.05
+    assert lo <= d_hat <= hi and abs(d_hat - math.log(ratio)) < 0.1
     assert bare["delta_hat_minus_delta_null"] == {"value": d_hat, "interval95": [lo, hi]}
     assert bare["natural_runs"][CONFIG_B_ID]["missing"] == []
 
@@ -884,9 +912,13 @@ def test_supply_collapse_queue_and_direct_measurement_end_to_end(tmp_path: Path)
     assert "The interval covers the prediction and excludes the null delta = 0." in held["reading"]
     assert held["collapse"]["c_epoch"] == SUPPLY_E_MAX and held["collapse"]["rmsd_against_c_j_P"] < 0.2 * held["collapse"]["rmsd_against_P"]
     offset = held["vertical_offset_equivalent"]
-    assert offset["reference_slope_bits_per_res_per_ln_P"] > 0.0 and offset["note"] == dsm.SUPPLY_OFFSET_ALIASING_NOTE
-    assert math.isclose(offset["offset_bits_per_res"], offset["reference_slope_bits_per_res_per_ln_P"] * d_hat)
+    assert held["shift"]["curve_slope_per_ln_P"] > 0.0 and offset["note"] == dsm.SUPPLY_OFFSET_ALIASING_NOTE
+    assert math.isclose(offset["offset_bits_per_res"], held["shift"]["curve_slope_per_ln_P"] * d_hat)
     assert f"A uniform vertical offset of {offset['offset_bits_per_res']:+.4f} bits/res" in held["reading"]
+    # The planted knee is not a cubic: the fit's residual is far above the seed variance, and the reading says so
+    scatter = held["shift"]["residual_to_seed_variance"]
+    assert scatter > 10.0 and held["shift"]["n_tiers_inside_reference_range"] == 7
+    assert f"scatter about the fitted curve with {scatter:.1f} times the seed variance" in held["reading"]
 
     # A prediction the data contradict is stated, not gated: neither covered ...
     missed = final_reading("missed", hi + 0.5, full)

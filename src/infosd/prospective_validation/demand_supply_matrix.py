@@ -309,11 +309,13 @@ SUPPLY_CALIBRATION_SCALE_ID: str = "8m"
 SUPPLY_CALIBRATION_EPOCHS: int = 8000
 SUPPLY_POOL_TOKENS_PER_PARAM: float = 0.80
 SUPPLY_LR_SCHEDULE: str = "wsd"
-# Horizontal log-shift statistic: search range, grid, local refinement and the minimum number of tiers whose
-# shifted abscissa must lie inside the reference curve's range.
+# Horizontal log-shift statistic: degree of the polynomial in ln P shared by the two curves, and the candidate
+# shifts (search range, grid, local refinement, and the minimum number of tiers whose shifted abscissa must lie
+# inside the reference curve's range).
+SUPPLY_SHIFT_CURVE_DEGREE: int = 3
 SUPPLY_SHIFT_SEARCH_LOG_RANGE: float = math.log(8.0)
-SUPPLY_SHIFT_GRID_STEP: float = 1.0e-3
-SUPPLY_SHIFT_REFINEMENT_STEP: float = 1.0e-5
+SUPPLY_SHIFT_GRID_STEP: float = 1.0e-2
+SUPPLY_SHIFT_REFINEMENT_STEP: float = 1.0e-4
 SUPPLY_SHIFT_MIN_TIERS: int = 5
 
 EXPERIMENT_DEMAND_MATRIX: str = "demand_diversity_matrix"
@@ -5857,42 +5859,42 @@ def evaluate_demand_blind(
     return receipt
 
 
-def _supply_shift_grid() -> np.ndarray:
+def _admissible_shifts(ref_log_p: np.ndarray, log_p: np.ndarray) -> np.ndarray:
+    """Candidate shifts: the grid over `[-ln 8, ln 8]`, kept where at least `SUPPLY_SHIFT_MIN_TIERS` shifted
+    abscissae `ln P_t + delta` lie inside the reference range (a contiguous stretch of the grid)."""
     n_half = int(math.ceil(SUPPLY_SHIFT_SEARCH_LOG_RANGE / SUPPLY_SHIFT_GRID_STEP))
-    return np.linspace(-SUPPLY_SHIFT_SEARCH_LOG_RANGE, SUPPLY_SHIFT_SEARCH_LOG_RANGE, 2 * n_half + 1)
-
-
-def _shifted_tiers_inside(
-    shifts: np.ndarray, ref_log_p: np.ndarray, log_p: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Shifted abscissae `ln P_t + delta` as `[n_shifts, n_tiers]`, and which lie inside the reference range."""
-    x = log_p[None, :] + shifts[:, None]
-    return x, (x >= ref_log_p[0]) & (x <= ref_log_p[-1])
+    grid = np.linspace(-SUPPLY_SHIFT_SEARCH_LOG_RANGE, SUPPLY_SHIFT_SEARCH_LOG_RANGE, 2 * n_half + 1)
+    shifted = log_p[None, :] + grid[:, None]
+    n_inside = ((shifted >= ref_log_p[0]) & (shifted <= ref_log_p[-1])).sum(axis=1)
+    return grid[n_inside >= SUPPLY_SHIFT_MIN_TIERS]
 
 
 def admissible_log_shift_range(ref_p_tiers: Sequence[float], p_tiers: Sequence[float]) -> list[float] | None:
-    """Smallest and largest grid shift keeping `SUPPLY_SHIFT_MIN_TIERS` tiers inside the reference range."""
-    grid = _supply_shift_grid()
-    _, inside = _shifted_tiers_inside(
-        grid, np.log(np.asarray(ref_p_tiers, dtype=np.float64)), np.log(np.asarray(p_tiers, dtype=np.float64))
-    )
-    ok = grid[inside.sum(axis=1) >= SUPPLY_SHIFT_MIN_TIERS]
+    """Smallest and largest candidate shift (`_admissible_shifts`); `None` when no shift is admissible."""
+    ok = _admissible_shifts(np.log(np.asarray(ref_p_tiers, dtype=np.float64)), np.log(np.asarray(p_tiers, dtype=np.float64)))
     return [float(ok.min()), float(ok.max())] if ok.size else None
 
 
-def _shift_objective(
+def _shared_curve_fits(
     shifts: np.ndarray,
-    ref_log_p: np.ndarray,
-    ref_isotonic: np.ndarray,
-    log_p: np.ndarray,
+    ref_x: np.ndarray,
+    ref_means: np.ndarray,
+    ref_n_seeds: np.ndarray,
+    x: np.ndarray,
     tier_means: np.ndarray,
+    n_seeds: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Per shift: mean squared residual `ybar_t - g_ref(ln P_t + delta)` over the tiers inside the reference
-    range (`inf` when fewer than `SUPPLY_SHIFT_MIN_TIERS` are), and the number of those tiers."""
-    x, inside = _shifted_tiers_inside(shifts, ref_log_p, log_p)
-    n_inside = inside.sum(axis=1)
-    sq = np.where(inside, (tier_means[None, :] - np.interp(x, ref_log_p, ref_isotonic)) ** 2, 0.0)
-    return np.where(n_inside >= SUPPLY_SHIFT_MIN_TIERS, sq.sum(axis=1) / np.maximum(n_inside, 1), np.inf), n_inside
+    """Per candidate shift, the least-squares polynomial of degree `SUPPLY_SHIFT_CURVE_DEGREE` through every
+    run of both curves (tier means weighted by their seed counts), the second curve read at `x + delta`:
+    coefficients `[n_shifts, degree + 1]` in ascending powers of the abscissa, and the residual sum of squares
+    over runs. Every tier of both curves enters the fit at every shift."""
+    abscissa = np.concatenate([np.broadcast_to(ref_x, (shifts.size, ref_x.size)), x[None, :] + shifts[:, None]], axis=1)
+    design = abscissa[:, :, None] ** np.arange(SUPPLY_SHIFT_CURVE_DEGREE + 1)
+    values, weights = np.concatenate([ref_means, tier_means]), np.concatenate([ref_n_seeds, n_seeds])
+    weighted = (design * weights[None, :, None]).transpose(0, 2, 1)
+    coef = np.linalg.solve(weighted @ design, weighted @ values[:, None])[:, :, 0]
+    residual = values[None, :] - (design @ coef[:, :, None])[:, :, 0]
+    return coef, (weights[None, :] * residual**2).sum(axis=1)
 
 
 def estimate_horizontal_log_shift(
@@ -5900,43 +5902,69 @@ def estimate_horizontal_log_shift(
     ref_tier_means: Sequence[float],
     p_tiers: Sequence[float],
     tier_means: Sequence[float],
+    *,
+    ref_n_seeds: Sequence[int],
+    n_seeds: Sequence[int],
 ) -> dict[str, Any]:
-    """Horizontal log-shift `delta_hat` of a capacity curve against a reference curve, `y(P) = g_ref(P e^delta)`.
+    """Horizontal log-shift `delta_hat` of a capacity curve against a reference curve, `y(P) = y_ref(P e^delta)`.
 
-    `g_ref` is the isotonic non-decreasing fit of `ref_tier_means`, linear in `ln P` between reference tiers
-    and undefined outside them. `delta_hat` minimizes the mean squared residual over the tiers whose shifted
-    abscissa lies inside the reference range, among the shifts in `[-ln 8, ln 8]` with at least
-    `SUPPLY_SHIFT_MIN_TIERS` such tiers (grid search, then a local refinement around the grid minimum); no
-    vertical offset is fitted. Unresolved (never extrapolated) when the reference curve has fewer than two
-    tiers, no shift is admissible or the minimum lies at an end of the admissible shifts.
+    Both curves are taken as one smooth curve in `ln P`, a polynomial of degree `SUPPLY_SHIFT_CURVE_DEGREE`,
+    the second read at `ln P + delta`. For every candidate shift the polynomial is fitted by least squares to
+    all runs of both curves (`_shared_curve_fits`), and `delta_hat` minimizes the residual sum of squares
+    (grid search, then a local refinement around the grid minimum). Every tier enters at every candidate, so
+    the estimate cannot choose which tiers to compare; no vertical offset is fitted. The candidates are the
+    shifts in `[-ln 8, ln 8]` that keep at least `SUPPLY_SHIFT_MIN_TIERS` shifted tiers inside the reference
+    curve's range (`_admissible_shifts`), which bounds how far the two curves may be pulled apart.
+    Unresolved when the reference curve has fewer than two tiers, no shift is admissible or the minimum lies
+    at an end of the admissible shifts.
+
+    A resolved result also gives the residual mean square of the fit (per run, over the tiers of both curves
+    minus the `degree + 2` fitted parameters; compare with the seed variance), the number of shifted tiers
+    inside the reference range and the mean slope of the fitted curve per unit `ln P` over the shifted tiers.
     """
     ref_log_p = np.log(np.asarray(ref_p_tiers, dtype=np.float64))
     log_p = np.log(np.asarray(p_tiers, dtype=np.float64))
     if np.any(np.diff(ref_log_p) <= 0.0) or np.any(np.diff(log_p) <= 0.0):
         raise ValueError("Capacity tiers of both curves must be strictly increasing")
-    unresolved = {"status": "unresolved", "delta_hat": None, "mean_squared_residual": None, "n_tiers": None}
+    unresolved = {
+        "status": "unresolved",
+        "delta_hat": None,
+        "residual_mean_square": None,
+        "n_tiers_inside_reference_range": None,
+        "curve_slope_per_ln_P": None,
+    }
     if ref_log_p.size < 2:
         return {**unresolved, "reason": "fewer_than_two_reference_tiers"}
-    ref_iso = isotonic_non_decreasing(ref_tier_means)
-    y = np.asarray(tier_means, dtype=np.float64)
-    grid = _supply_shift_grid()
-    mse, _ = _shift_objective(grid, ref_log_p, ref_iso, log_p, y)
-    admissible = np.isfinite(mse)
-    if not admissible.any():
+    candidates = _admissible_shifts(ref_log_p, log_p)
+    if candidates.size == 0:
         return {**unresolved, "reason": "fewer_than_min_tiers_inside_reference_range"}
-    i = int(np.argmin(mse))
-    if i == 0 or i == grid.size - 1 or not (admissible[i - 1] and admissible[i + 1]):
+    center = float(ref_log_p.mean())
+    curves = (
+        ref_log_p - center,
+        np.asarray(ref_tier_means, dtype=np.float64),
+        np.asarray(ref_n_seeds, dtype=np.float64),
+        log_p - center,
+        np.asarray(tier_means, dtype=np.float64),
+        np.asarray(n_seeds, dtype=np.float64),
+    )
+    _, rss = _shared_curve_fits(candidates, *curves)
+    i = int(np.argmin(rss))
+    if i == 0 or i == candidates.size - 1:
         return {**unresolved, "reason": "minimum_at_end_of_admissible_shifts"}
-    n_fine = int(round((grid[i + 1] - grid[i - 1]) / SUPPLY_SHIFT_REFINEMENT_STEP))
-    fine = np.linspace(grid[i - 1], grid[i + 1], n_fine + 1)
-    mse_fine, n_fine_tiers = _shift_objective(fine, ref_log_p, ref_iso, log_p, y)
-    j = int(np.argmin(mse_fine))
+    n_fine = int(round((candidates[i + 1] - candidates[i - 1]) / SUPPLY_SHIFT_REFINEMENT_STEP))
+    fine = np.linspace(candidates[i - 1], candidates[i + 1], n_fine + 1)
+    coef, rss_fine = _shared_curve_fits(fine, *curves)
+    j = int(np.argmin(rss_fine))
+    shifted = log_p + fine[j]
+    ends = np.asarray([shifted[0], shifted[-1]]) - center
+    g_lo, g_hi = np.polynomial.polynomial.polyval(ends, coef[j])
     return {
         "status": "resolved",
         "reason": None,
         "delta_hat": float(fine[j]),
-        "mean_squared_residual": float(mse_fine[j]),
-        "n_tiers": int(n_fine_tiers[j]),
+        "residual_mean_square": float(rss_fine[j] / (ref_log_p.size + log_p.size - SUPPLY_SHIFT_CURVE_DEGREE - 2)),
+        "n_tiers_inside_reference_range": int(((shifted >= ref_log_p[0]) & (shifted <= ref_log_p[-1])).sum()),
+        "curve_slope_per_ln_P": float((g_hi - g_lo) / (ends[1] - ends[0])),
     }
 
 
@@ -5979,15 +6007,32 @@ def _tier_mean_draws(cell_values: Sequence[np.ndarray], *, n_draws: int, rng: np
 
 
 def _log_shift_draws(
-    ref_p_tiers: Sequence[float], ref_draws: np.ndarray, p_tiers: Sequence[float], draws: np.ndarray
+    ref_p_tiers: Sequence[float],
+    ref_draws: np.ndarray,
+    ref_n_seeds: Sequence[int],
+    p_tiers: Sequence[float],
+    draws: np.ndarray,
+    n_seeds: Sequence[int],
 ) -> np.ndarray:
     """`delta_hat` of every joint draw of the two curves' tier means; `nan` for unresolved draws."""
     out = np.full(ref_draws.shape[0], np.nan)
     for b, (ref_means, means) in enumerate(zip(ref_draws, draws)):
-        res = estimate_horizontal_log_shift(ref_p_tiers, ref_means, p_tiers, means)
+        res = estimate_horizontal_log_shift(ref_p_tiers, ref_means, p_tiers, means, ref_n_seeds=ref_n_seeds, n_seeds=n_seeds)
         if res["status"] == "resolved":
             out[b] = float(res["delta_hat"])
     return out
+
+
+def _residual_to_seed_variance(shift: Mapping[str, Any], *curves: Sequence[np.ndarray]) -> float | None:
+    """Residual mean square of a resolved shared-curve fit over the within-cell seed variance pooled over the
+    curves: about 1 when the tier means follow one smooth curve up to seed noise, larger when tiers deviate
+    from any smooth curve by more than that, which the bootstrap intervals (seed noise only) do not carry."""
+    seed = [_curve_seed_sd(cell_values) for cell_values in curves]
+    df = sum(s["df"] for s in seed)
+    sum_sq = sum(s["sd"] ** 2 * s["df"] for s in seed if s["df"] > 0)
+    if shift["residual_mean_square"] is None or sum_sq <= 0.0:
+        return None
+    return float(shift["residual_mean_square"] * df / sum_sq)
 
 
 def bootstrap_horizontal_log_shift(
@@ -6006,7 +6051,7 @@ def bootstrap_horizontal_log_shift(
     draws = _tier_mean_draws(vals, n_draws=n_draws, rng=rng)
     if ref_draws is None or draws is None:
         return None
-    return _log_shift_draws(ref_p, ref_draws, p, draws)
+    return _log_shift_draws(ref_p, ref_draws, [v.size for v in ref_vals], p, draws, [v.size for v in vals])
 
 
 def _supply_collapse_design(frozen_demand_json: Path | str | None = None) -> dict[str, Any]:
@@ -6208,20 +6253,6 @@ def _supply_collapse_rmsd(
     }
 
 
-def _reference_slope_over_fit(
-    ref_p_tiers: Sequence[float],
-    ref_tier_means: Sequence[float],
-    p_tiers: Sequence[float],
-    delta: float,
-) -> float:
-    """Mean slope of the reference curve `g_ref` per unit `ln P` over the shifted tiers a resolved fit used."""
-    ref_log_p = np.log(np.asarray(ref_p_tiers, dtype=np.float64))
-    x, inside = _shifted_tiers_inside(np.asarray([float(delta)]), ref_log_p, np.log(np.asarray(p_tiers, dtype=np.float64)))
-    lo, hi = float(x[0][inside[0]].min()), float(x[0][inside[0]].max())
-    g_lo, g_hi = np.interp([lo, hi], ref_log_p, isotonic_non_decreasing(ref_tier_means))
-    return float((g_hi - g_lo) / (hi - lo))
-
-
 def _supply_collapse_reading(
     prediction: Mapping[str, Any],
     shift: Mapping[str, Any],
@@ -6259,6 +6290,11 @@ def _supply_collapse_reading(
                 + f" (seed noise pooled over {seed_sd[CONFIG_A_ID]['df']} degrees of freedom for Config A and "
                 f"{seed_sd[CONFIG_B_ID]['df']} for Config B; {boot['n_unresolved_draws']} of {boot['n_draws']} draws unresolved)."
             )
+        if shift["residual_to_seed_variance"] is not None:
+            parts.append(
+                f"The tier means scatter about the fitted curve with {shift['residual_to_seed_variance']:.1f} times "
+                f"the seed variance; the interval carries seed noise only."
+            )
         covers = shift["interval_covers"]
         if covers["delta_null"] is not None:
             named = [name for name, key in (("the prediction", "delta_pred"), ("the null delta = 0", "delta_null")) if covers[key]]
@@ -6285,9 +6321,10 @@ def _supply_collapse_reading(
 
 
 SUPPLY_OFFSET_ALIASING_NOTE: str = (
-    "No vertical offset is fitted. Where the reference curve is close to linear in ln P, a uniform vertical offset "
-    "between the two curves is indistinguishable from a horizontal shift: offset_bits_per_res = delta_hat x the "
-    "mean slope of g_A over the shifted Config B tiers the fit used (Config B above Config A when positive)."
+    "No vertical offset is fitted. Where the curves are close to linear in ln P, a uniform vertical offset "
+    "between them is indistinguishable from a horizontal shift: offset_bits_per_res = delta_hat x "
+    "shift.curve_slope_per_ln_P, the mean slope of the fitted curve over the shifted Config B tiers (Config B "
+    "above Config A when positive)."
 )
 
 
@@ -6354,7 +6391,9 @@ def evaluate_supply_collapse(
     # Measurement: horizontal log-shift of Config B's curve against Config A's
     (p_a, vals_a), (p_b, vals_b) = (_curve_of_cells(runs[cid]["cells"]) for cid in SUPPLY_CONFIG_IDS)
     means_a, means_b = [float(v.mean()) for v in vals_a], [float(v.mean()) for v in vals_b]
-    point = estimate_horizontal_log_shift(p_a, means_a, p_b, means_b)
+    point = estimate_horizontal_log_shift(
+        p_a, means_a, p_b, means_b, ref_n_seeds=[v.size for v in vals_a], n_seeds=[v.size for v in vals_b]
+    )
     draws = bootstrap_horizontal_log_shift(
         runs[CONFIG_A_ID]["cells"],
         runs[CONFIG_B_ID]["cells"],
@@ -6419,11 +6458,10 @@ def evaluate_supply_collapse(
             "method": POOLED_SCALE_BOOTSTRAP_NOTE,
         },
         "admissible_shift_range": admissible_log_shift_range(p_a, p_b) if p_a else None,
+        "residual_to_seed_variance": _residual_to_seed_variance(point, vals_a, vals_b),
     }
-    slope = _reference_slope_over_fit(p_a, means_a, p_b, d_hat) if d_hat is not None else None
     offset = {
-        "reference_slope_bits_per_res_per_ln_P": slope,
-        "offset_bits_per_res": slope * d_hat if slope is not None else None,
+        "offset_bits_per_res": point["curve_slope_per_ln_P"] * d_hat if d_hat is not None else None,
         "note": SUPPLY_OFFSET_ALIASING_NOTE,
     }
     receipt: dict[str, Any] = {
@@ -6736,8 +6774,9 @@ def _common_core_comparison(
         },
     }
 
-    point = estimate_horizontal_log_shift(m_p, m_means, core_p, core_means)
-    draws = _log_shift_draws(m_p, m_draws, core_p, core_draws) if boot is not None else None
+    m_n, core_n = [v.size for v in m_vals], [v.size for v in core_vals]
+    point = estimate_horizontal_log_shift(m_p, m_means, core_p, core_means, ref_n_seeds=m_n, n_seeds=core_n)
+    draws = _log_shift_draws(m_p, m_draws, m_n, core_p, core_draws, core_n) if boot is not None else None
     resolved = draws[np.isfinite(draws)] if draws is not None else np.empty(0)
     d_hat = point["delta_hat"]
     interval = _pi95(resolved) if d_hat is not None else None
@@ -6750,6 +6789,7 @@ def _common_core_comparison(
         "interval95": interval,
         "n_unresolved_draws": int(draws.size - resolved.size) if draws is not None else None,
         "admissible_shift_range": admissible_log_shift_range(m_p, core_p) if len(m_p) >= 2 and core_p else None,
+        "residual_to_seed_variance": _residual_to_seed_variance(point, m_vals, core_vals),
         "predicted_by_law": float(law_delta),
         "interval_covers": {"law": _covers(float(law_delta)), "no_shift": _covers(0.0)},
     }
@@ -6779,6 +6819,11 @@ def _common_core_comparison(
         else:
             reading += f". Horizontal shift unresolved ({point['reason']})"
         reading += f" against {float(law_delta):+.3f} from the K_reuse law and 0 for no capacity shift."
+        if shift["residual_to_seed_variance"] is not None:
+            reading += (
+                f" The tier means scatter about the fitted curve with {shift['residual_to_seed_variance']:.1f} times "
+                f"the seed variance; the shift interval carries seed noise only."
+            )
         if boot is None:
             reading += " No intervals: one of the two curves has no capacity tier with two seeds."
     return {

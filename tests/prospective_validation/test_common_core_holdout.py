@@ -300,6 +300,10 @@ def test_common_core_analysis_separates_a_capacity_shift_from_a_constant_offset(
     lo, hi = shifted["shift"]["interval95"]
     assert abs(shifted["shift"]["delta_hat"] - law_2048) < 0.06 and hi - lo < 0.1
     assert shifted["shift"]["interval_covers"] == {"law": lo <= law_2048 <= hi, "no_shift": False}
+    # Every tier of both curves is in the fit; the knee is not a cubic, which the residual of the fit shows
+    scatter = shifted["shift"]["residual_to_seed_variance"]
+    assert shifted["shift"]["n_tiers_inside_reference_range"] == 7 and scatter > 3.0
+    assert f"scatter about the fitted curve with {scatter:.1f} times the seed variance" in shifted["reading"]
     offsets = [t["offset_bits_per_res"] for t in shifted["tiers"]]
     assert abs(offsets[0] + CURVE_SLOPE * law_2048) < 1.5e-3 and abs(offsets[-1]) < 1.5e-3
     predicted = [t["offset_predicted_by_law"] for t in shifted["tiers"]]
@@ -331,6 +335,7 @@ def test_common_core_analysis_separates_a_capacity_shift_from_a_constant_offset(
     assert [t["scale_id"] for t in partial["tiers"]] == ["8m", "20m", "50m", "125m"]
     assert abs(partial["mean_offset"]["offset_bits_per_res"] + 0.01) < 1.0e-3
     assert partial["shift"]["status"] == "unresolved" and partial["shift"]["interval95"] is None
+    assert partial["shift"]["delta_hat"] is None and partial["shift"]["residual_to_seed_variance"] is None
     assert partial["seed_sd"]["m"] == {"sd": None, "df": 0} and partial["seed_sd"]["common_core_m"]["df"] == 16
     assert partial["mean_offset"]["interval95"] is None and partial["offset_trend"]["interval95"] is None
     assert all(t["interval95"] is None for t in partial["tiers"])
