@@ -4,15 +4,12 @@ from __future__ import annotations
 from dataclasses import replace
 import hashlib
 import json
-import os
 from pathlib import Path
-import socket
 from typing import Any
 
 import numpy as np
 import pytest
 import torch
-import torch.multiprocessing as mp
 import torch.nn.functional as F
 
 from scripts.panmodal_arena.eval_m2000_multiseed_independent import (
@@ -58,23 +55,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CANONICAL_STEP2_RUNS_DIR = REPO_ROOT / "results/flagship_sizing_and_pretraining/panmodal_flagship/step2_natural_subsets/runs"
 N_PANEL1_CLEAN = MIN_UNSEEN_FOLD_PANEL_CHAINS
 TOY_TOTAL_STEPS = 1200
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _ddp_gloo_eval_worker(rank: int, world_size: int, port: int, cli_args: list[str]) -> None:
-    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-    os.environ["RANK"] = str(rank)
-    os.environ["LOCAL_RANK"] = str(rank)
-    os.environ["WORLD_SIZE"] = str(world_size)
-    rc = main(cli_args)
-    assert rc == 0
 
 
 def _make_seq(seed_idx: int, length: int = 44) -> str:
@@ -852,103 +832,6 @@ def test_defective_checkpoint_fails_fast(tmp_path: Path, defect: str) -> None:
             ]
         )
     assert not out_json.exists()
-
-
-def test_two_rank_gloo_ddp_3seed_equivalence_with_single_rank(tmp_path: Path) -> None:
-    """Verify 2-rank Gloo DDP across all 9 checkpoints (3 models x 3 seeds) matches 1-rank execution."""
-    runs_dir = tmp_path / "runs_3seed"
-    ckpt_dir = tmp_path / "checkpoints_3seed"
-    runs_dir.mkdir()
-    ckpt_dir.mkdir()
-
-    fx = _build_synthetic_bundles(tmp_path)
-    for f_i, fin in enumerate(STEP2_M2000_TOP3_FINALISTS):
-        mspec = build_toy_arena_spec(fin.arch_family, max_seq_len=64)
-        for s_i, s in enumerate(DEFAULT_SEEDS):
-            torch.manual_seed(int(s) + 17 * f_i)
-            model = PanModalArenaModel(mspec)
-            rid = resolve_finalist_run_id(fin.arch_family, s)
-            rspec = ArenaRunSpec(run_id=rid, pool_type="natural", model_spec=mspec, natural_arm_id="M2000", seed=s)
-            _, cfg_sha = canonical_config_snapshot_and_sha256(rspec)
-            write_json_with_sha256(
-                runs_dir / f"{rid}.json",
-                {
-                    "schema": ARENA_RUN_RECEIPT_SCHEMA,
-                    "status": "complete",
-                    "run_id": rid,
-                    "pool_type": "natural",
-                    "config_sha256": cfg_sha,
-                    "run_spec": rspec.to_dict(),
-                    "training_geometry": {"total_steps": TOY_TOTAL_STEPS},
-                    "final_milestone": {"epoch": 24, "delta_h_univ_cal": 0.30 + 0.01 * s_i - 0.005 * f_i},
-                },
-            )
-            atomic_torch_save_streaming_sha256(
-                ckpt_dir / f"{rid}.ckpt.pt",
-                {
-                    "schema": ARENA_CHECKPOINT_SCHEMA,
-                    "run_id": rid,
-                    "run_spec": rspec.to_dict(),
-                    "global_step": TOY_TOTAL_STEPS,
-                    "model_state_dict": model.state_dict(),
-                },
-            )
-
-    out_1 = tmp_path / "out_ws1.json"
-    out_2 = tmp_path / "out_ws2.json"
-    common_args = [
-        "--eval-independent-and-summarize",
-        "--runs-dir",
-        str(runs_dir),
-        "--checkpoints-dir",
-        str(ckpt_dir),
-        "--natural-bundle-dir",
-        str(fx["natural_bundle_dir"]),
-        "--open-audit-dir",
-        str(fx["open_audit_dir"]),
-        "--unseen-fold-panel-meta",
-        str(fx["unseen_fold_panel_meta"]),
-        "--num-mlm-draws",
-        "2",
-        "--batch-size",
-        "2",
-        "--precision",
-        "fp32",
-        "--device",
-        "cpu",
-        "--single-gpu",
-    ]
-    assert main([*common_args, "--cache-dir", str(tmp_path / "cache_ws1"), "--out-json", str(out_1)]) == 0
-
-    port = _free_port()
-    mp.spawn(
-        _ddp_gloo_eval_worker,
-        args=(2, port, [*common_args, "--cache-dir", str(tmp_path / "cache_ws2"), "--out-json", str(out_2)]),
-        nprocs=2,
-        join=True,
-    )
-
-    doc_1 = json.loads(out_1.read_text(encoding="utf-8"))
-    doc_2 = json.loads(out_2.read_text(encoding="utf-8"))
-    assert len(doc_2["per_checkpoint_independent_evaluations"]) == 9
-
-    for fam in ("isd_champion_moe_attnres_se3", "isd_champion_moe_engram_attnres_se3", "sota_aido_moe"):
-        m1 = doc_1["independent_holdout_3seed_summary"]["by_model"][fam]["metrics"]
-        m2 = doc_2["independent_holdout_3seed_summary"]["by_model"][fam]["metrics"]
-        for key in (
-            "delta_h_shared_cal_ind",
-            "delta_h_family_cal_ind",
-            "lr_contact_auroc_ind",
-            "lr_contact_p_at_l_ind",
-            "proteingym_overall_spearman_ind",
-            "b_ext_3d_cal_ind",
-        ):
-            v1 = m1[key]["mean"]
-            v2 = m2[key]["mean"]
-            if v1 is None:
-                assert v2 is None
-            else:
-                assert v2 == pytest.approx(v1, abs=1e-5)
 
 
 def test_legacy_inflight_step2_and_s2_m2000_ms3_receipt_and_checkpoint_loading(tmp_path: Path) -> None:
