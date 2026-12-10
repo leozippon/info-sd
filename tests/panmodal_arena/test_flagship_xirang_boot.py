@@ -231,6 +231,14 @@ def test_milestone_checkpoint_is_uploaded_once_and_verified_by_digest(tmp_path: 
     assert [r["verified"] for r in log] == [False, True]
 
 
+def test_ingest_sidecar_asks_for_fewer_workers_on_the_node_that_holds_the_checkpoints() -> None:
+    # Node 0 shares its /dev/shm with the run's checkpoints, so it asks for 8 where a peer asks for the full 20
+    assert boot_flagship.ingest_sidecar_args(8, 0) == ("8", "16-95")
+    assert boot_flagship.ingest_sidecar_args(8, 1) == ("20", "16-95")
+    assert boot_flagship.ingest_sidecar_args(8, 6) == ("20", "16-95")
+    assert boot_flagship.ingest_sidecar_args(4, 0) == ("8", "16-47")
+
+
 def test_ingest_sidecar_gets_its_arguments_and_the_telemetry_counts_its_workers(tmp_path: Path) -> None:
     received = tmp_path / "received_args"
 

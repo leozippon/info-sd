@@ -76,6 +76,7 @@ RELAY_PORT = 18779
 # trainer's ranks leave idle on a 96-core training node); the job name is appended as the workers' label
 INGEST_SIDECAR_REL = "scripts/xirang_jobs/megacorpus_ingest_sidecar_boot.sh"
 INGEST_SIDECAR_ARGS_BY_GPUS = {8: ("20", "16-95"), 4: ("8", "16-47")}  # workers and CPU list for a 96/48-core pod
+INGEST_SIDECAR_LEAD_WORKERS = "8"
 INGEST_WORKER_SCRIPT = b"megacorpus_ingest_worker.py"
 INGEST_SIDECAR_FETCH_LIMIT_SEC = 30.0
 INGEST_SIDECAR_RETRY_SEC = 1800.0
@@ -147,6 +148,16 @@ class Hub:
         with urllib.request.urlopen(req, timeout=7200) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"upload of {rel} returned HTTP {resp.status}")
+
+
+def ingest_sidecar_args(gpus_per_node: int, node_rank: int) -> tuple[str, str]:
+    """Worker count and CPU list to ask the ingestion sidecar launcher for on this pod.
+
+    Node 0 keeps the run's rolling and milestone checkpoints in the same `/dev/shm` the sidecar takes its scratch
+    from (about 270 GiB of 480 at flagship size), so it asks for fewer workers than a peer node. The sidecar caps
+    whatever is asked for by its own free-memory rule, which is what holds a peer node to about 18."""
+    workers, cpus = INGEST_SIDECAR_ARGS_BY_GPUS[int(gpus_per_node)]
+    return (INGEST_SIDECAR_LEAD_WORKERS if int(node_rank) == 0 else workers, cpus)
 
 
 def start_ingest_sidecar(hub: Hub, job_name: str, args: tuple[str, str], record_path: Path) -> None:
@@ -796,7 +807,7 @@ def main() -> int:
         return run_milestone_eval(hub, spec)
     node = NodeContext(hub, spec)
     log(f"node {node.node_rank}/{node.nnodes} ({socket.gethostname()}) booting run_dir={node.spec['run_dir']}")
-    sidecar_args = INGEST_SIDECAR_ARGS_BY_GPUS[int(spec.get("gpus_per_node", 8))]  # the launcher admits only these
+    sidecar_args = ingest_sidecar_args(int(spec.get("gpus_per_node", 8)), node.node_rank)
     start_ingest_sidecar(hub, os.environ["INFOSD_JOB_NAME"], sidecar_args,
                          node.out_dir / "logs" / f"node{node.node_rank}_ingest_sidecar.jsonl")
     try:
