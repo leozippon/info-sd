@@ -320,6 +320,8 @@ SUPPLY_SHIFT_MIN_TIERS: int = 5
 
 EXPERIMENT_DEMAND_MATRIX: str = "demand_diversity_matrix"
 EXPERIMENT_SUPPLY_COLLAPSE: str = "supply_data_collapse"
+# Single-pass runs of `prequential_demand_probe`: their own worker, no frozen file, no verdict
+EXPERIMENT_PREQUENTIAL_PROBE: str = "prequential_demand_probe"
 
 PHASE_CALIBRATION: str = "calibration"
 PHASE_BLIND: str = "blind"
@@ -360,6 +362,7 @@ _EXPERIMENT_NAME_ALIASES: dict[str, str] = {
     EXPERIMENT_SUPPLY_COLLAPSE: EXPERIMENT_SUPPLY_COLLAPSE,
     "exp2_supply": EXPERIMENT_SUPPLY_COLLAPSE,
     "supply_collapse": EXPERIMENT_SUPPLY_COLLAPSE,
+    EXPERIMENT_PREQUENTIAL_PROBE: EXPERIMENT_PREQUENTIAL_PROBE,
     "supply": EXPERIMENT_SUPPLY_COLLAPSE,
 }
 
@@ -3292,6 +3295,39 @@ def _build_natural_run_model(
     )
 
 
+def _build_natural_run_optimizer(
+    run_spec: ProspectiveRunSpec,
+    backbone: nn.Module,
+    arch_spec: Any,
+    *,
+    world_size: int,
+    device: torch.device,
+) -> tuple[torch.optim.Optimizer, dict[str, Any], float]:
+    """The optimizer of one natural-data run as its training builds it, with the peak learning rate of its
+    effective batch (`batch_size * grad_accum_steps * world_size` sequences)."""
+    eff_bs = max(1, int(run_spec.batch_size)) * max(1, int(run_spec.grad_accum_steps)) * int(world_size)
+    peak_lr = compute_peak_lr(backbone.spec.base_lr, eff_bs)
+    narrow_muon_factor = (
+        math.sqrt(float(backbone.spec.d_model) / 512.0) if int(backbone.spec.d_model) < 512 else 1.0
+    )
+    optimizer, opt_meta = build_nextgen_optimizer(
+        list(backbone.named_parameters()),
+        optimizer_name=run_spec.optimizer,
+        peak_lr=peak_lr,
+        weight_decay=run_spec.weight_decay,
+        engram_weight_decay=arch_spec.engram.weight_decay,
+        attnres_weight_decay=arch_spec.attnres_weight_decay,
+        device=device,
+        muon_lr=float(run_spec.muon_lr) * narrow_muon_factor,
+        muon_lr_scale=None,
+        d_model=int(backbone.spec.d_model),
+        k_loop=1,
+        core_layer_range=(0, 0),
+        scale_muon_by_width_and_loop=True,
+    )
+    return optimizer, opt_meta, peak_lr
+
+
 def _registered_run_readout(
     run_spec: ProspectiveRunSpec,
     model: nn.Module,
@@ -3408,25 +3444,8 @@ def execute_prospective_run(
         1,
         int(math.ceil(float(run_spec.target_realized_tokens) / max(1.0, float(eff_bs) * mean_aa_len))),
     )
-    peak_lr = compute_peak_lr(backbone.spec.base_lr, eff_bs)
-    narrow_muon_factor = (
-        math.sqrt(float(backbone.spec.d_model) / 512.0) if int(backbone.spec.d_model) < 512 else 1.0
-    )
-
-    optimizer, opt_meta = build_nextgen_optimizer(
-        list(backbone.named_parameters()),
-        optimizer_name=run_spec.optimizer,
-        peak_lr=peak_lr,
-        weight_decay=run_spec.weight_decay,
-        engram_weight_decay=arch_spec.engram.weight_decay,
-        attnres_weight_decay=arch_spec.attnres_weight_decay,
-        device=ctx.device,
-        muon_lr=float(run_spec.muon_lr) * narrow_muon_factor,
-        muon_lr_scale=None,
-        d_model=int(backbone.spec.d_model),
-        k_loop=1,
-        core_layer_range=(0, 0),
-        scale_muon_by_width_and_loop=True,
+    optimizer, opt_meta, peak_lr = _build_natural_run_optimizer(
+        run_spec, backbone, arch_spec, world_size=ctx.world_size, device=ctx.device
     )
 
     # Resume from atomic ckpt_latest.pt before wrapping DDP
@@ -6986,6 +7005,7 @@ __all__ = [
     "EXP1_BUNDLE_SCHEMA",
     "EXP1_CALIBRATION_M_TIERS",
     "EXPERIMENT_DEMAND_MATRIX",
+    "EXPERIMENT_PREQUENTIAL_PROBE",
     "EXPERIMENT_SUPPLY_COLLAPSE",
     "FROZEN_DEMAND_PREDICTION_SCHEMA",
     "FROZEN_DEMAND_REL_PATH",

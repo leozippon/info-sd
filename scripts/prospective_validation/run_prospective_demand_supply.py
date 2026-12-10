@@ -22,6 +22,12 @@ Subcommands (legacy `build-exp1-bundles` / `queue-exp1-stage1` aliases remain ac
                                    latest common calibration epoch, horizontal log-shift delta_hat with its
                                    pooled-seed-noise bootstrap interval, and a plain-language reading; no gate)
 
+  Prequential Demand Probe (one pass over every M tier at fixed D, Config A; a measurement with no gate):
+    - queue-prequential-demand-probe       (the demand design's M tiers and seeds at 50m and 125m, then 8m)
+    - run-prequential-demand-probe-worker  (torchrun DDP at the design's world size; per run a step log in the
+                                            flagship format under step_logs/ and a receipt under runs/; a run is
+                                            minutes long and restarts from step 0 if interrupted)
+
   Shared Multi-GPU DDP / Spot-Safe Worker:
     - run-worker --allow-phase {calibration,blind,measurement,...}
       (blind specs verify that the frozen file shipped under --repo-root hashes to the queue's SHA-256; no Git needed;
@@ -70,6 +76,10 @@ from src.infosd.prospective_validation.demand_supply_matrix import (  # noqa: E4
     queue_demand_calibration_specs,
     queue_supply_collapse_specs,
     run_prospective_worker_queue,
+)
+from src.infosd.prospective_validation.prequential_demand_probe import (  # noqa: E402
+    build_probe_queue,
+    run_probe_worker_queue,
 )
 from src.infosd.supply_demand.training import PREEMPT_EXIT_CODE  # noqa: E402
 
@@ -400,6 +410,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_ca.add_argument("--n-bootstrap", type=int, default=DEFAULT_BOOTSTRAP_DRAWS)
     p_ca.add_argument("--seed", type=int, default=DEFAULT_BOOTSTRAP_SEED, help="Bootstrap RNG seed.")
 
+    # Prequential demand probe (single-pass runs; no frozen file)
+    p_pq = sub.add_parser(
+        "queue-prequential-demand-probe",
+        help="Queue one single-pass run per M tier, probe size and seed of the demand design.",
+    )
+    p_pq.add_argument("--queue-json", type=Path, required=True)
+    p_pq.add_argument("--frozen-demand-json", type=Path, default=None, help="Source of the demand design (read only).")
+
+    p_pw = sub.add_parser(
+        "run-prequential-demand-probe-worker",
+        help="Execute queued single-pass probe runs under torchrun DDP, writing a step log and a receipt per run.",
+    )
+    p_pw.add_argument("--queue-json", type=Path, required=True)
+    p_pw.add_argument("--out-dir", type=Path, required=True)
+    p_pw.add_argument("--bundle-dir", type=Path, required=True)
+    p_pw.add_argument("--max-runs", type=int, default=None)
+    p_pw.add_argument("--device", type=str, default=None)
+
     # 11. run-worker
     p_wk = sub.add_parser(
         "run-worker",
@@ -628,6 +656,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 bootstrap_seed=args.seed,
             )
             print(json.dumps({key: res[key] for key in ("reading", "n_runs_by_m", "outside_registered_design", "reload_check", "reproduction")}, indent=2))
+            return 0
+
+        if cmd == "queue-prequential-demand-probe":
+            res = build_probe_queue(args.queue_json, frozen_demand_json=args.frozen_demand_json)
+            print(json.dumps({key: val for key, val in res.items() if key != "specs"}, indent=2))
+            return 0
+
+        if cmd == "run-prequential-demand-probe-worker":
+            res = run_probe_worker_queue(
+                args.queue_json,
+                args.out_dir,
+                bundle_dir=args.bundle_dir,
+                max_runs=args.max_runs,
+                device=args.device,
+            )
+            if not (dist.is_available() and dist.is_initialized() and dist.get_rank() != 0):
+                print(json.dumps(res, indent=2))
             return 0
 
         if cmd == "run-worker":
