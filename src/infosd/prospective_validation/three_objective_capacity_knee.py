@@ -43,6 +43,8 @@ from typing import Any
 
 import numpy as np
 from scipy.optimize import least_squares
+from scipy.special import expit
+from scipy.stats import f as f_distribution
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -88,13 +90,16 @@ from .demand_supply_matrix import (
     CONFIG_A_ID,
     DEFAULT_EVAL_DRAWS,
     DEFAULT_UNIFIED_MASK_RATE,
+    POOLED_SCALE_BOOTSTRAP_NOTE,
     PUBLISHED_SIZING_REL_PATH,
     ProspectiveNaturalBundle,
     _build_epoch_length_sorted_microbatches,
     _build_or_load_frozen_random_aa_store,
+    _curve_seed_sd,
     _derive_fold_topology,
     _eval_autocast_ctx,
     _slice_store_to_npz,
+    _tier_mean_draws,
     build_prospective_model,
     collect_aa20_split_masked_logits,
     count_prospective_parameters,
@@ -1402,26 +1407,38 @@ def run_knee_worker(
 # than this below it: about two seed standard deviations of `delta_h_reuse` in the finished demand calibration.
 TURNOVER_MIN_DROP_BITS: float = 0.01
 ELBOW_GRID_POINTS: int = 200
-# Half-slope capacity: smooth-hinge fit scanned over transition centres across the grid and transition widths
-# from a kink (0.05 e-folds of `P`) to half the grid's span, then polished. Its reference is the hinge's
-# maximum slope, which the grid must show to within this fraction at its smallest capacity.
-HALF_SLOPE_MIN_CAPACITIES: int = 6
-HALF_SLOPE_CENTERS: int = 80
-HALF_SLOPE_WIDTHS: int = 12
-HALF_SLOPE_MIN_WIDTH: float = 0.05
+# Smooth-hinge fits, per curve and with a shape shared between objectives: transition centres scanned across the
+# grid and widths from a kink (0.05 e-folds of `P`) to twice the grid's span (constant curvature across the
+# grid, as on a parabola), then polished.
+SMOOTH_HINGE_MIN_CAPACITIES: int = 6
+SMOOTH_HINGE_CENTERS: int = 80
+SMOOTH_HINGE_WIDTHS: int = 16
+SMOOTH_HINGE_MIN_WIDTH: float = 0.05
+SMOOTH_HINGE_MAX_WIDTH_SPANS: float = 2.0
+# A bend centre is read when the grid extends this many fitted widths to each side of it.
+BEND_RESOLVED_MIN_WIDTHS: float = 1.5
+# The half-slope capacity refers to the hinge's maximum slope, which the grid must show to within this
+# fraction at its smallest capacity.
 HALF_SLOPE_OBSERVED_FRACTION: float = 0.9
+# Shared-shape fit: scanned shares of the rise that the bend removes (1 is a plateau, above 1 a turnover) as
+# `(smallest, largest, count)`; locations scanned to this fraction of the grid's span beyond each end, so that a
+# bend outside the grid is fitted as such; bootstrap shapes scanned within `(factor, count)` of the fitted shape,
+# this many draws at a time; and the level of the test of the shapes.
+SHARED_SHAPE_BEND_SHARES: tuple[float, float, int] = (0.2, 10.0, 18)
+SHARED_SHAPE_LOCATION_MARGIN_SPANS: float = 0.5
+SHARED_SHAPE_BOOTSTRAP_SHAPES: tuple[float, int] = (3.0, 15)
+SHARED_SHAPE_DRAW_CHUNK: int = 200
+SHAPES_DIFFER_LEVEL: float = 0.05
 CURVE_METRICS: tuple[str, ...] = (
     "L_T", "L_H", "L_F", "L_T_cal", "L_H_cal", "L_F_cal", "Delta_cal",
     "delta_h_shared_cal", "delta_h_family", "delta_h_reuse", "delta_h_individual",
 )  # fmt: skip
 PROBE_METRICS: tuple[str, ...] = ("burial_r2", "contact_auroc", "contact_p_at_l", "contact_p_at_l5")
 PARAMETER_COUNT_KEYS: tuple[str, ...] = ("n_params_total", "n_params_core", "n_params_active_core")
-KNEE_ESTIMATORS: tuple[str, ...] = ("interior_maximum", "half_slope", "elbow")
-# The cross-objective alignment statistic: per objective the interior maximum where one exists, else the
-# half-slope capacity. On one curve the two differ (the maximum lies above the half-slope capacity), so an
-# alignment that mixes them across objectives carries that offset; `half_slope` alone compares like with like.
-COMBINED_KNEE: str = "interior_maximum_else_half_slope"
-COMBINED_KNEE_ORDER: tuple[str, ...] = ("interior_maximum", "half_slope")
+# Knees are aligned across objectives one estimator at a time, the bend centre first: on one curve the
+# estimators differ (a maximum lies above the half-slope capacity by `w ln(2 + 1/r)` e-folds for a transition
+# of width `w` and a fall `r` times as steep as the rise), so mixing them across objectives would bias the ratios.
+KNEE_ESTIMATORS: tuple[str, ...] = ("bend_center", "interior_maximum", "half_slope", "elbow")
 # (slower, faster) objectives: InfoSD predicts `P*_slower / P*_faster = c_faster / c_slower`.
 KNEE_PAIRS: tuple[tuple[str, str], ...] = (("mlm_15", "ar"), ("mdm", "ar"), ("mdm", "mlm_15"))
 
@@ -1509,60 +1526,71 @@ def _smooth_hinge_basis(log_p: np.ndarray, center: Any, width: Any) -> np.ndarra
 
 def _smooth_hinge_scan(log_p: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Scanned `(centers, widths)` with the least-squares solver and the residual maker at each."""
-    widths = np.geomspace(HALF_SLOPE_MIN_WIDTH, 0.5 * (log_p[-1] - log_p[0]), HALF_SLOPE_WIDTHS)
-    centers, widths = (a.ravel() for a in np.meshgrid(np.linspace(log_p[0], log_p[-1], HALF_SLOPE_CENTERS), widths))
+    widths = np.geomspace(SMOOTH_HINGE_MIN_WIDTH, SMOOTH_HINGE_MAX_WIDTH_SPANS * (log_p[-1] - log_p[0]), SMOOTH_HINGE_WIDTHS)
+    centers, widths = (a.ravel() for a in np.meshgrid(np.linspace(log_p[0], log_p[-1], SMOOTH_HINGE_CENTERS), widths))
     design = _smooth_hinge_basis(log_p[None, :], centers[:, None], widths[:, None])
     solver = np.linalg.pinv(design)
     return centers, widths, solver, np.eye(log_p.size)[None] - design @ solver
 
 
-def _half_slope_reading(log_p: np.ndarray, center: float, width: float, coef: Sequence[float]) -> dict[str, Any]:
-    """Half-slope capacity of one fitted smooth hinge, or why it has none (`position`)."""
+def _smooth_hinge_readings(log_p: np.ndarray, center: float, width: float, coef: Sequence[float]) -> dict[str, Any]:
+    """Shape of one fitted smooth hinge with its two knees: each has `p`, or `position` says why it has none."""
     _, slope_max, bend = (float(c) for c in coef)
-    slope_end = slope_max + bend
-    out: dict[str, Any] = {
-        "position": "inside_grid",
-        "p": None,
-        "max_slope_per_decade": slope_max * math.log(10.0),
-        "end_slope_per_decade": slope_end * math.log(10.0),
-        "transition_center_p": float(math.exp(center)),
+    margin = min(center - float(log_p[0]), float(log_p[-1]) - center) / width
+    fit = {
         "transition_width_efolds": float(width),
-        "max_slope_observed_fraction": None,
+        "rise_slope_per_decade": slope_max * math.log(10.0),
+        "end_slope_per_decade": (slope_max + bend) * math.log(10.0),
+        "end_to_rise_slope_ratio": 1.0 + bend / slope_max if slope_max > 0.0 else None,
     }
+    centre: dict[str, Any] = {"position": "resolved", "p": None, "grid_margin_widths": float(margin)}
+    half: dict[str, Any] = {"position": "inside_grid", "p": None, "max_slope_observed_fraction": None}
+    out = {"fit": fit, "bend_center": centre, "half_slope": half}
     if slope_max <= 0.0 or bend >= 0.0:  # never rising, or the slope is largest at the grid's upper edge
-        return {**out, "position": "no_slope_maximum"}
-    observed = 1.0 + (bend / slope_max) / (1.0 + math.exp(-(float(log_p[0]) - center) / width))
-    out["max_slope_observed_fraction"] = observed
+        centre["position"], half["position"] = "no_bend_after_a_rise", "no_slope_maximum"
+        return out
+    if margin >= BEND_RESOLVED_MIN_WIDTHS:
+        centre["p"] = float(math.exp(center))
+    else:  # the grid shows one side of the bend only, or constant curvature as on a parabola
+        centre["position"] = "bend_not_resolved"
+    observed = 1.0 + (bend / slope_max) * float(expit((float(log_p[0]) - center) / width))
+    half["max_slope_observed_fraction"] = observed
     if observed < HALF_SLOPE_OBSERVED_FRACTION:  # the slope is still rising towards small P, as on a parabola
-        return {**out, "position": "max_slope_not_observed"}
-    if slope_end >= 0.5 * slope_max:
-        return {**out, "position": "slope_never_halves"}
-    share = slope_max / (-2.0 * bend)  # share of the transition after which the slope is half its maximum
-    log_half = center + width * math.log(share / (1.0 - share))
-    if log_half > log_p[-1]:
-        return {**out, "position": "above_largest_capacity"}
-    if log_half < log_p[0]:
-        return {**out, "position": "below_smallest_capacity"}
-    return {**out, "p": float(math.exp(log_half))}
+        half["position"] = "max_slope_not_observed"
+    elif fit["end_to_rise_slope_ratio"] >= 0.5:
+        half["position"] = "slope_never_halves"
+    else:
+        share = slope_max / (-2.0 * bend)  # share of the transition after which the slope is half its maximum
+        log_half = center + width * math.log(share / (1.0 - share))
+        if log_half > log_p[-1]:
+            half["position"] = "above_largest_capacity"
+        elif log_half < log_p[0]:
+            half["position"] = "below_smallest_capacity"
+        else:
+            half["p"] = float(math.exp(log_half))
+    return out
 
 
-def half_slope_capacity(log_p: Sequence[float], y: Sequence[float]) -> dict[str, Any] | None:
-    """Capacity at which the slope of a smooth-hinge fit has fallen to half its maximum; None below six capacities.
+def smooth_hinge_knees(log_p: Sequence[float], y: Sequence[float]) -> dict[str, Any] | None:
+    """Bend centre and half-slope capacity of a smooth-hinge fit of one curve; None below six capacities.
 
     The fit is `y = level + slope_max (x - x0) + bend w softplus((x - x0) / w)` in `x = log P`: a rise at
     `slope_max`, then a logistic transition of width `w` (e-folds of `P`) at `x0` to a free end slope
-    (a plateau, a turnover, or a slower rise); `w -> 0` is the two-segment fit. The knee is where the slope
-    equals `slope_max / 2`. It depends on the curve only, so it moves one-for-one with a horizontal shift
-    and is unchanged by rescaling the gain; for a plateau it is `x0`.
+    (a plateau, a turnover, or a slower rise); `w -> 0` is the two-segment fit. Both knees depend on the
+    curve only, so they move one-for-one with a horizontal shift and are unchanged by rescaling the gain.
 
-    `p` is None, with the reason in `position`, when the fitted slope has no maximum to halve
-    (`no_slope_maximum`: the slope is largest at the grid's upper edge or the curve never rises), when the
-    grid's smallest capacity shows less than `HALF_SLOPE_OBSERVED_FRACTION` of `slope_max`
-    (`max_slope_not_observed`: the slope keeps rising towards small `P`, as on a parabola, which has a vertex
-    but no maximum slope), when the slope never halves, or when the knee falls outside the grid.
+    `bend_center` is `x0`, where the slope is midway between its two asymptotes: the breakpoint of a kink, the
+    half-slope capacity of a plateau and the maximum of a symmetric rise and fall. It is read only when the
+    grid extends `BEND_RESOLVED_MIN_WIDTHS` fitted widths to each side of it (`bend_not_resolved` otherwise:
+    with one side of the bend, or with constant curvature as on a parabola, the fitted centre follows the grid).
+
+    `half_slope` is where the slope equals `slope_max / 2`; on a curve that turns over it lies below the bend
+    centre and the maximum. It is read only when the fitted slope has a maximum to halve (`no_slope_maximum`
+    otherwise), the grid's smallest capacity shows at least `HALF_SLOPE_OBSERVED_FRACTION` of `slope_max`
+    (`max_slope_not_observed`), the slope does halve and the knee falls inside the grid.
     """
     x, v = np.asarray(log_p, dtype=np.float64), np.asarray(y, dtype=np.float64)
-    if x.size < HALF_SLOPE_MIN_CAPACITIES:
+    if x.size < SMOOTH_HINGE_MIN_CAPACITIES:
         return None
     centers, widths, _, residual_maker = _smooth_hinge_scan(x)
     k = int(np.argmin(np.einsum("n,gnm,m->g", v, residual_maker, v)))
@@ -1575,16 +1603,15 @@ def half_slope_capacity(log_p: Sequence[float], y: Sequence[float]) -> dict[str,
     polished = least_squares(
         lambda theta: _fit(theta)[1],
         [centers[k], math.log(widths[k])],
-        bounds=([x[0], math.log(0.1 * HALF_SLOPE_MIN_WIDTH)], [x[-1], math.log(widths.max())]),
+        bounds=([x[0], math.log(0.1 * SMOOTH_HINGE_MIN_WIDTH)], [x[-1], math.log(widths.max())]),
         xtol=1.0e-15,
         ftol=1.0e-15,
         gtol=1.0e-15,
     ).x
     coef, residual = _fit(polished)
-    return {
-        **_half_slope_reading(x, float(polished[0]), math.exp(float(polished[1])), coef),
-        "rss": float(residual @ residual),
-    }
+    out = _smooth_hinge_readings(x, float(polished[0]), math.exp(float(polished[1])), coef)
+    out["fit"]["rss"] = float(residual @ residual)
+    return out
 
 
 def bootstrap_knees(
@@ -1594,43 +1621,255 @@ def bootstrap_knees(
     n_draws: int,
     rng: np.random.Generator,
 ) -> dict[str, Any]:
-    """Seed bootstrap of the knees: every capacity's seeds are resampled with replacement and averaged.
+    """95% intervals of the knees from the demand matrix's parametric bootstrap (`POOLED_SCALE_BOOTSTRAP_NOTE`).
 
-    A capacity with one seed contributes no variation, so the intervals reflect seed noise only where
-    replicate seeds exist (`n_capacities_with_replicate_seeds`). Half-slope draws use the scan without the
-    final polish, which resolves `P` to about a tenth.
+    Every capacity mean is drawn with the curve's pooled seed standard deviation (`seed_sd`), so a single-seed
+    capacity is as uncertain as its seed count says; a curve without a replicated capacity gives no interval.
+    Smooth-hinge draws use the scan without the final polish, which resolves `P` to about a tenth.
     """
     x = np.asarray(log_p, dtype=np.float64)
-    curves = np.stack(
-        [np.asarray(v, dtype=np.float64)[rng.integers(0, len(v), size=(int(n_draws), len(v)))].mean(axis=1) for v in seed_values],
-        axis=1,
-    )
+    cells = [np.asarray(v, dtype=np.float64) for v in seed_values]
+    out: dict[str, Any] = {
+        "n_draws": int(n_draws),
+        "seed_sd": _curve_seed_sd(cells),
+        "interior_maximum": None,
+        "elbow": None,
+        "bend_center": None,
+        "half_slope": None,
+    }
+    curves = _tier_mean_draws(cells, n_draws=n_draws, rng=rng)
+    if curves is None:
+        return out
 
     def _interval(ps: Sequence[float]) -> list[float] | None:
         return [float(q) for q in np.exp(np.percentile(np.log(ps), [2.5, 97.5]))] if len(ps) else None
 
-    maxima = [p for p in (interior_maximum(x, row)["p"] for row in curves) if p is not None]
-    out: dict[str, Any] = {
-        "n_draws": int(n_draws),
-        "n_capacities_with_replicate_seeds": sum(len(v) > 1 for v in seed_values),
-        "interior_maximum": {"fraction_of_draws": len(maxima) / float(n_draws), "p_interval_95": _interval(maxima)},
-        "elbow": None,
-        "half_slope": None,
-    }
+    def _located(ps: Sequence[float | None]) -> dict[str, Any]:
+        found = [p for p in ps if p is not None]
+        return {"fraction_of_draws": len(found) / float(n_draws), "p_interval_95": _interval(found)}
+
+    out["interior_maximum"] = _located([interior_maximum(x, row)["p"] for row in curves])
     if x.size >= 4:
         grid, _, residual_maker = _elbow_design(x)
         best = np.argmin(np.einsum("dn,gnm,dm->dg", curves, residual_maker, curves), axis=1)
         out["elbow"] = {"p_interval_95": _interval(np.exp(grid[best]))}
-    if x.size >= HALF_SLOPE_MIN_CAPACITIES:
+    if x.size >= SMOOTH_HINGE_MIN_CAPACITIES:
         centers, widths, solver, residual_maker = _smooth_hinge_scan(x)
         best = np.argmin(np.einsum("dn,gnm,dm->dg", curves, residual_maker, curves), axis=1)
-        halves = [
-            p
-            for p in (_half_slope_reading(x, centers[k], widths[k], solver[k] @ row)["p"] for k, row in zip(best, curves))
-            if p is not None
-        ]
-        out["half_slope"] = {"fraction_of_draws": len(halves) / float(n_draws), "p_interval_95": _interval(halves)}
+        draws = [_smooth_hinge_readings(x, centers[k], widths[k], solver[k] @ row) for k, row in zip(best, curves)]
+        out["bend_center"] = _located([d["bend_center"]["p"] for d in draws])
+        out["half_slope"] = _located([d["half_slope"]["p"] for d in draws])
     return out
+
+
+def _shared_shape_curve(u: Any, width: Any, bend_share: Any) -> Any:
+    """Unit-rise smooth hinge `u - q w softplus(u / w)`: slope 1 at small `P` and `1 - q` at large `P`."""
+    return u - bend_share * width * np.logaddexp(0.0, u / width)
+
+
+def _shared_shape_scan(
+    log_ps: Sequence[np.ndarray], widths: np.ndarray, shares: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, list[tuple[np.ndarray, ...]]]:
+    """Every scanned shape `(width, bend share)` and, per objective, its scanned locations with the centred
+    unit-rise curve and that curve's sum of squares at every `(shape, location)`."""
+    widths, shares = (a.ravel() for a in np.meshgrid(widths, shares))
+    per_objective = []
+    for x in log_ps:
+        margin = SHARED_SHAPE_LOCATION_MARGIN_SPANS * (x[-1] - x[0])
+        locations = np.linspace(x[0] - margin, x[-1] + margin, SMOOTH_HINGE_CENTERS)
+        g = _shared_shape_curve(x[None, None, :] - locations[None, :, None], widths[:, None, None], shares[:, None, None])
+        g = g - g.mean(axis=-1, keepdims=True)
+        per_objective.append((locations, g, np.sum(g * g, axis=-1)))
+    return widths, shares, per_objective
+
+
+def _shared_shape_scan_fit(
+    scan: tuple[np.ndarray, np.ndarray, list[tuple[np.ndarray, ...]]], curves: Sequence[np.ndarray]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per draw the best scanned shape, every objective's location under it and whether its curve rises there.
+
+    `curves` holds one `(n_draws, n_capacities)` array per objective. Given a shape the objectives decouple:
+    each takes its own best location (refined between scan points by a parabola through the explained sum of
+    squares), with its level and rise solved linearly; a falling fit counts as flat.
+    """
+    widths, _, per_objective = scan
+    n_draws = curves[0].shape[0]
+    rows = np.arange(n_draws)
+    total = np.zeros((n_draws, widths.size))
+    picks = []
+    for (locations, g, sgg), y in zip(per_objective, curves):
+        yc = y - y.mean(axis=1, keepdims=True)
+        sgy = np.tensordot(yc, g, axes=([1], [2]))  # (draw, shape, location)
+        explained = np.zeros_like(sgy)
+        np.divide(sgy * sgy, sgg[None], out=explained, where=(sgy > 0.0) & (sgg[None] > 1.0e-12))
+        index = np.argmax(explained, axis=2)
+        total += np.sum(yc * yc, axis=1)[:, None] - np.take_along_axis(explained, index[..., None], axis=2)[..., 0]
+        picks.append((locations, explained, index))
+    shape = np.argmin(total, axis=1)
+    where, rising = [], []
+    for locations, explained, index in picks:
+        k = index[rows, shape]
+        inner = np.clip(k, 1, locations.size - 2)
+        below, here, above = (explained[rows, shape, inner + step] for step in (-1, 0, 1))
+        curvature = below - 2.0 * here + above
+        shift = np.zeros(n_draws)
+        np.divide(0.5 * (below - above), curvature, out=shift, where=(curvature < 0.0) & (k == inner))
+        where.append(locations[k] + np.clip(shift, -0.5, 0.5) * (locations[1] - locations[0]))
+        rising.append(explained[rows, shape, k] > 0.0)
+    return shape, np.stack(where, axis=1), np.stack(rising, axis=1)
+
+
+def shared_shape_fit(
+    log_ps: Mapping[str, Sequence[float]],
+    seed_values: Mapping[str, Sequence[Sequence[float]]],
+    *,
+    n_draws: int,
+    rng: np.random.Generator,
+) -> dict[str, Any] | None:
+    """Knee ratios between objectives from one joint fit of their curves; None below two objectives with six capacities.
+
+    `y_j = level_j + rise_j f(x - location_j; w, q)` in `x = log P`, where `f` is the unit-rise smooth hinge of
+    `smooth_hinge_knees`: the width `w` and the end-to-rise slope ratio `1 - q` are shared, the location
+    (bend centre), rise and level are per objective. `log_knee_ratio[a/b] = location_a - location_b` is then
+    one fitted quantity rather than a quotient of separately located knees, and a curve that shows only part
+    of its bend is located through the shape the others resolve. Intervals are the parametric bootstrap of
+    `bootstrap_knees` (none unless every curve has a replicated capacity), each draw scanned over shapes near
+    the fitted one without a final polish.
+
+    A ratio is read only when both curves rise, both locations lie inside their grids, and at least one
+    objective resolves the bend (`shape.bend_resolved_by`, as for a separate bend centre); with none the shape,
+    and with it every location, is undetermined.
+
+    `collapse` is the test of the shared shape itself: the excess of this fit's residual sum of squares over the
+    separate smooth-hinge fits (two more shape parameters per further objective), as a mean square per
+    constraint over the seed variance of a capacity mean pooled from replicate seeds. It is about 1 when the
+    curves are shifted copies of one shape and `shapes_differ` when it exceeds the `SHAPES_DIFFER_LEVEL`
+    critical value of the F distribution; the knee ratios then describe no common curve.
+    """
+    names = [o for o in log_ps if len(log_ps[o]) >= SMOOTH_HINGE_MIN_CAPACITIES]
+    if len(names) < 2:
+        return None
+    xs = [np.asarray(log_ps[o], dtype=np.float64) for o in names]
+    cells = [[np.asarray(v, dtype=np.float64) for v in seed_values[o]] for o in names]
+    vs = [np.asarray([v.mean() for v in curve], dtype=np.float64) for curve in cells]
+    lows, highs = np.asarray([x[0] for x in xs]), np.asarray([x[-1] for x in xs])
+    width_bounds = (0.1 * SMOOTH_HINGE_MIN_WIDTH, SMOOTH_HINGE_MAX_WIDTH_SPANS * float(np.min(highs - lows)))
+    share_bounds = (0.1 * SHARED_SHAPE_BEND_SHARES[0], 10.0 * SHARED_SHAPE_BEND_SHARES[1])
+
+    def _fit(theta: Sequence[float]) -> tuple[list[float], list[np.ndarray]]:
+        rises, residuals = [], []
+        for x, v, location in zip(xs, vs, theta[2:]):
+            curve = _shared_shape_curve(x - float(location), math.exp(float(theta[0])), math.exp(float(theta[1])))
+            basis = np.stack([np.ones_like(x), curve], axis=-1)
+            coef = np.linalg.lstsq(basis, v, rcond=None)[0]
+            rises.append(float(coef[1]))
+            residuals.append(v - basis @ coef)
+        return rises, residuals
+
+    def _log_ratios(width: np.ndarray, location: np.ndarray, rising: np.ndarray) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray]:
+        """Per draw `location_a - location_b` (NaN where it is not read), located and bend-resolving objectives."""
+        margin = np.minimum(location - lows, highs - location)
+        located = rising & (margin >= 0.0)
+        resolving = located & (margin >= BEND_RESOLVED_MIN_WIDTHS * width[:, None])
+        ratios = {}
+        for a, b in KNEE_PAIRS:
+            if a in names and b in names:
+                i, j = names.index(a), names.index(b)
+                read = located[:, i] & located[:, j] & resolving.any(axis=1)
+                ratios[f"{a}/{b}"] = np.where(read, location[:, i] - location[:, j], np.nan)
+        return ratios, located, resolving
+
+    scan = _shared_shape_scan(
+        xs,
+        np.geomspace(SMOOTH_HINGE_MIN_WIDTH, width_bounds[1], SMOOTH_HINGE_WIDTHS),
+        np.geomspace(*SHARED_SHAPE_BEND_SHARES),
+    )
+    shape, start, _ = _shared_shape_scan_fit(scan, [v[None] for v in vs])
+    margins = SHARED_SHAPE_LOCATION_MARGIN_SPANS * (highs - lows)
+    polished = least_squares(
+        lambda theta: np.concatenate(_fit(theta)[1]),
+        [math.log(scan[0][shape[0]]), math.log(scan[1][shape[0]]), *start[0]],
+        bounds=(
+            [math.log(width_bounds[0]), math.log(share_bounds[0]), *(lows - margins)],
+            [math.log(width_bounds[1]), math.log(share_bounds[1]), *(highs + margins)],
+        ),
+        xtol=1.0e-15,
+        ftol=1.0e-15,
+        gtol=1.0e-15,
+    ).x
+    width, share, location = math.exp(float(polished[0])), math.exp(float(polished[1])), np.asarray(polished[2:])
+    rises, residuals = _fit(polished)
+    point, located, resolving = _log_ratios(np.asarray([width]), location[None], np.asarray(rises)[None] > 0.0)
+
+    factor, count = SHARED_SHAPE_BOOTSTRAP_SHAPES
+    nearby = np.geomspace(1.0 / factor, factor, count)
+    scan = _shared_shape_scan(xs, np.clip(width * nearby, *width_bounds), np.clip(share * nearby, *share_bounds))
+    drawn = [_tier_mean_draws(curve, n_draws=n_draws, rng=rng) for curve in cells]
+    n_drawn = int(n_draws) if all(curves is not None for curves in drawn) else 0
+    draws: dict[str, list[np.ndarray]] = {pair: [] for pair in point}
+    for first in range(0, n_drawn, SHARED_SHAPE_DRAW_CHUNK):
+        best, where, rising = _shared_shape_scan_fit(scan, [curves[first : first + SHARED_SHAPE_DRAW_CHUNK] for curves in drawn])
+        for pair, values in _log_ratios(scan[0][best], where, rising)[0].items():
+            draws[pair].append(values)
+    log_knee_ratio = {}
+    for pair, value in point.items():
+        found = np.concatenate(draws[pair]) if draws[pair] else np.empty(0)
+        found = found[np.isfinite(found)]
+        read = bool(np.isfinite(value[0]))
+        log_knee_ratio[pair] = {
+            "value": float(value[0]) if read else None,
+            "interval_95": [float(q) for q in np.percentile(found, [2.5, 97.5])] if read and found.size else None,
+            "fraction_of_draws": found.size / float(n_drawn) if n_drawn else None,
+        }
+
+    def _position(i: int) -> str:
+        if rises[i] <= 0.0:
+            return "no_rise"
+        if location[i] > highs[i]:
+            return "above_largest_capacity"
+        return "below_smallest_capacity" if location[i] < lows[i] else "inside_grid"
+
+    separate = {o: smooth_hinge_knees(x, v)["fit"] for o, x, v in zip(names, xs, vs)}
+    rss_shared, rss_separate = sum(float(r @ r) for r in residuals), sum(fit["rss"] for fit in separate.values())
+    constraints = 2 * (len(names) - 1)
+    pooled = _curve_seed_sd([v for curve in cells for v in curve])
+    variance_of_mean = (pooled["sd"] or 0.0) ** 2 * _mean([1.0 / v.size for curve in cells for v in curve])
+    judged = variance_of_mean > 0.0
+    excess_over_noise = (rss_shared - rss_separate) / constraints / variance_of_mean if judged else None
+    critical = float(f_distribution.ppf(1.0 - SHAPES_DIFFER_LEVEL, constraints, pooled["df"])) if judged else None
+    return {
+        "objectives": names,
+        "n_points": int(sum(x.size for x in xs)),
+        "n_parameters": {"shared_shape": 2 + 3 * len(names), "separate_shapes": 5 * len(names)},
+        "shape": {
+            "transition_width_efolds": width,
+            "end_to_rise_slope_ratio": 1.0 - share,
+            "bend_resolved_by": [o for o, yes in zip(names, resolving[0]) if yes],
+        },
+        "locations": {
+            o: {
+                "position": _position(i),
+                "p": float(math.exp(location[i])),
+                "rise_slope_per_decade": rises[i] * math.log(10.0),
+                "rss": float(residuals[i] @ residuals[i]),
+            }
+            for i, o in enumerate(names)
+        },
+        "log_knee_ratio": log_knee_ratio,
+        "collapse": {
+            "rss_shared_shape": rss_shared,
+            "rss_separate_shapes": rss_separate,
+            "n_shape_constraints": constraints,
+            "separate_shapes": {
+                o: {k: fit[k] for k in ("transition_width_efolds", "end_to_rise_slope_ratio", "rss")} for o, fit in separate.items()
+            },
+            "seed_variance_of_a_capacity_mean": variance_of_mean if judged else None,
+            "seed_degrees_of_freedom": pooled["df"],
+            "excess_mean_square_over_seed_variance": excess_over_noise,
+            "critical_value": critical,
+            "shapes_differ": bool(excess_over_noise > critical) if judged else None,
+        },
+    }
 
 
 def _first_crossing(epochs: Sequence[int], values: Sequence[float], level: float) -> float | None:
@@ -1749,11 +1988,14 @@ def _knees(rows: Sequence[Mapping[str, Any]], *, n_draws: int, rng: np.random.Ge
     log_p = np.log([r["n_params_total"] for r in rows])
     gain = [r["delta_h_reuse"] for r in rows]
     enough = len(rows) >= 3
+    hinge = smooth_hinge_knees(log_p, gain) or {"fit": None, "bend_center": None, "half_slope": None}
     return {
         "n_capacities": len(rows),
+        "bend_center": hinge["bend_center"],
         "interior_maximum": interior_maximum(log_p, gain) if enough else None,
+        "half_slope": hinge["half_slope"],
         "elbow": two_segment_elbow(log_p, gain),
-        "half_slope": half_slope_capacity(log_p, gain),
+        "smooth_hinge_fit": hinge["fit"],
         "bootstrap": bootstrap_knees(log_p, [r["delta_h_reuse_by_seed"] for r in rows], n_draws=n_draws, rng=rng) if enough else None,
     }
 
@@ -1894,6 +2136,43 @@ def _alignment(
     }
 
 
+def _log_knee_ratio_against_supply(
+    log_knee_ratio: Mapping[str, Mapping[str, Any]],
+    sources: Mapping[str, Mapping[str, float]],
+    *,
+    corpus_cap_bits: Mapping[str, float],
+) -> dict[str, Any]:
+    """Shared-shape log knee ratios beside each source's prediction, and on the `eta` axis where it predicts zero.
+
+    For `a/b` InfoSD predicts `ln(P*_a / P*_b) = ln(c_b / c_a)`. `log_eta_ratio` is measured minus predicted:
+    the knees' log ratio in `eta = c(t) P / K_reuse` with one demand for every objective, which cancels.
+    `log_eta_ratio_corpus_cap` takes each objective's own corpus cap `D delta_h_reuse` as its demand instead.
+    The supply constants enter as given, so the intervals carry the knees' seed scatter only. A source with
+    zero supply for an objective predicts no finite knee and gives None.
+    """
+    by_source: dict[str, Any] = {}
+    for name, c in sources.items():
+        by_source[name] = {}
+        for pair, measured in log_knee_ratio.items():
+            a, b = pair.split("/")
+            if a not in c or b not in c:
+                continue
+            predicted = math.log(c[b] / c[a]) if c[a] > 0.0 and c[b] > 0.0 else None
+            read = predicted is not None and measured["value"] is not None
+            caps = read and corpus_cap_bits[a] > 0.0 and corpus_cap_bits[b] > 0.0
+            by_source[name][pair] = {
+                "predicted_log_knee_ratio": predicted,
+                "log_eta_ratio": measured["value"] - predicted if read else None,
+                "log_eta_ratio_interval_95": (
+                    [q - predicted for q in measured["interval_95"]] if read and measured["interval_95"] else None
+                ),
+                "log_eta_ratio_corpus_cap": (
+                    measured["value"] - predicted - math.log(corpus_cap_bits[a] / corpus_cap_bits[b]) if caps else None
+                ),
+            }
+    return by_source
+
+
 def _mlm_reference_curve(runs_dir: Path, m_superfamilies: int) -> list[dict[str, Any]]:
     """Seed-mean `mlm_15` curve of the finished demand calibration on the same superfamilies and held-out sets."""
     by_scale: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
@@ -1921,12 +2200,72 @@ def _format_p(p: float) -> str:
     return f"{p / 1.0e6:.3g}M"
 
 
+def _format_factor(log_ratio: float) -> str:
+    return f"x{math.exp(log_ratio):.3g}"
+
+
+def _format_p_interval(entry: Mapping[str, Any] | None) -> str:
+    interval = entry and entry["p_interval_95"]
+    return f" (95% interval {_format_p(interval[0])} to {_format_p(interval[1])})" if interval else ""
+
+
+def _shared_shape_reading(label: str, joint: Mapping[str, Any]) -> list[str]:
+    shape, collapse = joint["shape"], joint["collapse"]
+    ratios = "; ".join(
+        f"{pair} {_format_factor(r['value'])}"
+        + (f" (95% interval {_format_factor(r['interval_95'][0])} to {_format_factor(r['interval_95'][1])})" if r["interval_95"] else "")
+        for pair, r in joint["log_knee_ratio"].items()
+        if r["value"] is not None
+    )
+    lines = [
+        f"{label}, shared-shape fit of {', '.join(joint['objectives'])} (width {shape['transition_width_efolds']:.2g} e-folds, "
+        f"end-to-rise slope ratio {shape['end_to_rise_slope_ratio']:+.2f}, bend resolved by "
+        f"{', '.join(shape['bend_resolved_by']) or 'no objective'}): " + (f"knee ratios {ratios}." if ratios else "no knee ratio is read.")
+    ]
+    for source, pairs in joint["by_supply_source"].items():
+        shown = [
+            f"{pair} predicted {_format_factor(e['predicted_log_knee_ratio'])}, measured over predicted {_format_factor(e['log_eta_ratio'])}"
+            + (
+                f" ({_format_factor(e['log_eta_ratio_interval_95'][0])} to {_format_factor(e['log_eta_ratio_interval_95'][1])})"
+                if e["log_eta_ratio_interval_95"]
+                else ""
+            )
+            for pair, e in pairs.items()
+            if e["log_eta_ratio"] is not None
+        ]
+        if shown:
+            lines.append(f"  {source}: " + "; ".join(shown) + ".")
+    separate = ", ".join(
+        f"{o} width {fit['transition_width_efolds']:.2g}"
+        + (f" slope ratio {fit['end_to_rise_slope_ratio']:+.2f}" if fit["end_to_rise_slope_ratio"] is not None else " without a rise")
+        for o, fit in collapse["separate_shapes"].items()
+    )
+    if collapse["shapes_differ"] is None:
+        lines.append(
+            f"  Shapes: no replicate seeds to judge the shared shape against (residual sum of squares "
+            f"{collapse['rss_shared_shape']:.3g} against {collapse['rss_separate_shapes']:.3g} for separate shapes: {separate})."
+        )
+    else:
+        measure = (
+            f"an excess mean square of {collapse['excess_mean_square_over_seed_variance']:.1f} times the seed variance of a "
+            f"capacity mean (5% critical value {collapse['critical_value']:.1f})"
+        )
+        lines.append(
+            f"  The shapes differ: the shared shape costs {measure}; separate shapes are {separate}. The curves are "
+            "not shifted copies of one shape, so read the separate bend centres."
+            if collapse["shapes_differ"]
+            else f"  The shapes agree within seed noise: the shared shape costs {measure}."
+        )
+    return lines
+
+
 def _reading(result: Mapping[str, Any]) -> list[str]:
     """Plain-language reading of the numbers above; it describes and concludes nothing beyond them."""
     lines = [
         f"{result['inputs']['n_receipts_complete']} complete and {result['inputs']['n_receipts_running']} running "
         "receipts; a knee is read from an epoch once three capacities (interior maximum), four (elbow) or six "
-        "(half slope) exist."
+        "(bend centre, half slope, shared-shape fit) exist. Measured over predicted is the knee ratio on the eta "
+        "axis, where InfoSD predicts x1."
     ]
     for corpus_key, corpus in result["corpora"].items():
         for objective, block in corpus["objectives"].items():
@@ -1936,76 +2275,84 @@ def _reading(result: Mapping[str, Any]) -> list[str]:
                 continue
             epoch = usable[-1]
             knee = block["knees"][epoch]
-            top, elbow = knee["interior_maximum"], knee["elbow"]
+            boot, centre, top, half, elbow = (knee[k] for k in ("bootstrap", "bend_center", "interior_maximum", "half_slope", "elbow"))
             head = f"{corpus_key} {objective}, epoch {epoch}, {knee['n_capacities']} capacities: held-out reusable gain "
-            if top["position"] == "interior":
-                interval = knee["bootstrap"]["interior_maximum"]["p_interval_95"]
+            if centre is None:
+                head += "has too few capacities for a smooth fit."
+            elif centre["p"] is None:
+                head += f"has no bend centre ({centre['position']})."
+            else:
+                fit = knee["smooth_hinge_fit"]
                 head += (
-                    f"peaks at P = {_format_p(top['p'])}"
-                    + (f" (seed bootstrap {_format_p(interval[0])} to {_format_p(interval[1])})" if interval else "")
-                    + f" and is {top['drop_to_largest_capacity']:.3f} bits/res lower at the largest capacity."
+                    f"bends at P = {_format_p(centre['p'])}{_format_p_interval(boot['bend_center'])} over "
+                    f"{fit['transition_width_efolds']:.2g} e-folds, slope {fit['rise_slope_per_decade']:+.3f} then "
+                    f"{fit['end_slope_per_decade']:+.3f} bits/res per decade."
+                )
+            if top["position"] == "interior":
+                head += (
+                    f" It peaks at P = {_format_p(top['p'])}{_format_p_interval(boot['interior_maximum'])} and is "
+                    f"{top['drop_to_largest_capacity']:.3f} bits/res lower at the largest capacity."
                 )
             elif top["position"] == "below_smallest_capacity":
-                head += "is highest at the smallest capacity: the turnover lies below the grid."
+                head += " It is highest at the smallest capacity: the turnover lies below the grid."
             else:
-                head += "has no over-capacity turnover up to the largest capacity."
+                head += " No over-capacity turnover up to the largest capacity."
+            if half is not None:
+                head += (
+                    f" Half-slope capacity P = {_format_p(half['p'])}{_format_p_interval(boot['half_slope'])}."
+                    if half["p"] is not None
+                    else f" No half-slope capacity ({half['position']})."
+                )
             if elbow is not None:
                 head += (
                     f" Two-segment elbow at P = {_format_p(elbow['p'])}, slope {elbow['slope_below_per_decade']:+.3f} then "
                     f"{elbow['slope_above_per_decade']:+.3f} bits/res per decade"
                     + (" (smooth curvature: the elbow follows the grid centre, not the knee)." if elbow["smooth_curvature"] else ".")
                 )
-            half = knee["half_slope"]
-            if half is not None and half["p"] is not None:
-                interval = knee["bootstrap"]["half_slope"]["p_interval_95"]
-                head += f" Half-slope capacity P = {_format_p(half['p'])}" + (
-                    f" (seed bootstrap {_format_p(interval[0])} to {_format_p(interval[1])})." if interval else "."
-                )
-            elif half is not None:
-                head += f" No half-slope capacity ({half['position']})."
             first = block["regimes"]["first_epoch_with_interior_maximum"]
             head += f" First epoch with an interior maximum: {first if first is not None else 'none yet'}."
             lines.append(head)
         for epoch in reversed(list(corpus["alignment"])):
-            tables = corpus["alignment"][epoch]
-            combined = tables[COMBINED_KNEE]
-            if combined["spread_raw_p"] is None:
+            tables, joint = corpus["alignment"][epoch], corpus["shared_shape_fit"].get(epoch)
+            if joint is None and all(table["spread_raw_p"] is None for table in tables.values()):
                 continue
-            used = combined["estimator_used"]
-            knees = ", ".join(f"{o} {_format_p(p)} by {used[o]}" for o, p in combined["knee_p"].items())
-            lines.append(
-                f"{corpus_key}, epoch {epoch}, alignment: knees ({knees}) span {combined['spread_raw_p']:.1f}x in raw P."
-                + (
-                    " The estimators are mixed: on one curve the interior maximum lies above the half-slope capacity,"
-                    " so part of this spread is the estimators' offset; compare the half_slope row."
-                    if len(set(used.values())) > 1
-                    else ""
-                )
-            )
-            for source, entry in combined["by_supply_source"].items():
-                if len(entry["c_times_knee_p_bits"]) < 2:
-                    continue
-                spread = entry["spread_c_times_knee_p"]
-                lines.append(
-                    f"  {source}: "
-                    + (
-                        f"{spread:.1f}x in c(t) P."
-                        if spread is not None
-                        else "zero supply measured for an objective, so no finite spread."
-                    )
-                )
+            label = f"{corpus_key}, epoch {epoch}"
             for estimator in KNEE_ESTIMATORS:
                 table = tables[estimator]
-                if table["spread_raw_p"] is None:
-                    continue
                 knees = ", ".join(f"{o} {_format_p(p)}" for o, p in table["knee_p"].items())
+                if estimator == "bend_center":
+                    none = ", ".join(
+                        f"{o} {block['knees'][epoch][estimator]['position'] if block['knees'][epoch][estimator] else 'too few capacities'}"
+                        for o, block in corpus["objectives"].items()
+                        if epoch in block["knees"] and o not in table["knee_p"]
+                    )
+                    knees = "; ".join(part for part in (knees, f"none for {none}" if none else "") if part)
+                elif table["spread_raw_p"] is None:
+                    continue
                 smooth = estimator == "elbow" and any(
                     corpus["objectives"][o]["knees"][epoch]["elbow"]["smooth_curvature"] for o in table["knee_p"]
                 )
                 lines.append(
-                    f"{corpus_key}, epoch {epoch}, {estimator} alone: knees ({knees}) span {table['spread_raw_p']:.1f}x in raw P"
+                    f"{label}, {estimator}: knees ({knees})"
+                    + (f" span {table['spread_raw_p']:.1f}x in raw P" if table["spread_raw_p"] is not None else "")
                     + (" (smooth curvature: these elbows follow the grid centre)." if smooth else ".")
                 )
+                if estimator != "bend_center":
+                    continue
+                for source, entry in table["by_supply_source"].items():
+                    if len(entry["c_times_knee_p_bits"]) < 2:
+                        continue
+                    spread = entry["spread_c_times_knee_p"]
+                    lines.append(
+                        f"  {source}: "
+                        + (
+                            f"{spread:.1f}x in c(t) P."
+                            if spread is not None
+                            else "zero supply measured for an objective, so no finite spread."
+                        )
+                    )
+                if joint is not None:
+                    lines.extend(_shared_shape_reading(label, joint))
             break
         demand = corpus["demand"]
         if demand["K_reuse_published_bits"] is not None and demand["corpus_cap_bits"]:
@@ -2028,8 +2375,8 @@ def analyze_knee_sweep(
     """Analyse whatever receipts exist under `out_dir` (complete and running); nothing here refuses.
 
     Per corpus and objective: seed-mean curves against `P` at every trajectory epoch; the knee of
-    `delta_h_reuse` in `log P` by `interior_maximum`, `half_slope_capacity` and `two_segment_elbow` with
-    seed-bootstrap intervals;
+    `delta_h_reuse` in `log P` by `smooth_hinge_knees` (bend centre, half-slope capacity), `interior_maximum`
+    and `two_segment_elbow` with 95% intervals (`bootstrap_knees`);
     the two regimes (elbows before the first epoch with an interior maximum, maxima from then on);
     `E_gen`, `E_mem`, `W` and the trajectory turnover per capacity. Supply constants from three sources:
     (i) the earlier random-pool receipts under `receipts_root`, (ii) in-sweep, (iii) this trainer's
@@ -2039,8 +2386,8 @@ def analyze_knee_sweep(
     (`individual_bits_per_param`; `L_T` is the uncalibrated loss the model achieves on its training set,
     `L_H_cal` what those residues cost without memorizing them) it counts only bits that do not transfer to
     held-out homologs, a lower bound on `c(t)`; its maximum over capacities enters the alignment. Knees are
-    aligned per epoch across objectives against every source, for each estimator alone and for the combined
-    statistic (`COMBINED_KNEE`), which records the estimator used per objective.
+    aligned per epoch across objectives against every source, one estimator at a time (`alignment`), and the
+    knee ratios are measured directly by `shared_shape_fit` and set beside every source's prediction.
     """
     receipts = load_knee_receipts(out_dir)
     rng = np.random.default_rng(int(bootstrap_seed))
@@ -2065,6 +2412,7 @@ def analyze_knee_sweep(
             float(published["K_shared_bits"] + published["A_bits"] * float(m) ** published["alpha"]) if published else None
         )
         alignment: dict[str, Any] = {}
+        shared_shape: dict[str, Any] = {}
         caps_latest: dict[str, float] = {}
         for epoch in sorted({int(e) for block in objectives.values() for e in block["knees"]}):
             key = str(epoch)
@@ -2075,25 +2423,24 @@ def analyze_knee_sweep(
             }
             caps_latest.update(caps)
             sources = _supply_sources(epoch, prior=prior, pool=pool, objectives=objectives)
-            found = {
-                estimator: {
+            alignment[key] = {}
+            for estimator in KNEE_ESTIMATORS:
+                knee_p = {
                     o: block["knees"][key][estimator]["p"]
                     for o, block in objectives.items()
                     if key in block["knees"] and block["knees"][key][estimator] and block["knees"][key][estimator]["p"] is not None
                 }
-                for estimator in KNEE_ESTIMATORS
-            }
-            used = {
-                o: next(e for e in COMBINED_KNEE_ORDER if o in found[e])
-                for o in objectives
-                if any(o in found[e] for e in COMBINED_KNEE_ORDER)
-            }
-            found[COMBINED_KNEE] = {o: found[estimator][o] for o, estimator in used.items()}
-            alignment[key] = {
-                estimator: _alignment(knee_p, sources, corpus_cap_bits=caps, k_reuse_published_bits=k_reuse)
-                for estimator, knee_p in found.items()
-            }
-            alignment[key][COMBINED_KNEE]["estimator_used"] = used
+                alignment[key][estimator] = _alignment(knee_p, sources, corpus_cap_bits=caps, k_reuse_published_bits=k_reuse)
+            rows = {o: block["curves"][key] for o, block in objectives.items() if key in block["curves"]}
+            joint = shared_shape_fit(
+                {o: np.log([r["n_params_total"] for r in curve]) for o, curve in rows.items()},
+                {o: [r["delta_h_reuse_by_seed"] for r in curve] for o, curve in rows.items()},
+                n_draws=int(bootstrap_draws),
+                rng=rng,
+            )
+            if joint is not None:
+                joint["by_supply_source"] = _log_knee_ratio_against_supply(joint["log_knee_ratio"], sources, corpus_cap_bits=caps)
+                shared_shape[key] = joint
 
         contrast = None
         reference = _mlm_reference_curve(reference_dir, m) if reference_dir.is_dir() else []
@@ -2125,6 +2472,7 @@ def analyze_knee_sweep(
             },
             "objectives": objectives,
             "alignment": alignment,
+            "shared_shape_fit": shared_shape,
             "mlm_15_contrast_with_demand_calibration": contrast,
         }
 
@@ -2142,12 +2490,18 @@ def analyze_knee_sweep(
         "definitions": {
             "knee_axis": "n_params_total; knees are read from delta_h_reuse = log2(20) - L_H_cal",
             "turnover_min_drop_bits": TURNOVER_MIN_DROP_BITS,
-            "half_slope": (
-                "capacity at which the slope of a smooth-hinge fit in log P has fallen to half its maximum; reported "
-                f"when the smallest capacity shows at least {HALF_SLOPE_OBSERVED_FRACTION} of that maximum"
+            "intervals": POOLED_SCALE_BOOTSTRAP_NOTE,
+            "bend_center": (
+                "centre of the bend of a smooth-hinge fit in log P, where the slope is midway between its rise and its "
+                f"end slope; read when the grid extends {BEND_RESOLVED_MIN_WIDTHS} fitted widths to each side of it"
             ),
-            "alignment_statistic": (
-                f"{COMBINED_KNEE}: per objective the interior maximum where one exists, else the half-slope capacity"
+            "half_slope": (
+                "capacity at which the slope of the smooth-hinge fit has fallen to half its maximum; read when the "
+                f"smallest capacity shows at least {HALF_SLOPE_OBSERVED_FRACTION} of that maximum"
+            ),
+            "shared_shape_fit": (
+                "one fit of all objectives' curves with a shared width and end-to-rise slope ratio and a location, rise "
+                "and level per objective; log_knee_ratio[a/b] = ln(P_a / P_b) of the locations, natural logarithm"
             ),
             "E_gen_peak_fraction": E_GEN_PEAK_FRACTION,
             "E_mem_individual_bits": E_MEM_INDIVIDUAL_BITS,
