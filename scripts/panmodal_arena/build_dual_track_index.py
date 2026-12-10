@@ -174,7 +174,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--shield-dir",
         type=Path,
         default=None,
-        help="Optional shield directory (containing holdout_sha256.bin) for exact test-sequence audit.",
+        help=(
+            "Sealed shield directory: every shard is gated on its shield provenance (current shield, or a recorded "
+            "predecessor plus Layer-1 exact eviction of the newer targets)."
+        ),
+    )
+    p.add_argument(
+        "--shield-delta-receipts-root",
+        type=Path,
+        default=None,
+        help="Delta-screen receipts root (default: <megacorpus-root>/shield_delta_screens).",
+    )
+    p.add_argument(
+        "--certify-delta-layer1-only",
+        action="store_true",
+        help=(
+            "Admit Track A shards that predate a shield delta and lack a delta-screen receipt, certified at "
+            "Layer-1 exact only for the delta targets (recorded in the index's shield_certification)."
+        ),
     )
     p.add_argument(
         "--tracks",
@@ -201,13 +218,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-source-tags",
         type=str,
         default="",
-        help="Optional comma-separated source_tag prefixes to include (modular source toggle).",
+        help="Comma-separated exact source_tags to include; a trailing `*` marks an explicit prefix (e.g. `uniref*`).",
     )
     p.add_argument(
         "--exclude-source-tags",
         type=str,
         default="",
-        help="Optional comma-separated source_tag prefixes to exclude (modular source toggle).",
+        help="Comma-separated exact source_tags to exclude; a trailing `*` marks an explicit prefix.",
     )
 
     # WSD 70%-80% plateau bifurcation plan options
@@ -260,6 +277,8 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             require_nonempty=bool(args.require_nonempty),
             include_source_tags=inc_tags,
             exclude_source_tags=exc_tags,
+            delta_receipts_root=args.shield_delta_receipts_root,
+            certify_delta_layer1_only=bool(args.certify_delta_layer1_only),
         )
         ta_fam_counts = count_index_distinct_annotated_families(
             ta_doc,
@@ -283,6 +302,8 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             "total_residues_3d": ta_doc["total_residues_3d"],
             "n_distinct_annotated_families": ta_doc["n_distinct_annotated_families"],
             "composition": ta_doc["composition"],
+            "deduplication_summary": ta_doc["deduplication_summary"],
+            "shield_certification": ta_doc["shield_certification"],
         }
 
     if args.tracks in ("both", "track_b"):
@@ -322,6 +343,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             "n_distinct_annotated_families": tb_doc["n_distinct_annotated_families"],
             "composition": tb_doc["composition"],
             "deduplication_summary": tb_doc["deduplication_summary"],
+            "shield_certification": tb_doc["shield_certification"],
         }
 
     if not bool(args.skip_bifurcation_plan):

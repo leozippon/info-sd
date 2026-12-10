@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Distributed Zero-Leakage Pan-Modal Megacorpus Streamer & LAN Shard Hub for Xirang.
 
-Provides four self-contained subcommands with hard `os.statvfs` root-overlay protection:
+Provides self-contained subcommands with hard `os.statvfs` root-overlay protection:
   1. `prepare-shield`: Packages the consolidated 3-Layer Decontamination Shield
      (`layer1_forbidden_sigs.txt`, `layer1_forbidden_accs.txt.gz`, `layer1_clean_acc_fam.tsv.gz`,
      `holdout_sha256.bin`, `strict_30.dmnd`, `homolog_50.dmnd`, `foldseek_targets/` + target map,
      plus `diamond` and `foldseek` binaries) onto `/dev/shm/liuzipeng/megacorpus_shield/`.
   2. `hub-server`: Runs on the shared-volume storage node (`/home/dataset-assist-0/liuzipeng/s3_5_panmodal_megacorpus/`),
-     receiving compact binary memmap shards over the datacenter LAN, verifying per-file SHA-256 seals,
-     atomically committing `seq_shards/` and `struct3d_shards/`, and updating `build_progress.json`.
+     receiving compact binary memmap shards over the datacenter LAN, verifying per-file SHA-256 seals once on
+     upload (cached thereafter), atomically committing `seq_shards/` and `struct3d_shards/`, updating
+     `build_progress.json`, and serving a leased work queue (`/work_pop`, `/work_renew`, `/work_ack`; expired
+     leases are reclaimed, and a stale lease token can neither renew nor ack).
   3. `stream-struct3d`: Streams EBI AlphaFold v6 tarballs (`swissprot_pdb_v6.tar` + `UP*_v6.tar`) and
      `CATH-S40` via `curl` -> streaming `tarfile.open(..., mode='r|*')` -> 4-atom `[N, CA, C, O]` +
      `mean_plddt >= 75.0` + `50 <= L <= 1024` + Layer-1 -> batches of `~25,000` through Layer-2
@@ -18,6 +20,13 @@ Provides four self-contained subcommands with hard `os.statvfs` root-overlay pro
      `OMG_prot50` (`32` parquet shards via multi-range HTTP download), filtering `50 <= L <= 1024`,
      `AA20`, Shannon entropy `H >= 2.85`, exact 64-bit/SHA-256 deduplication, Layer-1 purge, and
      Layer-2 `DIAMOND --ultra-sensitive --masking 0` -> emits compact `uint8` memmap `seq_shards`.
+     Named sources are fail-closed: terminal `*` is stripped, internal stops reject the record, a non-empty
+     source that yields 0 records raises, MGnify `FL=0` fragments can be split off Track A, and every shard
+     carries exactly one `source_tag`. Predicted Foldseek-DB structures need a per-entry pLDDT (and pTM) map.
+  5. `extend-shield`: Seals a new shield = existing shield + delta targets (new homolog panels, CATH 4.2
+     held-out chains at all three layers), recording the predecessor and the delta files in `lineage`.
+  6. `delta-screen`: Screens one sealed Track A shard against only a shield delta (Layer-2, plus Layer-3 for
+     3D) and writes the receipt the index builder requires for shards sealed against the predecessor.
 """
 from __future__ import annotations
 
@@ -46,6 +55,7 @@ from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zlib
 
 # Enforce zero GPU visibility before importing torch via megacorpus
@@ -83,6 +93,7 @@ from src.infosd.panmodal_arena.dual_track_index import (  # noqa: E402
 )
 from src.infosd.panmodal_arena.megacorpus import (  # noqa: E402
     ALPHAFOLD_CDN_PDB_V6_TEMPLATE,
+    ATOM_ORDER,
     CANONICAL_EBI_AFDB_V6_TARBALLS,
     Layer1ShieldIndex,
     MEGACORPUS_PROGRESS_SCHEMA,
@@ -91,11 +102,14 @@ from src.infosd.panmodal_arena.megacorpus import (  # noqa: E402
     MEGACORPUS_STRUCT3D_SHARD_SCHEMA,
     OMG_PROT50_HF_OFFICIAL_TEMPLATE,
     OMG_PROT50_NUM_SHARDS,
+    SequenceMegacorpusShard,
     StreamingCandidate3D,
+    Struct3DMegacorpusShard,
     UNIREF90_UNIPROT_HTTPS_URL,
     assert_safe_storage_mount,
     assert_scratch_budget,
     collect_decontamination_shield_fingerprints,
+    decode_tokens_u8,
     encode_aa20_bytes,
     enforce_cpu_only_worker_limits,
     extract_uniprot_accession,
@@ -104,10 +118,12 @@ from src.infosd.panmodal_arena.megacorpus import (  # noqa: E402
     iter_afdb_tar_stream,
     iter_foldseek_flat_db,
     load_afdb_cluster_rep_plddt_map,
+    load_entry_quality_tsv,
     measure_directory_gib,
     normalize_family_id,
     parse_ncaco_pdb_bytes,
     partition_afdb_tarballs_balanced,
+    run_diamond_against_prebuilt_dmnd,
     screen_batch_layer2_diamond,
     screen_batch_layer3_foldseek_and_3di,
     seq_sha256_bytes32,
@@ -179,11 +195,7 @@ def _build_exact_only_layer1_shield(full_layer1: Layer1ShieldIndex) -> Layer1Shi
     return Layer1ShieldIndex(
         forbidden_sigs=frozenset(),
         forbidden_accs=set(),
-        clean_acc_to_fam={
-            acc: fam
-            for acc, fam in full_layer1.clean_acc_to_fam.items()
-            if fam not in ("FORBIDDEN", "FORBIDDEN_BRIDGE")
-        },
+        clean_acc_to_fam=full_layer1.clean_acc_to_fam.without(labels=("FORBIDDEN", "FORBIDDEN_BRIDGE")),
         holdout_sha256_b32=full_layer1.holdout_sha256_b32,
         holdout_hash64=full_layer1.holdout_hash64,
     )
@@ -1011,6 +1023,399 @@ def prepare_consolidated_3layer_shield(
     return manifest
 
 
+SHIELD_DELTA_RECEIPT_SCHEMA: str = "panmodal_megacorpus_shield_delta_screen_receipt"
+SHIELD_DELTA_DIRNAME: str = "delta"
+SHIELD_DELTA_RECEIPTS_DIRNAME: str = "shield_delta_screens"
+CATH42_BENCHMARK_SOURCE: str = "cath42_ingraham2019"
+_FOLDSEEK_DB_SUFFIXES: tuple[str, ...] = ("", "_ss", "_ca", "_h")
+
+
+def _read_fasta_pairs(path: Path) -> list[tuple[str, str]]:
+    return [(rid, sq) for rid, _fam, sq in _iter_fasta_records(path)]
+
+
+def _diamond_dump_sequences(diamond_bin: Path, dmnd: Path, out_fasta: Path) -> list[tuple[str, str]]:
+    subprocess.run([str(diamond_bin), "getseq", "-d", str(dmnd), "--out", str(out_fasta), "--quiet"], check=True)
+    pairs = _read_fasta_pairs(out_fasta)
+    if not pairs:
+        raise RuntimeError(f"diamond getseq returned 0 sequences from {dmnd}")
+    return pairs
+
+
+def _shield_file_fingerprints(shield_dir: Path, rels: Iterable[str]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for rel in rels:
+        fp = shield_dir / rel
+        if fp.is_file():
+            out[rel] = {"size_bytes": int(fp.stat().st_size), "sha256": sha256_file(fp)}
+    return out
+
+
+def _load_cath42_benchmark_chains(
+    chain_set_jsonl: Path,
+    splits_json: Path,
+    split_names: Sequence[str],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Load the Ingraham et al. (2019) CATH 4.2 held-out chains (sequence + N/CA/C/O backbone) for `split_names`."""
+    splits = json.loads(splits_json.read_text(encoding="utf-8"))
+    wanted: dict[str, str] = {}
+    for split in split_names:
+        if split not in splits:
+            raise KeyError(f"CATH 4.2 split {split!r} missing from {splits_json}")
+        for name in splits[split]:
+            wanted[str(name)] = split
+    chains: list[dict[str, Any]] = []
+    with chain_set_jsonl.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            row = json.loads(line)
+            name = str(row.get("name", ""))
+            if name not in wanted:
+                continue
+            coords = np.stack(
+                [np.asarray(row["coords"][atom], dtype=np.float32).reshape(-1, 3) for atom in ATOM_ORDER],
+                axis=1,
+            )
+            seq = str(row["seq"]).strip().upper()
+            if coords.shape[0] != len(seq):
+                raise ValueError(f"CATH 4.2 chain {name}: {coords.shape[0]} coordinates for {len(seq)} residues")
+            mask = np.isfinite(coords).all(axis=(1, 2))
+            chains.append(
+                {
+                    "name": name,
+                    "split": wanted[name],
+                    "sequence": seq,
+                    "coords": np.nan_to_num(coords, nan=0.0),
+                    "mask": mask,
+                }
+            )
+    missing = sorted(set(wanted) - {c["name"] for c in chains})
+    if missing:
+        raise RuntimeError(f"{len(missing)} CATH 4.2 held-out chains absent from {chain_set_jsonl}: {missing[:5]}")
+    provenance = {
+        "chain_set_jsonl_sha256": sha256_file(chain_set_jsonl),
+        "chain_set_splits_json_sha256": sha256_file(splits_json),
+        "n_chains_by_split": dict(sorted(Counter(c["split"] for c in chains).items())),
+        "n_chains_with_backbone": int(sum(1 for c in chains if int(c["mask"].sum()) >= 20)),
+    }
+    return chains, provenance
+
+
+
+def extend_shield_with_delta_targets(
+    *,
+    shield_dir: Path,
+    output_shield_dir: Path,
+    work_dir: Path,
+    delta_id: str,
+    s3_4_bundle_dirs: Sequence[Path],
+    homolog_splits: Sequence[str],
+    cath42_chain_set_jsonl: Path,
+    cath42_splits_json: Path,
+    cath42_split_names: Sequence[str] = ("test", "validation"),
+    threads: int = 4,
+) -> dict[str, Any]:
+    """Write a new sealed shield = `shield_dir` + delta targets, recording the predecessor in `lineage`.
+
+    Delta targets: `homolog_splits` panels from every bundle in `s3_4_bundle_dirs` (the union, when several bundle
+    variants of a panel exist) join `homolog_50` (<50% identity rule, as in
+    `prepare-shield`); CATH 4.2 held-out chains join `strict_30` (<30% + twilight rule), the Layer-3 Foldseek target
+    DB (as unseen-fold targets), and `holdout_sha256.bin`. Delta-only DIAMOND/Foldseek DBs and the delta holdout
+    digests are written under `delta/<delta_id>/` for screening shards that were sealed against the predecessor.
+    """
+    from scripts.panmodal_arena.build_panmodal_zero_leakage_corpus import decode_packed_store_fast
+
+    delta_id = slugify_source_tag(delta_id)
+    if output_shield_dir.exists():
+        raise FileExistsError(f"Refusing to overwrite existing shield directory {output_shield_dir}")
+    diamond_bin = shield_dir / "bin/diamond"
+    foldseek_bin = shield_dir / "bin/foldseek"
+    old_fps = collect_decontamination_shield_fingerprints(shield_dir, require_layer3=True)
+    old_manifest = json.loads((shield_dir / "shield_manifest.json").read_text(encoding="utf-8"))
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    strict_pairs = _diamond_dump_sequences(diamond_bin, shield_dir / "strict_30.dmnd", work_dir / "old_strict_30.fasta")
+    homolog_pairs = _diamond_dump_sequences(diamond_bin, shield_dir / "homolog_50.dmnd", work_dir / "old_homolog_50.fasta")
+    strict_shas = {seq_sha256(sq) for _, sq in strict_pairs}
+    homolog_shas = {seq_sha256(sq) for _, sq in homolog_pairs}
+    old_holdout_raw = (shield_dir / "holdout_sha256.bin").read_bytes()
+    old_holdout = {old_holdout_raw[i : i + 32] for i in range(0, len(old_holdout_raw), 32)}
+
+    new_holdout: set[bytes] = set()
+    delta_h50: list[tuple[str, str]] = []
+    h50_by_src: Counter[str] = Counter()
+    split_inputs: dict[str, Any] = {}
+    for bundle_dir, split in ((b, sp) for b in s3_4_bundle_dirs for sp in homolog_splits):
+        npz_p = bundle_dir / f"splits/{split}.npz"
+        store, meta = load_packed_split_npz(npz_p)
+        split_inputs[f"{bundle_dir.name}/{split}"] = {"sha256": sha256_file(npz_p), "n_sequences": int(len(meta["ids"]))}
+        for idx, raw_sq in enumerate(decode_packed_store_fast(store)):
+            sq = str(raw_sq).strip().upper()
+            if len(sq) < 20 or not set(sq).issubset(AA20_SET):
+                continue
+            sh = seq_sha256(sq)
+            new_holdout.add(bytes.fromhex(sh))
+            if sh in strict_shas or sh in homolog_shas:
+                continue
+            homolog_shas.add(sh)
+            delta_h50.append((f"{split}|{meta['ids'][idx]}", sq))
+            h50_by_src[split] += 1
+
+    cath_chains, cath_provenance = _load_cath42_benchmark_chains(
+        cath42_chain_set_jsonl, cath42_splits_json, cath42_split_names
+    )
+    delta_s30: list[tuple[str, str]] = []
+    for ch in cath_chains:
+        sq = ch["sequence"]
+        new_holdout.add(bytes.fromhex(seq_sha256(sq)))
+        sh = seq_sha256(sq)
+        if len(sq) >= 20 and sh not in strict_shas:
+            strict_shas.add(sh)
+            delta_s30.append((f"{CATH42_BENCHMARK_SOURCE}_{ch['split']}|{ch['name']}", "".join(
+                c if c in AA20_SET else "X" for c in sq
+            )))
+    delta_holdout = sorted(new_holdout - old_holdout)
+
+    shutil.copytree(shield_dir, output_shield_dir)
+    out = output_shield_dir
+    delta_dir = out / SHIELD_DELTA_DIRNAME / delta_id
+    delta_dir.mkdir(parents=True, exist_ok=False)
+
+    def _makedb(fasta: Path, db: Path) -> None:
+        subprocess.run(
+            [str(diamond_bin), "makedb", "--in", str(fasta), "-d", str(db), "--tmpdir", str(work_dir), "--quiet"],
+            check=True,
+        )
+
+    _write_fasta(out / "strict_30.fasta", [*strict_pairs, *delta_s30])
+    _write_fasta(out / "homolog_50.fasta", [*homolog_pairs, *delta_h50])
+    _makedb(out / "strict_30.fasta", out / "strict_30")
+    _makedb(out / "homolog_50.fasta", out / "homolog_50")
+    if delta_s30:
+        _write_fasta(delta_dir / "delta_strict_30.fasta", delta_s30)
+        _makedb(delta_dir / "delta_strict_30.fasta", delta_dir / "delta_strict_30")
+    if delta_h50:
+        _write_fasta(delta_dir / "delta_homolog_50.fasta", delta_h50)
+        _makedb(delta_dir / "delta_homolog_50.fasta", delta_dir / "delta_homolog_50")
+    with (out / "holdout_sha256.bin").open("wb") as fh:
+        for d in sorted(old_holdout | new_holdout):
+            fh.write(d)
+    with (delta_dir / "delta_holdout_sha256.bin").open("wb") as fh:
+        for d in delta_holdout:
+            fh.write(d)
+
+    # Layer-3: delta Foldseek target DB of CATH 4.2 backbones, concatenated onto the predecessor target DB
+    tgt_pdb_dir = work_dir / "cath42_target_pdbs"
+    shutil.rmtree(tgt_pdb_dir, ignore_errors=True)
+    tgt_pdb_dir.mkdir(parents=True)
+    delta_tmap: dict[str, bool] = {}
+    for ch in cath_chains:
+        tkey = f"{CATH42_BENCHMARK_SOURCE}_{ch['name']}"
+        if write_ncaco_pdb_for_foldseek(
+            tgt_pdb_dir / f"{tkey}.pdb", ch["sequence"], ch["coords"], ch["mask"], min_residues=20
+        ):
+            delta_tmap[tkey] = True
+    if not delta_tmap:
+        raise RuntimeError("0 CATH 4.2 held-out chains produced a valid Foldseek target structure")
+    (delta_dir / "foldseek_target_db").mkdir()
+    subprocess.run(
+        [str(foldseek_bin), "createdb", str(tgt_pdb_dir), str(delta_dir / "foldseek_target_db/shield_db"),
+         "--threads", str(max(1, int(threads))), "-v", "0"],
+        check=True,
+    )
+    atomic_write_json_with_sha256(delta_dir / "foldseek_target_unseen_map.json", delta_tmap)
+    fs_old = shield_dir / "foldseek_target_db/shield_db"
+    fs_new = out / "foldseek_target_db/shield_db"
+    for p_old in (out / "foldseek_target_db").iterdir():
+        p_old.unlink()
+    for suf in _FOLDSEEK_DB_SUFFIXES:
+        subprocess.run(
+            [str(foldseek_bin), "concatdbs", f"{fs_old}{suf}", f"{delta_dir / 'foldseek_target_db/shield_db'}{suf}",
+             f"{fs_new}{suf}", "--threads", "1", "-v", "0"],
+            check=True,
+        )
+    full_tmap = {**json.loads((shield_dir / "foldseek_target_unseen_map.json").read_text(encoding="utf-8")), **delta_tmap}
+    atomic_write_json_with_sha256(out / "foldseek_target_unseen_map.json", full_tmap)
+
+    std_rels = (
+        "holdout_sha256.bin",
+        "layer1_forbidden_sigs.txt",
+        "strict_30.fasta",
+        "strict_30.dmnd",
+        "homolog_50.fasta",
+        "homolog_50.dmnd",
+        "foldseek_target_unseen_map.json",
+        "foldseek_target_db/shield_db",
+        "foldseek_target_db/shield_db.index",
+    )
+    delta_rels = [
+        f"{SHIELD_DELTA_DIRNAME}/{delta_id}/{rel}"
+        for rel in (
+            "delta_holdout_sha256.bin",
+            "delta_strict_30.dmnd",
+            "delta_homolog_50.dmnd",
+            "foldseek_target_unseen_map.json",
+            "foldseek_target_db/shield_db",
+            "foldseek_target_db/shield_db.index",
+        )
+    ]
+    manifest = json.loads(json.dumps(old_manifest))
+    manifest["created_utc"] = _now_utc()
+    manifest["layer1"]["n_holdout_exact_sha256"] = len(old_holdout | new_holdout)
+    manifest["layer2"]["n_strict_30_targets"] = len(strict_pairs) + len(delta_s30)
+    manifest["layer2"]["n_homolog_50_targets"] = len(homolog_pairs) + len(delta_h50)
+    manifest["layer2"]["strict_30_by_source"][f"{CATH42_BENCHMARK_SOURCE}_{'_'.join(cath42_split_names)}"] = len(delta_s30)
+    for src, n in h50_by_src.items():
+        manifest["layer2"]["homolog_50_by_source"][src] = int(n)
+    manifest["layer3"]["n_total_foldseek_3d_targets"] = len(full_tmap)
+    manifest["layer3"]["n_unseen_fold_3d_targets"] = int(manifest["layer3"]["n_unseen_fold_3d_targets"]) + len(delta_tmap)
+    manifest["shield_files"] = _shield_file_fingerprints(out, std_rels)
+    manifest["lineage"] = [
+        *old_manifest.get("lineage", []),
+        {
+            "delta_id": delta_id,
+            "created_utc": _now_utc(),
+            "predecessor_holdout_sha256": old_fps["holdout_sha256.bin"]["sha256"],
+            "predecessor_shield_files": old_fps,
+            "added_holdout_exact_sha256": len(delta_holdout),
+            "added_homolog_50_by_source": dict(sorted(h50_by_src.items())),
+            "added_strict_30": {CATH42_BENCHMARK_SOURCE: len(delta_s30)},
+            "added_foldseek_3d_targets": {CATH42_BENCHMARK_SOURCE: len(delta_tmap)},
+            "inputs": {"homolog_splits": split_inputs, CATH42_BENCHMARK_SOURCE: cath_provenance},
+            "delta_files": _shield_file_fingerprints(out, delta_rels),
+        },
+    ]
+    assert_no_forbidden_infra_strings(manifest, label="shield_manifest.json")
+    atomic_write_json_with_sha256(out / "shield_manifest.json", manifest)
+    shutil.rmtree(tgt_pdb_dir, ignore_errors=True)
+    return manifest
+
+
+def _shield_lineage_entry(shield_dir: Path, delta_id: str) -> dict[str, Any]:
+    sm = json.loads((shield_dir / "shield_manifest.json").read_text(encoding="utf-8"))
+    for entry in sm.get("lineage", []):
+        if entry.get("delta_id") == delta_id:
+            return entry
+    raise KeyError(f"Shield {shield_dir} has no lineage entry with delta_id={delta_id!r}")
+
+
+def run_shield_delta_screen(
+    *,
+    shard_dir: Path,
+    shard_kind: str,
+    shield_dir: Path,
+    delta_id: str,
+    work_dir: Path,
+    receipt_path: Path,
+    batch_sequences: int = 400_000,
+    threads: int = 4,
+) -> dict[str, Any]:
+    """Screen one sealed Track A shard against ONLY the delta targets of `delta_id` and write a receipt.
+
+    Sequence shards: Layer-2 DIAMOND vs `delta_strict_30` (<30% + twilight) and `delta_homolog_50` (<50%).
+    3D shards: the same Layer-2 pass on chain sequences plus Layer-3 Foldseek vs the delta target DB. Delta Layer-1
+    exact eviction is applied at index build time. The receipt lists evicted local indices for the index builder.
+    """
+    if shard_kind not in (SEQ_BASE_DIRNAME, STRUCT3D_BASE_DIRNAME):
+        raise ValueError(f"Delta screens apply to Track A shards only, got kind={shard_kind!r}")
+    entry = _shield_lineage_entry(shield_dir, delta_id)
+    delta_dir = shield_dir / SHIELD_DELTA_DIRNAME / delta_id
+    for rel, fp_info in entry["delta_files"].items():
+        if sha256_file(shield_dir / rel) != fp_info["sha256"]:
+            raise RuntimeError(f"Delta shield file {rel} does not match its lineage fingerprint")
+    manifest = verify_sealed_shard_dir(shard_dir, check_file_hashes=True)
+    if manifest is None:
+        raise RuntimeError(f"Shard {shard_dir} failed seal verification")
+    shard_holdout = manifest["decontamination_shields"]["holdout_sha256.bin"]["sha256"]
+    work_dir.mkdir(parents=True, exist_ok=True)
+    diamond_bin = shield_dir / "bin/diamond"
+    s30 = delta_dir / "delta_strict_30.dmnd"
+    h50 = delta_dir / "delta_homolog_50.dmnd"
+
+    is_seq = shard_kind == SEQ_BASE_DIRNAME
+    shard: SequenceMegacorpusShard | Struct3DMegacorpusShard
+    if is_seq:
+        shard = SequenceMegacorpusShard(shard_dir)
+        n_items = shard.n_sequences
+    else:
+        shard = Struct3DMegacorpusShard(shard_dir)
+        n_items = shard.n_chains
+
+    def _seq(i: int) -> str:
+        return decode_tokens_u8(shard.tokens[int(shard.offsets[i]) : int(shard.offsets[i + 1])])
+
+    evicted_l2: set[int] = set()
+    for b0 in range(0, n_items, int(batch_sequences)):
+        idxs = range(b0, min(n_items, b0 + int(batch_sequences)))
+        q_fa = work_dir / f"delta_q_{b0}.fasta"
+        _write_fasta(q_fa, ((f"i{i}", _seq(i)) for i in idxs))
+        try:
+            for dmnd, pid, twilight in ((s30, 30.0, True), (h50, 50.0, False)):
+                if dmnd.is_file():
+                    hits, _, _ = run_diamond_against_prebuilt_dmnd(
+                        diamond_bin, q_fa, dmnd, work_dir, tag=f"delta_{dmnd.stem}_{b0}",
+                        min_pident=pid, check_twilight_evalue=twilight, threads=threads,
+                    )
+                    evicted_l2.update(int(q[1:]) for q in hits)
+        finally:
+            q_fa.unlink(missing_ok=True)
+
+    evicted_l3: set[int] = set()
+    if not is_seq:
+        tmap = json.loads((delta_dir / "foldseek_target_unseen_map.json").read_text(encoding="utf-8"))
+        survivors = [i for i in range(n_items) if i not in evicted_l2]
+        for b0 in range(0, len(survivors), 5000):
+            batch_idx = survivors[b0 : b0 + 5000]
+            cands = []
+            for i in batch_idx:
+                r0, r1 = int(shard.offsets[i]), int(shard.offsets[i + 1])
+                sq = _seq(i)
+                cands.append(
+                    StreamingCandidate3D(
+                        record_id=f"delta_{i}",
+                        sequence=sq,
+                        tokens_u8=np.asarray(shard.tokens[r0:r1], dtype=np.uint8),
+                        coords_ncaco=np.asarray(shard.coords_ncaco[r0:r1], dtype=np.float16),
+                        coord_mask=np.asarray(shard.coord_mask[r0:r1], dtype=bool),
+                        plddt=np.full(r1 - r0, float(shard.mean_plddt[i]), dtype=np.float32),
+                        mean_plddt=float(shard.mean_plddt[i]),
+                        family_str="",
+                        family_id_u32=0,
+                        seq_sha256_b32=bytes(shard.seq_sha256[i]),
+                        source_kind="delta_screen",
+                        precomputed_3di_u8=np.asarray(shard.z1_3di[r0:r1], dtype=np.uint8),
+                    )
+                )
+            kept, _ = screen_batch_layer3_foldseek_and_3di(
+                shield_dir / "bin/foldseek",
+                cands,
+                delta_dir / "foldseek_target_db/shield_db",
+                tmap,
+                work_dir,
+                threads=threads,
+            )
+            kept_ids = {int(c.record_id.split("_", 1)[1]) for c, _ in kept}
+            evicted_l3.update(i for i in batch_idx if i not in kept_ids)
+
+    receipt = {
+        "schema": SHIELD_DELTA_RECEIPT_SCHEMA,
+        "delta_id": delta_id,
+        "shard_kind": shard_kind,
+        "shard_id": str(manifest["shard_id"]),
+        "manifest_sha256": sha256_file(shard_dir / "shard_manifest.json"),
+        "shard_holdout_sha256": shard_holdout,
+        "delta_files": entry["delta_files"],
+        "layers_screened": ["l2_diamond"] + ([] if is_seq else ["l3_foldseek"]),
+        "n_screened": int(n_items),
+        "n_evicted_l2_diamond": len(evicted_l2),
+        "n_evicted_l3_foldseek": len(evicted_l3),
+        "evicted_local_indices": sorted(evicted_l2 | evicted_l3),
+        "created_utc": _now_utc(),
+    }
+    assert_no_forbidden_infra_strings(receipt, label="shield_delta_screen_receipt")
+    atomic_write_json_with_sha256(receipt_path, receipt)
+    return receipt
+
+
 def _load_cached_3di_map(shield_dir: Path) -> dict[bytes, np.ndarray]:
     npz_p = shield_dir / "cached_s2_2_3di.npz"
     if not npz_p.is_file():
@@ -1030,8 +1435,21 @@ def _load_cached_3di_map(shield_dir: Path) -> dict[bytes, np.ndarray]:
 # --------------------------------------------------------------------------- #
 
 
+DEFAULT_TASK_PRIORITY: int = 100
+MAX_TASK_LEASE_EXPIRIES: int = 3
+
+
 class MegacorpusHubState:
-    """Thread-safe coordinator aggregating shard receipts & live partition heartbeats."""
+    """Thread-safe hub state: shard receipts verified once on upload, cached progress, and a leased work queue.
+
+    Shards are hashed in full exactly once (on upload, outside the lock); the hub then caches their manifest
+    summary and digest, so uploads and heartbeats never rescan the store. `refresh_progress()` performs an explicit
+    manifest-level rescan (sealed manifest + byte sizes) for operators and start-up.
+
+    Work-queue tasks are claimed with a lease (`lease_token`, `lease_expires_unix`). Only the current lease holder
+    may renew or acknowledge a task; expired leases are reclaimed into `pending/` (or `failed/` after
+    `MAX_TASK_LEASE_EXPIRIES` expiries), so a re-queued task never runs twice concurrently.
+    """
 
     def __init__(
         self,
@@ -1040,19 +1458,24 @@ class MegacorpusHubState:
         min_free_gib: float = 80.0,
         forbid_root_overlay: bool = True,
         auth_token: str = "",
+        lease_sec: float = 900.0,
     ) -> None:
         self.root = megacorpus_root.resolve()
         self.min_free_gib = float(min_free_gib)
         self.forbid_root_overlay = bool(forbid_root_overlay)
         self.auth_token = str(auth_token)
+        self.lease_sec = float(lease_sec)
         self.lock = threading.Lock()
         assert_safe_storage_mount(
             self.root,
             min_free_gib=self.min_free_gib,
             forbid_root_overlay=self.forbid_root_overlay,
         )
-        (self.root / "seq_shards").mkdir(parents=True, exist_ok=True)
-        (self.root / "struct3d_shards").mkdir(parents=True, exist_ok=True)
+        for kind in ALLOWED_SHARD_UPLOAD_KINDS:
+            (self.root / kind).mkdir(parents=True, exist_ok=True)
+        self.queue_root = self.root / "_work_queue"
+        for sub in ("pending", "running", "done", "failed"):
+            (self.queue_root / sub).mkdir(parents=True, exist_ok=True)
         self.partitions: dict[str, dict[str, Any]] = {}
         self.progress_path = self.root / "build_progress.json"
         if self.progress_path.is_file():
@@ -1062,139 +1485,121 @@ class MegacorpusHubState:
                     self.partitions = dict(prev["partitions"])
             except Exception:
                 pass
+        self.shards: dict[str, dict[str, dict[str, Any]]] = {}
+        self.seen_3d_sha: set[bytes] = set()
+        self.unique_3d_residues = 0
+        self.task_priority: dict[str, int] = {}
         self.refresh_progress()
 
+    # -- shard cache ------------------------------------------------------- #
+
+    def _register_shard_locked(self, kind: str, shard_dir: Path, doc: Mapping[str, Any]) -> None:
+        is_seq = doc.get("schema") == MEGACORPUS_SEQ_SHARD_SCHEMA
+        meta: dict[str, Any] = {
+            "shard_id": doc["shard_id"],
+            "source_tag": doc.get("source_tag", ""),
+            "manifest_sha256": sha256_file(shard_dir / "shard_manifest.json"),
+        }
+        if is_seq:
+            meta["n_sequences"] = int(doc["n_sequences"])
+            meta["total_tokens"] = int(doc["total_tokens"])
+            meta["n_distinct_annotated_families"] = int(doc.get("n_distinct_annotated_families", 0))
+        else:
+            meta["n_chains"] = int(doc["n_chains"])
+            meta["n_ca_reconstructed_chains"] = int(doc.get("n_ca_reconstructed_chains", 0))
+            meta["total_residues"] = int(doc["total_residues"])
+        self.shards.setdefault(kind, {})[str(doc["shard_id"])] = meta
+        if kind == STRUCT3D_BASE_DIRNAME and meta["n_chains"] > 0:
+            n_c = meta["n_chains"]
+            shas = np.fromfile(shard_dir / "seq_sha256.bin", dtype=np.uint8).reshape(n_c, 32)
+            offs = np.fromfile(shard_dir / "offsets.bin", dtype=np.int64)
+            for idx_c in range(n_c):
+                b32 = shas[idx_c].tobytes()
+                if b32 not in self.seen_3d_sha:
+                    self.seen_3d_sha.add(b32)
+                    self.unique_3d_residues += int(offs[idx_c + 1] - offs[idx_c])
+
+    def _progress_doc_locked(self) -> dict[str, Any]:
+        mount_info = assert_safe_storage_mount(
+            self.root,
+            min_free_gib=self.min_free_gib,
+            forbid_root_overlay=self.forbid_root_overlay,
+        )
+
+        def _pool(kind: str) -> list[dict[str, Any]]:
+            return [dict(m) for _, m in sorted(self.shards.get(kind, {}).items())]
+
+        seq_meta = _pool(SEQ_BASE_DIRNAME)
+        s3d_meta = _pool(STRUCT3D_BASE_DIRNAME)
+        comp_seq_meta = _pool(SEQ_COMPLEMENT_DIRNAME)
+        comp_s3d_meta = _pool(STRUCT3D_COMPLEMENT_DIRNAME)
+        return {
+            "schema": MEGACORPUS_PROGRESS_SCHEMA,
+            "updated_utc": _now_utc(),
+            "storage_free_gib": float(mount_info["avail_gib"]),
+            "storage_total_gib": float(mount_info["total_gib"]),
+            "sequence_pool": {
+                "n_shards": len(seq_meta),
+                "total_sequences": int(sum(s["n_sequences"] for s in seq_meta)),
+                "total_tokens": int(sum(s["total_tokens"] for s in seq_meta)),
+                "shards": seq_meta,
+            },
+            "struct3d_pool": {
+                "n_shards": len(s3d_meta),
+                "total_chains_raw": int(sum(s["n_chains"] for s in s3d_meta)),
+                "total_chains_dedup": len(self.seen_3d_sha),
+                "total_residues_dedup": int(self.unique_3d_residues),
+                "shards": s3d_meta,
+            },
+            "open_complement_sequence_pool": {
+                "n_shards": len(comp_seq_meta),
+                "total_sequences": int(sum(s["n_sequences"] for s in comp_seq_meta)),
+                "total_tokens": int(sum(s["total_tokens"] for s in comp_seq_meta)),
+                "shards": comp_seq_meta,
+            },
+            "open_complement_struct3d_pool": {
+                "n_shards": len(comp_s3d_meta),
+                "total_chains_raw": int(sum(s["n_chains"] for s in comp_s3d_meta)),
+                "total_residues_raw": int(sum(s["total_residues"] for s in comp_s3d_meta)),
+                "shards": comp_s3d_meta,
+            },
+            "partitions": dict(sorted(self.partitions.items())),
+        }
+
+    def _write_progress_locked(self) -> dict[str, Any]:
+        progress = self._progress_doc_locked()
+        assert_no_forbidden_infra_strings(progress, label="build_progress.json")
+        atomic_write_json_with_sha256(self.progress_path, progress)
+        return progress
+
     def refresh_progress(self) -> dict[str, Any]:
+        """Rescan every shard directory (manifest seal + byte sizes) and rewrite `build_progress.json`."""
         with self.lock:
-            mount_info = assert_safe_storage_mount(
-                self.root,
-                min_free_gib=self.min_free_gib,
-                forbid_root_overlay=self.forbid_root_overlay,
-            )
-            seq_shards_meta: list[dict[str, Any]] = []
-            seq_root = self.root / "seq_shards"
-            for d in sorted(seq_root.iterdir()):
-                if d.is_dir() and not d.name.startswith("."):
-                    doc = verify_sealed_shard_dir(d)
-                    if doc is not None and doc.get("schema") == MEGACORPUS_SEQ_SHARD_SCHEMA:
-                        seq_shards_meta.append(
-                            {
-                                "shard_id": doc["shard_id"],
-                                "source_tag": doc.get("source_tag", ""),
-                                "n_sequences": int(doc["n_sequences"]),
-                                "total_tokens": int(doc["total_tokens"]),
-                                "n_distinct_annotated_families": int(doc.get("n_distinct_annotated_families", 0)),
-                            }
-                        )
-
-            s3d_shards_meta: list[dict[str, Any]] = []
-            seen_3d_sha: set[bytes] = set()
-            unique_3d_chains = 0
-            unique_3d_residues = 0
-            s3d_root = self.root / "struct3d_shards"
-            verified_3d: list[tuple[int, str, Path, dict[str, Any]]] = []
-            for d in sorted(s3d_root.iterdir()):
-                if d.is_dir() and not d.name.startswith("."):
-                    doc = verify_sealed_shard_dir(d)
-                    if doc is not None and doc.get("schema") == MEGACORPUS_STRUCT3D_SHARD_SCHEMA:
-                        st_tag = str(doc.get("source_tag", "")).lower()
-                        is_cath = "cath" in d.name.lower() or "cath" in st_tag
-                        is_ca_rec = int(doc.get("n_ca_reconstructed_chains", 0)) > 0 or bool(
-                            doc.get("is_ca_reconstructed", False)
-                        )
-                        prio = 0 if is_cath else (2 if is_ca_rec else 1)
-                        verified_3d.append((prio, d.name, d, doc))
-            verified_3d.sort(key=lambda item: (item[0], item[1]))
-            for _prio, _dname, d, doc in verified_3d:
-                n_c = int(doc["n_chains"])
-                s3d_shards_meta.append(
-                    {
-                        "shard_id": doc["shard_id"],
-                        "source_tag": doc.get("source_tag", ""),
-                        "n_chains": n_c,
-                        "n_ca_reconstructed_chains": int(doc.get("n_ca_reconstructed_chains", 0)),
-                        "total_residues": int(doc["total_residues"]),
-                    }
+            self.shards = {}
+            self.seen_3d_sha = set()
+            self.unique_3d_residues = 0
+            for kind in ALLOWED_SHARD_UPLOAD_KINDS:
+                exp_schema = (
+                    MEGACORPUS_SEQ_SHARD_SCHEMA
+                    if kind in (SEQ_BASE_DIRNAME, SEQ_COMPLEMENT_DIRNAME)
+                    else MEGACORPUS_STRUCT3D_SHARD_SCHEMA
                 )
-                sha_p = d / "seq_sha256.bin"
-                off_p = d / "offsets.bin"
-                if n_c > 0 and sha_p.is_file() and off_p.is_file():
-                    shas = np.memmap(sha_p, dtype=np.uint8, mode="r", shape=(n_c, 32))
-                    offs = np.memmap(off_p, dtype=np.int64, mode="r", shape=(n_c + 1,))
-                    for idx_c in range(n_c):
-                        b32 = bytes(shas[idx_c])
-                        if b32 not in seen_3d_sha:
-                            seen_3d_sha.add(b32)
-                            unique_3d_chains += 1
-                            unique_3d_residues += int(offs[idx_c + 1] - offs[idx_c])
-
-            comp_seq_meta: list[dict[str, Any]] = []
-            comp_seq_root = self.root / SEQ_COMPLEMENT_DIRNAME
-            if comp_seq_root.is_dir():
-                for d in sorted(comp_seq_root.iterdir()):
+                for d in sorted((self.root / kind).iterdir()):
                     if d.is_dir() and not d.name.startswith("."):
                         doc = verify_sealed_shard_dir(d)
-                        if doc is not None and doc.get("schema") == MEGACORPUS_SEQ_SHARD_SCHEMA:
-                            comp_seq_meta.append(
-                                {
-                                    "shard_id": doc["shard_id"],
-                                    "source_tag": doc.get("source_tag", ""),
-                                    "n_sequences": int(doc["n_sequences"]),
-                                    "total_tokens": int(doc["total_tokens"]),
-                                }
-                            )
+                        if doc is not None and doc.get("schema") == exp_schema:
+                            self._register_shard_locked(kind, d, doc)
+            return self._write_progress_locked()
 
-            comp_s3d_meta: list[dict[str, Any]] = []
-            comp_s3d_root = self.root / STRUCT3D_COMPLEMENT_DIRNAME
-            if comp_s3d_root.is_dir():
-                for d in sorted(comp_s3d_root.iterdir()):
-                    if d.is_dir() and not d.name.startswith("."):
-                        doc = verify_sealed_shard_dir(d)
-                        if doc is not None and doc.get("schema") == MEGACORPUS_STRUCT3D_SHARD_SCHEMA:
-                            comp_s3d_meta.append(
-                                {
-                                    "shard_id": doc["shard_id"],
-                                    "source_tag": doc.get("source_tag", ""),
-                                    "n_chains": int(doc["n_chains"]),
-                                    "total_residues": int(doc["total_residues"]),
-                                }
-                            )
-
-            progress = {
-                "schema": MEGACORPUS_PROGRESS_SCHEMA,
-                "updated_utc": _now_utc(),
-                "storage_free_gib": float(mount_info["avail_gib"]),
-                "storage_total_gib": float(mount_info["total_gib"]),
-                "sequence_pool": {
-                    "n_shards": len(seq_shards_meta),
-                    "total_sequences": int(sum(s["n_sequences"] for s in seq_shards_meta)),
-                    "total_tokens": int(sum(s["total_tokens"] for s in seq_shards_meta)),
-                    "shards": seq_shards_meta,
-                },
-                "struct3d_pool": {
-                    "n_shards": len(s3d_shards_meta),
-                    "total_chains_raw": int(sum(s["n_chains"] for s in s3d_shards_meta)),
-                    "total_chains_dedup": int(unique_3d_chains),
-                    "total_residues_dedup": int(unique_3d_residues),
-                    "shards": s3d_shards_meta,
-                },
-                "open_complement_sequence_pool": {
-                    "n_shards": len(comp_seq_meta),
-                    "total_sequences": int(sum(s["n_sequences"] for s in comp_seq_meta)),
-                    "total_tokens": int(sum(s["total_tokens"] for s in comp_seq_meta)),
-                    "shards": comp_seq_meta,
-                },
-                "open_complement_struct3d_pool": {
-                    "n_shards": len(comp_s3d_meta),
-                    "total_chains_raw": int(sum(s["n_chains"] for s in comp_s3d_meta)),
-                    "total_residues_raw": int(sum(s["total_residues"] for s in comp_s3d_meta)),
-                    "shards": comp_s3d_meta,
-                },
-                "partitions": dict(sorted(self.partitions.items())),
-            }
-            assert_no_forbidden_infra_strings(progress, label="build_progress.json")
-            atomic_write_json_with_sha256(self.progress_path, progress)
-            return progress
+    def install_verified_shard(self, kind: str, shard_id: str, verified_dir: Path, doc: Mapping[str, Any]) -> dict[str, Any]:
+        """Atomically install a shard whose per-file SHA-256 seals were already verified by the caller."""
+        final_dir = self.root / kind / shard_id
+        with self.lock:
+            if final_dir.exists():
+                shutil.rmtree(final_dir)
+            os.replace(verified_dir, final_dir)
+            self._register_shard_locked(kind, final_dir, doc)
+            return self._write_progress_locked()
 
     def update_heartbeat(self, partition_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         clean_pid = re.sub(r"[^A-Za-z0-9_]", "_", str(partition_id))
@@ -1205,7 +1610,103 @@ class MegacorpusHubState:
             entry.update(payload)
             entry["updated_utc"] = _now_utc()
             self.partitions[clean_pid] = entry
-        return self.refresh_progress()
+            return self._write_progress_locked()
+
+    def shard_files(self, kind: str, bin_name: str) -> list[Path]:
+        with self.lock:
+            ids = sorted(self.shards.get(kind, {}))
+        return [self.root / kind / sid / bin_name for sid in ids]
+
+    # -- leased work queue -------------------------------------------------- #
+
+    def _write_task_locked(self, path: Path, doc: Mapping[str, Any]) -> None:
+        tmp = path.parent / f".{path.name}.tmp"
+        tmp.write_text(json.dumps(doc, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _reclaim_expired_leases_locked(self) -> None:
+        now = time.time()
+        for run_p in sorted((self.queue_root / "running").glob("*.json")):
+            try:
+                doc = json.loads(run_p.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            expires = float(doc.get("lease_expires_unix", run_p.stat().st_mtime + self.lease_sec))
+            if expires >= now:
+                continue
+            n_exp = int(doc.get("n_lease_expiries", 0)) + 1
+            for k in ("lease_token", "lease_expires_unix", "claimed_by", "claimed_utc"):
+                doc.pop(k, None)
+            doc["n_lease_expiries"] = n_exp
+            dest_sub = "failed" if n_exp >= MAX_TASK_LEASE_EXPIRIES else "pending"
+            if dest_sub == "failed":
+                doc["ack"] = {"ok": False, "error": f"lease expired {n_exp} times"}
+            self._write_task_locked(self.queue_root / dest_sub / run_p.name, doc)
+            run_p.unlink(missing_ok=True)
+            _log(f"[megacorpus-hub] Reclaimed expired lease {run_p.stem} -> {dest_sub} (expiry #{n_exp})")
+
+    def _task_priority_locked(self, pend_p: Path) -> int:
+        prio = self.task_priority.get(pend_p.name)
+        if prio is None:
+            try:
+                prio = int(json.loads(pend_p.read_text(encoding="utf-8")).get("priority", DEFAULT_TASK_PRIORITY))
+            except (FileNotFoundError, json.JSONDecodeError):
+                return DEFAULT_TASK_PRIORITY
+            self.task_priority[pend_p.name] = prio
+        return prio
+
+    def pop_task(self, worker_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            self._reclaim_expired_leases_locked()
+            pend_d = self.queue_root / "pending"
+            for pend_p in sorted(pend_d.glob("*.json"), key=lambda p: (self._task_priority_locked(p), p.name)):
+                try:
+                    doc = json.loads(pend_p.read_text(encoding="utf-8"))
+                except (FileNotFoundError, json.JSONDecodeError):
+                    continue
+                doc["claimed_by"] = worker_id
+                doc["claimed_utc"] = _now_utc()
+                doc["lease_token"] = uuid.uuid4().hex
+                doc["lease_expires_unix"] = time.time() + self.lease_sec
+                doc["n_claims"] = int(doc.get("n_claims", 0)) + 1
+                self._write_task_locked(self.queue_root / "running" / pend_p.name, doc)
+                pend_p.unlink(missing_ok=True)
+                self.task_priority.pop(pend_p.name, None)
+                return doc
+        return None
+
+    def _leased_task_locked(self, task_id: str, lease_token: str) -> tuple[Path, dict[str, Any]] | None:
+        run_p = self.queue_root / "running" / f"{task_id}.json"
+        try:
+            doc = json.loads(run_p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        if not lease_token or doc.get("lease_token") != lease_token:
+            return None
+        return run_p, doc
+
+    def renew_lease(self, task_id: str, lease_token: str) -> bool:
+        with self.lock:
+            found = self._leased_task_locked(task_id, lease_token)
+            if found is None:
+                return False
+            run_p, doc = found
+            doc["lease_expires_unix"] = time.time() + self.lease_sec
+            self._write_task_locked(run_p, doc)
+            return True
+
+    def ack_task(self, task_id: str, lease_token: str, ack: Mapping[str, Any]) -> bool:
+        with self.lock:
+            found = self._leased_task_locked(task_id, lease_token)
+            if found is None:
+                return False
+            run_p, doc = found
+            doc["completed_utc"] = _now_utc()
+            doc["ack"] = dict(ack)
+            dest_sub = "done" if bool(ack.get("ok", False)) else "failed"
+            self._write_task_locked(self.queue_root / dest_sub / run_p.name, doc)
+            run_p.unlink(missing_ok=True)
+            return True
 
 
 def _make_hub_handler(state: MegacorpusHubState) -> type[BaseHTTPRequestHandler]:
@@ -1282,18 +1783,7 @@ def _make_hub_handler(state: MegacorpusHubState) -> type[BaseHTTPRequestHandler]
                     self._send_json(400, {"error": "invalid_hash_kind"})
                     return
                 bin_name = "seq_hash64.bin" if h_kind == SEQ_BASE_DIRNAME else "seq_sha256.bin"
-                exp_schema = MEGACORPUS_SEQ_SHARD_SCHEMA if h_kind == SEQ_BASE_DIRNAME else MEGACORPUS_STRUCT3D_SHARD_SCHEMA
-                file_specs: list[tuple[Path, int]] = []
-                with state.lock:
-                    k_root = state.root / h_kind
-                    if k_root.is_dir():
-                        for d in sorted(k_root.iterdir()):
-                            if d.is_dir() and not d.name.startswith("."):
-                                doc = verify_sealed_shard_dir(d)
-                                if doc is not None and doc.get("schema") == exp_schema:
-                                    bp = d / bin_name
-                                    if bp.is_file():
-                                        file_specs.append((bp, int(bp.stat().st_size)))
+                file_specs = [(bp, int(bp.stat().st_size)) for bp in state.shard_files(h_kind, bin_name)]
                 total_len = sum(sz for _, sz in file_specs)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
@@ -1334,7 +1824,7 @@ def _make_hub_handler(state: MegacorpusHubState) -> type[BaseHTTPRequestHandler]
             if parsed.path == "/reset_partitions":
                 with state.lock:
                     state.partitions.clear()
-                prog = state.refresh_progress()
+                    prog = state._write_progress_locked()
                 self._send_json(200, {"ok": True, "progress": prog})
                 return
             if parsed.path.startswith("/u90_ack/"):
@@ -1361,49 +1851,25 @@ def _make_hub_handler(state: MegacorpusHubState) -> type[BaseHTTPRequestHandler]
                 clen = int(self.headers.get("Content-Length", "0"))
                 if clen > 0:
                     self.rfile.read(clen)
-                q_root = state.root / "_work_queue"
-                pend_d = q_root / "pending"
-                run_d = q_root / "running"
-                pend_d.mkdir(parents=True, exist_ok=True)
-                run_d.mkdir(parents=True, exist_ok=True)
-                claimed_doc: dict[str, Any] | None = None
-                with state.lock:
-                    for cand_p in sorted(pend_d.glob("*.json")):
-                        dst_p = run_d / cand_p.name
-                        try:
-                            os.replace(cand_p, dst_p)
-                            claimed_doc = json.loads(dst_p.read_text(encoding="utf-8"))
-                            claimed_doc["claimed_by"] = wid
-                            claimed_doc["claimed_utc"] = _now_utc()
-                            dst_p.write_text(json.dumps(claimed_doc, indent=2, sort_keys=True), encoding="utf-8")
-                            break
-                        except Exception:
-                            continue
-                self._send_json(200, {"ok": True, "task": claimed_doc})
+                self._send_json(200, {"ok": True, "task": state.pop_task(wid)})
                 return
-            if parsed.path.startswith("/work_ack/"):
-                pts_w = [p for p in parsed.path[len("/work_ack/") :].split("/") if p]
+            if parsed.path.startswith(("/work_renew/", "/work_ack/")):
+                route = "/work_renew/" if parsed.path.startswith("/work_renew/") else "/work_ack/"
+                pts_w = [p for p in parsed.path[len(route) :].split("/") if p]
                 clen = int(self.headers.get("Content-Length", "0"))
                 body_w = json.loads(self.rfile.read(clen).decode("utf-8")) if clen > 0 else {}
-                if len(pts_w) != 2:
-                    self._send_json(400, {"error": "invalid_work_ack"})
+                if len(pts_w) != 2 or os.path.basename(pts_w[1]) != pts_w[1]:
+                    self._send_json(400, {"error": "invalid_work_route"})
                     return
-                tid = os.path.basename(pts_w[1])
-                q_root = state.root / "_work_queue"
-                run_p = q_root / "running" / f"{tid}.json"
-                dest_sub = "done" if bool(body_w.get("ok", True)) else "failed"
-                dest_d = q_root / dest_sub
-                dest_d.mkdir(parents=True, exist_ok=True)
-                with state.lock:
-                    if run_p.is_file():
-                        doc_w = json.loads(run_p.read_text(encoding="utf-8"))
-                        doc_w["completed_utc"] = _now_utc()
-                        doc_w["ack"] = body_w
-                        (dest_d / f"{tid}.json").write_text(
-                            json.dumps(doc_w, indent=2, sort_keys=True), encoding="utf-8"
-                        )
-                        run_p.unlink(missing_ok=True)
-                self._send_json(200, {"ok": True})
+                tid = pts_w[1]
+                token = str(body_w.pop("lease_token", ""))
+                ok_lease = (
+                    state.renew_lease(tid, token) if route == "/work_renew/" else state.ack_task(tid, token, body_w)
+                )
+                if ok_lease:
+                    self._send_json(200, {"ok": True})
+                else:
+                    self._send_json(409, {"error": "lease_lost"})
                 return
             if parsed.path.startswith("/heartbeat/"):
                 pid = parsed.path[len("/heartbeat/") :].strip("/")
@@ -1518,18 +1984,13 @@ def _make_hub_handler(state: MegacorpusHubState) -> type[BaseHTTPRequestHandler]
                         f"Refusing upload of {declared_track!r} shard {shard_id} into complement directory {kind}"
                     )
 
-                final_dir = kind_dir / shard_id
-                with state.lock:
-                    if final_dir.exists():
-                        shutil.rmtree(final_dir)
-                    os.replace(tmp_dir, final_dir)
-                prog = state.refresh_progress()
+                prog = state.install_verified_shard(kind, shard_id, tmp_dir, verified)
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "shard_id": shard_id,
-                        "manifest_sha256": sha256_file(final_dir / "shard_manifest.json"),
+                        "manifest_sha256": state.shards[kind][shard_id]["manifest_sha256"],
                         "total_seq_tokens": prog["sequence_pool"]["total_tokens"],
                         "total_3d_chains": prog["struct3d_pool"]["total_chains_dedup"],
                     },
@@ -2174,6 +2635,9 @@ def run_struct3d_streaming_worker(
     stripe_cath_s40: bool = False,
     foldseek_db_sources: Sequence[str] | None = None,
     afdb50_reps_tsv: Path | str | None = None,
+    entry_quality_tsv: Path | None = None,
+    min_ptm: float = 0.0,
+    experimental_structures: bool = False,
     enable_afdb50_cdn_4atom: bool = False,
     afdb50_cdn_chunk_size: int = 4000,
     afdb50_cdn_max_chunks: int = 0,
@@ -2265,7 +2729,7 @@ def run_struct3d_streaming_worker(
     pending_l3_evicted = 0
     pending_screened = 0
 
-    def _flush_candidate_batch(cands: list[StreamingCandidate3D], source_tag: str) -> None:
+    def _flush_candidate_batch(cands: list[StreamingCandidate3D], source_tag: str, plddt_provenance: str) -> None:
         nonlocal shard_counter, pending_l1_exact, pending_l1_ann, pending_l2_evicted, pending_l3_evicted, pending_screened
         if not cands:
             return
@@ -2389,6 +2853,7 @@ def run_struct3d_streaming_worker(
             decontamination_shields=shield_fps,
             screened_count=shard_screened,
             evicted_counts=shard_evicted,
+            plddt_provenance=plddt_provenance,
             min_free_gib=min_free_gib,
             forbid_root_overlay=forbid_root_overlay,
         )
@@ -2429,15 +2894,27 @@ def run_struct3d_streaming_worker(
             hub_token=hub_token,
         )
 
+    # Candidate buffer holds chains of exactly one source tag (and one pLDDT provenance) at a time
     buf_3d: list[StreamingCandidate3D] = []
+    buf_owner: dict[str, str] = {}
+
+    def _flush_buffer() -> None:
+        if buf_3d:
+            _flush_candidate_batch(buf_3d, buf_owner["source_tag"], buf_owner["plddt_provenance"])
+            buf_3d.clear()
 
     def _commit_verified_source_candidates(
         source_cands: list[StreamingCandidate3D],
         source_seen_b32: set[bytes],
         source_tag: str,
+        plddt_provenance: str,
         *,
         flush_immediately_if_first: bool = True,
     ) -> None:
+        if buf_3d and buf_owner.get("source_tag") != source_tag:
+            _flush_buffer()
+        buf_owner["source_tag"] = source_tag
+        buf_owner["plddt_provenance"] = plddt_provenance
         seen_b32.update(source_seen_b32)
         for cand in source_cands:
             if is_complement and cand.seq_sha256_b32 in track_a_existing_b32:
@@ -2446,11 +2923,9 @@ def run_struct3d_streaming_worker(
             buf_3d.append(cand)
             cur_target_bs = int(first_shard_batch_size) if totals["n_shards_emitted"] == 0 else int(batch_size)
             if len(buf_3d) >= cur_target_bs:
-                _flush_candidate_batch(buf_3d, source_tag)
-                buf_3d.clear()
-        if flush_immediately_if_first and totals["n_shards_emitted"] == 0 and buf_3d:
-            _flush_candidate_batch(buf_3d, source_tag)
-            buf_3d.clear()
+                _flush_buffer()
+        if flush_immediately_if_first and totals["n_shards_emitted"] == 0:
+            _flush_buffer()
 
     def _ingest_tar_archive_transactional(
         src_url_or_path: str,
@@ -2529,7 +3004,12 @@ def run_struct3d_streaming_worker(
                 totals["n_candidates_l1_kept"] += int(st_a.get("n_candidates_yielded", 0))
                 pending_l1_exact += int(st_a.get("n_layer1_exact_evicted", 0))
                 pending_l1_ann += int(st_a.get("n_layer1_annotation_evicted", 0))
-                _commit_verified_source_candidates(source_cands, source_seen, slice_tag)
+                _commit_verified_source_candidates(
+                    source_cands,
+                    source_seen,
+                    slice_tag,
+                    "per_residue_bfactor_plddt" if require_plddt else "experimental_structure",
+                )
                 done_flag.write_text(_now_utc() + "\n", encoding="utf-8")
                 return
             except Exception as exc:
@@ -2565,9 +3045,7 @@ def run_struct3d_streaming_worker(
                 mod_off=c_off,
                 mod_stride=c_stride,
             )
-            if buf_3d:
-                _flush_candidate_batch(buf_3d, c_tag)
-                buf_3d.clear()
+            _flush_buffer()
 
     # Optional AFDB-Cluster v6 universe-wide representative pLDDT lookup (`2,597,930` clusters)
     rep_plddt_map: dict[str, float] | None = None
@@ -2599,6 +3077,24 @@ def run_struct3d_streaming_worker(
                 f"[{part_label}] Loaded {len(rep_plddt_map):,} AFDB-Cluster v6 representative pLDDTs",
                 log_path,
             )
+
+    # Foldseek flat DBs carry no confidence values: predicted entries need a per-entry pLDDT (and pTM) map;
+    # entries absent from the map are rejected (never defaulted).
+    fs_plddt_by_entry: dict[str, float] | None = None
+    fs_ptm_by_entry: dict[str, float] | None = None
+    if experimental_structures:
+        fs_plddt_provenance = "experimental_structure"
+    elif entry_quality_tsv is not None:
+        fs_plddt_by_entry, fs_ptm_by_entry = load_entry_quality_tsv(Path(entry_quality_tsv))
+        fs_plddt_provenance = "per_entry_quality_tsv"
+    else:
+        fs_plddt_by_entry = rep_plddt_map
+        fs_plddt_provenance = "afdb_cluster_rep_plddt"
+    if foldseek_db_sources and not experimental_structures and fs_plddt_by_entry is None:
+        raise ValueError(
+            "Predicted Foldseek DB sources need --entry-quality-tsv or --afdb50-reps-tsv "
+            "(or --experimental-structures for PDB/CATH); missing pLDDT is never defaulted"
+        )
 
     # 4b. Tier-2 Priority: Universe-Wide Foldseek Flat Databases (e.g. `afdb_swissprot.tar.gz` 542k, `afdb50.tar.gz`)
     for raw_fs_src in list(foldseek_db_sources or ()):
@@ -2696,30 +3192,44 @@ def run_struct3d_streaming_worker(
                     db_pref,
                     layer1=layer1,
                     seen_sha256_b32=source_seen_fs,
-                    rep_plddt_map=rep_plddt_map,
-                    default_plddt=85.0,
-                    require_plddt_map=False,
+                    plddt_by_entry=fs_plddt_by_entry,
+                    ptm_by_entry=fs_ptm_by_entry,
+                    experimental_structures=experimental_structures,
                     source_kind=base_fs_tag,
                     min_len=min_len,
                     max_len=max_len,
                     min_plddt=min_plddt,
+                    min_ptm=min_ptm,
                     member_mod_offset=f_off,
                     member_mod_stride=f_stride,
                     stats_out=st_fs,
                 ):
                     source_cands_fs.append(cand)
                     if not is_remote_fs and len(source_cands_fs) >= stream_batch_cap:
-                        _commit_verified_source_candidates(source_cands_fs, source_seen_fs, f_tag)
+                        _commit_verified_source_candidates(
+                            source_cands_fs, source_seen_fs, f_tag, fs_plddt_provenance
+                        )
                         source_cands_fs.clear()
 
                 # Delete extracted multi-GB Foldseek flat DB files BEFORE final DIAMOND/Foldseek screening
                 shutil.rmtree(extract_dir, ignore_errors=True)
                 totals["n_tar_members_seen"] += int(st_fs.get("n_db_entries_seen", 0))
                 totals["n_candidates_l1_kept"] += int(st_fs.get("n_candidates_yielded", 0))
+                totals["n_quality_missing_rejected"] = totals.get("n_quality_missing_rejected", 0) + int(
+                    st_fs.get("n_quality_missing_rejected", 0)
+                )
                 pending_l1_exact += int(st_fs.get("n_layer1_exact_evicted", 0))
                 pending_l1_ann += int(st_fs.get("n_layer1_annotation_evicted", 0))
+                _log(
+                    f"[{part_label}] {f_tag} pLDDT coverage ({fs_plddt_provenance}): "
+                    f"selected={st_fs.get('n_db_entries_selected', 0):,}, "
+                    f"quality_missing_rejected={st_fs.get('n_quality_missing_rejected', 0):,}, "
+                    f"quality_or_len_filtered={st_fs.get('n_plddt_or_len_filtered', 0):,}, "
+                    f"candidates={st_fs.get('n_candidates_yielded', 0):,}",
+                    log_path,
+                )
                 if source_cands_fs:
-                    _commit_verified_source_candidates(source_cands_fs, source_seen_fs, f_tag)
+                    _commit_verified_source_candidates(source_cands_fs, source_seen_fs, f_tag, fs_plddt_provenance)
                     source_cands_fs.clear()
                 done_fs.write_text(_now_utc() + "\n", encoding="utf-8")
                 last_fs_err = None
@@ -2892,7 +3402,7 @@ def run_struct3d_streaming_worker(
                 cfg_file.unlink(missing_ok=True)
                 totals["n_tar_members_seen"] += len(pdb_files)
                 totals["n_candidates_l1_kept"] += len(cands_chunk)
-                _commit_verified_source_candidates(cands_chunk, seen_chunk, c_tag)
+                _commit_verified_source_candidates(cands_chunk, seen_chunk, c_tag, "per_residue_bfactor_plddt")
                 done_c.write_text(_now_utc() + "\n", encoding="utf-8")
             finally:
                 shutil.rmtree(pdb_dl_dir, ignore_errors=True)
@@ -2939,9 +3449,7 @@ def run_struct3d_streaming_worker(
             mod_stride=mod_stride,
         )
 
-    if buf_3d:
-        _flush_candidate_batch(buf_3d, "struct3d_tail")
-        buf_3d.clear()
+    _flush_buffer()
 
     post_hub_heartbeat(
         hub_url,
@@ -2963,35 +3471,59 @@ def run_struct3d_streaming_worker(
 # --------------------------------------------------------------------------- #
 
 
+FASTA_FRAGMENT_HEADER_TOKEN: str = "FL=0"  # MGnify header flag for a fragment (not full-length) ORF
+FASTA_FRAGMENT_MODES: tuple[str, ...] = ("include", "exclude", "only")
+
+
 def _iter_fasta_records(
     path: Path,
     *,
     member_mod_offset: int = 0,
     member_mod_stride: int = 1,
+    fragments: str = "include",
+    stats: dict[str, int] | None = None,
 ) -> Iterator[tuple[str, str, str]]:
-    """Stream `(record_id, raw_fam, sequence)` from `.fasta` or `.fasta.gz` in O(1) memory."""
+    """Stream `(record_id, raw_fam, sequence)` from `.fasta` or `.fasta.gz` in O(1) memory.
+
+    `fragments` selects records by the MGnify `FL=0` header flag (`include` all, `exclude` fragments, or `only`
+    fragments). `stats["n_records_read"]` counts every parsed record before striping and fragment selection.
+    """
+    if fragments not in FASTA_FRAGMENT_MODES:
+        raise ValueError(f"fragments must be one of {FASTA_FRAGMENT_MODES}, got {fragments!r}")
+    st = stats if stats is not None else {}
+    st.setdefault("n_records_read", 0)
+    st.setdefault("n_fragment_records", 0)
     opener = gzip.open if path.name.endswith(".gz") else open
     stride = max(1, int(member_mod_stride))
     offset = int(member_mod_offset) % stride
     rec_idx = -1
-    hdr = ""
+    hdr_toks: list[str] | None = None
     chunks: list[str] = []
+
+    def _selected() -> bool:
+        assert hdr_toks is not None
+        st["n_records_read"] += 1
+        is_fragment = FASTA_FRAGMENT_HEADER_TOKEN in hdr_toks[1:]
+        st["n_fragment_records"] += int(is_fragment)
+        if stride > 1 and (rec_idx % stride) != offset:
+            return False
+        return fragments == "include" or (fragments == "only") == is_fragment
 
     with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             if line.startswith(">"):
-                if hdr:
+                if hdr_toks is not None:
                     rec_idx += 1
-                    if stride == 1 or (rec_idx % stride) == offset:
-                        yield hdr, "", "".join(chunks)
-                hdr = line[1:].strip().split()[0]
+                    if _selected():
+                        yield (hdr_toks[0] if hdr_toks else ""), "", "".join(chunks)
+                hdr_toks = line[1:].split()
                 chunks = []
             else:
                 chunks.append(line.strip().upper())
-        if hdr:
+        if hdr_toks is not None:
             rec_idx += 1
-            if stride == 1 or (rec_idx % stride) == offset:
-                yield hdr, "", "".join(chunks)
+            if _selected():
+                yield (hdr_toks[0] if hdr_toks else ""), "", "".join(chunks)
 
 
 def _iter_tsv_records(path: Path) -> Iterator[tuple[str, str, str]]:
@@ -3025,6 +3557,11 @@ def _iter_parquet_records(parquet_path: Path) -> Iterator[tuple[str, str, str]]:
             yield short_id, fam, str(raw_seq).strip().upper()
 
 
+MMSEQS_DBTYPE_AMINO_ACIDS: int = 0
+# A source whose records mostly fail AA20 decoding (e.g. untranslated stop codons) is a parse failure, not data
+MAX_ALPHABET_REJECT_FRACTION: float = 0.5
+
+
 def _iter_mmseqs_seq_flat_db(
     db_prefix: Path,
     *,
@@ -3034,84 +3571,103 @@ def _iter_mmseqs_seq_flat_db(
     member_mod_offset: int = 0,
     member_mod_stride: int = 1,
 ) -> Iterator[tuple[str, str, str]]:
-    """Stream `(record_id, raw_fam, sequence)` from an MMseqs2/ColabFoldDB/BFD flat DB (`<db>` + `<db>.index`)."""
+    """Stream `(record_id, raw_fam, sequence)` from an MMseqs2 amino-acid flat DB (e.g. ColabFoldDB `*_db_seq`).
+
+    Requires `<db>.dbtype` = amino acids (uncompressed); walks `<db>.index` and `<db>_h.index` in lockstep (both are
+    key-sorted) so header RAM stays O(1). Every index entry is read (`stats` semantics match the FASTA reader).
+    """
     seq_data_p = Path(str(db_prefix))
     seq_idx_p = Path(f"{db_prefix}.index")
-    if not seq_data_p.is_file() or not seq_idx_p.is_file():
-        raise FileNotFoundError(f"Missing MMseqs2 flat DB files: {seq_data_p} / {seq_idx_p}")
+    dbtype_p = Path(f"{db_prefix}.dbtype")
+    for req_p in (seq_data_p, seq_idx_p, dbtype_p):
+        if not req_p.is_file():
+            raise FileNotFoundError(f"Missing MMseqs2 flat DB component: {req_p}")
+    raw_dbtype = dbtype_p.read_bytes()
+    if len(raw_dbtype) != 4:
+        raise ValueError(f"Corrupt MMseqs2 dbtype file {dbtype_p} ({len(raw_dbtype)} bytes)")
+    dbtype = int.from_bytes(raw_dbtype, "little", signed=False)
+    if (dbtype & 0xFFFF) != MMSEQS_DBTYPE_AMINO_ACIDS or (dbtype >> 16) & 1:
+        raise ValueError(f"{seq_data_p} is not an uncompressed MMseqs2 amino-acid DB (dbtype=0x{dbtype:08x})")
+
+    def _idx_rows(idx_p: Path) -> Iterator[tuple[int, int, int]]:
+        with idx_p.open("r", encoding="ascii") as fh:
+            for ln in fh:
+                pts = ln.rstrip("\n").split("\t")
+                if len(pts) < 3:
+                    raise ValueError(f"Malformed MMseqs2 index row in {idx_p}: {ln[:80]!r}")
+                yield int(pts[0]), int(pts[1]), int(pts[2])
 
     h_data_p = Path(f"{db_prefix}_h")
     h_idx_p = Path(f"{db_prefix}_h.index")
-    h_mm: np.ndarray | None = None
-    h_idx: dict[int, tuple[int, int]] = {}
-    if h_data_p.is_file() and h_idx_p.is_file() and h_data_p.stat().st_size > 0:
-        h_mm = np.memmap(h_data_p, dtype=np.uint8, mode="r")
-        with h_idx_p.open("r", encoding="utf-8", errors="replace") as fh_h:
-            for ln_h in fh_h:
-                pts_h = ln_h.rstrip("\n").split("\t")
-                if len(pts_h) >= 3:
-                    h_idx[int(pts_h[0])] = (int(pts_h[1]), int(pts_h[2]))
+    has_headers = h_data_p.is_file() and h_idx_p.is_file() and h_data_p.stat().st_size > 0
+    h_rows = _idx_rows(h_idx_p) if has_headers else iter(())
+    h_cur = next(h_rows, None)
 
-    seq_mm = (
-        np.memmap(seq_data_p, dtype=np.uint8, mode="r")
-        if seq_data_p.stat().st_size > 0
-        else np.zeros((0,), dtype=np.uint8)
-    )
     stride = max(1, int(member_mod_stride))
     offset = int(member_mod_offset) % stride
     tag_upper = slugify_source_tag(source_tag).upper()[:12] or "MMSEQS"
     entry_ord = -1
 
-    with seq_idx_p.open("r", encoding="utf-8", errors="replace") as fh_idx:
-        for line in fh_idx:
-            pts = line.rstrip("\n").split("\t")
-            if len(pts) < 3:
-                continue
+    with seq_data_p.open("rb") as f_seq, (h_data_p.open("rb") if has_headers else open(os.devnull, "rb")) as f_h:
+        for key_id, s_off, s_len in _idx_rows(seq_idx_p):
             entry_ord += 1
+            while h_cur is not None and h_cur[0] < key_id:
+                h_cur = next(h_rows, None)
             if stride > 1 and (entry_ord % stride) != offset:
                 continue
-            key_id = int(pts[0])
-            s_off, s_len = int(pts[1]), int(pts[2])
             if s_len < int(min_len):
                 continue
-            raw_txt = (
-                bytes(seq_mm[s_off : s_off + s_len])
-                .rstrip(b"\x00\r\n ")
-                .decode("ascii", errors="ignore")
-            )
-            if not raw_txt:
-                continue
-            # Handle both flat single-sequence MMseqs2 DBs and multi-line FASTA/A3M consensus entries
-            if "\n" in raw_txt or raw_txt.startswith(">"):
-                hdr_in = ""
-                seq_chunks: list[str] = []
-                for sub_ln in raw_txt.splitlines():
-                    s_ln = sub_ln.strip()
-                    if not s_ln or s_ln.startswith("#"):
-                        continue
-                    if s_ln.startswith(">"):
-                        if seq_chunks:
-                            break
-                        hdr_in = s_ln[1:].split()[0]
-                    else:
-                        # Strip A3M gaps '-' and lowercase insertion states
-                        cleaned = "".join(ch for ch in s_ln if "A" <= ch <= "Z")
-                        if cleaned:
-                            seq_chunks.append(cleaned)
-                sq = "".join(seq_chunks)
-                rid = hdr_in or f"{tag_upper}_{key_id}"
-            else:
-                sq = raw_txt.strip().upper()
-                rid = f"{tag_upper}_{key_id}"
-
+            f_seq.seek(s_off)
+            sq = f_seq.read(s_len).rstrip(b"\x00\r\n ").decode("ascii", errors="replace").upper()
+            if "\n" in sq or sq.startswith(">"):
+                raise ValueError(f"Multi-line entry {key_id} in amino-acid DB {seq_data_p}; not a flat sequence DB")
             if not (int(min_len) <= len(sq) <= int(max_len)):
                 continue
-            if h_mm is not None and key_id in h_idx:
-                ho, hl = h_idx[key_id]
-                hdr_h = bytes(h_mm[ho : ho + hl]).rstrip(b"\x00\r\n ").decode("utf-8", errors="replace").split()
+            rid = f"{tag_upper}_{key_id}"
+            if h_cur is not None and h_cur[0] == key_id:
+                f_h.seek(h_cur[1])
+                hdr_h = f_h.read(h_cur[2]).rstrip(b"\x00\r\n ").decode("utf-8", errors="replace").split()
                 if hdr_h:
                     rid = hdr_h[0].lstrip(">")
             yield rid, f"{tag_upper}:{key_id // 64}", sq
+
+
+def iter_a3m_ffdata_stream_records(ffdata_stream: Any, *, block_bytes: int = 16 << 20) -> Iterator[tuple[str, str, str]]:
+    """Stream every member `(record_id, "", sequence)` of an HH-suite `*_a3m.ffdata` (NUL-separated A3M entries).
+
+    Used for BFD, whose tarball ships `_a3m.ffdata`/`.ffindex` instead of a flat sequence DB. Gaps (`-`, `.`) are
+    removed and lowercase insertion states are upper-cased, so each member yields the residues present in the A3M
+    (match + insert states). Only the ffdata byte stream is needed, so the tar member can be read without extraction.
+    """
+    pending = b""
+    while True:
+        blk = ffdata_stream.read(block_bytes)
+        if not blk:
+            break
+        parts = (pending + blk).split(b"\x00")
+        pending = parts.pop()
+        for entry in parts:
+            yield from _parse_a3m_entry(entry)
+    if pending.strip():
+        yield from _parse_a3m_entry(pending)
+
+
+def _parse_a3m_entry(entry: bytes) -> Iterator[tuple[str, str, str]]:
+    hdr = ""
+    chunks: list[str] = []
+    for raw_ln in entry.decode("ascii", errors="replace").splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        if ln.startswith(">"):
+            if hdr and chunks:
+                yield hdr, "", "".join(chunks)
+            hdr = (ln[1:].split() or [""])[0]
+            chunks = []
+        else:
+            chunks.append(ln.replace("-", "").replace(".", "").upper())
+    if hdr and chunks:
+        yield hdr, "", "".join(chunks)
 
 
 def _iter_tar_fasta_records(
@@ -3198,6 +3754,7 @@ def run_sequence_streaming_worker(
     omg_url_template: str = OMG_PROT50_HF_OFFICIAL_TEMPLATE,
     omg_shard_indices: Sequence[int] | None = None,
     named_seq_sources: Sequence[str] | None = None,
+    split_fasta_fragments: bool = False,
     diamond_batch_sequences: int = 350000,
     first_shard_target_tokens: int = 80_000_000,
     shard_target_tokens: int = 400_000_000,
@@ -3266,6 +3823,9 @@ def run_sequence_streaming_worker(
 
     totals: dict[str, int] = {
         "n_records_scanned": 0,
+        "n_terminal_stop_stripped": 0,
+        "n_internal_stop_rejected": 0,
+        "n_fragment_records_excluded": 0,
         "n_len_or_aa20_filtered": 0,
         "n_low_entropy_filtered": 0,
         "n_duplicate_filtered": 0,
@@ -3281,15 +3841,18 @@ def run_sequence_streaming_worker(
     shard_l1_ann = 0
     shard_l2_diamond = 0
 
-    # Pre-DIAMOND candidate staging buffer & post-DIAMOND verified memmap shard accumulator
+    # Pre-DIAMOND candidate staging buffer & post-DIAMOND verified memmap shard accumulator. Both hold records of
+    # exactly one source tag (`active_source["tag"]`); switching sources force-emits the previous source's shard.
     cand_buf: list[tuple[str, np.ndarray, int, int]] = []  # (seq_str, tokens_u8, fam_u32, h64)
     clean_accum: list[tuple[np.ndarray, int, int]] = []    # (tokens_u8, fam_u32, h64)
     clean_accum_tokens = 0
+    active_source: dict[str, str] = {}
 
-    def _emit_ready_shard(source_tag: str) -> None:
+    def _emit_ready_shard() -> None:
         nonlocal shard_counter, clean_accum_tokens, shard_l1_exact, shard_l1_ann, shard_l2_diamond
         if not clean_accum:
             return
+        source_tag = active_source["tag"]
         assert_scratch_budget(work_dir, max_used_gib=max_scratch_gib)
         if source_tag in named_source_tags and not wtag_suffix:
             shard_id = f"{part_label}_{source_tag}_shard{shard_counter:04d}"
@@ -3358,7 +3921,7 @@ def run_sequence_streaming_worker(
             hub_token=hub_token,
         )
 
-    def _flush_diamond_batch(source_tag: str, *, force_emit_shard: bool = False) -> None:
+    def _flush_diamond_batch(*, force_emit_shard: bool = False) -> None:
         nonlocal clean_accum_tokens, shard_l2_diamond
         if cand_buf:
             q_pairs = [(f"q{i}", item[0]) for i, item in enumerate(cand_buf)]
@@ -3390,12 +3953,35 @@ def run_sequence_streaming_worker(
 
         target_tok = int(first_shard_target_tokens) if totals["n_shards_emitted"] == 0 else int(shard_target_tokens)
         if clean_accum and (force_emit_shard or clean_accum_tokens >= target_tok):
-            _emit_ready_shard(source_tag)
+            _emit_ready_shard()
 
-    def _ingest_stream(records_iter: Iterable[tuple[str, str, str]], source_tag: str) -> None:
+    def _ingest_stream(
+        records_iter: Iterable[tuple[str, str, str]],
+        source_tag: str,
+        *,
+        admit_all_l1_clean: bool = False,
+    ) -> int:
+        """Screen one source's records into the single-source buffers; return the number of records read.
+
+        Raises when more than `MAX_ALPHABET_REJECT_FRACTION` of the length-eligible records fail AA20 decoding
+        (a parse/alphabet failure such as untranslated stop codons must never pass silently).
+        """
         nonlocal shard_l1_exact, shard_l1_ann, clean_accum_tokens
+        if active_source.get("tag") not in (None, source_tag):
+            _flush_diamond_batch(force_emit_shard=True)
+        active_source["tag"] = source_tag
+        n_read = 0
+        n_alphabet_rejected = 0
         for rid, raw_fam, sq in records_iter:
+            n_read += 1
             totals["n_records_scanned"] += 1
+            if sq.endswith("*"):
+                sq = sq[:-1]
+                totals["n_terminal_stop_stripped"] += 1
+            if "*" in sq:
+                totals["n_internal_stop_rejected"] += 1
+                n_alphabet_rejected += 1
+                continue
             slen = len(sq)
             if slen < int(min_len) or slen > int(max_len):
                 totals["n_len_or_aa20_filtered"] += 1
@@ -3403,6 +3989,7 @@ def run_sequence_streaming_worker(
             toks = encode_aa20_bytes(sq)
             if toks is None:
                 totals["n_len_or_aa20_filtered"] += 1
+                n_alphabet_rejected += 1
                 continue
             if shannon_entropy_bits_tokens(toks) < float(min_entropy_bits):
                 totals["n_low_entropy_filtered"] += 1
@@ -3428,37 +4015,35 @@ def run_sequence_streaming_worker(
                 seen_h64.add(h64)
                 cand_buf.append((sq, toks, family_str_to_uint32(eff_fam), h64))
                 if len(cand_buf) >= int(diamond_batch_sequences):
-                    _flush_diamond_batch(source_tag)
+                    _flush_diamond_batch()
             else:
                 _, eff_fam = layer1.resolve_and_check(rid, raw_fam, b32)
                 fam_u32 = family_str_to_uint32(eff_fam)
                 seen_h64.add(h64)
-                if complement_shield_evicted_only:
+                if complement_shield_evicted_only and not admit_all_l1_clean:
                     ok_full_l1, _ = full_layer1.resolve_and_check(rid, raw_fam, b32)
-                    if not ok_full_l1:
-                        clean_accum.append((toks, fam_u32, h64))
-                        clean_accum_tokens += int(toks.size)
-                        target_tok = (
-                            int(first_shard_target_tokens)
-                            if totals["n_shards_emitted"] == 0
-                            else int(shard_target_tokens)
-                        )
-                        if clean_accum_tokens >= target_tok:
-                            _emit_ready_shard(source_tag)
-                    else:
+                    if ok_full_l1:
                         cand_buf.append((sq, toks, fam_u32, h64))
                         if len(cand_buf) >= int(diamond_batch_sequences):
-                            _flush_diamond_batch(source_tag)
-                else:
-                    clean_accum.append((toks, fam_u32, h64))
-                    clean_accum_tokens += int(toks.size)
-                    target_tok = (
-                        int(first_shard_target_tokens)
-                        if totals["n_shards_emitted"] == 0
-                        else int(shard_target_tokens)
-                    )
-                    if clean_accum_tokens >= target_tok:
-                        _emit_ready_shard(source_tag)
+                            _flush_diamond_batch()
+                        continue
+                clean_accum.append((toks, fam_u32, h64))
+                clean_accum_tokens += int(toks.size)
+                target_tok = (
+                    int(first_shard_target_tokens) if totals["n_shards_emitted"] == 0 else int(shard_target_tokens)
+                )
+                if clean_accum_tokens >= target_tok:
+                    _emit_ready_shard()
+        if n_read > 0 and n_alphabet_rejected > MAX_ALPHABET_REJECT_FRACTION * n_read:
+            raise RuntimeError(
+                f"[{part_label}] Source {source_tag!r}: {n_alphabet_rejected:,}/{n_read:,} records fail AA20 decoding "
+                f"or contain internal stops (> {MAX_ALPHABET_REJECT_FRACTION:.0%}); refusing silent loss"
+            )
+        return n_read
+
+    def _require_records(n_read: int, source_tag: str, src_path: Path | None) -> None:
+        if n_read == 0 and (src_path is None or src_path.stat().st_size > 0):
+            raise RuntimeError(f"[{part_label}] Reader yielded 0 records from non-empty source {source_tag!r}")
 
     # 4a. Optional clean seed stream from `s3_4_expanded_bundle` (striped across all partitions so
     # every box immediately exercises Layer-1 + Layer-2 DIAMOND and emits initial verified seq_shards!)
@@ -3475,15 +4060,16 @@ def run_sequence_streaming_worker(
             seqs_s34 = decode_packed_store_fast(st_s34)
             ids_s34 = meta_s34["ids"]
             fams_s34 = meta_s34["cath_h"]
-            _ingest_stream(
+            n_s34 = _ingest_stream(
                 (
                     (str(ids_s34[i]), str(fams_s34[i]), seqs_s34[i])
                     for i in range(int(partition_idx), len(seqs_s34), max(1, int(num_partitions)))
                 ),
                 "s3_4_expanded_seed",
             )
+            _require_records(n_s34, "s3_4_expanded_seed", s34_npz)
             del st_s34, seqs_s34
-            _flush_diamond_batch("s3_4_expanded_seed", force_emit_shard=(totals["n_shards_emitted"] == 0))
+            _flush_diamond_batch(force_emit_shard=(totals["n_shards_emitted"] == 0))
             done_s34.write_text(_now_utc() + "\n", encoding="utf-8")
 
     # 4b. Stream local or direct UniRef90 FASTA file if provided
@@ -3491,7 +4077,7 @@ def run_sequence_streaming_worker(
         done_u90 = ckpt_dir / "uniref90_direct.done"
         if not done_u90.is_file():
             _log(f"[{part_label}] Streaming UniRef90 FASTA {uniref90_fasta.name}...", log_path)
-            _ingest_stream(
+            n_u90 = _ingest_stream(
                 _iter_fasta_records(
                     uniref90_fasta,
                     member_mod_offset=partition_idx,
@@ -3499,8 +4085,39 @@ def run_sequence_streaming_worker(
                 ),
                 "uniref90",
             )
-            _flush_diamond_batch("uniref90")
+            _require_records(n_u90, "uniref90", uniref90_fasta)
+            _flush_diamond_batch()
             done_u90.write_text(_now_utc() + "\n", encoding="utf-8")
+
+    def _ingest_fasta_source(fa_path: Path, src_tag: str, *, mod_offset: int, mod_stride: int) -> int:
+        """Ingest a FASTA source; with `split_fasta_fragments`, `FL=0` fragments never enter Track A and enter
+        Track B only under the distinct `<src_tag>_fragment` tag (admitted whenever Layer-1-exact clean)."""
+        fa_stats: dict[str, int] = {}
+        _ingest_stream(
+            _iter_fasta_records(
+                fa_path,
+                member_mod_offset=mod_offset,
+                member_mod_stride=mod_stride,
+                fragments="exclude" if split_fasta_fragments else "include",
+                stats=fa_stats,
+            ),
+            src_tag,
+        )
+        if split_fasta_fragments:
+            if is_complement:
+                _ingest_stream(
+                    _iter_fasta_records(
+                        fa_path,
+                        member_mod_offset=mod_offset,
+                        member_mod_stride=mod_stride,
+                        fragments="only",
+                    ),
+                    f"{src_tag}_fragment",
+                    admit_all_l1_clean=True,
+                )
+            else:
+                totals["n_fragment_records_excluded"] += int(fa_stats["n_fragment_records"])
+        return int(fa_stats["n_records_read"])
 
     # 4b2. Stream modular named sequence sources (`<SOURCE_TAG>=<PATH_OR_URL>`, striped across all partitions
     # for local files/MMseqs2 flat DBs, or downloaded per URL into `/dev/shm` scratch with fail-fast retry!)
@@ -3528,14 +4145,15 @@ def run_sequence_streaming_worker(
                 )
                 low_dl = dl_ns.name.lower()
                 if low_dl.endswith((".tar", ".tar.gz", ".tgz")):
-                    _ingest_stream(_iter_tar_fasta_records(dl_ns, source_tag=src_tag), src_tag)
+                    n_ns = _ingest_stream(_iter_tar_fasta_records(dl_ns, source_tag=src_tag), src_tag)
                 elif low_dl.endswith(".parquet"):
-                    _ingest_stream(_iter_parquet_records(dl_ns), src_tag)
+                    n_ns = _ingest_stream(_iter_parquet_records(dl_ns), src_tag)
                 elif low_dl.endswith((".tsv", ".tsv.gz")):
-                    _ingest_stream(_iter_tsv_records(dl_ns), src_tag)
+                    n_ns = _ingest_stream(_iter_tsv_records(dl_ns), src_tag)
                 else:
-                    _ingest_stream(_iter_fasta_records(dl_ns), src_tag)
-                _flush_diamond_batch(src_tag, force_emit_shard=True)
+                    n_ns = _ingest_fasta_source(dl_ns, src_tag, mod_offset=0, mod_stride=1)
+                _require_records(n_ns, src_tag, dl_ns)
+                _flush_diamond_batch(force_emit_shard=True)
                 done_ns.write_text(_now_utc() + "\n", encoding="utf-8")
             finally:
                 dl_ns.unlink(missing_ok=True)
@@ -3544,7 +4162,7 @@ def run_sequence_streaming_worker(
             mmseqs_idx = Path(f"{src_p}.index")
             if src_p.is_file() and mmseqs_idx.is_file():
                 _log(f"[{part_label}] Streaming striped MMseqs2 flat DB {src_tag} ({src_p.name})...", log_path)
-                _ingest_stream(
+                n_ns = _ingest_stream(
                     _iter_mmseqs_seq_flat_db(
                         src_p,
                         source_tag=src_tag,
@@ -3559,7 +4177,7 @@ def run_sequence_streaming_worker(
                 low_p = src_p.name.lower()
                 _log(f"[{part_label}] Streaming striped local sequence source {src_tag} ({src_p.name})...", log_path)
                 if low_p.endswith((".tar", ".tar.gz", ".tgz")):
-                    _ingest_stream(
+                    n_ns = _ingest_stream(
                         _iter_tar_fasta_records(
                             src_p,
                             source_tag=src_tag,
@@ -3569,10 +4187,11 @@ def run_sequence_streaming_worker(
                         src_tag,
                     )
                 elif low_p.endswith(".parquet"):
-                    if (src_ord % max(1, int(num_partitions))) == int(partition_idx):
-                        _ingest_stream(_iter_parquet_records(src_p), src_tag)
+                    if (src_ord % max(1, int(num_partitions))) != int(partition_idx):
+                        continue
+                    n_ns = _ingest_stream(_iter_parquet_records(src_p), src_tag)
                 elif low_p.endswith((".tsv", ".tsv.gz")):
-                    _ingest_stream(
+                    n_ns = _ingest_stream(
                         (
                             rec
                             for idx_r, rec in enumerate(_iter_tsv_records(src_p))
@@ -3581,17 +4200,13 @@ def run_sequence_streaming_worker(
                         src_tag,
                     )
                 else:
-                    _ingest_stream(
-                        _iter_fasta_records(
-                            src_p,
-                            member_mod_offset=partition_idx,
-                            member_mod_stride=num_partitions,
-                        ),
-                        src_tag,
+                    n_ns = _ingest_fasta_source(
+                        src_p, src_tag, mod_offset=partition_idx, mod_stride=num_partitions
                     )
             else:
                 raise FileNotFoundError(f"Named sequence source {src_tag!r} path does not exist: {src_p}")
-            _flush_diamond_batch(src_tag, force_emit_shard=True)
+            _require_records(n_ns, src_tag, src_p)
+            _flush_diamond_batch(force_emit_shard=True)
             done_ns.write_text(_now_utc() + "\n", encoding="utf-8")
 
     # 4c. Stream local or remote `OMG_prot50` parquet shards (1 parquet in `/dev/shm` at a time!)
@@ -3605,8 +4220,9 @@ def run_sequence_streaming_worker(
         if done_pq.is_file():
             continue
         _log(f"[{part_label}] Streaming local OMG_prot50 shard {pq_p.name}...", log_path)
-        _ingest_stream(_iter_parquet_records(pq_p), f"omg_prot50_{pq_p.stem}")
-        _flush_diamond_batch(f"omg_prot50_{pq_p.stem}")
+        n_pq = _ingest_stream(_iter_parquet_records(pq_p), f"omg_prot50_{pq_p.stem}")
+        _require_records(n_pq, f"omg_prot50_{pq_p.stem}", pq_p)
+        _flush_diamond_batch(force_emit_shard=True)
         done_pq.write_text(_now_utc() + "\n", encoding="utf-8")
 
     def _drain_available_spool_chunks() -> bool:
@@ -3623,11 +4239,12 @@ def run_sequence_streaming_worker(
                 processed_local = True
                 _log(f"[{part_label}] Processing local UniRef90 spool chunk {cname}...", log_path)
                 if cname.endswith((".tsv", ".tsv.gz")):
-                    _ingest_stream(_iter_tsv_records(chunk_p), "uniref90_stream")
+                    n_sp = _ingest_stream(_iter_tsv_records(chunk_p), "uniref90_stream")
                 else:
-                    _ingest_stream(_iter_fasta_records(chunk_p), "uniref90_stream")
+                    n_sp = _ingest_stream(_iter_fasta_records(chunk_p), "uniref90_stream")
+                _require_records(n_sp, "uniref90_stream", chunk_p)
                 chunk_p.unlink(missing_ok=True)
-                _flush_diamond_batch("uniref90_stream")
+                _flush_diamond_batch()
             eof_present = (uniref90_spool_dir / "_EOF.done").is_file()
             remaining = [
                 p
@@ -3687,10 +4304,11 @@ def run_sequence_streaming_worker(
                     processed_hub = True
                     _log(f"[{part_label}] Processing Hub UniRef90 spool chunk {cname}...", log_path)
                     if cname.endswith((".tsv", ".tsv.gz")):
-                        _ingest_stream(_iter_tsv_records(local_c), "uniref90_stream")
+                        n_hc = _ingest_stream(_iter_tsv_records(local_c), "uniref90_stream")
                     else:
-                        _ingest_stream(_iter_fasta_records(local_c), "uniref90_stream")
-                    _flush_diamond_batch("uniref90_stream")
+                        n_hc = _ingest_stream(_iter_fasta_records(local_c), "uniref90_stream")
+                    _require_records(n_hc, "uniref90_stream", local_c)
+                    _flush_diamond_batch()
                     done_hc.write_text(_now_utc() + "\n", encoding="utf-8")
                     ack_req = urllib.request.Request(
                         f"{hub_url.rstrip('/')}/u90_ack/{partition_idx}/{cname}",
@@ -3755,8 +4373,9 @@ def run_sequence_streaming_worker(
                     if pf_check.metadata.num_rows <= 0:
                         raise RuntimeError(f"Empty OMG_prot50 parquet shard {dl_path.name}")
                     del pf_check
-                    _ingest_stream(_iter_parquet_records(dl_path), f"omg_prot50_{s_idx:05d}")
-                    _flush_diamond_batch(f"omg_prot50_{s_idx:05d}")
+                    n_omg = _ingest_stream(_iter_parquet_records(dl_path), f"omg_prot50_{s_idx:05d}")
+                    _require_records(n_omg, f"omg_prot50_{s_idx:05d}", dl_path)
+                    _flush_diamond_batch(force_emit_shard=True)
                     done_omg.write_text(_now_utc() + "\n", encoding="utf-8")
                     last_omg_err = None
                     break
@@ -3792,7 +4411,7 @@ def run_sequence_streaming_worker(
                 break
             time.sleep(max(0.2, float(spool_poll_sec)))
 
-    _flush_diamond_batch("sequence_tail", force_emit_shard=True)
+    _flush_diamond_batch(force_emit_shard=True)
     post_hub_heartbeat(
         hub_url,
         part_label,
@@ -4060,6 +4679,7 @@ def build_parser() -> argparse.ArgumentParser:
     ph.add_argument("--port", type=int, default=18765)
     ph.add_argument("--auth-token", type=str, default="")
     ph.add_argument("--min-free-gib", type=float, default=80.0)
+    ph.add_argument("--lease-sec", type=float, default=900.0, help="Work-queue lease length; renewed by workers.")
 
     # 3. stream-struct3d
     p3 = sub.add_parser(
@@ -4086,6 +4706,23 @@ def build_parser() -> argparse.ArgumentParser:
     p3.add_argument("--stripe-cath-s40", action="store_true")
     p3.add_argument("--foldseek-db-source", action="append", default=None)
     p3.add_argument("--afdb50-reps-tsv", type=str, default=None)
+    p3.add_argument(
+        "--entry-quality-tsv",
+        type=Path,
+        default=None,
+        help="Per-entry `id<TAB>pLDDT(0-100)<TAB>pTM(0-1)` map for predicted Foldseek sources (missing entries rejected).",
+    )
+    p3.add_argument("--min-ptm", type=float, default=0.0)
+    p3.add_argument(
+        "--experimental-structures",
+        action="store_true",
+        help="Foldseek sources are experimental (PDB/CATH): no pLDDT gate.",
+    )
+    p3.add_argument(
+        "--allow-root-overlay-scratch",
+        action="store_true",
+        help="Permit scratch on the pod's root overlay disk (CPU ingestion pods have no other local disk).",
+    )
     p3.add_argument("--enable-afdb50-cdn-4atom", action="store_true")
     p3.add_argument("--afdb50-cdn-chunk-size", type=int, default=4000)
     p3.add_argument("--afdb50-cdn-max-chunks", type=int, default=0)
@@ -4136,6 +4773,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Modular <SOURCE_TAG>=<PATH_OR_URL> sequence source (.fa[.gz], .tar[.gz], .tsv[.gz], .parquet, or MMseqs2 flat DB).",
     )
+    pq_cmd.add_argument(
+        "--split-fasta-fragments",
+        action="store_true",
+        help="FASTA `FL=0` fragments: excluded from Track A; Track B ingests them under `<source_tag>_fragment`.",
+    )
+    pq_cmd.add_argument("--allow-root-overlay-scratch", action="store_true")
     pq_cmd.add_argument("--diamond-batch-sequences", type=int, default=350000)
     pq_cmd.add_argument("--first-shard-target-tokens", type=int, default=80_000_000)
     pq_cmd.add_argument("--shard-target-tokens", type=int, default=400_000_000)
@@ -4168,6 +4811,28 @@ def build_parser() -> argparse.ArgumentParser:
     pf_cmd.add_argument("--max-len", type=int, default=1024)
     pf_cmd.add_argument("--min-free-gib", type=float, default=80.0)
     pf_cmd.add_argument("--log-path", type=Path, default=None)
+
+    # 6. extend-shield
+    pe = sub.add_parser("extend-shield", help="Seal a new shield = existing shield + delta targets (with lineage).")
+    pe.add_argument("--shield-dir", type=Path, required=True)
+    pe.add_argument("--output-shield-dir", type=Path, required=True)
+    pe.add_argument("--work-dir", type=Path, required=True)
+    pe.add_argument("--delta-id", type=str, required=True)
+    pe.add_argument("--s3-4-bundle-dir", type=Path, action="append", required=True)
+    pe.add_argument("--homolog-split", action="append", required=True)
+    pe.add_argument("--cath42-chain-set-jsonl", type=Path, required=True)
+    pe.add_argument("--cath42-splits-json", type=Path, required=True)
+    pe.add_argument("--threads", type=int, default=4)
+
+    # 7. delta-screen
+    pd_cmd = sub.add_parser("delta-screen", help="Screen one sealed Track A shard against a shield delta only.")
+    pd_cmd.add_argument("--shard-dir", type=Path, required=True)
+    pd_cmd.add_argument("--shard-kind", choices=(SEQ_BASE_DIRNAME, STRUCT3D_BASE_DIRNAME), required=True)
+    pd_cmd.add_argument("--shield-dir", type=Path, required=True)
+    pd_cmd.add_argument("--delta-id", type=str, required=True)
+    pd_cmd.add_argument("--work-dir", type=Path, required=True)
+    pd_cmd.add_argument("--receipt-path", type=Path, required=True)
+    pd_cmd.add_argument("--threads", type=int, default=4)
 
     return p
 
@@ -4208,6 +4873,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.megacorpus_root,
             min_free_gib=args.min_free_gib,
             auth_token=args.auth_token,
+            lease_sec=args.lease_sec,
         )
         server = ThreadingHTTPServer((args.bind_host, int(args.port)), _make_hub_handler(state))
         _log(f"[megacorpus-hub] Listening on {args.bind_host}:{args.port} -> {args.megacorpus_root}")
@@ -4236,6 +4902,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             stripe_cath_s40=bool(args.stripe_cath_s40),
             foldseek_db_sources=args.foldseek_db_source,
             afdb50_reps_tsv=args.afdb50_reps_tsv,
+            entry_quality_tsv=args.entry_quality_tsv,
+            min_ptm=args.min_ptm,
+            experimental_structures=bool(args.experimental_structures),
             enable_afdb50_cdn_4atom=bool(args.enable_afdb50_cdn_4atom),
             afdb50_cdn_chunk_size=args.afdb50_cdn_chunk_size,
             afdb50_cdn_max_chunks=args.afdb50_cdn_max_chunks,
@@ -4251,6 +4920,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             threads=min(24, max(1, int(args.threads))),
             min_free_gib=args.min_free_gib,
             max_scratch_gib=args.max_scratch_gib,
+            forbid_root_overlay=not bool(args.allow_root_overlay_scratch),
             worker_tag=args.worker_tag,
             log_path=args.log_path,
         )
@@ -4278,6 +4948,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             enable_omg_remote_download=bool(args.enable_omg_remote_download),
             omg_url_template=args.omg_url_template,
             named_seq_sources=args.named_seq_source,
+            split_fasta_fragments=bool(args.split_fasta_fragments),
             diamond_batch_sequences=args.diamond_batch_sequences,
             first_shard_target_tokens=args.first_shard_target_tokens,
             shard_target_tokens=args.shard_target_tokens,
@@ -4288,6 +4959,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             threads=min(24, max(1, int(args.threads))),
             min_free_gib=args.min_free_gib,
             max_scratch_gib=args.max_scratch_gib,
+            forbid_root_overlay=not bool(args.allow_root_overlay_scratch),
             spool_poll_sec=args.spool_poll_sec,
             spool_idle_timeout_sec=args.spool_idle_timeout_sec,
             worker_tag=args.worker_tag,
@@ -4313,6 +4985,36 @@ def main(argv: Sequence[str] | None = None) -> int:
             log_path=args.log_path,
         )
         print(json.dumps(res_f, indent=2, sort_keys=True), flush=True)
+        return 0
+
+    if args.subcmd == "extend-shield":
+        enforce_cpu_only_worker_limits(max_threads=max(1, int(args.threads)), nice_level=15)
+        res_e = extend_shield_with_delta_targets(
+            shield_dir=args.shield_dir,
+            output_shield_dir=args.output_shield_dir,
+            work_dir=args.work_dir,
+            delta_id=args.delta_id,
+            s3_4_bundle_dirs=args.s3_4_bundle_dir,
+            homolog_splits=args.homolog_split,
+            cath42_chain_set_jsonl=args.cath42_chain_set_jsonl,
+            cath42_splits_json=args.cath42_splits_json,
+            threads=args.threads,
+        )
+        print(json.dumps(res_e["lineage"][-1], indent=2, sort_keys=True), flush=True)
+        return 0
+
+    if args.subcmd == "delta-screen":
+        enforce_cpu_only_worker_limits(max_threads=max(1, int(args.threads)), nice_level=15)
+        res_d = run_shield_delta_screen(
+            shard_dir=args.shard_dir,
+            shard_kind=args.shard_kind,
+            shield_dir=args.shield_dir,
+            delta_id=args.delta_id,
+            work_dir=args.work_dir,
+            receipt_path=args.receipt_path,
+            threads=args.threads,
+        )
+        print(json.dumps({k: v for k, v in res_d.items() if k != "evicted_local_indices"}, sort_keys=True), flush=True)
         return 0
 
     return 2

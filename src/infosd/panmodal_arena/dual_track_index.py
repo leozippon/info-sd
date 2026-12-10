@@ -160,6 +160,143 @@ def load_holdout_sha256_sets(shield_or_bin_path: Path | None) -> tuple[set[bytes
     return b32_set, h64_set
 
 
+SHIELD_DELTA_RECEIPT_SCHEMA: str = "panmodal_megacorpus_shield_delta_screen_receipt"
+SHIELD_DELTA_RECEIPTS_DIRNAME: str = "shield_delta_screens"
+
+
+@dataclass(frozen=True)
+class ShieldLineage:
+    """Sealed shield (`holdout_sha256.bin` digest + digests) and its recorded predecessors.
+
+    `delta_ids_since[p]` lists the delta extensions applied after predecessor holdout digest `p` (oldest first);
+    `delta_b32[delta_id]` holds the exact-holdout digests each delta added.
+    """
+
+    shield_dir: Path
+    current_holdout_sha256: str
+    holdout_b32: frozenset[bytes]
+    delta_ids_since: Mapping[str, tuple[str, ...]]
+    delta_b32: Mapping[str, frozenset[bytes]]
+    delta_files: Mapping[str, Mapping[str, Any]]
+
+
+def load_shield_lineage(shield_dir: Path) -> ShieldLineage:
+    """Load the sealed shield's current holdout digest and its `lineage` of delta extensions."""
+    s_dir = Path(shield_dir)
+    sets = load_holdout_sha256_sets(s_dir)
+    assert sets is not None
+    sm = json.loads((s_dir / "shield_manifest.json").read_text(encoding="utf-8")) if (s_dir / "shield_manifest.json").is_file() else {}
+    lineage = list(sm.get("lineage", []))
+    delta_b32: dict[str, frozenset[bytes]] = {}
+    delta_files: dict[str, Mapping[str, Any]] = {}
+    delta_ids_since: dict[str, tuple[str, ...]] = {}
+    for k, entry in enumerate(lineage):
+        d_id = str(entry["delta_id"])
+        rel = f"delta/{d_id}/delta_holdout_sha256.bin"
+        fp_info = entry["delta_files"][rel]
+        raw = (s_dir / rel).read_bytes()
+        if sha256_file(s_dir / rel) != fp_info["sha256"] or len(raw) % 32:
+            raise RuntimeError(f"Shield delta file {rel} does not match its lineage fingerprint")
+        delta_b32[d_id] = frozenset(raw[i : i + 32] for i in range(0, len(raw), 32))
+        delta_files[d_id] = entry["delta_files"]
+        delta_ids_since[str(entry["predecessor_holdout_sha256"])] = tuple(str(e["delta_id"]) for e in lineage[k:])
+    return ShieldLineage(
+        shield_dir=s_dir,
+        current_holdout_sha256=sha256_file(s_dir / "holdout_sha256.bin"),
+        holdout_b32=frozenset(sets[0]),
+        delta_ids_since=delta_ids_since,
+        delta_b32=delta_b32,
+        delta_files=delta_files,
+    )
+
+
+def _apply_shield_lineage(
+    shard_dir: Path,
+    doc: Mapping[str, Any],
+    manifest_sha: str,
+    *,
+    modality: str,
+    lineage: ShieldLineage,
+    require_delta_screen: bool,
+    receipts_root: Path | None,
+    certify_layer1_only: bool,
+    cert: dict[str, Any],
+) -> list[int]:
+    """Gate a shard on its shield provenance; return local indices evicted by newer shield deltas.
+
+    Current-shield shards must contain no exact holdout match. Shards sealed against a recorded predecessor must
+    contain no match to the predecessor's holdout set; matches to the newer delta targets are evicted (Layer-1 exact).
+    When `require_delta_screen` (Track A), each newer delta also needs a delta-screen receipt (Layer-2, and Layer-3
+    for 3D) whose evictions are applied, unless `certify_layer1_only` records Layer-1-only certification instead.
+    Any other provenance fails fast.
+    """
+    shields = doc.get("decontamination_shields") or {}
+    shard_holdout = str((shields.get("holdout_sha256.bin") or {}).get("sha256", ""))
+    if shard_holdout == lineage.current_holdout_sha256:
+        _assert_no_exact_holdout_leak_in_shard(
+            shard_dir, doc, modality=modality, holdout_sha256_b32=set(lineage.holdout_b32), holdout_hash64=None
+        )
+        cert["n_shards_current_shield"] += 1
+        return []
+    if shard_holdout not in lineage.delta_ids_since:
+        raise RuntimeError(
+            f"Shard {shard_dir} was sealed against shield holdout {shard_holdout[:16] or '<missing>'}, which is neither "
+            f"the sealed shield ({lineage.current_holdout_sha256[:16]}) nor a recorded predecessor"
+        )
+    delta_ids = lineage.delta_ids_since[shard_holdout]
+    delta_set: set[bytes] = set().union(*(lineage.delta_b32[d] for d in delta_ids))
+    _assert_no_exact_holdout_leak_in_shard(
+        shard_dir,
+        doc,
+        modality=modality,
+        holdout_sha256_b32=set(lineage.holdout_b32 - delta_set),
+        holdout_hash64=None,
+    )
+    evicted = set(_exact_holdout_hit_indices(shard_dir, doc, modality=modality, holdout_sha256_b32=delta_set))
+    cert["n_items_evicted_delta_layer1_exact"] += len(evicted)
+    shard_id = str(doc["shard_id"])
+    kind = STRUCT3D_BASE_DIRNAME if modality == "struct3d" else SEQ_BASE_DIRNAME
+    for d_id in delta_ids:
+        per_delta = cert["by_delta_id"].setdefault(
+            d_id, {"n_shards_delta_screened": 0, "n_shards_layer1_only": 0, "n_items_evicted_delta_screen": 0}
+        )
+        if not require_delta_screen:
+            continue
+        rec_p = (receipts_root / d_id / kind / f"{shard_id}.json") if receipts_root is not None else None
+        if rec_p is None or not rec_p.is_file():
+            if not certify_layer1_only:
+                raise RuntimeError(
+                    f"Track A shard {shard_id} predates shield delta {d_id!r} and has no delta-screen receipt; "
+                    "run the delta screen or explicitly certify Layer-1 only"
+                )
+            per_delta["n_shards_layer1_only"] += 1
+            continue
+        rec = json.loads(rec_p.read_text(encoding="utf-8"))
+        if (
+            rec.get("schema") != SHIELD_DELTA_RECEIPT_SCHEMA
+            or rec.get("manifest_sha256") != manifest_sha
+            or rec.get("delta_files") != lineage.delta_files[d_id]
+            or (modality == "struct3d" and "l3_foldseek" not in rec.get("layers_screened", []))
+        ):
+            raise RuntimeError(f"Delta-screen receipt {rec_p} does not match shard {shard_id} or delta {d_id!r}")
+        rec_ev = {int(i) for i in rec["evicted_local_indices"]}
+        per_delta["n_shards_delta_screened"] += 1
+        per_delta["n_items_evicted_delta_screen"] += len(rec_ev - evicted)
+        evicted |= rec_ev
+    cert["n_shards_predecessor_shield"] += 1
+    return sorted(evicted)
+
+
+def _new_shield_certification(lineage: ShieldLineage | None) -> dict[str, Any]:
+    return {
+        "sealed_shield_holdout_sha256": lineage.current_holdout_sha256 if lineage is not None else None,
+        "n_shards_current_shield": 0,
+        "n_shards_predecessor_shield": 0,
+        "n_items_evicted_delta_layer1_exact": 0,
+        "by_delta_id": {},
+    }
+
+
 # --------------------------------------------------------------------------- #
 # 1. Fail-Fast Shard Manifest & Decontamination Provenance Validators
 # --------------------------------------------------------------------------- #
@@ -288,39 +425,35 @@ def load_and_verify_shard_manifest(
     return m_path, doc, manifest_sha
 
 
-def _assert_no_exact_holdout_leak_in_shard(
+def _exact_holdout_hit_indices(
     shard_dir: Path,
     doc: Mapping[str, Any],
     *,
     modality: str,
     holdout_sha256_b32: set[bytes] | None,
-    holdout_hash64: set[int] | None,
-) -> None:
+    holdout_hash64: set[int] | None = None,
+) -> list[int]:
+    """Return local indices of shard items whose exact SHA-256 is in `holdout_sha256_b32`."""
     if not holdout_sha256_b32:
-        return
+        return []
     files_map = doc["files"]
     if modality == "struct3d":
         n_c = int(doc["n_chains"])
         if n_c <= 0:
-            return
+            return []
         sha_p = shard_dir / str(files_map["seq_sha256"]["file"])
         shas = np.memmap(sha_p, dtype=np.uint8, mode="r", shape=(n_c, 32))
-        for idx in range(n_c):
-            if bytes(shas[idx]) in holdout_sha256_b32:
-                raise RuntimeError(
-                    f"CRITICAL LEAKAGE: 3D shard {shard_dir} chain #{idx} matches L1 holdout_sha256.bin!"
-                )
-        return
+        return [idx for idx in range(n_c) if bytes(shas[idx]) in holdout_sha256_b32]
 
     n_s = int(doc["n_sequences"])
     total_toks = int(doc["total_tokens"])
     if n_s <= 0:
-        return
+        return []
     h64_set = holdout_hash64 if holdout_hash64 is not None else {
         int.from_bytes(d[:8], "little", signed=False) for d in holdout_sha256_b32
     }
     if not h64_set:
-        return
+        return []
     holdout_u64 = np.asarray([int(x) & 0xFFFFFFFFFFFFFFFF for x in h64_set], dtype=np.uint64)
     holdout_u64.sort()
     h64_p = shard_dir / str(files_map["seq_hash64"]["file"])
@@ -328,7 +461,7 @@ def _assert_no_exact_holdout_leak_in_shard(
     pos = np.searchsorted(holdout_u64, h64_mm, side="left")
     cand_indices = np.flatnonzero((pos < holdout_u64.size) & (holdout_u64[np.minimum(pos, holdout_u64.size - 1)] == h64_mm))
     if cand_indices.size == 0:
-        return
+        return []
     tok_mm = np.memmap(
         shard_dir / str(files_map["tokens"]["file"]),
         dtype=np.uint8,
@@ -341,14 +474,31 @@ def _assert_no_exact_holdout_leak_in_shard(
         mode="r",
         shape=(n_s + 1,),
     )
+    hits: list[int] = []
     for idx in cand_indices.tolist():
         s0 = int(off_mm[idx])
         s1 = int(off_mm[idx + 1])
-        seq_str = decode_tokens_u8(tok_mm[s0:s1])
-        if seq_sha256_bytes32(seq_str) in holdout_sha256_b32:
-            raise RuntimeError(
-                f"CRITICAL LEAKAGE: Sequence shard {shard_dir} item #{idx} matches L1 holdout_sha256.bin!"
-            )
+        if seq_sha256_bytes32(decode_tokens_u8(tok_mm[s0:s1])) in holdout_sha256_b32:
+            hits.append(int(idx))
+    return hits
+
+
+def _assert_no_exact_holdout_leak_in_shard(
+    shard_dir: Path,
+    doc: Mapping[str, Any],
+    *,
+    modality: str,
+    holdout_sha256_b32: set[bytes] | None,
+    holdout_hash64: set[int] | None,
+) -> None:
+    hits = _exact_holdout_hit_indices(
+        shard_dir, doc, modality=modality, holdout_sha256_b32=holdout_sha256_b32, holdout_hash64=holdout_hash64
+    )
+    if hits:
+        raise RuntimeError(
+            f"CRITICAL LEAKAGE: {modality} shard {shard_dir} item #{hits[0]} matches L1 holdout_sha256.bin "
+            f"({len(hits)} exact hits)!"
+        )
 
 
 def validate_track_a_zero_leakage_shard(
@@ -522,7 +672,9 @@ def _index_sequence_shards_stream(
     sidecar_dir: Path | None,
     index_base_dir: Path | None,
     dedup_log: dict[str, Any],
+    shield_drops: Mapping[str, Sequence[int]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[int], list[int]]:
+    """Index sequence shards; `shield_drops[shard_id]` items are evicted first and never act as dedup survivors."""
     valid_specs: list[tuple[Path, str, str, dict[str, Any], str]] = []
     for s_dir, origin_track, corpus_track, doc, m_sha in shard_specs:
         shard_id = str(doc["shard_id"])
@@ -542,9 +694,12 @@ def _index_sequence_shards_stream(
             continue
         valid_specs.append((s_dir, origin_track, corpus_track, doc, m_sha))
 
-    drop_masks: list[np.ndarray] = [
-        np.zeros(int(doc["n_sequences"]), dtype=bool) for (_, _, _, doc, _) in valid_specs
-    ]
+    shield_masks: list[np.ndarray] = []
+    for _, _, _, doc, _ in valid_specs:
+        sm = np.zeros(int(doc["n_sequences"]), dtype=bool)
+        sm[np.asarray(list((shield_drops or {}).get(str(doc["shard_id"]), ())), dtype=np.int64)] = True
+        shield_masks.append(sm)
+    drop_masks: list[np.ndarray] = [sm.copy() for sm in shield_masks]
     if deduplicate_sequences and valid_specs:
         # 64-bucket radix vectorized first-occurrence deduplication (<400 MiB peak RAM for 300M+ sequences)
         n_buckets = 64
@@ -574,7 +729,7 @@ def _index_sequence_shards_stream(
                     parts_h.append(s_sub)
                     cursor += int(s_sub.size)
             for k_idx, mm in enumerate(h64_mms):
-                loc_idx = np.flatnonzero((mm & b_mask) == b_val)
+                loc_idx = np.flatnonzero(((mm & b_mask) == b_val) & ~shield_masks[k_idx])
                 if loc_idx.size == 0:
                     continue
                 h_sub = np.asarray(mm[loc_idx], dtype=np.uint64)
@@ -597,26 +752,21 @@ def _index_sequence_shards_stream(
     sample_offsets: list[int] = [0]
     token_offsets: list[int] = [0]
 
-    for (s_dir, origin_track, corpus_track, doc, m_sha), d_mask in zip(valid_specs, drop_masks):
+    for (s_dir, origin_track, corpus_track, doc, m_sha), d_mask, s_mask in zip(valid_specs, drop_masks, shield_masks):
         shard_id = str(doc["shard_id"])
         n_raw = int(doc["n_sequences"])
         tok_raw = int(doc["total_tokens"])
         files_map = doc["files"]
         offs = np.memmap(s_dir / str(files_map["offsets"]["file"]), dtype=np.int64, mode="r", shape=(n_raw + 1,))
 
-        if deduplicate_sequences:
-            dropped = [int(i) for i in np.flatnonzero(d_mask).tolist()]
-            if dropped:
-                lengths = np.diff(offs)
-                active_tokens = int(lengths[~d_mask].sum())
-            else:
-                active_tokens = tok_raw
-        else:
-            dropped = []
-            active_tokens = tok_raw
+        dropped = [int(i) for i in np.flatnonzero(d_mask).tolist()]
+        active_tokens = int(np.diff(offs)[~d_mask].sum()) if dropped else tok_raw
+        n_shield = int(s_mask.sum())
+        n_dedup = len(dropped) - n_shield
 
         n_active = n_raw - len(dropped)
-        dedup_log["n_duplicate_sequences_dropped"] += len(dropped)
+        dedup_log["n_duplicate_sequences_dropped"] += n_dedup
+        dedup_log["n_shield_delta_sequences_dropped"] = dedup_log.get("n_shield_delta_sequences_dropped", 0) + n_shield
         if n_active <= 0:
             dedup_log["fully_redundant_seq_shard_ids"].append(shard_id)
             continue
@@ -645,7 +795,8 @@ def _index_sequence_shards_stream(
                 "manifest_sha256": m_sha,
                 "n_sequences_raw": n_raw,
                 "n_sequences_active": n_active,
-                "n_sequences_dropped_dedup": len(dropped),
+                "n_sequences_dropped_dedup": n_dedup,
+                "n_sequences_dropped_shield_delta": n_shield,
                 "total_tokens_raw": tok_raw,
                 "total_tokens_active": active_tokens,
                 "sample_start": s_start,
@@ -670,6 +821,7 @@ def _index_struct3d_shards_stream(
     sidecar_dir: Path | None,
     index_base_dir: Path | None,
     dedup_log: dict[str, Any],
+    shield_drops: Mapping[str, Sequence[int]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[int], list[int]]:
     entries: list[dict[str, Any]] = []
     sample_offsets: list[int] = [0]
@@ -702,21 +854,27 @@ def _index_struct3d_shards_stream(
             shape=(n_raw, 32),
         )
 
+        shield_set = {int(i) for i in (shield_drops or {}).get(shard_id, ())}
         dropped: list[int] = []
         active_residues = 0
-        if deduplicate_struct3d:
-            for loc_i in range(n_raw):
+        for loc_i in range(n_raw):
+            if loc_i in shield_set:
+                dropped.append(loc_i)
+                continue
+            if deduplicate_struct3d:
                 digest = bytes(sha_mat[loc_i])
                 if digest in seen_3d_b32:
                     dropped.append(loc_i)
-                else:
-                    seen_3d_b32.add(digest)
-                    active_residues += int(offs[loc_i + 1] - offs[loc_i])
-        else:
-            active_residues = res_raw
+                    continue
+                seen_3d_b32.add(digest)
+            active_residues += int(offs[loc_i + 1] - offs[loc_i])
+        n_dedup = len(dropped) - len(shield_set)
 
         n_active = n_raw - len(dropped)
-        dedup_log["n_duplicate_struct3d_dropped"] += len(dropped)
+        dedup_log["n_duplicate_struct3d_dropped"] += n_dedup
+        dedup_log["n_shield_delta_struct3d_dropped"] = dedup_log.get("n_shield_delta_struct3d_dropped", 0) + len(
+            shield_set
+        )
         if n_active <= 0:
             dedup_log["fully_redundant_struct3d_shard_ids"].append(shard_id)
             continue
@@ -747,7 +905,8 @@ def _index_struct3d_shards_stream(
                 "manifest_sha256": m_sha,
                 "n_chains_raw": n_raw,
                 "n_chains_active": n_active,
-                "n_chains_dropped_dedup": len(dropped),
+                "n_chains_dropped_dedup": n_dedup,
+                "n_chains_dropped_shield_delta": len(shield_set),
                 "total_residues_raw": res_raw,
                 "total_residues_active": active_residues,
                 "sample_start": s_start,
@@ -773,6 +932,7 @@ def _assemble_index_payload(
     s3d_residue_offsets: list[int],
     dedup_log: dict[str, Any],
     verify_binary_sha256: bool,
+    shield_certification: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     base_seq_toks = sum(int(e["total_tokens_active"]) for e in seq_entries if e["origin_track"] == ORIGIN_TRACK_A_BASE)
     comp_seq_toks = sum(
@@ -798,9 +958,20 @@ def _assemble_index_payload(
         stag = str(e.get("source_tag") or "unspecified")
         rec = seq_by_tag.setdefault(
             stag,
-            {"n_shards": 0, "n_sequences_active": 0, "total_tokens_active": 0, "origin_tracks": set()},
+            {
+                "n_shards": 0,
+                "n_sequences_raw": 0,
+                "n_sequences_dropped_shield_delta": 0,
+                "n_sequences_dropped_dedup": 0,
+                "n_sequences_active": 0,
+                "total_tokens_active": 0,
+                "origin_tracks": set(),
+            },
         )
         rec["n_shards"] += 1
+        rec["n_sequences_raw"] += int(e["n_sequences_raw"])
+        rec["n_sequences_dropped_shield_delta"] += int(e.get("n_sequences_dropped_shield_delta", 0))
+        rec["n_sequences_dropped_dedup"] += int(e["n_sequences_dropped_dedup"])
         rec["n_sequences_active"] += int(e["n_sequences_active"])
         rec["total_tokens_active"] += int(e["total_tokens_active"])
         rec["origin_tracks"].add(str(e["origin_track"]))
@@ -812,9 +983,20 @@ def _assemble_index_payload(
         stag = str(e.get("source_tag") or "unspecified")
         rec = s3d_by_tag.setdefault(
             stag,
-            {"n_shards": 0, "n_chains_active": 0, "total_residues_active": 0, "origin_tracks": set()},
+            {
+                "n_shards": 0,
+                "n_chains_raw": 0,
+                "n_chains_dropped_shield_delta": 0,
+                "n_chains_dropped_dedup": 0,
+                "n_chains_active": 0,
+                "total_residues_active": 0,
+                "origin_tracks": set(),
+            },
         )
         rec["n_shards"] += 1
+        rec["n_chains_raw"] += int(e["n_chains_raw"])
+        rec["n_chains_dropped_shield_delta"] += int(e.get("n_chains_dropped_shield_delta", 0))
+        rec["n_chains_dropped_dedup"] += int(e["n_chains_dropped_dedup"])
         rec["n_chains_active"] += int(e["n_chains_active"])
         rec["total_residues_active"] += int(e["total_residues_active"])
         rec["origin_tracks"].add(str(e["origin_track"]))
@@ -858,11 +1040,18 @@ def _assemble_index_payload(
             "struct3d_residue_offsets": [int(x) for x in s3d_residue_offsets],
         },
         "deduplication_summary": dedup_log,
+        "shield_certification": dict(shield_certification) if shield_certification is not None else None,
         "seq_shards": seq_entries,
         "struct3d_shards": s3d_entries,
     }
     assert_no_forbidden_infra_strings(payload, label=f"{track_id}_index")
     return payload
+
+
+def _source_tag_matches(tag: str, pattern: str) -> bool:
+    """Exact source-tag match; a trailing `*` makes the pattern an explicit prefix (e.g. `uniref*`)."""
+    pat = pattern.strip().lower()
+    return tag.startswith(pat[:-1]) if pat.endswith("*") else tag == pat
 
 
 def _source_tag_allowed(
@@ -872,15 +1061,71 @@ def _source_tag_allowed(
     exclude_source_tags: Sequence[str] | None = None,
 ) -> bool:
     tag = str(source_tag or "").strip().lower()
-    if include_source_tags:
-        inc = [s.strip().lower() for s in include_source_tags if s and s.strip()]
-        if inc and not any(tag == pat or tag.startswith(f"{pat}_") or tag.startswith(f"{pat}:") for pat in inc):
-            return False
-    if exclude_source_tags:
-        exc = [s.strip().lower() for s in exclude_source_tags if s and s.strip()]
-        if exc and any(tag == pat or tag.startswith(f"{pat}_") or tag.startswith(f"{pat}:") for pat in exc):
-            return False
-    return True
+    inc = [s for s in (include_source_tags or ()) if s and s.strip()]
+    if inc and not any(_source_tag_matches(tag, pat) for pat in inc):
+        return False
+    exc = [s for s in (exclude_source_tags or ()) if s and s.strip()]
+    return not any(_source_tag_matches(tag, pat) for pat in exc)
+
+
+def _peek_source_tag(shard_dir: Path) -> str:
+    return str(json.loads(_locate_shard_manifest_path(shard_dir).read_text(encoding="utf-8")).get("source_tag", ""))
+
+
+def _collect_shard_specs(
+    shard_dirs: Sequence[Path],
+    *,
+    modality: str,
+    origin_track: str,
+    verify_binary_sha256: bool,
+    include_source_tags: Sequence[str] | None,
+    exclude_source_tags: Sequence[str] | None,
+    lineage: ShieldLineage | None,
+    require_delta_screen: bool,
+    receipts_root: Path | None,
+    certify_layer1_only: bool,
+    cert: dict[str, Any],
+    shield_drops: dict[str, list[int]],
+) -> list[tuple[Path, dict[str, Any], str]]:
+    """Validate selected shards (tag toggles first), gate them on shield provenance, and collect shield drops."""
+    is_base = origin_track == ORIGIN_TRACK_A_BASE
+    validator = validate_track_a_zero_leakage_shard if is_base else validate_open_complement_shard
+    out: list[tuple[Path, dict[str, Any], str]] = []
+    for d in shard_dirs:
+        if not _source_tag_allowed(
+            _peek_source_tag(d), include_source_tags=include_source_tags, exclude_source_tags=exclude_source_tags
+        ):
+            continue
+        doc, m_sha = validator(d, modality=modality, verify_binary_sha256=verify_binary_sha256)
+        if lineage is not None:
+            drops = _apply_shield_lineage(
+                d,
+                doc,
+                m_sha,
+                modality=modality,
+                lineage=lineage,
+                require_delta_screen=require_delta_screen and is_base,
+                receipts_root=receipts_root,
+                certify_layer1_only=certify_layer1_only,
+                cert=cert,
+            )
+            if drops:
+                shield_drops[str(doc["shard_id"])] = drops
+        out.append((d, doc, m_sha))
+    return out
+
+
+def _new_dedup_log() -> dict[str, Any]:
+    return {
+        "skipped_duplicate_seq_shard_ids": [],
+        "skipped_duplicate_struct3d_shard_ids": [],
+        "skipped_empty_seq_shard_ids": [],
+        "skipped_empty_struct3d_shard_ids": [],
+        "fully_redundant_seq_shard_ids": [],
+        "fully_redundant_struct3d_shard_ids": [],
+        "n_duplicate_sequences_dropped": 0,
+        "n_duplicate_struct3d_dropped": 0,
+    }
 
 
 def build_track_a_zero_leakage_index(
@@ -894,69 +1139,62 @@ def build_track_a_zero_leakage_index(
     require_nonempty: bool = False,
     include_source_tags: Sequence[str] | None = None,
     exclude_source_tags: Sequence[str] | None = None,
+    delta_receipts_root: Path | str | None = None,
+    certify_delta_layer1_only: bool = False,
 ) -> dict[str, Any]:
-    """Build Track A (`track_a_zero_leakage`) zero-copy Stage-3 index over `seq_shards/` + `struct3d_shards/`."""
+    """Build Track A (`track_a_zero_leakage`) zero-copy Stage-3 index over `seq_shards/` + `struct3d_shards/`.
+
+    With `shield_dir`, every shard is gated on its shield provenance (`_apply_shield_lineage`): shards sealed against
+    an older recorded shield get Layer-1 exact eviction of the newer targets plus their delta-screen receipts
+    (default `<root>/shield_delta_screens/`), or explicit Layer-1-only certification recorded in the payload.
+    """
     root = Path(megacorpus_root).resolve()
     if _path_looks_like_open_complement(root):
         raise RuntimeError(f"Track A megacorpus_root cannot be an open-complement directory: {root}")
 
-    holdout_sets = load_holdout_sha256_sets(Path(shield_dir)) if shield_dir is not None else None
-    h_b32 = holdout_sets[0] if holdout_sets is not None else None
-    h_h64 = holdout_sets[1] if holdout_sets is not None else None
+    lineage = load_shield_lineage(Path(shield_dir)) if shield_dir is not None else None
+    receipts_root = Path(delta_receipts_root) if delta_receipts_root is not None else root / SHIELD_DELTA_RECEIPTS_DIRNAME
+    cert = _new_shield_certification(lineage)
+    shield_drops: dict[str, list[int]] = {}
+    common = {
+        "verify_binary_sha256": verify_binary_sha256,
+        "include_source_tags": include_source_tags,
+        "exclude_source_tags": exclude_source_tags,
+        "lineage": lineage,
+        "require_delta_screen": True,
+        "receipts_root": receipts_root,
+        "certify_layer1_only": certify_delta_layer1_only,
+        "cert": cert,
+        "shield_drops": shield_drops,
+    }
 
-    seq_dirs = _discover_shard_subdirs(root / SEQ_BASE_DIRNAME)
-    s3d_dirs = _discover_shard_subdirs(root / STRUCT3D_BASE_DIRNAME)
-
-    seq_specs: list[tuple[Path, str, str, dict[str, Any], str]] = []
-    for d in seq_dirs:
-        doc, m_sha = validate_track_a_zero_leakage_shard(
-            d,
+    seq_specs = [
+        (d, ORIGIN_TRACK_A_BASE, CORPUS_TRACK_ZERO_LEAKAGE, doc, m_sha)
+        for d, doc, m_sha in _collect_shard_specs(
+            _discover_shard_subdirs(root / SEQ_BASE_DIRNAME),
             modality="sequence",
-            verify_binary_sha256=verify_binary_sha256,
-            holdout_sha256_b32=h_b32,
-            holdout_hash64=h_h64,
+            origin_track=ORIGIN_TRACK_A_BASE,
+            **common,
         )
-        if not _source_tag_allowed(
-            str(doc.get("source_tag", "")),
-            include_source_tags=include_source_tags,
-            exclude_source_tags=exclude_source_tags,
-        ):
-            continue
-        seq_specs.append((d, ORIGIN_TRACK_A_BASE, CORPUS_TRACK_ZERO_LEAKAGE, doc, m_sha))
-
-    raw_3d: list[tuple[tuple[int, str], Path, dict[str, Any], str]] = []
-    for d in s3d_dirs:
-        doc3, m_sha3 = validate_track_a_zero_leakage_shard(
-            d,
-            modality="struct3d",
-            verify_binary_sha256=verify_binary_sha256,
-            holdout_sha256_b32=h_b32,
-            holdout_hash64=h_h64,
-        )
-        if not _source_tag_allowed(
-            str(doc3.get("source_tag", "")),
-            include_source_tags=include_source_tags,
-            exclude_source_tags=exclude_source_tags,
-        ):
-            continue
-        raw_3d.append((_struct3d_dedup_priority(d, doc3), d, doc3, m_sha3))
-    raw_3d.sort(key=lambda item: item[0])
+    ]
+    raw_3d = sorted(
+        (
+            (_struct3d_dedup_priority(d, doc3), d, doc3, m_sha3)
+            for d, doc3, m_sha3 in _collect_shard_specs(
+                _discover_shard_subdirs(root / STRUCT3D_BASE_DIRNAME),
+                modality="struct3d",
+                origin_track=ORIGIN_TRACK_A_BASE,
+                **common,
+            )
+        ),
+        key=lambda item: item[0],
+    )
     s3d_specs = [(d, ORIGIN_TRACK_A_BASE, CORPUS_TRACK_ZERO_LEAKAGE, doc3, m_sha3) for _p, d, doc3, m_sha3 in raw_3d]
 
     out_p = Path(output_path).resolve() if output_path is not None else None
     sidecar_dir = (out_p.parent / f".{out_p.stem}_dedup_masks") if out_p is not None else None
     index_base_dir = out_p.parent if out_p is not None else None
-
-    dedup_log: dict[str, Any] = {
-        "skipped_duplicate_seq_shard_ids": [],
-        "skipped_duplicate_struct3d_shard_ids": [],
-        "skipped_empty_seq_shard_ids": [],
-        "skipped_empty_struct3d_shard_ids": [],
-        "fully_redundant_seq_shard_ids": [],
-        "fully_redundant_struct3d_shard_ids": [],
-        "n_duplicate_sequences_dropped": 0,
-        "n_duplicate_struct3d_dropped": 0,
-    }
+    dedup_log = _new_dedup_log()
 
     seq_entries, seq_s_off, seq_t_off = _index_sequence_shards_stream(
         seq_specs,
@@ -968,6 +1206,7 @@ def build_track_a_zero_leakage_index(
         sidecar_dir=sidecar_dir,
         index_base_dir=index_base_dir,
         dedup_log=dedup_log,
+        shield_drops=shield_drops,
     )
     s3d_entries, s3d_s_off, s3d_r_off = _index_struct3d_shards_stream(
         s3d_specs,
@@ -979,6 +1218,7 @@ def build_track_a_zero_leakage_index(
         sidecar_dir=sidecar_dir,
         index_base_dir=index_base_dir,
         dedup_log=dedup_log,
+        shield_drops=shield_drops,
     )
 
     if require_nonempty and not seq_entries and not s3d_entries:
@@ -995,6 +1235,7 @@ def build_track_a_zero_leakage_index(
         s3d_residue_offsets=s3d_r_off,
         dedup_log=dedup_log,
         verify_binary_sha256=verify_binary_sha256,
+        shield_certification=cert,
     )
     if out_p is not None:
         atomic_write_json_with_sha256(out_p, payload)
@@ -1015,114 +1256,71 @@ def build_track_b_open_comparable_index(
     include_source_tags: Sequence[str] | None = None,
     exclude_source_tags: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Build Track B (`track_b_open_comparable`) zero-copy union index (`Track A base + open complement`)."""
+    """Build Track B (`track_b_open_comparable`) zero-copy union index (`Track A base + open complement`).
+
+    Track B admits homologs, so shields are enforced at Layer-1 exact only: shards sealed against an older recorded
+    shield have the newer exact targets evicted; no delta-screen receipts are required.
+    """
     root = Path(megacorpus_root).resolve()
     comp_root = Path(complement_root).resolve() if complement_root is not None else root
 
-    holdout_sets = load_holdout_sha256_sets(Path(shield_dir)) if shield_dir is not None else None
-    h_b32 = holdout_sets[0] if holdout_sets is not None else None
-    h_h64 = holdout_sets[1] if holdout_sets is not None else None
-
-    base_seq_dirs = _discover_shard_subdirs(root / SEQ_BASE_DIRNAME)
-    base_s3d_dirs = _discover_shard_subdirs(root / STRUCT3D_BASE_DIRNAME)
     comp_seq_dirs = _discover_shard_subdirs(comp_root / SEQ_COMPLEMENT_DIRNAME)
     comp_s3d_dirs = _discover_shard_subdirs(comp_root / STRUCT3D_COMPLEMENT_DIRNAME)
-
     if require_nonempty_complement and not comp_seq_dirs and not comp_s3d_dirs:
         raise RuntimeError(
             f"Track B require_nonempty_complement=True, but {comp_root} has 0 complement sequence or 3D shards"
         )
 
-    seq_specs: list[tuple[Path, str, str, dict[str, Any], str]] = []
-    for d in base_seq_dirs:
-        doc, m_sha = validate_track_a_zero_leakage_shard(
-            d,
-            modality="sequence",
-            verify_binary_sha256=verify_binary_sha256,
-            holdout_sha256_b32=h_b32,
-            holdout_hash64=h_h64,
-        )
-        if not _source_tag_allowed(
-            str(doc.get("source_tag", "")),
-            include_source_tags=include_source_tags,
-            exclude_source_tags=exclude_source_tags,
-        ):
-            continue
-        seq_specs.append((d, ORIGIN_TRACK_A_BASE, CORPUS_TRACK_ZERO_LEAKAGE, doc, m_sha))
-    for d in comp_seq_dirs:
-        doc_c, m_sha_c = validate_open_complement_shard(
-            d,
-            modality="sequence",
-            verify_binary_sha256=verify_binary_sha256,
-            holdout_sha256_b32=h_b32,
-            holdout_hash64=h_h64,
-        )
-        if not _source_tag_allowed(
-            str(doc_c.get("source_tag", "")),
-            include_source_tags=include_source_tags,
-            exclude_source_tags=exclude_source_tags,
-        ):
-            continue
-        seq_specs.append((d, ORIGIN_TRACK_B_COMPLEMENT, CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT, doc_c, m_sha_c))
+    lineage = load_shield_lineage(Path(shield_dir)) if shield_dir is not None else None
+    cert = _new_shield_certification(lineage)
+    shield_drops: dict[str, list[int]] = {}
+    common = {
+        "verify_binary_sha256": verify_binary_sha256,
+        "include_source_tags": include_source_tags,
+        "exclude_source_tags": exclude_source_tags,
+        "lineage": lineage,
+        "require_delta_screen": False,
+        "receipts_root": None,
+        "certify_layer1_only": False,
+        "cert": cert,
+        "shield_drops": shield_drops,
+    }
 
-    base_3d_raw: list[tuple[tuple[int, str], Path, dict[str, Any], str]] = []
-    for d in base_s3d_dirs:
-        doc3, m_sha3 = validate_track_a_zero_leakage_shard(
-            d,
-            modality="struct3d",
-            verify_binary_sha256=verify_binary_sha256,
-            holdout_sha256_b32=h_b32,
-            holdout_hash64=h_h64,
+    seq_specs: list[tuple[Path, str, str, dict[str, Any], str]] = [
+        (d, ORIGIN_TRACK_A_BASE, CORPUS_TRACK_ZERO_LEAKAGE, doc, m_sha)
+        for d, doc, m_sha in _collect_shard_specs(
+            _discover_shard_subdirs(root / SEQ_BASE_DIRNAME),
+            modality="sequence",
+            origin_track=ORIGIN_TRACK_A_BASE,
+            **common,
         )
-        if not _source_tag_allowed(
-            str(doc3.get("source_tag", "")),
-            include_source_tags=include_source_tags,
-            exclude_source_tags=exclude_source_tags,
-        ):
-            continue
-        base_3d_raw.append((_struct3d_dedup_priority(d, doc3), d, doc3, m_sha3))
-    base_3d_raw.sort(key=lambda item: item[0])
+    ]
+    seq_specs += [
+        (d, ORIGIN_TRACK_B_COMPLEMENT, CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT, doc, m_sha)
+        for d, doc, m_sha in _collect_shard_specs(
+            comp_seq_dirs, modality="sequence", origin_track=ORIGIN_TRACK_B_COMPLEMENT, **common
+        )
+    ]
 
-    comp_3d_raw: list[tuple[tuple[int, str], Path, dict[str, Any], str]] = []
-    for d in comp_s3d_dirs:
-        doc3_c, m_sha3_c = validate_open_complement_shard(
-            d,
-            modality="struct3d",
-            verify_binary_sha256=verify_binary_sha256,
-            holdout_sha256_b32=h_b32,
-            holdout_hash64=h_h64,
-        )
-        if not _source_tag_allowed(
-            str(doc3_c.get("source_tag", "")),
-            include_source_tags=include_source_tags,
-            exclude_source_tags=exclude_source_tags,
-        ):
-            continue
-        comp_3d_raw.append((_struct3d_dedup_priority(d, doc3_c), d, doc3_c, m_sha3_c))
-    comp_3d_raw.sort(key=lambda item: item[0])
+    def _sorted_3d(dirs: Sequence[Path], origin: str) -> list[tuple[Path, dict[str, Any], str]]:
+        specs = _collect_shard_specs(dirs, modality="struct3d", origin_track=origin, **common)
+        return [(d, doc3, m3) for d, doc3, m3 in sorted(specs, key=lambda it: _struct3d_dedup_priority(it[0], it[1]))]
 
     s3d_specs = [
-        *[(d, ORIGIN_TRACK_A_BASE, CORPUS_TRACK_ZERO_LEAKAGE, doc3, m_sha3) for _p, d, doc3, m_sha3 in base_3d_raw],
+        *[
+            (d, ORIGIN_TRACK_A_BASE, CORPUS_TRACK_ZERO_LEAKAGE, doc3, m_sha3)
+            for d, doc3, m_sha3 in _sorted_3d(_discover_shard_subdirs(root / STRUCT3D_BASE_DIRNAME), ORIGIN_TRACK_A_BASE)
+        ],
         *[
             (d, ORIGIN_TRACK_B_COMPLEMENT, CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT, doc3_c, m_sha3_c)
-            for _p, d, doc3_c, m_sha3_c in comp_3d_raw
+            for d, doc3_c, m_sha3_c in _sorted_3d(comp_s3d_dirs, ORIGIN_TRACK_B_COMPLEMENT)
         ],
     ]
 
     out_p = Path(output_path).resolve() if output_path is not None else None
     sidecar_dir = (out_p.parent / f".{out_p.stem}_dedup_masks") if out_p is not None else None
     index_base_dir = out_p.parent if out_p is not None else None
-
-    dedup_log: dict[str, Any] = {
-        "skipped_duplicate_seq_shard_ids": [],
-        "skipped_duplicate_struct3d_shard_ids": [],
-        "skipped_empty_seq_shard_ids": [],
-        "skipped_empty_struct3d_shard_ids": [],
-        "fully_redundant_seq_shard_ids": [],
-        "fully_redundant_struct3d_shard_ids": [],
-        "n_duplicate_sequences_dropped": 0,
-        "n_duplicate_struct3d_dropped": 0,
-    }
+    dedup_log = _new_dedup_log()
 
     seq_entries, seq_s_off, seq_t_off = _index_sequence_shards_stream(
         seq_specs,
@@ -1134,6 +1332,7 @@ def build_track_b_open_comparable_index(
         sidecar_dir=sidecar_dir,
         index_base_dir=index_base_dir,
         dedup_log=dedup_log,
+        shield_drops=shield_drops,
     )
     s3d_entries, s3d_s_off, s3d_r_off = _index_struct3d_shards_stream(
         s3d_specs,
@@ -1145,6 +1344,7 @@ def build_track_b_open_comparable_index(
         sidecar_dir=sidecar_dir,
         index_base_dir=index_base_dir,
         dedup_log=dedup_log,
+        shield_drops=shield_drops,
     )
 
     if require_nonempty and not seq_entries and not s3d_entries:
@@ -1161,6 +1361,7 @@ def build_track_b_open_comparable_index(
         s3d_residue_offsets=s3d_r_off,
         dedup_log=dedup_log,
         verify_binary_sha256=verify_binary_sha256,
+        shield_certification=cert,
     )
     if out_p is not None:
         atomic_write_json_with_sha256(out_p, payload)

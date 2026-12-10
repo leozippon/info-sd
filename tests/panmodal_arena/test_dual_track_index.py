@@ -31,8 +31,10 @@ from scripts.panmodal_arena.build_dual_track_index import (  # noqa: E402
 from scripts.panmodal_arena.stream_xirang_panmodal_megacorpus import (  # noqa: E402
     MegacorpusHubState,
     _make_hub_handler,
+    extend_shield_with_delta_targets,
     prepare_consolidated_3layer_shield,
     run_sequence_streaming_worker,
+    run_shield_delta_screen,
     run_struct3d_streaming_worker,
 )
 from src.infosd.panmodal_arena.dual_track_index import (  # noqa: E402
@@ -82,12 +84,14 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     BUNDLE_SCHEMA,
     atomic_write_json_with_sha256,
     seq_sha256,
+    sha256_file,
 )
 from src.infosd.supply_demand.spec import (  # noqa: E402
     AA20,
     assert_no_forbidden_infra_strings,
 )
 from tests.panmodal_arena.test_xirang_megacorpus_streamer import (  # noqa: E402
+    _build_minimal_test_shield,
     _make_beta_sheet_pdb_text,
     _mutate_to_identity,
 )
@@ -101,9 +105,9 @@ def _rand_seq(rng: np.random.Generator, length: int) -> str:
             return sq
 
 
-def _make_valid_shields_dict(*, include_l3: bool = True) -> dict[str, dict[str, object]]:
+def _make_valid_shields_dict(*, include_l3: bool = True, holdout_sha256: str = "a" * 64) -> dict[str, dict[str, object]]:
     out: dict[str, dict[str, object]] = {
-        "holdout_sha256.bin": {"size_bytes": 64, "sha256": "a" * 64},
+        "holdout_sha256.bin": {"size_bytes": 64, "sha256": holdout_sha256},
         "strict_30.dmnd": {"size_bytes": 4096, "sha256": "b" * 64},
         "homolog_50.dmnd": {"size_bytes": 4096, "sha256": "c" * 64},
     }
@@ -144,6 +148,7 @@ def test_track_a_index_assembly_and_fail_fast_provenance_guards(tmp_path: Path) 
     shield_dir = tmp_path / "shield_holdout"
     shield_dir.mkdir()
     (shield_dir / "holdout_sha256.bin").write_bytes(bytes.fromhex(seq_sha256(holdout_seq)))
+    shield_holdout_sha = sha256_file(shield_dir / "holdout_sha256.bin")
 
     tok0 = encode_aa20_bytes(s0)
     tok1 = encode_aa20_bytes(s1)
@@ -156,7 +161,7 @@ def test_track_a_index_assembly_and_fail_fast_provenance_guards(tmp_path: Path) 
             (tok1, family_str_to_uint32("PF:PF00001"), seq_hash64(s1)),
         ],
         shard_id="seq_part00_shard0000",
-        decontamination_shields=_make_valid_shields_dict(include_l3=False),
+        decontamination_shields=_make_valid_shields_dict(include_l3=False, holdout_sha256=shield_holdout_sha),
         min_free_gib=0.05,
         forbid_root_overlay=False,
     )
@@ -171,7 +176,7 @@ def test_track_a_index_assembly_and_fail_fast_provenance_guards(tmp_path: Path) 
         root / STRUCT3D_BASE_DIRNAME / "struct3d_part00_shard0000",
         [(cand_3d, np.zeros(len(s3d_seq), dtype=np.uint8))],
         shard_id="struct3d_part00_shard0000",
-        decontamination_shields=_make_valid_shields_dict(include_l3=True),
+        decontamination_shields=_make_valid_shields_dict(include_l3=True, holdout_sha256=shield_holdout_sha),
         min_free_gib=0.05,
         forbid_root_overlay=False,
     )
@@ -932,37 +937,72 @@ def test_open_comparable_complement_streaming_rejects_l1_exact_and_admits_homolo
         assert unseen_fold_test_seq not in s3d_in_b
         assert low_plddt_3d_seq not in s3d_in_b
 
-        # Verify modular named-seq-source + by_source_tag accounting + exclude_source_tags toggling
+        # Named FASTA sources: stop codons, MGnify `FL=0` fragments, single-source shards, exact tag toggles
+        jgi_seqs = [_rand_seq(rng, 66 + 3 * i) for i in range(3)]
         jgi_fa = tmp_path / "jgi_gem_sample.faa"
-        jgi_seq = "ACDEFGHIKLMNPQRSTVWY" * 3 + "MKWVTFISLL"
-        jgi_fa.write_text(f">GEM_PROT_0001\n{jgi_seq}\n", encoding="utf-8")
-        res_jgi = run_sequence_streaming_worker(
-            partition_idx=0,
-            num_partitions=1,
-            shield_dir=shield_dir,
-            work_dir=tmp_path / "work_jgi",
-            hub_url=hub_url,
-            hub_token="dual_tok",
-            named_seq_sources=[f"jgi_gem={jgi_fa}"],
-            diamond_batch_sequences=16,
-            first_shard_target_tokens=50,
-            shard_target_tokens=500,
-            threads=4,
-            min_free_gib=0.05,
-            forbid_root_overlay=False,
+        jgi_fa.write_text(
+            f">GEM_PROT_0001\n{jgi_seqs[0]}*\n"  # terminal stop: stripped, admitted
+            f">GEM_PROT_0002\n{jgi_seqs[1][:30]}*{jgi_seqs[1][30:]}\n"  # internal stop: rejected
+            f">GEM_PROT_0003\n{jgi_seqs[2]}\n",
+            encoding="utf-8",
         )
-        assert res_jgi["n_sequences_emitted"] == 1
-        ta_with_jgi = build_track_a_zero_leakage_index(hub_root, shield_dir=shield_dir, require_nonempty=True)
-        assert ta_with_jgi["total_sequences"] == 5
-        assert "jgi_gem" in ta_with_jgi["composition"]["by_source_tag"]["sequences"]
+        mgy_seqs = [_rand_seq(rng, 72), _rand_seq(rng, 74)]
+        mgy_fa = tmp_path / "mgy_sample.fa"
+        mgy_fa.write_text(
+            f">MGYP000000000001 FL=1 CR=0\n{mgy_seqs[0]}\n>MGYP000000000002 FL=0 CR=0\n{mgy_seqs[1]}\n",
+            encoding="utf-8",
+        )
+        seq_worker_kwargs = {
+            "partition_idx": 0,
+            "num_partitions": 1,
+            "shield_dir": shield_dir,
+            "hub_url": hub_url,
+            "hub_token": "dual_tok",
+            "diamond_batch_sequences": 16,
+            "first_shard_target_tokens": 5000,
+            "shard_target_tokens": 5000,
+            "threads": 4,
+            "min_free_gib": 0.05,
+            "forbid_root_overlay": False,
+        }
+        res_named = run_sequence_streaming_worker(
+            work_dir=tmp_path / "work_named",
+            named_seq_sources=[f"jgi_gem={jgi_fa}", f"mgnify={mgy_fa}"],
+            split_fasta_fragments=True,
+            **seq_worker_kwargs,
+        )
+        assert res_named["n_terminal_stop_stripped"] == 1
+        assert res_named["n_internal_stop_rejected"] == 1
+        assert res_named["n_fragment_records_excluded"] == 1
+        assert res_named["n_sequences_emitted"] == 3
+        named_tags = [
+            json.loads(m.read_text(encoding="utf-8"))["source_tag"]
+            for m in sorted((hub_root / SEQ_BASE_DIRNAME).glob("*/shard_manifest.json"))
+        ]
+        assert named_tags.count("jgi_gem") == 1 and named_tags.count("mgnify") == 1  # never a mixed tail shard
+
+        ta_named = build_track_a_zero_leakage_index(hub_root, shield_dir=shield_dir, require_nonempty=True)
+        assert ta_named["total_sequences"] == 7
+        by_tag = ta_named["composition"]["by_source_tag"]["sequences"]
+        assert by_tag["jgi_gem"]["n_sequences_active"] == 2 and by_tag["mgnify"]["n_sequences_active"] == 1
         ta_excl_jgi = build_track_a_zero_leakage_index(
-            hub_root,
-            shield_dir=shield_dir,
-            require_nonempty=True,
-            exclude_source_tags=["jgi_gem"],
+            hub_root, shield_dir=shield_dir, require_nonempty=True, exclude_source_tags=["jgi_gem"]
         )
-        assert ta_excl_jgi["total_sequences"] == 4
+        assert ta_excl_jgi["total_sequences"] == 5
         assert "jgi_gem" not in ta_excl_jgi["composition"]["by_source_tag"]["sequences"]
+        ta_jgi_only = build_track_a_zero_leakage_index(
+            hub_root, shield_dir=shield_dir, include_source_tags=["jgi*"]
+        )
+        assert set(ta_jgi_only["composition"]["by_source_tag"]["sequences"]) == {"jgi_gem"}
+        ta_no_prefix = build_track_a_zero_leakage_index(hub_root, shield_dir=shield_dir, include_source_tags=["jgi"])
+        assert ta_no_prefix["total_sequences"] == 0  # plain tags match exactly, never implicitly as prefixes
+
+        empty_src = tmp_path / "not_a_fasta.fa"
+        empty_src.write_text("no records in this non-empty file\n", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="0 records from non-empty source"):
+            run_sequence_streaming_worker(
+                work_dir=tmp_path / "work_empty", named_seq_sources=[f"jgi_gem={empty_src}"], **seq_worker_kwargs
+            )
 
         # Verify real shield fingerprints helper still works untouched
         fps = collect_decontamination_shield_fingerprints(shield_dir, require_layer3=True)
@@ -971,3 +1011,136 @@ def test_open_comparable_complement_streaming_rejects_l1_exact_and_admits_homolo
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_shield_extension_gates_legacy_shards_on_delta_screen_or_layer1_certification(tmp_path: Path) -> None:
+    rng = np.random.Generator(np.random.PCG64(20261210))
+    old_shield = _build_minimal_test_shield(tmp_path)
+    old_fps = collect_decontamination_shield_fingerprints(old_shield, require_layer3=True)
+    s34_dir = tmp_path / "s3_4_min"
+
+    # Delta targets: one new homolog panel (M500) + CATH 4.2 held-out chains (test/validation; train ignored)
+    m500_a, m500_b = _rand_seq(rng, 90), _rand_seq(rng, 120)
+    save_fast_packed_split_npz(
+        s34_dir / "splits/eval_unseen_homolog_M500.npz",
+        [
+            AnnotatedSequence(seq_id=f"UniRef50_M5{i}", sequence=sq, cath_h="1.10.10.10", cath_t="1.10.10")
+            for i, sq in enumerate((m500_a, m500_b))
+        ],
+    )
+    cath_test_seq, cath_val_seq = _rand_seq(rng, 66), _rand_seq(rng, 100)
+    cath_dir = tmp_path / "cath42_ingraham2019"
+    cath_dir.mkdir()
+    rows = []
+    for name, sq in (("1abc.A", cath_test_seq), ("2xyz.B", cath_val_seq), ("3trn.A", _rand_seq(rng, 70))):
+        _, coords, _, _ = parse_ncaco_pdb_lines(_make_synthetic_helical_pdb_text(sq).splitlines())
+        bb = {atom: coords[:, k, :].astype(float).tolist() for k, atom in enumerate(("N", "CA", "C", "O"))}
+        bb["N"][0] = [float("nan")] * 3
+        rows.append(json.dumps({"name": name, "seq": sq, "coords": bb, "num_chains": 1, "CATH": ["1.10.10.10"]}))
+    (cath_dir / "chain_set.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    (cath_dir / "chain_set_splits.json").write_text(
+        json.dumps({"train": ["3trn.A"], "validation": ["2xyz.B"], "test": ["1abc.A"]}), encoding="utf-8"
+    )
+
+    # Legacy Track A shards sealed against the predecessor shield
+    root = tmp_path / "megacorpus_legacy"
+    clean_seq = _rand_seq(rng, 80)
+    legacy_seqs = [clean_seq, m500_a, _mutate_to_identity(m500_b, 0.8, rng), _mutate_to_identity(cath_val_seq, 0.6, rng)]
+    write_sequence_megacorpus_shard(
+        root / SEQ_BASE_DIRNAME / "seq_legacy",
+        [(encode_aa20_bytes(sq), 0, seq_hash64(sq)) for sq in legacy_seqs],
+        shard_id="seq_legacy",
+        source_tag="uniref50",
+        decontamination_shields=old_fps,
+        min_free_gib=0.05,
+        forbid_root_overlay=False,
+    )
+    fold_mimic = parse_ncaco_pdb_bytes(  # same backbone as the CATH 4.2 test chain, unrelated sequence
+        _make_synthetic_helical_pdb_text(_rand_seq(rng, 66), bfactor=99.0).encode("utf-8"), record_id="pdb_mimic"
+    )
+    clean_3d = parse_ncaco_pdb_bytes(
+        _make_beta_sheet_pdb_text(_rand_seq(rng, 64), bfactor=99.0).encode("utf-8"), record_id="pdb_clean"
+    )
+    assert fold_mimic is not None and clean_3d is not None
+    write_struct3d_megacorpus_shard(
+        root / STRUCT3D_BASE_DIRNAME / "s3d_legacy",
+        [(c, np.zeros(len(c.sequence), dtype=np.uint8)) for c in (fold_mimic, clean_3d)],
+        shard_id="s3d_legacy",
+        source_tag="pdb_cath",
+        decontamination_shields=old_fps,
+        min_free_gib=0.05,
+        forbid_root_overlay=False,
+    )
+
+    new_shield = tmp_path / "shield_extended"
+    manifest = extend_shield_with_delta_targets(
+        shield_dir=old_shield,
+        output_shield_dir=new_shield,
+        work_dir=tmp_path / "extend_work",
+        delta_id="homolog_m500_cath42",
+        s3_4_bundle_dirs=[s34_dir],
+        homolog_splits=["eval_unseen_homolog_M500"],
+        cath42_chain_set_jsonl=cath_dir / "chain_set.jsonl",
+        cath42_splits_json=cath_dir / "chain_set_splits.json",
+        threads=2,
+    )
+    lineage = manifest["lineage"][-1]
+    assert lineage["predecessor_holdout_sha256"] == old_fps["holdout_sha256.bin"]["sha256"]
+    assert lineage["inputs"]["cath42_ingraham2019"]["n_chains_by_split"] == {"test": 1, "validation": 1}
+    assert lineage["added_holdout_exact_sha256"] == 4
+    assert lineage["added_foldseek_3d_targets"] == {"cath42_ingraham2019": 2}
+    collect_decontamination_shield_fingerprints(new_shield, require_layer3=True)
+
+    with pytest.raises(RuntimeError, match="no delta-screen receipt"):
+        build_track_a_zero_leakage_index(root, shield_dir=new_shield)
+    ta_l1 = build_track_a_zero_leakage_index(root, shield_dir=new_shield, certify_delta_layer1_only=True)
+    assert ta_l1["total_sequences"] == 3 and ta_l1["total_structures_3d"] == 2
+    cert = ta_l1["shield_certification"]
+    assert cert["n_items_evicted_delta_layer1_exact"] == 1
+    assert cert["by_delta_id"]["homolog_m500_cath42"]["n_shards_layer1_only"] == 2
+    tb = build_track_b_open_comparable_index(root, shield_dir=new_shield)  # Track B: Layer-1 exact only
+    assert tb["total_sequences"] == 3
+
+    receipts = root / "shield_delta_screens/homolog_m500_cath42"
+    rec_seq = run_shield_delta_screen(
+        shard_dir=root / SEQ_BASE_DIRNAME / "seq_legacy",
+        shard_kind=SEQ_BASE_DIRNAME,
+        shield_dir=new_shield,
+        delta_id="homolog_m500_cath42",
+        work_dir=tmp_path / "delta_work",
+        receipt_path=receipts / SEQ_BASE_DIRNAME / "seq_legacy.json",
+        threads=2,
+    )
+    assert rec_seq["evicted_local_indices"] == [1, 2, 3]
+    rec_3d = run_shield_delta_screen(
+        shard_dir=root / STRUCT3D_BASE_DIRNAME / "s3d_legacy",
+        shard_kind=STRUCT3D_BASE_DIRNAME,
+        shield_dir=new_shield,
+        delta_id="homolog_m500_cath42",
+        work_dir=tmp_path / "delta_work",
+        receipt_path=receipts / STRUCT3D_BASE_DIRNAME / "s3d_legacy.json",
+        threads=2,
+    )
+    assert rec_3d["n_evicted_l3_foldseek"] == 1 and rec_3d["evicted_local_indices"] == [0]
+
+    ta = build_track_a_zero_leakage_index(root, shield_dir=new_shield)
+    assert ta["total_sequences"] == 1 and ta["total_structures_3d"] == 1
+    assert ta["composition"]["by_source_tag"]["sequences"]["uniref50"]["n_sequences_dropped_shield_delta"] == 3
+    assert ta["shield_certification"]["by_delta_id"]["homolog_m500_cath42"]["n_shards_delta_screened"] == 2
+
+    stale = json.loads((receipts / SEQ_BASE_DIRNAME / "seq_legacy.json").read_text(encoding="utf-8"))
+    stale["manifest_sha256"] = "0" * 64
+    atomic_write_json_with_sha256(receipts / SEQ_BASE_DIRNAME / "seq_legacy.json", stale)
+    with pytest.raises(RuntimeError, match="does not match"):
+        build_track_a_zero_leakage_index(root, shield_dir=new_shield)
+
+    write_sequence_megacorpus_shard(
+        root / SEQ_BASE_DIRNAME / "seq_unknown_shield",
+        [(encode_aa20_bytes(clean_seq), 0, seq_hash64(clean_seq))],
+        shard_id="seq_unknown_shield",
+        decontamination_shields=_make_valid_shields_dict(include_l3=False),
+        min_free_gib=0.05,
+        forbid_root_overlay=False,
+    )
+    with pytest.raises(RuntimeError, match="nor a recorded predecessor"):
+        build_track_b_open_comparable_index(root, shield_dir=new_shield)

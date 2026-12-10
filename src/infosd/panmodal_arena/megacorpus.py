@@ -1,7 +1,8 @@
 """Zero-leakage streaming pan-modal megacorpus storage guards, binary memmap shards, and stratified 3D+sequence DDP sampler."""
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from array import array
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import gzip
@@ -50,6 +51,9 @@ MEGACORPUS_SHIELD_MANIFEST_SCHEMA: str = "panmodal_megacorpus_shield_manifest"
 MEGACORPUS_PROGRESS_SCHEMA: str = "panmodal_megacorpus_build_progress"
 
 ATOM_ORDER: tuple[str, str, str, str] = ("N", "CA", "C", "O")
+# Experimental (PDB/CATH) structures have no pLDDT; their mean_plddt slot carries this placeholder and the shard
+# manifest records `plddt_provenance="experimental_structure"`.
+EXPERIMENTAL_STRUCTURE_PLDDT: float = 100.0
 ATOM_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(ATOM_ORDER)}
 AA20_BYTES: bytes = b"ACDEFGHIKLMNPQRSTVWY"
 
@@ -446,13 +450,76 @@ def shannon_entropy_bits_fast(seq: str | bytes) -> float:
     return shannon_entropy_bits_tokens(toks)
 
 
+def _accession_key(acc: str) -> int:
+    return int.from_bytes(hashlib.blake2b(acc.encode("utf-8"), digest_size=8).digest(), "little", signed=True)
+
+
+class CompactAccessionMap:
+    """Read-only accession -> label map held as sorted 64-bit BLAKE2b keys (~12 bytes per accession).
+
+    The Layer-1 shield lists tens of millions of accessions; as Python `set`/`dict` objects they need > 5 GB and
+    OOM-kill 8 GB ingestion pods. Supports `in`, `.get()` and `len()` like the dict/set it replaces. A 64-bit key
+    collision can only make an unlisted accession look listed: for the forbidden set that evicts it (fail-closed),
+    for the clean map it borrows another accession's family label. Duplicate accessions keep the last label.
+    """
+
+    def __init__(self, keys: np.ndarray, labels: np.ndarray, names: Sequence[str]) -> None:
+        self._keys, self._labels, self._names = keys, labels, list(names)
+
+    @classmethod
+    def from_pairs(cls, pairs: Iterable[tuple[str, str]]) -> CompactAccessionMap:
+        keys, labels, names = array("q"), array("i"), {}
+        for acc, label in pairs:
+            keys.append(_accession_key(acc))
+            labels.append(names.setdefault(label, len(names)))
+        k = np.frombuffer(keys, dtype=np.int64)
+        order = np.argsort(k, kind="stable")
+        is_last = np.ones(order.size, dtype=bool)  # last of each equal-key run = last occurrence in the input
+        is_last[:-1] = k[order[1:]] != k[order[:-1]]
+        sel = order[is_last]
+        return cls(k[sel], np.frombuffer(labels, dtype=np.int32)[sel], list(names))
+
+    def __len__(self) -> int:
+        return int(self._keys.size)
+
+    def _find(self, acc: object) -> int:
+        if not isinstance(acc, str):
+            return -1
+        key = _accession_key(acc)
+        i = int(np.searchsorted(self._keys, key))
+        return i if i < self._keys.size and int(self._keys[i]) == key else -1
+
+    def __contains__(self, acc: object) -> bool:
+        return self._find(acc) >= 0
+
+    def get(self, acc: str, default: str = "") -> str:
+        i = self._find(acc)
+        return self._names[int(self._labels[i])] if i >= 0 else default
+
+    def without(self, *, keys_of: CompactAccessionMap | None = None, labels: Iterable[str] = ()) -> CompactAccessionMap:
+        """Copy without the accessions listed in `keys_of` and without entries carrying any of `labels`."""
+        drop = set(labels)
+        keep = np.ones(self._keys.size, dtype=bool)
+        for i in (i for i, n in enumerate(self._names) if n in drop):
+            keep &= self._labels != i
+        if keys_of is not None and len(keys_of):  # both key arrays are sorted: membership by searchsorted
+            pos = np.minimum(np.searchsorted(keys_of._keys, self._keys), keys_of._keys.size - 1)
+            keep &= keys_of._keys[pos] != self._keys
+        return CompactAccessionMap(self._keys[keep], self._labels[keep], self._names)
+
+
+def _iter_shield_lines(fp: Path) -> Iterator[str]:
+    with (gzip.open(fp, "rt", encoding="utf-8") if fp.name.endswith(".gz") else fp.open(encoding="utf-8")) as fh:
+        yield from fh
+
+
 @dataclass
 class Layer1ShieldIndex:
     """Consolidated in-memory Layer-1 annotation & holdout SHA-256 shield."""
 
     forbidden_sigs: frozenset[str]
-    forbidden_accs: set[str]
-    clean_acc_to_fam: dict[str, str]
+    forbidden_accs: set[str] | CompactAccessionMap
+    clean_acc_to_fam: dict[str, str] | CompactAccessionMap
     holdout_sha256_b32: set[bytes]
     holdout_hash64: set[int]
 
@@ -476,28 +543,20 @@ class Layer1ShieldIndex:
                 if ln.strip():
                     sigs.add(ln.strip())
 
-        forb_accs: set[str] = set()
+        forb_accs = CompactAccessionMap.from_pairs(())
         for cand_name in ("layer1_forbidden_accs.txt.gz", "layer1_forbidden_accs.txt"):
             fp = shield_dir / cand_name
             if fp.is_file():
-                opener = gzip.open if cand_name.endswith(".gz") else open
-                with opener(fp, "rt", encoding="utf-8") as fh:
-                    for ln in fh:
-                        a = ln.strip()
-                        if a:
-                            forb_accs.add(a)
+                forb_accs = CompactAccessionMap.from_pairs((a, "") for a in map(str.strip, _iter_shield_lines(fp)) if a)
                 break
 
-        acc_to_fam: dict[str, str] = {}
+        acc_to_fam = CompactAccessionMap.from_pairs(())
         for cand_name in ("layer1_clean_acc_fam.tsv.gz", "layer1_clean_acc_fam.tsv"):
             fp = shield_dir / cand_name
             if fp.is_file():
-                opener = gzip.open if cand_name.endswith(".gz") else open
-                with opener(fp, "rt", encoding="utf-8") as fh:
-                    for ln in fh:
-                        pts = ln.rstrip("\n").split("\t")
-                        if len(pts) >= 2 and pts[0] not in forb_accs:
-                            acc_to_fam[pts[0]] = pts[1]
+                rows = (ln.rstrip("\n").split("\t") for ln in _iter_shield_lines(fp))
+                acc_to_fam = CompactAccessionMap.from_pairs((p[0], p[1]) for p in rows if len(p) >= 2)
+                acc_to_fam = acc_to_fam.without(keys_of=forb_accs)
                 break
 
         holdout_b32: set[bytes] = set()
@@ -973,6 +1032,24 @@ def load_afdb_cluster_rep_plddt_map(
     return out
 
 
+def load_entry_quality_tsv(tsv_path: Path) -> tuple[dict[str, float], dict[str, float]]:
+    """Load per-entry `(pLDDT [0, 100], pTM [0, 1])` maps from an `id<TAB>plddt<TAB>ptm` TSV (optionally gzipped)."""
+    plddt_by_id: dict[str, float] = {}
+    ptm_by_id: dict[str, float] = {}
+    opener = gzip.open if tsv_path.name.endswith(".gz") else open
+    with opener(tsv_path, "rt", encoding="utf-8") as fh:
+        for line in fh:
+            pts = line.rstrip("\n").split("\t")
+            if len(pts) != 3:
+                raise ValueError(f"Malformed entry-quality row in {tsv_path}: {line[:120]!r}")
+            acc = extract_uniprot_accession(pts[0])
+            plddt_by_id[acc] = float(pts[1])
+            ptm_by_id[acc] = float(pts[2])
+    if not plddt_by_id:
+        raise ValueError(f"Entry-quality TSV {tsv_path} contains 0 entries")
+    return plddt_by_id, ptm_by_id
+
+
 def _read_mmseqs_index_map(index_path: Path) -> dict[int, tuple[int, int]]:
     out: dict[int, tuple[int, int]] = {}
     with index_path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -988,20 +1065,32 @@ def iter_foldseek_flat_db(
     *,
     layer1: Layer1ShieldIndex,
     seen_sha256_b32: set[bytes],
-    rep_plddt_map: Mapping[str, float] | None = None,
-    default_plddt: float = 85.0,
-    require_plddt_map: bool = False,
+    plddt_by_entry: Mapping[str, float] | None = None,
+    ptm_by_entry: Mapping[str, float] | None = None,
+    experimental_structures: bool = False,
     source_kind: str = "foldseek_afdb50",
     min_len: int = 50,
     max_len: int = 1024,
     min_plddt: float = 75.0,
+    min_ptm: float = 0.0,
     min_valid_frac: float = 0.95,
     member_mod_offset: int = 0,
     member_mod_stride: int = 1,
     stats_out: dict[str, int] | None = None,
 ) -> Iterator[StreamingCandidate3D]:
-    """Stream `(id, sequence, 3Di, Coordinate16 C_alpha)` from a Foldseek flat DB with `is_ca_reconstructed=True`."""
+    """Stream `(id, sequence, 3Di, Coordinate16 C_alpha)` from a Foldseek flat DB with `is_ca_reconstructed=True`.
+
+    Foldseek flat DBs store no confidence values. Predicted structures are therefore admitted only when the
+    entry has a per-entry pLDDT (and, if `min_ptm > 0`, pTM) in the supplied maps; entries missing from the maps
+    are rejected and counted in `n_quality_missing_rejected`. Experimental structures (`experimental_structures`)
+    have no pLDDT gate and carry the `EXPERIMENTAL_STRUCTURE_PLDDT` placeholder.
+    """
     from ..multimodal.data import encode_3di_sequence
+
+    if not experimental_structures and plddt_by_entry is None:
+        raise ValueError(f"Predicted Foldseek source {source_kind!r} requires a per-entry pLDDT map")
+    if float(min_ptm) > 0.0 and ptm_by_entry is None:
+        raise ValueError(f"Foldseek source {source_kind!r} has min_ptm={min_ptm} but no per-entry pTM map")
 
     st = stats_out if stats_out is not None else {}
     for k in (
@@ -1011,10 +1100,12 @@ def iter_foldseek_flat_db(
         "n_layer1_exact_evicted",
         "n_layer1_annotation_evicted",
         "n_duplicate_sha",
+        "n_quality_missing_rejected",
         "n_plddt_or_len_filtered",
         "n_candidates_yielded",
     ):
         st.setdefault(k, 0)
+    n_entries_here = 0
 
     seq_data_p = Path(str(db_prefix))
     seq_idx_p = Path(f"{db_prefix}.index")
@@ -1048,6 +1139,7 @@ def iter_foldseek_flat_db(
             if len(pts) < 3:
                 continue
             entry_ord += 1
+            n_entries_here += 1
             st["n_db_entries_seen"] += 1
             if stride > 1 and (entry_ord % stride) != offset:
                 continue
@@ -1081,16 +1173,19 @@ def iter_foldseek_flat_db(
                 st["n_layer1_annotation_evicted"] += 1
                 continue
 
-            if rep_plddt_map is not None and acc in rep_plddt_map:
-                mean_p = float(rep_plddt_map[acc])
-            elif require_plddt_map:
-                st["n_plddt_or_len_filtered"] += 1
-                continue
+            if experimental_structures:
+                mean_p = EXPERIMENTAL_STRUCTURE_PLDDT
             else:
-                mean_p = float(default_plddt)
-            if mean_p < float(min_plddt):
-                st["n_plddt_or_len_filtered"] += 1
-                continue
+                assert plddt_by_entry is not None
+                entry_plddt = plddt_by_entry.get(acc)
+                entry_ptm = ptm_by_entry.get(acc) if ptm_by_entry is not None else None
+                if entry_plddt is None or (ptm_by_entry is not None and entry_ptm is None):
+                    st["n_quality_missing_rejected"] += 1
+                    continue
+                mean_p = float(entry_plddt)
+                if mean_p < float(min_plddt) or (entry_ptm is not None and float(entry_ptm) < float(min_ptm)):
+                    st["n_plddt_or_len_filtered"] += 1
+                    continue
 
             seq_str = bytes(seq_mm[s_off : s_off + s_len]).rstrip(b"\x00\r\n ").decode("ascii", errors="ignore").upper()
             L = len(seq_str)
@@ -1144,6 +1239,8 @@ def iter_foldseek_flat_db(
                 is_ca_reconstructed=True,
                 precomputed_3di_u8=z1_pre,
             )
+    if n_entries_here == 0:
+        raise RuntimeError(f"Foldseek flat DB {db_prefix} yielded 0 index entries (corrupt or empty .index)")
 
 
 # --------------------------------------------------------------------------- #
@@ -1859,6 +1956,7 @@ def write_struct3d_megacorpus_shard(
     decontamination_shields: Mapping[str, Mapping[str, Any]] | None = None,
     screened_count: int | None = None,
     evicted_counts: Mapping[str, int] | None = None,
+    plddt_provenance: str | None = None,
     min_free_gib: float = 80.0,
     forbid_root_overlay: bool = True,
 ) -> dict[str, Any]:
@@ -1936,6 +2034,7 @@ def write_struct3d_megacorpus_shard(
             "is_ca_reconstructed": bool(n_chains > 0 and n_ca_recon == n_chains),
             "total_residues": int(total_res),
             "mean_plddt_avg": round(float(mean_plddt.astype(np.float32).mean()), 3) if n_chains > 0 else 0.0,
+            **({"plddt_provenance": str(plddt_provenance)} if plddt_provenance else {}),
             "decontamination_shields": {str(k): dict(v) for k, v in (decontamination_shields or {}).items()},
             "screened_count": eff_screened,
             "evicted_counts": norm_evicted,
@@ -2882,6 +2981,7 @@ __all__ = [
     "FOLDSEEK_AFDB_PROTEOME_TAR_URL",
     "FOLDSEEK_AFDB_SWISSPROT_TAR_URL",
     "FOLDSEEK_DATABASES_BASE_URL",
+    "CompactAccessionMap",
     "Layer1ShieldIndex",
     "MEGACORPUS_PROGRESS_SCHEMA",
     "MEGACORPUS_SEQ_SHARD_SCHEMA",

@@ -39,6 +39,7 @@ from scripts.panmodal_arena.stream_xirang_panmodal_megacorpus import (  # noqa: 
     run_uniref90_hub_feeder,
 )
 from src.infosd.panmodal_arena.megacorpus import (  # noqa: E402
+    CompactAccessionMap,
     CANONICAL_EBI_AFDB_V6_TARBALLS,
     Layer1ShieldIndex,
     PanModalMegacorpusDataset,
@@ -158,6 +159,25 @@ def test_storage_mount_guard_blocks_root_overlay_and_enforces_budgets(tmp_path: 
 # --------------------------------------------------------------------------- #
 # Test 2: Balanced EBI AFDB v6 Partitioning & Sequential Tar Streaming (`mode="r|*"`)
 # --------------------------------------------------------------------------- #
+
+
+def test_layer1_shield_loads_compact_accession_maps_with_dict_semantics(tmp_path: Path) -> None:
+    """The Layer-1 accession lists load as compact maps: forbidden accessions leave the clean map, last label wins."""
+    with gzip.open(tmp_path / "layer1_forbidden_accs.txt.gz", "wt", encoding="utf-8") as fh:
+        fh.write("F99999\n\nF88888\n")
+    with gzip.open(tmp_path / "layer1_clean_acc_fam.tsv.gz", "wt", encoding="utf-8") as fh:
+        fh.write("P10001\tPF:PF00001\nF99999\tPF:PF00002\nP10001\tCATH:1.10.10.10\nP10002\tFORBIDDEN\n")
+    (tmp_path / "holdout_sha256.bin").write_bytes(bytes(32))
+    l1 = Layer1ShieldIndex.load_from_dir(tmp_path)
+    assert isinstance(l1.clean_acc_to_fam, CompactAccessionMap) and len(l1.forbidden_accs) == 2
+    assert "F99999" in l1.forbidden_accs and "P10001" not in l1.forbidden_accs and 7 not in l1.forbidden_accs
+    assert l1.clean_acc_to_fam.get("P10001") == "CATH:1.10.10.10" and l1.clean_acc_to_fam.get("F99999", "x") == "x"
+    assert l1.resolve_and_check("UniRef90_F99999", "", bytes(range(32)))[0] is False
+    assert l1.resolve_and_check("UniRef90_P10002", "", bytes(range(32)))[0] is False
+    assert l1.resolve_and_check("UniRef90_P10001", "", bytes(range(32))) == (True, "CATH:1.10.10.10")
+    assert l1.resolve_and_check("UniRef90_P10001", "", bytes(32))[0] is False  # exact holdout hit
+    unlocked = l1.clean_acc_to_fam.without(labels=("FORBIDDEN",))
+    assert len(unlocked) == 1 and "P10002" not in unlocked
 
 
 def test_afdb_tar_partitioning_and_streaming_pipe_filter() -> None:
@@ -735,6 +755,12 @@ def test_foldseek_flat_db_ca_reconstruction_and_4atom_dedup_priority(tmp_path: P
         _make_synthetic_helical_pdb_text(seq_lo, bfactor=60.0),
         encoding="utf-8",
     )
+    # A confident-looking entry absent from the per-entry quality map must be rejected, never defaulted to pass
+    seq_unknown = "".join(aa_arr[rng.integers(0, 20, size=70)].tolist())
+    (pdb_src / "AF-A0A333-F1-model_v6.pdb").write_text(
+        _make_synthetic_helical_pdb_text(seq_unknown, bfactor=95.0),
+        encoding="utf-8",
+    )
 
     fs_db_dir = tmp_path / "fs_db_build"
     fs_db_dir.mkdir()
@@ -771,6 +797,7 @@ def test_foldseek_flat_db_ca_reconstruction_and_4atom_dedup_priority(tmp_path: P
         forbid_root_overlay=False,
     )
     assert res["n_3d_chains_emitted"] == 1
+    assert res["n_quality_missing_rejected"] == 1
 
     ds_ca = PanModalMegacorpusDataset(dest_root)
     assert ds_ca.n_3d_items == 1
@@ -984,3 +1011,30 @@ def test_tgz_named_uncompressed_posix_tar_autodetect_and_corrupt_failfast(tmp_pa
     with pytest.raises(RuntimeError, match="Invalid POSIX tar header"):
         _verify_tar_archive_integrity(bogus_plain_tgz)
 
+
+
+def test_hub_work_queue_lease_is_exclusive_and_expired_leases_are_reclaimed(tmp_path: Path) -> None:
+    import json
+    import time
+
+    hub = MegacorpusHubState(tmp_path / "hub", min_free_gib=0.01, forbid_root_overlay=False, lease_sec=0.3)
+    pending = hub.queue_root / "pending"
+    (pending / "task_low.json").write_text(json.dumps({"task_id": "task_low", "priority": 50}), encoding="utf-8")
+    (pending / "task_high.json").write_text(json.dumps({"task_id": "task_high", "priority": 10}), encoding="utf-8")
+
+    first = hub.pop_task("w0")
+    second = hub.pop_task("w1")
+    assert first is not None and second is not None
+    assert [first["task_id"], second["task_id"]] == ["task_high", "task_low"]
+    assert hub.pop_task("w2") is None  # a leased task is never handed out twice
+    assert not hub.ack_task("task_high", "wrong-token", {"ok": True})
+    assert hub.renew_lease("task_high", first["lease_token"])
+
+    time.sleep(0.5)
+    reclaimed = hub.pop_task("w2")  # both leases expired: the orphan is reclaimed and re-leased with a new token
+    assert reclaimed is not None and reclaimed["task_id"] == "task_high"
+    assert reclaimed["lease_token"] != first["lease_token"] and reclaimed["n_lease_expiries"] == 1
+    assert not hub.renew_lease("task_high", first["lease_token"])
+    assert not hub.ack_task("task_high", first["lease_token"], {"ok": True})
+    assert hub.ack_task("task_high", reclaimed["lease_token"], {"ok": True})
+    assert (hub.queue_root / "done/task_high.json").is_file()
