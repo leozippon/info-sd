@@ -28,7 +28,7 @@ from src.infosd.supply_demand.spec import (
     VOCAB_AA,
 )
 
-STAGE1_EXACT_NON_EMB_PARAMS = {
+RANDOM_SUPPLY_EXACT_NON_EMB_PARAMS = {
     "0.5m": 492_608,
     "2m": 1_992_640,
     "8m": 7_992_128,
@@ -37,9 +37,9 @@ STAGE1_EXACT_NON_EMB_PARAMS = {
 }
 
 
-def test_exact_stage1_non_embedding_param_counts() -> None:
-    """All 5 scales must match Stage-1 n_params_non_embedding identically."""
-    for scale_id, expected in STAGE1_EXACT_NON_EMB_PARAMS.items():
+def test_exact_random_supply_non_embedding_param_counts() -> None:
+    """All 5 scales must match random-supply n_params_non_embedding identically."""
+    for scale_id, expected in RANDOM_SUPPLY_EXACT_NON_EMB_PARAMS.items():
         spec = SCALE_SPECS[scale_id]
         assert spec.exact_non_embedding_params == expected
         # Instantiate 0.5m, 2m, 8m (and check formula + meta device for 35m/150m for speed)

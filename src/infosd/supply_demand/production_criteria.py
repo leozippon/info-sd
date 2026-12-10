@@ -20,7 +20,7 @@ Implements quantitative production design rules aligned strictly to
   5. Parameter-Equivalence of Structural Conditioning
      ``Delta P_saved(Z) = B_ext(Z) / c_eff(A, O, E)``.
 - Cross-Experiment Synthesis:
-  Ingests Stage-1, Stage-2 (5M & optional 25M), Layerwise Probing (43 checkpoints & optional
+  Ingests random-supply, Stage-2 (5M & optional 25M), Layerwise Probing (43 checkpoints & optional
   trajectories), and optional Open-PLM Audit / Multimodal-3D / Supply-Ablation outputs.
 """
 from __future__ import annotations
@@ -142,7 +142,7 @@ class ObjectiveSupplyProfile:
 
         Returns ``None`` either when ``target_c_bpp`` exceeds the asymptotic ceiling (truly
         under-capacity) OR when ``target_c_bpp`` lies strictly between ``max_calibrated_c_mem_bpp``
-        and ``c_inf_bpp`` (asymptotically over-capacity, crossover beyond the finite Stage-1 grid).
+        and ``c_inf_bpp`` (asymptotically over-capacity, crossover beyond the finite random-supply grid).
         Callers must compare ``target_c_bpp`` against ``c_inf_bpp`` to distinguish these two regimes.
         """
         target = float(target_c_bpp)
@@ -261,19 +261,19 @@ def _monotone_envelope(points: Sequence[tuple[float, float]]) -> tuple[tuple[flo
 
 
 def load_calibrated_supply_profiles(
-    stage1_summary_path: Path | str,
+    random_supply_summary_path: Path | str,
     *,
     stage2_summary_path: Path | str | None = None,
 ) -> dict[str, ObjectiveSupplyProfile]:
-    """Load empirically calibrated ``ObjectiveSupplyProfile``s from Stage-1 (+ optional Stage-2) summaries."""
-    s1_path = Path(stage1_summary_path)
-    if not s1_path.is_file():
-        raise FileNotFoundError(f"Stage-1 summary JSON not found: {s1_path}")
-    s1 = load_infosd_json(s1_path)
-    c_cal = s1.get("c_max_calibration", {}).get("by_paradigm", {})
-    exp_curves = s1.get("exposure_discount_curves", {})
+    """Load empirically calibrated ``ObjectiveSupplyProfile``s from random-supply (+ optional Stage-2) summaries."""
+    random_supply_path = Path(random_supply_summary_path)
+    if not random_supply_path.is_file():
+        raise FileNotFoundError(f"Random-supply summary JSON not found: {random_supply_path}")
+    random_supply = load_infosd_json(random_supply_path)
+    c_cal = random_supply.get("c_max_calibration", {}).get("by_paradigm", {})
+    exp_curves = random_supply.get("exposure_discount_curves", {})
     if not exp_curves:
-        raise ValueError(f"Stage-1 summary missing 'exposure_discount_curves': {s1_path}")
+        raise ValueError(f"Random-supply summary missing 'exposure_discount_curves': {random_supply_path}")
 
     # Optional Stage-2 E_gen & natural-corpus W medians
     e_gen_by_obj: dict[str, list[float]] = defaultdict(list)
@@ -320,7 +320,7 @@ def load_calibrated_supply_profiles(
             or _safe_float(ec_np.get("e_crit_delta_bpt_0p05"))
         )
         if c_inf is None or c_inf <= 0.0 or e_mem is None or e_mem <= 0.0:
-            raise ValueError(f"{obj}: incomplete Stage-1 calibration (c_inf={c_inf}, e_mem={e_mem})")
+            raise ValueError(f"{obj}: incomplete random-supply calibration (c_inf={c_inf}, e_mem={e_mem})")
 
         e_gen = float(np.median(e_gen_by_obj[obj])) if e_gen_by_obj.get(obj) else default_e_gen.get(obj, 1.5)
         w_window = float(e_mem / max(e_gen, 1e-6))
@@ -335,7 +335,7 @@ def load_calibrated_supply_profiles(
             w_window=w_window,
             exposure_epochs=es,
             c_mem_envelope_bpp=cs,
-            source=f"{s1_path.name}" + (f"+{Path(stage2_summary_path).name}" if stage2_summary_path else ""),
+            source=f"{random_supply_path.name}" + (f"+{Path(stage2_summary_path).name}" if stage2_summary_path else ""),
         )
 
     return profiles
@@ -504,7 +504,7 @@ def compute_safe_stopping_horizon(
         # Asymptotically over-capacity (eta > 1.0 or eta > safety_fraction): K_res crossover exists at some finite E
         e_eq4 = prof.invert_epoch_for_c_mem(target_c_bpp)
         if e_eq4 is None:
-            # Crossover lies beyond the finite calibrated Stage-1 empirical epoch grid (or safety_fraction > 1 with eta > 1).
+            # Crossover lies beyond the finite calibrated random-supply empirical epoch grid (or safety_fraction > 1 with eta > 1).
             # NEVER mislabel an asymptotically over-capacity configuration as "under_capacity_safe"!
             regime = "over_capacity_crossover_beyond_calibrated_grid"
             e_max_safe = None
@@ -938,7 +938,7 @@ def analyze_probing_erasure(probing_dir: Path | str) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
-# 3. Cross-Experiment Orchestrator (Stage-1 + Stage-2 + Probing + Optional Suites)
+# 3. Cross-Experiment Orchestrator (Random-supply + Stage-2 + Probing + Optional Suites)
 # --------------------------------------------------------------------------- #
 
 
@@ -1250,19 +1250,19 @@ def _ingest_optional_directory(
 
 def synthesize_production_criteria(
     *,
-    stage1_summary_path: Path | str,
+    random_supply_summary_path: Path | str,
     stage2_summary_path: Path | str | None = None,
     stage2_bundle_manifest_path: Path | str | None = None,
     probing_dir: Path | str | None = None,
     stage2_large_dir: Path | str | None = None,
     open_model_audit_dir: Path | str | None = None,
     multimodal_3d_dir: Path | str | None = None,
-    supply_stage1_dir: Path | str | None = None,
+    supply_ablation_dir: Path | str | None = None,
     supply_ablations_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Assemble the complete Section-IV quantitative production-engineering specification."""
     profiles = load_calibrated_supply_profiles(
-        stage1_summary_path, stage2_summary_path=stage2_summary_path
+        random_supply_summary_path, stage2_summary_path=stage2_summary_path
     )
 
     # Canonical engineering scenarios demonstrating Eq. (4) sizing, stopping, phase boundary & B_ext(Z)
@@ -1375,7 +1375,7 @@ def synthesize_production_criteria(
             "stage2_large_25m": _ingest_optional_directory(stage2_large_dir, kind="stage2_large_25m"),
             "open_model_audit": _ingest_optional_directory(open_model_audit_dir, kind="open_model_audit"),
             "multimodal_3d": _ingest_optional_directory(multimodal_3d_dir, kind="multimodal_3d"),
-            "supply_stage1": _ingest_optional_directory(supply_stage1_dir, kind="supply_stage1"),
+            "supply_stage1": _ingest_optional_directory(supply_ablation_dir, kind="supply_stage1"),
             "supply_ablations": _ingest_optional_directory(supply_ablations_dir, kind="supply_ablations"),
         },
     }

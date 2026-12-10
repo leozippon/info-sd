@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quantify Section-IV production engineering criteria across Stage-1, Stage-2, Probing, and Open-PLM suites."""
+"""Quantify Section-IV production engineering criteria across random-supply, Stage-2, Probing, and Open-PLM suites."""
 from __future__ import annotations
 
 import argparse
@@ -18,10 +18,10 @@ from src.infosd.supply_demand.production_criteria import synthesize_production_c
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
-        "--stage1-summary",
+        "--random-supply-summary",
         type=Path,
         default=REPO_ROOT / "output/stage1_wsd/stage1_combined_wave3_summary.json",
-        help="Path to calibrated Stage-1 parametric capacity summary JSON.",
+        help="Path to calibrated random-supply parametric capacity summary JSON.",
     )
     p.add_argument(
         "--stage2-summary",
@@ -60,10 +60,10 @@ def parse_args() -> argparse.Namespace:
         help="Optional directory containing Multimodal 3D conditioning receipts (checks runs/ subdir).",
     )
     p.add_argument(
-        "--supply-stage1-dir",
+        "--supply-ablation-dir",
         type=Path,
         default=REPO_ROOT / "output/supply_stage1",
-        help="Optional directory containing Stage-1 supply ablation receipts (Muon/vocab/mask).",
+        help="Optional directory containing supply ablation receipts (Muon/vocab/mask).",
     )
     p.add_argument(
         "--supply-ablations-dir",
@@ -83,14 +83,14 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     report = synthesize_production_criteria(
-        stage1_summary_path=args.stage1_summary,
+        random_supply_summary_path=args.random_supply_summary,
         stage2_summary_path=args.stage2_summary if args.stage2_summary.is_file() else None,
         stage2_bundle_manifest_path=args.stage2_bundle_manifest if args.stage2_bundle_manifest.is_file() else None,
         probing_dir=args.probing_dir if args.probing_dir.is_dir() else None,
         stage2_large_dir=args.stage2_large_dir,
         open_model_audit_dir=args.open_model_audit_dir,
         multimodal_3d_dir=args.multimodal_3d_dir,
-        supply_stage1_dir=args.supply_stage1_dir,
+        supply_ablation_dir=args.supply_ablation_dir,
         supply_ablations_dir=args.supply_ablations_dir,
     )
     write_json_with_sha256(args.out, report)

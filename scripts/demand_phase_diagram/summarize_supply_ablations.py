@@ -26,7 +26,7 @@ def _round_opt(v: float | None, ndigits: int = 5) -> float | None:
     return round(float(v), ndigits) if v is not None and math.isfinite(float(v)) else None
 
 
-def _extract_stage1_ablation_run(doc: Mapping[str, Any]) -> dict[str, Any]:
+def _extract_random_supply_ablation_run(doc: Mapping[str, Any]) -> dict[str, Any]:
     exps = doc.get("exposures") or []
     fe = doc.get("final_eval") or (exps[-1] if exps else {})
     par = str(doc.get("paradigm", ""))
@@ -138,31 +138,31 @@ def _extract_stage2_muon_run(doc: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def summarize_supply_ablations(
-    supply_stage1_dir: Path,
+    supply_ablation_dir: Path,
     supply_stage2_muon_dir: Path,
     *,
-    stage1_baseline_summary: Path | None = None,
+    random_supply_baseline_summary: Path | None = None,
     stage2_baseline_summary: Path | None = None,
 ) -> dict[str, Any]:
-    s1_rdir = supply_stage1_dir / "runs" if (supply_stage1_dir / "runs").is_dir() else supply_stage1_dir
-    s1_files = sorted(f for f in s1_rdir.glob("*.json") if not f.name.endswith(".sha256"))
-    if not s1_files:
-        raise FileNotFoundError(f"No supply_stage1 run JSONs found in {s1_rdir}")
+    ablation_runs_dir = supply_ablation_dir / "runs" if (supply_ablation_dir / "runs").is_dir() else supply_ablation_dir
+    ablation_files = sorted(f for f in ablation_runs_dir.glob("*.json") if not f.name.endswith(".sha256"))
+    if not ablation_files:
+        raise FileNotFoundError(f"No supply-ablation run JSONs found in {ablation_runs_dir}")
 
-    s1_runs = [_extract_stage1_ablation_run(load_infosd_json(f)) for f in s1_files]
+    ablation_runs = [_extract_random_supply_ablation_run(load_infosd_json(f)) for f in ablation_files]
 
-    # Partition Stage-1 ablation runs by axis
-    vocab_runs = [r for r in s1_runs if r["run_id"].startswith("sup_vocab_") or r["vocab_mode"] != "aa20"]
-    opt_runs = [r for r in s1_runs if r["run_id"].startswith("sup_opt_")]
-    mask_runs = [r for r in s1_runs if r["run_id"].startswith("sup_mask_")]
+    # Partition random-supply ablation runs by axis
+    vocab_runs = [r for r in ablation_runs if r["run_id"].startswith("sup_vocab_") or r["vocab_mode"] != "aa20"]
+    opt_runs = [r for r in ablation_runs if r["run_id"].startswith("sup_opt_")]
+    mask_runs = [r for r in ablation_runs if r["run_id"].startswith("sup_mask_")]
 
-    # Baseline Stage-1 aa20 constants for direct comparison across vocab & mask axes
+    # Baseline random-supply aa20 constants for direct comparison across vocab & mask axes
     s1_base_ref: dict[str, Any] = {}
-    if stage1_baseline_summary is not None and stage1_baseline_summary.is_file():
-        s1b = load_infosd_json(stage1_baseline_summary)
+    if random_supply_baseline_summary is not None and random_supply_baseline_summary.is_file():
+        baseline_doc = load_infosd_json(random_supply_baseline_summary)
         for par in ("ar", "mlm_15", "oa_uniform"):
-            cm = (s1b.get("c_max_calibration", {}).get("by_paradigm", {}).get(par) or {}).get("asymptotic_and_metric_summary") or {}
-            ec = (s1b.get("exposure_discount_curves", {}).get(par) or {}).get("pooled_e_crit_nonparametric") or {}
+            cm = (baseline_doc.get("c_max_calibration", {}).get("by_paradigm", {}).get(par) or {}).get("asymptotic_and_metric_summary") or {}
+            ec = (baseline_doc.get("exposure_discount_curves", {}).get(par) or {}).get("pooled_e_crit_nonparametric") or {}
             s1_base_ref[par] = {
                 "c_inf_constant_lr_bpp": _round_opt(_safe_float(cm.get("c_inf_constant_lr_bpp"))),
                 "c_max_post_cooldown_bpp": _round_opt(_safe_float(cm.get("c_max_post_cooldown_bpp"))),
@@ -170,11 +170,11 @@ def summarize_supply_ablations(
                 "e_crit_frac_c_inf_0p05": _round_opt(_safe_float(ec.get("e_crit_frac_c_inf_0p05"))),
             }
 
-    # Axis 1a: Stage-1 Muon vs AdamW paired table
+    # Axis 1a: random-supply Muon vs AdamW paired table
     opt_by_key: dict[tuple[str, str, float, str], dict[str, Any]] = {}
     for r in opt_runs:
         opt_by_key[(r["paradigm"], r["scale_id"], r["multiplier"], r["optimizer"])] = r
-    muon_vs_adamw_s1: list[dict[str, Any]] = []
+    muon_vs_adamw_random_supply: list[dict[str, Any]] = []
     seen_pairs = sorted({(r["paradigm"], r["scale_id"], r["multiplier"]) for r in opt_runs})
     for par, sc, mult in seen_pairs:
         ad = opt_by_key.get((par, sc, mult, "adamw"))
@@ -185,7 +185,7 @@ def summarize_supply_ablations(
                 if ad["c_non_emb_bpp"] and mu["c_non_emb_bpp"] and float(ad["c_non_emb_bpp"]) > 1e-9
                 else None
             )
-            muon_vs_adamw_s1.append(
+            muon_vs_adamw_random_supply.append(
                 {
                     "paradigm": par,
                     "scale_id": sc,
@@ -371,8 +371,8 @@ def summarize_supply_ablations(
         "schema": SCHEMA_VERSION,
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "counts": {
-            "n_supply_stage1_runs": len(s1_runs),
-            "n_supply_stage1_complete": sum(1 for r in s1_runs if r["status"] == "complete"),
+            "n_supply_stage1_runs": len(ablation_runs),
+            "n_supply_stage1_complete": sum(1 for r in ablation_runs if r["status"] == "complete"),
             "n_vocab_runs": len(vocab_runs),
             "n_opt_runs": len(opt_runs),
             "n_mask_runs": len(mask_runs),
@@ -380,7 +380,7 @@ def summarize_supply_ablations(
             "n_supply_stage2_muon_complete": sum(1 for r in s2_muon_runs if r["status"] == "complete"),
         },
         "axis1_muon_vs_adamw": {
-            "stage1_paired": muon_vs_adamw_s1,
+            "stage1_paired": muon_vs_adamw_random_supply,
             "stage2_natural_paired": muon_vs_adamw_s2,
         },
         "axis2_vocabulary_granularity": {
@@ -394,7 +394,7 @@ def summarize_supply_ablations(
             "by_vocab": vocab_summary_table,
         },
         "axis3_mask_rate_continuum": mask_continuum,
-        "stage1_ablation_runs": sorted(s1_runs, key=lambda r: r["run_id"]),
+        "stage1_ablation_runs": sorted(ablation_runs, key=lambda r: r["run_id"]),
     }
     assert_no_forbidden_infra_strings(report, label="supply_ablations_summary")
     return report
@@ -402,10 +402,10 @@ def summarize_supply_ablations(
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--supply-stage1-dir", type=Path, default=REPO_ROOT / "output/supply_stage1")
+    p.add_argument("--supply-ablation-dir", type=Path, default=REPO_ROOT / "output/supply_stage1")
     p.add_argument("--supply-stage2-muon-dir", type=Path, default=REPO_ROOT / "output/supply_stage2_muon")
     p.add_argument(
-        "--stage1-baseline",
+        "--random-supply-baseline",
         type=Path,
         default=REPO_ROOT / "output/stage1_wsd/stage1_combined_wave3_summary.json",
     )
@@ -425,9 +425,9 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     report = summarize_supply_ablations(
-        args.supply_stage1_dir,
+        args.supply_ablation_dir,
         args.supply_stage2_muon_dir,
-        stage1_baseline_summary=args.stage1_baseline if args.stage1_baseline.is_file() else None,
+        random_supply_baseline_summary=args.random_supply_baseline if args.random_supply_baseline.is_file() else None,
         stage2_baseline_summary=args.stage2_baseline if args.stage2_baseline.is_file() else None,
     )
     write_json_with_sha256(args.out, report)

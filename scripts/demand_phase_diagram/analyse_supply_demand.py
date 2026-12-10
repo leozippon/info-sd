@@ -29,10 +29,10 @@ def parse_args() -> argparse.Namespace:
         help="Output path for aggregated analysis summary JSON (+ .sha256 sidecar).",
     )
     p.add_argument(
-        "--stage1-path",
+        "--random-supply-path",
         type=Path,
         default=None,
-        help="Optional Stage-1 summary JSON or runs/ directory for supply-demand alignment.",
+        help="Optional random-supply summary JSON or runs/ directory for supply-demand alignment.",
     )
     p.add_argument(
         "--completed-only",
@@ -63,7 +63,7 @@ def main() -> None:
     args = parse_args()
     summary = summarize_supply_demand_campaign(
         args.runs_dir,
-        stage1_path=args.stage1_path,
+        random_supply_path=args.random_supply_path,
         include_in_progress=not args.completed_only,
         res_takeoff_threshold_bpr=args.res_takeoff_threshold,
     )

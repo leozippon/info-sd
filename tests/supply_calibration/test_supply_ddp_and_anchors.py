@@ -1,4 +1,4 @@
-"""Tests for P2 Item 5: Stage-1 DDP (WORLD_SIZE > 1) and pure-random saturation anchors manifest."""
+"""Tests for P2 Item 5: random-supply DDP (WORLD_SIZE > 1) and pure-random saturation anchors manifest."""
 from __future__ import annotations
 
 import json
@@ -28,7 +28,7 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _ddp_stage1_worker(rank: int, world_size: int, port: int, out_dir_str: str) -> None:
+def _ddp_random_supply_worker(rank: int, world_size: int, port: int, out_dir_str: str) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     os.environ["RANK"] = str(rank)
@@ -37,7 +37,7 @@ def _ddp_stage1_worker(rank: int, world_size: int, port: int, out_dir_str: str) 
     os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
     try:
         spec = RunSpec(
-            run_id="test_ddp_stage1_ar",
+            run_id="test_ddp_random_supply_ar",
             track="stage1_wsd",
             paradigm="ar",
             scale_id="0.5m",
@@ -70,13 +70,13 @@ def _ddp_stage1_worker(rank: int, world_size: int, port: int, out_dir_str: str) 
             torch.distributed.destroy_process_group()
 
 
-def test_stage1_ddp_world_size_2_cpu_gloo(tmp_path: Path) -> None:
+def test_random_supply_ddp_world_size_2_cpu_gloo(tmp_path: Path) -> None:
     """WORLD_SIZE=2 DDP shards batches cleanly across ranks with rank-0 receipt & checkpoint."""
     port = _find_free_port()
     out_dir = tmp_path / "ddp_s1"
-    mp.spawn(_ddp_stage1_worker, args=(2, port, str(out_dir)), nprocs=2, join=True)
+    mp.spawn(_ddp_random_supply_worker, args=(2, port, str(out_dir)), nprocs=2, join=True)
 
-    run_json = out_dir / "runs" / "test_ddp_stage1_ar.json"
+    run_json = out_dir / "runs" / "test_ddp_random_supply_ar.json"
     assert run_json.is_file()
     assert run_json.with_name(run_json.name + ".sha256").is_file()
     doc = json.loads(run_json.read_text(encoding="utf-8"))
@@ -84,11 +84,11 @@ def test_stage1_ddp_world_size_2_cpu_gloo(tmp_path: Path) -> None:
     assert doc["world_size"] == 2
     assert doc["epoch_done"] == 2
     assert len(doc["exposures"]) == 2
-    assert (out_dir / "checkpoints" / "test_ddp_stage1_ar_e2.pt").is_file()
+    assert (out_dir / "checkpoints" / "test_ddp_random_supply_ar_e2.pt").is_file()
 
 
-def test_p2_stage1_anchors_manifest_builder(tmp_path: Path) -> None:
-    """Verify all 13 P2 Item 5 Stage-1 anchor runs are generated with exact scales/horizons/modes."""
+def test_random_supply_anchors_manifest_builder(tmp_path: Path) -> None:
+    """Verify all 13 P2 Item 5 random-supply anchor runs are generated with exact scales/horizons/modes."""
     runs = build_random_supply_anchor_runs()
     assert len(runs) == 13
 
@@ -113,7 +113,7 @@ def test_p2_stage1_anchors_manifest_builder(tmp_path: Path) -> None:
     assert len(muon_runs) == 6
     assert {r.paradigm for r in muon_runs} == {"ar", "mlm_15", "oa_uniform"}
 
-    out_manifest = tmp_path / "p2_stage1_anchors.json"
+    out_manifest = tmp_path / "random_supply_anchors.json"
     rc = build_anchors_main(["--out", str(out_manifest)])
     assert rc == 0
     assert out_manifest.is_file()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the canonical 70-run Stage-1 WSD calibration JSON manifest for Spot workers."""
+"""Generate the canonical 70-run random-supply WSD calibration JSON manifest for Spot workers."""
 from __future__ import annotations
 
 import argparse
@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.infosd.memory_capacity.spec import SCALE_SPECS, build_stage1_wsd_calibration_runs  # noqa: E402
+from src.infosd.memory_capacity.spec import SCALE_SPECS, build_random_supply_wsd_calibration_runs  # noqa: E402
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 
 MANIFEST_SCHEMA = "plm_parametric_capacity_stage1_wsd_manifest_v1"
@@ -24,7 +24,7 @@ def main(argv: list[str] | None = None) -> int:
         "--out",
         type=Path,
         required=True,
-        help="Destination path for the Stage-1 WSD manifest JSON",
+        help="Destination path for the random-supply WSD manifest JSON",
     )
     parser.add_argument(
         "--data-seed",
@@ -46,7 +46,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    runs = build_stage1_wsd_calibration_runs(
+    runs = build_random_supply_wsd_calibration_runs(
         data_seed=args.data_seed,
         model_seed=args.model_seed,
         min_steps_per_epoch=args.min_steps_per_epoch,
@@ -75,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     json.dumps(payload, sort_keys=True, allow_nan=False)
     digest = write_json_with_sha256(args.out, payload)
     print(
-        f"Wrote {len(runs)} Stage-1 WSD runs (single_gpu={n_single}, ddp={n_ddp}, "
+        f"Wrote {len(runs)} random-supply WSD runs (single_gpu={n_single}, ddp={n_ddp}, "
         f"by_paradigm={by_paradigm}) -> {args.out} (sha256={digest[:16]}...)",
         flush=True,
     )

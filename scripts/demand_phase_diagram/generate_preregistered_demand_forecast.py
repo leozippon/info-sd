@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Seal blind pre-registered Eq. (4b) prospective forecast for the 240M-token UniRef50 campaign.
 
-Freezes Stage-1 calibrated ``c_mem(O, E)`` curves and ``K_useful`` demand estimates
+Freezes random-supply calibrated ``c_mem(O, E)`` curves and ``K_useful`` demand estimates
 (cross-fold ``K_univ`` vs seen-family ``K_univ + K_spec``) BEFORE any 240M-token UniRef50
 training begins, writing ``preregistered_eq4b_uniref50_240m_forecast.json`` + ``.sha256``.
 """
@@ -34,7 +34,7 @@ from src.infosd.supply_demand.spec import SCALE_SPECS, objective_display_name  #
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 
 PREREG_FORECAST_SCHEMA = "plm_preregistered_eq4b_uniref50_240m_forecast_v1"
-DEFAULT_STAGE1_SUMMARY = Path(
+DEFAULT_RANDOM_SUPPLY_SUMMARY = Path(
     "/Data/lzp/plm-capability-boundaries/output/stage1_wsd/stage1_combined_wave3_summary.json"
 )
 DEFAULT_DELTA_CAL_STOP_THRESHOLD_BITS: float = 0.25
@@ -50,8 +50,8 @@ def compute_preregistered_eq4b_forecast(
     k_fam_bits: float = DEFAULT_K_FAM_PROFILE_BITS,
     effective_family_sublinear_alpha: float = 0.75,
     delta_cal_threshold_bits: float = DEFAULT_DELTA_CAL_STOP_THRESHOLD_BITS,
-    stage1_summary_path: Path | None = None,
-    stage1_summary_sha256: str | None = None,
+    random_supply_summary_path: Path | None = None,
+    random_supply_summary_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Compute sealed prospective Eq. (4a)-(4b) predictions for {8m, 35m, 150m} x {AR, MLM-15%, MDM}."""
     m_clusters = int(n_uniref50_clusters)
@@ -214,8 +214,8 @@ def compute_preregistered_eq4b_forecast(
             "effective_family_sublinear_alpha": float(effective_family_sublinear_alpha),
         },
         "frozen_supply_inputs": {
-            "stage1_summary_path": str(stage1_summary_path) if stage1_summary_path is not None else None,
-            "stage1_summary_sha256": stage1_summary_sha256,
+            "stage1_summary_path": str(random_supply_summary_path) if random_supply_summary_path is not None else None,
+            "stage1_summary_sha256": random_supply_summary_sha256,
             "profiles": {k: v.to_dict() for k, v in sorted(supply_profiles.items())},
         },
         "frozen_demand_inputs": {
@@ -266,15 +266,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Destination path (e.g. .../preregistered_eq4b_uniref50_240m_forecast.json)",
     )
     p.add_argument(
-        "--stage1-summary",
+        "--random-supply-summary",
         type=Path,
-        default=DEFAULT_STAGE1_SUMMARY,
-        help="Frozen Stage-1 summary JSON for empirical c_mem(O, E) calibration.",
+        default=DEFAULT_RANDOM_SUPPLY_SUMMARY,
+        help="Frozen random-supply summary JSON for empirical c_mem(O, E) calibration.",
     )
     p.add_argument(
         "--use-theory-reference-fallback",
         action="store_true",
-        help="Explicitly allow theory-doc reference supply profiles if --stage1-summary is absent.",
+        help="Explicitly allow theory-doc reference supply profiles if --random-supply-summary is absent.",
     )
     p.add_argument("--n-uniref50-clusters", type=int, default=1_100_000)
     p.add_argument("--total-aa-tokens", type=int, default=240_000_000)
@@ -286,17 +286,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    s1_path = Path(args.stage1_summary)
-    s1_sha: str | None = None
-    if s1_path.is_file():
-        supply_profiles = load_calibrated_supply_profiles(s1_path)
-        s1_sha = sha256_file(s1_path)
+    random_supply_path = Path(args.random_supply_summary)
+    random_supply_sha: str | None = None
+    if random_supply_path.is_file():
+        supply_profiles = load_calibrated_supply_profiles(random_supply_path)
+        random_supply_sha = sha256_file(random_supply_path)
     elif args.use_theory_reference_fallback:
         supply_profiles = default_supply_profiles()
-        s1_path = None
+        random_supply_path = None
     else:
         raise FileNotFoundError(
-            f"Stage-1 summary not found at {s1_path}; pass --stage1-summary or "
+            f"Random-supply summary not found at {random_supply_path}; pass --random-supply-summary or "
             "--use-theory-reference-fallback explicitly."
         )
 
@@ -307,8 +307,8 @@ def main(argv: list[str] | None = None) -> int:
         k_univ_bits=float(args.k_univ_bits),
         k_fam_bits=float(args.k_fam_bits),
         effective_family_sublinear_alpha=float(args.sublinear_alpha),
-        stage1_summary_path=s1_path,
-        stage1_summary_sha256=s1_sha,
+        random_supply_summary_path=random_supply_path,
+        random_supply_summary_sha256=random_supply_sha,
     )
     json.dumps(payload, sort_keys=True, allow_nan=False)
     digest = write_json_with_sha256(args.out, payload)

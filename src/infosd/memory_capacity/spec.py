@@ -930,13 +930,13 @@ def get_campaign_run_map(
     }
 
 
-def build_stage1_wsd_calibration_runs(
+def build_random_supply_wsd_calibration_runs(
     *,
     data_seed: int = 20261127,
     model_seed: int = 20261128,
     min_steps_per_epoch: int = 16,
 ) -> list[RunSpec]:
-    """Build the 76-run Stage-1 WSD adaptive-stopping calibration grid in milestone priority order.
+    """Build the 76-run random-supply WSD adaptive-stopping calibration grid in milestone priority order.
 
     Includes the 70 base WSD calibration runs across (ar, mlm_15, oa_uniform) and 6 asymptotic
     0.5m probes (mlm_15 to 25k epochs, oa_uniform to 40k epochs at r in {0.25, 1.0, 2.0}).
@@ -1077,7 +1077,7 @@ def build_stage1_wsd_calibration_runs(
     seen_ids: set[str] = set()
     for r in runs:
         if r.run_id in seen_ids:
-            raise ValueError(f"Duplicate Stage-1 WSD run_id generated: {r.run_id!r}")
+            raise ValueError(f"Duplicate random-supply WSD run_id generated: {r.run_id!r}")
         seen_ids.add(r.run_id)
         assert_no_forbidden_infra_strings(r.to_dict(), label=r.run_id)
 

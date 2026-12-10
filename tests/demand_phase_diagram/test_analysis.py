@@ -17,8 +17,8 @@ from src.infosd.supply_demand import (
     RUN_RECEIPT_SCHEMA,
     analyze_stage2_run,
     compute_temperature_calibrated_bits,
-    interpolate_stage1_c_eff,
-    load_stage1_capacity_lookup,
+    interpolate_random_supply_c_t,
+    load_random_supply_capacity_lookup,
     summarize_supply_demand_campaign,
 )
 
@@ -149,9 +149,9 @@ def test_stage2_analysis_peaks_absorption_inversion_and_stage1_alignment(tmp_pat
     (runs_dir / f"{ar_doc['run_id']}.json").write_text(json.dumps(ar_doc), encoding="utf-8")
     (runs_dir / f"{mlm_doc['run_id']}.json").write_text(json.dumps(mlm_doc), encoding="utf-8")
 
-    # Stage-1 synthetic summary fixture
-    s1_summary = tmp_path / "stage1_summary.json"
-    s1_summary.write_text(
+    # Random-supply synthetic summary fixture
+    random_supply_summary = tmp_path / "stage1_summary.json"
+    random_supply_summary.write_text(
         json.dumps(
             {
                 "exposure_discount_curves": {
@@ -184,11 +184,11 @@ def test_stage2_analysis_peaks_absorption_inversion_and_stage1_alignment(tmp_pat
         encoding="utf-8",
     )
 
-    s1_lookup = load_stage1_capacity_lookup(s1_summary)
-    assert interpolate_stage1_c_eff(s1_lookup, "ar", 5.0) == pytest.approx(0.025)
+    random_supply_lookup = load_random_supply_capacity_lookup(random_supply_summary)
+    assert interpolate_random_supply_c_t(random_supply_lookup, "ar", 5.0) == pytest.approx(0.025)
 
-    ar_res = analyze_stage2_run(ar_doc, stage1_lookup=s1_lookup)
-    mlm_res = analyze_stage2_run(mlm_doc, stage1_lookup=s1_lookup)
+    ar_res = analyze_stage2_run(ar_doc, random_supply_lookup=random_supply_lookup)
+    mlm_res = analyze_stage2_run(mlm_doc, random_supply_lookup=random_supply_lookup)
     assert ar_res["peaks_and_drops"]["megascale_overall"]["peak_epoch"] == 5
     assert ar_res["peaks_and_drops"]["megascale_overall"]["overfitting_drop"] == pytest.approx(-0.11)
     assert ar_res["peaks_and_drops"]["megascale_overall"]["max_post_peak_drop"] == pytest.approx(-0.16)
@@ -197,7 +197,7 @@ def test_stage2_analysis_peaks_absorption_inversion_and_stage1_alignment(tmp_pat
     assert ar_res["res_takeoff_epoch"] < mlm_res["res_takeoff_epoch"]
     assert ar_res["demand_and_supply"]["predicted_e_star_from_stage1_supply"] is not None
 
-    summary = summarize_supply_demand_campaign(runs_dir, stage1_path=s1_summary)
+    summary = summarize_supply_demand_campaign(runs_dir, random_supply_path=random_supply_summary)
     assert summary["schema"] == ANALYSIS_SCHEMA
     assert summary["n_runs_analyzed"] == 2
     assert summary["n_runs_complete"] == 1
@@ -217,8 +217,8 @@ def test_stage2_analysis_peaks_absorption_inversion_and_stage1_alignment(tmp_pat
             str(cli),
             "--runs-dir",
             str(runs_dir),
-            "--stage1-path",
-            str(s1_summary),
+            "--random-supply-path",
+            str(random_supply_summary),
             "--out",
             str(out_json),
         ],

@@ -1,4 +1,4 @@
-"""Tests for Stage-1 upgrades: MDM alias & hash stability, 650M scale, grad ckpt, Muon, vocab modes, mask schedules."""
+"""Tests for random-supply calibration upgrades: MDM alias & hash stability, 650M scale, grad ckpt, Muon, vocab modes, mask schedules."""
 from __future__ import annotations
 
 import math
@@ -272,7 +272,7 @@ def test_vocab_mode_bit_identity_and_e2e_dipeptide400_muon_and_masks(tmp_path: P
             assert res_p["final_eval"]["mlm_fixed_mask_count"] == round(0.30 * 32)
 
 
-def test_stage1_analysis_exposes_canonical_notation_fields(tmp_path: Path) -> None:
+def test_random_supply_analysis_exposes_canonical_notation_fields(tmp_path: Path) -> None:
     """memory_capacity/analysis.py exposes paradigm_display='MDM', E_gen, E_mem, W_window, Delta_cal."""
     runs_dir = tmp_path / "runs"
     runs_dir.mkdir()

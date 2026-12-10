@@ -203,7 +203,7 @@ def test_supply_ablations_synthetic_vocab_and_muon_identities(tmp_path: Path) ->
     assert pair["muon_to_adamw_c_ratio"] == pytest.approx(2.94 / 2.80, abs=1e-4)
 
 
-def test_large_scale_summary_clamps_negative_stage1_noise(tmp_path: Path) -> None:
+def test_large_scale_summary_clamps_negative_random_supply_noise(tmp_path: Path) -> None:
     rdir = tmp_path / "runs"
     rdir.mkdir()
     (rdir / "s2lg_test_mlm_150m.json").write_text(
@@ -236,7 +236,7 @@ def test_large_scale_summary_clamps_negative_stage1_noise(tmp_path: Path) -> Non
         )
     )
     s1 = REPO_ROOT / "output/stage1_wsd/stage1_combined_wave3_summary.json"
-    rep = summarize_large_scale_suite(tmp_path, stage1_summary_path=s1 if s1.is_file() else None)
+    rep = summarize_large_scale_suite(tmp_path, random_supply_summary_path=s1 if s1.is_file() else None)
     _assert_clean_rfc8259_and_size(rep)
     pt = rep["runs"][0]["trajectory"][0]
     if pt["stage1_c_eff_bpp"] is not None:

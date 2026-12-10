@@ -597,7 +597,7 @@ HEADLINE_OPEN_MODEL_IDS: tuple[str, ...] = (
 def summarize_open_model_audit(
     audit_dir: Path,
     *,
-    stage1_summary_path: Path | None = None,
+    random_supply_summary_path: Path | None = None,
     bundle_dir: Path | None = None,
     git_commit: str | None = None,
 ) -> dict[str, Any]:
@@ -622,8 +622,8 @@ def summarize_open_model_audit(
     length_moments = _resolve_bundle_length_moments(effective_bundle_dir)
 
     profiles = (
-        load_calibrated_supply_profiles(stage1_summary_path)
-        if stage1_summary_path is not None and stage1_summary_path.is_file()
+        load_calibrated_supply_profiles(random_supply_summary_path)
+        if random_supply_summary_path is not None and random_supply_summary_path.is_file()
         else default_supply_profiles()
     )
 
@@ -1101,7 +1101,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional open_audit_bundle directory to resolve bundle_manifest.json population census.",
     )
     p.add_argument(
-        "--stage1-summary",
+        "--random-supply-summary",
         type=Path,
         default=REPO_ROOT / "output/stage1_wsd/stage1_combined_wave3_summary.json",
     )
@@ -1124,7 +1124,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     report = summarize_open_model_audit(
         args.audit_dir,
-        stage1_summary_path=args.stage1_summary if args.stage1_summary.is_file() else None,
+        random_supply_summary_path=args.random_supply_summary if args.random_supply_summary.is_file() else None,
         bundle_dir=args.bundle_dir,
         git_commit=args.git_commit,
     )

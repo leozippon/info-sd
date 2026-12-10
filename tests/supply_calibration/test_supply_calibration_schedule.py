@@ -1,4 +1,4 @@
-"""Unit and end-to-end tests for Stage-1 upgrades: MLM-15%, OA SE fix, WSD + early stop,
+"""Unit and end-to-end tests for random-supply calibration upgrades: MLM-15%, OA SE fix, WSD + early stop,
 mid-epoch SIGTERM resume, legacy Batch-1 compatibility, e_crit analysis, and Spot leases.
 """
 from __future__ import annotations
@@ -1033,13 +1033,13 @@ execute_run(
     )
 
 
-def test_stage1_wsd_calibration_manifest_grid_and_lpt_priority(tmp_path: Path) -> None:
-    from src.infosd.memory_capacity import EVAL_EPOCHS, build_stage1_wsd_calibration_runs
+def test_random_supply_wsd_calibration_manifest_grid_and_lpt_priority(tmp_path: Path) -> None:
+    from src.infosd.memory_capacity import EVAL_EPOCHS, build_random_supply_wsd_calibration_runs
 
     for ep in (12000, 16000, 20000, 25000, 30000, 40000):
         assert ep in EVAL_EPOCHS
 
-    runs = build_stage1_wsd_calibration_runs()
+    runs = build_random_supply_wsd_calibration_runs()
     assert len(runs) == 76
     assert len({r.run_id for r in runs}) == 76
 
@@ -1124,7 +1124,7 @@ def test_stage1_wsd_calibration_manifest_grid_and_lpt_priority(tmp_path: Path) -
         text=True,
         check=True,
     )
-    assert "Wrote 76 Stage-1 WSD runs" in proc.stdout
+    assert "Wrote 76 random-supply WSD runs" in proc.stdout
     loaded = load_run_manifest(out_manifest)
     assert [r.run_id for r in loaded] == [r.run_id for r in runs]
 

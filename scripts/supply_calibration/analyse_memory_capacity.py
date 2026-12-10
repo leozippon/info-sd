@@ -22,7 +22,7 @@ from src.infosd.core.io import sha256_file, write_json_with_sha256  # noqa: E402
 from src.infosd.memory_capacity.analysis import summarize_memory_capacity_campaign  # noqa: E402
 
 
-def _compact_stage1_summary(summary: dict[str, Any]) -> dict[str, Any]:
+def _compact_random_supply_summary(summary: dict[str, Any]) -> dict[str, Any]:
     """Strip raw per-cell point dumps while preserving all fitted laws, CIs, and provenance."""
     out = dict(summary)
     out["compact"] = True
@@ -237,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         action="append",
         default=[],
-        help="Optional additional runs directory to merge (e.g. combining Batch-1 and Stage-1 WSD; WSD/higher max_epochs wins per cell)",
+        help="Optional additional runs directory to merge (e.g. combining Batch-1 and random-supply WSD; WSD/higher max_epochs wins per cell)",
     )
     parser.add_argument(
         "--out",
@@ -272,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
     )
     if args.compact:
-        summary = _compact_stage1_summary(summary)
+        summary = _compact_random_supply_summary(summary)
         digest = write_json_with_sha256(args.out, summary)
     else:
         digest = sha256_file(args.out)

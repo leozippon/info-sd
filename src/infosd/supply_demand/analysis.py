@@ -132,13 +132,13 @@ def load_stage2_run_receipts(
     return docs
 
 
-def load_stage1_capacity_lookup(stage1_path: Path | str | None) -> dict[str, dict[str, Any]]:
-    """Load Stage-1 calibrated c_eff(O, e) & e_crit(O) from a summary JSON or runs/ directory."""
-    if stage1_path is None:
+def load_random_supply_capacity_lookup(random_supply_path: Path | str | None) -> dict[str, dict[str, Any]]:
+    """Load random-supply calibrated c_eff(O, e) & e_crit(O) from a summary JSON or runs/ directory."""
+    if random_supply_path is None:
         return {}
-    p = Path(stage1_path)
+    p = Path(random_supply_path)
     if not p.exists():
-        raise FileNotFoundError(f"Stage-1 calibration path not found: {p}")
+        raise FileNotFoundError(f"Random-supply calibration path not found: {p}")
 
     out: dict[str, dict[str, Any]] = {}
     if p.is_file():
@@ -169,7 +169,7 @@ def load_stage1_capacity_lookup(stage1_path: Path | str | None) -> dict[str, dic
             }
         return out
 
-    # Directory of Stage-1 run JSONs: aggregate median c_eff(e) across capacity-limited runs (r >= 1.0)
+    # Directory of random-supply run JSONs: aggregate median c_eff(e) across capacity-limited runs (r >= 1.0)
     by_obj_ep: dict[str, dict[int, list[float]]] = defaultdict(lambda: defaultdict(list))
     for rp in sorted(p.glob("*.json")):
         try:
@@ -206,13 +206,13 @@ def load_stage1_capacity_lookup(stage1_path: Path | str | None) -> dict[str, dic
     return out
 
 
-def interpolate_stage1_c_eff(
-    stage1_lookup: Mapping[str, Mapping[str, Any]],
+def interpolate_random_supply_c_t(
+    random_supply_lookup: Mapping[str, Mapping[str, Any]],
     objective: str,
     epoch: float,
 ) -> float | None:
-    """Log-linearly interpolate Stage-1 c_eff(O, e) in bits/non-emb param."""
-    entry = stage1_lookup.get(_canonical_objective(objective))
+    """Log-linearly interpolate random-supply c_eff(O, e) in bits/non-emb param."""
+    entry = random_supply_lookup.get(_canonical_objective(objective))
     if not entry:
         return None
     pts = entry.get("curve_points") or []
@@ -385,7 +385,7 @@ TRACKED_METRICS: tuple[str, ...] = (
 def analyze_stage2_run(
     doc: Mapping[str, Any],
     *,
-    stage1_lookup: Mapping[str, Mapping[str, Any]] | None = None,
+    random_supply_lookup: Mapping[str, Mapping[str, Any]] | None = None,
     res_takeoff_threshold_bpr: float = 0.05,
 ) -> dict[str, Any]:
     """Compute peak/drop, marginal bit allocation, K_res takeoff, and supply-demand terms for one run."""
@@ -486,7 +486,7 @@ def analyze_stage2_run(
         # Never crossed K_res takeoff while delta_h_univ rose cleanly
         absorption_order_holds = bool((univ_peak_val or 0.0) > 0.0)
 
-    # Empirical bit demand & Stage-1 supply-demand alignment
+    # Empirical bit demand & random-supply supply-demand alignment
     k_univ_bits = (
         max(0.0, float(univ_peak_val)) * float(t_uniq)
         if (univ_peak_val is not None and t_uniq > 0)
@@ -503,19 +503,19 @@ def analyze_stage2_run(
         else None
     )
 
-    stage1_entry = (stage1_lookup or {}).get(objective)
-    stage1_ecrit = stage1_entry.get("e_crit") if stage1_entry else None
-    res_to_stage1_ratio = (
-        float(res_takeoff_epoch / stage1_ecrit)
-        if (res_takeoff_epoch is not None and stage1_ecrit is not None and stage1_ecrit > 0.0)
+    random_supply_entry = (random_supply_lookup or {}).get(objective)
+    random_supply_e_crit = random_supply_entry.get("e_crit") if random_supply_entry else None
+    res_to_random_supply_ratio = (
+        float(res_takeoff_epoch / random_supply_e_crit)
+        if (res_takeoff_epoch is not None and random_supply_e_crit is not None and random_supply_e_crit > 0.0)
         else None
     )
 
     supply_curve: list[dict[str, Any]] = []
     predicted_e_star_supply: float | None = None
-    if stage1_lookup and p_non_emb > 0:
+    if random_supply_lookup and p_non_emb > 0:
         for pt in pos_traj:
-            c_eff = interpolate_stage1_c_eff(stage1_lookup, objective, float(pt["epoch"]))
+            c_eff = interpolate_random_supply_c_t(random_supply_lookup, objective, float(pt["epoch"]))
             b_supply = float(c_eff * p_non_emb) if c_eff is not None else None
             ratio = (
                 float(b_supply / k_useful_bits)
@@ -530,12 +530,12 @@ def analyze_stage2_run(
                     "supply_to_useful_demand_ratio": ratio,
                 }
             )
-        if stage1_entry and k_useful_bits is not None and k_useful_bits > 0.0:
-            s1_pts = stage1_entry.get("curve_points") or []
-            if s1_pts:
+        if random_supply_entry and k_useful_bits is not None and k_useful_bits > 0.0:
+            random_supply_points = random_supply_entry.get("curve_points") or []
+            if random_supply_points:
                 predicted_e_star_supply = _log_linear_first_crossing(
-                    [pt[0] for pt in s1_pts],
-                    [pt[1] * float(p_non_emb) for pt in s1_pts],
+                    [pt[0] for pt in random_supply_points],
+                    [pt[1] * float(p_non_emb) for pt in random_supply_points],
                     k_useful_bits,
                 )
 
@@ -580,8 +580,8 @@ def analyze_stage2_run(
         "res_takeoff_epoch": res_takeoff_epoch,
         "adiabatic_window_gamma": adiabatic_gamma,
         "adiabatic_window_gamma_lower_bound": adiabatic_gamma_lb,
-        "stage1_e_crit": stage1_ecrit,
-        "res_takeoff_to_stage1_ecrit_ratio": res_to_stage1_ratio,
+        "stage1_e_crit": random_supply_e_crit,
+        "res_takeoff_to_stage1_ecrit_ratio": res_to_random_supply_ratio,
         "absorption_order_holds": absorption_order_holds,
         "peaks_and_drops": peaks_and_drops,
         "marginal_allocation": marginal_allocation,
@@ -604,18 +604,18 @@ def analyze_stage2_run(
 def summarize_supply_demand_campaign(
     runs_dir: Path | str,
     *,
-    stage1_path: Path | str | None = None,
+    random_supply_path: Path | str | None = None,
     include_in_progress: bool = True,
     res_takeoff_threshold_bpr: float = 0.05,
 ) -> dict[str, Any]:
     """Aggregate Stage-2 runs into absorption-order, inversion, and supply-demand master summaries."""
     docs = load_stage2_run_receipts(runs_dir, include_in_progress=include_in_progress)
-    stage1_lookup = load_stage1_capacity_lookup(stage1_path) if stage1_path is not None else {}
+    random_supply_lookup = load_random_supply_capacity_lookup(random_supply_path) if random_supply_path is not None else {}
 
     per_run = [
         analyze_stage2_run(
             doc,
-            stage1_lookup=stage1_lookup,
+            random_supply_lookup=random_supply_lookup,
             res_takeoff_threshold_bpr=res_takeoff_threshold_bpr,
         )
         for doc in docs
@@ -664,7 +664,7 @@ def summarize_supply_demand_campaign(
             "adiabatic_window_gamma_lower_bound_median": (
                 float(np.median(gamma_lbs)) if gamma_lbs else None
             ),
-            "stage1_e_crit": (stage1_lookup.get(obj) or {}).get("e_crit"),
+            "stage1_e_crit": (random_supply_lookup.get(obj) or {}).get("e_crit"),
             "megascale_peak_mean": float(np.mean(ms_peaks)) if ms_peaks else None,
             "megascale_overfitting_drop_mean": float(np.mean(ms_drops)) if ms_drops else None,
         }
@@ -783,8 +783,8 @@ def summarize_supply_demand_campaign(
         ms_pk_ep = r["peaks_and_drops"]["megascale_overall"]["peak_epoch"]
         obs_e_star = ms_pk_ep or r["peaks_and_drops"]["delta_h_univ"]["peak_epoch"]
         c_eff_at_obs = (
-            interpolate_stage1_c_eff(stage1_lookup, r["objective"], float(obs_e_star))
-            if (stage1_lookup and obs_e_star is not None)
+            interpolate_random_supply_c_t(random_supply_lookup, r["objective"], float(obs_e_star))
+            if (random_supply_lookup and obs_e_star is not None)
             else None
         )
         p_star_at_obs = (
@@ -812,7 +812,7 @@ def summarize_supply_demand_campaign(
         "n_runs_analyzed": len(per_run),
         "n_runs_complete": sum(1 for r in per_run if r["status"] == "complete"),
         "res_takeoff_threshold_bpr": float(res_takeoff_threshold_bpr),
-        "stage1_objectives_loaded": sorted(stage1_lookup.keys()),
+        "stage1_objectives_loaded": sorted(random_supply_lookup.keys()),
         "by_objective": by_objective,
         "adiabatic_window_summary": {
             "by_objective_scale": adiabatic_by_obj_scale,

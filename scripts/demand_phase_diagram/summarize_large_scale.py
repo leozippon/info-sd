@@ -18,8 +18,8 @@ from src.infosd.supply_demand.analysis import (
     _canonical_objective,
     _extract_milestone_point,
     _safe_float,
-    interpolate_stage1_c_eff,
-    load_stage1_capacity_lookup,
+    interpolate_random_supply_c_t,
+    load_random_supply_capacity_lookup,
 )
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 from src.infosd.core.notation import load_infosd_json
@@ -34,16 +34,16 @@ def _round_opt(v: float | None, ndigits: int = 5) -> float | None:
 def summarize_large_scale_suite(
     large_dir: Path,
     *,
-    stage1_summary_path: Path | None = None,
+    random_supply_summary_path: Path | None = None,
 ) -> dict[str, Any]:
     rdir = large_dir / "runs" if (large_dir / "runs").is_dir() else large_dir
     files = sorted(f for f in rdir.glob("*.json") if not f.name.endswith(".sha256"))
     if not files:
         raise FileNotFoundError(f"No stage2_large_25m run JSONs found in {rdir}")
 
-    s1_lookup = (
-        load_stage1_capacity_lookup(stage1_summary_path)
-        if stage1_summary_path is not None and stage1_summary_path.is_file()
+    random_supply_lookup = (
+        load_random_supply_capacity_lookup(random_supply_summary_path)
+        if random_supply_summary_path is not None and random_supply_summary_path.is_file()
         else {}
     )
 
@@ -62,7 +62,7 @@ def summarize_large_scale_suite(
 
         compact_traj = []
         for pt in traj:
-            raw_c_eff = interpolate_stage1_c_eff(s1_lookup, obj, float(pt["epoch"])) if s1_lookup and pt["epoch"] > 0 else None
+            raw_c_eff = interpolate_random_supply_c_t(random_supply_lookup, obj, float(pt["epoch"])) if random_supply_lookup and pt["epoch"] > 0 else None
             c_eff = max(0.0, float(raw_c_eff)) if raw_c_eff is not None else None
             b_supply = (c_eff * p_ne) if (c_eff is not None and p_ne > 0) else None
             compact_traj.append(
@@ -144,7 +144,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--large-dir", type=Path, default=REPO_ROOT / "output/stage2_large_25m")
     p.add_argument(
-        "--stage1-summary",
+        "--random-supply-summary",
         type=Path,
         default=REPO_ROOT / "output/stage1_wsd/stage1_combined_wave3_summary.json",
     )
@@ -160,7 +160,7 @@ def main() -> None:
     args = parse_args()
     report = summarize_large_scale_suite(
         args.large_dir,
-        stage1_summary_path=args.stage1_summary if args.stage1_summary.is_file() else None,
+        random_supply_summary_path=args.random_supply_summary if args.random_supply_summary.is_file() else None,
     )
     write_json_with_sha256(args.out, report)
     print(
