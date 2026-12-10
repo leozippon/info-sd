@@ -1,6 +1,6 @@
 """Milestone evaluation harness for `PanModalArenaModel` checkpoints: stage receipts, checkpoint loading, adapter.
 
-One milestone checkpoint (a Stage-3 flagship `ckpt_tok_*.pt` or a Step-2 arena `<run_id>.ckpt.pt`) is evaluated in
+One milestone checkpoint (a flagship `ckpt_tok_*.pt` or a natural-subset arena `<run_id>.ckpt.pt`) is evaluated in
 independent stages. Each stage writes `<output_dir>/<stage>.json` (+ `.sha256`) once it completes on every rank, and a
 rerun skips a stage whose verified receipt matches the checkpoint digest and the stage configuration digest.
 `milestone_summary.json` lists every stage as `complete`, `failed`, `pending` or `not_requested`; a stage that raised
@@ -34,7 +34,7 @@ from .evaluation import FamilyHomologBank, evaluate_natural_panmodal_milestone
 from .models import ArenaForwardOutput, PanModalArenaModel
 from .spec import ARENA_CHECKPOINT_SCHEMA, ArenaModelSpec
 
-STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA: str = "panmodal_flagship_checkpoint"  # written by the flagship trainer
+FLAGSHIP_CHECKPOINT_SCHEMA: str = "panmodal_flagship_checkpoint"  # written by the flagship trainer
 STAGE_RECEIPT_SCHEMA: str = "infosd_milestone_stage_receipt"
 SUMMARY_SCHEMA: str = "infosd_milestone_eval_summary"
 SUMMARY_FILENAME: str = "milestone_summary.json"
@@ -146,7 +146,7 @@ def parse_milestone_checkpoint(payload: Mapping[str, Any], *, name: str, sha256:
     schema = payload.get("schema")
     step = int(payload["global_step"])
     prov = payload.get("provenance") if isinstance(payload.get("provenance"), Mapping) else {}
-    if schema == STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA:
+    if schema == FLAGSHIP_CHECKPOINT_SCHEMA:
         cfg = payload["flagship_config"]
         spec = ArenaModelSpec.from_dict(cfg["model_spec"])
         kind, track = "flagship", str(payload["track"])
@@ -511,7 +511,7 @@ __all__ = [
     "PRESETS",
     "PURE_SEQUENCE",
     "PanModalSequenceAdapter",
-    "STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA",
+    "FLAGSHIP_CHECKPOINT_SCHEMA",
     "STAGE_ORDER",
     "STAGE_RECEIPT_SCHEMA",
     "STRUCTURE_3D",

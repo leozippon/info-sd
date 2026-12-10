@@ -53,7 +53,7 @@ from ..panmodal_arena.spec import (
     interpolate_arena_base_lr,
     solve_arena_scale,
 )
-from ..panmodal_arena.flagship import Stage3FlagshipConfig
+from ..panmodal_arena.flagship import FlagshipConfig
 from ..provenance import collect_runtime_provenance
 from ..supply_demand.corpus import sha256_file
 from .geom_intervention import load_infosd_json_obj
@@ -417,8 +417,8 @@ def _build_control_flagship_config(
     seed: int,
     p_star_analytical: float,
     eta_t: float,
-) -> Stage3FlagshipConfig:
-    """Construct a zero-confound `Stage3FlagshipConfig` for `0.5 P*`, `1.0 P*`, or `2.0 P*`."""
+) -> FlagshipConfig:
+    """Construct a zero-confound `FlagshipConfig` for `0.5 P*`, `1.0 P*`, or `2.0 P*`."""
     tot_tok = int(planned_real_tokens)
     # Ensure >= 12 optimizer steps for WSD plateau invariants even on tiny CPU unit-test token budgets
     eff_gbt = min(int(target_global_real_tokens), max(1, tot_tok // 20))
@@ -438,7 +438,7 @@ def _build_control_flagship_config(
         open_ended_wsd_plateau=False,
     )
     rid = slugify_token(f"prospective_flagship_{control_key}_{model_spec.arch_family}_mlm_15")
-    return Stage3FlagshipConfig(
+    return FlagshipConfig(
         run_id=rid,
         track=TRACK_A_ID,
         model_spec=model_spec,
@@ -893,7 +893,7 @@ def emit_flagship_prospective_control_manifests(
     emitted_controls: dict[str, dict[str, Any]] = {}
     for ctrl_key, ctrl_label, _ in CONTROL_SPECS_ORDER:
         c_entry = controls[ctrl_key]
-        cfg_obj = Stage3FlagshipConfig.from_dict(c_entry["stage3_flagship_config"])
+        cfg_obj = FlagshipConfig.from_dict(c_entry["stage3_flagship_config"])
         slug = slugify_token(ctrl_key.lower())
         cfg_path = configs_dir / f"{slug}_stage3_config.json"
         cfg_sha = write_json_with_sha256(cfg_path, cfg_obj.to_dict())

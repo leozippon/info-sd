@@ -1,4 +1,4 @@
-"""Multi-node / multi-GPU Stage-3 Dual-Track Pan-Modal Flagship Trainer (Track A Zero-Leakage & Track B Open-Comparable).
+"""Multi-node / multi-GPU Dual-Track Pan-Modal Flagship Trainer (Track A Zero-Leakage & Track B Open-Comparable).
 
 Executes single-shot Eq. (4) pan-modal flagship training across 1..128 DDP GPUs over zero-copy
 `DualTrackCorpusIndex` + `IndexedPanModalDataset` + `StratifiedPanModalMegacorpusSampler`:
@@ -86,7 +86,7 @@ from .megacorpus import (
     partition_items_into_packed_bins,
     resolve_real_token_global_batch_size,
 )
-from .milestone_eval import STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA
+from .milestone_eval import FLAGSHIP_CHECKPOINT_SCHEMA
 from .models import PanModalArenaModel, count_arena_parameters
 from .spec import (
     ARENA_OBJECTIVES,
@@ -104,18 +104,18 @@ from .training import (
     resolve_step_objective_phase,
 )
 
-STAGE3_FLAGSHIP_CONFIG_SCHEMA: str = "panmodal_flagship_config"
-STAGE3_MILESTONE_ARCHIVE_SCHEMA: str = "flagship_milestone_archive"
-STAGE3_TRACK_A_SUMMARY_SCHEMA: str = "flagship_track_a_zero_leakage_summary"
-STAGE3_TRACK_B_SUMMARY_SCHEMA: str = "flagship_track_b_open_comparable_summary"
+FLAGSHIP_CONFIG_SCHEMA: str = "panmodal_flagship_config"
+FLAGSHIP_MILESTONE_ARCHIVE_SCHEMA: str = "flagship_milestone_archive"
+FLAGSHIP_TRACK_A_SUMMARY_SCHEMA: str = "flagship_track_a_zero_leakage_summary"
+FLAGSHIP_TRACK_B_SUMMARY_SCHEMA: str = "flagship_track_b_open_comparable_summary"
 
 TRACK_A_SUMMARY_FILENAME: str = "flagship_track_a_zero_leakage_summary.json"
 TRACK_B_SUMMARY_FILENAME: str = "flagship_track_b_open_comparable_summary.json"
 FLAGSHIP_WSD_PLAN_FILENAME: str = "flagship_wsd_plan.json"
-STAGE3_LATEST_CHECKPOINT_FILENAME: str = "ckpt_latest.pt"
+FLAGSHIP_LATEST_CHECKPOINT_FILENAME: str = "ckpt_latest.pt"
 WSD_OPERATOR_TRIGGER_FILENAME: str = "trigger_wsd_bifurcation.json"
 OPERATOR_STOP_FILENAME: str = "stop_and_checkpoint.json"
-STAGE3_PREEMPT_EXIT_CODE: int = 143
+FLAGSHIP_PREEMPT_EXIT_CODE: int = 143
 
 
 def _format_milestone_token_checkpoint_filename(target_tokens: int) -> str:
@@ -276,8 +276,8 @@ def _deserialize_bifurcation_spec(data: Mapping[str, Any]) -> Stage3BifurcationS
 
 
 @dataclass(frozen=True)
-class Stage3FlagshipConfig:
-    """Portable, host-agnostic configuration contract for Stage-3 Dual-Track Pan-Modal Flagship runs."""
+class FlagshipConfig:
+    """Portable, host-agnostic configuration contract for Dual-Track Pan-Modal Flagship runs."""
 
     run_id: str
     track: str
@@ -412,7 +412,7 @@ class Stage3FlagshipConfig:
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
-            "schema": STAGE3_FLAGSHIP_CONFIG_SCHEMA,
+            "schema": FLAGSHIP_CONFIG_SCHEMA,
             "run_id": self.run_id,
             "track": self.track,
             "model_spec": self.model_spec.to_dict(),
@@ -459,11 +459,11 @@ class Stage3FlagshipConfig:
             payload["milestone_checkpoint_every_tokens"] = int(self.milestone_checkpoint_every_tokens)
         if self.max_sampler_steps_per_epoch is not None:
             payload["max_sampler_steps_per_epoch"] = int(self.max_sampler_steps_per_epoch)
-        assert_no_forbidden_infra_strings(payload, label="Stage3FlagshipConfig")
+        assert_no_forbidden_infra_strings(payload, label="FlagshipConfig")
         return payload
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> Stage3FlagshipConfig:
+    def from_dict(cls, data: Mapping[str, Any]) -> FlagshipConfig:
         mspec = ArenaModelSpec.from_dict(data["model_spec"])
         bspec = _deserialize_bifurcation_spec(data["bifurcation_spec"])
         raw_plr = data.get("peak_lr_override")
@@ -514,8 +514,8 @@ class Stage3FlagshipConfig:
 
 
 @dataclass(frozen=True)
-class Stage3FlagshipPaths:
-    """Resolved output, checkpoint, fork, milestone archive, and heartbeat artifact paths for a Stage-3 flagship run."""
+class FlagshipPaths:
+    """Resolved output, checkpoint, fork, milestone archive, and heartbeat artifact paths for a flagship run."""
 
     output_root: Path
     summary_path: Path
@@ -529,19 +529,19 @@ class Stage3FlagshipPaths:
     live_heartbeat_path: Path
 
 
-def resolve_stage3_flagship_paths(
+def resolve_flagship_paths(
     output_dir: Path | str,
     *,
     track: str,
     run_id: str,
     fork_checkpoint_filename: str = WSD_FORK_CHECKPOINT_FILENAME,
-) -> Stage3FlagshipPaths:
+) -> FlagshipPaths:
     """Resolve canonical non-colliding Track A / Track B paths inside `output_dir`."""
     out_root = Path(output_dir)
     summary_name = TRACK_A_SUMMARY_FILENAME if track == TRACK_A_ID else TRACK_B_SUMMARY_FILENAME
     ckpt_root = out_root / "checkpoints"
     track_ckpt_dir = ckpt_root / track
-    return Stage3FlagshipPaths(
+    return FlagshipPaths(
         output_root=out_root,
         summary_path=out_root / summary_name,
         run_receipt_path=out_root / "runs" / f"{run_id}.json",
@@ -549,7 +549,7 @@ def resolve_stage3_flagship_paths(
         fork_checkpoint_path=ckpt_root / fork_checkpoint_filename,
         fork_manifest_path=ckpt_root / WSD_FORK_MANIFEST_FILENAME,
         track_checkpoint_dir=track_ckpt_dir,
-        latest_checkpoint_path=track_ckpt_dir / STAGE3_LATEST_CHECKPOINT_FILENAME,
+        latest_checkpoint_path=track_ckpt_dir / FLAGSHIP_LATEST_CHECKPOINT_FILENAME,
         milestones_dir=out_root / "milestones",
         live_heartbeat_path=out_root / "live" / f"{run_id}.live.json",
     )
@@ -571,7 +571,7 @@ def _resolve_fork_checkpoint_candidate(
     return p
 
 
-def is_stage3_flagship_completed(
+def is_flagship_completed(
     summary_path: Path,
     *,
     expected_schema: str,
@@ -591,7 +591,7 @@ def is_stage3_flagship_completed(
         rec_sha = extract_recorded_config_sha256(doc)
         if rec_sha is not None and rec_sha != expected_config_sha256:
             raise RuntimeError(
-                f"Stage-3 summary config_sha256 collision at {summary_path}: "
+                f"Flagship summary config_sha256 collision at {summary_path}: "
                 f"recorded={rec_sha} != current={expected_config_sha256}"
             )
     if doc.get("schema") != expected_schema or doc.get("status") != "complete":
@@ -601,7 +601,7 @@ def is_stage3_flagship_completed(
     return True
 
 
-def evaluate_stage3_realized_token_lr_multiplier(
+def evaluate_flagship_realized_token_lr_multiplier(
     plan: Stage3BifurcationPlan,
     *,
     track: str,
@@ -651,28 +651,7 @@ def evaluate_stage3_realized_token_lr_multiplier(
     )
 
 
-def evaluate_stage3_step_lr_multiplier(
-    plan: Stage3BifurcationPlan,
-    *,
-    track: str,
-    global_step_1based: int,
-    branch_local_step_1based: int,
-    cooldown_schedule: str = "cosine",
-) -> tuple[float, bool]:
-    """Backward-compatible nominal step wrapper over `evaluate_stage3_realized_token_lr_multiplier`."""
-    b_toks = max(1, int(plan.spec.global_batch_tokens))
-    g_toks = max(1, int(global_step_1based)) * b_toks
-    loc_toks = max(1, int(branch_local_step_1based)) * b_toks
-    return evaluate_stage3_realized_token_lr_multiplier(
-        plan,
-        track=track,
-        realized_tokens_seen=g_toks,
-        branch_realized_tokens_seen=loc_toks,
-        cooldown_schedule=cooldown_schedule,
-    )
-
-
-def resolve_stage3_batch_geometry(
+def resolve_flagship_batch_geometry(
     global_batch_samples: int,
     micro_batch_size: int,
     world_size: int,
@@ -887,8 +866,8 @@ def _open_positioned_sampler_iterator(
     return cur_ep, it
 
 
-def execute_stage3_flagship_run(
-    config: Stage3FlagshipConfig,
+def execute_flagship_run(
+    config: FlagshipConfig,
     *,
     output_dir: Path | str,
     megacorpus_root: Path | str,
@@ -901,12 +880,12 @@ def execute_stage3_flagship_run(
     keep_latest_checkpoint: bool = True,
     stop_after_steps: int | None = None,
 ) -> dict[str, Any]:
-    """Execute Stage-3 Dual-Track Pan-Modal Flagship training across 1..128 DDP GPUs (or CPU)."""
+    """Execute Dual-Track Pan-Modal Flagship training across 1..128 DDP GPUs (or CPU)."""
     t_invoc_start = time.perf_counter()
     if ctx is None:
         ctx = setup_distributed()
 
-    paths = resolve_stage3_flagship_paths(
+    paths = resolve_flagship_paths(
         output_dir,
         track=config.track,
         run_id=config.run_id,
@@ -926,7 +905,7 @@ def execute_stage3_flagship_run(
         dist.barrier()
 
     expected_summary_schema = (
-        STAGE3_TRACK_A_SUMMARY_SCHEMA if config.track == TRACK_A_ID else STAGE3_TRACK_B_SUMMARY_SCHEMA
+        FLAGSHIP_TRACK_A_SUMMARY_SCHEMA if config.track == TRACK_A_ID else FLAGSHIP_TRACK_B_SUMMARY_SCHEMA
     )
     prov = collect_runtime_provenance(config)
     ckpt_integrity_targets = [paths.latest_checkpoint_path]
@@ -941,7 +920,7 @@ def execute_stage3_flagship_run(
     )
 
     req_fork_for_done = paths.fork_checkpoint_path if config.track == TRACK_A_ID else None
-    if is_stage3_flagship_completed(
+    if is_flagship_completed(
         paths.summary_path,
         expected_schema=expected_summary_schema,
         expected_config_sha256=prov["config_sha256"],
@@ -1002,7 +981,7 @@ def execute_stage3_flagship_run(
                 int(math.ceil(per_rank_target_toks / float(packed_rows_per_micro * int(config.pack_max_tokens)))),
             )
         else:
-            eff_global_samples, per_rank_micro, grad_accum = resolve_stage3_batch_geometry(
+            eff_global_samples, per_rank_micro, grad_accum = resolve_flagship_batch_geometry(
                 eff_global_samples,
                 config.micro_batch_size,
                 ctx.world_size,
@@ -1010,7 +989,7 @@ def execute_stage3_flagship_run(
             packed_rows_per_micro = 0
     else:
         eff_target_real_tokens = int(config.bifurcation_spec.global_batch_tokens)
-        eff_global_samples, per_rank_micro, grad_accum = resolve_stage3_batch_geometry(
+        eff_global_samples, per_rank_micro, grad_accum = resolve_flagship_batch_geometry(
             config.bifurcation_spec.global_batch_samples,
             config.micro_batch_size,
             ctx.world_size,
@@ -1143,7 +1122,7 @@ def execute_stage3_flagship_run(
         # Memory-map on CPU: `load_state_dict` copies into the live GPU tensors, so mapping the checkpoint onto
         # the GPU would pin a second full model+optimizer copy (~34 GB at 1000m_iso_active) for the whole run.
         ckpt = torch.load(paths.latest_checkpoint_path, map_location="cpu", weights_only=False, mmap=True)
-        if not isinstance(ckpt, dict) or ckpt.get("schema") != STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA:
+        if not isinstance(ckpt, dict) or ckpt.get("schema") != FLAGSHIP_CHECKPOINT_SCHEMA:
             raise RuntimeError(f"Invalid checkpoint schema in {paths.latest_checkpoint_path}")
         if ckpt.get("track") != config.track:
             raise RuntimeError(
@@ -1240,8 +1219,8 @@ def execute_stage3_flagship_run(
         if not _is_verified_file_with_sha256(steady_p):
             raise RuntimeError(f"Missing or unverified steady-state checkpoint (.sha256 required): {steady_p}")
         steady_ckpt = torch.load(steady_p, map_location="cpu", weights_only=False, mmap=True)
-        if not isinstance(steady_ckpt, dict) or steady_ckpt.get("schema") != STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA:
-            raise RuntimeError(f"Invalid Stage-3 checkpoint schema in {steady_p}")
+        if not isinstance(steady_ckpt, dict) or steady_ckpt.get("schema") != FLAGSHIP_CHECKPOINT_SCHEMA:
+            raise RuntimeError(f"Invalid flagship checkpoint schema in {steady_p}")
         raw_model.load_state_dict(steady_ckpt["model_state_dict"], strict=True)
         if "optimizer_state_dict" in steady_ckpt and steady_ckpt["optimizer_state_dict"] is not None:
             optimizer.load_state_dict(steady_ckpt["optimizer_state_dict"])
@@ -1269,7 +1248,7 @@ def execute_stage3_flagship_run(
                 f"init_from_steady_checkpoint realized_tokens={check_seen_toks} >= target_tokens={target_branch_tokens}"
             )
         probe_step_toks = max(1, int(plan.spec.global_batch_tokens))
-        lr_next, cd_next = evaluate_stage3_realized_token_lr_multiplier(
+        lr_next, cd_next = evaluate_flagship_realized_token_lr_multiplier(
             plan,
             track=config.track,
             realized_tokens_seen=realized_tokens_seen + probe_step_toks,
@@ -1485,7 +1464,7 @@ def execute_stage3_flagship_run(
         a_fork_cursor = _current_cursor()
         if ctx.rank == 0 and not _is_verified_file_with_sha256(paths.fork_checkpoint_path):
             fork_state_payload = {
-                "schema": STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA,
+                "schema": FLAGSHIP_CHECKPOINT_SCHEMA,
                 "checkpoint_kind": "wsd_bifurcation_fork",
                 "run_id": config.run_id,
                 "track": TRACK_A_ID,
@@ -1632,10 +1611,10 @@ def execute_stage3_flagship_run(
         write_json_with_sha256(paths.live_heartbeat_path, hb)
         last_heartbeat_t = time.monotonic()
 
-    def _build_stage3_ckpt_payload(kind: str) -> dict[str, Any]:
+    def _build_flagship_ckpt_payload(kind: str) -> dict[str, Any]:
         cur_c = _current_cursor()
         return {
-            "schema": STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA,
+            "schema": FLAGSHIP_CHECKPOINT_SCHEMA,
             "checkpoint_kind": str(kind),
             "run_id": config.run_id,
             "track": config.track,
@@ -1677,7 +1656,7 @@ def execute_stage3_flagship_run(
         nonlocal last_ckpt_t, last_ckpt_step
         digest = None
         if ctx.rank == 0:
-            ckpt_payload = _build_stage3_ckpt_payload("rolling_latest")
+            ckpt_payload = _build_flagship_ckpt_payload("rolling_latest")
             digest = atomic_torch_save_streaming_sha256(paths.latest_checkpoint_path, ckpt_payload)
         last_ckpt_t = time.monotonic()
         last_ckpt_step = int(global_step)
@@ -1705,7 +1684,7 @@ def execute_stage3_flagship_run(
         if ctx.rank != 0:
             return
         doc = {
-            "schema": STAGE3_MILESTONE_ARCHIVE_SCHEMA,
+            "schema": FLAGSHIP_MILESTONE_ARCHIVE_SCHEMA,
             "run_id": config.run_id,
             "track": config.track,
             "git_commit": prov["git_commit"],
@@ -1765,7 +1744,7 @@ def execute_stage3_flagship_run(
         if not in_step_mutation:
             if last_ckpt_step != int(global_step):
                 _save_rolling_latest_ckpt()
-            raise SystemExit(STAGE3_PREEMPT_EXIT_CODE)
+            raise SystemExit(FLAGSHIP_PREEMPT_EXIT_CODE)
 
     if is_main_thread:
         signal.signal(signal.SIGTERM, _handle_sigterm)
@@ -1853,7 +1832,7 @@ def execute_stage3_flagship_run(
             next_realized_tokens = realized_tokens_seen + step_tokens_global
             next_branch_realized_tokens = branch_realized_tokens_seen + step_tokens_global
 
-            lr_mult, step_in_cooldown = evaluate_stage3_realized_token_lr_multiplier(
+            lr_mult, step_in_cooldown = evaluate_flagship_realized_token_lr_multiplier(
                 plan,
                 track=config.track,
                 realized_tokens_seen=next_realized_tokens,
@@ -2023,7 +2002,7 @@ def execute_stage3_flagship_run(
 
             if sigterm_pending:
                 _save_rolling_latest_ckpt()
-                raise SystemExit(STAGE3_PREEMPT_EXIT_CODE)
+                raise SystemExit(FLAGSHIP_PREEMPT_EXIT_CODE)
 
             # Sparse token-interval milestone checkpoint trigger (e.g. every 25B realized tokens)
             crossed_ms_bucket: int | None = None
@@ -2121,7 +2100,7 @@ def execute_stage3_flagship_run(
                 if ctx.is_distributed:
                     dist.barrier()
                 if sigterm_pending:
-                    raise SystemExit(STAGE3_PREEMPT_EXIT_CODE)
+                    raise SystemExit(FLAGSHIP_PREEMPT_EXIT_CODE)
             elif crossed_ms_bucket is not None:
                 in_step_mutation = True
                 try:
@@ -2136,7 +2115,7 @@ def execute_stage3_flagship_run(
                 if ctx.is_distributed:
                     dist.barrier()
                 if sigterm_pending:
-                    raise SystemExit(STAGE3_PREEMPT_EXIT_CODE)
+                    raise SystemExit(FLAGSHIP_PREEMPT_EXIT_CODE)
 
             # Open-ended WSD steady-state plateau -> atomic fork seal -> cooldown transition triggers on Track A
             if (
@@ -2181,7 +2160,7 @@ def execute_stage3_flagship_run(
                     if ctx.is_distributed:
                         dist.barrier()
                     if sigterm_pending:
-                        raise SystemExit(STAGE3_PREEMPT_EXIT_CODE)
+                        raise SystemExit(FLAGSHIP_PREEMPT_EXIT_CODE)
 
             # Periodic step & 35-minute wall-clock Spot checkpointing + live heartbeat; rank 0's operator stop file
             # (flag 2) pauses every rank after sealing `ckpt_latest.pt`, since a container stop cannot wait for it
@@ -2208,7 +2187,7 @@ def execute_stage3_flagship_run(
                 if ctx.is_distributed:
                     dist.barrier()
                 if sigterm_pending:
-                    raise SystemExit(STAGE3_PREEMPT_EXIT_CODE)
+                    raise SystemExit(FLAGSHIP_PREEMPT_EXIT_CODE)
 
             if (now_mono - last_heartbeat_t) >= float(config.heartbeat_interval_sec):
                 _write_live_heartbeat(phase)
@@ -2246,7 +2225,7 @@ def execute_stage3_flagship_run(
                 assert_no_forbidden_infra_strings(paused_doc, label="flagship_paused_status")
                 return paused_doc
 
-        # Finalize complete Stage-3 Flagship Summary Receipt
+        # Finalize complete Flagship Summary Receipt
         final_cursor = _current_cursor()
         if config.track == TRACK_A_ID and fork_manifest_record is None and paths.fork_manifest_path.is_file():
             fork_manifest_record = json.loads(paths.fork_manifest_path.read_text(encoding="utf-8"))
@@ -2349,29 +2328,25 @@ def execute_stage3_flagship_run(
             signal.signal(signal.SIGTERM, prev_sigterm)
 
 
-run_stage3_panmodal_flagship = execute_stage3_flagship_run
-
 
 __all__ = [
-    "STAGE3_FLAGSHIP_CHECKPOINT_SCHEMA",
-    "STAGE3_FLAGSHIP_CONFIG_SCHEMA",
-    "STAGE3_LATEST_CHECKPOINT_FILENAME",
-    "STAGE3_PREEMPT_EXIT_CODE",
-    "STAGE3_TRACK_A_SUMMARY_SCHEMA",
-    "STAGE3_TRACK_B_SUMMARY_SCHEMA",
-    "Stage3FlagshipConfig",
-    "Stage3FlagshipPaths",
+    "FLAGSHIP_CHECKPOINT_SCHEMA",
+    "FLAGSHIP_CONFIG_SCHEMA",
+    "FLAGSHIP_LATEST_CHECKPOINT_FILENAME",
+    "FLAGSHIP_PREEMPT_EXIT_CODE",
+    "FLAGSHIP_TRACK_A_SUMMARY_SCHEMA",
+    "FLAGSHIP_TRACK_B_SUMMARY_SCHEMA",
+    "FlagshipConfig",
+    "FlagshipPaths",
     "TRACK_A_SUMMARY_FILENAME",
     "TRACK_B_SUMMARY_FILENAME",
     "OPERATOR_STOP_FILENAME",
     "TRACK_B_BRANCH_MODES",
     "WSD_OPERATOR_TRIGGER_FILENAME",
-    "evaluate_stage3_realized_token_lr_multiplier",
-    "evaluate_stage3_step_lr_multiplier",
-    "execute_stage3_flagship_run",
-    "is_stage3_flagship_completed",
-    "resolve_stage3_batch_geometry",
-    "resolve_stage3_flagship_paths",
+    "evaluate_flagship_realized_token_lr_multiplier",
+    "execute_flagship_run",
+    "is_flagship_completed",
+    "resolve_flagship_batch_geometry",
+    "resolve_flagship_paths",
     "retrieve_megacorpus_step_homologs",
-    "run_stage3_panmodal_flagship",
 ]

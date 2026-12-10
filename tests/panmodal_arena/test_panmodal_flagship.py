@@ -1,4 +1,4 @@
-"""CPU unit & end-to-end integration tests for WSD 75% fork retention, Stage-3 Dual-Track Flagship trainer, and Eq. (4) sizing."""
+"""CPU unit & end-to-end integration tests for WSD 75% fork retention, Dual-Track Flagship trainer, and Eq. (4) sizing."""
 from __future__ import annotations
 
 from dataclasses import replace as dc_replace
@@ -31,8 +31,8 @@ from scripts.panmodal_arena.compute_flagship_sizing import (  # noqa: E402
 )
 from scripts.panmodal_arena.run_panmodal_flagship import (  # noqa: E402
     build_flagship_config_from_args,
-    build_parser as build_stage3_flagship_parser,
-    main as run_stage3_flagship_cli,
+    build_parser as build_flagship_parser,
+    main as run_flagship_cli,
 )
 from scripts.panmodal_arena.run_panmodal_arena import (  # noqa: E402
     main as run_step1_arena_cli,
@@ -81,16 +81,15 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
 )
 from src.infosd.panmodal_arena.flagship import (  # noqa: E402
     OPERATOR_STOP_FILENAME,
-    STAGE3_TRACK_A_SUMMARY_SCHEMA,
-    STAGE3_TRACK_B_SUMMARY_SCHEMA,
+    FLAGSHIP_TRACK_A_SUMMARY_SCHEMA,
+    FLAGSHIP_TRACK_B_SUMMARY_SCHEMA,
     WSD_OPERATOR_TRIGGER_FILENAME,
-    Stage3FlagshipConfig,
-    evaluate_stage3_realized_token_lr_multiplier,
-    execute_stage3_flagship_run,
+    FlagshipConfig,
+    evaluate_flagship_realized_token_lr_multiplier,
+    execute_flagship_run,
     least_squares_slope,
     open_ended_cooldown_tokens,
-    resolve_stage3_flagship_paths,
-    run_stage3_panmodal_flagship,
+    resolve_flagship_paths,
 )
 import src.infosd.panmodal_arena.dual_track_index as dual_track_index_mod  # noqa: E402
 import src.infosd.panmodal_arena.training as panmodal_training_mod  # noqa: E402
@@ -650,11 +649,11 @@ def test_kept_checkpoint_counts_as_done_only_at_final_step_and_partial_one_resum
 
 
 # --------------------------------------------------------------------------- #
-# 2. End-to-End Stage-3 Dual-Track Flagship Lifecycle (Track A -> Preempt -> Resume -> 75% Fork -> Track B)
+# 2. End-to-End Dual-Track Flagship Lifecycle (Track A -> Preempt -> Resume -> 75% Fork -> Track B)
 # --------------------------------------------------------------------------- #
 
 
-def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork(tmp_path: Path) -> None:
+def test_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork(tmp_path: Path) -> None:
     mega_root = tmp_path / "megacorpus"
     idx_docs = _build_toy_dual_track_megacorpus(mega_root)
     assert idx_docs[TRACK_A_ID]["total_sequences"] == 16
@@ -663,7 +662,7 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
     assert idx_docs[TRACK_B_ID]["total_structures_3d"] == 12
 
     bundle_dir = _build_mini_stage2_natural_bundle(tmp_path / "nat_bundle", arm_id="M2000")
-    out_dir = tmp_path / "stage3_flagship_out"
+    out_dir = tmp_path / "flagship_out"
     toy_champ = build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128)
 
     # 20 total steps: warmup=1 (5%), bifurcation=15 (75%, lr_mult==1.0), cooldown=4 (20%, steps 17..20)
@@ -678,7 +677,7 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
         global_batch_samples=4,
         seed=20261208,
     )
-    cfg_a = Stage3FlagshipConfig(
+    cfg_a = FlagshipConfig(
         run_id="s3_5_toy_track_a_flagship",
         track=TRACK_A_ID,
         model_spec=toy_champ,
@@ -696,10 +695,10 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
         seed=20261208,
     )
     ctx = setup_distributed(device="cpu")
-    paths_a = resolve_stage3_flagship_paths(out_dir, track=TRACK_A_ID, run_id=cfg_a.run_id)
+    paths_a = resolve_flagship_paths(out_dir, track=TRACK_A_ID, run_id=cfg_a.run_id)
 
     # Step 1: Run first 7 steps and simulate Spot slice boundary (`stop_after_steps=7`)
-    paused_a = execute_stage3_flagship_run(
+    paused_a = execute_flagship_run(
         cfg_a,
         output_dir=out_dir,
         megacorpus_root=mega_root,
@@ -730,7 +729,7 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
     PanModalArenaModel.forward = _sigterm_mid_track_a  # type: ignore[method-assign]
     try:
         with pytest.raises(SystemExit) as exc_sig:
-            execute_stage3_flagship_run(
+            execute_flagship_run(
                 cfg_a,
                 output_dir=out_dir,
                 megacorpus_root=mega_root,
@@ -748,14 +747,14 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
     assert ckpt_after_sig["milestones"][0]["global_step"] == 10
 
     # Step 3: Resume Track A from step 11 -> seals `ckpt_wsd_bifurcation_fork.pt` at >=15k realized tokens -> completes >=20k realized tokens!
-    summary_a = execute_stage3_flagship_run(
+    summary_a = execute_flagship_run(
         cfg_a,
         output_dir=out_dir,
         megacorpus_root=mega_root,
         natural_bundle_dir=bundle_dir,
         ctx=ctx,
     )
-    assert summary_a["schema"] == STAGE3_TRACK_A_SUMMARY_SCHEMA
+    assert summary_a["schema"] == FLAGSHIP_TRACK_A_SUMMARY_SCHEMA
     assert summary_a["status"] == "complete"
     assert summary_a["realized_tokens_seen"] >= 20_000
     assert summary_a["training_geometry"]["realized_tokens_seen"] == summary_a["realized_tokens_seen"]
@@ -788,8 +787,8 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
     assert b_cursor.consumed_tokens == fork_payload["realized_tokens_seen"]
 
     # Compare resumed Track A step count & cursor against an uninterrupted reference run (zero duplicate steps!)
-    ref_out_dir = tmp_path / "stage3_ref_uninterrupted"
-    ref_summary = execute_stage3_flagship_run(
+    ref_out_dir = tmp_path / "flagship_ref_uninterrupted"
+    ref_summary = execute_flagship_run(
         cfg_a,
         output_dir=ref_out_dir,
         megacorpus_root=mega_root,
@@ -801,7 +800,7 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
 
     # Step 4: Fork Track B from `ckpt_wsd_bifurcation_fork.pt` onto `track_b_open_comparable_index.json` via CLI!
     cfg_b_path = tmp_path / "track_b_cfg.json"
-    cfg_b = Stage3FlagshipConfig(
+    cfg_b = FlagshipConfig(
         run_id="s3_5_toy_track_b_flagship",
         track=TRACK_B_ID,
         model_spec=toy_champ,
@@ -820,7 +819,7 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
     )
     write_json_with_sha256(cfg_b_path, cfg_b.to_dict())
 
-    rc_b = run_stage3_flagship_cli(
+    rc_b = run_flagship_cli(
         [
             "--config-json",
             str(cfg_b_path),
@@ -837,10 +836,10 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
     )
     assert rc_b == 0
 
-    paths_b = resolve_stage3_flagship_paths(out_dir, track=TRACK_B_ID, run_id=cfg_b.run_id)
+    paths_b = resolve_flagship_paths(out_dir, track=TRACK_B_ID, run_id=cfg_b.run_id)
     assert paths_b.summary_path.is_file() and Path(f"{paths_b.summary_path}.sha256").is_file()
     summary_b = json.loads(paths_b.summary_path.read_text(encoding="utf-8"))
-    assert summary_b["schema"] == STAGE3_TRACK_B_SUMMARY_SCHEMA
+    assert summary_b["schema"] == FLAGSHIP_TRACK_B_SUMMARY_SCHEMA
     assert summary_b["status"] == "complete"
     assert summary_b["corpus_index_summary"]["track_id"] == TRACK_B_ID
     assert summary_b["corpus_index_summary"]["total_sequences"] == 24
@@ -860,8 +859,8 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
 
     # Step 5: Verify sparse token-interval `ckpt_tok_*.pt` persistence, standalone `milestones/*.json` archival,
     # and `--init-from-steady-checkpoint` fast short-cooldown fork!
-    ms_out_dir = tmp_path / "stage3_sparse_ms_out"
-    cfg_ms = Stage3FlagshipConfig(
+    ms_out_dir = tmp_path / "flagship_sparse_ms_out"
+    cfg_ms = FlagshipConfig(
         run_id="s3_5_toy_track_a_sparse_ms",
         track=TRACK_A_ID,
         model_spec=toy_champ,
@@ -879,8 +878,8 @@ def test_stage3_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork
         max_sampler_steps_per_epoch=8,
         seed=20261209,
     )
-    paths_ms = resolve_stage3_flagship_paths(ms_out_dir, track=TRACK_A_ID, run_id=cfg_ms.run_id)
-    summary_ms = execute_stage3_flagship_run(
+    paths_ms = resolve_flagship_paths(ms_out_dir, track=TRACK_A_ID, run_id=cfg_ms.run_id)
+    summary_ms = execute_flagship_run(
         cfg_ms,
         output_dir=ms_out_dir,
         megacorpus_root=mega_root,
@@ -1060,7 +1059,7 @@ def test_compute_s3_5_flagship_sizing_cli_synthetic_and_live_receipts(tmp_path: 
 
     # Verify `run_panmodal_flagship.py --sizing-json` dry-run consumes `s3_5_calibration_and_sizing.json`!
     emitted_cfg = tmp_path / "emitted_flagship_cfg.json"
-    rc_dry = run_stage3_flagship_cli(
+    rc_dry = run_flagship_cli(
         [
             "--sizing-json",
             str(sizing_out),
@@ -1077,7 +1076,7 @@ def test_compute_s3_5_flagship_sizing_cli_synthetic_and_live_receipts(tmp_path: 
     )
     assert rc_dry == 0
     assert emitted_cfg.is_file()
-    cfg_loaded = Stage3FlagshipConfig.from_dict(json.loads(emitted_cfg.read_text(encoding="utf-8")))
+    cfg_loaded = FlagshipConfig.from_dict(json.loads(emitted_cfg.read_text(encoding="utf-8")))
     assert cfg_loaded.model_spec.arch_family == "isd_champion_moe_attnres_se3"
 
     # Also verify live repository receipts (if present on disk) parse cleanly into tmp_path without touching output/!
@@ -1488,7 +1487,7 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
     toy_champ = build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128)
     ctx = setup_distributed(device="cpu")
 
-    # Direct schedule curve check on `evaluate_stage3_realized_token_lr_multiplier`
+    # Direct schedule curve check on `evaluate_flagship_realized_token_lr_multiplier`
     open_plan = build_wsd_bifurcation_plan(
         total_tokens=50_000,
         global_batch_tokens=500,
@@ -1496,28 +1495,28 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
         warmup_tokens_override=1_000,
         min_lr_ratio=0.05,
     )
-    assert evaluate_stage3_realized_token_lr_multiplier(
+    assert evaluate_flagship_realized_token_lr_multiplier(
         open_plan, track=TRACK_A_ID, realized_tokens_seen=0
     ) == (pytest.approx(0.0), False)
-    assert evaluate_stage3_realized_token_lr_multiplier(
+    assert evaluate_flagship_realized_token_lr_multiplier(
         open_plan, track=TRACK_A_ID, realized_tokens_seen=500
     ) == (pytest.approx(0.5), False)
-    assert evaluate_stage3_realized_token_lr_multiplier(
+    assert evaluate_flagship_realized_token_lr_multiplier(
         open_plan, track=TRACK_A_ID, realized_tokens_seen=1_000
     ) == (pytest.approx(1.0), False)
-    assert evaluate_stage3_realized_token_lr_multiplier(
+    assert evaluate_flagship_realized_token_lr_multiplier(
         open_plan, track=TRACK_A_ID, realized_tokens_seen=47_000
     ) == (pytest.approx(1.0), False)
     # The cooldown fixed at a trigger after T = 4,000 tokens lasts T * 0.2 / 0.8 = 1,000 tokens (20% of the run)
     assert open_ended_cooldown_tokens(4_000, 0.20) == 1_000
-    lr_mid_cd, in_cd = evaluate_stage3_realized_token_lr_multiplier(
+    lr_mid_cd, in_cd = evaluate_flagship_realized_token_lr_multiplier(
         open_plan,
         track=TRACK_A_ID,
         realized_tokens_seen=4_500,
         cooldown_start_realized_tokens=4_000,
     )
     assert in_cd is True and lr_mid_cd == pytest.approx(0.05 + 0.95 * 0.5)
-    assert evaluate_stage3_realized_token_lr_multiplier(
+    assert evaluate_flagship_realized_token_lr_multiplier(
         open_plan,
         track=TRACK_A_ID,
         realized_tokens_seen=5_000,
@@ -1534,7 +1533,7 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
         warmup_tokens_override=500,
         seed=20261209,
     )
-    cfg_slope = Stage3FlagshipConfig(
+    cfg_slope = FlagshipConfig(
         run_id="s3_5_open_ended_slope_trigger",
         track=TRACK_A_ID,
         model_spec=toy_champ,
@@ -1558,8 +1557,8 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
         online_slope_patience=2,
         seed=20261209,
     )
-    paths_slope = resolve_stage3_flagship_paths(slope_out_dir, track=TRACK_A_ID, run_id=cfg_slope.run_id)
-    sum_slope = run_stage3_panmodal_flagship(
+    paths_slope = resolve_flagship_paths(slope_out_dir, track=TRACK_A_ID, run_id=cfg_slope.run_id)
+    sum_slope = execute_flagship_run(
         cfg_slope,
         output_dir=slope_out_dir,
         megacorpus_root=mega_root,
@@ -1605,7 +1604,7 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
         warmup_tokens_override=500,
         seed=20261210,
     )
-    cfg_trig_a = Stage3FlagshipConfig(
+    cfg_trig_a = FlagshipConfig(
         run_id="s3_5_open_ended_operator_trig_a",
         track=TRACK_A_ID,
         model_spec=toy_champ,
@@ -1624,10 +1623,10 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
         checkpoint_every_steps=1,
         seed=20261210,
     )
-    paths_trig_a = resolve_stage3_flagship_paths(trig_out_dir, track=TRACK_A_ID, run_id=cfg_trig_a.run_id)
+    paths_trig_a = resolve_flagship_paths(trig_out_dir, track=TRACK_A_ID, run_id=cfg_trig_a.run_id)
 
     # 1) Run 3 plateau steps and pause
-    p1 = run_stage3_panmodal_flagship(
+    p1 = execute_flagship_run(
         cfg_trig_a,
         output_dir=trig_out_dir,
         megacorpus_root=mega_root,
@@ -1643,7 +1642,7 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
     # 1b) The operator stop file pauses after exactly one more step, seals `ckpt_latest.pt` and is consumed
     stop_p = trig_out_dir / OPERATOR_STOP_FILENAME
     stop_p.write_text(json.dumps({"reason": "operator pause"}), encoding="utf-8")
-    p1b = run_stage3_panmodal_flagship(
+    p1b = execute_flagship_run(
         cfg_trig_a,
         output_dir=trig_out_dir,
         megacorpus_root=mega_root,
@@ -1680,7 +1679,7 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
         json.dumps({"operator_action": "seal_fork_and_start_cooldown"}),
         encoding="utf-8",
     )
-    p2 = run_stage3_panmodal_flagship(
+    p2 = execute_flagship_run(
         cfg_trig_a,
         output_dir=trig_out_dir,
         megacorpus_root=mega_root,
@@ -1698,7 +1697,7 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
     assert hb_mid["consumed_tokens"] == hb_mid["realized_tokens_seen"]
 
     # 4) Resume mid-cooldown and finish Track A cleanly!
-    sum_trig_a = run_stage3_panmodal_flagship(
+    sum_trig_a = execute_flagship_run(
         cfg_trig_a,
         output_dir=trig_out_dir,
         megacorpus_root=mega_root,
@@ -1712,7 +1711,7 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
     assert sum_trig_a["final_data_stream_cursor"]["consumed_tokens"] == sum_trig_a["realized_tokens_seen"]
 
     # 5) Fork Track B from the dynamic open-ended plateau `ckpt_wsd_bifurcation_fork.pt` via CLI flags!
-    rc_trig_b = run_stage3_flagship_cli(
+    rc_trig_b = run_flagship_cli(
         [
             "--track",
             TRACK_B_ID,
@@ -1764,7 +1763,7 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
         ]
     )
     assert rc_trig_b == 0
-    paths_trig_b = resolve_stage3_flagship_paths(
+    paths_trig_b = resolve_flagship_paths(
         trig_out_dir,
         track=TRACK_B_ID,
         run_id="s3_5_open_ended_operator_trig_b",
@@ -1784,20 +1783,20 @@ def test_flagship_launch_settings_fail_fast_and_slope_fit() -> None:
         total_tokens=40_000, global_batch_tokens=500, open_ended_wsd_plateau=True, warmup_tokens_override=500
     )
     hook = "eval --ckpt {ckpt_path} --out {milestones_dir}/{milestone_stem}.json --tok {realized_tokens}"
-    Stage3FlagshipConfig(run_id="hook_ok", track=TRACK_A_ID, model_spec=toy, bifurcation_spec=open_spec,
+    FlagshipConfig(run_id="hook_ok", track=TRACK_A_ID, model_spec=toy, bifurcation_spec=open_spec,
                          milestone_async_eval_cmd=hook)
     with pytest.raises(ValueError, match="unknown placeholders"):
-        Stage3FlagshipConfig(run_id="hook_typo", track=TRACK_A_ID, model_spec=toy, bifurcation_spec=open_spec,
+        FlagshipConfig(run_id="hook_typo", track=TRACK_A_ID, model_spec=toy, bifurcation_spec=open_spec,
                              milestone_async_eval_cmd=hook.replace("{ckpt_path}", "{checkpoint}"))
     with pytest.raises(ValueError, match="derives its cooldown"):
-        Stage3FlagshipConfig(run_id="fixed_cd", track=TRACK_A_ID, model_spec=toy,
+        FlagshipConfig(run_id="fixed_cd", track=TRACK_A_ID, model_spec=toy,
                              bifurcation_spec=dc_replace(open_spec, cooldown_tokens_override=1_000))
 
     base_argv = ["--track", TRACK_A_ID, "--arch-family", "isd_champion_moe_attnres_se3", "--scale-tier", "toy_64d",
                  "--open-ended-wsd-plateau", "--total-tokens", "40000"]
     with pytest.raises(SystemExit, match="--milestone-checkpoint-every-tokens.*--online-slope-threshold.*--warmup-tokens"):
-        build_flagship_config_from_args(build_stage3_flagship_parser().parse_args(base_argv))
-    cfg = build_flagship_config_from_args(build_stage3_flagship_parser().parse_args(
+        build_flagship_config_from_args(build_flagship_parser().parse_args(base_argv))
+    cfg = build_flagship_config_from_args(build_flagship_parser().parse_args(
         [*base_argv, "--milestone-checkpoint-every-tokens", "5000", "--online-slope-threshold", "0.01",
          "--warmup-tokens", "500"]
     ))
@@ -1821,7 +1820,7 @@ def test_streaming_write_through_sha256_zero_reread_and_35min_checkpoint_cadence
     # (b) Verify relaxed 35-minute (2100.0s, inside 30-45 min window) & 1000-step default rolling checkpoint cadence
     toy_ms = build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=128)
     bspec = Stage3BifurcationSpec(total_tokens=20_000, global_batch_tokens=1_000)
-    default_cfg = Stage3FlagshipConfig(
+    default_cfg = FlagshipConfig(
         run_id="s3_5_default_cadence_check",
         track=TRACK_A_ID,
         model_spec=toy_ms,
@@ -1835,12 +1834,12 @@ def test_streaming_write_through_sha256_zero_reread_and_35min_checkpoint_cadence
     cfg_raw = default_cfg.to_dict()
     cfg_raw.pop("checkpoint_interval_sec")
     cfg_raw.pop("checkpoint_every_steps")
-    restored_cfg = Stage3FlagshipConfig.from_dict(cfg_raw)
+    restored_cfg = FlagshipConfig.from_dict(cfg_raw)
     assert restored_cfg.checkpoint_interval_sec == pytest.approx(2100.0)
     assert restored_cfg.checkpoint_every_steps == 1000
 
     cli_cfg = build_flagship_config_from_args(
-        build_stage3_flagship_parser().parse_args(
+        build_flagship_parser().parse_args(
             ["--arch-family", "isd_champion_moe_attnres_se3", "--scale-tier", "toy_64d", "--total-tokens", "40000",
              "--milestone-checkpoint-every-tokens", "0"]
         )

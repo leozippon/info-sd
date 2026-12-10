@@ -48,8 +48,8 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
     solve_arena_scale,
 )
 from src.infosd.panmodal_arena.flagship import (  # noqa: E402
-    Stage3FlagshipConfig,
-    run_stage3_panmodal_flagship,
+    FlagshipConfig,
+    execute_flagship_run,
 )
 from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 from src.infosd.supply_demand.corpus import sha256_file  # noqa: E402
@@ -112,9 +112,9 @@ def _resolve_model_spec_from_args(args: argparse.Namespace) -> ArenaModelSpec:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Stage-3 Dual-Track Pan-Modal Flagship Multi-Node DDP Trainer")
-    p.add_argument("--config-json", type=Path, default=None, help="Load complete Stage3FlagshipConfig JSON")
-    p.add_argument("--write-config-json", type=Path, default=None, help="Write resolved Stage3FlagshipConfig JSON")
+    p = argparse.ArgumentParser(description="Dual-Track Pan-Modal Flagship Multi-Node DDP Trainer")
+    p.add_argument("--config-json", type=Path, default=None, help="Load complete FlagshipConfig JSON")
+    p.add_argument("--write-config-json", type=Path, default=None, help="Write resolved FlagshipConfig JSON")
     p.add_argument("--dry-run", action="store_true", help="Validate/emit config without starting training")
     p.add_argument(
         "--sizing-json",
@@ -136,7 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Track B execution mode (default: fork_from_track_a_wsd_plateau)",
     )
     p.add_argument("--track-b-branch-tokens-override", type=int, default=None)
-    p.add_argument("--run-id", type=str, default=None, help="Semantic Stage-3 run identifier")
+    p.add_argument("--run-id", type=str, default=None, help="Semantic flagship run identifier")
 
     # Architecture & scale
     p.add_argument("--arch-family", type=str, default=None, help="Champion or Arena architecture family")
@@ -158,7 +158,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fork-checkpoint-filename", type=str, default=WSD_FORK_CHECKPOINT_FILENAME)
     p.add_argument("--fork-checkpoint", type=Path, default=None, help="Explicit path to ckpt_wsd_bifurcation_fork.pt")
     p.add_argument("--natural-bundle-dir", type=Path, default=None, help="Zero-leakage Stage2Bundle root for eval")
-    p.add_argument("--output-dir", type=Path, default=None, help="Stage-3 flagship output root")
+    p.add_argument("--output-dir", type=Path, default=None, help="Flagship output root")
 
     # Token budget, batching, sequence packing, optimizer, & realized-token WSD schedule
     p.add_argument(
@@ -307,10 +307,10 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def build_flagship_config_from_args(args: argparse.Namespace) -> Stage3FlagshipConfig:
+def build_flagship_config_from_args(args: argparse.Namespace) -> FlagshipConfig:
     if args.config_json is not None:
         doc = json.loads(Path(args.config_json).read_text(encoding="utf-8"))
-        return Stage3FlagshipConfig.from_dict(doc)
+        return FlagshipConfig.from_dict(doc)
 
     track = _normalize_track_arg(args.track)
     missing = [
@@ -353,7 +353,7 @@ def build_flagship_config_from_args(args: argparse.Namespace) -> Stage3FlagshipC
     )
     default_rid = f"flagship_{track}_{mspec.scale_tier}_{mspec.arch_family}_{obj}"
     rid = slugify_token(args.run_id or default_rid)
-    return Stage3FlagshipConfig(
+    return FlagshipConfig(
         run_id=rid,
         track=track,
         model_spec=mspec,
@@ -417,7 +417,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ctx = setup_distributed(device=args.device)
     owns_pg = dist.is_available() and dist.is_initialized() and int(os.environ.get("WORLD_SIZE", "1")) > 1
     try:
-        res = run_stage3_panmodal_flagship(
+        res = execute_flagship_run(
             cfg,
             output_dir=args.output_dir,
             megacorpus_root=args.megacorpus_root,

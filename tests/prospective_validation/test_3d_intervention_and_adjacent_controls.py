@@ -43,7 +43,7 @@ from src.infosd.panmodal_arena.spec import (
     ArenaModelSpec,
     build_toy_arena_spec,
 )
-from src.infosd.panmodal_arena.flagship import Stage3FlagshipConfig
+from src.infosd.panmodal_arena.flagship import FlagshipConfig
 from src.infosd.prospective_validation.flagship_adjacent_controls import (
     FROZEN_FLAGSHIP_PREDICTIONS_SCHEMA,
     PROSPECTIVE_CONTROLS_AUDIT_SCHEMA,
@@ -852,8 +852,8 @@ def test_freeze_flagship_sizing_adjacent_controls_and_git_commit_gate(tmp_path: 
         assert c["struct_batch_ratio"] == pytest.approx(0.40)
         assert c["use_sequence_packing"] is True
         assert c["target_global_real_tokens"] == 1_048_576
-        # Validate Stage3FlagshipConfig round-trips cleanly with semantic de-numbered experiment tag
-        control_cfg = Stage3FlagshipConfig.from_dict(c["stage3_flagship_config"])
+        # Validate FlagshipConfig round-trips cleanly with semantic de-numbered experiment tag
+        control_cfg = FlagshipConfig.from_dict(c["stage3_flagship_config"])
         assert control_cfg.struct_batch_ratio == pytest.approx(0.40)
         assert control_cfg.extra_tags["prospective_experiment"] == "flagship_adjacent_scale_controls"
 
