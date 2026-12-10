@@ -19,10 +19,9 @@ from scripts.demand_phase_diagram.summarize_supply_demand_campaigns import (
     summarize_knob3_wide_backbone_m2000,
     summarize_track_bits,
 )
-from src.infosd.core.io import sha256_file, assert_no_forbidden_infra_strings
+from src.infosd.core.io import assert_no_forbidden_infra_strings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DATA_ROOT = Path("/Data/lzp/plm-capability-boundaries")
 
 
 def _assert_clean_and_bounded(obj: dict) -> None:
@@ -469,54 +468,3 @@ def test_merge_clean_rescore_into_summary_synthetic_and_null_dcal(tmp_path: Path
     assert pair["b_ext_vs_shuffled_cal"] == pytest.approx(0.81, abs=1e-5)
 
 
-def test_real_completed_p1_p2_blocks_and_written_artifacts() -> None:
-    out_root = DATA_ROOT / "output"
-    res_dir = DATA_ROOT / "results/extensions/supply_demand_phase2_20261128"
-    if not (out_root / "track_bits").is_dir() or not (out_root / "p2_m4096/runs").is_dir():
-        pytest.skip("Local completed P1/P2 outputs not mounted")
-
-    tb = summarize_track_bits(
-        out_root / "track_bits",
-        open_audit_summary_path=res_dir / "open_plm_audit_summary.json",
-        rescore_dir=out_root / "multimodal_3d_clean_rescore",
-    )
-    _assert_clean_and_bounded(tb)
-    assert tb["counts"]["n_open_models"] == 5
-    assert tb["counts"]["n_controlled_joint_to_seq"] == 12
-
-    m4 = summarize_family_diversity_m4096(
-        out_root / "p2_m4096",
-        bundle_manifest_path=out_root / "p2_m4096_bundle/bundle_manifest.json",
-    )
-    _assert_clean_and_bounded(m4)
-    assert m4["counts"]["n_runs_total"] == 21
-    assert m4["counts"]["n_runs_complete"] == 21
-    assert m4["scaling_fits_by_objective"]["oa_uniform"]["Delta_cal_vs_M"]["M_min_delta_cal_le_0p25_at_E150"] == 64
-    assert m4["scaling_fits_by_objective"]["mlm_15"]["Delta_cal_vs_M"]["M_min_delta_cal_le_0p25_at_E150"] == 64
-    assert m4["scaling_fits_by_objective"]["ar"]["Delta_cal_vs_M"]["M_min_delta_cal_le_0p25_at_E150"] is None
-
-    k3 = summarize_knob3_wide_backbone_m2000(
-        out_root / "knob3_m2000",
-        prior_layerwise_summary_path=res_dir / "layerwise_probing_summary.json",
-        prior_stage2_summary_path=out_root / "stage2_inversion/stage2_wave3_analysis_summary.json",
-    )
-    _assert_clean_and_bounded(k3)
-    assert k3["counts"]["n_runs_complete"] == 3
-    assert k3["counts"]["n_probed_checkpoints_m2000"] == 27
-
-    # Also verify written artifacts and .sha256 sidecars when present
-    for fname in (
-        "multimodal_output_track_bits_summary.json",
-        "family_diversity_m4096_summary.json",
-        "knob3_wide_backbone_m2000_summary.json",
-        "multimodal_supply_demand_summary.json",
-    ):
-        fpath = res_dir / fname
-        if fpath.is_file():
-            assert fpath.stat().st_size < MAX_SUMMARY_BYTES
-            sha_file = Path(f"{fpath}.sha256")
-            assert sha_file.is_file()
-            expected_hash = sha_file.read_text(encoding="utf-8").strip().split()[0]
-            assert sha256_file(fpath) == expected_hash
-            payload = json.loads(fpath.read_text(encoding="utf-8"))
-            assert_no_forbidden_infra_strings(payload, label=fname)

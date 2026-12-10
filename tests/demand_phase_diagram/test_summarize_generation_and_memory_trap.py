@@ -20,8 +20,7 @@ from scripts.demand_phase_diagram.summarize_generation_and_memory_trap import (
 from src.infosd.core.io import sha256_file, assert_no_forbidden_infra_strings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DATA_ROOT = Path("/Data/lzp/plm-capability-boundaries")
-RESULTS_DIR = DATA_ROOT / "results" / "extensions" / "supply_demand_phase2_20261128"
+RESULTS_DIR = REPO_ROOT / "results/demand_and_phase_transitions/phase_diagram_63/phase2_summaries"
 
 
 def _make_gen_ckpt(
@@ -569,7 +568,7 @@ def test_synthetic_memory_trap_and_cli_roundtrip(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(
     not (RESULTS_DIR / "controlled_generation_af3_summary.json").is_file(),
-    reason="Published Phase-2 AF3 generation & memory-trap summaries not present locally",
+    reason="results/ is hub-local and not part of a clone",
 )
 def test_published_real_summaries_integrity_and_key_findings() -> None:
     gen_path = RESULTS_DIR / "controlled_generation_af3_summary.json"

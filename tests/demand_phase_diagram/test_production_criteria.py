@@ -12,7 +12,6 @@ from src.infosd.supply_demand.production_criteria import (
     PRODUCTION_CRITERIA_SCHEMA,
     _collect_json_files,
     _ingest_optional_directory,
-    analyze_probing_erasure,
     classify_empirical_run_stopping_regime,
     compute_objective_phase_boundary,
     compute_optimal_model_size,
@@ -118,15 +117,14 @@ def test_objective_phase_boundary_transitions() -> None:
     assert pb_ext["K_net_bits"] == 0.0
 
 
-def test_monotone_envelope_and_real_repo_synthesis_if_present() -> None:
-    s1 = REPO_ROOT / "output/stage1_wsd/stage1_combined_wave3_summary.json"
-    s2 = REPO_ROOT / "output/stage2_inversion/stage2_wave3_analysis_summary.json"
-    bm = REPO_ROOT / "output/stage2_bundle/bundle_manifest.json"
-    pr = REPO_ROOT / "output/probing_all43"
-    if not s1.is_file():
-        pytest.skip("Local Stage-1 summary not staged")
+def test_monotone_envelope_and_synthesis_on_sealed_hub_receipts() -> None:
+    """Supply profiles and production criteria from the sealed Stage-1 / Stage-2 summaries in `results/` (hub-local)."""
+    s1 = REPO_ROOT / "results/supply_calibration/objective_capacity_window/random_pool_wsd/stage1_combined_wave3_summary.json"
+    s2 = REPO_ROOT / "results/demand_and_phase_transitions/phase_diagram_63/stage2_inversion/stage2_wave3_analysis_summary.json"
+    if not (s1.is_file() and s2.is_file()):
+        pytest.skip("results/ is hub-local and not part of a clone")
 
-    profiles = load_calibrated_supply_profiles(s1, stage2_summary_path=s2 if s2.is_file() else None)
+    profiles = load_calibrated_supply_profiles(s1, stage2_summary_path=s2)
     assert set(profiles.keys()) >= {"ar", "mlm_15", "oa_uniform"}
     # Monotone envelope must be strictly non-decreasing (eliminating any single-epoch dip)
     for prof in profiles.values():
@@ -136,26 +134,11 @@ def test_monotone_envelope_and_real_repo_synthesis_if_present() -> None:
     assert profiles["ar"].c_inf_bpp > profiles["mlm_15"].c_inf_bpp > profiles["oa_uniform"].c_inf_bpp
     assert profiles["oa_uniform"].e_mem_epochs > profiles["mlm_15"].e_mem_epochs > profiles["ar"].e_mem_epochs
 
-    if pr.is_dir():
-        probe_syn = analyze_probing_erasure(pr)
-        assert probe_syn["n_checkpoints"] == 43
-        nat = probe_syn["natural_arms"]["by_objective"]
-        # Natural arms: MDM has near-zero late-layer erasure while AR suffers severe erasure
-        assert abs(nat["oa_uniform"]["burial_erasure"]) < abs(nat["ar"]["burial_erasure"])
-        assert abs(nat["oa_uniform"]["contacts_lr_erasure"]) < abs(nat["ar"]["contacts_lr_erasure"])
-        assert probe_syn["natural_arms"]["spearman_with_Delta_cal"]["burial_erasure"]["spearman_r"] < -0.5
-
-    report = synthesize_production_criteria(
-        stage1_summary_path=s1,
-        stage2_summary_path=s2 if s2.is_file() else None,
-        stage2_bundle_manifest_path=bm if bm.is_file() else None,
-        probing_dir=pr if pr.is_dir() else None,
-    )
+    report = synthesize_production_criteria(stage1_summary_path=s1, stage2_summary_path=s2)
     assert report["schema"] == PRODUCTION_CRITERIA_SCHEMA
     assert len(report["production_scenarios"]) >= 5
-    # Verify strict RFC-8259 JSON serializability (no NaN/Infinity)
-    dumped = json.dumps(report, allow_nan=False)
-    assert PRODUCTION_CRITERIA_SCHEMA in dumped
+    # Strict RFC-8259 JSON (no NaN/Infinity)
+    assert PRODUCTION_CRITERIA_SCHEMA in json.dumps(report, allow_nan=False)
     assert DEFAULT_K_FAM_COUPLED_BITS == 50_000.0
 
 

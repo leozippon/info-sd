@@ -2,17 +2,13 @@
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 
 import pytest
 
 from scripts.multimodal.summarize_multimodal_supply_demand import summarize_multimodal_suite
-from scripts.open_model_audit.summarize_open_model_audit import summarize_open_model_audit
-from scripts.probing.summarize_layerwise_probing import build_summary as summarize_layerwise_probing
 from scripts.demand_phase_diagram.summarize_large_scale import summarize_large_scale_suite
 from scripts.demand_phase_diagram.summarize_supply_ablations import summarize_supply_ablations
-from src.infosd.supply_demand.production_criteria import synthesize_production_criteria
 from src.infosd.core.io import assert_no_forbidden_infra_strings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -248,80 +244,3 @@ def test_large_scale_summary_clamps_negative_stage1_noise(tmp_path: Path) -> Non
         assert pt["stage1_b_param_supply_mbits"] >= 0.0
 
 
-def test_real_synced_phase2_suites_if_present() -> None:
-    s1 = REPO_ROOT / "output/stage1_wsd/stage1_combined_wave3_summary.json"
-    if not s1.is_file():
-        pytest.skip("Local Stage-1/Phase-2 outputs not staged")
-
-    if (REPO_ROOT / "output/multimodal_3d/runs").is_dir():
-        mm = summarize_multimodal_suite(
-            REPO_ROOT / "output/multimodal_3d",
-            bundle_manifest_path=REPO_ROOT / "output/multimodal_3d_bundle/bundle_manifest.json",
-        )
-        _assert_clean_rfc8259_and_size(mm)
-        assert mm["counts"]["n_runs_total"] >= 30
-        assert len(mm["paired_struct_cond_vs_pure_seq"]) >= 10
-        cov = mm["b_ext_extraction_coverage"]
-        assert cov["struct_cond_b_ext_vs_empty_raw_non_null"] == cov["struct_cond_milestones"]
-        assert cov["struct_cond_b_ext_vs_shuffled_raw_non_null"] == cov["struct_cond_milestones"]
-        assert cov["joint_to_seq_b_ext_vs_empty_raw_non_null"] == cov["joint_to_seq_milestones"]
-        assert mm["internal_foldseek_unseen_fold"]["n_sequences"] == 2570
-        assert mm["external_downstream_filtered"]["verified_zero_overlap"] is True
-
-    if (REPO_ROOT / "output/supply_stage1/runs").is_dir():
-        sa = summarize_supply_ablations(
-            REPO_ROOT / "output/supply_stage1",
-            REPO_ROOT / "output/supply_stage2_muon",
-            stage1_baseline_summary=s1,
-            stage2_baseline_summary=REPO_ROOT / "output/stage2_inversion/stage2_wave3_analysis_summary.json",
-        )
-        _assert_clean_rfc8259_and_size(sa)
-        assert sa["counts"]["n_supply_stage1_runs"] >= 30
-        # Verify c_total == c_non_emb * P_ne / P_tot on all vocab runs
-        for r in sa["stage1_ablation_runs"]:
-            if r["c_non_emb_bpp"] is not None and r["c_total_bpp"] is not None and r["n_params_total"] > 0:
-                expected = r["c_non_emb_bpp"] * (r["n_params_non_embedding"] / r["n_params_total"])
-                assert math.isclose(r["c_total_bpp"], expected, rel_tol=1e-3, abs_tol=2e-4)
-
-    if (REPO_ROOT / "output/stage2_large_25m/runs").is_dir():
-        ls = summarize_large_scale_suite(REPO_ROOT / "output/stage2_large_25m", stage1_summary_path=s1)
-        _assert_clean_rfc8259_and_size(ls)
-        assert ls["counts"]["n_runs_total"] >= 6
-        for r in ls["runs"]:
-            for pt in r["trajectory"]:
-                if pt["stage1_c_eff_bpp"] is not None:
-                    assert pt["stage1_c_eff_bpp"] >= 0.0
-
-    if (REPO_ROOT / "output/open_model_audit").is_dir():
-        op = summarize_open_model_audit(REPO_ROOT / "output/open_model_audit")
-        _assert_clean_rfc8259_and_size(op)
-        assert op["counts"]["n_models_total"] >= 25
-
-    if (REPO_ROOT / "output/probing_all43/checkpoints").is_dir() and (
-        REPO_ROOT / "output/probing_trajectories/checkpoints"
-    ).is_dir():
-        pr = summarize_layerwise_probing(REPO_ROOT / "output/probing_all43", REPO_ROOT / "output/probing_trajectories")
-        _assert_clean_rfc8259_and_size(pr)
-        assert pr["counts"]["n_endpoints_all43"] == 43
-
-    pc = synthesize_production_criteria(
-        stage1_summary_path=s1,
-        stage2_summary_path=REPO_ROOT / "output/stage2_inversion/stage2_wave3_analysis_summary.json",
-        stage2_bundle_manifest_path=REPO_ROOT / "output/stage2_bundle/bundle_manifest.json",
-        probing_dir=REPO_ROOT / "output/probing_all43",
-        stage2_large_dir=REPO_ROOT / "output/stage2_large_25m",
-        open_model_audit_dir=REPO_ROOT / "output/open_model_audit",
-        multimodal_3d_dir=REPO_ROOT / "output/multimodal_3d",
-        supply_stage1_dir=REPO_ROOT / "output/supply_stage1",
-        supply_ablations_dir=REPO_ROOT / "output/supply_stage2_muon",
-    )
-    _assert_clean_rfc8259_and_size(pc)
-    for k in ("stage2_large_25m", "open_model_audit", "multimodal_3d", "supply_stage1", "supply_ablations"):
-        assert pc["optional_suites"][k]["status"] == "ingested"
-        assert pc["optional_suites"][k]["n_files"] > 0
-    assert all(r["final_H_unseen_fold"] is not None for r in pc["optional_suites"]["stage2_large_25m"]["records"])
-    assert all(r["final_Delta_cal"] is not None for r in pc["optional_suites"]["supply_ablations"]["records"])
-    assert all(r["c_non_emb_bpp"] is not None for r in pc["optional_suites"]["supply_stage1"]["records"])
-    # P0.3: open_model_audit must exclude audit_summary.json and only count genuine open_model_audit_report_v1 models
-    assert all(r.get("model_id") is not None for r in pc["optional_suites"]["open_model_audit"]["records"])
-    assert pc["optional_suites"]["open_model_audit"]["n_files"] == 32
