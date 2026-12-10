@@ -1,6 +1,10 @@
 """Multi-Mutant Epistasis Specialization Package (`L0_50MLM15_PureGeom`, `Eq. 1-6`, & Wet-Lab Enzyme Workflow)."""
 from __future__ import annotations
 
+from .corpus_reader import (
+    SpecializationCorpus,
+    open_specialization_corpus,
+)
 from .protocol import (
     CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL,
     ContextStateKey,
@@ -36,8 +40,17 @@ from .protocol import (
     select_patch_ledger_sites,
     verify_hetero_conditional_independence_gt,
 )
+from .parent_checkpoint import (
+    load_parent_model,
+    parent_fork_provenance,
+    read_parent_checkpoint,
+)
 from .trainer import (
+    BRANCH_BUDGET_STOP_REASON,
+    BRANCH_TOKEN_ACCOUNTING_UNIT,
+    DDP_GRADIENT_AS_BUCKET_VIEW,
     EPISTASIS_CHECKPOINT_SCHEMA,
+    EPISTASIS_MIDTRAIN_MODES,
     EPISTASIS_POOL_TYPES,
     EPISTASIS_RUN_RECEIPT_SCHEMA,
     EPISTASIS_TRAIN_MODES,
@@ -45,10 +58,13 @@ from .trainer import (
     EpistasisRunSpec,
     build_flagship_fork_epistasis_run_spec,
     build_epistasis_optimizer,
+    build_ddp_kwargs,
+    build_parent_continuation_run_spec,
     evaluate_hetero_epistasis_milestone,
     evaluate_pure_random_epistasis_milestone,
     is_epistasis_run_completed,
     load_wsd_fork_weights,
+    resolve_branch_token_budget,
     run_epistasis_training,
     save_wsd_fork_checkpoint,
 )
@@ -67,11 +83,15 @@ from .wetlab_enzyme import (
 )
 
 __all__ = [
+    "BRANCH_BUDGET_STOP_REASON",
+    "BRANCH_TOKEN_ACCOUNTING_UNIT",
     "CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL",
+    "DDP_GRADIENT_AS_BUCKET_VIEW",
     "ContextStateKey",
     "DEPRECATED_EPISTASIS_LEVELS",
     "EPISTASIS_CHECKPOINT_SCHEMA",
     "EPISTASIS_LEVELS",
+    "EPISTASIS_MIDTRAIN_MODES",
     "EPISTASIS_POOL_TYPES",
     "EPISTASIS_RUN_RECEIPT_SCHEMA",
     "EPISTASIS_TRACKS",
@@ -84,6 +104,7 @@ __all__ = [
     "MultimutantScoreResult",
     "ParsedMutantSpec",
     "PrefixContextTrieCache",
+    "SpecializationCorpus",
     "WETLAB_ENZYME_ACTIVITY_PREFIXES",
     "WetLabEnzymeWorkflowResult",
     "WetLabPlateCandidate",
@@ -91,6 +112,8 @@ __all__ = [
     "apply_l3_pocket_geometry_softening",
     "build_flagship_fork_epistasis_run_spec",
     "build_epistasis_optimizer",
+    "build_ddp_kwargs",
+    "build_parent_continuation_run_spec",
     "compute_epistasis_step_loss",
     "compute_exact_eq1_permutation_joint_bits",
     "compute_exact_eq2_subset_joint_bits",
@@ -109,10 +132,15 @@ __all__ = [
     "format_microplate_well",
     "is_epistasis_run_completed",
     "is_wetlab_enzyme_activity_assay",
+    "load_parent_model",
     "load_wsd_fork_weights",
+    "open_specialization_corpus",
+    "parent_fork_provenance",
     "parse_mutant_spec",
     "partition_contact_clusters",
     "predict_isotonic_1d",
+    "read_parent_checkpoint",
+    "resolve_branch_token_budget",
     "prepare_filtered_homolog_msa_context",
     "run_epistasis_training",
     "run_wetlab_enzyme_round1_to_high_order_workflow",

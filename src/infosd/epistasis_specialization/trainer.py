@@ -1,8 +1,11 @@
 """Spot-Resilient Multi-Mutant Epistasis Specialization Trainer (Step 1–Step 3).
 
 Supports:
-  - `--pool-type {pure_random,hetero_synthetic,natural}`
-  - `--train-mode {from_scratch,midtrain_from_wsd_fork}` (`*.wsd_fork.pt` steady-state fork)
+  - `--pool-type {pure_random,hetero_synthetic,natural,panmodal_corpus}` (`panmodal_corpus` continues over the
+    sealed flagship corpus index through `corpus_reader.open_specialization_corpus`)
+  - `--train-mode {from_scratch,midtrain_from_wsd_fork,continue_from_flagship}` (`continue_from_flagship`
+    rebuilds the parent from a flagship checkpoint path alone, see `parent_checkpoint.load_parent_model`)
+  - A branch budget in realized non-pad tokens, as a fraction of the parent's token count at the fork point
   - High-frequency atomic checkpointing (`checkpoint_interval_sec = 60.0` + every epoch)
   - POSIX `SIGTERM` / `SIGINT` Spot preemption trap with exact mid-epoch step-level resume
   - Online `Delta_cal <= 0.25 bits/res` calibration guardrail
@@ -52,6 +55,7 @@ from ..panmodal_arena.evaluation import (
     fit_hill_saturation_curve,
     unwrap_arena_model,
 )
+from ..panmodal_arena.milestone_eval import MilestoneCheckpoint
 from ..panmodal_arena.models import PanModalArenaModel, count_arena_parameters
 from ..panmodal_arena.spec import (
     ArenaModelSpec,
@@ -86,6 +90,8 @@ from ..synthetic_pool.hetero_benchmark import (
     HeteroSyntheticEvalSuite,
     collate_hetero_padded_batch,
 )
+from .corpus_reader import SpecializationCorpus
+from .parent_checkpoint import load_parent_model, parent_fork_provenance, read_parent_checkpoint
 from .protocol import (
     CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL,
     EpistasisObjectiveConfig,
@@ -100,8 +106,21 @@ EPISTASIS_RUN_RECEIPT_SCHEMA: str = "epistasis_specialization_run_receipt"
 EPISTASIS_CHECKPOINT_SCHEMA: str = "epistasis_specialization_checkpoint"
 EPISTASIS_WSD_FORK_SCHEMA: str = "epistasis_wsd_fork_checkpoint"
 
-EPISTASIS_POOL_TYPES: tuple[str, ...] = ("pure_random", "hetero_synthetic", "natural")
-EPISTASIS_TRAIN_MODES: tuple[str, ...] = ("from_scratch", "midtrain_from_wsd_fork")
+EPISTASIS_POOL_TYPES: tuple[str, ...] = ("pure_random", "hetero_synthetic", "natural", "panmodal_corpus")
+
+# Bucket-view gradients, as the flagship trainer wraps its replica (`panmodal_arena/flagship.py`): without it DDP
+# keeps a second fp32 gradient copy of the whole model. A continuation trains the same model at the same scale, so
+# the two must not drift apart (`tests/epistasis_specialization/test_distributed_wrapper.py`).
+DDP_GRADIENT_AS_BUCKET_VIEW: bool = True
+
+# The branch budget and every token number in a continuation receipt count realized non-pad tokens, the unit the
+# flagship's `realized_tokens_seen` is written in.
+BRANCH_TOKEN_ACCOUNTING_UNIT: str = "realized_non_pad_tokens"
+BRANCH_BUDGET_STOP_REASON: str = "branch_token_budget_reached"
+SCHEDULE_STOP_REASON: str = "schedule_completed"
+EPISTASIS_TRAIN_MODES: tuple[str, ...] = ("from_scratch", "midtrain_from_wsd_fork", "continue_from_flagship")
+# Modes that keep training an already-trained model and therefore take the reduced mid-training learning rate.
+EPISTASIS_MIDTRAIN_MODES: tuple[str, ...] = ("midtrain_from_wsd_fork", "continue_from_flagship")
 
 
 def _now_utc_iso() -> str:
@@ -113,9 +132,9 @@ class EpistasisRunSpec:
     """Serializable run contract for Multi-Mutant Epistasis Step 1–3 training & evaluation."""
 
     run_id: str
-    pool_type: str  # "pure_random" | "hetero_synthetic" | "natural"
+    pool_type: str  # "pure_random" | "hetero_synthetic" | "natural" | "panmodal_corpus"
     model_spec: ArenaModelSpec
-    train_mode: str = "from_scratch"  # "from_scratch" | "midtrain_from_wsd_fork"
+    train_mode: str = "from_scratch"  # "from_scratch" | "midtrain_from_wsd_fork" | "continue_from_flagship"
     fork_checkpoint_name: str | None = None
     objective_cfg: EpistasisObjectiveConfig = field(default_factory=EpistasisObjectiveConfig)
     epochs: int = 12
@@ -129,6 +148,9 @@ class EpistasisRunSpec:
     lr_schedule: str = "wsd"  # "wsd" | "cosine"
     cooldown_fraction: float = 0.20
     midtrain_lr_scale: float = 0.50
+    # Length of the continuation as a fraction of the parent's realized non-pad tokens at the fork point, which is
+    # read from the parent checkpoint; `None` lets the epoch schedule alone end the run.
+    branch_token_fraction: float | None = None
     precision: str = "bf16"  # "bf16" | "fp32"
     checkpoint_interval_sec: float = 60.0
     eval_track: str = "pure_seq"
@@ -153,6 +175,17 @@ class EpistasisRunSpec:
             raise ValueError(f"epochs must be >= 1, got {self.epochs}")
         if float(self.checkpoint_interval_sec) <= 0.0:
             raise ValueError(f"checkpoint_interval_sec must be > 0, got {self.checkpoint_interval_sec}")
+        if self.branch_token_fraction is not None:
+            frac = float(self.branch_token_fraction)
+            if not (frac == frac and 0.0 < frac <= 1.0):
+                raise ValueError(
+                    f"branch_token_fraction must be a fraction in (0, 1] of the parent's realized tokens, got {frac}"
+                )
+            if self.train_mode != "continue_from_flagship":
+                raise ValueError(
+                    "branch_token_fraction needs train_mode='continue_from_flagship': the parent's realized token "
+                    f"count is read from its checkpoint, which train_mode={self.train_mode!r} does not have"
+                )
         if self.fork_checkpoint_name is not None:
             clean_name = Path(str(self.fork_checkpoint_name)).name
             assert_no_forbidden_infra_strings(clean_name, label="fork_checkpoint_name")
@@ -164,8 +197,13 @@ class EpistasisRunSpec:
                 else 0.0
             )
             object.__setattr__(self, "engram_weight_decay", default_ewd)
-        ms = tuple(
-            sorted({int(e) for e in self.milestone_epochs if 1 <= int(e) <= int(self.epochs)} | {int(self.epochs)})
+        # An explicitly empty `milestone_epochs` requests no milestone evaluation at all; any non-empty request
+        # always includes the final epoch.
+        requested = {int(e) for e in self.milestone_epochs}
+        ms = (
+            ()
+            if not requested
+            else tuple(sorted({e for e in requested if 1 <= e <= int(self.epochs)} | {int(self.epochs)}))
         )
         object.__setattr__(self, "milestone_epochs", ms)
 
@@ -188,6 +226,9 @@ class EpistasisRunSpec:
             "lr_schedule": self.lr_schedule,
             "cooldown_fraction": float(self.cooldown_fraction),
             "midtrain_lr_scale": float(self.midtrain_lr_scale),
+            "branch_token_fraction": (
+                float(self.branch_token_fraction) if self.branch_token_fraction is not None else None
+            ),
             "precision": self.precision,
             "checkpoint_interval_sec": float(self.checkpoint_interval_sec),
             "eval_track": self.eval_track,
@@ -227,6 +268,9 @@ class EpistasisRunSpec:
             lr_schedule=str(data.get("lr_schedule", "wsd")),
             cooldown_fraction=float(data.get("cooldown_fraction", 0.20)),
             midtrain_lr_scale=float(data.get("midtrain_lr_scale", 0.50)),
+            branch_token_fraction=(
+                float(data["branch_token_fraction"]) if data.get("branch_token_fraction") is not None else None
+            ),
             precision=str(data.get("precision", "bf16")),
             checkpoint_interval_sec=float(data.get("checkpoint_interval_sec", 60.0)),
             eval_track=str(data.get("eval_track", "pure_seq")),
@@ -300,6 +344,63 @@ def build_flagship_fork_epistasis_run_spec(
     )
 
 
+def build_parent_continuation_run_spec(
+    *,
+    run_id: str,
+    parent_checkpoint: Path | str,
+    branch_token_fraction: float,
+    pool_type: str = "panmodal_corpus",
+    epochs: int = 1,
+    milestone_epochs: Sequence[int] = (),
+    global_batch_size: int = 64,
+    micro_batch_size: int = 32,
+    optimizer: str = "muon",
+    muon_lr: float = 0.02,
+    weight_decay: float = 0.01,
+    cooldown_fraction: float = 0.25,
+    midtrain_lr_scale: float = 0.50,
+    precision: str = "bf16",
+    eval_track: str = "joint_3d_homolog",
+    max_eval_sequences: int = 64,
+    seed: int = 20261208,
+    natural_arm_id: str = "M2000",
+) -> tuple[EpistasisRunSpec, MilestoneCheckpoint]:
+    """The run contract of a continuation of `parent_checkpoint`, with the parent's own model spec.
+
+    The spec is read off the checkpoint (`parent_checkpoint.read_parent_checkpoint`), never re-solved from an
+    architecture family and a scale tier, so a continuation cannot be configured for a model the weights do not
+    belong to. `branch_token_fraction` sizes the continuation against the parent's realized tokens at the fork
+    point. Returns the run spec together with the parent identity it was built from.
+    """
+    parent = read_parent_checkpoint(parent_checkpoint)
+    spec = EpistasisRunSpec(
+        run_id=run_id,
+        pool_type=pool_type,
+        model_spec=parent.model_spec,
+        train_mode="continue_from_flagship",
+        fork_checkpoint_name=Path(parent_checkpoint).name,
+        branch_token_fraction=float(branch_token_fraction),
+        objective_cfg=EpistasisObjectiveConfig.converged_flagship_fork_recipe(),
+        epochs=int(epochs),
+        milestone_epochs=tuple(int(e) for e in milestone_epochs),
+        global_batch_size=int(global_batch_size),
+        micro_batch_size=int(micro_batch_size),
+        optimizer=optimizer,
+        muon_lr=float(muon_lr),
+        weight_decay=float(weight_decay),
+        lr_schedule="wsd",
+        cooldown_fraction=float(cooldown_fraction),
+        midtrain_lr_scale=float(midtrain_lr_scale),
+        precision=precision,
+        eval_track=eval_track,
+        max_eval_sequences=int(max_eval_sequences),
+        seed=int(seed),
+        natural_arm_id=natural_arm_id,
+        extra_tags={"canonical_flagship_fork_recipe": CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL},
+    )
+    return spec, parent
+
+
 def is_epistasis_run_completed(
     runs_dir: Path,
     run_id: str,
@@ -331,6 +432,10 @@ def is_epistasis_run_completed(
             )
     if doc.get("schema") != EPISTASIS_RUN_RECEIPT_SCHEMA or doc.get("status") != "complete":
         return False
+
+    budget = doc.get("branch_token_budget")
+    if isinstance(budget, Mapping) and bool(budget.get("reached")):
+        return True  # the branch budget, not the epoch schedule, ended this run
 
     doc_spec = doc.get("run_spec")
     req_epochs: int | None = int(expected_epochs) if expected_epochs is not None else None
@@ -1092,11 +1197,58 @@ def _slice_natural_batch_struct_tensors(
     )
 
 
+def resolve_branch_token_budget(fraction: float | None, parent: MilestoneCheckpoint | None) -> int | None:
+    """The continuation's absolute budget in realized non-pad tokens, or `None` when no fraction is configured."""
+    if fraction is None:
+        return None
+    if parent is None or parent.realized_tokens_seen is None:
+        raise ValueError(
+            "a branch token budget needs the parent's `realized_tokens_seen`, which only a flagship parent "
+            "checkpoint carries"
+        )
+    parent_tokens = int(parent.realized_tokens_seen)
+    budget = int(math.floor(float(fraction) * float(parent_tokens)))
+    if budget < 1:
+        raise ValueError(
+            f"branch_token_fraction={float(fraction)} of the parent's {parent_tokens} realized tokens is "
+            f"{budget} tokens; the continuation would train on nothing"
+        )
+    return budget
+
+
+def build_ddp_kwargs(ctx: DistributedContext) -> dict[str, Any]:
+    """`DistributedDataParallel` settings of a continuation replica."""
+    kwargs: dict[str, Any] = {
+        "find_unused_parameters": False,
+        "gradient_as_bucket_view": DDP_GRADIENT_AS_BUCKET_VIEW,
+    }
+    if ctx.device.type == "cuda":
+        kwargs["device_ids"] = [ctx.local_rank]
+        kwargs["output_device"] = ctx.local_rank
+    return kwargs
+
+
+def _corpus_batch_struct_tensors(
+    batch: Mapping[str, torch.Tensor],
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """`(coords_xyz, coords_ncaco, z1_ids, struct_mask)` of one corpus batch, or four `None` without a 3D row.
+
+    Same contract as the natural arm's slice: `struct_mask` marks the residues with a finite CA atom and `z1_ids`
+    stays `-1` wherever the shard carries no 3D token.
+    """
+    if not bool(batch["has_3d"].any()):
+        return None, None, None, None
+    coords_ncaco = batch["coords_ncaco"]
+    struct_mask = torch.isfinite(coords_ncaco[:, :, 1, :]).all(dim=-1)
+    return batch["coords_xyz"], coords_ncaco, batch["z1_targets"], struct_mask
+
+
 def run_epistasis_training(
     run_spec: EpistasisRunSpec,
     *,
     output_dir: Path | str,
     fork_checkpoint: Path | str | None = None,
+    corpus: SpecializationCorpus | None = None,
     pure_random_dir: Path | str | None = None,
     hetero_bundle_dir: Path | str | None = None,
     natural_bundle_dir: Path | str | None = None,
@@ -1138,7 +1290,23 @@ def run_epistasis_training(
     torch.manual_seed(int(run_spec.seed) + ctx.rank)
     np.random.seed(int(run_spec.seed) + ctx.rank)
 
-    raw_model = PanModalArenaModel(run_spec.model_spec).to(ctx.device)
+    fork_provenance: dict[str, Any] | None = None
+    parent_meta: MilestoneCheckpoint | None = None
+    if run_spec.train_mode == "continue_from_flagship":
+        if fork_checkpoint is None:
+            raise ValueError(
+                "train_mode='continue_from_flagship' requires `fork_checkpoint`, the path of the checkpoint the "
+                "flagship wrote"
+            )
+        raw_model, parent_meta = load_parent_model(fork_checkpoint, device=ctx.device)
+        if parent_meta.model_spec.to_dict() != run_spec.model_spec.to_dict():
+            raise ValueError(
+                f"{parent_meta.name}: this run configures a different model spec than the parent was trained with; "
+                "build the run spec from the checkpoint with `build_parent_continuation_run_spec`"
+            )
+        fork_provenance = dict(parent_fork_provenance(parent_meta))
+    else:
+        raw_model = PanModalArenaModel(run_spec.model_spec).to(ctx.device)
     param_counts = count_arena_parameters(raw_model)
 
     # Apply L3b continuous MoE routing iff explicitly enabled (strictly OFF in L0!)
@@ -1147,7 +1315,6 @@ def run_epistasis_training(
         enabled=bool(run_spec.objective_cfg.enable_l3_continuous_moe),
     )
 
-    fork_provenance: dict[str, Any] | None = None
     if run_spec.train_mode == "midtrain_from_wsd_fork":
         if fork_checkpoint is None:
             raise ValueError(
@@ -1157,11 +1324,12 @@ def run_epistasis_training(
 
     model: nn.Module
     if ctx.is_distributed:
-        ddp_kwargs: dict[str, Any] = {"find_unused_parameters": False}
-        if ctx.device.type == "cuda":
-            ddp_kwargs["device_ids"] = [ctx.local_rank]
-            ddp_kwargs["output_device"] = ctx.local_rank
-        model = DDP(raw_model, **ddp_kwargs)
+        # Gradients that exist at wrap time are adopted as bucket views, so the gradient-accumulation `no_sync`
+        # micro-steps accumulate in place instead of allocating that second copy transiently.
+        for param in raw_model.parameters():
+            if param.requires_grad and param.grad is None:
+                param.grad = torch.zeros_like(param)
+        model = DDP(raw_model, **build_ddp_kwargs(ctx))
     else:
         model = raw_model
 
@@ -1175,6 +1343,7 @@ def run_epistasis_training(
     nat_train_cath: list[str] = []
     nat_struct_targets: dict[str, np.ndarray] | None = None
     homolog_bank: FamilyHomologBank | None = None
+    corpus_item_ids: np.ndarray | None = None
 
     if run_spec.pool_type == "pure_random":
         if run_spec.pure_random_n_sequences is not None:
@@ -1211,6 +1380,25 @@ def run_epistasis_training(
                 hetero_train_ds.family_codes.tolist(),
                 max_homologs=run_spec.model_spec.max_homologs,
             )
+    elif run_spec.pool_type == "panmodal_corpus":
+        if corpus is None:
+            raise ValueError(
+                "pool_type='panmodal_corpus' requires `corpus`, the view returned by "
+                "`epistasis_specialization.corpus_reader.open_specialization_corpus`"
+            )
+        corpus_item_ids = np.asarray(corpus.item_ids, dtype=np.int64)
+        n_train_sequences = int(corpus_item_ids.size)
+        # The held-out evaluation bundle is a separate artifact from the training corpus; it is needed only once a
+        # milestone epoch completes, and its absence then fails explicitly in `_evaluate_and_append_milestone`.
+        if natural_bundle_dir is not None:
+            nat_bundle = NaturalBundle(Path(natural_bundle_dir))
+            if run_spec.model_spec.supports_homolog_conditioning:
+                eval_store, eval_meta = nat_bundle.load_split(f"train_{run_spec.natural_arm_id}")
+                homolog_bank = FamilyHomologBank(
+                    eval_store,
+                    eval_meta["cath_h"].tolist(),
+                    max_homologs=run_spec.model_spec.max_homologs,
+                )
     else:
         if natural_bundle_dir is None:
             raise ValueError("pool_type='natural' requires `natural_bundle_dir`")
@@ -1238,7 +1426,7 @@ def run_epistasis_training(
     total_steps = max(1, steps_per_epoch * int(run_spec.epochs))
 
     raw_peak_lr = compute_peak_lr(run_spec.model_spec.base_lr, eff_global_batch)
-    if run_spec.train_mode == "midtrain_from_wsd_fork":
+    if run_spec.train_mode in EPISTASIS_MIDTRAIN_MODES:
         peak_lr = raw_peak_lr * float(run_spec.midtrain_lr_scale)
         eff_muon_lr = float(run_spec.muon_lr) * float(run_spec.midtrain_lr_scale)
         warmup_steps = min(20, max(1, int(round(0.05 * float(total_steps)))))
@@ -1263,6 +1451,10 @@ def run_epistasis_training(
     resume_step_in_epoch = 0
     resume_completed_ep = 0
     global_step = 0
+    branch_token_budget = resolve_branch_token_budget(run_spec.branch_token_fraction, parent_meta)
+    branch_realized_tokens = 0
+    budget_reached = False
+    stopped_in_epoch = 0
     milestones: list[dict[str, Any]] = []
     max_delta_cal_observed = 0.0
     last_loss_val = 0.0
@@ -1285,6 +1477,12 @@ def run_epistasis_training(
             else:
                 start_epoch = completed_ep + 1
             global_step = int(ckpt.get("global_step", 0))
+            if branch_token_budget is not None and "branch_realized_tokens" not in ckpt:
+                raise RuntimeError(
+                    f"{ckpt_path.name} records no `branch_realized_tokens`, so a token-budgeted continuation "
+                    "cannot resume from it without recounting the branch"
+                )
+            branch_realized_tokens = int(ckpt.get("branch_realized_tokens", 0))
             milestones = list(ckpt.get("milestones") or [])
             max_delta_cal_observed = float(ckpt.get("max_delta_cal_observed", 0.0))
             last_loss_val = float(ckpt.get("last_train_loss", 0.0))
@@ -1331,6 +1529,7 @@ def run_epistasis_training(
             "in_progress_epoch": int(in_prog_ep),
             "completed_step_in_epoch": int(step_in_ep),
             "global_step": int(global_step),
+            "branch_realized_tokens": int(branch_realized_tokens),
             "last_train_loss": float(last_loss_val),
             "model_state_dict": raw_model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
@@ -1350,6 +1549,8 @@ def run_epistasis_training(
                 "completed_step_in_epoch": int(step_in_ep),
                 "global_step": int(global_step),
                 "total_steps": int(total_steps),
+                "branch_realized_tokens": int(branch_realized_tokens),
+                "branch_token_budget": branch_token_budget,
                 "max_delta_cal_observed": round(float(max_delta_cal_observed), 6),
                 "guardrail_violated": bool(max_delta_cal_observed > ONLINE_DELTA_CAL_GUARDRAIL),
                 "checkpoint_reason": str(reason),
@@ -1389,7 +1590,11 @@ def run_epistasis_training(
                 eval_seed=run_spec.seed,
             )
         else:
-            assert nat_bundle is not None
+            if nat_bundle is None:
+                raise ValueError(
+                    f"pool_type={run_spec.pool_type!r} milestone evaluation at epoch {eval_ep} requires "
+                    "`natural_bundle_dir`, the held-out evaluation bundle"
+                )
             ms_rec = evaluate_natural_panmodal_milestone(
                 raw_model,
                 nat_bundle,
@@ -1426,10 +1631,15 @@ def run_epistasis_training(
         milestones.append(ms_rec)
     try:
         for epoch in range(start_epoch, int(run_spec.epochs) + 1):
+            if branch_token_budget is not None and branch_realized_tokens >= branch_token_budget:
+                budget_reached, stopped_in_epoch = True, epoch
+                break
             model.train()
             ep_rng = np.random.Generator(np.random.PCG64([int(run_spec.seed), int(epoch), 0x5A5A5A5A]))
 
-            if run_spec.pool_type == "natural":
+            if run_spec.pool_type == "panmodal_corpus":
+                perm = ep_rng.permutation(n_train_sequences)
+            elif run_spec.pool_type == "natural":
                 assert nat_train_store is not None
                 noise = ep_rng.uniform(-4.0, 4.0, size=n_train_sequences)
                 perm = np.argsort(-(nat_train_store.lengths.astype(np.float64) + noise))
@@ -1468,6 +1678,7 @@ def run_epistasis_training(
                     step_in_cooldown = bool(global_step > warmup_steps and lr_scale < 0.999)
                 optimizer.zero_grad(set_to_none=True)
                 accum_loss = 0.0
+                local_step_tokens = 0
 
                 for acc_i in range(grad_accum):
                     span_slice = perm[ptr : ptr + step_span]
@@ -1513,6 +1724,21 @@ def run_epistasis_training(
                                 canonical_item_ids=[int(i) for i in my_idxs.tolist()],
                                 seed=int(run_spec.seed) + int(epoch),
                             )
+                    elif run_spec.pool_type == "panmodal_corpus":
+                        assert corpus is not None and corpus_item_ids is not None
+                        batch = corpus.dataset.collate_batch(
+                            corpus_item_ids[my_idxs].tolist(),
+                            max_len=int(run_spec.model_spec.max_seq_len),
+                            pad_aa_id=PAD_AA_ID,
+                            device=ctx.device,
+                        )
+                        tgt_t = batch["targets_aa"].to(dtype=torch.long)
+                        val_t = batch["valid_mask"].to(dtype=torch.bool)
+                        if run_spec.model_spec.supports_3d_conditioning:
+                            coords_xyz_t, coords_ncaco_t, z1_t, raw_sm_t = _corpus_batch_struct_tensors(batch)
+                            # Only discrete-Z1 gatekeepers read an explicit `struct_mask`, as in the natural arm.
+                            if run_spec.model_spec.arch_family in ("sota_prosst_saprot", "sota_dplm2_esm3"):
+                                sm_t = raw_sm_t
                     else:
                         assert nat_train_store is not None
                         tok_np, val_np, _ = _collate_packed_slice(
@@ -1545,6 +1771,8 @@ def run_epistasis_training(
                                 canonical_item_ids=[int(i) for i in my_idxs.tolist()],
                                 seed=int(run_spec.seed) + int(epoch),
                             )
+
+                    local_step_tokens += int(val_t.sum().item())
 
                     # Deterministic per-microstep PyTorch RNG seeding guarantees bit-exact forward
                     # dropout/jitter reproducibility across mid-epoch Spot checkpoint resume!
@@ -1587,10 +1815,26 @@ def run_epistasis_training(
                         scaled.backward()
                         accum_loss += float(scaled.detach().item())
 
+                branch_realized_tokens += (
+                    int(round(all_reduce_sum_f64([float(local_step_tokens)], device=ctx.device)[0]))
+                    if ctx.is_distributed
+                    else int(local_step_tokens)
+                )
+
                 torch.nn.utils.clip_grad_norm_(raw_model.parameters(), max_norm=1.0)
                 optimizer.step()
                 raw_model.step_moe_router_biases(sync_ddp=ctx.is_distributed)
                 last_loss_val = accum_loss
+
+                if branch_token_budget is not None and branch_realized_tokens >= branch_token_budget:
+                    budget_reached, stopped_in_epoch = True, epoch
+                    _save_atomic_ckpt(
+                        completed_ep=epoch - 1,
+                        in_prog_ep=epoch,
+                        step_in_ep=step_in_ep + 1,
+                        reason=BRANCH_BUDGET_STOP_REASON,
+                    )
+                    break
 
                 if (
                     simulate_preempt_after_global_step is not None
@@ -1636,6 +1880,7 @@ def run_epistasis_training(
                         "completed_step_in_epoch": int(ckpt_step_in_ep),
                         "global_step": int(global_step),
                         "total_steps": int(total_steps),
+                        "branch_realized_tokens": int(branch_realized_tokens),
                         "milestones": milestones,
                         "max_delta_cal_observed": float(max_delta_cal_observed),
                         "guardrail_violated": bool(max_delta_cal_observed > ONLINE_DELTA_CAL_GUARDRAIL),
@@ -1647,6 +1892,9 @@ def run_epistasis_training(
                     if ctx.is_distributed:
                         dist.barrier()
                     return preempt_receipt
+
+            if budget_reached:
+                break
 
             # Milestone evaluation at configured epochs (always includes final epoch!)
             if epoch in milestone_set and not _has_milestone(epoch):
@@ -1705,6 +1953,7 @@ def run_epistasis_training(
         "run_spec": run_spec.to_dict(),
         "fork_provenance": fork_provenance,
         "resumed_from_checkpoint": bool(resumed_from_checkpoint),
+        "corpus_provenance": corpus.provenance() if corpus is not None else None,
         "param_counts": param_counts,
         "optimizer_summary": opt_summary,
         "n_continuous_moe_layers_active": int(n_cont_moe_layers),
@@ -1712,8 +1961,23 @@ def run_epistasis_training(
         "effective_global_batch_size": int(eff_global_batch),
         "steps_per_epoch": int(steps_per_epoch),
         "total_steps": int(total_steps),
-        "completed_epoch": int(run_spec.epochs),
+        "completed_epoch": int(max(0, stopped_in_epoch - 1)) if budget_reached else int(run_spec.epochs),
+        "stop_reason": BRANCH_BUDGET_STOP_REASON if budget_reached else SCHEDULE_STOP_REASON,
         "global_step": int(global_step),
+        "branch_realized_tokens": int(branch_realized_tokens),
+        "branch_token_accounting_unit": BRANCH_TOKEN_ACCOUNTING_UNIT,
+        "branch_token_budget": (
+            None
+            if branch_token_budget is None
+            else {
+                "fraction_of_parent_realized_tokens": float(run_spec.branch_token_fraction or 0.0),
+                "parent_realized_tokens_seen": int((parent_meta.realized_tokens_seen or 0) if parent_meta else 0),
+                "absolute_tokens": int(branch_token_budget),
+                "realized_tokens": int(branch_realized_tokens),
+                "reached": bool(budget_reached),
+                "accounting_unit": BRANCH_TOKEN_ACCOUNTING_UNIT,
+            }
+        ),
         "max_delta_cal_observed": float(max_delta_cal_observed),
         "online_delta_cal_guardrail": float(ONLINE_DELTA_CAL_GUARDRAIL),
         "guardrail_violated": bool(max_delta_cal_observed > ONLINE_DELTA_CAL_GUARDRAIL),
@@ -1732,7 +1996,11 @@ def run_epistasis_training(
 
 
 __all__ = [
+    "BRANCH_BUDGET_STOP_REASON",
+    "BRANCH_TOKEN_ACCOUNTING_UNIT",
+    "DDP_GRADIENT_AS_BUCKET_VIEW",
     "EPISTASIS_CHECKPOINT_SCHEMA",
+    "EPISTASIS_MIDTRAIN_MODES",
     "EPISTASIS_POOL_TYPES",
     "EPISTASIS_RUN_RECEIPT_SCHEMA",
     "EPISTASIS_TRAIN_MODES",
@@ -1740,10 +2008,14 @@ __all__ = [
     "EpistasisRunSpec",
     "build_flagship_fork_epistasis_run_spec",
     "build_epistasis_optimizer",
+    "build_ddp_kwargs",
+    "build_parent_continuation_run_spec",
     "evaluate_hetero_epistasis_milestone",
     "evaluate_pure_random_epistasis_milestone",
     "is_epistasis_run_completed",
     "load_wsd_fork_weights",
+    "resolve_branch_token_budget",
     "run_epistasis_training",
     "save_wsd_fork_checkpoint",
+    "SCHEDULE_STOP_REASON",
 ]
