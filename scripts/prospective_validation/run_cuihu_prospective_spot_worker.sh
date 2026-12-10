@@ -53,6 +53,7 @@ write_exit_marker() {
 }
 _mark_exit() {
   local rc=$?
+  [[ -n "${GPU_MEM_PID:-}" ]] && kill "${GPU_MEM_PID}" 2>/dev/null
   write_exit_marker "{\"state\":\"exited\",\"rc\":${rc},\"started_at_utc\":\"${STARTED_AT_UTC}\",\"exited_at_utc\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
 }
 mkdir -p "${EXIT_MARKER%/*}" && write_exit_marker "{\"state\":\"running\",\"started_at_utc\":\"${STARTED_AT_UTC}\"}" || exit 1
@@ -130,6 +131,12 @@ RUN_LOG="${LOG_DIR}/${TASK_KEY}_ws${NGPUS}.log"
 echo "========================================================================" | tee -a "${RUN_LOG}"
 echo "[$(date -Is)] Task=${TASK_KEY} | ngpus=${NGPUS} | port=${MASTER_PORT} | git=${GIT_COMMIT}" | tee -a "${RUN_LOG}"
 echo "========================================================================" | tee -a "${RUN_LOG}"
+
+# Per-GPU memory once a minute for every task: how close the steps come to the 80 GB limit, and the operator's
+# duplicate-claim watcher alerts on a launcher whose GPUs never show memory (a lane that never started training).
+nvidia-smi --query-gpu=timestamp,index,memory.used,memory.total --format=csv,noheader -l 60 \
+  >> "${LOG_DIR}/${TASK_KEY}_gpu_memory.log" 2>/dev/null &
+GPU_MEM_PID=$!
 
 require_eight_gpus() {
   [[ "${NGPUS}" == "8" ]] && return 0
@@ -472,12 +479,6 @@ PY
       fi
       KNEE_ARGS+=(--source-bundle-dir "${INPUTS_ROOT}/${KNEE_SOURCE}")
     done
-    # Per-GPU memory once a minute, to see how close the steps come to the 80 GB limit.
-    if command -v nvidia-smi >/dev/null 2>&1; then
-      nvidia-smi --query-gpu=timestamp,index,memory.used,memory.total --format=csv,noheader -l 60 \
-        >> "${LOG_DIR}/${TASK_KEY}_gpu_memory.log" 2>/dev/null &
-      GPU_MEM_PID=$!
-    fi
     if [[ "${TASK_KEY}" == capacity_knee_small ]]; then
       drain_per_gpu "${KNEE_QUEUE}" "${KNEE_OUT}" "${PYTHON_BIN}" "${KNEE_PY}" "${KNEE_ARGS[@]}"
     else
@@ -485,9 +486,7 @@ PY
       KNEE_QUEUE="$(worker_queue "${KNEE_QUEUE}" "${KNEE_OUT}")" || exit 1
       drain_queue "${KNEE_QUEUE}" "${KNEE_OUT}" 8 run_torchrun "${KNEE_PY}" "${KNEE_ARGS[@]}" --queue-json "${KNEE_QUEUE}"
     fi
-    rc=$?
-    [[ -n "${GPU_MEM_PID:-}" ]] && kill "${GPU_MEM_PID}" 2>/dev/null
-    exit "${rc}"
+    exit $?
     ;;
 
   demand_common_core_eval)
