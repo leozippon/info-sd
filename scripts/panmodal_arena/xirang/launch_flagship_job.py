@@ -170,8 +170,8 @@ def cmd_create(args: argparse.Namespace) -> int:
     validate_spec(spec)
     if int(spec["nnodes"]) != int(args.nodes):
         raise SystemExit(f"--nodes {args.nodes} disagrees with spec nnodes={spec['nnodes']}")
-    if find_jobs(args.name) and not args.allow_duplicate_name:
-        raise SystemExit(f"a job named {args.name!r} already exists; choose a new name or pass --allow-duplicate-name")
+    if find_jobs(args.name):  # Xirang refuses a name that any job in the project has used, stopped ones included
+        raise SystemExit(f"a job named {args.name!r} already exists; choose a new name")
     hub = ("http://dry-run:1", "0" * 32) if args.dry_run else hub_credentials(args.hub_from_job)
     out = submit_job(name=args.name, spec_path=args.spec, bundle=args.bundle, hub=hub,
                      description=args.description, dry_run=args.dry_run)
@@ -199,7 +199,6 @@ def main() -> int:
     c.add_argument("--bundle", required=True, help="Code bundle path relative to the shared storage root")
     c.add_argument("--description", default="InfoSD flagship pretraining")
     c.add_argument("--hub-from-job", default=None, help="Existing job whose start command carries the hub address")
-    c.add_argument("--allow-duplicate-name", action="store_true")
     c.add_argument("--dry-run", action="store_true", help="Print the job body with the start command redacted")
     s = sub.add_parser("stop")
     s.add_argument("--name", required=True)
