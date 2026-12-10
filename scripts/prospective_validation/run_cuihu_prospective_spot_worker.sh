@@ -4,7 +4,7 @@
 #   /bin/sh -lc 'exec bash /mnt/c20250608/liuzipeng/scripts/run_cuihu_prospective_spot_worker.sh <task_key>'
 set -uo pipefail
 
-TASK_KEY="${1:?Usage: run_cuihu_prospective_spot_worker.sh <demand_cal*|demand_blind*|supply_cal_a|supply_cal_b|supply_collapse_*|struct_div_*|m2000_multiseed*>}"
+TASK_KEY="${1:?Usage: run_cuihu_prospective_spot_worker.sh <demand_cal*|demand_blind*|supply_cal_a|supply_cal_b|supply_collapse_*|capacity_knee_*|demand_common_core_eval|demand_retrain_*|struct_div_*|m2000_multiseed*>}"
 
 export OMP_NUM_THREADS=4
 export NCCL_IB_DISABLE=1
@@ -16,10 +16,13 @@ CODE_ROOT="${USER_ROOT}/infosd"
 # Blind demand workers run the code bundle of the commit that froze the predictions: the run-worker gate requires the
 # frozen file shipped in it to hash to the blind queue's frozen_prediction_sha256.
 [[ "${TASK_KEY}" == demand_blind* ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_demand_blind"
-# The supply calibration and the supply-collapse runs each run their own code bundle: a clean `git archive` with its
+# The supply, capacity-knee and common-core tasks each run their own code bundle: a clean `git archive` with its
 # .git_provenance.json.
 [[ "${TASK_KEY}" == supply_cal_* ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_supply_calibration"
 [[ "${TASK_KEY}" == supply_collapse_* ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_supply_collapse"
+[[ "${TASK_KEY}" == capacity_knee_* ]] && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_capacity_knee"
+[[ "${TASK_KEY}" == demand_common_core_eval || "${TASK_KEY}" == demand_retrain_* ]] \
+  && CODE_ROOT="${USER_ROOT}/code_bundles/infosd_demand_common_core"
 ENV_BIN="${USER_ROOT}/envs/plm/bin"
 PYTHON_BIN="${ENV_BIN}/python"
 TORCHRUN_BIN="${ENV_BIN}/torchrun"
@@ -95,14 +98,18 @@ if [[ -z "${NGPUS}" || "${NGPUS}" -lt 1 ]]; then
 fi
 
 CHILD_PID=""
+CHILD_PIDS=()
 PREEMPTED=0
 _forward_term() {
   PREEMPTED=1
-  echo "[$(date -Is)] Caught SIGTERM/SIGINT; forwarding SIGTERM to torchrun (pid=${CHILD_PID:-none}) for emergency atomic checkpoint..." | tee -a "${RUN_LOG:-/dev/null}"
-  if [[ -n "${CHILD_PID}" ]] && kill -0 "${CHILD_PID}" 2>/dev/null; then
-    kill -TERM "${CHILD_PID}" 2>/dev/null || true
-    wait "${CHILD_PID}" 2>/dev/null || true
-  fi
+  local pid pids=(${CHILD_PID} ${CHILD_PIDS[@]+"${CHILD_PIDS[@]}"})
+  echo "[$(date -Is)] Caught SIGTERM/SIGINT; forwarding SIGTERM to the training processes (pids=${pids[*]:-none}) for emergency atomic checkpoints..." | tee -a "${RUN_LOG:-/dev/null}"
+  for pid in ${pids[@]+"${pids[@]}"}; do
+    kill -TERM "${pid}" 2>/dev/null || true
+  done
+  for pid in ${pids[@]+"${pids[@]}"}; do
+    wait "${pid}" 2>/dev/null || true
+  done
   exit 143
 }
 trap _forward_term TERM INT
@@ -113,6 +120,12 @@ RUN_LOG="${LOG_DIR}/${TASK_KEY}_ws${NGPUS}.log"
 echo "========================================================================" | tee -a "${RUN_LOG}"
 echo "[$(date -Is)] Task=${TASK_KEY} | ngpus=${NGPUS} | port=${MASTER_PORT} | git=${GIT_COMMIT}" | tee -a "${RUN_LOG}"
 echo "========================================================================" | tee -a "${RUN_LOG}"
+
+require_eight_gpus() {
+  [[ "${NGPUS}" == "8" ]] && return 0
+  echo "[ERROR] ${TASK_KEY} trains at world size 8; ${NGPUS} GPUs are visible" | tee -a "${RUN_LOG}"
+  exit 1
+}
 
 run_torchrun() {
   "${TORCHRUN_BIN}" \
@@ -132,39 +145,58 @@ run_torchrun() {
   return "${RC}"
 }
 
+# One copy of a single-process command per visible GPU (CUDA_VISIBLE_DEVICES=<g>, no torchrun, WORLD_SIZE unset);
+# SIGTERM reaches every copy through _forward_term. Returns the first nonzero exit code once all copies have exited.
+run_per_gpu() {
+  local g pid r rc=0
+  CHILD_PIDS=()
+  for (( g = 0; g < NGPUS; g++ )); do
+    env -u WORLD_SIZE -u RANK -u LOCAL_RANK CUDA_VISIBLE_DEVICES="${g}" "$@" >> "${RUN_LOG}" 2>&1 &
+    CHILD_PIDS+=("$!")
+  done
+  for pid in "${CHILD_PIDS[@]}"; do
+    wait "${pid}"
+    r=$?
+    [[ "${rc}" == "0" ]] && rc="${r}"
+  done
+  CHILD_PIDS=()
+  if [[ "${PREEMPTED}" == "1" || "${rc}" == "75" || "${rc}" == "143" ]]; then
+    echo "[$(date -Is)] Preempted cleanly (rc=${rc}); atomic checkpoints sealed." | tee -a "${RUN_LOG}"
+    exit "${rc}"
+  fi
+  return "${rc}"
+}
+
 # A worker makes one pass over a lease-based run queue and skips runs whose lease is still fresh, e.g. one held by
 # a preempted sibling. Re-pass until every spec has a receipt; after a pass without progress, wait out the lease
 # staleness window once and retry before concluding that the remaining runs belong to live workers.
+# count_incomplete_queue_runs <queue> <out_dir> [world_size]: specs (of that world size) without runs/<run_id>.json
 count_incomplete_queue_runs() {
-  "${PYTHON_BIN}" - "$1" "$2" <<'PY_COUNT'
+  "${PYTHON_BIN}" - "$1" "$2" "${3:-}" <<'PY_COUNT'
 import json, pathlib, sys
-queue_path, out_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+queue_path, out_dir, world_size = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 specs = json.loads(queue_path.read_text(encoding="utf-8"))["specs"]
+specs = [s for s in specs if not world_size or int(s["world_size"]) == int(world_size)]
 print(sum(1 for spec in specs if not (out_dir / "runs" / f"{spec['run_id']}.json").is_file()))
 PY_COUNT
 }
 
-run_queue_until_drained() {
-  local queue_json="$1" out_dir="$2" phase="$3" bundle_dir="$4"
+# drain_queue <queue> <out_dir> <world_size|""> <runner> [args...]: re-run `<runner> [args...]` (one worker pass)
+# until every spec of that world size has a receipt, as described above.
+drain_queue() {
+  local queue_json="$1" out_dir="$2" world_size="$3"
+  shift 3
   local before after rc waited_for_stale_leases=0
   while :; do
-    before="$(count_incomplete_queue_runs "${queue_json}" "${out_dir}")" || return 1
+    before="$(count_incomplete_queue_runs "${queue_json}" "${out_dir}" "${world_size}")" || return 1
     if [[ "${before}" == "0" ]]; then
       echo "[$(date -Is)] [${TASK_KEY}] Queue drained: every spec has a receipt." | tee -a "${RUN_LOG}"
       return 0
     fi
-    run_torchrun \
-      "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
-      run-worker \
-      --queue-json "${queue_json}" \
-      --out-dir "${out_dir}" \
-      --bundle-dir "${bundle_dir}" \
-      --allow-phase "${phase}" \
-      --repo-root "${CODE_ROOT}" \
-      --checkpoint-interval-sec 240
+    "$@"
     rc=$?
     [[ "${rc}" != "0" ]] && return "${rc}"
-    after="$(count_incomplete_queue_runs "${queue_json}" "${out_dir}")" || return 1
+    after="$(count_incomplete_queue_runs "${queue_json}" "${out_dir}" "${world_size}")" || return 1
     if (( after < before )); then
       waited_for_stale_leases=0
       continue
@@ -178,6 +210,20 @@ run_queue_until_drained() {
     sleep 960 &
     wait $!
   done
+}
+
+# run_queue_until_drained <queue> <out_dir> <phase> <bundle_dir> [run-worker options]: the demand/supply run-worker
+run_queue_until_drained() {
+  drain_queue "$1" "$2" "" run_torchrun \
+    "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
+    run-worker \
+    --queue-json "$1" \
+    --out-dir "$2" \
+    --bundle-dir "$4" \
+    --allow-phase "$3" \
+    --repo-root "${CODE_ROOT}" \
+    --checkpoint-interval-sec 240 \
+    "${@:5}"
 }
 
 resolve_demand_bundle_dir() {
@@ -235,10 +281,7 @@ case "${TASK_KEY}" in
       supply_cal_b) CONFIG_ID="config_b_engram2x_mlm15" ;;
     esac
     SCALE_ID="8m"
-    if [[ "${NGPUS}" != "8" ]]; then
-      echo "[ERROR] The supply calibration trains at world size 8; ${NGPUS} GPUs are visible" | tee -a "${RUN_LOG}"
-      exit 1
-    fi
+    require_eight_gpus
     RAND_OUT="${PROSP_ROOT}/supply_data_collapse/random_supply_calibration/${SCALE_ID}/${CONFIG_ID}"
     mkdir -p "${RAND_OUT}"
     # The architecture this config trains, from the solver its one model constructor calls
@@ -276,10 +319,7 @@ PY
   supply_collapse_*)
     # Config B's natural-data runs of the supply-collapse measurement (M = 1024, the design of Config A's reference
     # runs), shared by several workers through the queue's leases; open phase `measurement`, world size 8.
-    if [[ "${NGPUS}" != "8" ]]; then
-      echo "[ERROR] The supply-collapse runs train at world size 8; ${NGPUS} GPUs are visible" | tee -a "${RUN_LOG}"
-      exit 1
-    fi
+    require_eight_gpus
     BUNDLE_DIR="$(resolve_demand_bundle_dir)"
     if [[ -z "${BUNDLE_DIR}" ]]; then
       echo "[ERROR] Missing fixed_d64m demand bundle_manifest.json under ${INPUTS_ROOT}" | tee -a "${RUN_LOG}"
@@ -287,6 +327,60 @@ PY
     fi
     SUPPLY_OUT="${PROSP_ROOT}/supply_data_collapse"
     run_queue_until_drained "${SUPPLY_OUT}/supply_collapse_queue.json" "${SUPPLY_OUT}" measurement "${BUNDLE_DIR}"
+    exit $?
+    ;;
+
+  capacity_knee_*)
+    # Three-objective capacity-knee sweep. One queue and one output directory serve two lanes and a worker leases
+    # only specs of its own world size: capacity_knee_small runs the single-GPU lane as one process per GPU, every
+    # other key the 8-GPU lane under torchrun.
+    KNEE_PY="${CODE_ROOT}/scripts/prospective_validation/run_three_objective_capacity_knee.py"
+    KNEE_OUT="${PROSP_ROOT}/three_objective_capacity_knee"
+    KNEE_QUEUE="${KNEE_OUT}/three_objective_capacity_knee_queue.json"
+    KNEE_ARGS=(run-worker --queue-json "${KNEE_QUEUE}" --out-dir "${KNEE_OUT}"
+      --bundle-dir "${INPUTS_ROOT}/three_objective_capacity_knee_bundle" --checkpoint-interval-sec 240)
+    if [[ "${TASK_KEY}" == capacity_knee_small ]]; then
+      drain_queue "${KNEE_QUEUE}" "${KNEE_OUT}" 1 run_per_gpu "${PYTHON_BIN}" "${KNEE_PY}" "${KNEE_ARGS[@]}"
+    else
+      require_eight_gpus
+      drain_queue "${KNEE_QUEUE}" "${KNEE_OUT}" 8 run_torchrun "${KNEE_PY}" "${KNEE_ARGS[@]}"
+    fi
+    exit $?
+    ;;
+
+  demand_common_core_eval)
+    # Inference only: the registered demand-matrix runs whose final weights are kept on this storage, scored on the
+    # common-core holdout. Each output directory lists them in common_core_holdout_run_ids.txt, so the earlier-state
+    # checkpoints of runs that finished on another cluster are never read.
+    BUNDLE_DIR="$(resolve_demand_bundle_dir)"
+    [[ -n "${BUNDLE_DIR}" ]] || { echo "[ERROR] Missing fixed_d64m demand bundle under ${INPUTS_ROOT}" | tee -a "${RUN_LOG}"; exit 1; }
+    for DEMAND_OUT in "${PROSP_ROOT}/demand_diversity_matrix" "${PROSP_ROOT}/exp1_demand"; do
+      mapfile -t RUN_IDS < "${DEMAND_OUT}/common_core_holdout_run_ids.txt" || exit 1
+      RUN_ID_ARGS=()
+      for RUN_ID in "${RUN_IDS[@]}"; do RUN_ID_ARGS+=(--run-id "${RUN_ID}"); done
+      run_torchrun "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
+        evaluate-common-core-holdout --out-dir "${DEMAND_OUT}" --bundle-dir "${BUNDLE_DIR}" "${RUN_ID_ARGS[@]}" || exit $?
+    done
+    exit 0
+    ;;
+
+  demand_retrain_*)
+    # Retraining, with weights kept and the common-core holdout scored after each run, of the demand-matrix runs
+    # whose final weights are not kept: blind runs before the missing calibration runs, the 125m tier last, into
+    # their own output directory. Registered receipts of the same run ids, where they exist, record the deviation.
+    require_eight_gpus
+    BUNDLE_DIR="$(resolve_demand_bundle_dir)"
+    [[ -n "${BUNDLE_DIR}" ]] || { echo "[ERROR] Missing fixed_d64m demand bundle under ${INPUTS_ROOT}" | tee -a "${RUN_LOG}"; exit 1; }
+    RETRAIN_OUT="${PROSP_ROOT}/demand_diversity_matrix_retraining"
+    RETRAIN_ARGS=(--common-core-m 512 --registered-runs-dir "${RETRAIN_OUT}/registered_runs")
+    for QUEUE_PHASE in blind_to50m:blind calibration_to50m:calibration blind_125m:blind calibration_125m:calibration; do
+      run_queue_until_drained "${RETRAIN_OUT}/queues/demand_retrain_${QUEUE_PHASE%%:*}_queue.json" "${RETRAIN_OUT}" \
+        "${QUEUE_PHASE##*:}" "${BUNDLE_DIR}" "${RETRAIN_ARGS[@]}" || exit $?
+    done
+    # Score any finished run whose common-core receipt is missing (the drain loop counts run receipts only)
+    run_torchrun "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
+      evaluate-common-core-holdout --out-dir "${RETRAIN_OUT}" --bundle-dir "${BUNDLE_DIR}" \
+      --registered-runs-dir "${RETRAIN_OUT}/registered_runs"
     exit $?
     ;;
 

@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Xirang 8xA100 worker for the blind runs of one pre-registered experiment.
 #
-#   run_xirang_blind_worker.sh <demand|supply> <worker>
+#   run_xirang_blind_worker.sh demand <worker>
 #
-# Several workers (one job each, distinct <worker> names) share one queue on the shared storage:
-#   prospective_validation/demand_diversity_matrix/demand_blind_queue.json (+ .sha256)   for demand
-#   prospective_validation/supply_data_collapse/supply_blind_queue.json (+ .sha256)      for supply
+# Several workers (one job each, distinct <worker> names) share one queue on the shared storage,
+#   prospective_validation/demand_diversity_matrix/demand_blind_queue.json (+ .sha256),
 # built by `queue-<experiment>-blind` from the committed frozen predictions. The code bundle
 # _bundles/infosd_<experiment>_blind.tar is a `git archive` of the commit that froze them, so it ships the frozen
 # file; `run-worker --allow-phase blind` refuses every spec unless that file hashes to the queue's
@@ -27,7 +26,7 @@
 # INFOSD_HUB_TOKEN in the environment; neither is stored in the repository.
 set -euo pipefail
 
-USAGE="Usage: run_xirang_blind_worker.sh <demand|supply> <worker>"
+USAGE="Usage: run_xirang_blind_worker.sh demand <worker>"
 EXPERIMENT="${1:?${USAGE}}"
 WORKER="${2:?${USAGE}}"
 : "${INFOSD_HUB_URL:?INFOSD_HUB_URL must be set by the job start command}"
@@ -36,7 +35,6 @@ WORKER="${2:?${USAGE}}"
 
 case "${EXPERIMENT}" in
   demand) SHARE="prospective_validation/demand_diversity_matrix" ;;
-  supply) SHARE="prospective_validation/supply_data_collapse" ;;
   *) echo "[ERROR] ${USAGE}" >&2; exit 2 ;;
 esac
 QUEUE_REL="${SHARE}/${EXPERIMENT}_blind_queue.json"
