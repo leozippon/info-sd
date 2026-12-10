@@ -33,7 +33,8 @@ Subcommands (legacy `build-exp1-bundles` / `queue-exp1-stage1` aliases remain ac
 
   Prequential Estimator Suite (the single pass beside one pass per disjoint mask group and a block ladder of
   prefixes trained to their calibrated optimum; validated on a random pool and on planted families; no gate):
-    - queue-prequential-estimator-suite       (--stage controls: small corpora, minutes per run;
+    - queue-prequential-estimator-suite       (--stage controls: small corpora, minutes per run on GPUs;
+                                               --stage cpu_controls: synthetic corpora for one CPU process;
                                                --stage application: the ladder on every M tier of the design)
     - run-prequential-estimator-suite-worker  (torchrun DDP at the design's world size; a receipt per run under
                                                runs/, a step log per online run under step_logs/; a run restarts
@@ -99,6 +100,7 @@ from src.infosd.prospective_validation.prequential_demand_probe import (  # noqa
 )
 from src.infosd.prospective_validation.prequential_estimator_suite import (  # noqa: E402
     PROBE_BLOCK_HORIZON_EPOCHS,
+    PROBE_CONTROL_SCALES,
     PROBE_PILOT_M,
     analyze_prequential_suite,
     build_prequential_suite_queue,
@@ -474,7 +476,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Queue the controls or the application of the prequential estimators beside the single pass.",
     )
     p_sq.add_argument("--queue-json", type=Path, required=True)
-    p_sq.add_argument("--stage", choices=("controls", "application"), required=True)
+    p_sq.add_argument("--stage", choices=(*PROBE_CONTROL_SCALES, "application"), required=True)
     p_sq.add_argument("--frozen-demand-json", type=Path, default=None, help="Source of the demand design (read only).")
     p_sq.add_argument(
         "--large-size-m",
@@ -496,7 +498,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p_sw.add_argument("--queue-json", type=Path, required=True)
     p_sw.add_argument("--out-dir", type=Path, required=True)
-    p_sw.add_argument("--bundle-dir", type=Path, default=None, help="Fixed-D bundle; needed unless every corpus is planted.")
+    p_sw.add_argument("--bundle-dir", type=Path, default=None, help="Fixed-D bundle; needed by every stage but cpu_controls.")
     p_sw.add_argument("--max-runs", type=int, default=None)
     p_sw.add_argument("--device", type=str, default=None)
 

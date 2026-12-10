@@ -97,13 +97,9 @@ CORPUS_PLANTED_FAMILIES: str = "planted_families"
 PROBE_CORPUS_SEED: int = 20261209
 PROBE_RESERVED_RESIDUES: int = 2_000_000
 PROBE_LADDER_MIN_RESIDUES: int = 16_000
-# Synthetic corpora: sequences in each held-out set, and the families the unseen folds of a planted corpus have
-PROBE_SYNTHETIC_EVAL_SEQUENCES: int = 2048
-PROBE_SYNTHETIC_FOLD_FAMILIES: int = 64
-PROBE_PLANTED_M: tuple[int, ...] = (16, 64, 256)
-PROBE_PLANTED_SEQUENCES_PER_FAMILY: int = 256
-PROBE_PLANTED_LENGTH: int = 64
-PROBE_PLANTED_CONCENTRATION: float = 0.3
+# Planted profiles are draws from a symmetric Dirichlet of this concentration: the commonest residue of a position
+# then has about half the mass, which lets a model recognize a family from the residues it sees
+PROBE_PLANTED_CONCENTRATION: float = 0.1
 
 # Every residue of a sequence is hidden in exactly one of this many forward passes
 PROBE_MASK_GROUPS: int = 7
@@ -128,11 +124,37 @@ PROBE_BLOCK_PATIENCE_EVALUATIONS: int = 4
 PROBE_BLOCK_MIN_PATIENCE_STEPS: int = 300
 PROBE_BLOCK_MIN_IMPROVEMENT: float = 0.001
 
-# Queues. Controls run on small corpora with one model size; the natural control is a prefix of the pilot tier
+# Queues. The pilot tier's ladder runs first and its foot is the natural control
 PROBE_PILOT_M: int = 1024
-PROBE_CONTROL_RESIDUES: int = 2_048_000
-PROBE_CONTROL_SIZE: str = "8m"
-PROBE_CONTROL_SECOND_SIZE: str = "50m"
+# The two control stages. `controls` runs under the design's world size on GPUs and compares learners on the first
+# residues of the pilot tier; `cpu_controls` runs in one process on corpora small enough for a CPU, where the
+# middle planted corpus takes the natural control's place and lends the random pool its lengths and frequencies.
+# Per stage: the two model sizes, the per-rank batch of block runs (None for the design's), the smallest rung,
+# the planted corpora, and the residues of the random pool and of the natural control
+PROBE_CONTROL_SCALES: dict[str, dict[str, Any]] = {
+    "controls": {
+        "world_size": None,
+        "sizes": ("8m", "50m"),
+        "batch_size": None,
+        "ladder_min_residues": PROBE_LADDER_MIN_RESIDUES,
+        "planted_m": (16, 64, 256),
+        "planted": {"sequences_per_family": 256, "length": 64, "reserved_sequences": 2048, "held_out_sequences": 2048, "unseen_fold_families": 64},
+        "pool_residues": 2_048_000,
+        "pool_reserved_residues": PROBE_RESERVED_RESIDUES,
+        "natural_control": True,
+    },
+    "cpu_controls": {
+        "world_size": 1,
+        "sizes": ("1m", "4m"),
+        "batch_size": 16,
+        "ladder_min_residues": 1024,
+        "planted_m": (4, 16, 64),
+        "planted": {"sequences_per_family": 128, "length": 32, "reserved_sequences": 2048, "held_out_sequences": 512, "unseen_fold_families": 16},
+        "pool_residues": 65_536,
+        "pool_reserved_residues": 65_536,
+        "natural_control": False,
+    },
+}
 PROBE_CONTROL_LR_SCALES: tuple[float, ...] = (0.5, 2.0)
 # Per-rank batch sizes of the single pass across which its estimate is compared, and that of the other online controls
 PROBE_CONTROL_BATCHES: tuple[int, ...] = (64, 16, 4, 1)
@@ -196,14 +218,14 @@ def stream_prefix(stream: PackedSequenceStore, residues: int | None) -> PackedSe
     return _head(stream, max(1, int(np.searchsorted(stream.offsets[1:], int(residues), side="right"))))
 
 
-def probe_ladder(top_residues: int) -> list[int]:
-    """Prefix sizes of a ladder in residues: `PROBE_LADDER_MIN_RESIDUES` doubled while the next rung stays at least
-    half again below the top, then the top. The lower rungs are the same sizes on every stream."""
-    rungs = [PROBE_LADDER_MIN_RESIDUES]
+def probe_ladder(top_residues: int, smallest: int = PROBE_LADDER_MIN_RESIDUES) -> list[int]:
+    """Prefix sizes of a ladder in residues: `smallest` doubled while the next rung stays at least half again
+    below the top, then the top. The lower rungs are the same sizes on every stream."""
+    rungs = [int(smallest)]
     while rungs[-1] * 2 * 1.5 <= int(top_residues):
         rungs.append(rungs[-1] * 2)
     if rungs[-1] * 1.5 > int(top_residues):
-        raise ValueError(f"A ladder needs a top of at least {int(PROBE_LADDER_MIN_RESIDUES * 1.5)} residues, got {top_residues}")
+        raise ValueError(f"A ladder from {smallest} residues needs a top of at least {int(smallest * 1.5)}, got {top_residues}")
     return [*rungs, int(top_residues)]
 
 
@@ -237,37 +259,39 @@ def load_probe_corpus(corpus: Mapping[str, Any], bundle: ProspectiveNaturalBundl
     """Build a corpus from its descriptor; the same descriptor gives the same corpus everywhere.
 
     `natural`: tier `m_superfamilies` of the bundle, its training sequences in a seeded random order, the last
-    `reserved_residues` of it reserved. `random_unigram`: sequences with that tier's lengths whose residues are
-    independent draws from its residue frequencies, so nothing beyond the frequencies can be learned.
-    `planted_families`: `m_superfamilies` families of one length, each an independent profile per position drawn
-    from a symmetric Dirichlet; unseen homologs are new sequences of those families, unseen folds new families.
+    `reserved_residues` of it reserved. `planted_families`: `m_superfamilies` families of one length, each an
+    independent profile per position drawn from a symmetric Dirichlet; unseen homologs are new sequences of those
+    families, unseen folds new families. `random_unigram`: sequences with the lengths of the stream of the corpus
+    `like`, whose residues are independent draws from that stream's residue frequencies, so nothing beyond the
+    frequencies can be learned.
     """
-    kind, m_val = str(corpus["kind"]), int(corpus["m_superfamilies"])
+    kind = str(corpus["kind"])
     rng = np.random.default_rng(int(corpus["seed"]))
     if kind == CORPUS_PLANTED_FAMILIES:
-        length, n_reserved = int(corpus["length"]), int(corpus["reserved_sequences"])
+        m_val, length, n_reserved = int(corpus["m_superfamilies"]), int(corpus["length"]), int(corpus["reserved_sequences"])
         concentration = np.full(VOCAB_AA, float(corpus["concentration"]))
         profiles = rng.dirichlet(concentration, size=(m_val, length))
         family = rng.permutation(np.arange(m_val * int(corpus["sequences_per_family"]) + n_reserved) % m_val)
         tokens = _sample_profiles(rng, profiles, family)
-        fold_profiles = rng.dirichlet(concentration, size=(PROBE_SYNTHETIC_FOLD_FAMILIES, length))
-        held_out = np.arange(PROBE_SYNTHETIC_EVAL_SEQUENCES)
+        fold_profiles = rng.dirichlet(concentration, size=(int(corpus["unseen_fold_families"]), length))
+        held_out = np.arange(int(corpus["held_out_sequences"]))
         stream = _pack_rows(tokens[:-n_reserved])
         return ProbeCorpus(
             stream=stream,
             reserved=_pack_rows(tokens[-n_reserved:]),
             unseen_homolog=_pack_rows(_sample_profiles(rng, profiles, held_out % m_val)),
-            unseen_fold=_pack_rows(_sample_profiles(rng, fold_profiles, held_out % PROBE_SYNTHETIC_FOLD_FAMILIES)),
+            unseen_fold=_pack_rows(_sample_profiles(rng, fold_profiles, held_out % fold_profiles.shape[0])),
             unigram_entropy_bits=_unigram_entropy_bits(stream),
             stream_family=family[:-n_reserved],
             reserved_family=family[-n_reserved:],
             profiles=profiles,
         )
-    if bundle is None:
-        raise ValueError(f"A {kind!r} corpus needs the natural bundle")
-    stores = bundle.load_tier_stores(m_val)
-    base = stores["train"]
     if kind == CORPUS_NATURAL:
+        if bundle is None:
+            raise ValueError("A natural corpus needs the natural bundle")
+        m_val = int(corpus["m_superfamilies"])
+        stores = bundle.load_tier_stores(m_val)
+        base = stores["train"]
         order = rng.permutation(base.n_sequences)
         from_end = np.cumsum(base.lengths[order][::-1].astype(np.int64))
         n_reserved = int(np.searchsorted(from_end, int(corpus["reserved_residues"]), side="left")) + 1
@@ -282,6 +306,7 @@ def load_probe_corpus(corpus: Mapping[str, Any], bundle: ProspectiveNaturalBundl
             unigram_entropy_bits=_unigram_entropy_bits(stream),
         )
     if kind == CORPUS_RANDOM_UNIGRAM:
+        base = load_probe_corpus(corpus["like"], bundle).stream
         frequencies = np.bincount(base.tokens_flat, minlength=VOCAB_AA).astype(np.float64)
         frequencies /= frequencies.sum()
         mean_length = float(base.lengths.mean())
@@ -297,8 +322,8 @@ def load_probe_corpus(corpus: Mapping[str, Any], bundle: ProspectiveNaturalBundl
         return ProbeCorpus(
             stream=stream,
             reserved=pool(int(math.ceil(int(corpus["reserved_residues"]) / mean_length))),
-            unseen_homolog=pool(PROBE_SYNTHETIC_EVAL_SEQUENCES),
-            unseen_fold=pool(PROBE_SYNTHETIC_EVAL_SEQUENCES),
+            unseen_homolog=pool(int(corpus["held_out_sequences"])),
+            unseen_fold=pool(int(corpus["held_out_sequences"])),
             unigram_entropy_bits=_unigram_entropy_bits(stream),
         )
     raise ValueError(f"Unknown corpus kind {kind!r}")
@@ -702,7 +727,7 @@ def run_prequential_suite_worker(
     heartbeat_interval_sec: float = 30.0,
 ) -> dict[str, Any]:
     """Claim and execute the pending runs of a suite queue (`build_prequential_suite_queue`). The bundle is needed
-    for natural corpora and for the random pool, which copies a tier's lengths and residue frequencies."""
+    for natural corpora and for a random pool modelled on one."""
     queue, ctx = _queue_and_context(queue_json, PREQUENTIAL_SUITE_QUEUE_SCHEMA, device)
     out_root = Path(out_dir).resolve()
     bundle = ProspectiveNaturalBundle(bundle_dir) if bundle_dir is not None else None
@@ -740,6 +765,17 @@ def _natural_corpus(m_superfamilies: int) -> dict[str, Any]:
     return {"kind": CORPUS_NATURAL, "m_superfamilies": int(m_superfamilies), "reserved_residues": PROBE_RESERVED_RESIDUES, "seed": PROBE_CORPUS_SEED}
 
 
+def _corpus_m(corpus: Mapping[str, Any]) -> int:
+    """Superfamilies of a corpus; of the corpus it is modelled on for a random pool."""
+    return int((corpus["like"] if corpus["kind"] == CORPUS_RANDOM_UNIGRAM else corpus)["m_superfamilies"])
+
+
+def _corpus_tag(corpus: Mapping[str, Any]) -> str:
+    if corpus["kind"] == CORPUS_RANDOM_UNIGRAM:
+        return f"random_like_{_corpus_tag(corpus['like'])}"
+    return f"{'m' if corpus['kind'] == CORPUS_NATURAL else 'planted_m'}{_corpus_m(corpus)}"
+
+
 def _suite_run(
     design: Mapping[str, Any],
     estimator: str,
@@ -763,12 +799,10 @@ def _suite_run(
     if batch_size is not None:
         fields["batch_size"] = int(batch_size)
     seed = int(min(design["seeds_by_tier"][scale]))
-    m_val = int(corpus["m_superfamilies"])
-    corpus_tag = {CORPUS_NATURAL: f"m{m_val}", CORPUS_RANDOM_UNIGRAM: f"random_like_m{m_val}", CORPUS_PLANTED_FAMILIES: f"planted_m{m_val}"}[corpus["kind"]]
     parts = [
         "prequential",
         estimator if mask_passes == 1 else f"{estimator}_{mask_passes}pass",
-        corpus_tag,
+        _corpus_tag(corpus),
         "all" if prefix_residues is None else f"n{int(prefix_residues)}",
         scale,
         *([f"batch{int(batch_size)}"] if batch_size is not None else []),
@@ -787,7 +821,7 @@ def _suite_run(
             run_id="_".join(parts),
             experiment=EXPERIMENT_PREQUENTIAL_PROBE,
             phase=PHASE_MEASUREMENT,
-            m_superfamilies=m_val,
+            m_superfamilies=_corpus_m(corpus),
             seed=seed,
             **fields,
         ),
@@ -805,12 +839,12 @@ def build_prequential_suite_queue(
     """Queue one stage of the suite, with the demand design's training settings and first seed (the committed
     demand predictions are read, not modified).
 
-    `controls`, on small corpora with `PROBE_CONTROL_SIZE`:
+    `controls` and `cpu_controls` (`PROBE_CONTROL_SCALES`), with the stage's first model size unless said:
     - a random pool: the block ladder over a long horizon, the single pass and the disjoint-mask passes;
-    - planted families for every `PROBE_PLANTED_M`: the block ladder, the single pass, the disjoint-mask passes;
-    - the first `PROBE_CONTROL_RESIDUES` residues of the pilot tier: the block ladder with two model sizes and at
-      the learning rates of `PROBE_CONTROL_LR_SCALES`, the single pass at the batch sizes of
-      `PROBE_CONTROL_BATCHES`, and the disjoint-mask passes at two of them.
+    - planted families at three family counts: the block ladder, the single pass, the disjoint-mask passes;
+    - learners compared on one corpus, the first residues of the pilot tier or the middle planted corpus: the
+      block ladder with both model sizes and at the learning rates of `PROBE_CONTROL_LR_SCALES`, the single pass
+      at the batch sizes of `PROBE_CONTROL_BATCHES`, and the disjoint-mask passes at two of them.
     `application`: the block ladder on every M tier of the demand design up to the whole stream, with the model
     sizes of `PROBE_LADDER_SIZES` per rung and `PROBE_LARGE_SIZE` added on the top two rungs of
     `large_size_m_tiers`, then the disjoint-mask passes over every whole stream. The pilot tier comes first; its
@@ -820,53 +854,66 @@ def build_prequential_suite_queue(
     demand_path = Path(frozen_demand_json) if frozen_demand_json is not None else CODE_ROOT / FROZEN_DEMAND_REL_PATH
     demand = _require_schema(json.loads(demand_path.read_text(encoding="utf-8")), demand_path, FROZEN_DEMAND_PREDICTION_SCHEMA)
     design = demand["blind_design"]
-    runs: list[PrequentialRun] = []
+    queued: dict[str, PrequentialRun] = {}
+    world_size = int(design["canonical_world_size"])
 
-    def ladder(corpus: Mapping[str, Any], top: int, sizes: Callable[[int], Sequence[str]], *, top_is_stream: bool, **learner: Any) -> None:
-        rungs = probe_ladder(top)
+    def add(run: PrequentialRun) -> None:
+        # A control that is also part of another control is queued once
+        if queued.setdefault(run.run_id, run).to_dict() != run.to_dict():
+            raise RuntimeError(f"Two different suite runs share the id {run.run_id!r}")
+
+    def ladder(
+        corpus: Mapping[str, Any], top: int, sizes: Callable[[int], Sequence[str]], *, top_is_stream: bool, smallest: int = PROBE_LADDER_MIN_RESIDUES, **learner: Any
+    ) -> None:
+        rungs = probe_ladder(top, smallest)
         for n_res in rungs:
             prefix = None if top_is_stream and n_res == rungs[-1] else n_res
-            runs.extend(
-                _suite_run(design, ESTIMATOR_BLOCK, corpus, scale, prefix_residues=prefix, **{"horizon_epochs": int(horizon_epochs), **learner})
-                for scale in sizes(n_res)
-            )
+            for scale in sizes(n_res):
+                add(_suite_run(design, ESTIMATOR_BLOCK, corpus, scale, prefix_residues=prefix, **{"horizon_epochs": int(horizon_epochs), **learner}))
 
     def online(corpus: Mapping[str, Any], scale: str, prefix: int | None, **kw: Any) -> None:
-        runs.append(_suite_run(design, ESTIMATOR_ONLINE, corpus, scale, prefix_residues=prefix, **kw))
+        add(_suite_run(design, ESTIMATOR_ONLINE, corpus, scale, prefix_residues=prefix, **kw))
 
-    small = PROBE_CONTROL_SIZE
-    if stage == "controls":
-        random_pool = {
+    if stage in PROBE_CONTROL_SCALES:
+        preset = PROBE_CONTROL_SCALES[stage]
+        world_size = int(preset["world_size"] or world_size)
+        small, second = preset["sizes"]
+        block: dict[str, Any] = {"smallest": preset["ladder_min_residues"], "batch_size": preset["batch_size"]}
+        planted = [
+            {"kind": CORPUS_PLANTED_FAMILIES, "m_superfamilies": m_syn, **preset["planted"], "concentration": PROBE_PLANTED_CONCENTRATION, "seed": PROBE_CORPUS_SEED}
+            for m_syn in preset["planted_m"]
+        ]
+        residues = {c["m_superfamilies"]: c["m_superfamilies"] * c["sequences_per_family"] * c["length"] for c in planted}
+        middle = planted[len(planted) // 2]
+        # The corpus the learners are compared on, the residues of it they see, and whether that is all of it
+        subject, subject_top, whole = (
+            (_natural_corpus(PROBE_PILOT_M), preset["pool_residues"], False)
+            if preset["natural_control"]
+            else (middle, residues[middle["m_superfamilies"]], True)
+        )
+        pool = {
             "kind": CORPUS_RANDOM_UNIGRAM,
-            "m_superfamilies": COMMON_CORE_M,
-            "stream_residues": PROBE_CONTROL_RESIDUES,
-            "reserved_residues": PROBE_RESERVED_RESIDUES,
+            "like": _natural_corpus(COMMON_CORE_M) if preset["natural_control"] else middle,
+            "stream_residues": preset["pool_residues"],
+            "reserved_residues": preset["pool_reserved_residues"],
+            "held_out_sequences": preset["planted"]["held_out_sequences"],
             "seed": PROBE_CORPUS_SEED,
         }
-        ladder(random_pool, PROBE_CONTROL_RESIDUES, lambda _n: (small,), top_is_stream=False, horizon_epochs=PROBE_CONTROL_OVERTRAINED_EPOCHS)
+        ladder(pool, preset["pool_residues"], lambda _n: (small,), top_is_stream=False, **{**block, "horizon_epochs": PROBE_CONTROL_OVERTRAINED_EPOCHS})
         for passes in (1, PROBE_MASK_GROUPS):
-            online(random_pool, small, PROBE_CONTROL_RESIDUES, mask_passes=passes, batch_size=PROBE_CONTROL_ONLINE_BATCH)
-        for m_syn in PROBE_PLANTED_M:
-            planted = {
-                "kind": CORPUS_PLANTED_FAMILIES,
-                "m_superfamilies": m_syn,
-                "sequences_per_family": PROBE_PLANTED_SEQUENCES_PER_FAMILY,
-                "reserved_sequences": PROBE_SYNTHETIC_EVAL_SEQUENCES,
-                "length": PROBE_PLANTED_LENGTH,
-                "concentration": PROBE_PLANTED_CONCENTRATION,
-                "seed": PROBE_CORPUS_SEED,
-            }
-            ladder(planted, m_syn * PROBE_PLANTED_SEQUENCES_PER_FAMILY * PROBE_PLANTED_LENGTH, lambda _n: (small,), top_is_stream=True)
+            online(pool, small, preset["pool_residues"], mask_passes=passes, batch_size=PROBE_CONTROL_ONLINE_BATCH)
+        for corpus in planted:
+            ladder(corpus, residues[corpus["m_superfamilies"]], lambda _n: (small,), top_is_stream=True, **block)
             for passes in (1, PROBE_MASK_GROUPS):
-                online(planted, small, None, mask_passes=passes, batch_size=PROBE_CONTROL_ONLINE_BATCH)
-        natural = _natural_corpus(PROBE_PILOT_M)
-        ladder(natural, PROBE_CONTROL_RESIDUES, lambda _n: (small, PROBE_CONTROL_SECOND_SIZE), top_is_stream=False)
+                online(corpus, small, None, mask_passes=passes, batch_size=PROBE_CONTROL_ONLINE_BATCH)
+        subject_prefix = None if whole else subject_top
+        ladder(subject, subject_top, lambda _n: (small, second), top_is_stream=whole, **block)
         for lr_scale in PROBE_CONTROL_LR_SCALES:
-            ladder(natural, PROBE_CONTROL_RESIDUES, lambda _n: (small,), top_is_stream=False, lr_scale=lr_scale)
+            ladder(subject, subject_top, lambda _n: (small,), top_is_stream=whole, lr_scale=lr_scale, **block)
         for batch in PROBE_CONTROL_BATCHES:
-            online(natural, small, PROBE_CONTROL_RESIDUES, batch_size=batch)
+            online(subject, small, subject_prefix, batch_size=batch)
         for batch in (PROBE_CONTROL_BATCHES[0], PROBE_CONTROL_ONLINE_BATCH):
-            online(natural, small, PROBE_CONTROL_RESIDUES, mask_passes=PROBE_MASK_GROUPS, batch_size=batch)
+            online(subject, small, subject_prefix, mask_passes=PROBE_MASK_GROUPS, batch_size=batch)
     elif stage == "application":
         m_tiers = sorted({int(m) for m in (*demand["calibration_m_tiers"], *design["m_tiers"])}, key=lambda m: (m != PROBE_PILOT_M, m))
         stream_residues = int(design["global"]["target_d_tokens"]) - PROBE_RESERVED_RESIDUES
@@ -882,17 +929,15 @@ def build_prequential_suite_queue(
         for m_val in m_tiers:
             online(_natural_corpus(m_val), PROBE_STREAM_SIZE, None, mask_passes=PROBE_MASK_GROUPS)
     else:
-        raise ValueError(f"Unknown stage {stage!r}; expected 'controls' or 'application'")
-    if len({run.run_id for run in runs}) != len(runs):
-        raise RuntimeError("Suite run ids are not unique")
+        raise ValueError(f"Unknown stage {stage!r}; expected one of {[*PROBE_CONTROL_SCALES, 'application']}")
     payload = {
         "schema": PREQUENTIAL_SUITE_QUEUE_SCHEMA,
         "experiment": EXPERIMENT_PREQUENTIAL_PROBE,
         "stage": stage,
         "created_at_utc": _now_utc(),
-        "world_size": int(design["canonical_world_size"]),
-        "n_runs": len(runs),
-        "runs": [run.to_dict() for run in runs],
+        "world_size": world_size,
+        "n_runs": len(queued),
+        "runs": [run.to_dict() for run in queued.values()],
     }
     atomic_write_canonical_infosd_json(Path(queue_json).resolve(), payload)
     return payload
@@ -1122,12 +1167,9 @@ def _planted_reference(corpus: Mapping[str, Any], rung_sequences: Sequence[int])
 
 
 def _corpus_label(corpus: Mapping[str, Any]) -> str:
-    kind, m_val = corpus["kind"], int(corpus["m_superfamilies"])
-    return {
-        CORPUS_NATURAL: f"natural, M = {m_val}",
-        CORPUS_RANDOM_UNIGRAM: f"random pool with the lengths and residue frequencies of M = {m_val}",
-        CORPUS_PLANTED_FAMILIES: f"{m_val} planted families",
-    }[kind]
+    if corpus["kind"] == CORPUS_RANDOM_UNIGRAM:
+        return f"random pool with the lengths and residue frequencies of ({_corpus_label(corpus['like'])})"
+    return f"natural, M = {_corpus_m(corpus)}" if corpus["kind"] == CORPUS_NATURAL else f"{_corpus_m(corpus)} planted families"
 
 
 def _log_slope(x: Sequence[float], y: Sequence[float]) -> float | None:
@@ -1176,7 +1218,7 @@ def analyze_prequential_suite(
     corpora: list[dict[str, Any]] = []
     reading: list[str] = []
     natural: dict[int, list[dict[str, Any]]] = {}
-    for key in sorted(by_corpus, key=lambda k: (json.loads(k)["kind"], json.loads(k)["m_superfamilies"])):
+    for key in sorted(by_corpus, key=lambda k: (json.loads(k)["kind"], _corpus_m(json.loads(k)))):
         corpus, runs = json.loads(key), by_corpus[key]
         h_ref = float(runs[0]["unigram_entropy_bits"])
         block = [r for r in runs if r["run"]["estimator"] == ESTIMATOR_BLOCK]
@@ -1368,6 +1410,7 @@ __all__ = [
     "PREQUENTIAL_SUITE_QUEUE_SCHEMA",
     "PREQUENTIAL_SUITE_RUN_SCHEMA",
     "PROBE_BLOCK_HORIZON_EPOCHS",
+    "PROBE_CONTROL_SCALES",
     "PROBE_MASK_GROUPS",
     "PROBE_PILOT_M",
     "PrequentialRun",

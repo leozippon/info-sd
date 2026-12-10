@@ -49,10 +49,13 @@ PLANTED = {
     "m_superfamilies": 4,
     "sequences_per_family": 24,
     "reserved_sequences": 24,
+    "held_out_sequences": 24,
+    "unseen_fold_families": 4,
     "length": 24,
     "concentration": 0.3,
     "seed": 3,
 }
+NATURAL = {"kind": CORPUS_NATURAL, "m_superfamilies": 6, "reserved_residues": 1500, "seed": 5}
 
 
 def _spec(run_id: str, m_val: int, batch: int = 8) -> ProspectiveRunSpec:
@@ -78,12 +81,12 @@ def _spec(run_id: str, m_val: int, batch: int = 8) -> ProspectiveRunSpec:
 
 def _block(corpus: dict[str, Any], prefix: int | None, **kw: Any) -> PrequentialRun:
     tag = f"{corpus['kind']}_{'all' if prefix is None else prefix}" + "".join(f"_{k}{v}" for k, v in sorted(kw.items()))
-    return PrequentialRun(ESTIMATOR_BLOCK, corpus, _spec(f"block_{tag}", corpus["m_superfamilies"]), prefix, **{"horizon_epochs": 4, **kw})
+    return PrequentialRun(ESTIMATOR_BLOCK, corpus, _spec(f"block_{tag}", suite._corpus_m(corpus)), prefix, **{"horizon_epochs": 4, **kw})
 
 
 def _online(corpus: dict[str, Any], prefix: int | None, passes: int, batch: int = 4) -> PrequentialRun:
     run_id = f"online_{corpus['kind']}_{passes}pass"
-    return PrequentialRun(ESTIMATOR_ONLINE, corpus, _spec(run_id, corpus["m_superfamilies"], batch), prefix, mask_passes=passes)
+    return PrequentialRun(ESTIMATOR_ONLINE, corpus, _spec(run_id, suite._corpus_m(corpus), batch), prefix, mask_passes=passes)
 
 
 def _write_queue(path: Path, runs: list[PrequentialRun], *, world_size: int = 1) -> Path:
@@ -103,8 +106,6 @@ def _write_queue(path: Path, runs: list[PrequentialRun], *, world_size: int = 1)
 def small_suite(monkeypatch: pytest.MonkeyPatch) -> None:
     """The suite's sample sizes and training lengths at a scale that trains in seconds on a CPU."""
     for name, value in {
-        "PROBE_SYNTHETIC_EVAL_SEQUENCES": 24,
-        "PROBE_SYNTHETIC_FOLD_FAMILIES": 4,
         "PROBE_TRAIN_SAMPLE_SEQUENCES": 16,
         "PROBE_BLOCK_WARMUP_STEPS": 5,
         "PROBE_BLOCK_MIN_EVAL_STEPS": 25,
@@ -115,33 +116,46 @@ def small_suite(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_suite_queues_hold_the_controls_and_the_ladder_of_every_tier(tmp_path: Path) -> None:
-    """The controls cover the random pool, the planted families and the natural control across learners; the
-    application has a ladder up to the whole stream on every M tier of the design, the pilot tier first, with the
-    largest size only where asked; the committed demand predictions are read, not touched."""
-    controls = build_prequential_suite_queue(tmp_path / "controls.json", stage="controls")
-    runs = [PrequentialRun.from_dict(item) for item in controls["runs"]]
-    assert [run.to_dict() for run in runs] == controls["runs"] and controls["world_size"] == 8
-    assert len({run.run_id for run in runs}) == len(runs) == controls["n_runs"]
-    by_kind = {kind: [r for r in runs if r.corpus["kind"] == kind] for kind in (CORPUS_RANDOM_UNIGRAM, CORPUS_PLANTED_FAMILIES, CORPUS_NATURAL)}
-    assert all(by_kind.values())
-    # The random pool's rungs train far longer than the others, to show what their training loss would read
-    horizons = {kind: {r.horizon_epochs for r in kind_runs if r.estimator == ESTIMATOR_BLOCK} for kind, kind_runs in by_kind.items()}
-    assert horizons == {
-        CORPUS_RANDOM_UNIGRAM: {suite.PROBE_CONTROL_OVERTRAINED_EPOCHS},
-        CORPUS_PLANTED_FAMILIES: {suite.PROBE_BLOCK_HORIZON_EPOCHS},
-        CORPUS_NATURAL: {suite.PROBE_BLOCK_HORIZON_EPOCHS},
-    }
-    assert sorted({r.corpus["m_superfamilies"] for r in by_kind[CORPUS_PLANTED_FAMILIES]}) == list(suite.PROBE_PLANTED_M)
-    for kind_runs in by_kind.values():
-        for corpus_key in {json.dumps(r.corpus, sort_keys=True) for r in kind_runs}:
-            same = [r for r in kind_runs if json.dumps(r.corpus, sort_keys=True) == corpus_key]
+    """Both control stages cover the random pool, the planted families and one corpus across learners, the
+    natural pilot tier on GPUs and the middle planted corpus on a CPU; the application has a ladder up to the
+    whole stream on every M tier of the design, the pilot tier first, with the largest size only where asked;
+    the committed demand predictions are read, not touched."""
+    as_key = lambda corpus: json.dumps(corpus, sort_keys=True)  # noqa: E731
+    natural: list[PrequentialRun] = []
+    for stage, world_size in (("controls", 8), ("cpu_controls", 1)):
+        preset = suite.PROBE_CONTROL_SCALES[stage]
+        small, second = preset["sizes"]
+        controls = build_prequential_suite_queue(tmp_path / f"{stage}.json", stage=stage)
+        runs = [PrequentialRun.from_dict(item) for item in controls["runs"]]
+        assert [run.to_dict() for run in runs] == controls["runs"] and controls["world_size"] == world_size
+        assert len({run.run_id for run in runs}) == len(runs) == controls["n_runs"]
+        by_corpus = {key: [r for r in runs if as_key(r.corpus) == key] for key in {as_key(r.corpus) for r in runs}}
+        kinds = sorted(json.loads(key)["kind"] for key in by_corpus)
+        assert kinds == sorted([CORPUS_RANDOM_UNIGRAM, *[CORPUS_PLANTED_FAMILIES] * 3, *[CORPUS_NATURAL] * preset["natural_control"]])
+        for key, same in by_corpus.items():
+            corpus = json.loads(key)
             assert {r.mask_passes for r in same if r.estimator == ESTIMATOR_ONLINE} == {1, PROBE_MASK_GROUPS}
             rungs = sorted({r.prefix_residues for r in same if r.estimator == ESTIMATOR_BLOCK and r.prefix_residues is not None})
-            assert rungs[0] == suite.PROBE_LADDER_MIN_RESIDUES and all(b == 2 * a for a, b in zip(rungs, rungs[1:]))
-    natural = by_kind[CORPUS_NATURAL]
-    assert {r.corpus["m_superfamilies"] for r in natural} == {suite.PROBE_PILOT_M}
-    assert {(r.run_spec.scale_id, r.lr_scale) for r in natural if r.estimator == ESTIMATOR_BLOCK} == {("8m", 1.0), ("50m", 1.0), ("8m", 0.5), ("8m", 2.0)}
-    assert sorted(r.run_spec.batch_size for r in natural if r.estimator == ESTIMATOR_ONLINE and r.mask_passes == 1) == [1, 4, 16, 64]
+            assert rungs[0] == preset["ladder_min_residues"] and all(b == 2 * a for a, b in zip(rungs, rungs[1:]))
+            # The random pool's rungs train far longer than the others, to show what their training loss would read
+            pool = corpus["kind"] == CORPUS_RANDOM_UNIGRAM
+            assert {r.horizon_epochs for r in same if r.estimator == ESTIMATOR_BLOCK} == {
+                suite.PROBE_CONTROL_OVERTRAINED_EPOCHS if pool else suite.PROBE_BLOCK_HORIZON_EPOCHS
+            }
+            if pool:
+                assert corpus["like"]["kind"] == (CORPUS_NATURAL if preset["natural_control"] else CORPUS_PLANTED_FAMILIES)
+        planted_m = sorted(json.loads(key)["m_superfamilies"] for key in by_corpus if json.loads(key)["kind"] == CORPUS_PLANTED_FAMILIES)
+        assert planted_m == list(preset["planted_m"])
+        # Learners are compared on one corpus: two sizes, three learning rates, four single-pass batches
+        subject_kind, subject_m = (CORPUS_NATURAL, suite.PROBE_PILOT_M) if preset["natural_control"] else (CORPUS_PLANTED_FAMILIES, planted_m[1])
+        subject = next(same for key, same in by_corpus.items() if (json.loads(key)["kind"], json.loads(key).get("m_superfamilies")) == (subject_kind, subject_m))
+        assert {(r.run_spec.scale_id, r.lr_scale) for r in subject if r.estimator == ESTIMATOR_BLOCK} == {(small, 1.0), (second, 1.0), (small, 0.5), (small, 2.0)}
+        assert sorted(r.run_spec.batch_size for r in subject if r.estimator == ESTIMATOR_ONLINE and r.mask_passes == 1) == [1, 4, 16, 64]
+        assert sorted(r.run_spec.batch_size for r in subject if r.mask_passes == PROBE_MASK_GROUPS) == [4, 64]
+        others = [r for same in by_corpus.values() if same is not subject for r in same]
+        assert {(r.run_spec.scale_id, r.lr_scale) for r in others} == {(small, 1.0)}
+        if preset["natural_control"]:
+            natural = subject
 
     application = build_prequential_suite_queue(tmp_path / "application.json", stage="application")
     app = [PrequentialRun.from_dict(item) for item in application["runs"]]
@@ -185,12 +199,13 @@ def test_suite_queues_hold_the_controls_and_the_ladder_of_every_tier(tmp_path: P
         PrequentialRun(ESTIMATOR_ONLINE, {"kind": "shuffled"}, spec)
     with pytest.raises(ValueError, match="at least"):
         probe_ladder(suite.PROBE_LADDER_MIN_RESIDUES)
+    assert probe_ladder(12_000, 1000) == [1000, 2000, 4000, 8000, 12_000] and probe_ladder(11_999, 1000) == [1000, 2000, 4000, 11_999]
 
 
 def test_corpora_reserve_the_end_of_a_seeded_order_and_mask_groups_code_every_residue_once(tmp_path: Path, small_suite: None) -> None:
     bundle = ProspectiveNaturalBundle(_micro_bundle(tmp_path))
     base = bundle.load_tier_stores(6)["train"]
-    descriptor = {"kind": CORPUS_NATURAL, "m_superfamilies": 6, "reserved_residues": 1500, "seed": 5}
+    descriptor = NATURAL
     natural = load_probe_corpus(descriptor, bundle)
     again = load_probe_corpus(descriptor, bundle)
     assert np.array_equal(natural.stream.tokens_flat, again.stream.tokens_flat) and np.array_equal(natural.reserved.lengths, again.reserved.lengths)
@@ -211,13 +226,20 @@ def test_corpora_reserve_the_end_of_a_seeded_order_and_mask_groups_code_every_re
     assert prefix.total_tokens <= 2000 < prefix.total_tokens + int(natural.stream.lengths[prefix.n_sequences])
     assert stream_prefix(natural.stream, None) is natural.stream and stream_prefix(natural.stream, 1).n_sequences == 1
 
-    random_pool = load_probe_corpus({"kind": CORPUS_RANDOM_UNIGRAM, "m_superfamilies": 6, "stream_residues": 40_000, "reserved_residues": 4000, "seed": 5}, bundle)
-    assert random_pool.stream.total_tokens == pytest.approx(40_000, rel=0.1) and set(random_pool.stream.lengths.tolist()) <= set(base.lengths.tolist())
-    source = np.bincount(base.tokens_flat, minlength=20) / base.total_tokens
-    assert np.abs(np.bincount(random_pool.stream.tokens_flat, minlength=20) / random_pool.stream.total_tokens - source).max() < 0.01
+    # A random pool takes the lengths and residue frequencies of another corpus's stream, natural or planted
+    pool_descriptor = {"kind": CORPUS_RANDOM_UNIGRAM, "like": NATURAL, "stream_residues": 40_000, "reserved_residues": 4000, "held_out_sequences": 24, "seed": 5}
+    random_pool = load_probe_corpus(pool_descriptor, bundle)
+    source = natural.stream
+    assert random_pool.stream.total_tokens == pytest.approx(40_000, rel=0.1) and set(random_pool.stream.lengths.tolist()) <= set(source.lengths.tolist())
+    frequencies = np.bincount(source.tokens_flat, minlength=20) / source.total_tokens
+    assert np.abs(np.bincount(random_pool.stream.tokens_flat, minlength=20) / random_pool.stream.total_tokens - frequencies).max() < 0.01
+    assert random_pool.unseen_homolog.n_sequences == random_pool.unseen_fold.n_sequences == 24
+    like_planted = load_probe_corpus({**pool_descriptor, "like": PLANTED, "stream_residues": 2400, "reserved_residues": 480}, None)
+    assert set(like_planted.stream.lengths.tolist()) == {24} and like_planted.reserved.total_tokens == 480
 
     planted = load_probe_corpus(PLANTED, None)
     assert planted.stream.n_sequences == 4 * 24 and planted.reserved.n_sequences == 24 and set(planted.stream.lengths.tolist()) == {24}
+    assert planted.unseen_homolog.n_sequences == planted.unseen_fold.n_sequences == 24
     assert np.bincount(planted.stream_family, minlength=4).min() >= 15 and planted.profiles.shape == (4, 24, 20)
     # A family's sequences follow its profiles: the commonest residue of a position is the profile's mode far more often than chance
     tokens = planted.stream.tokens_flat.reshape(-1, 24)
@@ -258,10 +280,10 @@ def test_suite_runs_code_unseen_sequences_and_the_block_estimate_ignores_memoriz
     """End to end on a CPU: a ladder on a random pool, trained far past its optimum, and the two online
     estimators on planted families, through the worker and the analysis."""
     bundle_dir = _micro_bundle(tmp_path)
-    random_pool = {"kind": CORPUS_RANDOM_UNIGRAM, "m_superfamilies": 6, "stream_residues": 6000, "reserved_residues": 3000, "seed": 5}
+    random_pool = {"kind": CORPUS_RANDOM_UNIGRAM, "like": NATURAL, "stream_residues": 6000, "reserved_residues": 3000, "held_out_sequences": 24, "seed": 5}
     ladder = [_block(random_pool, n, horizon_epochs=150) for n in (500, 1000, 2000)]
     whole = _block(PLANTED, None)
-    natural = _block({"kind": CORPUS_NATURAL, "m_superfamilies": 6, "reserved_residues": 1500, "seed": 5}, 2000)
+    natural = _block(NATURAL, 2000)
     single, several = _online(PLANTED, None, 1), _online(PLANTED, None, PROBE_MASK_GROUPS)
     queue = _write_queue(tmp_path / "queue.json", [*ladder, whole, natural, single, several])
     out = tmp_path / "out"
