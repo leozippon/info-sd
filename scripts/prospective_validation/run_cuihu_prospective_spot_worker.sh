@@ -72,6 +72,18 @@ PY
 export PLM_GIT_COMMIT="${GIT_COMMIT}"
 export PLM_GIT_WORKTREE_DIRTY="0"
 
+# Spot nodes are sometimes handed out with their GPUs already held by a process outside this container, and training
+# would then die of CUDA out-of-memory. Exit 75, which the hub supervisor classifies as an eviction, instead.
+PREFLIGHT_LOG="${LOG_DIR}/gpu_preflight.log"
+if ! GPU_MEM_USED_MIB="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>&1)"; then
+  echo "[$(date -Is)] [${TASK_KEY}] nvidia-smi failed (${GPU_MEM_USED_MIB//$'\n'/ }); exiting 75 as an eviction." | tee -a "${PREFLIGHT_LOG}" >&2
+  exit 75
+fi
+if awk '$1 > 1024 { held = 1 } END { exit !held }' <<< "${GPU_MEM_USED_MIB}"; then
+  echo "[$(date -Is)] [${TASK_KEY}] GPUs are held by a foreign process (memory.used MiB: ${GPU_MEM_USED_MIB//$'\n'/ }); exiting 75 as an eviction." | tee -a "${PREFLIGHT_LOG}" >&2
+  exit 75
+fi
+
 NGPUS="$(nvidia-smi -L 2>/dev/null | wc -l | tr -d '[:space:]')"
 if [[ -z "${NGPUS}" || "${NGPUS}" -lt 1 ]]; then
   echo "[ERROR] No CUDA GPUs visible to worker." >&2

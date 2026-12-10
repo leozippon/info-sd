@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Xirang 8xA100 worker for the blind demand runs (the blind queue's share on this cluster).
+# Xirang 8xA100 worker for the blind demand runs.
 #
 #   run_xirang_demand_blind_worker.sh <worker>
 #
