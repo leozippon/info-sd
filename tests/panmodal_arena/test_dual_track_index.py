@@ -39,6 +39,8 @@ from scripts.panmodal_arena.stream_xirang_panmodal_megacorpus import (  # noqa: 
     run_struct3d_streaming_worker,
 )
 from src.infosd.panmodal_arena.dual_track_index import (  # noqa: E402
+    CONFIDENCE_TABLE_DTYPE,
+    CONFIDENCE_TABLE_SCHEMA,
     CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT,
     CORPUS_TRACK_ZERO_LEAKAGE,
     DataStreamCursorState,
@@ -1278,6 +1280,56 @@ def test_structure_confidence_is_null_for_experimental_chains_and_filtered_only_
     assert _active(min_plddt=70.0, null_confidence="drop") == {"afdb50": (1, 2, 0), "pdb_experimental": (2, 0, 2)}
     with pytest.raises(ValueError, match="null_confidence"):
         build_track_a_zero_leakage_index(root, verify_binary_sha256=False, min_plddt=70.0)
+
+    # A sealed sequence-keyed table supplies the confidence of chains of its source tags that store none: a chain's
+    # own value wins, other tags are untouched, and too little coverage stops the build before the index is written
+    own60, dup, avg, miss, esm = (_cand(r, v) for r, v in [("T60", 60.0), ("TD", nan), ("TA", nan), ("TM", nan), ("E", nan)])
+    _write("pred_tab", [own60, dup, avg, miss], tag="afdb50", provenance=None)
+    _write("esm", [esm], tag="esmatlas", provenance=None)
+    # rows as the table builder writes them: one per sequence (exact beats cluster_average, minimum within a kind)
+    rows = np.zeros(4, dtype=CONFIDENCE_TABLE_DTYPE)
+    for i, ((c, _), k, v) in enumerate([(own60, 2, 99.0), (dup, 1, 68.0), (avg, 2, 75.0), (esm, 1, 99.0)]):
+        rows[i] = (np.frombuffer(c.seq_sha256_b32, dtype=np.uint8), k, v)
+    rows = rows[sorted(range(rows.size), key=lambda i: bytes(rows["seq_sha256"][i]))]
+    rows.tofile(tmp_path / "afdb50_confidence.bin")
+    table = tmp_path / "afdb50_confidence_manifest.json"
+    digest = write_json_with_sha256(
+        table,
+        {
+            "schema": CONFIDENCE_TABLE_SCHEMA,
+            "table": {"file": "afdb50_confidence.bin", "sha256": sha256_file(tmp_path / "afdb50_confidence.bin")},
+            "kinds": {"1": "exact", "2": "cluster_average"},
+        },
+    )
+    gated = {
+        "min_plddt": 70.0,
+        "null_confidence": "drop",
+        "confidence_table": table,
+        "confidence_table_source_tags": ["afdb50"],
+    }
+    with pytest.raises(RuntimeError, match="confidence gate failed, index not sealed"):  # 5 of 7 matched
+        build_track_a_zero_leakage_index(root, verify_binary_sha256=False, confidence_gate_min_matched_fraction=0.8, **gated)
+    doc = build_track_a_zero_leakage_index(
+        root, verify_binary_sha256=False, confidence_gate_min_active_chains=2, **gated
+    )
+    assert doc["structure_confidence_filter"]["confidence_table_gate"]["n_matched_cluster_average"] == 1
+    assert doc["by_source_tag"]["structures_3d"]["afdb50"]["n_chains_active"] == 2  # P90 (own), TA (average 75)
+    conf = doc["structure_confidence_filter"]
+    assert conf["chains_by_kind_by_source_tag"]["afdb50"] == {
+        "exact": {"kept": 1, "dropped": 3},
+        "cluster_average": {"kept": 1, "dropped": 0},
+        "null": {"kept": 0, "dropped": 2},
+    }
+    assert conf["chains_by_kind_by_source_tag"]["esmatlas"]["null"] == {"kept": 0, "dropped": 1}  # shard emptied
+    assert conf["confidence_table"]["manifest_sha256"] == digest and conf["confidence_table"]["n_rows"] == 4
+    assert conf["chains_by_kind"]["null"] == {"kept": 0, "dropped": 3}
+    with pytest.raises(ValueError, match="only meaningful together with min_plddt"):
+        build_track_a_zero_leakage_index(
+            root, verify_binary_sha256=False, confidence_table=table, confidence_table_source_tags=["afdb50"]
+        )
+    table.with_name(f"{table.name}.sha256").write_text("0" * 64 + "\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="does not match its .sha256 sidecar"):
+        build_track_a_zero_leakage_index(root, verify_binary_sha256=False, **gated)
 
 
 def test_source_cluster_ids_are_counted_per_kind_and_tag_after_dedup(tmp_path: Path) -> None:

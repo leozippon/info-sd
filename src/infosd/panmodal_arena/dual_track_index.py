@@ -906,19 +906,149 @@ def _sampling_components_by_tag(docs: Sequence[Mapping[str, Any]]) -> dict[str, 
     return out
 
 
-def _structure_confidence_filter(min_plddt: float | None, null_confidence: str | None) -> dict[str, Any]:
+# Confidence kinds of a predicted chain, in precedence order; a chain's own stored pLDDT counts as `exact`. A sealed
+# confidence table stores 37-byte rows sorted by `seq_sha256`, with kind code `1 + position` in this tuple.
+STRUCTURE_CONFIDENCE_KINDS: tuple[str, ...] = ("exact", "cluster_average")
+STRUCTURE_CONFIDENCE_COUNT_KINDS: tuple[str, ...] = (*STRUCTURE_CONFIDENCE_KINDS, "null")
+CONFIDENCE_TABLE_SCHEMA = "afdb50_confidence_table"
+CONFIDENCE_TABLE_DTYPE = np.dtype([("seq_sha256", "u1", (32,)), ("kind", "u1"), ("plddt", "<f4")])
+
+
+@dataclass(frozen=True)
+class StructureConfidenceTable:
+    """A sealed sequence-keyed confidence table, looked up by 32-byte sequence hash (kind code 0-based, -1 absent)."""
+
+    seq_sha256: np.ndarray
+    key64: np.ndarray
+    kind_code: np.ndarray
+    plddt: np.ndarray
+    source_tags: frozenset[str]
+    provenance: dict[str, Any]
+
+    @classmethod
+    def load(cls, manifest_path: Path | str, source_tags: Sequence[str]) -> StructureConfidenceTable:
+        """Load a sealed `afdb50_confidence_table` (the orchestrator's `build-afdb50-confidence-table` output) for
+        the predicted chains of `source_tags`; its rows are `CONFIDENCE_TABLE_DTYPE`, sorted by `seq_sha256`."""
+        mp = Path(manifest_path)
+        side = mp.with_name(f"{mp.name}.sha256")
+        m_digest = sha256_file(mp)
+        if not side.is_file() or side.read_text(encoding="utf-8").split()[:1] != [m_digest]:
+            raise RuntimeError(f"Confidence table manifest {mp.name} does not match its .sha256 sidecar")
+        man = json.loads(mp.read_text(encoding="utf-8"))
+        kinds = {int(k): str(v) for k, v in dict(man.get("kinds") or {}).items()}
+        if man.get("schema") != CONFIDENCE_TABLE_SCHEMA or kinds != {
+            i + 1: k for i, k in enumerate(STRUCTURE_CONFIDENCE_KINDS)
+        }:
+            raise RuntimeError(f"{mp.name} is not an {CONFIDENCE_TABLE_SCHEMA} with kinds {STRUCTURE_CONFIDENCE_KINDS}")
+        tp = mp.parent / str(man["table"]["file"])
+        if sha256_file(tp) != str(man["table"]["sha256"]):
+            raise RuntimeError(f"Confidence table {tp.name} does not match the SHA-256 its manifest records")
+        rows = np.fromfile(tp, dtype=CONFIDENCE_TABLE_DTYPE)
+        tags = sorted({str(t).strip().lower() for t in source_tags if str(t).strip()})
+        if not tags:
+            raise ValueError("a confidence table needs the source tags whose chains it covers")
+        sha = np.ascontiguousarray(rows["seq_sha256"])
+        key64 = np.ascontiguousarray(sha[:, :8]).view(">u8").ravel()
+        if key64.size > 1 and not bool(np.all(key64[1:] >= key64[:-1])):
+            raise RuntimeError(f"Confidence table {tp.name} is not sorted by sequence hash")
+        provenance = {
+            "manifest": mp.name,
+            "manifest_sha256": m_digest,
+            "table_sha256": str(man["table"]["sha256"]),
+            "n_rows": int(key64.size),
+            "source_tags": tags,
+        }
+        code = rows["kind"].astype(np.int8) - 1
+        return cls(sha, key64, code, rows["plddt"].astype(np.float32), frozenset(tags), provenance)
+
+    def lookup(self, queries: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Kind code (-1: absent) and pLDDT (NaN: absent) for each (N, 32) sequence hash."""
+        q = np.ascontiguousarray(queries, dtype=np.uint8)
+        q64 = np.ascontiguousarray(q[:, :8]).view(">u8").ravel()
+        lo = np.searchsorted(self.key64, q64, side="left")
+        hi = np.searchsorted(self.key64, q64, side="right")
+        hit = np.full(q.shape[0], -1, dtype=np.int64)
+        single = np.flatnonzero(hi - lo == 1)
+        same = np.all(self.seq_sha256[lo[single]] == q[single], axis=1)
+        hit[single[same]] = lo[single[same]]
+        for j in np.flatnonzero(hi - lo > 1):  # rows sharing a 64-bit prefix are compared in full
+            for t in range(int(lo[j]), int(hi[j])):
+                if np.array_equal(self.seq_sha256[t], q[j]):
+                    hit[j] = t
+                    break
+        found = hit >= 0
+        code = np.full(q.shape[0], -1, dtype=np.int8)
+        val = np.full(q.shape[0], np.nan, dtype=np.float32)
+        code[found] = self.kind_code[hit[found]]
+        val[found] = self.plddt[hit[found]]
+        return code, val
+
+
+def _structure_confidence_filter(
+    min_plddt: float | None,
+    null_confidence: str | None,
+    table: StructureConfidenceTable | None = None,
+) -> dict[str, Any]:
     """Index-time pLDDT threshold for predicted chains, recorded in the index.
 
     Experimental chains carry no confidence and are never filtered. A threshold must state whether predicted chains
-    with a null confidence are kept or dropped; without a threshold every chain is kept.
+    with a null confidence are kept or dropped; without a threshold every chain is kept. A confidence table supplies
+    the value of chains of its source tags that store none of their own.
     """
     if min_plddt is None:
-        if null_confidence is not None:
-            raise ValueError("null_confidence is only meaningful together with min_plddt")
+        if null_confidence is not None or table is not None:
+            raise ValueError("null_confidence and a confidence table are only meaningful together with min_plddt")
         return {"min_plddt": None, "null_confidence": "keep", "applies_to": "predicted"}
     if null_confidence not in ("keep", "drop"):
         raise ValueError(f"min_plddt={min_plddt} needs null_confidence='keep' or 'drop', got {null_confidence!r}")
-    return {"min_plddt": float(min_plddt), "null_confidence": null_confidence, "applies_to": "predicted"}
+    out = {"min_plddt": float(min_plddt), "null_confidence": null_confidence, "applies_to": "predicted"}
+    if table is not None:
+        out["confidence_table"] = dict(table.provenance)
+    return out
+
+
+def _confidence_table_gate(
+    table: StructureConfidenceTable,
+    counts_by_tag: Mapping[str, Mapping[str, Mapping[str, int]]],
+    s3d_entries: Sequence[Mapping[str, Any]],
+    *,
+    min_matched_fraction: float,
+    min_active_chains: int,
+) -> dict[str, Any]:
+    """Print the table's coverage of the chains of its source tags; fail before the index is sealed if fewer than
+    `min_matched_fraction` of them have a value or fewer than `min_active_chains` stay active after dedup."""
+    tot = _new_confidence_counts()
+    for tag in table.source_tags:
+        _add_confidence_counts(tot, counts_by_tag.get(tag, {}))
+    report = {
+        "source_tags": sorted(table.source_tags),
+        "n_chains": sum(n for rec in tot.values() for n in rec.values()),  # past the shields, before dedup
+        "n_matched_exact": sum(tot["exact"].values()),  # a chain's own stored value counts as exact
+        "n_matched_cluster_average": sum(tot["cluster_average"].values()),
+        "n_unmatched": sum(tot["null"].values()),
+        "n_kept_at_threshold": sum(rec["kept"] for rec in tot.values()),
+        "n_active_after_dedup": sum(int(e["n_chains_active"]) for e in s3d_entries if e["source_tag"] in table.source_tags),
+        "min_matched_fraction": float(min_matched_fraction),
+        "min_active_chains": int(min_active_chains),
+    }
+    line = json.dumps(report, sort_keys=True)
+    print(f"structure confidence table coverage: {line}", flush=True)
+    matched = report["n_matched_exact"] + report["n_matched_cluster_average"]
+    if not report["n_chains"] or matched < min_matched_fraction * report["n_chains"] or (
+        report["n_active_after_dedup"] < min_active_chains
+    ):
+        raise RuntimeError(f"Structure confidence gate failed, index not sealed: {line}")
+    return report
+
+
+def _new_confidence_counts() -> dict[str, dict[str, int]]:
+    return {k: {"kept": 0, "dropped": 0} for k in STRUCTURE_CONFIDENCE_COUNT_KINDS}
+
+
+def _add_confidence_counts(acc: dict[str, dict[str, int]], add: Mapping[str, Mapping[str, int]]) -> None:
+    for k, rec in add.items():
+        for verdict, n in rec.items():
+            acc[k][verdict] += int(n)
 
 
 def _index_struct3d_shards_stream(
@@ -934,7 +1064,11 @@ def _index_struct3d_shards_stream(
     dedup_log: dict[str, Any],
     shield_drops: Mapping[str, Sequence[int]] | None = None,
     confidence_filter: Mapping[str, Any] | None = None,
+    confidence_table: StructureConfidenceTable | None = None,
+    confidence_counts: dict[str, dict[str, dict[str, int]]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[int], list[int]]:
+    """Index sealed 3D shards; `confidence_counts` accumulates, per source tag, predicted chains past the shields (before dedup) by
+    confidence kind and filter verdict, including shards the filter empties."""
     conf_filter = confidence_filter or _structure_confidence_filter(None, None)
     entries: list[dict[str, Any]] = []
     sample_offsets: list[int] = [0]
@@ -975,11 +1109,33 @@ def _index_struct3d_shards_stream(
             plddt = np.memmap(
                 s_dir / str(files_map["mean_plddt"]["file"]), dtype=np.float16, mode="r", shape=(n_raw,)
             ).astype(np.float32)
+            conf_code = np.where(np.isnan(plddt), -1, 0).astype(np.int8)  # a stored value of its own is exact
+            if confidence_table is not None and str(doc.get("source_tag", "")) in confidence_table.source_tags:
+                own_null = np.flatnonzero(np.isnan(plddt))
+                if own_null.size:
+                    conf_code[own_null], plddt[own_null] = confidence_table.lookup(np.asarray(sha_mat[own_null]))
             conf_null = np.isnan(plddt)
+            conf_bad = np.zeros(n_raw, dtype=bool)
             if conf_filter["min_plddt"] is not None:
                 below = ~conf_null & (plddt < float(conf_filter["min_plddt"]))
                 conf_bad = below | conf_null if conf_filter["null_confidence"] == "drop" else below
                 conf_set = {int(i) for i in np.flatnonzero(conf_bad)} - shield_set
+            screened = np.ones(n_raw, dtype=bool)
+            screened[list(shield_set)] = False
+            conf_counts: dict[str, dict[str, int]] = {
+                k: {
+                    "kept": int(np.sum(screened & (conf_code == c) & ~conf_bad)),
+                    "dropped": int(np.sum(screened & (conf_code == c) & conf_bad)),
+                }
+                for c, k in enumerate(STRUCTURE_CONFIDENCE_KINDS)
+            }
+            conf_counts["null"] = {
+                "kept": int(np.sum(screened & (conf_code < 0) & ~conf_bad)),
+                "dropped": int(np.sum(screened & (conf_code < 0) & conf_bad)),
+            }
+            if confidence_counts is not None:
+                tag_counts = confidence_counts.setdefault(str(doc.get("source_tag", "")), _new_confidence_counts())
+                _add_confidence_counts(tag_counts, conf_counts)
         dropped: list[int] = []
         active_residues = 0
         n_null_active = 0
@@ -1067,6 +1223,7 @@ def _assemble_index_payload(
     shield_certification: Mapping[str, Any] | None = None,
     structure_confidence_filter: Mapping[str, Any] | None = None,
     source_clusters: Mapping[str, Any] | None = None,
+    confidence_counts: Mapping[str, Mapping[str, Mapping[str, int]]] | None = None,
 ) -> dict[str, Any]:
     base_seq_toks = sum(int(e["total_tokens_active"]) for e in seq_entries if e["origin_track"] == ORIGIN_TRACK_A_BASE)
     comp_seq_toks = sum(
@@ -1145,6 +1302,9 @@ def _assemble_index_payload(
         rec["origin_tracks"].add(str(e["origin_track"]))
     for rec in s3d_by_tag.values():
         rec["origin_tracks"] = sorted(rec["origin_tracks"])
+    conf_total = _new_confidence_counts()
+    for tag_counts in (confidence_counts or {}).values():
+        _add_confidence_counts(conf_total, tag_counts)
 
     by_source_tag = {
         "sequences": dict(sorted(seq_by_tag.items())),
@@ -1186,7 +1346,12 @@ def _assemble_index_payload(
         },
         "deduplication_summary": dedup_log,
         "shield_certification": dict(shield_certification) if shield_certification is not None else None,
-        "structure_confidence_filter": dict(structure_confidence_filter or _structure_confidence_filter(None, None)),
+        "structure_confidence_filter": {
+            **(structure_confidence_filter or _structure_confidence_filter(None, None)),
+            # predicted chains past the shields, before cross-shard dedup: confidence kind x filter verdict
+            "chains_by_kind": conf_total,
+            "chains_by_kind_by_source_tag": dict(sorted((confidence_counts or {}).items())),
+        },
         "seq_shards": seq_entries,
         "struct3d_shards": s3d_entries,
     }
@@ -1311,10 +1476,15 @@ def build_track_a_zero_leakage_index(
     min_plddt: float | None = None,
     null_confidence: str | None = None,
     shard_rel_paths: Sequence[str] | None = None,
+    confidence_table: Path | str | None = None,
+    confidence_table_source_tags: Sequence[str] = (),
+    confidence_gate_min_matched_fraction: float = 0.5,
+    confidence_gate_min_active_chains: int = 5_000_000,
 ) -> dict[str, Any]:
     """Build Track A (`track_a_zero_leakage`) zero-copy Stage-3 index over `seq_shards/` + `struct3d_shards/`.
 
-    `shard_rel_paths`, when given, restricts the index to exactly those shards (on top of the tag toggles).
+    `shard_rel_paths`, when given, restricts the index to exactly those shards (on top of the tag toggles). A
+    `confidence_table` must clear `_confidence_table_gate` before the index is written.
     With `shield_dir`, every shard is gated on its shield provenance (`_apply_shield_lineage`): shards sealed against
     an older recorded shield get Layer-1 exact eviction of the newer targets plus their delta-screen receipts
     (default `<root>/shield_delta_screens/`), or explicit Layer-1-only certification recorded in the payload.
@@ -1324,7 +1494,13 @@ def build_track_a_zero_leakage_index(
         raise RuntimeError(f"Track A megacorpus_root cannot be an open-complement directory: {root}")
     listed = _ShardListing(root, shard_rel_paths)
 
-    conf_filter = _structure_confidence_filter(min_plddt, null_confidence)
+    conf_table = (
+        StructureConfidenceTable.load(confidence_table, confidence_table_source_tags)
+        if confidence_table is not None
+        else None
+    )
+    conf_filter = _structure_confidence_filter(min_plddt, null_confidence, conf_table)
+    conf_counts_by_tag: dict[str, dict[str, dict[str, int]]] = {}
     lineage = load_shield_lineage(Path(shield_dir)) if shield_dir is not None else None
     receipts_root = Path(delta_receipts_root) if delta_receipts_root is not None else root / SHIELD_DELTA_RECEIPTS_DIRNAME
     cert = _new_shield_certification(lineage)
@@ -1394,7 +1570,17 @@ def build_track_a_zero_leakage_index(
         dedup_log=dedup_log,
         shield_drops=shield_drops,
         confidence_filter=conf_filter,
+        confidence_table=conf_table,
+        confidence_counts=conf_counts_by_tag,
     )
+    if conf_table is not None:
+        conf_filter["confidence_table_gate"] = _confidence_table_gate(
+            conf_table,
+            conf_counts_by_tag,
+            s3d_entries,
+            min_matched_fraction=confidence_gate_min_matched_fraction,
+            min_active_chains=confidence_gate_min_active_chains,
+        )
 
     if require_nonempty and not seq_entries and not s3d_entries:
         raise RuntimeError(f"Track A index at {root} contains 0 sequence shards and 0 struct3d shards")
@@ -1412,6 +1598,7 @@ def build_track_a_zero_leakage_index(
         verify_binary_sha256=verify_binary_sha256,
         shield_certification=cert,
         structure_confidence_filter=conf_filter,
+        confidence_counts=conf_counts_by_tag,
         source_clusters=source_clusters,
     )
     if out_p is not None:
@@ -1435,6 +1622,8 @@ def build_track_b_open_comparable_index(
     min_plddt: float | None = None,
     null_confidence: str | None = None,
     shard_rel_paths: Sequence[str] | None = None,
+    confidence_table: Path | str | None = None,
+    confidence_table_source_tags: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Build Track B (`track_b_open_comparable`) zero-copy union index (`Track A base + open complement`).
 
@@ -1454,7 +1643,13 @@ def build_track_b_open_comparable_index(
             f"Track B require_nonempty_complement=True, but {comp_root} has 0 complement sequence or 3D shards"
         )
 
-    conf_filter = _structure_confidence_filter(min_plddt, null_confidence)
+    conf_table = (
+        StructureConfidenceTable.load(confidence_table, confidence_table_source_tags)
+        if confidence_table is not None
+        else None
+    )
+    conf_filter = _structure_confidence_filter(min_plddt, null_confidence, conf_table)
+    conf_counts_by_tag: dict[str, dict[str, dict[str, int]]] = {}
     lineage = load_shield_lineage(Path(shield_dir)) if shield_dir is not None else None
     cert = _new_shield_certification(lineage)
     shield_drops: dict[str, list[int]] = {}
@@ -1533,6 +1728,8 @@ def build_track_b_open_comparable_index(
         dedup_log=dedup_log,
         shield_drops=shield_drops,
         confidence_filter=conf_filter,
+        confidence_table=conf_table,
+        confidence_counts=conf_counts_by_tag,
     )
 
     if require_nonempty and not seq_entries and not s3d_entries:
@@ -1551,6 +1748,7 @@ def build_track_b_open_comparable_index(
         verify_binary_sha256=verify_binary_sha256,
         shield_certification=cert,
         structure_confidence_filter=conf_filter,
+        confidence_counts=conf_counts_by_tag,
         source_clusters=source_clusters,
     )
     if out_p is not None:
@@ -2965,6 +3163,10 @@ def load_verified_wsd_bifurcation_fork_checkpoint(
 
 
 __all__ = [
+    "CONFIDENCE_TABLE_DTYPE",
+    "CONFIDENCE_TABLE_SCHEMA",
+    "STRUCTURE_CONFIDENCE_KINDS",
+    "StructureConfidenceTable",
     "CORPUS_TRACK_OPEN_COMPARABLE_COMPLEMENT",
     "CORPUS_TRACK_ZERO_LEAKAGE",
     "DataStreamCursorState",

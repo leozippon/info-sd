@@ -228,6 +228,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated exact source_tags to exclude; a trailing `*` marks an explicit prefix.",
     )
     p.add_argument(
+        "--structure-confidence-table",
+        type=Path,
+        default=None,
+        help="Sealed confidence-table manifest (with --min-plddt) for predicted chains storing no pLDDT.",
+    )
+    p.add_argument(
+        "--confidence-table-source-tags",
+        type=str,
+        default="foldseek_afdb50",
+        help="Comma-separated exact source tags whose chains the confidence table covers.",
+    )
+    p.add_argument(
+        "--confidence-gate-min-matched-fraction",
+        type=float,
+        default=0.5,
+        help="Track A with a confidence table: fail unsealed if fewer of the table's chains have a value.",
+    )
+    p.add_argument(
+        "--confidence-gate-min-active-chains",
+        type=int,
+        default=5_000_000,
+        help="Track A with a confidence table: fail unsealed if fewer of the table's chains stay active.",
+    )
+    p.add_argument(
         "--shard-list",
         type=Path,
         default=None,
@@ -306,6 +330,10 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             min_plddt=args.min_plddt,
             null_confidence=args.null_confidence,
             shard_rel_paths=shard_list,
+            confidence_table=args.structure_confidence_table,
+            confidence_table_source_tags=[t for t in args.confidence_table_source_tags.split(",") if t.strip()],
+            confidence_gate_min_matched_fraction=args.confidence_gate_min_matched_fraction,
+            confidence_gate_min_active_chains=args.confidence_gate_min_active_chains,
         )
         ta_fam_counts = count_index_distinct_annotated_families(
             ta_doc,
@@ -348,6 +376,8 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             min_plddt=args.min_plddt,
             null_confidence=args.null_confidence,
             shard_rel_paths=shard_list,
+            confidence_table=args.structure_confidence_table,
+            confidence_table_source_tags=[t for t in args.confidence_table_source_tags.split(",") if t.strip()],
         )
         tb_fam_counts = count_index_distinct_annotated_families(
             tb_doc,
