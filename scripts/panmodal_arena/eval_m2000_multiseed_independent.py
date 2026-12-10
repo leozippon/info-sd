@@ -405,7 +405,6 @@ def build_natural_m2000_top3_multiseed_queue_specs(
     return specs
 
 
-build_step2_m2000_top3_multiseed_queue_specs = build_natural_m2000_top3_multiseed_queue_specs
 
 
 def write_natural_m2000_3seed_queue_json(
@@ -437,7 +436,6 @@ def write_natural_m2000_3seed_queue_json(
     return payload
 
 
-write_step2_m2000_3seed_queue_json = write_natural_m2000_3seed_queue_json
 
 
 # --------------------------------------------------------------------------- #

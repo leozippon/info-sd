@@ -22,7 +22,7 @@ from scripts.prospective_validation.prepare_flagship_prospective_controls import
     main as controls_cli_main,
 )
 from scripts.prospective_validation.run_3d_diversity_intervention import (
-    main as exp3_cli_main,
+    main as structure_intervention_cli_main,
 )
 from src.infosd.panmodal_arena.dual_track_index import IndexedPanModalDataset
 from src.infosd.panmodal_arena.megacorpus import (
@@ -197,7 +197,7 @@ def structure_arms(tmp_path_factory: pytest.TempPathFactory) -> Path:
     root = tmp_path_factory.mktemp("structure_diversity")
     mc_root = _build_micro_zero_leakage_megacorpus(root / "megacorpus")
     arms_out = root / "structure_arms"
-    rc = exp3_cli_main(
+    rc = structure_intervention_cli_main(
         [
             "prepare-structure-arms",
             "--megacorpus-root",
@@ -576,7 +576,7 @@ def test_evaluate_structure_diversity_arm_pure_sequence_and_crossover_summary(st
     runs_root = tmp_path / "structure_train_out"
     for arm_id in (ARM_PURE_SEQ_0STRUCT_ID, ARM_SHUFFLED_HIGH_DIV_ID):
         assert (
-            exp3_cli_main(
+            structure_intervention_cli_main(
                 [
                     "run-structure-arm",
                     "--arms-dir",
@@ -659,7 +659,7 @@ def test_evaluate_structure_diversity_arm_pure_sequence_and_crossover_summary(st
     assert high_ms["80pct"]["token_speedup_vs_reference"] == pytest.approx(3.2)
     assert shuf_ms["100pct"]["reached"] is False and shuf_ms["100pct"]["tokens_to_reach_threshold"] is None
 
-    assert exp3_cli_main(["summarize-structure-intervention", "--runs-dir", str(runs_root / "runs")]) == 0
+    assert structure_intervention_cli_main(["summarize-structure-intervention", "--runs-dir", str(runs_root / "runs")]) == 0
     default_summary = runs_root / DEFAULT_STRUCTURE_DIVERSITY_SUMMARY_FILENAME
     assert default_summary.is_file() and Path(f"{default_summary}.sha256").is_file()
     sdoc = json.loads(default_summary.read_text(encoding="utf-8"))

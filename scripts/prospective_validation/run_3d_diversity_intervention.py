@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CLI for Medium-Scale (150M Model, 100M Natural True Tokens) 3D Structure Diversity & Shuffled-Pairing Intervention.
 
-Subcommands (legacy `*-exp3*` aliases remain accepted):
+Subcommands:
   - `prepare-structure-arms`: Build fixed 100M-true-residue natural pool + 6 controlled 3D structural intervention arms.
   - `run-structure-arm`: Train one arm (one seed) strictly by realized non-padding tokens with pure-sequence milestones.
   - `evaluate-structure-arm`: Evaluate a checkpoint strictly in pure-sequence mode (`B_ext = 0`).
@@ -58,10 +58,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
-    # 1. prepare-structure-arms (legacy alias: prepare-exp3-arms)
+    # 1. prepare-structure-arms
     p_prep = sub.add_parser(
         "prepare-structure-arms",
-        aliases=["prepare-exp3-arms"],
         help="Build fixed 100M true-residue natural sequence pool + 6 controlled structural intervention arms",
     )
     p_prep.add_argument("--megacorpus-root", type=Path, required=True, help="Zero-leakage megacorpus root")
@@ -91,10 +90,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--threads", type=int, default=8)
     p_prep.add_argument("--seed", type=int, default=20261209)
 
-    # 2. run-structure-arm (legacy alias: run-exp3-arm)
+    # 2. run-structure-arm
     p_run = sub.add_parser(
         "run-structure-arm",
-        aliases=["run-exp3-arm"],
         help="Train one structural diversity intervention arm",
     )
     p_run.add_argument("--arms-dir", type=Path, required=True, help="Prepared 6-arm corpus directory")
@@ -131,10 +129,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--single-gpu", action="store_true")
     p_run.add_argument("--seed", type=int, default=20261209, help="Training seed; receipts/checkpoints are keyed by it")
 
-    # 3. evaluate-structure-arm (legacy alias: evaluate-exp3-arm)
+    # 3. evaluate-structure-arm
     p_eval = sub.add_parser(
         "evaluate-structure-arm",
-        aliases=["evaluate-exp3-arm"],
         help="Evaluate a structure-diversity intervention checkpoint strictly in pure-sequence mode (B_ext = 0)",
     )
     p_eval.add_argument("--checkpoint", type=Path, required=True)
@@ -152,10 +149,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--device", type=str, default="cpu")
     p_eval.add_argument("--seed", type=int, default=20261209)
 
-    # 4. summarize-structure-intervention (legacy alias: summarize-exp3)
+    # 4. summarize-structure-intervention
     p_sum = sub.add_parser(
         "summarize-structure-intervention",
-        aliases=["summarize-exp3"],
         help="Summarize completed structure-diversity arm receipts & interpolate token-efficiency crossovers",
     )
     p_sum.add_argument("--runs-dir", type=Path, required=True, help="Directory containing <arm_id>_seed<seed>.json receipts")
@@ -353,13 +349,13 @@ def _cmd_summarize(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(raw_argv)
-    if args.subcommand in ("prepare-structure-arms", "prepare-exp3-arms"):
+    if args.subcommand == "prepare-structure-arms":
         return _cmd_prepare(args)
-    if args.subcommand in ("run-structure-arm", "run-exp3-arm"):
+    if args.subcommand == "run-structure-arm":
         return _cmd_run(args, raw_argv)
-    if args.subcommand in ("evaluate-structure-arm", "evaluate-exp3-arm"):
+    if args.subcommand == "evaluate-structure-arm":
         return _cmd_eval(args)
-    if args.subcommand in ("summarize-structure-intervention", "summarize-exp3"):
+    if args.subcommand == "summarize-structure-intervention":
         return _cmd_summarize(args)
     raise ValueError(f"Unknown subcommand {args.subcommand!r}")
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CLI Orchestrator & Multi-GPU DDP Worker for Prospective InfoSD Demand & Supply Blind Validation.
 
-Subcommands (legacy `build-exp1-bundles` / `queue-exp1-stage1` aliases remain accepted):
+Subcommands:
   Demand Diversity Matrix (fixed D = 64M, superfamily diversity M x capacity P):
     - build-demand-bundles
     - queue-demand-calibration
@@ -139,10 +139,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
-    # 1. build-demand-bundles (legacy alias: build-exp1-bundles)
+    # 1. build-demand-bundles
     p_bnd = sub.add_parser(
         "build-demand-bundles",
-        aliases=["build-exp1-bundles"],
         help="Build 5 fixed-D, nested-M, length-matched natural protein bundles + holdouts.",
     )
     p_bnd.add_argument("--output-bundle-dir", type=Path, required=True)
@@ -182,10 +181,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_bnd.add_argument("--diamond-bin", type=Path, default=None)
     p_bnd.add_argument("--seed", type=int, default=20261209)
 
-    # 2. queue-demand-calibration (legacy alias: queue-exp1-stage1)
+    # 2. queue-demand-calibration
     p_q1 = sub.add_parser(
         "queue-demand-calibration",
-        aliases=["queue-exp1-stage1"],
         help="Emit demand calibration queue (M in {512, 1024, 2048} ONLY).",
     )
     p_q1.add_argument("--queue-json", type=Path, required=True)
@@ -250,7 +248,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Non-frozen dry run on whatever receipts exist (explicit non-default output; never accepted by a queue).",
     )
 
-    # 4. queue-demand-blind (legacy alias: queue-exp1-stage2)
+    # 4. queue-demand-blind
     p_q2 = sub.add_parser(
         "queue-demand-blind",
         help="Verify the committed frozen demand file in Git HEAD, then emit the blind queue from its design.",
@@ -394,7 +392,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     cmd = str(args.subcommand)
 
     try:
-        if cmd in ("build-demand-bundles", "build-exp1-bundles"):
+        if cmd == "build-demand-bundles":
             res = build_fixed_d_demand_bundles(
                 args.output_bundle_dir,
                 source_bundle_dir=args.source_bundle_dir,
@@ -422,7 +420,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({"status": "ok", "all_m_tiers": res["all_m_tiers"]}, indent=2))
             return 0
 
-        if cmd in ("queue-demand-calibration", "queue-exp1-stage1"):
+        if cmd == "queue-demand-calibration":
             res = queue_demand_calibration_specs(
                 args.queue_json,
                 calibration_m_tiers=_parse_csv_ints(args.calibration_m_tiers),

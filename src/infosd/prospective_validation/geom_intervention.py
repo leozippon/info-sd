@@ -259,7 +259,6 @@ def resolve_structure_diversity_backbone_spec(
     )
 
 
-resolve_exp3_backbone_spec = resolve_structure_diversity_backbone_spec
 
 
 # --------------------------------------------------------------------------- #
@@ -363,7 +362,6 @@ def audit_ncaco_backbone_geometry(
     }
 
 
-audit_ncaco_bond_geometry = audit_ncaco_backbone_geometry
 
 
 def _orthonormal_frame(u1: np.ndarray, u2: np.ndarray, *, eps: float = 1e-8) -> np.ndarray:
@@ -1638,7 +1636,6 @@ def prepare_structure_diversity_arms(
     return manifest
 
 
-prepare_exp3_arms = prepare_structure_diversity_arms
 
 
 # --------------------------------------------------------------------------- #
@@ -2248,7 +2245,6 @@ def evaluate_structure_diversity_arm(
     return out_metrics
 
 
-evaluate_exp3_arm = evaluate_structure_diversity_arm
 
 
 @torch.no_grad()
@@ -2502,7 +2498,6 @@ def summarize_structure_diversity_intervention(
     }
 
 
-summarize_exp3_intervention = summarize_structure_diversity_intervention
 
 
 def load_infosd_json_obj(obj_or_path: Mapping[str, Any] | Path | str) -> dict[str, Any]:
@@ -2601,7 +2596,6 @@ class StructureDiversityArmTrainConfig:
         return payload
 
 
-Exp3ArmTrainConfig = StructureDiversityArmTrainConfig
 
 
 def _sample_explicit_struct_dropout_mask(
@@ -2809,7 +2803,6 @@ def compute_structure_diversity_arm_step_loss(
     }
 
 
-compute_exp3_arm_step_loss = compute_structure_diversity_arm_step_loss
 
 
 def _rank_step_seeds(seed: int, rank: int, step: int) -> tuple[int, int]:
@@ -3128,8 +3121,6 @@ def run_structure_diversity_arm(
     return receipt
 
 
-run_structure_diversity_arm_training = run_structure_diversity_arm
-run_exp3_arm_training = run_structure_diversity_arm
 
 
 __all__ = [
@@ -3148,7 +3139,6 @@ __all__ = [
     "EXP3_ARM_RUN_RECEIPT_SCHEMA",
     "EXP3_CHECKPOINT_SCHEMA",
     "EXP3_SUMMARY_SCHEMA",
-    "Exp3ArmTrainConfig",
     "LEGACY_EXP3_ARMS_MANIFEST_FILENAME",
     "LEGACY_EXP3_ARMS_MANIFEST_SCHEMA",
     "LEGACY_EXP3_ARM_RUN_RECEIPT_SCHEMA",
@@ -3165,29 +3155,21 @@ __all__ = [
     "apply_average_product_correction",
     "assert_ranks_hold_identical_parameters",
     "audit_ncaco_backbone_geometry",
-    "audit_ncaco_bond_geometry",
     "build_length_matched_derangement",
     "canonicalize_structure_arm_id",
     "compute_categorical_jacobian_apc_matrix",
-    "compute_exp3_arm_step_loss",
     "compute_structure_diversity_arm_step_loss",
-    "evaluate_exp3_arm",
     "evaluate_structure_diversity_arm",
     "evaluate_structure_diversity_arm_checkpoint",
     "interpolate_tokens_to_reach_thresholds",
     "load_infosd_json_obj",
     "load_structure_diversity_arms_manifest",
     "lookup_structure_arm_manifest_entry",
-    "prepare_exp3_arms",
     "prepare_structure_diversity_arms",
     "reconstruct_cb_from_ncaco",
-    "resolve_exp3_backbone_spec",
     "resolve_structure_diversity_backbone_spec",
-    "run_exp3_arm_training",
     "run_structure_diversity_arm",
-    "run_structure_diversity_arm_training",
     "select_structure_diversity_arm_chains",
     "structure_arm_run_key",
-    "summarize_exp3_intervention",
     "summarize_structure_diversity_intervention",
 ]

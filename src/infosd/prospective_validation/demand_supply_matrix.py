@@ -127,7 +127,6 @@ from ..memory_capacity.optimizers import set_optimizer_lr
 
 BUNDLE_SCHEMA: str = "infosd_prospective_fixed_d_demand_bundle"
 LEGACY_EXP1_BUNDLE_SCHEMA: str = "infosd_prospective_exp1_fixed_d_bundle"
-EXP1_BUNDLE_SCHEMA: str = BUNDLE_SCHEMA
 ACCEPTED_BUNDLE_SCHEMAS: frozenset[str] = frozenset({BUNDLE_SCHEMA, LEGACY_EXP1_BUNDLE_SCHEMA})
 
 PROSPECTIVE_QUEUE_SCHEMA: str = "infosd_prospective_run_queue"
@@ -251,9 +250,6 @@ DESIGN_GLOBAL_FIELDS: tuple[str, ...] = (
 DEMAND_CALIBRATION_M_TIERS: tuple[int, ...] = (512, 1024, 2048)
 DEMAND_BLIND_M_TIERS: tuple[int, ...] = (4096, 8192)
 DEMAND_ALL_M_TIERS: tuple[int, ...] = (512, 1024, 2048, 4096, 8192)
-EXP1_CALIBRATION_M_TIERS: tuple[int, ...] = DEMAND_CALIBRATION_M_TIERS
-EXP1_BLIND_M_TIERS: tuple[int, ...] = DEMAND_BLIND_M_TIERS
-EXP1_ALL_M_TIERS: tuple[int, ...] = DEMAND_ALL_M_TIERS
 
 PROSPECTIVE_CAPACITY_TIERS: tuple[str, ...] = ("8m", "20m", "50m", "125m", "300m")
 DEFAULT_MULTI_SEED_TIERS: tuple[str, ...] = ("20m", "50m", "125m")
@@ -303,10 +299,6 @@ PHASE_BLIND: str = "blind"
 CANONICAL_PHASES: tuple[str, str] = (PHASE_CALIBRATION, PHASE_BLIND)
 
 # Legacy constant aliases pointing to canonical phase names
-PHASE_EXP1_STAGE1: str = PHASE_CALIBRATION
-PHASE_EXP1_STAGE2: str = PHASE_BLIND
-PHASE_EXP2_STAGE1: str = PHASE_CALIBRATION
-PHASE_EXP2_STAGE2: str = PHASE_BLIND
 
 LEGACY_PHASE_EXP1_STAGE1: str = "stage1_calibrate"
 LEGACY_PHASE_EXP1_STAGE2: str = "stage2_blind"
@@ -1684,7 +1676,7 @@ def build_fixed_d_demand_bundles(
     # (essential when `train_npz` is clustered at UniRef90 90% rather than UniRef50 50%).
     if diamond_bin is not None and fam_train_pool:
         dmnd_exe_pre = Path(diamond_bin)
-        with tempfile.TemporaryDirectory(prefix="infosd_exp1_presep_", dir=str(splits_dir.parent)) as pre_td:
+        with tempfile.TemporaryDirectory(prefix="infosd_demand_presep_", dir=str(splits_dir.parent)) as pre_td:
             pre_tmp = Path(pre_td)
             tr_faa = pre_tmp / "cand_train.faa"
             tr_db = pre_tmp / "cand_train.dmnd"
@@ -2314,7 +2306,6 @@ def build_fixed_d_demand_bundles(
     return manifest
 
 
-build_exp1_controlled_bundles = build_fixed_d_demand_bundles
 
 
 class ProspectiveNaturalBundle:
@@ -4575,7 +4566,6 @@ def calibrate_pure_random_supply(
     return summary
 
 
-calibrate_random_supply = calibrate_pure_random_supply
 
 
 # --------------------------------------------------------------------------- #
@@ -5388,7 +5378,6 @@ def queue_demand_calibration_specs(
     return payload
 
 
-queue_exp1_stage1_specs = queue_demand_calibration_specs
 
 
 def _validated_exclusions(exclude_run_ids: Mapping[str, str], known_run_ids: Collection[str]) -> dict[str, str]:
@@ -6317,10 +6306,6 @@ __all__ = [
     "DEMAND_BLIND_M_TIERS",
     "DEMAND_BLIND_RECEIPT_SCHEMA",
     "DEMAND_CALIBRATION_M_TIERS",
-    "EXP1_ALL_M_TIERS",
-    "EXP1_BLIND_M_TIERS",
-    "EXP1_BUNDLE_SCHEMA",
-    "EXP1_CALIBRATION_M_TIERS",
     "EXPERIMENT_DEMAND_MATRIX",
     "EXPERIMENT_SUPPLY_COLLAPSE",
     "FROZEN_DEMAND_PREDICTION_SCHEMA",
@@ -6337,10 +6322,6 @@ __all__ = [
     "LEGACY_RANDOM_SUPPLY_CALIBRATION_SCHEMA",
     "PHASE_BLIND",
     "PHASE_CALIBRATION",
-    "PHASE_EXP1_STAGE1",
-    "PHASE_EXP1_STAGE2",
-    "PHASE_EXP2_STAGE1",
-    "PHASE_EXP2_STAGE2",
     "PROSPECTIVE_CAPACITY_TIERS",
     "PROSPECTIVE_NOMINAL_PARAMS",
     "PROSPECTIVE_QUEUE_SCHEMA",
@@ -6352,11 +6333,9 @@ __all__ = [
     "ProspectiveSequenceModel",
     "assess_supply_convergence",
     "bootstrap_threshold_capacities",
-    "build_exp1_controlled_bundles",
     "build_fixed_d_demand_bundles",
     "build_prospective_model",
     "calibrate_pure_random_supply",
-    "calibrate_random_supply",
     "canonicalize_experiment_name",
     "canonicalize_prospective_phase",
     "classify_demand_verdict",
@@ -6382,7 +6361,6 @@ __all__ = [
     "parse_nominal_params",
     "queue_demand_blind_specs",
     "queue_demand_calibration_specs",
-    "queue_exp1_stage1_specs",
     "queue_supply_blind_specs",
     "run_prospective_worker_queue",
     "solve_prospective_config_architecture",
