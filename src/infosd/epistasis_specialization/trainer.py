@@ -302,7 +302,7 @@ def build_flagship_fork_epistasis_run_spec(
         max_eval_sequences=int(max_eval_sequences),
         seed=int(seed),
         natural_arm_id=natural_arm_id,
-        extra_tags={"canonical_stage3_recipe": CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL},
+        extra_tags={"canonical_flagship_fork_recipe": CANONICAL_FLAGSHIP_FORK_EPISTASIS_LEVEL},
     )
 
 

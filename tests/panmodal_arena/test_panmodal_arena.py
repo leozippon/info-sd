@@ -986,7 +986,7 @@ def test_round3_bifurcated_gradients_per_row_homologs_thermal_jitter_and_summari
             assert not torch.allclose(e_tr1, e_tr2)
 
     # 5) `summarize_panmodal_arena.py` compatibility across ALL 3 new `isd_bifurcated_*` families
-    #    (plus automatic exclusion of pruned Round-2 `isd_flash_*` unless `include_pruned_round1=True`)
+    #    (plus automatic exclusion of pruned `isd_flash_*` unless `include_pruned_candidates=True`)
     mock_receipts: list[dict[str, Any]] = []
     all_test_fams = ("sota_hyplm_esmc", *ACTIVE_ISD_CANDIDATE_FAMILIES, "isd_flash_trimodal_looped_engram_se3_flow")
     for idx, fam in enumerate(all_test_fams):
@@ -1034,9 +1034,9 @@ def test_round3_bifurcated_gradients_per_row_homologs_thermal_jitter_and_summari
             }
         )
 
-    summary_active = summarize_arena_receipts(mock_receipts, include_pruned_round1=False)
+    summary_active = summarize_arena_receipts(mock_receipts, include_pruned_candidates=False)
     assert summary_active["counts"]["expected_isd_families"] == list(ACTIVE_ISD_CANDIDATE_FAMILIES)
-    assert summary_active["counts"]["n_pruned_round1_receipts_excluded"] == 2
+    assert summary_active["counts"]["n_pruned_candidate_receipts_excluded"] == 2
     by_lbl = {r["arch_label"]: r for r in summary_active["overall_leaderboard"]}
     assert set(by_lbl.keys()) == {"sota_hyplm_esmc", *ACTIVE_ISD_CANDIDATE_FAMILIES}
     for fam in ACTIVE_ISD_CANDIDATE_FAMILIES:
@@ -1044,7 +1044,7 @@ def test_round3_bifurcated_gradients_per_row_homologs_thermal_jitter_and_summari
         assert by_lbl[fam]["sat3600_missing"] is False
         assert by_lbl[fam]["beats_all_sota_gatekeepers_on_core_tracks"] is True
 
-    summary_with_pruned = summarize_arena_receipts(mock_receipts, include_pruned_round1=True)
+    summary_with_pruned = summarize_arena_receipts(mock_receipts, include_pruned_candidates=True)
     assert "isd_flash_trimodal_looped_engram_se3_flow" in {
         r["arch_label"] for r in summary_with_pruned["overall_leaderboard"]
     }
@@ -1601,7 +1601,7 @@ def test_champion_fusion_training_loss_wsd_cooldown_and_summarizer_flow_none() -
                 "final_milestone": fin_m,
             }
         )
-    summary_cf = summarize_arena_receipts(receipts_no_flow, include_pruned_round1=False)
+    summary_cf = summarize_arena_receipts(receipts_no_flow, include_pruned_candidates=False)
     assert summary_cf["metric_rankings"]["flow_pairwise_dist_r2"] == []
     assert "flow_pairwise_dist_r2" not in summary_cf["isd_vs_sota_head_to_head"]
     by_cf = {r["arch_label"]: r for r in summary_cf["overall_leaderboard"]}

@@ -162,7 +162,7 @@ def _sort_desc_none_last(rows: list[dict[str, Any]], key: str) -> list[dict[str,
 def summarize_arena_receipts(
     receipts: list[dict[str, Any]],
     *,
-    include_pruned_round1: bool = False,
+    include_pruned_candidates: bool = False,
 ) -> dict[str, Any]:
     """Aggregate pure-random (`sat3600`), `synthetic_gt_100m`, and optional natural-subset receipts."""
     pure_random_by_fam: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -174,7 +174,7 @@ def summarize_arena_receipts(
     for rec in receipts:
         ptype = str(rec.get("pool_type", ""))
         fam = _arch_family_of(rec)
-        if (not include_pruned_round1) and (fam in PRUNED_ISD_CANDIDATE_FAMILIES):
+        if (not include_pruned_candidates) and (fam in PRUNED_ISD_CANDIDATE_FAMILIES):
             n_pruned_excluded += 1
             continue
         if ptype == "pure_random":
@@ -659,7 +659,7 @@ def summarize_arena_receipts(
     prov = collect_runtime_provenance(
         {
             "sat3600_min_epochs": SAT3600_MIN_EPOCHS,
-            "include_pruned_round1": bool(include_pruned_round1),
+            "include_pruned_candidates": bool(include_pruned_candidates),
             "online_delta_cal_guardrail": ONLINE_DELTA_CAL_GUARDRAIL,
         },
         repo_root=REPO_ROOT,
@@ -672,7 +672,7 @@ def summarize_arena_receipts(
         "provenance": prov,
         "counts": {
             "n_total_receipts": len(receipts) - n_pruned_excluded,
-            "n_pruned_round1_receipts_excluded": n_pruned_excluded,
+            "n_pruned_candidate_receipts_excluded": n_pruned_excluded,
             "n_pure_random_receipts": sum(len(v) for v in pure_random_by_fam.values()),
             "n_sat3600_calibrated_families": sum(
                 1 for v in supply_calibration.values() if not v.get("sat3600_missing", True)
@@ -707,9 +707,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Destination path (default: <output-dir>/s3_5_step1_arena_summary.json)",
     )
     p.add_argument(
-        "--include-pruned-round1",
+        "--include-pruned-candidates",
         action="store_true",
-        help="Include pruned Round-1 ISD candidates if present in runs/",
+        help="Include pruned ISD candidates if present in runs/",
     )
     return p.parse_args(argv)
 
@@ -721,7 +721,7 @@ def main(argv: list[str] | None = None) -> int:
     dest = Path(args.summary_json) if args.summary_json is not None else (out_dir / "s3_5_step1_arena_summary.json")
 
     receipts = load_verified_arena_receipts(runs_dir)
-    summary = summarize_arena_receipts(receipts, include_pruned_round1=args.include_pruned_round1)
+    summary = summarize_arena_receipts(receipts, include_pruned_candidates=args.include_pruned_candidates)
     write_json_with_sha256(dest, summary)
     print(
         f"[panmodal-arena] Summarized {len(receipts)} receipts into {dest} "
