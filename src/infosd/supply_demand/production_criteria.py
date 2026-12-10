@@ -38,7 +38,8 @@ import numpy as np
 from scipy.stats import spearmanr
 
 from .analysis import _canonical_objective, _safe_float
-from .spec import assert_no_forbidden_infra_strings, objective_display_name
+from .spec import objective_display_name
+from ..core.io import assert_no_forbidden_infra_strings
 
 PRODUCTION_CRITERIA_SCHEMA: str = "plm_section4_production_criteria_v1"
 

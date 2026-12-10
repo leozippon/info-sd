@@ -46,7 +46,7 @@ from src.infosd.supply_demand.panmodal_b_ext import (  # noqa: E402
     summarize_scored_sequences,
     write_panmodal_report,
 )
-from src.infosd.supply_demand.spec import FORBIDDEN_INFRA_RE  # noqa: E402
+from src.infosd.core.io import FORBIDDEN_INFRA_RE  # noqa: E402
 
 
 # --------------------------------------------------------------------------- #

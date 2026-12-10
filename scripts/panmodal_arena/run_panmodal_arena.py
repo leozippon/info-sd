@@ -30,7 +30,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.architectures.spec import assert_no_forbidden_infra_strings, slugify_token  # noqa: E402
+from src.infosd.architectures.spec import slugify_token  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.distributed_eval import (  # noqa: E402
     broadcast_object_from_rank0,
     maybe_autospawn_torchrun,

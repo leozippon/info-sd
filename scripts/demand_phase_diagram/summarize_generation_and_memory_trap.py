@@ -49,17 +49,13 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.core.io import sha256_file
+from src.infosd.core.io import sha256_file, assert_no_forbidden_infra_strings
 from src.infosd.core.io_utils import write_json_with_sha256
 from src.infosd.supply_demand.memory_trap_eval import (
     _within_domain_zscore,
     partial_spearman_fwl,
 )
-from src.infosd.supply_demand.spec import (
-    assert_no_forbidden_infra_strings,
-    canonicalize_objective,
-    objective_display_name,
-)
+from src.infosd.supply_demand.spec import canonicalize_objective, objective_display_name
 
 MAX_SUMMARY_BYTES = 500 * 1024
 DELTA_CAL_REDLINE = 0.25

@@ -17,11 +17,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.architectures import (
-    ARCH_RUN_RECEIPT_SCHEMA,
-    OPTIMIZERS,
-    assert_no_forbidden_infra_strings,
-)
+from src.infosd.architectures import ARCH_RUN_RECEIPT_SCHEMA, OPTIMIZERS
+from src.infosd.core.io import assert_no_forbidden_infra_strings
 from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256
 
 SUMMARY_SCHEMA = "s1_architecture_suite_summary"

@@ -95,11 +95,11 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
     LOG2_20,
     ONLINE_DELTA_CAL_GUARDRAIL,
     ArenaModelSpec,
-    assert_no_forbidden_infra_strings,
     canonicalize_arena_family,
     exact_arena_param_breakdown,
     solve_arena_scale,
 )
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.provenance import collect_runtime_provenance  # noqa: E402
 from src.infosd.pure_sequence_flagship.calibration import fit_superfamily_demand_and_extrapolate  # noqa: E402
 from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256, sha256_file  # noqa: E402

@@ -33,11 +33,8 @@ from src.infosd.supply_demand.production_criteria import (  # noqa: E402
     estimate_k_useful_bits,
     load_calibrated_supply_profiles,
 )
-from src.infosd.supply_demand.spec import (  # noqa: E402
-    SCALE_SPECS,
-    assert_no_forbidden_infra_strings,
-    objective_display_name,
-)
+from src.infosd.supply_demand.spec import SCALE_SPECS, objective_display_name  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 
 PREREG_FORECAST_SCHEMA = "plm_preregistered_eq4b_uniref50_240m_forecast_v1"
 DEFAULT_STAGE1_SUMMARY = Path(

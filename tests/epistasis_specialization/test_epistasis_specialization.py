@@ -35,12 +35,8 @@ from src.infosd.epistasis_specialization import (
     verify_hetero_conditional_independence_gt,
 )
 from src.infosd.panmodal_arena.models import PanModalArenaModel
-from src.infosd.panmodal_arena.spec import (
-    AA20,
-    VOCAB_AA,
-    assert_no_forbidden_infra_strings,
-    build_toy_arena_spec,
-)
+from src.infosd.panmodal_arena.spec import AA20, VOCAB_AA, build_toy_arena_spec
+from src.infosd.core.io import assert_no_forbidden_infra_strings
 from src.infosd.synthetic_pool.evaluation import spearman_corr
 from src.infosd.synthetic_pool.hetero_benchmark import (
     HeteroBenchmarkConfig,

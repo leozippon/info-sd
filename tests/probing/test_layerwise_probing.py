@@ -72,12 +72,8 @@ from src.infosd.supply_demand.objectives import (
     encode_aa_sequence,
     prepare_ar_batch,
 )
-from src.infosd.supply_demand.spec import (
-    AA20,
-    SCALE_SPECS,
-    Stage2RunSpec,
-    assert_no_forbidden_infra_strings,
-)
+from src.infosd.supply_demand.spec import AA20, SCALE_SPECS, Stage2RunSpec
+from src.infosd.core.io import assert_no_forbidden_infra_strings
 from src.infosd.supply_demand.training import CHECKPOINT_SCHEMA, atomic_torch_save
 
 

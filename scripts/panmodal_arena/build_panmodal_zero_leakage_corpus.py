@@ -88,11 +88,8 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     sha256_file,
 )
 from src.infosd.supply_demand.objectives import PackedSequenceStore  # noqa: E402
-from src.infosd.supply_demand.spec import (  # noqa: E402
-    AA20,
-    AA_TO_ID,
-    assert_no_forbidden_infra_strings,
-)
+from src.infosd.supply_demand.spec import AA20, AA_TO_ID  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 
 PANMODAL_CORPUS_SCHEMA = "panmodal_zero_leakage_corpus_bundle"
 PANMODAL_AUDIT_SCHEMA = "panmodal_zero_leakage_audit_receipt"

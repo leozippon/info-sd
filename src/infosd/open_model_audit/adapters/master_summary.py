@@ -14,13 +14,12 @@ Strictly pure-Python / stdlib + lightweight JSON reading (zero torch imports, ze
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from src.infosd.core.io import sha256_file
+from src.infosd.core.io import FORBIDDEN_INFRA_RE, sha256_file
 from src.infosd.open_model_audit.adapters.roster import (
     ARM_METADATA,
     DIMA_4_ARMS,
@@ -46,13 +45,6 @@ from src.infosd.open_model_audit.adapters.roster import (
 )
 
 SCHEMA = "unified_master_summary_v1"
-
-# Guard against accidentally writing disposable pod or cluster node identifiers.
-FORBIDDEN_INFRA_RE = re.compile(
-    r"\b(?:[a-z0-9-]+-master-\d+|[a-z0-9-]+-worker-\d+|worker-\d+\.k8s|10\.\d+\.\d+\.\d+)\b",
-    re.IGNORECASE,
-)
-
 
 @dataclass(frozen=True)
 class ArtifactSpec:

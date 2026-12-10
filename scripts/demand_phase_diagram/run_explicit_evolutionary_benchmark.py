@@ -40,12 +40,8 @@ from src.infosd.evolutionary_benchmark.runner import (
     run_s2_4_explicit_evolutionary_benchmark,
 )
 from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256
-from src.infosd.supply_demand.spec import (
-    LN2,
-    LOG2_20,
-    VOCAB_AA,
-    assert_no_forbidden_infra_strings,
-)
+from src.infosd.supply_demand.spec import LN2, LOG2_20, VOCAB_AA
+from src.infosd.core.io import assert_no_forbidden_infra_strings
 
 
 def _resolve_git_commit(explicit: str | None = None) -> str:

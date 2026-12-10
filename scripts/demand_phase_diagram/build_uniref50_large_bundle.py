@@ -51,11 +51,8 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     save_packed_split_npz,
     seq_sha256,
 )
-from src.infosd.supply_demand.spec import (  # noqa: E402
-    Stage2RunSpec,
-    assert_no_forbidden_infra_strings,
-    slugify_token,
-)
+from src.infosd.supply_demand.spec import Stage2RunSpec, slugify_token  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 
 UNIREF50_LARGE_MANIFEST_SCHEMA = "stage2_p2_uniref50_240m_manifest_v1"
 DEFAULT_MILESTONES: tuple[int, ...] = (1, 2, 5, 8, 10, 12, 15, 20, 25)

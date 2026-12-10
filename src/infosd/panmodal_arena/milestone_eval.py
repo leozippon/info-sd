@@ -27,7 +27,8 @@ import torch.distributed as dist
 from torch import nn
 
 from ..architectures.backbone import ArchitectureTransformer
-from ..architectures.spec import INPUT_VOCAB_SIZE, assert_no_forbidden_infra_strings
+from ..architectures.spec import INPUT_VOCAB_SIZE
+from ..core.io import assert_no_forbidden_infra_strings
 from ..distributed_eval import EvalDistContext, broadcast_object_from_rank0
 from ..provenance import canonical_config_snapshot_and_sha256
 from ..supply_demand.corpus import Stage2Bundle, sha256_file

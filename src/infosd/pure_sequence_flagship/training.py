@@ -69,10 +69,10 @@ from .spec import (
     LN2,
     NextGenRunSpec,
     VOCAB_AA,
-    assert_no_forbidden_infra_strings,
     compute_active_compute_equivalent_params,
     objective_display_name,
 )
+from ..core.io import assert_no_forbidden_infra_strings
 
 NEXTGEN_RUN_RECEIPT_SCHEMA: str = "s3_4_nextgen_run_receipt"
 NEXTGEN_CKPT_SCHEMA: str = "s3_4_nextgen_ckpt"

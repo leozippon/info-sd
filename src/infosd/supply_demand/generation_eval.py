@@ -78,13 +78,13 @@ from .spec import (
     PAD_TOKEN_ID,
     SCALE_SPECS,
     VOCAB_AA,
-    assert_no_forbidden_infra_strings,
     canonicalize_objective,
     default_mask_rate_for_objective,
     is_fixed_mask_objective,
     objective_display_name,
     slugify_token,
 )
+from ..core.io import assert_no_forbidden_infra_strings
 
 GENERATION_EVAL_CHECKPOINT_SCHEMA = "controlled_generation_checkpoint_eval_v1"
 GENERATION_EVAL_CAMPAIGN_SCHEMA = "controlled_generation_campaign_summary_v1"

@@ -61,9 +61,9 @@ from ..panmodal_arena.spec import (
     ONLINE_DELTA_CAL_GUARDRAIL,
     PAD_AA_ID,
     VOCAB_AA,
-    assert_no_forbidden_infra_strings,
     exact_arena_param_breakdown,
 )
+from ..core.io import assert_no_forbidden_infra_strings
 from ..provenance import (
     collect_runtime_provenance,
     extract_recorded_config_sha256,

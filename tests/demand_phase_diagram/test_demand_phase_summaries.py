@@ -13,7 +13,7 @@ from scripts.probing.summarize_layerwise_probing import build_summary as summari
 from scripts.demand_phase_diagram.summarize_large_scale import summarize_large_scale_suite
 from scripts.demand_phase_diagram.summarize_supply_ablations import summarize_supply_ablations
 from src.infosd.supply_demand.production_criteria import synthesize_production_criteria
-from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings
+from src.infosd.core.io import assert_no_forbidden_infra_strings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAX_SUMMARY_BYTES = 500 * 1024

@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from ..core.io import FORBIDDEN_INFRA_RE, assert_no_forbidden_infra_strings
+
 AA20: str = "ACDEFGHIKLMNPQRSTVWY"
 AA_TO_ID: dict[str, int] = {aa: idx for idx, aa in enumerate(AA20)}
 VOCAB_AA: int = 20
@@ -120,11 +122,6 @@ def vram_safe_micro_batch_cap(
             return min(cap, 64)
     return cap
 
-FORBIDDEN_INFRA_RE = re.compile(
-    r"(?:\b(?:[a-z0-9_-]*master-\d+|[a-z0-9_-]*worker-\d+|worker-\d+\.k8s|node[-_]?\d*|10\.\d+\.\d+\.\d+)\b)",
-    re.IGNORECASE,
-)
-
 
 def slugify_token(value: str | float | int) -> str:
     """Convert a scale or numeric token into a clean ASCII identifier slug."""
@@ -135,23 +132,6 @@ def slugify_token(value: str | float | int) -> str:
     if FORBIDDEN_INFRA_RE.search(cleaned):
         raise ValueError(f"Slug {cleaned!r} matched forbidden infrastructure pattern")
     return cleaned
-
-
-def assert_no_forbidden_infra_strings(obj: Any, *, label: str = "payload") -> None:
-    """Recursively verify that no cluster/pod/node/IP identifier appears in persisted data."""
-    if isinstance(obj, str):
-        match = FORBIDDEN_INFRA_RE.search(obj)
-        if match is not None:
-            raise ValueError(
-                f"{label} contains forbidden cluster/pod identifier: {match.group(0)!r}"
-            )
-    elif isinstance(obj, Mapping):
-        for k, v in obj.items():
-            assert_no_forbidden_infra_strings(k, label=f"{label}.key")
-            assert_no_forbidden_infra_strings(v, label=f"{label}[{k!r}]")
-    elif isinstance(obj, (list, tuple, set)):
-        for idx, item in enumerate(obj):
-            assert_no_forbidden_infra_strings(item, label=f"{label}[{idx}]")
 
 
 @dataclass(frozen=True)

@@ -42,7 +42,8 @@ from src.infosd.distributed_eval import (  # noqa: E402
 )
 from src.infosd.multimodal.data import Multimodal3DBundle  # noqa: E402
 from src.infosd.multimodal.model import MultiTrackProteinTransformer, count_multimodal_parameters  # noqa: E402
-from src.infosd.multimodal.spec import MultimodalRunSpec, assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.multimodal.spec import MultimodalRunSpec  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.multimodal.track_bits import (  # noqa: E402
     DPLM2_STRUCT_CODEBOOK_SIZE,
     ESM3_STRUCT_CODEBOOK_SIZE,

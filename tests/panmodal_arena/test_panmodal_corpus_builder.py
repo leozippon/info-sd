@@ -49,10 +49,8 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     seq_sha256,
     sha256_file,
 )
-from src.infosd.supply_demand.spec import (  # noqa: E402
-    AA20,
-    assert_no_forbidden_infra_strings,
-)
+from src.infosd.supply_demand.spec import AA20  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 
 
 def _make_distinct_beta_zigzag_pdb_text(sequence: str, *, bfactor: float = 90.0) -> str:

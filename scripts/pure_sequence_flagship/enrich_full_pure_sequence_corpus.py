@@ -64,7 +64,7 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     save_packed_split_npz,
     seq_sha256,
 )
-from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 
 
 def _now_utc() -> str:

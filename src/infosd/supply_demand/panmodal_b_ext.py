@@ -103,7 +103,7 @@ from src.infosd.open_model_audit.metrics import (
     deterministic_mdm_stratum_mask,
     per_position_aa20_bits_at_temperature,
 )
-from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings
+from src.infosd.core.io import assert_no_forbidden_infra_strings
 
 PANMODAL_REPORT_SCHEMA = "panmodal_b_ext_report_v1"
 PANMODAL_SUMMARY_SCHEMA = "panmodal_b_ext_summary_v1"

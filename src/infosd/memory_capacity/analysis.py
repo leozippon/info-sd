@@ -11,14 +11,13 @@ Aggregates completed per-run JSON receipts (``plm_parametric_capacity_run_v1``) 
   5. Methodological ablations (weight decay, strict FP32 vs BF16, single cosine vs dedicated horizon).
 
 Pure Python + NumPy + SciPy (zero GPU / PyTorch runtime dependency) with SHA-256 sidecar verification
-and strict ``FORBIDDEN_INFRA_RE`` infrastructure-hygiene enforcement.
+and strict infrastructure-hygiene enforcement.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 
-import json
 import math
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,17 +27,9 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.special import expit
 
-from src.infosd.core.io import sha256_file
+from src.infosd.core.io import assert_no_forbidden_infra_strings, sha256_file
 from src.infosd.core.io_utils import load_json_file, write_json_with_sha256
-from src.infosd.open_model_audit.adapters.master_summary import FORBIDDEN_INFRA_RE
-
-from .spec import (
-    EXTENDED_SCALE_ORDER,
-    LOG2_20,
-    assert_no_forbidden_infra_strings,
-    canonicalize_paradigm,
-    paradigm_display_name,
-)
+from .spec import EXTENDED_SCALE_ORDER, LOG2_20, canonicalize_paradigm, paradigm_display_name
 
 SUMMARY_SCHEMA = "plm_parametric_capacity_summary_v1"
 ACCEPTED_RUN_SCHEMAS = frozenset(
@@ -762,12 +753,6 @@ def _parse_quadrature_profile(raw: Any) -> tuple[np.ndarray, np.ndarray] | None:
 def _normalize_run_receipt(doc: dict[str, Any], source_label: str) -> dict[str, Any]:
     """Normalize both nested ('memory_capacity_run_v1') and flat ('plm_parametric_capacity_run_v1') receipts."""
     assert_no_forbidden_infra_strings(doc, label=source_label)
-    raw_text = json.dumps(doc, sort_keys=True)
-    m = FORBIDDEN_INFRA_RE.search(raw_text)
-    if m is not None:
-        raise ValueError(
-            f"{source_label} contains forbidden infra identifier: {m.group(0)!r}"
-        )
 
     if "exposures" in doc and "H_data_bits" in doc:
         norm = dict(doc)
@@ -2318,13 +2303,6 @@ def summarize_memory_capacity_campaign(
     }
 
     assert_no_forbidden_infra_strings(summary, label="parametric_capacity_summary")
-    serialized = json.dumps(summary, indent=2, sort_keys=True, allow_nan=False)
-    match = FORBIDDEN_INFRA_RE.search(serialized)
-    if match:
-        raise ValueError(
-            f"Refusing to emit parametric capacity summary containing forbidden infra token: "
-            f"{match.group(0)!r}"
-        )
 
     if out_path is not None:
         write_json_with_sha256(Path(out_path), summary)

@@ -14,7 +14,6 @@ from ..supply_demand.spec import (
     DEFAULT_MILESTONE_EPOCHS,
     EXTENDED_SCALE_ORDER,
     FIXED_MASK_OBJECTIVE_RATES,
-    FORBIDDEN_INFRA_RE,
     INPUT_VOCAB_SIZE,
     LN2,
     LOG2_20,
@@ -26,7 +25,6 @@ from ..supply_demand.spec import (
     SCALE_SPECS,
     VOCAB_AA,
     ScaleSpec,
-    assert_no_forbidden_infra_strings,
     canonicalize_objective,
     choose_milestone_epochs,
     default_mask_rate_for_objective,
@@ -34,6 +32,7 @@ from ..supply_demand.spec import (
     objective_display_name,
     slugify_token,
 )
+from ..core.io import assert_no_forbidden_infra_strings
 
 FIXED_SEQ_LEN: int = 256
 FIXED_SPECIAL_TOKEN_ID: int = 20  # Fixed-length Stage-1 convention (<BOS> for AR, <MASK> for MLM/MDM)
@@ -943,7 +942,6 @@ __all__ = [
     "FIXED_MASK_OBJECTIVE_RATES",
     "FIXED_SEQ_LEN",
     "FIXED_SPECIAL_TOKEN_ID",
-    "FORBIDDEN_INFRA_RE",
     "INPUT_VOCAB_SIZE",
     "LN2",
     "LOG2_20",
@@ -960,7 +958,6 @@ __all__ = [
     "SCALE_SPECS",
     "ScaleSpec",
     "VOCAB_AA",
-    "assert_no_forbidden_infra_strings",
     "build_architecture_spec",
     "canonicalize_objective",
     "choose_milestone_epochs",

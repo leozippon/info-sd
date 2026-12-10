@@ -37,13 +37,13 @@ from ..architectures.spec import (
     SCALE_SPECS,
     ScaleSpec,
     VOCAB_AA,
-    assert_no_forbidden_infra_strings,
     canonicalize_objective,
     choose_milestone_epochs,
     objective_display_name,
     slugify_token,
     validate_engram_orders,
 )
+from ..core.io import assert_no_forbidden_infra_strings
 
 NEXTGEN_DEFAULT_OBJECTIVE: str = "mlm_15"
 
@@ -740,7 +740,6 @@ __all__ = [
     "PAD_TOKEN_ID",
     "ScaleSpec",
     "VOCAB_AA",
-    "assert_no_forbidden_infra_strings",
     "build_iso_flops_dense_scale_spec",
     "build_nextgen_architecture_spec",
     "build_scale_spec_for_p_core",

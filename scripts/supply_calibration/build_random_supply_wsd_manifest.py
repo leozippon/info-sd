@@ -12,11 +12,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.infosd.memory_capacity.spec import (  # noqa: E402
-    SCALE_SPECS,
-    assert_no_forbidden_infra_strings,
-    build_stage1_wsd_calibration_runs,
-)
+from src.infosd.memory_capacity.spec import SCALE_SPECS, build_stage1_wsd_calibration_runs  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.core.io_utils import write_json_with_sha256  # noqa: E402
 
 MANIFEST_SCHEMA = "plm_parametric_capacity_stage1_wsd_manifest_v1"

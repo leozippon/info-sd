@@ -42,12 +42,12 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
 )
 from src.infosd.supply_demand.model import VariableLengthProteinTransformer  # noqa: E402
 from src.infosd.supply_demand.spec import (  # noqa: E402
-    assert_no_forbidden_infra_strings,
     canonicalize_objective,
     choose_milestone_epochs,
     objective_display_name,
     slugify_token,
 )
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.supply_demand.training import (  # noqa: E402
     SharedLeaseManager,
     atomic_torch_save,

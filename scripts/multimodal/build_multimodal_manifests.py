@@ -30,11 +30,11 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.infosd.multimodal.spec import (  # noqa: E402
     MultimodalRunSpec,
-    assert_no_forbidden_infra_strings,
     choose_milestone_epochs,
     default_struct_drop_prob_for_mode,
     format_multimodal_run_id,
 )
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.multimodal.training import is_multimodal_run_completed  # noqa: E402
 from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256  # noqa: E402
 

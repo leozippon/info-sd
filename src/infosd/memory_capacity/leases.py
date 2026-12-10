@@ -16,8 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from ..core.io import sha256_file
-from .spec import RunSpec, assert_no_forbidden_infra_strings
+from ..core.io import sha256_file, assert_no_forbidden_infra_strings
+from .spec import RunSpec
 
 LEASE_SCHEMA = "plm_parametric_capacity_lease_v1"
 COMPLETED_STATUSES = frozenset({"completed", "complete"})

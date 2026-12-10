@@ -67,7 +67,7 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     save_packed_split_npz,
     seq_sha256,
 )
-from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 
 AA20_BYTES = b"ACDEFGHIKLMNPQRSTVWY"
 PFAM_RE = re.compile(r"_(PF\d{5})_(\d+)$")

@@ -61,14 +61,8 @@ class _InfoSDJsonLoader:
     def dump(obj, fp, *a, **kw):
         return _raw_json.dump(obj, fp, *a, **kw)
 json = _InfoSDJsonLoader()
-from src.infosd.architectures.spec import (  # noqa: E402
-    AA20,
-    AA_TO_ID,
-    LOG2_20,
-    VOCAB_AA,
-    assert_no_forbidden_infra_strings,
-    slugify_token,
-)
+from src.infosd.architectures.spec import AA20, AA_TO_ID, LOG2_20, VOCAB_AA, slugify_token  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.distributed_eval import (  # noqa: E402
     EvalDistContext,
     broadcast_object_from_rank0,

@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from datetime import datetime, timezone
-import json
 import os
 from pathlib import Path
 import shutil
@@ -35,14 +34,13 @@ if str(ROOT) not in sys.path:
 
 import torch  # noqa: E402
 
-from src.infosd.core.io import sha256_file  # noqa: E402
+from src.infosd.core.io import FORBIDDEN_INFRA_RE, assert_no_forbidden_infra_strings, sha256_file  # noqa: E402
 from src.infosd.memory_capacity.analysis import summarize_memory_capacity_campaign  # noqa: E402
 from src.infosd.memory_capacity.spec import (  # noqa: E402
     LR_SCHEDULES,
     PARADIGMS,
     SCALE_ORDER,
     RunSpec,
-    assert_no_forbidden_infra_strings,
     build_campaign_runs,
     canonicalize_paradigm,
 )
@@ -52,7 +50,6 @@ from src.infosd.memory_capacity.training import (  # noqa: E402
     execute_run,
 )
 from src.infosd.core.io_utils import load_json_file, write_json_with_sha256  # noqa: E402
-from src.infosd.open_model_audit.adapters.master_summary import FORBIDDEN_INFRA_RE  # noqa: E402
 
 VALID_TRACKS: tuple[str, ...] = (
     "primary",
@@ -74,12 +71,6 @@ def _redact_infra(text: str) -> str:
 
 def _write_checked_json(path: Path, payload: dict[str, Any]) -> str:
     assert_no_forbidden_infra_strings(payload, label=path.name)
-    serialized = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
-    match = FORBIDDEN_INFRA_RE.search(serialized)
-    if match:
-        raise ValueError(
-            f"Refusing to write {path.name} containing forbidden infra identifier: {match.group(0)!r}"
-        )
     return write_json_with_sha256(path, payload)
 
 

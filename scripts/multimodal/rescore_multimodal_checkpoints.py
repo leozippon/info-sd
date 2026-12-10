@@ -50,10 +50,10 @@ from src.infosd.multimodal.model import MultiTrackProteinTransformer, count_mult
 from src.infosd.multimodal.spec import (  # noqa: E402
     LOG2_20,
     MultimodalRunSpec,
-    assert_no_forbidden_infra_strings,
     canonicalize_mode,
     canonicalize_objective,
 )
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.multimodal.track_bits import evaluate_joint_to_seq_structure_track  # noqa: E402
 from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256  # noqa: E402
 from src.infosd.supply_demand.evaluation import (  # noqa: E402

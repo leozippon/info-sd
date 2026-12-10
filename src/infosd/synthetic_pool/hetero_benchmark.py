@@ -67,7 +67,7 @@ from ..supply_demand.corpus import (
     sha256_file,
 )
 from ..supply_demand.objectives import PackedSequenceStore, encode_aa_sequence
-from ..supply_demand.spec import assert_no_forbidden_infra_strings
+from ..core.io import assert_no_forbidden_infra_strings
 from .evaluation import binary_auroc, pearson_corr, spearman_corr
 
 HETERO_BENCHMARK_SCHEMA: str = "synthetic_gt_hetero_bundle"

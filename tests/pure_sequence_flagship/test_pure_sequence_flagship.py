@@ -383,7 +383,7 @@ def test_stage3_flagship_7pillar_endgame_and_provenance_ledger(tmp_path: Path, m
     import json
     import sys
     from scripts.pure_sequence_flagship import evaluate_pure_sequence_flagship as eg
-    from src.infosd.pure_sequence_flagship import assert_no_forbidden_infra_strings
+    from src.infosd.core.io import assert_no_forbidden_infra_strings
     from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256
 
     bundle_dir = REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_expanded_bundle"

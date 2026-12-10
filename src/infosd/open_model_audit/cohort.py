@@ -2242,7 +2242,7 @@ def scan_uniref50_depth_buckets_parallel(
 
 def validate_canonical_open_audit_bundle(bundle_dir: Path | str) -> dict[str, Any]:
     """Programmatically verify all quantitative, physical, and zero-leakage invariants of ``open_audit_bundle``."""
-    from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings
+    from src.infosd.core.io import assert_no_forbidden_infra_strings
 
     bdir = Path(bundle_dir).resolve()
     bundle = OpenAuditBundle(bdir)

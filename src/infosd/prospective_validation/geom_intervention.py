@@ -105,11 +105,11 @@ from ..panmodal_arena.spec import (
     ONLINE_DELTA_CAL_GUARDRAIL,
     VOCAB_AA,
     ArenaModelSpec,
-    assert_no_forbidden_infra_strings,
     build_toy_arena_spec,
     exact_arena_param_breakdown,
     solve_arena_scale,
 )
+from ..core.io import assert_no_forbidden_infra_strings
 from ..panmodal_arena.training import (
     _extract_packed_3d_document_tensors,
     atomic_torch_save_streaming_sha256,

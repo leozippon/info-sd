@@ -38,7 +38,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256, sha256_file
-from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings
+from src.infosd.core.io import assert_no_forbidden_infra_strings
 
 LOG2_20 = math.log2(20.0)
 OBJ_ORDER = ("ar", "mlm_15", "mdm")

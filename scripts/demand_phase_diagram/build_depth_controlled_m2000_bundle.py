@@ -43,10 +43,8 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     atomic_write_json_with_sha256,
     save_packed_split_npz,
 )
-from src.infosd.supply_demand.spec import (  # noqa: E402
-    Stage2RunSpec,
-    assert_no_forbidden_infra_strings,
-)
+from src.infosd.supply_demand.spec import Stage2RunSpec  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.open_model_audit.adapters.proteinmpnn_adapter import ProteinMPNNAdapter  # noqa: E402
 
 KNOB3_M2000_MANIFEST_SCHEMA = "stage2_p2_knob3_m2000_t0p1_manifest_v1"

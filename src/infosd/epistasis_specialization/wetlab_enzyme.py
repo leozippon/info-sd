@@ -35,13 +35,8 @@ from ..panmodal_arena.evaluation import (
     is_near_identical_homolog_tokens,
     unwrap_arena_model,
 )
-from ..panmodal_arena.spec import (
-    AA20,
-    AA_TO_ID,
-    PAD_AA_ID,
-    VOCAB_AA,
-    assert_no_forbidden_infra_strings,
-)
+from ..panmodal_arena.spec import AA20, AA_TO_ID, PAD_AA_ID, VOCAB_AA
+from ..core.io import assert_no_forbidden_infra_strings
 from ..supply_demand.objectives import encode_aa_sequence
 from ..synthetic_pool.evaluation import binary_auroc, spearman_corr
 from .protocol import (

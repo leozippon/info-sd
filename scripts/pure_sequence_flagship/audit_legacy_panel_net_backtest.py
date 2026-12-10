@@ -51,10 +51,10 @@ from src.infosd.pure_sequence_flagship import (  # noqa: E402
     LN2,
     LOG2_20,
     MASK_TOKEN_ID,
-    assert_no_forbidden_infra_strings,
     compute_active_compute_equivalent_params,
     count_architecture_parameters,
 )
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.supply_demand.corpus import (  # noqa: E402
     atomic_write_json_with_sha256,
     load_packed_split_npz,

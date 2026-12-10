@@ -17,7 +17,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.infosd.core.io_utils import write_json_with_sha256
 from src.infosd.supply_demand.analysis import _canonical_objective, _safe_float
-from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings
+from src.infosd.core.io import assert_no_forbidden_infra_strings
 
 SCHEMA_VERSION = "multimodal_supply_demand_phase2_summary_v1"
 SCALE_ORDER = ("0.5m", "2m", "8m", "35m", "150m")

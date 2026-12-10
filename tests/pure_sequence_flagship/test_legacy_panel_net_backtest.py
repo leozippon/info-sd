@@ -381,7 +381,7 @@ def test_net_metric_filtering_and_three_tier_conservation() -> None:
 
 def test_canonical_backtest_receipt_integrity_and_invariants() -> None:
     import json
-    from src.infosd.pure_sequence_flagship import assert_no_forbidden_infra_strings
+    from src.infosd.core.io import assert_no_forbidden_infra_strings
 
     receipt_path = (
         REPO_ROOT

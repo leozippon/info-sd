@@ -8,15 +8,8 @@ import re
 from typing import Any
 
 from ..architectures.engram import distinct_primes_near
-from ..architectures.spec import (
-    AA20,
-    AA_TO_ID,
-    LN2,
-    LOG2_20,
-    VOCAB_AA,
-    assert_no_forbidden_infra_strings,
-    slugify_token,
-)
+from ..architectures.spec import AA20, AA_TO_ID, LN2, LOG2_20, VOCAB_AA, slugify_token
+from ..core.io import assert_no_forbidden_infra_strings
 
 ARENA_QUEUE_SCHEMA: str = "panmodal_arena_queue"
 ARENA_RUN_RECEIPT_SCHEMA: str = "panmodal_arena_run_receipt"

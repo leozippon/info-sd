@@ -35,7 +35,7 @@ from src.infosd.supply_demand.generation_eval import (
     CONFIDENT_MIN_PTM,
     REGULAR_SEQUENCE_MIN_H_BITS,
 )
-from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings
+from src.infosd.core.io import assert_no_forbidden_infra_strings
 
 S3_2_SUMMARY_SCHEMA = "s3_2_main_study_af3_summary_v1"
 

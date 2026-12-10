@@ -41,7 +41,6 @@ from src.infosd.architectures import (
     LoopedConfig,
     MultiHeadPrimeEngramLookup,
     ResidualRoutingConfig,
-    assert_no_forbidden_infra_strings,
     build_architecture_optimizer,
     build_architecture_spec,
     build_mini_synthetic_fixture,
@@ -55,6 +54,7 @@ from src.infosd.architectures import (
     sinkhorn_knopp_birkhoff,
     validate_engram_orders,
 )
+from src.infosd.core.io import assert_no_forbidden_infra_strings
 from src.infosd.architectures.engram import _is_prime
 from src.infosd.supply_demand.objectives import prepare_objective_batch
 

@@ -55,10 +55,10 @@ from src.infosd.multimodal_design.spec import (  # noqa: E402
     AA_TO_ID,
     LOG2_20,
     S2PanmodalRunSpec,
-    assert_no_forbidden_infra_strings,
     choose_milestone_epochs,
     slugify_token,
 )
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.multimodal_design.star_matrix import (  # noqa: E402
     ENV_NUM_SLOTS,
     MSA_FEATURE_DIM,

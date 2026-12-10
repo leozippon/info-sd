@@ -36,10 +36,10 @@ from src.infosd.memory_capacity.spec import (  # noqa: E402
     SEQ_LEN,
     SPECIAL_TOKEN_ID,
     VOCAB_AA,
-    assert_no_forbidden_infra_strings,
     build_campaign_runs,
     choose_global_batch_size,
 )
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.memory_capacity.training import (  # noqa: E402
     build_optimizer,
     compute_cosine_lr,

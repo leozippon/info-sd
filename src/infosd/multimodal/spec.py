@@ -40,7 +40,6 @@ from ..supply_demand.spec import (
     SCALE_SPECS,
     VOCAB_AA,
     ScaleSpec,
-    assert_no_forbidden_infra_strings,
     canonicalize_objective,
     choose_milestone_epochs,
     default_mask_rate_for_objective,
@@ -50,6 +49,7 @@ from ..supply_demand.spec import (
     slugify_token,
     vram_safe_micro_batch_cap,
 )
+from ..core.io import assert_no_forbidden_infra_strings
 
 MULTIMODAL_MODES: tuple[str, ...] = ("pure_seq", "struct_cond", "joint_to_seq")
 
@@ -330,7 +330,6 @@ __all__ = [
     "THREEDI_TO_ID",
     "VOCAB_3DI",
     "VOCAB_AA",
-    "assert_no_forbidden_infra_strings",
     "canonicalize_mode",
     "canonicalize_objective",
     "choose_milestone_epochs",

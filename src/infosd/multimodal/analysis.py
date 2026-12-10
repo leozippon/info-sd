@@ -8,13 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from ..supply_demand.analysis import _log_linear_first_crossing, _safe_float
-from .spec import (
-    LOG2_20,
-    assert_no_forbidden_infra_strings,
-    canonicalize_mode,
-    canonicalize_objective,
-    objective_display_name,
-)
+from .spec import LOG2_20, canonicalize_mode, canonicalize_objective, objective_display_name
+from ..core.io import assert_no_forbidden_infra_strings
 from .training import MULTIMODAL_RECEIPT_SCHEMA
 
 MULTIMODAL_ANALYSIS_SCHEMA = "plm_multimodal_analysis_v1"

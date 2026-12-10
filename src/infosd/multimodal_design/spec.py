@@ -32,7 +32,6 @@ from ..supply_demand.spec import (
     SCALE_SPECS,
     VOCAB_AA,
     ScaleSpec,
-    assert_no_forbidden_infra_strings,
     canonicalize_objective,
     choose_milestone_epochs,
     default_mask_rate_for_objective,
@@ -42,6 +41,7 @@ from ..supply_demand.spec import (
     slugify_token,
     vram_safe_micro_batch_cap,
 )
+from ..core.io import assert_no_forbidden_infra_strings
 
 SYNTHETIC_SEQ_LEN: int = 256
 VOCAB_Z_TRACK: int = 20
@@ -669,7 +669,6 @@ __all__ = [
     "VOCAB_FUSION_ARMS",
     "VOCAB_Z_TRACK",
     "assert_clean_identifier",
-    "assert_no_forbidden_infra_strings",
     "canonicalize_objective",
     "choose_milestone_epochs",
     "default_mask_rate_for_objective",

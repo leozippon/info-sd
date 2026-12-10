@@ -19,7 +19,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.infosd.core.io_utils import write_json_with_sha256
-from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings, canonicalize_objective
+from src.infosd.supply_demand.spec import canonicalize_objective
+from src.infosd.core.io import assert_no_forbidden_infra_strings
 
 SCHEMA_VERSION = "layerwise_probing_phase2_summary_v1"
 

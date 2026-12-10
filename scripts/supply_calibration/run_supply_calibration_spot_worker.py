@@ -41,7 +41,7 @@ from src.infosd.memory_capacity.training import (  # noqa: E402
     execute_run,
     setup_distributed,
 )
-from src.infosd.open_model_audit.adapters.master_summary import FORBIDDEN_INFRA_RE  # noqa: E402
+from src.infosd.core.io import FORBIDDEN_INFRA_RE  # noqa: E402
 
 
 def _utc_now() -> str:

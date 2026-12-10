@@ -67,10 +67,10 @@ from src.infosd.supply_demand.spec import (  # noqa: E402
     AA20,
     LOG2_20,
     Stage2RunSpec,
-    assert_no_forbidden_infra_strings,
     canonicalize_objective,
     objective_display_name,
 )
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 
 SPLITS_MANIFEST_SCHEMA = "s2_3_equal_backbone_eval_splits_manifest"
 EVAL_RECEIPTS_SCHEMA = "s2_3_equal_backbone_eval_receipts"

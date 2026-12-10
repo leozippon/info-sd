@@ -32,7 +32,8 @@ from scripts.panmodal_arena.eval_m2000_multiseed_independent import (
     resolve_finalist_run_id,
 )
 from scripts.panmodal_arena.run_panmodal_arena import load_arena_queue_json
-from src.infosd.architectures.spec import AA20, LOG2_20, assert_no_forbidden_infra_strings
+from src.infosd.architectures.spec import AA20, LOG2_20
+from src.infosd.core.io import assert_no_forbidden_infra_strings
 from src.infosd.panmodal_arena.models import PanModalArenaModel
 from src.infosd.panmodal_arena.spec import (
     ARENA_CHECKPOINT_SCHEMA,

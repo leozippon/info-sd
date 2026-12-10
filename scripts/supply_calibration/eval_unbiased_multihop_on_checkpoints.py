@@ -28,10 +28,10 @@ from src.infosd.architectures import (  # noqa: E402
     ArchitectureRunSpec,
     ArchitectureTransformer,
     SyntheticPoolSlice,
-    assert_no_forbidden_infra_strings,
     evaluate_synthetic_layerwise_probes,
     load_synthetic_pool_slice,
 )
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.multimodal_design.evaluation import (  # noqa: E402
     DualPoolBenchmarkBundle,
     evaluate_layerwise_ridge_probes,

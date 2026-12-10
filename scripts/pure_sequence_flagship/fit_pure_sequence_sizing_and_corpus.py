@@ -43,13 +43,13 @@ from src.infosd.pure_sequence_flagship import (  # noqa: E402
     NextGenArchitectureSpec,
     NextGenRunSpec,
     SIZING_RECEIPT_SCHEMA,
-    assert_no_forbidden_infra_strings,
     build_nextgen_architecture_spec,
     fit_superfamily_demand_and_extrapolate,
     fit_supply_curve_from_receipts,
     slugify_token,
     solve_eq4b_optimal_sizing,
 )
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.pure_sequence_flagship.calibration import (  # noqa: E402
     audit_stage2_holdout_temperature_and_peak_leakage,
 )

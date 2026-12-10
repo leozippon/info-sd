@@ -23,11 +23,47 @@ as much as to rendering.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
+
+# Transient cluster identifiers (head/worker hostnames, nodes, pools, jobs, pods, private IPs,
+# hub hostnames, cluster user ids) must never be persisted in a receipt, a spec or a run id.
+FORBIDDEN_INFRA_RE = re.compile(
+    r"\b(?:"
+    r"[a-z0-9_-]*master-\d+"
+    r"|[a-z0-9_-]*worker-\d+"
+    r"|node[-_]?\d*"
+    r"|po-[a-z0-9]{8,}"
+    r"|job-[a-z0-9]{8,}"
+    r"|pod[-_][a-z0-9]{4,}"
+    r"|h200[-_][a-z0-9]+"
+    r"|l20[-_]vpn"
+    r"|compute-tju-l20"
+    r"|10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+    r"|10036\d{3}"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def assert_no_forbidden_infra_strings(obj: Any, *, label: str = "payload") -> None:
+    """Raise if any string key or value in ``obj`` names a transient cluster identifier."""
+    if isinstance(obj, str):
+        match = FORBIDDEN_INFRA_RE.search(obj)
+        if match is not None:
+            raise ValueError(f"{label} contains forbidden cluster/pod identifier: {match.group(0)!r}")
+    elif isinstance(obj, Mapping):
+        for k, v in obj.items():
+            assert_no_forbidden_infra_strings(k, label=f"{label}.key")
+            assert_no_forbidden_infra_strings(v, label=f"{label}[{k!r}]")
+    elif isinstance(obj, (list, tuple, set)):
+        for idx, item in enumerate(obj):
+            assert_no_forbidden_infra_strings(item, label=f"{label}[{idx}]")
 
 
 def sha256_file(path: Path) -> str:

@@ -11,12 +11,8 @@ from typing import Any
 import numpy as np
 from scipy.stats import pearsonr, spearmanr
 
-from .spec import (
-    LOG2_20,
-    assert_no_forbidden_infra_strings,
-    canonicalize_objective,
-    objective_display_name,
-)
+from .spec import LOG2_20, canonicalize_objective, objective_display_name
+from ..core.io import assert_no_forbidden_infra_strings
 from .training import RUN_RECEIPT_SCHEMA
 
 ANALYSIS_SCHEMA: str = "plm_supply_demand_analysis_v1"

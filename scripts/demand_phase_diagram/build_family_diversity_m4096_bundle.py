@@ -53,12 +53,8 @@ from src.infosd.supply_demand.corpus import (  # noqa: E402
     save_packed_split_npz,
     seq_sha256,
 )
-from src.infosd.supply_demand.spec import (  # noqa: E402
-    Stage2RunSpec,
-    assert_no_forbidden_infra_strings,
-    canonicalize_objective,
-    slugify_token,
-)
+from src.infosd.supply_demand.spec import Stage2RunSpec, canonicalize_objective, slugify_token  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 
 M_DIVERSITY_ARMS: tuple[int, ...] = (64, 128, 256, 512, 1024, 2048, 4096)
 PFAM_RE = re.compile(r"^PF\d{5}$")

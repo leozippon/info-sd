@@ -42,10 +42,10 @@ from src.infosd.multimodal_design.spec import (  # noqa: E402
     STAR_INPUT_AXES,
     STAR_OUTPUT_AXES,
     VOCAB_FUSION_ARMS,
-    assert_no_forbidden_infra_strings,
     choose_milestone_epochs,
     slugify_token,
 )
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.multimodal_design.training import (  # noqa: E402
     S1_RECEIPT_SCHEMA,
     execute_s1_multimodal_run,

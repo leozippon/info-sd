@@ -28,7 +28,7 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
     build_toy_arena_spec,
 )
 from src.infosd.supply_demand.corpus import Stage2Bundle, sha256_file  # noqa: E402
-from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.synthetic_pool.hetero_benchmark import (  # noqa: E402
     BIOPHYSICAL_REGIMES,
     HETERO_BENCHMARK_SCHEMA,

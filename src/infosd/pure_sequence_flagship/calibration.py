@@ -13,11 +13,11 @@ from .spec import (
     LOG2_20,
     VOCAB_AA,
     ScaleSpec,
-    assert_no_forbidden_infra_strings,
     build_iso_flops_dense_scale_spec,
     build_nextgen_architecture_spec,
     build_scale_spec_for_p_core,
 )
+from ..core.io import assert_no_forbidden_infra_strings
 
 SIZING_RECEIPT_SCHEMA: str = "s3_4_calibration_and_sizing"
 

@@ -52,7 +52,7 @@ from ..open_model_audit.metrics import (
     deterministic_mdm_stratum_mask,
 )
 from ..supply_demand.objectives import prepare_ar_batch
-from ..supply_demand.spec import assert_no_forbidden_infra_strings
+from ..core.io import assert_no_forbidden_infra_strings
 from .data import PackedMultimodalStore
 from .model import MultiTrackProteinTransformer
 from .spec import LN2, VOCAB_3DI

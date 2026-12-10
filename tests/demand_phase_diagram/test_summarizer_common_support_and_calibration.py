@@ -24,7 +24,7 @@ from scripts.af3_audit.summarize_multimodal_af3_results import (
 from scripts.demand_phase_diagram.summarize_generation_and_memory_trap import (
     compute_paired_common_support_fwl_with_bootstrap,
 )
-from src.infosd.core.io import sha256_file
+from src.infosd.core.io import sha256_file, assert_no_forbidden_infra_strings
 from src.infosd.open_model_audit.metrics import (
     compute_length_matched_ipw_weights,
     reweight_split_summary_to_target_length,
@@ -39,7 +39,6 @@ from src.infosd.supply_demand.panmodal_b_ext import (
     ROW_ORIGIN_OPEN_MODEL_MEASURED,
     classify_panmodal_row_origin,
 )
-from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings
 
 REPO_ROOT = Path("/Data/lzp/plm-capability-boundaries")
 

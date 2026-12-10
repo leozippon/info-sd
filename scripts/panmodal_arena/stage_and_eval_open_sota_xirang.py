@@ -39,7 +39,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import struct
 import sys
 import tempfile
@@ -53,26 +52,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
+
 DEFAULT_HF_MIRROR = "https://hf-mirror.com"
 DEFAULT_GITHUB_API = "https://api.github.com"
 EVAL_REPORT_SCHEMA = "open_sota_panmodal_arena_eval_2026"
-
-# Self-contained infra-hygiene regex matching src/infosd/supply_demand/spec.py:FORBIDDEN_INFRA_RE
-_FORBIDDEN_INFRA_RE = re.compile(
-    r"("
-    r"\bpo-[a-z0-9]{8,}\b"
-    r"|\bjob-[a-z0-9]{8,}\b"
-    r"|\bpod[-_][a-z0-9]{4,}\b"
-    r"|\bnode[-_]?\d*\b"
-    r"|\bh200[-_][a-z0-9]+\b"
-    r"|\bl20[-_]vpn\b"
-    r"|\bcompute-tju-l20\b"
-    r"|\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"
-    r"|\b10036\d{3}\b"
-    r")",
-    re.IGNORECASE,
-)
-
 
 def _now_utc() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -86,15 +70,8 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _assert_clean_infra_payload(payload: Any) -> None:
-    dumped = json.dumps(payload, sort_keys=True)
-    hit = _FORBIDDEN_INFRA_RE.search(dumped)
-    if hit is not None:
-        raise ValueError(f"Forbidden transient infrastructure identifier in JSON payload: {hit.group(0)!r}")
-
-
 def _atomic_write_json_with_sha256(path: Path, payload: Any) -> str:
-    _assert_clean_infra_payload(payload)
+    assert_no_forbidden_infra_strings(payload, label=path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
@@ -1595,7 +1572,6 @@ def run_eval_mode(args: argparse.Namespace) -> dict[str, Any]:
     from src.infosd.open_model_audit.cohort import OpenAuditBundle
     from src.infosd.open_model_audit.evaluators import load_open_audit_evaluator
     from src.infosd.supply_demand.corpus import Stage2Bundle
-    from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings
 
     ctx, dev_obj, owns_pg = init_standalone_eval_dist(preferred_device=args.device)
     dev = str(dev_obj)

@@ -17,8 +17,7 @@ from scripts.demand_phase_diagram.summarize_generation_and_memory_trap import (
     summarize_controlled_generation_af3,
     summarize_evolutionary_memory_trap_3way,
 )
-from src.infosd.core.io import sha256_file
-from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings
+from src.infosd.core.io import sha256_file, assert_no_forbidden_infra_strings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_ROOT = Path("/Data/lzp/plm-capability-boundaries")

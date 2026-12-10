@@ -32,7 +32,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.infosd.supply_demand.corpus import atomic_write_json_with_sha256  # noqa: E402
-from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.synthetic_pool.hetero_benchmark import (  # noqa: E402
     HETERO_BENCHMARK_SCHEMA,
     HeteroBenchmarkConfig,

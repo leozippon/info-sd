@@ -107,10 +107,10 @@ from src.infosd.pure_sequence_flagship import (  # noqa: E402
     VOCAB_AA,
     NextGenRunSpec,
     PureSeqNextGenModel,
-    assert_no_forbidden_infra_strings,
     compute_active_compute_equivalent_params,
     count_architecture_parameters,
 )
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.supply_demand.corpus import (  # noqa: E402
     Stage2Bundle,
     atomic_write_json_with_sha256,

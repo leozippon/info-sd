@@ -66,9 +66,9 @@ from ..architectures.spec import (
     ResidualRoutingConfig,
     ScaleSpec,
     VOCAB_AA,
-    assert_no_forbidden_infra_strings,
     slugify_token,
 )
+from ..core.io import assert_no_forbidden_infra_strings
 from ..core.notation import load_infosd_json, stamp_infosd_primary_keys
 from ..distributed_eval import (
     all_reduce_sum_f64,

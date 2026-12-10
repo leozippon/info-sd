@@ -19,8 +19,7 @@ from scripts.demand_phase_diagram.summarize_supply_demand_campaigns import (
     summarize_knob3_wide_backbone_m2000,
     summarize_track_bits,
 )
-from src.infosd.core.io import sha256_file
-from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings
+from src.infosd.core.io import sha256_file, assert_no_forbidden_infra_strings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_ROOT = Path("/Data/lzp/plm-capability-boundaries")

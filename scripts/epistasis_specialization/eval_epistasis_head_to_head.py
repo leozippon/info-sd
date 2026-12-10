@@ -54,11 +54,11 @@ from src.infosd.panmodal_arena.models import (  # noqa: E402
     count_arena_parameters,
 )
 from src.infosd.panmodal_arena.spec import (  # noqa: E402
-    assert_no_forbidden_infra_strings,
     build_toy_arena_spec,
     slugify_token,
     solve_arena_scale,
 )
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.provenance import collect_runtime_provenance  # noqa: E402
 from src.infosd.supply_demand.corpus import (  # noqa: E402
     Stage2Bundle,

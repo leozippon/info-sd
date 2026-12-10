@@ -20,12 +20,8 @@ from typing import Any
 import numpy as np
 
 from .objectives import PackedSequenceStore
-from .spec import (
-    AA20,
-    DEFAULT_MAX_SEQ_LEN,
-    DEFAULT_MIN_SEQ_LEN,
-    assert_no_forbidden_infra_strings,
-)
+from .spec import AA20, DEFAULT_MAX_SEQ_LEN, DEFAULT_MIN_SEQ_LEN
+from ..core.io import assert_no_forbidden_infra_strings
 
 AA20_SET: frozenset[str] = frozenset(AA20)
 BUNDLE_SCHEMA = "stage2_supply_demand_bundle"

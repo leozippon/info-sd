@@ -22,7 +22,7 @@ from src.infosd.supply_demand.analysis import (
     interpolate_stage1_c_eff,
     load_stage1_capacity_lookup,
 )
-from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings
+from src.infosd.core.io import assert_no_forbidden_infra_strings
 
 SCHEMA_VERSION = "stage2_large_150m_650m_phase2_summary_v1"
 

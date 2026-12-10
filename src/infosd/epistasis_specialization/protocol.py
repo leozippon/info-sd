@@ -61,8 +61,8 @@ from ..panmodal_arena.spec import (
     PAD_Z_ID,
     VOCAB_AA,
     Z_VOCAB_SIZE,
-    assert_no_forbidden_infra_strings,
 )
+from ..core.io import assert_no_forbidden_infra_strings
 from ..supply_demand.corpus import Stage2Bundle
 from ..supply_demand.objectives import encode_aa_sequence
 from ..synthetic_pool.evaluation import binary_auroc, pearson_corr, spearman_corr

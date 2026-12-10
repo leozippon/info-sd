@@ -21,7 +21,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from ..core.io import sha256_file
+from ..core.io import sha256_file, assert_no_forbidden_infra_strings
 from ..core.io_utils import load_json_file, write_json_with_sha256
 from .data import generate_vocab_mode_dataset
 from .evaluation import (
@@ -43,7 +43,6 @@ from .spec import (
     SPECIAL_TOKEN_ID,
     VOCAB_AA,
     RunSpec,
-    assert_no_forbidden_infra_strings,
     canonicalize_paradigm,
     choose_global_batch_size,
     dataset_entropy_bits,

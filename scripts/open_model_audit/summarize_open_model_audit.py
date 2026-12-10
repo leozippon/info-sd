@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.core.io import sha256_file
+from src.infosd.core.io import sha256_file, assert_no_forbidden_infra_strings
 from src.infosd.core.io_utils import write_json_with_sha256
 from src.infosd.open_model_audit.metrics import (
     compute_length_matched_ipw_weights,
@@ -31,7 +31,6 @@ from src.infosd.supply_demand.production_criteria import (
     default_supply_profiles,
     load_calibrated_supply_profiles,
 )
-from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings
 
 SCHEMA_VERSION = "open_model_audit_phase2_summary_v1"
 

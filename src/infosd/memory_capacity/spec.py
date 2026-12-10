@@ -9,6 +9,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from ..core.io import FORBIDDEN_INFRA_RE, assert_no_forbidden_infra_strings
+
 SEQ_LEN: int = 256
 VOCAB_AA: int = 20
 SPECIAL_TOKEN_ID: int = 20  # <BOS> for AR, <MASK> for MLM
@@ -120,11 +122,6 @@ CAMPAIGN_TRACKS: tuple[str, ...] = (
 )
 PRECISIONS: tuple[str, ...] = ("bf16", "fp32_strict")
 
-FORBIDDEN_INFRA_RE = re.compile(
-    r"(?:\b(?:[a-z0-9_-]*master-\d+|[a-z0-9_-]*worker-\d+|worker-\d+\.k8s|node[-_]?\d*|10\.\d+\.\d+\.\d+)\b)",
-    re.IGNORECASE,
-)
-
 
 def canonicalize_paradigm(paradigm: str) -> str:
     """Canonicalize paradigm identifier, aliasing 'mdm'/'mlm' -> 'oa_uniform' without breaking RunSpec hashes."""
@@ -189,23 +186,6 @@ def slugify_token(value: str | float | int) -> str:
     if FORBIDDEN_INFRA_RE.search(cleaned):
         raise ValueError(f"Slug {cleaned!r} matched forbidden infrastructure pattern")
     return cleaned
-
-
-def assert_no_forbidden_infra_strings(obj: Any, *, label: str = "payload") -> None:
-    """Recursively verify that no cluster/pod/node/IP identifier appears in persisted data."""
-    if isinstance(obj, str):
-        match = FORBIDDEN_INFRA_RE.search(obj)
-        if match is not None:
-            raise ValueError(
-                f"{label} contains forbidden cluster/pod identifier: {match.group(0)!r}"
-            )
-    elif isinstance(obj, Mapping):
-        for k, v in obj.items():
-            assert_no_forbidden_infra_strings(k, label=f"{label}.key")
-            assert_no_forbidden_infra_strings(v, label=f"{label}[{k!r}]")
-    elif isinstance(obj, (list, tuple, set)):
-        for idx, item in enumerate(obj):
-            assert_no_forbidden_infra_strings(item, label=f"{label}[{idx}]")
 
 
 @dataclass(frozen=True)

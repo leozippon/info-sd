@@ -49,7 +49,7 @@ from src.infosd.open_model_audit.evaluators import (
     prepare_e1_multiseq_batch,
     score_open_evaluator_mutations_log_odds,
 )
-from src.infosd.supply_demand.spec import assert_no_forbidden_infra_strings
+from src.infosd.core.io import assert_no_forbidden_infra_strings
 
 
 def _sample_audit_records() -> list[AuditSequenceRecord]:

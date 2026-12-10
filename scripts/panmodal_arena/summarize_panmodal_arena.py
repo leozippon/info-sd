@@ -45,7 +45,7 @@ class _InfoSDJsonLoader:
     def dump(obj, fp, *a, **kw):
         return _raw_json.dump(obj, fp, *a, **kw)
 json = _InfoSDJsonLoader()
-from src.infosd.architectures.spec import assert_no_forbidden_infra_strings  # noqa: E402
+from src.infosd.core.io import assert_no_forbidden_infra_strings  # noqa: E402
 from src.infosd.panmodal_arena.evaluation import extract_e_gen_and_window, fit_hill_saturation_curve  # noqa: E402
 from src.infosd.panmodal_arena.spec import (  # noqa: E402
     ACTIVE_ISD_CANDIDATE_FAMILIES,

@@ -52,15 +52,8 @@ from .evaluation import (
     evaluate_synthetic_pool,
     load_synthetic_pool_slice,
 )
-from .spec import (
-    INPUT_VOCAB_SIZE,
-    LN2,
-    OPTIMIZERS,
-    VOCAB_AA,
-    ArchitectureRunSpec,
-    assert_no_forbidden_infra_strings,
-    objective_display_name,
-)
+from .spec import INPUT_VOCAB_SIZE, LN2, OPTIMIZERS, VOCAB_AA, ArchitectureRunSpec, objective_display_name
+from ..core.io import assert_no_forbidden_infra_strings
 
 ARCH_RUN_RECEIPT_SCHEMA = "architecture_suite_run"
 ARCH_CHECKPOINT_SCHEMA = "architecture_suite_ckpt"
