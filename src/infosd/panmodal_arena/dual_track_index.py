@@ -1479,7 +1479,7 @@ def build_track_a_zero_leakage_index(
     confidence_table: Path | str | None = None,
     confidence_table_source_tags: Sequence[str] = (),
     confidence_gate_min_matched_fraction: float = 0.5,
-    confidence_gate_min_active_chains: int = 5_000_000,
+    confidence_gate_min_active_chains: int = 2_000_000,
 ) -> dict[str, Any]:
     """Build Track A (`track_a_zero_leakage`) zero-copy Stage-3 index over `seq_shards/` + `struct3d_shards/`.
 

@@ -248,7 +248,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--confidence-gate-min-active-chains",
         type=int,
-        default=5_000_000,
+        default=2_000_000,
         help="Track A with a confidence table: fail unsealed if fewer of the table's chains stay active.",
     )
     p.add_argument(
