@@ -57,3 +57,17 @@ On the sequence side the OMG_prot50 reader labelled every record `OMG:<prefix of
 On the structure side the ingesters labelled any chain whose accession maps to no Layer-1 family `AF3D:<first four characters of the accession>`, which buckets together every `A0A0...` AFDB entry, every chain of one PDB entry and all ESM Atlas `MGYP...` entries. That is `91.5%` of Track A AFDB50 chains, about `100%` of Foldseek PDB100 chains and `98.5%` of CATH50 chains — roughly 100,000 pseudo-families in Track A alone. Four characters can be enumerated, so these ids are now read as absent at load time (`27e05c1`). Older writers also labelled some chains `STRUCT3D:<full id>`; those are per-chain singletons, cannot be enumerated, and stay as a recorded residue.
 
 Two consequences belong with the rule. Any family count taken from such ids counted sample or accession buckets as protein families, which includes every structure family count reported before 2026-12-10, so the sealed index computes no structure family count and records each source's family-id semantics instead (`NON_LAYER1_FAMILY_IDS` and `STRUCT3D_PSEUDO_FAMILY_IDS` in `src/infosd/panmodal_arena/dual_track_index.py`). And an analysis that counts labels inherits the defect in silence: the published demand law's independent variable is a family count of exactly this kind, which is why that axis was retired rather than refitted.
+
+## Print the distance to each candidate, not only which one is nearer
+
+A reading that compares candidate explanations must report how far the measurement lies from each of them. "Nearer passes at 8 of 8 readouts" alongside a passes prediction that overshoots by 60% tells a reader the opposite of what the numbers say, and the same omission turns a family-count offset of 0.0022 bits/res into a result when the two seeds at that capacity differ by 0.0023.
+
+The rule is one line of output and it costs nothing: beside the verdict, the value and its distance to every candidate, and beside a difference, the spread of the runs it was taken over. Three readings in this sweep needed it, which is why it is here rather than in one module.
+
+A comparative verdict is also not a measurement. Where a reading says which candidate is nearer, it should say plainly when the measurement is outside all of them, because that is the case where the question as posed has no answer and continuing to report a winner is misleading.
+
+## Commit explicit paths, never the index
+
+In a shared working tree another agent can stage files between your read of the index and your commit, so `git add` followed by `git commit` lands whatever the index happens to hold at the moment it runs. Commit the paths you chose: `git commit -- <paths>`. Reading the staged diff first is weaker protection rather than an equivalent one, and it fails in the same shape as the defects above — something true when it was checked and false when it was relied on.
+
+Tonight that cost one commit its label. A documentation commit swept in nine files of another agent's finished work, 286 lines that had been unstaged when the tree was last read. The content was intact and the remedy was to record the provenance rather than to repair the commit: a revert would have destroyed finished work to correct a message, and an amend would have rewritten history that several agents were working from.
