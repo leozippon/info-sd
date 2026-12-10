@@ -5424,11 +5424,14 @@ def _validated_exclusions(exclude_run_ids: Mapping[str, str], known_run_ids: Col
 def _demand_design_from_queues(
     queue_jsons: Sequence[Path | str],
     exclude_run_ids: Mapping[str, str],
+    runs_dir: Path,
 ) -> dict[str, Any]:
     """Expected calibration design (M x tiers x seeds, per-tier training template) from queue files.
 
     Excluded run ids are removed before cell ownership is resolved, so their cells count as missing
-    until a replacement run id (from another queue file) claims them.
+    until a replacement run id (from another queue file) claims them. An excluded run id absent from the
+    queue files must name a completed receipt in `runs_dir` (a run outside the registered design); it is
+    recorded with its cell and needs no replacement.
     """
     specs: dict[str, ProspectiveRunSpec] = {}
     for qp in queue_jsons:
@@ -5448,16 +5451,15 @@ def _demand_design_from_queues(
             if prev is not None and prev.to_dict() != sp.to_dict():
                 raise RuntimeError(f"Conflicting specs for run id {sp.run_id!r} across queue files")
             specs[sp.run_id] = sp
-    excluded = _validated_exclusions(exclude_run_ids, specs)
-    excluded_rows = [
-        {
-            "run_id": rid,
-            "reason": why,
-            "cell": [int(specs[rid].m_superfamilies), str(specs[rid].scale_id), int(specs[rid].seed)],
-        }
-        for rid, why in sorted(excluded.items())
-    ]
-    for rid in excluded:
+    cells = {rid: [int(sp.m_superfamilies), str(sp.scale_id), int(sp.seed)] for rid, sp in specs.items()}
+    for rid in exclude_run_ids:
+        if rid not in specs and is_prospective_run_completed(runs_dir, rid):
+            rec = json.loads((runs_dir / f"{rid}.json").read_text(encoding="utf-8"))
+            cells[rid] = [int(rec["m_superfamilies"]), str(rec["scale_id"]), int(rec["seed"])]
+    excluded = _validated_exclusions(exclude_run_ids, cells)
+    excluded_rows = [{"run_id": rid, "reason": why, "cell": cells[rid]} for rid, why in sorted(excluded.items())]
+    queued_excluded = {rid for rid in excluded if rid in specs}
+    for rid in queued_excluded:
         del specs[rid]
     if not specs:
         raise RuntimeError("Queue files contain no calibration specs")
@@ -5468,7 +5470,9 @@ def _demand_design_from_queues(
         if cell in cell_owner:
             raise RuntimeError(f"Design cell {cell} is claimed by two run ids: {cell_owner[cell]!r}, {rid!r}")
         cell_owner[cell] = rid
-    unfilled = [row["cell"] for row in excluded_rows if tuple(row["cell"]) not in cell_owner]
+    unfilled = [
+        row["cell"] for row in excluded_rows if row["run_id"] in queued_excluded and tuple(row["cell"]) not in cell_owner
+    ]
     if unfilled:
         raise RuntimeError(
             f"Incomplete design: excluded cells {unfilled} have no replacement run id; queue each under a new run "
@@ -5521,8 +5525,8 @@ def freeze_demand_predictions(
 ) -> dict[str, Any]:
     """Freeze Exp-1 blind predictions of the model-free threshold capacity `P_theta(M)`.
 
-    The calibration design comes from `queue_jsons` minus `exclude_run_ids` (run id -> reason, recorded);
-    every expected receipt must be complete (missing run ids are listed) and canonically trained per its
+    The calibration design comes from `queue_jsons` minus `exclude_run_ids` (run id -> reason, recorded; an
+    id outside the queue files must name a completed receipt in `runs_dir`); every expected receipt must be complete (missing run ids are listed) and canonically trained per its
     `live_dir/<run_id>/live.json` (default: `live/` beside `runs_dir`), and the primary statistic (reuse,
     theta = 0.90) must resolve with >= 95% valid bootstrap draws at every calibration M. Writes
     `configs/prospective_validation/frozen_demand_predictions.json` (+ `.sha256`) by default.
@@ -5578,7 +5582,7 @@ def freeze_demand_predictions(
                 receipts, Path(live_dir).resolve(), world_size=CANONICAL_TRAINING_WORLD_SIZE
             )
     else:
-        design = _demand_design_from_queues(queue_jsons, exclusions)
+        design = _demand_design_from_queues(queue_jsons, exclusions, r_dir)
         excluded_rows = design["excluded_runs"]
         receipts, digests, realized = _load_design_receipts(
             r_dir,

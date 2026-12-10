@@ -484,8 +484,17 @@ def test_demand_freeze_rejects_noncanonical_training_and_records_exclusions(tmp_
         rerun_q, calibration_m_tiers=[512], capacity_tiers=["50m"], multi_seed_tiers=["50m"], seeds=[20261229]
     )
     _emit_specs(runs, rerun_doc["specs"], law)
-    frozen = freeze_demand_predictions(runs, pred, **{**kw, "queue_jsons": [*queues, rerun_q]}, exclude_run_ids=excl)
-    assert frozen["excluded_runs"] == [{"run_id": bad["run_id"], "reason": excl[bad["run_id"]], "cell": [512, "50m", 20261229]}]
+    # A completed receipt outside the queue files is recorded when excluded; an id with neither queue spec nor receipt fails
+    extra = {**bad, "run_id": "supplementary_m512_50m_seed20261229"}
+    _emit_receipt(runs, extra, scale_s=law(512))
+    kw["queue_jsons"] = [*queues, rerun_q]
+    with pytest.raises(ValueError, match=r"unknown \['never_run'\]"):
+        freeze_demand_predictions(runs, pred, **kw, exclude_run_ids={**excl, "never_run": "typo"})
+    excl[extra["run_id"]] = "outside the registered design"
+    frozen = freeze_demand_predictions(runs, pred, **kw, exclude_run_ids=excl)
+    assert frozen["excluded_runs"] == [
+        {"run_id": rid, "reason": excl[rid], "cell": [512, "50m", 20261229]} for rid in (bad["run_id"], extra["run_id"])
+    ]
     rids = {d["run_id"] for d in frozen["calibration_receipts"]}
     assert "demand_cal_m512_50m_seed20261229" in rids and bad["run_id"] not in rids
     assert {r["world_size"] for r in frozen["realized_training"]["runs"]} == {8}
