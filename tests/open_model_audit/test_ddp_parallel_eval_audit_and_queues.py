@@ -101,7 +101,7 @@ def test_all_eight_queue_scripts_cli_flags_and_defaults() -> None:
     assert a_s21.gpus == ""
     assert a_s21.no_multi_gpu is False
 
-    a_equal_backbone = clis.equal_backbone_cli.parse_args(["--mode", "eval_checkpoints"])
+    a_equal_backbone = clis.equal_backbone_cli.parse_args(["--mode", "eval_checkpoints", "--out-results-mirror-json", "/tmp/o.json"])
     assert a_equal_backbone.device == "auto"
     assert a_equal_backbone.gpus == ""
     assert a_equal_backbone.no_multi_gpu is False
@@ -109,7 +109,7 @@ def test_all_eight_queue_scripts_cli_flags_and_defaults() -> None:
     assert a_equal_backbone.num_shards == 1
 
 
-def test_open_model_audit_wave1_to_wave2_seq_ref_multi_gpu_dispatch(
+def test_open_model_audit_sequence_then_structure_only_multi_gpu_dispatch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -187,9 +187,9 @@ def test_open_model_audit_wave1_to_wave2_seq_ref_multi_gpu_dispatch(
     )
 
     assert len(dispatched_waves) == 2
-    assert dispatched_waves[0][0] == "open-model-audit-wave1"
+    assert dispatched_waves[0][0] == "open-model-audit-sequence-models"
     assert dispatched_waves[0][1] == ["esm2-8m", "esm2-35m"]
-    assert dispatched_waves[1][0] == "open-model-audit-wave2"
+    assert dispatched_waves[1][0] == "open-model-audit-structure-only-models"
     assert dispatched_waves[1][1] == ["proteinmpnn-v-020"]
 
     mpnn_doc = json.loads((out_dir / "audit_proteinmpnn-v-020.json").read_text(encoding="utf-8"))
