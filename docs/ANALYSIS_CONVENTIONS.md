@@ -26,6 +26,8 @@ So guard the clause that states a limit, not the clause that states a finding. A
 
 When a guarded clause does turn out false, replace the constant and record the withdrawal inside it. Do not loosen the test until it passes: that leaves the module asserting a weakened version of something that should have been removed.
 
+And treat the withdrawal as a search rather than a repair. What fails is the premise the claim rested on, and premises are shared, so before closing a withdrawal find every other result resting on the same one. Tonight's false clause was a population claim — which corpora the published demand law may be evaluated on — and a second result rested on it unnoticed for two hours after the first was withdrawn: the capacity-knee sweep's family-count test, whose corpora are the same identifier sets as the probe's tiers.
+
 ## Keep halves of a claim apart when they rest on different evidence
 
 A conclusion whose negative and positive halves have different support should say so in its own fields, not merge into one assertion. Report what is measured as measured, and what is conjectured as null, with a field naming the measurement that would settle it.
