@@ -4177,11 +4177,39 @@ def _offset_across_horizons(
         if flips
         else "Its sign does not reverse between horizons"
     )
-    verdict = (
-        "The opposite sign predominates, but with no cell resolved by seeds and the sign unstable this is not a "
-        "falsification of the law's sign prediction."
-        if opposite > law_sign
-        else "The law's predicted sign predominates, so these cells do not stand against it."
+    # A direction only if no horizon reads unanimously the other way. A majority of cells is not a direction:
+    # the cells of one objective are horizons and capacities of the same runs on the same pair of corpora, so
+    # they are not independent and no count over them is a test. What distinguishes the objectives here is
+    # whether the sign reverses at all, not how the cells divide.
+    direction = "-" if "+" not in ordered else "+" if "-" not in ordered else None
+    if direction == "-":
+        verdict = (
+            f"No horizon reads unanimously the other way, so this objective does carry a direction: {larger} "
+            f"gains less at matched capacity than {smaller}, which is the sign a demand rising with the unit "
+            f"count predicts. What that supports is that per-sequence demand rises with the number of labelled "
+            f"units in a population that is almost entirely metagenome assembly groups and holds no curated "
+            f"protein family -- not that it rises with a count of protein families, which these corpora cannot "
+            f"address."
+        )
+    elif direction == "+":
+        verdict = (
+            f"No horizon reads unanimously the other way, so this objective does carry a direction, and it is "
+            f"the opposite of the law's: {larger} gains more at matched capacity. In this population, of "
+            f"labelled units that are almost entirely metagenome assembly groups, that is evidence against "
+            f"demand rising with the unit count; it is not a test of the law in the law's own population."
+        )
+    else:
+        verdict = (
+            f"The sign reverses between horizons, so these cells carry no direction either way and the "
+            f"{max(law_sign, opposite)} of {cells_total} majority is not evidence: the cells are horizons and "
+            f"capacities of the same runs on one pair of corpora, not independent draws."
+        )
+    # Why a reading over all nine horizons is admissible at all, given that it was looked at after the fact.
+    superset = (
+        f"The {len(per_epoch)} horizons are the queue's own readout epochs, fixed before any receipt of this "
+        f"sweep existed, so this reading is a superset containing the pre-stated horizon rather than a slice "
+        f"chosen after seeing it; the pre-stated reading did not replicate at the other horizons and does not "
+        f"stand as a result on its own."
     )
     return [
         f"{name}, {objective}, across all {len(per_epoch)} horizons, common holdout: the sign of {larger} minus "
@@ -4203,8 +4231,8 @@ def _offset_across_horizons(
             if pre_stated_epoch in signs
             else ""
         )
-        + f" {verdict} The curated-family corpora are the test of whether demand grows with protein-family "
-        "count; these corpora vary a count of nominal units.",
+        + f" {verdict} {superset} The curated-family corpora are the test of whether demand grows with "
+        "protein-family count; these corpora vary a count of nominal units.",
     ]
 
 

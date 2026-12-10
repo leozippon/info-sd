@@ -680,6 +680,9 @@ def test_offset_across_horizons_states_the_conclusion_the_horizons_support() -> 
     # The limitation is the reversal between horizons, not a magnitude lost in noise: these cells are resolved.
     assert "Its sign reverses 1 times between neighbouring horizons, reaching +0.0040 and -0.0020 bits/res" in lines[1]
     assert "unanimously opposite to the law's sign, a one-sided sign test over its 2 rising-side capacities at p = 0.250." in lines[1]
+    assert "carry no direction either way and the 3 of 6 majority is not evidence" in lines[1]
+    assert "superset containing the pre-stated horizon rather than a slice chosen after seeing it" in lines[1]
+    assert "the pre-stated reading did not replicate at the other horizons" in lines[1]
     assert "The curated-family corpora are the test of whether demand grows with protein-family count" in lines[1]
 
     # Predominantly the law's sign and never changing: the verdict follows the cells, not the headline horizon.
@@ -687,14 +690,18 @@ def test_offset_across_horizons_states_the_conclusion_the_horizons_support() -> 
     lines = knee._offset_across_horizons("m2048_against_m512", "mlm_15", steady, "m2048", "m512", 14)
     assert "6 carry the law's sign and 0 the opposite" in lines[0]
     assert "Its sign does not reverse between horizons." in lines[1]
-    assert "The law's predicted sign predominates, so these cells do not stand against it." in lines[1]
-    assert "falsification" not in lines[1]
+    # A direction, and the population named in the same breath: a favourable result keeps the caveat that
+    # retired the unfavourable one, or the caveat was never about the evidence.
+    assert "so this objective does carry a direction: m2048 gains less at matched capacity than m512" in lines[1]
+    assert "almost entirely metagenome assembly groups and holds no curated protein family" in lines[1]
+    assert "not that it rises with a count of protein families, which these corpora cannot address" in lines[1]
 
     # Opposite predominating: then and only then the sentence that the offset does not falsify the law's sign.
     against = {e: horizon(+0.001, +0.002) for e in ("2", "14", "40")}
     lines = knee._offset_across_horizons("m2048_against_m512", "mdm", against, "m2048", "m512", 14)
     assert "0 carry the law's sign and 6 the opposite" in lines[0]
-    assert "this is not a falsification of the law's sign prediction" in lines[1]
+    assert "does carry a direction, and it is the opposite of the law's" in lines[1]
+    assert "that is evidence against demand rising with the unit count; it is not a test of the law in the law's own population" in lines[1]
 
     # Two horizons are not a behaviour, so nothing is claimed from them.
     assert knee._offset_across_horizons("m2048_against_m512", "ar", dict(list(by_epoch.items())[:2]), "m2048", "m512", 14) == []
