@@ -1,6 +1,6 @@
 # Conventions for Analysis Modules
 
-Rules for the analysis modules under `src/infosd/prospective_validation/` and the receipts they write. They exist because an analysis receipt outlives the conversation that produced it, and is usually read by someone who was not there.
+Rules for the analysis modules under `src/infosd/prospective_validation/` and the receipts they write, and, in the last rule, for the builders whose labels those analyses count. They exist because an analysis receipt outlives the conversation that produced it, and is usually read by someone who was not there.
 
 ## A conclusion that forecloses a cheaper alternative goes in a named constant with a test
 
@@ -43,3 +43,15 @@ The same applies to a decomposition that must account for a total. If the compon
 A bootstrap draw that pins at a boundary of what an estimator can represent is censored, not missing: it carries direction even though it carries no value. Drop such draws and both percentiles move inward, which can manufacture an exclusion the draws do not support. Keep them at their boundary, take percentiles as order statistics so an end can be open, and report the pinned fraction at each end beside the interval. Only an observation that carries no information at all is dropped, and its count is reported too.
 
 Report the range an estimator can represent beside every interval, and when a reference value lies outside that range, report coverage as null rather than false. An interval cannot be evidence about a value the estimator could never have returned; the pinned fraction at the near end is the quantity that bears on it.
+
+## An identifier space not derived from a curated annotation is constructed as explicitly absent
+
+When a builder has no curated annotation for a record, it records the absence. It must never mint a label out of whatever string is to hand — a record-id prefix, an accession prefix, the id itself — because later code cannot tell such a label from a real one, and anything that counts labels will count it as a family.
+
+Two cases were found on 2026-12-10, each one a comment describing something the code did not implement.
+
+On the sequence side the OMG_prot50 reader labelled every record `OMG:<prefix of its record id>`, up to 24 characters, which names the metagenome assembly or sample and not a protein family; the expanded pure-sequence corpus builder did the same, and mixed those labels into its seed beside Layer-1 families. That is 20,000 to 25,000 such "families" per 1.5 to 2.2 M OMG sequences, in groups of up to about 21,000. Family ids are 32-bit hashes of the label and the prefix space cannot be enumerated, so the labels cannot be separated afterwards: the whole of OMG and the whole of that seed are now read as family-less (`f045918`).
+
+On the structure side the ingesters labelled any chain whose accession maps to no Layer-1 family `AF3D:<first four characters of the accession>`, which buckets together every `A0A0...` AFDB entry, every chain of one PDB entry and all ESM Atlas `MGYP...` entries. That is `91.5%` of Track A AFDB50 chains, about `100%` of Foldseek PDB100 chains and `98.5%` of CATH50 chains — roughly 100,000 pseudo-families in Track A alone. Four characters can be enumerated, so these ids are now read as absent at load time (`27e05c1`). Older writers also labelled some chains `STRUCT3D:<full id>`; those are per-chain singletons, cannot be enumerated, and stay as a recorded residue.
+
+Two consequences belong with the rule. Any family count taken from such ids counted sample or accession buckets as protein families, which includes every structure family count reported before 2026-12-10, so the sealed index computes no structure family count and records each source's family-id semantics instead (`NON_LAYER1_FAMILY_IDS` and `STRUCT3D_PSEUDO_FAMILY_IDS` in `src/infosd/panmodal_arena/dual_track_index.py`). And an analysis that counts labels inherits the defect in silence: the published demand law's independent variable is a family count of exactly this kind, which is why that axis was retired rather than refitted.
