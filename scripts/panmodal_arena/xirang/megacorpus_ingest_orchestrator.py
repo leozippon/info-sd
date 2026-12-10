@@ -364,9 +364,14 @@ def cmd_slice_esmatlas_db(args: argparse.Namespace) -> None:
     if not np.all(np.diff(h_idx[:, 1]) > 0):
         raise RuntimeError(f"{db}_h data is not stored in key order")
     nums = []
+    carry = b""
     with Path(f"{db}_h").open("rb") as fh:
         while blk := fh.read(64 << 20):
-            nums.extend(int(m) for m in re.findall(rb"MGYP(\d{12})", blk))
+            blk = carry + blk
+            cut = blk.rfind(b"\n") + 1  # headers end in "\n\0": never split one across two blocks
+            carry = blk[cut:]
+            nums.extend(int(m) for m in re.findall(rb"MGYP(\d{12})", blk[:cut]))
+    nums.extend(int(m) for m in re.findall(rb"MGYP(\d{12})", carry))
     ids = np.asarray(nums, dtype=np.int64)
     del nums
     if ids.size != h_idx.shape[0]:
