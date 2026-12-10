@@ -341,22 +341,21 @@ PY
     KNEE_QUEUE="${KNEE_OUT}/three_objective_capacity_knee_queue.json"
     KNEE_ARGS=(run-worker --queue-json "${KNEE_QUEUE}" --out-dir "${KNEE_OUT}"
       --bundle-dir "${INPUTS_ROOT}/three_objective_capacity_knee_bundle" --checkpoint-interval-sec 240)
+    # Per-GPU memory once a minute, to see how close the steps come to the 80 GB limit.
+    if command -v nvidia-smi >/dev/null 2>&1; then
+      nvidia-smi --query-gpu=timestamp,index,memory.used,memory.total --format=csv,noheader -l 60 \
+        >> "${LOG_DIR}/${TASK_KEY}_gpu_memory.log" 2>/dev/null &
+      GPU_MEM_PID=$!
+    fi
     if [[ "${TASK_KEY}" == capacity_knee_small ]]; then
-      # Per-GPU memory once a minute, to see how close the single-GPU steps come to the 80 GB limit.
-      if command -v nvidia-smi >/dev/null 2>&1; then
-        nvidia-smi --query-gpu=timestamp,index,memory.used,memory.total --format=csv,noheader -l 60 \
-          >> "${LOG_DIR}/${TASK_KEY}_gpu_memory.log" 2>/dev/null &
-        GPU_MEM_PID=$!
-      fi
       drain_queue "${KNEE_QUEUE}" "${KNEE_OUT}" 1 run_per_gpu "${PYTHON_BIN}" "${KNEE_PY}" "${KNEE_ARGS[@]}"
-      rc=$?
-      [[ -n "${GPU_MEM_PID:-}" ]] && kill "${GPU_MEM_PID}" 2>/dev/null
-      exit "${rc}"
     else
       require_eight_gpus
       drain_queue "${KNEE_QUEUE}" "${KNEE_OUT}" 8 run_torchrun "${KNEE_PY}" "${KNEE_ARGS[@]}"
     fi
-    exit $?
+    rc=$?
+    [[ -n "${GPU_MEM_PID:-}" ]] && kill "${GPU_MEM_PID}" 2>/dev/null
+    exit "${rc}"
     ;;
 
   demand_common_core_eval)
