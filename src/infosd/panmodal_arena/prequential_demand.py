@@ -58,7 +58,7 @@ class StepLog:
     """Step records of one run joined across segments: one entry per optimizer step, in step order."""
 
     headers: tuple[dict[str, Any], ...]
-    steps: dict[str, np.ndarray]  # record fields plus `world_size` of the segment that executed the step
+    steps: dict[str, np.ndarray]  # record fields plus `world_size` and `segment_start_step` of the executing segment
 
     @property
     def n_steps(self) -> int:
@@ -104,7 +104,7 @@ def read_step_log(step_log_dir: Path | str, run_id: str) -> StepLog:
             if int(r["realized_tokens_seen"]) - int(r["step_tokens"]) != tokens_before:
                 raise ValueError(f"token accounting of {run_id!r} breaks at step {r['global_step']}")
             tokens_before = int(r["realized_tokens_seen"])
-            rows.append({**r, "world_size": int(header["world_size"])})
+            rows.append({**r, "world_size": int(header["world_size"]), "segment_start_step": start})
     if not rows:
         raise ValueError(f"step log of {run_id!r} holds no step record")
     return StepLog(headers=headers, steps={k: np.asarray([r[k] for r in rows]) for k in rows[0]})
@@ -191,6 +191,98 @@ def estimate_prequential_demand(
     }
 
 
+def training_readings(
+    log: StepLog,
+    milestones: Sequence[Mapping[str, Any]],
+    *,
+    level_window_steps: int = 256,
+    grid_every_steps: int = 250,
+) -> dict[str, Any]:
+    """Online and held-out loss against realized tokens and GPU-hours, and throughput per segment, over all steps.
+
+    GPU-hours count the wall time between consecutive step records of a process (in-loop evaluations and checkpoint
+    writes included, process start-up excluded) times its world size. The online level is the trailing-window mean
+    bits per coded token on sequence documents; it is a first-pass reading only up to the first traversal.
+    """
+    s = log.steps
+    n_steps = log.n_steps
+    first_of_segment = np.concatenate([[True], s["segment_start_step"][1:] != s["segment_start_step"][:-1]])
+    between_records = np.concatenate([[0.0], np.diff(s["unix_time"])])
+    gpu_hours = np.cumsum(np.where(first_of_segment, s["step_wall_sec"], between_records) * s["world_size"]) / 3600.0
+    cum_n = np.concatenate([[0.0], np.cumsum(s["seq_doc_coded_tokens"], dtype=np.float64)])
+    cum_b = np.concatenate([[0.0], np.cumsum(s["seq_doc_code_bits"], dtype=np.float64)])
+    by_step = {int(m["global_step"]): m for m in milestones}
+    w = int(level_window_steps)
+
+    curve: list[dict[str, Any]] = []
+    for g in sorted({*range(int(grid_every_steps), n_steps + 1, int(grid_every_steps)), n_steps}):
+        point: dict[str, Any] = {
+            "global_step": g,
+            "realized_tokens_seen": int(s["realized_tokens_seen"][g - 1]),
+            "gpu_hours": float(gpu_hours[g - 1]),
+            "sampler_epoch": int(s["sampler_epoch"][g - 1]),
+        }
+        if g >= w:
+            point["online_level_bits_per_coded_token"] = float((cum_b[g] - cum_b[g - w]) / (cum_n[g] - cum_n[g - w]))
+        if g in by_step:
+            for key in ("L_T", "L_H", "L_F", "delta_h_shared_cal", "delta_h_family", "Delta_cal"):
+                point[key] = float(by_step[g][key])
+        curve.append(point)
+
+    throughput: list[dict[str, Any]] = []
+    for start in np.unique(s["segment_start_step"]).tolist():
+        seg = s["segment_start_step"] == start
+        world = int(s["world_size"][seg][0])
+        tokens = float(s["step_tokens"][seg].sum())
+        wall = float(np.where(first_of_segment, s["step_wall_sec"], between_records)[seg].sum())
+        throughput.append({
+            "segment_start_step": int(start),
+            "world_size": world,
+            "steps": int(seg.sum()),
+            "tokens_per_sec_per_gpu_in_steps": tokens / float(s["step_wall_sec"][seg].sum()) / world,
+            "tokens_per_sec_per_gpu_wall": tokens / wall / world,
+            "mean_step_tokens": tokens / float(seg.sum()),
+        })
+    return {"level_window_steps": w, "curve": curve, "throughput": throughput}
+
+
+def monitored_slope_noise(
+    milestones: Sequence[Mapping[str, Any]],
+    *,
+    slope_windows: Sequence[int] = (6, 24),
+    skip_tokens: int = 0,
+) -> dict[str, Any]:
+    """Evaluation-to-evaluation noise of the two monitored gains and the slope error it implies.
+
+    The noise SD of each gain comes from second differences of equally spaced evaluations (`var = 6 sigma^2` for
+    independent noise, a smooth trend cancels), over evaluations past `skip_tokens`. A least-squares slope over `W`
+    evaluations spaced `dx` apart then has standard error `sigma / (dx * sqrt(W (W^2 - 1) / 12))`; slopes are per
+    1e9 realized tokens.
+    """
+    kept = sorted(
+        (m for m in milestones if int(m["realized_tokens_seen"]) >= int(skip_tokens)),
+        key=lambda m: int(m["global_step"]),
+    )
+    if len(kept) < 4:
+        raise ValueError(f"slope noise needs at least 4 evaluations past {skip_tokens} tokens, got {len(kept)}")
+    x = np.asarray([int(m["realized_tokens_seen"]) for m in kept], dtype=np.float64) / 1e9
+    spacing = np.diff(x)
+    if not np.allclose(spacing, spacing[0], rtol=0.02):
+        raise ValueError("evaluations are not equally spaced in realized tokens")
+    dx = float(spacing.mean())
+    out: dict[str, Any] = {"n_evaluations": len(kept), "evaluation_spacing_gtokens": dx, "gains": {}}
+    for key in ("delta_h_shared_cal", "delta_h_family"):
+        y = np.asarray([float(m[key]) for m in kept], dtype=np.float64)
+        sigma = float(np.sqrt(np.mean(np.diff(y, n=2) ** 2) / 6.0))
+        out["gains"][key] = {
+            "noise_sd_bits_per_res": sigma,
+            "slope_se_bits_per_res_per_gtoken": {
+                str(int(w)): sigma / (dx * float(np.sqrt(int(w) * (int(w) ** 2 - 1) / 12.0))) for w in slope_windows
+            },
+        }
+    return out
+
+
 __all__ = [
     "FIRST_PASS_PHASE",
     "PREQUENTIAL_DEMAND_SCHEMA",
@@ -198,6 +290,8 @@ __all__ = [
     "STEP_CODE_KEYS",
     "StepLog",
     "estimate_prequential_demand",
+    "monitored_slope_noise",
     "read_step_log",
     "step_log_segment_path",
+    "training_readings",
 ]

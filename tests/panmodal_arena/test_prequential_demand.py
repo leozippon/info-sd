@@ -12,6 +12,7 @@ if str(REPO_ROOT) not in sys.path:
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
+from scripts.panmodal_arena.estimate_prequential_demand import main as estimate_cli  # noqa: E402
 from src.infosd.panmodal_arena.prequential_demand import (  # noqa: E402
     estimate_prequential_demand,
     read_step_log,
@@ -27,12 +28,15 @@ def _level(step: int) -> float:
     return 2.0 + 1.5 * float(np.exp(-step / 40.0))
 
 
-def _record(step: int, *, coded: int = 150, level: float | None = None, phase: str = "mlm_15") -> dict:
+def _record(
+    step: int, *, coded: int = 150, level: float | None = None, phase: str = "mlm_15", sec_per_step: float = 1.0
+) -> dict:
     return {
         "global_step": step, "realized_tokens_seen": step * STEP_TOKENS, "step_tokens": STEP_TOKENS,
         "sampler_epoch": 0, "phase": phase, "lr_multiplier": 1.0, "loss_total": 1.0,
         "seq_doc_coded_tokens": coded, "seq_doc_code_bits": coded * (_level(step) if level is None else level),
-        "struct_doc_coded_tokens": 3, "struct_doc_code_bits": 9.0, "step_wall_sec": 0.5, "unix_time": 100.0 + step,
+        "struct_doc_coded_tokens": 3, "struct_doc_code_bits": 9.0,
+        "step_wall_sec": 0.5 * sec_per_step, "unix_time": 100.0 + step * sec_per_step,
     }
 
 
@@ -90,6 +94,68 @@ def test_segments_join_with_lost_work_superseded_and_a_cut_last_record_dropped(t
     assert log.steps["global_step"].tolist() == list(range(1, 12))
     assert log.steps["world_size"].tolist() == [8] * 6 + [16] * 5
     assert (log.steps["seq_doc_code_bits"] / log.steps["seq_doc_coded_tokens"]).tolist() == [5.0] * 6 + [3.0] * 5
+
+
+def _write_run(run_dir: Path, *, p_total: int, offset: float, sec_per_step: float, n_steps: int = 200, **header) -> None:
+    counts = {"P_total": p_total, "P_trunk": p_total // 4, "P_active": p_total // 2}
+    _write_segment(
+        run_dir / "step_logs", 0,
+        [_record(s, level=_level(s) + offset, sec_per_step=sec_per_step) for s in range(1, n_steps + 1)],
+        parameter_counts=counts, peak_lr=1e-3, max_per_family_per_epoch=64, dark_keep_fraction=0.35, **header,
+    )
+    (run_dir / "milestones").mkdir()
+    for step in range(50, n_steps + 1, 50):
+        held_out = _level(step) + offset
+        (run_dir / "milestones" / f"{RUN_ID}_step_{step:07d}.json").write_text(json.dumps({"milestone": {
+            "global_step": step, "realized_tokens_seen": step * STEP_TOKENS, "eval_wall_sec": 2.0,
+            "L_T": held_out, "L_H": held_out + 0.1, "L_F": held_out + 0.3, "Delta_cal": 0.01,
+            "delta_h_shared_cal": 4.3 - held_out + (0.002 if step % 100 else -0.002), "delta_h_family": 0.2,
+        }}), encoding="utf-8")
+
+
+def test_cli_compares_sizes_at_matched_steps_and_equal_compute(tmp_path: Path) -> None:
+    # Each doubling of the parameter count lowers every level (by 0.20, then 0.15 bits) and doubles the step time
+    for name, p_total, offset, sec in (("small", 1000, 0.40, 1.0), ("mid", 2000, 0.20, 2.0), ("big", 4000, 0.05, 4.0)):
+        _write_run(tmp_path / name, p_total=p_total, offset=offset, sec_per_step=sec)
+    out = tmp_path / "receipt.json"
+    common = ["--first-pass-steps", "150", "--window-steps", "20", "--reference-window-steps", "20",
+              "--grid-every-steps", "50", "--slope-windows", "3", "--equal-compute-marks", "4"]
+    assert estimate_cli([*(f"--run={n}={tmp_path / n}" for n in ("small", "mid", "big")), "--output", str(out), *common]) == 0
+    assert out.with_name("receipt.json.sha256").is_file()
+    doc = json.loads(out.read_text(encoding="utf-8"))
+
+    big = doc["runs"]["big"]
+    assert [p["global_step"] for p in big["prequential_demand"]["curve"]] == [50, 100, 150]
+    assert big["training"]["throughput"][0]["tokens_per_sec_per_gpu_in_steps"] == pytest.approx(STEP_TOKENS / 2.0 / 8)
+    assert big["training"]["throughput"][0]["tokens_per_sec_per_gpu_wall"] == pytest.approx(
+        200 * STEP_TOKENS / (2.0 + 199 * 4.0) / 8
+    )
+    noise = big["monitored_slope_noise"]["gains"]
+    assert noise["delta_h_family"]["noise_sd_bits_per_res"] == pytest.approx(0.0, abs=1e-12)
+    assert noise["delta_h_shared_cal"]["noise_sd_bits_per_res"] > 0.0
+
+    rows = doc["size_comparison"]["matched_steps"]
+    assert [(r["global_step"], r["repeated_exposure"]) for r in rows] == [(50, False), (100, False), (150, False), (200, True)]
+    assert "K_hat_bits" in rows[2]["runs"]["mid"] and "K_hat_bits" not in rows[3]["runs"]["mid"]
+    assert rows[2]["runs"]["big"]["K_hat_bits"] == big["prequential_demand"]["curve"][2]["K_hat_bits"]["20"]
+    trend = rows[2]["size_trend"]["L_F"]
+    assert trend["sizes_by_P_total"] == ["small", "mid", "big"]
+    assert trend["gain_bits_per_doubling"] == pytest.approx([0.20, 0.15])
+    level_big = rows[2]["runs"]["big"]["L_F"]
+    assert trend["level_if_last_gain_persists"]["2.0"] == pytest.approx(level_big - 0.15)
+    assert trend["level_if_gain_keeps_shrinking"]["2.0"] == pytest.approx(level_big - 0.15 * 0.75)
+
+    # Equal GPU-hours reach as far as the shortest log: there the small run is at step 200, the middle one at 100
+    # and the big one at 50, which puts the middle size ahead (2.62 against 2.71 and 2.78 bits)
+    last = doc["size_comparison"]["equal_gpu_hours"][-1]
+    assert last["runs"]["small"]["realized_tokens_seen"] == pytest.approx(200 * STEP_TOKENS)
+    assert last["runs"]["big"]["realized_tokens_seen"] == pytest.approx(50 * STEP_TOKENS, rel=0.02)
+    assert last["lowest"]["L_F"] == "mid"
+    assert doc["size_comparison"]["equal_gpu_hours"][0]["runs"]["big"]["L_F"] is None  # before its first evaluation
+
+    _write_run(tmp_path / "other_order", p_total=8000, offset=0.0, sec_per_step=1.0, sampler_seed=8)
+    with pytest.raises(SystemExit, match="sampler_seed"):
+        estimate_cli([f"--run=big={tmp_path / 'big'}", f"--run=other={tmp_path / 'other_order'}", "--output", str(out), *common])
 
 
 def test_broken_or_unusable_logs_are_refused(tmp_path: Path) -> None:
