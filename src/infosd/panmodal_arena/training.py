@@ -1085,6 +1085,52 @@ def _is_verified_file_with_sha256(target_path: Path) -> bool:
     return bool(parts) and parts[0] == sha256_file(target_path)
 
 
+def arena_receipt_total_steps(receipt: Mapping[str, Any]) -> int:
+    """Return the sealed receipt's `training_geometry.total_steps`, the step count a final checkpoint must record."""
+    geometry = receipt.get("training_geometry")
+    if not isinstance(geometry, Mapping) or geometry.get("total_steps") is None:
+        raise RuntimeError(f"Arena receipt for {receipt.get('run_id')!r} records no training_geometry.total_steps")
+    return int(geometry["total_steps"])
+
+
+def read_arena_checkpoint_global_step(ckpt_path: Path | str) -> int:
+    """Return the `global_step` recorded in an arena checkpoint, memory-mapping it so tensors are never read."""
+    path = Path(ckpt_path)
+    ckpt = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    if not isinstance(ckpt, Mapping) or ckpt.get("schema") != ARENA_CHECKPOINT_SCHEMA or "global_step" not in ckpt:
+        raise RuntimeError(f"{path.name} is not a `{ARENA_CHECKPOINT_SCHEMA}` checkpoint recording global_step")
+    return int(ckpt["global_step"])
+
+
+def is_arena_run_done(
+    runs_dir: Path | str,
+    ckpt_dir: Path | str,
+    run_id: str,
+    *,
+    expected_config_sha256: str | None = None,
+    keep_checkpoint: bool = False,
+    save_wsd_plateau_checkpoint: bool = False,
+) -> bool:
+    """Decide whether `run_id` needs no further training; the single predicate behind run reuse and queue draining.
+
+    A run is done iff its receipt is sealed complete, its WSD fork checkpoint (when requested) is verified, and, with
+    `keep_checkpoint`, `<run_id>.ckpt.pt` records `global_step` equal to the receipt's `total_steps`. The rolling resume
+    checkpoint shares that path, so a partial one marks the run as resumable rather than done.
+    """
+    if not is_arena_run_completed(Path(runs_dir), run_id, expected_config_sha256=expected_config_sha256):
+        return False
+    ckpt_root = Path(ckpt_dir)
+    if save_wsd_plateau_checkpoint and not _is_verified_file_with_sha256(ckpt_root / f"{run_id}.wsd_fork.pt"):
+        return False
+    if not keep_checkpoint:
+        return True
+    ckpt_path = ckpt_root / f"{run_id}.ckpt.pt"
+    if not ckpt_path.is_file():
+        return False
+    receipt = json.loads((Path(runs_dir) / f"{run_id}.json").read_text(encoding="utf-8"))
+    return read_arena_checkpoint_global_step(ckpt_path) == arena_receipt_total_steps(receipt)
+
+
 def _load_initial_model_weights(
     raw_model: nn.Module,
     init_from_checkpoint: Path | str,
@@ -1166,9 +1212,14 @@ def execute_arena_run(
     already_sealed_receipt = is_arena_run_completed(
         runs_dir, run_spec.run_id, expected_config_sha256=prov["config_sha256"]
     )
-    wsd_fork_ready = (not bool(save_wsd_plateau_checkpoint)) or _is_verified_file_with_sha256(wsd_fork_path)
-    ckpt_ready = (not bool(keep_checkpoint)) or ckpt_path.is_file()
-    if already_sealed_receipt and wsd_fork_ready and ckpt_ready:
+    if is_arena_run_done(
+        runs_dir,
+        ckpt_dir,
+        run_spec.run_id,
+        expected_config_sha256=prov["config_sha256"],
+        keep_checkpoint=bool(keep_checkpoint),
+        save_wsd_plateau_checkpoint=bool(save_wsd_plateau_checkpoint),
+    ):
         return json.loads(receipt_path.read_text(encoding="utf-8"))
 
     torch.manual_seed(int(run_spec.seed) + ctx.rank)
@@ -1266,6 +1317,13 @@ def execute_arena_run(
     steps_per_epoch = max(1, n_train_sequences // eff_global_batch)
     total_steps = max(1, steps_per_epoch * int(run_spec.epochs))
     wsd_fork_step = max(1, min(total_steps, int(round(wsd_frac * float(total_steps)))))
+    if keep_checkpoint and already_sealed_receipt:
+        sealed_total = arena_receipt_total_steps(json.loads(receipt_path.read_text(encoding="utf-8")))
+        if sealed_total != total_steps:
+            raise RuntimeError(
+                f"{run_spec.run_id}: sealed receipt records total_steps={sealed_total} but this launch "
+                f"(world_size={ctx.world_size}) trains {total_steps} steps, so its kept checkpoint could never be final"
+            )
 
     peak_lr = compute_peak_lr(run_spec.model_spec.base_lr, eff_global_batch)
     warmup_steps = compute_warmup_steps(total_steps)
@@ -1756,11 +1814,14 @@ def execute_arena_run(
 
 
 __all__ = [
+    "arena_receipt_total_steps",
     "atomic_torch_save_streaming_sha256",
     "build_arena_optimizer",
     "compute_arena_training_loss",
     "execute_arena_run",
     "is_arena_run_completed",
+    "is_arena_run_done",
+    "read_arena_checkpoint_global_step",
     "resolve_step_objective_phase",
     "sample_masked_sequence_batch",
 ]

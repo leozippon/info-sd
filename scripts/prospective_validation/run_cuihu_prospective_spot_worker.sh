@@ -1,0 +1,383 @@
+#!/usr/bin/env bash
+# Spot-resilient multi-GPU Prospective Validation & Multi-Seed Independent Arena Worker for Cuihu (c20250608).
+# Invoked inside Cuihu container via:
+#   /bin/sh -lc 'exec bash /mnt/c20250608/liuzipeng/scripts/run_cuihu_prospective_spot_worker.sh <task_key>'
+set -uo pipefail
+
+TASK_KEY="${1:?Usage: run_cuihu_prospective_spot_worker.sh <demand_cal*|demand_blind*|supply_rand_*|supply_cal*|supply_blind*|struct_div_*|m2000_multiseed*>}"
+
+# Cluster proxy exports live in a cluster-local file: never pass them via submit --env and never store them in the repo.
+PROXY_ENV_FILE="/mnt/c20250608/liuzipeng/scripts/cluster_proxy_env.sh"
+if [[ ! -f "${PROXY_ENV_FILE}" ]]; then
+  echo "[ERROR] Missing cluster proxy environment file ${PROXY_ENV_FILE}" >&2
+  exit 1
+fi
+# shellcheck disable=SC1090
+source "${PROXY_ENV_FILE}"
+
+export OMP_NUM_THREADS=4
+export NCCL_IB_DISABLE=1
+export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+export PYTHONUNBUFFERED=1
+
+USER_ROOT="/mnt/c20250608/liuzipeng"
+CODE_ROOT="${USER_ROOT}/infosd"
+ENV_BIN="${USER_ROOT}/envs/plm/bin"
+PYTHON_BIN="${ENV_BIN}/python"
+TORCHRUN_BIN="${ENV_BIN}/torchrun"
+
+PROSP_ROOT="${USER_ROOT}/prospective_validation"
+INPUTS_ROOT="${USER_ROOT}/data/prospective_inputs"
+STEP2_BUNDLE="${USER_ROOT}/s3_5_epistasis_inputs/step2_natural_bundle"
+OPEN_AUDIT_DIR="${USER_ROOT}/data/open_audit_bundle"
+LOG_DIR="${USER_ROOT}/logs/prospective_validation"
+mkdir -p "${PROSP_ROOT}" "${LOG_DIR}"
+
+export PYTHONPATH="${CODE_ROOT}:${PYTHONPATH:-}"
+cd "${CODE_ROOT}" || exit 1
+
+GIT_COMMIT="$("${PYTHON_BIN}" - "${CODE_ROOT}" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+prov = root / ".git_provenance.json"
+if prov.is_file():
+    try:
+        doc = json.loads(prov.read_text(encoding="utf-8"))
+        c = str(doc.get("git_commit") or "").strip()
+        if c:
+            print(c)
+            raise SystemExit(0)
+    except Exception:
+        pass
+print("unknown")
+PY
+)"
+export PLM_GIT_COMMIT="${GIT_COMMIT}"
+export PLM_GIT_WORKTREE_DIRTY="0"
+
+NGPUS="$(nvidia-smi -L 2>/dev/null | wc -l | tr -d '[:space:]')"
+if [[ -z "${NGPUS}" || "${NGPUS}" -lt 1 ]]; then
+  echo "[ERROR] No CUDA GPUs visible to worker." >&2
+  exit 1
+fi
+
+CHILD_PID=""
+PREEMPTED=0
+_forward_term() {
+  PREEMPTED=1
+  echo "[$(date -Is)] Caught SIGTERM/SIGINT; forwarding SIGTERM to torchrun (pid=${CHILD_PID:-none}) for emergency atomic checkpoint..."
+  if [[ -n "${CHILD_PID}" ]] && kill -0 "${CHILD_PID}" 2>/dev/null; then
+    kill -TERM "${CHILD_PID}" 2>/dev/null || true
+    wait "${CHILD_PID}" 2>/dev/null || true
+  fi
+  exit 143
+}
+trap _forward_term TERM INT
+
+MASTER_PORT="$(( 29400 + (RANDOM % 500) ))"
+RUN_LOG="${LOG_DIR}/${TASK_KEY}_ws${NGPUS}.log"
+
+echo "========================================================================" | tee -a "${RUN_LOG}"
+echo "[$(date -Is)] Task=${TASK_KEY} | ngpus=${NGPUS} | port=${MASTER_PORT} | git=${GIT_COMMIT}" | tee -a "${RUN_LOG}"
+echo "========================================================================" | tee -a "${RUN_LOG}"
+
+run_torchrun() {
+  "${TORCHRUN_BIN}" \
+    --standalone \
+    --nnodes=1 \
+    --nproc_per_node="${NGPUS}" \
+    --master_port="${MASTER_PORT}" \
+    "$@" >> "${RUN_LOG}" 2>&1 &
+  CHILD_PID=$!
+  wait "${CHILD_PID}"
+  RC=$?
+  CHILD_PID=""
+  if [[ "${PREEMPTED}" == "1" || "${RC}" == "75" || "${RC}" == "143" ]]; then
+    echo "[$(date -Is)] Preempted cleanly (rc=${RC}); atomic checkpoint sealed." | tee -a "${RUN_LOG}"
+    exit "${RC}"
+  fi
+  return "${RC}"
+}
+
+resolve_demand_bundle_dir() {
+  if [[ -f "${INPUTS_ROOT}/fixed_d64m_demand_bundle/bundle_manifest.json" ]]; then
+    echo "${INPUTS_ROOT}/fixed_d64m_demand_bundle"
+  elif [[ -f "${INPUTS_ROOT}/exp1_fixed_d64m_bundle/bundle_manifest.json" ]]; then
+    echo "${INPUTS_ROOT}/exp1_fixed_d64m_bundle"
+  else
+    echo ""
+  fi
+}
+
+case "${TASK_KEY}" in
+  demand_cal*|exp1_stage1*)
+    # Calibration phase ONLY (M in {512, 1024, 2048}, D = 64M true residues, 14 epochs = 896M realized tokens)
+    BUNDLE_DIR="$(resolve_demand_bundle_dir)"
+    if [[ -z "${BUNDLE_DIR}" ]]; then
+      echo "[ERROR] Missing fixed_d64m demand bundle_manifest.json under ${INPUTS_ROOT}" | tee -a "${RUN_LOG}"
+      exit 1
+    fi
+    if [[ "${TASK_KEY}" == exp1_stage1* && -d "${PROSP_ROOT}/exp1_demand" ]]; then
+      DEMAND_OUT="${PROSP_ROOT}/exp1_demand"
+      QUEUE_PATH="${DEMAND_OUT}/exp1_stage1_cuihu_queue.json"
+      [[ ! -f "${QUEUE_PATH}" ]] && QUEUE_PATH="${DEMAND_OUT}/exp1_stage1_queue.json"
+    else
+      DEMAND_OUT="${PROSP_ROOT}/demand_diversity_matrix"
+      mkdir -p "${DEMAND_OUT}"
+      QUEUE_PATH="${DEMAND_OUT}/demand_calibration_queue.json"
+    fi
+    run_torchrun \
+      "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
+      run-worker \
+      --queue-json "${QUEUE_PATH}" \
+      --out-dir "${DEMAND_OUT}" \
+      --bundle-dir "${BUNDLE_DIR}" \
+      --allow-phase calibration \
+      --repo-root "${CODE_ROOT}" \
+      --checkpoint-interval-sec 240
+    exit $?
+    ;;
+
+  demand_blind*)
+    # Blind validation phase ONLY (M in {4096, 8192}); requires committed frozen_demand_predictions.json
+    BUNDLE_DIR="$(resolve_demand_bundle_dir)"
+    if [[ -z "${BUNDLE_DIR}" ]]; then
+      echo "[ERROR] Missing fixed_d64m demand bundle_manifest.json under ${INPUTS_ROOT}" | tee -a "${RUN_LOG}"
+      exit 1
+    fi
+    DEMAND_OUT="${PROSP_ROOT}/demand_diversity_matrix"
+    mkdir -p "${DEMAND_OUT}"
+    QUEUE_PATH="${DEMAND_OUT}/demand_blind_queue.json"
+    run_torchrun \
+      "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
+      run-worker \
+      --queue-json "${QUEUE_PATH}" \
+      --out-dir "${DEMAND_OUT}" \
+      --bundle-dir "${BUNDLE_DIR}" \
+      --allow-phase blind \
+      --repo-root "${CODE_ROOT}" \
+      --checkpoint-interval-sec 240
+    exit $?
+    ;;
+
+  supply_rand_*|exp2_rand_*)
+    if [[ "${TASK_KEY}" == supply_rand_* ]]; then
+      SCALE_ID="${TASK_KEY#supply_rand_}"
+      RAND_OUT="${PROSP_ROOT}/random_supply_calibration/${SCALE_ID}"
+      CACHE_DIR="${PROSP_ROOT}/random_supply_calibration/random_pool_cache"
+    else
+      SCALE_ID="${TASK_KEY#exp2_rand_}"
+      RAND_OUT="${PROSP_ROOT}/exp2_random_supply/${SCALE_ID}"
+      CACHE_DIR="${PROSP_ROOT}/exp2_random_supply/random_pool_cache"
+    fi
+    mkdir -p "${RAND_OUT}"
+    run_torchrun \
+      "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
+      calibrate-random-supply \
+      --out-dir "${RAND_OUT}" \
+      --calibration-scale "${SCALE_ID}" \
+      --pool-tokens-per-param 0.80 \
+      --epochs 1200 \
+      --weight-decay 0.0 \
+      --seq-len 256 \
+      --batch-size 64 \
+      --optimizer muon \
+      --precision bf16 \
+      --eval-max-sequences 4096 \
+      --eval-draws 8 \
+      --cache-dir "${CACHE_DIR}"
+    exit $?
+    ;;
+
+  supply_cal*)
+    BUNDLE_DIR="$(resolve_demand_bundle_dir)"
+    if [[ -z "${BUNDLE_DIR}" ]]; then
+      echo "[ERROR] Missing fixed_d64m demand bundle_manifest.json under ${INPUTS_ROOT}" | tee -a "${RUN_LOG}"
+      exit 1
+    fi
+    SUPPLY_OUT="${PROSP_ROOT}/supply_data_collapse"
+    mkdir -p "${SUPPLY_OUT}"
+    run_torchrun \
+      "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
+      run-worker \
+      --queue-json "${SUPPLY_OUT}/supply_calibration_queue.json" \
+      --out-dir "${SUPPLY_OUT}" \
+      --bundle-dir "${BUNDLE_DIR}" \
+      --allow-phase calibration \
+      --repo-root "${CODE_ROOT}" \
+      --checkpoint-interval-sec 240
+    exit $?
+    ;;
+
+  supply_blind*)
+    BUNDLE_DIR="$(resolve_demand_bundle_dir)"
+    if [[ -z "${BUNDLE_DIR}" ]]; then
+      echo "[ERROR] Missing fixed_d64m demand bundle_manifest.json under ${INPUTS_ROOT}" | tee -a "${RUN_LOG}"
+      exit 1
+    fi
+    SUPPLY_OUT="${PROSP_ROOT}/supply_data_collapse"
+    mkdir -p "${SUPPLY_OUT}"
+    run_torchrun \
+      "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
+      run-worker \
+      --queue-json "${SUPPLY_OUT}/supply_blind_queue.json" \
+      --out-dir "${SUPPLY_OUT}" \
+      --bundle-dir "${BUNDLE_DIR}" \
+      --allow-phase blind \
+      --repo-root "${CODE_ROOT}" \
+      --checkpoint-interval-sec 240
+    exit $?
+    ;;
+
+  struct_div_pureseq|struct_div_lowfold|struct_div_highfold|struct_div_shuffled)
+    STRUCT_OUT="${PROSP_ROOT}/structure_diversity_intervention"
+    ARMS_DIR="${INPUTS_ROOT}/structure_diversity_arms"
+    MEGA_SRC="${INPUTS_ROOT}/zero_leakage_3d_pool"
+    [[ ! -d "${MEGA_SRC}" ]] && MEGA_SRC="${INPUTS_ROOT}/exp3_megacorpus"
+    mkdir -p "${STRUCT_OUT}"
+    STRUCT_SENTINEL="${ARMS_DIR}/structure_diversity_arms_manifest.json"
+    STRUCT_LOCK="${INPUTS_ROOT}/.structure_diversity_arms_build.lock"
+    while [[ ! -f "${STRUCT_SENTINEL}" ]]; do
+      if mkdir "${STRUCT_LOCK}" 2>/dev/null; then
+        date +%s > "${STRUCT_LOCK}/hb"
+        if [[ ! -f "${STRUCT_SENTINEL}" ]]; then
+          echo "[$(date -Is)] [${TASK_KEY}] Acquired lock; building 300k 3D structure diversity & shuffled-pairing arms..." >> "${RUN_LOG}"
+          ( while [[ -d "${STRUCT_LOCK}" ]]; do date +%s > "${STRUCT_LOCK}/hb" 2>/dev/null || true; sleep 30; done ) &
+          HB_PID=$!
+          rm -rf "${ARMS_DIR}"
+          CUDA_VISIBLE_DEVICES="" "${PYTHON_BIN}" "${CODE_ROOT}/scripts/prospective_validation/run_3d_diversity_intervention.py" prepare-structure-arms \
+            --megacorpus-root "${MEGA_SRC}" \
+            --output-dir "${ARMS_DIR}" \
+            --eval-bundle-dir "${STEP2_BUNDLE}" \
+            --target-seq-real-tokens 100000000 \
+            --medium-3d-chains 300000 \
+            --large-3d-chains 300000 \
+            --total-realized-tokens 1400000000 \
+            --milestone-every-realized-tokens 100000000 >> "${RUN_LOG}" 2>&1
+          PREP_RC=$?
+          kill "${HB_PID}" 2>/dev/null || true
+          rm -rf "${STRUCT_LOCK}"
+          if [[ "${PREP_RC}" != "0" ]]; then
+            echo "[$(date -Is)] [${TASK_KEY}] prepare-structure-arms failed with rc=${PREP_RC}" >> "${RUN_LOG}"
+            exit "${PREP_RC}"
+          fi
+        else
+          rm -rf "${STRUCT_LOCK}"
+        fi
+        break
+      else
+        if [[ -f "${STRUCT_LOCK}/hb" ]]; then
+          NOW_S="$(date +%s)"
+          HB_S="$(cat "${STRUCT_LOCK}/hb" 2>/dev/null || echo "${NOW_S}")"
+          if (( NOW_S - HB_S > 600 )); then
+            echo "[$(date -Is)] [${TASK_KEY}] Reclaiming stale structure-arms build lock (age=$((NOW_S - HB_S))s)" >> "${RUN_LOG}"
+            rm -rf "${STRUCT_LOCK}"
+          fi
+        fi
+        sleep 10
+      fi
+    done
+
+    case "${TASK_KEY}" in
+      struct_div_pureseq)  ARM_ID="pure_seq_0struct" ;;
+      struct_div_lowfold)  ARM_ID="paired_300k_low_fold_diversity" ;;
+      struct_div_highfold) ARM_ID="paired_300k_high_fold_diversity" ;;
+      struct_div_shuffled) ARM_ID="shuffled_300k_high_fold_diversity" ;;
+    esac
+    run_torchrun \
+      "${CODE_ROOT}/scripts/prospective_validation/run_3d_diversity_intervention.py" \
+      run-structure-arm \
+      --arms-dir "${ARMS_DIR}" \
+      --output-dir "${STRUCT_OUT}" \
+      --arm-id "${ARM_ID}" \
+      --eval-bundle-dir "${STEP2_BUNDLE}" \
+      --target-global-real-tokens 131072 \
+      --micro-batch-size 8 \
+      --precision bf16 \
+      --checkpoint-every-steps 400
+    exit $?
+    ;;
+
+  struct_div_highfold_1m)
+    STRUCT_OUT="${PROSP_ROOT}/structure_diversity_intervention"
+    mkdir -p "${STRUCT_OUT}"
+    run_torchrun \
+      "${CODE_ROOT}/scripts/prospective_validation/run_3d_diversity_intervention.py" \
+      run-structure-arm \
+      --arms-dir "${INPUTS_ROOT}/structure_diversity_arms_1m" \
+      --output-dir "${STRUCT_OUT}" \
+      --arm-id "paired_1m_high_fold_diversity" \
+      --eval-bundle-dir "${STEP2_BUNDLE}" \
+      --target-global-real-tokens 131072 \
+      --micro-batch-size 8 \
+      --precision bf16 \
+      --checkpoint-every-steps 400
+    exit $?
+    ;;
+
+  m2000_multiseed*|step2_m2000_3seed*)
+    if [[ -d "${PROSP_ROOT}/step2_m2000_3seed" ]]; then
+      S2_OUT="${PROSP_ROOT}/step2_m2000_3seed"
+    else
+      S2_OUT="${PROSP_ROOT}/natural_m2000_multiseed"
+    fi
+    SUMMARY_JSON="${S2_OUT}/natural_m2000_multiseed_independent_summary.json"
+    LEGACY_SUMMARY_JSON="${S2_OUT}/s3_5_step2_m2000_top3_multiseed_independent_summary.json"
+    QUEUE_JSON="${S2_OUT}/natural_m2000_multiseed_queue.json"
+    [[ -f "${S2_OUT}/step2_m2000_top3_3seed_queue.json" ]] && QUEUE_JSON="${S2_OUT}/step2_m2000_top3_3seed_queue.json"
+    mkdir -p "${S2_OUT}"
+    if [[ ! -f "${QUEUE_JSON}" ]]; then
+      "${PYTHON_BIN}" "${CODE_ROOT}/scripts/panmodal_arena/eval_m2000_multiseed_independent.py" \
+        --build-3seed-queue-json "${QUEUE_JSON}" >> "${RUN_LOG}" 2>&1 || exit $?
+    fi
+    run_torchrun \
+      "${CODE_ROOT}/scripts/panmodal_arena/run_panmodal_arena.py" \
+      --queue-json "${QUEUE_JSON}" \
+      --natural-bundle-dir "${STEP2_BUNDLE}" \
+      --output-dir "${S2_OUT}" \
+      --keep-checkpoint || exit $?
+
+    for _wait_i in $(seq 1 240); do
+      N_CKPT="$(ls "${S2_OUT}/checkpoints/"*.ckpt.pt 2>/dev/null | wc -l | tr -d '[:space:]')"
+      if [[ "${N_CKPT}" -ge 9 || -f "${SUMMARY_JSON}" || -f "${LEGACY_SUMMARY_JSON}" ]]; then
+        break
+      fi
+      N_LEASE="$(ls "${S2_OUT}/leases/"*.json 2>/dev/null | wc -l | tr -d '[:space:]')"
+      if [[ "${N_LEASE}" -eq 0 && "${N_CKPT}" -lt 9 ]]; then
+        break
+      fi
+      sleep 15
+    done
+
+    if [[ -f "${SUMMARY_JSON}" || -f "${LEGACY_SUMMARY_JSON}" ]]; then
+      echo "[$(date -Is)] [${TASK_KEY}] Summary JSON already sealed." | tee -a "${RUN_LOG}"
+      exit 0
+    fi
+
+    EVAL_LOCK="${S2_OUT}/.indep_eval.lock"
+    if mkdir "${EVAL_LOCK}" 2>/dev/null; then
+      MASTER_PORT="$(( 29400 + (RANDOM % 500) ))"
+      run_torchrun \
+        "${CODE_ROOT}/scripts/panmodal_arena/eval_m2000_multiseed_independent.py" \
+        --eval-independent-and-summarize \
+        --runs-dir "${S2_OUT}/runs" \
+        --checkpoints-dir "${S2_OUT}/checkpoints" \
+        --natural-bundle-dir "${STEP2_BUNDLE}" \
+        --open-audit-dir "${OPEN_AUDIT_DIR}" \
+        --unseen-fold-panel-meta "${USER_ROOT}/data/multimodal_3d_bundle/benchmarks/unseen_fold_contacts_meta.json" \
+        --cache-dir "${S2_OUT}/eval_cache" \
+        --out-json "${SUMMARY_JSON}"
+      EV_RC=$?
+      rm -rf "${EVAL_LOCK}"
+      exit "${EV_RC}"
+    else
+      echo "[$(date -Is)] [${TASK_KEY}] Sibling worker holds independent-eval lock; exiting cleanly." | tee -a "${RUN_LOG}"
+      exit 0
+    fi
+    ;;
+
+  *)
+    echo "[ERROR] Unknown TASK_KEY=${TASK_KEY}" >&2
+    exit 2
+    ;;
+esac

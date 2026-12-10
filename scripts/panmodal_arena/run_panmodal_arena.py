@@ -47,7 +47,7 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
 )
 from src.infosd.panmodal_arena.training import (  # noqa: E402
     execute_arena_run,
-    is_arena_run_completed,
+    is_arena_run_done,
 )
 from src.infosd.provenance import (  # noqa: E402
     canonical_config_snapshot_and_sha256,
@@ -331,10 +331,13 @@ def main(argv: list[str] | None = None) -> int:
                     receipt_paths=[runs_dir / f"{target_spec.run_id}.json"],
                     checkpoint_paths=[target_ckpt_p, target_fork_p],
                 )
-                already_done = (
-                    is_arena_run_completed(runs_dir, target_spec.run_id, expected_config_sha256=target_cfg_sha)
-                    and ((not bool(args.save_wsd_plateau_checkpoint)) or target_fork_p.is_file())
-                    and ((not bool(args.keep_checkpoint)) or target_ckpt_p.is_file())
+                already_done = is_arena_run_done(
+                    runs_dir,
+                    ckpt_dir,
+                    target_spec.run_id,
+                    expected_config_sha256=target_cfg_sha,
+                    keep_checkpoint=bool(args.keep_checkpoint),
+                    save_wsd_plateau_checkpoint=bool(args.save_wsd_plateau_checkpoint),
                 )
                 if not already_done:
                     lease = lease_mgr.try_claim(target_spec.run_id)
@@ -385,10 +388,13 @@ def main(argv: list[str] | None = None) -> int:
                         receipt_paths=[runs_dir / f"{cand.run_id}.json"],
                         checkpoint_paths=[cand_ckpt_p, cand_fork_p],
                     )
-                    cand_done = (
-                        is_arena_run_completed(runs_dir, cand.run_id, expected_config_sha256=cand_cfg_sha)
-                        and ((not bool(args.save_wsd_plateau_checkpoint)) or cand_fork_p.is_file())
-                        and ((not bool(args.keep_checkpoint)) or cand_ckpt_p.is_file())
+                    cand_done = is_arena_run_done(
+                        runs_dir,
+                        ckpt_dir,
+                        cand.run_id,
+                        expected_config_sha256=cand_cfg_sha,
+                        keep_checkpoint=bool(args.keep_checkpoint),
+                        save_wsd_plateau_checkpoint=bool(args.save_wsd_plateau_checkpoint),
                     )
                     if cand_done:
                         continue

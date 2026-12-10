@@ -7,16 +7,18 @@ Modes:
        python scripts/panmodal_arena/eval_m2000_multiseed_independent.py \
          --build-3seed-queue-json output/arena/natural_m2000_top3_3seed_queue.json
 
-  2. All-rank DDP evaluation across 4 strictly selection-disjoint held-out panels + 3-seed summary:
+  2. All-rank DDP evaluation across 4 strictly selection-disjoint held-out panels + 3-seed summary. Every checkpoint
+     must be final; `--natural-bundle-dir` must be the bundle the finalists were trained on:
        torchrun --standalone --nproc_per_node=8 \
          scripts/panmodal_arena/eval_m2000_multiseed_independent.py \
          --eval-independent-and-summarize \
-         --runs-dir results/flagship_sizing_and_pretraining/panmodal_flagship/natural_subsets/runs \
+         --runs-dir output/arena/runs \
          --checkpoints-dir output/arena/checkpoints \
-         --natural-bundle-dir results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_expanded_bundle \
+         --natural-bundle-dir <step2_natural_bundle> \
          --open-audit-dir results/open_model_audit/uniref50_bit_absorption/open_audit_bundle \
+         --unseen-fold-panel-meta <multimodal_3d_bundle>/benchmarks/unseen_fold_contacts_meta.json \
          --cache-dir output/arena/eval_natural_m2000_3seed.cache \
-         --out-json results/flagship_sizing_and_pretraining/panmodal_flagship/natural_m2000_multiseed_independent_summary.json
+         --out-json results/flagship_sizing_and_pretraining/panmodal_flagship/natural_m2000_multiseed_independent/natural_m2000_multiseed_independent_summary.json
 """
 from __future__ import annotations
 
@@ -108,6 +110,10 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
     exact_arena_param_breakdown,
     solve_arena_scale,
 )
+from src.infosd.panmodal_arena.training import (  # noqa: E402
+    arena_receipt_total_steps,
+    read_arena_checkpoint_global_step,
+)
 from src.infosd.provenance import (  # noqa: E402
     canonical_config_snapshot_and_sha256,
     collect_runtime_provenance,
@@ -133,11 +139,23 @@ ACCEPTED_CHECKPOINT_EVAL_CACHE_SCHEMAS: frozenset[str] = frozenset(
     {CHECKPOINT_EVAL_CACHE_SCHEMA, LEGACY_CHECKPOINT_EVAL_CACHE_SCHEMA}
 )
 DEFAULT_SUMMARY_OUT_JSON: Path = Path(
-    "results/flagship_sizing_and_pretraining/panmodal_flagship/natural_m2000_multiseed_independent_summary.json"
+    "results/flagship_sizing_and_pretraining/panmodal_flagship/natural_m2000_multiseed_independent/"
+    "natural_m2000_multiseed_independent_summary.json"
 )
 CANONICAL_SEED1: int = 20261207
 DEFAULT_SEEDS: tuple[int, ...] = (20261207, 20261217, 20261227)
 FINALIST_SCALE_TIER: str = "35m_iso_active"
+# Seed of the Step-2 arena runs on which the three finalist architectures were selected.
+FINALIST_SELECTION_SEED: int = CANONICAL_SEED1
+MIN_UNSEEN_FOLD_PANEL_CHAINS: int = 30
+# `decontamination_audit_receipt.json` source name under which the unseen-fold panel domains were DIAMOND targets.
+UNSEEN_FOLD_PANEL_DECONTAM_SOURCE: str = "cath_contacts_mm"
+SECONDARY_SELECTION_UF_CAVEAT: str = (
+    "This panel is the Step-2 selection split eval_unseen_fold. The finalist architectures were selected on it "
+    f"using seed-{FINALIST_SELECTION_SEED} runs, so it is scored only for seeds that took no part in that selection: "
+    "their values carry no seed-level selection bias, but the architecture choice itself was made on this split."
+)
+_CATH_TOPOLOGY_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 _AA20_ASCII_LUT = np.frombuffer(AA20.encode("ascii"), dtype=np.uint8)
 _AA20_SET: frozenset[str] = frozenset(AA20)
@@ -248,6 +266,25 @@ INDEPENDENT_SUMMARY_METRICS: tuple[str, ...] = (
     "proteingym_unannotated_spearman_ind",
     "proteingym_cluster_mean_spearman_ind",
 )
+
+SECONDARY_SUMMARY_METRICS: tuple[str, ...] = (
+    "H_secondary_selection_uf_raw",
+    "H_secondary_selection_uf_cal",
+    "delta_h_shared_cal_secondary_selection_uf",
+)
+
+
+def metric_better_direction(metric_key: str) -> int | None:
+    """Return `-1` (lower is better), `+1` (higher is better), or None where the metric has no quality direction."""
+    if metric_key == "H_train":
+        return None
+    if metric_key.startswith(("H_", "L_", "Delta_cal")):
+        return -1
+    if metric_key.startswith(("delta_h_univ", "delta_h_shared", "lr_contact_", "proteingym_", "ddg_")) or (
+        metric_key.endswith("burial_r2")
+    ):
+        return 1
+    return None
 
 
 def _now_utc() -> str:
@@ -447,7 +484,7 @@ class IndependentDMSAssay:
 
 @dataclass(frozen=True)
 class IndependentHoldoutPanels:
-    """Container holding `forbidden_selection_shas`, all 4 independent panels, and audit counts."""
+    """Container holding `forbidden_selection_shas`, the 4 independent panels, the secondary panel, and audit counts."""
 
     forbidden_selection_shas: frozenset[str]
     panel1_unseen_fold_store: PackedSequenceStore
@@ -456,6 +493,8 @@ class IndependentHoldoutPanels:
     panel2_shas: tuple[str, ...]
     panel3_domains: tuple[Independent3DDomain, ...]
     panel4_assays: tuple[IndependentDMSAssay, ...]
+    secondary_selection_uf_store: PackedSequenceStore
+    secondary_selection_uf_shas: tuple[str, ...]
     disjointness_audit: dict[str, Any]
     panel_fingerprint_sha256: str
 
@@ -477,8 +516,11 @@ def _packed_store_sequences_and_shas(npz_path: Path) -> tuple[list[str], list[st
 
 def build_forbidden_selection_shas(
     natural_bundle_dir: Path,
-) -> tuple[frozenset[str], dict[str, int]]:
-    """Build exact SHA-256 union of all sequences used in Step-2 M=2000 training or model selection."""
+) -> tuple[frozenset[str], dict[str, int], dict[str, frozenset[str]]]:
+    """Build exact SHA-256 union of all sequences used in Step-2 M=2000 training or model selection.
+
+    Returns `(forbidden_union, counts, per_source_shas)`.
+    """
     broot = Path(natural_bundle_dir)
     splits_dir = broot / "splits"
     bench_dir = broot / "benchmarks"
@@ -517,19 +559,152 @@ def build_forbidden_selection_shas(
         if sq:
             contact_shas.add(seq_sha256(sq))
 
-    s_train = set(train_shas)
-    s_uf = set(uf_shas)
-    s_hom = set(hom_shas)
-    forbidden = frozenset(s_train | s_uf | s_hom | ms_shas | contact_shas)
-    counts = {
-        "n_train_m2000_unique_shas": len(s_train),
-        "n_eval_unseen_fold_unique_shas": len(s_uf),
-        "n_eval_unseen_homolog_m2000_unique_shas": len(s_hom),
-        "n_megascale_wt_unique_shas": len(ms_shas),
-        "n_unseen_fold_contacts_unique_shas": len(contact_shas),
-        "n_forbidden_selection_shas_total": len(forbidden),
+    sources = {
+        "train_m2000": frozenset(train_shas),
+        "eval_unseen_fold": frozenset(uf_shas),
+        "eval_unseen_homolog_m2000": frozenset(hom_shas),
+        "megascale_wt": frozenset(ms_shas),
+        "unseen_fold_contacts": frozenset(contact_shas),
     }
-    return forbidden, counts
+    forbidden = frozenset().union(*sources.values())
+    counts = {f"n_{name}_unique_shas": len(shas) for name, shas in sources.items()}
+    counts["n_forbidden_selection_shas_total"] = len(forbidden)
+    return forbidden, counts, sources
+
+
+def build_unseen_fold_panel(
+    panel_meta_path: Path,
+    natural_bundle_dir: Path,
+    selection_source_shas: Mapping[str, frozenset[str]],
+) -> tuple[list[str], list[str], dict[str, Any]]:
+    """Build Panel 1 from held-out-topology domains that are disjoint from the M=2000 training and selection data.
+
+    `panel_meta_path` lists domains with `sequence` and `cath_topology` (the unseen-fold contact set of the
+    multimodal 3D bundle). A domain is kept only if its sequence matches no training or selection source, its CATH
+    topology is one of the corpus's held-out topologies, and that topology appears neither in `train_M2000` labels nor
+    in the selection split's unseen-fold sequences or contact domains. Fails fast below `MIN_UNSEEN_FOLD_PANEL_CHAINS`.
+    """
+    meta_path = Path(panel_meta_path)
+    meta_sha = _verify_file_sha256_if_sidecar_present(meta_path)
+    domains = list(json.loads(meta_path.read_text(encoding="utf-8")).get("domains") or [])
+
+    nat_root = Path(natural_bundle_dir)
+    manifest_path = nat_root / "bundle_manifest.json"
+    held_out_topologies = frozenset(
+        str(t) for t in json.loads(manifest_path.read_text(encoding="utf-8")).get("unseen_fold_topologies") or []
+    )
+    if not held_out_topologies:
+        raise RuntimeError(f"{manifest_path} lists no unseen_fold_topologies; cannot certify a held-out-fold panel")
+    _, train_meta = load_packed_split_npz(nat_root / "splits" / "train_M2000.npz")
+    _, sel_uf_meta = load_packed_split_npz(nat_root / "splits" / "eval_unseen_fold.npz")
+    sel_contacts = json.loads(
+        (nat_root / "benchmarks" / "unseen_fold_contacts_meta.json").read_text(encoding="utf-8")
+    ).get("domains") or []
+    excluded_topologies = {
+        "train_m2000_cath_topologies": {str(t) for t in train_meta["cath_t"] if _CATH_TOPOLOGY_RE.match(str(t))},
+        "selection_eval_unseen_fold_topologies": {str(t) for t in sel_uf_meta["cath_t"] if str(t)},
+        "selection_unseen_fold_contact_topologies": {
+            str(d.get("cath_topology") or "") for d in sel_contacts if d.get("cath_topology")
+        },
+    }
+
+    seqs: list[str] = []
+    shas: list[str] = []
+    topologies: list[str] = []
+    superfamilies: list[str] = []
+    seen: set[str] = set()
+    n_invalid = 0
+    n_dedup = 0
+    sha_overlap_by_source = {name: 0 for name in selection_source_shas}
+    n_evicted_sha = 0
+    evicted_by_topology = {"not_in_corpus_held_out_topologies": 0, **{name: 0 for name in excluded_topologies}}
+    for dom in domains:
+        sq = str(dom.get("sequence") or "").strip().upper()
+        if not sq or not set(sq).issubset(_AA20_SET):
+            n_invalid += 1
+            continue
+        sh = seq_sha256(sq)
+        hit_sources = [name for name, src in selection_source_shas.items() if sh in src]
+        if hit_sources:
+            n_evicted_sha += 1
+            for name in hit_sources:
+                sha_overlap_by_source[name] += 1
+            continue
+        topo = str(dom.get("cath_topology") or "")
+        if topo not in held_out_topologies:
+            evicted_by_topology["not_in_corpus_held_out_topologies"] += 1
+            continue
+        hit_topo = next((name for name, tset in excluded_topologies.items() if topo in tset), None)
+        if hit_topo is not None:
+            evicted_by_topology[hit_topo] += 1
+            continue
+        if sh in seen:
+            n_dedup += 1
+            continue
+        seen.add(sh)
+        seqs.append(sq)
+        shas.append(sh)
+        topologies.append(topo)
+        superfamilies.append(str(dom.get("cath_superfamily") or ""))
+
+    if len(seqs) < MIN_UNSEEN_FOLD_PANEL_CHAINS:
+        raise RuntimeError(
+            f"Panel 1 (independent unseen-fold) has {len(seqs)} chains after filtering, fewer than the required "
+            f"{MIN_UNSEEN_FOLD_PANEL_CHAINS}; refusing to report a degenerate panel"
+        )
+
+    decontam_path = nat_root / "decontamination_audit_receipt.json"
+    decontam = json.loads(decontam_path.read_text(encoding="utf-8"))
+    layer1 = decontam["layer1_annotation_shield"]
+    layer2 = decontam["layer2_diamond_ultra_sensitive_shield"]
+    layer3 = decontam["layer3_foldseek_structural_shield"]
+    n_diamond_targets = int((layer2.get("strict_lt30_targets_by_source") or {}).get(UNSEEN_FOLD_PANEL_DECONTAM_SOURCE, 0))
+    if n_diamond_targets != len(domains):
+        raise RuntimeError(
+            f"{decontam_path.name} lists {n_diamond_targets} strict <30% DIAMOND targets for source "
+            f"{UNSEEN_FOLD_PANEL_DECONTAM_SOURCE!r}, but the panel metadata holds {len(domains)} domains"
+        )
+
+    audit = {
+        "source": f"{meta_path.parent.parent.name}/{meta_path.parent.name}/{meta_path.name}",
+        "source_sha256": meta_sha,
+        "n_pre_filter": len(domains),
+        "n_invalid_dropped": n_invalid,
+        "n_evicted_selection_overlap": n_evicted_sha,
+        "sha_overlap_by_selection_source": sha_overlap_by_source,
+        "n_evicted_by_topology": evicted_by_topology,
+        "n_dedup_dropped": n_dedup,
+        "n_post_filter": len(seqs),
+        "total_residues_post_filter": int(sum(len(s) for s in seqs)),
+        "n_distinct_cath_topologies_post_filter": len(set(topologies)),
+        "n_distinct_cath_superfamilies_post_filter": len(set(superfamilies) - {""}),
+        "min_chains_required": MIN_UNSEEN_FOLD_PANEL_CHAINS,
+        "corpus_leakage_filters_passed": {
+            "decontamination_receipt_sha256": sha256_file(decontam_path),
+            "layer1_cath_annotation_holdout": {
+                "held_out_cath_t_topologies": layer1.get("held_out_cath_t_topologies"),
+                "held_out_cath_h_superfamilies": layer1.get("held_out_cath_h_superfamilies"),
+                "all_panel_topologies_held_out": True,
+            },
+            "layer2_diamond_strict_lt30": {
+                "mode": layer2.get("mode"),
+                "target_source": UNSEEN_FOLD_PANEL_DECONTAM_SOURCE,
+                "n_targets_in_source": n_diamond_targets,
+                "max_kept_corpus_pident_vs_strict_targets": layer2.get("max_kept_pident_vs_strict_30"),
+            },
+            "layer3_foldseek_structural": {
+                "unseen_fold_3d_structures_screened": layer3.get("unseen_fold_3d_structures_screened"),
+                "tm_threshold": layer3.get("tm_threshold"),
+                "lddt_threshold": layer3.get("lddt_threshold"),
+            },
+            "note": (
+                "The receipt records its filters by source count, not per sequence: layer 2 lists this source with "
+                "as many strict <30% identity targets as the panel metadata holds domains, and layer 3 screened the "
+                "training structures against the unseen-fold structure set."
+            ),
+        },
+    }
+    return seqs, shas, audit
 
 
 def normalize_proteingym_stratum(raw_stratum: str) -> str:
@@ -622,39 +797,24 @@ def _read_jsonl_rows(path: Path) -> list[dict[str, Any]]:
 def build_independent_holdout_panels(
     natural_bundle_dir: Path,
     open_audit_dir: Path,
+    unseen_fold_panel_meta: Path,
 ) -> IndependentHoldoutPanels:
-    """Construct all 4 strictly selection-disjoint held-out panels and record pre/post counts."""
+    """Construct the 4 selection-disjoint held-out panels plus the secondary selection-split panel, with counts.
+
+    `natural_bundle_dir` must be the bundle the finalists were trained on: its `train_M2000` and selection splits
+    define the forbidden set.
+    """
     nat_root = Path(natural_bundle_dir)
     oab_root = Path(open_audit_dir)
-    forbidden_shas, forbidden_counts = build_forbidden_selection_shas(nat_root)
+    forbidden_shas, forbidden_counts, source_shas = build_forbidden_selection_shas(nat_root)
 
-    # 1. Panel 1: Independent Unseen-Fold Panel (`open_audit_dir/splits/unseen_fold.jsonl`)
-    uf_rows = _read_jsonl_rows(oab_root / "splits" / "unseen_fold.jsonl")
-    p1_seqs: list[str] = []
-    p1_shas: list[str] = []
-    p1_seen: set[str] = set()
-    p1_evicted = 0
-    p1_dedup = 0
-    p1_invalid = 0
-    for row in uf_rows:
-        sq = str(row.get("sequence") or "").strip().upper()
-        if not sq or not set(sq).issubset(_AA20_SET):
-            p1_invalid += 1
-            continue
-        sh = seq_sha256(sq)
-        rec_sh = str(row.get("seq_sha256") or "").strip().lower()
-        if sh in forbidden_shas or (rec_sh and rec_sh in forbidden_shas):
-            p1_evicted += 1
-            continue
-        if sh in p1_seen:
-            p1_dedup += 1
-            continue
-        p1_seen.add(sh)
-        p1_seqs.append(sq)
-        p1_shas.append(sh)
-    if not p1_seqs:
-        raise RuntimeError("Panel 1 (Independent Unseen-Fold) has 0 sequences after selection-overlap eviction.")
+    # 1. Panel 1: Independent Unseen-Fold Panel (held-out-topology domains, see `build_unseen_fold_panel`)
+    p1_seqs, p1_shas, p1_audit = build_unseen_fold_panel(unseen_fold_panel_meta, nat_root, source_shas)
     p1_store = PackedSequenceStore.from_sequences(p1_seqs)
+
+    # Secondary panel: the full selection split `eval_unseen_fold` (scored only for non-selection seeds)
+    sec_seqs, sec_shas = _packed_store_sequences_and_shas(nat_root / "splits" / "eval_unseen_fold.npz")
+    sec_store = PackedSequenceStore.from_sequences(sec_seqs)
 
     # 2. Panel 2: Independent Unseen-Homolog / Global Natural Panel
     uh_rows = _read_jsonl_rows(oab_root / "splits" / "unseen_homolog.jsonl")
@@ -853,16 +1013,10 @@ def build_independent_holdout_panels(
     p4_raw_stratum_counts = Counter(a.raw_fold_stratum for a in p4_assays)
 
     audit: dict[str, Any] = {
+        "natural_bundle_manifest_sha256": sha256_file(nat_root / "bundle_manifest.json"),
         "selection_exclusion_sources": forbidden_counts,
         "zero_selection_overlap_verified": True,
-        "panel1_independent_unseen_fold": {
-            "n_pre_filter": len(uf_rows),
-            "n_evicted_selection_overlap": p1_evicted,
-            "n_dedup_dropped": p1_dedup,
-            "n_invalid_dropped": p1_invalid,
-            "n_post_filter": int(p1_store.n_sequences),
-            "total_residues_post_filter": int(p1_store.total_tokens),
-        },
+        "panel1_independent_unseen_fold": p1_audit,
         "panel2_independent_unseen_homolog_and_global_natural": {
             "n_pre_unseen_homolog_jsonl": len(uh_rows),
             "n_pre_eval_global_natural_npz": len(glob_seqs),
@@ -895,6 +1049,14 @@ def build_independent_holdout_panels(
             "post_filter_by_stratum": dict(sorted(p4_stratum_counts.items())),
             "post_filter_by_raw_fold_stratum": dict(sorted(p4_raw_stratum_counts.items())),
         },
+        "secondary_selection_split_unseen_fold": {
+            "source": "natural bundle splits/eval_unseen_fold.npz",
+            "n_sequences": int(sec_store.n_sequences),
+            "total_residues": int(sec_store.total_tokens),
+            "finalist_selection_seed": FINALIST_SELECTION_SEED,
+            "scored_for": "seeds other than finalist_selection_seed",
+            "caveat": SECONDARY_SELECTION_UF_CAVEAT,
+        },
     }
 
     _, panel_fp = canonical_config_snapshot_and_sha256(
@@ -903,6 +1065,7 @@ def build_independent_holdout_panels(
             "p2_shas": p2_shas,
             "p3_items": [(d.seq_sha256, d.coords_key, d.reconstructed_from_ca) for d in p3_domains],
             "p4_items": [(a.dms_id, a.wt_sha256, a.fold_stratum, len(a.variants)) for a in p4_assays],
+            "secondary_shas": sec_shas,
         }
     )
     return IndependentHoldoutPanels(
@@ -913,6 +1076,8 @@ def build_independent_holdout_panels(
         panel2_shas=tuple(p2_shas),
         panel3_domains=tuple(p3_domains),
         panel4_assays=tuple(p4_assays),
+        secondary_selection_uf_store=sec_store,
+        secondary_selection_uf_shas=tuple(sec_shas),
         disjointness_audit=audit,
         panel_fingerprint_sha256=panel_fp,
     )
@@ -1278,6 +1443,18 @@ def _find_checkpoint_path(checkpoints_dirs: Sequence[Path], run_ids: str | Seque
     )
 
 
+def verify_final_checkpoint(run_id: str, ckpt_path: Path, receipt: Mapping[str, Any]) -> tuple[int, int]:
+    """Fail fast unless `ckpt_path` records `global_step` equal to the sealed receipt's `total_steps`."""
+    total_steps = arena_receipt_total_steps(receipt)
+    global_step = read_arena_checkpoint_global_step(ckpt_path)
+    if global_step != total_steps:
+        raise RuntimeError(
+            f"Non-final checkpoint for {run_id}: {ckpt_path.name} records global_step={global_step}, "
+            f"expected total_steps={total_steps} from the sealed receipt; resume the run to completion first"
+        )
+    return global_step, total_steps
+
+
 def _resolve_model_spec_from_ckpt_or_receipt(
     ckpt_obj: Mapping[str, Any],
     receipt_obj: Mapping[str, Any] | None,
@@ -1324,8 +1501,12 @@ def evaluate_single_checkpoint_independent_ddp(
     batch_size: int = 32,
     precision: str = "bf16",
     eval_seed: int = 20261209,
+    score_secondary: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate one `(arch_family, seed)` checkpoint across all 4 independent panels with disk caching."""
+    """Evaluate one `(arch_family, seed)` checkpoint across the 4 independent panels with disk caching.
+
+    With `score_secondary`, also scores the secondary selection-split unseen-fold panel.
+    """
     ckpt_sha = _verify_file_sha256_if_sidecar_present(ckpt_path) if ctx.is_rank0 else ""
     ckpt_sha = str(broadcast_object_from_rank0(ckpt_sha, is_distributed=ctx.is_distributed))
 
@@ -1335,6 +1516,7 @@ def evaluate_single_checkpoint_independent_ddp(
             "num_mlm_draws": int(num_mlm_draws),
             "precision": str(precision),
             "eval_seed": int(eval_seed),
+            "score_secondary": bool(score_secondary),
         }
     )
     cache_key = f"{ckpt_sha}:{eval_cfg_sha}"
@@ -1431,6 +1613,27 @@ def evaluate_single_checkpoint_independent_ddp(
         precision=precision,
     )
 
+    secondary_res: dict[str, float] = {}
+    if score_secondary:
+        h_sec_raw, sec_cal, _, _ = _score_natural_split_ddp(
+            raw_model,
+            panels.secondary_selection_uf_store,
+            batch_size=batch_size,
+            precision=precision,
+            homolog_bank=None,
+            split_cath_h=None,
+            num_draws=num_mlm_draws,
+            collect_logits=True,
+            eval_seed=eval_seed,
+        )
+        assert sec_cal is not None
+        h_sec_cal = float(sec_cal["calibrated_bits_per_tok"])
+        secondary_res = {
+            "H_secondary_selection_uf_raw": float(h_sec_raw),
+            "H_secondary_selection_uf_cal": h_sec_cal,
+            "delta_h_shared_cal_secondary_selection_uf": float(LOG2_20 - h_sec_cal),
+        }
+
     del raw_model
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -1458,6 +1661,7 @@ def evaluate_single_checkpoint_independent_ddp(
         # Panel 3 & Panel 4
         **p3_res,
         **p4_res,
+        **secondary_res,
         "eval_wall_sec": round(time.perf_counter() - t0, 3),
     }
 
@@ -1643,18 +1847,34 @@ def summarize_paired_seed_differences(
     metric_keys: Sequence[str],
     seeds: Sequence[int],
 ) -> dict[str, dict[str, Any]]:
-    """Compute paired seed-by-seed differences `model_a(seed) - model_b(seed)` across `metric_keys`."""
+    """Compute paired seed-by-seed differences `model_a(seed) - model_b(seed)` across `metric_keys`.
+
+    Besides the difference statistics, each entry records `n_seeds_first_better` along the metric's quality direction
+    (None where the metric has none) and, as a noise reference, each model's own sample sd across seeds.
+    """
     out: dict[str, dict[str, Any]] = {}
     for m_key in metric_keys:
         diff_by_seed: dict[int, float | None] = {}
+        a_vals: dict[int, float | None] = {}
+        b_vals: dict[int, float | None] = {}
         for s in seeds:
             va = _opt_float((model_a_by_seed.get(int(s)) or {}).get(m_key))
             vb = _opt_float((model_b_by_seed.get(int(s)) or {}).get(m_key))
+            a_vals[int(s)] = va
+            b_vals[int(s)] = vb
             diff_by_seed[int(s)] = (va - vb) if (va is not None and vb is not None) else None
         stats = summarize_seed_values(diff_by_seed, seeds)
         valid_diffs = [v for v in diff_by_seed.values() if v is not None]
         stats["n_seeds_positive"] = int(sum(1 for d in valid_diffs if d > 0.0)) if valid_diffs else 0
         stats["all_seeds_positive"] = bool(valid_diffs) and all(d > 0.0 for d in valid_diffs)
+        direction = metric_better_direction(m_key)
+        stats["better_direction"] = None if direction is None else ("higher" if direction > 0 else "lower")
+        stats["n_seeds_first_better"] = (
+            None if direction is None else int(sum(1 for d in valid_diffs if direction * d > 0.0))
+        )
+        for field, vals in (("first_model_seed_sd", a_vals), ("second_model_seed_sd", b_vals)):
+            model_stats = summarize_seed_values(vals, seeds)
+            stats[field] = model_stats["sample_std"] if model_stats["n_seeds"] >= 2 else None
         out[m_key] = stats
     return out
 
@@ -1727,6 +1947,7 @@ def run_independent_eval_and_summarize(
     checkpoints_dirs: Sequence[Path],
     natural_bundle_dir: Path,
     open_audit_dir: Path,
+    unseen_fold_panel_meta: Path,
     out_json: Path,
     cache_dir: Path | None = None,
     seeds: Sequence[int] = DEFAULT_SEEDS,
@@ -1736,7 +1957,11 @@ def run_independent_eval_and_summarize(
     eval_seed: int = 20261209,
     preferred_device: str | None = None,
 ) -> dict[str, Any]:
-    """Execute DDP-parallel independent held-out evaluation across all 3 models x seeds and write summary JSON."""
+    """Execute DDP-parallel independent held-out evaluation across all 3 models x seeds and write summary JSON.
+
+    Every checkpoint must be final (`global_step` equal to its sealed receipt's `total_steps`); this is verified for
+    all checkpoints before any is scored.
+    """
     seed_tup = parse_seeds_arg(seeds)
     eff_cache_dir = (
         Path(cache_dir)
@@ -1756,18 +1981,32 @@ def run_independent_eval_and_summarize(
             dist.barrier()
 
         receipts_map = load_verified_finalist_receipts(runs_dirs, seed_tup)
-        panels = build_independent_holdout_panels(natural_bundle_dir, open_audit_dir)
+
+        # Resolve and verify every checkpoint as final before any panel is built or scored.
+        eval_plan: list[tuple[FinalistSpec, int, dict[str, Any], str, Path, int, int]] = []
+        for fin in NATURAL_M2000_TOP3_FINALISTS:
+            for s in seed_tup:
+                rec = receipts_map[(fin.arch_family, int(s))]
+                actual_rid = str(rec.get("run_id") or resolve_finalist_run_id(fin.arch_family, s))
+                ckpt_cands = (actual_rid, *candidate_finalist_run_ids(fin.arch_family, s))
+                ckpt_path = _find_checkpoint_path(checkpoints_dirs, ckpt_cands)
+                ckpt_step, total_steps = verify_final_checkpoint(actual_rid, ckpt_path, rec)
+                eval_plan.append((fin, int(s), rec, actual_rid, ckpt_path, ckpt_step, total_steps))
+
+        panels = build_independent_holdout_panels(natural_bundle_dir, open_audit_dir, unseen_fold_panel_meta)
 
         if ctx.is_rank0:
             p1_n = panels.disjointness_audit["panel1_independent_unseen_fold"]["n_post_filter"]
             p2_n = panels.disjointness_audit["panel2_independent_unseen_homolog_and_global_natural"]["n_post_filter"]
             p3_n = panels.disjointness_audit["panel3_independent_paired_3d_and_contacts"]["n_post_filter"]
             p4_n = panels.disjointness_audit["panel4_independent_proteingym_dms"]["n_post_filter"]
+            n_sec = panels.disjointness_audit["secondary_selection_split_unseen_fold"]["n_sequences"]
             n_forb = panels.disjointness_audit["selection_exclusion_sources"]["n_forbidden_selection_shas_total"]
             print(
                 f"[m2000-ind-eval] Built strictly disjoint independent panels "
                 f"(forbidden_selection_shas={n_forb}, panel1_uf={p1_n}, panel2_hom_glob={p2_n}, "
-                f"panel3_3d={p3_n}, panel4_pg_assays={p4_n}; world_size={ctx.world_size})",
+                f"panel3_3d={p3_n}, panel4_pg_assays={p4_n}, secondary_selection_uf={n_sec}; "
+                f"world_size={ctx.world_size})",
                 flush=True,
             )
 
@@ -1776,32 +2015,30 @@ def run_independent_eval_and_summarize(
         resolved_rids: dict[tuple[str, int], str] = {}
         per_checkpoint_records: list[dict[str, Any]] = []
 
-        for fin in NATURAL_M2000_TOP3_FINALISTS:
-            for s in seed_tup:
-                rec = receipts_map[(fin.arch_family, int(s))]
-                actual_rid = str(rec.get("run_id") or resolve_finalist_run_id(fin.arch_family, s))
-                resolved_rids[(fin.arch_family, int(s))] = actual_rid
-                selection_rows[fin.arch_family][int(s)] = extract_selection_metrics_from_receipt(rec)
+        for fin, s, rec, actual_rid, ckpt_path, ckpt_step, total_steps in eval_plan:
+            resolved_rids[(fin.arch_family, s)] = actual_rid
+            selection_rows[fin.arch_family][s] = extract_selection_metrics_from_receipt(rec)
+            ind_res = evaluate_single_checkpoint_independent_ddp(
+                run_id=actual_rid,
+                arch_family=fin.arch_family,
+                seed=s,
+                ckpt_path=ckpt_path,
+                receipt_obj=rec,
+                panels=panels,
+                ctx=ctx,
+                device=device,
+                cache_dir=eff_cache_dir,
+                num_mlm_draws=num_mlm_draws,
+                batch_size=batch_size,
+                precision=precision,
+                eval_seed=eval_seed,
+                score_secondary=s != FINALIST_SELECTION_SEED,
+            )
+            ind_res = {**ind_res, "checkpoint_global_step": ckpt_step, "checkpoint_total_steps": total_steps}
+            independent_rows[fin.arch_family][s] = ind_res
+            per_checkpoint_records.append(ind_res)
 
-                ckpt_cands = (actual_rid, *candidate_finalist_run_ids(fin.arch_family, s))
-                ckpt_path = _find_checkpoint_path(checkpoints_dirs, ckpt_cands)
-                ind_res = evaluate_single_checkpoint_independent_ddp(
-                    run_id=actual_rid,
-                    arch_family=fin.arch_family,
-                    seed=int(s),
-                    ckpt_path=ckpt_path,
-                    receipt_obj=rec,
-                    panels=panels,
-                    ctx=ctx,
-                    device=device,
-                    cache_dir=eff_cache_dir,
-                    num_mlm_draws=num_mlm_draws,
-                    batch_size=batch_size,
-                    precision=precision,
-                    eval_seed=eval_seed,
-                )
-                independent_rows[fin.arch_family][int(s)] = ind_res
-                per_checkpoint_records.append(ind_res)
+        secondary_seeds = tuple(s for s in seed_tup if s != FINALIST_SELECTION_SEED)
 
         selection_table = build_3seed_comparison_table(
             selection_rows,
@@ -1815,12 +2052,25 @@ def run_independent_eval_and_summarize(
             seed_tup,
             resolved_run_ids=resolved_rids,
         )
+        secondary_table: dict[str, Any] | None = None
+        if secondary_seeds:
+            secondary_table = {
+                **build_3seed_comparison_table(
+                    independent_rows,
+                    SECONDARY_SUMMARY_METRICS,
+                    secondary_seeds,
+                    resolved_run_ids=resolved_rids,
+                ),
+                "caveat": SECONDARY_SELECTION_UF_CAVEAT,
+            }
 
         cfg_snapshot = {
             "finalists": [f.arch_family for f in NATURAL_M2000_TOP3_FINALISTS],
             "scale_tier": FINALIST_SCALE_TIER,
             "natural_arm_id": "M2000",
             "seeds": [int(s) for s in seed_tup],
+            "finalist_selection_seed": FINALIST_SELECTION_SEED,
+            "min_unseen_fold_panel_chains": MIN_UNSEEN_FOLD_PANEL_CHAINS,
             "num_mlm_draws": int(num_mlm_draws),
             "batch_size": int(batch_size),
             "precision": str(precision),
@@ -1840,6 +2090,7 @@ def run_independent_eval_and_summarize(
             "disjointness_audit": panels.disjointness_audit,
             "selection_split_3seed_summary": selection_table,
             "independent_holdout_3seed_summary": independent_table,
+            "secondary_selection_split_unseen_fold_summary": secondary_table,
             "per_checkpoint_independent_evaluations": per_checkpoint_records,
             "total_eval_wall_sec": round(time.perf_counter() - t_start, 3),
         }
@@ -1898,13 +2149,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--natural-bundle-dir",
         type=Path,
         default=None,
-        help="Natural bundle directory (splits/ + benchmarks/)",
+        help="Natural bundle the finalists were trained on (splits/, benchmarks/, bundle_manifest.json, "
+        "decontamination_audit_receipt.json)",
     )
     p.add_argument(
         "--open-audit-dir",
         type=Path,
         default=None,
-        help="OpenAuditBundle directory (splits/{unseen_fold.jsonl,unseen_homolog.jsonl,paired_3d_panel.jsonl,panel_3d_coords.npz})",
+        help="OpenAuditBundle directory (splits/{unseen_homolog.jsonl,paired_3d_panel.jsonl,panel_3d_coords.npz})",
+    )
+    p.add_argument(
+        "--unseen-fold-panel-meta",
+        type=Path,
+        default=None,
+        help="Panel-1 domain metadata JSON with `domains[].{sequence,cath_topology}` "
+        "(the multimodal 3D bundle's benchmarks/unseen_fold_contacts_meta.json)",
     )
     p.add_argument(
         "--cache-dir",
@@ -1962,6 +2221,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise ValueError("--natural-bundle-dir is required for --eval-independent-and-summarize")
     if args.open_audit_dir is None:
         raise ValueError("--open-audit-dir is required for --eval-independent-and-summarize")
+    if args.unseen_fold_panel_meta is None:
+        raise ValueError("--unseen-fold-panel-meta is required for --eval-independent-and-summarize")
     if args.out_json is None:
         raise ValueError("--out-json is required for --eval-independent-and-summarize")
 
@@ -1974,6 +2235,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         checkpoints_dirs=ckpt_dirs,
         natural_bundle_dir=Path(args.natural_bundle_dir),
         open_audit_dir=Path(args.open_audit_dir),
+        unseen_fold_panel_meta=Path(args.unseen_fold_panel_meta),
         out_json=Path(args.out_json),
         cache_dir=args.cache_dir,
         seeds=seeds,

@@ -20,7 +20,9 @@ from scripts.panmodal_arena.eval_m2000_multiseed_independent import (
     CHECKPOINT_EVAL_CACHE_SCHEMA,
     DEFAULT_SEEDS,
     DEFAULT_SUMMARY_OUT_JSON,
+    FINALIST_SELECTION_SEED,
     LEGACY_CHECKPOINT_EVAL_CACHE_SCHEMA,
+    MIN_UNSEEN_FOLD_PANEL_CHAINS,
     NATURAL_M2000_TOP3_FINALISTS,
     STEP2_M2000_TOP3_FINALISTS,
     SUMMARY_SCHEMA,
@@ -54,8 +56,8 @@ from src.infosd.supply_demand.objectives import encode_aa_sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CANONICAL_STEP2_RUNS_DIR = REPO_ROOT / "results/flagship_sizing_and_pretraining/panmodal_flagship/step2_natural_subsets/runs"
-CANONICAL_NATURAL_BUNDLE_DIR = REPO_ROOT / "results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_expanded_bundle"
-CANONICAL_OPEN_AUDIT_DIR = REPO_ROOT / "results/open_model_audit/uniref50_bit_absorption/open_audit_bundle"
+N_PANEL1_CLEAN = MIN_UNSEEN_FOLD_PANEL_CHAINS
+TOY_TOTAL_STEPS = 1200
 
 
 def _free_port() -> int:
@@ -146,9 +148,7 @@ def _build_synthetic_bundles(
         [AnnotatedSequence("hm0", seq_sel_hom, "1.10.10.10", "1.10.10")],
     )
 
-    # Independent sequences for Panels 1, 2, 3, 4
-    ind_uf_0 = _make_seq(101, 44)
-    ind_uf_1 = _make_seq(102, 48)
+    # Independent sequences for Panels 2, 3, 4
     ind_hom_0 = _make_seq(201, 44)
     ind_hom_shared_dup = _make_seq(202, 46)  # Appears in BOTH unseen_homolog.jsonl & eval_global_natural.npz
     ind_glob_only = _make_seq(203, 50)
@@ -182,20 +182,61 @@ def _build_synthetic_bundles(
         {
             "schema": "stage2_unseen_fold_contacts",
             "n_domains": 1,
-            "domains": [{"domain_id": "dom_sel_0", "sequence": seq_contact_dom, "length": len(seq_contact_dom)}],
+            "domains": [
+                {
+                    "domain_id": "dom_sel_0",
+                    "sequence": seq_contact_dom,
+                    "length": len(seq_contact_dom),
+                    "cath_topology": "2.60.40",
+                }
+            ],
         },
     )
 
-    # Panel 1 (`unseen_fold.jsonl`): 2 leaked (eval_unseen_fold + megascale) + 2 clean + 1 duplicate of ind_uf_0
-    _write_jsonl(
-        oab_dir / "splits" / "unseen_fold.jsonl",
-        [
-            {"record_id": "uf_leak_sel", "sequence": seq_sel_uf, "seq_sha256": seq_sha256(seq_sel_uf)},
-            {"record_id": "uf_leak_ms", "sequence": seq_ms_wt, "seq_sha256": seq_sha256(seq_ms_wt)},
-            {"record_id": "uf_ind_0", "sequence": ind_uf_0, "seq_sha256": seq_sha256(ind_uf_0)},
-            {"record_id": "uf_ind_0_dup", "sequence": ind_uf_0, "seq_sha256": seq_sha256(ind_uf_0)},
-            {"record_id": "uf_ind_1", "sequence": ind_uf_1, "seq_sha256": seq_sha256(ind_uf_1)},
-        ],
+    # Panel 1 (held-out-topology domain metadata): 2 SHA leaks (eval_unseen_fold + megascale), 3 topology evictions
+    # (not held out / selection unseen-fold topology / selection contact topology), 1 duplicate, N_PANEL1_CLEAN clean
+    clean_topologies = ("3.30.70", "3.40.50", "3.10.20")
+    panel1_domains = [
+        {"domain_id": "p1_leak_sel", "sequence": seq_sel_uf, "cath_topology": "3.30.70"},
+        {"domain_id": "p1_leak_ms", "sequence": seq_ms_wt, "cath_topology": "3.30.70"},
+        {"domain_id": "p1_not_held_out", "sequence": _make_seq(150, 44), "cath_topology": "1.20.5"},
+        {"domain_id": "p1_sel_uf_topology", "sequence": _make_seq(151, 44), "cath_topology": "2.40.50"},
+        {"domain_id": "p1_sel_contact_topology", "sequence": _make_seq(152, 44), "cath_topology": "2.60.40"},
+        {"domain_id": "p1_dup", "sequence": _make_seq(100, 40), "cath_topology": clean_topologies[0]},
+    ]
+    panel1_domains += [
+        {
+            "domain_id": f"p1_clean_{i}",
+            "sequence": _make_seq(100 + i, 40 + i % 8),
+            "cath_topology": clean_topologies[i % len(clean_topologies)],
+            "cath_superfamily": f"{clean_topologies[i % len(clean_topologies)]}.{10 + i % 2}",
+        }
+        for i in range(N_PANEL1_CLEAN)
+    ]
+    panel1_meta = base_dir / "multimodal_3d_bundle" / "benchmarks" / "unseen_fold_contacts_meta.json"
+    atomic_write_json_with_sha256(
+        panel1_meta,
+        {"schema": "multimodal_unseen_fold_contacts", "n_domains": len(panel1_domains), "domains": panel1_domains},
+    )
+    atomic_write_json_with_sha256(
+        nat_dir / "bundle_manifest.json",
+        {"unseen_fold_topologies": ["2.40.50", "2.60.40", *clean_topologies]},
+    )
+    atomic_write_json_with_sha256(
+        nat_dir / "decontamination_audit_receipt.json",
+        {
+            "layer1_annotation_shield": {"held_out_cath_t_topologies": 5, "held_out_cath_h_superfamilies": 9},
+            "layer2_diamond_ultra_sensitive_shield": {
+                "mode": "diamond blastp --ultra-sensitive --masking 0",
+                "strict_lt30_targets_by_source": {"cath_contacts_mm": len(panel1_domains)},
+                "max_kept_pident_vs_strict_30": 29.9,
+            },
+            "layer3_foldseek_structural_shield": {
+                "unseen_fold_3d_structures_screened": len(panel1_domains),
+                "tm_threshold": 0.5,
+                "lddt_threshold": 0.6,
+            },
+        },
     )
 
     # Panel 2 (`unseen_homolog.jsonl`): 1 leaked (eval_unseen_homolog_M2000) + 2 clean
@@ -321,6 +362,7 @@ def _build_synthetic_bundles(
     return {
         "natural_bundle_dir": nat_dir,
         "open_audit_dir": oab_dir,
+        "unseen_fold_panel_meta": panel1_meta,
         "leaked_shas": {
             seq_sha256(seq_train_0),
             seq_sha256(seq_train_1),
@@ -337,7 +379,8 @@ def test_build_3seed_queue_json_canonical_ids_and_config_hashes(tmp_path: Path) 
     assert SUMMARY_SCHEMA == "infosd_natural_m2000_top3_multiseed_independent_summary"
     assert CHECKPOINT_EVAL_CACHE_SCHEMA == "infosd_natural_m2000_independent_ckpt_eval_cache"
     assert DEFAULT_SUMMARY_OUT_JSON == Path(
-        "results/flagship_sizing_and_pretraining/panmodal_flagship/natural_m2000_multiseed_independent_summary.json"
+        "results/flagship_sizing_and_pretraining/panmodal_flagship/natural_m2000_multiseed_independent/"
+        "natural_m2000_multiseed_independent_summary.json"
     )
     assert NATURAL_M2000_TOP3_FINALISTS == STEP2_M2000_TOP3_FINALISTS
 
@@ -409,7 +452,9 @@ def test_build_3seed_queue_json_canonical_ids_and_config_hashes(tmp_path: Path) 
 def test_forbidden_selection_shas_strict_eviction_across_all_4_panels(tmp_path: Path) -> None:
     """Verify `forbidden_selection_shas` strictly evicts all 5 selection sources across all 4 panels."""
     fx = _build_synthetic_bundles(tmp_path)
-    panels = build_independent_holdout_panels(fx["natural_bundle_dir"], fx["open_audit_dir"])
+    panels = build_independent_holdout_panels(
+        fx["natural_bundle_dir"], fx["open_audit_dir"], fx["unseen_fold_panel_meta"]
+    )
 
     assert fx["leaked_shas"].issubset(panels.forbidden_selection_shas)
     assert len(panels.forbidden_selection_shas) == 6
@@ -417,13 +462,37 @@ def test_forbidden_selection_shas_strict_eviction_across_all_4_panels(tmp_path: 
     audit = panels.disjointness_audit
     assert audit["zero_selection_overlap_verified"] is True
 
-    # Panel 1: 5 raw -> 2 evicted (eval_unseen_fold + megascale) + 1 internal dup -> 2 retained
+    # Panel 1: 36 raw -> 2 SHA evictions, 3 topology evictions, 1 internal dup -> 30 retained
     p1_aud = audit["panel1_independent_unseen_fold"]
-    assert p1_aud["n_pre_filter"] == 5
+    assert p1_aud["n_pre_filter"] == N_PANEL1_CLEAN + 6
     assert p1_aud["n_evicted_selection_overlap"] == 2
+    assert p1_aud["sha_overlap_by_selection_source"] == {
+        "train_m2000": 0,
+        "eval_unseen_fold": 1,
+        "eval_unseen_homolog_m2000": 0,
+        "megascale_wt": 1,
+        "unseen_fold_contacts": 0,
+    }
+    assert p1_aud["n_evicted_by_topology"] == {
+        "not_in_corpus_held_out_topologies": 1,
+        "train_m2000_cath_topologies": 0,
+        "selection_eval_unseen_fold_topologies": 1,
+        "selection_unseen_fold_contact_topologies": 1,
+    }
     assert p1_aud["n_dedup_dropped"] == 1
-    assert p1_aud["n_post_filter"] == 2
+    assert p1_aud["n_post_filter"] == N_PANEL1_CLEAN
+    assert p1_aud["n_distinct_cath_topologies_post_filter"] == 3
+    assert p1_aud["corpus_leakage_filters_passed"]["layer2_diamond_strict_lt30"]["n_targets_in_source"] == 36
     assert not (set(panels.panel1_shas) & fx["leaked_shas"])
+    assert audit["secondary_selection_split_unseen_fold"]["n_sequences"] == 1
+    assert audit["secondary_selection_split_unseen_fold"]["finalist_selection_seed"] == FINALIST_SELECTION_SEED
+
+    # Panel 1 fails fast once filtering leaves fewer than MIN_UNSEEN_FOLD_PANEL_CHAINS domains
+    meta_doc = json.loads(fx["unseen_fold_panel_meta"].read_text(encoding="utf-8"))
+    meta_doc["domains"] = meta_doc["domains"][:-2]
+    atomic_write_json_with_sha256(fx["unseen_fold_panel_meta"], meta_doc)
+    with pytest.raises(RuntimeError, match=f"fewer than the required {MIN_UNSEEN_FOLD_PANEL_CHAINS}"):
+        build_independent_holdout_panels(fx["natural_bundle_dir"], fx["open_audit_dir"], fx["unseen_fold_panel_meta"])
 
     # Panel 2: 3 unseen_homolog + 3 eval_global_natural = 6 raw -> 2 evicted + 1 cross-source dup -> 3 retained
     p2_aud = audit["panel2_independent_unseen_homolog_and_global_natural"]
@@ -507,6 +576,7 @@ def test_end_to_end_multiseed_independent_eval_signed_spearman_b_ext_0_and_cachi
                 "pool_type": "natural",
                 "config_sha256": cfg_sha,
                 "run_spec": rspec.to_dict(),
+                "training_geometry": {"total_steps": TOY_TOTAL_STEPS},
                 "wall_sec": 100.0 + 10.0 * f_i + s_i,
                 "generalization_window_fit": {"E_gen_epochs": 16.0 + f_i, "W_window": None},
                 "final_milestone": {
@@ -545,7 +615,7 @@ def test_end_to_end_multiseed_independent_eval_signed_spearman_b_ext_0_and_cachi
                 "config_sha256": cfg_sha,
                 "run_spec": rspec.to_dict(),
                 "completed_epoch": 24,
-                "global_step": 1200,
+                "global_step": TOY_TOTAL_STEPS,
                 "model_state_dict": model.state_dict(),
             }
             atomic_torch_save_streaming_sha256(ckpt_dir / f"{rid}.ckpt.pt", ckpt_payload)
@@ -590,6 +660,8 @@ def test_end_to_end_multiseed_independent_eval_signed_spearman_b_ext_0_and_cachi
         str(fx["natural_bundle_dir"]),
         "--open-audit-dir",
         str(fx["open_audit_dir"]),
+        "--unseen-fold-panel-meta",
+        str(fx["unseen_fold_panel_meta"]),
         "--cache-dir",
         str(cache_dir),
         "--out-json",
@@ -643,6 +715,11 @@ def test_end_to_end_multiseed_independent_eval_signed_spearman_b_ext_0_and_cachi
     ]
     assert paired_sel["mean"] == pytest.approx(float(np.mean(c_vals - a_vals)))
     assert paired_sel["all_seeds_positive"] is True
+    assert paired_sel["better_direction"] == "higher"
+    assert paired_sel["n_seeds_first_better"] == 2
+    assert paired_sel["first_model_seed_sd"] == pytest.approx(float(np.std(c_vals, ddof=1)))
+    assert paired_sel["second_model_seed_sd"] == pytest.approx(float(np.std(a_vals, ddof=1)))
+    assert "verdict" not in json.dumps(summary)
 
     # 2. Independent holdout summary across all 3 models & all 4 panels
     ind_tbl = summary["independent_holdout_3seed_summary"]
@@ -670,7 +747,16 @@ def test_end_to_end_multiseed_independent_eval_signed_spearman_b_ext_0_and_cachi
     ]["per_seed"][str(CANONICAL_SEED1)]
     assert champ_seed1_uf_rho is not None and champ_seed1_uf_rho < -0.95
 
+    # Secondary selection-split panel: scored only for seeds outside the finalist selection, with its caveat
+    sec_tbl = summary["secondary_selection_split_unseen_fold_summary"]
+    assert sec_tbl["seeds"] == [20261217]
+    assert "selected" in sec_tbl["caveat"]
+    sec_champ = sec_tbl["by_model"]["isd_champion_moe_attnres_se3"]["metrics"]["H_secondary_selection_uf_cal"]
+    assert sec_champ["n_seeds"] == 1
+
     for rec in summary["per_checkpoint_independent_evaluations"]:
+        assert rec["checkpoint_global_step"] == rec["checkpoint_total_steps"] == TOY_TOTAL_STEPS
+        assert ("H_secondary_selection_uf_cal" in rec) == (rec["seed"] != FINALIST_SELECTION_SEED)
         assert rec["delta_h_univ_cal_ind"] == pytest.approx(LOG2_20 - rec["H_ind_unseen_fold_cal"])
         assert rec["delta_h_spec_cal_ind"] == pytest.approx(
             rec["H_ind_unseen_fold_cal"] - rec["H_ind_homolog_at_T_uf"]
@@ -688,13 +774,15 @@ def test_end_to_end_multiseed_independent_eval_signed_spearman_b_ext_0_and_cachi
     assert forward_call_count == calls_before_cache_run
 
 
-def test_corrupt_checkpoint_sha256_sidecar_fails_fast(tmp_path: Path) -> None:
-    """Verify corrupt `<run_id>.ckpt.pt.sha256` sidecar raises RuntimeError immediately."""
+@pytest.mark.parametrize("defect", ["corrupt_sidecar", "partial_checkpoint"])
+def test_defective_checkpoint_fails_fast(tmp_path: Path, defect: str) -> None:
+    """A corrupt `.ckpt.pt.sha256` sidecar or a non-final checkpoint raises before any summary is written."""
     seeds = (20261207,)
     runs_dir = tmp_path / "runs"
     ckpt_dir = tmp_path / "checkpoints"
     runs_dir.mkdir()
     ckpt_dir.mkdir()
+    bad_rid = resolve_finalist_run_id(STEP2_M2000_TOP3_FINALISTS[-1].arch_family, CANONICAL_SEED1)
 
     fx = _build_synthetic_bundles(tmp_path)
     for fin in STEP2_M2000_TOP3_FINALISTS:
@@ -712,21 +800,31 @@ def test_corrupt_checkpoint_sha256_sidecar_fails_fast(tmp_path: Path) -> None:
                 "pool_type": "natural",
                 "config_sha256": cfg_sha,
                 "run_spec": rspec.to_dict(),
+                "training_geometry": {"total_steps": TOY_TOTAL_STEPS},
                 "final_milestone": {"epoch": 24, "delta_h_univ_cal": 0.31},
             },
         )
-        cp = ckpt_dir / f"{rid}.ckpt.pt"
+        partial = defect == "partial_checkpoint" and rid == bad_rid
         atomic_torch_save_streaming_sha256(
-            cp,
-            {"schema": ARENA_CHECKPOINT_SCHEMA, "run_id": rid, "run_spec": rspec.to_dict(), "model_state_dict": model.state_dict()},
+            ckpt_dir / f"{rid}.ckpt.pt",
+            {
+                "schema": ARENA_CHECKPOINT_SCHEMA,
+                "run_id": rid,
+                "run_spec": rspec.to_dict(),
+                "global_step": 992 if partial else TOY_TOTAL_STEPS,
+                "model_state_dict": model.state_dict(),
+            },
         )
 
-    # Corrupt first finalist's checkpoint .sha256 sidecar
-    bad_rid = resolve_finalist_run_id(STEP2_M2000_TOP3_FINALISTS[0].arch_family, CANONICAL_SEED1)
-    bad_sidecar = ckpt_dir / f"{bad_rid}.ckpt.pt.sha256"
-    bad_sidecar.write_text(f"{hashlib.sha256(b'corrupted').hexdigest()}  {bad_rid}.ckpt.pt\n", encoding="utf-8")
+    if defect == "corrupt_sidecar":
+        bad_sidecar = ckpt_dir / f"{bad_rid}.ckpt.pt.sha256"
+        bad_sidecar.write_text(f"{hashlib.sha256(b'corrupted').hexdigest()}  {bad_rid}.ckpt.pt\n", encoding="utf-8")
+        expected_error = "SHA-256 mismatch"
+    else:
+        expected_error = f"Non-final checkpoint for {bad_rid}: .*global_step=992, expected total_steps={TOY_TOTAL_STEPS}"
 
-    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+    out_json = tmp_path / "out.json"
+    with pytest.raises(RuntimeError, match=expected_error):
         main(
             [
                 "--eval-independent-and-summarize",
@@ -738,8 +836,10 @@ def test_corrupt_checkpoint_sha256_sidecar_fails_fast(tmp_path: Path) -> None:
                 str(fx["natural_bundle_dir"]),
                 "--open-audit-dir",
                 str(fx["open_audit_dir"]),
+                "--unseen-fold-panel-meta",
+                str(fx["unseen_fold_panel_meta"]),
                 "--out-json",
-                str(tmp_path / "out.json"),
+                str(out_json),
                 "--seeds",
                 "20261207",
                 "--num-mlm-draws",
@@ -751,6 +851,7 @@ def test_corrupt_checkpoint_sha256_sidecar_fails_fast(tmp_path: Path) -> None:
                 "--single-gpu",
             ]
         )
+    assert not out_json.exists()
 
 
 def test_two_rank_gloo_ddp_3seed_equivalence_with_single_rank(tmp_path: Path) -> None:
@@ -778,6 +879,7 @@ def test_two_rank_gloo_ddp_3seed_equivalence_with_single_rank(tmp_path: Path) ->
                     "pool_type": "natural",
                     "config_sha256": cfg_sha,
                     "run_spec": rspec.to_dict(),
+                    "training_geometry": {"total_steps": TOY_TOTAL_STEPS},
                     "final_milestone": {"epoch": 24, "delta_h_univ_cal": 0.30 + 0.01 * s_i - 0.005 * f_i},
                 },
             )
@@ -787,6 +889,7 @@ def test_two_rank_gloo_ddp_3seed_equivalence_with_single_rank(tmp_path: Path) ->
                     "schema": ARENA_CHECKPOINT_SCHEMA,
                     "run_id": rid,
                     "run_spec": rspec.to_dict(),
+                    "global_step": TOY_TOTAL_STEPS,
                     "model_state_dict": model.state_dict(),
                 },
             )
@@ -803,6 +906,8 @@ def test_two_rank_gloo_ddp_3seed_equivalence_with_single_rank(tmp_path: Path) ->
         str(fx["natural_bundle_dir"]),
         "--open-audit-dir",
         str(fx["open_audit_dir"]),
+        "--unseen-fold-panel-meta",
+        str(fx["unseen_fold_panel_meta"]),
         "--num-mlm-draws",
         "2",
         "--batch-size",
@@ -844,25 +949,6 @@ def test_two_rank_gloo_ddp_3seed_equivalence_with_single_rank(tmp_path: Path) ->
                 assert v2 is None
             else:
                 assert v2 == pytest.approx(v1, abs=1e-5)
-
-
-@pytest.mark.skipif(
-    not (
-        (CANONICAL_NATURAL_BUNDLE_DIR / "splits/train_M2000.npz").is_file()
-        and (CANONICAL_OPEN_AUDIT_DIR / "splits/unseen_fold.jsonl").is_file()
-    ),
-    reason="Canonical natural & open-audit bundles not present on disk",
-)
-def test_canonical_bundles_disjointness_audit_when_present() -> None:
-    """Verify strict disjointness construction against live canonical bundles when materialized."""
-    panels = build_independent_holdout_panels(CANONICAL_NATURAL_BUNDLE_DIR, CANONICAL_OPEN_AUDIT_DIR)
-    aud = panels.disjointness_audit
-    assert aud["zero_selection_overlap_verified"] is True
-    assert aud["selection_exclusion_sources"]["n_forbidden_selection_shas_total"] >= 64_000
-    assert aud["panel1_independent_unseen_fold"]["n_post_filter"] >= 500
-    assert aud["panel2_independent_unseen_homolog_and_global_natural"]["n_post_filter"] >= 4_000
-    assert aud["panel3_independent_paired_3d_and_contacts"]["n_post_filter"] >= 500
-    assert aud["panel4_independent_proteingym_dms"]["n_post_filter"] >= 50
 
 
 def test_legacy_inflight_step2_and_s2_m2000_ms3_receipt_and_checkpoint_loading(tmp_path: Path) -> None:
@@ -910,6 +996,7 @@ def test_legacy_inflight_step2_and_s2_m2000_ms3_receipt_and_checkpoint_loading(t
                     "pool_type": "natural",
                     "config_sha256": cfg_sha,
                     "run_spec": rspec.to_dict(),
+                    "training_geometry": {"total_steps": TOY_TOTAL_STEPS},
                     "final_milestone": {
                         "epoch": 24,
                         "arm_id": "M2000",
@@ -923,6 +1010,7 @@ def test_legacy_inflight_step2_and_s2_m2000_ms3_receipt_and_checkpoint_loading(t
                     "schema": ARENA_CHECKPOINT_SCHEMA,
                     "run_id": legacy_rid,
                     "run_spec": rspec.to_dict(),
+                    "global_step": TOY_TOTAL_STEPS,
                     "model_state_dict": model.state_dict(),
                 },
             )
@@ -937,6 +1025,8 @@ def test_legacy_inflight_step2_and_s2_m2000_ms3_receipt_and_checkpoint_loading(t
         str(fx["natural_bundle_dir"]),
         "--open-audit-dir",
         str(fx["open_audit_dir"]),
+        "--unseen-fold-panel-meta",
+        str(fx["unseen_fold_panel_meta"]),
         "--cache-dir",
         str(cache_dir),
         "--out-json",

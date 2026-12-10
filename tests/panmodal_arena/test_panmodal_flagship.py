@@ -96,6 +96,7 @@ from src.infosd.panmodal_arena.training import (  # noqa: E402
     atomic_torch_save_streaming_sha256,
     compute_arena_training_loss,
     execute_arena_run,
+    is_arena_run_done,
 )
 from src.infosd.provenance import canonical_config_snapshot_and_sha256  # noqa: E402
 from src.infosd.supply_demand.corpus import (  # noqa: E402
@@ -590,6 +591,57 @@ def test_execute_arena_run_wsd_fork_retention_sha256_invariance_and_sigterm(tmp_
     assert resumed_rec["status"] == "complete"
     assert resumed_rec["training_geometry"]["total_steps"] == 16
     assert (sig_out / "checkpoints" / "sigterm_spot_test.wsd_fork.pt").is_file()
+
+
+def test_kept_checkpoint_counts_as_done_only_at_final_step_and_partial_one_resumes(tmp_path: Path) -> None:
+    """A sealed receipt plus a partial rolling `.ckpt.pt` must resume to `total_steps`, never count as done."""
+    pool_dir = _build_mini_pure_random_pool(tmp_path / "pools", n_seqs=16, seq_len=256)
+    run_spec = ArenaRunSpec(
+        run_id="toy_kept_ckpt_completion",
+        pool_type="pure_random",
+        model_spec=build_toy_arena_spec("isd_champion_moe_attnres_se3", max_seq_len=256),
+        objective="mlm_15",
+        epochs=2,
+        milestone_epochs=(2,),
+        global_batch_size=4,
+        micro_batch_size=4,
+        precision="fp32",
+        pure_random_n_sequences=16,
+        max_eval_sequences=16,
+        seed=20261208,
+    )
+    _, cfg_sha = canonical_config_snapshot_and_sha256(run_spec)
+    ctx = setup_distributed(device="cpu")
+    out_dir = tmp_path / "arena_out"
+    runs_dir = out_dir / "runs"
+    ckpt_dir = out_dir / "checkpoints"
+    ckpt_p = ckpt_dir / f"{run_spec.run_id}.ckpt.pt"
+
+    def _done(keep: bool) -> bool:
+        return is_arena_run_done(
+            runs_dir, ckpt_dir, run_spec.run_id, expected_config_sha256=cfg_sha, keep_checkpoint=keep
+        )
+
+    rec = execute_arena_run(run_spec, output_dir=out_dir, pool_dir=pool_dir, ctx=ctx, keep_checkpoint=True)
+    total_steps = int(rec["training_geometry"]["total_steps"])
+    assert total_steps == 8
+    assert torch.load(ckpt_p, map_location="cpu", weights_only=False)["global_step"] == total_steps
+    assert _done(keep=True)
+
+    # Overwrite the kept checkpoint with a partial rolling one (as a same-path re-run would) after epoch 1.
+    partial = torch.load(ckpt_p, map_location="cpu", weights_only=False)
+    partial.update(global_step=total_steps // 2, completed_epoch=1, completed_step_in_epoch=0)
+    atomic_torch_save_streaming_sha256(ckpt_p, partial)
+    receipt_p = runs_dir / f"{run_spec.run_id}.json"
+    sealed_receipt_sha = sha256_file(receipt_p)
+    assert _done(keep=False)
+    assert not _done(keep=True)
+
+    resumed = execute_arena_run(run_spec, output_dir=out_dir, pool_dir=pool_dir, ctx=ctx, keep_checkpoint=True)
+    assert resumed["status"] == "complete"
+    assert torch.load(ckpt_p, map_location="cpu", weights_only=False)["global_step"] == total_steps
+    assert sha256_file(receipt_p) == sealed_receipt_sha
+    assert _done(keep=True)
 
 
 # --------------------------------------------------------------------------- #
