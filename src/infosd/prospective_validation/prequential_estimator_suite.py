@@ -1,0 +1,1385 @@
+"""Prequential demand estimators beside the single pass, with the corpora that validate them.
+
+The single pass of `prequential_demand_probe` codes 15% of the residues with a few hundred updates, so its learner
+ends far above its converged loss and the estimate holds only what is learned fast. A prequential code may train
+on past data for as long as it likes; only the coding of a sequence must precede its use. Three estimators are
+run on one stream, a corpus's training sequences in a seeded random order whose end is reserved and never trained
+on:
+
+- online, single pass: the baseline, on a prefix of the stream;
+- online, one pass per disjoint mask group: every sequence's residues are split into `PROBE_MASK_GROUPS` groups
+  and pass `g` hides and codes group `g`, so every residue is coded once with that many times the updates. A
+  sequence coded in pass `g` was an input in the earlier passes; the run measures what that saves;
+- block: a ladder of prefixes of ratio 2, each trained from scratch over a horizon and scored on the reserved
+  block with the weights of its lowest unseen-homolog loss, which gives the data-scaling learning curve that
+  `prequential_demand.estimate_block_prequential_demand` integrates. Coded sequences are always unseen, so
+  memorizing a prefix earns nothing.
+
+The corpora are a natural tier of the fixed-D bundle, a random pool with that tier's lengths and residue
+frequencies (nothing to learn beyond the frequencies), and planted families of independent position-specific
+profiles (a known amount to learn). A measurement: no frozen file, no gate, no verdict.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+import hashlib
+import itertools
+import json
+import math
+from pathlib import Path
+import time
+from typing import Any
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+import torch.nn.functional as F
+
+from ..architectures.spec import LN2
+from ..distributed_eval import all_reduce_sum_f64
+from ..panmodal_arena import prequential_demand
+from ..panmodal_arena.spec import ONLINE_DELTA_CAL_GUARDRAIL
+from ..provenance import collect_runtime_provenance
+from ..supply_demand.corpus import sha256_file
+from ..supply_demand.objectives import PackedSequenceStore, PreparedBatch
+from ..supply_demand.spec import MASK_TOKEN_ID, PAD_TOKEN_ID, VOCAB_AA
+from ..supply_demand.training import ActiveLease, DistributedContext, SharedLeaseManager
+from .demand_supply_matrix import (
+    CODE_ROOT,
+    COMMON_CORE_M,
+    EXPERIMENT_PREQUENTIAL_PROBE,
+    FROZEN_DEMAND_PREDICTION_SCHEMA,
+    FROZEN_DEMAND_REL_PATH,
+    PHASE_MEASUREMENT,
+    ProspectiveNaturalBundle,
+    ProspectiveRunSpec,
+    _cell_training_fields,
+    _eval_autocast_ctx,
+    _now_utc,
+    _registered_run_readout,
+    _require_schema,
+    atomic_write_canonical_infosd_json,
+    resolve_git_head_commit,
+)
+from .prequential_demand_probe import (
+    PROBE_EVALUATION_KEYS,
+    PROBE_LR_SCHEDULE,
+    _build_learner,
+    _demand_law_fits,
+    _epoch_batches,
+    _heartbeat,
+    _Learner,
+    _learner_record,
+    _pass_step,
+    _publish,
+    _queue_and_context,
+    _random_mask_batch,
+    _require_probe_spec,
+    _run_online_stream,
+    _train_steps,
+    _work_through,
+    probe_evaluation_steps,
+    probe_receipt_path,
+    probe_step_log_dir,
+)
+
+PREQUENTIAL_SUITE_QUEUE_SCHEMA: str = "infosd_prequential_estimator_suite_queue"
+PREQUENTIAL_SUITE_RUN_SCHEMA: str = "infosd_prequential_estimator_suite_run"
+ESTIMATOR_ONLINE: str = "online"
+ESTIMATOR_BLOCK: str = "block"
+CORPUS_NATURAL: str = "natural"
+CORPUS_RANDOM_UNIGRAM: str = "random_unigram"
+CORPUS_PLANTED_FAMILIES: str = "planted_families"
+
+# Streams: the seed of a corpus's order, the residues reserved at its end, and the smallest prefix of a ladder
+PROBE_CORPUS_SEED: int = 20261209
+PROBE_RESERVED_RESIDUES: int = 2_000_000
+PROBE_LADDER_MIN_RESIDUES: int = 16_000
+# Synthetic corpora: sequences in each held-out set, and the families the unseen folds of a planted corpus have
+PROBE_SYNTHETIC_EVAL_SEQUENCES: int = 2048
+PROBE_SYNTHETIC_FOLD_FAMILIES: int = 64
+PROBE_PLANTED_M: tuple[int, ...] = (16, 64, 256)
+PROBE_PLANTED_SEQUENCES_PER_FAMILY: int = 256
+PROBE_PLANTED_LENGTH: int = 64
+PROBE_PLANTED_CONCENTRATION: float = 0.3
+
+# Every residue of a sequence is hidden in exactly one of this many forward passes
+PROBE_MASK_GROUPS: int = 7
+PROBE_MASK_SEED: int = 20261209
+# Readouts taken while training use this many masking draws; a run's train split is the head of its prefix
+PROBE_SELECTION_EVAL_DRAWS: int = 2
+PROBE_TRAIN_SAMPLE_SEQUENCES: int = 1024
+# Disjoint-mask passes are evaluated after these shares of every pass, before the pass's last eighth and at its end
+PROBE_LEAK_PASS_FRACTIONS: tuple[float, ...] = (0.125, 0.25, 0.5)
+
+# Block rungs: constant learning rate after this warm-up; a readout every epoch, at least every
+# PROBE_BLOCK_MIN_EVAL_STEPS steps, and at the powers of two before the first of those
+PROBE_BLOCK_WARMUP_STEPS: int = 30
+PROBE_BLOCK_MIN_EVAL_STEPS: int = 50
+# A rung trains for this many epochs of its prefix, at least PROBE_BLOCK_MIN_HORIZON_STEPS steps. Training never
+# stops early: a loss that sits on a plateau before it falls would end a rung too soon
+PROBE_BLOCK_HORIZON_EPOCHS: int = 30
+PROBE_BLOCK_MIN_HORIZON_STEPS: int = 3000
+# A rung has bottomed out when, by the end of its training, its unseen-homolog loss had not fallen by
+# PROBE_BLOCK_MIN_IMPROVEMENT bits per residue for this many evaluations (at least PROBE_BLOCK_MIN_PATIENCE_STEPS steps)
+PROBE_BLOCK_PATIENCE_EVALUATIONS: int = 4
+PROBE_BLOCK_MIN_PATIENCE_STEPS: int = 300
+PROBE_BLOCK_MIN_IMPROVEMENT: float = 0.001
+
+# Queues. Controls run on small corpora with one model size; the natural control is a prefix of the pilot tier
+PROBE_PILOT_M: int = 1024
+PROBE_CONTROL_RESIDUES: int = 2_048_000
+PROBE_CONTROL_SIZE: str = "8m"
+PROBE_CONTROL_SECOND_SIZE: str = "50m"
+PROBE_CONTROL_LR_SCALES: tuple[float, ...] = (0.5, 2.0)
+# Per-rank batch sizes of the single pass across which its estimate is compared, and that of the other online controls
+PROBE_CONTROL_BATCHES: tuple[int, ...] = (64, 16, 4, 1)
+PROBE_CONTROL_ONLINE_BATCH: int = 4
+# The random pool's rungs train this long, to show what a reading of the training loss returns
+PROBE_CONTROL_OVERTRAINED_EPOCHS: int = 100
+# Application: model sizes of a rung by its prefix size (upper bounds in residues), the size added on the top two
+# rungs of chosen tiers, and the size of the disjoint-mask passes over a whole stream
+PROBE_LADDER_SIZES: tuple[tuple[float, tuple[str, ...]], ...] = (
+    (2_048_000, ("8m",)),
+    (8_192_000, ("8m", "50m")),
+    (math.inf, ("50m",)),
+)
+PROBE_LARGE_SIZE: str = "125m"
+PROBE_STREAM_SIZE: str = "50m"
+
+
+# --------------------------------------------------------------------------- #
+# Corpora: a stream in a seeded order and a reserved block that no run trains on
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class ProbeCorpus:
+    """One corpus as the estimators use it. `stream` holds training-distribution sequences in the corpus's seeded
+    order, so a prefix is its first sequences; `reserved` is the end of that order and is never trained on, which
+    makes it exchangeable with every sequence a prefix has not reached."""
+
+    stream: PackedSequenceStore
+    reserved: PackedSequenceStore
+    unseen_homolog: PackedSequenceStore
+    unseen_fold: PackedSequenceStore
+    unigram_entropy_bits: float
+    # Planted corpora: the family of every stream and reserved sequence, and the profiles they were drawn from
+    stream_family: np.ndarray | None = None
+    reserved_family: np.ndarray | None = None
+    profiles: np.ndarray | None = None
+
+
+def _take(store: PackedSequenceStore, indices: np.ndarray) -> PackedSequenceStore:
+    lengths = store.lengths[indices].astype(np.int32)
+    offsets = np.zeros(indices.size + 1, dtype=np.int64)
+    np.cumsum(lengths, out=offsets[1:])
+    flat = np.empty(int(offsets[-1]), dtype=np.uint8)
+    for row, idx in enumerate(indices.tolist()):
+        flat[offsets[row] : offsets[row + 1]] = store.tokens_flat[store.offsets[idx] : store.offsets[idx + 1]]
+    return PackedSequenceStore(tokens_flat=flat, offsets=offsets, lengths=lengths)
+
+
+def _head(store: PackedSequenceStore, n_sequences: int) -> PackedSequenceStore:
+    n_seq = min(int(n_sequences), store.n_sequences)
+    return PackedSequenceStore(
+        tokens_flat=store.tokens_flat[: store.offsets[n_seq]], offsets=store.offsets[: n_seq + 1], lengths=store.lengths[:n_seq]
+    )
+
+
+def stream_prefix(stream: PackedSequenceStore, residues: int | None) -> PackedSequenceStore:
+    """The first sequences of a stream that fit in `residues` (at least one); the whole stream for `None`."""
+    if residues is None:
+        return stream
+    return _head(stream, max(1, int(np.searchsorted(stream.offsets[1:], int(residues), side="right"))))
+
+
+def probe_ladder(top_residues: int) -> list[int]:
+    """Prefix sizes of a ladder in residues: `PROBE_LADDER_MIN_RESIDUES` doubled while the next rung stays at least
+    half again below the top, then the top. The lower rungs are the same sizes on every stream."""
+    rungs = [PROBE_LADDER_MIN_RESIDUES]
+    while rungs[-1] * 2 * 1.5 <= int(top_residues):
+        rungs.append(rungs[-1] * 2)
+    if rungs[-1] * 1.5 > int(top_residues):
+        raise ValueError(f"A ladder needs a top of at least {int(PROBE_LADDER_MIN_RESIDUES * 1.5)} residues, got {top_residues}")
+    return [*rungs, int(top_residues)]
+
+
+def _unigram_entropy_bits(store: PackedSequenceStore) -> float:
+    p = np.bincount(store.tokens_flat, minlength=VOCAB_AA).astype(np.float64)
+    p = p[p > 0.0] / p.sum()
+    return float(-(p * np.log2(p)).sum())
+
+
+def _pack_rows(tokens: np.ndarray) -> PackedSequenceStore:
+    n_seq, length = tokens.shape
+    return PackedSequenceStore(
+        tokens_flat=np.ascontiguousarray(tokens, dtype=np.uint8).reshape(-1),
+        offsets=np.arange(n_seq + 1, dtype=np.int64) * length,
+        lengths=np.full(n_seq, length, dtype=np.int32),
+    )
+
+
+def _sample_profiles(rng: np.random.Generator, profiles: np.ndarray, family: np.ndarray) -> np.ndarray:
+    """One sequence per entry of `family`, every position drawn independently from its family's profile."""
+    cdf = np.cumsum(profiles, axis=-1)
+    out = np.empty((family.size, profiles.shape[1]), dtype=np.uint8)
+    for start in range(0, family.size, 4096):
+        fam = family[start : start + 4096]
+        draws = rng.random((fam.size, profiles.shape[1], 1))
+        out[start : start + 4096] = np.minimum((draws > cdf[fam]).sum(axis=-1), VOCAB_AA - 1)
+    return out
+
+
+def load_probe_corpus(corpus: Mapping[str, Any], bundle: ProspectiveNaturalBundle | None) -> ProbeCorpus:
+    """Build a corpus from its descriptor; the same descriptor gives the same corpus everywhere.
+
+    `natural`: tier `m_superfamilies` of the bundle, its training sequences in a seeded random order, the last
+    `reserved_residues` of it reserved. `random_unigram`: sequences with that tier's lengths whose residues are
+    independent draws from its residue frequencies, so nothing beyond the frequencies can be learned.
+    `planted_families`: `m_superfamilies` families of one length, each an independent profile per position drawn
+    from a symmetric Dirichlet; unseen homologs are new sequences of those families, unseen folds new families.
+    """
+    kind, m_val = str(corpus["kind"]), int(corpus["m_superfamilies"])
+    rng = np.random.default_rng(int(corpus["seed"]))
+    if kind == CORPUS_PLANTED_FAMILIES:
+        length, n_reserved = int(corpus["length"]), int(corpus["reserved_sequences"])
+        concentration = np.full(VOCAB_AA, float(corpus["concentration"]))
+        profiles = rng.dirichlet(concentration, size=(m_val, length))
+        family = rng.permutation(np.arange(m_val * int(corpus["sequences_per_family"]) + n_reserved) % m_val)
+        tokens = _sample_profiles(rng, profiles, family)
+        fold_profiles = rng.dirichlet(concentration, size=(PROBE_SYNTHETIC_FOLD_FAMILIES, length))
+        held_out = np.arange(PROBE_SYNTHETIC_EVAL_SEQUENCES)
+        stream = _pack_rows(tokens[:-n_reserved])
+        return ProbeCorpus(
+            stream=stream,
+            reserved=_pack_rows(tokens[-n_reserved:]),
+            unseen_homolog=_pack_rows(_sample_profiles(rng, profiles, held_out % m_val)),
+            unseen_fold=_pack_rows(_sample_profiles(rng, fold_profiles, held_out % PROBE_SYNTHETIC_FOLD_FAMILIES)),
+            unigram_entropy_bits=_unigram_entropy_bits(stream),
+            stream_family=family[:-n_reserved],
+            reserved_family=family[-n_reserved:],
+            profiles=profiles,
+        )
+    if bundle is None:
+        raise ValueError(f"A {kind!r} corpus needs the natural bundle")
+    stores = bundle.load_tier_stores(m_val)
+    base = stores["train"]
+    if kind == CORPUS_NATURAL:
+        order = rng.permutation(base.n_sequences)
+        from_end = np.cumsum(base.lengths[order][::-1].astype(np.int64))
+        n_reserved = int(np.searchsorted(from_end, int(corpus["reserved_residues"]), side="left")) + 1
+        if n_reserved >= base.n_sequences:
+            raise ValueError(f"Reserving {corpus['reserved_residues']} residues leaves no stream in tier {m_val}")
+        stream = _take(base, order[:-n_reserved])
+        return ProbeCorpus(
+            stream=stream,
+            reserved=_take(base, order[-n_reserved:]),
+            unseen_homolog=stores["unseen_homolog"],
+            unseen_fold=stores["unseen_fold"],
+            unigram_entropy_bits=_unigram_entropy_bits(stream),
+        )
+    if kind == CORPUS_RANDOM_UNIGRAM:
+        frequencies = np.bincount(base.tokens_flat, minlength=VOCAB_AA).astype(np.float64)
+        frequencies /= frequencies.sum()
+        mean_length = float(base.lengths.mean())
+
+        def pool(n_sequences: int) -> PackedSequenceStore:
+            lengths = rng.choice(base.lengths, size=n_sequences).astype(np.int32)
+            offsets = np.zeros(n_sequences + 1, dtype=np.int64)
+            np.cumsum(lengths, out=offsets[1:])
+            flat = rng.choice(VOCAB_AA, size=int(offsets[-1]), p=frequencies).astype(np.uint8)
+            return PackedSequenceStore(tokens_flat=flat, offsets=offsets, lengths=lengths)
+
+        stream = pool(int(math.ceil(int(corpus["stream_residues"]) / mean_length)))
+        return ProbeCorpus(
+            stream=stream,
+            reserved=pool(int(math.ceil(int(corpus["reserved_residues"]) / mean_length))),
+            unseen_homolog=pool(PROBE_SYNTHETIC_EVAL_SEQUENCES),
+            unseen_fold=pool(PROBE_SYNTHETIC_EVAL_SEQUENCES),
+            unigram_entropy_bits=_unigram_entropy_bits(stream),
+        )
+    raise ValueError(f"Unknown corpus kind {kind!r}")
+
+
+# --------------------------------------------------------------------------- #
+# Disjoint mask groups
+# --------------------------------------------------------------------------- #
+
+ALL_MASK_GROUPS: tuple[int, ...] = tuple(range(PROBE_MASK_GROUPS))
+
+
+def mask_group_ids(lengths: np.ndarray, indices: np.ndarray, padded_len: int) -> np.ndarray:
+    """Mask group of every residue of the given sequences of a store, `[B, padded_len]` with -1 as padding: a
+    random partition into `PROBE_MASK_GROUPS` groups of equal size up to one residue, fixed by the sequence's
+    index in its store (a prefix of a stream therefore has the stream's partition)."""
+    out = np.full((len(indices), int(padded_len)), -1, dtype=np.int64)
+    for row, (idx, n_res) in enumerate(zip(np.asarray(indices).tolist(), np.asarray(lengths).tolist())):
+        out[row, :n_res] = np.random.default_rng((PROBE_MASK_SEED, int(idx))).permutation(int(n_res)) % PROBE_MASK_GROUPS
+    return out
+
+
+def _group_mask_batch(tokens: torch.Tensor, lengths: torch.Tensor, group_ids: torch.Tensor, group: int) -> PreparedBatch:
+    """The masked-objective batch that hides one mask group of every sequence."""
+    valid = torch.arange(tokens.shape[1], device=tokens.device).unsqueeze(0) < lengths.unsqueeze(1)
+    loss_mask = group_ids == int(group)
+    targets = torch.where(valid, tokens, PAD_TOKEN_ID)
+    return PreparedBatch(
+        objective="mlm_15",
+        input_ids=torch.where(loss_mask, MASK_TOKEN_ID, targets),
+        attention_mask=valid,
+        targets=targets,
+        loss_mask=loss_mask,
+        n_loss_per_seq=loss_mask.sum(dim=1),
+        lengths=lengths,
+    )
+
+
+@torch.no_grad()
+def score_mask_groups(
+    model: nn.Module,
+    store: PackedSequenceStore,
+    ctx: DistributedContext,
+    *,
+    groups: Sequence[int] = ALL_MASK_GROUPS,
+    indices: np.ndarray | None = None,
+    batch_size: int,
+    precision: str,
+) -> dict[str, Any]:
+    """Code length in bits of the residues in `groups` of a store's sequences (all, or `indices`) under the model
+    as it stands, each group hidden in its own forward pass; summed over ranks. With every group, every residue
+    is coded exactly once."""
+    chosen = np.arange(store.n_sequences, dtype=np.int64) if indices is None else np.asarray(indices, dtype=np.int64)
+    order = chosen[np.argsort(store.lengths[chosen], kind="mergesort")]
+    bsz = max(8, int(batch_size))
+    batches = [order[start : start + bsz] for start in range(0, order.size, bsz)][ctx.rank :: ctx.world_size]
+    device = next(model.parameters()).device
+    ac_ctx = _eval_autocast_ctx(device, precision)
+    was_training = model.training
+    model.eval()
+    local = np.zeros(2, dtype=np.float64)
+    try:
+        for batch_indices in batches:
+            tokens, lengths = store.collate_indices(batch_indices, device=device, pad_to_multiple=8)
+            group_ids = torch.from_numpy(mask_group_ids(store.lengths[batch_indices], batch_indices, tokens.shape[1])).to(device)
+            for group in groups:
+                batch = _group_mask_batch(tokens, lengths, group_ids, group)
+                with ac_ctx:
+                    logits = model(batch.input_ids, batch.attention_mask, right_padded=True)
+                nats = F.cross_entropy(logits[batch.loss_mask].double(), tokens[batch.loss_mask], reduction="sum")
+                local += (float(nats.item()) / LN2, float(batch.loss_mask.sum().item()))
+    finally:
+        if was_training:
+            model.train()
+    bits, residues = all_reduce_sum_f64(local, device=device, is_distributed=ctx.is_distributed).tolist()
+    return {"bits": float(bits), "residues": int(round(residues)), "bits_per_residue": float(bits) / float(residues)}
+
+
+# --------------------------------------------------------------------------- #
+# Runs
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class PrequentialRun:
+    """One run of the suite. `run_spec` gives the model, optimizer, batch, seed and readout settings as a
+    natural-data run of that size has them; the rest says what is trained on and under which estimator."""
+
+    estimator: str
+    corpus: Mapping[str, Any]
+    run_spec: ProspectiveRunSpec
+    # Residues of the corpus's stream to train on, from its start; None for the whole stream
+    prefix_residues: int | None = None
+    # Online: 1 for one pass with the objective's random masks, PROBE_MASK_GROUPS for one pass per mask group
+    mask_passes: int = 1
+    # Block: the constant learning rate as a multiple of the peak rate, and the training in epochs of the prefix
+    lr_scale: float = 1.0
+    horizon_epochs: int | None = None
+
+    def __post_init__(self) -> None:
+        block = self.estimator == ESTIMATOR_BLOCK
+        if self.estimator not in (ESTIMATOR_ONLINE, ESTIMATOR_BLOCK):
+            raise ValueError(f"Unknown estimator {self.estimator!r}")
+        if self.corpus.get("kind") not in (CORPUS_NATURAL, CORPUS_RANDOM_UNIGRAM, CORPUS_PLANTED_FAMILIES):
+            raise ValueError(f"Unknown corpus {dict(self.corpus)!r}")
+        if self.mask_passes not in ((1,) if block else (1, PROBE_MASK_GROUPS)):
+            raise ValueError(f"mask_passes must be 1, or {PROBE_MASK_GROUPS} for an online run, got {self.mask_passes}")
+        if block != (self.horizon_epochs is not None) or (not block and self.lr_scale != 1.0):
+            raise ValueError("horizon_epochs and lr_scale belong to block runs and only to them")
+
+    @property
+    def run_id(self) -> str:
+        return self.run_spec.run_id
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "estimator": self.estimator,
+            "corpus": dict(self.corpus),
+            "prefix_residues": self.prefix_residues,
+            "mask_passes": int(self.mask_passes),
+            "lr_scale": float(self.lr_scale),
+            "horizon_epochs": self.horizon_epochs,
+            "run_spec": self.run_spec.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PrequentialRun:
+        return cls(**{**data, "run_spec": ProspectiveRunSpec.from_dict(data["run_spec"])})
+
+
+def _selection_stores(corpus: ProbeCorpus, train: PackedSequenceStore) -> dict[str, PackedSequenceStore]:
+    """The splits of the registered readout for a run on a prefix: the head of the prefix as its train split."""
+    return {
+        "eval_train": _head(train, PROBE_TRAIN_SAMPLE_SEQUENCES),
+        "unseen_homolog": corpus.unseen_homolog,
+        "unseen_fold": corpus.unseen_fold,
+    }
+
+
+def _receipt_head(run: PrequentialRun, corpus: ProbeCorpus, train: PackedSequenceStore) -> dict[str, Any]:
+    return {
+        "schema": PREQUENTIAL_SUITE_RUN_SCHEMA,
+        "status": "complete",
+        "completed_at_utc": _now_utc(),
+        "run_id": run.run_id,
+        "experiment": EXPERIMENT_PREQUENTIAL_PROBE,
+        "run": run.to_dict(),
+        "scale_id": run.run_spec.scale_id,
+        "seed": int(run.run_spec.seed),
+        "prefix": {
+            "residues": int(train.total_tokens),
+            "sequences": int(train.n_sequences),
+            "stream_residues": int(corpus.stream.total_tokens),
+            "reserved_residues": int(corpus.reserved.total_tokens),
+        },
+        "unigram_entropy_bits": corpus.unigram_entropy_bits,
+    }
+
+
+def execute_online_run(
+    run: PrequentialRun,
+    out_dir: Path | str,
+    *,
+    corpus: ProbeCorpus,
+    ctx: DistributedContext,
+    lease_manager: SharedLeaseManager | None = None,
+    active_lease: ActiveLease | None = None,
+    heartbeat_interval_sec: float = 30.0,
+) -> dict[str, Any]:
+    """Code a prefix of a corpus's stream online, in one pass or in one pass per disjoint mask group.
+
+    Along the stream the run records the registered readout, and at the end the level of the reserved block on
+    every mask group. With several passes a sequence coded in pass `g` was already an input in the earlier
+    passes, so the run measures what that exposure saves. At every evaluation it scores the pass's mask group on
+    the reserved block, which it never trains on, on the unseen homologs, and on the sequences of the order's last
+    eighth while the pass has not reached them: these have been through the earlier passes like the sequences
+    being coded, and at the last evaluation before them as long ago. In the first pass they are unseen too, and
+    there every group is scored on both samples, which gives the offset between the samples group by group. The
+    reserved level minus theirs, less that offset, is the leak.
+    """
+    spec = run.run_spec
+    _require_probe_spec(spec)
+    out_root = Path(out_dir).resolve()
+    train = stream_prefix(corpus.stream, run.prefix_residues)
+    stores = _selection_stores(corpus, train)
+    readout_spec = replace(spec, eval_draws=PROBE_SELECTION_EVAL_DRAWS)
+    score_kw: dict[str, Any] = {"batch_size": int(spec.batch_size), "precision": spec.precision}
+    n_passes = int(run.mask_passes)
+    several = n_passes > 1
+    # The order every pass codes in, as `_run_online_stream` takes it
+    order = _epoch_batches(spec, train, ctx, 1)
+    if several and len(order) < 8:
+        raise ValueError(f"{run.run_id!r}: disjoint-mask passes need at least 8 steps per pass, got {len(order)}")
+    tail_from = len(order) - max(1, len(order) // 8)
+    tail = np.concatenate([idx for rank_slices in order[tail_from:] for idx in rank_slices])[: corpus.reserved.n_sequences]
+
+    def evaluation_steps(steps_per_pass: int) -> list[int]:
+        if not several:
+            return probe_evaluation_steps(steps_per_pass)
+        within = {_pass_step(steps_per_pass, f) for f in PROBE_LEAK_PASS_FRACTIONS} | {tail_from, steps_per_pass}
+        return [p * steps_per_pass + s for p in range(n_passes) for s in sorted(within)]
+
+    def prepare(tokens: torch.Tensor, lengths: torch.Tensor, indices: np.ndarray, pass_index: int, _gen: torch.Generator) -> PreparedBatch:
+        group_ids = torch.from_numpy(mask_group_ids(train.lengths[indices], indices, tokens.shape[1])).to(tokens.device)
+        return _group_mask_batch(tokens, lengths, group_ids, pass_index)
+
+    def evaluate(learner: _Learner, st: Mapping[str, Any]) -> dict[str, Any]:
+        readout = _registered_run_readout(readout_spec, learner.backbone, stores, tokenizer=None, ctx=ctx)
+
+        def level(store: PackedSequenceStore, indices: np.ndarray | None, group: int) -> float:
+            return score_mask_groups(learner.backbone, store, ctx, groups=(group,), indices=indices, **score_kw)["bits_per_residue"]
+
+        record: dict[str, Any] = {
+            "pass": int(st["pass"]),
+            "step_in_pass": int(st["step_in_pass"]),
+            "n_draws": PROBE_SELECTION_EVAL_DRAWS,
+            **{key: float(readout[key]) for key in PROBE_EVALUATION_KEYS},
+        }
+        if several:
+            group, unreached = int(st["pass"]), st["step_in_pass"] <= tail_from
+            record["reserved_level_bits"] = level(corpus.reserved, None, group)
+            record["unseen_homolog_level_bits"] = level(corpus.unseen_homolog, None, group)
+            record["not_yet_coded_level_bits"] = level(train, tail, group) if unreached else None
+            if group == 0 and st["step_in_pass"] == tail_from:
+                record["sample_offset_bits_by_group"] = [
+                    level(corpus.reserved, None, g) - level(train, tail, g) for g in ALL_MASK_GROUPS
+                ]
+        if st["final"]:
+            record["reserved_block"] = score_mask_groups(learner.backbone, corpus.reserved, ctx, **score_kw)
+        return record
+
+    descriptor = json.dumps({"corpus": dict(run.corpus), "prefix_residues": run.prefix_residues}, sort_keys=True)
+    parts = _run_online_stream(
+        spec,
+        out_root,
+        ctx,
+        train,
+        index=(descriptor, hashlib.sha256(descriptor.encode("utf-8")).hexdigest()),
+        n_passes=n_passes,
+        prepare=prepare if several else _random_mask_batch(spec),
+        evaluation_steps=evaluation_steps,
+        evaluate=evaluate,
+        lease_manager=lease_manager,
+        active_lease=active_lease,
+        heartbeat_interval_sec=heartbeat_interval_sec,
+    )
+    if ctx.rank != 0:
+        return {"run_id": run.run_id, "status": "complete"}
+    stream = {**parts.pop("stream"), "n_passes": n_passes, "steps_per_pass": len(order), "not_yet_coded_from_step_in_pass": tail_from + 1}
+    receipt = {**_receipt_head(run, corpus, train), "stream": stream, **parts}
+    _publish(probe_receipt_path(out_root, run.run_id), receipt, lease_manager, active_lease)
+    return receipt
+
+
+def execute_block_rung(
+    run: PrequentialRun,
+    out_dir: Path | str,
+    *,
+    corpus: ProbeCorpus,
+    ctx: DistributedContext,
+    lease_manager: SharedLeaseManager | None = None,
+    active_lease: ActiveLease | None = None,
+    heartbeat_interval_sec: float = 30.0,
+) -> dict[str, Any]:
+    """One rung of the block estimator: train from scratch on a prefix over its horizon, then score sequences it
+    has not seen with the weights of the calibrated optimum.
+
+    Training runs epoch after epoch under the training objective, at a constant learning rate after a warm-up,
+    with the registered readout taken along the way. The optimum is the evaluation of lowest unseen-homolog loss,
+    on a natural corpus among those within the calibration guardrail; `bottomed_out` says whether that loss had
+    stopped falling by the end of the horizon. A synthetic corpus has no guardrail: its unseen folds share
+    nothing with its families, so a model that has learned the families is overconfident on them and every
+    evaluation after learning starts would be rejected. The optimum's weights then code every residue once, under the disjoint mask groups, of the reserved block, of the stream's next
+    sequences after the prefix (as many residues as the prefix or the reserved block holds, whichever is fewer:
+    the literal next block), of the head of the prefix, of the unseen folds and of the unseen homologs. The head
+    of the prefix is also scored with the last weights, which is the reading an estimate from training loss would
+    use. Nothing is checkpointed: an interrupted rung starts again.
+    """
+    spec = run.run_spec
+    _require_probe_spec(spec)
+    out_root = Path(out_dir).resolve()
+    train = stream_prefix(corpus.stream, run.prefix_residues)
+    stores = _selection_stores(corpus, train)
+    readout_spec = replace(spec, eval_draws=PROBE_SELECTION_EVAL_DRAWS)
+    prov = collect_runtime_provenance(spec)
+    learner = _build_learner(spec, train, ctx)
+    steps_per_epoch = len(_epoch_batches(spec, train, ctx, 1))
+    eval_every = max(steps_per_epoch, PROBE_BLOCK_MIN_EVAL_STEPS)
+    patience_steps = max(PROBE_BLOCK_PATIENCE_EVALUATIONS * eval_every, PROBE_BLOCK_MIN_PATIENCE_STEPS)
+    horizon = max(PROBE_BLOCK_MIN_HORIZON_STEPS, int(run.horizon_epochs) * steps_per_epoch)
+    guardrail = ONLINE_DELTA_CAL_GUARDRAIL if run.corpus["kind"] == CORPUS_NATURAL else None
+
+    t_start = time.perf_counter()
+    last_heartbeat = t_start
+    tokens_seen, step = 0, 0
+    trajectory: list[dict[str, Any]] = []
+    selected: dict[str, Any] | None = None
+    selected_state: dict[str, torch.Tensor] = {}
+    improved_level, improved_step = math.inf, 0
+    for st in _train_steps(
+        spec,
+        learner,
+        train,
+        ctx,
+        passes=(_epoch_batches(spec, train, ctx, epoch) for epoch in itertools.count(1)),
+        prepare=_random_mask_batch(spec),
+        warmup_steps=PROBE_BLOCK_WARMUP_STEPS,
+        lr_scale=run.lr_scale,
+    ):
+        step = int(st["global_step"])
+        tokens_seen += st["step_tokens"]
+        if step % eval_every == 0 or step >= horizon or (8 <= step < eval_every and step & (step - 1) == 0):
+            readout = _registered_run_readout(readout_spec, learner.backbone, stores, tokenizer=None, ctx=ctx)
+            # Rank 0's reading decides for every rank, so the ranks select and stop together
+            decisive = torch.tensor([float(readout["L_H"]), float(readout["Delta_cal"])], dtype=torch.float64, device=ctx.device)
+            if ctx.is_distributed:
+                dist.broadcast(decisive, src=0)
+            l_h, delta_cal = (float(v) for v in decisive.tolist())
+            point = {
+                "global_step": step,
+                "epochs": tokens_seen / float(train.total_tokens),
+                **{key: float(readout[key]) for key in PROBE_EVALUATION_KEYS},
+            }
+            trajectory.append(point)
+            if (guardrail is None or delta_cal <= guardrail) and (selected is None or l_h < float(selected["L_H"])):
+                selected = {**point, "L_H": l_h, "Delta_cal": delta_cal}
+                selected_state = {name: value.detach().clone() for name, value in learner.backbone.state_dict().items()}
+                if l_h < improved_level - PROBE_BLOCK_MIN_IMPROVEMENT:
+                    improved_level, improved_step = l_h, step
+            if ctx.rank == 0:
+                _heartbeat(lease_manager, active_lease)
+                last_heartbeat = time.perf_counter()
+            if step >= horizon:
+                break
+        elif ctx.rank == 0 and time.perf_counter() - last_heartbeat >= float(heartbeat_interval_sec):
+            _heartbeat(lease_manager, active_lease)
+            last_heartbeat = time.perf_counter()
+    if selected is None:
+        raise RuntimeError(f"No evaluation of {run.run_id!r} is within the calibration guardrail {guardrail}")
+
+    score_kw: dict[str, Any] = {"batch_size": int(spec.batch_size), "precision": spec.precision}
+    last_train = score_mask_groups(learner.backbone, stores["eval_train"], ctx, **score_kw)
+    learner.backbone.load_state_dict(selected_state)
+    scores: dict[str, Any] = {
+        "reserved": score_mask_groups(learner.backbone, corpus.reserved, ctx, **score_kw),
+        "train_sample": score_mask_groups(learner.backbone, stores["eval_train"], ctx, **score_kw),
+        "unseen_fold": score_mask_groups(learner.backbone, corpus.unseen_fold, ctx, **score_kw),
+        "unseen_homolog": score_mask_groups(learner.backbone, corpus.unseen_homolog, ctx, **score_kw),
+        "next_block": None,
+    }
+    if train.n_sequences < corpus.stream.n_sequences:
+        start = int(corpus.stream.offsets[train.n_sequences])
+        wanted = min(int(train.total_tokens), int(corpus.reserved.total_tokens))
+        end = max(train.n_sequences + 1, int(np.searchsorted(corpus.stream.offsets, start + wanted, side="right")) - 1)
+        scores["next_block"] = score_mask_groups(
+            learner.backbone, corpus.stream, ctx, indices=np.arange(train.n_sequences, end, dtype=np.int64), **score_kw
+        )
+    if ctx.rank != 0:
+        return {"run_id": run.run_id, "status": "complete"}
+    receipt: dict[str, Any] = {
+        **_receipt_head(run, corpus, train),
+        "horizon": {
+            "horizon_steps": horizon,
+            "steps_per_epoch": steps_per_epoch,
+            "evaluation_every_steps": eval_every,
+            "patience_steps": patience_steps,
+            "steps_trained": step,
+            "epochs_trained": tokens_seen / float(train.total_tokens),
+            "last_improvement_step": improved_step,
+            "bottomed_out": bool(step - improved_step >= patience_steps),
+        },
+        "selected": selected,
+        "calibration_guardrail_bits": guardrail,
+        "scores_at_selected": scores,
+        "train_sample_bits_per_residue_at_last_step": last_train["bits_per_residue"],
+        "trajectory": trajectory,
+        "learner": _learner_record(
+            spec,
+            learner,
+            ctx,
+            lr_schedule="linear warm-up over warmup_steps, then constant at lr_scale times the peak rate",
+            warmup_steps=PROBE_BLOCK_WARMUP_STEPS,
+            lr_scale=float(run.lr_scale),
+        ),
+        "parameter_counts": learner.parameter_counts,
+        "architecture_meta": learner.architecture_meta,
+        "provenance": prov,
+        "wall_sec": round(time.perf_counter() - t_start, 3),
+    }
+    _publish(probe_receipt_path(out_root, run.run_id), receipt, lease_manager, active_lease)
+    return receipt
+
+
+def run_prequential_suite_worker(
+    queue_json: Path | str,
+    out_dir: Path | str,
+    *,
+    bundle_dir: Path | str | None = None,
+    max_runs: int | None = None,
+    device: torch.device | str | None = None,
+    heartbeat_interval_sec: float = 30.0,
+) -> dict[str, Any]:
+    """Claim and execute the pending runs of a suite queue (`build_prequential_suite_queue`). The bundle is needed
+    for natural corpora and for the random pool, which copies a tier's lengths and residue frequencies."""
+    queue, ctx = _queue_and_context(queue_json, PREQUENTIAL_SUITE_QUEUE_SCHEMA, device)
+    out_root = Path(out_dir).resolve()
+    bundle = ProspectiveNaturalBundle(bundle_dir) if bundle_dir is not None else None
+    loaded: dict[str, ProbeCorpus] = {}
+
+    def corpus_of(run: PrequentialRun) -> ProbeCorpus:
+        key = json.dumps(dict(run.corpus), sort_keys=True)
+        if key not in loaded:  # consecutive runs share a corpus; only the latest is kept
+            loaded.clear()
+            loaded[key] = load_probe_corpus(run.corpus, bundle)
+        return loaded[key]
+
+    def task(run: PrequentialRun) -> Callable[[SharedLeaseManager | None, ActiveLease | None], Any]:
+        execute = execute_block_rung if run.estimator == ESTIMATOR_BLOCK else execute_online_run
+        return lambda lease_mgr, lease: execute(
+            run,
+            out_root,
+            corpus=corpus_of(run),
+            ctx=ctx,
+            lease_manager=lease_mgr,
+            active_lease=lease,
+            heartbeat_interval_sec=heartbeat_interval_sec,
+        )
+
+    runs = [PrequentialRun.from_dict(item) for item in queue["runs"]]
+    return _work_through([(run.run_id, task(run)) for run in runs], out_root, ctx, max_runs)
+
+
+# --------------------------------------------------------------------------- #
+# Queues
+# --------------------------------------------------------------------------- #
+
+
+def _natural_corpus(m_superfamilies: int) -> dict[str, Any]:
+    return {"kind": CORPUS_NATURAL, "m_superfamilies": int(m_superfamilies), "reserved_residues": PROBE_RESERVED_RESIDUES, "seed": PROBE_CORPUS_SEED}
+
+
+def _suite_run(
+    design: Mapping[str, Any],
+    estimator: str,
+    corpus: Mapping[str, Any],
+    scale: str,
+    *,
+    prefix_residues: int | None,
+    mask_passes: int = 1,
+    batch_size: int | None = None,
+    lr_scale: float = 1.0,
+    horizon_epochs: int | None = None,
+) -> PrequentialRun:
+    """A suite run with the demand design's training settings of `scale` and its first seed. The run id names the
+    estimator, the corpus, the prefix, the size and every departure from the default learner."""
+    fields = {
+        **_cell_training_fields(design, scale),
+        "epochs": 1,
+        "target_realized_tokens": int(design["global"]["target_d_tokens"]),
+        "lr_schedule": PROBE_LR_SCHEDULE,
+    }
+    if batch_size is not None:
+        fields["batch_size"] = int(batch_size)
+    seed = int(min(design["seeds_by_tier"][scale]))
+    m_val = int(corpus["m_superfamilies"])
+    corpus_tag = {CORPUS_NATURAL: f"m{m_val}", CORPUS_RANDOM_UNIGRAM: f"random_like_m{m_val}", CORPUS_PLANTED_FAMILIES: f"planted_m{m_val}"}[corpus["kind"]]
+    parts = [
+        "prequential",
+        estimator if mask_passes == 1 else f"{estimator}_{mask_passes}pass",
+        corpus_tag,
+        "all" if prefix_residues is None else f"n{int(prefix_residues)}",
+        scale,
+        *([f"batch{int(batch_size)}"] if batch_size is not None else []),
+        *([f"lr{lr_scale:g}".replace(".", "p")] if lr_scale != 1.0 else []),
+        *([f"horizon{int(horizon_epochs)}"] if horizon_epochs not in (None, PROBE_BLOCK_HORIZON_EPOCHS) else []),
+        f"seed{seed}",
+    ]
+    return PrequentialRun(
+        estimator=estimator,
+        corpus=dict(corpus),
+        prefix_residues=prefix_residues,
+        mask_passes=mask_passes,
+        lr_scale=lr_scale,
+        horizon_epochs=horizon_epochs,
+        run_spec=ProspectiveRunSpec(
+            run_id="_".join(parts),
+            experiment=EXPERIMENT_PREQUENTIAL_PROBE,
+            phase=PHASE_MEASUREMENT,
+            m_superfamilies=m_val,
+            seed=seed,
+            **fields,
+        ),
+    )
+
+
+def build_prequential_suite_queue(
+    queue_json: Path | str,
+    *,
+    stage: str,
+    frozen_demand_json: Path | str | None = None,
+    large_size_m_tiers: Sequence[int] = (PROBE_PILOT_M,),
+    horizon_epochs: int = PROBE_BLOCK_HORIZON_EPOCHS,
+) -> dict[str, Any]:
+    """Queue one stage of the suite, with the demand design's training settings and first seed (the committed
+    demand predictions are read, not modified).
+
+    `controls`, on small corpora with `PROBE_CONTROL_SIZE`:
+    - a random pool: the block ladder over a long horizon, the single pass and the disjoint-mask passes;
+    - planted families for every `PROBE_PLANTED_M`: the block ladder, the single pass, the disjoint-mask passes;
+    - the first `PROBE_CONTROL_RESIDUES` residues of the pilot tier: the block ladder with two model sizes and at
+      the learning rates of `PROBE_CONTROL_LR_SCALES`, the single pass at the batch sizes of
+      `PROBE_CONTROL_BATCHES`, and the disjoint-mask passes at two of them.
+    `application`: the block ladder on every M tier of the demand design up to the whole stream, with the model
+    sizes of `PROBE_LADDER_SIZES` per rung and `PROBE_LARGE_SIZE` added on the top two rungs of
+    `large_size_m_tiers`, then the disjoint-mask passes over every whole stream. The pilot tier comes first; its
+    lower rungs are the natural control's, so a shared output directory runs them once. Rungs whose horizon
+    proved too short are queued again with a larger `horizon_epochs`, under their own run ids.
+    """
+    demand_path = Path(frozen_demand_json) if frozen_demand_json is not None else CODE_ROOT / FROZEN_DEMAND_REL_PATH
+    demand = _require_schema(json.loads(demand_path.read_text(encoding="utf-8")), demand_path, FROZEN_DEMAND_PREDICTION_SCHEMA)
+    design = demand["blind_design"]
+    runs: list[PrequentialRun] = []
+
+    def ladder(corpus: Mapping[str, Any], top: int, sizes: Callable[[int], Sequence[str]], *, top_is_stream: bool, **learner: Any) -> None:
+        rungs = probe_ladder(top)
+        for n_res in rungs:
+            prefix = None if top_is_stream and n_res == rungs[-1] else n_res
+            runs.extend(
+                _suite_run(design, ESTIMATOR_BLOCK, corpus, scale, prefix_residues=prefix, **{"horizon_epochs": int(horizon_epochs), **learner})
+                for scale in sizes(n_res)
+            )
+
+    def online(corpus: Mapping[str, Any], scale: str, prefix: int | None, **kw: Any) -> None:
+        runs.append(_suite_run(design, ESTIMATOR_ONLINE, corpus, scale, prefix_residues=prefix, **kw))
+
+    small = PROBE_CONTROL_SIZE
+    if stage == "controls":
+        random_pool = {
+            "kind": CORPUS_RANDOM_UNIGRAM,
+            "m_superfamilies": COMMON_CORE_M,
+            "stream_residues": PROBE_CONTROL_RESIDUES,
+            "reserved_residues": PROBE_RESERVED_RESIDUES,
+            "seed": PROBE_CORPUS_SEED,
+        }
+        ladder(random_pool, PROBE_CONTROL_RESIDUES, lambda _n: (small,), top_is_stream=False, horizon_epochs=PROBE_CONTROL_OVERTRAINED_EPOCHS)
+        for passes in (1, PROBE_MASK_GROUPS):
+            online(random_pool, small, PROBE_CONTROL_RESIDUES, mask_passes=passes, batch_size=PROBE_CONTROL_ONLINE_BATCH)
+        for m_syn in PROBE_PLANTED_M:
+            planted = {
+                "kind": CORPUS_PLANTED_FAMILIES,
+                "m_superfamilies": m_syn,
+                "sequences_per_family": PROBE_PLANTED_SEQUENCES_PER_FAMILY,
+                "reserved_sequences": PROBE_SYNTHETIC_EVAL_SEQUENCES,
+                "length": PROBE_PLANTED_LENGTH,
+                "concentration": PROBE_PLANTED_CONCENTRATION,
+                "seed": PROBE_CORPUS_SEED,
+            }
+            ladder(planted, m_syn * PROBE_PLANTED_SEQUENCES_PER_FAMILY * PROBE_PLANTED_LENGTH, lambda _n: (small,), top_is_stream=True)
+            for passes in (1, PROBE_MASK_GROUPS):
+                online(planted, small, None, mask_passes=passes, batch_size=PROBE_CONTROL_ONLINE_BATCH)
+        natural = _natural_corpus(PROBE_PILOT_M)
+        ladder(natural, PROBE_CONTROL_RESIDUES, lambda _n: (small, PROBE_CONTROL_SECOND_SIZE), top_is_stream=False)
+        for lr_scale in PROBE_CONTROL_LR_SCALES:
+            ladder(natural, PROBE_CONTROL_RESIDUES, lambda _n: (small,), top_is_stream=False, lr_scale=lr_scale)
+        for batch in PROBE_CONTROL_BATCHES:
+            online(natural, small, PROBE_CONTROL_RESIDUES, batch_size=batch)
+        for batch in (PROBE_CONTROL_BATCHES[0], PROBE_CONTROL_ONLINE_BATCH):
+            online(natural, small, PROBE_CONTROL_RESIDUES, mask_passes=PROBE_MASK_GROUPS, batch_size=batch)
+    elif stage == "application":
+        m_tiers = sorted({int(m) for m in (*demand["calibration_m_tiers"], *design["m_tiers"])}, key=lambda m: (m != PROBE_PILOT_M, m))
+        stream_residues = int(design["global"]["target_d_tokens"]) - PROBE_RESERVED_RESIDUES
+        top_two = set(probe_ladder(stream_residues)[-2:])
+        for m_val in m_tiers:
+            large = (PROBE_LARGE_SIZE,) if m_val in {int(m) for m in large_size_m_tiers} else ()
+            ladder(
+                _natural_corpus(m_val),
+                stream_residues,
+                lambda n, large=large: (*next(sizes for limit, sizes in PROBE_LADDER_SIZES if n <= limit), *(large if n in top_two else ())),
+                top_is_stream=True,
+            )
+        for m_val in m_tiers:
+            online(_natural_corpus(m_val), PROBE_STREAM_SIZE, None, mask_passes=PROBE_MASK_GROUPS)
+    else:
+        raise ValueError(f"Unknown stage {stage!r}; expected 'controls' or 'application'")
+    if len({run.run_id for run in runs}) != len(runs):
+        raise RuntimeError("Suite run ids are not unique")
+    payload = {
+        "schema": PREQUENTIAL_SUITE_QUEUE_SCHEMA,
+        "experiment": EXPERIMENT_PREQUENTIAL_PROBE,
+        "stage": stage,
+        "created_at_utc": _now_utc(),
+        "world_size": int(design["canonical_world_size"]),
+        "n_runs": len(runs),
+        "runs": [run.to_dict() for run in runs],
+    }
+    atomic_write_canonical_infosd_json(Path(queue_json).resolve(), payload)
+    return payload
+
+
+# --------------------------------------------------------------------------- #
+# Analysis
+# --------------------------------------------------------------------------- #
+
+PREQUENTIAL_SUITE_ANALYSIS_SCHEMA: str = "infosd_prequential_estimator_suite_analysis"
+SUITE_ESTIMATORS: dict[str, str] = {
+    "online": (
+        "one pass with the objective's random masks: code length of the hidden residues, each scored before the "
+        "update that learns from it, above the level at the end of the pass"
+    ),
+    "online_disjoint_mask_passes": (
+        f"{PROBE_MASK_GROUPS} passes in one order, pass g hiding mask group g, so every residue is coded once; from "
+        "the second pass on a coded sequence has already been an input, which the leak measures"
+    ),
+    "block": (
+        "prefixes of ratio 2, each trained from scratch to its calibrated optimum and scored on a reserved block "
+        "no rung trains on; `estimate_block_prequential_demand` integrates the level above the one reached"
+    ),
+}
+SUITE_MEASUREMENT_NOTE: str = (
+    "Every figure is one seed, so no interval is given: a rung's level moves from seed to seed, and the top rung's "
+    "level multiplies the whole stream. `K_reuse_bits` is the decodable left sum, which charges each block at the "
+    "level of its start; `K_reuse_bits_log_interpolated` is what a learner retrained after every residue would pay "
+    "if the level is linear in ln n between rungs. A rung that had not bottomed out at its horizon has too high a "
+    "level. At fixed D the data per superfamily falls as 1/M, so K_hat(M) at the whole stream mixes the number of "
+    "superfamilies with how far each one's learning got; `at_fixed_residues_per_superfamily` holds the latter fixed."
+)
+
+
+def _variant(run: Mapping[str, Any]) -> str:
+    """The learner of a block run beyond its corpus and prefix: size and every departure from the default."""
+    parts = [str(run["run_spec"]["scale_id"])]
+    if float(run["lr_scale"]) != 1.0:
+        parts.append(f"lr x{float(run['lr_scale']):g}")
+    if int(run["horizon_epochs"]) != PROBE_BLOCK_HORIZON_EPOCHS:
+        parts.append(f"horizon {int(run['horizon_epochs'])}")
+    return ", ".join(parts)
+
+
+def _block_ladder(rungs: Sequence[Mapping[str, Any]], h_ref: float) -> list[dict[str, Any]]:
+    """The block estimate at every rung of a ladder (one receipt per rung, ascending): the reusable part from the
+    reserved block, the fold-transferable part from the unseen folds, their difference, the same sum with every
+    block charged at the level of the stream's literal next sequences, what the selected learner saves on its own
+    prefix, and the reading that the last weights' loss on the prefix would give."""
+    n = np.asarray([float(r["prefix"]["residues"]) for r in rungs])
+    level = {
+        key: np.asarray([float(r["scores_at_selected"][key]["bits_per_residue"]) for r in rungs])
+        for key in ("reserved", "unseen_fold", "unseen_homolog", "train_sample")
+    }
+    reuse = prequential_demand.estimate_block_prequential_demand(n, level["reserved"], reference_level=h_ref)["curve"]
+    shared = prequential_demand.estimate_block_prequential_demand(n, level["unseen_fold"], reference_level=h_ref)["curve"]
+    next_block = np.asarray([float(r["scores_at_selected"]["next_block"]["bits_per_residue"]) for r in rungs[:-1]])
+    literal_minus_reserved = np.concatenate([[0.0], np.cumsum(np.diff(n) * (next_block - level["reserved"][:-1]))])
+    rows = []
+    for j, rec in enumerate(rungs):
+        last_train = float(rec["train_sample_bits_per_residue_at_last_step"])
+        rows.append({
+            "run_id": rec["run_id"],
+            "learner": _variant(rec["run"]),
+            "prefix_residues": int(n[j]),
+            "prefix_sequences": int(rec["prefix"]["sequences"]),
+            "selected_step": int(rec["selected"]["global_step"]),
+            "selected_epochs": float(rec["selected"]["epochs"]),
+            "epochs_trained": float(rec["horizon"]["epochs_trained"]),
+            "bottomed_out": bool(rec["horizon"]["bottomed_out"]),
+            "selected_L_H": float(rec["selected"]["L_H"]),
+            "selected_Delta_cal": float(rec["selected"]["Delta_cal"]),
+            "level_bits_per_residue": {
+                **{key: float(values[j]) for key, values in level.items()},
+                "next_block": float(next_block[j]) if j < next_block.size else None,
+                "train_sample_at_last_step": last_train,
+            },
+            "K_reuse_bits": reuse[j]["K_hat_bits"],
+            "K_reuse_bits_log_interpolated": reuse[j]["K_hat_bits_log_interpolated"],
+            "K_reuse_bits_per_residue": reuse[j]["K_hat_bits"] / n[j],
+            "K_reuse_bits_next_block_code": reuse[j]["K_hat_bits"] + float(literal_minus_reserved[j]),
+            "K_shared_bits": shared[j]["K_hat_bits"],
+            "K_shared_bits_log_interpolated": shared[j]["K_hat_bits_log_interpolated"],
+            "K_family_bits": reuse[j]["K_hat_bits"] - shared[j]["K_hat_bits"],
+            "K_family_bits_log_interpolated": reuse[j]["K_hat_bits_log_interpolated"] - shared[j]["K_hat_bits_log_interpolated"],
+            "K_individual_bits": float(n[j] * (level["reserved"][j] - level["train_sample"][j])),
+            "training_loss_reading_bits": float(n[j] * (h_ref - last_train)),
+        })
+    return rows
+
+
+def _best_rungs(block: Sequence[Mapping[str, Any]], learners: set[str] | None = None) -> list[Mapping[str, Any]]:
+    """Per prefix, the run of lowest selected unseen-homolog loss among the given learners (all by default): the
+    best calibrated learner of every rung, ascending."""
+    best: dict[int, Mapping[str, Any]] = {}
+    for rec in block:
+        size = int(rec["prefix"]["residues"])
+        if (learners is None or _variant(rec["run"]) in learners) and (
+            size not in best or float(rec["selected"]["L_H"]) < float(best[size]["selected"]["L_H"])
+        ):
+            best[size] = rec
+    return [best[size] for size in sorted(best)]
+
+
+def _online_reading(rec: Mapping[str, Any], step_log_dir: Path) -> dict[str, Any]:
+    """`K_hat` of one online run per coded residue: above its own level over the last sixteenth of a pass (the
+    flagship's `estimate_prequential_demand`), above the reserved block's level at the end, and, for disjoint-mask
+    passes, the latter with every pass's code raised by its leak."""
+    run_id, stream = str(rec["run_id"]), rec["stream"]
+    n_steps, steps_per_pass, n_passes = int(stream["n_steps"]), int(stream["steps_per_pass"]), int(stream["n_passes"])
+    if sha256_file(step_log_dir / str(rec["step_log"]["file"])) != rec["step_log"]["sha256"]:
+        raise RuntimeError(f"The step log of {run_id!r} is not the one its receipt records")
+    log = prequential_demand.read_step_log(step_log_dir, run_id)
+    if log.n_steps != n_steps:
+        raise RuntimeError(f"The step log of {run_id!r} holds {log.n_steps} steps, its receipt {n_steps}")
+    window = max(1, steps_per_pass // 16)
+    end = prequential_demand.estimate_prequential_demand(
+        log, rec["evaluations"], first_pass_steps=n_steps, window_steps=(window,), reference_window_steps=window, grid_every_steps=n_steps
+    )["curve"][-1]
+    coded = float(end["seq_doc_coded_tokens_cum"])
+    final = rec["evaluations"][-1]
+    reserved_level = float(final["reserved_block"]["bits_per_residue"])
+    passes = log.steps["sampler_epoch"].astype(np.int64)
+    coded_by_pass = np.bincount(passes, weights=log.steps["seq_doc_coded_tokens"].astype(np.float64), minlength=n_passes)
+    bits_by_pass = np.bincount(passes, weights=log.steps["seq_doc_code_bits"].astype(np.float64), minlength=n_passes)
+    out: dict[str, Any] = {
+        "run_id": run_id,
+        "scale_id": str(rec["scale_id"]),
+        "n_passes": n_passes,
+        "global_batch_sequences": int(rec["learner"]["global_batch_sequences"]),
+        "steps_per_pass": steps_per_pass,
+        "prefix_residues": int(rec["prefix"]["residues"]),
+        "coded_residues": int(coded),
+        "mean_bits_per_coded_residue": float(end["mean_bits_per_coded_token"]),
+        "mean_bits_per_coded_residue_by_pass": [float(b / c) for b, c in zip(bits_by_pass, coded_by_pass)],
+        "level_window_steps": window,
+        "online_level_bits": float(end["online_level_bits_per_coded_token"][str(window)]),
+        "reserved_level_bits": reserved_level,
+        "K_hat_bits_per_coded_residue": {
+            "above_online_level": float(end["K_hat_bits"][str(window)]) / coded,
+            "above_reserved_level": float(end["mean_bits_per_coded_token"]) - reserved_level,
+        },
+        "delta_h_individual_along_stream": [
+            {"pass": int(e["pass"]), "step_in_pass": int(e["step_in_pass"]), "delta_h_individual": float(e["delta_h_individual"])}
+            for e in rec["evaluations"]
+        ],
+    }
+    if n_passes > 1:
+        # Reserved minus not-yet-coded level of each pass's mask group, less the offset between the two samples on
+        # that group, which the first pass measures while both are unseen
+        offset = next(e["sample_offset_bits_by_group"] for e in rec["evaluations"] if "sample_offset_bits_by_group" in e)
+        gaps = [
+            {
+                "pass": int(e["pass"]),
+                "step_in_pass": int(e["step_in_pass"]),
+                "bits_per_residue": float(e["reserved_level_bits"]) - float(e["not_yet_coded_level_bits"]) - float(offset[int(e["pass"])]),
+            }
+            for e in rec["evaluations"]
+            if e["not_yet_coded_level_bits"] is not None
+        ]
+        last = max(g["step_in_pass"] for g in gaps)  # the last evaluation before the pass reaches those sequences
+        leak = np.asarray([g["bits_per_residue"] for g in gaps if g["step_in_pass"] == last])
+        out["leak"] = {
+            "definition": (
+                "reserved minus not-yet-coded level of the pass's mask group at the last evaluation before the pass "
+                "reaches the not-yet-coded sequences, less the same difference on that group in the first pass"
+            ),
+            "at_step_in_pass": last,
+            "bits_per_residue_by_pass": [float(v) for v in leak],
+            "along_passes": gaps,
+            "sample_offset_bits_by_group": [float(v) for v in offset],
+            "unseen_homolog_minus_reserved_level_bits": float(np.mean([
+                float(e["unseen_homolog_level_bits"]) - float(e["reserved_level_bits"]) for e in rec["evaluations"]
+            ])),
+        }
+        out["K_hat_bits_per_coded_residue"]["above_reserved_level_leak_corrected"] = (
+            float(end["mean_bits_per_coded_token"]) + float((leak * coded_by_pass).sum() / coded) - reserved_level
+        )
+    return out
+
+
+def _planted_reference(corpus: Mapping[str, Any], rung_sequences: Sequence[int]) -> dict[str, Any]:
+    """What a learner that is told every sequence's family and predicts with the exact posterior of its profiles
+    pays on the planted corpus: its level on the reserved block after each rung's prefix, the block estimate of
+    those levels, its exact sequence-by-sequence code above them, and the parameter-count value
+    `(M L 19 / 2) log2(sequences per family)`."""
+    data = load_probe_corpus(corpus, None)
+    m_val, length, alpha = int(corpus["m_superfamilies"]), int(corpus["length"]), float(corpus["concentration"])
+    stream = data.stream.tokens_flat.reshape(-1, length)
+    reserved = data.reserved.tokens_flat.reshape(-1, length)
+    positions = np.arange(length)
+
+    def level(counts: np.ndarray) -> float:
+        p = (counts + alpha) / (counts.sum(axis=-1, keepdims=True) + VOCAB_AA * alpha)
+        return float(-np.log2(p[data.reserved_family[:, None], positions[None, :], reserved]).mean())
+
+    counts = np.zeros((m_val, length, VOCAB_AA))
+    seen = np.zeros(m_val)
+    sequential_bits, rows, done = 0.0, [], 0
+    for n_seq in rung_sequences:
+        for i in range(done, int(n_seq)):
+            fam = int(data.stream_family[i])
+            sequential_bits -= float(np.log2((counts[fam, positions, stream[i]] + alpha) / (seen[fam] + VOCAB_AA * alpha)).sum())
+            counts[fam, positions, stream[i]] += 1.0
+            seen[fam] += 1.0
+        done = int(n_seq)
+        rows.append((n_seq * length, level(counts), sequential_bits))
+    n = [float(r[0]) for r in rows]
+    estimate = prequential_demand.estimate_block_prequential_demand(n, [r[1] for r in rows], reference_level=data.unigram_entropy_bits)["curve"]
+    floor = float(-np.log2(data.profiles[data.reserved_family[:, None], positions[None, :], reserved]).mean())
+    return {
+        "learner": "posterior predictive of every family's profiles, given the family of every sequence",
+        "entropy_floor_bits_per_residue": floor,
+        "rungs": [
+            {
+                "prefix_residues": int(tokens),
+                "sequences_per_family": tokens / length / m_val,
+                "level_bits_per_residue": lvl,
+                "K_bits": point["K_hat_bits"],
+                "K_bits_log_interpolated": point["K_hat_bits_log_interpolated"],
+                "K_bits_sequential": bits - tokens * lvl,
+                "parameter_count_value_bits": m_val * length * (VOCAB_AA - 1) / 2.0 * math.log2(max(tokens / length / m_val, 1.0)),
+            }
+            for (tokens, lvl, bits), point in zip(rows, estimate)
+        ],
+    }
+
+
+def _corpus_label(corpus: Mapping[str, Any]) -> str:
+    kind, m_val = corpus["kind"], int(corpus["m_superfamilies"])
+    return {
+        CORPUS_NATURAL: f"natural, M = {m_val}",
+        CORPUS_RANDOM_UNIGRAM: f"random pool with the lengths and residue frequencies of M = {m_val}",
+        CORPUS_PLANTED_FAMILIES: f"{m_val} planted families",
+    }[kind]
+
+
+def _log_slope(x: Sequence[float], y: Sequence[float]) -> float | None:
+    """Least-squares slope of ln y on ln x; `None` without two positive points."""
+    pairs = [(math.log(a), math.log(b)) for a, b in zip(x, y) if a > 0.0 and b > 0.0]
+    if len(pairs) < 2 or len(pairs) != len(x):
+        return None
+    return float(np.polyfit([p[0] for p in pairs], [p[1] for p in pairs], 1)[0])
+
+
+def analyze_prequential_suite(
+    suite_dir: Path | str,
+    output_json: Path | str,
+    *,
+    frozen_demand_json: Path | str | None = None,
+    m_full: Sequence[float] = (),
+) -> dict[str, Any]:
+    """Read the suite from whatever finished runs `suite_dir` holds (`runs/`, `step_logs/`).
+
+    Per corpus: the block ladder of every learner that was run from the smallest rung, the ladder of the best
+    calibrated learner per rung, and every online run. Then the three controls where their corpora are present
+    (the random pool, the planted families against the reference learner, the natural control across learners),
+    and for natural corpora with a whole-stream rung the estimate against M: `K_hat` at the top, how much the last
+    doubling of the data added, the demand laws of the single-pass analysis fitted on the calibration tiers with
+    their predictions at the check tiers and at each `m_full`, and the estimate at equal data per superfamily.
+    Across M every rung uses the learners run on all of those tiers. A measurement without a verdict; the demand
+    predictions are read for the tier roles and the published exponent only.
+    """
+    demand_path = Path(frozen_demand_json) if frozen_demand_json is not None else CODE_ROOT / FROZEN_DEMAND_REL_PATH
+    demand = _require_schema(json.loads(demand_path.read_text(encoding="utf-8")), demand_path, FROZEN_DEMAND_PREDICTION_SCHEMA)
+    fit_m = [int(m) for m in demand["calibration_m_tiers"]]
+    check_m = [int(m) for m in demand["blind_design"]["m_tiers"]]
+    published_alpha = float(demand["published_prior"]["alpha"])
+
+    root = Path(suite_dir).resolve()
+    receipts = [
+        _require_schema(json.loads(path.read_text(encoding="utf-8")), path, PREQUENTIAL_SUITE_RUN_SCHEMA)
+        for path in sorted((root / "runs").glob("*.json"))
+    ]
+    if not receipts:
+        raise RuntimeError(f"No suite receipts in {root / 'runs'}")
+    by_corpus: dict[str, list[dict[str, Any]]] = {}
+    for rec in receipts:
+        by_corpus.setdefault(json.dumps(rec["run"]["corpus"], sort_keys=True), []).append(rec)
+
+    corpora: list[dict[str, Any]] = []
+    reading: list[str] = []
+    natural: dict[int, list[dict[str, Any]]] = {}
+    for key in sorted(by_corpus, key=lambda k: (json.loads(k)["kind"], json.loads(k)["m_superfamilies"])):
+        corpus, runs = json.loads(key), by_corpus[key]
+        h_ref = float(runs[0]["unigram_entropy_bits"])
+        block = [r for r in runs if r["run"]["estimator"] == ESTIMATOR_BLOCK]
+        online = [_online_reading(r, probe_step_log_dir(root)) for r in runs if r["run"]["estimator"] == ESTIMATOR_ONLINE]
+        smallest = min((int(r["prefix"]["residues"]) for r in block), default=None)
+        ladders = {}
+        for learner in sorted({_variant(r["run"]) for r in block}):
+            rungs = _best_rungs(block, {learner})
+            if len(rungs) >= 2 and int(rungs[0]["prefix"]["residues"]) == smallest:
+                ladders[learner] = _block_ladder(rungs, h_ref)
+        best = _block_ladder(_best_rungs(block), h_ref) if len({int(r["prefix"]["residues"]) for r in block}) >= 2 else None
+        entry: dict[str, Any] = {
+            "corpus": corpus,
+            "label": _corpus_label(corpus),
+            "reference_level_bits_per_residue": h_ref,
+            "stream_residues": int(runs[0]["prefix"]["stream_residues"]),
+            "reserved_residues": int(runs[0]["prefix"]["reserved_residues"]),
+            "block": {"best_calibrated": best, "by_learner": ladders},
+            "block_runs": sorted(
+                (
+                    {
+                        "run_id": r["run_id"],
+                        "learner": _variant(r["run"]),
+                        "prefix_residues": int(r["prefix"]["residues"]),
+                        "selected_L_H": float(r["selected"]["L_H"]),
+                        "reserved_level_bits": float(r["scores_at_selected"]["reserved"]["bits_per_residue"]),
+                        "bottomed_out": bool(r["horizon"]["bottomed_out"]),
+                    }
+                    for r in block
+                ),
+                key=lambda row: (row["prefix_residues"], row["learner"]),
+            ),
+            "online": sorted(online, key=lambda o: (o["prefix_residues"], o["n_passes"], -o["global_batch_sequences"])),
+        }
+        if corpus["kind"] == CORPUS_PLANTED_FAMILIES and best is not None:
+            entry["reference_learner"] = _planted_reference(corpus, [row["prefix_sequences"] for row in best])
+        if corpus["kind"] == CORPUS_NATURAL:
+            natural[int(corpus["m_superfamilies"])] = block
+        corpora.append(entry)
+
+        if best is not None:
+            top = best[-1]
+            line = (
+                f"{entry['label']}: block estimate at {top['prefix_residues']:,} residues K_reuse = {top['K_reuse_bits']:.4g} bits "
+                f"({top['K_reuse_bits_per_residue']:.4f} per residue; {top['K_reuse_bits_log_interpolated']:.4g} log-interpolated; "
+                f"{top['K_reuse_bits_next_block_code']:.4g} with the literal next blocks), K_shared = {top['K_shared_bits']:.4g}, "
+                f"K_family = {top['K_family_bits']:.4g}, K_individual = {top['K_individual_bits']:.4g}; the last weights' training "
+                f"loss would read {top['training_loss_reading_bits']:.4g} bits."
+            )
+            if not all(row["bottomed_out"] for row in best):
+                line += f" {sum(not row['bottomed_out'] for row in best)} of {len(best)} rungs had not bottomed out at their horizon."
+            reading.append(line)
+            if "reference_learner" in entry:
+                ref = entry["reference_learner"]["rungs"][-1]
+                reading.append(
+                    f"{entry['label']}: the reference learner's block estimate is {ref['K_bits']:.4g} bits "
+                    f"({ref['K_bits_sequential']:.4g} coded sequence by sequence; parameter-count value "
+                    f"{ref['parameter_count_value_bits']:.4g}), so the model's is {top['K_reuse_bits'] / ref['K_bits']:.2f} of it."
+                )
+        for o in entry["online"]:
+            k = o["K_hat_bits_per_coded_residue"]
+            line = (
+                f"{entry['label']}: online, {o['n_passes']} pass(es) at a global batch of {o['global_batch_sequences']} over "
+                f"{o['prefix_residues']:,} residues ({o['steps_per_pass']} steps per pass): {k['above_online_level']:.4f} bits per "
+                f"coded residue above its own final level, {k['above_reserved_level']:.4f} above the reserved level"
+            )
+            if "leak" in o:
+                line += (
+                    f", {k['above_reserved_level_leak_corrected']:.4f} with the leak added (leak per pass "
+                    + ", ".join(f"{v:+.4f}" for v in o["leak"]["bits_per_residue_by_pass"][1:])
+                    + " bits per residue)"
+                )
+            reading.append(line + ".")
+
+    # Against M: natural corpora with a rung on the whole stream, every rung from the learners run on all of them
+    whole = {m: block for m, block in natural.items() if any(r["run"]["prefix_residues"] is None for r in block)}
+    across_m = None
+    if whole:
+        m_tiers = sorted(whole)
+        common = set.intersection(*(
+            {(r["run"]["prefix_residues"], _variant(r["run"])) for r in block} for block in whole.values()
+        ))
+        ladder_by_m = {}
+        for m in m_tiers:
+            rungs = [r for r in whole[m] if (r["run"]["prefix_residues"], _variant(r["run"])) in common]
+            h_ref = float(rungs[0]["unigram_entropy_bits"])
+            ladder_by_m[m] = _block_ladder(_best_rungs(rungs), h_ref)
+        tops = {m: ladder_by_m[m][-1] for m in m_tiers}
+        quantities = ("K_reuse_bits", "K_reuse_bits_log_interpolated", "K_shared_bits", "K_family_bits")
+        fits = {
+            name: _demand_law_fits(
+                m_tiers, np.asarray([tops[m][name] for m in m_tiers]), None, fit_m=fit_m, check_m=check_m, m_full=m_full, published_alpha=published_alpha
+            )
+            for name in quantities
+        }
+        # Equal data per superfamily: the most data per superfamily at which every tier has a rung
+        diagonal: dict[int, dict[str, Any]] = {}
+        per_family = None
+        for candidate in sorted({row["prefix_residues"] / m_tiers[-1] for row in ladder_by_m[m_tiers[-1]]}, reverse=True):
+            rows = {m: next((r for r in ladder_by_m[m] if math.isclose(r["prefix_residues"] / m, candidate, rel_tol=0.02)), None) for m in m_tiers}
+            if len(m_tiers) >= 2 and all(row is not None for row in rows.values()):
+                diagonal, per_family = rows, float(candidate)
+                break
+        on_diagonal = sorted(diagonal)
+        across_m = {
+            "m_tiers": m_tiers,
+            "learners_common_to_every_tier": sorted({learner for _, learner in common}),
+            "at_whole_stream": {
+                str(m): {
+                    **{name: tops[m][name] for name in (*quantities, "K_reuse_bits_per_residue", "K_individual_bits", "prefix_residues", "bottomed_out")},
+                    "reserved_level_bits_per_residue": tops[m]["level_bits_per_residue"]["reserved"],
+                    "growth_over_last_rung": ladder_by_m[m][-1]["K_reuse_bits"] / ladder_by_m[m][-2]["K_reuse_bits"] - 1.0,
+                    "data_ratio_of_last_rung": ladder_by_m[m][-1]["prefix_residues"] / ladder_by_m[m][-2]["prefix_residues"],
+                    "K_reuse_bits_by_prefix_residues": {str(r["prefix_residues"]): r["K_reuse_bits"] for r in ladder_by_m[m]},
+                }
+                for m in m_tiers
+            },
+            "exponent_in_m_at_whole_stream": {name: _log_slope(m_tiers, [tops[m][name] for m in m_tiers]) for name in quantities},
+            "fit_m_tiers": fit_m,
+            "check_m_tiers": check_m,
+            "published_alpha": published_alpha,
+            "fits": fits,
+            "at_fixed_residues_per_superfamily": {
+                "residues_per_superfamily": per_family,
+                "by_m": {str(m): {name: diagonal[m][name] for name in (*quantities, "prefix_residues", "K_reuse_bits_per_residue")} for m in on_diagonal},
+                "exponent_in_m": {name: _log_slope(on_diagonal, [diagonal[m][name] for m in on_diagonal]) for name in quantities},
+                "exponent_in_m_reads": "0 for a demand that does not depend on M, 1 for independent families, the published alpha for the law's family term",
+            } if diagonal else None,
+        }
+        reading.append(
+            "Against M at the whole stream, K_reuse = "
+            + ", ".join(f"{tops[m]['K_reuse_bits']:.4g} (M={m}, last rung added {across_m['at_whole_stream'][str(m)]['growth_over_last_rung']:+.0%})" for m in m_tiers)
+            + " bits. There the data per superfamily falls as 1/M."
+        )
+        if diagonal:
+            fixed = across_m["at_fixed_residues_per_superfamily"]
+            low, high = on_diagonal[0], on_diagonal[-1]
+
+            def over_m(name: str) -> str:
+                slope = fixed["exponent_in_m"][name]
+                ratio = diagonal[high][name] / diagonal[low][name]
+                return f"{ratio:.3g} times ({'no exponent: a non-positive value' if slope is None else f'exponent {slope:+.2f}'})"
+
+            reading.append(
+                f"At equal data per superfamily ({per_family:,.0f} residues each), from M = {low} to M = {high} K_family changes "
+                f"{over_m('K_family_bits')} and K_reuse {over_m('K_reuse_bits')}. The law's family term A M^alpha with the published "
+                f"alpha = {published_alpha:.3f} would grow {(high / low) ** published_alpha:.3g} times, independent families "
+                f"{high / low:.3g} times, and a demand that does not depend on M would not change. One seed, so no interval."
+            )
+        exact = fits["K_reuse_bits"]["three_parameter"] if fits["K_reuse_bits"] is not None else None
+        if exact is not None and exact["alpha"] is not None:
+            reading.append(
+                f"K_shared + A M^alpha through M = {fit_m}: alpha = {exact['alpha']:.3f} (published {published_alpha:.3f}), "
+                f"K_shared = {exact['K_shared_bits']:.4g}, A = {exact['A_bits']:.4g}; "
+                + "; ".join(
+                    f"M={m}: predicted {row['predicted_bits']:.4g}" + (f", measured {row['measured_bits']:.4g}" if "measured_bits" in row else "")
+                    for m, row in exact["check"].items()
+                )
+                + "".join(f"; M={m}: {row['predicted_bits']:.4g}" for m, row in exact["at_m_full"].items())
+                + ". One seed: the law has no degree of freedom left and no interval."
+            )
+    reading.append(SUITE_MEASUREMENT_NOTE)
+
+    payload: dict[str, Any] = {
+        "schema": PREQUENTIAL_SUITE_ANALYSIS_SCHEMA,
+        "analyzed_at_utc": _now_utc(),
+        "analyzed_at_git_commit": resolve_git_head_commit(CODE_ROOT),
+        "estimators": SUITE_ESTIMATORS,
+        "block_estimator": "infosd.panmodal_arena.prequential_demand.estimate_block_prequential_demand",
+        "online_estimator": "infosd.panmodal_arena.prequential_demand.estimate_prequential_demand",
+        "calibration_guardrail_bits_on_natural_corpora": ONLINE_DELTA_CAL_GUARDRAIL,
+        "n_runs": len(receipts),
+        "corpora": corpora,
+        "across_m": across_m,
+        "reading": reading,
+    }
+    atomic_write_canonical_infosd_json(Path(output_json).resolve(), payload)
+    return payload
+
+
+__all__ = [
+    "ALL_MASK_GROUPS",
+    "CORPUS_NATURAL",
+    "CORPUS_PLANTED_FAMILIES",
+    "CORPUS_RANDOM_UNIGRAM",
+    "ESTIMATOR_BLOCK",
+    "ESTIMATOR_ONLINE",
+    "PREQUENTIAL_SUITE_ANALYSIS_SCHEMA",
+    "PREQUENTIAL_SUITE_QUEUE_SCHEMA",
+    "PREQUENTIAL_SUITE_RUN_SCHEMA",
+    "PROBE_BLOCK_HORIZON_EPOCHS",
+    "PROBE_MASK_GROUPS",
+    "PROBE_PILOT_M",
+    "PrequentialRun",
+    "ProbeCorpus",
+    "analyze_prequential_suite",
+    "build_prequential_suite_queue",
+    "execute_block_rung",
+    "execute_online_run",
+    "load_probe_corpus",
+    "mask_group_ids",
+    "probe_ladder",
+    "run_prequential_suite_worker",
+    "score_mask_groups",
+    "stream_prefix",
+]

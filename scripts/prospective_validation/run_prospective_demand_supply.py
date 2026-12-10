@@ -31,6 +31,18 @@ Subcommands (legacy `build-exp1-bundles` / `queue-exp1-stage1` aliases remain ac
                                             dependence on M, the demand laws fitted on the calibration tiers and
                                             their predictions at the check tiers and at --m-full; no verdict)
 
+  Prequential Estimator Suite (the single pass beside one pass per disjoint mask group and a block ladder of
+  prefixes trained to their calibrated optimum; validated on a random pool and on planted families; no gate):
+    - queue-prequential-estimator-suite       (--stage controls: small corpora, minutes per run;
+                                               --stage application: the ladder on every M tier of the design)
+    - run-prequential-estimator-suite-worker  (torchrun DDP at the design's world size; a receipt per run under
+                                               runs/, a step log per online run under step_logs/; a run restarts
+                                               from step 0 if interrupted)
+    - analyze-prequential-estimator-suite     (per corpus the block ladder and every online run, the planted
+                                               families against their reference learner, and against M the
+                                               estimate at the whole stream and at equal data per superfamily
+                                               with the fitted demand laws; one seed, no interval, no verdict)
+
   Shared Multi-GPU DDP / Spot-Safe Worker:
     - run-worker --allow-phase {calibration,blind,measurement,...}
       (blind specs verify that the frozen file shipped under --repo-root hashes to the queue's SHA-256; no Git needed;
@@ -84,6 +96,13 @@ from src.infosd.prospective_validation.prequential_demand_probe import (  # noqa
     analyze_prequential_demand_probe,
     build_probe_queue,
     run_probe_worker_queue,
+)
+from src.infosd.prospective_validation.prequential_estimator_suite import (  # noqa: E402
+    PROBE_BLOCK_HORIZON_EPOCHS,
+    PROBE_PILOT_M,
+    analyze_prequential_suite,
+    build_prequential_suite_queue,
+    run_prequential_suite_worker,
 )
 from src.infosd.supply_demand.training import PREEMPT_EXIT_CODE  # noqa: E402
 
@@ -449,6 +468,53 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_pa.add_argument("--n-bootstrap", type=int, default=DEFAULT_BOOTSTRAP_DRAWS)
     p_pa.add_argument("--seed", type=int, default=DEFAULT_BOOTSTRAP_SEED, help="Bootstrap RNG seed.")
 
+    # Prequential estimator suite (controls and application; no frozen file)
+    p_sq = sub.add_parser(
+        "queue-prequential-estimator-suite",
+        help="Queue the controls or the application of the prequential estimators beside the single pass.",
+    )
+    p_sq.add_argument("--queue-json", type=Path, required=True)
+    p_sq.add_argument("--stage", choices=("controls", "application"), required=True)
+    p_sq.add_argument("--frozen-demand-json", type=Path, default=None, help="Source of the demand design (read only).")
+    p_sq.add_argument(
+        "--large-size-m",
+        type=int,
+        nargs="*",
+        default=[PROBE_PILOT_M],
+        help="Application: M tiers whose top two rungs also train the largest size.",
+    )
+    p_sq.add_argument(
+        "--horizon-epochs",
+        type=int,
+        default=PROBE_BLOCK_HORIZON_EPOCHS,
+        help="Cap on a block rung's training, in epochs of its prefix; another value queues the rungs under their own ids.",
+    )
+
+    p_sw = sub.add_parser(
+        "run-prequential-estimator-suite-worker",
+        help="Execute queued suite runs under torchrun DDP, writing a receipt per run and a step log per online run.",
+    )
+    p_sw.add_argument("--queue-json", type=Path, required=True)
+    p_sw.add_argument("--out-dir", type=Path, required=True)
+    p_sw.add_argument("--bundle-dir", type=Path, default=None, help="Fixed-D bundle; needed unless every corpus is planted.")
+    p_sw.add_argument("--max-runs", type=int, default=None)
+    p_sw.add_argument("--device", type=str, default=None)
+
+    p_sa = sub.add_parser(
+        "analyze-prequential-estimator-suite",
+        help="Read the estimators from the finished suite runs: block ladders, online runs, controls and K_hat against M.",
+    )
+    p_sa.add_argument("--suite-dir", type=Path, required=True, help="Worker output directory (runs/ and step_logs/).")
+    p_sa.add_argument("--output-json", type=Path, required=True)
+    p_sa.add_argument("--frozen-demand-json", type=Path, default=None, help="Source of the tier roles and the published exponent.")
+    p_sa.add_argument(
+        "--m-full",
+        type=float,
+        action="append",
+        default=[],
+        help="Superfamily count to extrapolate the fitted laws to, at the suite's corpus size (repeatable).",
+    )
+
     # 11. run-worker
     p_wk = sub.add_parser(
         "run-worker",
@@ -698,6 +764,34 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if cmd == "run-prequential-demand-probe-worker":
             res = run_probe_worker_queue(
+                args.queue_json,
+                args.out_dir,
+                bundle_dir=args.bundle_dir,
+                max_runs=args.max_runs,
+                device=args.device,
+            )
+            if not (dist.is_available() and dist.is_initialized() and dist.get_rank() != 0):
+                print(json.dumps(res, indent=2))
+            return 0
+
+        if cmd == "queue-prequential-estimator-suite":
+            res = build_prequential_suite_queue(
+                args.queue_json,
+                stage=args.stage,
+                frozen_demand_json=args.frozen_demand_json,
+                large_size_m_tiers=args.large_size_m,
+                horizon_epochs=args.horizon_epochs,
+            )
+            print(json.dumps({**{key: val for key, val in res.items() if key != "runs"}, "run_ids": [r["run_spec"]["run_id"] for r in res["runs"]]}, indent=2))
+            return 0
+
+        if cmd == "analyze-prequential-estimator-suite":
+            res = analyze_prequential_suite(args.suite_dir, args.output_json, frozen_demand_json=args.frozen_demand_json, m_full=args.m_full)
+            print(json.dumps({"n_runs": res["n_runs"], "reading": res["reading"]}, indent=2))
+            return 0
+
+        if cmd == "run-prequential-estimator-suite-worker":
+            res = run_prequential_suite_worker(
                 args.queue_json,
                 args.out_dir,
                 bundle_dir=args.bundle_dir,
