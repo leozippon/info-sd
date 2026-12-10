@@ -26,6 +26,7 @@ from scripts.prospective_validation.run_3d_diversity_intervention import (
 )
 from src.infosd.panmodal_arena.dual_track_index import IndexedPanModalDataset
 from src.infosd.panmodal_arena.megacorpus import (
+    EXPERIMENTAL_PLDDT_PROVENANCE,
     StreamingCandidate3D,
     Struct3DMegacorpusShard,
     decode_tokens_u8,
@@ -156,7 +157,8 @@ def _build_micro_zero_leakage_megacorpus(root: Path, *, seed: int = 20261209) ->
         forbid_root_overlay=False,
     )
 
-    # 2. 3D shard: family 1 holds 190 chains, families 2..333 are singletons; one shared length law (38..56)
+    # 2. Experimental 3D shard (no confidence): family 1 holds 190 chains, families 2..333 are singletons; one shared
+    # length law (38..56)
     fam_schedule = [1] * 190 + list(range(2, 334))
     chains_3d: list[tuple[StreamingCandidate3D, np.ndarray]] = []
     for idx, fid in enumerate(fam_schedule):
@@ -172,8 +174,8 @@ def _build_micro_zero_leakage_megacorpus(root: Path, *, seed: int = 20261209) ->
             tokens_u8=toks,
             coords_ncaco=_make_physical_hairpin_ncaco(ln, fold_seed=fid * 100 + idx),
             coord_mask=np.ones(ln, dtype=np.bool_),
-            plddt=np.full(ln, 91.5, dtype=np.float32),
-            mean_plddt=91.5,
+            plddt=np.full(ln, np.nan, dtype=np.float32),
+            mean_plddt=float("nan"),
             family_str=f"CATH:1.10.{fid}.10",
             family_id_u32=fid,
             seq_sha256_b32=seq_sha256_bytes32(seq_str),
@@ -185,6 +187,7 @@ def _build_micro_zero_leakage_megacorpus(root: Path, *, seed: int = 20261209) ->
         chains_3d,
         shard_id="struct3d_0000",
         decontamination_shields=shields,
+        plddt_provenance=EXPERIMENTAL_PLDDT_PROVENANCE,
         min_free_gib=0.01,
         forbid_root_overlay=False,
     )
@@ -419,6 +422,9 @@ def test_prepare_structure_diversity_arms_matched_selection_and_shared_geometry(
         assert 1.0 <= fam["effective_n_families"] <= rec["n_distinct_3d_families"] + 1e-9
         geo = rec["geometry_pipeline"]
         assert sum(geo["branch_counts"].values()) == rec["n_3d_chains"] == _shard(aid).n_chains
+        # Experimental donors carry no confidence into the arms: the kind is explicit and every pLDDT is null
+        assert _shard(aid).structure_kind == "experimental" and _shard(aid).manifest["mean_plddt_avg"] is None
+        assert bool(np.isnan(np.asarray(_shard(aid).mean_plddt, dtype=np.float32)).all())
         assert geo["fraction_valid_physical_geometry"] == 1.0
         if aid in matched:
             assert rec["n_3d_chains"] == MICRO_MATCHED_CHAINS

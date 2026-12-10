@@ -34,6 +34,7 @@ from .megacorpus import (
     decode_tokens_u8,
     pack_panmodal_items_ffd,
     seq_sha256_bytes32,
+    struct3d_structure_kind,
 )
 from .spec import PAD_AA_ID
 
@@ -811,6 +812,21 @@ def _index_sequence_shards_stream(
     return entries, sample_offsets, token_offsets
 
 
+def _structure_confidence_filter(min_plddt: float | None, null_confidence: str | None) -> dict[str, Any]:
+    """Index-time pLDDT threshold for predicted chains, recorded in the index.
+
+    Experimental chains carry no confidence and are never filtered. A threshold must state whether predicted chains
+    with a null confidence are kept or dropped; without a threshold every chain is kept.
+    """
+    if min_plddt is None:
+        if null_confidence is not None:
+            raise ValueError("null_confidence is only meaningful together with min_plddt")
+        return {"min_plddt": None, "null_confidence": "keep", "applies_to": "predicted"}
+    if null_confidence not in ("keep", "drop"):
+        raise ValueError(f"min_plddt={min_plddt} needs null_confidence='keep' or 'drop', got {null_confidence!r}")
+    return {"min_plddt": float(min_plddt), "null_confidence": null_confidence, "applies_to": "predicted"}
+
+
 def _index_struct3d_shards_stream(
     shard_specs: Sequence[tuple[Path, str, str, dict[str, Any], str]],
     *,
@@ -823,7 +839,9 @@ def _index_struct3d_shards_stream(
     index_base_dir: Path | None,
     dedup_log: dict[str, Any],
     shield_drops: Mapping[str, Sequence[int]] | None = None,
+    confidence_filter: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[int], list[int]]:
+    conf_filter = confidence_filter or _structure_confidence_filter(None, None)
     entries: list[dict[str, Any]] = []
     sample_offsets: list[int] = [0]
     residue_offsets: list[int] = [0]
@@ -856,10 +874,23 @@ def _index_struct3d_shards_stream(
         )
 
         shield_set = {int(i) for i in (shield_drops or {}).get(shard_id, ())}
+        kind = struct3d_structure_kind(doc)
+        conf_null = np.ones(n_raw, dtype=bool)
+        conf_set: set[int] = set()
+        if kind == "predicted":
+            plddt = np.memmap(
+                s_dir / str(files_map["mean_plddt"]["file"]), dtype=np.float16, mode="r", shape=(n_raw,)
+            ).astype(np.float32)
+            conf_null = np.isnan(plddt)
+            if conf_filter["min_plddt"] is not None:
+                below = ~conf_null & (plddt < float(conf_filter["min_plddt"]))
+                conf_bad = below | conf_null if conf_filter["null_confidence"] == "drop" else below
+                conf_set = {int(i) for i in np.flatnonzero(conf_bad)} - shield_set
         dropped: list[int] = []
         active_residues = 0
+        n_null_active = 0
         for loc_i in range(n_raw):
-            if loc_i in shield_set:
+            if loc_i in shield_set or loc_i in conf_set:
                 dropped.append(loc_i)
                 continue
             if deduplicate_struct3d:
@@ -869,13 +900,15 @@ def _index_struct3d_shards_stream(
                     continue
                 seen_3d_b32.add(digest)
             active_residues += int(offs[loc_i + 1] - offs[loc_i])
-        n_dedup = len(dropped) - len(shield_set)
+            n_null_active += int(conf_null[loc_i])
+        n_dedup = len(dropped) - len(shield_set) - len(conf_set)
 
         n_active = n_raw - len(dropped)
         dedup_log["n_duplicate_struct3d_dropped"] += n_dedup
         dedup_log["n_shield_delta_struct3d_dropped"] = dedup_log.get("n_shield_delta_struct3d_dropped", 0) + len(
             shield_set
         )
+        dedup_log["n_confidence_struct3d_dropped"] = dedup_log.get("n_confidence_struct3d_dropped", 0) + len(conf_set)
         if n_active <= 0:
             dedup_log["fully_redundant_struct3d_shard_ids"].append(shard_id)
             continue
@@ -902,7 +935,10 @@ def _index_struct3d_shards_stream(
                 "corpus_track": corpus_track,
                 "source_tag": str(doc.get("source_tag", "")),
                 "is_ca_reconstructed": bool(doc.get("is_ca_reconstructed", False)),
-                "mean_plddt_avg": float(doc.get("mean_plddt_avg", 0.0)),
+                "structure_kind": kind,
+                "mean_plddt_avg": doc.get("mean_plddt_avg") if kind == "predicted" else None,
+                "n_chains_confidence_null_active": n_null_active,
+                "n_chains_dropped_confidence": len(conf_set),
                 "manifest_sha256": m_sha,
                 "n_chains_raw": n_raw,
                 "n_chains_active": n_active,
@@ -934,6 +970,7 @@ def _assemble_index_payload(
     dedup_log: dict[str, Any],
     verify_binary_sha256: bool,
     shield_certification: Mapping[str, Any] | None = None,
+    structure_confidence_filter: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     base_seq_toks = sum(int(e["total_tokens_active"]) for e in seq_entries if e["origin_track"] == ORIGIN_TRACK_A_BASE)
     comp_seq_toks = sum(
@@ -988,8 +1025,10 @@ def _assemble_index_payload(
                 "n_shards": 0,
                 "n_chains_raw": 0,
                 "n_chains_dropped_shield_delta": 0,
+                "n_chains_dropped_confidence": 0,
                 "n_chains_dropped_dedup": 0,
                 "n_chains_active": 0,
+                "n_chains_confidence_null_active": 0,
                 "total_residues_active": 0,
                 "origin_tracks": set(),
             },
@@ -997,8 +1036,10 @@ def _assemble_index_payload(
         rec["n_shards"] += 1
         rec["n_chains_raw"] += int(e["n_chains_raw"])
         rec["n_chains_dropped_shield_delta"] += int(e.get("n_chains_dropped_shield_delta", 0))
+        rec["n_chains_dropped_confidence"] += int(e.get("n_chains_dropped_confidence", 0))
         rec["n_chains_dropped_dedup"] += int(e["n_chains_dropped_dedup"])
         rec["n_chains_active"] += int(e["n_chains_active"])
+        rec["n_chains_confidence_null_active"] += int(e.get("n_chains_confidence_null_active", 0))
         rec["total_residues_active"] += int(e["total_residues_active"])
         rec["origin_tracks"].add(str(e["origin_track"]))
     for rec in s3d_by_tag.values():
@@ -1042,6 +1083,7 @@ def _assemble_index_payload(
         },
         "deduplication_summary": dedup_log,
         "shield_certification": dict(shield_certification) if shield_certification is not None else None,
+        "structure_confidence_filter": dict(structure_confidence_filter or _structure_confidence_filter(None, None)),
         "seq_shards": seq_entries,
         "struct3d_shards": s3d_entries,
     }
@@ -1142,6 +1184,8 @@ def build_track_a_zero_leakage_index(
     exclude_source_tags: Sequence[str] | None = None,
     delta_receipts_root: Path | str | None = None,
     certify_delta_layer1_only: bool = False,
+    min_plddt: float | None = None,
+    null_confidence: str | None = None,
 ) -> dict[str, Any]:
     """Build Track A (`track_a_zero_leakage`) zero-copy Stage-3 index over `seq_shards/` + `struct3d_shards/`.
 
@@ -1153,6 +1197,7 @@ def build_track_a_zero_leakage_index(
     if _path_looks_like_open_complement(root):
         raise RuntimeError(f"Track A megacorpus_root cannot be an open-complement directory: {root}")
 
+    conf_filter = _structure_confidence_filter(min_plddt, null_confidence)
     lineage = load_shield_lineage(Path(shield_dir)) if shield_dir is not None else None
     receipts_root = Path(delta_receipts_root) if delta_receipts_root is not None else root / SHIELD_DELTA_RECEIPTS_DIRNAME
     cert = _new_shield_certification(lineage)
@@ -1220,6 +1265,7 @@ def build_track_a_zero_leakage_index(
         index_base_dir=index_base_dir,
         dedup_log=dedup_log,
         shield_drops=shield_drops,
+        confidence_filter=conf_filter,
     )
 
     if require_nonempty and not seq_entries and not s3d_entries:
@@ -1237,6 +1283,7 @@ def build_track_a_zero_leakage_index(
         dedup_log=dedup_log,
         verify_binary_sha256=verify_binary_sha256,
         shield_certification=cert,
+        structure_confidence_filter=conf_filter,
     )
     if out_p is not None:
         write_json_with_sha256(out_p, payload)
@@ -1256,6 +1303,8 @@ def build_track_b_open_comparable_index(
     require_nonempty: bool = False,
     include_source_tags: Sequence[str] | None = None,
     exclude_source_tags: Sequence[str] | None = None,
+    min_plddt: float | None = None,
+    null_confidence: str | None = None,
 ) -> dict[str, Any]:
     """Build Track B (`track_b_open_comparable`) zero-copy union index (`Track A base + open complement`).
 
@@ -1272,6 +1321,7 @@ def build_track_b_open_comparable_index(
             f"Track B require_nonempty_complement=True, but {comp_root} has 0 complement sequence or 3D shards"
         )
 
+    conf_filter = _structure_confidence_filter(min_plddt, null_confidence)
     lineage = load_shield_lineage(Path(shield_dir)) if shield_dir is not None else None
     cert = _new_shield_certification(lineage)
     shield_drops: dict[str, list[int]] = {}
@@ -1346,6 +1396,7 @@ def build_track_b_open_comparable_index(
         index_base_dir=index_base_dir,
         dedup_log=dedup_log,
         shield_drops=shield_drops,
+        confidence_filter=conf_filter,
     )
 
     if require_nonempty and not seq_entries and not s3d_entries:
@@ -1363,6 +1414,7 @@ def build_track_b_open_comparable_index(
         dedup_log=dedup_log,
         verify_binary_sha256=verify_binary_sha256,
         shield_certification=cert,
+        structure_confidence_filter=conf_filter,
     )
     if out_p is not None:
         write_json_with_sha256(out_p, payload)

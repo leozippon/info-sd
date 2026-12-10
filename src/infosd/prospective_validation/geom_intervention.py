@@ -82,6 +82,7 @@ from ..panmodal_arena.evaluation import (
     unwrap_arena_model,
 )
 from ..panmodal_arena.megacorpus import (
+    EXPERIMENTAL_PLDDT_PROVENANCE,
     SequenceMegacorpusShard,
     StratifiedPanModalMegacorpusSampler,
     StreamingCandidate3D,
@@ -666,6 +667,7 @@ class _Chain3DRecord:
     length: int
     annotated_family_id: int
     effective_family_id: int
+    structure_kind: str  # `experimental` chains have no confidence: their mean_plddt is NaN (null)
     mean_plddt: float
     seq_sha256_b32: bytes
 
@@ -918,7 +920,8 @@ def _build_arm_dual_track_index_doc(
                     "corpus_track": CORPUS_TRACK_ZERO_LEAKAGE,
                     "source_tag": str(s3d_manifest.get("source_tag", "zero_leakage_3d")),
                     "is_ca_reconstructed": bool(s3d_manifest.get("is_ca_reconstructed", False)),
-                    "mean_plddt_avg": float(s3d_manifest.get("mean_plddt_avg", 90.0)),
+                    "structure_kind": str(s3d_manifest["structure_kind"]),
+                    "mean_plddt_avg": s3d_manifest["mean_plddt_avg"],
                     "manifest_sha256": s3d_manifest_sha256,
                     "n_chains_raw": n_3d,
                     "n_chains_active": n_3d,
@@ -1055,7 +1058,8 @@ def _synthesize_zero_leakage_eval_bundle(
                     "length": len(seq_str),
                     "cath_superfamily": cath_h,
                     "cath_topology": cath_t,
-                    "mean_plddt": float(sh3.mean_plddt[loc_i]),
+                    "structure_kind": sh3.structure_kind,
+                    "mean_plddt": float(sh3.mean_plddt[loc_i]) if np.isfinite(sh3.mean_plddt[loc_i]) else None,
                 }
             )
 
@@ -1387,6 +1391,7 @@ def prepare_structure_diversity_arms(
                     length=ln,
                     annotated_family_id=fid,
                     effective_family_id=eff_fid,
+                    structure_kind=sh3.structure_kind,
                     mean_plddt=float(plddts[loc_i]),
                     seq_sha256_b32=b32,
                 )
@@ -1529,12 +1534,15 @@ def prepare_structure_diversity_arms(
         if tgt_idx is not None and donor_idx is not None:
             source_kind = "shuffled_derangement_3d" if pairing_mode == "shuffled_derangement" else "paired_3d"
             arm_chains, geometry = _materialize_arm_chains(arm_id, tgt_idx, donor_idx, source_kind)
+            # Arm chains carry their donor's confidence: null throughout when every donor is experimental
+            all_experimental = all(cand_3d[int(i)].structure_kind == "experimental" for i in donor_idx.tolist())
             s3d_dir = out_root / "arm_struct3d_shards" / arm_id / "struct3d_0000"
             s3d_man = write_struct3d_megacorpus_shard(
                 s3d_dir,
                 arm_chains,
                 shard_id=f"{arm_id}_struct3d",
                 source_tag=f"structure_diversity_{pairing_mode}",
+                plddt_provenance=EXPERIMENTAL_PLDDT_PROVENANCE if all_experimental else None,
                 decontamination_shields=parent_3d_shields,
                 min_free_gib=min_free_gib,
                 forbid_root_overlay=forbid_root_overlay,
@@ -2758,25 +2766,16 @@ def compute_structure_diversity_arm_step_loss(
                 and aux_act_3d is not None
             ):
                 aux_scale = (float(lr_scale) ** 2) if (in_cooldown and float(lr_scale) < 0.999) else 1.0
-                if aux_h_mid is not None and raw.final_burial_head is not None:
-                    c_loss, b_loss, bf_loss, aux_m = raw.aux_head.compute_bifurcated_loss(
-                        aux_h_mid,
-                        aux_h_final,
-                        raw.final_burial_head,
-                        aux_ca,
-                        aux_has_gt_3d,
-                        supervise_res_mask=(~aux_act_3d),
-                        long_range_emphasis=True,
-                    )
-                else:
-                    c_loss, b_loss, aux_m = raw.aux_head.compute_loss(
-                        aux_h_final,
-                        aux_ca,
-                        aux_has_gt_3d,
-                        supervise_res_mask=(~aux_act_3d),
-                        long_range_emphasis=True,
-                    )
-                    bf_loss = total_loss * 0.0
+                assert aux_h_mid is not None and raw.final_burial_head is not None
+                c_loss, b_loss, bf_loss, aux_m = raw.aux_head.compute_bifurcated_loss(
+                    aux_h_mid,
+                    aux_h_final,
+                    raw.final_burial_head,
+                    aux_ca,
+                    aux_has_gt_3d,
+                    supervise_res_mask=(~aux_act_3d),
+                    long_range_emphasis=True,
+                )
                 total_loss = (
                     total_loss
                     + (float(spec.lambda_contact) * aux_scale) * c_loss

@@ -755,7 +755,7 @@ def test_foldseek_flat_db_ca_reconstruction_and_4atom_dedup_priority(tmp_path: P
         _make_synthetic_helical_pdb_text(seq_lo, bfactor=60.0),
         encoding="utf-8",
     )
-    # A confident-looking entry absent from the per-entry quality map must be rejected, never defaulted to pass
+    # An entry absent from the per-entry quality map is kept with a null confidence, never a defaulted value
     seq_unknown = "".join(aa_arr[rng.integers(0, 20, size=70)].tolist())
     (pdb_src / "AF-A0A333-F1-model_v6.pdb").write_text(
         _make_synthetic_helical_pdb_text(seq_unknown, bfactor=95.0),
@@ -796,13 +796,16 @@ def test_foldseek_flat_db_ca_reconstruction_and_4atom_dedup_priority(tmp_path: P
         min_free_gib=0.1,
         forbid_root_overlay=False,
     )
-    assert res["n_3d_chains_emitted"] == 1
-    assert res["n_quality_missing_rejected"] == 1
+    assert res["n_3d_chains_emitted"] == 2
+    assert res["n_confidence_null_kept"] == 1
 
     ds_ca = PanModalMegacorpusDataset(dest_root)
-    assert ds_ca.n_3d_items == 1
-    assert ds_ca.struct3d_shards[0].manifest["is_ca_reconstructed"] is True
-    ca_recon_coords = ds_ca[ds_ca.encode_3d_item_id(0)]["coords_ncaco"].copy()
+    assert ds_ca.n_3d_items == 2
+    sh_ca = ds_ca.struct3d_shards[0]
+    assert sh_ca.manifest["is_ca_reconstructed"] is True and sh_ca.manifest["structure_kind"] == "predicted"
+    assert sh_ca.manifest["n_chains_confidence_null"] == 1 and sh_ca.manifest["mean_plddt_avg"] == pytest.approx(91.5)
+    i_hi = int(np.flatnonzero(np.isfinite(np.asarray(sh_ca.mean_plddt, dtype=np.float32)))[0])
+    ca_recon_coords = ds_ca[ds_ca.encode_3d_item_id(i_hi)]["coords_ncaco"].copy()
 
     # Now add a full 4-atom shard (`is_ca_reconstructed=False`) for `seq_hi` with a shifted origin (+25 A);
     # `PanModalMegacorpusDataset` deduplication must strictly prefer the full 4-atom shard over CA-reconstructed!
@@ -828,8 +831,9 @@ def test_foldseek_flat_db_ca_reconstruction_and_4atom_dedup_priority(tmp_path: P
         forbid_root_overlay=False,
     )
     ds_merged = PanModalMegacorpusDataset(dest_root, deduplicate_3d_across_shards=True)
-    assert ds_merged.n_3d_items == 1
-    picked_coords = ds_merged[ds_merged.encode_3d_item_id(0)]["coords_ncaco"]
+    assert ds_merged.n_3d_items == 2
+    picked = [ds_merged[ds_merged.encode_3d_item_id(i)] for i in range(2)]
+    picked_coords = next(it["coords_ncaco"] for it in picked if it["tokens"].size == len(seq_hi))
     assert not np.allclose(picked_coords, ca_recon_coords, atol=1.0)
     assert np.allclose(picked_coords, shifted_coords.astype(np.float32), atol=1e-2)
 

@@ -51,9 +51,25 @@ MEGACORPUS_SHIELD_MANIFEST_SCHEMA: str = "panmodal_megacorpus_shield_manifest"
 MEGACORPUS_PROGRESS_SCHEMA: str = "panmodal_megacorpus_build_progress"
 
 ATOM_ORDER: tuple[str, str, str, str] = ("N", "CA", "C", "O")
-# Experimental (PDB/CATH) structures have no pLDDT; their mean_plddt slot carries this placeholder and the shard
-# manifest records `plddt_provenance="experimental_structure"`.
-EXPERIMENTAL_STRUCTURE_PLDDT: float = 100.0
+# Per-chain confidence (`mean_plddt.bin`): a predicted chain carries its mean pLDDT, or NaN (null) when its source
+# has no per-entry value; an experimental chain always carries NaN, because it has no pLDDT and B-factors are not
+# confidences. Each 3D shard manifest records `structure_kind` and `n_chains_confidence_null`.
+STRUCTURE_KINDS: tuple[str, str] = ("experimental", "predicted")
+EXPERIMENTAL_PLDDT_PROVENANCE: str = "experimental_structure"
+# 3D shards sealed before `structure_kind` was recorded: these PDB/CATH sources hold a placeholder (Foldseek DBs) or
+# crystallographic B-factors (CATH S40 PDB files) in `mean_plddt.bin`, which readers never expose.
+LEGACY_EXPERIMENTAL_SOURCE_TAG_PREFIXES: tuple[str, ...] = ("foldseek_pdb100", "foldseek_cath50", "cath_s40")
+
+
+def struct3d_structure_kind(manifest: Mapping[str, Any]) -> str:
+    """`experimental` or `predicted` for a 3D shard manifest; legacy shards are classified by source tag."""
+    kind = manifest.get("structure_kind")
+    if kind is None:
+        tag = str(manifest.get("source_tag", ""))
+        return "experimental" if tag.startswith(LEGACY_EXPERIMENTAL_SOURCE_TAG_PREFIXES) else "predicted"
+    if kind not in STRUCTURE_KINDS:
+        raise ValueError(f"3D shard {manifest.get('shard_id')!r} has unknown structure_kind {kind!r}")
+    return str(kind)
 ATOM_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(ATOM_ORDER)}
 AA20_BYTES: bytes = b"ACDEFGHIKLMNPQRSTVWY"
 
@@ -723,7 +739,10 @@ def parse_ncaco_pdb_bytes(
     family_str: str = "",
     seq_b32_precomputed: bytes | None = None,
 ) -> StreamingCandidate3D | None:
-    """Parse 4-atom `[N, CA, C, O]` + pLDDT directly from in-memory uncompressed PDB bytes."""
+    """Parse 4-atom `[N, CA, C, O]` + pLDDT directly from in-memory uncompressed PDB bytes.
+
+    `require_plddt=False` marks experimental structures: their B-factors are not confidences, so `mean_plddt` is NaN.
+    """
     res_order: list[tuple[str, str, str]] = []
     res_aa: dict[tuple[str, str, str], str] = {}
     res_atoms: dict[tuple[str, str, str], dict[str, tuple[float, float, float]]] = {}
@@ -795,7 +814,7 @@ def parse_ncaco_pdb_bytes(
         if mean_p < float(min_plddt):
             return None
     else:
-        mean_p = float(finite_p.mean()) if finite_p.size > 0 else 90.0
+        mean_p = float("nan")
 
     _reconstruct_missing_carbonyl_oxygen(coords, coord_mask)
     coords_f16 = np.where(coord_mask[:, None, None], np.nan_to_num(coords, nan=0.0), 0.0).astype(np.float16)
@@ -1080,10 +1099,10 @@ def iter_foldseek_flat_db(
 ) -> Iterator[StreamingCandidate3D]:
     """Stream `(id, sequence, 3Di, Coordinate16 C_alpha)` from a Foldseek flat DB with `is_ca_reconstructed=True`.
 
-    Foldseek flat DBs store no confidence values. Predicted structures are therefore admitted only when the
-    entry has a per-entry pLDDT (and, if `min_ptm > 0`, pTM) in the supplied maps; entries missing from the maps
-    are rejected and counted in `n_quality_missing_rejected`. Experimental structures (`experimental_structures`)
-    have no pLDDT gate and carry the `EXPERIMENTAL_STRUCTURE_PLDDT` placeholder.
+    Foldseek flat DBs store no confidence values, so predicted structures take them from the supplied per-entry
+    maps: an entry whose values are known must pass `min_plddt` (and `min_ptm`); an entry missing from a map is
+    kept with a null (NaN) confidence and counted in `n_confidence_null_kept`, so an index can apply or waive a
+    threshold later. Experimental structures (`experimental_structures`) have no confidence and carry NaN.
     """
     from ..multimodal.data import encode_3di_sequence
 
@@ -1100,7 +1119,7 @@ def iter_foldseek_flat_db(
         "n_layer1_exact_evicted",
         "n_layer1_annotation_evicted",
         "n_duplicate_sha",
-        "n_quality_missing_rejected",
+        "n_confidence_null_kept",
         "n_plddt_or_len_filtered",
         "n_candidates_yielded",
     ):
@@ -1173,19 +1192,20 @@ def iter_foldseek_flat_db(
                 st["n_layer1_annotation_evicted"] += 1
                 continue
 
-            if experimental_structures:
-                mean_p = EXPERIMENTAL_STRUCTURE_PLDDT
-            else:
+            mean_p = float("nan")
+            if not experimental_structures:
                 assert plddt_by_entry is not None
                 entry_plddt = plddt_by_entry.get(acc)
                 entry_ptm = ptm_by_entry.get(acc) if ptm_by_entry is not None else None
-                if entry_plddt is None or (ptm_by_entry is not None and entry_ptm is None):
-                    st["n_quality_missing_rejected"] += 1
-                    continue
-                mean_p = float(entry_plddt)
-                if mean_p < float(min_plddt) or (entry_ptm is not None and float(entry_ptm) < float(min_ptm)):
+                if (entry_plddt is not None and float(entry_plddt) < float(min_plddt)) or (
+                    entry_ptm is not None and float(entry_ptm) < float(min_ptm)
+                ):
                     st["n_plddt_or_len_filtered"] += 1
                     continue
+                if entry_plddt is None or (ptm_by_entry is not None and entry_ptm is None):
+                    st["n_confidence_null_kept"] += 1  # incomplete confidence is null, never a guessed value
+                else:
+                    mean_p = float(entry_plddt)
 
             seq_str = bytes(seq_mm[s_off : s_off + s_len]).rstrip(b"\x00\r\n ").decode("ascii", errors="ignore").upper()
             L = len(seq_str)
@@ -1960,9 +1980,14 @@ def write_struct3d_megacorpus_shard(
     min_free_gib: float = 80.0,
     forbid_root_overlay: bool = True,
 ) -> dict[str, Any]:
-    """Write a compact zero-copy 4-atom `[N, CA, C, O]` + Foldseek `3Di` binary memmap shard."""
+    """Write a compact zero-copy 4-atom `[N, CA, C, O]` + Foldseek `3Di` binary memmap shard.
+
+    `plddt_provenance=EXPERIMENTAL_PLDDT_PROVENANCE` marks an experimental shard, whose chains must all carry a null
+    (NaN) confidence; any other shard is predicted, with NaN only where a chain's confidence is unknown.
+    """
     assert_safe_storage_mount(shard_dir, min_free_gib=min_free_gib, forbid_root_overlay=forbid_root_overlay)
     n_chains = len(chains)
+    structure_kind = "experimental" if plddt_provenance == EXPERIMENTAL_PLDDT_PROVENANCE else "predicted"
     lengths = np.fromiter((int(c.tokens_u8.size) for c, _ in chains), dtype=np.int64, count=n_chains)
     offsets = np.zeros(n_chains + 1, dtype=np.int64)
     if n_chains > 0:
@@ -1997,6 +2022,9 @@ def write_struct3d_megacorpus_shard(
 
     if n_chains > 0 and (bool(np.any(tokens_flat > 19)) or bool(np.any(z1_flat > 19))):
         raise ValueError(f"3D shard {shard_id} contains out-of-range AA or 3Di token > 19")
+    known_plddt = mean_plddt[np.isfinite(mean_plddt)].astype(np.float32)
+    if structure_kind == "experimental" and known_plddt.size > 0:
+        raise ValueError(f"Experimental 3D shard {shard_id} has {known_plddt.size} chains with a confidence value")
 
     shard_dir = Path(shard_dir)
     tmp_dir = shard_dir.parent / f".{shard_dir.name}.tmp_{os.getpid()}"
@@ -2033,7 +2061,9 @@ def write_struct3d_megacorpus_shard(
             "n_ca_reconstructed_chains": n_ca_recon,
             "is_ca_reconstructed": bool(n_chains > 0 and n_ca_recon == n_chains),
             "total_residues": int(total_res),
-            "mean_plddt_avg": round(float(mean_plddt.astype(np.float32).mean()), 3) if n_chains > 0 else 0.0,
+            "structure_kind": structure_kind,
+            "n_chains_confidence_null": int(n_chains - known_plddt.size),
+            "mean_plddt_avg": round(float(known_plddt.mean()), 3) if known_plddt.size > 0 else None,
             **({"plddt_provenance": str(plddt_provenance)} if plddt_provenance else {}),
             "decontamination_shields": {str(k): dict(v) for k, v in (decontamination_shields or {}).items()},
             "screened_count": eff_screened,
@@ -2121,6 +2151,7 @@ class Struct3DMegacorpusShard:
             raise ValueError(f"Invalid or unsealed struct3d megacorpus shard: {self.shard_dir}")
         self.manifest = manifest
         self.shard_id = str(manifest["shard_id"])
+        self.structure_kind = struct3d_structure_kind(manifest)
         self.n_chains = int(manifest["n_chains"])
         self.total_residues = int(manifest["total_residues"])
         self.tokens: np.ndarray = (
@@ -2151,10 +2182,11 @@ class Struct3DMegacorpusShard:
             if self.total_residues > 0
             else np.zeros((0,), dtype=np.uint8)
         )
+        # Per-chain confidence, NaN where null; experimental chains are always null (legacy placeholders hidden).
         self.mean_plddt: np.ndarray = (
             np.memmap(self.shard_dir / "mean_plddt.bin", dtype=np.float16, mode="r", shape=(self.n_chains,))
-            if self.n_chains > 0
-            else np.zeros((0,), dtype=np.float16)
+            if self.n_chains > 0 and self.structure_kind == "predicted"
+            else np.full((self.n_chains,), np.nan, dtype=np.float16)
         )
         self.family_ids: np.ndarray = (
             np.memmap(self.shard_dir / "family_id.bin", dtype=np.uint32, mode="r", shape=(self.n_chains,))
@@ -3035,4 +3067,7 @@ __all__ = [
     "write_ncaco_pdb_for_foldseek",
     "write_sequence_megacorpus_shard",
     "write_struct3d_megacorpus_shard",
+    "struct3d_structure_kind",
+    "STRUCTURE_KINDS",
+    "EXPERIMENTAL_PLDDT_PROVENANCE",
 ]

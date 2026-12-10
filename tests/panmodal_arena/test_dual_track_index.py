@@ -68,7 +68,9 @@ from src.infosd.panmodal_arena.dual_track_index import (  # noqa: E402
     validate_track_a_zero_leakage_shard,
 )
 from src.infosd.panmodal_arena.megacorpus import (  # noqa: E402
+    EXPERIMENTAL_PLDDT_PROVENANCE,
     StratifiedPanModalMegacorpusSampler,
+    Struct3DMegacorpusShard,
     collect_decontamination_shield_fingerprints,
     decode_tokens_u8,
     encode_aa20_bytes,
@@ -1144,3 +1146,56 @@ def test_shield_extension_gates_legacy_shards_on_delta_screen_or_layer1_certific
     )
     with pytest.raises(RuntimeError, match="nor a recorded predecessor"):
         build_track_b_open_comparable_index(root, shield_dir=new_shield)
+
+
+def test_structure_confidence_is_null_for_experimental_chains_and_filtered_only_at_index_time(tmp_path: Path) -> None:
+    from dataclasses import replace as dc_replace
+
+    rng = np.random.default_rng(4242)
+    root = tmp_path / "mc"
+
+    def _cand(rid: str, mean_plddt: float) -> tuple[object, np.ndarray]:
+        sq = _rand_seq(rng, 64)
+        c = parse_ncaco_pdb_bytes(
+            _make_synthetic_helical_pdb_text(sq, bfactor=88.0).encode("utf-8"), record_id=rid, min_plddt=0.0
+        )
+        assert c is not None
+        return (dc_replace(c, mean_plddt=mean_plddt), np.zeros(len(sq), dtype=np.uint8))
+
+    def _write(name: str, chains: list, *, tag: str, provenance: str | None) -> None:
+        write_struct3d_megacorpus_shard(
+            root / STRUCT3D_BASE_DIRNAME / name,
+            chains,
+            shard_id=name,
+            source_tag=tag,
+            plddt_provenance=provenance,
+            decontamination_shields=_make_valid_shields_dict(include_l3=True),
+            min_free_gib=0.05,
+            forbid_root_overlay=False,
+        )
+
+    nan = float("nan")
+    _write("pred", [_cand("P90", 90.0), _cand("P60", 60.0), _cand("PNULL", nan)], tag="afdb50", provenance=None)
+    _write("expt", [_cand("X0", nan), _cand("X1", nan)], tag="pdb_experimental", provenance=EXPERIMENTAL_PLDDT_PROVENANCE)
+    with pytest.raises(ValueError, match="confidence value"):
+        _write("expt_bad", [_cand("XB", 80.0)], tag="pdb_experimental", provenance=EXPERIMENTAL_PLDDT_PROVENANCE)
+    expt = Struct3DMegacorpusShard(root / STRUCT3D_BASE_DIRNAME / "expt")
+    assert expt.structure_kind == "experimental" and expt.manifest["mean_plddt_avg"] is None
+    assert bool(np.isnan(np.asarray(expt.mean_plddt, dtype=np.float32)).all())
+    pred = Struct3DMegacorpusShard(root / STRUCT3D_BASE_DIRNAME / "pred")
+    assert pred.structure_kind == "predicted" and pred.manifest["n_chains_confidence_null"] == 1
+
+    def _active(**kw: object) -> dict[str, tuple[int, int, int]]:
+        doc = build_track_a_zero_leakage_index(root, verify_binary_sha256=False, **kw)
+        by_tag = doc["by_source_tag"]["structures_3d"]
+        return {
+            t: (r["n_chains_active"], r["n_chains_dropped_confidence"], r["n_chains_confidence_null_active"])
+            for t, r in by_tag.items()
+        }
+
+    # Without a threshold every chain stays; experimental chains are never filtered and are always null
+    assert _active() == {"afdb50": (3, 0, 1), "pdb_experimental": (2, 0, 2)}
+    assert _active(min_plddt=70.0, null_confidence="keep") == {"afdb50": (2, 1, 1), "pdb_experimental": (2, 0, 2)}
+    assert _active(min_plddt=70.0, null_confidence="drop") == {"afdb50": (1, 2, 0), "pdb_experimental": (2, 0, 2)}
+    with pytest.raises(ValueError, match="null_confidence"):
+        build_track_a_zero_leakage_index(root, verify_binary_sha256=False, min_plddt=70.0)

@@ -133,6 +133,7 @@ from src.infosd.panmodal_arena.megacorpus import (  # noqa: E402
     write_ncaco_pdb_for_foldseek,
     write_sequence_megacorpus_shard,
     write_struct3d_megacorpus_shard,
+    EXPERIMENTAL_PLDDT_PROVENANCE,
 )
 from src.infosd.supply_demand.corpus import (  # noqa: E402
     AA20_SET,
@@ -3008,7 +3009,7 @@ def run_struct3d_streaming_worker(
                     source_cands,
                     source_seen,
                     slice_tag,
-                    "per_residue_bfactor_plddt" if require_plddt else "experimental_structure",
+                    "per_residue_bfactor_plddt" if require_plddt else EXPERIMENTAL_PLDDT_PROVENANCE,
                 )
                 done_flag.write_text(_now_utc() + "\n", encoding="utf-8")
                 return
@@ -3078,12 +3079,12 @@ def run_struct3d_streaming_worker(
                 log_path,
             )
 
-    # Foldseek flat DBs carry no confidence values: predicted entries need a per-entry pLDDT (and pTM) map;
-    # entries absent from the map are rejected (never defaulted).
+    # Foldseek flat DBs carry no confidence values: predicted entries take theirs from a per-entry pLDDT (and pTM)
+    # map; entries absent from the map are kept with a null confidence (never a defaulted value).
     fs_plddt_by_entry: dict[str, float] | None = None
     fs_ptm_by_entry: dict[str, float] | None = None
     if experimental_structures:
-        fs_plddt_provenance = "experimental_structure"
+        fs_plddt_provenance = EXPERIMENTAL_PLDDT_PROVENANCE
     elif entry_quality_tsv is not None:
         fs_plddt_by_entry, fs_ptm_by_entry = load_entry_quality_tsv(Path(entry_quality_tsv))
         fs_plddt_provenance = "per_entry_quality_tsv"
@@ -3093,7 +3094,7 @@ def run_struct3d_streaming_worker(
     if foldseek_db_sources and not experimental_structures and fs_plddt_by_entry is None:
         raise ValueError(
             "Predicted Foldseek DB sources need --entry-quality-tsv or --afdb50-reps-tsv "
-            "(or --experimental-structures for PDB/CATH); missing pLDDT is never defaulted"
+            "(or --experimental-structures for PDB/CATH); entries the map lacks get a null confidence"
         )
 
     # 4b. Tier-2 Priority: Universe-Wide Foldseek Flat Databases (e.g. `afdb_swissprot.tar.gz` 542k, `afdb50.tar.gz`)
@@ -3215,15 +3216,15 @@ def run_struct3d_streaming_worker(
                 shutil.rmtree(extract_dir, ignore_errors=True)
                 totals["n_tar_members_seen"] += int(st_fs.get("n_db_entries_seen", 0))
                 totals["n_candidates_l1_kept"] += int(st_fs.get("n_candidates_yielded", 0))
-                totals["n_quality_missing_rejected"] = totals.get("n_quality_missing_rejected", 0) + int(
-                    st_fs.get("n_quality_missing_rejected", 0)
+                totals["n_confidence_null_kept"] = totals.get("n_confidence_null_kept", 0) + int(
+                    st_fs.get("n_confidence_null_kept", 0)
                 )
                 pending_l1_exact += int(st_fs.get("n_layer1_exact_evicted", 0))
                 pending_l1_ann += int(st_fs.get("n_layer1_annotation_evicted", 0))
                 _log(
                     f"[{part_label}] {f_tag} pLDDT coverage ({fs_plddt_provenance}): "
                     f"selected={st_fs.get('n_db_entries_selected', 0):,}, "
-                    f"quality_missing_rejected={st_fs.get('n_quality_missing_rejected', 0):,}, "
+                    f"confidence_null_kept={st_fs.get('n_confidence_null_kept', 0):,}, "
                     f"quality_or_len_filtered={st_fs.get('n_plddt_or_len_filtered', 0):,}, "
                     f"candidates={st_fs.get('n_candidates_yielded', 0):,}",
                     log_path,

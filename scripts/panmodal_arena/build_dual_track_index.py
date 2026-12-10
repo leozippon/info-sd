@@ -227,6 +227,18 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="Comma-separated exact source_tags to exclude; a trailing `*` marks an explicit prefix.",
     )
+    p.add_argument(
+        "--min-plddt",
+        type=float,
+        default=None,
+        help="Drop predicted 3D chains whose mean pLDDT is below this; experimental chains are never filtered.",
+    )
+    p.add_argument(
+        "--null-confidence",
+        choices=("keep", "drop"),
+        default=None,
+        help="With --min-plddt (required there): keep or drop predicted 3D chains whose confidence is null.",
+    )
 
     # WSD 70%-80% plateau bifurcation plan options
     p.add_argument("--skip-bifurcation-plan", action="store_true")
@@ -280,6 +292,8 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             exclude_source_tags=exc_tags,
             delta_receipts_root=args.shield_delta_receipts_root,
             certify_delta_layer1_only=bool(args.certify_delta_layer1_only),
+            min_plddt=args.min_plddt,
+            null_confidence=args.null_confidence,
         )
         ta_fam_counts = count_index_distinct_annotated_families(
             ta_doc,
@@ -319,6 +333,8 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             require_nonempty=bool(args.require_nonempty),
             include_source_tags=inc_tags,
             exclude_source_tags=exc_tags,
+            min_plddt=args.min_plddt,
+            null_confidence=args.null_confidence,
         )
         tb_fam_counts = count_index_distinct_annotated_families(
             tb_doc,
