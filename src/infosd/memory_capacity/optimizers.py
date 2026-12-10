@@ -141,11 +141,9 @@ class MuonWithAdamW(torch.optim.Optimizer):
             else:
                 beta1, beta2 = group.get("betas", (0.9, 0.95))
                 eps = float(group.get("eps", 1e-8))
-                for p in group["params"]:
-                    if p.grad is None:
-                        continue
-                    g = p.grad
-                    if g.is_sparse:
+                params = [p for p in group["params"] if p.grad is not None]
+                for p in params:
+                    if p.grad.is_sparse:
                         raise RuntimeError("MuonWithAdamW does not support sparse gradients")
                     state = self.state[p]
                     if len(state) == 0:
@@ -153,20 +151,26 @@ class MuonWithAdamW(torch.optim.Optimizer):
                         state["exp_avg"] = torch.zeros_like(p)
                         state["exp_avg_sq"] = torch.zeros_like(p)
                     state["step"] += 1
-                    step_t = int(state["step"])
-                    exp_avg = state["exp_avg"]
-                    exp_avg_sq = state["exp_avg_sq"]
-
-                    if wd != 0.0:
-                        p.mul_(1.0 - lr * wd)
-
-                    exp_avg.mul_(beta1).add_(g, alpha=1.0 - beta1)
-                    exp_avg_sq.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
-                    bias_c1 = 1.0 - beta1 ** step_t
-                    bias_c2 = 1.0 - beta2 ** step_t
-                    step_size = lr / bias_c1
-                    denom = (exp_avg_sq.sqrt() / math.sqrt(bias_c2)).add_(eps)
-                    p.addcdiv_(exp_avg, denom, value=-step_size)
+                if params:
+                    # One fused multi-tensor kernel per group: decoupled weight decay, both moment updates and the
+                    # bias-corrected step in a single pass. The integer step stays the state entry, so checkpoints
+                    # keep their layout; the kernel reads a per-tensor copy of it.
+                    states = [self.state[p] for p in params]
+                    torch._fused_adamw_(
+                        params,
+                        [p.grad for p in params],
+                        [s["exp_avg"] for s in states],
+                        [s["exp_avg_sq"] for s in states],
+                        [],
+                        [torch.tensor(float(s["step"]), device=p.device) for s, p in zip(states, params)],
+                        lr=lr,
+                        beta1=float(beta1),
+                        beta2=float(beta2),
+                        weight_decay=wd,
+                        eps=eps,
+                        amsgrad=False,
+                        maximize=False,
+                    )
 
         return loss
 
