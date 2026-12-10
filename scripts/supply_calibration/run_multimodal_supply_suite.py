@@ -4,7 +4,7 @@
 Capabilities:
   1. ``--generate-queues``: Writes all canonical execution queue manifests (+ ``.sha256``) under
      ``output/canonical/{s1_1_training_paradigms, s1_2_optimizer_details, s1_3_vocab_fusion, s1_4_multimodal_design}/``.
-  2. ``--queue-json``: Spot-safe shared-lease multi-GPU DDP worker draining any ``S1MultimodalRunSpec`` queue
+  2. ``--queue-json``: Spot-safe shared-lease multi-GPU DDP worker draining any ``MultimodalSupplyRunSpec`` queue
      with automatic ``_latest.pt`` preemption recovery and SHA-256 receipt verification.
   3. ``--summarize``: Aggregates completed per-run JSON receipts into canonical summary JSONs (+ ``.sha256``).
 """
@@ -37,7 +37,7 @@ from src.infosd.multimodal_design.evaluation import (  # noqa: E402
 )
 from src.infosd.multimodal_design.spec import (  # noqa: E402
     DECOUPLED_ARCH_ARMS,
-    S1MultimodalRunSpec,
+    MultimodalSupplyRunSpec,
     SCALE_SPECS,
     STAR_INPUT_AXES,
     STAR_OUTPUT_AXES,
@@ -48,7 +48,7 @@ from src.infosd.multimodal_design.spec import (  # noqa: E402
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.multimodal_design.training import (  # noqa: E402
     S1_RECEIPT_SCHEMA,
-    execute_s1_multimodal_run,
+    execute_multimodal_supply_run,
     is_design_run_completed,
 )
 from src.infosd.core.notation import normalize_infosd_record  # noqa: E402
@@ -89,9 +89,9 @@ def _batch_config_for_scale(scale_id: str) -> tuple[int, int]:
     return 128, 1
 
 
-def build_s1_1_paradigms_queue(*, seed: int = 20261129) -> list[S1MultimodalRunSpec]:
+def build_training_paradigms_queue(*, seed: int = 20261129) -> list[MultimodalSupplyRunSpec]:
     """1.1 Synthetic-Pool Calibration Curves: 6 paradigms x 5 scales on D=25M + D in {5M, 100M} slices."""
-    runs: list[S1MultimodalRunSpec] = []
+    runs: list[MultimodalSupplyRunSpec] = []
     objectives_all = ("ar", "mlm_15", "mlm_30", "mlm_50", "oa_uniform", "mdm_cosine")
     scales_all = ("0.5m", "2m", "8m", "35m", "150m")
 
@@ -103,7 +103,7 @@ def build_s1_1_paradigms_queue(*, seed: int = 20261129) -> list[S1MultimodalRunS
             obj_slug = "mdm" if obj == "oa_uniform" else slugify_token(obj)
             run_id = f"s1_1_synth_d25m_{obj_slug}_{slugify_token(sc)}_e{max_ep}"
             runs.append(
-                S1MultimodalRunSpec(
+                MultimodalSupplyRunSpec(
                     run_id=run_id,
                     suite="s1_1_paradigms",
                     pool_kind="synthetic_gt_100m",
@@ -132,7 +132,7 @@ def build_s1_1_paradigms_queue(*, seed: int = 20261129) -> list[S1MultimodalRunS
                 obj_slug = "mdm" if obj == "oa_uniform" else slugify_token(obj)
                 run_id = f"s1_1_synth_{d_tag}_{obj_slug}_{slugify_token(sc)}_e{max_ep}"
                 runs.append(
-                    S1MultimodalRunSpec(
+                    MultimodalSupplyRunSpec(
                         run_id=run_id,
                         suite="s1_1_paradigms",
                         pool_kind="synthetic_gt_100m",
@@ -150,9 +150,9 @@ def build_s1_1_paradigms_queue(*, seed: int = 20261129) -> list[S1MultimodalRunS
     return runs
 
 
-def build_s1_2_optimizer_queue(*, seed: int = 20261129) -> list[S1MultimodalRunSpec]:
+def build_optimizer_details_queue(*, seed: int = 20261129) -> list[MultimodalSupplyRunSpec]:
     """1.2 Optimizer & Details: Muon vs AdamW, FP32 vs BF16, WD in {0.0, 0.01, 0.1} across 0.5M-35M."""
-    runs: list[S1MultimodalRunSpec] = []
+    runs: list[MultimodalSupplyRunSpec] = []
     scales = ("0.5m", "2m", "8m", "35m")
     objs = ("ar", "mlm_15", "oa_uniform")
     max_ep = 80
@@ -163,7 +163,7 @@ def build_s1_2_optimizer_queue(*, seed: int = 20261129) -> list[S1MultimodalRunS
             obj_slug = "mdm" if obj == "oa_uniform" else slugify_token(obj)
             # (a) Muon vs AdamW (bf16, wd=0.01)
             runs.append(
-                S1MultimodalRunSpec(
+                MultimodalSupplyRunSpec(
                     run_id=f"s1_2_synth_muon_{obj_slug}_{slugify_token(sc)}_e{max_ep}",
                     suite="s1_2_optimizer",
                     pool_kind="synthetic_gt_100m",
@@ -183,7 +183,7 @@ def build_s1_2_optimizer_queue(*, seed: int = 20261129) -> list[S1MultimodalRunS
             )
             # (b) Strict IEEE FP32 vs BF16 (AdamW, wd=0.01)
             runs.append(
-                S1MultimodalRunSpec(
+                MultimodalSupplyRunSpec(
                     run_id=f"s1_2_synth_fp32_{obj_slug}_{slugify_token(sc)}_e{max_ep}",
                     suite="s1_2_optimizer",
                     pool_kind="synthetic_gt_100m",
@@ -204,7 +204,7 @@ def build_s1_2_optimizer_queue(*, seed: int = 20261129) -> list[S1MultimodalRunS
             # (c) Weight decay {0.0, 0.1} complementing baseline wd=0.01
             for wd, wd_tag in ((0.0, "wd0p0"), (0.1, "wd0p1")):
                 runs.append(
-                    S1MultimodalRunSpec(
+                    MultimodalSupplyRunSpec(
                         run_id=f"s1_2_synth_{wd_tag}_{obj_slug}_{slugify_token(sc)}_e{max_ep}",
                         suite="s1_2_optimizer",
                         pool_kind="synthetic_gt_100m",
@@ -225,9 +225,9 @@ def build_s1_2_optimizer_queue(*, seed: int = 20261129) -> list[S1MultimodalRunS
     return runs
 
 
-def build_s1_3_vocab_fusion_queue(*, seed: int = 20261129) -> list[S1MultimodalRunSpec]:
+def build_vocab_fusion_queue(*, seed: int = 20261129) -> list[MultimodalSupplyRunSpec]:
     """1.3 Strict Iso-P_total (<1%) Vocabulary & Multimodal Fusion across 8M & 35M."""
-    runs: list[S1MultimodalRunSpec] = []
+    runs: list[MultimodalSupplyRunSpec] = []
     # 1. Synthetic Pool (D=25M, single-track S & dual-track (S, Z_1)): all 10 arms x {8m, 35m} x {ar, mlm_15, mdm}
     for sc in ("8m", "35m"):
         bs, ga = _batch_config_for_scale(sc)
@@ -236,7 +236,7 @@ def build_s1_3_vocab_fusion_queue(*, seed: int = 20261129) -> list[S1MultimodalR
             for arm in VOCAB_FUSION_ARMS:
                 opt = "muon" if arm in ("recommended_iso_ptotal", "recommended_iso_pcore") else "adamw"
                 runs.append(
-                    S1MultimodalRunSpec(
+                    MultimodalSupplyRunSpec(
                         run_id=f"s1_3_synth_{slugify_token(arm)}_{obj_slug}_{slugify_token(sc)}_e80",
                         suite="s1_3_vocab_fusion",
                         pool_kind="synthetic_gt_100m",
@@ -273,7 +273,7 @@ def build_s1_3_vocab_fusion_queue(*, seed: int = 20261129) -> list[S1MultimodalR
                 for arm in dual_random_arms:
                     opt = "muon" if arm in ("recommended_iso_ptotal", "recommended_iso_pcore") else "adamw"
                     runs.append(
-                        S1MultimodalRunSpec(
+                        MultimodalSupplyRunSpec(
                             run_id=f"s1_3_{p_tag}_{slugify_token(arm)}_{obj_slug}_{slugify_token(sc)}_e{max_ep}",
                             suite="s1_3_vocab_fusion",
                             pool_kind=p_kind,
@@ -294,13 +294,13 @@ def build_s1_3_vocab_fusion_queue(*, seed: int = 20261129) -> list[S1MultimodalR
     return runs
 
 
-def build_s1_4_multimodal_design_queues(
+def build_multimodal_design_queues(
     *, seed: int = 20261129
-) -> dict[str, list[S1MultimodalRunSpec]]:
+) -> dict[str, list[MultimodalSupplyRunSpec]]:
     """1.4 Multimodal Design: (i) condition dropout, (ii) star matrix, (iii) read-write decoupled."""
-    q_drop: list[S1MultimodalRunSpec] = []
-    q_star: list[S1MultimodalRunSpec] = []
-    q_dec: list[S1MultimodalRunSpec] = []
+    q_drop: list[MultimodalSupplyRunSpec] = []
+    q_star: list[MultimodalSupplyRunSpec] = []
+    q_dec: list[MultimodalSupplyRunSpec] = []
 
     # (i) Conditioning & condition dropout (0%, 30%, 50% on Z_1 and X_cont across 8M/35M/150M)
     for sc in ("8m", "35m", "150m"):
@@ -312,7 +312,7 @@ def build_s1_4_multimodal_design_queues(
                 for drop_p in (0.0, 0.30, 0.50):
                     d_tag = f"drop{int(round(drop_p * 100)):02d}"
                     q_drop.append(
-                        S1MultimodalRunSpec(
+                        MultimodalSupplyRunSpec(
                             run_id=f"s1_4_cdrop_synth_{mod}_{d_tag}_{obj_slug}_{slugify_token(sc)}_e{max_ep}",
                             suite="s1_4_cond_dropout",
                             pool_kind="synthetic_gt_100m",
@@ -334,7 +334,7 @@ def build_s1_4_multimodal_design_queues(
             for drop_p in (0.0, 0.30, 0.50):
                 d_tag = f"drop{int(round(drop_p * 100)):02d}"
                 q_drop.append(
-                    S1MultimodalRunSpec(
+                    MultimodalSupplyRunSpec(
                         run_id=f"s1_4_cdrop_rand_{mod}_{d_tag}_{obj_slug}_8m_e200",
                         suite="s1_4_cond_dropout",
                         pool_kind="pure_random_multitrack",
@@ -373,7 +373,7 @@ def build_s1_4_multimodal_design_queues(
                         continue
                     drop_p = 0.30 if s_in != "none" else 0.0
                     q_star.append(
-                        S1MultimodalRunSpec(
+                        MultimodalSupplyRunSpec(
                             run_id=f"s1_4_star_synth_in_{s_in}_out_{s_out}_{obj_slug}_{slugify_token(sc)}_e{max_ep}",
                             suite="s1_4_star_matrix",
                             pool_kind="synthetic_gt_100m",
@@ -402,7 +402,7 @@ def build_s1_4_multimodal_design_queues(
             ("x_cont", "s_z1_z2"),
         ):
             q_star.append(
-                S1MultimodalRunSpec(
+                MultimodalSupplyRunSpec(
                     run_id=f"s1_4_star_rand_in_{s_in}_out_{s_out}_{obj_slug}_8m_e200",
                     suite="s1_4_star_matrix",
                     pool_kind="pure_random_multitrack",
@@ -428,7 +428,7 @@ def build_s1_4_multimodal_design_queues(
             obj_slug = "mdm" if obj == "oa_uniform" else slugify_token(obj)
             for d_arm in DECOUPLED_ARCH_ARMS:
                 q_dec.append(
-                    S1MultimodalRunSpec(
+                    MultimodalSupplyRunSpec(
                         run_id=f"s1_4_dec_synth_{slugify_token(d_arm)}_{obj_slug}_{slugify_token(sc)}_e{max_ep}",
                         suite="s1_4_decoupled",
                         pool_kind="synthetic_gt_100m",
@@ -448,7 +448,7 @@ def build_s1_4_multimodal_design_queues(
         obj_slug = "mdm" if obj == "oa_uniform" else slugify_token(obj)
         for d_arm in DECOUPLED_ARCH_ARMS:
             q_dec.append(
-                S1MultimodalRunSpec(
+                MultimodalSupplyRunSpec(
                     run_id=f"s1_4_dec_rand_{slugify_token(d_arm)}_{obj_slug}_8m_e200",
                     suite="s1_4_decoupled",
                     pool_kind="pure_random_multitrack",
@@ -473,7 +473,7 @@ def build_s1_4_multimodal_design_queues(
     }
 
 
-def write_queue_manifest(path: Path, suite_id: str, specs: list[S1MultimodalRunSpec]) -> str:
+def write_queue_manifest(path: Path, suite_id: str, specs: list[MultimodalSupplyRunSpec]) -> str:
     seen_ids: set[str] = set()
     for sp in specs:
         if sp.run_id in seen_ids:
@@ -492,10 +492,10 @@ def write_queue_manifest(path: Path, suite_id: str, specs: list[S1MultimodalRunS
 
 def generate_all_s1_queues(canonical_root: Path, *, seed: int = 20261129) -> dict[str, Any]:
     """Write all S1.1, S1.2, S1.3, and S1.4 canonical queue JSONs (+ .sha256)."""
-    q11 = build_s1_1_paradigms_queue(seed=seed)
-    q12 = build_s1_2_optimizer_queue(seed=seed)
-    q13 = build_s1_3_vocab_fusion_queue(seed=seed)
-    q14_map = build_s1_4_multimodal_design_queues(seed=seed)
+    q11 = build_training_paradigms_queue(seed=seed)
+    q12 = build_optimizer_details_queue(seed=seed)
+    q13 = build_vocab_fusion_queue(seed=seed)
+    q14_map = build_multimodal_design_queues(seed=seed)
 
     p11 = canonical_root / "s1_1_training_paradigms/s1_1_synthetic_paradigms_queue.json"
     p12 = canonical_root / "s1_2_optimizer_details/s1_2_synthetic_optimizer_queue.json"
@@ -698,7 +698,7 @@ def _paired_endpoint_bootstrap_ci(
     }
 
 
-def compute_s1_2_endpoint_paired_contrasts(
+def compute_optimizer_endpoint_paired_contrasts(
     docs: list[dict[str, Any]],
     *,
     baseline_docs: list[dict[str, Any]] | None = None,
@@ -907,7 +907,7 @@ def summarize_s1_runs_dir(
             if isinstance(bdoc, dict) and bdoc.get("schema") == S1_RECEIPT_SCHEMA:
                 base_docs.append(bdoc)
 
-    paired_s12 = compute_s1_2_endpoint_paired_contrasts(docs, baseline_docs=base_docs)
+    paired_s12 = compute_optimizer_endpoint_paired_contrasts(docs, baseline_docs=base_docs)
 
     payload: dict[str, Any] = {
         "schema": SUMMARY_SCHEMA,
@@ -925,7 +925,7 @@ def summarize_s1_runs_dir(
 
 
 def _resolve_bundle_for_spec(
-    spec: S1MultimodalRunSpec,
+    spec: MultimodalSupplyRunSpec,
     *,
     synthetic_pool_dir: Path,
     cache: dict[tuple[Any, ...], DualPoolBenchmarkBundle],
@@ -1025,7 +1025,7 @@ def main(argv: list[str] | None = None) -> int:
 
     raw_q = json.loads(args.queue_json.read_text(encoding="utf-8"))
     items = raw_q["runs"] if isinstance(raw_q, dict) and "runs" in raw_q else raw_q
-    specs = [S1MultimodalRunSpec.from_dict(it) for it in items]
+    specs = [MultimodalSupplyRunSpec.from_dict(it) for it in items]
 
     lease_mgr = SharedLeaseManager(leases_dir, stale_after_sec=float(args.stale_lease_sec)) if ctx.rank == 0 else None
     bundle_cache: dict[tuple[Any, ...], DualPoolBenchmarkBundle] = {}
@@ -1062,7 +1062,7 @@ def main(argv: list[str] | None = None) -> int:
                     flush=True,
                 )
             try:
-                res = execute_s1_multimodal_run(
+                res = execute_multimodal_supply_run(
                     spec,
                     bundle,
                     out_dir,

@@ -1,7 +1,7 @@
 """Spot-safe training & milestone evaluation engine for S1.1-1.4 multimodal design.
 
 Supports:
-  - ``S1MultimodalRunSpec`` across ``s1_1_paradigms``, ``s1_2_optimizer``, ``s1_3_vocab_fusion``,
+  - ``MultimodalSupplyRunSpec`` across ``s1_1_paradigms``, ``s1_2_optimizer``, ``s1_3_vocab_fusion``,
     ``s1_4_cond_dropout``, ``s1_4_star_matrix``, and ``s1_4_decoupled``
   - Exact ``bf16`` and ``fp32_strict`` execution, ``Muon + AdamW`` hybrid optimization,
     multi-GPU DDP gradient synchronization, and Spot-safe ``_latest.pt`` checkpoint resume.
@@ -67,7 +67,7 @@ from .spec import (
     LN2,
     MASK_TOKEN_ID,
     PAD_TOKEN_ID,
-    S1MultimodalRunSpec,
+    MultimodalSupplyRunSpec,
     SCALE_SPECS,
     TRACK_ABSENT_ID,
     TRACK_MASK_ID,
@@ -205,8 +205,8 @@ def prepare_sequence_objective_batch(
     )
 
 
-def _build_s1_model(
-    spec: S1MultimodalRunSpec,
+def _build_multimodal_supply_model(
+    spec: MultimodalSupplyRunSpec,
     bundle: DualPoolBenchmarkBundle,
 ) -> tuple[nn.Module, dict[str, Any], torch.Tensor | None]:
     """Instantiate the exact model architecture for any S1.1-1.4 run specification."""
@@ -314,7 +314,7 @@ def _compute_s1_step_loss(
     model: nn.Module,
     batch: dict[str, torch.Tensor],
     *,
-    spec: S1MultimodalRunSpec,
+    spec: MultimodalSupplyRunSpec,
     subword_batch: tuple[torch.Tensor, torch.Tensor] | None,
     generator: torch.Generator,
     autocast_ctx: Any,
@@ -521,7 +521,7 @@ def _evaluate_s1_milestone(
     model: nn.Module,
     bundle: DualPoolBenchmarkBundle,
     *,
-    spec: S1MultimodalRunSpec,
+    spec: MultimodalSupplyRunSpec,
     epoch: int,
     is_final: bool,
     within_lp: torch.Tensor | None,
@@ -782,8 +782,8 @@ def _evaluate_s1_milestone(
             model.train()
 
 
-def execute_s1_multimodal_run(
-    spec: S1MultimodalRunSpec,
+def execute_multimodal_supply_run(
+    spec: MultimodalSupplyRunSpec,
     bundle: DualPoolBenchmarkBundle,
     out_dir: Path | str,
     *,
@@ -809,7 +809,7 @@ def execute_s1_multimodal_run(
     torch.manual_seed(int(spec.seed))
     np.random.seed(int(spec.seed) % (2 ** 31 - 1))
 
-    raw_model, param_info, within_lp = _build_s1_model(spec, bundle)
+    raw_model, param_info, within_lp = _build_multimodal_supply_model(spec, bundle)
     raw_model = raw_model.to(dev)
     if ctx.is_distributed:
         for p in raw_model.parameters():
@@ -1058,7 +1058,7 @@ def execute_s1_multimodal_run(
 __all__ = [
     "S1_CKPT_SCHEMA",
     "S1_RECEIPT_SCHEMA",
-    "execute_s1_multimodal_run",
+    "execute_multimodal_supply_run",
     "is_design_run_completed",
     "prepare_sequence_objective_batch",
 ]

@@ -937,8 +937,8 @@ def test_architecture_and_multimodal_pre_publish_lease_fencing(
 
     from src.infosd.architectures.training import SharedLeaseManager
     from src.infosd.multimodal_design.evaluation import build_mini_synthetic_gt_bundle_in_memory
-    from src.infosd.multimodal_design.spec import S1MultimodalRunSpec
-    from src.infosd.multimodal_design.training import execute_s1_multimodal_run
+    from src.infosd.multimodal_design.spec import MultimodalSupplyRunSpec
+    from src.infosd.multimodal_design.training import execute_multimodal_supply_run
 
     # 1) Architecture trainer pre-publish fencing gate
     arch_out = tmp_path / "arch_fenced"
@@ -992,7 +992,7 @@ def test_architecture_and_multimodal_pre_publish_lease_fencing(
     mm_out = tmp_path / "mm_fenced"
     mm_leases = SharedLeaseManager(mm_out / "leases", stale_after_sec=0.05)
     mm_bundle = build_mini_synthetic_gt_bundle_in_memory(n_train=16, n_eval=8, seq_len=32, m_families=4)
-    mm_spec = S1MultimodalRunSpec(
+    mm_spec = MultimodalSupplyRunSpec(
         run_id="fenced_s1_mm_run",
         suite="s1_1_paradigms",
         pool_kind="synthetic_gt_100m",
@@ -1013,7 +1013,7 @@ def test_architecture_and_multimodal_pre_publish_lease_fencing(
     valid_mm_lease = mm_leases.try_claim(mm_spec.run_id)
     assert valid_mm_lease is not None
 
-    mm_aborted = execute_s1_multimodal_run(
+    mm_aborted = execute_multimodal_supply_run(
         mm_spec,
         mm_bundle,
         mm_out,
@@ -1027,7 +1027,7 @@ def test_architecture_and_multimodal_pre_publish_lease_fencing(
     assert not (mm_out / "runs" / f"{mm_spec.run_id}.json").exists()
     assert not (mm_out / "checkpoints" / f"{mm_spec.run_id}_final.pt").exists()
 
-    mm_ok = execute_s1_multimodal_run(
+    mm_ok = execute_multimodal_supply_run(
         mm_spec,
         mm_bundle,
         mm_out,

@@ -40,11 +40,11 @@ from src.infosd.multimodal_design.evaluation import (  # noqa: E402
 from src.infosd.multimodal_design.spec import (  # noqa: E402
     BOS_TOKEN_ID,
     MASK_TOKEN_ID,
-    S1MultimodalRunSpec,
+    MultimodalSupplyRunSpec,
 )
 from src.infosd.multimodal_design.training import (  # noqa: E402
     S1_CKPT_SCHEMA,
-    _build_s1_model,
+    _build_multimodal_supply_model,
 )
 from src.infosd.multimodal_design.vocab_fusion import (  # noqa: E402
     VocabFusionTransformer,
@@ -109,7 +109,7 @@ def evaluate_checkpoints(
         else torch.device(device)
     )
     slice_cache: dict[tuple[int, int], SyntheticPoolSlice] = {}
-    s1_bundle_cache: dict[tuple[int, int], DualPoolBenchmarkBundle] = {}
+    supply_bundle_cache: dict[tuple[int, int], DualPoolBenchmarkBundle] = {}
     evaluations: list[dict[str, Any]] = []
     skipped_non_synthetic: list[str] = []
     skipped_unrecognized: list[str] = []
@@ -121,35 +121,35 @@ def evaluate_checkpoints(
             continue
 
         if ckpt.get("schema") == S1_CKPT_SCHEMA and isinstance(ckpt.get("run_spec"), dict):
-            s1_spec = S1MultimodalRunSpec.from_dict(ckpt["run_spec"])
-            if s1_spec.pool_kind != "synthetic_gt_100m":
+            supply_spec = MultimodalSupplyRunSpec.from_dict(ckpt["run_spec"])
+            if supply_spec.pool_kind != "synthetic_gt_100m":
                 skipped_non_synthetic.append(ckpt_path.name)
                 continue
-            b_key = (int(getattr(s1_spec, "d_tokens", 25_000_000) or 25_000_000), int(getattr(s1_spec, "m_families", 4096) or 4096))
-            if b_key not in s1_bundle_cache:
+            b_key = (int(getattr(supply_spec, "d_tokens", 25_000_000) or 25_000_000), int(getattr(supply_spec, "m_families", 4096) or 4096))
+            if b_key not in supply_bundle_cache:
                 pool_dir = (
                     Path(synthetic_pool_dir)
                     if synthetic_pool_dir is not None
                     else (DEFAULT_CANONICAL_ROOT / "s1_0_frozen_pools" / "synthetic_gt_100m")
                 )
-                s1_bundle_cache[b_key] = load_synthetic_gt_pool_bundle(
+                supply_bundle_cache[b_key] = load_synthetic_gt_pool_bundle(
                     pool_dir,
                     d_tokens=b_key[0],
                     m_families=b_key[1],
                 )
-            s1_bundle = s1_bundle_cache[b_key]
-            s1_model, _, _ = _build_s1_model(s1_spec, s1_bundle)
-            if isinstance(s1_model, VocabFusionTransformer) and (
-                s1_model.tokenizer is not None or s1_model.arm == "dual_cartesian_400"
+            supply_bundle = supply_bundle_cache[b_key]
+            supply_model, _, _ = _build_multimodal_supply_model(supply_spec, supply_bundle)
+            if isinstance(supply_model, VocabFusionTransformer) and (
+                supply_model.tokenizer is not None or supply_model.arm == "dual_cartesian_400"
             ):
                 skipped_unrecognized.append(ckpt_path.name)
                 continue
-            s1_model = s1_model.to(device=dev)
-            s1_model.load_state_dict(ckpt["model_state_dict"])
-            s1_model.eval()
-            eff_prec = "fp32" if dev.type == "cpu" else s1_spec.precision
+            supply_model = supply_model.to(device=dev)
+            supply_model.load_state_dict(ckpt["model_state_dict"])
+            supply_model.eval()
+            eff_prec = "fp32" if dev.type == "cpu" else supply_spec.precision
 
-            def _s1_hs(inp: torch.Tensor, val: torch.Tensor, _m: torch.nn.Module = s1_model) -> list[torch.Tensor]:
+            def _supply_hs(inp: torch.Tensor, val: torch.Tensor, _m: torch.nn.Module = supply_model) -> list[torch.Tensor]:
                 if isinstance(_m, VocabFusionTransformer) and _m.arm == "v10_reduced":
                     c_in = map_aa_tokens_to_murphy10(inp.clamp(0, 19))
                     c_in = torch.where(inp == BOS_TOKEN_ID, torch.full_like(c_in, 10), c_in)
@@ -161,38 +161,38 @@ def evaluate_checkpoints(
                 assert hs is not None
                 return hs
 
-            s1_probes = evaluate_layerwise_ridge_probes(
-                _s1_hs,
-                s1_bundle.eval_unseen_fold,
-                objective=s1_spec.objective,
-                eval_suite=s1_bundle.eval_suite,
+            supply_probes = evaluate_layerwise_ridge_probes(
+                _supply_hs,
+                supply_bundle.eval_unseen_fold,
+                objective=supply_spec.objective,
+                eval_suite=supply_bundle.eval_suite,
                 max_probe_seqs=int(max_probe_seqs),
                 batch_size=int(batch_size),
                 precision=eff_prec,
                 device=dev,
             )
-            per_l = s1_probes.get("per_layer") or []
+            per_l = supply_probes.get("per_layer") or []
             evaluations.append(
                 {
-                    "run_id": s1_spec.run_id,
+                    "run_id": supply_spec.run_id,
                     "checkpoint_file": ckpt_path.name,
                     "checkpoint_sha256": sha256_file(ckpt_path),
-                    "family": s1_spec.suite,
-                    "arch_id": s1_spec.vocab_fusion_arm or s1_spec.decoupled_arm or "star_transformer",
-                    "scale_id": s1_spec.scale_id,
-                    "objective": s1_spec.objective,
-                    "optimizer": s1_spec.optimizer,
+                    "family": supply_spec.suite,
+                    "arch_id": supply_spec.vocab_fusion_arm or supply_spec.decoupled_arm or "star_transformer",
+                    "scale_id": supply_spec.scale_id,
+                    "objective": supply_spec.objective,
+                    "optimizer": supply_spec.optimizer,
                     "epoch": int(ckpt.get("epoch_done", 0)),
                     "global_step": int(ckpt.get("global_step", 0)),
                     "layer_names": ["emb"] + [f"layer_{i}" for i in range(1, len(per_l))],
                     "hop3_legacy": {
                         "accuracy_by_layer": [float(r["hop3_acc"]) for r in per_l],
                         "emb": float(per_l[0]["hop3_acc"]) if per_l else None,
-                        "peak": s1_probes.get("best_hop3_acc"),
-                        "final": s1_probes.get("last_hop3_acc"),
+                        "peak": supply_probes.get("best_hop3_acc"),
+                        "final": supply_probes.get("last_hop3_acc"),
                     } if per_l else None,
-                    "masked_multihop": s1_probes.get("masked_multihop"),
-                    "masked_hop3": (s1_probes.get("masked_multihop") or {}).get("3_hop"),
+                    "masked_multihop": supply_probes.get("masked_multihop"),
+                    "masked_hop3": (supply_probes.get("masked_multihop") or {}).get("3_hop"),
                 }
             )
             continue

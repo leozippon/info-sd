@@ -39,8 +39,8 @@ from src.infosd.multimodal import (  # noqa: E402
 from src.infosd.multimodal_design.evaluation import (  # noqa: E402
     build_mini_synthetic_gt_bundle_in_memory,
 )
-from src.infosd.multimodal_design.spec import S1MultimodalRunSpec  # noqa: E402
-from src.infosd.multimodal_design.training import execute_s1_multimodal_run  # noqa: E402
+from src.infosd.multimodal_design.spec import MultimodalSupplyRunSpec  # noqa: E402
+from src.infosd.multimodal_design.training import execute_multimodal_supply_run  # noqa: E402
 from src.infosd.supply_demand.corpus import atomic_write_gzip_json  # noqa: E402
 from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 from src.infosd.supply_demand.spec import AA20  # noqa: E402
@@ -329,7 +329,7 @@ def _gloo_ddp_train_eval_worker(rank: int, world_size: int, port: int, bundle_di
         mini_s1 = build_mini_synthetic_gt_bundle_in_memory(
             n_train=18, n_eval=10, seq_len=24, m_families=6, seed=91
         )
-        s1_spec = S1MultimodalRunSpec(
+        s1_spec = MultimodalSupplyRunSpec(
             run_id="ddp_s1_4_decoupled",
             suite="s1_4_decoupled",
             pool_kind="synthetic_gt_100m",
@@ -341,7 +341,7 @@ def _gloo_ddp_train_eval_worker(rank: int, world_size: int, port: int, bundle_di
             batch_size=4,
             precision="fp32_strict",
         )
-        execute_s1_multimodal_run(
+        execute_multimodal_supply_run(
             s1_spec,
             mini_s1,
             out_root / "s1_ddp",

@@ -10,7 +10,7 @@ import pytest
 
 from scripts.supply_calibration.run_multimodal_supply_suite import (
     _compute_deduplicated_write_dynamics,
-    compute_s1_2_endpoint_paired_contrasts,
+    compute_optimizer_endpoint_paired_contrasts,
 )
 from scripts.supply_calibration.summarize_architecture_supply_suite import (
     _estimate_onset_epochs,
@@ -231,8 +231,8 @@ def test_takeoff_abs005_deduplication_and_endpoint_only_bootstrap() -> None:
         treat_docs.append(t_doc)
         treat_docs_perturbed_traj.append(t_pert)
 
-    c1 = compute_s1_2_endpoint_paired_contrasts(treat_docs, baseline_docs=base_docs, n_boot=200, seed=11)
-    c2 = compute_s1_2_endpoint_paired_contrasts(treat_docs_perturbed_traj, baseline_docs=base_docs, n_boot=200, seed=11)
+    c1 = compute_optimizer_endpoint_paired_contrasts(treat_docs, baseline_docs=base_docs, n_boot=200, seed=11)
+    c2 = compute_optimizer_endpoint_paired_contrasts(treat_docs_perturbed_traj, baseline_docs=base_docs, n_boot=200, seed=11)
     assert c1 == c2
     assert c1 is not None
     fp32_blk = c1["contrasts"]["precision_fp32_strict_vs_bf16"]

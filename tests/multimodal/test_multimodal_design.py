@@ -19,13 +19,13 @@ from src.infosd.multimodal_design import (
     BypassEngramLookup,
     DecoupledMultimodalTransformer,
     MultimodalStarTransformer,
-    S1MultimodalRunSpec,
+    MultimodalSupplyRunSpec,
     SE3InvariantContinuousEncoder,
     VocabFusionTransformer,
     build_mini_synthetic_gt_bundle_in_memory,
     build_pure_random_multitrack_bundle,
     configure_synthetic_star_flags,
-    execute_s1_multimodal_run,
+    execute_multimodal_supply_run,
 )
 from src.infosd.supply_demand.vocab_natural import train_protein_bpe_tokenizer
 
@@ -73,7 +73,7 @@ def test_bypass_engram_strict_anti_leakage_and_k7_guard() -> None:
         BypassEngramLookup(d_model=64, orders=(3, 7), n_heads_per_order=2, d_mem=32)
 
     with pytest.raises(ValueError, match="forbidden"):
-        S1MultimodalRunSpec(
+        MultimodalSupplyRunSpec(
             run_id="bad_engram_spec",
             suite="s1_3_vocab_fusion",
             pool_kind="pure_random_single",
@@ -175,7 +175,7 @@ def test_end_to_end_s1_smoke_execution(tmp_path: Path) -> None:
     mini_bundle = build_mini_synthetic_gt_bundle_in_memory(n_train=48, n_eval=24, seq_len=32, m_families=8)
 
     # 1. S1.1 MDM-Cosine with cross-mask OOD, ddG downstream, and layerwise probes
-    spec_11 = S1MultimodalRunSpec(
+    spec_11 = MultimodalSupplyRunSpec(
         run_id="smoke_s1_1_mdm_cosine",
         suite="s1_1_paradigms",
         pool_kind="synthetic_gt_100m",
@@ -185,7 +185,7 @@ def test_end_to_end_s1_smoke_execution(tmp_path: Path) -> None:
         eval_epochs=(1, 2),
         batch_size=16,
     )
-    r11 = execute_s1_multimodal_run(spec_11, mini_bundle, tmp_path / "s1_out", device=dev, eval_draws=2, install_signal_handlers=False)
+    r11 = execute_multimodal_supply_run(spec_11, mini_bundle, tmp_path / "s1_out", device=dev, eval_draws=2, install_signal_handlers=False)
     assert r11["status"] == "complete"
     assert "cross_mask_ood" in r11["final_eval"]
     assert r11["final_eval"]["cross_mask_ood"]["applicable"] is True
@@ -194,7 +194,7 @@ def test_end_to_end_s1_smoke_execution(tmp_path: Path) -> None:
     assert r11["write_dynamics"]["E_gen"] is not None
 
     # 2. S1.4 Read-Write Decoupled smoke run
-    spec_dec = S1MultimodalRunSpec(
+    spec_dec = MultimodalSupplyRunSpec(
         run_id="smoke_s1_4_decoupled",
         suite="s1_4_decoupled",
         pool_kind="synthetic_gt_100m",
@@ -206,7 +206,7 @@ def test_end_to_end_s1_smoke_execution(tmp_path: Path) -> None:
         decoupled_arm="read_write_decoupled",
         batch_size=16,
     )
-    r_dec = execute_s1_multimodal_run(spec_dec, mini_bundle, tmp_path / "s1_out", device=dev, eval_draws=2, install_signal_handlers=False)
+    r_dec = execute_multimodal_supply_run(spec_dec, mini_bundle, tmp_path / "s1_out", device=dev, eval_draws=2, install_signal_handlers=False)
     assert r_dec["status"] == "complete"
     assert "flow_recon_rmse" in r_dec["final_eval"]["decoupled_write"]
 
@@ -214,7 +214,7 @@ def test_end_to_end_s1_smoke_execution(tmp_path: Path) -> None:
     rand_b = build_pure_random_multitrack_bundle(
         pool_kind="pure_random_dual_coupled", nominal_params=50_000, capacity_multiplier=0.5, seq_len=32, n_eval_seqs=16
     )
-    spec_rec = S1MultimodalRunSpec(
+    spec_rec = MultimodalSupplyRunSpec(
         run_id="smoke_s1_3_recommended",
         suite="s1_3_vocab_fusion",
         pool_kind="pure_random_dual_coupled",
@@ -229,7 +229,7 @@ def test_end_to_end_s1_smoke_execution(tmp_path: Path) -> None:
         eval_downstream=False,
         eval_layerwise_probes=False,
     )
-    r_rec = execute_s1_multimodal_run(spec_rec, rand_b, tmp_path / "s1_out", device=dev, eval_draws=2, install_signal_handlers=False)
+    r_rec = execute_multimodal_supply_run(spec_rec, rand_b, tmp_path / "s1_out", device=dev, eval_draws=2, install_signal_handlers=False)
     assert r_rec["status"] == "complete"
     assert r_rec["parameter_breakdown"]["total_param_rel_error"] < 0.01
 
@@ -265,7 +265,7 @@ def test_non20_vocab_arms_lease_heartbeat_and_suite_probes(tmp_path: Path) -> No
         lease = lm.try_claim(run_id)
         assert lease is not None
         lm.heartbeat(lease)
-        spec_v = S1MultimodalRunSpec(
+        spec_v = MultimodalSupplyRunSpec(
             run_id=run_id,
             suite="s1_3_vocab_fusion",
             pool_kind="synthetic_gt_100m",
@@ -279,7 +279,7 @@ def test_non20_vocab_arms_lease_heartbeat_and_suite_probes(tmp_path: Path) -> No
             eval_downstream=False,
             eval_layerwise_probes=probes,
         )
-        rv = execute_s1_multimodal_run(
+        rv = execute_multimodal_supply_run(
             spec_v,
             mini_bundle,
             tmp_path / "s1_reg",

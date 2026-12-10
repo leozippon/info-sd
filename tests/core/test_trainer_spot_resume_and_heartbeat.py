@@ -23,9 +23,9 @@ from src.infosd.architectures import (
     is_arch_run_completed,
 )
 from src.infosd.multimodal_design import (
-    S1MultimodalRunSpec,
+    MultimodalSupplyRunSpec,
     build_mini_synthetic_gt_bundle_in_memory,
-    execute_s1_multimodal_run,
+    execute_multimodal_supply_run,
 )
 
 
@@ -42,7 +42,7 @@ def test_multimodal_periodic_checkpoint_fires_at_300s_despite_60s_heartbeats(
         seq_len=32,
         m_families=4,
     )
-    spec = S1MultimodalRunSpec(
+    spec = MultimodalSupplyRunSpec(
         run_id="s1_mm_hb_ckpt_decoupled",
         suite="s1_1_paradigms",
         pool_kind="synthetic_gt_100m",
@@ -100,7 +100,7 @@ def test_multimodal_periodic_checkpoint_fires_at_300s_despite_60s_heartbeats(
 
     monkeypatch.setattr(mm_training, "atomic_torch_save", _spy_save)
 
-    receipt = execute_s1_multimodal_run(
+    receipt = execute_multimodal_supply_run(
         spec,
         bundle,
         out_dir,

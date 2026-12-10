@@ -307,7 +307,7 @@ def match_strict_iso_ptotal(
 
 
 @dataclass(frozen=True)
-class S1MultimodalRunSpec:
+class MultimodalSupplyRunSpec:
     """Unified specification for 1.1, 1.2, 1.3, and 1.4 supply-side multimodal & calibration runs."""
 
     run_id: str
@@ -448,7 +448,7 @@ class S1MultimodalRunSpec:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> S1MultimodalRunSpec:
+    def from_dict(cls, data: Mapping[str, Any]) -> MultimodalSupplyRunSpec:
         raw_gc = data.get("gradient_checkpointing", None)
         return cls(
             run_id=str(data["run_id"]),
@@ -518,7 +518,7 @@ __all__ = [
     "PAD_TOKEN_ID",
     "POOL_KINDS",
     "PRECISIONS",
-    "S1MultimodalRunSpec",
+    "MultimodalSupplyRunSpec",
     "S1_SUITES",
     "SCALE_ORDER",
     "SCALE_SPECS",
