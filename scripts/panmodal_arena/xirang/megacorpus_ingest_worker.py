@@ -56,6 +56,18 @@ class LeaseLost(RuntimeError):
     pass
 
 
+class _CountingReader:
+    """File-like wrapper that counts the bytes read through it."""
+
+    def __init__(self, raw: Any) -> None:
+        self.raw, self.n = raw, 0
+
+    def read(self, size: int = -1) -> bytes:
+        b = self.raw.read(size)
+        self.n += len(b)
+        return b
+
+
 class Hub:
     def __init__(self, url: str, token: str) -> None:
         self.url = url.rstrip("/")
@@ -97,6 +109,24 @@ class Hub:
             raise RuntimeError(f"Truncated hub download {rel}: {got} of {want} bytes")
         os.replace(tmp, dest)
         return dest
+
+    def extract_tar(self, rel: str, dest_dir: Path) -> None:
+        """Extract a tar from the hub while it streams in, so no copy of the tar itself takes scratch space; an
+        unsafe member path or a short stream fails the task."""
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        req = urllib.request.Request(f"{self.url}/file/{urllib.parse.quote(rel)}", headers=self.headers, method="GET")
+        with urllib.request.urlopen(req, timeout=900) as resp:
+            want = int(resp.headers.get("Content-Length", "-1"))
+            counted = _CountingReader(resp)
+            with tarfile.open(fileobj=counted, mode="r|") as tf:
+                for m in tf:
+                    if m.name.startswith("/") or ".." in Path(m.name).parts or not (m.isfile() or m.isdir()):
+                        raise RuntimeError(f"Unsafe member {m.name!r} in tar {rel}")
+                    tf.extract(m, dest_dir)
+            while counted.read(8 << 20):  # the tar's end-of-archive padding
+                pass
+        if want >= 0 and counted.n != want:
+            raise RuntimeError(f"Truncated hub stream {rel}: {counted.n} of {want} bytes")
 
     def stage(self, rel: str, src: Path) -> None:
         size = src.stat().st_size
@@ -218,13 +248,7 @@ def run_task(args: argparse.Namespace, hub: Hub, lease: LeasedTask, task: dict[s
                 for name in task["slice_files"]:
                     hub.fetch(f"{task['slice_dir_rel']}/{name}", db_dir / name)
             else:
-                with tarfile.open(hub.fetch(str(task["slice_rel"]), src / "slice.tar")) as tf:
-                    members = tf.getmembers()
-                    for m in members:
-                        if m.name.startswith("/") or ".." in Path(m.name).parts or not (m.isfile() or m.isdir()):
-                            raise RuntimeError(f"Unsafe member {m.name!r} in slice tar {task['slice_rel']}")
-                    tf.extractall(db_dir, members=members)
-                (src / "slice.tar").unlink()
+                hub.extract_tar(str(task["slice_rel"]), db_dir)
             quality: list[str] = []
             if task["quality"] == "experimental_structure":
                 quality = ["--experimental-structures"]

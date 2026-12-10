@@ -15,9 +15,9 @@
 #   never used; chosen when it fits all requested workers or more workers than tmpfs would.
 # - tmpfs (/dev/shm/megacorpus_sidecar): at most half of /dev/shm's free space, and processes plus tmpfs within
 #   MEGACORPUS_BUDGET_GIB (default 400) per pod, counting 6 GiB of memory per worker (measured peak 3.6 GiB).
-#   Structure workers (16 GiB each: a 4.5 GB slice tar and its extraction, then work space) take structure slices
-#   first and sequence chunks when none are left; as many as fit, the rest take sequence chunks and shield delta
-#   screens of single shards (9 GiB each).
+#   As many workers as fit are structure workers (12 GiB each: a 4.6 GB slice extracted as it streams in, plus
+#   7 GiB of work space for ~6 MB shards), taking structure slices first and other tasks when none are left; the
+#   rest take sequence chunks and shield delta screens of single shards (9 GiB each).
 #   Workers stop taking tasks if training's own /dev/shm use eats into that half.
 # Each worker is pinned to <cpu_list> at nice 19 / idle I/O priority, and every process it starts is capped at
 # MEGACORPUS_MEM_GIB (default 16; 32 for structure workers, whose Foldseek reserves more address space) of address
@@ -66,10 +66,10 @@ setsid bash -c '
     n=$(( N < n_disk ? N : n_disk )); base=/var/tmp/megacorpus_sidecar; min_free=$reserve; n_struct=0
   else
     n=$(( N < n_shm ? N : n_shm )); base=/dev/shm/megacorpus_sidecar
-    # each structure worker needs 7 GiB more tmpfs than a sequence worker (16 vs 9), within both limits
-    n_struct=$(( (shm / 2 - 2 - n * 9) / 7 )); n_mem=$(( (budget - 2 - n * 15) / 7 ))
+    # each structure worker needs 3 GiB more tmpfs than a sequence worker (12 vs 9), within both limits
+    n_struct=$(( (shm / 2 - 2 - n * 9) / 3 )); n_mem=$(( (budget - 2 - n * 15) / 3 ))
     n_struct=$(( n_struct < n_mem ? n_struct : n_mem )); n_struct=$(( n_struct < n ? n_struct : n ))
-    min_free=$(( shm - n_struct * 16 - (n - n_struct) * 9 - 2 ))  # the rest of /dev/shm stays with training
+    min_free=$(( shm - n_struct * 12 - (n - n_struct) * 9 - 2 ))  # the rest of /dev/shm stays with training
   fi
   [ "$n" -gt 0 ] || { log "no room: /var/tmp free ${disk:-?} GiB, /dev/shm free ${shm:-?} GiB; inert"; exit 0; }
   mkdir -p "$base/home" || { log "cannot create $base; inert"; exit 0; }
@@ -78,7 +78,7 @@ setsid bash -c '
   if [ "$base" = /var/tmp/megacorpus_sidecar ]; then
     group "$n" q "" "$scratch" 16
   else
-    group "$n_struct" s struct3d_foldseek_flat,named_seq_chunk 16 32
+    group "$n_struct" s struct3d_foldseek_flat,named_seq_chunk,shield_delta_screen 7 32
     group "$(( n - n_struct ))" q named_seq_chunk,shield_delta_screen 8 16
   fi
   wait

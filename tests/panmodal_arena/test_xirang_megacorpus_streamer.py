@@ -1115,3 +1115,43 @@ def test_source_cluster_ids_flow_from_mmseqs_and_a3m_sources_into_chunk_records(
     args = _parse("--source-tag", "bfd", "--source", str(tar_p), "--source-format", "a3m_tar",
                   "--source-cluster-kind", "bfd_a3m_entry")
     assert b"".join(orch._iter_source_fasta_lines(args, 0)) == b">r0 SC=0\nACDEF\n>m1 SC=0\nACDEF\n>r1 SC=1\nGHIKL\n"
+
+
+def test_worker_extracts_slice_tars_from_the_stream_and_rejects_short_or_unsafe_ones(tmp_path: Path) -> None:
+    from scripts.panmodal_arena.xirang.megacorpus_ingest_worker import Hub
+
+    def _tar(members: dict[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for name, data in members.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+        return buf.getvalue()
+
+    good = _tar({"db": b"x" * 5000, "db.index": b"0\t0\t5000\n"})
+    blobs = {"/file/good.tar": good, "/file/short.tar": good[:3000], "/file/unsafe.tar": _tar({"../db": b"x"})}
+
+    class _H(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = blobs[self.path]
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(good) if self.path == "/file/short.tar" else len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a: object) -> None:
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        hub = Hub(f"http://127.0.0.1:{srv.server_address[1]}", "t")
+        hub.extract_tar("good.tar", tmp_path / "ok")
+        assert (tmp_path / "ok/db").read_bytes() == b"x" * 5000 and sorted(p.name for p in (tmp_path / "ok").iterdir()) == ["db", "db.index"]
+        with pytest.raises(Exception):
+            hub.extract_tar("short.tar", tmp_path / "short")
+        with pytest.raises(RuntimeError, match="Unsafe member"):
+            hub.extract_tar("unsafe.tar", tmp_path / "unsafe")
+    finally:
+        srv.shutdown()
