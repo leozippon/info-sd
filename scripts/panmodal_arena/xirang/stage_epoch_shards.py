@@ -11,6 +11,7 @@ the staging root's ledger of verified shards (`.verified_shards.json`), which is
 
 Where the bytes come from is a single callable, `open_source(rel)`, returning a readable binary stream for a path
 relative to the corpus root (`boot_flagship.shard_source`: the file hub on node 0, node 0's relay on the others).
+The boot imports this module only once the repository and the trainer's Python deps are on the path.
 """
 from __future__ import annotations
 
@@ -25,6 +26,8 @@ import threading
 import time
 from typing import Any, BinaryIO
 
+from src.infosd.panmodal_arena.epoch_shard_plan import plan_epoch_shards
+
 MANIFEST_FILENAME = "shard_manifest.json"
 MANIFEST_SIDECAR_FILENAME = f"{MANIFEST_FILENAME}.sha256"
 LEDGER_FILENAME = ".verified_shards.json"
@@ -33,6 +36,17 @@ CHUNK = 8 * 1024 * 1024
 
 OpenSource = Callable[[str], BinaryIO]
 VerifyShard = Callable[[Mapping[str, Any], Path], Any]
+
+
+def epoch_plan(index_path: Path, plan_spec: Mapping[str, Any], epoch: int) -> tuple[dict[str, Any], list[Mapping[str, Any]]]:
+    """`epoch`'s plan over the staged index file (the launch spec's `epoch_plan`: seed and budgets) and the index
+    entries of the shards it stages."""
+    raw = index_path.read_bytes()
+    payload = json.loads(raw)
+    plan = plan_epoch_shards(payload, hashlib.sha256(raw).hexdigest(), int(plan_spec["seed"]), int(epoch),
+                             plan_spec["budgets"])
+    by_rel = {str(e["rel_path"]): e for e in (*payload["seq_shards"], *payload["struct3d_shards"])}
+    return plan, [by_rel[rel] for rel in (*plan["seq_shards"], *plan["struct3d_shards"])]
 
 
 def shard_rel_path(entry: Mapping[str, Any]) -> str:

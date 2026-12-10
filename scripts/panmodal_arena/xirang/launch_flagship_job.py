@@ -13,7 +13,9 @@ The rendered job body exists only in a mode-600 temporary file that is deleted a
 is printed.
 
 `flagship_track_a_launch_spec.json` is the production Track-A spec; `create` refuses it until every `<PLACEHOLDER>` is
-filled in. To stop a run, put `stop_and_checkpoint.json` under `<run_dir>/control/`: the trainer seals `ckpt_latest.pt`,
+filled in. A training spec carries `epoch_plan` (`{"seed": <the trainer's --seed>, "budgets": {...}}`, see
+`src/infosd/panmodal_arena/epoch_shard_plan.py`): the boot stages and trains one epoch's shards at a time and stages
+the next epoch's at each epoch boundary. To stop a run, put `stop_and_checkpoint.json` under `<run_dir>/control/`: the trainer seals `ckpt_latest.pt`,
 the boot uploads it and the job exits (`stop` is only for a job that does not). Relaunching with the same `run_dir`
 resumes from that checkpoint; the boot never applies the same control file content twice. The trainer's milestone
 retention cap prunes only node 0's `/dev/shm` copies: every milestone checkpoint uploaded to `<run_dir>` stays there.
@@ -38,7 +40,7 @@ COMPUTE = str(Path.home() / "compute/bin/compute")
 TEMPLATE = Path(__file__).with_name("flagship_job_template.json")
 SAFE_VALUE = re.compile(r"^[A-Za-z0-9_.:/@+=,-]+$")
 JOB_NAME = re.compile(r"^[a-z][a-z0-9-]{2,30}[a-z0-9]$")  # Xirang accepts 4-32 characters of [a-z0-9-]
-TRAINING_SPEC_KEYS = ("nnodes", "track", "run_dir", "index_dir", "shard_root")
+TRAINING_SPEC_KEYS = ("nnodes", "track", "run_dir", "index_dir", "shard_root", "epoch_plan")
 EVAL_SPEC_KEYS = ("nnodes", "run_dir", "milestone_eval")
 # Queue node types: 8 x A100 (training) and 4 x A100 (milestone evaluation; fits the CPU quota left by training)
 NODE_SHAPES = {

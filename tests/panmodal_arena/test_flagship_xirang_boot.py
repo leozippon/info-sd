@@ -19,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.panmodal_arena.xirang import boot_flagship  # noqa: E402
 from scripts.panmodal_arena.xirang import stage_epoch_shards as stager  # noqa: E402
+from src.infosd.panmodal_arena.epoch_shard_plan import EPOCH_BOUNDARY_FILENAME, EPOCH_BOUNDARY_SCHEMA  # noqa: E402
 
 # Stand-in for the index contract (per-file sizes and digests in each entry, `verify_staged_shard`) until it lands
 TRAINING_FILES = ("offsets.bin", "tokens.bin")
@@ -59,6 +60,79 @@ class _LocalSource:
     def __call__(self, rel: str):
         self.opened.append(rel)
         return (self.root / rel).open("rb")
+
+    open_file = __call__
+
+
+EPOCH_PLAN = {"seed": 11, "budgets": {"staged_tokens": {
+    "annotated_family": None, "source_cluster": 100, "cluster_less": None, "structure": 5}}}
+TRACK = "track_a_zero_leakage"
+
+
+def _write_corpus(shard_root: Path) -> bytes:
+    """An index of one resident annotated-family shard, three rotating source-cluster and two structure shards."""
+    seq = [{**_write_shard(shard_root, "seq_shards/af", b"AF"), "source_tag": "uniref",
+            "sampling_component": "annotated_family", "total_tokens_active": 100}]
+    seq += [{**_write_shard(shard_root, f"seq_shards/sc{i}", b"S%d" % i), "source_tag": "bfd",
+             "sampling_component": "source_cluster", "total_tokens_active": 100} for i in range(3)]
+    struct = [{**_write_shard(shard_root, f"struct3d_shards/st{i}", b"T%d" % i), "source_tag": "afdb",
+               "total_residues_active": 10} for i in range(2)]
+    return json.dumps({"seq_shards": seq, "struct3d_shards": struct}).encode()
+
+
+def _node(root: Path, rank: int, nnodes: int, hub, index: bytes, monkeypatch) -> boot_flagship.NodeContext:
+    """A node context over `root` with the index staged, as `NodeContext.stage` leaves it (minus deps and threads)."""
+    monkeypatch.setattr(boot_flagship, "SHM_ROOT", root)
+    monkeypatch.setenv("RANK", str(rank))
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    spec = {"nnodes": nnodes, "track": TRACK, "run_dir": "run", "shard_root": "corpus", "epoch_plan": EPOCH_PLAN}
+    node = boot_flagship.NodeContext(hub, spec)
+    node.verify_shard = _verify_staged_shard
+    node.index_path.parent.mkdir(parents=True)
+    node.index_path.write_bytes(index)
+    return node
+
+
+def _trainer(node: boot_flagship.NodeContext, script: list[tuple[int, int | None, int | None]], seen: list[dict]):
+    """Stand-in for torchrun: call k runs `script[k]` = (exit code, epoch of the checkpoint it seals or None, epoch it
+    completes with a boundary file or None), after noting the port offset, the staged shards and the checkpoint."""
+    steps = iter(script)
+
+    def train(extra_args=None, *, port_offset: int = 0) -> int:
+        rc, ckpt_epoch, completed = next(steps)
+        ckpt = node.latest_ckpt
+        seen.append({"port_offset": port_offset, "staged": sorted(stager.read_ledger(node.corpus_dir)),
+                     "ckpt": ckpt.read_bytes() if ckpt.is_file() else None})
+        if ckpt_epoch is not None:
+            body = json.dumps({"epoch": ckpt_epoch, "written_in_round": port_offset}).encode()
+            ckpt.parent.mkdir(parents=True, exist_ok=True)
+            ckpt.write_bytes(body)
+            Path(f"{ckpt}.sha256").write_text(f"{_sha(body)}  {ckpt.name}\n")
+        if completed is not None:
+            (node.out_dir / EPOCH_BOUNDARY_FILENAME).write_text(json.dumps({
+                "schema": EPOCH_BOUNDARY_SCHEMA, "run_id": "flagship", "track": TRACK, "completed_epoch": completed,
+                "next_epoch": completed + 1, "global_step": 10, "realized_tokens_seen": 1000,
+                "milestone_checkpoint": "ckpt_tok_000b.pt", "milestone_checkpoint_sha256": "0" * 64,
+                "written_utc": "2026-12-10T00:00:00Z"}))
+        return rc
+
+    return train
+
+
+def _records(node: boot_flagship.NodeContext) -> list[dict]:
+    return [json.loads(line) for line in node.staging_log_path.read_text().splitlines()]
+
+
+@pytest.fixture
+def epoch_loop(monkeypatch):
+    """Fresh relay state, fast polling, and the checkpoint-epoch stand-in (checkpoints here are JSON)."""
+    monkeypatch.setattr(boot_flagship._RelayHandler, "rounds", [])
+    monkeypatch.setattr(boot_flagship._RelayHandler, "seen", set())
+    monkeypatch.setattr(boot_flagship._RelayHandler, "staged", set())
+    monkeypatch.setattr(boot_flagship, "RELAY_POLL_SEC", 0.02)
+    monkeypatch.setattr(boot_flagship, "RELAY_WAIT_SEC", 20.0)
+    monkeypatch.setattr(boot_flagship, "STOP_NOTICE_SEC", 20.0)
+    monkeypatch.setattr(boot_flagship, "checkpoint_epoch", lambda path: json.loads(path.read_text())["epoch"])
 
 
 def test_a_tampered_shard_file_is_refused(tmp_path: Path) -> None:
@@ -214,3 +288,72 @@ def test_ingest_sidecar_never_fails_or_delays_the_boot(monkeypatch) -> None:
     for hub in (_Missing(), _Broken(), _Hanging()):
         boot_flagship.start_ingest_sidecar(hub, "infosd-flagship-shakedown")
     assert time.monotonic() - t0 < 2.0
+
+
+def test_both_nodes_advance_on_the_boundary_file_only(tmp_path: Path, monkeypatch, epoch_loop) -> None:
+    hub = _LocalSource(tmp_path / "hub")
+    index = _write_corpus(hub.root / "corpus")
+    peer = _node(tmp_path / "node1", 1, 2, None, index, monkeypatch)
+    lead = _node(tmp_path / "node0", 0, 2, hub, index, monkeypatch)  # SHM_ROOT stays node 0's: the relay serves it
+    lead_seen, peer_seen = [], []
+    # Epoch 0 ends at a boundary (checkpoint cursor at epoch 1); epoch 1 is paused: exit 0 without a new boundary
+    lead.train = _trainer(lead, [(0, 1, 0), (0, 1, None)], lead_seen)
+    peer.train = _trainer(peer, [(0, None, None), (0, None, None)], peer_seen)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), boot_flagship._RelayHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(boot_flagship, "RELAY_PORT", server.server_address[1])
+    outcome: dict[str, object] = {}
+
+    def run_lead() -> None:
+        try:
+            outcome["lead"] = boot_flagship.lead_epochs(lead)
+        except BaseException as exc:  # noqa: BLE001 - surfaced by the assertion below
+            outcome["lead"] = exc
+
+    lead_thread = threading.Thread(target=run_lead)
+    lead_thread.start()
+    try:
+        outcome["peer"] = boot_flagship.follow_epochs(peer)
+    finally:
+        lead_thread.join(30)
+        server.shutdown()
+        server.server_close()
+    assert outcome == {"lead": 0, "peer": 0}
+
+    lead_recs, peer_recs = _records(lead), _records(peer)
+    assert [r["epoch"] for r in lead_recs] == [r["epoch"] for r in peer_recs] == [0, 1]
+    assert [r["plan_sha256"] for r in lead_recs] == [r["plan_sha256"] for r in peer_recs]
+    assert [r["source"] for r in lead_recs + peer_recs] == ["hub", "hub", "relay", "relay"]
+    rotation = [lead_recs[1][k] for k in ("n_shards_planned", "n_shards_fetched", "n_shards_kept", "n_shards_freed")]
+    assert rotation == [3, 2, 1, 2]  # the annotated-family shard stays; one rotating shard of each pool is replaced
+    for seen in (lead_seen, peer_seen):
+        assert [s["port_offset"] for s in seen] == [0, 1]
+        assert seen[0]["staged"] != seen[1]["staged"] and "seq_shards/af" in seen[1]["staged"]
+    assert [s["staged"] for s in peer_seen] == [s["staged"] for s in lead_seen]
+    # The peer starts epoch 1 from node 0's checkpoint sealed at the boundary
+    assert peer_seen[0]["ckpt"] is None and peer_seen[1]["ckpt"] == lead_seen[1]["ckpt"] is not None
+
+
+def test_a_restarted_job_restages_the_interrupted_epoch(tmp_path: Path, monkeypatch, epoch_loop) -> None:
+    hub = _LocalSource(tmp_path / "hub")
+    index = _write_corpus(hub.root / "corpus")
+    first = _node(tmp_path / "first_job", 0, 1, hub, index, monkeypatch)
+    # Epoch 0 ends at a boundary; the trainer fails in epoch 1 after sealing a checkpoint there
+    first.train = _trainer(first, [(0, 1, 0), (1, 1, None)], [])
+    assert boot_flagship.lead_epochs(first) == 1  # a failure ends the job and does not advance the epoch
+
+    monkeypatch.setattr(boot_flagship._RelayHandler, "rounds", [])  # a new job, a new boot
+    second = _node(tmp_path / "second_job", 0, 1, hub, index, monkeypatch)
+    second.latest_ckpt.parent.mkdir(parents=True)
+    for name in (first.latest_ckpt.name, f"{first.latest_ckpt.name}.sha256"):  # the hydrated resume checkpoint
+        (second.latest_ckpt.parent / name).write_bytes((first.latest_ckpt.parent / name).read_bytes())
+    seen: list[dict] = []
+    second.train = _trainer(second, [(0, None, None)], seen)
+    assert boot_flagship.lead_epochs(second) == 0
+
+    (interrupted,) = [r for r in _records(first) if r["epoch"] == 1]
+    (restaged,) = _records(second)
+    assert restaged["epoch"] == 1 and restaged["plan_sha256"] == interrupted["plan_sha256"]
+    assert restaged["n_shards_fetched"] == restaged["n_shards_planned"] == 3
+    assert seen[0]["staged"] == sorted(stager.read_ledger(first.corpus_dir))
