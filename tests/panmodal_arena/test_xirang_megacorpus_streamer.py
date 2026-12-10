@@ -1345,7 +1345,7 @@ def test_afdb50_confidence_table_joins_cluster_confidence_by_sequence_hash(stagi
     members = [("P00001", "P00001", 1), ("P00001", "P00002", 2), ("P00001", "A0A131MBU3-12", 3), ("P00001", "F00004", 4),
                ("P00005", "P00005", 1), ("P00005", "P00006", 2), ("P00005", "P00007", 2), ("P00008", "P00008", 1)]
 
-    def _write_inputs(rows: list[tuple[str, str, int]]) -> None:
+    def _write_inputs(rows: list[tuple[str, str, int]], reps: str = reps) -> None:
         (root / "_staging/reps.tsv.gz").write_bytes(gzip.compress(reps.encode()))
         (root / "_staging/members.tsv.gz").write_bytes(gzip.compress("".join(f"{r}\t{e}\t{f}\t9606\n" for r, e, f in rows).encode()))
 
@@ -1375,10 +1375,18 @@ def test_afdb50_confidence_table_joins_cluster_confidence_by_sequence_hash(stagi
         man_p.read_bytes()).hexdigest()
     assert (man["n_rows"], man["rows_per_kind"], man["coverage"]) == (3, {"exact": 2, "cluster_average": 1}, 5 / 8)
     assert man["afdb50_entries"] == {"n": 8, "exact": 2, "cluster_average": 3, "none": 3, "not_in_members_file": 1,
-                                     "without_header": 0}
+                                     "accession_listed_several_times": 0, "without_header": 0}
     assert (man["cluster_flags"]["representative"], man["cluster_flags"]["member"]) == (1, [2])
     with pytest.raises(RuntimeError, match="already built"):
         _build("_staging/conf")
+
+    # an accession listed twice (two AFDB entries under it, in two clusters that both count it) gets no confidence
+    _write_inputs(members + [("P00001", "P00010", 2), ("P00005", "P00010", 2)],
+                  "P00001\t0\t3\t60\t60\t90.0\t80.0\t9606\nP00005\t0\t4\t60\t60\t65.0\t72.0\t9606\n")
+    _build("_staging/conf_twice")
+    man = json.loads((root / "_staging/conf_twice/afdb50_confidence_manifest.json").read_text())
+    assert (man["afdb50_entries"]["accession_listed_several_times"], man["afdb50_entries"]["cluster_average"]) == (1, 3)
+    assert (man["cluster_flags"]["member"], man["cluster_flags"]["members_file_extra_rows"]) == ([2], 1)
 
     # a release whose representatives' own rows carry two flags is refused rather than guessed
     _write_inputs([(r, e, 2 if e == "P00005" else f) for r, e, f in members])

@@ -811,8 +811,10 @@ def cmd_build_afdb50_confidence_table(args: argparse.Namespace) -> None:
     `exact`: the entry is a representative of a cluster in file 2 (which lists no singletons), with its own
     `repPlddt`; `cluster_average`: a member of such a cluster, with the cluster's `avgPlddt`; other entries are absent.
     Which `cluFlag` values mark members is read from the data, not assumed: representatives' own rows must share one
-    flag, and exactly one set of flags must reproduce file 2's `nMem` for every cluster. Entries sharing a sequence
-    give one row: `exact` beats `cluster_average`, and within a kind the minimum wins.
+    flag, and exactly one set of flags must reproduce file 2's `nMem` best, for all clusters but at most as many as
+    file 5 has extra rows of AFDB50 accessions listed several times. Such an accession (several AFDB entries, e.g.
+    fragments, under one accession) cannot be joined to its sequences and gets no confidence. Entries sharing a
+    sequence give one row: `exact` beats `cluster_average`, and within a kind the minimum wins.
 
     The slices' amino-acid and header DBs come in one at a time and file 5 is streamed; peak memory is
     `AFDB50_CONFIDENCE_BYTES_PER_ENTRY` per AFDB50 entry plus 1.5 GiB (about 14 GiB for 67M entries), checked once
@@ -866,8 +868,8 @@ def cmd_build_afdb50_confidence_table(args: argparse.Namespace) -> None:
     n_reps, n_u, nf = rep_acc.size, uacc.size, MAX_CLUSTER_FLAGS
 
     per_rep_flag = np.zeros(n_reps * nf, dtype=np.int64)  # rows per (file-2 cluster, flag)
-    rep_own_rows = np.zeros(n_reps, dtype=np.int64)
-    rows_per_flag, own_rep_rows_per_flag, afdb50_rows_per_flag = (np.zeros(nf, dtype=np.int64) for _ in range(3))
+    own_per_rep_flag = np.zeros(n_reps * nf, dtype=np.int64)  # the representative's own rows per (cluster, flag)
+    rows_per_flag, afdb50_rows_per_flag = np.zeros(nf, dtype=np.int64), np.zeros(nf, dtype=np.int64)
     u_rep = np.full(n_u, -1, dtype=np.int32)  # per AFDB50 accession: its file-2 cluster, flag, and own-row status
     u_flag = np.zeros(n_u, dtype=np.int8)
     u_own = np.zeros(n_u, dtype=bool)
@@ -887,42 +889,49 @@ def cmd_build_afdb50_confidence_table(args: argparse.Namespace) -> None:
             e_hit = uacc[np.minimum(ep, n_u - 1)] == ent
             own = rep == ent
             per_rep_flag += np.bincount(rp[r_hit] * nf + flag[r_hit], minlength=n_reps * nf)
-            rep_own_rows += np.bincount(rp[r_hit & own], minlength=n_reps)
+            own_per_rep_flag += np.bincount(rp[r_hit & own] * nf + flag[r_hit & own], minlength=n_reps * nf)
             rows_per_flag += np.bincount(flag, minlength=nf)
-            own_rep_rows_per_flag += np.bincount(flag[r_hit & own], minlength=nf)
             afdb50_rows_per_flag += np.bincount(flag[e_hit], minlength=nf)
             u = ep[e_hit]
             np.add.at(u_rows, u, 1)
             u_rep[u] = np.where(r_hit[e_hit], rp[e_hit], -1)
             u_flag[u] = flag[e_hit]
             u_own[u] = own[e_hit]
-    if np.any(u_rows > 1):
-        raise RuntimeError(f"{int((u_rows > 1).sum()):,} AFDB50 accessions have several rows in {args.members_tsv}")
-    if np.any(rep_own_rows != 1):
+    ambiguous = u_rows > 1
+    n_extra_rows = int((u_rows[ambiguous] - 1).sum())
+    r_u = np.minimum(np.searchsorted(uacc, rep_acc), n_u - 1)
+    ambiguous_rep = ambiguous[r_u] & (uacc[r_u] == rep_acc)
+    own_rows = own_per_rep_flag.reshape(n_reps, nf)
+    rep_own_rows = own_rows.sum(axis=1)
+    if np.any(np.where(ambiguous_rep, rep_own_rows < 1, rep_own_rows != 1)):
         raise RuntimeError(f"{int((rep_own_rows != 1).sum()):,} representatives of {args.reps_tsv} lack exactly one "
                            f"own row in {args.members_tsv}")
-    rep_flags = np.flatnonzero(own_rep_rows_per_flag).tolist()
+    rep_flags = np.flatnonzero(own_rows[~ambiguous_rep].sum(axis=0)).tolist()
+    del own_per_rep_flag, own_rows
     if len(rep_flags) != 1:
         raise RuntimeError(f"representatives' own rows carry cluFlag {rep_flags}, not one flag")
     counts = per_rep_flag.reshape(n_reps, nf)
     census = {int(f): int(c) for f, c in enumerate(counts.sum(axis=0)) if c}
     if len(census) > 6:
         raise RuntimeError(f"too many cluFlag values in file-2 clusters to test: {census}")
-    matches = [set(s) for r in range(1, len(census) + 1) for s in itertools.combinations(census, r)
-               if np.array_equal(counts[:, list(s)].sum(axis=1), n_mem)]
-    if len(matches) != 1:
-        raise RuntimeError(f"{len(matches)} sets of cluFlag values reproduce nMem of every cluster in {args.reps_tsv} "
-                           f"(rows per flag in its clusters: {census}); the flag coding is not what this step reads")
+    misses = {s: int(np.count_nonzero(counts[:, list(s)].sum(axis=1) != n_mem))
+              for r in range(1, len(census) + 1) for s in itertools.combinations(census, r)}
+    fewest = min(misses.values())
+    matches = [set(s) for s, m in misses.items() if m == fewest]
+    if len(matches) != 1 or fewest > n_extra_rows:
+        raise RuntimeError(f"{len(matches)} sets of cluFlag values reproduce nMem of all but {fewest:,} clusters in "
+                           f"{args.reps_tsv}, where at most {n_extra_rows:,} may differ (rows per flag in its clusters: "
+                           f"{census}); the flag coding is not what this step reads")
     member_flags = sorted(matches[0] - set(rep_flags))
     del per_rep_flag, counts
 
-    in_cluster = u_rep >= 0
+    in_cluster = (u_rep >= 0) & ~ambiguous
     exact = u_own & in_cluster
     member = ~u_own & in_cluster & np.isin(u_flag, member_flags)
     kind = np.where(exact, 1, np.where(member, 2, 0)).astype(np.uint8)[inv]
     plddt = np.where(exact, rep_plddt[u_rep], avg_plddt[u_rep]).astype(np.float32)[inv]
-    n_unlisted = int((u_rows == 0)[inv].sum())
-    del uacc, u_rep, u_flag, u_own, u_rows, exact, member, inv
+    n_unlisted, n_ambiguous = int((u_rows == 0)[inv].sum()), int(ambiguous[inv].sum())
+    del uacc, u_rep, u_flag, u_own, u_rows, ambiguous, exact, member, inv
     valued = np.flatnonzero(kind)
     cols = sha.view(">u8")  # four big-endian words per digest: their order is the digest's byte order
     order = valued[np.lexsort((plddt[valued], kind[valued], *(cols[valued, j] for j in (3, 2, 1, 0))))]
@@ -950,10 +959,12 @@ def cmd_build_afdb50_confidence_table(args: argparse.Namespace) -> None:
         "n_rows": int(rows.size),
         "rows_per_kind": {name: int((table["kind"] == k).sum()) for k, name in CONFIDENCE_KINDS.items()},
         "afdb50_entries": {"n": int(n), **n_by_kind, "none": int(n - sum(n_by_kind.values())),
-                           "not_in_members_file": n_unlisted, "without_header": n_no_header},
+                           "not_in_members_file": n_unlisted, "accession_listed_several_times": n_ambiguous,
+                           "without_header": n_no_header},
         "coverage": sum(n_by_kind.values()) / n,
         "cluster_flags": {"representative": rep_flags[0], "member": member_flags,
                           "nmem_counts_representative": rep_flags[0] in matches[0],
+                          "nmem_mismatched_clusters": fewest, "members_file_extra_rows": n_extra_rows,
                           "rows_per_flag": {int(f): int(c) for f, c in enumerate(rows_per_flag) if c},
                           "afdb50_rows_per_flag": {int(f): int(c) for f, c in enumerate(afdb50_rows_per_flag) if c}},
         "inputs": {"reps_tsv": args.reps_tsv, "members_tsv": args.members_tsv,
