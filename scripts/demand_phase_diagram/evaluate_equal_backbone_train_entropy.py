@@ -206,7 +206,7 @@ def audit_split_backbone_coverage(
     }
 
 
-def build_s2_3_equal_backbone_splits(
+def build_equal_backbone_splits(
     *,
     stage2_bundle_dir: Path,
     knob3_m2000_bundle_dir: Path,
@@ -417,7 +417,7 @@ def _eval_single_split_full(
 
 
 @torch.no_grad()
-def evaluate_s2_3_checkpoints(
+def evaluate_equal_backbone_checkpoints(
     *,
     s2b_checkpoints_dir: Path,
     m2000_checkpoints_dir: Path,
@@ -525,7 +525,7 @@ def evaluate_s2_3_checkpoints(
                 list(range(n_shards)),
                 _build_shard_cmd,
                 gpus=gpu_ids[:n_shards],
-                label="s2-3-equal-backbone-eval",
+                label="equal-backbone-eval",
             )
             shard_docs = [json.loads(sp.read_text(encoding="utf-8")) for sp in shard_paths]
         finally:
@@ -785,7 +785,7 @@ def _norm_obj_3(raw: str) -> str:
     return "mdm" if c == "oa_uniform" else c
 
 
-def summarize_s2_3_equal_backbone_eval(
+def summarize_equal_backbone_eval(
     *,
     equal_splits_dir: Path,
     eval_receipts_json: Path,
@@ -1109,7 +1109,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.mode in ("build_splits", "all"):
         if args.knob3_m2000_bundle_dir is None:
             raise SystemExit("--knob3-m2000-bundle-dir is required for --mode build_splits")
-        build_s2_3_equal_backbone_splits(
+        build_equal_backbone_splits(
             stage2_bundle_dir=args.stage2_bundle_dir,
             knob3_m2000_bundle_dir=args.knob3_m2000_bundle_dir,
             splits_out_dir=args.equal_splits_dir,
@@ -1126,7 +1126,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "--knob3-m2000-bundle-dir, --s2b-checkpoints-dir, and --m2000-checkpoints-dir "
                 "are required for --mode eval_checkpoints"
             )
-        evaluate_s2_3_checkpoints(
+        evaluate_equal_backbone_checkpoints(
             s2b_checkpoints_dir=args.s2b_checkpoints_dir,
             m2000_checkpoints_dir=args.m2000_checkpoints_dir,
             stage2_bundle_dir=args.stage2_bundle_dir,
@@ -1145,7 +1145,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             git_commit=args.git_commit,
         )
     if args.mode in ("summarize", "all"):
-        summarize_s2_3_equal_backbone_eval(
+        summarize_equal_backbone_eval(
             equal_splits_dir=args.equal_splits_dir,
             eval_receipts_json=args.out_eval_json,
             s2b_runs_dir=args.s2b_runs_dir,

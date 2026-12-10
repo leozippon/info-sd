@@ -1,4 +1,4 @@
-"""Unit tests for Item 2 (`true_unseen_fold` vs `unseen_pfam`) and Item 4.1 (`s2_3` equal-backbone `H_train`)."""
+"""Unit tests for Item 2 (`true_unseen_fold` vs `unseen_pfam`) and Item 4.1 (equal-backbone `H_train`)."""
 from __future__ import annotations
 
 import hashlib
@@ -9,17 +9,17 @@ import pytest
 import torch
 
 from scripts.demand_phase_diagram.evaluate_phase_diagram_true_unseen_fold import (
-    build_phase63_true_unseen_fold_comparison_summary,
+    build_phase_diagram_true_unseen_fold_comparison_summary,
     evaluate_d5m_saved_checkpoints,
     filter_true_unseen_fold_indices,
 )
 from scripts.demand_phase_diagram.evaluate_equal_backbone_train_entropy import (
     audit_split_backbone_coverage,
     build_equal_weight_backbone_split,
-    build_s2_3_equal_backbone_splits,
-    evaluate_s2_3_checkpoints,
+    build_equal_backbone_splits,
+    evaluate_equal_backbone_checkpoints,
     extract_knob3_backbone_id,
-    summarize_s2_3_equal_backbone_eval,
+    summarize_equal_backbone_eval,
 )
 from scripts.demand_phase_diagram.summarize_demand_phase_and_panmodal import (
     summarize_phase_diagram_63,
@@ -116,7 +116,7 @@ def test_build_pfam_diversity_splits_unseen_pfam_vs_true_unseen_fold() -> None:
     assert train_topos_m8.isdisjoint(holdout_topos)
 
 
-def test_filter_true_unseen_fold_and_honest_null_phase63_integration(tmp_path: Path) -> None:
+def test_filter_true_unseen_fold_and_honest_null_phase_diagram_integration(tmp_path: Path) -> None:
     """Verify 3-channel overlap union, CPU forward eval on synthetic D=5M ckpt, and honest null on D=25M/100M."""
     retained, stats = filter_true_unseen_fold_indices(
         10,
@@ -129,7 +129,7 @@ def test_filter_true_unseen_fold_and_honest_null_phase63_integration(tmp_path: P
     assert stats["n_true_unseen_fold_retained"] == 5
     assert stats["any_overlap_fraction"] == pytest.approx(0.5)
 
-    # Synthetic end-to-end check of evaluate_d5m_saved_checkpoints + comparison + phase63 summary
+    # Synthetic end-to-end check of evaluate_d5m_saved_checkpoints + comparison + phase-diagram summary
     rng = np.random.default_rng(99)
 
     def _mk_seqs(prefix: str, n: int, L: int = 32) -> list[AnnotatedSequence]:
@@ -277,9 +277,9 @@ def test_filter_true_unseen_fold_and_honest_null_phase63_integration(tmp_path: P
 
     # Create matching D=5M receipt (with persisted ckpt) and D=25M receipt (without persisted ckpt)
     d5m_runs = tmp_path / "d5m_runs"
-    p63_runs = tmp_path / "p63_runs"
+    phase_diagram_runs = tmp_path / "phase_diagram_runs"
     d5m_runs.mkdir()
-    p63_runs.mkdir()
+    phase_diagram_runs.mkdir()
     r0 = ev_doc["runs"][0]
     pfam_h = r0["unseen_pfam_recheck"]["H_unseen_pfam"]
     pfam_h_cal = r0["unseen_pfam_recheck"]["H_unseen_pfam_cal"]
@@ -318,7 +318,7 @@ def test_filter_true_unseen_fold_and_honest_null_phase63_integration(tmp_path: P
         },
     )
     write_json_with_sha256(
-        p63_runs / "s2_1_phase_d25m_m64_ar_8m_e60.json",
+        phase_diagram_runs / "s2_1_phase_d25m_m64_ar_8m_e60.json",
         {
             "run_id": "s2_1_phase_d25m_m64_ar_8m_e60",
             "arm_id": "M64",
@@ -349,9 +349,9 @@ def test_filter_true_unseen_fold_and_honest_null_phase63_integration(tmp_path: P
     )
 
     out_comp = tmp_path / "comparison.json"
-    comp = build_phase63_true_unseen_fold_comparison_summary(
+    comp = build_phase_diagram_true_unseen_fold_comparison_summary(
         d5m_runs_dir=d5m_runs,
-        phase63_runs_dir=p63_runs,
+        phase_diagram_runs_dir=phase_diagram_runs,
         holdout_dir=holdout_dir,
         eval_receipts_paths=[out_eval],
         out_comparison_json=out_comp,
@@ -369,21 +369,21 @@ def test_filter_true_unseen_fold_and_honest_null_phase63_integration(tmp_path: P
     assert by_rid["s2_1_phase_d25m_m64_ar_8m_e60"]["true_unseen_fold"] is None
     assert by_rid["s2_1_phase_d25m_m64_ar_8m_e60"]["holdout_overlap_audit"]["n_cath_t_overlap"] == 2
 
-    p63_summary = summarize_phase_diagram_63(
+    phase_diagram_summary = summarize_phase_diagram_63(
         d5m_runs,
-        p63_runs,
+        phase_diagram_runs,
         true_unseen_fold_comparison_path=out_comp,
         git_commit="deadbeef",
     )
-    assert p63_summary["git_commit"] == "deadbeef"
-    assert p63_summary["bundle_sha256"] == b_sha
-    assert p63_summary["holdout_split_true_nature"] == "unseen_pfam_with_partial_cath_t_overlap"
-    s_by_rid = {r["run_id"]: r for r in p63_summary["runs"]}
+    assert phase_diagram_summary["git_commit"] == "deadbeef"
+    assert phase_diagram_summary["bundle_sha256"] == b_sha
+    assert phase_diagram_summary["holdout_split_true_nature"] == "unseen_pfam_with_partial_cath_t_overlap"
+    s_by_rid = {r["run_id"]: r for r in phase_diagram_summary["runs"]}
     assert s_by_rid["p2_mdiv_m64_ar_0p5m_e2"]["true_unseen_fold"] is not None
     assert s_by_rid["s2_1_phase_d25m_m64_ar_8m_e60"]["true_unseen_fold"] is None
 
 
-def test_s2_3_equal_backbone_split_builder_and_eval_summary(tmp_path: Path) -> None:
+def test_equal_backbone_split_builder_and_eval_summary(tmp_path: Path) -> None:
     """Verify legacy prefix-slice bug detection, equal-weight backbone split construction, and Eq. 4 conservation."""
     assert extract_knob3_backbone_id("T0p1_tr_A0A024RBG1_63") == "A0A024RBG1"
     assert extract_knob3_backbone_id("T0p1_M2000_hm_12asA00_0") == "12asA00"
@@ -418,7 +418,7 @@ def test_s2_3_equal_backbone_split_builder_and_eval_summary(tmp_path: Path) -> N
     assert eq_stats["n_distinct_backbones"] == 8
     assert eq_stats["mean_length"] == pytest.approx(hom_cov["mean_length"])
 
-    # End-to-end synthetic check of build_s2_3_equal_backbone_splits + evaluate_s2_3_checkpoints + summarize
+    # End-to-end synthetic check of build_equal_backbone_splits + evaluate_equal_backbone_checkpoints + summarize
     s2_bundle = tmp_path / "s2_bundle"
     m2k_bundle = tmp_path / "m2k_bundle"
     (s2_bundle / "splits").mkdir(parents=True)
@@ -489,7 +489,7 @@ def test_s2_3_equal_backbone_split_builder_and_eval_summary(tmp_path: Path) -> N
     )
 
     eq_splits_dir = tmp_path / "eq_splits"
-    sp_manifest = build_s2_3_equal_backbone_splits(
+    sp_manifest = build_equal_backbone_splits(
         stage2_bundle_dir=s2_bundle,
         knob3_m2000_bundle_dir=m2k_bundle,
         splits_out_dir=eq_splits_dir,
@@ -518,8 +518,8 @@ def test_s2_3_equal_backbone_split_builder_and_eval_summary(tmp_path: Path) -> N
         sp = Stage2RunSpec(run_id=rid, arm_id="T0p1_M2000", objective=obj, scale_id="0.5m", max_epochs=2, precision="fp32_strict")
         torch.save({"run_spec": sp.to_dict(), "epoch": 2, "model_state_dict": base_models[obj]}, m2k_ckpts / f"{rid}_final.pt")
 
-    out_eval = tmp_path / "s2_3_eval.json"
-    ev_res = evaluate_s2_3_checkpoints(
+    out_eval = tmp_path / "equal_backbone_eval.json"
+    ev_res = evaluate_equal_backbone_checkpoints(
         s2b_checkpoints_dir=s2b_ckpts,
         m2000_checkpoints_dir=m2k_ckpts,
         stage2_bundle_dir=s2_bundle,
@@ -537,9 +537,9 @@ def test_s2_3_equal_backbone_split_builder_and_eval_summary(tmp_path: Path) -> N
 
     empty_runs = tmp_path / "empty_runs"
     empty_runs.mkdir()
-    out_sum = tmp_path / "s2_3_summary.json"
-    out_mir = tmp_path / "s2_3_mirror.json"
-    summary = summarize_s2_3_equal_backbone_eval(
+    out_sum = tmp_path / "equal_backbone_summary.json"
+    out_mir = tmp_path / "equal_backbone_mirror.json"
+    summary = summarize_equal_backbone_eval(
         equal_splits_dir=eq_splits_dir,
         eval_receipts_json=out_eval,
         s2b_runs_dir=empty_runs,

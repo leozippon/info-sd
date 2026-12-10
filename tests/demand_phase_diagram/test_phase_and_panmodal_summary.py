@@ -23,7 +23,7 @@ def _write_json(path: Path, payload: dict) -> None:
 
 def test_phase_diagram_63_strict_delta_cal_and_boundaries(tmp_path: Path) -> None:
     d5m = tmp_path / "d5m"
-    p63 = tmp_path / "p63"
+    phase_diagram_dir = tmp_path / "phase_diagram_dir"
 
     # D=5M M=64 AR: over-memorized (Delta_cal > 0.25)
     _write_json(
@@ -94,7 +94,7 @@ def test_phase_diagram_63_strict_delta_cal_and_boundaries(tmp_path: Path) -> Non
 
     # D=100M M=1024 AR: calibrated generalizing
     _write_json(
-        p63 / "s2_1_phase_d100m_m1024_ar_8m_e20.json",
+        phase_diagram_dir / "s2_1_phase_d100m_m1024_ar_8m_e20.json",
         {
             "run_id": "s2_1_phase_d100m_m1024_ar_8m_e20",
             "arm_id": "M1024",
@@ -125,7 +125,7 @@ def test_phase_diagram_63_strict_delta_cal_and_boundaries(tmp_path: Path) -> Non
         },
     )
 
-    summary = summarize_phase_diagram_63(d5m, p63)
+    summary = summarize_phase_diagram_63(d5m, phase_diagram_dir)
     assert summary["counts"]["n_expected"] == 63
     assert summary["counts"]["n_runs_total"] == 3
     assert summary["counts"]["n_runs_complete"] == 3
@@ -358,7 +358,7 @@ def test_vocab_natural_and_uniref50_240m_and_cli(tmp_path: Path) -> None:
         [
             "--d5m-runs-dir",
             str(tmp_path / "empty1"),
-            "--phase63-runs-dir",
+            "--phase-diagram-runs-dir",
             str(tmp_path / "empty2"),
             "--panmodal-runs-dir",
             str(tmp_path / "empty3"),

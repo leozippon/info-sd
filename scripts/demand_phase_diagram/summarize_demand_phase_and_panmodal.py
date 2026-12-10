@@ -71,7 +71,7 @@ def _resolve_git_commit(explicit: str | None = None) -> str:
         return "unknown"
 
 
-def _resolve_phase63_bundle_sha256() -> tuple[str | None, dict[str, str]]:
+def _resolve_phase_diagram_bundle_sha256() -> tuple[str | None, dict[str, str]]:
     paths = {
         "5M": REPO_ROOT / "output/p2_m4096_bundle/bundle_manifest.json",
         "25M": REPO_ROOT
@@ -257,7 +257,7 @@ def _load_json_files(directory: Path) -> list[dict[str, Any]]:
 
 def summarize_phase_diagram_63(
     d5m_runs_dir: Path,
-    phase63_runs_dir: Path,
+    phase_diagram_runs_dir: Path,
     *,
     true_unseen_fold_comparison_path: Path | None = None,
     git_commit: str | None = None,
@@ -273,7 +273,7 @@ def summarize_phase_diagram_63(
                 comp_by_run_id[str(c["run_id"])] = c
 
     resolved_commit = _resolve_git_commit(git_commit)
-    auto_bundle_sha, source_bundle_shas = _resolve_phase63_bundle_sha256()
+    auto_bundle_sha, source_bundle_shas = _resolve_phase_diagram_bundle_sha256()
     resolved_bundle_sha = (
         bundle_sha256
         or (str(comp_doc["bundle_sha256"]) if comp_doc and comp_doc.get("bundle_sha256") else None)
@@ -285,7 +285,7 @@ def summarize_phase_diagram_63(
     raw_receipts: list[tuple[str, dict[str, Any]]] = []
     for rec in _load_json_files(d5m_runs_dir):
         raw_receipts.append(("d5m_m4096", rec))
-    for rec in _load_json_files(phase63_runs_dir):
+    for rec in _load_json_files(phase_diagram_runs_dir):
         raw_receipts.append(("phase_diagram_63", rec))
 
     runs_out: list[dict[str, Any]] = []
@@ -1287,7 +1287,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Directory holding the 21/21 D=5M M in [64..4096] 8M run receipts.",
     )
     p.add_argument(
-        "--phase63-runs-dir",
+        "--phase-diagram-runs-dir",
         type=Path,
         default=REPO_ROOT / "output/canonical/s2_1_natural_seq/phase_diagram_63/runs",
         help="Directory holding the 42/42 D in {25M, 100M} phase-diagram run receipts.",
@@ -1330,7 +1330,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Explicit git commit SHA (defaults to git rev-parse HEAD).",
     )
     p.add_argument(
-        "--only-phase63",
+        "--only-phase-diagram",
         action="store_true",
         help="Write only s2_1_phase_diagram_63_summary.json (+ .sha256).",
     )
@@ -1341,16 +1341,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    phase63_report = summarize_phase_diagram_63(
+    phase_diagram_report = summarize_phase_diagram_63(
         args.d5m_runs_dir,
-        args.phase63_runs_dir,
+        args.phase_diagram_runs_dir,
         true_unseen_fold_comparison_path=args.true_unseen_fold_comparison_json,
         git_commit=args.git_commit,
     )
     outputs: list[tuple[str, dict[str, Any]]] = [
-        ("s2_1_phase_diagram_63_summary.json", phase63_report),
+        ("s2_1_phase_diagram_63_summary.json", phase_diagram_report),
     ]
-    if not args.only_phase63:
+    if not args.only_phase_diagram:
         panmodal_report = summarize_panmodal_star_and_decoupled(args.panmodal_runs_dir)
         vocab_report = summarize_vocab_natural(args.vocab_natural_runs_dir)
         prereg_path = args.out_dir / "preregistered_eq4b_uniref50_240m_forecast.json"

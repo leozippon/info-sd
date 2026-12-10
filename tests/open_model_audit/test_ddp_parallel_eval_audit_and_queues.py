@@ -43,7 +43,7 @@ def _import_queue_clis() -> SimpleNamespace:
     from scripts.supply_calibration import eval_unbiased_multihop_on_checkpoints as s1_multihop_cli
     from scripts.demand_phase_diagram import (
         evaluate_phase_diagram_true_unseen_fold as s2_1_true_uf_cli,
-        evaluate_equal_backbone_train_entropy as s2_3_equal_bb_cli,
+        evaluate_equal_backbone_train_entropy as equal_backbone_cli,
     )
     from scripts.demand_phase_diagram import (
         run_controlled_generation_eval as gen_eval_cli,
@@ -56,7 +56,7 @@ def _import_queue_clis() -> SimpleNamespace:
         layerwise_probes_cli=layerwise_probes_cli,
         s1_multihop_cli=s1_multihop_cli,
         s2_1_true_uf_cli=s2_1_true_uf_cli,
-        s2_3_equal_bb_cli=s2_3_equal_bb_cli,
+        equal_backbone_cli=equal_backbone_cli,
         gen_eval_cli=gen_eval_cli,
         mem_trap_cli=mem_trap_cli,
         vocab_worker_cli=vocab_worker_cli,
@@ -101,12 +101,12 @@ def test_all_eight_queue_scripts_cli_flags_and_defaults() -> None:
     assert a_s21.gpus == ""
     assert a_s21.no_multi_gpu is False
 
-    a_s23 = clis.s2_3_equal_bb_cli.parse_args(["--mode", "eval_checkpoints"])
-    assert a_s23.device == "auto"
-    assert a_s23.gpus == ""
-    assert a_s23.no_multi_gpu is False
-    assert a_s23.shard_index == 0
-    assert a_s23.num_shards == 1
+    a_equal_backbone = clis.equal_backbone_cli.parse_args(["--mode", "eval_checkpoints"])
+    assert a_equal_backbone.device == "auto"
+    assert a_equal_backbone.gpus == ""
+    assert a_equal_backbone.no_multi_gpu is False
+    assert a_equal_backbone.shard_index == 0
+    assert a_equal_backbone.num_shards == 1
 
 
 def test_open_model_audit_wave1_to_wave2_seq_ref_multi_gpu_dispatch(
@@ -275,7 +275,7 @@ def test_s1_multihop_s2_1_and_s2_3_multi_gpu_shard_merging(
     clis = _import_queue_clis()
     s1_multihop_cli = clis.s1_multihop_cli
     s2_1_true_uf_cli = clis.s2_1_true_uf_cli
-    s2_3_equal_bb_cli = clis.s2_3_equal_bb_cli
+    equal_backbone_cli = clis.equal_backbone_cli
     monkeypatch.setenv("PLM_DISABLE_AUTOSPAWN", "0")
 
     # 1. s1_supply/eval_unbiased_multihop_on_checkpoints.py shard dispatch + canonical merge
@@ -368,7 +368,7 @@ def test_s1_multihop_s2_1_and_s2_3_multi_gpu_shard_merging(
     for idx in range(24):
         (m2k_dir / f"p2_knob3_m2000_ar_e0{idx:02d}.pt").write_bytes(b"stub")
 
-    def _fake_s23_queue(jobs: list[int], build_cmd_fn: Any, **_kw: Any) -> list[dict[str, Any]]:
+    def _fake_equal_backbone_queue(jobs: list[int], build_cmd_fn: Any, **_kw: Any) -> list[dict[str, Any]]:
         finals = sorted(p.name for p in s2b_dir.glob("s2b_t*_final.pt")) + sorted(
             p.name for p in m2k_dir.glob("p2_knob3_m2000_*_final.pt")
         )
@@ -394,20 +394,20 @@ def test_s1_multihop_s2_1_and_s2_3_multi_gpu_shard_merging(
             )
         return [{"job_index": i, "returncode": 0} for i in range(len(jobs))]
 
-    monkeypatch.setattr(s2_3_equal_bb_cli, "run_multi_gpu_job_queue", _fake_s23_queue)
-    s23_out = tmp_path / "s2_3_merged.json"
-    s23_payload = s2_3_equal_bb_cli.evaluate_s2_3_checkpoints(
+    monkeypatch.setattr(equal_backbone_cli, "run_multi_gpu_job_queue", _fake_equal_backbone_queue)
+    equal_backbone_out = tmp_path / "equal_backbone_merged.json"
+    equal_backbone_payload = equal_backbone_cli.evaluate_equal_backbone_checkpoints(
         s2b_checkpoints_dir=s2b_dir,
         m2000_checkpoints_dir=m2k_dir,
         stage2_bundle_dir=tmp_path,
         knob3_m2000_bundle_dir=tmp_path,
         equal_splits_dir=eq_dir,
-        out_eval_json=s23_out,
+        out_eval_json=equal_backbone_out,
         gpus="0,1,2,3",
     )
-    assert s23_payload["n_final_models_evaluated"] == 15
-    assert s23_payload["n_m2000_milestones_evaluated"] == 24
-    assert len(s23_payload["final_models"]) + len(s23_payload["m2000_milestones"]) == 39
+    assert equal_backbone_payload["n_final_models_evaluated"] == 15
+    assert equal_backbone_payload["n_m2000_milestones_evaluated"] == 24
+    assert len(equal_backbone_payload["final_models"]) + len(equal_backbone_payload["m2000_milestones"]) == 39
 
 
 def test_memory_trap_and_vocab_natural_multi_gpu_queue_dispatch(

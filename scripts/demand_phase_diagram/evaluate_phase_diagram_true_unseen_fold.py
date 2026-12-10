@@ -1908,10 +1908,10 @@ def _r5(val: float | None) -> float | None:
     return round(float(val), 5)
 
 
-def build_phase63_true_unseen_fold_comparison_summary(
+def build_phase_diagram_true_unseen_fold_comparison_summary(
     *,
     d5m_runs_dir: Path,
-    phase63_runs_dir: Path,
+    phase_diagram_runs_dir: Path,
     holdout_dir: Path,
     eval_receipts_paths: Sequence[Path],
     out_comparison_json: Path,
@@ -1935,7 +1935,7 @@ def build_phase63_true_unseen_fold_comparison_summary(
     for p in sorted(d5m_runs_dir.glob("*.json")):
         if not p.name.endswith(".sha256"):
             orig_receipts.append(("5M", load_infosd_json(p)))
-    for p in sorted(phase63_runs_dir.glob("*.json")):
+    for p in sorted(phase_diagram_runs_dir.glob("*.json")):
         if not p.name.endswith(".sha256"):
             rec = load_infosd_json(p)
             rid = str(rec.get("run_id", "")).lower()
@@ -2311,7 +2311,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--d5m-runs-dir", type=Path, default=REPO_ROOT / "output/p2_m4096/runs")
     p.add_argument(
-        "--phase63-runs-dir",
+        "--phase-diagram-runs-dir",
         type=Path,
         default=REPO_ROOT / "output/canonical/s2_1_natural_seq/phase_diagram_63/runs",
     )
@@ -2404,9 +2404,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if args.mode in ("summarize", "all"):
         eval_paths = args.eval_receipts or [args.out_eval_json]
-        build_phase63_true_unseen_fold_comparison_summary(
+        build_phase_diagram_true_unseen_fold_comparison_summary(
             d5m_runs_dir=args.d5m_runs_dir,
-            phase63_runs_dir=args.phase63_runs_dir,
+            phase_diagram_runs_dir=args.phase_diagram_runs_dir,
             holdout_dir=args.holdout_dir,
             eval_receipts_paths=eval_paths,
             out_comparison_json=args.out_comparison_json,
