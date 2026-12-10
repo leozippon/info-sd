@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 
 import pytest
 
@@ -9,7 +10,9 @@ from scripts.cluster_ops import supervise_cuihu_spot_tasks as sup
 
 NOW = 1_800_000_000.0
 POLICY = sup.Policy(max_resubmits=3, fast_fail_sec=300, min_gap_sec=240)
+CAPPED = sup.Policy(max_resubmits=3, fast_fail_sec=300, min_gap_sec=240, max_active_gpus=88)
 TASK = {"job_name": "c08-infosd-demo", "cmd": "exec bash worker.sh demo", "gpus": 8}
+MARKED = {**TASK, "exit_marker_remote_path": "/mnt/logs/exit_markers/demo.json"}
 
 
 def job(job_id: str, status: int, elapsed: int = 3600, name: str = TASK["job_name"], minute: int = 0) -> dict:
@@ -52,27 +55,66 @@ def test_decide(task_state: dict, jobs: list[dict] | None, done: bool | None, ex
     assert sup.decide(task_state, jobs, done, NOW, POLICY).action == expected
 
 
+@pytest.mark.parametrize(
+    ("marker", "expected"),
+    [
+        pytest.param(None, "killed", id="missing"),
+        pytest.param({"state": "running", "started_at_utc": "2026-12-10T06:00:30Z"}, "killed", id="left-running"),
+        pytest.param({"state": "exited", "rc": 1, "started_at_utc": "2026-12-10T06:00:30Z"}, "crashed", id="nonzero-exit"),
+        pytest.param({"state": "exited", "rc": 1, "started_at_utc": "2026-12-10T05:59:30Z"}, "killed", id="stale-marker"),
+        pytest.param({"state": "exited", "rc": 143, "started_at_utc": "2026-12-10T06:00:30Z"}, "killed", id="preempted-cleanly"),
+        pytest.param('{"state":', None, id="unparseable"),
+    ],
+)
+def test_classify_failure(marker: object, expected: str | None) -> None:
+    assert sup.classify_failure(job("j1", 10010, 40), marker) == expected
+
+
+def test_only_marker_crashes_count_toward_the_crash_loop_halt() -> None:
+    jobs = [job("j2", 10010, 40), job("j1", 10010, 50)]
+    assert sup.decide(state(), jobs, False, NOW, POLICY, {"j2": "killed", "j1": "killed"}).action == "submit"
+    assert sup.decide(state(), jobs, False, NOW, POLICY, {"j2": "crashed"}).action == "submit"
+    assert sup.decide(state(), jobs, False, NOW, POLICY, {"j2": "crashed", "j1": "crashed"}).action == "halted"
+    assert sup.decide(state(), jobs, False, NOW, POLICY, {"j1": "crashed"}).detail == "latest job j2 Failed; exit marker unavailable"
+
+
 class FakeClient:
-    def __init__(self, jobs: list[dict] | None = None, error: str | None = None):
-        self.jobs, self.error, self.submitted = jobs or [], error, []
+    """``held`` is the pool's non-terminal GPU count and ``markers`` the exit markers by path; None makes either
+    check fail, so tests without a cap or marker task prove it unused."""
+
+    def __init__(
+        self, jobs: list[dict] | None = None, error: str | None = None, held: int | None = None, markers: dict | None = None,
+    ):
+        self.jobs, self.error, self.held, self.markers, self.submitted, self.marker_reads = jobs or [], error, held, markers, [], 0
 
     def list_jobs(self, names: set[str]) -> dict[str, list[dict]]:
         if self.error:
             raise sup.ClusterError(self.error)
         return {name: [j for j in self.jobs if j["job_name"] == name] for name in names}
 
+    def active_gpus(self) -> int:
+        if self.held is None:
+            raise sup.ClusterError("pool job 'c08-eval' has no usable GPU count")
+        return self.held
+
     def existing_paths(self, paths: list[str]) -> set[str]:
         return set()
+
+    def read_exit_markers(self, paths: list[str]) -> dict[str, object]:
+        if self.markers is None:
+            raise sup.ClusterError("cuihu ssh exited 255")
+        self.marker_reads += 1
+        return {path: self.markers.get(path) for path in paths}
 
     def submit(self, task: dict) -> str:
         self.submitted.append(task["job_name"])
         return f"Submitted job-new (name={task['job_name']})"
 
 
-def make_supervisor(tmp_path, client: FakeClient, dry_run: bool = False, manifest=(TASK,)) -> sup.Supervisor:
+def make_supervisor(tmp_path, client: FakeClient, dry_run: bool = False, manifest=(TASK,), policy=POLICY) -> sup.Supervisor:
     manifest_path = tmp_path / "manifest.json"
     manifest_path.write_text(json.dumps(list(manifest)))
-    return sup.Supervisor(manifest_path, tmp_path / "state.json", tmp_path / "supervisor.log", client, POLICY, dry_run)
+    return sup.Supervisor(manifest_path, tmp_path / "state.json", tmp_path / "supervisor.log", client, policy, dry_run)
 
 
 def test_resubmit_state_survives_restart_and_enforces_min_gap(tmp_path) -> None:
@@ -122,6 +164,60 @@ def test_halt_and_completion_settle_the_run(tmp_path) -> None:
     assert "ALERT c08-infosd-demo halted" in (tmp_path / "supervisor.log").read_text()
 
 
+def test_capacity_admits_in_manifest_order_and_deferral_is_not_a_failure(tmp_path) -> None:
+    a, b, c = ({**TASK, "job_name": f"c08-infosd-{key}"} for key in "abc")
+    client = FakeClient(held=72)
+    supervisor = make_supervisor(tmp_path, client, manifest=(a, b, c), policy=CAPPED)
+    assert supervisor.run_cycle(NOW) == (True, False)
+    assert client.submitted == [a["job_name"], b["job_name"]]
+
+    client.jobs, client.held = [job("a1", 10003, name=a["job_name"]), job("b1", 10003, name=b["job_name"])], 88
+    for cycle in range(1, CAPPED.max_resubmits + 3):
+        assert supervisor.run_cycle(NOW + 300 * cycle) == (True, False)
+    assert len(client.submitted) == 2
+    assert sup.load_state(tmp_path / "state.json")[c["job_name"]] == sup.new_task_state()
+
+    client.held = 80
+    supervisor.run_cycle(NOW + 3000)
+    assert client.submitted[2:] == [c["job_name"]]
+    log = (tmp_path / "supervisor.log").read_text()
+    assert log.count(f"{c['job_name']} deferred: no job with this name; waiting until 8 more GPUs fit under --max-active-gpus 88") == 1
+    assert f"{c['job_name']} submit #1 (no job with this name; admitted with 80 of 88 GPUs held)" in log
+
+
+def test_undeterminable_pool_gpu_count_fails_closed(tmp_path) -> None:
+    client = FakeClient()
+    supervisor = make_supervisor(tmp_path, client, policy=CAPPED)
+    assert supervisor.run_cycle(NOW) == (False, False)
+    assert client.submitted == []
+    assert "ERROR active GPU count: pool job 'c08-eval' has no usable GPU count" in (tmp_path / "supervisor.log").read_text()
+
+
+def test_eviction_on_arrival_pauses_every_submit_until_the_cooldown_ends(tmp_path) -> None:
+    other = {**TASK, "job_name": "c08-infosd-other"}
+    client = FakeClient([job("j2", 10010, 40), job("j1", 10010, 50)], markers={})
+    supervisor = make_supervisor(tmp_path, client, manifest=(MARKED, other))
+    assert supervisor.run_cycle(NOW) == (True, False)
+    supervisor.run_cycle(NOW + 600)
+    assert client.submitted == [] and client.marker_reads == 1
+    supervisor.run_cycle(NOW + POLICY.eviction_cooldown_sec)
+    assert client.submitted == [MARKED["job_name"], other["job_name"]]
+    log = (tmp_path / "supervisor.log").read_text()
+    assert log.count("killed within 300s of start; no submits meanwhile") == 1
+    assert log.count("eviction cool-down over; admission resumed") == 1
+    assert "c08-infosd-demo submit #1 (latest job j2 Failed (killed))" in log and "ALERT" not in log
+
+
+def test_unreadable_exit_marker_leaves_the_task_undecided(tmp_path) -> None:
+    client = FakeClient([job("j2", 10010, 40), job("j1", 10010, 50)])
+    supervisor = make_supervisor(tmp_path, client, manifest=(MARKED,))
+    assert supervisor.run_cycle(NOW) == (False, False)
+    assert client.submitted == [] and not supervisor.state[MARKED["job_name"]]["halted"]
+    log = (tmp_path / "supervisor.log").read_text()
+    assert "ERROR exit-marker check: cuihu ssh exited 255" in log
+    assert "c08-infosd-demo skip: latest job j2 Failed; exit marker unavailable" in log
+
+
 def test_invalid_manifest_is_logged_not_fatal(tmp_path) -> None:
     supervisor = make_supervisor(tmp_path, FakeClient(), manifest=({"job_name": "someone-else", "cmd": "x", "gpus": 8},))
     assert supervisor.run_cycle(NOW) == (False, False)
@@ -149,6 +245,48 @@ def test_list_jobs_pages_dedupes_and_ignores_other_pools(monkeypatch) -> None:
     found = sup.CuihuClient().list_jobs({TASK["job_name"]})
     assert [j["job_id"] for j in found[TASK["job_name"]]] == ["j3", "j2"]
     assert offsets == [0, 100]
+
+
+def test_active_gpus_counts_every_non_terminal_pool_job(monkeypatch) -> None:
+    def gpu_job(job_id: str, status: int, gpus: int, workers: int = 1, name: str = "c08-eval", pool: str = sup.POOL_ID) -> dict:
+        return {**job(job_id, status, name=name), "pool_id": pool, "spec_info": {"gpu_num": gpus}, "worker_num": workers}
+
+    pages = [
+        [
+            gpu_job("j1", 10003, 8, name=TASK["job_name"]),
+            gpu_job("e1", 10001, 4, workers=2),
+            gpu_job("e2", 10006, 1),
+            gpu_job("x1", 10003, 8, pool="po-elsewhere"),
+            gpu_job("f1", 10010, 8),
+        ],
+        [{**gpu_job("e3", 10003, 8), "spec_info": None}],
+    ]
+    bodies = []
+
+    def fake_run(self, *args: str) -> str:
+        bodies.append(json.loads(args[2]))
+        return json.dumps({"code": 0, "data": {"job_info_list": pages[len(bodies) - 1]}})
+
+    monkeypatch.setattr(sup.CuihuClient, "_run", fake_run)
+    client = sup.CuihuClient()
+    assert client.active_gpus() == 17
+    assert bodies[0]["status_list"] == sorted(sup.HOLDING_STATUSES)
+    with pytest.raises(sup.ClusterError, match="no usable GPU count"):
+        client.active_gpus()
+
+
+def test_read_exit_markers_script_runs_in_bash(tmp_path, monkeypatch) -> None:
+    running = {"state": "running", "started_at_utc": "2026-12-10T06:00:30Z"}
+    (tmp_path / "running.json").write_text(json.dumps(running) + "\n")
+    (tmp_path / "torn.json").write_text('{"state":')
+
+    def local_bash(self, *args: str) -> str:
+        assert args[:3] == ("ssh", "bash", "-lc")
+        return subprocess.run(["bash", "-c", args[3]], capture_output=True, text=True, check=True).stdout
+
+    monkeypatch.setattr(sup.CuihuClient, "_run", local_bash)
+    paths = [str(tmp_path / name) for name in ("running.json", "torn.json", "missing.json")]
+    assert sup.CuihuClient().read_exit_markers(paths) == {paths[0]: running, paths[1]: '{"state":', paths[2]: None}
 
 
 def test_existing_paths_requires_an_answer_for_every_path(monkeypatch) -> None:

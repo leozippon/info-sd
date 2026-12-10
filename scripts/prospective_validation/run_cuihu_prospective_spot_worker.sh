@@ -6,15 +6,6 @@ set -uo pipefail
 
 TASK_KEY="${1:?Usage: run_cuihu_prospective_spot_worker.sh <demand_cal*|demand_blind*|supply_rand_*|supply_cal*|supply_blind*|struct_div_*|m2000_multiseed*>}"
 
-# Cluster proxy exports live in a cluster-local file: never pass them via submit --env and never store them in the repo.
-PROXY_ENV_FILE="/mnt/c20250608/liuzipeng/scripts/cluster_proxy_env.sh"
-if [[ ! -f "${PROXY_ENV_FILE}" ]]; then
-  echo "[ERROR] Missing cluster proxy environment file ${PROXY_ENV_FILE}" >&2
-  exit 1
-fi
-# shellcheck disable=SC1090
-source "${PROXY_ENV_FILE}"
-
 export OMP_NUM_THREADS=4
 export NCCL_IB_DISABLE=1
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
@@ -32,6 +23,29 @@ STEP2_BUNDLE="${USER_ROOT}/s3_5_epistasis_inputs/step2_natural_bundle"
 OPEN_AUDIT_DIR="${USER_ROOT}/data/open_audit_bundle"
 LOG_DIR="${USER_ROOT}/logs/prospective_validation"
 mkdir -p "${PROSP_ROOT}" "${LOG_DIR}"
+
+# Exit marker read by the hub supervisor: "running" from here on, rewritten as "exited" with the exit code by the EXIT
+# trap. A container-level kill runs no trap and leaves "running", which tells an eviction apart from a crash.
+EXIT_MARKER="${LOG_DIR}/exit_markers/${TASK_KEY}.json"
+STARTED_AT_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+write_exit_marker() {
+  printf '%s\n' "$1" > "${EXIT_MARKER}.tmp.$$" && mv -f "${EXIT_MARKER}.tmp.$$" "${EXIT_MARKER}"
+}
+_mark_exit() {
+  local rc=$?
+  write_exit_marker "{\"state\":\"exited\",\"rc\":${rc},\"started_at_utc\":\"${STARTED_AT_UTC}\",\"exited_at_utc\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
+}
+mkdir -p "${EXIT_MARKER%/*}" && write_exit_marker "{\"state\":\"running\",\"started_at_utc\":\"${STARTED_AT_UTC}\"}" || exit 1
+trap _mark_exit EXIT
+
+# Cluster proxy exports live in a cluster-local file: never pass them via submit --env and never store them in the repo.
+PROXY_ENV_FILE="/mnt/c20250608/liuzipeng/scripts/cluster_proxy_env.sh"
+if [[ ! -f "${PROXY_ENV_FILE}" ]]; then
+  echo "[ERROR] Missing cluster proxy environment file ${PROXY_ENV_FILE}" >&2
+  exit 1
+fi
+# shellcheck disable=SC1090
+source "${PROXY_ENV_FILE}"
 
 export PYTHONPATH="${CODE_ROOT}:${PYTHONPATH:-}"
 cd "${CODE_ROOT}" || exit 1

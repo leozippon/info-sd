@@ -9,7 +9,8 @@ launched once on the hub with ``nohup``.
 Every cycle re-reads ``--manifest``, a JSON list of tasks::
 
     [{"job_name": "c08-infosd-<x>", "cmd": "<entry command>", "gpus": 8,
-      "done_remote_path": "<optional absolute cluster path whose existence means the task is complete>"}]
+      "done_remote_path": "<optional absolute cluster path whose existence means the task is complete>",
+      "exit_marker_remote_path": "<optional absolute cluster path of the launcher's exit marker>"}]
 
 and decides each task from the most recent pool job named exactly ``job_name``:
 
@@ -20,6 +21,21 @@ and decides each task from the most recent pool job named exactly ``job_name``:
   the last two jobs both failed within ``--fast-fail-sec`` (a crash loop, not preemption) or
   ``--max-resubmits`` is used up, either of which halts the task with an ``ALERT`` line, or the task's
   previous submit is younger than ``--min-gap-sec``.
+
+A task with an ``exit_marker_remote_path`` classifies a Failed latest job by the marker its launcher keeps:
+``{"state": "running", "started_at_utc": ...}`` while it runs, rewritten by an EXIT trap as ``"exited"`` with
+``rc``. The job ``crashed`` only if the marker records a nonzero exit (other than the launcher's preempted-cleanly
+75/143) of a run started no earlier than the job's creation; a marker left ``running``, a missing one or an older
+one means the container was ``killed`` from outside. Only crashes count toward the crash-loop halt, and a marker
+that cannot be read leaves the task undecided. A ``killed`` job that ran under ``--fast-fail-sec`` was evicted on
+arrival, so no task is submitted for ``--eviction-cooldown-sec``. Classifications and the cool-down live in
+memory: after a restart the predecessor of a crash counts as killed and a still-latest eviction restarts the
+cool-down.
+
+With ``--max-active-gpus N``, tasks due for a submit are admitted in manifest (priority) order, each only if the
+GPUs held by every non-terminal pool job, whoever submitted it (``spec_info.gpu_num * worker_num``), plus those
+admitted earlier in the cycle plus its own stay within ``N``. Otherwise the task is ``deferred``, which spends
+no resubmit and creates no job. A pool job without a usable GPU count blocks every submit for that cycle.
 
 Listing, SSH or parsing errors and unknown status codes skip the affected tasks for that cycle, so nothing
 is resubmitted on uncertainty. A task whose latest job is older than the newest ``MAX_LIST_PAGES`` pages
@@ -51,6 +67,8 @@ PAGE_SIZE = 100
 MAX_LIST_PAGES = 10
 PAGE_PAUSE_SEC = 0.25
 DONE_MARKER = "INFOSD_DONE_PATH"
+EXIT_MARKER_TAG = "INFOSD_EXIT_MARKER"
+PREEMPTED_RCS = {75, 143}  # the launcher's own "preempted cleanly" exits after a forwarded SIGTERM
 
 STATUS_LABELS = {
     10000: "Creating", 10001: "Queued", 10002: "Starting", 10003: "Running", 10004: "Stopping",
@@ -60,8 +78,9 @@ STATUS_LABELS = {
 SUCCEEDED, FAILED = 10009, 10010
 ACTIVE_STATUSES = {10000, 10001, 10002, 10003, 10004, 10012, 10013}
 OPERATOR_STOPPED_STATUSES = {10005, 10006, 10007}
+HOLDING_STATUSES = ACTIVE_STATUSES | {10006}  # a Deleting job may not have released its GPUs yet
 SETTLED_ACTIONS = {"complete", "halted", "operator-stopped"}
-TASK_KEYS = {"job_name", "cmd", "gpus", "done_remote_path"}
+TASK_KEYS = {"job_name", "cmd", "gpus", "done_remote_path", "exit_marker_remote_path"}
 
 
 class ClusterError(RuntimeError):
@@ -73,10 +92,12 @@ class Policy:
     max_resubmits: int = 12
     fast_fail_sec: int = 300
     min_gap_sec: int = 240
+    max_active_gpus: int | None = None
+    eviction_cooldown_sec: int = 900
 
 
 class Decision(NamedTuple):
-    action: str  # complete | halted | operator-stopped | active | backoff | submit | skip
+    action: str  # complete | halted | operator-stopped | active | backoff | submit | deferred | skip
     detail: str
 
 
@@ -98,11 +119,45 @@ def _failed_fast(job: dict, fast_fail_sec: int) -> bool | None:
     return elapsed < fast_fail_sec
 
 
-def decide(task_state: dict, jobs: list[dict] | None, done: bool | None, now: float, policy: Policy) -> Decision:
+def _parse_utc(value: object) -> float | None:
+    """Epoch seconds of a ``YYYY-MM-DDTHH:MM:SSZ`` string, the format of job ``created_at`` and the launcher's marker."""
+    try:
+        return dt.datetime.strptime(str(value), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def classify_failure(job: dict, marker: object) -> str | None:
+    """Classify a Failed job by its task's exit marker (None when missing): crashed, killed, or None if unusable.
+
+    Only a launcher that recorded its own nonzero exit, other than the launcher's preempted-cleanly codes, during
+    this job (started no earlier than the job was created) crashed; a marker left ``running``, a missing marker
+    or one from an older job means the container was killed from outside.
+    """
+    if marker is None:
+        return "killed"
+    created = _parse_utc(job.get("created_at"))
+    started = _parse_utc(marker.get("started_at_utc")) if isinstance(marker, dict) else None
+    if created is None or started is None or marker.get("state") not in ("running", "exited"):
+        return None
+    if started < created or marker["state"] == "running":
+        return "killed"
+    rc = marker.get("rc")
+    if type(rc) is not int:
+        return None
+    return "crashed" if rc != 0 and rc not in PREEMPTED_RCS else "killed"
+
+
+def decide(
+    task_state: dict, jobs: list[dict] | None, done: bool | None, now: float, policy: Policy,
+    failure_kinds: dict | None = None,
+) -> Decision:
     """Choose the action for one task.
 
     ``jobs`` are the pool jobs named exactly like the task, newest first, or None when the listing failed;
     ``done`` tells whether the task's done path exists and is None when it could not be checked.
+    ``failure_kinds`` maps Failed job ids to ``crashed`` or ``killed`` for a task with an exit marker; then a
+    Failed latest job without a kind is undecided and only crashes count toward the crash-loop halt.
     """
     if task_state["complete"]:
         return Decision("complete", task_state["complete"])
@@ -127,9 +182,16 @@ def decide(task_state: dict, jobs: list[dict] | None, done: bool | None, now: fl
     # Only Failed, Unschedulable or no job at all remain: resubmit unless a guard intervenes.
     if done is None:
         return Decision("skip", f"{seen}; done-path check unavailable")
+    if failure_kinds is not None and jobs and jobs[0].get("status") == FAILED:
+        kind = failure_kinds.get(jobs[0].get("job_id"))
+        if kind is None:
+            return Decision("skip", f"{seen}; exit marker unavailable")
+        seen = f"{seen} ({kind})"
     fast = [_failed_fast(job, policy.fast_fail_sec) for job in jobs[:2]]
     if None in fast:
         return Decision("skip", f"{seen}; a failed job lacks its elapsed run time")
+    if failure_kinds is not None:
+        fast = [quick and failure_kinds.get(job.get("job_id")) == "crashed" for quick, job in zip(fast, jobs)]
     if fast == [True, True]:
         ids = ", ".join(str(job.get("job_id")) for job in jobs[:2])
         return Decision("halted", f"last two jobs ({ids}) each failed within {policy.fast_fail_sec}s: crash loop, not preemption")
@@ -149,15 +211,17 @@ def load_manifest(path: Path) -> list[dict]:
     for index, task in enumerate(tasks):
         if not isinstance(task, dict) or not set(task) <= TASK_KEYS:
             raise ValueError(f"task {index} must be an object with keys among {sorted(TASK_KEYS)}")
-        name, cmd, gpus, done = (task.get(key) for key in ("job_name", "cmd", "gpus", "done_remote_path"))
+        name, cmd, gpus = (task.get(key) for key in ("job_name", "cmd", "gpus"))
         if not isinstance(name, str) or not name.startswith(JOB_NAME_PREFIX) or name != name.strip() or name in names:
             raise ValueError(f"task {index}: job_name must be a unique {JOB_NAME_PREFIX}* name")
         if not isinstance(cmd, str) or not cmd.strip():
             raise ValueError(f"task {name}: cmd must be a non-empty string")
         if type(gpus) is not int or gpus not in (1, 2, 4, 8):
             raise ValueError(f"task {name}: gpus must be 1, 2, 4 or 8")
-        if done is not None and (not isinstance(done, str) or not done.startswith("/")):
-            raise ValueError(f"task {name}: done_remote_path must be an absolute path")
+        for key in ("done_remote_path", "exit_marker_remote_path"):
+            path = task.get(key)
+            if path is not None and (not isinstance(path, str) or not path.startswith("/")):
+                raise ValueError(f"task {name}: {key} must be an absolute path")
         names.add(name)
     return tasks
 
@@ -187,6 +251,19 @@ def _needs_more(jobs: list[dict]) -> bool:
     return not jobs or (len(jobs) == 1 and jobs[0].get("status") == FAILED)
 
 
+def _job_gpus(job: dict) -> int:
+    """GPUs a pool job holds: its spec's per-worker ``gpu_num`` times ``worker_num``."""
+    spec = job.get("spec_info")
+    per_worker = spec.get("gpu_num") if isinstance(spec, dict) else None
+    workers = job.get("worker_num")
+    if type(per_worker) is not int or per_worker < 1 or type(workers) is not int or workers < 1:
+        raise ClusterError(
+            f"pool job {job.get('job_name')!r} has no usable GPU count "
+            f"(spec_info.gpu_num={per_worker!r}, worker_num={workers!r})"
+        )
+    return per_worker * workers
+
+
 class CuihuClient:
     """The ``compute cuihu`` CLI calls the supervisor needs; every failure raises ClusterError."""
 
@@ -204,20 +281,25 @@ class CuihuClient:
             raise ClusterError(f"cuihu {args[0]} exited {proc.returncode}: {proc.stderr.strip()[-300:]}")
         return proc.stdout
 
+    def _job_page(self, page: int, **filters) -> list:
+        """Return one newest-first ``job/list`` page of this pool's jobs."""
+        if page:
+            time.sleep(PAGE_PAUSE_SEC)
+        body = {"pool_id_list": [POOL_ID], **filters, "order_by": ["-job.created_at"], "offset": page * PAGE_SIZE, "limit": PAGE_SIZE}
+        try:
+            batch = json.loads(self._run("api", "job/list", json.dumps(body)))["data"]["job_info_list"] or []
+        except (ValueError, KeyError, TypeError) as err:
+            raise ClusterError(f"unparseable job/list response ({type(err).__name__})") from None
+        if not isinstance(batch, list):
+            raise ClusterError("job/list job_info_list is not a list")
+        return batch
+
     def list_jobs(self, names: set[str]) -> dict[str, list[dict]]:
         """Return this pool's jobs for each name, newest first, paging only while some name needs more."""
         jobs: dict[str, list[dict]] = {name: [] for name in names}
         seen_ids: set[str] = set()
         for page in range(MAX_LIST_PAGES):
-            if page:
-                time.sleep(PAGE_PAUSE_SEC)
-            body = {"pool_id_list": [POOL_ID], "order_by": ["-job.created_at"], "offset": page * PAGE_SIZE, "limit": PAGE_SIZE}
-            try:
-                batch = json.loads(self._run("api", "job/list", json.dumps(body)))["data"]["job_info_list"] or []
-            except (ValueError, KeyError, TypeError) as err:
-                raise ClusterError(f"unparseable job/list response ({type(err).__name__})") from None
-            if not isinstance(batch, list):
-                raise ClusterError("job/list job_info_list is not a list")
+            batch = self._job_page(page)
             for item in batch:
                 name = item.get("job_name") if isinstance(item, dict) else None
                 if isinstance(name, str) and name in jobs and item.get("pool_id") == POOL_ID and item.get("job_id") not in seen_ids:
@@ -228,6 +310,22 @@ class CuihuClient:
         for found in jobs.values():
             found.sort(key=lambda job: str(job.get("created_at") or ""), reverse=True)
         return jobs
+
+    def active_gpus(self) -> int:
+        """Return the GPUs held by every non-terminal job in this pool, whoever submitted it."""
+        held, seen_ids = 0, set()
+        for page in range(MAX_LIST_PAGES):
+            batch = self._job_page(page, status_list=sorted(HOLDING_STATUSES))
+            for item in batch:
+                status = item.get("status") if isinstance(item, dict) else None
+                if type(status) is not int or status not in STATUS_LABELS:
+                    raise ClusterError(f"job/list returned a job with unknown status {status!r}")
+                if item.get("pool_id") == POOL_ID and status in HOLDING_STATUSES and item.get("job_id") not in seen_ids:
+                    seen_ids.add(item.get("job_id"))
+                    held += _job_gpus(item)
+            if len(batch) < PAGE_SIZE:
+                return held
+        raise ClusterError(f"more than {MAX_LIST_PAGES * PAGE_SIZE} non-terminal pool jobs")
 
     def existing_paths(self, paths: list[str]) -> set[str]:
         """Check every path in one SSH call and return those that exist on the cluster."""
@@ -244,6 +342,29 @@ class CuihuClient:
             raise ClusterError("done-path check returned incomplete output")
         return {path for index, path in enumerate(paths) if answers[str(index)] == "1"}
 
+    def read_exit_markers(self, paths: list[str]) -> dict[str, object]:
+        """Read every exit marker in one SSH call: parsed JSON, None for a missing file, the raw text if unparseable."""
+        script = "\n".join(
+            f'if [ -e {shlex.quote(path)} ]; then m=$(cat {shlex.quote(path)}) || exit 1; '
+            f'printf "%s\\n" "{EXIT_MARKER_TAG} {index} $m"; else echo {EXIT_MARKER_TAG} {index} -; fi'
+            for index, path in enumerate(paths)
+        )
+        answers: dict[str, str] = {}
+        for line in self._run("ssh", "bash", "-lc", script).splitlines():
+            parts = line.split(" ", 2)
+            if len(parts) == 3 and parts[0] == EXIT_MARKER_TAG:
+                answers[parts[1]] = parts[2]
+        if set(answers) != {str(index) for index in range(len(paths))}:
+            raise ClusterError("exit-marker check returned incomplete output")
+        markers: dict[str, object] = {}
+        for index, path in enumerate(paths):
+            raw = answers[str(index)]
+            try:
+                markers[path] = None if raw == "-" else json.loads(raw)
+            except ValueError:
+                markers[path] = raw
+        return markers
+
     def submit(self, task: dict) -> str:
         out = self._run(
             "submit", "--name", task["job_name"], "--cmd", task["cmd"], "--gpus", str(task["gpus"]),
@@ -258,6 +379,8 @@ class Supervisor:
         self.client, self.policy, self.dry_run = client, policy, dry_run
         self.state = load_state(state_path)
         self.last_logged: dict[str, Decision] = {}
+        self.failure_kinds: dict[str, str] = {}  # Failed job id -> crashed | killed, for tasks with an exit marker
+        self.cooldown_until = 0.0
 
     def log(self, message: str) -> None:
         with self.log_path.open("a", encoding="utf-8") as handle:
@@ -293,15 +416,69 @@ class Supervisor:
             except ClusterError as err:
                 self.log(f"ERROR done-path check: {err}")
                 ok, existing = False, None
-        settled = True
+        if self.cooldown_until and now >= self.cooldown_until:
+            self.cooldown_until = 0.0
+            self.log("eviction cool-down over; admission resumed")
+        if jobs_by_name is not None:
+            ok = self.classify_failures(pending, jobs_by_name, now) and ok
+        decisions = []
         for task in tasks:
             name, path = task["job_name"], task.get("done_remote_path")
             done = False if not path else (None if existing is None else path in existing)
             jobs = None if jobs_by_name is None else jobs_by_name.get(name, [])
-            decision = decide(self.state[name], jobs, done, now, self.policy)
+            kinds = self.failure_kinds if task.get("exit_marker_remote_path") else None
+            decisions.append(decide(self.state[name], jobs, done, now, self.policy, kinds))
+        cap, held = self.policy.max_active_gpus, None
+        if cap is not None and not self.cooldown_until and any(decision.action == "submit" for decision in decisions):
+            try:
+                held = self.client.active_gpus()
+            except ClusterError as err:
+                self.log(f"ERROR active GPU count: {err}; submitting nothing this cycle")
+                ok = False
+        settled = True
+        for task, decision in zip(tasks, decisions):
+            if decision.action == "submit" and self.cooldown_until:
+                decision = Decision("deferred", f"{decision.detail}; eviction cool-down until {utc_iso(self.cooldown_until)}")
+            elif cap is not None and decision.action == "submit":
+                if held is None:
+                    decision = Decision("skip", f"{decision.detail}; active GPU count unavailable")
+                elif held + task["gpus"] > cap:
+                    decision = Decision("deferred", f"{decision.detail}; waiting until {task['gpus']} more GPUs fit under --max-active-gpus {cap}")
+                else:
+                    decision = Decision("submit", f"{decision.detail}; admitted with {held} of {cap} GPUs held")
+                    held += task["gpus"]
             settled = settled and decision.action in SETTLED_ACTIONS
             ok = self.apply(task, decision, now) and ok
         return ok, settled
+
+    def classify_failures(self, tasks: list[dict], jobs_by_name: dict[str, list[dict]], now: float) -> bool:
+        """Classify each marker task's newly Failed latest job; an eviction on arrival starts the cool-down."""
+        latest = {}
+        for task in tasks:
+            jobs = jobs_by_name.get(task["job_name"]) or []
+            if task.get("exit_marker_remote_path") and jobs and jobs[0].get("status") == FAILED and jobs[0].get("job_id") not in self.failure_kinds:
+                latest[task["job_name"]] = (task["exit_marker_remote_path"], jobs[0])
+        if not latest:
+            return True
+        try:
+            markers = self.client.read_exit_markers(sorted({path for path, _ in latest.values()}))
+        except ClusterError as err:
+            self.log(f"ERROR exit-marker check: {err}")
+            return False
+        evicted = []
+        for name, (path, job) in latest.items():
+            kind = classify_failure(job, markers[path])
+            if kind:
+                self.failure_kinds[job.get("job_id")] = kind
+            if kind == "killed" and _failed_fast(job, self.policy.fast_fail_sec):
+                evicted.append(name)
+        if evicted:
+            self.cooldown_until = now + self.policy.eviction_cooldown_sec
+            self.log(
+                f"eviction cool-down until {utc_iso(self.cooldown_until)}: {', '.join(evicted)} killed within "
+                f"{self.policy.fast_fail_sec}s of start; no submits meanwhile"
+            )
+        return True
 
     def apply(self, task: dict, decision: Decision, now: float) -> bool:
         name, entry = task["job_name"], self.state[task["job_name"]]
@@ -336,9 +513,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--max-resubmits", type=int, default=12, help="per-task submit cap before halting")
     parser.add_argument("--fast-fail-sec", type=int, default=300, help="two consecutive Failed jobs shorter than this halt the task")
     parser.add_argument("--min-gap-sec", type=int, default=240, help="minimum seconds between submits of one task")
+    parser.add_argument("--max-active-gpus", type=int, help="defer submits that would push the pool's non-terminal jobs past this many GPUs")
+    parser.add_argument("--eviction-cooldown-sec", type=int, default=900, help="pool-wide submit pause after an eviction on arrival")
     parser.add_argument("--dry-run", action="store_true", help="log decisions without submitting or writing state")
     parser.add_argument("--once", action="store_true", help="run a single cycle; exit 1 if it hit any error")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.max_active_gpus is not None and args.max_active_gpus < 1:
+        parser.error("--max-active-gpus must be at least 1")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -349,7 +531,7 @@ def main(argv: list[str] | None = None) -> int:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise SystemExit(f"another supervisor holds {lock_path}") from None
-    policy = Policy(args.max_resubmits, args.fast_fail_sec, args.min_gap_sec)
+    policy = Policy(args.max_resubmits, args.fast_fail_sec, args.min_gap_sec, args.max_active_gpus, args.eviction_cooldown_sec)
     supervisor = Supervisor(args.manifest, args.state, args.log, CuihuClient(), policy, args.dry_run)
     supervisor.log(f"start pid={os.getpid()} manifest={args.manifest} dry_run={args.dry_run} once={args.once} {policy}")
     while True:
