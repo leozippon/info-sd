@@ -940,7 +940,8 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     assert same_trainer["predicted_knee_ratio"] == pytest.approx({"mlm_15/ar": 5.0, "mdm/ar": 15.0, "mdm/mlm_15": 3.0})
     assert same_trainer["spread_c_times_knee_p"] == pytest.approx(1.0, abs=0.05)
     k_reuse = {m: 28_527_267.0 + 158_744.0 * m**0.77537 for m in (512, 2048)}  # 48.5 and 87.2 Mbit
-    assert same_trainer["eta_corpus_cap"]["ar"] == pytest.approx(3.0e6 / (12e6 * 0.40), rel=0.02)
+    assert same_trainer["c_times_knee_p_bits"]["ar"] == pytest.approx(3.0e6, rel=0.02)  # the demand, measured at the knee
+    assert same_trainer["reuse_factor"]["ar"] == pytest.approx(12e6 * 0.40 / 3.0e6, rel=0.02) and late["B_corpus_bits"]["ar"] == pytest.approx(4.8e6, rel=0.02)
     assert same_trainer["eta_published"]["ar"] == pytest.approx(3.0e6 / k_reuse[512], rel=0.02)
     no_memorization = late["by_supply_source"]["random_pool/8m/epoch_40"]  # measured zero is reported, not hidden
     assert no_memorization["predicted_knee_ratio"]["mdm/ar"] is None and no_memorization["spread_c_times_knee_p"] is None
@@ -965,7 +966,7 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     same_trainer = joint["by_supply_source"]["random_pool/2m/epoch_14"]["mdm/ar"]
     assert same_trainer["predicted_log_knee_ratio"] == pytest.approx(math.log(15.0)) and same_trainer["log_eta_ratio"] == pytest.approx(0.0, abs=1e-3)
     assert same_trainer["log_eta_ratio_interval_95"][0] < 0.0 < same_trainer["log_eta_ratio_interval_95"][1]
-    assert same_trainer["log_eta_ratio_corpus_cap"] == pytest.approx(0.0, abs=1e-3)  # every objective plateaus at 0.35 bits/res
+    assert same_trainer["log_reuse_factor_ratio"] == pytest.approx(0.0, abs=1e-3)  # every objective plateaus at 0.35 bits/res
     earlier = joint["by_supply_source"]["prior_receipts/toy/final"]
     assert list(earlier) == ["mlm_15/ar"] and earlier["mlm_15/ar"]["log_eta_ratio"] == pytest.approx(math.log(5.0 * 0.7 / 3.6), abs=1e-3)
     assert joint["by_supply_source"]["random_pool/8m/epoch_14"]["mdm/ar"]["predicted_log_knee_ratio"] is None  # zero supply measured
@@ -982,7 +983,7 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     # The second corpus against the first, per objective: one fit gives where it bends and how high.
     cross = result["cross_corpus"]["m2048_against_m512"]
     predictions = cross["predictions"]
-    assert predictions["sizing_law_log_ratio"] == pytest.approx(math.log(k_reuse[2048] / k_reuse[512])) and predictions["data_capped_log_ratio"] == 0.0
+    assert predictions["sizing_law_log_ratio"] == pytest.approx(math.log(k_reuse[2048] / k_reuse[512])) and predictions["b_corpus_proportional_log_ratio"] == 0.0
     assert predictions["K_reuse_published_over_d_bits_per_res"] == pytest.approx({"m512": k_reuse[512] / 12e6, "m2048": k_reuse[2048] / 12e6})
     assert predictions["K_reuse_published_over_d_bits_per_res"]["m2048"] > predictions["available_bits_per_res"] == pytest.approx(LOG2_20)
     assert list(cross["objectives"]) == ["ar"] and list(cross["objectives"]["ar"]) == ["14"]
@@ -991,7 +992,7 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
         assert fit["curves"] == ["m2048", "m512"] and fit["collapse"]["shapes_differ"] is False
         assert math.exp(fit["log_knee_ratio"]["m2048/m512"]["value"]) == pytest.approx(1.8, rel=1e-3)
         low, high = fit["log_knee_ratio"]["m2048/m512"]["interval_95"]
-        assert 0.0 < low < math.log(1.8) < high  # the interval covers the law's ratio and excludes a demand capped by the data
+        assert 0.0 < low < math.log(1.8) < high  # the interval covers the law's ratio and excludes a demand the two corpora share
     assert math.exp(common["log_level_ratio"]["m2048/m512"]["value"]) == pytest.approx(1.0, abs=1e-3)
     assert math.exp(own["log_level_ratio"]["m2048/m512"]["value"]) == pytest.approx(0.33 / 0.35, abs=1e-3)  # the harder test set
     assert common["log_level_ratio"]["m2048/m512"]["interval_95"][1] < predictions["sizing_law_log_ratio"]
@@ -1012,6 +1013,32 @@ def test_analysis_aligns_knees_on_supply_from_partial_results(tmp_path: Path) ->
     assert "shared-shape fit of ar, mlm_15, mdm" in reading and "no knee ratio is read." in reading
     assert "The shapes differ: the shared shape costs an excess mean square of" in reading and "read the separate bend centres" in reading
     assert "epoch 60, elbow: knees (ar 3.97M" in reading and "(smooth curvature: these elbows follow the grid centre)" in reading
+
+    # Demand is measured at the knee, K = c(t) P*; D delta_h_reuse is the corpus's saved traffic, larger by the reuse factor.
+    measured = corpus["demand"]["measured"]
+    located = measured["ar"]["40"]["interior_maximum"]
+    assert located["relation"] == "equal" and located["p"] == pytest.approx(1.0e6, rel=0.05) and located["fraction_of_draws"] == 1.0
+    at_knee = located["by_supply_source"]["random_pool/2m/epoch_40"]
+    assert at_knee["K_bits"] == pytest.approx(3.0e6, rel=0.05) and at_knee["reuse_factor"] == pytest.approx(located["B_corpus_bits"] / at_knee["K_bits"])
+    assert corpus["demand"]["B_corpus_bits"]["ar"] == pytest.approx(12e6 * 0.40, rel=0.03)
+    unturned = measured["mlm_15"]["60"]["interior_maximum"]  # no turnover up to the largest capacity: a lower bound
+    assert (unturned["relation"], unturned["p"], unturned["p_interval_95"]) == ("above", GRID_P[-1], None)
+    assert measured["mdm"]["40"]["interior_maximum"]["by_supply_source"]["random_pool/8m/epoch_40"]["reuse_factor"] is None  # zero supply
+    assert set(measured["mlm_15"]["60"]) == {"interior_maximum", "bend_center"} and measured["mlm_15"]["60"]["bend_center"]["relation"] == "equal"
+    assert "m512: demand is measured at the knee, K = c(t) P*. B_corpus = D * delta_h_reuse is the corpus's cumulative saved traffic" in reading
+    assert "m512 ar, epoch 40, over-capacity maximum: P* = 1M (95% interval 0.93M to 1.08M; a maximum inside the grid in 100% of draws)" in reading
+    assert "K = 3 Mbit and reuse factor = 1.57 by random_pool/2m/epoch_40" in reading and "no demand read (zero supply measured) by random_pool/8m/epoch_40" in reading
+    assert "m512 mlm_15, epoch 60, over-capacity maximum: P* > 150M; K > 1440 Mbit and reuse factor < 0.00292 by in_sweep" in reading
+    # A gain that is highest at the smallest capacity bounds the knee, and with it the demand, from above.
+    floor = {
+        "curves": {"40": [{"n_params_total": 5.0e4}, {"n_params_total": 1.0e5}]},
+        "knees": {"40": {"interior_maximum": {"p": None, "position": "below_smallest_capacity"}, "bend_center": None, "bootstrap": {}}},
+    }
+    tables = {"40": {"interior_maximum": {"B_corpus_bits": {"ar": 3.6e6}, "by_supply_source": {"pool": {"c_tot": {"ar": 2.0}}}}}}
+    assert knee._measured_demand({"ar": floor}, tables)["ar"]["40"]["interior_maximum"] == {
+        "relation": "below", "p": 5.0e4, "p_interval_95": None, "fraction_of_draws": None, "B_corpus_bits": 3.6e6,
+        "by_supply_source": {"pool": {"c_tot": 2.0, "K_bits": 1.0e5, "reuse_factor": 36.0}},
+    }  # fmt: skip
 
 
 def test_supply_clock_states_both_clocks_before_the_pool_and_reads_it_against_them(tmp_path: Path) -> None:
@@ -1272,7 +1299,7 @@ def test_supply_comparison_separates_capacity_expansion_from_write_speed(tmp_pat
 
 
 def test_corpus_size_pair_is_read_at_equal_epochs_equal_tokens_and_on_the_peaks(tmp_path: Path) -> None:
-    """A demand capped by the data, `K = 0.35 D`, and a supply that grows with the square root of the residues seen.
+    """A demand proportional to `B_corpus`, `K = 0.35 D`, and a supply that grows with the square root of the residues seen.
 
     The knee sits at `K / c`: four times higher on the 12M corpus than on its 3M subsample once both have
     seen the same residues, and only twice higher at equal epochs, where the subsample has seen a quarter.
@@ -1317,14 +1344,14 @@ def test_corpus_size_pair_is_read_at_equal_epochs_equal_tokens_and_on_the_peaks(
     assert list(result["cross_corpus"]) == ["m512_against_m512_d3m"]
     block = result["cross_corpus"]["m512_against_m512_d3m"]
     assert block["kind"] == "corpus_size" and block["pair"] == "m512/m512_d3m"
-    assert block["predictions"]["data_capped_log_ratio"] == pytest.approx(math.log(4.0)) and block["predictions"]["m_alone_log_ratio"] == 0.0
+    assert block["predictions"]["b_corpus_proportional_log_ratio"] == pytest.approx(math.log(4.0)) and block["predictions"]["m_alone_log_ratio"] == 0.0
     views = block["objectives"]["ar"]
 
     def _knee_ratio(view: dict) -> dict:
         return view["fit"]["log_knee_ratio"]["m512/m512_d3m"]
 
     assert list(views["matched_epochs"]) == ["14", "40", "150"] and list(views["matched_training_tokens"]) == ["14/56", "40/160", "150/600"]
-    for view in views["matched_epochs"].values():  # a quarter of the residues: the data-capped knee is only twice as high
+    for view in views["matched_epochs"].values():  # a quarter of the residues: the knee of a demand proportional to D is only twice as high
         assert _knee_ratio(view)["value"] == pytest.approx(math.log(2.0), abs=0.03)
     for view in views["matched_training_tokens"].values():
         assert _knee_ratio(view)["value"] == pytest.approx(math.log(4.0), abs=0.03)
@@ -1337,22 +1364,22 @@ def test_corpus_size_pair_is_read_at_equal_epochs_equal_tokens_and_on_the_peaks(
     slices = views["matched_individual_gain"]
     assert slices["0.02"]["fit"] is None and math.log(2.0) < _knee_ratio(slices["0.1"])["value"] < math.log(4.0)
 
-    # The data-capped prediction with what is measured: ln 4, plus the plateau gain ratio, minus the in-sweep supply ratio.
-    terms = views["matched_training_tokens"]["150/600"]["data_capped"]
+    # The `B_corpus`-proportional prediction with what is measured: ln 4, plus the plateau gain ratio, minus the in-sweep supply ratio.
+    terms = views["matched_training_tokens"]["150/600"]["b_corpus_proportional"]
     in_sweep = {c: result["corpora"][c]["objectives"]["ar"]["in_sweep_supply"][e]["individual_bits_per_param_max"] for c, e in (("m512", "150"), ("m512_d3m", "600"))}
     assert in_sweep == pytest.approx({"m512": 12e6 * 0.2 / 0.1e6, "m512_d3m": 3e6 * 0.5 / 0.025e6})
     assert terms["log_supply_ratio_in_sweep"] == pytest.approx(math.log(in_sweep["m512"] / in_sweep["m512_d3m"]))
     assert terms["corrected_log_ratio"] == pytest.approx(math.log(4.0) + terms["log_plateau_gain_ratio"] - terms["log_supply_ratio_in_sweep"])
-    assert peaks["data_capped"]["log_supply_ratio_in_sweep"] is None
-    assert peaks["data_capped"]["corrected_log_ratio"] == pytest.approx(math.log(4.0) + peaks["data_capped"]["log_plateau_gain_ratio"])
+    assert peaks["b_corpus_proportional"]["log_supply_ratio_in_sweep"] is None
+    assert peaks["b_corpus_proportional"]["corrected_log_ratio"] == pytest.approx(math.log(4.0) + peaks["b_corpus_proportional"]["log_plateau_gain_ratio"])
 
     reading = "\n".join(result["reading"])
     assert "m512_against_m512_d3m: the same superfamilies and held-out sets at D = 12M and 3M residues" in reading
-    assert "A demand capped by the data predicts the knee x4 higher" in reading and "a knee set by M alone predicts x1" in reading
+    assert "A demand proportional to B_corpus predicts the knee x4 higher" in reading and "a knee set by M alone predicts x1" in reading
     assert "ar, equal epochs, epoch 150: knee ratio x1.98 (95% interval" in reading and "covers neither prediction); plateau gain ratio x1" in reading
     assert "ar, equal training tokens, epochs 150/600: knee ratio x3.95 (95% interval" in reading
     assert "ar, calibrated peaks (Delta_cal <= 0.25 bits/res): knee ratio x3.95 (95% interval" in reading
     assert (
-        "covers the data-capped x4 and the corrected x4); plateau gain ratio x1; data-capped prediction with those x4. The peak is the "
+        "covers the B_corpus-proportional x4 and the corrected x4); plateau gain ratio x1; B_corpus-proportional prediction with those x4. The peak is the "
         "last readout, a value at the horizon and not a maximum the run has passed, for 11 of 11 capacities of m512 and 8 of 8 capacities of m512_d3m."
     ) in reading

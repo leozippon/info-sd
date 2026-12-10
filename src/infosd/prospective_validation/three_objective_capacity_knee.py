@@ -1746,6 +1746,8 @@ PARAMETER_COUNT_KEYS: tuple[str, ...] = ("n_params_total", "n_params_core", "n_p
 # estimators differ (a maximum lies above the half-slope capacity by `w ln(2 + 1/r)` e-folds for a transition
 # of width `w` and a fall `r` times as steep as the rise), so mixing them across objectives would bias the ratios.
 KNEE_ESTIMATORS: tuple[str, ...] = ("bend_center", "interior_maximum", "half_slope", "elbow")
+# The knees a demand `K = c(t) P*` is read at: the over-capacity maximum and the bend centre.
+DEMAND_KNEE_ESTIMATORS: tuple[str, ...] = ("interior_maximum", "bend_center")
 # (slower, faster) objectives: InfoSD predicts `P*_slower / P*_faster = c_faster / c_slower`.
 KNEE_PAIRS: tuple[tuple[str, str], ...] = (("mlm_15", "ar"), ("mdm", "ar"), ("mdm", "mlm_15"))
 # The supply comparison. Each parameter axis has its supply constant: bits per total parameter, and bits per
@@ -2642,13 +2644,16 @@ def _alignment(
     knee_p: Mapping[str, float],
     sources: Mapping[str, Mapping[str, float]],
     *,
-    corpus_cap_bits: Mapping[str, float],
+    b_corpus_bits: Mapping[str, float],
     k_reuse_published_bits: float | None,
 ) -> dict[str, Any]:
     """Knee ratios against supply ratios, and the knees' spread in raw `P` against their spread in `c(t) P`.
 
     `predicted_knee_ratio[a/b] = c_b / c_a` is what InfoSD predicts for `knee_ratio[a/b] = P*_a / P*_b`.
-    `eta_*` is `c(t) P*` over the demand: the published `K_reuse(M)` and the corpus cap `D delta_h_reuse`.
+    `c_times_knee_p_bits` is the demand measured at the knee, `K = c(t) P*`. `B_corpus_bits` is
+    `D delta_h_reuse`, the corpus's cumulative saved traffic and no demand: a stored bit is paid out again on
+    every residue that reuses it, so `B_corpus` exceeds `K` by `reuse_factor = B_corpus / K`. `eta_published`
+    is `K` over the published `K_reuse(M)`.
     A source with zero supply for an objective predicts no finite knee for it and gives None.
     """
     def _spread(values: Sequence[float]) -> float | None:
@@ -2667,10 +2672,11 @@ def _alignment(
             "eta_published": (
                 {o: v / k_reuse_published_bits for o, v in supplied.items()} if k_reuse_published_bits else None
             ),
-            "eta_corpus_cap": {o: v / corpus_cap_bits[o] for o, v in supplied.items() if corpus_cap_bits[o] > 0.0},
+            "reuse_factor": {o: b_corpus_bits[o] / v for o, v in supplied.items() if v > 0.0},
         }
     return {
         "knee_p": dict(knee_p),
+        "B_corpus_bits": dict(b_corpus_bits),
         "knee_ratio": {f"{a}/{b}": knee_p[a] / knee_p[b] for a, b in KNEE_PAIRS if a in knee_p and b in knee_p},
         "spread_raw_p": _spread(list(knee_p.values())),
         "by_supply_source": by_source,
@@ -2681,13 +2687,14 @@ def _log_knee_ratio_against_supply(
     log_knee_ratio: Mapping[str, Mapping[str, Any]],
     sources: Mapping[str, Mapping[str, float]],
     *,
-    corpus_cap_bits: Mapping[str, float],
+    b_corpus_bits: Mapping[str, float],
 ) -> dict[str, Any]:
     """Shared-shape log knee ratios beside each source's prediction, and on the `eta` axis where it predicts zero.
 
     For `a/b` InfoSD predicts `ln(P*_a / P*_b) = ln(c_b / c_a)`. `log_eta_ratio` is measured minus predicted:
-    the knees' log ratio in `eta = c(t) P / K_reuse` with one demand for every objective, which cancels.
-    `log_eta_ratio_corpus_cap` takes each objective's own corpus cap `D delta_h_reuse` as its demand instead.
+    the knees' log ratio in `eta = c(t) P / K_reuse` with one demand for every objective, which cancels; it is
+    also the log ratio of the demands measured at the two knees. `log_reuse_factor_ratio` is the log ratio of
+    the objectives' reuse factors `B_corpus / (c(t) P*)`, each with its own `B_corpus = D delta_h_reuse`.
     The supply constants enter as given, so the intervals carry the knees' seed scatter only. A source with
     zero supply for an objective predicts no finite knee and gives None.
     """
@@ -2700,18 +2707,107 @@ def _log_knee_ratio_against_supply(
                 continue
             predicted = math.log(c[b] / c[a]) if c[a] > 0.0 and c[b] > 0.0 else None
             read = predicted is not None and measured["value"] is not None
-            caps = read and corpus_cap_bits[a] > 0.0 and corpus_cap_bits[b] > 0.0
+            saved = read and b_corpus_bits[a] > 0.0 and b_corpus_bits[b] > 0.0
             by_source[name][pair] = {
                 "predicted_log_knee_ratio": predicted,
                 "log_eta_ratio": measured["value"] - predicted if read else None,
                 "log_eta_ratio_interval_95": (
                     [q - predicted for q in measured["interval_95"]] if read and measured["interval_95"] else None
                 ),
-                "log_eta_ratio_corpus_cap": (
-                    measured["value"] - predicted - math.log(corpus_cap_bits[a] / corpus_cap_bits[b]) if caps else None
+                "log_reuse_factor_ratio": (
+                    math.log(b_corpus_bits[a] / b_corpus_bits[b]) - (measured["value"] - predicted) if saved else None
                 ),
             }
     return by_source
+
+
+def _measured_demand(objectives: Mapping[str, Mapping[str, Any]], alignment: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Demand measured at the knee, `K = c(t) P*`, per objective, epoch and estimator, beside `B_corpus`.
+
+    For each of `DEMAND_KNEE_ESTIMATORS`, `relation` says what the estimator gives. `equal`: a located knee
+    `p`, with its bootstrap interval and the fraction of draws that locate one. For the over-capacity maximum
+    also `below`, where the gain is highest at the smallest capacity (`p` is that capacity, `K_bits` an upper
+    bound and `reuse_factor` a lower one), and `above`, where it has not turned over up to the largest
+    capacity (`p` is that capacity and the bounds are the other way round). Per supply source with a value for
+    the objective at that epoch: `c_tot`, `K_bits = c_tot p` and `reuse_factor = B_corpus / K_bits`.
+    """
+    out: dict[str, Any] = {}
+    for objective, block in objectives.items():
+        out[objective] = {}
+        for epoch, knee in block["knees"].items():
+            curve, entries = block["curves"][epoch], {}
+            for estimator in DEMAND_KNEE_ESTIMATORS:
+                found = knee[estimator]
+                if found is None:
+                    continue
+                if found["p"] is not None:
+                    relation, p = "equal", found["p"]
+                elif estimator == "interior_maximum":
+                    below = found["position"] == "below_smallest_capacity"
+                    relation, p = ("below", curve[0]["n_params_total"]) if below else ("above", curve[-1]["n_params_total"])
+                else:
+                    continue
+                table = alignment[epoch][estimator]
+                saved = table["B_corpus_bits"][objective]
+                boot = knee["bootstrap"][estimator] if relation == "equal" else None
+                entries[estimator] = {
+                    "relation": relation,
+                    "p": float(p),
+                    "p_interval_95": boot["p_interval_95"] if boot else None,
+                    "fraction_of_draws": boot["fraction_of_draws"] if boot else None,
+                    "B_corpus_bits": saved,
+                    "by_supply_source": {
+                        source: {
+                            "c_tot": entry["c_tot"][objective],
+                            "K_bits": entry["c_tot"][objective] * p,
+                            "reuse_factor": saved / (entry["c_tot"][objective] * p) if entry["c_tot"][objective] > 0.0 else None,
+                        }
+                        for source, entry in table["by_supply_source"].items()
+                        if objective in entry["c_tot"]
+                    },
+                }
+            if entries:
+                out[objective][epoch] = entries
+    return out
+
+
+def _measured_demand_reading(corpus_key: str, corpus: Mapping[str, Any]) -> list[str]:
+    """The over-capacity maximum's reading of `_measured_demand`: every epoch that locates it, and the latest
+    epoch when that one only bounds it; supply sources at that epoch (an asymptote is no `c(t)`)."""
+    demand = corpus["demand"]
+    if not demand["B_corpus_bits"]:
+        return []
+    law = demand["K_reuse_published_bits"]
+    saved = ", ".join(f"{o} {b / 1.0e6:.2f}" for o, b in demand["B_corpus_bits"].items())
+    lines = [
+        f"{corpus_key}: demand is measured at the knee, K = c(t) P*. B_corpus = D * delta_h_reuse is the corpus's cumulative "
+        "saved traffic and no demand: a stored bit is paid out again on every residue that reuses it, and B_corpus / K is that "
+        f"reuse factor. B_corpus in Mbit: {saved}"
+        + (f"; the published K_reuse(M) is {law / 1.0e6:.1f} Mbit." if law is not None else ".")
+    ]
+    sign = {"equal": ("=", "="), "below": ("<", ">"), "above": (">", "<")}
+    for objective, by_epoch in demand["measured"].items():
+        read = {e: entries["interior_maximum"] for e, entries in by_epoch.items() if "interior_maximum" in entries}
+        for epoch, entry in read.items():
+            if entry["relation"] != "equal" and epoch != list(read)[-1]:
+                continue
+            k_sign, reuse_sign = sign[entry["relation"]]
+            where = f"P* {k_sign} {_format_p(entry['p'])}"
+            if entry["p_interval_95"] is not None:
+                low, high = entry["p_interval_95"]
+                where += f" (95% interval {_format_p(low)} to {_format_p(high)}; a maximum inside the grid in {entry['fraction_of_draws']:.0%} of draws)"
+            by_source = "; ".join(
+                (
+                    f"K {k_sign} {_format_mbit(s['K_bits'])} and reuse factor {reuse_sign} {s['reuse_factor']:.3g}"
+                    if s["reuse_factor"] is not None
+                    else "no demand read (zero supply measured)"
+                )
+                + f" by {source}"
+                for source, s in entry["by_supply_source"].items()
+                if not source.endswith("/final")
+            )
+            lines.append(f"  {corpus_key} {objective}, epoch {epoch}, over-capacity maximum: {where}; {by_source or 'no supply source at this epoch'}.")
+    return lines
 
 
 def _cross_corpus(
@@ -2729,7 +2825,7 @@ def _cross_corpus(
     One `shared_shape_fit` of the two corpora's curves of one objective gives the knee ratio and the level
     ratio (larger M over smaller) with intervals. Two predictions stand beside both: the published sizing law,
     `K_reuse(M_larger) / K_reuse(M_smaller)` for the knee and, as gain per residue at the knee, for the level;
-    and a demand capped by the data, 1 for both. The law's own levels `K_reuse / D` are listed with the
+    and a demand proportional to `B_corpus`, which the two corpora share, 1 for both. The law's own levels `K_reuse / D` are listed with the
     `log2(20)` bits/res a residue can yield at all, because at a small `D` they exceed it.
 
     The law's level ratio presumes a gain proportional to `P` below the knee. Where the gain instead rises
@@ -2749,7 +2845,7 @@ def _cross_corpus(
         reference, other = corpora[keys[0]], corpora[key]
         pair = {keys[0]: reference, key: other}
         law = {k: c["demand"]["K_reuse_published_bits"] for k, c in pair.items()}
-        caps = {k: c["demand"]["corpus_cap_bits"] for k, c in pair.items()}
+        caps = {k: c["demand"]["B_corpus_bits"] for k, c in pair.items()}
         law_log_ratio = math.log(law[key] / law[keys[0]]) if all(law.values()) else None
         objectives: dict[str, Any] = {}
         for objective, block in other["objectives"].items():
@@ -2786,7 +2882,7 @@ def _cross_corpus(
             "kind": "superfamilies",
             "predictions": {
                 "sizing_law_log_ratio": law_log_ratio,
-                "data_capped_log_ratio": 0.0,
+                "b_corpus_proportional_log_ratio": 0.0,
                 "K_reuse_published_bits": law,
                 "K_reuse_published_over_d_bits_per_res": {k: (law[k] / c["d_tokens"] if law[k] else None) for k, c in pair.items()},
                 "available_bits_per_res": float(LOG2_20),
@@ -3007,16 +3103,17 @@ def _corpus_size_pair(
     sets at two corpus sizes, per objective where the gain curve bends and how high it reaches.
 
     Every comparison is one `shared_shape_fit` of the two corpora's curves; `log_knee_ratio` and
-    `log_level_ratio` are larger over smaller. A demand capped by the data, `K = D delta_h_reuse`, puts the
-    knee at `K / c` and so predicts `ln(D_larger / D_smaller)`, plus the log ratio of the plateau gains,
-    minus the log ratio of the supplies; a knee set by M alone predicts zero. `data_capped` lists those terms
+    `log_level_ratio` are larger over smaller. A demand proportional to `B_corpus = D delta_h_reuse` (one reuse
+    factor for both corpora) puts the knee at `K / c` and so predicts `ln(D_larger / D_smaller)`, plus the log
+    ratio of the plateau gains, minus the log ratio of the supplies; a knee set by M alone predicts zero.
+    `b_corpus_proportional` lists those terms
     with what is measured for them: the plateau gain as the fit's level ratio, the supply as the in-sweep
     `individual_bits_per_param_max` of each corpus at its epoch (a lower bound on `c(t)`, the only supply
     measured per corpus), and `corrected_log_ratio` their sum where both are read.
 
     Four views, because the two corpora do not share a clock. `matched_epochs`: one readout epoch, the same
     number of passes over each corpus, where the smaller corpus has taken fewer optimizer steps in proportion
-    to its size; if supply grows with steps the data-capped ratio at equal epochs falls below
+    to its size; if supply grows with steps the `B_corpus`-proportional ratio at equal epochs falls below
     `ln(D_larger / D_smaller)`, to zero for a supply proportional to steps. `matched_training_tokens`: the
     readout epochs at which the two corpora have seen the same number of residues (within 2%), keyed
     `<epoch of larger>/<epoch of smaller>`: equal steps, unequal passes. `calibrated_peaks`: per run the
@@ -3029,7 +3126,7 @@ def _corpus_size_pair(
     d_tokens = {name: float(corpora[name]["d_tokens"]) for name in names}
     log_d_ratio = math.log(d_tokens[larger] / d_tokens[smaller])
 
-    def _data_capped(fit: Mapping[str, Any] | None, supply: Mapping[str, float] | None) -> dict[str, Any]:
+    def _b_corpus_proportional(fit: Mapping[str, Any] | None, supply: Mapping[str, float] | None) -> dict[str, Any]:
         level = fit["log_level_ratio"]["/".join(names)]["value"] if fit is not None else None
         log_supply = (
             math.log(supply[larger] / supply[smaller]) if supply is not None and min(supply.values()) > 0.0 else None
@@ -3060,14 +3157,14 @@ def _corpus_size_pair(
                 }
             )
             supply = {name: blocks[name]["in_sweep_supply"][epoch_of[name]]["individual_bits_per_param_max"] for name in names}
-            return {"fit": fit, "data_capped": _data_capped(fit, supply)}
+            return {"fit": fit, "b_corpus_proportional": _b_corpus_proportional(fit, supply)}
 
         def _over_trajectory(
             reading: Callable[[Sequence[Mapping[str, Any]]], dict[str, Any] | None], objective: str = objective
         ) -> dict[str, Any]:
             curves = _run_reading_curves({name: [r for r in runs[name] if r["run_spec"]["objective"] == objective] for name in names}, reading)
             fit = _fit(curves)
-            return {"curves": curves, "fit": fit, "data_capped": _data_capped(fit, None)}
+            return {"curves": curves, "fit": fit, "b_corpus_proportional": _b_corpus_proportional(fit, None)}
 
         epochs = {name: sorted(blocks[name]["curves"], key=int) for name in names}
         same_tokens = [
@@ -3088,7 +3185,7 @@ def _corpus_size_pair(
     return {
         "pair": "/".join(names),
         "kind": "corpus_size",
-        "predictions": {"data_capped_log_ratio": log_d_ratio, "m_alone_log_ratio": 0.0, "d_tokens": d_tokens},
+        "predictions": {"b_corpus_proportional_log_ratio": log_d_ratio, "m_alone_log_ratio": 0.0, "d_tokens": d_tokens},
         "objectives": objectives,
     }
 
@@ -3231,6 +3328,11 @@ def _format_p(p: float) -> str:
     return f"{p / 1.0e6:.3g}M"
 
 
+def _format_mbit(bits: float) -> str:
+    mbit = bits / 1.0e6
+    return f"{mbit:.3g} Mbit" if mbit < 1000.0 else f"{mbit:.0f} Mbit"
+
+
 def _format_factor(log_ratio: float) -> str:
     return f"x{math.exp(log_ratio):.3g}"
 
@@ -3324,25 +3426,25 @@ def _objective_ratio_reading(pooled: Mapping[str, Any]) -> list[str]:
 def _corpus_size_reading(name: str, block: Mapping[str, Any]) -> list[str]:
     pair = block["pair"]
     larger, smaller = pair.split("/")
-    d_tokens, capped = block["predictions"]["d_tokens"], block["predictions"]["data_capped_log_ratio"]
+    d_tokens, proportional = block["predictions"]["d_tokens"], block["predictions"]["b_corpus_proportional_log_ratio"]
     lines = [
         f"{name}: the same superfamilies and held-out sets at D = {d_tokens[larger] / 1.0e6:.3g}M and "
-        f"{d_tokens[smaller] / 1.0e6:.3g}M residues; every ratio is {larger} over {smaller}. A demand capped by the data predicts "
-        f"the knee {_format_factor(capped)} higher, before the measured plateau gain and supply are taken in; a knee set by M "
+        f"{d_tokens[smaller] / 1.0e6:.3g}M residues; every ratio is {larger} over {smaller}. A demand proportional to B_corpus predicts "
+        f"the knee {_format_factor(proportional)} higher, before the measured plateau gain and supply are taken in; a knee set by M "
         "alone predicts x1. At equal epochs the smaller corpus has taken fewer optimizer steps in proportion to its size: if "
-        "supply grows with steps the data-capped ratio at equal epochs falls below that, to x1 for a supply proportional to "
+        "supply grows with steps the B_corpus-proportional ratio at equal epochs falls below that, to x1 for a supply proportional to "
         "steps. Equal training tokens put the two corpora at equal steps; the calibrated peaks need no common clock once the "
         "runs have passed them; equal delta_h_individual is an equal stage of memorization, on whichever clock memorization runs."
     ]
 
     def _view(label: str, view: Mapping[str, Any]) -> str:
-        fit, terms = view["fit"], view["data_capped"]
+        fit, terms = view["fit"], view["b_corpus_proportional"]
         if fit is None:
             return f"  {label}: not read (a corpus has fewer than six capacities)."
         corrected = terms["corrected_log_ratio"]
         predictions = (
             ("x1", 0.0),
-            (f"the data-capped {_format_factor(capped)}", capped),
+            (f"the B_corpus-proportional {_format_factor(proportional)}", proportional),
             (f"the corrected {_format_factor(corrected)}" if corrected is not None else "", corrected),
         )
         level, supply = fit["log_level_ratio"][pair]["value"], terms["log_supply_ratio_in_sweep"]
@@ -3350,7 +3452,7 @@ def _corpus_size_reading(name: str, block: Mapping[str, Any]) -> list[str]:
             f"  {label}: knee ratio {_format_measured_ratio(fit['log_knee_ratio'][pair], predictions)}"
             + (f"; plateau gain ratio {_format_factor(level)}" if level is not None else "")
             + (f"; in-sweep supply ratio {_format_factor(supply)}" if supply is not None else "")
-            + (f"; data-capped prediction with those {_format_factor(corrected)}" if corrected is not None else "")
+            + (f"; B_corpus-proportional prediction with those {_format_factor(corrected)}" if corrected is not None else "")
             + "."
             + (" The two curves differ in shape, so these ratios describe no common curve." if fit["collapse"]["shapes_differ"] else "")
         )
@@ -3391,7 +3493,7 @@ def _cross_corpus_reading(name: str, block: Mapping[str, Any]) -> list[str]:
         lines.append(
             f"{name}: the published law gives K_reuse {k[larger] / 1.0e6:.1f} against {k[smaller] / 1.0e6:.1f} Mbit and so "
             f"predicts the knee and, for a gain proportional to P below it, the level {_format_factor(law)} higher for {larger}; "
-            f"a demand capped by the data predicts x1 for "
+            f"a demand proportional to B_corpus, which the two corpora share, predicts x1 for "
             f"both. At this D the law's own levels K_reuse / D would be {levels[larger]:.2f} and {levels[smaller]:.2f} bits/res "
             f"against {predictions['available_bits_per_res']:.2f} bits/res available in a residue at all"
             + (f" and at most {max(measured):.2f} bits/res measured" if measured else "")
@@ -3615,13 +3717,7 @@ def _reading(result: Mapping[str, Any]) -> list[str]:
                 if joint is not None:
                     lines.extend(_shared_shape_reading(label, joint))
             break
-        demand = corpus["demand"]
-        if demand["K_reuse_published_bits"] is not None and demand["corpus_cap_bits"]:
-            cap, law = max(demand["corpus_cap_bits"].values()), demand["K_reuse_published_bits"]
-            lines.append(
-                f"{corpus_key}: the largest corpus cap D * delta_h_reuse is {cap / 1.0e6:.1f} Mbit against a published "
-                f"K_reuse(M) of {law / 1.0e6:.1f} Mbit; the {'corpus cap' if cap < law else 'published law'} is the smaller demand."
-            )
+        lines.extend(_measured_demand_reading(corpus_key, corpus))
     lines.extend(_objective_ratio_reading(result["objective_knee_ratios_across_corpora"]))
     for name, block in result["cross_corpus"].items():
         lines.extend(_cross_corpus_reading(name, block))
@@ -3654,7 +3750,9 @@ def analyze_knee_sweep(
     `L_H_cal` what those residues cost without memorizing them) it counts only bits that do not transfer to
     held-out homologs, a lower bound on `c(t)`; its maximum over capacities enters the alignment. Knees are
     aligned per epoch across objectives against every source, one estimator at a time (`alignment`), and the
-    knee ratios are measured directly by `shared_shape_fit` and set beside every source's prediction. With a
+    knee ratios are measured directly by `shared_shape_fit` and set beside every source's prediction. The
+    demand is measured at the knee, `K = c(t) P*`, beside the corpus's saved traffic `B_corpus = D delta_h_reuse`
+    and their ratio, the reuse factor (`demand.measured`, `_measured_demand`). With a
     second corpus, `cross_corpus` compares the two M per objective and epoch and
     `objective_knee_ratios_across_corpora` averages the objective ratios over them; with the nested corpus,
     `cross_corpus` also compares the two D (`_cross_corpus`). All of that is
@@ -3718,7 +3816,7 @@ def analyze_knee_sweep(
                     for o, block in objectives.items()
                     if key in block["knees"] and block["knees"][key][estimator] and block["knees"][key][estimator]["p"] is not None
                 }
-                alignment[key][estimator] = _alignment(knee_p, sources, corpus_cap_bits=caps, k_reuse_published_bits=k_reuse)
+                alignment[key][estimator] = _alignment(knee_p, sources, b_corpus_bits=caps, k_reuse_published_bits=k_reuse)
             rows = {o: block["curves"][key] for o, block in objectives.items() if key in block["curves"]}
             joint = shared_shape_fit(
                 {o: np.log([r["n_params_total"] for r in curve]) for o, curve in rows.items()},
@@ -3727,7 +3825,7 @@ def analyze_knee_sweep(
                 rng=rng,
             )
             if joint is not None:
-                joint["by_supply_source"] = _log_knee_ratio_against_supply(joint["log_knee_ratio"], sources, corpus_cap_bits=caps)
+                joint["by_supply_source"] = _log_knee_ratio_against_supply(joint["log_knee_ratio"], sources, b_corpus_bits=caps)
                 shared_shape[key] = joint
 
         contrast = None
@@ -3754,10 +3852,12 @@ def analyze_knee_sweep(
             **nested_in,
             "demand": {
                 "K_reuse_published_bits": k_reuse,
-                "corpus_cap_bits": caps_latest,
-                "corpus_cap_definition": (
-                    "D times the largest delta_h_reuse over capacities at the objective's latest epoch, in its own loss"
+                "B_corpus_bits": caps_latest,
+                "B_corpus_definition": (
+                    "cumulative saved traffic: D times the largest delta_h_reuse over capacities at the objective's latest "
+                    "epoch, in its own loss"
                 ),
+                "measured": _measured_demand(objectives, alignment),
             },
             "objectives": objectives,
             "alignment": alignment,
@@ -3818,6 +3918,16 @@ def analyze_knee_sweep(
             "shared_shape_fit": (
                 "one fit of all objectives' curves with a shared width and end-to-rise slope ratio and a location, rise "
                 "and level per objective; log_knee_ratio[a/b] = ln(P_a / P_b) of the locations, natural logarithm"
+            ),
+            "demand": (
+                "measured at the knee, K = c(t) P*, per supply source; B_corpus = D delta_h_reuse is the corpus's cumulative "
+                "saved traffic, which exceeds K by the reuse factor B_corpus / K because a stored bit is paid out again on "
+                "every residue that reuses it"
+            ),
+            "supply_clock": (
+                "the clock pool's c_tot per readout epoch beside an earlier receipt's value at the same epoch (passes) and "
+                "at the same optimizer step (steps); the same against the step-matched pool of this sweep; and the pair "
+                "of runs that differ only in their warmup"
             ),
             "cross_corpus": (
                 "per objective and epoch, one shared-shape fit of a larger-M corpus's curve with the smallest-M corpus's: "
