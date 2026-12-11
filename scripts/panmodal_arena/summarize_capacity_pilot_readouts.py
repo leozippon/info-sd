@@ -26,7 +26,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 from src.infosd.panmodal_arena.capacity_readout import (  # noqa: E402
+    NESTED_WINDOW_REFUSAL,
     PLATEAU_LR_MULTIPLIER_MIN,
+    fit_disjoint_log_windows,
     fit_marginal_gain,
     paired_plateau_differences,
     plateau_readouts,
@@ -48,6 +50,14 @@ def main() -> int:
     p.add_argument("--run", action="append", required=True, metavar="NAME=DIR",
                    help="A pilot's name and its milestones directory; repeat once per pilot")
     p.add_argument("--out", type=Path, default=None, help="Write a JSON receipt with its sha256 sidecar")
+    p.add_argument(
+        "--windows",
+        type=int,
+        default=4,
+        help="Disjoint equal-log2-width windows to fit each run within, over the token range every run shares. "
+             "A whole-plateau fit says what a run's average slope was; these say whether a gap between two runs "
+             "is moving, which a sequence of growing windows cannot. Below 2 the comparison is skipped.",
+    )
     args = p.parse_args()
 
     runs = dict(parse_run(s) for s in args.run)
@@ -107,6 +117,52 @@ def main() -> int:
             print(f"  {key:28s} last={pairs[-1][1]:+.6f} at {pairs[-1][0] / 1e9:.3f}G"
                   f"   range=[{min(values):+.6f}, {max(values):+.6f}] over {len(pairs)} readouts")
 
+    windows_out: dict[str, object] = {}
+    if len(names) >= 2 and args.windows >= 2:
+        w = fit_disjoint_log_windows({n: readouts[n] for n in names}, args.windows)
+        print(f"\nSlope within each of {w.n_windows} disjoint windows over the shared range "
+              f"{w.edges[0] / 1e9:.2f}G to {w.edges[-1] / 1e9:.2f}G tokens ({w.doublings:.2f} doublings):")
+        per_run: dict[str, list[float | None]] = {}
+        for name in names:
+            cells, slopes = [], []
+            for fit in w.fits[name]:
+                cells.append("     --     " if fit is None
+                             else f"{fit.slope_per_doubling:+.4f}+-{fit.stderr:.4f}")
+                slopes.append(None if fit is None else fit.slope_per_doubling)
+            per_run[name] = slopes
+            print(f"  {name:12s} " + "  ".join(cells))
+
+        print("\nWhether each pair's gap moves from its first fitted window to its last, at the sigma that "
+              "makes the move least significant:")
+        changes: dict[str, dict[str, float | int]] = {}
+        for i, a in enumerate(names):
+            for b in names[i + 1:]:
+                try:
+                    ch = w.gap_change(a, b)
+                except ValueError as exc:
+                    print(f"  {a:10s}-{b:12s} no comparison: {exc}")
+                    continue
+                changes[f"{a}-{b}"] = {
+                    "gap_first_window": ch.first,
+                    "gap_last_window": ch.last,
+                    "change": ch.change,
+                    "sigma": ch.sigma,
+                    "sigmas": ch.sigmas,
+                    "detectable_at_3_sigma": ch.detectable_at_3_sigma,
+                    "n_fitted_windows": ch.n_windows,
+                }
+                print(f"  {a:10s}-{b:12s} {ch.first:+.4f} -> {ch.last:+.4f}"
+                      f"   change {ch.change:+.4f} +- {ch.sigma:.4f}   {ch.sigmas:.2f} sigma"
+                      f"   (3 sigma would need {ch.detectable_at_3_sigma:.4f})")
+        windows_out = {
+            "n_windows": w.n_windows,
+            "edges_realized_tokens": list(w.edges),
+            "doublings": w.doublings,
+            "slope_per_doubling_by_run": per_run,
+            "gap_changes": changes,
+            "nested_window_refusal": NESTED_WINDOW_REFUSAL,
+        }
+
     if args.out is not None:
         digest = write_json_with_sha256(args.out, {
             "schema": SCHEMA,
@@ -117,6 +173,7 @@ def main() -> int:
                             **fits.get(name, {})} for name in readouts},
             "runs_without_a_fit": refused,
             "pairs": pairs_out,
+            "disjoint_windows": windows_out,
         })
         print(f"\nwrote {args.out} ({digest[:12]}...)")
     return 0

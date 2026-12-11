@@ -156,6 +156,145 @@ def fit_marginal_gain(readouts: Sequence[Readout]) -> LineFit:
     )
 
 
+# A conclusion that forecloses the cheaper analysis, so it is stated here and asserted by a test rather than
+# left in a comment: see `docs/ANALYSIS_CONVENTIONS.md`.
+NESTED_WINDOW_REFUSAL: str = (
+    "A log-linear fit over a growing window of a decelerating curve returns a mechanically declining slope "
+    "whether or not anything converges, so a sequence of nested cumulative fits cannot show that the gap "
+    "between two capacities is closing. These windows are disjoint and equal in width in log2 realized tokens, "
+    "and every run is fitted on the same edges, so a gap measured in one window is comparable to the gap in "
+    "another."
+)
+
+
+@dataclass(frozen=True)
+class GapChange:
+    """How much the slope gap between two runs moved from the first disjoint window to the last."""
+
+    first: float
+    last: float
+    sigma: float
+    n_windows: int
+
+    @property
+    def change(self) -> float:
+        return self.last - self.first
+
+    @property
+    def sigmas(self) -> float:
+        return abs(self.change) / self.sigma if self.sigma > 0.0 else math.inf
+
+    @property
+    def detectable_at_3_sigma(self) -> float:
+        """The smallest change in the gap this comparison could have resolved at three sigma."""
+        return 3.0 * self.sigma
+
+
+@dataclass(frozen=True)
+class WindowedFits:
+    """Per-run slope fits over one set of disjoint, equal-width log2-token windows."""
+
+    edges: tuple[float, ...]
+    fits: dict[str, tuple[LineFit | None, ...]]
+
+    @property
+    def n_windows(self) -> int:
+        return len(self.edges) - 1
+
+    @property
+    def doublings(self) -> float:
+        return math.log2(self.edges[-1] / self.edges[0])
+
+    def gaps(self, left: str, right: str) -> tuple[tuple[float, float] | None, ...]:
+        """Per window, the slope gap `left - right` and its conservative sigma, or None where either is unfitted."""
+        out: list[tuple[float, float] | None] = []
+        for a, b in zip(self.fits[left], self.fits[right]):
+            out.append(None if a is None or b is None else (a.slope_per_doubling - b.slope_per_doubling,
+                                                            _conservative_pair_sigma(a, b)))
+        return tuple(out)
+
+    def gap_change(self, left: str, right: str) -> GapChange:
+        """The gap's move from the first fitted window to the last, with the sigma that makes it least significant.
+
+        Raises when fewer than two windows carry a gap, because a change needs two points to be a change.
+        """
+        fitted = [(i, g) for i, g in enumerate(self.gaps(left, right)) if g is not None]
+        if len(fitted) < 2:
+            raise ValueError(
+                f"comparing {left!r} against {right!r} needs a fitted gap in at least two of the "
+                f"{self.n_windows} windows; {len(fitted)} carry one"
+            )
+        (_, (g_first, s_first)), (_, (g_last, s_last)) = fitted[0], fitted[-1]
+        return GapChange(first=g_first, last=g_last, sigma=math.hypot(s_first, s_last), n_windows=len(fitted))
+
+
+def _conservative_pair_sigma(left: LineFit, right: LineFit) -> float:
+    """The larger of the two bracketing sigmas for a difference of slopes.
+
+    The module's rule is to take whichever estimate gives the *smaller* significance, which is the larger
+    sigma. Taking the smaller one inflates every sigma count reported from it, which is what an earlier
+    out-of-tree version of this analysis did; the rule is pinned by a test here so it cannot drift again.
+    """
+    return max(
+        math.hypot(left.stderr, right.stderr),
+        math.hypot(left.stderr_second_difference, right.stderr_second_difference),
+    )
+
+
+def common_plateau_range(readouts_by_run: dict[str, Sequence[Readout]]) -> tuple[int, int]:
+    """The realized-token range every run covers on its plateau, as `(lo, hi)`.
+
+    Fitting runs on ranges they do not share makes their slopes incomparable in exactly the way the windows
+    exist to prevent, so the range is the intersection and an empty one raises.
+    """
+    if len(readouts_by_run) < 2:
+        raise ValueError(f"a window comparison needs at least two runs, got {sorted(readouts_by_run)}")
+    plateaus = {name: plateau_readouts(rs) for name, rs in readouts_by_run.items()}
+    empty = sorted(name for name, ps in plateaus.items() if not ps)
+    if empty:
+        raise ValueError(f"these runs have no plateau readout at all: {empty}")
+    lo = max(min(r.realized_tokens for r in ps) for ps in plateaus.values())
+    hi = min(max(r.realized_tokens for r in ps) for ps in plateaus.values())
+    if hi <= lo:
+        raise ValueError(
+            f"the runs share no plateau range: the latest plateau start is {lo} tokens and the earliest "
+            f"plateau end is {hi}"
+        )
+    return int(lo), int(hi)
+
+
+def disjoint_log_window_edges(lo: int, hi: int, n_windows: int) -> tuple[float, ...]:
+    """`n_windows + 1` geometrically spaced edges, so every window is equal in width in log2 tokens."""
+    if n_windows < 2:
+        raise ValueError(f"disjoint windows are only informative from two upward, got {n_windows}")
+    if lo <= 0 or hi <= lo:
+        raise ValueError(f"a window range needs 0 < lo < hi, got lo={lo}, hi={hi}")
+    ratio = hi / lo
+    return tuple(lo * ratio ** (i / n_windows) for i in range(n_windows + 1))
+
+
+def fit_disjoint_log_windows(
+    readouts_by_run: dict[str, Sequence[Readout]], n_windows: int
+) -> WindowedFits:
+    """Fit every run's marginal gain separately within each of `n_windows` disjoint, equal-log2-width windows.
+
+    Every run is fitted on the same edges, taken from the range they all share, so the per-window slopes are
+    comparable across runs. A window holding fewer than `MIN_PLATEAU_READOUTS` of a run's readouts is reported
+    as `None` for that run rather than as a slope whose uncertainty cannot be estimated.
+    """
+    lo, hi = common_plateau_range(readouts_by_run)
+    edges = disjoint_log_window_edges(lo, hi, n_windows)
+    fits: dict[str, tuple[LineFit | None, ...]] = {}
+    for name, readouts in readouts_by_run.items():
+        plateau = plateau_readouts(readouts)
+        per_window: list[LineFit | None] = []
+        for i in range(n_windows):
+            window = [r for r in plateau if edges[i] <= r.realized_tokens <= edges[i + 1]]
+            per_window.append(fit_marginal_gain(window) if len(window) >= MIN_PLATEAU_READOUTS else None)
+        fits[name] = tuple(per_window)
+    return WindowedFits(edges=edges, fits=fits)
+
+
 def paired_plateau_differences(
     left: Sequence[Readout], right: Sequence[Readout]
 ) -> tuple[tuple[int, float], ...]:
