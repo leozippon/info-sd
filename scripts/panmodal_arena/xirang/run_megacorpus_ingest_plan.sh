@@ -121,7 +121,9 @@ index)  # build a fully hashed dual-track index where the megacorpus root is mou
     --output-dir "$ROOT/$INDEX_DIR" --shield-dir "$SHIELD" --tracks both --require-nonempty \
     --require-nonempty-complement --skip-bifurcation-plan --threads 1 --include-source-tags "$TAGS"
   ;;
-final-index)  # every listed shard is fully hashed; Track A applies pLDDT >= 70 with the AFDB50 confidence table
+final-index)  # every listed shard is fully hashed; both tracks apply pLDDT >= 70 with the AFDB50 confidence table, and
+  # predicted chains without any confidence stay in Track B only; the table gate (at least 40% of its chains matched)
+  # catches a broken join (about 4%) without judging the release's own coverage (53% of AFDB50 entries)
   INDEX_DIR="${4:?index dir name}"
   LEGACY="${5:?legacy source tags (exact or prefix*)}"
   mkdir -p "$ROOT/$INDEX_DIR"
@@ -130,7 +132,8 @@ final-index)  # every listed shard is fully hashed; Track A applies pLDDT >= 70 
   nice -n 19 ionice -c3 "$PY" -u scripts/panmodal_arena/build_dual_track_index.py --megacorpus-root "$ROOT" \
     --output-dir "$ROOT/$INDEX_DIR" --shield-dir "$SHIELD" --tracks both --require-nonempty \
     --require-nonempty-complement --skip-bifurcation-plan --threads 1 --shard-list "$ROOT/$INDEX_DIR/shard_list.txt" \
-    --min-plddt 70 --null-confidence drop --confidence-table-source-tags foldseek_afdb50 \
+    --min-plddt 70 --null-confidence drop --track-b-null-confidence keep --confidence-gate-min-matched-fraction 0.40 \
+    --confidence-table-source-tags foldseek_afdb50 \
     --structure-confidence-table "$ROOT/_staging/afdb50_confidence/afdb50_confidence_manifest.json" ${EXTRA_INDEX_ARGS:-}
   ;;
 *)

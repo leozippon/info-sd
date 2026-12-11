@@ -1028,6 +1028,9 @@ class StructureConfidenceTable:
             "table_sha256": str(man["table"]["sha256"]),
             "n_rows": int(key64.size),
             "source_tags": tags,
+            # what the table's builder recorded about the release it joined (entry counts per kind, the cluster
+            # flag coding and how the release's member counts disagree with its member lists), carried into the index
+            "release_facts": {k: man[k] for k in ("afdb50_entries", "coverage", "cluster_flags", "kind_meaning") if k in man},
         }
         code = rows["kind"].astype(np.int8) - 1
         return cls(sha, key64, code, rows["plddt"], frozenset(tags), provenance)

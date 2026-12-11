@@ -270,6 +270,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --min-plddt (required there): keep or drop predicted 3D chains whose confidence is null.",
     )
     p.add_argument(
+        "--track-b-null-confidence",
+        choices=("keep", "drop"),
+        default=None,
+        help="Track B's --null-confidence, when it differs from Track A's (default: the same).",
+    )
+    p.add_argument(
         "--drop-confidence-kinds",
         default="",
         help="With --min-plddt: comma-separated confidence kinds (cluster_average, cluster_average_unreconciled) "
@@ -366,6 +372,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             "composition": ta_doc["composition"],
             "deduplication_summary": ta_doc["deduplication_summary"],
             "shield_certification": ta_doc["shield_certification"],
+            "structure_confidence_filter": ta_doc["structure_confidence_filter"],
         }
 
     if args.tracks in ("both", "track_b"):
@@ -381,7 +388,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             include_source_tags=inc_tags,
             exclude_source_tags=exc_tags,
             min_plddt=args.min_plddt,
-            null_confidence=args.null_confidence,
+            null_confidence=args.track_b_null_confidence or args.null_confidence,
             shard_rel_paths=shard_list,
             confidence_table=args.structure_confidence_table,
             confidence_table_source_tags=[t for t in args.confidence_table_source_tags.split(",") if t.strip()],
@@ -412,6 +419,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             "composition": tb_doc["composition"],
             "deduplication_summary": tb_doc["deduplication_summary"],
             "shield_certification": tb_doc["shield_certification"],
+            "structure_confidence_filter": tb_doc["structure_confidence_filter"],
         }
 
     if not bool(args.skip_bifurcation_plan):

@@ -1304,6 +1304,7 @@ def test_structure_confidence_is_null_for_experimental_chains_and_filtered_only_
             "schema": CONFIDENCE_TABLE_SCHEMA,
             "table": {"file": "afdb50_confidence.bin", "sha256": sha256_file(tmp_path / "afdb50_confidence.bin")},
             "kinds": {"1": "exact", "2": "cluster_average", "3": "cluster_average_unreconciled"},
+            "cluster_flags": {"nmem_mismatched_clusters": 1, "nmem_mismatched_clusters_listing_more": 1},
         },
     )
     gated = {
@@ -1340,6 +1341,8 @@ def test_structure_confidence_is_null_for_experimental_chains_and_filtered_only_
         build_track_a_zero_leakage_index(root, verify_binary_sha256=False, drop_confidence_kinds=["exact"], **gated)
     assert conf["chains_by_kind_by_source_tag"]["esmatlas"]["null"] == {"kept": 0, "dropped": 1}  # shard emptied
     assert conf["confidence_table"]["manifest_sha256"] == digest and conf["confidence_table"]["n_rows"] == 5
+    assert conf["confidence_table"]["release_facts"] == {  # the release's own facts travel into the index
+        "cluster_flags": {"nmem_mismatched_clusters": 1, "nmem_mismatched_clusters_listing_more": 1}}
     assert conf["chains_by_kind"]["null"] == {"kept": 0, "dropped": 3}
     with pytest.raises(ValueError, match="only meaningful together with min_plddt"):
         build_track_a_zero_leakage_index(
