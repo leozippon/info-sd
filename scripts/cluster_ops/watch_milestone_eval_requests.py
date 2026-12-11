@@ -50,6 +50,7 @@ from scripts.panmodal_arena.xirang import launch_flagship_job as xirang  # noqa:
 LISTING_TAG = "INFOSD_REQ"
 UPLOADS_TAG = "INFOSD_UPLOADS"
 SEALED_TAG = "INFOSD_SEALED"
+HEADROOM_TAG = "INFOSD_HEADROOM"
 # The trainer's own name for a sealed milestone checkpoint (`boot_flagship.py` uses the same glob to retain them)
 MILESTONE_CKPT_GLOB = "ckpt_tok_*.pt"
 # How long a sealed milestone may sit without its evaluation request before that is treated as a fault. Set from
@@ -117,6 +118,54 @@ def _b64_or_dash(path_expr: str) -> str:
     return f"if [ -f {path_expr} ]; then base64 -w0 {path_expr}; else printf -- -; fi"
 
 
+def _b64_tail_or_dash(path_expr: str, lines: int) -> str:
+    return f"if [ -f {path_expr} ]; then tail -n {lines} {path_expr} | base64 -w0; else printf -- -; fi"
+
+
+# The shared-memory filesystem of a training pod, measured on the queue's 8-GPU node type. It is an argument
+# rather than a constant because a different node shape has a different size, and reporting headroom against
+# the wrong total is worse than reporting none: it reads as a measurement.
+DEFAULT_SHM_SIZE_GIB = 480.0
+
+
+@dataclass(frozen=True)
+class Headroom:
+    """Shared-memory headroom on the lead node, against the largest epoch plan it has staged."""
+
+    shmem_gib: float | None
+    largest_plan_gib: float | None
+    shm_size_gib: float
+
+    @property
+    def free_gib(self) -> float | None:
+        return None if self.shmem_gib is None else self.shm_size_gib - self.shmem_gib
+
+    def describe(self) -> str:
+        if self.shmem_gib is None:
+            return f"headroom unknown: the lead node has written no telemetry yet (assuming {self.shm_size_gib:.0f} GiB /dev/shm)"
+        free = self.free_gib
+        assert free is not None
+        plan = ("unknown: no staging record yet" if self.largest_plan_gib is None
+                else f"{self.largest_plan_gib:.1f} GiB")
+        return (f"headroom /dev/shm used {self.shmem_gib:.1f} of {self.shm_size_gib:.0f} GiB, "
+                f"free {free:.1f} GiB, largest staged plan {plan}")
+
+    def alert(self) -> str | None:
+        """The message to raise, or None. Unknown inputs are reported as unknown, never as sufficient."""
+        if self.shmem_gib is None:
+            return None
+        if self.largest_plan_gib is None:
+            return ("ALERT headroom cannot be judged: the lead node reports shared memory but no staging record, "
+                    "so the plan size the free space must cover is unknown")
+        free = self.free_gib
+        assert free is not None
+        if free < self.largest_plan_gib:
+            return (f"ALERT headroom {free:.1f} GiB free on the lead node is below the largest epoch plan it has "
+                    f"staged ({self.largest_plan_gib:.1f} GiB): the next boundary may not fit, and a rolling "
+                    f"checkpoint is written to the same filesystem")
+        return None
+
+
 def listing_script(run_root: str) -> str:
     """Remote shell printing the uploads log, every sealed milestone checkpoint, and one line per request marker.
 
@@ -137,12 +186,47 @@ def listing_script(run_root: str) -> str:
         f"h=-; [ -n \"$rel\" ] && [ -f {root}/\"$rel.sha256\" ] && h=$(cut -c1-64 {root}/\"$rel.sha256\"); "
         f"s={root}/{EVAL_SUBDIR}/\"$n\"/{SUMMARY_FILENAME}; "
         f"echo {LISTING_TAG} \"$(basename \"$m\")\" \"$(base64 -w0 \"$m\")\" \"$h\" \"$({summary_b64})\"; done; "
+        f"echo {HEADROOM_TAG} telemetry \"$({_b64_tail_or_dash(f'{root}/logs/node0_telemetry.jsonl', 1)})\"; "
+        f"echo {HEADROOM_TAG} staging \"$({_b64_or_dash(f'{root}/logs/node0_shard_staging.jsonl')})\"; "
         f"echo {LISTING_TAG}_END"
     )
 
 
 def _decode_json(b64: str) -> object:
     return json.loads(base64.b64decode(b64).decode("utf-8"))
+
+
+def parse_headroom(text: str, shm_size_gib: float) -> Headroom:
+    """Shared-memory use and the largest staged plan, from the same listing `parse_listing` reads.
+
+    Both readings come from files the lead node appends to, so a missing one means "not yet" rather than
+    "none": it is reported as unknown rather than folded into a number that would read as measured.
+    """
+    shmem: float | None = None
+    largest: int | None = None
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) != 3 or parts[0] != HEADROOM_TAG or parts[2] == "-":
+            continue
+        body = base64.b64decode(parts[2]).decode("utf-8")
+        if parts[1] == "telemetry":
+            for rec_line in reversed(body.splitlines()):
+                if rec_line.strip():
+                    value = json.loads(rec_line).get("Shmem_gib")
+                    shmem = None if value is None else float(value)
+                    break
+        elif parts[1] == "staging":
+            for rec_line in body.splitlines():
+                if not rec_line.strip():
+                    continue
+                verified = json.loads(rec_line).get("bytes_verified")
+                if verified is not None:
+                    largest = int(verified) if largest is None else max(largest, int(verified))
+    return Headroom(
+        shmem_gib=shmem,
+        largest_plan_gib=None if largest is None else largest / 2**30,
+        shm_size_gib=float(shm_size_gib),
+    )
 
 
 def parse_listing(text: str) -> tuple[list[Request], set[str], list[str]]:
@@ -357,13 +441,21 @@ class Watcher:
         """One discovery / job-creation / receipt-staging pass; returns False when any step hit an error."""
         run_root = f"{xirang.STORAGE_ROOT}/{self.args.run_dir}"
         try:
-            requests, sealed, errors = parse_listing(self.dev.ssh(listing_script(run_root)))
+            listing = self.dev.ssh(listing_script(run_root))
+            requests, sealed, errors = parse_listing(listing)
+            headroom = parse_headroom(listing, self.args.shm_size_gib)
             jobs = self.jobs.list_jobs()
         except (ClusterError, RuntimeError) as err:
             self.log(f"ERROR listing: {err}")
             return False
         for err in errors:
             self.note_once(f"ALERT malformed marker {err}")
+        # Every cycle, not only on change: the question after an incident is what the headroom was doing before
+        # it ran out, and that is a trend rather than a state. The alert is deduplicated; the reading is not.
+        self.log(headroom.describe())
+        alert = headroom.alert()
+        if alert is not None:
+            self.note_once(alert)
         unevaluated = sealed - {r.eval_dirname for r in requests}
         # What this pass saw, once per distinct state. A log that records only alerts cannot answer the question
         # an incident actually asks -- what had the watcher seen by then -- which is the question that went
@@ -450,6 +542,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--hub-from-job", default=None, help="existing job whose start command carries the hub address")
     p.add_argument("--log", type=Path, required=True, help="append-only decision log (outside the repository)")
     p.add_argument("--interval", type=float, default=600.0)
+    p.add_argument(
+        "--shm-size-gib",
+        type=float,
+        default=DEFAULT_SHM_SIZE_GIB,
+        help="Size of the training pod's /dev/shm, against which headroom is reported. The default is the "
+             "queue's 8-GPU node type; pass the right one for any other shape rather than letting the report "
+             "read as a measurement against a total that does not apply.",
+    )
     p.add_argument("--max-active", type=int, default=1, help="evaluation jobs allowed to run or queue at once")
     p.add_argument("--max-attempts", type=int, default=2, choices=range(1, 10), metavar="1..9",
                    help="jobs per request before it is only reported")
@@ -466,7 +566,8 @@ def main(argv: list[str] | None = None) -> int:
     except BlockingIOError:
         raise SystemExit(f"another watcher holds {lock.name}") from None
     watcher = Watcher(args, DevMachine(), XirangJobs(bundle=args.bundle, hub_from_job=args.hub_from_job))
-    watcher.log(f"start pid={os.getpid()} run_dir={args.run_dir} dry_run={args.dry_run}")
+    watcher.log(f"start pid={os.getpid()} run_dir={args.run_dir} dry_run={args.dry_run} "
+                f"shm_size_gib={args.shm_size_gib:.0f}")
     while True:
         ok = watcher.cycle()
         if args.once:

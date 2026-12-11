@@ -154,3 +154,80 @@ def milestone_stages(preset: str) -> tuple[str, ...]:
     from src.infosd.panmodal_arena import milestone_eval
 
     return milestone_eval.PRESETS[preset]
+
+
+def headroom_listing(telemetry: list[dict] | None, staging: list[dict] | None) -> str:
+    """A listing carrying only the two headroom readings, encoded as the remote shell encodes them."""
+
+    def enc(records: list[dict] | None) -> str:
+        if records is None:
+            return "-"
+        body = "".join(json.dumps(r) + "\n" for r in records)
+        return base64.b64encode(body.encode("utf-8")).decode("ascii")
+
+    return (
+        f"{watcher.HEADROOM_TAG} telemetry {enc(telemetry)}\n"
+        f"{watcher.HEADROOM_TAG} staging {enc(staging)}\n"
+    )
+
+
+def test_headroom_is_read_from_the_latest_telemetry_and_the_largest_plan() -> None:
+    # Shared memory is the most recent reading; the plan to cover is the largest ever staged, not the last,
+    # because an epoch boundary can stage a bigger plan than the one currently resident.
+    text = headroom_listing(
+        telemetry=[{"Shmem_gib": 120.5}, {"Shmem_gib": 300.5}],
+        staging=[{"bytes_verified": 40 * 2**30}, {"bytes_verified": 100 * 2**30}, {"bytes_verified": 60 * 2**30}],
+    )
+    h = watcher.parse_headroom(text, 480.0)
+    assert h.shmem_gib == pytest.approx(300.5)
+    assert h.largest_plan_gib == pytest.approx(100.0)
+    assert h.free_gib == pytest.approx(179.5)
+    assert h.alert() is None
+    assert "free 179.5 GiB" in h.describe() and "largest staged plan 100.0 GiB" in h.describe()
+
+
+def test_headroom_alerts_when_the_free_space_is_below_the_largest_plan() -> None:
+    text = headroom_listing(
+        telemetry=[{"Shmem_gib": 400.0}],
+        staging=[{"bytes_verified": 100 * 2**30}],
+    )
+    h = watcher.parse_headroom(text, 480.0)
+    assert h.free_gib == pytest.approx(80.0)
+    alert = h.alert()
+    assert alert is not None and alert.startswith("ALERT headroom")
+    assert "80.0 GiB free" in alert and "100.0 GiB" in alert
+
+
+def test_headroom_reports_an_unknown_reading_as_unknown_and_never_as_sufficient() -> None:
+    # Before the run writes telemetry there is nothing to judge, and that is not an alert.
+    not_started = watcher.parse_headroom(headroom_listing(None, None), 480.0)
+    assert not_started.shmem_gib is None and not_started.free_gib is None
+    assert not_started.alert() is None
+    assert "no telemetry yet" in not_started.describe()
+
+    # But shared memory in use with no staging record is a gap that hides the threshold, so it is raised
+    # rather than passed over: the whole point is that free space alone cannot say whether it is enough.
+    no_plan = watcher.parse_headroom(headroom_listing([{"Shmem_gib": 470.0}], None), 480.0)
+    assert no_plan.largest_plan_gib is None
+    assert no_plan.alert() is not None and "cannot be judged" in no_plan.alert()
+    assert "no staging record yet" in no_plan.describe()
+
+
+def test_the_shared_memory_total_is_an_argument_and_is_printed_at_startup() -> None:
+    # Reporting headroom against the wrong total reads as a measurement, so the total is stated, not assumed.
+    assert watcher.parse_args(BASE_ARGS).shm_size_gib == pytest.approx(watcher.DEFAULT_SHM_SIZE_GIB)
+    assert watcher.parse_args(BASE_ARGS + ["--shm-size-gib", "240"]).shm_size_gib == pytest.approx(240.0)
+    # The same reading is below the plan on a smaller node and above it on a larger one.
+    text = headroom_listing([{"Shmem_gib": 180.0}], [{"bytes_verified": 100 * 2**30}])
+    assert watcher.parse_headroom(text, 480.0).alert() is None
+    assert watcher.parse_headroom(text, 240.0).alert() is not None
+
+
+def test_the_listing_script_asks_for_both_headroom_readings() -> None:
+    script = watcher.listing_script("/storage/run")
+    assert f"echo {watcher.HEADROOM_TAG} telemetry" in script
+    assert f"echo {watcher.HEADROOM_TAG} staging" in script
+    assert "/storage/run/logs/node0_telemetry.jsonl" in script
+    assert "/storage/run/logs/node0_shard_staging.jsonl" in script
+    # The telemetry file grows for the life of the run, so only its tail is transferred.
+    assert "tail -n 1 /storage/run/logs/node0_telemetry.jsonl" in script
