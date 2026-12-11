@@ -104,13 +104,14 @@ def set_shard_read_threads(n: int) -> None:
 
 def _ordered_map(fn: Callable[[_T], _R], items: Iterable[_T]) -> Iterator[_R]:
     """`fn` over `items` with up to `_SHARD_READ_THREADS` calls running, results yielded in item order; the first
-    failing item (in order) raises its own error."""
+    failing item (in order) raises its own error. At most twice that many results are held at once, which bounds the
+    memory reads ahead of the caller can take (a shard's sequence hashes run to tens of MB)."""
     if _SHARD_READ_THREADS <= 1:
         yield from map(fn, items)
         return
     it = iter(items)
     with ThreadPoolExecutor(max_workers=_SHARD_READ_THREADS) as pool:
-        window = deque(pool.submit(fn, x) for x in itertools.islice(it, 4 * _SHARD_READ_THREADS))
+        window = deque(pool.submit(fn, x) for x in itertools.islice(it, 2 * _SHARD_READ_THREADS))
         while window:
             fut = window.popleft()
             for x in itertools.islice(it, 1):
