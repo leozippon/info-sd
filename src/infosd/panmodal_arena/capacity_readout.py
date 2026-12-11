@@ -11,13 +11,17 @@ Reusable gain follows the repository's convention, `delta_h_reuse = delta_h_shar
 Because that sum equals `log2(20) - L_H_cal`, a fit to `L_H` carries the same information up to the calibration
 error `Delta_cal` and is not independent evidence; `fit_marginal_gain` therefore reports the reusable gain only.
 
-Two noise estimates are reported for every slope, because neither is clean and they bracket the answer. Residual
-scatter about the fitted line understates the noise, since trend misspecification is absorbed into the fit.
-Second differences of the series, the estimator `monitored_slope_noise` in `prequential_demand.py` applies to
-each gain component, overstate it, since misspecification is counted as noise and equal spacing in tokens leaves
-a log-linear trend genuinely curved. Report the second-difference figure as the conservative one, and do not
-combine the two components' separate noise SDs in quadrature to reach the sum's: they are read from one model at
-one evaluation and there is no evidence they are independent.
+Two noise estimates are reported for every slope, because neither is clean and together they bracket the answer.
+Residual scatter about the fitted line absorbs any trend misspecification into the fit; second differences of the
+series -- the estimator `monitored_slope_noise` in `prequential_demand.py` applies to each gain component -- count
+misspecification as noise, and equal spacing in tokens leaves a log-linear trend genuinely curved. Which of the two
+is the larger is **not** a property of the estimators and must be read from the data every time: on four plateau
+readouts the second-difference estimate was the larger, on six it was the smaller, and they converge from opposite
+sides as readouts accumulate. Take the conservative figure as whichever gives the smaller significance.
+
+One arithmetic trap, recorded because it nearly reached a report: do not combine the two gain components' separate
+noise SDs in quadrature to reach the sum's. Both are read from one model at one evaluation and nothing establishes
+that their noises are independent; apply the estimator to the summed series instead, which is what is fitted.
 """
 
 from __future__ import annotations

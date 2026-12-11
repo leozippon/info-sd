@@ -3,10 +3,11 @@
 
 Reports, per pilot, the marginal reusable gain per doubling of realized tokens fitted over the constant
 learning-rate plateau, with two standard errors that bracket it: one from residual scatter about the fit, which
-understates the noise because trend misspecification is absorbed into the line, and one from second differences
-of the series, which overstates it because misspecification is counted as noise. Quote the second-difference
-figure as the conservative one. Also reports, for each pair, the gain difference at every realized-token count
-the two share on the plateau.
+absorbs trend misspecification into the line, and one from second differences of the series, which counts
+misspecification as noise. Neither is reliably the larger -- the ordering flips with the number of readouts -- so
+the pair separations below are printed under both and the conservative figure is whichever gives the smaller
+sigma. Also reports, for each pair, the gain difference at every realized-token count the two share on the
+plateau.
 
 The pairwise differences are printed as a range, not as a single margin, because a difference that swings by
 several times the floor across a run's own plateau is a statement about each run's transient and not about
@@ -79,12 +80,16 @@ def main() -> int:
     pairs_out: dict[str, dict[str, float | int]] = {}
     names = [n for n in readouts if n in fits]
     names_pairs = [n for n in readouts if n in fits]
-    print("\nPair separations, against the conservative (second-difference) standard errors:")
+    print("\nPair separations under both noise estimates; quote the smaller sigma:")
     for i, a in enumerate(names_pairs):
         for b in names_pairs[i + 1:]:
             gap = fits[a]["marginal_gain_per_doubling"] - fits[b]["marginal_gain_per_doubling"]
-            se = math.hypot(fits[a]["stderr_second_difference"], fits[b]["stderr_second_difference"])
-            print(f"  {a:10s}-{b:12s} gap={gap:+.4f} per doubling   {abs(gap) / se:4.1f} sigma")
+            sr = math.hypot(fits[a]["stderr_residual"], fits[b]["stderr_residual"])
+            sd = math.hypot(fits[a]["stderr_second_difference"], fits[b]["stderr_second_difference"])
+            r, d = abs(gap) / sr, abs(gap) / sd
+            which = "residual" if r < d else "second difference"
+            print(f"  {a:10s}-{b:12s} gap={gap:+.4f} per doubling   residual {r:5.1f}   "
+                  f"second difference {d:5.1f}   quote {min(r, d):.1f} ({which})")
 
     print("\nPaired differences in reusable gain at shared plateau token counts:")
     for i, a in enumerate(names):
