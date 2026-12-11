@@ -37,6 +37,13 @@ GPUs held by every non-terminal pool job, whoever submitted it (``spec_info.gpu_
 admitted earlier in the cycle plus its own stay within ``N``. Otherwise the task is ``deferred``, which spends
 no resubmit and creates no job. A pool job without a usable GPU count blocks every submit for that cycle.
 
+With ``--cap-file``, a controller sets the cap below that ceiling without a restart: the supervisor re-reads the
+file's ``{"cap", "cycle_sec", "step_sec", "written_at"}`` every cycle and admits under ``min(cap, N)``. A
+controller that has not rewritten the file for ``CAP_MISSED_CYCLES`` of its declared cycles counts as gone, and
+the supervisor then raises the cap one step (``cap_step_up``: doubling, up to ``N``) every ``step_sec`` (the
+controller's own shortest interval between raises), outside eviction cool-downs, so a dead controller costs a slow
+climb rather than a cap frozen at its last, most cautious value.
+
 Listing, SSH or parsing errors and unknown status codes skip the affected tasks for that cycle, so nothing
 is resubmitted on uncertainty. A task whose latest job is older than the newest ``MAX_LIST_PAGES`` pages
 of pool jobs counts as having no job (``--unique-active`` still refuses a duplicate of an active job).
@@ -80,6 +87,7 @@ ACTIVE_STATUSES = {10000, 10001, 10002, 10003, 10004, 10012, 10013}
 OPERATOR_STOPPED_STATUSES = {10005, 10006, 10007}
 HOLDING_STATUSES = ACTIVE_STATUSES | {10006}  # a Deleting job may not have released its GPUs yet
 SETTLED_ACTIONS = {"complete", "halted", "operator-stopped"}
+CAP_MISSED_CYCLES = 3  # a cap file not rewritten for this many of its controller's cycles means the controller is gone
 TASK_KEYS = {"job_name", "cmd", "gpus", "done_remote_path", "exit_marker_remote_path"}
 
 
@@ -94,11 +102,17 @@ class Policy:
     min_gap_sec: int = 240
     max_active_gpus: int | None = None
     eviction_cooldown_sec: int = 900
+    cap_file: Path | None = None
 
 
 class Decision(NamedTuple):
     action: str  # complete | halted | operator-stopped | active | backoff | submit | deferred | skip
     detail: str
+
+
+def cap_step_up(cap: int, ceiling: int) -> int:
+    """The next, wider cap when probing for capacity (the controller's raise and the supervisor's stale-file probe)."""
+    return min(ceiling, 2 * cap)
 
 
 def utc_iso(ts: float) -> str:
@@ -383,6 +397,39 @@ class Supervisor:
         self.last_logged: dict[str, Decision] = {}
         self.failure_kinds: dict[str, str] = {}  # Failed job id -> crashed | killed, for tasks with an exit marker
         self.cooldown_until = 0.0
+        self.cap: int | None = None  # with --cap-file: the cap in force, from the file or probed upward
+        self.cap_step_sec = 0.0  # the controller's shortest interval between raises, from the last readable cap file
+        self.cap_since = 0.0  # when the cap in force was last read fresh or raised by a probe
+
+    def current_cap(self, now: float) -> int | None:
+        """The GPU cap for this cycle: --max-active-gpus, or with --cap-file the controller's cap under it, probed
+        one step upward per step_sec once the file has not been rewritten for CAP_MISSED_CYCLES of its cycles."""
+        ceiling, path = self.policy.max_active_gpus, self.policy.cap_file
+        if path is None:
+            return ceiling
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            cap, cycle_sec, written = int(doc["cap"]), float(doc["cycle_sec"]), float(doc["written_at"])
+            step_sec = float(doc["step_sec"])
+        except (OSError, ValueError, KeyError, TypeError):
+            cap = None
+        if cap is not None:
+            self.cap_step_sec = step_sec
+            fresh = now - written <= CAP_MISSED_CYCLES * cycle_sec
+            if fresh or self.cap is None:
+                if min(cap, ceiling) != self.cap:
+                    self.log(f"cap {min(cap, ceiling)} GPUs from {path.name}" + ("" if fresh else f", last written {utc_iso(written)}"))
+                self.cap, self.cap_since = min(cap, ceiling), (now if fresh else written)
+                if fresh:
+                    return self.cap
+        if self.cap is None:
+            raise RuntimeError(f"cap file {path} is unreadable and no cap was ever read from it")
+        if self.cooldown_until:
+            self.cap_since = now  # no climbing while evictions on arrival pause admission
+        elif self.cap < ceiling and now - self.cap_since >= self.cap_step_sec:
+            self.cap, self.cap_since = cap_step_up(self.cap, ceiling), now
+            self.log(f"cap file {path.name} not rewritten for {CAP_MISSED_CYCLES} controller cycles: probing at {self.cap} GPUs")
+        return self.cap
 
     def log(self, message: str) -> None:
         with self.log_path.open("a", encoding="utf-8") as handle:
@@ -430,7 +477,7 @@ class Supervisor:
             jobs = None if jobs_by_name is None else jobs_by_name.get(name, [])
             kinds = self.failure_kinds if task.get("exit_marker_remote_path") else None
             decisions.append(decide(self.state[name], jobs, done, now, self.policy, kinds))
-        cap, held = self.policy.max_active_gpus, None
+        cap, held = self.current_cap(now), None
         if cap is not None and not self.cooldown_until and any(decision.action == "submit" for decision in decisions):
             try:
                 held = self.client.active_gpus()
@@ -445,7 +492,7 @@ class Supervisor:
                 if held is None:
                     decision = Decision("skip", f"{decision.detail}; active GPU count unavailable")
                 elif held + task["gpus"] > cap:
-                    decision = Decision("deferred", f"{decision.detail}; waiting until {task['gpus']} more GPUs fit under --max-active-gpus {cap}")
+                    decision = Decision("deferred", f"{decision.detail}; waiting until {task['gpus']} more GPUs fit under the {cap}-GPU cap")
                 else:
                     decision = Decision("submit", f"{decision.detail}; admitted with {held} of {cap} GPUs held")
                     held += task["gpus"]
@@ -517,11 +564,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--min-gap-sec", type=int, default=240, help="minimum seconds between submits of one task")
     parser.add_argument("--max-active-gpus", type=int, help="defer submits that would push the pool's non-terminal jobs past this many GPUs")
     parser.add_argument("--eviction-cooldown-sec", type=int, default=900, help="pool-wide submit pause after an eviction on arrival")
+    parser.add_argument("--cap-file", type=Path, help="controller-written JSON cap under --max-active-gpus, re-read every cycle")
     parser.add_argument("--dry-run", action="store_true", help="log decisions without submitting or writing state")
     parser.add_argument("--once", action="store_true", help="run a single cycle; exit 1 if it hit any error")
     args = parser.parse_args(argv)
     if args.max_active_gpus is not None and args.max_active_gpus < 1:
         parser.error("--max-active-gpus must be at least 1")
+    if args.cap_file is not None and args.max_active_gpus is None:
+        parser.error("--cap-file needs --max-active-gpus as its ceiling")
     return args
 
 
@@ -533,7 +583,7 @@ def main(argv: list[str] | None = None) -> int:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise SystemExit(f"another supervisor holds {lock_path}") from None
-    policy = Policy(args.max_resubmits, args.fast_fail_sec, args.min_gap_sec, args.max_active_gpus, args.eviction_cooldown_sec)
+    policy = Policy(args.max_resubmits, args.fast_fail_sec, args.min_gap_sec, args.max_active_gpus, args.eviction_cooldown_sec, args.cap_file)
     supervisor = Supervisor(args.manifest, args.state, args.log, CuihuClient(), policy, args.dry_run)
     supervisor.log(f"start pid={os.getpid()} manifest={args.manifest} dry_run={args.dry_run} once={args.once} {policy}")
     while True:

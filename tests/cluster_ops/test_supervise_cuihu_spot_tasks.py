@@ -187,8 +187,47 @@ def test_capacity_admits_in_manifest_order_and_deferral_is_not_a_failure(tmp_pat
     supervisor.run_cycle(NOW + 3000)
     assert client.submitted[2:] == [c["job_name"]]
     log = (tmp_path / "supervisor.log").read_text()
-    assert log.count(f"{c['job_name']} deferred: no job with this name; waiting until 8 more GPUs fit under --max-active-gpus 88") == 1
+    assert log.count(f"{c['job_name']} deferred: no job with this name; waiting until 8 more GPUs fit under the 88-GPU cap") == 1
     assert f"{c['job_name']} submit #1 (no job with this name; admitted with 80 of 88 GPUs held)" in log
+
+
+def write_cap(path, cap: int, written: float) -> None:
+    path.write_text(json.dumps({"cap": cap, "cycle_sec": 60.0, "step_sec": 900.0, "written_at": written}))
+
+
+def test_cap_file_moves_the_cap_without_a_restart(tmp_path) -> None:
+    a, b = ({**TASK, "job_name": f"c08-infosd-{key}"} for key in "ab")
+    cap_file = tmp_path / "cap.json"
+    write_cap(cap_file, 8, NOW)
+    client = FakeClient(held=0)
+    supervisor = make_supervisor(tmp_path, client, manifest=(a, b), policy=sup.Policy(max_resubmits=3, max_active_gpus=96, cap_file=cap_file))
+    supervisor.run_cycle(NOW)
+    assert client.submitted == [a["job_name"]]
+    client.jobs, client.held = [job("a1", 10003, name=a["job_name"])], 8
+    write_cap(cap_file, 16, NOW + 180)
+    supervisor.run_cycle(NOW + 300)
+    assert client.submitted == [a["job_name"], b["job_name"]]
+    assert "cap 16 GPUs from cap.json" in (tmp_path / "supervisor.log").read_text()
+
+
+def test_stale_cap_file_climbs_one_step_per_step_sec_to_the_ceiling(tmp_path) -> None:
+    cap_file = tmp_path / "cap.json"
+    write_cap(cap_file, 8, NOW)
+    supervisor = make_supervisor(tmp_path, FakeClient(), policy=sup.Policy(max_resubmits=3, max_active_gpus=48, cap_file=cap_file))
+    assert supervisor.current_cap(NOW + 60) == 8
+    assert supervisor.current_cap(NOW + 179) == 8  # within three missed cycles: still the controller's cap
+    assert supervisor.current_cap(NOW + 600) == 8  # gone, but no step yet
+    assert [supervisor.current_cap(NOW + 179 + 900 * k) for k in (1, 2, 3, 4)] == [16, 32, 48, 48]  # from the last fresh read
+    supervisor.cooldown_until = NOW + 99_999
+    assert supervisor.current_cap(NOW + 99_000) == 48
+    write_cap(cap_file, 8, NOW + 100_000)
+    assert supervisor.current_cap(NOW + 100_010) == 8  # a returning controller takes over at once
+
+
+def test_cap_file_unreadable_from_the_start_fails(tmp_path) -> None:
+    supervisor = make_supervisor(tmp_path, FakeClient(), policy=sup.Policy(max_active_gpus=96, cap_file=tmp_path / "missing.json"))
+    with pytest.raises(RuntimeError, match="no cap was ever read"):
+        supervisor.current_cap(NOW)
 
 
 def test_undeterminable_pool_gpu_count_fails_closed(tmp_path) -> None:
