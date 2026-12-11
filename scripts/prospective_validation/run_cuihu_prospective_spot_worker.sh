@@ -33,6 +33,10 @@ CODE_ROOT="${STATE_ROOT}/infosd"
 [[ "${TASK_KEY}" == prequential_demand_* ]] && CODE_ROOT="${STATE_ROOT}/code_bundles/infosd_prequential_demand_probe"
 [[ "${TASK_KEY}" == prequential_estimator_suite_* ]] \
   && CODE_ROOT="${STATE_ROOT}/code_bundles/infosd_prequential_estimator_suite"
+# Lane e runs the planted mirror in the exact-depth stream order (`family_balanced`), which the shared suite bundle
+# predates; it has its own bundle until the other suite lanes drain and the shared one is replaced.
+[[ "${TASK_KEY}" == prequential_estimator_suite_e ]] \
+  && CODE_ROOT="${STATE_ROOT}/code_bundles/infosd_prequential_estimator_suite_family_balanced"
 ENV_BIN="${USER_ROOT}/envs/plm/bin"
 PYTHON_BIN="${ENV_BIN}/python"
 TORCHRUN_BIN="${ENV_BIN}/torchrun"
