@@ -7,6 +7,8 @@
 #   final-index  the final dual-track index over completed queue tasks plus legacy shards; one or two more args:
 #                <index_dir> [legacy source tags, default "$FINAL_LEGACY"]; extra builder flags via $EXTRA_INDEX_ARGS;
 #                with $DRY_RUN_SHARDS_PER_GROUP=N, the same build over the first N listed shards of each name pattern
+#   hash-ahead   hash the shards final-index would read now into $HASH_RECORD (same args and $EXTRA_INDEX_ARGS); re-run
+#                to add shards of tasks done since; final-index then hashes only the shards it does not list
 #   stage-local      enqueue ESM Atlas slicing and MGnify chunking as heavy staging tasks
 #   stage-afdb50-confidence  enqueue the AFDB50 confidence table as a heavy staging task
 #   stage-colabfold  ColabFoldDB download (via $PROXY_URL) and extraction, then enqueue its chunking  (run detached)
@@ -27,6 +29,9 @@ PROVISIONAL_A="uniref90_stream,uniref50,s3_4_expanded_seed,foldseek_pdb100*,fold
 PROVISIONAL_B="uniref90_homolog_complement,uniref50_homolog_complement"
 # shards written before the queue existed (not named after a queue task); OMG_prot50 needs its delta screens
 FINAL_LEGACY="uniref90_stream,s3_4_expanded_seed,omg_prot50*,foldseek_pdb100*,foldseek_cath50*,cath_s40*"
+# shards hashed ahead for final index <index_dir>, by this same verification code (the build refuses any other record)
+HASH_RECORD="$ROOT/_staging/index_hash_ahead/${4:-none}/binary_sha256_record.jsonl"
+HASH_RECORD_USED=$([ "$STEP" = final-index ] && [ -f "$HASH_RECORD" ] && echo 1 || true)
 
 fetch() {  # resumable download through the dev-box proxy (direct egress measured at ~15 kB/s)
   curl -fsSL -C - --retry 30 --retry-delay 30 --speed-limit 1000000 --speed-time 300 -x "${PROXY_URL:?}" -o "$2" "$1"
@@ -143,11 +148,21 @@ PYEOF
   fi
   # shellcheck disable=SC2086  # EXTRA_INDEX_ARGS is a list of flags
   nice -n 19 ionice -c3 "$PY" -u scripts/panmodal_arena/build_dual_track_index.py --megacorpus-root "$ROOT" \
+    ${HASH_RECORD_USED:+--binary-sha256-record "$HASH_RECORD"} \
     --output-dir "$ROOT/$INDEX_DIR" --shield-dir "$SHIELD" --tracks both --require-nonempty \
     --require-nonempty-complement --skip-bifurcation-plan --threads 1 --shard-list "$ROOT/$INDEX_DIR/shard_list.txt" \
     --min-plddt 70 --null-confidence drop --track-b-null-confidence keep --confidence-gate-min-matched-fraction 0.40 \
     --confidence-table-source-tags foldseek_afdb50 \
     --structure-confidence-table "$ROOT/_staging/afdb50_confidence/afdb50_confidence_manifest.json" ${EXTRA_INDEX_ARGS:-}
+  ;;
+hash-ahead)
+  : "${4:?index dir name}"
+  mkdir -p "$(dirname "$HASH_RECORD")"
+  "${O[@]}" final-shard-list --output "$HASH_RECORD.shard_list.txt" --legacy-source-tags "${5:-$FINAL_LEGACY}"
+  # shellcheck disable=SC2086  # EXTRA_INDEX_ARGS is a list of flags
+  nice -n 19 ionice -c3 "$PY" -u scripts/panmodal_arena/build_dual_track_index.py --megacorpus-root "$ROOT" \
+    --threads 1 --shard-list "$HASH_RECORD.shard_list.txt" --binary-sha256-record "$HASH_RECORD" \
+    --record-binary-sha256-only ${EXTRA_INDEX_ARGS:-}
   ;;
 *)
   echo "unknown step $STEP" >&2

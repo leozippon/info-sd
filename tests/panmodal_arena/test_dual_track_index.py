@@ -425,9 +425,19 @@ def test_track_b_zero_copy_union_dedup_and_ologn_prefix_lookup(tmp_path: Path) -
     )
     _stamp_complement_track(c_3d_0)
 
-    # Run the CLI (`build_dual_track_index.py`) end-to-end on CPU
+    # Hash the shards ahead into a record, then run the CLI (`build_dual_track_index.py`) end-to-end on CPU with it
+    shard_list, record = tmp_path / "shard_list.txt", tmp_path / "binary_sha256_record.jsonl"
+    rels = sorted(f"{m.parent.parent.name}/{m.parent.name}" for m in root.glob("*/*/shard_manifest.json"))
+    shard_list.write_text("".join(f"{r}\n" for r in rels), encoding="utf-8")
+    common = ["--megacorpus-root", str(root), "--min-free-gib", "0.05", "--allow-root-overlay"]
+    rc = build_dual_track_cli_main(
+        [*common, "--shard-list", str(shard_list), "--binary-sha256-record", str(record), "--record-binary-sha256-only"]
+    )
+    assert rc == 0 and len(record.read_text(encoding="utf-8").splitlines()) == len(rels) == 7
     rc = build_dual_track_cli_main(
         [
+            "--binary-sha256-record",
+            str(record),
             "--megacorpus-root",
             str(root),
             "--require-nonempty",
@@ -461,6 +471,7 @@ def test_track_b_zero_copy_union_dedup_and_ologn_prefix_lookup(tmp_path: Path) -
     assert tb_idx.payload["track_b_homolog_complement_tokens"] == expected_comp_toks
     assert tb_idx.payload["track_a_base_structures_3d"] == 2
     assert tb_idx.payload["track_b_homolog_complement_structures_3d"] == 2
+    assert ta_idx.payload["binary_sha256_prior_record"]["n_shards"] == 7 == tb_idx.payload["binary_sha256_prior_record"]["n_shards"]
     assert tb_idx.payload["deduplication_summary"]["skipped_duplicate_seq_shard_ids"] == ["seq_part00_shard0000"]
     assert tb_idx.payload["deduplication_summary"]["n_duplicate_sequences_dropped"] == 2
     assert tb_idx.payload["deduplication_summary"]["n_duplicate_struct3d_dropped"] == 1
@@ -1604,3 +1615,29 @@ def test_shard_binaries_are_hashed_once_per_process_and_manifest(tmp_path: Path,
     (d / "tokens.bin").write_bytes(b"")  # sizes are still checked on every pass
     with pytest.raises(RuntimeError, match="Binary size mismatch"):
         dti.load_and_verify_shard_manifest(d, expected_schema=dti.MEGACORPUS_SEQ_SHARD_SCHEMA)
+
+
+def test_a_binary_hash_record_spares_rehashing_only_under_the_same_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.infosd.panmodal_arena import dual_track_index as dti
+
+    root, doc, _ = _staging_corpus(tmp_path)
+    rels = [e["rel_path"] for e in doc["seq_shards"] + doc["struct3d_shards"]]
+    record = tmp_path / "binary_sha256_record.jsonl"
+    monkeypatch.setattr(dti, "_BINARY_SHA256_VERIFIED", set())  # each reset stands for a fresh process
+    assert dti.record_binary_sha256(record, root, rels)["hashed"] == len(rels)
+    monkeypatch.setattr(dti, "_BINARY_SHA256_VERIFIED", set())
+    assert dti.record_binary_sha256(record, root, rels) == {"hashed": 0, "already_recorded": len(rels), "excluded_by_tag": 0}
+    monkeypatch.setattr(dti, "_BINARY_SHA256_VERIFIED", set())
+    prov = dti.load_binary_sha256_record(record)
+    assert prov["n_shards"] == len(rels) and len(record.read_text().splitlines()) == len(rels)
+    calls: list[str] = []
+    real = dti.sha256_file
+    monkeypatch.setattr(dti, "sha256_file", lambda p: calls.append(Path(p).name) or real(p))
+    dti.load_and_verify_shard_manifest(root / rels[0], expected_schema=dti.MEGACORPUS_SEQ_SHARD_SCHEMA)
+    assert calls == ["shard_manifest.json"]  # a recorded shard's binaries are not hashed again
+    monkeypatch.setattr(dti, "sha256_file", real)
+    record.write_text(record.read_text().replace(prov["verifier_sha256"], "0" * 64, 1))
+    with pytest.raises(RuntimeError, match="not written by this verification code"):
+        dti.load_binary_sha256_record(record)

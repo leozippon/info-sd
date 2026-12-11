@@ -372,6 +372,69 @@ def _locate_shard_manifest_path(shard_dir: Path) -> Path:
 # Shards whose binary files this process has already hashed against their manifest, keyed by directory and manifest
 # digest: installed shards never change, so a build of both tracks hashes each base shard once, not once per track.
 _BINARY_SHA256_VERIFIED: set[tuple[str, str]] = set()
+BINARY_SHA256_RECORD_SCHEMA = "infosd.megacorpus.binary_sha256_record"
+
+
+def _read_binary_sha256_record(path: Path) -> tuple[set[tuple[str, str]], dict[str, Any]]:
+    """The (shard directory, manifest digest) keys of a binary-hash record and its provenance; every line must come
+    from this module's own bytes (the verification code), else the record is refused."""
+    raw = path.read_bytes()
+    verifier = sha256_file(Path(__file__))
+    keys: set[tuple[str, str]] = set()
+    for i, line in enumerate(raw.decode("utf-8").splitlines(), 1):
+        rec = json.loads(line)
+        if rec.get("schema") != BINARY_SHA256_RECORD_SCHEMA or rec.get("verifier_sha256") != verifier:
+            raise RuntimeError(f"{path} line {i} was not written by this verification code")
+        keys.add((str(rec["shard_dir"]), str(rec["manifest_sha256"])))
+    prov = {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(), "n_shards": len(keys), "verifier_sha256": verifier}
+    return keys, prov
+
+
+def load_binary_sha256_record(path: Path | str) -> dict[str, Any]:
+    """Count the shards a record lists as hashed in this process (sizes and offsets are still checked on every
+    load) and return the record's provenance, digest of the bytes read included, for the index to carry."""
+    keys, prov = _read_binary_sha256_record(Path(path))
+    _BINARY_SHA256_VERIFIED.update(keys)
+    return prov
+
+
+def record_binary_sha256(
+    record_path: Path | str,
+    megacorpus_root: Path | str,
+    shard_rel_paths: Sequence[str],
+    *,
+    include_source_tags: Sequence[str] | None = None,
+    exclude_source_tags: Sequence[str] | None = None,
+) -> dict[str, int]:
+    """Hash the listed shards' binaries against their manifests ahead of a build, appending one record line per
+    shard. Shards the record already lists under the same manifest digest are not hashed again (an interrupted run
+    resumes), and shards the tag toggles leave out are skipped as the build would skip them."""
+    p, root = Path(record_path), Path(megacorpus_root).resolve()
+    recorded = _read_binary_sha256_record(p)[0] if p.exists() else set()
+    _BINARY_SHA256_VERIFIED.update(recorded)
+    verifier = sha256_file(Path(__file__))
+    counts = {"hashed": 0, "already_recorded": 0, "excluded_by_tag": 0}
+    with p.open("a", encoding="utf-8") as fh:
+        for rel in shard_rel_paths:
+            d = root / rel
+            tag = str(json.loads(_locate_shard_manifest_path(d).read_text(encoding="utf-8")).get("source_tag", ""))
+            if not _source_tag_allowed(tag, include_source_tags=include_source_tags, exclude_source_tags=exclude_source_tags):
+                counts["excluded_by_tag"] += 1
+                continue
+            struct = Path(rel).parts[0] in (STRUCT3D_BASE_DIRNAME, STRUCT3D_COMPLEMENT_DIRNAME)
+            schema = MEGACORPUS_STRUCT3D_SHARD_SCHEMA if struct else MEGACORPUS_SEQ_SHARD_SCHEMA
+            _m, _doc, m_sha = load_and_verify_shard_manifest(d, expected_schema=schema)
+            key = (str(d.resolve()), m_sha)
+            if key in recorded:
+                counts["already_recorded"] += 1
+                continue
+            rec = {"schema": BINARY_SHA256_RECORD_SCHEMA, "shard_dir": key[0], "manifest_sha256": m_sha,
+                   "verifier_sha256": verifier, "verified_utc": datetime.now(timezone.utc).isoformat()}
+            fh.write(json.dumps(rec, sort_keys=True) + "\n")
+            fh.flush()
+            recorded.add(key)
+            counts["hashed"] += 1
+    return counts
 
 
 def load_and_verify_shard_manifest(

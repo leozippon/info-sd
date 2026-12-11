@@ -46,6 +46,8 @@ from src.infosd.panmodal_arena.dual_track_index import (  # noqa: E402
     build_track_a_zero_leakage_index,
     build_track_b_open_comparable_index,
     build_wsd_bifurcation_plan,
+    load_binary_sha256_record,
+    record_binary_sha256,
 )
 from src.infosd.panmodal_arena.megacorpus import (  # noqa: E402
     assert_safe_storage_mount,
@@ -206,6 +208,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verify manifest .sha256 sidecars and exact binary byte counts without re-hashing multi-GB .bin payloads.",
     )
     p.add_argument(
+        "--binary-sha256-record",
+        type=Path,
+        default=None,
+        help="Record of shards whose binaries this same code already hashed (by directory and manifest digest): "
+        "those are not hashed again, and each index carries the record's digest.",
+    )
+    p.add_argument(
+        "--record-binary-sha256-only",
+        action="store_true",
+        help="Hash the --shard-list shards the tag toggles keep into --binary-sha256-record, then exit (no index).",
+    )
+    p.add_argument(
         "--require-nonempty",
         action="store_true",
         help="Fail fast if an indexed track has 0 total sequence and 3D shards.",
@@ -322,7 +336,16 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
         if args.shard_list is not None
         else None
     )
-    summary: dict[str, Any] = {"tracks": {}}
+    if args.record_binary_sha256_only:
+        if args.binary_sha256_record is None or shard_list is None or not verify_sha:
+            raise SystemExit("--record-binary-sha256-only needs --binary-sha256-record and --shard-list, and hashing")
+        return {"binary_sha256_record": record_binary_sha256(
+            args.binary_sha256_record, root, shard_list, include_source_tags=inc_tags, exclude_source_tags=exc_tags
+        )}
+    prior_record = (
+        load_binary_sha256_record(args.binary_sha256_record) if args.binary_sha256_record is not None else None
+    )
+    summary: dict[str, Any] = {"tracks": {}, "binary_sha256_prior_record": prior_record}
 
     track_a_idx_obj: DualTrackCorpusIndex | None = None
     track_b_idx_obj: DualTrackCorpusIndex | None = None
@@ -357,6 +380,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
         ta_comp.update(ta_fam_counts)
         ta_doc["composition"] = ta_comp
         ta_doc["n_distinct_annotated_families"] = ta_fam_counts["n_distinct_annotated_families"]
+        ta_doc["binary_sha256_prior_record"] = prior_record
         write_json_with_sha256(ta_path, ta_doc)
         track_a_idx_obj = DualTrackCorpusIndex.load(ta_path, megacorpus_root=root)
         summary["tracks"][TRACK_A_ID] = {
@@ -405,6 +429,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
         tb_comp.update(tb_fam_counts)
         tb_doc["composition"] = tb_comp
         tb_doc["n_distinct_annotated_families"] = tb_fam_counts["n_distinct_annotated_families"]
+        tb_doc["binary_sha256_prior_record"] = prior_record
         write_json_with_sha256(tb_path, tb_doc)
         track_b_idx_obj = DualTrackCorpusIndex.load(tb_path, megacorpus_root=root)
         summary["tracks"][TRACK_B_ID] = {
