@@ -15,6 +15,14 @@ Exits 0 when every sequence shard's declaration matches the rule, 1 on any disag
 declaration existed records nothing, which is reported rather than passed over: for such an index the dataset
 applies the rule by source tag, so what matters is that every tag in it is one the rule covers deliberately.
 
+It also compares each source's recorded `sampling_component` against the same rule, because the two can
+contradict each other in an index built before the rule existed. A source labelled `annotated_family` whose stored
+ids the rule reads as absent is such a contradiction: `_sampling_components_by_tag` counts a source's annotated
+sequences only when the rule calls its ids Layer-1 families, so current code cannot produce that label, and an
+epoch's annotated-family budget derived from it names tokens the sampler will classify as family-less. This is not
+hypothetical -- the provisional staging index labels its one non-Layer-1 source `annotated_family`, and a reading of
+that label reached a decision document as an annotated share before the contradiction was noticed.
+
 Only sequence shards carry this declaration. Structure chains' accession-prefix pseudo-families are recognised by
 enumerating the `AF3D:` id space instead, so there is nothing per source to check on that side.
 """
@@ -55,6 +63,25 @@ def check_index_document(doc: dict) -> tuple[list[str], list[str], list[str]]:
                 f"index declares family_ids_layer1={entry['family_ids_layer1']}, the rule says {expected} "
                 f"because its ids are {what}"
             )
+    labels: dict[str, set[str]] = {}
+    for entry in doc.get("seq_shards", []):
+        component = entry.get("sampling_component")
+        if isinstance(component, str) and component:
+            labels.setdefault(str(entry.get("source_tag", "")), set()).add(component)
+    by_tag = (((doc.get("composition") or {}).get("by_source_tag") or {}).get("sequences") or {})
+    for tag, entry in by_tag.items():
+        component = (entry or {}).get("sampling_component")
+        if isinstance(component, str) and component:
+            labels.setdefault(str(tag), set()).add(component)
+    for tag, components in sorted(labels.items()):
+        what = family_ids_description(tag)
+        if "annotated_family" in components and what != LAYER1_FAMILY_IDS:
+            disagreements.append(
+                f"source {tag!r}: the index labels it sampling_component='annotated_family', but the rule reads "
+                f"its stored ids as {what}. The sampler classifies those sequences as family-less, so an epoch's "
+                f"annotated-family budget taken from that label names tokens it cannot draw"
+            )
+
     lines_layer1 = [f"  {t}: Layer-1 protein families" for t in sorted(layer1_tags)]
     lines_other = [f"  {t}: {w}" for t, w in sorted(other_tags.items())]
     if undeclared:
@@ -84,10 +111,10 @@ def main(argv: list[str]) -> int:
     print("sources the rule treats as carrying Layer-1 families:")
     print("\n".join(lines_layer1) or "  (none)")
     if disagreements:
-        print(f"\n{len(disagreements)} shard(s) disagree with the rule; the dataset would refuse this index:")
+        print(f"\n{len(disagreements)} disagreement(s) with the dataset's own rule; do not boot on this index:")
         print("\n".join(disagreements[:20]))
         return 1
-    print("\nevery sequence shard's declaration agrees with the rule")
+    print("\nevery declaration and every component label agrees with the rule")
     return 0
 
 

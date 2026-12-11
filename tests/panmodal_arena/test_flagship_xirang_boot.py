@@ -289,6 +289,46 @@ def test_the_family_declaration_check_finds_before_boot_what_the_dataset_would_r
     assert any("no declaration recorded" in line for line in layer1_bare)
 
 
+def test_a_component_label_that_contradicts_the_family_rule_is_refused() -> None:
+    """A source labelled `annotated_family` whose ids the rule reads as absent cannot supply that budget.
+
+    Current code cannot write that label: `_sampling_components_by_tag` counts a source's annotated sequences
+    only where the rule calls its ids Layer-1 families. An older index can, and the provisional staging index
+    does, so a budget derived from the label would name tokens the sampler classifies as family-less.
+    """
+    contradiction = {
+        "seq_shards": [
+            {"shard_id": "a", "source_tag": "uniref50", "sampling_component": "cluster_less"},
+            {"shard_id": "b", "source_tag": "s3_4_expanded_seed", "sampling_component": "annotated_family"},
+        ]
+    }
+    bad, _, _ = decl_check.check_index_document(contradiction)
+    assert len(bad) == 1
+    assert "s3_4_expanded_seed" in bad[0] and "annotated_family" in bad[0]
+
+    # The label is read from the composition block as well, which is where the epoch-plan reader takes it from.
+    from_composition = {
+        "seq_shards": [{"shard_id": "a", "source_tag": "s3_4_expanded_seed", "family_ids_layer1": False}],
+        "composition": {
+            "by_source_tag": {"sequences": {"s3_4_expanded_seed": {"sampling_component": "annotated_family"}}}
+        },
+    }
+    bad_comp, _, _ = decl_check.check_index_document(from_composition)
+    assert len(bad_comp) == 1 and "s3_4_expanded_seed" in bad_comp[0]
+
+    # The asymmetry is deliberate: a Layer-1 source labelled `cluster_less` is ordinary, not a contradiction.
+    # Most UniRef sequences carry no family at all, so the source's ids are Layer-1 while the source is dark.
+    ordinary = {
+        "seq_shards": [
+            {"shard_id": "a", "source_tag": "uniref90_stream", "sampling_component": "cluster_less",
+             "family_ids_layer1": True},
+            {"shard_id": "b", "source_tag": "s3_4_expanded_seed", "sampling_component": "cluster_less",
+             "family_ids_layer1": False},
+        ]
+    }
+    assert decl_check.check_index_document(ordinary)[0] == []
+
+
 def test_a_job_that_keeps_its_cores_for_training_asks_for_no_ingestion_sidecar() -> None:
     # The flagship trades the sidecar's ingestion for its own step-time tail, and says so per job in its launch spec
     for rank in (0, 1, 6):
