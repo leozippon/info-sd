@@ -48,6 +48,7 @@ from src.infosd.panmodal_arena.dual_track_index import (  # noqa: E402
     build_wsd_bifurcation_plan,
     load_binary_sha256_record,
     record_binary_sha256,
+    set_shard_read_threads,
 )
 from src.infosd.panmodal_arena.megacorpus import (  # noqa: E402
     assert_safe_storage_mount,
@@ -311,6 +312,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Storage & CPU worker safety guards
     p.add_argument("--threads", type=int, default=8)
+    p.add_argument(
+        "--read-threads",
+        type=int,
+        default=1,
+        help="Shard reads kept in flight (network storage is latency-bound); the index is identical for any count.",
+    )
     p.add_argument("--min-free-gib", type=float, default=80.0)
     p.add_argument("--allow-root-overlay", action="store_true")
     return p
@@ -318,6 +325,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any]:
     enforce_cpu_only_worker_limits(max_threads=min(24, max(1, int(args.threads))), nice_level=15)
+    set_shard_read_threads(int(args.read_threads))
 
     root = Path(args.megacorpus_root).resolve()
     out_dir = Path(args.output_dir).resolve() if args.output_dir is not None else root

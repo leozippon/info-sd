@@ -1,7 +1,9 @@
 """Zero-copy Stage-3 dual-track corpus indexer (Track A zero-leakage vs Track B open-comparable) and WSD plateau bifurcation."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -13,7 +15,8 @@ import math
 import os
 from pathlib import Path
 import string
-from typing import Any
+import tempfile
+from typing import Any, TypeVar
 
 import numpy as np
 
@@ -82,6 +85,37 @@ TRACK_B_BRANCH_MODES: tuple[str, str] = (
 
 _INLINE_DROPPED_CAP: int = 4096
 _HEX64_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
+
+# Shard reads in flight while an index is built. Each shard costs a dozen opens and reads, and on a network file system
+# every open waits a server round trip, so one reader at a time leaves a build of 10^5 shards bound by latency. Reads
+# run on a thread pool; their results are used strictly in shard order, so the index is identical for any count.
+_SHARD_READ_THREADS: int = 1
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+
+
+def set_shard_read_threads(n: int) -> None:
+    """How many shard reads an index build keeps in flight (1: one at a time, in the calling thread)."""
+    global _SHARD_READ_THREADS
+    if int(n) < 1:
+        raise ValueError(f"shard read threads must be at least 1, got {n}")
+    _SHARD_READ_THREADS = int(n)
+
+
+def _ordered_map(fn: Callable[[_T], _R], items: Iterable[_T]) -> Iterator[_R]:
+    """`fn` over `items` with up to `_SHARD_READ_THREADS` calls running, results yielded in item order; the first
+    failing item (in order) raises its own error."""
+    if _SHARD_READ_THREADS <= 1:
+        yield from map(fn, items)
+        return
+    it = iter(items)
+    with ThreadPoolExecutor(max_workers=_SHARD_READ_THREADS) as pool:
+        window = deque(pool.submit(fn, x) for x in itertools.islice(it, 4 * _SHARD_READ_THREADS))
+        while window:
+            fut = window.popleft()
+            for x in itertools.islice(it, 1):
+                window.append(pool.submit(fn, x))
+            yield fut.result()
 
 
 def _now_utc() -> str:
@@ -832,7 +866,9 @@ def _index_sequence_shards_stream(
         shield_masks.append(sm)
     drop_masks: list[np.ndarray] = [sm.copy() for sm in shield_masks]
     if deduplicate_sequences and valid_specs:
-        # 64-bucket radix vectorized first-occurrence deduplication (<400 MiB peak RAM for 300M+ sequences)
+        # First-occurrence deduplication in 64 radix buckets of the hash (peak RAM about one bucket). Each shard's
+        # hashes are read once and partitioned, in shard order, into per-bucket files in local scratch, so a bucket
+        # holds (hash, shard, local index) in exactly the order a scan of every shard per bucket would give.
         n_buckets = 64
         b_mask = np.uint64(n_buckets - 1)
         seed_arr = (
@@ -840,59 +876,93 @@ def _index_sequence_shards_stream(
             if seen_seq_h64
             else np.empty(0, dtype=np.uint64)
         )
-        h64_mms = [
-            np.memmap(
-                s_dir / str(doc["files"]["seq_hash64"]["file"]),
-                dtype=np.uint64,
-                mode="r",
-                shape=(int(doc["n_sequences"]),),
-            )
-            for (s_dir, _, _, doc, _) in valid_specs
-        ]
-        for b_idx in range(n_buckets):
-            b_val = np.uint64(b_idx)
-            parts_h: list[np.ndarray] = []
-            slices_meta: list[tuple[int, np.ndarray, int, int]] = []
-            cursor = 0
-            if seed_arr.size > 0:
-                s_sub = seed_arr[(seed_arr & b_mask) == b_val]
-                if s_sub.size > 0:
-                    parts_h.append(s_sub)
-                    cursor += int(s_sub.size)
-            for k_idx, mm in enumerate(h64_mms):
-                loc_idx = np.flatnonzero(((mm & b_mask) == b_val) & ~shield_masks[k_idx])
-                if loc_idx.size == 0:
+        part_dtype = np.dtype([("h", "<u8"), ("k", "<u4"), ("loc", "<u4")])
+
+        def read_h64(spec: tuple[Path, str, str, dict[str, Any], str]) -> np.ndarray:
+            s_dir, _, _, doc, _ = spec
+            n = int(doc["n_sequences"])
+            h = np.fromfile(s_dir / str(doc["files"]["seq_hash64"]["file"]), dtype=np.uint64)
+            if h.size != n:
+                raise RuntimeError(f"seq_hash64 of {s_dir} holds {h.size} hashes, its manifest {n}")
+            return h
+
+        with tempfile.TemporaryDirectory(prefix="infosd_seq_dedup_") as scratch:
+            bucket_paths = [Path(scratch) / f"bucket_{b:02d}.bin" for b in range(n_buckets)]
+            handles = [bp.open("wb") for bp in bucket_paths]
+            try:
+                for k_idx, h in enumerate(_ordered_map(read_h64, valid_specs)):
+                    loc = np.flatnonzero(~shield_masks[k_idx])
+                    hb = h[loc]
+                    bucket = (hb & b_mask).astype(np.int64)
+                    order = np.argsort(bucket, kind="stable")  # ascending local index within each bucket
+                    rows = np.empty(loc.size, dtype=part_dtype)
+                    rows["h"], rows["k"], rows["loc"] = hb[order], k_idx, loc[order]
+                    ends = np.cumsum(np.bincount(bucket, minlength=n_buckets))
+                    for b_idx in range(n_buckets):
+                        start = int(ends[b_idx - 1]) if b_idx else 0
+                        if int(ends[b_idx]) > start:
+                            rows[start : int(ends[b_idx])].tofile(handles[b_idx])
+            finally:
+                for fh in handles:
+                    fh.close()
+            for b_idx, bp in enumerate(bucket_paths):
+                rows = np.fromfile(bp, dtype=part_dtype)
+                bp.unlink()
+                if rows.size == 0:
                     continue
-                h_sub = np.asarray(mm[loc_idx], dtype=np.uint64)
-                parts_h.append(h_sub)
-                nxt = cursor + int(h_sub.size)
-                slices_meta.append((k_idx, loc_idx, cursor, nxt))
-                cursor = nxt
-            if not slices_meta:
-                continue
-            cat_h = np.concatenate(parts_h) if len(parts_h) > 1 else parts_h[0]
-            _, first_idx = np.unique(cat_h, return_index=True)
-            drop_b = np.ones(cat_h.size, dtype=bool)
-            drop_b[first_idx] = False
-            for k_idx, loc_idx, c0, c1 in slices_meta:
-                sub_drop = drop_b[c0:c1]
-                if np.any(sub_drop):
-                    drop_masks[k_idx][loc_idx[sub_drop]] = True
+                s_sub = seed_arr[(seed_arr & b_mask) == np.uint64(b_idx)]
+                cat_h = np.concatenate([s_sub, rows["h"]]) if s_sub.size else rows["h"]
+                _, first_idx = np.unique(cat_h, return_index=True)
+                drop_b = np.ones(cat_h.size, dtype=bool)
+                drop_b[first_idx] = False
+                sub_drop = drop_b[s_sub.size :]
+                ks, locs = rows["k"][sub_drop].astype(np.int64), rows["loc"][sub_drop].astype(np.int64)
+                by_k = np.argsort(ks, kind="stable")
+                ks, locs = ks[by_k], locs[by_k]
+                cuts = np.flatnonzero(np.diff(ks)) + 1
+                for k_part, loc_part in zip(np.split(ks, cuts), np.split(locs, cuts)):
+                    if k_part.size:
+                        drop_masks[int(k_part[0])][loc_part] = True
 
     entries: list[dict[str, Any]] = []
     sample_offsets: list[int] = [0]
     token_offsets: list[int] = [0]
     cluster_uniques: dict[str, dict[str, list[np.ndarray]]] = {}  # kind -> source tag -> per-shard distinct ids
 
-    for (s_dir, origin_track, corpus_track, doc, m_sha), d_mask, s_mask in zip(valid_specs, drop_masks, shield_masks):
+    def read_active(k_idx: int) -> tuple[int, dict[str, Any] | None, np.ndarray | None]:
+        # per shard: active tokens, the dropped-index record (its sidecar written here when large) and the distinct
+        # source clusters of active sequences; counters and offsets are kept in shard order by the caller
+        s_dir, _, _, doc, _ = valid_specs[k_idx]
+        d_mask = drop_masks[k_idx]
+        n_raw = int(doc["n_sequences"])
+        files_map = doc["files"]
+        dropped = np.flatnonzero(d_mask)
+        if dropped.size >= n_raw:
+            return 0, None, None
+        active_tokens = int(doc["total_tokens"])
+        if dropped.size:
+            offs = np.memmap(s_dir / str(files_map["offsets"]["file"]), dtype=np.int64, mode="r", shape=(n_raw + 1,))
+            active_tokens = int(np.diff(offs)[~d_mask].sum())
+        drop_meta = _persist_dropped_indices(
+            [int(i) for i in dropped.tolist()],
+            shard_id=str(doc["shard_id"]),
+            sidecar_dir=sidecar_dir,
+            index_base_dir=index_base_dir,
+        )
+        uniq = None
+        if doc.get("source_cluster_kind") is not None:
+            sc = np.memmap(s_dir / str(files_map["source_cluster_ids"]["file"]), dtype=np.uint64, mode="r", shape=(n_raw,))
+            uniq = np.unique(sc[~d_mask])
+        return active_tokens, drop_meta, uniq
+
+    for (s_dir, origin_track, corpus_track, doc, m_sha), d_mask, s_mask, (active_tokens, drop_meta, uniq) in zip(
+        valid_specs, drop_masks, shield_masks, _ordered_map(read_active, range(len(valid_specs)))
+    ):
         shard_id = str(doc["shard_id"])
         n_raw = int(doc["n_sequences"])
         tok_raw = int(doc["total_tokens"])
-        files_map = doc["files"]
-        offs = np.memmap(s_dir / str(files_map["offsets"]["file"]), dtype=np.int64, mode="r", shape=(n_raw + 1,))
 
         dropped = [int(i) for i in np.flatnonzero(d_mask).tolist()]
-        active_tokens = int(np.diff(offs)[~d_mask].sum()) if dropped else tok_raw
         n_shield = int(s_mask.sum())
         n_dedup = len(dropped) - n_shield
 
@@ -910,17 +980,11 @@ def _index_sequence_shards_stream(
         sample_offsets.append(s_end)
         token_offsets.append(t_end)
 
-        drop_meta = _persist_dropped_indices(
-            dropped,
-            shard_id=shard_id,
-            sidecar_dir=sidecar_dir,
-            index_base_dir=index_base_dir,
-        )
+        assert drop_meta is not None
         cluster_meta: dict[str, Any] = {}
         if doc.get("source_cluster_kind") is not None:
             kind = str(doc["source_cluster_kind"])
-            sc = np.memmap(s_dir / str(files_map["source_cluster_ids"]["file"]), dtype=np.uint64, mode="r", shape=(n_raw,))
-            uniq = np.unique(sc[~d_mask])
+            assert uniq is not None
             cluster_uniques.setdefault(kind, {}).setdefault(str(doc.get("source_tag", "")), []).append(uniq)
             cluster_meta = {"source_cluster_kind": kind, "n_source_clusters_active": int(uniq.size)}
         entries.append(
@@ -1244,9 +1308,10 @@ def _struct3d_duplicate_mask(
         both = np.concatenate([dup_idx, first_of])
         digests = np.empty((both.size, 32), dtype=np.uint8)
         shard_of = np.searchsorted(shard_starts, both, side="right") - 1
-        for k in np.unique(shard_of).tolist():
+        ks = np.unique(shard_of).tolist()
+        read_sha = lambda k: np.fromfile(sha_paths[k], dtype=np.uint8).reshape(-1, 32)  # noqa: E731
+        for k, mm in zip(ks, _ordered_map(read_sha, ks)):
             at = np.flatnonzero(shard_of == k)
-            mm = np.memmap(sha_paths[k], dtype=np.uint8, mode="r").reshape(-1, 32)
             digests[at] = mm[both[at] - shard_starts[k]]
         if not np.array_equal(digests[: dup_idx.size], digests[dup_idx.size :]):
             raise RuntimeError("Distinct 3D sequence hashes share their first 8 bytes; structure dedup needs a wider key")
@@ -1284,7 +1349,35 @@ def _index_struct3d_shards_stream(
     sha_paths: list[Path] = []
     n_chains = 0
 
-    for s_dir, origin_track, corpus_track, doc, m_sha in shard_specs:
+    def read_chains(
+        spec: tuple[Path, str, str, dict[str, Any], str],
+    ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None] | None:
+        # a shard's sequence hashes and, for predicted chains, pLDDT and confidence kind codes (own value: exact)
+        s_dir, _, _, doc, _ = spec
+        n_raw = int(doc["n_chains"])
+        if n_raw == 0:
+            return None
+        files_map = doc["files"]
+        sha_mat = np.fromfile(s_dir / str(files_map["seq_sha256"]["file"]), dtype=np.uint8)
+        if sha_mat.size != n_raw * 32:
+            raise RuntimeError(f"seq_sha256 of {s_dir} holds {sha_mat.size} bytes, its manifest {n_raw} chains")
+        sha_mat = sha_mat.reshape(n_raw, 32)
+        if struct3d_structure_kind(doc) != "predicted":
+            return sha_mat, None, None
+        plddt16 = np.fromfile(s_dir / str(files_map["mean_plddt"]["file"]), dtype=np.float16)
+        if plddt16.size != n_raw:
+            raise RuntimeError(f"mean_plddt of {s_dir} holds {plddt16.size} values, its manifest {n_raw} chains")
+        plddt = plddt16.astype(np.float32)
+        conf_code = np.where(np.isnan(plddt), -1, 0).astype(np.int8)  # a stored value of its own is exact
+        if confidence_table is not None and str(doc.get("source_tag", "")) in confidence_table.source_tags:
+            own_null = np.flatnonzero(np.isnan(plddt))
+            if own_null.size:
+                conf_code[own_null], plddt[own_null] = confidence_table.lookup(sha_mat[own_null])
+        return sha_mat, plddt, conf_code
+
+    for (s_dir, origin_track, corpus_track, doc, m_sha), chains in zip(
+        shard_specs, _ordered_map(read_chains, shard_specs)
+    ):
         shard_id = str(doc["shard_id"])
         if shard_id in seen_shard_ids:
             prev_sha = seen_shard_ids[shard_id]
@@ -1301,22 +1394,15 @@ def _index_struct3d_shards_stream(
             dedup_log["skipped_empty_struct3d_shard_ids"].append(shard_id)
             continue
 
-        files_map = doc["files"]
-        sha_p = s_dir / str(files_map["seq_sha256"]["file"])
-        sha_mat = np.memmap(sha_p, dtype=np.uint8, mode="r", shape=(n_raw, 32))
+        assert chains is not None
+        sha_mat, plddt, conf_code = chains
+        sha_p = s_dir / str(doc["files"]["seq_sha256"]["file"])
         pre = np.zeros(n_raw, dtype=np.int8)
         pre[np.asarray(sorted({int(i) for i in (shield_drops or {}).get(shard_id, ())}), dtype=np.int64)] = 1
         kind = struct3d_structure_kind(doc)
         conf_null = np.ones(n_raw, dtype=bool)
         if kind == "predicted":
-            plddt = np.memmap(
-                s_dir / str(files_map["mean_plddt"]["file"]), dtype=np.float16, mode="r", shape=(n_raw,)
-            ).astype(np.float32)
-            conf_code = np.where(np.isnan(plddt), -1, 0).astype(np.int8)  # a stored value of its own is exact
-            if confidence_table is not None and str(doc.get("source_tag", "")) in confidence_table.source_tags:
-                own_null = np.flatnonzero(np.isnan(plddt))
-                if own_null.size:
-                    conf_code[own_null], plddt[own_null] = confidence_table.lookup(np.asarray(sha_mat[own_null]))
+            assert plddt is not None and conf_code is not None
             conf_null = np.isnan(plddt)
             conf_bad = np.zeros(n_raw, dtype=bool)
             if conf_filter["min_plddt"] is not None:
@@ -1362,10 +1448,32 @@ def _index_struct3d_shards_stream(
     else:
         dup_all = np.zeros(n_chains, dtype=bool)
 
+    def read_active(
+        shard: tuple[Path, str, str, dict[str, Any], str, str, int],
+    ) -> tuple[int, int, dict[str, Any]] | None:
+        # active residues, active chains with an accession-prefix family and the dropped-index record of a shard
+        # with active chains (its sidecar written here when large); counters and offsets are kept in order below
+        s_dir, _, _, doc, _, _, c0 = shard
+        n_raw = int(doc["n_chains"])
+        active = (pre_all[c0 : c0 + n_raw] == 0) & ~dup_all[c0 : c0 + n_raw]
+        if not active.any():
+            return None
+        offs = np.memmap(s_dir / str(doc["files"]["offsets"]["file"]), dtype=np.int64, mode="r", shape=(n_raw + 1,))
+        active_residues = int(np.diff(offs)[active].sum())
+        fam = np.memmap(s_dir / str(doc["files"]["family_id"]["file"]), dtype=np.uint32, mode="r", shape=(n_raw,))
+        n_pseudo_family = int(np.sum(_in_sorted(np.asarray(fam), pseudo_ids) & active))
+        drop_meta = _persist_dropped_indices(
+            np.flatnonzero(~active).tolist(),
+            shard_id=str(doc["shard_id"]),
+            sidecar_dir=sidecar_dir,
+            index_base_dir=index_base_dir,
+        )
+        return active_residues, n_pseudo_family, drop_meta
+
     entries: list[dict[str, Any]] = []
     sample_offsets: list[int] = [0]
     residue_offsets: list[int] = [0]
-    for s_dir, origin_track, corpus_track, doc, m_sha, kind, c0 in shards:
+    for (s_dir, origin_track, corpus_track, doc, m_sha, kind, c0), tail in zip(shards, _ordered_map(read_active, shards)):
         shard_id = str(doc["shard_id"])
         n_raw = int(doc["n_chains"])
         pre, dup = pre_all[c0 : c0 + n_raw], dup_all[c0 : c0 + n_raw]
@@ -1378,10 +1486,8 @@ def _index_struct3d_shards_stream(
         if n_active <= 0:
             dedup_log["fully_redundant_struct3d_shard_ids"].append(shard_id)
             continue
-        offs = np.memmap(s_dir / str(doc["files"]["offsets"]["file"]), dtype=np.int64, mode="r", shape=(n_raw + 1,))
-        active_residues = int(np.diff(offs)[active].sum())
-        fam = np.memmap(s_dir / str(doc["files"]["family_id"]["file"]), dtype=np.uint32, mode="r", shape=(n_raw,))
-        n_pseudo_family = int(np.sum(_in_sorted(np.asarray(fam), pseudo_ids) & active))
+        assert tail is not None
+        active_residues, n_pseudo_family, drop_meta = tail
 
         s_start = sample_offsets[-1]
         s_end = s_start + n_active
@@ -1390,12 +1496,6 @@ def _index_struct3d_shards_stream(
         sample_offsets.append(s_end)
         residue_offsets.append(r_end)
 
-        drop_meta = _persist_dropped_indices(
-            np.flatnonzero(~active).tolist(),
-            shard_id=shard_id,
-            sidecar_dir=sidecar_dir,
-            index_base_dir=index_base_dir,
-        )
         entries.append(
             {
                 "shard_index": len(entries),
@@ -1676,15 +1776,17 @@ def _collect_shard_specs(
     provenance, and collect shield drops."""
     is_base = origin_track == ORIGIN_TRACK_A_BASE
     validator = validate_track_a_zero_leakage_shard if is_base else validate_open_complement_shard
-    out: list[tuple[Path, dict[str, Any], str]] = []
-    for d in shard_dirs:
+
+    def read_one(d: Path) -> tuple[dict[str, Any], tuple[dict[str, Any], str, list[int], dict[str, Any]] | None]:
+        # reads and checks only; `cert`, `shield_drops` and `excluded` are updated in shard order below
         peek = json.loads(_locate_shard_manifest_path(d).read_text(encoding="utf-8"))
         if not _source_tag_allowed(
             str(peek.get("source_tag", "")), include_source_tags=include_source_tags, exclude_source_tags=exclude_source_tags
         ):
-            _record_excluded_shard(excluded, modality, peek)
-            continue
+            return peek, None
         doc, m_sha = validator(d, modality=modality, verify_binary_sha256=verify_binary_sha256)
+        shard_cert = _new_shield_certification(lineage)
+        drops: list[int] = []
         if lineage is not None:
             drops = _apply_shield_lineage(
                 d,
@@ -1695,10 +1797,24 @@ def _collect_shard_specs(
                 require_delta_screen=require_delta_screen and is_base,
                 receipts_root=receipts_root,
                 certify_layer1_only=certify_layer1_only,
-                cert=cert,
+                cert=shard_cert,
             )
-            if drops:
-                shield_drops[str(doc["shard_id"])] = drops
+        return peek, (doc, m_sha, drops, shard_cert)
+
+    out: list[tuple[Path, dict[str, Any], str]] = []
+    for d, (peek, read) in zip(shard_dirs, _ordered_map(read_one, shard_dirs)):
+        if read is None:
+            _record_excluded_shard(excluded, modality, peek)
+            continue
+        doc, m_sha, drops, shard_cert = read
+        for key in ("n_shards_current_shield", "n_shards_predecessor_shield", "n_items_evicted_delta_layer1_exact"):
+            cert[key] += shard_cert[key]
+        for d_id, counts in shard_cert["by_delta_id"].items():
+            acc = cert["by_delta_id"].setdefault(d_id, {k: 0 for k in counts})
+            for k, v in counts.items():
+                acc[k] += v
+        if drops:
+            shield_drops[str(doc["shard_id"])] = drops
         out.append((d, doc, m_sha))
     return out
 

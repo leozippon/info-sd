@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -1537,7 +1538,8 @@ def test_select_shards_view_trains_from_staged_training_files_only(tmp_path: Pat
     assert sorted(e["rel_path"] for e in sub["seq_shards"] + sub["struct3d_shards"]) == sorted(listed)
     assert sub["total_sequences"] == 2  # seqs[0] is no longer shadowed by "ann"
     both_tracks = [*listed, "seq_open_complement_shards/comp", "struct3d_open_complement_shards/comp3d"]
-    assert build_track_a_zero_leakage_index(root, verify_binary_sha256=False, shard_rel_paths=both_tracks) == sub
+    rebuilt = build_track_a_zero_leakage_index(root, verify_binary_sha256=False, shard_rel_paths=both_tracks)
+    assert {**rebuilt, "created_utc": None} == {**sub, "created_utc": None}  # two builds may straddle a second
     with pytest.raises(RuntimeError, match="listed shards are not in the corpus"):
         build_track_a_zero_leakage_index(root, verify_binary_sha256=False, shard_rel_paths=[*listed, "seq_shards/x"])
 
@@ -1641,3 +1643,27 @@ def test_a_binary_hash_record_spares_rehashing_only_under_the_same_code(
     record.write_text(record.read_text().replace(prov["verifier_sha256"], "0" * 64, 1))
     with pytest.raises(RuntimeError, match="not written by this verification code"):
         dti.load_binary_sha256_record(record)
+
+
+def test_parallel_shard_reads_build_the_same_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.infosd.panmodal_arena import dual_track_index as dti
+
+    root, _, _ = _staging_corpus(tmp_path)
+    monkeypatch.setattr(dti, "_INLINE_DROPPED_CAP", 0)  # every dropped set goes to a sidecar file
+
+    def build(threads: int) -> tuple[str, dict[str, bytes]]:
+        out = tmp_path / f"threads{threads}"
+        dti.set_shard_read_threads(threads)
+        try:
+            docs = [
+                dti.build_track_a_zero_leakage_index(root, output_path=out / "a.json"),
+                dti.build_track_b_open_comparable_index(root, output_path=out / "b.json"),
+            ]
+        finally:
+            dti.set_shard_read_threads(1)
+        sidecars = {str(p.relative_to(out)): p.read_bytes() for p in sorted(out.rglob("*.bin"))}
+        text = json.dumps(docs, sort_keys=True, default=str)
+        return re.sub(r'"(created|built)[a-z_]*": "[^"]*"', "", text).replace(str(out), "<out>"), sidecars
+
+    serial, parallel = build(1), build(4)
+    assert serial[1] and parallel == serial
