@@ -1,0 +1,61 @@
+# Project Log 2026-12-08
+
+## Step-2 `M = 2,000` Real-Protein Diagnosis, Champion Fusion Sparse-MoE + FP32 Block-AttnRes + Gated $SE(3)$ Architecture, Heterogeneous Multi-Hamiltonian Synthetic Benchmark, and Zero-Copy Dual-Track Stage-3 Indexing
+
+Consolidated the completed Step-2 zero-leakage natural protein results (`24/24` receipts across `M500/M1000/M2000`), `25/25` official 2025–2026 open-SOTA evaluations, and the first `2/4` Cuihu Traditional Scaling-Law 14-epoch endgame controls (`182M` NeurIPS-24 MLM-opt and `155M` NeurIPS-24 CLM-opt), then implemented and unit-tested three unified advances for full Step-1 -> Step-2 verification and dual-track Stage-3 preparation without modifying frozen paper pools or sealed historical outputs.
+
+---
+
+### 1. Empirical Synthesis from Step-2 `M = 2,000` & Cuihu Controls (`2/4` Complete)
+
+- **Cuihu Section `3.4` Traditional Scaling-Law Controls**:
+  - `s3_4_flagship_control_neurips24_mlm_opt_182m_dense_mlm_15_muon_e14` and `s3_4_flagship_control_neurips24_clm_fixed_tok_155m_dense_ar_muon_e14` completed all 14 epochs (`14.68B` tokens) and 7-pillar endgame evaluations on the identical `1.05B` zero-leakage corpus as the `2.93B`/`0.98B` ISD flagship (`004deb65…`), while `420M` CLM iso-core and `1,736M` Chinchilla iso-active-FLOPs dense `MLM-15%` continue through Epoch 14 under atomic per-epoch Spot supervision.
+- **Xirang Section `3.5` Step-2 `M = 2,000` Real-Protein Showdown (`24/24` Receipts) & `25/25` Official Open-SOTA Evaluations**:
+  - Continuous zero-gated $SE(3)$ spatial-KNN reading achieved $b_{\mathrm{ext,3D}}^{\mathrm{cal}} = +0.2586\;\mathrm{bits/res}$ on real unseen-fold proteins (versus discrete `DPLM-2/ESM-3` `-0.0316` and `ProSST/SaProt` `-0.0777`) and `B_ext = 0` pure-sequence long-range contact `AUROC = 0.6667` (ahead of all 5 reproduced SOTA gatekeepers at `0.5098–0.6262`).
+  - On real-protein pure-sequence metrics, however, sparse `sota_aido_moe` (`MLM-15%`, 8-expert Top-2 with FP32 load-balancing & router z-loss) led our dense/looped candidates ($\Delta h_{\mathrm{univ}}^{\mathrm{cal}} = 0.3246$ [`35m_iso_active`] / `0.3244` [`35m`] vs `0.3034`; zero-shot signed `ddg_unseen = 0.1537` / `0.1479` vs `0.1245`; `final_burial_r2 = 0.2045` vs `0.1884`), `Looped` yielded no net gain on real proteins, and `Flow` coordinate regression yielded negative real-protein `flow_r2` (`-1.45` to `-3.58`).
+
+---
+
+### 2. Champion Fusion Architecture (`isd_champion_moe_attnres_se3` & `isd_champion_moe_engram_attnres_se3`)
+
+- **Backbone (`src/capability/panmodal_arena/spec.py`, `models.py`, `training.py`)**:
+  - Wide-window `MLM-15%` + **`BatchedSparseTop2MoEFFN`**: 8 SwiGLU experts (`Top-2` active), exact FP32 `softmax` routing with explicit router `z_loss` (`1.0e-3`) and load-balancing loss (`1.0e-2`) matching `SparseTop2MoEFFN` forward outputs (`atol=1e-5`), auxiliary loss (`atol=1e-6`), and joint backward gradients while collapsing 24 per-expert Python-looped GEMMs into 2 vectorized TensorCore `torch.bmm` kernels (`expert_w12` `[E, d, 2*d_ff]`, `expert_w3` `[E, d_ff, d]`).
+  - **4-Macro-Block FP32 `Block AttnRes`** (`CHAMPION_ATTNRES_BLOCKS = 4`): FP32 key-RMSNorm depth routing (`attnres_queries` + residual-anchored `attnres_gates` initialized to `[0.05, 0.05, 0.05, 0.15]`) across macro-block boundaries while running native BF16 FlashAttention-2 inside every layer and maintaining wide `d_model = 448` (`14H`) representations at both `35m` and `35m_iso_active`.
+- **Multimodal Readers & Head Pruning**:
+  - Retained zero-initialized gated `SE3FlashKNNReader` (training thermal jitter $\sigma \in [0.20, 0.50]\;\text{\AA}$, exact `0.0` bypass at `B_ext = 0`), 2-layer interleaved `CrossHomologAttention` (`HomologContextualizer` + per-row `50%` dropout, exact `0.0` bypass when `homolog_ids=None`), optional `10%`-share context-masked `CompactSwiGLUEngram`, and lightweight WSD-annealed `BiophysicalAuxHead` (`contact + burial` at `h_mid` + `0.02` `final_burial_head`), while **completely removing `Flow` (`flow_head = None`) and `Looped` recurrence**.
+  - Verified exact component-level parameter accounting (`diff == 0` across all 12 parameter buckets from `toy_64d` through `1000m_iso_active`) and `21/21` CPU/Gloo-DDP unit tests.
+- **Authentic 4-Atom + Foldseek `3Di` Open-SOTA 3D Panel Routing (`scripts/capability/panmodal_arena/stage_and_eval_open_sota_xirang.py`)**:
+  - Updated Track 2 (`3d_cond`) to prefer `OpenAuditBundle`'s crystallographic 4-atom `(N, CA, C, O)` coordinates and official Foldseek `3Di` tokens whenever `--open-audit-bundle` is supplied alongside `--stage2-bundle`.
+
+---
+
+### 3. Internal Heterogeneous Multi-Hamiltonian Synthetic Benchmark (`src/capability/synthetic_pool/hetero_benchmark.py`)
+
+- Leaving all paper v1 `synthetic_pool` modules and frozen `synthetic_gt_100m` pools untouched, implemented `synthetic_gt_hetero` (`build_hetero_synthetic_benchmark.py`) for high-fidelity internal architecture screening:
+  - **Variable-length multi-segment chains** $L \in [96, 512]$ (`1–3` structural segments + `6–18` residue flexible linkers + loop indels).
+  - **5 orthogonal biophysical microenvironment Hamiltonians**: `alpha_bundle`, `beta_barrel`, `alpha_beta_rossmann`, `transmembrane_helix`, and `disordered_idr` (mixed within multi-domain superfamilies to test specialist FFN/MoE routing).
+  - **Exact closed-form partition function & thermodynamic ground truth**: acyclic spanning factor-tree of $20 \times 20$ local/long-range ($|i-j| \ge 24$) contact couplings + $20 \times 20 \times 20$ 3-body epistatic catalytic/binding hotspot triads conditioned on $K \le 6$ coarse HP vertex-cover cutset hubs (`dual-number` belief propagation verified to $\sum_S P_{\mathrm{GT}}(S) = 1.0 \pm 10^{-10}$), paired with crystallographic 4-atom `(N, CA, C, O)` + `C_beta` 3D coordinates (`AUROC ~ 0.93` alignment with Hamiltonian couplings) and `Stage2Bundle`-compatible zero-leakage splits (`5/5` tests passing).
+
+---
+
+### 4. Zero-Copy Stage-3 Dual-Track Data Indexer & WSD `70%–80%` Bifurcation (`src/capability/panmodal_arena/dual_track_index.py`)
+
+- Implemented `build_stage3_dual_track_index.py` and `--corpus-track open_comparable_complement` in `stream_xirang_panmodal_megacorpus.py` (`18/18` tests passing):
+  - **Track A (`track_a_zero_leakage`)**: zero-copy verified index over `seq_shards/` (`60.89B` 3-layer zero-leakage tokens) + `struct3d_shards/` (3-layer zero-leakage 4-atom 3D structures, failing fast on any missing L1/L2/L3 shield provenance or complement shard).
+  - **Track B (`track_b_open_comparable`)**: zero-copy union of Track A base shards with `seq_open_complement_shards/` and `struct3d_open_complement_shards/` (enforcing mandatory L1 exact benchmark-test-sequence SHA-256 exclusion, `pLDDT >= 75`, 4-atom continuity, and cross-track deduplication while retaining homologous families and full AFDB50/SwissProt/PDB fold coverage on the same open-corpus footing as ESM-2 / ESMC / ESM-3).
+  - **WSD Plateau Bifurcation (`Stage3BifurcationSpec`)**: exact integer fork step inside the `[0.70, 0.80]` constant-peak-LR WSD plateau + deterministic `(epoch, shard_cursor, sample_offset)` state handoff (`ckpt_wsd_bifurcation_fork.pt`) from Track A to Track B.
+
+---
+
+### 5. Authoritative Theory/Epistasis Specification Tracking (`2a19f60`), `14/14` Champion Fusion Completion, Eq. (4) `2.93B / 1.00B` Stage-3 Dual-Track Trainer, and `L0` Multi-Mutant Epistasis Suite
+
+- **Tracked Authoritative Specifications (`2a19f60`)**:
+  - Added explicit `.gitignore` exceptions for `docs/foundational-plm-theory.md` and `docs/multi-mutant-plm-design.md` and committed both specifications cleanly (keeping main paper prose completely separate from the multi-mutant epistasis specialization track).
+- **Completed `14/14` Champion Fusion Step-1 & Step-2 Verification & Eq. (4) Single-Shot Sizing (`s3_5_calibration_and_sizing.json`)**:
+  - Harvested all `6/6` Step-1 (`2` `sat3600` pure-random $c_\infty$ + `4` `synthetic_gt_100m`) and `8/8` Step-2 (`M1000` & `M2000` across `35m` & `35m_iso_active`) receipts alongside `144` Track-B homologous 3D complement shards (`1,241,438` deduplicated 4-atom 3D structures + `59.94B` sequence tokens).
+  - `isd_champion_moe_attnres_se3` achieved $c_\infty = 0.6390\;\mathrm{bits/param}$ (`+13.9%` higher storage efficiency than `+Engram`'s `0.5611`), beat all 5 SOTA gatekeepers including `122.8M`-param `sota_aido_moe_iso_active` on real-protein `M=2000` $\Delta h_{\mathrm{univ}}^{\mathrm{cal}} = 0.3267$ (`35m`) / `0.3253` (`35m_iso_active`), achieved `0.0000` burial erasure (`0.2354`), `B_ext = 0` `lr_contact_auroc = 0.7168`, and $b_{\mathrm{ext,3D}}^{\mathrm{cal}} = +0.2678\;\mathrm{bits/res}$.
+  - Solving Eq. (4) on the `59.94B` + `1.24M` 3D megacorpus ($K_{\mathrm{useful}} = 3.191\;\mathrm{Gbit}$, net conditioned $[K_{\mathrm{useful}} - B_{\mathrm{ext}}]_+ = 2.137\;\mathrm{Gbit}$, $c_\infty = 0.6390\;\mathrm{bpp}$) locks `1000m_iso_active` (`24L × 1792d × 28H × 2496ff × 8` SwiGLU Experts Top-2, `P_active = 998,354,693`, `P_total = 2,930,618,117`, $\eta_{\mathrm{cond}} = 0.876 \le 1.0$).
+- **Line-1 Mandatory WSD `75%` Plateau Fork Checkpoints & Multi-Node Stage-3 Dual-Track Trainer (`src/capability/panmodal_arena/stage3_flagship.py`)**:
+  - Added immutable `.wsd_fork.pt` (+ `.sha256`) checkpoint retention across Step-1, Step-2 (`M500/M1000/M2000`), and Stage-3 (`ckpt_wsd_bifurcation_fork.pt` at `step 17,882 / 23,842`), plus high-frequency `ckpt_latest.pt` and POSIX `SIGTERM` preemption saving.
+- **Line-2 `L0` Multi-Mutant Epistasis Baseline & Eq. 5/6 Evaluation Suite (`src/capability/epistasis_specialization/`)**:
+  - Implemented pure `L0` `(0, 15%]` `1/m`-weighted low-mask objective (zero new params, zero extra regularizers; OFF-by-default single-factor `L1–L3` ablation switches), Eq. (3) orthogonal ledger (`patch` `<8 Å`, `distal` `>15 Å`, and `synthetic_gt_hetero` within-protein uncoupled `null_control` $J_{ij}=0, K_{ijk}=0$), Eq. (5) shared-entropy-order antithetic path integral + `PrefixContextTrieCache` + `k/L > 0.15` contact-cluster block stepping + double-mutant cycle / dead-mutant floor / Walsh-Hadamard / 1D monotonic $g(\Delta E_{\mathrm{add}})$ controls, and Eq. (6) 2-state Boltzmann Sigmoid GP few-shot extrapolator.

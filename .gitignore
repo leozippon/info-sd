@@ -46,3 +46,7 @@ build/
 !/docs/foundational-plm-theory.md
 !/docs/downstream-plm-design.md
 !/docs/ANALYSIS_CONVENTIONS.md
+!/docs/summary.md
+!/docs/experiment-registry.md
+!/docs/POST_LAUNCH_TASKS.md
+!/docs/logbook/

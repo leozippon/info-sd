@@ -1,0 +1,52 @@
+# Project log — 2026-10-08
+
+Reconstructed on 2026-10-10 from `docs/to-do.md`, the campaign status files on the allocation and the commit history, because no entry was written on the day. Findings are not restated here; [the working record](../to-do.md) is the authority for every number and verdict. Campaign times are UTC, and the last four campaigns below started in the early hours of 2026-10-09 UTC while belonging to the same wave.
+
+## Allocation recreated
+
+The H200 allocation had lapsed rather than failed. The previous job held seven GPUs under a fixed-length sleep command that had elapsed eleven days earlier, leaving the pod `Completed`, and the access layer accepts only a pod whose phase is exactly `Running`. Earlier logs had recorded this as the cluster being unavailable. A fresh job was created from the previous specification and gave seven H200s at 143,771 MiB each, which is all the schedulable capacity: the second GPU node is `SchedulingDisabled` with its cards held by other tenants. The staging path was verified end to end (frozen snapshot pushed, checksums confirmed, `Health=ok`, staged code importing under the pinned runtime).
+
+Two declared environment paths for DIAMOND and the UniRef50 index do not exist in the pod, so homology retrieval runs on the Compute host, which holds the UniRef50 and UniRef90 2026_03 indexes, and only the retrieved homolog sets are staged. All 44 staged checkpoints were load-probed through the generic causal interface: 31 loaded and 13 did not, all for interface reasons the repository already documents, so no checkpoint is corrupt. ESMFold2 replaced ESMFold v1 for structure prediction.
+
+## Programme start
+
+The E01–E19 programme was requested on this date. The first design finding was that no position-resolved likelihood survived anywhere, so a per-position extractor was built once and shared by E01, E02, E15 and E16. The stability panel was found to have lost its per-arm evidence, which made E03 a recovery job.
+
+## Campaigns dispatched
+
+Eighteen campaigns carry the `_20261008` suffix. Labels below are taken from the status files; the mapping to experiment numbers follows the cell names and `docs/to-do.md`.
+
+| Campaign | Covered | Result |
+| --- | --- | --- |
+| `posresp` | per-position likelihood extraction for 20 arms, propagation and anticipation analyses | 18 ok, 5 failed |
+| `stabrec` | stability likelihood recovery for six arm groups and the ranking/error panel | 7 ok |
+| `stabgrid`, `stabgrid2` | stability extraction audit and ranking/error grid | first run 1 failed; rerun 2 ok |
+| `phenobr`, `phenobr2` | phenotype-breadth scoring of five arm groups | first run 5 failed; rerun 5 ok |
+| `homctx`, `homctx2` | E09 context scoring for four arms, E11 generate and fold for ProGen2-medium | see failures |
+| `condgen`, `condgenfix` | conditional generation: mismatched and sensitivity replicates, oracle draws, ProLLaMA stage-pair folds, endpoint and controls table | 13 ok, 2 failed; repair 2 ok |
+| `genmut`, `genmut2` | generated-mutation singles, pairs and cycles for three arms | 6 ok, 3 failed; rerun 3 ok |
+| `stabdg` | E14 domain-stability gate: ESM2 embedding, second-opinion priming, fit and validation, application to generated sequences | 4 ok |
+| `geneval` | E17 likelihoods for ProtGPT2 and ZymCTRL, E14 fold shards and family recognition, aggregation | 6 ok |
+| `e11fold`, `triad`, `stabsel`, `homctx3` | started 2026-10-09 UTC: E11 fold repair, E15 triad extraction, the stability-and-selection chain, and a third homology-context run | see failures |
+
+## Cells that failed, and why
+
+Causes are read from the tail of each cell's log.
+
+- `posresp`: the ProGen3-3B and RITA-XL extractions stopped on the extractor's own invariance check, which found terms upstream of a substitution differing on a causal arm (0.57 nats for ProGen3-3B, 1.8e-05 for RITA-XL). The two propagation cells and the anticipation cell then failed for want of the ProGen3-3B artifact. The same day's commit history refuses ProGen3-3B by layout and tiers RITA-XL by its own repeat.
+- `phenobr`: all five cells refused an output directory that already existed, an output guard keyed on directory existence. A content-based guard replaced it and `phenobr2` ran clean.
+- `stabgrid`: the audit cell passed an `--audit-only` flag the fitting script does not accept, exit 2. The rerun succeeded.
+- `condgen`: the controls table died on a missing `records` key in a natural-comparator draw, and the conditional endpoint refused sixteen classes that carried only one of its two conditions. Both were repaired and `condgenfix` ran them clean.
+- `genmut`: all three singles cells stopped because the cohort carried a duplicate assay identity; `genmut2` reran them.
+- `homctx`: the ProGen2-medium and ProGen2-xlarge E09 scoring cells failed the batch-versus-single consistency check (largest per-token difference 1.4e-06 and 4.0e-06 nats), after which context conditions were scored one row per forward and the cells ran in `homctx2`.
+- `homctx2`: the E11 fold cell could not find the products file of its generate cell; `e11fold` repaired it.
+- `homctx3`: killed deliberately, and its status file is misleading; see the 2026-10-10 entry.
+- `stabsel`: the final E17 aggregation cell failed on a missing novelty-census file; see the 2026-10-10 entry.
+
+## Conclusions reached
+
+The status table of `docs/to-do.md` records the programme's state as of 2026-10-10 and carries no per-experiment dates, so only the wave as a whole can be dated here. By the end of it the working record holds E03–E10, E12, E13, E14, E16 and E18 as complete; E01 complete on a three-arm subset; E02 measured (closed as a bounded null on 2026-10-10); E11, E15 and E17 still in progress. Commits `483a17c` through `baca65d` carry the code, tests and documentation for these results. The E08 audit concluded that the prior remote-homology recommendation was not supported and that the real defect is corpus heterogeneity, which E10 then quantified by refitting against UniRef90 2026_03.
+
+## Limits of this reconstruction
+
+Per-experiment finish dates, the exact hours of the allocation recreation and the card assignment of cells beyond what each label states could not be established from the sources.

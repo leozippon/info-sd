@@ -1,0 +1,125 @@
+# Project log — 2026-10-14
+
+This entry continues [the previous entry](PROJECT_LOG_2026-10-13). It records the terminal result of E20, a change in the compute allocation, and the first consolidation pass over the manuscript and its reproducibility package. Scientific conclusions remain in [the summary](../summary.md); detailed findings remain in [the working record](../to-do.md).
+
+## E20 confirmatory campaign: terminal
+
+The frozen confirmatory campaign on the eight sealed evaluation domains completed. Pin `e9f87c3df0e0b6f6ad1c4e108cc00abba91b6f4d`, frozen run `20261013215024_b930fa95ce4d`, protocol `data/e20_confirmatory_20261013/`. All 224 generation and reference cells exited ok and the records merge accepted every cell against its own declared `pool_size`, the per-cell depth check added for this campaign. The seven fold shards each reported `status_counts {"ok": N}` with N summing to exactly 31,204, the `n_sequences` of the frozen fold cohort; no structure failed or went missing.
+
+Records are recovered to `results/R6/e20_confirmatory_20261013/`: 1,401 files, 205,584,597 bytes, with `SHA256SUMS.txt` covering the 1,159 result artifacts and `sha256sum -c` returning rc=0. The approximately 2 GB of per-structure PDB objects remain on GPFS, following the convention of the development recovery. Recovery deviated from `h200/pull_records_h200.sh`: that script selects only `*.json` and pulled at about one file per minute, so the same selection was tarred in-pod, transferred with the digest-verifying per-file path, extracted, and checked file by file against pod-side sums. The script itself was not modified. No registry entry was required, because the registry test compares `data/` directories only.
+
+The pre-registered analysis produced `results/R6/e20_confirmatory_analysis_20261014/confirmatory.json`, SHA-256 `2178225bd3ec29f67c3029f42061c2d3c3e2da7ab8b2b106f277a754d493d99a`.
+
+The frozen margin flag returns `unestimable` and was not overridden: ProGen2-medium's 2LGW coupling cell yielded 20 admissible candidates against the declared floor of 25, so one of the four required bounds has no value. The decision rests on the achieved bounds rather than on a significance verdict. Three of the four bounds lie below the 0.05 TM margin. `C-Pr` reaches an achieved upper bound of -0.0040 on ProtGPT2, with the interval wholly below zero; `F-M` reaches +0.0119 on ProGen2-medium and +0.0422 on ProtGPT2. `Pr-N` is +0.0126 pooled with every domain positive. On the co-primary feasibility endpoint every arm is negative with intervals clear of zero, pooled `C-N` at -0.1722 [-0.2953, -0.0844]. The pre-declared MSA-depth secondary did not reproduce. Both reference arms are unestimable because neither Potts-joint draws nor held-out natural homologs clear the 20% novelty restriction, which for natural homologs holds by construction.
+
+The decision is STOP, now supported on domains spanning 56-fold in alignment depth against development's 5.5-fold. Eight findings are recorded in the working record under the E20 confirmatory phase.
+
+## Compute allocation
+
+The seven-GPU allocation ended during the campaign; the current allocation is a single H200. Measurement completed approximately eight minutes before the new allocation appeared, so no stage was lost. GPFS survived the turnover and the full run root remained readable. All work recorded in this entry after the campaign is CPU-only, and the single GPU was left idle throughout.
+
+## Manuscript evidence pipeline
+
+A large uncommitted re-architecture of the figure and evidence pipeline was audited before anything was built on it. The audit found the Python delta coherent and strictly strengthening, with no deleted check, no loosened tolerance and no measured value replaced by a placeholder; the validator's distinct failure messages roughly doubled. What it found instead was stale surrounding state, masked by a test that read a prebuilt report while its docstring claimed to run the checker live.
+
+Commits `e9f87c3..921ba77` land that work in eight focused commits: the re-architecture itself, two unrelated homology fixes separated out, a single shared evidence-directory constant in `src/capability/core/evidence_ledger.py` replacing two stale hardcoded paths, an interval-pattern extension, an honest live-pipeline test, removal of 22 superseded figure assets with zero remaining references, and explicit failure on a caption-less manuscript. The evidence checker's spurious findings fell from 25 plus one untraced to zero and zero. `tests/reporting/` rose from 188 to 199 passing.
+
+The interval-pattern defect is worth recording because of its direction. The checker matched intervals only in bracket form while the manuscript writes every interval as `(95% CI, a--b)`, so it accused the manuscript of 21 bare point estimates that were not bare. The check was over-strict, not permissive, and no manuscript number was ever wrong on that account.
+
+## Manuscript repair and verification
+
+`manuscript/submission/main.tex` had lost four figure inclusions, the `eq:cycle` label and every figure citation in a prose rewrite dated 8 October, while its Figure 1 caption still promised Figs. 2--5 and two references pointed at the missing label. The intact predecessor was located but not used as a revert target, because the 8 October rewrite had improved the prose. The four figure environments and captions were ported forward onto the current `figure-N-name.pdf` stems, the four-state cycle restored as a displayed equation, nine figure citations reinstated against the claims each panel supports, and the PDF rebuilt. `validate_manuscript.py` went from four failures to `format_and_provenance_checks_qualified_pass` with none.
+
+An independent claim-to-evidence verification of both .tex files found **no manuscript number contradicting its artifact**, and no instance of a computational prediction presented as an experimental measurement. It did find one pipeline mismatch in which the manuscript is right and the derived table wrong, and nine wording findings. The first of those is corrected here: Results no longer describes the two protease measurement channels as independent, which contradicted Methods, and now states that they share sequences, library and inference procedures.
+
+The verification report's summary tally did not reconcile with its own per-entry enumeration. The durable map built from it records the per-entry truth — 231 entries, 209 verified, 10 unsourced, 12 not checkable — rather than the summary counts, and the totals were not forced to agree.
+
+## Reproducibility package
+
+`manuscript/code/analysis/` now carries the extraction, ledger and traceability layer as byte-identical copies at their repository paths, closing a documented gap in which the package held only figure-rendering code. `EVIDENCE_DIR` is resolved by packaging the module at its import path rather than forking the constant. `validate_manuscript.py` is documented rather than packaged, because it checks the compiled submission and derives no quantity. `manuscript/data/claim-evidence-map.csv` maps 231 claims to figure, source artifact and generating script, keyed by content rather than line number so that concurrent revision does not invalidate it; every evidence key is machine-verified against the ledger and all 212 artifact paths were confirmed to exist. `package-manifest.json` holds 425 entries. A dry-run regeneration reproduced the committed ledger exactly, with zero quantities changed.
+
+## Evidence coverage and a provenance rebind
+
+Three further defects were fixed in commits `b5a7b31`, `72d296b` and `2d3d4f3`. The census quantity double-counted ProGen3-3B, because two overlapping sources had their lengths added; it now reduces over the union and a test asserts that identity rather than the literal 18. The evidence checker could not read a magnitude quoted against a stored negative, which is how the manuscript states a reduction; it now accepts a reflected interval only when point and both bounds flip together, the stored interval lies strictly on one side of zero and is non-degenerate, and the reflected lookup is consulted only after same-sign narrowing returns nothing. The collision surface was measured before adoption: 14 of 2,651 positive triples coincide with a reflected negative triple at four decimal places, and in every case the positive row still resolves first.
+
+The third defect was narrower and worse than described to the implementer. The depth-transfer quantities were not missing from the table; `DEPTH_CONTRAST_FILES` listed three of the four staged consolidations, and because three emitters reduce over that tuple, the table reported a three-cohort comparison as the whole analysis while the supplement states four cohorts and all four tasks. Adding the one omitted entry corrected all three emitters. New emitters also bring the two main-text sequential-control claims into coverage from `results/extensions/information_progression_20261006/full/contrasts.json`, verified independently as 33 of 33 positive on both contrasts across 163 families. Four procedural quantities were deliberately not emitted, because they collide lexically with numbers the manuscript does quote and would move those tokens from pinned to unpinned.
+
+The regenerated ledger holds 18,065 quantities, 35 gaps and 128 supports, from 17,996 / 35 / 126.
+
+Growing the ledger moved the digest of `derived-numbers.csv` and so invalidated Fig. 1's recorded binding, which the figure-data contract detected as `artifact_changed`. Commit `52f6543` repairs it by re-rendering the figure and rebuilding the contract rather than editing the recorded digest, which would forge the provenance the contract exists to protect. The five ledger quantities the figure displays are unchanged, the supplied artwork is read rather than rewritten, and the rendered PNG and SVG came out byte-identical, so the render is reproducible. `tests/reporting/` is green at 219 passing.
+
+## An incident, and a record inconsistency
+
+While removing a stray file, a sub-agent ran a recursive delete on a Compute-side temporary tree and destroyed another agent's working notes, including a design document and a dispatch log. The cause was using a Compute shell on a Coder-side scratchpad path, which resolves to a different filesystem. No repository data was affected: the confirmatory recovery was re-verified against `SHA256SUMS.txt` after the fact and all 1,159 files pass. Nothing scientifically load-bearing was lost, because the frozen protocol and its amendments live in the working record. The lesson is recorded rather than smoothed.
+
+Separately, the working record contradicts itself on E02. Two places treat pair-specificity as closed on a burial-matched residual of +0.058 [-0.036, +0.166] that cannot be reproduced from any artifact, while two others decline to accept it. The manuscript never used the figure, so no claim is affected, but the inconsistency stands open.
+
+## R2 and R3 rewritten, and a Supplementary subcount corrected
+
+Results sections R2 and R3 were rewritten against two verified evidence briefs. R2 now opens on the measured invariant rather than an assumption, reports the propagation profile and states that no single propagation length can be quoted because the fitted half-distance moves from 18.5--28.8 residues to 100--124 between windows with the model ordering reversing. It presents the unresolved causal contact contrast as a precision limit, with the simultaneous half-widths below the effect the design can detect at 80% power, and adds the buried-anchor anticipation result the manuscript had never used. R3 is organised around the evolutionary profile: the profile absorbs about three quarters of the stability gain and 81--89% of the ProteinGym gain, and ranking, within-family calibrated prediction and unseen-family transfer are now reported as three separate abilities. Activity is described as underpowered rather than bounded, and the one well-bounded negative is named as such. The bidirectional structural comparison moved to Supplementary Note 13, whose number was placed in `supplementary-notes.tex`, the declared single numbering source.
+
+The implementer declined one instruction and was right to. It had been told to present the two stability squared-error values as the within-family calibrated reading; they are the matched global-slope transfer reading, and relabelling them would have described a cross-family result as a within-family one, destroying the distinction the section exists to draw.
+
+The word cap bound the result. The validator enforces 3,500 words and the incumbent draft stood at 3,466, so the two sections were compressed to 790 words from about 1,040 as drafted. Seven items were dropped, each surviving in Methods, a figure caption or a Supplementary Note. The shortfall was paid from the introduction's fourth paragraph, a section-by-section roadmap followed by a restatement of the abstract, cut from about 190 words to 85; that bought back the abundance squared-error finding and the citation of the new note. The abstract gained the profile qualification it was missing, which pushed it to 158 words against a 150-word cap, so two sentences restating the same boundary claim were merged. It now stands at 141.
+
+One manuscript number did not match its artifact. The text read "at most $2.6\times10^{-5}$ nats" for the nineteenth causal arm's upstream maximum, which is true as a rounded-up bound but matches no recorded value; the artifact gives 2.5153e-05, and quoting 2.5e-5 as an upper bound would be false. The sentence now reads 2.52e-5, which is both true and the indexed value.
+
+The Supplementary claim that the readout sweep recovers gains "in nine protein-interface models from six release families" was re-derived from the per-arm increments. Nine is correct. Six is not: the nine arms are five ProGen2 checkpoints, two ProGen3, ProteinGLM-7B-CLM and ProtGPT3-1.3B, which is **four** release families. ZymCTRL resolves only on the EC-conditioned anchor and is therefore correctly outside the protein-interface count; including it gives the ten arms and five families an earlier enumeration reported. The text now reads four.
+
+## Checker coverage, continued
+
+Two further commits followed. `7ebbcab` teaches the checker that an unlabelled `a--b` span is a range across models rather than a point estimate with an interval, which had caused it to look up each endpoint independently and attribute it to an unrelated row by numeric coincidence — a Pearson correlation of 0.994 was attributed to a trypsin standard deviation, which in turn produced a spurious cross-support complaint. The fix verifies rather than exempts: a quoted span is matched against the ledger's recorded `min`/`max` bound pairs, 13 spans now verify, and the 19 that bind to no recorded pair are counted in a named category instead of passing silently. Refusing on an unverified span was measured and rejected: only 5 of 32 quoted spans bound to a pair beforehand, and refusal would have fired against correct sentences that are not estimates at all.
+
+`32519c0` adds `propagation_quantities.py`, emitting 29 rows for the E01 and E02 quantities R2 cites, including the contact-anticipation estimate that was the one genuine finding. Its half-distance roster is guarded rather than hand-picked: the emitter refuses unless every admitted arm's fit explains more of its profile than every excluded arm. The ledger stands at 18,094 quantities and 133 supports. The checker has gone from 11 findings and 9 untraced numbers to 6 and 3, all of them in R3 and all resting on phenotype artifacts that coverage has not yet reached.
+
+Each ledger growth invalidated Fig. 1's provenance binding again, repaired both times by re-rendering and rebuilding rather than editing a digest; `52f6543` and `7166a63` record those repairs.
+
+## Three numerical corrections to R3, found by closing the coverage gap
+
+Emitting ledger rows for R3's claims surfaced defects that the prose review had not. All three are corrected.
+
+The sentence asserting that a fitted independent-site profile absorbs "81--89%" of the ProteinGym gain did not hold as written. That span is `1 - increment(M | C_P_wall) / increment(M | C)`, in which the added block is the profile *and* the qualified local sequence window together. A local window is not evolutionary information, so the sentence credited the profile with absorption it did not produce — inflating the very quantity the section exists to measure. The implementing agent declined to emit a row for it, on the grounds that doing so would make the ledger verify a claim the ledger contradicts. The profile alone, with the window block present in both designs, absorbs 76.8098% to 85.5231%, so the text now reads 77--86%.
+
+The three "profile is worth" figures mixed two seed conventions. 0.149 on ProteinGym and 0.049 on stability are three-seed means; 0.113 on abundance was the primary split alone, whose three-seed mean is 0.113773. The text now reads 0.114, which shares the convention of its neighbours and matches the emitted row. A prior claim that the abundance quantity was not derivable from its artifact group was withdrawn after the sibling `controls_qualification.json` was opened: the ladder entry offers the profile against a standing `ident+geom+comp+chem` set with no profile, which is a profile-alone increment in exactly the sense the sentence needs.
+
+The qualifier attached to the absorption sentence was also wrong on one half. "Holding the local window fixed in both" is accurate for ProteinGym but misleading for stability, whose designs hold composition rather than a window; composition's own ranking contribution there is 0.0008 Spearman against the profile block's 0.049, about a fiftieth, so the "about three quarters" reading is unaffected at its stated precision. The sentence now states the property both endpoints share rather than enumerating two different control sets.
+
+With these rows in place the checker reports `status: pass`, 650 numbers traced, zero untraced and no findings, with 21 of 32 quoted ranges verified against recorded spans. R3 has no unverified range; the eleven remaining are figure numbers, one R2 span and the supplement's residue, assay and product-length ranges. The ledger stands at 18,143 quantities and 143 supports. Commits `478ee9e` and `97a5c19`.
+
+A latent defect was flagged and deliberately not fixed in those commits. The generic leaf-walker `family_leaf_subtrees` labels six `stability_controls/ladder` Spearman increments as kcal²/mol², because its unit helper reads the generic leaf key `point` rather than the enclosing `spearman_increment` field and falls back to the subtree default. That unit is in the checker's measured scales, so the rows could manufacture a spurious cross-unit finding against a correct sentence; none has fired, because a correctly-united row wins attribution. The table nonetheless asserts that a correlation is measured in kcal²/mol². The fix is in a generic helper feeding many emitters, so it is being attempted in its own change with the full regeneration diff reviewed row by row before anything is committed, and with abandonment as an acceptable outcome.
+
+## State at the close of the day
+
+The unit mislabel was fixed rather than recorded as a limitation, because the blast radius turned out to be enumerable and small. `LEAF_SUBTREES` has six entries over four artifacts; of 582 leaves walked, only 30 carry a generic key, and only 15 of those have an enclosing field that states a unit. Those 15 were the defect — nine more than first reported, since the `G`, `chem` and `comp` ladder rows carry the identical mislabel alongside `prof` and `prof2`. The other 15 generic leaves are squared-error differences for which the subtree default is genuinely correct, verified arithmetically. The regeneration diff was exactly 15 rows changing one field each, `kcal^2/mol^2` to `dimensionless`, with no value, interval, support, seed set or source digest moving anywhere in the table. Commit `cee9283`.
+
+The two figure receipts, held back all day because an audit found the committed copy certifying a manuscript that no longer existed, were regenerated against the settled text and committed in `86ebc56` together with the final Fig. 1 rebind.
+
+All three gates are green:
+
+| gate | result |
+| --- | --- |
+| `validate_manuscript.py` | `format_and_provenance_checks_qualified_pass`, no failures; 3,495 words, abstract 141, 5 displays, 37 references |
+| `check_manuscript_evidence.py` | `pass`; 650 traced, 0 untraced, no findings; 21 of 32 quoted ranges verified against a recorded span |
+| `tests/reporting/` | 265 passed, 12 subtests |
+
+The derived-number table holds 18,143 quantities, 143 supports and 35 gaps, from 17,996 / 126 / 35 at the start of the day. The working tree is clean and `origin/main` is at `78acac6`.
+
+Worth recording as the day's methodological lesson: every one of the three numerical defects in R3 was found by building traceability, not by reading the prose. The prose review found nine wording problems and zero wrong numbers; emitting ledger rows found a mislabelled absorption share, a mixed seed convention and an inaccurate control qualifier. Closing a coverage gap is not bookkeeping.
+
+## R6 placeholders, and a word-count defect they exposed
+
+R6 content is deliberately unwritten, and that gap is now marked in the source rather than left implicit. A short rendered marker at the end of Results tells a reader that a confirmatory generative-guidance experiment is complete and that its frozen analysis is not reported here. Behind it sits a comment block recording the Figure 6 caption outline, where the abstract and Discussion sentences belong, and the three declared checks that have to move when R6 is written in: the validator requires exactly six Results subsections and exactly five main displays, and the body is capped at 3,500 words. No result, figure or conclusion is stated, and the block says so.
+
+Inserting it exposed a defect in the validator. The body word count took the text verbatim, so LaTeX comments counted as words: a 243-word placeholder block pushed a 3,481-word manuscript to a reported 3,724 and failed the limit. The failure is false in the direction that matters, since it rejects a correct manuscript, and it would reject any source annotation of real length. The comment-stripping idiom already existed twice inline in the float placement check, so it now has one name and three callers. Escaped percents survive, so a quoted rate is still a word. Commit `8af9ff8`.
+
+The manuscript now stands at 3,495 words against the 3,500 cap. That is five words of headroom, and it is the binding constraint on everything still to be written: R6 has to be paid for out of existing text.
+
+## Open items
+
+Figures are not finalised and R6 content in the manuscript remains a deliberate placeholder. The two figure receipts `validation.json` and `figure-typography.json` are intentionally left uncommitted until the manuscript settles. A Supplementary claim about release-family subcounts needs re-deriving before submission; the enumeration available gives ten arms across five families against a stated six. Two main-text claims rest on `results/extensions/`, which the derived table does not yet cover.
+
+`manuscript/` remains gitignored by deliberate policy, so none of the manuscript or package work in this entry is under version control. Raising that policy question is pending.
+
+## Correction, entered 2026-10-15
+
+This entry calls E20's second endpoint a feasibility endpoint and reports it as every arm reducing predicted structural feasibility. That is wrong. The endpoint is `n_admissible / n` with admissible meaning identity to the wild type below 20 per cent, so it measures the share of candidates that stay novel and no predicted confidence enters it. The analysis code's field name is a misnomer and this entry repeated it. Two arms were tested against unguided decoding, not every arm. The numbers are unchanged; their meaning is the novelty side of the quality-novelty trade-off, which is a more direct reading than the one recorded here.

@@ -1,0 +1,83 @@
+# 2026-11-15
+
+## Research closure
+
+The user explicitly stopped GRPO and closed the research campaign. No new training, model search, folding, phenotype-panel expansion or environment-arm evaluation is commissioned. The established scientific conclusions stand; this is an operational closure, not a new experiment or an acceptance of unevaluated outputs. The manuscript, `docs/manuscript-cn.md` and figures are unchanged.
+
+Local `date` confirmed 2026-11-15 in America/Los_Angeles. The operational facts below were checked against two closure receipts, not inferred from older logs.
+
+## Training and folding stopped
+
+The GRPO [stop receipt](../../logs/operations/rl-provenance-closure-20261115/stop-record.json), checked at 08:14 UTC (00:14 local), records:
+
+| Local arm | Final status | Recorded training steps | Latest complete checkpoint |
+| --- | --- | --- | --- |
+| `environment` | Naturally completed | 320 | 320 |
+| `memory_and_environment` | Naturally completed | 320 | 320 |
+| `memory` | Stopped by authorised SIGTERM | 247 | 240 |
+| `environment_hard` | Never started; dispatcher already stopped | 0 | None |
+
+The memory arm's final seven recorded steps have no checkpoint; no extra checkpoint was forced. Its runner recorded exit code 143. Checkpoint serialization and completeness checks are operational checks, not a numerical model audit or functional evaluation. Complete, partial and discarded attempts are preserved. GRPO evaluation and its declared inferential analysis remain incomplete, and neither training completion nor reward gains enter the scientific conclusion.
+
+The subsequent [folding-stop receipt](../../logs/operations/rl-provenance-closure-20261115/folding-stop-record.json), checked remotely at 08:25 UTC and locally at 08:26 UTC, closes the old `objective_tuned_20261109` campaign. Four dispatch shells were stopped before the remaining workers were signalled. Shard 58 finished naturally at 679/679; its old dispatcher had started shard 61 before the dispatchers exited, not as new work commissioned by closure. The stopped partial shards retain their last logged completed counts: 59 at 586/705, 60 at 196/708 and 61 at 17/712. Their completion sentinels remain absent.
+
+The receipt found 59 zero-exit sentinels for shards 0–58 and none for 59–67. No sentinel was fabricated or rewritten, no partial output was deleted, and none of these later completed shards was incorporated into the frozen eighteen-shard scientific analysis.
+
+At the final checks, no project training, folding or automatic dispatch remained locally or in the inspected remote project scope. This is not a cluster-wide claim. Local GPUs 5 and 6 were released, each at 3 MiB residual device overhead and 0% utilisation with no GRPO process. The inspected remote allocation had no GPU compute process and reported 0 MiB and 0% utilisation on its four cards. Other users' work and local test processes were not targeted. These are point-in-time resource readings; the receipts retain the ownership checks and signal actions.
+
+## Minimal publication cleanup
+
+The cleanup is separate from the closed research campaign and introduces no research feature or shared framework. Three focused changes were committed and pushed: `16016b0` fixes the empty-shell-path case in the existing resolver; `e99b13d` separates non-distributed-material checks from portable tests while retaining synthetic assertions and digest refusals; `fa577b1` derives seven historical analysis entries' imports and default result roots from their own checkout. The last change leaves the scientific computation bodies unchanged under an AST comparison excluding imports and location assignments; no analysis was rerun. The caller-relative `length_adjusted_contrasts_20261110/analyse.py` remains byte-identical because it has no first-party import problem and is a recorded frozen producer.
+
+The old recorded hashes of two identity-analysis producers already differed from their live tracked bytes before this cleanup. Their historical records were not rewritten to fit the new code. Original producer versions remain in Git and the retained campaign snapshots. No statistical estimator, band method, reward definition or frozen result was changed. The existing library/entrypoint classification was retained; no unreferenced helper was deleted merely for style.
+
+The independent read-only publication review accepted the bounded configuration and test-boundary patch without an additional material blocker. Targeted retained-material groups passed 463 tests with one pre-existing unavailable-embedding skip; isolated public-tree groups passed 279 tests with 110 explicit skips. Partial-bundle, wrong-file-type, malformed-JSON and digest-refusal probes still failed rather than silently skipping. The configuration acceptance independently passed 15 tests and four subtests; the entrypoint layout check passed nine tests. Tracked Python Ruff passed. Active LSP probes retain diagnostics on existing dynamic model/dataframe typing and interpreter resolution; this is not a claim of a clean Pyright/type-checking suite.
+
+## Repository organisation
+
+Thirteen unique editorial/review scratch files, 639,478 bytes, were moved to `archive/logs/shared/review-scratch-20261114/` with unchanged bytes, metadata and per-file entries in `archive/paths.tsv`. The coordinating agent re-hashed all thirteen and checked every mapping. No unique historical file was deleted. The organisation receipt is `logs/maintenance/repository-closure-organisation-20261115.json`.
+
+After all implementation agents and local test processes had stopped, 654 disposable cache files (30,523,325 bytes) and 66 empty cache/scratch directories were removed. Every removed path was ignored, untracked, source-backed and accepted by the deletion-hold checker; the scratch bytecode's surviving source was resolved through the relocation index. Three explicitly held bytecode files remain. Three empty operational lock files also remain because the holder check had a container-visibility limitation. These retained files are not silently discharged by this cleanup. The per-file receipt is `logs/maintenance/repository-closure-cache-cleanup-20261115.json`.
+
+## Validation status
+
+The pristine author-host baseline passed tracked Python Ruff but reached its 1,800-second caller budget at about 82% of pytest. It had one earlier failure without a retained traceback; deterministic collection order identified the ProGen3 singleton score-order test. That test passed independently on the freed GPU5, and the exact 158-test prefix through it also passed there. The initial cause is unknown; contention or numerical state is not asserted as its explanation, and no assertion tolerance or model implementation was changed to conceal it.
+
+The complete public-checkout suite at `e99b13d` then passed: 4,470 passed, 484 skipped and 146 subtests passed, with no failure/error and no excluded test file. The skipped checks require non-distributed material or unavailable runtime prerequisites; they are not scientific reproduction. Evidence is retained in `logs/maintenance/publication-checks-20261115/public-release.xml` and its receipt.
+
+Final acceptance completed on frozen `fa577b1efcbbf7ab646f3cfc3ff7f4657d15cb38`. The author-host suite was partitioned into all 108 orchestration nodes and their 5,042-node complement, with a disjoint-union check against the full 5,150-node collection. Both XML reports were checked against the collected node identities: every expected node has a result. The groups used separate initially free L20 devices; this is complete test coverage in two processes, not a claim of a completed single serial author-host run.
+
+| Final check | Passed | Skipped | Passed subtests | Failures/errors |
+| --- | ---: | ---: | ---: | ---: |
+| Author host, orchestration | 108 | 0 | 25 | 0 |
+| Author host, all other tests | 5,036 | 6 | 186 | 0 |
+| Author host, combined coverage | 5,144 | 6 | 211 | 0 |
+| Clean public checkout, full serial suite | 4,477 | 484 | 146 | 0 |
+
+The six author-host skips are explicit: one cluster-only embedding array/index, one refusal path behind an already chosen window, two unavailable DIAMOND executables, one opt-in full asset rebuild, and one archived-root identity gate requiring its declared `TRANSFER_PROJECT_ROOT`. No public test file was excluded from the final serial run. The public skips include non-distributed bundles and runtime prerequisites; the two collection-level bundle skips are recorded by pytest separately from per-test XML cases. The original GPU singleton test passes in the final author-host suite as well as in its independent and same-prefix replays; the original baseline cause remains undetermined and no causal explanation is invented.
+
+All 903 tracked source/asset file hashes remained equal to `final-source-manifest.json`. The original untracked contact script retains SHA-256 `18091f610d01e56c19f35f499fda141af5ca9292c88e3d5ec5fc03dfacc0661e`. Manuscript and plotting paths had no file modification during this round. Final tracked Python Ruff and Git whitespace checks passed; LSP limitations above remain disclosed. `final-acceptance.json`, `final-test-partition.json`, the three final XML reports and `final-cleanliness.json` under `logs/maintenance/publication-checks-20261115/` hold the acceptance evidence.
+
+Test subprocesses regenerated 25 source-backed bytecodes (668,391 bytes); these were removed after all tests ended, using the same hold checker. The separate receipt is `logs/maintenance/repository-closure-post-test-cache-cleanup-20261115.json`. Only the three documented held bytecodes remain in first-party trees, and pytest/ruff caches are absent. No checkpoint, result or unknown process was removed in this final cleanup. Shared GPUs subsequently showed other or uninspectable work; the closure claim concerns our identified jobs and completed tests, not an idle-machine claim.
+
+Delivery is complete: all three focused commits were pushed, and `origin/main` was checked at `fa577b1`. The tracked worktree is clean; the sole untracked path is the user's original contact script, deliberately unchanged and unstaged.
+
+No naming reorganisation is commissioned. `docs/REPO_REORGANISATION_PENDING.md` now marks its original proposals as historical, not an active queue. The untracked `scripts/capability/position/fit_contact_bidirectional.py` is retained for this round only, not under a permanent-preservation requirement; its two conditional-contact outputs remain unvalidated and unread.
+
+`docs/`, `archive/`, runtime logs and scientific payloads remain outside Git. Nothing is force-added and `.gitignore` is unchanged; local closure and relocation records are not part of the push. The tracked commits above carry the portable code, tests and README corrections. Manuscript and plotting paths had no file modification since this round began; final validation will check them again.
+
+## Manuscript integration and closure — 15 November 2026
+
+Retrieved the completed strong-control and objective-alignment evidence and core code for the local manuscript, retaining source paths and SHA-256 provenance at commit fa577b1. No training, folding, scoring or new inferential analysis was run; GRPO remains unevaluated and excluded. The manuscript now joins evolutionary memory, predictive overlap, genuine functional discrimination and useful local generative bias, without asserting a universal absence of innovation or an identified family-relearning mechanism.
+
+The new modular sources and PDFs are in manuscript/submission; evidence/code snapshots are under manuscript/{data,code}/memory-design-20261115. Six Results, six main figures, eleven supplementary figures, twenty notes; 2,580 body words and 146 abstract words; PDFs 28/36 pages. Figure3 uses complete-case family distributions and Figure6 objective alignment. All supplementary plots use the daylight palette; legacy compatible glyphs are preserved explicitly. The pre-edit submission is backed up at archive/manuscript-snapshots/before-memory-design-20261115.tar.gz. All40 package dependencies and both PDFs match local SHA-256 (42 files).
+
+L20 resource/disk state was inspected before retrieval; no compute was launched and no active or unvalidated experimental output was modified. The existing untracked contact refit script remains unchanged and unstaged. Final Overleaf verification is recorded in the delivery manifest after online compilation.
+
+Final online verification: Overleaf project 6ad1f65b007a2d1bf2cdd2a2 compiled the updated main document to 28 pages with zero errors. The corrected conference bibliography entry and current main/SI PDFs were reuploaded. Delivery manifest and final QA receipts are synchronized. No full online-source ZIP hash equality is asserted; online verification is upload receipts plus successful compilation.
+
+## Table restoration and memory-framework revision
+
+At the author's request, main Figure6 was replaced by native Table1 in the original warm-grey/pale-band style. The table retains the objective-alignment, matching and selection results;53 numerical cells match frozen CSVs. The earlier Figure6 remains in Figma history. The narrative now explicitly links parametric memory writing/readout, associative generalisation, homologous context and local redistribution by post-training, while avoiding claims that only narrow-domain adaptation is possible or that its mechanism has been identified.
+
+Current manuscript:2729 body words,146 abstract words,five figures plus one table;29 main pages and36 supplementary pages. All40 active LaTeX/figure/table dependencies and both PDFs match local SHA256. Focused visual QA and both LaTeX/BibTeX logs pass. No experiments or training resumed. Generated output deliveries are untracked; no experimental source or the existing untracked contact script was changed. Online sync receipt is in output/current/delivery-manifest.json.

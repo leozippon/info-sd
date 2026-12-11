@@ -1,0 +1,40 @@
+# Project Log 2026-11-24
+
+## Unified 65-arm cross-paradigm yardstick (`unified_yardstick_20261124`): 17/17 canonical artifacts sealed, 8/8 reproduction gates passed
+
+Executed and sealed the unified cross-paradigm yardstick campaign (`results/extensions/unified_yardstick_20261124/`, master index `unified_master_summary.json` sha256 `bf6e7a8269adcd532ee1706aec93b6adb679656ff4a7930f27ca888181fe1364`, and `PROVENANCE.md`), placing all **65 unique arms** (`62` single-sequence arms = `33` pre-registered `ROSTER` + `29` expanded single-sequence general PLMs, plus `3` multi-sequence MSA context arms `msa-transformer-100m`, `protgpt3-msa`, `dayhoff-3b-msa`) onto one consistent statistical ruler across R1–R6 while keeping all frozen 33-arm baselines, `src/capability/core/arms.py`, `manuscript/`, and `output/` untouched.
+
+### Software architecture delivered (`src/capability/unified/`, `scripts/capability/unified/`, `tests/unified/`)
+
+Implemented modular unified evaluation code and regression suites with `PYTHONDONTWRITEBYTECODE=1`, spawn-safe multiprocessing, `ruff check --no-cache` = 0 errors, and passing unit/parity tests across every workstream:
+
+- **Roster & master aggregation**: `roster.py`, `master_summary.py`, `__init__.py` (PEP-562 lazy exports), `build_unified_master_summary.py` (`3/3` tests in `test_unified_master_summary.py`).
+- **Result 1 (`ProteinGym`, 62 models)**: `r1_yardstick.py`, `run_r1_unified_yardstick.py` (`3/3` tests).
+- **Result 2 (Merged Experiment 2.1, `62/62 M` & `R`)**: `r2_experiment_2_1.py`, `run_r2_experiment_2_1.py`, `extract_missing_r2_readouts_h200.py` (`6/6` tests).
+- **Result 3 (`62/62` epistasis & `62/62` E01 contacts)**: `r3_yardstick.py`, `run_r3_unified_yardstick.py` (`5/5` tests); `contacts_yardstick.py`, `run_contacts_unified_62.py`, `extract_missing_e01_contacts_h200.py` (`6/6` tests).
+- **Result 4 (Memory, R4/R5/R6, Experiments 4.1–4.3)**: `memory_and_generation_yardstick.py`, `run_memory_r4_r5_unified_yardstick.py`; `r5_experiment_4_1.py`, `run_r5_experiment_4_1.py`, `run_exp4_1_h200_gen_and_fold.py` (`5/5` tests); `r6_experiment_4_2.py`, `run_r6_experiment_4_2.py`, `run_exp4_2_h200_phase_space.py` (`6/6` tests); `r6_experiment_4_3.py`, `run_r6_experiment_4_3.py`, `score_exp4_3_self_likelihoods_h200.py` (`4/4` tests).
+
+### Remote H200 extractions, folding, and CPU refits
+
+- **H200 GPU compute executed and released cleanly**:
+  - Extracted **37 missing R2 frozen-representation readout archives** (`35` MegaScale/Domainome `R` archives + `ESM3-1.4B` per-variant deltas) to achieve `62/62 M` and `62/62 R` coverage on both MegaScale and Human Domainome (plus `29/29` expanded `+R` bridge on R1 including `esm3-1.4b`).
+  - Extracted **38 missing E01 perturbation-propagation contact archives** to reach `62/62` single-sequence accounting (`46` full-alphabet, `14` thin-BPE, `2` declared refusals `protgpt2` and `progen3-3b`).
+  - Generated and `ESMFold2`-folded **4 `ProGen3` (`219M/339M/762M/1B`) pools plus `natural_fragments` and `markov_order4` controls** for Experiment 4.1 (`28,553` DIAMOND UniRef50 and `37,321` pinned Pfam-A `hmmscan` annotations cached by sequence SHA-256).
+  - Generated and `ESMFold2`-folded **800 new cells (`80,000` sequences)** across the 8 sealed E20 domains (`1E0L, 1F0M, 1IFY, 1V1C, 2K1B, 2LGW, 2LVN, 3DKM`) for Experiment 4.2, completing all `23/23` PLMs alongside cached Potts MCMC (`P`) and natural homologs (`H`).
+  - Scored **32 GPU native self-likelihood pools** (`8,705` sequences + 5-row E17 `<1e-5` parity gate) for Experiment 4.3, paired with `25,981` DIAMOND/Pfam annotations and the `~2,500`-sequence/arm objective-tuned companion.
+  - Cleanup verified: remote GPFS scratch deleted (`GPFS_EXISTS=NO`), disposable GPU allocation released (`0` active remote jobs or leftover GPU processes), and `0` pod/node strings persisted across code, logs, artifacts, or documentation.
+- **All 8/8 reproduction and parity gates passed**: `r1_proteingym_33arm_parity` (`5.86e-14`), `r2_megascale_101g_progen2_medium` (`4.74e-12`), `r2_megascale_79g_esmc6b_evo_parity` (`2.22e-16`), `r2_megascale_79g_full_nuisance_U_C` (`3.57e-14`), `r3_epistasis_progen2_small` (`2.78e-16`), `exp4_2_e20_confirmatory_20261014` (`0.00e+00`), `exp4_2_progen3_robustness_20261015` (`0.00e+00`), and `exp4_3_e17_column_span_protgpt2_zymctrl` (`3.05e-16`).
+
+### Headline scientific conclusions across the sealed 17/17 artifacts
+
+- **Result 1 (`ProteinGym`, 62 models)**: On `156` GEMME-nondegenerate clusters, `0/62` models resolve above `GEMME` zero-shot (`prime-690m 0.4900` vs `GEMME 0.4683`) and `0/62` resolve native-positive `+M` over `PEG_3col`, `PEG_16col`, `P+G`, `P+E+G`, `C0`, or `C0+E+G`; `prime-690m` leads all 5 functional categories (largest margin in stability `0.5781` and expression `0.4629`). Adding `R` (`29/29` expanded arms) resolves strongly positive (`esmc-6b +0.0974` over `PEG_3col`), `35/62` resolve forward on adversarial `T_bal_PEG`, and all three explicit statistics resolve reverse on `62/62` models (`T_bal_M`).
+- **Result 2 (Merged Experiment 2.1, `62/62` MegaScale & Domainome)**: Confirms the calibration-vs-transfer split under full nuisance controls (`+M` resolves `19/62` native calibrated on Domainome and `28/62` studentized on MegaScale `S2`, yet `0/62` native transfer on both; `+(M+R)` breaks through with `14/62` native transfer on both `C_full` panels and `42/62` / `23/62` over `C_evo`, led by `esmc-6b` cutting MegaScale transfer MSE `39.4%` to `0.4837`, `ρ = 0.7016`). Across 13 scaling ladders, `ESMC` and `ESM2` show ultra-scale `ZS M` inverted-U drops while frozen `R` scales monotonically.
+- **Result 3 (`62/62` epistasis & `62/62` E01 contacts)**: On `7,805` double-mutant cycles, `+M_cycle` resolves `0/62` MSE (`10/62` Spearman) while `+(M+R)_cycle` resolves `3/62` MSE (`esmc-6b +0.0199`) and `9/62` Spearman (`esmc-6b +0.1201 -> 0.3420`), exclusively bidirectional/diffusion (`0` causal; `56/62` reverse `U_C | R_cycle`). On E01 contacts (`46` full-alphabet), sequence-only `ESM3-1.4B` (`+0.2063` overall, `+0.2076` Shallow, `+0.0633` Shallow forward) leads all 62 models, `SaProt` is the sole monotonic family (`35M -> 1.3B +0.1620`), pure-sequence bidirectional ladders follow an inverted-U, causal models sit at `0/24`, and pure reverse couplings resolve simultaneously positive on `43–44/46` arms at every depth (`Deep − Shallow = +0.060` to `+0.067`).
+- **Result 4 (Experiments 4.1–4.3, R4, R6 & Memory)**:
+  - *Experiment 4.1 (`34` rows)*: The strict `<30% & H >= 3.0` gate exposes homopolymer collapse in both `DPLM|max_confidence` (`71.9%–77.1% -> 0.0%–0.1%`) and unconditional `ESM3-1.4B` (`H = 0.72` bits, `65.6% -> 0.8%`, `0.0%` at `H >= 3.2`), establishing `dplm-3b|uniform_random` as #1 genuine novel foldable generator (`31.5%` gated pool yield) ahead of `progen2-xlarge` (`22.8%`), `prollama` (`20.3%`), `dplm-150m/650m|uniform_random` (`20.0% / 19.0%`), and `dayhoff-170m` (`17.5%`).
+  - *Experiment 4.2 (`25` arms / `23` PLMs, `8` sealed domains)*: Universal scale- and paradigm-invariant unguided floor (`TM = 0.204–0.225` vs Potts `0.8939` and Natural `0.9055`); `Pr_strong(1.0)` raises whole-pool `TM` (`0.699–0.856`) strictly through WT sequence recovery (`<20%` feasibility `0.0%–2.4%`); and pairwise coupling guidance shows **`0/23` CI-positive gains** inside `<20%` WT identity (`C - Pr` and `C - Cx`).
+  - *Experiment 4.3 (`30` checkpoints / `33` pools + high-power companion)*: Universal `27/27` (`100%`) repetitiveness trap inside `<20% & H >= 3.0` (`31/31` adverse in `<20%` unfiltered), `5.8×` shrinkage of `top 25% ΔpTM` upon removing homologs (`+0.157 -> +0.027`), and `protgpt3-10b` memorization reversal (`+15.56` whole-pool → `-2.21` CI-adverse inside `<20% & H >= 3.0`).
+
+### Documentation synchronization
+
+Created `docs/unified-yardstick.md` as the single-source reference and synchronized `README.md`, `experiments/README.md`, all six `experiments/*/README.md` guides, `docs/summary.md`, and `docs/experiment-registry.md` with verified SHA-256 digests and zero pod/node identifiers.

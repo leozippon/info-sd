@@ -1,0 +1,9 @@
+# 2026-10-22
+
+## Fig. 1b phenotype-task structural illustrations
+
+Verified the final phenotype-extension cohorts for CALB activity (5A71_kcat and 5A71_kcatkm) and the 1BRS_A_D barnase–barstar binding reference. Rendered the corresponding experimental coordinates with the existing PyMOL 3.1 runtime on the CPU, with two threads per render and resource/elapsed-time records. No scoring, model fitting or inference was rerun.
+
+CALB uses 5A71 chain A, with the established Ser105/Asp187/His224 catalytic triad. Its complete deposited entity sequence matches the 317-residue assay reference; terminal Pro317 is not present in the coordinates and was not reconstructed. Binding uses the original 1BRS A:D complex, including the deposited C40A/C82A barstar background. The chain-reference sequences match the retained cohort; missing coordinates were not reconstructed and partner coordinates were not moved. The partner illustrates the binding endpoint; model scoring used only the mutated chain.
+
+Transparent images, source coordinates, cohort mappings, checksums, reproducible scripts and PyMOL scenes were delivered to the local manuscript/assets/phenotype-tasks directory and placed into the current Figma Fig. 1b working panel. Cellular fitness retains a task schematic because the retained source package contains counts/scores and metadata, not microscopy images. The formal manuscript PDF was not changed.
