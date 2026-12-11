@@ -222,17 +222,19 @@ print(sum(1 for spec in specs if not (out_dir / "runs" / f"{spec['run_id']}.json
 PY_COUNT
 }
 
-# release_own_leases <shard> <out_dir>: delete the leases on this worker's own shard, operator holds excepted. A shard
-# belongs to one task key and the supervisor resubmits a task only after the platform reports its previous job ended,
-# so at start every such lease was left by a dead copy of this worker (the platform's stop never reaches it with
-# SIGTERM); kept, it would make this worker skip its own partly trained runs for a whole pass. If a previous copy were
-# still alive it would become a second writer, which the operator's duplicate-claim watcher reports.
+# release_own_leases <shard> <out_dir>: delete the stale leases on this worker's own shard, operator holds excepted.
+# The platform's stop never reaches a worker with SIGTERM, so a dead copy of this worker leaves its leases behind;
+# kept, they would make this worker skip its own partly trained runs for a whole pass. Only a lease whose heartbeat is
+# older than LEASE_RELEASE_STALE_SEC is released: owners renew every 30 s, so a fresh lease has a live owner, which can
+# be another worker that claimed the run from its previous copy of a shard the operator has since re-dealt. A copy
+# that died moments before this start leaves a fresh lease, which the worker's own stale takeover handles later.
+LEASE_RELEASE_STALE_SEC=90
 release_own_leases() {
-  "${PYTHON_BIN}" - "$1" "$2" <<'PY_RELEASE' 2>&1 | sed "s/^/[$(date -Is)] [${TASK_KEY}] /" >> "${RUN_LOG}"
-import json, sys
+  "${PYTHON_BIN}" - "$1" "$2" "${LEASE_RELEASE_STALE_SEC}" <<'PY_RELEASE' 2>&1 | sed "s/^/[$(date -Is)] [${TASK_KEY}] /" >> "${RUN_LOG}"
+import json, sys, time
 from pathlib import Path
-shard, out = json.loads(Path(sys.argv[1]).read_text()), Path(sys.argv[2])
-released = []
+shard, out, stale_sec = json.loads(Path(sys.argv[1]).read_text()), Path(sys.argv[2]), float(sys.argv[3])
+released, live = [], []
 for item in shard.get("specs") or shard.get("runs") or []:
     rid = item["run_id"] if "run_id" in item else item["run_spec"]["run_id"]
     lease = out / "leases" / f"{rid}.lease.json"
@@ -242,9 +244,14 @@ for item in shard.get("specs") or shard.get("runs") or []:
         continue
     if str(doc.get("owner_token", "")).startswith("operator_hold") or float(doc.get("heartbeat_epoch_sec", 0)) >= 4102444800:
         continue
+    if time.time() - float(doc.get("heartbeat_epoch_sec", 0)) < stale_sec:
+        live.append(rid)
+        continue
     lease.unlink(missing_ok=True)
     released.append(rid)
-print(f"Released {len(released)} leases left on this worker's shard by a previous copy: {' '.join(released)}")
+print(f"Released {len(released)} stale leases left on this worker's shard by a previous copy: {' '.join(released)}")
+if live:
+    print(f"Kept {len(live)} leases with a heartbeat in the last {stale_sec:.0f} s (a live owner): {' '.join(live)}")
 PY_RELEASE
 }
 
