@@ -1,5 +1,5 @@
 {
-  "nnodes": 1,
+  "nnodes": 2,
   "gpus_per_node": 8,
   "master_port": 29500,
   "track": "track_a_zero_leakage",
