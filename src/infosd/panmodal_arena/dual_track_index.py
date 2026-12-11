@@ -976,8 +976,10 @@ def _sampling_components_by_tag(docs: Sequence[Mapping[str, Any]]) -> dict[str, 
 
 
 # Confidence kinds of a predicted chain, in precedence order; a chain's own stored pLDDT counts as `exact`. A sealed
-# confidence table stores 37-byte rows sorted by `seq_sha256`, with kind code `1 + position` in this tuple.
-STRUCTURE_CONFIDENCE_KINDS: tuple[str, ...] = ("exact", "cluster_average")
+# confidence table stores 37-byte rows sorted by `seq_sha256`, with kind code `1 + position` in this tuple:
+# `cluster_average_unreconciled` is a cluster average over a membership that does not add up to the release's own
+# member count. The kinds after `exact` can be dropped at index time (`drop_confidence_kinds`).
+STRUCTURE_CONFIDENCE_KINDS: tuple[str, ...] = ("exact", "cluster_average", "cluster_average_unreconciled")
 STRUCTURE_CONFIDENCE_COUNT_KINDS: tuple[str, ...] = (*STRUCTURE_CONFIDENCE_KINDS, "null")
 CONFIDENCE_TABLE_SCHEMA = "afdb50_confidence_table"
 CONFIDENCE_TABLE_DTYPE = np.dtype([("seq_sha256", "u1", (32,)), ("kind", "u1"), ("plddt", "<f4")])
@@ -1057,20 +1059,33 @@ def _structure_confidence_filter(
     min_plddt: float | None,
     null_confidence: str | None,
     table: StructureConfidenceTable | None = None,
+    drop_kinds: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Index-time pLDDT threshold for predicted chains, recorded in the index.
 
     Experimental chains carry no confidence and are never filtered. A threshold must state whether predicted chains
     with a null confidence are kept or dropped; without a threshold every chain is kept. A confidence table supplies
-    the value of chains of its source tags that store none of their own.
+    the value of chains of its source tags that store none of their own; chains whose value is of a kind in
+    `drop_kinds` (not `exact`) are dropped whatever the value.
     """
+    drop = sorted(set(drop_kinds))
+    if not set(drop) <= set(STRUCTURE_CONFIDENCE_KINDS[1:]):
+        raise ValueError(f"drop_confidence_kinds {drop} not among {STRUCTURE_CONFIDENCE_KINDS[1:]}")
     if min_plddt is None:
-        if null_confidence is not None or table is not None:
-            raise ValueError("null_confidence and a confidence table are only meaningful together with min_plddt")
-        return {"min_plddt": None, "null_confidence": "keep", "applies_to": "predicted"}
+        if null_confidence is not None or table is not None or drop:
+            raise ValueError(
+                "null_confidence, a confidence table and dropped confidence kinds are only meaningful together with "
+                "min_plddt"
+            )
+        return {"min_plddt": None, "null_confidence": "keep", "applies_to": "predicted", "dropped_confidence_kinds": []}
     if null_confidence not in ("keep", "drop"):
         raise ValueError(f"min_plddt={min_plddt} needs null_confidence='keep' or 'drop', got {null_confidence!r}")
-    out = {"min_plddt": float(min_plddt), "null_confidence": null_confidence, "applies_to": "predicted"}
+    out = {
+        "min_plddt": float(min_plddt),
+        "null_confidence": null_confidence,
+        "applies_to": "predicted",
+        "dropped_confidence_kinds": drop,
+    }
     if table is not None:
         out["confidence_table"] = dict(table.provenance)
     return out
@@ -1094,6 +1109,7 @@ def _confidence_table_gate(
         "n_chains": sum(n for rec in tot.values() for n in rec.values()),  # past the shields, before dedup
         "n_matched_exact": sum(tot["exact"].values()),  # a chain's own stored value counts as exact
         "n_matched_cluster_average": sum(tot["cluster_average"].values()),
+        "n_matched_cluster_average_unreconciled": sum(tot["cluster_average_unreconciled"].values()),
         "n_unmatched": sum(tot["null"].values()),
         "n_kept_at_threshold": sum(rec["kept"] for rec in tot.values()),
         "n_active_after_dedup": sum(int(e["n_chains_active"]) for e in s3d_entries if e["source_tag"] in table.source_tags),
@@ -1102,7 +1118,7 @@ def _confidence_table_gate(
     }
     line = json.dumps(report, sort_keys=True)
     print(f"structure confidence table coverage: {line}", flush=True)
-    matched = report["n_matched_exact"] + report["n_matched_cluster_average"]
+    matched = report["n_chains"] - report["n_unmatched"]
     if not report["n_chains"] or matched < min_matched_fraction * report["n_chains"] or (
         report["n_active_after_dedup"] < min_active_chains
     ):
@@ -1229,6 +1245,8 @@ def _index_struct3d_shards_stream(
             if conf_filter["min_plddt"] is not None:
                 below = ~conf_null & (plddt < float(conf_filter["min_plddt"]))
                 conf_bad = below | conf_null if conf_filter["null_confidence"] == "drop" else below
+                dropped_codes = [STRUCTURE_CONFIDENCE_KINDS.index(k) for k in conf_filter["dropped_confidence_kinds"]]
+                conf_bad |= np.isin(conf_code, dropped_codes)
                 pre[conf_bad & (pre == 0)] = 2
             screened = pre != 1
             conf_counts: dict[str, dict[str, int]] = {
@@ -1613,6 +1631,7 @@ def build_track_a_zero_leakage_index(
     shard_rel_paths: Sequence[str] | None = None,
     confidence_table: Path | str | None = None,
     confidence_table_source_tags: Sequence[str] = (),
+    drop_confidence_kinds: Sequence[str] = (),
     confidence_gate_min_matched_fraction: float = 0.5,
     confidence_gate_min_active_chains: int = 2_000_000,
 ) -> dict[str, Any]:
@@ -1634,7 +1653,7 @@ def build_track_a_zero_leakage_index(
         if confidence_table is not None
         else None
     )
-    conf_filter = _structure_confidence_filter(min_plddt, null_confidence, conf_table)
+    conf_filter = _structure_confidence_filter(min_plddt, null_confidence, conf_table, drop_confidence_kinds)
     conf_counts_by_tag: dict[str, dict[str, dict[str, int]]] = {}
     lineage = load_shield_lineage(Path(shield_dir)) if shield_dir is not None else None
     receipts_root = Path(delta_receipts_root) if delta_receipts_root is not None else root / SHIELD_DELTA_RECEIPTS_DIRNAME
@@ -1758,6 +1777,7 @@ def build_track_b_open_comparable_index(
     shard_rel_paths: Sequence[str] | None = None,
     confidence_table: Path | str | None = None,
     confidence_table_source_tags: Sequence[str] = (),
+    drop_confidence_kinds: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Build Track B (`track_b_open_comparable`) zero-copy union index (`Track A base + open complement`).
 
@@ -1782,7 +1802,7 @@ def build_track_b_open_comparable_index(
         if confidence_table is not None
         else None
     )
-    conf_filter = _structure_confidence_filter(min_plddt, null_confidence, conf_table)
+    conf_filter = _structure_confidence_filter(min_plddt, null_confidence, conf_table, drop_confidence_kinds)
     conf_counts_by_tag: dict[str, dict[str, dict[str, int]]] = {}
     lineage = load_shield_lineage(Path(shield_dir)) if shield_dir is not None else None
     cert = _new_shield_certification(lineage)

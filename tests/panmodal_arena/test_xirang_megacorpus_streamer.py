@@ -1316,7 +1316,9 @@ def test_heavy_staging_fails_fast_on_unstreamable_data_small_budgets_and_dev_box
              "--mem-gib", "1", "--scratch-gib", "1", "quarantine", "--reason", "r"]))
 
 
-def test_afdb50_confidence_table_joins_cluster_confidence_by_sequence_hash(staging_hub: Path, tmp_path: Path) -> None:
+def test_afdb50_confidence_table_joins_cluster_confidence_by_sequence_hash(
+    staging_hub: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import json
 
     from scripts.panmodal_arena.xirang import megacorpus_ingest_orchestrator as orch
@@ -1339,11 +1341,12 @@ def test_afdb50_confidence_table_joins_cluster_confidence_by_sequence_hash(stagi
             with tarfile.open(stage / "afdb50_slice_001.tar", "w") as tf:
                 for f in sorted(d.iterdir()):
                     tf.add(f, arcname=f.name)
-    # file 2: two non-singleton clusters; file 5 flags: 1 representative, 2 structural member, 3 sequence member
-    # (not an AFDB50 entry), 4 an entry nMem does not count (it must not get the cluster average)
+    # file 2: two non-singleton clusters; file 5 flags as in AFDB-cluster v6: 1 the representative and the structural
+    # members (nMem counts both), 2 a sequence member (not an AFDB50 entry), 3 an entry nMem does not count (it must
+    # not get the cluster average)
     reps = "P00001\t0\t2\t60\t60\t90.0\t80.0\t9606\nP00005\t0\t3\t60\t60\t65.0\t72.0\t9606\n"
-    members = [("P00001", "P00001", 1), ("P00001", "P00002", 2), ("P00001", "A0A131MBU3-12", 3), ("P00001", "F00004", 4),
-               ("P00005", "P00005", 1), ("P00005", "P00006", 2), ("P00005", "P00007", 2), ("P00008", "P00008", 1)]
+    members = [("P00001", "P00001", 1), ("P00001", "P00002", 1), ("P00001", "A0A131MBU3-12", 2), ("P00001", "F00004", 3),
+               ("P00005", "P00005", 1), ("P00005", "P00006", 1), ("P00005", "P00007", 1), ("P00008", "P00008", 1)]
 
     def _write_inputs(rows: list[tuple[str, str, int]], reps: str = reps) -> None:
         (root / "_staging/reps.tsv.gz").write_bytes(gzip.compress(reps.encode()))
@@ -1373,25 +1376,79 @@ def test_afdb50_confidence_table_joins_cluster_confidence_by_sequence_hash(stagi
     assert man["table"]["sha256"] == hashlib.sha256((root / "_staging/conf/afdb50_confidence.bin").read_bytes()).hexdigest()
     assert (root / "_staging/conf/afdb50_confidence_manifest.json.sha256").read_text().split()[0] == hashlib.sha256(
         man_p.read_bytes()).hexdigest()
-    assert (man["n_rows"], man["rows_per_kind"], man["coverage"]) == (3, {"exact": 2, "cluster_average": 1}, 5 / 8)
-    assert man["afdb50_entries"] == {"n": 8, "exact": 2, "cluster_average": 3, "none": 3, "not_in_members_file": 1,
-                                     "accession_listed_several_times": 0, "without_header": 0}
-    assert (man["cluster_flags"]["representative"], man["cluster_flags"]["member"]) == (1, [2])
+    assert (man["n_rows"], man["rows_per_kind"], man["coverage"]) == (
+        3, {"exact": 2, "cluster_average": 1, "cluster_average_unreconciled": 0}, 5 / 8)
+    assert man["afdb50_entries"] == {"n": 8, "exact": 2, "cluster_average": 3, "cluster_average_unreconciled": 0,
+                                     "none": 3, "not_in_members_file": 1, "accession_listed_several_times": 0,
+                                     "in_cluster_without_one_representative_row": 0, "without_header": 0}
+    assert ({k: man["cluster_flags"][k] for k in ("representative", "member", "nmem_counts_representative")}
+            == {"representative": 1, "member": [1], "nmem_counts_representative": True})
     with pytest.raises(RuntimeError, match="already built"):
         _build("_staging/conf")
 
     # an accession listed twice (two AFDB entries under it, in two clusters that both count it) gets no confidence
-    _write_inputs(members + [("P00001", "P00010", 2), ("P00005", "P00010", 2)],
+    _write_inputs(members + [("P00001", "P00010", 1), ("P00005", "P00010", 1)],
                   "P00001\t0\t3\t60\t60\t90.0\t80.0\t9606\nP00005\t0\t4\t60\t60\t65.0\t72.0\t9606\n")
     _build("_staging/conf_twice")
     man = json.loads((root / "_staging/conf_twice/afdb50_confidence_manifest.json").read_text())
     assert (man["afdb50_entries"]["accession_listed_several_times"], man["afdb50_entries"]["cluster_average"]) == (1, 3)
-    assert (man["cluster_flags"]["member"], man["cluster_flags"]["members_file_extra_rows"]) == ([2], 1)
+    assert (man["cluster_flags"]["member"], man["cluster_flags"]["members_file_extra_rows"]) == ([1], 1)
+
+    # members of a cluster whose listed members differ from nMem get the distinct kind cluster_average_unreconciled
+    # (its representative stays exact) while one set of flags reproduces nMem for most clusters; otherwise the coding
+    # is not identified and the release is refused
+    third = members + [("Q00001", "Q00001", 1), ("Q00001", "Q00002", 1), ("Q00001", "Q00003", 1)]
+    reps3 = "P00001\t0\t2\t60\t60\t90.0\t80.0\t9606\nP00005\t0\t4\t60\t60\t65.0\t72.0\t9606\n"
+    _write_inputs(third, reps3 + "Q00001\t0\t3\t60\t60\t80.0\t70.0\t9606\n")
+    _build("_staging/conf_nmem")
+    man = json.loads((root / "_staging/conf_nmem/afdb50_confidence_manifest.json").read_text())
+    table = np.fromfile(root / "_staging/conf_nmem/afdb50_confidence.bin", dtype=orch.CONFIDENCE_TABLE_DTYPE)
+    assert {bytes(r["seq_sha256"]): (int(r["kind"]), float(r["plddt"])) for r in table} == {  # B: reconciled wins
+        seq_sha256_bytes32(seq["A"]): (1, 90.0), seq_sha256_bytes32(seq["B"]): (2, 80.0),
+        seq_sha256_bytes32(seq["C"]): (1, 65.0)}
+    assert (man["coverage"], man["afdb50_entries"]["cluster_average"],
+            man["afdb50_entries"]["cluster_average_unreconciled"]) == (5 / 8, 1, 2)
+    assert (man["cluster_flags"]["nmem_mismatched_clusters"],
+            man["cluster_flags"]["nmem_mismatched_clusters_listing_more"]) == (1, 0)
+    _write_inputs(third, reps3 + "Q00001\t0\t4\t60\t60\t80.0\t70.0\t9606\n")
+    with pytest.raises(RuntimeError, match="not one set for most"):
+        _build("_staging/conf_nmem_refused")
 
     # a release whose representatives' own rows carry two flags is refused rather than guessed
     _write_inputs([(r, e, 2 if e == "P00005" else f) for r, e, f in members])
     with pytest.raises(RuntimeError, match=r"own rows carry cluFlag \[1, 2\]"):
         _build("_staging/conf_other")
+
+    # a representative file 5 does not list under its own cluster leaves that cluster without confidence (its
+    # representative and members alike), counted; beyond the allowed share of representatives the release is refused
+    # (a third, clean cluster of non-AFDB50 entries keeps the flag coding identifiable without P00005's cluster)
+    no_own_row = [m for m in members if m[:2] != ("P00005", "P00005")] + [
+        ("Q00001", "Q00001", 1), ("Q00001", "Q00002", 1), ("Q00001", "Q00003", 1)]
+    _write_inputs(no_own_row, reps + "Q00001\t0\t3\t60\t60\t80.0\t70.0\t9606\n")
+    with pytest.raises(RuntimeError, match="1 of 3 representatives .* lack exactly one own row"):
+        _build("_staging/conf_refused")
+    monkeypatch.setattr(orch, "MAX_ANOMALOUS_REPRESENTATIVE_FRACTION", 0.5)
+    _build("_staging/conf_anomalous")
+    man = json.loads((root / "_staging/conf_anomalous/afdb50_confidence_manifest.json").read_text())
+    table = np.fromfile(root / "_staging/conf_anomalous/afdb50_confidence.bin", dtype=orch.CONFIDENCE_TABLE_DTYPE)
+    assert {bytes(r["seq_sha256"]): int(r["kind"]) for r in table} == {
+        seq_sha256_bytes32(seq["A"]): 1, seq_sha256_bytes32(seq["B"]): 2}  # B through P00002, not P00006
+    assert (man["afdb50_entries"]["in_cluster_without_one_representative_row"],
+            man["cluster_flags"]["representatives_without_one_own_row"]) == (3, 1)
+
+    # the check-only step runs the same join on staged accessions and reports what the build reported
+    acc = np.array([a.encode() for a, _ in entries], dtype="S16")
+    acc.tofile(root / "_staging/afdb50_accessions.s16")
+    d = tmp_path / "check_scratch"
+    d.mkdir()
+    args = orch.build_parser().parse_args(
+        ["check-afdb50-confidence-join", "--scratch-dir", str(d), "--mem-gib", "4", "--scratch-gib", "1",
+         "--accessions-rel", "_staging/afdb50_accessions.s16", "--reps-tsv", "_staging/reps.tsv.gz",
+         "--members-tsv", "_staging/members.tsv.gz", "--output-rel", "_staging/conf_check"])
+    args.func(args)
+    check = json.loads((root / "_staging/conf_check/afdb50_confidence_join_check.json").read_text())
+    assert (check["coverage"], check["cluster_flags"]) == (man["coverage"], man["cluster_flags"])
+    assert check["afdb50_entries"] == {k: v for k, v in man["afdb50_entries"].items() if k != "without_header"}
 
 
 def test_final_shard_list_takes_only_the_final_run_of_done_tasks_and_allowed_legacy_tags(tmp_path: Path) -> None:

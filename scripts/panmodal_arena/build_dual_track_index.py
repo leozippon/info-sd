@@ -269,6 +269,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="With --min-plddt (required there): keep or drop predicted 3D chains whose confidence is null.",
     )
+    p.add_argument(
+        "--drop-confidence-kinds",
+        default="",
+        help="With --min-plddt: comma-separated confidence kinds (cluster_average, cluster_average_unreconciled) "
+        "whose predicted 3D chains are dropped whatever their value.",
+    )
 
     # WSD 70%-80% plateau bifurcation plan options
     p.add_argument("--skip-bifurcation-plan", action="store_true")
@@ -332,6 +338,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             shard_rel_paths=shard_list,
             confidence_table=args.structure_confidence_table,
             confidence_table_source_tags=[t for t in args.confidence_table_source_tags.split(",") if t.strip()],
+            drop_confidence_kinds=[k.strip() for k in args.drop_confidence_kinds.split(",") if k.strip()],
             confidence_gate_min_matched_fraction=args.confidence_gate_min_matched_fraction,
             confidence_gate_min_active_chains=args.confidence_gate_min_active_chains,
         )
@@ -378,6 +385,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             shard_rel_paths=shard_list,
             confidence_table=args.structure_confidence_table,
             confidence_table_source_tags=[t for t in args.confidence_table_source_tags.split(",") if t.strip()],
+            drop_confidence_kinds=[k.strip() for k in args.drop_confidence_kinds.split(",") if k.strip()],
         )
         tb_fam_counts = count_index_distinct_annotated_families(
             tb_doc,

@@ -1286,12 +1286,14 @@ def test_structure_confidence_is_null_for_experimental_chains_and_filtered_only_
 
     # A sealed sequence-keyed table supplies the confidence of chains of its source tags that store none: a chain's
     # own value wins, other tags are untouched, and too little coverage stops the build before the index is written
-    own60, dup, avg, miss, esm = (_cand(r, v) for r, v in [("T60", 60.0), ("TD", nan), ("TA", nan), ("TM", nan), ("E", nan)])
-    _write("pred_tab", [own60, dup, avg, miss], tag="afdb50", provenance=None)
+    own60, dup, avg, unrec, miss, esm = (
+        _cand(r, v) for r, v in [("T60", 60.0), ("TD", nan), ("TA", nan), ("TU", nan), ("TM", nan), ("E", nan)]
+    )
+    _write("pred_tab", [own60, dup, avg, unrec, miss], tag="afdb50", provenance=None)
     _write("esm", [esm], tag="esmatlas", provenance=None)
     # rows as the table builder writes them: one per sequence (exact beats cluster_average, minimum within a kind)
-    rows = np.zeros(4, dtype=CONFIDENCE_TABLE_DTYPE)
-    for i, ((c, _), k, v) in enumerate([(own60, 2, 99.0), (dup, 1, 68.0), (avg, 2, 75.0), (esm, 1, 99.0)]):
+    rows = np.zeros(5, dtype=CONFIDENCE_TABLE_DTYPE)
+    for i, ((c, _), k, v) in enumerate([(own60, 2, 99.0), (dup, 1, 68.0), (avg, 2, 75.0), (unrec, 3, 80.0), (esm, 1, 99.0)]):
         rows[i] = (np.frombuffer(c.seq_sha256_b32, dtype=np.uint8), k, v)
     rows = rows[sorted(range(rows.size), key=lambda i: bytes(rows["seq_sha256"][i]))]
     rows.tofile(tmp_path / "afdb50_confidence.bin")
@@ -1301,7 +1303,7 @@ def test_structure_confidence_is_null_for_experimental_chains_and_filtered_only_
         {
             "schema": CONFIDENCE_TABLE_SCHEMA,
             "table": {"file": "afdb50_confidence.bin", "sha256": sha256_file(tmp_path / "afdb50_confidence.bin")},
-            "kinds": {"1": "exact", "2": "cluster_average"},
+            "kinds": {"1": "exact", "2": "cluster_average", "3": "cluster_average_unreconciled"},
         },
     )
     gated = {
@@ -1310,21 +1312,34 @@ def test_structure_confidence_is_null_for_experimental_chains_and_filtered_only_
         "confidence_table": table,
         "confidence_table_source_tags": ["afdb50"],
     }
-    with pytest.raises(RuntimeError, match="confidence gate failed, index not sealed"):  # 5 of 7 matched
+    with pytest.raises(RuntimeError, match="confidence gate failed, index not sealed"):  # 6 of 8 matched
         build_track_a_zero_leakage_index(root, verify_binary_sha256=False, confidence_gate_min_matched_fraction=0.8, **gated)
     doc = build_track_a_zero_leakage_index(
         root, verify_binary_sha256=False, confidence_gate_min_active_chains=2, **gated
     )
-    assert doc["structure_confidence_filter"]["confidence_table_gate"]["n_matched_cluster_average"] == 1
-    assert doc["by_source_tag"]["structures_3d"]["afdb50"]["n_chains_active"] == 2  # P90 (own), TA (average 75)
+    gate = doc["structure_confidence_filter"]["confidence_table_gate"]
+    assert (gate["n_matched_cluster_average"], gate["n_matched_cluster_average_unreconciled"]) == (1, 1)
+    assert doc["by_source_tag"]["structures_3d"]["afdb50"]["n_chains_active"] == 3  # P90 (own), TA (75), TU (80)
     conf = doc["structure_confidence_filter"]
     assert conf["chains_by_kind_by_source_tag"]["afdb50"] == {
         "exact": {"kept": 1, "dropped": 3},
         "cluster_average": {"kept": 1, "dropped": 0},
+        "cluster_average_unreconciled": {"kept": 1, "dropped": 0},
         "null": {"kept": 0, "dropped": 2},
     }
+    # the strict corpus drops a confidence kind at index time, whatever the value, and records it
+    strict = build_track_a_zero_leakage_index(
+        root, verify_binary_sha256=False, confidence_gate_min_active_chains=2,
+        drop_confidence_kinds=["cluster_average_unreconciled"], **gated,
+    )
+    s_conf = strict["structure_confidence_filter"]
+    assert s_conf["dropped_confidence_kinds"] == ["cluster_average_unreconciled"]
+    assert s_conf["chains_by_kind_by_source_tag"]["afdb50"]["cluster_average_unreconciled"] == {"kept": 0, "dropped": 1}
+    assert strict["by_source_tag"]["structures_3d"]["afdb50"]["n_chains_active"] == 2
+    with pytest.raises(ValueError, match="not among"):
+        build_track_a_zero_leakage_index(root, verify_binary_sha256=False, drop_confidence_kinds=["exact"], **gated)
     assert conf["chains_by_kind_by_source_tag"]["esmatlas"]["null"] == {"kept": 0, "dropped": 1}  # shard emptied
-    assert conf["confidence_table"]["manifest_sha256"] == digest and conf["confidence_table"]["n_rows"] == 4
+    assert conf["confidence_table"]["manifest_sha256"] == digest and conf["confidence_table"]["n_rows"] == 5
     assert conf["chains_by_kind"]["null"] == {"kept": 0, "dropped": 3}
     with pytest.raises(ValueError, match="only meaningful together with min_plddt"):
         build_track_a_zero_leakage_index(
