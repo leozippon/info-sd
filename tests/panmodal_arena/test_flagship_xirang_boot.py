@@ -23,6 +23,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.panmodal_arena.xirang import boot_flagship  # noqa: E402
 from scripts.panmodal_arena.xirang import check_index_family_declaration as decl_check  # noqa: E402
+from scripts.panmodal_arena.xirang import launch_flagship_job  # noqa: E402
 from scripts.panmodal_arena.xirang import stage_epoch_shards as stager  # noqa: E402
 from src.infosd.panmodal_arena.epoch_shard_plan import EPOCH_BOUNDARY_FILENAME, EPOCH_BOUNDARY_SCHEMA  # noqa: E402
 from src.infosd.panmodal_arena.megacorpus import SequenceMegacorpusShard  # noqa: E402
@@ -287,6 +288,51 @@ def test_the_family_declaration_check_finds_before_boot_what_the_dataset_would_r
     )
     assert bare == []
     assert any("no declaration recorded" in line for line in layer1_bare)
+
+
+def test_the_capacity_ladder_specs_differ_only_in_scale() -> None:
+    """The three rungs are a controlled comparison, so nothing but the size may differ between them.
+
+    The ladder exists to measure whether marginal reusable gain turns over with capacity. Any second
+    difference between rungs -- index, objective, schedule, evaluation cadence, seed, sharding -- is
+    indistinguishable in the result from the capacity effect being looked for, so the rungs are pinned
+    against each other here rather than trusted to stay in step by hand.
+    """
+    root = Path(__file__).resolve().parents[2] / "scripts" / "panmodal_arena" / "xirang"
+    specs = {
+        name: json.loads((root / f"capacity_ladder_{name}_launch_spec.json").read_text(encoding="utf-8"))
+        for name in ("half", "unit", "double")
+    }
+    tiers = {"half": "500m_iso_active", "unit": "1000m_iso_active", "double": "2000m_iso_active"}
+
+    for name, spec in specs.items():
+        args = spec["trainer_args"]
+        assert args[args.index("--scale-tier") + 1] == tiers[name]
+        assert args[args.index("--run-id") + 1] == f"capacity_ladder_{name}"
+        assert spec["run_dir"] == f"s3_5_panmodal_flagship/capacity_ladder/{name}"
+        # Resident throughout: no rotation, so no epoch boundary can fall differently between rungs.
+        assert all(v is None for v in spec["epoch_plan"]["staged_tokens"].values())
+        assert all(v is None for v in spec["epoch_plan"]["sequence_token_budgets"].values())
+
+    # Everything else is identical, compared as whole objects rather than field by field so that a key
+    # added to one spec and not the others fails here instead of being discovered in the readouts.
+    def without_scale(spec: dict) -> dict:
+        rest = {k: v for k, v in spec.items() if k not in ("run_dir", "trainer_args")}
+        args = list(spec["trainer_args"])
+        for flag in ("--scale-tier", "--run-id"):
+            i = args.index(flag)
+            del args[i : i + 2]
+        rest["trainer_args"] = args
+        return rest
+
+    stripped = [without_scale(s) for s in specs.values()]
+    assert stripped[0] == stripped[1] == stripped[2]
+
+    # The sharding flags are unresolved, and the launcher refuses a spec that still carries a placeholder,
+    # so none of these can reach the queue until the sharded path exists and is named.
+    for spec in specs.values():
+        with pytest.raises(SystemExit, match="placeholders"):
+            launch_flagship_job.validate_spec(spec)
 
 
 def test_a_component_label_that_contradicts_the_family_rule_is_refused() -> None:
