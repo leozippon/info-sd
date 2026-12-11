@@ -41,7 +41,8 @@ build/
 !/results/corpus_family_composition/curated_family_availability.json
 !/results/corpus_family_composition/curated_family_availability.json.sha256
 
-# Untracked internal docs (only foundational-plm-theory.md and downstream-plm-design.md are tracked)
+# Untracked internal docs; the exceptions below are the documents that must travel with the code
 /docs/*
 !/docs/foundational-plm-theory.md
 !/docs/downstream-plm-design.md
+!/docs/ANALYSIS_CONVENTIONS.md

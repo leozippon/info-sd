@@ -1,6 +1,6 @@
-"""Prospective Blind-Validation Suite for InfoSD Demand Scaling & Cross-Supply Reciprocity.
+"""Prospective Blind-Validation Suite for InfoSD Demand Scaling & Supply Data Collapse.
 
-Implements two pre-registered prospective blind-prediction experiments:
+Implements a pre-registered blind-prediction experiment (1) and a direct measurement (2):
   1. Demand Diversity Matrix — fixed D (64,000,000 deduplicated AA residues, 14 epochs), superfamily
      diversity M x capacity P with Config A:
        - Calibration phase: M in {512, 1024, 2048} over the capacity tiers of the queued design.
@@ -12,15 +12,22 @@ Implements two pre-registered prospective blind-prediction experiments:
          log-linear in M) with seed-bootstrap prediction intervals; and the verbatim decision rule.
        - Blind phase: M in {4096, 8192}; queues are built only from a frozen file committed in Git HEAD
          and workers verify the shipped frozen file against the queue's SHA-256 (no Git needed).
-  2. Cross-Supply Reciprocity — fixed natural corpus at a calibration M, varying per-parameter supply:
-       - Config A (config_a_dense_attnres_mlm15), Config B (config_b_engram2x_mlm15), Config C
-         (config_c_bpe4096_mlm40 / config_c_bpe4096_mlm15), all read out with the same deterministic
-         15% single-residue AA20 masks.
-       - c_j is measured on a frozen pure-random AA20 pool, c_j(E) = D_rand [H_ref - L_train(E)]_+ / P_total,
-         with H_ref the lowest held-out loss of any non-memorizing predictor (unigram cross-entropy or
-         temperature-calibrated held-out loss over all configs and epochs) and a convergence rule for c_infty.
-       - Freeze: P_hat_theta,j = (c_A / c_j) P_theta,A from Exp-1 Config A calibration cells, against the
-         parameter-count-only null, before Configs B and C touch natural data.
+       - Common-core holdout (supplementary, outside the registered evaluation): the final weights of a run
+         are also scored on the unseen-homolog split of M = 512, whose superfamilies every tier contains,
+         so that curves of different M are compared on one test set.
+  2. Supply Data Collapse — fixed natural corpus (M = 1024), two training configurations on one corpus:
+       - Config A (config_a_dense_attnres_mlm15, the reference) and Config B (config_b_engram2x_mlm15), each
+         built by one constructor for natural and random data.
+       - c_j(E) = D_rand [H_ref - L_train,j(E)]_+ / P_total,j is measured by memorizing a frozen pure-random
+         AA20 pool at one scale and epoch budget, with each configuration's own training objective read out
+         in eval mode and the common non-memorizing reference H_ref.
+       - Measurement, with no freeze and no gate: Config B's natural-data runs copy Config A's tiers, seeds
+         and training template and run alongside the calibrations. The zero-parameter prediction is the
+         horizontal log-shift delta_pred = ln[c_B(E) / c_A(E)] between the two reusable-gain curves over
+         ln P_total, against the parameter-count-only null delta = 0; the evaluation reports delta_pred
+         with its drift over the last octave of epochs, the measured shift delta_hat with its interval
+         (parametric bootstrap from the seed noise pooled along each curve), and which of the two the
+         interval covers, from whatever epochs and receipts exist.
 """
 from __future__ import annotations
 
@@ -147,20 +154,11 @@ ACCEPTED_FROZEN_DEMAND_SCHEMAS: frozenset[str] = frozenset(
 DEMAND_BLIND_RECEIPT_SCHEMA: str = "infosd_demand_blind_validation_receipt"
 
 RANDOM_SUPPLY_CALIBRATION_SCHEMA: str = "infosd_random_supply_calibration"
-LEGACY_RANDOM_SUPPLY_CALIBRATION_SCHEMA: str = "infosd_pure_random_supply_calibration"
-ACCEPTED_RANDOM_SUPPLY_SCHEMAS: frozenset[str] = frozenset(
-    {
-        RANDOM_SUPPLY_CALIBRATION_SCHEMA,
-        LEGACY_RANDOM_SUPPLY_CALIBRATION_SCHEMA,
-        "infosd_exp2_random_supply_calibration",
-    }
-)
 
-FROZEN_SUPPLY_PREDICTION_SCHEMA: str = "infosd_frozen_supply_predictions"
-ACCEPTED_FROZEN_SUPPLY_SCHEMAS: frozenset[str] = frozenset(
-    {FROZEN_SUPPLY_PREDICTION_SCHEMA, "infosd_exp2_frozen_supply_predictions"}
-)
 SUPPLY_COLLAPSE_RECEIPT_SCHEMA: str = "infosd_supply_collapse_validation_receipt"
+COMMON_CORE_HOLDOUT_RECEIPT_SCHEMA: str = "infosd_common_core_holdout_receipt"
+COMMON_CORE_ANALYSIS_SCHEMA: str = "infosd_common_core_holdout_analysis"
+COMMON_CORE_HOLDOUT_DIRNAME: str = "common_core_holdout"
 DEMAND_FREEZE_DIAGNOSTIC_SCHEMA: str = "infosd_demand_freeze_diagnostic"
 
 # Frozen files written by this protocol carry this tag; files from the superseded Hill-fit freeze do not.
@@ -169,7 +167,6 @@ FROZEN_PROTOCOL: str = "isotonic_threshold_capacity"
 # Repository root of the executing code bundle (works with or without `.git`, on every cluster).
 CODE_ROOT: Path = Path(__file__).resolve().parents[3]
 FROZEN_DEMAND_REL_PATH: str = "configs/prospective_validation/frozen_demand_predictions.json"
-FROZEN_SUPPLY_REL_PATH: str = "configs/prospective_validation/frozen_supply_predictions.json"
 PUBLISHED_SIZING_REL_PATH: str = (
     "results/flagship_sizing_and_pretraining/pure_sequence_flagship/s3_4_calibration_and_sizing.json"
 )
@@ -190,9 +187,6 @@ MIN_VALID_BOOTSTRAP_FRACTION: float = 0.95
 # Pre-registered decision thresholds (the Exp-1 refutation slope ceiling is half the slope implied by the
 # published prior and is computed into each frozen file, never hard-coded)
 DECISION_LOG_ERROR_TOLERANCE: float = math.log(1.5)
-SUPPLY_RATIO_SCALE_TOLERANCE: float = 0.25
-SUPPLY_CONVERGENCE_TAIL_FRACTION: float = 0.25
-SUPPLY_CONVERGENCE_REL_TOL: float = 0.05
 HELDOUT_RANDOM_SEED_OFFSET: int = 1_000_003
 DROPOUT_SEED_OFFSET: int = 2_000_003
 
@@ -202,6 +196,7 @@ SUPPLY_REFERENCE_PROTOCOL: str = "min_unigram_or_calibrated_heldout"
 SUPPLY_TRAJECTORY_FIELDS: tuple[str, ...] = (
     "epoch",
     "L_train",
+    "L_objective_epoch_mean",
     "L_heldout_raw",
     "L_heldout_cal",
     "T_heldout",
@@ -250,6 +245,17 @@ DESIGN_GLOBAL_FIELDS: tuple[str, ...] = (
 DEMAND_CALIBRATION_M_TIERS: tuple[int, ...] = (512, 1024, 2048)
 DEMAND_BLIND_M_TIERS: tuple[int, ...] = (4096, 8192)
 DEMAND_ALL_M_TIERS: tuple[int, ...] = (512, 1024, 2048, 4096, 8192)
+# Common-core holdout: the unseen-homolog split of the smallest tier, and the readout metrics compared on it
+COMMON_CORE_M: int = min(DEMAND_CALIBRATION_M_TIERS)
+COMMON_CORE_METRICS: tuple[str, ...] = (
+    "T_F_star",
+    "L_F_cal",
+    "L_H",
+    "L_H_cal",
+    "L_T_cal",
+    "delta_h_shared_cal",
+    "delta_h_family",
+)
 
 PROSPECTIVE_CAPACITY_TIERS: tuple[str, ...] = ("8m", "20m", "50m", "125m", "300m")
 DEFAULT_MULTI_SEED_TIERS: tuple[str, ...] = ("20m", "50m", "125m")
@@ -291,12 +297,33 @@ ALL_PROSPECTIVE_CONFIG_IDS: tuple[str, ...] = (
     CONFIG_C_MLM15_ID,
 )
 
+# Supply test (reference Config A against Config B on one corpus). Random-data calibration: one scale, a
+# pool of 0.8 tokens per parameter and a fixed epoch budget.
+SUPPLY_CONFIG_IDS: tuple[str, str] = (CONFIG_A_ID, CONFIG_B_ID)
+SUPPLY_REFERENCE_M: int = 1024
+SUPPLY_CALIBRATION_SCALE_ID: str = "8m"
+SUPPLY_CALIBRATION_EPOCHS: int = 8000
+SUPPLY_POOL_TOKENS_PER_PARAM: float = 0.80
+SUPPLY_LR_SCHEDULE: str = "wsd"
+# Horizontal log-shift statistic: degree of the polynomial in ln P shared by the two curves, and the candidate
+# shifts (search range, grid, local refinement, and the minimum number of tiers whose shifted abscissa must lie
+# inside the reference curve's range).
+SUPPLY_SHIFT_CURVE_DEGREE: int = 3
+SUPPLY_SHIFT_SEARCH_LOG_RANGE: float = math.log(8.0)
+SUPPLY_SHIFT_GRID_STEP: float = 1.0e-2
+SUPPLY_SHIFT_REFINEMENT_STEP: float = 1.0e-4
+SUPPLY_SHIFT_MIN_TIERS: int = 5
+
 EXPERIMENT_DEMAND_MATRIX: str = "demand_diversity_matrix"
 EXPERIMENT_SUPPLY_COLLAPSE: str = "supply_data_collapse"
+# Single-pass runs of `prequential_demand_probe`: their own worker, no frozen file, no verdict
+EXPERIMENT_PREQUENTIAL_PROBE: str = "prequential_demand_probe"
 
 PHASE_CALIBRATION: str = "calibration"
 PHASE_BLIND: str = "blind"
-CANONICAL_PHASES: tuple[str, str] = (PHASE_CALIBRATION, PHASE_BLIND)
+# Open natural-data runs of the supply-collapse test: no frozen file and no blind gate
+PHASE_MEASUREMENT: str = "measurement"
+CANONICAL_PHASES: tuple[str, ...] = (PHASE_CALIBRATION, PHASE_BLIND, PHASE_MEASUREMENT)
 
 # Legacy constant aliases pointing to canonical phase names
 
@@ -310,6 +337,7 @@ LEGACY_PHASE_EXP2_STAGE2: str = "exp2_stage2_blind"
 ALLOWED_PHASES: tuple[str, ...] = (
     PHASE_CALIBRATION,
     PHASE_BLIND,
+    PHASE_MEASUREMENT,
     LEGACY_PHASE_EXP1_STAGE1,
     LEGACY_PHASE_EXP1_STAGE2,
     LEGACY_PHASE_EXP2_CALIBRATE_A,
@@ -326,6 +354,7 @@ _EXPERIMENT_NAME_ALIASES: dict[str, str] = {
     EXPERIMENT_SUPPLY_COLLAPSE: EXPERIMENT_SUPPLY_COLLAPSE,
     "exp2_supply": EXPERIMENT_SUPPLY_COLLAPSE,
     "supply_collapse": EXPERIMENT_SUPPLY_COLLAPSE,
+    EXPERIMENT_PREQUENTIAL_PROBE: EXPERIMENT_PREQUENTIAL_PROBE,
     "supply": EXPERIMENT_SUPPLY_COLLAPSE,
 }
 
@@ -338,6 +367,7 @@ _PROSPECTIVE_PHASE_ALIASES: dict[str, str] = {
     LEGACY_PHASE_EXP1_STAGE2: PHASE_BLIND,
     LEGACY_PHASE_EXP2_BLIND_BC: PHASE_BLIND,
     LEGACY_PHASE_EXP2_STAGE2: PHASE_BLIND,
+    PHASE_MEASUREMENT: PHASE_MEASUREMENT,
 }
 
 
@@ -354,7 +384,8 @@ def canonicalize_experiment_name(experiment: str) -> str:
 
 
 def canonicalize_prospective_phase(phase: str) -> str:
-    """Map canonical (`calibration`, `blind`) or legacy (`stage1_calibrate`, `exp2_*`) phases to canonical phases."""
+    """Map canonical (`calibration`, `blind`, `measurement`) or legacy (`stage1_calibrate`, `exp2_*`) phases
+    to canonical phases."""
     key = str(phase).strip().lower()
     canon = _PROSPECTIVE_PHASE_ALIASES.get(key)
     if canon is None:
@@ -492,8 +523,8 @@ def _verify_committed_frozen_file(
 ) -> tuple[dict[str, Any], str, str]:
     """Verify a committed frozen file of this protocol; return `(doc, repo_relative_path, sha256)`.
 
-    The file must be identical to `HEAD` and touched by exactly one commit in its history, so queues,
-    the supply freeze and blind evaluations all read the predictions the blind runs were gated on.
+    The file must be identical to `HEAD` and touched by exactly one commit in its history, so queues and
+    blind evaluations all read the predictions the blind runs were gated on.
     """
     p_json = Path(pred_json).resolve()
     doc = verify_frozen_prediction_committed(p_json, repo_root, expected_schema=expected_schema)
@@ -594,18 +625,6 @@ def is_bpe_config(config_id: str) -> bool:
     return cid in (CONFIG_C_MLM40_ID, CONFIG_C_MLM15_ID) or "bpe" in cid
 
 
-def default_training_mask_rate_for_config(config_id: str, override: float | None = None) -> float:
-    if override is not None:
-        rate = float(override)
-        if not (0.01 <= rate <= 0.95):
-            raise ValueError(f"mask_rate must be in [0.01, 0.95], got {rate}")
-        return rate
-    cid = str(config_id).strip().lower()
-    if cid == CONFIG_C_MLM40_ID:
-        return 0.40
-    return 0.15
-
-
 class _SubwordLexicalEmbedding(nn.Module):
     """Static subword lexical table + linear projection (`tok_emb.*`, routed to AdamW, never Muon)."""
 
@@ -701,6 +720,37 @@ def build_prospective_model(
     )
 
 
+def build_prospective_config_model(
+    config_id: str,
+    scale_id: str | int | float,
+    *,
+    target_p_total: int,
+    max_seq_len: int,
+    device: torch.device,
+    bpe_vocab_size: int = DEFAULT_BPE_VOCAB_SIZE,
+) -> tuple[ProspectiveSequenceModel, NextGenArchitectureSpec, dict[str, Any]]:
+    """The one constructor of a configuration's model: `(model on device, arch_spec, arch_meta)`.
+
+    Natural-data runs and the random-data supply calibration both build through it, so a configuration's
+    supply is measured on the architecture that trains on natural data. Only `max_seq_len` (no parameters)
+    follows the data.
+    """
+    arch_spec, vocab_kwargs, arch_meta = solve_prospective_config_architecture(
+        config_id,
+        scale_id,
+        target_p_total=target_p_total,
+        bpe_vocab_size=bpe_vocab_size,
+    )
+    model = build_prospective_model(
+        arch_spec,
+        vocab_kwargs,
+        objective="mlm_15",
+        max_seq_len=max_seq_len,
+        gradient_checkpointing=device.type == "cuda" and int(arch_meta["n_params_active_core"]) >= 100_000_000,
+    ).to(device=device)
+    return model, arch_spec, arch_meta
+
+
 def count_prospective_parameters(model: nn.Module) -> dict[str, int]:
     """Compute exact parameter breakdown across active core, sparse Engram, and static lexical/embedding tables."""
     unwrapped: Any = model
@@ -764,7 +814,6 @@ def solve_prospective_config_architecture(
     target_p_total: int | None = None,
     bpe_vocab_size: int = DEFAULT_BPE_VOCAB_SIZE,
     target_bpe_static_fraction: float = 0.42,
-    engram_orders_override: tuple[int, ...] | None = None,
 ) -> tuple[NextGenArchitectureSpec, dict[str, int], dict[str, Any]]:
     """Deterministically solve `(NextGenArchitectureSpec, vocab_kwargs, arch_meta)` at iso-`P_total`.
 
@@ -788,7 +837,6 @@ def solve_prospective_config_architecture(
     v_out = int(bpe_vocab_size) if use_bpe else int(VOCAB_AA)
     v_in = (v_out + 3) if use_bpe else int(INPUT_VOCAB_SIZE)
 
-    eff_orders = tuple(int(k) for k in engram_orders_override) if engram_orders_override is not None else DEFAULT_ENGRAM_ORDERS
     if use_engram:
         if target_tot >= 180_000:
             d_mem = int(DEFAULT_ENGRAM_D_MEM)
@@ -796,10 +844,8 @@ def solve_prospective_config_architecture(
             d_mem = 64
         else:
             d_mem = 48
-        n_eng_heads = DEFAULT_ENGRAM_HEADS if d_mem >= len(eff_orders) * DEFAULT_ENGRAM_HEADS else 2
     else:
         d_mem = int(DEFAULT_ENGRAM_D_MEM)
-        n_eng_heads = int(DEFAULT_ENGRAM_HEADS)
 
     width_candidates: tuple[tuple[int, int], ...] = (
         (12, 2),
@@ -946,9 +992,8 @@ def solve_prospective_config_architecture(
         tuned_mult = round(float(desired_table_params) / float(max(1, p_core_scale_ref)), 6)
         engram_cfg = EngramConfig(
             enabled=True,
-            orders=eff_orders,
-            include_6mer=(6 in eff_orders),
-            n_heads=n_eng_heads,
+            orders=DEFAULT_ENGRAM_ORDERS,
+            n_heads=DEFAULT_ENGRAM_HEADS,
             d_mem=d_mem,
             table_multiplier=max(0.25, tuned_mult),
             inject_layers=inj_layers,
@@ -1032,7 +1077,7 @@ class ProspectiveRunSpec:
 
     run_id: str
     experiment: str  # "demand_diversity_matrix" | "supply_data_collapse" (or legacy "exp1_demand" | "exp2_supply")
-    phase: str  # "calibration" | "blind" (or legacy "stage1_calibrate", "stage2_blind", "exp2_*")
+    phase: str  # "calibration" | "blind" | "measurement" (or legacy "stage1_calibrate", "stage2_blind", "exp2_*")
     config_id: str
     scale_id: str
     target_p_total: int
@@ -3149,9 +3194,10 @@ def enforce_prospective_phase_and_blind_gate(
 ) -> None:
     """Enforce the calibration-vs-blind pre-registration gate before executing any training run.
 
-    Calibration specs (either experiment) must be Config A at M <= `max_calibration_m`. Blind specs run
-    only if the frozen file shipped under `code_root`
-    hashes to the queue's `frozen_prediction_sha256`.
+    Calibration specs (either experiment) must be Config A at M <= `max_calibration_m`. Measurement specs
+    are the open runs of the supply-collapse test: any config, no frozen file, at M <= `max_calibration_m`
+    so that no blind demand tier trains through them. Blind specs exist only in the demand experiment and
+    run only if the frozen file shipped under `code_root` hashes to the queue's `frozen_prediction_sha256`.
     """
     canon_exp = canonicalize_experiment_name(run_spec.experiment)
     canon_phase = canonicalize_prospective_phase(run_spec.phase)
@@ -3174,21 +3220,105 @@ def enforce_prospective_phase_and_blind_gate(
         if run_spec.config_id != CONFIG_A_ID:
             raise RuntimeError(
                 f"Hard calibration blind guard violation on {run_spec.run_id!r}: only {CONFIG_A_ID!r} may train "
-                f"on natural data in the calibration phase; other configs run only as blind specs gated on "
-                f"frozen_supply_predictions.json (got {run_spec.config_id!r})!"
+                f"on natural data in the calibration phase; other configs train only as measurement specs of "
+                f"the supply-collapse experiment (got {run_spec.config_id!r})!"
             )
         return
 
-    expected = (
-        FROZEN_DEMAND_PREDICTION_SCHEMA
-        if canon_exp == EXPERIMENT_DEMAND_MATRIX
-        else FROZEN_SUPPLY_PREDICTION_SCHEMA
-    )
+    if canon_phase == PHASE_MEASUREMENT:
+        if canon_exp != EXPERIMENT_SUPPLY_COLLAPSE or int(run_spec.m_superfamilies) > int(max_calibration_m):
+            raise RuntimeError(
+                f"Measurement phase guard blocked run {run_spec.run_id!r}: only {EXPERIMENT_SUPPLY_COLLAPSE!r} "
+                f"runs at m_superfamilies <= {int(max_calibration_m)} are open measurements (got "
+                f"{canon_exp!r} at m_superfamilies={run_spec.m_superfamilies})."
+            )
+        return
+
+    if canon_exp != EXPERIMENT_DEMAND_MATRIX:
+        raise RuntimeError(
+            f"Blind phase guard blocked run {run_spec.run_id!r}: only {EXPERIMENT_DEMAND_MATRIX!r} has blind "
+            f"runs (got {canon_exp!r})."
+        )
     verify_shipped_frozen_prediction(
         run_spec.frozen_prediction_rel_path,
         frozen_prediction_sha256,
         code_root=code_root,
-        expected_schema=expected,
+        expected_schema=FROZEN_DEMAND_PREDICTION_SCHEMA,
+    )
+
+
+def _build_natural_run_model(
+    run_spec: ProspectiveRunSpec,
+    train_store: PackedSequenceStore,
+    *,
+    tokenizer: NaturalProteinTokenizer | None,
+    device: torch.device,
+) -> tuple[nn.Module, Any, dict[str, Any]]:
+    """The model of one natural-data run as its training builds it (the caller seeds the initialization)."""
+    return build_prospective_config_model(
+        run_spec.config_id,
+        run_spec.scale_id,
+        target_p_total=run_spec.target_p_total,
+        max_seq_len=max(int(run_spec.max_seq_len), int(train_store.lengths.max()) + 16),
+        device=device,
+        bpe_vocab_size=tokenizer.output_vocab_size if tokenizer is not None else run_spec.bpe_vocab_size,
+    )
+
+
+def _build_natural_run_optimizer(
+    run_spec: ProspectiveRunSpec,
+    backbone: nn.Module,
+    arch_spec: Any,
+    *,
+    world_size: int,
+    device: torch.device,
+) -> tuple[torch.optim.Optimizer, dict[str, Any], float]:
+    """The optimizer of one natural-data run as its training builds it, with the peak learning rate of its
+    effective batch (`batch_size * grad_accum_steps * world_size` sequences)."""
+    eff_bs = max(1, int(run_spec.batch_size)) * max(1, int(run_spec.grad_accum_steps)) * int(world_size)
+    peak_lr = compute_peak_lr(backbone.spec.base_lr, eff_bs)
+    narrow_muon_factor = (
+        math.sqrt(float(backbone.spec.d_model) / 512.0) if int(backbone.spec.d_model) < 512 else 1.0
+    )
+    optimizer, opt_meta = build_nextgen_optimizer(
+        list(backbone.named_parameters()),
+        optimizer_name=run_spec.optimizer,
+        peak_lr=peak_lr,
+        weight_decay=run_spec.weight_decay,
+        engram_weight_decay=arch_spec.engram.weight_decay,
+        attnres_weight_decay=arch_spec.attnres_weight_decay,
+        device=device,
+        muon_lr=float(run_spec.muon_lr) * narrow_muon_factor,
+        muon_lr_scale=None,
+        d_model=int(backbone.spec.d_model),
+        k_loop=1,
+        core_layer_range=(0, 0),
+        scale_muon_by_width_and_loop=True,
+    )
+    return optimizer, opt_meta, peak_lr
+
+
+def _registered_run_readout(
+    run_spec: ProspectiveRunSpec,
+    model: nn.Module,
+    stores: Mapping[str, PackedSequenceStore],
+    *,
+    tokenizer: NaturalProteinTokenizer | None,
+    ctx: DistributedContext,
+) -> dict[str, Any]:
+    """The registered held-out readout of one natural-data run: the evaluation its receipt reports."""
+    return evaluate_unified_three_tier_readout(
+        model,
+        eval_train_store=stores["eval_train"],
+        unseen_homolog_store=stores["unseen_homolog"],
+        unseen_fold_store=stores["unseen_fold"],
+        tokenizer=tokenizer,
+        batch_size=max(8, int(run_spec.batch_size)),
+        precision=run_spec.precision,
+        n_draws=int(run_spec.eval_draws),
+        eval_seed=20261209,
+        rank=ctx.rank,
+        world_size=ctx.world_size,
     )
 
 
@@ -3265,28 +3395,15 @@ def execute_prospective_run(
         all_tr_seqs = [train_aa_store.get_sequence(i) for i in range(train_aa_store.n_sequences)]
         subword_train_store = SubwordSequenceStore.from_sequences(all_tr_seqs, tokenizer)
 
-    arch_spec, vocab_kwargs, arch_meta = solve_prospective_config_architecture(
-        run_spec.config_id,
-        run_spec.scale_id,
-        target_p_total=run_spec.target_p_total,
-        bpe_vocab_size=tokenizer.output_vocab_size if tokenizer is not None else run_spec.bpe_vocab_size,
-    )
-
     torch.manual_seed(int(run_spec.seed))
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(int(run_spec.seed))
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    eff_max_len = max(int(run_spec.max_seq_len), int(train_aa_store.lengths.max()) + 16)
-    use_grad_ckpt = ctx.device.type == "cuda" and int(arch_meta["n_params_active_core"]) >= 100_000_000
-    backbone = build_prospective_model(
-        arch_spec,
-        vocab_kwargs,
-        objective="mlm_15",
-        max_seq_len=eff_max_len,
-        gradient_checkpointing=use_grad_ckpt,
-    ).to(device=ctx.device)
+    backbone, arch_spec, arch_meta = _build_natural_run_model(
+        run_spec, train_aa_store, tokenizer=tokenizer, device=ctx.device
+    )
     param_counts = count_prospective_parameters(backbone)
 
     micro_bs = max(1, int(run_spec.batch_size))
@@ -3297,25 +3414,8 @@ def execute_prospective_run(
         1,
         int(math.ceil(float(run_spec.target_realized_tokens) / max(1.0, float(eff_bs) * mean_aa_len))),
     )
-    peak_lr = compute_peak_lr(backbone.spec.base_lr, eff_bs)
-    narrow_muon_factor = (
-        math.sqrt(float(backbone.spec.d_model) / 512.0) if int(backbone.spec.d_model) < 512 else 1.0
-    )
-
-    optimizer, opt_meta = build_nextgen_optimizer(
-        list(backbone.named_parameters()),
-        optimizer_name=run_spec.optimizer,
-        peak_lr=peak_lr,
-        weight_decay=run_spec.weight_decay,
-        engram_weight_decay=arch_spec.engram.weight_decay,
-        attnres_weight_decay=arch_spec.attnres_weight_decay,
-        device=ctx.device,
-        muon_lr=float(run_spec.muon_lr) * narrow_muon_factor,
-        muon_lr_scale=None,
-        d_model=int(backbone.spec.d_model),
-        k_loop=1,
-        core_layer_range=(0, 0),
-        scale_muon_by_width_and_loop=True,
+    optimizer, opt_meta, peak_lr = _build_natural_run_optimizer(
+        run_spec, backbone, arch_spec, world_size=ctx.world_size, device=ctx.device
     )
 
     # Resume from atomic ckpt_latest.pt before wrapping DDP
@@ -3611,19 +3711,7 @@ def execute_prospective_run(
 
     # Save final checkpoint and run unified 15% single-residue AA20 calibrated 3-tier readout
     _save_latest_ckpt(cur_epoch, 0)
-    three_tier = evaluate_unified_three_tier_readout(
-        backbone,
-        eval_train_store=stores["eval_train"],
-        unseen_homolog_store=stores["unseen_homolog"],
-        unseen_fold_store=stores["unseen_fold"],
-        tokenizer=tokenizer,
-        batch_size=max(8, micro_bs),
-        precision=run_spec.precision,
-        n_draws=int(run_spec.eval_draws),
-        eval_seed=20261209,
-        rank=ctx.rank,
-        world_size=ctx.world_size,
-    )
+    three_tier = _registered_run_readout(run_spec, backbone, stores, tokenizer=tokenizer, ctx=ctx)
 
     total_wall_sec = float(elapsed_prev_sec + (time.perf_counter() - t_start))
     d_realized_dataset = int(train_aa_store.total_tokens)
@@ -3691,8 +3779,14 @@ def run_prospective_worker_queue(
     checkpoint_interval_sec: float = 300.0,
     heartbeat_interval_sec: float = 30.0,
     install_signal_handlers: bool = True,
+    common_core_m: int | None = None,
+    registered_runs_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Claim and execute pending `ProspectiveRunSpec` items under strict `--allow-phase` & blind gate."""
+    """Claim and execute pending `ProspectiveRunSpec` items under strict `--allow-phase` & blind gate.
+
+    With `common_core_m`, a run is finished only once `evaluate_common_core_holdout` has also scored its
+    final weights (under the run's lease, right after training, or on a later pass from the kept weights).
+    """
     q_path = Path(queue_json).resolve()
     q_doc = json.loads(q_path.read_text(encoding="utf-8"))
     raw_specs = list(q_doc.get("specs", []))
@@ -3709,9 +3803,12 @@ def run_prospective_worker_queue(
             code_root=code_root,
         )
 
+    runs_dir = out_root / "runs"
+    if registered_runs_dir is not None and Path(registered_runs_dir).resolve() == runs_dir:
+        raise ValueError(f"Retrained runs need an output directory of their own, not the registered receipts' {out_root}")
+
     ctx = setup_distributed(device=device)
     bundle = ProspectiveNaturalBundle(bundle_dir)
-    runs_dir = out_root / "runs"
     lease_mgr = SharedLeaseManager(out_root / "leases") if ctx.rank == 0 else None
 
     completed_ids: list[str] = []
@@ -3721,7 +3818,9 @@ def run_prospective_worker_queue(
     for sp in specs:
         if max_runs is not None and n_executed >= int(max_runs):
             break
-        if is_prospective_run_completed(runs_dir, sp.run_id):
+        if is_prospective_run_completed(runs_dir, sp.run_id) and (
+            common_core_m is None or common_core_receipt_path(out_root, sp.run_id).is_file()
+        ):
             skipped_ids.append(sp.run_id)
             continue
 
@@ -3762,6 +3861,17 @@ def run_prospective_worker_queue(
                     "preempted_run_id": sp.run_id,
                     "completed_run_ids": completed_ids,
                 }
+            if common_core_m is not None:
+                if lease_mgr is not None and lease is not None:
+                    lease_mgr.heartbeat(lease)
+                evaluate_common_core_holdout(
+                    sp.run_id,
+                    out_root,
+                    bundle=bundle,
+                    core_m=common_core_m,
+                    registered_runs_dir=registered_runs_dir,
+                    device=ctx.device,
+                )
             completed_ids.append(sp.run_id)
         finally:
             if ctx.rank == 0 and lease is not None and lease.path.is_file():
@@ -3823,46 +3933,17 @@ def _build_or_load_frozen_random_aa_store(
     return PackedSequenceStore(tokens_flat=flat, offsets=offsets, lengths=lengths)
 
 
-def _trajectory_epoch_grid(epochs: int, points: int) -> list[int]:
-    """Fixed trajectory epoch grid `ceil(k E / n)` for `k = 1..n` (always ends at the final epoch `E`)."""
-    e_total = int(epochs)
-    if e_total < 1:
-        raise ValueError(f"epochs must be >= 1, got {epochs}")
-    n_pts = max(1, min(int(points), e_total))
-    return sorted({int(math.ceil(k * e_total / n_pts)) for k in range(1, n_pts + 1)})
+def supply_trajectory_epoch_grid(epochs: int, points: int) -> list[int]:
+    """Trajectory epochs: `points` log-spaced epochs from 1 to `epochs`, plus `epochs / 2` and `0.9 epochs`.
 
-
-def assess_supply_convergence(trajectory: Sequence[Mapping[str, Any]], epochs: int) -> dict[str, Any]:
-    """Pre-registered `c_infty` convergence rule on the fixed epoch grid.
-
-    Converged iff `|c(E) - c(E_ref)| / c(E) < 5%`, where `E` is the final epoch and `E_ref` the last grid
-    epoch at or before `0.75 E` (relative change over the last 25% of epochs).
+    `0.9 epochs` is the last epoch before the WSD cooldown (the final 10% of steps), so the supply ratio is
+    compared between two stable-phase epochs; `epochs` must be a multiple of 10 so both are whole epochs.
     """
-    final = trajectory[-1] if trajectory else None
-    if final is None or int(final["epoch"]) != int(epochs):
-        raise ValueError(f"Trajectory must end at the final epoch {epochs}")
-    limit = (1.0 - SUPPLY_CONVERGENCE_TAIL_FRACTION) * float(epochs)
-    refs = [pt for pt in trajectory if float(pt["epoch"]) <= limit]
-    out: dict[str, Any] = {
-        "rule": (
-            f"converged iff |c(E) - c(E_ref)| / c(E) < {SUPPLY_CONVERGENCE_REL_TOL} with E_ref the last grid "
-            f"epoch <= {1.0 - SUPPLY_CONVERGENCE_TAIL_FRACTION} E"
-        ),
-        "final_epoch": int(epochs),
-        "reference_epoch": None,
-        "relative_change": None,
-        "reason": None,
-    }
-    c_final = float(final["c_tot_t"])
-    if not refs:
-        return {**out, "status": "not_converged", "reason": "no_grid_epoch_before_final_quarter"}
-    ref = refs[-1]
-    out["reference_epoch"] = int(ref["epoch"])
-    if c_final <= 0.0:
-        return {**out, "status": "not_converged", "reason": "nonpositive_final_supply"}
-    rel = abs(c_final - float(ref["c_tot_t"])) / c_final
-    out["relative_change"] = float(rel)
-    return {**out, "status": "converged" if rel < SUPPLY_CONVERGENCE_REL_TOL else "not_converged"}
+    e_total = int(epochs)
+    if e_total < 10 or e_total % 10 != 0:
+        raise ValueError(f"epochs must be a positive multiple of 10 (E/2 and 0.9 E are trajectory epochs), got {epochs}")
+    log_spaced = np.rint(np.geomspace(1.0, float(e_total), num=max(2, int(points))))
+    return sorted({int(e) for e in log_spaced} | {e_total // 2, (9 * e_total) // 10, e_total})
 
 
 def _supply_record_problem(rec: Mapping[str, Any]) -> str | None:
@@ -3873,26 +3954,24 @@ def _supply_record_problem(rec: Mapping[str, Any]) -> str | None:
     missing = sorted({f for pt in traj for f in SUPPLY_TRAJECTORY_FIELDS if pt.get(f) is None})
     if missing:
         return f"trajectory lacks fields {missing}"
-    if int(traj[-1]["epoch"]) != int(rec["epochs"]):
-        return f"trajectory ends at epoch {traj[-1]['epoch']}, not the final epoch {rec['epochs']}"
     return None
 
 
 def supply_constants_from_trajectories(records: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    """Common memorization reference `H_ref` and per-config supply `c_j(E)` for one random-data spec and scale.
+    """Common memorization reference `H_ref` and per-config supply `c_j(E)` for one random-data specification
+    (pool size and seed, epoch budget, trajectory grid and readout), at every trajectory epoch the records hold.
 
     `H_ref` (`bits/res`) is the lowest held-out loss of any non-memorizing predictor available: the minimum
     over every config and trajectory point of the unigram cross-entropy `H_unigram` and of the
     temperature-calibrated held-out loss `L_heldout_cal`. Then `c_j(E) = D_rand [H_ref - L_train,j(E)]_+ /
-    P_total,j` with the raw (`T = 1`) train-slice loss (never temperature-scaled); `c_infty,j` is the
-    final-epoch value only when `assess_supply_convergence` passes. The spread of the per-config minima
-    is recorded as a diagnostic only.
+    P_total,j` with the raw (`T = 1`) eval-mode readout of the config's own training objective on the train
+    slice (never temperature-scaled). The spread of the per-config minima is recorded as a diagnostic only.
     """
     problems = {cid: why for cid, rec in records.items() if (why := _supply_record_problem(rec)) is not None}
     if problems or not records:
         raise RuntimeError(f"Unusable random-supply records: {problems or 'none given'}")
-    spec_keys = ("d_rand_tokens", "heldout_reference_tokens", "epochs", "trajectory_epoch_grid")
-    specs = {json.dumps([rec[k] for k in spec_keys]) for rec in records.values()}
+    spec_keys = ("d_rand_tokens", "seed", "epochs", "trajectory_epoch_grid", "readout")
+    specs = {json.dumps([rec[k] for k in spec_keys], sort_keys=True) for rec in records.values()}
     if len(specs) != 1:
         raise RuntimeError(f"Random-supply records differ in their random-data specification {spec_keys}: {specs}")
 
@@ -3916,15 +3995,8 @@ def supply_constants_from_trajectories(records: Mapping[str, Mapping[str, Any]])
             {"epoch": int(pt["epoch"]), "c_tot_t": d_rand * max(0.0, h_ref - float(pt["L_train"])) / p_tot}
             for pt in rec["trajectory"]
         ]
-        conv = assess_supply_convergence(c_traj, int(rec["epochs"]))
         c_final = float(c_traj[-1]["c_tot_t"])
-        configs[cid] = {
-            "c_trajectory": c_traj,
-            "convergence": conv,
-            "c_final": c_final,
-            "c_infty": c_final if conv["status"] == "converged" else None,
-            "memorized_bits_final": c_final * p_tot,
-        }
+        configs[cid] = {"c_trajectory": c_traj, "c_final": c_final, "memorized_bits_final": c_final * p_tot}
     return {
         "protocol": SUPPLY_REFERENCE_PROTOCOL,
         "H_ref": float(h_ref),
@@ -3938,7 +4010,6 @@ def supply_constants_from_trajectories(records: Mapping[str, Mapping[str, Any]])
 def _random_pool_readout(
     model: nn.Module,
     store: PackedSequenceStore,
-    tokenizer: NaturalProteinTokenizer | None,
     *,
     forward_batch: int,
     precision: str,
@@ -3947,37 +4018,24 @@ def _random_pool_readout(
     ctx: DistributedContext,
     unigram_log_q: torch.Tensor | None = None,
 ) -> dict[str, float]:
-    """Unified 15% single-residue AA20 readout (`bits/res`) shared by Configs A, B, and C.
+    """Eval-mode readout (`bits/res`) of the MLM training objective of Configs A and B on deterministic masks.
 
-    Returns the raw (`T = 1`) loss `L`. With `unigram_log_q` (the held-out reference) it also returns the
-    loss `L_cal` at the scalar temperature `T` fitted on this same sample, and the cross-entropy
+    Masks follow the training rule (`max(1, round(0.15 L))` residues per sequence, each replaced by the mask
+    token). Returns the raw (`T = 1`) loss `L`. With `unigram_log_q` (the held-out reference) it also returns
+    the loss `L_cal` at the scalar temperature `T` fitted on this same sample, and the cross-entropy
     `H_unigram` of the same masked targets and weights under the residue distribution `unigram_log_q`.
     """
-    if tokenizer is not None:
-        lg, tg, wt, _ = collect_bpe_split_unified_aa20_logits(
-            model,
-            store,
-            tokenizer,
-            forward_batch_size=max(64, 2 * int(forward_batch)),
-            precision=precision,
-            n_draws=max(1, int(n_draws)),
-            eval_seed=int(eval_seed),
-            mask_rate=DEFAULT_UNIFIED_MASK_RATE,
-            rank=ctx.rank,
-            world_size=ctx.world_size,
-        )
-    else:
-        lg, tg, wt, _ = collect_aa20_split_masked_logits(
-            model,
-            store,
-            batch_size=max(8, int(forward_batch)),
-            precision=precision,
-            n_draws=max(1, int(n_draws)),
-            eval_seed=int(eval_seed),
-            mask_rate=DEFAULT_UNIFIED_MASK_RATE,
-            rank=ctx.rank,
-            world_size=ctx.world_size,
-        )
+    lg, tg, wt, _ = collect_aa20_split_masked_logits(
+        model,
+        store,
+        batch_size=max(8, int(forward_batch)),
+        precision=precision,
+        n_draws=max(1, int(n_draws)),
+        eval_seed=int(eval_seed),
+        mask_rate=DEFAULT_UNIFIED_MASK_RATE,
+        rank=ctx.rank,
+        world_size=ctx.world_size,
+    )
     dist_kw: dict[str, Any] = {"device": ctx.device, "is_distributed": ctx.is_distributed}
     if unigram_log_q is None:
         return {"L": evaluate_logits_at_fixed_temperature(lg, tg, wt, temperature=1.0, **dist_kw)}
@@ -4002,19 +4060,17 @@ def _broadcast_rank0_flag(flag: bool, ctx: DistributedContext) -> bool:
 def calibrate_pure_random_supply(
     out_dir: Path | str,
     *,
-    configs: Sequence[str] = (CONFIG_A_ID, CONFIG_B_ID, CONFIG_C_MLM40_ID),
-    calibration_scale_id: str | int = "20m",
+    configs: Sequence[str] = SUPPLY_CONFIG_IDS,
+    calibration_scale_id: str | int = SUPPLY_CALIBRATION_SCALE_ID,
     d_rand_master_tokens: int = DEFAULT_D_RAND_TOKENS,
     scale_pool_with_p: bool = True,
-    pool_tokens_per_param: float = 0.80,
-    epochs: int = DEFAULT_TARGET_EPOCHS,
+    pool_tokens_per_param: float = SUPPLY_POOL_TOKENS_PER_PARAM,
+    epochs: int = SUPPLY_CALIBRATION_EPOCHS,
     seq_len: int = 256,
-    bpe_vocab_size: int = DEFAULT_BPE_VOCAB_SIZE,
-    config_c_mask_rate: float | None = None,
     batch_size: int = 64,
     grad_accum_steps: int = 1,
     optimizer_name: str = "muon",
-    lr_schedule: str = "wsd",
+    lr_schedule: str = SUPPLY_LR_SCHEDULE,
     weight_decay: float = 0.0,
     peak_lr_override: float | None = None,
     precision: str = "bf16",
@@ -4024,35 +4080,41 @@ def calibrate_pure_random_supply(
     data_seed: int | None = None,
     device: torch.device | str | None = None,
     cache_dir: Path | str | None = None,
-    trajectory_points: int = 20,
+    trajectory_points: int = 32,
     checkpoint_interval_sec: float = 300.0,
 ) -> dict[str, Any]:
-    """Calibrate per-parameter effective supply `c_j(E)` (`bits/param`) on a frozen pure-random AA20 pool.
+    """Calibrate per-parameter effective supply `c_j(E)` (`bits/param`) of Configs A and B on a random AA20 pool.
 
-    Uses ZERO natural protein data. At each epoch of a fixed grid (`trajectory_points` evenly spaced
-    epochs) every config records, under the unified 15% single-residue AA20 readout: the raw (`T = 1`)
-    eval-mode loss `L_train` on a fixed slice of the training pool; on an independent i.i.d. uniform AA20
-    pool with the same length structure, the raw loss `L_heldout_raw`, the temperature `T_heldout`
-    fitted on that held-out sample and the calibrated loss `L_heldout_cal`; and the cross-entropy
-    `H_unigram` of the same held-out targets under the training pool's residue frequencies. Supply is
-    `c_j(E) = D_rand * [H_ref - L_train(E)]_+ / P_total` with `H_ref` the lowest of those non-memorizing
-    references (`supply_constants_from_trajectories`): each per-config record stores its own provisional
-    reference, and the summary (and `freeze_supply_predictions`) the common reference over all configs.
-    A held-out loss above the unigram entropy (overfitting, or bpe4096 Config C reading above `log2(20)`)
-    therefore never removes memorized bits.
+    Uses ZERO natural protein data; each model is built by `build_prospective_config_model`, the constructor of
+    its natural-data runs, and trains with its natural-data objective (MLM, 15% of residues masked). At each
+    epoch of `supply_trajectory_epoch_grid` (log-spaced, always holding `E/2`, `0.9 E` and `E`) a config keeps
+    its weights under `trajectory_weights/` (never deleted here, so a readout can be recomputed) and records:
+    the eval-mode readout of its training objective on a fixed slice of the training pool, `L_train` (raw,
+    `T = 1`); its training-mode loss averaged over that epoch's masked residues, `L_objective_epoch_mean`; on
+    an independent i.i.d. uniform AA20 pool with the same length structure, the raw loss `L_heldout_raw`,
+    the temperature `T_heldout` fitted on that held-out sample and the calibrated loss `L_heldout_cal`; and
+    the cross-entropy `H_unigram` of the same held-out targets under the training pool's residue frequencies.
+    Supply is `c_j(E) = D_rand * [H_ref - L_train(E)]_+ / P_total` with `H_ref` the lowest of those
+    non-memorizing references (`supply_constants_from_trajectories`): each per-config record stores its own
+    provisional reference, and the summary (and `evaluate_supply_collapse`) the common reference over the
+    configs it holds.
 
-    Each config checkpoints (model, optimizer, counters, trajectory, generator state) every
-    `checkpoint_interval_sec` at optimizer-step boundaries and resumes exactly after preemption.
-    When `scale_pool_with_p=True`, `D_rand = pool_tokens_per_param * P` is a prefix slice of the frozen
-    master pool; for bpe4096 Config C the BPE merges are trained on an independent disjoint random stream.
+    Each config checkpoints (model, optimizer, counters, trajectory, generator state, the running epoch's
+    training-loss sums of every rank) every `checkpoint_interval_sec` at optimizer-step boundaries and
+    resumes exactly after preemption. When `scale_pool_with_p=True`, `D_rand = pool_tokens_per_param * P` is
+    a prefix slice of the frozen master pool.
 
-    `data_seed` draws the random pools (training, held-out reference, BPE calibration) and `seed` everything a
-    model does with them (weight initialization, masking, batch order), as `--data-seed` and `--model-seed`
-    already separate those two roles in the memory-capacity campaign. It defaults to `seed`, the one integer the
+    `data_seed` draws the random pools (training and held-out reference) and `seed` everything a model does
+    with them (weight initialization, masking, batch order), as `--data-seed` and `--model-seed` already
+    separate those two roles in the memory-capacity campaign. It defaults to `seed`, the one integer the
     campaign on record used for both, so the frozen pool of a run already on disk is reproduced byte for byte;
     pass it only to vary the data while holding the model fixed, or the reverse. A separated data seed names
     itself in every per-config artifact, because a pool is not interchangeable with another pool.
     """
+    cfg_ids = [str(c).strip().lower() for c in configs]
+    if not cfg_ids or len(set(cfg_ids)) != len(cfg_ids) or any(c not in SUPPLY_CONFIG_IDS for c in cfg_ids):
+        raise ValueError(f"configs must be distinct members of {SUPPLY_CONFIG_IDS}, got {list(configs)}")
+
     ctx = setup_distributed(device=device)
     eff_data_seed = int(seed) if data_seed is None else int(data_seed)
     data_tag = "" if eff_data_seed == int(seed) else f"_ds{eff_data_seed}"
@@ -4090,16 +4152,11 @@ def calibrate_pure_random_supply(
     )
     d_rand_realized = int(rand_aa_store.total_tokens)
     target_realized_toks = int(epochs) * d_rand_realized
-    grid = _trajectory_epoch_grid(epochs, trajectory_points)
+    grid = supply_trajectory_epoch_grid(epochs, trajectory_points)
     grid_set = set(grid)
-
-    # Keep Engram k-mer orders in the collided regime (20^k <= D_rand / 6):
-    # resolves to canonical (3, 4, 5) for all pools D_rand >= 20M (including production 300M),
-    # while preventing primary-key hash-table cheating on tiny unit-test micro-pools.
-    collided_orders = tuple(
-        int(k) for k in DEFAULT_ENGRAM_ORDERS if (VOCAB_AA ** int(k)) <= max(1, d_rand_realized // 6)
-    )
-    eff_engram_orders: tuple[int, ...] = collided_orders if collided_orders else (2,)
+    epoch_width = len(str(int(epochs)))
+    # Configs A and B train at the readout's mask rate, so the readout is their training objective in eval mode
+    mask_rate = DEFAULT_UNIFIED_MASK_RATE
 
     # Fixed slice of the training pool and an independent held-out random pool with identical lengths
     n_eval_seq = min(int(rand_aa_store.n_sequences), int(eval_max_sequences))
@@ -4128,82 +4185,44 @@ def calibrate_pure_random_supply(
     if np.any(aa_counts == 0):
         raise RuntimeError(f"Training pool residue counts must cover exactly the 20 AAs, got {aa_counts.tolist()}")
     unigram_log_q = torch.from_numpy(np.log(aa_counts / float(aa_counts.sum())))
+    readout = {
+        "mask_rate": float(mask_rate),
+        "n_sequences": int(n_eval_seq),
+        "n_draws": int(eval_draws),
+        "eval_seed": int(seed) + 555,
+        "heldout_seed": int(seed) + HELDOUT_RANDOM_SEED_OFFSET,
+    }
 
     per_config_results: dict[str, Any] = {}
     ac_ctx = _eval_autocast_ctx(ctx.device, precision)
 
-    for cfg_raw in configs:
-        cid = str(cfg_raw).strip().lower()
+    for cid in cfg_ids:
         cfg_tag = f"random_supply_{cid}_{canon_scale}_d{d_rand_realized}_ep{int(epochs)}_s{int(seed)}{data_tag}"
         cfg_cache_json = out_root / f"{cfg_tag}.json"
         if cfg_cache_json.is_file() and Path(f"{cfg_cache_json}.sha256").is_file():
             cached_rec = json.loads(cfg_cache_json.read_text(encoding="utf-8"))
             if (
                 cached_rec.get("config_id") == cid
-                and cached_rec.get("memorization_reference") == SUPPLY_REFERENCE_PROTOCOL
                 and int(cached_rec.get("d_rand_tokens", -1)) == d_rand_realized
                 and int(cached_rec.get("epochs", -1)) == int(epochs)
                 and list(cached_rec.get("trajectory_epoch_grid", [])) == grid
+                and _supply_record_problem(cached_rec) is None
+                and int(cached_rec["trajectory"][-1]["epoch"]) == int(epochs)
             ):
                 per_config_results[cid] = cached_rec
                 continue
-
-        use_bpe = is_bpe_config(cid)
-        mask_rate = default_training_mask_rate_for_config(
-            cid,
-            override=config_c_mask_rate if use_bpe else None,
-        )
-
-        rand_tokenizer: NaturalProteinTokenizer | None = None
-        rand_sub_store: SubwordSequenceStore | None = None
-        if use_bpe:
-            tok_path = out_root / f"random_bpe{bpe_vocab_size}_{canon_scale}{data_tag}.json"
-            if ctx.rank == 0 and not tok_path.is_file():
-                # Train BPE merges on an independent disjoint i.i.d. uniform AA20 stream (zero natural data,
-                # zero overlap with `rand_aa_store`) so the tokenizer merge table stores 0 bits of the pool!
-                bpe_cal_tokens = max(64 * int(bpe_vocab_size), min(4_000_000, max(32_768, d_rand_realized)))
-                indep_bpe_store = _build_or_load_frozen_random_aa_store(
-                    d_rand_tokens=bpe_cal_tokens,
-                    seq_len=max(32, int(seq_len)),
-                    data_seed=eff_data_seed + 999_983,
-                    cache_dir=None,
-                )
-                r_seqs = [indep_bpe_store.get_sequence(i) for i in range(indep_bpe_store.n_sequences)]
-                built_tok = train_protein_bpe_tokenizer(
-                    r_seqs,
-                    target_vocab_size=int(bpe_vocab_size),
-                    mode="bpe4096" if int(bpe_vocab_size) == 4096 else "bpe1024",
-                    seed=int(seed),
-                )
-                write_json_with_sha256(tok_path, built_tok.to_dict())
-            if ctx.is_distributed:
-                dist.barrier()
-            rand_tokenizer = NaturalProteinTokenizer.from_dict(
-                json.loads(tok_path.read_text(encoding="utf-8"))
-            )
-            all_r_seqs = [rand_aa_store.get_sequence(i) for i in range(rand_aa_store.n_sequences)]
-            rand_sub_store = SubwordSequenceStore.from_sequences(all_r_seqs, rand_tokenizer)
-
-        arch_spec, vocab_kwargs, arch_meta = solve_prospective_config_architecture(
-            cid,
-            canon_scale,
-            target_p_total=nominal_p,
-            bpe_vocab_size=rand_tokenizer.output_vocab_size if rand_tokenizer is not None else bpe_vocab_size,
-            engram_orders_override=eff_engram_orders if cid == CONFIG_B_ID else None,
-        )
 
         torch.manual_seed(int(seed))
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(int(seed))
 
-        use_rand_grad_ckpt = ctx.device.type == "cuda" and int(arch_meta["n_params_active_core"]) >= 100_000_000
-        model = build_prospective_model(
-            arch_spec,
-            vocab_kwargs,
-            objective="mlm_15",
+        model, arch_spec, arch_meta = build_prospective_config_model(
+            cid,
+            canon_scale,
+            target_p_total=nominal_p,
             max_seq_len=max(32, int(seq_len) + 16),
-            gradient_checkpointing=use_rand_grad_ckpt,
-        ).to(device=ctx.device)
+            device=ctx.device,
+        )
         p_counts = count_prospective_parameters(model)
 
         mbs = max(1, min(int(batch_size), max(1, int(rand_aa_store.n_sequences) // max(1, ctx.world_size))))
@@ -4238,7 +4257,8 @@ def calibrate_pure_random_supply(
 
         # Exact resume from the per-config checkpoint (saved only at optimizer-step boundaries)
         ckpt_path = out_root / "checkpoints" / f"{cfg_tag}.pt"
-        resume_contract = {
+        weights_dir = out_root / "trajectory_weights" / cfg_tag
+        training = {
             "world_size": int(ctx.world_size),
             "micro_batch_size": int(mbs),
             "grad_accum_steps": int(g_acc),
@@ -4248,6 +4268,10 @@ def calibrate_pure_random_supply(
             "weight_decay": float(weight_decay),
             "precision": str(precision),
             "training_mask_rate": float(mask_rate),
+        }
+        resume_contract = {
+            **training,
+            "readout": readout,
             "trajectory_epoch_grid": grid,
             "trajectory_fields": list(SUPPLY_TRAJECTORY_FIELDS),
         }
@@ -4258,6 +4282,8 @@ def calibrate_pure_random_supply(
         trajectory: list[dict[str, Any]] = []
         wall_prev = 0.0
         full_gen_state: torch.Tensor | None = None
+        # This rank's sums over the running epoch: [training loss in nats x masked residues, masked residues]
+        epoch_objective = torch.zeros(2, dtype=torch.float64, device=ctx.device)
         if ckpt_path.is_file():
             ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
             if ck.get("cfg_tag") != cfg_tag or ck.get("resume_contract") != resume_contract:
@@ -4274,6 +4300,7 @@ def calibrate_pure_random_supply(
             trajectory = [dict(pt) for pt in ck["trajectory"]]
             wall_prev = float(ck["wall_sec"])
             full_gen_state = ck.get("full_gen_state")
+            epoch_objective += torch.tensor(ck["epoch_objective_sums"][ctx.rank], dtype=torch.float64, device=ctx.device)
 
         train_mod: nn.Module = model
         if ctx.is_distributed:
@@ -4296,6 +4323,10 @@ def calibrate_pure_random_supply(
             next_microstep: int,
             gen_state: torch.Tensor | None,
         ) -> None:
+            # Every rank contributes its own row, so each resumes its sums of the running epoch exactly
+            sums = np.zeros((ctx.world_size, 2), dtype=np.float64)
+            sums[ctx.rank] = epoch_objective.tolist()
+            sums = all_reduce_sum_f64(sums.ravel(), device=ctx.device, is_distributed=ctx.is_distributed)
             if ctx.rank == 0:
                 atomic_torch_save(
                     ckpt_path,
@@ -4311,35 +4342,52 @@ def calibrate_pure_random_supply(
                         "trajectory": list(trajectory),
                         "wall_sec": float(wall_prev + (time.perf_counter() - t0)),
                         "full_gen_state": gen_state,
+                        "epoch_objective_sums": sums.reshape(ctx.world_size, 2).tolist(),
                     },
                 )
             if ctx.is_distributed:
                 dist.barrier()
 
-        def _record_epoch(net: nn.Module, epoch: int) -> None:
-            if epoch not in grid_set:
-                return
-            readout_kw: dict[str, Any] = {
-                "forward_batch": mbs,
-                "precision": precision,
-                "n_draws": eval_draws,
-                "eval_seed": int(seed) + 555,
-                "ctx": ctx,
-            }
-            train_rd = _random_pool_readout(net, eval_aa_slice, rand_tokenizer, **readout_kw)
-            held_rd = _random_pool_readout(
-                net, heldout_store, rand_tokenizer, unigram_log_q=unigram_log_q, **readout_kw
-            )
-            trajectory.append(
-                {
-                    "epoch": int(epoch),
-                    "L_train": float(train_rd["L"]),
-                    "L_heldout_raw": float(held_rd["L"]),
-                    "L_heldout_cal": float(held_rd["L_cal"]),
-                    "T_heldout": float(held_rd["T"]),
-                    "H_unigram": float(held_rd["H_unigram"]),
+        def _add_epoch_objective(loss_nats: torch.Tensor, loss_mask: torch.Tensor) -> None:
+            n_loss = loss_mask.sum().to(dtype=torch.float64)
+            epoch_objective.add_(torch.stack((loss_nats.detach().to(dtype=torch.float64) * n_loss, n_loss)))
+
+        def _close_epoch(net: nn.Module, epoch: int) -> None:
+            """At a trajectory epoch keep the weights and record the readouts; then reset the epoch's sums."""
+            if epoch in grid_set:
+                obj = all_reduce_sum_f64(epoch_objective.tolist(), device=ctx.device, is_distributed=ctx.is_distributed)
+                if not obj[1] > 0.0:
+                    raise RuntimeError(f"Epoch {epoch} of {cid} trained on no masked residue")
+                if ctx.rank == 0:
+                    atomic_torch_save(
+                        weights_dir / f"epoch_{epoch:0{epoch_width}d}.pt",
+                        {
+                            "cfg_tag": cfg_tag,
+                            "epoch": int(epoch),
+                            "model_state_dict": {k: v.detach().cpu() for k, v in net.state_dict().items()},
+                        },
+                    )
+                readout_kw: dict[str, Any] = {
+                    "forward_batch": mbs,
+                    "precision": precision,
+                    "n_draws": eval_draws,
+                    "eval_seed": readout["eval_seed"],
+                    "ctx": ctx,
                 }
-            )
+                train_rd = _random_pool_readout(net, eval_aa_slice, **readout_kw)
+                held_rd = _random_pool_readout(net, heldout_store, unigram_log_q=unigram_log_q, **readout_kw)
+                trajectory.append(
+                    {
+                        "epoch": int(epoch),
+                        "L_train": float(train_rd["L"]),
+                        "L_objective_epoch_mean": float(obj[0] / obj[1] / LN2),
+                        "L_heldout_raw": float(held_rd["L"]),
+                        "L_heldout_cal": float(held_rd["L_cal"]),
+                        "T_heldout": float(held_rd["T"]),
+                        "H_unigram": float(held_rd["H_unigram"]),
+                    }
+                )
+            epoch_objective.zero_()
 
         # Fast pre-collated full-pool path for single-rank compact calibration pools
         full_pool_single_step = (
@@ -4354,45 +4402,23 @@ def calibrate_pure_random_supply(
             gen_full.manual_seed(int(seed) + 7919)
             if full_gen_state is not None:
                 gen_full.set_state(full_gen_state)
-            if use_bpe:
-                assert rand_sub_store is not None and rand_tokenizer is not None
-                f_bt, f_btl, f_baal = rand_sub_store.collate_indices(
-                    all_pool_idx, device=ctx.device, pad_to_multiple=8
-                )
-            else:
-                f_bt, f_bll = rand_aa_store.collate_indices(
-                    all_pool_idx, device=ctx.device, pad_to_multiple=8
-                )
+            f_bt, f_bll = rand_aa_store.collate_indices(all_pool_idx, device=ctx.device, pad_to_multiple=8)
             n_full_epochs = target_realized_toks // d_rand_realized
             v_warm = max(1, int(round(0.04 * float(n_full_epochs))))
             for ep_i in range(cur_ep, n_full_epochs + 1):
                 # Global RNG (Engram dropout) is a pure function of the step so resume is exact
                 torch.manual_seed(int(seed) + DROPOUT_SEED_OFFSET + 7919 * ep_i)
-                if use_bpe:
-                    assert rand_tokenizer is not None
-                    ps = prepare_subword_objective_batch(
-                        "mlm_15",
-                        f_bt,
-                        f_btl,
-                        f_baal,
-                        tokenizer=rand_tokenizer,
-                        mask_fraction=mask_rate,
-                        generator=gen_full,
-                    )
-                    with ac_ctx:
-                        lg = train_mod(ps.input_ids, ps.attention_mask, right_padded=True)
-                    loss_s = compute_subword_objective_loss(lg, ps)
-                else:
-                    pa = prepare_mlm15_batch(
-                        f_bt,
-                        f_bll,
-                        mask_fraction=mask_rate,
-                        objective="mlm_15",
-                        generator=gen_full,
-                    )
-                    with ac_ctx:
-                        lg = train_mod(pa.input_ids, pa.attention_mask, right_padded=True)
-                    loss_s = compute_objective_loss(lg, pa)
+                pa = prepare_mlm15_batch(
+                    f_bt,
+                    f_bll,
+                    mask_fraction=mask_rate,
+                    objective="mlm_15",
+                    generator=gen_full,
+                )
+                with ac_ctx:
+                    lg = train_mod(pa.input_ids, pa.attention_mask, right_padded=True)
+                loss_s = compute_objective_loss(lg, pa)
+                _add_epoch_objective(loss_s, pa.loss_mask)
                 loss_s.backward()
                 seen_toks += d_rand_realized
                 g_step += 1
@@ -4408,7 +4434,7 @@ def calibrate_pure_random_supply(
                 opt.step()
                 opt.zero_grad(set_to_none=True)
                 cur_ep = ep_i + 1
-                _record_epoch(model, ep_i)
+                _close_epoch(model, ep_i)
                 if (time.perf_counter() - last_ckpt_t) >= float(checkpoint_interval_sec):
                     _save_ckpt(model, opt, cur_ep, 0, gen_full.get_state())
                     last_ckpt_t = time.perf_counter()
@@ -4443,47 +4469,25 @@ def calibrate_pure_random_supply(
 
                 if my_idx.size == 0:
                     d_i = np.asarray([0], dtype=np.int64)
-                    if use_bpe:
-                        assert rand_sub_store is not None
-                        dt, dtl, _ = rand_sub_store.collate_indices(d_i, device=ctx.device, pad_to_multiple=8)
-                        dv = torch.arange(dt.shape[1], device=ctx.device).unsqueeze(0) < dtl.unsqueeze(1)
-                        with ac_ctx:
-                            dlg = train_mod(dt, dv, right_padded=True)
-                    else:
-                        dt, dll = rand_aa_store.collate_indices(d_i, device=ctx.device, pad_to_multiple=8)
-                        dv = torch.arange(dt.shape[1], device=ctx.device).unsqueeze(0) < dll.unsqueeze(1)
-                        with ac_ctx:
-                            dlg = train_mod(dt, dv, right_padded=True)
+                    dt, dll = rand_aa_store.collate_indices(d_i, device=ctx.device, pad_to_multiple=8)
+                    dv = torch.arange(dt.shape[1], device=ctx.device).unsqueeze(0) < dll.unsqueeze(1)
+                    with ac_ctx:
+                        dlg = train_mod(dt, dv, right_padded=True)
                     loss_s = dlg.float().sum() * 0.0
                 else:
                     r_scale = float(ctx.world_size) / float(max(1, act_r))
-                    if use_bpe:
-                        assert rand_sub_store is not None and rand_tokenizer is not None
-                        bt, btl, baal = rand_sub_store.collate_indices(my_idx, device=ctx.device, pad_to_multiple=8)
-                        ps = prepare_subword_objective_batch(
-                            "mlm_15",
-                            bt,
-                            btl,
-                            baal,
-                            tokenizer=rand_tokenizer,
-                            mask_fraction=mask_rate,
-                            generator=gen,
-                        )
-                        with ac_ctx:
-                            lg = train_mod(ps.input_ids, ps.attention_mask, right_padded=True)
-                        rl = compute_subword_objective_loss(lg, ps)
-                    else:
-                        bt, bll = rand_aa_store.collate_indices(my_idx, device=ctx.device, pad_to_multiple=8)
-                        pa = prepare_mlm15_batch(
-                            bt,
-                            bll,
-                            mask_fraction=mask_rate,
-                            objective="mlm_15",
-                            generator=gen,
-                        )
-                        with ac_ctx:
-                            lg = train_mod(pa.input_ids, pa.attention_mask, right_padded=True)
-                        rl = compute_objective_loss(lg, pa)
+                    bt, bll = rand_aa_store.collate_indices(my_idx, device=ctx.device, pad_to_multiple=8)
+                    pa = prepare_mlm15_batch(
+                        bt,
+                        bll,
+                        mask_fraction=mask_rate,
+                        objective="mlm_15",
+                        generator=gen,
+                    )
+                    with ac_ctx:
+                        lg = train_mod(pa.input_ids, pa.attention_mask, right_padded=True)
+                    rl = compute_objective_loss(lg, pa)
+                    _add_epoch_objective(rl, pa.loss_mask)
                     loss_s = (rl * r_scale) / float(g_acc)
 
                 loss_s.backward()
@@ -4513,7 +4517,7 @@ def calibrate_pure_random_supply(
                         _save_ckpt(model, opt, cur_ep, ms_i + 1, None)
                         last_ckpt_t = time.perf_counter()
             ms_start = 0
-            _record_epoch(model, cur_ep)
+            _close_epoch(model, cur_ep)
             cur_ep += 1
 
         if not trajectory or int(trajectory[-1]["epoch"]) != int(epochs):
@@ -4521,17 +4525,20 @@ def calibrate_pure_random_supply(
         rec = {
             "config_id": cid,
             "scale_id": canon_scale,
-            "training_mask_rate": float(mask_rate),
-            "vocab_mode": rand_tokenizer.mode if rand_tokenizer is not None else "aa20",
-            "bpe_vocab_size": int(bpe_vocab_size),
+            "target_p_total": int(nominal_p),
             "d_rand_tokens": d_rand_realized,
             "heldout_reference_tokens": int(heldout_store.total_tokens),
+            "seq_len": int(seq_len),
+            "seed": int(seed),
             "epochs": int(epochs),
             "realized_tokens_seen": int(seen_toks),
             "H_0": float(LOG2_20),
             "memorization_reference": SUPPLY_REFERENCE_PROTOCOL,
+            "training": training,
+            "readout": readout,
             "trajectory_epoch_grid": grid,
             "trajectory": trajectory,
+            "trajectory_weights_dir": weights_dir.relative_to(out_root).as_posix(),
             "parameter_counts": p_counts,
             "architecture_meta": arch_meta,
             "wall_sec": round(float(wall_prev + (time.perf_counter() - t0)), 4),
@@ -4560,14 +4567,6 @@ def calibrate_pure_random_supply(
         "configs": per_config_results,
         "supply": supply_constants_from_trajectories(per_config_results),
     }
-    if (
-        CONFIG_A_ID in per_config_results
-        and CONFIG_B_ID in per_config_results
-        and any(k in per_config_results for k in (CONFIG_C_MLM40_ID, CONFIG_C_MLM15_ID))
-    ):
-        c_key = CONFIG_C_MLM40_ID if CONFIG_C_MLM40_ID in per_config_results else CONFIG_C_MLM15_ID
-        c_final = {cid: float(v["c_final"]) for cid, v in summary["supply"]["configs"].items()}
-        summary["supply_ordering_verified"] = bool(c_final[CONFIG_A_ID] > c_final[CONFIG_B_ID] > c_final[c_key] > 0.0)
 
     if ctx.rank == 0:
         write_json_with_sha256(out_root / "random_supply_calibration.json", summary)
@@ -4601,19 +4600,6 @@ DEMAND_DECISION_RULE_TEXT: str = (
     "calibration M and is reported only. Secondary (reported, not decisive): the same statistics for "
     "family and shared and for the other theta, 95% prediction-interval coverage, and the collapse RMSD "
     "ratio of normalized curves with P rescaled by K_reuse(M) versus unrescaled."
-)
-
-SUPPLY_DECISION_RULE_TEXT: str = (
-    "Primary statistic: observable reuse at theta = 0.90 at the frozen reference M. After unblinding, "
-    "P_theta_obs_j is computed for each blind config j with the frozen model-free definition over the "
-    "frozen analysis tiers. e_recip_j = |ln(P_hat_recip_j / P_theta_obs_j)| with P_hat_recip_j = "
-    "(c_A / c_j) P_theta_A; e_null_j = |ln(P_theta_A / P_theta_obs_j)| (parameter_count_only null). "
-    "supported: for every blind config e_recip_j < e_null_j AND e_recip_j <= ln 1.5. refuted: for every "
-    "blind config e_null_j < e_recip_j AND e_recip_j > ln 1.5 (the observed ratio P_theta_obs_j / "
-    "P_theta_A differs from c_A / c_j by more than a factor 1.5). Otherwise inconclusive, including any "
-    "unresolved primary P_theta. Secondary (reported, not decisive): family and shared, the other theta, "
-    "95% prediction-interval coverage, and the collapse RMSD ratio of normalized curves against ln(c_j P) "
-    "versus ln P."
 )
 
 
@@ -4978,6 +4964,68 @@ def fit_demand_models(
     return fits
 
 
+CENSORED_SHIFT_INTERVAL_NOTE: str = (
+    "Bootstrap draws whose best shift pins at an end of the admissible range are kept, at that end, and the "
+    "percentiles are order statistics of the kept draws, so an end of the interval is `null` (open) when more "
+    "than 2.5% of draws pin there. Dropping pinned draws would pull both percentiles inward and could exclude a "
+    "reference value the draws do not exclude. `pinned_fraction` is the share at each end and belongs with the "
+    "interval: when a reference value lies beyond an end of `admissible_shift_range` the interval cannot cover "
+    "it whatever the data say, so `interval_covers` is `null` there and the pinned fraction at that end is what "
+    "bears on the comparison. Only draws with no admissible shift at all are unresolved and dropped."
+)
+
+
+def _censored_shift_interval(draws: np.ndarray | None) -> dict[str, Any]:
+    """`CENSORED_SHIFT_INTERVAL_NOTE`: the 95% interval of shift draws, with pinned draws kept at their end.
+
+    An open end is `None` rather than an infinity, so the receipt stays valid JSON; `_interval_covers` and
+    `_fmt_interval` read `None` as unbounded on that side.
+    """
+    if draws is None:
+        return {"interval95": None, "n_draws": None, "n_unresolved_draws": None, "pinned_fraction": None}
+    unresolved = np.isnan(draws)
+    kept = draws[~unresolved]
+    bounds = (
+        [float(np.quantile(kept, q, method=m)) for q, m in ((0.025, "lower"), (0.975, "higher"))]
+        if kept.size
+        else None
+    )
+    # Open at both ends is not an interval: every draw pinned, so the draws have located nothing.
+    if bounds is not None and not any(np.isfinite(b) for b in bounds):
+        bounds = None
+    return {
+        "interval95": [None if not np.isfinite(b) else b for b in bounds] if bounds is not None else None,
+        "n_draws": int(draws.size),
+        "n_unresolved_draws": int(unresolved.sum()),
+        "pinned_fraction": {
+            "low": float(np.mean(draws == -np.inf)),
+            "high": float(np.mean(draws == np.inf)),
+        },
+        "note": CENSORED_SHIFT_INTERVAL_NOTE,
+    }
+
+
+def _interval_covers(interval: Sequence[float | None] | None, reference: float | None) -> bool | None:
+    """Whether a possibly open-ended interval covers a reference value; `None` when either is absent."""
+    if interval is None or reference is None:
+        return None
+    lo, hi = interval
+    return bool((lo is None or lo <= reference) and (hi is None or reference <= hi))
+
+
+def _beyond_admissible_end(admissible: Sequence[float] | None, reference: float | None) -> str | None:
+    """Which end of the admissible shifts a reference value lies beyond, if any.
+
+    A value outside that range is one the estimator cannot return, so an interval that misses it is no
+    evidence about it; the pinned fraction at that end is.
+    """
+    if admissible is None or reference is None:
+        return None
+    if reference < admissible[0]:
+        return "low"
+    return "high" if reference > admissible[1] else None
+
+
 def _pi95(draws: np.ndarray) -> list[float] | None:
     if draws.shape[0] == 0:
         return None
@@ -5120,8 +5168,8 @@ def _demand_blind_run_id(m_val: int, scale_id: str, seed: int) -> str:
     return slugify_token(f"demand_blind_m{int(m_val)}_{scale_id}_seed{int(seed)}")
 
 
-def _supply_blind_run_id(config_id: str, m_val: int, scale_id: str, seed: int) -> str:
-    return slugify_token(f"supply_blind_{config_id}_m{int(m_val)}_{scale_id}_seed{int(seed)}")
+def _supply_collapse_run_id(m_val: int, scale_id: str, seed: int) -> str:
+    return slugify_token(f"supply_collapse_config_b_m{int(m_val)}_{scale_id}_seed{int(seed)}")
 
 
 def _load_completed_receipts(
@@ -5235,21 +5283,9 @@ PER_RUN_SPEC_FIELDS: frozenset[str] = frozenset(
 )
 
 
-def _cell_training_fields(
-    design: Mapping[str, Any],
-    scale_id: str,
-    config: tuple[str, Mapping[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Every non-per-run run-spec field of a design tier (optionally overridden for a blind supply config)."""
-    out = {**design["global"], **design["tier_templates"][scale_id], "scale_id": scale_id}
-    if config is not None:
-        cid, cfg = config
-        out.update(
-            config_id=cid,
-            training_mask_rate=float(cfg["training_mask_rate"]),
-            bpe_vocab_size=int(cfg["bpe_vocab_size"]),
-        )
-    return out
+def _cell_training_fields(design: Mapping[str, Any], scale_id: str) -> dict[str, Any]:
+    """Every non-per-run run-spec field of a design tier."""
+    return {**design["global"], **design["tier_templates"][scale_id], "scale_id": scale_id}
 
 
 def _load_design_receipts(
@@ -5881,264 +5917,363 @@ def evaluate_demand_blind(
     return receipt
 
 
-def _supply_constant(sup: Mapping[str, Any], *, allow_unconverged: bool) -> tuple[float | None, str | None]:
-    """Supply constant of one config from `supply_constants_from_trajectories` output, or why it is unusable."""
-    if sup["convergence"]["status"] == "converged":
-        c_val = float(sup["c_infty"])
-    elif allow_unconverged:
-        c_val = float(sup["c_final"])
-    else:
-        return None, f"c_infty not converged ({sup['convergence']})"
-    if not c_val > 0.0:
-        return None, f"non-positive supply constant {c_val}"
-    return c_val, None
+def _admissible_shifts(ref_log_p: np.ndarray, log_p: np.ndarray) -> np.ndarray:
+    """Candidate shifts: the grid over `[-ln 8, ln 8]`, kept where at least `SUPPLY_SHIFT_MIN_TIERS` shifted
+    abscissae `ln P_t + delta` lie inside the reference range (a contiguous stretch of the grid)."""
+    n_half = int(math.ceil(SUPPLY_SHIFT_SEARCH_LOG_RANGE / SUPPLY_SHIFT_GRID_STEP))
+    grid = np.linspace(-SUPPLY_SHIFT_SEARCH_LOG_RANGE, SUPPLY_SHIFT_SEARCH_LOG_RANGE, 2 * n_half + 1)
+    shifted = log_p[None, :] + grid[:, None]
+    n_inside = ((shifted >= ref_log_p[0]) & (shifted <= ref_log_p[-1])).sum(axis=1)
+    return grid[n_inside >= SUPPLY_SHIFT_MIN_TIERS]
 
 
-def classify_supply_verdict(per_config: Mapping[str, Mapping[str, float | None]]) -> dict[str, Any]:
-    """Apply the pre-registered Exp-2 decision rule (`SUPPLY_DECISION_RULE_TEXT`)."""
-    complete = bool(per_config) and all(
-        v.get("e_reciprocity") is not None and v.get("e_null") is not None for v in per_config.values()
-    )
-    supported = complete and all(
-        float(v["e_reciprocity"]) < float(v["e_null"]) and float(v["e_reciprocity"]) <= DECISION_LOG_ERROR_TOLERANCE
-        for v in per_config.values()
-    )
-    refuted = complete and all(
-        float(v["e_null"]) < float(v["e_reciprocity"]) and float(v["e_reciprocity"]) > DECISION_LOG_ERROR_TOLERANCE
-        for v in per_config.values()
-    )
-    verdict = "supported" if supported else ("refuted" if refuted else "inconclusive")
-    return {"verdict": verdict, "complete": complete}
+def admissible_log_shift_range(ref_p_tiers: Sequence[float], p_tiers: Sequence[float]) -> list[float] | None:
+    """Smallest and largest candidate shift (`_admissible_shifts`); `None` when no shift is admissible."""
+    ok = _admissible_shifts(np.log(np.asarray(ref_p_tiers, dtype=np.float64)), np.log(np.asarray(p_tiers, dtype=np.float64)))
+    return [float(ok.min()), float(ok.max())] if ok.size else None
 
 
-def freeze_supply_predictions(
-    random_supply_jsons: Sequence[Path | str],
-    output_pred_json: Path | str | None = None,
+def _shared_curve_fits(
+    shifts: np.ndarray,
+    ref_x: np.ndarray,
+    ref_means: np.ndarray,
+    ref_n_seeds: np.ndarray,
+    x: np.ndarray,
+    tier_means: np.ndarray,
+    n_seeds: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per candidate shift, the least-squares polynomial of degree `SUPPLY_SHIFT_CURVE_DEGREE` through every
+    run of both curves (tier means weighted by their seed counts), the second curve read at `x + delta`:
+    coefficients `[n_shifts, degree + 1]` in ascending powers of the abscissa, and the residual sum of squares
+    over runs. Every tier of both curves enters the fit at every shift."""
+    abscissa = np.concatenate([np.broadcast_to(ref_x, (shifts.size, ref_x.size)), x[None, :] + shifts[:, None]], axis=1)
+    design = abscissa[:, :, None] ** np.arange(SUPPLY_SHIFT_CURVE_DEGREE + 1)
+    values, weights = np.concatenate([ref_means, tier_means]), np.concatenate([ref_n_seeds, n_seeds])
+    weighted = (design * weights[None, :, None]).transpose(0, 2, 1)
+    coef = np.linalg.solve(weighted @ design, weighted @ values[:, None])[:, :, 0]
+    residual = values[None, :] - (design @ coef[:, :, None])[:, :, 0]
+    return coef, (weights[None, :] * residual**2).sum(axis=1)
+
+
+def estimate_horizontal_log_shift(
+    ref_p_tiers: Sequence[float],
+    ref_tier_means: Sequence[float],
+    p_tiers: Sequence[float],
+    tier_means: Sequence[float],
     *,
-    frozen_demand_json: Path | str | None = None,
-    reference_m: int = 1024,
-    supply_scale_id: str | None = None,
-    blind_configs: Sequence[str] = (CONFIG_B_ID, CONFIG_C_MLM40_ID),
-    allow_unconverged: bool = False,
-    allow_scale_dependent_ratio: bool = False,
-    n_bootstrap: int = DEFAULT_BOOTSTRAP_DRAWS,
-    bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
-    repo_root: Path | str | None = None,
+    ref_n_seeds: Sequence[int],
+    n_seeds: Sequence[int],
 ) -> dict[str, Any]:
-    """Freeze Exp-2 reciprocity predictions `P_hat_theta,j = (c_A / c_j) P_theta,A` at `reference_m`.
+    """Horizontal log-shift `delta_hat` of a capacity curve against a reference curve, `y(P) = y_ref(P e^delta)`.
 
-    Config A's curve is the Exp-1 calibration cells of the committed frozen demand file at a calibration
-    `reference_m` (supply predictions never read a blind tier); `c_j` comes from random-supply calibrations
-    (one JSON per scale) with the common reference `H_ref` recomputed over all configs of that scale
-    (`supply_constants_from_trajectories`). Fails when Config A's primary statistic resolves in fewer than
-    95% of bootstrap draws, on unusable or unconverged supply records (unless `allow_unconverged`), and
-    when `c_A / c_j` varies by more than 25% across scales (unless `allow_scale_dependent_ratio`); both
-    overrides are recorded.
+    Both curves are taken as one smooth curve in `ln P`, a polynomial of degree `SUPPLY_SHIFT_CURVE_DEGREE`,
+    the second read at `ln P + delta`. For every candidate shift the polynomial is fitted by least squares to
+    all runs of both curves (`_shared_curve_fits`), and `delta_hat` minimizes the residual sum of squares
+    (grid search, then a local refinement around the grid minimum). Every tier enters at every candidate, so
+    the estimate cannot choose which tiers to compare; no vertical offset is fitted. The candidates are the
+    shifts in `[-ln 8, ln 8]` that keep at least `SUPPLY_SHIFT_MIN_TIERS` shifted tiers inside the reference
+    curve's range (`_admissible_shifts`), which bounds how far the two curves may be pulled apart.
+    Unresolved when the reference curve has fewer than two tiers, no shift is admissible or the minimum lies
+    at an end of the admissible shifts.
+
+    A resolved result also gives the residual mean square of the fit (per run, over the tiers of both curves
+    minus the `degree + 2` fitted parameters; compare with the seed variance), the number of shifted tiers
+    inside the reference range and the mean slope of the fitted curve per unit `ln P` over the shifted tiers.
     """
-    out_path = (
-        Path(output_pred_json).resolve() if output_pred_json is not None else (CODE_ROOT / FROZEN_SUPPLY_REL_PATH)
+    ref_log_p = np.log(np.asarray(ref_p_tiers, dtype=np.float64))
+    log_p = np.log(np.asarray(p_tiers, dtype=np.float64))
+    if np.any(np.diff(ref_log_p) <= 0.0) or np.any(np.diff(log_p) <= 0.0):
+        raise ValueError("Capacity tiers of both curves must be strictly increasing")
+    unresolved = {
+        "status": "unresolved",
+        "delta_hat": None,
+        "residual_mean_square": None,
+        "n_tiers_inside_reference_range": None,
+        "curve_slope_per_ln_P": None,
+        "pinned_end": None,
+    }
+    if ref_log_p.size < 2:
+        return {**unresolved, "reason": "fewer_than_two_reference_tiers"}
+    candidates = _admissible_shifts(ref_log_p, log_p)
+    if candidates.size == 0:
+        return {**unresolved, "reason": "fewer_than_min_tiers_inside_reference_range"}
+    center = float(ref_log_p.mean())
+    curves = (
+        ref_log_p - center,
+        np.asarray(ref_tier_means, dtype=np.float64),
+        np.asarray(ref_n_seeds, dtype=np.float64),
+        log_p - center,
+        np.asarray(tier_means, dtype=np.float64),
+        np.asarray(n_seeds, dtype=np.float64),
     )
-    repo_top = _prepare_frozen_output(out_path)
-    demand_p = Path(frozen_demand_json) if frozen_demand_json is not None else CODE_ROOT / FROZEN_DEMAND_REL_PATH
-    demand, demand_rel, demand_sha = _verify_committed_frozen_file(demand_p, repo_root, FROZEN_DEMAND_PREDICTION_SCHEMA)
+    _, rss = _shared_curve_fits(candidates, *curves)
+    i = int(np.argmin(rss))
+    if i == 0 or i == candidates.size - 1:
+        # The best shift of these curves is at or beyond an end of the admissible range. `delta_hat` stays
+        # unresolved, because the bound is not an estimate, but which end it is bears on the direction and a
+        # bootstrap draw is censored there rather than missing.
+        return {
+            **unresolved,
+            "reason": "minimum_at_end_of_admissible_shifts",
+            "pinned_end": "low" if i == 0 else "high",
+        }
+    n_fine = int(round((candidates[i + 1] - candidates[i - 1]) / SUPPLY_SHIFT_REFINEMENT_STEP))
+    fine = np.linspace(candidates[i - 1], candidates[i + 1], n_fine + 1)
+    coef, rss_fine = _shared_curve_fits(fine, *curves)
+    j = int(np.argmin(rss_fine))
+    shifted = log_p + fine[j]
+    ends = np.asarray([shifted[0], shifted[-1]]) - center
+    g_lo, g_hi = np.polynomial.polynomial.polyval(ends, coef[j])
+    return {
+        "status": "resolved",
+        "reason": None,
+        "delta_hat": float(fine[j]),
+        "residual_mean_square": float(rss_fine[j] / (ref_log_p.size + log_p.size - SUPPLY_SHIFT_CURVE_DEGREE - 2)),
+        "n_tiers_inside_reference_range": int(((shifted >= ref_log_p[0]) & (shifted <= ref_log_p[-1])).sum()),
+        "curve_slope_per_ln_P": float((g_hi - g_lo) / (ends[1] - ends[0])),
+    }
 
-    ref_m = int(reference_m)
-    if ref_m not in demand["calibration_m_tiers"]:
-        raise ValueError(f"--reference-m {ref_m} must be an Exp-1 calibration M {demand['calibration_m_tiers']}")
-    ref_source: dict[str, Any] = {"kind": "demand_calibration_cells", "frozen_demand_sha256": demand_sha}
-    tiers = list(demand["analysis_tiers"])
-    cells_a = _restrict_to_tiers(demand["calibration_cells"][str(ref_m)], tiers, f"Config A at M={ref_m}")
 
-    bld_cfgs = [str(c).strip().lower() for c in blind_configs]
-    if CONFIG_A_ID in bld_cfgs or not bld_cfgs:
-        raise ValueError(f"Blind configs must be non-empty and exclude {CONFIG_A_ID}")
-    scales: dict[str, tuple[Path, dict[str, Any]]] = {}
-    for raw_p in random_supply_jsons:
-        p = Path(raw_p).resolve()
-        sha_rand = _require_sha256_sidecar(p)
-        doc = _require_schema(json.loads(p.read_text(encoding="utf-8")), p, ACCEPTED_RANDOM_SUPPLY_SCHEMAS)
-        sc_id = str(doc["calibration_scale_id"])
-        if sc_id in scales:
-            raise RuntimeError(f"Two random-supply calibrations for scale {sc_id!r}")
-        doc["_sha256"] = sha_rand
-        scales[sc_id] = (p, doc)
-    if not scales:
-        raise ValueError("Pass at least one random-supply calibration JSON")
-    c_by_scale: dict[str, dict[str, float]] = {}
-    reference_by_scale: dict[str, dict[str, Any]] = {}
-    unusable: list[str] = []
-    for sc_id, (p, doc) in scales.items():
-        recs = doc["configs"]
-        bad = {cid: why for cid, rec in recs.items() if (why := _supply_record_problem(rec)) is not None}
-        bad.update({cid: "missing" for cid in (CONFIG_A_ID, *bld_cfgs) if cid not in recs})
-        if bad:
-            unusable.extend(f"{p} [{cid}]: {why}" for cid, why in sorted(bad.items()))
-            continue
-        reference_by_scale[sc_id] = supply_constants_from_trajectories(recs)
-        for cid in (CONFIG_A_ID, *bld_cfgs):
-            c_val, why = _supply_constant(reference_by_scale[sc_id]["configs"][cid], allow_unconverged=allow_unconverged)
-            if why is not None:
-                unusable.append(f"{p} [{cid}]: {why}")
-            else:
-                c_by_scale.setdefault(sc_id, {})[cid] = float(c_val)
-    if unusable:
-        raise RuntimeError("Unusable random-supply calibration records:\n" + "\n".join(unusable))
-    if supply_scale_id is None:
-        if len(scales) != 1:
-            raise ValueError(f"Several calibrated scales {sorted(scales)}; choose one with --supply-scale")
-        sel_scale = next(iter(scales))
-    else:
-        sel_scale = parse_nominal_params(supply_scale_id)[0]
-        if sel_scale not in scales:
-            raise ValueError(f"--supply-scale {supply_scale_id!r} not among calibrated scales {sorted(scales)}")
-    ratios = {cid: {sc: c_by_scale[sc][CONFIG_A_ID] / c_by_scale[sc][cid] for sc in sorted(scales)} for cid in bld_cfgs}
-    spread = {cid: max(r.values()) / min(r.values()) - 1.0 for cid, r in ratios.items()}
-    violations = {cid: s for cid, s in spread.items() if s > SUPPLY_RATIO_SCALE_TOLERANCE}
-    if violations and not allow_scale_dependent_ratio:
-        raise RuntimeError(f"c_A / c_j differs by more than 25% across scales: {violations} (ratios {ratios})")
+def _curve_of_cells(cells: Sequence[Mapping[str, Any]]) -> tuple[list[float], list[np.ndarray]]:
+    """`(P_total per tier, per-seed primary observable per tier)` of one configuration's analysis cells."""
+    return [float(c["P_total"]) for c in cells], [_cell_observable(c, PRIMARY_OBSERVABLE) for c in cells]
 
-    rng = np.random.default_rng(int(bootstrap_seed))
-    boot_a = bootstrap_threshold_capacities({ref_m: cells_a}, n_draws=int(n_bootstrap), rng=rng)
-    profiles_a = {y: _threshold_profile(cells_a, y) for y in DEMAND_OBSERVABLES}
-    prim_key = _theta_key(PRIMARY_THRESHOLD)
-    if profiles_a[PRIMARY_OBSERVABLE]["P_theta"][prim_key]["status"] != "resolved":
-        raise RuntimeError(
-            f"Primary statistic unresolved for Config A at M={ref_m}: "
-            f"{profiles_a[PRIMARY_OBSERVABLE]['P_theta'][prim_key]}"
-        )
-    prim_valid = float(np.mean(np.isfinite(boot_a[(PRIMARY_OBSERVABLE, PRIMARY_THRESHOLD)][:, 0])))
-    if prim_valid < MIN_VALID_BOOTSTRAP_FRACTION:
-        raise RuntimeError(
-            f"Primary statistic ({PRIMARY_OBSERVABLE}, theta={prim_key}) for Config A at M={ref_m} resolves in "
-            f"{prim_valid:.1%} of bootstrap draws, fewer than {MIN_VALID_BOOTSTRAP_FRACTION:.0%}"
-        )
-    sel_c = c_by_scale[sel_scale]
-    predictions: dict[str, dict[str, dict[str, Any]]] = {}
-    for cid in bld_cfgs:
-        ratio = sel_c[CONFIG_A_ID] / sel_c[cid]
-        predictions[cid] = {}
-        for y in DEMAND_OBSERVABLES:
-            predictions[cid][y] = {}
-            for t in THRESHOLD_GRID:
-                tk = _theta_key(t)
-                pa = profiles_a[y]["P_theta"][tk]
-                if pa["status"] != "resolved":
-                    predictions[cid][y][tk] = {"status": "unresolved", "config_a": pa}
-                    continue
-                draws_a = boot_a[(y, t)][:, 0]
-                draws_a = draws_a[np.isfinite(draws_a)]
-                eps_pool = np.log(draws_a) - math.log(float(pa["P_theta"]))
-                recip = ratio * draws_a * np.exp(rng.choice(eps_pool, size=draws_a.size)) if draws_a.size else draws_a
-                null = draws_a * np.exp(rng.choice(eps_pool, size=draws_a.size)) if draws_a.size else draws_a
-                predictions[cid][y][tk] = {
-                    "status": "resolved",
-                    "P_theta_A": float(pa["P_theta"]),
-                    "valid_bootstrap_fraction": float(draws_a.size) / float(n_bootstrap),
-                    "reciprocity": {"P_hat": ratio * float(pa["P_theta"]), "pi95": _pi95(recip)},
-                    "parameter_count_only": {"P_hat": float(pa["P_theta"]), "pi95": _pi95(null)},
-                }
 
-    tmpl_a = demand["blind_design"]["tier_templates"]
-    sel_doc = scales[sel_scale][1]
-    payload: dict[str, Any] = {
-        "schema": FROZEN_SUPPLY_PREDICTION_SCHEMA,
-        "protocol": FROZEN_PROTOCOL,
-        "experiment": EXPERIMENT_SUPPLY_COLLAPSE,
-        "frozen_at_utc": _now_utc(),
-        "frozen_at_git_commit": resolve_git_head_commit(repo_top),
-        "reference_m": ref_m,
-        "reference_config_id": CONFIG_A_ID,
-        "blind_configs": bld_cfgs,
-        "frozen_demand": {"rel_path": demand_rel, "sha256": demand_sha},
-        "reference_source": ref_source,
-        "analysis_tiers": tiers,
-        "threshold_grid": [_theta_key(t) for t in THRESHOLD_GRID],
-        "primary": {"observable": PRIMARY_OBSERVABLE, "theta": prim_key},
-        "bootstrap": {"n_draws": int(n_bootstrap), "rng_seed": int(bootstrap_seed)},
-        "config_a_cells": cells_a,
-        "config_a_profiles": profiles_a,
-        "supply": {
-            "selected_scale_id": sel_scale,
-            "reference_by_scale": reference_by_scale,
-            "c_by_scale": c_by_scale,
-            "c_by_config": sel_c,
-            "ratio_c_A_over_c_j_by_scale": ratios,
-            "ratio_relative_spread_by_config": spread,
-            "scale_robustness_checked": len(scales) >= 2,
-            "allow_scale_dependent_ratio": bool(allow_scale_dependent_ratio),
-            "allow_unconverged": bool(allow_unconverged),
-            "sources": {
-                sc: {"path": _code_relative_path(p), "sha256": doc["_sha256"], "epochs": int(doc["epochs"])}
-                for sc, (p, doc) in scales.items()
+POOLED_SCALE_BOOTSTRAP_NOTE: str = (
+    "Parametric bootstrap with percentile intervals. Seed noise along a curve is taken as Gaussian with one "
+    "standard deviation s, estimated from the within-cell sums of squares pooled over the curve's cells (df = "
+    "runs minus cells). Each draw first draws the scale, s*^2 = s^2 df / chi2_df, then every tier mean as its "
+    "observed mean plus s* z / sqrt(seeds in the tier): the interval of a tier mean is its Student-t interval "
+    "with df degrees of freedom, and a single-seed tier is drawn with the curve's s. A curve without a "
+    "replicated cell gives no interval. One s per curve is an assumption: where seed noise differs between "
+    "capacity tiers, the interval of one tier's offset is too narrow at a noisy tier and too wide at a quiet "
+    "one, while whole-curve quantities (shift, mean offset, trend) keep close to nominal coverage. Simulated "
+    "coverage: test_pooled_seed_noise_bootstrap_covers_at_its_nominal_level_with_three_seeds."
+)
+
+
+def _curve_seed_sd(cell_values: Sequence[np.ndarray]) -> dict[str, Any]:
+    """Within-cell seed standard deviation pooled over the cells of one curve (`None` without a replicated
+    cell) and its degrees of freedom."""
+    df = int(sum(v.size - 1 for v in cell_values))
+    ss = float(sum(float(np.sum((v - v.mean()) ** 2)) for v in cell_values))
+    return {"sd": math.sqrt(ss / df) if df > 0 else None, "df": df}
+
+
+def _tier_mean_draws(cell_values: Sequence[np.ndarray], *, n_draws: int, rng: np.random.Generator) -> np.ndarray | None:
+    """Draws `[n_draws, n_tiers]` of one curve's tier means (`POOLED_SCALE_BOOTSTRAP_NOTE`); `None` when the
+    curve has no replicated cell."""
+    seed_sd = _curve_seed_sd(cell_values)
+    if seed_sd["sd"] is None:
+        return None
+    means = np.asarray([float(v.mean()) for v in cell_values], dtype=np.float64)
+    n_seeds = np.asarray([v.size for v in cell_values], dtype=np.float64)
+    scale = seed_sd["sd"] * np.sqrt(seed_sd["df"] / rng.chisquare(seed_sd["df"], size=(int(n_draws), 1)))
+    return means + scale * rng.standard_normal((int(n_draws), means.size)) / np.sqrt(n_seeds)
+
+
+def _log_shift_draws(
+    ref_p_tiers: Sequence[float],
+    ref_draws: np.ndarray,
+    ref_n_seeds: Sequence[int],
+    p_tiers: Sequence[float],
+    draws: np.ndarray,
+    n_seeds: Sequence[int],
+) -> np.ndarray:
+    """`delta_hat` of every joint draw of the two curves' tier means.
+
+    A draw whose best shift pins at an end of the admissible range is censored there, as `-inf` or `+inf`:
+    its data want a shift at least that extreme. Only a draw with no admissible shift at all, which says
+    nothing about direction, is missing (`nan`). `_censored_shift_interval` reads the three apart.
+    """
+    out = np.full(ref_draws.shape[0], np.nan)
+    for b, (ref_means, means) in enumerate(zip(ref_draws, draws)):
+        res = estimate_horizontal_log_shift(ref_p_tiers, ref_means, p_tiers, means, ref_n_seeds=ref_n_seeds, n_seeds=n_seeds)
+        if res["status"] == "resolved":
+            out[b] = float(res["delta_hat"])
+        elif res.get("pinned_end") is not None:
+            out[b] = -np.inf if res["pinned_end"] == "low" else np.inf
+    return out
+
+
+def _residual_to_seed_variance(shift: Mapping[str, Any], *curves: Sequence[np.ndarray]) -> float | None:
+    """Residual mean square of a resolved shared-curve fit over the within-cell seed variance pooled over the
+    curves: about 1 when the tier means follow one smooth curve up to seed noise, larger when tiers deviate
+    from any smooth curve by more than that, which the bootstrap intervals (seed noise only) do not carry."""
+    seed = [_curve_seed_sd(cell_values) for cell_values in curves]
+    df = sum(s["df"] for s in seed)
+    sum_sq = sum(s["sd"] ** 2 * s["df"] for s in seed if s["df"] > 0)
+    if shift["residual_mean_square"] is None or sum_sq <= 0.0:
+        return None
+    return float(shift["residual_mean_square"] * df / sum_sq)
+
+
+def bootstrap_horizontal_log_shift(
+    ref_cells: Sequence[Mapping[str, Any]],
+    cells: Sequence[Mapping[str, Any]],
+    *,
+    n_draws: int,
+    rng: np.random.Generator,
+) -> np.ndarray | None:
+    """Parametric bootstrap of `delta_hat` (`POOLED_SCALE_BOOTSTRAP_NOTE`): the tier means of both curves are
+    drawn, the reference curve first. Returns `[n_draws]` with `nan` for unresolved draws, or `None` when a
+    curve has no replicated cell."""
+    ref_p, ref_vals = _curve_of_cells(ref_cells)
+    p, vals = _curve_of_cells(cells)
+    ref_draws = _tier_mean_draws(ref_vals, n_draws=n_draws, rng=rng)
+    draws = _tier_mean_draws(vals, n_draws=n_draws, rng=rng)
+    if ref_draws is None or draws is None:
+        return None
+    return _log_shift_draws(ref_p, ref_draws, [v.size for v in ref_vals], p, draws, [v.size for v in vals])
+
+
+def _supply_collapse_design(frozen_demand_json: Path | str | None = None) -> dict[str, Any]:
+    """The natural-data runs the supply-collapse test compares at M = `SUPPLY_REFERENCE_M`.
+
+    Config A: the calibration cells of the committed demand design at that M. Config B: the same tiers, seeds
+    and training template with Config B's model, ordered one seed of every tier at a time, largest tier first,
+    so that a full curve exists as early as possible. Per config: `{run_id: (M, tier, seed)}` and the run-spec
+    fields of every tier.
+    """
+    path = Path(frozen_demand_json) if frozen_demand_json is not None else CODE_ROOT / FROZEN_DEMAND_REL_PATH
+    demand = _require_schema(json.loads(path.read_text(encoding="utf-8")), path, FROZEN_DEMAND_PREDICTION_SCHEMA)
+    m_ref = SUPPLY_REFERENCE_M
+    tiers = [str(t) for t in demand["analysis_tiers"]]
+    design_a = demand["blind_design"]
+    design_b = {**design_a, "global": {**design_a["global"], "config_id": CONFIG_B_ID}}
+    cells_a = {str(c["scale_id"]): c for c in demand["calibration_cells"][str(m_ref)]}
+    seeds = {t: [int(sd) for sd in design_a["seeds_by_tier"][t]] for t in tiers}
+    return {
+        "m_superfamilies": m_ref,
+        "canonical_world_size": int(design_a["canonical_world_size"]),
+        "runs": {
+            CONFIG_A_ID: {
+                str(rid): (m_ref, t, int(sd))
+                for t in tiers
+                for rid, sd in zip(cells_a[t]["run_ids"], cells_a[t]["seeds"])
+            },
+            CONFIG_B_ID: {
+                _supply_collapse_run_id(m_ref, t, sd): (m_ref, t, sd)
+                for i in range(max(len(s) for s in seeds.values()))
+                for t in reversed(tiers)
+                for sd in seeds[t][i : i + 1]
             },
         },
-        "predictions": predictions,
-        "collapse_prediction": {
-            "method": (
-                "inter-curve RMSD of y(P) / y_top for Configs A, B, C on the common log10 grid against c_j P "
-                "versus against P"
-            ),
-        },
-        "decision_rule": {"text": SUPPLY_DECISION_RULE_TEXT, "log_error_tolerance": DECISION_LOG_ERROR_TOLERANCE},
-        "blind_design": {
-            "m_superfamilies": ref_m,
-            "configs": {
-                cid: {
-                    "training_mask_rate": float(sel_doc["configs"][cid]["training_mask_rate"]),
-                    "bpe_vocab_size": int(sel_doc["configs"][cid]["bpe_vocab_size"]),
-                }
-                for cid in bld_cfgs
-            },
-            "tiers": tiers,
-            "seeds_by_tier": demand["blind_design"]["seeds_by_tier"],
-            "tier_templates": {t: tmpl_a[t] for t in tiers},
-            "global": demand["blind_design"]["global"],
-            "canonical_world_size": int(demand["blind_design"]["canonical_world_size"]),
+        "tier_fields": {
+            cid: {t: _cell_training_fields(design, t) for t in tiers}
+            for cid, design in ((CONFIG_A_ID, design_a), (CONFIG_B_ID, design_b))
         },
     }
-    write_json_with_sha256(out_path, payload)
-    return payload
 
 
-def queue_supply_blind_specs(
+def queue_supply_collapse_specs(
     queue_json: Path | str,
     *,
-    frozen_pred_json: Path | str | None = None,
-    repo_root: Path | str | None = None,
+    frozen_demand_json: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Build the Config B / C blind queue at the frozen reference M from a committed frozen supply file."""
-    pred_p = Path(frozen_pred_json) if frozen_pred_json is not None else CODE_ROOT / FROZEN_SUPPLY_REL_PATH
-    frozen, rel_path, digest = _verify_committed_frozen_file(pred_p, repo_root, FROZEN_SUPPLY_PREDICTION_SCHEMA)
-    design = frozen["blind_design"]
-    m_val = int(design["m_superfamilies"])
-    specs: list[ProspectiveRunSpec] = []
-    for cid, cfg in design["configs"].items():
-        for sc_id in design["tiers"]:
-            for sd in design["seeds_by_tier"][sc_id]:
-                specs.append(
-                    ProspectiveRunSpec(
-                        run_id=_supply_blind_run_id(cid, m_val, sc_id, sd),
-                        experiment=EXPERIMENT_SUPPLY_COLLAPSE,
-                        phase=PHASE_BLIND,
-                        m_superfamilies=m_val,
-                        seed=int(sd),
-                        frozen_prediction_rel_path=rel_path,
-                        **_cell_training_fields(design, sc_id, (cid, cfg)),
-                    )
-                )
+    """Queue Config B's natural-data runs of the supply-collapse test (`_supply_collapse_design`).
+
+    The runs are an open measurement: they depend on no calibration output and no frozen supply file, and
+    workers execute them under `--allow-phase measurement`.
+    """
+    design = _supply_collapse_design(frozen_demand_json)
+    fields_b = design["tier_fields"][CONFIG_B_ID]
+    specs = [
+        ProspectiveRunSpec(
+            run_id=rid,
+            experiment=EXPERIMENT_SUPPLY_COLLAPSE,
+            phase=PHASE_MEASUREMENT,
+            m_superfamilies=m_val,
+            seed=sd,
+            **fields_b[tier],
+        )
+        for rid, (m_val, tier, sd) in design["runs"][CONFIG_B_ID].items()
+    ]
     payload = {
         "schema": PROSPECTIVE_QUEUE_SCHEMA,
         "experiment": EXPERIMENT_SUPPLY_COLLAPSE,
-        "phase": PHASE_BLIND,
+        "phase": PHASE_MEASUREMENT,
         "created_at_utc": _now_utc(),
-        "frozen_prediction_sha256": digest,
-        "blind_configs": list(design["configs"]),
-        "m_superfamilies": m_val,
+        "config_id": CONFIG_B_ID,
+        "m_superfamilies": design["m_superfamilies"],
         "n_specs": len(specs),
         "specs": [sp.to_dict() for sp in specs],
     }
     write_json_with_sha256(Path(queue_json).resolve(), payload)
     return payload
+
+
+# Name of a config's sealed record and of its rolling checkpoint, as `calibrate_pure_random_supply` writes them; a
+# calibration on a separately seeded pool ends in `_ds<data seed>`. A name that starts like a record of a known
+# config (`_RANDOM_SUPPLY_RECORD_PREFIX_RE`) but does not parse is an error, never skipped: the next naming change
+# would otherwise make records disappear and surface only as an empty directory.
+_RANDOM_SUPPLY_RECORD_PREFIX_RE = re.compile(
+    r"random_supply_(?P<config_id>" + "|".join(re.escape(cid) for cid in SUPPLY_CONFIG_IDS) + r")_"
+)
+_RANDOM_SUPPLY_TAG_RE = re.compile(
+    _RANDOM_SUPPLY_RECORD_PREFIX_RE.pattern
+    + r"(?P<scale_id>[^_]+)_d(?P<d_rand_tokens>\d+)_ep(?P<epochs>\d+)_s(?P<seed>\d+)(?:_ds(?P<data_seed>\d+))?"
+)
+
+
+def load_random_supply_records(calibration_dirs: Sequence[Path | str]) -> dict[str, dict[str, Any]]:
+    """Per-config random-supply records in `calibrate-random-supply` output directories, finished or running.
+
+    A finished config is its sealed record `random_supply_<config>_<scale>_d<D>_ep<E>_s<seed>.json`. A config
+    still training is read from its rolling checkpoint of the same name under `checkpoints/`: the trajectory
+    holds the grid epochs reached at the last checkpoint, pool size, epoch budget and seed come from the name,
+    and `P_total` from the architecture solver the model constructor calls. A finished record wins over a
+    leftover checkpoint; every record names its file (`source`) and says whether it is finished (`complete`).
+    """
+    found: dict[bool, dict[str, dict[str, Any]]] = {True: {}, False: {}}
+    for raw_dir in calibration_dirs:
+        root = Path(raw_dir).resolve()
+        if not root.is_dir():
+            raise NotADirectoryError(f"No directory of random-supply records at {root}")
+        before = sum(len(v) for v in found.values())
+        for complete, paths in ((True, root.glob("*.json")), (False, (root / "checkpoints").glob("*.pt"))):
+            for path in sorted(paths):
+                tag = _RANDOM_SUPPLY_TAG_RE.fullmatch(path.stem)
+                if tag is None:
+                    named = _RANDOM_SUPPLY_RECORD_PREFIX_RE.match(path.stem)
+                    if named is not None:
+                        raise ValueError(
+                            f"{path} is named like a random-supply record of {named['config_id']!r} but does not "
+                            f"parse as one (expected {_RANDOM_SUPPLY_TAG_RE.pattern}); it would otherwise be skipped"
+                        )
+                    continue
+                cid = tag["config_id"]
+                if cid in found[complete]:
+                    raise RuntimeError(
+                        f"{cid} has more than one calibration: {found[complete][cid]['source']} and {path.name}"
+                    )
+                if complete:
+                    rec = json.loads(path.read_text(encoding="utf-8"))
+                else:
+                    ck = torch.load(path, map_location="cpu", weights_only=False)
+                    contract = ck["resume_contract"]
+                    arch_meta = solve_prospective_config_architecture(
+                        cid, tag["scale_id"], target_p_total=parse_nominal_params(tag["scale_id"])[1]
+                    )[2]
+                    rec = {
+                        "config_id": cid,
+                        "d_rand_tokens": int(tag["d_rand_tokens"]),
+                        "epochs": int(tag["epochs"]),
+                        "seed": int(tag["seed"]),
+                        "memorization_reference": (
+                            SUPPLY_REFERENCE_PROTOCOL
+                            if contract["trajectory_fields"] == list(SUPPLY_TRAJECTORY_FIELDS)
+                            else None
+                        ),
+                        "readout": contract["readout"],
+                        "trajectory_epoch_grid": contract["trajectory_epoch_grid"],
+                        "trajectory": ck["trajectory"],
+                        "parameter_counts": {"n_params_total": int(arch_meta["n_params_total"])},
+                    }
+                found[complete][cid] = {**rec, "source": path.name, "complete": complete}
+        if sum(len(v) for v in found.values()) == before:
+            raise RuntimeError(f"No random-supply record, finished or running, in {root}: nothing has been written there yet")
+    return {**found[False], **found[True]}
 
 
 def _pairwise_inter_curve_dispersion(
@@ -6178,131 +6313,796 @@ def _pairwise_inter_curve_dispersion(
     }
 
 
+def _supply_collapse_rmsd(
+    curves: Mapping[str, tuple[Sequence[float], Sequence[float]]],
+    c_by_config: Mapping[str, float] | None,
+) -> dict[str, float | None]:
+    """RMSD between the tier-mean curves on their common overlap, against `P` and (given every `c_j`) `c_j P`."""
+
+    def _rmsd(log10_c: Mapping[str, float]) -> float | None:
+        prepared = [
+            (np.log10(np.asarray(p, dtype=np.float64)) + log10_c[cid], np.asarray(means, dtype=np.float64))
+            for cid, (p, means) in curves.items()
+        ]
+        disp = _pairwise_inter_curve_dispersion(prepared)
+        return float(disp["inter_curve_rmsd"]) if disp["overlap_span_log10"] > 0.0 else None
+
+    have_curves = all(len(p) > 0 for p, _ in curves.values())
+    raw = _rmsd(dict.fromkeys(curves, 0.0)) if have_curves else None
+    rescaled = (
+        _rmsd({cid: math.log10(float(c)) for cid, c in c_by_config.items()})
+        if have_curves and c_by_config is not None
+        else None
+    )
+    return {
+        "rmsd_against_P": raw,
+        "rmsd_against_c_j_P": rescaled,
+        "rmsd_ratio_rescaled_over_unrescaled": (
+            rescaled / raw if raw is not None and rescaled is not None and raw > 0.0 else None
+        ),
+    }
+
+
+def _supply_collapse_reading(
+    prediction: Mapping[str, Any],
+    shift: Mapping[str, Any],
+    offset: Mapping[str, Any],
+    runs_b: Mapping[str, Any],
+) -> str:
+    """Plain-language statement of the receipt's numbers; it adds no criterion of its own."""
+    d_pred, d_hat, interval = prediction["delta_pred"], shift["delta_hat"], shift["interval95"]
+    if d_pred is None:
+        why = (
+            "no trajectory epoch is reached by both calibrations"
+            if prediction["epoch"] is None
+            else f"a supply constant is zero or missing at epoch {prediction['epoch']}"
+        )
+        parts = [f"No prediction yet: {why}."]
+    else:
+        drift = prediction["log_ratio_drift_last_octave"]
+        parts = [
+            f"delta_pred = ln r = {d_pred:+.3f} at epoch {prediction['epoch']}"
+            + ("" if prediction["final"] else " (calibration not finished)")
+            + (f"; ln r moved {drift:+.3f} over the last octave of epochs." if drift is not None else "; its drift is undefined.")
+        ]
+    if d_hat is None:
+        parts.append(f"delta_hat is unresolved ({shift['reason']}).")
+    else:
+        boot = shift["bootstrap"]
+        seed_sd = boot["seed_sd_by_config"]
+        if boot["n_unresolved_draws"] is None:
+            lacking = [name for name, cid in (("Config A", CONFIG_A_ID), ("Config B", CONFIG_B_ID)) if seed_sd[cid]["sd"] is None]
+            parts.append(f"delta_hat = {d_hat:+.3f}, without an interval: no tier of {' and '.join(lacking)} has two seeds yet.")
+        else:
+            parts.append(
+                f"delta_hat = {d_hat:+.3f}"
+                + (f", {_fmt_interval(interval, '+.3f')}" if interval is not None else "")
+                + f" (seed noise pooled over {seed_sd[CONFIG_A_ID]['df']} degrees of freedom for Config A and "
+                f"{seed_sd[CONFIG_B_ID]['df']} for Config B; {boot['n_unresolved_draws']} of {boot['n_draws']} draws unresolved)."
+            )
+        if shift["residual_to_seed_variance"] is not None:
+            parts.append(
+                f"The tier means scatter about the fitted curve with {shift['residual_to_seed_variance']:.1f} times "
+                f"the seed variance; the interval carries seed noise only."
+            )
+        covers = shift["interval_covers"]
+        if covers["delta_null"] is not None:
+            named = [name for name, key in (("the prediction", "delta_pred"), ("the null delta = 0", "delta_null")) if covers[key]]
+            others = [name for name, key in (("the prediction", "delta_pred"), ("the null delta = 0", "delta_null")) if covers[key] is False]
+            parts.append(
+                "The interval "
+                + " and ".join(
+                    phrase
+                    for phrase in (
+                        "covers " + " and ".join(named) if named else "",
+                        "excludes " + " and ".join(others) if others else "",
+                    )
+                    if phrase
+                )
+                + "."
+            )
+        parts.append(
+            f"A uniform vertical offset of {offset['offset_bits_per_res']:+.4f} bits/res between the two curves "
+            f"would give the same delta_hat."
+        )
+    if runs_b["missing"]:
+        parts.append(f"{len(runs_b['missing'])} of {runs_b['n_expected']} Config B runs are missing.")
+    return " ".join(parts)
+
+
+SUPPLY_OFFSET_ALIASING_NOTE: str = (
+    "No vertical offset is fitted. Where the curves are close to linear in ln P, a uniform vertical offset "
+    "between them is indistinguishable from a horizontal shift: offset_bits_per_res = delta_hat x "
+    "shift.curve_slope_per_ln_P, the mean slope of the fitted curve over the shifted Config B tiers (Config B "
+    "above Config A when positive)."
+)
+
+
 def evaluate_supply_collapse(
+    calibration_dirs: Sequence[Path | str],
+    reference_runs_dir: Path | str,
     runs_dir: Path | str,
     output_receipt_json: Path | str,
     *,
-    frozen_pred_json: Path | str | None = None,
-    repo_root: Path | str | None = None,
-    live_dir: Path | str | None = None,
+    frozen_demand_json: Path | str | None = None,
+    n_bootstrap: int = DEFAULT_BOOTSTRAP_DRAWS,
+    bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
 ) -> dict[str, Any]:
-    """Unblind Exp-2: apply the frozen reciprocity decision rule to Config B / C blind receipts.
+    """Measure the supply collapse from whatever calibration epochs and Config B receipts exist.
 
-    Refuses to run unless every blind (config, tier, seed) of the frozen design has a sealed, canonically
-    trained receipt (`live_dir` defaults to `live/` beside `runs_dir`).
+    Prediction: `delta_pred = ln r(E)`, `r = c_B / c_A`, at the latest trajectory epoch both random-data
+    calibrations have reached (`load_random_supply_records` over `calibration_dirs`), with the change of `ln r`
+    since the common epoch nearest `E / 2` beside it as its uncertainty. Measurement: the horizontal log-shift
+    `delta_hat` of Config B's reusable-gain curve (`runs_dir`) against Config A's (`reference_runs_dir`) at
+    M = `SUPPLY_REFERENCE_M`, with its interval (`POOLED_SCALE_BOOTSTRAP_NOTE`). Nothing is gated: missing
+    cells, unresolved estimates and unresolved draws are counted and reported, and `reading` states in words
+    which of the prediction and the null `delta = 0` the interval covers.
+
+    Raises only on inconsistent inputs: a receipt that contradicts its design cell or was not trained
+    canonically (`_load_design_receipts`, with `live/` beside each runs directory), receipts from more than
+    one corpus, or calibrations of different random-data specifications.
     """
-    pred_p = Path(frozen_pred_json) if frozen_pred_json is not None else CODE_ROOT / FROZEN_SUPPLY_REL_PATH
-    frozen, rel_path, digest = _verify_committed_frozen_file(pred_p, repo_root, FROZEN_SUPPLY_PREDICTION_SCHEMA)
-    design = frozen["blind_design"]
-    m_val = int(design["m_superfamilies"])
-    tiers = list(frozen["analysis_tiers"])
-    r_dir = Path(runs_dir).resolve()
-    l_dir = Path(live_dir).resolve() if live_dir is not None else r_dir.parent / "live"
-    c_map = {str(k): float(v) for k, v in frozen["supply"]["c_by_config"].items()}
-
-    cells: dict[str, list[dict[str, Any]]] = {CONFIG_A_ID: list(frozen["config_a_cells"])}
-    all_digests: list[dict[str, str]] = []
-    all_realized: list[dict[str, Any]] = []
-    for cid, cfg in design["configs"].items():
-        expected = {
-            _supply_blind_run_id(cid, m_val, t, sd): (m_val, t, int(sd))
-            for t in design["tiers"]
-            for sd in design["seeds_by_tier"][t]
-        }
-        recs, digests, realized = _load_design_receipts(
+    design = _supply_collapse_design(frozen_demand_json)
+    m_ref = int(design["m_superfamilies"])
+    runs: dict[str, dict[str, Any]] = {}
+    for cid, raw_dir, experiment, phase in (
+        (CONFIG_A_ID, reference_runs_dir, EXPERIMENT_DEMAND_MATRIX, PHASE_CALIBRATION),
+        (CONFIG_B_ID, runs_dir, EXPERIMENT_SUPPLY_COLLAPSE, PHASE_MEASUREMENT),
+    ):
+        r_dir = Path(raw_dir).resolve()
+        expected = design["runs"][cid]
+        present = {rid: cell for rid, cell in expected.items() if is_prospective_run_completed(r_dir, rid)}
+        receipts, digests, realized = _load_design_receipts(
             r_dir,
-            expected,
-            experiment=EXPERIMENT_SUPPLY_COLLAPSE,
-            phase=PHASE_BLIND,
+            present,
+            experiment=experiment,
+            phase=phase,
             config_id=cid,
-            tier_fields={t: _cell_training_fields(design, t, (cid, cfg)) for t in design["tiers"]},
-            live_dir=l_dir,
+            tier_fields=design["tier_fields"][cid],
+            live_dir=r_dir.parent / "live",
             world_size=int(design["canonical_world_size"]),
         )
-        cells[cid] = _restrict_to_tiers(_cells_from_receipts(recs)[m_val], tiers, f"{cid} at M={m_val}")
-        all_digests.extend(digests)
-        all_realized.extend(realized)
-
-    results: dict[str, dict[str, Any]] = {}
-    for y in DEMAND_OBSERVABLES:
-        results[y] = {}
-        for t in THRESHOLD_GRID:
-            tk = _theta_key(t)
-            per_cfg: dict[str, dict[str, Any]] = {}
-            for cid in design["configs"]:
-                pred = frozen["predictions"][cid][y][tk]
-                obs = _threshold_profile(cells[cid], y)["P_theta"][tk]
-                entry: dict[str, Any] = {"observed": obs, "e_reciprocity": None, "e_null": None}
-                if pred["status"] == "resolved" and obs["status"] == "resolved":
-                    p_obs = float(obs["P_theta"])
-                    rp, nl = pred["reciprocity"], pred["parameter_count_only"]
-                    entry.update(
-                        {
-                            "e_reciprocity": abs(math.log(float(rp["P_hat"]) / p_obs)),
-                            "e_null": abs(math.log(float(nl["P_hat"]) / p_obs)),
-                            "observed_ratio_over_A": p_obs / float(pred["P_theta_A"]),
-                            "predicted_ratio_c_A_over_c_j": float(rp["P_hat"]) / float(pred["P_theta_A"]),
-                            "reciprocity_pi95_covers": (
-                                None if rp["pi95"] is None else bool(rp["pi95"][0] <= p_obs <= rp["pi95"][1])
-                            ),
-                            "null_pi95_covers": (
-                                None if nl["pi95"] is None else bool(nl["pi95"][0] <= p_obs <= nl["pi95"][1])
-                            ),
-                        }
-                    )
-                per_cfg[cid] = entry
-            results[y][tk] = {"per_config": per_cfg, **classify_supply_verdict(per_cfg)}
-
-    collapse: dict[str, Any] = {}
-    for y in DEMAND_OBSERVABLES:
-        curves = {
-            cid: ([float(c["P_total"]) for c in cl], [float(np.mean(_cell_observable(c, y))) for c in cl])
-            for cid, cl in cells.items()
+        cells = _cells_from_receipts(receipts).get(m_ref, [])
+        runs[cid] = {
+            "n_expected": len(expected),
+            "n_present": len(present),
+            "missing": [
+                {"scale_id": t, "seed": sd, "run_id": rid} for rid, (_, t, sd) in expected.items() if rid not in present
+            ],
+            "realized_dataset_d_tokens": sorted({int(r["realized_dataset_d_tokens"]) for r in receipts}),
+            "cells": cells,
+            "receipts": digests,
+            "realized_training": realized,
         }
-        raw = _normalized_curve_rmsd(curves)
-        rescaled = _normalized_curve_rmsd(curves, {cid: -math.log10(c_map[cid]) for cid in cells})
-        collapse[y] = {
-            "rmsd_against_P": raw,
-            "rmsd_against_c_j_P": rescaled,
-            "rmsd_ratio_rescaled_over_unrescaled": (
-                rescaled / raw if raw is not None and rescaled is not None and raw > 0.0 else None
+    corpus = {cid: runs[cid]["realized_dataset_d_tokens"] for cid in SUPPLY_CONFIG_IDS}
+    if len({d for tokens in corpus.values() for d in tokens}) > 1:
+        raise RuntimeError(f"Configs A and B were not trained on one corpus: realized D by config = {corpus}")
+
+    # Measurement: horizontal log-shift of Config B's curve against Config A's
+    (p_a, vals_a), (p_b, vals_b) = (_curve_of_cells(runs[cid]["cells"]) for cid in SUPPLY_CONFIG_IDS)
+    means_a, means_b = [float(v.mean()) for v in vals_a], [float(v.mean()) for v in vals_b]
+    point = estimate_horizontal_log_shift(
+        p_a, means_a, p_b, means_b, ref_n_seeds=[v.size for v in vals_a], n_seeds=[v.size for v in vals_b]
+    )
+    draws = bootstrap_horizontal_log_shift(
+        runs[CONFIG_A_ID]["cells"],
+        runs[CONFIG_B_ID]["cells"],
+        n_draws=int(n_bootstrap),
+        rng=np.random.default_rng(int(bootstrap_seed)),
+    )
+    censored = _censored_shift_interval(draws)
+    interval = censored["interval95"]
+    resolved = draws[np.isfinite(draws)] if draws is not None else np.empty(0)
+    d_hat = point["delta_hat"]
+
+    # Prediction: supply ratio on the trajectory grid, from finished or still-running calibrations
+    records = load_random_supply_records(calibration_dirs)
+    unusable = {cid: why for cid, rec in records.items() if (why := _supply_record_problem(rec)) is not None}
+    usable = {cid: rec for cid, rec in records.items() if cid not in unusable}
+    supply = supply_constants_from_trajectories(usable) if usable else None
+    c_of = {
+        cid: {int(pt["epoch"]): float(pt["c_tot_t"]) for pt in supply["configs"][cid]["c_trajectory"]} for cid in usable
+    }
+
+    def _log_ratio(epoch: int) -> float | None:
+        c_a, c_b = (c_of.get(cid, {}).get(epoch, 0.0) for cid in SUPPLY_CONFIG_IDS)
+        return math.log(c_b / c_a) if c_a > 0.0 and c_b > 0.0 else None
+
+    common = sorted(set(c_of.get(CONFIG_A_ID, ())) & set(c_of.get(CONFIG_B_ID, ())))
+    e_pred = common[-1] if common else None
+    d_pred = _log_ratio(e_pred) if e_pred is not None else None
+    # The last octave runs from the earlier common epoch nearest (in ln E) to half the prediction epoch
+    e_octave = min(common[:-1], key=lambda e: abs(math.log(2.0 * e / e_pred))) if len(common) > 1 else None
+    log_r_octave = _log_ratio(e_octave) if e_octave is not None else None
+    prediction = {
+        "epoch": e_pred,
+        "final": len(usable) == len(SUPPLY_CONFIG_IDS) and all(rec["complete"] for rec in usable.values()),
+        "delta_pred": d_pred,
+        "ratio_c_B_over_c_A": math.exp(d_pred) if d_pred is not None else None,
+        "octave_start_epoch": e_octave,
+        "log_ratio_drift_last_octave": d_pred - log_r_octave if d_pred is not None and log_r_octave is not None else None,
+    }
+
+    def _difference(reference: float | None) -> dict[str, Any] | None:
+        if d_hat is None or reference is None:
+            return None
+        return {
+            "value": d_hat - reference,
+            "interval95": (
+                [None if bound is None else bound - reference for bound in interval]
+                if interval is not None
+                else None
             ),
         }
 
-    prim = results[PRIMARY_OBSERVABLE][_theta_key(PRIMARY_THRESHOLD)]
-    receipt = {
+    admissible = admissible_log_shift_range(p_a, p_b) if p_a else None
+
+    def _covers(reference: float | None) -> bool | None:
+        """`None` when the estimator could not have returned the reference value, so a miss is no evidence."""
+        if d_hat is None or _beyond_admissible_end(admissible, reference) is not None:
+            return None
+        return _interval_covers(interval, reference)
+
+    shift = {
+        **point,
+        "interval95": interval,
+        "interval_covers": {"delta_pred": _covers(d_pred), "delta_null": _covers(0.0)},
+        "beyond_admissible_end": {
+            "delta_pred": _beyond_admissible_end(admissible, d_pred),
+            "delta_null": _beyond_admissible_end(admissible, 0.0),
+        },
+        "bootstrap": {
+            "n_draws": int(n_bootstrap),
+            "rng_seed": int(bootstrap_seed),
+            "n_unresolved_draws": censored["n_unresolved_draws"],
+            "pinned_fraction": censored["pinned_fraction"],
+            "median": float(np.median(resolved)) if resolved.size else None,
+            "seed_sd_by_config": {CONFIG_A_ID: _curve_seed_sd(vals_a), CONFIG_B_ID: _curve_seed_sd(vals_b)},
+            "method": POOLED_SCALE_BOOTSTRAP_NOTE,
+            "censoring": CENSORED_SHIFT_INTERVAL_NOTE,
+        },
+        "admissible_shift_range": admissible,
+        "residual_to_seed_variance": _residual_to_seed_variance(point, vals_a, vals_b),
+    }
+    offset = {
+        "offset_bits_per_res": point["curve_slope_per_ln_P"] * d_hat if d_hat is not None else None,
+        "note": SUPPLY_OFFSET_ALIASING_NOTE,
+    }
+    receipt: dict[str, Any] = {
         "schema": SUPPLY_COLLAPSE_RECEIPT_SCHEMA,
-        "protocol": FROZEN_PROTOCOL,
         "experiment": EXPERIMENT_SUPPLY_COLLAPSE,
         "evaluated_at_utc": _now_utc(),
-        "frozen_prediction_sha256": digest,
-        "frozen_prediction_rel_path": rel_path,
-        "frozen_at_git_commit": frozen.get("frozen_at_git_commit"),
-        "evaluated_at_git_commit": resolve_git_head_commit(repo_root if repo_root is not None else pred_p.resolve().parent),
-        "m_superfamilies": m_val,
-        "c_by_config": c_map,
-        "verdict": prim["verdict"],
-        "decision_rule": frozen["decision_rule"]["text"],
-        "primary": {"observable": PRIMARY_OBSERVABLE, "theta": _theta_key(PRIMARY_THRESHOLD), **prim},
-        "statistics": results,
-        "collapse": collapse,
-        "blind_receipts": all_digests,
-        "blind_realized_training": all_realized,
+        "evaluated_at_git_commit": resolve_git_head_commit(CODE_ROOT),
+        "m_superfamilies": m_ref,
+        "reference_config_id": CONFIG_A_ID,
+        "config_id": CONFIG_B_ID,
+        "observable": PRIMARY_OBSERVABLE,
+        "statistic": "horizontal_log_shift",
+        "reading": _supply_collapse_reading(prediction, shift, offset, runs[CONFIG_B_ID]),
+        "prediction": prediction,
+        "delta_null": 0.0,
+        "shift": shift,
+        "delta_hat_minus_delta_pred": _difference(d_pred),
+        "delta_hat_minus_delta_null": _difference(0.0),
+        "vertical_offset_equivalent": offset,
+        "collapse": {
+            "c_epoch": e_pred if d_pred is not None else None,
+            **_supply_collapse_rmsd(
+                {CONFIG_A_ID: (p_a, means_a), CONFIG_B_ID: (p_b, means_b)},
+                {cid: c_of[cid][e_pred] for cid in SUPPLY_CONFIG_IDS} if d_pred is not None else None,
+            ),
+        },
+        "calibration": {
+            "configs": {
+                cid: {
+                    "source": rec["source"],
+                    "complete": rec["complete"],
+                    "epochs": int(rec["epochs"]),
+                    "latest_epoch": int(rec["trajectory"][-1]["epoch"]),
+                    "d_rand_tokens": int(rec["d_rand_tokens"]),
+                    "P_total": int(rec["parameter_counts"]["n_params_total"]),
+                }
+                for cid, rec in usable.items()
+            },
+            "unusable": unusable,
+            "not_found": [cid for cid in SUPPLY_CONFIG_IDS if cid not in records],
+            "H_ref": supply["H_ref"] if supply is not None else None,
+            "H_ref_source": supply["H_ref_source"] if supply is not None else None,
+            "trajectory": [
+                {
+                    "epoch": epoch,
+                    "c_tot_t": {cid: c_of[cid].get(epoch) for cid in c_of},
+                    "log_ratio_c_B_over_c_A": _log_ratio(epoch),
+                }
+                for epoch in sorted(set().union(*c_of.values()))
+            ],
+        },
+        "natural_runs": runs,
     }
     write_json_with_sha256(Path(output_receipt_json).resolve(), receipt)
     return receipt
 
 
+# --------------------------------------------------------------------------- #
+# 7. Common-Core Holdout of the Demand Diversity Matrix (supplementary, inference only)
+# --------------------------------------------------------------------------- #
+
+
+class NotFinalCheckpointError(RuntimeError):
+    """The kept weights of a run are not the state its receipt was evaluated from."""
+
+
+def common_core_receipt_path(out_dir: Path | str, run_id: str) -> Path:
+    return Path(out_dir).resolve() / COMMON_CORE_HOLDOUT_DIRNAME / f"{run_id}.json"
+
+
+def evaluate_common_core_holdout(
+    run_id: str,
+    out_dir: Path | str,
+    *,
+    bundle: ProspectiveNaturalBundle,
+    core_m: int = COMMON_CORE_M,
+    registered_runs_dir: Path | str | None = None,
+    device: torch.device | str | None = None,
+) -> dict[str, Any]:
+    """Score the final weights of one finished natural-data run on the common-core holdout (inference only).
+
+    `out_dir` is the worker output directory of the training that produced the weights (`runs/<run_id>.json`,
+    `checkpoints/<run_id>/ckpt_latest.pt`). The model is rebuilt as the run built it and read out twice with
+    the run's registered readout: on the run's own splits, which reproduces the receipt when the weights are
+    the trained ones (the differences are recorded, not gated), and with the unseen-homolog split of tier
+    `core_m` in place of the run's own, so that runs of every M are compared on one test set under the same
+    masking seeds, the same unseen-fold temperature and the same `log2(20)` reference. Weights that are not
+    the final state of the run are refused (`NotFinalCheckpointError`). With `registered_runs_dir`, for a
+    retrained run, the difference of this training's receipt from the registered receipt of the same run id
+    is recorded when that receipt exists. Writes `common_core_holdout/<run_id>.json` under `out_dir`.
+    """
+    out_root = Path(out_dir).resolve()
+    runs_dir = out_root / "runs"
+    if not is_prospective_run_completed(runs_dir, run_id):
+        raise RuntimeError(f"No finished run receipt for {run_id!r} in {runs_dir}")
+    receipt_path = runs_dir / f"{run_id}.json"
+    run_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    run_spec = ProspectiveRunSpec.from_dict(run_receipt["run_spec"])
+    if is_bpe_config(run_spec.config_id):
+        raise RuntimeError(f"The common-core evaluation covers residue-vocabulary configurations, not {run_spec.config_id!r}")
+
+    # The final checkpoint is the only one that has seen every token the receipt reports
+    ckpt_path = out_root / "checkpoints" / run_id / "ckpt_latest.pt"
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    expected = {
+        "run_id": run_id,
+        "config_sha256": str(run_receipt["provenance"]["config_sha256"]),
+        "realized_tokens_seen": int(run_receipt["realized_tokens_seen"]),
+    }
+    found = {key: ckpt.get(key) for key in expected}
+    if found != expected:
+        raise NotFinalCheckpointError(
+            f"{ckpt_path} is not the final state of run {run_id!r}: the checkpoint records {found}, the receipt {expected}"
+        )
+
+    ctx: DistributedContext = setup_distributed(device=device)
+    stores = bundle.load_tier_stores(run_spec.m_superfamilies, eval_max_sequences=run_spec.eval_max_sequences)
+    backbone, _, _ = _build_natural_run_model(run_spec, stores["train"], tokenizer=None, device=ctx.device)
+    backbone.load_state_dict(ckpt["model_state_dict"], strict=True)
+    own = _registered_run_readout(run_spec, backbone, stores, tokenizer=None, ctx=ctx)
+    if int(run_spec.m_superfamilies) == int(core_m):
+        core = own
+    else:
+        core_holdout = bundle.load_tier_stores(core_m, eval_max_sequences=run_spec.eval_max_sequences)["unseen_homolog"]
+        core = _registered_run_readout(run_spec, backbone, {**stores, "unseen_homolog": core_holdout}, tokenizer=None, ctx=ctx)
+
+    reproduction: dict[str, Any] | None = None
+    if registered_runs_dir is not None:
+        registered_dir = Path(registered_runs_dir).resolve()
+        if is_prospective_run_completed(registered_dir, run_id):
+            registered_path = registered_dir / f"{run_id}.json"
+            registered = json.loads(registered_path.read_text(encoding="utf-8"))
+            reproduction = {
+                "registered_receipt_sha256": sha256_file(registered_path),
+                "retrained_minus_registered": {
+                    key: float(run_receipt[key]) - float(registered[key]) for key in COMMON_CORE_METRICS
+                },
+            }
+    receipt: dict[str, Any] = {
+        "schema": COMMON_CORE_HOLDOUT_RECEIPT_SCHEMA,
+        "evaluated_at_utc": _now_utc(),
+        "run_id": run_id,
+        "experiment": canonicalize_experiment_name(str(run_receipt["experiment"])),
+        "config_id": str(run_receipt["config_id"]),
+        "scale_id": str(run_receipt["scale_id"]),
+        "seed": int(run_receipt["seed"]),
+        "m_superfamilies": int(run_receipt["m_superfamilies"]),
+        "parameter_counts": run_receipt["parameter_counts"],
+        "common_core_m_superfamilies": int(core_m),
+        "run_receipt_sha256": sha256_file(receipt_path),
+        "checkpoint": {
+            "global_step": int(ckpt["global_step"]),
+            "realized_tokens_seen": int(ckpt["realized_tokens_seen"]),
+        },
+        "evaluation_world_size": int(ctx.world_size),
+        "common_core": {
+            **{key: float(core[key]) for key in COMMON_CORE_METRICS},
+            "n_sequences": int(core["splits"]["unseen_homolog"]["n_sequences"]),
+            "total_residues": int(core["splits"]["unseen_homolog"]["total_residues"]),
+        },
+        "own_holdout": {
+            "receipt": {key: float(run_receipt[key]) for key in COMMON_CORE_METRICS},
+            "rescored_minus_receipt": {key: float(own[key]) - float(run_receipt[key]) for key in COMMON_CORE_METRICS},
+        },
+        "reproduction": reproduction,
+    }
+    if ctx.rank == 0:
+        write_json_with_sha256(common_core_receipt_path(out_root, run_id), receipt)
+    if ctx.is_distributed:
+        dist.barrier()
+    return receipt
+
+
+def evaluate_common_core_holdouts(
+    out_dir: Path | str,
+    *,
+    bundle_dir: Path | str,
+    core_m: int = COMMON_CORE_M,
+    registered_runs_dir: Path | str | None = None,
+    run_ids: Sequence[str] | None = None,
+    device: torch.device | str | None = None,
+) -> dict[str, Any]:
+    """`evaluate_common_core_holdout` for the finished runs under `out_dir` (all, or `run_ids`) that lack their
+    common-core receipt. Runs without kept weights and refused checkpoints are listed and do not stop the rest;
+    the status is `refused` when any checkpoint was refused."""
+    out_root = Path(out_dir).resolve()
+    runs_dir = out_root / "runs"
+    bundle = ProspectiveNaturalBundle(bundle_dir)
+    wanted = (
+        [str(rid) for rid in run_ids]
+        if run_ids
+        else sorted(p.stem for p in runs_dir.glob("*.json") if is_prospective_run_completed(runs_dir, p.stem))
+    )
+    evaluated: list[str] = []
+    already_evaluated: list[str] = []
+    without_kept_weights: list[str] = []
+    refused: dict[str, str] = {}
+    for rid in wanted:
+        if common_core_receipt_path(out_root, rid).is_file():
+            already_evaluated.append(rid)
+        elif not (out_root / "checkpoints" / rid / "ckpt_latest.pt").is_file():
+            without_kept_weights.append(rid)
+        else:
+            try:
+                evaluate_common_core_holdout(
+                    rid, out_root, bundle=bundle, core_m=core_m, registered_runs_dir=registered_runs_dir, device=device
+                )
+                evaluated.append(rid)
+            except NotFinalCheckpointError as exc:
+                refused[rid] = str(exc)
+    return {
+        "status": "refused" if refused else "ok",
+        "evaluated": evaluated,
+        "already_evaluated": already_evaluated,
+        "without_kept_weights": without_kept_weights,
+        "refused": refused,
+    }
+
+
+COMMON_CORE_SHIFT_CONVENTION: str = (
+    "y_core(P) = y_M(P e^delta): the curve of M is the reference and the common-core tier's curve is shifted "
+    "onto it, so delta > 0 when M needs more capacity for the same reusable gain. The K_reuse law predicts "
+    "delta = ln[K_reuse(M) / K_reuse(M_core)]; delta = 0 is no capacity shift."
+)
+COMMON_CORE_ALIASING_NOTE: str = (
+    "A capacity shift and a capacity-independent offset (at fixed D a larger M leaves fewer training sequences "
+    "per common-core family) both lower the common-core gain of M. They differ only where the common-core "
+    "tier's curve bends: on a curve that is linear in ln P a shift delta is a constant offset of delta x slope, "
+    "the offset trend is flat under both, and delta_hat absorbs any offset as offset / slope. Read the measured "
+    "trend against the slope the law predicts on the same tiers (computed from the tier means of the "
+    "common-core tier's curve), not against zero."
+)
+
+
+def _require_receipt_paths(directory: Path | str, pattern: str, what: str) -> list[Path]:
+    """The `pattern` files of one input directory, which must exist and hold at least one.
+
+    A directory that is missing, is not a directory, or holds nothing matching is an error and never an
+    empty contribution. Analyses here take their input directories one at a time and check only that the
+    receipts found in total are not empty, so a mistyped path among several would otherwise reduce the
+    sample in silence and the reading would be computed from whatever happened to be there. The two cases
+    call for different actions and raise different errors: a path that is not a directory is a mistake in
+    the command (`NotADirectoryError`); a directory holding no matching receipt is a state, nothing written
+    there yet (`RuntimeError`).
+    """
+    root = Path(directory).resolve()
+    if not root.is_dir():
+        raise NotADirectoryError(f"No directory of {what}s at {root}")
+    paths = sorted(root.glob(pattern))
+    if not paths:
+        raise RuntimeError(f"No {what} matching {pattern} in {root}: nothing has been written there yet")
+    return paths
+
+
+def _load_common_core_receipts(common_core_dirs: Sequence[Path | str]) -> list[dict[str, Any]]:
+    by_run: dict[str, dict[str, Any]] = {}
+    for directory in common_core_dirs:
+        for path in _require_receipt_paths(directory, "*.json", "common-core receipt"):
+            rec = _require_schema(json.loads(path.read_text(encoding="utf-8")), path, COMMON_CORE_HOLDOUT_RECEIPT_SCHEMA)
+            if str(rec["run_id"]) in by_run:
+                raise RuntimeError(f"More than one common-core receipt for run {rec['run_id']!r} in {list(common_core_dirs)}")
+            by_run[str(rec["run_id"])] = rec
+    return [by_run[rid] for rid in sorted(by_run)]
+
+
+def _fmt_interval(interval: Sequence[float | None] | None, spec: str) -> str:
+    """An interval for a reading; an end that is `None` is open, which a censored shift interval can be."""
+    if interval is None:
+        return "no interval"
+    lo, hi = ("unbounded" if b is None else f"{b:{spec}}" for b in interval)
+    return f"95% [{lo}, {hi}]"
+
+
+def _common_core_comparison(
+    m_val: int,
+    core_m: int,
+    cells: Sequence[Mapping[str, Any]],
+    core_cells: Sequence[Mapping[str, Any]],
+    *,
+    law_delta: float,
+    n_bootstrap: int,
+    rng: np.random.Generator,
+) -> dict[str, Any]:
+    """Common-core reusable gain of tier M against the common-core tier: per-capacity offsets, their trend
+    with `ln P`, and the horizontal log-shift, each beside what the K_reuse law predicts. Every interval comes
+    from one set of joint draws of the two curves' tier means (`POOLED_SCALE_BOOTSTRAP_NOTE`)."""
+    m_p, m_vals = _curve_of_cells(cells)
+    core_p, core_vals = _curve_of_cells(core_cells)
+    m_means = np.asarray([float(v.mean()) for v in m_vals], dtype=np.float64)
+    core_means = np.asarray([float(v.mean()) for v in core_vals], dtype=np.float64)
+    core_index = {str(c["scale_id"]): j for j, c in enumerate(core_cells)}
+    pairs = [(i, core_index[str(c["scale_id"])]) for i, c in enumerate(cells) if str(c["scale_id"]) in core_index]
+    i_m, i_core = [i for i, _ in pairs], [j for _, j in pairs]
+    scale_ids = [str(cells[i]["scale_id"]) for i in i_m]
+    differing = [str(cells[i]["scale_id"]) for i, j in pairs if m_p[i] != core_p[j]]
+    if differing:
+        raise RuntimeError(f"P_total differs between M={m_val} and M={core_m} at capacity tiers {differing}")
+    log_p = np.log(np.asarray([m_p[i] for i in i_m], dtype=np.float64))
+    offsets = m_means[i_m] - core_means[i_core]
+
+    m_draws = _tier_mean_draws(m_vals, n_draws=n_bootstrap, rng=rng)
+    core_draws = _tier_mean_draws(core_vals, n_draws=n_bootstrap, rng=rng)
+    boot = m_draws[:, i_m] - core_draws[:, i_core] if m_draws is not None and core_draws is not None else None
+
+    # What the law predicts at each tier: the common-core tier's curve read at P e^-delta, minus its value at P
+    predicted: list[float | None] = [None] * len(pairs)
+    if core_cells:
+        core_log_p = np.log(np.asarray(core_p, dtype=np.float64))
+        core_iso = isotonic_non_decreasing(core_means)
+        for t, (x, j) in enumerate(zip(log_p - float(law_delta), i_core)):
+            if core_log_p[0] <= x <= core_log_p[-1]:
+                predicted[t] = float(np.interp(x, core_log_p, core_iso) - core_means[j])
+
+    def _slope(idx: Sequence[int], values: np.ndarray) -> np.ndarray | None:
+        """Least-squares slope per unit `ln P` over the tiers `idx` of `values[..., tier]`."""
+        if len(idx) < 2:
+            return None
+        x = log_p[list(idx)] - log_p[list(idx)].mean()
+        return values[..., list(idx)] @ (x / float(x @ x))
+
+    all_idx = list(range(len(pairs)))
+    law_idx = [t for t in all_idx if predicted[t] is not None]
+    slope = _slope(all_idx, offsets)
+    slope_boot = _slope(all_idx, boot) if boot is not None else None
+    law_slope = _slope(law_idx, np.asarray([np.nan if v is None else v for v in predicted], dtype=np.float64))
+    measured_on_law_tiers = _slope(law_idx, offsets)
+    trend = {
+        "slope_per_ln_P": float(slope) if slope is not None else None,
+        "interval95": _pi95(slope_boot) if slope_boot is not None else None,
+        "predicted_by_law": {
+            "scale_ids": [scale_ids[t] for t in law_idx],
+            "slope_per_ln_P": float(law_slope) if law_slope is not None else None,
+            "measured_slope_on_these_tiers": float(measured_on_law_tiers) if measured_on_law_tiers is not None else None,
+        },
+    }
+
+    m_n, core_n = [v.size for v in m_vals], [v.size for v in core_vals]
+    point = estimate_horizontal_log_shift(m_p, m_means, core_p, core_means, ref_n_seeds=m_n, n_seeds=core_n)
+    draws = _log_shift_draws(m_p, m_draws, m_n, core_p, core_draws, core_n) if boot is not None else None
+    censored = _censored_shift_interval(draws)
+    d_hat = point["delta_hat"]
+    interval = censored["interval95"] if d_hat is not None else None
+    admissible = admissible_log_shift_range(m_p, core_p) if len(m_p) >= 2 and core_p else None
+
+    def _covers(reference: float) -> bool | None:
+        """`None` when the estimator could not have returned the reference value, so a miss is no evidence."""
+        if _beyond_admissible_end(admissible, reference) is not None:
+            return None
+        return _interval_covers(interval, reference)
+
+    shift = {
+        **point,
+        "interval95": interval,
+        "n_unresolved_draws": censored["n_unresolved_draws"],
+        "pinned_fraction": censored["pinned_fraction"],
+        "censoring": CENSORED_SHIFT_INTERVAL_NOTE,
+        "admissible_shift_range": admissible,
+        "residual_to_seed_variance": _residual_to_seed_variance(point, m_vals, core_vals),
+        "predicted_by_law": float(law_delta),
+        "interval_covers": {"law": _covers(float(law_delta)), "no_shift": _covers(0.0)},
+        "beyond_admissible_end": {
+            "law": _beyond_admissible_end(admissible, float(law_delta)),
+            "no_shift": _beyond_admissible_end(admissible, 0.0),
+        },
+    }
+    mean_offset = float(offsets.mean()) if pairs else None
+
+    head = f"M={m_val} against M={core_m} on the common-core holdout"
+    if not pairs:
+        reading = f"{head}: no capacity tier has receipts for both."
+    else:
+        reading = f"{head}: reusable gain differs by {mean_offset:+.4f} bits/res on average over {len(pairs)} tiers"
+        if slope is not None:
+            reading += f"; the difference changes by {float(slope):+.4f} per unit ln P"
+            lo_hi = trend["interval95"]
+            if lo_hi is not None:
+                if _interval_covers(lo_hi, 0.0):
+                    words = "no resolved change with capacity"
+                else:
+                    words = ("shrinking" if float(slope) * mean_offset < 0.0 else "growing") + " in magnitude towards large P"
+                reading += f" ({_fmt_interval(lo_hi, '+.4f')}), {words}"
+            if law_slope is not None:
+                reading += (
+                    f" (the K_reuse law predicts {float(law_slope):+.4f} over the {len(law_idx)} tiers it covers, "
+                    f"measured there {float(measured_on_law_tiers):+.4f})"
+                )
+        if d_hat is not None:
+            reading += f". Horizontal shift delta_hat = {d_hat:+.3f} ({_fmt_interval(interval, '+.3f')})"
+        else:
+            reading += f". Horizontal shift unresolved ({point['reason']})"
+        reading += f" against {float(law_delta):+.3f} from the K_reuse law and 0 for no capacity shift."
+        if shift["residual_to_seed_variance"] is not None:
+            reading += (
+                f" The tier means scatter about the fitted curve with {shift['residual_to_seed_variance']:.1f} times "
+                f"the seed variance; the shift interval carries seed noise only."
+            )
+        if boot is None:
+            reading += " No intervals: one of the two curves has no capacity tier with two seeds."
+    return {
+        "m_superfamilies": int(m_val),
+        "reading": reading,
+        "seed_sd": {"m": _curve_seed_sd(m_vals), "common_core_m": _curve_seed_sd(core_vals)},
+        "tiers": [
+            {
+                "scale_id": scale_ids[t],
+                "P_total": float(m_p[i]),
+                "n_seeds": {"m": int(m_vals[i].size), "common_core_m": int(core_vals[j].size)},
+                "offset_bits_per_res": float(offsets[t]),
+                "interval95": _pi95(boot[:, t]) if boot is not None else None,
+                "offset_predicted_by_law": predicted[t],
+            }
+            for t, (i, j) in enumerate(pairs)
+        ],
+        "mean_offset": {
+            "offset_bits_per_res": mean_offset,
+            "interval95": _pi95(boot.mean(axis=1)) if boot is not None and pairs else None,
+        },
+        "offset_trend": trend,
+        "shift": shift,
+    }
+
+
+def analyze_common_core_holdout(
+    common_core_dirs: Sequence[Path | str],
+    output_json: Path | str,
+    *,
+    frozen_demand_json: Path | str | None = None,
+    n_bootstrap: int = DEFAULT_BOOTSTRAP_DRAWS,
+    bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
+) -> dict[str, Any]:
+    """Compare the demand matrix across M on the common-core holdout, from whatever receipts exist.
+
+    Per M other than the common-core tier: the offset of the common-core reusable gain at every capacity tier,
+    the least-squares trend of that offset with `ln P`, and the horizontal log-shift between the two curves
+    (`estimate_horizontal_log_shift`), each with its interval (`POOLED_SCALE_BOOTSTRAP_NOTE`) and beside the
+    prediction of the published `K_reuse(M)` law recorded in the committed demand predictions. The trend
+    separates a capacity shift from a capacity-independent offset only where the common-core tier's curve
+    bends (`COMMON_CORE_ALIASING_NOTE`). A supplementary measurement with no gate and no verdict: it reads the
+    frozen demand file for the law and the run ids of the registered design (receipts of other runs, such as
+    the excluded ones, are listed and left out) and does not enter the registered demand evaluation.
+    """
+    demand_path = Path(frozen_demand_json) if frozen_demand_json is not None else CODE_ROOT / FROZEN_DEMAND_REL_PATH
+    demand = _require_schema(json.loads(demand_path.read_text(encoding="utf-8")), demand_path, FROZEN_DEMAND_PREDICTION_SCHEMA)
+    prior, design = demand["published_prior"], demand["blind_design"]
+    registered = {str(rid) for cells in demand["calibration_cells"].values() for c in cells for rid in c["run_ids"]} | {
+        _demand_blind_run_id(int(m), t, sd) for m in design["m_tiers"] for t in design["tiers"] for sd in design["seeds_by_tier"][t]
+    }
+    found = _load_common_core_receipts(common_core_dirs)
+    receipts = [r for r in found if str(r["run_id"]) in registered]
+    if not receipts:
+        raise RuntimeError(f"No common-core receipts of the registered design in {[str(d) for d in common_core_dirs]}")
+    core_ms = sorted({int(r["common_core_m_superfamilies"]) for r in receipts})
+    if len(core_ms) != 1:
+        raise RuntimeError(f"Common-core receipts were scored on more than one holdout tier: {core_ms}")
+    core_m = core_ms[0]
+    cells_by_m = _cells_from_receipts(
+        [
+            {
+                **{key: rec[key] for key in ("run_id", "m_superfamilies", "scale_id", "seed", "parameter_counts")},
+                "delta_h_shared_cal": rec["common_core"]["delta_h_shared_cal"],
+                "delta_h_family": rec["common_core"]["delta_h_family"],
+            }
+            for rec in receipts
+        ]
+    )
+    other_m = sorted(m for m in cells_by_m if m != core_m)
+    law = {m: float(d) for m, d in zip(other_m, _prior_log_k_reuse(prior, other_m) - _prior_log_k_reuse(prior, [core_m]))}
+    by_m = {
+        str(m): _common_core_comparison(
+            m,
+            core_m,
+            cells_by_m[m],
+            cells_by_m.get(core_m, []),
+            law_delta=law[m],
+            n_bootstrap=n_bootstrap,
+            rng=np.random.default_rng([int(bootstrap_seed), int(m)]),
+        )
+        for m in other_m
+    }
+    reproduced = [r["reproduction"] for r in receipts if r["reproduction"] is not None]
+    analysis: dict[str, Any] = {
+        "schema": COMMON_CORE_ANALYSIS_SCHEMA,
+        "experiment": EXPERIMENT_DEMAND_MATRIX,
+        "analyzed_at_utc": _now_utc(),
+        "analyzed_at_git_commit": resolve_git_head_commit(CODE_ROOT),
+        "config_id": str(design["global"]["config_id"]),
+        "common_core_m_superfamilies": core_m,
+        "observable": PRIMARY_OBSERVABLE,
+        "shift_convention": COMMON_CORE_SHIFT_CONVENTION,
+        "aliasing_note": COMMON_CORE_ALIASING_NOTE,
+        "reading": [by_m[str(m)]["reading"] for m in other_m],
+        "K_reuse_law": {
+            "frozen_demand_sha256": sha256_file(demand_path),
+            **{key: float(prior[key]) for key in ("K_shared_bits", "A_bits", "alpha")},
+            "log_shift_by_m": {str(m): law[m] for m in other_m},
+        },
+        "by_m": by_m,
+        "bootstrap": {
+            "n_draws": int(n_bootstrap),
+            "rng_seed": int(bootstrap_seed),
+            "method": POOLED_SCALE_BOOTSTRAP_NOTE,
+        },
+        "n_runs_by_m": {str(m): sum(len(c["seeds"]) for c in cells_by_m[m]) for m in sorted(cells_by_m)},
+        "outside_registered_design": sorted(str(r["run_id"]) for r in found if str(r["run_id"]) not in registered),
+        "cells": {str(m): cells_by_m[m] for m in sorted(cells_by_m)},
+        "reload_check": {
+            "n_runs": len(receipts),
+            "max_abs_rescored_minus_receipt": {
+                key: max(abs(float(r["own_holdout"]["rescored_minus_receipt"][key])) for r in receipts)
+                for key in COMMON_CORE_METRICS
+            },
+        },
+        "reproduction": {
+            "n_retrained_runs_with_registered_receipt": len(reproduced),
+            "max_abs_retrained_minus_registered": (
+                {key: max(abs(float(r["retrained_minus_registered"][key])) for r in reproduced) for key in COMMON_CORE_METRICS}
+                if reproduced
+                else None
+            ),
+        },
+    }
+    write_json_with_sha256(Path(output_json).resolve(), analysis)
+    return analysis
+
+
 __all__ = [
     "ACCEPTED_BUNDLE_SCHEMAS",
     "ACCEPTED_FROZEN_DEMAND_SCHEMAS",
-    "ACCEPTED_FROZEN_SUPPLY_SCHEMAS",
-    "ACCEPTED_RANDOM_SUPPLY_SCHEMAS",
     "ACCEPTED_RUN_RECEIPT_SCHEMAS",
     "ALLOWED_PHASES",
     "ALL_PROSPECTIVE_CONFIG_IDS",
     "BUNDLE_SCHEMA",
     "CANONICAL_PHASES",
+    "COMMON_CORE_ANALYSIS_SCHEMA",
+    "COMMON_CORE_HOLDOUT_DIRNAME",
+    "COMMON_CORE_HOLDOUT_RECEIPT_SCHEMA",
+    "COMMON_CORE_M",
     "CONFIG_A_ID",
     "CONFIG_B_ID",
     "CONFIG_C_MLM15_ID",
@@ -6320,11 +7120,10 @@ __all__ = [
     "DEMAND_BLIND_RECEIPT_SCHEMA",
     "DEMAND_CALIBRATION_M_TIERS",
     "EXPERIMENT_DEMAND_MATRIX",
+    "EXPERIMENT_PREQUENTIAL_PROBE",
     "EXPERIMENT_SUPPLY_COLLAPSE",
     "FROZEN_DEMAND_PREDICTION_SCHEMA",
     "FROZEN_DEMAND_REL_PATH",
-    "FROZEN_SUPPLY_PREDICTION_SCHEMA",
-    "FROZEN_SUPPLY_REL_PATH",
     "LEGACY_EXP1_BUNDLE_SCHEMA",
     "LEGACY_PHASE_EXP1_STAGE1",
     "LEGACY_PHASE_EXP1_STAGE2",
@@ -6332,33 +7131,45 @@ __all__ = [
     "LEGACY_PHASE_EXP2_CALIBRATE_A",
     "LEGACY_PHASE_EXP2_STAGE1",
     "LEGACY_PHASE_EXP2_STAGE2",
-    "LEGACY_RANDOM_SUPPLY_CALIBRATION_SCHEMA",
     "PHASE_BLIND",
     "PHASE_CALIBRATION",
+    "PHASE_MEASUREMENT",
+    "POOLED_SCALE_BOOTSTRAP_NOTE",
     "PROSPECTIVE_CAPACITY_TIERS",
     "PROSPECTIVE_NOMINAL_PARAMS",
     "PROSPECTIVE_QUEUE_SCHEMA",
     "PROSPECTIVE_RUN_RECEIPT_SCHEMA",
     "RANDOM_SUPPLY_CALIBRATION_SCHEMA",
+    "SUPPLY_CALIBRATION_EPOCHS",
+    "SUPPLY_CALIBRATION_SCALE_ID",
     "SUPPLY_COLLAPSE_RECEIPT_SCHEMA",
+    "SUPPLY_CONFIG_IDS",
+    "SUPPLY_POOL_TOKENS_PER_PARAM",
     "ProspectiveNaturalBundle",
     "ProspectiveRunSpec",
     "ProspectiveSequenceModel",
-    "assess_supply_convergence",
+    "NotFinalCheckpointError",
+    "admissible_log_shift_range",
+    "analyze_common_core_holdout",
+    "bootstrap_horizontal_log_shift",
     "bootstrap_threshold_capacities",
     "build_fixed_d_demand_bundles",
+    "build_prospective_config_model",
     "build_prospective_model",
     "calibrate_pure_random_supply",
     "canonicalize_experiment_name",
     "canonicalize_prospective_phase",
     "classify_demand_verdict",
-    "classify_supply_verdict",
     "collect_aa20_split_masked_logits",
     "collect_bpe_split_unified_aa20_logits",
+    "common_core_receipt_path",
     "compute_bpe_single_residue_20aa_logprobs",
     "count_prospective_parameters",
     "deterministic_residue_15pct_mask",
     "enforce_prospective_phase_and_blind_gate",
+    "estimate_horizontal_log_shift",
+    "evaluate_common_core_holdout",
+    "evaluate_common_core_holdouts",
     "evaluate_demand_blind",
     "evaluate_logits_at_fixed_temperature",
     "evaluate_supply_collapse",
@@ -6366,18 +7177,19 @@ __all__ = [
     "execute_prospective_run",
     "fit_demand_models",
     "freeze_demand_predictions",
-    "freeze_supply_predictions",
     "is_bpe_config",
     "is_prospective_run_completed",
     "isotonic_non_decreasing",
+    "load_random_supply_records",
     "load_published_demand_prior",
     "parse_nominal_params",
     "queue_demand_blind_specs",
     "queue_demand_calibration_specs",
-    "queue_supply_blind_specs",
+    "queue_supply_collapse_specs",
     "run_prospective_worker_queue",
     "solve_prospective_config_architecture",
     "supply_constants_from_trajectories",
+    "supply_trajectory_epoch_grid",
     "threshold_capacity",
     "total_variation_distance",
     "verify_frozen_prediction_committed",

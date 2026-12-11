@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 
 PREQUENTIAL_DEMAND_SCHEMA: str = "panmodal_flagship_prequential_demand"
+BLOCK_PREQUENTIAL_DEMAND_SCHEMA: str = "block_prequential_demand"
 # Per-step code-length metrics of `compute_arena_training_loss`, summed over micro-batches and ranks
 STEP_CODE_KEYS: tuple[str, ...] = (
     "seq_doc_coded_tokens",
@@ -190,6 +191,59 @@ def estimate_prequential_demand(
     }
 
 
+def estimate_block_prequential_demand(
+    rung_tokens: Sequence[float],
+    rung_levels: Sequence[float],
+    *,
+    reference_level: float,
+) -> dict[str, Any]:
+    """Bits absorbed along a data-scaling learning curve: the block-prequential code length above the level reached.
+
+    `rung_levels[k]` is the bits per token that a learner trained on the first `rung_tokens[k]` tokens of a stream
+    (increasing) pays on tokens of that stream it has not seen; a learner with no data pays `reference_level`.
+    Coding the block `(n_k, n_{k+1}]` with the learner of rung `k` costs `(n_{k+1} - n_k) l_k`, so up to rung `j`
+
+        K_hat(n_j) = sum_{k<j} (n_{k+1} - n_k) (l_k - l_j),    n_0 = 0,  l_0 = reference_level.
+
+    The learner of a rung may train on its prefix for as long as it likes; only the tokens it codes must be unseen,
+    so memorizing the prefix earns nothing. No fitted or assumed constant enters. This left sum is a code a decoder
+    can run. It charges a whole block at the level of the block's start: for a level falling like `-b ln n` on a
+    ladder of ratio 2 it is `2 ln 2 = 1.39` times what the same learner would pay if retrained after every token.
+    `K_hat_bits_log_interpolated` estimates the latter by integrating the level interpolated linearly in `ln n`
+    between rungs (the first block stays at `reference_level`); an online learner with unlimited updates per token
+    approaches it. Both are returned for every rung, which gives `K_hat` against data at a fixed corpus.
+    """
+    n = np.asarray(rung_tokens, dtype=np.float64)
+    level = np.asarray(rung_levels, dtype=np.float64)
+    if n.ndim != 1 or n.size < 1 or n.shape != level.shape:
+        raise ValueError("rung_tokens and rung_levels must be equal-length, non-empty sequences")
+    if not (np.all(np.isfinite(n)) and np.all(np.isfinite(level)) and n[0] > 0.0 and np.all(np.diff(n) > 0.0)):
+        raise ValueError("rung_tokens must be positive and increasing, and every level finite")
+    block_tokens = np.diff(np.concatenate([[0.0], n]))
+    left_bits = np.cumsum(block_tokens * np.concatenate([[float(reference_level)], level[:-1]]))
+    low, high = n[:-1], n[1:]
+    # Mean of a level linear in ln n over (low, high]: l_low + (l_high - l_low) * weight_of_high
+    weight_of_high = (high - (high - low) / np.log(high / low)) / (high - low)
+    interpolated_bits = np.cumsum(np.concatenate([
+        [block_tokens[0] * float(reference_level)],
+        (high - low) * (level[:-1] + (level[1:] - level[:-1]) * weight_of_high),
+    ]))
+    return {
+        "schema": BLOCK_PREQUENTIAL_DEMAND_SCHEMA,
+        "reference_level_bits_per_token": float(reference_level),
+        "curve": [
+            {
+                "tokens": float(n[j]),
+                "level_bits_per_token": float(level[j]),
+                "code_length_bits": float(left_bits[j]),
+                "K_hat_bits": float(left_bits[j] - n[j] * level[j]),
+                "K_hat_bits_log_interpolated": float(interpolated_bits[j] - n[j] * level[j]),
+            }
+            for j in range(n.size)
+        ],
+    }
+
+
 def training_readings(
     log: StepLog,
     milestones: Sequence[Mapping[str, Any]],
@@ -283,11 +337,13 @@ def monitored_slope_noise(
 
 
 __all__ = [
+    "BLOCK_PREQUENTIAL_DEMAND_SCHEMA",
     "FIRST_PASS_PHASE",
     "PREQUENTIAL_DEMAND_SCHEMA",
     "SEGMENT_INVARIANT_KEYS",
     "STEP_CODE_KEYS",
     "StepLog",
+    "estimate_block_prequential_demand",
     "estimate_prequential_demand",
     "monitored_slope_noise",
     "read_step_log",

@@ -8,16 +8,49 @@ Subcommands:
     - freeze-demand-predictions   (hub; calibration design from --queue-json; writes configs/...; --diagnostic for dry runs)
     - queue-demand-blind          (hub; refuses unless the frozen file is committed and clean in Git HEAD)
     - evaluate-demand-blind       (hub; applies the frozen decision rule)
+    - evaluate-common-core-holdout (supplementary, inference only: scores the kept final weights of finished runs on
+                                   the unseen-homolog split of M = 512 with each run's registered readout)
+    - analyze-common-core-holdout (supplementary: offsets, their trend with ln P and the horizontal shift of every M
+                                   against M = 512 on that holdout, beside the K_reuse law; no gate)
 
-  Supply Data Collapse (cross-supply reciprocity at a fixed natural corpus):
-    - calibrate-random-supply     (c_j(E) trajectory against H_ref = min(unigram, calibrated held-out); exact resume)
-    - freeze-supply-predictions   (Config A curve from the committed frozen demand file)
-    - queue-supply-blind
-    - evaluate-supply-collapse
+  Supply Data Collapse (Config B against the reference Config A on one natural corpus):
+    - calibrate-random-supply     (c_j(E) trajectory against H_ref = min(unigram, calibrated held-out); keeps the
+                                   weights of every trajectory epoch; exact resume)
+    - queue-supply-collapse       (Config B's natural-data runs at M = 1024 from the demand design; needs no
+                                   calibration output; workers run them under --allow-phase measurement)
+    - evaluate-supply-collapse    (direct measurement from whatever exists: delta_pred = ln[c_B / c_A] at the
+                                   latest common calibration epoch, horizontal log-shift delta_hat with its
+                                   pooled-seed-noise bootstrap interval, and a plain-language reading; no gate)
+
+  Prequential Demand Probe (one pass over every M tier at fixed D, Config A; a measurement with no gate):
+    - queue-prequential-demand-probe       (the demand design's M tiers and seeds at 50m and 125m, then 8m)
+    - run-prequential-demand-probe-worker  (torchrun DDP at the design's world size; per run a step log in the
+                                            flagship format under step_logs/ and a receipt under runs/; a run is
+                                            minutes long and restarts from step 0 if interrupted)
+    - analyze-prequential-demand-probe     (K_hat per run from the flagship's estimate_prequential_demand, its
+                                            dependence on M, the demand laws fitted on the calibration tiers and
+                                            their predictions at the check tiers and at --m-full; no verdict)
+
+  Prequential Estimator Suite (the single pass beside one pass per disjoint mask group and a block ladder of
+  prefixes trained to their calibrated optimum; validated on a random pool and on planted families; no gate):
+    - queue-prequential-estimator-suite       (--stage controls: small corpora, minutes per run on GPUs;
+                                               --stage cpu_controls: synthetic corpora for one CPU process;
+                                               --stage application: the ladder on the design's M tiers, all
+                                               or --m-tiers; --seeds N repeats the default learner's ladders)
+    - run-prequential-estimator-suite-worker  (torchrun DDP at the design's world size; a receipt per run under
+                                               runs/, a step log per online run under step_logs/; a run restarts
+                                               from step 0 if interrupted)
+    - analyze-prequential-estimator-suite     (per corpus the block ladder per seed and across seeds and every
+                                               online run, the planted families against the learner told every
+                                               family, and against M the estimate at the whole stream and at
+                                               equal data per superfamily with the fitted laws; no verdict)
+    - tabulate-planted-code-lengths           (exact code of a planted position against its parameter count,
+                                               by profile concentration and sequences per family; no training)
 
   Shared Multi-GPU DDP / Spot-Safe Worker:
-    - run-worker --allow-phase {calibration,blind,...}
-      (blind specs verify that the frozen file shipped under --repo-root hashes to the queue's SHA-256; no Git needed)
+    - run-worker --allow-phase {calibration,blind,measurement,...}
+      (blind specs verify that the frozen file shipped under --repo-root hashes to the queue's SHA-256; no Git needed;
+       --common-core-m 512 also scores every run on the common-core holdout right after it finishes)
 """
 from __future__ import annotations
 
@@ -35,12 +68,9 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.infosd.prospective_validation.demand_supply_matrix import (  # noqa: E402
     ALLOWED_PHASES,
-    CONFIG_A_ID,
-    CONFIG_B_ID,
-    CONFIG_C_MLM40_ID,
+    COMMON_CORE_M,
     DEFAULT_BOOTSTRAP_DRAWS,
     DEFAULT_BOOTSTRAP_SEED,
-    DEFAULT_BPE_VOCAB_SIZE,
     DEFAULT_D_RAND_TOKENS,
     DEFAULT_EVAL_DRAWS,
     DEFAULT_MULTI_SEED_TIERS,
@@ -50,16 +80,37 @@ from src.infosd.prospective_validation.demand_supply_matrix import (  # noqa: E4
     DEMAND_BLIND_M_TIERS,
     DEMAND_CALIBRATION_M_TIERS,
     PROSPECTIVE_CAPACITY_TIERS,
+    SUPPLY_CALIBRATION_EPOCHS,
+    SUPPLY_CALIBRATION_SCALE_ID,
+    SUPPLY_CONFIG_IDS,
+    SUPPLY_POOL_TOKENS_PER_PARAM,
+    analyze_common_core_holdout,
     build_fixed_d_demand_bundles,
     calibrate_pure_random_supply,
+    evaluate_common_core_holdouts,
     evaluate_demand_blind,
     evaluate_supply_collapse,
     freeze_demand_predictions,
-    freeze_supply_predictions,
     queue_demand_blind_specs,
     queue_demand_calibration_specs,
-    queue_supply_blind_specs,
+    queue_supply_collapse_specs,
     run_prospective_worker_queue,
+)
+from src.infosd.prospective_validation.prequential_demand_probe import (  # noqa: E402
+    analyze_prequential_demand_probe,
+    build_probe_queue,
+    run_probe_worker_queue,
+)
+from src.infosd.prospective_validation.prequential_estimator_suite import (  # noqa: E402
+    PLANTED_CODE_TABLE_CONCENTRATIONS,
+    PLANTED_CODE_TABLE_SEQUENCES,
+    PROBE_BLOCK_HORIZON_EPOCHS,
+    PROBE_CONTROL_SCALES,
+    PROBE_PILOT_M,
+    analyze_prequential_suite,
+    build_prequential_suite_queue,
+    run_prequential_suite_worker,
+    tabulate_planted_code_lengths,
 )
 from src.infosd.supply_demand.training import PREEMPT_EXIT_CODE  # noqa: E402
 
@@ -272,26 +323,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # 6. calibrate-random-supply
     p_cr = sub.add_parser(
         "calibrate-random-supply",
-        help="Measure pure-random c_j(E) (bits/param) for Configs A, B, C against H_ref (zero natural data).",
+        help="Measure pure-random c_j(E) (bits/param) for Configs A and B against H_ref (zero natural data).",
     )
     p_cr.add_argument("--out-dir", type=Path, required=True)
-    p_cr.add_argument(
-        "--configs",
-        type=str,
-        default=f"{CONFIG_A_ID},{CONFIG_B_ID},{CONFIG_C_MLM40_ID}",
-    )
-    p_cr.add_argument("--calibration-scale", type=str, default="20m")
+    p_cr.add_argument("--configs", type=str, default=",".join(SUPPLY_CONFIG_IDS))
+    p_cr.add_argument("--calibration-scale", type=str, default=SUPPLY_CALIBRATION_SCALE_ID)
     p_cr.add_argument("--d-rand-tokens", type=int, default=DEFAULT_D_RAND_TOKENS)
     p_cr.add_argument(
         "--no-scale-pool-with-p",
         action="store_true",
         help="Disable P-proportional slice of the master random pool.",
     )
-    p_cr.add_argument("--pool-tokens-per-param", type=float, default=0.80)
-    p_cr.add_argument("--epochs", type=int, default=DEFAULT_TARGET_EPOCHS)
+    p_cr.add_argument("--pool-tokens-per-param", type=float, default=SUPPLY_POOL_TOKENS_PER_PARAM)
+    p_cr.add_argument("--epochs", type=int, default=SUPPLY_CALIBRATION_EPOCHS, help="A multiple of 10.")
     p_cr.add_argument("--seq-len", type=int, default=256)
-    p_cr.add_argument("--bpe-vocab-size", type=int, default=DEFAULT_BPE_VOCAB_SIZE)
-    p_cr.add_argument("--config-c-mask-rate", type=float, default=None)
     p_cr.add_argument("--batch-size", type=int, default=64)
     p_cr.add_argument("--grad-accum-steps", type=int, default=1)
     p_cr.add_argument("--optimizer", type=str, choices=("muon", "adamw"), default="muon")
@@ -310,62 +355,202 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p_cr.add_argument("--device", type=str, default=None)
     p_cr.add_argument("--cache-dir", type=Path, default=None)
-    p_cr.add_argument("--trajectory-points", type=int, default=20, help="Evenly spaced epochs where c_j(E) is read.")
+    p_cr.add_argument(
+        "--trajectory-points",
+        type=int,
+        default=32,
+        help="Log-spaced epochs where c_j(E) is read and the weights are kept (E/2, 0.9 E and E are always added).",
+    )
     p_cr.add_argument("--checkpoint-interval-sec", type=float, default=300.0)
 
-    # 7. freeze-supply-predictions
-    p_fs = sub.add_parser(
-        "freeze-supply-predictions",
-        help="Freeze reciprocity P_hat_theta,j = (c_A / c_j) P_theta,A at --reference-m (Git-tracked output).",
+    # 7. queue-supply-collapse
+    p_qs = sub.add_parser(
+        "queue-supply-collapse",
+        help="Emit Config B's natural-data runs at the reference M: the demand design's tiers, seeds and template.",
     )
-    p_fs.add_argument(
-        "--random-supply-json",
+    p_qs.add_argument("--queue-json", type=Path, required=True)
+    p_qs.add_argument(
+        "--frozen-demand-json",
+        type=Path,
+        default=None,
+        help="Default: configs/prospective_validation/frozen_demand_predictions.json of this checkout.",
+    )
+
+    # 8. evaluate-supply-collapse
+    p_es = sub.add_parser(
+        "evaluate-supply-collapse",
+        help="Measure delta_pred and the horizontal log-shift delta_hat from whatever epochs and receipts exist.",
+    )
+    p_es.add_argument(
+        "--calibration-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help="calibrate-random-supply output directory (repeatable): finished records and running checkpoints.",
+    )
+    p_es.add_argument(
+        "--reference-runs-dir",
+        type=Path,
+        required=True,
+        help="Demand calibration receipts holding Config A's curve at the reference M (live/ beside it).",
+    )
+    p_es.add_argument("--runs-dir", type=Path, required=True, help="Config B receipts (live/ beside it).")
+    p_es.add_argument("--output-receipt-json", type=Path, required=True)
+    p_es.add_argument("--frozen-demand-json", type=Path, default=None)
+    p_es.add_argument("--n-bootstrap", type=int, default=DEFAULT_BOOTSTRAP_DRAWS)
+    p_es.add_argument("--seed", type=int, default=DEFAULT_BOOTSTRAP_SEED, help="Bootstrap RNG seed.")
+
+    # 9. evaluate-common-core-holdout
+    p_cc = sub.add_parser(
+        "evaluate-common-core-holdout",
+        help="Score the kept final weights of finished runs on the common-core holdout (inference only).",
+    )
+    p_cc.add_argument(
+        "--out-dir",
+        type=Path,
+        required=True,
+        help="Worker output directory with runs/ and checkpoints/; receipts go to its common_core_holdout/.",
+    )
+    p_cc.add_argument("--bundle-dir", type=Path, required=True)
+    p_cc.add_argument("--core-m", type=int, default=COMMON_CORE_M, help="Tier whose unseen-homolog split is the holdout.")
+    p_cc.add_argument(
+        "--registered-runs-dir",
+        type=Path,
+        default=None,
+        help="For retrained runs: registered receipts of the same run ids, to record the retraining deviation.",
+    )
+    p_cc.add_argument(
+        "--run-id",
+        action="append",
+        default=[],
+        help="Evaluate only this run (repeatable). Default: every finished run that lacks its common-core receipt.",
+    )
+    p_cc.add_argument("--device", type=str, default=None)
+
+    # 10. analyze-common-core-holdout
+    p_ca = sub.add_parser(
+        "analyze-common-core-holdout",
+        help="Compare every M against the common-core tier on the common-core holdout, from whatever receipts exist.",
+    )
+    p_ca.add_argument(
+        "--common-core-dir",
         type=Path,
         action="append",
         required=True,
-        help="random_supply_calibration.json of one calibrated scale (repeatable for the scale-robustness check).",
+        help="A common_core_holdout/ directory of receipts (repeatable).",
     )
-    p_fs.add_argument(
-        "--output-pred-json",
+    p_ca.add_argument("--output-json", type=Path, required=True)
+    p_ca.add_argument("--frozen-demand-json", type=Path, default=None, help="Source of the published K_reuse law.")
+    p_ca.add_argument("--n-bootstrap", type=int, default=DEFAULT_BOOTSTRAP_DRAWS)
+    p_ca.add_argument("--seed", type=int, default=DEFAULT_BOOTSTRAP_SEED, help="Bootstrap RNG seed.")
+
+    # Prequential demand probe (single-pass runs; no frozen file)
+    p_pq = sub.add_parser(
+        "queue-prequential-demand-probe",
+        help="Queue one single-pass run per M tier, probe size and seed of the demand design.",
+    )
+    p_pq.add_argument("--queue-json", type=Path, required=True)
+    p_pq.add_argument("--frozen-demand-json", type=Path, default=None, help="Source of the demand design (read only).")
+
+    p_pw = sub.add_parser(
+        "run-prequential-demand-probe-worker",
+        help="Execute queued single-pass probe runs under torchrun DDP, writing a step log and a receipt per run.",
+    )
+    p_pw.add_argument("--queue-json", type=Path, required=True)
+    p_pw.add_argument("--out-dir", type=Path, required=True)
+    p_pw.add_argument("--bundle-dir", type=Path, required=True)
+    p_pw.add_argument("--max-runs", type=int, default=None)
+    p_pw.add_argument("--device", type=str, default=None)
+
+    p_pa = sub.add_parser(
+        "analyze-prequential-demand-probe",
+        help="K_hat(M) per size from the finished probe runs with the flagship's estimator, and the laws fitted to it.",
+    )
+    p_pa.add_argument("--probe-dir", type=Path, required=True, help="Worker output directory (runs/ and step_logs/).")
+    p_pa.add_argument("--output-json", type=Path, required=True)
+    p_pa.add_argument("--frozen-demand-json", type=Path, default=None, help="Source of the tier roles and the published exponent.")
+    p_pa.add_argument(
+        "--m-full",
+        type=float,
+        action="append",
+        default=[],
+        help="Superfamily count to extrapolate the fitted laws to, at the probe's corpus size (repeatable).",
+    )
+    p_pa.add_argument("--n-bootstrap", type=int, default=DEFAULT_BOOTSTRAP_DRAWS)
+    p_pa.add_argument("--seed", type=int, default=DEFAULT_BOOTSTRAP_SEED, help="Bootstrap RNG seed.")
+    p_pa.add_argument(
+        "--published-corpus-json",
         type=Path,
         default=None,
-        help="Default: configs/prospective_validation/frozen_supply_predictions.json (+ .sha256).",
+        help=(
+            "The sealed receipt the frozen prediction cites (`published_prior.source_path`), read only to size the "
+            "corpora the published law was calibrated on; without it the law is not read against their raw size."
+        ),
     )
-    p_fs.add_argument("--frozen-demand-json", type=Path, default=None)
-    p_fs.add_argument("--reference-m", type=int, default=1024, help="Must be an Exp-1 calibration M.")
-    p_fs.add_argument("--supply-scale", type=str, default=None, help="Calibrated scale supplying c_j.")
-    p_fs.add_argument(
-        "--blind-configs",
-        type=str,
-        default=f"{CONFIG_B_ID},{CONFIG_C_MLM40_ID}",
-    )
-    p_fs.add_argument("--allow-unconverged", action="store_true")
-    p_fs.add_argument("--allow-scale-dependent-ratio", action="store_true")
-    p_fs.add_argument("--n-bootstrap", type=int, default=DEFAULT_BOOTSTRAP_DRAWS)
-    p_fs.add_argument("--seed", type=int, default=DEFAULT_BOOTSTRAP_SEED, help="Bootstrap RNG seed.")
-    p_fs.add_argument("--repo-root", type=Path, default=None)
 
-    # 8. queue-supply-blind
-    p_e2q2 = sub.add_parser(
-        "queue-supply-blind",
-        help="Verify the committed frozen supply file in Git HEAD, then emit the Config B / C blind queue.",
+    # Prequential estimator suite (controls and application; no frozen file)
+    p_sq = sub.add_parser(
+        "queue-prequential-estimator-suite",
+        help="Queue the controls or the application of the prequential estimators beside the single pass.",
     )
-    p_e2q2.add_argument("--queue-json", type=Path, required=True)
-    p_e2q2.add_argument("--frozen-pred-json", type=Path, default=None)
-    p_e2q2.add_argument("--repo-root", type=Path, default=None)
-
-    # 9. evaluate-supply-collapse
-    p_es = sub.add_parser(
-        "evaluate-supply-collapse",
-        help="Apply the frozen Exp-2 reciprocity decision rule to complete Config B / C blind receipts.",
+    p_sq.add_argument("--queue-json", type=Path, required=True)
+    p_sq.add_argument("--stage", choices=(*PROBE_CONTROL_SCALES, "application"), required=True)
+    p_sq.add_argument("--frozen-demand-json", type=Path, default=None, help="Source of the demand design (read only).")
+    p_sq.add_argument("--m-tiers", type=int, nargs="+", default=None, help="Application: the M tiers to queue (default: every tier of the design).")
+    p_sq.add_argument(
+        "--seeds",
+        type=int,
+        default=1,
+        help="Number of design seeds at which the default learner's block ladders run; every other run uses the first.",
     )
-    p_es.add_argument("--runs-dir", type=Path, required=True)
-    p_es.add_argument("--output-receipt-json", type=Path, required=True)
-    p_es.add_argument("--frozen-pred-json", type=Path, default=None)
-    p_es.add_argument("--repo-root", type=Path, default=None)
-    _add_live_dir_flag(p_es)
+    p_sq.add_argument(
+        "--large-size-m",
+        type=int,
+        nargs="*",
+        default=[PROBE_PILOT_M],
+        help="Application: M tiers whose top two rungs also train the largest size.",
+    )
+    p_sq.add_argument(
+        "--horizon-epochs",
+        type=int,
+        default=PROBE_BLOCK_HORIZON_EPOCHS,
+        help="Cap on a block rung's training, in epochs of its prefix; another value queues the rungs under their own ids.",
+    )
 
-    # 10. run-worker
+    p_sw = sub.add_parser(
+        "run-prequential-estimator-suite-worker",
+        help="Execute queued suite runs under torchrun DDP, writing a receipt per run and a step log per online run.",
+    )
+    p_sw.add_argument("--queue-json", type=Path, required=True)
+    p_sw.add_argument("--out-dir", type=Path, required=True)
+    p_sw.add_argument("--bundle-dir", type=Path, default=None, help="Fixed-D bundle; needed by every stage but cpu_controls.")
+    p_sw.add_argument("--max-runs", type=int, default=None)
+    p_sw.add_argument("--device", type=str, default=None)
+
+    p_sa = sub.add_parser(
+        "analyze-prequential-estimator-suite",
+        help="Read the estimators from the finished suite runs: block ladders, online runs, controls and K_hat against M.",
+    )
+    p_sa.add_argument("--suite-dir", type=Path, required=True, help="Worker output directory (runs/ and step_logs/).")
+    p_sa.add_argument("--output-json", type=Path, required=True)
+    p_sa.add_argument("--frozen-demand-json", type=Path, default=None, help="Source of the tier roles and the published exponent.")
+    p_sa.add_argument(
+        "--m-full",
+        type=float,
+        action="append",
+        default=[],
+        help="Superfamily count to extrapolate the fitted laws to, at the suite's corpus size (repeatable).",
+    )
+
+    p_pt = sub.add_parser(
+        "tabulate-planted-code-lengths",
+        help="Tabulate the exact code of a planted position against its parameter count (closed form, no training).",
+    )
+    p_pt.add_argument("--output-json", type=Path, required=True)
+    p_pt.add_argument("--concentrations", type=float, nargs="+", default=list(PLANTED_CODE_TABLE_CONCENTRATIONS))
+    p_pt.add_argument("--sequences-per-family", type=int, nargs="+", default=list(PLANTED_CODE_TABLE_SEQUENCES))
+
+    # 11. run-worker
     p_wk = sub.add_parser(
         "run-worker",
         help="Execute queued prospective runs under multi-GPU torchrun DDP + Spot resume + blind gate.",
@@ -390,6 +575,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_wk.add_argument("--no-resume", action="store_true")
     p_wk.add_argument("--checkpoint-interval-sec", type=float, default=300.0)
     p_wk.add_argument("--heartbeat-interval-sec", type=float, default=30.0)
+    p_wk.add_argument(
+        "--common-core-m",
+        type=int,
+        default=None,
+        help="Also score each run's final weights on the unseen-homolog split of this tier (retraining workers: 512).",
+    )
+    p_wk.add_argument(
+        "--registered-runs-dir",
+        type=Path,
+        default=None,
+        help="With --common-core-m: registered receipts of the same run ids, to record the retraining deviation.",
+    )
 
     return parser
 
@@ -507,8 +704,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pool_tokens_per_param=args.pool_tokens_per_param,
                 epochs=args.epochs,
                 seq_len=args.seq_len,
-                bpe_vocab_size=args.bpe_vocab_size,
-                config_c_mask_rate=args.config_c_mask_rate,
                 batch_size=args.batch_size,
                 grad_accum_steps=args.grad_accum_steps,
                 optimizer_name=args.optimizer,
@@ -526,53 +721,129 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             if not (dist.is_available() and dist.is_initialized() and dist.get_rank() != 0):
                 sup = res["supply"]
+                key_epochs = {res["epochs"] // 2, (9 * res["epochs"]) // 10, res["epochs"]}
                 c_summary = {
-                    k: {"c_final": v["c_final"], "convergence": v["convergence"]["status"]}
+                    k: {str(pt["epoch"]): pt["c_tot_t"] for pt in v["c_trajectory"] if pt["epoch"] in key_epochs}
                     for k, v in sup["configs"].items()
                 }
                 print(
                     json.dumps(
-                        {"status": "ok", "H_ref": sup["H_ref"], "H_ref_source": sup["H_ref_source"], "configs": c_summary},
+                        {
+                            "status": "ok",
+                            "H_ref": sup["H_ref"],
+                            "H_ref_source": sup["H_ref_source"],
+                            "c_tot_t_by_epoch": c_summary,
+                        },
                         indent=2,
                     )
                 )
             return 0
 
-        if cmd == "freeze-supply-predictions":
-            res = freeze_supply_predictions(
-                args.random_supply_json,
-                args.output_pred_json,
-                frozen_demand_json=args.frozen_demand_json,
-                reference_m=args.reference_m,
-                supply_scale_id=args.supply_scale,
-                blind_configs=_parse_csv_strs(args.blind_configs),
-                allow_unconverged=bool(args.allow_unconverged),
-                allow_scale_dependent_ratio=bool(args.allow_scale_dependent_ratio),
-                n_bootstrap=args.n_bootstrap,
-                bootstrap_seed=args.seed,
-                repo_root=args.repo_root,
-            )
-            print(json.dumps({"status": "ok", "supply": res["supply"]}, indent=2))
-            return 0
-
-        if cmd == "queue-supply-blind":
-            res = queue_supply_blind_specs(
-                args.queue_json,
-                frozen_pred_json=args.frozen_pred_json,
-                repo_root=args.repo_root,
-            )
-            print(json.dumps({"status": "ok", "n_specs": res["n_specs"]}, indent=2))
+        if cmd == "queue-supply-collapse":
+            res = queue_supply_collapse_specs(args.queue_json, frozen_demand_json=args.frozen_demand_json)
+            print(json.dumps({"status": "ok", "phase": res["phase"], "n_specs": res["n_specs"]}, indent=2))
             return 0
 
         if cmd == "evaluate-supply-collapse":
             res = evaluate_supply_collapse(
+                args.calibration_dir,
+                args.reference_runs_dir,
                 args.runs_dir,
                 args.output_receipt_json,
-                frozen_pred_json=args.frozen_pred_json,
-                repo_root=args.repo_root,
-                live_dir=args.live_dir,
+                frozen_demand_json=args.frozen_demand_json,
+                n_bootstrap=args.n_bootstrap,
+                bootstrap_seed=args.seed,
             )
-            print(json.dumps({"status": "ok", "verdict": res["verdict"], "primary": res["primary"]}, indent=2))
+            print(json.dumps({k: res[k] for k in ("reading", "prediction", "shift")}, indent=2))
+            return 0
+
+        if cmd == "evaluate-common-core-holdout":
+            res = evaluate_common_core_holdouts(
+                args.out_dir,
+                bundle_dir=args.bundle_dir,
+                core_m=args.core_m,
+                registered_runs_dir=args.registered_runs_dir,
+                run_ids=args.run_id,
+                device=args.device,
+            )
+            if not (dist.is_available() and dist.is_initialized() and dist.get_rank() != 0):
+                print(json.dumps(res, indent=2))
+            return 1 if res["refused"] else 0
+
+        if cmd == "analyze-common-core-holdout":
+            res = analyze_common_core_holdout(
+                args.common_core_dir,
+                args.output_json,
+                frozen_demand_json=args.frozen_demand_json,
+                n_bootstrap=args.n_bootstrap,
+                bootstrap_seed=args.seed,
+            )
+            print(json.dumps({key: res[key] for key in ("reading", "n_runs_by_m", "outside_registered_design", "reload_check", "reproduction")}, indent=2))
+            return 0
+
+        if cmd == "queue-prequential-demand-probe":
+            res = build_probe_queue(args.queue_json, frozen_demand_json=args.frozen_demand_json)
+            print(json.dumps({key: val for key, val in res.items() if key != "specs"}, indent=2))
+            return 0
+
+        if cmd == "analyze-prequential-demand-probe":
+            res = analyze_prequential_demand_probe(
+                args.probe_dir,
+                args.output_json,
+                frozen_demand_json=args.frozen_demand_json,
+                m_full=args.m_full,
+                n_bootstrap=args.n_bootstrap,
+                bootstrap_seed=args.seed,
+                published_corpus_json=args.published_corpus_json,
+            )
+            print(json.dumps({"n_runs": res["n_runs"], "reading": res["reading"]}, indent=2))
+            return 0
+
+        if cmd == "run-prequential-demand-probe-worker":
+            res = run_probe_worker_queue(
+                args.queue_json,
+                args.out_dir,
+                bundle_dir=args.bundle_dir,
+                max_runs=args.max_runs,
+                device=args.device,
+            )
+            if not (dist.is_available() and dist.is_initialized() and dist.get_rank() != 0):
+                print(json.dumps(res, indent=2))
+            return 0
+
+        if cmd == "queue-prequential-estimator-suite":
+            res = build_prequential_suite_queue(
+                args.queue_json,
+                stage=args.stage,
+                frozen_demand_json=args.frozen_demand_json,
+                m_tiers=args.m_tiers,
+                large_size_m_tiers=args.large_size_m,
+                horizon_epochs=args.horizon_epochs,
+                n_seeds=args.seeds,
+            )
+            print(json.dumps({**{key: val for key, val in res.items() if key != "runs"}, "run_ids": [r["run_spec"]["run_id"] for r in res["runs"]]}, indent=2))
+            return 0
+
+        if cmd == "analyze-prequential-estimator-suite":
+            res = analyze_prequential_suite(args.suite_dir, args.output_json, frozen_demand_json=args.frozen_demand_json, m_full=args.m_full)
+            print(json.dumps({"n_runs": res["n_runs"], "reading": res["reading"]}, indent=2))
+            return 0
+
+        if cmd == "tabulate-planted-code-lengths":
+            res = tabulate_planted_code_lengths(args.output_json, concentrations=args.concentrations, sequences_per_family=args.sequences_per_family)
+            print(json.dumps({"schema": res["schema"], "concentrations": list(res["by_concentration"])}, indent=2))
+            return 0
+
+        if cmd == "run-prequential-estimator-suite-worker":
+            res = run_prequential_suite_worker(
+                args.queue_json,
+                args.out_dir,
+                bundle_dir=args.bundle_dir,
+                max_runs=args.max_runs,
+                device=args.device,
+            )
+            if not (dist.is_available() and dist.is_initialized() and dist.get_rank() != 0):
+                print(json.dumps(res, indent=2))
             return 0
 
         if cmd == "run-worker":
@@ -588,6 +859,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 checkpoint_interval_sec=args.checkpoint_interval_sec,
                 heartbeat_interval_sec=args.heartbeat_interval_sec,
                 install_signal_handlers=True,
+                common_core_m=args.common_core_m,
+                registered_runs_dir=args.registered_runs_dir,
             )
             if not (dist.is_available() and dist.is_initialized() and dist.get_rank() != 0):
                 print(json.dumps(res, indent=2))
