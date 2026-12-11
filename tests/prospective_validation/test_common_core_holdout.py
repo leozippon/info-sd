@@ -17,6 +17,7 @@ from src.infosd.core.io import write_json_with_sha256
 from src.infosd.prospective_validation.demand_supply_matrix import (
     CODE_ROOT,
     COMMON_CORE_ANALYSIS_SCHEMA,
+    COMMON_CORE_DETECTABLE_NOTE,
     COMMON_CORE_HOLDOUT_RECEIPT_SCHEMA,
     COMMON_CORE_METRICS,
     CONFIG_A_ID,
@@ -313,6 +314,21 @@ def test_common_core_analysis_separates_a_capacity_shift_from_a_constant_offset(
     assert trend["interval95"][0] > 0.0 and trend["predicted_by_law"]["scale_ids"] == list(P_TIERS)[2:]
     assert abs(trend["predicted_by_law"]["slope_per_ln_P"] - trend["predicted_by_law"]["measured_slope_on_these_tiers"]) < 5.0e-4
     assert "shrinking in magnitude towards large P" in shifted["reading"]
+    # Every offset carries its detectable size: seed noise of both curves over the cells' seed counts
+    sd_m, sd_core = (shifted["seed_sd"][key]["sd"] for key in ("m", "common_core_m"))
+    for tier in shifted["tiers"]:
+        det, law = tier["detectable"], tier["offset_predicted_by_law"]
+        assert math.isclose(det["se"], math.sqrt(sd_m**2 / tier["n_seeds"]["m"] + sd_core**2 / tier["n_seeds"]["common_core_m"]))
+        assert math.isclose(det["detectable_3se"], 3.0 * det["se"]) and math.isclose(det["detectable_2se"], 2.0 * det["se"])
+        assert (det["law_offset_in_se"] is None) == (law is None)
+        if law is not None:
+            n = det["seeds_per_cell_for_law_offset_at_3se"]
+            assert math.sqrt((sd_m**2 + sd_core**2) / n) <= abs(law) / 3.0 < math.sqrt((sd_m**2 + sd_core**2) / max(n - 1, 1e-9))
+    law_mean = shifted["law_tiers_mean_offset"]
+    assert law_mean["scale_ids"] == list(P_TIERS)[2:] and math.isclose(law_mean["offset_predicted_by_law"], float(np.mean(predicted[2:])))
+    assert math.isclose(law_mean["detectable"]["se"], math.sqrt(sum(t["detectable"]["se"] ** 2 for t in shifted["tiers"][2:])) / len(law_mean["scale_ids"]))
+    assert f"is {law_mean['detectable']['law_offset_in_se']:+.1f} standard errors" in shifted["reading"]
+    assert res["detectable_effect"] == COMMON_CORE_DETECTABLE_NOTE
 
     # Constant offset: recovered, flat with capacity, and unlike the slope the law predicts on this curve
     constant = res["by_m"]["1024"]
@@ -339,6 +355,7 @@ def test_common_core_analysis_separates_a_capacity_shift_from_a_constant_offset(
     assert partial["seed_sd"]["m"] == {"sd": None, "df": 0} and partial["seed_sd"]["common_core_m"]["df"] == 16
     assert partial["mean_offset"]["interval95"] is None and partial["offset_trend"]["interval95"] is None
     assert all(t["interval95"] is None for t in partial["tiers"])
+    assert all(t["detectable"] is None for t in partial["tiers"]) and partial["mean_offset"]["detectable"] is None
     assert "unresolved" in partial["reading"] and "No intervals" in partial["reading"]
 
     # Inconsistent inputs are errors: one run scored twice, or nothing to analyze

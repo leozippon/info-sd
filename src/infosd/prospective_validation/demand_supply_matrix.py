@@ -6839,6 +6839,30 @@ def _fmt_interval(interval: Sequence[float | None] | None, spec: str) -> str:
     return f"95% [{lo}, {hi}]"
 
 
+COMMON_CORE_DETECTABLE_NOTE: str = (
+    "Beside every offset (per tier, the mean over tiers, and the mean over the tiers where the K_reuse law predicts "
+    "one): its standard error from seed noise, each curve's pooled seed variance over the cell's seed count; the "
+    "offsets two and three standard errors from zero, of which an effect of exactly that size reaches that "
+    "significance half the time (an 80% chance takes about 1.28 times the three-standard-error size); the law's "
+    "offset in standard errors where the law predicts one; and the equal seed count per cell at which the law's "
+    "offset would be three standard errors. Seed noise only: a comparison whose two curves come from different "
+    "training protocols also carries the protocol difference."
+)
+
+
+def _detectable_offset(variance_per_seed: float, variance: float, law: float | None) -> dict[str, Any]:
+    """`COMMON_CORE_DETECTABLE_NOTE` for an offset of seed variance `variance`, which with one seed per cell would
+    be `variance_per_seed`."""
+    se = math.sqrt(variance)
+    return {
+        "se": se,
+        "detectable_2se": 2.0 * se,
+        "detectable_3se": 3.0 * se,
+        "law_offset_in_se": law / se if law is not None else None,
+        "seeds_per_cell_for_law_offset_at_3se": math.ceil(9.0 * variance_per_seed / law**2) if law else None,
+    }
+
+
 def _common_core_comparison(
     m_val: int,
     core_m: int,
@@ -6933,6 +6957,24 @@ def _common_core_comparison(
     }
     mean_offset = float(offsets.mean()) if pairs else None
 
+    # Detectable sizes from each curve's pooled seed variance
+    sd_m, sd_core = (_curve_seed_sd(vals)["sd"] for vals in (m_vals, core_vals))
+    tier_var = [sd_m**2 / m_vals[i].size + sd_core**2 / core_vals[j].size for i, j in pairs] if sd_m and sd_core else None
+
+    def _mean_detectable(idx: Sequence[int]) -> dict[str, Any] | None:
+        if tier_var is None or not idx:
+            return None
+        law = float(np.mean([predicted[t] for t in idx])) if all(predicted[t] is not None for t in idx) else None
+        return _detectable_offset((sd_m**2 + sd_core**2) / len(idx), sum(tier_var[t] for t in idx) / len(idx) ** 2, law)
+
+    mean_detectable = _mean_detectable(all_idx)
+    law_tiers_mean = {
+        "scale_ids": [scale_ids[t] for t in law_idx],
+        "offset_bits_per_res": float(offsets[law_idx].mean()) if law_idx else None,
+        "offset_predicted_by_law": float(np.mean([predicted[t] for t in law_idx])) if law_idx else None,
+        "detectable": _mean_detectable(law_idx),
+    }
+
     head = f"M={m_val} against M={core_m} on the common-core holdout"
     if not pairs:
         reading = f"{head}: no capacity tier has receipts for both."
@@ -6964,6 +7006,19 @@ def _common_core_comparison(
             )
         if boot is None:
             reading += " No intervals: one of the two curves has no capacity tier with two seeds."
+        if mean_detectable is not None:
+            per_tier = [3.0 * math.sqrt(v) for v in tier_var]
+            reading += (
+                f" Three standard errors of seed noise are {min(per_tier):.4f} to {max(per_tier):.4f} bits/res per tier "
+                f"and {mean_detectable['detectable_3se']:.4f} for the mean"
+            )
+            law_mean = law_tiers_mean["detectable"]
+            if law_mean is not None and law_mean["law_offset_in_se"] is not None:
+                reading += (
+                    f"; the law's mean offset over the {len(law_idx)} tiers it covers, "
+                    f"{law_tiers_mean['offset_predicted_by_law']:+.4f}, is {law_mean['law_offset_in_se']:+.1f} standard errors"
+                )
+            reading += "."
     return {
         "m_superfamilies": int(m_val),
         "reading": reading,
@@ -6976,13 +7031,16 @@ def _common_core_comparison(
                 "offset_bits_per_res": float(offsets[t]),
                 "interval95": _pi95(boot[:, t]) if boot is not None else None,
                 "offset_predicted_by_law": predicted[t],
+                "detectable": _detectable_offset(sd_m**2 + sd_core**2, tier_var[t], predicted[t]) if tier_var else None,
             }
             for t, (i, j) in enumerate(pairs)
         ],
         "mean_offset": {
             "offset_bits_per_res": mean_offset,
             "interval95": _pi95(boot.mean(axis=1)) if boot is not None and pairs else None,
+            "detectable": mean_detectable,
         },
+        "law_tiers_mean_offset": law_tiers_mean,
         "offset_trend": trend,
         "shift": shift,
     }
@@ -7068,6 +7126,7 @@ def analyze_common_core_holdout(
             "rng_seed": int(bootstrap_seed),
             "method": POOLED_SCALE_BOOTSTRAP_NOTE,
         },
+        "detectable_effect": COMMON_CORE_DETECTABLE_NOTE,
         "n_runs_by_m": {str(m): sum(len(c["seeds"]) for c in cells_by_m[m]) for m in sorted(cells_by_m)},
         "outside_registered_design": sorted(str(r["run_id"]) for r in found if str(r["run_id"]) not in registered),
         "cells": {str(m): cells_by_m[m] for m in sorted(cells_by_m)},
@@ -7100,6 +7159,7 @@ __all__ = [
     "BUNDLE_SCHEMA",
     "CANONICAL_PHASES",
     "COMMON_CORE_ANALYSIS_SCHEMA",
+    "COMMON_CORE_DETECTABLE_NOTE",
     "COMMON_CORE_HOLDOUT_DIRNAME",
     "COMMON_CORE_HOLDOUT_RECEIPT_SCHEMA",
     "COMMON_CORE_M",
