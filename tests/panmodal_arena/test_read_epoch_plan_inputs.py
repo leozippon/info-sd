@@ -52,8 +52,12 @@ def test_staged_tokens_are_summed_per_component() -> None:
     }
 
 
-def test_pools_are_reported_and_no_chosen_number_is_emitted_as_an_argument(tmp_path: Path, capsys) -> None:
-    """A staged number must sit below its pool, so emitting a pool total as one would be refused at boot."""
+def test_pools_are_reported_and_no_remaining_choice_is_emitted_as_an_argument(tmp_path: Path, capsys) -> None:
+    """A staged number must sit below its pool, so emitting a pool total as one would be refused at boot.
+
+    The three epoch budgets became derived rather than chosen when the repetition cap replaced the 35/25/40
+    split, so they are emitted; the three staged numbers and the per-source-cluster cap remain choices.
+    """
     path = write(tmp_path, index_doc(
         uniref50=("cluster_less", 27_875_537_753),
         omg=("source_cluster", 120_000_000_000),
@@ -68,10 +72,68 @@ def test_pools_are_reported_and_no_chosen_number_is_emitted_as_an_argument(tmp_p
         "--staged-source-cluster-tokens",
         "--staged-cluster-less-tokens",
         "--staged-structure-residues",
-        "--epoch-annotated-family-tokens",
         "--max-per-source-cluster",
     ):
         assert chosen not in out, f"{chosen} is a choice and must not be emitted as a ready-made argument"
+    for derived in ("--epoch-annotated-family-tokens", "--epoch-source-cluster-tokens", "--epoch-cluster-less-tokens"):
+        assert derived in out, f"{derived} follows from the pools by the repetition cap and must be emitted"
+
+
+def test_no_component_is_drawn_more_than_once_per_epoch() -> None:
+    """The cap is the whole policy: a component drawn repeatedly is memorized at a rate the others are not."""
+    doc = index_doc(
+        uniref50=("cluster_less", 27_875_537_753),
+        omg=("source_cluster", 120_000_000_000),
+        seed=("annotated_family", 384_966_441),
+    )
+    pools = reader.staged_tokens_by_component(doc)
+    budgets = reader.epoch_sequence_budgets(
+        doc, struct_batch_ratio=0.20, epoch_tokens=25_000_000_000, annotated_share=0.35, source_cluster_share=0.25
+    )
+    for component, budget in budgets.items():
+        assert budget <= pools.get(component, 0), f"{component} is drawn more than once per epoch"
+    assert budgets["annotated_family"] == 384_966_441, "a small pool caps the nominal share at one pass"
+
+
+def test_a_component_with_no_pool_is_given_no_budget() -> None:
+    """No index on disk assigns a source to `source_cluster`; a share of an empty pool cannot be drawn."""
+    doc = index_doc(
+        uniref50=("cluster_less", 27_875_537_753),
+        seed=("annotated_family", 384_966_441),
+    )
+    budgets = reader.epoch_sequence_budgets(
+        doc, struct_batch_ratio=0.20, epoch_tokens=25_000_000_000, annotated_share=0.35, source_cluster_share=0.25
+    )
+    assert budgets["source_cluster"] == 0
+    assert budgets["cluster_less"] == sum(budgets.values()) - budgets["annotated_family"]
+
+
+def test_a_large_source_cluster_pool_does_not_swallow_the_remainder() -> None:
+    """Reading the cap as "give it its pool" would hand one component everything and leave cluster_less at zero."""
+    doc = index_doc(
+        uniref50=("cluster_less", 27_875_537_753),
+        omg=("source_cluster", 120_000_000_000),
+        seed=("annotated_family", 384_966_441),
+    )
+    budgets = reader.epoch_sequence_budgets(
+        doc, struct_batch_ratio=0.20, epoch_tokens=25_000_000_000, annotated_share=0.35, source_cluster_share=0.25
+    )
+    total = sum(budgets.values())
+    assert budgets["source_cluster"] == pytest.approx(round(0.25 * total), rel=1e-6)
+    assert budgets["cluster_less"] > budgets["source_cluster"]
+
+
+def test_an_epoch_too_large_for_the_corpus_is_refused_rather_than_repeated(tmp_path: Path) -> None:
+    """If even cluster_less cannot absorb the remainder, no allocation gives every component one pass."""
+    doc = index_doc(
+        uniref50=("cluster_less", 1_000_000_000),
+        seed=("annotated_family", 384_966_441),
+    )
+    with pytest.raises(SystemExit, match="draws every component at most once"):
+        reader.epoch_sequence_budgets(
+            doc, struct_batch_ratio=0.20, epoch_tokens=25_000_000_000, annotated_share=0.35,
+            source_cluster_share=0.25,
+        )
 
 
 def test_revisit_counts_follow_the_samplers_own_mean_item_length() -> None:
