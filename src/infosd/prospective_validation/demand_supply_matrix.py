@@ -6226,10 +6226,16 @@ def queue_supply_collapse_specs(
     return payload
 
 
-# Name of a config's sealed record and of its rolling checkpoint, as `calibrate_pure_random_supply` writes them
+# Name of a config's sealed record and of its rolling checkpoint, as `calibrate_pure_random_supply` writes them; a
+# calibration on a separately seeded pool ends in `_ds<data seed>`. A name that starts like a record of a known
+# config (`_RANDOM_SUPPLY_RECORD_PREFIX_RE`) but does not parse is an error, never skipped: the next naming change
+# would otherwise make records disappear and surface only as an empty directory.
+_RANDOM_SUPPLY_RECORD_PREFIX_RE = re.compile(
+    r"random_supply_(?P<config_id>" + "|".join(re.escape(cid) for cid in SUPPLY_CONFIG_IDS) + r")_"
+)
 _RANDOM_SUPPLY_TAG_RE = re.compile(
-    r"random_supply_(?P<config_id>" + "|".join(re.escape(cid) for cid in SUPPLY_CONFIG_IDS) + r")"
-    r"_(?P<scale_id>[^_]+)_d(?P<d_rand_tokens>\d+)_ep(?P<epochs>\d+)_s(?P<seed>\d+)"
+    _RANDOM_SUPPLY_RECORD_PREFIX_RE.pattern
+    + r"(?P<scale_id>[^_]+)_d(?P<d_rand_tokens>\d+)_ep(?P<epochs>\d+)_s(?P<seed>\d+)(?:_ds(?P<data_seed>\d+))?"
 )
 
 
@@ -6252,6 +6258,12 @@ def load_random_supply_records(calibration_dirs: Sequence[Path | str]) -> dict[s
             for path in sorted(paths):
                 tag = _RANDOM_SUPPLY_TAG_RE.fullmatch(path.stem)
                 if tag is None:
+                    named = _RANDOM_SUPPLY_RECORD_PREFIX_RE.match(path.stem)
+                    if named is not None:
+                        raise ValueError(
+                            f"{path} is named like a random-supply record of {named['config_id']!r} but does not "
+                            f"parse as one (expected {_RANDOM_SUPPLY_TAG_RE.pattern}); it would otherwise be skipped"
+                        )
                     continue
                 cid = tag["config_id"]
                 if cid in found[complete]:

@@ -431,6 +431,14 @@ def test_suite_runs_code_unseen_sequences_and_the_block_estimate_ignores_memoriz
     leak = seven["leak"]
     assert leak["bits_per_residue_by_pass"][0] == pytest.approx(0.0, abs=1e-9) and len(leak["bits_per_residue_by_pass"]) == PROBE_MASK_GROUPS
     assert len(leak["along_passes"]) == PROBE_MASK_GROUPS * 4
+    # Every pass carries a floor from two never-trained halves, so a late leak has a same-pass reference and
+    # the offset it subtracts is marked as the one quantity that is extrapolated rather than re-measured
+    assert leak["sample_offset_measured_in_pass"] == 0 and leak["sample_offset_extrapolated_to_later_passes"]
+    floor = leak["noise_floor_bits_per_residue_by_pass"]
+    assert len(floor) == PROBE_MASK_GROUPS and all(f >= 0.0 and math.isfinite(f) for f in floor)
+    assert leak["leak_clears_its_own_pass_floor"] == [
+        abs(v) > f for v, f in zip(leak["bits_per_residue_by_pass"], floor)
+    ]
     k = seven["K_hat_bits_per_coded_residue"]
     assert k["above_reserved_level"] == pytest.approx(seven["mean_bits_per_coded_residue"] - seven["reserved_level_bits"])
     # Every pass codes a seventh of the residues up to rounding, so the correction is the mean leak over the passes
@@ -850,3 +858,23 @@ def test_the_final_pass_leak_records_both_refuted_mechanisms(monkeypatch: pytest
         sizes = np.bincount(coded, minlength=groups)
         assert int(sizes.sum()) == n_res, "the groups are exhaustive, so a full set of passes codes every residue"
         assert int(sizes.max() - sizes.min()) <= 1, "and equal up to one residue, so the per-pass rate is 1/groups"
+
+
+def test_a_receipt_without_the_reserved_half_levels_is_read_without_a_floor() -> None:
+    """A leak from a receipt written before the floor existed is read, and says so, rather than refused.
+
+    The runs that diagnosed the mask schedule carry no reserved-half level, and they are the evidence for what
+    the schedule does; a reader that refused them would erase the record that justified looking. So the floor
+    is absent with a reason, the comparison that needs it is null, and nothing is silently filled in.
+    """
+    leak = np.array([0.0, 0.001, 0.0188])
+    full = {"evaluations": [{"pass": i, "reserved_half_level_bits": [1.0, 1.0 + 0.002 * i]} for i in range(3)]}
+    out = suite._leak_noise_floor(full, leak)
+    assert out["noise_floor_bits_per_residue_by_pass"] == pytest.approx([0.0, 0.002, 0.004])
+    assert out["leak_clears_its_own_pass_floor"] == [False, False, True]
+
+    for evaluations in ([], [{"pass": 0, "reserved_half_level_bits": [1.0, 1.0]}]):
+        out = suite._leak_noise_floor({"evaluations": evaluations}, leak)
+        assert out["noise_floor_bits_per_residue_by_pass"] is None
+        assert out["leak_clears_its_own_pass_floor"] is None
+        assert f"for {len(evaluations)} of 3 passes" in out["noise_floor_unavailable_because"]

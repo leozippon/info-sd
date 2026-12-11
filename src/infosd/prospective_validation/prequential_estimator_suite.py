@@ -241,7 +241,15 @@ FINAL_PASS_LEAK_IS_UNEXPLAINED_NOTE: str = (
     "extrapolated furthest at the last, and a single departure at the end with no trend before it is as "
     "consistent with a correction losing accuracy as with information reaching the model. Until that is "
     "separated, the leak-corrected figure is an estimate with an unexplained term in it, and the uncorrected "
-    "and corrected values are both reported so neither is taken as the measurement."
+    "and corrected values are both reported so neither is taken as the measurement.\n"
+    "Re-measuring that offset in the last pass would not separate it, which is worth stating because it is "
+    "the obvious thing to try. The offset is only clean in the first pass, where the not-yet-coded sample is "
+    "still unseen; by the last pass that sample has been trained on, so the same difference mixes the sample "
+    "offset with the effect being measured. What is measurable in every pass is a floor: two halves of the "
+    "reserved block, neither of which any pass trains on, scored on the group the pass codes. Their "
+    "difference carries no training effect at any pass, so it says how large a per-group difference between "
+    "two samples of that size is at that point in training, and a leak below the floor of its own pass is "
+    "not a measurement. That floor is recorded per pass beside the leak."
 )
 UNCONVERGED_WHOLE_STREAM_NOTE: str = (
     "A whole-stream estimate whose top rung adds a large fraction of the total is not an estimate: the top "
@@ -715,6 +723,18 @@ def execute_online_run(
             if group == 0 and st["step_in_pass"] == tail_from:
                 record["sample_offset_bits_by_group"] = [
                     level(corpus.reserved, None, g) - level(train, tail, g) for g in ALL_MASK_GROUPS
+                ]
+            if st["step_in_pass"] == tail_from:
+                # Two halves of the reserved block, on the group this pass codes, at the step the leak is taken.
+                # No pass trains on either, so their difference carries no training effect at any pass: it is the
+                # noise floor of a per-group level difference between two samples of this size, measured in the
+                # pass the leak is measured in. The offset the leak subtracts can only be measured in the first
+                # pass, where the not-yet-coded sample is still unseen, and is extrapolated to every later pass;
+                # this floor is not, so it says how much of a late departure is the instrument.
+                half = int(corpus.reserved.n_sequences) // 2
+                record["reserved_half_level_bits"] = [
+                    level(corpus.reserved, np.arange(0, half), group),
+                    level(corpus.reserved, np.arange(half, int(corpus.reserved.n_sequences)), group),
                 ]
         if st["final"]:
             record["reserved_block"] = score_mask_groups(learner.backbone, corpus.reserved, ctx, **score_kw)
@@ -1283,6 +1303,39 @@ def _with_spread(mean: float, sd: float | None, n_seeds: int) -> str:
     return f"{mean:.4g}" + ("" if sd is None else f" ± {sd:.2g} over {n_seeds} seeds")
 
 
+def _leak_noise_floor(rec: Mapping[str, Any], leak: np.ndarray) -> dict[str, Any]:
+    """Per-pass noise floor of the leak, from two halves of the reserved block scored on the group of the pass.
+
+    Neither half is ever trained on, so their difference is free of the training effect the leak is trying to
+    see, and it is measured in the same pass rather than extrapolated from the first. A leak smaller than the
+    floor of its own pass is not a measurement of anything. Receipts written before the floor existed are read
+    without it rather than refused, so the runs that diagnosed the schedule stay readable.
+    """
+    halves = {
+        int(e["pass"]): e["reserved_half_level_bits"]
+        for e in rec["evaluations"]
+        if e.get("reserved_half_level_bits") is not None
+    }
+    if len(halves) < len(leak):
+        return {
+            "noise_floor_bits_per_residue_by_pass": None,
+            "noise_floor_unavailable_because": (
+                f"the receipt carries a reserved-half level for {len(halves)} of {len(leak)} passes; it was "
+                "written before the floor was recorded, so the leak has no same-pass reference here"
+            ),
+            "leak_clears_its_own_pass_floor": None,
+        }
+    floor = [abs(float(halves[i][0]) - float(halves[i][1])) for i in range(len(leak))]
+    return {
+        "noise_floor_bits_per_residue_by_pass": floor,
+        "noise_floor_definition": (
+            "absolute difference between two halves of the reserved block on the group the pass codes, at the "
+            "step the leak is taken; no pass trains on either half"
+        ),
+        "leak_clears_its_own_pass_floor": [bool(abs(float(v)) > f) for v, f in zip(leak, floor)],
+    }
+
+
 def _online_reading(rec: Mapping[str, Any], step_log_dir: Path) -> dict[str, Any]:
     """`K_hat` of one online run per coded residue: above its own level over the last sixteenth of a pass (the
     flagship's `estimate_prequential_demand`), above the reserved block's level at the end, and, for disjoint-mask
@@ -1360,6 +1413,9 @@ def _online_reading(rec: Mapping[str, Any], step_log_dir: Path) -> dict[str, Any
             "bits_per_residue_by_pass": [float(v) for v in leak],
             "along_passes": gaps,
             "sample_offset_bits_by_group": [float(v) for v in offset],
+            "sample_offset_measured_in_pass": 0,
+            "sample_offset_extrapolated_to_later_passes": True,
+            **_leak_noise_floor(rec, leak),
             "unseen_homolog_minus_reserved_level_bits": float(np.mean([
                 float(e["unseen_homolog_level_bits"]) - float(e["reserved_level_bits"]) for e in rec["evaluations"]
             ])),

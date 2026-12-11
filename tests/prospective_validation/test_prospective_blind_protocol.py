@@ -958,6 +958,20 @@ def test_supply_collapse_queue_and_direct_measurement_end_to_end(tmp_path: Path)
         measure("other_pool", [cal_a, cal_b_other], full)
     with pytest.raises(RuntimeError, match="more than one calibration"):
         dsm.load_random_supply_records([cal_b_running, work / "calibration_b_empty"])
+    # A calibration on a separately seeded pool (`_ds<seed>`) is read; the job's summary is not a record; a file
+    # named like a record of a known config that does not parse is an error, not skipped
+    seeded = work / "calibration_a_data_seed"
+    seeded.mkdir()
+    (seeded / "random_supply_calibration.json").write_text("{}", encoding="utf-8")
+    for p in cal_a.glob("*.json"):
+        if dsm._RANDOM_SUPPLY_TAG_RE.fullmatch(p.stem):
+            shutil.copy(p, seeded / f"{p.stem}_ds7.json")
+    found = dsm.load_random_supply_records([seeded])
+    assert set(found) == {CONFIG_A_ID} and found[CONFIG_A_ID]["source"].endswith("_ds7.json")
+    record = next(seeded.glob("*_ds7.json"))
+    record.rename(seeded / record.name.replace("_ds7", "_pool7"))
+    with pytest.raises(ValueError, match="named like a random-supply record"):
+        dsm.load_random_supply_records([seeded])
 
 
 def test_random_supply_trajectory_weights_and_exact_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
