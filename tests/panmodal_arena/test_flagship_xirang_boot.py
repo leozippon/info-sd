@@ -23,6 +23,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.panmodal_arena.xirang import boot_flagship  # noqa: E402
 from scripts.panmodal_arena.xirang import check_index_family_declaration as decl_check  # noqa: E402
+from scripts.panmodal_arena.xirang import bring_up_capacity_ladder as bringup  # noqa: E402
 from scripts.panmodal_arena.xirang import launch_flagship_job  # noqa: E402
 from scripts.panmodal_arena.xirang import stage_epoch_shards as stager  # noqa: E402
 from src.infosd.panmodal_arena.epoch_shard_plan import EPOCH_BOUNDARY_FILENAME, EPOCH_BOUNDARY_SCHEMA  # noqa: E402
@@ -523,3 +524,88 @@ def test_a_restarted_job_restages_the_interrupted_epoch(tmp_path: Path, monkeypa
     assert restaged["epoch"] == 1 and restaged["plan_sha256"] == interrupted["plan_sha256"]
     assert restaged["n_shards_fetched"] == restaged["n_shards_planned"] == 4
     assert seen[0]["staged"] == sorted(stager.read_ledger(first.corpus_dir))
+
+
+GOOD_EQUALITY_RECEIPT = {
+    "schema": bringup.EQUALITY_RECEIPT_SCHEMA,
+    "rung": "unit",
+    "training_git_commit": "a" * 40,
+    "world_size": 16,
+    "seed": 20261211,
+    "n_steps_compared": 32,
+    "max_abs_loss_difference_sharded_vs_replicated": 4e-7,
+    "max_abs_loss_difference_replicated_vs_replicated": 2e-7,
+}
+
+
+def test_the_quota_is_parsed_from_its_line_and_its_absence_is_not_an_empty_queue() -> None:
+    q = bringup.parse_quota("配额(used/total): GPU=24/64, CPU=468/768, RAM=3600/7680 GB")
+    assert (q.gpu_used, q.gpu_total, q.cpu_used, q.cpu_total) == (24, 64, 468, 768)
+    assert (q.gpu_free, q.cpu_free) == (40, 300)
+    with pytest.raises(ValueError, match="no 'GPU="):
+        bringup.parse_quota("tasks: none\n")
+
+
+def test_the_pool_gate_names_the_shortfall_and_whether_ingestion_is_over_its_ceiling() -> None:
+    fits = bringup.Quota(gpu_used=0, gpu_total=64, cpu_used=180, cpu_total=768)
+    assert bringup.capacity_refusal(fits, nodes_per_rung=2, rungs=3, ingestion_ceiling=180) is None
+
+    # Cores are the binding constraint before GPUs are: six nodes need 576 cores and only 568 are free here,
+    # while all 64 GPUs are, so a gate written on GPUs alone would pass a pool that cannot take the ladder.
+    tight = bringup.Quota(gpu_used=0, gpu_total=64, cpu_used=200, cpu_total=768)
+    refusal = bringup.capacity_refusal(tight, nodes_per_rung=2, rungs=3, ingestion_ceiling=180)
+    assert refusal is not None and "576 cores needed, 568 free" in refusal
+    assert "20 above ingestion's 180-core ceiling" in refusal
+
+    # At or below the ceiling the shortfall is real and not ingestion's to fix, and the message says so.
+    held = bringup.Quota(gpu_used=16, gpu_total=64, cpu_used=180, cpu_total=768)
+    refusal = bringup.capacity_refusal(held, nodes_per_rung=4, rungs=3, ingestion_ceiling=180)
+    assert refusal is not None and "96 GPUs needed, 48 free" in refusal
+    assert "at or below ingestion's 180-core ceiling" in refusal
+
+
+def test_an_equality_receipt_licenses_a_sharded_run_only_on_every_count() -> None:
+    kw = dict(bundle_commit="a" * 40, tolerance=1e-6, min_steps=20)
+    assert bringup.equality_refusal(GOOD_EQUALITY_RECEIPT, **kw) is None
+
+    def altered(**changes: object) -> dict:
+        return {**GOOD_EQUALITY_RECEIPT, **changes}
+
+    cases = {
+        "schema": altered(schema="something_else"),
+        "it has to run at one of": altered(rung="double"),
+        "built after it": altered(training_git_commit="b" * 40),
+        "compared 4 steps": altered(n_steps_compared=4),
+        "cannot be judged against the floor": altered(max_abs_loss_difference_replicated_vs_replicated=None),
+        "no sharded-against-replicated": altered(max_abs_loss_difference_sharded_vs_replicated=None),
+        "above the": altered(max_abs_loss_difference_sharded_vs_replicated=1e-3),
+    }
+    for expected, doc in cases.items():
+        refusal = bringup.equality_refusal(doc, **kw)
+        assert refusal is not None, f"{expected!r} was accepted"
+        assert expected in refusal, f"{refusal!r} does not mention {expected!r}"
+
+    # The largest rung is exactly where the comparison is impossible, so a receipt claiming it ran there is
+    # evidence of a misconfigured test rather than of equality.
+    assert "double" not in bringup.EQUALITY_TEST_RUNGS
+
+
+def test_rendering_fills_the_sharding_placeholder_once_and_refuses_a_second_pass() -> None:
+    spec = {"run_dir": "x", "trainer_args": ["--arch-family", "f", bringup.SHARDING_PLACEHOLDER, "--seedless"]}
+    rendered = bringup.render_spec(spec, ["--shard-optimizer-state", "--shard-degree", "8"])
+    assert rendered["trainer_args"] == [
+        "--arch-family", "f", "--shard-optimizer-state", "--shard-degree", "8", "--seedless",
+    ]
+    assert spec["trainer_args"][2] == bringup.SHARDING_PLACEHOLDER  # the template is not mutated
+    with pytest.raises(ValueError, match="do not render it twice"):
+        bringup.render_spec(rendered, ["--shard-optimizer-state"])
+
+
+def test_every_committed_rung_template_is_renderable_by_the_bring_up() -> None:
+    # The gate and the specs have to agree on the placeholder, or bring-up fails at the cluster rather than here.
+    for rung in bringup.RUNGS:
+        path = REPO_ROOT / bringup.SPEC_TEMPLATE.format(rung=rung)
+        spec = json.loads(path.read_text(encoding="utf-8"))
+        assert bringup.SHARDING_PLACEHOLDER in spec["trainer_args"], path
+        rendered = bringup.render_spec(spec, ["--fsdp"])
+        assert bringup.SHARDING_PLACEHOLDER not in rendered["trainer_args"]
