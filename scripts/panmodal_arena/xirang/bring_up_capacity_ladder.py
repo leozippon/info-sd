@@ -159,6 +159,19 @@ WATCHER = REPO_ROOT / "scripts/cluster_ops/watch_milestone_eval_requests.py"
 SPEC_TEMPLATE = "scripts/panmodal_arena/xirang/capacity_ladder_{rung}_launch_spec.json"
 
 
+def rung_for_scale_tier(tier: str) -> str | None:
+    """The ladder rung a scale tier belongs to, read from the committed specs rather than a second table.
+
+    The specs are where a rung's size is decided, so a mapping written here as well could disagree with them.
+    Returns None for a tier no rung uses, which is how a step log from an unrelated run is caught.
+    """
+    for rung in RUNGS:
+        args = json.loads((REPO_ROOT / SPEC_TEMPLATE.format(rung=rung)).read_text(encoding="utf-8"))["trainer_args"]
+        if "--scale-tier" in args and args[args.index("--scale-tier") + 1] == tier:
+            return rung
+    return None
+
+
 def read_quota() -> Quota:
     out = subprocess.run([COMPUTE, "xirang", "status"], capture_output=True, text=True, check=False)
     if out.returncode != 0:
@@ -217,7 +230,8 @@ def main() -> int:
                    help=f"One trainer flag enabling memory sharding; repeat per token. Replaces "
                         f"{SHARDING_PLACEHOLDER} in every rung's spec.")
     p.add_argument("--equality-receipt", type=Path, required=True,
-                   help="JSON receipt of the per-step loss comparison between the sharded and replicated paths")
+                   help="JSON receipt of the per-step loss comparison between the sharded and replicated "
+                        "paths, as written by compare_sharded_replicated_step_losses.py")
     p.add_argument("--bundle", required=True, help="Code bundle, relative to the shared storage root")
     p.add_argument("--bundle-commit", required=True, help="Full commit the bundle was built from")
     p.add_argument("--nodes-per-rung", type=int, default=2, help="Nodes per rung; 8 GPUs and 96 cores each")

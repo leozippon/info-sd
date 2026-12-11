@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -24,6 +25,7 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.panmodal_arena.xirang import boot_flagship  # noqa: E402
 from scripts.panmodal_arena.xirang import check_index_family_declaration as decl_check  # noqa: E402
 from scripts.panmodal_arena.xirang import bring_up_capacity_ladder as bringup  # noqa: E402
+from scripts.panmodal_arena.xirang import compare_sharded_replicated_step_losses as equality  # noqa: E402
 from scripts.panmodal_arena.xirang import launch_flagship_job  # noqa: E402
 from scripts.panmodal_arena.xirang import stage_epoch_shards as stager  # noqa: E402
 from src.infosd.panmodal_arena.epoch_shard_plan import EPOCH_BOUNDARY_FILENAME, EPOCH_BOUNDARY_SCHEMA  # noqa: E402
@@ -609,3 +611,105 @@ def test_every_committed_rung_template_is_renderable_by_the_bring_up() -> None:
         assert bringup.SHARDING_PLACEHOLDER in spec["trainer_args"], path
         rendered = bringup.render_spec(spec, ["--fsdp"])
         assert bringup.SHARDING_PLACEHOLDER not in rendered["trainer_args"]
+
+
+def step_log(path: Path, losses: dict[int, float], **header: object) -> Path:
+    """A step log in the trainer's own format: one segment header, then one record per step."""
+    full = {
+        "record": "segment_header", "run_id": "equality_test", "track": "track_a_zero_leakage",
+        "arch_family": "isd_champion_moe_attnres_se3", "scale_tier": "1000m_iso_active",
+        "git_commit": "c" * 40, "config_sha256": "d" * 64, "world_size": 16,
+        "index_sha256": "e" * 64, "start_global_step": 0, **header,
+    }
+    lines = [json.dumps(full)]
+    for step, loss in sorted(losses.items()):
+        lines.append(json.dumps({
+            "global_step": step, "realized_tokens_seen": step * 1_048_576, "loss_total": loss,
+            "lr_multiplier": 1.0, "phase": "plateau",
+        }))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_a_step_log_is_read_with_the_later_pass_winning_a_repeated_step(tmp_path: Path) -> None:
+    path = step_log(tmp_path / "a.jsonl", {1: 3.0, 2: 2.5})
+    # A resume appends a second segment that repeats steps; the pass that continued is the later one.
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"record": "segment_header", "git_commit": "f" * 40}) + "\n")
+        fh.write(json.dumps({"global_step": 2, "loss_total": 2.25}) + "\n")
+    header, losses = equality.read_step_log(path)
+    assert header["git_commit"] == "c" * 40  # the first segment names the run
+    assert losses == {1: 3.0, 2: 2.25}
+
+    bare = tmp_path / "bare.jsonl"
+    bare.write_text(json.dumps({"global_step": 1, "loss_total": 1.0}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="no segment header"):
+        equality.read_step_log(bare)
+    header_only = tmp_path / "header.jsonl"
+    header_only.write_text(json.dumps({"record": "segment_header", "git_commit": "c" * 40}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="no step records"):
+        equality.read_step_log(header_only)
+
+
+def test_logs_that_differ_in_more_than_sharding_are_refused() -> None:
+    def headers(**changes: object) -> dict[str, dict]:
+        base = {"git_commit": "c" * 40, "scale_tier": "1000m_iso_active", "world_size": 16,
+                "index_sha256": "e" * 64, "config_sha256": "d" * 64}
+        return {"sharded": {**base, **changes}, "replicated": base, "replicated_repeat": base}
+
+    assert equality.comparability_refusal(headers(), allow_digest_difference=False) is None
+
+    for field, value in (("git_commit", "9" * 40), ("world_size", 8), ("index_sha256", "0" * 64)):
+        refusal = equality.comparability_refusal(headers(**{field: value}), allow_digest_difference=False)
+        assert refusal is not None and f"disagree on {field}" in refusal
+
+    # The digest is the interesting case: strict by default, relaxed only by an explicit assertion.
+    differing = headers(config_sha256="9" * 64)
+    assert "disagree on config_sha256" in equality.comparability_refusal(differing, allow_digest_difference=False)
+    assert equality.comparability_refusal(differing, allow_digest_difference=True) is None
+
+    # The largest rung is where the comparison is impossible, and an unknown tier is not a ladder run at all.
+    at_double = {k: {**v, "scale_tier": "2000m_iso_active"} for k, v in headers().items()}
+    refusal = equality.comparability_refusal(at_double, allow_digest_difference=False)
+    assert refusal is not None and "does not fit a single card" in refusal
+    unknown = {k: {**v, "scale_tier": "350m_iso_active"} for k, v in headers().items()}
+    refusal = equality.comparability_refusal(unknown, allow_digest_difference=False)
+    assert refusal is not None and "belongs to no ladder rung" in refusal
+
+
+def test_a_rung_is_named_by_the_committed_specs_and_not_by_a_second_table() -> None:
+    assert bringup.rung_for_scale_tier("500m_iso_active") == "half"
+    assert bringup.rung_for_scale_tier("1000m_iso_active") == "unit"
+    assert bringup.rung_for_scale_tier("2000m_iso_active") == "double"
+    assert bringup.rung_for_scale_tier("350m_iso_active") is None
+
+
+def test_the_receipt_the_comparison_writes_is_the_receipt_the_bring_up_accepts(tmp_path: Path) -> None:
+    """Producer and consumer agree, which is the one thing a pair of scripts like these gets wrong."""
+    steps = range(1, 41)
+    replicated = {s: 3.0 - 0.01 * s for s in steps}
+    repeat = {s: v + (1e-8 if s % 3 == 0 else 0.0) for s, v in replicated.items()}
+    sharded = {s: v + (4e-7 if s == 29 else 0.0) for s, v in replicated.items()}
+    out = tmp_path / "equality.json"
+    rc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts/panmodal_arena/xirang/compare_sharded_replicated_step_losses.py"),
+         "--sharded", str(step_log(tmp_path / "s.jsonl", sharded)),
+         "--replicated", str(step_log(tmp_path / "r.jsonl", replicated)),
+         "--replicated-repeat", str(step_log(tmp_path / "rr.jsonl", repeat)),
+         "--out", str(out)],
+        capture_output=True, text=True, cwd=str(REPO_ROOT),
+    )
+    assert rc.returncode == 0, rc.stderr
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    assert (out.parent / (out.name + ".sha256")).exists()
+    assert doc["rung"] == "unit" and doc["n_steps_compared"] == 40
+    assert doc["max_abs_loss_difference_sharded_vs_replicated"] == pytest.approx(4e-7)
+    assert doc["worst_step_sharded_vs_replicated"] == 29
+    assert doc["max_abs_loss_difference_replicated_vs_replicated"] == pytest.approx(1e-8)
+
+    # The gate accepts it at the commit the logs name, and refuses it at any other.
+    assert bringup.equality_refusal(doc, bundle_commit="c" * 40, tolerance=1e-6, min_steps=20) is None
+    assert bringup.equality_refusal(doc, bundle_commit="9" * 40, tolerance=1e-6, min_steps=20) is not None
+    # And refuses it under a tolerance tighter than what was measured, rather than rounding in its favour.
+    tight = bringup.equality_refusal(doc, bundle_commit="c" * 40, tolerance=1e-8, min_steps=20)
+    assert tight is not None and "above the" in tight
