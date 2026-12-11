@@ -21,7 +21,8 @@ STEP="${1:?step}"
 CODE="${2:?code dir}"
 ROOT="${3:?megacorpus root}"
 PY=/opt/conda/bin/python3
-export PYTHONPATH="$CODE:${MEGACORPUS_PYDEPS:?}" CUDA_VISIBLE_DEVICES=""
+# every process of the plan carries the dev box memory guard's marker (devbox_memory_guard.sh); harmless elsewhere
+export PYTHONPATH="$CODE:${MEGACORPUS_PYDEPS:?}" CUDA_VISIBLE_DEVICES="" MEGACORPUS_DEVBOX_GUARDED=1
 cd "$CODE"
 O=("$PY" -u scripts/panmodal_arena/xirang/megacorpus_ingest_orchestrator.py --megacorpus-root "$ROOT")
 SHIELD="$ROOT/shield_homolog_m500_m1000_cath42"
