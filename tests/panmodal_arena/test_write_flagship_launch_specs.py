@@ -83,3 +83,39 @@ def test_a_control_whose_other_trainer_args_changed_is_refused() -> None:
     control["trainer_args"] = args
     with pytest.raises(SystemExit, match="beyond the scale tier and run id"):
         gen.check_only_intended_differences(flagship, control)
+
+
+def test_resident_is_how_the_structure_pool_is_kept_whole_and_becomes_null() -> None:
+    """An epoch draws several passes over the whole structure pool, so rotating it cycles shards for no benefit.
+
+    `epoch_shard_plan.py` spells residency as null and requires a staged number to sit strictly below its pool,
+    so the pool total is not a legal value and residency cannot be expressed as one. Passing one less than the
+    total to mean "all of it" would read as a mistake and nothing downstream could tell it from one.
+    """
+    assert gen.staged_residues("resident") is None
+    assert gen.staged_residues("3000000") == 3_000_000
+    seal = dict(SEAL, staged_structure_residues=gen.staged_residues("resident"))
+    flagship = gen.fill(json.loads(gen.TEMPLATE.read_text(encoding="utf-8")), seal)
+    control = gen.derive_control(flagship)
+    gen.check_only_intended_differences(flagship, control)
+    assert flagship["epoch_plan"]["staged_tokens"]["structure"] is None
+    assert control["epoch_plan"]["staged_tokens"]["structure"] is None
+
+
+def test_a_nonpositive_staged_residue_count_is_refused() -> None:
+    import argparse
+
+    for bad in ("0", "-1"):
+        with pytest.raises(argparse.ArgumentTypeError, match="positive or 'resident'"):
+            gen.staged_residues(bad)
+
+
+def test_neither_spec_boots_an_ingestion_sidecar() -> None:
+    """A sidecar fleet overran a GPU pod's /dev/shm training reserve by up to 24 GiB; see the launch document.
+
+    Both specs say so explicitly rather than relying on the boot's default, so the uploaded launch record
+    states what was run.
+    """
+    flagship, control = specs()
+    assert flagship["ingest_sidecar"] is False
+    assert control["ingest_sidecar"] is False

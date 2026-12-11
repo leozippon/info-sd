@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Mapping
 from pathlib import Path
 import sys
 
@@ -70,6 +71,30 @@ def modality_revisits(payload: dict, struct_batch_ratio: float, epoch_tokens: in
         "sequence_revisits": items * (1.0 - p) / sequences,
         "structure_revisits": items * p / chains,
     }
+
+
+def epoch_sequence_budgets(
+    payload: dict,
+    *,
+    struct_batch_ratio: float,
+    epoch_tokens: int,
+    split: Mapping[str, float],
+) -> dict[str, int]:
+    """Per-component sequence token budgets for an epoch of `epoch_tokens` realized tokens.
+
+    An epoch's realized tokens are sequence tokens plus structure tokens, and the structure share follows from
+    the *item* ratio rather than being the ratio itself: `p * mean_3d / mean_item`. So the sequence budget to
+    divide is `epoch_tokens * (1 - structure_share)`, and `split` apportions it across the three sequence
+    components. The split is a policy decision, not a property of the corpus, and is passed in rather than
+    assumed here.
+    """
+    if abs(sum(split.values()) - 1.0) > 1e-9:
+        raise SystemExit(f"split must sum to 1.0, got {sum(split.values())}")
+    r = modality_revisits(payload, struct_batch_ratio, epoch_tokens)
+    chains, residues = int(payload["total_structures_3d"]), int(payload["total_residues_3d"])
+    structure_share = struct_batch_ratio * (residues / chains) / r["mean_item_tokens"]
+    sequence_total = float(epoch_tokens) * (1.0 - structure_share)
+    return {component: int(round(sequence_total * fraction)) for component, fraction in split.items()}
 
 
 def main(argv: list[str] | None = None) -> int:

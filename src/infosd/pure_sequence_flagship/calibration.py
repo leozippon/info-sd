@@ -391,6 +391,25 @@ def fit_superfamily_demand_and_extrapolate(
       - `k_spec_subset_bits` (optional): empirical non-redundant superfamily bits for subset `M`;
         when omitted, computed consistently as `M * L_eff_indep * delta_h_spec_cal(M)` where
         `L_eff_indep` accounts for intra-domain structural correlation across a typical domain!
+
+    **What this is, and what it must not be used for.** This is the method behind a sealed sizing receipt, kept
+    so that published number remains auditable. It is deliberately retained rather than deleted: deleting the
+    code that produced a published figure would remove the only means of checking how that figure was computed.
+
+    Its demand numerator is not a code length. `K_spec(M) = M * L_eff_indep * delta_h_spec_cal(M)` multiplies a
+    Potts degree-of-freedom count per position (`effective_independent_sites_factor`, a fixed conversion
+    constant) by a measured per-residue gain, and at the calibration subsets it yields demands larger than the
+    raw size of the corpora they describe. A quantity that exceeds the data it summarises is not a description
+    length of that data. So:
+
+      - no training or sizing path reads this function's output, and none should be given one;
+      - the closed form it fits must not be cited as a prediction of a model size, only read as the provenance
+        of the receipt it produced;
+      - the receipts it has already produced must never be regenerated or recomputed -- they are sealed, their
+        `.sha256` digests stand, and reproducing them would overwrite the record of what was actually claimed.
+
+    The flagship's size is set by measured capacity readings, not by this. See `docs/summary.md` and the
+    launch-week note in `docs/POST_LAUNCH_TASKS.md`.
     """
     if len(subset_saturation_rows) < 2:
         raise ValueError("At least 2 superfamily subset sizes M are required to fit sublinear exponent alpha")

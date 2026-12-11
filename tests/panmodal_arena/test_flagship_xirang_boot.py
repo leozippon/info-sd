@@ -232,13 +232,26 @@ def test_milestone_checkpoint_is_uploaded_once_and_verified_by_digest(tmp_path: 
     assert [r["verified"] for r in log] == [False, True]
 
 
+def test_no_ingestion_sidecar_runs_unless_a_job_asks_for_one() -> None:
+    """The default after a sidecar fleet overran a GPU pod's training reserve in /dev/shm by up to 24 GiB.
+
+    Its free-space guard is evaluated when a shard is published, so nothing bounds consumption between
+    publishes, and a flagship node holds its checkpoints and resident corpus shards in that same filesystem.
+    A spec that simply omits the key must therefore get no sidecar.
+    """
+    assert boot_flagship.ingest_sidecar_args({"gpus_per_node": 8}, 0) is None
+    assert boot_flagship.ingest_sidecar_args({}, 3) is None
+    assert boot_flagship.ingest_sidecar_args({"gpus_per_node": 8, "ingest_sidecar": False}, 1) is None
+
+
 def test_ingest_sidecar_asks_for_fewer_workers_on_the_node_that_holds_the_checkpoints() -> None:
     # Node 0 shares its /dev/shm with the run's checkpoints, so it asks for 8 where a peer asks for the full 20
-    assert boot_flagship.ingest_sidecar_args({"gpus_per_node": 8}, 0) == ("8", "16-95")
-    assert boot_flagship.ingest_sidecar_args({"gpus_per_node": 8}, 1) == ("20", "16-95")
-    assert boot_flagship.ingest_sidecar_args({"gpus_per_node": 8}, 6) == ("20", "16-95")
-    assert boot_flagship.ingest_sidecar_args({"gpus_per_node": 4}, 0) == ("8", "16-47")
-    assert boot_flagship.ingest_sidecar_args({}, 3) == ("20", "16-95")  # eight GPUs per node by default
+    on = {"gpus_per_node": 8, "ingest_sidecar": True}
+    assert boot_flagship.ingest_sidecar_args(on, 0) == ("8", "16-95")
+    assert boot_flagship.ingest_sidecar_args(on, 1) == ("20", "16-95")
+    assert boot_flagship.ingest_sidecar_args(on, 6) == ("20", "16-95")
+    assert boot_flagship.ingest_sidecar_args({"gpus_per_node": 4, "ingest_sidecar": True}, 0) == ("8", "16-47")
+    assert boot_flagship.ingest_sidecar_args({"ingest_sidecar": True}, 3) == ("20", "16-95")
 
 
 def test_the_family_declaration_check_names_a_missing_path_instead_of_raising() -> None:

@@ -39,7 +39,9 @@ CONTROL_TRAINER_ARG_OVERRIDES: dict[str, str] = {
     "--run-id": "capacity_control_half_scale",
 }
 
-# Placeholder in the template -> the argument that fills it. Every one is index-derived; nothing else is left open.
+# Placeholder in the template -> the argument that fills it. Only `<SEALED_INDEX_DIR>` follows from the sealed
+# index; the rest are choices made against it, and the index's pools are what they must respect (see
+# `read_epoch_plan_inputs_from_index.py`). Nothing else in either spec is left open.
 PLACEHOLDERS: dict[str, str] = {
     "<SEALED_INDEX_DIR>": "index_dir",
     "<STAGED_SOURCE_CLUSTER_TOKENS>": "staged_source_cluster_tokens",
@@ -50,6 +52,21 @@ PLACEHOLDERS: dict[str, str] = {
     "<EPOCH_CLUSTER_LESS_TOKENS>": "epoch_cluster_less_tokens",
     "<MAX_PER_SOURCE_CLUSTER>": "max_per_source_cluster",
 }
+
+
+def staged_residues(text: str) -> int | None:
+    """`resident` for the whole pool in the pod (serialized as null), otherwise a positive residue count.
+
+    `epoch_shard_plan.py` reads null as "keep every shard of the component resident for the whole run" and a
+    number as "stage at least this many each epoch, rotating through a seeded shard order". The number must be
+    below the component's pool, so the pool total is not a legal value and residency cannot be spelled as one.
+    """
+    if text == "resident":
+        return None
+    value = int(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"staged residues must be positive or 'resident', got {value}")
+    return value
 
 
 def fill(node: object, values: dict[str, object]) -> object:
@@ -112,7 +129,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--index-dir", required=True, help="Sealed index directory, relative to the storage root")
     p.add_argument("--staged-source-cluster-tokens", type=int, required=True)
     p.add_argument("--staged-cluster-less-tokens", type=int, required=True)
-    p.add_argument("--staged-structure-residues", type=int, required=True)
+    p.add_argument(
+        "--staged-structure-residues",
+        type=staged_residues,
+        required=True,
+        help="Residues an epoch stages, which must be below the pool, or 'resident' to keep the whole pool in "
+             "the pod for the run. Residency is the right choice when an epoch draws several passes over the "
+             "whole structure pool, since rotating it then cycles shards for no benefit.",
+    )
     p.add_argument("--epoch-annotated-family-tokens", type=int, required=True)
     p.add_argument("--epoch-source-cluster-tokens", type=int, required=True)
     p.add_argument("--epoch-cluster-less-tokens", type=int, required=True)

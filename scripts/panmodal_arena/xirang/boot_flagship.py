@@ -157,12 +157,21 @@ def ingest_sidecar_args(spec: dict, node_rank: int) -> tuple[str, str] | None:
     from (about 270 GiB of 480 at flagship size), so it asks for fewer workers than a peer node. The sidecar caps
     whatever is asked for by its own free-memory rule, which is what holds a peer node to about 18.
 
-    A job that sets `"ingest_sidecar": false` runs without one. The sidecar earns its place by using cores training
-    leaves idle, but its bursts land on the trainer's tail rather than its median: every rank of a synchronous step
-    waits for the slowest, so one node's stall is the whole step's stall, and the chance that some node is stalling
-    grows with the node count. A run whose own throughput is worth more than the ingestion it displaces says so
-    here, per job, rather than by stopping a fleet other jobs share."""
-    if not bool(spec.get("ingest_sidecar", True)):
+    **No sidecar runs unless a job asks for one with `"ingest_sidecar": true`, and a long run should not ask.**
+    The default was the other way around until a sidecar fleet on a GPU pod overran that pod's training reserve in
+    `/dev/shm` by up to 24 GiB and cost the ingestion owner 21 structure tasks. The free-space guard cannot prevent
+    this: it is evaluated when a shard is published, so nothing bounds consumption between publishes. A flagship
+    pod has no margin for that -- node 0 holds about 270 GiB of checkpoints plus its resident corpus shards in the
+    same 480 GiB -- and the exposure runs for the whole fourteen days while the ingestion it would help is finished
+    in the first few. Post-seal ingestion belongs on dedicated CPU pods, which have no training reserve to overrun.
+
+    The throughput argument that once justified the default still holds and is still not the deciding one: sidecar
+    bursts land on the trainer's tail rather than its median, every rank of a synchronous step waits for the
+    slowest, and the chance some node is stalling grows with the node count. Measured at 1x on four nodes the
+    effect was inside 2.3 per cent. That is a cost worth paying for ingestion throughput; an unbounded co-tenant in
+    the checkpoint filesystem is not, which is why this is now opt-in and why opting in needs a reason in writing.
+    """
+    if not bool(spec.get("ingest_sidecar", False)):
         return None
     workers, cpus = INGEST_SIDECAR_ARGS_BY_GPUS[int(spec.get("gpus_per_node", 8))]
     return (INGEST_SIDECAR_LEAD_WORKERS if int(node_rank) == 0 else workers, cpus)

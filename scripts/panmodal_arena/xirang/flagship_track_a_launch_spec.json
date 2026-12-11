@@ -5,6 +5,7 @@
   "run_dir": "s3_5_panmodal_flagship/flagship_track_a",
   "index_dir": "<SEALED_INDEX_DIR>",
   "shard_root": "s3_5_panmodal_megacorpus",
+  "ingest_sidecar": false,
   "seed": 20261207,
   "epoch_plan": {
     "staged_tokens": {
