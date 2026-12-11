@@ -80,6 +80,14 @@ A second corollary, from the same night and the same shape. When two estimators 
 
 A corollary worth stating separately, because it is easy to miss while doing everything else right: an artifact that tests a fix must have been built after the fix. Verifying against whatever artifact happens to be running is attractive precisely because it is already there, and it predates the change.
 
+## A caveat that does not change what you do is decoration
+
+If a caveat invalidates an inference, it must block the inference, not travel beside it. A qualification placed next to a conclusion it undermines is worse than an unqualified error, because the qualification makes the conclusion look handled — a reader sees the caveat, assumes it was taken into account, and inherits the conclusion anyway. The test is behavioural: if writing the caveat down changes nothing about what gets claimed, it is decoration.
+
+Two instances from one night, and the second shows how far such a conclusion travels. A capacity gap was extrapolated eighteenfold from three slopes fitted over *nested* windows, and the extrapolation was published together with the observation that nested cumulative fits on a decelerating curve produce a mechanically declining slope whether or not anything is converging. That observation does not qualify the extrapolation; it removes its basis, because three nested fits cannot distinguish decay from the artifact. Refitting over two disjoint equal-width windows then found the gap flat — `0.0273` against `0.0268`, `0.06` sigma from no change — and the extrapolation was retracted. By then the trend had already been relayed onward by a reader who had been told the fits were nested and had reasonably assumed it was accounted for.
+
+The repair is mechanical. When a caveat occurs to you, ask what claim would have to be withdrawn if it were true, and withdraw it before writing either down. Then look for the measurement the caveat implies — here, disjoint windows instead of nested ones — because a caveat that blocks an inference usually names the experiment that would settle it, and that experiment took twenty minutes against a fourteen-day run.
+
 ## Two observations that share a failure path are one observation
 
 Before treating two findings as corroborating, check whether a single cause would produce both. If it would, they are one finding with two names, and reporting them together overstates the evidence by exactly the amount that matters.
