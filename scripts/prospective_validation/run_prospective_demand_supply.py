@@ -844,7 +844,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             if not (dist.is_available() and dist.is_initialized() and dist.get_rank() != 0):
                 print(json.dumps(res, indent=2))
-            return 0
+            return int(res["exit_code"]) if res.get("status") == "preempted" else 0
 
         if cmd == "run-worker":
             res = run_prospective_worker_queue(

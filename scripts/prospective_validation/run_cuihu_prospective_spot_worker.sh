@@ -538,8 +538,11 @@ PY
 
   prequential_estimator_suite_*)
     # Prequential estimator suite on the fixed-D bundle: the application queue (its pilot tier first), then the
-    # controls. Several 8-GPU workers share one output directory through leases, so run ids common to both queues
-    # run once; a run keeps no checkpoint, so an interrupted run restarts from step 0.
+    # controls, then the planted-family control's extension (seven-pass runs over prefixes of the planted corpora and
+    # their block ladders at a second seed), which is kept in its own queue file beside the sealed two. Several 8-GPU
+    # workers share one output directory through leases, so run ids common to several queues run once. A block rung
+    # checkpoints every five minutes and on SIGTERM, and resumes; an online run keeps no checkpoint, so an
+    # interrupted online run restarts from step 0.
     require_eight_gpus
     BUNDLE_DIR="$(resolve_demand_bundle_dir)"
     if [[ -z "${BUNDLE_DIR}" ]]; then
@@ -547,7 +550,8 @@ PY
       exit 1
     fi
     SUITE_OUT="${PROSP_ROOT}/prequential_estimator_suite"
-    for SUITE_QUEUE in "${SUITE_OUT}/application_queue.json" "${SUITE_OUT}/controls_queue.json"; do
+    for SUITE_QUEUE in "${SUITE_OUT}/application_queue.json" "${SUITE_OUT}/controls_queue.json" \
+        "${SUITE_OUT}/planted_control_extension_queue.json"; do
       SUITE_QUEUE="$(worker_queue "${SUITE_QUEUE}" "${SUITE_OUT}")" || exit 1
       drain_queue "${SUITE_QUEUE}" "${SUITE_OUT}" "" run_torchrun \
         "${CODE_ROOT}/scripts/prospective_validation/run_prospective_demand_supply.py" \
