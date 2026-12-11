@@ -245,6 +245,49 @@ def test_solve_arena_scale_hits_iso_p_total_within_3pct() -> None:
     assert brk_iso["P_total"] > brk_iso["P_active"] * 2
 
 
+def test_capacity_ladder_architectures_are_pinned_across_the_depth_band() -> None:
+    """The solved architecture of every ladder rung is fixed, and the 2x rung needs the deeper band.
+
+    An architecture is inside `config_sha256`, so moving one silently makes every checkpoint at that
+    rung unresumable. The 1x rung solves at exactly the shallow band's bound, so it is the rung a
+    change to that bound would move first -- which is why these are literals rather than a property.
+    """
+    fam = "isd_champion_moe_attnres_se3"
+    pinned = {
+        "35m_iso_active": (15, 448, 14, 496),
+        "150m_iso_active": (22, 768, 12, 880),
+        "250m_iso_active": (15, 1152, 18, 1456),
+        "350m_iso_active": (17, 1280, 20, 1648),
+        "500m_iso_active": (17, 1536, 24, 1952),
+        "650m_iso_active": (22, 1536, 24, 2016),
+        "1000m_iso_active": (24, 1792, 28, 2496),
+        "2000m_iso_active": (32, 2304, 36, 2816),
+    }
+    for tier, expected in pinned.items():
+        spec = solve_arena_scale(fam, tier)
+        got = (spec.n_layers, spec.d_model, spec.n_heads, spec.d_ff)
+        assert got == expected, f"{tier} solved to {got}, pinned at {expected}"
+        assert spec.d_model % spec.n_heads == 0
+        assert (spec.d_model // spec.n_heads) % 2 == 0
+
+    # The ladder's three run rungs are iso-active to within tolerance and strictly doubling.
+    actives = {
+        tier: exact_arena_param_breakdown(solve_arena_scale(fam, tier))["P_active"]
+        for tier in ("250m_iso_active", "500m_iso_active", "1000m_iso_active", "2000m_iso_active")
+    }
+    for tier, target in (
+        ("250m_iso_active", 250_000_000),
+        ("500m_iso_active", 500_000_000),
+        ("1000m_iso_active", 1_000_000_000),
+        ("2000m_iso_active", 2_000_000_000),
+    ):
+        assert abs(actives[tier] - target) / target <= 0.03, f"{tier}: P_active={actives[tier]:,}"
+
+    # The 2x rung is only reachable in the deeper band: nothing at <= 24 layers gets near 2B active.
+    assert solve_arena_scale(fam, "1000m_iso_active").n_layers == 24
+    assert solve_arena_scale(fam, "2000m_iso_active").n_layers > 24
+
+
 def test_struct_mask_zero_equivalence_and_se3_invariance_all_models() -> None:
     """Verify exact live param counts, zero-gated init, masked-site local_geom blanking, and SE(3) invariance."""
     torch.manual_seed(2026)

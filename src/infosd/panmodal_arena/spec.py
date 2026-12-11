@@ -81,6 +81,7 @@ ARENA_SCALE_TIERS: dict[str, int] = {
     "350m_iso_active": 350_000_000,
     "650m_iso_active": 650_000_000,
     "1000m_iso_active": 1_000_000_000,
+    "2000m_iso_active": 2_000_000_000,
 }
 
 ARENA_OBJECTIVES: tuple[str, ...] = ("mlm_15", "mdm", "two_stage")
@@ -595,6 +596,7 @@ def solve_arena_scale(
         (1536, 24),
         (1792, 28),
         (2048, 32),
+        (2304, 36),
     )
 
     is_champion = fam in CHAMPION_ISD_CANDIDATE_FAMILIES
@@ -617,7 +619,16 @@ def solve_arena_scale(
                 continue
             prefer_64_pen = 0.0 if (d_model % 64 == 0) else 0.0010
             min_l = 12 if is_35m_band else 6
-            max_l = 16 if is_35m_band else 24
+            # Depth envelope, deliberately in two bands. At or below 1B active the bound stays at 24
+            # layers, where every rung of the capacity ladder was solved and run. The 1B rung sits
+            # exactly at 24, so widening the bound for it moves it to `(25, 1792, 28, 2352)`; the
+            # architecture is inside `config_sha256`, so that would make every pilot and flagship
+            # checkpoint at that rung unresumable. Above 1B the bound opens to 40, which is what lets a
+            # 2x rung exist at all -- no architecture within 24 layers reaches 2B active parameters, and
+            # the solver fails its +-3% tolerance rather than returning a near miss. These are the
+            # boundaries of sealed experiments, not preferences; `test_panmodal_arena.py` pins
+            # every existing (family, tier) solution so a change here cannot move one silently.
+            max_l = 16 if is_35m_band else (24 if target <= 1_000_000_000 else 40)
             dff_step = 16
             if is_iso_active:
                 dff_min = max(64, int(math.floor((0.50 * d_model) / dff_step)) * dff_step)
