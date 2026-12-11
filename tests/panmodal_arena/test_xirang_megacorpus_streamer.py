@@ -1074,11 +1074,11 @@ def test_chunking_streams_sources_from_the_hub_with_source_cluster_ids_and_resum
     def _records(tag: str) -> list[tuple]:
         return [r for p in sorted(stage.glob(f"{tag}_chunk*.fa.gz")) for r in _iter_fasta_records(p, source_cluster=True)]
 
-    # ColabFoldDB: the membership DB lists each cluster's member keys (alignment or plain cluster format); a member
-    # without a header gets the reader's fallback id
+    # ColabFoldDB: the membership DB lists each cluster's member keys (alignment format, its fields separated by tabs
+    # or, as in ColabFoldDB's _db_aln, spaces; or plain cluster format); a member without a header gets the fallback id
     _write_flat_db(stage / "cf/db_seq", {k: f"{sq}\n\0".encode() for k, sq in enumerate(seqs)}, 0)
     _write_flat_db(stage / "cf/db_seq_h", {k: (f"m{k} x\n\0" if k != 2 else "\n\0").encode() for k in range(4)}, 12)
-    _write_flat_db(stage / "cf/db_aln", {10: b"0\t99\t1.0\n1\t80\t0.9\n\0", 20: b"2\n3\n\0"}, None)
+    _write_flat_db(stage / "cf/db_aln", {10: b"0\t99\t1.0\n1 80 0.900 5.476E+08 0 23 0 23 3M\n\0", 20: b"2\n3\n\0"}, None)
     cf = ("--source-format", "mmseqs_db", "--source", "_staging/seq_sources/cf/db_seq",
           "--source-cluster-kind", "colabfold_envdb_cluster", "--records-per-chunk", "3")
     with pytest.raises(RuntimeError, match=r"needs 2\.0 GiB, more than the declared 1 GiB"):

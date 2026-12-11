@@ -274,7 +274,8 @@ def _load_mmseqs_cluster_of(
     hub: Hub, membership_db: str, n_member_keys: int, mem_gib: float, *, group_bytes: int = 256 << 20
 ) -> tuple[np.ndarray, dict[str, int]]:
     """Member key -> cluster key (`uint32`, `NO_SOURCE_CLUSTER` where unlisted) from an MMseqs2 cluster or alignment
-    DB, whose entry for each cluster (keyed by its representative) starts every line with one member key.
+    DB, whose entry for each cluster (keyed by its representative) starts every line with one member key, followed by
+    a tab, a space (ColabFoldDB's `_db_aln` separates its fields with spaces) or the line's end.
 
     The map must be whole in memory: `MEMBERSHIP_BYTES_PER_KEY` per sequence key plus `MEMBERSHIP_BYTES_PER_CLUSTER`
     per cluster plus 2 GiB of group buffers, checked against `mem_gib` once the clusters are counted. The DB is
@@ -312,8 +313,9 @@ def _load_mmseqs_cluster_of(
                 val[alive] = val[alive] * 10 + d[alive] - 48
                 pos[alive] += 1
             term = a[np.minimum(pos, a.size - 1)]
-            if not bool(np.all((pos < a.size) & ((term == 9) | (term == 10)))):
-                raise RuntimeError(f"{membership_db}: a line near byte {start} does not start with '<key>\\t|\\n'")
+            if not bool(np.all((pos < a.size) & ((term == 9) | (term == 10) | (term == 32)))):
+                raise RuntimeError(f"{membership_db}: a line near byte {start} does not start with a key and then a "
+                                   "tab, space or newline")
             if val.size and int(val.max()) >= n_member_keys:
                 raise RuntimeError(f"{membership_db}: member key {int(val.max())} >= {n_member_keys} sequence keys")
             reps = idx[g0 + np.searchsorted(ent, starts, side="right") - 1, 0]
