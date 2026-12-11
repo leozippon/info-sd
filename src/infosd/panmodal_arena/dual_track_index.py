@@ -369,13 +369,21 @@ def _locate_shard_manifest_path(shard_dir: Path) -> Path:
     raise RuntimeError(f"Missing shard_manifest.json or .meta.json in shard directory: {shard_dir}")
 
 
+# Shards whose binary files this process has already hashed against their manifest, keyed by directory and manifest
+# digest: installed shards never change, so a build of both tracks hashes each base shard once, not once per track.
+_BINARY_SHA256_VERIFIED: set[tuple[str, str]] = set()
+
+
 def load_and_verify_shard_manifest(
     shard_dir: Path,
     *,
     expected_schema: str,
     verify_binary_sha256: bool = True,
 ) -> tuple[Path, dict[str, Any], str]:
-    """Verify a shard directory's manifest / `.meta.json`, `.sha256` seal, binary files, and offset invariants."""
+    """Verify a shard directory's manifest / `.meta.json`, `.sha256` seal, binary files, and offset invariants.
+
+    Binary files are hashed once per process per shard directory and manifest digest; sizes are checked every time.
+    """
     s_dir = Path(shard_dir)
     if not s_dir.is_dir():
         raise RuntimeError(f"Shard directory does not exist: {s_dir}")
@@ -440,6 +448,8 @@ def load_and_verify_shard_manifest(
 
     if n_items < 0 or total_toks < 0:
         raise RuntimeError(f"Invalid negative item/token counts in {m_path}: items={n_items}, tokens={total_toks}")
+    verified_key = (str(s_dir.resolve()), manifest_sha)
+    hash_binaries = verify_binary_sha256 and verified_key not in _BINARY_SHA256_VERIFIED
     if n_items == 0 and total_toks != 0:
         raise RuntimeError(f"Inconsistent empty shard {m_path}: n_items=0 but total_tokens={total_toks}")
     if n_items > 0 and total_toks <= 0:
@@ -458,7 +468,7 @@ def load_and_verify_shard_manifest(
             raise RuntimeError(
                 f"Binary size mismatch for {bin_p}: actual={actual_sz}, declared={declared_sz}, expected={exp_bytes}"
             )
-        if verify_binary_sha256:
+        if hash_binaries:
             exp_sha = finfo.get("sha256")
             if not _is_valid_hex64(exp_sha):
                 raise RuntimeError(f"Missing or invalid 64-hex SHA-256 for {role_key!r} in {m_path}")
@@ -474,7 +484,8 @@ def load_and_verify_shard_manifest(
         )
     if n_items > 0 and bool(np.any(offs[1:] < offs[:-1])):
         raise RuntimeError(f"Non-monotonic offsets.bin in {s_dir}")
-
+    if hash_binaries:
+        _BINARY_SHA256_VERIFIED.add(verified_key)
     return m_path, doc, manifest_sha
 
 
@@ -1535,6 +1546,19 @@ def _source_tag_allowed(
     return not any(_source_tag_matches(tag, pat) for pat in exc)
 
 
+def _source_tag_selection(
+    include_source_tags: Sequence[str] | None,
+    exclude_source_tags: Sequence[str] | None,
+    excluded: Mapping[str, Mapping[str, Mapping[str, int]]],
+) -> dict[str, Any]:
+    """The tag toggles of a build and what they left out, by modality and tag (shards, items, tokens or residues)."""
+    return {
+        "include_source_tags": [str(t) for t in include_source_tags or ()],
+        "exclude_source_tags": [str(t) for t in exclude_source_tags or ()],
+        "excluded_by_modality_and_tag": {m: dict(sorted(t.items())) for m, t in sorted(excluded.items())},
+    }
+
+
 class _ShardListing:
     """Restricts discovered shard directories to an explicit list of `rel_path`s, all of which must exist."""
 
@@ -1556,8 +1580,15 @@ class _ShardListing:
             raise RuntimeError(f"{len(missing)} listed shards are not in the corpus, e.g. {missing[:3]}")
 
 
-def _peek_source_tag(shard_dir: Path) -> str:
-    return str(json.loads(_locate_shard_manifest_path(shard_dir).read_text(encoding="utf-8")).get("source_tag", ""))
+def _record_excluded_shard(excluded: dict[str, dict[str, dict[str, int]]], modality: str, doc: Mapping[str, Any]) -> None:
+    """Count a shard the tag toggles leave out, so the index states by tag what it does not hold."""
+    n_key, t_key = ("n_chains", "total_residues") if modality == "struct3d" else ("n_sequences", "total_tokens")
+    rec = excluded.setdefault(modality, {}).setdefault(
+        str(doc.get("source_tag", "")), {"n_shards": 0, "n_items": 0, "n_tokens": 0}
+    )
+    rec["n_shards"] += 1
+    rec["n_items"] += int(doc.get(n_key, 0))
+    rec["n_tokens"] += int(doc.get(t_key, 0))
 
 
 def _collect_shard_specs(
@@ -1574,15 +1605,19 @@ def _collect_shard_specs(
     certify_layer1_only: bool,
     cert: dict[str, Any],
     shield_drops: dict[str, list[int]],
+    excluded: dict[str, dict[str, dict[str, int]]],
 ) -> list[tuple[Path, dict[str, Any], str]]:
-    """Validate selected shards (tag toggles first), gate them on shield provenance, and collect shield drops."""
+    """Validate selected shards (tag toggles first, the left-out ones counted in `excluded`), gate them on shield
+    provenance, and collect shield drops."""
     is_base = origin_track == ORIGIN_TRACK_A_BASE
     validator = validate_track_a_zero_leakage_shard if is_base else validate_open_complement_shard
     out: list[tuple[Path, dict[str, Any], str]] = []
     for d in shard_dirs:
+        peek = json.loads(_locate_shard_manifest_path(d).read_text(encoding="utf-8"))
         if not _source_tag_allowed(
-            _peek_source_tag(d), include_source_tags=include_source_tags, exclude_source_tags=exclude_source_tags
+            str(peek.get("source_tag", "")), include_source_tags=include_source_tags, exclude_source_tags=exclude_source_tags
         ):
+            _record_excluded_shard(excluded, modality, peek)
             continue
         doc, m_sha = validator(d, modality=modality, verify_binary_sha256=verify_binary_sha256)
         if lineage is not None:
@@ -1662,6 +1697,7 @@ def build_track_a_zero_leakage_index(
     receipts_root = Path(delta_receipts_root) if delta_receipts_root is not None else root / SHIELD_DELTA_RECEIPTS_DIRNAME
     cert = _new_shield_certification(lineage)
     shield_drops: dict[str, list[int]] = {}
+    excluded: dict[str, dict[str, dict[str, int]]] = {}
     common = {
         "verify_binary_sha256": verify_binary_sha256,
         "include_source_tags": include_source_tags,
@@ -1672,6 +1708,7 @@ def build_track_a_zero_leakage_index(
         "certify_layer1_only": certify_delta_layer1_only,
         "cert": cert,
         "shield_drops": shield_drops,
+        "excluded": excluded,
     }
 
     seq_specs = [
@@ -1757,6 +1794,7 @@ def build_track_a_zero_leakage_index(
         confidence_counts=conf_counts_by_tag,
         source_clusters=source_clusters,
     )
+    payload["source_tag_selection"] = _source_tag_selection(include_source_tags, exclude_source_tags, excluded)
     if out_p is not None:
         write_json_with_sha256(out_p, payload)
     return payload
@@ -1810,6 +1848,7 @@ def build_track_b_open_comparable_index(
     lineage = load_shield_lineage(Path(shield_dir)) if shield_dir is not None else None
     cert = _new_shield_certification(lineage)
     shield_drops: dict[str, list[int]] = {}
+    excluded: dict[str, dict[str, dict[str, int]]] = {}
     common = {
         "verify_binary_sha256": verify_binary_sha256,
         "include_source_tags": include_source_tags,
@@ -1820,6 +1859,7 @@ def build_track_b_open_comparable_index(
         "certify_layer1_only": False,
         "cert": cert,
         "shield_drops": shield_drops,
+        "excluded": excluded,
     }
 
     seq_specs: list[tuple[Path, str, str, dict[str, Any], str]] = [
@@ -1907,6 +1947,7 @@ def build_track_b_open_comparable_index(
         confidence_counts=conf_counts_by_tag,
         source_clusters=source_clusters,
     )
+    payload["source_tag_selection"] = _source_tag_selection(include_source_tags, exclude_source_tags, excluded)
     if out_p is not None:
         write_json_with_sha256(out_p, payload)
     return payload

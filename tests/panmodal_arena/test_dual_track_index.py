@@ -1002,6 +1002,8 @@ def test_open_comparable_complement_streaming_rejects_l1_exact_and_admits_homolo
         )
         assert ta_excl_jgi["total_sequences"] == 5
         assert "jgi_gem" not in ta_excl_jgi["composition"]["by_source_tag"]["sequences"]
+        assert ta_excl_jgi["source_tag_selection"]["excluded_by_modality_and_tag"] == {  # stated, never silent
+            "sequence": {"jgi_gem": {"n_shards": 1, "n_items": 2, "n_tokens": by_tag["jgi_gem"]["total_tokens_active"]}}}
         ta_jgi_only = build_track_a_zero_leakage_index(
             hub_root, shield_dir=shield_dir, include_source_tags=["jgi*"]
         )
@@ -1582,3 +1584,21 @@ def test_struct3d_dedup_keeps_first_candidate_and_refuses_key_collisions(tmp_pat
     with pytest.raises(RuntimeError, match="wider key"):
         run([[a], [a_twin_key]], [True, True])
 
+
+
+def test_shard_binaries_are_hashed_once_per_process_and_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.infosd.panmodal_arena import dual_track_index as dti
+
+    root, doc, _ = _staging_corpus(tmp_path)
+    d = tmp_path / "fresh" / "shard"  # a directory this process has not verified yet
+    shutil.copytree(root / doc["seq_shards"][0]["rel_path"], d)
+    calls: list[str] = []
+    real = dti.sha256_file
+    monkeypatch.setattr(dti, "sha256_file", lambda p: calls.append(Path(p).name) or real(p))
+    dti.load_and_verify_shard_manifest(d, expected_schema=dti.MEGACORPUS_SEQ_SHARD_SCHEMA)
+    first = len(calls)
+    dti.load_and_verify_shard_manifest(d, expected_schema=dti.MEGACORPUS_SEQ_SHARD_SCHEMA)
+    assert first > 1 and calls[first:] == ["shard_manifest.json"]  # Track B's pass re-reads only the manifest
+    (d / "tokens.bin").write_bytes(b"")  # sizes are still checked on every pass
+    with pytest.raises(RuntimeError, match="Binary size mismatch"):
+        dti.load_and_verify_shard_manifest(d, expected_schema=dti.MEGACORPUS_SEQ_SHARD_SCHEMA)

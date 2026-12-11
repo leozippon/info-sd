@@ -373,6 +373,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             "deduplication_summary": ta_doc["deduplication_summary"],
             "shield_certification": ta_doc["shield_certification"],
             "structure_confidence_filter": ta_doc["structure_confidence_filter"],
+            "source_tag_selection": ta_doc["source_tag_selection"],
         }
 
     if args.tracks in ("both", "track_b"):
@@ -420,6 +421,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             "deduplication_summary": tb_doc["deduplication_summary"],
             "shield_certification": tb_doc["shield_certification"],
             "structure_confidence_filter": tb_doc["structure_confidence_filter"],
+            "source_tag_selection": tb_doc["source_tag_selection"],
         }
 
     if not bool(args.skip_bifurcation_plan):
