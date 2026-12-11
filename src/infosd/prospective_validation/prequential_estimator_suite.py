@@ -230,6 +230,12 @@ SUITE_EXPONENT_BIAS_NOTE: str = (
     "exponent plus the drift is the reading that would correspond to the published value being correct, so a "
     "reading below that says the true exponent is smaller than published, not larger."
 )
+# How a planted stream is ordered. `shuffled` permutes the whole corpus at once, so a family's count in a
+# prefix scatters around the nominal depth; `family_balanced` lays the stream out as rounds of a freshly shuffled
+# family order, so every prefix of k M sequences holds each family exactly k times and a cell's depth is exact.
+PLANTED_ORDER_SHUFFLED: str = "shuffled"
+PLANTED_ORDER_FAMILY_BALANCED: str = "family_balanced"
+
 PLANTED_SLOPE_REFERENCE_NOTE: str = (
     "An estimator's slope in log2 depth is judged against the exact code's own local slope between the same two "
     "prefixes, reported beside it, and never against the planted `VOCAB_AA - 1` parameters per position. At the "
@@ -423,7 +429,10 @@ def load_probe_corpus(corpus: Mapping[str, Any], bundle: ProspectiveNaturalBundl
     `natural`: tier `m_superfamilies` of the bundle, its training sequences in a seeded random order, the last
     `reserved_residues` of it reserved. `planted_families`: `m_superfamilies` families of one length, each an
     independent profile per position drawn from a symmetric Dirichlet; unseen homologs are new sequences of those
-    families, unseen folds new families. With `key_digits` and `key_copies` the same corpus becomes a keyed
+    families, unseen folds new families. `stream_order` is `shuffled`, which permutes the whole corpus at once and
+    leaves a prefix's depth scattered around its nominal value, or `family_balanced`, which orders the stream as
+    rounds of a freshly shuffled family order so that every prefix of k M sequences holds each family exactly k
+    times; the reserved block is balanced over families either way under the latter. With `key_digits` and `key_copies` the same corpus becomes a keyed
     payload: each profile is a point mass, so a family is one uniform payload, and every sequence carries its
     family index in front as `key_digits` base-A digits written `key_copies` times. The payload is then
     incompressible across keys and addressable from any position that can still see one copy of a key, which a
@@ -445,7 +454,16 @@ def load_probe_corpus(corpus: Mapping[str, Any], bundle: ProspectiveNaturalBundl
         # A keyed payload is this corpus with a point mass for a profile: one payload per key, addressed by a
         # key the sequence carries, so every objective can reach it instead of inferring the family
         profiles = _point_mass_profiles(rng, m_val, length) if key_digits else rng.dirichlet(concentration, size=(m_val, length))
-        family = rng.permutation(np.arange(m_val * int(corpus["sequences_per_family"]) + n_reserved) % m_val)
+        order = str(corpus.get("stream_order", PLANTED_ORDER_SHUFFLED))
+        if order == PLANTED_ORDER_SHUFFLED:
+            family = rng.permutation(np.arange(m_val * int(corpus["sequences_per_family"]) + n_reserved) % m_val)
+        elif order == PLANTED_ORDER_FAMILY_BALANCED:
+            family = np.concatenate(
+                [rng.permutation(m_val) for _ in range(int(corpus["sequences_per_family"]))]
+                + [rng.permutation(np.arange(n_reserved) % m_val)]
+            )
+        else:
+            raise ValueError(f"Unknown planted stream order {order!r}")
         n_folds = int(corpus["unseen_fold_families"])
         fold_profiles = _point_mass_profiles(rng, n_folds, length) if key_digits else rng.dirichlet(concentration, size=(n_folds, length))
         held_out = np.arange(int(corpus["held_out_sequences"]))
@@ -1072,7 +1090,8 @@ def _corpus_m(corpus: Mapping[str, Any]) -> int:
 def _corpus_tag(corpus: Mapping[str, Any]) -> str:
     if corpus["kind"] == CORPUS_RANDOM_UNIGRAM:
         return f"random_like_{_corpus_tag(corpus['like'])}"
-    return f"{'m' if corpus['kind'] == CORPUS_NATURAL else 'planted_m'}{_corpus_m(corpus)}"
+    tag = f"{'m' if corpus['kind'] == CORPUS_NATURAL else 'planted_m'}{_corpus_m(corpus)}"
+    return f"{tag}_{PLANTED_ORDER_FAMILY_BALANCED}" if corpus.get("stream_order") == PLANTED_ORDER_FAMILY_BALANCED else tag
 
 
 def _suite_run(
@@ -2035,7 +2054,10 @@ def supply_slope(
 def _corpus_label(corpus: Mapping[str, Any]) -> str:
     if corpus["kind"] == CORPUS_RANDOM_UNIGRAM:
         return f"random pool with the lengths and residue frequencies of ({_corpus_label(corpus['like'])})"
-    return f"natural, M = {_corpus_m(corpus)}" if corpus["kind"] == CORPUS_NATURAL else f"{_corpus_m(corpus)} planted families"
+    if corpus["kind"] == CORPUS_NATURAL:
+        return f"natural, M = {_corpus_m(corpus)}"
+    balanced = ", every prefix at an exact depth" if corpus.get("stream_order") == PLANTED_ORDER_FAMILY_BALANCED else ""
+    return f"{_corpus_m(corpus)} planted families{balanced}"
 
 
 def _log_slope(x: Sequence[float], y: Sequence[float]) -> float | None:

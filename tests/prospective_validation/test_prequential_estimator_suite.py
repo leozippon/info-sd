@@ -658,6 +658,34 @@ def test_planted_code_is_exact_and_planted_ladders_are_read_against_it(tmp_path:
     assert any("is not the reference for it" in line for line in analysis["reading"])
 
 
+def test_a_family_balanced_planted_stream_puts_every_prefix_at_an_exact_depth() -> None:
+    """A global shuffle leaves a prefix's depth scattered: a family can be missing from one prefix and tripled in
+    another, and even the whole stream departs from the nominal count. Rounds of a freshly shuffled family order
+    make every prefix of k M sequences hold each family exactly k times, so a cell's depth is exact and matches a
+    curated cell's. Descriptors that do not ask for it are untouched."""
+    base = {**PLANTED, "m_superfamilies": 8, "sequences_per_family": 12, "reserved_sequences": 32, "concentration": 0.1}
+    m_val, rounds = 8, 12
+    balanced = load_probe_corpus({**base, "stream_order": suite.PLANTED_ORDER_FAMILY_BALANCED}, None)
+    shuffled = load_probe_corpus(base, None)
+    assert balanced.stream.n_sequences == shuffled.stream.n_sequences == m_val * rounds
+    for k in range(1, rounds + 1):
+        assert np.bincount(balanced.stream_family[: k * m_val], minlength=m_val).tolist() == [k] * m_val
+    # The reserved block is balanced too, so its level weights every family equally
+    assert np.bincount(balanced.reserved_family, minlength=m_val).tolist() == [4] * m_val
+    # A global shuffle scatters both a prefix's depth and the whole stream's
+    first = np.bincount(shuffled.stream_family[:m_val], minlength=m_val)
+    assert first.min() == 0 and first.max() > 1
+    assert np.bincount(shuffled.stream_family, minlength=m_val).tolist() != [rounds] * m_val
+
+    # A balanced corpus is a different corpus, so it is named as one and cannot collide with a shuffled run
+    balanced_descriptor = {**base, "stream_order": suite.PLANTED_ORDER_FAMILY_BALANCED}
+    assert suite._corpus_tag(balanced_descriptor) == f"{suite._corpus_tag(base)}_{suite.PLANTED_ORDER_FAMILY_BALANCED}"
+    assert "exact depth" in suite._corpus_label(balanced_descriptor)
+    # An order that does not exist fails rather than falling back to a shuffle
+    with pytest.raises(ValueError, match="Unknown planted stream order"):
+        load_probe_corpus({**base, "stream_order": "nested"}, None)
+
+
 def test_an_estimator_series_is_read_against_the_exact_code_at_its_own_prefixes() -> None:
     """Every series that reaches more than one prefix is given its slope in log2 depth beside the exact code's
     between the same two prefixes, with the parameters per position each slope implies. A series that returns the
