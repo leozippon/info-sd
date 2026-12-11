@@ -62,6 +62,10 @@ REPORTED_TIER_KEYS = ("Delta_cal", "delta_h_shared_cal", "delta_h_family", "delt
                       "H_unseen_homolog", "optimal_temperature")
 # In-loop values of the healthy pilots reach 8e-4 bits/res; the sweep's first over-capacity rung is 7.5e-3
 DELTA_CAL_FLOOR_BITS_PER_RES = 0.002
+# What `collect_git_provenance` records when it can resolve no commit, which is what a code bundle missing its
+# staged `.git_provenance.json` produces: the trainer runs and every segment header and milestone record is
+# stamped with this instead of a commit, silently and for the whole run.
+UNRESOLVED_GIT_COMMIT = "unknown"
 
 
 class ClusterError(RuntimeError):
@@ -207,6 +211,14 @@ class XirangJobs:
                               description="InfoSD flagship milestone evaluation")
 
 
+def training_commit(summary: dict) -> str | None:
+    """The commit a milestone's checkpoint was trained by, or None when its run resolved none."""
+    commit = (summary.get("checkpoint") or {}).get("training_git_commit")
+    if not isinstance(commit, str) or not commit or commit == UNRESOLVED_GIT_COMMIT:
+        return None
+    return commit
+
+
 def stage_receipts(dev: DevMachine, eval_dir: str, dest: Path) -> int:
     """Copy `eval_dir`'s JSON receipts to `dest`, publishing only when each matches its sidecar; return the count."""
     script = (
@@ -305,6 +317,12 @@ class Watcher:
                 try:
                     n = stage_receipts(self.dev, f"{run_root}/{EVAL_SUBDIR}/{req.eval_dirname}", dest)
                     self.log(f"staged {n} receipts of {req.eval_dirname} ({req.summary.get('status')}) into {dest}")
+                    if training_commit(req.summary) is None:
+                        self.log(
+                            f"ALERT {req.eval_dirname}: the milestone names no training commit, so no segment of "
+                            "this run can be audited by commit; its code bundle carries no staged "
+                            ".git_provenance.json and must be rebuilt with publish_flagship_code_bundle.sh"
+                        )
                     self.report_tier_readouts(dest)
                 except (ClusterError, OSError, ValueError, tarfile.TarError) as err:
                     self.log(f"ERROR staging receipts of {req.eval_dirname}: {err}")
