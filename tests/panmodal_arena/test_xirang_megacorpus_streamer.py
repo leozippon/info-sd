@@ -1288,6 +1288,17 @@ def test_heavy_staging_runs_only_in_sidecar_workers_and_stages_esmatlas_slices(
     assert s3d["priority"] == 6 + 3  # slice-major rank 3 of s000_p0, s000_p1, s001_p0, s001_p1
 
 
+def test_operator_retire_list_names_exact_workers(staging_hub: Path) -> None:
+    from scripts.panmodal_arena.xirang import megacorpus_ingest_worker as worker
+
+    hub = worker.Hub(os.environ["MEGACORPUS_HUB_URL"], "t")
+    assert not worker.retired(hub, "sc-a-1")  # no list: nobody retires
+    lst = staging_hub / worker.RETIRED_WORKERS_REL
+    lst.parent.mkdir(parents=True, exist_ok=True)
+    lst.write_text("sc-a-1\nsc-b-2\n", encoding="utf-8")
+    assert worker.retired(hub, "sc-a-1") and not worker.retired(hub, "sc-a-10")
+
+
 def test_heavy_staging_fails_fast_on_unstreamable_data_small_budgets_and_dev_box_steps(
     staging_hub: Path, tmp_path: Path
 ) -> None:

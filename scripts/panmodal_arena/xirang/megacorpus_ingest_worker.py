@@ -61,6 +61,9 @@ TRACK_B = "open_comparable_complement"
 LOG_UPLOAD_SEC = 300.0
 CODE_CHECK_SEC = 300.0
 EXIT_CODE_MOVED = 75
+# Worker ids (whitespace-separated) the operator retires: a listed worker exits between tasks, as at its idle limit,
+# e.g. one whose scratch filesystem cannot hold the tasks it takes. Read with the code pointer.
+RETIRED_WORKERS_REL = "_work_queue/retired_workers.txt"
 
 
 def _peak_child_rss() -> str:
@@ -225,6 +228,16 @@ class LeasedTask:
                 if time.monotonic() + self.period > give_up:
                     return 0
                 time.sleep(self.period)
+
+
+def retired(hub: Hub, worker_id: str) -> bool:
+    """Whether the operator's retire list names this worker; a missing list names none."""
+    try:
+        return worker_id in hub.read_text(RETIRED_WORKERS_REL).split()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return False
+        raise
 
 
 def _shard_rels(hub: Hub, kind: str, shard_id: str, dest_root: Path) -> None:
@@ -425,6 +438,15 @@ def main() -> int:
                 wlog(f"code bundle is now {current}; exiting to restart on it")
                 hub.stage(f"logs/ingest_workers/{args.worker_id}.log", log_p)
                 return EXIT_CODE_MOVED
+            try:
+                retire = retired(hub, args.worker_id)
+            except Exception as exc:  # the hub may be restarting; keep working
+                wlog(f"retire list unreadable ({exc}); keeping on")
+                retire = False
+            if retire:
+                wlog(f"listed in {RETIRED_WORKERS_REL}; retiring")
+                hub.stage(f"logs/ingest_workers/{args.worker_id}.log", log_p)
+                return 0
         free_gib = shutil.disk_usage(args.scratch).free / 2**30
         if free_gib < need_gib:  # never pop work that could eat into the reserve; counts as idle time
             if not disk_gated:
