@@ -670,6 +670,22 @@ PROBE_LEVEL_WINDOW_STEPS: tuple[int, ...] = (8, 16, 32, 64)
 PROBE_REFERENCE_WINDOW_STEPS: int = 32
 # K_hat counts as plateaued when the last doubling of the data adds less than this share to it
 PROBE_PLATEAU_MAX_GROWTH: float = 0.10
+ONE_MEASUREMENT_TWO_READINGS_NOTE: str = (
+    "The family-count slope at fixed total data and the per-family slope along the same runs are one measurement, "
+    "not two. With a fixed total corpus the sequences per family go as n = D / M, so the per-family function "
+    "f(n) = K_hat / M has slope 1 - s in log n, where s is the slope of log K_hat on log M, identically and at "
+    "every capacity; `identity_residual` is what is left of that identity once each tier's realised training "
+    "residues are used, and it is zero exactly when every tier holds the same total corpus. So a reading of the "
+    "family-count axis as flat and a reading of the per-family axis as linear are the same number stated twice: "
+    "whoever accepts the retraction of one has retracted the other, and reporting both as findings double-counts "
+    "one measurement. Both also carry the same contamination with opposite sign. If an estimator returns a "
+    "fraction phi of the truth and phi falls with depth, the measured slope is s_true - dlog phi / dlog n, which "
+    "moves s down and 1 - s up, so a declining estimator efficiency produces this whole signature with no fact "
+    "about family structure behind it. Neither reading can be set against the published exponent in any case: "
+    "that exponent was fitted on arms holding exactly 32 sequences per family, whose corpora grow linearly with "
+    "M, while these tiers divide one fixed corpus, so the two hold different quantities constant."
+)
+
 PROBE_PRIMARY_LEVEL: str = "online_window"
 PROBE_LEVELS: dict[str, str] = {
     "online_window": "mean of the run's own prequential loss over the trailing reference window of steps",
@@ -1331,6 +1347,78 @@ def _demand_law_fits(
     return fits
 
 
+def _one_measurement_two_readings(
+    m_tiers: Sequence[int],
+    cell_runs: Sequence[Sequence[Mapping[str, Any]]],
+    level: str,
+    *,
+    rng: np.random.Generator,
+    n_draws: int,
+) -> dict[str, Any] | None:
+    """The reusable part's slope in M across these tiers, the per-family function's slope along the same runs, and
+    the residual by which the two fail to be one number, with a permutation null of the family-count slope taken
+    within each seed, where the tiers are exchangeable under the null that the reusable part does not move with M.
+    `ONE_MEASUREMENT_TWO_READINGS_NOTE` states what the pair of readings is worth; it is carried in the result so
+    that neither can be read without it."""
+    cells: dict[int, dict[int, tuple[float, float]]] = {}
+    for m_val, cell in zip(m_tiers, cell_runs):
+        for run in cell:
+            k_hat = float(_level_observables(run, level)["K_hat_bits"])
+            if k_hat > 0.0:
+                cells.setdefault(int(run["seed"]), {})[int(m_val)] = (k_hat, float(run["training_tokens"]))
+    usable = {seed: cell for seed, cell in sorted(cells.items()) if len(cell) > 1}
+    if not usable:
+        return None
+
+    def slope_in_m(cell: Mapping[int, tuple[float, float]], order: Sequence[int]) -> float:
+        tiers = np.asarray(sorted(cell), dtype=np.float64)
+        k_hat = np.asarray([cell[int(m)][0] for m in order], dtype=np.float64)
+        return float(np.polyfit(np.log2(tiers), np.log2(k_hat), 1)[0])
+
+    def per_family_slope(cell: Mapping[int, tuple[float, float]]) -> float:
+        tiers = np.asarray(sorted(cell), dtype=np.float64)
+        k_hat = np.asarray([cell[int(m)][0] for m in sorted(cell)], dtype=np.float64)
+        residues = np.asarray([cell[int(m)][1] for m in sorted(cell)], dtype=np.float64)
+        return float(np.polyfit(np.log2(residues / tiers), np.log2(k_hat / tiers), 1)[0])
+
+    in_m = [slope_in_m(cell, sorted(cell)) for cell in usable.values()]
+    per_family = [per_family_slope(cell) for cell in usable.values()]
+    mean_in_m, mean_per_family = float(np.mean(in_m)), float(np.mean(per_family))
+    null = np.asarray(
+        [
+            float(np.mean([slope_in_m(cell, [int(m) for m in rng.permutation(sorted(cell))]) for cell in usable.values()]))
+            for _ in range(int(n_draws))
+        ]
+    )
+    residues_by_m: dict[str, float] = {}
+    for cell in usable.values():
+        for m_val, (_, residues) in cell.items():
+            residues_by_m.setdefault(str(m_val), residues)
+    return {
+        "note": ONE_MEASUREMENT_TWO_READINGS_NOTE,
+        "level": level,
+        "n_seeds": len(usable),
+        "m_tiers": sorted({int(m) for cell in usable.values() for m in cell}),
+        "slope_in_m": {
+            "mean": mean_in_m,
+            "sd": float(np.std(in_m, ddof=1)) if len(in_m) > 1 else None,
+            "by_seed": {str(seed): value for seed, value in zip(usable, in_m)},
+        },
+        "per_family_slope_in_log_depth": {
+            "mean": mean_per_family,
+            "sd": float(np.std(per_family, ddof=1)) if len(per_family) > 1 else None,
+            "by_seed": {str(seed): value for seed, value in zip(usable, per_family)},
+        },
+        "identity_residual": mean_per_family - (1.0 - mean_in_m),
+        "training_residues_by_m": residues_by_m,
+        "permutation_null_within_seed": {
+            "n_draws": int(n_draws),
+            "sd": float(null.std(ddof=1)) if null.size > 1 else None,
+            "p_two_sided": float((np.abs(null) >= abs(mean_in_m)).mean()) if null.size else None,
+        },
+    }
+
+
 def analyze_prequential_demand_probe(
     probe_dir: Path | str,
     output_json: Path | str,
@@ -1484,8 +1572,26 @@ def analyze_prequential_demand_probe(
                 "times under the published demand over the same tiers. It is a lower bound and it moves with the "
                 "window, so the window belongs with the ratio."
             )
+        two_readings = _one_measurement_two_readings(
+            m_tiers, cell_runs, PROBE_PRIMARY_LEVEL, rng=rng, n_draws=n_bootstrap
+        )
+        if two_readings is not None:
+            null = two_readings["permutation_null_within_seed"]
+            reading.append(
+                f"{scale}: the reusable part slopes {two_readings['slope_in_m']['mean']:+.4f} in log M over tiers "
+                f"{two_readings['m_tiers'][0]} to {two_readings['m_tiers'][-1]}, and the per-family function slopes "
+                f"{two_readings['per_family_slope_in_log_depth']['mean']:+.4f} in log depth along the same runs. These "
+                f"are one measurement, not two: the identity 1 - s leaves a residual of {two_readings['identity_residual']:+.2e}. "
+                + (
+                    f"The family-count slope's permutation null within seed has p = {null['p_two_sided']:.4g} over "
+                    f"{two_readings['n_seeds']} seeds."
+                    if null["p_two_sided"] is not None
+                    else ""
+                )
+            )
         by_scale[scale] = {
             "P_total": int(runs[0]["P_total"]),
+            "one_measurement_two_readings": two_readings,
             "m_tiers": m_tiers,
             "n_runs_by_m": {str(m): len(cell) for m, cell in zip(m_tiers, cell_runs)},
             "learner": {

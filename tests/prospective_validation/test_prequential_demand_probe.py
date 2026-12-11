@@ -31,6 +31,8 @@ from src.infosd.prospective_validation.demand_supply_matrix import (
     enforce_prospective_phase_and_blind_gate,
 )
 from src.infosd.prospective_validation.prequential_demand_probe import (
+    ONE_MEASUREMENT_TWO_READINGS_NOTE,
+    PROBE_PRIMARY_LEVEL,
     PROBE_TIER_UNITS_NOTE,
     DEMAND_AXIS_NOTE,
     FLAT_DATA_VOLUME_SLOPE_NOTE,
@@ -54,6 +56,7 @@ from src.infosd.prospective_validation.prequential_demand_probe import (
     probe_step_log_path,
     run_probe_worker_queue,
 )
+from src.infosd.prospective_validation.prequential_demand_probe import _one_measurement_two_readings
 from src.infosd.supply_demand.corpus import sha256_file
 from src.infosd.supply_demand.objectives import compute_objective_loss, prepare_mlm15_batch
 from src.infosd.supply_demand.training import setup_distributed
@@ -403,6 +406,51 @@ def test_probe_analysis_recovers_a_planted_law_and_declines_to_fit_a_flat_unsatu
     with pytest.raises(RuntimeError, match="not the one its receipt records"):
         analyze_prequential_demand_probe(falling, tmp_path / "tampered.json")
     assert not (tmp_path / "wide.json").exists() and not (tmp_path / "tampered.json").exists()
+
+
+def test_the_family_count_slope_and_the_per_family_slope_are_one_measurement() -> None:
+    """Two readings that were offered as separate refutations are the same number. With a fixed total corpus the
+    sequences per family go as D / M, so the per-family function's slope in log depth is exactly 1 minus the
+    reusable part's slope in log M: the identity residual is zero to machine precision, and whoever accepts the
+    retraction of one reading has retracted the other. The note that says so travels inside the result, and the
+    residual is what detects a corpus that is not in fact fixed across the tiers."""
+    level, m_tiers, total = PROBE_PRIMARY_LEVEL, [512, 1024, 2048, 4096, 8192], 64_000_000.0
+
+    def reading(m_val: int, seed: int, k_hat: float, residues: float = total) -> dict[str, Any]:
+        return {
+            "seed": seed,
+            "m_superfamilies": m_val,
+            "training_tokens": residues,
+            "K_hat_bits": {level: k_hat},
+            "K_hat_bits_at_half_pass": {level: 0.5 * k_hat},
+            "coded_tokens": 1.0e7,
+            "coded_tokens_at_half_pass": 5.0e6,
+        }
+
+    for truth, p_expected in ((-0.0385, 0.0), (0.0, 1.0), (0.25, 0.0)):
+        cells = [[reading(m_val, seed, 3.0e5 * (m_val / 512.0) ** truth) for seed in (1, 2, 3)] for m_val in m_tiers]
+        out = _one_measurement_two_readings(m_tiers, cells, level, rng=np.random.default_rng(7), n_draws=400)
+        assert out["slope_in_m"]["mean"] == pytest.approx(truth, abs=1e-12)
+        assert out["per_family_slope_in_log_depth"]["mean"] == pytest.approx(1.0 - truth, abs=1e-12)
+        assert out["identity_residual"] == pytest.approx(0.0, abs=1e-12)
+        assert out["note"] == ONE_MEASUREMENT_TWO_READINGS_NOTE
+        assert (out["n_seeds"], out["m_tiers"]) == (3, m_tiers)
+        # A reusable part that does not move with M is exchangeable across the tiers, so every permutation
+        # reproduces its slope; a part that does move is not reproduced by any of them
+        assert out["permutation_null_within_seed"]["p_two_sided"] == pytest.approx(p_expected)
+
+    # Tiers that do not share one total corpus are not one measurement, and the residual is what says so: with
+    # D going as sqrt(M) the depth falls only as M^-0.5, so the per-family slope doubles to 2 (1 - s)
+    uneven = [[reading(m_val, 1, 3.0e5, residues=total * (m_val / 512.0) ** 0.5)] for m_val in m_tiers]
+    out = _one_measurement_two_readings(m_tiers, uneven, level, rng=np.random.default_rng(7), n_draws=64)
+    assert out["slope_in_m"]["mean"] == pytest.approx(0.0, abs=1e-12)
+    assert out["per_family_slope_in_log_depth"]["mean"] == pytest.approx(2.0, abs=1e-12)
+    assert out["identity_residual"] == pytest.approx(1.0, abs=1e-12)
+
+    # One tier is not a slope
+    assert _one_measurement_two_readings(
+        [512], [[reading(512, 1, 1.0)]], level, rng=np.random.default_rng(1), n_draws=4
+    ) is None
 
 
 def test_probe_analysis_reads_the_total_code_length_against_the_published_demand(tmp_path: Path) -> None:
