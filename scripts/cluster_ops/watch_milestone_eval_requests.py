@@ -62,6 +62,11 @@ REPORTED_TIER_KEYS = ("Delta_cal", "delta_h_shared_cal", "delta_h_family", "delt
                       "H_unseen_homolog", "optimal_temperature")
 # In-loop values of the healthy pilots reach 8e-4 bits/res; the sweep's first over-capacity rung is 7.5e-3
 DELTA_CAL_FLOOR_BITS_PER_RES = 0.002
+# That floor describes a model that has settled and says nothing about one that has not: the pilots read at or below
+# 1.2e-3 bits/res from a few hundred million realized tokens onward, while a 1 B model at 26 M reached 4.6e-2 —
+# twenty-three times the floor — purely from being early in training. Milestones fall one per 25 G-token epoch, so
+# every milestone this alert can see is far inside the settled regime; only a milestone taken deliberately early
+# would reach it otherwise, and the alert text sends the reader to the reusable gains in any case.
 # What `collect_git_provenance` records when it can resolve no commit, which is what a code bundle missing its
 # staged `.git_provenance.json` produces: the trainer runs and every segment header and milestone record is
 # stamped with this instead of a commit, silently and for the whole run.
