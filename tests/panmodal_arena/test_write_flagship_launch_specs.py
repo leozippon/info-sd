@@ -92,9 +92,9 @@ def test_resident_is_how_the_structure_pool_is_kept_whole_and_becomes_null() -> 
     so the pool total is not a legal value and residency cannot be expressed as one. Passing one less than the
     total to mean "all of it" would read as a mistake and nothing downstream could tell it from one.
     """
-    assert gen.staged_residues("resident") is None
-    assert gen.staged_residues("3000000") == 3_000_000
-    seal = dict(SEAL, staged_structure_residues=gen.staged_residues("resident"))
+    assert gen.staged_pool_amount("resident") is None
+    assert gen.staged_pool_amount("3000000") == 3_000_000
+    seal = dict(SEAL, staged_structure_residues=gen.staged_pool_amount("resident"))
     flagship = gen.fill(json.loads(gen.TEMPLATE.read_text(encoding="utf-8")), seal)
     control = gen.derive_control(flagship)
     gen.check_only_intended_differences(flagship, control)
@@ -102,12 +102,32 @@ def test_resident_is_how_the_structure_pool_is_kept_whole_and_becomes_null() -> 
     assert control["epoch_plan"]["staged_tokens"]["structure"] is None
 
 
-def test_a_nonpositive_staged_residue_count_is_refused() -> None:
+def test_a_nonpositive_staged_amount_is_refused() -> None:
     import argparse
 
     for bad in ("0", "-1"):
         with pytest.raises(argparse.ArgumentTypeError, match="positive or 'resident'"):
-            gen.staged_residues(bad)
+            gen.staged_pool_amount(bad)
+
+
+def test_an_empty_sampling_component_is_staged_resident_with_a_zero_epoch_budget() -> None:
+    """No index on disk assigns a source tag to `source_cluster`, so its pool can be empty at the seal.
+
+    `plan_epoch_shards` checks `0 < staged < pool`, which no number satisfies against a pool of zero, so the
+    only expressible staged value is null. The smoke test that booted and trained used exactly that, paired
+    with an epoch budget of zero so the sampler draws nothing from a component that has nothing.
+    """
+    seal = dict(
+        SEAL,
+        staged_source_cluster_tokens=gen.staged_pool_amount("resident"),
+        epoch_source_cluster_tokens=0,
+    )
+    flagship = gen.fill(json.loads(gen.TEMPLATE.read_text(encoding="utf-8")), seal)
+    control = gen.derive_control(flagship)
+    gen.check_only_intended_differences(flagship, control)
+    for spec in (flagship, control):
+        assert spec["epoch_plan"]["staged_tokens"]["source_cluster"] is None
+        assert spec["epoch_plan"]["sequence_token_budgets"]["source_cluster"] == 0
 
 
 def test_neither_spec_boots_an_ingestion_sidecar() -> None:

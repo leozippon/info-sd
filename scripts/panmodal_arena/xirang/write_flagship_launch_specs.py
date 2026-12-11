@@ -54,18 +54,24 @@ PLACEHOLDERS: dict[str, str] = {
 }
 
 
-def staged_residues(text: str) -> int | None:
-    """`resident` for the whole pool in the pod (serialized as null), otherwise a positive residue count.
+def staged_pool_amount(text: str) -> int | None:
+    """`resident` for the whole pool in the pod (serialized as null), otherwise a positive amount.
 
     `epoch_shard_plan.py` reads null as "keep every shard of the component resident for the whole run" and a
     number as "stage at least this many each epoch, rotating through a seeded shard order". The number must be
     below the component's pool, so the pool total is not a legal value and residency cannot be spelled as one.
+    The amount is tokens for a sequence component and residues for the structure one.
+
+    A component with no shards is the case that forces this: the check is `0 < amount < pool`, so with a pool of
+    zero no number is legal and only `resident` can be expressed. That is not hypothetical -- no index on disk
+    assigns any source tag to `source_cluster`, and the smoke test that booted and trained paired a null staged
+    value there with an epoch budget of zero.
     """
     if text == "resident":
         return None
     value = int(text)
     if value <= 0:
-        raise argparse.ArgumentTypeError(f"staged residues must be positive or 'resident', got {value}")
+        raise argparse.ArgumentTypeError(f"a staged amount must be positive or 'resident', got {value}")
     return value
 
 
@@ -127,11 +133,18 @@ def check_only_intended_differences(flagship: dict, control: dict) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--index-dir", required=True, help="Sealed index directory, relative to the storage root")
-    p.add_argument("--staged-source-cluster-tokens", type=int, required=True)
+    p.add_argument(
+        "--staged-source-cluster-tokens",
+        type=staged_pool_amount,
+        required=True,
+        help="Tokens an epoch stages from the source-cluster component, below its pool, or 'resident'. "
+        "A component no source tag is assigned to has an empty pool, where 'resident' is the only legal "
+        "value and its epoch budget must be 0.",
+    )
     p.add_argument("--staged-cluster-less-tokens", type=int, required=True)
     p.add_argument(
         "--staged-structure-residues",
-        type=staged_residues,
+        type=staged_pool_amount,
         required=True,
         help="Residues an epoch stages, which must be below the pool, or 'resident' to keep the whole pool in "
              "the pod for the run. Residency is the right choice when an epoch draws several passes over the "
