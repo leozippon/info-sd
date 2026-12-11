@@ -187,9 +187,10 @@ def main(argv: list[str] | None = None) -> int:
     annotated_share_real = budgets["annotated_family"] / sequence_total if sequence_total else 0.0
     if annotated_share_real < args.annotated_share - 1e-9:
         print(f"  annotated_family is pool-limited at {annotated_share_real:.1%} rather than the nominal "
-              f"{args.annotated_share:.0%}: this epoch's sequence side is predominantly unannotated data, which is "
-              f"a fact about family-annotation coverage in the corpus and not a design choice. The family-tier "
-              f"readouts rest on held-out homolog sets and are unaffected by the training mix.")
+              f"{args.annotated_share:.0%}: this epoch's sequence side is predominantly unannotated data. That is a "
+              f"property of the corpus, not a shortfall to correct -- the family-tier readouts rest on held-out "
+              f"homolog sets and do not depend on the training mix carrying our labels, so a family-level gain "
+              f"measured here was acquired without family supervision. Do not raise the share to fix it.")
     return 0
 
 
