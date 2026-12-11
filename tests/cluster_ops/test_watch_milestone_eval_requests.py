@@ -10,6 +10,7 @@ import pytest
 
 from scripts.cluster_ops import watch_milestone_eval_requests as watcher
 
+BASE_ARGS = ["--run-dir", "r", "--assets-dir", "a", "--bundle", "b.tar", "--log", "/tmp/w.log"]
 COMMIT = "455766fad90f353b68d7268925158de66c7e443f"
 DIGEST = "43951f527c3069ad81686853c50261d12a98f01c024cf660fe4c071b9cbb9b60"
 
@@ -127,3 +128,29 @@ def test_log_timestamps_are_utc_so_a_line_reads_against_a_receipt() -> None:
     assert stamp.endswith("Z")
     # timegm reads the struct as UTC, so this is off by the hub's offset if the stamp were ever local time.
     assert abs(calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")) - time.time()) < 5
+
+
+def test_without_all_key_a_milestone_is_evaluated_without_the_structure_stage() -> None:
+    """The default preset omits `cath42`, so nothing at a milestone scores held-out structures.
+
+    This is the state the flagship would have launched in. `Delta_cal` is computed pure-sequence only, so with
+    `cath42` absent there is no structure-side generalization signal at any milestone at all.
+    """
+    args = watcher.parse_args(BASE_ARGS)
+    assert args.all_key is False
+    assert args.key_stems == ""
+    assert "cath42" not in milestone_stages("standard")
+    assert "cath42" in milestone_stages("key")
+
+
+def test_all_key_evaluates_every_milestone_with_the_structure_stage() -> None:
+    args = watcher.parse_args(BASE_ARGS + ["--all-key"])
+    assert args.all_key is True
+    # The flag must not require the per-stem list it overrides.
+    assert args.key_stems == ""
+
+
+def milestone_stages(preset: str) -> tuple[str, ...]:
+    from src.infosd.panmodal_arena import milestone_eval
+
+    return milestone_eval.PRESETS[preset]

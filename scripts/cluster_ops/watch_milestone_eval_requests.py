@@ -413,7 +413,7 @@ class Watcher:
             if len(active) >= self.args.max_active:
                 continue
             name = f"{base}-a{len(attempts) + 1}"
-            preset = "key" if req.stem in self.key_stems else "standard"
+            preset = "key" if (self.args.all_key or req.stem in self.key_stems) else "standard"
             spec = eval_launch_spec(req, run_dir=self.args.run_dir, preset=preset, assets_dir=self.args.assets_dir,
                                     shield=self.args.leakage_shield_manifest)
             if self.args.dry_run:
@@ -438,6 +438,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="evaluation assets directory (storage-relative)")
     p.add_argument("--leakage-shield-manifest", default=None, help="storage-relative shield manifest for cath42")
     p.add_argument("--key-stems", default="", help="comma-separated milestone stems evaluated with --preset key")
+    p.add_argument(
+        "--all-key",
+        action="store_true",
+        help="Evaluate every milestone with --preset key, which adds the cath42 stage. A run whose structure "
+             "corpus is traversed several times per epoch needs this: cath42 on held-out chains is the only "
+             "structure-side generalization signal in the preset, and Delta_cal is computed pure-sequence only, "
+             "so without it structure memorization has no detector at any milestone.",
+    )
     p.add_argument("--results-root", type=Path, default=DEFAULT_RESULTS_ROOT)
     p.add_argument("--hub-from-job", default=None, help="existing job whose start command carries the hub address")
     p.add_argument("--log", type=Path, required=True, help="append-only decision log (outside the repository)")
