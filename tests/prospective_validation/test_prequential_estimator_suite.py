@@ -451,6 +451,41 @@ def test_suite_runs_code_unseen_sequences_and_the_block_estimate_ignores_memoriz
         analyze_prequential_suite(out, tmp_path / "tampered.json")
 
 
+def test_a_preempted_block_rung_resumes_from_its_checkpoint_to_the_uninterrupted_receipt(
+    tmp_path: Path, small_suite: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stopped through the worker before its first evaluation and again after it has selected weights, a rung
+    resumes to the receipt of a rung never stopped; its checkpoint is refused by another run and removed with the
+    receipt."""
+    bundle_dir = _micro_bundle(tmp_path)
+    pool = {"kind": CORPUS_RANDOM_UNIGRAM, "like": NATURAL, "stream_residues": 6000, "reserved_residues": 3000, "held_out_sequences": 24, "seed": 5}
+    run, other = _block(pool, 1000), _block(pool, 500)
+    corpus, ctx = load_probe_corpus(pool, ProspectiveNaturalBundle(bundle_dir)), setup_distributed(device="cpu")
+    whole = suite.execute_block_rung(run, tmp_path / "whole", corpus=corpus, ctx=ctx)
+    assert whole["resumed_at_steps"] == [] and whole["horizon"]["steps_trained"] > 47
+
+    out, queue = tmp_path / "out", _write_queue(tmp_path / "queue.json", [run])
+    execute = suite.execute_block_rung
+    monkeypatch.setattr(suite, "execute_block_rung", partial(execute, stop_after_optimizer_steps=7))
+    res = run_prequential_suite_worker(queue, out, bundle_dir=bundle_dir, device="cpu")
+    assert res == {"status": "preempted", "exit_code": 143, "preempted_run_id": run.run_id, "completed_run_ids": []}
+    assert not list((out / "leases").glob("*.json")) and not (out / "runs" / f"{run.run_id}.json").exists()
+    monkeypatch.setattr(suite, "execute_block_rung", execute)
+    assert execute(run, out, corpus=corpus, ctx=ctx, stop_after_optimizer_steps=40)["global_step"] == 47
+    ckpt = suite.block_checkpoint_path(out, run.run_id)
+    foreign = suite.block_checkpoint_path(out, other.run_id)
+    foreign.parent.mkdir(parents=True)
+    foreign.write_bytes(ckpt.read_bytes())
+    with pytest.raises(RuntimeError, match="was not written by"):
+        execute(other, out, corpus=corpus, ctx=ctx)
+
+    assert run_prequential_suite_worker(queue, out, bundle_dir=bundle_dir, device="cpu")["completed_run_ids"] == [run.run_id]
+    resumed, never_stopped = (json.loads((root / "runs" / f"{run.run_id}.json").read_text()) for root in (out, tmp_path / "whole"))
+    assert resumed["resumed_at_steps"] == [7, 47] and not ckpt.parent.exists()
+    for key in ("horizon", "selected", "trajectory", "scores_at_selected", "train_sample_bits_per_residue_at_last_step"):
+        assert resumed[key] == never_stopped[key], key
+
+
 def test_suite_analysis_reads_demand_against_m_at_the_whole_stream_and_at_equal_data_per_superfamily(tmp_path: Path) -> None:
     """Receipts of the application queue with planted levels: independent superfamilies whose level depends on
     the data per superfamily only. At the whole stream the estimate then grows more slowly than M, because the
