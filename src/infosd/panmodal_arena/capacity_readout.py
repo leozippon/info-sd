@@ -10,6 +10,14 @@ fit to the plateau and refuse to report one too short to carry an uncertainty.
 Reusable gain follows the repository's convention, `delta_h_reuse = delta_h_shared_cal + delta_h_family`.
 Because that sum equals `log2(20) - L_H_cal`, a fit to `L_H` carries the same information up to the calibration
 error `Delta_cal` and is not independent evidence; `fit_marginal_gain` therefore reports the reusable gain only.
+
+Two noise estimates are reported for every slope, because neither is clean and they bracket the answer. Residual
+scatter about the fitted line understates the noise, since trend misspecification is absorbed into the fit.
+Second differences of the series, the estimator `monitored_slope_noise` in `prequential_demand.py` applies to
+each gain component, overstate it, since misspecification is counted as noise and equal spacing in tokens leaves
+a log-linear trend genuinely curved. Report the second-difference figure as the conservative one, and do not
+combine the two components' separate noise SDs in quadrature to reach the sum's: they are read from one model at
+one evaluation and there is no evidence they are independent.
 """
 
 from __future__ import annotations
@@ -24,9 +32,10 @@ from ..core.notation import load_infosd_json
 # A readout belongs to the plateau when the schedule's learning-rate multiplier has reached its constant peak.
 # Compared against a tolerance rather than equality because the multiplier is written as a float.
 PLATEAU_LR_MULTIPLIER_MIN: float = 0.999
-# Fewest plateau readouts a slope may be fitted from: two points fit a line exactly and leave no residual, so
-# a slope from two carries neither an uncertainty nor a scatter. Three is the smallest that carries both.
-MIN_PLATEAU_READOUTS: int = 3
+# Fewest plateau readouts a slope may be fitted from. Two fit a line exactly and leave no residual; three leave
+# one residual but no second difference. Four is the smallest that carries both estimates, and it is what
+# `monitored_slope_noise` requires for the same reason.
+MIN_PLATEAU_READOUTS: int = 4
 
 
 @dataclass(frozen=True)
@@ -41,11 +50,13 @@ class Readout:
 
 @dataclass(frozen=True)
 class LineFit:
-    """A straight-line fit of a readout series against log2 of realized tokens."""
+    """A straight-line fit of a readout series against log2 of realized tokens, with both noise estimates."""
 
     slope_per_doubling: float
     stderr: float
     residual_rms: float
+    stderr_second_difference: float
+    noise_sd_second_difference: float
     n_readouts: int
 
 
@@ -87,6 +98,19 @@ def plateau_readouts(readouts: Sequence[Readout]) -> tuple[Readout, ...]:
     return tuple(r for r in readouts if r.lr_multiplier >= PLATEAU_LR_MULTIPLIER_MIN)
 
 
+def second_difference_noise_sd(values: Sequence[float]) -> float:
+    """Noise SD from second differences, `var = 6 sigma^2` for independent noise; a straight trend cancels.
+
+    The same estimator `monitored_slope_noise` applies per gain component in `prequential_demand.py`, applied
+    here to the summed reusable gain instead, which is the series actually fitted. A test pins the two to the
+    same value on one component so the formula cannot drift between them.
+    """
+    if len(values) < 4:
+        raise ValueError(f"second differences need at least 4 values, got {len(values)}")
+    seconds = [values[i] - 2.0 * values[i + 1] + values[i + 2] for i in range(len(values) - 2)]
+    return math.sqrt(sum(s * s for s in seconds) / len(seconds) / 6.0)
+
+
 def fit_marginal_gain(readouts: Sequence[Readout]) -> LineFit:
     """Fit reusable gain against log2 realized tokens over the plateau, in bits/res per doubling.
 
@@ -111,10 +135,19 @@ def fit_marginal_gain(readouts: Sequence[Readout]) -> LineFit:
     intercept = my - slope * mx
     residuals = [y - (intercept + slope * x) for x, y in zip(xs, ys)]
     variance = sum(r * r for r in residuals) / (n - 2)
+    spacing = [plateau[i + 1].realized_tokens - plateau[i].realized_tokens for i in range(n - 1)]
+    if max(spacing) > 1.02 * min(spacing):
+        raise ValueError(
+            "plateau readouts are not equally spaced in realized tokens, which the second-difference noise "
+            f"estimate requires; spacings range {min(spacing)} to {max(spacing)}"
+        )
+    noise_sd = second_difference_noise_sd(ys)
     return LineFit(
         slope_per_doubling=slope,
         stderr=math.sqrt(variance / sxx),
         residual_rms=math.sqrt(variance),
+        stderr_second_difference=noise_sd / math.sqrt(sxx),
+        noise_sd_second_difference=noise_sd,
         n_readouts=n,
     )
 

@@ -2,9 +2,11 @@
 """Summarize the capacity pilots' plateau readings from their milestone receipts.
 
 Reports, per pilot, the marginal reusable gain per doubling of realized tokens fitted over the constant
-learning-rate plateau, with its standard error and the run's own residual scatter -- the scatter being the
-measurement noise floor at the condition the comparison is made in. Also reports, for each pair, the gain
-difference at every realized-token count the two share on the plateau.
+learning-rate plateau, with two standard errors that bracket it: one from residual scatter about the fit, which
+understates the noise because trend misspecification is absorbed into the line, and one from second differences
+of the series, which overstates it because misspecification is counted as noise. Quote the second-difference
+figure as the conservative one. Also reports, for each pair, the gain difference at every realized-token count
+the two share on the plateau.
 
 The pairwise differences are printed as a range, not as a single margin, because a difference that swings by
 several times the floor across a run's own plateau is a statement about each run's transient and not about
@@ -14,6 +16,7 @@ capacity. Read the per-run slopes for the capacity comparison and the range as t
 from __future__ import annotations
 
 import argparse
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 import sys
@@ -62,16 +65,27 @@ def main() -> int:
             continue
         fits[name] = {
             "marginal_gain_per_doubling": fit.slope_per_doubling,
-            "stderr": fit.stderr,
-            "residual_rms": fit.residual_rms,
+            "stderr_residual": fit.stderr,
+            "stderr_second_difference": fit.stderr_second_difference,
+            "noise_sd_residual": fit.residual_rms,
+            "noise_sd_second_difference": fit.noise_sd_second_difference,
             "n_plateau_readouts": fit.n_readouts,
             "n_readouts": len(rs),
         }
-        print(f"  {name:20s} {fit.slope_per_doubling:+.4f} +- {fit.stderr:.4f} bits/res per doubling"
-              f"   floor={fit.residual_rms:.6f}   plateau {fit.n_readouts} of {len(rs)} readouts")
+        print(f"  {name:20s} {fit.slope_per_doubling:+.4f} per doubling"
+              f"   se {fit.stderr:.4f} (residual) to {fit.stderr_second_difference:.4f} (second difference)"
+              f"   plateau {fit.n_readouts} of {len(rs)}")
 
     pairs_out: dict[str, dict[str, float | int]] = {}
     names = [n for n in readouts if n in fits]
+    names_pairs = [n for n in readouts if n in fits]
+    print("\nPair separations, against the conservative (second-difference) standard errors:")
+    for i, a in enumerate(names_pairs):
+        for b in names_pairs[i + 1:]:
+            gap = fits[a]["marginal_gain_per_doubling"] - fits[b]["marginal_gain_per_doubling"]
+            se = math.hypot(fits[a]["stderr_second_difference"], fits[b]["stderr_second_difference"])
+            print(f"  {a:10s}-{b:12s} gap={gap:+.4f} per doubling   {abs(gap) / se:4.1f} sigma")
+
     print("\nPaired differences in reusable gain at shared plateau token counts:")
     for i, a in enumerate(names):
         for b in names[i + 1:]:
