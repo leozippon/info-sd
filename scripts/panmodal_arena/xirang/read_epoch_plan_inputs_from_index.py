@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""Read the epoch-plan arguments that follow from a sealed corpus index, and report what the rest need.
+"""Report the pool sizes a sealed corpus index fixes, as context for the epoch-plan numbers that are choices.
 
-`write_flagship_launch_specs.py` takes eight values. Three of them -- the staged token totals of the
-`source_cluster` and `cluster_less` sequence components and the staged structure residues -- are sums over the
-index's own composition block and need no judgement, so they are printed here in the generator's argument form
-rather than added up by hand at the seal. The generator guarantees that the flagship and control specs agree with
-each other; nothing checks that the eight numbers are right, which is why the derivable ones should not be typed.
+`write_flagship_launch_specs.py` takes eight values. Only `--index-dir` follows from the index. The other seven
+are choices, and this tool deliberately emits none of them -- it prints what they have to be chosen against.
 
-The remaining values are choices and are not emitted. The three per-component epoch budgets set the epoch's
-length and its composition -- `epoch_shard_plan.py` notes that an epoch's length in tokens follows from them and
-is set nowhere else -- and the per-source-cluster cap bounds how much any one cluster contributes. The figures
-those choices want are printed as context: the staged total per component, and how many source clusters there are.
+Why none of them is a sum over the index. The three staged figures are not pool totals: `epoch_shard_plan.py`
+requires a staged number to be **strictly smaller than its component's pool**, because a component with a number
+rotates -- an epoch stages at least that many tokens from a seeded shard order and no shard returns until the
+whole pool has been used. Passing a pool total would be refused at boot. Keeping a component resident for the
+whole run is expressed as null, which the generator cannot currently emit for the three it templates. The three
+per-component epoch budgets then set the epoch's length and its composition, which `epoch_shard_plan.py` notes is
+fixed nowhere else, and the per-source-cluster cap bounds how much one cluster contributes.
+
+The structure pool deserves its own look before `--struct-batch-ratio` is trusted. The ratio is a fraction of
+batch *items*, so the structure corpus is drawn from far more often per chain than the sequence corpus is per
+sequence whenever the pools differ in size by orders of magnitude; the revisit figures below make that explicit.
 
 Usage:
-    read_epoch_plan_inputs_from_index.py <track_a_zero_leakage_index.json> [--index-dir <storage-relative dir>]
+    read_epoch_plan_inputs_from_index.py <track_a_zero_leakage_index.json> [--index-dir <dir>]
+        [--struct-batch-ratio 0.20] [--epoch-tokens 25000000000]
 """
 
 from __future__ import annotations
@@ -23,12 +28,6 @@ import json
 from pathlib import Path
 import sys
 
-# The sampling components an epoch plan budgets separately. `annotated_family` carries no staged argument: it is
-# staged whole and the spec pins it to null deliberately, so a figure here would invite someone to fill it.
-STAGED_ARGUMENTS: dict[str, str] = {
-    "source_cluster": "--staged-source-cluster-tokens",
-    "cluster_less": "--staged-cluster-less-tokens",
-}
 TRACK_A = "track_a_zero_leakage"
 
 
@@ -46,10 +45,36 @@ def staged_tokens_by_component(payload: dict) -> dict[str, int]:
     return totals
 
 
+def modality_revisits(payload: dict, struct_batch_ratio: float, epoch_tokens: int) -> dict[str, float]:
+    """How often an epoch draws each sequence and each structure chain, at a batch-item structure ratio.
+
+    Mean item length is the sampler's own `(1 - p) * mean_seq + p * mean_3d` from
+    `megacorpus.estimate_empirical_mean_item_tokens`, so the item count follows from the epoch's token target.
+    """
+    sequences, tokens = int(payload["total_sequences"]), int(payload["total_sequence_tokens"])
+    chains, residues = int(payload["total_structures_3d"]), int(payload["total_residues_3d"])
+    if min(sequences, tokens, chains, residues) <= 0:
+        raise SystemExit("index reports an empty sequence or structure pool; revisit counts are undefined")
+    p = float(struct_batch_ratio)
+    if not 0.0 <= p <= 1.0:
+        raise SystemExit(f"--struct-batch-ratio must lie in [0, 1], got {p}")
+    mean_seq, mean_3d = tokens / sequences, residues / chains
+    mean_item = (1.0 - p) * mean_seq + p * mean_3d
+    items = float(epoch_tokens) / mean_item
+    return {
+        "mean_item_tokens": mean_item,
+        "items_per_epoch": items,
+        "sequence_revisits": items * (1.0 - p) / sequences,
+        "structure_revisits": items * p / chains,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("index_json", type=Path, help="A local copy of the sealed track index document")
     p.add_argument("--index-dir", default=None, help="Storage-relative index directory, printed as --index-dir")
+    p.add_argument("--struct-batch-ratio", type=float, default=0.20)
+    p.add_argument("--epoch-tokens", type=int, default=25_000_000_000)
     args = p.parse_args(argv)
 
     if not args.index_json.is_file():
@@ -61,25 +86,22 @@ def main(argv: list[str] | None = None) -> int:
     totals = staged_tokens_by_component(payload)
     residues = int(payload["track_a_base_residues_3d"])
 
-    print("Derivable arguments for write_flagship_launch_specs.py:")
     if args.index_dir:
-        print(f"  --index-dir {args.index_dir}")
-    for component, flag in STAGED_ARGUMENTS.items():
-        if component not in totals:
-            raise SystemExit(
-                f"the index stages no {component!r} sequence component, so {flag} has no value; a sealed index "
-                "the flagship trains on is expected to carry all three"
-            )
-        print(f"  {flag} {totals[component]}")
-    print(f"  --staged-structure-residues {residues}")
-
-    print("\nContext for the four values that are choices, not sums:")
+        print(f"The one argument the index fixes:\n  --index-dir {args.index_dir}\n")
+    print("Pools the seven chosen numbers must be chosen against (a staged number must be BELOW its pool):")
     for component in sorted(totals):
-        print(f"  staged {component:17s} {totals[component]:>15,} active tokens")
-    print(f"  staged {'structure':17s} {residues:>15,} residues")
-    print(f"  source clusters            {len(payload.get('source_clusters') or {}):>15,}")
-    print("  the three --epoch-*-tokens budgets set the epoch's length and composition; "
-          "--max-per-source-cluster bounds one cluster's share")
+        print(f"  {component:17s} pool {totals[component]:>18,} active tokens")
+    print(f"  {'structure':17s} pool {residues:>18,} residues")
+    print(f"  {'source clusters':17s}      {len(payload.get('source_clusters') or {}):>18,}")
+
+    r = modality_revisits(payload, args.struct_batch_ratio, args.epoch_tokens)
+    print(f"\nAt --struct-batch-ratio {args.struct_batch_ratio} over a {args.epoch_tokens / 1e9:.0f}G-token epoch "
+          f"({r['mean_item_tokens']:.1f} tokens per item, {r['items_per_epoch'] / 1e6:.1f}M items):")
+    print(f"  each sequence is drawn {r['sequence_revisits']:>8.2f} times per epoch")
+    print(f"  each structure chain   {r['structure_revisits']:>8.1f} times per epoch")
+    if r["structure_revisits"] > 10.0 * max(r["sequence_revisits"], 1e-9):
+        print("  -> the structure pool is revisited far harder than the sequence pool; the ratio is inside the\n"
+              "     config digest, so it cannot be retuned once the run has taken its first step")
     return 0
 
 
