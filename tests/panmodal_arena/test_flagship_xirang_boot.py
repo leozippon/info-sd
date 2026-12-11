@@ -537,7 +537,10 @@ GOOD_EQUALITY_RECEIPT = {
     "n_steps_compared": 32,
     "max_abs_loss_difference_sharded_vs_replicated": 4e-7,
     "max_abs_loss_difference_replicated_vs_replicated": 2e-7,
+    "sharding_flags_declared": ["--shard-optimizer-state", "--shard-degree", "8"],
+    "configurations_differ_only_in_sharding": True,
 }
+DECLARED_FLAGS = ["--shard-optimizer-state", "--shard-degree", "8"]
 
 
 def test_the_quota_is_parsed_from_its_line_and_its_absence_is_not_an_empty_queue() -> None:
@@ -567,7 +570,7 @@ def test_the_pool_gate_names_the_shortfall_and_whether_ingestion_is_over_its_cei
 
 
 def test_an_equality_receipt_licenses_a_sharded_run_only_on_every_count() -> None:
-    kw = dict(bundle_commit="a" * 40, tolerance=1e-6, min_steps=20)
+    kw = dict(bundle_commit="a" * 40, tolerance=1e-6, min_steps=20, sharding_flags=DECLARED_FLAGS)
     assert bringup.equality_refusal(GOOD_EQUALITY_RECEIPT, **kw) is None
 
     def altered(**changes: object) -> dict:
@@ -581,6 +584,10 @@ def test_an_equality_receipt_licenses_a_sharded_run_only_on_every_count() -> Non
         "cannot be judged against the floor": altered(max_abs_loss_difference_replicated_vs_replicated=None),
         "no sharded-against-replicated": altered(max_abs_loss_difference_sharded_vs_replicated=None),
         "above the": altered(max_abs_loss_difference_sharded_vs_replicated=1e-3),
+        # A receipt that only compared digests cannot say the configurations matched elsewhere, and under the
+        # settled design their digests differ by construction, so the digest carries no information here.
+        "does not record": altered(configurations_differ_only_in_sharding=None),
+        "never compared": altered(sharding_flags_declared=["--fsdp"]),
     }
     for expected, doc in cases.items():
         refusal = bringup.equality_refusal(doc, **kw)
@@ -651,30 +658,86 @@ def test_a_step_log_is_read_with_the_later_pass_winning_a_repeated_step(tmp_path
         equality.read_step_log(header_only)
 
 
-def test_logs_that_differ_in_more_than_sharding_are_refused() -> None:
-    def headers(**changes: object) -> dict[str, dict]:
-        base = {"git_commit": "c" * 40, "scale_tier": "1000m_iso_active", "world_size": 16,
-                "index_sha256": "e" * 64, "config_sha256": "d" * 64}
-        return {"sharded": {**base, **changes}, "replicated": base, "replicated_repeat": base}
+def comparability_inputs(
+    *, header_changes: dict | None = None, digests: dict | None = None, spec_changes: dict | None = None,
+) -> tuple[dict[str, dict], dict[str, dict]]:
+    base_header = {"git_commit": "c" * 40, "scale_tier": "1000m_iso_active", "world_size": 16,
+                   "index_sha256": "e" * 64, "config_sha256": "d" * 64}
+    headers = {
+        "sharded": {**base_header, "config_sha256": "1" * 64, **(header_changes or {})},
+        "replicated": dict(base_header),
+        "replicated_repeat": dict(base_header),
+    }
+    if digests:
+        for name, value in digests.items():
+            headers[name]["config_sha256"] = value
+    base_spec = {"nnodes": 2, "track": "track_a_zero_leakage", "seed": 20261211,
+                 "index_dir": "idx", "shard_root": "root", "epoch_plan": {},
+                 "trainer_args": ["--scale-tier", "1000m_iso_active", "--run-id", "replicated", "--eval-every-steps", "250"]}
+    sharded_spec = {**base_spec, "run_dir": "runs/sharded",
+                    "trainer_args": ["--scale-tier", "1000m_iso_active", "--run-id", "sharded",
+                                     *DECLARED_FLAGS, "--eval-every-steps", "250"]}
+    specs = {"sharded": {**sharded_spec, **(spec_changes or {})},
+             "replicated": {**base_spec, "run_dir": "runs/replicated"}}
+    return headers, specs
 
-    assert equality.comparability_refusal(headers(), allow_digest_difference=False) is None
+
+def test_runs_that_differ_in_more_than_sharding_are_refused() -> None:
+    headers, specs = comparability_inputs()
+    assert equality.comparability_refusal(headers, specs, DECLARED_FLAGS) is None
 
     for field, value in (("git_commit", "9" * 40), ("world_size", 8), ("index_sha256", "0" * 64)):
-        refusal = equality.comparability_refusal(headers(**{field: value}), allow_digest_difference=False)
+        h, s = comparability_inputs(header_changes={field: value})
+        refusal = equality.comparability_refusal(h, s, DECLARED_FLAGS)
         assert refusal is not None and f"disagree on {field}" in refusal
 
-    # The digest is the interesting case: strict by default, relaxed only by an explicit assertion.
-    differing = headers(config_sha256="9" * 64)
-    assert "disagree on config_sha256" in equality.comparability_refusal(differing, allow_digest_difference=False)
-    assert equality.comparability_refusal(differing, allow_digest_difference=True) is None
+    # The two replicated runs must be one configuration, or their difference is not a floor.
+    h, s = comparability_inputs(digests={"replicated_repeat": "7" * 64})
+    refusal = equality.comparability_refusal(h, s, DECLARED_FLAGS)
+    assert refusal is not None and "rather than the floor one configuration repeats to" in refusal
+
+    # The sharded run's digest must differ: the sharding configuration sits inside it so that a sharded
+    # checkpoint can never be offered to a replicated run. An equal digest is that protection missing.
+    h, s = comparability_inputs(digests={"sharded": "d" * 64})
+    refusal = equality.comparability_refusal(h, s, DECLARED_FLAGS)
+    assert refusal is not None and "not interchangeable on disk" in refusal
+
+    # Every spec field outside the sharding flags is compared individually rather than through the digest,
+    # which is the whole point: a digest difference is expected here and so carries no information.
+    for key, value in (("seed", 777), ("index_dir", "other"), ("nnodes", 4), ("epoch_plan", {"x": 1})):
+        h, s = comparability_inputs(spec_changes={key: value})
+        refusal = equality.comparability_refusal(h, s, DECLARED_FLAGS)
+        assert refusal is not None and f"disagree on {key!r}" in refusal
+
+    # The trainer arguments must differ by exactly the declared tokens, in both directions.
+    h, s = comparability_inputs()
+    s["sharded"]["trainer_args"] = [*s["sharded"]["trainer_args"], "--online-slope-threshold", "-1"]
+    refusal = equality.comparability_refusal(h, s, DECLARED_FLAGS)
+    assert refusal is not None and "extra trainer arguments" in refusal
+
+    h, s = comparability_inputs()
+    s["replicated"]["trainer_args"] = [*s["replicated"]["trainer_args"], "--warmup-tokens", "1"]
+    refusal = equality.comparability_refusal(h, s, DECLARED_FLAGS)
+    assert refusal is not None and "the replicated run has trainer arguments the sharded run does not" in refusal
+
+    # Declaring nothing leaves the two runs indistinguishable, which is not a sharding comparison.
+    h, s = comparability_inputs()
+    s["sharded"]["trainer_args"] = list(s["replicated"]["trainer_args"])
+    assert equality.comparability_refusal(h, s, []) is not None
+
+    # Run id and run dir are expected to differ and must not be read as configuration.
+    h, s = comparability_inputs()
+    s["sharded"]["run_dir"] = "runs/elsewhere"
+    assert equality.comparability_refusal(h, s, DECLARED_FLAGS) is None
 
     # The largest rung is where the comparison is impossible, and an unknown tier is not a ladder run at all.
-    at_double = {k: {**v, "scale_tier": "2000m_iso_active"} for k, v in headers().items()}
-    refusal = equality.comparability_refusal(at_double, allow_digest_difference=False)
-    assert refusal is not None and "does not fit a single card" in refusal
-    unknown = {k: {**v, "scale_tier": "350m_iso_active"} for k, v in headers().items()}
-    refusal = equality.comparability_refusal(unknown, allow_digest_difference=False)
-    assert refusal is not None and "belongs to no ladder rung" in refusal
+    for tier, expected in (("2000m_iso_active", "does not fit a single card"),
+                           ("350m_iso_active", "belongs to no ladder rung")):
+        h, s = comparability_inputs(header_changes={"scale_tier": tier})
+        for name in h:
+            h[name]["scale_tier"] = tier
+        refusal = equality.comparability_refusal(h, s, DECLARED_FLAGS)
+        assert refusal is not None and expected in refusal
 
 
 def test_a_rung_is_named_by_the_committed_specs_and_not_by_a_second_table() -> None:
@@ -691,11 +754,18 @@ def test_the_receipt_the_comparison_writes_is_the_receipt_the_bring_up_accepts(t
     repeat = {s: v + (1e-8 if s % 3 == 0 else 0.0) for s, v in replicated.items()}
     sharded = {s: v + (4e-7 if s == 29 else 0.0) for s, v in replicated.items()}
     out = tmp_path / "equality.json"
+    _, specs = comparability_inputs()
+    for name in ("sharded", "replicated"):
+        (tmp_path / f"{name}_spec.json").write_text(json.dumps(specs[name]), encoding="utf-8")
+    flag_args = ["--sharding-flags", " ".join(DECLARED_FLAGS)]
     rc = subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts/panmodal_arena/xirang/compare_sharded_replicated_step_losses.py"),
-         "--sharded", str(step_log(tmp_path / "s.jsonl", sharded)),
+         "--sharded", str(step_log(tmp_path / "s.jsonl", sharded, config_sha256="1" * 64)),
          "--replicated", str(step_log(tmp_path / "r.jsonl", replicated)),
          "--replicated-repeat", str(step_log(tmp_path / "rr.jsonl", repeat)),
+         "--sharded-spec", str(tmp_path / "sharded_spec.json"),
+         "--replicated-spec", str(tmp_path / "replicated_spec.json"),
+         *flag_args,
          "--out", str(out)],
         capture_output=True, text=True, cwd=str(REPO_ROOT),
     )
@@ -708,8 +778,15 @@ def test_the_receipt_the_comparison_writes_is_the_receipt_the_bring_up_accepts(t
     assert doc["max_abs_loss_difference_replicated_vs_replicated"] == pytest.approx(1e-8)
 
     # The gate accepts it at the commit the logs name, and refuses it at any other.
-    assert bringup.equality_refusal(doc, bundle_commit="c" * 40, tolerance=1e-6, min_steps=20) is None
-    assert bringup.equality_refusal(doc, bundle_commit="9" * 40, tolerance=1e-6, min_steps=20) is not None
+    kw = dict(tolerance=1e-6, min_steps=20, sharding_flags=DECLARED_FLAGS)
+    assert bringup.equality_refusal(doc, bundle_commit="c" * 40, **kw) is None
+    assert bringup.equality_refusal(doc, bundle_commit="9" * 40, **kw) is not None
+    # And refuses it for a sharding configuration other than the one it tested, which is the ladder running
+    # something that was never compared.
+    assert bringup.equality_refusal(
+        doc, bundle_commit="c" * 40, tolerance=1e-6, min_steps=20, sharding_flags=["--fsdp"]
+    ) is not None
     # And refuses it under a tolerance tighter than what was measured, rather than rounding in its favour.
-    tight = bringup.equality_refusal(doc, bundle_commit="c" * 40, tolerance=1e-8, min_steps=20)
+    tight = bringup.equality_refusal(doc, bundle_commit="c" * 40, tolerance=1e-8, min_steps=20,
+                                     sharding_flags=DECLARED_FLAGS)
     assert tight is not None and "above the" in tight

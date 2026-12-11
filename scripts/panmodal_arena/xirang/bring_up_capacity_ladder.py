@@ -17,7 +17,10 @@ The gates, in order, each refusing rather than warning:
    and so is not elementwise. A gradient sharded by flat buffer slices cannot compute it. The receipt must
    come from the same commit as the bundle, because an artifact that tests a change has to have been built
    after it. It must also carry the replicated path's own run-to-run difference, so the tolerance is judged
-   against that floor instead of against a number someone chose.
+   against that floor instead of against a number someone chose. And it must record that the two runs' whole
+   configurations differed by exactly the sharding flags -- not that their digests differed, which they do by
+   construction, since the sharding configuration sits inside `config_sha256` so that a sharded checkpoint can
+   never be offered to a replicated run -- and by the same flags this bring-up is about to pass.
 3. **The specs.** Rendered from the committed templates with the sharding flags substituted, then validated by
    the launcher's own checks, which refuse an unfilled placeholder.
 
@@ -30,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+import shlex
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -101,7 +105,9 @@ def capacity_refusal(quota: Quota, *, nodes_per_rung: int, rungs: int, ingestion
     return f"the pool cannot take the ladder at once: {'; '.join(parts)}. {where}"
 
 
-def equality_refusal(doc: object, *, bundle_commit: str, tolerance: float, min_steps: int) -> str | None:
+def equality_refusal(
+    doc: object, *, bundle_commit: str, tolerance: float, min_steps: int, sharding_flags: Sequence[str]
+) -> str | None:
     """Why the equality receipt does not license a sharded run, or None when it does."""
     if not isinstance(doc, dict):
         return "the equality receipt is not a JSON object"
@@ -118,6 +124,18 @@ def equality_refusal(doc: object, *, bundle_commit: str, tolerance: float, min_s
         return (
             f"the equality receipt was produced at commit {commit[:12] or '<none>'} and the bundle is "
             f"{bundle_commit[:12]}: an artifact that tests a change has to have been built after it"
+        )
+    if doc.get("configurations_differ_only_in_sharding") is not True:
+        return (
+            "the equality receipt does not record that the two runs' configurations differed only in the "
+            "sharding flags. A receipt that only compared digests cannot say that, and a digest difference is "
+            "expected here rather than informative"
+        )
+    tested = list(doc.get("sharding_flags_declared") or [])
+    if sorted(tested) != sorted(sharding_flags):
+        return (
+            f"the equality test was run with sharding flags {tested} and this bring-up passes "
+            f"{list(sharding_flags)}; the ladder would run a configuration that was never compared"
         )
     steps = int(doc.get("n_steps_compared", 0))
     if steps < min_steps:
@@ -226,9 +244,11 @@ def start_headroom_watcher(
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--sharding-flag", action="append", required=True, metavar="FLAG",
-                   help=f"One trainer flag enabling memory sharding; repeat per token. Replaces "
-                        f"{SHARDING_PLACEHOLDER} in every rung's spec.")
+    p.add_argument("--sharding-flags", required=True, metavar="'FLAGS'",
+                   help=f"The trainer flags enabling memory sharding, as one shell-quoted string, e.g. "
+                        f"'--shard-optimizer-state --shard-degree 8'. One string rather than a repeated "
+                        f"argument because a repeated one cannot carry a value that begins with a dash. "
+                        f"Replaces {SHARDING_PLACEHOLDER} in every rung's spec.")
     p.add_argument("--equality-receipt", type=Path, required=True,
                    help="JSON receipt of the per-step loss comparison between the sharded and replicated "
                         "paths, as written by compare_sharded_replicated_step_losses.py")
@@ -249,6 +269,11 @@ def main() -> int:
     p.add_argument("--watcher-log-dir", type=Path, default=Path.home() / "flagship_watch")
     p.add_argument("--python", default=sys.executable)
     args = p.parse_args()
+    sharding_flags = shlex.split(args.sharding_flags)
+    if not sharding_flags:
+        print("REFUSED: --sharding-flags is empty, so the rungs would run unsharded under a sharded receipt",
+              file=sys.stderr)
+        return 1
 
     print("1. the pool")
     quota = read_quota()
@@ -266,7 +291,7 @@ def main() -> int:
     doc = json.loads(args.equality_receipt.read_text(encoding="utf-8"))
     refusal = equality_refusal(
         doc, bundle_commit=args.bundle_commit, tolerance=args.loss_tolerance,
-        min_steps=args.min_equality_steps,
+        min_steps=args.min_equality_steps, sharding_flags=sharding_flags,
     )
     if refusal is not None:
         print(f"REFUSED: {refusal}", file=sys.stderr)
@@ -284,7 +309,7 @@ def main() -> int:
     rendered_paths: dict[str, Path] = {}
     for rung in RUNGS:
         template = json.loads((REPO_ROOT / SPEC_TEMPLATE.format(rung=rung)).read_text(encoding="utf-8"))
-        spec = render_spec(template, args.sharding_flag)
+        spec = render_spec(template, sharding_flags)
         if spec["nnodes"] != args.nodes_per_rung:
             # Said rather than done quietly: the committed template is the record of what was planned, and a
             # bring-up that reshapes it should leave the difference in the log it prints.

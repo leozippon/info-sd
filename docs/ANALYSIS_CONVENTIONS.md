@@ -116,6 +116,13 @@ Three of these appeared in one night, in three different instruments, and each h
 
 So test a signal that cannot be truncated, buffered or scoped away: a monotone counter, a quota number, a digest a consumer writes when it has acted. Print the raw reading beside the verdict, so that a contradiction between the two is visible to whoever reads the report rather than resolved silently in favour of the verdict.
 
+## A check whose evidence has no legitimate source invites a forged one
+
+A gate that demands a receipt is only as good as the receipt's provenance. If nothing in the repository can produce the artifact a check requires, the check will be satisfied at the worst possible moment by someone writing the artifact by hand — and it will pass, because a hand-written receipt is indistinguishable from a measured one once it is on disk. This happened here in the small: a bring-up gate refused to create the capacity ladder without a receipt showing that memory sharding reproduced the replicated path, and no script produced that receipt. The remedy is to write the producer before or with the consumer, to have it read instruments rather than arguments — the trainer's own step logs, not a number passed on the command line — and to seal what it writes, so that the only cheap way to satisfy the gate is to run the test.
+
+The same reasoning applies to a tolerance. A threshold the evidence cannot be judged against is a number chosen to be passed. Require the receipt to carry the floor the measurement is bounded by, measured the same way as the quantity it bounds, and let the gate compare the two rather than compare one against a constant.
+
+
 ## Commit explicit paths, never the index
 
 In a shared working tree another agent can stage files between your read of the index and your commit, so `git add` followed by `git commit` lands whatever the index happens to hold at the moment it runs. Commit the paths you chose: `git commit -- <paths>`. Reading the staged diff first is weaker protection rather than an equivalent one, and it fails in the same shape as the defects above — something true when it was checked and false when it was relied on.

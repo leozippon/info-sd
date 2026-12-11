@@ -11,13 +11,23 @@ by more than the replicated path differs from *itself* when run again. So the fl
 the quantity it bounds -- two replicated runs at the same seed -- and both figures go in the receipt. The gate
 compares one against the other, and a tolerance that has not been read against that floor means nothing either.
 
-What it refuses rather than works around: step logs from different commits, scale tiers, world sizes or indices,
-because then the runs differ in more than sharding; a scale tier no ladder rung uses; fewer shared steps than
-asked for; and, unless told otherwise, a differing `config_sha256`. That last one is the interesting case. If
-the sharding flags are training settings they enter the digest and the two runs differ by construction; if they
-are operational they do not, and then a differing digest means something else changed. Which it is depends on
-the implementation that lands, so the strict case is the default and relaxing it takes an explicit flag that
-is recorded in the receipt.
+The sharding configuration sits inside `config_sha256`, so the sharded and replicated runs differ in digest by
+construction and the digest cannot be what establishes they are otherwise the same run. That is deliberate:
+sharded and replicated optimizer state are not interchangeable on disk, and the digest exists to make offering
+one to the other impossible. It also means a blanket "the digests may differ" exemption would blind this check
+to the entire class of change it was built to catch, so there is none. Instead the two runs' launch specs are
+compared whole, and their trainer arguments must differ by exactly the sharding flags that were declared --
+every other argument, the scale tier, the seed, the index and the schedule included, compared individually.
+
+The two replicated runs are a different case and the digest is the complete check for them: equal digests mean
+one configuration, which is what makes their difference a floor rather than a comparison of two things.
+
+What it refuses rather than works around: step logs from different commits, scale tiers, world sizes or indices;
+specs differing in anything but the declared sharding flags; two replicated runs whose digests differ, since
+then the floor is measured between two configurations; a sharded run whose digest *equals* the replicated one,
+since the sharding configuration is supposed to be inside it and a run that can be resumed from the wrong
+optimizer state has lost the protection the digest exists to give; a scale tier no ladder rung uses; and fewer
+shared steps than asked for.
 
 The test cannot run at the largest rung: its replicated path does not fit one card, which is why sharding is
 there. Run it where both fit.
@@ -25,9 +35,11 @@ there. Run it where both fit.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import shlex
 import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -42,6 +54,9 @@ from src.infosd.core.io import write_json_with_sha256  # noqa: E402
 
 # Header fields that must agree for the comparison to be about sharding and nothing else.
 MUST_MATCH = ("git_commit", "scale_tier", "world_size", "index_sha256")
+# Spec keys that identify a run rather than configure it, and so are expected to differ between two runs.
+SPEC_KEYS_EXPECTED_TO_DIFFER = ("run_dir",)
+TRAINER_ARG_PAIRS_EXPECTED_TO_DIFFER = ("--run-id",)
 
 
 def read_step_log(path: Path) -> tuple[dict, dict[int, float]]:
@@ -70,8 +85,63 @@ def read_step_log(path: Path) -> tuple[dict, dict[int, float]]:
     return header, losses
 
 
-def comparability_refusal(headers: dict[str, dict], *, allow_digest_difference: bool) -> str | None:
-    """Why these logs are not comparable, or None when they are."""
+def trainer_arg_difference(sharded: Sequence[str], replicated: Sequence[str]) -> tuple[list[str], list[str]]:
+    """The trainer argument tokens each run has that the other does not, as multisets.
+
+    Token level rather than parsed flags, deliberately: the sharding flags are declared as the exact tokens
+    passed, values included, so an exact multiset difference is checkable without this script needing to know
+    which flags take arguments. Tokens that identify the run are dropped, with the value that follows them.
+    """
+    def strip_identifying(args: Sequence[str]) -> list[str]:
+        out: list[str] = []
+        skip = False
+        for tok in args:
+            if skip:
+                skip = False
+                continue
+            if tok in TRAINER_ARG_PAIRS_EXPECTED_TO_DIFFER:
+                skip = True
+                continue
+            out.append(tok)
+        return out
+
+    a, b = strip_identifying(sharded), strip_identifying(replicated)
+    extra, missing = list(a), list(b)
+    for tok in list(extra):
+        if tok in missing:
+            extra.remove(tok)
+            missing.remove(tok)
+    return extra, missing
+
+
+def spec_refusal(sharded: dict, replicated: dict, sharding_flags: Sequence[str]) -> str | None:
+    """Why the two specs are not one configuration plus sharding, or None when that is all they are."""
+    for key in sorted(set(sharded) | set(replicated)):
+        if key in SPEC_KEYS_EXPECTED_TO_DIFFER or key == "trainer_args":
+            continue
+        if sharded.get(key) != replicated.get(key):
+            return (
+                f"the specs disagree on {key!r}: {sharded.get(key)!r} against {replicated.get(key)!r}. The runs "
+                f"may differ only in the sharding flags, so this is not a sharding comparison"
+            )
+    extra, missing = trainer_arg_difference(sharded.get("trainer_args", []), replicated.get("trainer_args", []))
+    declared = list(sharding_flags)
+    if missing:
+        return f"the replicated run has trainer arguments the sharded run does not: {missing}"
+    if sorted(extra) != sorted(declared):
+        return (
+            f"the sharded run's extra trainer arguments are {extra}, and the sharding flags declared are "
+            f"{declared}; they have to be the same tokens, or something other than sharding differs"
+        )
+    if not declared:
+        return "no sharding flags were declared, so there is nothing distinguishing the two runs"
+    return None
+
+
+def comparability_refusal(
+    headers: dict[str, dict], specs: dict[str, dict], sharding_flags: Sequence[str]
+) -> str | None:
+    """Why these runs are not comparable, or None when they are."""
     names = list(headers)
     first = headers[names[0]]
     for field in MUST_MATCH:
@@ -81,15 +151,23 @@ def comparability_refusal(headers: dict[str, dict], *, allow_digest_difference: 
                 f"the logs disagree on {field}, so they differ in more than sharding: "
                 + ", ".join(f"{name}={values[name]!r}" for name in names)
             )
-    digests = {name: headers[name].get("config_sha256") for name in names}
-    if len(set(map(repr, digests.values()))) > 1 and not allow_digest_difference:
+    digests = {name: str(headers[name].get("config_sha256")) for name in names}
+    if digests["replicated"] != digests["replicated_repeat"]:
         return (
-            "the logs disagree on config_sha256: "
-            + ", ".join(f"{name}={str(digests[name])[:12]}" for name in names)
-            + ". If the sharding flags are training settings this is expected and takes "
-              "--sharding-is-inside-the-config-digest, which is recorded in the receipt; if they are not, "
-              "something other than sharding changed and the comparison is void"
+            f"the two replicated runs have different config_sha256 ({digests['replicated'][:12]} against "
+            f"{digests['replicated_repeat'][:12]}), so their difference is a comparison of two configurations "
+            f"rather than the floor one configuration repeats to"
         )
+    if digests["sharded"] == digests["replicated"]:
+        return (
+            f"the sharded and replicated runs share config_sha256 {digests['sharded'][:12]}, but the sharding "
+            f"configuration is supposed to sit inside that digest. Sharded and replicated optimizer state are "
+            f"not interchangeable on disk, so an equal digest means each path can be resumed from the other's "
+            f"checkpoint and be told it is fine -- fix that before measuring anything"
+        )
+    refusal = spec_refusal(specs["sharded"], specs["replicated"], sharding_flags)
+    if refusal is not None:
+        return refusal
     rung = rung_for_scale_tier(str(first.get("scale_tier")))
     if rung is None:
         return f"scale tier {first.get('scale_tier')!r} belongs to no ladder rung"
@@ -117,9 +195,11 @@ def main() -> int:
     p.add_argument("--min-steps", type=int, default=20,
                    help="Fewest steps all three must share; divergence from a sharded reduction grows with "
                         "steps rather than appearing at the first")
-    p.add_argument("--sharding-is-inside-the-config-digest", action="store_true",
-                   help="Assert that the sharding flags enter config_sha256, so the runs' digests differ by "
-                        "construction. Recorded in the receipt.")
+    p.add_argument("--sharded-spec", type=Path, required=True, help="Launch spec of the sharded run")
+    p.add_argument("--replicated-spec", type=Path, required=True, help="Launch spec of the replicated run")
+    p.add_argument("--sharding-flags", required=True, metavar="'FLAGS'",
+                   help="The trainer flags enabling sharding, as one shell-quoted string. The two specs' "
+                        "trainer arguments must differ by exactly these tokens.")
     p.add_argument("--out", type=Path, required=True, help="Receipt path; a .sha256 sidecar is written beside it")
     args = p.parse_args()
 
@@ -131,7 +211,12 @@ def main() -> int:
         print(f"  {name:19s} {len(losses[name])} steps, commit {str(headers[name].get('git_commit'))[:12]}, "
               f"tier {headers[name].get('scale_tier')}, world size {headers[name].get('world_size')}")
 
-    refusal = comparability_refusal(headers, allow_digest_difference=args.sharding_is_inside_the_config_digest)
+    specs = {
+        "sharded": json.loads(args.sharded_spec.read_text(encoding="utf-8")),
+        "replicated": json.loads(args.replicated_spec.read_text(encoding="utf-8")),
+    }
+    sharding_flags = shlex.split(args.sharding_flags)
+    refusal = comparability_refusal(headers, specs, sharding_flags)
     if refusal is not None:
         print(f"REFUSED: {refusal}", file=sys.stderr)
         return 1
@@ -163,7 +248,8 @@ def main() -> int:
         "world_size": headers["sharded"]["world_size"],
         "index_sha256": headers["sharded"]["index_sha256"],
         "config_sha256_by_log": {name: headers[name].get("config_sha256") for name in logs},
-        "sharding_is_inside_the_config_digest": bool(args.sharding_is_inside_the_config_digest),
+        "sharding_flags_declared": sharding_flags,
+        "configurations_differ_only_in_sharding": True,
         "n_steps_compared": len(shared),
         "first_shared_global_step": shared[0],
         "last_shared_global_step": shared[-1],
