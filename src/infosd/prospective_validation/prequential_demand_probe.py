@@ -274,10 +274,13 @@ def _train_steps(
     prepare: PrepareBatch,
     warmup_steps: int,
     lr_scale: float = 1.0,
+    start_step: int = 0,
 ) -> Iterator[dict[str, Any]]:
     """Train through `passes`, yielding after every optimizer step what that step scored before its update: the
     masked residues of its batch over all ranks and their code length in bits. The learning rate rises linearly
-    over `warmup_steps` and then stays at `lr_scale` times the peak rate."""
+    over `warmup_steps` and then stays at `lr_scale` times the peak rate. A resumed run passes the steps it has
+    already taken as `start_step`: they are skipped without training, so the masks and the learning rate, which
+    are functions of the step's position, continue unchanged."""
     seed = int(run_spec.seed)
     ac_ctx = _eval_autocast_ctx(ctx.device, run_spec.precision)
     step = 0
@@ -285,6 +288,8 @@ def _train_steps(
     for pass_index, steps in enumerate(passes):
         for step_in_pass, rank_slices in enumerate(steps, start=1):
             step += 1
+            if step <= start_step:
+                continue
             step_t0 = time.monotonic()
             mine = rank_slices[ctx.rank]
             # A rank without sequences in the last step runs a zero-weight forward so the ranks stay in step
@@ -574,7 +579,8 @@ def _work_through(
     ctx: DistributedContext,
     max_runs: int | None,
 ) -> dict[str, Any]:
-    """Claim and execute the pending `(run id, execute)` items in order; several workers may share `out_root`."""
+    """Claim and execute the pending `(run id, execute)` items in order; several workers may share `out_root`.
+    An item that returns `"status": "preempted"` (it has checkpointed) ends the pass with that status."""
     lease_mgr = SharedLeaseManager(out_root / "leases") if ctx.rank == 0 else None
     completed: list[str] = []
     skipped: list[str] = []
@@ -598,9 +604,11 @@ def _work_through(
         if state != 1:
             continue
         try:
-            execute(lease_mgr, lease)
+            result = execute(lease_mgr, lease)
             if ctx.is_distributed:
                 dist.barrier()
+            if isinstance(result, Mapping) and result.get("status") == "preempted":
+                return {"status": "preempted", "exit_code": int(result["exit_code"]), "preempted_run_id": run_id, "completed_run_ids": completed}
             completed.append(run_id)
         finally:
             if lease is not None and lease.path.is_file():

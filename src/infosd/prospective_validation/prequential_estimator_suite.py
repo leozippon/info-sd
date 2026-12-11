@@ -22,12 +22,15 @@ profiles (a known amount to learn). A measurement: no frozen file, no gate, no v
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import contextlib
 from dataclasses import dataclass, replace
+from functools import partial
 import hashlib
 import itertools
 import json
 import math
 from pathlib import Path
+import signal
 import time
 from typing import Any
 
@@ -48,7 +51,7 @@ from ..provenance import collect_runtime_provenance
 from ..supply_demand.corpus import sha256_file
 from ..supply_demand.objectives import PackedSequenceStore, PreparedBatch, prepare_ar_batch
 from ..supply_demand.spec import MASK_TOKEN_ID, PAD_TOKEN_ID, VOCAB_AA, canonicalize_objective
-from ..supply_demand.training import ActiveLease, DistributedContext, SharedLeaseManager
+from ..supply_demand.training import PREEMPT_EXIT_CODE, ActiveLease, DistributedContext, SharedLeaseManager, atomic_torch_save
 from .demand_supply_matrix import (
     CODE_ROOT,
     COMMON_CORE_M,
@@ -89,6 +92,9 @@ from .prequential_demand_probe import (
 
 PREQUENTIAL_SUITE_QUEUE_SCHEMA: str = "infosd_prequential_estimator_suite_queue"
 PREQUENTIAL_SUITE_RUN_SCHEMA: str = "infosd_prequential_estimator_suite_run"
+BLOCK_CHECKPOINT_SCHEMA: str = "infosd_prequential_estimator_suite_block_ckpt"
+# A block rung's rolling checkpoint is rewritten this often, so an eviction costs at most this much training
+BLOCK_CHECKPOINT_INTERVAL_SEC: float = 300.0
 ESTIMATOR_ONLINE: str = "online"
 ESTIMATOR_BLOCK: str = "block"
 CORPUS_NATURAL: str = "natural"
@@ -763,6 +769,10 @@ def execute_online_run(
     return receipt
 
 
+def block_checkpoint_path(out_dir: Path | str, run_id: str) -> Path:
+    return Path(out_dir).resolve() / "checkpoints" / run_id / "ckpt_latest.pt"
+
+
 def execute_block_rung(
     run: PrequentialRun,
     out_dir: Path | str,
@@ -772,6 +782,10 @@ def execute_block_rung(
     lease_manager: SharedLeaseManager | None = None,
     active_lease: ActiveLease | None = None,
     heartbeat_interval_sec: float = 30.0,
+    resume: bool = True,
+    checkpoint_interval_sec: float = BLOCK_CHECKPOINT_INTERVAL_SEC,
+    install_signal_handlers: bool = False,
+    stop_after_optimizer_steps: int | None = None,
 ) -> dict[str, Any]:
     """One rung of the block estimator: train from scratch on a prefix over its horizon, then score sequences it
     has not seen with the weights of the calibrated optimum.
@@ -785,7 +799,14 @@ def execute_block_rung(
     sequences after the prefix (as many residues as the prefix or the reserved block holds, whichever is fewer:
     the literal next block), of the head of the prefix, of the unseen folds and of the unseen homologs. The head
     of the prefix is also scored with the last weights, which is the reading an estimate from training loss would
-    use. Nothing is checkpointed: an interrupted rung starts again.
+    use.
+
+    The model, the optimizer, the trajectory and the selected weights are kept in one rolling checkpoint under
+    `checkpoints/<run id>/`, rewritten every `checkpoint_interval_sec` and on SIGTERM or SIGINT when
+    `install_signal_handlers` is set; the rung then returns `"status": "preempted"`. The data order and the masks
+    are functions of the seed and the step's position, so a resumed rung continues the interrupted one; it resumes
+    only under the same run and world size, and its receipt lists the steps it resumed at. The checkpoint is
+    removed once the receipt is written. `stop_after_optimizer_steps` stops as a preemption does (resume tests).
     """
     spec = run.run_spec
     _require_probe_spec(spec)
@@ -801,51 +822,128 @@ def execute_block_rung(
     horizon = max(PROBE_BLOCK_MIN_HORIZON_STEPS, int(run.horizon_epochs) * steps_per_epoch)
     guardrail = ONLINE_DELTA_CAL_GUARDRAIL if run.corpus["kind"] == CORPUS_NATURAL else None
 
-    t_start = time.perf_counter()
-    last_heartbeat = t_start
-    tokens_seen, step = 0, 0
+    ckpt_path = block_checkpoint_path(out_root, run.run_id)
+    identity = hashlib.sha256(
+        json.dumps({"run": run.to_dict(), "world_size": int(ctx.world_size)}, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    tokens_seen, step, elapsed_prev = 0, 0, 0.0
     trajectory: list[dict[str, Any]] = []
     selected: dict[str, Any] | None = None
     selected_state: dict[str, torch.Tensor] = {}
     improved_level, improved_step = math.inf, 0
-    for st in _train_steps(
-        spec,
-        learner,
-        train,
-        ctx,
-        passes=(_epoch_batches(spec, train, ctx, epoch) for epoch in itertools.count(1)),
-        prepare=_random_mask_batch(spec),
-        warmup_steps=PROBE_BLOCK_WARMUP_STEPS,
-        lr_scale=run.lr_scale,
-    ):
-        step = int(st["global_step"])
-        tokens_seen += st["step_tokens"]
-        if step % eval_every == 0 or step >= horizon or (8 <= step < eval_every and step & (step - 1) == 0):
-            readout = _registered_run_readout(readout_spec, learner.backbone, stores, tokenizer=None, ctx=ctx)
-            # Rank 0's reading decides for every rank, so the ranks select and stop together
-            decisive = torch.tensor([float(readout["L_H"]), float(readout["Delta_cal"])], dtype=torch.float64, device=ctx.device)
-            if ctx.is_distributed:
-                dist.broadcast(decisive, src=0)
-            l_h, delta_cal = (float(v) for v in decisive.tolist())
-            point = {
-                "global_step": step,
-                "epochs": tokens_seen / float(train.total_tokens),
-                **{key: float(readout[key]) for key in PROBE_EVALUATION_KEYS},
-            }
-            trajectory.append(point)
-            if (guardrail is None or delta_cal <= guardrail) and (selected is None or l_h < float(selected["L_H"])):
-                selected = {**point, "L_H": l_h, "Delta_cal": delta_cal}
-                selected_state = {name: value.detach().clone() for name, value in learner.backbone.state_dict().items()}
-                if l_h < improved_level - PROBE_BLOCK_MIN_IMPROVEMENT:
-                    improved_level, improved_step = l_h, step
-            if ctx.rank == 0:
+    resumed_at_steps: list[int] = []
+    has_ckpt = bool(resume and ckpt_path.is_file())
+    if ctx.is_distributed:
+        flag = torch.tensor([int(has_ckpt)], dtype=torch.int64, device=ctx.device)
+        dist.broadcast(flag, src=0)
+        has_ckpt = bool(flag.item())
+    if has_ckpt:
+        ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if ck.get("schema") != BLOCK_CHECKPOINT_SCHEMA or ck.get("identity_sha256") != identity:
+            raise RuntimeError(f"{ckpt_path} was not written by {run.run_id!r} at world size {ctx.world_size}")
+        learner.backbone.load_state_dict(ck["model_state_dict"], strict=True)
+        learner.optimizer.load_state_dict(ck["optimizer_state_dict"])
+        step, tokens_seen, elapsed_prev = int(ck["global_step"]), int(ck["tokens_seen"]), float(ck["wall_sec"])
+        trajectory, selected = list(ck["trajectory"]), ck["selected"]
+        selected_state = {name: value.to(ctx.device) for name, value in ck["selected_state"].items()}
+        improved_level, improved_step = float(ck["improved_level"]), int(ck["improved_step"])
+        resumed_at_steps = [*ck["resumed_at_steps"], step]
+
+    t_start = time.perf_counter()
+    last_heartbeat = last_checkpoint = t_start
+
+    def save_checkpoint() -> None:
+        if ctx.rank == 0:
+            atomic_torch_save(
+                ckpt_path,
+                {
+                    "schema": BLOCK_CHECKPOINT_SCHEMA,
+                    "run_id": run.run_id,
+                    "identity_sha256": identity,
+                    "global_step": step,
+                    "tokens_seen": tokens_seen,
+                    "wall_sec": elapsed_prev + time.perf_counter() - t_start,
+                    "trajectory": trajectory,
+                    "selected": selected,
+                    "selected_state": {name: value.detach().cpu() for name, value in selected_state.items()},
+                    "improved_level": improved_level,
+                    "improved_step": improved_step,
+                    "resumed_at_steps": resumed_at_steps,
+                    "model_state_dict": {name: value.detach().cpu() for name, value in learner.backbone.state_dict().items()},
+                    "optimizer_state_dict": learner.optimizer.state_dict(),
+                },
+            )
+        if ctx.is_distributed:
+            dist.barrier()
+
+    preempt_requested = False
+
+    def on_signal(_signum: int, _frame: Any) -> None:
+        nonlocal preempt_requested
+        preempt_requested = True
+
+    previous_handlers = (
+        {sig: signal.signal(sig, on_signal) for sig in (signal.SIGTERM, signal.SIGINT)} if install_signal_handlers else {}
+    )
+    steps_this_call = 0
+    try:
+        for st in _train_steps(
+            spec,
+            learner,
+            train,
+            ctx,
+            passes=(_epoch_batches(spec, train, ctx, epoch) for epoch in itertools.count(1)),
+            prepare=_random_mask_batch(spec),
+            warmup_steps=PROBE_BLOCK_WARMUP_STEPS,
+            lr_scale=run.lr_scale,
+            start_step=step,
+        ):
+            step = int(st["global_step"])
+            steps_this_call += 1
+            tokens_seen += st["step_tokens"]
+            if step % eval_every == 0 or step >= horizon or (8 <= step < eval_every and step & (step - 1) == 0):
+                readout = _registered_run_readout(readout_spec, learner.backbone, stores, tokenizer=None, ctx=ctx)
+                # Rank 0's reading decides for every rank, so the ranks select and stop together
+                decisive = torch.tensor([float(readout["L_H"]), float(readout["Delta_cal"])], dtype=torch.float64, device=ctx.device)
+                if ctx.is_distributed:
+                    dist.broadcast(decisive, src=0)
+                l_h, delta_cal = (float(v) for v in decisive.tolist())
+                point = {
+                    "global_step": step,
+                    "epochs": tokens_seen / float(train.total_tokens),
+                    **{key: float(readout[key]) for key in PROBE_EVALUATION_KEYS},
+                }
+                trajectory.append(point)
+                if (guardrail is None or delta_cal <= guardrail) and (selected is None or l_h < float(selected["L_H"])):
+                    selected = {**point, "L_H": l_h, "Delta_cal": delta_cal}
+                    selected_state = {name: value.detach().clone() for name, value in learner.backbone.state_dict().items()}
+                    if l_h < improved_level - PROBE_BLOCK_MIN_IMPROVEMENT:
+                        improved_level, improved_step = l_h, step
+                if ctx.rank == 0:
+                    _heartbeat(lease_manager, active_lease)
+                    last_heartbeat = time.perf_counter()
+                if step >= horizon:
+                    break
+            elif ctx.rank == 0 and time.perf_counter() - last_heartbeat >= float(heartbeat_interval_sec):
                 _heartbeat(lease_manager, active_lease)
                 last_heartbeat = time.perf_counter()
-            if step >= horizon:
-                break
-        elif ctx.rank == 0 and time.perf_counter() - last_heartbeat >= float(heartbeat_interval_sec):
-            _heartbeat(lease_manager, active_lease)
-            last_heartbeat = time.perf_counter()
+            # Every rank takes the same decision: checkpoint when the interval has passed on any rank, stop on a signal
+            due = time.perf_counter() - last_checkpoint >= float(checkpoint_interval_sec)
+            stop = preempt_requested or (stop_after_optimizer_steps is not None and steps_this_call >= int(stop_after_optimizer_steps))
+            if ctx.is_distributed:
+                flags = torch.tensor([int(due), int(stop)], dtype=torch.int64, device=ctx.device)
+                dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+                due, stop = (bool(v) for v in flags.tolist())
+            if due or stop:
+                save_checkpoint()
+                last_checkpoint = time.perf_counter()
+            if stop:
+                if ctx.rank == 0:
+                    _heartbeat(lease_manager, active_lease)
+                return {"run_id": run.run_id, "status": "preempted", "exit_code": PREEMPT_EXIT_CODE, "global_step": step}
+    finally:
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
     if selected is None:
         raise RuntimeError(f"No evaluation of {run.run_id!r} is within the calibration guardrail {guardrail}")
 
@@ -896,9 +994,13 @@ def execute_block_rung(
         "parameter_counts": learner.parameter_counts,
         "architecture_meta": learner.architecture_meta,
         "provenance": prov,
-        "wall_sec": round(time.perf_counter() - t_start, 3),
+        "resumed_at_steps": resumed_at_steps,
+        "wall_sec": round(elapsed_prev + time.perf_counter() - t_start, 3),
     }
     _publish(probe_receipt_path(out_root, run.run_id), receipt, lease_manager, active_lease)
+    ckpt_path.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        ckpt_path.parent.rmdir()
     return receipt
 
 
@@ -912,7 +1014,9 @@ def run_prequential_suite_worker(
     heartbeat_interval_sec: float = 30.0,
 ) -> dict[str, Any]:
     """Claim and execute the pending runs of a suite queue (`build_prequential_suite_queue`). The bundle is needed
-    for natural corpora and for a random pool modelled on one."""
+    for natural corpora and for a random pool modelled on one. A block rung resumes from its checkpoint and, on
+    SIGTERM or SIGINT, checkpoints and ends the pass with `"status": "preempted"`; an online run keeps no
+    checkpoint and restarts from its first step."""
     queue, ctx = _queue_and_context(queue_json, PREQUENTIAL_SUITE_QUEUE_SCHEMA, device)
     out_root = Path(out_dir).resolve()
     bundle = ProspectiveNaturalBundle(bundle_dir) if bundle_dir is not None else None
@@ -926,7 +1030,8 @@ def run_prequential_suite_worker(
         return loaded[key]
 
     def task(run: PrequentialRun) -> Callable[[SharedLeaseManager | None, ActiveLease | None], Any]:
-        execute = execute_block_rung if run.estimator == ESTIMATOR_BLOCK else execute_online_run
+        block = run.estimator == ESTIMATOR_BLOCK
+        execute = partial(execute_block_rung, install_signal_handlers=True) if block else execute_online_run
         return lambda lease_mgr, lease: execute(
             run,
             out_root,

@@ -539,7 +539,8 @@ PY
   prequential_estimator_suite_*)
     # Prequential estimator suite on the fixed-D bundle: the application queue (its pilot tier first), then the
     # controls. Several 8-GPU workers share one output directory through leases, so run ids common to both queues
-    # run once; a run keeps no checkpoint, so an interrupted run restarts from step 0.
+    # run once. A block rung checkpoints every five minutes and on SIGTERM, and resumes; an online run keeps no
+    # checkpoint, so an interrupted online run restarts from step 0.
     require_eight_gpus
     BUNDLE_DIR="$(resolve_demand_bundle_dir)"
     if [[ -z "${BUNDLE_DIR}" ]]; then
