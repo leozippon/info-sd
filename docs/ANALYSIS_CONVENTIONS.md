@@ -96,6 +96,22 @@ Two forms of this appeared in one night. A milestone evaluation's request file w
 
 Where an identity relates two reported quantities, state it where they are reported, and report one of them. Where two observations share a path that could fail, say which path, and look for a third that does not use it.
 
+## Test what you already wrote before overturning it
+
+When a number you have previously explained starts to look wrong, re-run the explanation that is on record before reporting the number as unexplained. The recorded explanation is cheap to test and it is the only hypothesis already known to have fitted.
+
+This cost the most of anything in the launch analysis. Three marginal-gain figures, `0.0414`, `0.0387` and `0.0406` bits/res per doubling, were reported as wrong at the time with no identifiable mechanism, supported by an argument that they were arithmetically impossible: the base run's reusable gain had moved `0.4368` to `0.7198` over `2.58` doublings, an average of `0.1097`, so a third of that could not be a slope. The argument was valid about the plateau and silent about the ramp. The launch record already said, in a line written hours earlier, that those figures came from a fit at learning-rate multipliers of `0.37` to `0.62` over `0.886` to `1.476` G tokens — and a plain least-squares fit of the reusable sum over exactly those three readouts returns `0.0418`, `0.0396` and `0.0416`, matching all three within `0.001`. A reproduction that took one command undid a retraction that had already been relayed onward and had already produced an instruction to delete the figure from every document.
+
+The coordinator's half of the rule is the more useful one, because it does not depend on the person holding the wrong belief noticing: when a sub-agent reports that a previously explained number is now unexplained, the first instruction back is to test the recorded explanation. A claim of impossibility is a claim about a regime, so the answer is always to ask which regime the number was measured in.
+
+## An instrument that cannot tell silence from absence is not an instrument
+
+Before trusting a watcher, ask what it reports when the thing it watches is present but invisible to it. If the answer is the same as when the thing is genuinely gone, the watcher cannot support a decision, and it will be believed anyway because it answers in the same confident form either way.
+
+Three of these appeared in one night, in three different instruments, and each had a second differently-sourced number available that contradicted it. A test suite's log tail stopped advancing and was read as a stall, when `pytest` block-buffers its stdout under redirection — a healthy run was killed at 51 per cent on that reading. `free -g` was read as the available memory of an 8 GiB container, when it reports the 503 GB of the host; the figure was correct and the frame was wrong, which is the same defect as reading a ramp-window fit as a plateau measurement. And a queue status was read as showing a training job had exited, when its active-task list is capped at twenty entries and another agent's jobs had filled it; the GPU quota still counted the job's 32 cards, which is the only reason the false reading was caught.
+
+So test a signal that cannot be truncated, buffered or scoped away: a monotone counter, a quota number, a digest a consumer writes when it has acted. Print the raw reading beside the verdict, so that a contradiction between the two is visible to whoever reads the report rather than resolved silently in favour of the verdict.
+
 ## Commit explicit paths, never the index
 
 In a shared working tree another agent can stage files between your read of the index and your commit, so `git add` followed by `git commit` lands whatever the index happens to hold at the moment it runs. Commit the paths you chose: `git commit -- <paths>`. Reading the staged diff first is weaker protection rather than an equivalent one, and it fails in the same shape as the defects above — something true when it was checked and false when it was relied on.
