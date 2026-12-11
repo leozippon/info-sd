@@ -181,7 +181,13 @@ class ArenaModelSpec:
     moe_top_k: int = 2
     moe_z_loss_coeff: float = 1.0e-3
     moe_balance_loss_coeff: float = 1.0e-2
-    # Looped-core depth: no active family loops, but the field stays in the serialized config hash
+    # Looped-core depth. `k_loop` and `lambda_flow` below are both carried without being exercised: no family
+    # loops run, and `lambda_flow` resolves to zero for champion families, so neither contributes a gradient in
+    # the runs this repository trains. They stay because both are inside `config_sha256`. Removing either changes
+    # the digest of every arena spec, and the trainer refuses a resume whose configuration digest differs, so a
+    # deletion would make every existing arena checkpoint unresumable -- a real loss traded for tidiness. The
+    # removal is on the post-launch list, to be done deliberately with the dependent suites run. Please do not
+    # re-raise it as dead code here; it is retained knowingly.
     k_loop: int = 2
     # Compact 3,4,5-mer Engram parameters
     engram_d_mem: int = 128
@@ -194,7 +200,7 @@ class ArenaModelSpec:
     p_homolog_drop: float = 0.50
     max_homologs: int = DEFAULT_HOMOLOG_K
     # Loss weights for ISD auxiliary heads (resolved per cohort when left at sentinel < 0)
-    lambda_flow: float = -1.0
+    lambda_flow: float = -1.0  # carried, not exercised: see the note on `k_loop` above
     lambda_contact: float = -1.0
     lambda_burial: float = -1.0
 

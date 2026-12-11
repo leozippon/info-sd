@@ -12,9 +12,12 @@ whole run is expressed as null, which the generator cannot currently emit for th
 per-component epoch budgets then set the epoch's length and its composition, which `epoch_shard_plan.py` notes is
 fixed nowhere else, and the per-source-cluster cap bounds how much one cluster contributes.
 
-The structure pool deserves its own look before `--struct-batch-ratio` is trusted. The ratio is a fraction of
-batch *items*, so the structure corpus is drawn from far more often per chain than the sequence corpus is per
-sequence whenever the pools differ in size by orders of magnitude; the revisit figures below make that explicit.
+The structure pool deserves its own look before `--struct-batch-ratio` is trusted, because the ratio is a
+fraction of batch *items* and not of tokens: what it implies about repetition depends entirely on how large the
+structure pool is relative to the sequence pool. The revisit figures are printed without a verdict attached. An
+earlier version flagged a large *ratio* between the two revisit rates, which fires on any corpus whose pools
+differ in size and so fired on the correct configuration; how many passes over an auxiliary corpus are too many
+is a judgement for the reader, and a threshold this tool cannot justify is worse than no threshold.
 
 Usage:
     read_epoch_plan_inputs_from_index.py <track_a_zero_leakage_index.json> [--index-dir <dir>]
@@ -99,9 +102,7 @@ def main(argv: list[str] | None = None) -> int:
           f"({r['mean_item_tokens']:.1f} tokens per item, {r['items_per_epoch'] / 1e6:.1f}M items):")
     print(f"  each sequence is drawn {r['sequence_revisits']:>8.2f} times per epoch")
     print(f"  each structure chain   {r['structure_revisits']:>8.1f} times per epoch")
-    if r["structure_revisits"] > 10.0 * max(r["sequence_revisits"], 1e-9):
-        print("  -> the structure pool is revisited far harder than the sequence pool; the ratio is inside the\n"
-              "     config digest, so it cannot be retuned once the run has taken its first step")
+    print("  the ratio is inside the config digest: it cannot be retuned once the run has taken its first step")
     return 0
 
 

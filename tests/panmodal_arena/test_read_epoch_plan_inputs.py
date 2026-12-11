@@ -88,18 +88,44 @@ def test_revisit_counts_follow_the_samplers_own_mean_item_length() -> None:
     assert r["sequence_revisits"] == pytest.approx(items * 0.80 / 106_557_614)
 
 
-def test_a_small_structure_pool_is_revisited_orders_of_harder_than_the_sequence_pool(tmp_path: Path, capsys) -> None:
-    """The measured asymmetry at the flagship's ratio: hundreds of passes per chain, under one per sequence."""
+def test_a_tiny_structure_pool_reports_hundreds_of_passes_per_chain(tmp_path: Path, capsys) -> None:
+    """The provisional staging index's 47,746 chains, which is NOT the flagship's pool -- see the test below.
+
+    Kept because reading this figure off the provisional index and reporting it as the flagship's was a real
+    error: the sealed pool is a hundred times larger, and a ratio means nothing without the denominator it
+    divides.
+    """
     path = write(tmp_path, index_doc(uniref50=("cluster_less", 28_260_504_194)))
     assert reader.main([str(path), "--struct-batch-ratio", "0.20"]) == 0
     out = capsys.readouterr().out
     assert "each sequence is drawn     0.73 times per epoch" in out
     assert "each structure chain      406.2 times per epoch" in out
-    assert "revisited far harder" in out
+
+
+def test_the_sealed_scale_structure_pool_reports_single_digit_passes(tmp_path: Path, capsys) -> None:
+    """At the sealed pool's scale -- about 4.8M chains and 1.28G residues -- 0.20 gives a few passes per chain.
+
+    This is the case the flagship actually runs, and it is the one the removed ratio warning fired on.
+    """
+    doc = index_doc(uniref50=("cluster_less", 115_000_000_000))
+    doc.update(
+        total_sequences=500_000_000,
+        total_sequence_tokens=115_000_000_000,
+        total_structures_3d=4_800_000,
+        total_residues_3d=1_280_000_000,
+        track_a_base_residues_3d=1_280_000_000,
+    )
+    assert reader.main([str(write(tmp_path, doc)), "--struct-batch-ratio", "0.20"]) == 0
+    out = capsys.readouterr().out
+    assert "each structure chain        4.4 times per epoch" in out
+    assert "each sequence is drawn     0.17 times per epoch" in out
+    # No verdict is attached to either figure: see the module docstring on why the old ratio test was removed.
+    assert "far harder" not in out
+    assert "cannot be retuned once the run has taken its first step" in out
 
 
 def test_a_lower_structure_ratio_reports_proportionally_fewer_passes(tmp_path: Path, capsys) -> None:
-    """The capacity pilots ran 0.02, which is a tenth of the draws per chain, and is why they cannot speak to 0.20."""
+    """The capacity pilots ran 0.02, a tenth of the draws per chain, which is why they cannot speak to 0.20."""
     path = write(tmp_path, index_doc(uniref50=("cluster_less", 28_260_504_194)))
     assert reader.main([str(path), "--struct-batch-ratio", "0.02"]) == 0
     assert "each structure chain       39.6 times per epoch" in capsys.readouterr().out
