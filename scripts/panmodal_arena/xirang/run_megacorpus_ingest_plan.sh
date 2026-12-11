@@ -4,8 +4,9 @@
 #   queue      enqueue delta screens, UniRef, JGI and AFDB50 (idempotent)
 #   queue-staged     enqueue the work on outputs of heavy staging tasks once they exist (idempotent; re-run)
 #   index        build a dual-track index here; two more args: <index_dir> <tags> (provisional: "$PROVISIONAL_A,$PROVISIONAL_B")
-#   final-index  the final dual-track index over completed queue tasks plus legacy shards; two more args:
-#                <index_dir> <legacy source tags> (final: "$FINAL_LEGACY"); extra builder flags via $EXTRA_INDEX_ARGS
+#   final-index  the final dual-track index over completed queue tasks plus legacy shards; one or two more args:
+#                <index_dir> [legacy source tags, default "$FINAL_LEGACY"]; extra builder flags via $EXTRA_INDEX_ARGS;
+#                with $DRY_RUN_SHARDS_PER_GROUP=N, the same build over the first N listed shards of each name pattern
 #   stage-local      enqueue ESM Atlas slicing and MGnify chunking as heavy staging tasks
 #   stage-afdb50-confidence  enqueue the AFDB50 confidence table as a heavy staging task
 #   stage-colabfold  ColabFoldDB download (via $PROXY_URL) and extraction, then enqueue its chunking  (run detached)
@@ -125,9 +126,21 @@ final-index)  # every listed shard is fully hashed; both tracks apply pLDDT >= 7
   # predicted chains without any confidence stay in Track B only; the table gate (at least 40% of its chains matched)
   # catches a broken join (about 4%) without judging the release's own coverage (53% of AFDB50 entries)
   INDEX_DIR="${4:?index dir name}"
-  LEGACY="${5:?legacy source tags (exact or prefix*)}"
+  LEGACY="${5:-$FINAL_LEGACY}"
   mkdir -p "$ROOT/$INDEX_DIR"
   "${O[@]}" final-shard-list --output "$ROOT/$INDEX_DIR/shard_list.txt" --legacy-source-tags "$LEGACY"
+  if [ -n "${DRY_RUN_SHARDS_PER_GROUP:-}" ]; then  # keep N shards per name pattern (digits ignored): every path, minutes
+    "$PY" - "$ROOT/$INDEX_DIR/shard_list.txt" "$DRY_RUN_SHARDS_PER_GROUP" <<'PYEOF'
+import re, sys
+path, n, seen, keep = sys.argv[1], int(sys.argv[2]), {}, []
+for rel in open(path, encoding="utf-8").read().split():
+    group = re.sub(r"\d+", "#", rel)
+    seen[group] = seen.get(group, 0) + 1
+    keep += [rel] if seen[group] <= n else []
+open(path, "w", encoding="utf-8").write("".join(f"{r}\n" for r in keep))
+print(f"dry run: {len(keep)} shards in {len(seen)} name patterns")
+PYEOF
+  fi
   # shellcheck disable=SC2086  # EXTRA_INDEX_ARGS is a list of flags
   nice -n 19 ionice -c3 "$PY" -u scripts/panmodal_arena/build_dual_track_index.py --megacorpus-root "$ROOT" \
     --output-dir "$ROOT/$INDEX_DIR" --shield-dir "$SHIELD" --tracks both --require-nonempty \
