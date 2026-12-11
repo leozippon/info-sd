@@ -62,11 +62,22 @@ def check_index_document(doc: dict) -> tuple[list[str], list[str], list[str]]:
     return disagreements, lines_layer1, lines_other
 
 
+USAGE = "usage: check_index_family_declaration.py <track_*_index.json>"
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
+    if len(argv) != 2 or argv[1] in ("-h", "--help"):
         print(__doc__.strip().splitlines()[0], file=sys.stderr)
+        print(USAGE, file=sys.stderr)
+        return 0 if len(argv) == 2 and argv[1] in ("-h", "--help") else 2
+    path = Path(argv[1])
+    # This runs against a path typed by hand at the seal, so say which path is missing rather than raising a
+    # traceback that buries it.
+    if not path.is_file():
+        print(f"no such index document: {path}", file=sys.stderr)
+        print(USAGE, file=sys.stderr)
         return 2
-    doc = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
+    doc = json.loads(path.read_text(encoding="utf-8"))
     disagreements, lines_layer1, lines_other = check_index_document(doc)
     print("sources whose stored family ids the rule reads as absent:")
     print("\n".join(lines_other) or "  (none)")

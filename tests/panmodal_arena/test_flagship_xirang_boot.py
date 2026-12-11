@@ -241,6 +241,16 @@ def test_ingest_sidecar_asks_for_fewer_workers_on_the_node_that_holds_the_checkp
     assert boot_flagship.ingest_sidecar_args({}, 3) == ("20", "16-95")  # eight GPUs per node by default
 
 
+def test_the_family_declaration_check_names_a_missing_path_instead_of_raising() -> None:
+    """It is run against a hand-typed path at the seal, where a traceback buries which path was wrong."""
+    assert decl_check.main(["check_index_family_declaration.py", "/nonexistent/track_a_index.json"]) == 2
+
+
+def test_the_family_declaration_check_answers_help_rather_than_reading_it_as_a_filename() -> None:
+    assert decl_check.main(["check_index_family_declaration.py", "--help"]) == 0
+    assert decl_check.main(["check_index_family_declaration.py"]) == 2
+
+
 def test_the_family_declaration_check_finds_before_boot_what_the_dataset_would_refuse() -> None:
     # The dataset refuses a disagreeing index minutes into a boot; this is the same comparison on the document alone
     doc = {

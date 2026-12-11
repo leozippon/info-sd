@@ -1,6 +1,6 @@
 # Conventions for Analysis Modules
 
-Rules for the analysis modules under `src/infosd/prospective_validation/` and the receipts they write, and, in the last rule, for the builders whose labels those analyses count. They exist because an analysis receipt outlives the conversation that produced it, and is usually read by someone who was not there.
+Rules for the analysis modules under `src/infosd/prospective_validation/` and the receipts they write, for any other module that measures a quantity and reports it, and, in one rule, for the builders whose labels those analyses count. They exist because an analysis receipt outlives the conversation that produced it, and is usually read by someone who was not there.
 
 ## A conclusion that forecloses a cheaper alternative goes in a named constant with a test
 
@@ -65,6 +65,26 @@ A reading that compares candidate explanations must report how far the measureme
 The rule is one line of output and it costs nothing: beside the verdict, the value and its distance to every candidate, and beside a difference, the spread of the runs it was taken over. Three readings in this sweep needed it, which is why it is here rather than in one module.
 
 A comparative verdict is also not a measurement. Where a reading says which candidate is nearer, it should say plainly when the measurement is outside all of them, because that is the case where the question as posed has no answer and continuing to report a winner is misleading.
+
+## Measure a quantity in the condition you will use it in
+
+A number carries the conditions it was measured under. Quote it in different conditions and it becomes an assertion about them, usually a wrong one, and nothing in the number says so. Before a measurement is used as a threshold, a floor, a yardstick or a slope, state the regime it spans and the regime it will be applied in, and if they differ, say so or measure again.
+
+This is the failure that recurs most, and it recurs because every instance looks like diligence. The measurement is real, the arithmetic is right, and the standard error is small.
+
+Four instances from one night, all on the flagship's launch. A capacity comparison between model sizes was fitted over a window of realized tokens that lay entirely inside the learning-rate warmup, where every size follows the same schedule by construction: the fit returned the sizes indistinguishable, with convincing standard errors, and the null had been imposed by the window rather than found in the data — restricted to the constant-rate plateau the same quantity separated monotonically at seven standard errors. The noise scale that comparison was judged against came from a replicate with two readouts taken at a quarter of the final learning rate, and was applied to differences measured at six to twelve times the tokens and at the full rate. A step-time alert threshold was set from tens of steps and would have fired four times an hour for a fourteen-day run, because the question it keyed on — how large do excursions get — is the one a short sample cannot answer. And a calibration floor measured below a capacity knee was quoted as the healthy range for runs whose position relative to that knee was the open question.
+
+The remedy that transfers is not a wider margin. It is to key the quantity on something the measuring condition cannot distort: a sustained shift in a median rather than a single excursion, a slope fitted where the schedule is constant rather than across a ramp, a scatter taken along the trajectory being compared rather than from a different one. When the right condition is unavailable, report the quantity with its condition attached and the limitation stated, rather than the quantity alone. An unmeasured noise scale, named as unmeasured, is more useful than a measured one from the wrong regime, because the first invites the measurement and the second forecloses it.
+
+A corollary worth stating separately, because it is easy to miss while doing everything else right: an artifact that tests a fix must have been built after the fix. Verifying against whatever artifact happens to be running is attractive precisely because it is already there, and it predates the change.
+
+## Two observations that share a failure path are one observation
+
+Before treating two findings as corroborating, check whether a single cause would produce both. If it would, they are one finding with two names, and reporting them together overstates the evidence by exactly the amount that matters.
+
+Two forms of this appeared in one night. A milestone evaluation's request file was missing, and so was the log the evaluation would have written; the second absence was read as confirming the first, when both files lay under the same directory whose writes were blocked — so the second observation carried no information the first had not already given. And a capacity conclusion was supported by a loss and by a reusable gain measured at the same checkpoints, which look like two instruments until one notices the identity relating them: `delta_h_shared_cal + delta_h_family == log2(20) - L_H_cal`, so the two differ only by the calibration error and agreeing was arithmetic rather than evidence.
+
+Where an identity relates two reported quantities, state it where they are reported, and report one of them. Where two observations share a path that could fail, say which path, and look for a third that does not use it.
 
 ## Commit explicit paths, never the index
 
