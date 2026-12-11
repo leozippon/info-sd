@@ -1560,12 +1560,14 @@ def _source_tag_selection(
 
 
 class _ShardListing:
-    """Restricts discovered shard directories to an explicit list of `rel_path`s, all of which must exist."""
+    """Restricts discovered shard directories to an explicit list of `rel_path`s, all of which must exist; listed
+    shards under `other_track_dirs` (top-level directories only the other track reads) are that track's to check."""
 
-    def __init__(self, root: Path, rel_paths: Sequence[str] | None) -> None:
-        self.root, self.wanted, self.found = root, None if rel_paths is None else set(rel_paths), set()
-        if rel_paths is not None and len(self.wanted or ()) != len(rel_paths):
+    def __init__(self, root: Path, rel_paths: Sequence[str] | None, other_track_dirs: Sequence[str] = ()) -> None:
+        if rel_paths is not None and len(set(rel_paths)) != len(rel_paths):
             raise ValueError("shard_rel_paths names a shard more than once")
+        self.root, self.found = root, set()
+        self.wanted = None if rel_paths is None else {r for r in rel_paths if Path(r).parts[0] not in other_track_dirs}
 
     def __call__(self, dirs: Sequence[Path]) -> list[Path]:
         if self.wanted is None:
@@ -1684,7 +1686,7 @@ def build_track_a_zero_leakage_index(
     root = Path(megacorpus_root).resolve()
     if _path_looks_like_open_complement(root):
         raise RuntimeError(f"Track A megacorpus_root cannot be an open-complement directory: {root}")
-    listed = _ShardListing(root, shard_rel_paths)
+    listed = _ShardListing(root, shard_rel_paths, (SEQ_COMPLEMENT_DIRNAME, STRUCT3D_COMPLEMENT_DIRNAME))
 
     conf_table = (
         StructureConfidenceTable.load(confidence_table, confidence_table_source_tags)

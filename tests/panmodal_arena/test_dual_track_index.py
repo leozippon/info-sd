@@ -1525,6 +1525,8 @@ def test_select_shards_view_trains_from_staged_training_files_only(tmp_path: Pat
     sub = build_track_a_zero_leakage_index(root, verify_binary_sha256=False, shard_rel_paths=listed)
     assert sorted(e["rel_path"] for e in sub["seq_shards"] + sub["struct3d_shards"]) == sorted(listed)
     assert sub["total_sequences"] == 2  # seqs[0] is no longer shadowed by "ann"
+    both_tracks = [*listed, "seq_open_complement_shards/comp", "struct3d_open_complement_shards/comp3d"]
+    assert build_track_a_zero_leakage_index(root, verify_binary_sha256=False, shard_rel_paths=both_tracks) == sub
     with pytest.raises(RuntimeError, match="listed shards are not in the corpus"):
         build_track_a_zero_leakage_index(root, verify_binary_sha256=False, shard_rel_paths=[*listed, "seq_shards/x"])
 
