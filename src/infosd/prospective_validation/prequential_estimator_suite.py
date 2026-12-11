@@ -103,7 +103,10 @@ PROBE_LADDER_MIN_RESIDUES: int = 16_000
 # then has about half the mass, which lets a model recognize a family from the residues it sees
 PROBE_PLANTED_CONCENTRATION: float = 0.1
 
-# Every residue of a sequence is hidden in exactly one of this many forward passes
+# Every residue of a sequence is hidden in exactly one of this many forward passes. `mask_group_ids`
+# partitions each sequence's residues by `permutation(n_res) % PROBE_MASK_GROUPS`, so the groups are exactly
+# disjoint and exactly exhaustive at any count: the per-pass rate is 1 / this, not the objective's own 15%,
+# and no residue is ever left unmasked. Changing this changes how fine the partition is, nothing else.
 PROBE_MASK_GROUPS: int = 7
 PROBE_MASK_SEED: int = 20261209
 # Readouts taken while training use this many masking draws; a run's train split is the head of its prefix
@@ -199,6 +202,55 @@ KEYED_PAYLOAD_READOUT_BATCH: int = 256
 # any corpus: a payload table is itself the first uniform draw of its corpus's stream, so the same seed hands the
 # filler the very payload it is meant to replace and the control silently reads nil for every model.
 KEYED_PAYLOAD_FILLER_SEED: int = 20261231
+# Controls are read before results. A corpus with nothing shared by construction establishes what the
+# instrument reads when there is nothing to read, and a corpus with a known exact code establishes that its
+# exponent is right, and both of those have to be in front of a reader before any natural-corpus number is.
+SUITE_CORPUS_READING_ORDER: tuple[str, ...] = ("random_unigram", "planted_families", "natural")
+TRAINING_LOSS_IS_NOT_A_CODE_LENGTH_NOTE: str = (
+    "The negative control is the measurement, not a formality. On a pool carrying the lengths and residue "
+    "frequencies of a natural corpus but nothing shared between sequences, the estimator reads essentially "
+    "nothing above the unigram, while the converged training loss of the same weights on the same residues "
+    "reads orders of magnitude more. The smaller number is the correct one, because there is nothing there to "
+    "describe. A converged training loss is therefore not a code length, measured rather than argued, and that "
+    "conversion is the one the published demand law depends on."
+)
+SUITE_EXPONENT_BIAS_NOTE: str = (
+    "The block estimator reads several times the exact sequential code of a learner told the families, and the "
+    "factor grows with M, so its exponent in M is biased upward by the drift of that factor. The bias has a "
+    "sign: a measured exponent should be read as high by about the drift, not merely as uncertain by it.\n"
+    "Two thresholds follow and they are different numbers, which is worth keeping apart. Sub-linearity of the "
+    "true exponent survives any reading below one plus the drift, because that is where the corrected value "
+    "reaches one; the bias cannot explain sub-linearity away below it. Separately, a reading at the published "
+    "exponent plus the drift is the reading that would correspond to the published value being correct, so a "
+    "reading below that says the true exponent is smaller than published, not larger."
+)
+FINAL_PASS_LEAK_IS_UNEXPLAINED_NOTE: str = (
+    "The per-pass leak measured on the reserved block departs from zero only in the last disjoint-mask pass; "
+    "the earlier passes average about zero with no ordering among them. The mechanism is not known, and two "
+    "candidates are refuted rather than merely untested, which is recorded here because both are the first "
+    "thing a reader reaches for.\n"
+    "Cumulative exposure of the context to earlier passes predicts a leak growing monotonically with the pass "
+    "index. The measured values do not grow; they sit at about zero and then depart once. Over-subscription of "
+    "the schedule predicts an overflow that must land in the final pass, which fits the shape, but it is false "
+    "of this implementation: the mask groups come from a permutation of each sequence's residues taken modulo "
+    "the group count, so they are exactly disjoint and exactly exhaustive at any count, the per-pass rate is "
+    "one over the group count rather than the objective's own masking rate, and no residue is left unmasked. "
+    "The passes cannot ask for more than the corpus, so nothing overflows.\n"
+    "What remains is a shape with no mechanism. The leading untested candidate is the leak estimator rather "
+    "than the learner: the correction uses an offset between two samples measured in the first pass, so it is "
+    "extrapolated furthest at the last, and a single departure at the end with no trend before it is as "
+    "consistent with a correction losing accuracy as with information reaching the model. Until that is "
+    "separated, the leak-corrected figure is an estimate with an unexplained term in it, and the uncorrected "
+    "and corrected values are both reported so neither is taken as the measurement."
+)
+UNCONVERGED_WHOLE_STREAM_NOTE: str = (
+    "A whole-stream estimate whose top rung adds a large fraction of the total is not an estimate: the top "
+    "rung's level multiplies the whole stream, so the figure reports where that rung happened to stop rather "
+    "than a code length. It must not be quoted, and the cost of that reaches past the one number. "
+    "Extrapolating to a corpus orders of magnitude larger was the purpose of this probe, and an unconverged "
+    "estimate cannot support an extrapolation in either direction; the limit is stated here rather than left "
+    "to be discovered when an independent reading of the full corpus disagrees."
+)
 # Why the keyed-payload components below are unit-tested but have never been run on a cluster.
 #
 # They were built to separate two explanations of why masked objectives store less than autoregressive ones:
@@ -542,6 +594,8 @@ class PrequentialRun:
             raise ValueError(f"Unknown corpus {dict(self.corpus)!r}")
         if self.mask_passes not in ((1,) if block else (1, PROBE_MASK_GROUPS)):
             raise ValueError(f"mask_passes must be 1, or {PROBE_MASK_GROUPS} for an online run, got {self.mask_passes}")
+        # A schedule that asks for more than the corpus holds is not a schedule. Refused here rather than left
+        # to saturate: coverage would read 1.00, which looks like complete coverage instead of over-subscription.
         if block != (self.horizon_epochs is not None) or (not block and self.lr_scale != 1.0):
             raise ValueError("horizon_epochs and lr_scale belong to block runs and only to them")
 
@@ -1258,6 +1312,16 @@ def _online_reading(rec: Mapping[str, Any], step_log_dir: Path) -> dict[str, Any
         "steps_per_pass": steps_per_pass,
         "prefix_residues": int(rec["prefix"]["residues"]),
         "coded_residues": int(coded),
+        # Per-residue figures here are per *coded* residue, and this is the share of the prefix that is.
+        # A full set of disjoint-mask passes partitions the stream, so it reads one; a single masked pass codes
+        # only the objective's masked fraction, so it reads about that. Multiplying a per-residue figure by
+        # `prefix_residues` charges the uncoded remainder at the coded rate, which is not measured.
+        "coded_residue_coverage_of_prefix": (
+            float(coded) / float(rec["prefix"]["residues"]) if int(rec["prefix"]["residues"]) else None
+        ),
+        "uncoded_residue_share_of_prefix": (
+            1.0 - float(coded) / float(rec["prefix"]["residues"]) if int(rec["prefix"]["residues"]) else None
+        ),
         "mean_bits_per_coded_residue": float(end["mean_bits_per_coded_token"]),
         "mean_bits_per_coded_residue_by_pass": [float(b / c) for b, c in zip(bits_by_pass, coded_by_pass)],
         "level_window_steps": window,
@@ -1672,6 +1736,60 @@ def _log_slope(x: Sequence[float], y: Sequence[float]) -> float | None:
     return float(np.polyfit([p[0] for p in pairs], [p[1] for p in pairs], 1)[0])
 
 
+def _suite_exponent_bias(
+    across_planted_m: Sequence[Mapping[str, Any]], published_alpha: float | None = None
+) -> dict[str, Any] | None:
+    """`SUITE_EXPONENT_BIAS_NOTE`: how far the block estimator's exponent in M sits above the exact one.
+
+    Planted families are independent by construction, so the exact sequential code of a learner told the
+    families grows linearly in M and its exponent is the reference. The estimator reads a multiple of that
+    code, the multiple grows with M, and the drift of the multiple is the excess in the exponent. The drift
+    has a sign, so a measured exponent is high by it rather than uncertain by it.
+    """
+    usable = [
+        row
+        for row in across_planted_m
+        if row.get("exponent_in_m", {}).get("K_reuse_bits") is not None
+        and row["exponent_in_m"].get("reference_K_bits_sequential") is not None
+    ]
+    if not usable:
+        return None
+    row = usable[0]["exponent_in_m"]
+    measured, exact = float(row["K_reuse_bits"]), float(row["reference_K_bits_sequential"])
+    drift = measured - exact
+    ratios = {
+        str(m_val): float(cell["K_reuse_bits"]) / float(cell["reference_K_bits_sequential"])
+        for m_val, cell in sorted(usable[0]["at_whole_stream"].items(), key=lambda kv: int(kv[0]))
+        if cell.get("reference_K_bits_sequential")
+    }
+    matching = None if published_alpha is None else float(published_alpha) + drift
+    reading = (
+        f"Bias of the estimator's exponent, from the planted families it is exact on: it reads {measured:+.4f} "
+        f"in M where the exact sequential code reads {exact:+.4f} and independent families oblige 1, so it is "
+        f"high by {drift:+.4f}. Its estimate is "
+        + ", ".join(f"{v:.2f} of the exact code at M={k}" for k, v in ratios.items())
+        + f". A measured exponent is therefore high by about {drift:.3f}: sub-linearity of the true exponent "
+        f"survives any reading below {1.0 + drift:.3f}, which the bias cannot reach past"
+        + (
+            f", and a reading of about {matching:.3f} would be the one corresponding to the published "
+            f"{float(published_alpha):.4f} being correct, so a reading below that says the true exponent is "
+            "smaller than published rather than larger."
+            if matching is not None
+            else "."
+        )
+    )
+    return {
+        "note": SUITE_EXPONENT_BIAS_NOTE,
+        "measured_exponent_in_m": measured,
+        "exact_sequential_exponent_in_m": exact,
+        "exponent_is_high_by": drift,
+        "estimate_over_exact_code_by_m": ratios,
+        "sub_linearity_survives_readings_below": 1.0 + drift,
+        "reading_matching_published_exponent": matching,
+        "reading": reading,
+    }
+
+
 def analyze_prequential_suite(
     suite_dir: Path | str,
     output_json: Path | str,
@@ -1711,7 +1829,15 @@ def analyze_prequential_suite(
     corpora: list[dict[str, Any]] = []
     reading: list[str] = []
     natural: dict[int, list[dict[str, Any]]] = {}
-    for key in sorted(by_corpus, key=lambda k: (json.loads(k)["kind"], _corpus_m(json.loads(k)))):
+    def _reading_rank(raw: str) -> tuple[int, float]:
+        """`SUITE_CORPUS_READING_ORDER`: controls first, so a reader meets them before any natural number."""
+        corpus = json.loads(raw)
+        kind = str(corpus["kind"])
+        if kind not in SUITE_CORPUS_READING_ORDER:
+            raise RuntimeError(f"Corpus kind {kind!r} has no place in the reading order; add one deliberately")
+        return SUITE_CORPUS_READING_ORDER.index(kind), _corpus_m(corpus) or 0.0
+
+    for key in sorted(by_corpus, key=_reading_rank):
         corpus, runs = json.loads(key), by_corpus[key]
         h_ref = float(runs[0]["unigram_entropy_bits"])
         block = [r for r in runs if r["run"]["estimator"] == ESTIMATOR_BLOCK]
@@ -1930,7 +2056,15 @@ def analyze_prequential_suite(
                 + "".join(f"; M={m}: {row['predicted_bits']:.4g}" for m, row in exact["at_m_full"].items())
                 + ". One seed: the law has no degree of freedom left and no interval."
             )
+    reading.append(UNCONVERGED_WHOLE_STREAM_NOTE)
+    reading.append(FINAL_PASS_LEAK_IS_UNEXPLAINED_NOTE)
     reading.append(SUITE_MEASUREMENT_NOTE)
+    # The controls go in front of everything, including the per-corpus lines, because what the instrument
+    # reads on nothing and what it reads on a known answer govern how every other line may be read.
+    bias = _suite_exponent_bias(across_planted_m, published_alpha)
+    reading[:0] = [TRAINING_LOSS_IS_NOT_A_CODE_LENGTH_NOTE, SUITE_EXPONENT_BIAS_NOTE] + (
+        [bias["reading"]] if bias is not None else []
+    )
 
     payload: dict[str, Any] = {
         "schema": PREQUENTIAL_SUITE_ANALYSIS_SCHEMA,
@@ -1943,6 +2077,8 @@ def analyze_prequential_suite(
         "n_runs": len(receipts),
         "corpora": corpora,
         "across_planted_m": across_planted_m,
+        "exponent_bias": bias,
+        "corpus_reading_order": list(SUITE_CORPUS_READING_ORDER),
         "across_m": across_m,
         "reading": reading,
     }

@@ -819,3 +819,34 @@ def test_keyed_payload_readout_codes_the_payload_under_every_order_each_objectiv
             objective="mlm_15",
             device=device,
         )
+
+
+def test_the_final_pass_leak_records_both_refuted_mechanisms(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The leak's shape has no mechanism, and the two obvious ones are refuted, not untested.
+
+    One is refuted by the measurement (cumulative exposure predicts a monotone trend and there is none) and one
+    by the sampler (the mask groups are a permutation modulo the group count, so they partition exactly and
+    cannot over-subscribe, whatever the group count). Both clauses are load-bearing: each forecloses a cheap
+    explanation that would otherwise be reached for, and the second also forecloses a cheap *fix*, since the
+    schedule it would correct is not defective. The note must not claim a mechanism it does not have.
+    """
+    note = suite.FINAL_PASS_LEAK_IS_UNEXPLAINED_NOTE
+    assert "The mechanism is not known" in note
+    assert "do not grow" in note
+    assert "exactly disjoint and exactly exhaustive at any count" in note
+    assert "nothing overflows" in note
+    assert "a shape with no mechanism" in note
+
+    # The sampler's own behaviour, which is what makes the second refutation a fact about this code, at the
+    # shipped count and at others: exhaustiveness is structural in the modulo, not a coincidence of seven
+    n_res, padded = 101, 128
+    for groups in (2, suite.PROBE_MASK_GROUPS, 11):
+        monkeypatch.setattr(suite, "PROBE_MASK_GROUPS", groups)
+        ids = suite.mask_group_ids(np.array([n_res]), np.array([5]), padded)
+        assert ids.shape == (1, padded)
+        assert np.all(ids[0, n_res:] == -1), "padding belongs to no group"
+        coded = ids[0, :n_res]
+        assert set(coded.tolist()) == set(range(groups)), "every group is used"
+        sizes = np.bincount(coded, minlength=groups)
+        assert int(sizes.sum()) == n_res, "the groups are exhaustive, so a full set of passes codes every residue"
+        assert int(sizes.max() - sizes.min()) <= 1, "and equal up to one residue, so the per-pass rate is 1/groups"
