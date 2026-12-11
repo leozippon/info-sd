@@ -49,6 +49,19 @@ from scripts.panmodal_arena.xirang import launch_flagship_job as xirang  # noqa:
 
 LISTING_TAG = "INFOSD_REQ"
 UPLOADS_TAG = "INFOSD_UPLOADS"
+SEALED_TAG = "INFOSD_SEALED"
+# The trainer's own name for a sealed milestone checkpoint (`boot_flagship.py` uses the same glob to retain them)
+MILESTONE_CKPT_GLOB = "ckpt_tok_*.pt"
+# How long a sealed milestone may sit without its evaluation request before that is treated as a fault. Set from
+# the measured latency of the thing being waited on, not from the polling interval. The case that matters is the
+# epoch boundary, which is both where every request is produced and where the hub is most contended: the uploader
+# must clear `checkpoints/` first, which holds the rolling and the newly sealed checkpoint — about 68 GB, roughly
+# 30 minutes at the 37.7 MB/s measured while three pilots shared the hub — before it reaches `milestones/`.
+# Doubling for boundary contention and allowing margin gives three hours, against an epoch of about 26 hours, so a
+# genuine failure is still caught long before the next milestone. The smoke test's 53-minute seal-to-storage figure
+# is not the basis: its uploader was starved by a save interval shorter than its upload, a regime the flagship is
+# not in. Correct this from the first real milestone's measured wait rather than from false alarms.
+UNEVALUATED_MILESTONE_GRACE_SEC = 3 * 3600
 EVAL_SUBDIR = "milestone_evals"
 SUMMARY_FILENAME = "milestone_summary.json"
 JOB_PREFIX = "infosd-mseval-"
@@ -105,11 +118,19 @@ def _b64_or_dash(path_expr: str) -> str:
 
 
 def listing_script(run_root: str) -> str:
-    """Remote shell printing the uploads log and, per marker: tag, name, marker, sidecar digest, summary (base64)."""
+    """Remote shell printing the uploads log, every sealed milestone checkpoint, and one line per request marker.
+
+    The sealed-checkpoint lines exist so the watcher can see a milestone that produced *no* request. The trainer
+    launches the request-writing command without examining its exit status, so a failure there is silent, and an
+    absent request is not an event anything else can notice.
+    """
     root = shlex.quote(run_root.rstrip("/"))
     uploads_b64, summary_b64 = _b64_or_dash(f"{root}/logs/milestone_uploads.jsonl"), _b64_or_dash('"$s"')
     return (
         f"echo {UPLOADS_TAG} \"$({uploads_b64})\"; "
+        f"for c in {root}/checkpoints/*/{MILESTONE_CKPT_GLOB}; do [ -f \"$c\" ] || continue; "
+        "t=$(basename \"$(dirname \"$c\")\"); n=$(basename \"$c\" .pt); "
+        f"echo {SEALED_TAG} \"${{t}}_${{n}}\"; done; "
         f"for m in {root}/milestones/*.eval_request.json; do [ -f \"$m\" ] || continue; "
         "rel=$(sed -n 's/.*\"checkpoint_relpath\": *\"\\([^\"]*\\)\".*/\\1/p' \"$m\" | head -n1); "
         "n=$(basename \"$m\" .eval_request.json); "
@@ -124,11 +145,15 @@ def _decode_json(b64: str) -> object:
     return json.loads(base64.b64decode(b64).decode("utf-8"))
 
 
-def parse_listing(text: str) -> tuple[list[Request], list[str]]:
-    """Parse `listing_script` output into requests and per-marker errors; fail when the listing is truncated."""
+def parse_listing(text: str) -> tuple[list[Request], set[str], list[str]]:
+    """Parse `listing_script` output into requests, sealed milestone names and per-marker errors.
+
+    Fails when the listing is truncated, so a short read cannot be mistaken for a run with no milestones.
+    """
     lines = [ln.strip() for ln in text.splitlines()]
     if f"{LISTING_TAG}_END" not in lines:
         raise ClusterError("request listing is truncated")
+    sealed = {parts[1] for parts in (ln.split() for ln in lines) if len(parts) == 2 and parts[0] == SEALED_TAG}
     verified: set[tuple[str, str]] = set()
     for line in lines:
         parts = line.split()
@@ -153,7 +178,7 @@ def parse_listing(text: str) -> tuple[list[Request], list[str]]:
         sha = digest if SHA256_RE.fullmatch(digest) else None
         ckpt_name = PurePosixPath(doc["checkpoint_relpath"]).name
         requests.append(Request(doc, name, sha, sha is not None and (ckpt_name, sha) in verified, summary))
-    return requests, errors
+    return requests, sealed, errors
 
 
 def job_base_name(doc: dict) -> str:
@@ -216,6 +241,22 @@ class XirangJobs:
                               description="InfoSD flagship milestone evaluation")
 
 
+def overdue_gaps(
+    current: set[str], first_seen: dict[str, float], now: float
+) -> tuple[list[tuple[str, float]], dict[str, float]]:
+    """Sealed milestones whose request is overdue, with each one's elapsed wait, and the carried-forward map.
+
+    A milestone checkpoint always reaches shared storage before its own request: the uploader walks the output root
+    in sorted order, so `checkpoints/` precedes `milestones/`. A gap is therefore the normal state for as long as
+    the uploader needs, and only a gap outliving that is a fault. The wait is measured from when the checkpoint was
+    first *seen* on storage, which is the point from which its request is genuinely next in line, rather than from
+    the seal — whose time a missing request cannot tell us.
+    """
+    seen = {name: first_seen.get(name, now) for name in current}
+    overdue = sorted((n, now - t) for n, t in seen.items() if now - t >= UNEVALUATED_MILESTONE_GRACE_SEC)
+    return overdue, seen
+
+
 def training_commit(summary: dict) -> str | None:
     """The commit a milestone's checkpoint was trained by, or None when its run resolved none."""
     commit = (summary.get("checkpoint") or {}).get("training_git_commit")
@@ -257,6 +298,10 @@ class Watcher:
         self.args, self.dev, self.jobs = args, dev, jobs
         self.key_stems = {s for s in (args.key_stems or "").split(",") if s}
         self.noted: set[str] = set()
+        # When each sealed milestone without a request was first seen, so the wait can be measured against
+        # `UNEVALUATED_MILESTONE_GRACE_SEC` rather than against the polling interval, which is a property of this
+        # watcher and not of the latency being waited on.
+        self.unevaluated_first_seen: dict[str, float] = {}
 
     def log(self, message: str) -> None:
         line = f"[{time.strftime('%Y-%m-%dT%H:%M:%S')}] {message}"
@@ -303,13 +348,22 @@ class Watcher:
         """One discovery / job-creation / receipt-staging pass; returns False when any step hit an error."""
         run_root = f"{xirang.STORAGE_ROOT}/{self.args.run_dir}"
         try:
-            requests, errors = parse_listing(self.dev.ssh(listing_script(run_root)))
+            requests, sealed, errors = parse_listing(self.dev.ssh(listing_script(run_root)))
             jobs = self.jobs.list_jobs()
         except (ClusterError, RuntimeError) as err:
             self.log(f"ERROR listing: {err}")
             return False
         for err in errors:
             self.note_once(f"ALERT malformed marker {err}")
+        unevaluated = sealed - {r.eval_dirname for r in requests}
+        overdue, self.unevaluated_first_seen = overdue_gaps(unevaluated, self.unevaluated_first_seen, time.time())
+        for name, waited in overdue:
+            self.note_once(
+                f"ALERT {name}: a sealed milestone checkpoint has had no evaluation request for "
+                f"{waited / 3600:.1f} h, so nothing will evaluate it. The trainer launches the request command "
+                "without examining its exit status, so a failure there is silent; the command writes a log beside "
+                "the milestone"
+            )
         active = [j for j in jobs if str(j["name"]).startswith(JOB_PREFIX) and j["state"] in xirang.ACTIVE_STATES]
         ok = True
         for req in sorted(requests, key=lambda r: r.doc["global_step"]):
