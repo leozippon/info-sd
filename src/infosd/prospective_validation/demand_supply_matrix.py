@@ -6283,7 +6283,7 @@ def load_random_supply_records(calibration_dirs: Sequence[Path | str]) -> dict[s
                     }
                 found[complete][cid] = {**rec, "source": path.name, "complete": complete}
         if sum(len(v) for v in found.values()) == before:
-            raise FileNotFoundError(f"No random-supply record, finished or running, in {root}")
+            raise RuntimeError(f"No random-supply record, finished or running, in {root}: nothing has been written there yet")
     return {**found[False], **found[True]}
 
 
@@ -6817,14 +6817,17 @@ def _require_receipt_paths(directory: Path | str, pattern: str, what: str) -> li
     A directory that is missing, is not a directory, or holds nothing matching is an error and never an
     empty contribution. Analyses here take their input directories one at a time and check only that the
     receipts found in total are not empty, so a mistyped path among several would otherwise reduce the
-    sample in silence and the reading would be computed from whatever happened to be there.
+    sample in silence and the reading would be computed from whatever happened to be there. The two cases
+    call for different actions and raise different errors: a path that is not a directory is a mistake in
+    the command (`NotADirectoryError`); a directory holding no matching receipt is a state, nothing written
+    there yet (`RuntimeError`).
     """
     root = Path(directory).resolve()
     if not root.is_dir():
         raise NotADirectoryError(f"No directory of {what}s at {root}")
     paths = sorted(root.glob(pattern))
     if not paths:
-        raise FileNotFoundError(f"No {what} matching {pattern} in {root}")
+        raise RuntimeError(f"No {what} matching {pattern} in {root}: nothing has been written there yet")
     return paths
 
 

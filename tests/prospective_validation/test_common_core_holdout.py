@@ -344,5 +344,13 @@ def test_common_core_analysis_separates_a_capacity_shift_from_a_constant_offset(
     # Inconsistent inputs are errors: one run scored twice, or nothing to analyze
     with pytest.raises(RuntimeError, match="More than one common-core receipt"):
         analyze_common_core_holdout([receipts, receipts], tmp_path / "twice.json")
+    outside = tmp_path / "outside_design"  # receipts, but none of a registered run
+    _write_core_receipt(outside, excluded["run_id"], *excluded["cell"], 0.9)
     with pytest.raises(RuntimeError, match="No common-core receipts of the registered design"):
+        analyze_common_core_holdout([outside], tmp_path / "none.json")
+    # A directory that holds nothing yet is a state; a path that is no directory is a mistake in the command
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(RuntimeError, match="nothing has been written there yet"):
         analyze_common_core_holdout([tmp_path / "empty"], tmp_path / "none.json")
+    with pytest.raises(NotADirectoryError):
+        analyze_common_core_holdout([tmp_path / "missing"], tmp_path / "none.json")
