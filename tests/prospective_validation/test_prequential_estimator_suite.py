@@ -424,10 +424,30 @@ def test_suite_runs_code_unseen_sequences_and_the_block_estimate_ignores_memoriz
     by_hand = sizes[0] * pool["reference_level_bits_per_residue"] + sum((sizes[k + 1] - sizes[k]) * levels[k] for k in range(2)) - sizes[2] * levels[2]
     assert top["K_reuse_bits_left_sum"] == pytest.approx(by_hand, rel=1e-9, abs=1e-6)
     families = next(c for c in analysis["corpora"] if c["corpus"]["kind"] == CORPUS_PLANTED_FAMILIES)
-    assert families["block"]["best_calibrated"] is None and "reference_learner" not in families
+    assert families["block"]["best_calibrated"] is None
+    reference = families["reference_learner"]
+    assert reference["rungs"] == [] and reference["local_slopes_by_series"] == []
+    paired = {run["run_id"]: run for run in reference["online_runs"]}
+    assert len(paired) == 2
+    # Both runs read the whole stream, so both are judged against the same exact code
+    assert {run["prefix_sequences"] for run in paired.values()} == {n_seq}
+    assert len({run["exact_K_bits_sequential"] for run in paired.values()}) == 1
     one, seven = families["online"]
     assert (one["n_passes"], seven["n_passes"]) == (1, PROBE_MASK_GROUPS) and "leak" not in one
     assert seven["coded_residues"] == n_res and len(seven["mean_bits_per_coded_residue_by_pass"]) == PROBE_MASK_GROUPS
+    assert (one["prefix_sequences"], seven["prefix_sequences"]) == (n_seq, n_seq)
+    for run in (one, seven):
+        exact = paired[run["run_id"]]
+        assert exact["exact_K_bits_sequential"] > 0.0 and exact["parameter_count_value_bits"] > 0.0
+        assert exact["coded_residues"] == run["coded_residues"]
+        assert exact["K_hat_bits_on_coded_residues"]["above_reserved_level"] == pytest.approx(
+            run["K_hat_bits_per_coded_residue"]["above_reserved_level"] * run["coded_residues"]
+        )
+        assert exact["fraction_of_exact_code"]["above_reserved_level"] == pytest.approx(
+            exact["K_hat_bits_on_coded_residues"]["above_reserved_level"] / exact["exact_K_bits_sequential"]
+        )
+    assert paired[seven["run_id"]]["coded_residue_coverage_of_prefix"] == pytest.approx(1.0)
+    assert paired[one["run_id"]]["coded_residue_coverage_of_prefix"] < 0.5
     leak = seven["leak"]
     assert leak["bits_per_residue_by_pass"][0] == pytest.approx(0.0, abs=1e-9) and len(leak["bits_per_residue_by_pass"]) == PROBE_MASK_GROUPS
     assert len(leak["along_passes"]) == PROBE_MASK_GROUPS * 4
@@ -613,10 +633,11 @@ def test_planted_code_is_exact_and_planted_ladders_are_read_against_it(tmp_path:
         corpus = {**PLANTED, "m_superfamilies": m_val, "sequences_per_family": 128, "reserved_sequences": 8192, "concentration": 0.1}
         stream = load_probe_corpus(corpus, None).stream
         rungs = probe_ladder(stream.total_tokens, 384)
-        reference = suite._planted_reference(corpus, [n // 24 for n in rungs])
+        curve = suite._planted_exact_curve(corpus, [n // 24 for n in rungs])
         # The sampled corpus agrees with the closed form at the whole stream, where every family has about 128 sequences
-        assert reference["rungs"][-1]["K_bits_sequential"] == pytest.approx(m_val * 24 * exact, rel=0.1)
-        for n, row in zip(rungs, reference["rungs"]):
+        assert curve["rows"][-1]["K_bits_sequential"] == pytest.approx(m_val * 24 * exact, rel=0.1)
+        assert [row["prefix_sequences"] for row in curve["rows"]] == [n // 24 for n in rungs]
+        for n, row in zip(rungs, curve["rows"]):
             run = PrequentialRun(ESTIMATOR_BLOCK, corpus, _spec(f"block_m{m_val}_n{n}", m_val), None if n == rungs[-1] else n, horizon_epochs=4)
             _write_block_receipt(
                 out, run, residues=n, sequences=n // 24, stream=stream.total_tokens, h_ref=suite._unigram_entropy_bits(stream),
@@ -634,7 +655,63 @@ def test_planted_code_is_exact_and_planted_ladders_are_read_against_it(tmp_path:
     assert against_m["exponent_in_m"]["K_reuse_bits"] == pytest.approx(against_m["exponent_in_m"]["reference_K_bits"])
     assert against_m["exponent_in_m"]["reference_K_bits_sequential"] == pytest.approx(1.0, abs=0.1) and against_m["exponent_in_m"]["parameter_count_value_bits"] == pytest.approx(1.0)
     assert any(line.startswith("Planted families at 128 sequences each") for line in analysis["reading"])
-    assert any("of the exact code and" in line for line in analysis["reading"])
+    assert any("is not the reference for it" in line for line in analysis["reading"])
+
+
+def test_an_estimator_series_is_read_against_the_exact_code_at_its_own_prefixes() -> None:
+    """Every series that reaches more than one prefix is given its slope in log2 depth beside the exact code's
+    between the same two prefixes, with the parameters per position each slope implies. A series that returns the
+    exact code tracks it exactly, and a fixed share of it tracks a fixed share. The exact code's own slope implies
+    far fewer parameters than were planted, which is why it, and not the planted count, is the reference."""
+    corpus = {**PLANTED, "m_superfamilies": 8, "sequences_per_family": 128, "reserved_sequences": 2048, "concentration": 0.1}
+    length, m_val = int(corpus["length"]), int(corpus["m_superfamilies"])
+    prefixes = [128, 512, 1024]
+    curve = suite._planted_exact_curve(corpus, prefixes)
+    exact = {int(row["prefix_sequences"]): float(row["K_bits_sequential"]) for row in curve["rows"]}
+    assert [row["sequences_per_family"] for row in curve["rows"]] == [16.0, 64.0, 128.0]
+
+    def reading(prefix: int, bits: float, *, passes: int = 1) -> dict[str, Any]:
+        coded = prefix * length
+        return {
+            "run_id": f"online_n{prefix}_p{passes}",
+            "n_passes": passes,
+            "scale_id": "27k",
+            "global_batch_sequences": 8,
+            "seed": SEED,
+            "prefix_sequences": prefix,
+            "coded_residues": coded,
+            "coded_residue_coverage_of_prefix": 1.0,
+            "K_hat_bits_per_coded_residue": {"above_reserved_level": bits / coded},
+        }
+
+    runs = [reading(n, exact[n]) for n in prefixes] + [reading(n, 0.4 * exact[n], passes=7) for n in prefixes]
+    reference = suite._planted_reference(corpus, None, runs)
+    assert reference["rungs"] == [] and reference["slope_reference_note"] == suite.PLANTED_SLOPE_REFERENCE_NOTE
+    by_id = {run["run_id"]: run for run in reference["online_runs"]}
+    assert len(by_id) == 6
+    for n in prefixes:
+        assert by_id[f"online_n{n}_p1"]["fraction_of_exact_code"]["above_reserved_level"] == pytest.approx(1.0)
+        assert by_id[f"online_n{n}_p7"]["fraction_of_exact_code"]["above_reserved_level"] == pytest.approx(0.4)
+
+    series = {group["label"]: group for group in reference["local_slopes_by_series"]}
+    assert len(series) == 2
+    for label, group in series.items():
+        share = 1.0 if "1 pass" in label else 0.4
+        assert [pair["from_prefix_sequences"] for pair in group["slopes"]] == prefixes[:-1]
+        assert [pair["to_prefix_sequences"] for pair in group["slopes"]] == prefixes[1:]
+        for pair in group["slopes"]:
+            assert pair["slope_fraction_of_exact"] == pytest.approx(share)
+            assert pair["implied_parameters_per_position"] == pytest.approx(share * pair["exact_implied_parameters_per_position"])
+            # Parameters per position implied by a slope: 2 dK / dlog2 n, over the M L positions it is spread across
+            assert pair["exact_implied_parameters_per_position"] == pytest.approx(
+                2.0 * pair["exact_bits_per_log2_depth"] / (m_val * length)
+            )
+            assert 0.0 < pair["exact_implied_parameters_per_position"] < 0.75 * (suite.VOCAB_AA - 1)
+
+    # One prefix is not a slope, and a series cannot slope between a prefix and itself
+    assert suite._planted_reference(corpus, None, [reading(512, exact[512])])["local_slopes_by_series"] == []
+    with pytest.raises(RuntimeError, match="repeats or reverses"):
+        suite._slope_pairs([(128, 1.0), (128, 2.0)], exact, float(m_val * length))
 
 
 def test_keyed_payload_content_is_exact_and_its_reachability_differs_by_objective() -> None:

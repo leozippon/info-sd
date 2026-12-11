@@ -230,6 +230,15 @@ SUITE_EXPONENT_BIAS_NOTE: str = (
     "exponent plus the drift is the reading that would correspond to the published value being correct, so a "
     "reading below that says the true exponent is smaller than published, not larger."
 )
+PLANTED_SLOPE_REFERENCE_NOTE: str = (
+    "An estimator's slope in log2 depth is judged against the exact code's own local slope between the same two "
+    "prefixes, reported beside it, and never against the planted `VOCAB_AA - 1` parameters per position. At the "
+    "sparsity these corpora are planted at, the optimal code itself implies far fewer parameters than were planted, "
+    "because a sparse profile behaves as though it had fewer until depth is very large, so an estimator that "
+    "recovered the planted value would be wrong rather than right. The same caution applies to any parameter count "
+    "read off real families."
+)
+
 FINAL_PASS_LEAK_IS_UNEXPLAINED_NOTE: str = (
     "The per-pass leak measured on the reserved block departs from zero only in the last disjoint-mask pass; "
     "the earlier passes average about zero with no ordering among them. The mechanism is not known, and two "
@@ -1467,8 +1476,10 @@ def _online_reading(rec: Mapping[str, Any], step_log_dir: Path) -> dict[str, Any
         "scale_id": str(rec["scale_id"]),
         "n_passes": n_passes,
         "global_batch_sequences": int(rec["learner"]["global_batch_sequences"]),
+        "seed": int(rec["seed"]),
         "steps_per_pass": steps_per_pass,
         "prefix_residues": int(rec["prefix"]["residues"]),
+        "prefix_sequences": int(rec["prefix"]["sequences"]),
         "coded_residues": int(coded),
         # Per-residue figures here are per *coded* residue, and this is the share of the prefix that is.
         # A full set of disjoint-mask passes partitions the stream, so it reads one; a single masked pass codes
@@ -1531,11 +1542,16 @@ def _online_reading(rec: Mapping[str, Any], step_log_dir: Path) -> dict[str, Any
     return out
 
 
-def _planted_reference(corpus: Mapping[str, Any], rung_sequences: Sequence[int]) -> dict[str, Any]:
+def _series_label(run: Mapping[str, Any]) -> str:
+    passes = "1 pass" if int(run["n_passes"]) == 1 else f"{int(run['n_passes'])} disjoint-mask passes"
+    return f"{ESTIMATOR_ONLINE} {run['scale_id']}, {passes}, batch {int(run['global_batch_sequences'])}, seed {int(run['seed'])}"
+
+
+def _planted_exact_curve(corpus: Mapping[str, Any], prefix_sequences: Sequence[int]) -> dict[str, Any]:
     """What a learner that is told every sequence's family and predicts with the exact posterior of its profiles
-    pays on the planted corpus: its level on the reserved block after each rung's prefix, the block estimate of
-    those levels (interpolated and as a left sum), its exact sequence-by-sequence code above them, and the
-    parameter count `(M L 19 / 2) log2(sequences per family)`."""
+    pays on the planted corpus, at every prefix any estimator coded: the level it then reaches on the reserved
+    block, and its exact sequence-by-sequence code, above that level and in full. One walk of the stream in the
+    seeded order serves every prefix, so every estimator is read against the same learner at its own prefix."""
     data = load_probe_corpus(corpus, None)
     m_val, length, alpha = int(corpus["m_superfamilies"]), int(corpus["length"]), float(corpus["concentration"])
     stream = data.stream.tokens_flat.reshape(-1, length)
@@ -1546,35 +1562,168 @@ def _planted_reference(corpus: Mapping[str, Any], rung_sequences: Sequence[int])
         p = (counts + alpha) / (counts.sum(axis=-1, keepdims=True) + VOCAB_AA * alpha)
         return float(-np.log2(p[data.reserved_family[:, None], positions[None, :], reserved]).mean())
 
+    wanted = sorted({int(n) for n in prefix_sequences if int(n) > 0})
+    held = int(data.stream.n_sequences)
+    if wanted and wanted[-1] > held:
+        raise RuntimeError(f"A prefix of {wanted[-1]} sequences was asked of a planted stream that holds {held}")
     counts = np.zeros((m_val, length, VOCAB_AA))
     seen = np.zeros(m_val)
     sequential_bits, rows, done = 0.0, [], 0
-    for n_seq in rung_sequences:
-        for i in range(done, int(n_seq)):
+    for n_seq in wanted:
+        for i in range(done, n_seq):
             fam = int(data.stream_family[i])
             sequential_bits -= float(np.log2((counts[fam, positions, stream[i]] + alpha) / (seen[fam] + VOCAB_AA * alpha)).sum())
             counts[fam, positions, stream[i]] += 1.0
             seen[fam] += 1.0
-        done = int(n_seq)
-        rows.append((n_seq * length, level(counts), sequential_bits))
-    n = [float(r[0]) for r in rows]
-    estimate = prequential_demand.estimate_block_prequential_demand(n, [r[1] for r in rows], reference_level=data.unigram_entropy_bits)["curve"]
-    floor = float(-np.log2(data.profiles[data.reserved_family[:, None], positions[None, :], reserved]).mean())
+        done = n_seq
+        lvl = level(counts)
+        rows.append(
+            {
+                "prefix_sequences": n_seq,
+                "prefix_residues": n_seq * length,
+                "sequences_per_family": n_seq / m_val,
+                "level_bits_per_residue": lvl,
+                "code_bits_sequential": sequential_bits,
+                "K_bits_sequential": sequential_bits - n_seq * length * lvl,
+                "parameter_count_value_bits": m_val * length * (VOCAB_AA - 1) / 2.0 * math.log2(max(n_seq / m_val, 1.0)),
+            }
+        )
     return {
         "learner": "posterior predictive of every family's profiles, given the family of every sequence",
-        "entropy_floor_bits_per_residue": floor,
-        "rungs": [
+        "entropy_floor_bits_per_residue": float(
+            -np.log2(data.profiles[data.reserved_family[:, None], positions[None, :], reserved]).mean()
+        ),
+        "unigram_entropy_bits": float(data.unigram_entropy_bits),
+        "residues_per_family_unit": float(m_val * length),
+        "rows": rows,
+    }
+
+
+def _slope_pairs(
+    points: Sequence[tuple[int, float]], exact: Mapping[int, float], residues_per_family_unit: float
+) -> list[dict[str, Any]]:
+    """Between each adjacent pair of prefixes one estimator reached, its secant slope in log2 sequences per family
+    and the exact code's over the same two prefixes, with the parameters per position each slope implies through
+    `(M L (V - 1) / 2) log2 n`. Both slopes span the same two prefixes, so neither is read at a depth it was not
+    measured at."""
+    rows = []
+    for (n_lo, k_lo), (n_hi, k_hi) in zip(points, points[1:]):
+        span = math.log2(n_hi) - math.log2(n_lo)
+        if span <= 0.0:
+            raise RuntimeError(f"A series repeats or reverses the prefix {n_lo} -> {n_hi}, so its slope is undefined")
+        own, ref = (k_hi - k_lo) / span, (exact[n_hi] - exact[n_lo]) / span
+        rows.append(
             {
-                "prefix_residues": int(tokens),
-                "sequences_per_family": tokens / length / m_val,
-                "level_bits_per_residue": lvl,
-                "K_bits": point["K_hat_bits_log_interpolated"],
-                "K_bits_left_sum": point["K_hat_bits"],
-                "K_bits_sequential": bits - tokens * lvl,
-                "parameter_count_value_bits": m_val * length * (VOCAB_AA - 1) / 2.0 * math.log2(max(tokens / length / m_val, 1.0)),
+                "from_prefix_sequences": n_lo,
+                "to_prefix_sequences": n_hi,
+                "bits_per_log2_depth": own,
+                "exact_bits_per_log2_depth": ref,
+                "slope_fraction_of_exact": own / ref if ref != 0.0 else None,
+                "implied_parameters_per_position": 2.0 * own / residues_per_family_unit,
+                "exact_implied_parameters_per_position": 2.0 * ref / residues_per_family_unit,
             }
-            for (tokens, lvl, bits), point in zip(rows, estimate)
-        ],
+        )
+    return rows
+
+
+def _planted_reference(
+    corpus: Mapping[str, Any], block_group: Mapping[str, Any] | None, online: Sequence[Mapping[str, Any]]
+) -> dict[str, Any]:
+    """The exact code of a learner told every family, and what every estimator on this corpus returns against it
+    at its own prefix: the block ladder's rungs with the block estimate of that learner's own levels, each online
+    run as a fraction of the exact code, and, for each series that reached more than one prefix, how its slope in
+    log2 depth compares with the exact code's between the same two prefixes.
+
+    An online run's total is taken over the residues it actually coded. The exact code describes the whole prefix,
+    while a masked pass codes only the residues it hides, conditioned on the rest; that difference in coverage is
+    one named route by which a masked pass falls short of it, and the coverage is reported beside every ratio.
+    Dividing it out would charge the uncoded remainder at the coded rate, which is not measured.
+    """
+    seeds = [int(s) for s in block_group["seeds"]] if block_group is not None else []
+    ladders = [block_group["by_seed"][str(seed)] for seed in seeds] if block_group is not None else []
+    curve = _planted_exact_curve(
+        corpus,
+        [row["prefix_sequences"] for ladder in ladders for row in ladder] + [o["prefix_sequences"] for o in online],
+    )
+    exact = {int(row["prefix_sequences"]): row for row in curve["rows"]}
+    k_exact = {n: float(row["K_bits_sequential"]) for n, row in exact.items()}
+    unit = float(curve["residues_per_family_unit"])
+
+    rungs: list[dict[str, Any]] = []
+    if ladders:
+        rungs = [dict(exact[int(row["prefix_sequences"])]) for row in ladders[0]]
+        estimate = prequential_demand.estimate_block_prequential_demand(
+            [float(r["prefix_residues"]) for r in rungs],
+            [r["level_bits_per_residue"] for r in rungs],
+            reference_level=curve["unigram_entropy_bits"],
+        )["curve"]
+        for row, point in zip(rungs, estimate):
+            row["K_bits"] = point["K_hat_bits_log_interpolated"]
+            row["K_bits_left_sum"] = point["K_hat_bits"]
+
+    runs: list[dict[str, Any]] = []
+    for run in sorted(online, key=lambda o: (o["prefix_sequences"], o["n_passes"], o["seed"])):
+        row = exact[int(run["prefix_sequences"])]
+        ref_bits = float(row["K_bits_sequential"])
+        totals = {name: float(k) * float(run["coded_residues"]) for name, k in run["K_hat_bits_per_coded_residue"].items()}
+        runs.append(
+            {
+                "run_id": run["run_id"],
+                "label": _series_label(run),
+                "prefix_sequences": int(run["prefix_sequences"]),
+                "sequences_per_family": row["sequences_per_family"],
+                "coded_residues": int(run["coded_residues"]),
+                "coded_residue_coverage_of_prefix": run["coded_residue_coverage_of_prefix"],
+                "exact_level_bits_per_residue": row["level_bits_per_residue"],
+                "exact_K_bits_sequential": ref_bits,
+                "K_hat_bits_on_coded_residues": totals,
+                "fraction_of_exact_code": (
+                    {name: value / ref_bits for name, value in totals.items()} if ref_bits > 0.0 else None
+                ),
+                "parameter_count_value_bits": row["parameter_count_value_bits"],
+            }
+        )
+
+    series: list[dict[str, Any]] = []
+    for seed, ladder in zip(seeds, ladders):
+        points = sorted((int(row["prefix_sequences"]), float(row["K_reuse_bits"])) for row in ladder)
+        if len(points) > 1:
+            series.append(
+                {
+                    "estimator": ESTIMATOR_BLOCK,
+                    "label": f"{ESTIMATOR_BLOCK} ladder, seed {seed}",
+                    "reading": "K_reuse_bits",
+                    "slopes": _slope_pairs(points, k_exact, unit),
+                }
+            )
+    groups: dict[tuple[Any, ...], list[Mapping[str, Any]]] = {}
+    for run in online:
+        groups.setdefault(
+            (int(run["n_passes"]), str(run["scale_id"]), int(run["global_batch_sequences"]), int(run["seed"])), []
+        ).append(run)
+    for key in sorted(groups):
+        members = groups[key]
+        points = sorted(
+            (int(r["prefix_sequences"]), float(r["K_hat_bits_per_coded_residue"]["above_reserved_level"]) * float(r["coded_residues"]))
+            for r in members
+        )
+        if len(points) > 1:
+            series.append(
+                {
+                    "estimator": ESTIMATOR_ONLINE,
+                    "label": _series_label(members[0]),
+                    "reading": "above_reserved_level over the residues it coded",
+                    "slopes": _slope_pairs(points, k_exact, unit),
+                }
+            )
+
+    return {
+        "learner": curve["learner"],
+        "entropy_floor_bits_per_residue": curve["entropy_floor_bits_per_residue"],
+        "slope_reference_note": PLANTED_SLOPE_REFERENCE_NOTE,
+        "rungs": rungs,
+        "online_runs": runs,
+        "local_slopes_by_series": series,
     }
 
 
@@ -2036,8 +2185,8 @@ def analyze_prequential_suite(
             ),
             "online": sorted(online, key=lambda o: (o["prefix_residues"], o["n_passes"], -o["global_batch_sequences"])),
         }
-        if corpus["kind"] == CORPUS_PLANTED_FAMILIES and best is not None:
-            entry["reference_learner"] = _planted_reference(corpus, [row["prefix_sequences"] for row in _first_ladder(best)])
+        if corpus["kind"] == CORPUS_PLANTED_FAMILIES and (best is not None or online):
+            entry["reference_learner"] = _planted_reference(corpus, best, online)
         if corpus["kind"] == CORPUS_NATURAL:
             natural[int(corpus["m_superfamilies"])] = block
         corpora.append(entry)
@@ -2058,16 +2207,40 @@ def analyze_prequential_suite(
             if not all(row["bottomed_out"] for row in rows):
                 line += f" {sum(not row['bottomed_out'] for row in rows)} of {len(rows)} rungs had not bottomed out at their horizon."
             reading.append(line)
-            if "reference_learner" in entry:
+            if "reference_learner" in entry and entry["reference_learner"]["rungs"]:
                 ref = entry["reference_learner"]["rungs"][-1]
                 count = ref["parameter_count_value_bits"]
                 reading.append(
                     f"{entry['label']}: a learner told every family codes the same prefix in {ref['K_bits_sequential']:.4g} bits above "
                     f"its final level sequence by sequence ({ref['K_bits']:.4g} by the ladder's integral, {ref['K_bits_left_sum']:.4g} as "
-                    f"a left sum); the parameter count (M L 19/2) log2(sequences per family) gives {count:.4g}. The model's estimate "
-                    f"is {mean / ref['K_bits_sequential']:.2f} of the exact code"
-                    + (f" and {mean / count:.2f} of the parameter count." if count > 0.0 else ".")
+                    f"a left sum). The model's estimate is {mean / ref['K_bits_sequential']:.2f} of that exact code. The parameter "
+                    f"count (M L 19/2) log2(sequences per family) gives {count:.4g}"
+                    + (f", {mean / count:.2f} of the estimate," if count > 0.0 else "")
+                    + " and is not the reference for it: the exact code's own local slope is."
                 )
+        reference = entry.get("reference_learner")
+        if reference is not None:
+            for run in reference["online_runs"]:
+                fraction = run["fraction_of_exact_code"]
+                if fraction is None:
+                    continue
+                reading.append(
+                    f"{entry['label']}: {run['label']} at {run['sequences_per_family']:.4g} sequences per family returns "
+                    f"{run['K_hat_bits_on_coded_residues']['above_reserved_level']:.4g} bits over the {run['coded_residues']:,} "
+                    f"residues it coded, {fraction['above_reserved_level']:.3f} of the exact code's "
+                    f"{run['exact_K_bits_sequential']:.4g}, having coded {run['coded_residue_coverage_of_prefix']:.3f} of the prefix."
+                )
+            for group in reference["local_slopes_by_series"]:
+                for pair in group["slopes"]:
+                    share = pair["slope_fraction_of_exact"]
+                    reading.append(
+                        f"{entry['label']}: {group['label']} from {pair['from_prefix_sequences']:,} to "
+                        f"{pair['to_prefix_sequences']:,} sequences slopes {pair['bits_per_log2_depth']:.4g} bits per log2 depth "
+                        f"against the exact code's {pair['exact_bits_per_log2_depth']:.4g}"
+                        + (f" ({share:.3f} of it)" if share is not None else "")
+                        + f", implying {pair['implied_parameters_per_position']:.2f} parameters per position against the exact "
+                        f"code's {pair['exact_implied_parameters_per_position']:.2f}."
+                    )
         if len(ladders) > 1:
             shared_top = max(set.intersection(*({row["prefix_residues"] for row in _first_ladder(group)} for group in ladders.values())))
             reading.append(
