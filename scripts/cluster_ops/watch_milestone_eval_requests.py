@@ -241,6 +241,15 @@ class XirangJobs:
                               description="InfoSD flagship milestone evaluation")
 
 
+def utc_stamp() -> str:
+    """A log timestamp in UTC with its marker, so a line can be read against a receipt's `*_utc` fields.
+
+    The hub runs on local time; every InfoSD receipt records UTC. A log that silently used the former would put
+    its lines seven hours from the events they describe, which is exactly the correlation an incident needs.
+    """
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
 def overdue_gaps(
     current: set[str], first_seen: dict[str, float], now: float
 ) -> tuple[list[tuple[str, float]], dict[str, float]]:
@@ -304,7 +313,7 @@ class Watcher:
         self.unevaluated_first_seen: dict[str, float] = {}
 
     def log(self, message: str) -> None:
-        line = f"[{time.strftime('%Y-%m-%dT%H:%M:%S')}] {message}"
+        line = f"[{utc_stamp()}] {message}"
         print(line, flush=True)
         with Path(self.args.log).open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
@@ -356,6 +365,13 @@ class Watcher:
         for err in errors:
             self.note_once(f"ALERT malformed marker {err}")
         unevaluated = sealed - {r.eval_dirname for r in requests}
+        # What this pass saw, once per distinct state. A log that records only alerts cannot answer the question
+        # an incident actually asks -- what had the watcher seen by then -- which is the question that went
+        # unanswered for an hour on launch night.
+        self.note_once(
+            f"census requests={len(requests)} sealed_milestones={len(sealed)} "
+            f"without_request={len(unevaluated)}"
+        )
         overdue, self.unevaluated_first_seen = overdue_gaps(unevaluated, self.unevaluated_first_seen, time.time())
         for name, waited in overdue:
             self.note_once(

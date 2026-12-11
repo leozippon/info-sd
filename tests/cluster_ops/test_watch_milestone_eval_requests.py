@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import base64
+import calendar
 import json
+import time
 
 import pytest
 
@@ -117,3 +119,11 @@ def test_a_truncated_listing_is_refused_rather_than_read_as_a_run_with_no_milest
     text = listing(["track_a_zero_leakage_ckpt_tok_025051042"], []).rsplit("\n", 1)[0]
     with pytest.raises(watcher.ClusterError, match="truncated"):
         watcher.parse_listing(text)
+
+
+def test_log_timestamps_are_utc_so_a_line_reads_against_a_receipt() -> None:
+    """The hub runs on local time while every receipt records UTC, so a bare local stamp sits hours from its event."""
+    stamp = watcher.utc_stamp()
+    assert stamp.endswith("Z")
+    # timegm reads the struct as UTC, so this is off by the hub's offset if the stamp were ever local time.
+    assert abs(calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")) - time.time()) < 5
