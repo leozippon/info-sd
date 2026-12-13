@@ -43,6 +43,7 @@ from src.infosd.panmodal_arena.dual_track_index import (  # noqa: E402
     TRACK_B_ID,
     WSD_BIFURCATION_DEFAULT_FILENAME,
     WSD_FORK_CHECKPOINT_FILENAME,
+    _ordered_map,
     build_track_a_zero_leakage_index,
     build_track_b_open_comparable_index,
     build_wsd_bifurcation_plan,
@@ -114,11 +115,13 @@ def count_index_distinct_annotated_families(
             roots.append(b_res)
 
     def _scan_entries(entries: Sequence[Mapping[str, Any]], raw_count_key: str) -> np.ndarray:
-        uniq = np.zeros((0,), dtype=np.uint32)
-        for entry in entries:
+        def shard_families(entry: Mapping[str, Any]) -> np.ndarray | None:
+            # the distinct non-zero Layer-1 family ids of one shard's active items
+            if entry.get("family_ids_layer1") is False:
+                return None
             n_raw = int(entry.get(raw_count_key, 0))
             if n_raw <= 0:
-                continue
+                return None
             rel_p = str(entry.get("rel_path", ""))
             s_dir: Path | None = None
             for cand_root in roots:
@@ -127,10 +130,10 @@ def count_index_distinct_annotated_families(
                     s_dir = cand_dir
                     break
             if s_dir is None:
-                continue
+                return None
             fid_p = _resolve_shard_family_id_bin(s_dir)
             if fid_p is None:
-                continue
+                return None
             mm = np.memmap(fid_p, dtype=np.uint32, mode="r", shape=(n_raw,))
             dropped = _load_entry_dropped_raw_indices(entry, index_base_dir)
             if dropped is not None and dropped.size > 0:
@@ -139,10 +142,21 @@ def count_index_distinct_annotated_families(
                 vals = np.asarray(mm[keep], dtype=np.uint32)
             else:
                 vals = np.asarray(mm, dtype=np.uint32)
-            nz = vals[vals > 0]
-            if nz.size > 0:
-                uniq = np.union1d(uniq, np.unique(nz))
-        return uniq
+            return np.unique(vals[vals > 0])
+
+        # Shards' distinct ids are merged into the running set only once they outnumber it, so merging costs time in
+        # proportion to the ids read, not to the shards times the set (10^5 shards, a set of 10^7 ids).
+        uniq = np.zeros((0,), dtype=np.uint32)
+        parts: list[np.ndarray] = []
+        n_pending = 0
+        for shard_uniq in _ordered_map(shard_families, entries):
+            if shard_uniq is None or shard_uniq.size == 0:
+                continue
+            parts.append(shard_uniq)
+            n_pending += int(shard_uniq.size)
+            if n_pending > max(int(uniq.size), 1 << 24):
+                uniq, parts, n_pending = np.unique(np.concatenate([uniq, *parts])), [], 0
+        return np.unique(np.concatenate([uniq, *parts])) if parts else uniq
 
     seq_uniq = _scan_entries(list(index_doc.get("seq_shards") or ()), "n_sequences_raw")
     s3d_uniq = _scan_entries(list(index_doc.get("struct3d_shards") or ()), "n_chains_raw")
@@ -355,9 +369,6 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
     )
     summary: dict[str, Any] = {"tracks": {}, "binary_sha256_prior_record": prior_record}
 
-    track_a_idx_obj: DualTrackCorpusIndex | None = None
-    track_b_idx_obj: DualTrackCorpusIndex | None = None
-
     if args.tracks in ("both", "track_a"):
         ta_path = out_dir / TRACK_A_DEFAULT_INDEX_FILENAME
         ta_doc = build_track_a_zero_leakage_index(
@@ -389,11 +400,9 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
         ta_doc["composition"] = ta_comp
         ta_doc["n_distinct_annotated_families"] = ta_fam_counts["n_distinct_annotated_families"]
         ta_doc["binary_sha256_prior_record"] = prior_record
-        write_json_with_sha256(ta_path, ta_doc)
-        track_a_idx_obj = DualTrackCorpusIndex.load(ta_path, megacorpus_root=root)
         summary["tracks"][TRACK_A_ID] = {
             "index_file": ta_path.name,
-            "index_sha256": track_a_idx_obj.index_sha256,
+            "index_sha256": write_json_with_sha256(ta_path, ta_doc),
             "n_seq_shards": len(ta_doc["seq_shards"]),
             "n_struct3d_shards": len(ta_doc["struct3d_shards"]),
             "total_sequences": ta_doc["total_sequences"],
@@ -407,6 +416,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             "structure_confidence_filter": ta_doc["structure_confidence_filter"],
             "source_tag_selection": ta_doc["source_tag_selection"],
         }
+        del ta_doc  # released before Track B is built
 
     if args.tracks in ("both", "track_b"):
         tb_path = out_dir / TRACK_B_DEFAULT_INDEX_FILENAME
@@ -438,11 +448,9 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
         tb_doc["composition"] = tb_comp
         tb_doc["n_distinct_annotated_families"] = tb_fam_counts["n_distinct_annotated_families"]
         tb_doc["binary_sha256_prior_record"] = prior_record
-        write_json_with_sha256(tb_path, tb_doc)
-        track_b_idx_obj = DualTrackCorpusIndex.load(tb_path, megacorpus_root=root)
         summary["tracks"][TRACK_B_ID] = {
             "index_file": tb_path.name,
-            "index_sha256": track_b_idx_obj.index_sha256,
+            "index_sha256": write_json_with_sha256(tb_path, tb_doc),
             "n_seq_shards": len(tb_doc["seq_shards"]),
             "n_struct3d_shards": len(tb_doc["struct3d_shards"]),
             "total_sequences": tb_doc["total_sequences"],
@@ -456,6 +464,7 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             "structure_confidence_filter": tb_doc["structure_confidence_filter"],
             "source_tag_selection": tb_doc["source_tag_selection"],
         }
+        del tb_doc
 
     if not bool(args.skip_bifurcation_plan):
         bif_path = out_dir / WSD_BIFURCATION_DEFAULT_FILENAME
@@ -474,10 +483,19 @@ def run_build_stage3_dual_track_index(args: argparse.Namespace) -> dict[str, Any
             track_b_index_relpath=TRACK_B_DEFAULT_INDEX_FILENAME,
             fork_checkpoint_filename=WSD_FORK_CHECKPOINT_FILENAME,
         )
+        # the plan reads the indices as loaded (every dropped index as a gap array): loaded here, for it alone
         plan = build_wsd_bifurcation_plan(
             spec,
-            track_a_index=track_a_idx_obj,
-            track_b_index=track_b_idx_obj,
+            track_a_index=(
+                DualTrackCorpusIndex.load(out_dir / TRACK_A_DEFAULT_INDEX_FILENAME, megacorpus_root=root)
+                if TRACK_A_ID in summary["tracks"]
+                else None
+            ),
+            track_b_index=(
+                DualTrackCorpusIndex.load(out_dir / TRACK_B_DEFAULT_INDEX_FILENAME, megacorpus_root=root)
+                if TRACK_B_ID in summary["tracks"]
+                else None
+            ),
             output_path=bif_path,
         )
         summary["wsd_bifurcation_plan"] = {

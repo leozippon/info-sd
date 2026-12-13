@@ -69,12 +69,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.multimodal.data import (  # noqa: E402
+from src.infosd.core.fold_geometry import (  # noqa: E402
+    THREEDI_ALPHABET,
     discretize_local_3di_fallback,
     encode_3di_sequence,
     ensure_foldseek_binary,
 )
-from src.infosd.multimodal.spec import THREEDI_ALPHABET  # noqa: E402
 from src.infosd.supply_demand.corpus import (  # noqa: E402
     AA20_SET,
     BUNDLE_SCHEMA,
@@ -182,13 +182,15 @@ def extract_uniprot_accession(header_id: str) -> str:
 
 
 def normalize_family_id(raw_fam: str) -> str:
-    """Normalize family identifier into `CATH:<h>`, `PF:<pf>`, `IPR:<ipr>`, `OMG:<grp>`, or `""`."""
+    """Normalize family identifier into `CATH:<h>`, `PF:<pf>`, `IPR:<ipr>`, or `""` (unclustered)."""
     val = str(raw_fam or "").strip()
-    if not val or val.startswith("DARK"):
+    if not val or val.startswith(("DARK", "UNCLUSTERED")):
         return ""
+    if val.startswith("OMG:"):
+        raise ValueError(f"OMG assembly-bucket pseudo-family labels are forbidden: {val!r}")
     if CATH_H_RE.match(val):
         return f"CATH:{val}"
-    if val.startswith(("CATH:", "PF:", "IPR:", "OMG:", "STRUCT3D:", "AF3D:")):
+    if val.startswith(("CATH:", "PF:", "IPR:", "STRUCT3D:", "AF3D:")):
         return val
     if re.match(r"^PF\d{5,}$", val):
         return f"PF:{val}"
@@ -1325,9 +1327,8 @@ def filter_omg_parquet_shard(
                 st["n_non_aa20"] += 1
                 continue
             raw_id_s = str(raw_id)
-            prefix = raw_id_s.split("|", 1)[0][:24] if "|" in raw_id_s else raw_id_s[:16]
-            grp_id = f"OMG:{prefix}"
-            if group_counts.get(grp_id, 0) >= per_group_pre_cap:
+            prefix_bucket = raw_id_s.split("|", 1)[0][:24] if "|" in raw_id_s else raw_id_s[:16]
+            if group_counts.get(prefix_bucket, 0) >= per_group_pre_cap:
                 st["n_group_capped"] += 1
                 continue
             if _shannon_entropy_bits(s_up) < 2.8:
@@ -1337,8 +1338,8 @@ def filter_omg_parquet_shard(
                 st["n_exact_holdout"] += 1
                 continue
             short_id = f"OMG50_{hashlib.blake2b(raw_id_s.encode('utf-8'), digest_size=8).hexdigest()}"
-            group_counts[grp_id] = group_counts.get(grp_id, 0) + 1
-            kept.append((short_id, grp_id, s_up))
+            group_counts[prefix_bucket] = group_counts.get(prefix_bucket, 0) + 1
+            kept.append((short_id, "", s_up))
     return kept, st
 
 
@@ -2266,7 +2267,7 @@ def extract_domainome_wildtypes(zip_path: Path) -> list[dict[str, str]]:
     return sorted(domains.values(), key=lambda d: d["domain_id"])
 
 
-def load_existing_s2_2_3di_and_chains(
+def load_existing_cached_3di_and_chains(
     s2_2_bundle_dir: Path,
     *,
     forbidden_sigs: set[str],
@@ -2907,12 +2908,9 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
             n_u90_added_dark += 1
     del u90_dark
 
-    # 2c. Stream all `train-*.parquet` shards in `data/omg_prot50_20261010/`
+    # 2c. Stream all `train-*.parquet` shards in `data/omg_prot50_20261010/` as unclustered sequences
     omg_shards = sorted(cfg.omg_dir.rglob("train-*.parquet")) if cfg.omg_dir.is_dir() else []
     omg_group_counts: dict[str, int] = defaultdict(int)
-    for fam, items in cand_by_fam.items():
-        if fam.startswith("OMG:"):
-            omg_group_counts[fam] = len(items)
 
     new_omg_cands: list[tuple[str, str, str]] = []
     omg_rows_scanned = 0
@@ -2951,12 +2949,12 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
         ur_faa.unlink(missing_ok=True)
         om_faa.unlink(missing_ok=True)
         omg_dedup_evicted = len(omg_dup_ids)
-        for sid_o, fam_o, sq_o in new_omg_cands:
+        for sid_o, _fam_o, sq_o in new_omg_cands:
             if sid_o not in omg_dup_ids:
-                cand_by_fam[fam_o].append((sid_o, sq_o))
+                cand_dark.append((sid_o, sq_o))
     else:
-        for sid_o, fam_o, sq_o in new_omg_cands:
-            cand_by_fam[fam_o].append((sid_o, sq_o))
+        for sid_o, _fam_o, sq_o in new_omg_cands:
+            cand_dark.append((sid_o, sq_o))
     del new_omg_cands, uniref_dedup_ref
 
     # ------------------------------------------------------------------ #
@@ -2966,7 +2964,7 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
     existing_3di_by_sha: dict[str, np.ndarray] = {}
     s2_2_chains: list[ParsedBackbone3D] = []
     if cfg.s2_2_bundle_dir is not None and cfg.s2_2_bundle_dir.is_dir():
-        existing_3di_by_sha, s2_2_chains = load_existing_s2_2_3di_and_chains(
+        existing_3di_by_sha, s2_2_chains = load_existing_cached_3di_and_chains(
             cfg.s2_2_bundle_dir,
             forbidden_sigs=forbidden_sigs,
             forbidden_shas=all_holdout_shas,
@@ -3528,7 +3526,6 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
 
     n_cath_fams = 0
     n_pfam_ipr_fams = 0
-    n_omg_fams = 0
     n_struct_only_fams = 0
 
     max_cap_fam = max(int(cfg.max_per_family), k_sub)
@@ -3536,7 +3533,9 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
         items = train_fam_members[fam]
         if not items:
             continue
-        cap = min(len(items), max(64, max_cap_fam // 4) if fam.startswith("OMG:") else max_cap_fam)
+        if fam.startswith("OMG:"):
+            raise ValueError(f"OMG assembly-bucket pseudo-family labels are forbidden: {fam!r}")
+        cap = min(len(items), max_cap_fam)
         # Ensure all 3D-paired members in this family (up to max_cap_fam) are included so
         # `panmodal_3d_paired_subset ⊂ panmodal_balanced_full` holds identically!
         chosen = list(items[:cap])
@@ -3552,8 +3551,6 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
             n_cath_fams += 1
         elif fam.startswith(("PF:", "IPR:")):
             n_pfam_ipr_fams += 1
-        elif fam.startswith("OMG:"):
-            n_omg_fams += 1
         else:
             n_struct_only_fams += 1
 
@@ -3603,7 +3600,7 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
         extra_meta={"paired_3d_guarantee": "100pct_4atom_ncaco_and_foldseek_3di"},
     )
 
-    m_full_effective = n_cath_fams + n_pfam_ipr_fams + n_omg_fams + n_struct_only_fams
+    m_full_effective = n_cath_fams + n_pfam_ipr_fams + n_struct_only_fams
     _emit_arm_artifacts(
         FULL_BALANCED_ARM,
         full_records,
@@ -3617,9 +3614,8 @@ def build_panmodal_zero_leakage_corpus(cfg: PanmodalCorpusConfig) -> dict[str, A
             "family_breakdown": {
                 "cath_h_superfamilies": n_cath_fams,
                 "pfam_interpro_families": n_pfam_ipr_fams,
-                "novel_omg_metagenomic_groups": n_omg_fams,
                 "structural_domain_clusters": n_struct_only_fams,
-                "stratified_dark_clusters": n_dark_kept,
+                "unclustered_sequences": n_dark_kept,
             },
         },
         promote_to_root_sidecars=True,

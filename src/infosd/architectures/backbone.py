@@ -10,7 +10,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as activation_checkpoint
 
-from .engram import ContextGatedEngramBlock
 from .looped import LoopedCoreController
 from .residual_routing import (
     AttnResEvalAccumulator,
@@ -217,8 +216,6 @@ class ModularTransformerBlock(nn.Module):
         d_ff: int,
         is_causal: bool,
         arch_spec: ArchitectureSpec,
-        engram_target_params: int = 0,
-        attach_engram: bool = False,
         attach_moe: bool = False,
         is_loop_core_block: bool = False,
         norm_eps: float = 1e-6,
@@ -227,7 +224,6 @@ class ModularTransformerBlock(nn.Module):
         self.layer_idx = int(layer_idx)
         self.use_mhc = bool(arch_spec.routing.mhc.enabled)
         self.use_attnres = bool(arch_spec.routing.attnres.enabled)
-        self.attach_engram = bool(attach_engram)
         self.attach_moe = bool(attach_moe)
         self.attnres_step_indep = bool(
             self.use_attnres
@@ -238,27 +234,6 @@ class ModularTransformerBlock(nn.Module):
         self.attnres_max_loop_steps = (
             int(arch_spec.looped.max_loop_steps) if self.attnres_step_indep else 0
         )
-
-        if self.attach_engram:
-            self.engram = ContextGatedEngramBlock(
-                d_model=d_model,
-                config=arch_spec.engram,
-                target_table_params=engram_target_params,
-                is_causal=is_causal,
-                n_layers_total=n_layers_total,
-                layer_idx=layer_idx,
-                norm_eps=norm_eps,
-            )
-            if self.use_mhc:
-                self.mhc_engram = MHCSublayerConnector(
-                    arch_spec.routing.mhc,
-                    sublayer_idx=3 * layer_idx,
-                )
-            else:
-                self.mhc_engram = None
-        else:
-            self.engram = None
-            self.mhc_engram = None
 
         self.attn_norm = RMSNorm(d_model, eps=norm_eps)
         self.attn = ModularSelfAttention(
@@ -300,10 +275,6 @@ class ModularTransformerBlock(nn.Module):
 
         if self.use_attnres:
             if self.attnres_step_indep:
-                if self.attach_engram:
-                    self.attnres_loop_query_engram = nn.Parameter(
-                        torch.zeros(self.attnres_max_loop_steps, d_model, dtype=torch.float32)
-                    )
                 self.attnres_loop_query_attn = nn.Parameter(
                     torch.zeros(self.attnres_max_loop_steps, d_model, dtype=torch.float32)
                 )
@@ -311,10 +282,6 @@ class ModularTransformerBlock(nn.Module):
                     torch.zeros(self.attnres_max_loop_steps, d_model, dtype=torch.float32)
                 )
             else:
-                if self.attach_engram:
-                    self.attnres_query_engram = nn.Parameter(
-                        torch.zeros(d_model, dtype=torch.float32)
-                    )
                 self.attnres_query_attn = nn.Parameter(
                     torch.zeros(d_model, dtype=torch.float32)
                 )
@@ -341,15 +308,6 @@ class ModularTransformerBlock(nn.Module):
             with torch.autocast(q_mat.device.type, enabled=False):
                 return one_hot @ q_mat.float()
         return getattr(self, f"attnres_query_{kind}")
-
-    def run_engram_sublayer(
-        self,
-        h_in: torch.Tensor,
-        input_ids: torch.Tensor,
-        valid_token_mask: torch.Tensor | None,
-    ) -> torch.Tensor:
-        assert self.engram is not None
-        return self.engram(h_in, input_ids, attention_mask=valid_token_mask)
 
     def run_attn_sublayer(
         self,
@@ -382,8 +340,6 @@ class ModularTransformerBlock(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if not self.use_mhc:
             x = state
-            if self.engram is not None:
-                x = x + self.engram(x, input_ids, attention_mask=valid_token_mask)
             attn_out, next_v0 = self.attn(self.attn_norm(x), cos, sin, sdpa_mask=sdpa_mask, v0=v0)
             x = x + attn_out
             if isinstance(self.ffn, FineGrainedSwiGLUMoE):
@@ -394,11 +350,6 @@ class ModularTransformerBlock(nn.Module):
 
         # Multi-stream mHC mode: state has shape (B, T, n_s, d)
         h_streams = state
-        if self.engram is not None:
-            assert self.mhc_engram is not None
-            h_ctx = self.mhc_engram.aggregate_input(h_streams)
-            eng_out = self.engram(h_ctx, input_ids, attention_mask=valid_token_mask)
-            h_streams = self.mhc_engram.mix_and_update(h_streams, eng_out)
 
         assert self.mhc_attn is not None and self.mhc_ffn is not None
         attn_in = self.mhc_attn.aggregate_input(h_streams)
@@ -462,14 +413,6 @@ class ArchitectureTransformer(nn.Module):
             self.core_layers = 0
             self.readout_layers = 0
 
-        if arch_spec.engram.enabled:
-            engram_layers = set(arch_spec.engram.resolved_inject_layers(n_layers))
-            total_engram_budget = int(round(float(arch_spec.engram.table_multiplier) * float(p_core_dense)))
-            per_layer_engram = max(128, total_engram_budget // max(1, len(engram_layers)))
-        else:
-            engram_layers = set()
-            per_layer_engram = 0
-
         moe_layers = set(arch_spec.routing.resolved_moe_layers(n_layers))
         core_layer_set = (
             set(range(self.stem_layers, self.stem_layers + self.core_layers))
@@ -488,8 +431,6 @@ class ArchitectureTransformer(nn.Module):
                     d_ff=self.spec.d_ff,
                     is_causal=self.is_causal,
                     arch_spec=arch_spec,
-                    engram_target_params=per_layer_engram if idx in engram_layers else 0,
-                    attach_engram=(idx in engram_layers),
                     attach_moe=(idx in moe_layers),
                     is_loop_core_block=(idx in core_layer_set),
                     norm_eps=norm_eps,
@@ -684,9 +625,6 @@ class ArchitectureTransformer(nn.Module):
             multi = len(stage_blks) > 1
             for b_off, blk in enumerate(stage_blks):
                 blk_prefix = f"{prefix}_c{b_off + 1}" if multi else prefix
-                if blk.engram is not None:
-                    labels.append(f"{blk_prefix}_engram")
-                    n_exec += 1
                 labels.append(f"{blk_prefix}_attn")
                 labels.append(f"{blk_prefix}_ffn")
                 n_exec += 2
@@ -724,9 +662,9 @@ class ArchitectureTransformer(nn.Module):
 
         stages = self._build_attnres_execution_stages()
         n_exec = sum(
-            (3 if blk.engram is not None else 2)
+            2
             for _, _, stage_blks, _ in stages
-            for blk in stage_blks
+            for _blk in stage_blks
         )
         n_blocks = (
             min(n_exec, attnres_cfg.resolved_n_blocks(self.spec.n_layers))
@@ -801,11 +739,10 @@ class ArchitectureTransformer(nn.Module):
                 step_gate = None
 
             for block in stage_blks:
-                sublayers: list[tuple[str, MHCSublayerConnector | None]] = []
-                if block.engram is not None:
-                    sublayers.append(("engram", block.mhc_engram))
-                sublayers.append(("attn", block.mhc_attn))
-                sublayers.append(("ffn", block.mhc_ffn))
+                sublayers: list[tuple[str, MHCSublayerConnector | None]] = [
+                    ("attn", block.mhc_attn),
+                    ("ffn", block.mhc_ffn),
+                ]
 
                 for kind, mhc_conn in sublayers:
                     q_vec = block.get_attnres_query(kind, step_idx=step_idx, device=emb.device)
@@ -819,18 +756,7 @@ class ArchitectureTransformer(nn.Module):
 
                     h_in = (h_agg + step_emb) if step_emb is not None else h_agg
 
-                    if kind == "engram":
-                        if use_ckpt:
-                            branch_out = activation_checkpoint(
-                                block.run_engram_sublayer,
-                                h_in,
-                                input_ids,
-                                valid_mask,
-                                use_reentrant=False,
-                            )
-                        else:
-                            branch_out = block.run_engram_sublayer(h_in, input_ids, valid_mask)
-                    elif kind == "attn":
+                    if kind == "attn":
                         if use_ckpt:
                             branch_out, v0 = activation_checkpoint(
                                 block.run_attn_sublayer,
@@ -1125,16 +1051,13 @@ def count_architecture_parameters(model: ArchitectureTransformer) -> dict[str, i
     n_grand_total = int(sum(p.numel() for p in unwrapped.parameters()))
     n_non_emb_total = n_grand_total - n_emb
 
-    n_sparse_engram = 0
     n_sparse_moe = 0
     for block in unwrapped.blocks:
         assert isinstance(block, ModularTransformerBlock)
-        if block.engram is not None:
-            n_sparse_engram += int(block.engram.exact_sparse_table_params)
         if isinstance(block.ffn, FineGrainedSwiGLUMoE):
             n_sparse_moe += int(block.ffn.exact_inactive_expert_params)
 
-    n_core_with_moe = n_non_emb_total - n_sparse_engram
+    n_core_with_moe = n_non_emb_total
     n_active_core = n_core_with_moe - n_sparse_moe
     n_dense_ref = int(unwrapped.spec.exact_non_embedding_params)
 
@@ -1150,7 +1073,6 @@ def count_architecture_parameters(model: ArchitectureTransformer) -> dict[str, i
         "n_params_active_core": int(n_active_core),
         "n_params_core": int(n_core_with_moe),
         "n_params_sparse_moe": int(n_sparse_moe),
-        "n_params_sparse_engram": int(n_sparse_engram),
         "n_params_non_embedding": int(n_active_core if n_sparse_moe == 0 else n_core_with_moe),
         "n_params_non_embedding_total": int(n_non_emb_total),
         "n_params_embedding": int(n_emb),

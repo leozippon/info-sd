@@ -12,8 +12,7 @@ checks the schema version.
 not JSON. Serialisation raises instead, before anything is written; a metric that can be
 undefined must be emitted as an explicit ``None`` by its producer.
 
-**Canonical and clean.** Receipts carry canonical InfoSD keys only (legacy keys are mapped by
-:func:`stamp_infosd_primary_keys`; readers of old receipts use ``notation.load_infosd_json``),
+**Clean and guarded.** Receipts carry canonical InfoSD keys produced directly by their producers,
 and no transient cluster identifier (:data:`FORBIDDEN_INFRA_RE`).
 
 The sidecar text is ``"<hex>  <basename>\n"``, the ``sha256sum`` format.
@@ -29,8 +28,6 @@ from pathlib import Path
 import re
 import tempfile
 from typing import Any
-
-from .notation import stamp_infosd_primary_keys
 
 # Transient cluster identifiers (head/worker hostnames, nodes, pools, jobs, pods, private IPs,
 # hub hostnames, cluster user ids) must never be persisted in a receipt, a spec or a run id.
@@ -113,8 +110,8 @@ def write_json(path: Path, value: Any) -> str:
 
 
 def write_json_with_sha256(path: Path, payload: Any) -> str:
-    """Write a receipt with canonical InfoSD keys plus its ``<name>.sha256`` sidecar; return the digest."""
+    """Write a receipt JSON file plus its ``<name>.sha256`` sidecar; return the digest."""
     target = Path(path)
-    digest = write_json(target, stamp_infosd_primary_keys(payload) if isinstance(payload, Mapping) else payload)
+    digest = write_json(target, payload)
     _atomic_write(target.with_name(f"{target.name}.sha256"), f"{digest}  {target.name}\n".encode("utf-8"))
     return digest

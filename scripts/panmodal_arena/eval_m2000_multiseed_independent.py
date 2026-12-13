@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import gzip
 import hashlib
-import json as _raw_json
+import json
 import math
 from pathlib import Path
 import re
@@ -46,21 +46,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.core.notation import normalize_infosd_record  # noqa: E402
-class _InfoSDJsonLoader:
-    @staticmethod
-    def loads(s, *a, **kw):
-        return normalize_infosd_record(_raw_json.loads(s, *a, **kw))
-    @staticmethod
-    def load(fp, *a, **kw):
-        return normalize_infosd_record(_raw_json.load(fp, *a, **kw))
-    @staticmethod
-    def dumps(obj, *a, **kw):
-        return _raw_json.dumps(obj, *a, **kw)
-    @staticmethod
-    def dump(obj, fp, *a, **kw):
-        return _raw_json.dump(obj, fp, *a, **kw)
-json = _InfoSDJsonLoader()
+# Standard json module used directly for canonical receipts.
 from src.infosd.architectures.spec import AA20, AA_TO_ID, LOG2_20, VOCAB_AA, slugify_token  # noqa: E402
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.distributed_eval import (  # noqa: E402
@@ -73,7 +59,7 @@ from src.infosd.distributed_eval import (  # noqa: E402
     lpt_partition_indices,
     maybe_autospawn_torchrun,
 )
-from src.infosd.multimodal.data import (  # noqa: E402
+from src.infosd.core.fold_geometry import (  # noqa: E402
     THREEDI_ALPHABET,
     discretize_local_3di_fallback,
     encode_3di_sequence,
@@ -181,18 +167,6 @@ NATURAL_M2000_TOP3_FINALISTS: tuple[FinalistSpec, ...] = (
         ),
     ),
     FinalistSpec(
-        arch_family="isd_champion_moe_engram_attnres_se3",
-        arch_label="isd_champion_moe_engram_attnres_se3_iso_active",
-        base_run_id="nat_m2000_35m_iso_active_isd_champion_moe_engram_attnres_se3_mlm_15",
-        cohort="isd_candidate",
-        legacy_base_run_ids=(
-            "step2_nat_m2000_35m_iso_active_isd_champion_moe_engram_attnres_se3_mlm_15",
-            "s2_m2000_ms3_isd_champion_moe_engram_attnres_se3",
-            "s2_m2000_ms3_isd_champion_moe_engram_attnres_se3_iso_active",
-            "s2_m2000_ms3_isd_champion_moe_engram_attnres_se3_mlm_15",
-        ),
-    ),
-    FinalistSpec(
         arch_family="sota_aido_moe",
         arch_label="sota_aido_moe_iso_active",
         base_run_id="nat_m2000_35m_iso_active_sota_aido_moe_iso_active_mlm_15",
@@ -210,14 +184,14 @@ NATURAL_M2000_FINALISTS: tuple[FinalistSpec, ...] = NATURAL_M2000_TOP3_FINALISTS
 FINALIST_BY_FAMILY: dict[str, FinalistSpec] = {f.arch_family: f for f in NATURAL_M2000_TOP3_FINALISTS}
 
 SELECTION_SUMMARY_METRICS: tuple[str, ...] = (
-    "delta_h_univ_cal",
-    "delta_h_spec_cal",
-    "delta_h_res",
-    "H_unseen_fold_cal",
-    "H_unseen_fold",
-    "H_unseen_homolog",
+    "delta_h_global_cal",
+    "delta_h_cluster_cal",
+    "delta_h_instance",
+    "L_F_cal",
+    "L_F",
+    "L_H",
     "H_unseen_homolog_at_T_uf",
-    "H_train",
+    "L_T",
     "Delta_cal",
     "optimal_temperature",
     "lr_contact_p_at_l",
@@ -241,12 +215,12 @@ INDEPENDENT_SUMMARY_METRICS: tuple[str, ...] = (
     "H_ind_unseen_fold_cal",
     "T_ind_uf_opt",
     "Delta_cal_ind",
-    "delta_h_univ_cal_ind",
-    "delta_h_univ_raw_ind",
+    "delta_h_global_cal_ind",
+    "delta_h_global_raw_ind",
     "H_ind_homolog_raw",
     "H_ind_homolog_at_T_uf",
-    "delta_h_spec_cal_ind",
-    "delta_h_spec_raw_ind",
+    "delta_h_cluster_cal_ind",
+    "delta_h_cluster_raw_ind",
     "lr_contact_auroc_ind",
     "lr_contact_p_at_l_ind",
     "lr_contact_p_at_l5_ind",
@@ -263,17 +237,17 @@ INDEPENDENT_SUMMARY_METRICS: tuple[str, ...] = (
 SECONDARY_SUMMARY_METRICS: tuple[str, ...] = (
     "H_secondary_selection_uf_raw",
     "H_secondary_selection_uf_cal",
-    "delta_h_shared_cal_secondary_selection_uf",
+    "delta_h_global_cal_secondary_selection_uf",
 )
 
 
 def metric_better_direction(metric_key: str) -> int | None:
     """Return `-1` (lower is better), `+1` (higher is better), or None where the metric has no quality direction."""
-    if metric_key == "H_train":
+    if metric_key == "L_T":
         return None
     if metric_key.startswith(("H_", "L_", "Delta_cal")):
         return -1
-    if metric_key.startswith(("delta_h_univ", "delta_h_shared", "lr_contact_", "proteingym_", "ddg_")) or (
+    if metric_key.startswith(("delta_h_global", "delta_h_global", "lr_contact_", "proteingym_", "ddg_")) or (
         metric_key.endswith("burial_r2")
     ):
         return 1
@@ -1566,8 +1540,8 @@ def evaluate_single_checkpoint_independent_ddp(
     h_uf_cal = float(uf_cal["calibrated_bits_per_tok"])
     t_ind_uf_opt = float(uf_cal["optimal_temperature"])
     delta_cal_ind = float(uf_cal["Delta_cal"])
-    delta_h_univ_cal_ind = float(LOG2_20 - h_uf_cal)
-    delta_h_univ_raw_ind = float(LOG2_20 - h_uf_raw)
+    delta_h_global_cal_ind = float(LOG2_20 - h_uf_cal)
+    delta_h_global_raw_ind = float(LOG2_20 - h_uf_raw)
 
     # Panel 2: Independent Unseen-Homolog / Global Natural Panel (`B_ext = 0` pure sequence)
     h_hom_raw, _, hom_lg, hom_tg = _score_natural_split_ddp(
@@ -1582,8 +1556,8 @@ def evaluate_single_checkpoint_independent_ddp(
         eval_seed=eval_seed,
     )
     h_hom_at_t_uf = _eval_bits_at_temperature_ddp(hom_lg, hom_tg, t_ind_uf_opt, device=device)
-    delta_h_spec_cal_ind = float(h_uf_cal - h_hom_at_t_uf)
-    delta_h_spec_raw_ind = float(h_uf_raw - h_hom_raw)
+    delta_h_cluster_cal_ind = float(h_uf_cal - h_hom_at_t_uf)
+    delta_h_cluster_raw_ind = float(h_uf_raw - h_hom_raw)
 
     # Panel 3: Independent Paired-3D & Pure-Sequence Long-Range Contact Panel
     p3_res = evaluate_panel3_contacts_and_3d_ddp(
@@ -1622,7 +1596,7 @@ def evaluate_single_checkpoint_independent_ddp(
         secondary_res = {
             "H_secondary_selection_uf_raw": float(h_sec_raw),
             "H_secondary_selection_uf_cal": h_sec_cal,
-            "delta_h_shared_cal_secondary_selection_uf": float(LOG2_20 - h_sec_cal),
+            "delta_h_global_cal_secondary_selection_uf": float(LOG2_20 - h_sec_cal),
         }
 
     del raw_model
@@ -1642,13 +1616,13 @@ def evaluate_single_checkpoint_independent_ddp(
         "H_ind_unseen_fold_cal": h_uf_cal,
         "T_ind_uf_opt": t_ind_uf_opt,
         "Delta_cal_ind": delta_cal_ind,
-        "delta_h_univ_cal_ind": delta_h_univ_cal_ind,
-        "delta_h_univ_raw_ind": delta_h_univ_raw_ind,
+        "delta_h_global_cal_ind": delta_h_global_cal_ind,
+        "delta_h_global_raw_ind": delta_h_global_raw_ind,
         # Panel 2
         "H_ind_homolog_raw": float(h_hom_raw),
         "H_ind_homolog_at_T_uf": float(h_hom_at_t_uf),
-        "delta_h_spec_cal_ind": delta_h_spec_cal_ind,
-        "delta_h_spec_raw_ind": delta_h_spec_raw_ind,
+        "delta_h_cluster_cal_ind": delta_h_cluster_cal_ind,
+        "delta_h_cluster_raw_ind": delta_h_cluster_raw_ind,
         # Panel 3 & Panel 4
         **p3_res,
         **p4_res,
@@ -1671,7 +1645,7 @@ def evaluate_single_checkpoint_independent_ddp(
     if ctx.is_rank0:
         print(
             f"[m2000-ind-eval] DONE {run_id} in {metrics_out['eval_wall_sec']:.2f}s | "
-            f"dh_univ_ind={delta_h_univ_cal_ind:.4f} | P@L_ind={metrics_out['lr_contact_p_at_l_ind']:.4f} | "
+            f"dh_global_ind={delta_h_global_cal_ind:.4f} | P@L_ind={metrics_out['lr_contact_p_at_l_ind']:.4f} | "
             f"PG_rho_ind={metrics_out['proteingym_overall_spearman_ind']:.4f}",
             flush=True,
         )
@@ -1877,10 +1851,9 @@ def build_3seed_comparison_table(
     *,
     resolved_run_ids: Mapping[tuple[str, int], str] | None = None,
 ) -> dict[str, Any]:
-    """Assemble per-model 3-seed statistics + paired seed-wise differences vs `sota_aido_moe` and `engram - no_engram`."""
+    """Assemble per-model 3-seed statistics + paired seed-wise differences vs `sota_aido_moe`."""
     sota_by_seed = rows_by_model_and_seed["sota_aido_moe"]
     champ_no_eng = rows_by_model_and_seed["isd_champion_moe_attnres_se3"]
-    champ_eng = rows_by_model_and_seed["isd_champion_moe_engram_attnres_se3"]
 
     by_model: dict[str, Any] = {}
     for fin in NATURAL_M2000_TOP3_FINALISTS:
@@ -1916,12 +1889,6 @@ def build_3seed_comparison_table(
     paired_contrasts = {
         "isd_champion_moe_attnres_se3_minus_sota_aido_moe": summarize_paired_seed_differences(
             champ_no_eng, sota_by_seed, metric_keys, seeds
-        ),
-        "isd_champion_moe_engram_attnres_se3_minus_sota_aido_moe": summarize_paired_seed_differences(
-            champ_eng, sota_by_seed, metric_keys, seeds
-        ),
-        "engram_minus_no_engram": summarize_paired_seed_differences(
-            champ_eng, champ_no_eng, metric_keys, seeds
         ),
     }
     return {

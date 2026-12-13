@@ -38,15 +38,9 @@ FIXED_SEQ_LEN: int = 256
 FIXED_SPECIAL_TOKEN_ID: int = 20  # Fixed-length Stage-1 convention (<BOS> for AR, <MASK> for MLM/MDM)
 FIXED_INPUT_VOCAB_SIZE: int = 21
 
-MAX_ENGRAM_NGRAM_ORDER: int = 6  # Hard ceiling: k >= 7 strictly forbidden to prevent memorizing K_res!
-DEFAULT_ENGRAM_ORDERS: tuple[int, ...] = (3, 4, 5)
-DEFAULT_ENGRAM_HEADS: int = 4
-DEFAULT_ENGRAM_D_MEM: int = 128
-
 POOL_TYPES: tuple[str, ...] = ("pure_random", "synthetic_gt", "natural")
 ARCH_FAMILIES: tuple[str, ...] = (
     "dense",
-    "s1_5_engram",
     "s1_6_looped",
     "s1_7_residual_routing",
 )
@@ -57,33 +51,6 @@ ATTNRES_MODES: tuple[str, ...] = ("none", "full", "block")
 def default_attnres_blocks(n_layers: int) -> int:
     """Return default Kimi Block AttnRes block count (4 for n_layers <= 8, else 8)."""
     return 4 if int(n_layers) <= 8 else 8
-
-
-def validate_engram_orders(orders: tuple[int, ...] | list[int]) -> tuple[int, ...]:
-    """Validate Engram n-gram orders, strictly forbidding any k >= 7 per theory charter."""
-    parsed = tuple(int(k) for k in orders)
-    if not parsed:
-        raise ValueError("Engram orders must be non-empty when Engram is enabled")
-    for k in parsed:
-        if k >= 7:
-            raise ValueError(
-                f"Engram n-gram order k={k} >= 7 is strictly forbidden (prevents memorizing K_res); "
-                f"maximum allowed order is {MAX_ENGRAM_NGRAM_ORDER}."
-            )
-        if k < 2:
-            raise ValueError(f"Engram n-gram order must be >= 2, got k={k}")
-    if len(set(parsed)) != len(parsed):
-        raise ValueError(f"Duplicate Engram n-gram orders are not allowed: {parsed}")
-    return tuple(sorted(parsed))
-
-
-def default_engram_inject_layers(n_layers: int) -> tuple[int, ...]:
-    """Select deterministic early + mid-network injection layer indices (0-based)."""
-    if n_layers <= 2:
-        return (0,)
-    early = max(0, min(n_layers - 2, max(1, n_layers // 8)))
-    mid = max(early + 1, n_layers // 2)
-    return (int(early), int(mid))
 
 
 def default_looped_partition(n_layers: int) -> tuple[int, int, int]:
@@ -99,72 +66,6 @@ def default_looped_partition(n_layers: int) -> tuple[int, int, int]:
     readout = stem
     core = n_layers - stem - readout
     return int(stem), int(core), int(readout)
-
-
-@dataclass(frozen=True)
-class EngramConfig:
-    """Configuration for 1.5 Sparse Lookup (Engram) conditional memory."""
-
-    enabled: bool = False
-    orders: tuple[int, ...] = DEFAULT_ENGRAM_ORDERS
-    include_6mer: bool = False
-    n_heads: int = DEFAULT_ENGRAM_HEADS
-    d_mem: int = DEFAULT_ENGRAM_D_MEM
-    table_multiplier: float = 4.0
-    inject_layers: tuple[int, ...] = ()
-    weight_decay: float = 0.0
-
-    def __post_init__(self) -> None:
-        raw_orders = list(self.orders)
-        if self.include_6mer and 6 not in raw_orders:
-            raw_orders.append(6)
-        canon_orders = validate_engram_orders(raw_orders)
-        object.__setattr__(self, "orders", canon_orders)
-        if self.n_heads < 1:
-            raise ValueError(f"Engram n_heads must be >= 1, got {self.n_heads}")
-        if self.d_mem < len(canon_orders) * self.n_heads:
-            raise ValueError(
-                f"d_mem ({self.d_mem}) must be >= len(orders)*n_heads "
-                f"({len(canon_orders) * self.n_heads})"
-            )
-        if self.enabled and self.table_multiplier <= 0.0:
-            raise ValueError(f"table_multiplier must be > 0, got {self.table_multiplier}")
-        object.__setattr__(self, "inject_layers", tuple(int(i) for i in self.inject_layers))
-
-    def resolved_inject_layers(self, n_layers: int) -> tuple[int, ...]:
-        if self.inject_layers:
-            for idx in self.inject_layers:
-                if not (0 <= idx < n_layers):
-                    raise ValueError(f"Engram inject layer {idx} out of range [0, {n_layers})")
-            return self.inject_layers
-        return default_engram_inject_layers(n_layers)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "enabled": bool(self.enabled),
-            "orders": list(self.orders),
-            "include_6mer": bool(self.include_6mer),
-            "n_heads": int(self.n_heads),
-            "d_mem": int(self.d_mem),
-            "table_multiplier": float(self.table_multiplier),
-            "inject_layers": list(self.inject_layers),
-            "weight_decay": float(self.weight_decay),
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any] | None) -> EngramConfig:
-        if not data:
-            return cls()
-        return cls(
-            enabled=bool(data.get("enabled", False)),
-            orders=tuple(int(x) for x in data.get("orders", DEFAULT_ENGRAM_ORDERS)),
-            include_6mer=bool(data.get("include_6mer", False)),
-            n_heads=int(data.get("n_heads", DEFAULT_ENGRAM_HEADS)),
-            d_mem=int(data.get("d_mem", DEFAULT_ENGRAM_D_MEM)),
-            table_multiplier=float(data.get("table_multiplier", 4.0)),
-            inject_layers=tuple(int(x) for x in data.get("inject_layers", ())),
-            weight_decay=float(data.get("weight_decay", 0.0)),
-        )
 
 
 @dataclass(frozen=True)
@@ -395,12 +296,11 @@ class ResidualRoutingConfig:
 
 @dataclass(frozen=True)
 class ArchitectureSpec:
-    """Complete modular architecture specification across Dense, 1.5 Engram, 1.6 Looped, and 1.7 Routing."""
+    """Complete modular architecture specification across Dense, Looped, and Residual Routing."""
 
     arch_id: str
     family: str
     scale_id: str
-    engram: EngramConfig = field(default_factory=EngramConfig)
     looped: LoopedConfig = field(default_factory=LoopedConfig)
     routing: ResidualRoutingConfig = field(default_factory=ResidualRoutingConfig)
 
@@ -422,7 +322,6 @@ class ArchitectureSpec:
             "arch_id": self.arch_id,
             "family": self.family,
             "scale_id": self.scale_id,
-            "engram": self.engram.to_dict(),
             "looped": self.looped.to_dict(),
             "routing": self.routing.to_dict(),
         }
@@ -433,7 +332,6 @@ class ArchitectureSpec:
             arch_id=str(data["arch_id"]),
             family=str(data["family"]),
             scale_id=str(data["scale_id"]),
-            engram=EngramConfig.from_dict(data.get("engram")),
             looped=LoopedConfig.from_dict(data.get("looped")),
             routing=ResidualRoutingConfig.from_dict(data.get("routing")),
         )
@@ -441,10 +339,6 @@ class ArchitectureSpec:
 
 ARCHITECTURE_PRESET_NAMES: tuple[str, ...] = (
     "dense",
-    "engram_1x",
-    "engram_4x",
-    "engram_8x",
-    "engram_4x_6mer",
     "looped_k1",
     "looped_k2",
     "looped_k4",
@@ -455,15 +349,11 @@ ARCHITECTURE_PRESET_NAMES: tuple[str, ...] = (
     "moe_2x",
     "moe_4x",
     "moe_iso_total_150m",
-    "moe_2x_engram_2x",
     "attnres_full",
     "attnres_block",
     "attnres_block_looped_k2_shared",
     "attnres_block_looped_k2_indep",
-    "attnres_block_engram_4x",
     "attnres_block_mhc",
-    "attnres_block_engram_4x_looped_k2",
-    "attnres_full_engram_4x_looped_k2",
 )
 
 
@@ -477,8 +367,6 @@ def _moe_middle_layers_for_multiplier(n_layers: int, n_moe_layers: int) -> tuple
 def build_architecture_spec(
     preset: str,
     scale_id: str = "35m",
-    *,
-    include_6mer: bool = False,
 ) -> ArchitectureSpec:
     """Build a canonical ArchitectureSpec from a named preset and dense core scale_id."""
     key = str(preset).strip().lower()
@@ -488,26 +376,6 @@ def build_architecture_spec(
 
     if key == "dense":
         return ArchitectureSpec(arch_id="dense", family="dense", scale_id=scale_id)
-
-    if key in ("engram_1x", "engram_4x", "engram_8x", "engram_4x_6mer"):
-        mult_map = {
-            "engram_1x": 1.0,
-            "engram_4x": 4.0,
-            "engram_8x": 8.0,
-            "engram_4x_6mer": 4.0,
-        }
-        use_6 = bool(include_6mer or key == "engram_4x_6mer")
-        return ArchitectureSpec(
-            arch_id=key if not (include_6mer and key != "engram_4x_6mer") else f"{key}_6mer",
-            family="s1_5_engram",
-            scale_id=scale_id,
-            engram=EngramConfig(
-                enabled=True,
-                orders=(3, 4, 5, 6) if use_6 else (3, 4, 5),
-                include_6mer=use_6,
-                table_multiplier=mult_map[key],
-            ),
-        )
 
     if key in ("looped_k1", "looped_k2", "looped_k4"):
         k_val = int(key.split("_k")[1])
@@ -565,7 +433,7 @@ def build_architecture_spec(
 
     if key == "moe_4x":
         # E=16, top_k=2 across ~82% middle layers (9/11 for 35m, 5/6 for 8m, 17/21 for 150m)
-        # -> exact 1x active FLOPs + ~4x inactive expert capacity (matching engram_4x total params!)
+        # -> exact 1x active FLOPs + ~4x inactive expert capacity
         n_moe = max(1, int(round((4.0 / 4.71) * float(n_layers))))
         return ArchitectureSpec(
             arch_id="moe_4x",
@@ -591,25 +459,6 @@ def build_architecture_spec(
                 moe_n_experts=16,
                 moe_top_k=2,
                 moe_layer_indices=_moe_middle_layers_for_multiplier(n_layers, n_moe),
-            ),
-        )
-
-    if key == "moe_2x_engram_2x":
-        # Iso-active FLOPs (35M active) & Iso-P_total (~5x P_core = 1x active + 2x MoE + 2x Engram)
-        return ArchitectureSpec(
-            arch_id="moe_2x_engram_2x",
-            family="s1_7_residual_routing",
-            scale_id=scale_id,
-            engram=EngramConfig(
-                enabled=True,
-                orders=(3, 4, 5, 6) if include_6mer else (3, 4, 5),
-                include_6mer=bool(include_6mer),
-                table_multiplier=2.0,
-            ),
-            routing=ResidualRoutingConfig(
-                use_moe=True,
-                moe_n_experts=8,
-                moe_top_k=2,
             ),
         )
 
@@ -651,20 +500,6 @@ def build_architecture_spec(
             ),
         )
 
-    if key == "attnres_block_engram_4x":
-        return ArchitectureSpec(
-            arch_id="attnres_block_engram_4x",
-            family="s1_7_residual_routing",
-            scale_id=scale_id,
-            engram=EngramConfig(
-                enabled=True,
-                orders=(3, 4, 5, 6) if include_6mer else (3, 4, 5),
-                include_6mer=bool(include_6mer),
-                table_multiplier=4.0,
-            ),
-            routing=ResidualRoutingConfig(attnres=AttnResConfig(mode="block")),
-        )
-
     if key == "attnres_block_mhc":
         return ArchitectureSpec(
             arch_id="attnres_block_mhc",
@@ -673,40 +508,6 @@ def build_architecture_spec(
             routing=ResidualRoutingConfig(
                 mhc=MHCConfig(enabled=True, n_streams=4, sinkhorn_iters=5),
                 attnres=AttnResConfig(mode="block"),
-            ),
-        )
-
-    if key == "attnres_block_engram_4x_looped_k2":
-        return ArchitectureSpec(
-            arch_id="attnres_block_engram_4x_looped_k2",
-            family="s1_7_residual_routing",
-            scale_id=scale_id,
-            engram=EngramConfig(
-                enabled=True,
-                orders=(3, 4, 5, 6) if include_6mer else (3, 4, 5),
-                include_6mer=bool(include_6mer),
-                table_multiplier=4.0,
-            ),
-            looped=LoopedConfig(enabled=True, k_loop=2, max_loop_steps=4),
-            routing=ResidualRoutingConfig(
-                attnres=AttnResConfig(mode="block", loop_share_queries=False)
-            ),
-        )
-
-    if key == "attnres_full_engram_4x_looped_k2":
-        return ArchitectureSpec(
-            arch_id="attnres_full_engram_4x_looped_k2",
-            family="s1_7_residual_routing",
-            scale_id=scale_id,
-            engram=EngramConfig(
-                enabled=True,
-                orders=(3, 4, 5, 6) if include_6mer else (3, 4, 5),
-                include_6mer=bool(include_6mer),
-                table_multiplier=4.0,
-            ),
-            looped=LoopedConfig(enabled=True, k_loop=2, max_loop_steps=4),
-            routing=ResidualRoutingConfig(
-                attnres=AttnResConfig(mode="full", loop_share_queries=False)
             ),
         )
 
@@ -813,15 +614,11 @@ class ArchitectureRunSpec:
     def canonical_campaign_subdir(self) -> str:
         if self.pool_type == "natural":
             return "s2_1_natural_seq"
-        if self.run_id.startswith("s1_7_"):
+        if self.run_id.startswith("s1_7_") or self.architecture.family == "s1_7_residual_routing":
             return "s1_7_residual_routing"
-        if self.architecture.family == "s1_5_engram":
-            return "s1_5_engram"
         if self.architecture.family == "s1_6_looped":
             return "s1_6_looped"
-        if self.architecture.family == "s1_7_residual_routing":
-            return "s1_7_residual_routing"
-        return "s1_5_engram"
+        return "dense"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -931,13 +728,9 @@ __all__ = [
     "ArchitectureSpec",
     "AttnResConfig",
     "BOS_TOKEN_ID",
-    "DEFAULT_ENGRAM_D_MEM",
-    "DEFAULT_ENGRAM_HEADS",
-    "DEFAULT_ENGRAM_ORDERS",
     "DEFAULT_MAX_SEQ_LEN",
     "DEFAULT_MILESTONE_EPOCHS",
     "EXTENDED_SCALE_ORDER",
-    "EngramConfig",
     "FIXED_INPUT_VOCAB_SIZE",
     "FIXED_MASK_OBJECTIVE_RATES",
     "FIXED_SEQ_LEN",
@@ -948,7 +741,6 @@ __all__ = [
     "LR_SCHEDULES",
     "LoopedConfig",
     "MASK_TOKEN_ID",
-    "MAX_ENGRAM_NGRAM_ORDER",
     "MHCConfig",
     "OPTIMIZERS",
     "PAD_TOKEN_ID",
@@ -962,11 +754,9 @@ __all__ = [
     "canonicalize_objective",
     "choose_milestone_epochs",
     "default_attnres_blocks",
-    "default_engram_inject_layers",
     "default_looped_partition",
     "default_mask_rate_for_objective",
     "is_fixed_mask_objective",
     "objective_display_name",
     "slugify_token",
-    "validate_engram_orders",
 ]

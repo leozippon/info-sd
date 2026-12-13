@@ -53,7 +53,7 @@ def read_run(run_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
     run_id = run_ids[0]
     log = read_step_log(run_dir / "step_logs", run_id)
     milestones = [
-        load_infosd_json(p, include_legacy_aliases=False)["milestone"]
+        load_infosd_json(p)["milestone"]
         for p in sorted((run_dir / "milestones").glob(f"{run_id}_step_*.json"))
     ]
     milestones = [m for m in milestones if int(m["global_step"]) <= log.n_steps]

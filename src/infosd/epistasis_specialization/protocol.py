@@ -41,7 +41,7 @@ from ..distributed_eval import (
     resolve_eval_dist_context,
     stripe_canonical_batches,
 )
-from ..multimodal.data import discretize_local_3di_fallback, encode_3di_sequence
+from ..core.fold_geometry import discretize_local_3di_fallback, encode_3di_sequence
 from ..panmodal_arena.evaluation import FamilyHomologBank, unwrap_arena_model
 from ..panmodal_arena.models import (
     ArenaTransformerBlock,

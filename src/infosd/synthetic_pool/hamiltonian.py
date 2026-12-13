@@ -1,10 +1,10 @@
-"""Exact tractable block-tree protein Hamiltonian (K_univ + K_spec + K_res).
+"""Exact tractable block-tree protein Hamiltonian (K_global + K_cluster + K_instance).
 
 Constructs a zero-burn-in, analytically normalized generative distribution over
 canonical 20-AA sequences of length ``L = 256`` across ``M_seen = 4,096`` training
-families and ``M_unseen = 512`` disjoint held-out families:
+clusters and ``M_unseen = 512`` disjoint held-out clusters:
 
-1. ``K_univ`` (shared across all 4,608 families):
+1. ``K_global`` (shared across all 4,608 clusters):
    - Local ``3/4/5-mer`` stereochemical grammar on 48 contiguous motif blocks
      (16 x 3-mer exact 20^3 tables, 16 x 4-mer 5-class stereochemical tables,
      16 x 5-mer 5-class stereochemical tables; 192 residues total).
@@ -14,13 +14,13 @@ families and ``M_unseen = 512`` disjoint held-out families:
      ``u_2 = g_2(u_1, S_{i_2})`` determine the 3-hop target class ``u_3`` biasing
      ``S_{i_3}`` (64 residues total; ``192 + 64 = 256``).
 
-2. ``K_spec`` (per family ``m in 0..4607``):
+2. ``K_cluster`` (per cluster ``m in 0..4607``, with cross-cluster motif sharing ``alpha``):
    - Compact 3D ``C_alpha`` fold scaffold ``X_scaffold[m]`` in ``R^{256 x 3}`` with
      exact ``3.80 A`` virtual bond steps, secondary structure segments, continuous
      residue burial ``b_i in [0, 1]``, and long-range contact map ``C_{ij}``
      (``|i - j| >= 24``, ``d_{ij} < 8.5 A``).
    - Site preferences ``h_i^{(m)}`` combining 3D burial/curvature propensity and
-     sparse family conservation, plus up to ``K_contacts = 20`` disjoint long-range
+     sparse cluster conservation, plus up to ``K_contacts = 20`` disjoint long-range
      pairwise contact couplings ``J_{ij}^{(m)}`` drawn along ``C_{ij} = 1`` with
      at most one contact edge incident to each local motif block so every connected
      component remains an exact low-treewidth block-tree.
@@ -131,11 +131,20 @@ class HamiltonianConfig:
     beta_site_sparse: float = 2.15
     site_sparse_prob: float = 0.35
     beta_contact: float = 1.38
+    motif_sharing_alpha: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not (0.0 < float(self.motif_sharing_alpha) <= 1.0) or not math.isfinite(
+            float(self.motif_sharing_alpha)
+        ):
+            raise ValueError(
+                f"motif_sharing_alpha must be in (0, 1], got {self.motif_sharing_alpha!r}"
+            )
 
 
 @dataclass
 class SyntheticHamiltonian:
-    """Complete frozen parameters of ``K_univ`` and ``K_spec`` across all 4,608 families."""
+    """Complete frozen parameters of ``K_global`` and ``K_cluster`` across all 4,608 clusters."""
 
     config: HamiltonianConfig
     # Universal topology (partition of 0..255 into 64 chord sites + 48 local motif blocks)
@@ -165,13 +174,35 @@ class SyntheticHamiltonian:
     contact_rel_pos: np.ndarray        # int8[4608, 20, 2]  offset inside block
     contact_couplings: np.ndarray      # float32[4608, 20, 20, 20] J_{ij}^{(m)}(a, b)
     log_z_families: np.ndarray         # float64[4608] exact analytical log Z^{(m)}
+    motif_table_ids: np.ndarray | None = None  # int32[M_train, 48] opened/reused block table IDs
+
+    def compute_distinct_motif_counts(
+        self,
+        m_tiers: tuple[int, ...] | list[int] = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096),
+    ) -> dict[int, int]:
+        """Return exact count ``U(M)`` of distinct cluster motif tables across prefix ``0..M-1``."""
+        out: dict[int, int] = {}
+        if self.motif_table_ids is not None:
+            m_avail = int(self.motif_table_ids.shape[0])
+            for m_val in m_tiers:
+                if int(m_val) <= m_avail:
+                    sub = self.motif_table_ids[: int(m_val)]
+                    out[int(m_val)] = int(
+                        sum(int(np.unique(sub[:, b]).size) for b in range(sub.shape[1]))
+                    )
+        else:
+            m_avail = int(self.scaffolds_xyz.shape[0])
+            for m_val in m_tiers:
+                if int(m_val) <= m_avail:
+                    out[int(m_val)] = int(N_LOCAL_BLOCKS * int(m_val))
+        return out
 
     def to_npz_dict(self) -> dict[str, np.ndarray]:
         """Serialize all Hamiltonian arrays into a flat NumPy archive dictionary."""
         cfg_json = np.frombuffer(
             repr(self.config.__dict__).encode("utf-8"), dtype=np.uint8
         ).copy()
-        return {
+        out = {
             "config_Seed_and_betas": np.array(
                 [
                     float(self.config.master_seed),
@@ -185,6 +216,7 @@ class SyntheticHamiltonian:
                     self.config.beta_site_sparse,
                     self.config.site_sparse_prob,
                     self.config.beta_contact,
+                    self.config.motif_sharing_alpha,
                 ],
                 dtype=np.float64,
             ),
@@ -213,12 +245,16 @@ class SyntheticHamiltonian:
             "contact_couplings": self.contact_couplings,
             "log_z_families": self.log_z_families,
         }
+        if self.motif_table_ids is not None:
+            out["motif_table_ids"] = self.motif_table_ids
+        return out
 
     @classmethod
     def from_npz(cls, path_or_npz: Any) -> SyntheticHamiltonian:
         """Load frozen ``SyntheticHamiltonian`` from ``hamiltonian_params.npz``."""
         data = np.load(path_or_npz, allow_pickle=False) if not isinstance(path_or_npz, MappingViewTypes) else path_or_npz
         arr = data["config_Seed_and_betas"]
+        alpha = float(arr[11]) if len(arr) >= 12 else 1.0
         cfg = HamiltonianConfig(
             master_seed=int(round(float(arr[0]))),
             beta_3mer=float(arr[1]),
@@ -231,6 +267,12 @@ class SyntheticHamiltonian:
             beta_site_sparse=float(arr[8]),
             site_sparse_prob=float(arr[9]),
             beta_contact=float(arr[10]),
+            motif_sharing_alpha=alpha,
+        )
+        motif_ids = (
+            np.array(data["motif_table_ids"], dtype=np.int32)
+            if "motif_table_ids" in data
+            else None
         )
         return cls(
             config=cfg,
@@ -257,6 +299,7 @@ class SyntheticHamiltonian:
             contact_rel_pos=np.array(data["contact_rel_pos"], dtype=np.int8),
             contact_couplings=np.array(data["contact_couplings"], dtype=np.float32),
             log_z_families=np.array(data["log_z_families"], dtype=np.float64),
+            motif_table_ids=motif_ids,
         )
 
 
@@ -1294,10 +1337,136 @@ def compute_multihop_circuit_targets(
     return u1, u2, u3, pos_labels
 
 
+def _apply_motif_sharing(
+    cfg: HamiltonianConfig,
+    *,
+    m_train: int,
+    blocks_3mer: np.ndarray,
+    blocks_4mer: np.ndarray,
+    blocks_5mer: np.ndarray,
+    site_fields: np.ndarray,
+    contact_block_ids: np.ndarray,
+    contact_couplings: np.ndarray,
+) -> np.ndarray:
+    """Apply cross-cluster motif-table sharing across ``B = 48`` block modules.
+
+    For each block module ``b in 0..47``, clusters ``0..m_train-1`` are ordered by
+    an independent seeded dyadic-shell permutation so every canonical prefix ``0..M-1``
+    bijectively maps to ranks ``1..M``. Rank ``r`` opens a fresh motif table drawn
+    i.i.d. from ``G_0`` when ``floor(r^alpha) > floor((r-1)^alpha)``, and otherwise
+    reuses uniformly from the ``floor(r^alpha)`` opened tables in module ``b``.
+    Unseen-fold clusters ``m >= m_train`` remain untouched (fresh draws from ``G_0``).
+    """
+    alpha = float(cfg.motif_sharing_alpha)
+    table_ids = np.zeros((m_train, N_LOCAL_BLOCKS), dtype=np.int32)
+    if alpha >= 1.0 - 1e-12:
+        for b in range(N_LOCAL_BLOCKS):
+            rng_b = np.random.Generator(np.random.PCG64(cfg.master_seed + 7919 + b))
+            perm = np.arange(m_train, dtype=np.int32)
+            lo = 0
+            shell = 16
+            while lo < m_train:
+                hi = min(m_train, shell)
+                perm[lo:hi] = lo + rng_b.permutation(hi - lo)
+                lo = hi
+                shell *= 2
+            table_ids[:, b] = perm
+        return table_ids
+
+    pos_modules: list[list[int]] = []
+    for sc in range(N_BLOCKS_PER_ORDER):
+        base = sc * 16
+        pos_modules.append(list(map(int, blocks_3mer[sc])) + [base + 0, base + 4])
+    for sc in range(N_BLOCKS_PER_ORDER):
+        base = sc * 16
+        pos_modules.append(list(map(int, blocks_4mer[sc])) + [base + 9])
+    for sc in range(N_BLOCKS_PER_ORDER):
+        base = sc * 16
+        pos_modules.append(list(map(int, blocks_5mer[sc])) + [base + 15])
+
+    site_raw = site_fields[:m_train].copy()
+    coup_raw = contact_couplings[:m_train].copy()
+
+    hydro = AA_PHYSCHEM_20X3[:, 0].copy()
+    hydro -= hydro.mean()
+    vol = AA_PHYSCHEM_20X3[:, 1].copy()
+    vol -= vol.mean()
+    charge = np.zeros(VOCAB_AA, dtype=np.float32)
+    for ch, val in (("D", -1.0), ("E", -1.0), ("K", 1.0), ("R", 1.0), ("H", 0.4)):
+        charge[AA20.index(ch)] = val
+    base_pair = _zero_sum_marginalize_nd(
+        (
+            -0.55 * np.outer(hydro, hydro)
+            + 0.45 * np.outer(charge, charge)
+            + 0.18 * np.outer(vol, vol)
+        ).astype(np.float32)
+    )
+    rng_j = np.random.Generator(np.random.PCG64(cfg.master_seed + 8881))
+
+    # Index any existing G_0 contact coupling matrix for (m, b_owner) so opened tables reuse exact G_0 draws
+    existing_j: dict[tuple[int, int], np.ndarray] = {}
+    for m in range(m_train):
+        for slot in range(contact_block_ids.shape[1]):
+            bi = int(contact_block_ids[m, slot, 0])
+            bj = int(contact_block_ids[m, slot, 1])
+            if bi < 0:
+                continue
+            b_own = min(bi, bj)
+            if (m, b_own) not in existing_j:
+                existing_j[(m, b_own)] = coup_raw[m, slot].copy()
+
+    j_tables: dict[tuple[int, int], np.ndarray] = {}
+    for b in range(N_LOCAL_BLOCKS):
+        rng_b = np.random.Generator(np.random.PCG64(cfg.master_seed + 7919 + b))
+        perm = np.arange(m_train, dtype=np.int32)
+        lo = 0
+        shell = 16
+        while lo < m_train:
+            hi = min(m_train, shell)
+            perm[lo:hi] = lo + rng_b.permutation(hi - lo)
+            lo = hi
+            shell *= 2
+
+        opened_src: list[int] = []
+        for r in range(1, m_train + 1):
+            m = int(perm[r - 1])
+            k_curr = int(math.floor(float(r) ** alpha))
+            k_prev = int(math.floor(float(r - 1) ** alpha))
+            if k_curr > k_prev or not opened_src:
+                tid = len(opened_src)
+                opened_src.append(m)
+                if (m, b) in existing_j:
+                    j_tables[(b, tid)] = existing_j[(m, b)]
+                else:
+                    coev = rng_j.standard_normal((VOCAB_AA, VOCAB_AA)).astype(np.float32) * 0.42
+                    coev = 0.5 * (coev + coev.T)
+                    dw = float(rng_j.uniform(0.65, 1.35))
+                    j_tables[(b, tid)] = (
+                        cfg.beta_contact * dw * _zero_sum_marginalize_nd(base_pair + coev)
+                    )
+            else:
+                tid = int(rng_b.integers(0, len(opened_src)))
+            table_ids[m, b] = tid
+            src_m = opened_src[tid]
+            site_fields[m, pos_modules[b], :] = site_raw[src_m, pos_modules[b], :]
+
+    for m in range(m_train):
+        for slot in range(contact_block_ids.shape[1]):
+            bi = int(contact_block_ids[m, slot, 0])
+            bj = int(contact_block_ids[m, slot, 1])
+            if bi < 0:
+                continue
+            b_own = min(bi, bj)
+            contact_couplings[m, slot] = j_tables[(b_own, int(table_ids[m, b_own]))]
+
+    return table_ids
+
+
 def build_synthetic_hamiltonian(
     config: HamiltonianConfig | None = None,
     *,
     n_families: int = M_TOTAL_FAMILIES,
+    n_seen_families: int | None = None,
     device: torch.device | str = "cpu",
 ) -> SyntheticHamiltonian:
     """Build and analytically normalize the full ``SyntheticHamiltonian``."""
@@ -1325,6 +1494,25 @@ def build_synthetic_hamiltonian(
         contacts_packed=contacts_packed,
     )
 
+    eff_seen = (
+        int(n_seen_families)
+        if n_seen_families is not None
+        else min(int(n_families), M_SEEN_FAMILIES)
+    )
+    eff_seen = max(0, min(int(n_families), eff_seen))
+    motif_table_ids: np.ndarray | None = None
+    if eff_seen > 0:
+        motif_table_ids = _apply_motif_sharing(
+            cfg,
+            m_train=eff_seen,
+            blocks_3mer=b3,
+            blocks_4mer=b4,
+            blocks_5mer=b5,
+            site_fields=site_fields,
+            contact_block_ids=c_blks,
+            contact_couplings=c_coups,
+        )
+
     # Instantiate temporary Hamiltonian with placeholder log_z, then solve exact float64 log_z!
     ham = SyntheticHamiltonian(
         config=cfg,
@@ -1351,6 +1539,7 @@ def build_synthetic_hamiltonian(
         contact_rel_pos=c_rels,
         contact_couplings=c_coups,
         log_z_families=np.zeros(n_families, dtype=np.float64),
+        motif_table_ids=motif_table_ids,
     )
 
     solver = ExactBlockTreeSolver(ham, device=dev)

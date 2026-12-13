@@ -109,7 +109,7 @@ def _write_run(run_dir: Path, *, p_total: int, offset: float, sec_per_step: floa
         (run_dir / "milestones" / f"{RUN_ID}_step_{step:07d}.json").write_text(json.dumps({"milestone": {
             "global_step": step, "realized_tokens_seen": step * STEP_TOKENS, "eval_wall_sec": 2.0,
             "L_T": held_out, "L_H": held_out + 0.1, "L_F": held_out + 0.3, "Delta_cal": 0.01,
-            "delta_h_shared_cal": 4.3 - held_out + (0.002 if step % 100 else -0.002), "delta_h_family": 0.2,
+            "delta_h_global_cal": 4.3 - held_out + (0.002 if step % 100 else -0.002), "delta_h_cluster": 0.2,
         }}), encoding="utf-8")
 
 
@@ -131,8 +131,8 @@ def test_cli_compares_sizes_at_matched_steps_and_equal_compute(tmp_path: Path) -
         200 * STEP_TOKENS / (2.0 + 199 * 4.0) / 8
     )
     noise = big["monitored_slope_noise"]["gains"]
-    assert noise["delta_h_family"]["noise_sd_bits_per_res"] == pytest.approx(0.0, abs=1e-12)
-    assert noise["delta_h_shared_cal"]["noise_sd_bits_per_res"] > 0.0
+    assert noise["delta_h_cluster"]["noise_sd_bits_per_res"] == pytest.approx(0.0, abs=1e-12)
+    assert noise["delta_h_global_cal"]["noise_sd_bits_per_res"] > 0.0
 
     rows = doc["size_comparison"]["matched_steps"]
     assert [(r["global_step"], r["repeated_exposure"]) for r in rows] == [(50, False), (100, False), (150, False), (200, True)]

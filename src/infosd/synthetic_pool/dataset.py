@@ -28,13 +28,10 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from ..memory_capacity.spec import (
-    C_GRID_PRIOR_BITS_PER_PARAM,
-    SCALE_SPECS,
-    solve_sequence_count_for_entropy,
-)
+from ..supply_demand.spec import SCALE_ORDER, SCALE_SPECS
 from .hamiltonian import (
     ExactBlockTreeSolver,
+    LN2,
     M_SEEN_FAMILIES,
     N_HOLDOUT_EVAL,
     N_TRAIN_SEQUENCES,
@@ -50,15 +47,274 @@ from .multimodal_tracks import (
     sample_multimodal_tracks,
 )
 
+C_GRID_PRIOR_BITS_PER_PARAM: float = 3.5
+DEFAULT_DATA_CHUNK_SIZE: int = 65_536
+
 CANONICAL_LOCAL_FROZEN_ROOT = Path(
-    "/Data/lzp/plm-capability-boundaries/output/canonical/s1_0_frozen_pools"
+    "/Data/lzp/plm-capability-boundaries/output/canonical/frozen_pools"
 )
 CANONICAL_CUIHU_FROZEN_ROOT = Path(
-    "/mnt/c20250608/liuzipeng/plm-capability-boundaries/data/s1_0_frozen_pools"
+    "/mnt/c20250608/liuzipeng/plm-capability-boundaries/data/frozen_pools"
 )
 ALT_CUIHU_FROZEN_ROOT = Path(
-    "/mnt/c20250608/liuzipeng/data/s1_0_frozen_pools"
+    "/mnt/c20250608/liuzipeng/data/frozen_pools"
 )
+
+
+def dataset_entropy_bits(
+    n_sequences: int,
+    seq_len: int = SEQ_LEN,
+    vocab_size: int = VOCAB_AA,
+) -> float:
+    """Unordered distinct-set entropy N * L * log2(V) - log2(N!) in bits."""
+    if n_sequences < 0:
+        raise ValueError(f"n_sequences must be >= 0, got {n_sequences}")
+    if seq_len < 1 or vocab_size < 2:
+        raise ValueError(f"Invalid seq_len={seq_len} or vocab_size={vocab_size}")
+    if n_sequences == 0:
+        return 0.0
+    return (
+        float(n_sequences) * float(seq_len) * math.log2(float(vocab_size))
+        - math.lgamma(n_sequences + 1) / LN2
+    )
+
+
+def solve_sequence_count_for_entropy(
+    target_bits: float,
+    seq_len: int = SEQ_LEN,
+    vocab_size: int = VOCAB_AA,
+) -> int:
+    """Exact binary search for smallest N >= 1 with dataset_entropy_bits(N) >= target_bits."""
+    if not math.isfinite(target_bits):
+        raise ValueError(f"target_bits must be finite, got {target_bits!r}")
+    if seq_len < 1 or vocab_size < 2:
+        raise ValueError(f"Invalid seq_len={seq_len} or vocab_size={vocab_size}")
+
+    seq_null_bits = float(seq_len) * math.log2(float(vocab_size))
+    if target_bits <= dataset_entropy_bits(1, seq_len=seq_len, vocab_size=vocab_size):
+        return 1
+
+    lo = 1
+    hi = max(2, int(target_bits / max(1.0, seq_null_bits - 32.0)))
+    while dataset_entropy_bits(hi, seq_len=seq_len, vocab_size=vocab_size) < target_bits:
+        if math.log2(float(hi)) >= seq_null_bits:
+            raise ValueError(
+                f"target_bits={target_bits} exceeds maximum distinct-set entropy for "
+                f"seq_len={seq_len}, vocab_size={vocab_size}"
+            )
+        lo = hi
+        hi *= 2
+        if math.log2(float(hi)) > seq_null_bits:
+            hi = int(vocab_size ** seq_len)
+            if dataset_entropy_bits(hi, seq_len=seq_len, vocab_size=vocab_size) < target_bits:
+                raise ValueError(
+                    f"target_bits={target_bits} exceeds maximum distinct-set entropy"
+                )
+            break
+
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if dataset_entropy_bits(mid, seq_len=seq_len, vocab_size=vocab_size) >= target_bits:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+
+
+def compute_row_hashes_uint64(
+    sequences: np.ndarray,
+    *,
+    row_chunk_size: int = DEFAULT_DATA_CHUNK_SIZE,
+) -> np.ndarray:
+    """Compute a fast SplitMix64 row digest over uint8 sequences of shape (N, L)."""
+    if sequences.ndim != 2 or sequences.dtype != np.uint8:
+        raise ValueError(
+            f"compute_row_hashes_uint64 expects 2D uint8 array, got shape={sequences.shape}, "
+            f"dtype={sequences.dtype}"
+        )
+    n_rows, seq_len = sequences.shape
+    out = np.empty(n_rows, dtype=np.uint64)
+    if n_rows == 0:
+        return out
+
+    pad_bytes = (-seq_len) % 8
+    c0 = np.uint64(0x9E3779B97F4A7C15)
+    m1 = np.uint64(0xBF58476D1CE4E5B9)
+    m2 = np.uint64(0x94D049BB133111EB)
+    m3 = np.uint64(0xD6E8FEB86659FD93)
+    add_c = np.uint64(0xA5A5A5A5A5A5A5A5)
+    s30 = np.uint64(30)
+    s27 = np.uint64(27)
+    s31 = np.uint64(31)
+    s32 = np.uint64(32)
+    init_val = np.uint64(0x9E3779B97F4A7C15 ^ seq_len)
+
+    with np.errstate(over="ignore"):
+        for start in range(0, n_rows, row_chunk_size):
+            end = min(n_rows, start + row_chunk_size)
+            chunk = np.ascontiguousarray(sequences[start:end])
+            if pad_bytes > 0:
+                padded = np.zeros((end - start, seq_len + pad_bytes), dtype=np.uint8)
+                padded[:, :seq_len] = chunk
+                words = padded.view(np.uint64)
+            else:
+                words = chunk.view(np.uint64)
+
+            h = np.full(end - start, init_val, dtype=np.uint64)
+            for col in range(words.shape[1]):
+                k = words[:, col] + c0 + np.uint64(col)
+                k = (k ^ (k >> s30)) * m1
+                k = (k ^ (k >> s27)) * m2
+                k = k ^ (k >> s31)
+                h = (h ^ k) * m3 + add_c
+                h = h ^ (h >> s32)
+            out[start:end] = h
+
+    return out
+
+
+def verify_and_deduplicate_sequences(
+    sequences: np.ndarray,
+    *,
+    data_seed: int,
+    vocab_size: int = VOCAB_AA,
+    max_attempts_per_row: int = 10_000,
+) -> tuple[np.ndarray, int]:
+    """Verify exact sequence uniqueness via 64-bit row hash + byte check."""
+    if sequences.ndim != 2 or sequences.dtype != np.uint8:
+        raise ValueError("sequences must be a 2D uint8 array")
+    n_rows, seq_len = sequences.shape
+    if n_rows <= 1:
+        return sequences, 0
+    if math.log2(float(n_rows)) > float(seq_len) * math.log2(float(vocab_size)):
+        raise ValueError(
+            f"Cannot generate {n_rows} unique sequences when vocab_size**seq_len = "
+            f"{vocab_size}**{seq_len}"
+        )
+
+    hashes = compute_row_hashes_uint64(sequences)
+    order = np.argsort(hashes, kind="mergesort")
+    sorted_hashes = hashes[order]
+    if not np.any(sorted_hashes[1:] == sorted_hashes[:-1]):
+        return sequences, 0
+
+    duplicate_indices: list[int] = []
+    idx = 0
+    while idx < n_rows - 1:
+        if sorted_hashes[idx] != sorted_hashes[idx + 1]:
+            idx += 1
+            continue
+        run_end = idx + 2
+        while run_end < n_rows and sorted_hashes[run_end] == sorted_hashes[idx]:
+            run_end += 1
+        group_rows = order[idx:run_end]
+        kept: list[int] = []
+        for row_idx_np in group_rows:
+            r_i = int(row_idx_np)
+            if any(bool(np.array_equal(sequences[r_i], sequences[prev_i])) for prev_i in kept):
+                duplicate_indices.append(r_i)
+            else:
+                kept.append(r_i)
+        idx = run_end
+
+    if not duplicate_indices:
+        return sequences, 0
+
+    duplicate_indices.sort()
+    hash_to_rows: dict[int, list[int]] = {}
+    dup_set = set(duplicate_indices)
+    for r_i in range(n_rows):
+        if r_i not in dup_set:
+            hash_to_rows.setdefault(int(hashes[r_i]), []).append(r_i)
+
+    n_resampled = 0
+    for dup_i in duplicate_indices:
+        resolved = False
+        for attempt in range(max_attempts_per_row):
+            resample_rng = np.random.Generator(
+                np.random.PCG64([int(data_seed), int(dup_i), int(attempt), 0x517CC1B7])
+            )
+            candidate = resample_rng.integers(0, vocab_size, size=(1, seq_len), dtype=np.uint8)
+            cand_h = int(compute_row_hashes_uint64(candidate)[0])
+            bucket = hash_to_rows.get(cand_h, [])
+            if not any(bool(np.array_equal(candidate[0], sequences[p_i])) for p_i in bucket):
+                sequences[dup_i] = candidate[0]
+                hashes[dup_i] = np.uint64(cand_h)
+                hash_to_rows.setdefault(cand_h, []).append(dup_i)
+                n_resampled += 1
+                resolved = True
+                break
+        if not resolved:
+            raise RuntimeError(
+                f"Failed to deduplicate row {dup_i} after {max_attempts_per_row} attempts"
+            )
+
+    return sequences, n_resampled
+
+
+def generate_iid_aa_dataset(
+    n_sequences: int,
+    *,
+    seq_len: int = SEQ_LEN,
+    vocab_size: int = VOCAB_AA,
+    data_seed: int = 20261127,
+    data_cache_dir: Path | str | None = None,
+    verify_unique: bool = True,
+    chunk_size: int = DEFAULT_DATA_CHUNK_SIZE,
+) -> np.ndarray:
+    """Generate or load deterministic (n_sequences, seq_len) uint8 sequences in {0..vocab_size-1}."""
+    if n_sequences < 1:
+        raise ValueError(f"n_sequences must be >= 1, got {n_sequences}")
+    if seq_len < 1:
+        raise ValueError(f"seq_len must be >= 1, got {seq_len}")
+    if not (2 <= vocab_size <= 255):
+        raise ValueError(f"vocab_size must be in [2, 255], got {vocab_size}")
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+
+    cache_path: Path | None = None
+    if data_cache_dir is not None:
+        cache_path = (
+            Path(data_cache_dir)
+            / f"iid_aa{vocab_size}_L{seq_len}_seed{data_seed}_N{n_sequences}.npy"
+        )
+        if cache_path.is_file():
+            cached = np.load(cache_path, allow_pickle=False)
+            if (
+                cached.ndim == 2
+                and cached.shape == (n_sequences, seq_len)
+                and cached.dtype == np.uint8
+            ):
+                return np.ascontiguousarray(cached)
+
+    rng = np.random.Generator(np.random.PCG64(int(data_seed)))
+    sequences = np.empty((n_sequences, seq_len), dtype=np.uint8)
+    for start in range(0, n_sequences, chunk_size):
+        block = rng.integers(0, vocab_size, size=(chunk_size, seq_len), dtype=np.uint8)
+        take = min(chunk_size, n_sequences - start)
+        sequences[start : start + take] = block[:take]
+
+    if verify_unique:
+        sequences, _ = verify_and_deduplicate_sequences(
+            sequences,
+            data_seed=data_seed,
+            vocab_size=vocab_size,
+        )
+
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_path.with_name(f".{cache_path.name}.tmp-{os.getpid()}.npy")
+        try:
+            with tmp_path.open("wb") as handle:
+                np.save(handle, sequences, allow_pickle=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            tmp_path.replace(cache_path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink()
+
+    return sequences
 
 HOLDOUT_SPLIT_ALIASES: dict[str, str] = {
     "train": "train_eval",
@@ -470,6 +726,90 @@ class SyntheticPoolStore:
             m_families=M_families,
             tracks=tracks_norm,
         )
+
+    def get_holdout_sets(
+        self,
+        split: str,
+        *,
+        M_families: int = M_SEEN_FAMILIES,
+        max_sequences: int | None = N_HOLDOUT_EVAL,
+        tracks: tuple[str, ...] = ("s", "z1", "z2", "x_cont"),
+    ) -> list[SyntheticSliceView]:
+        """Return 3 mutually non-overlapping independent holdout sets for ``split``."""
+        canon = HOLDOUT_SPLIT_ALIASES.get(split.strip().lower())
+        if canon is None:
+            raise ValueError(
+                f"Unknown holdout split {split!r}; expected one of {sorted(HOLDOUT_SPLIT_ALIASES)}"
+            )
+        if M_families < 1 or M_families > self.n_seen_families:
+            raise ValueError(f"M_families must be in [1, {self.n_seen_families}], got {M_families}")
+        tracks_norm = tuple(t.lower() for t in tracks)
+        prefix = "unseen_homolog" if canon == "unseen_seq_seen_family" else "unseen_fold" if canon == "unseen_family" else None
+
+        if prefix is not None and f"{prefix}_set0_sequences" in self._holdouts_npz:
+            views: list[SyntheticSliceView] = []
+            for s_idx in range(3):
+                key = f"{prefix}_set{s_idx}"
+                seqs = self._holdouts_npz[f"{key}_sequences"]
+                fids = self._holdouts_npz[f"{key}_family_id"]
+                z1 = self._holdouts_npz[f"{key}_z1"] if "z1" in tracks_norm else None
+                z2 = self._holdouts_npz[f"{key}_z2"] if "z2" in tracks_norm else None
+                x_cont = self._holdouts_npz[f"{key}_x_cont"] if "x_cont" in tracks_norm else None
+                if prefix == "unseen_homolog":
+                    mask = fids < M_families
+                    seqs, fids = seqs[mask], fids[mask]
+                    z1 = z1[mask] if z1 is not None else None
+                    z2 = z2[mask] if z2 is not None else None
+                    x_cont = x_cont[mask] if x_cont is not None else None
+                if max_sequences is not None and seqs.shape[0] > max_sequences:
+                    stride_idx = np.linspace(0, seqs.shape[0] - 1, int(max_sequences), dtype=np.int64)
+                    seqs, fids = seqs[stride_idx], fids[stride_idx]
+                    z1 = z1[stride_idx] if z1 is not None else None
+                    z2 = z2[stride_idx] if z2 is not None else None
+                    x_cont = x_cont[stride_idx] if x_cont is not None else None
+                views.append(
+                    SyntheticSliceView(
+                        name=f"{key}_M{M_families}",
+                        sequences=seqs,
+                        family_ids=fids,
+                        z1=z1,
+                        z2=z2,
+                        x_cont=x_cont,
+                        m_families=M_families,
+                        tracks=tracks_norm,
+                    )
+                )
+            return views
+
+        # Fallback: partition single holdout into 3 disjoint non-overlapping slices
+        base = self.get_holdout(split, M_families=M_families, max_sequences=None, tracks=tracks)
+        views = []
+        for s_idx in range(3):
+            sl = slice(s_idx, None, 3)
+            seqs = base.sequences[sl]
+            fids = base.family_ids[sl]
+            z1 = base.z1[sl] if base.z1 is not None else None
+            z2 = base.z2[sl] if base.z2 is not None else None
+            x_cont = base.x_cont[sl] if base.x_cont is not None else None
+            if max_sequences is not None and seqs.shape[0] > max_sequences:
+                stride_idx = np.linspace(0, seqs.shape[0] - 1, int(max_sequences), dtype=np.int64)
+                seqs, fids = seqs[stride_idx], fids[stride_idx]
+                z1 = z1[stride_idx] if z1 is not None else None
+                z2 = z2[stride_idx] if z2 is not None else None
+                x_cont = x_cont[stride_idx] if x_cont is not None else None
+            views.append(
+                SyntheticSliceView(
+                    name=f"{base.name}_set{s_idx}",
+                    sequences=seqs,
+                    family_ids=fids,
+                    z1=z1,
+                    z2=z2,
+                    x_cont=x_cont,
+                    m_families=M_families,
+                    tracks=tracks_norm,
+                )
+            )
+        return views
 
     def get_all_holdouts(
         self,

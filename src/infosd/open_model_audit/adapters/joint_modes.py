@@ -67,7 +67,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-from src.infosd.core.arms import AA20
+from src.infosd.core.amino_acids import AA20
 
 #: The literal Galactica's released pretokenizer splits on and removes. Declared
 #: here because it is part of the rendering, not a property of any one model
@@ -156,8 +156,7 @@ class JointRendering:
     statement that its rendering prefixes nothing: ProLLaMA's and LLaMA-2's
     tokenizers prepend ``<s>`` under the same call and neither family's prefix has
     been priced, so neither declares one. :func:`prefix_marker_ids` is the door a
-    measurement resolves it through, and the counterpart of
-    :func:`src.infosd.core.arms.rendering_marker_ids` for the panel's own prefixes.
+    measurement resolves it through.
     """
 
     name: str
@@ -267,7 +266,7 @@ class JointRendering:
         if illegal:
             raise ValueError(
                 f"{self.name}: sequence carries non-canonical symbols {illegal}; the "
-                "residue alphabet this rendering is declared over is src.infosd.core.arms.AA20"
+                "residue alphabet this rendering is declared over is src.infosd.core.amino_acids.AA20"
             )
         escape = (self.residue_escape or "") if variant == DECLARED else ""
         body = "".join(escape + residue for residue in sequence)
@@ -445,9 +444,7 @@ def encode(tokenizer: Any, text: str) -> list[int]:
 def prefix_marker_ids(tokenizer: Any, declaration: JointRendering) -> tuple[int, ...]:
     """Ids of the token a rendering's post-processor puts in front of its text.
 
-    The joint families' door to the question
-    :func:`src.infosd.core.arms.rendering_marker_ids` answers for an ``Arm``,
-    resolved from the rendering's own declaration so that no caller spells a
+    Resolved from the rendering's own declaration so that no caller spells a
     marker's id by hand. A measurement that has to know which positions of a
     rendering are not its own text cannot read them off the ids: the prefix
     carries no spelling that separates it from a content token on this vocabulary.

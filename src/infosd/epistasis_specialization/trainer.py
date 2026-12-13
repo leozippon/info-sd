@@ -40,7 +40,7 @@ from ..distributed_eval import (
     resolve_eval_dist_context,
     stripe_canonical_batches,
 )
-from ..memory_capacity.optimizers import (
+from ..core.optimizers import (
     DEFAULT_MUON_MOMENTUM,
     DEFAULT_MUON_NS_STEPS,
     MuonWithAdamW,
@@ -191,12 +191,7 @@ class EpistasisRunSpec:
             assert_no_forbidden_infra_strings(clean_name, label="fork_checkpoint_name")
             object.__setattr__(self, "fork_checkpoint_name", clean_name)
         if float(self.engram_weight_decay) < 0.0:
-            default_ewd = (
-                0.01
-                if (self.model_spec.is_champion_fusion_isd_candidate and self.model_spec.uses_engram)
-                else 0.0
-            )
-            object.__setattr__(self, "engram_weight_decay", default_ewd)
+            object.__setattr__(self, "engram_weight_decay", 0.0)
         # An explicitly empty `milestone_epochs` requests no milestone evaluation at all; any non-empty request
         # always includes the final epoch.
         requested = {int(e) for e in self.milestone_epochs}
@@ -1072,9 +1067,9 @@ def evaluate_hetero_epistasis_milestone(
         "optimal_temperature": float(uf_cal["optimal_temperature"]),
         "Delta_cal": delta_cal,
         "guardrail_violated": bool(delta_cal > ONLINE_DELTA_CAL_GUARDRAIL),
-        "delta_h_shared_cal": float(LOG2_20 - h_uf_cal),
-        "delta_h_family": float(h_uf_raw - h_hom),
-        "delta_h_individual": float(h_hom - h_tr),
+        "delta_h_global_cal": float(LOG2_20 - h_uf_cal),
+        "delta_h_cluster": float(h_uf_raw - h_hom),
+        "delta_h_instance": float(h_hom - h_tr),
         "epistasis_ledgers": ledgers,
         "delta_h_epi_patch": float(ledgers.get("patch", {}).get("delta_h_epi", 0.0)),
         "delta_h_epi_distal": float(ledgers.get("distal", {}).get("delta_h_epi", 0.0)),

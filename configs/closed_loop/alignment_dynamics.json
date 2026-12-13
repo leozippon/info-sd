@@ -1,0 +1,46 @@
+{
+  "schema": "infosd_closed_loop_alignment_config",
+  "train_tokens": 16000000,
+  "holdout_sequences": {
+    "n_disjoint_sets": 3,
+    "H_per_set": 1024,
+    "F_per_set": 1024,
+    "T_subsample": 1024
+  },
+  "groups": {
+    "m64_ar": {"m_clusters": 64, "objective": "ar", "use_se3": false, "struct_mode": "none"},
+    "m64_mlm15": {"m_clusters": 64, "objective": "mlm_15", "use_se3": false, "struct_mode": "none"},
+    "m64_mdm": {"m_clusters": 64, "objective": "oa_uniform", "use_se3": false, "struct_mode": "none"},
+    "m1024_ar": {"m_clusters": 1024, "objective": "ar", "use_se3": false, "struct_mode": "none"},
+    "m1024_mlm15": {"m_clusters": 1024, "objective": "mlm_15", "use_se3": false, "struct_mode": "none"},
+    "m64_se3_mlm15": {
+      "m_clusters": 64,
+      "objective": "mlm_15",
+      "use_se3": true,
+      "struct_mode": "se3_jitter",
+      "se3_dropout_prob": 0.0,
+      "se3_noise_std_angstrom": 0.15
+    }
+  },
+  "proportional_layers": [1, 2, 3, 4, 5, 6, 8, 10, 13, 16],
+  "lr_policy": "width_scaled_with_calibrated_table",
+  "target_tokens_per_step": 65536,
+  "optimizer": "muon",
+  "weight_decay": 0.01,
+  "precision": "bf16",
+  "schedule": {
+    "type": "wsd",
+    "warmup_epochs": 0.1,
+    "cooldown_start_epoch": 125.0,
+    "total_epochs": 150
+  },
+  "checkpoint_epochs": [0.0, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 40.0, 80.0, 150.0],
+  "probe_epochs": [0, 1, 2, 5, 10, 20, 40, 80, 150],
+  "generation": {
+    "n_samples": 64,
+    "temperature": 0.5,
+    "min_len": 128,
+    "max_len": 256,
+    "unmask_steps": 32
+  }
+}

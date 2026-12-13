@@ -1058,7 +1058,7 @@ def _evaluate_model_3tracks_7pillars(
         gather_indexed_objects,
         stripe_canonical_batches,
     )
-    from src.infosd.multimodal.data import compute_backbone_geom_features, discretize_local_3di_fallback
+    from src.infosd.core.fold_geometry import compute_backbone_geom_features, discretize_local_3di_fallback
     from src.infosd.open_model_audit.cohort import Paired3DRecord, seq_sha256
     from src.infosd.open_model_audit.evaluators import (
         AIDOProteinOpenEvaluator,
@@ -1407,18 +1407,18 @@ def _evaluate_model_3tracks_7pillars(
             track_pure.update(
                 {
                     "primary_readout": prim,
-                    "H_train": h_tr,
-                    "H_unseen_homolog": h_hom,
+                    "L_T": h_tr,
+                    "L_H": h_hom,
                     "H_unseen_homolog_at_T_uf": h_hom_cal,
-                    "H_unseen_fold": h_uf,
-                    "H_unseen_fold_cal": h_uf_cal,
+                    "L_F": h_uf,
+                    "L_F_cal": h_uf_cal,
                     "optimal_temperature": float(uf_res[prim]["optimal_temperature"]),
                     "Delta_cal": float(uf_res[prim]["delta_cal_bits"]),
-                    "delta_h_univ": float(H0_BITS - h_uf),
-                    "delta_h_univ_cal": float(H0_BITS - h_uf_cal),
-                    "delta_h_spec": float(h_uf - h_hom),
-                    "delta_h_spec_cal": float(h_uf_cal - h_hom_cal),
-                    "delta_h_res": float(h_hom - h_tr),
+                    "delta_h_global": float(H0_BITS - h_uf),
+                    "delta_h_global_cal": float(H0_BITS - h_uf_cal),
+                    "delta_h_cluster": float(h_uf - h_hom),
+                    "delta_h_cluster_cal": float(h_uf_cal - h_hom_cal),
+                    "delta_h_instance": float(h_hom - h_tr),
                 }
             )
             if "mdm_16" in uf_res:

@@ -42,18 +42,15 @@ def test_writer_rejects_nan_before_touching_disk(tmp_path: Path) -> None:
     out = tmp_path / "receipt.json"
     for bad in (float("nan"), float("inf")):
         with pytest.raises(ValueError):
-            write_json_with_sha256(out, {"H_f_cal": bad})
+            write_json_with_sha256(out, {"L_F_cal": bad})
     assert list(tmp_path.iterdir()) == []
 
 
-def test_writer_emits_canonical_keys_and_sha256sum_sidecar(tmp_path: Path) -> None:
+def test_writer_emits_json_and_sha256sum_sidecar(tmp_path: Path) -> None:
     out = tmp_path / "receipt.json"
-    digest = write_json_with_sha256(out, {"delta_h_univ_cal": 0.35, "spec": {"delta_h_univ_cal": 1}, "note": None})
-    assert json.loads(out.read_text(encoding="utf-8")) == {
-        "delta_h_shared_cal": 0.35,
-        "spec": {"delta_h_univ_cal": 1},
-        "note": None,
-    }
+    payload = {"delta_h_global_cal": 0.35, "spec": {"L_F_cal": 1.0}, "note": None}
+    digest = write_json_with_sha256(out, payload)
+    assert json.loads(out.read_text(encoding="utf-8")) == payload
     assert digest == hashlib.sha256(out.read_bytes()).hexdigest()
     assert out.with_name("receipt.json.sha256").read_text(encoding="utf-8") == f"{digest}  receipt.json\n"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["receipt.json", "receipt.json.sha256"]

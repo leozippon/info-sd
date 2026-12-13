@@ -397,13 +397,24 @@ def load_pretrained(
     }
     strict_load: dict[str, int] | None = None
     if strict:
-        from ...core.arms import require_clean_loading_info, unpack_pretrained_loading_info
-
+        loading_keys = ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")
         loaded = model_cls.from_pretrained(
             str(source_dir), output_loading_info=True, **load_kwargs
         )
-        model, info = unpack_pretrained_loading_info(loaded)
-        strict_load = require_clean_loading_info(info, arm="proteinglm-7b-clm")
+        if not isinstance(loaded, tuple) or len(loaded) != 2 or not isinstance(loaded[1], dict):
+            raise TypeError(
+                f"strict load expected (model, loading_info) tuple, got {type(loaded).__name__}"
+            )
+        model, info = loaded
+        missing_info = [k for k in loading_keys if k not in info]
+        if missing_info:
+            raise TypeError(f"strict load missing loading_info keys {missing_info}")
+        strict_load = {k: len(info[k]) for k in loading_keys}
+        nonempty = [f"{k}={c}" for k, c in strict_load.items() if c > 0]
+        if nonempty:
+            raise ValueError(
+                f"proteinglm-7b-clm: strict weight load refused non-empty loading_info ({', '.join(nonempty)})"
+            )
     else:
         model = model_cls.from_pretrained(str(source_dir), **load_kwargs)
     model.eval()

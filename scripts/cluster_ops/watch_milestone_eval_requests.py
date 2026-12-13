@@ -72,8 +72,8 @@ SHA256_RE = re.compile(r"[0-9a-f]{64}")
 # `Delta_cal` stays at or below 0.001 bits/res up to the knee and reaches 0.0075, 0.143, 0.694 and 2.600 above it,
 # so climbing off that floor while the reusable gains flatten is how a too-large model shows itself inside one run.
 TIER_RECEIPT_FILENAME = "tiers.json"
-REPORTED_TIER_KEYS = ("Delta_cal", "delta_h_shared_cal", "delta_h_family", "delta_h_individual",
-                      "H_unseen_homolog", "optimal_temperature")
+REPORTED_TIER_KEYS = ("Delta_cal", "delta_h_global_cal", "delta_h_cluster", "delta_h_instance",
+                      "L_H", "optimal_temperature")
 # In-loop values of the healthy pilots reach 8e-4 bits/res; the sweep's first over-capacity rung is 7.5e-3
 DELTA_CAL_FLOOR_BITS_PER_RES = 0.002
 # That floor describes a model that has settled and says nothing about one that has not: the pilots read at or below

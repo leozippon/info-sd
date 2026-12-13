@@ -28,13 +28,6 @@ from ..distributed_eval import (
     resolve_eval_dist_context,
     stripe_canonical_batches,
 )
-from ..memory_capacity.evaluation import (
-    DEFAULT_MLM_FIXED_NUM_DRAWS,
-    MLM_NUM_STRATA,
-    deterministic_fixed_rate_mask,
-    deterministic_mask_for_stratum,
-    summarize_memorization_metrics,
-)
 from ..probing.probes import (
     CONTACT_DISTANCE_ANGSTROM,
     DEFAULT_RIDGE_LAMBDAS,
@@ -77,6 +70,169 @@ from .spec import (
     is_fixed_mask_objective,
     objective_display_name,
 )
+
+MLM_NUM_STRATA: int = 16
+DEFAULT_MLM_FIXED_NUM_DRAWS: int = 16
+
+
+def _u64_to_i64(val: int) -> int:
+    val &= (1 << 64) - 1
+    return val - (1 << 64) if val >= (1 << 63) else val
+
+
+def _ushift_right_i64(z: torch.Tensor, k: int) -> torch.Tensor:
+    return (z >> k) & ((1 << (64 - k)) - 1)
+
+
+_SM_C0 = _u64_to_i64(0x9E3779B97F4A7C15)
+_SM_C1 = _u64_to_i64(0xD1B54A32D192ED03)
+_SM_C2 = _u64_to_i64(0x94D049BB133111EB)
+_SM_M1 = _u64_to_i64(0xBF58476D1CE4E5B9)
+_SM_M2 = _u64_to_i64(0x94D049BB133111EB)
+
+
+def _splitmix64_priorities(
+    global_indices: torch.Tensor,
+    stratum: int,
+    seq_len: int,
+    seed: int,
+) -> torch.Tensor:
+    device = global_indices.device
+    pos = torch.arange(seq_len, device=device, dtype=torch.int64).unsqueeze(0)
+    idx = global_indices.to(dtype=torch.int64).unsqueeze(1)
+    base_seed = _u64_to_i64(int(seed))
+    s_term = _u64_to_i64(int(stratum) * 0x517CC1B727220A95)
+    z = base_seed + idx * _SM_C0 + s_term + pos * _SM_C1 + _SM_C2
+    z = (z ^ _ushift_right_i64(z, 30)) * _SM_M1
+    z = (z ^ _ushift_right_i64(z, 27)) * _SM_M2
+    return z ^ _ushift_right_i64(z, 31)
+
+
+def compute_mlm_stratum_mask_counts(
+    global_indices: torch.Tensor,
+    stratum: int,
+    seq_len: int,
+) -> torch.Tensor:
+    if not (0 <= stratum < MLM_NUM_STRATA):
+        raise ValueError(f"stratum must be in [0, {MLM_NUM_STRATA - 1}], got {stratum}")
+    idx_i64 = global_indices.to(dtype=torch.int64)
+    offset_mod16 = torch.remainder(idx_i64 + 7 * int(stratum), MLM_NUM_STRATA)
+    if seq_len == 256:
+        return 16 * int(stratum) + offset_mod16 + 1
+    u = (
+        float(stratum) + (offset_mod16.to(dtype=torch.float64) + 0.5) / float(MLM_NUM_STRATA)
+    ) / float(MLM_NUM_STRATA)
+    n_mask = torch.floor(u * float(seq_len)).to(dtype=torch.int64) + 1
+    return torch.clamp(n_mask, 1, int(seq_len))
+
+
+def deterministic_mask_for_stratum(
+    global_indices: torch.Tensor,
+    stratum: int,
+    seq_len: int,
+    *,
+    eval_seed: int = 20261129,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    n_mask = compute_mlm_stratum_mask_counts(global_indices, stratum=stratum, seq_len=seq_len)
+    priorities = _splitmix64_priorities(global_indices, stratum=stratum, seq_len=seq_len, seed=eval_seed)
+    order = torch.argsort(priorities, dim=-1, stable=True)
+    pos_idx = torch.arange(seq_len, device=global_indices.device, dtype=torch.int64).unsqueeze(0)
+    mask = torch.zeros((global_indices.shape[0], seq_len), dtype=torch.bool, device=global_indices.device)
+    mask.scatter_(1, order, pos_idx < n_mask.unsqueeze(1))
+    return mask, n_mask
+
+
+def deterministic_fixed_rate_mask(
+    global_indices: torch.Tensor,
+    draw_idx: int,
+    seq_len: int,
+    mask_count: int,
+    *,
+    eval_seed: int = 20261141,
+) -> torch.Tensor:
+    if not (1 <= int(mask_count) <= int(seq_len)):
+        raise ValueError(f"mask_count must be in [1, {seq_len}], got {mask_count}")
+    priorities = _splitmix64_priorities(global_indices, stratum=draw_idx, seq_len=seq_len, seed=eval_seed)
+    order = torch.argsort(priorities, dim=-1, stable=True)
+    mask = torch.zeros((global_indices.shape[0], seq_len), dtype=torch.bool, device=global_indices.device)
+    mask.scatter_(1, order[:, : int(mask_count)], True)
+    return mask
+
+
+def summarize_memorization_metrics(
+    *,
+    paradigm: str,
+    n_sequences_total: int,
+    n_sequences_evaluated: int,
+    seq_len: int,
+    mean_seq_xent_bits: float,
+    seq_xent_std_bits: float,
+    eval_mc_se_seq_bits: float,
+    n_params_non_embedding: int,
+    n_params_total: int | None = None,
+    vocab_size: int = VOCAB_AA,
+) -> dict[str, Any]:
+    """Compute unified joint-bit memorization accounting from mean per-sequence NLL in bits."""
+    canon_paradigm = canonicalize_objective(paradigm)
+    mean_tok_xent_bits = float(mean_seq_xent_bits) / float(seq_len)
+    total_model_xent_bits = float(n_sequences_total) * float(mean_seq_xent_bits)
+
+    seq_null_bits = float(seq_len) * math.log2(float(vocab_size))
+    h_null = float(n_sequences_total) * seq_null_bits if n_sequences_total > 0 else 0.0
+    h_dataset = (
+        h_null - math.lgamma(n_sequences_total + 1) / LN2
+        if n_sequences_total > 0
+        else 0.0
+    )
+    h_gibbs = (
+        float(n_sequences_total) * (seq_null_bits - math.log2(float(n_sequences_total)))
+        if n_sequences_total > 0
+        else 0.0
+    )
+
+    memorized_bits = float(n_sequences_total) * (seq_null_bits - float(mean_seq_xent_bits))
+    memorized_bits_se = float(n_sequences_total) * float(eval_mc_se_seq_bits)
+
+    denom_total_params = (
+        int(n_params_total)
+        if n_params_total is not None and n_params_total > 0
+        else int(n_params_non_embedding)
+    )
+    bpp_non_emb = float(memorized_bits) / float(n_params_non_embedding)
+    bpp_total = float(memorized_bits) / float(denom_total_params)
+    frac_data = (float(memorized_bits) / float(h_dataset)) if h_dataset > 0.0 else 0.0
+    frac_gibbs = (float(memorized_bits) / float(h_gibbs)) if h_gibbs > 0.0 else 0.0
+    frac_null = (float(memorized_bits) / float(h_null)) if h_null > 0.0 else 0.0
+
+    return {
+        "paradigm": canon_paradigm,
+        "paradigm_display": objective_display_name(canon_paradigm),
+        "vocab_size": int(vocab_size),
+        "n_sequences_total": int(n_sequences_total),
+        "eval_n_sequences": int(n_sequences_evaluated),
+        "n_sequences_evaluated": int(n_sequences_evaluated),
+        "seq_len": int(seq_len),
+        "token_xent_bits": float(mean_tok_xent_bits),
+        "mean_tok_xent_bits": float(mean_tok_xent_bits),
+        "mean_seq_xent_bits": float(mean_seq_xent_bits),
+        "seq_xent_std_bits": float(seq_xent_std_bits),
+        "eval_mc_se_seq_bits": float(eval_mc_se_seq_bits),
+        "memorized_bits_se": float(memorized_bits_se),
+        "total_model_xent_bits": float(total_model_xent_bits),
+        "H_null_ordered_bits": float(h_null),
+        "H_data_bits": float(h_dataset),
+        "H_gibbs_max_bits": float(h_gibbs),
+        "memorized_bits": float(memorized_bits),
+        "bits_per_non_emb_param": float(bpp_non_emb),
+        "bits_per_total_param": float(bpp_total),
+        "memorized_bits_per_param": float(bpp_non_emb),
+        "fraction_of_H_data": float(frac_data),
+        "fraction_of_H_gibbs": float(frac_gibbs),
+        "fraction_of_H_null": float(frac_null),
+        "mlm_quadrature_16pt_bits_per_tok": None,
+        "mlm_loo_pseudo_tok_xent_bits": None,
+        "mlm_loo_pseudo_memorized_bits": None,
+    }
 
 
 def _autocast_ctx(device: torch.device, precision: str) -> Any:
@@ -201,7 +357,7 @@ def evaluate_pure_random_capacity(
     """Evaluate exact memorization capacity on pure-random 20-AA sequences.
 
     Reports both ``c_eff_core`` (``bits / P_core``), ``c_eff_active_core`` (``bits / P_active``),
-    and ``c_eff_total`` (``bits / (P_core + P_engram)``), plus ``bits_per_grand_total_param``.
+    and ``c_eff_total`` (``bits / P_total``), plus ``bits_per_grand_total_param``.
     """
     t0 = time.perf_counter()
     ctx = resolve_eval_dist_context(rank, world_size)
@@ -418,7 +574,6 @@ def evaluate_pure_random_capacity(
             "token_accuracy": float(tok_correct / max(1, tok_count)),
             "P_core": int(param_counts["n_params_core"]),
             "P_active_core": int(param_counts["n_params_active_core"]),
-            "P_engram": int(param_counts["n_params_sparse_engram"]),
             "P_sparse_moe": int(param_counts["n_params_sparse_moe"]),
             "P_total": int(param_counts["n_params_non_embedding_total"]),
             "P_grand_total": int(param_counts["n_params_total"]),
@@ -1343,7 +1498,8 @@ def evaluate_synthetic_pool(
     p_active = max(1, param_counts["n_params_active_core"])
     p_total = max(1, param_counts["n_params_non_embedding_total"])
 
-    h_uf_cal = float(nat.get("H_unseen_fold_cal", nat["H_unseen_fold"]))
+    l_f = float(nat.get("L_F", nat.get("H_unseen_fold")))
+    h_uf_cal = float(nat.get("L_F_cal", nat.get("H_unseen_fold_cal", l_f)))
     out: dict[str, Any] = {
         "pool_type": "synthetic_gt",
         "d_tokens": int(pool_slice.d_tokens),
@@ -1351,18 +1507,17 @@ def evaluate_synthetic_pool(
         "n_train_sequences": int(pool_slice.train_sequences.shape[0]),
         "total_train_residues": total_train_residues,
         "three_tier_bits": three_tier,
-        "H_unseen_fold": float(nat["H_unseen_fold"]),
+        "H_unseen_fold": l_f,
         "H_unseen_fold_cal": h_uf_cal,
         "Delta_cal": float(nat.get("Delta_cal", 0.0)),
         "optimal_temperature": t_opt,
-        "delta_h_univ": float(nat["delta_h_univ"]),
-        "delta_h_univ_cal": float(LOG2_20 - h_uf_cal),
-        "delta_h_spec": float(nat["delta_h_spec"]),
-        "delta_h_res": float(nat["delta_h_res"]),
+        "delta_h_global": float(nat["delta_h_global"]),
+        "delta_h_global_cal": float(LOG2_20 - h_uf_cal),
+        "delta_h_cluster": float(nat["delta_h_cluster"]),
+        "delta_h_instance": float(nat["delta_h_instance"]),
         "absorbed_train_bits": float(absorbed_bits),
         "P_core": int(param_counts["n_params_core"]),
         "P_active_core": int(param_counts["n_params_active_core"]),
-        "P_engram": int(param_counts["n_params_sparse_engram"]),
         "P_sparse_moe": int(param_counts["n_params_sparse_moe"]),
         "P_total": int(param_counts["n_params_non_embedding_total"]),
         "c_eff_core": float(absorbed_bits / float(p_core)),
@@ -2621,23 +2776,23 @@ def evaluate_natural_pool(
         )
         arch_model.freeze_attnres_eval_stats()
     nat = three_tier["native"]
-    h_uf_cal = float(nat.get("H_unseen_fold_cal", nat["H_unseen_fold"]))
+    l_f = float(nat.get("L_F", nat.get("H_unseen_fold")))
+    h_uf_cal = float(nat.get("L_F_cal", nat.get("H_unseen_fold_cal", l_f)))
 
     out: dict[str, Any] = {
         "pool_type": "natural",
         "arm_id": arm_id,
         "three_tier_bits": three_tier,
-        "H_unseen_fold": float(nat["H_unseen_fold"]),
+        "H_unseen_fold": l_f,
         "H_unseen_fold_cal": h_uf_cal,
         "Delta_cal": float(nat.get("Delta_cal", 0.0)),
         "optimal_temperature": float(nat.get("optimal_temperature_unseen_fold", 1.0)),
-        "delta_h_univ": float(nat["delta_h_univ"]),
-        "delta_h_univ_cal": float(LOG2_20 - h_uf_cal),
-        "delta_h_spec": float(nat["delta_h_spec"]),
-        "delta_h_res": float(nat["delta_h_res"]),
+        "delta_h_global": float(nat["delta_h_global"]),
+        "delta_h_global_cal": float(LOG2_20 - h_uf_cal),
+        "delta_h_cluster": float(nat["delta_h_cluster"]),
+        "delta_h_instance": float(nat["delta_h_instance"]),
         "P_core": int(param_counts["n_params_core"]),
         "P_active_core": int(param_counts["n_params_active_core"]),
-        "P_engram": int(param_counts["n_params_sparse_engram"]),
         "P_sparse_moe": int(param_counts["n_params_sparse_moe"]),
         "P_total": int(param_counts["n_params_non_embedding_total"]),
     }

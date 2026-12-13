@@ -263,7 +263,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help=(
-            "Required for an open-ended Track A plateau: least-squares d(delta_h_shared_cal)/dE and d(delta_h_family)/dE "
+            "Required for an open-ended Track A plateau: least-squares d(delta_h_global_cal)/dE and d(delta_h_cluster)/dE "
             "(bits/res per realized epoch) at or below which an evaluation counts toward the cooldown trigger"
         ),
     )

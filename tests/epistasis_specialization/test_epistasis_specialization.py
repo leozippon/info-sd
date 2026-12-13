@@ -89,7 +89,7 @@ def mini_hetero_bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def test_1_eq1_eq2_exact_mathematical_identity_and_l0_l3_hooks() -> None:
     """Test 1: Exact identity Eq. (2) `1/m`-subset cross-entropy == Eq. (1) `k!` permutation average (`atol=1e-6`)."""
     torch.manual_seed(20261208)
-    for fam in ("isd_champion_moe_attnres_se3", "isd_champion_moe_engram_attnres_se3"):
+    for fam in ("isd_champion_moe_attnres_se3",):
         spec = build_toy_arena_spec(fam, d_model=64, n_heads=4, n_layers=4, d_ff=128, max_seq_len=128)
         model = PanModalArenaModel(spec).eval()
 
@@ -181,7 +181,7 @@ def test_2_eq5_exact_normalization_trie_cache_equivalence_and_block_antisymmetry
     """Test 2: Eq. (5) exact `20^2=400` normalization (`1.0 +- 1e-5`), Trie cache bit-exactness, & block antisymmetry."""
     torch.manual_seed(20261209)
     spec = build_toy_arena_spec(
-        "isd_champion_moe_engram_attnres_se3",
+        "isd_champion_moe_attnres_se3",
         d_model=64,
         n_heads=4,
         n_layers=4,

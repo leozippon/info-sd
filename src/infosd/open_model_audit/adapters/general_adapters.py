@@ -367,7 +367,7 @@ class GeneralPLMAdapter:
             f"{self.arm}: unconditional free-length causal generation is not supported"
         )
 
-    def score_r4_context(
+    def score_sequence_context(
         self,
         target: str,
         context_items: Sequence[str],
@@ -1813,7 +1813,7 @@ class _BaseCausalAdapter(GeneralPLMAdapter):
                 handle.remove()
         return np.stack(rows, axis=0)
 
-    def score_r4_context(
+    def score_sequence_context(
         self,
         target: str,
         context_items: Sequence[str],
@@ -2444,7 +2444,7 @@ class ProGen3CausalAdapter(GeneralPLMAdapter):
         return np.stack(rows, axis=0)
 
     @torch.no_grad()
-    def score_r4_context(
+    def score_sequence_context(
         self,
         target: str,
         context_items: Sequence[str],
@@ -2639,7 +2639,7 @@ class MsaTransformerAdapter(GeneralPLMAdapter):
         return logits.float()
 
     @torch.no_grad()
-    def score_r4_context(
+    def score_sequence_context(
         self,
         target: str,
         context_items: Sequence[str],

@@ -11,12 +11,13 @@ from typing import Any
 import numpy as np
 import torch
 
-from ..memory_capacity.data import compute_row_hashes_uint64, verify_and_deduplicate_sequences
-from ..memory_capacity.spec import SCALE_ORDER
+from ..supply_demand.spec import SCALE_ORDER
 from .dataset import (
     CANONICAL_LOCAL_FROZEN_ROOT,
     PURE_RANDOM_CAPACITY_RATIOS,
+    compute_row_hashes_uint64,
     resolve_pure_random_n_sequences,
+    verify_and_deduplicate_sequences,
 )
 from .evaluation import build_eval_bundle
 from .hamiltonian import (
@@ -129,68 +130,65 @@ def compute_ground_truth_entropy_decomposition(
     n_seen_families: int = M_SEEN_FAMILIES,
     device: torch.device | str = "cpu",
 ) -> dict[str, float]:
-    """Compute exact ground-truth ``Delta h_univ^*, Delta h_spec^*, H_res^*`` in ``bits/res``."""
+    """Compute exact ground-truth ``delta_h_global_star``, ``delta_h_cluster_star``, ``delta_h_reuse_star``, ``L_H_star`` in ``bits/res``."""
     dev = torch.device(device)
     solver = ExactBlockTreeSolver(ham, device=dev)
     denom = float(SEQ_LEN) * LN2
 
-    # 1) Exact family conditional entropy H_res^* = E_{m, S~P^(m)}[(E_true^(m)(S) + log Z^(m)) / (L ln 2)]
-    # Evaluate on BOTH unseen_seq_seen_family (4,096 seqs) and unseen_family (2,048 seqs)
+    # 1) Exact cluster conditional entropy L_H^* = E_{m, S~P^(m)}[(E_true^(m)(S) + log Z^(m)) / (L ln 2)]
     uh_s_t = torch.tensor(unseen_homolog_seqs, dtype=torch.long, device=dev)
     uh_f_t = torch.tensor(unseen_homolog_fids.astype(np.int64), dtype=torch.long, device=dev)
     e_uh = solver.compute_family_energy(uh_s_t, uh_f_t).cpu().numpy()
-    h_res_seen_fams = float(np.mean((e_uh + ham.log_z_families[unseen_homolog_fids]) / denom))
+    l_h_seen_clusters = float(np.mean((e_uh + ham.log_z_families[unseen_homolog_fids]) / denom))
 
     uf_s_t = torch.tensor(unseen_fold_seqs, dtype=torch.long, device=dev)
     uf_f_t = torch.tensor(unseen_fold_fids.astype(np.int64), dtype=torch.long, device=dev)
     e_uf = solver.compute_family_energy(uf_s_t, uf_f_t).cpu().numpy()
-    h_res_unseen_fams = float(np.mean((e_uf + ham.log_z_families[unseen_fold_fids]) / denom))
+    l_h_unseen_clusters = float(np.mean((e_uf + ham.log_z_families[unseen_fold_fids]) / denom))
 
     # Also compute exact finite-M mixture entropies: -1/L log2(1/M sum_m P^(m)(S))
     _, mix_seen_on_homolog_t, _ = solver.compute_all_families_nll_bits_per_res(
         uh_s_t[:2048], family_range=(0, int(n_seen_families))
     )
-    h_unseen_homolog_mixture = float(mix_seen_on_homolog_t.mean().item())
+    l_h_mixture_seen = float(mix_seen_on_homolog_t.mean().item())
 
     n_total_families = int(ham.scaffolds_xyz.shape[0])
     _, mix_unseen_fams_t, _ = solver.compute_all_families_nll_bits_per_res(
         uf_s_t, family_range=(int(n_seen_families), n_total_families)
     )
-    h_unseen_family_mixture = float(mix_unseen_fams_t.mean().item())
+    l_f_unseen_mixture = float(mix_unseen_fams_t.mean().item())
 
-    # 2) Universal cross-entropy on unseen_family:
-    # (a) Under universal Hamiltonian alone: (E_univ(S) + log Z_univ) / (L ln 2)
+    # 2) Global cross-entropy on unseen_fold (F):
     e_univ_on_uf = solver.compute_universal_energy(uf_s_t).cpu().numpy()
-    h_unseen_fold_univ_pot = float(np.mean((e_univ_on_uf + ham.log_z_univ) / denom))
+    l_f_global_potential = float(np.mean((e_univ_on_uf + ham.log_z_univ) / denom))
 
-    # (b) Exact Bayes marginal mixture over the seen families evaluated on the disjoint unseen families!
     _, mix_seen_on_unseen_fold_t, _ = solver.compute_all_families_nll_bits_per_res(
         uf_s_t, family_range=(0, int(n_seen_families))
     )
-    h_unseen_fold_bayes_marginal = float(mix_seen_on_unseen_fold_t.mean().item())
+    l_f_bayes_marginal = float(mix_seen_on_unseen_fold_t.mean().item())
 
-    # Use exact Bayes-optimal unseen-fold cross-entropy H_unseen_fold^*
-    h_unseen_fold_star = min(h_unseen_fold_univ_pot, h_unseen_fold_bayes_marginal)
-    delta_h_univ_star = H0_BITS - h_unseen_fold_star
-    # Family conditional entropy H_res^* = H(S | m)/L, and mixture H_unseen_homolog^*
-    h_res_star = 0.5 * (h_res_seen_fams + h_res_unseen_fams)
-    delta_h_spec_star = h_unseen_fold_star - h_res_star
-    delta_h_spec_mixture = h_unseen_fold_star - h_unseen_homolog_mixture
+    l_f_star = min(l_f_global_potential, l_f_bayes_marginal)
+    delta_h_global_star = H0_BITS - l_f_star
+    l_h_star = 0.5 * (l_h_seen_clusters + l_h_unseen_clusters)
+    delta_h_cluster_star = l_f_star - l_h_star
+    delta_h_reuse_star = H0_BITS - l_h_star
+    delta_h_cluster_mixture = l_f_star - l_h_mixture_seen
 
     return {
-        "H_0_bits_per_res": H0_BITS,
-        "H_unseen_fold_star_bits_per_res": h_unseen_fold_star,
-        "H_unseen_fold_univ_potential_bits_per_res": h_unseen_fold_univ_pot,
-        "H_unseen_fold_bayes_marginal_bits_per_res": h_unseen_fold_bayes_marginal,
-        "H_unseen_homolog_mixture_M4096_bits_per_res": h_unseen_homolog_mixture,
-        "H_unseen_family_mixture_bits_per_res": h_unseen_family_mixture,
-        "I_S_family_unseen_bits_per_res": h_unseen_family_mixture - h_res_unseen_fams,
-        "H_res_star_bits_per_res": h_res_star,
-        "H_res_seen_families_bits_per_res": h_res_seen_fams,
-        "H_res_unseen_families_bits_per_res": h_res_unseen_fams,
-        "Delta_h_univ_star_bits_per_res": delta_h_univ_star,
-        "Delta_h_spec_star_bits_per_res": delta_h_spec_star,
-        "Delta_h_spec_mixture_M4096_bits_per_res": delta_h_spec_mixture,
+        "H_0": H0_BITS,
+        "L_F_star": l_f_star,
+        "L_F_global_potential": l_f_global_potential,
+        "L_F_bayes_marginal": l_f_bayes_marginal,
+        "L_H_star": l_h_star,
+        "L_H_seen_clusters": l_h_seen_clusters,
+        "L_H_unseen_clusters": l_h_unseen_clusters,
+        "L_H_mixture_seen": l_h_mixture_seen,
+        "L_F_unseen_mixture": l_f_unseen_mixture,
+        "I_S_cluster_unseen": l_f_unseen_mixture - l_h_unseen_clusters,
+        "delta_h_global_star": delta_h_global_star,
+        "delta_h_cluster_star": delta_h_cluster_star,
+        "delta_h_reuse_star": delta_h_reuse_star,
+        "delta_h_cluster_mixture_seen": delta_h_cluster_mixture,
     }
 
 
@@ -219,7 +217,12 @@ def build_and_freeze_synthetic_gt_100m(
     m_cfg = mm_config or MultimodalTrackConfig()
     n_total_fams = n_seen_families + n_unseen_families
 
-    ham = build_synthetic_hamiltonian(h_cfg, n_families=n_total_fams, device=dev)
+    ham = build_synthetic_hamiltonian(
+        h_cfg,
+        n_families=n_total_fams,
+        n_seen_families=n_seen_families,
+        device=dev,
+    )
     mm_params = build_multimodal_track_params(m_cfg, n_families=n_total_fams)
     solver = ExactBlockTreeSolver(ham, device=dev)
 
@@ -256,17 +259,23 @@ def build_and_freeze_synthetic_gt_100m(
     train_eval_z2 = train_z2[:n_seen_families].copy()
     train_eval_x = train_x_cont[:n_seen_families].copy()
 
-    # (b) unseen_seq_seen_family: 1 independent equilibrium sample per seen family, strictly != train
+    # (b) unseen_seq_seen_family: 3 mutually non-overlapping sets of 1 independent sample per seen family
     uh_fids = np.arange(n_seen_families, dtype=np.uint16)
-    uh_seqs = solver.sample_equilibrium_sequences(
-        uh_fids, seed=h_cfg.master_seed + 3001, batch_size=2048
-    )
-    uh_seqs = _ensure_disjoint_from_reference(
-        uh_seqs, uh_fids, train_hash_set, solver, seed=h_cfg.master_seed + 3500
-    )
-    uh_x, uh_z1, uh_z2 = sample_multimodal_tracks(
-        uh_seqs, uh_fids, ham, mm_params, seed=m_cfg.seed + 3002, device=dev, batch_size=4096
-    )
+    used_hashes = set(train_hash_set)
+    uh_sets: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    for s_idx in range(3):
+        uh_s = solver.sample_equilibrium_sequences(
+            uh_fids, seed=h_cfg.master_seed + 3001 + 1000 * s_idx, batch_size=2048
+        )
+        uh_s = _ensure_disjoint_from_reference(
+            uh_s, uh_fids, used_hashes, solver, seed=h_cfg.master_seed + 3500 + 1000 * s_idx
+        )
+        used_hashes.update(int(x) for x in compute_row_hashes_uint64(uh_s))
+        uh_xc, uh_z1c, uh_z2c = sample_multimodal_tracks(
+            uh_s, uh_fids, ham, mm_params, seed=m_cfg.seed + 3002 + 1000 * s_idx, device=dev, batch_size=4096
+        )
+        uh_sets.append((uh_s, uh_xc, uh_z1c, uh_z2c))
+    uh_seqs, uh_x, uh_z1, uh_z2 = uh_sets[0]
 
     # (c) unseen_family: n_unseen_families * seqs_per_unseen_family (512 * 4 = 2,048) in round-robin order
     uf_fids = np.tile(
@@ -276,11 +285,17 @@ def build_and_freeze_synthetic_gt_100m(
         uf_fids, seed=h_cfg.master_seed + 4001, batch_size=2048
     )
     uf_seqs = _ensure_disjoint_from_reference(
-        uf_seqs, uf_fids, train_hash_set, solver, seed=h_cfg.master_seed + 4500
+        uf_seqs, uf_fids, used_hashes, solver, seed=h_cfg.master_seed + 4500
     )
     uf_x, uf_z1, uf_z2 = sample_multimodal_tracks(
         uf_seqs, uf_fids, ham, mm_params, seed=m_cfg.seed + 4002, device=dev, batch_size=4096
     )
+    # Partition unseen-fold clusters into 3 mutually disjoint unseen-cluster holdout sets F^(0), F^(1), F^(2)
+    uf_cluster_mod = (uf_fids.astype(np.int64) - int(n_seen_families)) % 3
+    uf_sets: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    for s_idx in range(3):
+        m_s = uf_cluster_mod == s_idx
+        uf_sets.append((uf_seqs[m_s], uf_fids[m_s], uf_x[m_s], uf_z1[m_s], uf_z2[m_s]))
 
     # 3) Compute exact entropy decomposition & multimodal mutual informations
     ent_metrics = compute_ground_truth_entropy_decomposition(
@@ -294,7 +309,7 @@ def build_and_freeze_synthetic_gt_100m(
         uf_z2,
         ham,
         mm_params,
-        h_unseen_fold_bits=ent_metrics["H_unseen_fold_star_bits_per_res"],
+        h_unseen_fold_bits=ent_metrics["L_F_star"],
         family_pool_range=(n_seen_families, n_total_fams),
         device=dev,
     )
@@ -330,6 +345,23 @@ def build_and_freeze_synthetic_gt_100m(
             "x_cont": uf_x,
         },
     }
+    for s_idx in range(3):
+        uh_s, uh_xc, uh_z1c, uh_z2c = uh_sets[s_idx]
+        holdouts_dict[f"unseen_homolog_set{s_idx}"] = {
+            "sequences": uh_s,
+            "family_id": uh_fids,
+            "z1": uh_z1c,
+            "z2": uh_z2c,
+            "x_cont": uh_xc,
+        }
+        uf_s, uf_f, uf_xc, uf_z1c, uf_z2c = uf_sets[s_idx]
+        holdouts_dict[f"unseen_fold_set{s_idx}"] = {
+            "sequences": uf_s,
+            "family_id": uf_f,
+            "z1": uf_z1c,
+            "z2": uf_z2c,
+            "x_cont": uf_xc,
+        }
     flat_holdouts: dict[str, np.ndarray] = {}
     for split_name, sub in holdouts_dict.items():
         for k, arr in sub.items():
@@ -363,11 +395,18 @@ def build_and_freeze_synthetic_gt_100m(
         "supported_m_tiers": list(VALID_M_TIERS),
         "supported_d_tiers": list(VALID_D_TIERS),
         "holdout_counts": {
+            "n_holdout_sets": 3,
             "train_eval_total": int(train_eval_seqs.shape[0]),
             "train_eval_default_slice": min(N_HOLDOUT_EVAL, int(train_eval_seqs.shape[0])),
             "unseen_seq_seen_family_total": int(uh_seqs.shape[0]),
             "unseen_seq_seen_family_default_slice": min(N_HOLDOUT_EVAL, int(uh_seqs.shape[0])),
             "unseen_family_total": int(uf_seqs.shape[0]),
+            "unseen_homolog_sets": [int(uh_sets[s_i][0].shape[0]) for s_i in range(3)],
+            "unseen_fold_sets": [int(uf_sets[s_i][0].shape[0]) for s_i in range(3)],
+        },
+        "motif_sharing_alpha": float(h_cfg.motif_sharing_alpha),
+        "distinct_motif_table_counts": {
+            str(k): v for k, v in ham.compute_distinct_motif_counts().items()
         },
         "hamiltonian_config": h_cfg.__dict__,
         "multimodal_track_config": m_cfg.__dict__,

@@ -1058,26 +1058,26 @@ def compute_three_tier_decomposition(
     """Compute exact Eq. (3a) RHS 3-tier absorbed bits, Eq. (3b) calibrated version, and 95% CIs.
 
     Identity:
-      ``delta_h_univ + delta_h_spec + delta_h_res == H_0 - H_seen``
+      ``delta_h_global + delta_h_cluster + delta_h_instance == H_0 - H_seen``
     """
     h_s = float(h_seen)
     h_uh = float(h_unseen_homolog)
     h_uf = float(h_unseen_fold)
 
-    dh_univ = float(h0_bits - h_uf)
-    dh_spec = float(h_uf - h_uh)
-    dh_res = float(h_uh - h_s)
+    dh_global = float(h0_bits - h_uf)
+    dh_cluster = float(h_uf - h_uh)
+    dh_instance = float(h_uh - h_s)
     dh_total = float(h0_bits - h_s)
-    conservation_err = abs((dh_univ + dh_spec + dh_res) - dh_total)
+    conservation_err = abs((dh_global + dh_cluster + dh_instance) - dh_total)
 
     out: dict[str, Any] = {
         "H_0_bits": float(h0_bits),
         "H_seen_bits": h_s,
         "H_unseen_homolog_bits": h_uh,
         "H_unseen_fold_bits": h_uf,
-        "delta_h_univ": dh_univ,
-        "delta_h_spec": dh_spec,
-        "delta_h_res": dh_res,
+        "delta_h_global": dh_global,
+        "delta_h_cluster": dh_cluster,
+        "delta_h_instance": dh_instance,
         "delta_h_total": dh_total,
         "conservation_abs_error": float(conservation_err),
     }
@@ -1101,9 +1101,9 @@ def compute_three_tier_decomposition(
             "H_seen_bits": summarize_bootstrap_replicates(h_s, rs),
             "H_unseen_homolog_bits": summarize_bootstrap_replicates(h_uh, ruh),
             "H_unseen_fold_bits": summarize_bootstrap_replicates(h_uf, ruf),
-            "delta_h_univ": summarize_bootstrap_replicates(dh_univ, float(h0_bits) - ruf),
-            "delta_h_spec": summarize_bootstrap_replicates(dh_spec, ruf - ruh),
-            "delta_h_res": summarize_bootstrap_replicates(dh_res, ruh - rs),
+            "delta_h_global": summarize_bootstrap_replicates(dh_global, float(h0_bits) - ruf),
+            "delta_h_cluster": summarize_bootstrap_replicates(dh_cluster, ruf - ruh),
+            "delta_h_instance": summarize_bootstrap_replicates(dh_instance, ruh - rs),
             "delta_h_total": summarize_bootstrap_replicates(dh_total, float(h0_bits) - rs),
         }
 
@@ -1111,9 +1111,9 @@ def compute_three_tier_decomposition(
         hs_c = float(h_seen_cal)
         huh_c = float(h_unseen_homolog_cal)
         huf_c = float(h_unseen_fold_cal)
-        dh_univ_c = float(h0_bits - huf_c)
-        dh_spec_c = float(huf_c - huh_c)
-        dh_res_c = float(huh_c - hs_c)
+        dh_global_c = float(h0_bits - huf_c)
+        dh_cluster_c = float(huf_c - huh_c)
+        dh_instance_c = float(huh_c - hs_c)
         dh_tot_c = float(h0_bits - hs_c)
         dc_s = float(h_s - hs_c)
         dc_uh = float(h_uh - huh_c)
@@ -1122,9 +1122,9 @@ def compute_three_tier_decomposition(
             "H_seen_cal_bits": hs_c,
             "H_unseen_homolog_cal_bits": huh_c,
             "H_unseen_fold_cal_bits": huf_c,
-            "delta_h_univ_cal": dh_univ_c,
-            "delta_h_spec_cal": dh_spec_c,
-            "delta_h_res_cal": dh_res_c,
+            "delta_h_global_cal": dh_global_c,
+            "delta_h_cluster_cal": dh_cluster_c,
+            "delta_h_instance_cal": dh_instance_c,
             "delta_h_total_cal": dh_tot_c,
             "delta_cal_seen": dc_s,
             "delta_cal_unseen_homolog": dc_uh,
@@ -1150,9 +1150,9 @@ def compute_three_tier_decomposition(
                 "H_seen_cal_bits": summarize_bootstrap_replicates(hs_c, rsc),
                 "H_unseen_homolog_cal_bits": summarize_bootstrap_replicates(huh_c, ruhc),
                 "H_unseen_fold_cal_bits": summarize_bootstrap_replicates(huf_c, rufc),
-                "delta_h_univ_cal": summarize_bootstrap_replicates(dh_univ_c, float(h0_bits) - rufc),
-                "delta_h_spec_cal": summarize_bootstrap_replicates(dh_spec_c, rufc - ruhc),
-                "delta_h_res_cal": summarize_bootstrap_replicates(dh_res_c, ruhc - rsc),
+                "delta_h_global_cal": summarize_bootstrap_replicates(dh_global_c, float(h0_bits) - rufc),
+                "delta_h_cluster_cal": summarize_bootstrap_replicates(dh_cluster_c, rufc - ruhc),
+                "delta_h_instance_cal": summarize_bootstrap_replicates(dh_instance_c, ruhc - rsc),
                 "delta_h_total_cal": summarize_bootstrap_replicates(dh_tot_c, float(h0_bits) - rsc),
                 "delta_cal_seen": summarize_bootstrap_replicates(dc_s, rs - rsc),
                 "delta_cal_unseen_homolog": summarize_bootstrap_replicates(dc_uh, ruh - ruhc),

@@ -72,10 +72,11 @@ from typing import Any, Callable, Iterator
 import torch
 import torch.nn.functional as F
 
-from ...core.arms import MODEL_BASE_DIR, REPO, env_path
+REPO = Path(os.environ.get("REPO_ROOT", str(Path(__file__).resolve().parents[4])))
+MODEL_BASE_DIR = Path(os.environ.get("MODEL_BASE_DIR", str(REPO.parent)))
 
 #: The released ProGen3-112M checkpoint directory.
-PROGEN3_CHECKPOINT = env_path("PROGEN3_DIR", MODEL_BASE_DIR / "progen3-112m")
+PROGEN3_CHECKPOINT = Path(os.environ.get("PROGEN3_DIR", str(MODEL_BASE_DIR / "progen3-112m")))
 
 #: Import root of the patched third-party ``progen3`` package. Resolved at call
 #: time rather than at import, so this module can be imported -- and its pure
@@ -879,46 +880,3 @@ def require_progen3_handle(arm: Any) -> ProGen3:
             "random experts and is not this estimand"
         )
     return handle
-
-
-def load_progen3_as_arm(
-    name: str,
-    *,
-    device: str = "cuda:0",
-    dtype: str = "bfloat16",
-    check: bool = True,
-) -> Any:
-    """Load one ProGen3 rung as an :class:`~src.infosd.core.arms.Arm` for budget scoring.
-
-    Not :func:`src.infosd.core.arms.load_arm_spec`: that path is AutoModel and would
-    score random experts. The self-check runs before the arm is returned.
-    """
-
-    from ...core.arms import Arm, arm_spec
-
-    spec = arm_spec(name)
-    if spec.architecture != "progen3":
-        raise ValueError(f"{name}: load_progen3_as_arm is for architecture progen3")
-    torch_dtype = PROGEN3_DTYPES.get(dtype)
-    if torch_dtype is None:
-        raise ValueError(
-            f"ProGen3 cannot run in {dtype}: supported {sorted(PROGEN3_DTYPES)}"
-        )
-    pg = load_progen3(spec.path, device=device, dtype=torch_dtype)
-    record = self_check(pg) if check else None
-    return Arm(
-        spec=spec,
-        model=pg.model,
-        tokenizer=pg.tokenizer,
-        device=str(pg.device),
-        dtype=dtype,
-        serving_provenance={
-            "progen3": pg,
-            "self_check": record,
-            "scoring_directions": ("n_to_c",),
-            "not_bidirectional": (
-                "stage 01 context information is left-to-right next-token NLL; "
-                "the bidirectional mean used by stage 20 is a different estimand"
-            ),
-        },
-    )

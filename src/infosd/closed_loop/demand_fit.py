@@ -1,0 +1,232 @@
+"""Eq. (5) inter-cluster power-law fitting, blind extrapolation, s(n) solver, and B_ext readout."""
+from __future__ import annotations
+
+from typing import Any, Sequence
+
+import numpy as np
+from scipy.optimize import least_squares
+
+
+def fit_inter_cluster_power_law(
+    m_values: Sequence[int | float],
+    k_reuse_bits: Sequence[float],
+    *,
+    fit_max_m: int = 64,
+    extrapolate_m: Sequence[int] = (128, 256, 512, 1024),
+) -> dict[str, Any]:
+    """Fit Eq. (5): K_reuse(M) = K_global + A_n0 * M^alpha on M <= fit_max_m and extrapolate blindly."""
+    m_all = np.asarray(m_values, dtype=np.float64)
+    k_all = np.asarray(k_reuse_bits, dtype=np.float64)
+    if m_all.size != k_all.size:
+        raise ValueError(f"m_values size {m_all.size} != k_reuse_bits size {k_all.size}")
+    if not (np.all(np.isfinite(m_all)) and np.all(m_all > 0.0)):
+        raise ValueError("m_values must be finite and strictly positive")
+    if not (np.all(np.isfinite(k_all)) and np.all(k_all >= 0.0)):
+        raise ValueError("k_reuse_bits must be finite and non-negative")
+
+    order_all = np.argsort(m_all, kind="mergesort")
+    m_all = m_all[order_all]
+    k_all = k_all[order_all]
+
+    mask_fit = m_all <= float(fit_max_m)
+    m_fit = m_all[mask_fit]
+    k_fit = k_all[mask_fit]
+    if m_fit.size < 3:
+        raise ValueError(f"Need at least 3 M tiers <= {fit_max_m} to fit (K_global, A_n0, alpha), got {m_fit.size}")
+
+    scale_k = max(1.0, float(np.max(k_fit)))
+    k_scaled = k_fit / scale_k
+    ub_kg = float(np.max(k_scaled)) + 1e-6
+
+    best_res = None
+    for alpha0 in (0.35, 0.55, 0.75, 0.90):
+        m_a = m_fit ** alpha0
+        slope0 = max(1e-6, float((k_scaled[-1] - k_scaled[0]) / max(1e-6, m_a[-1] - m_a[0])))
+        k0 = min(ub_kg * 0.99, max(0.0, float(k_scaled[0] - slope0 * m_a[0])))
+        x0 = np.array([k0, slope0, alpha0], dtype=np.float64)
+
+        def _resid(params: np.ndarray) -> np.ndarray:
+            kg, a_n0, al = params
+            return (kg + a_n0 * (m_fit ** al)) - k_scaled
+
+        res = least_squares(
+            _resid,
+            x0=x0,
+            bounds=([0.0, 0.0, 0.05], [ub_kg, np.inf, 1.0]),
+            method="trf",
+        )
+        if best_res is None or res.cost < best_res.cost:
+            best_res = res
+
+    assert best_res is not None
+    k_global = float(best_res.x[0]) * scale_k
+    a_n0 = float(best_res.x[1]) * scale_k
+    alpha = float(best_res.x[2])
+
+    pred_fit = k_global + a_n0 * (m_fit ** alpha)
+    ss_res = float(np.sum((k_fit - pred_fit) ** 2))
+    ss_tot = float(np.sum((k_fit - np.mean(k_fit)) ** 2))
+    r2_fit = 1.0 - ss_res / max(1e-18, ss_tot)
+
+    extrap: dict[str, Any] = {}
+    for m_target in extrapolate_m:
+        pred_val = float(k_global + a_n0 * (float(m_target) ** alpha))
+        row: dict[str, Any] = {"M": int(m_target), "K_reuse_pred_bits": pred_val}
+        idx_obs = np.flatnonzero(m_all == float(m_target))
+        if idx_obs.size > 0:
+            obs_val = float(k_all[int(idx_obs[0])])
+            row["K_reuse_obs_bits"] = obs_val
+            row["relative_error"] = (pred_val - obs_val) / max(1e-12, obs_val)
+        extrap[str(int(m_target))] = row
+
+    all_pred = k_global + a_n0 * (m_all ** alpha)
+    return {
+        "K_global": k_global,
+        "A_n0": a_n0,
+        "alpha": alpha,
+        "fit_r2": float(r2_fit),
+        "fit_m_values": [int(x) for x in m_fit],
+        "predictions_all_m": {str(int(m)): float(p) for m, p in zip(m_all, all_pred)},
+        "blind_extrapolation": extrap,
+    }
+
+
+def solve_intra_cluster_saturation(
+    n_values: Sequence[int],
+    k_reuse_bits: Sequence[float],
+    *,
+    fixed_m: int,
+    k_global: float,
+    alpha: float,
+) -> dict[str, Any]:
+    """Solve s(n) across n={1..128} at fixed M, fit Clarke-Barron saturation, and check s(1)=0."""
+    if int(fixed_m) < 1:
+        raise ValueError(f"fixed_m must be >= 1, got {fixed_m}")
+    if not (0.0 < float(alpha) <= 1.0):
+        raise ValueError(f"alpha must be in (0.0, 1.0], got {alpha}")
+    if float(k_global) < 0.0 or not np.isfinite(float(k_global)):
+        raise ValueError(f"k_global must be finite and non-negative, got {k_global}")
+
+    n_arr = np.asarray(n_values, dtype=np.float64)
+    k_arr = np.asarray(k_reuse_bits, dtype=np.float64)
+    if n_arr.size != k_arr.size or n_arr.size < 3:
+        raise ValueError("Need at least 3 n tiers to fit intra-cluster saturation s(n)")
+    if not (np.all(np.isfinite(n_arr)) and np.all(n_arr >= 1.0)):
+        raise ValueError("n_values must be finite integers >= 1")
+    if not (np.all(np.isfinite(k_arr)) and np.all(k_arr >= 0.0)):
+        raise ValueError("k_reuse_bits must be finite and non-negative")
+
+    order = np.argsort(n_arr, kind="mergesort")
+    n_arr = n_arr[order]
+    k_arr = k_arr[order]
+
+    k_clust = np.maximum(0.0, k_arr - float(k_global))
+    m_pow = float(fixed_m) ** float(alpha)
+    a_s_alpha = k_clust / m_pow  # = A * s(n)^alpha
+    raw_prod = np.power(np.maximum(0.0, a_s_alpha), 1.0 / float(alpha))  # = A^{1/alpha} * s(n)
+
+    log_n = np.log(np.maximum(1.0, n_arr))
+    pos_mask = n_arr > 1.0
+    scale_c = max(1.0, float(np.max(k_clust)))
+    k_clust_scaled = k_clust / scale_c
+    a_init_scaled = max(1e-5, float(np.max(a_s_alpha)) * 1.15 / scale_c)
+
+    def _resid_bits(params: np.ndarray) -> np.ndarray:
+        a_scaled, kappa = params
+        s_pred = np.where(log_n > 0.0, log_n / (log_n + kappa), 0.0)
+        return (a_scaled * m_pow * np.power(s_pred, float(alpha))) - k_clust_scaled
+
+    best = None
+    for kappa0 in (1.0, 2.5, 5.0):
+        res = least_squares(
+            _resid_bits,
+            x0=np.array([a_init_scaled, kappa0], dtype=np.float64),
+            bounds=([1e-9, 0.05], [np.inf, 100.0]),
+            method="trf",
+        )
+        if best is None or res.cost < best.cost:
+            best = res
+
+    assert best is not None
+    a_asymp = float(best.x[0]) * scale_c
+    kappa = float(best.x[1])
+    a_eff = float(a_asymp ** (1.0 / float(alpha)))
+
+    s_empirical = raw_prod / max(1e-18, a_eff)
+    s_fit = np.where(log_n > 0.0, log_n / (log_n + kappa), 0.0)
+
+    n1_idx = np.flatnonzero(n_arr == 1.0)
+    s_at_1 = float(s_empirical[int(n1_idx[0])]) if n1_idx.size > 0 else None
+    k_at_1_excess = float(k_clust[int(n1_idx[0])]) if n1_idx.size > 0 else None
+
+    pred_k_clust = a_asymp * m_pow * np.power(s_fit, float(alpha))
+    ss_res = float(np.sum((k_clust - pred_k_clust) ** 2))
+    ss_tot = float(np.sum((k_clust - np.mean(k_clust)) ** 2))
+    fit_r2 = 1.0 - ss_res / max(1e-18, ss_tot) if pos_mask.any() else 0.0
+
+    return {
+        "fixed_M": int(fixed_m),
+        "K_global": float(k_global),
+        "alpha": float(alpha),
+        "A_asymptotic_bits_per_cluster": a_asymp,
+        "kappa_log_saturation": kappa,
+        "fit_r2": float(fit_r2),
+        "s_at_n1": s_at_1,
+        "K_cluster_excess_at_n1_bits": k_at_1_excess,
+        "by_n": [
+            {
+                "n": int(n_v),
+                "K_reuse_obs_bits": float(k_v),
+                "s_n_empirical": float(s_e),
+                "s_n_clarke_barron_fit": float(s_f),
+            }
+            for n_v, k_v, s_e, s_f in zip(n_arr, k_arr, s_empirical, s_fit)
+        ],
+    }
+
+
+def predict_corpus_k_reuse(
+    cluster_counts: Sequence[int] | np.ndarray,
+    *,
+    k_global: float,
+    a_asymp: float,
+    alpha: float,
+    kappa: float,
+) -> dict[str, float]:
+    """Evaluate closed-form Eq. (1) + Eq. (5): K_reuse = K_global + A * (sum_{m=1}^M s(n_m))^alpha."""
+    counts = np.asarray(cluster_counts, dtype=np.float64)
+    counts = counts[counts >= 1.0]
+    if counts.size == 0:
+        raise ValueError("cluster_counts must contain at least one non-empty cluster")
+    if not (0.0 < float(alpha) <= 1.0) or float(kappa) <= 0.0 or float(a_asymp) < 0.0 or float(k_global) < 0.0:
+        raise ValueError("Invalid Eq. (5) parameters for predict_corpus_k_reuse")
+    log_n = np.log(counts)
+    s_vals = np.where(counts > 1.0, log_n / (log_n + float(kappa)), 0.0)
+    eff_m = float(np.sum(s_vals))
+    k_cluster = float(a_asymp) * (eff_m ** float(alpha)) if eff_m > 0.0 else 0.0
+    k_reuse = float(k_global) + k_cluster
+    return {
+        "M_clusters": float(counts.size),
+        "effective_saturated_clusters": eff_m,
+        "K_global": float(k_global),
+        "K_cluster": k_cluster,
+        "K_reuse": k_reuse,
+    }
+
+
+def compute_b_ext_from_receipts(
+    seq_only_k_reuse_bits: float,
+    real_3d_k_reuse_bits: float,
+    deranged_3d_k_reuse_bits: float | None = None,
+) -> dict[str, Any]:
+    """Compute external conditional supply B_ext = [K_reuse(seq_only) - K_reuse(real_3d)]_+ in bits."""
+    b_ext = max(0.0, float(seq_only_k_reuse_bits) - float(real_3d_k_reuse_bits))
+    out: dict[str, Any] = {
+        "K_reuse_seq_only_bits": float(seq_only_k_reuse_bits),
+        "K_reuse_real_3d_bits": float(real_3d_k_reuse_bits),
+        "B_ext": b_ext,
+    }
+    if deranged_3d_k_reuse_bits is not None:
+        out["K_reuse_deranged_3d_bits"] = float(deranged_3d_k_reuse_bits)
+        out["deranged_minus_seq_only_bits"] = float(deranged_3d_k_reuse_bits) - float(seq_only_k_reuse_bits)
+    return out

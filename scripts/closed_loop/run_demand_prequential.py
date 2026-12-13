@@ -1,0 +1,531 @@
+"""CLI runner for prequential MDL demand estimation, scaling fits, and B_ext measurement."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Any, Sequence
+
+import numpy as np
+import torch
+import torch.distributed as dist
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.infosd.core.io import write_json_with_sha256
+from src.infosd.closed_loop.backbone import VOCAB_AA
+from src.infosd.closed_loop.data import (
+    ClosedLoopCorpus,
+    init_closed_loop_distributed,
+    load_holdout_sets,
+    sanitize_json,
+)
+from src.infosd.closed_loop.demand_fit import (
+    compute_b_ext_from_receipts,
+    fit_inter_cluster_power_law,
+    solve_intra_cluster_saturation,
+)
+from src.infosd.closed_loop.prequential import (
+    PrequentialConfig,
+    run_block_step_ladder,
+    run_disjoint_mask_7pass,
+    run_single_pass_online,
+)
+
+
+def _auto_try_holdout_sets(candidates: Sequence[Path]) -> list[ClosedLoopCorpus] | None:
+    for cand in candidates:
+        try:
+            return load_holdout_sets(cand)
+        except FileNotFoundError:
+            continue
+    return None
+
+
+def _synthetic_slice_to_corpora(
+    store: Any,
+    *,
+    m_clusters: int,
+    n_per_cluster: int,
+    mode_3d: str,
+) -> tuple[ClosedLoopCorpus, list[ClosedLoopCorpus], list[ClosedLoopCorpus]]:
+    """Load synthetic train slice, 3 unseen-homolog reserved sets, and 3 unseen-fold F sets."""
+    d_tokens = int(m_clusters) * int(n_per_cluster) * 256
+    sl = store.get_slice(D_tokens=d_tokens, M_families=int(m_clusters))
+    uh_views = store.get_holdout_sets("unseen_homolog", M_families=int(m_clusters))
+    uf_views = store.get_holdout_sets("unseen_fold", M_families=int(m_clusters))
+
+    need_3d = mode_3d != "seq_only"
+    ham = store.load_hamiltonian_and_track_params()[0] if need_3d else None
+
+    def _to_corpus(view: Any) -> ClosedLoopCorpus:
+        ca_list = (
+            [ham.scaffolds_xyz[int(fid)] for fid in view.family_ids]
+            if (need_3d and ham is not None)
+            else None
+        )
+        s3di_list = (
+            list(np.asarray(view.z1, dtype=np.uint8))
+            if (need_3d and getattr(view, "z1", None) is not None)
+            else None
+        )
+        return ClosedLoopCorpus.from_sequences(
+            list(view.sequences),
+            cluster_ids=[f"syn_{int(f)}" for f in view.family_ids],
+            fold_ids=[f"syn_f_{int(f) // 8}" for f in view.family_ids],
+            ca_coords_list=ca_list,
+            struct_3di_list=s3di_list,
+        )
+
+    return _to_corpus(sl), [_to_corpus(v) for v in uh_views], [_to_corpus(v) for v in uf_views]
+
+
+def _auto_find_unseen_fold_sets(anchor: Path | None) -> list[ClosedLoopCorpus] | None:
+    if anchor is None:
+        return None
+    base = anchor if anchor.is_dir() else anchor.parent
+    candidates = [
+        base / "holdout_F_set0.npz",
+        base.parent / "supply_demand_alignment" / "holdout_F_set0.npz",
+        base.parent.parent / "supply_demand_alignment" / "holdout_F_set0.npz",
+        base / "holdout_F_1024.npz",
+    ]
+    return _auto_try_holdout_sets(candidates)
+
+
+def _load_single_corpus(
+    args: argparse.Namespace,
+    *,
+    need_3d_any: bool = False,
+) -> tuple[
+    ClosedLoopCorpus | None,
+    list[ClosedLoopCorpus] | None,
+    list[ClosedLoopCorpus] | None,
+    dict[str, Any],
+]:
+    """Load primary corpus, optional 1..3 reserved corpora, optional F holdout sets, and metadata."""
+    meta: dict[str, Any] = {"corpus_kind": args.corpus_kind}
+    res_sets: list[ClosedLoopCorpus] | None = (
+        load_holdout_sets(args.reserved_path) if args.reserved_path is not None else None
+    )
+
+    if args.corpus_kind == "random":
+        if args.corpus_path is not None and Path(args.corpus_path).is_file():
+            corp = ClosedLoopCorpus.from_npz(args.corpus_path)
+            if res_sets is None:
+                p = Path(args.corpus_path)
+                res_sets = _auto_try_holdout_sets(
+                    [
+                        p.with_name("random_natural_freq_reserved_set0.npz"),
+                        p.with_name("random_natural_freq_reserved.npz"),
+                    ]
+                )
+            return corp, res_sets, None, meta
+        rng = np.random.Generator(np.random.PCG64(args.seed + 17))
+        n_seqs = max(64, int(round(float(args.random_tokens) / 256.0)))
+        seqs = rng.integers(0, VOCAB_AA, size=(n_seqs, 256), dtype=np.uint8)
+        corp = ClosedLoopCorpus.from_sequences(
+            list(seqs),
+            cluster_ids=[f"rand_{i}" for i in range(n_seqs)],
+            fold_ids=[f"rand_f_{i}" for i in range(n_seqs)],
+        )
+        if res_sets is None:
+            n_res_each = max(16, min(1024, n_seqs // 4))
+            res_sets = []
+            for s_idx in range(3):
+                r_seqs = rng.integers(0, VOCAB_AA, size=(n_res_each, 256), dtype=np.uint8)
+                res_sets.append(
+                    ClosedLoopCorpus.from_sequences(
+                        list(r_seqs),
+                        cluster_ids=[f"rand_res_{s_idx}_{i}" for i in range(n_res_each)],
+                        fold_ids=[f"rand_res_f_{s_idx}_{i}" for i in range(n_res_each)],
+                    )
+                )
+        return corp, res_sets, None, meta
+
+    if args.corpus_kind == "synthetic":
+        from src.infosd.synthetic_pool import SyntheticPoolStore
+
+        store = SyntheticPoolStore(args.corpus_path)
+        ent = store.manifest.get("ground_truth_entropies", {})
+        meta.update(
+            {
+                "alpha": float(store.manifest.get("motif_sharing_alpha", 1.0)),
+                "delta_h_global_star": ent.get("delta_h_global_star"),
+                "delta_h_reuse_star": ent.get("delta_h_reuse_star"),
+            }
+        )
+        if args.sweep_m or args.sweep_n:
+            return None, res_sets, None, meta
+        n_per = args.fixed_n_per_cluster or max(1, int(round(float(args.synthetic_d_tokens) / float(args.synthetic_m * 256))))
+        eff_mode = "se3_jitter" if need_3d_any else args.mode_3d
+        tr_c, uh_sets, uf_sets = _synthetic_slice_to_corpora(
+            store, m_clusters=int(args.synthetic_m), n_per_cluster=n_per, mode_3d=eff_mode
+        )
+        return tr_c, (res_sets or uh_sets), uf_sets, meta
+
+    # natural
+    f_sets: list[ClosedLoopCorpus] | None = (
+        load_holdout_sets(args.unseen_fold_path)
+        if getattr(args, "unseen_fold_path", None) is not None
+        else _auto_find_unseen_fold_sets(args.corpus_path)
+    )
+    if args.corpus_path is not None and Path(args.corpus_path).is_dir():
+        return None, res_sets, f_sets, meta
+    corp = ClosedLoopCorpus.from_npz(args.corpus_path)
+    if res_sets is None and args.corpus_path is not None:
+        p = Path(args.corpus_path)
+        res_sets = _auto_try_holdout_sets(
+            [
+                p.parent / "holdout_H_set0.npz",
+                p.parent.parent / "supply_demand_alignment" / "holdout_H_set0.npz",
+                p.parent / "holdout_H_1024.npz",
+            ]
+        )
+    return corp, res_sets, f_sets, meta
+
+
+def _slice_fixed_m_n(
+    corpus: ClosedLoopCorpus,
+    *,
+    m_clusters: int | None,
+    n_per_cluster: int | None,
+    seed: int,
+) -> ClosedLoopCorpus:
+    if m_clusters is None and n_per_cluster is None:
+        return corpus
+    rng = np.random.Generator(np.random.PCG64(seed))
+    uniq, counts = np.unique(corpus.cluster_ids, return_counts=True)
+    elig = uniq[counts >= int(n_per_cluster)] if n_per_cluster is not None else uniq
+    if elig.size == 0:
+        elig = uniq
+    order = rng.permutation(elig.size)
+    sel_clusters = elig[order[: int(m_clusters)]] if m_clusters is not None else elig
+    selected_idx: list[int] = []
+    for cid in sel_clusters:
+        rows = np.flatnonzero(corpus.cluster_ids == cid)
+        if n_per_cluster is not None and rows.size > int(n_per_cluster):
+            rows = rows[rng.permutation(rows.size)[: int(n_per_cluster)]]
+        selected_idx.extend(rows.tolist())
+    return corpus.subset(np.asarray(selected_idx, dtype=np.int64))
+
+
+def _run_estimator(
+    corpus: ClosedLoopCorpus,
+    cfg: PrequentialConfig,
+    estimator: str,
+    dev: torch.device,
+    *,
+    reserved_corpus: ClosedLoopCorpus | Sequence[ClosedLoopCorpus] | None = None,
+    f_holdout_corpus: ClosedLoopCorpus | Sequence[ClosedLoopCorpus] | None = None,
+) -> dict[str, Any]:
+    if estimator == "block_step_ladder":
+        return run_block_step_ladder(
+            corpus,
+            cfg,
+            reserved_corpus=reserved_corpus,
+            f_holdout_corpus=f_holdout_corpus,
+            device=dev,
+        )
+    if estimator == "disjoint_mask_7pass":
+        return run_disjoint_mask_7pass(
+            corpus,
+            cfg,
+            reserved_corpus=reserved_corpus,
+            f_holdout_corpus=f_holdout_corpus,
+            device=dev,
+        )
+    if estimator == "single_pass_online":
+        return run_single_pass_online(
+            corpus, cfg, reserved_corpus=reserved_corpus, device=dev
+        )
+    raise ValueError(f"Unknown estimator {estimator!r}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--corpus-path", type=Path, default=None)
+    parser.add_argument("--reserved-path", type=Path, default=None)
+    parser.add_argument("--unseen-fold-path", type=Path, default=None)
+    parser.add_argument("--corpus-kind", choices=["natural", "synthetic", "random"], default="natural")
+    parser.add_argument("--random-tokens", type=int, default=2_010_000)
+    parser.add_argument("--synthetic-d-tokens", type=int, default=5_000_000)
+    parser.add_argument("--synthetic-m", type=int, default=64)
+    parser.add_argument(
+        "--estimator",
+        choices=["block_step_ladder", "disjoint_mask_7pass", "single_pass_online"],
+        default="disjoint_mask_7pass",
+    )
+    parser.add_argument(
+        "--mode-3d",
+        choices=["seq_only", "discrete_3di", "deranged_3di", "se3_jitter", "deranged_se3", "real_3d", "deranged_3d"],
+        default="seq_only",
+    )
+    parser.add_argument("--se3-dropout-prob", type=float, default=0.0)
+    parser.add_argument("--allow-synthetic-3di-fallback", action="store_true")
+    parser.add_argument("--objective", default="mlm_15")
+    parser.add_argument("--n-layers", type=int, default=13)
+    parser.add_argument("--precision", default="bf16")
+    parser.add_argument("--optimizer", default="muon")
+    parser.add_argument("--peak-lr", type=float, default=None)
+    parser.add_argument("--muon-lr", type=float, default=None)
+    parser.add_argument("--lr-table", type=Path, default=None)
+    parser.add_argument("--lr-mult", type=float, default=1.0)
+    parser.add_argument("--batch-tokens", type=int, default=None)
+    parser.add_argument("--micro-batch-seqs", type=int, default=64)
+    parser.add_argument("--eval-batch-size", type=int, default=64)
+    parser.add_argument("--n-chunks", type=int, default=16)
+    parser.add_argument("--n-rungs", type=int, default=8)
+    parser.add_argument("--chunk-min-steps", type=int, default=40)
+    parser.add_argument("--chunk-max-steps", type=int, default=2000)
+    parser.add_argument("--final-replay-max-steps", type=int, default=8000)
+    parser.add_argument("--seed", type=int, default=20261213)
+    parser.add_argument("--sweep-m", type=int, nargs="*", default=None)
+    parser.add_argument("--fixed-n-per-cluster", type=int, default=64)
+    parser.add_argument("--sweep-n", type=int, nargs="*", default=None)
+    parser.add_argument("--fixed-m", type=int, default=64)
+    parser.add_argument("--inter-fit-json", type=Path, default=None)
+    parser.add_argument("--k-global-fixed", type=float, default=None)
+    parser.add_argument("--alpha-fixed", type=float, default=None)
+    parser.add_argument("--b-ext-contrast", action="store_true")
+    parser.add_argument(
+        "--b-ext-modes",
+        nargs="*",
+        default=None,
+        help="Structure conditioning modes for --b-ext-contrast (default: seq_only discrete_3di deranged_3di se3_jitter deranged_se3)",
+    )
+    parser.add_argument("--output-json", type=Path, required=True)
+    args = parser.parse_args(argv)
+
+    dev, is_dist, rank = init_closed_loop_distributed(timeout_minutes=30)
+    try:
+        need_3d_any = bool(args.b_ext_contrast) or args.mode_3d != "seq_only"
+        corpus, default_res, default_f, meta = _load_single_corpus(args, need_3d_any=need_3d_any)
+        base_cfg = PrequentialConfig(
+            n_layers=args.n_layers,
+            objective=args.objective,
+            mode_3d=args.mode_3d,
+            se3_dropout_prob=args.se3_dropout_prob,
+            allow_synthetic_ca_quantization=bool(
+                args.allow_synthetic_3di_fallback or args.corpus_kind == "synthetic"
+            ),
+            precision=args.precision,
+            optimizer=args.optimizer,
+            peak_lr=args.peak_lr,
+            muon_lr=args.muon_lr,
+            lr_table_path=args.lr_table,
+            lr_mult=args.lr_mult,
+            batch_tokens=args.batch_tokens,
+            micro_batch_seqs=args.micro_batch_seqs,
+            eval_batch_size=args.eval_batch_size,
+            n_chunks=args.n_chunks,
+            n_rungs=args.n_rungs,
+            chunk_min_steps=args.chunk_min_steps,
+            chunk_max_steps=args.chunk_max_steps,
+            final_replay_max_steps=args.final_replay_max_steps,
+            seed=args.seed,
+        )
+
+        payload: dict[str, Any]
+        if args.b_ext_contrast:
+            assert corpus is not None
+            modes = list(
+                args.b_ext_modes
+                if args.b_ext_modes
+                else ["seq_only", "discrete_3di", "deranged_3di", "se3_jitter", "deranged_se3"]
+            )
+            mode_results: dict[str, dict[str, Any]] = {}
+            for m_key in modes:
+                mode_results[m_key] = _run_estimator(
+                    corpus,
+                    PrequentialConfig(**{**base_cfg.__dict__, "mode_3d": m_key}),
+                    args.estimator,
+                    dev,
+                    reserved_corpus=default_res,
+                    f_holdout_corpus=default_f,
+                )
+
+            k_seq = float(mode_results["seq_only"]["K_reuse"]) if "seq_only" in mode_results else 0.0
+            by_mode: dict[str, dict[str, Any]] = {}
+            for real_key, der_key in (("discrete_3di", "deranged_3di"), ("se3_jitter", "deranged_se3"), ("real_3d", "deranged_3d")):
+                if real_key in mode_results:
+                    k_real = float(mode_results[real_key]["K_reuse"])
+                    k_der = float(mode_results[der_key]["K_reuse"]) if der_key in mode_results else None
+                    entry = compute_b_ext_from_receipts(k_seq, k_real, k_der)
+                    d_cal = mode_results[real_key].get("delta_cal_final")
+                    entry["L_D"] = float(mode_results[real_key]["L_D"])
+                    entry["delta_cal_final"] = float(d_cal) if d_cal is not None else None
+                    entry["delta_cal_stable"] = bool(d_cal is None or float(d_cal) <= 0.05)
+                    by_mode[real_key] = entry
+
+            # Select superior mode: healthy Delta_cal <= 0.05 and highest conditional B_ext
+            rec_mode = None
+            if by_mode:
+                stable_cands = [k for k, v in by_mode.items() if v["delta_cal_stable"]]
+                pool_cands = stable_cands if stable_cands else list(by_mode.keys())
+                rec_mode = max(pool_cands, key=lambda k: float(by_mode[k]["B_ext"]))
+
+            primary_b_ext = by_mode[rec_mode] if rec_mode is not None else compute_b_ext_from_receipts(k_seq, k_seq, None)
+            b_ext_summary = {**primary_b_ext, "by_mode": by_mode, "recommended_struct_mode": rec_mode}
+            payload = {
+                "experiment": "supply_external_b_ext",
+                **meta,
+                **mode_results,
+                "b_ext_summary": b_ext_summary,
+            }
+        elif args.sweep_m:
+            runs_m: list[dict[str, Any]] = []
+            syn_store = None
+            if args.corpus_kind == "synthetic":
+                from src.infosd.synthetic_pool import SyntheticPoolStore
+
+                syn_store = SyntheticPoolStore(args.corpus_path)
+
+            for m_val in args.sweep_m:
+                res_c = default_res
+                f_c = default_f
+                if args.corpus_kind == "synthetic":
+                    assert syn_store is not None
+                    sub, res_c, f_c = _synthetic_slice_to_corpora(
+                        syn_store,
+                        m_clusters=int(m_val),
+                        n_per_cluster=int(args.fixed_n_per_cluster),
+                        mode_3d=args.mode_3d,
+                    )
+                elif args.corpus_kind == "natural" and args.corpus_path is not None and Path(args.corpus_path).is_dir():
+                    cdir = Path(args.corpus_path)
+                    m_npz = cdir / f"train_M{int(m_val)}.npz"
+                    sub = ClosedLoopCorpus.from_npz(m_npz)
+                    if res_c is None:
+                        res_c = _auto_try_holdout_sets(
+                            [cdir / f"reserved_M{int(m_val)}_set0.npz", cdir / f"reserved_M{int(m_val)}.npz"]
+                        )
+                else:
+                    assert corpus is not None
+                    sub = _slice_fixed_m_n(
+                        corpus,
+                        m_clusters=int(m_val),
+                        n_per_cluster=args.fixed_n_per_cluster,
+                        seed=args.seed + 1000 + int(m_val),
+                    )
+                r = _run_estimator(
+                    sub, base_cfg, args.estimator, dev, reserved_corpus=res_c, f_holdout_corpus=f_c
+                )
+                r["M_clusters"] = int(m_val)
+                r["n_per_cluster"] = int(args.fixed_n_per_cluster)
+                runs_m.append(r)
+            fit_m = (
+                fit_inter_cluster_power_law(
+                    [r["M_clusters"] for r in runs_m],
+                    [r["K_reuse"] for r in runs_m],
+                )
+                if sum(1 for r in runs_m if int(r["M_clusters"]) <= 64) >= 3
+                else None
+            )
+            payload = {
+                "experiment": "demand_inter_cluster_power_law",
+                **meta,
+                "runs": runs_m,
+                "power_law_fit": fit_m,
+            }
+        elif args.sweep_n:
+            runs_n: list[dict[str, Any]] = []
+            syn_store = None
+            if args.corpus_kind == "synthetic":
+                from src.infosd.synthetic_pool import SyntheticPoolStore
+
+                syn_store = SyntheticPoolStore(args.corpus_path)
+
+            for n_val in args.sweep_n:
+                res_c = default_res
+                f_c = default_f
+                if args.corpus_kind == "synthetic":
+                    assert syn_store is not None
+                    sub, res_c, f_c = _synthetic_slice_to_corpora(
+                        syn_store,
+                        m_clusters=int(args.fixed_m),
+                        n_per_cluster=int(n_val),
+                        mode_3d=args.mode_3d,
+                    )
+                elif args.corpus_kind == "natural" and args.corpus_path is not None and Path(args.corpus_path).is_dir():
+                    cdir = Path(args.corpus_path)
+                    n_npz = cdir / f"train_n{int(n_val)}.npz"
+                    sub = ClosedLoopCorpus.from_npz(n_npz)
+                    if res_c is None:
+                        res_c = _auto_try_holdout_sets(
+                            [
+                                cdir / "holdout_H_set0.npz",
+                                cdir / f"reserved_M{int(args.fixed_m)}_set0.npz",
+                                cdir.parent / "inter_cluster_n64" / f"reserved_M{int(args.fixed_m)}_set0.npz",
+                                cdir.parent.parent / "supply_demand_alignment" / "holdout_H_set0.npz",
+                                cdir / "holdout_H_1024.npz",
+                                cdir / f"reserved_M{int(args.fixed_m)}.npz",
+                            ]
+                        )
+                else:
+                    assert corpus is not None
+                    sub = _slice_fixed_m_n(
+                        corpus,
+                        m_clusters=int(args.fixed_m),
+                        n_per_cluster=int(n_val),
+                        seed=args.seed + 2000 + int(n_val),
+                    )
+                r = _run_estimator(
+                    sub, base_cfg, args.estimator, dev, reserved_corpus=res_c, f_holdout_corpus=f_c
+                )
+                r["M_clusters"] = int(args.fixed_m)
+                r["n_per_cluster"] = int(n_val)
+                runs_n.append(r)
+
+            k_g_val: float | None = float(args.k_global_fixed) if args.k_global_fixed is not None else None
+            al_val: float | None = float(args.alpha_fixed) if args.alpha_fixed is not None else None
+            if args.inter_fit_json is not None:
+                inter_doc = json.loads(Path(args.inter_fit_json).read_text(encoding="utf-8"))
+                pfit = inter_doc.get("power_law_fit") or inter_doc
+                if k_g_val is None and pfit.get("K_global") is not None:
+                    k_g_val = float(pfit["K_global"])
+                if al_val is None and pfit.get("alpha") is not None:
+                    al_val = float(pfit["alpha"])
+            if k_g_val is None or al_val is None:
+                raise ValueError(
+                    "Intra-cluster saturation (--sweep-n) requires calibrated (K_global, alpha) via "
+                    "--inter-fit-json or explicit --k-global-fixed and --alpha-fixed; refusing silent defaults."
+                )
+            sat_fit = solve_intra_cluster_saturation(
+                [r["n_per_cluster"] for r in runs_n],
+                [r["K_reuse"] for r in runs_n],
+                fixed_m=int(args.fixed_m),
+                k_global=k_g_val,
+                alpha=al_val,
+            )
+            payload = {
+                "experiment": "demand_intra_cluster_saturation",
+                **meta,
+                "runs": runs_n,
+                "saturation_fit": sat_fit,
+            }
+        else:
+            assert corpus is not None
+            res = _run_estimator(
+                corpus,
+                base_cfg,
+                args.estimator,
+                dev,
+                reserved_corpus=default_res,
+                f_holdout_corpus=default_f,
+            )
+            payload = {**meta, **res}
+
+        if rank == 0:
+            write_json_with_sha256(args.output_json, sanitize_json(payload))
+    finally:
+        if is_dist:
+            dist.destroy_process_group()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

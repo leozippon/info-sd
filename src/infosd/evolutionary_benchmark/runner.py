@@ -29,7 +29,6 @@ import torch
 from scipy.stats import spearmanr
 
 from ..core.io import write_json_with_sha256
-from ..supply_demand.memory_trap_eval import load_domain_gemme_matrix
 from ..supply_demand.spec import LOG2_20, VOCAB_AA
 from .alignment import (
     AlignedFamilyMSA,
@@ -38,6 +37,7 @@ from .alignment import (
     compute_sequence_weights_torch,
     decode_packed_sequences,
     encode_aa_int8,
+    load_domain_gemme_matrix,
     resolve_contact_mask_for_msa,
 )
 from .models import (
@@ -139,7 +139,7 @@ def _select_potts_subset_indices(
 def _compute_param_efficiency_metrics(
     *,
     delta_h_cal: float,
-    delta_h_spec: float,
+    delta_h_cluster: float,
     mean_length: float,
     mean_params_per_family: float,
     mean_train_depth_per_family: float,
@@ -147,7 +147,7 @@ def _compute_param_efficiency_metrics(
 ) -> dict[str, float]:
     """Compute exact per-family parameter count, bits/param efficiency, and Gbit scaling."""
     bits_per_seq = float(delta_h_cal * mean_length) if math.isfinite(delta_h_cal) else float("nan")
-    spec_bits_per_seq = float(delta_h_spec * mean_length) if math.isfinite(delta_h_spec) else float("nan")
+    spec_bits_per_seq = float(delta_h_cluster * mean_length) if math.isfinite(delta_h_cluster) else float("nan")
     bits_per_param_1seq = (
         float(spec_bits_per_seq / mean_params_per_family)
         if mean_params_per_family > 0 and math.isfinite(spec_bits_per_seq)
@@ -164,11 +164,11 @@ def _compute_param_efficiency_metrics(
         else float("nan")
     )
     total_params_at_M = float(realized_M * mean_params_per_family)
-    # Explicit storage cost at 16-bit / 32-bit float precision (in Gbit) and MDL empirical K_spec
+    # Explicit storage cost at 16-bit / 32-bit float precision (in Gbit) and MDL empirical K_cluster
     explicit_storage_fp16_gbit = total_params_at_M * 16.0 / 1e9
     explicit_storage_fp32_gbit = total_params_at_M * 32.0 / 1e9
     # MDL information capacity across M families at 1.0 bit/param reference & empirical per-seq gain
-    corpus_k_spec_gbit_at_M = (
+    corpus_k_cluster_gbit_at_M = (
         float(realized_M * corpus_spec_bits_per_family / 1e9)
         if math.isfinite(corpus_spec_bits_per_family)
         else float("nan")
@@ -183,7 +183,7 @@ def _compute_param_efficiency_metrics(
         "total_bits_per_seq": bits_per_seq,
         "spec_bits_per_param_single_seq": bits_per_param_1seq,
         "corpus_spec_bits_per_param": corpus_bits_per_param,
-        "corpus_k_spec_gbit_at_M": corpus_k_spec_gbit_at_M,
+        "corpus_k_cluster_gbit_at_M": corpus_k_cluster_gbit_at_M,
     }
 
 
@@ -511,9 +511,9 @@ def _evaluate_arm_explicit_models(
         else float(19 * mean_len_potts + (mean_len_potts * (mean_len_potts - 1) / 2) * 361)
     )
 
-    dh_spec_profile_all = float(prof_uf_eval["H_cal"] - prof_uh_eval["H_cal"])
-    dh_spec_gemme_all = float(gemme_uf_eval["H_cal"] - gemme_uh_eval["H_cal"])
-    dh_spec_potts_sub = float(prof_uf_eval["H_cal"] - potts_sub_eval["H_cal"]) if potts_records else float("nan")
+    dh_cluster_profile_all = float(prof_uf_eval["H_cal"] - prof_uh_eval["H_cal"])
+    dh_cluster_gemme_all = float(gemme_uf_eval["H_cal"] - gemme_uh_eval["H_cal"])
+    dh_cluster_potts_sub = float(prof_uf_eval["H_cal"] - potts_sub_eval["H_cal"]) if potts_records else float("nan")
     dh_pair_sub = float(prof_sub_eval["H_cal"] - potts_sub_eval["H_cal"]) if potts_records else float("nan")
     dh_pair_sub_cov = (
         float(prof_sub_cov_eval["H_cal"] - potts_sub_cov_eval["H_cal"]) if potts_records else float("nan")
@@ -541,10 +541,10 @@ def _evaluate_arm_explicit_models(
             "unseen_homolog_fullseq": prof_uh_eval,
             "unseen_homolog_covered_cols": prof_uh_cov_eval,
             "unseen_fold_control": prof_uf_eval,
-            "delta_h_spec_cal": dh_spec_profile_all,
+            "delta_h_cluster_cal": dh_cluster_profile_all,
             "param_efficiency": _compute_param_efficiency_metrics(
                 delta_h_cal=prof_uh_eval["delta_h_cal"],
-                delta_h_spec=dh_spec_profile_all,
+                delta_h_cluster=dh_cluster_profile_all,
                 mean_length=mean_len_all,
                 mean_params_per_family=mean_p_profile,
                 mean_train_depth_per_family=mean_train_depth,
@@ -556,10 +556,10 @@ def _evaluate_arm_explicit_models(
             "unseen_homolog_fullseq": gemme_uh_eval,
             "unseen_homolog_covered_cols": gemme_uh_cov_eval,
             "unseen_fold_control": gemme_uf_eval,
-            "delta_h_spec_cal": dh_spec_gemme_all,
+            "delta_h_cluster_cal": dh_cluster_gemme_all,
             "param_efficiency": _compute_param_efficiency_metrics(
                 delta_h_cal=gemme_uh_eval["delta_h_cal"],
-                delta_h_spec=dh_spec_gemme_all,
+                delta_h_cluster=dh_cluster_gemme_all,
                 mean_length=mean_len_all,
                 mean_params_per_family=mean_p_gemme,
                 mean_train_depth_per_family=mean_train_depth,
@@ -581,10 +581,10 @@ def _evaluate_arm_explicit_models(
             "potts_covered_cols": potts_sub_cov_eval,
             "delta_h_pair_fullseq": dh_pair_sub,
             "delta_h_pair_covered_cols": dh_pair_sub_cov,
-            "delta_h_spec_cal": dh_spec_potts_sub,
+            "delta_h_cluster_cal": dh_cluster_potts_sub,
             "param_efficiency": _compute_param_efficiency_metrics(
                 delta_h_cal=potts_sub_eval["delta_h_cal"],
-                delta_h_spec=dh_spec_potts_sub,
+                delta_h_cluster=dh_cluster_potts_sub,
                 mean_length=mean_len_potts,
                 mean_params_per_family=mean_p_potts,
                 mean_train_depth_per_family=mean_train_depth,
@@ -853,16 +853,16 @@ def _extract_2_1_plm_baselines(repo_root: Path) -> dict[str, Any]:
             arm = str(run.get("arm_id"))
             obj = str(run.get("objective"))
             traj = run.get("trajectory") or []
-            # Best calibrated (Delta_cal <= 0.25) delta_h_spec and peak downstream
+            # Best calibrated (Delta_cal <= 0.25) delta_h_cluster and peak downstream
             cal_pts = [t for t in traj if t.get("Delta_cal") is not None and float(t["Delta_cal"]) <= 0.25]
-            best_spec = max((float(t["delta_h_spec"]) for t in cal_pts if t.get("delta_h_spec") is not None), default=float("nan"))
-            best_univ = max((float(t["delta_h_univ_cal"]) for t in cal_pts if t.get("delta_h_univ_cal") is not None), default=float("nan"))
+            best_spec = max((float(t["delta_h_cluster"]) for t in cal_pts if t.get("delta_h_cluster") is not None), default=float("nan"))
+            best_univ = max((float(t["delta_h_global_cal"]) for t in cal_pts if t.get("delta_h_global_cal") is not None), default=float("nan"))
             best_pg = max((float(t["proteingym_full"]) for t in traj if t.get("proteingym_full") is not None), default=float("nan"))
             best_ms = max((float(t["megascale_all"]) for t in traj if t.get("megascale_all") is not None), default=float("nan"))
             out["p2_m4096_8m"].setdefault(arm, {})[obj] = {
                 "run_id": run.get("run_id"),
-                "peak_calibrated_delta_h_spec": best_spec,
-                "peak_calibrated_delta_h_univ": best_univ,
+                "peak_calibrated_delta_h_cluster": best_spec,
+                "peak_calibrated_delta_h_global": best_univ,
                 "peak_proteingym_full": best_pg,
                 "peak_megascale_all": best_ms,
             }
@@ -888,8 +888,8 @@ def _extract_2_1_plm_baselines(repo_root: Path) -> dict[str, Any]:
             if not evals:
                 continue
 
-            best_cal_dh_spec = float("-inf")
-            best_cal_dh_univ = float("-inf")
+            best_cal_dh_cluster = float("-inf")
+            best_cal_dh_global = float("-inf")
             best_pg_full = float("-inf")
             best_pg_seen = float("-inf")
             best_ms_all = float("-inf")
@@ -898,10 +898,10 @@ def _extract_2_1_plm_baselines(repo_root: Path) -> dict[str, Any]:
                 nat = (ev.get("three_tier_bits") or {}).get("native") or {}
                 dcal = nat.get("Delta_cal")
                 if dcal is not None and float(dcal) <= 0.25:
-                    if nat.get("delta_h_spec") is not None:
-                        best_cal_dh_spec = max(best_cal_dh_spec, float(nat["delta_h_spec"]))
-                    if nat.get("delta_h_univ_cal") is not None:
-                        best_cal_dh_univ = max(best_cal_dh_univ, float(nat["delta_h_univ_cal"]))
+                    if nat.get("delta_h_cluster") is not None:
+                        best_cal_dh_cluster = max(best_cal_dh_cluster, float(nat["delta_h_cluster"]))
+                    if nat.get("delta_h_global_cal") is not None:
+                        best_cal_dh_global = max(best_cal_dh_global, float(nat["delta_h_global_cal"]))
                 pg = ev.get("proteingym_full") or ev.get("proteingym_milestone") or {}
                 if isinstance(pg, Mapping):
                     v = pg.get("assay_spearman_mean") or pg.get("mean_spearman") or pg.get("overall_spearman_mean")
@@ -926,8 +926,8 @@ def _extract_2_1_plm_baselines(repo_root: Path) -> dict[str, Any]:
                 "objective": doc.get("objective"),
                 "scale_id": doc.get("scale_id"),
                 "n_params_non_embedding": doc.get("n_params_non_embedding"),
-                "peak_calibrated_delta_h_spec": best_cal_dh_spec if math.isfinite(best_cal_dh_spec) else None,
-                "peak_calibrated_delta_h_univ": best_cal_dh_univ if math.isfinite(best_cal_dh_univ) else None,
+                "peak_calibrated_delta_h_cluster": best_cal_dh_cluster if math.isfinite(best_cal_dh_cluster) else None,
+                "peak_calibrated_delta_h_global": best_cal_dh_global if math.isfinite(best_cal_dh_global) else None,
                 "peak_proteingym_overall": best_pg_full if math.isfinite(best_pg_full) else None,
                 "peak_proteingym_seen_fold": best_pg_seen if math.isfinite(best_pg_seen) else None,
                 "peak_megascale_overall": best_ms_all if math.isfinite(best_ms_all) else None,
@@ -1188,20 +1188,20 @@ def _run_dms_megascale_mutation_suite(
     }
 
 
-def _extrapolate_k_spec_across_M(
+def _extrapolate_k_cluster_across_M(
     *,
     mean_length: float,
     mean_profile_params: float,
     mean_potts_full_params: float,
     mean_potts_contact_params: float,
     mean_gemme_params: float,
-    delta_h_spec_profile: float,
-    delta_h_spec_potts: float,
+    delta_h_cluster_profile: float,
+    delta_h_cluster_potts: float,
     delta_h_pair: float,
-    delta_h_spec_gemme: float,
+    delta_h_cluster_gemme: float,
     reference_M_grid: Sequence[int] = (64, 256, 1024, 4096, 20_000, 50_000, 1_000_000),
 ) -> list[dict[str, Any]]:
-    """Extrapolate explicit parameter count and K_spec storage (Gbit/Tbit) across M tiers (Section 3.1)."""
+    """Extrapolate explicit parameter count and K_cluster storage (Gbit/Tbit) across M tiers (Section 3.1)."""
     rows: list[dict[str, Any]] = []
     # Reference effective precision bits/param for explicit family tables (4-bit quantized, 16-bit fp16, 32-bit fp32)
     for M in reference_M_grid:
@@ -1226,10 +1226,10 @@ def _extrapolate_k_spec_across_M(
                 "potts_full_storage_fp16_gbit": p_potts * 16.0 / 1e9,
                 "potts_full_storage_fp16_tbit": p_potts * 16.0 / 1e12,
                 "potts_full_storage_fp32_tbit": p_potts * 32.0 / 1e12,
-                "per_family_delta_h_spec_profile_bits_per_res": delta_h_spec_profile,
-                "per_family_delta_h_spec_potts_bits_per_res": delta_h_spec_potts,
+                "per_family_delta_h_cluster_profile_bits_per_res": delta_h_cluster_profile,
+                "per_family_delta_h_cluster_potts_bits_per_res": delta_h_cluster_potts,
                 "per_family_delta_h_pair_bits_per_res": delta_h_pair,
-                "per_family_delta_h_spec_gemme_bits_per_res": delta_h_spec_gemme,
+                "per_family_delta_h_cluster_gemme_bits_per_res": delta_h_cluster_gemme,
                 "mean_length": mean_length,
             }
         )
@@ -1392,16 +1392,16 @@ def run_explicit_evolutionary_benchmark(
     edge_frac_contact = float(contact_res.get("mean_edge_fraction_contact") or 0.025)
     mean_p_sparse_ref = mean_p_prof_ref + edge_frac_contact * (mean_p_full_ref - mean_p_prof_ref)
 
-    extrapolation = _extrapolate_k_spec_across_M(
+    extrapolation = _extrapolate_k_cluster_across_M(
         mean_length=mean_L_ref,
         mean_profile_params=mean_p_prof_ref,
         mean_potts_full_params=mean_p_full_ref,
         mean_potts_contact_params=mean_p_sparse_ref,
         mean_gemme_params=mean_p_gemme_ref,
-        delta_h_spec_profile=float(ref_arm["profile"]["delta_h_spec_cal"]),
-        delta_h_spec_potts=float(ref_arm["potts_full_subset"]["delta_h_spec_cal"]),
+        delta_h_cluster_profile=float(ref_arm["profile"]["delta_h_cluster_cal"]),
+        delta_h_cluster_potts=float(ref_arm["potts_full_subset"]["delta_h_cluster_cal"]),
         delta_h_pair=float(ref_arm["potts_full_subset"]["delta_h_pair_fullseq"]),
-        delta_h_spec_gemme=float(ref_arm["gemme"]["delta_h_spec_cal"]),
+        delta_h_cluster_gemme=float(ref_arm["gemme"]["delta_h_cluster_cal"]),
     )
 
     total_potts_fits = (
@@ -1439,7 +1439,7 @@ def run_explicit_evolutionary_benchmark(
         "suite3_p2_uniref50_240m_depth_strata": u50_res,
         "suite4_contact_sparse_vs_full_potts": contact_res,
         "suite5_dms_megascale_mutation_comparison": dms_res,
-        "k_spec_extrapolation_across_M": extrapolation,
+        "k_cluster_extrapolation_across_M": extrapolation,
         "total_wall_sec": round(time.perf_counter() - t_start, 2),
     }
 

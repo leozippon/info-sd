@@ -9,6 +9,9 @@ mode-600 temporary file, deleted after submission); nothing secret is printed or
   launch_megacorpus_ingest_jobs.py create --first 0 --count 28 --code-bundle _bundles/<code>.tar \
       --shield-bundle _bundles/<shield>.tar
   launch_megacorpus_ingest_jobs.py stop --name-prefix infosd-megacorpus-ingest-
+
+`create` refuses, before creating anything, a count that would take ingestion (its running or queuing pods plus the
+dev box, which draws on the same queue quota) past `--core-ceiling`, ingestion's standing share of the queue.
 """
 from __future__ import annotations
 
@@ -27,6 +30,7 @@ NAME_PREFIX = "infosd-megacorpus-ingest-"
 CPU_SPEC = {"cpu": 4, "memory": 8, "specId": 3303}
 IMAGE = "ehub.ctcdn.cn/esx-batchcom/jupyter-pytorch2.6.0-cuda12.4:latest"
 BOOT_REL = "_bundles/boot_megacorpus_ingest_worker.sh"
+DEVBOX_CORES = 4  # the dev box, counted against the same queue quota as the pods
 
 
 def xirang_api(endpoint: str, body: dict | Path) -> dict:
@@ -77,9 +81,16 @@ def start_command(worker_id: str, code_bundle: str, shield_bundle: str) -> str:
 
 
 def cmd_create(args: argparse.Namespace) -> None:
-    active = {j.get("name") for j in active_jobs()}
-    for i in range(args.first, args.first + args.count):
-        name = f"{NAME_PREFIX}{i:02d}"
+    active = {str(j.get("name")) for j in active_jobs()}
+    names = [f"{NAME_PREFIX}{i:02d}" for i in range(args.first, args.first + args.count)]
+    n_new = sum(name not in active for name in names)
+    held = CPU_SPEC["cpu"] * sum(name.startswith(NAME_PREFIX) for name in active) + DEVBOX_CORES
+    if held + CPU_SPEC["cpu"] * n_new > args.core_ceiling:
+        raise SystemExit(
+            f"{n_new} new pods would take ingestion from {held} to {held + CPU_SPEC['cpu'] * n_new} cores, over its "
+            f"ceiling of {args.core_ceiling}; nothing created"
+        )
+    for i, name in zip(range(args.first, args.first + args.count), names):
         if name in active:
             print(f"{name}: already active, skipped", flush=True)
             continue
@@ -122,6 +133,12 @@ def main() -> int:
     c.add_argument("--count", type=int, required=True)
     c.add_argument("--code-bundle", required=True)
     c.add_argument("--shield-bundle", required=True)
+    c.add_argument(
+        "--core-ceiling",
+        type=int,
+        default=180,
+        help="Cores ingestion may hold on the queue, its pods and the dev box together (default: 180).",
+    )
     c.set_defaults(func=cmd_create)
     s = sub.add_parser("stop")
     s.add_argument("--name-prefix", required=True)

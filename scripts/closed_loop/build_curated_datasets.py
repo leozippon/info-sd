@@ -1,0 +1,2145 @@
+#!/usr/bin/env python3
+"""Build and audit-seal zero-leakage curated natural+3D and random datasets on Xirang.
+
+Two-stage pipeline:
+  1. ``extract-pool``: runs on the storage-mounted hub (``liuzipeng-dev``) to stream and
+     filter all ``len 50..384``, AA20, ``coord_mask >= 0.95``, ``eff_pLDDT >= 70`` (or
+     experimental PDB/CATH) chains from ``struct3d_shards/`` into a compact binary cache.
+  2. ``build-datasets``: runs on a multi-core Xirang batch job to run exact dedup,
+     curated ``CATH:``/``PF:`` mapping, unanimous two-pass ``diamond blastp`` homology
+     expansion, strict Layer A (DIAMOND <30% & e>1e-3, Foldseek TM <0.50) and Layer B
+     (DIAMOND <50%) zero-leakage splitting across 3 mutually disjoint holdout sets per pool,
+     extract discrete Foldseek ``3Di`` tokens (``struct_3di_flat``), and materialize all
+     curated ``.npz`` bundles plus ``dataset_audit_manifest.json``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+from concurrent.futures import ProcessPoolExecutor
+import gzip
+import hashlib
+import json
+import math
+import multiprocessing as mp
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from typing import Any
+
+import numpy as np
+
+# Canonical alphabetical AA20 & Foldseek 3Di alphabet (0..19, 20 = masked/missing)
+AA20 = "ACDEFGHIKLMNPQRSTVWY"
+AA20_TO_ID = {ch: idx for idx, ch in enumerate(AA20)}
+ID_TO_AA20 = np.frombuffer(AA20.encode("ascii"), dtype=np.uint8)
+AA20_BYTES = b"ACDEFGHIKLMNPQRSTVWY"
+THREEDI_MISSING_ID = 20
+AA1_TO_AA3 = {
+    "A": "ALA", "C": "CYS", "D": "ASP", "E": "GLU", "F": "PHE",
+    "G": "GLY", "H": "HIS", "I": "ILE", "K": "LYS", "L": "LEU",
+    "M": "MET", "N": "ASN", "P": "PRO", "Q": "GLN", "R": "ARG",
+    "S": "SER", "T": "THR", "V": "VAL", "W": "TRP", "Y": "TYR",
+}
+
+MIN_LEN = 50
+MAX_LEN = 384
+MIN_PLDDT = 70.0
+MIN_COORD_MASK = 0.95
+
+TARGET_TOKENS_M64 = 16_384_000
+TARGET_TOKENS_M1024 = 16_384_000
+TARGET_TOKENS_RANDOM = 2_010_000
+N_HOLDOUT_SETS = 3
+HOLDOUT_H_PER_CORE = 16
+HOLDOUT_H_TOTAL_PER_SET = 64 * HOLDOUT_H_PER_CORE  # 1,024 per set (3,072 total)
+HOLDOUT_F_PER_SET = 1024                          # 1,024 per set (3,072 total)
+RESERVED_PER_CLUSTER = 8                          # 8 per cluster per set (24 total across 3 sets)
+INTER_M_LADDER = (16, 32, 64, 128, 256, 512)
+INTER_N0 = 64
+INTRA_N_LADDER = (1, 2, 4, 8, 16, 32, 64, 128)
+
+CONFIDENCE_DTYPE = np.dtype([("seq_sha256", "u1", (32,)), ("kind", "u1"), ("plddt", "<f4")])
+EXPERIMENTAL_PREFIXES = ("foldseek_pdb100", "foldseek_cath50", "cath_s40")
+ALLOWED_SHARD_PREFIXES = ("foldseek_afdb50", "foldseek_pdb100", "foldseek_cath50", "cath_s40")
+
+_AA_ENCODE_LUT = np.full(256, 255, dtype=np.uint8)
+for _idx, _b in enumerate(AA20_BYTES):
+    _AA_ENCODE_LUT[_b] = _idx
+    _AA_ENCODE_LUT[ord(chr(_b).lower())] = _idx
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            blk = fh.read(4 * 1024 * 1024)
+            if not blk:
+                break
+            h.update(blk)
+    return h.hexdigest()
+
+
+def encode_aa20(seq: str) -> np.ndarray | None:
+    raw = seq.encode("ascii", errors="ignore")
+    if len(raw) != len(seq) or not raw:
+        return None
+    arr = _AA_ENCODE_LUT[np.frombuffer(raw, dtype=np.uint8)]
+    if np.any(arr > 19):
+        return None
+    return arr.copy()
+
+
+def encode_3di_aligned(ss_str: str, seq_len: int, mask: np.ndarray) -> np.ndarray:
+    """Encode Foldseek 3Di string aligned to valid CA positions; 20 = masked/missing."""
+    valid_pos = np.flatnonzero(np.asarray(mask, dtype=np.uint8) > 0)
+    if len(ss_str) != int(valid_pos.size):
+        raise ValueError(f"3Di length {len(ss_str)} != valid CA count {valid_pos.size} (seq_len={seq_len})")
+    raw = np.frombuffer(ss_str.encode("ascii", errors="replace"), dtype=np.uint8)
+    codes = _AA_ENCODE_LUT[raw]
+    codes = np.where(codes <= 19, codes, np.uint8(THREEDI_MISSING_ID)).astype(np.uint8)
+    out = np.full(seq_len, THREEDI_MISSING_ID, dtype=np.uint8)
+    out[valid_pos] = codes
+    return out
+
+
+def decode_tokens(tok: np.ndarray) -> str:
+    return ID_TO_AA20[np.asarray(tok, dtype=np.uint8)].tobytes().decode("ascii")
+
+
+def family_str_to_uint32(fam_id: str) -> int:
+    val = int.from_bytes(hashlib.blake2b(fam_id.encode("utf-8"), digest_size=4).digest(), "little")
+    return val if val != 0 else 1
+
+
+def cath_topology_of(fam: str) -> str | None:
+    if not fam.startswith("CATH:"):
+        return None
+    parts = fam[5:].split(".")
+    if len(parts) < 3:
+        return None
+    return ".".join(parts[:3])
+
+
+def compute_burial_and_contacts(ca: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, int, int]:
+    """Compute CA neighbor count within 10.0 A (|i-j| >= 3) and long-range contact count."""
+    L = int(ca.shape[0])
+    if L == 0:
+        return np.zeros((0,), dtype=np.float32), 0, 0
+    valid = np.asarray(mask, dtype=np.uint8) > 0
+    dmat = np.linalg.norm(ca[:, None, :] - ca[None, :, :], axis=-1)
+    idx = np.arange(L)
+    sep = np.abs(idx[:, None] - idx[None, :])
+    pair_valid = valid[:, None] & valid[None, :]
+    nbr = (dmat <= 10.0) & (sep >= 3) & pair_valid
+    burial = nbr.sum(axis=1).astype(np.float32)
+    burial[~valid] = 0.0
+    lr = (dmat < 8.0) & ((idx[None, :] - idx[:, None]) >= 24) & pair_valid
+    n_lr = int(lr.sum())
+    has_contacts = 1 if (float(valid.mean()) >= MIN_COORD_MASK and L >= 25) else 0
+    return burial, n_lr, has_contacts
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: extract-pool (runs on storage-mounted devbox)
+# ---------------------------------------------------------------------------
+
+_G_CONF_ROWS: np.ndarray | None = None
+_G_CONF_KEY64: np.ndarray | None = None
+_G_SHARDS_ROOT: Path | None = None
+
+
+def _lookup_confidence(sha_mat: np.ndarray) -> np.ndarray:
+    assert _G_CONF_ROWS is not None and _G_CONF_KEY64 is not None
+    q = np.ascontiguousarray(sha_mat, dtype=np.uint8)
+    q64 = np.ascontiguousarray(q[:, :8]).view(">u8").ravel().astype(np.uint64)
+    lo = np.searchsorted(_G_CONF_KEY64, q64, side="left")
+    hi = np.searchsorted(_G_CONF_KEY64, q64, side="right")
+    hit = np.full(q.shape[0], -1, dtype=np.int64)
+    single = np.flatnonzero(hi - lo == 1)
+    if single.size > 0:
+        same = np.all(_G_CONF_ROWS["seq_sha256"][lo[single]] == q[single], axis=1)
+        hit[single[same]] = lo[single[same]]
+    for j in np.flatnonzero(hi - lo > 1):
+        for t in range(int(lo[j]), int(hi[j])):
+            if np.array_equal(_G_CONF_ROWS["seq_sha256"][t], q[j]):
+                hit[j] = t
+                break
+    out = np.full(q.shape[0], np.nan, dtype=np.float32)
+    found = hit >= 0
+    out[found] = _G_CONF_ROWS["plddt"][hit[found]]
+    return out
+
+
+def _extract_worker(task: tuple[int, list[str], str]) -> dict[str, Any]:
+    worker_id, shard_names, out_dir_str = task
+    assert _G_SHARDS_ROOT is not None
+    out_dir = Path(out_dir_str)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    f_tok = (out_dir / "tokens.bin").open("wb")
+    f_len = (out_dir / "lengths.bin").open("wb")
+    f_ca = (out_dir / "ca_coords_f16.bin").open("wb")
+    f_msk = (out_dir / "coord_mask.bin").open("wb")
+    f_pld = (out_dir / "plddt_f32.bin").open("wb")
+    f_fam = (out_dir / "family_id_u32.bin").open("wb")
+    f_sha = (out_dir / "seq_sha256.bin").open("wb")
+    f_exp = (out_dir / "is_exp.bin").open("wb")
+    f_sid = (out_dir / "seq_ids.txt").open("wt", encoding="utf-8")
+
+    stats = {
+        "worker_id": worker_id,
+        "shards_scanned": 0,
+        "shards_skipped_tag": 0,
+        "shards_skipped_unsealed": 0,
+        "chains_raw": 0,
+        "chains_kept": 0,
+        "chains_kept_afdb50": 0,
+        "chains_kept_exp": 0,
+        "residues_kept": 0,
+    }
+
+    try:
+        for s_name in shard_names:
+            s_dir = _G_SHARDS_ROOT / s_name
+            m_path = s_dir / "shard_manifest.json"
+            s_path = s_dir / "shard_manifest.json.sha256"
+            if not (m_path.is_file() and s_path.is_file()):
+                stats["shards_skipped_unsealed"] += 1
+                continue
+            try:
+                man = json.loads(m_path.read_text(encoding="utf-8"))
+            except Exception:
+                stats["shards_skipped_unsealed"] += 1
+                continue
+            stag = str(man.get("source_tag", ""))
+            if not stag.startswith(ALLOWED_SHARD_PREFIXES):
+                stats["shards_skipped_tag"] += 1
+                continue
+            stats["shards_scanned"] += 1
+            n_c = int(man.get("n_chains", 0))
+            if n_c <= 0:
+                continue
+            stats["chains_raw"] += n_c
+
+            is_exp = stag.startswith(EXPERIMENTAL_PREFIXES) or str(man.get("structure_kind", "")) == "experimental"
+            offs = np.fromfile(s_dir / "offsets.bin", dtype=np.int64)
+            if offs.size != n_c + 1:
+                continue
+            lens = np.diff(offs)
+            len_ok = (lens >= MIN_LEN) & (lens <= MAX_LEN)
+            if not np.any(len_ok):
+                continue
+
+            sha = np.fromfile(s_dir / "seq_sha256.bin", dtype=np.uint8).reshape(n_c, 32)
+            if is_exp:
+                plddt = np.full(n_c, np.nan, dtype=np.float32)
+                pl_ok = np.ones(n_c, dtype=bool)
+            else:
+                plddt = np.fromfile(s_dir / "mean_plddt.bin", dtype=np.float16).astype(np.float32)
+                null_m = np.isnan(plddt) & len_ok
+                if np.any(null_m):
+                    plddt[null_m] = _lookup_confidence(sha[null_m])
+                pl_ok = np.isfinite(plddt) & (plddt >= MIN_PLDDT)
+
+            cand_mask = len_ok & pl_ok
+            if not np.any(cand_mask):
+                continue
+
+            toks = np.fromfile(s_dir / "tokens.bin", dtype=np.uint8)
+            msk = np.fromfile(s_dir / "coord_mask.bin", dtype=np.uint8)
+            ncaco = np.fromfile(s_dir / "coords_ncaco.bin", dtype=np.float16).reshape(-1, 4, 3)
+            ca_all = ncaco[:, 1, :]
+            fids = np.fromfile(s_dir / "family_id.bin", dtype=np.uint32)
+
+            cs_m = np.concatenate(([0], np.cumsum(msk, dtype=np.int64)))
+            vf = (cs_m[offs[1:]] - cs_m[offs[:-1]]) / np.maximum(lens, 1)
+            cand_idx = np.flatnonzero(cand_mask & (vf >= MIN_COORD_MASK))
+            if cand_idx.size == 0:
+                continue
+
+            kept_idx = []
+            kept_ca_chunks = []
+            kept_tok_chunks = []
+            kept_msk_chunks = []
+            sid_lines = []
+            for ci in cand_idx.tolist():
+                a, b = int(offs[ci]), int(offs[ci + 1])
+                t_slice = toks[a:b]
+                if np.any(t_slice > 19):
+                    continue
+                m_slice = msk[a:b].copy()
+                ca_slice = ca_all[a:b].copy()
+                finite_ca = np.isfinite(ca_slice).all(axis=1)
+                m_slice = np.where(finite_ca, m_slice, np.uint8(0))
+                if float(m_slice.mean()) < MIN_COORD_MASK:
+                    continue
+                ca_slice[m_slice == 0] = np.float16(0.0)
+                kept_idx.append(ci)
+                kept_tok_chunks.append(t_slice)
+                kept_ca_chunks.append(ca_slice)
+                kept_msk_chunks.append(m_slice)
+                sid_lines.append(f"{stag}:{s_name}:{ci}\n")
+
+            if not kept_idx:
+                continue
+
+            k_arr = np.asarray(kept_idx, dtype=np.int64)
+            f_tok.write(np.concatenate(kept_tok_chunks).tobytes())
+            f_ca.write(np.concatenate(kept_ca_chunks, axis=0).astype(np.float16).tobytes())
+            f_msk.write(np.concatenate(kept_msk_chunks).astype(np.uint8).tobytes())
+            f_len.write(lens[k_arr].astype(np.int32).tobytes())
+            f_pld.write(plddt[k_arr].astype(np.float32).tobytes())
+            f_fam.write(fids[k_arr].astype(np.uint32).tobytes())
+            f_sha.write(sha[k_arr].astype(np.uint8).tobytes())
+            f_exp.write(np.full(k_arr.size, 1 if is_exp else 0, dtype=np.uint8).tobytes())
+            f_sid.writelines(sid_lines)
+
+            nk = int(k_arr.size)
+            stats["chains_kept"] += nk
+            if is_exp:
+                stats["chains_kept_exp"] += nk
+            else:
+                stats["chains_kept_afdb50"] += nk
+            stats["residues_kept"] += int(lens[k_arr].sum())
+    finally:
+        for fh in (f_tok, f_len, f_ca, f_msk, f_pld, f_fam, f_sha, f_exp, f_sid):
+            fh.close()
+    return stats
+
+
+def cmd_extract_pool(args: argparse.Namespace) -> None:
+    global _G_CONF_ROWS, _G_CONF_KEY64, _G_SHARDS_ROOT
+    t0 = time.time()
+    megacorpus_root = Path(args.megacorpus_root)
+    shards_root = megacorpus_root / "struct3d_shards"
+    conf_bin = megacorpus_root / "_staging/afdb50_confidence/afdb50_confidence.bin"
+    cache_dir = Path(args.cache_dir)
+    if cache_dir.exists() and not args.overwrite:
+        raise FileExistsError(f"Cache dir already exists: {cache_dir} (pass --overwrite)")
+    shutil.rmtree(cache_dir, ignore_errors=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    log(f"Listing struct3d_shards under {shards_root}...")
+    all_shards = []
+    with os.scandir(shards_root) as it:
+        for e in it:
+            nm = e.name
+            if nm.startswith(".") or "esmatlas" in nm:
+                continue
+            if ("afdb50" in nm) or ("cath" in nm) or ("pdb" in nm) or nm.startswith("struct3d_part"):
+                all_shards.append(nm)
+    all_shards.sort()
+    log(f"Candidate shards (excluding esmatlas/hidden): {len(all_shards)}")
+
+    log(f"Memmapping confidence table {conf_bin}...")
+    _G_CONF_ROWS = np.memmap(conf_bin, dtype=CONFIDENCE_DTYPE, mode="r")
+    _G_CONF_KEY64 = np.ascontiguousarray(_G_CONF_ROWS["seq_sha256"][:, :8]).view(">u8").ravel().astype(np.uint64)
+    _G_SHARDS_ROOT = shards_root
+
+    n_workers = max(1, int(args.workers))
+    buckets: list[list[str]] = [[] for _ in range(n_workers)]
+    for i, nm in enumerate(all_shards):
+        buckets[i % n_workers].append(nm)
+    tasks = [(w, buckets[w], str(cache_dir / f"part_{w}")) for w in range(n_workers)]
+
+    ctx = mp.get_context("fork")
+    with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as ex:
+        results = list(ex.map(_extract_worker, tasks))
+
+    summary = {
+        "n_workers": n_workers,
+        "elapsed_sec": round(time.time() - t0, 2),
+        "chains_raw": sum(r["chains_raw"] for r in results),
+        "chains_kept": sum(r["chains_kept"] for r in results),
+        "chains_kept_afdb50": sum(r["chains_kept_afdb50"] for r in results),
+        "chains_kept_exp": sum(r["chains_kept_exp"] for r in results),
+        "residues_kept": sum(r["residues_kept"] for r in results),
+        "parts": results,
+    }
+    (cache_dir / "pool_extract_stats.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    log(f"Pool extraction complete in {summary['elapsed_sec']}s: {summary['chains_kept']:,} chains "
+        f"({summary['chains_kept_afdb50']:,} afdb50, {summary['chains_kept_exp']:,} exp), "
+        f"{summary['residues_kept']:,} residues")
+
+
+# ---------------------------------------------------------------------------
+# Stage 2 helpers: loading, DIAMOND, Foldseek, 3Di extraction, NPZ emission
+# ---------------------------------------------------------------------------
+
+def load_curated_u32_map(acc_fam_tsv_gz: Path) -> dict[int, str]:
+    """Load strictly CATH: and PF: families from layer1_clean_acc_fam.tsv.gz; assert 0 OMG:."""
+    u32_to_fam: dict[int, str] = {}
+    omg_seen = 0
+    with gzip.open(acc_fam_tsv_gz, "rt", encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 2:
+                continue
+            fam = parts[1].strip()
+            if fam.startswith("OMG:"):
+                omg_seen += 1
+                continue
+            if not fam.startswith(("CATH:", "PF:")):
+                continue
+            if fam.startswith("CATH:") and cath_topology_of(fam) is None:
+                continue
+            h = family_str_to_uint32(fam)
+            prev = u32_to_fam.get(h)
+            if prev is not None and prev != fam:
+                raise RuntimeError(f"uint32 collision between {prev!r} and {fam!r}")
+            u32_to_fam[h] = fam
+    if omg_seen > 0:
+        raise RuntimeError(f"Found {omg_seen} OMG: lines in {acc_fam_tsv_gz}")
+    log(f"Loaded {len(u32_to_fam):,} curated CATH+PF families (0 collisions, 0 OMG:)")
+    return u32_to_fam
+
+
+def load_pool_cache(cache_dir: Path, u32_to_fam: dict[int, str]) -> dict[str, Any]:
+    """Load and exact-deduplicate extracted pool parts into contiguous in-RAM arrays."""
+    parts = sorted(p for p in cache_dir.iterdir() if p.is_dir() and p.name.startswith("part_"))
+    if not parts:
+        raise FileNotFoundError(f"No part_* directories in {cache_dir}")
+
+    tok_l, len_l, ca_l, msk_l, pld_l, fam_l, sha_l, exp_l, sid_l = [], [], [], [], [], [], [], [], []
+    for p in parts:
+        lens = np.fromfile(p / "lengths.bin", dtype=np.int32)
+        if lens.size == 0:
+            continue
+        tok_l.append(np.fromfile(p / "tokens.bin", dtype=np.uint8))
+        len_l.append(lens)
+        ca_l.append(np.fromfile(p / "ca_coords_f16.bin", dtype=np.float16).reshape(-1, 3))
+        msk_l.append(np.fromfile(p / "coord_mask.bin", dtype=np.uint8))
+        pld_l.append(np.fromfile(p / "plddt_f32.bin", dtype=np.float32))
+        fam_l.append(np.fromfile(p / "family_id_u32.bin", dtype=np.uint32))
+        sha_l.append(np.fromfile(p / "seq_sha256.bin", dtype=np.uint8).reshape(-1, 32))
+        exp_l.append(np.fromfile(p / "is_exp.bin", dtype=np.uint8))
+        sid_l.extend((p / "seq_ids.txt").read_text(encoding="utf-8").splitlines())
+
+    tokens_raw = np.concatenate(tok_l)
+    lengths_raw = np.concatenate(len_l)
+    ca_raw = np.concatenate(ca_l, axis=0)
+    mask_raw = np.concatenate(msk_l)
+    plddt_raw = np.concatenate(pld_l)
+    fam_u32_raw = np.concatenate(fam_l)
+    sha_raw = np.concatenate(sha_l, axis=0)
+    exp_raw = np.concatenate(exp_l)
+    del tok_l, len_l, ca_l, msk_l, pld_l, fam_l, sha_l, exp_l
+
+    n_raw = int(lengths_raw.size)
+    offs_raw = np.zeros(n_raw + 1, dtype=np.int64)
+    np.cumsum(lengths_raw, out=offs_raw[1:])
+
+    is_curated = np.fromiter((int(x) in u32_to_fam for x in fam_u32_raw), dtype=np.uint8, count=n_raw)
+    eff_plddt = np.where(np.isfinite(plddt_raw), plddt_raw, 70.0)
+    priority = (is_curated.astype(np.float64) * 1000.0) + ((1 - exp_raw).astype(np.float64) * 200.0) + eff_plddt
+    order_prio = np.argsort(-priority, kind="mergesort")
+    sha_sorted = sha_raw[order_prio]
+    cols = np.ascontiguousarray(sha_sorted).view(">u8")
+    lex = np.lexsort((cols[:, 3], cols[:, 2], cols[:, 1], cols[:, 0]))
+    sc = cols[lex]
+    first = np.ones(n_raw, dtype=bool)
+    first[1:] = np.any(sc[1:] != sc[:-1], axis=1)
+    keep_idx = np.sort(order_prio[lex[first]])
+
+    n_keep = int(keep_idx.size)
+    lengths = lengths_raw[keep_idx]
+    offsets = np.zeros(n_keep + 1, dtype=np.int64)
+    np.cumsum(lengths, out=offsets[1:])
+    tot_res = int(offsets[-1])
+
+    tokens = np.empty(tot_res, dtype=np.uint8)
+    ca_f16 = np.empty((tot_res, 3), dtype=np.float16)
+    coord_mask = np.empty(tot_res, dtype=np.uint8)
+    for new_i, old_i in enumerate(keep_idx.tolist()):
+        a0, b0 = int(offs_raw[old_i]), int(offs_raw[old_i + 1])
+        a1, b1 = int(offsets[new_i]), int(offsets[new_i + 1])
+        tokens[a1:b1] = tokens_raw[a0:b0]
+        ca_f16[a1:b1] = ca_raw[a0:b0]
+        coord_mask[a1:b1] = mask_raw[a0:b0]
+
+    plddt = plddt_raw[keep_idx]
+    fam_u32 = fam_u32_raw[keep_idx]
+    sha256 = sha_raw[keep_idx]
+    is_exp = exp_raw[keep_idx]
+    seq_ids = [sid_l[i] for i in keep_idx.tolist()]
+
+    assert int(tokens.max()) <= 19 and int(tokens.min()) >= 0
+    assert bool(np.all((lengths >= MIN_LEN) & (lengths <= MAX_LEN)))
+    assert all("OMG:" not in s for s in seq_ids)
+    fam_strs = [u32_to_fam.get(int(x), "") for x in fam_u32.tolist()]
+    assert all(not f.startswith("OMG:") for f in fam_strs)
+
+    log(f"Deduplicated pool: {n_raw:,} -> {n_keep:,} unique chains "
+        f"(afdb50={(is_exp == 0).sum():,}, exp={(is_exp == 1).sum():,}), {tot_res:,} residues")
+    return {
+        "n_raw": n_raw,
+        "n": n_keep,
+        "tokens": tokens,
+        "offsets": offsets,
+        "lengths": lengths,
+        "ca_f16": ca_f16,
+        "coord_mask": coord_mask,
+        "plddt": plddt,
+        "fam_strs": fam_strs,
+        "sha256": sha256,
+        "is_exp": is_exp,
+        "seq_ids": seq_ids,
+    }
+
+
+def write_fasta_from_indices(
+    out_fa: Path, indices: list[int] | np.ndarray, tokens: np.ndarray, offsets: np.ndarray, prefix: str = "s"
+) -> None:
+    with out_fa.open("wt", encoding="utf-8") as fh:
+        for idx in indices:
+            i = int(idx)
+            seq = decode_tokens(tokens[int(offsets[i]) : int(offsets[i + 1])])
+            fh.write(f">{prefix}_{i}\n{seq}\n")
+
+
+def run_cmd(cmd: list[str], label: str) -> None:
+    t0 = time.time()
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"{label} failed (rc={proc.returncode}): {' '.join(cmd)}\n"
+            f"STDOUT:\n{proc.stdout[-2000:]}\nSTDERR:\n{proc.stderr[-2000:]}"
+        )
+    log(f"{label} finished in {time.time() - t0:.1f}s")
+
+
+def run_homology_expansion(
+    pool: dict[str, Any], diamond_bin: Path, work_dir: Path, threads: int
+) -> tuple[list[str], dict[str, Any], dict[tuple[str, str], int]]:
+    """Expand unmapped chains against curated CATH+PF seeds using --id 25 -e 1e-8 and within-ontology unanimity."""
+    fam_strs: list[str] = list(pool["fam_strs"])
+    tokens: np.ndarray = pool["tokens"]
+    offsets: np.ndarray = pool["offsets"]
+    n = int(pool["n"])
+
+    seed_indices = [i for i in range(n) if fam_strs[i]]
+    unmapped_indices = [i for i in range(n) if not fam_strs[i]]
+    seed_fams = set(fam_strs[i] for i in seed_indices)
+    log(f"Curated 3D seeds: {len(seed_indices):,} chains across {len(seed_fams):,} CATH+PF families; "
+        f"unmapped candidates: {len(unmapped_indices):,}")
+
+    exp_dir = work_dir / "homology_expansion"
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    seeds_fa = exp_dir / "seeds.fasta"
+    seeds_dmnd = exp_dir / "seeds.dmnd"
+    unmapped_fa = exp_dir / "unmapped.fasta"
+    strict_tsv = exp_dir / "strict_hits.tsv"
+    cand_fa = exp_dir / "cand_queries.fasta"
+    perm_tsv = exp_dir / "perm_hits.tsv"
+
+    write_fasta_from_indices(seeds_fa, seed_indices, tokens, offsets, prefix="s")
+    write_fasta_from_indices(unmapped_fa, unmapped_indices, tokens, offsets, prefix="q")
+
+    run_cmd([str(diamond_bin), "makedb", "--in", str(seeds_fa), "--db", str(seeds_dmnd), "--threads", str(threads)],
+            "diamond makedb (seeds)")
+
+    run_cmd([
+        str(diamond_bin), "blastp",
+        "--db", str(seeds_dmnd), "--query", str(unmapped_fa),
+        "--sensitive", "--masking", "0",
+        "-e", "1e-8", "--id", "25", "--query-cover", "80", "--subject-cover", "80",
+        "--max-target-seqs", "25", "--threads", str(threads),
+        "--outfmt", "6", "qseqid", "sseqid", "pident", "evalue", "qcovhsp", "scovhsp",
+        "--out", str(strict_tsv),
+    ], "diamond blastp (expansion pass 1: --id 25 -e 1e-8)")
+
+    strict_best: dict[int, tuple[float, float, str]] = {}
+    strict_cath: dict[int, set[str]] = collections.defaultdict(set)
+    strict_pf: dict[int, set[str]] = collections.defaultdict(set)
+    with strict_tsv.open("rt", encoding="utf-8") as fh:
+        for line in fh:
+            q_s, s_s, pid_s, ev_s, qc_s, sc_s = line.rstrip("\n").split("\t")
+            ev, pid, qc, sc = float(ev_s), float(pid_s), float(qc_s), float(sc_s)
+            if ev <= 1e-8 and pid >= 25.0 and qc >= 80.0 and sc >= 80.0:
+                qi = int(q_s[2:])
+                si = int(s_s[2:])
+                f = fam_strs[si]
+                if f.startswith("CATH:"):
+                    strict_cath[qi].add(f)
+                else:
+                    strict_pf[qi].add(f)
+                if qi not in strict_best or (ev, -pid) < strict_best[qi][:2]:
+                    strict_best[qi] = (ev, -pid, f)
+
+    cand_within_ont = [
+        qi for qi in strict_best
+        if len(strict_cath.get(qi, ())) <= 1 and len(strict_pf.get(qi, ())) <= 1
+    ]
+    n_rejected_strict_multi = len(strict_best) - len(cand_within_ont)
+    log(f"Pass 1 hits: {len(strict_best):,} queries ({len(cand_within_ont):,} within-ontology unanimous, "
+        f"{n_rejected_strict_multi:,} rejected multi-family at strict)")
+
+    write_fasta_from_indices(cand_fa, cand_within_ont, tokens, offsets, prefix="q")
+    run_cmd([
+        str(diamond_bin), "blastp",
+        "--db", str(seeds_dmnd), "--query", str(cand_fa),
+        "--sensitive", "--masking", "0",
+        "-e", "1e-3", "--max-target-seqs", "50", "--threads", str(threads),
+        "--outfmt", "6", "qseqid", "sseqid", "pident", "evalue",
+        "--out", str(perm_tsv),
+    ], "diamond blastp (permissive bridge check pass 2)")
+
+    perm_cath: dict[int, set[str]] = collections.defaultdict(set)
+    perm_pf: dict[int, set[str]] = collections.defaultdict(set)
+    with perm_tsv.open("rt", encoding="utf-8") as fh:
+        for line in fh:
+            q_s, s_s, _pid, ev_s = line.rstrip("\n").split("\t")
+            if float(ev_s) <= 1e-3:
+                qi = int(q_s[2:])
+                si = int(s_s[2:])
+                f = fam_strs[si]
+                if f.startswith("CATH:"):
+                    perm_cath[qi].add(f)
+                else:
+                    perm_pf[qi].add(f)
+
+    n_expanded = 0
+    n_rejected_bridge = 0
+    cross_ont_links: dict[tuple[str, str], int] = collections.Counter()
+    for qi in cand_within_ont:
+        pc = perm_cath.get(qi, set())
+        pp = perm_pf.get(qi, set())
+        if len(pc) <= 1 and len(pp) <= 1 and (len(pc) + len(pp) >= 1):
+            if len(pc) == 1 and len(pp) == 1:
+                cross_ont_links[(next(iter(pc)), next(iter(pp)))] += 1
+            best_f = strict_best[qi][2]
+            if best_f in pc or best_f in pp:
+                fam_strs[qi] = best_f
+                n_expanded += 1
+            else:
+                n_rejected_bridge += 1
+        else:
+            n_rejected_bridge += 1
+
+    assert all(not f.startswith("OMG:") for f in fam_strs if f)
+    shutil.rmtree(exp_dir, ignore_errors=True)
+    stats = {
+        "n_seeds": len(seed_indices),
+        "n_seed_families": len(seed_fams),
+        "n_unmapped_queried": len(unmapped_indices),
+        "n_strict_hits": len(strict_best),
+        "n_rejected_strict_multifamily": n_rejected_strict_multi,
+        "n_rejected_permissive_bridge": n_rejected_bridge,
+        "n_unanimously_expanded": n_expanded,
+        "n_total_curated": len(seed_indices) + n_expanded,
+        "n_total_curated_families": len(set(f for f in fam_strs if f)),
+        "expansion_mode": "within_ontology_unanimous_id25_e1e8_bridge_e1e3",
+    }
+    log(f"Homology expansion result: +{n_expanded:,} chains (rejected {n_rejected_bridge:,} bridges) "
+        f"-> {stats['n_total_curated']:,} curated chains across {stats['n_total_curated_families']:,} families")
+    return fam_strs, stats, cross_ont_links
+
+
+def load_benchmarks(bench_dir: Path) -> tuple[list[tuple[str, str]], list[tuple[str, str]], set[bytes]]:
+    """Load MegaScale and ProteinGym WT sequences split into strict30 (unseen) and homolog50 (seen)."""
+    strict30: list[tuple[str, str]] = []
+    homolog50: list[tuple[str, str]] = []
+    seen_shas: set[bytes] = set()
+
+    def _reg(target: list[tuple[str, str]], prefix: str, name: str, seq: str) -> None:
+        s = str(seq or "").strip().upper()
+        if not s or encode_aa20(s) is None:
+            return
+        sh = hashlib.sha256(s.encode("ascii")).digest()
+        seen_shas.add(sh)
+        clean_nm = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{prefix}_{name}")
+        target.append((clean_nm, s))
+
+    ms_p = bench_dir / "megascale_ddg.json.gz"
+    with gzip.open(ms_p, "rt", encoding="utf-8") as fh:
+        ms_doc = json.load(fh)
+    for dom in ms_doc.get("domains", []):
+        nm = str(dom.get("wt_name", "ms"))
+        st = str(dom.get("stratum", ""))
+        if st in ("unseen_fold_natural", "de_novo_design", "design_with_uniref_hit"):
+            _reg(strict30, "ms_unseen", nm, str(dom.get("wildtype", "")))
+        else:
+            _reg(homolog50, "ms_seen", nm, str(dom.get("wildtype", "")))
+
+    pg_p = bench_dir / "proteingym_substitutions.json.gz"
+    with gzip.open(pg_p, "rt", encoding="utf-8") as fh:
+        pg_doc = json.load(fh)
+    for assay in pg_doc.get("assays", []):
+        did = str(assay.get("dms_id", "pg"))
+        if str(assay.get("fold_stratum", "")) == "unseen_fold":
+            _reg(strict30, "pg_unseen", did, str(assay.get("wildtype", "")))
+        else:
+            _reg(homolog50, "pg_seen", did, str(assay.get("wildtype", "")))
+
+    log(f"Loaded benchmarks: {len(strict30)} strict-30 unseen WTs, {len(homolog50)} homolog-50 seen WTs")
+    return strict30, homolog50, seen_shas
+
+
+def load_cath42_candidates(cath42_dir: Path) -> list[dict[str, Any]]:
+    """Load cath42 test (then validation) chains with len 50..384, AA20, coord_mask >= 0.95."""
+    splits = json.loads((cath42_dir / "chain_set_splits.json").read_text(encoding="utf-8"))
+    test_names = list(splits.get("test", []))
+    val_names = list(splits.get("validation", []))
+    wanted_order = test_names + [n for n in val_names if n not in set(test_names)]
+    wanted_set = set(wanted_order)
+    test_set = set(test_names)
+
+    by_name: dict[str, dict[str, Any]] = {}
+    with (cath42_dir / "chain_set.jsonl").open("rt", encoding="utf-8") as fh:
+        for line in fh:
+            rec = json.loads(line)
+            nm = str(rec["name"])
+            if nm not in wanted_set:
+                continue
+            seq = str(rec["seq"]).upper()
+            if not (MIN_LEN <= len(seq) <= MAX_LEN):
+                continue
+            tok = encode_aa20(seq)
+            if tok is None:
+                continue
+            ca = np.asarray(rec["coords"]["CA"], dtype=np.float32)
+            if ca.shape != (len(seq), 3):
+                continue
+            fin = np.isfinite(ca).all(axis=1)
+            if float(fin.mean()) < MIN_COORD_MASK:
+                continue
+            ca_clean = np.where(fin[:, None], ca, 0.0).astype(np.float32)
+            tops = [str(t) for t in rec.get("CATH", []) if t]
+            if not tops:
+                continue
+            by_name[nm] = {
+                "seq_id": f"cath42:{nm}",
+                "split_origin": "cath42_test" if nm in test_set else "cath42_val",
+                "seq": seq,
+                "tokens": tok,
+                "ca": ca_clean,
+                "mask": fin.astype(np.uint8),
+                "plddt": np.float32(np.nan),
+                "cath_topologies": tops,
+                "primary_cath_t": tops[0],
+                "sha256": hashlib.sha256(seq.encode("ascii")).digest(),
+            }
+
+    ordered = [by_name[nm] for nm in wanted_order if nm in by_name]
+    log(f"Loaded {len(ordered)} valid cath42 candidates "
+        f"(test={sum(1 for x in ordered if x['split_origin']=='cath42_test')}, "
+        f"val={sum(1 for x in ordered if x['split_origin']=='cath42_val')})")
+    return ordered
+
+
+def write_pdb_dir(
+    pdb_dir: Path,
+    records: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]],
+) -> None:
+    """Write minimal CA-only PDB files for Foldseek easy-search / createdb."""
+    pdb_dir.mkdir(parents=True, exist_ok=True)
+    for name, tok, ca, msk in records:
+        seq = decode_tokens(tok)
+        lines = []
+        anum = 1
+        for r_i, (aa, xyz, m) in enumerate(zip(seq, ca, msk), 1):
+            if int(m) == 0:
+                continue
+            x, y, z = float(xyz[0]), float(xyz[1]), float(xyz[2])
+            if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                continue
+            res = AA1_TO_AA3.get(aa, "ALA")
+            lines.append(f"ATOM  {anum:5d}  CA  {res:3s} A{r_i:4d}    {x:8.3f}{y:8.3f}{z:8.3f}  1.00 80.00           C\n")
+            anum += 1
+        lines.append("END\n")
+        (pdb_dir / f"{name}.pdb").write_text("".join(lines), encoding="ascii")
+
+
+def read_foldseek_3di_from_db(db_prefix: Path) -> dict[str, str]:
+    """Read raw 3Di sequences directly from `<db_prefix>_ss`, `<db_prefix>_ss.index`, `<db_prefix>.lookup`."""
+    id_to_name: dict[str, str] = {}
+    with Path(f"{db_prefix}.lookup").open("rt", encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) >= 2:
+                id_to_name[parts[0]] = parts[1].removesuffix(".pdb")
+    ss_bytes = Path(f"{db_prefix}_ss").read_bytes()
+    out: dict[str, str] = {}
+    with Path(f"{db_prefix}_ss.index").open("rt", encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 3:
+                continue
+            db_id, off_s, len_s = parts[0], int(parts[1]), int(parts[2])
+            nm = id_to_name.get(db_id)
+            if nm is None:
+                continue
+            raw_ss = ss_bytes[off_s : off_s + len_s].rstrip(b"\x00\r\n").decode("ascii", errors="replace").strip().upper()
+            out[nm] = raw_ss
+    return out
+
+
+def extract_3di_batch(
+    foldseek_bin: Path,
+    records: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]],
+    work_dir: Path,
+    threads: int,
+    batch_size: int = 40000,
+) -> dict[str, np.ndarray]:
+    """Compute aligned uint8 3Di arrays via `foldseek createdb` `<db>_ss` for all records."""
+    t0 = time.time()
+    z1_dir = work_dir / "fs_3di_extract"
+    shutil.rmtree(z1_dir, ignore_errors=True)
+    z1_dir.mkdir(parents=True, exist_ok=True)
+    out_map: dict[str, np.ndarray] = {}
+
+    for b0 in range(0, len(records), batch_size):
+        chunk = records[b0 : b0 + batch_size]
+        pdb_dir = z1_dir / f"pdbs_{b0}"
+        db_pfx = z1_dir / f"db_{b0}"
+        write_pdb_dir(pdb_dir, chunk)
+        run_cmd([str(foldseek_bin), "createdb", str(pdb_dir), str(db_pfx), "--threads", str(threads)],
+                f"foldseek createdb 3Di batch {b0}..{b0+len(chunk)}")
+        ss_map = read_foldseek_3di_from_db(db_pfx)
+        for name, tok, _ca, msk in chunk:
+            ss_str = ss_map.get(name)
+            if ss_str is None:
+                raise RuntimeError(f"Missing 3Di entry in foldseek createdb for {name}")
+            out_map[name] = encode_3di_aligned(ss_str, int(tok.size), msk)
+        shutil.rmtree(pdb_dir, ignore_errors=True)
+        for fp in z1_dir.glob(f"db_{b0}*"):
+            fp.unlink(missing_ok=True)
+
+    shutil.rmtree(z1_dir, ignore_errors=True)
+    log(f"Extracted Foldseek 3Di tokens for {len(out_map):,} chains in {time.time() - t0:.1f}s")
+    return out_map
+
+
+def run_foldseek_pair_search(
+    foldseek_bin: Path,
+    query_records: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]],
+    target_records: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]],
+    work_dir: Path,
+    threads: int,
+    tm_threshold: float = 0.50,
+    batch_size: int = 40000,
+    collect_hits: bool = False,
+) -> tuple[dict[str, float], float, float, dict[str, set[str]]]:
+    """Run exhaustive Foldseek search.
+
+    Enforces ``max(qtmscore, ttmscore) < tm_threshold`` across all pairs AND rejects
+    domain-scale partial-fold alignments where ``alnlen >= 60 and evalue <= 1e-3 and alntmscore >= tm_threshold``.
+    Returns ``(violators, global_max_chain_tm, global_max_dom60_alntm, hit_targets)``.
+    """
+    fs_dir = work_dir / "fs_work"
+    shutil.rmtree(fs_dir, ignore_errors=True)
+    fs_dir.mkdir(parents=True, exist_ok=True)
+    t_pdb = fs_dir / "target_pdbs"
+    t_db = fs_dir / "target_db"
+    write_pdb_dir(t_pdb, target_records)
+    run_cmd([str(foldseek_bin), "createdb", str(t_pdb), str(t_db), "--threads", str(threads)],
+            f"foldseek createdb target ({len(target_records)})")
+
+    violators: dict[str, float] = {}
+    hit_targets: dict[str, set[str]] = collections.defaultdict(set) if collect_hits else {}
+    clean_max_chain_tm = 0.0
+    clean_max_dom60_alntm = 0.0
+    q_max_chain_tm: dict[str, float] = {}
+    q_max_dom60_alntm: dict[str, float] = {}
+    max_seqs = str(max(300, len(target_records)))
+    for b0 in range(0, len(query_records), batch_size):
+        chunk = query_records[b0 : b0 + batch_size]
+        q_pdb = fs_dir / f"q_pdbs_{b0}"
+        out_tsv = fs_dir / f"fs_out_{b0}.tsv"
+        tmp_sub = fs_dir / f"tmp_{b0}"
+        write_pdb_dir(q_pdb, chunk)
+        run_cmd([
+            str(foldseek_bin), "easy-search",
+            str(q_pdb), str(t_db), str(out_tsv), str(tmp_sub),
+            "--exhaustive-search", "1", "-e", "10", "--max-seqs", max_seqs, "--threads", str(threads),
+            "--format-output", "query,target,alntmscore,qtmscore,ttmscore,alnlen,evalue,lddt",
+        ], f"foldseek exhaustive batch {b0}..{b0+len(chunk)}")
+        if out_tsv.is_file():
+            with out_tsv.open("rt", encoding="utf-8") as fh:
+                for line in fh:
+                    parts = line.rstrip("\n").split("\t")
+                    if len(parts) < 7:
+                        continue
+                    q_nm = parts[0].removesuffix(".pdb")
+                    t_nm = parts[1].removesuffix(".pdb")
+                    try:
+                        alntm = float(parts[2])
+                        qtm = float(parts[3])
+                        ttm = float(parts[4])
+                        alnlen = int(float(parts[5]))
+                        evalue = float(parts[6])
+                    except ValueError:
+                        continue
+                    chain_tm = max(qtm, ttm)
+                    if chain_tm > q_max_chain_tm.get(q_nm, 0.0):
+                        q_max_chain_tm[q_nm] = chain_tm
+                    is_dom60 = (alnlen >= 60) and (evalue <= 1e-3)
+                    if is_dom60 and alntm > q_max_dom60_alntm.get(q_nm, 0.0):
+                        q_max_dom60_alntm[q_nm] = alntm
+                    is_viol = (chain_tm >= tm_threshold) or (is_dom60 and alntm >= tm_threshold)
+                    if is_viol:
+                        score = max(chain_tm, alntm if is_dom60 else 0.0)
+                        if score > violators.get(q_nm, 0.0):
+                            violators[q_nm] = score
+                        if collect_hits:
+                            hit_targets[q_nm].add(t_nm)
+        shutil.rmtree(q_pdb, ignore_errors=True)
+        shutil.rmtree(tmp_sub, ignore_errors=True)
+        out_tsv.unlink(missing_ok=True)
+
+    for q_nm, v in q_max_chain_tm.items():
+        if q_nm not in violators and v > clean_max_chain_tm:
+            clean_max_chain_tm = v
+    for q_nm, v in q_max_dom60_alntm.items():
+        if q_nm not in violators and v > clean_max_dom60_alntm:
+            clean_max_dom60_alntm = v
+
+    shutil.rmtree(fs_dir, ignore_errors=True)
+    return violators, clean_max_chain_tm, clean_max_dom60_alntm, hit_targets
+
+
+def run_diamond_ultra_audit(
+    diamond_bin: Path,
+    queries: list[tuple[str, str]],
+    targets: list[tuple[str, str]],
+    work_dir: Path,
+    threads: int,
+    *,
+    evalue_cutoff: float,
+    id_cutoff: float,
+    label: str,
+) -> tuple[dict[str, tuple[float, float]], float, float]:
+    """Return {qname: (max_pident, min_evalue)} for pairs hitting id_cutoff or evalue_cutoff."""
+    dm_dir = work_dir / f"dm_audit_{re.sub(r'[^a-zA-Z0-9_]+', '_', label)}"
+    shutil.rmtree(dm_dir, ignore_errors=True)
+    dm_dir.mkdir(parents=True, exist_ok=True)
+    q_fa = dm_dir / "q.fa"
+    t_fa = dm_dir / "t.fa"
+    t_db = dm_dir / "t.dmnd"
+    out_tsv = dm_dir / "hits.tsv"
+    with q_fa.open("wt", encoding="utf-8") as fh:
+        for nm, sq in queries:
+            fh.write(f">{nm}\n{sq}\n")
+    with t_fa.open("wt", encoding="utf-8") as fh:
+        for nm, sq in targets:
+            fh.write(f">{nm}\n{sq}\n")
+    run_cmd([str(diamond_bin), "makedb", "--in", str(t_fa), "--db", str(t_db), "--threads", str(threads)],
+            f"diamond makedb ({label})")
+    run_cmd([
+        str(diamond_bin), "blastp",
+        "--db", str(t_db), "--query", str(q_fa),
+        "--ultra-sensitive", "--masking", "0",
+        "-e", str(max(1e-2, evalue_cutoff)), "--id", str(min(25.0, id_cutoff)),
+        "--max-target-seqs", "50", "--threads", str(threads),
+        "--outfmt", "6", "qseqid", "sseqid", "pident", "evalue",
+        "--out", str(out_tsv),
+    ], f"diamond ultra-sensitive ({label})")
+
+    violators: dict[str, tuple[float, float]] = {}
+    q_best: dict[str, tuple[float, float]] = {}
+    if out_tsv.is_file():
+        with out_tsv.open("rt", encoding="utf-8") as fh:
+            for line in fh:
+                q_nm, _t_nm, pid_s, ev_s = line.rstrip("\n").split("\t")
+                pid, ev = float(pid_s), float(ev_s)
+                pb = q_best.get(q_nm)
+                q_best[q_nm] = (max(pid, pb[0] if pb else 0.0), min(ev, pb[1] if pb else 1e9))
+                if pid >= id_cutoff or ev <= evalue_cutoff:
+                    prev = violators.get(q_nm)
+                    if prev is None or pid > prev[0] or ev < prev[1]:
+                        violators[q_nm] = (max(pid, prev[0] if prev else 0.0), min(ev, prev[1] if prev else 1e9))
+    clean_max_pid = 0.0
+    clean_min_ev = 1e9
+    for q_nm, (qp, qe) in q_best.items():
+        if q_nm not in violators:
+            clean_max_pid = max(clean_max_pid, qp)
+            clean_min_ev = min(clean_min_ev, qe)
+    shutil.rmtree(dm_dir, ignore_errors=True)
+    return violators, clean_max_pid, clean_min_ev
+
+
+def batch_select_holdouts_and_filter(
+    fam_to_indices: dict[str, list[int]],
+    candidate_fams: list[str],
+    pool: dict[str, Any],
+    diamond_bin: Path,
+    work_dir: Path,
+    threads: int,
+    *,
+    n_holdout: int,
+    seed: int = 20261213,
+) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
+    """Batch intra-family 50% separation across all candidate families cleanly and fast."""
+    rng = np.random.default_rng(seed)
+    tokens, offsets = pool["tokens"], pool["offsets"]
+    bdir = work_dir / f"batch_h{n_holdout}"
+    shutil.rmtree(bdir, ignore_errors=True)
+    bdir.mkdir(parents=True, exist_ok=True)
+
+    rep_fa = bdir / "rep_sample.fa"
+    rep_db = bdir / "rep_sample.dmnd"
+    rep_tsv = bdir / "rep_self.tsv"
+    idx_to_fam: dict[int, str] = {}
+    sampled_by_fam: dict[str, list[int]] = {}
+    with rep_fa.open("wt", encoding="utf-8") as fh:
+        for fam in candidate_fams:
+            idxs = [i for i in fam_to_indices[fam] if pool["is_exp"][i] == 0]
+            if len(idxs) < n_holdout + 64:
+                idxs = list(fam_to_indices[fam])
+            if len(idxs) > 600:
+                chosen = rng.choice(idxs, size=600, replace=False).tolist()
+            else:
+                chosen = list(idxs)
+            sampled_by_fam[fam] = chosen
+            for i in chosen:
+                idx_to_fam[i] = fam
+                seq = decode_tokens(tokens[int(offsets[i]) : int(offsets[i + 1])])
+                fh.write(f">c_{i}\n{seq}\n")
+
+    run_cmd([str(diamond_bin), "makedb", "--in", str(rep_fa), "--db", str(rep_db), "--threads", str(threads)],
+            f"diamond makedb (batch intra-family degree h={n_holdout})")
+    run_cmd([
+        str(diamond_bin), "blastp", "--db", str(rep_db), "--query", str(rep_fa),
+        "--sensitive", "--masking", "0", "-e", "1e-5", "--id", "50",
+        "--max-target-seqs", "100", "--threads", str(threads),
+        "--outfmt", "6", "qseqid", "sseqid", "pident", "--out", str(rep_tsv),
+    ], f"diamond blastp (batch intra-family degree h={n_holdout})")
+
+    deg: dict[int, int] = {}
+    if rep_tsv.is_file():
+        with rep_tsv.open("rt", encoding="utf-8") as fh:
+            for line in fh:
+                q_s, s_s, pid_s = line.rstrip("\n").split("\t")
+                if float(pid_s) >= 50.0 and q_s != s_s:
+                    qi, si = int(q_s[2:]), int(s_s[2:])
+                    if idx_to_fam.get(qi) == idx_to_fam.get(si):
+                        deg[qi] = deg.get(qi, 0) + 1
+
+    holdouts: dict[str, list[int]] = {}
+    all_h_indices: list[int] = []
+    for fam in candidate_fams:
+        sc = sorted(sampled_by_fam[fam], key=lambda i: (int(pool["is_exp"][i]), deg.get(i, 0), i))
+        h = sc[:n_holdout]
+        holdouts[fam] = h
+        all_h_indices.extend(h)
+
+    h_fa = bdir / "all_h.fa"
+    h_db = bdir / "all_h.dmnd"
+    q_fa = bdir / "all_cand.fa"
+    q_tsv = bdir / "cand_vs_h.tsv"
+    write_fasta_from_indices(h_fa, all_h_indices, tokens, offsets, prefix="h")
+    all_cand_indices: list[int] = []
+    h_set = set(all_h_indices)
+    for fam in candidate_fams:
+        for i in fam_to_indices[fam]:
+            if i not in h_set:
+                all_cand_indices.append(i)
+    write_fasta_from_indices(q_fa, all_cand_indices, tokens, offsets, prefix="q")
+
+    run_cmd([str(diamond_bin), "makedb", "--in", str(h_fa), "--db", str(h_db), "--threads", str(threads)],
+            f"diamond makedb (batch holdouts h={n_holdout})")
+    run_cmd([
+        str(diamond_bin), "blastp", "--db", str(h_db), "--query", str(q_fa),
+        "--ultra-sensitive", "--masking", "0", "-e", "1e-2", "--id", "50",
+        "--max-target-seqs", "10", "--threads", str(threads),
+        "--outfmt", "6", "qseqid", "sseqid", "pident", "--out", str(q_tsv),
+    ], f"diamond ultra-sensitive (cand vs all holdouts h={n_holdout})")
+
+    bad_cand = set(all_h_indices)
+    if q_tsv.is_file():
+        with q_tsv.open("rt", encoding="utf-8") as fh:
+            for line in fh:
+                q_s, _s_s, pid_s = line.rstrip("\n").split("\t")
+                if float(pid_s) >= 50.0:
+                    bad_cand.add(int(q_s[2:]))
+
+    clean_train: dict[str, list[int]] = {}
+    for fam in candidate_fams:
+        clean_train[fam] = [i for i in fam_to_indices[fam] if i not in bad_cand]
+
+    shutil.rmtree(bdir, ignore_errors=True)
+    return holdouts, clean_train
+
+
+def select_length_matched_subset(
+    indices: list[int], lengths: np.ndarray, k: int, target_mean_len: float, rng: np.random.Generator
+) -> list[int]:
+    """Select k indices matching target_mean_len closely via sorted quantile + greedy swap."""
+    if len(indices) < k:
+        raise ValueError(f"Requested {k} items, only {len(indices)} available")
+    if len(indices) == k:
+        return list(indices)
+    arr = np.asarray(indices, dtype=np.int64)
+    ls = lengths[arr].astype(np.float64)
+    order = np.argsort(ls, kind="mergesort")
+    sorted_idx = arr[order]
+    pos = np.round(np.linspace(0, len(sorted_idx) - 1, num=k)).astype(np.int64)
+    chosen = set(sorted_idx[pos].tolist())
+    assert len(chosen) == k, f"Expected {k} distinct items, got {len(chosen)}"
+    rem = [i for i in sorted_idx.tolist() if i not in chosen]
+    cur_sum = float(sum(int(lengths[i]) for i in chosen))
+    cur_list = list(chosen)
+    target_sum = target_mean_len * k
+    if rem:
+        rem_arr = np.asarray(rem, dtype=np.int64)
+        rem_l = lengths[rem_arr].astype(np.float64)
+        for _ in range(min(40, len(rem))):
+            diff = target_sum - cur_sum
+            if abs(diff) <= 0.25 * k:
+                break
+            c_arr = np.asarray(cur_list, dtype=np.int64)
+            c_l = lengths[c_arr].astype(np.float64)
+            if diff > 0:
+                ci_pos = int(np.argmin(c_l))
+                ri_pos = int(np.argmin(np.abs(rem_l - (c_l[ci_pos] + diff))))
+            else:
+                ci_pos = int(np.argmax(c_l))
+                ri_pos = int(np.argmin(np.abs(rem_l - (c_l[ci_pos] + diff))))
+            old_i, new_i = int(cur_list[ci_pos]), int(rem_arr[ri_pos])
+            new_sum = cur_sum - int(lengths[old_i]) + int(lengths[new_i])
+            if abs(target_sum - new_sum) < abs(diff):
+                cur_list[ci_pos] = new_i
+                rem_arr[ri_pos] = old_i
+                rem_l[ri_pos] = float(lengths[old_i])
+                cur_sum = new_sum
+            else:
+                break
+    rng.shuffle(cur_list)
+    return cur_list
+
+
+def select_residue_budget_subset(
+    indices: list[int], lengths: np.ndarray, target_residues: int, rng: np.random.Generator
+) -> list[int]:
+    """Select whole sequences whose total length lands as close as possible to target_residues."""
+    arr = list(indices)
+    rng.shuffle(arr)
+    selected: list[int] = []
+    tot = 0
+    unused: list[int] = []
+    for idx in arr:
+        ln = int(lengths[idx])
+        if tot + ln <= target_residues:
+            selected.append(idx)
+            tot += ln
+        else:
+            unused.append(idx)
+    rem = target_residues - tot
+    if rem >= MIN_LEN and unused:
+        best_i = min(unused, key=lambda i: abs(int(lengths[i]) - rem))
+        if abs((tot + int(lengths[best_i])) - target_residues) < rem:
+            selected.append(best_i)
+    return selected
+
+
+def emit_packed_npz(
+    out_path: Path,
+    *,
+    tokens_list: list[np.ndarray],
+    z1_list: list[np.ndarray],
+    ca_list: list[np.ndarray],
+    mask_list: list[np.ndarray],
+    plddt_list: list[float],
+    cluster_ids: list[int],
+    cluster_names: list[str],
+    seq_ids: list[str],
+    extra_arrays: dict[str, np.ndarray] | None = None,
+) -> dict[str, Any]:
+    """Write a uniform packed .npz (including struct_3di_flat) and return verified metadata + sha256."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    n = len(tokens_list)
+    lengths = np.asarray([int(t.size) for t in tokens_list], dtype=np.int32)
+    offsets = np.zeros(n + 1, dtype=np.int64)
+    if n > 0:
+        np.cumsum(lengths, out=offsets[1:])
+    total_res = int(offsets[-1])
+
+    tokens_flat = np.concatenate(tokens_list).astype(np.uint8) if n > 0 else np.zeros((0,), dtype=np.uint8)
+    struct_3di_flat = np.concatenate(z1_list).astype(np.uint8) if n > 0 else np.zeros((0,), dtype=np.uint8)
+    ca_coords_flat = (
+        np.concatenate(ca_list, axis=0).astype(np.float32) if n > 0 else np.zeros((0, 3), dtype=np.float32)
+    )
+    coord_mask_flat = np.concatenate(mask_list).astype(np.uint8) if n > 0 else np.zeros((0,), dtype=np.uint8)
+    plddt_arr = np.asarray(plddt_list, dtype=np.float32)
+    cluster_ids_arr = np.asarray(cluster_ids, dtype=np.int32)
+    cluster_names_arr = np.asarray(cluster_names, dtype=str)
+    seq_ids_arr = np.asarray(seq_ids, dtype=str)
+
+    assert tokens_flat.shape == (total_res,)
+    assert struct_3di_flat.shape == (total_res,)
+    assert ca_coords_flat.shape == (total_res, 3)
+    assert coord_mask_flat.shape == (total_res,)
+    assert lengths.shape == (n,) and offsets.shape == (n + 1,)
+    assert cluster_ids_arr.shape == (n,) and seq_ids_arr.shape == (n,) and plddt_arr.shape == (n,)
+    if n > 0:
+        assert int(tokens_flat.min()) >= 0 and int(tokens_flat.max()) <= 19
+        assert int(struct_3di_flat.min()) >= 0 and int(struct_3di_flat.max()) <= THREEDI_MISSING_ID
+        assert bool(np.all((lengths >= MIN_LEN) & (lengths <= MAX_LEN)))
+        assert all("OMG:" not in s for s in cluster_names)
+        assert all("OMG:" not in s for s in seq_ids)
+        assert bool(np.isfinite(ca_coords_flat).all())
+
+    payload: dict[str, Any] = {
+        "tokens_flat": tokens_flat,
+        "struct_3di_flat": struct_3di_flat,
+        "offsets": offsets,
+        "lengths": lengths,
+        "cluster_ids": cluster_ids_arr,
+        "cluster_names": cluster_names_arr,
+        "seq_ids": seq_ids_arr,
+        "ca_coords_flat": ca_coords_flat,
+        "coord_mask_flat": coord_mask_flat,
+        "plddt": plddt_arr,
+    }
+    if extra_arrays:
+        payload.update(extra_arrays)
+
+    tmp_p = out_path.with_name(f".{out_path.name}.tmp.npz")
+    np.savez(tmp_p, **payload)
+    os.replace(tmp_p, out_path)
+
+    fin_p = plddt_arr[np.isfinite(plddt_arr)]
+    return {
+        "path": str(out_path),
+        "n_sequences": n,
+        "total_residues": total_res,
+        "n_clusters": len(cluster_names),
+        "mean_length": round(float(lengths.mean()), 3) if n > 0 else 0.0,
+        "mean_plddt": round(float(fin_p.mean()), 3) if fin_p.size > 0 else None,
+        "n_experimental": int((~np.isfinite(plddt_arr)).sum()),
+        "n_3di_missing_tokens": int((struct_3di_flat == THREEDI_MISSING_ID).sum()),
+        "sha256": sha256_file(out_path),
+        "size_bytes": int(out_path.stat().st_size),
+    }
+
+
+def emit_pool_subset_npz(
+    out_path: Path,
+    indices: list[int],
+    fam_per_idx: list[str],
+    pool: dict[str, Any],
+    z1_by_idx: dict[int, np.ndarray],
+    *,
+    cluster_names_order: list[str] | None = None,
+) -> dict[str, Any]:
+    """Slice pool indices into a packed .npz with struct_3di_flat."""
+    c_names = list(cluster_names_order) if cluster_names_order is not None else sorted(set(fam_per_idx))
+    c_to_id = {c: i for i, c in enumerate(c_names)}
+    tokens, offsets, ca_f16, mask = pool["tokens"], pool["offsets"], pool["ca_f16"], pool["coord_mask"]
+    plddt, seq_ids = pool["plddt"], pool["seq_ids"]
+
+    toks_l, z1_l, ca_l, msk_l, pld_l, cid_l, sid_l = [], [], [], [], [], [], []
+    for idx, fam in zip(indices, fam_per_idx):
+        a, b = int(offsets[idx]), int(offsets[idx + 1])
+        toks_l.append(tokens[a:b])
+        z1_l.append(z1_by_idx[idx])
+        ca_l.append(ca_f16[a:b].astype(np.float32))
+        msk_l.append(mask[a:b])
+        pld_l.append(float(plddt[idx]))
+        cid_l.append(c_to_id[fam] if fam in c_to_id else -1)
+        sid_l.append(seq_ids[idx])
+
+    return emit_packed_npz(
+        out_path,
+        tokens_list=toks_l,
+        z1_list=z1_l,
+        ca_list=ca_l,
+        mask_list=msk_l,
+        plddt_list=pld_l,
+        cluster_ids=cid_l,
+        cluster_names=c_names,
+        seq_ids=sid_l,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Stage 2 orchestrator: build-datasets
+# ---------------------------------------------------------------------------
+
+def cmd_build_datasets(args: argparse.Namespace) -> None:
+    t0 = time.time()
+    rng = np.random.default_rng(int(args.seed))
+    threads = int(args.threads)
+    cache_dir = Path(args.cache_dir)
+    out_root = Path(args.output_dir)
+    work_dir = Path(args.work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out_root.mkdir(parents=True, exist_ok=True)
+    diamond_bin = Path(args.diamond_bin)
+    foldseek_bin = Path(args.foldseek_bin)
+
+    # 1. Load curated family map, pool, homology expansion, benchmarks, cath42
+    u32_to_fam = load_curated_u32_map(Path(args.acc_fam_tsv_gz))
+    pool = load_pool_cache(cache_dir, u32_to_fam)
+    fam_strs, exp_stats, cross_ont_links = run_homology_expansion(pool, diamond_bin, work_dir, threads)
+    pool["fam_strs"] = fam_strs
+
+    bench_strict30, bench_homolog50, bench_shas = load_benchmarks(Path(args.benchmarks_dir))
+    cath42_cands = load_cath42_candidates(Path(args.cath42_dir))
+
+    pool_clean_mask = np.fromiter(
+        (bytes(pool["sha256"][i]) not in bench_shas for i in range(pool["n"])),
+        dtype=bool,
+        count=pool["n"],
+    )
+    log(f"Exact benchmark sha removal from pool: {(~pool_clean_mask).sum()} chains removed")
+
+    fam_to_indices: dict[str, list[int]] = collections.defaultdict(list)
+    for i in np.flatnonzero(pool_clean_mask).tolist():
+        f = fam_strs[i]
+        if f:
+            fam_to_indices[f].append(i)
+
+    # 2. Deduplicate cross-ontology CATH/PF twins & identify candidate training families
+    cath42_shas = {c["sha256"] for c in cath42_cands}
+    cath42_tops = {t for c in cath42_cands for t in c["cath_topologies"]}
+    lengths = pool["lengths"]
+
+    # Exclude cross-ontology duplicate twin (keep larger family) whenever CATH & PF co-occur on >=5 queries
+    twin_excluded: set[str] = set()
+    for (c_fam, p_fam), cnt in sorted(cross_ont_links.items(), key=lambda kv: -kv[1]):
+        if cnt < 5 or c_fam in twin_excluded or p_fam in twin_excluded:
+            continue
+        c_res = int(lengths[fam_to_indices.get(c_fam, [])].sum()) if fam_to_indices.get(c_fam) else 0
+        p_res = int(lengths[fam_to_indices.get(p_fam, [])].sum()) if fam_to_indices.get(p_fam) else 0
+        if c_res >= p_res:
+            twin_excluded.add(p_fam)
+        else:
+            twin_excluded.add(c_fam)
+    log(f"Cross-ontology CATH/PF deduplication: excluded {len(twin_excluded)} duplicate twin families")
+
+    cand_fams_all: list[str] = []
+    for fam, idxs in fam_to_indices.items():
+        if fam in twin_excluded:
+            continue
+        ct = cath_topology_of(fam)
+        if ct is not None and ct in cath42_tops:
+            continue
+        af_idxs = [i for i in idxs if pool["is_exp"][i] == 0]
+        if len(af_idxs) >= 100:
+            fam_to_indices[fam] = af_idxs
+            cand_fams_all.append(fam)
+    cand_fams_all.sort(key=lambda f: -int(lengths[fam_to_indices[f]].sum()))
+    cand_fams_screen = cand_fams_all[:2000]
+    # Also verify no rep-level sequence homology (>25%, e<=1e-5) between CATH and PF across all candidates
+    all_rep_recs = [
+        (f"r_{i}", decode_tokens(pool["tokens"][int(pool["offsets"][fam_to_indices[f][0]]) : int(pool["offsets"][fam_to_indices[f][0] + 1])]))
+        for i, f in enumerate(cand_fams_screen)
+    ]
+    dm_rep_dir = work_dir / "rep_twin_check"
+    dm_rep_dir.mkdir(parents=True, exist_ok=True)
+    with (dm_rep_dir / "r.fa").open("wt", encoding="utf-8") as fh:
+        for nm, sq in all_rep_recs:
+            fh.write(f">{nm}\n{sq}\n")
+    run_cmd([str(diamond_bin), "makedb", "--in", str(dm_rep_dir / "r.fa"), "--db", str(dm_rep_dir / "r.dmnd"), "--threads", str(threads)],
+            "diamond makedb (cross-ont rep check)")
+    run_cmd([str(diamond_bin), "blastp", "--db", str(dm_rep_dir / "r.dmnd"), "--query", str(dm_rep_dir / "r.fa"),
+             "--sensitive", "--masking", "0", "-e", "1e-5", "--id", "25", "--max-target-seqs", "20", "--threads", str(threads),
+             "--outfmt", "6", "qseqid", "sseqid", "evalue", "--out", str(dm_rep_dir / "hits.tsv")],
+            "diamond blastp (cross-ont rep check)")
+    rep_twin_drop: set[str] = set()
+    if (dm_rep_dir / "hits.tsv").is_file():
+        with (dm_rep_dir / "hits.tsv").open("rt", encoding="utf-8") as fh:
+            for line in fh:
+                qs, ss, evs = line.rstrip("\n").split("\t")
+                qi, si = int(qs[2:]), int(ss[2:])
+                if qi != si and float(evs) <= 1e-5:
+                    f1, f2 = cand_fams_screen[qi], cand_fams_screen[si]
+                    if f1.startswith("CATH:") != f2.startswith("CATH:"):
+                        rep_twin_drop.add(f2 if qi < si else f1)
+    shutil.rmtree(dm_rep_dir, ignore_errors=True)
+    cand_fams_screen = [f for f in cand_fams_screen if f not in rep_twin_drop]
+    log(f"Rep cross-ontology check dropped {len(rep_twin_drop)} duplicate twins; {len(cand_fams_screen)} candidates remain")
+
+    reserved_train_cath_tops = {
+        cath_topology_of(f) for f in (*cand_fams_screen, *twin_excluded, *rep_twin_drop)
+        if cath_topology_of(f) is not None
+    }
+    log(f"Candidate families (>=100 afdb50 chains): {len(cand_fams_all)}; screening {len(cand_fams_screen)} "
+        f"(spanning {len(reserved_train_cath_tops)} CATH topologies)")
+
+    # 3. Assemble rich F candidate pool (~12,000 chains) from cath42 + held-out CATH topologies NOT in cand_fams_screen
+    cath_top_to_indices: dict[str, list[int]] = collections.defaultdict(list)
+    for fam, idxs in fam_to_indices.items():
+        ct = cath_topology_of(fam)
+        if ct is not None:
+            cath_top_to_indices[ct].extend(idxs)
+
+    pool_f_cands: list[dict[str, Any]] = []
+    heldout_cath_tops = set(cath42_tops)
+    seen_f_shas = set(cath42_shas) | bench_shas
+    extra_tops = sorted(
+        (ct for ct, idxs in cath_top_to_indices.items()
+         if ct not in heldout_cath_tops and ct not in reserved_train_cath_tops and len(idxs) >= 1),
+        key=lambda ct: (len(cath_top_to_indices[ct]), ct),
+    )
+    for ct in extra_tops:
+        if len(cath42_cands) + len(pool_f_cands) >= 12500:
+            break
+        heldout_cath_tops.add(ct)
+        for i in cath_top_to_indices[ct][:35]:
+            sh = bytes(pool["sha256"][i])
+            if sh in seen_f_shas:
+                continue
+            seen_f_shas.add(sh)
+            a, b = int(pool["offsets"][i]), int(pool["offsets"][i + 1])
+            tok = pool["tokens"][a:b]
+            pool_f_cands.append({
+                "seq_id": pool["seq_ids"][i],
+                "split_origin": "heldout_pool_cath",
+                "seq": decode_tokens(tok),
+                "tokens": tok,
+                "ca": pool["ca_f16"][a:b].astype(np.float32),
+                "mask": pool["coord_mask"][a:b],
+                "plddt": np.float32(pool["plddt"][i]),
+                "cath_topologies": [ct],
+                "primary_cath_t": ct,
+                "sha256": sh,
+            })
+
+    f_candidates: list[dict[str, Any]] = []
+    f_sha_seen: set[bytes] = set()
+    for c in cath42_cands + pool_f_cands:
+        if c["sha256"] in f_sha_seen or c["sha256"] in bench_shas:
+            continue
+        f_sha_seen.add(c["sha256"])
+        f_candidates.append(c)
+    log(f"Assembled {len(f_candidates)} candidate unseen-fold F chains across {len(heldout_cath_tops)} held-out CATH topologies")
+
+    # 4. Pre-screen top 1,800 families against F_candidates + benchmarks via DIAMOND
+    all_screen_indices = [i for fam in cand_fams_screen for i in fam_to_indices[fam]]
+    screen_queries = [(f"p_{i}", decode_tokens(pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])]))
+                      for i in all_screen_indices]
+    f_targets = [(f"fc_{idx}", c["seq"]) for idx, c in enumerate(f_candidates)] + bench_strict30
+
+    viol_strict30, _, _ = run_diamond_ultra_audit(
+        diamond_bin, screen_queries, f_targets, work_dir, threads,
+        evalue_cutoff=1e-3, id_cutoff=30.0, label="prescreen_vs_f_strict30",
+    )
+    viol_hom50, _, _ = run_diamond_ultra_audit(
+        diamond_bin, screen_queries, bench_homolog50, work_dir, threads,
+        evalue_cutoff=0.0, id_cutoff=50.0, label="prescreen_vs_bench50",
+    )
+    bad_idx = {int(k[2:]) for k in viol_strict30} | {int(k[2:]) for k in viol_hom50}
+    log(f"Pre-screen evicted {len(bad_idx):,} chains from top {len(cand_fams_screen)} families against F_cand & benchmarks")
+    for fam in cand_fams_screen:
+        fam_to_indices[fam] = [i for i in fam_to_indices[fam] if i not in bad_idx]
+
+    # 5. Foldseek rep screen of F_candidates vs surviving candidate training reps
+    surviving_screen_fams = [f for f in cand_fams_screen if len(fam_to_indices[f]) >= 95]
+    core_cands_pre = [
+        f for f in surviving_screen_fams
+        if len(fam_to_indices[f]) >= 180 and int(lengths[fam_to_indices[f]].sum()) >= 160_000
+    ]
+    log(f"Pre-screen core candidates: {len(core_cands_pre)}; total surviving candidates: {len(surviving_screen_fams)}")
+
+    rep_records: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []
+    rep_idx_to_fam: dict[str, str] = {}
+    for f_i, fam in enumerate(surviving_screen_fams):
+        ri = fam_to_indices[fam][0]
+        a, b = int(pool["offsets"][ri]), int(pool["offsets"][ri + 1])
+        rname = f"rep_{f_i}"
+        rep_idx_to_fam[rname] = fam
+        rep_records.append((rname, pool["tokens"][a:b], pool["ca_f16"][a:b].astype(np.float32), pool["coord_mask"][a:b]))
+    fc_records = [(f"fc_{i}", c["tokens"], c["ca"], c["mask"]) for i, c in enumerate(f_candidates)]
+    _, _, _, fc_hit_reps = run_foldseek_pair_search(
+        foldseek_bin, fc_records, rep_records, work_dir, threads, tm_threshold=0.50, batch_size=3000, collect_hits=True
+    )
+
+    core_pre_set = set(core_cands_pre[:96])
+    fc_zero_core: list[tuple[int, set[str]]] = []
+    for i, c in enumerate(f_candidates):
+        hits = {rep_idx_to_fam[rn] for rn in fc_hit_reps.get(f"fc_{i}", ())}
+        if not (hits & core_pre_set):
+            fc_zero_core.append((i, hits - core_pre_set))
+
+    # Greedy set-cover selection of 3,500 F candidates to minimize excluded non-core families
+    chosen_fc_indices: list[int] = []
+    hit_fams_to_exclude: set[str] = set()
+    # Start with all 0-hit candidates (preferring cath42_test/val)
+    zero_all = [i for i, h in fc_zero_core if len(h) == 0]
+    zero_all.sort(key=lambda i: (0 if f_candidates[i]["split_origin"] == "cath42_test"
+                                 else (1 if f_candidates[i]["split_origin"] == "cath42_val" else 2), i))
+    chosen_fc_indices.extend(zero_all[:3500])
+    chosen_set = set(chosen_fc_indices)
+    log(f"F candidates with 0 hits to core_pre: {len(fc_zero_core)}, with 0 hits to ALL reps: {len(zero_all)}")
+
+    if len(chosen_fc_indices) < 3500:
+        rem_fc = [(i, h) for i, h in fc_zero_core if i not in chosen_set]
+        while len(chosen_fc_indices) < 3500 and rem_fc:
+            # Find candidate adding fewest new excluded families (tie-break: cath42 priority)
+            best_pos = min(
+                range(len(rem_fc)),
+                key=lambda p: (
+                    len(rem_fc[p][1] - hit_fams_to_exclude),
+                    0 if f_candidates[rem_fc[p][0]]["split_origin"] == "cath42_test"
+                    else (1 if f_candidates[rem_fc[p][0]]["split_origin"] == "cath42_val" else 2),
+                ),
+            )
+            best_i, best_h = rem_fc.pop(best_pos)
+            hit_fams_to_exclude.update(best_h)
+            chosen_fc_indices.append(best_i)
+            chosen_set.add(best_i)
+            # Immediately absorb all remaining candidates whose hits are now covered by hit_fams_to_exclude!
+            still_rem = []
+            for ri, rh in rem_fc:
+                if len(chosen_fc_indices) < 3500 and rh.issubset(hit_fams_to_exclude):
+                    chosen_fc_indices.append(ri)
+                    chosen_set.add(ri)
+                else:
+                    still_rem.append((ri, rh))
+            rem_fc = still_rem
+
+    log(f"Selected {len(chosen_fc_indices)} F_cand while excluding only {len(hit_fams_to_exclude)} non-core families")
+
+    surviving_clean_fams = [f for f in surviving_screen_fams if f not in hit_fams_to_exclude]
+    if len(surviving_clean_fams) < 1024:
+        raise RuntimeError(f"Only {len(surviving_clean_fams)} surviving clean families after F rep exclusion (need >=1024)")
+
+    selected_f_pool = [f_candidates[i] for i in chosen_fc_indices]
+
+    # 6. Batch intra-family 50% homolog separation (with +12 core / +6 non-core backup holdouts!)
+    CORE_HOLDOUT_WITH_BACKUP = N_HOLDOUT_SETS * HOLDOUT_H_PER_CORE + 12  # 60
+    NONCORE_HOLDOUT_WITH_BACKUP = N_HOLDOUT_SETS * RESERVED_PER_CLUSTER + 6  # 30
+    core_eligible = [
+        f for f in surviving_clean_fams
+        if len(fam_to_indices[f]) >= 192 and int(lengths[fam_to_indices[f]].sum()) >= 165_000
+    ]
+    holdouts_h60, clean_after_h60 = batch_select_holdouts_and_filter(
+        fam_to_indices, core_eligible, pool, diamond_bin, work_dir, threads,
+        n_holdout=CORE_HOLDOUT_WITH_BACKUP,
+    )
+    core_cands = [
+        f for f in core_eligible
+        if len(clean_after_h60[f]) >= 140 and int(lengths[clean_after_h60[f]].sum()) >= 140_000
+    ]
+    core_cands.sort(key=lambda f: -int(lengths[clean_after_h60[f]].sum()))
+    log(f"Core cluster candidates (after 60-homolog separation): {len(core_cands)}, "
+        f"top-64 sum={sum(int(lengths[clean_after_h60[f]].sum()) for f in core_cands[:64]):,}")
+    if len(core_cands) < 64:
+        raise RuntimeError(f"Only {len(core_cands)} core clusters meet >=140 chains & >=140k res threshold (need 64)")
+
+    core_fams = core_cands[:64]
+    core_set = set(core_fams)
+    top64_clean_res = sum(int(lengths[clean_after_h60[f]].sum()) for f in core_fams)
+    if top64_clean_res < TARGET_TOKENS_M64 + 200_000:
+        raise RuntimeError(f"Top-64 core clean residues {top64_clean_res:,} < {TARGET_TOKENS_M64 + 200_000:,} needed")
+
+    target_mean_len = float(np.median([float(lengths[fam_to_indices[f]].mean()) for f in surviving_clean_fams[:1200]]))
+
+    non_core_cands = [f for f in surviving_clean_fams if f not in core_set and len(fam_to_indices[f]) >= 100]
+    reserved_h30, clean_after_h30 = batch_select_holdouts_and_filter(
+        fam_to_indices, non_core_cands, pool, diamond_bin, work_dir, threads,
+        n_holdout=NONCORE_HOLDOUT_WITH_BACKUP,
+    )
+    valid_non_core = [
+        f for f in non_core_cands
+        if len(clean_after_h30[f]) >= 74 and int(lengths[clean_after_h30[f]].sum()) >= 18_000
+    ]
+    log(f"Valid non-core clusters (>=74 clean chains & >=18k clean res): {len(valid_non_core)} (need >=960)")
+    if len(valid_non_core) < 960:
+        raise RuntimeError(f"Only {len(valid_non_core)} non-core clusters available (need 960)")
+    valid_non_core.sort(
+        key=lambda f: (abs(float(lengths[clean_after_h30[f]].mean()) - target_mean_len), -len(clean_after_h30[f]))
+    )
+    extra_960 = valid_non_core[:960]
+    fams_1024 = core_fams + extra_960
+    fams_512 = core_fams + extra_960[:448]
+
+    clean_pool_by_fam: dict[str, list[int]] = {}
+    holdout_h_backup_by_fam: dict[str, list[int]] = {}
+    reserved_backup_by_fam: dict[str, list[int]] = {}
+    holdout_h_sets_by_fam: list[dict[str, list[int]]] = [{}, {}, {}]
+    reserved_sets_by_fam: list[dict[str, list[int]]] = [{}, {}, {}]
+    for f in core_fams:
+        clean_pool_by_fam[f] = list(clean_after_h60[f])
+        holdout_h_backup_by_fam[f] = list(holdouts_h60[f])
+    for f in extra_960:
+        clean_pool_by_fam[f] = list(clean_after_h30[f])
+        reserved_backup_by_fam[f] = list(reserved_h30[f])
+
+    def _slice_holdouts_from_backups() -> None:
+        for f in core_fams:
+            hb = holdout_h_backup_by_fam[f]
+            if len(hb) < N_HOLDOUT_SETS * HOLDOUT_H_PER_CORE:
+                raise RuntimeError(f"Core family {f} exhausted holdout backup ({len(hb)} < 48)")
+            for s_id in range(N_HOLDOUT_SETS):
+                h16 = hb[s_id * HOLDOUT_H_PER_CORE : (s_id + 1) * HOLDOUT_H_PER_CORE]
+                holdout_h_sets_by_fam[s_id][f] = h16
+                reserved_sets_by_fam[s_id][f] = h16[:RESERVED_PER_CLUSTER]
+        for f in extra_960:
+            rb = reserved_backup_by_fam[f]
+            if len(rb) < N_HOLDOUT_SETS * RESERVED_PER_CLUSTER:
+                raise RuntimeError(f"Non-core family {f} exhausted reserved backup ({len(rb)} < 24)")
+            for s_id in range(N_HOLDOUT_SETS):
+                reserved_sets_by_fam[s_id][f] = rb[s_id * RESERVED_PER_CLUSTER : (s_id + 1) * RESERVED_PER_CLUSTER]
+
+    _slice_holdouts_from_backups()
+
+    # 7. Select initial train sets (natural Zipf proportional for M=64, balanced for M=1024)
+    def _build_selections() -> tuple[
+        dict[str, list[int]], dict[str, list[int]], dict[str, list[int]], dict[str, list[int]]
+    ]:
+        n64_map: dict[str, list[int]] = {}
+        intra_map: dict[str, list[int]] = {}
+        for f in core_fams:
+            pool_f = clean_pool_by_fam[f]
+            s64 = select_length_matched_subset(pool_f, lengths, 64, target_mean_len, rng)
+            s64_set = set(s64)
+            rem_f = [i for i in pool_f if i not in s64_set]
+            s64_more = select_length_matched_subset(rem_f, lengths, 64, target_mean_len, rng)
+            s64_by_len = sorted(s64, key=lambda i: int(lengths[i]))
+            bitrev64 = [int(f"{k:06b}"[::-1], 2) for k in range(64)]
+            nested_64 = [s64_by_len[p] for p in bitrev64]
+            n64_map[f] = nested_64
+            intra_map[f] = nested_64 + s64_more
+
+        for f in extra_960[:448]:
+            n64_map[f] = select_length_matched_subset(clean_pool_by_fam[f], lengths, 64, target_mean_len, rng)
+
+        # Natural Zipf proportional allocation for train_m64_16m summing to TARGET_TOKENS_M64
+        m64_map: dict[str, list[int]] = {}
+        base_by_fam = {f: list(intra_map[f]) for f in core_fams}
+        base_res_tot = sum(int(lengths[base_by_fam[f]].sum()) for f in core_fams)
+        rem_by_fam: dict[str, list[int]] = {}
+        rem_res_by_fam: dict[str, int] = {}
+        for f in core_fams:
+            bset = set(base_by_fam[f])
+            rem_f = [i for i in clean_pool_by_fam[f] if i not in bset]
+            rem_by_fam[f] = rem_f
+            rem_res_by_fam[f] = int(lengths[rem_f].sum())
+        tot_rem_avail = sum(rem_res_by_fam.values())
+        rem_needed = TARGET_TOKENS_M64 - base_res_tot
+        if rem_needed < 0 or tot_rem_avail < rem_needed:
+            raise RuntimeError(f"M=64 Zipf pool short: base={base_res_tot:,}, rem_avail={tot_rem_avail:,}, target={TARGET_TOKENS_M64:,}")
+
+        # Distribute rem_needed proportionally across remaining clean pools (Zipf!)
+        m64_tot = 0
+        cum_rem_avail = 0
+        cum_rem_taken = 0
+        for f in core_fams:
+            base = base_by_fam[f]
+            b_res = int(lengths[base].sum())
+            cum_rem_avail += rem_res_by_fam[f]
+            cum_rem_target = round(rem_needed * (cum_rem_avail / float(tot_rem_avail)))
+            need_add = max(0, cum_rem_target - cum_rem_taken)
+            add = select_residue_budget_subset(rem_by_fam[f], lengths, need_add, rng) if need_add >= MIN_LEN else []
+            sel = base + add
+            m64_map[f] = sel
+            cum_rem_taken += int(lengths[add].sum())
+            m64_tot += int(lengths[sel].sum())
+        assert abs(m64_tot - TARGET_TOKENS_M64) <= 500, f"m64_total_res={m64_tot}"
+
+        m1024_map: dict[str, list[int]] = {}
+        m1024_tot = 0
+        for idx_f, f in enumerate(fams_1024):
+            pool_f = m64_map[f] if f in core_set else clean_pool_by_fam[f]
+            cum_target = round(TARGET_TOKENS_M1024 * (idx_f + 1) / 1024.0)
+            need_here = max(MIN_LEN, cum_target - m1024_tot)
+            sel = select_residue_budget_subset(pool_f, lengths, need_here, rng)
+            m1024_map[f] = sel
+            m1024_tot += int(lengths[sel].sum())
+        assert abs(m1024_tot - TARGET_TOKENS_M1024) <= 500, f"m1024_total_res={m1024_tot}"
+        return n64_map, intra_map, m64_map, m1024_map
+
+    n64_by_fam, intra_by_fam, m64_selected_by_fam, m1024_selected_by_fam = _build_selections()
+    selected_union_init = sorted(
+        {i for f in core_fams for i in m64_selected_by_fam[f]}
+        | {i for f in fams_1024 for i in m1024_selected_by_fam[f]}
+        | {i for f in fams_512 for i in n64_by_fam[f]}
+        | {i for s_id in range(N_HOLDOUT_SETS) for f in core_fams for i in holdout_h_sets_by_fam[s_id][f]}
+        | {i for s_id in range(N_HOLDOUT_SETS) for f in fams_512 for i in reserved_sets_by_fam[s_id][f]}
+    )
+    t_rec_init = [
+        (f"t_{i}", pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])],
+         pool["ca_f16"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])].astype(np.float32),
+         pool["coord_mask"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])])
+        for i in selected_union_init
+    ]
+    f_pool_rec = [(f"fp_{k}", c["tokens"], c["ca"], c["mask"]) for k, c in enumerate(selected_f_pool)]
+    _, _, _, fs_hit_f_init = run_foldseek_pair_search(
+        foldseek_bin, t_rec_init, f_pool_rec, work_dir, threads, tm_threshold=0.50, batch_size=40000, collect_hits=True
+    )
+    f_hit_counts: dict[int, int] = collections.Counter()
+    for _t_nm, hit_set in fs_hit_f_init.items():
+        for fp_nm in hit_set:
+            f_hit_counts[int(fp_nm[3:])] += 1
+    ranked_3500 = sorted(
+        range(len(selected_f_pool)),
+        key=lambda k: (
+            f_hit_counts.get(k, 0),
+            0 if selected_f_pool[k]["split_origin"] == "cath42_test"
+            else (1 if selected_f_pool[k]["split_origin"] == "cath42_val" else 2),
+            k,
+        ),
+    )
+    selected_f = [selected_f_pool[k] for k in ranked_3500[: 3 * HOLDOUT_F_PER_SET]]
+    assert len(selected_f) == 3 * HOLDOUT_F_PER_SET
+    log(f"Selected 3,072 F chains across 3 sets: zero-member-hit F={sum(1 for k in ranked_3500[:3072] if f_hit_counts.get(k,0)==0)}/3072, "
+        f"cath42_test={sum(1 for c in selected_f if c['split_origin']=='cath42_test')}, "
+        f"cath42_val={sum(1 for c in selected_f if c['split_origin']=='cath42_val')}, "
+        f"pool_cath={sum(1 for c in selected_f if c['split_origin']=='heldout_pool_cath')}")
+
+    f_seqs_audit = [(f"F_{k}", c["seq"]) for k, c in enumerate(selected_f)] + bench_strict30
+    f_records_audit = [(f"F_{k}", c["tokens"], c["ca"], c["mask"]) for k, c in enumerate(selected_f)]
+    verified_clean_vs_f: set[int] = set()
+    max_pid_f, min_ev_f, max_chain_tm_f, max_dom60_alntm_f = 0.0, 1e9, 0.0, 0.0
+
+    for audit_round in range(6):
+        if audit_round > 0:
+            n64_by_fam, intra_by_fam, m64_selected_by_fam, m1024_selected_by_fam = _build_selections()
+        selected_union = sorted(
+            {i for f in core_fams for i in m64_selected_by_fam[f]}
+            | {i for f in fams_1024 for i in m1024_selected_by_fam[f]}
+            | {i for f in fams_512 for i in n64_by_fam[f]}
+            | {i for s_id in range(N_HOLDOUT_SETS) for f in core_fams for i in holdout_h_sets_by_fam[s_id][f]}
+            | {i for s_id in range(N_HOLDOUT_SETS) for f in fams_512 for i in reserved_sets_by_fam[s_id][f]}
+        )
+        unchecked = [i for i in selected_union if i not in verified_clean_vs_f]
+        if not unchecked:
+            log(f"Layer A converged cleanly in {audit_round} rounds (0 unchecked chains remaining).")
+            break
+
+        q_seqs = [(f"t_{i}", decode_tokens(pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])]))
+                  for i in unchecked]
+        dm_viol, r_pid, r_ev = run_diamond_ultra_audit(
+            diamond_bin, q_seqs, f_seqs_audit, work_dir, threads,
+            evalue_cutoff=1e-3, id_cutoff=30.0, label=f"layerA_diamond_r{audit_round}",
+        )
+        t_records = [
+            (f"t_{i}", pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])],
+             pool["ca_f16"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])].astype(np.float32),
+             pool["coord_mask"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])])
+            for i in unchecked
+        ]
+        fs_viol, r_chain_tm, r_dom60_alntm, _ = run_foldseek_pair_search(
+            foldseek_bin, t_records, f_records_audit, work_dir, threads, tm_threshold=0.50, batch_size=40000
+        )
+        evict = {int(k[2:]) for k in dm_viol} | {int(k[2:]) for k in fs_viol}
+        log(f"Layer A round {audit_round}: checked {len(unchecked):,} chains -> "
+            f"DIAMOND viol={len(dm_viol)} (max_pid={r_pid:.2f}, min_ev={r_ev:.2e}), "
+            f"Foldseek viol={len(fs_viol)} (max_chain_tm={r_chain_tm:.4f}, max_dom60_alntm={r_dom60_alntm:.4f})")
+
+        for i in unchecked:
+            if i not in evict:
+                verified_clean_vs_f.add(i)
+
+        max_pid_f = max(max_pid_f, r_pid)
+        min_ev_f = min(min_ev_f, r_ev)
+        max_chain_tm_f = max(max_chain_tm_f, r_chain_tm)
+        max_dom60_alntm_f = max(max_dom60_alntm_f, r_dom60_alntm)
+
+        if not evict:
+            break
+
+        for f in fams_1024:
+            clean_pool_by_fam[f] = [i for i in clean_pool_by_fam[f] if i not in evict]
+        for f in core_fams:
+            holdout_h_backup_by_fam[f] = [i for i in holdout_h_backup_by_fam[f] if i not in evict]
+        for f in extra_960:
+            reserved_backup_by_fam[f] = [i for i in reserved_backup_by_fam[f] if i not in evict]
+        _slice_holdouts_from_backups()
+
+        short_core = [
+            f for f in core_fams
+            if any(len(holdout_h_sets_by_fam[s][f]) < HOLDOUT_H_PER_CORE for s in range(N_HOLDOUT_SETS))
+            or len(clean_pool_by_fam[f]) < 128
+        ]
+        if sum(int(lengths[clean_pool_by_fam[f]].sum()) for f in core_fams) < TARGET_TOKENS_M64:
+            short_core.append("TOTAL_M64_UNDER_16M")
+        short_extra = [
+            f for f in extra_960[:448]
+            if any(len(reserved_sets_by_fam[s][f]) < RESERVED_PER_CLUSTER for s in range(N_HOLDOUT_SETS))
+            or len(clean_pool_by_fam[f]) < 64 or int(lengths[clean_pool_by_fam[f]].sum()) < 16_000
+        ]
+        short_tail = [
+            f for f in extra_960[448:]
+            if len(clean_pool_by_fam[f]) < 64 or int(lengths[clean_pool_by_fam[f]].sum()) < 16_000
+        ]
+        if short_core or short_extra or short_tail:
+            raise RuntimeError(
+                f"Post-Foldseek eviction shorted clusters: short_core={len(short_core)}, "
+                f"short_extra={len(short_extra)}, short_tail={len(short_tail)}"
+            )
+    else:
+        raise RuntimeError("Layer A did not converge within 6 rounds")
+
+    assert max_pid_f < 30.0 and min_ev_f > 1e-3 and max_chain_tm_f < 0.50 and max_dom60_alntm_f < 0.50, (
+        f"Layer A audit failed: max_pid={max_pid_f}, min_ev={min_ev_f}, "
+        f"max_chain_tm={max_chain_tm_f}, max_dom60_alntm={max_dom60_alntm_f}"
+    )
+
+    # 8. Layer B Audit: ALL training sequences vs ALL 3 H sets + ALL 3 reserved sets + bench_homolog50
+    all_train_union = sorted(
+        {i for f in core_fams for i in m64_selected_by_fam[f]}
+        | {i for f in fams_1024 for i in m1024_selected_by_fam[f]}
+        | {i for f in fams_512 for i in n64_by_fam[f]}
+    )
+    all_h_union = sorted(
+        {i for s_id in range(N_HOLDOUT_SETS) for f in core_fams for i in holdout_h_sets_by_fam[s_id][f]}
+        | {i for s_id in range(N_HOLDOUT_SETS) for f in fams_512 for i in reserved_sets_by_fam[s_id][f]}
+    )
+    assert set(all_train_union).isdisjoint(set(all_h_union))
+    t_shas = {bytes(pool["sha256"][i]) for i in all_train_union}
+    h_shas = {bytes(pool["sha256"][i]) for i in all_h_union}
+    assert t_shas.isdisjoint(h_shas), "Exact sha256 overlap between T and H/reserved!"
+
+    t_seqs_b = [(f"t_{i}", decode_tokens(pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])]))
+                for i in all_train_union]
+    h_seqs_b = [(f"h_{i}", decode_tokens(pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])]))
+                for i in all_h_union] + bench_homolog50
+    viol_b, max_pid_h, min_ev_h = run_diamond_ultra_audit(
+        diamond_bin, t_seqs_b, h_seqs_b, work_dir, threads,
+        evalue_cutoff=0.0, id_cutoff=50.0, label="layerB_diamond_T_vs_H",
+    )
+    assert len(viol_b) == 0 and max_pid_h < 50.0, f"Layer B failed: {len(viol_b)} violators, max_pid={max_pid_h}"
+    log(f"Layer B verified: 0 pairs >=50% between {len(all_train_union):,} train and {len(all_h_union):,} H/reserved "
+        f"(max_pid={max_pid_h:.2f}%)")
+
+    # 9. Extract Foldseek 3Di tokens (`struct_3di_flat`) for ALL finalized pool chains + 3,072 F chains!
+    final_pool_union = sorted(set(all_train_union) | set(all_h_union))
+    pool_records_3di = [
+        (f"p_{i}", pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])],
+         pool["ca_f16"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])].astype(np.float32),
+         pool["coord_mask"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])])
+        for i in final_pool_union
+    ]
+    z1_pool_raw = extract_3di_batch(foldseek_bin, pool_records_3di, work_dir, threads, batch_size=40000)
+    z1_by_idx: dict[int, np.ndarray] = {i: z1_pool_raw[f"p_{i}"] for i in final_pool_union}
+
+    f_records_3di = [(f"F_{k}", c["tokens"], c["ca"], c["mask"]) for k, c in enumerate(selected_f)]
+    z1_f_raw = extract_3di_batch(foldseek_bin, f_records_3di, work_dir, threads, batch_size=40000)
+    for k, c in enumerate(selected_f):
+        c["z1"] = z1_f_raw[f"F_{k}"]
+
+    # 10. Partition 3,072 F chains into 3 mutually disjoint, origin/length-balanced sets of 1,024 each
+    f_order = sorted(
+        range(len(selected_f)),
+        key=lambda k: (selected_f[k]["split_origin"], selected_f[k]["primary_cath_t"], len(selected_f[k]["seq"]), k),
+    )
+    f_sets: list[list[dict[str, Any]]] = [[], [], []]
+    for pos, k in enumerate(f_order):
+        f_sets[pos % N_HOLDOUT_SETS].append(selected_f[k])
+    assert all(len(s) == HOLDOUT_F_PER_SET for s in f_sets)
+    assert len({c["sha256"] for s in f_sets for c in s}) == 3 * HOLDOUT_F_PER_SET
+    for s_id in range(N_HOLDOUT_SETS):
+        for s_other in range(s_id + 1, N_HOLDOUT_SETS):
+            assert {i for f in core_fams for i in holdout_h_sets_by_fam[s_id][f]}.isdisjoint(
+                {i for f in core_fams for i in holdout_h_sets_by_fam[s_other][f]}
+            )
+
+    # 11. Materialize all .npz bundles under semantic directories!
+    receipts: dict[str, Any] = {}
+    align_dir = out_root / "supply_demand_alignment"
+    demand_dir = out_root / "demand_scaling"
+    inter_dir = demand_dir / "inter_cluster_n64"
+    intra_dir = demand_dir / "intra_cluster_M64"
+    bench_out = out_root / "benchmarks"
+
+    # 11a. train_m64_16m.npz & train_m1024_16m.npz
+    t64_idx = [i for f in core_fams for i in m64_selected_by_fam[f]]
+    t64_fam = [f for f in core_fams for _ in m64_selected_by_fam[f]]
+    receipts["supply_demand_alignment/train_m64_16m.npz"] = emit_pool_subset_npz(
+        align_dir / "train_m64_16m.npz", t64_idx, t64_fam, pool, z1_by_idx, cluster_names_order=core_fams
+    )
+
+    t1024_idx = [i for f in fams_1024 for i in m1024_selected_by_fam[f]]
+    t1024_fam = [f for f in fams_1024 for _ in m1024_selected_by_fam[f]]
+    receipts["supply_demand_alignment/train_m1024_16m.npz"] = emit_pool_subset_npz(
+        align_dir / "train_m1024_16m.npz", t1024_idx, t1024_fam, pool, z1_by_idx, cluster_names_order=fams_1024
+    )
+
+    # 11b. holdout_H_set{0,1,2}.npz (+ holdout_H_1024.npz copy of set0)
+    for s_id in range(N_HOLDOUT_SETS):
+        h_idx = [i for f in core_fams for i in holdout_h_sets_by_fam[s_id][f]]
+        h_fam = [f for f in core_fams for _ in holdout_h_sets_by_fam[s_id][f]]
+        rec = emit_pool_subset_npz(
+            align_dir / f"holdout_H_set{s_id}.npz", h_idx, h_fam, pool, z1_by_idx, cluster_names_order=core_fams
+        )
+        receipts[f"supply_demand_alignment/holdout_H_set{s_id}.npz"] = rec
+        if s_id == 0:
+            shutil.copy2(align_dir / "holdout_H_set0.npz", align_dir / "holdout_H_1024.npz")
+            receipts["supply_demand_alignment/holdout_H_1024.npz"] = {
+                **rec, "path": str(align_dir / "holdout_H_1024.npz")
+            }
+
+    # 11c. holdout_F_set{0,1,2}.npz (+ holdout_F_1024.npz copy of set0)
+    for s_id in range(N_HOLDOUT_SETS):
+        f_list = f_sets[s_id]
+        f_tops_unique = sorted({c["primary_cath_t"] for c in f_list})
+        f_top_to_id = {t: k for k, t in enumerate(f_tops_unique)}
+        f_toks, f_z1s, f_cas, f_msks, f_plds, f_cids, f_sids = [], [], [], [], [], [], []
+        f_bur_l, f_has_c, f_nlr, f_catht = [], [], [], []
+        for c in f_list:
+            bur, n_lr, has_c = compute_burial_and_contacts(c["ca"], c["mask"])
+            f_toks.append(c["tokens"])
+            f_z1s.append(c["z1"])
+            f_cas.append(c["ca"])
+            f_msks.append(c["mask"])
+            f_plds.append(float(c["plddt"]))
+            f_cids.append(f_top_to_id[c["primary_cath_t"]])
+            f_sids.append(c["seq_id"])
+            f_bur_l.append(bur)
+            f_has_c.append(has_c)
+            f_nlr.append(n_lr)
+            f_catht.append(c["primary_cath_t"])
+
+        rec = emit_packed_npz(
+            align_dir / f"holdout_F_set{s_id}.npz",
+            tokens_list=f_toks,
+            z1_list=f_z1s,
+            ca_list=f_cas,
+            mask_list=f_msks,
+            plddt_list=f_plds,
+            cluster_ids=f_cids,
+            cluster_names=f_tops_unique,
+            seq_ids=f_sids,
+            extra_arrays={
+                "burial_target_flat": np.concatenate(f_bur_l).astype(np.float32),
+                "has_valid_3d_contacts": np.asarray(f_has_c, dtype=np.uint8),
+                "n_long_range_contacts": np.asarray(f_nlr, dtype=np.int32),
+                "cath_topologies": np.asarray(f_catht, dtype=str),
+            },
+        )
+        receipts[f"supply_demand_alignment/holdout_F_set{s_id}.npz"] = rec
+        if s_id == 0:
+            shutil.copy2(align_dir / "holdout_F_set0.npz", align_dir / "holdout_F_1024.npz")
+            receipts["supply_demand_alignment/holdout_F_1024.npz"] = {
+                **rec, "path": str(align_dir / "holdout_F_1024.npz")
+            }
+
+    # 11d. random_natural_freq_2m.npz & random_natural_freq_reserved_set{0,1,2}.npz
+    m1024_lengths = lengths[np.asarray(t1024_idx, dtype=np.int64)]
+    m1024_tokens_flat = np.concatenate([
+        pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])] for i in t1024_idx
+    ])
+    aa_counts = np.bincount(m1024_tokens_flat, minlength=20).astype(np.float64)
+    aa_probs = aa_counts / aa_counts.sum()
+
+    def _emit_random_bundle(path: Path, *, target_res: int | None = None, target_n: int | None = None, prefix: str) -> dict[str, Any]:
+        r_lens: list[int] = []
+        if target_res is not None:
+            tot = 0
+            while tot + MIN_LEN <= target_res:
+                ln = int(rng.choice(m1024_lengths))
+                if tot + ln > target_res:
+                    rem = target_res - tot
+                    if MIN_LEN <= rem <= MAX_LEN:
+                        ln = rem
+                    else:
+                        break
+                r_lens.append(ln)
+                tot += ln
+            if tot != target_res:
+                diff = target_res - tot
+                for j in range(len(r_lens)):
+                    room = MAX_LEN - r_lens[j]
+                    take = min(diff, room)
+                    r_lens[j] += take
+                    diff -= take
+                    if diff == 0:
+                        break
+        else:
+            assert target_n is not None
+            r_lens = [int(x) for x in rng.choice(m1024_lengths, size=target_n, replace=True).tolist()]
+        toks_r = [rng.choice(20, size=ln, replace=True, p=aa_probs).astype(np.uint8) for ln in r_lens]
+        z1_r = [np.full((ln,), THREEDI_MISSING_ID, dtype=np.uint8) for ln in r_lens]
+        cas_r = [np.zeros((ln, 3), dtype=np.float32) for ln in r_lens]
+        msks_r = [np.zeros((ln,), dtype=np.uint8) for ln in r_lens]
+        plds_r = [float("nan")] * len(r_lens)
+        cids_r = [-1] * len(r_lens)
+        sids_r = [f"{prefix}:{k:06d}" for k in range(len(r_lens))]
+        return emit_packed_npz(
+            path, tokens_list=toks_r, z1_list=z1_r, ca_list=cas_r, mask_list=msks_r,
+            plddt_list=plds_r, cluster_ids=cids_r, cluster_names=[], seq_ids=sids_r,
+        )
+
+    receipts["demand_scaling/random_natural_freq_2m.npz"] = _emit_random_bundle(
+        demand_dir / "random_natural_freq_2m.npz", target_res=TARGET_TOKENS_RANDOM, prefix="rand_tr"
+    )
+    for s_id in range(N_HOLDOUT_SETS):
+        rec = _emit_random_bundle(
+            demand_dir / f"random_natural_freq_reserved_set{s_id}.npz", target_n=1024, prefix=f"rand_res_s{s_id}"
+        )
+        receipts[f"demand_scaling/random_natural_freq_reserved_set{s_id}.npz"] = rec
+        if s_id == 0:
+            shutil.copy2(demand_dir / "random_natural_freq_reserved_set0.npz", demand_dir / "random_natural_freq_reserved.npz")
+            receipts["demand_scaling/random_natural_freq_reserved.npz"] = {
+                **rec, "path": str(demand_dir / "random_natural_freq_reserved.npz")
+            }
+
+    # 11e. inter_cluster_n64/train_M*.npz + reserved_M*_set{0,1,2}.npz
+    for m_val in INTER_M_LADDER:
+        m_fams = fams_512[:m_val]
+        tr_idx = [i for f in m_fams for i in n64_by_fam[f]]
+        tr_fam = [f for f in m_fams for _ in n64_by_fam[f]]
+        receipts[f"demand_scaling/inter_cluster_n64/train_M{m_val}.npz"] = emit_pool_subset_npz(
+            inter_dir / f"train_M{m_val}.npz", tr_idx, tr_fam, pool, z1_by_idx, cluster_names_order=m_fams
+        )
+        for s_id in range(N_HOLDOUT_SETS):
+            rs_idx = [i for f in m_fams for i in reserved_sets_by_fam[s_id][f]]
+            rs_fam = [f for f in m_fams for _ in reserved_sets_by_fam[s_id][f]]
+            rec = emit_pool_subset_npz(
+                inter_dir / f"reserved_M{m_val}_set{s_id}.npz", rs_idx, rs_fam, pool, z1_by_idx, cluster_names_order=m_fams
+            )
+            receipts[f"demand_scaling/inter_cluster_n64/reserved_M{m_val}_set{s_id}.npz"] = rec
+            if s_id == 0:
+                shutil.copy2(inter_dir / f"reserved_M{m_val}_set0.npz", inter_dir / f"reserved_M{m_val}.npz")
+                receipts[f"demand_scaling/inter_cluster_n64/reserved_M{m_val}.npz"] = {
+                    **rec, "path": str(inter_dir / f"reserved_M{m_val}.npz")
+                }
+
+    # 11f. intra_cluster_M64/train_n*.npz
+    for n_val in INTRA_N_LADDER:
+        tr_idx = [i for f in core_fams for i in intra_by_fam[f][:n_val]]
+        tr_fam = [f for f in core_fams for _ in intra_by_fam[f][:n_val]]
+        receipts[f"demand_scaling/intra_cluster_M64/train_n{n_val}.npz"] = emit_pool_subset_npz(
+            intra_dir / f"train_n{n_val}.npz", tr_idx, tr_fam, pool, z1_by_idx, cluster_names_order=core_fams
+        )
+
+    # 12. Copy benchmarks
+    bench_out.mkdir(parents=True, exist_ok=True)
+    bench_receipts = {}
+    for fn in ("megascale_ddg.json.gz", "proteingym_substitutions.json.gz"):
+        src = Path(args.benchmarks_dir) / fn
+        dst = bench_out / fn
+        shutil.copy2(src, dst)
+        bench_receipts[f"benchmarks/{fn}"] = {
+            "path": str(dst),
+            "sha256": sha256_file(dst),
+            "size_bytes": int(dst.stat().st_size),
+        }
+
+    # 13. Emit final dataset_audit_manifest.json
+    f_tops_all = {c["primary_cath_t"] for s in f_sets for c in s}
+    manifest = {
+        "schema": "infosd_dataset_audit_manifest",
+        "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "elapsed_sec": round(time.time() - t0, 2),
+        "seed": int(args.seed),
+        "aa20_alphabet": AA20,
+        "threedi_alphabet": AA20,
+        "threedi_missing_id": THREEDI_MISSING_ID,
+        "OMG_count": 0,
+        "n_holdout_sets_per_pool": N_HOLDOUT_SETS,
+        "pool_summary": {
+            "n_raw_extracted": int(pool["n_raw"]),
+            "n_dedup_pool": int(pool["n"]),
+            "homology_expansion": exp_stats,
+            "n_heldout_cath_topologies": len(heldout_cath_tops),
+            "target_mean_length": round(target_mean_len, 3),
+        },
+        "zero_leakage_audit": {
+            "layer_a_T_H_vs_F_all3sets_and_bench_unseen": {
+                "n_f_sequences_total": sum(len(s) for s in f_sets),
+                "max_diamond_pident": round(max_pid_f, 3),
+                "min_diamond_evalue": min_ev_f,
+                "diamond_pident_bound": 30.0,
+                "diamond_evalue_bound": 1e-3,
+                "max_chain_tm": round(max_chain_tm_f, 5),
+                "max_domain60_alntm": round(max_dom60_alntm_f, 5),
+                "foldseek_tm_bound": 0.50,
+                "foldseek_domain60_rule": "alnlen >= 60 and evalue <= 1e-3 and alntmscore < 0.50",
+                "passed": bool(
+                    max_pid_f < 30.0 and min_ev_f > 1e-3 and max_chain_tm_f < 0.50 and max_dom60_alntm_f < 0.50
+                ),
+            },
+            "layer_b_T_vs_H_all3sets_reserved_and_bench_seen": {
+                "n_h_sequences_total": 3 * HOLDOUT_H_TOTAL_PER_SET,
+                "max_diamond_pident": round(max_pid_h, 3),
+                "diamond_pident_bound": 50.0,
+                "exact_seq_overlap": 0,
+                "passed": bool(max_pid_h < 50.0),
+            },
+            "cath_topology_disjointness": {
+                "n_f_topologies": len(f_tops_all),
+                "overlap_with_train_cath_topologies": len(
+                    {cath_topology_of(f) for f in fams_1024 if cath_topology_of(f)} & f_tops_all
+                ),
+            },
+        },
+        "aa_frequencies_m1024": {AA20[i]: round(float(aa_probs[i]), 6) for i in range(20)},
+        "datasets": receipts,
+        "benchmarks": bench_receipts,
+    }
+    assert manifest["zero_leakage_audit"]["layer_a_T_H_vs_F_all3sets_and_bench_unseen"]["passed"]
+    assert manifest["zero_leakage_audit"]["layer_b_T_vs_H_all3sets_reserved_and_bench_seen"]["passed"]
+    assert manifest["zero_leakage_audit"]["cath_topology_disjointness"]["overlap_with_train_cath_topologies"] == 0
+
+    m_path = out_root / "dataset_audit_manifest.json"
+    m_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    log(f"Wrote verified {m_path} in {manifest['elapsed_sec']}s")
+
+
+def cmd_verify_local(args: argparse.Namespace) -> None:
+    """Fast local CPU self-check on synthetic sequences, 3Di encoding, & burial/schema invariants."""
+    with tempfile.TemporaryDirectory(prefix="infosd_curated_verify_") as td:
+        tmp = Path(td)
+        rng = np.random.default_rng(7)
+        toks = [rng.integers(0, 20, size=60, dtype=np.uint8) for _ in range(4)]
+        z1s = [encode_3di_aligned("A" * 59, 60, np.array([1] * 59 + [0], dtype=np.uint8)) for _ in range(4)]
+        assert int(z1s[0][-1]) == THREEDI_MISSING_ID and int(z1s[0][0]) == 0
+        cas = [rng.normal(0.0, 5.0, size=(60, 3)).astype(np.float32) for _ in range(4)]
+        msks = [np.ones(60, dtype=np.uint8) for _ in range(4)]
+        burs = [compute_burial_and_contacts(c, m)[0] for c, m in zip(cas, msks)]
+        rec = emit_packed_npz(
+            tmp / "test.npz",
+            tokens_list=toks, z1_list=z1s, ca_list=cas, mask_list=msks, plddt_list=[80.0] * 4,
+            cluster_ids=[0, 0, 1, 1], cluster_names=["CATH:1.10.8.10", "PF:PF00069"],
+            seq_ids=["s0", "s1", "s2", "s3"],
+            extra_arrays={"burial_target_flat": np.concatenate(burs)},
+        )
+        d = np.load(tmp / "test.npz")
+        assert d["tokens_flat"].shape == (240,) and d["struct_3di_flat"].shape == (240,)
+        assert d["ca_coords_flat"].shape == (240, 3)
+        assert rec["n_sequences"] == 4 and rec["total_residues"] == 240
+    log("Local schema, 3Di alignment, & burial self-check passed.")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Build & audit-seal zero-leakage curated natural+3D & random datasets.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_ext = sub.add_parser("extract-pool", help="Extract filtered 3D pool on storage hub")
+    p_ext.add_argument("--megacorpus-root", required=True)
+    p_ext.add_argument("--cache-dir", required=True)
+    p_ext.add_argument("--workers", type=int, default=4)
+    p_ext.add_argument("--overwrite", action="store_true")
+    p_ext.set_defaults(func=cmd_extract_pool)
+
+    p_bld = sub.add_parser("build-datasets", help="Expand, decontaminate, and materialize curated datasets")
+    p_bld.add_argument("--cache-dir", required=True)
+    p_bld.add_argument("--acc-fam-tsv-gz", required=True)
+    p_bld.add_argument("--cath42-dir", required=True)
+    p_bld.add_argument("--benchmarks-dir", required=True)
+    p_bld.add_argument("--diamond-bin", required=True)
+    p_bld.add_argument("--foldseek-bin", required=True)
+    p_bld.add_argument("--output-dir", required=True)
+    p_bld.add_argument("--work-dir", required=True)
+    p_bld.add_argument("--threads", type=int, default=48)
+    p_bld.add_argument("--seed", type=int, default=20261213)
+    p_bld.set_defaults(func=cmd_build_datasets)
+
+    p_ver = sub.add_parser("verify-local", help="Run fast offline CPU schema & burial check")
+    p_ver.set_defaults(func=cmd_verify_local)
+    return p
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

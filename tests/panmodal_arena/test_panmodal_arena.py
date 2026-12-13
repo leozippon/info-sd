@@ -76,7 +76,7 @@ def _build_mini_synthetic_pool_fixture(pool_dir: Path) -> Path:
     """Create a compact deterministic `synthetic_gt_100m`-compatible directory on disk for fast CPU DDP tests."""
     syn_dir = pool_dir / "synthetic_gt_100m"
     syn_dir.mkdir(parents=True, exist_ok=True)
-    real_pr = Path("/Data/lzp/plm-capability-boundaries/output/canonical/s1_0_frozen_pools/pure_random_multitrack")
+    real_pr = Path("/Data/lzp/plm-capability-boundaries/output/canonical/frozen_pools/pure_random_multitrack")
     if real_pr.is_dir() and not (pool_dir / "pure_random_multitrack").exists():
         (pool_dir / "pure_random_multitrack").symlink_to(real_pr)
     rng = np.random.Generator(np.random.PCG64(20261207))
@@ -182,14 +182,13 @@ def _build_mini_synthetic_pool_fixture(pool_dir: Path) -> Path:
 def test_solve_arena_scale_hits_iso_p_total_within_3pct() -> None:
     """Every active & legacy architecture across `2m / 8m / 35m / 150m` matches `target_p_total` within tolerance."""
     assert len(SOTA_GATEKEEPER_FAMILIES) == 5
-    assert len(ACTIVE_ISD_CANDIDATE_FAMILIES) == 2
+    assert len(ACTIVE_ISD_CANDIDATE_FAMILIES) == 1
     assert CHAMPION_ISD_CANDIDATE_FAMILIES == (
         "isd_champion_moe_attnres_se3",
-        "isd_champion_moe_engram_attnres_se3",
     )
     assert ACTIVE_ISD_CANDIDATE_FAMILIES == CHAMPION_ISD_CANDIDATE_FAMILIES
     assert ISD_CANDIDATE_FAMILIES == ACTIVE_ISD_CANDIDATE_FAMILIES
-    assert len(ALL_ACTIVE_ARENA_FAMILIES) == 7
+    assert len(ALL_ACTIVE_ARENA_FAMILIES) == 6
     with pytest.raises(ValueError, match="Unknown arena architecture family"):
         solve_arena_scale("isd_bifurcated_cd_trimodal_flash_se3_flow", "2m")
 
@@ -212,13 +211,11 @@ def test_solve_arena_scale_hits_iso_p_total_within_3pct() -> None:
         "step1_syn100m_35m_iso_active_sota_aido_moe_iso_active_mlm_15": "890e5cf67362d03f77542f32a9641ead63f1065ad904732425e7c4187158a096",
     }
     dual_pool_q = build_dual_pool_arena_queue_specs()
-    assert len({r.run_id for r in dual_pool_q}) == len(dual_pool_q) == 15
+    assert len({r.run_id for r in dual_pool_q}) == len(dual_pool_q) == 13
     for r in dual_pool_q:
         if r.model_spec.arch_family in SOTA_GATEKEEPER_FAMILIES:
             _, cfg_sha = canonical_config_snapshot_and_sha256(r)
             assert cfg_sha == expected_sota_hashes[r.run_id]
-        elif r.model_spec.arch_family == "isd_champion_moe_engram_attnres_se3":
-            assert r.engram_weight_decay == pytest.approx(0.01)
 
     for tier, target in (("2m", 2_000_000), ("8m", 8_000_000), ("35m", 35_000_000), ("150m", 150_000_000)):
         for fam in ALL_ACTIVE_ARENA_FAMILIES:
@@ -399,9 +396,6 @@ def test_one_step_hybrid_muon_training_all_active_architectures() -> None:
             device=torch.device("cpu"),
         )
         assert opt_meta["n_params_muon"] > 0
-        if fam == "isd_champion_moe_engram_attnres_se3":
-            assert opt_meta["eff_engram_lr"] == pytest.approx(1.5e-3)
-            assert opt_meta["eff_engram_weight_decay"] == pytest.approx(0.01)
 
         before = {n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
         opt.zero_grad(set_to_none=True)
@@ -568,7 +562,7 @@ def test_world_size_1_vs_2_gloo_ddp_eval_equivalence_all_active_architectures(tm
         if spec.supports_homolog_conditioning:
             assert syn_1["b_ext_homolog_cal"] is not None
             # Confirm full uf_bank actually supplied homologs (non-zero logits difference vs pure_seq)!
-            assert abs(float(syn_1["H_homolog_cal"]) - float(syn_1["H_unseen_fold_cal"])) > 1e-6, (
+            assert abs(float(syn_1["H_homolog_cal"]) - float(syn_1["L_F_cal"])) > 1e-6, (
                 f"uf_bank failed to retrieve unseen-family homologs on strided view for {fam}"
             )
         ws1_results[fam] = {"pure_random": pr_1, "synthetic": syn_1}
@@ -584,13 +578,13 @@ def test_world_size_1_vs_2_gloo_ddp_eval_equivalence_all_active_architectures(tm
     ws2_results = json.loads(ws2_out.read_text(encoding="utf-8"))
 
     checked_syn_keys = (
-        "H_train",
-        "H_unseen_homolog",
-        "H_unseen_fold",
-        "H_unseen_fold_cal",
+        "L_T",
+        "L_H",
+        "L_F",
+        "L_F_cal",
         "Delta_cal",
-        "delta_h_shared_cal",
-        "delta_h_family",
+        "delta_h_global_cal",
+        "delta_h_cluster",
         "b_ext_primary_cal",
         "ddg_seen_spearman",
         "ddg_unseen_spearman",
@@ -625,14 +619,14 @@ def test_hill_curve_fit_and_end_to_end_queue_and_summary_cli(tmp_path: Path) -> 
     full_q_path = tmp_path / "canonical_dual_pool_queue.json"
     assert run_arena_cli(["--build-queue-json", str(full_q_path)]) == 0
     full_q_doc = json.loads(full_q_path.read_text(encoding="utf-8"))
-    # 7 deep-saturation 2M pure_random (5 SOTA + 2 Champion ISD) + 8 synthetic 35M (5 SOTA + iso_active + 2 Champion ISD) = 15 runs
-    assert full_q_doc["n_runs"] == 15
+    # 6 deep-saturation 2M pure_random (5 SOTA + 1 Champion ISD) + 7 synthetic 35M (5 SOTA + iso_active + 1 Champion ISD) = 13 runs
+    assert full_q_doc["n_runs"] == 13
 
     # Execute a mini-queue (1 SOTA + 1 Champion Fusion ISD Finalist across pure_random & synthetic) and summarize
     _build_mini_synthetic_pool_fixture(tmp_path)
     out_dir = tmp_path / "arena_out"
     mini_runs = []
-    for fam in ("sota_hyplm_esmc", "isd_champion_moe_engram_attnres_se3"):
+    for fam in ("sota_hyplm_esmc", "isd_champion_moe_attnres_se3"):
         toy = build_toy_arena_spec(fam, d_model=64, n_heads=4, n_layers=4, d_ff=128)
         mini_runs.append(
             {
@@ -700,7 +694,7 @@ def test_hill_curve_fit_and_end_to_end_queue_and_summary_cli(tmp_path: Path) -> 
     assert s_doc["schema"] == ARENA_SUMMARY_SCHEMA
     assert s_doc["counts"]["n_total_receipts"] == 4
     assert len(s_doc["overall_leaderboard"]) == 2
-    assert "delta_h_shared_cal" in s_doc["isd_vs_sota_head_to_head"]
+    assert "delta_h_global_cal" in s_doc["isd_vs_sota_head_to_head"]
 
 
 def test_champion_aux_isolation_per_row_homologs_thermal_jitter_and_summarizer() -> None:
@@ -820,21 +814,6 @@ def test_champion_aux_isolation_per_row_homologs_thermal_jitter_and_summarizer()
                 for xl in model.cross_homolog_layers
             )
 
-        # 4) CompactEngram 25% token masking + 0.15 output dropout in train(), exact determinism in eval()
-        if spec.uses_engram:
-            assert model.compact_engram is not None
-            assert model.compact_engram.token_mask_prob == pytest.approx(0.25)
-            assert model.compact_engram.output_dropout == pytest.approx(0.15)
-            h_dummy = torch.randn(bsz, seq_len, spec.d_model)
-            model.eval()
-            e_ev1 = model.compact_engram(h_dummy, seq, valid)
-            e_ev2 = model.compact_engram(h_dummy, seq, valid)
-            assert torch.equal(e_ev1, e_ev2)
-            model.train()
-            e_tr1 = model.compact_engram(h_dummy, seq, valid)
-            e_tr2 = model.compact_engram(h_dummy, seq, valid)
-            assert not torch.allclose(e_tr1, e_tr2)
-
     # 5) `summarize_panmodal_arena.py` reads sealed receipts of retired candidates as data and excludes them
     #    unless `include_pruned_candidates=True`
     mock_receipts: list[dict[str, Any]] = []
@@ -854,7 +833,7 @@ def test_champion_aux_isolation_per_row_homologs_thermal_jitter_and_summarizer()
         )
         fin = {
             "epoch": 24,
-            "delta_h_univ_cal": 1.25 if is_sota else (1.33 + 0.01 * idx),
+            "delta_h_global_cal": 1.25 if is_sota else (1.33 + 0.01 * idx),
             "Delta_cal": 0.002,
             "lr_contact_p_at_l": 0.11 if is_sota else (0.14 + 0.005 * idx),
             "lr_contact_auroc": 0.76 if is_sota else 0.81,
@@ -917,7 +896,6 @@ def test_champion_fusion_exact_param_breakdown_all_tiers_and_optimizer_groups() 
         "P_embed",
         "P_reader",
         "P_heads",
-        "P_engram_tables",
         "P_moe_experts_total",
         "P_moe_experts_active",
         "P_moe_experts_inactive",
@@ -966,15 +944,6 @@ def test_champion_fusion_exact_param_breakdown_all_tiers_and_optimizer_groups() 
                 assert use_m and wd == pytest.approx(0.01), f"{n} not in muon"
             elif n.endswith("router.weight") or n in ("attnres_queries", "attnres_gates"):
                 assert (not use_m) and wd == pytest.approx(0.0), f"{n} not in adamw_no_decay"
-            elif "engram_embed" in n:
-                assert (not use_m) and wd == pytest.approx(0.01) and lr_g == pytest.approx(8.0e-4)
-
-        if toy_spec.uses_engram:
-            assert opt_meta["n_params_engram_adamw"] == brk_toy["P_engram_tables"] > 0
-            assert opt_meta["eff_engram_weight_decay"] == pytest.approx(0.01)
-            assert opt_meta["eff_engram_lr"] == pytest.approx(8.0e-4)
-        else:
-            assert opt_meta["n_params_engram_adamw"] == 0
 
         tier_targets = (
             ("2m", 2_000_000, "P_total", 0.02, False),
@@ -1003,8 +972,6 @@ def test_champion_fusion_exact_param_breakdown_all_tiers_and_optimizer_groups() 
                 assert 12 <= sp.n_layers <= 16
             if tier.endswith("_iso_active"):
                 assert brk["P_total"] > brk["P_active"] * 2
-                if sp.uses_engram:
-                    assert abs(brk["P_engram_tables"] - 0.10 * tgt_val) / float(tgt_val) <= 0.005
 
 
 def test_batched_sparse_top2_moe_matches_sparse_top2_moe_forward_backward_and_aux_loss() -> None:
@@ -1281,7 +1248,7 @@ def test_champion_fusion_training_loss_wsd_cooldown_and_summarizer_flow_none() -
         )
         fin_m = {
             "epoch": 24,
-            "delta_h_univ_cal": 1.24 if is_sota else (1.36 + 0.01 * idx),
+            "delta_h_global_cal": 1.24 if is_sota else (1.36 + 0.01 * idx),
             "Delta_cal": 0.002,
             "lr_contact_p_at_l": 0.11 if is_sota else (0.16 + 0.005 * idx),
             "lr_contact_auroc": 0.75 if is_sota else 0.83,

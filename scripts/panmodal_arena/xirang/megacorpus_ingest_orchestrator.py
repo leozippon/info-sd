@@ -708,17 +708,18 @@ def cmd_slice_esmatlas_db(args: argparse.Namespace) -> None:
 
 
 def _slice_db_prefix_name(tag_prefix: str, slice_name: str) -> str:
-    """The Foldseek DB prefix inside a slice tar `<tag>_slice_NNN.tar` or slice directory `<tag>_sNNN`."""
-    i = int(re.search(r"(\d{3})(?:\.tar)?$", slice_name).group(1))
-    return f"{tag_prefix}_s{i:03d}"
+    """The Foldseek DB prefix inside a slice tar `<tag>_slice_NN[N].tar` or slice directory `<tag>_sNNN` (the slice
+    number keeps its width: the AFDB Swiss-Prot and proteome slices have two digits)."""
+    digits = re.search(r"(\d{2,3})(?:\.tar)?$", slice_name).group(1)
+    return f"{tag_prefix}_s{digits}"
 
 
 def cmd_enqueue_foldseek_slices(args: argparse.Namespace) -> None:
     root, queue = args.megacorpus_root, Queue(args.megacorpus_root)
     stage = root / "_staging/pod_slices"
-    slices = sorted(stage.glob(f"{args.tag_prefix}_slice_[0-9][0-9][0-9].tar")) or sorted(
-        p for p in stage.glob(f"{args.tag_prefix}_s[0-9][0-9][0-9]") if p.is_dir()
-    )
+    slices = sorted(
+        [*stage.glob(f"{args.tag_prefix}_slice_[0-9][0-9].tar"), *stage.glob(f"{args.tag_prefix}_slice_[0-9][0-9][0-9].tar")]
+    ) or sorted(p for p in stage.glob(f"{args.tag_prefix}_s[0-9][0-9][0-9]") if p.is_dir())
     if not slices:
         raise RuntimeError(f"No slices for {args.tag_prefix} in {stage}")
     rank = itertools.count()
@@ -739,17 +740,19 @@ def cmd_enqueue_foldseek_slices(args: argparse.Namespace) -> None:
                 f.name for f in p.iterdir() if f.is_file() and f.name not in ("entry_quality.tsv", "slice.done"))
         else:
             payload["slice_rel"] = str(p.relative_to(root))
-        if args.quality == "per_entry_quality_tsv":
-            payload["quality_rel"] = str((p / "entry_quality.tsv").relative_to(root))
+        if args.quality == "per_entry_quality_tsv":  # one TSV for the source, else each slice directory's own
+            if args.quality_rel is None and not p.is_dir():
+                raise RuntimeError(f"{p.name} is a slice tar: per_entry_quality_tsv needs --quality-rel")
+            payload["quality_rel"] = args.quality_rel or str((p / "entry_quality.tsv").relative_to(root))
         elif args.quality == "afdb_cluster_rep_plddt":
             payload["quality_rel"] = args.quality_rel
+        tid = f"s3d_{prefix_name}{args.task_id_suffix}"
         if args.parts == 1:
-            queue.enqueue(f"s3d_{prefix_name}", payload, priority=args.priority + next(rank) * args.rank_priority)
+            queue.enqueue(tid, payload, priority=args.priority + next(rank) * args.rank_priority)
             continue
         for k in range(args.parts):  # entry stripes of one slice, so a slice spreads over several workers
             part = {**payload, "partition_idx": k, "num_partitions": args.parts}
-            queue.enqueue(f"s3d_{prefix_name}_p{k}of{args.parts}", part,
-                          priority=args.priority + next(rank) * args.rank_priority)
+            queue.enqueue(f"{tid}_p{k}of{args.parts}", part, priority=args.priority + next(rank) * args.rank_priority)
     log(f"{args.tag_prefix}: {len(slices)} slices x {args.parts} parts offered to the queue")
 
 
@@ -1333,6 +1336,8 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--priority", type=int, required=True)
     e.add_argument("--rank-priority", action="store_true",
                    help="Give the n-th task (slice-major) priority + n, so a family ranked the same way interleaves.")
+    e.add_argument("--task-id-suffix", default="",
+                   help="Appended to task ids, so a source re-ingested under a new quality source gets new tasks.")
     e.set_defaults(func=cmd_enqueue_foldseek_slices)
 
     d = sub.add_parser("enqueue-delta-screens")

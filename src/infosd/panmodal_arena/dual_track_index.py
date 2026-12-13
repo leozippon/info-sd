@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import string
 import tempfile
 from typing import Any, TypeVar
@@ -84,6 +85,11 @@ TRACK_B_BRANCH_MODES: tuple[str, str] = (
 )
 
 _INLINE_DROPPED_CAP: int = 4096
+# Sequence dedup sorts one radix bucket of (hash, shard, local index) rows at a time; buckets are made numerous enough
+# that none holds more than this many rows (about 0.3 GiB to sort), and a pass writes no more buckets to scratch than
+# take this share of its free space.
+_DEDUP_BUCKET_MAX_ROWS: int = 8_000_000
+_DEDUP_SCRATCH_SHARE: float = 0.5
 _HEX64_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
 
 # Shard reads in flight while an index is built. Each shard costs a dozen opens and reads, and on a network file system
@@ -117,6 +123,13 @@ def _ordered_map(fn: Callable[[_T], _R], items: Iterable[_T]) -> Iterator[_R]:
             for x in itertools.islice(it, 1):
                 window.append(pool.submit(fn, x))
             yield fut.result()
+
+
+def _scratch_array(n: int, dtype: Any) -> np.ndarray:
+    """A zero-filled array of `n` items paged from an unlinked file in local scratch (`TMPDIR`) rather than held in
+    memory: a corpus-wide per-item array of an index build stays out of its resident set. The file's space is freed
+    with the array."""
+    return np.memmap(tempfile.TemporaryFile(prefix="infosd_index_"), dtype=dtype, mode="w+", shape=(max(1, int(n)),))
 
 
 def _now_utc() -> str:
@@ -860,24 +873,32 @@ def _index_sequence_shards_stream(
         valid_specs.append((s_dir, origin_track, corpus_track, doc, m_sha))
 
     components = _sampling_components_by_tag([doc for _, _, _, doc, _ in valid_specs])
-    shield_masks: list[np.ndarray] = []
-    for _, _, _, doc, _ in valid_specs:
-        sm = np.zeros(int(doc["n_sequences"]), dtype=bool)
-        sm[np.asarray(list((shield_drops or {}).get(str(doc["shard_id"]), ())), dtype=np.int64)] = True
-        shield_masks.append(sm)
-    drop_masks: list[np.ndarray] = [sm.copy() for sm in shield_masks]
+    starts = np.cumsum([0, *(int(doc["n_sequences"]) for _, _, _, doc, _ in valid_specs)], dtype=np.int64)
+    # Per-sequence state, global in shard order, paged from scratch rather than resident (a byte per sequence):
+    # 0 active, 1 evicted by a shield (never a dedup survivor), 2 dropped as a later copy of an earlier sequence
+    state = _scratch_array(int(starts[-1]), np.uint8)
+    for k_idx, (_, _, _, doc, _) in enumerate(valid_specs):
+        shield_idx = np.asarray(list((shield_drops or {}).get(str(doc["shard_id"]), ())), dtype=np.int64)
+        if shield_idx.size and not (0 <= int(shield_idx.min()) and int(shield_idx.max()) < int(doc["n_sequences"])):
+            raise RuntimeError(f"Shield evictions of shard {doc['shard_id']!r} fall outside its sequences")
+        state[starts[k_idx] + shield_idx] = 1
     if deduplicate_sequences and valid_specs:
-        # First-occurrence deduplication in 64 radix buckets of the hash (peak RAM about one bucket). Each shard's
-        # hashes are read once and partitioned, in shard order, into per-bucket files in local scratch, so a bucket
-        # holds (hash, shard, local index) in exactly the order a scan of every shard per bucket would give.
+        # First-occurrence deduplication in radix buckets of the hash, each small enough to sort in memory. Each
+        # shard's hashes are partitioned, in shard order, into per-bucket files in local scratch, so a bucket holds
+        # (hash, shard, local index) in exactly the order a scan of every shard per bucket would give, and the first
+        # occurrence it keeps is the global first whatever the bucket count. Buckets are written a range at a time,
+        # one read of every shard's hashes per range, so that a range's files fit the scratch space.
+        part_dtype = np.dtype([("h", "<u8"), ("k", "<u4"), ("loc", "<u4")])
+        n_candidates = int(starts[-1]) - int(np.count_nonzero(state[: int(starts[-1])]))
         n_buckets = 64
+        while n_candidates > n_buckets * _DEDUP_BUCKET_MAX_ROWS:
+            n_buckets *= 2
         b_mask = np.uint64(n_buckets - 1)
         seed_arr = (
             np.asarray([int(x) & 0xFFFFFFFFFFFFFFFF for x in seen_seq_h64], dtype=np.uint64)
             if seen_seq_h64
             else np.empty(0, dtype=np.uint64)
         )
-        part_dtype = np.dtype([("h", "<u8"), ("k", "<u4"), ("loc", "<u4")])
 
         def read_h64(spec: tuple[Path, str, str, dict[str, Any], str]) -> np.ndarray:
             s_dir, _, _, doc, _ = spec
@@ -888,58 +909,68 @@ def _index_sequence_shards_stream(
             return h
 
         with tempfile.TemporaryDirectory(prefix="infosd_seq_dedup_") as scratch:
-            bucket_paths = [Path(scratch) / f"bucket_{b:02d}.bin" for b in range(n_buckets)]
-            handles = [bp.open("wb") for bp in bucket_paths]
-            try:
-                for k_idx, h in enumerate(_ordered_map(read_h64, valid_specs)):
-                    loc = np.flatnonzero(~shield_masks[k_idx])
-                    hb = h[loc]
-                    bucket = (hb & b_mask).astype(np.int64)
-                    order = np.argsort(bucket, kind="stable")  # ascending local index within each bucket
-                    rows = np.empty(loc.size, dtype=part_dtype)
-                    rows["h"], rows["k"], rows["loc"] = hb[order], k_idx, loc[order]
-                    ends = np.cumsum(np.bincount(bucket, minlength=n_buckets))
-                    for b_idx in range(n_buckets):
-                        start = int(ends[b_idx - 1]) if b_idx else 0
-                        if int(ends[b_idx]) > start:
-                            rows[start : int(ends[b_idx])].tofile(handles[b_idx])
-            finally:
-                for fh in handles:
-                    fh.close()
-            for b_idx, bp in enumerate(bucket_paths):
-                rows = np.fromfile(bp, dtype=part_dtype)
-                bp.unlink()
-                if rows.size == 0:
-                    continue
-                s_sub = seed_arr[(seed_arr & b_mask) == np.uint64(b_idx)]
-                cat_h = np.concatenate([s_sub, rows["h"]]) if s_sub.size else rows["h"]
-                _, first_idx = np.unique(cat_h, return_index=True)
-                drop_b = np.ones(cat_h.size, dtype=bool)
-                drop_b[first_idx] = False
-                sub_drop = drop_b[s_sub.size :]
-                ks, locs = rows["k"][sub_drop].astype(np.int64), rows["loc"][sub_drop].astype(np.int64)
-                by_k = np.argsort(ks, kind="stable")
-                ks, locs = ks[by_k], locs[by_k]
-                cuts = np.flatnonzero(np.diff(ks)) + 1
-                for k_part, loc_part in zip(np.split(ks, cuts), np.split(locs, cuts)):
-                    if k_part.size:
-                        drop_masks[int(k_part[0])][loc_part] = True
+            room = _DEDUP_SCRATCH_SHARE * shutil.disk_usage(scratch).free
+            per_pass = n_buckets
+            while per_pass > 1 and n_candidates * part_dtype.itemsize * per_pass > room * n_buckets:
+                per_pass //= 2
+            if n_candidates * part_dtype.itemsize * per_pass > room * n_buckets:
+                raise RuntimeError(
+                    f"Sequence dedup needs {n_candidates * part_dtype.itemsize / n_buckets / 2**30:.1f} GiB of scratch "
+                    f"for one bucket, more than {room / 2**30:.1f} GiB ({_DEDUP_SCRATCH_SHARE:.0%} of the free space "
+                    f"of {scratch})"
+                )
+            for b0 in range(0, n_buckets, per_pass):
+                bucket_paths = [Path(scratch) / f"bucket_{b:04d}.bin" for b in range(b0, b0 + per_pass)]
+                handles = [bp.open("wb") for bp in bucket_paths]
+                try:
+                    for k_idx, h in enumerate(_ordered_map(read_h64, valid_specs)):
+                        loc = np.flatnonzero(state[starts[k_idx] : starts[k_idx + 1]] != 1)
+                        hb = h[loc]
+                        bucket = (hb & b_mask).astype(np.int64) - b0
+                        in_pass = (bucket >= 0) & (bucket < per_pass)
+                        hb, loc, bucket = hb[in_pass], loc[in_pass], bucket[in_pass]
+                        order = np.argsort(bucket, kind="stable")  # ascending local index within each bucket
+                        rows = np.empty(loc.size, dtype=part_dtype)
+                        rows["h"], rows["k"], rows["loc"] = hb[order], k_idx, loc[order]
+                        ends = np.cumsum(np.bincount(bucket, minlength=per_pass))
+                        for j in range(per_pass):
+                            start = int(ends[j - 1]) if j else 0
+                            if int(ends[j]) > start:
+                                rows[start : int(ends[j])].tofile(handles[j])
+                finally:
+                    for fh in handles:
+                        fh.close()
+                for b_idx, bp in enumerate(bucket_paths, start=b0):
+                    rows = np.fromfile(bp, dtype=part_dtype)
+                    bp.unlink()
+                    if rows.size == 0:
+                        continue
+                    s_sub = seed_arr[(seed_arr & b_mask) == np.uint64(b_idx)]
+                    cat_h = np.concatenate([s_sub, rows["h"]]) if s_sub.size else rows["h"]
+                    _, first_idx = np.unique(cat_h, return_index=True)
+                    drop_b = np.ones(cat_h.size, dtype=bool)
+                    drop_b[first_idx] = False
+                    sub_drop = drop_b[s_sub.size :]
+                    state[np.sort(starts[rows["k"][sub_drop].astype(np.int64)] + rows["loc"][sub_drop])] = 2
 
     entries: list[dict[str, Any]] = []
     sample_offsets: list[int] = [0]
     token_offsets: list[int] = [0]
     cluster_uniques: dict[str, dict[str, list[np.ndarray]]] = {}  # kind -> source tag -> per-shard distinct ids
 
-    def read_active(k_idx: int) -> tuple[int, dict[str, Any] | None, np.ndarray | None]:
-        # per shard: active tokens, the dropped-index record (its sidecar written here when large) and the distinct
-        # source clusters of active sequences; counters and offsets are kept in shard order by the caller
+    def read_active(k_idx: int) -> tuple[int, int, int, dict[str, Any] | None, np.ndarray | None]:
+        # per shard: shield-evicted and all dropped counts, active tokens, the dropped-index record (its sidecar written
+        # here when large) and the distinct source clusters of active sequences; counters and offsets are kept in
+        # shard order by the caller
         s_dir, _, _, doc, _ = valid_specs[k_idx]
-        d_mask = drop_masks[k_idx]
+        st = np.array(state[starts[k_idx] : starts[k_idx + 1]])
+        d_mask = st != 0
         n_raw = int(doc["n_sequences"])
         files_map = doc["files"]
         dropped = np.flatnonzero(d_mask)
+        n_shield = int(np.count_nonzero(st == 1))
         if dropped.size >= n_raw:
-            return 0, None, None
+            return n_shield, int(dropped.size), 0, None, None
         active_tokens = int(doc["total_tokens"])
         if dropped.size:
             offs = np.memmap(s_dir / str(files_map["offsets"]["file"]), dtype=np.int64, mode="r", shape=(n_raw + 1,))
@@ -954,20 +985,17 @@ def _index_sequence_shards_stream(
         if doc.get("source_cluster_kind") is not None:
             sc = np.memmap(s_dir / str(files_map["source_cluster_ids"]["file"]), dtype=np.uint64, mode="r", shape=(n_raw,))
             uniq = np.unique(sc[~d_mask])
-        return active_tokens, drop_meta, uniq
+        return n_shield, int(dropped.size), active_tokens, drop_meta, uniq
 
-    for (s_dir, origin_track, corpus_track, doc, m_sha), d_mask, s_mask, (active_tokens, drop_meta, uniq) in zip(
-        valid_specs, drop_masks, shield_masks, _ordered_map(read_active, range(len(valid_specs)))
+    for (s_dir, origin_track, corpus_track, doc, m_sha), (n_shield, n_dropped, active_tokens, drop_meta, uniq) in zip(
+        valid_specs, _ordered_map(read_active, range(len(valid_specs)))
     ):
         shard_id = str(doc["shard_id"])
         n_raw = int(doc["n_sequences"])
         tok_raw = int(doc["total_tokens"])
+        n_dedup = n_dropped - n_shield
 
-        dropped = [int(i) for i in np.flatnonzero(d_mask).tolist()]
-        n_shield = int(s_mask.sum())
-        n_dedup = len(dropped) - n_shield
-
-        n_active = n_raw - len(dropped)
+        n_active = n_raw - n_dropped
         dedup_log["n_duplicate_sequences_dropped"] += n_dedup
         dedup_log["n_shield_delta_sequences_dropped"] = dedup_log.get("n_shield_delta_sequences_dropped", 0) + n_shield
         if n_active <= 0:
@@ -1158,7 +1186,9 @@ class StructureConfidenceTable:
         if not tags:
             raise ValueError("a confidence table needs the source tags whose chains it covers")
         sha = rows["seq_sha256"]
-        key64 = np.ascontiguousarray(sha[:, :8]).view(">u8").ravel()
+        # the big-endian prefix as native uint64 (same values, same order): `np.searchsorted` copies a byte-swapped
+        # array whole on every call, which in every reading thread at once cost a table-sized copy per lookup
+        key64 = np.ascontiguousarray(sha[:, :8]).view(">u8").ravel().astype(np.uint64)
         if key64.size > 1 and not bool(np.all(key64[1:] >= key64[:-1])):
             raise RuntimeError(f"Confidence table {tp.name} is not sorted by sequence hash")
         provenance = {
@@ -1177,7 +1207,7 @@ class StructureConfidenceTable:
     def lookup(self, queries: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Kind code (-1: absent) and pLDDT (NaN: absent) for each (N, 32) sequence hash."""
         q = np.ascontiguousarray(queries, dtype=np.uint8)
-        q64 = np.ascontiguousarray(q[:, :8]).view(">u8").ravel()
+        q64 = np.ascontiguousarray(q[:, :8]).view(">u8").ravel().astype(np.uint64)
         lo = np.searchsorted(self.key64, q64, side="left")
         hi = np.searchsorted(self.key64, q64, side="right")
         hit = np.full(q.shape[0], -1, dtype=np.int64)
@@ -1286,15 +1316,18 @@ def _struct3d_duplicate_mask(
 ) -> np.ndarray:
     """Mark every candidate chain whose sequence hash an earlier candidate (lower global index) already has.
 
-    `keys` holds the first 8 bytes of each chain's 32-byte hash, global over shards in index order. First occurrences
-    are found per 64-way radix bucket of the key (peak memory a few bytes per chain), and every key match is confirmed on
+    `keys` holds the first 8 bytes of each chain's 32-byte hash, global over shards in index order (it may be paged from
+    scratch). First occurrences are found per 64-way radix bucket of the key (resident memory about 4 bytes per chain
+    besides the buckets), and every key match is confirmed on
     the full 32 bytes, read back from the shards (`sha_paths`, chain `g` lives in shard `searchsorted(shard_starts, g)`);
     two distinct hashes sharing a key would make 8 bytes too few, which raises rather than dropping a distinct chain.
     """
     dup = np.zeros(keys.size, dtype=bool)
     first_of = np.empty(0, dtype=np.int64)
     dup_idx = np.empty(0, dtype=np.int64)
-    low = keys & np.uint64(63)
+    low = np.empty(keys.size, dtype=np.uint8)
+    for c0 in range(0, keys.size, 1 << 24):
+        low[c0 : c0 + (1 << 24)] = keys[c0 : c0 + (1 << 24)] & np.uint64(63)
     for b in range(64):
         idx = np.flatnonzero(candidate & (low == np.uint64(b)))
         if idx.size < 2:
@@ -1340,13 +1373,13 @@ def _index_struct3d_shards_stream(
 
     Chains a shield or the confidence filter drops never act as dedup survivors; among the rest, the first chain in
     shard order with a given sequence hash is kept (`_struct3d_duplicate_mask`). Per-chain state is held in flat arrays
-    (about 12 bytes per chain), so tens of millions of chains index within a few GiB."""
+    of a few bytes per chain, the 8-byte dedup keys paged from local scratch, so 10^8 chains index within a few GiB."""
     conf_filter = confidence_filter or _structure_confidence_filter(None, None)
     pseudo_ids = struct3d_pseudo_family_ids()
     shards: list[tuple[Path, str, str, dict[str, Any], str, str, int]] = []  # spec, structure kind, first chain
     pre_parts: list[np.ndarray] = []  # per chain: 0 candidate, 1 shield drop, 2 confidence drop
     null_parts: list[np.ndarray] = []
-    key_parts: list[np.ndarray] = []
+    key_file = tempfile.TemporaryFile(prefix="infosd_index_")  # dedup keys in chain order, unlinked scratch
     sha_paths: list[Path] = []
     n_chains = 0
 
@@ -1428,7 +1461,7 @@ def _index_struct3d_shards_stream(
                 tag_counts = confidence_counts.setdefault(str(doc.get("source_tag", "")), _new_confidence_counts())
                 _add_confidence_counts(tag_counts, conf_counts)
         if deduplicate_struct3d:
-            key_parts.append(np.ascontiguousarray(sha_mat[:, :8]).view(">u8").ravel().astype(np.uint64))
+            key_file.write(np.ascontiguousarray(sha_mat[:, :8]).view(">u8").ravel().astype(np.uint64).tobytes())
         shards.append((s_dir, origin_track, corpus_track, doc, m_sha, kind, n_chains))
         pre_parts.append(pre)
         null_parts.append(conf_null)
@@ -1440,14 +1473,15 @@ def _index_struct3d_shards_stream(
     null_all = np.concatenate(null_parts) if null_parts else np.empty(0, dtype=bool)
     del null_parts
     if deduplicate_struct3d and shards:
-        keys = np.concatenate(key_parts)
-        del key_parts
+        key_file.flush()
+        keys = np.memmap(key_file, dtype=np.uint64, mode="r", shape=(n_chains,))
         dup_all = _struct3d_duplicate_mask(
             keys, pre_all == 0, np.asarray([s[6] for s in shards], dtype=np.int64), sha_paths
         )
         del keys
     else:
         dup_all = np.zeros(n_chains, dtype=bool)
+    key_file.close()
 
     def read_active(
         shard: tuple[Path, str, str, dict[str, Any], str, str, int],
@@ -1757,6 +1791,36 @@ def _record_excluded_shard(excluded: dict[str, dict[str, dict[str, int]]], modal
     rec["n_tokens"] += int(doc.get(t_key, 0))
 
 
+# The manifest fields an index build reads once a shard is validated and its shields applied (and, of each file
+# entry, its name, size and digest). The rest, the shield provenance above all, is released: it is about half of a
+# parsed manifest, and a build holds every selected shard's manifest until its index is assembled.
+_INDEXED_MANIFEST_FIELDS: tuple[str, ...] = (
+    "schema",
+    "shard_id",
+    "source_tag",
+    "n_sequences",
+    "n_dark_sequences",
+    "total_tokens",
+    "source_cluster_kind",
+    "n_chains",
+    "total_residues",
+    "structure_kind",
+    "mean_plddt_avg",
+    "is_ca_reconstructed",
+    "n_ca_reconstructed_chains",
+)
+_INDEXED_FILE_FIELDS: tuple[str, ...] = ("file", "size_bytes", "sha256")
+
+
+def _indexed_manifest_fields(doc: Mapping[str, Any]) -> dict[str, Any]:
+    """The part of a validated shard manifest an index build reads; a field the manifest lacks stays absent."""
+    out = {k: doc[k] for k in _INDEXED_MANIFEST_FIELDS if k in doc}
+    out["files"] = {
+        str(name): {k: f[k] for k in _INDEXED_FILE_FIELDS if k in f} for name, f in dict(doc["files"]).items()
+    }
+    return out
+
+
 def _collect_shard_specs(
     shard_dirs: Sequence[Path],
     *,
@@ -1800,7 +1864,7 @@ def _collect_shard_specs(
                 certify_layer1_only=certify_layer1_only,
                 cert=shard_cert,
             )
-        return peek, (doc, m_sha, drops, shard_cert)
+        return peek, (_indexed_manifest_fields(doc), m_sha, drops, shard_cert)
 
     out: list[tuple[Path, dict[str, Any], str]] = []
     for d, (peek, read) in zip(shard_dirs, _ordered_map(read_one, shard_dirs)):
@@ -1948,6 +2012,7 @@ def build_track_a_zero_leakage_index(
         confidence_table=conf_table,
         confidence_counts=conf_counts_by_tag,
     )
+    del seq_specs, s3d_specs, raw_3d  # every selected shard's manifest, no longer read
     if conf_table is not None:
         conf_filter["confidence_table_gate"] = _confidence_table_gate(
             conf_table,
@@ -2110,6 +2175,7 @@ def build_track_b_open_comparable_index(
         confidence_counts=conf_counts_by_tag,
     )
 
+    del seq_specs, s3d_specs  # every selected shard's manifest, no longer read
     if require_nonempty and not seq_entries and not s3d_entries:
         raise RuntimeError(f"Track B index at {root} contains 0 sequence shards and 0 struct3d shards")
 

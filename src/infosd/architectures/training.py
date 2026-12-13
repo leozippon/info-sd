@@ -15,14 +15,14 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from ..memory_capacity.data import generate_iid_aa_dataset
-from ..memory_capacity.optimizers import (
+from ..core.optimizers import (
     DEFAULT_MUON_LR,
     DEFAULT_MUON_MOMENTUM,
     DEFAULT_MUON_NS_STEPS,
     MuonWithAdamW,
     set_optimizer_lr,
 )
+from ..synthetic_pool.dataset import generate_iid_aa_dataset
 from ..supply_demand.corpus import NaturalBundle, sha256_file
 from ..supply_demand.objectives import (
     PackedSequenceStore,
@@ -69,7 +69,6 @@ def is_excluded_from_muon_arch(param_name: str, param: torch.Tensor) -> bool:
     excluded_substrings = (
         "tok_emb",
         "lm_head",
-        "engram_embed",
         "embed",
         "w_router",
         "router",
@@ -87,17 +86,14 @@ def build_architecture_optimizer(
     optimizer_name: str = "muon",
     peak_lr: float,
     weight_decay: float = 0.01,
-    engram_weight_decay: float = 0.0,
     device: torch.device,
     muon_lr: float = DEFAULT_MUON_LR,
     muon_lr_scale: float | None = None,
 ) -> tuple[torch.optim.Optimizer, dict[str, int]]:
-    """Build hybrid `Muon + AdamW` or `AdamW` optimizer with strict sparse Engram separation.
+    """Build hybrid `Muon + AdamW` or `AdamW` optimizer.
 
-    - Dense 2D hidden matrices (attention QKV/O/Gate, SwiGLU FFN, MoE expert SwiGLU, Engram dense
-      value/gate projections): ``Muon`` (Newton-Schulz 5) when ``optimizer_name == 'muon'``.
-    - Sparse ``Engram`` lookup tables (``engram_embed_tables``): ``AdamW`` with ``engram_weight_decay``
-      (default ``0.0`` so unqueried hash buckets never decay).
+    - Dense 2D hidden matrices (attention QKV/O/Gate, SwiGLU FFN, MoE expert SwiGLU): ``Muon``
+      (Newton-Schulz 5) when ``optimizer_name == 'muon'``.
     - Token/readout embeddings (``tok_emb``, ``lm_head``): ``AdamW`` with ``weight_decay``.
     - 1D norms/gains, ``mHC`` Birkhoff logits, ``Looped`` step weights/gates, ``Value Residual``
       mixing weights, and ``MoE`` router weights: ``AdamW`` with ``weight_decay = 0.0``.
@@ -106,7 +102,6 @@ def build_architecture_optimizer(
     if opt_key not in OPTIMIZERS:
         raise ValueError(f"Unsupported optimizer {optimizer_name!r}; expected {OPTIMIZERS}")
 
-    engram_params: list[nn.Parameter] = []
     muon_params: list[nn.Parameter] = []
     adamw_decay_params: list[nn.Parameter] = []
     adamw_no_decay_params: list[nn.Parameter] = []
@@ -115,9 +110,7 @@ def build_architecture_optimizer(
         if not param.requires_grad:
             continue
         lname = name.lower()
-        if "engram_embed" in lname:
-            engram_params.append(param)
-        elif opt_key == "muon" and not is_excluded_from_muon_arch(name, param):
+        if opt_key == "muon" and not is_excluded_from_muon_arch(name, param):
             muon_params.append(param)
         elif param.ndim >= 2 and not any(
             tok in lname
@@ -129,7 +122,6 @@ def build_architecture_optimizer(
 
     split_summary = {
         "n_params_muon": int(sum(p.numel() for p in muon_params)),
-        "n_params_adamw_engram": int(sum(p.numel() for p in engram_params)),
         "n_params_adamw_decay": int(sum(p.numel() for p in adamw_decay_params)),
         "n_params_adamw_no_decay": int(sum(p.numel() for p in adamw_no_decay_params)),
     }
@@ -139,10 +131,6 @@ def build_architecture_optimizer(
         if adamw_decay_params:
             groups.append(
                 {"params": adamw_decay_params, "weight_decay": float(weight_decay), "peak_lr": float(peak_lr)}
-            )
-        if engram_params:
-            groups.append(
-                {"params": engram_params, "weight_decay": float(engram_weight_decay), "peak_lr": float(peak_lr)}
             )
         if adamw_no_decay_params:
             groups.append(
@@ -176,16 +164,6 @@ def build_architecture_optimizer(
                 "nesterov": True,
                 "ns_steps": DEFAULT_MUON_NS_STEPS,
                 "weight_decay": float(weight_decay),
-            }
-        )
-    if engram_params:
-        groups.append(
-            {
-                "params": engram_params,
-                "use_muon": False,
-                "lr": float(peak_lr),
-                "peak_lr": float(peak_lr),
-                "weight_decay": float(engram_weight_decay),
             }
         )
     if adamw_decay_params:
@@ -367,7 +345,6 @@ def execute_architecture_run(
         optimizer_name=run_spec.optimizer,
         peak_lr=peak_lr,
         weight_decay=run_spec.weight_decay,
-        engram_weight_decay=run_spec.architecture.engram.weight_decay,
         device=ctx.device,
         muon_lr=run_spec.muon_lr,
         muon_lr_scale=run_spec.muon_lr_scale,

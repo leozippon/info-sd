@@ -380,13 +380,18 @@ def extract_uniprot_accession(header_id: str) -> str:
 
 
 def normalize_family_id(raw_fam: str) -> str:
-    """Normalize family identifier into `CATH:<h>`, `PF:<pf>`, `IPR:<ipr>`, `OMG:<grp>`, or `""`."""
+    """Normalize family identifier into `CATH:<h>`, `PF:<pf>`, `IPR:<ipr>`, or `""` (unclustered).
+
+    Metagenomic assembly-bucket pseudo-families (`OMG:...`) are explicitly rejected.
+    """
     val = str(raw_fam or "").strip()
-    if not val or val.startswith("DARK"):
+    if not val or val.startswith(("DARK", "UNCLUSTERED")):
         return ""
+    if val.startswith("OMG:"):
+        raise ValueError(f"OMG assembly-bucket pseudo-family labels are forbidden: {val!r}")
     if CATH_H_RE.match(val):
         return f"CATH:{val}"
-    if val.startswith(("CATH:", "PF:", "IPR:", "OMG:", "STRUCT3D:", "AF3D:")):
+    if val.startswith(("CATH:", "PF:", "IPR:", "STRUCT3D:", "AF3D:")):
         return val
     if re.match(r"^PF\d{5,}$", val):
         return f"PF:{val}"
@@ -1115,7 +1120,7 @@ def iter_foldseek_flat_db(
     kept with a null (NaN) confidence and counted in `n_confidence_null_kept`, so an index can apply or waive a
     threshold later. Experimental structures (`experimental_structures`) have no confidence and carry NaN.
     """
-    from ..multimodal.data import encode_3di_sequence
+    from ..core.fold_geometry import encode_3di_sequence
 
     if not experimental_structures and plddt_by_entry is None:
         raise ValueError(f"Predicted Foldseek source {source_kind!r} requires a per-entry pLDDT map")
@@ -1669,7 +1674,7 @@ def _align_foldseek_3di_tokens(
     valid_indices: list[int],
     fs_3di: str | None,
 ) -> np.ndarray:
-    from ..multimodal.data import discretize_local_3di_fallback, encode_3di_sequence
+    from ..core.fold_geometry import discretize_local_3di_fallback, encode_3di_sequence
 
     if fs_3di is not None and len(fs_3di) == seq_len:
         return encode_3di_sequence(fs_3di)

@@ -39,7 +39,7 @@ from scripts.panmodal_arena.build_panmodal_zero_leakage_corpus import (  # noqa:
     scan_afdb_source,
     stream_protein2ipr_layer1_index,
 )
-from src.infosd.multimodal.data import ensure_foldseek_binary  # noqa: E402
+from src.infosd.core.fold_geometry import ensure_foldseek_binary  # noqa: E402
 from src.infosd.supply_demand.corpus import (  # noqa: E402
     BUNDLE_SCHEMA,
     AnnotatedSequence,

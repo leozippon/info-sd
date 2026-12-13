@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -1457,6 +1458,14 @@ def test_family_ids_that_are_not_layer1_families_read_as_absent(tmp_path: Path) 
     with pytest.raises(ValueError, match="rebuild the index"):
         IndexedPanModalDataset(DualTrackCorpusIndex(doc, megacorpus_root=root, index_sha256="f" * 64))
 
+    from src.infosd.panmodal_arena.megacorpus import normalize_family_id
+
+    assert normalize_family_id("UNCLUSTERED") == ""
+    assert normalize_family_id("DARK:123") == ""
+    assert normalize_family_id("CATH:1.10.10.10") == "CATH:1.10.10.10"
+    with pytest.raises(ValueError, match="OMG"):
+        normalize_family_id("OMG:sample_001")
+
 
 def _staging_corpus(tmp_path: Path) -> tuple[Path, dict, list[str]]:
     """Three sequence sources (annotated, dark, source-clustered; one cross-shard duplicate) and two 3D shards."""
@@ -1646,13 +1655,14 @@ def test_a_binary_hash_record_spares_rehashing_only_under_the_same_code(
 
 
 def test_parallel_shard_reads_build_the_same_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read threads and dedup scratch passes change nothing in the index; too little scratch fails the build."""
     from src.infosd.panmodal_arena import dual_track_index as dti
 
     root, _, _ = _staging_corpus(tmp_path)
     monkeypatch.setattr(dti, "_INLINE_DROPPED_CAP", 0)  # every dropped set goes to a sidecar file
 
-    def build(threads: int) -> tuple[str, dict[str, bytes]]:
-        out = tmp_path / f"threads{threads}"
+    def build(threads: int, label: str = "") -> tuple[str, dict[str, bytes]]:
+        out = tmp_path / f"threads{threads}{label}"
         dti.set_shard_read_threads(threads)
         try:
             docs = [
@@ -1667,3 +1677,9 @@ def test_parallel_shard_reads_build_the_same_index(tmp_path: Path, monkeypatch: 
 
     serial, parallel = build(1), build(4)
     assert serial[1] and parallel == serial
+    # scratch for a few of the 64 dedup buckets at a time (16 bytes a row, 6 rows): written over several passes
+    monkeypatch.setattr(dti.shutil, "disk_usage", lambda _p: SimpleNamespace(free=32))
+    assert build(4, "_passes") == serial
+    monkeypatch.setattr(dti.shutil, "disk_usage", lambda _p: SimpleNamespace(free=0))
+    with pytest.raises(RuntimeError, match="Sequence dedup needs"):
+        dti.build_track_a_zero_leakage_index(root, output_path=tmp_path / "no_scratch" / "a.json")

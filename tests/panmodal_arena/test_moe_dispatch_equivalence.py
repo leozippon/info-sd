@@ -68,7 +68,7 @@ def _loss_and_grads(model: PanModalArenaModel, batch: dict, precision: str) -> t
 def test_unpadded_moe_dispatch_matches_padded_bmm_forward_and_gradients(
     device: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if device == "cuda" and not torch.cuda.is_available():
+    if device == "cuda" and not (torch.cuda.is_available() and torch.cuda.device_count() > 0):
         pytest.skip("CUDA bf16 path needs a GPU")
     dev = torch.device(device)
     precision = "bf16" if device == "cuda" else "fp32"

@@ -1524,3 +1524,31 @@ def test_worker_ack_to_an_unreachable_hub_returns_instead_of_killing_the_worker(
         port = s.getsockname()[1]  # closed again before use: nothing listens there
     lease = LeasedTask(Hub(f"http://127.0.0.1:{port}", "token"), "w0", {"task_id": "t1", "lease_token": "x"}, 1.0)
     assert lease.ack(False, "subprocess failed") == 0
+
+
+def test_afdb_entry_quality_is_the_mean_c_alpha_b_factor_of_first_fragments(tmp_path: Path) -> None:
+    from scripts.panmodal_arena.xirang.write_afdb_entry_quality_tsv import tar_entry_plddt
+
+    def atom(name: str, b: float) -> str:
+        return f"ATOM      1 {name:<4} ALA A   1      0.000   0.000   0.000  1.00{b:6.2f}           C"
+
+    models = {
+        "AF-P00001-F1-model_v6.pdb.gz": [atom(" N", 10.0), atom(" CA", 90.0), atom(" CB", 10.0), atom(" CA", 70.0)],
+        "AF-P00001-F2-model_v6.pdb.gz": [atom(" CA", 5.0)],  # a later fragment of the same accession: not written
+        "AF-P00001-F1-model_v6.cif.gz": [atom(" CA", 5.0)],  # mmCIF twin: not read
+    }
+
+    def write_tar(path: Path, members: dict[str, list[str]]) -> str:
+        with tarfile.open(path, "w") as tf:
+            for name, lines in members.items():
+                data = gzip.compress(("\n".join(lines) + "\nEND\n").encode())
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+        return str(path)
+
+    assert tar_entry_plddt(write_tar(tmp_path / "ok.tar", models)) == {"AF-P00001-F1-model_v6": 80.0}
+    with pytest.raises(RuntimeError, match="no C-alpha atom"):
+        tar_entry_plddt(write_tar(tmp_path / "no_ca.tar", {"AF-P00002-F1-model_v6.pdb.gz": [atom(" N", 50.0)]}))
+    with pytest.raises(RuntimeError, match="holds no first-fragment PDB model"):
+        tar_entry_plddt(write_tar(tmp_path / "empty.tar", {"AF-P00003-F2-model_v6.pdb.gz": [atom(" CA", 50.0)]}))

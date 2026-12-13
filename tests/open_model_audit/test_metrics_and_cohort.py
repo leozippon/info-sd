@@ -92,9 +92,9 @@ def test_three_tier_conservation_eq3a_exact():
         h_unseen_fold_cal=3.20,
     )
     assert res["conservation_abs_error"] < 1e-12
-    assert res["delta_h_univ"] == pytest.approx(H0_BITS - 3.45, abs=1e-12)
-    assert res["delta_h_spec"] == pytest.approx(3.45 - 2.10, abs=1e-12)
-    assert res["delta_h_res"] == pytest.approx(2.10 - 1.20, abs=1e-12)
+    assert res["delta_h_global"] == pytest.approx(H0_BITS - 3.45, abs=1e-12)
+    assert res["delta_h_cluster"] == pytest.approx(3.45 - 2.10, abs=1e-12)
+    assert res["delta_h_instance"] == pytest.approx(2.10 - 1.20, abs=1e-12)
     assert res["calibrated"]["delta_cal_unseen_fold"] == pytest.approx(0.25, abs=1e-12)
 
 

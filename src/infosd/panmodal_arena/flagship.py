@@ -44,9 +44,8 @@ import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from ..core.io import write_json_with_sha256
-from ..core.notation import stamp_infosd_primary_keys
 from ..distributed_eval import all_reduce_sum_f64
-from ..memory_capacity.optimizers import set_optimizer_lr
+from ..core.optimizers import set_optimizer_lr
 from ..provenance import (
     collect_runtime_provenance,
     extract_recorded_config_sha256,
@@ -440,12 +439,7 @@ class FlagshipConfig:
                 )
             object.__setattr__(self, "epoch_plan", json.loads(json.dumps(self.epoch_plan)))
         if float(self.engram_weight_decay) < 0.0:
-            default_ewd = (
-                0.01
-                if (self.model_spec.is_champion_fusion_isd_candidate and self.model_spec.uses_engram)
-                else 0.0
-            )
-            object.__setattr__(self, "engram_weight_decay", default_ewd)
+            object.__setattr__(self, "engram_weight_decay", 0.0)
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -2244,7 +2238,7 @@ def execute_flagship_run(
                 or ms_ckpt_name is not None
             )
             if nat_bundle is not None and is_eval_step:
-                ms_rec = stamp_infosd_primary_keys(evaluate_natural_panmodal_milestone(
+                ms_rec = evaluate_natural_panmodal_milestone(
                     raw_model,
                     nat_bundle,
                     arm_id=config.eval_arm_id,
@@ -2253,7 +2247,7 @@ def execute_flagship_run(
                     precision=config.precision,
                     train_homolog_bank=eval_homolog_bank,
                     eval_seed=config.seed,
-                ))
+                )
                 cur_c_eval = _current_cursor()
                 realized_ep = _realized_epochs()
                 realized_seq_ep = (
@@ -2268,8 +2262,8 @@ def execute_flagship_run(
                 slope_tokens_per_epoch: float | None = None
                 if len(window) >= int(config.online_slope_window):
                     xs = [float(m["realized_effective_epochs"]) for m in window]
-                    slope_shared = least_squares_slope(xs, [float(m["delta_h_shared_cal"]) for m in window])
-                    slope_family = least_squares_slope(xs, [float(m["delta_h_family"]) for m in window])
+                    slope_shared = least_squares_slope(xs, [float(m["delta_h_global_cal"]) for m in window])
+                    slope_family = least_squares_slope(xs, [float(m["delta_h_cluster"]) for m in window])
                     # Realized tokens per epoch over the fit window, which converts the slopes to bits/res per token
                     slope_tokens_per_epoch = float(
                         int(realized_tokens_seen) - int(window[0]["realized_tokens_seen"])
@@ -2298,10 +2292,10 @@ def execute_flagship_run(
                         "consumed_tokens": int(cur_c_eval.consumed_tokens),
                         "realized_effective_epochs": realized_ep,
                         "realized_sequence_epochs_equiv": realized_seq_ep,
-                        "d_delta_h_shared_cal_dE": None if slope_shared is None else slope_shared[0],
-                        "d_delta_h_shared_cal_dE_se": None if slope_shared is None else slope_shared[1],
-                        "d_delta_h_family_dE": None if slope_family is None else slope_family[0],
-                        "d_delta_h_family_dE_se": None if slope_family is None else slope_family[1],
+                        "d_delta_h_global_cal_dE": None if slope_shared is None else slope_shared[0],
+                        "d_delta_h_global_cal_dE_se": None if slope_shared is None else slope_shared[1],
+                        "d_delta_h_cluster_dE": None if slope_family is None else slope_family[0],
+                        "d_delta_h_cluster_dE_se": None if slope_family is None else slope_family[1],
                         "slope_realized_tokens_per_epoch": slope_tokens_per_epoch,
                         "online_slope_hit": bool(slope_hit),
                         "online_slope_consecutive_hits": int(online_slope_consecutive_hits),

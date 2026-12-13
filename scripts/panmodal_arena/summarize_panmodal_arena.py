@@ -3,7 +3,7 @@
 
 Emits strictly separated, transparent per-track / per-endpoint summaries (zero composite sum scores,
 zero missing-metric zero-imputation, and strict `3,600`-epoch `sat3600` pure-random `c_inf` calibration):
-  1. Track A — Pure-Sequence Universal Understanding (`delta_h_univ_cal`, `Delta_cal`, `c_inf_per_p_total`,
+  1. Track A — Pure-Sequence Universal Understanding (`delta_h_global_cal`, `Delta_cal`, `c_inf_per_p_total`,
      `W_window`, `sat3600_missing`).
   2. Track B — Pure-Sequence (`B_ext = 0`) Geometric Probes (`lr_contact_p_at_l`, `lr_contact_auroc`,
      `final_burial_r2`, `peak_burial_r2`, `erasure_drop`).
@@ -18,7 +18,7 @@ import argparse
 from collections import defaultdict
 from collections.abc import Mapping
 from datetime import datetime, timezone
-import json as _raw_json
+import json
 import math
 from pathlib import Path
 import sys
@@ -30,21 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infosd.core.notation import normalize_infosd_record  # noqa: E402
-class _InfoSDJsonLoader:
-    @staticmethod
-    def loads(s, *a, **kw):
-        return normalize_infosd_record(_raw_json.loads(s, *a, **kw))
-    @staticmethod
-    def load(fp, *a, **kw):
-        return normalize_infosd_record(_raw_json.load(fp, *a, **kw))
-    @staticmethod
-    def dumps(obj, *a, **kw):
-        return _raw_json.dumps(obj, *a, **kw)
-    @staticmethod
-    def dump(obj, fp, *a, **kw):
-        return _raw_json.dump(obj, fp, *a, **kw)
-json = _InfoSDJsonLoader()
+# Standard json module used directly for canonical receipts.
 from src.infosd.core.io import assert_no_forbidden_infra_strings, write_json_with_sha256  # noqa: E402
 from src.infosd.panmodal_arena.evaluation import extract_e_gen_and_window, fit_hill_saturation_curve  # noqa: E402
 from src.infosd.panmodal_arena.spec import (  # noqa: E402
@@ -56,7 +42,6 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
     SOTA_GATEKEEPER_FAMILIES,
 )
 from src.infosd.provenance import collect_runtime_provenance  # noqa: E402
-from src.infosd.pure_sequence_flagship.calibration import fit_superfamily_demand_and_extrapolate  # noqa: E402
 from src.infosd.supply_demand.corpus import sha256_file  # noqa: E402
 
 # ISD candidates retired from the arena: their models are no longer constructible, but their sealed receipts are
@@ -284,7 +269,7 @@ def summarize_arena_receipts(
         w_val = win_info["W_window"]
         e_gen_pool = resolve_e_gen_source_pool(rec)
 
-        best_univ_m = max(cal_ms, key=lambda m: float(m.get("delta_h_univ_cal", -1e9))) if cal_ms else fin
+        best_univ_m = max(cal_ms, key=lambda m: float(m.get("delta_h_global_cal", -1e9))) if cal_ms else fin
 
         geom = rec.get("training_geometry") or {}
         wall_sec = float(rec.get("wall_sec") or 0.0)
@@ -336,11 +321,11 @@ def summarize_arena_receipts(
             "E_mem_source_pool": EQ3_E_MEM_SOURCE_POOL,
             "E_gen_source_pool": e_gen_pool,
             "W_definition": EQ3_W_DEFINITION,
-            "delta_h_univ_cal": _opt_float(fin.get("delta_h_univ_cal")),
-            "peak_delta_h_univ_cal": _opt_float(best_univ_m.get("delta_h_univ_cal")) if best_univ_m else None,
-            "delta_h_spec": _opt_float(fin.get("delta_h_spec")),
-            "delta_h_spec_cal": _opt_float(fin.get("delta_h_spec_cal")),
-            "delta_h_res": _opt_float(fin.get("delta_h_res")),
+            "delta_h_global_cal": _opt_float(fin.get("delta_h_global_cal")),
+            "peak_delta_h_global_cal": _opt_float(best_univ_m.get("delta_h_global_cal")) if best_univ_m else None,
+            "delta_h_cluster": _opt_float(fin.get("delta_h_cluster")),
+            "delta_h_cluster_cal": _opt_float(fin.get("delta_h_cluster_cal")),
+            "delta_h_instance": _opt_float(fin.get("delta_h_instance")),
             "Delta_cal": delta_cal_val,
             "Delta_cal_mdm": _opt_float(fin.get("Delta_cal_mdm")),
             "max_delta_cal_observed": float((rec.get("online_guardrail") or {}).get("max_delta_cal_observed", 0.0)),
@@ -376,17 +361,17 @@ def summarize_arena_receipts(
         vals = [float(r[metric_key]) for r in sota_rows if r.get(metric_key) is not None]
         return max(vals) if vals else None
 
-    sota_best_univ = _best_sota_higher("delta_h_univ_cal")
+    sota_best_univ = _best_sota_higher("delta_h_global_cal")
     sota_best_contact = _best_sota_higher("lr_contact_p_at_l")
     sota_best_burial = _best_sota_higher("final_burial_r2")
     sota_best_ddg = _best_sota_higher("ddg_unseen_spearman")
 
     for r in arena_entries:
         checks = {
-            "track_a_delta_h_univ_cal": (
-                r.get("delta_h_univ_cal") is not None
+            "track_a_delta_h_global_cal": (
+                r.get("delta_h_global_cal") is not None
                 and sota_best_univ is not None
-                and float(r["delta_h_univ_cal"]) > sota_best_univ
+                and float(r["delta_h_global_cal"]) > sota_best_univ
             ),
             "track_a_delta_cal_guardrail": (
                 not bool(r.get("guardrail_violated", False))
@@ -419,7 +404,7 @@ def summarize_arena_receipts(
                 "arch_label": r["arch_label"],
                 "arch_family": r["arch_family"],
                 "cohort": r["cohort"],
-                "delta_h_univ_cal": r["delta_h_univ_cal"],
+                "delta_h_global_cal": r["delta_h_global_cal"],
                 "Delta_cal": r["Delta_cal"],
                 "c_inf_per_p_total": r["c_inf_per_p_total"],
                 "E_mem_epochs": r["E_mem_epochs"],
@@ -434,7 +419,7 @@ def summarize_arena_receipts(
             }
             for r in arena_entries
         ],
-        "delta_h_univ_cal",
+        "delta_h_global_cal",
     )
 
     track_b_table = _sort_desc_none_last(
@@ -508,7 +493,7 @@ def summarize_arena_receipts(
         "track_e_throughput": track_e_throughput,
     }
 
-    # Transparent multi-endpoint overview table (ordered by Track A `delta_h_univ_cal`; NO composite score)
+    # Transparent multi-endpoint overview table (ordered by Track A `delta_h_global_cal`; NO composite score)
     overall_leaderboard = _sort_desc_none_last(
         [
             {
@@ -525,7 +510,7 @@ def summarize_arena_receipts(
                 "E_mem_source_pool": r["E_mem_source_pool"],
                 "E_gen_source_pool": r["E_gen_source_pool"],
                 "W_definition": r["W_definition"],
-                "delta_h_univ_cal": r["delta_h_univ_cal"],
+                "delta_h_global_cal": r["delta_h_global_cal"],
                 "Delta_cal": r["Delta_cal"],
                 "lr_contact_p_at_l": r["lr_contact_p_at_l"],
                 "lr_contact_auroc": r["lr_contact_auroc"],
@@ -544,15 +529,15 @@ def summarize_arena_receipts(
             }
             for r in arena_entries
         ],
-        "delta_h_univ_cal",
+        "delta_h_global_cal",
     )
 
     # 5. Individual Endpoint Rankings & ISD Candidate vs SOTA Gatekeeper Head-to-Head Margins
     higher_is_better_metrics: tuple[str, ...] = (
         "c_inf_per_p_total",
         "W_window",
-        "delta_h_univ_cal",
-        "delta_h_spec",
+        "delta_h_global_cal",
+        "delta_h_cluster",
         "b_ext_3d_cal",
         "b_ext_homolog_cal",
         "ddg_unseen_spearman",
@@ -638,8 +623,8 @@ def summarize_arena_receipts(
             fin_n = nrec.get("final_milestone") or (ms_n[-1] if ms_n else {})
             arms_detail[arm_id] = {
                 "run_id": nrec.get("run_id"),
-                "delta_h_univ_cal": fin_n.get("delta_h_univ_cal"),
-                "delta_h_spec_cal": fin_n.get("delta_h_spec_cal"),
+                "delta_h_global_cal": fin_n.get("delta_h_global_cal"),
+                "delta_h_cluster_cal": fin_n.get("delta_h_cluster_cal"),
                 "b_ext_3d_cal": fin_n.get("b_ext_3d_cal"),
                 "b_ext_homolog_cal": fin_n.get("b_ext_homolog_cal"),
                 "ddg_unseen_spearman": fin_n.get("ddg_unseen_spearman"),
@@ -659,20 +644,8 @@ def summarize_arena_receipts(
                 "E_gen_source_pool": resolve_e_gen_source_pool(nrec),
                 "W_definition": EQ3_W_DEFINITION,
             }
-            if arm_id.upper().startswith("M") and arm_id[1:].isdigit():
-                by_m_rows.append(
-                    {
-                        "m_superfamilies": int(arm_id[1:]),
-                        "delta_h_univ_cal": float(fin_n.get("delta_h_univ_cal", 0.0)),
-                        "delta_h_spec_cal": max(1e-6, float(fin_n.get("delta_h_spec_cal", 1e-6))),
-                    }
-                )
-        extrap = None
-        if len(by_m_rows) >= 2:
-            extrap = fit_superfamily_demand_and_extrapolate(by_m_rows, m_full=57_285, n_bootstrap=200)
         natural_subset_summary[arch_lbl] = {
             "arms": arms_detail,
-            "superfamily_demand_extrapolation": extrap,
         }
 
     prov = collect_runtime_provenance(

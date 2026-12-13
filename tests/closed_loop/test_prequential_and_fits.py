@@ -1,0 +1,466 @@
+"""Unit tests for 7-pass disjoint masking, Eq. (10) calibration, derangement, prequential, and demand fits."""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+import sys
+
+import numpy as np
+import pytest
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.infosd.closed_loop.backbone import H_0, VOCAB_AA
+from src.infosd.closed_loop.data import (
+    ClosedLoopCorpus,
+    build_deranged_3d_indices,
+    compute_disjoint_mask_groups,
+    golden_section_temperature_calibration,
+)
+from src.infosd.closed_loop.demand_fit import (
+    compute_b_ext_from_receipts,
+    fit_inter_cluster_power_law,
+    solve_intra_cluster_saturation,
+)
+from src.infosd.closed_loop.prequential import (
+    PrequentialConfig,
+    run_block_step_ladder,
+    run_disjoint_mask_7pass,
+    run_single_pass_online,
+)
+
+
+def test_7pass_disjoint_mask_exhaustive_and_disjoint() -> None:
+    """Verify 7-pass mask groups cover 100% of real residues with zero overlap and zero PAD leakage."""
+    lengths = np.array([21, 35, 50], dtype=np.int32)
+    groups = compute_disjoint_mask_groups(np.arange(3), lengths, max_len=56, n_groups=7, seed=123)
+    for row_i, l_val in enumerate(lengths):
+        valid_g = groups[row_i, :l_val]
+        pad_g = groups[row_i, l_val:]
+        assert np.all(pad_g == -1)
+        assert np.all((valid_g >= 0) & (valid_g < 7))
+        # Every residue appears in exactly one pass
+        total_covered = sum(int(np.sum(valid_g == g)) for g in range(7))
+        assert total_covered == l_val
+
+
+def test_golden_section_calibration_orthogonality_and_scale_invariance() -> None:
+    """Verify Eq. (10) L_raw = L_cal + delta_cal and scaling logits leaves L_cal invariant."""
+    torch.manual_seed(99)
+    logits = torch.randn(4000, VOCAB_AA) * 0.8
+    targets = torch.randint(0, VOCAB_AA, (4000,))
+
+    c1 = golden_section_temperature_calibration(logits, targets)
+    c3 = golden_section_temperature_calibration(logits * 3.0, targets)
+
+    assert c1["L_raw"] == pytest.approx(c1["L_cal"] + c1["delta_cal"], abs=1e-6)
+    assert c3["L_raw"] == pytest.approx(c3["L_cal"] + c3["delta_cal"], abs=1e-6)
+    assert c3["L_cal"] == pytest.approx(c1["L_cal"], abs=1e-4)
+    assert c3["L_raw"] > c1["L_raw"]
+    assert c3["delta_cal"] > c1["delta_cal"]
+    assert c1["L_cal"] <= H_0 + 1e-6
+
+
+def test_deranged_3d_zero_fixed_points() -> None:
+    """Cross-cluster length-matched derangement has zero fixed points and zero same-cluster hits."""
+    lengths = np.array([20, 20, 25, 25, 30, 30, 20, 25], dtype=np.int32)
+    clusters = np.array(["c0", "c1", "c0", "c1", "c0", "c1", "c2", "c2"])
+    donor = build_deranged_3d_indices(lengths, clusters, seed=7)
+    assert not np.any(donor == np.arange(8))
+    assert not np.any(clusters[donor] == clusters)
+    assert np.all(lengths[donor] == lengths)
+
+
+def test_prequential_estimators_mini_e2e() -> None:
+    """Run block_step_ladder, disjoint_mask_7pass, and single_pass_online on a tiny structured corpus."""
+    rng = np.random.Generator(np.random.PCG64(2026))
+    n_clusters, n_per = 6, 8
+    seqs, cids, fids, cas = [], [], [], []
+    for c in range(n_clusters):
+        motif = rng.integers(0, VOCAB_AA, size=24, dtype=np.uint8)
+        ca_base = rng.standard_normal((24, 3)).astype(np.float32) * 3.0
+        for _ in range(n_per):
+            s = motif.copy()
+            flip = rng.random(24) < 0.15
+            s[flip] = rng.integers(0, VOCAB_AA, size=int(flip.sum()), dtype=np.uint8)
+            seqs.append(s)
+            cids.append(f"c_{c}")
+            fids.append(f"f_{c}")
+            cas.append(ca_base)
+    corpus = ClosedLoopCorpus.from_sequences(seqs, cluster_ids=cids, fold_ids=fids, ca_coords_list=cas)
+
+    cfg = PrequentialConfig(
+        n_layers=1,
+        objective="mlm_15",
+        mode_3d="real_3d",
+        precision="fp32",
+        batch_tokens=128,
+        micro_batch_seqs=8,
+        eval_batch_size=16,
+        n_rungs=3,
+        min_rung_tokens=128,
+        rung_epochs=2,
+        rung_min_steps=4,
+        rung_max_steps=8,
+        rung_eval_every=4,
+        n_chunks=4,
+        chunk_min_steps=2,
+        chunk_max_steps=4,
+        chunk_eval_every=2,
+        n_bootstrap=10,
+        seed=42,
+    )
+    res_block = run_block_step_ladder(corpus, cfg, device="cpu")
+    res_7p = run_disjoint_mask_7pass(corpus, cfg, device="cpu")
+    res_1p = run_single_pass_online(corpus, cfg, device="cpu")
+
+    assert res_block["K_reuse"] >= 0.0 and res_block["K_reuse_se"] >= 0.0
+    assert res_7p["K_reuse"] >= 0.0 and len(res_7p["chunks"]) == 4
+    assert res_1p["K_reuse"] >= 0.0
+
+
+def test_demand_fits_extrapolation_and_saturation() -> None:
+    """Verify exact Eq. (5) blind M=512 extrapolation, s(n) Clarke-Barron solver with s(1)=0, and B_ext."""
+    k_g_true, a_n0_true, alpha_true = 1.2e6, 0.35e6, 0.68
+    m_vals = [16, 32, 64, 128, 256, 512]
+    k_vals = [k_g_true + a_n0_true * (m ** alpha_true) for m in m_vals]
+    fit = fit_inter_cluster_power_law(m_vals, k_vals, fit_max_m=64, extrapolate_m=(128, 256, 512))
+    assert fit["alpha"] == pytest.approx(alpha_true, abs=1e-4)
+    assert fit["K_global"] == pytest.approx(k_g_true, rel=1e-4)
+    assert abs(fit["blind_extrapolation"]["512"]["relative_error"]) < 1e-4
+
+    # Intra-cluster saturation s(n) = ln(n) / (ln(n) + kappa) -> s(1) = 0
+    a_true, kappa_true, m_fix = 0.9e6, 2.4, 64
+    n_vals = [1, 2, 4, 8, 16, 32, 64, 128]
+    k_sat = [
+        k_g_true + a_true * (m_fix ** alpha_true) * ((math.log(n) / (math.log(n) + kappa_true)) ** alpha_true if n > 1 else 0.0)
+        for n in n_vals
+    ]
+    sat = solve_intra_cluster_saturation(n_vals, k_sat, fixed_m=m_fix, k_global=k_g_true, alpha=alpha_true)
+    assert sat["s_at_n1"] == pytest.approx(0.0, abs=1e-8)
+    assert sat["A_asymptotic_bits_per_cluster"] == pytest.approx(a_true, rel=1e-3)
+    assert sat["kappa_log_saturation"] == pytest.approx(kappa_true, rel=1e-3)
+
+    b_ext = compute_b_ext_from_receipts(10.0e6, 6.2e6, 10.1e6)
+    assert b_ext["B_ext"] == pytest.approx(3.8e6, abs=1e-6)
+
+
+def test_dataset_bundle_npz_schema_load(tmp_path: Path) -> None:
+    """Verify ClosedLoopCorpus.from_npz loads the closed-loop dataset bundle .npz schema."""
+    npz_path = tmp_path / "holdout_F_1024.npz"
+    np.savez(
+        npz_path,
+        tokens_flat=np.arange(15, dtype=np.uint8) % VOCAB_AA,
+        offsets=np.array([0, 7, 15], dtype=np.int64),
+        lengths=np.array([7, 8], dtype=np.int32),
+        cluster_ids=np.array([0, 1], dtype=np.int32),
+        cluster_names=np.array(["1.10.8", "2.40.50"], dtype=str),
+        seq_ids=np.array(["domA", "domB"], dtype=str),
+        ca_coords_flat=np.ones((15, 3), dtype=np.float32),
+        coord_mask_flat=np.ones((15,), dtype=np.uint8),
+        cath_topologies=np.array(["1.10.8", "2.40.50"], dtype=str),
+    )
+    corpus = ClosedLoopCorpus.from_npz(npz_path)
+    assert corpus.n_sequences == 2
+    assert corpus.total_tokens == 15
+    assert list(corpus.cluster_ids) == ["1.10.8", "2.40.50"]
+    assert list(corpus.fold_ids) == ["1.10.8", "2.40.50"]
+    assert list(corpus.seq_ids) == ["domA", "domB"]
+    assert corpus.has_3d and corpus.ca_coords_flat.shape == (15, 3)
+
+
+def test_external_reserved_and_small_corpus_rungs() -> None:
+    """Explicit reserved_corpus uses 100% of train D, and tiny ~13k corpora get multi-rung resolution."""
+    rng = np.random.Generator(np.random.PCG64(314))
+    seqs = [rng.integers(0, VOCAB_AA, size=64, dtype=np.uint8) for _ in range(64)]  # 4,096 tokens
+    res_seqs = [rng.integers(0, VOCAB_AA, size=64, dtype=np.uint8) for _ in range(16)]
+    train_c = ClosedLoopCorpus.from_sequences(seqs, cluster_ids=[f"c_{i}" for i in range(64)])
+    res_c = ClosedLoopCorpus.from_sequences(res_seqs, cluster_ids=[f"r_{i}" for i in range(16)])
+
+    cfg = PrequentialConfig(
+        n_layers=1,
+        objective="mlm_15",
+        precision="fp32",
+        micro_batch_seqs=16,
+        eval_batch_size=16,
+        n_rungs=5,
+        min_rung_tokens=16_384,  # intentionally larger than total 4,096 -> must clamp!
+        rung_epochs=2,
+        rung_min_steps=2,
+        rung_max_steps=4,
+        rung_eval_every=2,
+        n_chunks=4,
+        chunk_min_steps=2,
+        chunk_max_steps=2,
+        final_replay_max_steps=2,
+        chunk_eval_every=2,
+        n_bootstrap=5,
+        seed=7,
+    )
+    res_b = run_block_step_ladder(train_c, cfg, reserved_corpus=res_c, device="cpu")
+    assert res_b["D_tokens"] == 4096
+    assert res_b["external_reserved"] is True
+    assert len(res_b["rungs"]) >= 4
+
+    res_7 = run_disjoint_mask_7pass(train_c, cfg, reserved_corpus=res_c, device="cpu")
+    assert res_7["D_tokens"] == 4096
+    assert res_7["external_reserved"] is True
+
+
+def test_synthetic_sweep_m_cli_e2e(tmp_path: Path) -> None:
+    """Verify run_demand_prequential CLI with --corpus-kind synthetic --sweep-m."""
+    import json
+    from scripts.closed_loop.run_demand_prequential import main as demand_main
+    from src.infosd.synthetic_pool import HamiltonianConfig, build_and_freeze_synthetic_gt_100m
+
+    syn_dir = tmp_path / "syn_pool"
+    build_and_freeze_synthetic_gt_100m(
+        syn_dir,
+        ham_config=HamiltonianConfig(master_seed=111, motif_sharing_alpha=0.7),
+        n_seen_families=64,
+        n_unseen_families=64,
+        seqs_per_seen_family=4,
+        seqs_per_unseen_family=2,
+        device="cpu",
+    )
+    out_json = tmp_path / "syn_sweep.json"
+    rc = demand_main(
+        [
+            "--corpus-path",
+            str(syn_dir),
+            "--corpus-kind",
+            "synthetic",
+            "--estimator",
+            "disjoint_mask_7pass",
+            "--n-layers",
+            "1",
+            "--precision",
+            "fp32",
+            "--n-chunks",
+            "2",
+            "--chunk-min-steps",
+            "2",
+            "--chunk-max-steps",
+            "2",
+            "--final-replay-max-steps",
+            "2",
+            "--sweep-m",
+            "16",
+            "32",
+            "64",
+            "--fixed-n-per-cluster",
+            "2",
+            "--output-json",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    doc = json.loads(out_json.read_text(encoding="utf-8"))
+    assert doc["corpus_kind"] == "synthetic"
+    assert doc["alpha"] == pytest.approx(0.7)
+    assert "delta_h_global_star" in doc and "delta_h_reuse_star" in doc
+    assert len(doc["runs"]) == 3
+    assert doc["power_law_fit"] is not None
+    assert doc["runs"][0]["external_reserved"] is True
+    assert doc["runs"][0]["n_holdout_sets"] == 3
+    assert len(doc["runs"][0]["L_D_per_set"]) == 3
+    assert len(doc["runs"][0]["K_reuse_per_set"]) == 3
+    assert "L_F" in doc["runs"][0] and "delta_h_global" in doc["runs"][0]
+    assert len(doc["runs"][0]["L_F_per_set"]) == 3
+
+    # Verify synthetic 3D conditioning (se3_jitter) loads scaffold coordinates cleanly without crash
+    out_3d = tmp_path / "syn_3d_out.json"
+    assert (
+        demand_main(
+            [
+                "--corpus-path", str(syn_dir),
+                "--corpus-kind", "synthetic",
+                "--mode-3d", "se3_jitter",
+                "--n-layers", "1",
+                "--precision", "fp32",
+                "--n-chunks", "2",
+                "--chunk-min-steps", "2",
+                "--chunk-max-steps", "2",
+                "--final-replay-max-steps", "2",
+                "--synthetic-m", "16",
+                "--fixed-n-per-cluster", "2",
+                "--output-json", str(out_3d),
+            ]
+        )
+        == 0
+    )
+
+    # Verify --sweep-n fails fast without --inter-fit-json or explicit (--k-global-fixed, --alpha-fixed)
+    with pytest.raises(ValueError, match="--inter-fit-json"):
+        demand_main(
+            [
+                "--corpus-path", str(syn_dir),
+                "--corpus-kind", "synthetic",
+                "--n-layers", "1",
+                "--precision", "fp32",
+                "--n-chunks", "2",
+                "--chunk-min-steps", "2",
+                "--chunk-max-steps", "2",
+                "--final-replay-max-steps", "2",
+                "--sweep-n", "1", "2", "4",
+                "--fixed-m", "16",
+                "--output-json", str(tmp_path / "bad_n.json"),
+            ]
+        )
+
+
+def test_three_disjoint_holdout_sets_and_5mode_b_ext_contrast(tmp_path: Path) -> None:
+    """Verify auto-discovery of 3 disjoint holdout sets and 5-mode B_ext conditioning contrast."""
+    import json
+    from scripts.closed_loop.run_demand_prequential import main as demand_main
+    from src.infosd.closed_loop.backbone import ProportionalConfig, ProportionalTransformer
+    from src.infosd.closed_loop.data import evaluate_holdout_sets_nll, load_holdout_sets
+
+    hdir = tmp_path / "holdouts"
+    hdir.mkdir()
+    for idx in range(3):
+        p = hdir / f"holdout_H_set{idx}.npz"
+        rng = np.random.Generator(np.random.PCG64(500 + idx))
+        seqs = rng.integers(0, VOCAB_AA, size=(6, 16), dtype=np.uint8)
+        offsets = np.arange(0, 7 * 16, 16, dtype=np.int64)
+        np.savez(
+            p,
+            tokens_flat=seqs.reshape(-1),
+            offsets=offsets,
+            lengths=np.full(6, 16, dtype=np.int32),
+            cluster_ids=np.array([f"h_{idx}_{i}" for i in range(6)]),
+        )
+    sets = load_holdout_sets(hdir / "holdout_H_set0.npz")
+    assert len(sets) == 3
+    m = ProportionalTransformer(ProportionalConfig(n_layers=1, objective="mlm_15")).eval()
+    ev3 = evaluate_holdout_sets_nll(
+        m, sets, objective="mlm_15", eval_mode="7pass", precision="fp32", eval_temperature_calibration=True
+    )
+    assert ev3["n_holdout_sets"] == 3
+    assert len(ev3["loss_bits_per_res_per_set"]) == 3
+    assert ev3["loss_bits_per_res"] == pytest.approx(sum(ev3["loss_bits_per_res_per_set"]) / 3.0)
+    assert ev3["loss_bits_per_res_se_3set"] >= 0.0
+
+    # 5-mode B_ext contrast via run_demand_prequential.py with real struct_3di_flat in .npz
+    bdir = tmp_path / "bext"
+    bdir.mkdir()
+    rng = np.random.Generator(np.random.PCG64(900))
+    n_seq, seq_len = 24, 16
+    toks = rng.integers(0, VOCAB_AA, size=(n_seq, seq_len), dtype=np.uint8)
+    s3di_true = rng.integers(0, VOCAB_AA, size=(n_seq, seq_len), dtype=np.uint8)
+    cas = rng.standard_normal((n_seq, seq_len, 3)).astype(np.float32) * 3.0
+
+    # Natural corpus lacking struct_3di_flat MUST fail fast rather than silently quantizing CA!
+    no_3di_c = ClosedLoopCorpus.from_sequences(list(toks), ca_coords_list=list(cas))
+    with pytest.raises(ValueError, match="struct_3di_flat"):
+        no_3di_c.ensure_struct_3di()
+
+    train_npz = bdir / "train_3d.npz"
+    np.savez(
+        train_npz,
+        tokens_flat=toks.reshape(-1),
+        struct_3di_flat=s3di_true.reshape(-1),
+        offsets=np.arange(0, (n_seq + 1) * seq_len, seq_len, dtype=np.int64),
+        lengths=np.full(n_seq, seq_len, dtype=np.int32),
+        cluster_ids=np.array([f"c_{i % 6}" for i in range(n_seq)]),
+        ca_coords_flat=cas.reshape(-1, 3),
+        coord_mask_flat=np.ones(n_seq * seq_len, dtype=np.bool_),
+    )
+    loaded_3d = ClosedLoopCorpus.from_npz(train_npz)
+    assert loaded_3d.has_3di
+    assert np.array_equal(loaded_3d.ensure_struct_3di().struct_3di_flat, s3di_true.reshape(-1))
+    out_b = tmp_path / "b_ext_5mode.json"
+    rc = demand_main(
+        [
+            "--corpus-path",
+            str(train_npz),
+            "--corpus-kind",
+            "natural",
+            "--estimator",
+            "disjoint_mask_7pass",
+            "--n-layers",
+            "1",
+            "--precision",
+            "fp32",
+            "--n-chunks",
+            "2",
+            "--chunk-min-steps",
+            "2",
+            "--chunk-max-steps",
+            "2",
+            "--final-replay-max-steps",
+            "2",
+            "--b-ext-contrast",
+            "--output-json",
+            str(out_b),
+        ]
+    )
+    assert rc == 0
+    doc = json.loads(out_b.read_text(encoding="utf-8"))
+    for k in ("seq_only", "discrete_3di", "deranged_3di", "se3_jitter", "deranged_se3"):
+        assert k in doc
+    assert doc["b_ext_summary"]["recommended_struct_mode"] in ("discrete_3di", "se3_jitter")
+    assert "discrete_3di" in doc["b_ext_summary"]["by_mode"]
+    assert "se3_jitter" in doc["b_ext_summary"]["by_mode"]
+
+
+def test_preregistered_p_star_from_receipts(tmp_path: Path) -> None:
+    """Verify Eq. (5) + Eq. (3) P* pre-registration and fail-fast on missing supply calibration."""
+    import json
+    from scripts.closed_loop.run_alignment_dynamics import compute_all_preregistered_p_star
+
+    dem_dir = tmp_path / "dem"
+    sup_dir = tmp_path / "sup"
+    bun_dir = tmp_path / "bundle" / "supply_demand_alignment"
+    dem_dir.mkdir()
+    sup_dir.mkdir()
+    bun_dir.mkdir(parents=True)
+
+    # Write toy 64-cluster and 1024-cluster corpora to provide cluster count histograms
+    for m_cl, fn in ((64, "train_m64_16m.npz"), (1024, "train_m1024_16m.npz")):
+        n_per = 10
+        tot = m_cl * n_per
+        np.savez(
+            bun_dir / fn,
+            tokens_flat=np.zeros(tot * 8, dtype=np.uint8),
+            offsets=np.arange(0, (tot + 1) * 8, 8, dtype=np.int64),
+            lengths=np.full(tot, 8, dtype=np.int32),
+            cluster_ids=np.repeat(np.arange(m_cl, dtype=np.int32), n_per),
+            cluster_names=np.array([f"CATH:1.10.{k}" for k in range(m_cl)], dtype=str),
+        )
+
+    (dem_dir / "inter.json").write_text(
+        json.dumps({"experiment": "demand_inter_cluster_power_law", "power_law_fit": {"K_global": 200_000.0, "alpha": 0.7}}),
+        encoding="utf-8",
+    )
+    (dem_dir / "intra.json").write_text(
+        json.dumps({
+            "experiment": "demand_intra_cluster_saturation",
+            "runs": [{"M_clusters": 64, "n_per_cluster": 1, "K_reuse": 200_000.0}],
+            "saturation_fit": {"A_asymptotic_bits_per_cluster": 50_000.0, "kappa_log_saturation": 2.0},
+        }),
+        encoding="utf-8",
+    )
+    # Missing supply c_inf must fail fast!
+    with pytest.raises(ValueError, match="missing calibrated measurements"):
+        compute_all_preregistered_p_star(dem_dir, sup_dir, bundle_dir=tmp_path / "bundle")
+
+    for obj, c_val in (("ar", 3.2), ("mlm_15", 0.72), ("oa_uniform", 0.27)):
+        (sup_dir / f"c_{obj}.json").write_text(
+            json.dumps({"experiment": "supply_capacity_calibration", "objective": obj, "c_inf": c_val}),
+            encoding="utf-8",
+        )
+    (sup_dir / "bext.json").write_text(
+        json.dumps({
+            "experiment": "supply_external_b_ext",
+            "b_ext_summary": {"B_ext": 150_000.0, "by_mode": {"se3_jitter": {"B_ext": 150_000.0}}},
+        }),
+        encoding="utf-8",
+    )
+    p_doc = compute_all_preregistered_p_star(dem_dir, sup_dir, bundle_dir=tmp_path / "bundle")
+    assert p_doc["K_reuse_m64"] > 200_000.0  # did NOT grab the n=1 200k run!
+    assert p_doc["K_reuse_m1024"] > p_doc["K_reuse_m64"]
+    assert p_doc["groups"]["m64_se3_mlm15"]["P_star"] < p_doc["groups"]["m64_mlm15"]["P_star"]

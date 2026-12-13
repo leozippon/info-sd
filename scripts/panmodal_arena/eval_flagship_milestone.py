@@ -188,12 +188,6 @@ def build_stage_plans(
     """Map each requested stage to its configuration (asset digests on rank 0) and runner."""
     import torch
 
-    from scripts.pure_sequence_flagship.evaluate_pure_sequence_flagship import (
-        evaluate_domainome_pillar,
-        evaluate_full_217_proteingym,
-        evaluate_megascale_cross_family_ridge,
-        load_domainome_domains,
-    )
     from src.infosd.architectures.evaluation import evaluate_natural_layerwise_probes
     from src.infosd.distributed_eval import broadcast_object_from_rank0
     from src.infosd.panmodal_arena import cath42_benchmark
@@ -201,6 +195,10 @@ def build_stage_plans(
         PURE_SEQUENCE,
         PanModalSequenceAdapter,
         StagePlan,
+        evaluate_domainome_pillar,
+        evaluate_full_217_proteingym,
+        evaluate_megascale_cross_family_ridge,
+        load_domainome_domains,
         run_tiers_stage,
     )
     from src.infosd.supply_demand.corpus import NaturalBundle

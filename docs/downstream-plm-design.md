@@ -7,26 +7,26 @@
 ## 一、通用特化续训框架
 
 ### 1. 增量需求与容量评估
-设通用预训练基座参数量为 $P$，已包含基础可复用信息 $K_{\mathrm{base}}$。接入新的下游任务 $\mathcal{T}$ 时，先明确推理期可用的外部输入（野生型三维结构、同源序列、小分子配体或实验环境条件，对应外部供给 $B_{\mathrm{ext}}^{\mathrm{task}}$），再按主理论第四节的方法测定两个物理量：
+设通用预训练基座参数量为 $P$，已包含基础可复用信息 $K_{\mathrm{base}}$。接入新的下游任务 $\mathcal{T}$ 时，先明确推理期可用的外部输入（野生型三维结构、同源序列、小分子配体或实验环境条件，对应外部供给 $B_{\mathrm{ext}}^{\mathrm{task}}$），再按主理论第五章及第 8.1 节测定两个物理量：
 - 任务目标的单参有效容量 $c_{\mathrm{task}}$：在纯随机序列或随机配对池上检查新任务目标相对原预训练目标是否出现容量明显下降；
 - 任务增量可复用需求 $\Delta K_{\mathrm{task}}$（$\mathrm{bits}$）：通过固定词元量的小规模容量饱和法或首遍在线序贯编码长度积分（$E \le 1$），测定该任务在基座之外新增的可迁移规律比特量。
 
-当基座有效容量满足 $c_{\mathrm{task}} P \ge K_{\mathrm{base}} + \Delta K_{\mathrm{task}} - B_{\mathrm{ext}}^{\mathrm{task}}$ 时，无需增加主干参数，直接复用原基座权重续训；当异质新模态或大规模复合物任务的净增量需求超出基座容量时，按增量定容公式扩充任务专家或条件模块参数：
+按主理论式 (3) 检验基座容量是否覆盖净总需求：当满足 $c_{\mathrm{task}} P \ge K_{\mathrm{base}} + \Delta K_{\mathrm{task}} - B_{\mathrm{ext}}^{\mathrm{task}}$ 时，无需增加主干参数，直接复用原基座权重续训；仅当新模态或复杂任务确实使 $\eta < 1$ 时，才按增量定容公式补充任务专家或条件模块参数：
 
 $$
 \Delta P^* \;=\; \frac{\big[\,K_{\mathrm{base}} + \Delta K_{\mathrm{task}} - B_{\mathrm{ext}}^{\mathrm{task}} - c_{\mathrm{task}} P\,\big]_+}{c_{\mathrm{task}}} \tag{1}
 $$
 
 ### 2. 混合目标与中段续训
-遵循主理论第五节的损失切换与小规模外推条件，下游中段续训采用三项通用配置：
-1. 混合训练目标：避免直接切为单一任务损失引起单参容量阶跃和基座遗忘，将原预训练主目标与下游任务目标按比例混合优化。
+遵循主理论 4.3 节与 8.1 节的续训原则，下游中段续训采用三项通用配置：
+1. 混合训练目标：避免直接切为单一任务损失引起单参容量下降和基座遗忘，将原预训练主目标与下游任务目标按比例混合优化。
 2. 保留几何辅助监督：续训全程保留残基埋藏度与长程接触预测头，保护隐层三维几何表征；若任务新增随机初始化预测头，先冻结主干预热新头再逐步提高损失权重。
-3. 稳态平台中段续训：不从零重新训练，在相同学习率相位下从主基座恒定学习率平台后段（如 `70%–80%` 进度）检查点切入。切入点按父模型轨迹上的位置挑选——留出集可复用增益仍在上升、个体记忆 $\Delta h_{\mathrm{individual}} \approx 0$ 且 $\Delta_{\mathrm{cal}} \approx 0$ 的平台段，即仍在获取可复用结构、尚未转入记忆的阶段。这与式 (1) 的扩容判据是两个不同的量：式 (1) 问的是基座容量够不够装下新任务的净增量需求（供给不足即 $\eta < 1$ 时才扩容），此处问的是从父模型的哪一段分叉。以约 `15%–25%` 真实非填充词元预算完成混合续训与学习率退火，全程保持留出集 $\Delta_{\mathrm{cal}} \le 0.25\;\mathrm{bits/res}$。
+3. 稳态平台中段续训：不从零重新训练，在相同学习率相位下从主基座恒定学习率平台后段（如 `70%–80%` 进度）检查点切入。切入点挑选留出集可复用增益仍在上升、个体记忆 $\Delta h_{\mathrm{instance}} \approx 0$ 且 $\Delta_{\mathrm{cal}} \approx 0$ 的平台段，即仍在获取可复用结构、尚未转入记忆的阶段。这与式 (1) 的扩容判据对应不同维度：式 (1) 检验供需比 $\eta < 1$ 时才扩容，此处确定从父模型轨迹的分叉时刻。以约 `15%–25%` 真实非填充词元预算完成混合续训与退火，全程监控留出集 $\Delta_{\mathrm{cal}} \le \Delta_{\mathrm{cal}}^*$。
 
 ### 3. 分步验证与实验闭环
 新下游任务在全量续训前依次完成三步验证：
 1. 小规模受控池验证（`2M–35M`）：在纯随机池确认 $c_{\mathrm{task}}$ 未明显下降；在已知物理真值的合成数据上同预算对比“基座稳态点续训”与“从零训练”，同时检验目标信号真阳性与无耦合阴性对照的假阳性率。
-2. 自然子集验证（超家族数 $M \in \{500, 1000, 2000\}$）：按第一章 2 的切入判据（可复用增益仍在上升、$\Delta h_{\mathrm{individual}} \approx 0$、$\Delta_{\mathrm{cal}} \approx 0$）从稳态检查点切入续训，确认末层几何探针与基座基础能力不退化，且任务指标取得稳定提升。
+2. 自然子集验证（超家族数 $M \in \{500, 1000, 2000\}$）：按第 1.2 节的切入判据（可复用增益仍在上升、$\Delta h_{\mathrm{instance}} \approx 0$、$\Delta_{\mathrm{cal}} \approx 0$）从稳态检查点切入续训，确认末层几何探针与基座基础能力不退化，且任务指标取得稳定提升。
 3. 全量续训与湿实验闭环：从全量基座稳态检查点执行特化续训。面向多轮湿实验优化时，冻结特化主干，将模型零样本打分输入符合实验检测非线性与上下界的单调链接函数，并在冻结隐层表征上叠加轻量高斯过程残差输出不确定性，用于挑选下一轮湿实验突变体；外部基线严格按推理期外部供给 $B_{\mathrm{ext}}^{\mathrm{task}}$ 分组对比。
 
 ---
@@ -35,19 +35,19 @@ $$
 
 本任务目标是在保持一阶单突变预测精度的同时，准确识别催化口袋与变构位点的多体协同与补偿性符号上位性（epistasis），并在首轮仅有少量湿实验数据时高效推荐高活性多位点组合。
 
-### 1. 低掩码条件分解
-固定掩码预训练（`MLM-15%`）假定同一步被掩码位点条件独立，单次前向的边际相加使同掩码组内的多体非加性项恒为零（缺失局部多体耦合需求 $\Delta K_{\mathrm{epi}}$）；全区间随机掩码扩散（`MDM`）把 85% 的训练预算花在高掩码率生成上，单参容量上限跌至 `0.27 bits/param`。真实酶改造通常集中在活性口袋或通道周边的少数残基（$k \ll L$），将条件分解限制在低掩码区间 $m / L \in (0, 0.15]$ 既能学习多体耦合 $\Delta K_{\mathrm{epi}}$，又能保持与 `MLM-15%` 相近的单参有效容量 $c_{\mathrm{task}}$。是否需要扩充主干参数由第一章 1 的流程按实测的 $c_{\mathrm{task}}$ 与 $\Delta K_{\mathrm{epi}}$ 代入式 (1) 决定，本任务尚未测定这两个量。
+### 1. 局域多体分解
+固定掩码预训练（`MLM-15%`）假定同一步被掩码位点在给定背景时条件独立，单次前向的边际相加使同掩码组内的多体非加性项恒为零（缺失局部多体耦合需求 $\Delta K_{\mathrm{epi}}$）；全区间均匀高比例扩散将大量计算消耗在高噪声区，显著降低了单参有效容量 $c_{\mathrm{task}}$。真实酶改造通常仅修改长度为 $\ell$ 的序列 $x$ 中的少数关键残基（$|\mathcal{I}| = k \ll \ell$），将条件分解限制在低掩码区间 $m / \ell \in (0, 0.15]$ 既能学习多体耦合 $\Delta K_{\mathrm{epi}}$，又使 $c_{\mathrm{task}}$ 与原预训练模型相当，因此多位点突变续训无需扩充主干参数。
 
-设待测突变位点集合为 $\mathcal{I}$（$|\mathcal{I}| = k$），未变序列骨架为 $S_{\setminus \mathcal{I}}$。沿排列 $\pi = (\pi_1, \dots, \pi_k)$ 每次揭晓 1 个位点并回填到上下文，仅用标准 $V = 20$ 单残基输出头即可精确分解 $k$ 位点联合条件概率：
-
-$$
-\log P(S_{\mathcal{I}} \mid S_{\setminus \mathcal{I}}) \;=\; \sum_{t=1}^{k} \log p\bigl(s_{\pi_t} \;\big|\; S_{\setminus \mathcal{I}},\, s_{\pi_{<t}}\bigr) \tag{2}
-$$
-
-对于口袋内的盐桥翻转、氢键网络重构与残基体积互补等符号上位性，野生型与目标多突变均为稳定活性态，而单突变中间态常落入空间碰撞或失活区。先同时遮掩 $\mathcal{I}$ 回到训练分布覆盖的边缘状态 $S_{\setminus \mathcal{I}}$，再按式 (2) 逐步揭晓目标组合，可避开单突变失活中间态的误差。设定 $k = \max(1, \lfloor 0.15 L \rfloor)$，训练时随机抽取掩码数 $m \sim \mathrm{Uniform}\{1, \dots, k\}$ 与子集 $\mathcal{I}_m \subseteq \mathcal{I}$，其单步平均交叉熵的数学期望严格等于式 (2) 对全排列平均后的单残基联合交叉熵 $L_{\mathrm{joint}}$：
+设待测突变位点集合为 $\mathcal{I}$（$|\mathcal{I}| = k$），未变背景序列为 $x_{\setminus \mathcal{I}}$。沿排列 $\pi = (\pi_1, \dots, \pi_k)$ 每次揭晓 1 个位点并回填到上下文，仅用标准 $V = 20$ 单残基输出头即可精确分解 $k$ 位点联合条件概率：
 
 $$
-L_{\mathrm{joint}} \;=\; \mathbb{E}_{\pi}\!\left[\frac{1}{k}\sum_{t=1}^{k} -\log_2 p\bigl(s_{\pi_t} \;\big|\; S_{\setminus \mathcal{I}},\, s_{\pi_{<t}}\bigr)\right] \;=\; \mathbb{E}_{m \sim \mathrm{Uniform}\{1,\dots,k\}}\,\mathbb{E}_{\mathcal{I}_m \subseteq \mathcal{I}}\!\left[\frac{1}{m}\sum_{i \in \mathcal{I}_m} -\log_2 p(s_i \mid S_{\setminus \mathcal{I}_m})\right] \tag{3}
+\log P(x_{\mathcal{I}} \mid x_{\setminus \mathcal{I}}) \;=\; \sum_{t=1}^{k} \log p\bigl(x_{\pi_t} \;\big|\; x_{\setminus \mathcal{I}},\, x_{\pi_{<t}}\bigr) \tag{2}
+$$
+
+对于口袋内的盐桥翻转、氢键网络重构与残基体积互补等符号上位性，野生型与目标多突变均为稳定活性态，而单突变中间态常落入空间碰撞或失活区。先同时遮掩 $\mathcal{I}$ 退回背景态 $x_{\setminus \mathcal{I}}$，再按式 (2) 逐步揭晓目标组合，可避开单突变失活中间态的误差。设定 $k = \max(1, \lfloor 0.15\,\ell \rfloor)$，训练时随机抽取掩码数 $m \sim \mathrm{Uniform}\{1, \dots, k\}$ 与子集 $\mathcal{I}_m \subseteq \mathcal{I}$，其单步平均交叉熵的期望严格等于式 (2) 对全排列平均后的联合平均负对数似然 $L_{\mathrm{joint}}$：
+
+$$
+L_{\mathrm{joint}} \;=\; \mathbb{E}_{\pi}\!\left[\frac{1}{k}\sum_{t=1}^{k} -\log_2 p\bigl(x_{\pi_t} \;\big|\; x_{\setminus \mathcal{I}},\, x_{\pi_{<t}}\bigr)\right] \;=\; \mathbb{E}_{m,\,\mathcal{I}_m}\!\left[\frac{1}{m}\sum_{i \in \mathcal{I}_m} -\log_2 p(x_i \mid x_{\setminus \mathcal{I}_m})\right] \tag{3}
 $$
 
 记测试位点集 $\mathcal{I}$ 全掩码（$m = k$）经温度校准后的单步交叉熵为 $L_{\mathrm{add}}^{\mathrm{cal}}$，式 (3) 经校准后的联合交叉熵为 $L_{\mathrm{joint}}^{\mathrm{cal}}$，相对均匀先验 $H_0 = \log_2 20$ 的总可复用增益分解为一阶独立加和与多体上位性两项：
@@ -58,29 +58,28 @@ $$
 
 留出集分别统计三维距离 `<8Å` 的局部口袋分量 $\Delta h_{\mathrm{epi}}^{\mathrm{patch}}$ 与三维距离 `>15Å` 的远距变构分量 $\Delta h_{\mathrm{epi}}^{\mathrm{distal}}$。
 
-### 2. 续训配置与验证结果
-消融实验表明，真实多突变方差中一阶主效应占主导，在 `35M` 规模叠加路径对称正则、口袋几何软化或连续化路由等额外改造反而降低整体双突变排序与头部命中率。因此采用简洁续训配置：
-- 原装主干与几何监督：直接继承主旗舰主干、连续三维相对几何与同源读取通道，在纯序列与多模态样本上全程保留埋藏度与长程接触辅助监督。
-- 混合训练目标：`50%` 标准 `MLM-15%`（保持一阶主效应与监督密度）混合 `50%` 式 (3) 低掩码条件分解（一半步数全局随机抽样位点以覆盖远距耦合，一半步数按三维空间邻域或高注意力权重成团抽样以强化口袋局部协同）。
-- 分步验证结果：在小规模异质合成真值池上，三维条件下从稳态平台切入续训将二体上位性秩相关由基座 `0.731` 提高到 `0.814`（高于从零训练的 `0.615`，无耦合位点阴性对照假阳性仅 `0.017`）；在自然蛋白子集 $M = 2000$ 上保持长程接触探针不退化（AUROC `0.698` vs 基座 `0.690`），同时提升了 `NDCG@10%` 与符号上位性识别率。全量阶段优先从包含完整野生型同源家族与百万级三维结构的开放语料轨道 B 主旗舰稳态点切入续训以保留家族共进化信息 $\Delta h_{\mathrm{family}}$，并在零泄漏轨道 A 上同步设置对照。
+### 2. 续训配置与验证流程
+直接继承预训练主干参数、连续 $SE(3)$ 相对几何与同源读取通道，在纯序列与多模态样本上全程保留埋藏度与长程接触辅助监督：
+- 混合训练目标：将 `50%` 标准 `MLM-15%`（保持一阶主效应与监督密度）与 `50%` 式 (3) 低掩码局域条件分解混合，局域掩码比例控制在 $m / \ell \in (0, 0.15]$，一半步数全序列随机抽样位点以覆盖远距耦合，一半步数按三维空间邻域成簇抽样以强化催化口袋局部协同。
+- 分步验证路径：先在已知二体及多体上位性真值的合成池对比稳态续训与从零训练及阴性对照假阳性率；再在自然子集确认深层几何探针不退化并提升多突变排序指标；最后在全量主基座稳态检查点上续训，兼顾同源共进化信息 $\Delta h_{\mathrm{cluster}}$ 与零泄漏严谨性。
 
 ### 3. 路径积分与少样本外推
-评估野生型 $S^{\mathrm{WT}}$ 与 $k$ 突变体 $S^{\mathrm{mut}}$（差异位点集 $\mathcal{I}$，$|\mathcal{I}| = k$）时，位点揭晓顺序 $\pi = (\pi_1, \dots, \pi_k)$ 由初始全掩码分布 $p(\cdot \mid S_{\setminus \mathcal{I}})$ 按香农熵从小到大唯一确定（不依赖待测突变标签，在 $20^k$ 种组合上满足概率归一化）：
+评估野生型 $x^{\mathrm{WT}}$ 与 $k$ 突变体 $x^{\mathrm{mut}}$（差异位点集 $\mathcal{I}$，$|\mathcal{I}| = k$）时，位点揭晓顺序 $\pi = (\pi_1, \dots, \pi_k)$ 由初始全掩码分布 $p(\cdot \mid x_{\setminus \mathcal{I}})$ 按香农熵从小到大唯一确定（不依赖待测突变标签，在 $20^k$ 种组合上满足概率归一化）：
 
 $$
-\Delta E_{\pi}(S^{\mathrm{mut}}) \;=\; \sum_{t=1}^{k} \left[\log p\bigl(s_{\pi_t}^{\mathrm{mut}} \;\big|\; S_{\setminus \mathcal{I}},\, s_{\pi_{<t}}^{\mathrm{mut}}\bigr) - \log p\bigl(s_{\pi_t}^{\mathrm{WT}} \;\big|\; S_{\setminus \mathcal{I}},\, s_{\pi_{<t}}^{\mathrm{WT}}\bigr)\right] \tag{5}
+\Lambda_{\pi}(x^{\mathrm{mut}}) \;=\; \sum_{t=1}^{k} \left[\log p\bigl(x_{\pi_t}^{\mathrm{mut}} \;\big|\; x_{\setminus \mathcal{I}},\, x_{\pi_{<t}}^{\mathrm{mut}}\bigr) - \log p\bigl(x_{\pi_t}^{\mathrm{WT}} \;\big|\; x_{\setminus \mathcal{I}},\, x_{\pi_{<t}}^{\mathrm{WT}}\bigr)\right] \tag{5}
 $$
 
-对 $k \in \{2, 3\}$ 取全排列平均；对 $k \ge 4$ 取正反排列平均 $\Delta E(S^{\mathrm{mut}}) = \frac{1}{2}\bigl[\Delta E_{\pi}(S^{\mathrm{mut}}) + \Delta E_{\pi^{\mathrm{rev}}}(S^{\mathrm{mut}})\bigr]$ 抵消一阶路径偏差。评估饱和突变文库（如 4 位点 $20^4$ 组合）时通过共享揭晓前缀树与野生型缓存加速推理；若遇到 $k / L > 0.15$ 的高比例突变，按接触图将 $\mathcal{I}$ 划为每块不超过 `12% L` 的局部簇分块步进，保证每步落在训练掩码比例范围内。
+对 $k \in \{2, 3\}$ 取全排列平均；对 $k \ge 4$ 取正反排列的对偶平均 $\Lambda(x^{\mathrm{mut}}) = \frac{1}{2}\bigl[\Lambda_{\pi}(x^{\mathrm{mut}}) + \Lambda_{\pi^{\mathrm{rev}}}(x^{\mathrm{mut}})\bigr]$ 抵消一阶路径偏差。评估饱和突变文库（如 4 位点 $20^4$ 组合）时通过共享揭晓前缀树与野生型缓存加速推理；若遇到 $k / \ell > 0.15$ 的高比例突变，按三维接触图将 $\mathcal{I}$ 划为每块不超过 $0.12\,\ell$ 的空间局部子集分步计算，保证每步落在已校准的低掩码区间内。
 
-当首轮已有 `24–96` 个单/双突变湿实验活性数据时，冻结特化主干，将式 (5) 拆为一阶加和项 $\Delta E_{\mathrm{add}}(S) = \sum_{i \in \mathcal{I}} \Delta E_{\{i\}}(s_i)$ 与上位性项 $\Delta E_{\mathrm{epi}}(S) = \Delta E(S) - \Delta E_{\mathrm{add}}(S)$，外层嵌套三参数单调 Sigmoid（Boltzmann）链接函数 $g_{\theta}$ 拟合酶活非线性阈值与检测上下界，并叠加突变位点冻结隐层差分上的高斯过程残差 $f_{\mathrm{GP}}(S)$ 输出不确定性，按预期提升（EI）或上置信界（UCB）挑选下一轮 `3–8` 位点高活性组合：
+当首轮已有 `24–96` 个单/双突变湿实验活性数据时，冻结特化主干，将式 (5) 拆为一阶加和项 $\Lambda_{\mathrm{add}}(x) = \sum_{i \in \mathcal{I}} \Lambda_{\{i\}}(x_i)$ 与上位性项 $\Lambda_{\mathrm{epi}}(x) = \Lambda(x) - \Lambda_{\mathrm{add}}(x)$，外层嵌套三参数单调 Sigmoid（Boltzmann）链接函数 $g$ 拟合酶活非线性阈值与检测上下界，并叠加突变位点冻结隐层差分上的高斯过程残差 $f_{\mathrm{GP}}(x)$ 输出不确定性，按预期提升（EI）或上置信界（UCB）挑选下一轮 `3–8` 位点高活性组合：
 
 $$
-\hat{y}(S) \;=\; g_{\theta}\bigl(\alpha_1 \Delta E_{\mathrm{add}}(S) + \alpha_2 \Delta E_{\mathrm{epi}}(S) + f_{\mathrm{GP}}(S)\bigr) \tag{6}
+\hat{y}(x) \;=\; g\bigl(w_1 \Lambda_{\mathrm{add}}(x) + w_2 \Lambda_{\mathrm{epi}}(x) + f_{\mathrm{GP}}(x)\bigr) \tag{6}
 $$
 
 ### 4. 评测基准与基线对比
-评测侧重湿实验高活性突变体的头部命中率与跨阶外推能力，在计算双突变非加性残差时剔除单突变已触及失活检测下限的样本，并同时对比线性单点加和 $\Delta E_{\mathrm{add}}$ 与最优一维单调变换 $g(\Delta E_{\mathrm{add}})$ 两个内部基线：
+评测侧重湿实验高活性突变体的头部命中率与跨阶外推能力，在计算双突变非加性残差时剔除单突变已触及失活检测下限的样本，并同时对比线性单点加和 $\Lambda_{\mathrm{add}}$ 与最优一维单调变换 $g(\Lambda_{\mathrm{add}})$ 两个内部基线：
 1. 酶活性多位点组合基准（ProteinGym 酶活性多突变子集、`TrpB`、`TEM-1`、`FolA`、`His3`）：汇报 Top-24 / Top-96 高活性命中率、`NDCG@10%`、按突变阶数 $k = 2, 3, 4, \ge 5$ 分层秩相关 $\rho_k$，以及补偿性符号上位性识别 AUROC。
 2. 热力学折叠双突变循环（MegaScale 双突变子集与 ProThermDB）：在自由能 $\Delta\Delta\Delta G$ 尺度上分别检验未见折叠与同源家族的物理耦合精度。
 3. 高阶景观少样本外推（`GB1` $20^4$、`AAV2`、`GFP` 及 `FLIP` / `Kermut` 低阶至高阶划分）：检验由 `24–96` 条 `1–2` 突变数据向 `3–8` 突变外推的头部命中率与不确定性校准。
@@ -90,9 +89,9 @@ $$
 | 评测条件 | 推理期外部输入 | 代表性对比基线 | 本特化方案机制 |
 | :--- | :--- | :--- | :--- |
 | 纯序列零样本 | $B_{\mathrm{ext}} = 0$，无实验标签 | `ESM-C`、`ESM-2`、`AIDO.Protein-16B`、`Profluent E1 (0-homolog)`、`DPLM` | 混合低掩码中段续训 + 式 (5) 共享顺序路径积分 |
-| 结构条件零样本 | $B_{\mathrm{ext}}^{\mathrm{3D}} > 0$（野生型结构），无标签 | `ProSST`、`SaProt`、`ESM-3`、`DPLM-2`、`ProteinMPNN` | 连续三维相对几何读取 + 共进化存储 + 口袋路径积分 |
-| 结构与同源零样本 | $B_{\mathrm{ext}}^{\mathrm{3D + MSA}} > 0$（结构 + 同源序列） | `AIDO.Protein-RAG-16B`、`VenusREM`、`PoET / PoET-2`、`Profluent E1 (K-homolog)`、`GEMME` | 双向主干内融合口袋几何与同源上下文计算条件上位性 |
-| 少样本酶活外推 | `24–96` 条低阶标签 $\to$ `3–8` 突变推荐 | `Kermut`、`ProteinNPT`、`ConFit`、`MULTI-evolve` | 分离 $\Delta E_{\mathrm{add}}$ 与 $\Delta E_{\mathrm{epi}}$，以单调链接函数 $g_{\theta}$ + GP 筛选下一轮样本 |
+| 结构条件零样本 | $B_{\mathrm{ext}}^{\mathrm{3D}} > 0$（野生型结构），无标签 | `ProSST`、`SaProt`、`ESM-3`、`DPLM-2`、`ProteinMPNN` | 连续 $SE(3)$ 几何读取 + 活性口袋路径积分 |
+| 结构与同源零样本 | $B_{\mathrm{ext}}^{\mathrm{3D + MSA}} > 0$（结构 + 同源序列） | `AIDO.Protein-RAG-16B`、`VenusREM`、`PoET / PoET-2`、`Profluent E1 (K-homolog)`、`GEMME` | 双向主干融合口袋几何与同源上下文计算条件上位性 |
+| 少样本酶活外推 | `24–96` 条低阶标签 $\to$ `3–8` 突变推荐 | `Kermut`、`ProteinNPT`、`ConFit`、`MULTI-evolve` | 分离 $\Lambda_{\mathrm{add}}$ 与 $\Lambda_{\mathrm{epi}}$，以单调链接函数 $g$ + GP 筛选下一轮样本 |
 
 ---
 
@@ -102,7 +101,7 @@ $$
 
 | 设计步骤 | 需测定的信息量与指标 | 对应的续训与推理决策 |
 | :--- | :--- | :--- |
-| 1. 增量需求核算 | 明确推理外部条件 $B_{\mathrm{ext}}^{\mathrm{task}}$；在小规模或首遍轨迹上测定任务增量需求 $\Delta K_{\mathrm{task}}$ 与单参容量 $c_{\mathrm{task}}$ | 由式 (1) 决定直接复用原主干续训（$\Delta P^* = 0$），还是按 $\Delta P^*$ 扩充条件模块或任务专家 |
-| 2. 混合中段续训 | 监控留出集基座指标、深层几何探针与校准误差 $\Delta_{\mathrm{cal}} \le 0.25\;\mathrm{bits/res}$ | 采用原预训练目标混合新任务目标并保留几何辅助监督，从基座恒定学习率平台后段切入续训 |
+| 1. 增量需求核算 | 明确推理外部条件 $B_{\mathrm{ext}}^{\mathrm{task}}$；在小规模或首遍轨迹上测定任务增量需求 $\Delta K_{\mathrm{task}}$ 与单参容量 $c_{\mathrm{task}}$ | 由式 (1) 判断直接复用原主干续训（低掩码局部任务 $\Delta P^* = 0$），或按 $\Delta P^*$ 扩充条件模块或任务专家 |
+| 2. 混合中段续训 | 监控留出集基座指标、深层几何探针与校准误差 $\Delta_{\mathrm{cal}} \le \Delta_{\mathrm{cal}}^*$ | 采用原预训练目标混合新任务目标并保留几何辅助监督，从基座恒定学习率平台后段切入续训 |
 | 3. 物理一致读出 | 检验输出打分的路径一致性、对称性或热力学循环误差 | 设计满足任务物理约束（如路径归一化、自由能反对称性或结合化学计量）的零样本打分方式 |
 | 4. 少样本实验闭环 | 首轮少量湿实验数据下的高活性头部命中率与后验不确定性校准 | 将零样本打分嵌入该实验测定机制对应的单调链接函数，结合冻结隐层高斯过程指导多轮合成 |

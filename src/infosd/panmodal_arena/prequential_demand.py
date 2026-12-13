@@ -278,7 +278,7 @@ def training_readings(
         if g >= w:
             point["online_level_bits_per_coded_token"] = float((cum_b[g] - cum_b[g - w]) / (cum_n[g] - cum_n[g - w]))
         if g in by_step:
-            for key in ("L_T", "L_H", "L_F", "delta_h_shared_cal", "delta_h_family", "Delta_cal"):
+            for key in ("L_T", "L_H", "L_F", "delta_h_global_cal", "delta_h_cluster", "Delta_cal"):
                 point[key] = float(by_step[g][key])
         curve.append(point)
 
@@ -324,7 +324,7 @@ def monitored_slope_noise(
         raise ValueError("evaluations are not equally spaced in realized tokens")
     dx = float(spacing.mean())
     out: dict[str, Any] = {"n_evaluations": len(kept), "evaluation_spacing_gtokens": dx, "gains": {}}
-    for key in ("delta_h_shared_cal", "delta_h_family"):
+    for key in ("delta_h_global_cal", "delta_h_cluster"):
         y = np.asarray([float(m[key]) for m in kept], dtype=np.float64)
         sigma = float(np.sqrt(np.mean(np.diff(y, n=2) ** 2) / 6.0))
         out["gains"][key] = {

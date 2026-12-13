@@ -14,7 +14,7 @@ Supports **both** ``mode="seq_only"`` (``<mask_struct>`` + official
 
 1. Exact ``O(L)`` leave-one-out masked marginal AA20 log-probabilities
    (``site_conditional_logprobs``), ``score_variants``, ``exact_pll``,
-   ``pll_8fold``, and ``score_r4_context``.
+   ``pll_8fold``, and ``score_sequence_context``.
 2. Unmasked (``p=0``) frozen hidden-state extraction over the AA-half residue
    span (``blocks[(L-1)//2]`` & ``blocks[L-1]``, ``[mean, cls]`` -> ``(N, 4, H)``
    or ``project_four_blocks`` -> ``(N, 1024)`` where ``0:512`` = ``R_mid`` and
@@ -1761,7 +1761,7 @@ class DPLM2Adapter:
         return {"sensitivity": sym.astype(np.float32), "couplings": mat.astype(np.float32)}
 
     @torch.no_grad()
-    def score_r4_context(
+    def score_sequence_context(
         self,
         target: str,
         context_items: Sequence[str] = (),

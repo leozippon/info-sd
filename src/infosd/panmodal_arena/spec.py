@@ -7,7 +7,6 @@ import math
 import re
 from typing import Any
 
-from ..architectures.engram import distinct_primes_near
 from ..architectures.spec import AA20, AA_TO_ID, LN2, LOG2_20, VOCAB_AA, slugify_token
 from ..core.io import assert_no_forbidden_infra_strings
 
@@ -16,7 +15,7 @@ ARENA_RUN_RECEIPT_SCHEMA: str = "panmodal_arena_run_receipt"
 ARENA_CHECKPOINT_SCHEMA: str = "panmodal_arena_checkpoint"
 ARENA_SUMMARY_SCHEMA: str = "panmodal_arena_step1_summary"
 
-# Token & track constants (aligned with architectures/engram.py anti-leakage alphabet)
+# Token & track constants
 MASK_AA_ID: int = 20
 ALT_MASK_AA_ID: int = 21
 PAD_AA_ID: int = 22
@@ -44,10 +43,7 @@ AUX_BURIAL_DIM: int = 2
 PROSST_PAIR_RANK: int = 8
 PROSST_REL_POS_BINS: int = 65  # [-32..+32]
 DEFAULT_HOMOLOG_K: int = 4
-DEFAULT_ENGRAM_ORDERS: tuple[int, ...] = (3, 4, 5)
-DEFAULT_ENGRAM_HEADS: int = 2
 CHAMPION_ATTNRES_BLOCKS: int = 4
-BIFURCATED_ENGRAM_FRACTION: float = 0.10
 ONLINE_DELTA_CAL_GUARDRAIL: float = 0.25
 
 SOTA_GATEKEEPER_FAMILIES: tuple[str, ...] = (
@@ -60,7 +56,6 @@ SOTA_GATEKEEPER_FAMILIES: tuple[str, ...] = (
 
 CHAMPION_ISD_CANDIDATE_FAMILIES: tuple[str, ...] = (
     "isd_champion_moe_attnres_se3",
-    "isd_champion_moe_engram_attnres_se3",
 )
 
 ACTIVE_ISD_CANDIDATE_FAMILIES: tuple[str, ...] = CHAMPION_ISD_CANDIDATE_FAMILIES
@@ -190,11 +185,11 @@ class ArenaModelSpec:
     # removal is on the post-launch list, to be done deliberately with the dependent suites run. Please do not
     # re-raise it as dead code here; it is retained knowingly.
     k_loop: int = 2
-    # Compact 3,4,5-mer Engram parameters
+    # Inert config_sha256 compatibility fields (carried without active module, like k_loop/lambda_flow)
     engram_d_mem: int = 128
     engram_target_table_params: int = 0
-    engram_n_heads: int = DEFAULT_ENGRAM_HEADS
-    engram_orders: tuple[int, ...] = DEFAULT_ENGRAM_ORDERS
+    engram_n_heads: int = 2
+    engram_orders: tuple[int, ...] = (3, 4, 5)
     # Conditioning & dropout invariants
     p_chain_struct_drop: float = 0.40
     p_res_struct_drop: float = 0.30
@@ -273,10 +268,6 @@ class ArenaModelSpec:
         return self.is_champion_fusion_isd_candidate
 
     @property
-    def uses_engram(self) -> bool:
-        return self.arch_family == "isd_champion_moe_engram_attnres_se3"
-
-    @property
     def supports_3d_conditioning(self) -> bool:
         return self.is_isd_candidate or self.arch_family in (
             "sota_prosst_saprot",
@@ -349,8 +340,8 @@ class ArenaModelSpec:
             k_loop=int(data.get("k_loop", 2)),
             engram_d_mem=int(data.get("engram_d_mem", 128)),
             engram_target_table_params=int(data.get("engram_target_table_params", 0)),
-            engram_n_heads=int(data.get("engram_n_heads", DEFAULT_ENGRAM_HEADS)),
-            engram_orders=tuple(int(x) for x in data.get("engram_orders", DEFAULT_ENGRAM_ORDERS)),
+            engram_n_heads=int(data.get("engram_n_heads", 2)),
+            engram_orders=tuple(int(x) for x in data.get("engram_orders", (3, 4, 5))),
             p_chain_struct_drop=float(data.get("p_chain_struct_drop", 0.40)),
             p_res_struct_drop=float(data.get("p_res_struct_drop", 0.30)),
             p_homolog_drop=float(data.get("p_homolog_drop", 0.50)),
@@ -359,27 +350,6 @@ class ArenaModelSpec:
             lambda_contact=float(data.get("lambda_contact", 0.05 if is_champ else 0.20)),
             lambda_burial=float(data.get("lambda_burial", 0.03 if is_champ else 0.15)),
         )
-
-
-def _exact_engram_table_params(
-    *,
-    orders: tuple[int, ...],
-    n_heads: int,
-    d_mem: int,
-    target_table_params: int,
-    layer_seed_offset: int = 0,
-) -> int:
-    """Exact prime-hashed Engram table parameter count matching `MultiHeadPrimeEngramLookup`."""
-    total_heads = len(orders) * int(n_heads)
-    base_dim, rem = divmod(int(d_mem), total_heads)
-    head_dims = tuple(base_dim + (1 if idx < rem else 0) for idx in range(total_heads))
-    raw_buckets = max(53, int(round(float(max(1, int(target_table_params))) / float(d_mem))))
-    primes = distinct_primes_near(
-        raw_buckets + int(layer_seed_offset) * 2,
-        total_heads,
-        step_stride=6 + 2 * (int(layer_seed_offset) % 5),
-    )
-    return int(sum(int(primes[i]) * int(head_dims[i]) for i in range(total_heads)))
 
 
 def exact_arena_param_breakdown(spec: ArenaModelSpec) -> dict[str, int]:
@@ -440,8 +410,7 @@ def exact_arena_param_breakdown(spec: ArenaModelSpec) -> dict[str, int]:
         p_ffn_per_blk = 3 * d * d_ff + d
         p_trunk_dense = n_l * (p_attn_per_blk + p_ffn_per_blk) + d
 
-    # 4. Architecture-specific trunk routing / homolog / engram projections
-    p_engram_tables = 0
+    # 4. Architecture-specific trunk routing / homolog projections
     if spec.is_champion_fusion_isd_candidate:
         # mid_norm: RMSNorm(d_model) anchoring mid-trunk representations h_mid
         p_trunk_dense += d
@@ -460,18 +429,6 @@ def exact_arena_param_breakdown(spec: ArenaModelSpec) -> dict[str, int]:
         p_hom_ctx = int(spec.max_homologs) * d + (4 * d * d + d + 2 * d_h)
         p_xattn = n_xattn * (4 * d * d + 3 * d + 2 * d_h)
         p_trunk_dense += p_hom_ctx + p_xattn
-
-    if spec.uses_engram:
-        d_mem = int(spec.engram_d_mem)
-        p_engram_tables = _exact_engram_table_params(
-            orders=spec.engram_orders,
-            n_heads=spec.engram_n_heads,
-            d_mem=d_mem,
-            target_table_params=spec.engram_target_table_params,
-            layer_seed_offset=0,
-        )
-        # mem_norm (d_mem) + ctx_norm (d) + w_ctx_gate (d*d_mem) + w_ctx_up (d*d_mem) + w_out (d_mem*d)
-        p_trunk_dense += 3 * d * d_mem + d + d_mem
 
     # 5. Output heads
     if fam == "sota_prosst_saprot":
@@ -494,9 +451,9 @@ def exact_arena_param_breakdown(spec: ArenaModelSpec) -> dict[str, int]:
         p_heads = VOCAB_AA * d
 
     p_trunk = p_trunk_dense + p_moe_experts_active
-    p_sparse_or_embed = p_embed + p_engram_tables + p_moe_experts_inactive
-    p_total = p_trunk_dense + p_moe_experts_total + p_embed + p_engram_tables + p_reader + p_heads
-    p_active = p_total - p_engram_tables - p_moe_experts_inactive
+    p_sparse_or_embed = p_embed + p_moe_experts_inactive
+    p_total = p_trunk_dense + p_moe_experts_total + p_embed + p_reader + p_heads
+    p_active = p_total - p_moe_experts_inactive
     p_compute_equiv = p_active
 
     return {
@@ -507,7 +464,6 @@ def exact_arena_param_breakdown(spec: ArenaModelSpec) -> dict[str, int]:
         "P_embed": int(p_embed),
         "P_reader": int(p_reader),
         "P_heads": int(p_heads),
-        "P_engram_tables": int(p_engram_tables),
         "P_moe_experts_total": int(p_moe_experts_total),
         "P_moe_experts_active": int(p_moe_experts_active),
         "P_moe_experts_inactive": int(p_moe_experts_inactive),
@@ -519,7 +475,6 @@ def solve_arena_scale(
     arch_family: str,
     target_p_total: str | int,
     *,
-    engram_fraction: float | None = None,
     max_seq_len: int = 1024,
 ) -> ArenaModelSpec:
     """Solve TensorCore-aligned `(n_layers, d_model, n_heads, d_ff)` matching `target_p_total` within ±3%.
@@ -601,8 +556,6 @@ def solve_arena_scale(
 
     is_champion = fam in CHAMPION_ISD_CANDIDATE_FAMILIES
     is_moe = (fam == "sota_aido_moe") or is_champion
-    is_engram = fam == "isd_champion_moe_engram_attnres_se3"
-    eff_engram_fraction = float(engram_fraction) if engram_fraction is not None else BIFURCATED_ENGRAM_FRACTION
     target_metric_key = "P_active" if (is_iso_active and is_moe) else "P_total"
 
     best_score: tuple[float, float, int, int, int] | None = None
@@ -655,7 +608,7 @@ def solve_arena_scale(
                 ideal_ff_ratio = 8.0 / 3.0
 
         d_mem = max(64, min(256, (d_model // 2 // 32) * 32))
-        eng_target = int(round(eff_engram_fraction * float(target))) if is_engram else 0
+        eng_target = 0
 
         for n_layers in range(min_l, max_l + 1):
             if is_champion:
@@ -770,7 +723,7 @@ def build_toy_arena_spec(
 ) -> ArenaModelSpec:
     """Build tiny CPU unit-test `ArenaModelSpec` (`d_model=64`) for any Arena architecture."""
     fam = canonicalize_arena_family(arch_family)
-    eng_target = 16_384 if fam == "isd_champion_moe_engram_attnres_se3" else 0
+    eng_target = 0
     tmp = ArenaModelSpec(
         arch_family=fam,
         scale_tier="toy_64d",
@@ -846,12 +799,7 @@ class ArenaRunSpec:
         if self.epochs < 1:
             raise ValueError(f"epochs must be >= 1, got {self.epochs}")
         if float(self.engram_weight_decay) < 0.0:
-            default_ewd = (
-                0.01
-                if (self.model_spec.is_champion_fusion_isd_candidate and self.model_spec.uses_engram)
-                else 0.0
-            )
-            object.__setattr__(self, "engram_weight_decay", default_ewd)
+            object.__setattr__(self, "engram_weight_decay", 0.0)
         ms = tuple(sorted({int(e) for e in self.milestone_epochs if 1 <= int(e) <= self.epochs} | {int(self.epochs)}))
         object.__setattr__(self, "milestone_epochs", ms)
 
@@ -893,11 +841,7 @@ class ArenaRunSpec:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ArenaRunSpec:
         mspec = ArenaModelSpec.from_dict(data["model_spec"])
-        default_ewd = (
-            0.01
-            if (mspec.is_champion_fusion_isd_candidate and mspec.uses_engram)
-            else 0.0
-        )
+        default_ewd = 0.0
         return cls(
             run_id=str(data["run_id"]),
             pool_type=str(data["pool_type"]),
@@ -1078,11 +1022,8 @@ __all__ = [
     "AUX_CONTACT_PROJ_DIM",
     "ArenaModelSpec",
     "ArenaRunSpec",
-    "BIFURCATED_ENGRAM_FRACTION",
     "CHAMPION_ATTNRES_BLOCKS",
     "CHAMPION_ISD_CANDIDATE_FAMILIES",
-    "DEFAULT_ENGRAM_HEADS",
-    "DEFAULT_ENGRAM_ORDERS",
     "DEFAULT_HOMOLOG_K",
     "ISD_CANDIDATE_FAMILIES",
     "LN2",

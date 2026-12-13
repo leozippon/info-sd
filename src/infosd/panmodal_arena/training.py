@@ -23,13 +23,13 @@ import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from ..core.io import write_json_with_sha256
-from ..memory_capacity.optimizers import (
+from ..core.fold_geometry import discretize_local_3di_fallback, encode_3di_sequence
+from ..core.optimizers import (
     DEFAULT_MUON_MOMENTUM,
     DEFAULT_MUON_NS_STEPS,
     MuonWithAdamW,
     set_optimizer_lr,
 )
-from ..multimodal.data import discretize_local_3di_fallback, encode_3di_sequence
 from ..provenance import (
     collect_runtime_provenance,
     extract_recorded_config_sha256,
@@ -128,8 +128,6 @@ def _is_muon_eligible_arena_param(name: str, param: nn.Parameter) -> bool:
         "z1_emb",
         "hom_role_emb",
         "prosst_pair_bias",
-        "engram_embed",
-        "compact_engram",
         "lookup",
         "attnres_queries",
         "attnres_gates",
@@ -163,11 +161,7 @@ def build_arena_optimizer(
     spec = raw.spec
     opt_key = str(optimizer_name).strip().lower()
     if engram_weight_decay is None or float(engram_weight_decay) < 0.0:
-        eff_engram_wd = (
-            0.01
-            if (spec.is_champion_fusion_isd_candidate and spec.uses_engram)
-            else 0.0
-        )
+        eff_engram_wd = 0.0
     else:
         eff_engram_wd = float(engram_weight_decay)
 
@@ -175,7 +169,6 @@ def build_arena_optimizer(
     eff_muon_lr = float(muon_lr) * width_scale
 
     muon_stem: list[nn.Parameter] = []
-    engram_tables: list[nn.Parameter] = []
     adamw_decay: list[nn.Parameter] = []
     adamw_no_decay: list[nn.Parameter] = []
 
@@ -194,25 +187,19 @@ def build_arena_optimizer(
             continue
         lname = name.lower()
         is_ff_gate_weight = lname.endswith(("w_gate.weight", "w_ctx_gate.weight"))
-        if "engram_embed" in lname:
-            engram_tables.append(p)
-        elif opt_key == "muon" and _is_muon_eligible_arena_param(name, p):
+        if opt_key == "muon" and _is_muon_eligible_arena_param(name, p):
             muon_stem.append(p)
         elif p.ndim >= 2 and (is_ff_gate_weight or not any(tok in lname for tok in no_decay_tokens)):
             adamw_decay.append(p)
         else:
             adamw_no_decay.append(p)
 
-    eff_engram_lr = float(peak_lr)
     summary = {
         "optimizer": opt_key,
         "peak_adamw_lr": float(peak_lr),
-        "eff_engram_lr": round(eff_engram_lr, 7),
-        "eff_engram_weight_decay": round(eff_engram_wd, 6),
         "eff_muon_lr": round(eff_muon_lr, 7),
         "eff_muon_core_lr": round(eff_muon_lr, 7),  # receipt field; no active family has a looped core
         "n_params_muon": int(sum(p.numel() for p in muon_stem)),
-        "n_params_engram_adamw": int(sum(p.numel() for p in engram_tables)),
         "n_params_adamw_decay": int(sum(p.numel() for p in adamw_decay)),
         "n_params_adamw_no_decay": int(sum(p.numel() for p in adamw_no_decay)),
     }
@@ -222,15 +209,6 @@ def build_arena_optimizer(
         all_decay = muon_stem + adamw_decay
         if all_decay:
             groups.append({"params": all_decay, "weight_decay": float(weight_decay), "peak_lr": float(peak_lr)})
-        if engram_tables:
-            groups.append(
-                {
-                    "params": engram_tables,
-                    "weight_decay": eff_engram_wd,
-                    "lr": eff_engram_lr,
-                    "peak_lr": eff_engram_lr,
-                }
-            )
         if adamw_no_decay:
             groups.append({"params": adamw_no_decay, "weight_decay": 0.0, "peak_lr": float(peak_lr)})
         return (
@@ -256,16 +234,6 @@ def build_arena_optimizer(
                 "nesterov": True,
                 "ns_steps": DEFAULT_MUON_NS_STEPS,
                 "weight_decay": float(weight_decay),
-            }
-        )
-    if engram_tables:
-        groups.append(
-            {
-                "params": engram_tables,
-                "use_muon": False,
-                "lr": eff_engram_lr,
-                "peak_lr": eff_engram_lr,
-                "weight_decay": eff_engram_wd,
             }
         )
     if adamw_decay:

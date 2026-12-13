@@ -337,7 +337,7 @@ def _extract_complement_3di_batch(
     existing_3di_by_b32: Mapping[bytes, np.ndarray] | None = None,
 ) -> list[tuple[StreamingCandidate3D, np.ndarray]]:
     """Extract aligned `uint8[L]` Foldseek `3Di` tokens for complement 3D backbones without L3 homology eviction."""
-    from src.infosd.multimodal.data import discretize_local_3di_fallback, encode_3di_sequence
+    from src.infosd.core.fold_geometry import discretize_local_3di_fallback, encode_3di_sequence
 
     if not candidates_3d:
         return []
@@ -462,13 +462,13 @@ def prepare_consolidated_3layer_shield(
         build_layer1_forbidden_signatures,
         decode_packed_store_fast,
         extract_domainome_wildtypes,
-        load_existing_s2_2_3di_and_chains,
+        load_existing_cached_3di_and_chains,
         load_wt_backbones_3d_shield_targets,
         parse_afdb_ncaco_pdb_gz,
         parse_interpro_xml_links,
         stream_protein2ipr_layer1_index,
     )
-    from src.infosd.multimodal.data import ensure_foldseek_binary
+    from src.infosd.core.fold_geometry import ensure_foldseek_binary
 
     assert_safe_storage_mount(shield_dir, min_free_gib=min_free_gib, forbid_root_overlay=forbid_root_overlay)
     assert_safe_storage_mount(work_dir, min_free_gib=min_free_gib, forbid_root_overlay=forbid_root_overlay)
@@ -958,7 +958,7 @@ def prepare_consolidated_3layer_shield(
     # Optional cached 3Di table from s2_2 bundle
     n_cached_3di = 0
     if s2_2_bundle_dir is not None and s2_2_bundle_dir.is_dir():
-        z1_map, _ = load_existing_s2_2_3di_and_chains(
+        z1_map, _ = load_existing_cached_3di_and_chains(
             s2_2_bundle_dir,
             forbidden_sigs=forbidden_sigs,
             forbidden_shas=set(all_holdout_shas),
@@ -3667,7 +3667,7 @@ def _iter_tsv_records(path: Path) -> Iterator[tuple[str, str, str]]:
 
 
 def _iter_parquet_records(parquet_path: Path) -> Iterator[tuple[str, str, str]]:
-    """Stream `(short_id, omg_group_fam, sequence)` from an `OMG_prot50` parquet shard."""
+    """Stream `(short_id, unclustered_family_id, sequence)` from an `OMG_prot50` parquet shard."""
     pf = pq.ParquetFile(parquet_path)
     schema_names = set(pf.schema.names)
     id_col = "id" if "id" in schema_names else pf.schema.names[0]
@@ -3679,10 +3679,8 @@ def _iter_parquet_records(parquet_path: Path) -> Iterator[tuple[str, str, str]]:
             if not raw_seq:
                 continue
             rid_s = str(raw_id or "")
-            prefix = rid_s.split("|", 1)[0][:24] if "|" in rid_s else rid_s[:16]
-            fam = f"OMG:{prefix}" if prefix else "OMG:UNKN"
             short_id = f"OMG50_{hashlib.blake2b(rid_s.encode('utf-8'), digest_size=8).hexdigest()}"
-            yield short_id, fam, str(raw_seq).strip().upper()
+            yield short_id, "", str(raw_seq).strip().upper()
 
 
 MMSEQS_DBTYPE_AMINO_ACIDS: int = 0

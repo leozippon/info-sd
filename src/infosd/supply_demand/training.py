@@ -24,7 +24,7 @@ import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from ..core.io import write_json_with_sha256
-from ..memory_capacity.optimizers import build_named_optimizer, set_optimizer_lr
+from ..core.optimizers import build_named_optimizer, set_optimizer_lr
 from .corpus import NaturalBundle, sha256_file
 from .evaluation import (
     evaluate_megascale_ddg,

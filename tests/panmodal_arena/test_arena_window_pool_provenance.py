@@ -24,7 +24,8 @@ from src.infosd.panmodal_arena.spec import (  # noqa: E402
 
 
 def test_arena_summary_stamps_eq3_window_pool_provenance() -> None:
-    fam_a, fam_b = CHAMPION_ISD_CANDIDATE_FAMILIES
+    fam_a = CHAMPION_ISD_CANDIDATE_FAMILIES[0]
+    fam_b = "sota_aido_moe_iso_active"
 
     # Build controlled pure_random sat3600 + synthetic_gt_100m + synthetic_gt_hetero + natural M500/M1000/M2000
     dual_pool_recs: list[dict[str, Any]] = []
@@ -53,8 +54,8 @@ def test_arena_summary_stamps_eq3_window_pool_provenance() -> None:
             (dual_pool_recs, "synthetic_gt_100m_arena", 1.36 if fam == fam_a else 1.32),
             (hetero_recs, "synthetic_gt_hetero", 1.25 if fam == fam_a else 1.21),
         ):
-            m1 = {"epoch": 4, "delta_h_univ_cal": dh_u * 0.90, "Delta_cal": 0.002}
-            m2 = {"epoch": 12, "delta_h_univ_cal": dh_u, "Delta_cal": 0.003, "delta_h_spec_cal": 0.20}
+            m1 = {"epoch": 4, "delta_h_global_cal": dh_u * 0.90, "Delta_cal": 0.002}
+            m2 = {"epoch": 12, "delta_h_global_cal": dh_u, "Delta_cal": 0.003, "delta_h_cluster_cal": 0.20}
             container.append(
                 {
                     "schema": ARENA_RUN_RECEIPT_SCHEMA,
@@ -81,15 +82,15 @@ def test_arena_summary_stamps_eq3_window_pool_provenance() -> None:
                 {
                     "epoch": 4,
                     "realized_tokens_seen": 4 * d_tok,
-                    "delta_h_univ_cal": dh_u_n * 0.85,
-                    "delta_h_spec_cal": dh_s_n * 0.60,
+                    "delta_h_global_cal": dh_u_n * 0.85,
+                    "delta_h_cluster_cal": dh_s_n * 0.60,
                     "Delta_cal": 0.001,
                 },
                 {
                     "epoch": 12,
                     "realized_tokens_seen": 12 * d_tok,
-                    "delta_h_univ_cal": dh_u_n,
-                    "delta_h_spec_cal": dh_s_n,
+                    "delta_h_global_cal": dh_u_n,
+                    "delta_h_cluster_cal": dh_s_n,
                     "Delta_cal": 0.002,
                     "b_ext_3d_cal": 0.24,
                     "b_ext_homolog_cal": 0.03,

@@ -374,11 +374,11 @@ def test_build_3seed_queue_json_canonical_ids_and_config_hashes(tmp_path: Path) 
 
     raw_doc = json.loads(q_path.read_text(encoding="utf-8"))
     assert raw_doc["schema"] == ARENA_QUEUE_SCHEMA
-    assert raw_doc["n_runs"] == 9
+    assert raw_doc["n_runs"] == 6
     assert_no_forbidden_infra_strings(raw_doc, label="test_queue_json")
 
     specs = load_arena_queue_json(q_path)
-    assert len(specs) == 9
+    assert len(specs) == 6
 
     seen_run_ids: set[str] = set()
     cfg_shas_by_fam: dict[str, set[str]] = {f.arch_family: set() for f in NATURAL_M2000_TOP3_FINALISTS}
@@ -418,9 +418,8 @@ def test_build_3seed_queue_json_canonical_ids_and_config_hashes(tmp_path: Path) 
                     receipt_paths=[rec_path],
                 )
 
-    assert len(seen_run_ids) == 9
+    assert len(seen_run_ids) == 6
     assert "nat_m2000_35m_iso_active_isd_champion_moe_attnres_se3_mlm_15" in seen_run_ids
-    assert "nat_m2000_35m_iso_active_isd_champion_moe_engram_attnres_se3_mlm_15" in seen_run_ids
     assert "nat_m2000_35m_iso_active_sota_aido_moe_iso_active_mlm_15" in seen_run_ids
     assert "nat_m2000_35m_iso_active_sota_aido_moe_iso_active_mlm_15_seed20261217" in seen_run_ids
     assert "nat_m2000_35m_iso_active_isd_champion_moe_attnres_se3_mlm_15_seed20261227" in seen_run_ids
@@ -562,16 +561,16 @@ def test_end_to_end_multiseed_independent_eval_signed_spearman_b_ext_0_and_cachi
                 "final_milestone": {
                     "epoch": 24,
                     "arm_id": "M2000",
-                    "H_train": 3.90,
-                    "H_unseen_homolog": 3.94,
+                    "L_T": 3.90,
+                    "L_H": 3.94,
                     "H_unseen_homolog_at_T_uf": 3.94,
-                    "H_unseen_fold": float(LOG2_20 - dh_val + 0.0002),
-                    "H_unseen_fold_cal": float(LOG2_20 - dh_val),
+                    "L_F": float(LOG2_20 - dh_val + 0.0002),
+                    "L_F_cal": float(LOG2_20 - dh_val),
                     "Delta_cal": 0.0002,
                     "optimal_temperature": 1.02,
-                    "delta_h_univ_cal": dh_val,
-                    "delta_h_spec_cal": 0.055,
-                    "delta_h_res": 0.040,
+                    "delta_h_global_cal": dh_val,
+                    "delta_h_cluster_cal": 0.055,
+                    "delta_h_instance": 0.040,
                     "lr_contact_p_at_l": 0.08 - 0.02 * f_i,
                     "lr_contact_auroc": 0.71 - 0.05 * f_i,
                     "final_burial_r2": 0.24 - 0.04 * f_i,
@@ -683,7 +682,7 @@ def test_end_to_end_multiseed_independent_eval_signed_spearman_b_ext_0_and_cachi
         [sel_univ_expected[("sota_aido_moe", s)] for s in seeds],
         dtype=np.float64,
     )
-    c_stat = sel_tbl["by_model"]["isd_champion_moe_attnres_se3"]["metrics"]["delta_h_shared_cal"]
+    c_stat = sel_tbl["by_model"]["isd_champion_moe_attnres_se3"]["metrics"]["delta_h_global_cal"]
     assert c_stat["mean"] == pytest.approx(float(np.mean(c_vals)))
     assert c_stat["sample_std"] == pytest.approx(float(np.std(c_vals, ddof=1)))
     assert c_stat["pop_std"] == pytest.approx(float(np.std(c_vals, ddof=0)))
@@ -691,7 +690,7 @@ def test_end_to_end_multiseed_independent_eval_signed_spearman_b_ext_0_and_cachi
     assert c_stat["max"] == pytest.approx(float(np.max(c_vals)))
 
     paired_sel = sel_tbl["paired_seed_differences"]["isd_champion_moe_attnres_se3_minus_sota_aido_moe"][
-        "delta_h_shared_cal"
+        "delta_h_global_cal"
     ]
     assert paired_sel["mean"] == pytest.approx(float(np.mean(c_vals - a_vals)))
     assert paired_sel["all_seeds_positive"] is True
@@ -705,23 +704,17 @@ def test_end_to_end_multiseed_independent_eval_signed_spearman_b_ext_0_and_cachi
     ind_tbl = summary["independent_holdout_3seed_summary"]
     assert set(ind_tbl["by_model"].keys()) == {
         "isd_champion_moe_attnres_se3",
-        "isd_champion_moe_engram_attnres_se3",
         "sota_aido_moe",
     }
     assert set(ind_tbl["paired_seed_differences"].keys()) == {
         "isd_champion_moe_attnres_se3_minus_sota_aido_moe",
-        "isd_champion_moe_engram_attnres_se3_minus_sota_aido_moe",
-        "engram_minus_no_engram",
     }
 
-    # Verify 3D external conditioning gain is populated for ISD champions and None for pure-seq sota_aido_moe
+    # Verify 3D external conditioning gain is populated for ISD champion and None for pure-seq sota_aido_moe
     assert ind_tbl["by_model"]["isd_champion_moe_attnres_se3"]["metrics"]["b_ext_3d_cal_ind"]["mean"] is not None
-    assert (
-        ind_tbl["by_model"]["isd_champion_moe_engram_attnres_se3"]["metrics"]["b_ext_3d_cal_ind"]["mean"] is not None
-    )
     assert ind_tbl["by_model"]["sota_aido_moe"]["metrics"]["b_ext_3d_cal_ind"]["mean"] is None
 
-    # Verify delta_h_univ_cal_ind == LOG2_20 - H_ind_unseen_fold_cal and signed negative Spearman preserved!
+    # Verify delta_h_global_cal_ind == LOG2_20 - H_ind_unseen_fold_cal and signed negative Spearman preserved!
     champ_seed1_uf_rho = ind_tbl["by_model"]["isd_champion_moe_attnres_se3"]["metrics"][
         "proteingym_unseen_fold_spearman_ind"
     ]["per_seed"][str(CANONICAL_SEED1)]
@@ -737,8 +730,8 @@ def test_end_to_end_multiseed_independent_eval_signed_spearman_b_ext_0_and_cachi
     for rec in summary["per_checkpoint_independent_evaluations"]:
         assert rec["checkpoint_global_step"] == rec["checkpoint_total_steps"] == TOY_TOTAL_STEPS
         assert ("H_secondary_selection_uf_cal" in rec) == (rec["seed"] != FINALIST_SELECTION_SEED)
-        assert rec["delta_h_shared_cal_ind"] == pytest.approx(LOG2_20 - rec["H_ind_unseen_fold_cal"])
-        assert rec["delta_h_family_cal_ind"] == pytest.approx(
+        assert rec["delta_h_global_cal_ind"] == pytest.approx(LOG2_20 - rec["H_ind_unseen_fold_cal"])
+        assert rec["delta_h_cluster_cal_ind"] == pytest.approx(
             rec["H_ind_unseen_fold_cal"] - rec["H_ind_homolog_at_T_uf"]
         )
         assert rec["contact_conditioning_mode"] == "pure_sequence_b_ext_0"
@@ -781,7 +774,7 @@ def test_defective_checkpoint_fails_fast(tmp_path: Path, defect: str) -> None:
                 "config_sha256": cfg_sha,
                 "run_spec": rspec.to_dict(),
                 "training_geometry": {"total_steps": TOY_TOTAL_STEPS},
-                "final_milestone": {"epoch": 24, "delta_h_univ_cal": 0.31},
+                "final_milestone": {"epoch": 24, "delta_h_global_cal": 0.31},
             },
         )
         partial = defect == "partial_checkpoint" and rid == bad_rid
@@ -883,7 +876,7 @@ def test_legacy_natural_subset_and_m2000_multiseed_receipt_and_checkpoint_loadin
                     "final_milestone": {
                         "epoch": 24,
                         "arm_id": "M2000",
-                        "delta_h_univ_cal": 0.31 + 0.01 * s_i - 0.005 * f_i,
+                        "delta_h_global_cal": 0.31 + 0.01 * s_i - 0.005 * f_i,
                     },
                 },
             )
@@ -929,11 +922,11 @@ def test_legacy_natural_subset_and_m2000_multiseed_receipt_and_checkpoint_loadin
     assert main(cli_args) == 0
     doc = json.loads(out_json.read_text(encoding="utf-8"))
     assert doc["schema"] == SUMMARY_SCHEMA
-    assert len(doc["per_checkpoint_independent_evaluations"]) == 6
+    assert len(doc["per_checkpoint_independent_evaluations"]) == 4
 
     # Downgrade one cache file to LEGACY_CHECKPOINT_EVAL_CACHE_SCHEMA and verify re-run accepts it
     cache_files = sorted(cache_dir.glob("*.eval.json"))
-    assert len(cache_files) == 6
+    assert len(cache_files) == 4
     c0_doc = json.loads(cache_files[0].read_text(encoding="utf-8"))
     assert c0_doc["schema"] == CHECKPOINT_EVAL_CACHE_SCHEMA
     c0_doc["schema"] = LEGACY_CHECKPOINT_EVAL_CACHE_SCHEMA

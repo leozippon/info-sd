@@ -811,8 +811,8 @@ def test_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork(
     assert ms_a[0]["global_step"] == 10
     assert ms_a[-1]["global_step"] == final_step_a
     # Two evaluations never fill the default 6-evaluation slope window; records carry canonical keys only
-    assert ms_a[-1]["d_delta_h_shared_cal_dE"] is None
-    assert not {"delta_h_univ_cal", "delta_h_spec", "H_train"} & set(ms_a[-1])
+    assert ms_a[-1]["d_delta_h_global_cal_dE"] is None
+    assert {"delta_h_global_cal", "delta_h_cluster", "L_T", "L_H", "L_F", "L_F_cal"} <= set(ms_a[-1])
     assert ms_a[-1]["consumed_tokens"] == ms_a[-1]["realized_tokens_seen"]
     assert summary_a["online_guardrail"]["threshold_bits"] == pytest.approx(ONLINE_DELTA_CAL_GUARDRAIL)
 
@@ -934,7 +934,7 @@ def test_dual_track_flagship_lifecycle_preemption_resume_and_track_b_fork(
     archived_jsons = sorted(paths_ms.milestones_dir.glob("*.json"))
     assert len(archived_jsons) >= 3
     sample_arch = json.loads(archived_jsons[0].read_text(encoding="utf-8"))
-    assert "delta_h_shared_cal" in sample_arch["milestone"]
+    assert "delta_h_global_cal" in sample_arch["milestone"]
     assert "Delta_cal" in sample_arch["milestone"]
 
 
@@ -1064,7 +1064,7 @@ def test_strict_packed_vs_unpacked_forward_equivalence_and_finite_backward(tmp_p
             hom_ids_4[d_i, slot_k, :hlen] = torch.from_numpy(hseq.astype(np.int64))
             hom_val_4[d_i, slot_k] = True
 
-    for arch_fam in ("isd_champion_moe_attnres_se3", "isd_champion_moe_engram_attnres_se3"):
+    for arch_fam in ("isd_champion_moe_attnres_se3",):
         torch.manual_seed(20261209)
         spec = build_toy_arena_spec(arch_fam, max_seq_len=256)
         model = PanModalArenaModel(spec)
@@ -1790,8 +1790,8 @@ def test_realized_token_wsd_open_ended_plateau_retention_cap_and_legacy_compat(t
     assert 1_500 <= cd_start_s < 10_000  # Stopped automatically via online slope patience, well below the ceiling
     assert t_geom_s["cooldown_tokens"] == open_ended_cooldown_tokens(cd_start_s, 0.20)
     ms_s = sum_slope["milestones"]  # one evaluation per step: least-squares slopes start with the 6th
-    assert ms_s[4]["d_delta_h_shared_cal_dE"] is None
-    assert ms_s[5]["d_delta_h_shared_cal_dE"] is not None and ms_s[5]["d_delta_h_family_dE_se"] >= 0.0
+    assert ms_s[4]["d_delta_h_global_cal_dE"] is None
+    assert ms_s[5]["d_delta_h_global_cal_dE"] is not None and ms_s[5]["d_delta_h_cluster_dE_se"] >= 0.0
     # Without an epoch plan an epoch is one pass over the corpus's tokens, and each slope says so
     assert ms_s[4]["slope_realized_tokens_per_epoch"] is None
     assert ms_s[5]["slope_realized_tokens_per_epoch"] == pytest.approx(

@@ -18,7 +18,6 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.panmodal_arena.run_panmodal_flagship import keep_only_this_ranks_gpu  # noqa: E402
 import src.infosd.distributed_eval as dist_eval  # noqa: E402
-import src.infosd.memory_capacity.training as mc_training  # noqa: E402
 from src.infosd.supply_demand.heartbeat_watchdog import (  # noqa: E402
     main as heartbeat_watchdog_cli,
 )
@@ -63,7 +62,6 @@ def test_rank_with_one_visible_gpu_uses_it_and_ranks_sharing_a_node_take_their_o
 def test_ddp_20_minute_default_timeout_and_env_override() -> None:
     assert DEFAULT_DDP_TIMEOUT_MINUTES == 20
     assert sd_training.DEFAULT_DDP_TIMEOUT_MINUTES == 20
-    assert mc_training.DEFAULT_DDP_TIMEOUT_MINUTES == 20
     assert dist_eval.DEFAULT_EVAL_DDP_TIMEOUT_MINUTES == 20
 
     captured_sd: list[datetime.timedelta] = []
@@ -148,7 +146,7 @@ def test_live_heartbeat_staleness_helper_cli_and_cluster_watchdog(tmp_path: Path
     assert rep_stale["active_phase"] == "mlm_15"
     assert "stale_updated_utc" in rep_stale["reason"]
 
-    # Fallback to file st_mtime when updated_utc is absent (e.g. S3.4 _live.json format)
+    # Fallback to file st_mtime when updated_utc is absent
     mtime_p = tmp_path / "pure_seq_live.json"
     mtime_p.write_text(json.dumps({"run_id": "pure_seq_run", "global_step": 88, "train_mode": "wsd"}), encoding="utf-8")
     os.utime(mtime_p, (base_ts, base_ts))
@@ -172,45 +170,3 @@ def test_live_heartbeat_staleness_helper_cli_and_cluster_watchdog(tmp_path: Path
         )
         == 2
     )
-
-    # Verify scratch cluster watchdog helper (`Running` startup grace vs `>25 min` stall alert)
-    watchdog_path = Path(
-        "/home/lzp/.gemini/antigravity-cli/brain/f9bb5faa-b1d1-4a80-bece-33191f593689/scratch/check_cluster_heartbeat_watchdog.py"
-    )
-    if watchdog_path.is_file():
-        spec = importlib.util.spec_from_file_location("check_cluster_heartbeat_watchdog", watchdog_path)
-        assert spec is not None and spec.loader is not None
-        wd_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(wd_mod)
-
-        # Within startup grace -> never flagged stalled even if live.json hasn't synced yet
-        grace_res = wd_mod.evaluate_running_job_heartbeat(
-            job_name="c08-s35-epi-l0-m2000",
-            job_id="job-test-1",
-            job_status_code=10002,
-            running_elapsed_sec=600.0,
-            live_json_path=missing_p,
-            max_stale_sec=1500.0,
-            startup_grace_sec=1500.0,
-            now_epoch_sec=base_ts + 2000.0,
-        )
-        assert grace_res["stalled"] is False
-
-        # Running > 25 min with > 25 min stale live.json -> flagged stalled!
-        stall_res = wd_mod.evaluate_running_job_heartbeat(
-            job_name="c08-s35-epi-l0-m2000",
-            job_id="job-test-1",
-            job_status_code=10002,
-            running_elapsed_sec=2400.0,
-            live_json_path=live_p,
-            max_stale_sec=1500.0,
-            startup_grace_sec=1500.0,
-            now_epoch_sec=base_ts + 2000.0,
-        )
-        assert stall_res["stalled"] is True
-        assert stall_res["action"] == "stall_alert"
-
-
-# --------------------------------------------------------------------------- #
-# 3. Eq. (3) W = E_mem / E_gen Pool Provenance & Live Pan-Modal Natural-Subset Sizing Tests
-# --------------------------------------------------------------------------- #

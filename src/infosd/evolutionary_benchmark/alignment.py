@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import math
 import subprocess
 import tempfile
 from collections import defaultdict
@@ -15,6 +16,9 @@ import torch
 
 from ..supply_demand.corpus import THREE_TO_ONE, load_packed_split_npz
 from ..supply_demand.spec import AA20, VOCAB_AA
+
+LZ_BL_7_CLASSES: tuple[str, ...] = ("IMVL", "FWY", "G", "P", "CAST", "NHQED", "RK")
+AA20_INDEX: dict[str, int] = {aa: idx for idx, aa in enumerate(AA20)}
 
 GAP_CODE: int = VOCAB_AA  # 20
 _AA20_BYTES = np.frombuffer(AA20.encode("ascii"), dtype="S1")
@@ -517,3 +521,160 @@ def resolve_contact_mask_for_msa(
         if res is not None and res[1] > 0:
             return res[0], res[1], res[2], f"homolog_transfer:{s_acc}"
     return None
+
+
+def _read_fasta_sequences(path: Path) -> list[str]:
+    seqs: list[str] = []
+    cur: list[str] = []
+    for raw in Path(path).read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith(">"):
+            if cur:
+                seqs.append("".join(cur).upper())
+            cur = []
+        else:
+            cur.append("".join(line.split()).upper())
+    if cur:
+        seqs.append("".join(cur).upper())
+    return seqs
+
+
+def load_gemme_combined_matrix_from_work_dir(work_dir: Path) -> tuple[str, np.ndarray]:
+    """Reconstruct exact ``(L, 20)`` official GEMME combined effect matrix from ``work/``."""
+    work_dir = Path(work_dir)
+    focus_fa = work_dir / "focus.fasta"
+    if not focus_fa.is_file():
+        raise FileNotFoundError(f"Missing GEMME focus.fasta in {work_dir}")
+    wt_seqs = _read_fasta_sequences(focus_fa)
+    if not wt_seqs or any(ch not in AA20_INDEX for ch in wt_seqs[0]):
+        raise ValueError(f"Invalid WT sequence in {focus_fa}")
+    wt = wt_seqs[0]
+    length = len(wt)
+
+    combi_candidates = sorted(work_dir.glob("*_normPred_evolCombi.txt"))
+    if len(combi_candidates) == 1:
+        lines = [ln.strip().split() for ln in combi_candidates[0].read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if len(lines) == 21 and len(lines[0]) == length:
+            mat_direct = np.zeros((length, VOCAB_AA), dtype=np.float64)
+            valid_direct = True
+            for row in lines[1:]:
+                aa_tok = row[0].strip('"').upper()
+                if aa_tok not in AA20_INDEX or len(row) != length + 1:
+                    valid_direct = False
+                    break
+                ri = AA20_INDEX[aa_tok]
+                for col_j in range(length):
+                    cell = row[col_j + 1].strip('"')
+                    mat_direct[col_j, ri] = 0.0 if cell == "NA" else float(cell)
+            if valid_direct:
+                for col_j, wt_ch in enumerate(wt):
+                    mat_direct[col_j, AA20_INDEX[wt_ch]] = 0.0
+                return wt, mat_direct
+
+    jet_path = work_dir / "focus_jet.res"
+    ali_path = work_dir / "alignment.fasta"
+    epi_path = work_dir / "focus_pred_evolEpi.txt"
+    for req in (jet_path, ali_path, epi_path):
+        if not req.is_file():
+            raise FileNotFoundError(f"Missing GEMME artifact {req.name} in {work_dir}")
+
+    jet_lines = [ln.split() for ln in jet_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    hdr = jet_lines[0]
+    trace_col = hdr.index("traceMax") if "traceMax" in hdr else hdr.index("trace")
+    trace = np.asarray([float(r[trace_col]) for r in jet_lines[1:]], dtype=np.float64)
+    if trace.shape != (length,):
+        raise ValueError(f"{jet_path}: trace length {trace.shape} != WT length {length}")
+
+    ali_seqs = _read_fasta_sequences(ali_path)
+    if not ali_seqs or len(ali_seqs[0]) != length:
+        raise ValueError(f"{ali_path}: query length mismatch vs focus.fasta ({length})")
+
+    nb_seqs = np.zeros((VOCAB_AA, length), dtype=np.float64)
+    for seq in ali_seqs:
+        if len(seq) < length:
+            continue
+        for j in range(length):
+            idx = AA20_INDEX.get(seq[j])
+            if idx is not None:
+                nb_seqs[idx, j] += 1.0
+
+    nbseqs_alph: dict[str, np.ndarray] = {}
+    aa_to_cls: dict[str, str] = {}
+    for cls in LZ_BL_7_CLASSES:
+        rows = [AA20_INDEX[ch] for ch in cls]
+        nbseqs_alph[cls] = nb_seqs[rows, :].sum(axis=0)
+        for ch in cls:
+            aa_to_cls[ch] = cls
+    max_ref_val = float(sum(nbseqs_alph.values()).max())
+    if max_ref_val <= 1.0:
+        raise ValueError(f"{ali_path}: degenerate alignment depth maxRefVal={max_ref_val}")
+
+    epi_lines = [ln.strip().split() for ln in epi_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    evol_dist = np.zeros((VOCAB_AA, length), dtype=np.float64)
+    for row in epi_lines[1:]:
+        aa_ch = row[0].strip('"').upper()
+        ri = AA20_INDEX[aa_ch]
+        if len(row) != length + 1:
+            raise ValueError(f"{epi_path}: row {aa_ch} has {len(row) - 1} cols, expected {length}")
+        evol_dist[ri, :] = [float(x) for x in row[1:]]
+
+    is_na = np.zeros((VOCAB_AA, length), dtype=bool)
+    for j in range(length):
+        wt_ch = wt[j]
+        for ri, ch in enumerate(AA20):
+            if ch != wt_ch and nb_seqs[ri, j] <= 1.0:
+                is_na[ri, j] = True
+
+    valid_ed = evol_dist[~is_na]
+    max_ed = float(valid_ed.max()) if valid_ed.size > 0 and float(valid_ed.max()) > 0.0 else 1.0
+    log_inv_ref = math.log(1.0 / max_ref_val)
+    alpha = 0.6
+
+    mat = np.zeros((length, VOCAB_AA), dtype=np.float64)
+    for j in range(length):
+        wt_ch = wt[j]
+        cls_wt = aa_to_cls[wt_ch]
+        for ri, ch in enumerate(AA20):
+            if ch == wt_ch:
+                mat[j, ri] = 0.0
+                continue
+            cls_mut = aa_to_cls[ch]
+            ratio = math.log(max(1.0, float(nbseqs_alph[cls_mut][j])) / float(nbseqs_alph[cls_wt][j]))
+            val = -log_inv_ref if is_na[ri, j] else (float(evol_dist[ri, j]) / max_ed) * log_inv_ref * (-1.0)
+            mat[j, ri] = -(alpha * val - (1.0 - alpha) * ratio) * float(trace[j])
+    return wt, mat
+
+
+def load_domain_gemme_matrix(
+    domain_dir: Path,
+    *,
+    expected_wt: str | None = None,
+) -> tuple[str, np.ndarray, int]:
+    """Load and average all official repeat GEMME ``(L, 20)`` matrices under ``<domain_dir>/``."""
+    domain_dir = Path(domain_dir)
+    if not domain_dir.is_dir():
+        raise FileNotFoundError(f"GEMME domain directory not found: {domain_dir}")
+
+    work_dirs = sorted(domain_dir.glob("**/repeat*/work"))
+    if not work_dirs and (domain_dir / "work").is_dir():
+        work_dirs = [domain_dir / "work"]
+    if not work_dirs:
+        raise FileNotFoundError(f"No GEMME repeat*/work directories found under {domain_dir}")
+
+    matrices: list[np.ndarray] = []
+    wt_ref: str | None = None
+    for wd in work_dirs:
+        wt, mat = load_gemme_combined_matrix_from_work_dir(wd)
+        if wt_ref is None:
+            wt_ref = wt
+        elif wt != wt_ref:
+            raise ValueError(f"WT mismatch across GEMME repeats in {domain_dir}: {wt!r} vs {wt_ref!r}")
+        if expected_wt is not None and wt != expected_wt:
+            raise ValueError(f"{domain_dir.name}: GEMME WT ({len(wt)} aa) != expected WT ({len(expected_wt)} aa)")
+        matrices.append(mat)
+
+    mean_mat = np.mean(np.stack(matrices, axis=0), axis=0)
+    assert wt_ref is not None
+    return wt_ref, mean_mat, len(matrices)

@@ -1,0 +1,314 @@
+"""CLI runner for supply-demand alignment and training dynamics across groups and proportional scales."""
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import os
+from pathlib import Path
+import sys
+from typing import Any
+
+import numpy as np
+import torch
+import torch.distributed as dist
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.infosd.core.io import write_json_with_sha256
+from src.infosd.closed_loop.alignment import (
+    ALIGNMENT_GROUPS,
+    AlignmentRunConfig,
+    compute_theoretical_p_star,
+    run_alignment_experiment,
+)
+from src.infosd.closed_loop.backbone import PROPORTIONAL_LAYERS_ALIGNMENT, ProportionalConfig, canonicalize_struct_mode
+from src.infosd.closed_loop.data import ClosedLoopCorpus, init_closed_loop_distributed, load_holdout_sets, sanitize_json
+from src.infosd.closed_loop.demand_fit import predict_corpus_k_reuse
+
+
+def _load_json_auto(path: Path | None) -> dict[str, Any] | None:
+    if path is None or not path.exists():
+        return None
+    if path.suffix == ".gz":
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            return json.load(fh)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _cluster_counts_from_npz(npz_path: Path | None) -> np.ndarray | None:
+    if npz_path is None or not npz_path.is_file():
+        return None
+    corp = ClosedLoopCorpus.from_npz(npz_path)
+    _, counts = np.unique(corp.cluster_ids, return_counts=True)
+    return counts
+
+
+def compute_all_preregistered_p_star(
+    demand_dir: Path,
+    supply_dir: Path,
+    *,
+    bundle_dir: Path | None = None,
+    struct_mode: str = "se3_jitter",
+) -> dict[str, Any]:
+    """Compute pre-registered Eq. (3) P* = [K_reuse - B_ext]_+ / c for all 6 alignment groups."""
+    k_m64: float | None = None
+    k_m1024: float | None = None
+    b_ext = 0.0
+    k_global_fit: float | None = None
+    alpha_fit: float | None = None
+    a_asymp_fit: float | None = None
+    kappa_fit: float | None = None
+
+    for p in sorted(demand_dir.glob("*.json")):
+        if p.name.endswith(".sha256"):
+            continue
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        exp = str(doc.get("experiment", ""))
+        if exp == "demand_inter_cluster_power_law":
+            pfit = doc.get("power_law_fit") or {}
+            if pfit.get("K_global") is not None and pfit.get("alpha") is not None:
+                k_global_fit = float(pfit["K_global"])
+                alpha_fit = float(pfit["alpha"])
+            continue
+        if exp == "demand_intra_cluster_saturation":
+            sfit = doc.get("saturation_fit") or {}
+            if sfit.get("A_asymptotic_bits_per_cluster") is not None and sfit.get("kappa_log_saturation") is not None:
+                a_asymp_fit = float(sfit["A_asymptotic_bits_per_cluster"])
+                kappa_fit = float(sfit["kappa_log_saturation"])
+            continue
+        # Direct 16M-token alignment corpus prequential receipt (never match n=1 or n=64 sub-corpora)
+        d_toks = int(doc.get("D_tokens", 0))
+        if d_toks >= 15_000_000 and "K_reuse" in doc:
+            n_cl = int(doc.get("M_clusters", 0))
+            if n_cl == 64 or "m64" in p.stem.lower():
+                k_m64 = float(doc["K_reuse"])
+            elif n_cl == 1024 or "m1024" in p.stem.lower():
+                k_m1024 = float(doc["K_reuse"])
+
+    c_by_obj: dict[str, list[float]] = {"ar": [], "mlm_15": [], "oa_uniform": []}
+    for p in sorted(supply_dir.glob("*.json")):
+        if p.name.endswith(".sha256"):
+            continue
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if doc.get("experiment") == "supply_external_b_ext":
+            summary = doc.get("b_ext_summary") or {}
+            mode_table = summary.get("by_mode") or {}
+            if struct_mode in mode_table and mode_table[struct_mode].get("B_ext") is not None:
+                b_ext = float(mode_table[struct_mode]["B_ext"])
+            elif summary.get("B_ext") is not None:
+                b_ext = float(summary["B_ext"])
+            seq_doc = doc.get("seq_only") or {}
+            if k_m64 is None and int(seq_doc.get("D_tokens", 0)) >= 15_000_000 and seq_doc.get("K_reuse") is not None:
+                k_m64 = float(seq_doc["K_reuse"])
+        elif doc.get("experiment") == "supply_capacity_calibration":
+            obj = str(doc["objective"])
+            if obj in c_by_obj:
+                c_by_obj[obj].append(float(doc["c_inf"]))
+
+    # Closed-form Eq. (1) + Eq. (5) evaluation on actual 16M corpus cluster histograms (n_1, ..., n_M)
+    if (k_m64 is None or k_m1024 is None) and all(
+        v is not None for v in (k_global_fit, alpha_fit, a_asymp_fit, kappa_fit)
+    ) and bundle_dir is not None:
+        al_sub = bundle_dir / "supply_demand_alignment" if (bundle_dir / "supply_demand_alignment").is_dir() else bundle_dir
+        if k_m64 is None:
+            cnt64 = _cluster_counts_from_npz(al_sub / "train_m64_16m.npz")
+            if cnt64 is not None:
+                k_m64 = predict_corpus_k_reuse(
+                    cnt64,
+                    k_global=float(k_global_fit),  # type: ignore[arg-type]
+                    a_asymp=float(a_asymp_fit),  # type: ignore[arg-type]
+                    alpha=float(alpha_fit),  # type: ignore[arg-type]
+                    kappa=float(kappa_fit),  # type: ignore[arg-type]
+                )["K_reuse"]
+        if k_m1024 is None:
+            cnt1024 = _cluster_counts_from_npz(al_sub / "train_m1024_16m.npz")
+            if cnt1024 is not None:
+                k_m1024 = predict_corpus_k_reuse(
+                    cnt1024,
+                    k_global=float(k_global_fit),  # type: ignore[arg-type]
+                    a_asymp=float(a_asymp_fit),  # type: ignore[arg-type]
+                    alpha=float(alpha_fit),  # type: ignore[arg-type]
+                    kappa=float(kappa_fit),  # type: ignore[arg-type]
+                )["K_reuse"]
+
+    c_inf_mean = {
+        obj: (float(sum(vals) / len(vals)) if vals else None)
+        for obj, vals in c_by_obj.items()
+    }
+    missing: list[str] = []
+    if k_m64 is None:
+        missing.append("K_reuse(M=64, 16M)")
+    if k_m1024 is None:
+        missing.append("K_reuse(M=1024, 16M)")
+    for obj, cv in c_inf_mean.items():
+        if cv is None:
+            missing.append(f"c_inf({obj})")
+    if missing:
+        raise ValueError(
+            f"Cannot pre-register P* across all 6 alignment groups; missing calibrated measurements: {missing}"
+        )
+
+    groups_out: dict[str, Any] = {}
+    for g_name, g_spec in ALIGNMENT_GROUPS.items():
+        obj = str(g_spec["objective"])
+        m_cl = int(g_spec["m_clusters"])
+        use_se3 = bool(g_spec["use_se3"])
+        eff_struct_mode = canonicalize_struct_mode(struct_mode) if use_se3 else "none"
+        k_val = float(k_m64 if m_cl == 64 else k_m1024)  # type: ignore[arg-type]
+        c_val = float(c_inf_mean[obj])  # type: ignore[arg-type]
+        b_val = b_ext if use_se3 else 0.0
+        entry = compute_theoretical_p_star(
+            k_reuse_bits=k_val, c_inf_bits_per_param=c_val, b_ext_bits=b_val
+        )
+        entry["struct_mode"] = eff_struct_mode
+        entry["eta_by_L"] = {
+            str(l_val): float(
+                c_val
+                * ProportionalConfig(l_val, obj, struct_mode=eff_struct_mode, use_se3=(eff_struct_mode == "se3_jitter")).exact_total_params
+                / max(1e-9, entry["net_demand_bits"])
+            )
+            for l_val in PROPORTIONAL_LAYERS_ALIGNMENT
+        }
+        groups_out[g_name] = entry
+
+    return {
+        "c_inf_by_objective": c_inf_mean,
+        "K_reuse_m64": k_m64,
+        "K_reuse_m1024": k_m1024,
+        "B_ext": b_ext,
+        "struct_mode": struct_mode,
+        "groups": groups_out,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bundle-dir", type=Path, default=None)
+    parser.add_argument("--train-npz", type=Path, default=None)
+    parser.add_argument("--homolog-npz", type=Path, default=None)
+    parser.add_argument("--unseen-fold-npz", type=Path, default=None)
+    parser.add_argument("--megascale-json", type=Path, default=None)
+    parser.add_argument("--proteingym-json", type=Path, default=None)
+    parser.add_argument("--demand-dir", type=Path, default=Path("results/demand_measurement"))
+    parser.add_argument("--supply-dir", type=Path, default=Path("results/supply_measurement"))
+    parser.add_argument("--p-star-json", type=Path, default=None)
+    parser.add_argument("--compute-p-star-only", action="store_true")
+    parser.add_argument("--group", choices=list(ALIGNMENT_GROUPS.keys()), default="m64_mlm15")
+    parser.add_argument("--struct-mode", choices=["none", "discrete_3di", "se3_jitter"], default=None)
+    parser.add_argument("--se3-dropout-prob", type=float, default=0.0)
+    parser.add_argument("--n-layers", type=int, default=8)
+    parser.add_argument("--precision", choices=["bf16", "fp32"], default="bf16")
+    parser.add_argument("--optimizer", choices=["muon", "adamw"], default="muon")
+    parser.add_argument("--peak-lr", type=float, default=None)
+    parser.add_argument("--muon-lr", type=float, default=None)
+    parser.add_argument("--lr-table", type=Path, default=None)
+    parser.add_argument("--lr-mult", type=float, default=1.0)
+    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--target-tokens-per-step", type=int, default=65536)
+    parser.add_argument("--micro-batch-seqs", type=int, default=64)
+    parser.add_argument("--eval-batch-size", type=int, default=64)
+    parser.add_argument("--total-epochs", type=int, default=150)
+    parser.add_argument("--skip-probes", action="store_true")
+    parser.add_argument("--seed", type=int, default=20261213)
+    parser.add_argument("--output-json", type=Path, required=True)
+    parser.add_argument("--resume-ckpt", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    dev, is_dist, rank = init_closed_loop_distributed(timeout_minutes=30)
+    try:
+        if args.compute_p_star_only:
+            p_doc = compute_all_preregistered_p_star(
+                args.demand_dir,
+                args.supply_dir,
+                bundle_dir=args.bundle_dir,
+                struct_mode=args.struct_mode or "se3_jitter",
+            )
+            if rank == 0:
+                write_json_with_sha256(args.output_json, sanitize_json(p_doc))
+            return 0
+
+        g_spec = ALIGNMENT_GROUPS[args.group]
+        m_cl = int(g_spec["m_clusters"])
+        if args.bundle_dir is not None:
+            bdir = args.bundle_dir
+            al_sub = bdir / "supply_demand_alignment" if (bdir / "supply_demand_alignment").is_dir() else bdir
+            bn_sub = bdir / "benchmarks" if (bdir / "benchmarks").is_dir() else bdir
+            train_path = args.train_npz or (al_sub / f"train_m{m_cl}_16m.npz")
+            if not train_path.exists():
+                train_path = al_sub / f"train_m{m_cl}.npz"
+            if not train_path.exists():
+                train_path = al_sub / "train.npz"
+            hom_path = args.homolog_npz or (al_sub / "holdout_H_set0.npz")
+            if not hom_path.exists():
+                hom_path = al_sub / "holdout_H_1024.npz"
+            if not hom_path.exists():
+                hom_path = al_sub / "unseen_homolog.npz"
+            uf_path = args.unseen_fold_npz or (al_sub / "holdout_F_set0.npz")
+            if not uf_path.exists():
+                uf_path = al_sub / "holdout_F_1024.npz"
+            if not uf_path.exists():
+                uf_path = al_sub / "unseen_fold.npz"
+            ms_path = args.megascale_json or (bn_sub / "megascale_ddg.json.gz")
+            pg_path = args.proteingym_json or (bn_sub / "proteingym_substitutions.json.gz")
+        else:
+            train_path = args.train_npz
+            hom_path = args.homolog_npz
+            uf_path = args.unseen_fold_npz
+            ms_path = args.megascale_json
+            pg_path = args.proteingym_json
+
+        assert train_path is not None and hom_path is not None and uf_path is not None
+        train_corpus = ClosedLoopCorpus.from_npz(train_path)
+        h_sets = load_holdout_sets(hom_path)
+        f_sets = load_holdout_sets(uf_path)
+
+        p_star_info = None
+        if args.p_star_json is not None and args.p_star_json.exists():
+            p_all = json.loads(args.p_star_json.read_text(encoding="utf-8"))
+            p_star_info = (p_all.get("groups") or {}).get(args.group)
+
+        resume_path = args.resume_ckpt or (
+            args.output_json.parent / f"ckpt_resume_{args.group}_L{args.n_layers}.pt"
+        )
+        cfg = AlignmentRunConfig(
+            group_name=args.group,
+            n_layers=args.n_layers,
+            precision=args.precision,
+            optimizer=args.optimizer,
+            peak_lr=args.peak_lr,
+            muon_lr=args.muon_lr,
+            lr_table_path=args.lr_table,
+            lr_mult=args.lr_mult,
+            weight_decay=args.weight_decay,
+            struct_mode_override=args.struct_mode,
+            se3_dropout_prob=args.se3_dropout_prob,
+            target_tokens_per_step=args.target_tokens_per_step,
+            micro_batch_seqs=args.micro_batch_seqs,
+            eval_batch_size=args.eval_batch_size,
+            total_epochs=args.total_epochs,
+            skip_probes=args.skip_probes,
+            seed=args.seed,
+        )
+        run_alignment_experiment(
+            cfg,
+            train_corpus=train_corpus,
+            h_corpus=h_sets,
+            f_corpus=f_sets,
+            p_star_info=p_star_info,
+            megascale_payload=_load_json_auto(ms_path),
+            proteingym_payload=_load_json_auto(pg_path),
+            output_json=args.output_json,
+            resume_ckpt_path=resume_path,
+            device=dev,
+        )
+    finally:
+        if is_dist:
+            dist.destroy_process_group()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

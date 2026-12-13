@@ -96,8 +96,8 @@ def test_multimodal_information_inequalities_and_shannon_identities(
         n_seen_families=8,
         device="cpu",
     )
-    assert ent["H_unseen_family_mixture_bits_per_res"] >= ent["H_res_unseen_families_bits_per_res"] - 1e-12
-    assert ent["I_S_family_unseen_bits_per_res"] >= -1e-12
+    assert ent["L_F_unseen_mixture"] >= ent["L_H_unseen_clusters"] - 1e-12
+    assert ent["I_S_cluster_unseen"] >= -1e-12
 
     # Pass an intentionally mismatched `h_unseen_fold_bits` to ensure Bug A can never recur
     metrics = compute_exact_multimodal_information_metrics(
@@ -108,7 +108,7 @@ def test_multimodal_information_inequalities_and_shannon_identities(
         uf_z2,
         ham,
         mm_params,
-        h_unseen_fold_bits=ent["H_unseen_fold_star_bits_per_res"],
+        h_unseen_fold_bits=ent["L_F_star"],
         family_pool_range=(8, 16),
         include_standard_errors=True,
         device="cpu",

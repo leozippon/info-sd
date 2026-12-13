@@ -7,7 +7,7 @@ warmup returns the ramp's slope rather than the model's, and returns it nearly e
 reports an absence of capacity effect that the window itself imposed. These helpers therefore restrict every
 fit to the plateau and refuse to report one too short to carry an uncertainty.
 
-Reusable gain follows the repository's convention, `delta_h_reuse = delta_h_shared_cal + delta_h_family`.
+Reusable gain follows the repository's convention, `delta_h_reuse = delta_h_global_cal + delta_h_cluster`.
 Because that sum equals `log2(20) - L_H_cal`, a fit to `L_H` carries the same information up to the calibration
 error `Delta_cal` and is not independent evidence; `fit_marginal_gain` therefore reports the reusable gain only.
 
@@ -78,7 +78,7 @@ def read_pilot_readouts(milestone_dir: str | Path) -> tuple[Readout, ...]:
         milestone = doc.get("milestone") if isinstance(doc, dict) else None
         if not isinstance(milestone, dict):
             continue
-        reuse = float(milestone["delta_h_shared_cal"]) + float(milestone["delta_h_family"])
+        reuse = float(milestone["delta_h_global_cal"]) + float(milestone["delta_h_cluster"])
         readout = Readout(
             realized_tokens=int(milestone["realized_tokens_seen"]),
             delta_h_reuse=reuse,

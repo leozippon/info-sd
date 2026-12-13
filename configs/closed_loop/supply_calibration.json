@@ -1,0 +1,28 @@
+{
+  "schema": "infosd_closed_loop_supply_config",
+  "seq_len": 256,
+  "vocab_size": 20,
+  "H_0": 4.321928094887362,
+  "target_bits_per_param": 7.20,
+  "steps_per_epoch_min": 25,
+  "max_global_batch_seqs": 2048,
+  "objectives": ["ar", "mlm_15", "oa_uniform"],
+  "max_epochs_by_objective": {
+    "ar": 2500,
+    "mlm_15": 25000,
+    "oa_uniform": 40000
+  },
+  "proportional_layers": [2, 4, 6, 8, 10, 13, 16, 20],
+  "optimizer": "muon",
+  "precision": "bf16",
+  "weight_decay": 0.0,
+  "plateau_rel_tol": 0.015,
+  "plateau_abs_tol_bpp": 0.02,
+  "plateau_consecutive_checks": 2,
+  "cooldown_fraction": 0.10,
+  "invariance_ablations": {
+    "optimizers": ["muon", "adamw"],
+    "precisions": ["bf16", "fp32"],
+    "weight_decays": [0.0, 0.01, 0.05]
+  }
+}

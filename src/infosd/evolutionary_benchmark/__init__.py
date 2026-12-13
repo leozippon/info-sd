@@ -1,6 +1,6 @@
 """Section 2.4 Explicit Evolutionary Information Benchmark (Profile, Potts PLL, GEMME).
 
-Quantifies explicit per-family evolutionary information demand ``K_spec`` (``bits/res``,
+Quantifies explicit per-family evolutionary information demand ``K_cluster`` (``bits/res``,
 temperature-calibrated ``Delta h^cal``, ``Delta_cal``, net pairwise gain ``Delta h_pair``,
 explicit parameter count ``P``, ``bits/param`` efficiency, and ``Gbit/Tbit`` scaling across ``M``)
 on the exact Section 2.1 held-out protein families and zero-shot DMS/MegaScale benchmarks.

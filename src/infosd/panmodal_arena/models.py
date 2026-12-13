@@ -27,7 +27,6 @@ except Exception:  # pragma: no cover
 _COMPILED_FLEX_ATTENTION: Any = None
 _FLEX_ATTENTION_DISABLED: bool = False
 
-from ..architectures.engram import MultiHeadPrimeEngramLookup
 from ..architectures.residual_routing import attnres_depth_aggregate, attnres_key_rmsnorm
 from .spec import (
     ALT_MASK_AA_ID,
@@ -1515,61 +1514,6 @@ class CrossHomologAttention(nn.Module):
         return torch.where(has_any.view(bsz, 1, 1), gated, torch.zeros_like(gated))
 
 
-class CompactSwiGLUEngram(nn.Module):
-    """Context-Gated Compact Multi-Order `3,4,5-mer` Engram with token-mask and output-dropout regularization."""
-
-    def __init__(self, spec: ArenaModelSpec) -> None:
-        super().__init__()
-        self.d_model = int(spec.d_model)
-        self.d_mem = int(spec.engram_d_mem)
-        self.token_mask_prob: float = 0.25
-        self.output_dropout: float = 0.15
-        self.lookup = MultiHeadPrimeEngramLookup(
-            orders=spec.engram_orders,
-            n_heads=spec.engram_n_heads,
-            d_mem=self.d_mem,
-            target_table_params=spec.engram_target_table_params,
-            is_causal=False,
-            layer_seed_offset=0,
-        )
-        self.mem_norm = RMSNorm(self.d_mem, eps=spec.norm_eps)
-        self.ctx_norm = RMSNorm(self.d_model, eps=spec.norm_eps)
-        self.w_ctx_gate = nn.Linear(self.d_model, self.d_mem, bias=False)
-        self.w_ctx_up = nn.Linear(self.d_model, self.d_mem, bias=False)
-        self.w_engram_out = nn.Linear(self.d_mem, self.d_model, bias=False)
-
-        nn.init.normal_(self.w_ctx_gate.weight, mean=0.0, std=0.02)
-        nn.init.normal_(self.w_ctx_up.weight, mean=0.0, std=0.02)
-        nn.init.normal_(self.w_engram_out.weight, mean=0.0, std=0.02 / math.sqrt(float(self.d_mem)))
-
-    def forward(
-        self,
-        h_stem: torch.Tensor,
-        input_ids: torch.Tensor,
-        valid_mask: torch.Tensor,
-        *,
-        doc_ids: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        eff_ids = input_ids
-        eff_valid = valid_mask & (doc_ids >= 0) if doc_ids is not None else valid_mask
-        if self.training and self.token_mask_prob > 0.0:
-            drop_tok = (torch.rand(input_ids.shape, device=input_ids.device) < self.token_mask_prob) & eff_valid
-            eff_ids = torch.where(drop_tok, torch.full_like(input_ids, MASK_AA_ID), input_ids)
-        e_raw = self.lookup(
-            eff_ids,
-            attention_mask=eff_valid,
-            inputs_are_shifted=False,
-            doc_ids=doc_ids,
-        ).to(dtype=h_stem.dtype)
-        e_norm = self.mem_norm(e_raw)
-        h_n = self.ctx_norm(h_stem)
-        ctx_swiglu = F.silu(self.w_ctx_gate(h_n)) * self.w_ctx_up(h_n)
-        out = self.w_engram_out(ctx_swiglu * e_norm)
-        if self.training and self.output_dropout > 0.0:
-            out = F.dropout(out, p=self.output_dropout, training=True)
-        return torch.where(eff_valid.unsqueeze(-1), out, torch.zeros_like(out))
-
-
 def _run_packed_cross_homolog_layer(
     cur_x: torch.Tensor,
     cross_layer: CrossHomologAttention,
@@ -1718,10 +1662,6 @@ class PanModalArenaModel(nn.Module):
         else:
             self.attnres_queries = None
             self.attnres_gates = None
-
-        self.compact_engram: CompactSwiGLUEngram | None = (
-            CompactSwiGLUEngram(spec) if spec.uses_engram else None
-        )
 
         # 6. Output heads
         out_std = 0.02 / math.sqrt(float(d))
@@ -2166,8 +2106,6 @@ class PanModalArenaModel(nn.Module):
                 x = _maybe_run_champ_xattn(x, l_idx)
                 if l_idx in end_to_mb:
                     mb_i = end_to_mb[l_idx]
-                    if mb_i == 0 and self.compact_engram is not None:
-                        x = x + self.compact_engram(x, seq_tok, v_mask, doc_ids=eff_doc_ids)
                     if knn_pack is not None:
                         if mb_i == knn_mb_0:
                             x = x + self.se3_reader.apply_knn_layer(0, x, knn_pack)
@@ -2360,9 +2298,6 @@ def count_arena_parameters(model: nn.Module) -> dict[str, int]:
         + _mod_params(cur.aux_head)
         + _mod_params(cur.final_burial_head)
     )
-    live_engram_tables = int(
-        sum(p.numel() for n, p in cur.named_parameters() if "engram_embed" in n)
-    )
     live_moe_experts_total = int(
         sum(
             p.numel()
@@ -2384,18 +2319,16 @@ def count_arena_parameters(model: nn.Module) -> dict[str, int]:
         - live_embed
         - live_reader
         - live_heads
-        - live_engram_tables
         - live_moe_experts_total
     )
     live_map = {
         "P_total": live_total,
-        "P_active": live_total - live_engram_tables - live_moe_experts_inactive,
+        "P_active": live_total - live_moe_experts_inactive,
         "P_trunk": live_trunk_dense + live_moe_experts_active,
-        "P_sparse_or_embed": live_embed + live_engram_tables + live_moe_experts_inactive,
+        "P_sparse_or_embed": live_embed + live_moe_experts_inactive,
         "P_embed": live_embed,
         "P_reader": live_reader,
         "P_heads": live_heads,
-        "P_engram_tables": live_engram_tables,
         "P_moe_experts_total": live_moe_experts_total,
         "P_moe_experts_active": live_moe_experts_active,
         "P_moe_experts_inactive": live_moe_experts_inactive,
@@ -2416,7 +2349,6 @@ __all__ = [
     "AuxLossFreeBatchedMoEFFN",
     "BatchedSparseTop2MoEFFN",
     "BiophysicalAuxHead",
-    "CompactSwiGLUEngram",
     "CrossHomologAttention",
     "FlashQKNormSelfAttention",
     "HomologContextualizer",

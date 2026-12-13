@@ -52,7 +52,7 @@ import torch
 from torch.utils.data import Dataset
 
 from ..core.amino_acids import AA20
-from ..multimodal.data import (
+from ..core.fold_geometry import (
     compute_virtual_cb,
     discretize_local_3di_fallback,
     encode_3di_sequence,

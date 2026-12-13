@@ -38,6 +38,7 @@ from collections import defaultdict
 from contextlib import nullcontext
 import inspect
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -2048,7 +2049,6 @@ class ProteinMPNNOpenEvaluator(OpenModelAuditEvaluator):
     ) -> dict[str, Any]:
         del batch_size, n_mlm15_draws, n_mdm_strata
         ctx = resolve_eval_dist_context(rank, world_size)
-        from src.infosd.supply_demand.panmodal_b_ext import build_shuffled_3d_panel
 
         already_shuffled = bool(records) and all(
             str(r.source_kind).endswith("_shuffled_control") for r in records
@@ -3046,7 +3046,6 @@ class DPLM2OpenEvaluator(OpenModelAuditEvaluator):
         ctx = resolve_eval_dist_context(rank, world_size)
         if self.adapter_struct is None:
             raise RuntimeError(f"{self.model_id}: struct_conditioned adapter not loaded")
-        from src.infosd.supply_demand.panmodal_b_ext import build_shuffled_3d_panel
 
         already_shuffled = bool(records) and all(
             str(r.source_kind).endswith("_shuffled_control") for r in records
@@ -3934,7 +3933,6 @@ class ProDiTOpenEvaluator(OpenModelAuditEvaluator):
     ) -> dict[str, Any]:
         del seq_reference_bits
         ctx = resolve_eval_dist_context(rank, world_size)
-        from src.infosd.supply_demand.panmodal_b_ext import build_shuffled_3d_panel
 
         already_shuffled = bool(records) and all(
             str(r.source_kind).endswith("_shuffled_control") for r in records
@@ -4597,7 +4595,6 @@ class ESM3OpenEvaluator(OpenModelAuditEvaluator):
     ) -> dict[str, Any]:
         del seq_reference_bits
         ctx = resolve_eval_dist_context(rank, world_size)
-        from src.infosd.supply_demand.panmodal_b_ext import build_shuffled_3d_panel
 
         already_shuffled = bool(records) and all(
             str(r.source_kind).endswith("_shuffled_control") for r in records
@@ -4750,7 +4747,7 @@ class MSATransformerOpenEvaluator(OpenModelAuditEvaluator):
             supports_sequence_splits=True,
             supports_3d_panel=False,
             supports_3d_ablation=False,
-            supports_msa_panel=True,
+            supports_msa_panel=False,
             extra_metadata={
                 "backend": getattr(adapter, "backend", "unknown"),
                 "readout_protocol": "mlm_aa20_m1_query_only",
@@ -4814,95 +4811,142 @@ class MSATransformerOpenEvaluator(OpenModelAuditEvaluator):
             world_size=world_size,
         )
 
-    def evaluate_msa_panel(
-        self,
-        msa_records: Sequence[Any],
-        *,
-        batch_size: int = 8,
-        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
-        eval_seed: int = 20261129,
-        max_calibration_positions: int = 65_536,
-    ) -> dict[str, Any]:
-        from src.infosd.supply_demand.panmodal_b_ext import (
-            MSA_DEPTH_SWEEP,
-            MSATransformerBExtEvaluator,
-            evaluate_msa_depth_sweep_panel,
-        )
-
-        msa_ev = MSATransformerBExtEvaluator(
-            self.adapter,
-            model_id=self.model_id,
-            n_mlm15_draws=n_mlm15_draws,
-            max_msa_depth=max(65, self.max_msa_depth),
-            batch_size=batch_size,
-        )
-        return evaluate_msa_depth_sweep_panel(
-            msa_ev,
-            msa_records,
-            depths=MSA_DEPTH_SWEEP,
-            eval_seed=eval_seed,
-            max_calibration_positions=max_calibration_positions,
-        )
-
-
-class CausalMSAOpenEvaluator(CausalAROpenEvaluator):
-    """Evaluates causal-MSA PLMs (``protgpt3-msa``, ``dayhoff-3b-msa``) at $M=1$ on sequence splits + $D \\in \\{0,1,4,16,64\\}$ on MSA panel."""
-
-    def __init__(
-        self,
-        *,
-        msa_b_ext_evaluator: Any,
-        max_positions: int = 4096,
-        extra_metadata: Mapping[str, Any] | None = None,
-    ) -> None:
-        super().__init__(
-            model_id=str(msa_b_ext_evaluator.model_id),
-            model=msa_b_ext_evaluator.model,
-            aa20_ids=msa_b_ext_evaluator.aa20_ids,
-            bos_prefix_ids=msa_b_ext_evaluator.bos_prefix_ids,
-            eos_suffix_ids=(),
-            max_positions=max_positions,
-            device=str(msa_b_ext_evaluator.device),
-            dtype=str(msa_b_ext_evaluator.dtype),
-            forward_fn=msa_b_ext_evaluator._forward_fn,
-            extra_metadata={
-                "msa_capable": True,
-                "separator_ids": list(msa_b_ext_evaluator.separator_ids),
-                "gap_token_id": msa_b_ext_evaluator.gap_token_id,
-                **(dict(extra_metadata) if extra_metadata else {}),
-            },
-        )
-        self.family_kind = "causal_msa"
-        self.supports_msa_panel = True
-        self._msa_b_ext = msa_b_ext_evaluator
-
-    def evaluate_msa_panel(
-        self,
-        msa_records: Sequence[Any],
-        *,
-        batch_size: int = 8,
-        n_mlm15_draws: int = DEFAULT_MLM15_DRAWS,
-        eval_seed: int = 20261129,
-        max_calibration_positions: int = 65_536,
-    ) -> dict[str, Any]:
-        del batch_size, n_mlm15_draws
-        from src.infosd.supply_demand.panmodal_b_ext import (
-            MSA_DEPTH_SWEEP,
-            evaluate_msa_depth_sweep_panel,
-        )
-
-        return evaluate_msa_depth_sweep_panel(
-            self._msa_b_ext,
-            msa_records,
-            depths=MSA_DEPTH_SWEEP,
-            eval_seed=eval_seed,
-            max_calibration_positions=max_calibration_positions,
-        )
-
-
 # --------------------------------------------------------------------------- #
-# 4E. Prot-T5 Encoder-Decoder Sentinel LOO Evaluator
+# 4E. Prot-T5 Encoder-Decoder Sentinel LOO Evaluator & Shuffled 3D Control
 # --------------------------------------------------------------------------- #
+
+
+def _sanitize_backbone_coords_ncaco(coords: np.ndarray, seq_len: int) -> np.ndarray:
+    """Ensure ``(seq_len, 4, 3)`` float32 finite ``[N, CA, C, O]`` coordinates."""
+    arr = np.asarray(coords, dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[1] < 4 or arr.shape[2] != 3:
+        raise ValueError(f"Expected (L, >=4, 3) backbone coords, got {arr.shape}")
+    arr = arr[:, :4, :].copy()
+    if arr.shape[0] == 0:
+        raise ValueError("Backbone coordinate donor must have length >= 1")
+    if not np.isfinite(arr).all():
+        offsets = np.array(
+            [[-1.458, 0.0, 0.0], [0.0, 0.0, 0.0], [1.525, 0.0, 0.0], [2.150, 1.060, 0.0]],
+            dtype=np.float32,
+        )
+        for i in range(arr.shape[0]):
+            ca = arr[i, 1]
+            if not np.isfinite(ca).all():
+                ca = np.array([float(i) * 3.8, 0.0, 0.0], dtype=np.float32)
+                arr[i, 1] = ca
+            for a_idx in (0, 2, 3):
+                if not np.isfinite(arr[i, a_idx]).all():
+                    arr[i, a_idx] = ca + offsets[a_idx]
+    if arr.shape[0] >= seq_len:
+        return arr[:seq_len].copy()
+    span_vec = arr[-1, 1] - arr[0, 1]
+    norm = float(np.linalg.norm(span_vec))
+    step_vec = (
+        (span_vec / norm) * (norm + 3.8)
+        if norm > 1e-3
+        else np.array([3.8 * arr.shape[0], 0.0, 0.0], dtype=np.float32)
+    )
+    n_tiles = int(math.ceil(float(seq_len) / float(arr.shape[0])))
+    tiles = [arr + float(t_idx) * step_vec[None, None, :] for t_idx in range(n_tiles)]
+    return np.concatenate(tiles, axis=0)[:seq_len].astype(np.float32, copy=True)
+
+
+def _strict_derangement_indices(n: int, rng: np.random.Generator) -> list[int]:
+    if n <= 1:
+        return list(range(n))
+    for _ in range(64):
+        perm = rng.permutation(n).tolist()
+        if all(perm[i] != i for i in range(n)):
+            return perm
+    order = rng.permutation(n).tolist()
+    shift = int(rng.integers(1, n))
+    perm_out = [0] * n
+    for pos, idx in enumerate(order):
+        perm_out[idx] = order[(pos + shift) % n]
+    return perm_out
+
+
+def build_shuffled_3d_panel(
+    records: Sequence[Paired3DRecord],
+    coords_by_key: Mapping[str, np.ndarray],
+    *,
+    seed: int = 20261129,
+) -> tuple[list[Paired3DRecord], dict[str, np.ndarray]]:
+    """Create deterministic strict-derangement mismatched/shuffled 3D contexts on ``paired_3d_panel``."""
+    rng = np.random.default_rng(int(seed))
+    n = len(records)
+    fallback_derangement = _strict_derangement_indices(n, rng)
+    shuf_records: list[Paired3DRecord] = []
+    shuf_coords: dict[str, np.ndarray] = {}
+
+    for idx, rec in enumerate(records):
+        seq_len = len(rec.sequence)
+        t_chars = list(rec.three_di_seq)
+        if len(t_chars) > 1:
+            perm = rng.permutation(len(t_chars))
+            shuf_3di = "".join(t_chars[i] for i in perm)
+            if shuf_3di == rec.three_di_seq and len(set(t_chars)) > 1:
+                for shift in range(1, len(t_chars)):
+                    cand_3di = rec.three_di_seq[shift:] + rec.three_di_seq[:shift]
+                    if cand_3di != rec.three_di_seq:
+                        shuf_3di = cand_3di
+                        break
+        else:
+            shuf_3di = rec.three_di_seq
+
+        if n >= 2:
+            cross_fold_donors = [
+                j
+                for j in range(n)
+                if j != idx
+                and len(records[j].sequence) >= seq_len
+                and (not rec.cath_id or not records[j].cath_id or records[j].cath_id != rec.cath_id)
+            ]
+            eligible_donors = cross_fold_donors or [
+                j for j in range(n) if j != idx and len(records[j].sequence) >= seq_len
+            ]
+            if eligible_donors:
+                d_idx = int(eligible_donors[int(rng.integers(0, len(eligible_donors)))])
+                donor_raw = np.asarray(coords_by_key[records[d_idx].coords_key], dtype=np.float32)
+                max_off = max(1, int(donor_raw.shape[0]) - seq_len + 1)
+                start_off = int(rng.integers(0, max_off))
+                c_shuf = _sanitize_backbone_coords_ncaco(donor_raw[start_off : start_off + seq_len], seq_len)
+            else:
+                non_self = [j for j in range(n) if j != idx]
+                max_donor_len = max(len(records[j].sequence) for j in non_self)
+                longest_donors = [j for j in non_self if len(records[j].sequence) == max_donor_len]
+                d_idx = (
+                    fallback_derangement[idx]
+                    if fallback_derangement[idx] in longest_donors
+                    else int(longest_donors[int(rng.integers(0, len(longest_donors)))])
+                )
+                donor_raw = np.asarray(coords_by_key[records[d_idx].coords_key], dtype=np.float32)
+                c_shuf = _sanitize_backbone_coords_ncaco(donor_raw, seq_len)
+            donor_id = records[d_idx].record_id
+        else:
+            orig = _sanitize_backbone_coords_ncaco(coords_by_key[rec.coords_key], seq_len)
+            shift = max(1, seq_len // 2)
+            c_shuf = np.roll(orig[::-1].copy(), shift=shift, axis=0)
+            donor_id = f"{rec.record_id}__reversed_self"
+
+        s_key = f"{rec.coords_key}__shuf__{donor_id}"
+        shuf_coords[s_key] = c_shuf
+        shuf_records.append(
+            Paired3DRecord(
+                record_id=rec.record_id,
+                domain_group=rec.domain_group,
+                sequence=rec.sequence,
+                seq_len=rec.seq_len,
+                seq_sha256=rec.seq_sha256,
+                three_di_seq=shuf_3di,
+                coords_key=s_key,
+                source_kind=f"{rec.source_kind}_shuffled_control",
+                cath_id=rec.cath_id,
+                design_series=rec.design_series,
+                mean_plddt=rec.mean_plddt,
+            )
+        )
+    return shuf_records, shuf_coords
 
 
 def _validate_aa20_ids(aa20_ids: Sequence[int | None], unk_id: int | None, label: str) -> list[int]:
@@ -5602,7 +5646,6 @@ def _load_msa_open_evaluator(
 ) -> OpenModelAuditEvaluator:
     from src.infosd.open_model_audit.adapters.general_adapters import _load_dayhoff_causal, _load_msa_transformer, _load_protgpt3_causal
     from src.infosd.open_model_audit.adapters.registry import get_spec
-    from src.infosd.supply_demand.panmodal_b_ext import MultiSeqCausalBExtEvaluator
 
     if detected_kind == "msa_transformer":
         spec = get_spec("msa-transformer-100m")
@@ -5613,63 +5656,34 @@ def _load_msa_open_evaluator(
     if "dayhoff" in low:
         spec = get_spec("dayhoff-3b-msa")
         ad = _load_dayhoff_causal(spec, ckpt_dir, device=device, dtype=dtype)
-        vocab = ad.tokenizer.get_vocab() if hasattr(ad.tokenizer, "get_vocab") else {}
-        unk_id = getattr(ad.tokenizer, "unk_token_id", None)
-        gap_id = vocab.get("-")
-        if gap_id is not None and gap_id == unk_id:
-            gap_id = None
-        al_sep_id = vocab.get(";")
-        aligned_sep = (
-            [int(al_sep_id)]
-            if (al_sep_id is not None and al_sep_id != unk_id and gap_id is not None)
-            else ad.separator_ids
-        )
-        msa_ev = MultiSeqCausalBExtEvaluator(
+        return CausalAROpenEvaluator(
             model_id=model_spec,
             model=ad.model,
             aa20_ids=[ad.aa_to_id[aa] for aa in AA20],
             bos_prefix_ids=ad.bos_prefix_ids,
-            separator_ids=ad.separator_ids,
-            aligned_bos_prefix_ids=ad.bos_prefix_ids,
-            aligned_separator_ids=aligned_sep,
-            gap_token_id=int(gap_id) if gap_id is not None else None,
-            budget_tokens=4096,
+            eos_suffix_ids=(),
+            max_positions=4096,
             device=device,
             dtype=dtype,
             forward_fn=ad._forward_ids,
-            extra_metadata={"checkpoint_dir": str(ckpt_dir)},
+            extra_metadata={"checkpoint_dir": str(ckpt_dir), "msa_capable": True},
         )
-        return CausalMSAOpenEvaluator(msa_b_ext_evaluator=msa_ev, max_positions=4096)
 
-    # ProtGPT3-MSA: enforce bfloat16 & native <|bos|> 1 <no_gap> / <|gap|> prefix
     eff_dt = "bfloat16"
     spec = get_spec("protgpt3-msa")
     ad = _load_protgpt3_causal(spec, ckpt_dir, device=device, dtype=eff_dt)
-    vocab = ad.tokenizer.get_vocab() if hasattr(ad.tokenizer, "get_vocab") else {}
-    unk_id = getattr(ad.tokenizer, "unk_token_id", None)
-    gap_id = vocab.get("-")
-    if gap_id is not None and gap_id == unk_id:
-        gap_id = None
-    gap_tag_id = vocab.get("<gap>")
-    aligned_bos = list(ad.bos_prefix_ids)
-    if gap_tag_id is not None and gap_tag_id != unk_id and gap_id is not None:
-        aligned_bos = [*ad.bos_prefix_ids[:2], int(gap_tag_id)]
-    msa_ev = MultiSeqCausalBExtEvaluator(
+    return CausalAROpenEvaluator(
         model_id=model_spec,
         model=ad.model,
         aa20_ids=[ad.aa_to_id[aa] for aa in AA20],
         bos_prefix_ids=ad.bos_prefix_ids,
-        separator_ids=ad.separator_ids,
-        aligned_bos_prefix_ids=aligned_bos,
-        aligned_separator_ids=ad.separator_ids,
-        gap_token_id=int(gap_id) if gap_id is not None else None,
-        budget_tokens=4096,
+        eos_suffix_ids=(),
+        max_positions=1022,
         device=device,
         dtype=eff_dt,
         forward_fn=ad._forward_ids,
-        extra_metadata={"checkpoint_dir": str(ckpt_dir)},
+        extra_metadata={"checkpoint_dir": str(ckpt_dir), "msa_capable": True},
     )
-    return CausalMSAOpenEvaluator(msa_b_ext_evaluator=msa_ev, max_positions=1022)
 
 
 def _resolve_progen2_or_hf_causal(
@@ -7533,7 +7547,7 @@ class ProfluentE1OpenEvaluator(OpenModelAuditEvaluator):
             supports_sequence_splits=True,
             supports_3d_panel=False,
             supports_3d_ablation=False,
-            supports_msa_panel=True,
+            supports_msa_panel=False,
             extra_metadata={
                 "architecture": "profluent_e1",
                 "readout_protocol": "mlm_aa20_e1_pure_and_homolog",
@@ -11037,9 +11051,11 @@ def run_audit_for_model(
             cand_msa_paths.append(bundle.bundle_dir / "splits" / "msa_panel.jsonl")
             for mp in cand_msa_paths:
                 if mp.is_file():
-                    from src.infosd.supply_demand.panmodal_b_ext import load_msa_panel
-
-                    eff_msa_recs = load_msa_panel(mp)
+                    eff_msa_recs = [
+                        SimpleNamespace(**json.loads(line))
+                        for line in mp.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
                     break
         if eff_msa_recs:
             if max_panel_per_group > 0:

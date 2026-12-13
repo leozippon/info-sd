@@ -708,20 +708,22 @@ def compute_three_tier_decomposition(
     h_unseen_fold: float,
     h0: float = LOG2_20,
 ) -> dict[str, float]:
-    """Compute Eq. (4) three-tier conserved bit decomposition (bits/res)."""
-    delta_h_univ = float(h0) - float(h_unseen_fold)
-    delta_h_spec = float(h_unseen_fold) - float(h_unseen_homolog)
-    delta_h_res = float(h_unseen_homolog) - float(h_train)
+    """Compute Eq. (2) three-tier conserved bit decomposition (bits/res)."""
+    delta_h_global = float(h0) - float(h_unseen_fold)
+    delta_h_cluster = float(h_unseen_fold) - float(h_unseen_homolog)
+    delta_h_instance = float(h_unseen_homolog) - float(h_train)
+    delta_h_reuse = float(h0) - float(h_unseen_homolog)
     delta_h_total = float(h0) - float(h_train)
-    sum_parts = delta_h_univ + delta_h_spec + delta_h_res
+    sum_parts = delta_h_global + delta_h_cluster + delta_h_instance
     return {
         "H_0": float(h0),
-        "H_train": float(h_train),
-        "H_unseen_homolog": float(h_unseen_homolog),
-        "H_unseen_fold": float(h_unseen_fold),
-        "delta_h_univ": float(delta_h_univ),
-        "delta_h_spec": float(delta_h_spec),
-        "delta_h_res": float(delta_h_res),
+        "L_T": float(h_train),
+        "L_H": float(h_unseen_homolog),
+        "L_F": float(h_unseen_fold),
+        "delta_h_global": float(delta_h_global),
+        "delta_h_cluster": float(delta_h_cluster),
+        "delta_h_instance": float(delta_h_instance),
+        "delta_h_reuse": float(delta_h_reuse),
         "delta_h_total": float(delta_h_total),
         "conservation_error": float(abs(sum_parts - delta_h_total)),
     }

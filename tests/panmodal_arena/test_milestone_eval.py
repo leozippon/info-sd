@@ -121,7 +121,7 @@ def _save_arena_checkpoint(model: PanModalArenaModel, path: Path, *, in_loop_h_t
         },
         "global_step": 5,
         "model_state_dict": {f"module.{k}": v for k, v in model.state_dict().items()},
-        "milestones": [{"global_step": 5, "H_train": in_loop_h_train}],
+        "milestones": [{"global_step": 5, "L_T": in_loop_h_train}],
     }
     torch.save(payload, path)
     path.with_name(f"{path.name}.sha256").write_text(f"{sha256_file(path)}  {path.name}\n", encoding="utf-8")
@@ -176,12 +176,11 @@ def test_adapter_equivalence_and_cli_end_to_end_on_toy_checkpoint(tmp_path: Path
     tiers = load_complete_receipt(out / "tiers.json")
     assert tiers is not None
     three = tiers["metrics"]["three_tier"]
-    assert {"L_T", "L_H", "L_F", "Delta_cal", "delta_h_shared_cal", "delta_h_family", "delta_h_individual"} <= set(three)
-    assert not {"H_train", "delta_h_univ", "delta_h_spec", "delta_h_res"} & set(three)
+    assert {"L_T", "L_H", "L_F", "L_F_cal", "Delta_cal", "delta_h_global_cal", "delta_h_cluster", "delta_h_instance"} <= set(three)
     assert three["conditioning"] == "pure_sequence_b_ext_0"
     assert tiers["metrics"]["b_ext"]["b_ext_3d_cal"]["conditioning"] == "structure_3d_conditioned"
     d_t = pytest.approx(three["L_T"] - 4.0)
-    assert tiers["metrics"]["recomputed_minus_in_loop_record"] == {"L_T": d_t, "H_t": d_t}
+    assert tiers["metrics"]["recomputed_minus_in_loop_record"] == {"L_T": d_t}
     assert tiers["stage_config"]["assets"]["bundle_manifest_sha256"] == sha256_file(bundle / "bundle_manifest.json")
     mega = load_complete_receipt(out / "megascale.json")["metrics"]
     assert set(mega) == {"zero_shot_likelihood_ranking", "frozen_representation_ridge"}
@@ -370,12 +369,12 @@ def test_watcher_creates_one_job_per_verified_request_retries_and_stages_receipt
     # copy whose every receipt matches its sidecar
     dest = tmp_path / "results" / doc["run_id"] / eval_dir.name
     assert json.loads((dest / "milestone_summary.json").read_text(encoding="utf-8")) == {"status": "incomplete"}
-    _write_sealed_json(eval_dir / "tiers.json", {"status": "complete", "delta_h_shared_cal": 0.3}, sidecar_digest="0" * 64)
+    _write_sealed_json(eval_dir / "tiers.json", {"status": "complete", "delta_h_global_cal": 0.3}, sidecar_digest="0" * 64)
     _write_sealed_json(eval_dir / "milestone_summary.json", {"status": "complete"})
     (eval_dir / "milestone_eval.log").write_text("log\n", encoding="utf-8")
     assert not watcher.cycle() and not (dest / "tiers.json").exists()
-    tiers = {"Delta_cal": 0.0131, "delta_h_shared_cal": 0.3, "delta_h_family": 0.04, "delta_h_individual": 0.01,
-             "H_unseen_homolog": 3.9, "optimal_temperature": 1.4, "guardrail_violated": False}
+    tiers = {"Delta_cal": 0.0131, "delta_h_global_cal": 0.3, "delta_h_cluster": 0.04, "delta_h_instance": 0.01,
+             "L_H": 3.9, "optimal_temperature": 1.4, "guardrail_violated": False}
     _write_sealed_json(eval_dir / "tiers.json", {"status": "complete", "stage": "tiers",
                                                 "metrics": {"three_tier": tiers}})
     assert watcher.cycle()
@@ -386,7 +385,7 @@ def test_watcher_creates_one_job_per_verified_request_retries_and_stages_receipt
 
     # Every milestone's calibration error and gains reach the watcher's log, and leaving the floor raises an alert
     lines = (tmp_path / "watch.log").read_text(encoding="utf-8")
-    assert f"readout {eval_dir.name}: Delta_cal=0.0131 delta_h_shared_cal=0.3 delta_h_family=0.04" in lines
+    assert f"readout {eval_dir.name}: Delta_cal=0.0131 delta_h_global_cal=0.3 delta_h_cluster=0.04" in lines
     assert f"ALERT {eval_dir.name}: Delta_cal 0.0131 bits/res is above the" in lines
     watcher.report_tier_readouts(tmp_path / "absent")
     assert f"readout absent: no {watch.TIER_RECEIPT_FILENAME} staged" in (

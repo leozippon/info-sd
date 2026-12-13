@@ -37,9 +37,9 @@ def write_milestone(
                 "global_step": step,
                 "milestone": {
                     "realized_tokens_seen": tokens,
-                    "delta_h_shared_cal": reuse - 0.03,
-                    "delta_h_family": 0.03,
-                    "delta_h_individual": 0.0,
+                    "delta_h_global_cal": reuse - 0.03,
+                    "delta_h_cluster": 0.03,
+                    "delta_h_instance": 0.0,
                     "L_H": l_h,
                     "Delta_cal": 0.0,
                     "lr_multiplier": lr,
@@ -86,12 +86,12 @@ def test_the_second_difference_estimator_matches_the_established_one() -> None:
         {
             "realized_tokens_seen": 2_658_034_512 + i * SPACING,
             "global_step": 250 * (i + 1),
-            "delta_h_shared_cal": v,
-            "delta_h_family": 0.0,
+            "delta_h_global_cal": v,
+            "delta_h_cluster": 0.0,
         }
         for i, v in enumerate(series)
     ]
-    established = monitored_slope_noise(milestones)["gains"]["delta_h_shared_cal"]["noise_sd_bits_per_res"]
+    established = monitored_slope_noise(milestones)["gains"]["delta_h_global_cal"]["noise_sd_bits_per_res"]
     assert second_difference_noise_sd(series) == pytest.approx(established, rel=1e-12)
 
 
