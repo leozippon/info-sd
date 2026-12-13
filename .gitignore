@@ -44,6 +44,8 @@ build/
 # Untracked internal docs; the exceptions below are the documents that must travel with the code
 /docs/*
 !/docs/foundational-plm-theory.md
+!/docs/figures/
+!/docs/figures/*.png
 !/docs/downstream-plm-design.md
 !/docs/ANALYSIS_CONVENTIONS.md
 !/docs/summary.md
