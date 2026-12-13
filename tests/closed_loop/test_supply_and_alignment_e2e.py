@@ -290,3 +290,61 @@ def test_supply_defaults_and_milestone_mutation_probes() -> None:
     assert res["proteingym_n_assays"] == 1
     assert "unseen_fold_natural" in res["megascale_by_stratum"]
     assert "unseen_fold" in res["proteingym_by_stratum"]
+
+
+def _ddp_uneven_worker(rank: int, world: int, port: int) -> None:
+    import datetime
+    import os
+    import torch.distributed as dist
+    from src.infosd.closed_loop.prequential import PrequentialConfig, run_disjoint_mask_7pass
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group("gloo", rank=rank, world_size=world, timeout=datetime.timedelta(seconds=10))
+    try:
+        sup = run_supply_calibration(
+            SupplyCalibrationConfig(
+                n_layers=1,
+                objective="ar",
+                precision="fp32",
+                seq_len=32,
+                steps_per_epoch=2,
+                max_epochs=2,
+                eval_max_seqs=10,
+            ),
+            device="cpu",
+        )
+        assert sup["c_inf"] >= 0.0
+        rng = np.random.Generator(np.random.PCG64(7))
+        seqs = rng.integers(0, 20, size=(14, 32), dtype=np.uint8)
+        corp = ClosedLoopCorpus.from_sequences(list(seqs), cluster_ids=[f"c_{i % 3}" for i in range(14)])
+        res_sets = [ClosedLoopCorpus.from_sequences(list(seqs[:3]), cluster_ids=["c_0", "c_1", "c_2"]) for _ in range(3)]
+        preq = run_disjoint_mask_7pass(
+            corp,
+            PrequentialConfig(
+                n_layers=1,
+                precision="fp32",
+                eval_batch_size=2,
+                n_chunks=2,
+                chunk_min_steps=2,
+                chunk_max_steps=3,
+                final_replay_max_steps=3,
+                n_bootstrap=4,
+            ),
+            reserved_corpus=res_sets,
+            device="cpu",
+        )
+        assert preq["K_reuse"] >= 0.0
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ddp_uneven_eval_batches_no_deadlock() -> None:
+    """Verify multi-rank DDP supply and prequential evaluation never deadlocks on uneven batch counts."""
+    import socket
+    import torch.multiprocessing as mp
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+    mp.spawn(_ddp_uneven_worker, args=(2, port), nprocs=2, join=True)

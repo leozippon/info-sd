@@ -760,9 +760,10 @@ def evaluate_corpus_nll(
 ) -> dict[str, Any]:
     """Evaluate per-residue cross-entropy (bits/res) in 'native' or '7pass' disjoint-mask mode."""
     canon = canonicalize_objective(objective)
-    was_training = model.training
-    model.eval()
-    device = next(model.parameters()).device
+    raw_model = model.module if hasattr(model, "module") else model
+    was_training = raw_model.training
+    raw_model.eval()
+    device = next(raw_model.parameters()).device
     ac_ctx = _autocast_ctx(device, precision)
 
     n_seq = corpus.n_sequences
@@ -802,7 +803,7 @@ def evaluate_corpus_nll(
             if canon == "ar":
                 batch = prepare_closed_loop_batch(toks, lens, "ar", ca_coords=ca, coord_mask=cm, struct_3di=s3di)
                 with ac_ctx:
-                    logits = model(
+                    logits = raw_model(
                         batch.input_ids,
                         batch.attention_mask,
                         ca_coords=batch.ca_coords,
@@ -839,7 +840,7 @@ def evaluate_corpus_nll(
                         continue
                     inp = torch.where(l_mask, SPECIAL_TOKEN_ID, torch.where(valid, toks, PAD_TOKEN_ID))
                     with ac_ctx:
-                        logits = model(
+                        logits = raw_model(
                             inp,
                             valid,
                             ca_coords=ca,
@@ -882,7 +883,7 @@ def evaluate_corpus_nll(
                     l_mask = _sample_uniform_subset_mask(lens, k_m, max_len, generator=gen)
                     inp = torch.where(l_mask, SPECIAL_TOKEN_ID, torch.where(valid, toks, PAD_TOKEN_ID))
                     with ac_ctx:
-                        logits = model(
+                        logits = raw_model(
                             inp,
                             valid,
                             ca_coords=ca,
@@ -914,7 +915,7 @@ def evaluate_corpus_nll(
                 total_residues += float(lens.sum().item())
     finally:
         if was_training:
-            model.train()
+            raw_model.train()
 
     if is_dist:
         total_bits_weighted = _dist_all_reduce_sum_f64(total_bits_weighted, device)

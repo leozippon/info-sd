@@ -33,21 +33,10 @@ build/
 *.npz
 *.npy
 
-# The two sealed receipts a tracked document cites; every other receipt under results/ stays untracked
-!/results/corpus_family_composition/
-/results/corpus_family_composition/*
-!/results/corpus_family_composition/assembly_group_share_audit.json
-!/results/corpus_family_composition/assembly_group_share_audit.json.sha256
-!/results/corpus_family_composition/curated_family_availability.json
-!/results/corpus_family_composition/curated_family_availability.json.sha256
-
-# Untracked internal docs; the exceptions below are the documents that must travel with the code
+# Untracked internal docs (such as logbook); tracked documents travel with the code
 /docs/*
 !/docs/foundational-plm-theory.md
 !/docs/figures/
 !/docs/figures/*.png
 !/docs/downstream-plm-design.md
-!/docs/ANALYSIS_CONVENTIONS.md
 !/docs/summary.md
-!/docs/experiment-registry.md
-!/docs/POST_LAUNCH_TASKS.md

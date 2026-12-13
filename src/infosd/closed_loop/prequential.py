@@ -325,6 +325,7 @@ def _make_probe_model(cfg: PrequentialConfig, device: torch.device) -> tuple[Pro
         wrapped: nn.Module = DDP(
             base,
             device_ids=[device.index] if device.type == "cuda" else None,
+            broadcast_buffers=False,
             find_unused_parameters=(struct_mode != "none"),
         )
     else:
@@ -631,6 +632,12 @@ def run_block_step_ladder(
         if r_i == len(rung_toks) - 1:
             final_raw_model = raw_model
 
+        if not (dist.is_available() and dist.is_initialized()) or dist.get_rank() == 0:
+            print(
+                f"[prequential:bsl] rung {r_i + 1}/{len(rung_toks)} u={u_actual:,} steps={tr['steps_run']} "
+                f"L_res={l_sel:.4f} delta_cal={d_cal_sel:.4f}",
+                flush=True,
+            )
         u_points.append(float(u_actual))
         l_points.append(l_sel)
         for s_i in range(n_res_sets):
@@ -846,6 +853,12 @@ def run_disjoint_mask_7pass(
             if dist.is_available() and dist.is_initialized():
                 for p in raw_model.parameters():
                     dist.broadcast(p.data, src=0)
+        if not (dist.is_available() and dist.is_initialized()) or dist.get_rank() == 0:
+            print(
+                f"[prequential:7pass] chunk {k + 1}/{len(chunks)} u={int(round(u_left)):,}..{cum_tokens:,} "
+                f"L_chunk={l_ck:.4f} replay_steps={tr['steps_run']}",
+                flush=True,
+            )
         step_cursor += int(tr["steps_run"])
         chunk_records.append(
             {

@@ -175,6 +175,7 @@ def run_supply_calibration(
         model: nn.Module = DDP(
             base_model,
             device_ids=[dev.index] if dev.type == "cuda" else None,
+            broadcast_buffers=False,
             find_unused_parameters=False,
         )
     else:

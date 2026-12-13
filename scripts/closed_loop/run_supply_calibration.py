@@ -57,7 +57,14 @@ def main(argv: list[str] | None = None) -> int:
             use_compile=args.compile,
             seed=args.seed,
         )
-        res = run_supply_calibration(cfg, device=dev)
+        def _on_progress(rec: dict) -> None:
+            print(
+                f"[supply:{args.objective}:L{args.n_layers}] epoch={rec['epoch']} phase={rec['phase']} "
+                f"L_T={rec['L_T']:.4f} c={rec['c']:.4f} (+/-{rec['c_se_3set']:.4f})",
+                flush=True,
+            )
+
+        res = run_supply_calibration(cfg, device=dev, progress_callback=_on_progress)
         if rank == 0:
             write_json_with_sha256(args.output_json, sanitize_json(res))
     finally:

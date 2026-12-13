@@ -278,6 +278,7 @@ def run_alignment_experiment(
         model: nn.Module = DDP(
             base_model,
             device_ids=[dev.index] if dev.type == "cuda" else None,
+            broadcast_buffers=False,
             find_unused_parameters=bool(has_struct),
         )
     else:
