@@ -11,10 +11,11 @@ def fit_inter_cluster_power_law(
     m_values: Sequence[int | float],
     k_reuse_bits: Sequence[float],
     *,
+    fit_min_m: int = 1,
     fit_max_m: int = 64,
     extrapolate_m: Sequence[int] = (128, 256, 512, 1024),
 ) -> dict[str, Any]:
-    """Fit Eq. (5): K_reuse(M) = K_global + A_n0 * M^alpha on M <= fit_max_m and extrapolate blindly."""
+    """Fit Eq. (5): K_reuse(M) = K_global + A_n0 * M^alpha on fit_min_m <= M <= fit_max_m and extrapolate blindly."""
     m_all = np.asarray(m_values, dtype=np.float64)
     k_all = np.asarray(k_reuse_bits, dtype=np.float64)
     if m_all.size != k_all.size:
@@ -28,11 +29,13 @@ def fit_inter_cluster_power_law(
     m_all = m_all[order_all]
     k_all = k_all[order_all]
 
-    mask_fit = m_all <= float(fit_max_m)
+    mask_fit = (m_all >= float(fit_min_m)) & (m_all <= float(fit_max_m))
     m_fit = m_all[mask_fit]
     k_fit = k_all[mask_fit]
     if m_fit.size < 3:
-        raise ValueError(f"Need at least 3 M tiers <= {fit_max_m} to fit (K_global, A_n0, alpha), got {m_fit.size}")
+        raise ValueError(
+            f"Need at least 3 M tiers in [{fit_min_m}, {fit_max_m}] to fit (K_global, A_n0, alpha), got {m_fit.size}"
+        )
 
     scale_k = max(1.0, float(np.max(k_fit)))
     k_scaled = k_fit / scale_k
@@ -95,6 +98,7 @@ def fit_separated_cluster_power_law(
     m_values: Sequence[int | float],
     k_cluster_bits: Sequence[float],
     *,
+    fit_min_m: int = 1,
     fit_max_m: int | None = None,
     extrapolate_m: Sequence[int] = (128, 256, 512, 1024),
 ) -> dict[str, Any]:
@@ -113,13 +117,13 @@ def fit_separated_cluster_power_law(
     k_all = k_all[order_all]
 
     if fit_max_m is not None:
-        mask_fit = m_all <= float(fit_max_m)
+        mask_fit = (m_all >= float(fit_min_m)) & (m_all <= float(fit_max_m))
     else:
-        mask_fit = np.ones_like(m_all, dtype=bool)
+        mask_fit = m_all >= float(fit_min_m)
     m_fit = m_all[mask_fit]
     k_fit = k_all[mask_fit]
     if m_fit.size < 2:
-        raise ValueError(f"Need at least 2 M tiers to fit A_n0 * M^alpha, got {m_fit.size}")
+        raise ValueError(f"Need at least 2 M tiers in [{fit_min_m}, {fit_max_m}] to fit A_n0 * M^alpha, got {m_fit.size}")
 
     # Log-log OLS closed-form fit on strictly positive entries (for init and scale-invariant alpha readout)
     pos = k_fit > 0.0

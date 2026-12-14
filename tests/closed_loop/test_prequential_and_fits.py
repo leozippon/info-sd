@@ -508,9 +508,12 @@ def test_chunk_span_integration_per_chunk_cal_and_m1024_config(tmp_path: Path) -
     dem_cfg_json = json.loads((repo_root / "configs/closed_loop/demand_measurement.json").read_text(encoding="utf-8"))
     assert al_cfg_json["weight_decay"] == 0.0
     assert AlignmentRunConfig(group_name="m64_mlm15", n_layers=1).weight_decay == 0.0
-    assert dem_cfg_json["inter_cluster_power_law"]["m_tiers"] == [16, 32, 64, 128, 256, 512, 1024]
-    assert list(DEFAULT_M_VALUES) == [16, 32, 64, 128, 256, 512, 1024]
-    assert list(INTER_M_LADDER) == [16, 32, 64, 128, 256, 512, 1024]
+    assert dem_cfg_json["inter_cluster_power_law"]["m_tiers"] == [16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
+    assert dem_cfg_json["inter_cluster_power_law"]["fit_min_m"] == 64
+    assert dem_cfg_json["inter_cluster_power_law"]["fit_max_m"] == 512
+    assert dem_cfg_json["inter_cluster_power_law"]["blind_extrapolate_m"] == [1024, 2048, 4096]
+    assert list(DEFAULT_M_VALUES) == [16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
+    assert list(INTER_M_LADDER) == [16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
 
     # Verify _unpack_existing_npz round-trips packed .npz cleanly for emit-inter-m1024 prefix nesting
     rng = np.random.Generator(np.random.PCG64(77))
@@ -759,5 +762,69 @@ def test_small_subset_step0_cal_anchor_and_recommend_probe_layers() -> None:
     assert tr["best_state"] is not None
     assert tr["best_delta_cal"] <= cfg.delta_cal_limit
     assert tr["best_per_seq"] is not None
+
+
+def test_fit_min_m_64_to_512_blind_extrapolation_to_4096_and_slice_helper() -> None:
+    """Verify fit_min_m=64, fit_max_m=512 ignores noisy M<64 startup points and extrapolates to 1024..4096."""
+    from scripts.closed_loop.build_curated_datasets import _slice_unpacked_per_cluster, build_parser
+    from src.infosd.closed_loop.demand_fit import fit_inter_cluster_power_law, fit_separated_cluster_power_law
+
+    # Noisy low-M startup points (M=16, 32) intentionally corrupted; true curve holds on M in [64..4096]
+    k_g_true, a_true, alpha_true = 1.5e6, 0.25e6, 0.65
+    m_all = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
+    k_reuse = [
+        (0.05e6 if m == 16 else (0.12e6 if m == 32 else k_g_true + a_true * (m ** alpha_true)))
+        for m in m_all
+    ]
+    k_clust = [
+        (0.02e6 if m == 16 else (0.05e6 if m == 32 else a_true * (m ** alpha_true)))
+        for m in m_all
+    ]
+
+    fit_r = fit_inter_cluster_power_law(
+        m_all, k_reuse, fit_min_m=64, fit_max_m=512, extrapolate_m=(1024, 2048, 4096)
+    )
+    assert fit_r["fit_m_values"] == [64, 128, 256, 512]
+    assert fit_r["alpha"] == pytest.approx(alpha_true, abs=1e-4)
+    assert fit_r["K_global"] == pytest.approx(k_g_true, rel=1e-4)
+    for m_ex in ("1024", "2048", "4096"):
+        assert abs(fit_r["blind_extrapolation"][m_ex]["relative_error"]) < 1e-4
+
+    fit_c = fit_separated_cluster_power_law(
+        m_all, k_clust, fit_min_m=64, fit_max_m=512, extrapolate_m=(1024, 2048, 4096)
+    )
+    assert fit_c["fit_m_values"] == [64, 128, 256, 512]
+    assert fit_c["alpha"] == pytest.approx(alpha_true, abs=1e-4)
+    for m_ex in ("1024", "2048", "4096"):
+        assert abs(fit_c["blind_extrapolation"][m_ex]["relative_error"]) < 1e-4
+
+    # Verify emit-inter-extended CLI registration & balanced per-cluster slicing helper
+    parser = build_parser()
+    ns = parser.parse_args(
+        [
+            "emit-inter-extended",
+            "--cache-dir", "/tmp/c",
+            "--acc-fam-tsv-gz", "/tmp/a.tsv.gz",
+            "--benchmarks-dir", "/tmp/b",
+            "--diamond-bin", "/tmp/dmnd",
+            "--foldseek-bin", "/tmp/fs",
+            "--output-dir", "/tmp/o",
+            "--work-dir", "/tmp/w",
+        ]
+    )
+    assert ns.cmd == "emit-inter-extended"
+    unp = {
+        "tokens_list": [np.zeros(4, dtype=np.uint8) for _ in range(8)],
+        "z1_list": [np.zeros(4, dtype=np.uint8) for _ in range(8)],
+        "ca_list": [np.zeros((4, 3), dtype=np.float32) for _ in range(8)],
+        "mask_list": [np.ones(4, dtype=np.uint8) for _ in range(8)],
+        "plddt_list": [90.0] * 8,
+        "cluster_ids": [0, 0, 0, 0, 1, 1, 1, 1],
+        "cluster_names": ["CATH:1.10.8.10", "PF:PF00069"],
+        "seq_ids": [f"s{i}" for i in range(8)],
+    }
+    sl = _slice_unpacked_per_cluster(unp, 2)
+    assert sl["cluster_ids"] == [0, 0, 1, 1] and sl["seq_ids"] == ["s0", "s1", "s4", "s5"]
+
 
 

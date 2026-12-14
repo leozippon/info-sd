@@ -147,12 +147,52 @@ def summarize_and_plot(
             ms = np.array([r["M_clusters"] for r in runs], dtype=np.float64)
             ks = np.array([r["K_reuse"] for r in runs], dtype=np.float64) / 1e6
             ses = np.array([float(r.get("K_reuse_se_3set") or 0.0) for r in runs], dtype=np.float64) / 1e6
+            ms_int = [int(r["M_clusters"]) for r in runs]
+            has_hi_win = sum(1 for m in ms_int if 64 <= m <= 512) >= 3
+            f_min, f_max = (64, 512) if has_hi_win else (1, 64)
+            extrap_ms = tuple(m for m in (1024, 2048, 4096) if m in ms_int) or ((1024, 2048, 4096) if has_hi_win else (128, 256, 512, 1024))
+
+            nat_fits: dict[str, Any] = {}
             fit = doc.get("power_law_fit") or {}
+            if sum(1 for m in ms_int if f_min <= m <= f_max) >= 3:
+                fit = fit_inter_cluster_power_law(
+                    ms_int,
+                    [float(r["K_reuse"]) for r in runs],
+                    fit_min_m=f_min,
+                    fit_max_m=f_max,
+                    extrapolate_m=extrap_ms,
+                )
+                nat_fits["joint_k_reuse_fit"] = fit
+            if sum(1 for m in ms_int if f_min <= m <= f_max) >= 2 and all(r.get("K_cluster") is not None for r in runs):
+                nat_fits["cluster_power_law_fit"] = fit_separated_cluster_power_law(
+                    ms_int,
+                    [float(r["K_cluster"]) for r in runs],
+                    fit_min_m=f_min,
+                    fit_max_m=f_max,
+                    extrapolate_m=extrap_ms,
+                )
+            if sum(1 for m in ms_int if f_min <= m <= f_max) >= 2 and all(r.get("K_cluster_res001") is not None for r in runs):
+                nat_fits["cluster_power_law_fit_res001"] = fit_separated_cluster_power_law(
+                    ms_int,
+                    [float(r["K_cluster_res001"]) for r in runs],
+                    fit_min_m=f_min,
+                    fit_max_m=f_max,
+                    extrapolate_m=extrap_ms,
+                )
+            if nat_fits:
+                summary["natural_inter_cluster_fits"] = nat_fits
+
             axes[0].errorbar(ms, ks, yerr=ses if np.any(ses > 0) else None, fmt="o", color="#1f77b4", label="Measured 7-pass")
             if "K_global" in fit and "A_n0" in fit and "alpha" in fit:
-                m_grid = np.geomspace(max(1.0, ms.min()), max(ms.max(), 1024.0), 100)
+                m_grid = np.geomspace(max(1.0, ms.min()), max(ms.max(), 4096.0), 100)
                 k_grid = (fit["K_global"] + fit["A_n0"] * (m_grid ** fit["alpha"])) / 1e6
-                axes[0].plot(m_grid, k_grid, "--", color="#d62728", label=f"Fit M<=64 (alpha={fit['alpha']:.2f})")
+                axes[0].plot(
+                    m_grid,
+                    k_grid,
+                    "--",
+                    color="#d62728",
+                    label=f"Fit M in [{f_min},{f_max}] (alpha={fit['alpha']:.2f})",
+                )
             axes[0].set_xscale("log")
             axes[0].set_yscale("log")
             axes[0].set_xlabel(r"Clusters $M$")

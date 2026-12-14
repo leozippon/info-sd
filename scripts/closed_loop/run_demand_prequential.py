@@ -255,7 +255,7 @@ def _run_estimator(
     raise ValueError(f"Unknown estimator {estimator!r}")
 
 
-DEFAULT_M_VALUES: tuple[int, ...] = (16, 32, 64, 128, 256, 512, 1024)
+DEFAULT_M_VALUES: tuple[int, ...] = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -464,28 +464,44 @@ def main(argv: list[str] | None = None) -> int:
                 r["M_clusters"] = int(m_val)
                 r["n_per_cluster"] = int(args.fixed_n_per_cluster)
                 runs_m.append(r)
+            ms_all_r = [int(r["M_clusters"]) for r in runs_m]
+            has_hi_win = sum(1 for m in ms_all_r if 64 <= m <= 512) >= 3
+            f_min = 64 if has_hi_win else 1
+            f_max = 512 if has_hi_win else 64
+            extrap_targets = (1024, 2048, 4096) if has_hi_win else (128, 256, 512, 1024)
             fit_m = (
                 fit_inter_cluster_power_law(
-                    [r["M_clusters"] for r in runs_m],
+                    ms_all_r,
                     [r["K_reuse"] for r in runs_m],
+                    fit_min_m=f_min,
+                    fit_max_m=f_max,
+                    extrapolate_m=extrap_targets,
                 )
-                if sum(1 for r in runs_m if int(r["M_clusters"]) <= 64) >= 3
+                if sum(1 for m in ms_all_r if f_min <= m <= f_max) >= 3
                 else None
             )
             fit_cl = (
                 fit_separated_cluster_power_law(
-                    [r["M_clusters"] for r in runs_m],
+                    ms_all_r,
                     [r["K_cluster"] for r in runs_m],
+                    fit_min_m=f_min,
+                    fit_max_m=f_max,
+                    extrapolate_m=extrap_targets,
                 )
-                if len(runs_m) >= 2 and all(r.get("K_cluster") is not None for r in runs_m)
+                if sum(1 for m in ms_all_r if f_min <= m <= f_max) >= 2
+                and all(r.get("K_cluster") is not None for r in runs_m)
                 else None
             )
             fit_cl_r001 = (
                 fit_separated_cluster_power_law(
-                    [r["M_clusters"] for r in runs_m],
+                    ms_all_r,
                     [r["K_cluster_res001"] for r in runs_m],
+                    fit_min_m=f_min,
+                    fit_max_m=f_max,
+                    extrapolate_m=extrap_targets,
                 )
-                if len(runs_m) >= 2 and all(r.get("K_cluster_res001") is not None for r in runs_m)
+                if sum(1 for m in ms_all_r if f_min <= m <= f_max) >= 2
+                and all(r.get("K_cluster_res001") is not None for r in runs_m)
                 else None
             )
             payload = {
