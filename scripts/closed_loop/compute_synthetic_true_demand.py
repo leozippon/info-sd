@@ -17,6 +17,7 @@ from src.infosd.closed_loop.data import sanitize_json
 from src.infosd.core.io import write_json_with_sha256
 from src.infosd.synthetic_pool.hamiltonian import SyntheticHamiltonian
 from src.infosd.synthetic_pool.true_demand import (
+    DEFAULT_EPS_RES_CUTOFF,
     DEFAULT_M_GRID,
     DEFAULT_N_GRID,
     compute_synthetic_true_demand,
@@ -65,6 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--alphas", type=float, nargs="+", default=None)
     parser.add_argument("--m-grid", type=int, nargs="+", default=list(DEFAULT_M_GRID))
     parser.add_argument("--n-grid", type=int, nargs="+", default=list(DEFAULT_N_GRID))
+    parser.add_argument("--eps-res-cutoff", type=float, default=DEFAULT_EPS_RES_CUTOFF)
     parser.add_argument(
         "--device",
         type=str,
@@ -88,6 +90,7 @@ def main(argv: list[str] | None = None) -> int:
             ham,
             m_grid=args.m_grid,
             n_grid=args.n_grid,
+            eps_res_cutoff=args.eps_res_cutoff,
             device=args.device,
             batch_size=args.batch_size,
         )
@@ -110,11 +113,12 @@ def main(argv: list[str] | None = None) -> int:
         cell = true_demand["grid"][f"M{m_hi}"][f"n{n_hi}"]
         fit_n = true_demand["power_law_fits"].get("n96") or true_demand["power_law_fits"].get("n64") or {}
         print(
-            f"[true_demand] {tag} (alpha={pool_rec['alpha']:.2f}): "
+            f"[true_demand] {tag} (alpha={pool_rec['alpha']:.2f}, eps_res={args.eps_res_cutoff}): "
             f"M={m_hi}, n={n_hi} -> "
-            f"I_global={cell['I_global_true_mbit']:.4f} Mbit, I_cluster={cell['I_cluster_true_mbit']:.4f} Mbit | "
-            f"K_global={cell['K_global_true_mbit']:.4f} Mbit, K_cluster={cell['K_cluster_true_mbit']:.4f} Mbit, "
-            f"K_reuse={cell['K_reuse_true_mbit']:.4f} Mbit | "
+            f"K_global={cell['K_global_true_Mbit']:.4f} Mbit (untr={cell['K_global_untruncated_Mbit']:.4f}), "
+            f"K_cluster={cell['K_cluster_true_Mbit']:.4f} Mbit (untr={cell['K_cluster_untruncated_Mbit']:.4f}), "
+            f"K_reuse={cell['K_reuse_true_Mbit']:.4f} Mbit | "
+            f"I_reuse={cell['I_reuse_true_Mbit']:.4f} Mbit | "
             f"alpha_true_fit={fit_n.get('alpha_true_fit', float('nan')):.4f}",
             flush=True,
         )

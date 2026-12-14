@@ -26,6 +26,7 @@ from src.infosd.closed_loop.data import (
 from src.infosd.closed_loop.demand_fit import (
     compute_b_ext_from_receipts,
     fit_inter_cluster_power_law,
+    fit_separated_cluster_power_law,
     solve_intra_cluster_saturation,
 )
 from src.infosd.closed_loop.prequential import (
@@ -255,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--corpus-path", type=Path, default=None)
     parser.add_argument("--reserved-path", type=Path, default=None)
-    parser.add_argument("--unseen-fold-path", type=Path, default=None)
+    parser.add_argument("--unseen-fold-path", "--f-holdout-path", dest="unseen_fold_path", type=Path, default=None)
     parser.add_argument("--corpus-kind", choices=["natural", "synthetic", "random"], default="natural")
     parser.add_argument("--random-tokens", type=int, default=2_010_000)
     parser.add_argument("--synthetic-d-tokens", type=int, default=5_000_000)
@@ -454,11 +455,29 @@ def main(argv: list[str] | None = None) -> int:
                 if sum(1 for r in runs_m if int(r["M_clusters"]) <= 64) >= 3
                 else None
             )
+            fit_cl = (
+                fit_separated_cluster_power_law(
+                    [r["M_clusters"] for r in runs_m],
+                    [r["K_cluster"] for r in runs_m],
+                )
+                if len(runs_m) >= 2 and all(r.get("K_cluster") is not None for r in runs_m)
+                else None
+            )
+            fit_cl_r001 = (
+                fit_separated_cluster_power_law(
+                    [r["M_clusters"] for r in runs_m],
+                    [r["K_cluster_res001"] for r in runs_m],
+                )
+                if len(runs_m) >= 2 and all(r.get("K_cluster_res001") is not None for r in runs_m)
+                else None
+            )
             payload = {
                 "experiment": "demand_inter_cluster_power_law",
                 **meta,
                 "runs": runs_m,
                 "power_law_fit": fit_m,
+                "cluster_power_law_fit": fit_cl,
+                "cluster_power_law_fit_res001": fit_cl_r001,
             }
         elif args.sweep_n:
             runs_n: list[dict[str, Any]] = []

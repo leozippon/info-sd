@@ -622,11 +622,34 @@ def test_calibrated_temperature_eval_and_prequential_large_probe_overrides(tmp_p
         chunk_plateau_tol=0.0005,
         n_bootstrap=8,
     )
-    r7 = run_disjoint_mask_7pass(corp, cfg, device="cpu")
-    rb = run_block_step_ladder(corp, cfg, device="cpu")
+    r7 = run_disjoint_mask_7pass(corp, cfg, f_holdout_corpus=[corp, corp], device="cpu")
+    rb = run_block_step_ladder(corp, cfg, f_holdout_corpus=[corp, corp], device="cpu")
     assert "L_D_raw" in r7 and "tau_star_final" in r7
-    assert all("chunk_eval_tau" in c and "replay_best_L_cal" in c for c in r7["chunks"])
+    assert all(
+        "chunk_eval_tau" in c and "replay_best_L_cal" in c and "L_F_cal_bits_per_res" in c and "delta_h_cluster_cal" in c
+        for c in r7["chunks"]
+    )
+    assert all(
+        "L_F_cal_bits_per_res" in rg and "delta_h_cluster_cal" in rg
+        for rg in rb["rungs"]
+    )
+    for res_obj in (r7, rb):
+        assert res_obj["eps_res_cutoff"] == pytest.approx(0.001)
+        assert res_obj["K_global"] >= res_obj["K_global_res001"] >= 0.0
+        assert res_obj["K_cluster"] >= res_obj["K_cluster_res001"] >= 0.0
+        assert res_obj["K_reuse_decomposed"] == pytest.approx(res_obj["K_global"] + res_obj["K_cluster"])
+        assert res_obj["K_reuse_decomposed_res001"] == pytest.approx(res_obj["K_global_res001"] + res_obj["K_cluster_res001"])
     assert "K_reuse_cal" in rb and "L_D_cal" in rb
+
+    # Verify fit_separated_cluster_power_law exact recovery of A * M^alpha
+    from src.infosd.closed_loop.demand_fit import fit_separated_cluster_power_law
+
+    m_s = [16, 32, 64, 128, 256, 512]
+    k_cl_s = [4.2e4 * (m ** 0.7) for m in m_s]
+    sfit = fit_separated_cluster_power_law(m_s, k_cl_s, fit_max_m=128, extrapolate_m=(256, 512))
+    assert sfit["alpha"] == pytest.approx(0.7, abs=1e-4)
+    assert sfit["alpha_loglog"] == pytest.approx(0.7, abs=1e-4)
+    assert abs(sfit["blind_extrapolation"]["512"]["relative_error"]) < 1e-4
 
     # 3) Verify CLI accepts all new large-probe override flags cleanly
     out_json = tmp_path / "cli_overrides.json"

@@ -21,6 +21,7 @@ if str(REPO_ROOT) not in sys.path:
 from src.infosd.core.io import write_json_with_sha256
 from src.infosd.closed_loop.alignment import PRE_TAKEOFF_C_FLOOR
 from src.infosd.closed_loop.data import sanitize_json
+from src.infosd.closed_loop.demand_fit import fit_inter_cluster_power_law, fit_separated_cluster_power_law
 from src.infosd.closed_loop.supply import extract_budget_matched_c
 
 plt.rcParams.update(
@@ -108,6 +109,35 @@ def summarize_and_plot(
     inter_docs = [d for d in demand_docs if d.get("experiment") == "demand_inter_cluster_power_law"]
     sat_docs = [d for d in demand_docs if d.get("experiment") == "demand_intra_cluster_saturation"]
     syn_docs = [d for d in demand_docs if d.get("corpus_kind") == "synthetic" or "alpha" in d]
+
+    # Fit separated A*M^alpha on K_cluster (and joint K_0 + A*M^alpha on K_reuse) for grouped synthetic M-ladders
+    syn_fits_by_alpha: dict[str, Any] = {}
+    by_alpha_m: dict[str, list[dict[str, Any]]] = {}
+    for d in syn_docs:
+        if d.get("M_clusters") is not None and d.get("K_reuse") is not None and d.get("alpha") is not None:
+            key = f"alpha_{float(d['alpha']):.2f}_{d.get('estimator', 'est')}_L{d.get('n_layers', '')}"
+            by_alpha_m.setdefault(key, []).append(d)
+    for key, rows in by_alpha_m.items():
+        rows_s = sorted(rows, key=lambda x: int(x["M_clusters"]))
+        ms = [int(r["M_clusters"]) for r in rows_s]
+        if len(set(ms)) < 2:
+            continue
+        entry: dict[str, Any] = {"m_values": ms}
+        if len(ms) >= 3:
+            entry["joint_k_reuse_fit"] = fit_inter_cluster_power_law(
+                ms, [float(r["K_reuse"]) for r in rows_s], fit_max_m=max(ms), extrapolate_m=()
+            )
+        if all(r.get("K_cluster") is not None for r in rows_s):
+            entry["cluster_power_law_fit"] = fit_separated_cluster_power_law(
+                ms, [float(r["K_cluster"]) for r in rows_s], extrapolate_m=()
+            )
+        if all(r.get("K_cluster_res001") is not None for r in rows_s):
+            entry["cluster_power_law_fit_res001"] = fit_separated_cluster_power_law(
+                ms, [float(r["K_cluster_res001"]) for r in rows_s], extrapolate_m=()
+            )
+        syn_fits_by_alpha[key] = entry
+    if syn_fits_by_alpha:
+        summary["synthetic_power_law_fits"] = syn_fits_by_alpha
 
     if inter_docs or sat_docs or syn_docs:
         fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.0))

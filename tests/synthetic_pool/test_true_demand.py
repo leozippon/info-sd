@@ -144,10 +144,12 @@ def test_true_demand_scales_monotonically_with_alpha_and_cli(tmp_path: Path) -> 
         td = doc["pools"][tag]["true_demand"]
         c16_1 = td["grid"]["M16"]["n1"]
         c32_32 = td["grid"]["M32"]["n32"]
-        assert 0.0 < c32_32["K_global_true_bits"] <= c32_32["I_global_true_bits"]
-        assert 0.0 < c32_32["K_cluster_true_bits"] <= c32_32["I_cluster_true_bits"]
+        assert c32_32["eps_res_cutoff"] == pytest.approx(0.001)
+        assert 2.0 < c32_32["L_H_star_exact"] < c32_32["L_F_star_exact"] < 4.33
+        assert 0.0 <= c32_32["K_global_true_bits"] <= c32_32["K_global_untruncated_bits"] <= c32_32["I_global_true_bits"] + 1e-6
+        assert 0.0 < c32_32["K_cluster_true_bits"] <= c32_32["K_cluster_untruncated_bits"] <= c32_32["I_cluster_true_bits"] + 1e-6
         assert c32_32["K_reuse_true_bits"] > c16_1["K_reuse_true_bits"]
-        assert c32_32["K_reuse_true_mbit"] == pytest.approx(c32_32["K_reuse_true_bits"] / 1e6)
+        assert c32_32["K_reuse_true_Mbit"] == pytest.approx(c32_32["K_reuse_true_bits"] / 1e6)
         k_clusters_by_tag[tag] = c32_32["K_cluster_true_bits"]
 
     assert k_clusters_by_tag["alpha_0p5"] < k_clusters_by_tag["alpha_0p7"] < k_clusters_by_tag["alpha_1"]

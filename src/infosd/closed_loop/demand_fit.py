@@ -91,6 +91,97 @@ def fit_inter_cluster_power_law(
     }
 
 
+def fit_separated_cluster_power_law(
+    m_values: Sequence[int | float],
+    k_cluster_bits: Sequence[float],
+    *,
+    fit_max_m: int | None = None,
+    extrapolate_m: Sequence[int] = (128, 256, 512, 1024),
+) -> dict[str, Any]:
+    """Fit pure separated cluster power law K_cluster(M) = A_n0 * M^alpha directly (no continuous K_global offset)."""
+    m_all = np.asarray(m_values, dtype=np.float64)
+    k_all = np.asarray(k_cluster_bits, dtype=np.float64)
+    if m_all.size != k_all.size:
+        raise ValueError(f"m_values size {m_all.size} != k_cluster_bits size {k_all.size}")
+    if not (np.all(np.isfinite(m_all)) and np.all(m_all > 0.0)):
+        raise ValueError("m_values must be finite and strictly positive")
+    if not (np.all(np.isfinite(k_all)) and np.all(k_all >= 0.0)):
+        raise ValueError("k_cluster_bits must be finite and non-negative")
+
+    order_all = np.argsort(m_all, kind="mergesort")
+    m_all = m_all[order_all]
+    k_all = k_all[order_all]
+
+    if fit_max_m is not None:
+        mask_fit = m_all <= float(fit_max_m)
+    else:
+        mask_fit = np.ones_like(m_all, dtype=bool)
+    m_fit = m_all[mask_fit]
+    k_fit = k_all[mask_fit]
+    if m_fit.size < 2:
+        raise ValueError(f"Need at least 2 M tiers to fit A_n0 * M^alpha, got {m_fit.size}")
+
+    # Log-log OLS closed-form fit on strictly positive entries (for init and scale-invariant alpha readout)
+    pos = k_fit > 0.0
+    if int(np.sum(pos)) >= 2:
+        log_m = np.log(m_fit[pos])
+        log_k = np.log(k_fit[pos])
+        alpha_loglog, intercept_log = np.polyfit(log_m, log_k, 1)
+        alpha_loglog_f = float(alpha_loglog)
+        a_loglog = float(np.exp(intercept_log))
+    else:
+        alpha_loglog_f = 0.7
+        a_loglog = max(1e-6, float(np.mean(k_fit)))
+
+    scale_k = max(1.0, float(np.max(k_fit)))
+    k_scaled = k_fit / scale_k
+
+    best_res = None
+    inits = sorted({0.45, 0.70, 0.95, float(np.clip(alpha_loglog_f, 0.08, 0.98))})
+    for alpha0 in inits:
+        a0 = max(1e-9, float(np.mean(k_scaled / (m_fit ** alpha0))))
+        res = least_squares(
+            lambda params: (params[0] * (m_fit ** params[1])) - k_scaled,
+            x0=np.array([a0, alpha0], dtype=np.float64),
+            bounds=([0.0, 0.05], [np.inf, 1.05]),
+            method="trf",
+        )
+        if best_res is None or res.cost < best_res.cost:
+            best_res = res
+
+    assert best_res is not None
+    a_n0 = float(best_res.x[0]) * scale_k
+    alpha = float(best_res.x[1])
+
+    pred_fit = a_n0 * (m_fit ** alpha)
+    ss_res = float(np.sum((k_fit - pred_fit) ** 2))
+    ss_tot = float(np.sum((k_fit - np.mean(k_fit)) ** 2))
+    r2_fit = 1.0 - ss_res / max(1e-18, ss_tot)
+
+    extrap: dict[str, Any] = {}
+    for m_target in extrapolate_m:
+        pred_val = float(a_n0 * (float(m_target) ** alpha))
+        row: dict[str, Any] = {"M": int(m_target), "K_cluster_pred_bits": pred_val}
+        idx_obs = np.flatnonzero(m_all == float(m_target))
+        if idx_obs.size > 0:
+            obs_val = float(k_all[int(idx_obs[0])])
+            row["K_cluster_obs_bits"] = obs_val
+            row["relative_error"] = (pred_val - obs_val) / max(1e-12, obs_val)
+        extrap[str(int(m_target))] = row
+
+    all_pred = a_n0 * (m_all ** alpha)
+    return {
+        "A_n0": a_n0,
+        "alpha": alpha,
+        "alpha_loglog": alpha_loglog_f,
+        "A_n0_loglog": a_loglog,
+        "fit_r2": float(r2_fit),
+        "fit_m_values": [int(x) for x in m_fit],
+        "predictions_all_m": {str(int(m)): float(p) for m, p in zip(m_all, all_pred)},
+        "blind_extrapolation": extrap,
+    }
+
+
 def solve_intra_cluster_saturation(
     n_values: Sequence[int],
     k_reuse_bits: Sequence[float],

@@ -550,12 +550,21 @@ def _train_steps_on_subset(
     }
 
 
-def _integrate_trapezoidal_bits(u: np.ndarray, l_vals: np.ndarray, l_end: float) -> float:
-    """Integrate Eq. (6): int_0^D [L(u) - L(D)]_+ du in bits."""
-    excess = np.maximum(0.0, l_vals - float(l_end))
+def _integrate_trapezoidal_bits(
+    u: np.ndarray,
+    l_vals: np.ndarray,
+    l_end: float,
+    *,
+    eps_res: float = 0.0,
+) -> float:
+    """Integrate Eq. (6): int_0^D max(0, L(u) - L(D) - eps_res) du in bits."""
+    excess = np.maximum(0.0, l_vals - float(l_end) - float(eps_res))
     if hasattr(np, "trapezoid"):
         return float(np.trapezoid(excess, u))
     return float(np.trapz(excess, u))
+
+
+DEFAULT_EPS_RES_CUTOFF: float = 0.001
 
 
 def run_block_step_ladder(
@@ -609,7 +618,11 @@ def run_block_step_ladder(
     l_cal_points: list[float] = [H_0]
     l_points_per_set: list[list[float]] = [[H_0] for _ in range(n_res_sets)]
     l_cal_points_per_set: list[list[float]] = [[H_0] for _ in range(n_res_sets)]
+    n_f_sets = len(f_sets) if f_sets is not None else 0
+    lf_cal_points_per_set: list[list[float]] = [[H_0] for _ in range(n_f_sets)]
+    dh_cl_points_per_set: list[list[float]] = [[0.0] for _ in range(min(n_f_sets, n_res_sets))]
     use_cal_primary = float(cfg.delta_cal_limit) > (DELTA_CAL_GUARDRAIL + 1e-9)
+    eff_ev_bs = min(int(cfg.eval_batch_size), default_micro_batch_seqs(cfg.n_layers))
 
     _, init_wrapped = _make_probe_model(cfg, dev)
     ev0 = evaluate_holdout_sets_nll(
@@ -617,13 +630,28 @@ def run_block_step_ladder(
         res_sets,
         objective=canon,
         eval_mode=ev_mode,
-        batch_size=cfg.eval_batch_size,
+        batch_size=eff_ev_bs,
         precision=cfg.precision,
         eval_seed=cfg.seed + 777,
         donor_indices_list=donor_res_list,
         active_3d=(struct_mode != "none"),
         eval_temperature_calibration=True,
         return_per_sequence=True,
+    )
+    ev_f0 = (
+        evaluate_holdout_sets_nll(
+            init_wrapped,
+            f_sets,
+            objective=canon,
+            eval_mode=ev_mode,
+            batch_size=eff_ev_bs,
+            precision=cfg.precision,
+            eval_seed=cfg.seed + 888,
+            active_3d=(struct_mode != "none"),
+            eval_temperature_calibration=True,
+        )
+        if f_sets is not None
+        else None
     )
     per_seq_0_set0 = np.asarray(ev0["per_sequence_bits_per_res_list"][0], dtype=np.float64)
     final_raw_model: ProportionalTransformer | None = None
@@ -687,17 +715,18 @@ def run_block_step_ladder(
             l_cal_per_set = list(tr["best_cal_per_set"])
             ps_sel_set0 = np.asarray(tr["best_per_seq"][0], dtype=np.float64)
             if tr["best_state"] is not None:
-                if use_cal_primary and abs(tau_sel - 1.0) > 1e-4:
+                if (use_cal_primary and abs(tau_sel - 1.0) > 1e-4) or f_sets is not None or r_i == len(rung_toks) - 1:
                     raw_model.load_state_dict(tr["best_state"])
                     if dist.is_available() and dist.is_initialized():
                         for p in raw_model.parameters():
                             dist.broadcast(p.data, src=0)
+                if use_cal_primary and abs(tau_sel - 1.0) > 1e-4:
                     ev_cal_r = evaluate_holdout_sets_nll(
                         wrapped,
                         [res_sets[0]],
                         objective=canon,
                         eval_mode=ev_mode,
-                        batch_size=min(int(cfg.eval_batch_size), default_micro_batch_seqs(cfg.n_layers)),
+                        batch_size=eff_ev_bs,
                         precision=cfg.precision,
                         eval_seed=cfg.seed + 777,
                         donor_indices_list=[donor_res_list[0]] if donor_res_list is not None else None,
@@ -707,18 +736,39 @@ def run_block_step_ladder(
                         temperature=tau_sel,
                     )
                     ps_sel_set0 = np.asarray(ev_cal_r["per_sequence_bits_per_res_list"][0], dtype=np.float64)
-                elif r_i == len(rung_toks) - 1:
-                    raw_model.load_state_dict(tr["best_state"])
         if r_i == len(rung_toks) - 1:
             final_raw_model = raw_model
+
+        ev_f_rung = None
+        if f_sets is not None:
+            if tr["best_per_seq"] is None and ev_f0 is not None:
+                ev_f_rung = ev_f0
+            else:
+                ev_f_rung = evaluate_holdout_sets_nll(
+                    wrapped,
+                    f_sets,
+                    objective=canon,
+                    eval_mode=ev_mode,
+                    batch_size=eff_ev_bs,
+                    precision=cfg.precision,
+                    eval_seed=cfg.seed + 888,
+                    active_3d=(struct_mode != "none"),
+                    eval_temperature_calibration=True,
+                )
+            lf_r_per = list(ev_f_rung["L_cal_per_set"])
+            for s_i in range(n_f_sets):
+                lf_cal_points_per_set[s_i].append(float(lf_r_per[s_i]))
+            for s_i in range(min(n_f_sets, n_res_sets)):
+                dh_cl_points_per_set[s_i].append(float(lf_r_per[s_i]) - float(l_cal_per_set[s_i]))
 
         l_sel = l_cal_sel if use_cal_primary else l_raw_sel
         l_per_set = l_cal_per_set if use_cal_primary else l_raw_per_set
 
         if not (dist.is_available() and dist.is_initialized()) or dist.get_rank() == 0:
+            f_str = f" L_F_cal={ev_f_rung['L_cal']:.4f}" if ev_f_rung is not None else ""
             print(
                 f"[prequential:bsl] rung {r_i + 1}/{len(rung_toks)} u={u_actual:,} steps={tr['steps_run']} "
-                f"L_res={l_raw_sel:.4f} L_cal={l_cal_sel:.4f} tau={tau_sel:.3f} delta_cal={d_cal_sel:.4f}",
+                f"L_res={l_raw_sel:.4f} L_cal={l_cal_sel:.4f}{f_str} tau={tau_sel:.3f} delta_cal={d_cal_sel:.4f}",
                 flush=True,
             )
         u_points.append(float(u_actual))
@@ -728,20 +778,24 @@ def run_block_step_ladder(
             l_points_per_set[s_i].append(float(l_per_set[s_i]))
             l_cal_points_per_set[s_i].append(float(l_cal_per_set[s_i]))
         per_seq_matrix_set0.append(ps_sel_set0)
-        rung_records.append(
-            {
-                "rung_index": r_i,
-                "u_tokens": int(u_actual),
-                "n_sequences": int(n_pref),
-                "steps_run": int(tr["steps_run"]),
-                "L_res_bits_per_res": l_raw_sel,
-                "L_res_bits_per_res_per_set": l_raw_per_set,
-                "L_res_cal_bits_per_res": l_cal_sel,
-                "L_res_cal_bits_per_res_per_set": l_cal_per_set,
-                "tau_star": tau_sel,
-                "delta_cal": d_cal_sel,
-            }
-        )
+        rung_rec: dict[str, Any] = {
+            "rung_index": r_i,
+            "u_tokens": int(u_actual),
+            "n_sequences": int(n_pref),
+            "steps_run": int(tr["steps_run"]),
+            "L_res_bits_per_res": l_raw_sel,
+            "L_res_bits_per_res_per_set": l_raw_per_set,
+            "L_res_cal_bits_per_res": l_cal_sel,
+            "L_res_cal_bits_per_res_per_set": l_cal_per_set,
+            "tau_star": tau_sel,
+            "delta_cal": d_cal_sel,
+        }
+        if ev_f_rung is not None:
+            rung_rec["L_F_bits_per_res"] = float(ev_f_rung["loss_bits_per_res"])
+            rung_rec["L_F_cal_bits_per_res"] = float(ev_f_rung["L_cal"])
+            rung_rec["L_F_cal_bits_per_res_per_set"] = list(ev_f_rung["L_cal_per_set"])
+            rung_rec["delta_h_cluster_cal"] = float(ev_f_rung["L_cal"]) - l_cal_sel
+        rung_records.append(rung_rec)
 
     u_arr = np.asarray(u_points, dtype=np.float64)
     l_arr = np.asarray(l_points, dtype=np.float64)
@@ -804,7 +858,7 @@ def run_block_step_ladder(
             f_sets,
             objective=canon,
             eval_mode=ev_mode,
-            batch_size=cfg.eval_batch_size,
+            batch_size=eff_ev_bs,
             precision=cfg.precision,
             eval_seed=cfg.seed + 888,
             active_3d=(struct_mode != "none"),
@@ -817,6 +871,59 @@ def run_block_step_ladder(
         out["L_F_cal_per_set"] = list(ev_f["L_cal_per_set"])
         out["delta_h_global"] = H_0 - float(ev_f["loss_bits_per_res"])
         out["delta_h_global_cal"] = H_0 - float(ev_f["L_cal"])
+        out["delta_h_cluster_cal"] = float(ev_f["L_cal"]) - l_d_cal
+
+        # Separated K_global and K_cluster integrated along the prefix ladder (eps_res=0.0 and 0.001)
+        kg_per = [
+            _integrate_trapezoidal_bits(
+                u_arr, np.asarray(lf_cal_points_per_set[s_i], dtype=np.float64), float(lf_cal_points_per_set[s_i][-1])
+            )
+            for s_i in range(n_f_sets)
+        ]
+        kg_r001_per = [
+            _integrate_trapezoidal_bits(
+                u_arr,
+                np.asarray(lf_cal_points_per_set[s_i], dtype=np.float64),
+                float(lf_cal_points_per_set[s_i][-1]),
+                eps_res=DEFAULT_EPS_RES_CUTOFF,
+            )
+            for s_i in range(n_f_sets)
+        ]
+        n_pair_sets = min(n_f_sets, n_res_sets)
+        kc_per = [
+            _integrate_trapezoidal_bits(
+                u_arr,
+                -np.asarray(dh_cl_points_per_set[s_i], dtype=np.float64),
+                -float(dh_cl_points_per_set[s_i][-1]),
+            )
+            for s_i in range(n_pair_sets)
+        ]
+        kc_r001_per = [
+            _integrate_trapezoidal_bits(
+                u_arr,
+                -np.asarray(dh_cl_points_per_set[s_i], dtype=np.float64),
+                -float(dh_cl_points_per_set[s_i][-1]),
+                eps_res=DEFAULT_EPS_RES_CUTOFF,
+            )
+            for s_i in range(n_pair_sets)
+        ]
+        kg_mean, kg_se = _mean_and_se(kg_per)
+        kg_r001_mean, kg_r001_se = _mean_and_se(kg_r001_per)
+        kc_mean, kc_se = _mean_and_se(kc_per)
+        kc_r001_mean, kc_r001_se = _mean_and_se(kc_r001_per)
+        out["eps_res_cutoff"] = DEFAULT_EPS_RES_CUTOFF
+        out["K_global"] = kg_mean
+        out["K_global_per_set"] = kg_per
+        out["K_global_se_3set"] = kg_se
+        out["K_cluster"] = kc_mean
+        out["K_cluster_per_set"] = kc_per
+        out["K_cluster_se_3set"] = kc_se
+        out["K_reuse_decomposed"] = kg_mean + kc_mean
+        out["K_global_res001"] = kg_r001_mean
+        out["K_global_res001_se_3set"] = kg_r001_se
+        out["K_cluster_res001"] = kc_r001_mean
+        out["K_cluster_res001_se_3set"] = kc_r001_se
+        out["K_reuse_decomposed_res001"] = kg_r001_mean + kc_r001_mean
     return out
 
 
@@ -874,9 +981,26 @@ def run_disjoint_mask_7pass(
     chunk_token_spans: list[float] = []
     u_mid_points: list[float] = []
     l_chunk_points: list[float] = []
+    lf_chunk_cal_per_set: list[list[float]] = []
+    lh_chunk_cal_per_set: list[list[float]] = []
     cum_tokens = 0
     step_cursor = 0
     cur_tau_star = 1.0
+    prev_res_l_cal_per_set: list[float] = [H_0] * len(res_sets)
+    if f_sets is not None:
+        ev_res_init = evaluate_holdout_sets_nll(
+            wrapped,
+            res_sets,
+            objective=canon,
+            eval_mode=ev_mode,
+            batch_size=eff_ev_bs,
+            precision=cfg.precision,
+            eval_seed=cfg.seed + 777,
+            donor_indices_list=donor_res_list,
+            active_3d=(struct_mode != "none"),
+            eval_temperature_calibration=True,
+        )
+        prev_res_l_cal_per_set = list(ev_res_init["L_cal_per_set"])
 
     for k, c_idx in enumerate(chunks):
         c_sub = stream.subset(c_idx)
@@ -900,6 +1024,25 @@ def run_disjoint_mask_7pass(
             return_per_sequence=True,
             temperature=chunk_eval_tau,
         )
+        ev_fk = (
+            evaluate_holdout_sets_nll(
+                wrapped,
+                f_sets,
+                objective=canon,
+                eval_mode=ev_mode,
+                batch_size=eff_ev_bs,
+                precision=cfg.precision,
+                eval_seed=cfg.seed + 888,
+                active_3d=(struct_mode != "none"),
+                eval_temperature_calibration=True,
+                temperature=chunk_eval_tau,
+            )
+            if f_sets is not None
+            else None
+        )
+        if ev_fk is not None:
+            lf_chunk_cal_per_set.append(list(ev_fk["L_cal_per_set"]))
+            lh_chunk_cal_per_set.append(list(prev_res_l_cal_per_set))
         c_toks = int(c_sub.total_tokens)
         l_ck = float(ev_c["loss_bits_per_res"])
         u_left = float(cum_tokens)
@@ -955,6 +1098,8 @@ def run_disjoint_mask_7pass(
         if tr["best_state"] is not None:
             raw_model.load_state_dict(tr["best_state"])
             cur_tau_star = float(tr["best_tau_star"])
+            if tr["best_cal_per_set"] is not None:
+                prev_res_l_cal_per_set = list(tr["best_cal_per_set"])
             used_best_cal = True
         else:
             raw_model.load_state_dict(pre_replay_state)
@@ -963,30 +1108,35 @@ def run_disjoint_mask_7pass(
             for p in raw_model.parameters():
                 dist.broadcast(p.data, src=0)
         if not (dist.is_available() and dist.is_initialized()) or dist.get_rank() == 0:
+            f_str = f" L_F_cal={ev_fk['L_cal']:.4f}" if ev_fk is not None else ""
             print(
                 f"[prequential:7pass] chunk {k + 1}/{len(chunks)} u={int(round(u_left)):,}..{cum_tokens:,} "
-                f"L_chunk={l_ck:.4f} (tau={chunk_eval_tau:.3f}) replay_steps={tr['steps_run']} "
+                f"L_chunk={l_ck:.4f}{f_str} (tau={chunk_eval_tau:.3f}) replay_steps={tr['steps_run']} "
                 f"best_L_cal={tr['best_cal_loss'] if used_best_cal else float('nan'):.4f} "
                 f"best_tau={cur_tau_star:.3f}",
                 flush=True,
             )
         step_cursor += int(tr["steps_run"])
-        chunk_records.append(
-            {
-                "chunk_index": k,
-                "u_start_tokens": int(round(u_left)),
-                "u_mid_tokens": float(u_mid),
-                "chunk_tokens": c_toks,
-                "cumulative_tokens": cum_tokens,
-                "replay_steps": int(tr["steps_run"]),
-                "chunk_eval_tau": chunk_eval_tau,
-                "L_chunk_bits_per_res": l_ck,
-                "replay_best_L_res": float(tr["best_loss"]) if used_best_cal else None,
-                "replay_best_L_cal": float(tr["best_cal_loss"]) if used_best_cal else None,
-                "replay_best_delta_cal": float(tr["best_delta_cal"]) if used_best_cal else None,
-                "replay_best_tau_star": float(tr["best_tau_star"]) if used_best_cal else None,
-            }
-        )
+        chunk_rec: dict[str, Any] = {
+            "chunk_index": k,
+            "u_start_tokens": int(round(u_left)),
+            "u_mid_tokens": float(u_mid),
+            "chunk_tokens": c_toks,
+            "cumulative_tokens": cum_tokens,
+            "replay_steps": int(tr["steps_run"]),
+            "chunk_eval_tau": chunk_eval_tau,
+            "L_chunk_bits_per_res": l_ck,
+            "replay_best_L_res": float(tr["best_loss"]) if used_best_cal else None,
+            "replay_best_L_cal": float(tr["best_cal_loss"]) if used_best_cal else None,
+            "replay_best_delta_cal": float(tr["best_delta_cal"]) if used_best_cal else None,
+            "replay_best_tau_star": float(tr["best_tau_star"]) if used_best_cal else None,
+        }
+        if ev_fk is not None:
+            lh_k_mean = float(np.mean(lh_chunk_cal_per_set[-1]))
+            chunk_rec["L_F_cal_bits_per_res"] = float(ev_fk["L_cal"])
+            chunk_rec["L_H_cal_bits_per_res"] = lh_k_mean
+            chunk_rec["delta_h_cluster_cal"] = float(ev_fk["L_cal"]) - lh_k_mean
+        chunk_records.append(chunk_rec)
 
     ev_final_raw = evaluate_holdout_sets_nll(
         wrapped,
@@ -1091,7 +1241,7 @@ def run_disjoint_mask_7pass(
             f_sets,
             objective=canon,
             eval_mode=ev_mode,
-            batch_size=cfg.eval_batch_size,
+            batch_size=eff_ev_bs,
             precision=cfg.precision,
             eval_seed=cfg.seed + 888,
             active_3d=(struct_mode != "none"),
@@ -1104,6 +1254,49 @@ def run_disjoint_mask_7pass(
         out["L_F_cal_per_set"] = list(ev_f["L_cal_per_set"])
         out["delta_h_global"] = H_0 - float(ev_f["loss_bits_per_res"])
         out["delta_h_global_cal"] = H_0 - float(ev_f["L_cal"])
+        out["delta_h_cluster_cal"] = float(ev_f["L_cal"]) - float(ev_final_raw["L_cal"])
+
+        # Separated K_global and K_cluster summed over exact chunk token spans (eps_res=0.0 and 0.001)
+        n_f_sets_7 = len(f_sets)
+        n_pair_7 = min(n_f_sets_7, len(res_sets))
+        lf_fin_per = list(ev_f["L_cal_per_set"])
+        lh_fin_per = list(ev_final_raw["L_cal_per_set"])
+        lf_mat = np.asarray(lf_chunk_cal_per_set, dtype=np.float64)  # [n_chunks, n_f_sets]
+        lh_mat = np.asarray(lh_chunk_cal_per_set, dtype=np.float64)  # [n_chunks, n_res_sets]
+
+        kg_per_7 = [
+            float(np.sum(spans_arr * np.maximum(0.0, lf_mat[:, s_i] - float(lf_fin_per[s_i]))))
+            for s_i in range(n_f_sets_7)
+        ]
+        kg_r001_per_7 = [
+            float(np.sum(spans_arr * np.maximum(0.0, lf_mat[:, s_i] - float(lf_fin_per[s_i]) - DEFAULT_EPS_RES_CUTOFF)))
+            for s_i in range(n_f_sets_7)
+        ]
+        kc_per_7 = []
+        kc_r001_per_7 = []
+        for s_i in range(n_pair_7):
+            dh_k = lf_mat[:, s_i] - lh_mat[:, s_i]
+            dh_d = float(lf_fin_per[s_i]) - float(lh_fin_per[s_i])
+            kc_per_7.append(float(np.sum(spans_arr * np.maximum(0.0, dh_d - dh_k))))
+            kc_r001_per_7.append(float(np.sum(spans_arr * np.maximum(0.0, (dh_d - dh_k) - DEFAULT_EPS_RES_CUTOFF))))
+
+        kg_m7, kg_se7 = _mean_and_se(kg_per_7)
+        kg_r001_m7, kg_r001_se7 = _mean_and_se(kg_r001_per_7)
+        kc_m7, kc_se7 = _mean_and_se(kc_per_7)
+        kc_r001_m7, kc_r001_se7 = _mean_and_se(kc_r001_per_7)
+        out["eps_res_cutoff"] = DEFAULT_EPS_RES_CUTOFF
+        out["K_global"] = kg_m7
+        out["K_global_per_set"] = kg_per_7
+        out["K_global_se_3set"] = kg_se7
+        out["K_cluster"] = kc_m7
+        out["K_cluster_per_set"] = kc_per_7
+        out["K_cluster_se_3set"] = kc_se7
+        out["K_reuse_decomposed"] = kg_m7 + kc_m7
+        out["K_global_res001"] = kg_r001_m7
+        out["K_global_res001_se_3set"] = kg_r001_se7
+        out["K_cluster_res001"] = kc_r001_m7
+        out["K_cluster_res001_se_3set"] = kc_r001_se7
+        out["K_reuse_decomposed_res001"] = kg_r001_m7 + kc_r001_m7
     return out
 
 
