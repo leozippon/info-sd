@@ -415,6 +415,7 @@ def test_supply_calibration_spot_resume_checkpoint_and_cleanup(tmp_path: Path) -
             "--objective", "ar",
             "--precision", "fp32",
             "--steps-per-epoch", "2",
+            "--max-global-batch-seqs", "512",
             "--max-epochs", "4",
             "--checkpoint-path", str(cli_ckpt),
             "--output-json", str(out_json),

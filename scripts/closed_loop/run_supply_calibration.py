@@ -29,10 +29,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lr-mult", type=float, default=1.0)
     parser.add_argument("--target-bits-per-param", type=float, default=7.20)
     parser.add_argument("--steps-per-epoch", type=int, default=25)
+    parser.add_argument("--max-global-batch-seqs", type=int, default=2048)
     parser.add_argument("--micro-batch-seqs", type=int, default=None)
     parser.add_argument("--max-epochs", type=int, default=None)
     parser.add_argument("--min-epochs-before-plateau", type=int, default=40)
-    parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--compile", "--use-compile", dest="compile", action="store_true")
     parser.add_argument("--seed", type=int, default=20261213)
     parser.add_argument("--checkpoint-path", type=Path, default=None)
     parser.add_argument("--output-json", type=Path, required=True)
@@ -52,6 +53,7 @@ def main(argv: list[str] | None = None) -> int:
             lr_mult=args.lr_mult,
             target_bits_per_param=args.target_bits_per_param,
             steps_per_epoch=args.steps_per_epoch,
+            max_global_batch_seqs=args.max_global_batch_seqs,
             micro_batch_seqs=args.micro_batch_seqs,
             max_epochs=args.max_epochs,
             min_epochs_before_plateau=args.min_epochs_before_plateau,
