@@ -79,6 +79,151 @@ def _find_e_crossing(epochs: np.ndarray, values: np.ndarray, threshold: float) -
     return e0 + frac * (e1 - e0)
 
 
+def build_synthetic_positive_control_comparison(demand_dir: Path) -> dict[str, Any] | None:
+    """Pair synthetic_pools_ground_truth_summary.json one-to-one against empirical 6.1a receipts across (alpha, M)."""
+    syn_dir = demand_dir / "synthetic_controls"
+    gt_path = syn_dir / "synthetic_pools_ground_truth_summary.json"
+    if not gt_path.is_file():
+        return None
+    gt_doc = json.loads(gt_path.read_text(encoding="utf-8"))
+    pools_by_alpha: dict[float, dict[str, Any]] = {}
+    for _pname, pinfo in (gt_doc.get("pools") or {}).items():
+        if isinstance(pinfo, dict) and pinfo.get("alpha") is not None:
+            pools_by_alpha[round(float(pinfo["alpha"]), 4)] = pinfo
+    if not pools_by_alpha:
+        return None
+
+    per_run: list[dict[str, Any]] = []
+    for p in sorted(syn_dir.glob("*.json")):
+        if p.name in ("synthetic_pools_ground_truth_summary.json", "synthetic_positive_control_comparison.json"):
+            continue
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if rec.get("alpha") is None or rec.get("M_clusters") is None or rec.get("K_reuse") is None:
+            continue
+        al_key = round(float(rec["alpha"]), 4)
+        pinfo = pools_by_alpha.get(al_key)
+        if pinfo is None:
+            continue
+        m_val = int(rec["M_clusters"])
+        n_val = int(rec.get("n_per_cluster") or 96)
+        gt_ent = pinfo.get("ground_truth_entropies") or {}
+        gt_cell = ((pinfo.get("true_demand") or {}).get("grid") or {}).get(f"M{m_val}", {}).get(f"n{n_val}") or {}
+
+        k_reuse_mbit = float(rec["K_reuse"]) / 1e6
+        k_global_mbit = (float(rec["K_global"]) / 1e6) if rec.get("K_global") is not None else None
+        k_cluster_mbit = (float(rec["K_cluster"]) / 1e6) if rec.get("K_cluster") is not None else None
+        k_cluster_r001_mbit = (float(rec["K_cluster_res001"]) / 1e6) if rec.get("K_cluster_res001") is not None else None
+        l_d_val = float(rec["L_D"]) if rec.get("L_D") is not None else None
+        l_f_cal_val = float(rec["L_F_cal"]) if rec.get("L_F_cal") is not None else None
+        l_f_star = float(gt_ent["L_F_star"]) if gt_ent.get("L_F_star") is not None else None
+        l_h_mix = float(gt_ent["L_H_mixture_seen"]) if gt_ent.get("L_H_mixture_seen") is not None else None
+        kc_true = float(gt_cell["K_cluster_true_Mbit"]) if gt_cell.get("K_cluster_true_Mbit") is not None else None
+        kc_motif = float(gt_cell["K_cluster_motif_only_Mbit"]) if gt_cell.get("K_cluster_motif_only_Mbit") is not None else None
+        kg_true = float(gt_cell["K_global_true_Mbit"]) if gt_cell.get("K_global_true_Mbit") is not None else None
+
+        per_run.append(
+            {
+                "receipt_file": p.name,
+                "alpha": float(rec["alpha"]),
+                "M_clusters": m_val,
+                "n_per_cluster": n_val,
+                "objective": str(rec.get("objective", "mlm_15")),
+                "estimator": str(rec.get("estimator", "disjoint_mask_7pass")),
+                "n_layers": int(rec["n_layers"]) if rec.get("n_layers") is not None else None,
+                "ground_truth": {
+                    "L_F_star": l_f_star,
+                    "L_H_mixture_seen": l_h_mix,
+                    "L_F_ideal_D": gt_cell.get("L_F_ideal_D"),
+                    "L_H_ideal_D": gt_cell.get("L_H_ideal_D"),
+                    "K_global_true_Mbit": kg_true,
+                    "K_cluster_true_Mbit": kc_true,
+                    "K_cluster_motif_only_Mbit": kc_motif,
+                    "K_reuse_true_Mbit": gt_cell.get("K_reuse_true_Mbit"),
+                },
+                "empirical": {
+                    "L_D": l_d_val,
+                    "L_D_cal": rec.get("L_D_cal"),
+                    "L_F": rec.get("L_F"),
+                    "L_F_cal": l_f_cal_val,
+                    "delta_cal_final": rec.get("delta_cal_final"),
+                    "K_reuse_Mbit": k_reuse_mbit,
+                    "K_global_Mbit": k_global_mbit,
+                    "K_cluster_Mbit": k_cluster_mbit,
+                    "K_cluster_res001_Mbit": k_cluster_r001_mbit,
+                },
+                "comparison": {
+                    "L_D_minus_L_H_mixture_seen": (l_d_val - l_h_mix) if (l_d_val is not None and l_h_mix is not None) else None,
+                    "L_F_cal_minus_L_F_star": (l_f_cal_val - l_f_star) if (l_f_cal_val is not None and l_f_star is not None) else None,
+                    "K_cluster_emp_over_true": (k_cluster_mbit / kc_true) if (k_cluster_mbit is not None and kc_true and kc_true > 0.0) else None,
+                    "K_cluster_emp_over_motif_only": (k_cluster_mbit / kc_motif) if (k_cluster_mbit is not None and kc_motif and kc_motif > 0.0) else None,
+                },
+            }
+        )
+
+    # Aggregate alpha-level power-law comparisons per (alpha, n_per_cluster, objective, estimator), keeping max n_layers per M
+    grouped: dict[tuple[float, int, str, str], dict[int, dict[str, Any]]] = {}
+    for row in per_run:
+        gkey = (round(float(row["alpha"]), 4), int(row["n_per_cluster"]), row["objective"], row["estimator"])
+        m_val = int(row["M_clusters"])
+        prev = grouped.setdefault(gkey, {}).get(m_val)
+        if prev is None or (row["n_layers"] or 0) >= (prev["n_layers"] or 0):
+            grouped[gkey][m_val] = row
+
+    by_alpha_series: dict[str, Any] = {}
+    for (al_key, n_val, obj, est), by_m in sorted(grouped.items()):
+        pinfo = pools_by_alpha[al_key]
+        gt_ent = pinfo.get("ground_truth_entropies") or {}
+        gt_pl = ((pinfo.get("true_demand") or {}).get("power_law_fits") or {}).get(f"n{n_val}") or {}
+        rows_s = [by_m[m] for m in sorted(by_m)]
+        ms = [int(r["M_clusters"]) for r in rows_s]
+        skey = f"alpha_{al_key:.2f}_n{n_val}_{obj}_{est}"
+        series_entry: dict[str, Any] = {
+            "alpha": al_key,
+            "n_per_cluster": n_val,
+            "objective": obj,
+            "estimator": est,
+            "m_values": ms,
+            "n_layers_by_m": {str(r["M_clusters"]): r["n_layers"] for r in rows_s},
+            "ground_truth_summary": {
+                "L_F_star": gt_ent.get("L_F_star"),
+                "L_H_mixture_seen": gt_ent.get("L_H_mixture_seen"),
+                "alpha_true_fit": gt_pl.get("alpha_true_fit"),
+                "alpha_true_fit_K_reuse": gt_pl.get("alpha_true_fit_K_reuse"),
+                "alpha_motif_only_fit": gt_pl.get("alpha_motif_only_fit"),
+                "alpha_motif_only_k_fit": gt_pl.get("alpha_motif_only_k_fit"),
+            },
+            "empirical_fits": {},
+            "by_m": rows_s,
+        }
+        if len(ms) >= 3:
+            series_entry["empirical_fits"]["joint_k_reuse_fit"] = fit_inter_cluster_power_law(
+                ms, [float(r["empirical"]["K_reuse_Mbit"]) * 1e6 for r in rows_s], fit_max_m=max(ms), extrapolate_m=()
+            )
+        if len(ms) >= 2 and all(r["empirical"]["K_cluster_Mbit"] is not None for r in rows_s):
+            series_entry["empirical_fits"]["cluster_power_law_fit"] = fit_separated_cluster_power_law(
+                ms, [float(r["empirical"]["K_cluster_Mbit"]) * 1e6 for r in rows_s], extrapolate_m=()
+            )
+        if len(ms) >= 2 and all(r["empirical"]["K_cluster_res001_Mbit"] is not None for r in rows_s):
+            series_entry["empirical_fits"]["cluster_power_law_fit_res001"] = fit_separated_cluster_power_law(
+                ms, [float(r["empirical"]["K_cluster_res001_Mbit"]) * 1e6 for r in rows_s], extrapolate_m=()
+            )
+        by_alpha_series[skey] = series_entry
+
+    comparison_doc: dict[str, Any] = {
+        "experiment": "synthetic_positive_control_comparison",
+        "ground_truth_source": str(gt_path),
+        "n_paired_runs": len(per_run),
+        "by_alpha_series": by_alpha_series,
+        "per_run_comparisons": per_run,
+    }
+    out_path = syn_dir / "synthetic_positive_control_comparison.json"
+    write_json_with_sha256(out_path, sanitize_json(comparison_doc))
+    return comparison_doc
+
+
 def summarize_and_plot(
     *,
     demand_dir: Path,
@@ -108,7 +253,18 @@ def summarize_and_plot(
     # --- 1. Demand summary & figure ---
     inter_docs = [d for d in demand_docs if d.get("experiment") == "demand_inter_cluster_power_law"]
     sat_docs = [d for d in demand_docs if d.get("experiment") == "demand_intra_cluster_saturation"]
-    syn_docs = [d for d in demand_docs if d.get("corpus_kind") == "synthetic" or "alpha" in d]
+    syn_docs = [
+        d for d in demand_docs
+        if d.get("corpus_kind") == "synthetic"
+        and d.get("experiment") not in ("synthetic_pools_ground_truth_summary", "synthetic_positive_control_comparison")
+    ]
+    syn_cmp = build_synthetic_positive_control_comparison(demand_dir)
+    if syn_cmp is not None:
+        summary["synthetic_positive_control_comparison"] = {
+            "output_path": str(demand_dir / "synthetic_controls" / "synthetic_positive_control_comparison.json"),
+            "n_paired_runs": syn_cmp["n_paired_runs"],
+            "n_series": len(syn_cmp["by_alpha_series"]),
+        }
 
     # Fit separated A*M^alpha on K_cluster (and joint K_0 + A*M^alpha on K_reuse) for grouped synthetic M-ladders
     syn_fits_by_alpha: dict[str, Any] = {}
@@ -209,8 +365,16 @@ def summarize_and_plot(
                 ns = np.array([r["n"] for r in by_n], dtype=np.float64)
                 se = np.array([r["s_n_empirical"] for r in by_n], dtype=np.float64)
                 sf = np.array([r["s_n_clarke_barron_fit"] for r in by_n], dtype=np.float64)
-                axes[1].plot(ns, se, "o", color="#2ca02c", label="Measured s(n)")
+                axes[1].plot(ns, se, "o", color="#2ca02c", label="Measured s(n) [K_reuse-K_g]")
                 axes[1].plot(ns, sf, "-", color="#111111", label="Clarke-Barron fit")
+                dfit = sfit.get("direct_k_cluster_fit") or {}
+                d_by_n = dfit.get("by_n") or []
+                if d_by_n:
+                    d_ns = np.array([r["n"] for r in d_by_n], dtype=np.float64)
+                    d_se = np.array([r["s_n_empirical"] for r in d_by_n], dtype=np.float64)
+                    d_sf = np.array([r["s_n_clarke_barron_fit"] for r in d_by_n], dtype=np.float64)
+                    axes[1].plot(d_ns, d_se, "s", color="#1f77b4", label="Direct F-sep s(n)")
+                    axes[1].plot(d_ns, d_sf, "--", color="#1f77b4", label="Direct Clarke-Barron")
                 axes[1].axhline(0.0, color="#888888", ls=":", lw=0.8)
             axes[1].set_xscale("log")
             axes[1].set_xlabel(r"Sequences per Cluster $n$")

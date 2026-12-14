@@ -21,6 +21,8 @@
     "objective": "mlm_15",
     "precision": "bf16",
     "optimizer": "muon",
+    "weight_decay": 0.0,
+    "cooldown_fraction": 0.30,
     "delta_cal_limit": 0.05
   },
   "inter_cluster_power_law": {
@@ -32,8 +34,9 @@
   },
   "intra_cluster_saturation": {
     "estimator": "disjoint_mask_7pass",
-    "fixed_m": 64,
-    "n_tiers": [1, 2, 4, 8, 16, 32, 64, 128],
+    "fixed_m": 512,
+    "fallback_fixed_m": 256,
+    "n_tiers": [1, 2, 4, 8, 16, 32, 64, 128, 256],
     "test_s_1_equals_0": true
   },
   "external_supply_b_ext": {

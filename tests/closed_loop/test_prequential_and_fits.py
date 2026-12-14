@@ -719,8 +719,19 @@ def test_small_subset_step0_cal_anchor_and_recommend_probe_layers() -> None:
     assert recommend_probe_layers(1_570_000) == 10
     assert recommend_probe_layers(3_150_000) == 13
     assert recommend_probe_layers(6_290_000) == 16
-    assert PrequentialConfig().final_replay_epochs == 180
-    assert PrequentialConfig().final_replay_max_steps == 20_000
+    assert PrequentialConfig().weight_decay == pytest.approx(0.0)
+    assert PrequentialConfig().rung_epochs == 300
+    assert PrequentialConfig().rung_min_steps == 800
+    assert PrequentialConfig().rung_max_steps == 60_000
+    assert PrequentialConfig().chunk_new_epochs == 80
+    assert PrequentialConfig().chunk_prefix_epochs == 40
+    assert PrequentialConfig().chunk_min_steps == 400
+    assert PrequentialConfig().chunk_max_steps == 10_000
+    assert PrequentialConfig().final_replay_epochs == 240
+    assert PrequentialConfig().final_replay_max_steps == 50_000
+    assert PrequentialConfig().chunk_plateau_tol == pytest.approx(0.0004)
+    assert PrequentialConfig().cooldown_fraction == pytest.approx(0.30)
+    assert PrequentialConfig().plateau_consecutive == 3
     assert PrequentialConfig().delta_cal_limit == pytest.approx(0.05)
 
     rng = np.random.Generator(np.random.PCG64(123))
@@ -825,6 +836,195 @@ def test_fit_min_m_64_to_512_blind_extrapolation_to_4096_and_slice_helper() -> N
     }
     sl = _slice_unpacked_per_cluster(unp, 2)
     assert sl["cluster_ids"] == [0, 0, 1, 1] and sl["seq_ids"] == ["s0", "s1", "s4", "s5"]
+
+
+def test_precision_upgrade_plateau_guard_intra_extended_direct_sat_and_syn_comparison(tmp_path: Path) -> None:
+    """Verify 4-epoch plateau guard, new CLI flags, emit-intra-extended, direct K_cluster s(n), and 6.1a comparison."""
+    import json
+    from scripts.closed_loop.analyze_closed_loop import build_synthetic_positive_control_comparison
+    from scripts.closed_loop.build_curated_datasets import _order_nested_length_matched, build_parser
+    from scripts.closed_loop.run_demand_prequential import main as demand_cli_main
+    from src.infosd.closed_loop.prequential import (
+        PrequentialConfig,
+        _make_probe_model,
+        _train_steps_on_subset,
+        build_closed_loop_optimizer,
+    )
+
+    # 1) 4-epoch plateau guard: steps_per_epoch=4, eval_every=2 -> plateau_step_span = 16 steps
+    #    min_steps=4 initializes at step 4; 3 consecutive plateaus fire at steps 20, 36, 52 (not step 10!).
+    rng = np.random.Generator(np.random.PCG64(42))
+    seqs = [rng.integers(0, VOCAB_AA, size=16, dtype=np.uint8) for _ in range(16)]  # 256 tokens
+    corp = ClosedLoopCorpus.from_sequences(seqs, cluster_ids=[f"c_{i % 2}" for i in range(16)])
+    res_corp = ClosedLoopCorpus.from_sequences(seqs[:4], cluster_ids=["c_0", "c_1", "c_0", "c_1"])
+    cfg_pg = PrequentialConfig(
+        n_layers=1,
+        objective="mlm_15",
+        precision="fp32",
+        peak_lr=1e-6,
+        muon_lr=1e-6,
+        weight_decay=0.0,
+        delta_cal_limit=10.0,
+        seed=11,
+    )
+    dev = torch.device("cpu")
+    _, wrapped = _make_probe_model(cfg_pg, dev)
+    opt = build_closed_loop_optimizer(wrapped, optimizer_name="muon", peak_lr=1e-6, muon_lr=1e-6, weight_decay=0.0, device=dev)
+    tr = _train_steps_on_subset(
+        wrapped,
+        opt,
+        corp,
+        np.arange(corp.n_sequences, dtype=np.int64),
+        n_steps=64,
+        batch_tokens=64,  # 256 / 64 = 4 steps/epoch
+        cfg=cfg_pg,
+        device=dev,
+        donor_3d=None,
+        warmup_steps=1,
+        res_corpora=[res_corp],
+        eval_every=2,
+        plateau_tol=1e6,
+        min_steps=4,
+        track_best_cal=True,
+        cooldown_fraction=0.0,
+        plateau_consecutive=3,
+    )
+    assert tr["steps_run"] == 52
+
+    # 2) CLI flags --weight-decay, --cooldown-fraction, --plateau-tol accepted cleanly
+    out_cli = tmp_path / "cli_prec.json"
+    rc = demand_cli_main(
+        [
+            "--corpus-kind", "random",
+            "--random-tokens", "16384",
+            "--estimator", "disjoint_mask_7pass",
+            "--n-layers", "1",
+            "--precision", "fp32",
+            "--weight-decay", "0.0",
+            "--cooldown-fraction", "0.35",
+            "--plateau-tol", "0.0004",
+            "--lr-mult", "0.85",
+            "--n-chunks", "2",
+            "--chunk-new-epochs", "2",
+            "--chunk-prefix-epochs", "2",
+            "--chunk-min-steps", "2",
+            "--chunk-max-steps", "2",
+            "--final-replay-epochs", "2",
+            "--final-replay-max-steps", "2",
+            "--rung-epochs", "2",
+            "--rung-min-steps", "2",
+            "--rung-max-steps", "2",
+            "--output-json", str(out_cli),
+        ]
+    )
+    assert rc == 0 and out_cli.is_file()
+
+    # 3) emit-intra-extended CLI registration & nested length-matched prefix ordering
+    parser = build_parser()
+    ns = parser.parse_args(
+        [
+            "emit-intra-extended",
+            "--cache-dir", "/tmp/c",
+            "--acc-fam-tsv-gz", "/tmp/a.tsv.gz",
+            "--benchmarks-dir", "/tmp/b",
+            "--diamond-bin", "/tmp/dmnd",
+            "--foldseek-bin", "/tmp/fs",
+            "--output-dir", "/tmp/o",
+            "--work-dir", "/tmp/w",
+        ]
+    )
+    assert ns.cmd == "emit-intra-extended"
+    lens_arr = np.array([100, 200, 300, 400, 250, 150, 350, 260], dtype=np.int32)
+    ordered = _order_nested_length_matched(list(range(8)), lens_arr, target_mean_len=250.0)
+    assert sorted(ordered) == list(range(8))
+    assert int(lens_arr[ordered[0]]) == 250
+    for n_pref in (1, 2, 4, 8):
+        assert abs(float(lens_arr[ordered[:n_pref]].mean()) - 250.0) <= 15.0
+
+    # 4) solve_intra_cluster_saturation dual fit (subtracted + direct F-separated K_cluster) up to n=256, M=512
+    a_true, kappa_true, alpha_true, m_fix, k_g_true = 1.8e5, 2.2, 0.65, 512, 3.0e6
+    n_vals = [1, 2, 4, 8, 16, 32, 64, 128, 256]
+    k_cl_direct = [
+        a_true * (m_fix ** alpha_true) * ((math.log(n) / (math.log(n) + kappa_true)) ** alpha_true if n > 1 else 0.0)
+        for n in n_vals
+    ]
+    # Simulate small-n K_global(D_n) < K_global so subtracted fit clips n=2, while direct K_cluster stays exact
+    k_reuse_obs = [
+        (0.4 * k_g_true if n <= 2 else k_g_true) + kc
+        for n, kc in zip(n_vals, k_cl_direct)
+    ]
+    sat = solve_intra_cluster_saturation(
+        n_vals,
+        k_reuse_obs,
+        fixed_m=m_fix,
+        k_global=k_g_true,
+        alpha=alpha_true,
+        k_cluster_direct_bits=k_cl_direct,
+    )
+    assert "direct_k_cluster_fit" in sat
+    dfit = sat["direct_k_cluster_fit"]
+    assert dfit["s_at_n1"] == pytest.approx(0.0, abs=1e-8)
+    assert dfit["A_asymptotic_bits_per_cluster"] == pytest.approx(a_true, rel=1e-3)
+    assert dfit["kappa_log_saturation"] == pytest.approx(kappa_true, rel=1e-3)
+    assert dfit["fit_r2"] > 0.9999
+
+    # 5) synthetic_positive_control_comparison.json generation
+    dem_dir = tmp_path / "dem_syn"
+    syn_dir = dem_dir / "synthetic_controls"
+    syn_dir.mkdir(parents=True)
+    gt_payload = {
+        "experiment": "synthetic_pools_ground_truth_summary",
+        "pools": {
+            "alpha_0p7": {
+                "alpha": 0.7,
+                "ground_truth_entropies": {"L_F_star": 3.505, "L_H_mixture_seen": 2.648},
+                "true_demand": {
+                    "grid": {
+                        "M64": {"n96": {"K_global_true_Mbit": 0.05, "K_cluster_true_Mbit": 0.12, "K_cluster_motif_only_Mbit": 0.08, "K_reuse_true_Mbit": 0.17, "L_F_ideal_D": 3.51, "L_H_ideal_D": 2.66}},
+                        "M128": {"n96": {"K_global_true_Mbit": 0.06, "K_cluster_true_Mbit": 0.20, "K_cluster_motif_only_Mbit": 0.13, "K_reuse_true_Mbit": 0.26, "L_F_ideal_D": 3.51, "L_H_ideal_D": 2.66}},
+                        "M256": {"n96": {"K_global_true_Mbit": 0.07, "K_cluster_true_Mbit": 0.33, "K_cluster_motif_only_Mbit": 0.21, "K_reuse_true_Mbit": 0.40, "L_F_ideal_D": 3.51, "L_H_ideal_D": 2.66}},
+                    },
+                    "power_law_fits": {
+                        "n96": {"alpha_true_fit": 0.73, "alpha_true_fit_K_reuse": 0.70, "alpha_motif_only_fit": 0.70, "alpha_motif_only_k_fit": 0.69}
+                    },
+                },
+            }
+        },
+    }
+    (syn_dir / "synthetic_pools_ground_truth_summary.json").write_text(json.dumps(gt_payload), encoding="utf-8")
+    for m_v, kc_m in ((64, 0.11e6), (128, 0.18e6), (256, 0.30e6)):
+        (syn_dir / f"synthetic_alpha_0p7_m{m_v}_n96_L13_block_step_ladder.json").write_text(
+            json.dumps(
+                {
+                    "corpus_kind": "synthetic",
+                    "alpha": 0.7,
+                    "M_clusters": m_v,
+                    "n_per_cluster": 96,
+                    "objective": "mlm_15",
+                    "estimator": "block_step_ladder",
+                    "n_layers": 13,
+                    "L_D": 2.67,
+                    "L_D_cal": 2.66,
+                    "L_F": 3.55,
+                    "L_F_cal": 3.52,
+                    "delta_cal_final": 0.02,
+                    "K_reuse": 0.05e6 + kc_m,
+                    "K_global": 0.05e6,
+                    "K_cluster": kc_m,
+                    "K_cluster_res001": kc_m * 0.99,
+                }
+            ),
+            encoding="utf-8",
+        )
+    cmp_doc = build_synthetic_positive_control_comparison(dem_dir)
+    assert cmp_doc is not None
+    assert cmp_doc["n_paired_runs"] == 3
+    assert (syn_dir / "synthetic_positive_control_comparison.json").is_file()
+    assert (syn_dir / "synthetic_positive_control_comparison.json.sha256").is_file()
+    series = cmp_doc["by_alpha_series"]["alpha_0.70_n96_mlm_15_block_step_ladder"]
+    assert series["ground_truth_summary"]["alpha_true_fit"] == pytest.approx(0.73)
+    assert series["ground_truth_summary"]["alpha_motif_only_k_fit"] == pytest.approx(0.69)
+    assert series["empirical_fits"]["cluster_power_law_fit"]["alpha"] == pytest.approx(0.72, abs=0.05)
 
 
 

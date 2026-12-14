@@ -186,36 +186,14 @@ def fit_separated_cluster_power_law(
     }
 
 
-def solve_intra_cluster_saturation(
-    n_values: Sequence[int],
-    k_reuse_bits: Sequence[float],
+def _fit_clarke_barron_curve(
+    n_arr: np.ndarray,
+    k_clust: np.ndarray,
     *,
     fixed_m: int,
-    k_global: float,
     alpha: float,
 ) -> dict[str, Any]:
-    """Solve s(n) across n={1..128} at fixed M, fit Clarke-Barron saturation, and check s(1)=0."""
-    if int(fixed_m) < 1:
-        raise ValueError(f"fixed_m must be >= 1, got {fixed_m}")
-    if not (0.0 < float(alpha) <= 1.0):
-        raise ValueError(f"alpha must be in (0.0, 1.0], got {alpha}")
-    if float(k_global) < 0.0 or not np.isfinite(float(k_global)):
-        raise ValueError(f"k_global must be finite and non-negative, got {k_global}")
-
-    n_arr = np.asarray(n_values, dtype=np.float64)
-    k_arr = np.asarray(k_reuse_bits, dtype=np.float64)
-    if n_arr.size != k_arr.size or n_arr.size < 3:
-        raise ValueError("Need at least 3 n tiers to fit intra-cluster saturation s(n)")
-    if not (np.all(np.isfinite(n_arr)) and np.all(n_arr >= 1.0)):
-        raise ValueError("n_values must be finite integers >= 1")
-    if not (np.all(np.isfinite(k_arr)) and np.all(k_arr >= 0.0)):
-        raise ValueError("k_reuse_bits must be finite and non-negative")
-
-    order = np.argsort(n_arr, kind="mergesort")
-    n_arr = n_arr[order]
-    k_arr = k_arr[order]
-
-    k_clust = np.maximum(0.0, k_arr - float(k_global))
+    """Fit Clarke-Barron saturation A * M^alpha * s(n)^alpha with s(n) = ln(n) / (ln(n) + kappa)."""
     m_pow = float(fixed_m) ** float(alpha)
     a_s_alpha = k_clust / m_pow  # = A * s(n)^alpha
     raw_prod = np.power(np.maximum(0.0, a_s_alpha), 1.0 / float(alpha))  # = A^{1/alpha} * s(n)
@@ -252,22 +230,65 @@ def solve_intra_cluster_saturation(
 
     n1_idx = np.flatnonzero(n_arr == 1.0)
     s_at_1 = float(s_empirical[int(n1_idx[0])]) if n1_idx.size > 0 else None
-    k_at_1_excess = float(k_clust[int(n1_idx[0])]) if n1_idx.size > 0 else None
+    k_at_1 = float(k_clust[int(n1_idx[0])]) if n1_idx.size > 0 else None
 
     pred_k_clust = a_asymp * m_pow * np.power(s_fit, float(alpha))
     ss_res = float(np.sum((k_clust - pred_k_clust) ** 2))
     ss_tot = float(np.sum((k_clust - np.mean(k_clust)) ** 2))
     fit_r2 = 1.0 - ss_res / max(1e-18, ss_tot) if pos_mask.any() else 0.0
-
     return {
-        "fixed_M": int(fixed_m),
-        "K_global": float(k_global),
-        "alpha": float(alpha),
         "A_asymptotic_bits_per_cluster": a_asymp,
         "kappa_log_saturation": kappa,
         "fit_r2": float(fit_r2),
         "s_at_n1": s_at_1,
-        "K_cluster_excess_at_n1_bits": k_at_1_excess,
+        "K_cluster_at_n1_bits": k_at_1,
+        "s_empirical": s_empirical,
+        "s_fit": s_fit,
+    }
+
+
+def solve_intra_cluster_saturation(
+    n_values: Sequence[int],
+    k_reuse_bits: Sequence[float],
+    *,
+    fixed_m: int,
+    k_global: float,
+    alpha: float,
+    k_cluster_direct_bits: Sequence[float] | None = None,
+) -> dict[str, Any]:
+    """Solve s(n) across n={1..256} at fixed M on both [K_reuse - K_global]_+ and optional F-separated K_cluster(n)."""
+    if int(fixed_m) < 1:
+        raise ValueError(f"fixed_m must be >= 1, got {fixed_m}")
+    if not (0.0 < float(alpha) <= 1.0):
+        raise ValueError(f"alpha must be in (0.0, 1.0], got {alpha}")
+    if float(k_global) < 0.0 or not np.isfinite(float(k_global)):
+        raise ValueError(f"k_global must be finite and non-negative, got {k_global}")
+
+    n_arr = np.asarray(n_values, dtype=np.float64)
+    k_arr = np.asarray(k_reuse_bits, dtype=np.float64)
+    if n_arr.size != k_arr.size or n_arr.size < 3:
+        raise ValueError("Need at least 3 n tiers to fit intra-cluster saturation s(n)")
+    if not (np.all(np.isfinite(n_arr)) and np.all(n_arr >= 1.0)):
+        raise ValueError("n_values must be finite integers >= 1")
+    if not (np.all(np.isfinite(k_arr)) and np.all(k_arr >= 0.0)):
+        raise ValueError("k_reuse_bits must be finite and non-negative")
+
+    order = np.argsort(n_arr, kind="mergesort")
+    n_arr = n_arr[order]
+    k_arr = k_arr[order]
+
+    k_clust = np.maximum(0.0, k_arr - float(k_global))
+    fit_sub = _fit_clarke_barron_curve(n_arr, k_clust, fixed_m=int(fixed_m), alpha=float(alpha))
+
+    out: dict[str, Any] = {
+        "fixed_M": int(fixed_m),
+        "K_global": float(k_global),
+        "alpha": float(alpha),
+        "A_asymptotic_bits_per_cluster": fit_sub["A_asymptotic_bits_per_cluster"],
+        "kappa_log_saturation": fit_sub["kappa_log_saturation"],
+        "fit_r2": fit_sub["fit_r2"],
+        "s_at_n1": fit_sub["s_at_n1"],
+        "K_cluster_excess_at_n1_bits": fit_sub["K_cluster_at_n1_bits"],
         "by_n": [
             {
                 "n": int(n_v),
@@ -275,9 +296,37 @@ def solve_intra_cluster_saturation(
                 "s_n_empirical": float(s_e),
                 "s_n_clarke_barron_fit": float(s_f),
             }
-            for n_v, k_v, s_e, s_f in zip(n_arr, k_arr, s_empirical, s_fit)
+            for n_v, k_v, s_e, s_f in zip(n_arr, k_arr, fit_sub["s_empirical"], fit_sub["s_fit"])
         ],
     }
+
+    if k_cluster_direct_bits is not None:
+        kd_arr = np.asarray(k_cluster_direct_bits, dtype=np.float64)
+        if kd_arr.size != n_arr.size:
+            raise ValueError(f"k_cluster_direct_bits size {kd_arr.size} != n_values size {n_arr.size}")
+        if not (np.all(np.isfinite(kd_arr)) and np.all(kd_arr >= 0.0)):
+            raise ValueError("k_cluster_direct_bits must be finite and non-negative")
+        kd_arr = kd_arr[order]
+        fit_dir = _fit_clarke_barron_curve(n_arr, kd_arr, fixed_m=int(fixed_m), alpha=float(alpha))
+        out["direct_k_cluster_fit"] = {
+            "fixed_M": int(fixed_m),
+            "alpha": float(alpha),
+            "A_asymptotic_bits_per_cluster": fit_dir["A_asymptotic_bits_per_cluster"],
+            "kappa_log_saturation": fit_dir["kappa_log_saturation"],
+            "fit_r2": fit_dir["fit_r2"],
+            "s_at_n1": fit_dir["s_at_n1"],
+            "K_cluster_at_n1_bits": fit_dir["K_cluster_at_n1_bits"],
+            "by_n": [
+                {
+                    "n": int(n_v),
+                    "K_cluster_obs_bits": float(kc_v),
+                    "s_n_empirical": float(s_e),
+                    "s_n_clarke_barron_fit": float(s_f),
+                }
+                for n_v, kc_v, s_e, s_f in zip(n_arr, kd_arr, fit_dir["s_empirical"], fit_dir["s_fit"])
+            ],
+        }
+    return out
 
 
 def predict_corpus_k_reuse(

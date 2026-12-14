@@ -289,22 +289,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--muon-lr", type=float, default=None)
     parser.add_argument("--lr-table", type=Path, default=None)
     parser.add_argument("--lr-mult", type=float, default=1.0)
+    parser.add_argument("--weight-decay", type=float, default=0.0)
+    parser.add_argument("--cooldown-fraction", type=float, default=0.30)
+    parser.add_argument("--plateau-consecutive", type=int, default=3)
     parser.add_argument("--batch-tokens", type=int, default=None)
     parser.add_argument("--micro-batch-seqs", type=int, default=64)
     parser.add_argument("--eval-batch-size", type=int, default=64)
     parser.add_argument("--n-chunks", type=int, default=16)
     parser.add_argument("--n-rungs", type=int, default=8)
-    parser.add_argument("--rung-epochs", type=int, default=80)
-    parser.add_argument("--rung-min-steps", type=int, default=300)
-    parser.add_argument("--rung-max-steps", type=int, default=12000)
-    parser.add_argument("--chunk-new-epochs", type=int, default=32)
-    parser.add_argument("--chunk-prefix-epochs", type=int, default=16)
-    parser.add_argument("--chunk-min-steps", type=int, default=120)
-    parser.add_argument("--chunk-max-steps", type=int, default=2000)
+    parser.add_argument("--rung-epochs", type=int, default=300)
+    parser.add_argument("--rung-min-steps", type=int, default=800)
+    parser.add_argument("--rung-max-steps", type=int, default=60000)
+    parser.add_argument("--chunk-new-epochs", type=int, default=80)
+    parser.add_argument("--chunk-prefix-epochs", type=int, default=40)
+    parser.add_argument("--chunk-min-steps", type=int, default=400)
+    parser.add_argument("--chunk-max-steps", type=int, default=10000)
     parser.add_argument("--chunk-eval-every", type=int, default=100)
-    parser.add_argument("--final-replay-epochs", type=int, default=180)
-    parser.add_argument("--final-replay-max-steps", type=int, default=20000)
-    parser.add_argument("--chunk-plateau-tol", type=float, default=0.002)
+    parser.add_argument("--final-replay-epochs", type=int, default=240)
+    parser.add_argument("--final-replay-max-steps", type=int, default=50000)
+    parser.add_argument(
+        "--chunk-plateau-tol",
+        "--plateau-tol",
+        dest="chunk_plateau_tol",
+        type=float,
+        default=0.0004,
+    )
     parser.add_argument("--delta-cal-limit", type=float, default=0.05)
     parser.add_argument("--seed", type=int, default=20261213)
     parser.add_argument("--sweep-m", type=int, nargs="*", default=None)
@@ -343,6 +352,7 @@ def main(argv: list[str] | None = None) -> int:
             muon_lr=args.muon_lr,
             lr_table_path=args.lr_table,
             lr_mult=args.lr_mult,
+            weight_decay=args.weight_decay,
             batch_tokens=args.batch_tokens,
             micro_batch_seqs=args.micro_batch_seqs,
             eval_batch_size=args.eval_batch_size,
@@ -360,6 +370,8 @@ def main(argv: list[str] | None = None) -> int:
             final_replay_epochs=args.final_replay_epochs,
             final_replay_max_steps=args.final_replay_max_steps,
             chunk_plateau_tol=args.chunk_plateau_tol,
+            cooldown_fraction=args.cooldown_fraction,
+            plateau_consecutive=args.plateau_consecutive,
             seed=args.seed,
         )
 
@@ -581,12 +593,18 @@ def main(argv: list[str] | None = None) -> int:
                     "Intra-cluster saturation (--sweep-n) requires calibrated (K_global, alpha) via "
                     "--inter-fit-json or explicit --k-global-fixed and --alpha-fixed; refusing silent defaults."
                 )
+            k_cl_direct = (
+                [float(r["K_cluster"]) for r in runs_n]
+                if all(r.get("K_cluster") is not None for r in runs_n)
+                else None
+            )
             sat_fit = solve_intra_cluster_saturation(
                 [r["n_per_cluster"] for r in runs_n],
                 [r["K_reuse"] for r in runs_n],
                 fixed_m=int(args.fixed_m),
                 k_global=k_g_val,
                 alpha=al_val,
+                k_cluster_direct_bits=k_cl_direct,
             )
             payload = {
                 "experiment": "demand_intra_cluster_saturation",

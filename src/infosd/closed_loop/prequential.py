@@ -46,7 +46,7 @@ def build_closed_loop_optimizer(
     optimizer_name: str = "muon",
     peak_lr: float = 1e-3,
     muon_lr: float = 0.02,
-    weight_decay: float = 0.01,
+    weight_decay: float = 0.0,
     device: torch.device,
 ) -> torch.optim.Optimizer:
     """Build Muon (2D hidden matrices) + AdamW (embeddings, norms, head, SE3 gate/attn)."""
@@ -154,7 +154,7 @@ class PrequentialConfig:
     muon_lr: float | None = None
     lr_table_path: str | Path | None = None
     lr_mult: float = 1.0
-    weight_decay: float = 0.01
+    weight_decay: float = 0.0
     batch_tokens: int | None = None
     micro_batch_seqs: int = 64
     eval_batch_size: int = 64
@@ -165,21 +165,23 @@ class PrequentialConfig:
     # Block-step ladder params
     n_rungs: int = 8
     min_rung_tokens: int = 4_096
-    rung_epochs: int = 80
-    rung_min_steps: int = 300
-    rung_max_steps: int = 12_000
+    rung_epochs: int = 300
+    rung_min_steps: int = 800
+    rung_max_steps: int = 60_000
     rung_eval_every: int = 50
     # Disjoint 7-pass params
     n_chunks: int = 16
     min_first_chunk_tokens: int = 4_096
-    chunk_new_epochs: int = 32
-    chunk_prefix_epochs: int = 16
-    chunk_min_steps: int = 120
-    chunk_max_steps: int = 2_000
-    final_replay_epochs: int = 180
-    final_replay_max_steps: int = 20_000
+    chunk_new_epochs: int = 80
+    chunk_prefix_epochs: int = 40
+    chunk_min_steps: int = 400
+    chunk_max_steps: int = 10_000
+    final_replay_epochs: int = 240
+    final_replay_max_steps: int = 50_000
     chunk_eval_every: int = 100
-    chunk_plateau_tol: float = 0.002
+    chunk_plateau_tol: float = 0.0004
+    cooldown_fraction: float = 0.30
+    plateau_consecutive: int = 3
     n_bootstrap: int = 200
 
 
@@ -361,13 +363,13 @@ def _train_steps_on_subset(
     res_corpora: Sequence[ClosedLoopCorpus] | None = None,
     donor_res_list: Sequence[np.ndarray | None] | None = None,
     eval_every: int = 100,
-    plateau_tol: float = 0.002,
+    plateau_tol: float = 0.0004,
     min_steps: int = 0,
     track_best_cal: bool = False,
-    cooldown_fraction: float = 0.15,
-    plateau_consecutive: int = 2,
+    cooldown_fraction: float = 0.30,
+    plateau_consecutive: int = 3,
 ) -> dict[str, Any]:
-    """Train on ``subset_indices`` with DDP, 15% cosine cooldown, 2-step plateau, and calibrated best tracking."""
+    """Train on ``subset_indices`` with DDP, 30% cosine cooldown, 4-epoch plateau guard, and calibrated best tracking."""
     canon = canonicalize_objective(cfg.objective)
     _, struct_mode, _ = _resolve_mode_3d(cfg.mode_3d)
     eff_adamw_lr, eff_muon_lr = _resolve_prequential_lrs(cfg)
@@ -394,6 +396,7 @@ def _train_steps_on_subset(
             eff_eval_every = int(eval_every)
     else:
         eff_eval_every = 0
+    plateau_step_span = max(eff_eval_every, 4 * steps_per_epoch)
 
     epoch_idx = 0
     batches_epoch: list[np.ndarray] = []
@@ -410,6 +413,7 @@ def _train_steps_on_subset(
     best_state: dict[str, torch.Tensor] | None = None
     best_per_seq: list[np.ndarray] | None = None
     prev_eval_score: float | None = None
+    last_plateau_check_step: int | None = None
     consec_plateau = 0
     steps_run = 0
     raw_model = model.module if hasattr(model, "module") else model
@@ -549,20 +553,25 @@ def _train_steps_on_subset(
                 break
             score_cur = l_cal if track_best_cal else l_res
             if step >= min_steps and not in_plateau_cooldown and (active_cd_start is None or step < active_cd_start):
-                if prev_eval_score is not None and (prev_eval_score - score_cur) < plateau_tol:
-                    consec_plateau += 1
-                else:
-                    consec_plateau = 0
-                prev_eval_score = score_cur
-                if consec_plateau >= max(1, int(plateau_consecutive)):
-                    if cd_frac > 0.0 and step < n_steps_i:
-                        burst = max(eff_eval_every, int(round(cd_frac * float(step))))
-                        active_cd_start = step
-                        end_step = min(n_steps_i, step + burst)
-                        active_cd_len = max(1, end_step - active_cd_start)
-                        in_plateau_cooldown = True
+                if last_plateau_check_step is None:
+                    prev_eval_score = score_cur
+                    last_plateau_check_step = step
+                elif (step - last_plateau_check_step) >= plateau_step_span:
+                    if prev_eval_score is not None and (prev_eval_score - score_cur) < plateau_tol:
+                        consec_plateau += 1
                     else:
-                        break
+                        consec_plateau = 0
+                    prev_eval_score = score_cur
+                    last_plateau_check_step = step
+                    if consec_plateau >= max(1, int(plateau_consecutive)):
+                        if cd_frac > 0.0 and step < n_steps_i:
+                            burst = max(eff_eval_every, int(round(cd_frac * float(step))))
+                            active_cd_start = step
+                            end_step = min(n_steps_i, step + burst)
+                            active_cd_len = max(1, end_step - active_cd_start)
+                            in_plateau_cooldown = True
+                        else:
+                            break
 
     if track_best_cal and res_corpora is not None and len(res_corpora) > 0 and best_state is None and init_state is not None:
         raw_model.load_state_dict(init_state)
@@ -728,7 +737,7 @@ def run_block_step_ladder(
                 int(math.ceil(float(u_actual * cfg.rung_epochs) / float(max(1, eff_rung_batch)))),
             ),
         )
-        eff_eval_every = max(int(cfg.rung_eval_every), steps_est // 10)
+        eff_eval_every = max(int(cfg.rung_eval_every), min(1000, steps_est // 20))
         raw_model, wrapped = _make_probe_model(cfg, dev)
         opt = build_closed_loop_optimizer(
             wrapped,
@@ -755,6 +764,8 @@ def run_block_step_ladder(
             plateau_tol=cfg.chunk_plateau_tol,
             min_steps=max(20, steps_est // 4),
             track_best_cal=True,
+            cooldown_fraction=cfg.cooldown_fraction,
+            plateau_consecutive=cfg.plateau_consecutive,
         )
         if tr["best_per_seq"] is None:
             l_raw_sel = float(ev0["loss_bits_per_res"])
@@ -1122,15 +1133,15 @@ def run_disjoint_mask_7pass(
                     int(math.ceil(float(cum_tokens * cfg.final_replay_epochs) / float(max(1, eff_batch)))),
                 ),
             )
-            eff_eval = max(1, min(int(cfg.chunk_eval_every), max(1, target_steps // 8)))
+            eff_eval = max(1, min(max(int(cfg.chunk_eval_every), min(500, target_steps // 40)), max(1, target_steps // 8)))
         else:
             replay_toks = max(c_toks * int(cfg.chunk_new_epochs), cum_tokens * int(cfg.chunk_prefix_epochs))
             target_steps = max(
                 int(cfg.chunk_min_steps),
                 min(int(cfg.chunk_max_steps), int(math.ceil(float(replay_toks) / float(max(1, eff_batch))))),
             )
-            eff_eval = max(1, min(int(cfg.chunk_eval_every), max(1, target_steps // 4)))
-        eff_min = min(max(10, target_steps // 2), max(1, target_steps - eff_eval))
+            eff_eval = max(1, min(max(int(cfg.chunk_eval_every), min(500, target_steps // 20)), max(1, target_steps // 4)))
+        eff_min = min(max(10, target_steps // 4), max(1, target_steps - eff_eval))
 
         pre_replay_state = {key: val.detach().cpu().clone() for key, val in raw_model.state_dict().items()}
         tr = _train_steps_on_subset(
@@ -1151,6 +1162,8 @@ def run_disjoint_mask_7pass(
             plateau_tol=cfg.chunk_plateau_tol,
             min_steps=eff_min,
             track_best_cal=True,
+            cooldown_fraction=cfg.cooldown_fraction,
+            plateau_consecutive=cfg.plateau_consecutive,
         )
         if tr["best_state"] is not None:
             raw_model.load_state_dict(tr["best_state"])
