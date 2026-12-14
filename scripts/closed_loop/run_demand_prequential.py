@@ -299,7 +299,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--n-rungs", type=int, default=8)
     parser.add_argument("--rung-epochs", type=int, default=300)
     parser.add_argument("--rung-min-steps", type=int, default=800)
-    parser.add_argument("--rung-max-steps", type=int, default=60000)
+    parser.add_argument("--rung-max-steps", type=int, default=30000)
     parser.add_argument("--rung-eval-every", type=int, default=200)
     parser.add_argument("--chunk-new-epochs", type=int, default=80)
     parser.add_argument("--chunk-prefix-epochs", type=int, default=40)
@@ -307,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--chunk-max-steps", type=int, default=10000)
     parser.add_argument("--chunk-eval-every", type=int, default=200)
     parser.add_argument("--final-replay-epochs", type=int, default=240)
-    parser.add_argument("--final-replay-max-steps", type=int, default=50000)
+    parser.add_argument("--final-replay-max-steps", type=int, default=30000)
     parser.add_argument(
         "--chunk-plateau-tol",
         "--plateau-tol",
@@ -316,7 +316,7 @@ def main(argv: list[str] | None = None) -> int:
         default=0.0004,
     )
     parser.add_argument("--delta-cal-limit", type=float, default=0.05)
-    parser.add_argument("--delta-cal-hard-cap", type=float, default=0.35)
+    parser.add_argument("--delta-cal-hard-cap", type=float, default=0.05)
     parser.add_argument("--cal-overfit-tol", type=float, default=0.015)
     parser.add_argument("--seed", type=int, default=20261213)
     parser.add_argument("--sweep-m", type=int, nargs="*", default=None)

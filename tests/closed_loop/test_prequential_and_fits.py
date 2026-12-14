@@ -724,20 +724,20 @@ def test_small_subset_step0_cal_anchor_and_recommend_probe_layers() -> None:
     assert PrequentialConfig().weight_decay == pytest.approx(0.0)
     assert PrequentialConfig().rung_epochs == 300
     assert PrequentialConfig().rung_min_steps == 800
-    assert PrequentialConfig().rung_max_steps == 60_000
+    assert PrequentialConfig().rung_max_steps == 30_000
     assert PrequentialConfig().chunk_new_epochs == 80
     assert PrequentialConfig().chunk_prefix_epochs == 40
     assert PrequentialConfig().chunk_min_steps == 400
     assert PrequentialConfig().chunk_max_steps == 10_000
     assert PrequentialConfig().final_replay_epochs == 240
-    assert PrequentialConfig().final_replay_max_steps == 50_000
+    assert PrequentialConfig().final_replay_max_steps == 30_000
     assert PrequentialConfig().chunk_plateau_tol == pytest.approx(0.0004)
     assert PrequentialConfig().cooldown_fraction == pytest.approx(0.50)
     assert PrequentialConfig().plateau_consecutive == 3
     assert PrequentialConfig().rung_eval_every == 200
     assert PrequentialConfig().chunk_eval_every == 200
     assert PrequentialConfig().delta_cal_limit == pytest.approx(0.05)
-    assert PrequentialConfig().delta_cal_hard_cap == pytest.approx(0.35)
+    assert PrequentialConfig().delta_cal_hard_cap == pytest.approx(0.05)
     assert PrequentialConfig().cal_overfit_tol == pytest.approx(0.015)
 
     rng = np.random.Generator(np.random.PCG64(123))
@@ -1035,6 +1035,77 @@ def test_precision_upgrade_plateau_guard_intra_extended_direct_sat_and_syn_compa
     assert series["ground_truth_summary"]["alpha_true_fit"] == pytest.approx(0.73)
     assert series["ground_truth_summary"]["alpha_motif_only_k_fit"] == pytest.approx(0.69)
     assert series["empirical_fits"]["cluster_power_law_fit"]["alpha"] == pytest.approx(0.72, abs=0.05)
+
+
+def test_uniform_rung_chunk_step_budgets_and_strict_delta_cal_guardrail() -> None:
+    """Verify medium/large rungs & chunks receive uniform high step ceilings and strict best_delta_cal <= 0.05."""
+    from src.infosd.closed_loop.prequential import (
+        PrequentialConfig,
+        _compute_chunk_step_budget,
+        _compute_rung_step_budget,
+        _make_probe_model,
+        _train_steps_on_subset,
+        build_closed_loop_optimizer,
+    )
+
+    cfg = PrequentialConfig()
+    # Medium/large rungs (u >= 250k) all get uniform rung_max_steps = 30_000 and min_steps = 4_000
+    for u_tok in (250_000, 710_000, 2_560_000, 9_260_000, 33_550_000):
+        s_est, m_st = _compute_rung_step_budget(u_tok, 65_536, cfg)
+        assert s_est == cfg.rung_max_steps == 30_000
+        assert m_st == 4_000
+    # Small rungs (< 250k) get >= 4_000 steps (clamped by rung_max_steps) and min_steps <= 600
+    s_small, m_small = _compute_rung_step_budget(50_000, 16_384, cfg)
+    assert s_small >= 4_000 and m_small == 600
+
+    # Non-final vs final chunks for cum_tokens >= 250k share uniform final_replay_max_steps = 30_000 (no cliff!)
+    t_nf_med, ev_nf_med, min_nf_med = _compute_chunk_step_budget(500_000, 200_000, 32_768, is_final_chunk=False, cfg=cfg)
+    t_nf_lg, ev_nf_lg, min_nf_lg = _compute_chunk_step_budget(8_000_000, 2_000_000, 65_536, is_final_chunk=False, cfg=cfg)
+    t_fin, ev_fin, min_fin = _compute_chunk_step_budget(16_000_000, 4_000_000, 65_536, is_final_chunk=True, cfg=cfg)
+    assert t_nf_med == t_nf_lg == t_fin == cfg.final_replay_max_steps == 30_000
+    assert ev_nf_med == ev_nf_lg == ev_fin == 200
+    assert min_nf_med == 800 and min_nf_lg == 2_500 and min_fin == 2_500
+
+    # Strict delta_cal <= 0.05 guardrail with smooth cooldown entry (never accepts best_state with d_cal > 0.05)
+    rng = np.random.Generator(np.random.PCG64(707))
+    seqs = [rng.integers(0, VOCAB_AA, size=32, dtype=np.uint8) for _ in range(16)]
+    corp = ClosedLoopCorpus.from_sequences(seqs, cluster_ids=[f"c_{i % 2}" for i in range(16)])
+    res_corp = ClosedLoopCorpus.from_sequences(
+        [rng.integers(0, VOCAB_AA, size=32, dtype=np.uint8) for _ in range(8)],
+        cluster_ids=[f"c_{i % 2}" for i in range(8)],
+    )
+    cfg_hot = PrequentialConfig(
+        n_layers=1,
+        objective="mlm_15",
+        precision="fp32",
+        peak_lr=5.0,
+        muon_lr=5.0,
+        seed=19,
+    )
+    dev = torch.device("cpu")
+    _, wrapped = _make_probe_model(cfg_hot, dev)
+    opt = build_closed_loop_optimizer(wrapped, optimizer_name="muon", peak_lr=5.0, muon_lr=5.0, weight_decay=0.0, device=dev)
+    tr = _train_steps_on_subset(
+        wrapped,
+        opt,
+        corp,
+        np.arange(corp.n_sequences, dtype=np.int64),
+        n_steps=12,
+        batch_tokens=65536,
+        cfg=cfg_hot,
+        device=dev,
+        donor_3d=None,
+        warmup_steps=1,
+        res_corpora=[res_corp],
+        eval_every=2,
+        min_steps=2,
+        track_best_cal=True,
+        cooldown_fraction=0.50,
+    )
+    assert tr["best_state"] is not None
+    assert tr["best_delta_cal"] <= 0.05
+    # Verify cooldown entry actually ran >= 4 steps (step 2 triggers cooldown, step 4 breaks on d_cal > 0.10)
+    assert tr["steps_run"] >= 4
 
 
 

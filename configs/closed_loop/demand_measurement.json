@@ -24,7 +24,7 @@
     "weight_decay": 0.0,
     "cooldown_fraction": 0.50,
     "delta_cal_limit": 0.05,
-    "delta_cal_hard_cap": 0.35,
+    "delta_cal_hard_cap": 0.05,
     "cal_overfit_tol": 0.015
   },
   "inter_cluster_power_law": {
