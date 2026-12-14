@@ -2459,7 +2459,8 @@ def cmd_emit_inter_m1024(args: argparse.Namespace) -> None:
             existing_h_seqs.append((f"R512_{s_id}_{k}", sq))
             forbidden_shas.add(hashlib.sha256(sq.encode("ascii")).digest())
 
-    for p_tr in (align_dir / "train_m64_16m.npz", align_dir / "train_m1024_16m.npz", inter_dir / "train_M512.npz", intra_dir / "train_n128.npz"):
+    # Exclude train_m1024_16m.npz here: reserved_M1024_set{0,1,2} is solely the reserved holdout for inter_cluster_n64/train_M1024.npz
+    for p_tr in (align_dir / "train_m64_16m.npz", inter_dir / "train_M512.npz", intra_dir / "train_n128.npz"):
         if p_tr.is_file():
             ut = _unpack_existing_npz(p_tr)
             for k, tok in enumerate(ut["tokens_list"]):
