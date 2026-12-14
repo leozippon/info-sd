@@ -161,6 +161,8 @@ def _load_single_corpus(
         if args.sweep_m or args.sweep_n:
             return None, res_sets, None, meta
         n_per = args.fixed_n_per_cluster or max(1, int(round(float(args.synthetic_d_tokens) / float(args.synthetic_m * 256))))
+        meta["M_clusters"] = int(args.synthetic_m)
+        meta["n_per_cluster"] = int(n_per)
         eff_mode = "se3_jitter" if need_3d_any else args.mode_3d
         tr_c, uh_sets, uf_sets = _synthetic_slice_to_corpora(
             store, m_clusters=int(args.synthetic_m), n_per_cluster=n_per, mode_3d=eff_mode
@@ -283,9 +285,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--eval-batch-size", type=int, default=64)
     parser.add_argument("--n-chunks", type=int, default=16)
     parser.add_argument("--n-rungs", type=int, default=8)
+    parser.add_argument("--rung-epochs", type=int, default=80)
+    parser.add_argument("--rung-min-steps", type=int, default=300)
+    parser.add_argument("--rung-max-steps", type=int, default=12000)
+    parser.add_argument("--chunk-new-epochs", type=int, default=32)
+    parser.add_argument("--chunk-prefix-epochs", type=int, default=16)
     parser.add_argument("--chunk-min-steps", type=int, default=120)
     parser.add_argument("--chunk-max-steps", type=int, default=2000)
+    parser.add_argument("--final-replay-epochs", type=int, default=64)
     parser.add_argument("--final-replay-max-steps", type=int, default=8000)
+    parser.add_argument("--chunk-plateau-tol", type=float, default=0.002)
+    parser.add_argument("--delta-cal-limit", type=float, default=0.05)
     parser.add_argument("--seed", type=int, default=20261213)
     parser.add_argument("--sweep-m", type=int, nargs="*", default=None)
     parser.add_argument("--m-values", type=int, nargs="+", default=list(DEFAULT_M_VALUES))
@@ -326,11 +336,19 @@ def main(argv: list[str] | None = None) -> int:
             batch_tokens=args.batch_tokens,
             micro_batch_seqs=args.micro_batch_seqs,
             eval_batch_size=args.eval_batch_size,
+            delta_cal_limit=args.delta_cal_limit,
             n_chunks=args.n_chunks,
             n_rungs=args.n_rungs,
+            rung_epochs=args.rung_epochs,
+            rung_min_steps=args.rung_min_steps,
+            rung_max_steps=args.rung_max_steps,
+            chunk_new_epochs=args.chunk_new_epochs,
+            chunk_prefix_epochs=args.chunk_prefix_epochs,
             chunk_min_steps=args.chunk_min_steps,
             chunk_max_steps=args.chunk_max_steps,
+            final_replay_epochs=args.final_replay_epochs,
             final_replay_max_steps=args.final_replay_max_steps,
+            chunk_plateau_tol=args.chunk_plateau_tol,
             seed=args.seed,
         )
 

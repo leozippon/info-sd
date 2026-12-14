@@ -80,6 +80,12 @@ from .multimodal_tracks import (
     quantize_x_cont_to_z1,
     sample_multimodal_tracks,
 )
+from .true_demand import (
+    DEFAULT_M_GRID,
+    DEFAULT_N_GRID,
+    compute_exact_block_tree_marginals,
+    compute_synthetic_true_demand,
+)
 
 __all__ = [
     "AA_PHYSCHEM_20X3",
@@ -93,6 +99,8 @@ __all__ = [
     "CONTACT_PROBE_PAIRS_PER_SEQ",
     "DDG_MUTS_PER_WT",
     "DDG_N_WT",
+    "DEFAULT_M_GRID",
+    "DEFAULT_N_GRID",
     "ExactBlockTreeSolver",
     "H0_BITS",
     "HOLDOUT_SPLIT_ALIASES",
@@ -132,10 +140,12 @@ __all__ = [
     "build_multimodal_track_params",
     "build_pure_random_coupled_channel",
     "build_synthetic_hamiltonian",
+    "compute_exact_block_tree_marginals",
     "compute_exact_multimodal_information_metrics",
     "compute_ground_truth_entropy_decomposition",
     "compute_max_train_similarity",
     "compute_multihop_circuit_targets",
+    "compute_synthetic_true_demand",
     "encode_sequences_to_uint8",
     "generate_compact_3d_scaffolds",
     "pearson_corr",

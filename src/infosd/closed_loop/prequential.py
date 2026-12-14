@@ -352,8 +352,10 @@ def _train_steps_on_subset(
     plateau_tol: float = 0.002,
     min_steps: int = 0,
     track_best_cal: bool = False,
+    cooldown_fraction: float = 0.15,
+    plateau_consecutive: int = 2,
 ) -> dict[str, Any]:
-    """Train on ``subset_indices`` with DDP + micro-batch grad accumulation + optional Delta_cal tracking."""
+    """Train on ``subset_indices`` with DDP, 15% cosine cooldown, 2-step plateau, and calibrated best tracking."""
     canon = canonicalize_objective(cfg.objective)
     _, struct_mode, _ = _resolve_mode_3d(cfg.mode_3d)
     eff_adamw_lr, eff_muon_lr = _resolve_prequential_lrs(cfg)
@@ -363,6 +365,13 @@ def _train_steps_on_subset(
     ac_ctx = _autocast_ctx(device, cfg.precision)
 
     sub_lens = corpus.lengths[subset_indices]
+    steps_per_epoch = max(1, int(math.ceil(float(sub_lens.sum()) / float(max(1, batch_tokens)))))
+    n_steps_i = int(n_steps)
+    if eval_every > 0 and n_steps_i >= 2 * max(1, int(eval_every)):
+        eff_eval_every = max(int(eval_every), min(steps_per_epoch, max(1, n_steps_i // 4)))
+    else:
+        eff_eval_every = int(eval_every)
+
     epoch_idx = 0
     batches_epoch: list[np.ndarray] = []
     b_cursor = 0
@@ -371,16 +380,31 @@ def _train_steps_on_subset(
     best_loss = float("inf")
     best_cal_loss = float("inf")
     best_delta_cal = 0.0
+    best_tau_star = 1.0
     best_per_set: list[float] | None = None
+    best_cal_per_set: list[float] | None = None
     best_se_3set = 0.0
     best_state: dict[str, torch.Tensor] | None = None
     best_per_seq: list[np.ndarray] | None = None
-    prev_eval_loss: float | None = None
+    prev_eval_score: float | None = None
+    consec_plateau = 0
     steps_run = 0
     raw_model = model.module if hasattr(model, "module") else model
 
+    end_step = n_steps_i
+    cd_frac = max(0.0, min(0.5, float(cooldown_fraction)))
+    active_cd_start: int | None = (
+        max(int(warmup_steps) + 1, int(round((1.0 - cd_frac) * float(n_steps_i))))
+        if (cd_frac > 0.0 and n_steps_i >= 20)
+        else None
+    )
+    active_cd_len = max(1, end_step - active_cd_start) if active_cd_start is not None else 1
+    in_plateau_cooldown = False
+
     model.train()
-    for step in range(1, int(n_steps) + 1):
+    step = 0
+    while step < end_step:
+        step += 1
         if b_cursor >= len(batches_epoch):
             local_batches = build_token_budgeted_batches(
                 sub_lens,
@@ -398,7 +422,13 @@ def _train_steps_on_subset(
         my_indices = step_indices[rank::world]
 
         cur_step = step_offset + step
-        lr_scale = min(1.0, float(cur_step) / float(max(1, warmup_steps)))
+        if cur_step <= warmup_steps:
+            lr_scale = min(1.0, float(cur_step) / float(max(1, warmup_steps)))
+        elif active_cd_start is not None and step >= active_cd_start:
+            prog = min(1.0, float(step - active_cd_start) / float(max(1, active_cd_len)))
+            lr_scale = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+        else:
+            lr_scale = 1.0
         set_optimizer_lr(optimizer, eff_adamw_lr * lr_scale, peak_lr=eff_adamw_lr)
         for g in optimizer.param_groups:
             if g.get("use_muon", False):
@@ -449,7 +479,12 @@ def _train_steps_on_subset(
         optimizer.step()
         steps_run = step
 
-        if res_corpora is not None and len(res_corpora) > 0 and eval_every > 0 and (step % eval_every == 0 or step == n_steps):
+        if (
+            res_corpora is not None
+            and len(res_corpora) > 0
+            and eff_eval_every > 0
+            and (step % eff_eval_every == 0 or step == end_step)
+        ):
             ev_mode = "ar" if canon == "ar" else "7pass"
             eff_ev_bs = min(int(cfg.eval_batch_size), default_micro_batch_seqs(cfg.n_layers))
             ev = evaluate_holdout_sets_nll(
@@ -469,29 +504,46 @@ def _train_steps_on_subset(
             l_res = float(ev["loss_bits_per_res"])
             d_cal = float(ev["delta_cal"])
             l_cal = float(ev["L_cal"])
+            tau_star = float(ev["tau_star"])
 
-            if track_best_cal and d_cal <= cfg.delta_cal_limit and l_res < best_loss:
+            if track_best_cal and d_cal <= cfg.delta_cal_limit and l_cal < best_cal_loss:
                 best_loss = l_res
                 best_cal_loss = l_cal
                 best_delta_cal = d_cal
+                best_tau_star = tau_star
                 best_per_set = list(ev["loss_bits_per_res_per_set"])
+                best_cal_per_set = list(ev["L_cal_per_set"])
                 best_se_3set = float(ev["loss_bits_per_res_se_3set"])
                 best_per_seq = ev.get("per_sequence_bits_per_res_list")
                 best_state = {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()}
 
             if step >= max(1, warmup_steps) and d_cal > cfg.delta_cal_limit:
                 break
-            if step >= min_steps:
-                if prev_eval_loss is not None and (prev_eval_loss - l_res) < plateau_tol:
-                    break
-                prev_eval_loss = l_res
+            score_cur = l_cal if track_best_cal else l_res
+            if step >= min_steps and not in_plateau_cooldown and (active_cd_start is None or step < active_cd_start):
+                if prev_eval_score is not None and (prev_eval_score - score_cur) < plateau_tol:
+                    consec_plateau += 1
+                else:
+                    consec_plateau = 0
+                prev_eval_score = score_cur
+                if consec_plateau >= max(1, int(plateau_consecutive)):
+                    if cd_frac > 0.0 and step < n_steps_i:
+                        burst = max(eff_eval_every, int(round(cd_frac * float(step))))
+                        active_cd_start = step
+                        end_step = min(n_steps_i, step + burst)
+                        active_cd_len = max(1, end_step - active_cd_start)
+                        in_plateau_cooldown = True
+                    else:
+                        break
 
     return {
         "steps_run": steps_run,
         "best_loss": best_loss,
         "best_cal_loss": best_cal_loss,
         "best_delta_cal": best_delta_cal,
+        "best_tau_star": best_tau_star,
         "best_per_set": best_per_set,
+        "best_cal_per_set": best_cal_per_set,
         "best_se_3set": best_se_3set,
         "best_state": best_state,
         "best_per_seq": best_per_seq,
@@ -554,7 +606,10 @@ def run_block_step_ladder(
     per_seq_matrix_set0: list[np.ndarray] = []
     u_points: list[float] = [0.0]
     l_points: list[float] = [H_0]
+    l_cal_points: list[float] = [H_0]
     l_points_per_set: list[list[float]] = [[H_0] for _ in range(n_res_sets)]
+    l_cal_points_per_set: list[list[float]] = [[H_0] for _ in range(n_res_sets)]
+    use_cal_primary = float(cfg.delta_cal_limit) > (DELTA_CAL_GUARDRAIL + 1e-9)
 
     _, init_wrapped = _make_probe_model(cfg, dev)
     ev0 = evaluate_holdout_sets_nll(
@@ -616,32 +671,62 @@ def run_block_step_ladder(
             track_best_cal=True,
         )
         if tr["best_per_seq"] is None:
-            l_sel = float(ev0["loss_bits_per_res"])
+            l_raw_sel = float(ev0["loss_bits_per_res"])
             l_cal_sel = float(ev0["L_cal"])
             d_cal_sel = float(ev0["delta_cal"])
-            l_per_set = list(ev0["loss_bits_per_res_per_set"])
+            tau_sel = float(ev0["tau_star"])
+            l_raw_per_set = list(ev0["loss_bits_per_res_per_set"])
+            l_cal_per_set = list(ev0["L_cal_per_set"])
             ps_sel_set0 = per_seq_0_set0.copy()
         else:
-            l_sel = float(tr["best_loss"])
+            l_raw_sel = float(tr["best_loss"])
             l_cal_sel = float(tr["best_cal_loss"])
             d_cal_sel = float(tr["best_delta_cal"])
-            l_per_set = list(tr["best_per_set"])
+            tau_sel = float(tr["best_tau_star"])
+            l_raw_per_set = list(tr["best_per_set"])
+            l_cal_per_set = list(tr["best_cal_per_set"])
             ps_sel_set0 = np.asarray(tr["best_per_seq"][0], dtype=np.float64)
-            if r_i == len(rung_toks) - 1 and tr["best_state"] is not None:
-                raw_model.load_state_dict(tr["best_state"])
+            if tr["best_state"] is not None:
+                if use_cal_primary and abs(tau_sel - 1.0) > 1e-4:
+                    raw_model.load_state_dict(tr["best_state"])
+                    if dist.is_available() and dist.is_initialized():
+                        for p in raw_model.parameters():
+                            dist.broadcast(p.data, src=0)
+                    ev_cal_r = evaluate_holdout_sets_nll(
+                        wrapped,
+                        [res_sets[0]],
+                        objective=canon,
+                        eval_mode=ev_mode,
+                        batch_size=min(int(cfg.eval_batch_size), default_micro_batch_seqs(cfg.n_layers)),
+                        precision=cfg.precision,
+                        eval_seed=cfg.seed + 777,
+                        donor_indices_list=[donor_res_list[0]] if donor_res_list is not None else None,
+                        active_3d=(struct_mode != "none"),
+                        eval_temperature_calibration=False,
+                        return_per_sequence=True,
+                        temperature=tau_sel,
+                    )
+                    ps_sel_set0 = np.asarray(ev_cal_r["per_sequence_bits_per_res_list"][0], dtype=np.float64)
+                elif r_i == len(rung_toks) - 1:
+                    raw_model.load_state_dict(tr["best_state"])
         if r_i == len(rung_toks) - 1:
             final_raw_model = raw_model
+
+        l_sel = l_cal_sel if use_cal_primary else l_raw_sel
+        l_per_set = l_cal_per_set if use_cal_primary else l_raw_per_set
 
         if not (dist.is_available() and dist.is_initialized()) or dist.get_rank() == 0:
             print(
                 f"[prequential:bsl] rung {r_i + 1}/{len(rung_toks)} u={u_actual:,} steps={tr['steps_run']} "
-                f"L_res={l_sel:.4f} delta_cal={d_cal_sel:.4f}",
+                f"L_res={l_raw_sel:.4f} L_cal={l_cal_sel:.4f} tau={tau_sel:.3f} delta_cal={d_cal_sel:.4f}",
                 flush=True,
             )
         u_points.append(float(u_actual))
         l_points.append(l_sel)
+        l_cal_points.append(l_cal_sel)
         for s_i in range(n_res_sets):
             l_points_per_set[s_i].append(float(l_per_set[s_i]))
+            l_cal_points_per_set[s_i].append(float(l_cal_per_set[s_i]))
         per_seq_matrix_set0.append(ps_sel_set0)
         rung_records.append(
             {
@@ -649,9 +734,11 @@ def run_block_step_ladder(
                 "u_tokens": int(u_actual),
                 "n_sequences": int(n_pref),
                 "steps_run": int(tr["steps_run"]),
-                "L_res_bits_per_res": l_sel,
-                "L_res_bits_per_res_per_set": l_per_set,
+                "L_res_bits_per_res": l_raw_sel,
+                "L_res_bits_per_res_per_set": l_raw_per_set,
                 "L_res_cal_bits_per_res": l_cal_sel,
+                "L_res_cal_bits_per_res_per_set": l_cal_per_set,
+                "tau_star": tau_sel,
                 "delta_cal": d_cal_sel,
             }
         )
@@ -664,8 +751,15 @@ def run_block_step_ladder(
         for s_i in range(n_res_sets)
     ]
     k_reuse_bits, k_se_3set = _mean_and_se(k_per_set)
+    k_cal_per_set = [
+        _integrate_trapezoidal_bits(u_arr, np.asarray(l_cal_points_per_set[s_i], dtype=np.float64), float(l_cal_points_per_set[s_i][-1]))
+        for s_i in range(n_res_sets)
+    ]
+    k_reuse_cal, _ = _mean_and_se(k_cal_per_set)
     l_d_per_set = [float(l_points_per_set[s_i][-1]) for s_i in range(n_res_sets)]
     _, l_d_se_3set = _mean_and_se(l_d_per_set)
+    l_d_cal = float(l_cal_points[-1])
+    l_d_raw = float(rung_records[-1]["L_res_bits_per_res"]) if rung_records else l_d
 
     res0 = res_sets[0]
     res_lens = res0.lengths.astype(np.float64)
@@ -692,9 +786,12 @@ def run_block_step_ladder(
         "external_reserved": reserved_corpus is not None,
         "H_0": H_0,
         "L_D": l_d,
+        "L_D_raw": l_d_raw,
+        "L_D_cal": l_d_cal,
         "L_D_per_set": l_d_per_set,
         "L_D_se_3set": l_d_se_3set,
         "K_reuse": float(k_reuse_bits),
+        "K_reuse_cal": float(k_reuse_cal),
         "K_reuse_per_set": k_per_set,
         "K_reuse_se_3set": k_se_3set,
         "K_reuse_se": float(np.std(boot_vals, ddof=1)) if cfg.n_bootstrap > 1 else 0.0,
@@ -779,6 +876,7 @@ def run_disjoint_mask_7pass(
     l_chunk_points: list[float] = []
     cum_tokens = 0
     step_cursor = 0
+    cur_tau_star = 1.0
 
     for k, c_idx in enumerate(chunks):
         c_sub = stream.subset(c_idx)
@@ -787,6 +885,7 @@ def run_disjoint_mask_7pass(
             if is_deranged
             else None
         )
+        chunk_eval_tau = float(cur_tau_star)
         ev_c = evaluate_holdout_sets_nll(
             wrapped,
             [c_sub],
@@ -799,6 +898,7 @@ def run_disjoint_mask_7pass(
             active_3d=(struct_mode != "none"),
             eval_temperature_calibration=False,
             return_per_sequence=True,
+            temperature=chunk_eval_tau,
         )
         c_toks = int(c_sub.total_tokens)
         l_ck = float(ev_c["loss_bits_per_res"])
@@ -854,6 +954,7 @@ def run_disjoint_mask_7pass(
         )
         if tr["best_state"] is not None:
             raw_model.load_state_dict(tr["best_state"])
+            cur_tau_star = float(tr["best_tau_star"])
             used_best_cal = True
         else:
             raw_model.load_state_dict(pre_replay_state)
@@ -864,7 +965,9 @@ def run_disjoint_mask_7pass(
         if not (dist.is_available() and dist.is_initialized()) or dist.get_rank() == 0:
             print(
                 f"[prequential:7pass] chunk {k + 1}/{len(chunks)} u={int(round(u_left)):,}..{cum_tokens:,} "
-                f"L_chunk={l_ck:.4f} replay_steps={tr['steps_run']}",
+                f"L_chunk={l_ck:.4f} (tau={chunk_eval_tau:.3f}) replay_steps={tr['steps_run']} "
+                f"best_L_cal={tr['best_cal_loss'] if used_best_cal else float('nan'):.4f} "
+                f"best_tau={cur_tau_star:.3f}",
                 flush=True,
             )
         step_cursor += int(tr["steps_run"])
@@ -876,13 +979,16 @@ def run_disjoint_mask_7pass(
                 "chunk_tokens": c_toks,
                 "cumulative_tokens": cum_tokens,
                 "replay_steps": int(tr["steps_run"]),
+                "chunk_eval_tau": chunk_eval_tau,
                 "L_chunk_bits_per_res": l_ck,
                 "replay_best_L_res": float(tr["best_loss"]) if used_best_cal else None,
+                "replay_best_L_cal": float(tr["best_cal_loss"]) if used_best_cal else None,
                 "replay_best_delta_cal": float(tr["best_delta_cal"]) if used_best_cal else None,
+                "replay_best_tau_star": float(tr["best_tau_star"]) if used_best_cal else None,
             }
         )
 
-    ev_final = evaluate_holdout_sets_nll(
+    ev_final_raw = evaluate_holdout_sets_nll(
         wrapped,
         res_sets,
         objective=canon,
@@ -895,9 +1001,27 @@ def run_disjoint_mask_7pass(
         eval_temperature_calibration=True,
         return_per_sequence=True,
     )
-    l_d = float(ev_final["loss_bits_per_res"])
-    l_d_per_set = list(ev_final["loss_bits_per_res_per_set"])
-    l_d_se_3set = float(ev_final["loss_bits_per_res_se_3set"])
+    if abs(cur_tau_star - 1.0) > 1e-4:
+        ev_final_scored = evaluate_holdout_sets_nll(
+            wrapped,
+            res_sets,
+            objective=canon,
+            eval_mode=ev_mode,
+            batch_size=eff_ev_bs,
+            precision=cfg.precision,
+            eval_seed=cfg.seed + 777,
+            donor_indices_list=donor_res_list,
+            active_3d=(struct_mode != "none"),
+            eval_temperature_calibration=False,
+            return_per_sequence=True,
+            temperature=cur_tau_star,
+        )
+    else:
+        ev_final_scored = ev_final_raw
+
+    l_d = float(ev_final_scored["loss_bits_per_res"])
+    l_d_per_set = list(ev_final_scored["loss_bits_per_res_per_set"])
+    l_d_se_3set = float(ev_final_scored["loss_bits_per_res_se_3set"])
     d_total = cum_tokens
 
     spans_arr = np.asarray(chunk_token_spans, dtype=np.float64)
@@ -921,7 +1045,7 @@ def run_disjoint_mask_7pass(
 
     rng_b = np.random.Generator(np.random.PCG64(cfg.seed + 606))
     res_lens = res_sets[0].lengths.astype(np.float64)
-    res_ps = np.asarray(ev_final["per_sequence_bits_per_res_list"][0], dtype=np.float64)
+    res_ps = np.asarray(ev_final_scored["per_sequence_bits_per_res_list"][0], dtype=np.float64)
     boot_vals = np.empty(int(cfg.n_bootstrap), dtype=np.float64)
     for b in range(int(cfg.n_bootstrap)):
         p_res = rng_b.integers(0, res_ps.size, size=res_ps.size)
@@ -945,12 +1069,14 @@ def run_disjoint_mask_7pass(
         "external_reserved": reserved_corpus is not None,
         "H_0": H_0,
         "L_D": l_d,
+        "L_D_raw": float(ev_final_raw["loss_bits_per_res"]),
         "L_D_per_set": l_d_per_set,
         "L_D_se_3set": l_d_se_3set,
-        "L_D_cal": float(ev_final["L_cal"]),
-        "L_D_cal_per_set": list(ev_final["L_cal_per_set"]),
-        "delta_cal_final": float(ev_final["delta_cal"]),
-        "delta_cal_per_set": list(ev_final["delta_cal_per_set"]),
+        "L_D_cal": float(ev_final_raw["L_cal"]),
+        "L_D_cal_per_set": list(ev_final_raw["L_cal_per_set"]),
+        "tau_star_final": float(cur_tau_star),
+        "delta_cal_final": float(ev_final_raw["delta_cal"]),
+        "delta_cal_per_set": list(ev_final_raw["delta_cal_per_set"]),
         "K_reuse": float(k_reuse_bits),
         "K_reuse_per_set": k_per_set,
         "K_reuse_se_3set": k_se_3set,

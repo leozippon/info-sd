@@ -566,3 +566,115 @@ def test_chunk_span_integration_per_chunk_cal_and_m1024_config(tmp_path: Path) -
         c["replay_best_delta_cal"] is None or c["replay_best_delta_cal"] <= 0.05
         for c in res["chunks"]
     )
+
+
+def test_calibrated_temperature_eval_and_prequential_large_probe_overrides(tmp_path: Path) -> None:
+    """Verify temperature-scaled eval matches L_cal, prefix-calibrated 7pass/bsl mode, and CLI overrides."""
+    import json
+    from scripts.closed_loop.run_demand_prequential import main as demand_cli_main
+    from src.infosd.closed_loop.backbone import ProportionalConfig, ProportionalTransformer
+    from src.infosd.closed_loop.data import evaluate_corpus_nll
+    from src.infosd.closed_loop.prequential import PrequentialConfig, run_block_step_ladder, run_disjoint_mask_7pass
+
+    rng = np.random.Generator(np.random.PCG64(909))
+    seqs = [rng.integers(0, VOCAB_AA, size=20, dtype=np.uint8) for _ in range(24)]
+    corp = ClosedLoopCorpus.from_sequences(seqs, cluster_ids=[f"c_{i % 4}" for i in range(24)])
+
+    # 1) Verify evaluate_corpus_nll(..., temperature=tau_star) equals L_cal to < 1e-4
+    torch.manual_seed(0)
+    model = ProportionalTransformer(ProportionalConfig(n_layers=1, objective="mlm_15"))
+    with torch.no_grad():
+        model.lm_head.weight.mul_(25.0)  # intentionally overconfident logits so tau_star >> 1.0
+    ev_raw = evaluate_corpus_nll(
+        model, corp, objective="mlm_15", eval_mode="7pass", precision="fp32", eval_temperature_calibration=True
+    )
+    assert ev_raw["delta_cal"] > 0.01 and abs(ev_raw["tau_star"] - 1.0) > 0.1
+    ev_at_tau = evaluate_corpus_nll(
+        model,
+        corp,
+        objective="mlm_15",
+        eval_mode="7pass",
+        precision="fp32",
+        eval_temperature_calibration=False,
+        temperature=float(ev_raw["tau_star"]),
+    )
+    assert ev_at_tau["loss_bits_per_res"] == pytest.approx(ev_raw["L_cal"], abs=1e-4)
+
+    # 2) Verify calibrated prequential scoring (delta_cal_limit=0.25) & cooldown in 7pass + bsl
+    cfg = PrequentialConfig(
+        n_layers=1,
+        precision="fp32",
+        delta_cal_limit=0.25,
+        n_rungs=2,
+        rung_epochs=2,
+        rung_min_steps=2,
+        rung_max_steps=4,
+        rung_eval_every=2,
+        n_chunks=3,
+        min_first_chunk_tokens=64,
+        chunk_new_epochs=2,
+        chunk_prefix_epochs=2,
+        chunk_min_steps=2,
+        chunk_max_steps=4,
+        final_replay_epochs=2,
+        final_replay_max_steps=4,
+        chunk_eval_every=2,
+        chunk_plateau_tol=0.0005,
+        n_bootstrap=8,
+    )
+    r7 = run_disjoint_mask_7pass(corp, cfg, device="cpu")
+    rb = run_block_step_ladder(corp, cfg, device="cpu")
+    assert "L_D_raw" in r7 and "tau_star_final" in r7
+    assert all("chunk_eval_tau" in c and "replay_best_L_cal" in c for c in r7["chunks"])
+    assert "K_reuse_cal" in rb and "L_D_cal" in rb
+
+    # 3) Verify CLI accepts all new large-probe override flags cleanly
+    out_json = tmp_path / "cli_overrides.json"
+    rc = demand_cli_main(
+        [
+            "--corpus-kind",
+            "random",
+            "--random-tokens",
+            "16384",
+            "--estimator",
+            "disjoint_mask_7pass",
+            "--n-layers",
+            "1",
+            "--precision",
+            "fp32",
+            "--n-chunks",
+            "2",
+            "--n-rungs",
+            "2",
+            "--rung-epochs",
+            "2",
+            "--rung-min-steps",
+            "2",
+            "--rung-max-steps",
+            "4",
+            "--chunk-new-epochs",
+            "2",
+            "--chunk-prefix-epochs",
+            "2",
+            "--chunk-min-steps",
+            "2",
+            "--chunk-max-steps",
+            "2",
+            "--final-replay-epochs",
+            "2",
+            "--final-replay-max-steps",
+            "2",
+            "--chunk-plateau-tol",
+            "0.0005",
+            "--delta-cal-limit",
+            "0.25",
+            "--lr-mult",
+            "1.0",
+            "--output-json",
+            str(out_json),
+        ]
+    )
+    assert rc == 0 and out_json.is_file()
+    doc = json.loads(out_json.read_text(encoding="utf-8"))
+    assert "tau_star_final" in doc and "K_reuse" in doc
+

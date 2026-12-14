@@ -757,8 +757,13 @@ def evaluate_corpus_nll(
     cal_max_tokens: int = 2_097_152,
     return_per_sequence: bool = False,
     distributed: bool | None = None,
+    temperature: float = 1.0,
 ) -> dict[str, Any]:
     """Evaluate per-residue cross-entropy (bits/res) in 'native' or '7pass' disjoint-mask mode."""
+    if float(temperature) <= 0.0 or not math.isfinite(float(temperature)):
+        raise ValueError(f"temperature must be finite and positive, got {temperature!r}")
+    inv_temp = 1.0 / float(temperature)
+    scale_logits = abs(float(temperature) - 1.0) > 1e-9
     canon = canonicalize_objective(objective)
     raw_model = model.module if hasattr(model, "module") else model
     was_training = raw_model.training
@@ -812,7 +817,8 @@ def evaluate_corpus_nll(
                         active_3d=act_t,
                     )
                 safe_t = torch.where(batch.loss_mask, batch.targets, torch.zeros_like(batch.targets))
-                ce = F.cross_entropy(logits.float().transpose(1, 2), safe_t, reduction="none") / LN2
+                lg_f = logits.float() * inv_temp if scale_logits else logits.float()
+                ce = F.cross_entropy(lg_f.transpose(1, 2), safe_t, reduction="none") / LN2
                 ce_m = torch.where(batch.loss_mask, ce, torch.zeros_like(ce))
                 seq_sum = ce_m.sum(dim=-1)
                 per_seq_bits[idx_arr] = (seq_sum / lens.float()).cpu().numpy()
@@ -823,7 +829,7 @@ def evaluate_corpus_nll(
                     m_flat = batch.loss_mask.reshape(-1)
                     take = min(int(m_flat.sum().item()), local_cal_cap - collected_cal)
                     if take > 0:
-                        cal_logits.append(logits.float().reshape(-1, VOCAB_AA)[m_flat][:take].cpu())
+                        cal_logits.append(lg_f.reshape(-1, VOCAB_AA)[m_flat][:take].cpu())
                         cal_targets.append(batch.targets.reshape(-1)[m_flat][:take].cpu())
                         cal_weights.append(torch.ones(take, dtype=torch.float32))
                         collected_cal += take
@@ -849,14 +855,15 @@ def evaluate_corpus_nll(
                             active_3d=act_t,
                         )
                     safe_t = torch.where(l_mask, toks, torch.zeros_like(toks))
-                    ce = F.cross_entropy(logits.float().transpose(1, 2), safe_t, reduction="none") / LN2
+                    lg_f = logits.float() * inv_temp if scale_logits else logits.float()
+                    ce = F.cross_entropy(lg_f.transpose(1, 2), safe_t, reduction="none") / LN2
                     ce_m = torch.where(l_mask, ce, torch.zeros_like(ce)).double()
                     seq_bits_sum += ce_m.sum(dim=-1)
                     if eval_temperature_calibration and collected_cal < local_cal_cap:
                         m_flat = l_mask.reshape(-1)
                         take = min(int(m_flat.sum().item()), local_cal_cap - collected_cal)
                         if take > 0:
-                            cal_logits.append(logits.float().reshape(-1, VOCAB_AA)[m_flat][:take].cpu())
+                            cal_logits.append(lg_f.reshape(-1, VOCAB_AA)[m_flat][:take].cpu())
                             cal_targets.append(toks.reshape(-1)[m_flat][:take].cpu())
                             cal_weights.append(torch.ones(take, dtype=torch.float32))
                             collected_cal += take
@@ -892,7 +899,8 @@ def evaluate_corpus_nll(
                             active_3d=act_t,
                         )
                     safe_t = torch.where(l_mask, toks, torch.zeros_like(toks))
-                    ce = F.cross_entropy(logits.float().transpose(1, 2), safe_t, reduction="none") / LN2
+                    lg_f = logits.float() * inv_temp if scale_logits else logits.float()
+                    ce = F.cross_entropy(lg_f.transpose(1, 2), safe_t, reduction="none") / LN2
                     ce_m = torch.where(l_mask, ce, torch.zeros_like(ce)).double()
                     # Per-sequence mean over masked positions * L_i gives unbiased per-sequence bits
                     seq_draw_bpr = ce_m.sum(dim=-1) / k_m.double().clamp(min=1.0)
@@ -904,7 +912,7 @@ def evaluate_corpus_nll(
                         if take > 0:
                             # Weight each masked token in sequence i by L_i / k_i so weighted mean == L_bits
                             pos_w = (lens.float() / k_m.float().clamp(min=1.0)).unsqueeze(1).expand_as(l_mask)
-                            cal_logits.append(logits.float().reshape(-1, VOCAB_AA)[m_flat][:take].cpu())
+                            cal_logits.append(lg_f.reshape(-1, VOCAB_AA)[m_flat][:take].cpu())
                             cal_targets.append(toks.reshape(-1)[m_flat][:take].cpu())
                             cal_weights.append(pos_w.reshape(-1)[m_flat][:take].cpu())
                             collected_cal += take
@@ -1045,6 +1053,7 @@ def evaluate_holdout_sets_nll(
     cal_max_tokens: int = 2_097_152,
     return_per_sequence: bool = False,
     distributed: bool | None = None,
+    temperature: float = 1.0,
 ) -> dict[str, Any]:
     """Evaluate 1..3 disjoint holdout corpora independently and aggregate mean + 3-set SE."""
     corpus_list = [corpora] if isinstance(corpora, ClosedLoopCorpus) else list(corpora)
@@ -1069,6 +1078,7 @@ def evaluate_holdout_sets_nll(
             cal_max_tokens=cal_max_tokens,
             return_per_sequence=return_per_sequence,
             distributed=distributed,
+            temperature=temperature,
         )
         per_set_raw.append(ev)
 
