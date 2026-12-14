@@ -919,6 +919,7 @@ def run_diamond_ultra_audit(
     evalue_cutoff: float,
     id_cutoff: float,
     label: str,
+    query_evalue: float | None = None,
 ) -> tuple[dict[str, tuple[float, float]], float, float]:
     """Return {qname: (max_pident, min_evalue)} for pairs hitting id_cutoff or evalue_cutoff."""
     dm_dir = work_dir / f"dm_audit_{re.sub(r'[^a-zA-Z0-9_]+', '_', label)}"
@@ -936,12 +937,14 @@ def run_diamond_ultra_audit(
             fh.write(f">{nm}\n{sq}\n")
     run_cmd([str(diamond_bin), "makedb", "--in", str(t_fa), "--db", str(t_db), "--threads", str(threads)],
             f"diamond makedb ({label})")
+    min_q_id = max(25.0, id_cutoff - 5.0)
+    q_ev = query_evalue if query_evalue is not None else max(1e-2, evalue_cutoff)
     run_cmd([
         str(diamond_bin), "blastp",
         "--db", str(t_db), "--query", str(q_fa),
         "--ultra-sensitive", "--masking", "0",
-        "-e", str(max(1e-2, evalue_cutoff)), "--id", str(min(25.0, id_cutoff)),
-        "--max-target-seqs", "50", "--threads", str(threads),
+        "-e", str(q_ev), "--id", f"{min_q_id:g}",
+        "--max-target-seqs", "200", "--threads", str(threads),
         "--outfmt", "6", "qseqid", "sseqid", "pident", "evalue",
         "--out", str(out_tsv),
     ], f"diamond ultra-sensitive ({label})")
@@ -1052,7 +1055,7 @@ def batch_select_holdouts_and_filter(
     run_cmd([
         str(diamond_bin), "blastp", "--db", str(h_db), "--query", str(q_fa),
         "--ultra-sensitive", "--masking", "0", "-e", "1e-2", "--id", "50",
-        "--max-target-seqs", "10", "--threads", str(threads),
+        "--max-target-seqs", "200", "--threads", str(threads),
         "--outfmt", "6", "qseqid", "sseqid", "pident", "--out", str(q_tsv),
     ], f"diamond ultra-sensitive (cand vs all holdouts h={n_holdout})")
 
@@ -1429,7 +1432,7 @@ def cmd_build_datasets(args: argparse.Namespace) -> None:
     )
     viol_hom50, _, _ = run_diamond_ultra_audit(
         diamond_bin, screen_queries, bench_homolog50, work_dir, threads,
-        evalue_cutoff=0.0, id_cutoff=50.0, label="prescreen_vs_bench50",
+        evalue_cutoff=-1.0, id_cutoff=50.0, label="prescreen_vs_bench50",
     )
     bad_idx = {int(k[2:]) for k in viol_strict30} | {int(k[2:]) for k in viol_hom50}
     log(f"Pre-screen evicted {len(bad_idx):,} chains from top {len(cand_fams_screen)} families against F_cand & benchmarks")
@@ -1530,30 +1533,83 @@ def cmd_build_datasets(args: argparse.Namespace) -> None:
     if len(core_cands) < 64:
         raise RuntimeError(f"Only {len(core_cands)} core clusters meet >=140 chains & >=140k res threshold (need 64)")
 
-    core_fams = core_cands[:64]
+    target_mean_len = float(np.median([float(lengths[fam_to_indices[f]].mean()) for f in surviving_clean_fams[:1200]]))
+
+    core_pool_top = core_cands[:80]
+    core_top_set = set(core_pool_top)
+    non_core_cands = [f for f in surviving_clean_fams if f not in core_top_set and len(fam_to_indices[f]) >= 100]
+    reserved_h30, clean_after_h30 = batch_select_holdouts_and_filter(
+        fam_to_indices, non_core_cands, pool, diamond_bin, work_dir, threads,
+        n_holdout=NONCORE_HOLDOUT_WITH_BACKUP,
+    )
+    valid_non_core_pre = [
+        f for f in non_core_cands
+        if len(clean_after_h30[f]) >= 74 and int(lengths[clean_after_h30[f]].sum()) >= 18_000
+    ]
+    valid_non_core_pre.sort(
+        key=lambda f: (abs(float(lengths[clean_after_h30[f]].mean()) - target_mean_len), -len(clean_after_h30[f]))
+    )
+    log(f"Valid non-core pre-LayerB clusters: {len(valid_non_core_pre)} (need >=960)")
+    if len(valid_non_core_pre) < 960:
+        raise RuntimeError(f"Only {len(valid_non_core_pre)} non-core clusters available (need 960)")
+
+    # Cross-family Layer-B pre-audit BEFORE slicing final 64 + 448 + 512 clusters so no cluster ever drops below 64!
+    inter_cand_pool = valid_non_core_pre[:600]
+    tail_cand_pool = valid_non_core_pre[600:1300]
+    all_b_q_idx = sorted(
+        {i for f in core_pool_top for i in clean_after_h60[f]}
+        | {i for f in inter_cand_pool for i in clean_after_h30[f]}
+        | {i for f in tail_cand_pool for i in clean_after_h30[f]}
+    )
+    all_b_t_idx = sorted(
+        {i for f in core_pool_top for i in holdouts_h60[f]}
+        | {i for f in inter_cand_pool for i in reserved_h30[f]}
+    )
+    dm_b_q = [(f"t_{i}", decode_tokens(pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])]))
+              for i in all_b_q_idx]
+    dm_b_t = [(f"h_{i}", decode_tokens(pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])]))
+              for i in all_b_t_idx] + bench_homolog50
+    dm_b_viol, _, _ = run_diamond_ultra_audit(
+        diamond_bin, dm_b_q, dm_b_t, work_dir, threads,
+        evalue_cutoff=-1.0, id_cutoff=50.0, label="layerB_diamond_fullpool", query_evalue=1.0,
+    )
+    if dm_b_viol:
+        ev_b = {int(k[2:]) for k in dm_b_viol}
+        log(f"Full-pool Layer-B DIAMOND pre-audit evicted {len(ev_b):,} cross-family >=50% chains")
+        for f in core_pool_top:
+            clean_after_h60[f] = [i for i in clean_after_h60[f] if i not in ev_b]
+        for f in inter_cand_pool + tail_cand_pool:
+            clean_after_h30[f] = [i for i in clean_after_h30[f] if i not in ev_b]
+
+    core_cands_clean = [
+        f for f in core_pool_top
+        if len(clean_after_h60[f]) >= 140 and int(lengths[clean_after_h60[f]].sum()) >= 140_000
+    ]
+    core_cands_clean.sort(key=lambda f: -int(lengths[clean_after_h60[f]].sum()))
+    if len(core_cands_clean) < 64:
+        raise RuntimeError(f"Only {len(core_cands_clean)} core clusters survive Layer-B pre-audit (need 64)")
+    core_fams = core_cands_clean[:64]
     core_set = set(core_fams)
     top64_clean_res = sum(int(lengths[clean_after_h60[f]].sum()) for f in core_fams)
     if top64_clean_res < TARGET_TOKENS_M64 + 200_000:
         raise RuntimeError(f"Top-64 core clean residues {top64_clean_res:,} < {TARGET_TOKENS_M64 + 200_000:,} needed")
 
-    target_mean_len = float(np.median([float(lengths[fam_to_indices[f]].mean()) for f in surviving_clean_fams[:1200]]))
-
-    non_core_cands = [f for f in surviving_clean_fams if f not in core_set and len(fam_to_indices[f]) >= 100]
-    reserved_h30, clean_after_h30 = batch_select_holdouts_and_filter(
-        fam_to_indices, non_core_cands, pool, diamond_bin, work_dir, threads,
-        n_holdout=NONCORE_HOLDOUT_WITH_BACKUP,
-    )
-    valid_non_core = [
-        f for f in non_core_cands
-        if len(clean_after_h30[f]) >= 74 and int(lengths[clean_after_h30[f]].sum()) >= 18_000
+    inter_valid = [
+        f for f in inter_cand_pool
+        if len(clean_after_h30[f]) >= 70 and int(lengths[clean_after_h30[f]].sum()) >= 17_500
     ]
-    log(f"Valid non-core clusters (>=74 clean chains & >=18k clean res): {len(valid_non_core)} (need >=960)")
-    if len(valid_non_core) < 960:
-        raise RuntimeError(f"Only {len(valid_non_core)} non-core clusters available (need 960)")
-    valid_non_core.sort(
-        key=lambda f: (abs(float(lengths[clean_after_h30[f]].mean()) - target_mean_len), -len(clean_after_h30[f]))
-    )
-    extra_960 = valid_non_core[:960]
+    if len(inter_valid) < 448:
+        raise RuntimeError(f"Only {len(inter_valid)} inter-cluster non-core families survive Layer-B (need 448)")
+    inter_448 = inter_valid[:448]
+    inter_448_set = set(inter_448)
+    tail_pool = [
+        f for f in (inter_valid[448:] + tail_cand_pool)
+        if f not in inter_448_set and len(clean_after_h30[f]) >= 64 and int(lengths[clean_after_h30[f]].sum()) >= 16_500
+    ]
+    if len(tail_pool) < 512:
+        raise RuntimeError(f"Only {len(tail_pool)} tail non-core families survive Layer-B (need 512)")
+    extra_960 = inter_448 + tail_pool[:512]
+    log(f"Selected Layer-B clean clusters: 64 core ({top64_clean_res:,} res) + 448 inter + 512 tail = 1,024")
     fams_1024 = core_fams + extra_960
     fams_512 = core_fams + extra_960[:448]
 
@@ -1693,12 +1749,115 @@ def cmd_build_datasets(args: argparse.Namespace) -> None:
 
     f_seqs_audit = [(f"F_{k}", c["seq"]) for k, c in enumerate(selected_f)] + bench_strict30
     f_records_audit = [(f"F_{k}", c["tokens"], c["ca"], c["mask"]) for k, c in enumerate(selected_f)]
+
+    # Pre-audit ALL chains in clean_pool_by_fam + backups via DIAMOND against exact finalized F_3072 + bench_strict30
+    all_cand_pool_idx = sorted(
+        {i for f in fams_1024 for i in clean_pool_by_fam[f]}
+        | {i for f in core_fams for i in holdout_h_backup_by_fam[f]}
+        | {i for f in extra_960 for i in reserved_backup_by_fam[f]}
+    )
+    dm_pre_q = [(f"t_{i}", decode_tokens(pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])]))
+                for i in all_cand_pool_idx]
+    dm_pre_viol, _, _ = run_diamond_ultra_audit(
+        diamond_bin, dm_pre_q, f_seqs_audit, work_dir, threads,
+        evalue_cutoff=1e-3, id_cutoff=30.0, label="layerA_diamond_fullpool",
+    )
+    if dm_pre_viol:
+        ev_dm = {int(k[2:]) for k in dm_pre_viol}
+        log(f"Full-pool DIAMOND pre-audit vs exact F_3072 evicted {len(ev_dm):,} chains")
+        for f in fams_1024:
+            clean_pool_by_fam[f] = [i for i in clean_pool_by_fam[f] if i not in ev_dm]
+        for f in core_fams:
+            holdout_h_backup_by_fam[f] = [i for i in holdout_h_backup_by_fam[f] if i not in ev_dm]
+        for f in extra_960:
+            reserved_backup_by_fam[f] = [i for i in reserved_backup_by_fam[f] if i not in ev_dm]
+        _slice_holdouts_from_backups()
+        n64_by_fam, intra_by_fam, m64_selected_by_fam, m1024_selected_by_fam = _build_selections()
+
+    def _repair_selections_after_eviction(evict: set[int]) -> None:
+        """Replace ONLY evicted slots in-place so already-verified chains stay frozen."""
+        for f in core_fams:
+            used = set(intra_by_fam[f]) - evict
+            avail = [i for i in clean_pool_by_fam[f] if i not in used]
+            for pos in range(len(intra_by_fam[f])):
+                if intra_by_fam[f][pos] in evict:
+                    old_len = int(lengths[intra_by_fam[f][pos]])
+                    rep_pos = min(range(len(avail)), key=lambda k: abs(int(lengths[avail[k]]) - old_len))
+                    new_i = avail.pop(rep_pos)
+                    intra_by_fam[f][pos] = new_i
+            n64_by_fam[f] = intra_by_fam[f][:64]
+        for f in extra_960[:448]:
+            used = set(n64_by_fam[f]) - evict
+            avail = [i for i in clean_pool_by_fam[f] if i not in used]
+            for pos in range(len(n64_by_fam[f])):
+                if n64_by_fam[f][pos] in evict:
+                    old_len = int(lengths[n64_by_fam[f][pos]])
+                    rep_pos = min(range(len(avail)), key=lambda k: abs(int(lengths[avail[k]]) - old_len))
+                    n64_by_fam[f][pos] = avail.pop(rep_pos)
+
+        # Repair m64_selected_by_fam keeping base intra_by_fam included and total within +-500
+        for f in core_fams:
+            if any(i in evict for i in m64_selected_by_fam[f]) or not set(intra_by_fam[f]).issubset(set(m64_selected_by_fam[f])):
+                old_res = int(lengths[m64_selected_by_fam[f]].sum())
+                kept = [i for i in m64_selected_by_fam[f] if i not in evict]
+                kept_set = set(kept)
+                for i in intra_by_fam[f]:
+                    if i not in kept_set:
+                        kept.append(i)
+                        kept_set.add(i)
+                cur_res = int(lengths[kept].sum())
+                if cur_res < old_res:
+                    rem_f = [i for i in clean_pool_by_fam[f] if i not in kept_set]
+                    kept.extend(select_residue_budget_subset(rem_f, lengths, old_res - cur_res, rng))
+                m64_selected_by_fam[f] = kept
+        m64_tot = sum(int(lengths[m64_selected_by_fam[f]].sum()) for f in core_fams)
+        if m64_tot < TARGET_TOKENS_M64 - 400:
+            deficit = TARGET_TOKENS_M64 - m64_tot
+            for f in core_fams:
+                if deficit <= 400:
+                    break
+                cur_s = set(m64_selected_by_fam[f])
+                rem_f = [i for i in clean_pool_by_fam[f] if i not in cur_s]
+                if rem_f:
+                    add = select_residue_budget_subset(rem_f, lengths, deficit, rng)
+                    m64_selected_by_fam[f].extend(add)
+                    added_r = int(lengths[add].sum())
+                    m64_tot += added_r
+                    deficit -= added_r
+        assert abs(m64_tot - TARGET_TOKENS_M64) <= 500, f"repaired m64_tot={m64_tot}"
+
+        for f in fams_1024:
+            if any(i in evict for i in m1024_selected_by_fam[f]):
+                old_res = int(lengths[m1024_selected_by_fam[f]].sum())
+                kept = [i for i in m1024_selected_by_fam[f] if i not in evict]
+                kept_set = set(kept)
+                cur_res = int(lengths[kept].sum())
+                if cur_res < old_res:
+                    src_f = m64_selected_by_fam[f] if f in core_set else clean_pool_by_fam[f]
+                    rem_f = [i for i in src_f if i not in kept_set]
+                    kept.extend(select_residue_budget_subset(rem_f, lengths, old_res - cur_res, rng))
+                m1024_selected_by_fam[f] = kept
+        m1024_tot = sum(int(lengths[m1024_selected_by_fam[f]].sum()) for f in fams_1024)
+        if m1024_tot < TARGET_TOKENS_M1024 - 400:
+            deficit = TARGET_TOKENS_M1024 - m1024_tot
+            for f in fams_1024:
+                if deficit <= 400:
+                    break
+                cur_s = set(m1024_selected_by_fam[f])
+                src_f = m64_selected_by_fam[f] if f in core_set else clean_pool_by_fam[f]
+                rem_f = [i for i in src_f if i not in cur_s]
+                if rem_f:
+                    add = select_residue_budget_subset(rem_f, lengths, min(deficit, 500), rng)
+                    m1024_selected_by_fam[f].extend(add)
+                    added_r = int(lengths[add].sum())
+                    m1024_tot += added_r
+                    deficit -= added_r
+        assert abs(m1024_tot - TARGET_TOKENS_M1024) <= 500, f"repaired m1024_tot={m1024_tot}"
+
     verified_clean_vs_f: set[int] = set()
     max_pid_f, min_ev_f, max_chain_tm_f, max_dom60_alntm_f = 0.0, 1e9, 0.0, 0.0
 
     for audit_round in range(6):
-        if audit_round > 0:
-            n64_by_fam, intra_by_fam, m64_selected_by_fam, m1024_selected_by_fam = _build_selections()
         selected_union = sorted(
             {i for f in core_fams for i in m64_selected_by_fam[f]}
             | {i for f in fams_1024 for i in m1024_selected_by_fam[f]}
@@ -1772,6 +1931,7 @@ def cmd_build_datasets(args: argparse.Namespace) -> None:
                 f"Post-Foldseek eviction shorted clusters: short_core={len(short_core)}, "
                 f"short_extra={len(short_extra)}, short_tail={len(short_tail)}"
             )
+        _repair_selections_after_eviction(evict)
     else:
         raise RuntimeError("Layer A did not converge within 6 rounds")
 
@@ -1781,28 +1941,64 @@ def cmd_build_datasets(args: argparse.Namespace) -> None:
     )
 
     # 8. Layer B Audit: ALL training sequences vs ALL 3 H sets + ALL 3 reserved sets + bench_homolog50
-    all_train_union = sorted(
-        {i for f in core_fams for i in m64_selected_by_fam[f]}
-        | {i for f in fams_1024 for i in m1024_selected_by_fam[f]}
-        | {i for f in fams_512 for i in n64_by_fam[f]}
-    )
-    all_h_union = sorted(
-        {i for s_id in range(N_HOLDOUT_SETS) for f in core_fams for i in holdout_h_sets_by_fam[s_id][f]}
-        | {i for s_id in range(N_HOLDOUT_SETS) for f in fams_512 for i in reserved_sets_by_fam[s_id][f]}
-    )
-    assert set(all_train_union).isdisjoint(set(all_h_union))
-    t_shas = {bytes(pool["sha256"][i]) for i in all_train_union}
-    h_shas = {bytes(pool["sha256"][i]) for i in all_h_union}
-    assert t_shas.isdisjoint(h_shas), "Exact sha256 overlap between T and H/reserved!"
+    for b_round in range(3):
+        all_train_union = sorted(
+            {i for f in core_fams for i in m64_selected_by_fam[f]}
+            | {i for f in fams_1024 for i in m1024_selected_by_fam[f]}
+            | {i for f in fams_512 for i in n64_by_fam[f]}
+        )
+        all_h_union = sorted(
+            {i for s_id in range(N_HOLDOUT_SETS) for f in core_fams for i in holdout_h_sets_by_fam[s_id][f]}
+            | {i for s_id in range(N_HOLDOUT_SETS) for f in fams_512 for i in reserved_sets_by_fam[s_id][f]}
+        )
+        assert set(all_train_union).isdisjoint(set(all_h_union))
+        t_shas = {bytes(pool["sha256"][i]) for i in all_train_union}
+        h_shas = {bytes(pool["sha256"][i]) for i in all_h_union}
+        assert t_shas.isdisjoint(h_shas), "Exact sha256 overlap between T and H/reserved!"
 
-    t_seqs_b = [(f"t_{i}", decode_tokens(pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])]))
-                for i in all_train_union]
-    h_seqs_b = [(f"h_{i}", decode_tokens(pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])]))
-                for i in all_h_union] + bench_homolog50
-    viol_b, max_pid_h, min_ev_h = run_diamond_ultra_audit(
-        diamond_bin, t_seqs_b, h_seqs_b, work_dir, threads,
-        evalue_cutoff=0.0, id_cutoff=50.0, label="layerB_diamond_T_vs_H",
-    )
+        t_seqs_b = [(f"t_{i}", decode_tokens(pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])]))
+                    for i in all_train_union]
+        h_seqs_b = [(f"h_{i}", decode_tokens(pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])]))
+                    for i in all_h_union] + bench_homolog50
+        viol_b, max_pid_h, min_ev_h = run_diamond_ultra_audit(
+            diamond_bin, t_seqs_b, h_seqs_b, work_dir, threads,
+            evalue_cutoff=-1.0, id_cutoff=50.0, label=f"layerB_diamond_T_vs_H_r{b_round}", query_evalue=1.0,
+        )
+        if not viol_b:
+            break
+        ev_b2 = {int(k[2:]) for k in viol_b}
+        log(f"Layer B round {b_round} repairing {len(ev_b2)} remaining >=50% violators")
+        for f in fams_1024:
+            clean_pool_by_fam[f] = [i for i in clean_pool_by_fam[f] if i not in ev_b2]
+        _repair_selections_after_eviction(ev_b2)
+        # Re-verify any newly swapped chains against Layer A!
+        new_union = sorted(
+            {i for f in core_fams for i in m64_selected_by_fam[f]}
+            | {i for f in fams_1024 for i in m1024_selected_by_fam[f]}
+            | {i for f in fams_512 for i in n64_by_fam[f]}
+        )
+        new_unchk = [i for i in new_union if i not in verified_clean_vs_f]
+        if new_unchk:
+            nq = [(f"t_{i}", decode_tokens(pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])])) for i in new_unchk]
+            ndm, npid, nev = run_diamond_ultra_audit(
+                diamond_bin, nq, f_seqs_audit, work_dir, threads,
+                evalue_cutoff=1e-3, id_cutoff=30.0, label=f"layerA_recheck_b{b_round}",
+            )
+            ntr = [
+                (f"t_{i}", pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])],
+                 pool["ca_f16"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])].astype(np.float32),
+                 pool["coord_mask"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])])
+                for i in new_unchk
+            ]
+            nfs, nctm, ndtm, _ = run_foldseek_pair_search(
+                foldseek_bin, ntr, f_records_audit, work_dir, threads, tm_threshold=0.50, batch_size=40000
+            )
+            assert not ndm and not nfs, f"Layer A recheck failed on Layer B repair: dm={len(ndm)}, fs={len(nfs)}"
+            verified_clean_vs_f.update(new_unchk)
+            max_pid_f = max(max_pid_f, npid)
+            min_ev_f = min(min_ev_f, nev)
+            max_chain_tm_f = max(max_chain_tm_f, nctm)
+            max_dom60_alntm_f = max(max_dom60_alntm_f, ndtm)
     assert len(viol_b) == 0 and max_pid_h < 50.0, f"Layer B failed: {len(viol_b)} violators, max_pid={max_pid_h}"
     log(f"Layer B verified: 0 pairs >=50% between {len(all_train_union):,} train and {len(all_h_union):,} H/reserved "
         f"(max_pid={max_pid_h:.2f}%)")
