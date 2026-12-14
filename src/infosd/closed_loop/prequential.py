@@ -159,6 +159,8 @@ class PrequentialConfig:
     micro_batch_seqs: int = 64
     eval_batch_size: int = 64
     delta_cal_limit: float = DELTA_CAL_GUARDRAIL
+    delta_cal_hard_cap: float = 0.35
+    cal_overfit_tol: float = 0.015
     reserved_fraction: float = 0.10
     max_reserved_sequences: int = 2048
     seed: int = 20261213
@@ -168,7 +170,7 @@ class PrequentialConfig:
     rung_epochs: int = 300
     rung_min_steps: int = 800
     rung_max_steps: int = 60_000
-    rung_eval_every: int = 50
+    rung_eval_every: int = 200
     # Disjoint 7-pass params
     n_chunks: int = 16
     min_first_chunk_tokens: int = 4_096
@@ -178,9 +180,9 @@ class PrequentialConfig:
     chunk_max_steps: int = 10_000
     final_replay_epochs: int = 240
     final_replay_max_steps: int = 50_000
-    chunk_eval_every: int = 100
+    chunk_eval_every: int = 200
     chunk_plateau_tol: float = 0.0004
-    cooldown_fraction: float = 0.30
+    cooldown_fraction: float = 0.50
     plateau_consecutive: int = 3
     n_bootstrap: int = 200
 
@@ -362,14 +364,14 @@ def _train_steps_on_subset(
     warmup_steps: int = 20,
     res_corpora: Sequence[ClosedLoopCorpus] | None = None,
     donor_res_list: Sequence[np.ndarray | None] | None = None,
-    eval_every: int = 100,
+    eval_every: int = 200,
     plateau_tol: float = 0.0004,
     min_steps: int = 0,
     track_best_cal: bool = False,
-    cooldown_fraction: float = 0.30,
+    cooldown_fraction: float = 0.50,
     plateau_consecutive: int = 3,
 ) -> dict[str, Any]:
-    """Train on ``subset_indices`` with DDP, 30% cosine cooldown, 4-epoch plateau guard, and calibrated best tracking."""
+    """Train on ``subset_indices`` with DDP, 50% cosine cooldown, 4-epoch plateau guard, and calibrated best tracking."""
     canon = canonicalize_objective(cfg.objective)
     _, struct_mode, _ = _resolve_mode_3d(cfg.mode_3d)
     eff_adamw_lr, eff_muon_lr = _resolve_prequential_lrs(cfg)
@@ -424,7 +426,8 @@ def _train_steps_on_subset(
     )
 
     end_step = n_steps_i
-    cd_frac = max(0.0, min(0.5, float(cooldown_fraction)))
+    cd_frac = max(0.0, min(0.8, float(cooldown_fraction)))
+    eff_dcal_cap = max(float(cfg.delta_cal_limit), float(cfg.delta_cal_hard_cap))
     active_cd_start: int | None = (
         max(int(warmup_steps) + 1, int(round((1.0 - cd_frac) * float(n_steps_i))))
         if (cd_frac > 0.0 and n_steps_i >= 20)
@@ -538,7 +541,7 @@ def _train_steps_on_subset(
             l_cal = float(ev["L_cal"])
             tau_star = float(ev["tau_star"])
 
-            if track_best_cal and d_cal <= cfg.delta_cal_limit and l_cal < best_cal_loss:
+            if track_best_cal and d_cal <= eff_dcal_cap and l_cal < best_cal_loss:
                 best_loss = l_res
                 best_cal_loss = l_cal
                 best_delta_cal = d_cal
@@ -549,8 +552,17 @@ def _train_steps_on_subset(
                 best_per_seq = ev.get("per_sequence_bits_per_res_list")
                 best_state = {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()}
 
-            if step >= max(1, warmup_steps) and d_cal > cfg.delta_cal_limit:
-                break
+            if step >= max(1, warmup_steps):
+                if track_best_cal:
+                    cal_overfit = (
+                        best_cal_loss < float("inf")
+                        and (l_cal - best_cal_loss) > float(cfg.cal_overfit_tol)
+                        and d_cal > float(cfg.delta_cal_limit)
+                    )
+                    if d_cal > eff_dcal_cap or cal_overfit:
+                        break
+                elif d_cal > cfg.delta_cal_limit:
+                    break
             score_cur = l_cal if track_best_cal else l_res
             if step >= min_steps and not in_plateau_cooldown and (active_cd_start is None or step < active_cd_start):
                 if last_plateau_check_step is None:
@@ -688,7 +700,7 @@ def run_block_step_ladder(
     n_f_sets = len(f_sets) if f_sets is not None else 0
     lf_cal_points_per_set: list[list[float]] = [[H_0] for _ in range(n_f_sets)]
     dh_cl_points_per_set: list[list[float]] = [[0.0] for _ in range(min(n_f_sets, n_res_sets))]
-    use_cal_primary = float(cfg.delta_cal_limit) > (DELTA_CAL_GUARDRAIL + 1e-9)
+    use_cal_primary = True
     eff_ev_bs = min(int(cfg.eval_batch_size), default_micro_batch_seqs(cfg.n_layers))
 
     _, init_wrapped = _make_probe_model(cfg, dev)
@@ -737,7 +749,8 @@ def run_block_step_ladder(
                 int(math.ceil(float(u_actual * cfg.rung_epochs) / float(max(1, eff_rung_batch)))),
             ),
         )
-        eff_eval_every = max(int(cfg.rung_eval_every), min(1000, steps_est // 20))
+        min_rung_ev = min(10, max(1, int(cfg.rung_eval_every)))
+        eff_eval_every = max(min_rung_ev, min(int(cfg.rung_eval_every), max(min_rung_ev, steps_est // 20)))
         raw_model, wrapped = _make_probe_model(cfg, dev)
         opt = build_closed_loop_optimizer(
             wrapped,
@@ -1125,6 +1138,7 @@ def run_disjoint_mask_7pass(
         prefix_idx = np.arange(0, int(edges[k + 1]), dtype=np.int64)
         eff_batch = min(base_batch_tokens, max(256, cum_tokens // 4 if cum_tokens >= 1024 else cum_tokens))
         is_final_chunk = k == (len(chunks) - 1)
+        min_ck_ev = min(10, max(1, int(cfg.chunk_eval_every)))
         if is_final_chunk:
             target_steps = max(
                 int(cfg.chunk_min_steps),
@@ -1133,14 +1147,14 @@ def run_disjoint_mask_7pass(
                     int(math.ceil(float(cum_tokens * cfg.final_replay_epochs) / float(max(1, eff_batch)))),
                 ),
             )
-            eff_eval = max(1, min(max(int(cfg.chunk_eval_every), min(500, target_steps // 40)), max(1, target_steps // 8)))
+            eff_eval = max(min_ck_ev, min(int(cfg.chunk_eval_every), max(min_ck_ev, target_steps // 20)))
         else:
             replay_toks = max(c_toks * int(cfg.chunk_new_epochs), cum_tokens * int(cfg.chunk_prefix_epochs))
             target_steps = max(
                 int(cfg.chunk_min_steps),
                 min(int(cfg.chunk_max_steps), int(math.ceil(float(replay_toks) / float(max(1, eff_batch))))),
             )
-            eff_eval = max(1, min(max(int(cfg.chunk_eval_every), min(500, target_steps // 20)), max(1, target_steps // 4)))
+            eff_eval = max(min_ck_ev, min(int(cfg.chunk_eval_every), max(min_ck_ev, target_steps // 20)))
         eff_min = min(max(10, target_steps // 4), max(1, target_steps - eff_eval))
 
         pre_replay_state = {key: val.detach().cpu().clone() for key, val in raw_model.state_dict().items()}

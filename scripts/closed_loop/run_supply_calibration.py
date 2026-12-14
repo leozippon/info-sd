@@ -34,6 +34,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-epochs-before-plateau", type=int, default=40)
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--seed", type=int, default=20261213)
+    parser.add_argument("--checkpoint-path", type=Path, default=None)
     parser.add_argument("--output-json", type=Path, required=True)
     args = parser.parse_args(argv)
 
@@ -56,6 +57,7 @@ def main(argv: list[str] | None = None) -> int:
             min_epochs_before_plateau=args.min_epochs_before_plateau,
             use_compile=args.compile,
             seed=args.seed,
+            checkpoint_path=args.checkpoint_path,
         )
         def _on_progress(rec: dict) -> None:
             print(
@@ -67,6 +69,9 @@ def main(argv: list[str] | None = None) -> int:
         res = run_supply_calibration(cfg, device=dev, progress_callback=_on_progress)
         if rank == 0:
             write_json_with_sha256(args.output_json, sanitize_json(res))
+            if args.checkpoint_path is not None:
+                args.checkpoint_path.unlink(missing_ok=True)
+                args.checkpoint_path.with_name(args.checkpoint_path.name + ".tmp").unlink(missing_ok=True)
     finally:
         if is_dist:
             dist.destroy_process_group()

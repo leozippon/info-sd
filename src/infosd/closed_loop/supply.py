@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +79,8 @@ class SupplyCalibrationConfig:
     use_compile: bool = False
     eval_max_seqs: int = 2048
     seed: int = 20261213
+    checkpoint_path: str | Path | None = None
+    checkpoint_every_epochs: int = 500
 
 
 def generate_unsaturated_random_pool(
@@ -264,6 +267,7 @@ def run_supply_calibration(
         eval_milestones.add(mandatory_cd_start)
 
     trajectory: list[dict[str, Any]] = []
+    best_loss: float = float("inf")
     e_mem_0p02: int | None = None
     e_mem_0p05: int | None = None
     prev_check_c: float | None = None
@@ -271,9 +275,98 @@ def run_supply_calibration(
     cooldown_start_epoch: int | None = None
     cooldown_end_epoch: int | None = None
     global_step = 0
+    epoch = 0
+
+    def _unwrap_model(m: nn.Module) -> nn.Module:
+        cur = m.module if hasattr(m, "module") else m
+        if hasattr(cur, "_orig_mod"):
+            cur = cur._orig_mod
+        return cur
+
+    ckpt_path = Path(cfg.checkpoint_path) if cfg.checkpoint_path is not None else None
+
+    def _save_resume_checkpoint(ep: int) -> None:
+        if ckpt_path is None or rank != 0:
+            return
+        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        mc_cur = extract_budget_matched_c(trajectory, steps_per_epoch=steps_per_ep, converged_plateau=False)
+        state = {
+            "meta": {
+                "n_layers": int(cfg.n_layers),
+                "objective": canon,
+                "optimizer": str(cfg.optimizer),
+                "seed": int(cfg.seed),
+                "steps_per_epoch": int(steps_per_ep),
+            },
+            "epoch": int(ep),
+            "global_step": int(global_step),
+            "model": {k: v.detach().cpu() for k, v in _unwrap_model(model).state_dict().items()},
+            "optimizer": opt.state_dict(),
+            "best_loss": float(best_loss),
+            "plateau_count": int(consecutive_low_gain),
+            "prev_check_c": prev_check_c,
+            "e_mem_0p02": e_mem_0p02,
+            "e_mem_0p05": e_mem_0p05,
+            "cooldown_start_epoch": cooldown_start_epoch,
+            "cooldown_end_epoch": cooldown_end_epoch,
+            "history": list(trajectory),
+            "c_eff_150ep": mc_cur["c_eff_150ep"],
+        }
+        tmp_path = ckpt_path.with_name(ckpt_path.name + ".tmp")
+        torch.save(state, tmp_path)
+        os.replace(tmp_path, ckpt_path)
+
+    # Seamless Spot-preemption resume if checkpoint_path exists
+    has_ckpt = ckpt_path is not None and ckpt_path.is_file()
+    if is_dist:
+        flag_box = [has_ckpt]
+        dist.broadcast_object_list(flag_box, src=0)
+        has_ckpt = bool(flag_box[0])
+    if has_ckpt and ckpt_path is not None:
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        meta = ckpt.get("meta") or {}
+        if meta and (
+            meta.get("n_layers") != int(cfg.n_layers)
+            or meta.get("objective") != canon
+            or meta.get("optimizer") != str(cfg.optimizer)
+            or meta.get("seed") != int(cfg.seed)
+        ):
+            raise ValueError(
+                f"Supply resume checkpoint {ckpt_path} metadata {meta} does not match config "
+                f"(n_layers={cfg.n_layers}, objective={canon}, optimizer={cfg.optimizer}, seed={cfg.seed})"
+            )
+        raw_m = _unwrap_model(model)
+        raw_m.load_state_dict(ckpt["model"])
+        if is_dist:
+            for p in raw_m.parameters():
+                dist.broadcast(p.data, src=0)
+            for b in raw_m.buffers():
+                dist.broadcast(b.data, src=0)
+        opt.load_state_dict(ckpt["optimizer"])
+        for st in opt.state.values():
+            if isinstance(st, dict):
+                for k_st, v_st in list(st.items()):
+                    if isinstance(v_st, torch.Tensor):
+                        st[k_st] = v_st.to(device=dev)
+        epoch = int(ckpt["epoch"])
+        global_step = int(ckpt.get("global_step", epoch * steps_per_ep))
+        best_loss = float(ckpt.get("best_loss", float("inf")))
+        consecutive_low_gain = int(ckpt.get("plateau_count", 0))
+        prev_check_c = ckpt.get("prev_check_c")
+        e_mem_0p02 = ckpt.get("e_mem_0p02")
+        e_mem_0p05 = ckpt.get("e_mem_0p05")
+        cooldown_start_epoch = ckpt.get("cooldown_start_epoch")
+        cooldown_end_epoch = ckpt.get("cooldown_end_epoch")
+        trajectory = list(ckpt.get("history") or [])
+        if rank == 0:
+            print(
+                f"[supply:{canon}:L{cfg.n_layers}] resumed from {ckpt_path} at epoch={epoch} "
+                f"(global_step={global_step}, history={len(trajectory)}, plateau_count={consecutive_low_gain})",
+                flush=True,
+            )
 
     def _eval_and_record(ep: int, phase: str) -> float:
-        nonlocal e_mem_0p02, e_mem_0p05
+        nonlocal best_loss, e_mem_0p02, e_mem_0p05
         ev = evaluate_holdout_sets_nll(
             model,
             eval_sets,
@@ -285,6 +378,8 @@ def run_supply_calibration(
             eval_seed=cfg.seed + 999,
         )
         l_t = float(ev["loss_bits_per_res"])
+        if l_t < best_loss:
+            best_loss = l_t
         l_t_per_set = list(ev["loss_bits_per_res_per_set"])
         c_val = float(d_tokens) * max(0.0, H_0 - l_t) / float(p_total)
         c_per_set = [float(d_tokens) * max(0.0, H_0 - lv) / float(p_total) for lv in l_t_per_set]
@@ -311,9 +406,9 @@ def run_supply_calibration(
             progress_callback(rec)
         return c_val
 
-    _eval_and_record(0, "init")
+    if not trajectory:
+        _eval_and_record(0, "init")
 
-    epoch = 0
     while epoch < (cooldown_end_epoch if cooldown_end_epoch is not None else eff_max_epochs):
         epoch += 1
         model.train()
@@ -393,6 +488,13 @@ def run_supply_calibration(
                 cooldown_epochs = max(5, eff_max_epochs - epoch)
                 cooldown_end_epoch = epoch + cooldown_epochs
             prev_check_c = c_cur
+            _save_resume_checkpoint(epoch)
+        elif (
+            ckpt_path is not None
+            and int(cfg.checkpoint_every_epochs) > 0
+            and epoch % int(cfg.checkpoint_every_epochs) == 0
+        ):
+            _save_resume_checkpoint(epoch)
 
     if not trajectory or trajectory[-1]["epoch"] != epoch:
         _eval_and_record(epoch, "final")

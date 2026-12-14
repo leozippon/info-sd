@@ -290,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lr-table", type=Path, default=None)
     parser.add_argument("--lr-mult", type=float, default=1.0)
     parser.add_argument("--weight-decay", type=float, default=0.0)
-    parser.add_argument("--cooldown-fraction", type=float, default=0.30)
+    parser.add_argument("--cooldown-fraction", type=float, default=0.50)
     parser.add_argument("--plateau-consecutive", type=int, default=3)
     parser.add_argument("--batch-tokens", type=int, default=None)
     parser.add_argument("--micro-batch-seqs", type=int, default=64)
@@ -300,11 +300,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rung-epochs", type=int, default=300)
     parser.add_argument("--rung-min-steps", type=int, default=800)
     parser.add_argument("--rung-max-steps", type=int, default=60000)
+    parser.add_argument("--rung-eval-every", type=int, default=200)
     parser.add_argument("--chunk-new-epochs", type=int, default=80)
     parser.add_argument("--chunk-prefix-epochs", type=int, default=40)
     parser.add_argument("--chunk-min-steps", type=int, default=400)
     parser.add_argument("--chunk-max-steps", type=int, default=10000)
-    parser.add_argument("--chunk-eval-every", type=int, default=100)
+    parser.add_argument("--chunk-eval-every", type=int, default=200)
     parser.add_argument("--final-replay-epochs", type=int, default=240)
     parser.add_argument("--final-replay-max-steps", type=int, default=50000)
     parser.add_argument(
@@ -315,6 +316,8 @@ def main(argv: list[str] | None = None) -> int:
         default=0.0004,
     )
     parser.add_argument("--delta-cal-limit", type=float, default=0.05)
+    parser.add_argument("--delta-cal-hard-cap", type=float, default=0.35)
+    parser.add_argument("--cal-overfit-tol", type=float, default=0.015)
     parser.add_argument("--seed", type=int, default=20261213)
     parser.add_argument("--sweep-m", type=int, nargs="*", default=None)
     parser.add_argument("--m-values", type=int, nargs="+", default=list(DEFAULT_M_VALUES))
@@ -357,11 +360,14 @@ def main(argv: list[str] | None = None) -> int:
             micro_batch_seqs=args.micro_batch_seqs,
             eval_batch_size=args.eval_batch_size,
             delta_cal_limit=args.delta_cal_limit,
+            delta_cal_hard_cap=args.delta_cal_hard_cap,
+            cal_overfit_tol=args.cal_overfit_tol,
             n_chunks=args.n_chunks,
             n_rungs=args.n_rungs,
             rung_epochs=args.rung_epochs,
             rung_min_steps=args.rung_min_steps,
             rung_max_steps=args.rung_max_steps,
+            rung_eval_every=args.rung_eval_every,
             chunk_new_epochs=args.chunk_new_epochs,
             chunk_prefix_epochs=args.chunk_prefix_epochs,
             chunk_min_steps=args.chunk_min_steps,

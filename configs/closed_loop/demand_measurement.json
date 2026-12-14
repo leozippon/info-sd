@@ -22,8 +22,10 @@
     "precision": "bf16",
     "optimizer": "muon",
     "weight_decay": 0.0,
-    "cooldown_fraction": 0.30,
-    "delta_cal_limit": 0.05
+    "cooldown_fraction": 0.50,
+    "delta_cal_limit": 0.05,
+    "delta_cal_hard_cap": 0.35,
+    "cal_overfit_tol": 0.015
   },
   "inter_cluster_power_law": {
     "estimator": "disjoint_mask_7pass",

@@ -642,6 +642,8 @@ def test_calibrated_temperature_eval_and_prequential_large_probe_overrides(tmp_p
         assert res_obj["K_cluster"] >= res_obj["K_cluster_res001"] >= 0.0
         assert res_obj["K_reuse_decomposed"] == pytest.approx(res_obj["K_global"] + res_obj["K_cluster"])
         assert res_obj["K_reuse_decomposed_res001"] == pytest.approx(res_obj["K_global_res001"] + res_obj["K_cluster_res001"])
+    assert rb["L_D"] == pytest.approx(rb["L_D_cal"])
+    assert rb["K_reuse"] == pytest.approx(rb["K_reuse_cal"])
     assert "K_reuse_cal" in rb and "L_D_cal" in rb
 
     # Verify fit_separated_cluster_power_law exact recovery of A * M^alpha
@@ -730,9 +732,13 @@ def test_small_subset_step0_cal_anchor_and_recommend_probe_layers() -> None:
     assert PrequentialConfig().final_replay_epochs == 240
     assert PrequentialConfig().final_replay_max_steps == 50_000
     assert PrequentialConfig().chunk_plateau_tol == pytest.approx(0.0004)
-    assert PrequentialConfig().cooldown_fraction == pytest.approx(0.30)
+    assert PrequentialConfig().cooldown_fraction == pytest.approx(0.50)
     assert PrequentialConfig().plateau_consecutive == 3
+    assert PrequentialConfig().rung_eval_every == 200
+    assert PrequentialConfig().chunk_eval_every == 200
     assert PrequentialConfig().delta_cal_limit == pytest.approx(0.05)
+    assert PrequentialConfig().delta_cal_hard_cap == pytest.approx(0.35)
+    assert PrequentialConfig().cal_overfit_tol == pytest.approx(0.015)
 
     rng = np.random.Generator(np.random.PCG64(123))
     seqs = [rng.integers(0, VOCAB_AA, size=32, dtype=np.uint8) for _ in range(16)]
@@ -741,7 +747,7 @@ def test_small_subset_step0_cal_anchor_and_recommend_probe_layers() -> None:
         [rng.integers(0, VOCAB_AA, size=32, dtype=np.uint8) for _ in range(8)],
         cluster_ids=[f"c_{i % 2}" for i in range(8)],
     )
-    # Deliberately huge LR so step >= 1 overfits & explodes delta_cal > 0.05 immediately
+    # Deliberately huge LR so step >= 1 overfits & explodes delta_cal > hard cap immediately
     cfg = PrequentialConfig(
         n_layers=1,
         objective="mlm_15",
@@ -749,6 +755,7 @@ def test_small_subset_step0_cal_anchor_and_recommend_probe_layers() -> None:
         peak_lr=5.0,
         muon_lr=5.0,
         delta_cal_limit=0.05,
+        delta_cal_hard_cap=0.05,
         seed=7,
     )
     dev = torch.device("cpu")
@@ -901,8 +908,11 @@ def test_precision_upgrade_plateau_guard_intra_extended_direct_sat_and_syn_compa
             "--n-layers", "1",
             "--precision", "fp32",
             "--weight-decay", "0.0",
-            "--cooldown-fraction", "0.35",
+            "--cooldown-fraction", "0.50",
             "--plateau-tol", "0.0004",
+            "--delta-cal-hard-cap", "0.35",
+            "--cal-overfit-tol", "0.015",
+            "--rung-eval-every", "200",
             "--lr-mult", "0.85",
             "--n-chunks", "2",
             "--chunk-new-epochs", "2",

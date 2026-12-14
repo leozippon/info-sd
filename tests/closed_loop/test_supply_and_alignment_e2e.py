@@ -372,3 +372,53 @@ def test_ddp_uneven_eval_batches_no_deadlock() -> None:
         s.bind(("127.0.0.1", 0))
         port = int(s.getsockname()[1])
     mp.spawn(_ddp_uneven_worker, args=(2, port), nprocs=2, join=True)
+
+
+def test_supply_calibration_spot_resume_checkpoint_and_cleanup(tmp_path: Path) -> None:
+    """Verify atomic supply checkpoint resume reproduces uninterrupted trajectory and CLI cleans up .pt."""
+    from scripts.closed_loop.run_supply_calibration import main as supply_cli_main
+
+    ckpt = tmp_path / "supply_resume.pt"
+    base_kwargs = dict(
+        n_layers=1,
+        objective="ar",
+        optimizer="muon",
+        precision="fp32",
+        seq_len=32,
+        steps_per_epoch=2,
+        eval_max_seqs=12,
+        seed=20261213,
+    )
+    # Uninterrupted 8-epoch reference
+    ref = run_supply_calibration(SupplyCalibrationConfig(**base_kwargs, max_epochs=8), device="cpu")
+
+    # Interrupted at epoch 4 (writes atomic checkpoint), then resumed to epoch 8
+    part1 = run_supply_calibration(
+        SupplyCalibrationConfig(**base_kwargs, max_epochs=4, checkpoint_path=ckpt), device="cpu"
+    )
+    assert ckpt.is_file()
+    assert part1["trajectory"][-1]["epoch"] == 4
+
+    resumed = run_supply_calibration(
+        SupplyCalibrationConfig(**base_kwargs, max_epochs=8, checkpoint_path=ckpt), device="cpu"
+    )
+    assert resumed["L_T"] == pytest.approx(ref["L_T"], abs=1e-5)
+    assert resumed["c_inf"] == pytest.approx(ref["c_inf"], abs=1e-5)
+    assert [r["epoch"] for r in resumed["trajectory"]] == [r["epoch"] for r in ref["trajectory"]]
+
+    # CLI deletes checkpoint_path once final JSON receipt is written
+    out_json = tmp_path / "supply_out.json"
+    cli_ckpt = tmp_path / "cli_resume.pt"
+    rc = supply_cli_main(
+        [
+            "--n-layers", "1",
+            "--objective", "ar",
+            "--precision", "fp32",
+            "--steps-per-epoch", "2",
+            "--max-epochs", "4",
+            "--checkpoint-path", str(cli_ckpt),
+            "--output-json", str(out_json),
+        ]
+    )
+    assert rc == 0 and out_json.is_file()
+    assert not cli_ckpt.exists()
