@@ -31,6 +31,7 @@ from src.infosd.closed_loop.demand_fit import (
 )
 from src.infosd.closed_loop.prequential import (
     PrequentialConfig,
+    recommend_probe_layers,
     run_block_step_ladder,
     run_disjoint_mask_7pass,
     run_single_pass_online,
@@ -224,11 +225,17 @@ def _run_estimator(
     *,
     reserved_corpus: ClosedLoopCorpus | Sequence[ClosedLoopCorpus] | None = None,
     f_holdout_corpus: ClosedLoopCorpus | Sequence[ClosedLoopCorpus] | None = None,
+    auto_tier_layers: bool = False,
 ) -> dict[str, Any]:
+    eff_cfg = (
+        PrequentialConfig(**{**cfg.__dict__, "n_layers": recommend_probe_layers(corpus.total_tokens)})
+        if auto_tier_layers
+        else cfg
+    )
     if estimator == "block_step_ladder":
         return run_block_step_ladder(
             corpus,
-            cfg,
+            eff_cfg,
             reserved_corpus=reserved_corpus,
             f_holdout_corpus=f_holdout_corpus,
             device=dev,
@@ -236,14 +243,14 @@ def _run_estimator(
     if estimator == "disjoint_mask_7pass":
         return run_disjoint_mask_7pass(
             corpus,
-            cfg,
+            eff_cfg,
             reserved_corpus=reserved_corpus,
             f_holdout_corpus=f_holdout_corpus,
             device=dev,
         )
     if estimator == "single_pass_online":
         return run_single_pass_online(
-            corpus, cfg, reserved_corpus=reserved_corpus, device=dev
+            corpus, eff_cfg, reserved_corpus=reserved_corpus, device=dev
         )
     raise ValueError(f"Unknown estimator {estimator!r}")
 
@@ -275,6 +282,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-synthetic-3di-fallback", action="store_true")
     parser.add_argument("--objective", default="mlm_15")
     parser.add_argument("--n-layers", type=int, default=13)
+    parser.add_argument("--auto-tier-layers", action="store_true")
     parser.add_argument("--precision", default="bf16")
     parser.add_argument("--optimizer", default="muon")
     parser.add_argument("--peak-lr", type=float, default=None)
@@ -293,8 +301,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--chunk-prefix-epochs", type=int, default=16)
     parser.add_argument("--chunk-min-steps", type=int, default=120)
     parser.add_argument("--chunk-max-steps", type=int, default=2000)
-    parser.add_argument("--final-replay-epochs", type=int, default=64)
-    parser.add_argument("--final-replay-max-steps", type=int, default=8000)
+    parser.add_argument("--chunk-eval-every", type=int, default=100)
+    parser.add_argument("--final-replay-epochs", type=int, default=180)
+    parser.add_argument("--final-replay-max-steps", type=int, default=20000)
     parser.add_argument("--chunk-plateau-tol", type=float, default=0.002)
     parser.add_argument("--delta-cal-limit", type=float, default=0.05)
     parser.add_argument("--seed", type=int, default=20261213)
@@ -347,6 +356,7 @@ def main(argv: list[str] | None = None) -> int:
             chunk_prefix_epochs=args.chunk_prefix_epochs,
             chunk_min_steps=args.chunk_min_steps,
             chunk_max_steps=args.chunk_max_steps,
+            chunk_eval_every=args.chunk_eval_every,
             final_replay_epochs=args.final_replay_epochs,
             final_replay_max_steps=args.final_replay_max_steps,
             chunk_plateau_tol=args.chunk_plateau_tol,
@@ -376,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
                     dev,
                     reserved_corpus=default_res,
                     f_holdout_corpus=default_f,
+                    auto_tier_layers=bool(args.auto_tier_layers),
                 )
 
             k_seq = float(mode_results["seq_only"]["K_reuse"]) if "seq_only" in mode_results else 0.0
@@ -442,7 +453,13 @@ def main(argv: list[str] | None = None) -> int:
                         seed=args.seed + 1000 + int(m_val),
                     )
                 r = _run_estimator(
-                    sub, base_cfg, args.estimator, dev, reserved_corpus=res_c, f_holdout_corpus=f_c
+                    sub,
+                    base_cfg,
+                    args.estimator,
+                    dev,
+                    reserved_corpus=res_c,
+                    f_holdout_corpus=f_c,
+                    auto_tier_layers=bool(args.auto_tier_layers),
                 )
                 r["M_clusters"] = int(m_val)
                 r["n_per_cluster"] = int(args.fixed_n_per_cluster)
@@ -522,7 +539,13 @@ def main(argv: list[str] | None = None) -> int:
                         seed=args.seed + 2000 + int(n_val),
                     )
                 r = _run_estimator(
-                    sub, base_cfg, args.estimator, dev, reserved_corpus=res_c, f_holdout_corpus=f_c
+                    sub,
+                    base_cfg,
+                    args.estimator,
+                    dev,
+                    reserved_corpus=res_c,
+                    f_holdout_corpus=f_c,
+                    auto_tier_layers=bool(args.auto_tier_layers),
                 )
                 r["M_clusters"] = int(args.fixed_m)
                 r["n_per_cluster"] = int(n_val)
@@ -564,6 +587,7 @@ def main(argv: list[str] | None = None) -> int:
                 dev,
                 reserved_corpus=default_res,
                 f_holdout_corpus=default_f,
+                auto_tier_layers=bool(args.auto_tier_layers),
             )
             payload = {**meta, **res}
 

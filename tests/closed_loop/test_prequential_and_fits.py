@@ -701,3 +701,63 @@ def test_calibrated_temperature_eval_and_prequential_large_probe_overrides(tmp_p
     doc = json.loads(out_json.read_text(encoding="utf-8"))
     assert "tau_star_final" in doc and "K_reuse" in doc
 
+
+def test_small_subset_step0_cal_anchor_and_recommend_probe_layers() -> None:
+    """Verify step=0 calibrated anchor prevents best_state=None / delta_cal > limit on tiny subsets."""
+    from src.infosd.closed_loop.prequential import (
+        PrequentialConfig,
+        _make_probe_model,
+        _train_steps_on_subset,
+        build_closed_loop_optimizer,
+        recommend_probe_layers,
+    )
+
+    assert recommend_probe_layers(400_000) == 8
+    assert recommend_probe_layers(1_570_000) == 10
+    assert recommend_probe_layers(3_150_000) == 13
+    assert recommend_probe_layers(6_290_000) == 16
+    assert PrequentialConfig().final_replay_epochs == 180
+    assert PrequentialConfig().final_replay_max_steps == 20_000
+    assert PrequentialConfig().delta_cal_limit == pytest.approx(0.05)
+
+    rng = np.random.Generator(np.random.PCG64(123))
+    seqs = [rng.integers(0, VOCAB_AA, size=32, dtype=np.uint8) for _ in range(16)]
+    corp = ClosedLoopCorpus.from_sequences(seqs, cluster_ids=[f"c_{i % 2}" for i in range(16)])
+    res_corp = ClosedLoopCorpus.from_sequences(
+        [rng.integers(0, VOCAB_AA, size=32, dtype=np.uint8) for _ in range(8)],
+        cluster_ids=[f"c_{i % 2}" for i in range(8)],
+    )
+    # Deliberately huge LR so step >= 1 overfits & explodes delta_cal > 0.05 immediately
+    cfg = PrequentialConfig(
+        n_layers=1,
+        objective="mlm_15",
+        precision="fp32",
+        peak_lr=5.0,
+        muon_lr=5.0,
+        delta_cal_limit=0.05,
+        seed=7,
+    )
+    dev = torch.device("cpu")
+    raw_model, wrapped = _make_probe_model(cfg, dev)
+    opt = build_closed_loop_optimizer(wrapped, optimizer_name="muon", peak_lr=5.0, muon_lr=5.0, weight_decay=0.0, device=dev)
+    tr = _train_steps_on_subset(
+        wrapped,
+        opt,
+        corp,
+        np.arange(corp.n_sequences, dtype=np.int64),
+        n_steps=6,
+        batch_tokens=65536,
+        cfg=cfg,
+        device=dev,
+        donor_3d=None,
+        warmup_steps=1,
+        res_corpora=[res_corp],
+        eval_every=2,
+        min_steps=2,
+        track_best_cal=True,
+    )
+    assert tr["best_state"] is not None
+    assert tr["best_delta_cal"] <= cfg.delta_cal_limit
+    assert tr["best_per_seq"] is not None
+
+

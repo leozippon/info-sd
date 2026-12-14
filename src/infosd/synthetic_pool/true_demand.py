@@ -1187,10 +1187,10 @@ def compute_synthetic_true_demand(
         mask_mi_k: np.ndarray = site_ev["mask_mi_knots"]
         mask_sl_k: np.ndarray = site_ev["mask_slope_knots"]
 
-        def _ideal_excess_at_u(u_toks: float) -> tuple[float, float]:
-            """Return (Delta_L_F_ideal(u), Delta_L_cluster_ideal(u)) in bits/res at prefix u_toks."""
+        def _ideal_excess_at_u(u_toks: float) -> tuple[float, float, float]:
+            """Return (Delta_L_F_ideal(u), Delta_L_cluster_ideal(u), Delta_L_cluster_motif_only_ideal(u)) in bits/res."""
             if u_toks <= 0.0:
-                return dh_global_star, dh_cluster_star
+                return dh_global_star, dh_cluster_star, dh_cluster_star
             n_seq_u = u_toks / float(SEQ_LEN)
             n_eff_u = n_seq_u / float(m_val)
             n_obs_arch_u = 4.0 * n_seq_u
@@ -1208,8 +1208,9 @@ def compute_synthetic_true_demand(
             else:
                 sl_mask = float(np.interp(math.log(n_eff_u), mask_log_k, mask_sl_k))
             _, sl_rt, _, sl_tp = _eval_discrete_mi_and_logslope(disc_ev, n_eff_u)
+            dl_cl_motif = min(dh_cluster_star, max(0.0, (sl_cl_cont + sl_mask) / u_toks))
             dl_cl = min(dh_cluster_star, max(0.0, (sl_cl_cont + sl_mask + sl_rt + sl_tp) / u_toks))
-            return dl_f, dl_cl
+            return dl_f, dl_cl, dl_cl_motif
 
         m_entry: dict[str, Any] = {}
         for n_val in valid_n:
@@ -1230,7 +1231,8 @@ def compute_synthetic_true_demand(
             sm_mi = float(np.interp(math.log(max(1e-6, n_f)), mask_log_k, mask_mi_k))
             ct_mi, _ = _laplace_mi_and_logslope_from_eigs(contact_eigs, n_f) if contact_eigs.size > 0 else (0.0, 0.0)
             rt_mi, _, tp_mi, _ = _eval_discrete_mi_and_logslope(disc_ev, n_f)
-            i_cluster = sc_mi + sm_mi + ct_mi + rt_mi + tp_mi
+            i_cluster_motif_only = sc_mi + sm_mi + ct_mi
+            i_cluster = i_cluster_motif_only + rt_mi + tp_mi
             i_reuse = i_global + i_cluster
 
             # 2) Known-graph ideal block-tree predictor ladder along 0 = u_0 < u_1 < ... < u_K = D
@@ -1243,23 +1245,28 @@ def compute_synthetic_true_demand(
 
             dl_f_arr = np.empty_like(u_ladder)
             dl_cl_arr = np.empty_like(u_ladder)
+            dl_cl_motif_arr = np.empty_like(u_ladder)
             for idx_u, u_v in enumerate(u_ladder):
-                dl_f_arr[idx_u], dl_cl_arr[idx_u] = _ideal_excess_at_u(float(u_v))
+                dl_f_arr[idx_u], dl_cl_arr[idx_u], dl_cl_motif_arr[idx_u] = _ideal_excess_at_u(float(u_v))
 
             lf_ideal = l_f_star + dl_f_arr
             dh_cl_ideal = dh_cluster_star - dl_cl_arr
+            dh_cl_motif_ideal = dh_cluster_star - dl_cl_motif_arr
             lh_ideal = lf_ideal - dh_cl_ideal
 
             # Untruncated (eps_res = 0.0) and resolution-floored (eps_res = 0.001 bits/res) integrals
             lf_gap = np.maximum(0.0, lf_ideal - lf_ideal[-1])
             dh_gap = np.maximum(0.0, dh_cl_ideal[-1] - dh_cl_ideal)
+            dh_motif_gap = np.maximum(0.0, dh_cl_motif_ideal[-1] - dh_cl_motif_ideal)
 
             k_global_untrunc = _trapz(lf_gap, u_ladder)
             k_cluster_untrunc = _trapz(dh_gap, u_ladder)
+            k_cluster_motif_untrunc = _trapz(dh_motif_gap, u_ladder)
             k_reuse_untrunc = k_global_untrunc + k_cluster_untrunc
 
             k_global_res = _trapz(np.maximum(0.0, lf_gap - eps_res), u_ladder)
             k_cluster_res = _trapz(np.maximum(0.0, dh_gap - eps_res), u_ladder)
+            k_cluster_motif_res = _trapz(np.maximum(0.0, dh_motif_gap - eps_res), u_ladder)
             k_reuse_res = k_global_res + k_cluster_res
 
             m_entry[f"n{n_val}"] = {
@@ -1294,13 +1301,18 @@ def compute_synthetic_true_demand(
                 # Full finite-sample Fisher/MAP-Laplace Shannon MI (untruncated)
                 "I_global_true_bits": i_global,
                 "I_cluster_true_bits": i_cluster,
+                "I_cluster_motif_only_bits": i_cluster_motif_only,
                 "I_reuse_true_bits": i_reuse,
                 "I_global_true_Mbit": i_global / 1e6,
                 "I_cluster_true_Mbit": i_cluster / 1e6,
+                "I_cluster_motif_only_Mbit": i_cluster_motif_only / 1e6,
                 "I_reuse_true_Mbit": i_reuse / 1e6,
                 "I_global_true_mbit": i_global / 1e6,
                 "I_cluster_true_mbit": i_cluster / 1e6,
                 "I_reuse_true_mbit": i_reuse / 1e6,
+                "K_cluster_motif_only_bits": k_cluster_motif_res,
+                "K_cluster_motif_only_Mbit": k_cluster_motif_res / 1e6,
+                "K_cluster_motif_only_untruncated_Mbit": k_cluster_motif_untrunc / 1e6,
                 "components_mi_bits": {
                     "global_3mer": g3_mi,
                     "global_4mer": g4_mi,
@@ -1325,17 +1337,24 @@ def compute_synthetic_true_demand(
                 continue
             kc_res_vals = [grid_records[f"M{m}"][f"n{n_ref}"]["K_cluster_true_bits"] for m in fit_m_targets]
             kc_untr_vals = [grid_records[f"M{m}"][f"n{n_ref}"]["K_cluster_untruncated_bits"] for m in fit_m_targets]
+            ic_motif_vals = [grid_records[f"M{m}"][f"n{n_ref}"]["I_cluster_motif_only_bits"] for m in fit_m_targets]
+            kc_motif_vals = [grid_records[f"M{m}"][f"n{n_ref}"]["K_cluster_motif_only_bits"] for m in fit_m_targets]
             kr_res_vals = [grid_records[f"M{m}"][f"n{n_ref}"]["K_reuse_true_bits"] for m in fit_m_targets]
             ir_vals = [grid_records[f"M{m}"][f"n{n_ref}"]["I_reuse_true_bits"] for m in fit_m_targets]
 
             fit_kc_res = fit_separated_cluster_power_law(fit_m_targets, kc_res_vals, extrapolate_m=())
             fit_kc_untr = fit_separated_cluster_power_law(fit_m_targets, kc_untr_vals, extrapolate_m=())
+            fit_ic_motif = fit_separated_cluster_power_law(fit_m_targets, ic_motif_vals, extrapolate_m=())
+            fit_kc_motif = fit_separated_cluster_power_law(fit_m_targets, kc_motif_vals, extrapolate_m=())
             row_fit: dict[str, Any] = {
                 "m_values": fit_m_targets,
                 "eps_res_cutoff": eps_res,
                 "alpha_true_fit": float(fit_kc_res["alpha"]),
                 "alpha_true_fit_loglog": float(fit_kc_res["alpha_loglog"]),
                 "alpha_true_fit_untruncated": float(fit_kc_untr["alpha"]),
+                "alpha_motif_only_fit": float(fit_ic_motif["alpha"]),
+                "alpha_motif_only_loglog": float(fit_ic_motif["alpha_loglog"]),
+                "alpha_motif_only_k_fit": float(fit_kc_motif["alpha"]),
                 "A_n0_cluster_fit_bits": float(fit_kc_res["A_n0"]),
             }
             if len(fit_m_targets) >= 3:

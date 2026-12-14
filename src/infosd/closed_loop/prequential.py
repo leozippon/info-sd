@@ -176,11 +176,23 @@ class PrequentialConfig:
     chunk_prefix_epochs: int = 16
     chunk_min_steps: int = 120
     chunk_max_steps: int = 2_000
-    final_replay_epochs: int = 64
-    final_replay_max_steps: int = 8_000
+    final_replay_epochs: int = 180
+    final_replay_max_steps: int = 20_000
     chunk_eval_every: int = 100
     chunk_plateau_tol: float = 0.002
     n_bootstrap: int = 200
+
+
+def recommend_probe_layers(d_tokens: int) -> int:
+    """Select data-matched probe depth L to avoid under-capacity on large corpora and overfitting on small corpora."""
+    d = int(d_tokens)
+    if d < 1_000_000:
+        return 8
+    if d < 2_500_000:
+        return 10
+    if d < 5_500_000:
+        return 13
+    return 16
 
 
 def _resolve_mode_3d(mode_3d: str) -> tuple[str, str, bool]:
@@ -365,12 +377,23 @@ def _train_steps_on_subset(
     ac_ctx = _autocast_ctx(device, cfg.precision)
 
     sub_lens = corpus.lengths[subset_indices]
-    steps_per_epoch = max(1, int(math.ceil(float(sub_lens.sum()) / float(max(1, batch_tokens)))))
-    n_steps_i = int(n_steps)
-    if eval_every > 0 and n_steps_i >= 2 * max(1, int(eval_every)):
-        eff_eval_every = max(int(eval_every), min(steps_per_epoch, max(1, n_steps_i // 4)))
+    sub_tokens = float(sub_lens.sum())
+    if sub_tokens >= 4.0 * float(batch_tokens):
+        eff_batch_tokens = int(batch_tokens)
+    elif sub_tokens < 2048.0:
+        eff_batch_tokens = min(int(batch_tokens), max(1, int(sub_tokens)))
     else:
-        eff_eval_every = int(eval_every)
+        eff_batch_tokens = min(int(batch_tokens), max(2048, int(sub_tokens) // 4))
+
+    steps_per_epoch = max(1, int(math.ceil(sub_tokens / float(max(1, eff_batch_tokens)))))
+    n_steps_i = int(n_steps)
+    if eval_every > 0:
+        if steps_per_epoch < int(eval_every):
+            eff_eval_every = max(2, min(int(eval_every), 2 * steps_per_epoch))
+        else:
+            eff_eval_every = int(eval_every)
+    else:
+        eff_eval_every = 0
 
     epoch_idx = 0
     batches_epoch: list[np.ndarray] = []
@@ -390,6 +413,11 @@ def _train_steps_on_subset(
     consec_plateau = 0
     steps_run = 0
     raw_model = model.module if hasattr(model, "module") else model
+    init_state: dict[str, torch.Tensor] | None = (
+        {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()}
+        if (track_best_cal and res_corpora is not None and len(res_corpora) > 0)
+        else None
+    )
 
     end_step = n_steps_i
     cd_frac = max(0.0, min(0.5, float(cooldown_fraction)))
@@ -408,7 +436,7 @@ def _train_steps_on_subset(
         if b_cursor >= len(batches_epoch):
             local_batches = build_token_budgeted_batches(
                 sub_lens,
-                target_tokens=int(batch_tokens),
+                target_tokens=int(eff_batch_tokens),
                 seed=cfg.seed + 101 + step_offset,
                 epoch=epoch_idx,
             )
@@ -535,6 +563,36 @@ def _train_steps_on_subset(
                         in_plateau_cooldown = True
                     else:
                         break
+
+    if track_best_cal and res_corpora is not None and len(res_corpora) > 0 and best_state is None and init_state is not None:
+        raw_model.load_state_dict(init_state)
+        if is_dist:
+            for p in raw_model.parameters():
+                dist.broadcast(p.data, src=0)
+        ev_mode = "ar" if canon == "ar" else "7pass"
+        eff_ev_bs = min(int(cfg.eval_batch_size), default_micro_batch_seqs(cfg.n_layers))
+        ev_init = evaluate_holdout_sets_nll(
+            model,
+            res_corpora,
+            objective=canon,
+            eval_mode=ev_mode,
+            batch_size=eff_ev_bs,
+            precision=cfg.precision,
+            eval_seed=cfg.seed + 777,
+            donor_indices_list=donor_res_list,
+            active_3d=(struct_mode != "none"),
+            eval_temperature_calibration=True,
+            return_per_sequence=True,
+        )
+        best_loss = float(ev_init["loss_bits_per_res"])
+        best_cal_loss = float(ev_init["L_cal"])
+        best_delta_cal = float(ev_init["delta_cal"])
+        best_tau_star = float(ev_init["tau_star"])
+        best_per_set = list(ev_init["loss_bits_per_res_per_set"])
+        best_cal_per_set = list(ev_init["L_cal_per_set"])
+        best_se_3set = float(ev_init["loss_bits_per_res_se_3set"])
+        best_per_seq = ev_init.get("per_sequence_bits_per_res_list")
+        best_state = init_state
 
     return {
         "steps_run": steps_run,
@@ -715,11 +773,10 @@ def run_block_step_ladder(
             l_cal_per_set = list(tr["best_cal_per_set"])
             ps_sel_set0 = np.asarray(tr["best_per_seq"][0], dtype=np.float64)
             if tr["best_state"] is not None:
-                if (use_cal_primary and abs(tau_sel - 1.0) > 1e-4) or f_sets is not None or r_i == len(rung_toks) - 1:
-                    raw_model.load_state_dict(tr["best_state"])
-                    if dist.is_available() and dist.is_initialized():
-                        for p in raw_model.parameters():
-                            dist.broadcast(p.data, src=0)
+                raw_model.load_state_dict(tr["best_state"])
+                if dist.is_available() and dist.is_initialized():
+                    for p in raw_model.parameters():
+                        dist.broadcast(p.data, src=0)
                 if use_cal_primary and abs(tau_sel - 1.0) > 1e-4:
                     ev_cal_r = evaluate_holdout_sets_nll(
                         wrapped,
