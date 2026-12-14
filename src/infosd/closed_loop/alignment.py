@@ -56,28 +56,58 @@ ALIGNMENT_CHECKPOINT_EPOCHS: tuple[float, ...] = (0.0, 0.1, 0.25, 0.5, 1.0, 2.0,
 ALIGNMENT_PROBE_EPOCHS: tuple[int, ...] = (0, 1, 2, 5, 10, 20, 40, 80, 150)
 
 
+PRE_TAKEOFF_C_FLOOR: float = 1e-4
+
+
 def compute_theoretical_p_star(
     *,
     k_reuse_bits: float,
     c_inf_bits_per_param: float,
     b_ext_bits: float = 0.0,
     p_model: float | None = None,
-) -> dict[str, float]:
-    """Compute pre-registered closed-form Eq. (3): P* = [K_reuse - B_ext]_+ / c, eta = c*P / [K_reuse - B_ext]_+."""
+    c_eff_150ep_bits_per_param: float | None = None,
+    c_at_epoch_150_bits_per_param: float | None = None,
+) -> dict[str, Any]:
+    """Compute pre-registered closed-form Eq. (3) P* and eta under both asymptotic c_inf and 150-epoch c_eff_150ep."""
     if float(c_inf_bits_per_param) <= 0.0:
         raise ValueError(f"c_inf must be positive, got {c_inf_bits_per_param}")
     net_demand = max(0.0, float(k_reuse_bits) - float(b_ext_bits))
-    p_star = net_demand / float(c_inf_bits_per_param)
-    out: dict[str, float] = {
+    p_star_inf = net_demand / float(c_inf_bits_per_param)
+
+    c_150 = float(c_eff_150ep_bits_per_param) if c_eff_150ep_bits_per_param is not None else None
+    c_ep150 = float(c_at_epoch_150_bits_per_param) if c_at_epoch_150_bits_per_param is not None else None
+    if c_150 is None:
+        c_150_status = "unavailable"
+        p_star_150: float | None = None
+    elif c_150 <= PRE_TAKEOFF_C_FLOOR:
+        c_150_status = "pre_takeoff"
+        p_star_150 = None
+    else:
+        c_150_status = "measured"
+        p_star_150 = float(net_demand / c_150)
+
+    out: dict[str, Any] = {
         "K_reuse": float(k_reuse_bits),
         "B_ext": float(b_ext_bits),
         "net_demand_bits": net_demand,
         "c_inf": float(c_inf_bits_per_param),
-        "P_star": float(p_star),
+        "P_star": float(p_star_inf),
+        "P_star_c_inf": float(p_star_inf),
+        "c_eff_150ep": c_150,
+        "c_at_epoch_150": c_ep150,
+        "c_150_status": c_150_status,
+        "P_star_c_150": p_star_150,
     }
     if p_model is not None:
-        out["P"] = float(p_model)
-        out["eta"] = (float(c_inf_bits_per_param) * float(p_model) / net_demand) if net_demand > 0.0 else float("inf")
+        p_f = float(p_model)
+        eta_inf = (float(c_inf_bits_per_param) * p_f / net_demand) if net_demand > 0.0 else float("inf")
+        out["P"] = p_f
+        out["eta"] = eta_inf
+        out["eta_c_inf"] = eta_inf
+        if c_150 is None:
+            out["eta_c_150"] = None
+        else:
+            out["eta_c_150"] = (c_150 * p_f / net_demand) if net_demand > 0.0 else float("inf")
     return out
 
 
@@ -112,7 +142,7 @@ class AlignmentRunConfig:
     muon_lr: float | None = None
     lr_table_path: str | Path | None = None
     lr_mult: float = 1.0
-    weight_decay: float = 0.01
+    weight_decay: float = 0.0
     struct_mode_override: str | None = None
     se3_dropout_prob: float = 0.0
     se3_noise_std_angstrom: float = 0.15
@@ -501,15 +531,34 @@ def run_alignment_experiment(
         late_h_slope = (float(c_last["L_H"]) - float(c_prev["L_H"])) / dep
     converged_plateau = bool(len(checkpoints) >= 2 and abs(late_loss_slope) < 2e-3)
 
-    p_star_val = float(p_star_info["P_star"]) if p_star_info and "P_star" in p_star_info else None
-    c_inf_val = float(p_star_info["c_inf"]) if p_star_info and "c_inf" in p_star_info else None
-    k_reuse_val = float(p_star_info["K_reuse"]) if p_star_info and "K_reuse" in p_star_info else None
+    p_star_val = (
+        float(p_star_info.get("P_star_c_inf", p_star_info.get("P_star")))
+        if p_star_info and (p_star_info.get("P_star_c_inf") is not None or p_star_info.get("P_star") is not None)
+        else None
+    )
+    c_inf_val = float(p_star_info["c_inf"]) if p_star_info and p_star_info.get("c_inf") is not None else None
+    c_150_val = float(p_star_info["c_eff_150ep"]) if p_star_info and p_star_info.get("c_eff_150ep") is not None else None
+    c_ep150_val = float(p_star_info["c_at_epoch_150"]) if p_star_info and p_star_info.get("c_at_epoch_150") is not None else None
+    c_150_status = str(p_star_info.get("c_150_status", "unavailable")) if p_star_info else "unavailable"
+    p_star_150_val = float(p_star_info["P_star_c_150"]) if p_star_info and p_star_info.get("P_star_c_150") is not None else None
+    k_reuse_val = float(p_star_info["K_reuse"]) if p_star_info and p_star_info.get("K_reuse") is not None else None
     b_ext_val = float(p_star_info.get("B_ext", 0.0)) if p_star_info else 0.0
+    net_demand_val = (
+        max(0.0, float(k_reuse_val) - float(b_ext_val))
+        if k_reuse_val is not None
+        else None
+    )
     eta_val = (
         (float(p_total) / float(p_star_val))
         if (p_star_val is not None and p_star_val > 0.0)
         else None
     )
+    if c_150_val is not None and net_demand_val is not None:
+        eta_150_val: float | None = (c_150_val * float(p_total) / net_demand_val) if net_demand_val > 0.0 else float("inf")
+    elif p_star_150_val is not None and p_star_150_val > 0.0:
+        eta_150_val = float(p_total) / float(p_star_150_val)
+    else:
+        eta_150_val = None
 
     receipt: dict[str, Any] = sanitize_json({
         "experiment": "supply_demand_alignment_dynamics",
@@ -518,6 +567,7 @@ def run_alignment_experiment(
         "use_se3": has_struct,
         "struct_mode": struct_mode,
         "se3_dropout_prob": float(cfg.se3_dropout_prob),
+        "weight_decay": float(cfg.weight_decay),
         "peak_lr": eff_adamw_lr,
         "muon_lr": eff_muon_lr,
         "lr_mult": float(cfg.lr_mult),
@@ -536,7 +586,14 @@ def run_alignment_experiment(
         "B_ext": b_ext_val,
         "c_inf": c_inf_val,
         "P_star": p_star_val,
+        "P_star_c_inf": p_star_val,
         "eta": eta_val,
+        "eta_c_inf": eta_val,
+        "c_eff_150ep": c_150_val,
+        "c_at_epoch_150": c_ep150_val,
+        "c_150_status": c_150_status,
+        "P_star_c_150": p_star_150_val,
+        "eta_c_150": eta_150_val,
         "total_epochs": int(cfg.total_epochs),
         "late_loss_slope": late_loss_slope,
         "late_holdout_loss_slope": late_h_slope,

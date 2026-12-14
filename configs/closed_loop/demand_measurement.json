@@ -25,7 +25,7 @@
   },
   "inter_cluster_power_law": {
     "estimator": "disjoint_mask_7pass",
-    "m_tiers": [16, 32, 64, 128, 256, 512],
+    "m_tiers": [16, 32, 64, 128, 256, 512, 1024],
     "fit_max_m": 64,
     "blind_extrapolate_m": [128, 256, 512, 1024]
   },

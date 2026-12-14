@@ -165,18 +165,18 @@ class PrequentialConfig:
     # Block-step ladder params
     n_rungs: int = 8
     min_rung_tokens: int = 4_096
-    rung_epochs: int = 25
-    rung_min_steps: int = 100
+    rung_epochs: int = 80
+    rung_min_steps: int = 300
     rung_max_steps: int = 12_000
-    rung_eval_every: int = 40
+    rung_eval_every: int = 50
     # Disjoint 7-pass params
     n_chunks: int = 16
     min_first_chunk_tokens: int = 4_096
-    chunk_new_epochs: int = 8
-    chunk_prefix_epochs: int = 4
-    chunk_min_steps: int = 40
+    chunk_new_epochs: int = 32
+    chunk_prefix_epochs: int = 16
+    chunk_min_steps: int = 120
     chunk_max_steps: int = 2_000
-    final_replay_epochs: int = 20
+    final_replay_epochs: int = 64
     final_replay_max_steps: int = 8_000
     chunk_eval_every: int = 100
     chunk_plateau_tol: float = 0.002
@@ -774,7 +774,8 @@ def run_disjoint_mask_7pass(
 
     chunk_records: list[dict[str, Any]] = []
     chunk_per_seq: list[tuple[np.ndarray, np.ndarray]] = []
-    u_left_points: list[float] = []
+    chunk_token_spans: list[float] = []
+    u_mid_points: list[float] = []
     l_chunk_points: list[float] = []
     cum_tokens = 0
     step_cursor = 0
@@ -802,9 +803,11 @@ def run_disjoint_mask_7pass(
         c_toks = int(c_sub.total_tokens)
         l_ck = float(ev_c["loss_bits_per_res"])
         u_left = float(cum_tokens)
+        u_mid = u_left + 0.5 * float(c_toks)
         cum_tokens += c_toks
 
-        u_left_points.append(u_left)
+        chunk_token_spans.append(float(c_toks))
+        u_mid_points.append(u_mid)
         l_chunk_points.append(l_ck)
         chunk_per_seq.append((c_sub.lengths.astype(np.float64), np.asarray(ev_c["per_sequence_bits_per_res"], dtype=np.float64)))
 
@@ -826,9 +829,10 @@ def run_disjoint_mask_7pass(
                 int(cfg.chunk_min_steps),
                 min(int(cfg.chunk_max_steps), int(math.ceil(float(replay_toks) / float(max(1, eff_batch))))),
             )
-            eff_eval = max(1, min(int(cfg.chunk_eval_every), max(1, target_steps // 5)))
-        eff_min = min(max(10, target_steps // 3), max(1, target_steps - eff_eval))
+            eff_eval = max(1, min(int(cfg.chunk_eval_every), max(1, target_steps // 4)))
+        eff_min = min(max(10, target_steps // 2), max(1, target_steps - eff_eval))
 
+        pre_replay_state = {key: val.detach().cpu().clone() for key, val in raw_model.state_dict().items()}
         tr = _train_steps_on_subset(
             wrapped,
             opt,
@@ -846,13 +850,17 @@ def run_disjoint_mask_7pass(
             eval_every=eff_eval,
             plateau_tol=cfg.chunk_plateau_tol,
             min_steps=eff_min,
-            track_best_cal=is_final_chunk,
+            track_best_cal=True,
         )
-        if is_final_chunk and tr["best_state"] is not None:
+        if tr["best_state"] is not None:
             raw_model.load_state_dict(tr["best_state"])
-            if dist.is_available() and dist.is_initialized():
-                for p in raw_model.parameters():
-                    dist.broadcast(p.data, src=0)
+            used_best_cal = True
+        else:
+            raw_model.load_state_dict(pre_replay_state)
+            used_best_cal = False
+        if dist.is_available() and dist.is_initialized():
+            for p in raw_model.parameters():
+                dist.broadcast(p.data, src=0)
         if not (dist.is_available() and dist.is_initialized()) or dist.get_rank() == 0:
             print(
                 f"[prequential:7pass] chunk {k + 1}/{len(chunks)} u={int(round(u_left)):,}..{cum_tokens:,} "
@@ -864,10 +872,13 @@ def run_disjoint_mask_7pass(
             {
                 "chunk_index": k,
                 "u_start_tokens": int(round(u_left)),
+                "u_mid_tokens": float(u_mid),
                 "chunk_tokens": c_toks,
                 "cumulative_tokens": cum_tokens,
                 "replay_steps": int(tr["steps_run"]),
                 "L_chunk_bits_per_res": l_ck,
+                "replay_best_L_res": float(tr["best_loss"]) if used_best_cal else None,
+                "replay_best_delta_cal": float(tr["best_delta_cal"]) if used_best_cal else None,
             }
         )
 
@@ -889,16 +900,24 @@ def run_disjoint_mask_7pass(
     l_d_se_3set = float(ev_final["loss_bits_per_res_se_3set"])
     d_total = cum_tokens
 
-    u_grid = np.asarray(u_left_points + [float(d_total)], dtype=np.float64)
+    spans_arr = np.asarray(chunk_token_spans, dtype=np.float64)
+    l_ck_arr = np.asarray(l_chunk_points, dtype=np.float64)
     k_per_set = [
+        float(np.sum(spans_arr * np.maximum(0.0, l_ck_arr - float(l_ds))))
+        for l_ds in l_d_per_set
+    ]
+    k_reuse_bits, k_se_3set = _mean_and_se(k_per_set)
+
+    u_mid_grid = np.asarray([0.0] + u_mid_points + [float(d_total)], dtype=np.float64)
+    k_mid_trap_per_set = [
         _integrate_trapezoidal_bits(
-            u_grid,
-            np.asarray(l_chunk_points + [float(l_ds)], dtype=np.float64),
+            u_mid_grid,
+            np.asarray([H_0] + l_chunk_points + [float(l_ds)], dtype=np.float64),
             float(l_ds),
         )
         for l_ds in l_d_per_set
     ]
-    k_reuse_trap, k_se_3set = _mean_and_se(k_per_set)
+    k_mid_trap, _ = _mean_and_se(k_mid_trap_per_set)
 
     rng_b = np.random.Generator(np.random.PCG64(cfg.seed + 606))
     res_lens = res_sets[0].lengths.astype(np.float64)
@@ -907,13 +926,11 @@ def run_disjoint_mask_7pass(
     for b in range(int(cfg.n_bootstrap)):
         p_res = rng_b.integers(0, res_ps.size, size=res_ps.size)
         l_d_b = float(np.sum(res_lens[p_res] * res_ps[p_res]) / max(1.0, float(np.sum(res_lens[p_res]))))
-        l_pts_b: list[float] = []
-        for c_len, c_ps in chunk_per_seq:
+        l_pts_b = np.empty(len(chunk_per_seq), dtype=np.float64)
+        for c_i, (c_len, c_ps) in enumerate(chunk_per_seq):
             p_c = rng_b.integers(0, c_ps.size, size=c_ps.size)
-            l_ck_b = float(np.sum(c_len[p_c] * c_ps[p_c]) / max(1.0, float(np.sum(c_len[p_c]))))
-            l_pts_b.append(l_ck_b)
-        l_pts_b.append(l_d_b)
-        boot_vals[b] = _integrate_trapezoidal_bits(u_grid, np.asarray(l_pts_b, dtype=np.float64), l_d_b)
+            l_pts_b[c_i] = float(np.sum(c_len[p_c] * c_ps[p_c]) / max(1.0, float(np.sum(c_len[p_c]))))
+        boot_vals[b] = float(np.sum(spans_arr * np.maximum(0.0, l_pts_b - l_d_b)))
 
     out: dict[str, Any] = {
         "estimator": "disjoint_mask_7pass",
@@ -934,11 +951,12 @@ def run_disjoint_mask_7pass(
         "L_D_cal_per_set": list(ev_final["L_cal_per_set"]),
         "delta_cal_final": float(ev_final["delta_cal"]),
         "delta_cal_per_set": list(ev_final["delta_cal_per_set"]),
-        "K_reuse": float(k_reuse_trap),
+        "K_reuse": float(k_reuse_bits),
         "K_reuse_per_set": k_per_set,
         "K_reuse_se_3set": k_se_3set,
         "K_reuse_se": float(np.std(boot_vals, ddof=1)) if cfg.n_bootstrap > 1 else 0.0,
-        "K_reuse_bits_per_res": float(k_reuse_trap) / float(max(1, d_total)),
+        "K_reuse_bits_per_res": float(k_reuse_bits) / float(max(1, d_total)),
+        "K_reuse_midpoint_trapezoid": float(k_mid_trap),
         "chunks": chunk_records,
     }
     if f_sets is not None:

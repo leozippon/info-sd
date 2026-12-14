@@ -42,7 +42,7 @@ def default_max_epochs_for_objective(objective: str) -> int:
         return 40_000
     if canon == "mlm_15":
         return 25_000
-    return 2_500
+    return 4_000
 
 
 def default_peak_lr_for_d_model(d_model: int) -> float:
@@ -108,13 +108,68 @@ def generate_unsaturated_random_pool(
     )
 
 
-def _build_eval_milestones(max_epochs: int) -> set[int]:
+ALIGNMENT_MATCHED_STEPS: int = 37_500  # 150 epochs * 250 steps/epoch in alignment dynamics
+
+
+def extract_budget_matched_c(
+    doc_or_trajectory: Any,
+    *,
+    steps_per_epoch: int = 25,
+    converged_plateau: bool = False,
+    target_steps: int = ALIGNMENT_MATCHED_STEPS,
+    target_epoch: float = 150.0,
+) -> dict[str, float | None]:
+    """Extract step-matched c_eff_150ep (37,500 steps) and epoch-matched c_at_epoch_150 from a supply receipt or trajectory."""
+    if isinstance(doc_or_trajectory, dict):
+        traj = list(doc_or_trajectory.get("trajectory") or [])
+        steps_per_ep = max(1, int(doc_or_trajectory.get("steps_per_epoch", steps_per_epoch)))
+        conv = bool(doc_or_trajectory.get("converged_plateau", converged_plateau))
+        c_eff_saved = doc_or_trajectory.get("c_eff_150ep")
+        c_ep150_saved = doc_or_trajectory.get("c_at_epoch_150")
+    else:
+        traj = list(doc_or_trajectory or [])
+        steps_per_ep = max(1, int(steps_per_epoch))
+        conv = bool(converged_plateau)
+        c_eff_saved = None
+        c_ep150_saved = None
+
+    c_eff: float | None = float(c_eff_saved) if c_eff_saved is not None else None
+    c_ep150: float | None = float(c_ep150_saved) if c_ep150_saved is not None else None
+    if traj and (c_eff is None or c_ep150 is None):
+        pts = sorted(
+            (
+                float(r["epoch"]),
+                float(r.get("global_step", int(r["epoch"]) * steps_per_ep)),
+                float(r["c"]),
+            )
+            for r in traj
+            if "epoch" in r and "c" in r
+        )
+        if pts:
+            eps = np.asarray([p[0] for p in pts], dtype=np.float64)
+            stps = np.asarray([p[1] for p in pts], dtype=np.float64)
+            cs = np.asarray([p[2] for p in pts], dtype=np.float64)
+            if c_eff is None:
+                if float(target_steps) <= float(stps[-1]):
+                    c_eff = float(np.interp(float(target_steps), stps, cs))
+                elif conv:
+                    c_eff = float(cs[-1])
+            if c_ep150 is None:
+                if float(target_epoch) <= float(eps[-1]):
+                    c_ep150 = float(np.interp(float(target_epoch), eps, cs))
+                elif conv:
+                    c_ep150 = float(cs[-1])
+    return {"c_eff_150ep": c_eff, "c_at_epoch_150": c_ep150}
+
+
+def _build_eval_milestones(max_epochs: int, steps_per_epoch: int = 25) -> set[int]:
     milestones: set[int] = set()
     e = 1
     while e <= max_epochs:
         milestones.add(e)
         e *= 2
-    for extra in (150, 300, 600, 1200, 1500, 2500, 3000, 6000, 12_000, 20_000, 24_000, 30_000, 40_000):
+    ep_matched = max(1, int(round(float(ALIGNMENT_MATCHED_STEPS) / float(max(1, steps_per_epoch)))))
+    for extra in (ep_matched, 150, 300, 600, 1200, 1500, 2500, 3000, 6000, 12_000, 20_000, 24_000, 30_000, 40_000):
         if extra <= max_epochs:
             milestones.add(extra)
     milestones.add(max_epochs)
@@ -195,11 +250,18 @@ def run_supply_calibration(
     steps_per_ep = max(
         1,
         int(cfg.steps_per_epoch),
-        int(math.ceil(float(n_seqs) / float(max(128, int(cfg.max_global_batch_seqs))))),
+        int(math.ceil(float(n_seqs) / float(max(16, int(cfg.max_global_batch_seqs))))),
     )
     warmup_steps = max(1, int(cfg.warmup_epochs) * steps_per_ep)
     gen = torch.Generator(device=dev)
-    eval_milestones = _build_eval_milestones(eff_max_epochs)
+    eval_milestones = _build_eval_milestones(eff_max_epochs, steps_per_ep)
+    mandatory_cd_start = (
+        max(1, int(round((1.0 - float(cfg.cooldown_fraction)) * float(eff_max_epochs))))
+        if eff_max_epochs >= 20
+        else None
+    )
+    if mandatory_cd_start is not None:
+        eval_milestones.add(mandatory_cd_start)
 
     trajectory: list[dict[str, Any]] = []
     e_mem_0p02: int | None = None
@@ -234,6 +296,7 @@ def run_supply_calibration(
             e_mem_0p05 = ep
         rec = {
             "epoch": int(ep),
+            "global_step": int(global_step),
             "phase": phase,
             "L_T": l_t,
             "L_T_per_set": l_t_per_set,
@@ -251,7 +314,7 @@ def run_supply_calibration(
     _eval_and_record(0, "init")
 
     epoch = 0
-    while epoch < eff_max_epochs:
+    while epoch < (cooldown_end_epoch if cooldown_end_epoch is not None else eff_max_epochs):
         epoch += 1
         model.train()
         rng = np.random.Generator(np.random.PCG64([cfg.seed, epoch]))
@@ -324,7 +387,11 @@ def run_supply_calibration(
                 if consecutive_low_gain >= cfg.plateau_consecutive_checks:
                     cooldown_start_epoch = epoch
                     cooldown_epochs = max(5, int(round(cfg.cooldown_fraction * float(epoch))))
-                    cooldown_end_epoch = min(eff_max_epochs, epoch + cooldown_epochs)
+                    cooldown_end_epoch = epoch + cooldown_epochs
+            if cooldown_start_epoch is None and mandatory_cd_start is not None and epoch >= mandatory_cd_start:
+                cooldown_start_epoch = epoch
+                cooldown_epochs = max(5, eff_max_epochs - epoch)
+                cooldown_end_epoch = epoch + cooldown_epochs
             prev_check_c = c_cur
 
     if not trajectory or trajectory[-1]["epoch"] != epoch:
@@ -347,6 +414,12 @@ def run_supply_calibration(
         )
     )
 
+    matched_c = extract_budget_matched_c(
+        trajectory,
+        steps_per_epoch=steps_per_ep,
+        converged_plateau=converged_plateau,
+    )
+
     return sanitize_json({
         "experiment": "supply_capacity_calibration",
         "objective": canon,
@@ -357,6 +430,7 @@ def run_supply_calibration(
         "muon_lr": eff_muon_lr,
         "lr_mult": float(cfg.lr_mult),
         "steps_per_epoch": int(steps_per_ep),
+        "alignment_matched_steps": ALIGNMENT_MATCHED_STEPS,
         "max_epochs_budget": int(eff_max_epochs),
         "n_layers": int(cfg.n_layers),
         "P": p_total,
@@ -373,6 +447,8 @@ def run_supply_calibration(
         "c_inf_per_set": final_rec["c_per_set"],
         "c_inf_se_3set": float(final_rec["c_se_3set"]),
         "c_inf_core": float(final_rec["c_core"]),
+        "c_eff_150ep": matched_c["c_eff_150ep"],
+        "c_at_epoch_150": matched_c["c_at_epoch_150"],
         "E_mem": e_mem_0p05,
         "E_mem_0p02": e_mem_0p02,
         "E_mem_0p05": e_mem_0p05,

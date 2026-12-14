@@ -109,6 +109,8 @@ def test_prequential_estimators_mini_e2e() -> None:
         n_chunks=4,
         chunk_min_steps=2,
         chunk_max_steps=4,
+        final_replay_epochs=2,
+        final_replay_max_steps=4,
         chunk_eval_every=2,
         n_bootstrap=10,
         seed=42,
@@ -448,9 +450,22 @@ def test_preregistered_p_star_from_receipts(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="missing calibrated measurements"):
         compute_all_preregistered_p_star(dem_dir, sup_dir, bundle_dir=tmp_path / "bundle")
 
-    for obj, c_val in (("ar", 3.2), ("mlm_15", 0.72), ("oa_uniform", 0.27)):
+    for obj, c_val, traj in (
+        ("ar", 3.2, [{"epoch": 0, "c": 0.0}, {"epoch": 150, "c": 1.4}, {"epoch": 800, "c": 3.2}]),
+        ("mlm_15", 0.72, [{"epoch": 0, "c": 0.0}, {"epoch": 150, "c": 0.01}, {"epoch": 1500, "c": 0.45}, {"epoch": 5000, "c": 0.72}]),
+        ("oa_uniform", 0.27, [{"epoch": 0, "c": 0.0}, {"epoch": 150, "c": 0.0}, {"epoch": 1500, "c": 0.0}, {"epoch": 20000, "c": 0.27}]),
+    ):
         (sup_dir / f"c_{obj}.json").write_text(
-            json.dumps({"experiment": "supply_capacity_calibration", "objective": obj, "c_inf": c_val}),
+            json.dumps(
+                {
+                    "experiment": "supply_capacity_calibration",
+                    "objective": obj,
+                    "c_inf": c_val,
+                    "steps_per_epoch": 25,
+                    "converged_plateau": True,
+                    "trajectory": traj,
+                }
+            ),
             encoding="utf-8",
         )
     (sup_dir / "bext.json").write_text(
@@ -464,3 +479,90 @@ def test_preregistered_p_star_from_receipts(tmp_path: Path) -> None:
     assert p_doc["K_reuse_m64"] > 200_000.0  # did NOT grab the n=1 200k run!
     assert p_doc["K_reuse_m1024"] > p_doc["K_reuse_m64"]
     assert p_doc["groups"]["m64_se3_mlm15"]["P_star"] < p_doc["groups"]["m64_mlm15"]["P_star"]
+
+    # Dual eta / P* basis verification (asymptotic c_inf AND 150-epoch matched 37,500-step c_eff_150ep)
+    assert p_doc["c_eff_150ep_by_objective"]["ar"] == pytest.approx(3.2)  # converged at ep 800 (20k < 37.5k steps)
+    assert p_doc["c_eff_150ep_by_objective"]["mlm_15"] == pytest.approx(0.45)  # ep 1500 * 25 = 37,500 steps
+    assert p_doc["c_eff_150ep_by_objective"]["oa_uniform"] == pytest.approx(0.0)
+    g_mlm = p_doc["groups"]["m64_mlm15"]
+    assert g_mlm["P_star_c_inf"] == pytest.approx(g_mlm["P_star"])
+    assert g_mlm["c_150_status"] == "measured"
+    assert g_mlm["P_star_c_150"] == pytest.approx(g_mlm["net_demand_bits"] / 0.45)
+    assert g_mlm["eta_c_150_by_L"]["8"] < g_mlm["eta_c_inf_by_L"]["8"]
+    g_mdm = p_doc["groups"]["m64_mdm"]
+    assert g_mdm["c_150_status"] == "pre_takeoff"
+    assert g_mdm["P_star_c_150"] is None
+    assert g_mdm["eta_c_150_by_L"]["8"] == pytest.approx(0.0)
+
+
+def test_chunk_span_integration_per_chunk_cal_and_m1024_config(tmp_path: Path) -> None:
+    """Verify exact chunk-span integration, per-chunk Delta_cal fallback, weight_decay=0.0, and M=1024 tiers."""
+    import json
+    from scripts.closed_loop.build_curated_datasets import INTER_M_LADDER, _unpack_existing_npz, emit_packed_npz
+    from scripts.closed_loop.run_demand_prequential import DEFAULT_M_VALUES
+    from src.infosd.closed_loop.alignment import AlignmentRunConfig
+    from src.infosd.closed_loop.prequential import PrequentialConfig, run_disjoint_mask_7pass
+
+    repo_root = Path(__file__).resolve().parents[2]
+    al_cfg_json = json.loads((repo_root / "configs/closed_loop/alignment_dynamics.json").read_text(encoding="utf-8"))
+    dem_cfg_json = json.loads((repo_root / "configs/closed_loop/demand_measurement.json").read_text(encoding="utf-8"))
+    assert al_cfg_json["weight_decay"] == 0.0
+    assert AlignmentRunConfig(group_name="m64_mlm15", n_layers=1).weight_decay == 0.0
+    assert dem_cfg_json["inter_cluster_power_law"]["m_tiers"] == [16, 32, 64, 128, 256, 512, 1024]
+    assert list(DEFAULT_M_VALUES) == [16, 32, 64, 128, 256, 512, 1024]
+    assert list(INTER_M_LADDER) == [16, 32, 64, 128, 256, 512, 1024]
+
+    # Verify _unpack_existing_npz round-trips packed .npz cleanly for emit-inter-m1024 prefix nesting
+    rng = np.random.Generator(np.random.PCG64(77))
+    p_npz = tmp_path / "m_prefix.npz"
+    toks_l = [rng.integers(0, VOCAB_AA, size=60, dtype=np.uint8) for _ in range(4)]
+    z1_l = [rng.integers(0, VOCAB_AA, size=60, dtype=np.uint8) for _ in range(4)]
+    ca_l = [rng.standard_normal((60, 3)).astype(np.float32) for _ in range(4)]
+    msk_l = [np.ones(60, dtype=np.uint8) for _ in range(4)]
+    emit_packed_npz(
+        p_npz,
+        tokens_list=toks_l,
+        z1_list=z1_l,
+        ca_list=ca_l,
+        mask_list=msk_l,
+        plddt_list=[85.0] * 4,
+        cluster_ids=[0, 0, 1, 1],
+        cluster_names=["CATH:1.10.8.10", "PF:PF00069"],
+        seq_ids=["s0", "s1", "s2", "s3"],
+    )
+    unp = _unpack_existing_npz(p_npz)
+    assert unp["cluster_names"] == ["CATH:1.10.8.10", "PF:PF00069"]
+    assert all(np.array_equal(a, b) for a, b in zip(unp["tokens_list"], toks_l))
+    assert all(np.array_equal(a, b) for a, b in zip(unp["z1_list"], z1_l))
+
+    # Verify run_disjoint_mask_7pass primary K_reuse equals exact sum_k Delta_u_k * [L_k - L(D)]_+
+    seqs = [rng.integers(0, VOCAB_AA, size=16, dtype=np.uint8) for _ in range(24)]
+    corp = ClosedLoopCorpus.from_sequences(seqs, cluster_ids=[f"c_{i % 4}" for i in range(24)])
+    res = run_disjoint_mask_7pass(
+        corp,
+        PrequentialConfig(
+            n_layers=1,
+            precision="fp32",
+            n_chunks=3,
+            min_first_chunk_tokens=64,
+            chunk_min_steps=2,
+            chunk_max_steps=2,
+            final_replay_max_steps=2,
+            n_bootstrap=16,
+        ),
+        device="cpu",
+    )
+    spans = np.array([c["chunk_tokens"] for c in res["chunks"]], dtype=np.float64)
+    l_cks = np.array([c["L_chunk_bits_per_res"] for c in res["chunks"]], dtype=np.float64)
+    expected_per_set = [
+        float(np.sum(spans * np.maximum(0.0, l_cks - float(l_ds))))
+        for l_ds in res["L_D_per_set"]
+    ]
+    assert int(spans.sum()) == res["D_tokens"]
+    assert res["K_reuse_per_set"] == pytest.approx(expected_per_set)
+    assert res["K_reuse"] == pytest.approx(sum(expected_per_set) / len(expected_per_set))
+    assert "K_reuse_midpoint_trapezoid" in res
+    assert all(
+        c["replay_best_delta_cal"] is None or c["replay_best_delta_cal"] <= 0.05
+        for c in res["chunks"]
+    )

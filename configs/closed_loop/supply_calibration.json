@@ -8,7 +8,7 @@
   "max_global_batch_seqs": 2048,
   "objectives": ["ar", "mlm_15", "oa_uniform"],
   "max_epochs_by_objective": {
-    "ar": 2500,
+    "ar": 4000,
     "mlm_15": 25000,
     "oa_uniform": 40000
   },

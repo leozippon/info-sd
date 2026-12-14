@@ -153,6 +153,7 @@ def test_alignment_dynamics_and_analysis_e2e(tmp_path: Path) -> None:
         assert Path(str(out_json) + ".sha256").is_file()
         assert not resume_pt.exists()
         assert res["se3_dropout_prob"] == 0.0
+        assert res["weight_decay"] == 0.0
         assert res["n_holdout_sets_H"] == 3 and res["n_holdout_sets_F"] == 3
         assert "converged_plateau" in res and "late_loss_slope" in res
         assert len(res["checkpoints"]) == 4
@@ -170,16 +171,39 @@ def test_alignment_dynamics_and_analysis_e2e(tmp_path: Path) -> None:
     sup_dir = tmp_path / "results" / "supply_measurement"
     dem_dir.mkdir(parents=True)
     sup_dir.mkdir(parents=True)
-    (sup_dir / "sup_l1.json").write_text(
-        json.dumps({"experiment": "supply_capacity_calibration", "objective": "mlm_15", "n_layers": 1, "P": 14816, "c_inf": 0.72}),
-        encoding="utf-8",
-    )
+    for obj, c_inf, c_150 in (("mlm_15", 0.72, 0.40), ("ar", 1.0, 0.60)):
+        (sup_dir / f"sup_{obj}.json").write_text(
+            json.dumps(
+                {
+                    "experiment": "supply_capacity_calibration",
+                    "objective": obj,
+                    "n_layers": 1,
+                    "P": 14816,
+                    "c_inf": c_inf,
+                    "steps_per_epoch": 25,
+                    "trajectory": [
+                        {"epoch": 0, "c": 0.0},
+                        {"epoch": 150, "c": 0.05},
+                        {"epoch": 1500, "c": c_150},
+                        {"epoch": 5000, "c": c_inf},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
     summary = summarize_and_plot(
         demand_dir=dem_dir,
         supply_dir=sup_dir,
         alignment_dir=align_dir,
         figures_dir=tmp_path / "figures",
         tables_dir=tmp_path / "tables",
+    )
+    assert all(
+        r["eta_c_inf"] is not None
+        and r["eta_c_150"] is not None
+        and r["eta_c_150"] < r["eta_c_inf"]
+        and r["P_star_c_150"] > r["P_star_c_inf"]
+        for r in summary["alignment_rows"]
     )
     fig_names = {Path(p).name for p in summary["figures_written"]}
     for expected in (
@@ -241,7 +265,7 @@ def test_supply_defaults_and_milestone_mutation_probes() -> None:
     assert sc.weight_decay == 0.0
     assert default_max_epochs_for_objective("oa_uniform") == 40_000
     assert default_max_epochs_for_objective("mlm_15") == 25_000
-    assert default_max_epochs_for_objective("ar") == 2_500
+    assert default_max_epochs_for_objective("ar") == 4_000
     assert 4e-4 <= default_peak_lr_for_d_model(640) <= 3.0e-3
 
     from src.infosd.closed_loop.backbone import ProportionalConfig, ProportionalTransformer

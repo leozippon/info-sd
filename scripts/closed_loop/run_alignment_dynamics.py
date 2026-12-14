@@ -27,6 +27,7 @@ from src.infosd.closed_loop.alignment import (
 from src.infosd.closed_loop.backbone import PROPORTIONAL_LAYERS_ALIGNMENT, ProportionalConfig, canonicalize_struct_mode
 from src.infosd.closed_loop.data import ClosedLoopCorpus, init_closed_loop_distributed, load_holdout_sets, sanitize_json
 from src.infosd.closed_loop.demand_fit import predict_corpus_k_reuse
+from src.infosd.closed_loop.supply import ALIGNMENT_MATCHED_STEPS, extract_budget_matched_c
 
 
 def _load_json_auto(path: Path | None) -> dict[str, Any] | None:
@@ -89,6 +90,8 @@ def compute_all_preregistered_p_star(
                 k_m1024 = float(doc["K_reuse"])
 
     c_by_obj: dict[str, list[float]] = {"ar": [], "mlm_15": [], "oa_uniform": []}
+    c150_by_obj: dict[str, list[float]] = {"ar": [], "mlm_15": [], "oa_uniform": []}
+    cep150_by_obj: dict[str, list[float]] = {"ar": [], "mlm_15": [], "oa_uniform": []}
     for p in sorted(supply_dir.glob("*.json")):
         if p.name.endswith(".sha256"):
             continue
@@ -104,9 +107,19 @@ def compute_all_preregistered_p_star(
             if k_m64 is None and int(seq_doc.get("D_tokens", 0)) >= 15_000_000 and seq_doc.get("K_reuse") is not None:
                 k_m64 = float(seq_doc["K_reuse"])
         elif doc.get("experiment") == "supply_capacity_calibration":
+            is_mainline = (
+                str(doc.get("optimizer", "muon")) == "muon"
+                and str(doc.get("precision", "bf16")) == "bf16"
+                and abs(float(doc.get("weight_decay", 0.0))) < 1e-12
+            )
             obj = str(doc["objective"])
-            if obj in c_by_obj:
+            if is_mainline and obj in c_by_obj:
                 c_by_obj[obj].append(float(doc["c_inf"]))
+                mc = extract_budget_matched_c(doc)
+                if mc["c_eff_150ep"] is not None:
+                    c150_by_obj[obj].append(float(mc["c_eff_150ep"]))
+                if mc["c_at_epoch_150"] is not None:
+                    cep150_by_obj[obj].append(float(mc["c_at_epoch_150"]))
 
     # Closed-form Eq. (1) + Eq. (5) evaluation on actual 16M corpus cluster histograms (n_1, ..., n_M)
     if (k_m64 is None or k_m1024 is None) and all(
@@ -138,6 +151,14 @@ def compute_all_preregistered_p_star(
         obj: (float(sum(vals) / len(vals)) if vals else None)
         for obj, vals in c_by_obj.items()
     }
+    c_150_mean = {
+        obj: (float(sum(vals) / len(vals)) if vals else None)
+        for obj, vals in c150_by_obj.items()
+    }
+    c_ep150_mean = {
+        obj: (float(sum(vals) / len(vals)) if vals else None)
+        for obj, vals in cep150_by_obj.items()
+    }
     missing: list[str] = []
     if k_m64 is None:
         missing.append("K_reuse(M=64, 16M)")
@@ -159,23 +180,36 @@ def compute_all_preregistered_p_star(
         eff_struct_mode = canonicalize_struct_mode(struct_mode) if use_se3 else "none"
         k_val = float(k_m64 if m_cl == 64 else k_m1024)  # type: ignore[arg-type]
         c_val = float(c_inf_mean[obj])  # type: ignore[arg-type]
+        c150_val = c_150_mean.get(obj)
+        cep150_val = c_ep150_mean.get(obj)
         b_val = b_ext if use_se3 else 0.0
         entry = compute_theoretical_p_star(
-            k_reuse_bits=k_val, c_inf_bits_per_param=c_val, b_ext_bits=b_val
+            k_reuse_bits=k_val,
+            c_inf_bits_per_param=c_val,
+            b_ext_bits=b_val,
+            c_eff_150ep_bits_per_param=c150_val,
+            c_at_epoch_150_bits_per_param=cep150_val,
         )
         entry["struct_mode"] = eff_struct_mode
-        entry["eta_by_L"] = {
-            str(l_val): float(
-                c_val
-                * ProportionalConfig(l_val, obj, struct_mode=eff_struct_mode, use_se3=(eff_struct_mode == "se3_jitter")).exact_total_params
-                / max(1e-9, entry["net_demand_bits"])
+        eta_c_inf_by_l: dict[str, float] = {}
+        eta_c_150_by_l: dict[str, float | None] = {}
+        for l_val in PROPORTIONAL_LAYERS_ALIGNMENT:
+            p_l = float(
+                ProportionalConfig(l_val, obj, struct_mode=eff_struct_mode, use_se3=(eff_struct_mode == "se3_jitter")).exact_total_params
             )
-            for l_val in PROPORTIONAL_LAYERS_ALIGNMENT
-        }
+            denom = max(1e-9, float(entry["net_demand_bits"]))
+            eta_c_inf_by_l[str(l_val)] = float(c_val * p_l / denom)
+            eta_c_150_by_l[str(l_val)] = float(c150_val * p_l / denom) if c150_val is not None else None
+        entry["eta_by_L"] = eta_c_inf_by_l
+        entry["eta_c_inf_by_L"] = eta_c_inf_by_l
+        entry["eta_c_150_by_L"] = eta_c_150_by_l
         groups_out[g_name] = entry
 
     return {
+        "alignment_matched_steps": ALIGNMENT_MATCHED_STEPS,
         "c_inf_by_objective": c_inf_mean,
+        "c_eff_150ep_by_objective": c_150_mean,
+        "c_at_epoch_150_by_objective": c_ep150_mean,
         "K_reuse_m64": k_m64,
         "K_reuse_m1024": k_m1024,
         "B_ext": b_ext,
@@ -206,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--muon-lr", type=float, default=None)
     parser.add_argument("--lr-table", type=Path, default=None)
     parser.add_argument("--lr-mult", type=float, default=1.0)
-    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--weight-decay", type=float, default=0.0)
     parser.add_argument("--target-tokens-per-step", type=int, default=65536)
     parser.add_argument("--micro-batch-seqs", type=int, default=64)
     parser.add_argument("--eval-batch-size", type=int, default=64)

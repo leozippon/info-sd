@@ -19,7 +19,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.infosd.core.io import write_json_with_sha256
+from src.infosd.closed_loop.alignment import PRE_TAKEOFF_C_FLOOR
 from src.infosd.closed_loop.data import sanitize_json
+from src.infosd.closed_loop.supply import extract_budget_matched_c
 
 plt.rcParams.update(
     {
@@ -118,7 +120,7 @@ def summarize_and_plot(
             fit = doc.get("power_law_fit") or {}
             axes[0].errorbar(ms, ks, yerr=ses if np.any(ses > 0) else None, fmt="o", color="#1f77b4", label="Measured 7-pass")
             if "K_global" in fit and "A_n0" in fit and "alpha" in fit:
-                m_grid = np.geomspace(max(1.0, ms.min()), max(ms.max(), 512.0), 100)
+                m_grid = np.geomspace(max(1.0, ms.min()), max(ms.max(), 1024.0), 100)
                 k_grid = (fit["K_global"] + fit["A_n0"] * (m_grid ** fit["alpha"])) / 1e6
                 axes[0].plot(m_grid, k_grid, "--", color="#d62728", label=f"Fit M<=64 (alpha={fit['alpha']:.2f})")
             axes[0].set_xscale("log")
@@ -167,22 +169,44 @@ def summarize_and_plot(
     cap_docs = [d for d in supply_docs if d.get("experiment") == "supply_capacity_calibration"]
     bext_docs = [d for d in supply_docs if d.get("experiment") == "supply_external_b_ext"]
 
-    supply_rows = [
-        {
-            "objective": d["objective"],
-            "n_layers": d["n_layers"],
-            "P": d["P"],
-            "c_inf": d["c_inf"],
-            "c_inf_se_3set": d.get("c_inf_se_3set", 0.0),
-            "E_mem": d.get("E_mem"),
-            "optimizer": d.get("optimizer", "muon"),
-            "precision": d.get("precision", "bf16"),
-            "weight_decay": d.get("weight_decay", 0.0),
-            "converged_plateau": d.get("converged_plateau"),
-        }
-        for d in cap_docs
-    ]
+    cinf_by_obj_vals: dict[str, list[float]] = {}
+    c150_by_obj_vals: dict[str, list[float]] = {}
+    cep150_by_obj_vals: dict[str, list[float]] = {}
+    supply_rows: list[dict[str, Any]] = []
+    for d in cap_docs:
+        mc = extract_budget_matched_c(d)
+        obj = str(d["objective"])
+        is_mainline = (
+            str(d.get("optimizer", "muon")) == "muon"
+            and str(d.get("precision", "bf16")) == "bf16"
+            and abs(float(d.get("weight_decay", 0.0))) < 1e-12
+        )
+        if is_mainline:
+            cinf_by_obj_vals.setdefault(obj, []).append(float(d["c_inf"]))
+            if mc["c_eff_150ep"] is not None:
+                c150_by_obj_vals.setdefault(obj, []).append(float(mc["c_eff_150ep"]))
+            if mc["c_at_epoch_150"] is not None:
+                cep150_by_obj_vals.setdefault(obj, []).append(float(mc["c_at_epoch_150"]))
+        supply_rows.append(
+            {
+                "objective": obj,
+                "n_layers": d["n_layers"],
+                "P": d["P"],
+                "c_inf": d["c_inf"],
+                "c_inf_se_3set": d.get("c_inf_se_3set", 0.0),
+                "c_eff_150ep": mc["c_eff_150ep"],
+                "c_at_epoch_150": mc["c_at_epoch_150"],
+                "E_mem": d.get("E_mem"),
+                "optimizer": d.get("optimizer", "muon"),
+                "precision": d.get("precision", "bf16"),
+                "weight_decay": d.get("weight_decay", 0.0),
+                "converged_plateau": d.get("converged_plateau"),
+            }
+        )
     _write_csv(tables_dir / "supply_calibration_summary.csv", supply_rows)
+    cinf_lookup = {k: float(sum(v) / len(v)) for k, v in cinf_by_obj_vals.items() if v}
+    c150_lookup = {k: float(sum(v) / len(v)) for k, v in c150_by_obj_vals.items() if v}
+    cep150_lookup = {k: float(sum(v) / len(v)) for k, v in cep150_by_obj_vals.items() if v}
 
     if cap_docs or bext_docs:
         fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0))
@@ -254,15 +278,64 @@ def summarize_and_plot(
         e_mem = _find_e_crossing(eps, dh_inst, 0.05)
         w_win = (e_mem / e_gen) if (e_mem is not None and e_gen is not None and e_gen > 0) else None
         final = ckpts[-1]
+        obj = str(d["objective"])
+        p_tot = float(d["P"])
+        k_reuse = float(d["K_reuse"]) if d.get("K_reuse") is not None else None
+        b_ext_v = float(d.get("B_ext", 0.0) or 0.0)
+        net_dem = max(0.0, k_reuse - b_ext_v) if k_reuse is not None else None
+
+        c_inf_v = float(d["c_inf"]) if d.get("c_inf") is not None else cinf_lookup.get(obj)
+        p_star_inf = (
+            float(d.get("P_star_c_inf", d["P_star"]))
+            if (d.get("P_star_c_inf") is not None or d.get("P_star") is not None)
+            else ((net_dem / c_inf_v) if (net_dem is not None and c_inf_v is not None and c_inf_v > 0.0) else None)
+        )
+        eta_inf = (
+            float(d.get("eta_c_inf", d["eta"]))
+            if (d.get("eta_c_inf") is not None or d.get("eta") is not None)
+            else ((p_tot / p_star_inf) if (p_star_inf is not None and p_star_inf > 0.0) else None)
+        )
+
+        c_150_v = float(d["c_eff_150ep"]) if d.get("c_eff_150ep") is not None else c150_lookup.get(obj)
+        c_ep150_v = float(d["c_at_epoch_150"]) if d.get("c_at_epoch_150") is not None else cep150_lookup.get(obj)
+        if c_150_v is None:
+            c_150_stat = str(d.get("c_150_status") or "unavailable")
+            p_star_150 = float(d["P_star_c_150"]) if d.get("P_star_c_150") is not None else None
+            eta_150 = float(d["eta_c_150"]) if d.get("eta_c_150") is not None else None
+        elif c_150_v <= PRE_TAKEOFF_C_FLOOR:
+            c_150_stat = "pre_takeoff"
+            p_star_150 = None
+            eta_150 = (c_150_v * p_tot / net_dem) if (net_dem is not None and net_dem > 0.0) else None
+        else:
+            c_150_stat = "measured"
+            p_star_150 = (
+                float(d["P_star_c_150"])
+                if d.get("P_star_c_150") is not None
+                else ((net_dem / c_150_v) if net_dem is not None else None)
+            )
+            eta_150 = (
+                float(d["eta_c_150"])
+                if d.get("eta_c_150") is not None
+                else ((c_150_v * p_tot / net_dem) if (net_dem is not None and net_dem > 0.0) else None)
+            )
+
         align_rows.append(
             {
                 "group_name": d["group_name"],
-                "objective": d["objective"],
+                "objective": obj,
                 "struct_mode": d.get("struct_mode", "none"),
                 "n_layers": d["n_layers"],
                 "P": d["P"],
-                "P_star": d.get("P_star"),
-                "eta": d.get("eta"),
+                "c_inf": c_inf_v,
+                "P_star": p_star_inf,
+                "P_star_c_inf": p_star_inf,
+                "eta": eta_inf,
+                "eta_c_inf": eta_inf,
+                "c_eff_150ep": c_150_v,
+                "c_at_epoch_150": c_ep150_v,
+                "c_150_status": c_150_stat,
+                "P_star_c_150": p_star_150,
+                "eta_c_150": eta_150,
                 "peak_delta_h_reuse": float(np.max(dh_reuse)),
                 "final_delta_h_global_cal": float(final["delta_h_global_cal"]),
                 "final_delta_h_cluster": float(final["delta_h_cluster"]),
@@ -278,7 +351,7 @@ def summarize_and_plot(
     summary["alignment_rows"] = align_rows
 
     if align_docs:
-        fig, axes = plt.subplots(1, 2, figsize=(11.0, 4.2))
+        fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.2))
         grp_colors = {
             "m64_ar": "#d62728",
             "m64_mlm15": "#1f77b4",
@@ -294,10 +367,14 @@ def summarize_and_plot(
             ps = [r["P"] / 1e6 for r in sub]
             ys = [r["peak_delta_h_reuse"] for r in sub]
             axes[0].plot(ps, ys, "o-", color=col, label=g_name)
-            etas = [r["eta"] for r in sub if r["eta"] is not None]
-            y_eta = [r["peak_delta_h_reuse"] for r in sub if r["eta"] is not None]
-            if etas:
-                axes[1].plot(etas, y_eta, "o-", color=col, label=g_name)
+            etas_inf = [r["eta_c_inf"] for r in sub if r["eta_c_inf"] is not None and r["eta_c_inf"] > 0.0]
+            y_eta_inf = [r["peak_delta_h_reuse"] for r in sub if r["eta_c_inf"] is not None and r["eta_c_inf"] > 0.0]
+            if etas_inf:
+                axes[1].plot(etas_inf, y_eta_inf, "o-", color=col, label=g_name)
+            etas_150 = [r["eta_c_150"] for r in sub if r["eta_c_150"] is not None and r["eta_c_150"] > 0.0]
+            y_eta_150 = [r["peak_delta_h_reuse"] for r in sub if r["eta_c_150"] is not None and r["eta_c_150"] > 0.0]
+            if etas_150:
+                axes[2].plot(etas_150, y_eta_150, "o-", color=col, label=g_name)
         axes[0].set_xscale("log")
         axes[0].set_xlabel(r"Parameters $P$ (M)")
         axes[0].set_ylabel(r"Peak $\Delta h_{\mathrm{reuse}}$ (bits/res)")
@@ -306,10 +383,17 @@ def summarize_and_plot(
 
         axes[1].axvline(1.0, color="#111111", ls="--", lw=1.2, label=r"$\eta = 1$")
         axes[1].set_xscale("log")
-        axes[1].set_xlabel(r"Supply-Demand Ratio $\eta = cP / [K_{\mathrm{reuse}} - B_{\mathrm{ext}}]_+$")
+        axes[1].set_xlabel(r"Asymptotic Ratio $\eta(c_\infty) = c_\infty P / [K_{\mathrm{reuse}} - B_{\mathrm{ext}}]_+$")
         axes[1].set_ylabel(r"Peak $\Delta h_{\mathrm{reuse}}$ (bits/res)")
-        axes[1].set_title(r"Supply-Demand Collapse at $\eta \approx 1$")
+        axes[1].set_title(r"Collapse vs Asymptotic $\eta(c_\infty)$")
         axes[1].legend(fontsize=7.5)
+
+        axes[2].axvline(1.0, color="#111111", ls="--", lw=1.2, label=r"$\eta_{150} = 1$")
+        axes[2].set_xscale("log")
+        axes[2].set_xlabel(r"150-Epoch Ratio $\eta(c_{150}) = c_{150} P / [K_{\mathrm{reuse}} - B_{\mathrm{ext}}]_+$")
+        axes[2].set_ylabel(r"Peak $\Delta h_{\mathrm{reuse}}$ (bits/res)")
+        axes[2].set_title(r"Collapse vs 150-Epoch Matched $\eta(c_{150})$")
+        axes[2].legend(fontsize=7.5)
         fig.tight_layout()
         p_col = figures_dir / "supply-demand-collapse.png"
         fig.savefig(p_col, bbox_inches="tight")

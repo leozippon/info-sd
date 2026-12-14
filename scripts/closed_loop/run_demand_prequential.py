@@ -245,7 +245,11 @@ def _run_estimator(
     raise ValueError(f"Unknown estimator {estimator!r}")
 
 
+DEFAULT_M_VALUES: tuple[int, ...] = (16, 32, 64, 128, 256, 512, 1024)
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--corpus-path", type=Path, default=None)
     parser.add_argument("--reserved-path", type=Path, default=None)
@@ -279,11 +283,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--eval-batch-size", type=int, default=64)
     parser.add_argument("--n-chunks", type=int, default=16)
     parser.add_argument("--n-rungs", type=int, default=8)
-    parser.add_argument("--chunk-min-steps", type=int, default=40)
+    parser.add_argument("--chunk-min-steps", type=int, default=120)
     parser.add_argument("--chunk-max-steps", type=int, default=2000)
     parser.add_argument("--final-replay-max-steps", type=int, default=8000)
     parser.add_argument("--seed", type=int, default=20261213)
     parser.add_argument("--sweep-m", type=int, nargs="*", default=None)
+    parser.add_argument("--m-values", type=int, nargs="+", default=list(DEFAULT_M_VALUES))
     parser.add_argument("--fixed-n-per-cluster", type=int, default=64)
     parser.add_argument("--sweep-n", type=int, nargs="*", default=None)
     parser.add_argument("--fixed-m", type=int, default=64)
@@ -328,6 +333,12 @@ def main(argv: list[str] | None = None) -> int:
             final_replay_max_steps=args.final_replay_max_steps,
             seed=args.seed,
         )
+
+        m_sweep_list: list[int] | None = None
+        if args.sweep_m is not None:
+            m_sweep_list = list(args.sweep_m) if len(args.sweep_m) > 0 else list(args.m_values)
+        elif any(tok == "--m-values" or tok.startswith("--m-values=") for tok in raw_argv):
+            m_sweep_list = list(args.m_values)
 
         payload: dict[str, Any]
         if args.b_ext_contrast:
@@ -376,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
                 **mode_results,
                 "b_ext_summary": b_ext_summary,
             }
-        elif args.sweep_m:
+        elif m_sweep_list:
             runs_m: list[dict[str, Any]] = []
             syn_store = None
             if args.corpus_kind == "synthetic":
@@ -384,7 +395,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 syn_store = SyntheticPoolStore(args.corpus_path)
 
-            for m_val in args.sweep_m:
+            for m_val in m_sweep_list:
                 res_c = default_res
                 f_c = default_f
                 if args.corpus_kind == "synthetic":
