@@ -2698,32 +2698,65 @@ def _slice_unpacked_per_cluster(unp: dict[str, Any], k_per_cluster: int) -> dict
 
 def _foldseek_verify_and_repair_selection(
     *,
-    fams: list[str],
-    train_sel: dict[str, list[int]],
-    res_sets_sel: list[dict[str, list[int]]],
-    clean_train_pool: dict[str, list[int]],
-    clean_res_pool: dict[str, list[int]],
+    candidate_fams: list[str],
+    target_count: int,
+    all_train_pools: dict[str, list[int]],
+    all_res_pools: dict[str, list[int]],
     n_train: int,
     r_per_set: int,
+    target_mean_len: float,
+    rng: np.random.Generator,
     pool: dict[str, Any],
     f_records_audit: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]],
     foldseek_bin: Path,
     work_dir: Path,
     threads: int,
     label: str,
-) -> tuple[float, float]:
-    """Exhaustive Layer-A Foldseek TM < 0.50 verification & in-place length-matched repair."""
+) -> tuple[list[str], dict[str, list[int]], list[dict[str, list[int]]], float, float]:
+    """Exhaustive Layer-A Foldseek TM < 0.50 verification with in-place repair & spare-family swapping."""
     lengths = pool["lengths"]
+    clean_train_pool: dict[str, list[int]] = {}
+    clean_res_pool: dict[str, list[int]] = {}
+    train_sel: dict[str, list[int]] = {}
+    res_sets_sel: list[dict[str, list[int]]] = [{}, {}, {}]
+    evicted_global: set[int] = set()
     verified_fs: set[int] = set()
+
+    def _init_fam(f: str) -> bool:
+        tr_p = [i for i in all_train_pools[f] if i not in evicted_global]
+        rs_p = [i for i in all_res_pools[f] if i not in evicted_global]
+        if len(tr_p) < n_train or len(rs_p) < N_HOLDOUT_SETS * r_per_set:
+            return False
+        clean_train_pool[f] = tr_p
+        clean_res_pool[f] = rs_p
+        train_sel[f] = select_length_matched_subset(tr_p, lengths, n_train, target_mean_len, rng)
+        for s_id in range(N_HOLDOUT_SETS):
+            res_sets_sel[s_id][f] = rs_p[s_id * r_per_set : (s_id + 1) * r_per_set]
+        return True
+
+    active_fams: list[str] = []
+    spare_cursor = 0
+    while len(active_fams) < target_count and spare_cursor < len(candidate_fams):
+        f_c = candidate_fams[spare_cursor]
+        spare_cursor += 1
+        if _init_fam(f_c):
+            active_fams.append(f_c)
+
     last_ctm, last_dtm = 0.0, 0.0
-    for _round in range(5):
+    n_swapped = 0
+    for _round in range(10):
         sel_idx = sorted(
-            {i for f in fams for i in train_sel[f]}
-            | {i for s_id in range(N_HOLDOUT_SETS) for f in fams for i in res_sets_sel[s_id][f]}
+            {i for f in active_fams for i in train_sel[f]}
+            | {i for s_id in range(N_HOLDOUT_SETS) for f in active_fams for i in res_sets_sel[s_id][f]}
         )
         unchk = [i for i in sel_idx if i not in verified_fs]
         if not unchk:
-            return last_ctm, last_dtm
+            log(
+                f"{label} Layer A Foldseek clean ({len(active_fams)}/{target_count} fams, "
+                f"swapped={n_swapped}, max_chain_tm={last_ctm:.4f}, max_dom60_alntm={last_dtm:.4f})"
+            )
+            return active_fams, train_sel, res_sets_sel, last_ctm, last_dtm
+
         t_rec = [
             (
                 f"t_{i}",
@@ -2738,17 +2771,27 @@ def _foldseek_verify_and_repair_selection(
         )
         last_ctm, last_dtm = float(max_ctm), float(max_dtm)
         ev_fs = {int(k[2:]) for k in fs_v}
+        evicted_global.update(ev_fs)
         for i in unchk:
             if i not in ev_fs:
                 verified_fs.add(i)
         if not ev_fs:
-            log(f"{label} Layer A Foldseek clean (max_chain_tm={max_ctm:.4f}, max_dom60_alntm={max_dtm:.4f})")
-            return last_ctm, last_dtm
-        for f in fams:
+            log(
+                f"{label} Layer A Foldseek clean ({len(active_fams)}/{target_count} fams, "
+                f"swapped={n_swapped}, max_chain_tm={max_ctm:.4f}, max_dom60_alntm={max_dtm:.4f})"
+            )
+            return active_fams, train_sel, res_sets_sel, last_ctm, last_dtm
+
+        next_active: list[str] = []
+        for f in active_fams:
             clean_train_pool[f] = [i for i in clean_train_pool[f] if i not in ev_fs]
             clean_res_pool[f] = [i for i in clean_res_pool[f] if i not in ev_fs]
             if len(clean_res_pool[f]) < N_HOLDOUT_SETS * r_per_set or len(clean_train_pool[f]) < n_train:
-                raise RuntimeError(f"{label} Foldseek eviction exhausted family {f}")
+                train_sel.pop(f, None)
+                for s_id in range(N_HOLDOUT_SETS):
+                    res_sets_sel[s_id].pop(f, None)
+                n_swapped += 1
+                continue
             for s_id in range(N_HOLDOUT_SETS):
                 res_sets_sel[s_id][f] = clean_res_pool[f][s_id * r_per_set : (s_id + 1) * r_per_set]
             used = set(train_sel[f]) - ev_fs
@@ -2758,7 +2801,26 @@ def _foldseek_verify_and_repair_selection(
                     old_l = int(lengths[train_sel[f][pos]])
                     rp = min(range(len(avail)), key=lambda k: abs(int(lengths[avail[k]]) - old_l))
                     train_sel[f][pos] = avail.pop(rp)
-    raise RuntimeError(f"{label} Foldseek verification did not converge")
+            next_active.append(f)
+
+        while len(next_active) < target_count and spare_cursor < len(candidate_fams):
+            f_c = candidate_fams[spare_cursor]
+            spare_cursor += 1
+            if _init_fam(f_c):
+                next_active.append(f_c)
+        active_fams = next_active
+
+    # Final safety filter: keep only families whose entire selection is verified Foldseek-clean
+    clean_final = [
+        f for f in active_fams
+        if all(i in verified_fs for i in train_sel[f])
+        and all(i in verified_fs for s_id in range(N_HOLDOUT_SETS) for i in res_sets_sel[s_id][f])
+    ]
+    log(
+        f"{label} Foldseek finished max rounds with {len(clean_final)}/{target_count} strictly verified families "
+        f"(swapped={n_swapped})"
+    )
+    return clean_final, train_sel, res_sets_sel, last_ctm, last_dtm
 
 
 def cmd_emit_inter_extended(args: argparse.Namespace) -> None:
@@ -2864,8 +2926,8 @@ def cmd_emit_inter_extended(args: argparse.Namespace) -> None:
     if omg_count != 0:
         raise RuntimeError(f"Expected OMG_count == 0 in curated pool, found {omg_count}")
 
-    # Expand all candidate families with >= 10 direct seeds (unmapped expansion typically grows 2-3x)
-    expand_fams = sorted(f for f, idxs in seed_by_fam.items() if len(idxs) >= 10)
+    # Expand all candidate families with >= 7 direct seeds (extra Foldseek spares for M=4096 at n_0=32)
+    expand_fams = sorted(f for f, idxs in seed_by_fam.items() if len(idxs) >= 7)
     log(
         f"Auditing {len(total_curated_fams_non_heldout):,} non-heldout curated families "
         f"(excluded {len(heldout_f_cath_tops)} held-out CATH topologies); expanding {len(expand_fams):,} candidate families"
@@ -2997,53 +3059,44 @@ def cmd_emit_inter_extended(args: argparse.Namespace) -> None:
 
     new_receipts: dict[str, Any] = {}
 
-    # 1) Materialize nested n_0 = 64 M=2048 (and M=4096 if >= 4096 clean families qualify!)
-    n64_m2048_ok = depth_audit["n64_r2_total_families"] >= 2048
-    n64_m4096_ok = depth_audit["n64_r2_total_families"] >= 4096
-
-    if n64_m2048_ok:
-        if depth_audit["n64_r8_total_families"] >= 2048:
-            r2048, cand_2048, res_pool_2048, tr_pool_2048 = 8, new_n64_r8, res_r8, tr_r8
-        elif depth_audit["n64_r4_total_families"] >= 2048:
-            r2048, cand_2048, res_pool_2048, tr_pool_2048 = 4, new_n64_r4, res_r4, tr_r4
-        else:
-            r2048, cand_2048, res_pool_2048, tr_pool_2048 = 2, new_n64_r2, res_r2, tr_r2
-
-        # If M=4096 also qualifies at n_0=64, use the M=4096 regime across both so M=2048 is an exact prefix of M=4096!
-        if n64_m4096_ok:
-            if depth_audit["n64_r8_total_families"] >= 4096:
-                r_use, cand_all_n64, res_pool_n64, tr_pool_n64 = 8, new_n64_r8, res_r8, tr_r8
-            elif depth_audit["n64_r4_total_families"] >= 4096:
-                r_use, cand_all_n64, res_pool_n64, tr_pool_n64 = 4, new_n64_r4, res_r4, tr_r4
-            else:
-                r_use, cand_all_n64, res_pool_n64, tr_pool_n64 = 2, new_n64_r2, res_r2, tr_r2
-            extra_fams_n64 = cand_all_n64[:3072]
-            emit_ms_n64 = (2048, 4096)
-        else:
-            r_use, res_pool_n64, tr_pool_n64 = r2048, res_pool_2048, tr_pool_2048
-            extra_fams_n64 = cand_2048[:1024]
-            emit_ms_n64 = (2048,)
-
-        n64_tr_sel = {f: select_length_matched_subset(tr_pool_n64[f], lengths, 64, target_mean_len, rng) for f in extra_fams_n64}
-        n64_res_sel: list[dict[str, list[int]]] = [
-            {f: res_pool_n64[f][s_id * r_use : (s_id + 1) * r_use] for f in extra_fams_n64}
-            for s_id in range(N_HOLDOUT_SETS)
-        ]
-        _foldseek_verify_and_repair_selection(
-            fams=extra_fams_n64,
-            train_sel=n64_tr_sel,
-            res_sets_sel=n64_res_sel,
-            clean_train_pool={f: list(tr_pool_n64[f]) for f in extra_fams_n64},
-            clean_res_pool={f: list(res_pool_n64[f]) for f in extra_fams_n64},
+    # 1) Materialize nested n_0 = 64 M=2048 (and M=4096 if >= 4096 clean families qualify post-Foldseek!)
+    n64_m4096_emitted = False
+    n64_regimes = [
+        (8, new_n64_r8, res_r8, tr_r8),
+        (4, new_n64_r4, res_r4, tr_r4),
+        (2, new_n64_r2, res_r2, tr_r2),
+    ]
+    n64_done = False
+    for r_try, cand_try, res_pool_try, tr_pool_try in n64_regimes:
+        if 1024 + len(cand_try) < 2048:
+            continue
+        tgt_extra = 3072 if (1024 + len(cand_try) >= 4096) else 1024
+        clean_extra_n64, n64_tr_sel, n64_res_sel, _, _ = _foldseek_verify_and_repair_selection(
+            candidate_fams=cand_try,
+            target_count=tgt_extra,
+            all_train_pools=tr_pool_try,
+            all_res_pools=res_pool_try,
             n_train=64,
-            r_per_set=r_use,
+            r_per_set=r_try,
+            target_mean_len=target_mean_len,
+            rng=rng,
             pool=pool,
             f_records_audit=f_records_audit,
             foldseek_bin=foldseek_bin,
             work_dir=work_dir,
             threads=threads,
-            label=f"inter_n64_M{emit_ms_n64[-1]}",
+            label=f"inter_n64_r{r_try}_M{1024 + tgt_extra}",
         )
+        depth_audit[f"post_foldseek_n64_r{r_try}_clean_total"] = 1024 + len(clean_extra_n64)
+        if len(clean_extra_n64) < 1024:
+            log(f"inter_n64_r{r_try} yielded {1024 + len(clean_extra_n64)} < 2048 post-Foldseek; falling back to next r_per_set")
+            continue
+
+        r_use = r_try
+        emit_ms_n64 = (2048, 4096) if len(clean_extra_n64) >= 3072 else (2048,)
+        extra_fams_n64 = clean_extra_n64[: (3072 if 4096 in emit_ms_n64 else 1024)]
+        n64_m4096_emitted = 4096 in emit_ms_n64
+        n64_done = True
 
         # Extract real 3Di for all finalized extra_fams_n64 chains once
         fin_idx_n64 = sorted(
@@ -3125,25 +3178,24 @@ def cmd_emit_inter_extended(args: argparse.Namespace) -> None:
                         **rec_r, "path": str(inter64_dir / f"reserved_M{m_tgt}.npz")
                     }
             depth_audit["materialized_tiers"].append({"regime": "inter_cluster_n64", "M": m_tgt, "n_0": 64, "r_per_set": r_use})
+        break
+    if not n64_done:
+        log("Warning: fewer than 2048 families qualified post-Foldseek at n_0=64")
 
-    # 2) Fallback nested n_0 = 32 ladder up to M=4096 if n_0 = 64 < 4096 while n_0 = 32 >= 4096
-    if not n64_m4096_ok and depth_audit["n32_r2_total_families"] >= 4096:
+    # 2) Fallback nested n_0 = 32 ladder up to M=4096 if n_0 = 64 < 4096 while n_0 = 32 >= 2048
+    if not n64_m4096_emitted and depth_audit["n32_r2_total_families"] >= 2048:
         inter32_dir.mkdir(parents=True, exist_ok=True)
         r32 = 2
-        extra_3072 = new_n32_r2[:3072]
-        n32_tr_sel = {f: select_length_matched_subset(tr_r2[f], lengths, 32, target_mean_len, rng) for f in extra_3072}
-        n32_res_sel: list[dict[str, list[int]]] = [
-            {f: res_r2[f][s_id * r32 : (s_id + 1) * r32] for f in extra_3072}
-            for s_id in range(N_HOLDOUT_SETS)
-        ]
-        _foldseek_verify_and_repair_selection(
-            fams=extra_3072,
-            train_sel=n32_tr_sel,
-            res_sets_sel=n32_res_sel,
-            clean_train_pool={f: list(tr_r2[f]) for f in extra_3072},
-            clean_res_pool={f: list(res_r2[f]) for f in extra_3072},
+        tgt_extra_n32 = 3072 if depth_audit["n32_r2_total_families"] >= 4096 else 1024
+        clean_extra_n32, n32_tr_sel, n32_res_sel, _, _ = _foldseek_verify_and_repair_selection(
+            candidate_fams=new_n32_r2,
+            target_count=tgt_extra_n32,
+            all_train_pools=tr_r2,
+            all_res_pools=res_r2,
             n_train=32,
             r_per_set=r32,
+            target_mean_len=target_mean_len,
+            rng=rng,
             pool=pool,
             f_records_audit=f_records_audit,
             foldseek_bin=foldseek_bin,
@@ -3151,31 +3203,40 @@ def cmd_emit_inter_extended(args: argparse.Namespace) -> None:
             threads=threads,
             label="inter_n32_M4096",
         )
+        max_n32_total = 1024 + len(clean_extra_n32)
+        depth_audit["post_foldseek_n32_r2_clean_total"] = max_n32_total
+        emit_ms_n32 = [m for m in (64, 128, 256, 512, 1024, 2048, 4096) if m <= max_n32_total]
+        max_extra_needed = max(0, max(emit_ms_n32) - 1024) if emit_ms_n32 else 0
+        extra_3072 = clean_extra_n32[:max_extra_needed]
+
         fin_idx_n32 = sorted(
             {i for f in extra_3072 for i in n32_tr_sel[f]}
             | {i for s_id in range(N_HOLDOUT_SETS) for f in extra_3072 for i in n32_res_sel[s_id][f]}
         )
-        z1_n32 = extract_3di_batch(
-            foldseek_bin,
-            [
-                (
-                    f"p_{i}",
-                    pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])],
-                    pool["ca_f16"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])].astype(np.float32),
-                    pool["coord_mask"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])],
-                )
-                for i in fin_idx_n32
-            ],
-            work_dir,
-            threads,
-            batch_size=40000,
+        z1_n32 = (
+            extract_3di_batch(
+                foldseek_bin,
+                [
+                    (
+                        f"p_{i}",
+                        pool["tokens"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])],
+                        pool["ca_f16"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])].astype(np.float32),
+                        pool["coord_mask"][int(pool["offsets"][i]) : int(pool["offsets"][i + 1])],
+                    )
+                    for i in fin_idx_n32
+                ],
+                work_dir,
+                threads,
+                batch_size=40000,
+            )
+            if fin_idx_n32
+            else {}
         )
         # Prefix 0..1023: uniformly slice train_M1024 to 32/cluster and reserved_M1024 to 2/cluster
         tr1024_32 = _slice_unpacked_per_cluster(tr1024, 32)
         res1024_2 = [_slice_unpacked_per_cluster(res1024_sets[s_id], r32) for s_id in range(N_HOLDOUT_SETS)]
-        # Group prefix rows by cluster_id for exact nested slicing at M in {64, 128, 256, 512, 1024, 2048, 4096}
         fams_4096_n32 = fams_1024 + extra_3072
-        for m_tgt in (64, 128, 256, 512, 1024, 2048, 4096):
+        for m_tgt in emit_ms_n32:
             fams_m = fams_4096_n32[:m_tgt]
             keep_pre = [idx for idx, cid in enumerate(tr1024_32["cluster_ids"]) if cid < m_tgt]
             tr_toks = [tr1024_32["tokens_list"][i] for i in keep_pre]
