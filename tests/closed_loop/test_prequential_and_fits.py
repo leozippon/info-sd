@@ -1309,8 +1309,19 @@ def test_pure_python_natural_extrapolation_suite_e2e(tmp_path: Path) -> None:
     np.stack(shas_l, axis=0).astype(np.uint8).tofile(s0_dir / "seq_sha256.bin")
     offs.tofile(s0_dir / "offsets.bin")
     (s0_dir / "shard_manifest.json").write_text(
-        json.dumps({"source_tag": "foldseek_cath50", "structure_kind": "experimental", "n_chains": n_c}),
+        json.dumps({"source_tag": "foldseek_afdb_proteome_000", "structure_kind": "experimental", "n_chains": n_c}),
         encoding="utf-8",
+    )
+    # Add an extra curated .npz containing raw CATH (without prefix), Pfam (without prefix), AND forbidden OMG/ZLFAM rows
+    extra_npz = tmp_path / "extra_curated.npz"
+    ex_toks = [rng.integers(0, 20, size=60, dtype=np.uint8) for _ in range(14)]
+    ex_fams = ["1.10.1.10"] * 2 + ["1.10.5.10"] * 4 + ["PF00069"] * 4 + ["OMG:bucket_1"] * 2 + ["ZLFAM_0001"] * 2
+    np.savez(
+        extra_npz,
+        tokens_flat=np.concatenate(ex_toks).astype(np.uint8),
+        offsets=np.arange(0, 15 * 60, 60, dtype=np.int64),
+        lengths=np.full(14, 60, dtype=np.int32),
+        cluster_ids=np.array(ex_fams, dtype=str),
     )
 
     parser = build_parser()
@@ -1321,6 +1332,8 @@ def test_pure_python_natural_extrapolation_suite_e2e(tmp_path: Path) -> None:
             str(shards_dir),
             "--holdouts-dir",
             str(holdouts_dir),
+            "--extra-curated-npz",
+            str(extra_npz),
             "--output-dir",
             str(out_dir),
             "--full-pool-target-tokens",
@@ -1334,8 +1347,12 @@ def test_pure_python_natural_extrapolation_suite_e2e(tmp_path: Path) -> None:
     audit = json.loads((out_dir / "tier_uniformity_audit.json").read_text(encoding="utf-8"))
     assert audit["total_omg_count"] == 0
     assert audit["zero_leakage_summary"]["evicted_sha_dup_or_holdout"] >= 1
+    assert audit["zero_leakage_summary"]["evicted_non_curated_or_zlfam_omg"] == 4
+    assert audit["zero_leakage_summary"]["n_curated_pf_families"] == 1
     assert (out_dir / "demand_scaling" / "cath25m_full" / "train_25m.npz").is_file()
-    assert (out_dir / "demand_scaling" / "cath25m_full" / "cluster_counts.json").is_file()
+    cc_doc = json.loads((out_dir / "demand_scaling" / "cath25m_full" / "cluster_counts.json").read_text(encoding="utf-8"))
+    assert all(k.startswith("CATH:") for k in cc_doc["cluster_counts"])
+    assert (out_dir / "demand_scaling" / "distribution_pruned" / "train_pruned_ncap8.npz").is_file()
     assert (out_dir / "demand_scaling" / "distribution_pruned" / "train_pruned_ncap16.npz").is_file()
     assert (out_dir / "demand_scaling" / "distribution_pruned" / "reserved_pruned_ncap16_set0.npz").is_file()
     assert (out_dir / "demand_scaling" / "distribution_pruned" / "pruning_cluster_counts.json").is_file()

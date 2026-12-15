@@ -114,19 +114,27 @@ def main(argv: list[str] | None = None) -> int:
             if "holdout_counts" in mf:
                 pool_rec["holdout_counts"] = mf["holdout_counts"]
         pool_rec["true_demand"] = true_demand
-        if args.paired_sx and (pdir / "multimodal_params.npz").is_file():
+        if args.paired_sx:
             import numpy as np
 
-            mm_p = MultimodalTrackParams.from_npz(np.load(pdir / "multimodal_params.npz", allow_pickle=False))
-            pool_rec["paired_sx_true_demand"] = compute_paired_sx_true_demand(
-                ham,
-                mm_p,
-                m_grid=args.m_grid,
-                n_grid=args.n_grid,
-                eps_res_cutoff=args.eps_res_cutoff,
-                device=args.device,
-                batch_size=args.batch_size,
-            )
+            mm_p: MultimodalTrackParams | None = None
+            if (pdir / "multimodal_params.npz").is_file():
+                with np.load(pdir / "multimodal_params.npz", allow_pickle=False) as mm_npz:
+                    mm_p = MultimodalTrackParams.from_npz(mm_npz)
+            else:
+                with np.load(pdir / "hamiltonian_params.npz", allow_pickle=False) as ham_npz:
+                    if "z1_axis_4" in ham_npz.files:
+                        mm_p = MultimodalTrackParams.from_npz(ham_npz)
+            if mm_p is not None:
+                pool_rec["paired_sx_true_demand"] = compute_paired_sx_true_demand(
+                    ham,
+                    mm_p,
+                    m_grid=args.m_grid,
+                    n_grid=args.n_grid,
+                    eps_res_cutoff=args.eps_res_cutoff,
+                    device=args.device,
+                    batch_size=args.batch_size,
+                )
         if args.audit_leakage and (pdir / "manifest.json").is_file():
             pool_rec["zero_leakage_audit"] = audit_synthetic_pool_zero_leakage(pdir)
         if args.run_statistical_baselines and (pdir / "manifest.json").is_file():
