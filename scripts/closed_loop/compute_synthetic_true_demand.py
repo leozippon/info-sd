@@ -16,11 +16,15 @@ if str(REPO_ROOT) not in sys.path:
 from src.infosd.closed_loop.data import sanitize_json
 from src.infosd.core.io import write_json_with_sha256
 from src.infosd.synthetic_pool.hamiltonian import SyntheticHamiltonian
+from src.infosd.synthetic_pool.multimodal_tracks import MultimodalTrackParams
 from src.infosd.synthetic_pool.true_demand import (
     DEFAULT_EPS_RES_CUTOFF,
     DEFAULT_M_GRID,
     DEFAULT_N_GRID,
+    audit_synthetic_pool_zero_leakage,
+    compute_paired_sx_true_demand,
     compute_synthetic_true_demand,
+    run_synthetic_statistical_prequential_baselines,
 )
 
 
@@ -67,6 +71,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--m-grid", type=int, nargs="+", default=list(DEFAULT_M_GRID))
     parser.add_argument("--n-grid", type=int, nargs="+", default=list(DEFAULT_N_GRID))
     parser.add_argument("--eps-res-cutoff", type=float, default=DEFAULT_EPS_RES_CUTOFF)
+    parser.add_argument("--audit-leakage", action="store_true")
+    parser.add_argument("--run-statistical-baselines", action="store_true")
+    parser.add_argument("--baseline-m", type=int, default=64)
+    parser.add_argument("--paired-sx", action="store_true")
     parser.add_argument(
         "--device",
         type=str,
@@ -106,6 +114,37 @@ def main(argv: list[str] | None = None) -> int:
             if "holdout_counts" in mf:
                 pool_rec["holdout_counts"] = mf["holdout_counts"]
         pool_rec["true_demand"] = true_demand
+        if args.paired_sx and (pdir / "multimodal_params.npz").is_file():
+            import numpy as np
+
+            mm_p = MultimodalTrackParams.from_npz(np.load(pdir / "multimodal_params.npz", allow_pickle=False))
+            pool_rec["paired_sx_true_demand"] = compute_paired_sx_true_demand(
+                ham,
+                mm_p,
+                m_grid=args.m_grid,
+                n_grid=args.n_grid,
+                eps_res_cutoff=args.eps_res_cutoff,
+                device=args.device,
+                batch_size=args.batch_size,
+            )
+        if args.audit_leakage and (pdir / "manifest.json").is_file():
+            pool_rec["zero_leakage_audit"] = audit_synthetic_pool_zero_leakage(pdir)
+        if args.run_statistical_baselines and (pdir / "manifest.json").is_file():
+            from src.infosd.synthetic_pool.dataset import SyntheticPoolStore
+
+            store = SyntheticPoolStore(pdir)
+            m_b = min(int(args.baseline_m), max(true_demand["m_grid"]))
+            uh0 = store.get_holdout_sets("unseen_homolog", M_families=m_b)[0]
+            uf0 = store.get_holdout_sets("unseen_fold", M_families=m_b)[0]
+            pool_rec["statistical_prequential_baselines"] = run_synthetic_statistical_prequential_baselines(
+                ham,
+                store.train_sequences,
+                store.train_family_ids,
+                uh0.sequences,
+                uf0.sequences,
+                m_clusters=m_b,
+                eps_res_cutoff=args.eps_res_cutoff,
+            )
 
         # Compact headline log
         m_hi = max(true_demand["m_grid"])

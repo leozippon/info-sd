@@ -1,4 +1,4 @@
-"""CLI runner for prequential MDL demand estimation, scaling fits, and B_ext measurement."""
+"""CLI runner for prequential MDL demand estimation, scaling fits, and conditional demand reduction."""
 from __future__ import annotations
 
 import argparse
@@ -24,13 +24,17 @@ from src.infosd.closed_loop.data import (
     sanitize_json,
 )
 from src.infosd.closed_loop.demand_fit import (
-    compute_b_ext_from_receipts,
+    compute_conditional_demand_reduction,
+    evaluate_distribution_pruning,
+    fit_cluster_free_power_law,
     fit_inter_cluster_power_law,
     fit_separated_cluster_power_law,
     solve_intra_cluster_saturation,
 )
 from src.infosd.closed_loop.prequential import (
     PrequentialConfig,
+    VALID_DERANGED_MODES,
+    VALID_TARGET_MODES,
     recommend_probe_layers,
     run_block_step_ladder,
     run_disjoint_mask_7pass,
@@ -262,8 +266,8 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--corpus-path", type=Path, default=None)
-    parser.add_argument("--reserved-path", type=Path, default=None)
-    parser.add_argument("--unseen-fold-path", "--f-holdout-path", dest="unseen_fold_path", type=Path, default=None)
+    parser.add_argument("--reserved-path", type=str, default=None)
+    parser.add_argument("--unseen-fold-path", "--f-holdout-path", dest="unseen_fold_path", type=str, default=None)
     parser.add_argument("--corpus-kind", choices=["natural", "synthetic", "random"], default="natural")
     parser.add_argument("--random-tokens", type=int, default=2_010_000)
     parser.add_argument("--synthetic-d-tokens", type=int, default=5_000_000)
@@ -278,6 +282,14 @@ def main(argv: list[str] | None = None) -> int:
         choices=["seq_only", "discrete_3di", "deranged_3di", "se3_jitter", "deranged_se3", "real_3d", "deranged_3d"],
         default="seq_only",
     )
+    parser.add_argument("--target-mode", choices=list(VALID_TARGET_MODES), default="seq")
+    parser.add_argument(
+        "--condition-mode",
+        choices=["none", "seq", "discrete_3di", "deranged_3di", "se3_jitter", "deranged_se3"],
+        default=None,
+    )
+    parser.add_argument("--deranged-mode", choices=list(VALID_DERANGED_MODES), default="static_epoch")
+    parser.add_argument("--tolerance-eps", type=float, nargs="+", default=[0.15])
     parser.add_argument("--se3-dropout-prob", type=float, default=0.0)
     parser.add_argument("--allow-synthetic-3di-fallback", action="store_true")
     parser.add_argument("--objective", default="mlm_15")
@@ -327,24 +339,38 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--inter-fit-json", type=Path, default=None)
     parser.add_argument("--k-global-fixed", type=float, default=None)
     parser.add_argument("--alpha-fixed", type=float, default=None)
-    parser.add_argument("--b-ext-contrast", action="store_true")
+    parser.add_argument("--sweep-cluster-free", action="store_true")
+    parser.add_argument("--sweep-pruned-caps", type=int, nargs="*", default=None)
+    parser.add_argument("--unpruned-receipt-json", type=Path, default=None)
+    parser.add_argument("--intra-fit-json", type=Path, default=None)
+    parser.add_argument("--cluster-free-fit-json", type=Path, default=None)
+    parser.add_argument("--conditional-contrast", action="store_true")
     parser.add_argument(
-        "--b-ext-modes",
+        "--condition-modes",
         nargs="*",
         default=None,
-        help="Structure conditioning modes for --b-ext-contrast (default: seq_only discrete_3di deranged_3di se3_jitter deranged_se3)",
+        help="Structure conditioning modes for --conditional-contrast (default: seq_only discrete_3di deranged_3di se3_jitter deranged_se3)",
     )
     parser.add_argument("--output-json", type=Path, required=True)
     args = parser.parse_args(argv)
 
     dev, is_dist, rank = init_closed_loop_distributed(timeout_minutes=30)
     try:
-        need_3d_any = bool(args.b_ext_contrast) or args.mode_3d != "seq_only"
+        need_3d_any = (
+            bool(args.conditional_contrast)
+            or args.mode_3d != "seq_only"
+            or args.target_mode != "seq"
+            or (args.condition_mode not in (None, "none"))
+        )
         corpus, default_res, default_f, meta = _load_single_corpus(args, need_3d_any=need_3d_any)
         base_cfg = PrequentialConfig(
             n_layers=args.n_layers,
             objective=args.objective,
             mode_3d=args.mode_3d,
+            target_mode=args.target_mode,
+            condition_mode=args.condition_mode,
+            deranged_mode=args.deranged_mode,
+            tolerance_eps=tuple(float(e) for e in args.tolerance_eps),
             se3_dropout_prob=args.se3_dropout_prob,
             allow_synthetic_ca_quantization=bool(
                 args.allow_synthetic_3di_fallback or args.corpus_kind == "synthetic"
@@ -388,18 +414,18 @@ def main(argv: list[str] | None = None) -> int:
             m_sweep_list = list(args.m_values)
 
         payload: dict[str, Any]
-        if args.b_ext_contrast:
+        if args.conditional_contrast:
             assert corpus is not None
             modes = list(
-                args.b_ext_modes
-                if args.b_ext_modes
+                args.condition_modes
+                if args.condition_modes
                 else ["seq_only", "discrete_3di", "deranged_3di", "se3_jitter", "deranged_se3"]
             )
             mode_results: dict[str, dict[str, Any]] = {}
             for m_key in modes:
                 mode_results[m_key] = _run_estimator(
                     corpus,
-                    PrequentialConfig(**{**base_cfg.__dict__, "mode_3d": m_key}),
+                    PrequentialConfig(**{**base_cfg.__dict__, "mode_3d": m_key, "condition_mode": None}),
                     args.estimator,
                     dev,
                     reserved_corpus=default_res,
@@ -413,27 +439,148 @@ def main(argv: list[str] | None = None) -> int:
                 if real_key in mode_results:
                     k_real = float(mode_results[real_key]["K_reuse"])
                     k_der = float(mode_results[der_key]["K_reuse"]) if der_key in mode_results else None
-                    entry = compute_b_ext_from_receipts(k_seq, k_real, k_der)
+                    entry = compute_conditional_demand_reduction(k_seq, k_real, k_der)
                     d_cal = mode_results[real_key].get("delta_cal_final")
                     entry["L_D"] = float(mode_results[real_key]["L_D"])
                     entry["delta_cal_final"] = float(d_cal) if d_cal is not None else None
                     entry["delta_cal_stable"] = bool(d_cal is None or float(d_cal) <= 0.05)
                     by_mode[real_key] = entry
 
-            # Select superior mode: healthy Delta_cal <= 0.05 and highest conditional B_ext
             rec_mode = None
             if by_mode:
                 stable_cands = [k for k, v in by_mode.items() if v["delta_cal_stable"]]
                 pool_cands = stable_cands if stable_cands else list(by_mode.keys())
-                rec_mode = max(pool_cands, key=lambda k: float(by_mode[k]["B_ext"]))
+                rec_mode = max(pool_cands, key=lambda k: float(by_mode[k]["delta_K_cond"]))
 
-            primary_b_ext = by_mode[rec_mode] if rec_mode is not None else compute_b_ext_from_receipts(k_seq, k_seq, None)
-            b_ext_summary = {**primary_b_ext, "by_mode": by_mode, "recommended_struct_mode": rec_mode}
+            primary_cond = (
+                by_mode[rec_mode] if rec_mode is not None else compute_conditional_demand_reduction(k_seq, k_seq, None)
+            )
+            conditional_summary = {**primary_cond, "by_mode": by_mode, "recommended_struct_mode": rec_mode}
             payload = {
-                "experiment": "supply_external_b_ext",
+                "experiment": "demand_conditional_reduction",
                 **meta,
                 **mode_results,
-                "b_ext_summary": b_ext_summary,
+                "conditional_demand_summary": conditional_summary,
+            }
+        elif args.sweep_cluster_free:
+            assert args.corpus_path is not None and Path(args.corpus_path).is_dir()
+            cf_dir = Path(args.corpus_path)
+            rung_files = sorted(cf_dir.glob("train_D*.npz"), key=lambda p: p.stat().st_size)
+            if not rung_files:
+                raise FileNotFoundError(f"No train_D*.npz files found under {cf_dir}")
+            res_cf = default_res or _auto_try_holdout_sets([cf_dir / "reserved_set0.npz", cf_dir / "reserved.npz"])
+            runs_cf: list[dict[str, Any]] = []
+            for rf in rung_files:
+                sub = ClosedLoopCorpus.from_npz(rf)
+                r = _run_estimator(
+                    sub,
+                    base_cfg,
+                    args.estimator,
+                    dev,
+                    reserved_corpus=res_cf,
+                    f_holdout_corpus=default_f,
+                    auto_tier_layers=bool(args.auto_tier_layers),
+                )
+                r["rung_label"] = rf.stem.replace("train_", "")
+                runs_cf.append(r)
+            runs_cf.sort(key=lambda r: int(r["D_tokens"]))
+            cf_fit = (
+                fit_cluster_free_power_law(
+                    [int(r["D_tokens"]) for r in runs_cf],
+                    [float(r["K_reuse"]) for r in runs_cf],
+                )
+                if len(runs_cf) >= 3
+                else None
+            )
+            payload = {
+                "experiment": "demand_cluster_free_power_law",
+                **meta,
+                "runs": runs_cf,
+                "cluster_free_fit": cf_fit,
+            }
+        elif args.sweep_pruned_caps is not None:
+            assert args.corpus_path is not None and Path(args.corpus_path).is_dir()
+            dp_dir = Path(args.corpus_path)
+            caps = list(args.sweep_pruned_caps) if len(args.sweep_pruned_caps) > 0 else [16, 32, 64]
+            counts_doc = (
+                json.loads((dp_dir / "pruning_cluster_counts.json").read_text(encoding="utf-8"))
+                if (dp_dir / "pruning_cluster_counts.json").is_file()
+                else {}
+            )
+            runs_dp: list[dict[str, Any]] = []
+            for cap in caps:
+                sub = ClosedLoopCorpus.from_npz(dp_dir / f"train_pruned_ncap{int(cap)}.npz")
+                res_dp = default_res or _auto_try_holdout_sets(
+                    [dp_dir / f"reserved_pruned_ncap{int(cap)}_set0.npz", dp_dir / f"reserved_pruned_ncap{int(cap)}.npz"]
+                )
+                r = _run_estimator(
+                    sub,
+                    base_cfg,
+                    args.estimator,
+                    dev,
+                    reserved_corpus=res_dp,
+                    f_holdout_corpus=default_f,
+                    auto_tier_layers=bool(args.auto_tier_layers),
+                )
+                r["n_cap"] = int(cap)
+                _, c_cnts = np.unique(sub.cluster_ids, return_counts=True)
+                r["cluster_counts_summary"] = {
+                    "n_clusters": int(c_cnts.size),
+                    "max_cluster_size": int(c_cnts.max()) if c_cnts.size else 0,
+                }
+                runs_dp.append(r)
+
+            pruning_eval: list[dict[str, Any]] = []
+            u_doc = (
+                json.loads(Path(args.unpruned_receipt_json).read_text(encoding="utf-8"))
+                if (args.unpruned_receipt_json is not None and Path(args.unpruned_receipt_json).is_file())
+                else None
+            )
+            if (
+                args.inter_fit_json is not None
+                and args.intra_fit_json is not None
+                and args.cluster_free_fit_json is not None
+                and Path(args.inter_fit_json).is_file()
+                and Path(args.intra_fit_json).is_file()
+                and Path(args.cluster_free_fit_json).is_file()
+            ):
+                inter_d = json.loads(Path(args.inter_fit_json).read_text(encoding="utf-8"))
+                intra_d = json.loads(Path(args.intra_fit_json).read_text(encoding="utf-8"))
+                cf_d = json.loads(Path(args.cluster_free_fit_json).read_text(encoding="utf-8"))
+                pfit = inter_d.get("power_law_fit") or inter_d
+                sfit = intra_d.get("saturation_fit") or intra_d
+                cfit = cf_d.get("cluster_free_fit") or cf_d
+                cl_params = {
+                    "K_global": float(pfit["K_global"]),
+                    "alpha": float(pfit["alpha"]),
+                    "A_asymptotic_bits_per_cluster": float(sfit["A_asymptotic_bits_per_cluster"]),
+                    "kappa_log_saturation": float(sfit["kappa_log_saturation"]),
+                }
+                for r in runs_dp:
+                    cap_k = str(int(r["n_cap"]))
+                    cap_counts_map = ((counts_doc.get("caps") or {}).get(cap_k) or {}).get("cluster_counts")
+                    if cap_counts_map:
+                        cnt_list = list(cap_counts_map.values())
+                    else:
+                        sub_tmp = ClosedLoopCorpus.from_npz(dp_dir / f"train_pruned_ncap{int(r['n_cap'])}.npz")
+                        _, c_cnts = np.unique(sub_tmp.cluster_ids, return_counts=True)
+                        cnt_list = c_cnts.tolist()
+                    ev_p = evaluate_distribution_pruning(
+                        cnt_list,
+                        float(r["D_tokens"]),
+                        float(r["K_reuse"]),
+                        cluster_fit_params=cl_params,
+                        cluster_free_fit_params=cfit,
+                        unpruned_d_tokens=float(u_doc["D_tokens"]) if u_doc is not None else None,
+                        unpruned_k_reuse_bits=float(u_doc["K_reuse"]) if u_doc is not None else None,
+                    )
+                    ev_p["n_cap"] = int(r["n_cap"])
+                    pruning_eval.append(ev_p)
+            payload = {
+                "experiment": "demand_distribution_pruning",
+                **meta,
+                "runs": runs_dp,
+                "pruning_evaluation": pruning_eval,
             }
         elif m_sweep_list:
             runs_m: list[dict[str, Any]] = []

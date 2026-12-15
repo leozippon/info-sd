@@ -3664,6 +3664,795 @@ def cmd_emit_intra_extended(args: argparse.Namespace) -> None:
     log(f"Wrote {audit_path} and emitted {len(new_receipts)} intra-extended dataset files in {depth_audit['elapsed_sec']}s")
 
 
+def _extract_kmer_codes(tok: np.ndarray, k: int = 5) -> np.ndarray:
+    """Encode contiguous AA20 k-mers (0..19) into unique int64 codes."""
+    arr = np.asarray(tok, dtype=np.int64)
+    if arr.size < k:
+        return np.empty(0, dtype=np.int64)
+    codes = arr[: arr.size - k + 1].copy()
+    for offset in range(1, k):
+        codes = codes * 20 + arr[offset : arr.size - k + 1 + offset]
+    return codes
+
+
+def build_kmer_inverted_index(
+    tokens_list: list[np.ndarray], *, k: int = 5
+) -> dict[int, list[int]]:
+    """Build a pure-Python inverted index mapping k-mer code -> target sequence indices."""
+    index: dict[int, list[int]] = collections.defaultdict(list)
+    for seq_idx, tok in enumerate(tokens_list):
+        codes = np.unique(_extract_kmer_codes(tok, k=k))
+        for code in codes.tolist():
+            index[int(code)].append(seq_idx)
+    return dict(index)
+
+
+def max_shared_kmers_against_index(
+    tok: np.ndarray,
+    kmer_index: dict[int, list[int]],
+    *,
+    k: int = 5,
+    exclude_id: int | None = None,
+) -> int:
+    """Return the maximum number of shared distinct k-mers between ``tok`` and any indexed target."""
+    if not kmer_index or int(tok.size) < k:
+        return 0
+    codes = np.unique(_extract_kmer_codes(tok, k=k))
+    counts: dict[int, int] = {}
+    best = 0
+    for code in codes.tolist():
+        hits = kmer_index.get(int(code))
+        if hits is None:
+            continue
+        for tgt_id in hits:
+            if exclude_id is not None and tgt_id == exclude_id:
+                continue
+            val = counts.get(tgt_id, 0) + 1
+            counts[tgt_id] = val
+            if val > best:
+                best = val
+    return best
+
+
+def compute_empirical_aa_entropy_bits(tokens_flat: np.ndarray) -> float:
+    """Compute empirical unigram Shannon entropy H_0 (bits/res) over AA20 tokens."""
+    arr = np.asarray(tokens_flat, dtype=np.uint8)
+    valid = arr[arr < 20]
+    if valid.size == 0:
+        return 0.0
+    counts = np.bincount(valid, minlength=20).astype(np.float64)
+    probs = counts[counts > 0.0] / float(valid.size)
+    return float(-np.sum(probs * np.log2(probs)))
+
+
+def audit_packed_npz_uniformity(npz_path: Path) -> dict[str, Any]:
+    """Compute tier-uniformity audit metrics for a packed .npz dataset."""
+    with np.load(npz_path, allow_pickle=False) as d:
+        tokens_flat = np.asarray(d["tokens_flat"], dtype=np.uint8)
+        lengths = np.asarray(d["lengths"], dtype=np.int32)
+        coord_mask = np.asarray(d["coord_mask_flat"], dtype=np.uint8) if "coord_mask_flat" in d else None
+        struct_3di = np.asarray(d["struct_3di_flat"], dtype=np.uint8) if "struct_3di_flat" in d else None
+        c_names = [str(x) for x in d["cluster_names"].tolist()] if "cluster_names" in d else []
+        s_ids = [str(x) for x in d["seq_ids"].tolist()] if "seq_ids" in d else []
+        c_ids = np.asarray(d["cluster_ids"]) if "cluster_ids" in d else np.arange(lengths.size)
+
+    omg_count = sum(1 for x in c_names if "OMG:" in x) + sum(1 for x in s_ids if "OMG:" in x)
+    n_seq = int(lengths.size)
+    total_tok = int(tokens_flat.size)
+    valid_3d_frac = float(np.mean(coord_mask > 0)) if (coord_mask is not None and coord_mask.size > 0) else 0.0
+    valid_3di_frac = float(np.mean(struct_3di < THREEDI_MISSING_ID)) if (struct_3di is not None and struct_3di.size > 0) else 0.0
+    return {
+        "path": str(npz_path),
+        "n_sequences": n_seq,
+        "total_tokens": total_tok,
+        "n_clusters": int(np.unique(c_ids).size) if n_seq > 0 else 0,
+        "mean_len": round(float(np.mean(lengths)), 2) if n_seq > 0 else 0.0,
+        "sd_len": round(float(np.std(lengths, ddof=1)), 2) if n_seq > 1 else 0.0,
+        "aa_h0_empirical_bits": round(compute_empirical_aa_entropy_bits(tokens_flat), 6),
+        "valid_3d_fraction": round(valid_3d_frac, 6),
+        "valid_3di_fraction": round(valid_3di_frac, 6),
+        "omg_count": int(omg_count),
+    }
+
+
+def build_tier_uniformity_audit(tier_npz_map: dict[str, Path]) -> dict[str, Any]:
+    """Build per-tier uniformity audit table across materialized .npz paths."""
+    tiers: dict[str, Any] = {}
+    total_omg = 0
+    for rel_key, p in sorted(tier_npz_map.items()):
+        if not p.is_file():
+            continue
+        row = audit_packed_npz_uniformity(p)
+        tiers[rel_key] = row
+        total_omg += int(row["omg_count"])
+    return {
+        "schema": "infosd_tier_uniformity_audit",
+        "n_tiers_audited": len(tiers),
+        "total_omg_count": int(total_omg),
+        "tiers": tiers,
+    }
+
+
+def _emit_subset_from_records(
+    out_path: Path,
+    records: list[dict[str, Any]],
+    indices: list[int],
+    *,
+    cluster_names_order: list[str] | None = None,
+) -> dict[str, Any]:
+    """Emit a packed .npz from an in-memory list of record dicts."""
+    if cluster_names_order is not None:
+        c_names = list(cluster_names_order)
+    else:
+        c_names = sorted({str(records[i]["fam"]) for i in indices})
+    fam_to_cid = {f: idx for idx, f in enumerate(c_names)}
+    return emit_packed_npz(
+        out_path,
+        tokens_list=[records[i]["tokens"] for i in indices],
+        z1_list=[records[i]["z1"] for i in indices],
+        ca_list=[records[i]["ca"] for i in indices],
+        mask_list=[records[i]["mask"] for i in indices],
+        plddt_list=[float(records[i]["plddt"]) for i in indices],
+        cluster_ids=[fam_to_cid[str(records[i]["fam"])] for i in indices],
+        cluster_names=c_names,
+        seq_ids=[str(records[i]["seq_id"]) for i in indices],
+    )
+
+
+def build_cluster_free_nested_subsets(
+    records: list[dict[str, Any]],
+    train_indices: list[int],
+    reserved_sets_indices: list[list[int]],
+    *,
+    d_targets_tokens: tuple[tuple[str, int], ...] = (
+        ("D0p5M", 500_000),
+        ("D1M", 1_000_000),
+        ("D2M", 2_000_000),
+        ("D4M", 4_000_000),
+        ("D8M", 8_000_000),
+    ),
+    out_dir: Path,
+    rng: np.random.Generator,
+) -> tuple[dict[str, Path], dict[str, Any]]:
+    """Emit strictly nested uniform sequence samples ignoring cluster labels for Eq. (6) validation."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    perm = list(train_indices)
+    rng.shuffle(perm)
+    cum_tok = np.cumsum([int(records[i]["tokens"].size) for i in perm], dtype=np.int64)
+    total_avail = int(cum_tok[-1]) if cum_tok.size > 0 else 0
+
+    emitted_paths: dict[str, Path] = {}
+    manifest_rungs: list[dict[str, Any]] = []
+    for label, d_tgt in d_targets_tokens:
+        if total_avail < d_tgt and total_avail < int(0.8 * d_tgt):
+            continue
+        k_end = int(np.searchsorted(cum_tok, d_tgt, side="right"))
+        k_end = max(1, min(len(perm), k_end))
+        sub_idx = perm[:k_end]
+        p_out = out_dir / f"train_{label}.npz"
+        rec = _emit_subset_from_records(p_out, records, sub_idx)
+        emitted_paths[f"demand_scaling/cluster_free/train_{label}.npz"] = p_out
+        manifest_rungs.append(
+            {
+                "label": label,
+                "target_tokens": int(d_tgt),
+                "actual_tokens": int(rec["total_residues"]),
+                "n_sequences": int(rec["n_sequences"]),
+                "n_clusters": int(rec["n_clusters"]),
+                "path": str(p_out),
+            }
+        )
+
+    for s_id, res_idx in enumerate(reserved_sets_indices):
+        r_out = out_dir / f"reserved_set{s_id}.npz"
+        _emit_subset_from_records(r_out, records, res_idx)
+        emitted_paths[f"demand_scaling/cluster_free/reserved_set{s_id}.npz"] = r_out
+        if s_id == 0:
+            r_alias = out_dir / "reserved.npz"
+            shutil.copy2(r_out, r_alias)
+            emitted_paths["demand_scaling/cluster_free/reserved.npz"] = r_alias
+
+    cf_manifest = {
+        "schema": "infosd_cluster_free_manifest",
+        "total_available_tokens": total_avail,
+        "strictly_nested": True,
+        "rungs": manifest_rungs,
+    }
+    (out_dir / "cluster_free_manifest.json").write_text(json.dumps(cf_manifest, indent=2) + "\n", encoding="utf-8")
+    return emitted_paths, cf_manifest
+
+
+def build_distribution_pruned_subsets(
+    records: list[dict[str, Any]],
+    train_indices: list[int],
+    reserved_sets_indices: list[list[int]],
+    *,
+    n_caps: tuple[int, ...] = (16, 32, 64),
+    out_dir: Path,
+    rng: np.random.Generator,
+) -> tuple[dict[str, Path], dict[str, Any]]:
+    """Emit head-cluster-pruned training sets (cap <= n_cap per cluster) and matching pruned reserved sets."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    by_fam_tr: dict[str, list[int]] = collections.defaultdict(list)
+    for i in train_indices:
+        by_fam_tr[str(records[i]["fam"])].append(i)
+    for fam in by_fam_tr:
+        rng.shuffle(by_fam_tr[fam])
+
+    by_fam_res: list[dict[str, list[int]]] = [collections.defaultdict(list) for _ in reserved_sets_indices]
+    for s_id, res_idx in enumerate(reserved_sets_indices):
+        for i in res_idx:
+            by_fam_res[s_id][str(records[i]["fam"])].append(i)
+        for fam in by_fam_res[s_id]:
+            rng.shuffle(by_fam_res[s_id][fam])
+
+    emitted_paths: dict[str, Path] = {}
+    pruning_summary: dict[str, Any] = {
+        "schema": "infosd_distribution_pruning_counts",
+        "unpruned_n_sequences": len(train_indices),
+        "unpruned_total_tokens": int(sum(int(records[i]["tokens"].size) for i in train_indices)),
+        "unpruned_n_clusters": len(by_fam_tr),
+        "caps": {},
+    }
+
+    for cap in n_caps:
+        cap_i = int(cap)
+        tr_pruned: list[int] = []
+        pruned_counts: dict[str, int] = {}
+        for fam in sorted(by_fam_tr.keys()):
+            take = by_fam_tr[fam][:cap_i]
+            tr_pruned.extend(take)
+            pruned_counts[fam] = len(take)
+
+        p_tr = out_dir / f"train_pruned_ncap{cap_i}.npz"
+        rec_tr = _emit_subset_from_records(p_tr, records, tr_pruned)
+        emitted_paths[f"demand_scaling/distribution_pruned/train_pruned_ncap{cap_i}.npz"] = p_tr
+
+        # Build matching pruned-distribution reserved sets (cap each cluster's reserved count proportionally)
+        max_tr_count = max(1, max(pruned_counts.values())) if pruned_counts else 1
+        res_meta_sets: list[dict[str, Any]] = []
+        for s_id in range(len(reserved_sets_indices)):
+            res_pruned: list[int] = []
+            for fam, n_tr_f in sorted(pruned_counts.items()):
+                avail_r = by_fam_res[s_id].get(fam, [])
+                if not avail_r:
+                    continue
+                orig_tr_f = max(1, len(by_fam_tr[fam]))
+                keep_frac = float(n_tr_f) / float(orig_tr_f)
+                n_keep = max(1, int(round(float(len(avail_r)) * keep_frac))) if n_tr_f > 0 else 0
+                n_keep = min(len(avail_r), max(1, min(n_keep, max(1, int(math.ceil(float(cap_i) / 4.0))))))
+                res_pruned.extend(avail_r[:n_keep])
+            if not res_pruned:
+                res_pruned = list(reserved_sets_indices[s_id])
+            p_res = out_dir / f"reserved_pruned_ncap{cap_i}_set{s_id}.npz"
+            rec_r = _emit_subset_from_records(p_res, records, res_pruned)
+            emitted_paths[f"demand_scaling/distribution_pruned/reserved_pruned_ncap{cap_i}_set{s_id}.npz"] = p_res
+            if s_id == 0:
+                p_alias = out_dir / f"reserved_pruned_ncap{cap_i}.npz"
+                shutil.copy2(p_res, p_alias)
+                emitted_paths[f"demand_scaling/distribution_pruned/reserved_pruned_ncap{cap_i}.npz"] = p_alias
+            res_meta_sets.append(
+                {"set_id": s_id, "n_sequences": int(rec_r["n_sequences"]), "total_residues": int(rec_r["total_residues"])}
+            )
+
+        pruning_summary["caps"][str(cap_i)] = {
+            "n_cap": cap_i,
+            "n_sequences": int(rec_tr["n_sequences"]),
+            "total_tokens": int(rec_tr["total_residues"]),
+            "n_clusters": int(rec_tr["n_clusters"]),
+            "max_cluster_size": int(max_tr_count),
+            "cluster_counts": pruned_counts,
+            "reserved_sets": res_meta_sets,
+        }
+
+    (out_dir / "pruning_cluster_counts.json").write_text(
+        json.dumps(pruning_summary, indent=2) + "\n", encoding="utf-8"
+    )
+    return emitted_paths, pruning_summary
+
+
+def _load_existing_u32_family_map(root_dir: Path, acc_fam_tsv_gz: Path | None) -> tuple[dict[int, str], set[int]]:
+    """Build uint32 -> curated family name map and forbidden OMG uint32 hash set in pure Python."""
+    u32_to_fam: dict[int, str] = {}
+    omg_hashes: set[int] = set()
+    if acc_fam_tsv_gz is not None and acc_fam_tsv_gz.is_file():
+        with gzip.open(acc_fam_tsv_gz, "rt", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) < 2:
+                    continue
+                fam = parts[1].strip()
+                if not fam:
+                    continue
+                h = family_str_to_uint32(fam)
+                if fam.startswith("OMG:"):
+                    omg_hashes.add(h)
+                elif fam.startswith("CATH:") or fam.startswith("PF:"):
+                    u32_to_fam[h] = fam
+
+    if root_dir.is_dir():
+        for npz_p in sorted(root_dir.rglob("*.npz")):
+            try:
+                with np.load(npz_p, allow_pickle=False) as d:
+                    if "cluster_names" not in d:
+                        continue
+                    for fam in d["cluster_names"].tolist():
+                        f_str = str(fam)
+                        if f_str.startswith("CATH:") or f_str.startswith("PF:"):
+                            u32_to_fam.setdefault(family_str_to_uint32(f_str), f_str)
+            except Exception:
+                continue
+    return u32_to_fam, omg_hashes
+
+
+def _split_intra_family_pure_python(
+    fam_indices: list[int],
+    records: list[dict[str, Any]],
+    *,
+    n_reserved_total: int,
+    max_shared_5mers: int,
+    rng: np.random.Generator,
+) -> tuple[list[int], list[int]]:
+    """Pure-Python intra-family train/reserved split enforcing 5-mer homology separation."""
+    if len(fam_indices) <= n_reserved_total:
+        return [], list(fam_indices)
+    pool = list(fam_indices)
+    rng.shuffle(pool)
+    reserved = pool[:n_reserved_total]
+    res_index = build_kmer_inverted_index([records[i]["tokens"] for i in reserved], k=5)
+    clean_train: list[int] = []
+    for idx in pool[n_reserved_total:]:
+        tok = records[idx]["tokens"]
+        if max_shared_kmers_against_index(tok, res_index, k=5) < max_shared_5mers:
+            clean_train.append(idx)
+    return clean_train, reserved
+
+
+def cmd_build_natural_extrapolation_suite(args: argparse.Namespace) -> None:
+    """100% pure-Python/NumPy materialization of natural extrapolation, cluster-free, and pruning suites from struct3d_shards."""
+    t0 = time.time()
+    rng = np.random.default_rng(int(args.seed))
+    shards_dir = Path(args.shards_dir)
+    holdouts_dir = Path(args.holdouts_dir)
+    out_root = Path(args.output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    # 1. Load shield & holdout_F / holdout_H zero-leakage anchors
+    forbidden_shas: set[bytes] = set()
+    heldout_f_cath_tops: set[str] = set()
+    heldout_f_fam_hashes: set[int] = set()
+    holdout_f_tokens: list[np.ndarray] = []
+    holdout_h_tokens: list[np.ndarray] = []
+
+    shield_candidates = []
+    if getattr(args, "shield_sha256_bin", None) is not None:
+        shield_candidates.append(Path(args.shield_sha256_bin))
+    shield_candidates.extend([
+        shards_dir / "shield" / "holdout_sha256.bin",
+        shards_dir.parent / "shield" / "holdout_sha256.bin",
+    ])
+    for sp in shield_candidates:
+        if sp.is_file():
+            raw_shas = np.fromfile(sp, dtype=np.uint8)
+            if raw_shas.size >= 32:
+                mat = raw_shas[: (raw_shas.size // 32) * 32].reshape(-1, 32)
+                for row in mat:
+                    forbidden_shas.add(bytes(row))
+            log(f"Loaded {len(forbidden_shas):,} shield SHA-256 hashes from {sp}")
+            break
+
+    for s_id in range(N_HOLDOUT_SETS):
+        f_npz = holdouts_dir / f"holdout_F_set{s_id}.npz"
+        if f_npz.is_file():
+            with np.load(f_npz, allow_pickle=False) as df:
+                if "cath_topologies" in df:
+                    for ct in df["cath_topologies"].tolist():
+                        heldout_f_cath_tops.add(str(ct))
+            uf = _unpack_existing_npz(f_npz)
+            for cn in uf["cluster_names"]:
+                heldout_f_fam_hashes.add(family_str_to_uint32(cn))
+                ct = cath_topology_of(cn)
+                heldout_f_cath_tops.add(ct if ct is not None else cn)
+            for tok in uf["tokens_list"]:
+                holdout_f_tokens.append(tok)
+                forbidden_shas.add(hashlib.sha256(decode_tokens(tok).encode("ascii")).digest())
+
+        h_npz = holdouts_dir / f"holdout_H_set{s_id}.npz"
+        if h_npz.is_file():
+            uh = _unpack_existing_npz(h_npz)
+            for tok in uh["tokens_list"]:
+                holdout_h_tokens.append(tok)
+                forbidden_shas.add(hashlib.sha256(decode_tokens(tok).encode("ascii")).digest())
+
+    f_kmer_index = build_kmer_inverted_index(holdout_f_tokens, k=5)
+    h_kmer_index = build_kmer_inverted_index(holdout_h_tokens, k=5)
+    log(
+        f"Zero-leakage anchors: {len(forbidden_shas):,} forbidden SHAs, "
+        f"{len(heldout_f_cath_tops):,} held-out F topologies, "
+        f"{len(holdout_f_tokens):,} F chains, {len(holdout_h_tokens):,} H chains."
+    )
+
+    acc_fam_path = Path(args.acc_fam_tsv_gz) if getattr(args, "acc_fam_tsv_gz", None) else None
+    u32_to_fam, omg_hashes = _load_existing_u32_family_map(out_root, acc_fam_path)
+    strict_known_map = acc_fam_path is not None and acc_fam_path.is_file()
+
+    # 2. Stream pre-decontaminated struct3d_shards directly in pure Python/NumPy
+    shard_dirs = sorted(
+        p for p in shards_dir.iterdir()
+        if p.is_dir() and not p.name.startswith(".") and "esmatlas" not in p.name.lower()
+    )
+    records: list[dict[str, Any]] = []
+    seen_shas: set[bytes] = set()
+    stats = {
+        "shards_scanned": 0,
+        "shards_skipped": 0,
+        "chains_raw": 0,
+        "evicted_sha_dup_or_holdout": 0,
+        "evicted_f_topology_or_omg": 0,
+        "evicted_f_5mer_homology": 0,
+        "evicted_h_5mer_homology": 0,
+        "chains_kept": 0,
+    }
+    f_5mer_cutoff = int(args.holdout_f_max_shared_5mers)
+    h_5mer_cutoff = int(args.holdout_h_max_shared_5mers)
+
+    for s_dir in shard_dirs:
+        m_path = s_dir / "shard_manifest.json"
+        if not m_path.is_file():
+            stats["shards_skipped"] += 1
+            continue
+        try:
+            man = json.loads(m_path.read_text(encoding="utf-8"))
+        except Exception:
+            stats["shards_skipped"] += 1
+            continue
+        stag = str(man.get("source_tag", ""))
+        if not stag.startswith(ALLOWED_SHARD_PREFIXES):
+            stats["shards_skipped"] += 1
+            continue
+        z1_path = s_dir / "z1_3di.bin"
+        if not z1_path.is_file():
+            stats["shards_skipped"] += 1
+            continue
+        n_c = int(man.get("n_chains", 0))
+        if n_c <= 0:
+            continue
+        stats["shards_scanned"] += 1
+        stats["chains_raw"] += n_c
+
+        offs = np.fromfile(s_dir / "offsets.bin", dtype=np.int64)
+        if offs.size != n_c + 1:
+            continue
+        lens = np.diff(offs)
+        toks = np.fromfile(s_dir / "tokens.bin", dtype=np.uint8)
+        z1_all = np.fromfile(z1_path, dtype=np.uint8)
+        msk = np.fromfile(s_dir / "coord_mask.bin", dtype=np.uint8)
+        ncaco_path = s_dir / "coords_ncaco.bin"
+        if ncaco_path.is_file():
+            ca_all = np.fromfile(ncaco_path, dtype=np.float16).reshape(-1, 4, 3)[:, 1, :]
+        else:
+            ca_all = np.fromfile(s_dir / "ca_coords.bin", dtype=np.float16).reshape(-1, 3)
+        fids = np.fromfile(s_dir / "family_id.bin", dtype=np.uint32)
+        shas = np.fromfile(s_dir / "seq_sha256.bin", dtype=np.uint8).reshape(n_c, 32)
+        is_exp = stag.startswith(EXPERIMENTAL_PREFIXES) or str(man.get("structure_kind", "")) == "experimental"
+        plddt_path = s_dir / "mean_plddt.bin"
+        if is_exp or not plddt_path.is_file():
+            plddt = np.full(n_c, 95.0, dtype=np.float32)
+            pl_ok = np.ones(n_c, dtype=bool)
+        else:
+            plddt = np.fromfile(plddt_path, dtype=np.float16).astype(np.float32)
+            pl_ok = np.isfinite(plddt) & (plddt >= MIN_PLDDT)
+
+        cand_mask = (lens >= MIN_LEN) & (lens <= MAX_LEN) & pl_ok & (fids != 0)
+        for ci in np.flatnonzero(cand_mask).tolist():
+            fid_u32 = int(fids[ci])
+            if fid_u32 in omg_hashes or fid_u32 in heldout_f_fam_hashes:
+                stats["evicted_f_topology_or_omg"] += 1
+                continue
+            fam_name = u32_to_fam.get(fid_u32)
+            if fam_name is None:
+                if strict_known_map:
+                    stats["evicted_f_topology_or_omg"] += 1
+                    continue
+                fam_name = f"FAM:{fid_u32:08x}"
+            if "OMG:" in fam_name:
+                stats["evicted_f_topology_or_omg"] += 1
+                continue
+            ct = cath_topology_of(fam_name)
+            if ct is not None and ct in heldout_f_cath_tops:
+                stats["evicted_f_topology_or_omg"] += 1
+                continue
+
+            sha_b = bytes(shas[ci])
+            if sha_b in forbidden_shas or sha_b in seen_shas:
+                stats["evicted_sha_dup_or_holdout"] += 1
+                continue
+
+            a, b = int(offs[ci]), int(offs[ci + 1])
+            t_sl = toks[a:b]
+            if np.any(t_sl > 19):
+                continue
+            m_sl = msk[a:b].copy()
+            ca_sl = ca_all[a:b].astype(np.float32)
+            finite_ca = np.isfinite(ca_sl).all(axis=1)
+            m_sl = np.where(finite_ca, m_sl, np.uint8(0))
+            if float(m_sl.mean()) < MIN_COORD_MASK:
+                continue
+            ca_sl[m_sl == 0] = 0.0
+            z1_sl = z1_all[a:b]
+            if float(np.mean(z1_sl < THREEDI_MISSING_ID)) < 0.90:
+                continue
+
+            if f_kmer_index and max_shared_kmers_against_index(t_sl, f_kmer_index, k=5) >= f_5mer_cutoff:
+                stats["evicted_f_5mer_homology"] += 1
+                continue
+            if h_kmer_index and max_shared_kmers_against_index(t_sl, h_kmer_index, k=5) >= h_5mer_cutoff:
+                stats["evicted_h_5mer_homology"] += 1
+                continue
+
+            seen_shas.add(sha_b)
+            records.append(
+                {
+                    "tokens": t_sl.copy(),
+                    "z1": z1_sl.copy(),
+                    "ca": ca_sl,
+                    "mask": m_sl,
+                    "plddt": float(plddt[ci]),
+                    "fam": fam_name,
+                    "seq_id": f"{stag}:{s_dir.name}:{ci}",
+                }
+            )
+            stats["chains_kept"] += 1
+
+    if not records:
+        raise RuntimeError(f"Zero curated chains retained from {shards_dir}")
+    lengths = np.asarray([int(r["tokens"].size) for r in records], dtype=np.int32)
+    target_mean_len = float(np.median(lengths))
+    by_fam: dict[str, list[int]] = collections.defaultdict(list)
+    for idx, r in enumerate(records):
+        by_fam[str(r["fam"])].append(idx)
+    log(
+        f"Retained {len(records):,} zero-leakage curated chains across {len(by_fam):,} families "
+        f"(median_len={target_mean_len:.1f}, total_tokens={int(lengths.sum()):,})."
+    )
+
+    emitted_paths: dict[str, Path] = {}
+    intra_5mer_cutoff = int(args.intra_max_shared_5mers)
+
+    # 3. Clean intra-family split across all families (for inter/intra ladders & full pool)
+    fam_train_clean: dict[str, list[int]] = {}
+    fam_res_sets: dict[str, list[list[int]]] = {}
+    for fam, idxs in sorted(by_fam.items()):
+        if len(idxs) >= 4:
+            r_per = min(RESERVED_PER_CLUSTER, max(1, len(idxs) // 12))
+            n_res_tot = min(len(idxs) - 1, N_HOLDOUT_SETS * r_per)
+            tr_c, res_c = _split_intra_family_pure_python(
+                idxs, records, n_reserved_total=n_res_tot, max_shared_5mers=intra_5mer_cutoff, rng=rng
+            )
+            fam_train_clean[fam] = tr_c
+            parts = [p.tolist() for p in np.array_split(np.asarray(res_c, dtype=np.int64), N_HOLDOUT_SETS)]
+            fam_res_sets[fam] = parts
+        else:
+            fam_train_clean[fam] = list(idxs)
+            fam_res_sets[fam] = [[], [], []]
+
+    # 4. Materialize inter_cluster_n64 (up to M=2048) & inter_cluster_n32 (up to M=4096)
+    fams_n64 = sorted(
+        (f for f, idxs in fam_train_clean.items() if len(idxs) >= 64 and all(len(s) >= 2 for s in fam_res_sets[f])),
+        key=lambda f: (abs(float(lengths[fam_train_clean[f]].mean()) - target_mean_len), -len(fam_train_clean[f]), f),
+    )
+    inter64_dir = out_root / "demand_scaling" / "inter_cluster_n64"
+    m_ladder_64 = [m for m in (16, 32, 64, 128, 256, 512, 1024, 2048) if m <= len(fams_n64)]
+    if m_ladder_64:
+        max_m64 = max(m_ladder_64)
+        sel_fams_64 = fams_n64[:max_m64]
+        tr64_by_f = {
+            f: select_length_matched_subset(fam_train_clean[f], lengths, 64, target_mean_len, rng)
+            for f in sel_fams_64
+        }
+        r64_per = min(RESERVED_PER_CLUSTER, min(len(fam_res_sets[f][s]) for f in sel_fams_64 for s in range(N_HOLDOUT_SETS)))
+        for m_val in m_ladder_64:
+            fm = sel_fams_64[:m_val]
+            tr_idx = [i for f in fm for i in tr64_by_f[f]]
+            p_tr = inter64_dir / f"train_M{m_val}.npz"
+            _emit_subset_from_records(p_tr, records, tr_idx, cluster_names_order=fm)
+            emitted_paths[f"demand_scaling/inter_cluster_n64/train_M{m_val}.npz"] = p_tr
+            for s_id in range(N_HOLDOUT_SETS):
+                rs_idx = [i for f in fm for i in fam_res_sets[f][s_id][:r64_per]]
+                p_rs = inter64_dir / f"reserved_M{m_val}_set{s_id}.npz"
+                _emit_subset_from_records(p_rs, records, rs_idx, cluster_names_order=fm)
+                emitted_paths[f"demand_scaling/inter_cluster_n64/reserved_M{m_val}_set{s_id}.npz"] = p_rs
+                if s_id == 0:
+                    p_al = inter64_dir / f"reserved_M{m_val}.npz"
+                    shutil.copy2(p_rs, p_al)
+                    emitted_paths[f"demand_scaling/inter_cluster_n64/reserved_M{m_val}.npz"] = p_al
+
+    fams_n32_extra = sorted(
+        (
+            f for f, idxs in fam_train_clean.items()
+            if f not in set(fams_n64) and len(idxs) >= 32 and all(len(s) >= 1 for s in fam_res_sets[f])
+        ),
+        key=lambda f: (abs(float(lengths[fam_train_clean[f]].mean()) - target_mean_len), -len(fam_train_clean[f]), f),
+    )
+    fams_n32 = list(fams_n64) + fams_n32_extra
+    inter32_dir = out_root / "demand_scaling" / "inter_cluster_n32"
+    m_ladder_32 = [m for m in (16, 32, 64, 128, 256, 512, 1024, 2048, 4096) if m <= len(fams_n32)]
+    if m_ladder_32:
+        max_m32 = max(m_ladder_32)
+        sel_fams_32 = fams_n32[:max_m32]
+        tr32_by_f = {
+            f: select_length_matched_subset(fam_train_clean[f], lengths, 32, target_mean_len, rng)
+            for f in sel_fams_32
+        }
+        r32_per = min(4, min(len(fam_res_sets[f][s]) for f in sel_fams_32 for s in range(N_HOLDOUT_SETS)))
+        for m_val in m_ladder_32:
+            fm = sel_fams_32[:m_val]
+            tr_idx = [i for f in fm for i in tr32_by_f[f]]
+            p_tr = inter32_dir / f"train_M{m_val}.npz"
+            _emit_subset_from_records(p_tr, records, tr_idx, cluster_names_order=fm)
+            emitted_paths[f"demand_scaling/inter_cluster_n32/train_M{m_val}.npz"] = p_tr
+            for s_id in range(N_HOLDOUT_SETS):
+                rs_idx = [i for f in fm for i in fam_res_sets[f][s_id][:r32_per]]
+                p_rs = inter32_dir / f"reserved_M{m_val}_set{s_id}.npz"
+                _emit_subset_from_records(p_rs, records, rs_idx, cluster_names_order=fm)
+                emitted_paths[f"demand_scaling/inter_cluster_n32/reserved_M{m_val}_set{s_id}.npz"] = p_rs
+                if s_id == 0:
+                    p_al = inter32_dir / f"reserved_M{m_val}.npz"
+                    shutil.copy2(p_rs, p_al)
+                    emitted_paths[f"demand_scaling/inter_cluster_n32/reserved_M{m_val}.npz"] = p_al
+
+    # 5. Materialize large-M intra-cluster saturation ladder (n=1..256 or 1..128)
+    for n_max_try in (256, 128, 64):
+        deep_fams = sorted(
+            (f for f, idxs in fam_train_clean.items() if len(idxs) >= n_max_try and all(len(s) >= 2 for s in fam_res_sets[f])),
+            key=lambda f: (abs(float(lengths[fam_train_clean[f]].mean()) - target_mean_len), -len(fam_train_clean[f]), f),
+        )
+        m_pick = next((m for m in (512, 256, 128, 64, 16, 4) if len(deep_fams) >= m), 0)
+        if m_pick > 0:
+            sel_deep = deep_fams[:m_pick]
+            intra_dir = out_root / "demand_scaling" / f"intra_cluster_M{m_pick}"
+            nested_by_f = {
+                f: _order_nested_length_matched(
+                    select_length_matched_subset(fam_train_clean[f], lengths, n_max_try, target_mean_len, rng),
+                    lengths,
+                    target_mean_len,
+                )
+                for f in sel_deep
+            }
+            n_tiers = [n for n in (1, 2, 4, 8, 16, 32, 64, 128, 256) if n <= n_max_try]
+            r_intra = min(4, min(len(fam_res_sets[f][s]) for f in sel_deep for s in range(N_HOLDOUT_SETS)))
+            for n_val in n_tiers:
+                tr_idx = [i for f in sel_deep for i in nested_by_f[f][:n_val]]
+                p_tr = intra_dir / f"train_n{n_val}.npz"
+                _emit_subset_from_records(p_tr, records, tr_idx, cluster_names_order=sel_deep)
+                emitted_paths[f"demand_scaling/intra_cluster_M{m_pick}/train_n{n_val}.npz"] = p_tr
+            for s_id in range(N_HOLDOUT_SETS):
+                rs_idx = [i for f in sel_deep for i in fam_res_sets[f][s_id][:r_intra]]
+                p_rs = intra_dir / f"reserved_M{m_pick}_set{s_id}.npz"
+                _emit_subset_from_records(p_rs, records, rs_idx, cluster_names_order=sel_deep)
+                emitted_paths[f"demand_scaling/intra_cluster_M{m_pick}/reserved_M{m_pick}_set{s_id}.npz"] = p_rs
+                if s_id == 0:
+                    p_al = intra_dir / f"reserved_M{m_pick}.npz"
+                    shutil.copy2(p_rs, p_al)
+                    emitted_paths[f"demand_scaling/intra_cluster_M{m_pick}/reserved_M{m_pick}.npz"] = p_al
+            break
+
+    # 6. Materialize full ~25M heterogeneous natural pool + same-distribution reserved sets + cluster_counts.json
+    full_train_all = [i for fam in sorted(fam_train_clean) for i in fam_train_clean[fam]]
+    full_res_sets_all: list[list[int]] = [
+        [i for fam in sorted(fam_res_sets) for i in fam_res_sets[fam][s_id]]
+        for s_id in range(N_HOLDOUT_SETS)
+    ]
+    target_full_toks = int(args.full_pool_target_tokens)
+    if int(lengths[full_train_all].sum()) > target_full_toks:
+        full_train_sel = select_residue_budget_subset(full_train_all, lengths, target_full_toks, rng)
+    else:
+        full_train_sel = list(full_train_all)
+
+    # Cap each reserved set at <= 4096 sequences sampled uniformly across the full pool's reserved distribution
+    full_res_sets: list[list[int]] = []
+    for s_id in range(N_HOLDOUT_SETS):
+        r_pool = list(full_res_sets_all[s_id])
+        if not r_pool:
+            # Fallback for tiny synthetic test pools: split a small disjoint tail
+            r_pool = full_train_sel[-(max(1, len(full_train_sel) // 20)) :]
+        elif len(r_pool) > 4096:
+            r_pool = rng.choice(r_pool, size=4096, replace=False).tolist()
+        full_res_sets.append(r_pool)
+
+    full_dir = out_root / "demand_scaling" / "cath25m_full"
+    p_full_tr = full_dir / "train_25m.npz"
+    rec_full_tr = _emit_subset_from_records(p_full_tr, records, full_train_sel)
+    emitted_paths["demand_scaling/cath25m_full/train_25m.npz"] = p_full_tr
+    for s_id in range(N_HOLDOUT_SETS):
+        p_fr = full_dir / f"reserved_25m_set{s_id}.npz"
+        _emit_subset_from_records(p_fr, records, full_res_sets[s_id])
+        emitted_paths[f"demand_scaling/cath25m_full/reserved_25m_set{s_id}.npz"] = p_fr
+        if s_id == 0:
+            p_al = full_dir / "reserved_25m.npz"
+            shutil.copy2(p_fr, p_al)
+            emitted_paths["demand_scaling/cath25m_full/reserved_25m.npz"] = p_al
+
+    full_cluster_counts = dict(collections.Counter(str(records[i]["fam"]) for i in full_train_sel))
+    counts_vals = np.asarray(list(full_cluster_counts.values()), dtype=np.int64)
+    (full_dir / "cluster_counts.json").write_text(
+        json.dumps(
+            {
+                "schema": "infosd_natural_pool_cluster_counts",
+                "total_train_sequences": int(rec_full_tr["n_sequences"]),
+                "total_train_tokens": int(rec_full_tr["total_residues"]),
+                "total_clusters": len(full_cluster_counts),
+                "mean_cluster_size": round(float(counts_vals.mean()), 3) if counts_vals.size else 0.0,
+                "median_cluster_size": round(float(np.median(counts_vals)), 3) if counts_vals.size else 0.0,
+                "max_cluster_size": int(counts_vals.max()) if counts_vals.size else 0,
+                "cluster_counts": dict(sorted(full_cluster_counts.items())),
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 7. Materialize cluster_free (Eq. 6) and distribution_pruned (n_cap in {16, 32, 64})
+    d_rungs = tuple(
+        (lbl, int(val))
+        for lbl, val in (
+            ("D0p5M", 500_000),
+            ("D1M", 1_000_000),
+            ("D2M", 2_000_000),
+            ("D4M", 4_000_000),
+            ("D8M", 8_000_000),
+        )
+    )
+    cf_paths, cf_manifest = build_cluster_free_nested_subsets(
+        records,
+        full_train_sel,
+        full_res_sets,
+        d_targets_tokens=d_rungs,
+        out_dir=out_root / "demand_scaling" / "cluster_free",
+        rng=rng,
+    )
+    emitted_paths.update(cf_paths)
+
+    dp_paths, dp_summary = build_distribution_pruned_subsets(
+        records,
+        full_train_sel,
+        full_res_sets,
+        n_caps=(16, 32, 64),
+        out_dir=out_root / "demand_scaling" / "distribution_pruned",
+        rng=rng,
+    )
+    emitted_paths.update(dp_paths)
+
+    # 8. Tier uniformity audit + manifest update
+    uniformity = build_tier_uniformity_audit(emitted_paths)
+    uniformity["zero_leakage_summary"] = {
+        **stats,
+        "heldout_cath_topologies_excluded": len(heldout_f_cath_tops),
+        "holdout_f_max_shared_5mers": f_5mer_cutoff,
+        "holdout_h_max_shared_5mers": h_5mer_cutoff,
+        "intra_max_shared_5mers": intra_5mer_cutoff,
+        "elapsed_sec": round(time.time() - t0, 2),
+    }
+    audit_path = out_root / "tier_uniformity_audit.json"
+    audit_path.write_text(json.dumps(uniformity, indent=2) + "\n", encoding="utf-8")
+
+    m_path = out_root / "dataset_audit_manifest.json"
+    manifest = json.loads(m_path.read_text(encoding="utf-8")) if m_path.is_file() else {"datasets": {}}
+    manifest["natural_extrapolation_suite"] = {
+        "tier_uniformity_audit_path": str(audit_path),
+        "zero_leakage_summary": uniformity["zero_leakage_summary"],
+        "cluster_free_rungs": len(cf_manifest["rungs"]),
+        "distribution_pruning_caps": list(dp_summary["caps"].keys()),
+        "n_files_emitted": len(emitted_paths),
+    }
+    m_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    log(
+        f"Pure-Python natural extrapolation suite complete: {len(emitted_paths)} files, "
+        f"OMG_count={uniformity['total_omg_count']}, audit -> {audit_path} ({uniformity['zero_leakage_summary']['elapsed_sec']}s)"
+    )
+
+
 def cmd_verify_local(args: argparse.Namespace) -> None:
     """Fast local CPU self-check on synthetic sequences, 3Di encoding, & burial/schema invariants."""
     with tempfile.TemporaryDirectory(prefix="infosd_curated_verify_") as td:
@@ -3757,6 +4546,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_intra_ext.add_argument("--threads", type=int, default=48)
     p_intra_ext.add_argument("--seed", type=int, default=20261213)
     p_intra_ext.set_defaults(func=cmd_emit_intra_extended)
+
+    p_nat_suite = sub.add_parser(
+        "build-natural-extrapolation-suite",
+        help="Pure-Python/NumPy natural extrapolation, cluster-free, and distribution-pruned suite directly from struct3d_shards",
+    )
+    p_nat_suite.add_argument("--shards-dir", required=True)
+    p_nat_suite.add_argument("--holdouts-dir", required=True)
+    p_nat_suite.add_argument("--output-dir", required=True)
+    p_nat_suite.add_argument("--acc-fam-tsv-gz", default=None)
+    p_nat_suite.add_argument("--shield-sha256-bin", default=None)
+    p_nat_suite.add_argument("--full-pool-target-tokens", type=int, default=25_000_000)
+    p_nat_suite.add_argument("--holdout-f-max-shared-5mers", type=int, default=3)
+    p_nat_suite.add_argument("--holdout-h-max-shared-5mers", type=int, default=5)
+    p_nat_suite.add_argument("--intra-max-shared-5mers", type=int, default=5)
+    p_nat_suite.add_argument("--seed", type=int, default=20261213)
+    p_nat_suite.set_defaults(func=cmd_build_natural_extrapolation_suite)
 
     p_ver = sub.add_parser("verify-local", help="Run fast offline CPU schema & burial check")
     p_ver.set_defaults(func=cmd_verify_local)

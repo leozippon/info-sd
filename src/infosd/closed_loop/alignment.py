@@ -63,16 +63,15 @@ def compute_theoretical_p_star(
     *,
     k_reuse_bits: float,
     c_inf_bits_per_param: float,
-    b_ext_bits: float = 0.0,
     p_model: float | None = None,
     c_eff_150ep_bits_per_param: float | None = None,
     c_at_epoch_150_bits_per_param: float | None = None,
 ) -> dict[str, Any]:
-    """Compute pre-registered closed-form Eq. (3) P* and eta under both asymptotic c_inf and 150-epoch c_eff_150ep."""
+    """Compute pre-registered closed-form Eq. (2) P* = K_reuse / c and eta = cP / K_reuse."""
     if float(c_inf_bits_per_param) <= 0.0:
         raise ValueError(f"c_inf must be positive, got {c_inf_bits_per_param}")
-    net_demand = max(0.0, float(k_reuse_bits) - float(b_ext_bits))
-    p_star_inf = net_demand / float(c_inf_bits_per_param)
+    k_dem = max(0.0, float(k_reuse_bits))
+    p_star_inf = k_dem / float(c_inf_bits_per_param)
 
     c_150 = float(c_eff_150ep_bits_per_param) if c_eff_150ep_bits_per_param is not None else None
     c_ep150 = float(c_at_epoch_150_bits_per_param) if c_at_epoch_150_bits_per_param is not None else None
@@ -84,12 +83,10 @@ def compute_theoretical_p_star(
         p_star_150 = None
     else:
         c_150_status = "measured"
-        p_star_150 = float(net_demand / c_150)
+        p_star_150 = float(k_dem / c_150)
 
     out: dict[str, Any] = {
-        "K_reuse": float(k_reuse_bits),
-        "B_ext": float(b_ext_bits),
-        "net_demand_bits": net_demand,
+        "K_reuse": k_dem,
         "c_inf": float(c_inf_bits_per_param),
         "P_star": float(p_star_inf),
         "P_star_c_inf": float(p_star_inf),
@@ -100,14 +97,14 @@ def compute_theoretical_p_star(
     }
     if p_model is not None:
         p_f = float(p_model)
-        eta_inf = (float(c_inf_bits_per_param) * p_f / net_demand) if net_demand > 0.0 else float("inf")
+        eta_inf = (float(c_inf_bits_per_param) * p_f / k_dem) if k_dem > 0.0 else float("inf")
         out["P"] = p_f
         out["eta"] = eta_inf
         out["eta_c_inf"] = eta_inf
         if c_150 is None:
             out["eta_c_150"] = None
         else:
-            out["eta_c_150"] = (c_150 * p_f / net_demand) if net_demand > 0.0 else float("inf")
+            out["eta_c_150"] = (c_150 * p_f / k_dem) if k_dem > 0.0 else float("inf")
     return out
 
 
@@ -197,7 +194,7 @@ def _evaluate_three_tier_metrics(
         n_draws=16,
         eval_seed=seed + 22,
         active_3d=active_3d,
-        eval_temperature_calibration=False,
+        eval_temperature_calibration=True,
     )
     ev_f = evaluate_holdout_sets_nll(
         model,
@@ -213,6 +210,7 @@ def _evaluate_three_tier_metrics(
     )
     l_t = float(ev_t["loss_bits_per_res"])
     l_h = float(ev_h["loss_bits_per_res"])
+    l_h_cal = float(ev_h["L_cal"])
     l_f = float(ev_f["loss_bits_per_res"])
     l_f_cal = float(ev_f["L_cal"])
     delta_cal = float(ev_f["delta_cal"])
@@ -224,6 +222,9 @@ def _evaluate_three_tier_metrics(
         "L_H": l_h,
         "L_H_per_set": list(ev_h["loss_bits_per_res_per_set"]),
         "L_H_se_3set": float(ev_h["loss_bits_per_res_se_3set"]),
+        "L_H_cal": l_h_cal,
+        "L_H_cal_per_set": list(ev_h["L_cal_per_set"]),
+        "L_H_cal_se_3set": float(ev_h["L_cal_se_3set"]),
         "L_F": l_f,
         "L_F_per_set": list(ev_f["loss_bits_per_res_per_set"]),
         "L_F_se_3set": float(ev_f["loss_bits_per_res_se_3set"]),
@@ -236,9 +237,9 @@ def _evaluate_three_tier_metrics(
         "delta_cal_se_3set": float(ev_f["delta_cal_se_3set"]),
         "delta_h_global": H_0 - l_f,
         "delta_h_global_cal": H_0 - l_f_cal,
-        "delta_h_cluster": l_f - l_h,
-        "delta_h_instance": l_h - l_t,
-        "delta_h_reuse": H_0 - l_h,
+        "delta_h_cluster": l_f_cal - l_h_cal,
+        "delta_h_instance": max(0.0, l_h_cal - l_t),
+        "delta_h_reuse": H_0 - l_h_cal,
     }
 
 
@@ -360,7 +361,12 @@ def run_alignment_experiment(
             active_3d=has_struct,
             seed=cfg.seed,
         )
-        rec: dict[str, Any] = {"epoch": float(ep_val), "global_step": int(global_step), **primary}
+        rec: dict[str, Any] = {
+            "epoch": float(ep_val),
+            "global_step": int(global_step),
+            "c_instance": float(train_corpus.total_tokens) * float(primary["delta_h_instance"]) / float(p_total),
+            **primary,
+        }
         if has_struct:
             rec["no_3d"] = _evaluate_three_tier_metrics(
                 model,
@@ -542,19 +548,13 @@ def run_alignment_experiment(
     c_150_status = str(p_star_info.get("c_150_status", "unavailable")) if p_star_info else "unavailable"
     p_star_150_val = float(p_star_info["P_star_c_150"]) if p_star_info and p_star_info.get("P_star_c_150") is not None else None
     k_reuse_val = float(p_star_info["K_reuse"]) if p_star_info and p_star_info.get("K_reuse") is not None else None
-    b_ext_val = float(p_star_info.get("B_ext", 0.0)) if p_star_info else 0.0
-    net_demand_val = (
-        max(0.0, float(k_reuse_val) - float(b_ext_val))
-        if k_reuse_val is not None
-        else None
-    )
     eta_val = (
         (float(p_total) / float(p_star_val))
         if (p_star_val is not None and p_star_val > 0.0)
         else None
     )
-    if c_150_val is not None and net_demand_val is not None:
-        eta_150_val: float | None = (c_150_val * float(p_total) / net_demand_val) if net_demand_val > 0.0 else float("inf")
+    if c_150_val is not None and k_reuse_val is not None:
+        eta_150_val: float | None = (c_150_val * float(p_total) / k_reuse_val) if k_reuse_val > 0.0 else float("inf")
     elif p_star_150_val is not None and p_star_150_val > 0.0:
         eta_150_val = float(p_total) / float(p_star_150_val)
     else:
@@ -583,7 +583,6 @@ def run_alignment_experiment(
         "n_holdout_sets_H": len(h_sets),
         "n_holdout_sets_F": len(f_sets),
         "K_reuse": k_reuse_val,
-        "B_ext": b_ext_val,
         "c_inf": c_inf_val,
         "P_star": p_star_val,
         "P_star_c_inf": p_star_val,

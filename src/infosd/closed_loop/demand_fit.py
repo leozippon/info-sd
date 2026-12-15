@@ -1,4 +1,4 @@
-"""Eq. (5) inter-cluster power-law fitting, blind extrapolation, s(n) solver, and B_ext readout."""
+"""Eq. (5)-(7) demand scaling fits: clustered power-law, cluster-free power-law, s(n), pruning, and conditional reduction."""
 from __future__ import annotations
 
 from typing import Any, Sequence
@@ -358,19 +358,146 @@ def predict_corpus_k_reuse(
     }
 
 
-def compute_b_ext_from_receipts(
-    seq_only_k_reuse_bits: float,
-    real_3d_k_reuse_bits: float,
-    deranged_3d_k_reuse_bits: float | None = None,
+def compute_conditional_demand_reduction(
+    uncond_k_reuse_bits: float,
+    cond_k_reuse_bits: float,
+    deranged_k_reuse_bits: float | None = None,
 ) -> dict[str, Any]:
-    """Compute external conditional supply B_ext = [K_reuse(seq_only) - K_reuse(real_3d)]_+ in bits."""
-    b_ext = max(0.0, float(seq_only_k_reuse_bits) - float(real_3d_k_reuse_bits))
+    """Compute Eq. (7) conditional demand reduction Delta K_cond = [K_reuse(Y) - K_reuse(Y | X)]_+ in bits."""
+    k_u = float(uncond_k_reuse_bits)
+    k_c = float(cond_k_reuse_bits)
+    delta_k = max(0.0, k_u - k_c)
     out: dict[str, Any] = {
-        "K_reuse_seq_only_bits": float(seq_only_k_reuse_bits),
-        "K_reuse_real_3d_bits": float(real_3d_k_reuse_bits),
-        "B_ext": b_ext,
+        "K_reuse_uncond_bits": k_u,
+        "K_reuse_cond_bits": k_c,
+        "delta_K_cond": delta_k,
+        "relative_reduction": delta_k / max(1e-12, k_u),
     }
-    if deranged_3d_k_reuse_bits is not None:
-        out["K_reuse_deranged_3d_bits"] = float(deranged_3d_k_reuse_bits)
-        out["deranged_minus_seq_only_bits"] = float(deranged_3d_k_reuse_bits) - float(seq_only_k_reuse_bits)
+    if deranged_k_reuse_bits is not None:
+        k_d = float(deranged_k_reuse_bits)
+        out["K_reuse_deranged_bits"] = k_d
+        out["deranged_minus_uncond_bits"] = k_d - k_u
+    return out
+
+
+def fit_cluster_free_power_law(
+    d_values: Sequence[int | float],
+    k_reuse_bits: Sequence[float],
+    *,
+    fit_max_d: int | float | None = None,
+    extrapolate_d: Sequence[int | float] = (25_000_000,),
+) -> dict[str, Any]:
+    """Fit Eq. (6) passive-sampling power law: K_reuse(D) = K_global + B * D^beta (0 < beta <= 1)."""
+    d_all = np.asarray(d_values, dtype=np.float64)
+    k_all = np.asarray(k_reuse_bits, dtype=np.float64)
+    if d_all.size != k_all.size:
+        raise ValueError(f"d_values size {d_all.size} != k_reuse_bits size {k_all.size}")
+    if not (np.all(np.isfinite(d_all)) and np.all(d_all > 0.0)):
+        raise ValueError("d_values must be finite and strictly positive")
+    if not (np.all(np.isfinite(k_all)) and np.all(k_all >= 0.0)):
+        raise ValueError("k_reuse_bits must be finite and non-negative")
+
+    order = np.argsort(d_all, kind="mergesort")
+    d_all = d_all[order]
+    k_all = k_all[order]
+
+    mask_fit = (d_all <= float(fit_max_d)) if fit_max_d is not None else np.ones_like(d_all, dtype=bool)
+    d_fit = d_all[mask_fit]
+    k_fit = k_all[mask_fit]
+    if d_fit.size < 3:
+        raise ValueError(f"Need at least 3 D tiers <= {fit_max_d} to fit Eq. (6) (K_global, B, beta), got {d_fit.size}")
+
+    d_ref = float(d_fit[0])
+    u_fit = d_fit / d_ref
+    scale_k = max(1.0, float(np.max(k_fit)))
+    k_scaled = k_fit / scale_k
+    ub_kg = float(np.max(k_scaled)) + 1e-6
+
+    best_res = None
+    for beta0 in (0.35, 0.55, 0.75, 0.90):
+        u_b = u_fit ** beta0
+        b0 = max(1e-6, float((k_scaled[-1] - k_scaled[0]) / max(1e-6, u_b[-1] - u_b[0])))
+        k0 = min(ub_kg * 0.99, max(0.0, float(k_scaled[0] - b0 * u_b[0])))
+        res = least_squares(
+            lambda p: (p[0] + p[1] * (u_fit ** p[2])) - k_scaled,
+            x0=np.array([k0, b0, beta0], dtype=np.float64),
+            bounds=([0.0, 0.0, 0.05], [ub_kg, np.inf, 1.0]),
+            method="trf",
+        )
+        if best_res is None or res.cost < best_res.cost:
+            best_res = res
+
+    assert best_res is not None
+    k_global = float(best_res.x[0]) * scale_k
+    b_scaled = float(best_res.x[1]) * scale_k
+    beta = float(best_res.x[2])
+    b_coeff = b_scaled / (d_ref ** beta)
+
+    pred_fit = k_global + b_coeff * (d_fit ** beta)
+    ss_res = float(np.sum((k_fit - pred_fit) ** 2))
+    ss_tot = float(np.sum((k_fit - np.mean(k_fit)) ** 2))
+    r2_fit = 1.0 - ss_res / max(1e-18, ss_tot)
+
+    extrap: dict[str, Any] = {}
+    for d_t in extrapolate_d:
+        d_f = float(d_t)
+        pred_v = float(k_global + b_coeff * (d_f ** beta))
+        row: dict[str, Any] = {"D_tokens": int(round(d_f)), "K_reuse_pred_bits": pred_v}
+        idx_obs = np.flatnonzero(np.isclose(d_all, d_f, rtol=1e-4, atol=1.0))
+        if idx_obs.size > 0:
+            obs_v = float(k_all[int(idx_obs[0])])
+            row["K_reuse_obs_bits"] = obs_v
+            row["relative_error"] = (pred_v - obs_v) / max(1e-12, obs_v)
+        extrap[str(int(round(d_f)))] = row
+
+    all_pred = k_global + b_coeff * (d_all ** beta)
+    return {
+        "K_global": k_global,
+        "B": b_coeff,
+        "beta": beta,
+        "fit_r2": float(r2_fit),
+        "fit_d_values": [int(round(float(x))) for x in d_fit],
+        "predictions_all_d": {str(int(round(float(d)))): float(p) for d, p in zip(d_all, all_pred)},
+        "blind_extrapolation": extrap,
+    }
+
+
+def evaluate_distribution_pruning(
+    pruned_cluster_counts: Sequence[int] | np.ndarray,
+    d_pruned_tokens: float,
+    k_reuse_obs_bits: float,
+    *,
+    cluster_fit_params: dict[str, float],
+    cluster_free_fit_params: dict[str, float],
+    unpruned_d_tokens: float | None = None,
+    unpruned_k_reuse_bits: float | None = None,
+) -> dict[str, Any]:
+    """Compare Eq. (5) clustered prediction vs Eq. (6) passive power-law prediction against pruned empirical K_reuse."""
+    eq5 = predict_corpus_k_reuse(
+        pruned_cluster_counts,
+        k_global=float(cluster_fit_params["K_global"]),
+        a_asymp=float(cluster_fit_params["A_asymptotic_bits_per_cluster"]),
+        alpha=float(cluster_fit_params["alpha"]),
+        kappa=float(cluster_fit_params["kappa_log_saturation"]),
+    )
+    k_eq5 = float(eq5["K_reuse"])
+    k_eq6 = float(cluster_free_fit_params["K_global"]) + float(cluster_free_fit_params["B"]) * (
+        float(d_pruned_tokens) ** float(cluster_free_fit_params["beta"])
+    )
+    k_obs = float(k_reuse_obs_bits)
+    out: dict[str, Any] = {
+        "D_pruned_tokens": float(d_pruned_tokens),
+        "M_clusters": int(eq5["M_clusters"]),
+        "effective_saturated_clusters": float(eq5["effective_saturated_clusters"]),
+        "K_reuse_obs_bits": k_obs,
+        "K_reuse_eq5_pred_bits": k_eq5,
+        "K_reuse_eq6_pred_bits": k_eq6,
+        "eq5_relative_error": (k_eq5 - k_obs) / max(1e-12, k_obs),
+        "eq6_relative_error": (k_eq6 - k_obs) / max(1e-12, k_obs),
+        "eq5_beats_eq6": bool(abs(k_eq5 - k_obs) < abs(k_eq6 - k_obs)),
+    }
+    if unpruned_d_tokens is not None and float(unpruned_d_tokens) > 0.0:
+        out["token_retention_ratio"] = float(d_pruned_tokens) / float(unpruned_d_tokens)
+    if unpruned_k_reuse_bits is not None and float(unpruned_k_reuse_bits) > 0.0:
+        out["demand_retention_ratio"] = k_obs / float(unpruned_k_reuse_bits)
     return out

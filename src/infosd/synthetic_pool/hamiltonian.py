@@ -1309,6 +1309,284 @@ class ExactBlockTreeSolver:
 
         return seqs.cpu().numpy().astype(np.uint8)
 
+    @torch.no_grad()
+    def compute_exact_marginals_from_fields(
+        self,
+        site_fields: torch.Tensor,
+        contact_block_ids: torch.Tensor | None = None,
+        contact_rel_pos: torch.Tensor | None = None,
+        contact_couplings: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute exact float64 single-site marginals ``p_site [B, 256, 20]`` and ``log_z [B]`` via cavity BP."""
+        h = site_fields.to(device=self.device, dtype=torch.float64)
+        bsz = h.shape[0]
+        p_site = torch.zeros((bsz, SEQ_LEN, VOCAB_AA), dtype=torch.float64, device=self.device)
+
+        # 1) Exact 3-hop chords forward-backward
+        h_c = h[:, self.chords, :]
+        neg_e01 = -(h_c[:, :, 0, :, None] + h_c[:, :, 1, None, :] + self.e_hop1_pair[None, :, :, :])
+        masked_01 = torch.where(
+            self.g1_mask[None, :, :, :, :],
+            neg_e01[:, :, None, :, :],
+            torch.full((1,), -1.0e30, dtype=torch.float64, device=self.device),
+        )
+        log_w1 = torch.logsumexp(masked_01.reshape(bsz, N_MULTIHOP_CHORDS, 4, 400), dim=-1)
+
+        neg_12 = log_w1[:, :, :, None] - h_c[:, :, 2, None, :]
+        masked_12 = torch.where(
+            self.g2_mask[None, :, :, :, :],
+            neg_12[:, :, None, :, :],
+            torch.full((1,), -1.0e30, dtype=torch.float64, device=self.device),
+        )
+        log_w2 = torch.logsumexp(masked_12.reshape(bsz, N_MULTIHOP_CHORDS, 4, 80), dim=-1)
+
+        neg_23 = log_w2[:, :, :, None] - h_c[:, :, 3, None, :] - self.e_hop3_target[None, :, :, :]
+        log_z_chords = torch.logsumexp(neg_23.reshape(bsz, N_MULTIHOP_CHORDS, 80), dim=-1).sum(dim=-1)
+        p_u2_s3 = torch.softmax(neg_23.reshape(bsz, N_MULTIHOP_CHORDS, 80), dim=-1).reshape(
+            bsz, N_MULTIHOP_CHORDS, 4, 20
+        )
+        p_site[:, self.chords[:, 3], :] = p_u2_s3.sum(dim=2)
+        p_u2 = p_u2_s3.sum(dim=3)
+
+        p_u1_s2_cond = torch.softmax(masked_12.reshape(bsz, N_MULTIHOP_CHORDS, 4, 80), dim=-1).reshape(
+            bsz, N_MULTIHOP_CHORDS, 4, 4, 20
+        )
+        p_u1_s2 = (p_u2[:, :, :, None, None] * p_u1_s2_cond).sum(dim=2)
+        p_site[:, self.chords[:, 2], :] = p_u1_s2.sum(dim=2)
+        p_u1 = p_u1_s2.sum(dim=3)
+
+        p_s01_cond = torch.softmax(masked_01.reshape(bsz, N_MULTIHOP_CHORDS, 4, 400), dim=-1).reshape(
+            bsz, N_MULTIHOP_CHORDS, 4, 20, 20
+        )
+        p_s01 = (p_u1[:, :, :, None, None] * p_s01_cond).sum(dim=2)
+        p_site[:, self.chords[:, 0], :] = p_s01.sum(dim=3)
+        p_site[:, self.chords[:, 1], :] = p_s01.sum(dim=2)
+
+        # 2) Uncoupled local blocks & cavity fields
+        block_log_z_marginal = torch.full(
+            (bsz, N_LOCAL_BLOCKS, 5, VOCAB_AA), -1.0e30, dtype=torch.float64, device=self.device
+        )
+        block_log_z = torch.zeros((bsz, N_LOCAL_BLOCKS), dtype=torch.float64, device=self.device)
+
+        h3 = h[:, self.blocks_3mer, :]
+        neg_e3 = -(
+            self.e_3mer[None, :, :, :, :]
+            + h3[:, :, 0, :, None, None]
+            + h3[:, :, 1, None, :, None]
+            + h3[:, :, 2, None, None, :]
+        )
+        block_log_z[:, 0:16] = torch.logsumexp(neg_e3.reshape(bsz, 16, 8000), dim=-1)
+        block_log_z_marginal[:, 0:16, 0, :] = torch.logsumexp(neg_e3, dim=(3, 4))
+        block_log_z_marginal[:, 0:16, 1, :] = torch.logsumexp(neg_e3, dim=(2, 4))
+        block_log_z_marginal[:, 0:16, 2, :] = torch.logsumexp(neg_e3, dim=(2, 3))
+
+        h4 = h[:, self.blocks_4mer, :]
+        log_c4 = torch.logsumexp(-h4[:, :, :, self.c5_members], dim=-1)
+        neg_e4_c = (
+            -self.e_4mer_flat[None, :, :]
+            + log_c4[:, :, 0, self.grid4[:, 0]]
+            + log_c4[:, :, 1, self.grid4[:, 1]]
+            + log_c4[:, :, 2, self.grid4[:, 2]]
+            + log_c4[:, :, 3, self.grid4[:, 3]]
+        )
+        block_log_z[:, 16:32] = torch.logsumexp(neg_e4_c, dim=-1)
+        neg_e4_nd = neg_e4_c.reshape(bsz, 16, 5, 5, 5, 5)
+        for r in range(4):
+            sum_dims = tuple(d for d in (2, 3, 4, 5) if d != 2 + r)
+            log_env_c = torch.logsumexp(neg_e4_nd, dim=sum_dims) - log_c4[:, :, r, :]
+            block_log_z_marginal[:, 16:32, r, :] = log_env_c[:, :, self.c5] - h4[:, :, r, :]
+
+        h5 = h[:, self.blocks_5mer, :]
+        log_c5 = torch.logsumexp(-h5[:, :, :, self.c5_members], dim=-1)
+        neg_e5_c = (
+            -self.e_5mer_flat[None, :, :]
+            + log_c5[:, :, 0, self.grid5[:, 0]]
+            + log_c5[:, :, 1, self.grid5[:, 1]]
+            + log_c5[:, :, 2, self.grid5[:, 2]]
+            + log_c5[:, :, 3, self.grid5[:, 3]]
+            + log_c5[:, :, 4, self.grid5[:, 4]]
+        )
+        block_log_z[:, 32:48] = torch.logsumexp(neg_e5_c, dim=-1)
+        neg_e5_nd = neg_e5_c.reshape(bsz, 16, 5, 5, 5, 5, 5)
+        for r in range(5):
+            sum_dims = tuple(d for d in (2, 3, 4, 5, 6) if d != 2 + r)
+            log_env_c = torch.logsumexp(neg_e5_nd, dim=sum_dims) - log_c5[:, :, r, :]
+            block_log_z_marginal[:, 32:48, r, :] = log_env_c[:, :, self.c5] - h5[:, :, r, :]
+
+        total_log_z = log_z_chords + block_log_z.sum(dim=-1)
+        h_eff = h.clone()
+
+        if contact_block_ids is not None and contact_rel_pos is not None and contact_couplings is not None:
+            blk_ids = contact_block_ids.to(device=self.device, dtype=torch.long)
+            rel_ids = contact_rel_pos.to(device=self.device, dtype=torch.long)
+            j_coup = contact_couplings.to(device=self.device, dtype=torch.float64)
+            active = blk_ids[:, :, 0] >= 0
+            safe_blk = blk_ids.clamp(min=0)
+            safe_rel = rel_ids.clamp(min=0)
+            b_arange = torch.arange(bsz, device=self.device)
+            b_grid = b_arange[:, None]
+            log_za_vec = block_log_z_marginal[b_grid, safe_blk[:, :, 0], safe_rel[:, :, 0], :]
+            log_zb_vec = block_log_z_marginal[b_grid, safe_blk[:, :, 1], safe_rel[:, :, 1], :]
+            log_za_tot = block_log_z[b_grid, safe_blk[:, :, 0]]
+            log_zb_tot = block_log_z[b_grid, safe_blk[:, :, 1]]
+            joint_pair = log_za_vec[:, :, :, None] + log_zb_vec[:, :, None, :] - j_coup
+            log_z_ab = torch.logsumexp(joint_pair.reshape(bsz, -1, 400), dim=-1)
+            delta_edge = torch.where(active, log_z_ab - log_za_tot - log_zb_tot, torch.zeros_like(log_z_ab))
+            total_log_z = total_log_z + delta_edge.sum(dim=-1)
+
+            # Map (block, rel) -> sequence position for cavity update
+            all_pos = torch.full((N_LOCAL_BLOCKS, 5), 0, dtype=torch.long, device=self.device)
+            all_pos[0:16, 0:3] = self.blocks_3mer
+            all_pos[16:32, 0:4] = self.blocks_4mer
+            all_pos[32:48, 0:5] = self.blocks_5mer
+            msg_a = torch.logsumexp(log_zb_vec[:, :, None, :] - j_coup, dim=-1)
+            msg_b = torch.logsumexp(log_za_vec[:, :, :, None] - j_coup, dim=-2)
+            for k in range(blk_ids.shape[1]):
+                act_k = active[:, k]
+                if not bool(act_k.any()):
+                    continue
+                rows = b_arange[act_k]
+                pi = all_pos[safe_blk[act_k, k, 0], safe_rel[act_k, k, 0]]
+                pj = all_pos[safe_blk[act_k, k, 1], safe_rel[act_k, k, 1]]
+                h_eff[rows, pi, :] = h_eff[rows, pi, :] - msg_a[act_k, k, :]
+                h_eff[rows, pj, :] = h_eff[rows, pj, :] - msg_b[act_k, k, :]
+
+        # 3) Exact post-coupling local block marginals
+        h3_e = h_eff[:, self.blocks_3mer, :]
+        neg_e3_e = -(
+            self.e_3mer[None, :, :, :, :]
+            + h3_e[:, :, 0, :, None, None]
+            + h3_e[:, :, 1, None, :, None]
+            + h3_e[:, :, 2, None, None, :]
+        )
+        p3_nd = torch.softmax(neg_e3_e.reshape(bsz, 16, 8000), dim=-1).reshape(bsz, 16, 20, 20, 20)
+        p_site[:, self.blocks_3mer[:, 0], :] = p3_nd.sum(dim=(3, 4))
+        p_site[:, self.blocks_3mer[:, 1], :] = p3_nd.sum(dim=(2, 4))
+        p_site[:, self.blocks_3mer[:, 2], :] = p3_nd.sum(dim=(2, 3))
+
+        h4_e = h_eff[:, self.blocks_4mer, :]
+        log_c4_e = torch.logsumexp(-h4_e[:, :, :, self.c5_members], dim=-1)
+        neg_e4_e = (
+            -self.e_4mer_flat[None, :, :]
+            + log_c4_e[:, :, 0, self.grid4[:, 0]]
+            + log_c4_e[:, :, 1, self.grid4[:, 1]]
+            + log_c4_e[:, :, 2, self.grid4[:, 2]]
+            + log_c4_e[:, :, 3, self.grid4[:, 3]]
+        )
+        p4_nd = torch.softmax(neg_e4_e, dim=-1).reshape(bsz, 16, 5, 5, 5, 5)
+        for r in range(4):
+            sum_dims = tuple(d for d in (2, 3, 4, 5) if d != 2 + r)
+            p_cls = p4_nd.sum(dim=sum_dims)
+            p_site[:, self.blocks_4mer[:, r], :] = p_cls[:, :, self.c5] * torch.exp(
+                -h4_e[:, :, r, :] - log_c4_e[:, :, r, self.c5]
+            )
+
+        h5_e = h_eff[:, self.blocks_5mer, :]
+        log_c5_e = torch.logsumexp(-h5_e[:, :, :, self.c5_members], dim=-1)
+        neg_e5_e = (
+            -self.e_5mer_flat[None, :, :]
+            + log_c5_e[:, :, 0, self.grid5[:, 0]]
+            + log_c5_e[:, :, 1, self.grid5[:, 1]]
+            + log_c5_e[:, :, 2, self.grid5[:, 2]]
+            + log_c5_e[:, :, 3, self.grid5[:, 3]]
+            + log_c5_e[:, :, 4, self.grid5[:, 4]]
+        )
+        p5_nd = torch.softmax(neg_e5_e, dim=-1).reshape(bsz, 16, 5, 5, 5, 5, 5)
+        for r in range(5):
+            sum_dims = tuple(d for d in (2, 3, 4, 5, 6) if d != 2 + r)
+            p_cls = p5_nd.sum(dim=sum_dims)
+            p_site[:, self.blocks_5mer[:, r], :] = p_cls[:, :, self.c5] * torch.exp(
+                -h5_e[:, :, r, :] - log_c5_e[:, :, r, self.c5]
+            )
+
+        return p_site, total_log_z
+
+    @torch.no_grad()
+    def compute_exact_mlm15_7pass_bayes_entropy(
+        self,
+        sequences: np.ndarray | torch.Tensor,
+        family_ids: np.ndarray | torch.Tensor,
+        *,
+        eval_seed: int = 20261213,
+        n_groups: int = 7,
+        batch_size: int = 64,
+    ) -> dict[str, float]:
+        """Compute exact analytical 7-pass MLM-15% conditional Bayes entropies (L_H_mlm15*, L_F_mlm15*) vs AR."""
+        seqs_np = np.asarray(sequences, dtype=np.int64)
+        fids_np = np.asarray(family_ids, dtype=np.int64)
+        n_seq = int(seqs_np.shape[0])
+        if n_seq == 0:
+            raise ValueError("Cannot compute MLM-15% Bayes entropy on empty sequences")
+
+        # Build exact 7-pass disjoint mask groups per sequence
+        groups_np = np.empty((n_seq, SEQ_LEN), dtype=np.int16)
+        for i in range(n_seq):
+            rng_i = np.random.Generator(np.random.PCG64([int(eval_seed), int(i)]))
+            groups_np[i] = (rng_i.permutation(SEQ_LEN) % int(n_groups)).astype(np.int16)
+
+        aa_grid = torch.arange(VOCAB_AA, device=self.device, dtype=torch.long)[None, None, :]
+        pin_inf = torch.tensor(1.0e25, dtype=torch.float64, device=self.device)
+        sum_mlm_h_bits = 0.0
+        sum_mlm_f_bits = 0.0
+        sum_ar_h_bits = 0.0
+        sum_ar_f_bits = 0.0
+        denom_seq = float(SEQ_LEN) * LN2
+
+        for start in range(0, n_seq, batch_size):
+            end = min(n_seq, start + batch_size)
+            bsz = end - start
+            s_t = torch.tensor(seqs_np[start:end], dtype=torch.long, device=self.device)
+            f_sub = fids_np[start:end]
+            f_t = torch.tensor(f_sub, dtype=torch.long, device=self.device)
+            g_t = torch.tensor(groups_np[start:end], dtype=torch.long, device=self.device)
+
+            # Exact joint AR chain-rule NLLs on the exact same sequences
+            e_u = self.compute_universal_energy(s_t)
+            e_f = self.compute_family_energy(s_t, f_t)
+            lz_f = torch.tensor(self.ham.log_z_families[f_sub], dtype=torch.float64, device=self.device)
+            sum_ar_f_bits += float(((e_u + float(self.ham.log_z_univ)) / denom_seq).sum().item())
+            sum_ar_h_bits += float(((e_f + lz_f) / denom_seq).sum().item())
+
+            h_fam = torch.tensor(self.ham.site_fields[f_sub], dtype=torch.float64, device=self.device)
+            h_zero = torch.zeros_like(h_fam)
+            c_blk = torch.tensor(self.ham.contact_block_ids[f_sub], dtype=torch.long, device=self.device)
+            c_rel = torch.tensor(self.ham.contact_rel_pos[f_sub], dtype=torch.long, device=self.device)
+            c_coup = torch.tensor(self.ham.contact_couplings[f_sub], dtype=torch.float64, device=self.device)
+
+            not_obs_aa = aa_grid != s_t[:, :, None]  # [B, L, 20]
+            b_bits_h = torch.zeros((bsz,), dtype=torch.float64, device=self.device)
+            b_bits_f = torch.zeros((bsz,), dtype=torch.float64, device=self.device)
+            for g in range(int(n_groups)):
+                mask_g = g_t == g  # [B, L]
+                obs_pin = (~mask_g)[:, :, None] & not_obs_aa
+                h_fam_pin = torch.where(obs_pin, pin_inf, h_fam)
+                h_univ_pin = torch.where(obs_pin, pin_inf, h_zero)
+
+                p_h, _ = self.compute_exact_marginals_from_fields(h_fam_pin, c_blk, c_rel, c_coup)
+                p_f, _ = self.compute_exact_marginals_from_fields(h_univ_pin)
+
+                p_h_true = p_h.gather(dim=-1, index=s_t[:, :, None]).squeeze(-1).clamp(min=1e-300)
+                p_f_true = p_f.gather(dim=-1, index=s_t[:, :, None]).squeeze(-1).clamp(min=1e-300)
+                b_bits_h += torch.where(mask_g, -torch.log2(p_h_true), torch.zeros_like(p_h_true)).sum(dim=-1)
+                b_bits_f += torch.where(mask_g, -torch.log2(p_f_true), torch.zeros_like(p_f_true)).sum(dim=-1)
+
+            sum_mlm_h_bits += float((b_bits_h / float(SEQ_LEN)).sum().item())
+            sum_mlm_f_bits += float((b_bits_f / float(SEQ_LEN)).sum().item())
+
+        l_h_mlm = sum_mlm_h_bits / float(n_seq)
+        l_f_mlm = sum_mlm_f_bits / float(n_seq)
+        l_h_ar = sum_ar_h_bits / float(n_seq)
+        l_f_ar = sum_ar_f_bits / float(n_seq)
+        return {
+            "L_H_mlm15_star": float(l_h_mlm),
+            "L_F_mlm15_star": float(l_f_mlm),
+            "L_H_ar_star": float(l_h_ar),
+            "L_F_ar_star": float(l_f_ar),
+            "mlm15_vs_ar_gap_H_bits_per_res": float(l_h_ar - l_h_mlm),
+            "mlm15_vs_ar_gap_F_bits_per_res": float(l_f_ar - l_f_mlm),
+            "n_sequences_evaluated": int(n_seq),
+        }
+
 
 def compute_multihop_circuit_targets(
     sequences: np.ndarray,

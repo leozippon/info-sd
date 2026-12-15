@@ -116,9 +116,9 @@ def quantize_ca_to_20states(
 
 @dataclass
 class ClosedLoopCorpus:
-    """In-memory compact corpus supporting variable-length sequences, clusters, folds, 3D CA coords, and 3Di."""
+    """In-memory compact corpus supporting variable-length sequences, clusters, folds, 3D CA coords, 3Di, and seq conditioning."""
 
-    tokens_flat: np.ndarray              # uint8[total_tokens] in 0..19
+    tokens_flat: np.ndarray              # uint8[total_tokens] in 0..19 (or 20=missing for 3Di target mode)
     offsets: np.ndarray                  # int64[N + 1]
     lengths: np.ndarray                  # int32[N]
     cluster_ids: np.ndarray              # str[N]
@@ -127,6 +127,7 @@ class ClosedLoopCorpus:
     ca_coords_flat: np.ndarray | None = None   # float32[total_tokens, 3]
     coord_mask_flat: np.ndarray | None = None  # bool[total_tokens]
     struct_3di_flat: np.ndarray | None = None  # uint8[total_tokens] in 0..19 (20=pad/unmasked)
+    cond_seq_flat: np.ndarray | None = None    # uint8[total_tokens] in 0..19 (unmasked AA seq for struct/subordinate conditioning)
 
     def __post_init__(self) -> None:
         self.tokens_flat = np.asarray(self.tokens_flat, dtype=np.uint8)
@@ -154,6 +155,10 @@ class ClosedLoopCorpus:
                 raise ValueError(f"struct_3di_flat shape {self.struct_3di_flat.shape} != ({expected_total},)")
             if expected_total > 0 and int(self.struct_3di_flat.max()) > STRUCT_3DI_PAD_ID:
                 raise ValueError(f"struct_3di_flat contains invalid token > {STRUCT_3DI_PAD_ID}")
+        if self.cond_seq_flat is not None:
+            self.cond_seq_flat = np.asarray(self.cond_seq_flat, dtype=np.uint8)
+            if self.cond_seq_flat.shape != (expected_total,):
+                raise ValueError(f"cond_seq_flat shape {self.cond_seq_flat.shape} != ({expected_total},)")
 
     @property
     def n_sequences(self) -> int:
@@ -170,6 +175,32 @@ class ClosedLoopCorpus:
     @property
     def has_3di(self) -> bool:
         return self.struct_3di_flat is not None
+
+    @property
+    def has_cond_seq(self) -> bool:
+        return self.cond_seq_flat is not None
+
+    def as_struct_3di_target(
+        self,
+        *,
+        condition_on_seq: bool = False,
+        allow_synthetic_ca_quantization: bool = False,
+    ) -> ClosedLoopCorpus:
+        """Return a view with struct_3di_flat as primary target tokens and optional unmasked AA sequence conditioning."""
+        ensured = self.ensure_struct_3di(allow_synthetic_ca_quantization=allow_synthetic_ca_quantization)
+        assert ensured.struct_3di_flat is not None
+        return ClosedLoopCorpus(
+            tokens_flat=ensured.struct_3di_flat.copy(),
+            offsets=ensured.offsets.copy(),
+            lengths=ensured.lengths.copy(),
+            cluster_ids=ensured.cluster_ids.copy(),
+            fold_ids=ensured.fold_ids.copy(),
+            seq_ids=ensured.seq_ids.copy(),
+            ca_coords_flat=ensured.ca_coords_flat,
+            coord_mask_flat=ensured.coord_mask_flat,
+            struct_3di_flat=ensured.struct_3di_flat,
+            cond_seq_flat=ensured.tokens_flat.copy() if condition_on_seq else None,
+        )
 
     def ensure_struct_3di(self, *, allow_synthetic_ca_quantization: bool = False) -> ClosedLoopCorpus:
         """Verify real Foldseek 3Di tokens are present (failing fast on natural data lacking struct_3di_flat)."""
@@ -221,6 +252,7 @@ class ClosedLoopCorpus:
         ca_flat = np.empty((total, 3), dtype=np.float32) if self.has_3d else None
         cm_flat = np.empty(total, dtype=np.bool_) if self.has_3d else None
         s3di_flat = np.empty(total, dtype=np.uint8) if self.has_3di else None
+        cseq_flat = np.empty(total, dtype=np.uint8) if self.has_cond_seq else None
         for out_i, src_i in enumerate(idx_arr):
             s0, e0 = int(self.offsets[src_i]), int(self.offsets[src_i + 1])
             s1, e1 = int(offsets[out_i]), int(offsets[out_i + 1])
@@ -230,6 +262,8 @@ class ClosedLoopCorpus:
                 cm_flat[s1:e1] = self.coord_mask_flat[s0:e0]
             if self.has_3di and s3di_flat is not None and self.struct_3di_flat is not None:
                 s3di_flat[s1:e1] = self.struct_3di_flat[s0:e0]
+            if self.has_cond_seq and cseq_flat is not None and self.cond_seq_flat is not None:
+                cseq_flat[s1:e1] = self.cond_seq_flat[s0:e0]
         return ClosedLoopCorpus(
             tokens_flat=tok_flat,
             offsets=offsets,
@@ -240,6 +274,7 @@ class ClosedLoopCorpus:
             ca_coords_flat=ca_flat,
             coord_mask_flat=cm_flat,
             struct_3di_flat=s3di_flat,
+            cond_seq_flat=cseq_flat,
         )
 
     def collate_batch(
@@ -302,6 +337,26 @@ class ClosedLoopCorpus:
             ds, de = int(self.offsets[int(d_i)]), int(self.offsets[int(d_i) + 1])
             take = min(l_seq, de - ds)
             buf[row_i, :take] = self.struct_3di_flat[ds : ds + take]
+        return torch.from_numpy(buf).to(device=device, dtype=torch.long)
+
+    def collate_cond_seq(
+        self,
+        indices: Sequence[int] | np.ndarray,
+        *,
+        device: torch.device | str | None = None,
+        pad_to_multiple: int = 8,
+    ) -> torch.Tensor | None:
+        if self.cond_seq_flat is None:
+            return None
+        idx_arr = np.asarray(indices, dtype=np.int64)
+        bsz = int(idx_arr.size)
+        lens = self.lengths[idx_arr]
+        max_len = int(lens.max())
+        padded = ((max_len + pad_to_multiple - 1) // pad_to_multiple) * pad_to_multiple if pad_to_multiple > 1 else max_len
+        buf = np.full((bsz, padded), PAD_TOKEN_ID, dtype=np.uint8)
+        for row_i, seq_i in enumerate(idx_arr):
+            s, e = int(self.offsets[seq_i]), int(self.offsets[seq_i + 1])
+            buf[row_i, : e - s] = self.cond_seq_flat[s:e]
         return torch.from_numpy(buf).to(device=device, dtype=torch.long)
 
     def collate_batch_with_3di(
@@ -540,19 +595,22 @@ def prepare_closed_loop_batch(
     valid = pos < lengths.unsqueeze(1)
     targets = torch.where(valid, tokens.to(dtype=torch.long), PAD_TOKEN_ID)
 
+    valid_tok = valid & (tokens.to(dtype=torch.long) < VOCAB_AA)
+
     if canon == "ar":
         input_ids = torch.full((bsz, max_len), PAD_TOKEN_ID, dtype=torch.long, device=device)
         input_ids[:, 0] = SPECIAL_TOKEN_ID
         if max_len > 1:
             shifted_valid = pos[:, 1:] < lengths.unsqueeze(1)
-            input_ids[:, 1:] = torch.where(shifted_valid, tokens[:, :-1].to(dtype=torch.long), PAD_TOKEN_ID)
+            shifted_tok = torch.where(tokens[:, :-1].to(dtype=torch.long) < VOCAB_AA, tokens[:, :-1].to(dtype=torch.long), SPECIAL_TOKEN_ID)
+            input_ids[:, 1:] = torch.where(shifted_valid, shifted_tok, PAD_TOKEN_ID)
         return ClosedLoopBatch(
             objective="ar",
             input_ids=input_ids,
             attention_mask=valid,
             targets=targets,
-            loss_mask=valid,
-            n_loss_per_seq=lengths.to(dtype=torch.long),
+            loss_mask=valid_tok,
+            n_loss_per_seq=valid_tok.sum(dim=-1).to(dtype=torch.long),
             lengths=lengths.to(dtype=torch.long),
             ca_coords=ca_coords,
             coord_mask=coord_mask,
@@ -569,15 +627,16 @@ def prepare_closed_loop_batch(
         k_mask = torch.clamp(torch.floor(u * lengths.float()).long() + 1, min=1)
         k_mask = torch.minimum(k_mask, lengths.long())
 
-    loss_mask = _sample_uniform_subset_mask(lengths, k_mask, max_len, generator=generator)
-    input_ids = torch.where(loss_mask, SPECIAL_TOKEN_ID, targets)
+    loss_mask = _sample_uniform_subset_mask(lengths, k_mask, max_len, generator=generator) & valid_tok
+    safe_inputs = torch.where(valid_tok, targets, torch.where(valid, SPECIAL_TOKEN_ID, PAD_TOKEN_ID))
+    input_ids = torch.where(loss_mask, SPECIAL_TOKEN_ID, safe_inputs)
     return ClosedLoopBatch(
         objective=canon,
         input_ids=input_ids,
         attention_mask=valid,
         targets=targets,
         loss_mask=loss_mask,
-        n_loss_per_seq=k_mask,
+        n_loss_per_seq=loss_mask.sum(dim=-1).to(dtype=torch.long).clamp(min=1),
         lengths=lengths.to(dtype=torch.long),
         ca_coords=ca_coords,
         coord_mask=coord_mask,
@@ -799,11 +858,13 @@ def evaluate_corpus_nll(
                 device=device,
                 donor_indices_3d=donor_indices_3d,
             )
+            cseq = corpus.collate_cond_seq(idx_arr, device=device)
             bsz, max_len = toks.shape
             has_struct = (ca is not None) or (s3di is not None)
             act_t = torch.full((bsz,), bool(active_3d), dtype=torch.bool, device=device) if has_struct else None
             pos = torch.arange(max_len, device=device, dtype=torch.long).unsqueeze(0)
             valid = pos < lens.unsqueeze(1)
+            valid_tok = valid & (toks < VOCAB_AA)
 
             if canon == "ar":
                 batch = prepare_closed_loop_batch(toks, lens, "ar", ca_coords=ca, coord_mask=cm, struct_3di=s3di)
@@ -814,6 +875,7 @@ def evaluate_corpus_nll(
                         ca_coords=batch.ca_coords,
                         coord_mask=batch.coord_mask,
                         struct_3di=batch.struct_3di,
+                        cond_seq_ids=cseq,
                         active_3d=act_t,
                     )
                 safe_t = torch.where(batch.loss_mask, batch.targets, torch.zeros_like(batch.targets))
@@ -821,9 +883,10 @@ def evaluate_corpus_nll(
                 ce = F.cross_entropy(lg_f.transpose(1, 2), safe_t, reduction="none") / LN2
                 ce_m = torch.where(batch.loss_mask, ce, torch.zeros_like(ce))
                 seq_sum = ce_m.sum(dim=-1)
-                per_seq_bits[idx_arr] = (seq_sum / lens.float()).cpu().numpy()
+                seq_cnt = batch.loss_mask.sum(dim=-1).float().clamp(min=1.0)
+                per_seq_bits[idx_arr] = (seq_sum / seq_cnt).cpu().numpy()
                 total_bits_weighted += float(seq_sum.sum().item())
-                total_residues += float(lens.sum().item())
+                total_residues += float(batch.loss_mask.sum().item())
 
                 if eval_temperature_calibration and collected_cal < local_cal_cap:
                     m_flat = batch.loss_mask.reshape(-1)
@@ -840,11 +903,13 @@ def evaluate_corpus_nll(
                 )
                 groups_t = torch.from_numpy(groups_np).to(device=device, dtype=torch.long)
                 seq_bits_sum = torch.zeros(bsz, dtype=torch.float64, device=device)
+                seq_cnt_sum = torch.zeros(bsz, dtype=torch.float64, device=device)
+                safe_base = torch.where(valid_tok, toks, torch.where(valid, SPECIAL_TOKEN_ID, PAD_TOKEN_ID))
                 for g in range(DISJOINT_PASSES):
-                    l_mask = (groups_t == g) & valid
+                    l_mask = (groups_t == g) & valid_tok
                     if not bool(l_mask.any()):
                         continue
-                    inp = torch.where(l_mask, SPECIAL_TOKEN_ID, torch.where(valid, toks, PAD_TOKEN_ID))
+                    inp = torch.where(l_mask, SPECIAL_TOKEN_ID, safe_base)
                     with ac_ctx:
                         logits = raw_model(
                             inp,
@@ -852,6 +917,7 @@ def evaluate_corpus_nll(
                             ca_coords=ca,
                             coord_mask=cm,
                             struct_3di=s3di,
+                            cond_seq_ids=cseq,
                             active_3d=act_t,
                         )
                     safe_t = torch.where(l_mask, toks, torch.zeros_like(toks))
@@ -859,6 +925,7 @@ def evaluate_corpus_nll(
                     ce = F.cross_entropy(lg_f.transpose(1, 2), safe_t, reduction="none") / LN2
                     ce_m = torch.where(l_mask, ce, torch.zeros_like(ce)).double()
                     seq_bits_sum += ce_m.sum(dim=-1)
+                    seq_cnt_sum += l_mask.double().sum(dim=-1)
                     if eval_temperature_calibration and collected_cal < local_cal_cap:
                         m_flat = l_mask.reshape(-1)
                         take = min(int(m_flat.sum().item()), local_cal_cap - collected_cal)
@@ -868,14 +935,15 @@ def evaluate_corpus_nll(
                             cal_weights.append(torch.ones(take, dtype=torch.float32))
                             collected_cal += take
 
-                per_seq_bits[idx_arr] = (seq_bits_sum / lens.double()).cpu().numpy()
+                per_seq_bits[idx_arr] = (seq_bits_sum / seq_cnt_sum.clamp(min=1.0)).cpu().numpy()
                 total_bits_weighted += float(seq_bits_sum.sum().item())
-                total_residues += float(lens.sum().item())
+                total_residues += float(seq_cnt_sum.sum().item())
 
             else:
                 # Native 16-draw evaluation for MLM-15% and MDM (OA-Uniform)
                 seq_bits_accum = torch.zeros(bsz, dtype=torch.float64, device=device)
                 gen = torch.Generator(device=device)
+                safe_base = torch.where(valid_tok, toks, torch.where(valid, SPECIAL_TOKEN_ID, PAD_TOKEN_ID))
                 for d_i in range(int(n_draws)):
                     gen.manual_seed(int(eval_seed) + 10_007 * d_i + int(b_idx))
                     if canon == "mlm_15":
@@ -887,8 +955,8 @@ def evaluate_corpus_nll(
                         u_t = torch.tensor(u, device=device, dtype=torch.float32)
                         k_m = torch.clamp(torch.floor(u_t * lens.float()).long() + 1, min=1)
                         k_m = torch.minimum(k_m, lens)
-                    l_mask = _sample_uniform_subset_mask(lens, k_m, max_len, generator=gen)
-                    inp = torch.where(l_mask, SPECIAL_TOKEN_ID, torch.where(valid, toks, PAD_TOKEN_ID))
+                    l_mask = _sample_uniform_subset_mask(lens, k_m, max_len, generator=gen) & valid_tok
+                    inp = torch.where(l_mask, SPECIAL_TOKEN_ID, safe_base)
                     with ac_ctx:
                         logits = raw_model(
                             inp,
@@ -896,31 +964,32 @@ def evaluate_corpus_nll(
                             ca_coords=ca,
                             coord_mask=cm,
                             struct_3di=s3di,
+                            cond_seq_ids=cseq,
                             active_3d=act_t,
                         )
                     safe_t = torch.where(l_mask, toks, torch.zeros_like(toks))
                     lg_f = logits.float() * inv_temp if scale_logits else logits.float()
                     ce = F.cross_entropy(lg_f.transpose(1, 2), safe_t, reduction="none") / LN2
                     ce_m = torch.where(l_mask, ce, torch.zeros_like(ce)).double()
-                    # Per-sequence mean over masked positions * L_i gives unbiased per-sequence bits
-                    seq_draw_bpr = ce_m.sum(dim=-1) / k_m.double().clamp(min=1.0)
-                    seq_bits_accum += seq_draw_bpr * lens.double()
+                    k_eff = l_mask.double().sum(dim=-1).clamp(min=1.0)
+                    seq_draw_bpr = ce_m.sum(dim=-1) / k_eff
+                    seq_bits_accum += seq_draw_bpr * valid_tok.double().sum(dim=-1)
 
                     if eval_temperature_calibration and collected_cal < local_cal_cap:
                         m_flat = l_mask.reshape(-1)
                         take = min(int(m_flat.sum().item()), local_cal_cap - collected_cal)
                         if take > 0:
-                            # Weight each masked token in sequence i by L_i / k_i so weighted mean == L_bits
-                            pos_w = (lens.float() / k_m.float().clamp(min=1.0)).unsqueeze(1).expand_as(l_mask)
+                            pos_w = (valid_tok.float().sum(dim=-1) / k_eff.float()).unsqueeze(1).expand_as(l_mask)
                             cal_logits.append(lg_f.reshape(-1, VOCAB_AA)[m_flat][:take].cpu())
                             cal_targets.append(toks.reshape(-1)[m_flat][:take].cpu())
                             cal_weights.append(pos_w.reshape(-1)[m_flat][:take].cpu())
                             collected_cal += take
 
                 seq_mean_b = seq_bits_accum / float(n_draws)
-                per_seq_bits[idx_arr] = (seq_mean_b / lens.double()).cpu().numpy()
+                valid_cnt = valid_tok.double().sum(dim=-1)
+                per_seq_bits[idx_arr] = (seq_mean_b / valid_cnt.clamp(min=1.0)).cpu().numpy()
                 total_bits_weighted += float(seq_mean_b.sum().item())
-                total_residues += float(lens.sum().item())
+                total_residues += float(valid_cnt.sum().item())
     finally:
         if was_training:
             raw_model.train()
@@ -992,9 +1061,14 @@ def load_holdout_sets(
     ensure_3di: bool = False,
     allow_synthetic_ca_quantization: bool = False,
 ) -> list[ClosedLoopCorpus]:
-    """Load 3 mutually non-overlapping holdout corpora (auto-discovering *_set{0,1,2}.npz)."""
+    """Load 1..N holdout corpora (supports comma-separated paths, lists, or auto-discovering *_set{0,1,2}.npz)."""
+    explicit_list = False
     if isinstance(path_or_dir, (list, tuple)):
         paths = [Path(p) for p in path_or_dir]
+        explicit_list = True
+    elif isinstance(path_or_dir, (str, Path)) and "," in str(path_or_dir):
+        paths = [Path(tok.strip()) for tok in str(path_or_dir).split(",") if tok.strip()]
+        explicit_list = True
     else:
         p = Path(path_or_dir)
         paths = []
@@ -1019,10 +1093,132 @@ def load_holdout_sets(
 
     if not paths:
         raise FileNotFoundError(f"Could not locate holdout corpus file(s) for {path_or_dir}")
-    corpora = [ClosedLoopCorpus.from_npz(cp) for cp in paths[:max_sets]]
+    chosen_paths = paths if explicit_list else paths[:max_sets]
+    corpora = [ClosedLoopCorpus.from_npz(cp) for cp in chosen_paths]
     if ensure_3di:
         corpora = [c.ensure_struct_3di(allow_synthetic_ca_quantization=allow_synthetic_ca_quantization) for c in corpora]
     return corpora
+
+
+def compute_empirical_unigram_entropy_bits(
+    tokens_flat: np.ndarray,
+    *,
+    vocab_size: int = VOCAB_AA,
+) -> float:
+    """Compute empirical unigram Shannon entropy H_0 (bits/token) over valid tokens in [0, vocab_size)."""
+    arr = np.asarray(tokens_flat, dtype=np.int64).ravel()
+    valid = arr[(arr >= 0) & (arr < int(vocab_size))]
+    if valid.size == 0:
+        return 0.0
+    counts = np.bincount(valid, minlength=int(vocab_size)).astype(np.float64)
+    probs = counts[counts > 0.0] / float(valid.size)
+    return float(-np.sum(probs * np.log2(probs)))
+
+
+def compute_subordinate_burial_targets(
+    ca_coords: np.ndarray,
+    coord_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute normalized 10 A C_alpha neighbor burial in [0, 1] (|i - j| >= 3)."""
+    ca = np.asarray(ca_coords, dtype=np.float32)
+    n_res = int(ca.shape[0])
+    if n_res == 0:
+        return np.zeros((0,), dtype=np.float32)
+    mask = np.ones(n_res, dtype=np.bool_) if coord_mask is None else np.asarray(coord_mask, dtype=np.bool_)
+    diff = ca[:, None, :] - ca[None, :, :]
+    d2 = np.sum(diff * diff, axis=-1)
+    idx = np.arange(n_res)
+    sep_ok = np.abs(idx[:, None] - idx[None, :]) >= 3
+    pair_ok = mask[:, None] & mask[None, :] & sep_ok
+    cnt = np.sum((d2 <= 100.0) & pair_ok, axis=-1).astype(np.float32)
+    out = np.clip(cnt / 24.0, 0.0, 1.0)
+    out[~mask] = 0.0
+    return out
+
+
+def compute_subordinate_ca_dist_profile_targets(
+    ca_coords: np.ndarray,
+    coord_mask: np.ndarray | None = None,
+    *,
+    k_neighbors: int = 8,
+) -> np.ndarray:
+    """Compute normalized mean distance to the k closest non-self valid C_alpha atoms in [0, 1]."""
+    ca = np.asarray(ca_coords, dtype=np.float32)
+    n_res = int(ca.shape[0])
+    if n_res == 0:
+        return np.zeros((0,), dtype=np.float32)
+    mask = np.ones(n_res, dtype=np.bool_) if coord_mask is None else np.asarray(coord_mask, dtype=np.bool_)
+    diff = ca[:, None, :] - ca[None, :, :]
+    dist = np.linalg.norm(diff, axis=-1)
+    eye = np.eye(n_res, dtype=np.bool_)
+    pair_ok = mask[:, None] & mask[None, :] & (~eye)
+    dist_masked = np.where(pair_ok, dist, np.inf)
+    k_eff = min(int(k_neighbors), max(1, n_res - 1))
+    part = np.partition(dist_masked, k_eff - 1, axis=-1)[:, :k_eff]
+    finite = np.isfinite(part)
+    mean_d = np.where(
+        finite.any(axis=-1),
+        np.sum(np.where(finite, part, 0.0), axis=-1) / np.maximum(1, np.sum(finite, axis=-1)),
+        0.0,
+    )
+    out = np.clip(mean_d / 15.0, 0.0, 1.0).astype(np.float32)
+    out[~mask] = 0.0
+    return out
+
+
+def extract_corpus_subordinate_targets(
+    corpus: ClosedLoopCorpus,
+    target_mode: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract per-residue subordinate continuous targets in [0, 1] and validity mask across a corpus."""
+    mode = str(target_mode).strip().lower()
+    if mode not in ("burial", "ca_dist_profile"):
+        raise ValueError(f"Unsupported subordinate target_mode={target_mode!r}")
+    if not corpus.has_3d or corpus.ca_coords_flat is None or corpus.coord_mask_flat is None:
+        raise ValueError(f"Subordinate target_mode={mode!r} requires 3D ca_coords_flat and coord_mask_flat")
+    vals = np.zeros(corpus.total_tokens, dtype=np.float32)
+    for i in range(corpus.n_sequences):
+        s, e = int(corpus.offsets[i]), int(corpus.offsets[i + 1])
+        ca = corpus.ca_coords_flat[s:e]
+        cm = corpus.coord_mask_flat[s:e]
+        if mode == "burial":
+            vals[s:e] = compute_subordinate_burial_targets(ca, cm)
+        else:
+            vals[s:e] = compute_subordinate_ca_dist_profile_targets(ca, cm)
+    return vals, corpus.coord_mask_flat.copy()
+
+
+def discretize_continuous_target_2eps(
+    values: np.ndarray,
+    eps: float,
+    *,
+    vmin: float = 0.0,
+    vmax: float = 1.0,
+) -> tuple[np.ndarray, int]:
+    """Quantize continuous target values in [vmin, vmax] into uniform 2*eps-width discrete bins."""
+    eps_f = float(eps)
+    if eps_f <= 0.0 or not math.isfinite(eps_f):
+        raise ValueError(f"eps must be finite and positive, got {eps}")
+    span = max(1e-9, float(vmax) - float(vmin))
+    n_bins = max(2, int(math.ceil(span / (2.0 * eps_f))))
+    arr = np.asarray(values, dtype=np.float64)
+    scaled = np.clip((arr - float(vmin)) / span, 0.0, 1.0 - 1e-12)
+    bins = np.floor(scaled * float(n_bins)).astype(np.int64)
+    return np.clip(bins, 0, n_bins - 1), int(n_bins)
+
+
+def gaussian_tolerance_nll_bits(mse: float, eps: float, *, dim: int = 1) -> float:
+    """Method B Gaussian tolerance-smoothed NLL in bits: (d/2) * log2(1 + MSE / eps^2)."""
+    eps_f = float(eps)
+    if eps_f <= 0.0 or not math.isfinite(eps_f):
+        raise ValueError(f"eps must be finite and positive, got {eps}")
+    mse_pos = max(0.0, float(mse))
+    return 0.5 * float(dim) * math.log2(1.0 + mse_pos / (eps_f * eps_f))
+
+
+def gaussian_tolerance_h0_bits(var_0: float, eps: float, *, dim: int = 1) -> float:
+    """Method B Gaussian tolerance-smoothed prior entropy in bits: (d/2) * log2(1 + sigma_0^2 / eps^2)."""
+    return gaussian_tolerance_nll_bits(max(0.0, float(var_0)), eps, dim=dim)
 
 
 def _mean_and_se(values: Sequence[float]) -> tuple[float, float]:

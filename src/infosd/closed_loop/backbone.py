@@ -157,6 +157,11 @@ class ProportionalConfig:
     max_seq_len: int = 512
     rope_base: float = 10000.0
     norm_eps: float = 1e-6
+    cond_seq: bool = False
+    dual_head_3di: bool = False
+    output_vocab_size: int = VOCAB_AA
+    freeze_output_head: bool = False
+    continuous_out_dim: int = 0
 
     def __post_init__(self) -> None:
         if int(self.n_layers) < 1:
@@ -169,6 +174,10 @@ class ProportionalConfig:
             raise ValueError(f"se3_noise_std_angstrom must be >= 0.0, got {self.se3_noise_std_angstrom}")
         if int(self.max_seq_len) < 1:
             raise ValueError(f"max_seq_len must be >= 1, got {self.max_seq_len}")
+        if int(self.output_vocab_size) < 2:
+            raise ValueError(f"output_vocab_size must be >= 2, got {self.output_vocab_size}")
+        if int(self.continuous_out_dim) < 0:
+            raise ValueError(f"continuous_out_dim must be >= 0, got {self.continuous_out_dim}")
         object.__setattr__(self, "objective", canonicalize_objective(self.objective))
         canon_sm = canonicalize_struct_mode(self.struct_mode)
         if canon_sm == "none" and bool(self.use_se3):
@@ -206,7 +215,7 @@ class ProportionalConfig:
 
     @property
     def exact_embedding_params(self) -> int:
-        return (INPUT_VOCAB_SIZE + VOCAB_AA) * self.d_model
+        return (INPUT_VOCAB_SIZE + int(self.output_vocab_size)) * self.d_model
 
     @property
     def exact_total_params(self) -> int:
@@ -586,8 +595,31 @@ class Discrete3DiEncoder(nn.Module):
         return torch.where(out_mask, gated, torch.zeros_like(gated)).to(dtype=out_dtype)
 
 
+class DiscreteSeqEncoder(nn.Module):
+    """Unmasked amino-acid sequence conditioning encoder with RMSNorm and zero-init gate."""
+
+    def __init__(self, d_model: int, *, norm_eps: float = 1e-6) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.cond_seq_emb = nn.Embedding(INPUT_VOCAB_SIZE, self.d_model)
+        self.cond_seq_norm = RMSNorm(self.d_model, eps=norm_eps)
+        self.cond_seq_gate = nn.Parameter(torch.zeros(self.d_model))
+
+    def forward(
+        self,
+        cond_seq_ids: torch.Tensor,
+        *,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        valid = (cond_seq_ids >= 0) & (cond_seq_ids < VOCAB_AA)
+        safe_ids = torch.where(valid, cond_seq_ids.long(), PAD_TOKEN_ID)
+        emb = self.cond_seq_norm(self.cond_seq_emb(safe_ids))
+        gated = emb.float() * self.cond_seq_gate.float()
+        return torch.where(valid.unsqueeze(-1), gated, torch.zeros_like(gated)).to(dtype=out_dtype)
+
+
 class ProportionalTransformer(nn.Module):
-    """Strict proportional Transformer (V=20 logits, input_vocab=22, optional discrete_3di or se3_jitter)."""
+    """Strict proportional Transformer supporting AA20, multi-target 3Di/joint, heterogeneous VQ, and continuous heads."""
 
     def __init__(self, config: ProportionalConfig) -> None:
         super().__init__()
@@ -610,6 +642,14 @@ class ProportionalTransformer(nn.Module):
             if config.struct_mode == "discrete_3di"
             else None
         )
+        self.cond_seq_encoder: DiscreteSeqEncoder | None = (
+            DiscreteSeqEncoder(config.d_model, norm_eps=config.norm_eps)
+            if config.cond_seq
+            else None
+        )
+        self.joint_3di_emb: nn.Embedding | None = (
+            nn.Embedding(INPUT_VOCAB_SIZE, config.d_model) if config.dual_head_3di else None
+        )
         self.blocks = nn.ModuleList(
             [
                 TransformerBlock(
@@ -623,19 +663,33 @@ class ProportionalTransformer(nn.Module):
             ]
         )
         self.norm_f = RMSNorm(config.d_model, eps=config.norm_eps)
-        self.lm_head = nn.Linear(config.d_model, VOCAB_AA, bias=False)
+        self.lm_head = nn.Linear(config.d_model, int(config.output_vocab_size), bias=False)
+        self.joint_3di_head: nn.Linear | None = (
+            nn.Linear(config.d_model, VOCAB_AA, bias=False) if config.dual_head_3di else None
+        )
+        self.cont_head: nn.Linear | None = (
+            nn.Linear(config.d_model, int(config.continuous_out_dim), bias=True)
+            if int(config.continuous_out_dim) > 0
+            else None
+        )
 
         cos, sin = precompute_rope_cos_sin(config.max_seq_len, config.head_dim, base=config.rope_base)
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
         self._init_weights()
+        if config.freeze_output_head:
+            self.lm_head.weight.requires_grad_(False)
 
     def _init_weights(self) -> None:
         base_std = 0.02
         res_std = base_std / math.sqrt(2.0 * float(self.config.n_layers))
         readout_std = base_std / math.sqrt(float(self.config.d_model))
         nn.init.normal_(self.tok_emb.weight, mean=0.0, std=base_std)
-        nn.init.normal_(self.lm_head.weight, mean=0.0, std=readout_std)
+        if self.config.freeze_output_head and int(self.config.output_vocab_size) >= self.config.d_model:
+            # Isotropic random unit-norm rows for frozen VQ readout codebook
+            nn.init.normal_(self.lm_head.weight, mean=0.0, std=1.0 / math.sqrt(float(self.config.d_model)))
+        else:
+            nn.init.normal_(self.lm_head.weight, mean=0.0, std=readout_std)
         for blk in self.blocks:
             nn.init.normal_(blk.attn.W_qkv.weight, mean=0.0, std=base_std)
             nn.init.normal_(blk.attn.W_o.weight, mean=0.0, std=res_std)
@@ -646,6 +700,16 @@ class ProportionalTransformer(nn.Module):
         if self.struct_3di_encoder is not None:
             nn.init.normal_(self.struct_3di_encoder.struct_3di_emb.weight, mean=0.0, std=base_std)
             nn.init.zeros_(self.struct_3di_encoder.struct_3di_gate)
+        if self.cond_seq_encoder is not None:
+            nn.init.normal_(self.cond_seq_encoder.cond_seq_emb.weight, mean=0.0, std=base_std)
+            nn.init.zeros_(self.cond_seq_encoder.cond_seq_gate)
+        if self.joint_3di_emb is not None:
+            nn.init.normal_(self.joint_3di_emb.weight, mean=0.0, std=base_std)
+        if self.joint_3di_head is not None:
+            nn.init.normal_(self.joint_3di_head.weight, mean=0.0, std=readout_std)
+        if self.cont_head is not None:
+            nn.init.normal_(self.cont_head.weight, mean=0.0, std=readout_std)
+            nn.init.zeros_(self.cont_head.bias)
 
     def _get_rope(self, seq_len: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         if seq_len <= self.rope_cos.shape[2]:
@@ -687,6 +751,8 @@ class ProportionalTransformer(nn.Module):
         ca_coords: torch.Tensor | None = None,
         coord_mask: torch.Tensor | None = None,
         struct_3di: torch.Tensor | None = None,
+        cond_seq_ids: torch.Tensor | None = None,
+        joint_3di_input_ids: torch.Tensor | None = None,
         active_3d: torch.Tensor | None = None,
         gradient_checkpointing: bool = False,
     ) -> torch.Tensor:
@@ -711,6 +777,10 @@ class ProportionalTransformer(nn.Module):
                 )
             elif self.training and (active_3d is None or bool(active_3d.any())):
                 raise ValueError("ProportionalTransformer(struct_mode='discrete_3di') requires struct_3di tokens during training")
+        if self.cond_seq_encoder is not None and cond_seq_ids is not None:
+            x = x + self.cond_seq_encoder(cond_seq_ids, out_dtype=x.dtype)
+        if self.joint_3di_emb is not None and joint_3di_input_ids is not None:
+            x = x + self.joint_3di_emb(joint_3di_input_ids)
 
         cos, sin = self._get_rope(seq_len, x.device)
         sdpa_mask = self._build_sdpa_mask(attention_mask, seq_len, x.device)
@@ -729,6 +799,8 @@ class ProportionalTransformer(nn.Module):
         ca_coords: torch.Tensor | None = None,
         coord_mask: torch.Tensor | None = None,
         struct_3di: torch.Tensor | None = None,
+        cond_seq_ids: torch.Tensor | None = None,
+        joint_3di_input_ids: torch.Tensor | None = None,
         active_3d: torch.Tensor | None = None,
         gradient_checkpointing: bool = False,
     ) -> torch.Tensor:
@@ -738,16 +810,61 @@ class ProportionalTransformer(nn.Module):
             ca_coords=ca_coords,
             coord_mask=coord_mask,
             struct_3di=struct_3di,
+            cond_seq_ids=cond_seq_ids,
+            joint_3di_input_ids=joint_3di_input_ids,
             active_3d=active_3d,
             gradient_checkpointing=gradient_checkpointing,
         )
         return self.lm_head(h.float())
 
+    def forward_joint(
+        self,
+        input_ids: torch.Tensor,
+        joint_3di_input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        *,
+        gradient_checkpointing: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.joint_3di_head is None:
+            raise ValueError("forward_joint requires ProportionalConfig(dual_head_3di=True)")
+        h = self.forward_hidden(
+            input_ids,
+            attention_mask,
+            joint_3di_input_ids=joint_3di_input_ids,
+            gradient_checkpointing=gradient_checkpointing,
+        )
+        h_f = h.float()
+        return self.lm_head(h_f), self.joint_3di_head(h_f)
+
+    def forward_continuous(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        *,
+        cond_seq_ids: torch.Tensor | None = None,
+        gradient_checkpointing: bool = False,
+    ) -> torch.Tensor:
+        if self.cont_head is None:
+            raise ValueError("forward_continuous requires ProportionalConfig(continuous_out_dim > 0)")
+        h = self.forward_hidden(
+            input_ids,
+            attention_mask,
+            cond_seq_ids=cond_seq_ids,
+            gradient_checkpointing=gradient_checkpointing,
+        )
+        return self.cont_head(h.float())
+
 
 def count_proportional_parameters(model: ProportionalTransformer) -> dict[str, Any]:
-    """Return exact parameter counts and structural conditioning overhead check."""
+    """Return exact parameter counts (total, trainable, core/backbone, heads, and conditioning overhead)."""
     cfg = model.config
     emb = int(model.tok_emb.weight.numel() + model.lm_head.weight.numel())
+    if model.joint_3di_emb is not None:
+        emb += int(model.joint_3di_emb.weight.numel())
+    if model.joint_3di_head is not None:
+        emb += int(model.joint_3di_head.weight.numel())
+    if model.cont_head is not None:
+        emb += sum(int(p.numel()) for p in model.cont_head.parameters())
     se3 = (
         sum(int(p.numel()) for p in model.se3_encoder.parameters())
         if model.se3_encoder is not None
@@ -758,8 +875,14 @@ def count_proportional_parameters(model: ProportionalTransformer) -> dict[str, A
         if model.struct_3di_encoder is not None
         else 0
     )
-    struct_p = se3 + s3di
+    cseq = (
+        sum(int(p.numel()) for p in model.cond_seq_encoder.parameters())
+        if model.cond_seq_encoder is not None
+        else 0
+    )
+    struct_p = se3 + s3di + cseq
     total = sum(int(p.numel()) for p in model.parameters())
+    trainable = sum(int(p.numel()) for p in model.parameters() if p.requires_grad)
     core = total - emb - struct_p
     return {
         "n_layers": int(cfg.n_layers),
@@ -768,12 +891,15 @@ def count_proportional_parameters(model: ProportionalTransformer) -> dict[str, A
         "d_ff": int(cfg.d_ff),
         "struct_mode": str(cfg.struct_mode),
         "n_params_core": int(core),
+        "n_params_backbone": int(core),
         "n_params_embedding": int(emb),
         "n_params_se3": int(se3),
         "n_params_struct_3di": int(s3di),
+        "n_params_cond_seq": int(cseq),
         "n_params_struct": int(struct_p),
         "n_params_base_total": int(core + emb),
         "n_params_total": int(total),
+        "n_params_trainable": int(trainable),
         "se3_overhead_fraction": float(struct_p) / float(max(1, core + emb)),
         "struct_overhead_fraction": float(struct_p) / float(max(1, core + emb)),
     }

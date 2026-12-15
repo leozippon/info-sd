@@ -41,8 +41,8 @@
     "n_tiers": [1, 2, 4, 8, 16, 32, 64, 128, 256],
     "test_s_1_equals_0": true
   },
-  "external_supply_b_ext": {
+  "conditional_demand_reduction": {
     "estimator": "disjoint_mask_7pass",
-    "modes_3d": ["seq_only", "discrete_3di", "deranged_3di", "se3_jitter", "deranged_se3"]
+    "condition_modes": ["none", "discrete_3di", "deranged_3di", "se3_jitter", "deranged_se3"]
   }
 }

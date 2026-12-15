@@ -80,22 +80,33 @@ def _find_e_crossing(epochs: np.ndarray, values: np.ndarray, threshold: float) -
 
 
 def build_synthetic_positive_control_comparison(demand_dir: Path) -> dict[str, Any] | None:
-    """Pair synthetic_pools_ground_truth_summary.json one-to-one against empirical 6.1a receipts across (alpha, M)."""
+    """Pair n=96 & n=512 synthetic ground-truth summaries one-to-one against empirical 7.1 receipts across (alpha, M, n)."""
     syn_dir = demand_dir / "synthetic_controls"
-    gt_path = syn_dir / "synthetic_pools_ground_truth_summary.json"
-    if not gt_path.is_file():
-        return None
-    gt_doc = json.loads(gt_path.read_text(encoding="utf-8"))
-    pools_by_alpha: dict[float, dict[str, Any]] = {}
-    for _pname, pinfo in (gt_doc.get("pools") or {}).items():
-        if isinstance(pinfo, dict) and pinfo.get("alpha") is not None:
-            pools_by_alpha[round(float(pinfo["alpha"]), 4)] = pinfo
-    if not pools_by_alpha:
+    gt_candidates = [
+        ("n96", syn_dir / "synthetic_pools_ground_truth_summary.json"),
+        ("n512", syn_dir / "synthetic_pools_n512_ground_truth_summary.json"),
+    ]
+    gt_sources: dict[str, str] = {}
+    pools_by_tag_alpha: dict[tuple[str, float], dict[str, Any]] = {}
+    for gt_tag, gt_path in gt_candidates:
+        if not gt_path.is_file():
+            continue
+        gt_sources[gt_tag] = str(gt_path)
+        gt_doc = json.loads(gt_path.read_text(encoding="utf-8"))
+        for _pname, pinfo in (gt_doc.get("pools") or {}).items():
+            if isinstance(pinfo, dict) and pinfo.get("alpha") is not None:
+                pools_by_tag_alpha[(gt_tag, round(float(pinfo["alpha"]), 4))] = pinfo
+    if not pools_by_tag_alpha:
         return None
 
+    skip_names = {
+        "synthetic_pools_ground_truth_summary.json",
+        "synthetic_pools_n512_ground_truth_summary.json",
+        "synthetic_positive_control_comparison.json",
+    }
     per_run: list[dict[str, Any]] = []
-    for p in sorted(syn_dir.glob("*.json")):
-        if p.name in ("synthetic_pools_ground_truth_summary.json", "synthetic_positive_control_comparison.json"):
+    for p in sorted(syn_dir.rglob("*.json")):
+        if p.name in skip_names or p.name.endswith(".sha256"):
             continue
         try:
             rec = json.loads(p.read_text(encoding="utf-8"))
@@ -104,11 +115,16 @@ def build_synthetic_positive_control_comparison(demand_dir: Path) -> dict[str, A
         if rec.get("alpha") is None or rec.get("M_clusters") is None or rec.get("K_reuse") is None:
             continue
         al_key = round(float(rec["alpha"]), 4)
-        pinfo = pools_by_alpha.get(al_key)
-        if pinfo is None:
-            continue
         m_val = int(rec["M_clusters"])
         n_val = int(rec.get("n_per_cluster") or 96)
+        preferred_tag = "n512" if n_val >= 256 else "n96"
+        pinfo = (
+            pools_by_tag_alpha.get((preferred_tag, al_key))
+            or pools_by_tag_alpha.get(("n512", al_key))
+            or pools_by_tag_alpha.get(("n96", al_key))
+        )
+        if pinfo is None:
+            continue
         gt_ent = pinfo.get("ground_truth_entropies") or {}
         gt_cell = ((pinfo.get("true_demand") or {}).get("grid") or {}).get(f"M{m_val}", {}).get(f"n{n_val}") or {}
 
@@ -126,7 +142,7 @@ def build_synthetic_positive_control_comparison(demand_dir: Path) -> dict[str, A
 
         per_run.append(
             {
-                "receipt_file": p.name,
+                "receipt_file": str(p.relative_to(syn_dir)),
                 "alpha": float(rec["alpha"]),
                 "M_clusters": m_val,
                 "n_per_cluster": n_val,
@@ -136,6 +152,8 @@ def build_synthetic_positive_control_comparison(demand_dir: Path) -> dict[str, A
                 "ground_truth": {
                     "L_F_star": l_f_star,
                     "L_H_mixture_seen": l_h_mix,
+                    "L_F_mlm15_star": gt_cell.get("L_F_mlm15_star") or gt_ent.get("L_F_mlm15_star"),
+                    "L_H_mlm15_star": gt_cell.get("L_H_mlm15_star") or gt_ent.get("L_H_mlm15_star"),
                     "L_F_ideal_D": gt_cell.get("L_F_ideal_D"),
                     "L_H_ideal_D": gt_cell.get("L_H_ideal_D"),
                     "K_global_true_Mbit": kg_true,
@@ -174,7 +192,13 @@ def build_synthetic_positive_control_comparison(demand_dir: Path) -> dict[str, A
 
     by_alpha_series: dict[str, Any] = {}
     for (al_key, n_val, obj, est), by_m in sorted(grouped.items()):
-        pinfo = pools_by_alpha[al_key]
+        preferred_tag = "n512" if n_val >= 256 else "n96"
+        pinfo = (
+            pools_by_tag_alpha.get((preferred_tag, al_key))
+            or pools_by_tag_alpha.get(("n512", al_key))
+            or pools_by_tag_alpha.get(("n96", al_key))
+        )
+        assert pinfo is not None
         gt_ent = pinfo.get("ground_truth_entropies") or {}
         gt_pl = ((pinfo.get("true_demand") or {}).get("power_law_fits") or {}).get(f"n{n_val}") or {}
         rows_s = [by_m[m] for m in sorted(by_m)]
@@ -214,7 +238,7 @@ def build_synthetic_positive_control_comparison(demand_dir: Path) -> dict[str, A
 
     comparison_doc: dict[str, Any] = {
         "experiment": "synthetic_positive_control_comparison",
-        "ground_truth_source": str(gt_path),
+        "ground_truth_sources": gt_sources,
         "n_paired_runs": len(per_run),
         "by_alpha_series": by_alpha_series,
         "per_run_comparisons": per_run,
@@ -399,9 +423,9 @@ def summarize_and_plot(
         plt.close(fig)
         summary["figures_written"].append(str(p_dem))
 
-    # --- 2. Supply invariance & B_ext ---
+    # --- 2. Supply invariance & Eq. (7) conditional demand reduction ---
     cap_docs = [d for d in supply_docs if d.get("experiment") == "supply_capacity_calibration"]
-    bext_docs = [d for d in supply_docs if d.get("experiment") == "supply_external_b_ext"]
+    cond_docs = [d for d in demand_docs if d.get("experiment") == "demand_conditional_reduction"]
 
     cinf_by_obj_vals: dict[str, list[float]] = {}
     c150_by_obj_vals: dict[str, list[float]] = {}
@@ -442,7 +466,7 @@ def summarize_and_plot(
     c150_lookup = {k: float(sum(v) / len(v)) for k, v in c150_by_obj_vals.items() if v}
     cep150_lookup = {k: float(sum(v) / len(v)) for k, v in cep150_by_obj_vals.items() if v}
 
-    if cap_docs or bext_docs:
+    if cap_docs or cond_docs:
         fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0))
         obj_colors = {"ar": "#d62728", "mlm_15": "#1f77b4", "oa_uniform": "#2ca02c"}
         obj_labels = {"ar": "AR", "mlm_15": "MLM-15%", "oa_uniform": "MDM"}
@@ -458,40 +482,38 @@ def summarize_and_plot(
         axes[0].set_title(r"Scale Invariance of $c_\infty(P)$")
         axes[0].legend()
 
-        if bext_docs:
-            bdoc = bext_docs[0]
-            bsum = bdoc.get("b_ext_summary", {})
+        if cond_docs:
+            cdoc = cond_docs[0]
+            csum = cdoc.get("conditional_demand_summary", {})
             mode_order = [
-                ("seq_only", "Seq-Only", "#1f77b4"),
-                ("discrete_3di", "3Di", "#2ca02c"),
-                ("deranged_3di", "Deranged 3Di", "#98df8a"),
-                ("se3_jitter", "SE(3) Jitter", "#17becf"),
-                ("deranged_se3", "Deranged SE(3)", "#aec7e8"),
-                ("real_3d", "Real 3D", "#2ca02c"),
-                ("deranged_3d", "Deranged 3D", "#7f7f7f"),
+                ("seq_only", "Uncond S", "#1f77b4"),
+                ("discrete_3di", "S | 3Di", "#2ca02c"),
+                ("deranged_3di", "S | Deranged 3Di", "#98df8a"),
+                ("se3_jitter", "S | SE(3)", "#17becf"),
+                ("deranged_se3", "S | Deranged SE(3)", "#aec7e8"),
             ]
             labels: list[str] = []
             vals: list[float] = []
             colors: list[str] = []
             for m_key, m_lbl, m_col in mode_order:
-                if m_key in bdoc and isinstance(bdoc[m_key], dict):
+                if m_key in cdoc and isinstance(cdoc[m_key], dict):
                     labels.append(m_lbl)
-                    vals.append(float(bdoc[m_key].get("K_reuse", 0.0)) / 1e6)
+                    vals.append(float(cdoc[m_key].get("K_reuse", 0.0)) / 1e6)
                     colors.append(m_col)
             if not labels:
-                labels = ["Seq-Only", "Real 3D", "Deranged 3D"]
+                labels = ["Uncond S", "Cond S | X", "Deranged X"]
                 vals = [
-                    bsum.get("K_reuse_seq_only_bits", 0.0) / 1e6,
-                    bsum.get("K_reuse_real_3d_bits", 0.0) / 1e6,
-                    bsum.get("K_reuse_deranged_3d_bits", 0.0) / 1e6,
+                    csum.get("K_reuse_uncond_bits", 0.0) / 1e6,
+                    csum.get("K_reuse_cond_bits", 0.0) / 1e6,
+                    csum.get("K_reuse_deranged_bits", 0.0) / 1e6,
                 ]
                 colors = ["#1f77b4", "#2ca02c", "#7f7f7f"]
             axes[1].bar(labels, vals, color=colors)
             axes[1].set_ylabel(r"$K_{\mathrm{reuse}}$ (Mbit)")
-            axes[1].set_title(rf"External Supply $B_{{\mathrm{{ext}}}} = {bsum.get('B_ext', 0.0)/1e6:.2f}$ Mbit")
+            axes[1].set_title(rf"Conditional Demand Reduction $\Delta K_{{\mathrm{{cond}}}} = {csum.get('delta_K_cond', 0.0)/1e6:.2f}$ Mbit")
             axes[1].tick_params(axis="x", rotation=18)
         else:
-            axes[1].set_title(r"External Supply $B_{\mathrm{ext}}$ (pending)")
+            axes[1].set_title(r"Conditional Demand Reduction $\Delta K_{\mathrm{cond}}$ (pending)")
 
         fig.tight_layout()
         p_sup = figures_dir / "supply-invariance.png"
@@ -515,14 +537,13 @@ def summarize_and_plot(
         obj = str(d["objective"])
         p_tot = float(d["P"])
         k_reuse = float(d["K_reuse"]) if d.get("K_reuse") is not None else None
-        b_ext_v = float(d.get("B_ext", 0.0) or 0.0)
-        net_dem = max(0.0, k_reuse - b_ext_v) if k_reuse is not None else None
+        k_dem = max(0.0, k_reuse) if k_reuse is not None else None
 
         c_inf_v = float(d["c_inf"]) if d.get("c_inf") is not None else cinf_lookup.get(obj)
         p_star_inf = (
             float(d.get("P_star_c_inf", d["P_star"]))
             if (d.get("P_star_c_inf") is not None or d.get("P_star") is not None)
-            else ((net_dem / c_inf_v) if (net_dem is not None and c_inf_v is not None and c_inf_v > 0.0) else None)
+            else ((k_dem / c_inf_v) if (k_dem is not None and c_inf_v is not None and c_inf_v > 0.0) else None)
         )
         eta_inf = (
             float(d.get("eta_c_inf", d["eta"]))
@@ -539,18 +560,18 @@ def summarize_and_plot(
         elif c_150_v <= PRE_TAKEOFF_C_FLOOR:
             c_150_stat = "pre_takeoff"
             p_star_150 = None
-            eta_150 = (c_150_v * p_tot / net_dem) if (net_dem is not None and net_dem > 0.0) else None
+            eta_150 = (c_150_v * p_tot / k_dem) if (k_dem is not None and k_dem > 0.0) else None
         else:
             c_150_stat = "measured"
             p_star_150 = (
                 float(d["P_star_c_150"])
                 if d.get("P_star_c_150") is not None
-                else ((net_dem / c_150_v) if net_dem is not None else None)
+                else ((k_dem / c_150_v) if k_dem is not None else None)
             )
             eta_150 = (
                 float(d["eta_c_150"])
                 if d.get("eta_c_150") is not None
-                else ((c_150_v * p_tot / net_dem) if (net_dem is not None and net_dem > 0.0) else None)
+                else ((c_150_v * p_tot / k_dem) if (k_dem is not None and k_dem > 0.0) else None)
             )
 
         align_rows.append(
@@ -617,14 +638,14 @@ def summarize_and_plot(
 
         axes[1].axvline(1.0, color="#111111", ls="--", lw=1.2, label=r"$\eta = 1$")
         axes[1].set_xscale("log")
-        axes[1].set_xlabel(r"Asymptotic Ratio $\eta(c_\infty) = c_\infty P / [K_{\mathrm{reuse}} - B_{\mathrm{ext}}]_+$")
+        axes[1].set_xlabel(r"Asymptotic Ratio $\eta(c_\infty) = c_\infty P / K_{\mathrm{reuse}}$")
         axes[1].set_ylabel(r"Peak $\Delta h_{\mathrm{reuse}}$ (bits/res)")
         axes[1].set_title(r"Collapse vs Asymptotic $\eta(c_\infty)$")
         axes[1].legend(fontsize=7.5)
 
         axes[2].axvline(1.0, color="#111111", ls="--", lw=1.2, label=r"$\eta_{150} = 1$")
         axes[2].set_xscale("log")
-        axes[2].set_xlabel(r"150-Epoch Ratio $\eta(c_{150}) = c_{150} P / [K_{\mathrm{reuse}} - B_{\mathrm{ext}}]_+$")
+        axes[2].set_xlabel(r"150-Epoch Ratio $\eta(c_{150}) = c_{150} P / K_{\mathrm{reuse}}$")
         axes[2].set_ylabel(r"Peak $\Delta h_{\mathrm{reuse}}$ (bits/res)")
         axes[2].set_title(r"Collapse vs 150-Epoch Matched $\eta(c_{150})$")
         axes[2].legend(fontsize=7.5)

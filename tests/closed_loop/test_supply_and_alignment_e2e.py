@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -81,7 +82,7 @@ def test_supply_calibration_mini_e2e(objective: str) -> None:
 def test_alignment_dynamics_and_analysis_e2e(tmp_path: Path) -> None:
     """Verify P*, 3-set alignment, 3Di vs SE3 full-time modes, integer probes, and semantic figures."""
     p_star = compute_theoretical_p_star(
-        k_reuse_bits=400_000.0, c_inf_bits_per_param=1.0, b_ext_bits=100_000.0, p_model=15_000.0
+        k_reuse_bits=300_000.0, c_inf_bits_per_param=1.0, p_model=15_000.0
     )
     assert p_star["P_star"] == pytest.approx(300_000.0)
     assert p_star["eta"] == pytest.approx(0.05)
@@ -246,7 +247,9 @@ def test_calibrate_lr_grid_and_consumption(tmp_path: Path) -> None:
             objective="mlm_15",
             precision="fp32",
             lr_table_path=tbl_path,
+            lr_scaling_mode="table",
             seq_len=32,
+            fixed_steps_per_epoch=2,
             steps_per_epoch=2,
             micro_batch_seqs=16,
             warmup_epochs=1,
@@ -385,6 +388,7 @@ def test_supply_calibration_spot_resume_checkpoint_and_cleanup(tmp_path: Path) -
         optimizer="muon",
         precision="fp32",
         seq_len=32,
+        fixed_steps_per_epoch=2,
         steps_per_epoch=2,
         eval_max_seqs=12,
         seed=20261213,
@@ -414,6 +418,7 @@ def test_supply_calibration_spot_resume_checkpoint_and_cleanup(tmp_path: Path) -
             "--n-layers", "1",
             "--objective", "ar",
             "--precision", "fp32",
+            "--fixed-steps-per-epoch", "2",
             "--steps-per-epoch", "2",
             "--max-global-batch-seqs", "512",
             "--max-epochs", "4",
@@ -423,3 +428,85 @@ def test_supply_calibration_spot_resume_checkpoint_and_cleanup(tmp_path: Path) -
     )
     assert rc == 0 and out_json.is_file()
     assert not cli_ckpt.exists()
+
+
+def test_supply_fixed_steps_smooth_lr_plateau_and_heterogeneous_heads() -> None:
+    """Verify fixed_steps_per_epoch=25, smooth_width LR, log-doubling plateau helper, and heterogeneous heads."""
+    from src.infosd.closed_loop.supply import _lookup_c_at_half_epoch
+
+    sc_def = SupplyCalibrationConfig()
+    assert sc_def.fixed_steps_per_epoch == 25
+    assert sc_def.lr_scaling_mode == "smooth_width"
+    assert sc_def.min_c_for_plateau == pytest.approx(0.05)
+
+    # Log-doubling c(E/2) lookup check
+    traj_mock = [{"epoch": 0, "c": 0.0}, {"epoch": 16, "c": 0.40}, {"epoch": 32, "c": 0.60}, {"epoch": 64, "c": 0.62}]
+    assert _lookup_c_at_half_epoch(traj_mock, 64) == pytest.approx(0.60)
+    assert _lookup_c_at_half_epoch(traj_mock, 48) == pytest.approx(0.50)
+
+    # Heterogeneous heads: vq_4096_trainable, vq_4096_frozen, cont_geom_eps (dim=3)
+    res_vq_tr = run_supply_calibration(
+        SupplyCalibrationConfig(
+            n_layers=1,
+            objective="mlm_15",
+            precision="fp32",
+            target_head="vq_4096_trainable",
+            target_bits_per_param=2.0,
+            seq_len=16,
+            fixed_steps_per_epoch=2,
+            micro_batch_seqs=16,
+            max_epochs=2,
+            eval_max_seqs=12,
+            seed=17,
+        ),
+        device="cpu",
+    )
+    assert res_vq_tr["target_head"] == "vq_4096_trainable"
+    assert res_vq_tr["H_0"] == pytest.approx(12.0)
+    assert res_vq_tr["P_trainable"] == res_vq_tr["P"]
+    assert res_vq_tr["steps_per_epoch"] == 2
+    assert res_vq_tr["c_inf_backbone"] >= 0.0
+
+    res_vq_fr = run_supply_calibration(
+        SupplyCalibrationConfig(
+            n_layers=1,
+            objective="mlm_15",
+            precision="fp32",
+            target_head="vq_4096_frozen",
+            target_bits_per_param=2.0,
+            seq_len=16,
+            fixed_steps_per_epoch=2,
+            micro_batch_seqs=16,
+            max_epochs=2,
+            eval_max_seqs=12,
+            seed=17,
+        ),
+        device="cpu",
+    )
+    assert res_vq_fr["target_head"] == "vq_4096_frozen"
+    assert res_vq_fr["P_trainable"] < res_vq_fr["P"]
+    assert res_vq_fr["c_inf_trainable"] >= res_vq_fr["c_inf"]
+
+    res_cont = run_supply_calibration(
+        SupplyCalibrationConfig(
+            n_layers=1,
+            objective="mlm_15",
+            precision="fp32",
+            target_head="cont_geom_eps",
+            cont_dim=3,
+            tolerance_eps=0.15,
+            target_bits_per_param=2.0,
+            seq_len=16,
+            fixed_steps_per_epoch=2,
+            micro_batch_seqs=16,
+            max_epochs=2,
+            eval_max_seqs=12,
+            seed=19,
+        ),
+        device="cpu",
+    )
+    assert res_cont["target_head"] == "cont_geom_eps"
+    assert res_cont["cont_dim"] == 3
+    assert res_cont["H_0"] == pytest.approx(1.5 * math.log2(1.0 + 1.0 / (0.15 ** 2)))
+    assert "mse_T" in res_cont["trajectory"][-1]
+    assert res_cont["c_inf_backbone"] >= 0.0

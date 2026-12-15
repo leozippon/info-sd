@@ -21,7 +21,9 @@ from src.infosd.closed_loop.data import (
     golden_section_temperature_calibration,
 )
 from src.infosd.closed_loop.demand_fit import (
-    compute_b_ext_from_receipts,
+    compute_conditional_demand_reduction,
+    evaluate_distribution_pruning,
+    fit_cluster_free_power_law,
     fit_inter_cluster_power_law,
     solve_intra_cluster_saturation,
 )
@@ -125,7 +127,7 @@ def test_prequential_estimators_mini_e2e() -> None:
 
 
 def test_demand_fits_extrapolation_and_saturation() -> None:
-    """Verify exact Eq. (5) blind M=512 extrapolation, s(n) Clarke-Barron solver with s(1)=0, and B_ext."""
+    """Verify exact Eq. (5) blind M=512 extrapolation, s(n) Clarke-Barron solver with s(1)=0, and Eq. (7) delta_K_cond."""
     k_g_true, a_n0_true, alpha_true = 1.2e6, 0.35e6, 0.68
     m_vals = [16, 32, 64, 128, 256, 512]
     k_vals = [k_g_true + a_n0_true * (m ** alpha_true) for m in m_vals]
@@ -146,8 +148,38 @@ def test_demand_fits_extrapolation_and_saturation() -> None:
     assert sat["A_asymptotic_bits_per_cluster"] == pytest.approx(a_true, rel=1e-3)
     assert sat["kappa_log_saturation"] == pytest.approx(kappa_true, rel=1e-3)
 
-    b_ext = compute_b_ext_from_receipts(10.0e6, 6.2e6, 10.1e6)
-    assert b_ext["B_ext"] == pytest.approx(3.8e6, abs=1e-6)
+    cond = compute_conditional_demand_reduction(10.0e6, 6.2e6, 10.1e6)
+    assert cond["delta_K_cond"] == pytest.approx(3.8e6, abs=1e-6)
+    assert cond["relative_reduction"] == pytest.approx(0.38, abs=1e-6)
+
+    # Eq. (6) cluster-free passive-sampling power law + distribution pruning comparison
+    b_true, beta_true = 420.0, 0.62
+    d_vals = [500_000, 1_000_000, 2_000_000, 4_000_000, 8_000_000, 25_000_000]
+    k_cf = [k_g_true + b_true * (d ** beta_true) for d in d_vals]
+    cf_fit = fit_cluster_free_power_law(d_vals, k_cf, fit_max_d=8_000_000, extrapolate_d=(25_000_000,))
+    assert cf_fit["beta"] == pytest.approx(beta_true, abs=1e-3)
+    assert abs(cf_fit["blind_extrapolation"]["25000000"]["relative_error"]) < 1e-3
+
+    # Distribution pruning: Eq. (5) tracks capped cluster counts accurately while naive Eq. (6) D^beta underpredicts
+    pruned_counts = [16] * 500
+    eq5_true_k = k_g_true + a_true * ((500.0 * math.log(16.0) / (math.log(16.0) + kappa_true)) ** alpha_true)
+    ev_p = evaluate_distribution_pruning(
+        pruned_counts,
+        d_pruned_tokens=1_500_000.0,
+        k_reuse_obs_bits=eq5_true_k,
+        cluster_fit_params={
+            "K_global": k_g_true,
+            "alpha": alpha_true,
+            "A_asymptotic_bits_per_cluster": a_true,
+            "kappa_log_saturation": kappa_true,
+        },
+        cluster_free_fit_params=cf_fit,
+        unpruned_d_tokens=8_000_000.0,
+        unpruned_k_reuse_bits=eq5_true_k * 1.05,
+    )
+    assert abs(ev_p["eq5_relative_error"]) < 1e-6
+    assert ev_p["eq5_beats_eq6"] is True
+    assert ev_p["token_retention_ratio"] == pytest.approx(1.5 / 8.0)
 
 
 def test_dataset_bundle_npz_schema_load(tmp_path: Path) -> None:
@@ -314,8 +346,8 @@ def test_synthetic_sweep_m_cli_e2e(tmp_path: Path) -> None:
         )
 
 
-def test_three_disjoint_holdout_sets_and_5mode_b_ext_contrast(tmp_path: Path) -> None:
-    """Verify auto-discovery of 3 disjoint holdout sets and 5-mode B_ext conditioning contrast."""
+def test_three_disjoint_holdout_sets_and_5mode_conditional_contrast(tmp_path: Path) -> None:
+    """Verify auto-discovery + comma-separated multi-holdout loading and 5-mode conditional demand contrast."""
     import json
     from scripts.closed_loop.run_demand_prequential import main as demand_main
     from src.infosd.closed_loop.backbone import ProportionalConfig, ProportionalTransformer
@@ -337,6 +369,8 @@ def test_three_disjoint_holdout_sets_and_5mode_b_ext_contrast(tmp_path: Path) ->
         )
     sets = load_holdout_sets(hdir / "holdout_H_set0.npz")
     assert len(sets) == 3
+    comma_sets = load_holdout_sets(f"{hdir / 'holdout_H_set0.npz'},{hdir / 'holdout_H_set2.npz'}")
+    assert len(comma_sets) == 2
     m = ProportionalTransformer(ProportionalConfig(n_layers=1, objective="mlm_15")).eval()
     ev3 = evaluate_holdout_sets_nll(
         m, sets, objective="mlm_15", eval_mode="7pass", precision="fp32", eval_temperature_calibration=True
@@ -346,9 +380,9 @@ def test_three_disjoint_holdout_sets_and_5mode_b_ext_contrast(tmp_path: Path) ->
     assert ev3["loss_bits_per_res"] == pytest.approx(sum(ev3["loss_bits_per_res_per_set"]) / 3.0)
     assert ev3["loss_bits_per_res_se_3set"] >= 0.0
 
-    # 5-mode B_ext contrast via run_demand_prequential.py with real struct_3di_flat in .npz
-    bdir = tmp_path / "bext"
-    bdir.mkdir()
+    # 5-mode conditional demand contrast via run_demand_prequential.py with real struct_3di_flat in .npz
+    cdir = tmp_path / "cond_contrast"
+    cdir.mkdir()
     rng = np.random.Generator(np.random.PCG64(900))
     n_seq, seq_len = 24, 16
     toks = rng.integers(0, VOCAB_AA, size=(n_seq, seq_len), dtype=np.uint8)
@@ -360,7 +394,7 @@ def test_three_disjoint_holdout_sets_and_5mode_b_ext_contrast(tmp_path: Path) ->
     with pytest.raises(ValueError, match="struct_3di_flat"):
         no_3di_c.ensure_struct_3di()
 
-    train_npz = bdir / "train_3d.npz"
+    train_npz = cdir / "train_3d.npz"
     np.savez(
         train_npz,
         tokens_flat=toks.reshape(-1),
@@ -374,7 +408,7 @@ def test_three_disjoint_holdout_sets_and_5mode_b_ext_contrast(tmp_path: Path) ->
     loaded_3d = ClosedLoopCorpus.from_npz(train_npz)
     assert loaded_3d.has_3di
     assert np.array_equal(loaded_3d.ensure_struct_3di().struct_3di_flat, s3di_true.reshape(-1))
-    out_b = tmp_path / "b_ext_5mode.json"
+    out_c = tmp_path / "conditional_5mode.json"
     rc = demand_main(
         [
             "--corpus-path",
@@ -395,18 +429,19 @@ def test_three_disjoint_holdout_sets_and_5mode_b_ext_contrast(tmp_path: Path) ->
             "2",
             "--final-replay-max-steps",
             "2",
-            "--b-ext-contrast",
+            "--conditional-contrast",
             "--output-json",
-            str(out_b),
+            str(out_c),
         ]
     )
     assert rc == 0
-    doc = json.loads(out_b.read_text(encoding="utf-8"))
+    doc = json.loads(out_c.read_text(encoding="utf-8"))
+    assert doc["experiment"] == "demand_conditional_reduction"
     for k in ("seq_only", "discrete_3di", "deranged_3di", "se3_jitter", "deranged_se3"):
         assert k in doc
-    assert doc["b_ext_summary"]["recommended_struct_mode"] in ("discrete_3di", "se3_jitter")
-    assert "discrete_3di" in doc["b_ext_summary"]["by_mode"]
-    assert "se3_jitter" in doc["b_ext_summary"]["by_mode"]
+    assert doc["conditional_demand_summary"]["recommended_struct_mode"] in ("discrete_3di", "se3_jitter")
+    assert "discrete_3di" in doc["conditional_demand_summary"]["by_mode"]
+    assert "se3_jitter" in doc["conditional_demand_summary"]["by_mode"]
 
 
 def test_preregistered_p_star_from_receipts(tmp_path: Path) -> None:
@@ -468,10 +503,13 @@ def test_preregistered_p_star_from_receipts(tmp_path: Path) -> None:
             ),
             encoding="utf-8",
         )
-    (sup_dir / "bext.json").write_text(
+    (dem_dir / "cond_m64.json").write_text(
         json.dumps({
-            "experiment": "supply_external_b_ext",
-            "b_ext_summary": {"B_ext": 150_000.0, "by_mode": {"se3_jitter": {"B_ext": 150_000.0}}},
+            "experiment": "demand_conditional_reduction",
+            "conditional_demand_summary": {
+                "delta_K_cond": 150_000.0,
+                "by_mode": {"se3_jitter": {"delta_K_cond": 150_000.0}},
+            },
         }),
         encoding="utf-8",
     )
@@ -487,7 +525,7 @@ def test_preregistered_p_star_from_receipts(tmp_path: Path) -> None:
     g_mlm = p_doc["groups"]["m64_mlm15"]
     assert g_mlm["P_star_c_inf"] == pytest.approx(g_mlm["P_star"])
     assert g_mlm["c_150_status"] == "measured"
-    assert g_mlm["P_star_c_150"] == pytest.approx(g_mlm["net_demand_bits"] / 0.45)
+    assert g_mlm["P_star_c_150"] == pytest.approx(g_mlm["K_reuse"] / 0.45)
     assert g_mlm["eta_c_150_by_L"]["8"] < g_mlm["eta_c_inf_by_L"]["8"]
     g_mdm = p_doc["groups"]["m64_mdm"]
     assert g_mdm["c_150_status"] == "pre_takeoff"
@@ -1106,6 +1144,203 @@ def test_uniform_rung_chunk_step_budgets_and_strict_delta_cal_guardrail() -> Non
     assert tr["best_delta_cal"] <= 0.05
     # Verify cooldown entry actually ran >= 4 steps (step 2 triggers cooldown, step 4 breaks on d_cal > 0.10)
     assert tr["steps_run"] >= 4
+
+
+def test_multitarget_conditional_dynamic_derange_and_subordinate_modes() -> None:
+    """Verify dynamic_step derangement, struct_3di (none/seq), joint_seq_3di, and subordinate burial/ca_dist_profile Method A+B."""
+    rng = np.random.Generator(np.random.PCG64(2027))
+    n_seq, seq_len = 24, 16
+    toks = [rng.integers(0, VOCAB_AA, size=seq_len, dtype=np.uint8) for _ in range(n_seq)]
+    s3dis = [rng.integers(0, VOCAB_AA, size=seq_len, dtype=np.uint8) for _ in range(n_seq)]
+    cas = [rng.standard_normal((seq_len, 3)).astype(np.float32) * 4.0 for _ in range(n_seq)]
+    corpus = ClosedLoopCorpus.from_sequences(
+        toks,
+        cluster_ids=[f"c_{i % 6}" for i in range(n_seq)],
+        fold_ids=[f"f_{i % 6}" for i in range(n_seq)],
+        ca_coords_list=cas,
+        struct_3di_list=s3dis,
+    )
+    common = dict(
+        n_layers=1,
+        objective="mlm_15",
+        precision="fp32",
+        batch_tokens=128,
+        micro_batch_seqs=8,
+        eval_batch_size=8,
+        n_chunks=2,
+        chunk_min_steps=2,
+        chunk_max_steps=2,
+        final_replay_max_steps=2,
+        chunk_eval_every=2,
+        n_bootstrap=4,
+        seed=13,
+    )
+
+    # 1) dynamic_step deranged_3di
+    r_dyn = run_disjoint_mask_7pass(
+        corpus,
+        PrequentialConfig(**common, mode_3d="deranged_3di", deranged_mode="dynamic_step"),
+        device="cpu",
+    )
+    assert r_dyn["deranged_mode"] == "dynamic_step"
+    assert r_dyn["K_reuse"] >= 0.0
+
+    # 2) struct_3di conditioned on seq (and unconditional)
+    r_3di_seq = run_disjoint_mask_7pass(
+        corpus,
+        PrequentialConfig(**common, target_mode="struct_3di", condition_mode="seq"),
+        device="cpu",
+    )
+    assert r_3di_seq["target_mode"] == "struct_3di"
+    assert r_3di_seq["condition_mode"] == "seq"
+    assert 0.0 < r_3di_seq["H_0_empirical"] <= H_0 + 1e-6
+
+    # 3) joint_seq_3di dual parallel heads
+    r_joint = run_disjoint_mask_7pass(
+        corpus,
+        PrequentialConfig(**common, target_mode="joint_seq_3di", condition_mode="none"),
+        device="cpu",
+    )
+    assert r_joint["target_mode"] == "joint_seq_3di"
+    assert r_joint["K_reuse"] == pytest.approx(r_joint["K_reuse_seq"] + r_joint["K_reuse_struct_3di"], abs=1e-6)
+    assert r_joint["L_D"] == pytest.approx(r_joint["L_D_seq"] + r_joint["L_D_struct_3di"], abs=1e-6)
+
+    # 4) subordinate burial & ca_dist_profile reporting Method A (discrete 2*eps) + Method B (Gaussian NLL)
+    for t_sub in ("burial", "ca_dist_profile"):
+        r_sub = run_disjoint_mask_7pass(
+            corpus,
+            PrequentialConfig(
+                **common,
+                target_mode=t_sub,
+                condition_mode="seq",
+                tolerance_eps=(0.1, 0.25),
+            ),
+            device="cpu",
+        )
+        assert r_sub["target_mode"] == t_sub
+        assert set(r_sub["method_a_discrete_by_eps"].keys()) == {"0.1", "0.25"}
+        assert set(r_sub["method_b_gaussian_by_eps"].keys()) == {"0.1", "0.25"}
+        # Tighter tolerance eps=0.1 yields strictly higher prior entropy H_{0,eps} than eps=0.25
+        assert r_sub["method_b_gaussian_by_eps"]["0.1"]["H_0_eps"] > r_sub["method_b_gaussian_by_eps"]["0.25"]["H_0_eps"]
+        assert r_sub["method_a_discrete_by_eps"]["0.1"]["n_bins"] > r_sub["method_a_discrete_by_eps"]["0.25"]["n_bins"]
+
+
+def test_pure_python_natural_extrapolation_suite_e2e(tmp_path: Path) -> None:
+    """Verify pure-Python build-natural-extrapolation-suite directly from struct3d_shards with zero external binaries."""
+    import hashlib
+    import json
+    from scripts.closed_loop.build_curated_datasets import (
+        build_parser,
+        decode_tokens,
+        emit_packed_npz,
+        family_str_to_uint32,
+    )
+
+    rng = np.random.Generator(np.random.PCG64(31415))
+    shards_dir = tmp_path / "struct3d_shards"
+    holdouts_dir = tmp_path / "holdouts"
+    out_dir = tmp_path / "out_suite"
+    s0_dir = shards_dir / "foldseek_cath50_000"
+    s0_dir.mkdir(parents=True)
+    holdouts_dir.mkdir(parents=True)
+
+    # Create 3 holdout_F & holdout_H sets (lengths 60 >= MIN_LEN=50)
+    f_seq = rng.integers(0, 20, size=60, dtype=np.uint8)
+    for s_id in range(3):
+        t_f = [f_seq.copy() if s_id == 0 else rng.integers(0, 20, size=60, dtype=np.uint8)]
+        z_f = [rng.integers(0, 20, size=60, dtype=np.uint8)]
+        ca_f = [rng.standard_normal((60, 3)).astype(np.float32)]
+        mk_f = [np.ones(60, dtype=np.uint8)]
+        emit_packed_npz(
+            holdouts_dir / f"holdout_F_set{s_id}.npz",
+            tokens_list=t_f,
+            z1_list=z_f,
+            ca_list=ca_f,
+            mask_list=mk_f,
+            plddt_list=[95.0],
+            cluster_ids=[0],
+            cluster_names=["CATH:9.99.99.10"],
+            seq_ids=[f"hf_{s_id}"],
+        )
+        emit_packed_npz(
+            holdouts_dir / f"holdout_H_set{s_id}.npz",
+            tokens_list=[rng.integers(0, 20, size=60, dtype=np.uint8)],
+            z1_list=z_f,
+            ca_list=ca_f,
+            mask_list=mk_f,
+            plddt_list=[95.0],
+            cluster_ids=[0],
+            cluster_names=["CATH:1.10.8.10"],
+            seq_ids=[f"hh_{s_id}"],
+        )
+
+    # Build one synthetic struct3d shard with 4 curated families (30 chains each) + 1 leaked F chain (must be evicted!)
+    toks_l, z1_l, ncaco_l, msk_l, fids_l, shas_l = [], [], [], [], [], []
+    for fam_i in range(4):
+        fam_str = f"CATH:1.10.{fam_i + 1}.10"
+        fid_u32 = family_str_to_uint32(fam_str)
+        for _ in range(30):
+            t = rng.integers(0, 20, size=60, dtype=np.uint8)
+            z = rng.integers(0, 20, size=60, dtype=np.uint8)
+            ncaco = rng.standard_normal((60, 4, 3)).astype(np.float16)
+            mk = np.ones(60, dtype=np.uint8)
+            sha = np.frombuffer(hashlib.sha256(decode_tokens(t).encode("ascii")).digest(), dtype=np.uint8)
+            toks_l.append(t)
+            z1_l.append(z)
+            ncaco_l.append(ncaco)
+            msk_l.append(mk)
+            fids_l.append(fid_u32)
+            shas_l.append(sha)
+    # Append leaked exact copy of f_seq under a non-heldout family -> MUST be evicted!
+    toks_l.append(f_seq.copy())
+    z1_l.append(rng.integers(0, 20, size=60, dtype=np.uint8))
+    ncaco_l.append(rng.standard_normal((60, 4, 3)).astype(np.float16))
+    msk_l.append(np.ones(60, dtype=np.uint8))
+    fids_l.append(family_str_to_uint32("CATH:1.10.1.10"))
+    shas_l.append(np.frombuffer(hashlib.sha256(decode_tokens(f_seq).encode("ascii")).digest(), dtype=np.uint8))
+
+    n_c = len(toks_l)
+    offs = np.arange(0, (n_c + 1) * 60, 60, dtype=np.int64)
+    np.concatenate(toks_l).astype(np.uint8).tofile(s0_dir / "tokens.bin")
+    np.concatenate(z1_l).astype(np.uint8).tofile(s0_dir / "z1_3di.bin")
+    np.concatenate(ncaco_l, axis=0).astype(np.float16).tofile(s0_dir / "coords_ncaco.bin")
+    np.concatenate(msk_l).astype(np.uint8).tofile(s0_dir / "coord_mask.bin")
+    np.asarray(fids_l, dtype=np.uint32).tofile(s0_dir / "family_id.bin")
+    np.stack(shas_l, axis=0).astype(np.uint8).tofile(s0_dir / "seq_sha256.bin")
+    offs.tofile(s0_dir / "offsets.bin")
+    (s0_dir / "shard_manifest.json").write_text(
+        json.dumps({"source_tag": "foldseek_cath50", "structure_kind": "experimental", "n_chains": n_c}),
+        encoding="utf-8",
+    )
+
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "build-natural-extrapolation-suite",
+            "--shards-dir",
+            str(shards_dir),
+            "--holdouts-dir",
+            str(holdouts_dir),
+            "--output-dir",
+            str(out_dir),
+            "--full-pool-target-tokens",
+            "50000",
+            "--seed",
+            "99",
+        ]
+    )
+    args.func(args)
+
+    audit = json.loads((out_dir / "tier_uniformity_audit.json").read_text(encoding="utf-8"))
+    assert audit["total_omg_count"] == 0
+    assert audit["zero_leakage_summary"]["evicted_sha_dup_or_holdout"] >= 1
+    assert (out_dir / "demand_scaling" / "cath25m_full" / "train_25m.npz").is_file()
+    assert (out_dir / "demand_scaling" / "cath25m_full" / "cluster_counts.json").is_file()
+    assert (out_dir / "demand_scaling" / "distribution_pruned" / "train_pruned_ncap16.npz").is_file()
+    assert (out_dir / "demand_scaling" / "distribution_pruned" / "reserved_pruned_ncap16_set0.npz").is_file()
+    assert (out_dir / "demand_scaling" / "distribution_pruned" / "pruning_cluster_counts.json").is_file()
+    assert (out_dir / "demand_scaling" / "cluster_free" / "cluster_free_manifest.json").is_file()
+
 
 
 

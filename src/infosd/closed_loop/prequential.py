@@ -26,16 +26,25 @@ from .backbone import (
 )
 from .data import (
     ClosedLoopCorpus,
+    DISJOINT_PASSES,
     _autocast_ctx,
     _mean_and_se,
+    _sample_uniform_subset_mask,
     build_deranged_3d_indices,
     build_token_budgeted_batches,
     compute_closed_loop_loss,
+    compute_disjoint_mask_groups,
+    compute_empirical_unigram_entropy_bits,
+    discretize_continuous_target_2eps,
     evaluate_holdout_sets_nll,
     expected_loss_tokens_for_lengths,
+    extract_corpus_subordinate_targets,
+    gaussian_tolerance_h0_bits,
+    gaussian_tolerance_nll_bits,
     micro_batch_loss_weight,
     prepare_closed_loop_batch,
 )
+from .backbone import PAD_TOKEN_ID, SPECIAL_TOKEN_ID, VOCAB_AA
 
 DELTA_CAL_GUARDRAIL: float = 0.05
 
@@ -87,6 +96,9 @@ def build_closed_loop_optimizer(
             or "se3_" in lname
             or "nbr_attn" in lname
             or "struct_3di" in lname
+            or "cond_seq" in lname
+            or "joint_3di" in lname
+            or "cont_head" in lname
             or min(p.shape) < 4
         )
         if not is_excluded:
@@ -145,6 +157,10 @@ class PrequentialConfig:
     n_layers: int = 13
     objective: str = "mlm_15"
     mode_3d: str = "seq_only"  # 'seq_only', 'discrete_3di', 'deranged_3di', 'se3_jitter', 'deranged_se3'
+    target_mode: str = "seq"  # 'seq', 'struct_3di', 'joint_seq_3di', 'burial', 'ca_dist_profile'
+    condition_mode: str | None = None  # 'none', 'seq', 'discrete_3di', 'se3_jitter', 'deranged_3di', 'deranged_se3'
+    deranged_mode: str = "static_epoch"  # 'static_epoch', 'dynamic_step'
+    tolerance_eps: tuple[float, ...] = (0.15,)
     se3_dropout_prob: float = 0.0
     se3_noise_std_angstrom: float = 0.15
     allow_synthetic_ca_quantization: bool = False
@@ -256,7 +272,7 @@ def _compute_chunk_step_budget(
 def _resolve_mode_3d(mode_3d: str) -> tuple[str, str, bool]:
     """Return (normalized_mode_3d, struct_mode, is_deranged)."""
     key = str(mode_3d).strip().lower()
-    if key == "seq_only":
+    if key in ("seq_only", "none"):
         return "seq_only", "none", False
     if key == "discrete_3di":
         return "discrete_3di", "discrete_3di", False
@@ -267,6 +283,73 @@ def _resolve_mode_3d(mode_3d: str) -> tuple[str, str, bool]:
     if key in ("deranged_se3", "deranged_3d"):
         return ("deranged_se3" if key == "deranged_se3" else "deranged_3d"), "se3_jitter", True
     raise ValueError(f"Unknown prequential mode_3d={mode_3d!r}")
+
+
+VALID_TARGET_MODES: tuple[str, ...] = ("seq", "struct_3di", "joint_seq_3di", "burial", "ca_dist_profile")
+VALID_DERANGED_MODES: tuple[str, ...] = ("static_epoch", "dynamic_step")
+
+
+def _resolve_target_and_condition(cfg: PrequentialConfig) -> tuple[str, str, str, bool, bool, str]:
+    """Resolve (target_mode, condition_mode, struct_mode, is_deranged, cond_seq, deranged_mode)."""
+    t_mode = str(cfg.target_mode).strip().lower()
+    if t_mode not in VALID_TARGET_MODES:
+        raise ValueError(f"Unknown target_mode={cfg.target_mode!r}; expected one of {VALID_TARGET_MODES}")
+    d_mode = str(cfg.deranged_mode).strip().lower()
+    if d_mode not in VALID_DERANGED_MODES:
+        raise ValueError(f"Unknown deranged_mode={cfg.deranged_mode!r}; expected one of {VALID_DERANGED_MODES}")
+
+    if cfg.condition_mode is None:
+        m_norm, struct_mode, is_deranged = _resolve_mode_3d(cfg.mode_3d)
+        c_mode = "none" if m_norm == "seq_only" else m_norm
+        cond_seq = False
+    else:
+        c_key = str(cfg.condition_mode).strip().lower()
+        if c_key in ("none", "seq_only"):
+            c_mode, struct_mode, is_deranged, cond_seq = "none", "none", False, False
+        elif c_key == "seq":
+            c_mode, struct_mode, is_deranged, cond_seq = "seq", "none", False, True
+        else:
+            m_norm, struct_mode, is_deranged = _resolve_mode_3d(c_key)
+            c_mode, cond_seq = m_norm, False
+
+    if t_mode == "seq":
+        if cond_seq:
+            raise ValueError("condition_mode='seq' is invalid when target_mode='seq'")
+    elif t_mode == "struct_3di":
+        if c_mode not in ("none", "seq"):
+            raise ValueError(f"target_mode='struct_3di' supports condition_mode in ('none', 'seq'), got {c_mode!r}")
+    elif t_mode == "joint_seq_3di":
+        if c_mode != "none":
+            raise ValueError(f"target_mode='joint_seq_3di' requires condition_mode='none', got {c_mode!r}")
+    else:  # burial, ca_dist_profile
+        if c_mode not in ("none", "seq"):
+            raise ValueError(f"Subordinate target_mode={t_mode!r} supports condition_mode in ('none', 'seq'), got {c_mode!r}")
+    return t_mode, c_mode, struct_mode, is_deranged, cond_seq, d_mode
+
+
+def _sample_dynamic_step_donors(
+    lengths: np.ndarray,
+    cluster_ids: np.ndarray,
+    batch_indices: np.ndarray,
+    by_len: dict[int, np.ndarray],
+    all_idx: np.ndarray,
+    has_multi_cluster: bool,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Sample fresh cross-cluster length-matched 3D donor indices for a single step in O(batch_size)."""
+    donors = np.empty(all_idx.size, dtype=np.int64)
+    for idx_val in batch_indices.tolist():
+        i = int(idx_val)
+        l_i = int(lengths[i])
+        c_i = cluster_ids[i]
+        same_len = by_len[l_i]
+        cands = same_len[cluster_ids[same_len] != c_i] if has_multi_cluster else same_len[same_len != i]
+        if cands.size == 0:
+            other = all_idx[cluster_ids != c_i] if has_multi_cluster else all_idx[all_idx != i]
+            diffs = np.abs(lengths[other].astype(np.int64) - l_i)
+            cands = other[diffs == int(diffs.min())]
+        donors[i] = int(cands[int(rng.integers(0, cands.size))])
+    return donors
 
 
 def _resolve_prequential_lrs(cfg: PrequentialConfig) -> tuple[float, float]:
@@ -332,26 +415,28 @@ def _split_stream_and_reserved(
     *,
     reserved_corpus: ClosedLoopCorpus | Sequence[ClosedLoopCorpus] | None = None,
 ) -> tuple[ClosedLoopCorpus, list[ClosedLoopCorpus], np.ndarray | None, list[np.ndarray | None]]:
-    """Shuffle corpus across clusters; normalize 1..3 reserved corpora and attach 3Di/derangements."""
-    _, struct_mode, is_deranged = _resolve_mode_3d(cfg.mode_3d)
+    """Shuffle corpus across clusters; normalize 1..3 reserved corpora and attach 3Di/cond_seq/derangements."""
+    t_mode, _, struct_mode, is_deranged, cond_seq, _ = _resolve_target_and_condition(cfg)
     allow_quant = bool(cfg.allow_synthetic_ca_quantization)
-    work_corpus = (
-        corpus.ensure_struct_3di(allow_synthetic_ca_quantization=allow_quant)
-        if struct_mode == "discrete_3di"
-        else corpus
-    )
+
+    def _prepare_view(c: ClosedLoopCorpus) -> ClosedLoopCorpus:
+        if t_mode == "struct_3di":
+            return c.as_struct_3di_target(
+                condition_on_seq=cond_seq,
+                allow_synthetic_ca_quantization=allow_quant,
+            )
+        if struct_mode == "discrete_3di" or t_mode == "joint_seq_3di":
+            return c.ensure_struct_3di(allow_synthetic_ca_quantization=allow_quant)
+        return c
+
+    work_corpus = _prepare_view(corpus)
 
     rng = np.random.Generator(np.random.PCG64(cfg.seed))
     perm = rng.permutation(work_corpus.n_sequences)
     if reserved_corpus is not None:
         stream_corpus = work_corpus.subset(perm)
         raw_res = [reserved_corpus] if isinstance(reserved_corpus, ClosedLoopCorpus) else list(reserved_corpus)
-        res_list = [
-            r.ensure_struct_3di(allow_synthetic_ca_quantization=allow_quant)
-            if struct_mode == "discrete_3di"
-            else r
-            for r in raw_res
-        ]
+        res_list = [_prepare_view(r) for r in raw_res]
     else:
         n_res = min(
             int(cfg.max_reserved_sequences),
@@ -379,8 +464,17 @@ def _split_stream_and_reserved(
     return stream_corpus, res_list, donor_stream, donor_res_list
 
 
-def _make_probe_model(cfg: PrequentialConfig, device: torch.device) -> tuple[ProportionalTransformer, nn.Module]:
-    _, struct_mode, _ = _resolve_mode_3d(cfg.mode_3d)
+def _make_probe_model(
+    cfg: PrequentialConfig,
+    device: torch.device,
+    *,
+    dual_head_3di: bool = False,
+    output_vocab_size: int = VOCAB_AA,
+    continuous_out_dim: int = 0,
+    cond_seq_override: bool | None = None,
+) -> tuple[ProportionalTransformer, nn.Module]:
+    _, _, struct_mode, _, cond_seq, _ = _resolve_target_and_condition(cfg)
+    eff_cond_seq = cond_seq if cond_seq_override is None else bool(cond_seq_override)
     m_cfg = ProportionalConfig(
         n_layers=cfg.n_layers,
         objective=cfg.objective,
@@ -388,6 +482,10 @@ def _make_probe_model(cfg: PrequentialConfig, device: torch.device) -> tuple[Pro
         use_se3=(struct_mode == "se3_jitter"),
         se3_dropout_prob=cfg.se3_dropout_prob,
         se3_noise_std_angstrom=cfg.se3_noise_std_angstrom,
+        cond_seq=eff_cond_seq,
+        dual_head_3di=bool(dual_head_3di),
+        output_vocab_size=int(output_vocab_size),
+        continuous_out_dim=int(continuous_out_dim),
     )
     torch.manual_seed(cfg.seed)
     base = ProportionalTransformer(m_cfg).to(device=device)
@@ -396,7 +494,7 @@ def _make_probe_model(cfg: PrequentialConfig, device: torch.device) -> tuple[Pro
             base,
             device_ids=[device.index] if device.type == "cuda" else None,
             broadcast_buffers=False,
-            find_unused_parameters=(struct_mode != "none"),
+            find_unused_parameters=(struct_mode != "none" or eff_cond_seq or dual_head_3di or continuous_out_dim > 0),
         )
     else:
         wrapped = base
@@ -427,12 +525,20 @@ def _train_steps_on_subset(
 ) -> dict[str, Any]:
     """Train on ``subset_indices`` with DDP, 50% cosine cooldown, 4-epoch plateau guard, and calibrated best tracking."""
     canon = canonicalize_objective(cfg.objective)
-    _, struct_mode, _ = _resolve_mode_3d(cfg.mode_3d)
+    _, _, struct_mode, is_deranged, _, deranged_mode = _resolve_target_and_condition(cfg)
     eff_adamw_lr, eff_muon_lr = _resolve_prequential_lrs(cfg)
     is_dist = dist.is_available() and dist.is_initialized()
     rank = dist.get_rank() if is_dist else 0
     world = dist.get_world_size() if is_dist else 1
     ac_ctx = _autocast_ctx(device, cfg.precision)
+    use_dynamic_derange = bool(is_deranged and deranged_mode == "dynamic_step" and corpus.n_sequences >= 2)
+    dyn_by_len: dict[int, np.ndarray] = {}
+    dyn_all_idx = np.arange(corpus.n_sequences, dtype=np.int64)
+    dyn_has_multi = False
+    if use_dynamic_derange:
+        dyn_has_multi = np.unique(corpus.cluster_ids).size > 1
+        for l_val in np.unique(corpus.lengths):
+            dyn_by_len[int(l_val)] = np.flatnonzero(corpus.lengths == l_val)
 
     sub_lens = corpus.lengths[subset_indices]
     sub_tokens = float(sub_lens.sum())
@@ -524,14 +630,27 @@ def _train_steps_on_subset(
                 g["lr"] = eff_muon_lr * lr_scale
 
         optimizer.zero_grad(set_to_none=True)
+        step_donor_3d = donor_3d
+        if use_dynamic_derange:
+            dyn_rng = np.random.Generator(np.random.PCG64(cfg.seed + 7919 * cur_step))
+            step_donor_3d = _sample_dynamic_step_donors(
+                corpus.lengths,
+                corpus.cluster_ids,
+                step_indices,
+                dyn_by_len,
+                dyn_all_idx,
+                dyn_has_multi,
+                dyn_rng,
+            )
         if my_indices.size > 0:
             mb = max(1, min(int(cfg.micro_batch_seqs), default_micro_batch_seqs(cfg.n_layers)))
             chunks = [my_indices[s : s + mb] for s in range(0, my_indices.size, mb)]
             for c_i, c_idx in enumerate(chunks):
                 is_last = c_i == (len(chunks) - 1)
                 toks, lens, ca, cm, s3di = corpus.collate_batch_with_3di(
-                    c_idx, device=device, donor_indices_3d=donor_3d
+                    c_idx, device=device, donor_indices_3d=step_donor_3d
                 )
+                cseq = corpus.collate_cond_seq(c_idx, device=device)
                 gen.manual_seed(cfg.seed + 1009 * cur_step + 37 * rank + c_i)
                 batch = prepare_closed_loop_batch(
                     toks, lens, canon, ca_coords=ca, coord_mask=cm, struct_3di=s3di, generator=gen
@@ -545,13 +664,15 @@ def _train_steps_on_subset(
                             ca_coords=batch.ca_coords,
                             coord_mask=batch.coord_mask,
                             struct_3di=batch.struct_3di,
+                            cond_seq_ids=cseq,
                         )
                         loss = compute_closed_loop_loss(logits, batch) * weight
                     loss.backward()
         else:
             toks, lens, ca, cm, s3di = corpus.collate_batch_with_3di(
-                step_indices[:1], device=device, donor_indices_3d=donor_3d
+                step_indices[:1], device=device, donor_indices_3d=step_donor_3d
             )
+            cseq = corpus.collate_cond_seq(step_indices[:1], device=device)
             batch = prepare_closed_loop_batch(toks, lens, canon, ca_coords=ca, coord_mask=cm, struct_3di=s3di)
             with ac_ctx:
                 logits = model(
@@ -560,6 +681,7 @@ def _train_steps_on_subset(
                     ca_coords=batch.ca_coords,
                     coord_mask=batch.coord_mask,
                     struct_3di=batch.struct_3di,
+                    cond_seq_ids=cseq,
                 )
                 loss = compute_closed_loop_loss(logits, batch) * 0.0
             loss.backward()
@@ -723,9 +845,27 @@ def run_block_step_ladder(
     device: torch.device | str = "cuda:0",
 ) -> dict[str, Any]:
     """Table 5.3 block_step_ladder estimator with Delta_cal <= 0.05 checkpoint selection & 3-set SE."""
+    t_mode, c_mode, struct_mode, _, cond_seq, d_mode = _resolve_target_and_condition(cfg)
+    if t_mode == "joint_seq_3di":
+        return run_joint_seq_3di_prequential(
+            corpus,
+            cfg,
+            estimator="block_step_ladder",
+            reserved_corpus=reserved_corpus,
+            f_holdout_corpus=f_holdout_corpus,
+            device=device,
+        )
+    if t_mode in ("burial", "ca_dist_profile"):
+        return run_subordinate_prequential(
+            corpus,
+            cfg,
+            estimator="block_step_ladder",
+            reserved_corpus=reserved_corpus,
+            f_holdout_corpus=f_holdout_corpus,
+            device=device,
+        )
     dev = torch.device(device)
     canon = canonicalize_objective(cfg.objective)
-    _, struct_mode, _ = _resolve_mode_3d(cfg.mode_3d)
     eff_adamw_lr, eff_muon_lr = _resolve_prequential_lrs(cfg)
     stream, res_sets, donor_stream, donor_res_list = _split_stream_and_reserved(
         corpus, cfg, reserved_corpus=reserved_corpus
@@ -733,9 +873,16 @@ def run_block_step_ladder(
     if f_holdout_corpus is not None:
         raw_f = [f_holdout_corpus] if isinstance(f_holdout_corpus, ClosedLoopCorpus) else list(f_holdout_corpus)
         f_sets: list[ClosedLoopCorpus] | None = [
-            f.ensure_struct_3di(allow_synthetic_ca_quantization=bool(cfg.allow_synthetic_ca_quantization))
-            if struct_mode == "discrete_3di"
-            else f
+            f.as_struct_3di_target(
+                condition_on_seq=cond_seq,
+                allow_synthetic_ca_quantization=bool(cfg.allow_synthetic_ca_quantization),
+            )
+            if t_mode == "struct_3di"
+            else (
+                f.ensure_struct_3di(allow_synthetic_ca_quantization=bool(cfg.allow_synthetic_ca_quantization))
+                if struct_mode == "discrete_3di"
+                else f
+            )
             for f in raw_f
         ]
     else:
@@ -973,6 +1120,9 @@ def run_block_step_ladder(
     out: dict[str, Any] = {
         "estimator": "block_step_ladder",
         "objective": canon,
+        "target_mode": t_mode,
+        "condition_mode": c_mode,
+        "deranged_mode": d_mode,
         "mode_3d": cfg.mode_3d,
         "struct_mode": struct_mode,
         "n_layers": int(cfg.n_layers),
@@ -982,6 +1132,7 @@ def run_block_step_ladder(
         "n_holdout_sets": n_res_sets,
         "external_reserved": reserved_corpus is not None,
         "H_0": H_0,
+        "H_0_empirical": compute_empirical_unigram_entropy_bits(stream.tokens_flat, vocab_size=VOCAB_AA),
         "L_D": l_d,
         "L_D_raw": l_d_raw,
         "L_D_cal": l_d_cal,
@@ -1079,9 +1230,27 @@ def run_disjoint_mask_7pass(
     device: torch.device | str = "cuda:0",
 ) -> dict[str, Any]:
     """Table 5.3 disjoint_mask_7pass estimator on one continuous warm-started trajectory."""
+    t_mode, c_mode, struct_mode, is_deranged, cond_seq, d_mode = _resolve_target_and_condition(cfg)
+    if t_mode == "joint_seq_3di":
+        return run_joint_seq_3di_prequential(
+            corpus,
+            cfg,
+            estimator="disjoint_mask_7pass",
+            reserved_corpus=reserved_corpus,
+            f_holdout_corpus=f_holdout_corpus,
+            device=device,
+        )
+    if t_mode in ("burial", "ca_dist_profile"):
+        return run_subordinate_prequential(
+            corpus,
+            cfg,
+            estimator="disjoint_mask_7pass",
+            reserved_corpus=reserved_corpus,
+            f_holdout_corpus=f_holdout_corpus,
+            device=device,
+        )
     dev = torch.device(device)
     canon = canonicalize_objective(cfg.objective)
-    _, struct_mode, is_deranged = _resolve_mode_3d(cfg.mode_3d)
     eff_adamw_lr, eff_muon_lr = _resolve_prequential_lrs(cfg)
     stream, res_sets, donor_stream, donor_res_list = _split_stream_and_reserved(
         corpus, cfg, reserved_corpus=reserved_corpus
@@ -1089,9 +1258,16 @@ def run_disjoint_mask_7pass(
     if f_holdout_corpus is not None:
         raw_f = [f_holdout_corpus] if isinstance(f_holdout_corpus, ClosedLoopCorpus) else list(f_holdout_corpus)
         f_sets: list[ClosedLoopCorpus] | None = [
-            f.ensure_struct_3di(allow_synthetic_ca_quantization=bool(cfg.allow_synthetic_ca_quantization))
-            if struct_mode == "discrete_3di"
-            else f
+            f.as_struct_3di_target(
+                condition_on_seq=cond_seq,
+                allow_synthetic_ca_quantization=bool(cfg.allow_synthetic_ca_quantization),
+            )
+            if t_mode == "struct_3di"
+            else (
+                f.ensure_struct_3di(allow_synthetic_ca_quantization=bool(cfg.allow_synthetic_ca_quantization))
+                if struct_mode == "discrete_3di"
+                else f
+            )
             for f in raw_f
         ]
     else:
@@ -1344,6 +1520,9 @@ def run_disjoint_mask_7pass(
     out: dict[str, Any] = {
         "estimator": "disjoint_mask_7pass",
         "objective": canon,
+        "target_mode": t_mode,
+        "condition_mode": c_mode,
+        "deranged_mode": d_mode,
         "mode_3d": cfg.mode_3d,
         "struct_mode": struct_mode,
         "n_layers": int(cfg.n_layers),
@@ -1353,6 +1532,7 @@ def run_disjoint_mask_7pass(
         "n_holdout_sets": len(res_sets),
         "external_reserved": reserved_corpus is not None,
         "H_0": H_0,
+        "H_0_empirical": compute_empirical_unigram_entropy_bits(stream.tokens_flat, vocab_size=VOCAB_AA),
         "L_D": l_d,
         "L_D_raw": float(ev_final_raw["loss_bits_per_res"]),
         "L_D_per_set": l_d_per_set,
@@ -1443,9 +1623,25 @@ def run_single_pass_online(
     device: torch.device | str = "cuda:0",
 ) -> dict[str, Any]:
     """Table 5.3 single_pass_online lower-bound estimator (E <= 1 pre-update step losses)."""
+    t_mode, c_mode, struct_mode, is_deranged, _, d_mode = _resolve_target_and_condition(cfg)
+    if t_mode == "joint_seq_3di":
+        return run_joint_seq_3di_prequential(
+            corpus,
+            cfg,
+            estimator="single_pass_online",
+            reserved_corpus=reserved_corpus,
+            device=device,
+        )
+    if t_mode in ("burial", "ca_dist_profile"):
+        return run_subordinate_prequential(
+            corpus,
+            cfg,
+            estimator="single_pass_online",
+            reserved_corpus=reserved_corpus,
+            device=device,
+        )
     dev = torch.device(device)
     canon = canonicalize_objective(cfg.objective)
-    _, struct_mode, _ = _resolve_mode_3d(cfg.mode_3d)
     eff_adamw_lr, eff_muon_lr = _resolve_prequential_lrs(cfg)
     stream, res_sets, donor_stream, donor_res_list = _split_stream_and_reserved(
         corpus, cfg, reserved_corpus=reserved_corpus
@@ -1494,6 +1690,7 @@ def run_single_pass_online(
             for c_i, c_idx in enumerate(mb_chunks):
                 is_last = c_i == (len(mb_chunks) - 1)
                 toks, lens, ca, cm, s3di = stream.collate_batch_with_3di(c_idx, device=dev, donor_indices_3d=donor_stream)
+                cseq = stream.collate_cond_seq(c_idx, device=dev)
                 gen.manual_seed(cfg.seed + 2027 * (s_idx + 1) + 17 * rank + c_i)
                 batch = prepare_closed_loop_batch(toks, lens, canon, ca_coords=ca, coord_mask=cm, struct_3di=s3di, generator=gen)
                 w = micro_batch_loss_weight(batch, total_b_denom, world)
@@ -1506,6 +1703,7 @@ def run_single_pass_online(
                             ca_coords=batch.ca_coords,
                             coord_mask=batch.coord_mask,
                             struct_3di=batch.struct_3di,
+                            cond_seq_ids=cseq,
                         )
                         loss_nats = compute_closed_loop_loss(logits, batch)
                     (loss_nats * w).backward()
@@ -1513,6 +1711,7 @@ def run_single_pass_online(
                 local_denom += c_denom
         else:
             toks, lens, ca, cm, s3di = stream.collate_batch_with_3di(b_indices[:1], device=dev, donor_indices_3d=donor_stream)
+            cseq = stream.collate_cond_seq(b_indices[:1], device=dev)
             batch = prepare_closed_loop_batch(toks, lens, canon, ca_coords=ca, coord_mask=cm, struct_3di=s3di)
             with ac_ctx:
                 logits = wrapped(
@@ -1521,6 +1720,7 @@ def run_single_pass_online(
                     ca_coords=batch.ca_coords,
                     coord_mask=batch.coord_mask,
                     struct_3di=batch.struct_3di,
+                    cond_seq_ids=cseq,
                 )
                 loss_nats = compute_closed_loop_loss(logits, batch) * 0.0
             loss_nats.backward()
@@ -1559,6 +1759,9 @@ def run_single_pass_online(
     return {
         "estimator": "single_pass_online",
         "objective": canon,
+        "target_mode": t_mode,
+        "condition_mode": c_mode,
+        "deranged_mode": d_mode,
         "mode_3d": cfg.mode_3d,
         "struct_mode": struct_mode,
         "n_layers": int(cfg.n_layers),
@@ -1566,6 +1769,7 @@ def run_single_pass_online(
         "n_holdout_sets": len(res_sets),
         "external_reserved": reserved_corpus is not None,
         "H_0": H_0,
+        "H_0_empirical": compute_empirical_unigram_entropy_bits(stream.tokens_flat, vocab_size=VOCAB_AA),
         "L_D": l_d,
         "L_D_per_set": l_d_per_set,
         "L_D_se_3set": float(ev_end["loss_bits_per_res_se_3set"]),
@@ -1573,4 +1777,644 @@ def run_single_pass_online(
         "K_reuse_per_set": k_per_set,
         "K_reuse_se_3set": k_se_3set,
         "K_reuse_bits_per_res": k_lb / float(max(1, d_total)),
+    }
+
+
+@torch.no_grad()
+def _eval_joint_seq_3di_sets(
+    model: nn.Module,
+    corpora: Sequence[ClosedLoopCorpus],
+    *,
+    objective: str,
+    batch_size: int,
+    precision: str,
+    eval_seed: int,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Evaluate dual-head (S, X_3di) per-residue cross-entropy in bits via 7-pass disjoint masking or AR."""
+    import torch.nn.functional as F
+
+    raw_model = model.module if hasattr(model, "module") else model
+    was_training = raw_model.training
+    raw_model.eval()
+    canon = canonicalize_objective(objective)
+    ac_ctx = _autocast_ctx(device, precision)
+    seq_losses: list[float] = []
+    s3di_losses: list[float] = []
+    tot_losses: list[float] = []
+    try:
+        for s_idx, corp in enumerate(corpora):
+            order_idx = np.argsort(corp.lengths, kind="mergesort")
+            seq_bits_sum = 0.0
+            seq_cnt_sum = 0.0
+            s3di_bits_sum = 0.0
+            s3di_cnt_sum = 0.0
+            for start in range(0, corp.n_sequences, batch_size):
+                idx_arr = order_idx[start : start + batch_size]
+                toks, lens, _, _, s3di = corp.collate_batch_with_3di(idx_arr, device=device)
+                assert s3di is not None
+                bsz, max_len = toks.shape
+                pos = torch.arange(max_len, device=device, dtype=torch.long).unsqueeze(0)
+                valid = pos < lens.unsqueeze(1)
+                valid_s = valid & (toks < VOCAB_AA)
+                valid_x = valid & (s3di < VOCAB_AA)
+                if canon == "ar":
+                    b_s = prepare_closed_loop_batch(toks, lens, "ar")
+                    b_x = prepare_closed_loop_batch(s3di, lens, "ar")
+                    with ac_ctx:
+                        lg_s, lg_x = raw_model.forward_joint(b_s.input_ids, b_x.input_ids, valid)
+                    ce_s = F.cross_entropy(
+                        lg_s.transpose(1, 2),
+                        torch.where(b_s.loss_mask, b_s.targets, torch.zeros_like(b_s.targets)),
+                        reduction="none",
+                    ) / LN2
+                    ce_x = F.cross_entropy(
+                        lg_x.transpose(1, 2),
+                        torch.where(b_x.loss_mask, b_x.targets, torch.zeros_like(b_x.targets)),
+                        reduction="none",
+                    ) / LN2
+                    seq_bits_sum += float(torch.where(b_s.loss_mask, ce_s, torch.zeros_like(ce_s)).sum().item())
+                    seq_cnt_sum += float(b_s.loss_mask.sum().item())
+                    s3di_bits_sum += float(torch.where(b_x.loss_mask, ce_x, torch.zeros_like(ce_x)).sum().item())
+                    s3di_cnt_sum += float(b_x.loss_mask.sum().item())
+                else:
+                    groups_np = compute_disjoint_mask_groups(
+                        idx_arr, corp.lengths[idx_arr], max_len, n_groups=DISJOINT_PASSES, seed=eval_seed + 10007 * s_idx
+                    )
+                    groups_t = torch.from_numpy(groups_np).to(device=device, dtype=torch.long)
+                    base_s = torch.where(valid_s, toks, torch.where(valid, SPECIAL_TOKEN_ID, PAD_TOKEN_ID))
+                    base_x = torch.where(valid_x, s3di, torch.where(valid, SPECIAL_TOKEN_ID, PAD_TOKEN_ID))
+                    for g in range(DISJOINT_PASSES):
+                        ms = (groups_t == g) & valid_s
+                        mx = (groups_t == g) & valid_x
+                        if not (bool(ms.any()) or bool(mx.any())):
+                            continue
+                        inp_s = torch.where(ms, SPECIAL_TOKEN_ID, base_s)
+                        inp_x = torch.where(mx, SPECIAL_TOKEN_ID, base_x)
+                        with ac_ctx:
+                            lg_s, lg_x = raw_model.forward_joint(inp_s, inp_x, valid)
+                        ce_s = F.cross_entropy(
+                            lg_s.transpose(1, 2),
+                            torch.where(ms, toks, torch.zeros_like(toks)),
+                            reduction="none",
+                        ) / LN2
+                        ce_x = F.cross_entropy(
+                            lg_x.transpose(1, 2),
+                            torch.where(mx, s3di, torch.zeros_like(s3di)),
+                            reduction="none",
+                        ) / LN2
+                        seq_bits_sum += float(torch.where(ms, ce_s, torch.zeros_like(ce_s)).sum().item())
+                        seq_cnt_sum += float(ms.sum().item())
+                        s3di_bits_sum += float(torch.where(mx, ce_x, torch.zeros_like(ce_x)).sum().item())
+                        s3di_cnt_sum += float(mx.sum().item())
+            ls = seq_bits_sum / max(1.0, seq_cnt_sum)
+            lx = s3di_bits_sum / max(1.0, s3di_cnt_sum)
+            seq_losses.append(ls)
+            s3di_losses.append(lx)
+            tot_losses.append(ls + lx)
+    finally:
+        if was_training:
+            raw_model.train()
+    mean_s, se_s = _mean_and_se(seq_losses)
+    mean_x, se_x = _mean_and_se(s3di_losses)
+    mean_t, se_t = _mean_and_se(tot_losses)
+    return {
+        "L_seq": mean_s,
+        "L_seq_per_set": seq_losses,
+        "L_seq_se_3set": se_s,
+        "L_struct_3di": mean_x,
+        "L_struct_3di_per_set": s3di_losses,
+        "L_struct_3di_se_3set": se_x,
+        "L_total": mean_t,
+        "L_total_per_set": tot_losses,
+        "L_total_se_3set": se_t,
+    }
+
+
+def run_joint_seq_3di_prequential(
+    corpus: ClosedLoopCorpus,
+    cfg: PrequentialConfig,
+    *,
+    estimator: str = "disjoint_mask_7pass",
+    reserved_corpus: ClosedLoopCorpus | Sequence[ClosedLoopCorpus] | None = None,
+    f_holdout_corpus: ClosedLoopCorpus | Sequence[ClosedLoopCorpus] | None = None,
+    device: torch.device | str = "cuda:0",
+) -> dict[str, Any]:
+    """Dual-head joint (S, X_3di) prequential demand estimator measuring K(S, X) = K_seq + K_3di."""
+    dev = torch.device(device)
+    canon = canonicalize_objective(cfg.objective)
+    eff_adamw_lr, eff_muon_lr = _resolve_prequential_lrs(cfg)
+    stream, res_sets, _, _ = _split_stream_and_reserved(corpus, cfg, reserved_corpus=reserved_corpus)
+    d_total = int(stream.total_tokens)
+    base_batch_tokens = _resolve_batch_tokens(d_total, cfg.batch_tokens)
+    edges = _build_geometric_chunk_edges(
+        stream.lengths, n_chunks=int(cfg.n_chunks), min_first_tokens=int(cfg.min_first_chunk_tokens)
+    )
+    chunks = [np.arange(int(edges[k]), int(edges[k + 1]), dtype=np.int64) for k in range(edges.size - 1)]
+
+    raw_model, wrapped = _make_probe_model(cfg, dev, dual_head_3di=True)
+    opt = build_closed_loop_optimizer(
+        wrapped,
+        optimizer_name=cfg.optimizer,
+        peak_lr=eff_adamw_lr,
+        muon_lr=eff_muon_lr,
+        weight_decay=cfg.weight_decay,
+        device=dev,
+    )
+    ac_ctx = _autocast_ctx(dev, cfg.precision)
+    eff_ev_bs = min(int(cfg.eval_batch_size), default_micro_batch_seqs(cfg.n_layers))
+    mb = max(1, min(int(cfg.micro_batch_seqs), default_micro_batch_seqs(cfg.n_layers)))
+    gen = torch.Generator(device=dev)
+
+    chunk_spans: list[float] = []
+    l_seq_ck: list[float] = []
+    l_3di_ck: list[float] = []
+    chunk_records: list[dict[str, Any]] = []
+    cum_tokens = 0
+    step_cursor = 0
+
+    for k, c_idx in enumerate(chunks):
+        c_sub = stream.subset(c_idx)
+        ev_c = _eval_joint_seq_3di_sets(
+            raw_model, [c_sub], objective=canon, batch_size=eff_ev_bs, precision=cfg.precision, eval_seed=cfg.seed + 900 + k, device=dev
+        )
+        c_toks = int(c_sub.total_tokens)
+        u_left = cum_tokens
+        cum_tokens += c_toks
+        chunk_spans.append(float(c_toks))
+        l_seq_ck.append(float(ev_c["L_seq"]))
+        l_3di_ck.append(float(ev_c["L_struct_3di"]))
+
+        prefix_idx = np.arange(0, int(edges[k + 1]), dtype=np.int64)
+        eff_batch = min(base_batch_tokens, max(256, cum_tokens // 4 if cum_tokens >= 1024 else cum_tokens))
+        is_final = k == (len(chunks) - 1)
+        if estimator == "single_pass_online":
+            target_steps = max(1, int(math.ceil(float(c_toks) / float(max(1, eff_batch)))))
+            train_idx = c_idx
+        else:
+            target_steps, _, _ = _compute_chunk_step_budget(
+                cum_tokens, c_toks, eff_batch, is_final_chunk=is_final, cfg=cfg
+            )
+            train_idx = prefix_idx
+
+        sub_lens = stream.lengths[train_idx]
+        wrapped.train()
+        b_cursor = 0
+        epoch_idx = 0
+        batches_ep: list[np.ndarray] = []
+        warmup_st = min(20, max(2, target_steps // 5))
+        for st in range(1, target_steps + 1):
+            if b_cursor >= len(batches_ep):
+                loc_b = build_token_budgeted_batches(sub_lens, target_tokens=eff_batch, seed=cfg.seed + 101 + step_cursor, epoch=epoch_idx)
+                batches_ep = [train_idx[b] for b in loc_b]
+                epoch_idx += 1
+                b_cursor = 0
+            step_idx = batches_ep[b_cursor]
+            b_cursor += 1
+            cur_step = step_cursor + st
+            lr_scale = min(1.0, float(cur_step) / float(max(1, warmup_st)))
+            set_optimizer_lr(opt, eff_adamw_lr * lr_scale, peak_lr=eff_adamw_lr)
+            for g in opt.param_groups:
+                if g.get("use_muon", False):
+                    g["lr"] = eff_muon_lr * lr_scale
+            opt.zero_grad(set_to_none=True)
+            mb_chunks = [step_idx[s : s + mb] for s in range(0, step_idx.size, mb)]
+            for c_i, mb_i in enumerate(mb_chunks):
+                toks, lens, _, _, s3di = stream.collate_batch_with_3di(mb_i, device=dev)
+                assert s3di is not None
+                gen.manual_seed(cfg.seed + 1009 * cur_step + c_i)
+                b_s = prepare_closed_loop_batch(toks, lens, canon, generator=gen)
+                b_x = prepare_closed_loop_batch(s3di, lens, canon, generator=gen)
+                w = float(mb_i.size) / float(max(1, step_idx.size))
+                with ac_ctx:
+                    lg_s, lg_x = raw_model.forward_joint(b_s.input_ids, b_x.input_ids, b_s.attention_mask)
+                    loss = (compute_closed_loop_loss(lg_s, b_s) + compute_closed_loop_loss(lg_x, b_x)) * w
+                loss.backward()
+            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+            opt.step()
+        step_cursor += target_steps
+        chunk_records.append(
+            {
+                "chunk_index": k,
+                "u_start_tokens": u_left,
+                "chunk_tokens": c_toks,
+                "cumulative_tokens": cum_tokens,
+                "replay_steps": target_steps,
+                "L_seq_chunk": float(ev_c["L_seq"]),
+                "L_struct_3di_chunk": float(ev_c["L_struct_3di"]),
+                "L_total_chunk": float(ev_c["L_total"]),
+            }
+        )
+
+    ev_end = _eval_joint_seq_3di_sets(
+        raw_model, res_sets, objective=canon, batch_size=eff_ev_bs, precision=cfg.precision, eval_seed=cfg.seed + 777, device=dev
+    )
+    spans = np.asarray(chunk_spans, dtype=np.float64)
+    ls_arr = np.asarray(l_seq_ck, dtype=np.float64)
+    lx_arr = np.asarray(l_3di_ck, dtype=np.float64)
+    k_seq_per = [float(np.sum(spans * np.maximum(0.0, ls_arr - float(ld)))) for ld in ev_end["L_seq_per_set"]]
+    k_3di_per = [float(np.sum(spans * np.maximum(0.0, lx_arr - float(ld)))) for ld in ev_end["L_struct_3di_per_set"]]
+    k_tot_per = [ks + kx for ks, kx in zip(k_seq_per, k_3di_per)]
+    k_seq_m, k_seq_se = _mean_and_se(k_seq_per)
+    k_3di_m, k_3di_se = _mean_and_se(k_3di_per)
+    k_tot_m, k_tot_se = _mean_and_se(k_tot_per)
+
+    out: dict[str, Any] = {
+        "estimator": estimator,
+        "objective": canon,
+        "target_mode": "joint_seq_3di",
+        "condition_mode": "none",
+        "deranged_mode": cfg.deranged_mode,
+        "mode_3d": cfg.mode_3d,
+        "struct_mode": "none",
+        "n_layers": int(cfg.n_layers),
+        "D_tokens": int(cum_tokens),
+        "n_stream_sequences": int(stream.n_sequences),
+        "n_reserved_sequences": int(sum(r.n_sequences for r in res_sets)),
+        "n_holdout_sets": len(res_sets),
+        "H_0": 2.0 * H_0,
+        "H_0_seq": H_0,
+        "H_0_struct_3di": H_0,
+        "H_0_struct_3di_empirical": compute_empirical_unigram_entropy_bits(
+            stream.struct_3di_flat if stream.struct_3di_flat is not None else np.zeros(0, dtype=np.uint8),
+            vocab_size=VOCAB_AA,
+        ),
+        "L_D": float(ev_end["L_total"]),
+        "L_D_seq": float(ev_end["L_seq"]),
+        "L_D_struct_3di": float(ev_end["L_struct_3di"]),
+        "L_D_per_set": ev_end["L_total_per_set"],
+        "L_D_se_3set": float(ev_end["L_total_se_3set"]),
+        "K_reuse": float(k_tot_m),
+        "K_reuse_per_set": k_tot_per,
+        "K_reuse_se_3set": float(k_tot_se),
+        "K_reuse_seq": float(k_seq_m),
+        "K_reuse_seq_per_set": k_seq_per,
+        "K_reuse_seq_se_3set": float(k_seq_se),
+        "K_reuse_struct_3di": float(k_3di_m),
+        "K_reuse_struct_3di_per_set": k_3di_per,
+        "K_reuse_struct_3di_se_3set": float(k_3di_se),
+        "K_reuse_bits_per_res": float(k_tot_m) / float(max(1, cum_tokens)),
+        "chunks": chunk_records,
+    }
+    if f_holdout_corpus is not None:
+        raw_f = [f_holdout_corpus] if isinstance(f_holdout_corpus, ClosedLoopCorpus) else list(f_holdout_corpus)
+        f_sets = [f.ensure_struct_3di(allow_synthetic_ca_quantization=bool(cfg.allow_synthetic_ca_quantization)) for f in raw_f]
+        ev_f = _eval_joint_seq_3di_sets(
+            raw_model, f_sets, objective=canon, batch_size=eff_ev_bs, precision=cfg.precision, eval_seed=cfg.seed + 888, device=dev
+        )
+        out["L_F"] = float(ev_f["L_total"])
+        out["L_F_seq"] = float(ev_f["L_seq"])
+        out["L_F_struct_3di"] = float(ev_f["L_struct_3di"])
+    return out
+
+
+def _collate_subordinate_targets(
+    corpus: ClosedLoopCorpus,
+    vals_flat: np.ndarray,
+    valid_flat: np.ndarray,
+    indices: np.ndarray,
+    *,
+    device: torch.device,
+    pad_to_multiple: int = 8,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Collate sequence tokens, lengths, continuous targets [B, S], and valid mask [B, S]."""
+    tok_t, len_t, _, _ = corpus.collate_batch(indices, device=device, pad_to_multiple=pad_to_multiple)
+    bsz, padded = tok_t.shape
+    v_buf = np.zeros((bsz, padded), dtype=np.float32)
+    m_buf = np.zeros((bsz, padded), dtype=np.bool_)
+    for row_i, seq_i in enumerate(indices.tolist()):
+        s, e = int(corpus.offsets[seq_i]), int(corpus.offsets[seq_i + 1])
+        v_buf[row_i, : e - s] = vals_flat[s:e]
+        m_buf[row_i, : e - s] = valid_flat[s:e]
+    return (
+        tok_t,
+        len_t,
+        torch.from_numpy(v_buf).to(device=device),
+        torch.from_numpy(m_buf).to(device=device),
+    )
+
+
+def run_subordinate_prequential(
+    corpus: ClosedLoopCorpus,
+    cfg: PrequentialConfig,
+    *,
+    estimator: str = "disjoint_mask_7pass",
+    reserved_corpus: ClosedLoopCorpus | Sequence[ClosedLoopCorpus] | None = None,
+    f_holdout_corpus: ClosedLoopCorpus | Sequence[ClosedLoopCorpus] | None = None,
+    device: torch.device | str = "cuda:0",
+) -> dict[str, Any]:
+    """Subordinate target prequential estimator (burial / ca_dist_profile) reporting Method A (discrete 2*eps) & Method B (Gaussian NLL)."""
+    import torch.nn.functional as F
+
+    t_mode, c_mode, _, _, cond_seq, d_mode = _resolve_target_and_condition(cfg)
+    dev = torch.device(device)
+    canon = canonicalize_objective(cfg.objective)
+    eff_adamw_lr, eff_muon_lr = _resolve_prequential_lrs(cfg)
+    stream, res_sets, _, _ = _split_stream_and_reserved(corpus, cfg, reserved_corpus=reserved_corpus)
+    eps_list = tuple(float(e) for e in cfg.tolerance_eps)
+    if not eps_list:
+        eps_list = (0.15,)
+
+    stream_vals, stream_valid = extract_corpus_subordinate_targets(stream, t_mode)
+    res_targets = [extract_corpus_subordinate_targets(r, t_mode) for r in res_sets]
+    valid_vals = stream_vals[stream_valid]
+    sigma0_sq = float(np.var(valid_vals)) if valid_vals.size > 1 else 0.05
+
+    d_total = int(stream.total_tokens)
+    base_batch_tokens = _resolve_batch_tokens(d_total, cfg.batch_tokens)
+    edges = _build_geometric_chunk_edges(
+        stream.lengths, n_chunks=int(cfg.n_chunks), min_first_tokens=int(cfg.min_first_chunk_tokens)
+    )
+    chunks = [np.arange(int(edges[k]), int(edges[k + 1]), dtype=np.int64) for k in range(edges.size - 1)]
+    ac_ctx = _autocast_ctx(dev, cfg.precision)
+    eff_ev_bs = min(int(cfg.eval_batch_size), default_micro_batch_seqs(cfg.n_layers))
+    mb = max(1, min(int(cfg.micro_batch_seqs), default_micro_batch_seqs(cfg.n_layers)))
+
+    # --- Method B: Single continuous regressor -> MSE(u) -> analytical L_eps(u) across all eps ---
+    raw_b, wrapped_b = _make_probe_model(cfg, dev, continuous_out_dim=1, cond_seq_override=cond_seq)
+    opt_b = build_closed_loop_optimizer(
+        wrapped_b,
+        optimizer_name=cfg.optimizer,
+        peak_lr=eff_adamw_lr,
+        muon_lr=eff_muon_lr,
+        weight_decay=cfg.weight_decay,
+        device=dev,
+    )
+
+    @torch.no_grad()
+    def _eval_mse(model_m: ProportionalTransformer, corp: ClosedLoopCorpus, v_f: np.ndarray, m_f: np.ndarray) -> float:
+        was_t = model_m.training
+        model_m.eval()
+        se_sum = 0.0
+        cnt_sum = 0.0
+        order_i = np.argsort(corp.lengths, kind="mergesort")
+        try:
+            for start in range(0, corp.n_sequences, eff_ev_bs):
+                idx_a = order_i[start : start + eff_ev_bs]
+                tok_t, len_t, tgt_t, msk_t = _collate_subordinate_targets(corp, v_f, m_f, idx_a, device=dev)
+                pos = torch.arange(tok_t.shape[1], device=dev).unsqueeze(0)
+                valid = pos < len_t.unsqueeze(1)
+                inp = torch.where(valid, SPECIAL_TOKEN_ID, PAD_TOKEN_ID)
+                cseq_in = tok_t if cond_seq else None
+                with ac_ctx:
+                    pred = model_m.forward_continuous(inp, valid, cond_seq_ids=cseq_in).squeeze(-1)
+                diff2 = (pred.float() - tgt_t.float()) ** 2
+                se_sum += float(torch.where(msk_t, diff2, torch.zeros_like(diff2)).sum().item())
+                cnt_sum += float(msk_t.sum().item())
+        finally:
+            if was_t:
+                model_m.train()
+        return se_sum / max(1.0, cnt_sum)
+
+    chunk_spans: list[float] = []
+    mse_chunks: list[float] = []
+    cum_tokens = 0
+    step_cursor = 0
+    for k, c_idx in enumerate(chunks):
+        c_sub = stream.subset(c_idx)
+        c_v, c_m = extract_corpus_subordinate_targets(c_sub, t_mode)
+        mse_chunks.append(_eval_mse(raw_b, c_sub, c_v, c_m))
+        c_toks = int(c_sub.total_tokens)
+        cum_tokens += c_toks
+        chunk_spans.append(float(c_toks))
+
+        train_idx = c_idx if estimator == "single_pass_online" else np.arange(0, int(edges[k + 1]), dtype=np.int64)
+        eff_batch = min(base_batch_tokens, max(256, cum_tokens // 4 if cum_tokens >= 1024 else cum_tokens))
+        is_final = k == (len(chunks) - 1)
+        if estimator == "single_pass_online":
+            target_steps = max(1, int(math.ceil(float(c_toks) / float(max(1, eff_batch)))))
+        else:
+            target_steps, _, _ = _compute_chunk_step_budget(
+                cum_tokens, c_toks, eff_batch, is_final_chunk=is_final, cfg=cfg
+            )
+            target_steps = min(target_steps, max(10, int(cfg.chunk_max_steps)))
+        sub_lens = stream.lengths[train_idx]
+        wrapped_b.train()
+        b_cursor = 0
+        ep_i = 0
+        batches_ep: list[np.ndarray] = []
+        warmup_st = min(20, max(2, target_steps // 5))
+        for st in range(1, target_steps + 1):
+            if b_cursor >= len(batches_ep):
+                loc_b = build_token_budgeted_batches(sub_lens, target_tokens=eff_batch, seed=cfg.seed + 101 + step_cursor, epoch=ep_i)
+                batches_ep = [train_idx[b] for b in loc_b]
+                ep_i += 1
+                b_cursor = 0
+            step_idx = batches_ep[b_cursor]
+            b_cursor += 1
+            cur_step = step_cursor + st
+            lr_scale = min(1.0, float(cur_step) / float(max(1, warmup_st)))
+            set_optimizer_lr(opt_b, eff_adamw_lr * lr_scale, peak_lr=eff_adamw_lr)
+            for g in opt_b.param_groups:
+                if g.get("use_muon", False):
+                    g["lr"] = eff_muon_lr * lr_scale
+            opt_b.zero_grad(set_to_none=True)
+            for mb_i in [step_idx[s : s + mb] for s in range(0, step_idx.size, mb)]:
+                tok_t, len_t, tgt_t, msk_t = _collate_subordinate_targets(stream, stream_vals, stream_valid, mb_i, device=dev)
+                pos = torch.arange(tok_t.shape[1], device=dev).unsqueeze(0)
+                valid = pos < len_t.unsqueeze(1)
+                inp = torch.where(valid, SPECIAL_TOKEN_ID, PAD_TOKEN_ID)
+                cseq_in = tok_t if cond_seq else None
+                w = float(mb_i.size) / float(max(1, step_idx.size))
+                with ac_ctx:
+                    pred = raw_b.forward_continuous(inp, valid, cond_seq_ids=cseq_in).squeeze(-1)
+                    diff2 = torch.where(msk_t, (pred.float() - tgt_t.float()) ** 2, torch.zeros_like(tgt_t))
+                    loss = (diff2.sum() / msk_t.float().sum().clamp(min=1.0)) * w
+                loss.backward()
+            torch.nn.utils.clip_grad_norm_(raw_b.parameters(), 1.0)
+            opt_b.step()
+        step_cursor += target_steps
+
+    mse_res_per_set = [_eval_mse(raw_b, r_c, r_v, r_m) for r_c, (r_v, r_m) in zip(res_sets, res_targets)]
+    mse_res_mean, mse_res_se = _mean_and_se(mse_res_per_set)
+    spans_arr = np.asarray(chunk_spans, dtype=np.float64)
+
+    method_b_by_eps: dict[str, Any] = {}
+    for eps in eps_list:
+        h0_b = gaussian_tolerance_h0_bits(sigma0_sq, eps, dim=1)
+        l_ck_b = np.asarray([gaussian_tolerance_nll_bits(m, eps, dim=1) for m in mse_chunks], dtype=np.float64)
+        l_res_per = [gaussian_tolerance_nll_bits(m, eps, dim=1) for m in mse_res_per_set]
+        k_per = [float(np.sum(spans_arr * np.maximum(0.0, l_ck_b - float(ld)))) for ld in l_res_per]
+        k_m, k_se = _mean_and_se(k_per)
+        ld_m, ld_se = _mean_and_se(l_res_per)
+        method_b_by_eps[f"{eps:g}"] = {
+            "eps": eps,
+            "H_0_eps": h0_b,
+            "L_D_eps": ld_m,
+            "L_D_eps_per_set": l_res_per,
+            "L_D_eps_se_3set": ld_se,
+            "K_reuse": k_m,
+            "K_reuse_per_set": k_per,
+            "K_reuse_se_3set": k_se,
+            "K_reuse_bits_per_res": k_m / float(max(1, cum_tokens)),
+            "mse_chunks": mse_chunks,
+            "mse_reserved_mean": mse_res_mean,
+            "mse_reserved_se_3set": mse_res_se,
+        }
+
+    # --- Method A: Exact discrete 2*eps-bin cross-entropy in bits for every eps ---
+    method_a_by_eps: dict[str, Any] = {}
+    for eps in eps_list:
+        s_bins, n_bins = discretize_continuous_target_2eps(stream_vals, eps, vmin=0.0, vmax=1.0)
+        r_bins_list = [discretize_continuous_target_2eps(rv, eps, vmin=0.0, vmax=1.0)[0] for rv, _ in res_targets]
+        h0_unif = math.log2(float(n_bins))
+        h0_emp = compute_empirical_unigram_entropy_bits(s_bins[stream_valid], vocab_size=n_bins)
+
+        raw_a, wrapped_a = _make_probe_model(cfg, dev, output_vocab_size=n_bins, cond_seq_override=cond_seq)
+        opt_a = build_closed_loop_optimizer(
+            wrapped_a,
+            optimizer_name=cfg.optimizer,
+            peak_lr=eff_adamw_lr,
+            muon_lr=eff_muon_lr,
+            weight_decay=cfg.weight_decay,
+            device=dev,
+        )
+
+        @torch.no_grad()
+        def _eval_disc_ce(model_m: ProportionalTransformer, corp: ClosedLoopCorpus, b_f: np.ndarray, m_f: np.ndarray) -> float:
+            was_t = model_m.training
+            model_m.eval()
+            bits_sum = 0.0
+            cnt_sum = 0.0
+            order_i = np.argsort(corp.lengths, kind="mergesort")
+            try:
+                for start in range(0, corp.n_sequences, eff_ev_bs):
+                    idx_a = order_i[start : start + eff_ev_bs]
+                    tok_t, len_t, _, _ = corp.collate_batch(idx_a, device=dev)
+                    bsz_l, padded_l = tok_t.shape
+                    b_buf = np.zeros((bsz_l, padded_l), dtype=np.int64)
+                    m_buf = np.zeros((bsz_l, padded_l), dtype=np.bool_)
+                    for r_i, s_i in enumerate(idx_a.tolist()):
+                        s0, e0 = int(corp.offsets[s_i]), int(corp.offsets[s_i + 1])
+                        b_buf[r_i, : e0 - s0] = b_f[s0:e0]
+                        m_buf[r_i, : e0 - s0] = m_f[s0:e0]
+                    tgt_b = torch.from_numpy(b_buf).to(device=dev)
+                    msk_b = torch.from_numpy(m_buf).to(device=dev)
+                    pos = torch.arange(padded_l, device=dev).unsqueeze(0)
+                    valid = pos < len_t.unsqueeze(1)
+                    inp = torch.where(valid, SPECIAL_TOKEN_ID, PAD_TOKEN_ID)
+                    cseq_in = tok_t if cond_seq else None
+                    with ac_ctx:
+                        logits = model_m(inp, valid, cond_seq_ids=cseq_in)
+                    ce = F.cross_entropy(logits.float().transpose(1, 2), tgt_b, reduction="none") / LN2
+                    bits_sum += float(torch.where(msk_b, ce, torch.zeros_like(ce)).sum().item())
+                    cnt_sum += float(msk_b.sum().item())
+            finally:
+                if was_t:
+                    model_m.train()
+            return bits_sum / max(1.0, cnt_sum)
+
+        l_disc_ck: list[float] = []
+        cum_a = 0
+        st_cur_a = 0
+        for k, c_idx in enumerate(chunks):
+            c_sub = stream.subset(c_idx)
+            c_v, c_m = extract_corpus_subordinate_targets(c_sub, t_mode)
+            c_b, _ = discretize_continuous_target_2eps(c_v, eps, vmin=0.0, vmax=1.0)
+            l_disc_ck.append(_eval_disc_ce(raw_a, c_sub, c_b, c_m))
+            c_toks = int(c_sub.total_tokens)
+            cum_a += c_toks
+            train_idx = c_idx if estimator == "single_pass_online" else np.arange(0, int(edges[k + 1]), dtype=np.int64)
+            eff_batch = min(base_batch_tokens, max(256, cum_a // 4 if cum_a >= 1024 else cum_a))
+            is_final = k == (len(chunks) - 1)
+            if estimator == "single_pass_online":
+                target_steps = max(1, int(math.ceil(float(c_toks) / float(max(1, eff_batch)))))
+            else:
+                target_steps, _, _ = _compute_chunk_step_budget(
+                    cum_a, c_toks, eff_batch, is_final_chunk=is_final, cfg=cfg
+                )
+                target_steps = min(target_steps, max(10, int(cfg.chunk_max_steps)))
+            sub_lens = stream.lengths[train_idx]
+            wrapped_a.train()
+            b_cur = 0
+            ep_a = 0
+            batches_ep: list[np.ndarray] = []
+            warmup_st = min(20, max(2, target_steps // 5))
+            for st in range(1, target_steps + 1):
+                if b_cur >= len(batches_ep):
+                    loc_b = build_token_budgeted_batches(sub_lens, target_tokens=eff_batch, seed=cfg.seed + 303 + st_cur_a, epoch=ep_a)
+                    batches_ep = [train_idx[b] for b in loc_b]
+                    ep_a += 1
+                    b_cur = 0
+                step_idx = batches_ep[b_cur]
+                b_cur += 1
+                cur_step = st_cur_a + st
+                lr_scale = min(1.0, float(cur_step) / float(max(1, warmup_st)))
+                set_optimizer_lr(opt_a, eff_adamw_lr * lr_scale, peak_lr=eff_adamw_lr)
+                for g in opt_a.param_groups:
+                    if g.get("use_muon", False):
+                        g["lr"] = eff_muon_lr * lr_scale
+                opt_a.zero_grad(set_to_none=True)
+                for mb_i in [step_idx[s : s + mb] for s in range(0, step_idx.size, mb)]:
+                    tok_t, len_t, _, _ = stream.collate_batch(mb_i, device=dev)
+                    bsz_l, padded_l = tok_t.shape
+                    b_buf = np.zeros((bsz_l, padded_l), dtype=np.int64)
+                    m_buf = np.zeros((bsz_l, padded_l), dtype=np.bool_)
+                    for r_i, s_i in enumerate(mb_i.tolist()):
+                        s0, e0 = int(stream.offsets[s_i]), int(stream.offsets[s_i + 1])
+                        b_buf[r_i, : e0 - s0] = s_bins[s0:e0]
+                        m_buf[r_i, : e0 - s0] = stream_valid[s0:e0]
+                    tgt_b = torch.from_numpy(b_buf).to(device=dev)
+                    msk_b = torch.from_numpy(m_buf).to(device=dev)
+                    pos = torch.arange(padded_l, device=dev).unsqueeze(0)
+                    valid = pos < len_t.unsqueeze(1)
+                    inp = torch.where(valid, SPECIAL_TOKEN_ID, PAD_TOKEN_ID)
+                    cseq_in = tok_t if cond_seq else None
+                    w = float(mb_i.size) / float(max(1, step_idx.size))
+                    with ac_ctx:
+                        logits = raw_a(inp, valid, cond_seq_ids=cseq_in)
+                        ce = F.cross_entropy(logits.float().transpose(1, 2), tgt_b, reduction="none")
+                        loss = (torch.where(msk_b, ce, torch.zeros_like(ce)).sum() / msk_b.float().sum().clamp(min=1.0)) * w
+                    loss.backward()
+                torch.nn.utils.clip_grad_norm_(raw_a.parameters(), 1.0)
+                opt_a.step()
+            st_cur_a += target_steps
+
+        ld_disc_per = [_eval_disc_ce(raw_a, r_c, r_b, r_m) for r_c, r_b, (_, r_m) in zip(res_sets, r_bins_list, res_targets)]
+        l_ck_arr = np.asarray(l_disc_ck, dtype=np.float64)
+        k_per_a = [float(np.sum(spans_arr * np.maximum(0.0, l_ck_arr - float(ld)))) for ld in ld_disc_per]
+        k_ma, k_sea = _mean_and_se(k_per_a)
+        ld_ma, ld_sea = _mean_and_se(ld_disc_per)
+        method_a_by_eps[f"{eps:g}"] = {
+            "eps": eps,
+            "n_bins": n_bins,
+            "H_0_uniform": h0_unif,
+            "H_0_empirical": h0_emp,
+            "L_D": ld_ma,
+            "L_D_per_set": ld_disc_per,
+            "L_D_se_3set": ld_sea,
+            "K_reuse": k_ma,
+            "K_reuse_per_set": k_per_a,
+            "K_reuse_se_3set": k_sea,
+            "K_reuse_bits_per_res": k_ma / float(max(1, cum_tokens)),
+            "L_chunks": l_disc_ck,
+        }
+
+    primary_key = f"{eps_list[0]:g}"
+    prim_b = method_b_by_eps[primary_key]
+    return {
+        "estimator": estimator,
+        "objective": canon,
+        "target_mode": t_mode,
+        "condition_mode": c_mode,
+        "deranged_mode": d_mode,
+        "mode_3d": cfg.mode_3d,
+        "struct_mode": "none",
+        "n_layers": int(cfg.n_layers),
+        "D_tokens": int(cum_tokens),
+        "n_stream_sequences": int(stream.n_sequences),
+        "n_reserved_sequences": int(sum(r.n_sequences for r in res_sets)),
+        "n_holdout_sets": len(res_sets),
+        "tolerance_eps_list": list(eps_list),
+        "prior_variance_sigma0_sq": sigma0_sq,
+        "H_0": float(prim_b["H_0_eps"]),
+        "L_D": float(prim_b["L_D_eps"]),
+        "L_D_per_set": prim_b["L_D_eps_per_set"],
+        "L_D_se_3set": float(prim_b["L_D_eps_se_3set"]),
+        "K_reuse": float(prim_b["K_reuse"]),
+        "K_reuse_per_set": prim_b["K_reuse_per_set"],
+        "K_reuse_se_3set": float(prim_b["K_reuse_se_3set"]),
+        "K_reuse_bits_per_res": float(prim_b["K_reuse_bits_per_res"]),
+        "method_a_discrete_by_eps": method_a_by_eps,
+        "method_b_gaussian_by_eps": method_b_by_eps,
     }

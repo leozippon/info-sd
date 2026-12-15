@@ -154,3 +154,67 @@ def test_true_demand_scales_monotonically_with_alpha_and_cli(tmp_path: Path) -> 
         k_clusters_by_tag[tag] = c32_32["K_cluster_true_bits"]
 
     assert k_clusters_by_tag["alpha_0p5"] < k_clusters_by_tag["alpha_0p7"] < k_clusters_by_tag["alpha_1"]
+
+
+def test_mlm15_bayes_entropy_leakage_audit_stat_baselines_and_paired_sx(tmp_path: Path) -> None:
+    """Verify exact MLM-15% Bayes entropy (< AR), zero-leakage auditor, stat baselines, and paired (S,X) Eq. (7)."""
+    from src.infosd.synthetic_pool import SyntheticPoolStore, build_and_freeze_synthetic_gt_100m
+    from src.infosd.synthetic_pool.true_demand import (
+        audit_synthetic_pool_zero_leakage,
+        compute_paired_sx_true_demand,
+        run_synthetic_statistical_prequential_baselines,
+    )
+
+    pool_dir = tmp_path / "syn_diag"
+    build_and_freeze_synthetic_gt_100m(
+        pool_dir,
+        ham_config=HamiltonianConfig(master_seed=4242, motif_sharing_alpha=0.7),
+        n_seen_families=64,
+        n_unseen_families=64,
+        seqs_per_seen_family=4,
+        seqs_per_unseen_family=2,
+        device="cpu",
+    )
+    store = SyntheticPoolStore(pool_dir)
+    ham, mm_params = store.load_hamiltonian_and_track_params()
+
+    # 1) Exact MLM-15% 7-pass conditional Bayes entropy strictly below AR Bayes entropy
+    solver = ExactBlockTreeSolver(ham, device="cpu")
+    eval_fids = np.arange(8, dtype=np.int64)
+    eval_seqs = solver.sample_equilibrium_sequences(eval_fids, seed=77, batch_size=8)
+    mlm_res = solver.compute_exact_mlm15_7pass_bayes_entropy(eval_seqs, eval_fids, eval_seed=7, batch_size=8)
+    assert mlm_res["L_H_mlm15_star"] < mlm_res["L_H_ar_star"]
+    assert mlm_res["L_F_mlm15_star"] < mlm_res["L_F_ar_star"]
+    assert mlm_res["mlm15_vs_ar_gap_H_bits_per_res"] > 0.0
+
+    # 2) Zero-leakage SHA-256 + Hamming distance auditor
+    leak = audit_synthetic_pool_zero_leakage(pool_dir, max_hamming_eval=64)
+    assert leak["zero_leakage_passed"] is True
+    assert leak["train_vs_unseen_homolog_exact_collisions"] == 0
+    assert leak["train_vs_unseen_fold_exact_collisions"] == 0
+
+    # 3) Statistical prequential baselines (known_graph_plugin vs unknown_graph_pairwise_plugin)
+    uh_views = store.get_holdout_sets("unseen_homolog", M_families=16)
+    uf_views = store.get_holdout_sets("unseen_fold", M_families=16)
+    stat = run_synthetic_statistical_prequential_baselines(
+        ham,
+        np.asarray(store.train_sequences, dtype=np.int64),
+        np.asarray(store.train_family_ids, dtype=np.int64),
+        np.asarray(uh_views[0].sequences, dtype=np.int64),
+        np.asarray(uf_views[0].sequences, dtype=np.int64),
+        m_clusters=16,
+        n_rungs=4,
+    )
+    assert stat["known_graph_plugin"]["K_reuse_bits"] > 0.0
+    assert stat["unknown_graph_pairwise_plugin"]["K_reuse_bits"] > 0.0
+    assert stat["unknown_graph_pairwise_plugin"]["L_H_D"] < 4.33
+
+    # 4) Paired (S, X) exact analytical Eq. (7) chain rule
+    sx = compute_paired_sx_true_demand(ham, mm_params, m_grid=(16,), n_grid=(4,), device="cpu", batch_size=8)
+    c16_4 = sx["paired_sx_grid"]["M16"]["n4"]
+    assert c16_4["K_reuse_S_true_bits"] > 0.0
+    assert c16_4["K_reuse_X_true_bits"] > 0.0
+    assert c16_4["K_reuse_S_given_X_true_bits"] <= c16_4["K_reuse_S_true_bits"] + 1e-6
+    assert c16_4["K_reuse_X_given_S_true_bits"] <= c16_4["K_reuse_X_true_bits"] + 1e-6
+    assert c16_4["chain_rule_abs_error_bits"] < 1e-6
+

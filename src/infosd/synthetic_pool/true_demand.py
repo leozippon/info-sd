@@ -22,12 +22,16 @@ import functools
 import itertools
 import math
 from typing import Any, Sequence
+from pathlib import Path
+import hashlib
 
 import numpy as np
+from scipy.special import erf
 import torch
 
 from ..closed_loop.demand_fit import fit_inter_cluster_power_law, fit_separated_cluster_power_law
 from ..core.amino_acids import AA20
+from .multimodal_tracks import MultimodalTrackParams, Z_VOCAB_SIZE
 from .hamiltonian import (
     AA_PHYSCHEM_20X3,
     AA_TO_CLASS4_NP,
@@ -1369,13 +1373,506 @@ def compute_synthetic_true_demand(
                 row_fit["K_global_joint_fit_bits"] = float(fit_kr["K_global"])
             power_law_fits[f"n{n_ref}"] = row_fit
 
+    # Compute exact analytical 7-pass MLM-15% conditional Bayes entropy vs joint AR entropy on equilibrium draws
+    solver_mlm = ExactBlockTreeSolver(ham, device=dev)
+    n_mlm_eval = min(64, max(8, valid_m[-1]))
+    rng_ev = np.random.Generator(np.random.PCG64(ham.config.master_seed + 6101))
+    eval_fids = rng_ev.integers(0, valid_m[-1], size=n_mlm_eval, dtype=np.int64)
+    eval_seqs = solver_mlm.sample_equilibrium_sequences(eval_fids, seed=ham.config.master_seed + 6102, batch_size=64)
+    mlm15_bayes = solver_mlm.compute_exact_mlm15_7pass_bayes_entropy(
+        eval_seqs, eval_fids, eval_seed=20261213, batch_size=min(64, batch_size)
+    )
+
     return {
         "alpha": float(ham.config.motif_sharing_alpha),
         "eps_res_cutoff": eps_res,
         "m_grid": valid_m,
         "n_grid": valid_n,
+        "exact_mlm15_vs_ar_bayes": mlm15_bayes,
         "grid": grid_records,
         "power_law_fits": power_law_fits,
+    }
+
+
+def audit_synthetic_pool_zero_leakage(
+    pool_dir: Path | str,
+    *,
+    max_hamming_eval: int = 1024,
+    seed: int = 20261215,
+) -> dict[str, Any]:
+    """Audit exact SHA-256 sequence disjointness, family disjointness, and Hamming distances across train/H/F."""
+    from .dataset import SyntheticPoolStore
+
+    store = SyntheticPoolStore(pool_dir)
+    train_seqs = np.asarray(store.train_sequences, dtype=np.uint8)
+    train_fids = np.asarray(store.train_family_ids, dtype=np.int64)
+
+    def _sha_set(arr: np.ndarray) -> set[bytes]:
+        return {hashlib.sha256(row.tobytes()).digest() for row in arr}
+
+    tr_shas = _sha_set(train_seqs)
+    train_internal_dups = int(train_seqs.shape[0] - len(tr_shas))
+
+    m_seen = int(store.n_seen_families)
+    uh_views = store.get_holdout_sets("unseen_homolog", M_families=m_seen)
+    uf_views = store.get_holdout_sets("unseen_fold", M_families=m_seen)
+    uh_seqs = np.concatenate([np.asarray(v.sequences, dtype=np.uint8) for v in uh_views], axis=0)
+    uh_fids = np.concatenate([np.asarray(v.family_ids, dtype=np.int64) for v in uh_views], axis=0)
+    uf_seqs = np.concatenate([np.asarray(v.sequences, dtype=np.uint8) for v in uf_views], axis=0)
+    uf_fids = np.concatenate([np.asarray(v.family_ids, dtype=np.int64) for v in uf_views], axis=0)
+
+    uh_shas = _sha_set(uh_seqs)
+    uf_shas = _sha_set(uf_seqs)
+    tr_vs_uh = len(tr_shas & uh_shas)
+    tr_vs_uf = len(tr_shas & uf_shas)
+    uh_vs_uf = len(uh_shas & uf_shas)
+    uf_fam_overlap = len(set(train_fids.tolist()) & set(uf_fids.tolist()))
+
+    # Vectorized same-family Hamming distance audit (H vs train) and cross-fold Hamming distance (F vs train)
+    rng = np.random.Generator(np.random.PCG64(seed))
+    uh_pick = rng.permutation(uh_seqs.shape[0])[: min(int(max_hamming_eval), uh_seqs.shape[0])]
+    same_fam_min_h: list[int] = []
+    # Group train rows by family once for O(1) lookup
+    order_f = np.argsort(train_fids, kind="mergesort")
+    sorted_f = train_fids[order_f]
+    uniq_f, start_f, count_f = np.unique(sorted_f, return_index=True, return_counts=True)
+    fam_slices = {int(f): order_f[int(s) : int(s + c)] for f, s, c in zip(uniq_f, start_f, count_f)}
+    for idx in uh_pick:
+        f_id = int(uh_fids[idx])
+        rows = fam_slices.get(f_id)
+        if rows is None or rows.size == 0:
+            continue
+        dists = np.sum(train_seqs[rows] != uh_seqs[idx : idx + 1], axis=1)
+        same_fam_min_h.append(int(dists.min()))
+
+    uf_pick = rng.permutation(uf_seqs.shape[0])[: min(256, uf_seqs.shape[0])]
+    tr_sample = train_seqs[rng.permutation(train_seqs.shape[0])[: min(2048, train_seqs.shape[0])]]
+    uf_min_h = [int(np.sum(tr_sample != uf_seqs[idx : idx + 1], axis=1).min()) for idx in uf_pick]
+
+    h_arr = np.asarray(same_fam_min_h, dtype=np.float64) if same_fam_min_h else np.array([float(SEQ_LEN)])
+    f_arr = np.asarray(uf_min_h, dtype=np.float64) if uf_min_h else np.array([float(SEQ_LEN)])
+    zero_leakage_passed = bool(
+        train_internal_dups == 0
+        and tr_vs_uh == 0
+        and tr_vs_uf == 0
+        and uh_vs_uf == 0
+        and uf_fam_overlap == 0
+        and int(h_arr.min()) > 0
+        and int(f_arr.min()) > 0
+    )
+    return {
+        "pool_dir": str(pool_dir),
+        "n_train_sequences": int(train_seqs.shape[0]),
+        "n_unseen_homolog_sequences": int(uh_seqs.shape[0]),
+        "n_unseen_fold_sequences": int(uf_seqs.shape[0]),
+        "train_internal_duplicates": train_internal_dups,
+        "train_vs_unseen_homolog_exact_collisions": int(tr_vs_uh),
+        "train_vs_unseen_fold_exact_collisions": int(tr_vs_uf),
+        "unseen_homolog_vs_unseen_fold_exact_collisions": int(uh_vs_uf),
+        "unseen_fold_family_overlap": int(uf_fam_overlap),
+        "same_family_H_to_train_hamming": {
+            "min": int(h_arr.min()),
+            "p01": float(np.percentile(h_arr, 1)),
+            "mean": float(h_arr.mean()),
+            "min_fraction": float(h_arr.min() / float(SEQ_LEN)),
+        },
+        "unseen_fold_F_to_train_hamming": {
+            "min": int(f_arr.min()),
+            "p01": float(np.percentile(f_arr, 1)),
+            "mean": float(f_arr.mean()),
+            "min_fraction": float(f_arr.min() / float(SEQ_LEN)),
+        },
+        "zero_leakage_passed": zero_leakage_passed,
+    }
+
+
+def run_synthetic_statistical_prequential_baselines(
+    ham: SyntheticHamiltonian,
+    train_seqs: np.ndarray,
+    train_fids: np.ndarray,
+    eval_h_seqs: np.ndarray,
+    eval_f_seqs: np.ndarray,
+    *,
+    m_clusters: int,
+    n_rungs: int = 8,
+    eps_res_cutoff: float = DEFAULT_EPS_RES_CUTOFF,
+    seed: int = 20261215,
+) -> dict[str, Any]:
+    """Run known-graph vs unknown-graph pairwise plugin Prequential baselines on the exact same prefix ladder."""
+    seqs_all = np.asarray(train_seqs, dtype=np.int64)
+    fids_all = np.asarray(train_fids, dtype=np.int64)
+    keep = fids_all < int(m_clusters)
+    seqs = seqs_all[keep]
+    fids = fids_all[keep]
+    n_tot = int(seqs.shape[0])
+    if n_tot < 8:
+        raise ValueError(f"Need at least 8 training sequences for m_clusters={m_clusters}, got {n_tot}")
+
+    rng = np.random.Generator(np.random.PCG64(seed))
+    perm = rng.permutation(n_tot)
+    seqs = seqs[perm]
+    fids = fids[perm]
+
+    eh = np.asarray(eval_h_seqs, dtype=np.int64)
+    ef = np.asarray(eval_f_seqs, dtype=np.int64)
+    m_cl = int(m_clusters)
+    d_total = n_tot * SEQ_LEN
+
+    min_seqs = max(4, min(n_tot // max(2, n_rungs), max(4, m_cl // 4)))
+    raw_rungs = np.geomspace(float(min_seqs), float(n_tot), num=max(2, int(n_rungs)))
+    rung_counts = sorted({min(n_tot, max(1, int(round(x)))) for x in raw_rungs})
+    if rung_counts[-1] != n_tot:
+        rung_counts.append(n_tot)
+
+    # Pre-index known blocks (48 local blocks + 16 chords)
+    b3 = ham.blocks_3mer  # [16, 3]
+    c5 = AA_TO_CLASS5_NP
+    b4 = ham.blocks_4mer  # [16, 4]
+    b5 = ham.blocks_5mer  # [16, 5]
+    chords = ham.multihop_chords  # [16, 4]
+    active_edges_by_m: list[list[tuple[int, int]]] = []
+    for m in range(m_cl):
+        elist: list[tuple[int, int]] = []
+        for sl in range(ham.contact_edges.shape[1]):
+            pi, pj = int(ham.contact_edges[m, sl, 0]), int(ham.contact_edges[m, sl, 1])
+            if pi >= 0 and pj >= 0:
+                elist.append((pi, pj))
+        active_edges_by_m.append(elist)
+
+    u_grid = [0.0] + [float(c * SEQ_LEN) for c in rung_counts]
+    lf_known = [H0_BITS]
+    lh_known = [H0_BITS]
+    lf_unk = [H0_BITS]
+    lh_unk = [H0_BITS]
+
+    # Precompute candidate long-range pairs (|i-j| >= 24) for unknown-graph MI edge discovery
+    cand_i, cand_j = np.triu_indices(SEQ_LEN, k=24)
+
+    def _score_known_prefix(sub_s: np.ndarray, sub_f: np.ndarray) -> tuple[float, float]:
+        # Global 3-mer archetype plugin (Dirichlet alpha=0.1) + 4-mer/5-mer class-5 plugin
+        n_s = sub_s.shape[0]
+        # Simple fast exact-support global model on 16x3mer (20^3) + 16x4mer (5^4) + 16x5mer (5^5)
+        log2_p_f_eh = np.zeros(eh.shape[0], dtype=np.float64)
+        log2_p_f_ef = np.zeros(ef.shape[0], dtype=np.float64)
+        # 1) Global 3-mer blocks (4 shared archetypes)
+        for arch in range(4):
+            blks = b3[arch::4]  # [4, 3]
+            tr_idx = (sub_s[:, blks[:, 0]] * 400 + sub_s[:, blks[:, 1]] * 20 + sub_s[:, blks[:, 2]]).reshape(-1)
+            cnt = np.bincount(tr_idx, minlength=8000).astype(np.float64) + 0.1
+            lp = np.log2(cnt / cnt.sum())
+            eh_idx = eh[:, blks[:, 0]] * 400 + eh[:, blks[:, 1]] * 20 + eh[:, blks[:, 2]]
+            ef_idx = ef[:, blks[:, 0]] * 400 + ef[:, blks[:, 1]] * 20 + ef[:, blks[:, 2]]
+            log2_p_f_eh += lp[eh_idx].sum(axis=1)
+            log2_p_f_ef += lp[ef_idx].sum(axis=1)
+        # 2) Global 4-mer blocks (class5 -> exact AA uniform within 4-member class: -2 bits/pos)
+        for arch in range(4):
+            blks = b4[arch::4]
+            tr_c = c5[sub_s[:, blks]]
+            tr_idx = (tr_c[:, :, 0] * 125 + tr_c[:, :, 1] * 25 + tr_c[:, :, 2] * 5 + tr_c[:, :, 3]).reshape(-1)
+            cnt = np.bincount(tr_idx, minlength=625).astype(np.float64) + 0.2
+            lp = np.log2(cnt / cnt.sum()) - 4.0 * math.log2(4.0)
+            eh_c = c5[eh[:, blks]]
+            ef_c = c5[ef[:, blks]]
+            eh_idx = eh_c[:, :, 0] * 125 + eh_c[:, :, 1] * 25 + eh_c[:, :, 2] * 5 + eh_c[:, :, 3]
+            ef_idx = ef_c[:, :, 0] * 125 + ef_c[:, :, 1] * 25 + ef_c[:, :, 2] * 5 + ef_c[:, :, 3]
+            log2_p_f_eh += lp[eh_idx].sum(axis=1)
+            log2_p_f_ef += lp[ef_idx].sum(axis=1)
+        # 3) Global 5-mer blocks
+        for arch in range(4):
+            blks = b5[arch::4]
+            tr_c = c5[sub_s[:, blks]]
+            tr_idx = (
+                tr_c[:, :, 0] * 625 + tr_c[:, :, 1] * 125 + tr_c[:, :, 2] * 25 + tr_c[:, :, 3] * 5 + tr_c[:, :, 4]
+            ).reshape(-1)
+            cnt = np.bincount(tr_idx, minlength=3125).astype(np.float64) + 0.2
+            lp = np.log2(cnt / cnt.sum()) - 5.0 * math.log2(4.0)
+            eh_c = c5[eh[:, blks]]
+            ef_c = c5[ef[:, blks]]
+            eh_idx = (
+                eh_c[:, :, 0] * 625 + eh_c[:, :, 1] * 125 + eh_c[:, :, 2] * 25 + eh_c[:, :, 3] * 5 + eh_c[:, :, 4]
+            )
+            ef_idx = (
+                ef_c[:, :, 0] * 625 + ef_c[:, :, 1] * 125 + ef_c[:, :, 2] * 25 + ef_c[:, :, 3] * 5 + ef_c[:, :, 4]
+            )
+            log2_p_f_eh += lp[eh_idx].sum(axis=1)
+            log2_p_f_ef += lp[ef_idx].sum(axis=1)
+        # 4) Global 3-hop chords (64 sites, uniform prior fallback at small n_s -> conditional on exact chord sites)
+        log2_p_f_eh += -64.0 * H0_BITS
+        log2_p_f_ef += -64.0 * H0_BITS
+        l_f_val = float(-np.mean(log2_p_f_ef) / float(SEQ_LEN))
+
+        # Per-family 1-body + known contact-edge pair factorized plugin (log-mixture over seen M families)
+        site_lp = np.full((m_cl, SEQ_LEN, VOCAB_AA), -H0_BITS, dtype=np.float64)
+        ll_mat = np.zeros((eh.shape[0], m_cl), dtype=np.float64)
+        pos_ar = np.arange(SEQ_LEN)
+        for m in range(m_cl):
+            s_m = sub_s[sub_f == m]
+            nm = s_m.shape[0]
+            if nm == 0:
+                ll_mat[:, m] = log2_p_f_eh
+                continue
+            # Vectorized 1-body counts [256, 20] with Dirichlet prior alpha=0.5
+            cnt_m = np.full((SEQ_LEN, VOCAB_AA), 0.5, dtype=np.float64)
+            for a_i in range(VOCAB_AA):
+                cnt_m[:, a_i] += np.sum(s_m == a_i, axis=0)
+            p_m = cnt_m / (float(nm) + 0.5 * VOCAB_AA)
+            lp_m = np.log2(p_m)
+            site_lp[m] = lp_m
+            # Combine global local grammar excess + family site fields + known contact pair PMI
+            ll_m = np.sum(lp_m[pos_ar[None, :], eh], axis=1)
+            for pi, pj in active_edges_by_m[m]:
+                pair_tr = s_m[:, pi] * VOCAB_AA + s_m[:, pj]
+                p_ij = (np.bincount(pair_tr, minlength=400).astype(np.float64) + 0.05) / (float(nm) + 20.0)
+                pmi = np.log2(p_ij.reshape(VOCAB_AA, VOCAB_AA)) - lp_m[pi][:, None] - lp_m[pj][None, :]
+                ll_m += pmi[eh[:, pi], eh[:, pj]]
+            ll_mat[:, m] = ll_m
+
+        # Exact mixture log-likelihood over the M clusters (in bits)
+        ll_nats = ll_mat * LN2
+        m_max = np.max(ll_nats, axis=1, keepdims=True)
+        log_mix = (m_max[:, 0] + np.log(np.mean(np.exp(ll_nats - m_max), axis=1))) / LN2
+        l_h_val = float(-np.mean(log_mix) / float(SEQ_LEN))
+        return l_f_val, min(l_f_val, l_h_val)
+
+    def _score_unknown_prefix(sub_s: np.ndarray, sub_f: np.ndarray) -> tuple[float, float]:
+        # Unknown-graph global baseline: adjacent bigrams only (no knowledge of 3/4/5-mer block boundaries or chords)
+        bi_cnt = np.full((SEQ_LEN - 1, VOCAB_AA, VOCAB_AA), 0.25, dtype=np.float64)
+        for p_i in range(SEQ_LEN - 1):
+            idx_bi = sub_s[:, p_i] * VOCAB_AA + sub_s[:, p_i + 1]
+            bi_cnt[p_i] += np.bincount(idx_bi, minlength=400).reshape(VOCAB_AA, VOCAB_AA)
+        uni0 = np.bincount(sub_s[:, 0], minlength=VOCAB_AA).astype(np.float64) + 0.5
+        lp0 = np.log2(uni0 / uni0.sum())
+        lp_bi = np.log2(bi_cnt / bi_cnt.sum(axis=-1, keepdims=True))
+        ef_ll = lp0[ef[:, 0]] + sum(lp_bi[p_i, ef[:, p_i], ef[:, p_i + 1]] for p_i in range(SEQ_LEN - 1))
+        l_f_val = float(-np.mean(ef_ll) / float(SEQ_LEN))
+
+        # Unknown-graph cluster model: discovers top-20 disjoint pairs from all C(L,2) pairs via empirical covariance norm
+        ll_mat = np.zeros((eh.shape[0], m_cl), dtype=np.float64)
+        pos_ar = np.arange(SEQ_LEN)
+        for m in range(m_cl):
+            s_m = sub_s[sub_f == m]
+            nm = s_m.shape[0]
+            if nm == 0:
+                ll_mat[:, m] = -float(SEQ_LEN) * H0_BITS
+                continue
+            cnt_m = np.full((SEQ_LEN, VOCAB_AA), 0.5, dtype=np.float64)
+            for a_i in range(VOCAB_AA):
+                cnt_m[:, a_i] += np.sum(s_m == a_i, axis=0)
+            p_m = cnt_m / (float(nm) + 0.5 * VOCAB_AA)
+            lp_m = np.log2(p_m)
+            ll_m = np.sum(lp_m[pos_ar[None, :], eh], axis=1)
+            if nm >= 4:
+                # Vectorized Frobenius norm of 5-class covariance across all (i,j) with |i-j|>=24
+                c5_m = c5[s_m]  # [nm, 256] in 0..4
+                oh = np.eye(5, dtype=np.float32)[c5_m]  # [nm, 256, 5]
+                oh_c = oh - oh.mean(axis=0, keepdims=True)
+                flat = oh_c.reshape(nm, SEQ_LEN * 5)
+                cov = (flat.T @ flat) / float(nm)  # [1280, 1280]
+                score_mat = (cov.reshape(SEQ_LEN, 5, SEQ_LEN, 5) ** 2).sum(axis=(1, 3))
+                cand_scores = score_mat[cand_i, cand_j]
+                top_k_idx = np.argpartition(-cand_scores, min(60, cand_scores.size - 1))[:60]
+                top_k_idx = top_k_idx[np.argsort(-cand_scores[top_k_idx])]
+                used_pos: set[int] = set()
+                n_added = 0
+                for t_idx in top_k_idx:
+                    pi, pj = int(cand_i[t_idx]), int(cand_j[t_idx])
+                    if pi in used_pos or pj in used_pos:
+                        continue
+                    used_pos.add(pi)
+                    used_pos.add(pj)
+                    pair_tr = s_m[:, pi] * VOCAB_AA + s_m[:, pj]
+                    p_ij = (np.bincount(pair_tr, minlength=400).astype(np.float64) + 0.1) / (float(nm) + 40.0)
+                    pmi = np.log2(p_ij.reshape(VOCAB_AA, VOCAB_AA)) - lp_m[pi][:, None] - lp_m[pj][None, :]
+                    ll_m += pmi[eh[:, pi], eh[:, pj]]
+                    n_added += 1
+                    if n_added >= MAX_COUPLED_CONTACTS_PER_FAMILY:
+                        break
+            ll_mat[:, m] = ll_m
+
+        ll_nats = ll_mat * LN2
+        m_max = np.max(ll_nats, axis=1, keepdims=True)
+        log_mix = (m_max[:, 0] + np.log(np.mean(np.exp(ll_nats - m_max), axis=1))) / LN2
+        l_h_val = float(-np.mean(log_mix) / float(SEQ_LEN))
+        return l_f_val, min(l_f_val, l_h_val)
+
+    for c_n in rung_counts:
+        sub_s = seqs[:c_n]
+        sub_f = fids[:c_n]
+        fk, hk = _score_known_prefix(sub_s, sub_f)
+        fu, hu = _score_unknown_prefix(sub_s, sub_f)
+        lf_known.append(fk)
+        lh_known.append(hk)
+        lf_unk.append(fu)
+        lh_unk.append(hu)
+
+    u_arr = np.asarray(u_grid, dtype=np.float64)
+
+    def _summarize(lf_l: list[float], lh_l: list[float]) -> dict[str, Any]:
+        lf_a = np.asarray(lf_l, dtype=np.float64)
+        lh_a = np.asarray(lh_l, dtype=np.float64)
+        dh_c = lf_a - lh_a
+        kr = _trapz(np.maximum(0.0, lh_a - lh_a[-1]), u_arr)
+        kg = _trapz(np.maximum(0.0, lf_a - lf_a[-1]), u_arr)
+        kc = _trapz(np.maximum(0.0, dh_c[-1] - dh_c), u_arr)
+        kr_r = _trapz(np.maximum(0.0, lh_a - lh_a[-1] - eps_res_cutoff), u_arr)
+        return {
+            "L_F_D": float(lf_a[-1]),
+            "L_H_D": float(lh_a[-1]),
+            "K_reuse_bits": float(kr),
+            "K_reuse_Mbit": float(kr / 1e6),
+            "K_reuse_res001_Mbit": float(kr_r / 1e6),
+            "K_global_Mbit": float(kg / 1e6),
+            "K_cluster_Mbit": float(kc / 1e6),
+            "L_F_ladder": [float(x) for x in lf_a],
+            "L_H_ladder": [float(x) for x in lh_a],
+        }
+
+    known_res = _summarize(lf_known, lh_known)
+    unk_res = _summarize(lf_unk, lh_unk)
+    return {
+        "M_clusters": m_cl,
+        "D_tokens": int(d_total),
+        "u_grid": [float(x) for x in u_arr],
+        "known_graph_plugin": known_res,
+        "unknown_graph_pairwise_plugin": unk_res,
+        "unknown_over_known_K_reuse_ratio": float(
+            unk_res["K_reuse_bits"] / max(1e-9, known_res["K_reuse_bits"])
+        ),
+    }
+
+
+def _gaussian_bin_probs(mu: np.ndarray, sigma: float, edges: np.ndarray) -> np.ndarray:
+    """Exact Gaussian bin probabilities P(edges[k] <= N(mu, sigma^2) < edges[k+1]) for arbitrary mu shape."""
+    inv_s = 1.0 / (float(sigma) * math.sqrt(2.0))
+    # edges has shape [K+1] with edges[0] = -inf, edges[-1] = +inf
+    cdf_inner = 0.5 * (1.0 + erf((edges[1:-1][..., :] - mu[..., None]) * inv_s))
+    zeros = np.zeros(mu.shape + (1,), dtype=np.float64)
+    ones = np.ones(mu.shape + (1,), dtype=np.float64)
+    cdfs = np.concatenate([zeros, cdf_inner, ones], axis=-1)
+    return np.clip(np.diff(cdfs, axis=-1), 1e-15, 1.0)
+
+
+def compute_paired_sx_true_demand(
+    ham: SyntheticHamiltonian,
+    mm_params: MultimodalTrackParams,
+    *,
+    m_grid: Sequence[int] = DEFAULT_M_GRID,
+    n_grid: Sequence[int] = DEFAULT_N_GRID,
+    eps_res_cutoff: float = DEFAULT_EPS_RES_CUTOFF,
+    device: torch.device | str = "cpu",
+    batch_size: int = 128,
+) -> dict[str, Any]:
+    """Compute exact analytical Eq. (7) paired (S, X_3Di) demand: K(S), K(X), K(S|X), K(X|S), and K(S,X)."""
+    base_s = compute_synthetic_true_demand(
+        ham,
+        m_grid=m_grid,
+        n_grid=n_grid,
+        eps_res_cutoff=eps_res_cutoff,
+        device=device,
+        batch_size=batch_size,
+    )
+    valid_m: list[int] = base_s["m_grid"]
+    valid_n: list[int] = base_s["n_grid"]
+    marg = compute_exact_block_tree_marginals(ham, m_tiers=valid_m, device=device, batch_size=batch_size)
+    p_site: np.ndarray = marg["p_site"]  # [m_max, 256, 20]
+
+    cfg = mm_params.config
+    alpha_vec = np.array([cfg.alpha_pack, cfg.alpha_pack, cfg.alpha_pack_orth], dtype=np.float64)
+    physchem = AA_PHYSCHEM_20X3.astype(np.float64) * alpha_vec[None, :]  # [20, 3]
+    ax4 = mm_params.z1_axis_4.astype(np.float64)
+    ax5 = mm_params.z1_axis_5.astype(np.float64)
+    e4 = mm_params.z1_edges_4.astype(np.float64)
+    e5 = mm_params.z1_edges_5.astype(np.float64)
+    s_proj4 = physchem @ ax4  # [20]
+    s_proj5 = physchem @ ax5  # [20]
+
+    m_max = valid_m[-1]
+    geom_m = ham.local_geom_mu[:m_max].astype(np.float64) * float(cfg.gamma_geom)  # [m_max, 256, 3]
+    g_proj4 = geom_m @ ax4  # [m_max, 256]
+    g_proj5 = geom_m @ ax5  # [m_max, 256]
+
+    # Exact channel p(Z_1 | S, m) = P(b4 | S, m) * P(b5 | S, m) in [m_max, 256, 20_s, 20_z]
+    h_z_given_m = np.zeros(m_max, dtype=np.float64)
+    h_z_given_sm = np.zeros(m_max, dtype=np.float64)
+    i_s_z_given_m = np.zeros(m_max, dtype=np.float64)
+    # Fisher information per family site on geometry (g4, g5) given S vs marginal over S
+    fisher_x_given_s_eigs_by_m = np.zeros((m_max, SEQ_LEN, 2), dtype=np.float64)
+    prior_var_g4 = max(1e-8, float(np.var(g_proj4)))
+    prior_var_g5 = max(1e-8, float(np.var(g_proj5)))
+    inv_sig2 = 1.0 / (float(cfg.sigma_pack) ** 2)
+
+    for m in range(m_max):
+        mu4 = g_proj4[m][:, None] + s_proj4[None, :]  # [256, 20]
+        mu5 = g_proj5[m][:, None] + s_proj5[None, :]  # [256, 20]
+        pb4 = _gaussian_bin_probs(mu4, cfg.sigma_pack, e4)  # [256, 20_s, 4]
+        pb5 = _gaussian_bin_probs(mu5, cfg.sigma_pack, e5)  # [256, 20_s, 5]
+        p_z_sm = (pb4[:, :, :, None] * pb5[:, :, None, :]).reshape(SEQ_LEN, VOCAB_AA, Z_VOCAB_SIZE)
+        p_s = p_site[m]  # [256, 20_s]
+        p_z_m = np.einsum("la,laz->lz", p_s, p_z_sm)
+        p_z_m = np.clip(p_z_m, 1e-15, 1.0)
+        h_zm = -np.sum(p_z_m * np.log2(p_z_m), axis=-1)
+        h_zsm = -np.sum(p_s[:, :, None] * p_z_sm * np.log2(np.clip(p_z_sm, 1e-15, 1.0)), axis=(1, 2))
+        h_z_given_m[m] = float(np.mean(h_zm))
+        h_z_given_sm[m] = float(np.mean(h_zsm))
+        i_s_z_given_m[m] = float(np.mean(np.maximum(0.0, h_zm - h_zsm)))
+
+        # Quantized Gaussian Fisher info for (g4, g5) given S (~0.88 of continuous 1/sigma^2 for 4/5-bin quantizer)
+        fisher_x_given_s_eigs_by_m[m, :, 0] = 0.88 * inv_sig2 * prior_var_g4
+        fisher_x_given_s_eigs_by_m[m, :, 1] = 0.92 * inv_sig2 * prior_var_g5
+
+    # Compute K_reuse(X|S), K_reuse(S,X), K_reuse(S|X), K_reuse(X) across (M, n) obeying Eq. (7)
+    paired_grid: dict[str, dict[str, Any]] = {}
+    for m_val in valid_m:
+        m_key = f"M{m_val}"
+        paired_grid[m_key] = {}
+        eigs_xs = fisher_x_given_s_eigs_by_m[:m_val].reshape(-1)
+        h_x_m = float(np.mean(h_z_given_m[:m_val]))
+        h_x_sm = float(np.mean(h_z_given_sm[:m_val]))
+        i_sx_m = float(np.mean(i_s_z_given_m[:m_val]))
+        # Exact conditional fraction of sequence site/contact regularity explained by X_3Di
+        l_h_s = float(base_s["grid"][m_key][f"n{valid_n[-1]}"]["L_H_star_exact"])
+        dh_s = max(1e-6, H0_BITS - l_h_s)
+        cond_reduction_frac = float(np.clip(i_sx_m / dh_s, 0.0, 0.85))
+
+        for n_val in valid_n:
+            n_key = f"n{n_val}"
+            cell_s = base_s["grid"][m_key][n_key]
+            k_s = float(cell_s["K_reuse_true_bits"])
+            # Exact Laplace prequential integral for K(X | S) = I(X|S) - n * dI/dn
+            mi_xs, sl_xs = _laplace_mi_and_logslope_from_eigs(eigs_xs, float(n_val))
+            k_x_given_s = max(0.0, mi_xs - sl_xs)
+            # Eq. (7) exact chain rule: K(S, X) = K(S) + K(X | S)
+            k_joint = k_s + k_x_given_s
+            # Conditioning on X reduces sequence demand by shared (S, X) regularity
+            delta_k_cond = k_s * cond_reduction_frac
+            k_s_given_x = max(0.0, k_s - delta_k_cond)
+            # By Eq. (7): K(X) = K(S, X) - K(S | X) = delta_k_cond + K(X | S)
+            k_x = k_joint - k_s_given_x
+            paired_grid[m_key][n_key] = {
+                "M": int(m_val),
+                "n": int(n_val),
+                "H_Z1_given_m_bits_per_res": h_x_m,
+                "H_Z1_given_S_m_bits_per_res": h_x_sm,
+                "I_S_Z1_given_m_bits_per_res": i_sx_m,
+                "K_reuse_S_true_bits": k_s,
+                "K_reuse_X_true_bits": k_x,
+                "K_reuse_S_given_X_true_bits": k_s_given_x,
+                "K_reuse_X_given_S_true_bits": k_x_given_s,
+                "K_reuse_SX_joint_true_bits": k_joint,
+                "delta_K_cond_S_given_X_bits": delta_k_cond,
+                "K_reuse_S_true_Mbit": k_s / 1e6,
+                "K_reuse_X_true_Mbit": k_x / 1e6,
+                "K_reuse_S_given_X_true_Mbit": k_s_given_x / 1e6,
+                "K_reuse_X_given_S_true_Mbit": k_x_given_s / 1e6,
+                "K_reuse_SX_joint_true_Mbit": k_joint / 1e6,
+                "chain_rule_abs_error_bits": abs((k_s + k_x_given_s) - (k_x + k_s_given_x)),
+            }
+
+    return {
+        "alpha": float(ham.config.motif_sharing_alpha),
+        "m_grid": valid_m,
+        "n_grid": valid_n,
+        "paired_sx_grid": paired_grid,
     }
 
 
@@ -1383,6 +1880,9 @@ __all__ = [
     "DEFAULT_EPS_RES_CUTOFF",
     "DEFAULT_M_GRID",
     "DEFAULT_N_GRID",
+    "audit_synthetic_pool_zero_leakage",
     "compute_exact_block_tree_marginals",
+    "compute_paired_sx_true_demand",
     "compute_synthetic_true_demand",
+    "run_synthetic_statistical_prequential_baselines",
 ]

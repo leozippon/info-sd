@@ -54,10 +54,11 @@ def compute_all_preregistered_p_star(
     bundle_dir: Path | None = None,
     struct_mode: str = "se3_jitter",
 ) -> dict[str, Any]:
-    """Compute pre-registered Eq. (3) P* = [K_reuse - B_ext]_+ / c for all 6 alignment groups."""
+    """Compute pre-registered Eq. (2) P* = K_reuse / c (and K_reuse(S | X) / c for conditioned groups)."""
     k_m64: float | None = None
+    k_m64_cond: float | None = None
+    delta_k_cond_fallback: float | None = None
     k_m1024: float | None = None
-    b_ext = 0.0
     k_global_fit: float | None = None
     alpha_fit: float | None = None
     a_asymp_fit: float | None = None
@@ -80,13 +81,32 @@ def compute_all_preregistered_p_star(
                 a_asymp_fit = float(sfit["A_asymptotic_bits_per_cluster"])
                 kappa_fit = float(sfit["kappa_log_saturation"])
             continue
+        if exp == "demand_conditional_reduction":
+            summary = doc.get("conditional_demand_summary") or {}
+            mode_table = summary.get("by_mode") or {}
+            if struct_mode in mode_table and mode_table[struct_mode].get("K_reuse_cond_bits") is not None:
+                k_m64_cond = float(mode_table[struct_mode]["K_reuse_cond_bits"])
+            elif summary.get("K_reuse_cond_bits") is not None:
+                k_m64_cond = float(summary["K_reuse_cond_bits"])
+            elif struct_mode in mode_table and mode_table[struct_mode].get("delta_K_cond") is not None:
+                delta_k_cond_fallback = float(mode_table[struct_mode]["delta_K_cond"])
+            elif summary.get("delta_K_cond") is not None:
+                delta_k_cond_fallback = float(summary["delta_K_cond"])
+            seq_doc = doc.get("seq_only") or {}
+            if k_m64 is None and int(seq_doc.get("D_tokens", 0)) >= 15_000_000 and seq_doc.get("K_reuse") is not None:
+                k_m64 = float(seq_doc["K_reuse"])
+            continue
         # Direct 16M-token alignment corpus prequential receipt (never match n=1 or n=64 sub-corpora)
         d_toks = int(doc.get("D_tokens", 0))
         if d_toks >= 15_000_000 and "K_reuse" in doc:
             n_cl = int(doc.get("M_clusters", 0))
-            if n_cl == 64 or "m64" in p.stem.lower():
+            stem_l = p.stem.lower()
+            s_mode = str(doc.get("struct_mode", "none"))
+            if (n_cl == 64 or "m64" in stem_l) and s_mode == struct_mode:
+                k_m64_cond = float(doc["K_reuse"])
+            elif (n_cl == 64 or "m64" in stem_l) and s_mode == "none":
                 k_m64 = float(doc["K_reuse"])
-            elif n_cl == 1024 or "m1024" in p.stem.lower():
+            elif (n_cl == 1024 or "m1024" in stem_l) and s_mode == "none":
                 k_m1024 = float(doc["K_reuse"])
 
     c_by_obj: dict[str, list[float]] = {"ar": [], "mlm_15": [], "oa_uniform": []}
@@ -96,21 +116,12 @@ def compute_all_preregistered_p_star(
         if p.name.endswith(".sha256"):
             continue
         doc = json.loads(p.read_text(encoding="utf-8"))
-        if doc.get("experiment") == "supply_external_b_ext":
-            summary = doc.get("b_ext_summary") or {}
-            mode_table = summary.get("by_mode") or {}
-            if struct_mode in mode_table and mode_table[struct_mode].get("B_ext") is not None:
-                b_ext = float(mode_table[struct_mode]["B_ext"])
-            elif summary.get("B_ext") is not None:
-                b_ext = float(summary["B_ext"])
-            seq_doc = doc.get("seq_only") or {}
-            if k_m64 is None and int(seq_doc.get("D_tokens", 0)) >= 15_000_000 and seq_doc.get("K_reuse") is not None:
-                k_m64 = float(seq_doc["K_reuse"])
-        elif doc.get("experiment") == "supply_capacity_calibration":
+        if doc.get("experiment") == "supply_capacity_calibration":
             is_mainline = (
                 str(doc.get("optimizer", "muon")) == "muon"
                 and str(doc.get("precision", "bf16")) == "bf16"
                 and abs(float(doc.get("weight_decay", 0.0))) < 1e-12
+                and str(doc.get("target_head", "aa20")) == "aa20"
             )
             obj = str(doc["objective"])
             if is_mainline and obj in c_by_obj:
@@ -147,6 +158,9 @@ def compute_all_preregistered_p_star(
                     kappa=float(kappa_fit),  # type: ignore[arg-type]
                 )["K_reuse"]
 
+    if k_m64_cond is None and k_m64 is not None and delta_k_cond_fallback is not None:
+        k_m64_cond = max(0.0, float(k_m64) - float(delta_k_cond_fallback))
+
     c_inf_mean = {
         obj: (float(sum(vals) / len(vals)) if vals else None)
         for obj, vals in c_by_obj.items()
@@ -172,21 +186,22 @@ def compute_all_preregistered_p_star(
             f"Cannot pre-register P* across all 6 alignment groups; missing calibrated measurements: {missing}"
         )
 
+    eff_k_m64_cond = float(k_m64_cond) if k_m64_cond is not None else float(k_m64)  # type: ignore[arg-type]
+    delta_k_cond = max(0.0, float(k_m64) - eff_k_m64_cond)  # type: ignore[arg-type]
+
     groups_out: dict[str, Any] = {}
     for g_name, g_spec in ALIGNMENT_GROUPS.items():
         obj = str(g_spec["objective"])
         m_cl = int(g_spec["m_clusters"])
         use_se3 = bool(g_spec["use_se3"])
         eff_struct_mode = canonicalize_struct_mode(struct_mode) if use_se3 else "none"
-        k_val = float(k_m64 if m_cl == 64 else k_m1024)  # type: ignore[arg-type]
+        k_val = eff_k_m64_cond if use_se3 else float(k_m64 if m_cl == 64 else k_m1024)  # type: ignore[arg-type]
         c_val = float(c_inf_mean[obj])  # type: ignore[arg-type]
         c150_val = c_150_mean.get(obj)
         cep150_val = c_ep150_mean.get(obj)
-        b_val = b_ext if use_se3 else 0.0
         entry = compute_theoretical_p_star(
             k_reuse_bits=k_val,
             c_inf_bits_per_param=c_val,
-            b_ext_bits=b_val,
             c_eff_150ep_bits_per_param=c150_val,
             c_at_epoch_150_bits_per_param=cep150_val,
         )
@@ -197,7 +212,7 @@ def compute_all_preregistered_p_star(
             p_l = float(
                 ProportionalConfig(l_val, obj, struct_mode=eff_struct_mode, use_se3=(eff_struct_mode == "se3_jitter")).exact_total_params
             )
-            denom = max(1e-9, float(entry["net_demand_bits"]))
+            denom = max(1e-9, float(entry["K_reuse"]))
             eta_c_inf_by_l[str(l_val)] = float(c_val * p_l / denom)
             eta_c_150_by_l[str(l_val)] = float(c150_val * p_l / denom) if c150_val is not None else None
         entry["eta_by_L"] = eta_c_inf_by_l
@@ -211,8 +226,9 @@ def compute_all_preregistered_p_star(
         "c_eff_150ep_by_objective": c_150_mean,
         "c_at_epoch_150_by_objective": c_ep150_mean,
         "K_reuse_m64": k_m64,
+        "K_reuse_m64_cond": eff_k_m64_cond,
+        "delta_K_cond": delta_k_cond,
         "K_reuse_m1024": k_m1024,
-        "B_ext": b_ext,
         "struct_mode": struct_mode,
         "groups": groups_out,
     }
