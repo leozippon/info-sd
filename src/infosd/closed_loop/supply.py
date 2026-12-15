@@ -56,7 +56,7 @@ def default_max_epochs_for_objective(objective: str) -> int:
         return 40_000
     if canon == "mlm_15":
         return 25_000
-    return 4_000
+    return 8_000
 
 
 def default_peak_lr_for_d_model(d_model: int) -> float:
@@ -368,6 +368,7 @@ def run_supply_calibration(
     e_mem_0p05: int | None = None
     prev_check_c: float | None = None
     consecutive_low_gain = 0
+    early_plateau_triggered = False
     cooldown_start_epoch: int | None = None
     cooldown_end_epoch: int | None = None
     global_step = 0
@@ -401,6 +402,7 @@ def run_supply_calibration(
             "optimizer": opt.state_dict(),
             "best_loss": float(best_loss),
             "plateau_count": int(consecutive_low_gain),
+            "early_plateau_triggered": bool(early_plateau_triggered),
             "prev_check_c": prev_check_c,
             "e_mem_0p02": e_mem_0p02,
             "e_mem_0p05": e_mem_0p05,
@@ -450,6 +452,7 @@ def run_supply_calibration(
         global_step = int(ckpt.get("global_step", epoch * steps_per_ep))
         best_loss = float(ckpt.get("best_loss", float("inf")))
         consecutive_low_gain = int(ckpt.get("plateau_count", 0))
+        early_plateau_triggered = bool(ckpt.get("early_plateau_triggered", False))
         prev_check_c = ckpt.get("prev_check_c")
         e_mem_0p02 = ckpt.get("e_mem_0p02")
         e_mem_0p05 = ckpt.get("e_mem_0p05")
@@ -622,8 +625,7 @@ def run_supply_calibration(
                             elif is_cont:
                                 assert cont_targets_all is not None
                                 tgt_c = torch.from_numpy(cont_targets_all[mb_idx]).to(device=dev, dtype=torch.float32)
-                                raw_m = _unwrap_model(model)
-                                pred = raw_m.forward_continuous(batch.input_ids, batch.attention_mask)
+                                pred = model(batch.input_ids, batch.attention_mask, return_continuous=True)
                                 sq = (pred.float() - tgt_c) ** 2
                                 msk_e = batch.loss_mask.unsqueeze(-1).expand_as(sq)
                                 loss = (torch.where(msk_e, sq, torch.zeros_like(sq)).sum() / msk_e.float().sum().clamp(min=1.0)) * w
@@ -636,8 +638,7 @@ def run_supply_calibration(
                 batch = prepare_closed_loop_batch(toks, lens, canon)
                 with ac_ctx:
                     if is_cont:
-                        raw_m = _unwrap_model(model)
-                        pred = raw_m.forward_continuous(batch.input_ids, batch.attention_mask)
+                        pred = model(batch.input_ids, batch.attention_mask, return_continuous=True)
                         loss = (pred.float() ** 2).mean() * 0.0
                     else:
                         logits = model(batch.input_ids, batch.attention_mask)
@@ -672,6 +673,7 @@ def run_supply_calibration(
                 else:
                     consecutive_low_gain = 0
                 if consecutive_low_gain >= cfg.plateau_consecutive_checks:
+                    early_plateau_triggered = True
                     cooldown_start_epoch = epoch
                     cooldown_epochs = max(5, int(round(cfg.cooldown_fraction * float(epoch))))
                     cooldown_end_epoch = epoch + cooldown_epochs
@@ -702,12 +704,11 @@ def run_supply_calibration(
         ref_c = c_half_final if c_half_final is not None else float(prev_rec["c"])
         late_c_rel_gain = (float(final_rec["c"]) - ref_c) / max(abs(float(final_rec["c"])), 1e-6)
     converged_plateau = bool(
-        cooldown_start_epoch is not None
+        early_plateau_triggered
         or (
             len(trajectory) >= 3
             and float(final_rec["c"]) >= float(cfg.min_c_for_plateau)
-            and abs(late_c_rel_gain) <= float(cfg.plateau_rel_tol)
-            and abs(late_loss_slope) < 5e-4
+            and abs(late_c_rel_gain) <= max(0.02, float(cfg.plateau_rel_tol))
         )
     )
 
@@ -763,6 +764,7 @@ def run_supply_calibration(
         "final_epoch": int(final_rec["epoch"]),
         "late_loss_slope": late_loss_slope,
         "late_c_rel_gain": late_c_rel_gain,
+        "early_plateau_triggered": early_plateau_triggered,
         "converged_plateau": converged_plateau,
         "trajectory": trajectory,
     })

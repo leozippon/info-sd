@@ -803,7 +803,9 @@ class ProportionalTransformer(nn.Module):
         joint_3di_input_ids: torch.Tensor | None = None,
         active_3d: torch.Tensor | None = None,
         gradient_checkpointing: bool = False,
-    ) -> torch.Tensor:
+        return_continuous: bool = False,
+        return_joint: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         h = self.forward_hidden(
             input_ids,
             attention_mask,
@@ -815,7 +817,16 @@ class ProportionalTransformer(nn.Module):
             active_3d=active_3d,
             gradient_checkpointing=gradient_checkpointing,
         )
-        return self.lm_head(h.float())
+        h_f = h.float()
+        if return_continuous:
+            if self.cont_head is None:
+                raise ValueError("return_continuous=True requires ProportionalConfig(continuous_out_dim > 0)")
+            return self.cont_head(h_f)
+        if return_joint:
+            if self.joint_3di_head is None:
+                raise ValueError("return_joint=True requires ProportionalConfig(dual_head_3di=True)")
+            return self.lm_head(h_f), self.joint_3di_head(h_f)
+        return self.lm_head(h_f)
 
     def forward_joint(
         self,

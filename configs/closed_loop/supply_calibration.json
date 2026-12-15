@@ -10,7 +10,7 @@
   "min_c_for_plateau": 0.05,
   "objectives": ["ar", "mlm_15", "oa_uniform"],
   "max_epochs_by_objective": {
-    "ar": 4000,
+    "ar": 8000,
     "mlm_15": 25000,
     "oa_uniform": 40000
   },

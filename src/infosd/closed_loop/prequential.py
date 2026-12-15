@@ -1791,7 +1791,7 @@ def _eval_joint_seq_3di_sets(
     eval_seed: int,
     device: torch.device,
 ) -> dict[str, Any]:
-    """Evaluate dual-head (S, X_3di) per-residue cross-entropy in bits via 7-pass disjoint masking or AR."""
+    """Evaluate dual-head (S, X_3di) per-residue cross-entropy in bits via 7-pass disjoint masking or AR (DDP-safe)."""
     import torch.nn.functional as F
 
     raw_model = model.module if hasattr(model, "module") else model
@@ -1799,21 +1799,25 @@ def _eval_joint_seq_3di_sets(
     raw_model.eval()
     canon = canonicalize_objective(objective)
     ac_ctx = _autocast_ctx(device, precision)
+    is_dist = dist.is_available() and dist.is_initialized()
+    rank = dist.get_rank() if is_dist else 0
+    world = dist.get_world_size() if is_dist else 1
     seq_losses: list[float] = []
     s3di_losses: list[float] = []
     tot_losses: list[float] = []
     try:
         for s_idx, corp in enumerate(corpora):
             order_idx = np.argsort(corp.lengths, kind="mergesort")
+            batches = [order_idx[st : st + batch_size] for st in range(0, corp.n_sequences, batch_size)]
             seq_bits_sum = 0.0
             seq_cnt_sum = 0.0
             s3di_bits_sum = 0.0
             s3di_cnt_sum = 0.0
-            for start in range(0, corp.n_sequences, batch_size):
-                idx_arr = order_idx[start : start + batch_size]
+            for b_i in range(rank, len(batches), world):
+                idx_arr = batches[b_i]
                 toks, lens, _, _, s3di = corp.collate_batch_with_3di(idx_arr, device=device)
                 assert s3di is not None
-                bsz, max_len = toks.shape
+                _, max_len = toks.shape
                 pos = torch.arange(max_len, device=device, dtype=torch.long).unsqueeze(0)
                 valid = pos < lens.unsqueeze(1)
                 valid_s = valid & (toks < VOCAB_AA)
@@ -1867,6 +1871,10 @@ def _eval_joint_seq_3di_sets(
                         seq_cnt_sum += float(ms.sum().item())
                         s3di_bits_sum += float(torch.where(mx, ce_x, torch.zeros_like(ce_x)).sum().item())
                         s3di_cnt_sum += float(mx.sum().item())
+            if is_dist:
+                red = torch.tensor([seq_bits_sum, seq_cnt_sum, s3di_bits_sum, s3di_cnt_sum], dtype=torch.float64, device=device)
+                dist.all_reduce(red, op=dist.ReduceOp.SUM)
+                seq_bits_sum, seq_cnt_sum, s3di_bits_sum, s3di_cnt_sum = [float(x) for x in red.tolist()]
             ls = seq_bits_sum / max(1.0, seq_cnt_sum)
             lx = s3di_bits_sum / max(1.0, s3di_cnt_sum)
             seq_losses.append(ls)
@@ -1891,6 +1899,130 @@ def _eval_joint_seq_3di_sets(
     }
 
 
+def _train_prefix_with_val_guard(
+    *,
+    wrapped: nn.Module,
+    raw_model: ProportionalTransformer,
+    opt: torch.optim.Optimizer,
+    stream: ClosedLoopCorpus,
+    train_idx: np.ndarray,
+    target_steps: int,
+    eff_batch: int,
+    eff_eval: int,
+    eff_min: int,
+    step_cursor: int,
+    cfg: PrequentialConfig,
+    eff_adamw_lr: float,
+    eff_muon_lr: float,
+    use_val_guard: bool,
+    step_fn: Any,
+    eval_fn: Any,
+    overfit_tol: float,
+) -> tuple[int, float | None]:
+    """DDP-safe prefix replay loop with 50% cosine cooldown, 4-epoch plateau check, and best-checkpoint restore."""
+    is_dist = dist.is_available() and dist.is_initialized()
+    sub_lens = stream.lengths[train_idx]
+    sub_tokens = float(sub_lens.sum())
+    steps_per_ep = max(1, int(math.ceil(sub_tokens / float(max(1, eff_batch)))))
+    eff_eval_every = (
+        max(2, min(int(eff_eval), 2 * steps_per_ep)) if (use_val_guard and int(eff_eval) > 0 and steps_per_ep < int(eff_eval))
+        else (int(eff_eval) if use_val_guard else 0)
+    )
+    plateau_step_span = max(600 if sub_tokens >= 250_000.0 else max(1, eff_eval_every), 4 * steps_per_ep)
+    warmup_st = min(20, max(2, target_steps // 5))
+    cd_frac = max(0.0, min(0.8, float(cfg.cooldown_fraction))) if use_val_guard else 0.0
+    end_step = int(target_steps)
+    active_cd_start: int | None = (
+        max(warmup_st + 1, int(round((1.0 - cd_frac) * float(end_step))))
+        if (cd_frac > 0.0 and end_step >= 20)
+        else None
+    )
+    active_cd_len = max(1, end_step - active_cd_start) if active_cd_start is not None else 1
+    in_plateau_cd = False
+
+    pre_state: dict[str, torch.Tensor] | None = (
+        {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()} if use_val_guard else None
+    )
+    best_val: float = float("inf")
+    best_state: dict[str, torch.Tensor] | None = None
+    prev_val: float | None = None
+    last_plat_step: int | None = None
+    consec_plat = 0
+
+    b_cursor = 0
+    ep_i = 0
+    batches_ep: list[np.ndarray] = []
+    wrapped.train()
+    st = 0
+    while st < end_step:
+        st += 1
+        if b_cursor >= len(batches_ep):
+            loc_b = build_token_budgeted_batches(
+                sub_lens, target_tokens=eff_batch, seed=cfg.seed + 101 + step_cursor, epoch=ep_i
+            )
+            batches_ep = [train_idx[b] for b in loc_b]
+            ep_i += 1
+            b_cursor = 0
+        step_idx = batches_ep[b_cursor]
+        b_cursor += 1
+        cur_step = step_cursor + st
+        if cur_step <= warmup_st:
+            lr_scale = min(1.0, float(cur_step) / float(max(1, warmup_st)))
+        elif active_cd_start is not None and st >= active_cd_start:
+            prog = min(1.0, float(st - active_cd_start) / float(max(1, active_cd_len)))
+            lr_scale = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+        else:
+            lr_scale = 1.0
+        set_optimizer_lr(opt, eff_adamw_lr * lr_scale, peak_lr=eff_adamw_lr)
+        for g in opt.param_groups:
+            if g.get("use_muon", False):
+                g["lr"] = eff_muon_lr * lr_scale
+
+        opt.zero_grad(set_to_none=True)
+        step_fn(step_idx, cur_step)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+        opt.step()
+
+        if use_val_guard and eff_eval_every > 0 and (st % eff_eval_every == 0 or st == end_step):
+            val_loss = float(eval_fn())
+            wrapped.train()
+            if val_loss < best_val:
+                best_val = val_loss
+                best_state = {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()}
+            in_cd_now = in_plateau_cd or (active_cd_start is not None and st >= active_cd_start)
+            if in_cd_now and best_val < float("inf") and (val_loss - best_val) > float(overfit_tol):
+                break
+            if st >= int(eff_min) and not in_plateau_cd and (active_cd_start is None or st < active_cd_start):
+                if last_plat_step is None:
+                    prev_val = val_loss
+                    last_plat_step = st
+                elif (st - last_plat_step) >= plateau_step_span:
+                    if prev_val is not None and (prev_val - val_loss) < float(cfg.chunk_plateau_tol):
+                        consec_plat += 1
+                    else:
+                        consec_plat = 0
+                    prev_val = val_loss
+                    last_plat_step = st
+                    if consec_plat >= max(1, int(cfg.plateau_consecutive)):
+                        if cd_frac > 0.0 and st < target_steps:
+                            burst = max(eff_eval_every, int(round(cd_frac * float(st))))
+                            active_cd_start = st
+                            end_step = min(int(target_steps), st + burst)
+                            active_cd_len = max(1, end_step - active_cd_start)
+                            in_plateau_cd = True
+                        else:
+                            break
+
+    if use_val_guard:
+        restore = best_state if best_state is not None else pre_state
+        if restore is not None:
+            raw_model.load_state_dict(restore)
+            if is_dist:
+                for p in raw_model.parameters():
+                    dist.broadcast(p.data, src=0)
+    return st, (best_val if best_val < float("inf") else None)
+
+
 def run_joint_seq_3di_prequential(
     corpus: ClosedLoopCorpus,
     cfg: PrequentialConfig,
@@ -1900,7 +2032,7 @@ def run_joint_seq_3di_prequential(
     f_holdout_corpus: ClosedLoopCorpus | Sequence[ClosedLoopCorpus] | None = None,
     device: torch.device | str = "cuda:0",
 ) -> dict[str, Any]:
-    """Dual-head joint (S, X_3di) prequential demand estimator measuring K(S, X) = K_seq + K_3di."""
+    """Dual-head joint (S, X_3di) prequential demand estimator measuring K(S, X) = K_seq + K_3di (DDP + val-guarded)."""
     dev = torch.device(device)
     canon = canonicalize_objective(cfg.objective)
     eff_adamw_lr, eff_muon_lr = _resolve_prequential_lrs(cfg)
@@ -1912,6 +2044,9 @@ def run_joint_seq_3di_prequential(
     )
     chunks = [np.arange(int(edges[k]), int(edges[k + 1]), dtype=np.int64) for k in range(edges.size - 1)]
 
+    is_dist = dist.is_available() and dist.is_initialized()
+    rank = dist.get_rank() if is_dist else 0
+    world = dist.get_world_size() if is_dist else 1
     raw_model, wrapped = _make_probe_model(cfg, dev, dual_head_3di=True)
     opt = build_closed_loop_optimizer(
         wrapped,
@@ -1926,6 +2061,50 @@ def run_joint_seq_3di_prequential(
     mb = max(1, min(int(cfg.micro_batch_seqs), default_micro_batch_seqs(cfg.n_layers)))
     gen = torch.Generator(device=dev)
 
+    def _joint_step_fn(step_idx: np.ndarray, cur_step: int) -> None:
+        total_step_seqs = float(max(1, step_idx.size))
+        my_idx = step_idx[rank::world]
+        if my_idx.size > 0:
+            mb_chunks = [my_idx[s : s + mb] for s in range(0, my_idx.size, mb)]
+            for c_i, mb_i in enumerate(mb_chunks):
+                is_last = c_i == (len(mb_chunks) - 1)
+                toks, lens, _, _, s3di = stream.collate_batch_with_3di(mb_i, device=dev)
+                assert s3di is not None
+                gen.manual_seed(cfg.seed + 1009 * cur_step + 37 * rank + c_i)
+                b_s = prepare_closed_loop_batch(toks, lens, canon, generator=gen)
+                b_x = prepare_closed_loop_batch(s3di, lens, canon, generator=gen)
+                w = float(world) * float(mb_i.size) / total_step_seqs
+                with _ddp_sync_ctx(wrapped, is_last):
+                    with ac_ctx:
+                        lg_s, lg_x = wrapped(
+                            b_s.input_ids,
+                            b_s.attention_mask,
+                            joint_3di_input_ids=b_x.input_ids,
+                            return_joint=True,
+                        )
+                        loss = (compute_closed_loop_loss(lg_s, b_s) + compute_closed_loop_loss(lg_x, b_x)) * w
+                    loss.backward()
+        else:
+            toks, lens, _, _, s3di = stream.collate_batch_with_3di(step_idx[:1], device=dev)
+            assert s3di is not None
+            b_s = prepare_closed_loop_batch(toks, lens, canon)
+            b_x = prepare_closed_loop_batch(s3di, lens, canon)
+            with ac_ctx:
+                lg_s, lg_x = wrapped(
+                    b_s.input_ids,
+                    b_s.attention_mask,
+                    joint_3di_input_ids=b_x.input_ids,
+                    return_joint=True,
+                )
+                loss = (compute_closed_loop_loss(lg_s, b_s) + compute_closed_loop_loss(lg_x, b_x)) * 0.0
+            loss.backward()
+
+    def _joint_val_fn() -> float:
+        ev_v = _eval_joint_seq_3di_sets(
+            wrapped, res_sets, objective=canon, batch_size=eff_ev_bs, precision=cfg.precision, eval_seed=cfg.seed + 777, device=dev
+        )
+        return float(ev_v["L_total"])
+
     chunk_spans: list[float] = []
     l_seq_ck: list[float] = []
     l_3di_ck: list[float] = []
@@ -1936,7 +2115,7 @@ def run_joint_seq_3di_prequential(
     for k, c_idx in enumerate(chunks):
         c_sub = stream.subset(c_idx)
         ev_c = _eval_joint_seq_3di_sets(
-            raw_model, [c_sub], objective=canon, batch_size=eff_ev_bs, precision=cfg.precision, eval_seed=cfg.seed + 900 + k, device=dev
+            wrapped, [c_sub], objective=canon, batch_size=eff_ev_bs, precision=cfg.precision, eval_seed=cfg.seed + 900 + k, device=dev
         )
         c_toks = int(c_sub.total_tokens)
         u_left = cum_tokens
@@ -1950,56 +2129,44 @@ def run_joint_seq_3di_prequential(
         is_final = k == (len(chunks) - 1)
         if estimator == "single_pass_online":
             target_steps = max(1, int(math.ceil(float(c_toks) / float(max(1, eff_batch)))))
+            eff_eval, eff_min = 0, 0
             train_idx = c_idx
+            use_guard = False
         else:
-            target_steps, _, _ = _compute_chunk_step_budget(
+            target_steps, eff_eval, eff_min = _compute_chunk_step_budget(
                 cum_tokens, c_toks, eff_batch, is_final_chunk=is_final, cfg=cfg
             )
             train_idx = prefix_idx
+            use_guard = True
 
-        sub_lens = stream.lengths[train_idx]
-        wrapped.train()
-        b_cursor = 0
-        epoch_idx = 0
-        batches_ep: list[np.ndarray] = []
-        warmup_st = min(20, max(2, target_steps // 5))
-        for st in range(1, target_steps + 1):
-            if b_cursor >= len(batches_ep):
-                loc_b = build_token_budgeted_batches(sub_lens, target_tokens=eff_batch, seed=cfg.seed + 101 + step_cursor, epoch=epoch_idx)
-                batches_ep = [train_idx[b] for b in loc_b]
-                epoch_idx += 1
-                b_cursor = 0
-            step_idx = batches_ep[b_cursor]
-            b_cursor += 1
-            cur_step = step_cursor + st
-            lr_scale = min(1.0, float(cur_step) / float(max(1, warmup_st)))
-            set_optimizer_lr(opt, eff_adamw_lr * lr_scale, peak_lr=eff_adamw_lr)
-            for g in opt.param_groups:
-                if g.get("use_muon", False):
-                    g["lr"] = eff_muon_lr * lr_scale
-            opt.zero_grad(set_to_none=True)
-            mb_chunks = [step_idx[s : s + mb] for s in range(0, step_idx.size, mb)]
-            for c_i, mb_i in enumerate(mb_chunks):
-                toks, lens, _, _, s3di = stream.collate_batch_with_3di(mb_i, device=dev)
-                assert s3di is not None
-                gen.manual_seed(cfg.seed + 1009 * cur_step + c_i)
-                b_s = prepare_closed_loop_batch(toks, lens, canon, generator=gen)
-                b_x = prepare_closed_loop_batch(s3di, lens, canon, generator=gen)
-                w = float(mb_i.size) / float(max(1, step_idx.size))
-                with ac_ctx:
-                    lg_s, lg_x = raw_model.forward_joint(b_s.input_ids, b_x.input_ids, b_s.attention_mask)
-                    loss = (compute_closed_loop_loss(lg_s, b_s) + compute_closed_loop_loss(lg_x, b_x)) * w
-                loss.backward()
-            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
-            opt.step()
-        step_cursor += target_steps
+        steps_run, best_val = _train_prefix_with_val_guard(
+            wrapped=wrapped,
+            raw_model=raw_model,
+            opt=opt,
+            stream=stream,
+            train_idx=train_idx,
+            target_steps=target_steps,
+            eff_batch=eff_batch,
+            eff_eval=eff_eval,
+            eff_min=eff_min,
+            step_cursor=step_cursor,
+            cfg=cfg,
+            eff_adamw_lr=eff_adamw_lr,
+            eff_muon_lr=eff_muon_lr,
+            use_val_guard=use_guard,
+            step_fn=_joint_step_fn,
+            eval_fn=_joint_val_fn,
+            overfit_tol=2.0 * float(cfg.cal_overfit_tol),
+        )
+        step_cursor += steps_run
         chunk_records.append(
             {
                 "chunk_index": k,
                 "u_start_tokens": u_left,
                 "chunk_tokens": c_toks,
                 "cumulative_tokens": cum_tokens,
-                "replay_steps": target_steps,
+                "replay_steps": steps_run,
+                "replay_best_L_total": best_val,
                 "L_seq_chunk": float(ev_c["L_seq"]),
                 "L_struct_3di_chunk": float(ev_c["L_struct_3di"]),
                 "L_total_chunk": float(ev_c["L_total"]),
@@ -2007,7 +2174,7 @@ def run_joint_seq_3di_prequential(
         )
 
     ev_end = _eval_joint_seq_3di_sets(
-        raw_model, res_sets, objective=canon, batch_size=eff_ev_bs, precision=cfg.precision, eval_seed=cfg.seed + 777, device=dev
+        wrapped, res_sets, objective=canon, batch_size=eff_ev_bs, precision=cfg.precision, eval_seed=cfg.seed + 777, device=dev
     )
     spans = np.asarray(chunk_spans, dtype=np.float64)
     ls_arr = np.asarray(l_seq_ck, dtype=np.float64)
@@ -2060,7 +2227,7 @@ def run_joint_seq_3di_prequential(
         raw_f = [f_holdout_corpus] if isinstance(f_holdout_corpus, ClosedLoopCorpus) else list(f_holdout_corpus)
         f_sets = [f.ensure_struct_3di(allow_synthetic_ca_quantization=bool(cfg.allow_synthetic_ca_quantization)) for f in raw_f]
         ev_f = _eval_joint_seq_3di_sets(
-            raw_model, f_sets, objective=canon, batch_size=eff_ev_bs, precision=cfg.precision, eval_seed=cfg.seed + 888, device=dev
+            wrapped, f_sets, objective=canon, batch_size=eff_ev_bs, precision=cfg.precision, eval_seed=cfg.seed + 888, device=dev
         )
         out["L_F"] = float(ev_f["L_total"])
         out["L_F_seq"] = float(ev_f["L_seq"])
@@ -2103,7 +2270,7 @@ def run_subordinate_prequential(
     f_holdout_corpus: ClosedLoopCorpus | Sequence[ClosedLoopCorpus] | None = None,
     device: torch.device | str = "cuda:0",
 ) -> dict[str, Any]:
-    """Subordinate target prequential estimator (burial / ca_dist_profile) reporting Method A (discrete 2*eps) & Method B (Gaussian NLL)."""
+    """Subordinate target prequential estimator (burial / ca_dist_profile) reporting Method A (discrete 2*eps) & Method B (Gaussian NLL), DDP + val-guarded."""
     import torch.nn.functional as F
 
     t_mode, c_mode, _, _, cond_seq, d_mode = _resolve_target_and_condition(cfg)
@@ -2114,6 +2281,10 @@ def run_subordinate_prequential(
     eps_list = tuple(float(e) for e in cfg.tolerance_eps)
     if not eps_list:
         eps_list = (0.15,)
+
+    is_dist = dist.is_available() and dist.is_initialized()
+    rank = dist.get_rank() if is_dist else 0
+    world = dist.get_world_size() if is_dist else 1
 
     stream_vals, stream_valid = extract_corpus_subordinate_targets(stream, t_mode)
     res_targets = [extract_corpus_subordinate_targets(r, t_mode) for r in res_sets]
@@ -2148,9 +2319,10 @@ def run_subordinate_prequential(
         se_sum = 0.0
         cnt_sum = 0.0
         order_i = np.argsort(corp.lengths, kind="mergesort")
+        batches = [order_i[st : st + eff_ev_bs] for st in range(0, corp.n_sequences, eff_ev_bs)]
         try:
-            for start in range(0, corp.n_sequences, eff_ev_bs):
-                idx_a = order_i[start : start + eff_ev_bs]
+            for b_i in range(rank, len(batches), world):
+                idx_a = batches[b_i]
                 tok_t, len_t, tgt_t, msk_t = _collate_subordinate_targets(corp, v_f, m_f, idx_a, device=dev)
                 pos = torch.arange(tok_t.shape[1], device=dev).unsqueeze(0)
                 valid = pos < len_t.unsqueeze(1)
@@ -2164,7 +2336,45 @@ def run_subordinate_prequential(
         finally:
             if was_t:
                 model_m.train()
+        if is_dist:
+            red = torch.tensor([se_sum, cnt_sum], dtype=torch.float64, device=dev)
+            dist.all_reduce(red, op=dist.ReduceOp.SUM)
+            se_sum, cnt_sum = float(red[0].item()), float(red[1].item())
         return se_sum / max(1.0, cnt_sum)
+
+    def _cont_step_fn(step_idx: np.ndarray, _cur_step: int) -> None:
+        total_step_seqs = float(max(1, step_idx.size))
+        my_idx = step_idx[rank::world]
+        if my_idx.size > 0:
+            mb_chunks = [my_idx[s : s + mb] for s in range(0, my_idx.size, mb)]
+            for c_i, mb_i in enumerate(mb_chunks):
+                is_last = c_i == (len(mb_chunks) - 1)
+                tok_t, len_t, tgt_t, msk_t = _collate_subordinate_targets(stream, stream_vals, stream_valid, mb_i, device=dev)
+                pos = torch.arange(tok_t.shape[1], device=dev).unsqueeze(0)
+                valid = pos < len_t.unsqueeze(1)
+                inp = torch.where(valid, SPECIAL_TOKEN_ID, PAD_TOKEN_ID)
+                cseq_in = tok_t if cond_seq else None
+                w = float(world) * float(mb_i.size) / total_step_seqs
+                with _ddp_sync_ctx(wrapped_b, is_last):
+                    with ac_ctx:
+                        pred = wrapped_b(inp, valid, cond_seq_ids=cseq_in, return_continuous=True).squeeze(-1)
+                        diff2 = torch.where(msk_t, (pred.float() - tgt_t.float()) ** 2, torch.zeros_like(tgt_t))
+                        loss = (diff2.sum() / msk_t.float().sum().clamp(min=1.0)) * w
+                    loss.backward()
+        else:
+            tok_t, len_t, _, _ = _collate_subordinate_targets(stream, stream_vals, stream_valid, step_idx[:1], device=dev)
+            pos = torch.arange(tok_t.shape[1], device=dev).unsqueeze(0)
+            valid = pos < len_t.unsqueeze(1)
+            inp = torch.where(valid, SPECIAL_TOKEN_ID, PAD_TOKEN_ID)
+            cseq_in = tok_t if cond_seq else None
+            with ac_ctx:
+                pred = wrapped_b(inp, valid, cond_seq_ids=cseq_in, return_continuous=True)
+                loss = (pred.float() ** 2).mean() * 0.0
+            loss.backward()
+
+    def _cont_val_fn() -> float:
+        mses = [_eval_mse(raw_b, r_c, r_v, r_m) for r_c, (r_v, r_m) in zip(res_sets, res_targets)]
+        return float(np.mean(mses))
 
     chunk_spans: list[float] = []
     mse_chunks: list[float] = []
@@ -2183,47 +2393,33 @@ def run_subordinate_prequential(
         is_final = k == (len(chunks) - 1)
         if estimator == "single_pass_online":
             target_steps = max(1, int(math.ceil(float(c_toks) / float(max(1, eff_batch)))))
+            eff_eval, eff_min, use_guard = 0, 0, False
         else:
-            target_steps, _, _ = _compute_chunk_step_budget(
+            target_steps, eff_eval, eff_min = _compute_chunk_step_budget(
                 cum_tokens, c_toks, eff_batch, is_final_chunk=is_final, cfg=cfg
             )
-            target_steps = min(target_steps, max(10, int(cfg.chunk_max_steps)))
-        sub_lens = stream.lengths[train_idx]
-        wrapped_b.train()
-        b_cursor = 0
-        ep_i = 0
-        batches_ep: list[np.ndarray] = []
-        warmup_st = min(20, max(2, target_steps // 5))
-        for st in range(1, target_steps + 1):
-            if b_cursor >= len(batches_ep):
-                loc_b = build_token_budgeted_batches(sub_lens, target_tokens=eff_batch, seed=cfg.seed + 101 + step_cursor, epoch=ep_i)
-                batches_ep = [train_idx[b] for b in loc_b]
-                ep_i += 1
-                b_cursor = 0
-            step_idx = batches_ep[b_cursor]
-            b_cursor += 1
-            cur_step = step_cursor + st
-            lr_scale = min(1.0, float(cur_step) / float(max(1, warmup_st)))
-            set_optimizer_lr(opt_b, eff_adamw_lr * lr_scale, peak_lr=eff_adamw_lr)
-            for g in opt_b.param_groups:
-                if g.get("use_muon", False):
-                    g["lr"] = eff_muon_lr * lr_scale
-            opt_b.zero_grad(set_to_none=True)
-            for mb_i in [step_idx[s : s + mb] for s in range(0, step_idx.size, mb)]:
-                tok_t, len_t, tgt_t, msk_t = _collate_subordinate_targets(stream, stream_vals, stream_valid, mb_i, device=dev)
-                pos = torch.arange(tok_t.shape[1], device=dev).unsqueeze(0)
-                valid = pos < len_t.unsqueeze(1)
-                inp = torch.where(valid, SPECIAL_TOKEN_ID, PAD_TOKEN_ID)
-                cseq_in = tok_t if cond_seq else None
-                w = float(mb_i.size) / float(max(1, step_idx.size))
-                with ac_ctx:
-                    pred = raw_b.forward_continuous(inp, valid, cond_seq_ids=cseq_in).squeeze(-1)
-                    diff2 = torch.where(msk_t, (pred.float() - tgt_t.float()) ** 2, torch.zeros_like(tgt_t))
-                    loss = (diff2.sum() / msk_t.float().sum().clamp(min=1.0)) * w
-                loss.backward()
-            torch.nn.utils.clip_grad_norm_(raw_b.parameters(), 1.0)
-            opt_b.step()
-        step_cursor += target_steps
+            use_guard = True
+
+        steps_run, _ = _train_prefix_with_val_guard(
+            wrapped=wrapped_b,
+            raw_model=raw_b,
+            opt=opt_b,
+            stream=stream,
+            train_idx=train_idx,
+            target_steps=target_steps,
+            eff_batch=eff_batch,
+            eff_eval=eff_eval,
+            eff_min=eff_min,
+            step_cursor=step_cursor,
+            cfg=cfg,
+            eff_adamw_lr=eff_adamw_lr,
+            eff_muon_lr=eff_muon_lr,
+            use_val_guard=use_guard,
+            step_fn=_cont_step_fn,
+            eval_fn=_cont_val_fn,
+            overfit_tol=max(0.005, 0.25 * sigma0_sq),
+        )
+        step_cursor += steps_run
 
     mse_res_per_set = [_eval_mse(raw_b, r_c, r_v, r_m) for r_c, (r_v, r_m) in zip(res_sets, res_targets)]
     mse_res_mean, mse_res_se = _mean_and_se(mse_res_per_set)
@@ -2277,9 +2473,10 @@ def run_subordinate_prequential(
             bits_sum = 0.0
             cnt_sum = 0.0
             order_i = np.argsort(corp.lengths, kind="mergesort")
+            batches = [order_i[st : st + eff_ev_bs] for st in range(0, corp.n_sequences, eff_ev_bs)]
             try:
-                for start in range(0, corp.n_sequences, eff_ev_bs):
-                    idx_a = order_i[start : start + eff_ev_bs]
+                for b_i in range(rank, len(batches), world):
+                    idx_a = batches[b_i]
                     tok_t, len_t, _, _ = corp.collate_batch(idx_a, device=dev)
                     bsz_l, padded_l = tok_t.shape
                     b_buf = np.zeros((bsz_l, padded_l), dtype=np.int64)
@@ -2302,7 +2499,54 @@ def run_subordinate_prequential(
             finally:
                 if was_t:
                     model_m.train()
+            if is_dist:
+                red = torch.tensor([bits_sum, cnt_sum], dtype=torch.float64, device=dev)
+                dist.all_reduce(red, op=dist.ReduceOp.SUM)
+                bits_sum, cnt_sum = float(red[0].item()), float(red[1].item())
             return bits_sum / max(1.0, cnt_sum)
+
+        def _disc_step_fn(step_idx: np.ndarray, _cur_step: int) -> None:
+            total_step_seqs = float(max(1, step_idx.size))
+            my_idx = step_idx[rank::world]
+            if my_idx.size > 0:
+                mb_chunks = [my_idx[s : s + mb] for s in range(0, my_idx.size, mb)]
+                for c_i, mb_i in enumerate(mb_chunks):
+                    is_last = c_i == (len(mb_chunks) - 1)
+                    tok_t, len_t, _, _ = stream.collate_batch(mb_i, device=dev)
+                    bsz_l, padded_l = tok_t.shape
+                    b_buf = np.zeros((bsz_l, padded_l), dtype=np.int64)
+                    m_buf = np.zeros((bsz_l, padded_l), dtype=np.bool_)
+                    for r_i, s_i in enumerate(mb_i.tolist()):
+                        s0, e0 = int(stream.offsets[s_i]), int(stream.offsets[s_i + 1])
+                        b_buf[r_i, : e0 - s0] = s_bins[s0:e0]
+                        m_buf[r_i, : e0 - s0] = stream_valid[s0:e0]
+                    tgt_b = torch.from_numpy(b_buf).to(device=dev)
+                    msk_b = torch.from_numpy(m_buf).to(device=dev)
+                    pos = torch.arange(padded_l, device=dev).unsqueeze(0)
+                    valid = pos < len_t.unsqueeze(1)
+                    inp = torch.where(valid, SPECIAL_TOKEN_ID, PAD_TOKEN_ID)
+                    cseq_in = tok_t if cond_seq else None
+                    w = float(world) * float(mb_i.size) / total_step_seqs
+                    with _ddp_sync_ctx(wrapped_a, is_last):
+                        with ac_ctx:
+                            logits = wrapped_a(inp, valid, cond_seq_ids=cseq_in)
+                            ce = F.cross_entropy(logits.float().transpose(1, 2), tgt_b, reduction="none")
+                            loss = (torch.where(msk_b, ce, torch.zeros_like(ce)).sum() / msk_b.float().sum().clamp(min=1.0)) * w
+                        loss.backward()
+            else:
+                tok_t, len_t, _, _ = stream.collate_batch(step_idx[:1], device=dev)
+                pos = torch.arange(tok_t.shape[1], device=dev).unsqueeze(0)
+                valid = pos < len_t.unsqueeze(1)
+                inp = torch.where(valid, SPECIAL_TOKEN_ID, PAD_TOKEN_ID)
+                cseq_in = tok_t if cond_seq else None
+                with ac_ctx:
+                    logits = wrapped_a(inp, valid, cond_seq_ids=cseq_in)
+                    loss = (logits.float() ** 2).mean() * 0.0
+                loss.backward()
+
+        def _disc_val_fn() -> float:
+            vals = [_eval_disc_ce(raw_a, r_c, r_b, r_m) for r_c, r_b, (_, r_m) in zip(res_sets, r_bins_list, res_targets)]
+            return float(np.mean(vals))
 
         l_disc_ck: list[float] = []
         cum_a = 0
@@ -2319,56 +2563,33 @@ def run_subordinate_prequential(
             is_final = k == (len(chunks) - 1)
             if estimator == "single_pass_online":
                 target_steps = max(1, int(math.ceil(float(c_toks) / float(max(1, eff_batch)))))
+                eff_eval, eff_min, use_guard = 0, 0, False
             else:
-                target_steps, _, _ = _compute_chunk_step_budget(
+                target_steps, eff_eval, eff_min = _compute_chunk_step_budget(
                     cum_a, c_toks, eff_batch, is_final_chunk=is_final, cfg=cfg
                 )
-                target_steps = min(target_steps, max(10, int(cfg.chunk_max_steps)))
-            sub_lens = stream.lengths[train_idx]
-            wrapped_a.train()
-            b_cur = 0
-            ep_a = 0
-            batches_ep: list[np.ndarray] = []
-            warmup_st = min(20, max(2, target_steps // 5))
-            for st in range(1, target_steps + 1):
-                if b_cur >= len(batches_ep):
-                    loc_b = build_token_budgeted_batches(sub_lens, target_tokens=eff_batch, seed=cfg.seed + 303 + st_cur_a, epoch=ep_a)
-                    batches_ep = [train_idx[b] for b in loc_b]
-                    ep_a += 1
-                    b_cur = 0
-                step_idx = batches_ep[b_cur]
-                b_cur += 1
-                cur_step = st_cur_a + st
-                lr_scale = min(1.0, float(cur_step) / float(max(1, warmup_st)))
-                set_optimizer_lr(opt_a, eff_adamw_lr * lr_scale, peak_lr=eff_adamw_lr)
-                for g in opt_a.param_groups:
-                    if g.get("use_muon", False):
-                        g["lr"] = eff_muon_lr * lr_scale
-                opt_a.zero_grad(set_to_none=True)
-                for mb_i in [step_idx[s : s + mb] for s in range(0, step_idx.size, mb)]:
-                    tok_t, len_t, _, _ = stream.collate_batch(mb_i, device=dev)
-                    bsz_l, padded_l = tok_t.shape
-                    b_buf = np.zeros((bsz_l, padded_l), dtype=np.int64)
-                    m_buf = np.zeros((bsz_l, padded_l), dtype=np.bool_)
-                    for r_i, s_i in enumerate(mb_i.tolist()):
-                        s0, e0 = int(stream.offsets[s_i]), int(stream.offsets[s_i + 1])
-                        b_buf[r_i, : e0 - s0] = s_bins[s0:e0]
-                        m_buf[r_i, : e0 - s0] = stream_valid[s0:e0]
-                    tgt_b = torch.from_numpy(b_buf).to(device=dev)
-                    msk_b = torch.from_numpy(m_buf).to(device=dev)
-                    pos = torch.arange(padded_l, device=dev).unsqueeze(0)
-                    valid = pos < len_t.unsqueeze(1)
-                    inp = torch.where(valid, SPECIAL_TOKEN_ID, PAD_TOKEN_ID)
-                    cseq_in = tok_t if cond_seq else None
-                    w = float(mb_i.size) / float(max(1, step_idx.size))
-                    with ac_ctx:
-                        logits = raw_a(inp, valid, cond_seq_ids=cseq_in)
-                        ce = F.cross_entropy(logits.float().transpose(1, 2), tgt_b, reduction="none")
-                        loss = (torch.where(msk_b, ce, torch.zeros_like(ce)).sum() / msk_b.float().sum().clamp(min=1.0)) * w
-                    loss.backward()
-                torch.nn.utils.clip_grad_norm_(raw_a.parameters(), 1.0)
-                opt_a.step()
-            st_cur_a += target_steps
+                use_guard = True
+
+            steps_run_a, _ = _train_prefix_with_val_guard(
+                wrapped=wrapped_a,
+                raw_model=raw_a,
+                opt=opt_a,
+                stream=stream,
+                train_idx=train_idx,
+                target_steps=target_steps,
+                eff_batch=eff_batch,
+                eff_eval=eff_eval,
+                eff_min=eff_min,
+                step_cursor=st_cur_a,
+                cfg=cfg,
+                eff_adamw_lr=eff_adamw_lr,
+                eff_muon_lr=eff_muon_lr,
+                use_val_guard=use_guard,
+                step_fn=_disc_step_fn,
+                eval_fn=_disc_val_fn,
+                overfit_tol=float(cfg.cal_overfit_tol),
+            )
+            st_cur_a += steps_run_a
 
         ld_disc_per = [_eval_disc_ce(raw_a, r_c, r_b, r_m) for r_c, r_b, (_, r_m) in zip(res_sets, r_bins_list, res_targets)]
         l_ck_arr = np.asarray(l_disc_ck, dtype=np.float64)

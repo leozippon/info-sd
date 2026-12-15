@@ -359,8 +359,8 @@ def main(argv: list[str] | None = None) -> int:
         need_3d_any = (
             bool(args.conditional_contrast)
             or args.mode_3d != "seq_only"
-            or args.target_mode != "seq"
-            or (args.condition_mode not in (None, "none"))
+            or args.target_mode in ("struct_3di", "joint_seq_3di", "burial", "ca_dist_profile")
+            or (args.condition_mode not in (None, "none", "seq"))
         )
         corpus, default_res, default_f, meta = _load_single_corpus(args, need_3d_any=need_3d_any)
         base_cfg = PrequentialConfig(
@@ -599,7 +599,7 @@ def main(argv: list[str] | None = None) -> int:
                         syn_store,
                         m_clusters=int(m_val),
                         n_per_cluster=int(args.fixed_n_per_cluster),
-                        mode_3d=args.mode_3d,
+                        mode_3d=("se3_jitter" if need_3d_any else args.mode_3d),
                     )
                 elif args.corpus_kind == "natural" and args.corpus_path is not None and Path(args.corpus_path).is_dir():
                     cdir = Path(args.corpus_path)
@@ -694,7 +694,7 @@ def main(argv: list[str] | None = None) -> int:
                         syn_store,
                         m_clusters=int(args.fixed_m),
                         n_per_cluster=int(n_val),
-                        mode_3d=args.mode_3d,
+                        mode_3d=("se3_jitter" if need_3d_any else args.mode_3d),
                     )
                 elif args.corpus_kind == "natural" and args.corpus_path is not None and Path(args.corpus_path).is_dir():
                     cdir = Path(args.corpus_path)

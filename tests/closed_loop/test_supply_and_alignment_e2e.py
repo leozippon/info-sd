@@ -268,7 +268,7 @@ def test_supply_defaults_and_milestone_mutation_probes() -> None:
     assert sc.weight_decay == 0.0
     assert default_max_epochs_for_objective("oa_uniform") == 40_000
     assert default_max_epochs_for_objective("mlm_15") == 25_000
-    assert default_max_epochs_for_objective("ar") == 4_000
+    assert default_max_epochs_for_objective("ar") == 8_000
     assert 4e-4 <= default_peak_lr_for_d_model(640) <= 3.0e-3
 
     from src.infosd.closed_loop.backbone import ProportionalConfig, ProportionalTransformer
@@ -510,3 +510,5 @@ def test_supply_fixed_steps_smooth_lr_plateau_and_heterogeneous_heads() -> None:
     assert res_cont["H_0"] == pytest.approx(1.5 * math.log2(1.0 + 1.0 / (0.15 ** 2)))
     assert "mse_T" in res_cont["trajectory"][-1]
     assert res_cont["c_inf_backbone"] >= 0.0
+    assert res_cont["early_plateau_triggered"] is False
+    assert res_cont["converged_plateau"] is False
