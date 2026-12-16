@@ -104,6 +104,35 @@ class SwiGLU(nn.Module):
         return self.w_down(F.silu(gate) * up)
 
 
+@torch._dynamo.disable
+def _dispatch_experts_bmm(tokens, expert, weights, w_gate_up, w_down):
+    if tokens.numel() == 0:
+        return torch.zeros_like(tokens)
+
+    n_experts = w_gate_up.size(0)
+    top_k = expert.size(1)
+    d = tokens.size(-1)
+    flat_exp = expert.reshape(-1)
+    order = flat_exp.argsort()
+    sorted_exp = flat_exp.index_select(0, order)
+    counts = torch.bincount(sorted_exp, minlength=n_experts)
+    # Size every expert for the busiest one so no assignments are dropped.
+    max_c = max(64, ((int(counts.max().item()) + 63) // 64) * 64)
+    starts = (counts.cumsum(0) - counts).index_select(0, sorted_exp)
+    slot = torch.arange(sorted_exp.numel(), device=tokens.device) - starts
+    flat_idx = sorted_exp * max_c + slot
+
+    picked = tokens.index_select(0, order // top_k)
+    dtype = picked.dtype
+    buf = picked.new_zeros((n_experts * max_c, d)).index_copy(0, flat_idx, picked).view(n_experts, max_c, d)
+    gate, val = torch.bmm(buf, w_gate_up.to(dtype).transpose(1, 2)).chunk(2, dim=-1)
+    out_buf = torch.bmm(F.silu(gate) * val, w_down.to(dtype).transpose(1, 2)).reshape(n_experts * max_c, d)
+    sorted_out = out_buf.index_select(0, flat_idx)
+    routed = sorted_out.new_zeros(sorted_out.shape).index_copy(0, order, sorted_out)
+    mixed = (routed.view(tokens.size(0), top_k, d) * weights.to(routed.dtype).unsqueeze(-1)).sum(dim=1)
+    return mixed.to(tokens.dtype)
+
+
 class SparseMoE(nn.Module):
     n_experts = 8
     top_k = 2
@@ -116,51 +145,26 @@ class SparseMoE(nn.Module):
         for w in (self.w_gate_up, self.w_down):
             nn.init.uniform_(w, -1 / math.sqrt(d), 1 / math.sqrt(d))
 
-    def forward(self, x, indices):
-        tokens = x.flatten(0, 1).index_select(0, indices)
+    def forward(self, x, valid_mask):
+        mask_3d = valid_mask.unsqueeze(-1)
+        tokens = (x * mask_3d).reshape(-1, x.size(-1))
         logits = self.router(tokens)
         probs = logits.float().softmax(-1)
         weights, expert = probs.topk(self.top_k, dim=-1)
         weights = weights / weights.sum(-1, keepdim=True)
-        order = expert.flatten().argsort()
-        sorted_exp = expert.flatten()[order]
-        if sorted_exp.is_cuda:
-            # Fixed-size bincount avoids the CUDA max-to-host read used to
-            # allocate a dynamically sized histogram.
-            counts = sorted_exp.new_zeros(self.n_experts)
-            counts.scatter_add_(0, sorted_exp, torch.ones_like(sorted_exp))
-        else:
-            counts = torch.bincount(sorted_exp, minlength=self.n_experts)
-        offs = counts.cumsum(0).to(torch.int32)
-        balance = self.n_experts * (probs.mean(0) * (counts / expert.numel())).sum()
-        penalty = 1e-2 * balance + 1e-4 * logits.float().logsumexp(-1).square().mean()
-        picked = tokens.index_select(0, order // self.top_k).to(logits.dtype)
-        if picked.is_cuda and picked.dtype == torch.bfloat16:
-            # Align the smallest expert without adding trainable parameters.
-            d = picked.size(-1)
-            pad = -d % 8
-            up = (
-                F.pad(self.w_gate_up.to(picked.dtype), (0, pad, 0, 2 * pad))
-                if pad
-                else self.w_gate_up.to(picked.dtype)
-            )
-            down = (
-                F.pad(self.w_down.to(picked.dtype), (0, pad, 0, pad)) if pad else self.w_down.to(picked.dtype)
-            )
-            projected = torch._grouped_mm(F.pad(picked, (0, pad)) if pad else picked, up.mT, offs=offs)
-            gate, value = projected[:, : 2 * d].chunk(2, -1)
-            hidden = F.silu(gate) * value
-            out = torch._grouped_mm(F.pad(hidden, (0, pad)) if pad else hidden, down.mT, offs=offs)[:, :d]
-        else:
-            pieces = []
-            for e, part in enumerate(picked.split(counts.tolist())):
-                gate, value = F.linear(part, self.w_gate_up[e]).chunk(2, -1)
-                pieces.append(F.linear(F.silu(gate) * value, self.w_down[e]))
-            out = torch.cat(pieces)
-        routed = out.new_empty(out.shape).index_copy_(0, order, out)
-        mixed = (routed.view(*weights.shape, -1) * weights.to(out.dtype).unsqueeze(-1)).sum(1)
-        result = torch.zeros_like(x).flatten(0, 1).index_copy_(0, indices, mixed.to(x.dtype))
-        return result.view_as(x), penalty
+
+        vf = valid_mask.reshape(-1).to(probs.dtype)
+        n_valid = vf.sum().clamp_min(1.0)
+        assignments = F.one_hot(expert, self.n_experts).to(probs.dtype).sum(1)
+        load = (assignments * vf.unsqueeze(-1)).sum(0) / (n_valid * self.top_k)
+        mean_probs = (probs * vf.unsqueeze(-1)).sum(0) / n_valid
+        balance = self.n_experts * (mean_probs * load).sum()
+        z_loss = (logits.float().logsumexp(-1).square() * vf).sum() / n_valid
+        penalty = 1e-2 * balance + 1e-4 * z_loss
+
+        mixed = _dispatch_experts_bmm(tokens.to(logits.dtype), expert, weights, self.w_gate_up, self.w_down)
+        result = mixed.view_as(x).to(x.dtype) * mask_3d
+        return result, penalty
 
 
 class Attention(nn.Module):
@@ -174,7 +178,7 @@ class Attention(nn.Module):
         self.out_proj = nn.Linear(d, d, bias=False)
         self.causal = cfg.objective == "ar"
 
-    def forward(self, x, valid, has_pad, rope):
+    def forward(self, x, valid, rope):
         batch, length, d = x.shape
         q, k, v = self.qkv(x).view(batch, length, 3, -1, self.h).unbind(2)
         cos, sin = rope
@@ -186,7 +190,7 @@ class Attention(nn.Module):
         qr = rotate(self.q_norm(q))
         kr = rotate(self.k_norm(k))
         vt = v.transpose(1, 2)
-        mask = valid[:, None, None, :] if has_pad and not self.causal else None
+        mask = None if self.causal else valid[:, None, None, :]
         y = F.scaled_dot_product_attention(qr, kr, vt, attn_mask=mask, is_causal=self.causal)
         return self.out_proj(y.transpose(1, 2).reshape(batch, length, d))
 
@@ -201,8 +205,8 @@ class GatedConv(nn.Module):
         self.conv = nn.Conv1d(d, d, 7, groups=d, dilation=dilation, bias=True)
         self.out_proj = nn.Linear(d, d, bias=False)
 
-    def forward(self, x, valid, has_pad, rope):
-        mask = valid.unsqueeze(-1)
+    def forward(self, x, valid_mask, rope):
+        mask = valid_mask.unsqueeze(-1)
         u, v = self.in_proj(x * mask).chunk(2, -1)
         padded = F.pad((u * mask).transpose(1, 2), self.padding)
         conv_u = self.conv(padded).transpose(1, 2) * mask
@@ -218,10 +222,10 @@ class Block(nn.Module):
         self.mixer = GatedConv(cfg, layer) if cfg.arch == "gated_conv" else Attention(cfg)
         self.ff = SparseMoE(d) if cfg.arch == "sparse_moe" else SwiGLU(d, cfg.d_ff)
 
-    def forward(self, x, valid, indices, has_pad, rope):
-        x = x + self.mixer(self.mix_norm(x), valid, has_pad, rope)
+    def forward(self, x, valid_mask, rope):
+        x = x + self.mixer(self.mix_norm(x), valid_mask, rope)
         if isinstance(self.ff, SparseMoE):
-            y, penalty = self.ff(self.ff_norm(x), indices)
+            y, penalty = self.ff(self.ff_norm(x), valid_mask)
             return x + y, penalty
         return x + self.ff(self.ff_norm(x)), 0.0
 
@@ -248,7 +252,7 @@ class Backbone(nn.Module):
         valid_mask=None,
         *,
         valid_indices=None,
-        has_pad=True,
+        has_pad=None,
         loss_indices=None,
         loss_mask=None,
         struct_3di=None,
@@ -258,8 +262,6 @@ class Backbone(nn.Module):
         cfg = self.config
         if valid_mask is None:
             valid_mask = input_ids != PAD_TOKEN_ID
-        if valid_indices is None and cfg.arch == "sparse_moe":
-            valid_indices = torch.arange(input_ids.numel(), device=input_ids.device)[valid_mask.flatten()]
         x = self.tok_emb(input_ids)
         if cfg.use_input_3di:
             if struct_3di is None:
@@ -272,7 +274,7 @@ class Backbone(nn.Module):
             rope = angle.cos(), angle.sin()
         penalty = 0.0
         for layer in self.layers:
-            x, aux = layer(x, valid_mask, valid_indices, has_pad, rope)
+            x, aux = layer(x, valid_mask, rope)
             penalty = penalty + aux
         if loss_mask is not None:
             loss_indices = torch.arange(input_ids.numel(), device=x.device)[loss_mask.flatten()]

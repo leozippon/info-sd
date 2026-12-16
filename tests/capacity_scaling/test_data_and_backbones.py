@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from src.infosd.capacity_scaling.backbones import (
     ARCH_NAMES,
     LADDER_RUNGS,
+    SparseMoE,
     build_backbone,
     count_backbone_parameters,
 )
@@ -114,21 +115,21 @@ def test_holdout_floor_after_seen_cluster_filter(tmp_path, m):
         load_dataset_bundle(train, h, f)
 
 
-def _mixed_batch():
-    lengths = torch.tensor([257, 256, 257, 256], dtype=torch.int32)
+def _planned_batch(lengths=(257, 256, 257, 256)):
+    lengths = torch.tensor(lengths, dtype=torch.int32)
     split = SequenceSplit(
         torch.randint(20, (int(lengths.sum()),), dtype=torch.uint8),
         F.pad(lengths.cumsum(0), (1, 0)),
         lengths,
-        np.arange(4),
-        np.arange(4),
+        np.arange(len(lengths)),
+        np.arange(len(lengths)),
     )
     (plan,) = plan_batches(split, 2048, seed=25)
     return split, plan
 
 
 def test_hash_ranked_passes_cover_valid_positions_once():
-    split, plan = _mixed_batch()
+    split, plan = _planned_batch()
     masks = []
     for i, count in enumerate(plan.pass_counts):
         batch = make_batch(split, plan, "mlm_15", mask_pass=i)
@@ -149,7 +150,7 @@ def test_hash_ranked_passes_cover_valid_positions_once():
 @torch.no_grad()
 def test_mixed_length_batched_attention(arch, objective):
     torch.manual_seed(42)
-    split, plan = _mixed_batch()
+    split, plan = _planned_batch()
     model = build_backbone(arch, "r00", objective).eval()
     batch = make_batch(split, plan, objective)
     assert batch.has_pad and plan.tokens > 0.98 * batch.input_ids.numel()
@@ -192,6 +193,90 @@ def test_causality_padding_and_auxiliary_heads(arch, objective):
     assert shapes[0][0] == mask.sum()
     loss.backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+
+
+def test_sparse_moe_matches_per_token_swiglu():
+    torch.manual_seed(42)
+    moe = SparseMoE(8)
+    # Route more than 64 tokens to one expert and none to the last.
+    x = torch.rand(2, 35, 8)
+    x[..., 0] = 1
+    x.requires_grad_()
+    with torch.no_grad():
+        moe.router.weight[0].zero_()
+        moe.router.weight[0, 0] = 3
+        moe.router.weight[-1].copy_(-moe.router.weight[0])
+
+    actual, penalty = moe(x, torch.ones(x.shape[:2], dtype=torch.bool))
+    tokens = x.flatten(0, 1)
+    logits = moe.router(tokens)
+    probs = logits.softmax(-1)
+    weights, experts = probs.topk(moe.top_k, dim=-1)
+    outputs = []
+    for token, row, scores in zip(tokens, experts, weights):
+        parts = []
+        for e in row:
+            gate, value = F.linear(token, moe.w_gate_up[e]).chunk(2)
+            parts.append(F.linear(F.silu(gate) * value, moe.w_down[e]))
+        outputs.append(scores @ torch.stack(parts) / scores.sum())
+    expected = torch.stack(outputs).view_as(x)
+    counts = torch.bincount(experts.flatten(), minlength=moe.n_experts)
+    assert counts[0] == len(tokens) and counts[-1] == 0
+    balance = moe.n_experts * (probs.mean(0) * (counts / experts.numel())).sum()
+    expected_penalty = 1e-2 * balance + 1e-4 * logits.logsumexp(-1).square().mean()
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(penalty, expected_penalty)
+
+    upstream = torch.randn_like(x)
+    inputs = (x, moe.w_gate_up, moe.w_down, moe.router.weight)
+    grads = torch.autograd.grad((actual * upstream).sum() + penalty, inputs)
+    reference = torch.autograd.grad((expected * upstream).sum() + expected_penalty, inputs)
+    torch.testing.assert_close(grads, reference)
+
+
+def test_sparse_moe_padding_has_zero_signal_and_gradient():
+    torch.manual_seed(42)
+    moe = SparseMoE(8)
+    x = torch.randn(2, 9, 8, requires_grad=True)
+    valid = torch.ones(x.shape[:2], dtype=torch.bool)
+    padded = torch.cat((x.detach(), 10 * torch.randn(2, 5, 8)), dim=1).requires_grad_()
+    mask = F.pad(valid, (0, 5), value=False)
+    out, penalty = moe(x, valid)
+    extra, padded_penalty = moe(padded, mask)
+    torch.testing.assert_close(extra[:, :9], out)
+    torch.testing.assert_close(padded_penalty, penalty)
+    assert extra[~mask].count_nonzero() == 0
+
+    dx, *grads = torch.autograd.grad(out.sum() + penalty, (x, *moe.parameters()))
+    dp, *padded_grads = torch.autograd.grad(extra.sum() + padded_penalty, (padded, *moe.parameters()))
+    torch.testing.assert_close(dp[:, :9], dx)
+    torch.testing.assert_close(padded_grads, grads)
+    assert dp[~mask].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("arch", ARCH_NAMES)
+def test_dynamic_compile_across_batch_shapes(arch):
+    torch._dynamo.reset()
+    try:
+        with torch._dynamo.config.patch(fail_on_recompile_limit_hit=True):
+            model = build_backbone(arch, "r00")
+            network = torch.compile(model, backend="eager", dynamic=True)
+            for step in range(12):
+                size, width = 2 + step % 5, 32 + step
+                lengths = [width] * size
+                lengths[-1] -= step % 2
+                split, plan = _planned_batch(lengths)
+                batch = make_batch(split, plan, "mlm_15")
+                assert batch.has_pad == bool(step % 2)
+                args = batch.model_args()
+                assert "has_pad" not in args and "valid_indices" not in args
+                network.zero_grad(set_to_none=True)
+                loss = network(batch.input_ids, targets=batch.targets, **args)
+                loss.backward()
+                assert torch.isfinite(loss)
+                assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+    finally:
+        torch._dynamo.reset()
 
 
 def test_ladder_and_optimizer_routing():

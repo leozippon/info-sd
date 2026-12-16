@@ -297,7 +297,10 @@ def run_capacity_scaling(task, *, device="cpu"):
         lr_mult=schedule["lr_scale"],
         weight_decay=task.get("weight_decay", 0.01),
     )
-    network = torch.compile(model) if task.get("compile", False) and device.type == "cuda" else model
+    network = model
+    if task.get("compile", False) and device.type == "cuda":
+        torch._dynamo.config.cache_size_limit = max(64, int(torch._dynamo.config.cache_size_limit))
+        network = torch.compile(model, dynamic=True)
     if world > 1:
         network = DistributedDataParallel(
             network, device_ids=[device.index] if device.type == "cuda" else None, broadcast_buffers=False

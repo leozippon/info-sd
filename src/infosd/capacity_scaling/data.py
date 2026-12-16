@@ -300,10 +300,8 @@ class Batch:
     def model_args(self):
         return dict(
             valid_mask=self.valid_mask,
-            valid_indices=self.valid_indices,
             loss_indices=self.loss_indices,
             struct_3di=self.struct_3di,
-            has_pad=self.has_pad,
         )
 
 
