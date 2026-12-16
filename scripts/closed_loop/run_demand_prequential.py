@@ -353,6 +353,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--output-json", type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.conditional_contrast and args.condition_modes:
+        if "seq_only" not in args.condition_modes or not {"se3_jitter", "discrete_3di", "real_3d"}.intersection(args.condition_modes):
+            parser.error("--conditional-contrast requires seq_only and at least one real condition")
 
     dev, is_dist, rank = init_closed_loop_distributed(timeout_minutes=30)
     try:
@@ -433,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
                     auto_tier_layers=bool(args.auto_tier_layers),
                 )
 
-            k_seq = float(mode_results["seq_only"]["K_reuse"]) if "seq_only" in mode_results else 0.0
+            k_seq = float(mode_results["seq_only"]["K_reuse"])
             by_mode: dict[str, dict[str, Any]] = {}
             for real_key, der_key in (("discrete_3di", "deranged_3di"), ("se3_jitter", "deranged_se3"), ("real_3d", "deranged_3d")):
                 if real_key in mode_results:
@@ -446,15 +449,9 @@ def main(argv: list[str] | None = None) -> int:
                     entry["delta_cal_stable"] = bool(d_cal is None or float(d_cal) <= 0.05)
                     by_mode[real_key] = entry
 
-            rec_mode = None
-            if by_mode:
-                stable_cands = [k for k, v in by_mode.items() if v["delta_cal_stable"]]
-                pool_cands = stable_cands if stable_cands else list(by_mode.keys())
-                rec_mode = max(pool_cands, key=lambda k: float(by_mode[k]["delta_K_cond"]))
-
-            primary_cond = (
-                by_mode[rec_mode] if rec_mode is not None else compute_conditional_demand_reduction(k_seq, k_seq, None)
-            )
+            stable_cands = [k for k, v in by_mode.items() if v["delta_cal_stable"]]
+            rec_mode = max(stable_cands or by_mode, key=lambda k: float(by_mode[k]["delta_K_cond"]))
+            primary_cond = by_mode[rec_mode]
             conditional_summary = {**primary_cond, "by_mode": by_mode, "recommended_struct_mode": rec_mode}
             payload = {
                 "experiment": "demand_conditional_reduction",

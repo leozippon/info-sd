@@ -151,6 +151,10 @@ def test_demand_fits_extrapolation_and_saturation() -> None:
     cond = compute_conditional_demand_reduction(10.0e6, 6.2e6, 10.1e6)
     assert cond["delta_K_cond"] == pytest.approx(3.8e6, abs=1e-6)
     assert cond["relative_reduction"] == pytest.approx(0.38, abs=1e-6)
+    increase = compute_conditional_demand_reduction(100, 105)
+    assert increase["delta_K_cond"] == -5
+    assert increase["relative_reduction"] == pytest.approx(-0.05)
+    assert compute_conditional_demand_reduction(0, 1)["relative_reduction"] is None
 
     # Eq. (6) cluster-free passive-sampling power law + distribution pruning comparison
     b_true, beta_true = 420.0, 0.62
@@ -409,6 +413,9 @@ def test_three_disjoint_holdout_sets_and_5mode_conditional_contrast(tmp_path: Pa
     assert loaded_3d.has_3di
     assert np.array_equal(loaded_3d.ensure_struct_3di().struct_3di_flat, s3di_true.reshape(-1))
     out_c = tmp_path / "conditional_5mode.json"
+    with pytest.raises(SystemExit, match="2"):
+        demand_main(["--corpus-path", str(train_npz), "--conditional-contrast", "--condition-modes",
+                     "se3_jitter", "--output-json", str(out_c)])
     rc = demand_main(
         [
             "--corpus-path",

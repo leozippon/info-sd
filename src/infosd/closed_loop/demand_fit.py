@@ -363,15 +363,15 @@ def compute_conditional_demand_reduction(
     cond_k_reuse_bits: float,
     deranged_k_reuse_bits: float | None = None,
 ) -> dict[str, Any]:
-    """Compute Eq. (7) conditional demand reduction Delta K_cond = [K_reuse(Y) - K_reuse(Y | X)]_+ in bits."""
+    """Keep the signed Eq. (7) contrast, including increases in measured demand."""
     k_u = float(uncond_k_reuse_bits)
     k_c = float(cond_k_reuse_bits)
-    delta_k = max(0.0, k_u - k_c)
+    delta_k = k_u - k_c
     out: dict[str, Any] = {
         "K_reuse_uncond_bits": k_u,
         "K_reuse_cond_bits": k_c,
         "delta_K_cond": delta_k,
-        "relative_reduction": delta_k / max(1e-12, k_u),
+        "relative_reduction": delta_k / k_u if k_u > 0 else None,
     }
     if deranged_k_reuse_bits is not None:
         k_d = float(deranged_k_reuse_bits)
