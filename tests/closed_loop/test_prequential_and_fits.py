@@ -576,7 +576,10 @@ def test_chunk_span_integration_per_chunk_cal_and_m1024_config(tmp_path: Path) -
     assert all(np.array_equal(a, b) for a, b in zip(unp["tokens_list"], toks_l))
     assert all(np.array_equal(a, b) for a, b in zip(unp["z1_list"], z1_l))
 
-    # Verify run_disjoint_mask_7pass primary K_reuse matches calibrated reserved-set trajectory AND diagnostic K_reuse_stream_chunks matches raw chunk-span sum
+    # Verify run_disjoint_mask_7pass primary K_reuse matches nodal-trapezoid reserved-set quadrature,
+    # K_reuse_left_riemann matches left-endpoint sum, and K_reuse_stream_chunks matches raw chunk-span sum.
+    from src.infosd.closed_loop.prequential import recompute_7pass_nodal_trapezoid_from_receipt
+
     seqs = [rng.integers(0, VOCAB_AA, size=16, dtype=np.uint8) for _ in range(24)]
     corp = ClosedLoopCorpus.from_sequences(seqs, cluster_ids=[f"c_{i % 4}" for i in range(24)])
     res = run_disjoint_mask_7pass(
@@ -600,13 +603,16 @@ def test_chunk_span_integration_per_chunk_cal_and_m1024_config(tmp_path: Path) -
         for l_ds in res["L_D_per_set"]
     ]
     lh_mat = np.array([c["L_H_cal_bits_per_res_per_set"] for c in res["chunks"]], dtype=np.float64)
-    expected_cal_per_set = [
+    expected_left_per_set = [
         float(np.sum(spans * np.maximum(0.0, lh_mat[:, s_i] - float(l_ds))))
         for s_i, l_ds in enumerate(res["L_D_cal_per_set"])
     ]
+    recomp = recompute_7pass_nodal_trapezoid_from_receipt(res)
     assert int(spans.sum()) == res["D_tokens"]
-    assert res["K_reuse_per_set"] == pytest.approx(expected_cal_per_set, abs=1e-9)
-    assert res["K_reuse"] == pytest.approx(sum(expected_cal_per_set) / len(expected_cal_per_set), abs=1e-9)
+    assert res["K_reuse_per_set"] == pytest.approx(recomp["K_reuse_trapz_per_set"], abs=1e-12)
+    assert res["K_reuse"] == pytest.approx(recomp["K_reuse_trapz"], abs=1e-12)
+    assert res["K_reuse_left_riemann_per_set"] == pytest.approx(expected_left_per_set, abs=1e-9)
+    assert res["K_reuse_left_riemann"] == pytest.approx(sum(expected_left_per_set) / len(expected_left_per_set), abs=1e-9)
     assert res["K_reuse_stream_chunks_per_set"] == pytest.approx(expected_stream_per_set, abs=1e-9)
     assert res["K_reuse_stream_chunks"] == pytest.approx(sum(expected_stream_per_set) / len(expected_stream_per_set), abs=1e-9)
     assert "K_reuse_midpoint_trapezoid" in res
@@ -1757,6 +1763,191 @@ def test_prequential_chunk_checkpoint_resume_and_cli_cleanup(tmp_path: Path) -> 
     )
     assert rc == 0 and cli_out.is_file()
     assert not cli_ckpt.exists()
+
+
+def test_nodal_trapezoid_helper_joint_res_and_heavy_tail_pruning_control(tmp_path: Path) -> None:
+    """Verify nodal-trapezoid receipt helper (2x tail-bias fix + 1e-12 closure), joint res trajectory, and emit-heavy-tail-pruning-control."""
+    import json
+    from scripts.closed_loop.analyze_closed_loop import recompute_7pass_nodal_trapezoid_from_receipt
+    from scripts.closed_loop.build_curated_datasets import build_parser, emit_packed_npz
+
+    # 1) Analytic single-triangle & geometric-grid test: left Riemann overcounts final triangle by exactly 2x vs nodal trapezoid
+    mock_receipt = {
+        "D_tokens": 1000,
+        "L_D_cal": 2.0,
+        "L_D_cal_per_set": [2.0, 2.0, 2.0],
+        "L_F_cal": 3.0,
+        "L_F_cal_per_set": [3.0, 3.0, 3.0],
+        "chunks": [
+            {
+                "chunk_tokens": 200,
+                "L_H_cal_bits_per_res": 4.0,
+                "L_H_cal_bits_per_res_per_set": [4.0, 4.0, 4.0],
+                "L_F_cal_bits_per_res": 4.0,
+                "L_F_cal_bits_per_res_per_set": [4.0, 4.0, 4.0],
+            },
+            {
+                "chunk_tokens": 800,
+                "L_H_cal_bits_per_res": 3.0,
+                "L_H_cal_bits_per_res_per_set": [3.0, 3.0, 3.0],
+                "L_F_cal_bits_per_res": 3.2,
+                "L_F_cal_bits_per_res_per_set": [3.2, 3.2, 3.2],
+            },
+        ],
+    }
+    # Left Riemann: 200*(4-2) + 800*(3-2) = 400 + 800 = 1200
+    # Nodal trapezoid on u=(0, 200, 1000), diff=(2, 1, 0): 0.5*200*(2+1) + 0.5*800*(1+0) = 300 + 400 = 700
+    # Global diff=(1.0, 0.2, 0.0): 0.5*200*(1.0+0.2) + 0.5*800*(0.2+0.0) = 120 + 80 = 200
+    # Cluster diff=(1.0, 0.8, 0.0): 0.5*200*(1.0+0.8) + 0.5*800*(0.8+0.0) = 180 + 320 = 500
+    rec = recompute_7pass_nodal_trapezoid_from_receipt(mock_receipt)
+    assert rec["K_reuse_left_riemann"] == pytest.approx(1200.0, abs=1e-12)
+    assert rec["K_reuse_trapz"] == pytest.approx(700.0, abs=1e-12)
+    assert rec["K_global_trapz"] == pytest.approx(200.0, abs=1e-12)
+    assert rec["K_cluster_trapz"] == pytest.approx(500.0, abs=1e-12)
+    assert rec["closure_error_bits"] < 1e-12
+
+    # 2) Joint dual-head records reserved-set nodal trajectory & stream-chunk diagnostic with exact closure
+    rng = np.random.Generator(np.random.PCG64(4242))
+    n_seq, seq_len = 24, 16
+    toks = [rng.integers(0, VOCAB_AA, size=seq_len, dtype=np.uint8) for _ in range(n_seq)]
+    s3dis = [rng.integers(0, VOCAB_AA, size=seq_len, dtype=np.uint8) for _ in range(n_seq)]
+    corp_j = ClosedLoopCorpus.from_sequences(
+        toks, cluster_ids=[f"c_{i % 6}" for i in range(n_seq)], struct_3di_list=s3dis
+    )
+    r_j = run_disjoint_mask_7pass(
+        corp_j,
+        PrequentialConfig(
+            n_layers=1,
+            precision="fp32",
+            target_mode="joint_seq_3di",
+            condition_mode="none",
+            n_chunks=3,
+            min_first_chunk_tokens=64,
+            chunk_min_steps=2,
+            chunk_max_steps=2,
+            chunk_eval_every=2,
+            seed=19,
+        ),
+        device="cpu",
+    )
+    assert all("L_seq_res" in c and "L_struct_3di_res" in c and "L_total_res" in c for c in r_j["chunks"])
+    assert abs(r_j["K_reuse_seq"] + r_j["K_reuse_struct_3di"] - r_j["K_reuse"]) < 1e-12
+    assert "K_reuse_stream_chunks" in r_j and "K_reuse_seq_stream_chunks" in r_j
+
+    # 3) emit-heavy-tail-pruning-control end-to-end: zero leakage, OMG==0, stratified reserved sets, matched-D control
+    h_dir = tmp_path / "holdouts"
+    out_dir = tmp_path / "heavy_out"
+    h_dir.mkdir()
+    L_seq = 60
+
+    def _mk_seq() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        return (
+            rng.integers(0, VOCAB_AA, size=L_seq, dtype=np.uint8),
+            rng.integers(0, VOCAB_AA, size=L_seq, dtype=np.uint8),
+            rng.standard_normal((L_seq, 3)).astype(np.float32),
+            np.ones(L_seq, dtype=np.uint8),
+        )
+
+    f_leaked_tok = rng.integers(0, VOCAB_AA, size=L_seq, dtype=np.uint8)
+    for s_id in range(3):
+        t0, z0, c0, m0 = _mk_seq()
+        emit_packed_npz(
+            h_dir / f"holdout_F_set{s_id}.npz",
+            tokens_list=[f_leaked_tok.copy() if s_id == 0 else t0],
+            z1_list=[z0],
+            ca_list=[c0],
+            mask_list=[m0],
+            plddt_list=[90.0],
+            cluster_ids=[0],
+            cluster_names=["CATH:9.99.99.10"],
+            seq_ids=[f"hf_{s_id}"],
+        )
+
+    # Head deep pool: 4 families x 40 seqs (with 3x2 disjoint holdout_H seqs per family)
+    head_fams = [f"CATH:1.10.{k + 1}.10" for k in range(4)]
+    for s_id in range(3):
+        ht, hz, hc, hm, hcid, hsid = [], [], [], [], [], []
+        for fi in range(4):
+            for j in range(2):
+                t, z, c, m = _mk_seq()
+                ht.append(t); hz.append(z); hc.append(c); hm.append(m)
+                hcid.append(fi); hsid.append(f"hh_{s_id}_{fi}_{j}")
+        emit_packed_npz(
+            h_dir / f"holdout_H_set{s_id}.npz",
+            tokens_list=ht, z1_list=hz, ca_list=hc, mask_list=hm,
+            plddt_list=[90.0] * len(ht), cluster_ids=hcid, cluster_names=head_fams, seq_ids=hsid,
+        )
+
+    m64_t, m64_z, m64_c, m64_m, m64_cid, m64_sid = [], [], [], [], [], []
+    for fi in range(4):
+        for j in range(40):
+            t, z, c, m = _mk_seq()
+            m64_t.append(t); m64_z.append(z); m64_c.append(c); m64_m.append(m)
+            m64_cid.append(fi); m64_sid.append(f"hd_{fi}_{j}")
+    m64_npz = tmp_path / "train_m64_deep.npz"
+    emit_packed_npz(
+        m64_npz,
+        tokens_list=m64_t, z1_list=m64_z, ca_list=m64_c, mask_list=m64_m,
+        plddt_list=[90.0] * len(m64_t), cluster_ids=m64_cid, cluster_names=head_fams, seq_ids=m64_sid,
+    )
+
+    # Tail pool: 12 valid curated families x 20 seqs + 1 OMG family + 1 F-leaked family + 1 exact F-leaked seq
+    tail_fams = [f"CATH:2.20.{k + 1}.10" for k in range(12)] + ["OMG:bad_bucket", "CATH:9.99.99.20"]
+    tl_t, tl_z, tl_c, tl_m, tl_cid, tl_sid = [], [], [], [], [], []
+    for fi in range(len(tail_fams)):
+        for j in range(20):
+            t, z, c, m = _mk_seq()
+            if fi == 0 and j == 0:
+                t = f_leaked_tok.copy()  # exact SHA duplicate of holdout_F -> must be evicted!
+            tl_t.append(t); tl_z.append(z); tl_c.append(c); tl_m.append(m)
+            tl_cid.append(fi); tl_sid.append(f"tl_{fi}_{j}")
+    tail_npz = tmp_path / "train_tail_pool.npz"
+    n_tl = len(tl_t)
+    np.savez(
+        tail_npz,
+        tokens_flat=np.concatenate(tl_t).astype(np.uint8),
+        struct_3di_flat=np.concatenate(tl_z).astype(np.uint8),
+        ca_coords_flat=np.concatenate(tl_c, axis=0).astype(np.float32),
+        coord_mask_flat=np.concatenate(tl_m).astype(np.uint8),
+        offsets=np.arange(0, (n_tl + 1) * L_seq, L_seq, dtype=np.int64),
+        lengths=np.full(n_tl, L_seq, dtype=np.int32),
+        plddt=np.full(n_tl, 90.0, dtype=np.float32),
+        cluster_ids=np.asarray(tl_cid, dtype=np.int32),
+        cluster_names=np.asarray(tail_fams, dtype=str),
+        seq_ids=np.asarray(tl_sid, dtype=str),
+    )
+
+    bp = build_parser()
+    ns = bp.parse_args(
+        [
+            "emit-heavy-tail-pruning-control",
+            "--m64-deep-npz", str(m64_npz),
+            "--tail-pool-npz", str(tail_npz),
+            "--holdouts-dir", str(h_dir),
+            "--output-dir", str(out_dir),
+            "--n-tail-families", "10",
+            "--n-cap", "8",
+            "--n-res-per-set", "2",
+            "--seed", "42",
+        ]
+    )
+    ns.func(ns)
+
+    hdoc = json.loads((out_dir / "heavy_cluster_counts.json").read_text(encoding="utf-8"))
+    assert hdoc["omg_count"] == 0
+    assert hdoc["n_head_families"] == 4
+    assert hdoc["n_tail_families"] == 10
+    assert hdoc["n_total_families"] == 14
+    assert hdoc["head_token_fraction_full"] == pytest.approx(160.0 / 240.0, abs=1e-6)
+    assert hdoc["pruned"]["n_sequences"] == 14 * 8
+    assert hdoc["pruned"]["n_clusters"] == 14
+    assert abs(hdoc["unpruned_matched"]["token_delta_vs_pruned"]) <= L_seq
+    for s_id in range(3):
+        rc = ClosedLoopCorpus.from_npz(out_dir / f"reserved_heavy_set{s_id}.npz")
+        assert rc.n_sequences == 14 * 2
+        assert np.unique(rc.cluster_ids).size == 14
+    assert all(not f.startswith("OMG:") and not f.startswith("CATH:9.99.99") for f in hdoc["cluster_counts_full"])
+
 
 
 

@@ -22,6 +22,7 @@ from src.infosd.core.io import write_json_with_sha256
 from src.infosd.closed_loop.alignment import PRE_TAKEOFF_C_FLOOR
 from src.infosd.closed_loop.data import sanitize_json
 from src.infosd.closed_loop.demand_fit import fit_inter_cluster_power_law, fit_separated_cluster_power_law
+from src.infosd.closed_loop.prequential import recompute_7pass_nodal_trapezoid_from_receipt
 from src.infosd.closed_loop.supply import extract_budget_matched_c
 
 plt.rcParams.update(

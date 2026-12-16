@@ -916,6 +916,98 @@ def _integrate_trapezoidal_gated_bits(
     return float(np.trapz(integrand, u))
 
 
+def recompute_7pass_nodal_trapezoid_from_receipt(doc: dict[str, Any]) -> dict[str, Any]:
+    """Recompute exact nodal-trapezoid (K_reuse, K_global, K_cluster) from a saved 7-pass receipt without GPU re-run."""
+    chunks = doc.get("chunks") or []
+    if not chunks:
+        raise ValueError("Receipt contains no chunks for nodal trapezoidal quadrature")
+    spans = np.asarray([float(c["chunk_tokens"]) for c in chunks], dtype=np.float64)
+    u_nodes = np.concatenate([[0.0], np.cumsum(spans)])
+    d_total = float(u_nodes[-1])
+
+    if "L_H_cal_bits_per_res_per_set" in chunks[0]:
+        lh_mat = np.asarray([c["L_H_cal_bits_per_res_per_set"] for c in chunks], dtype=np.float64)
+        lh_fin = [float(x) for x in doc["L_D_cal_per_set"]]
+    elif "L_H_cal_bits_per_res" in chunks[0]:
+        lh_mat = np.asarray([[float(c["L_H_cal_bits_per_res"])] for c in chunks], dtype=np.float64)
+        lh_fin = [float(doc.get("L_D_cal", doc["L_D"]))]
+    else:
+        raise ValueError("Receipt chunks missing L_H_cal_bits_per_res(_per_set) nodal trajectory")
+
+    n_res = min(int(lh_mat.shape[1]), len(lh_fin))
+    k_trap_per: list[float] = []
+    k_left_per: list[float] = []
+    for s_i in range(n_res):
+        lh_nodes = np.append(lh_mat[:, s_i], lh_fin[s_i])
+        lh_diff_nodes = lh_nodes - lh_fin[s_i]
+        g_0 = lh_diff_nodes > 0.0
+        k_trap_per.append(_integrate_trapezoidal_gated_bits(u_nodes, lh_diff_nodes, g_0))
+        lh_diff_left = lh_mat[:, s_i] - lh_fin[s_i]
+        k_left_per.append(float(np.sum(spans * np.where(lh_diff_left > 0.0, lh_diff_left, 0.0))))
+
+    k_trap_m, k_trap_se = _mean_and_se(k_trap_per)
+    k_left_m, k_left_se = _mean_and_se(k_left_per)
+    out: dict[str, Any] = {
+        "D_tokens": int(round(d_total)),
+        "K_reuse_trapz": float(k_trap_m),
+        "K_reuse_trapz_per_set": k_trap_per,
+        "K_reuse_trapz_se_3set": float(k_trap_se),
+        "K_reuse_trapz_bits_per_res": float(k_trap_m) / max(1.0, d_total),
+        "K_reuse_left_riemann": float(k_left_m),
+        "K_reuse_left_riemann_per_set": k_left_per,
+        "K_reuse_left_riemann_se_3set": float(k_left_se),
+    }
+
+    has_f_per_set = all("L_F_cal_bits_per_res_per_set" in c for c in chunks) and ("L_F_cal_per_set" in doc)
+    has_f_scalar = all("L_F_cal_bits_per_res" in c for c in chunks) and ("L_F_cal" in doc)
+    if has_f_per_set or has_f_scalar:
+        if has_f_per_set:
+            lf_mat = np.asarray([c["L_F_cal_bits_per_res_per_set"] for c in chunks], dtype=np.float64)
+            lf_fin = [float(x) for x in doc["L_F_cal_per_set"]]
+        else:
+            lf_mat = np.asarray([[float(c["L_F_cal_bits_per_res"])] for c in chunks], dtype=np.float64)
+            lf_fin = [float(doc["L_F_cal"])]
+        n_pair = min(n_res, int(lf_mat.shape[1]), len(lf_fin))
+        kg_per: list[float] = []
+        kc_per: list[float] = []
+        kg_r001_per: list[float] = []
+        kc_r001_per: list[float] = []
+        for s_i in range(n_pair):
+            lh_nodes = np.append(lh_mat[:, s_i], lh_fin[s_i])
+            lf_nodes = np.append(lf_mat[:, s_i], lf_fin[s_i])
+            lh_diff_nodes = lh_nodes - lh_fin[s_i]
+            lf_diff_nodes = lf_nodes - lf_fin[s_i]
+            cl_diff_nodes = lh_diff_nodes - lf_diff_nodes
+            g_0 = lh_diff_nodes > 0.0
+            g_r001 = lh_diff_nodes > DEFAULT_EPS_RES_CUTOFF
+            kg_per.append(_integrate_trapezoidal_gated_bits(u_nodes, lf_diff_nodes, g_0))
+            kc_per.append(_integrate_trapezoidal_gated_bits(u_nodes, cl_diff_nodes, g_0))
+            kg_r001_per.append(_integrate_trapezoidal_gated_bits(u_nodes, lf_diff_nodes, g_r001))
+            kc_r001_per.append(_integrate_trapezoidal_gated_bits(u_nodes, cl_diff_nodes, g_r001))
+        kg_m, kg_se = _mean_and_se(kg_per)
+        kc_m, kc_se = _mean_and_se(kc_per)
+        kg_r_m, kg_r_se = _mean_and_se(kg_r001_per)
+        kc_r_m, kc_r_se = _mean_and_se(kc_r001_per)
+        out.update(
+            {
+                "K_global_trapz": float(kg_m),
+                "K_global_trapz_per_set": kg_per,
+                "K_global_trapz_se_3set": float(kg_se),
+                "K_cluster_trapz": float(kc_m),
+                "K_cluster_trapz_per_set": kc_per,
+                "K_cluster_trapz_se_3set": float(kc_se),
+                "K_reuse_decomposed_trapz": float(kg_m + kc_m),
+                "closure_error_bits": abs(float(kg_m + kc_m) - float(k_trap_m)),
+                "K_global_trapz_res001": float(kg_r_m),
+                "K_global_trapz_res001_se_3set": float(kg_r_se),
+                "K_cluster_trapz_res001": float(kc_r_m),
+                "K_cluster_trapz_res001_se_3set": float(kc_r_se),
+                "K_reuse_decomposed_trapz_res001": float(kg_r_m + kc_r_m),
+            }
+        )
+    return out
+
+
 DEFAULT_EPS_RES_CUTOFF: float = 0.001
 
 
@@ -1656,17 +1748,24 @@ def run_disjoint_mask_7pass(
     d_total = cum_tokens
 
     spans_arr = np.asarray(chunk_token_spans, dtype=np.float64)
+    u_nodes = np.concatenate([[0.0], np.cumsum(spans_arr)])
     l_ck_arr = np.asarray(l_chunk_points, dtype=np.float64)
     lh_mat = np.asarray(lh_chunk_cal_per_set, dtype=np.float64)  # [n_chunks, n_res_sets]
     lh_fin_per = list(ev_final_raw["L_cal_per_set"])
 
-    # Primary K_reuse on calibrated reserved-set trajectory so K_reuse == K_global + K_cluster closes algebraically
+    # Primary K_reuse via nodal trapezoidal quadrature on (u_0..u_K = D) so K_reuse == K_global + K_cluster closes
+    # to machine precision while eliminating the 2x left-endpoint geometric tail bias.
     k_per_set: list[float] = []
+    k_left_per_set: list[float] = []
     for s_i in range(len(res_sets)):
-        lh_diff_s = lh_mat[:, s_i] - float(lh_fin_per[s_i])
-        w_s = lh_diff_s > 0.0
-        k_per_set.append(float(np.sum(spans_arr * np.where(w_s, lh_diff_s, 0.0))))
+        lh_nodes_s = np.append(lh_mat[:, s_i], float(lh_fin_per[s_i]))
+        lh_diff_nodes = lh_nodes_s - float(lh_fin_per[s_i])
+        g_0 = lh_diff_nodes > 0.0
+        k_per_set.append(_integrate_trapezoidal_gated_bits(u_nodes, lh_diff_nodes, g_0))
+        lh_diff_left = lh_mat[:, s_i] - float(lh_fin_per[s_i])
+        k_left_per_set.append(float(np.sum(spans_arr * np.where(lh_diff_left > 0.0, lh_diff_left, 0.0))))
     k_reuse_bits, k_se_3set = _mean_and_se(k_per_set)
+    k_left_bits, k_left_se_3set = _mean_and_se(k_left_per_set)
 
     # Diagnostic raw stream-chunk excess integral (sum_k Delta_u_k * max(0, L_chunk_k - L_D))
     k_stream_per_set = [
@@ -1729,6 +1828,9 @@ def run_disjoint_mask_7pass(
         "K_reuse_se_3set": k_se_3set,
         "K_reuse_se": float(np.std(boot_vals, ddof=1)) if cfg.n_bootstrap > 1 else 0.0,
         "K_reuse_bits_per_res": float(k_reuse_bits) / float(max(1, d_total)),
+        "K_reuse_left_riemann": float(k_left_bits),
+        "K_reuse_left_riemann_per_set": k_left_per_set,
+        "K_reuse_left_riemann_se_3set": float(k_left_se_3set),
         "K_reuse_stream_chunks": float(k_stream_bits),
         "K_reuse_stream_chunks_per_set": k_stream_per_set,
         "K_reuse_stream_chunks_se_3set": float(k_stream_se_3set),
@@ -1756,7 +1858,7 @@ def run_disjoint_mask_7pass(
         out["delta_h_global_cal"] = H_0 - float(ev_f["L_cal"])
         out["delta_h_cluster_cal"] = float(ev_f["L_cal"]) - float(ev_final_raw["L_cal"])
 
-        # Single-trajectory algebraic closure: K_global + K_cluster == K_reuse via shared gate w_s(u_k) = 1[L_H(u_k) - L_H(D) > 0]
+        # Single-trajectory nodal trapezoidal algebraic closure: K_global + K_cluster == K_reuse to 1e-12 bits
         n_f_sets_7 = len(f_sets)
         n_pair_7 = min(n_f_sets_7, len(res_sets))
         lf_fin_per = list(ev_f["L_cal_per_set"])
@@ -1767,15 +1869,17 @@ def run_disjoint_mask_7pass(
         kg_r001_per_7: list[float] = []
         kc_r001_per_7: list[float] = []
         for s_i in range(n_pair_7):
-            lh_diff_s = lh_mat[:, s_i] - float(lh_fin_per[s_i])
-            lf_diff_s = lf_mat[:, s_i] - float(lf_fin_per[s_i])
-            cl_diff_s = lh_diff_s - lf_diff_s  # == dh_cluster(D) - dh_cluster(u_k) identically
-            w_0 = lh_diff_s > 0.0
-            w_r001 = lh_diff_s > DEFAULT_EPS_RES_CUTOFF
-            kg_per_7.append(float(np.sum(spans_arr * np.where(w_0, lf_diff_s, 0.0))))
-            kc_per_7.append(float(np.sum(spans_arr * np.where(w_0, cl_diff_s, 0.0))))
-            kg_r001_per_7.append(float(np.sum(spans_arr * np.where(w_r001, lf_diff_s, 0.0))))
-            kc_r001_per_7.append(float(np.sum(spans_arr * np.where(w_r001, cl_diff_s, 0.0))))
+            lh_nodes_s = np.append(lh_mat[:, s_i], float(lh_fin_per[s_i]))
+            lf_nodes_s = np.append(lf_mat[:, s_i], float(lf_fin_per[s_i]))
+            lh_diff_nodes = lh_nodes_s - float(lh_fin_per[s_i])
+            lf_diff_nodes = lf_nodes_s - float(lf_fin_per[s_i])
+            cl_diff_nodes = lh_diff_nodes - lf_diff_nodes  # == dh_cluster(D) - dh_cluster(u_k) identically
+            g_0 = lh_diff_nodes > 0.0
+            g_r001 = lh_diff_nodes > DEFAULT_EPS_RES_CUTOFF
+            kg_per_7.append(_integrate_trapezoidal_gated_bits(u_nodes, lf_diff_nodes, g_0))
+            kc_per_7.append(_integrate_trapezoidal_gated_bits(u_nodes, cl_diff_nodes, g_0))
+            kg_r001_per_7.append(_integrate_trapezoidal_gated_bits(u_nodes, lf_diff_nodes, g_r001))
+            kc_r001_per_7.append(_integrate_trapezoidal_gated_bits(u_nodes, cl_diff_nodes, g_r001))
 
         kg_m7, kg_se7 = _mean_and_se(kg_per_7)
         kg_r001_m7, kg_r001_se7 = _mean_and_se(kg_r001_per_7)
@@ -2303,6 +2407,8 @@ def run_joint_seq_3di_prequential(
     chunk_spans: list[float] = []
     l_seq_ck: list[float] = []
     l_3di_ck: list[float] = []
+    l_seq_res_ck: list[list[float]] = []
+    l_3di_res_ck: list[list[float]] = []
     chunk_records: list[dict[str, Any]] = []
     cum_tokens = 0
     step_cursor = 0
@@ -2324,9 +2430,19 @@ def run_joint_seq_3di_prequential(
         chunk_spans = list(ckpt_j["chunk_spans"])
         l_seq_ck = list(ckpt_j["l_seq_ck"])
         l_3di_ck = list(ckpt_j["l_3di_ck"])
+        l_seq_res_ck = [list(x) for x in ckpt_j.get("l_seq_res_ck", [])]
+        l_3di_res_ck = [list(x) for x in ckpt_j.get("l_3di_res_ck", [])]
         chunk_records = list(ckpt_j["chunk_records"])
         cum_tokens = int(ckpt_j["cum_tokens"])
         step_cursor = int(ckpt_j["step_cursor"])
+        prev_res_seq_per = list(ckpt_j.get("prev_res_seq_per", [H_0] * len(res_sets)))
+        prev_res_3di_per = list(ckpt_j.get("prev_res_3di_per", [H_0] * len(res_sets)))
+    else:
+        ev_res_0 = _eval_joint_seq_3di_sets(
+            wrapped, res_sets, objective=canon, batch_size=eff_ev_bs, precision=cfg.precision, eval_seed=cfg.seed + 777, device=dev
+        )
+        prev_res_seq_per = list(ev_res_0["L_seq_per_set"])
+        prev_res_3di_per = list(ev_res_0["L_struct_3di_per_set"])
 
     for k in range(start_chunk, len(chunks)):
         c_idx = chunks[k]
@@ -2334,6 +2450,8 @@ def run_joint_seq_3di_prequential(
         ev_c = _eval_joint_seq_3di_sets(
             wrapped, [c_sub], objective=canon, batch_size=eff_ev_bs, precision=cfg.precision, eval_seed=cfg.seed + 900 + k, device=dev
         )
+        l_seq_res_ck.append(list(prev_res_seq_per))
+        l_3di_res_ck.append(list(prev_res_3di_per))
         c_toks = int(c_sub.total_tokens)
         u_left = cum_tokens
         cum_tokens += c_toks
@@ -2382,6 +2500,13 @@ def run_joint_seq_3di_prequential(
             fixed_batches=fixed_b,
         )
         step_cursor += steps_run
+        ev_res_post = _eval_joint_seq_3di_sets(
+            wrapped, res_sets, objective=canon, batch_size=eff_ev_bs, precision=cfg.precision, eval_seed=cfg.seed + 777, device=dev
+        )
+        prev_res_seq_per = list(ev_res_post["L_seq_per_set"])
+        prev_res_3di_per = list(ev_res_post["L_struct_3di_per_set"])
+        res_seq_node_mean = float(np.mean(l_seq_res_ck[-1]))
+        res_3di_node_mean = float(np.mean(l_3di_res_ck[-1]))
         chunk_records.append(
             {
                 "chunk_index": k,
@@ -2393,6 +2518,11 @@ def run_joint_seq_3di_prequential(
                 "L_seq_chunk": float(ev_c["L_seq"]),
                 "L_struct_3di_chunk": float(ev_c["L_struct_3di"]),
                 "L_total_chunk": float(ev_c["L_total"]),
+                "L_seq_res": res_seq_node_mean,
+                "L_seq_res_per_set": list(l_seq_res_ck[-1]),
+                "L_struct_3di_res": res_3di_node_mean,
+                "L_struct_3di_res_per_set": list(l_3di_res_ck[-1]),
+                "L_total_res": res_seq_node_mean + res_3di_node_mean,
             }
         )
         _save_prequential_checkpoint(
@@ -2407,6 +2537,10 @@ def run_joint_seq_3di_prequential(
                 "chunk_spans": chunk_spans,
                 "l_seq_ck": l_seq_ck,
                 "l_3di_ck": l_3di_ck,
+                "l_seq_res_ck": l_seq_res_ck,
+                "l_3di_res_ck": l_3di_res_ck,
+                "prev_res_seq_per": prev_res_seq_per,
+                "prev_res_3di_per": prev_res_3di_per,
                 "chunk_records": chunk_records,
                 "cum_tokens": int(cum_tokens),
                 "step_cursor": int(step_cursor),
@@ -2417,14 +2551,39 @@ def run_joint_seq_3di_prequential(
         wrapped, res_sets, objective=canon, batch_size=eff_ev_bs, precision=cfg.precision, eval_seed=cfg.seed + 777, device=dev
     )
     spans = np.asarray(chunk_spans, dtype=np.float64)
+    u_nodes = np.concatenate([[0.0], np.cumsum(spans)])
     ls_arr = np.asarray(l_seq_ck, dtype=np.float64)
     lx_arr = np.asarray(l_3di_ck, dtype=np.float64)
-    k_seq_per = [float(np.sum(spans * np.maximum(0.0, ls_arr - float(ld)))) for ld in ev_end["L_seq_per_set"]]
-    k_3di_per = [float(np.sum(spans * np.maximum(0.0, lx_arr - float(ld)))) for ld in ev_end["L_struct_3di_per_set"]]
-    k_tot_per = [ks + kx for ks, kx in zip(k_seq_per, k_3di_per)]
+    ls_res_mat = np.asarray(l_seq_res_ck, dtype=np.float64)  # [n_chunks, n_res_sets]
+    lx_res_mat = np.asarray(l_3di_res_ck, dtype=np.float64)  # [n_chunks, n_res_sets]
+
+    # Primary nodal-trapezoid reserved-set K_reuse with shared total gate so K_reuse == K_reuse_seq + K_reuse_struct_3di
+    k_seq_per: list[float] = []
+    k_3di_per: list[float] = []
+    k_tot_per: list[float] = []
+    for s_i in range(len(res_sets)):
+        ls_fin = float(ev_end["L_seq_per_set"][s_i])
+        lx_fin = float(ev_end["L_struct_3di_per_set"][s_i])
+        ls_diff = np.append(ls_res_mat[:, s_i], ls_fin) - ls_fin
+        lx_diff = np.append(lx_res_mat[:, s_i], lx_fin) - lx_fin
+        ltot_diff = ls_diff + lx_diff
+        g_tot = ltot_diff > 0.0
+        ks_v = _integrate_trapezoidal_gated_bits(u_nodes, ls_diff, g_tot)
+        kx_v = _integrate_trapezoidal_gated_bits(u_nodes, lx_diff, g_tot)
+        k_seq_per.append(ks_v)
+        k_3di_per.append(kx_v)
+        k_tot_per.append(ks_v + kx_v)
     k_seq_m, k_seq_se = _mean_and_se(k_seq_per)
     k_3di_m, k_3di_se = _mean_and_se(k_3di_per)
     k_tot_m, k_tot_se = _mean_and_se(k_tot_per)
+
+    # Diagnostic stream-chunk excess integrals on the exact same footing as single-target 7-pass
+    k_seq_str_per = [float(np.sum(spans * np.maximum(0.0, ls_arr - float(ld)))) for ld in ev_end["L_seq_per_set"]]
+    k_3di_str_per = [float(np.sum(spans * np.maximum(0.0, lx_arr - float(ld)))) for ld in ev_end["L_struct_3di_per_set"]]
+    k_tot_str_per = [ks + kx for ks, kx in zip(k_seq_str_per, k_3di_str_per)]
+    k_seq_str_m, _ = _mean_and_se(k_seq_str_per)
+    k_3di_str_m, _ = _mean_and_se(k_3di_str_per)
+    k_tot_str_m, k_tot_str_se = _mean_and_se(k_tot_str_per)
 
     out: dict[str, Any] = {
         "estimator": estimator,
@@ -2461,6 +2620,11 @@ def run_joint_seq_3di_prequential(
         "K_reuse_struct_3di_per_set": k_3di_per,
         "K_reuse_struct_3di_se_3set": float(k_3di_se),
         "K_reuse_bits_per_res": float(k_tot_m) / float(max(1, cum_tokens)),
+        "K_reuse_stream_chunks": float(k_tot_str_m),
+        "K_reuse_stream_chunks_per_set": k_tot_str_per,
+        "K_reuse_stream_chunks_se_3set": float(k_tot_str_se),
+        "K_reuse_seq_stream_chunks": float(k_seq_str_m),
+        "K_reuse_struct_3di_stream_chunks": float(k_3di_str_m),
         "chunks": chunk_records,
     }
     if f_holdout_corpus is not None:

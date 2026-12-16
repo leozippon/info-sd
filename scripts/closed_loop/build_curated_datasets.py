@@ -4845,6 +4845,307 @@ def cmd_emit_unpruned_matched_controls(args: argparse.Namespace) -> None:
     log(f"Emitted {len(emitted)} matched-D unpruned controls in {time.time() - t0:.2f}s")
 
 
+def _normalize_curated_family_name(raw_name: str) -> str | None:
+    """Normalize a curated CATH/Pfam family label and reject OMG:/ZLFAM/unassigned labels."""
+    s = str(raw_name).strip()
+    if not s or s.startswith(("OMG:", "ZLFAM", "singleton_", "rand_")):
+        return None
+    if s.startswith(("CATH:", "PF:")):
+        return s
+    if re.match(r"^\d+\.\d+\.\d+(\.\d+)?$", s):
+        return f"CATH:{s}"
+    if re.match(r"^PF\d+", s):
+        return f"PF:{s}"
+    return None
+
+
+def cmd_emit_heavy_tail_pruning_control(args: argparse.Namespace) -> None:
+    """Emit zero-leakage M=1,024 heavy-tailed corpus (64 deep head + 960 tail@n_cap) with pruned & matched-D controls."""
+    t0 = time.time()
+    m64_path = Path(args.m64_deep_npz)
+    tail_path = Path(args.tail_pool_npz)
+    holdouts_dir = Path(args.holdouts_dir)
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    n_tail_target = int(args.n_tail_families)
+    n_cap = int(args.n_cap)
+    n_res_per_set = max(1, int(args.n_res_per_set))
+    rng = np.random.default_rng(int(args.seed))
+
+    # 1. Collect holdout_F SHA-256 digests and family/topology labels for strict zero-leakage eviction
+    f_shas: set[str] = set()
+    f_fams: set[str] = set()
+    f_topos: set[str] = set()
+    for s_id in range(N_HOLDOUT_SETS):
+        fp = holdouts_dir / f"holdout_F_set{s_id}.npz"
+        if not fp.is_file():
+            continue
+        unp_f = _unpack_existing_npz(fp)
+        cnames_f = unp_f["cluster_names"]
+        for i, tok in enumerate(unp_f["tokens_list"]):
+            f_shas.add(hashlib.sha256(decode_tokens(tok).encode("ascii")).hexdigest())
+            if cnames_f:
+                norm = _normalize_curated_family_name(cnames_f[unp_f["cluster_ids"][i]])
+                if norm is not None:
+                    f_fams.add(norm)
+                    if norm.startswith("CATH:"):
+                        parts = norm.split(":", 1)[1].split(".")
+                        if len(parts) >= 3:
+                            f_topos.add(".".join(parts[:3]))
+
+    def _is_f_leaked_fam(fam: str) -> bool:
+        if fam in f_fams:
+            return True
+        if fam.startswith("CATH:"):
+            parts = fam.split(":", 1)[1].split(".")
+            if len(parts) >= 3 and ".".join(parts[:3]) in f_topos:
+                return True
+        return False
+
+    # Optional pre-built holdout_H_set{0,1,2}.npz for head families
+    h_sets_by_fam: list[dict[str, list[dict[str, Any]]]] = [collections.defaultdict(list) for _ in range(N_HOLDOUT_SETS)]
+    h_shas: set[str] = set()
+    for s_id in range(N_HOLDOUT_SETS):
+        hp = holdouts_dir / f"holdout_H_set{s_id}.npz"
+        if not hp.is_file():
+            continue
+        unp_h = _unpack_existing_npz(hp)
+        cnames_h = unp_h["cluster_names"]
+        for i, tok in enumerate(unp_h["tokens_list"]):
+            sha = hashlib.sha256(decode_tokens(tok).encode("ascii")).hexdigest()
+            if sha in f_shas or sha in h_shas:
+                continue
+            fam = _normalize_curated_family_name(cnames_h[unp_h["cluster_ids"][i]]) if cnames_h else None
+            if fam is None or _is_f_leaked_fam(fam):
+                continue
+            h_shas.add(sha)
+            h_sets_by_fam[s_id][fam].append(
+                {
+                    "tok": tok,
+                    "z1": unp_h["z1_list"][i],
+                    "ca": unp_h["ca_list"][i],
+                    "mask": unp_h["mask_list"][i],
+                    "plddt": unp_h["plddt_list"][i],
+                    "seq_id": unp_h["seq_ids"][i],
+                    "fam": fam,
+                    "sha": sha,
+                }
+            )
+
+    def _unpack_by_family(npz_p: Path, blocked_shas: set[str]) -> dict[str, list[dict[str, Any]]]:
+        unp = _unpack_existing_npz(npz_p)
+        cnames = unp["cluster_names"]
+        by_fam: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+        seen_local: set[str] = set()
+        for i, tok in enumerate(unp["tokens_list"]):
+            sha = hashlib.sha256(decode_tokens(tok).encode("ascii")).hexdigest()
+            if sha in blocked_shas or sha in seen_local:
+                continue
+            fam = _normalize_curated_family_name(cnames[unp["cluster_ids"][i]]) if cnames else None
+            if fam is None or _is_f_leaked_fam(fam):
+                continue
+            seen_local.add(sha)
+            by_fam[fam].append(
+                {
+                    "tok": tok,
+                    "z1": unp["z1_list"][i],
+                    "ca": unp["ca_list"][i],
+                    "mask": unp["mask_list"][i],
+                    "plddt": unp["plddt_list"][i],
+                    "seq_id": unp["seq_ids"][i],
+                    "fam": fam,
+                    "sha": sha,
+                }
+            )
+        return by_fam
+
+    # 2. Load deep head families from m64-deep-npz
+    head_by_fam = _unpack_by_family(m64_path, f_shas)
+    head_fams = sorted(head_by_fam.keys())
+    if not head_fams:
+        raise RuntimeError(f"No valid curated families found in {m64_path}")
+
+    head_train_by_fam: dict[str, list[dict[str, Any]]] = {}
+    res_sets_records: list[list[dict[str, Any]]] = [[] for _ in range(N_HOLDOUT_SETS)]
+    used_train_shas: set[str] = set()
+    used_res_shas: set[str] = set()
+
+    for fam in head_fams:
+        pool_recs = list(head_by_fam[fam])
+        # Prefer disjoint sequences from holdout_H_set{0,1,2} when available; otherwise carve from head pool
+        pool_shas = {r["sha"] for r in pool_recs}
+        ext_h_ok = all(
+            sum(1 for r in h_sets_by_fam[s_id].get(fam, []) if r["sha"] not in pool_shas and r["sha"] not in used_res_shas)
+            >= n_res_per_set
+            for s_id in range(N_HOLDOUT_SETS)
+        )
+        if ext_h_ok:
+            for s_id in range(N_HOLDOUT_SETS):
+                cands = [r for r in h_sets_by_fam[s_id][fam] if r["sha"] not in pool_shas and r["sha"] not in used_res_shas]
+                order = rng.permutation(len(cands))[:n_res_per_set]
+                for idx_c in order:
+                    rec_c = cands[int(idx_c)]
+                    res_sets_records[s_id].append(rec_c)
+                    used_res_shas.add(rec_c["sha"])
+            head_train_by_fam[fam] = pool_recs
+        else:
+            order = rng.permutation(len(pool_recs))
+            n_r_each = min(n_res_per_set, max(1, (len(pool_recs) - n_cap) // N_HOLDOUT_SETS))
+            cursor = 0
+            for s_id in range(N_HOLDOUT_SETS):
+                for _ in range(n_r_each):
+                    if cursor < len(order):
+                        rec_c = pool_recs[int(order[cursor])]
+                        res_sets_records[s_id].append(rec_c)
+                        used_res_shas.add(rec_c["sha"])
+                        cursor += 1
+            head_train_by_fam[fam] = [pool_recs[int(idx_k)] for idx_k in order[cursor:]]
+        for r in head_train_by_fam[fam]:
+            used_train_shas.add(r["sha"])
+
+    # 3. Select non-overlapping curated tail families from tail-pool-npz
+    blocked_for_tail = f_shas | used_train_shas | used_res_shas
+    tail_pool_by_fam = _unpack_by_family(tail_path, blocked_for_tail)
+    head_fam_set = set(head_fams)
+    elig_full = sorted(
+        [f for f, recs in tail_pool_by_fam.items() if f not in head_fam_set and len(recs) >= n_cap + N_HOLDOUT_SETS * n_res_per_set]
+    )
+    elig_min = sorted(
+        [f for f, recs in tail_pool_by_fam.items() if f not in head_fam_set and f not in set(elig_full) and len(recs) >= n_cap + N_HOLDOUT_SETS]
+    )
+    elig_ordered = list(rng.permutation(elig_full)) if elig_full else []
+    if len(elig_ordered) < n_tail_target and elig_min:
+        elig_ordered.extend(list(rng.permutation(elig_min)))
+    tail_fams = [str(f) for f in elig_ordered[:n_tail_target]]
+    if not tail_fams:
+        raise RuntimeError(
+            f"No non-overlapping curated tail families with >= {n_cap + N_HOLDOUT_SETS} seqs found in {tail_path}"
+        )
+
+    tail_train_by_fam: dict[str, list[dict[str, Any]]] = {}
+    for fam in tail_fams:
+        recs = list(tail_pool_by_fam[fam])
+        order = rng.permutation(len(recs))
+        n_r_each = n_res_per_set if len(recs) >= n_cap + N_HOLDOUT_SETS * n_res_per_set else 1
+        cursor = 0
+        for s_id in range(N_HOLDOUT_SETS):
+            for _ in range(n_r_each):
+                rec_c = recs[int(order[cursor])]
+                res_sets_records[s_id].append(rec_c)
+                used_res_shas.add(rec_c["sha"])
+                cursor += 1
+        chosen_tr = [recs[int(idx_k)] for idx_k in order[cursor : cursor + n_cap]]
+        tail_train_by_fam[fam] = chosen_tr
+        for r in chosen_tr:
+            used_train_shas.add(r["sha"])
+
+    # Strict zero-leakage invariant checks
+    assert used_train_shas.isdisjoint(used_res_shas), "Train/reserved SHA overlap detected"
+    assert used_train_shas.isdisjoint(f_shas), "Train/holdout_F SHA overlap detected"
+    assert used_res_shas.isdisjoint(f_shas), "Reserved/holdout_F SHA overlap detected"
+
+    all_fams = sorted(head_fams + tail_fams)
+    assert all(not f.startswith("OMG:") for f in all_fams)
+    fam_to_id = {f: idx for idx, f in enumerate(all_fams)}
+
+    def _emit_records(out_p: Path, recs: list[dict[str, Any]]) -> dict[str, Any]:
+        present_fams = sorted({r["fam"] for r in recs})
+        loc_map = {f: idx for idx, f in enumerate(present_fams)}
+        return emit_packed_npz(
+            out_p,
+            tokens_list=[r["tok"] for r in recs],
+            z1_list=[r["z1"] for r in recs],
+            ca_list=[r["ca"] for r in recs],
+            mask_list=[r["mask"] for r in recs],
+            plddt_list=[float(r["plddt"]) for r in recs],
+            cluster_ids=[loc_map[r["fam"]] for r in recs],
+            cluster_names=present_fams,
+            seq_ids=[str(r["seq_id"]) for r in recs],
+        )
+
+    # 4. Build (a) full heavy-tailed corpus, (b) pruned n_cap, (c) residue-matched unpruned uniform control, (d) 3 reserved sets
+    full_recs: list[dict[str, Any]] = []
+    pruned_recs: list[dict[str, Any]] = []
+    head_tok_full = 0
+    tail_tok_full = 0
+    for fam in head_fams:
+        recs_f = head_train_by_fam[fam]
+        full_recs.extend(recs_f)
+        head_tok_full += sum(int(r["tok"].size) for r in recs_f)
+        take = rng.permutation(len(recs_f))[: min(n_cap, len(recs_f))]
+        pruned_recs.extend([recs_f[int(i)] for i in take])
+    for fam in tail_fams:
+        recs_f = tail_train_by_fam[fam]
+        full_recs.extend(recs_f)
+        tail_tok_full += sum(int(r["tok"].size) for r in recs_f)
+        pruned_recs.extend(recs_f)
+
+    full_lens = np.asarray([int(r["tok"].size) for r in full_recs], dtype=np.int32)
+    pruned_target_toks = sum(int(r["tok"].size) for r in pruned_recs)
+    matched_sel = select_residue_budget_subset(list(range(len(full_recs))), full_lens, pruned_target_toks, rng)
+    unpruned_matched_recs = [full_recs[i] for i in matched_sel]
+
+    rec_full = _emit_records(out_dir / "train_heavy_full.npz", full_recs)
+    rec_pruned = _emit_records(out_dir / f"train_heavy_pruned_ncap{n_cap}.npz", pruned_recs)
+    rec_matched = _emit_records(out_dir / f"train_heavy_unpruned_matched_ncap{n_cap}.npz", unpruned_matched_recs)
+    res_meta: list[dict[str, Any]] = []
+    for s_id in range(N_HOLDOUT_SETS):
+        res_meta.append(_emit_records(out_dir / f"reserved_heavy_set{s_id}.npz", res_sets_records[s_id]))
+
+    def _counts_by_fam(recs: list[dict[str, Any]]) -> dict[str, int]:
+        cnt: dict[str, int] = collections.defaultdict(int)
+        for r in recs:
+            cnt[r["fam"]] += 1
+        return {f: int(cnt[f]) for f in sorted(cnt)}
+
+    tot_full_toks = max(1, head_tok_full + tail_tok_full)
+    summary_doc = {
+        "experiment": "heavy_tail_distribution_pruning_control",
+        "seed": int(args.seed),
+        "n_cap": n_cap,
+        "n_head_families": len(head_fams),
+        "n_tail_families": len(tail_fams),
+        "n_total_families": len(all_fams),
+        "omg_count": 0,
+        "head_token_fraction_full": float(head_tok_full) / float(tot_full_toks),
+        "tail_token_fraction_full": float(tail_tok_full) / float(tot_full_toks),
+        "full": {
+            "path": str(out_dir / "train_heavy_full.npz"),
+            "n_sequences": int(rec_full["n_sequences"]),
+            "total_tokens": int(rec_full["total_residues"]),
+            "n_clusters": int(rec_full["n_clusters"]),
+        },
+        "pruned": {
+            "path": str(out_dir / f"train_heavy_pruned_ncap{n_cap}.npz"),
+            "n_sequences": int(rec_pruned["n_sequences"]),
+            "total_tokens": int(rec_pruned["total_residues"]),
+            "n_clusters": int(rec_pruned["n_clusters"]),
+        },
+        "unpruned_matched": {
+            "path": str(out_dir / f"train_heavy_unpruned_matched_ncap{n_cap}.npz"),
+            "n_sequences": int(rec_matched["n_sequences"]),
+            "total_tokens": int(rec_matched["total_residues"]),
+            "n_clusters": int(rec_matched["n_clusters"]),
+            "token_delta_vs_pruned": int(rec_matched["total_residues"]) - int(rec_pruned["total_residues"]),
+        },
+        "reserved_sets": [
+            {"set_index": s_id, "n_sequences": int(rm["n_sequences"]), "total_tokens": int(rm["total_residues"]), "n_clusters": int(rm["n_clusters"])}
+            for s_id, rm in enumerate(res_meta)
+        ],
+        "head_families": head_fams,
+        "cluster_counts_full": _counts_by_fam(full_recs),
+        "cluster_counts_pruned": _counts_by_fam(pruned_recs),
+        "cluster_counts_unpruned_matched": _counts_by_fam(unpruned_matched_recs),
+    }
+    (out_dir / "heavy_cluster_counts.json").write_text(json.dumps(summary_doc, indent=2) + "\n", encoding="utf-8")
+    log(
+        f"Emitted heavy-tail pruning control in {time.time() - t0:.2f}s: M={len(all_fams)} "
+        f"(head={len(head_fams)} [{100.0 * summary_doc['head_token_fraction_full']:.1f}% tok], tail={len(tail_fams)}), "
+        f"D_full={rec_full['total_residues']:,}, D_pruned={rec_pruned['total_residues']:,}, "
+        f"D_unpruned_matched={rec_matched['total_residues']:,} (delta={int(rec_matched['total_residues']) - int(rec_pruned['total_residues']):+d})"
+    )
+
+
 def cmd_verify_local(args: argparse.Namespace) -> None:
     """Fast local CPU self-check on synthetic sequences, 3Di encoding, & burial/schema invariants."""
     with tempfile.TemporaryDirectory(prefix="infosd_curated_verify_") as td:
@@ -4964,6 +5265,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_unp_ctrl.add_argument("--pruned-dir", required=True)
     p_unp_ctrl.add_argument("--seed", type=int, default=20261213)
     p_unp_ctrl.set_defaults(func=cmd_emit_unpruned_matched_controls)
+
+    p_heavy = sub.add_parser(
+        "emit-heavy-tail-pruning-control",
+        help="Emit zero-leakage M=1,024 heavy-tailed corpus (64 deep head + 960 tail@n_cap) with pruned & matched-D controls",
+    )
+    p_heavy.add_argument("--m64-deep-npz", required=True)
+    p_heavy.add_argument("--tail-pool-npz", required=True)
+    p_heavy.add_argument("--holdouts-dir", required=True)
+    p_heavy.add_argument("--output-dir", required=True)
+    p_heavy.add_argument("--n-tail-families", type=int, default=960)
+    p_heavy.add_argument("--n-cap", type=int, default=16)
+    p_heavy.add_argument("--n-res-per-set", type=int, default=2)
+    p_heavy.add_argument("--seed", type=int, default=20261213)
+    p_heavy.set_defaults(func=cmd_emit_heavy_tail_pruning_control)
 
     p_ver = sub.add_parser("verify-local", help="Run fast offline CPU schema & burial check")
     p_ver.set_defaults(func=cmd_verify_local)
