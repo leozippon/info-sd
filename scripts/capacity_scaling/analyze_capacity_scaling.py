@@ -9,6 +9,7 @@ import json
 import math
 from pathlib import Path
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from src.infosd.capacity_scaling.scaling_law import (
@@ -131,30 +132,66 @@ def write_summaries(summary, output_dir):
         Path(str(path) + ".sha256").write_text(f"{sha256_file(path)}  {path.name}\n")
 
 
+def _is_companion(doc):
+    """Recognize task manifests and analyzer summaries stored beside run receipts."""
+    return (
+        isinstance(doc, dict)
+        and "config" not in doc
+        and ({"wave", "tasks"} <= doc.keys() or {"saturation", "fits"} <= doc.keys())
+    )
+
+
+def load_receipts(sources):
+    """Read explicit receipt files and every run receipt below directory sources."""
+    receipts = []
+    for source in sources:
+        scanned = source.is_dir()
+        paths = [source]
+        if scanned:
+            paths = sorted(
+                p
+                for p in source.rglob("*.json")
+                if not any(part.startswith(".") for part in p.relative_to(source).parts)
+            )
+        for path in paths:
+            valid = valid_receipt(path)
+            if not valid and scanned:
+                # A concurrent sync may deliver the sidecar just after the receipt.
+                time.sleep(0.05)
+                valid = valid_receipt(path)
+            if not valid:
+                raise ValueError(f"Receipt checksum mismatch: {path}")
+            doc = json.loads(path.read_text())
+            if not (scanned and _is_companion(doc)):
+                receipts.append(doc)
+    if not receipts:
+        raise ValueError("No run receipts found")
+    return receipts
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--receipts", nargs="+", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--receipts", nargs="+", type=Path, default=[Path("results/capacity_scaling")])
+    parser.add_argument("--output-dir", type=Path, help="directory for summary.json and per-table CSV files")
+    parser.add_argument("--output-json", "--output", dest="output_json", type=Path, help="summary JSON file")
     parser.add_argument("--bootstrap-draws", type=int, default=400)
     parser.add_argument("--min-rungs", type=int, default=8)
     args = parser.parse_args()
-    paths = [
-        p
-        for source in args.receipts
-        for p in (sorted(source.rglob("*.json")) if source.is_dir() else [source])
-    ]
-    if not paths:
-        parser.error("No receipts found")
+    output_dir, output_json = args.output_dir, args.output_json
+    if output_dir and output_dir.suffix == ".json":
+        if output_json:
+            parser.error("--output-dir names a JSON file but --output-json is also set")
+        output_dir, output_json = None, output_dir
+    if not (output_dir or output_json):
+        parser.error("one of --output-dir or --output-json/--output is required")
 
-    def read(path):
-        if not valid_receipt(path):
-            raise ValueError(f"Receipt checksum mismatch: {path}")
-        return json.loads(path.read_text())
-
-    write_summaries(
-        analyze(map(read, paths), bootstrap_draws=args.bootstrap_draws, min_rungs=args.min_rungs),
-        args.output_dir,
+    summary = analyze(
+        load_receipts(args.receipts), bootstrap_draws=args.bootstrap_draws, min_rungs=args.min_rungs
     )
+    if output_dir:
+        write_summaries(summary, output_dir)
+    if output_json:
+        write_json_with_sha256(output_json, summary)
 
 
 if __name__ == "__main__":

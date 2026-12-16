@@ -5,12 +5,14 @@ import math
 import multiprocessing as mp
 import os
 from pathlib import Path
+import subprocess
+import sys
 import time
 
 import numpy as np
 import pytest
 
-from scripts.capacity_scaling import run_spot_queue
+from scripts.capacity_scaling import analyze_capacity_scaling, run_spot_queue
 from scripts.capacity_scaling.analyze_capacity_scaling import analyze, write_summaries
 from scripts.capacity_scaling.build_experiment_manifests import DEFAULT_CONFIG, WAVES, build_manifest
 from scripts.capacity_scaling.run_capacity_scaling import read_manifest
@@ -88,6 +90,79 @@ def test_saturation_and_regret(tmp_path):
     assert len(scored) == 3 and all(r["P_hat"] > 0 and r["bracket"] for r in scored)
     write_summaries(summary, tmp_path)
     assert valid_receipt(tmp_path / "summary.json") and valid_receipt(tmp_path / "saturation.csv")
+
+
+def test_mid_wave_directory_analysis(tmp_path):
+    root = tmp_path / "results/capacity_scaling"
+    manifest = build_manifest(json.loads(DEFAULT_CONFIG.read_text()), "primary_ar")
+    write_json_with_sha256(root / "manifests/primary_ar.json", manifest)
+    rungs = {"dense_transformer": 3, "sparse_moe": 2, "gated_conv": 2}
+    for arch, count in rungs.items():
+        for rung, row in zip(LADDER_RUNGS, _ladder()[:count]):
+            receipt = dict(
+                row,
+                dataset="inter_cluster_M4",
+                arch=arch,
+                objective="ar",
+                rung=rung,
+                D=1000,
+                cluster_counts=[32] * 4,
+                config={"role": "calibration"},
+            )
+            write_json_with_sha256(root / f"inter_cluster_M4/{arch}/ar/{rung}.json", receipt)
+    (root / "inter_cluster_M4/gated_conv/ar/.r02.tmp.json").write_text("{")
+    (root / ".rsync").mkdir()
+    (root / ".rsync/r02.json").write_text("{")
+
+    def run(*args):
+        command = [sys.executable, "-B", analyze_capacity_scaling.__file__, "--bootstrap-draws", "10", *args]
+        return subprocess.run([str(a) for a in command], cwd=tmp_path, capture_output=True, text=True)
+
+    # Outputs inside the default receipt root must not disturb the later runs.
+    outputs = {
+        root / "analysis/summary.json": ("--output-dir", root / "analysis"),
+        root / "summary.json": ("--output-json", root / "summary.json"),
+        root / "alias.json": ("--output", root / "alias.json"),
+        root / "suffix.json": ("--output-dir", root / "suffix.json"),
+    }
+    for path, args in outputs.items():
+        result = run(*args)
+        assert result.returncode == 0, result.stderr
+        assert valid_receipt(path)
+        summary = json.loads(path.read_text())
+        assert {r["arch"] for r in summary["saturation"]} == set(rungs)
+        assert {r["status"] for r in summary["saturation"]} == {"refused_insufficient_rungs"}
+        assert {r["status"] for r in summary["fits"]} == {"refused_insufficient_data"}
+    assert valid_receipt(root / "analysis/saturation.csv")
+    assert run().returncode == 2
+
+    result = run("--receipts", root / "manifests", "--output-json", tmp_path / "empty.json")
+    assert result.returncode != 0 and "No run receipts found" in result.stderr
+    malformed = root / "inter_cluster_M4/gated_conv/ar/r03.json"
+    write_json_with_sha256(malformed, {"arch": "gated_conv"})
+    result = run("--output-json", tmp_path / "malformed.json")
+    assert result.returncode != 0 and "KeyError: 'config'" in result.stderr
+    Path(f"{malformed}.sha256").unlink()
+    result = run("--output-json", tmp_path / "unsealed.json")
+    assert result.returncode != 0 and f"Receipt checksum mismatch: {malformed.relative_to(tmp_path)}" in result.stderr
+    assert not list(tmp_path.glob("*.json"))
+
+
+def test_scan_waits_once_for_late_sidecar(tmp_path, monkeypatch):
+    path = tmp_path / "r00.json"
+    write_json_with_sha256(path, {"config": {}})
+    sidecar = Path(f"{path}.sha256")
+    content = sidecar.read_text()
+    sidecar.unlink()
+    delays = []
+
+    def deliver_sidecar(seconds):
+        delays.append(seconds)
+        sidecar.write_text(content)
+
+    monkeypatch.setattr(analyze_capacity_scaling.time, "sleep", deliver_sidecar)
+    assert analyze_capacity_scaling.load_receipts([tmp_path]) == [{"config": {}}]
+    assert delays == [0.05]
 
 
 def test_saturation_refusals():
