@@ -7,7 +7,11 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from .backbone import H_0
-from .prequential import recompute_7pass_nodal_trapezoid_from_receipt
+from .prequential import (
+    _integrate_trapezoidal_gated_bits,
+    _mean_and_se,
+    recompute_7pass_nodal_trapezoid_from_receipt,
+)
 
 
 def _eval_broken_stick_sse(
@@ -455,3 +459,239 @@ def compute_cpreq_and_blind_extrapolation(
         "c_preq_summary": c_stats,
         "by_dataset": rows,
     }
+
+
+def extract_prefix_node_metrics(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract calibrated prefix-node metrics from one single-prefix alignment receipt."""
+    ckpts = sorted(receipt.get("checkpoints") or [], key=lambda c: float(c.get("epoch", 0.0)))
+    if not ckpts:
+        raise ValueError("Prefix-node receipt has no checkpoints")
+
+    lh_vals: list[float] = []
+    dcal_h_vals: list[float] = []
+    dcal_f_vals: list[float] = []
+    for c in ckpts:
+        lh_cal = float(c.get("L_H_cal", H_0 - float(c.get("delta_h_reuse_cal", c.get("delta_h_reuse", 0.0)))))
+        dcal_h = float(c.get("delta_cal_H", max(0.0, float(c.get("L_H", lh_cal)) - lh_cal)))
+        dcal_f = float(c.get("delta_cal", 0.0))
+        lh_vals.append(lh_cal)
+        dcal_h_vals.append(dcal_h)
+        dcal_f_vals.append(dcal_f)
+
+    best_idx = int(np.argmin(lh_vals))
+    best_c = ckpts[best_idx]
+    lh_best = float(lh_vals[best_idx])
+
+    raw_lh_per = best_c.get("L_H_cal_per_set")
+    if isinstance(raw_lh_per, list) and raw_lh_per:
+        lh_per_set = [float(x) for x in raw_lh_per]
+    else:
+        lh_per_set = [lh_best]
+
+    lf_best = float(best_c["L_F_cal"]) if best_c.get("L_F_cal") is not None else None
+    raw_lf_per = best_c.get("L_F_cal_per_set")
+    if isinstance(raw_lf_per, list) and raw_lf_per:
+        lf_per_set: list[float] | None = [float(x) for x in raw_lf_per]
+    elif lf_best is not None:
+        lf_per_set = [lf_best] * len(lh_per_set)
+    else:
+        lf_per_set = None
+
+    pl = receipt.get("prefix_ladder") if isinstance(receipt.get("prefix_ladder"), Mapping) else None
+    u_tokens = int(pl["actual_tokens"]) if (pl and pl.get("actual_tokens") is not None) else int(receipt.get("D", 0))
+    prefix_idx = int(pl["prefix_index"]) if (pl and pl.get("prefix_index") is not None) else None
+    num_pref = int(pl["num_prefixes"]) if (pl and pl.get("num_prefixes") is not None) else None
+    target_tok = int(pl["target_tokens"]) if (pl and pl.get("target_tokens") is not None) else u_tokens
+    full_d = int(pl["full_D_tokens"]) if (pl and pl.get("full_D_tokens") is not None) else u_tokens
+
+    return {
+        "prefix_index": prefix_idx,
+        "num_prefixes": num_pref,
+        "target_tokens": target_tok,
+        "u_tokens": u_tokens,
+        "full_D_tokens": full_d,
+        "n_sequences": int(receipt.get("n_train_sequences", pl.get("n_sequences", 0) if pl else 0)),
+        "group_name": str(receipt.get("group_name", "")),
+        "objective": str(receipt.get("objective", "mlm_15")),
+        "n_layers": int(receipt["n_layers"]),
+        "P": int(receipt.get("P", 0)),
+        "weight_decay": float(receipt.get("weight_decay", 0.0)),
+        "total_epochs": int(receipt.get("total_epochs", 150)),
+        "target_tokens_per_step": int(receipt.get("target_tokens_per_step", pl.get("target_tokens_per_step", 65536) if pl else 65536)),
+        "L_H_cal": lh_best,
+        "L_H_cal_per_set": lh_per_set,
+        "L_F_cal_at_best": lf_best,
+        "L_F_cal_per_set_at_best": lf_per_set,
+        "best_epoch": float(best_c.get("epoch", 0.0)),
+        "delta_cal_at_best": float(dcal_h_vals[best_idx]),
+        "max_delta_cal": float(max(dcal_h_vals)),
+        "delta_cal_F_at_best": float(dcal_f_vals[best_idx]),
+        "max_delta_cal_F": float(max(dcal_f_vals)),
+        "final_L_H_cal": float(lh_vals[-1]),
+        "n_checkpoints": len(ckpts),
+    }
+
+
+def compute_block_ladder_integral(
+    nodes: Sequence[Mapping[str, Any]],
+    *,
+    h_0: float = H_0,
+) -> dict[str, Any]:
+    """Compute gated nodal-trapezoid K_preq (and 3-set SE + algebraic K_global/K_cluster) from prefix nodes.
+
+    Prepends anchor node ``(u_0 = 0, L_H_cal(0) = h_0)`` and integrates
+    ``sum_k 0.5 * (u_{k+1} - u_k) * ([L(u_k) - L(u_K)]_+ + [L(u_{k+1}) - L(u_K)]_+)``.
+    """
+    if not nodes:
+        raise ValueError("Cannot integrate empty block-ladder node list")
+    ordered = sorted(nodes, key=lambda n: (int(n["u_tokens"]), int(n.get("prefix_index") or 0)))
+    u_pos = [float(n["u_tokens"]) for n in ordered]
+    if u_pos[0] <= 0.0:
+        raise ValueError(f"Prefix token counts must be strictly positive, got {u_pos[0]}")
+    for i in range(1, len(u_pos)):
+        if u_pos[i] < u_pos[i - 1]:
+            raise ValueError("Prefix token counts must be non-decreasing")
+
+    u_nodes = np.asarray([0.0] + u_pos, dtype=np.float64)
+    d_total = float(u_nodes[-1])
+
+    per_set_lists = [
+        [float(x) for x in (n.get("L_H_cal_per_set") or [float(n["L_H_cal"])])]
+        for n in ordered
+    ]
+    n_sets = min(len(ps) for ps in per_set_lists)
+    if n_sets <= 0:
+        raise ValueError("Prefix nodes missing L_H_cal values")
+
+    k_per_set: list[float] = []
+    for s_i in range(n_sets):
+        lh_nodes = np.asarray([float(h_0)] + [ps[s_i] for ps in per_set_lists], dtype=np.float64)
+        l_d_s = float(lh_nodes[-1])
+        diff = lh_nodes - l_d_s
+        gate = diff > 0.0
+        k_per_set.append(_integrate_trapezoidal_gated_bits(u_nodes, diff, gate))
+
+    k_mean, k_se = _mean_and_se(k_per_set)
+    lh_mean_nodes = np.asarray([float(h_0)] + [float(n["L_H_cal"]) for n in ordered], dtype=np.float64)
+    l_d_mean = float(lh_mean_nodes[-1])
+    diff_mean = lh_mean_nodes - l_d_mean
+    k_scalar = _integrate_trapezoidal_gated_bits(u_nodes, diff_mean, diff_mean > 0.0)
+
+    # Per-segment contributions (bits) on the mean trajectory
+    seg_bits: list[float] = []
+    for i in range(len(u_nodes) - 1):
+        du = float(u_nodes[i + 1] - u_nodes[i])
+        y0 = max(0.0, float(diff_mean[i]))
+        y1 = max(0.0, float(diff_mean[i + 1]))
+        seg_bits.append(0.5 * du * (y0 + y1))
+
+    out: dict[str, Any] = {
+        "n_nodes": len(ordered),
+        "D_tokens": int(round(d_total)),
+        "u_nodes": [float(x) for x in u_nodes],
+        "L_H_cal_nodes": [float(x) for x in lh_mean_nodes],
+        "L_D_cal": l_d_mean,
+        "K_preq": float(k_mean),
+        "K_preq_scalar_mean_curve": float(k_scalar),
+        "K_preq_per_set": k_per_set,
+        "K_preq_se_3set": float(k_se),
+        "K_preq_bits_per_res": float(k_mean) / max(1.0, d_total),
+        "segment_contributions_bits": seg_bits,
+    }
+
+    has_lf = all(n.get("L_F_cal_per_set_at_best") is not None or n.get("L_F_cal_at_best") is not None for n in ordered)
+    if has_lf:
+        lf_lists = [
+            [float(x) for x in (n.get("L_F_cal_per_set_at_best") or [float(n["L_F_cal_at_best"])] * n_sets)]
+            for n in ordered
+        ]
+        n_pair = min(n_sets, *(len(ls) for ls in lf_lists))
+        kg_per: list[float] = []
+        kc_per: list[float] = []
+        for s_i in range(n_pair):
+            lh_nodes = np.asarray([float(h_0)] + [ps[s_i] for ps in per_set_lists], dtype=np.float64)
+            lf_nodes = np.asarray([float(h_0)] + [ls[s_i] for ls in lf_lists], dtype=np.float64)
+            lh_diff = lh_nodes - float(lh_nodes[-1])
+            lf_diff = lf_nodes - float(lf_nodes[-1])
+            cl_diff = lh_diff - lf_diff
+            gate = lh_diff > 0.0
+            kg_per.append(_integrate_trapezoidal_gated_bits(u_nodes, lf_diff, gate))
+            kc_per.append(_integrate_trapezoidal_gated_bits(u_nodes, cl_diff, gate))
+        kg_m, kg_se = _mean_and_se(kg_per)
+        kc_m, kc_se = _mean_and_se(kc_per)
+        out.update(
+            {
+                "L_F_cal_end": float(ordered[-1].get("L_F_cal_at_best", float("nan"))),
+                "K_global": float(kg_m),
+                "K_global_per_set": kg_per,
+                "K_global_se_3set": float(kg_se),
+                "K_cluster": float(kc_m),
+                "K_cluster_per_set": kc_per,
+                "K_cluster_se_3set": float(kc_se),
+                "closure_error_bits": abs(float(kg_m + kc_m) - float(k_mean)),
+            }
+        )
+    return out
+
+
+def compute_lower_envelope_nodes(
+    nodes_by_layer: Mapping[int, Sequence[Mapping[str, Any]]],
+    *,
+    h_0: float = H_0,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Construct pointwise lower envelope L*(u_k) = min_L L_H_cal(u_k; L) and integrate via trapezoid."""
+    if not nodes_by_layer:
+        raise ValueError("nodes_by_layer cannot be empty")
+
+    # Bucket candidates by prefix_index (when available) or u_tokens
+    by_key: dict[tuple[int, int], list[tuple[int, Mapping[str, Any]]]] = {}
+    for layer_id in sorted(int(l) for l in nodes_by_layer.keys()):
+        for nd in nodes_by_layer[layer_id]:
+            p_idx = int(nd["prefix_index"]) if nd.get("prefix_index") is not None else -1
+            u_tok = int(nd["u_tokens"])
+            key = (p_idx, u_tok) if p_idx > 0 else (-1, u_tok)
+            by_key.setdefault(key, []).append((layer_id, nd))
+
+    # Merge keys that share the same prefix_index > 0 (preferring consistent u_tokens)
+    grouped: dict[int, list[tuple[int, Mapping[str, Any]]]] = {}
+    fallback_idx = 0
+    for (p_idx, u_tok), items in sorted(by_key.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        g_key = p_idx if p_idx > 0 else (10_000_000 + u_tok + fallback_idx)
+        fallback_idx += 1
+        grouped.setdefault(g_key, []).extend(items)
+
+    envelope_nodes: list[dict[str, Any]] = []
+    for _gk, candidates in sorted(
+        grouped.items(),
+        key=lambda kv: (int(kv[1][0][1]["u_tokens"]), int(kv[1][0][1].get("prefix_index") or 0)),
+    ):
+        # Tie-break toward smaller (more parsimonious) n_layers
+        win_l, win_nd = min(candidates, key=lambda pair: (float(pair[1]["L_H_cal"]), int(pair[0])))
+        l_map = {str(l_id): float(nd["L_H_cal"]) for l_id, nd in sorted(candidates, key=lambda x: x[0])}
+        env_node: dict[str, Any] = {
+            "prefix_index": win_nd.get("prefix_index"),
+            "num_prefixes": win_nd.get("num_prefixes"),
+            "target_tokens": int(win_nd.get("target_tokens", win_nd["u_tokens"])),
+            "u_tokens": int(win_nd["u_tokens"]),
+            "full_D_tokens": int(win_nd.get("full_D_tokens", win_nd["u_tokens"])),
+            "L_H_cal": float(win_nd["L_H_cal"]),
+            "L_H_cal_per_set": list(win_nd.get("L_H_cal_per_set") or [float(win_nd["L_H_cal"])]),
+            "L_F_cal_at_best": win_nd.get("L_F_cal_at_best"),
+            "L_F_cal_per_set_at_best": (
+                list(win_nd["L_F_cal_per_set_at_best"])
+                if win_nd.get("L_F_cal_per_set_at_best") is not None
+                else None
+            ),
+            "winning_n_layers": int(win_l),
+            "best_epoch": float(win_nd.get("best_epoch", 0.0)),
+            "delta_cal_at_best": float(win_nd.get("delta_cal_at_best", 0.0)),
+            "max_delta_cal": float(win_nd.get("max_delta_cal", 0.0)),
+            "n_scales_available": len(candidates),
+            "L_H_cal_by_layer": l_map,
+        }
+        envelope_nodes.append(env_node)
+
+    integral = compute_block_ladder_integral(envelope_nodes, h_0=h_0)
+    integral["winning_n_layers_by_prefix"] = [int(n["winning_n_layers"]) for n in envelope_nodes]
+    integral["candidate_layers"] = sorted(int(l) for l in nodes_by_layer.keys())
+    return envelope_nodes, integral

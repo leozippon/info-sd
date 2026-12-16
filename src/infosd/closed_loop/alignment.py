@@ -53,6 +53,9 @@ ALIGNMENT_GROUPS: dict[str, dict[str, Any]] = {
 }
 
 ALIGNMENT_CHECKPOINT_EPOCHS: tuple[float, ...] = (0.0, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 40.0, 80.0, 150.0)
+PREFIX_LADDER_CHECKPOINT_EPOCHS: tuple[float, ...] = (
+    0.0, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 40.0, 60.0, 80.0, 100.0, 125.0, 150.0,
+)
 ALIGNMENT_PROBE_EPOCHS: tuple[int, ...] = (0, 1, 2, 5, 10, 20, 40, 80, 150)
 
 
@@ -72,6 +75,57 @@ def scale_alignment_checkpoint_epochs(total_epochs: int) -> tuple[float, ...]:
     scaled.add(0.0)
     scaled.add(float(total_epochs))
     return tuple(sorted(scaled))
+
+
+def scale_prefix_ladder_checkpoint_epochs(total_epochs: int) -> tuple[float, ...]:
+    """Scale dense 16-point prefix-ladder checkpoint schedule proportionally to total_epochs."""
+    if int(total_epochs) == 150:
+        return PREFIX_LADDER_CHECKPOINT_EPOCHS
+    ratio = float(total_epochs) / 150.0
+    scaled = {round(float(e) * ratio, 4) for e in PREFIX_LADDER_CHECKPOINT_EPOCHS}
+    scaled.add(0.0)
+    scaled.add(float(total_epochs))
+    return tuple(sorted(scaled))
+
+
+def resolve_prefix_node_budget(
+    actual_tokens: int,
+    *,
+    base_tokens_per_step: int = 65_536,
+    base_epochs: int = 150,
+    min_total_steps: int = 2400,
+    base_lr_mult: float = 1.0,
+) -> dict[str, Any]:
+    """Auto-scale per-step batch, sqrt-batch LR factor, and epoch floor for a prefix node u_k.
+
+    Preserves base_tokens_per_step, base_lr_mult, and base_epochs identically at full corpus D
+    whenever u_K // 16 >= base_tokens_per_step and base_epochs * steps_per_epoch >= min_total_steps.
+    """
+    u_k = max(1, int(actual_tokens))
+    base_tps = max(1, int(base_tokens_per_step))
+    base_ep = max(1, int(base_epochs))
+    min_steps = max(0, int(min_total_steps))
+    eff_tps = min(base_tps, max(2048, int(u_k // 16)))
+    if eff_tps < base_tps:
+        lr_scale = max(0.35, math.sqrt(float(eff_tps) / float(base_tps)))
+    else:
+        lr_scale = 1.0
+    eff_lr_mult = float(base_lr_mult) * float(lr_scale)
+    est_steps_per_epoch = max(1.0, float(u_k) / float(eff_tps))
+    eff_total_epochs = (
+        max(base_ep, int(math.ceil(float(min_steps) / est_steps_per_epoch)))
+        if min_steps > 0
+        else base_ep
+    )
+    return {
+        "target_tokens_per_step": int(eff_tps),
+        "lr_mult": float(eff_lr_mult),
+        "lr_scale_factor": float(lr_scale),
+        "total_epochs": int(eff_total_epochs),
+        "est_steps_per_epoch": float(est_steps_per_epoch),
+        "est_total_steps": int(round(eff_total_epochs * est_steps_per_epoch)),
+        "min_total_steps": int(min_steps),
+    }
 
 
 PRE_TAKEOFF_C_FLOOR: float = 1e-4
@@ -180,6 +234,7 @@ class AlignmentRunConfig:
     use_compile: bool = False
     early_stop_post_emem: bool = False
     early_stop_min_steps: int = 3000
+    prefix_ladder_meta: dict[str, Any] | None = None
 
 
 def _evaluate_three_tier_metrics(
@@ -695,6 +750,7 @@ def run_alignment_experiment(
         "P_star_c_150": p_star_150_val,
         "eta_c_150": eta_150_val,
         "total_epochs": int(cfg.total_epochs),
+        "target_tokens_per_step": int(cfg.target_tokens_per_step),
         "cooldown_start_epoch": eff_cooldown_start,
         "checkpoint_epochs": list(eff_ckpt_epochs),
         "use_compile": bool(cfg.use_compile),
@@ -705,6 +761,8 @@ def run_alignment_experiment(
         "converged_plateau": converged_plateau,
         "checkpoints": checkpoints,
     })
+    if cfg.prefix_ladder_meta is not None:
+        receipt["prefix_ladder"] = sanitize_json(dict(cfg.prefix_ladder_meta))
 
     if rank == 0:
         if output_json is not None:

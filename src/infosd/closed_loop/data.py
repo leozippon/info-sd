@@ -1461,3 +1461,74 @@ def build_token_budgeted_batches(
     if cur:
         batches.append(np.asarray(cur, dtype=np.int64))
     return batches
+
+
+def slice_geometric_prefix_corpus(
+    corpus: ClosedLoopCorpus,
+    prefix_index: int,
+    *,
+    num_prefixes: int = 10,
+    min_tokens: int = 4096,
+    shuffle_seed: int = 20261213,
+) -> tuple[ClosedLoopCorpus, dict[str, Any]]:
+    """Slice deterministic nested geometric prefix k in 1..num_prefixes from corpus.
+
+    Permutes sequence indices once with ``PCG64(shuffle_seed)``, computes geometric target token
+    budgets ``u_k = u_min * (D / u_min) ** ((k - 1) / (K - 1))`` with ``u_K = D``, and selects
+    strictly increasing nested prefixes ``perm[:m_1] subset ... subset perm[:m_K]`` (all sequences
+    at ``k == K``).
+    """
+    k = int(prefix_index)
+    n_pref = int(num_prefixes)
+    if n_pref < 1:
+        raise ValueError(f"num_prefixes must be >= 1, got {num_prefixes}")
+    if not (1 <= k <= n_pref):
+        raise ValueError(f"prefix_index must be in 1..{n_pref}, got {prefix_index}")
+    n_seq = int(corpus.n_sequences)
+    full_d = int(corpus.total_tokens)
+    if n_seq <= 0 or full_d <= 0:
+        raise ValueError("Cannot slice geometric prefix from empty corpus")
+
+    rng = np.random.Generator(np.random.PCG64(int(shuffle_seed)))
+    perm = rng.permutation(n_seq)
+    cum_tokens = np.cumsum(corpus.lengths[perm], dtype=np.int64)
+
+    u_min = float(min(max(1, int(min_tokens)), full_d))
+    if n_pref == 1:
+        targets = [float(full_d)]
+    else:
+        ratio = float(full_d) / u_min
+        targets = [
+            u_min * (ratio ** (float(j - 1) / float(n_pref - 1)))
+            for j in range(1, n_pref + 1)
+        ]
+        targets[-1] = float(full_d)
+
+    m_counts: list[int] = []
+    for j in range(n_pref):
+        if j == n_pref - 1:
+            m_j = n_seq
+        else:
+            t_req = int(math.ceil(targets[j]))
+            raw_m = int(np.searchsorted(cum_tokens, t_req, side="left")) + 1
+            raw_m = min(n_seq, max(1, raw_m))
+            if n_seq >= n_pref:
+                min_allowed = (m_counts[-1] + 1) if m_counts else 1
+                max_allowed = n_seq - (n_pref - 1 - j)
+                m_j = min(max(raw_m, min_allowed), max_allowed)
+            else:
+                m_j = raw_m
+        m_counts.append(int(m_j))
+
+    m_k = m_counts[k - 1]
+    sub = corpus.subset(perm[:m_k])
+    meta: dict[str, Any] = {
+        "prefix_index": k,
+        "num_prefixes": n_pref,
+        "target_tokens": int(round(targets[k - 1])),
+        "actual_tokens": int(sub.total_tokens),
+        "n_sequences": int(sub.n_sequences),
+        "full_D_tokens": full_d,
+        "shuffle_seed": int(shuffle_seed),
+    }
+    return sub, meta

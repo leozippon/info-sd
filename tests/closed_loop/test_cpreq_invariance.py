@@ -14,6 +14,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.closed_loop.analyze_cpreq_invariance import analyze_cpreq_invariance
+from scripts.closed_loop.analyze_parallel_block_ladder import analyze_parallel_block_ladder
 from scripts.closed_loop.build_curated_datasets import (
     _cluster_dist_jsd_tv,
     build_kmer_inverted_index,
@@ -24,10 +25,13 @@ from scripts.closed_loop.build_curated_datasets import (
 from scripts.closed_loop.run_alignment_dynamics import main as align_cli_main
 from src.infosd.closed_loop.alignment import (
     ALIGNMENT_CHECKPOINT_EPOCHS,
+    PREFIX_LADDER_CHECKPOINT_EPOCHS,
     AlignmentRunConfig,
     default_cooldown_start_epoch,
+    resolve_prefix_node_budget,
     run_alignment_experiment,
     scale_alignment_checkpoint_epochs,
+    scale_prefix_ladder_checkpoint_epochs,
 )
 from src.infosd.closed_loop.backbone import (
     H_0,
@@ -37,10 +41,12 @@ from src.infosd.closed_loop.backbone import (
     resolve_calibrated_lrs,
 )
 from src.infosd.closed_loop.cpreq_analysis import (
+    compute_block_ladder_integral,
     compute_cpreq_and_blind_extrapolation,
+    compute_lower_envelope_nodes,
     fit_broken_stick_knee,
 )
-from src.infosd.closed_loop.data import ClosedLoopCorpus
+from src.infosd.closed_loop.data import ClosedLoopCorpus, slice_geometric_prefix_corpus
 
 
 def test_fit_broken_stick_knee_exact_recovery_ci_and_bifurcation() -> None:
@@ -433,3 +439,317 @@ def test_build_cpreq_invariance_suite_zero_leakage_jsd_and_nested_tiers(tmp_path
     # Sanity check _cluster_dist_jsd_tv exact zero on identical distributions
     jsd0, tv0 = _cluster_dist_jsd_tv({"a": 10, "b": 20}, {"a": 5, "b": 10})
     assert jsd0 == pytest.approx(0.0, abs=1e-12) and tv0 == pytest.approx(0.0, abs=1e-12)
+
+
+def test_geometric_prefix_slicing_budget_and_cli_e2e(tmp_path: Path) -> None:
+    """Verify deterministic geometric prefix slicing, auto-scaled budget parity at D, and --prefix-index CLI."""
+    rng = np.random.Generator(np.random.PCG64(4242))
+    seqs = [rng.integers(0, VOCAB_AA, size=int(rng.integers(60, 140)), dtype=np.uint8) for _ in range(40)]
+    corpus = ClosedLoopCorpus.from_sequences(seqs)
+
+    # 1) Determinism, strict monotonicity, exact prefix nesting, and exact u_K == D
+    subs: list[ClosedLoopCorpus] = []
+    metas: list[dict[str, object]] = []
+    for k in range(1, 11):
+        sub_k, meta_k = slice_geometric_prefix_corpus(
+            corpus, k, num_prefixes=10, min_tokens=200, shuffle_seed=20261213
+        )
+        sub_k2, meta_k2 = slice_geometric_prefix_corpus(
+            corpus, k, num_prefixes=10, min_tokens=200, shuffle_seed=20261213
+        )
+        assert list(sub_k.seq_ids) == list(sub_k2.seq_ids)
+        assert meta_k == meta_k2
+        subs.append(sub_k)
+        metas.append(meta_k)
+
+    for i in range(9):
+        assert subs[i].n_sequences < subs[i + 1].n_sequences
+        assert subs[i].total_tokens < subs[i + 1].total_tokens
+        assert list(subs[i + 1].seq_ids[: subs[i].n_sequences]) == list(subs[i].seq_ids)
+    assert subs[-1].n_sequences == corpus.n_sequences
+    assert subs[-1].total_tokens == corpus.total_tokens
+    assert metas[-1]["actual_tokens"] == corpus.total_tokens
+    assert metas[-1]["full_D_tokens"] == corpus.total_tokens
+
+    with pytest.raises(ValueError, match="prefix_index"):
+        slice_geometric_prefix_corpus(corpus, 0, num_prefixes=10)
+    with pytest.raises(ValueError, match="prefix_index"):
+        slice_geometric_prefix_corpus(corpus, 11, num_prefixes=10)
+
+    # 2) Budget auto-scaling: exact parity at u_K = 16M & 2M; step floor & mild LR scaling at small u_k
+    b_16m = resolve_prefix_node_budget(16_384_000, base_tokens_per_step=65_536, base_epochs=150, min_total_steps=2400)
+    assert b_16m["target_tokens_per_step"] == 65_536
+    assert b_16m["lr_scale_factor"] == pytest.approx(1.0)
+    assert b_16m["lr_mult"] == pytest.approx(1.0)
+    assert b_16m["total_epochs"] == 150
+
+    b_2m = resolve_prefix_node_budget(2_000_000, base_tokens_per_step=65_536, base_epochs=150, min_total_steps=2400)
+    assert b_2m["target_tokens_per_step"] == 65_536
+    assert b_2m["lr_scale_factor"] == pytest.approx(1.0)
+    assert b_2m["total_epochs"] == 150
+
+    b_mid = resolve_prefix_node_budget(524_288, base_tokens_per_step=65_536, base_epochs=150, min_total_steps=2400)
+    assert b_mid["target_tokens_per_step"] == 32_768
+    assert b_mid["lr_scale_factor"] == pytest.approx(math.sqrt(0.5), rel=1e-6)
+    assert b_mid["total_epochs"] == 150
+
+    b_tiny = resolve_prefix_node_budget(4096, base_tokens_per_step=65_536, base_epochs=150, min_total_steps=2400)
+    assert b_tiny["target_tokens_per_step"] == 2048
+    assert b_tiny["lr_scale_factor"] == pytest.approx(0.35)
+    assert b_tiny["total_epochs"] == 1200
+    assert b_tiny["est_total_steps"] >= 2400
+
+    assert scale_prefix_ladder_checkpoint_epochs(150) == PREFIX_LADDER_CHECKPOINT_EPOCHS
+    ck300 = scale_prefix_ladder_checkpoint_epochs(300)
+    assert ck300[0] == 0.0 and ck300[-1] == 300.0 and len(ck300) == len(PREFIX_LADDER_CHECKPOINT_EPOCHS)
+
+    # 3) End-to-end CLI invocation with --prefix-index + --auto-scale-prefix-budget
+    def _save_corpus(c: ClosedLoopCorpus, path: Path) -> None:
+        np.savez(
+            path,
+            tokens_flat=c.tokens_flat,
+            offsets=c.offsets,
+            lengths=c.lengths,
+            cluster_ids=c.cluster_ids,
+            fold_ids=c.fold_ids,
+            seq_ids=c.seq_ids,
+        )
+
+    tr_npz = tmp_path / "train.npz"
+    h_npz = tmp_path / "holdout_H.npz"
+    f_npz = tmp_path / "holdout_F.npz"
+    _save_corpus(corpus, tr_npz)
+    _save_corpus(ClosedLoopCorpus.from_sequences([rng.integers(0, VOCAB_AA, size=60, dtype=np.uint8) for _ in range(6)]), h_npz)
+    _save_corpus(ClosedLoopCorpus.from_sequences([rng.integers(0, VOCAB_AA, size=60, dtype=np.uint8) for _ in range(6)]), f_npz)
+
+    out_json = tmp_path / "mlm15_L1_k2.json"
+    rc = align_cli_main(
+        [
+            "--train-npz", str(tr_npz),
+            "--homolog-npz", str(h_npz),
+            "--unseen-fold-npz", str(f_npz),
+            "--dataset-tag", "toy_prefix_ds",
+            "--objective", "mlm_15",
+            "--n-layers", "1",
+            "--precision", "fp32",
+            "--target-tokens-per-step", "4096",
+            "--micro-batch-seqs", "8",
+            "--eval-batch-size", "8",
+            "--total-epochs", "2",
+            "--prefix-index", "2",
+            "--num-prefixes", "4",
+            "--prefix-min-tokens", "250",
+            "--min-total-steps", "4",
+            "--auto-scale-prefix-budget",
+            "--skip-probes",
+            "--output-json", str(out_json),
+        ]
+    )
+    assert rc == 0 and out_json.is_file()
+    doc = json.loads(out_json.read_text(encoding="utf-8"))
+    pl = doc["prefix_ladder"]
+    assert pl["prefix_index"] == 2
+    assert pl["num_prefixes"] == 4
+    assert pl["auto_scale_prefix_budget"] is True
+    assert pl["actual_tokens"] == doc["D"]
+    assert pl["full_D_tokens"] == corpus.total_tokens
+    assert doc["D"] < corpus.total_tokens
+    assert doc["target_tokens_per_step"] == 2048
+    assert doc["total_epochs"] >= 2
+
+
+def test_parallel_block_ladder_lower_envelope_and_analyzer_e2e(tmp_path: Path) -> None:
+    """Verify lower-envelope L_opt(u_k) switching, algebraic closure, and analyze_parallel_block_ladder E2E."""
+    # 1) Direct unit check of compute_lower_envelope_nodes & algebraic closure
+    u_grid = [1000, 4000, 16000, 64000]
+    # L=6 wins on first two prefixes; L=13 wins on last two prefixes
+    l6_nodes = [
+        {"prefix_index": i + 1, "u_tokens": u, "L_H_cal": lh, "L_H_cal_per_set": [lh - 0.02, lh, lh + 0.02], "L_F_cal_at_best": lf, "L_F_cal_per_set_at_best": [lf, lf, lf]}
+        for i, (u, lh, lf) in enumerate(zip(u_grid, [3.8, 3.2, 2.9, 2.8], [4.0, 3.7, 3.6, 3.5]))
+    ]
+    l13_nodes = [
+        {"prefix_index": i + 1, "u_tokens": u, "L_H_cal": lh, "L_H_cal_per_set": [lh - 0.01, lh, lh + 0.01], "L_F_cal_at_best": lf, "L_F_cal_per_set_at_best": [lf, lf, lf]}
+        for i, (u, lh, lf) in enumerate(zip(u_grid, [4.1, 3.4, 2.6, 2.3], [4.1, 3.8, 3.5, 3.4]))
+    ]
+    env_nodes, env_int = compute_lower_envelope_nodes({6: l6_nodes, 13: l13_nodes})
+    assert env_int["winning_n_layers_by_prefix"] == [6, 6, 13, 13]
+    assert [n["L_H_cal"] for n in env_nodes] == pytest.approx([3.8, 3.2, 2.6, 2.3])
+    assert env_int["closure_error_bits"] < 1e-10
+    assert env_int["K_preq_se_3set"] >= 0.0
+
+    # Manual exact check of trapezoidal integral on envelope curve [H_0, 3.8, 3.2, 2.6, 2.3] at u=[0, 1000, 4000, 16000, 64000]
+    y_exc = [H_0 - 2.3, 3.8 - 2.3, 3.2 - 2.3, 2.6 - 2.3, 0.0]
+    u_all = [0.0, 1000.0, 4000.0, 16000.0, 64000.0]
+    k_manual = sum(0.5 * (u_all[i + 1] - u_all[i]) * (y_exc[i] + y_exc[i + 1]) for i in range(4))
+    assert env_int["K_preq_scalar_mean_curve"] == pytest.approx(k_manual, rel=1e-9)
+
+    # 2) End-to-end analyze_parallel_block_ladder on 2 datasets (nat_m64_16m via extra_grids_dir + nat_uniform_d16p0m via grids_dir)
+    ladder_dir = tmp_path / "block_ladder"
+    demand_dir = tmp_path / "demand"
+    grids_dir = tmp_path / "grids"
+    extra_grids_dir = tmp_path / "alignment_dynamics"
+    out_dir = tmp_path / "out"
+    for d in (ladder_dir, demand_dir, grids_dir, extra_grids_dir, out_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    ps_grid = [15e3, 110e3, 360e3, 860e3, 1.67e6, 2.89e6, 6.83e6, 13.3e6, 29.3e6, 54.6e6]
+    ls_grid = [1, 2, 3, 4, 5, 6, 8, 10, 13, 16]
+    u_10 = [int(round(4096 * (16_000_000 / 4096) ** (i / 9.0))) for i in range(10)]
+    u_10[-1] = 16_000_000
+
+    for ds_id, grid_dir_use, grid_gname, p_star_true, k7_val, curve_scale in (
+        ("nat_m64_16m", extra_grids_dir, "m64_mlm15", 10.0e6, 5.2e6, 0.70),
+        ("nat_uniform_d16p0m", grids_dir, "nat_uniform_d16p0m_mlm15", 12.0e6, 15.0e6, 1.00),
+    ):
+        # 150ep grid receipts (MLM)
+        grid_best_by_l: dict[int, float] = {}
+        for l_v, p_v in zip(ls_grid, ps_grid):
+            dh = 1.65 - 0.22 * max(0.0, math.log(p_star_true) - math.log(p_v))
+            lh_best = H_0 - dh
+            grid_best_by_l[l_v] = lh_best
+            g_doc = {
+                "experiment": "supply_demand_alignment_dynamics",
+                "group_name": grid_gname,
+                "objective": "mlm_15",
+                "n_layers": l_v,
+                "P": int(p_v),
+                "D": 16_000_000,
+                "weight_decay": 0.0,
+                "struct_mode": "none",
+                "total_epochs": 150,
+                "checkpoints": [
+                    {"epoch": 0.0, "L_H": H_0, "L_H_cal": H_0, "delta_h_reuse_cal": 0.0, "delta_cal_H": 0.0, "delta_cal": 0.0},
+                    {"epoch": 150.0, "L_H": lh_best + 0.02, "L_H_cal": lh_best, "delta_h_reuse_cal": dh, "delta_cal_H": 0.02, "delta_cal": 0.02},
+                ],
+            }
+            (grid_dir_use / f"{grid_gname}_L{l_v}.json").write_text(json.dumps(g_doc), encoding="utf-8")
+
+        # 7-pass demand receipt
+        l_d7 = 2.65
+        lh_0 = l_d7 + (2.0 * k7_val / 16_000_000.0)
+        d_doc = {
+            "estimator": "disjoint_mask_7pass",
+            "objective": "mlm_15",
+            "target_mode": "seq",
+            "struct_mode": "none",
+            "n_layers": 16,
+            "D_tokens": 16_000_000,
+            "L_D": l_d7,
+            "L_D_cal": l_d7,
+            "L_D_cal_per_set": [l_d7, l_d7, l_d7],
+            "L_F_cal": 3.5,
+            "L_F_cal_per_set": [3.5, 3.5, 3.5],
+            "K_reuse": k7_val,
+            "K_reuse_se_3set": 0.0,
+            "K_reuse_stream_chunks": k7_val * 0.96,
+            "chunks": [
+                {
+                    "chunk_tokens": 16_000_000,
+                    "L_H_cal_bits_per_res": lh_0,
+                    "L_H_cal_bits_per_res_per_set": [lh_0, lh_0, lh_0],
+                    "L_F_cal_bits_per_res": 4.0,
+                    "L_F_cal_bits_per_res_per_set": [4.0, 4.0, 4.0],
+                }
+            ],
+        }
+        dem_name = "nat_m64_16m_seq_L16.json" if ds_id == "nat_m64_16m" else f"{ds_id}_L16.json"
+        (demand_dir / dem_name).write_text(json.dumps(d_doc), encoding="utf-8")
+
+        # Parallel block_ladder receipts across MLM L6, L8, L10, L13 + wd=0.01 + AR L8/L13
+        ds_l_dir = ladder_dir / ds_id
+        ds_l_dir.mkdir(parents=True, exist_ok=True)
+        series_specs = [
+            ("mlm_15", 6, 0.0, "mlm15_L6", 0.06),
+            ("mlm_15", 8, 0.0, "mlm15_L8", 0.02),
+            ("mlm_15", 10, 0.0, "mlm15_L10", 0.01),
+            ("mlm_15", 13, 0.0, "mlm15_L13", 0.00),
+            ("mlm_15", 13, 0.01, "mlm15_L13_wd0p01", 0.015),
+            ("ar", 8, 0.0, "ar_L8", 0.05),
+            ("ar", 13, 0.0, "ar_L13", 0.03),
+        ]
+        for obj, lv, wd, stag, offset in series_specs:
+            end_target = grid_best_by_l.get(lv, 2.70) + (0.005 if obj == "mlm_15" and wd == 0.0 else offset)
+            for k_idx, u_k in enumerate(u_10, start=1):
+                frac = float(k_idx - 1) / 9.0
+                # Small L generalizes better on early k=1..3, largest L=13 wins at late k=8..10 (preserving exact +0.005 L13 endpoint gap)
+                small_bonus = (
+                    -0.50 * (1.0 - frac)
+                    if lv == 6
+                    else (0.10 * (1.0 - frac) if lv == 13 else (0.02 * frac if lv == 10 else 0.0))
+                )
+                lh_k = end_target + curve_scale * (1.2 * ((1.0 - frac) ** 1.6)) + small_bonus
+                lf_k = min(H_0, lh_k + 0.45)
+                node_doc = {
+                    "experiment": "supply_demand_alignment_dynamics",
+                    "group_name": ds_id,
+                    "objective": obj,
+                    "n_layers": lv,
+                    "P": int(ps_grid[ls_grid.index(lv)]),
+                    "D": u_k,
+                    "weight_decay": wd,
+                    "total_epochs": 150,
+                    "prefix_ladder": {
+                        "prefix_index": k_idx,
+                        "num_prefixes": 10,
+                        "target_tokens": u_k,
+                        "actual_tokens": u_k,
+                        "n_sequences": max(1, u_k // 200),
+                        "full_D_tokens": 16_000_000,
+                        "shuffle_seed": 20261213,
+                    },
+                    "checkpoints": [
+                        {
+                            "epoch": 0.0,
+                            "L_H": H_0,
+                            "L_H_cal": H_0,
+                            "L_H_cal_per_set": [H_0, H_0, H_0],
+                            "L_F_cal": H_0,
+                            "L_F_cal_per_set": [H_0, H_0, H_0],
+                            "delta_cal_H": 0.0,
+                            "delta_cal": 0.0,
+                        },
+                        {
+                            "epoch": 150.0,
+                            "L_H": lh_k + 0.01,
+                            "L_H_cal": lh_k,
+                            "L_H_cal_per_set": [lh_k - 0.01, lh_k, lh_k + 0.01],
+                            "L_F_cal": lf_k,
+                            "L_F_cal_per_set": [lf_k, lf_k, lf_k],
+                            "delta_cal_H": 0.01,
+                            "delta_cal": 0.01,
+                        },
+                    ],
+                }
+                (ds_l_dir / f"{stag}_k{k_idx}.json").write_text(json.dumps(node_doc), encoding="utf-8")
+
+    res = analyze_parallel_block_ladder(
+        ladder_dir=ladder_dir,
+        demand_dir=demand_dir,
+        grids_dir=grids_dir,
+        extra_grids_dir=extra_grids_dir,
+        output_dir=out_dir,
+    )
+    assert res["datasets_order"] == ["nat_m64_16m", "nat_uniform_d16p0m"]
+    for ds_id in ("nat_m64_16m", "nat_uniform_d16p0m"):
+        ent = res["datasets"][ds_id]
+        assert ent["P_star_hinge_mlm15"] is not None
+        assert abs(ent["endpoint_parity_vs_150ep_grid"]["L13"]["endpoint_gap_bits_per_res"] - 0.005) < 1e-6
+        defs = ent["definitions_mlm15"]
+        assert defs["K_preq_block_L13"] > 0.0
+        assert defs["K_preq_block_knee_matched"] > 0.0
+        assert defs["K_preq_block_lower_envelope"] > 0.0
+        assert defs["K_preq_block_L13_wd0p01"] > 0.0
+        assert ent["definitions_ar"]["K_preq_ar_block_lower_envelope"] > 0.0
+        # Verify lower envelope actually selects smaller L early and larger L late
+        winners = ent["lower_envelope_mlm15"]["integral"]["winning_n_layers_by_prefix"]
+        assert winners[0] == 6 and winners[-1] == 13
+
+    assert res["gap_attribution"]["reference_7pass_trapz_max_over_min"] is not None
+    assert (out_dir / "block_ladder_investigation_summary.json").is_file()
+    assert (out_dir / "block_ladder_investigation_summary.json.sha256").is_file()
+    assert (out_dir / "block_ladder_investigation_summary.csv").is_file()
+    fig_names = {Path(p).name for p in res["figures_written"]}
+    assert {
+        "block-ladder-trajectories-5datasets.png",
+        "block-ladder-cpreq-comparison.png",
+    }.issubset(fig_names)

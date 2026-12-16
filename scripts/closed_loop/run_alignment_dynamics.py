@@ -23,8 +23,10 @@ from src.infosd.closed_loop.alignment import (
     AlignmentRunConfig,
     compute_theoretical_p_star,
     default_cooldown_start_epoch,
+    resolve_prefix_node_budget,
     run_alignment_experiment,
     scale_alignment_checkpoint_epochs,
+    scale_prefix_ladder_checkpoint_epochs,
 )
 from src.infosd.closed_loop.backbone import PROPORTIONAL_LAYERS_ALIGNMENT, ProportionalConfig, canonicalize_struct_mode
 from src.infosd.closed_loop.data import (
@@ -32,6 +34,7 @@ from src.infosd.closed_loop.data import (
     init_closed_loop_distributed,
     load_holdout_sets,
     sanitize_json,
+    slice_geometric_prefix_corpus,
     synthetic_slice_to_corpora,
 )
 from src.infosd.closed_loop.demand_fit import predict_corpus_k_reuse
@@ -286,6 +289,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--use-compile", action="store_true")
     parser.add_argument("--early-stop-post-emem", action="store_true")
     parser.add_argument("--skip-probes", action="store_true")
+    parser.add_argument("--prefix-index", type=int, default=None, help="1-indexed geometric prefix node k in 1..num-prefixes")
+    parser.add_argument("--num-prefixes", type=int, default=10, help="Total geometric prefix nodes K for block_step_ladder")
+    parser.add_argument("--prefix-min-tokens", type=int, default=4096, help="Minimum token budget u_1 for prefix k=1")
+    parser.add_argument("--prefix-shuffle-seed", type=int, default=20261213, help="Deterministic PCG64 permutation seed for nested prefixes")
+    parser.add_argument("--min-total-steps", type=int, default=None, help="Minimum optimizer steps floor under --auto-scale-prefix-budget (default 2400)")
+    parser.add_argument("--auto-scale-prefix-budget", action="store_true", help="Auto-scale batch, LR factor, and epoch floor on small prefixes")
     parser.add_argument("--seed", type=int, default=20261213)
     parser.add_argument("--output-json", type=Path, required=True)
     parser.add_argument("--resume-ckpt", type=Path, default=None)
@@ -364,15 +373,61 @@ def main(argv: list[str] | None = None) -> int:
             p_all = json.loads(args.p_star_json.read_text(encoding="utf-8"))
             p_star_info = (p_all.get("groups") or {}).get(eff_group)
 
-        resume_path = args.resume_ckpt or (
-            args.output_json.parent / f"ckpt_resume_{eff_group}_L{args.n_layers}.pt"
-        )
+        eff_tps = int(args.target_tokens_per_step)
+        eff_lr_mult = float(args.lr_mult)
+        eff_total_epochs = int(args.total_epochs)
+        prefix_meta: dict[str, Any] | None = None
+        if args.prefix_index is not None:
+            train_corpus, prefix_meta = slice_geometric_prefix_corpus(
+                train_corpus,
+                int(args.prefix_index),
+                num_prefixes=int(args.num_prefixes),
+                min_tokens=int(args.prefix_min_tokens),
+                shuffle_seed=int(args.prefix_shuffle_seed),
+            )
+            eff_min_steps = int(args.min_total_steps) if args.min_total_steps is not None else 2400
+            if args.auto_scale_prefix_budget:
+                b_info = resolve_prefix_node_budget(
+                    train_corpus.total_tokens,
+                    base_tokens_per_step=eff_tps,
+                    base_epochs=eff_total_epochs,
+                    min_total_steps=eff_min_steps,
+                    base_lr_mult=eff_lr_mult,
+                )
+                eff_tps = int(b_info["target_tokens_per_step"])
+                eff_lr_mult = float(b_info["lr_mult"])
+                eff_total_epochs = int(b_info["total_epochs"])
+                prefix_meta = {
+                    **prefix_meta,
+                    "auto_scale_prefix_budget": True,
+                    "target_tokens_per_step": eff_tps,
+                    "lr_mult": eff_lr_mult,
+                    "lr_scale_factor": float(b_info["lr_scale_factor"]),
+                    "total_epochs": eff_total_epochs,
+                    "min_total_steps": eff_min_steps,
+                    "est_steps_per_epoch": float(b_info["est_steps_per_epoch"]),
+                    "est_total_steps": int(b_info["est_total_steps"]),
+                }
+            else:
+                prefix_meta = {
+                    **prefix_meta,
+                    "auto_scale_prefix_budget": False,
+                    "target_tokens_per_step": eff_tps,
+                    "lr_mult": eff_lr_mult,
+                    "total_epochs": eff_total_epochs,
+                }
+            resume_default = args.output_json.parent / f"ckpt_resume_{args.output_json.stem}.pt"
+            eff_ckpts = scale_prefix_ladder_checkpoint_epochs(eff_total_epochs)
+        else:
+            resume_default = args.output_json.parent / f"ckpt_resume_{eff_group}_L{args.n_layers}.pt"
+            eff_ckpts = scale_alignment_checkpoint_epochs(eff_total_epochs)
+
+        resume_path = args.resume_ckpt or resume_default
         eff_cd_start = (
             float(args.cooldown_start_epoch)
             if args.cooldown_start_epoch is not None
-            else default_cooldown_start_epoch(int(args.total_epochs))
+            else default_cooldown_start_epoch(eff_total_epochs)
         )
-        eff_ckpts = scale_alignment_checkpoint_epochs(int(args.total_epochs))
         cfg = AlignmentRunConfig(
             group_name=eff_group,
             n_layers=args.n_layers,
@@ -382,20 +437,21 @@ def main(argv: list[str] | None = None) -> int:
             peak_lr=args.peak_lr,
             muon_lr=args.muon_lr,
             lr_table_path=args.lr_table,
-            lr_mult=args.lr_mult,
+            lr_mult=eff_lr_mult,
             weight_decay=args.weight_decay,
             struct_mode_override=args.struct_mode,
             se3_dropout_prob=args.se3_dropout_prob,
             allow_synthetic_ca_quantization=bool(args.synthetic_dir is not None),
-            target_tokens_per_step=args.target_tokens_per_step,
+            target_tokens_per_step=eff_tps,
             micro_batch_seqs=args.micro_batch_seqs,
             eval_batch_size=args.eval_batch_size,
-            total_epochs=args.total_epochs,
+            total_epochs=eff_total_epochs,
             cooldown_start_epoch=eff_cd_start,
             checkpoint_epochs=eff_ckpts,
             skip_probes=args.skip_probes,
             use_compile=bool(args.use_compile),
             early_stop_post_emem=bool(args.early_stop_post_emem),
+            prefix_ladder_meta=prefix_meta,
             seed=args.seed,
         )
         run_alignment_experiment(
