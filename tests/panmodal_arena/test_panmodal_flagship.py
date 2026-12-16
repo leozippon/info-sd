@@ -1371,7 +1371,7 @@ def test_explicit_batch_item_count_fixes_the_data_order_at_every_world_size(tmp_
     assert (header["global_batch_items"], header["n_seq_per_global_batch"], header["n_3d_per_global_batch"]) == (6, 3, 3)
 
     four_ranks = DistributedContext(rank=0, local_rank=0, world_size=4, device=torch.device("cpu"), is_distributed=False)
-    with pytest.raises(ValueError, match="does not divide across 4 ranks"):
+    with pytest.raises(ValueError, match="does not divide evenly across expected_world_size=4 ranks"):
         execute_flagship_run(
             dc_replace(cfg, run_id="toy_item_count_uneven"), output_dir=tmp_path / "uneven", megacorpus_root=mega_root,
             ctx=four_ranks,
