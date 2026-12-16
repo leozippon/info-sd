@@ -1,0 +1,396 @@
+"""Token-budget training and resumable milestone receipts."""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+import json
+import math
+import os
+from pathlib import Path
+import random
+import tempfile
+
+import numpy as np
+import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+
+from ..core.io import sha256_file, write_json_with_sha256
+from ..core.optimizers import build_infosd_optimizer, compute_width_scaled_lr, set_optimizer_lr
+from .backbones import build_backbone, count_backbone_parameters
+from .data import (
+    LN2,
+    MAX_TRAIN_EVAL_SEQS,
+    VOCAB_SIZE,
+    load_dataset_bundle,
+    make_batch,
+    plan_batches,
+    train_eval_sets,
+)
+from .evaluator import (
+    LOG_TAU_BOUNDS,
+    cache_split_logits,
+    evaluate_milestone_three_tier,
+    select_cross_fitted_trajectory_optimum,
+)
+
+
+def compute_adaptive_schedule(
+    total_train_tokens,
+    *,
+    min_batch_tokens=2048,
+    max_batch_tokens=65536,
+    s_min=6000,
+    s_max=None,
+    max_epochs=80.0,
+    n_milestones=32,
+    random_objective=None,
+    target_exposures=1500.0,
+):
+    d = total_train_tokens
+    random_pool = random_objective is not None
+    if s_max is None:
+        s_max = 120000 if random_pool else 24000
+    if d <= 0 or not 0 < min_batch_tokens <= max_batch_tokens or not 0 < s_min <= s_max or n_milestones < 2:
+        raise ValueError("Invalid schedule")
+    batch_target = max(min_batch_tokens, d / (16 if random_pool else 32))
+    batch = min(max_batch_tokens, max(min_batch_tokens, 2 ** math.floor(math.log2(batch_target))))
+    if random_pool:
+        site_frac = 0.15 if random_objective == "mlm_15" else 1.0
+        steps = math.ceil(target_exposures * d / (batch * site_frac))
+    else:
+        steps = math.ceil(max_epochs * d / batch)
+    steps = min(s_max, max(s_min, steps))
+    milestones = sorted({0, steps, *np.geomspace(1, steps, n_milestones - 1).round().astype(int).tolist()})
+    return dict(
+        B_tok=batch, lr_scale=max(0.35, math.sqrt(batch / 65536.0)), S_total=steps, milestones=milestones
+    )
+
+
+def _warmup_steps(total):
+    return max(1, round(0.05 * total))
+
+
+def wsd_multiplier(step, total, *, constant_after_warmup=False):
+    warmup = _warmup_steps(total)
+    if step <= warmup:
+        return step / warmup
+    if constant_after_warmup:
+        return 1.0
+    return min(1.0, 0.1 + 0.9 * (total - step) / (0.2 * total))
+
+
+def valid_receipt(path):
+    path = Path(path)
+    try:
+        digest, name = Path(str(path) + ".sha256").read_text().strip().split(maxsplit=1)
+        return name == path.name and sha256_file(path) == digest
+    except (FileNotFoundError, ValueError):
+        return False
+
+
+def _rng_state(device):
+    return (
+        random.getstate(),
+        np.random.get_state(),
+        torch.get_rng_state(),
+        torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+    )
+
+
+def save_checkpoint(path, model, optimizer, config, **progress):
+    rng = _rng_state(next(model.parameters()).device)
+    states = [rng]
+    if dist.is_initialized():
+        states = [None] * dist.get_world_size()
+        dist.all_gather_object(states, rng)
+        if dist.get_rank():
+            return
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            torch.save(
+                dict(
+                    model=model.state_dict(),
+                    optimizer=optimizer.state_dict(),
+                    config=config,
+                    rng=states,
+                    progress=progress,
+                ),
+                f,
+            )
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def load_checkpoint(path, model, optimizer, config):
+    state = torch.load(path, map_location="cpu", weights_only=False)
+    world = dist.get_world_size() if dist.is_initialized() else 1
+    if config != state["config"] or len(state["rng"]) != world:
+        raise ValueError("Checkpoint config or world size mismatch")
+    model.load_state_dict(state["model"])
+    optimizer.load_state_dict(state["optimizer"])
+    py, numpy, cpu, cuda = state["rng"][dist.get_rank() if dist.is_initialized() else 0]
+    random.setstate(py)
+    np.random.set_state(numpy)
+    torch.set_rng_state(cpu)
+    if cuda is not None:
+        torch.cuda.set_rng_state(cuda, next(model.parameters()).device)
+    return state["progress"]
+
+
+def _updates(split, budget, world, seed):
+    """Accumulate compact microbatches into global optimizer steps."""
+    plans = plan_batches(split, max(1, budget // world), seed=seed)
+    if len(plans) < world:
+        raise ValueError("Fewer training microbatches than ranks")
+    groups = []
+    start = total = 0
+    for end, plan in enumerate(plans):
+        if end - start >= world and total + 0.5 * plan.tokens >= budget:
+            groups.append(plans[start:end])
+            start, total = end, 0
+        total += plan.tokens
+    if len(plans) - start >= world:
+        groups.append(plans[start:])
+    else:
+        groups[-1].extend(plans[start:])
+    return groups
+
+
+def _regime_stop(trajectory, total, threshold):
+    if len(trajectory) < 4 or trajectory[-1]["step"] < 0.35 * total:
+        return False
+    best = select_cross_fitted_trajectory_optimum(trajectory[:-3], threshold)
+    if best["calibration_status"] != "ok":
+        return False
+    return all(
+        np.mean([r["L_H_test_cal"] for r in point["folds"]]) > best["L_H_cal"] + 0.03
+        and np.mean([r["delta_cal_H_test"] for r in point["folds"]]) > 0.15
+        for point in trajectory[-3:]
+    )
+
+
+def _empirical_entropy(tokens_flat):
+    counts = torch.bincount(tokens_flat.long(), minlength=VOCAB_SIZE).float()
+    p = counts / counts.sum()
+    p = p[p > 0]
+    return float(-(p * p.log2()).sum())
+
+
+def _prepare_random_pool(bundle, task, parameters, seed):
+    train = bundle.train
+    entropy = _empirical_entropy(train.tokens_flat)
+    headroom_bpp = float(task.get("headroom_bpp", 16.0 if task["objective"] == "mlm_15" else 48.0))
+    target_tokens = math.ceil(headroom_bpp * parameters / max(entropy, 1e-6))
+    if target_tokens >= train.total_tokens:
+        return entropy
+    k_seq = max(3, int(torch.searchsorted(train.offsets, target_tokens)))
+    bundle.train = train.prefix(k_seq)
+    max_seqs = task.get("loader", {}).get("max_train_eval_seqs", MAX_TRAIN_EVAL_SEQS)
+    bundle.train_eval_sets = train_eval_sets(bundle.train, max_seqs, seed)
+    bundle.cluster_counts = np.unique(bundle.train.cluster_ids, return_counts=True)[1]
+    bundle.audit["train"] = bundle.train.counts()
+    return _empirical_entropy(bundle.train.tokens_flat)
+
+
+def _require_3di(split, label):
+    if split.struct_3di_flat is None or not (split.struct_3di_flat < VOCAB_SIZE).any():
+        raise ValueError(f"Missing valid 3Di tokens in {label}")
+
+
+def _random_point(model, bundle, budget, step, density, H_0_emp):
+    def mean_loss(splits):
+        losses = []
+        for split in splits:
+            logits, targets = cache_split_logits(model, split, model.config.objective, budget)
+            losses.append(float(torch.nn.functional.cross_entropy(logits, targets) / LN2))
+        return float(np.mean(losses))
+
+    loss = mean_loss(bundle.train_eval_sets)
+    point = dict(step=step, L_T=loss, c_used=density * max(0.0, H_0_emp - loss))
+    if bundle.holdout_H:
+        point["L_H_random"] = mean_loss(bundle.holdout_H)
+    return point
+
+
+def _plateau(trajectory, density, headroom_factor, H_0_emp, warmup, plateau_rel_tol=0.015):
+    tail = [row["c_used"] for row in trajectory[-3:]]
+    headroom = density * H_0_emp
+    value = tail[-1]
+    stable = (
+        len(tail) == 3
+        and trajectory[-3]["step"] > warmup
+        and value > 0
+        and max(tail) - min(tail) <= plateau_rel_tol * value
+    )
+    enough = headroom >= headroom_factor * value
+    return dict(
+        trajectory[-1],
+        H_0_emp=H_0_emp,
+        headroom=headroom,
+        headroom_verified=enough,
+        plateau=stable,
+        c_inf=value if stable and enough else None,
+    )
+
+
+def run_capacity_scaling(task, *, device="cpu"):
+    """Run a manifest task. Only rank zero publishes the receipt."""
+    task = json.loads(json.dumps(task, default=str))
+    output = Path(task["output_path"])
+    device = torch.device(device)
+    rank, world = (dist.get_rank(), dist.get_world_size()) if dist.is_initialized() else (0, 1)
+    if valid_receipt(output):
+        receipt = json.loads(output.read_text())
+        if receipt["config"] != task:
+            raise ValueError("Completed receipt config mismatch")
+        return receipt
+    checkpoint = Path(task.get("checkpoint_path", output.with_suffix(".pt")))
+    seed = task.get("seed", 0)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.set_float32_matmul_precision("high")
+    random_pool = task.get("is_random_pool", False)
+    bundle = load_dataset_bundle(
+        task["train_path"],
+        task.get("holdout_H_paths", []),
+        task.get("holdout_F_paths", []),
+        is_random_pool=random_pool,
+        seed=seed,
+        device=device,
+        **task.get("loader", {}),
+    )
+    model = build_backbone(task["arch"], task["rung"], task["objective"], **task.get("model", {})).to(device)
+    counts = count_backbone_parameters(model)
+    if random_pool:
+        H_0_emp = _prepare_random_pool(bundle, task, counts["P_total"], seed)
+    if model.config.use_input_3di or model.config.use_aux_3di:
+        _require_3di(bundle.train, "train")
+    if model.config.use_input_3di and not random_pool:
+        for tier, splits in (("H", bundle.holdout_H), ("F", bundle.holdout_F)):
+            for i, split in enumerate(splits):
+                _require_3di(split, f"holdout_{tier}_set{i}")
+    d = bundle.train.total_tokens
+    schedule = compute_adaptive_schedule(
+        d, random_objective=task["objective"] if random_pool else None, **task.get("schedule", {})
+    )
+    budget, total = schedule["B_tok"], schedule["S_total"]
+    density = d / counts["P_total"]
+    peak, muon_peak = compute_width_scaled_lr(model.config.d_model, lr_mult=schedule["lr_scale"])
+    optimizer = build_infosd_optimizer(
+        model,
+        device=device,
+        optimizer_name=task.get("optimizer", "muon"),
+        d_model=model.config.d_model,
+        lr_mult=schedule["lr_scale"],
+        weight_decay=task.get("weight_decay", 0.01),
+    )
+    network = torch.compile(model) if task.get("compile", False) and device.type == "cuda" else model
+    if world > 1:
+        network = DistributedDataParallel(
+            network, device_ids=[device.index] if device.type == "cuda" else None, broadcast_buffers=False
+        )
+    torch.manual_seed(seed + rank)
+    state = dict(step=0, epoch=0, cursor=0, trajectory=[], stopped=False)
+    if checkpoint.exists():
+        state = load_checkpoint(checkpoint, model, optimizer, task)
+    trajectory = state["trajectory"]
+    threshold = task.get("delta_cal_threshold", 0.05)
+    if random_pool:
+        plateau_args = dict(
+            density=density,
+            headroom_factor=task.get("headroom_factor", 10.0),
+            H_0_emp=H_0_emp,
+            warmup=_warmup_steps(total),
+            plateau_rel_tol=task.get("plateau_rel_tol", 0.015),
+        )
+    interval = task.get("checkpoint_interval", 500)
+    groups = None
+    while True:
+        step = state["step"]
+        if step in schedule["milestones"] and (not trajectory or trajectory[-1]["step"] != step):
+            if random_pool:
+                point = _random_point(model, bundle, budget, step, density, H_0_emp)
+            else:
+                point = evaluate_milestone_three_tier(
+                    model,
+                    bundle,
+                    step=step,
+                    batch_tokens=budget,
+                    log_tau_bounds=task.get("log_tau_bounds", LOG_TAU_BOUNDS),
+                )
+            trajectory.append(point)
+            if task.get("early_stop", False) and step < total:
+                if random_pool:
+                    plateau = _plateau(trajectory, **plateau_args)
+                    state["stopped"] = step >= 0.25 * total and plateau["c_inf"] is not None
+                else:
+                    state["stopped"] = _regime_stop(trajectory, total, threshold)
+        done = step == total or state["stopped"]
+        if done or (step and interval and step % interval == 0):
+            save_checkpoint(checkpoint, model, optimizer, task, **state)
+        if done:
+            break
+        if groups is None:
+            groups = _updates(bundle.train, budget, world, seed + state["epoch"])
+        group = groups[state["cursor"]]
+        local = group[rank::world]
+        denominator = sum(plan.training_sites(task["objective"]) for plan in group)
+        multiplier = wsd_multiplier(step + 1, total, constant_after_warmup=random_pool)
+        set_optimizer_lr(optimizer, peak * multiplier, peak_lr=peak)
+        optimizer.zero_grad(set_to_none=True)
+        for i, plan in enumerate(local):
+            batch = make_batch(bundle.train, plan, task["objective"])
+            sync = network.no_sync() if world > 1 and i + 1 < len(local) else nullcontext()
+            with sync:
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    loss = network(batch.input_ids, targets=batch.targets, **batch.model_args())
+                    loss = loss * (world * len(batch.loss_indices) / denominator)
+                loss.backward()
+        optimizer.step()
+        state["step"] += 1
+        state["cursor"] += 1
+        if state["cursor"] == len(groups):
+            state["epoch"] += 1
+            state["cursor"] = 0
+            groups = None
+    metrics = (
+        _plateau(trajectory, **plateau_args)
+        if random_pool
+        else select_cross_fitted_trajectory_optimum(trajectory, threshold)
+    )
+    receipt = dict(
+        config=task,
+        dataset=task["dataset"],
+        arch=task["arch"],
+        rung=task["rung"],
+        objective=task["objective"],
+        D=d,
+        cluster_counts=bundle.cluster_counts.tolist(),
+        audit=bundle.audit,
+        schedule=schedule,
+        adamw_peak_lr=peak,
+        muon_peak_lr=muon_peak,
+        trajectory=trajectory,
+        steps_completed=state["step"],
+        early_stopped=state["stopped"],
+        **counts,
+        **metrics,
+    )
+    if rank == 0:
+        write_json_with_sha256(output, receipt)
+    if world > 1:
+        dist.barrier()
+    return receipt

@@ -1,0 +1,185 @@
+"""Full-residue scoring, temperature fitting and three-way cross-fitting."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+
+from .data import DISJOINT_PASSES, H_0, LN2, VOCAB_SIZE, make_batch, plan_batches
+
+LOG_TAU_BOUNDS = (-5.0, 5.0)
+
+
+def _gather(rows, sizes):
+    if len(sizes) == 1:
+        return rows
+    padded = rows.new_zeros((max(sizes), *rows.shape[1:]))
+    padded[: len(rows)] = rows
+    parts = [torch.empty_like(padded) for _ in sizes]
+    dist.all_gather(parts, padded)
+    return torch.cat([part[:n] for part, n in zip(parts, sizes)])
+
+
+@torch.no_grad()
+def cache_split_logits(model, split, objective, batch_tokens=65536):
+    world = dist.get_world_size() if dist.is_initialized() else 1
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    plans = plan_batches(split, batch_tokens, rank=rank, world_size=world)
+    n = sum(p.tokens for p in plans)
+    logits = torch.empty(n, VOCAB_SIZE, device=split.device)
+    targets = torch.empty(n, device=split.device, dtype=torch.long)
+    offset = 0
+    for plan in plans:
+        for mask_pass in range(DISJOINT_PASSES) if objective == "mlm_15" else (None,):
+            batch = make_batch(split, plan, objective, mask_pass=mask_pass)
+            end = offset + len(batch.loss_indices)
+            if end == offset:
+                continue
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=split.device.type == "cuda"):
+                logits[offset:end] = model(batch.input_ids, **batch.model_args())
+            targets[offset:end] = batch.targets.flatten()[batch.loss_indices]
+            offset = end
+    sizes = [n]
+    if world > 1:
+        counts = torch.empty(world, dtype=torch.long, device=split.device)
+        dist.all_gather_into_tensor(counts, torch.tensor([n], device=split.device))
+        sizes = counts.tolist()
+    if offset != n or sum(sizes) != split.total_tokens:
+        raise RuntimeError("Incomplete residue coverage")
+    return _gather(logits, sizes), _gather(targets, sizes)
+
+
+def _nll(logits, targets):
+    return F.cross_entropy(logits.float(), targets) / LN2
+
+
+@torch.no_grad()
+def score_at_frozen_temperature(logits, targets, tau_star):
+    if tau_star <= 0 or not math.isfinite(tau_star):
+        raise ValueError("Invalid temperature")
+    raw, cal = torch.stack((_nll(logits, targets), _nll(logits.float() / tau_star, targets))).tolist()
+    return dict(L_raw=raw, L_cal=cal, delta_cal=raw - cal)
+
+
+@torch.no_grad()
+def solve_temperature_calibration(logits, targets, log_tau_bounds=LOG_TAU_BOUNDS):
+    """Bracket in log temperature, then use convexity in inverse temperature."""
+    lo, hi = log_tau_bounds
+    if not lo < hi or not len(targets):
+        raise ValueError("Invalid calibration bounds or empty pool")
+    x = logits.float()
+    raw = _nll(x, targets)
+    centered = x - x.gather(1, targets[:, None])
+    grid = torch.linspace(-hi, -lo, 41, device=x.device).exp()
+    losses = grid.new_zeros(len(grid))
+    for chunk in centered.split(32768):
+        losses += (chunk.unsqueeze(0) * grid[:, None, None]).logsumexp(-1).sum(1)
+    best = losses.argmin().view(1)
+    left, inv, right = grid.index_select(0, (best + best.new_tensor([-1, 0, 1])).clamp(0, len(grid) - 1))
+    for _ in range(16):
+        prob = (centered * inv).softmax(-1)
+        mean = (prob * centered).sum(-1, keepdim=True)
+        grad = mean.sum()
+        curvature = (prob * (centered - mean).square()).sum()
+        left = torch.where(grad < 0, inv, left)
+        right = torch.where(grad > 0, inv, right)
+        proposal = inv - grad / curvature.clamp_min(1e-20)
+        inv = torch.where((proposal >= left) & (proposal <= right), proposal, (left + right) * 0.5)
+    cal = _nll(x * inv, targets)
+    # A flat objective has no evidence for rescaling.
+    if lo <= 0 <= hi:
+        inv = torch.where(cal > raw, torch.ones_like(inv), inv)
+        cal = torch.minimum(cal, raw)
+    raw, cal, log_tau = torch.stack((raw, cal, -inv.log())).tolist()
+    if not math.isfinite(cal + raw):
+        raise ValueError("Nonfinite calibration loss")
+    return dict(
+        L_raw=raw,
+        L_cal=cal,
+        delta_cal=max(0.0, raw - cal),
+        tau_star=math.exp(log_tau),
+        log_tau_star=log_tau,
+        tau_at_bound=min(abs(log_tau - lo), abs(log_tau - hi)) <= 1e-4,
+        log_tau_bounds=list(log_tau_bounds),
+    )
+
+
+def cross_fit_logits(train, homolog, fold, *, step, log_tau_bounds=LOG_TAU_BOUNDS):
+    """Only the complementary pair of splits enters each temperature fit."""
+    rows = [{"fold": s, "L_T_test": float(_nll(*train[s]))} for s in range(3)]
+    for tier, caches in (("H", homolog), ("F", fold)):
+        for s, row in enumerate(rows):
+            pool = [c for i, c in enumerate(caches) if i != s]
+            fit = solve_temperature_calibration(*(torch.cat(a) for a in zip(*pool)), log_tau_bounds)
+            test = score_at_frozen_temperature(*caches[s], fit["tau_star"])
+            row[f"tau_{tier}"] = fit["tau_star"]
+            row[f"tau_{tier}_at_bound"] = fit["tau_at_bound"]
+            for label, scores in (("pool", fit), ("test", test)):
+                row[f"L_{tier}_{label}_cal"] = scores["L_cal"]
+                row[f"L_{tier}_{label}"] = scores["L_raw"]
+                row[f"delta_cal_{tier}_{label}"] = scores["delta_cal"]
+    return dict(step=step, folds=rows)
+
+
+@torch.no_grad()
+def evaluate_milestone_three_tier(model, bundle, *, step, batch_tokens=65536, log_tau_bounds=LOG_TAU_BOUNDS):
+    was_training = model.training
+    model.eval()
+    try:
+        caches = [
+            [cache_split_logits(model, split, model.config.objective, batch_tokens) for split in tier]
+            for tier in (bundle.train_eval_sets, bundle.holdout_H, bundle.holdout_F)
+        ]
+        return cross_fit_logits(*caches, step=step, log_tau_bounds=log_tau_bounds)
+    finally:
+        model.train(was_training)
+
+
+def select_cross_fitted_trajectory_optimum(trajectory, delta_cal_threshold=0.05):
+    selected = []
+    for s in range(3):
+        candidates = []
+        for point in trajectory:
+            row = point["folds"][s]
+            if all(
+                not row[f"tau_{tier}_at_bound"] and row[f"delta_cal_{tier}_pool"] <= delta_cal_threshold
+                for tier in ("H", "F")
+            ):
+                candidates.append((point["step"], row))
+        if not candidates:
+            return dict(
+                calibration_status="refused_miscalibrated",
+                L_H_cal=None,
+                L_F_cal=None,
+                L_T=None,
+                SE_3=None,
+                selected_folds=[],
+            )
+        step, row = min(candidates, key=lambda pair: pair[1]["L_H_pool_cal"])
+        selected.append(dict(step=step, **row))
+    result = dict(calibration_status="ok", selected_folds=selected)
+    for key, source in (
+        ("L_T", "L_T_test"),
+        ("L_H", "L_H_test"),
+        ("L_F", "L_F_test"),
+        ("L_H_cal", "L_H_test_cal"),
+        ("L_F_cal", "L_F_test_cal"),
+        ("delta_cal_H", "delta_cal_H_test"),
+        ("delta_cal_F", "delta_cal_F_test"),
+    ):
+        values = [r[source] for r in selected]
+        result[key] = float(np.mean(values))
+        result[f"{key}_se"] = float(np.std(values, ddof=1) / math.sqrt(3))
+    h, f = result["L_H_cal"], result["L_F_cal"]
+    return dict(
+        result,
+        SE_3=result["L_H_cal_se"],
+        delta_h_global=H_0 - f,
+        delta_h_cluster=f - h,
+        delta_h_reuse=H_0 - h,
+        delta_h_instance=max(0.0, h - result["L_T"]),
+    )

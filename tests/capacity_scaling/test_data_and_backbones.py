@@ -1,0 +1,225 @@
+"""Archive isolation, objective invariants and matched parameter accounting."""
+
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+
+from src.infosd.capacity_scaling.backbones import (
+    ARCH_NAMES,
+    LADDER_RUNGS,
+    build_backbone,
+    count_backbone_parameters,
+)
+from src.infosd.capacity_scaling.data import (
+    DISJOINT_PASSES,
+    PAD_TOKEN_ID,
+    SPECIAL_TOKEN_ID,
+    SequenceSplit,
+    coarse_targets,
+    load_dataset_bundle,
+    make_batch,
+    plan_batches,
+)
+from src.infosd.core.optimizers import build_infosd_optimizer
+
+
+@pytest.fixture(scope="module", autouse=True)
+def cpu_threads():
+    old = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(old)
+
+
+def write_split(path, seed, ids, names, first=None):
+    rng = np.random.default_rng(seed)
+    lengths = np.array([14 + i % 3 for i in range(len(ids))], dtype=np.int32)
+    tokens = rng.integers(20, size=lengths.sum(), dtype=np.uint8)
+    if first is not None:
+        tokens[: len(first)] = first
+    np.savez(
+        path,
+        lengths=lengths,
+        offsets=np.r_[0, lengths.cumsum()],
+        tokens_flat=tokens,
+        cluster_ids=ids,
+        cluster_names=names,
+        struct_3di_flat=tokens[::-1],
+    )
+    return tokens[: lengths[0]]
+
+
+def test_audited_archive_and_batches(tmp_path):
+    train = tmp_path / "train.npz"
+    h = [tmp_path / f"h{i}.npz" for i in range(3)]
+    f = [tmp_path / f"f{i}.npz" for i in range(3)]
+    first = write_split(train, 1, [0, 1] * 7 + [-1], ["a", "b"])
+    for i in range(3):
+        write_split(h[i], 2 + i, [0, 1, 2, 1], ["unseen", "b", "a"])
+        write_split(f[i], 5 + i, ["remote"] * 4, [])
+    b = load_dataset_bundle(train, h, f, min_holdout_sequences=3)
+    assert b.train.cluster_ids[-1] == "singleton_14"
+    assert sorted(b.cluster_counts) == [1, 7, 7]
+    assert b.cluster_counts.dtype == np.int64
+    for i, split in enumerate(b.holdout_H):
+        assert split.cluster_ids.tolist() == ["b", "a", "b"]
+        assert b.audit[f"holdout_H_set{i}"] == {
+            "pre_filter": dict(sequences=4, tokens=59, clusters=3),
+            "post_filter": dict(sequences=3, tokens=45, clusters=2),
+        }
+    assert [s.n_sequences for s in b.train_eval_sets] == [5] * 3
+    assert len(set.union(*(set(s.seq_ids) for s in b.train_eval_sets))) == 15
+    plans = plan_batches(b.train, 64, seed=3)
+    assert sum(p.tokens for p in plans) == b.train.total_tokens
+    for plan in plans:
+        assert plan.tokens > 0.98 * len(plan.indices) * plan.width
+        ar = make_batch(b.train, plan, "ar")
+        assert (ar.input_ids[:, 0] == SPECIAL_TOKEN_ID).all()
+        torch.testing.assert_close(
+            ar.input_ids[:, 1:][ar.valid_mask[:, 1:]], ar.targets[:, :-1][ar.valid_mask[:, 1:]]
+        )
+        mlm = make_batch(b.train, plan, "mlm_15")
+        assert (mlm.input_ids == SPECIAL_TOKEN_ID).sum() == round(0.15 * plan.tokens)
+        assert torch.equal(mlm.valid_indices, torch.where(mlm.valid_mask.flatten())[0])
+    assert coarse_targets(torch.arange(21)).tolist() == [i // 4 for i in range(20)] + [-100]
+    with pytest.raises(ValueError, match="min_holdout"):
+        load_dataset_bundle(train, h, f, min_holdout_sequences=4)
+    for paths in (f, h):
+        write_split(paths[2], 10, [0, 1, 1, 1], ["unseen", "a"], first)
+        with pytest.raises(ValueError, match="train sequence overlap"):
+            load_dataset_bundle(train, h, f, min_holdout_sequences=3)
+        write_split(paths[2], 10, [0, 1, 1, 1], ["unseen", "a"])
+
+
+@pytest.mark.parametrize("m", [4, 8, 16])
+def test_holdout_floor_after_seen_cluster_filter(tmp_path, m):
+    train = tmp_path / "train.npz"
+    h = [tmp_path / f"h{i}.npz" for i in range(3)]
+    f = [tmp_path / f"f{i}.npz" for i in range(3)]
+    names = [str(i) for i in range(m)]
+    write_split(train, 0, list(range(m)), names)
+    for i in range(3):
+        write_split(h[i], i + 1, list(range(m)) * 3 + [m], names + ["unseen"])
+        write_split(f[i], i + 4, ["remote"] * 32, [])
+    bundle = load_dataset_bundle(train, h, f)
+    assert [s.n_sequences for s in bundle.holdout_H] == [3 * m] * 3
+    write_split(f[2], 6, ["remote"] * 31, [])
+    with pytest.raises(ValueError, match="holdout_F_set2"):
+        load_dataset_bundle(train, h, f)
+    write_split(h[0], 1, (list(range(m)) * 2)[:-1] + [m] * 20, names + ["unseen"])
+    with pytest.raises(ValueError, match="holdout_H_set0"):
+        load_dataset_bundle(train, h, f)
+
+
+def _mixed_batch():
+    lengths = torch.tensor([257, 256, 257, 256], dtype=torch.int32)
+    split = SequenceSplit(
+        torch.randint(20, (int(lengths.sum()),), dtype=torch.uint8),
+        F.pad(lengths.cumsum(0), (1, 0)),
+        lengths,
+        np.arange(4),
+        np.arange(4),
+    )
+    (plan,) = plan_batches(split, 2048, seed=25)
+    return split, plan
+
+
+def test_hash_ranked_passes_cover_valid_positions_once():
+    split, plan = _mixed_batch()
+    masks = []
+    for i, count in enumerate(plan.pass_counts):
+        batch = make_batch(split, plan, "mlm_15", mask_pass=i)
+        mask = batch.input_ids == SPECIAL_TOKEN_ID
+        assert mask.sum() == len(batch.loss_indices) == count
+        expected = (split.lengths[plan.indices] + DISJOINT_PASSES - 1 - i) // DISJOINT_PASSES
+        assert torch.equal(mask.sum(1), expected)
+        assert not torch.equal(mask[0, :256], mask[1, :256])
+        assert not torch.equal(mask[:, :-7], mask[:, 7:])
+        masks.append(mask)
+    assert torch.equal(torch.stack(masks).sum(0), batch.valid_mask.long())
+    repeated = make_batch(split, plan, "mlm_15", mask_pass=0)
+    assert torch.equal(repeated.input_ids == SPECIAL_TOKEN_ID, masks[0])
+
+
+@pytest.mark.parametrize("arch", ["dense_transformer", "sparse_moe"])
+@pytest.mark.parametrize("objective", ["ar", "mlm_15"])
+@torch.no_grad()
+def test_mixed_length_batched_attention(arch, objective):
+    torch.manual_seed(42)
+    split, plan = _mixed_batch()
+    model = build_backbone(arch, "r00", objective).eval()
+    batch = make_batch(split, plan, objective)
+    assert batch.has_pad and plan.tokens > 0.98 * batch.input_ids.numel()
+    args = batch.model_args()
+    args["loss_indices"] = None
+    with patch.object(F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention) as sdpa:
+        logits = model(batch.input_ids, **args)
+    assert sdpa.call_count == len(model.layers)
+    for call in sdpa.call_args_list:
+        assert call.kwargs["is_causal"] == (objective == "ar")
+        if objective == "ar":
+            assert call.kwargs["attn_mask"] is None
+        else:
+            assert torch.equal(call.kwargs["attn_mask"], batch.valid_mask[:, None, None, :])
+    for row, length in enumerate(split.lengths[plan.indices].tolist()):
+        expected = model(batch.input_ids[row : row + 1, :length], has_pad=False)
+        torch.testing.assert_close(logits[row, :length], expected[0], atol=2e-6, rtol=1e-5)
+
+
+@pytest.mark.parametrize("arch", ARCH_NAMES)
+@pytest.mark.parametrize("objective", ["ar", "mlm_15"])
+def test_causality_padding_and_auxiliary_heads(arch, objective):
+    torch.manual_seed(42)
+    model = build_backbone(arch, "r00", objective, use_input_3di=True, use_aux_3di=True, use_aux_coarse=True)
+    x = torch.randint(20, (2, 19))
+    struct = torch.randint(20, x.shape)
+    logits = model(x, struct_3di=struct, has_pad=False)
+    padded = torch.nn.functional.pad(x, (0, 13), value=PAD_TOKEN_ID)
+    padded_struct = torch.nn.functional.pad(struct, (0, 13), value=7)
+    extra = model(padded, struct_3di=padded_struct)
+    torch.testing.assert_close(logits, extra[:, :19], atol=2e-6, rtol=1e-5)
+    if objective == "ar":
+        changed = x.clone()
+        changed[:, 8:] = (changed[:, 8:] + 1) % 20
+        torch.testing.assert_close(model(changed, struct_3di=struct)[:, :8], logits[:, :8])
+    mask = torch.arange(x.numel()).reshape_as(x) % 7 == 0
+    shapes = []
+    model.lm_head.register_forward_pre_hook(lambda m, args: shapes.append(args[0].shape))
+    loss = model(x, struct_3di=struct, targets=x, loss_mask=mask)
+    assert shapes[0][0] == mask.sum()
+    loss.backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+
+
+def test_ladder_and_optimizer_routing():
+    with torch.device("meta"):
+        for i, rung in enumerate(LADDER_RUNGS):
+            totals = []
+            for arch in ARCH_NAMES:
+                model = build_backbone(arch, rung)
+                counts = count_backbone_parameters(model)
+                assert counts["n_layers"] >= 4 and model.config.head_dim % 2 == 0
+                assert 0 < counts["P_non_embedding"] < counts["P_total"]
+                assert (counts["P_active"] < counts["P_total"]) == (arch == "sparse_moe")
+                if arch != "sparse_moe":
+                    assert model.config.d_ff % 64 == 0
+                totals.append(counts["P_total"])
+                assert totals[-1] == pytest.approx(55000 * 2**i, rel=0.1)
+            assert max(totals) / min(totals) < 1.15
+    for arch in ARCH_NAMES:
+        model = build_backbone(arch, "r00")
+        opt = build_infosd_optimizer(
+            model, optimizer_name="muon", device=torch.device("cpu"), d_model=model.config.d_model
+        )
+        groups = {id(p): g["name"] for g in opt.param_groups for p in g["params"]}
+        assert groups[id(model.lm_head.weight)] == "adamw_decay"
+        for layer in model.layers:
+            if arch == "sparse_moe":
+                assert groups[id(layer.ff.router.weight)] == "adamw_no_decay"
+                for p in (layer.ff.w_gate_up, layer.ff.w_down):
+                    assert p.ndim == 3 and groups[id(p)] == "muon"
+            elif arch == "gated_conv":
+                assert groups[id(layer.mixer.conv.weight)] == "adamw_no_decay"

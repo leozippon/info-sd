@@ -1,0 +1,351 @@
+"""Audited flat sequence archives and device-side likelihood batches."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from pathlib import Path
+
+import numpy as np
+import torch
+
+VOCAB_SIZE = 20
+PAD_TOKEN_ID = 20
+SPECIAL_TOKEN_ID = 21
+INPUT_VOCAB_SIZE = 22
+STRUCT_3DI_PAD_ID = 20
+STRUCT_3DI_VOCAB = 21
+H_0 = math.log2(20.0)
+LN2 = math.log(2.0)
+DISJOINT_PASSES = 7
+MAX_TRAIN_EVAL_SEQS = 1024
+
+
+def coarse_targets(tokens):
+    return (tokens.long() // 4).masked_fill(tokens >= VOCAB_SIZE, -100)
+
+
+@dataclass
+class SequenceSplit:
+    tokens_flat: torch.Tensor
+    offsets: torch.Tensor
+    lengths: torch.Tensor
+    cluster_ids: np.ndarray
+    seq_ids: np.ndarray
+    struct_3di_flat: torch.Tensor | None = None
+    named_clusters: np.ndarray | None = None
+
+    @property
+    def n_sequences(self):
+        return len(self.lengths)
+
+    @property
+    def total_tokens(self):
+        return self.tokens_flat.numel()
+
+    @property
+    def device(self):
+        return self.tokens_flat.device
+
+    def subset(self, indices):
+        idx = torch.as_tensor(indices, device=self.device)
+        lengths = self.lengths[idx]
+        offsets = torch.nn.functional.pad(lengths.cumsum(0), (1, 0))
+        shift = (self.offsets[idx] - offsets[:-1]).repeat_interleave(lengths)
+        flat = shift + torch.arange(len(shift), device=self.device)
+        struct = self.struct_3di_flat
+        return SequenceSplit(
+            self.tokens_flat[flat],
+            offsets,
+            lengths,
+            self.cluster_ids[indices],
+            self.seq_ids[indices],
+            None if struct is None else struct[flat],
+            None if self.named_clusters is None else self.named_clusters[indices],
+        )
+
+    def prefix(self, n):
+        end = int(self.offsets[n])
+        return SequenceSplit(
+            self.tokens_flat[:end],
+            self.offsets[: n + 1],
+            self.lengths[:n],
+            self.cluster_ids[:n],
+            self.seq_ids[:n],
+            None if self.struct_3di_flat is None else self.struct_3di_flat[:end],
+            None if self.named_clusters is None else self.named_clusters[:n],
+        )
+
+    def to(self, device):
+        struct = self.struct_3di_flat
+        return SequenceSplit(
+            self.tokens_flat.to(device),
+            self.offsets.to(device),
+            self.lengths.to(device),
+            self.cluster_ids,
+            self.seq_ids,
+            None if struct is None else struct.to(device),
+            self.named_clusters,
+        )
+
+    def counts(self):
+        return dict(
+            sequences=self.n_sequences, tokens=self.total_tokens, clusters=len(np.unique(self.cluster_ids))
+        )
+
+    def sequences(self):
+        # Only used during CPU ingestion. Bytes equality resolves hash collisions.
+        data = memoryview(self.tokens_flat.numpy())
+        offsets = self.offsets.numpy()
+        return {bytes(data[a:b]) for a, b in zip(offsets, offsets[1:])}
+
+
+def load_archive(path: str | Path, device="cpu") -> SequenceSplit:
+    with np.load(path, allow_pickle=False) as archive:
+        tokens, offsets, lengths, ids = (
+            archive[k] for k in ("tokens_flat", "offsets", "lengths", "cluster_ids")
+        )
+        struct_keys = ("struct_3di_flat", "tokens_3di_flat", "three_di_flat")
+        struct = next((archive[key] for key in struct_keys if key in archive), None)
+        n = len(lengths)
+        seq_ids = archive.get("seq_ids", np.arange(n)).astype(str)
+        if offsets.shape == (n,):
+            offsets = np.append(offsets, tokens.size)
+        if (
+            tokens.ndim != 1
+            or lengths.shape != (n,)
+            or not n
+            or np.any(lengths <= 0)
+            or offsets.shape != (n + 1,)
+            or offsets[0] != 0
+            or offsets[-1] != tokens.size
+            or not np.array_equal(np.diff(offsets), lengths)
+            or ids.shape != (n,)
+            or seq_ids.shape != (n,)
+            or tokens.dtype != np.uint8
+            or tokens.max() >= VOCAB_SIZE
+        ):
+            raise ValueError(f"Invalid sequence archive: {path}")
+        if struct is not None and (
+            struct.shape != tokens.shape or struct.dtype != np.uint8 or struct.max() > STRUCT_3DI_PAD_ID
+        ):
+            raise ValueError(f"Invalid 3Di archive: {path}")
+        positive = None
+        if "cluster_names" in archive and ids.dtype.kind in "iu":
+            names = archive["cluster_names"].astype(str)
+            positive = ids >= 0
+            if np.any(ids[positive] >= len(names)):
+                raise ValueError("Invalid cluster name index")
+            clusters = np.empty(n, dtype=object)
+            clusters[positive] = names[ids[positive]]
+            clusters[~positive] = np.char.add("singleton_", np.flatnonzero(~positive).astype(str))
+            ids = clusters
+        return SequenceSplit(
+            torch.from_numpy(tokens),
+            torch.as_tensor(offsets, dtype=torch.long),
+            torch.as_tensor(lengths, dtype=torch.int32),
+            ids.astype(str),
+            seq_ids,
+            None if struct is None else torch.from_numpy(struct),
+            positive,
+        ).to(device)
+
+
+@dataclass
+class DatasetBundle:
+    train: SequenceSplit
+    train_eval_sets: list[SequenceSplit]
+    holdout_H: list[SequenceSplit]
+    holdout_F: list[SequenceSplit]
+    cluster_counts: np.ndarray
+    audit: dict
+
+
+def load_dataset_bundle(
+    train_path,
+    holdout_H_paths=(),
+    holdout_F_paths=(),
+    *,
+    device="cpu",
+    is_random_pool=False,
+    min_holdout_sequences=32,
+    max_train_eval_seqs=MAX_TRAIN_EVAL_SEQS,
+    seed=0,
+) -> DatasetBundle:
+    train = load_archive(train_path)
+    names, counts = np.unique(train.cluster_ids, return_counts=True)
+    # A negative archive ID is local to that archive. Its synthetic row name
+    # must never match a singleton with the same row index in another file.
+    seen_cluster_names = set(
+        names if train.named_clusters is None else train.cluster_ids[train.named_clusters]
+    )
+    eff_min_h = min(min_holdout_sequences, max(8, 2 * len(seen_cluster_names)))
+    train_sequences = set() if is_random_pool else train.sequences()
+    audit = {"train": train.counts()}
+    splits = {"H": [], "F": []}
+    for tier, paths in (("H", holdout_H_paths), ("F", holdout_F_paths)):
+        if len(paths) != 3 and not (is_random_pool and not paths):
+            raise ValueError(f"Expected three {tier} splits")
+        held_out = set()
+        for i, path in enumerate(paths):
+            label = f"holdout_{tier}_set{i}"
+            split = load_archive(path)
+            before = split.counts()
+            if not is_random_pool:
+                sequences = split.sequences()
+                if not train_sequences.isdisjoint(sequences):
+                    raise ValueError(f"Exact train sequence overlap in {label}")
+                if tier == "H":
+                    keep = np.isin(split.cluster_ids, list(seen_cluster_names))
+                    if split.named_clusters is not None:
+                        keep &= split.named_clusters
+                    split = split.subset(np.flatnonzero(keep))
+                    sequences = split.sequences()
+                minimum = eff_min_h if tier == "H" else min_holdout_sequences
+                if split.n_sequences < minimum:
+                    raise ValueError(f"{label} below min_holdout_sequences ({minimum})")
+                if not held_out.isdisjoint(sequences):
+                    raise ValueError(f"Sequence overlap between {tier} splits in {label}")
+                held_out.update(sequences)
+            audit[label] = dict(pre_filter=before, post_filter=split.counts())
+            splits[tier].append(split.to(device))
+    train = train.to(device)
+    return DatasetBundle(
+        train,
+        train_eval_sets(train, max_train_eval_seqs, seed),
+        splits["H"],
+        splits["F"],
+        counts.astype(np.int64),
+        audit,
+    )
+
+
+def train_eval_sets(train, max_train_eval_seqs, seed):
+    size = min(max_train_eval_seqs, train.n_sequences // 3)
+    if size < 1:
+        raise ValueError("Three disjoint train evaluation sets require at least three sequences")
+    folds = np.random.default_rng(seed).permutation(train.n_sequences)[: 3 * size].reshape(3, size)
+    return [train.subset(idx) for idx in folds]
+
+
+@dataclass
+class BatchPlan:
+    indices: torch.Tensor
+    width: int
+    tokens: int
+    pass_counts: list[int]
+
+    def training_sites(self, objective):
+        return self.tokens if objective == "ar" else max(1, round(0.15 * self.tokens))
+
+    @property
+    def has_pad(self):
+        return self.tokens != self.width * len(self.indices)
+
+
+def plan_batches(split, batch_tokens, *, seed=None, rank=0, world_size=1):
+    """One host transfer per epoch for shapes. Keep each bucket below 2% waste."""
+    if batch_tokens <= 0:
+        raise ValueError("batch_tokens must be positive")
+    lengths = split.lengths
+    key = lengths.float()
+    if seed is not None:
+        gen = torch.Generator(device=split.device).manual_seed(seed)
+        jitter = torch.rand(key.shape, device=split.device, generator=gen)
+        key = key + jitter * (key * 0.005).clamp_min(1)
+    order = key.argsort()[rank::world_size]
+    sizes = lengths[order].cpu().numpy().astype(np.int64)
+    # Finer powers of two for short proteins, multiples of 16 for long ones.
+    step = np.minimum(16, 2 ** np.maximum(0, np.floor(np.log2(sizes)).astype(int) - 6))
+    widths = (sizes + step - 1) // step * step
+    prefix = np.r_[0, np.cumsum(sizes)]
+    plans = []
+    start = 0
+    while start < len(sizes):
+        end = min(len(sizes), start + max(1, batch_tokens // int(sizes[start])))
+        while True:
+            width = int(widths[start:end].max())
+            total = int(prefix[end] - prefix[start])
+            if end == start + 1 or (total <= batch_tokens and total > 0.98 * width * (end - start)):
+                break
+            end = start + max(
+                1,
+                min(
+                    end - start - 1,
+                    batch_tokens // width,
+                    (end - start) // 2 if total <= batch_tokens else end - start,
+                ),
+            )
+        # Each row contributes length // 7 sites to all passes and one
+        # extra site to each of the first length % 7 passes.
+        quotient, remainder = np.divmod(sizes[start:end], DISJOINT_PASSES)
+        counts = quotient.sum() + (remainder[:, None] > np.arange(DISJOINT_PASSES)).sum(0)
+        plans.append(BatchPlan(order[start:end], width, total, counts.tolist()))
+        start = end
+    if seed is not None:
+        np.random.default_rng(seed).shuffle(plans)
+    return plans
+
+
+@dataclass
+class Batch:
+    input_ids: torch.Tensor
+    targets: torch.Tensor
+    valid_mask: torch.Tensor
+    valid_indices: torch.Tensor
+    loss_indices: torch.Tensor
+    struct_3di: torch.Tensor | None
+    has_pad: bool
+
+    def model_args(self):
+        return dict(
+            valid_mask=self.valid_mask,
+            valid_indices=self.valid_indices,
+            loss_indices=self.loss_indices,
+            struct_3di=self.struct_3di,
+            has_pad=self.has_pad,
+        )
+
+
+def make_batch(split, plan, objective, *, mask_pass=None):
+    rows = plan.indices
+    pos = torch.arange(plan.width, device=split.device)
+    lengths = split.lengths[rows].long()
+    valid = pos < lengths[:, None]
+    flat = (split.offsets[rows, None] + pos).masked_fill(~valid, 0)
+    targets = split.tokens_flat[flat].long().masked_fill(~valid, PAD_TOKEN_ID)
+    struct = split.struct_3di_flat
+    if struct is not None:
+        struct = struct[flat].long().masked_fill(~valid, STRUCT_3DI_PAD_ID)
+    indices = torch.arange(plan.tokens, device=split.device)
+    if plan.has_pad:
+        gaps = (plan.width - lengths).cumsum(0)
+        indices = indices + (gaps - (plan.width - lengths)).repeat_interleave(
+            lengths, output_size=plan.tokens
+        )
+    if objective == "ar":
+        inputs = torch.nn.functional.pad(targets[:, :-1], (1, 0), value=SPECIAL_TOKEN_ID)
+        inputs.masked_fill_(~valid, PAD_TOKEN_ID)
+        selected = indices
+    elif objective == "mlm_15":
+        if mask_pass is None:
+            k = plan.training_sites(objective)
+            selected = indices[torch.rand(plan.tokens, device=split.device).topk(k, sorted=False).indices]
+        else:
+            n = plan.pass_counts[mask_pass]
+            # SplitMix64 on (sequence, position). Mask signed shifts to zero-fill.
+            z = (rows[:, None].long() << 32) | pos[None, :].long()
+            z = z - 7046029254386353131
+            z = (z ^ ((z >> 30) & ((1 << 34) - 1))) * -4658895280553007687
+            z = (z ^ ((z >> 27) & ((1 << 37) - 1))) * -7723592293110705685
+            z = z ^ ((z >> 31) & ((1 << 33) - 1))
+            sentinel = torch.iinfo(torch.int64).max
+            keys = (z & sentinel).clamp_max_(sentinel - 1).masked_fill_(~valid, sentinel)
+            ranks = keys.argsort(dim=-1).argsort(dim=-1)
+            masked = valid & ((ranks % DISJOINT_PASSES) == mask_pass)
+            selected = masked.view(-1).to(torch.int8).topk(n, sorted=False).indices
+        inputs = targets.clone()
+        inputs.view(-1).index_fill_(0, selected, SPECIAL_TOKEN_ID)
+    else:
+        raise ValueError(f"Unknown objective {objective}")
+    return Batch(inputs, targets, valid, indices, selected, struct, plan.has_pad)

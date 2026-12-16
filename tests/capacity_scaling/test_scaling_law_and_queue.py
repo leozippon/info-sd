@@ -1,0 +1,280 @@
+"""Synthetic recovery, refusal gates, manifest integrity and lease ownership."""
+
+import json
+import math
+import multiprocessing as mp
+import os
+from pathlib import Path
+import time
+
+import numpy as np
+import pytest
+
+from scripts.capacity_scaling import run_spot_queue
+from scripts.capacity_scaling.analyze_capacity_scaling import analyze, write_summaries
+from scripts.capacity_scaling.build_experiment_manifests import DEFAULT_CONFIG, WAVES, build_manifest
+from scripts.capacity_scaling.run_capacity_scaling import read_manifest
+from scripts.capacity_scaling.run_spot_queue import acquire_lease, run_queue
+from src.infosd.capacity_scaling.backbones import ARCH_NAMES, LADDER_RUNGS
+from src.infosd.capacity_scaling.scaling_law import (
+    estimate_saturation_scale,
+    evaluate_regret_bracket,
+    fit_clustered_scaling_law,
+    fit_passive_scaling_law,
+    predict_blind_p_sat,
+)
+from src.infosd.capacity_scaling.trainer import valid_receipt
+from src.infosd.core.io import write_json_with_sha256
+
+
+def _ladder(tau=0.6, noise=0.0005):
+    p = np.geomspace(55000, 218000000, 13)
+    y = 3 + 0.12 * tau * np.logaddexp(0, (math.log(3e6) - np.log(p)) / tau)
+    y += np.random.default_rng(10).normal(0, noise, 13)
+    return [
+        dict(P_total=float(t), n_layers=4, calibration_status="ok", L_H_cal=float(v), L_F_cal=4, SE_3=noise)
+        for t, v in zip(p, y)
+    ]
+
+
+def test_saturation_and_regret(tmp_path):
+    rows = _ladder()
+    result = estimate_saturation_scale(rows, bootstrap_draws=40)
+    assert result["status"] == "ok"
+    expected = 3e6 * math.expm1(0.01 / (0.12 * 0.6)) ** (-0.6)
+    assert result["P_sat"] == pytest.approx(expected, rel=0.07)
+    assert result["ci_lo"] < result["P_sat"] < result["ci_hi"]
+    assert result["isotonic_consistent"] and result["se_ln_p_sat"] > 0
+    bracket = evaluate_regret_bracket(rows, expected)
+    assert [r["c"] for r in bracket] == [0.25, 0.5, 1.0, 2.0]
+    assert bracket[2]["regret"] == pytest.approx(0.01, abs=0.002)
+    receipts = [
+        dict(
+            r,
+            dataset=dataset,
+            arch="gated_conv",
+            objective="ar",
+            D=1000,
+            cluster_counts=[4] * 4,
+            config={"role": role},
+        )
+        for dataset, role in (
+            ("m64_16m", "blind"),
+            ("m1024_16m", "blind"),
+            ("uniform", "passive"),
+            ("deep", "diagnostic"),
+            ("conditioned", "secondary"),
+        )
+        for r in rows
+    ]
+    summary = analyze(receipts, bootstrap_draws=10)
+    assert {r["dataset"] for r in summary["blind"]} == {"m64_16m", "m1024_16m", "uniform"}
+    assert all(r["P_hat"] is None for r in summary["blind"])
+    # Translate the same ladder along log P according to a known clustered law.
+    for m, n in ((4, 1), (4, 2), (4, 8), (4, 32), (16, 32), (64, 32)):
+        scale = 1 + 0.1 * (m * math.log(n) / (math.log(n) + 1.5)) ** 0.9
+        receipts.extend(
+            dict(
+                r,
+                dataset=f"cal_{m}_{n}",
+                cluster_counts=[n] * m,
+                P_total=r["P_total"] * scale,
+                config={"role": "calibration"},
+            )
+            for r in receipts[:len(rows)]
+        )
+    summary = analyze(receipts, bootstrap_draws=10)
+    scored = [r for r in summary["blind"] if r["saturation_form"] == "logarithmic"]
+    assert len(scored) == 3 and all(r["P_hat"] > 0 and r["bracket"] for r in scored)
+    write_summaries(summary, tmp_path)
+    assert valid_receipt(tmp_path / "summary.json") and valid_receipt(tmp_path / "saturation.csv")
+
+
+def test_saturation_refusals():
+    rows = _ladder()
+    flat = [dict(r, L_H_cal=3.0) for r in rows]
+    assert estimate_saturation_scale(flat)["status"] == "refused_no_signal"
+    rising = [dict(r, L_H_cal=4 - 0.03 * i) for i, r in enumerate(rows)]
+    result = estimate_saturation_scale(rising)
+    assert result["status"] == "refused_unsaturated" and result["P_sat"] is None
+    assert result["P_sat_lower_bound"] == rows[-1]["P_total"]
+    pinned = estimate_saturation_scale(_ladder(0.04, 0))
+    assert pinned["status"] == "refused_bound_pinned"
+    assert all(pinned[k] is None for k in ("P_sat", "P_slope", "L_inf", "predictions", "P_sat_0.01"))
+    rows[0]["n_layers"] = 3
+    rows[1]["calibration_status"] = "refused_miscalibrated"
+    assert estimate_saturation_scale(rows[:9])["status"] == "refused_insufficient_rungs"
+    censored = estimate_saturation_scale([dict(r, SE_3=0.1) for r in _ladder()], bootstrap_draws=20)
+    assert censored["status"] == "refused_bootstrap_censored" and censored["P_sat"] is None
+
+
+@pytest.mark.parametrize("form", ["hill", "logarithmic"])
+def test_clustered_law(form):
+    def capacity(m, n, alpha=1.0):
+        s = (
+            (n - 1) ** 1.2 / ((n - 1) ** 1.2 + 7**1.2)
+            if form == "hill"
+            else math.log(n) / (math.log(n) + 1.5)
+        )
+        return 1e5 + 2e4 * (m * s) ** alpha
+
+    items = [
+        dict(cluster_counts=[n] * m, P_sat=capacity(m, n), se_ln_p_sat=0.01)
+        for m, n in [(m, 32) for m in (4, 8, 16, 32, 64, 128, 256)]
+        + [(64, n) for n in (1, 2, 4, 8, 16, 64, 128)]
+    ]
+    items.append(dict(cluster_counts=[16] * 64, P_sat=1e8, se_ln_p_sat=20.0))
+    fit = fit_clustered_scaling_law(items, form)
+    assert fit["status"] == "ok"
+    assert fit["alpha"] == pytest.approx(1.0, abs=0.001)
+    deep = predict_blind_p_sat(fit, [1024] * 64)
+    shallow = predict_blind_p_sat(fit, [32] * 1024)
+    assert shallow > deep
+    assert shallow == pytest.approx(capacity(1024, 32), rel=0.005)
+    assert deep == pytest.approx(capacity(64, 1024), rel=0.005)
+    pinned = fit_clustered_scaling_law(
+        [dict(item, P_sat=1e6 / len(item["cluster_counts"])) for item in items], form
+    )
+    assert pinned["status"] == "refused_bound_pinned"
+    assert pinned["parameters"] is pinned["predictions"] is predict_blind_p_sat(pinned, [5]) is None
+    superlinear = [
+        dict(item, P_sat=capacity(len(item["cluster_counts"]), item["cluster_counts"][0], alpha=1.4))
+        for item in items
+    ]
+    assert fit_clustered_scaling_law(superlinear, form)["status"] == "refused_bound_pinned"
+
+
+def test_passive_law():
+    items = [dict(D=d, P_sat=1e5 + 400 * d**0.5, se_ln_p_sat=0.01) for d in (4e5, 2e6, 16e6, 56e6)]
+    fit = fit_passive_scaling_law(items)
+    assert fit["status"] == "ok"
+    assert fit["beta"] == pytest.approx(0.5)
+    superlinear = [dict(item, P_sat=1e5 + 0.01 * item["D"] ** 1.4) for item in items]
+    assert fit_passive_scaling_law(superlinear)["status"] == "refused_bound_pinned"
+
+
+def test_lease_replacement_and_completed_skip(tmp_path):
+    path = tmp_path / "task.lease"
+    old = acquire_lease(path, 300)
+    assert old and acquire_lease(path, 300) is None
+    expired = time.time() - 600
+    os.utime(path, (expired, expired))
+    new = acquire_lease(path, 300)
+    assert new is not None
+    old.release()
+    assert path.exists()
+    new.release()
+    assert not path.exists()
+    receipt = tmp_path / "receipt.json"
+    write_json_with_sha256(receipt, {"complete": True})
+    tasks = [{"output_path": str(receipt)}, {"output_path": "next"}]
+    assert run_queue(tasks, ["0"], dry_run=True) == ["next"]
+    receipt.write_text("{}")
+    assert run_queue(tasks, ["0"], dry_run=True, max_tasks=1) == [str(receipt)]
+
+
+def _queue_worker(task, devices):
+    if task["name"] == "failed":
+        raise SystemExit(7)
+    if task["name"] == "missing":
+        return
+    if task["name"] == "sibling":
+        assert task["queued_started"].wait(60)
+    else:
+        task["queued_started"].set()
+    write_json_with_sha256(task["output_path"], {"complete": True})
+
+
+def test_queue_drains_siblings_and_remaining_tasks(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(run_spot_queue, "_worker", _queue_worker)
+    queued_started = mp.get_context("spawn").Event()
+    tasks = [
+        dict(name=name, output_path=str(tmp_path / f"{name}.json"), queued_started=queued_started)
+        for name in ("failed", "sibling", "missing", "queued")
+    ]
+    with pytest.raises(RuntimeError) as exc:
+        run_queue(tasks, ["0", "1"])
+    errors = capsys.readouterr().err
+    for name in ("failed", "missing"):
+        path = str(tmp_path / f"{name}.json")
+        assert path in str(exc.value) and path in errors
+    assert "exitcode=7" in errors and "exitcode=0" in errors
+    assert all(valid_receipt(tmp_path / f"{name}.json") for name in ("sibling", "queued"))
+    assert not list(tmp_path.glob("*.lease"))
+
+
+def test_manifest_waves_and_checksum(tmp_path):
+    config = json.loads(DEFAULT_CONFIG.read_text())
+    assert WAVES == ("primary_ar", "primary_mlm", "secondary", "full")
+    manifests = {wave: build_manifest(config, wave, large_task_gpus=4) for wave in WAVES}
+    full = manifests["full"]["tasks"]
+    staged = [task for wave in WAVES[:-1] for task in manifests[wave]["tasks"]]
+    assert len({t["output_path"] for t in full}) == len(full) == len(staged)
+    assert {t["output_path"]: t for t in full} == {t["output_path"]: t for t in staged}
+    assert all(t["compile"] and t["early_stop"] for t in full)
+    assert all(t["gpus_per_task"] == 1 for t in full if t["rung"] <= "r09")
+    assert any(t["gpus_per_task"] == 4 for t in full if t["dataset"] == "uniform_D56p0M")
+    assert all(len(t["holdout_H_paths"]) == len(t["holdout_F_paths"]) == 3 for t in full)
+    windows = {
+        (0, 7): [
+            "inter_cluster_M4", "inter_cluster_M8", "inter_cluster_M16",
+            *(f"intra_cluster_{depth}n{n}" for depth in ("", "deep_") for n in (1, 2, 4, 8)),
+        ],
+        (0, 8): [
+            "inter_cluster_M32", "inter_cluster_M64", "uniform_D0p4M",
+            *(f"intra_cluster_n{n}" for n in (16, 32, 64, 128)),
+            *(f"intra_cluster_deep_n{n}" for n in (16, 32, 64, 128, 256, 512, 1024)),
+        ],
+        (1, 9): ["inter_cluster_M128", "inter_cluster_M256", "intra_cluster_n256", "uniform_D2p0M"],
+        (2, 10): ["intra_cluster_n430", "m64_16m", "inter_cluster_M512"],
+        (3, 11): [
+            "m1024_16m", "inter_cluster_M1024", "inter_cluster_M2048", "cath25m_full", "uniform_D16p0M",
+            "pruned_ncap32", "pruned_ncap64", "unpruned_matched_ncap32", "unpruned_matched_ncap64",
+        ],
+        (4, 12): ["uniform_D56p0M"],
+    }
+    ar_only = {"inter_cluster_M2048", "pruned_ncap64", "unpruned_matched_ncap64", "uniform_D56p0M"}
+    expected = {wave: set() for wave in WAVES[:-1]}
+    for (lo, hi), names in windows.items():
+        for name in names:
+            for rung in LADDER_RUNGS[lo : hi + 1]:
+                expected["primary_ar"].add((name, "ar", rung))
+                if name not in ar_only and "_deep_" not in name:
+                    expected["primary_mlm"].add((name, "mlm_15", rung))
+    for objective in ("ar", "mlm_15"):
+        for rung in LADDER_RUNGS[1:8]:
+            expected["secondary"].add(("random_natural_freq_64m", objective, rung))
+    variants = ("unconditioned", "conditioned", "subordinate_coarse", "subordinate_3di", "competition_3di")
+    for variant in variants:
+        for rung in LADDER_RUNGS[1:10]:
+            expected["secondary"].add((f"m64_16m_{variant}", "mlm_15", rung))
+    for wave, grid in expected.items():
+        tasks = manifests[wave]["tasks"]
+        assert len(tasks) == len(grid) * len(ARCH_NAMES)
+        for arch in ARCH_NAMES:
+            assert {(t["dataset"], t["objective"], t["rung"]) for t in tasks if t["arch"] == arch} == grid
+    assert all(t["is_random_pool"] == (t["dataset"] == "random_natural_freq_64m") for t in full)
+    blind = {"m64_16m", "m1024_16m", "intra_cluster_n256"}
+    assert all(t["role"] == "blind" for t in full if t["dataset"] in blind)
+    n256 = next(t for t in full if t["dataset"] == "intra_cluster_n256")
+    parent = Path(config["data_root"]) / "demand_scaling/intra_cluster_M64"
+    assert n256["train_path"] == str(parent / "train_n256.npz")
+    assert n256["holdout_H_paths"] == [str(parent / f"reserved_M64_set{i}.npz") for i in range(3)]
+    target = tmp_path / "study.json"
+    write_json_with_sha256(target, manifests["secondary"])
+    assert read_manifest(target) == manifests["secondary"]["tasks"]
+    target.write_text("{}")
+    with pytest.raises(ValueError, match="checksum"):
+        read_manifest(target)
+
+
+def test_manifest_defaults_and_root_relative_holdout():
+    config = json.loads(DEFAULT_CONFIG.read_text())
+    spec = dict(name="example", role="blind", train="sample/train.npz", holdout_H="shared/H{split}.npz")
+    config["datasets"] = [spec, spec]
+    tasks = build_manifest(config, "full")["tasks"]
+    assert len(tasks) == len(ARCH_NAMES) * len(LADDER_RUNGS)
+    assert tasks[0]["holdout_H_paths"][0] == str(Path(config["data_root"]) / "shared/H0.npz")
+    spec.update(min_rung="r05", max_rung="r04")
+    with pytest.raises(ValueError, match="rung window"):
+        build_manifest(config, "full")
