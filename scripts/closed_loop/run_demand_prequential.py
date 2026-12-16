@@ -22,6 +22,7 @@ from src.infosd.closed_loop.data import (
     init_closed_loop_distributed,
     load_holdout_sets,
     sanitize_json,
+    synthetic_slice_to_corpora,
 )
 from src.infosd.closed_loop.demand_fit import (
     compute_conditional_demand_reduction,
@@ -59,34 +60,9 @@ def _synthetic_slice_to_corpora(
     mode_3d: str,
 ) -> tuple[ClosedLoopCorpus, list[ClosedLoopCorpus], list[ClosedLoopCorpus]]:
     """Load synthetic train slice, 3 unseen-homolog reserved sets, and 3 unseen-fold F sets."""
-    d_tokens = int(m_clusters) * int(n_per_cluster) * 256
-    sl = store.get_slice(D_tokens=d_tokens, M_families=int(m_clusters))
-    uh_views = store.get_holdout_sets("unseen_homolog", M_families=int(m_clusters))
-    uf_views = store.get_holdout_sets("unseen_fold", M_families=int(m_clusters))
-
-    need_3d = mode_3d != "seq_only"
-    ham = store.load_hamiltonian_and_track_params()[0] if need_3d else None
-
-    def _to_corpus(view: Any) -> ClosedLoopCorpus:
-        ca_list = (
-            [ham.scaffolds_xyz[int(fid)] for fid in view.family_ids]
-            if (need_3d and ham is not None)
-            else None
-        )
-        s3di_list = (
-            list(np.asarray(view.z1, dtype=np.uint8))
-            if (need_3d and getattr(view, "z1", None) is not None)
-            else None
-        )
-        return ClosedLoopCorpus.from_sequences(
-            list(view.sequences),
-            cluster_ids=[f"syn_{int(f)}" for f in view.family_ids],
-            fold_ids=[f"syn_f_{int(f) // 8}" for f in view.family_ids],
-            ca_coords_list=ca_list,
-            struct_3di_list=s3di_list,
-        )
-
-    return _to_corpus(sl), [_to_corpus(v) for v in uh_views], [_to_corpus(v) for v in uf_views]
+    return synthetic_slice_to_corpora(
+        store, m_clusters=m_clusters, n_per_cluster=n_per_cluster, mode_3d=mode_3d
+    )
 
 
 def _auto_find_unseen_fold_sets(anchor: Path | None) -> list[ClosedLoopCorpus] | None:

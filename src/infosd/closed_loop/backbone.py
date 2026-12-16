@@ -23,7 +23,7 @@ H_0: float = math.log2(float(VOCAB_AA))
 LN2: float = math.log(2.0)
 
 PROPORTIONAL_LAYERS_ALIGNMENT: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 8, 10, 13, 16)
-PROPORTIONAL_LAYERS_ALL: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 8, 10, 13, 16, 20)
+PROPORTIONAL_LAYERS_ALL: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 8, 10, 13, 16, 18, 20)
 
 OBJECTIVES: tuple[str, ...] = ("ar", "mlm_15", "oa_uniform")
 OBJECTIVE_ALIASES: dict[str, str] = {
@@ -67,6 +67,8 @@ def default_micro_batch_seqs(n_layers: int) -> int:
     """Return memory-safe micro-batch sequence ceiling across proportional scales L=1..20."""
     if int(n_layers) >= 20:
         return 16
+    if int(n_layers) >= 18:
+        return 24
     if int(n_layers) >= 16:
         return 32
     return 64

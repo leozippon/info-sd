@@ -22,10 +22,18 @@ from src.infosd.closed_loop.alignment import (
     ALIGNMENT_GROUPS,
     AlignmentRunConfig,
     compute_theoretical_p_star,
+    default_cooldown_start_epoch,
     run_alignment_experiment,
+    scale_alignment_checkpoint_epochs,
 )
 from src.infosd.closed_loop.backbone import PROPORTIONAL_LAYERS_ALIGNMENT, ProportionalConfig, canonicalize_struct_mode
-from src.infosd.closed_loop.data import ClosedLoopCorpus, init_closed_loop_distributed, load_holdout_sets, sanitize_json
+from src.infosd.closed_loop.data import (
+    ClosedLoopCorpus,
+    init_closed_loop_distributed,
+    load_holdout_sets,
+    sanitize_json,
+    synthetic_slice_to_corpora,
+)
 from src.infosd.closed_loop.demand_fit import predict_corpus_k_reuse
 from src.infosd.closed_loop.supply import ALIGNMENT_MATCHED_STEPS, extract_budget_matched_c
 
@@ -255,6 +263,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--compute-p-star-only", action="store_true")
     parser.add_argument("--overwrite-p-star", action="store_true")
     parser.add_argument("--group", choices=list(ALIGNMENT_GROUPS.keys()), default="m64_mlm15")
+    parser.add_argument("--dataset-tag", type=str, default=None, help="Custom dataset/group tag overriding --group")
+    parser.add_argument("--objective", choices=["mlm_15", "ar", "oa_uniform"], default=None)
+    parser.add_argument("--synthetic-dir", type=Path, default=None, help="Frozen synthetic pool directory")
+    parser.add_argument("--synthetic-m", type=int, default=64)
+    parser.add_argument("--fixed-n-per-cluster", type=int, default=96)
     parser.add_argument("--struct-mode", choices=["none", "discrete_3di", "se3_jitter"], default=None)
     parser.add_argument("--se3-dropout-prob", type=float, default=0.0)
     parser.add_argument("--n-layers", type=int, default=8)
@@ -269,6 +282,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--micro-batch-seqs", type=int, default=64)
     parser.add_argument("--eval-batch-size", type=int, default=64)
     parser.add_argument("--total-epochs", type=int, default=150)
+    parser.add_argument("--cooldown-start-epoch", type=float, default=None)
+    parser.add_argument("--use-compile", action="store_true")
+    parser.add_argument("--early-stop-post-emem", action="store_true")
     parser.add_argument("--skip-probes", action="store_true")
     parser.add_argument("--seed", type=int, default=20261213)
     parser.add_argument("--output-json", type=Path, required=True)
@@ -293,52 +309,74 @@ def main(argv: list[str] | None = None) -> int:
                 write_json_with_sha256(args.output_json, sanitize_json(p_doc))
             return 0
 
-        g_spec = ALIGNMENT_GROUPS[args.group]
-        m_cl = int(g_spec["m_clusters"])
-        if args.bundle_dir is not None:
-            bdir = args.bundle_dir
-            al_sub = bdir / "supply_demand_alignment" if (bdir / "supply_demand_alignment").is_dir() else bdir
-            bn_sub = bdir / "benchmarks" if (bdir / "benchmarks").is_dir() else bdir
-            train_path = args.train_npz or (al_sub / f"train_m{m_cl}_16m.npz")
-            if not train_path.exists():
-                train_path = al_sub / f"train_m{m_cl}.npz"
-            if not train_path.exists():
-                train_path = al_sub / "train.npz"
-            hom_path = args.homolog_npz or (al_sub / "holdout_H_set0.npz")
-            if not hom_path.exists():
-                hom_path = al_sub / "holdout_H_1024.npz"
-            if not hom_path.exists():
-                hom_path = al_sub / "unseen_homolog.npz"
-            uf_path = args.unseen_fold_npz or (al_sub / "holdout_F_set0.npz")
-            if not uf_path.exists():
-                uf_path = al_sub / "holdout_F_1024.npz"
-            if not uf_path.exists():
-                uf_path = al_sub / "unseen_fold.npz"
-            ms_path = args.megascale_json or (bn_sub / "megascale_ddg.json.gz")
-            pg_path = args.proteingym_json or (bn_sub / "proteingym_substitutions.json.gz")
-        else:
-            train_path = args.train_npz
-            hom_path = args.homolog_npz
-            uf_path = args.unseen_fold_npz
-            ms_path = args.megascale_json
-            pg_path = args.proteingym_json
+        eff_group = str(args.dataset_tag).strip() if args.dataset_tag else str(args.group)
+        ms_path = args.megascale_json
+        pg_path = args.proteingym_json
 
-        assert train_path is not None and hom_path is not None and uf_path is not None
-        train_corpus = ClosedLoopCorpus.from_npz(train_path)
-        h_sets = load_holdout_sets(hom_path)
-        f_sets = load_holdout_sets(uf_path)
+        if args.synthetic_dir is not None:
+            from src.infosd.synthetic_pool import SyntheticPoolStore
+
+            store = SyntheticPoolStore(args.synthetic_dir)
+            eff_mode_3d = args.struct_mode if (args.struct_mode and args.struct_mode != "none") else "seq_only"
+            train_corpus, h_sets, f_sets = synthetic_slice_to_corpora(
+                store,
+                m_clusters=int(args.synthetic_m),
+                n_per_cluster=int(args.fixed_n_per_cluster),
+                mode_3d=eff_mode_3d,
+            )
+            if not args.dataset_tag:
+                eff_group = f"syn_m{int(args.synthetic_m)}_n{int(args.fixed_n_per_cluster)}"
+        else:
+            m_cl = int(ALIGNMENT_GROUPS[eff_group]["m_clusters"]) if eff_group in ALIGNMENT_GROUPS else 64
+            if args.bundle_dir is not None:
+                bdir = args.bundle_dir
+                al_sub = bdir / "supply_demand_alignment" if (bdir / "supply_demand_alignment").is_dir() else bdir
+                bn_sub = bdir / "benchmarks" if (bdir / "benchmarks").is_dir() else bdir
+                train_path = args.train_npz or (al_sub / f"train_m{m_cl}_16m.npz")
+                if not train_path.exists():
+                    train_path = al_sub / f"train_m{m_cl}.npz"
+                if not train_path.exists():
+                    train_path = al_sub / "train.npz"
+                hom_path = args.homolog_npz or (al_sub / "holdout_H_set0.npz")
+                if not hom_path.exists():
+                    hom_path = al_sub / "holdout_H_1024.npz"
+                if not hom_path.exists():
+                    hom_path = al_sub / "unseen_homolog.npz"
+                uf_path = args.unseen_fold_npz or (al_sub / "holdout_F_set0.npz")
+                if not uf_path.exists():
+                    uf_path = al_sub / "holdout_F_1024.npz"
+                if not uf_path.exists():
+                    uf_path = al_sub / "unseen_fold.npz"
+                ms_path = args.megascale_json or (bn_sub / "megascale_ddg.json.gz")
+                pg_path = args.proteingym_json or (bn_sub / "proteingym_substitutions.json.gz")
+            else:
+                train_path = args.train_npz
+                hom_path = args.homolog_npz
+                uf_path = args.unseen_fold_npz
+
+            assert train_path is not None and hom_path is not None and uf_path is not None
+            train_corpus = ClosedLoopCorpus.from_npz(train_path)
+            h_sets = load_holdout_sets(hom_path)
+            f_sets = load_holdout_sets(uf_path)
 
         p_star_info = None
         if args.p_star_json is not None and args.p_star_json.exists():
             p_all = json.loads(args.p_star_json.read_text(encoding="utf-8"))
-            p_star_info = (p_all.get("groups") or {}).get(args.group)
+            p_star_info = (p_all.get("groups") or {}).get(eff_group)
 
         resume_path = args.resume_ckpt or (
-            args.output_json.parent / f"ckpt_resume_{args.group}_L{args.n_layers}.pt"
+            args.output_json.parent / f"ckpt_resume_{eff_group}_L{args.n_layers}.pt"
         )
+        eff_cd_start = (
+            float(args.cooldown_start_epoch)
+            if args.cooldown_start_epoch is not None
+            else default_cooldown_start_epoch(int(args.total_epochs))
+        )
+        eff_ckpts = scale_alignment_checkpoint_epochs(int(args.total_epochs))
         cfg = AlignmentRunConfig(
-            group_name=args.group,
+            group_name=eff_group,
             n_layers=args.n_layers,
+            objective_override=args.objective,
             precision=args.precision,
             optimizer=args.optimizer,
             peak_lr=args.peak_lr,
@@ -348,11 +386,16 @@ def main(argv: list[str] | None = None) -> int:
             weight_decay=args.weight_decay,
             struct_mode_override=args.struct_mode,
             se3_dropout_prob=args.se3_dropout_prob,
+            allow_synthetic_ca_quantization=bool(args.synthetic_dir is not None),
             target_tokens_per_step=args.target_tokens_per_step,
             micro_batch_seqs=args.micro_batch_seqs,
             eval_batch_size=args.eval_batch_size,
             total_epochs=args.total_epochs,
+            cooldown_start_epoch=eff_cd_start,
+            checkpoint_epochs=eff_ckpts,
             skip_probes=args.skip_probes,
+            use_compile=bool(args.use_compile),
+            early_stop_post_emem=bool(args.early_stop_post_emem),
             seed=args.seed,
         )
         run_alignment_experiment(

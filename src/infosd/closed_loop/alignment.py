@@ -56,6 +56,24 @@ ALIGNMENT_CHECKPOINT_EPOCHS: tuple[float, ...] = (0.0, 0.1, 0.25, 0.5, 1.0, 2.0,
 ALIGNMENT_PROBE_EPOCHS: tuple[int, ...] = (0, 1, 2, 5, 10, 20, 40, 80, 150)
 
 
+def default_cooldown_start_epoch(total_epochs: int) -> float:
+    """Default WSD cooldown start scaled proportionally to total_epochs (125.0 at 150 epochs)."""
+    if int(total_epochs) == 150:
+        return 125.0
+    return round(float(total_epochs) * (125.0 / 150.0), 4)
+
+
+def scale_alignment_checkpoint_epochs(total_epochs: int) -> tuple[float, ...]:
+    """Scale dense early + plateau + post-cooldown checkpoint schedule cleanly for any total_epochs."""
+    if int(total_epochs) == 150:
+        return ALIGNMENT_CHECKPOINT_EPOCHS
+    ratio = float(total_epochs) / 150.0
+    scaled = {round(float(e) * ratio, 4) for e in ALIGNMENT_CHECKPOINT_EPOCHS}
+    scaled.add(0.0)
+    scaled.add(float(total_epochs))
+    return tuple(sorted(scaled))
+
+
 PRE_TAKEOFF_C_FLOOR: float = 1e-4
 
 
@@ -133,6 +151,7 @@ class AlignmentRunConfig:
 
     group_name: str
     n_layers: int
+    objective_override: str | None = None
     precision: str = "bf16"
     optimizer: str = "muon"
     peak_lr: float | None = None
@@ -149,15 +168,18 @@ class AlignmentRunConfig:
     eval_batch_size: int = 64
     total_epochs: int = 150
     warmup_epochs: float = 0.1
-    cooldown_start_epoch: float = 125.0
+    cooldown_start_epoch: float | None = None
     train_eval_subsample: int = 1024
     probe_max_geom_domains: int = 256
     gen_n_samples: int = 64
     gen_temperature: float = 0.5
     seed: int = 20261213
-    checkpoint_epochs: tuple[float, ...] = ALIGNMENT_CHECKPOINT_EPOCHS
+    checkpoint_epochs: tuple[float, ...] | None = None
     probe_epochs: tuple[int, ...] = ALIGNMENT_PROBE_EPOCHS
     skip_probes: bool = False
+    use_compile: bool = False
+    early_stop_post_emem: bool = False
+    early_stop_min_steps: int = 3000
 
 
 def _evaluate_three_tier_metrics(
@@ -265,16 +287,33 @@ def run_alignment_experiment(
     device: torch.device | str = "cuda:0",
 ) -> dict[str, Any]:
     """Execute one supply-demand alignment run across checkpoints and synchronous probe checkpoints."""
-    if cfg.group_name not in ALIGNMENT_GROUPS:
-        raise ValueError(f"Unknown group {cfg.group_name!r}; expected {tuple(ALIGNMENT_GROUPS)}")
-    g_spec = ALIGNMENT_GROUPS[cfg.group_name]
-    objective = canonicalize_objective(g_spec["objective"])
+    if cfg.group_name in ALIGNMENT_GROUPS:
+        g_spec = ALIGNMENT_GROUPS[cfg.group_name]
+        objective = canonicalize_objective(cfg.objective_override or g_spec["objective"])
+        m_clusters_val = int(g_spec["m_clusters"])
+        default_sm = str(g_spec.get("default_struct_mode", "se3_jitter" if g_spec.get("use_se3") else "none"))
+    else:
+        if not cfg.group_name or not str(cfg.group_name).strip():
+            raise ValueError("group_name must be non-empty")
+        objective = canonicalize_objective(cfg.objective_override or "mlm_15")
+        m_clusters_val = int(np.unique(train_corpus.cluster_ids).size)
+        default_sm = "none"
     struct_mode = (
         canonicalize_struct_mode(cfg.struct_mode_override)
         if cfg.struct_mode_override is not None
-        else str(g_spec.get("default_struct_mode", "se3_jitter" if g_spec.get("use_se3") else "none"))
+        else default_sm
     )
     has_struct = struct_mode != "none"
+    eff_cooldown_start = (
+        float(cfg.cooldown_start_epoch)
+        if cfg.cooldown_start_epoch is not None
+        else default_cooldown_start_epoch(int(cfg.total_epochs))
+    )
+    eff_ckpt_epochs = (
+        tuple(float(e) for e in cfg.checkpoint_epochs)
+        if cfg.checkpoint_epochs is not None
+        else scale_alignment_checkpoint_epochs(int(cfg.total_epochs))
+    )
 
     h_sets = [h_corpus] if isinstance(h_corpus, ClosedLoopCorpus) else list(h_corpus)
     f_sets = [f_corpus] if isinstance(f_corpus, ClosedLoopCorpus) else list(f_corpus)
@@ -313,15 +352,18 @@ def run_alignment_experiment(
     p_total = int(p_info["n_params_total"])
     p_core = int(p_info["n_params_core"])
 
+    compiled_base: nn.Module = base_model
+    if cfg.use_compile and hasattr(torch, "compile"):
+        compiled_base = torch.compile(base_model)  # type: ignore[assignment]
     if is_dist:
         model: nn.Module = DDP(
-            base_model,
+            compiled_base,
             device_ids=[dev.index] if dev.type == "cuda" else None,
             broadcast_buffers=False,
             find_unused_parameters=bool(has_struct),
         )
     else:
-        model = base_model
+        model = compiled_base
 
     opt = build_closed_loop_optimizer(
         model,
@@ -450,11 +492,52 @@ def run_alignment_experiment(
         )
         tmp.replace(resume_ckpt_path)
 
-    if start_epoch == 0 and 0.0 in cfg.checkpoint_epochs:
+    if start_epoch == 0 and any(abs(float(ce) - 0.0) < 1e-6 for ce in eff_ckpt_epochs):
         _run_checkpoint_eval(0.0)
 
     gen = torch.Generator(device=dev)
-    sub_ep_targets = sorted([e for e in cfg.checkpoint_epochs if 0.0 < e < 1.0])
+    # Build fractional-epoch targets inside every epoch (handles scaled schedules such as 0.4, 1.3333, 2.6667, etc.)
+    frac_targets_by_epoch: dict[int, list[float]] = {}
+    int_ckpt_epochs: set[int] = set()
+    for ce in eff_ckpt_epochs:
+        ce_f = float(ce)
+        if ce_f <= 0.0:
+            continue
+        if abs(ce_f - round(ce_f)) < 1e-4:
+            int_ckpt_epochs.add(int(round(ce_f)))
+        else:
+            ep_idx = int(math.floor(ce_f)) + 1
+            if 1 <= ep_idx <= int(cfg.total_epochs):
+                frac_targets_by_epoch.setdefault(ep_idx, []).append(ce_f)
+
+    best_l_h_cal = min(
+        (float(c["L_H_cal"]) for c in checkpoints if c.get("L_H_cal") is not None),
+        default=float("inf"),
+    )
+    early_stopped_post_emem = False
+
+    def _should_early_stop_post_emem(ep_val: float) -> bool:
+        nonlocal best_l_h_cal
+        if not checkpoints:
+            return False
+        cur = checkpoints[-1]
+        cur_lh = float(cur["L_H_cal"])
+        cur_dcal_h = float(cur.get("delta_cal_H", 0.0))
+        prev_best = best_l_h_cal
+        if cur_lh < best_l_h_cal:
+            best_l_h_cal = cur_lh
+        if not cfg.early_stop_post_emem:
+            return False
+        if (
+            float(ep_val) >= 0.20 * float(cfg.total_epochs)
+            and int(global_step) >= int(cfg.early_stop_min_steps)
+            and len(checkpoints) >= 3
+            and math.isfinite(prev_best)
+            and cur_lh >= (prev_best + 0.025)
+            and cur_dcal_h >= 0.12
+        ):
+            return True
+        return False
 
     for epoch in range(start_epoch + 1, int(cfg.total_epochs) + 1):
         batches = build_token_budgeted_batches(
@@ -465,10 +548,10 @@ def run_alignment_experiment(
         )
         n_steps_ep = max(1, len(batches))
         sub_step_map: dict[int, float] = {}
-        if epoch == 1:
-            for e_sub in sub_ep_targets:
-                s_target = max(1, min(n_steps_ep - 1, int(round(e_sub * float(n_steps_ep)))))
-                sub_step_map[s_target] = e_sub
+        for e_sub in sorted(frac_targets_by_epoch.get(epoch, [])):
+            frac_in_ep = e_sub - float(epoch - 1)
+            s_target = max(1, min(n_steps_ep - 1, int(round(frac_in_ep * float(n_steps_ep)))))
+            sub_step_map[s_target] = e_sub
 
         model.train()
         for s_idx, step_indices in enumerate(batches, start=1):
@@ -478,7 +561,7 @@ def run_alignment_experiment(
                 ep_progress,
                 peak_lr=1.0,
                 warmup_epochs=cfg.warmup_epochs,
-                cooldown_start_epoch=cfg.cooldown_start_epoch,
+                cooldown_start_epoch=eff_cooldown_start,
                 total_epochs=float(cfg.total_epochs),
             )
             set_optimizer_lr(opt, eff_adamw_lr * lr_scale, peak_lr=eff_adamw_lr)
@@ -528,12 +611,22 @@ def run_alignment_experiment(
             opt.step()
 
             if s_idx in sub_step_map:
-                _run_checkpoint_eval(sub_step_map[s_idx])
+                ep_sub = sub_step_map[s_idx]
+                _run_checkpoint_eval(ep_sub)
+                if _should_early_stop_post_emem(ep_sub):
+                    early_stopped_post_emem = True
+                    break
                 model.train()
 
-        if any(abs(float(epoch) - float(ce)) < 1e-6 for ce in cfg.checkpoint_epochs):
+        if early_stopped_post_emem:
+            break
+
+        if epoch in int_ckpt_epochs or epoch == int(cfg.total_epochs):
             _run_checkpoint_eval(float(epoch))
             _save_resume(epoch)
+            if _should_early_stop_post_emem(float(epoch)):
+                early_stopped_post_emem = True
+                break
 
     # Late-stage convergence plateau check
     late_loss_slope = 0.0
@@ -579,7 +672,7 @@ def run_alignment_experiment(
         "peak_lr": eff_adamw_lr,
         "muon_lr": eff_muon_lr,
         "lr_mult": float(cfg.lr_mult),
-        "m_clusters": int(g_spec["m_clusters"]),
+        "m_clusters": m_clusters_val,
         "n_layers": int(cfg.n_layers),
         "d_model": int(m_cfg.d_model),
         "n_heads": int(m_cfg.n_heads),
@@ -602,6 +695,11 @@ def run_alignment_experiment(
         "P_star_c_150": p_star_150_val,
         "eta_c_150": eta_150_val,
         "total_epochs": int(cfg.total_epochs),
+        "cooldown_start_epoch": eff_cooldown_start,
+        "checkpoint_epochs": list(eff_ckpt_epochs),
+        "use_compile": bool(cfg.use_compile),
+        "early_stopped_post_emem": bool(early_stopped_post_emem),
+        "best_L_H_cal": float(best_l_h_cal) if math.isfinite(best_l_h_cal) else None,
         "late_loss_slope": late_loss_slope,
         "late_holdout_loss_slope": late_h_slope,
         "converged_plateau": converged_plateau,
