@@ -3946,6 +3946,9 @@ def build_distribution_pruned_subsets(
         "caps": {},
     }
 
+    unp_lengths = np.asarray([int(records[i]["tokens"].size) for i in train_indices], dtype=np.int32)
+    unp_pos_arr = list(range(len(train_indices)))
+
     for cap in n_caps:
         cap_i = int(cap)
         tr_pruned: list[int] = []
@@ -3958,6 +3961,13 @@ def build_distribution_pruned_subsets(
         p_tr = out_dir / f"train_pruned_ncap{cap_i}.npz"
         rec_tr = _emit_subset_from_records(p_tr, records, tr_pruned)
         emitted_paths[f"demand_scaling/distribution_pruned/train_pruned_ncap{cap_i}.npz"] = p_tr
+
+        # Causal matched-D control: uniform unpruned random subsample matching rec_tr["total_residues"]
+        matched_pos = select_residue_budget_subset(unp_pos_arr, unp_lengths, int(rec_tr["total_residues"]), rng)
+        tr_unp_matched = [train_indices[p] for p in matched_pos]
+        p_unp = out_dir / f"train_unpruned_matched_ncap{cap_i}.npz"
+        rec_unp = _emit_subset_from_records(p_unp, records, tr_unp_matched)
+        emitted_paths[f"demand_scaling/distribution_pruned/train_unpruned_matched_ncap{cap_i}.npz"] = p_unp
 
         # Build matching pruned-distribution reserved sets (cap each cluster's reserved count proportionally)
         max_tr_count = max(1, max(pruned_counts.values())) if pruned_counts else 1
@@ -3992,6 +4002,10 @@ def build_distribution_pruned_subsets(
             "total_tokens": int(rec_tr["total_residues"]),
             "n_clusters": int(rec_tr["n_clusters"]),
             "max_cluster_size": int(max_tr_count),
+            "unpruned_matched_n_sequences": int(rec_unp["n_sequences"]),
+            "unpruned_matched_total_tokens": int(rec_unp["total_residues"]),
+            "unpruned_matched_n_clusters": int(rec_unp["n_clusters"]),
+            "unpruned_matched_token_delta": int(rec_unp["total_residues"]) - int(rec_tr["total_residues"]),
             "cluster_counts": pruned_counts,
             "reserved_sets": res_meta_sets,
         }
@@ -4757,6 +4771,80 @@ def cmd_build_natural_extrapolation_suite(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_emit_unpruned_matched_controls(args: argparse.Namespace) -> None:
+    """Fast standalone generator for residue-budget-matched unpruned uniform controls from an existing full train .npz."""
+    t0 = time.time()
+    rng = np.random.default_rng(int(args.seed))
+    full_npz = Path(args.full_train_npz)
+    pruned_dir = Path(args.pruned_dir)
+    if not full_npz.is_file():
+        raise FileNotFoundError(f"Full train corpus not found: {full_npz}")
+    if not pruned_dir.is_dir():
+        raise FileNotFoundError(f"Pruned directory not found: {pruned_dir}")
+
+    unp = _unpack_existing_npz(full_npz)
+    n_full = len(unp["tokens_list"])
+    full_lens = np.asarray([int(t.size) for t in unp["tokens_list"]], dtype=np.int32)
+    full_indices = list(range(n_full))
+    full_cnames = list(unp["cluster_names"])
+
+    pruned_files = sorted(pruned_dir.glob("train_pruned_ncap*.npz"))
+    if not pruned_files:
+        raise FileNotFoundError(f"No train_pruned_ncap*.npz files found in {pruned_dir}")
+
+    counts_path = pruned_dir / "pruning_cluster_counts.json"
+    counts_doc = json.loads(counts_path.read_text(encoding="utf-8")) if counts_path.is_file() else {"caps": {}}
+    caps_map = counts_doc.setdefault("caps", {})
+
+    emitted: dict[str, Any] = {}
+    for pf in pruned_files:
+        m = re.search(r"ncap(\d+)$", pf.stem)
+        if not m:
+            continue
+        cap_i = int(m.group(1))
+        with np.load(pf, allow_pickle=False) as dp:
+            target_tokens = int(np.asarray(dp["tokens_flat"]).size)
+        sel = select_residue_budget_subset(full_indices, full_lens, target_tokens, rng)
+        sel_cnames = sorted({full_cnames[unp["cluster_ids"][i]] for i in sel}) if full_cnames else []
+        cname_to_id = {c: idx for idx, c in enumerate(sel_cnames)}
+        out_p = pruned_dir / f"train_unpruned_matched_ncap{cap_i}.npz"
+        rec = emit_packed_npz(
+            out_p,
+            tokens_list=[unp["tokens_list"][i] for i in sel],
+            z1_list=[unp["z1_list"][i] for i in sel],
+            ca_list=[unp["ca_list"][i] for i in sel],
+            mask_list=[unp["mask_list"][i] for i in sel],
+            plddt_list=[unp["plddt_list"][i] for i in sel],
+            cluster_ids=[cname_to_id[full_cnames[unp["cluster_ids"][i]]] for i in sel] if sel_cnames else [unp["cluster_ids"][i] for i in sel],
+            cluster_names=sel_cnames if sel_cnames else full_cnames,
+            seq_ids=[unp["seq_ids"][i] for i in sel],
+        )
+        emitted[str(cap_i)] = {
+            "path": str(out_p),
+            "target_pruned_tokens": target_tokens,
+            "unpruned_matched_total_tokens": int(rec["total_residues"]),
+            "unpruned_matched_token_delta": int(rec["total_residues"]) - target_tokens,
+            "unpruned_matched_n_sequences": int(rec["n_sequences"]),
+            "unpruned_matched_n_clusters": int(rec["n_clusters"]),
+        }
+        cap_entry = caps_map.setdefault(str(cap_i), {"n_cap": cap_i})
+        cap_entry.update(
+            {
+                "unpruned_matched_n_sequences": int(rec["n_sequences"]),
+                "unpruned_matched_total_tokens": int(rec["total_residues"]),
+                "unpruned_matched_n_clusters": int(rec["n_clusters"]),
+                "unpruned_matched_token_delta": int(rec["total_residues"]) - target_tokens,
+            }
+        )
+        log(
+            f"Emitted {out_p.name}: D_unpruned={rec['total_residues']:,} vs D_pruned={target_tokens:,} "
+            f"(delta={int(rec['total_residues']) - target_tokens:+d} tokens, M={rec['n_clusters']:,})"
+        )
+
+    counts_path.write_text(json.dumps(counts_doc, indent=2) + "\n", encoding="utf-8")
+    log(f"Emitted {len(emitted)} matched-D unpruned controls in {time.time() - t0:.2f}s")
+
+
 def cmd_verify_local(args: argparse.Namespace) -> None:
     """Fast local CPU self-check on synthetic sequences, 3Di encoding, & burial/schema invariants."""
     with tempfile.TemporaryDirectory(prefix="infosd_curated_verify_") as td:
@@ -4867,6 +4955,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_nat_suite.add_argument("--intra-max-shared-5mers", type=int, default=5)
     p_nat_suite.add_argument("--seed", type=int, default=20261213)
     p_nat_suite.set_defaults(func=cmd_build_natural_extrapolation_suite)
+
+    p_unp_ctrl = sub.add_parser(
+        "emit-unpruned-matched-controls",
+        help="Emit residue-budget-matched unpruned uniform controls for existing train_pruned_ncap*.npz files",
+    )
+    p_unp_ctrl.add_argument("--full-train-npz", required=True)
+    p_unp_ctrl.add_argument("--pruned-dir", required=True)
+    p_unp_ctrl.add_argument("--seed", type=int, default=20261213)
+    p_unp_ctrl.set_defaults(func=cmd_emit_unpruned_matched_controls)
 
     p_ver = sub.add_parser("verify-local", help="Run fast offline CPU schema & burial check")
     p_ver.set_defaults(func=cmd_verify_local)

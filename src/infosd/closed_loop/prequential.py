@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass
 import math
+import os
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -194,13 +195,14 @@ class PrequentialConfig:
     chunk_prefix_epochs: int = 40
     chunk_min_steps: int = 400
     chunk_max_steps: int = 10_000
-    final_replay_epochs: int = 240
-    final_replay_max_steps: int = 30_000
+    final_replay_epochs: int | None = None
+    final_replay_max_steps: int | None = None
     chunk_eval_every: int = 200
     chunk_plateau_tol: float = 0.0004
     cooldown_fraction: float = 0.50
     plateau_consecutive: int = 3
     n_bootstrap: int = 200
+    checkpoint_path: str | Path | None = None
 
 
 def recommend_probe_layers(d_tokens: int) -> int:
@@ -244,29 +246,87 @@ def _compute_chunk_step_budget(
 ) -> tuple[int, int, int]:
     """Compute symmetric (target_steps, eff_eval, eff_min) for disjoint_mask_7pass without a final-chunk step cliff."""
     min_ck_ev = min(10, max(1, int(cfg.chunk_eval_every)))
-    if int(cum_tokens) >= 250_000:
-        target_steps = int(cfg.final_replay_max_steps)
-        eff_eval = max(min_ck_ev, min(int(cfg.chunk_eval_every), max(min_ck_ev, target_steps // 20)))
-        raw_min = min(target_steps // 3, 2_500) if int(cum_tokens) >= 1_000_000 else min(target_steps // 3, 800)
-        eff_min = min(raw_min, max(1, target_steps - eff_eval))
-    else:
-        if is_final_chunk:
-            target_steps = max(
-                int(cfg.chunk_min_steps),
-                min(
-                    int(cfg.final_replay_max_steps),
-                    int(math.ceil(float(int(cum_tokens) * int(cfg.final_replay_epochs)) / float(max(1, int(eff_batch))))),
-                ),
-            )
-        else:
-            replay_toks = max(int(c_toks) * int(cfg.chunk_new_epochs), int(cum_tokens) * int(cfg.chunk_prefix_epochs))
-            target_steps = max(
-                int(cfg.chunk_min_steps),
-                min(int(cfg.chunk_max_steps), int(math.ceil(float(replay_toks) / float(max(1, int(eff_batch)))))),
-            )
-        eff_eval = max(min_ck_ev, min(int(cfg.chunk_eval_every), max(min_ck_ev, target_steps // 20)))
-        eff_min = min(max(10, target_steps // 4), max(1, target_steps - eff_eval))
+    eff_prefix_epochs = (
+        int(cfg.final_replay_epochs)
+        if (is_final_chunk and cfg.final_replay_epochs is not None)
+        else int(cfg.chunk_prefix_epochs)
+    )
+    eff_max_steps = (
+        int(cfg.final_replay_max_steps)
+        if (is_final_chunk and cfg.final_replay_max_steps is not None)
+        else int(cfg.chunk_max_steps)
+    )
+    replay_toks = max(int(c_toks) * int(cfg.chunk_new_epochs), int(cum_tokens) * eff_prefix_epochs)
+    target_steps = max(
+        int(cfg.chunk_min_steps),
+        min(eff_max_steps, int(math.ceil(float(replay_toks) / float(max(1, int(eff_batch)))))),
+    )
+    eff_eval = max(min_ck_ev, min(int(cfg.chunk_eval_every), max(min_ck_ev, target_steps // 20)))
+    eff_min = min(max(10, target_steps // 4), max(1, target_steps - eff_eval))
     return target_steps, eff_eval, eff_min
+
+
+def _clone_opt_state_cpu(optimizer: torch.optim.Optimizer) -> dict[str, Any]:
+    """Deep-copy optimizer state_dict onto CPU so model rollbacks also restore matching momentum buffers."""
+    raw = optimizer.state_dict()
+    out_state: dict[Any, Any] = {}
+    for pid, st in raw["state"].items():
+        out_state[pid] = {
+            k: (v.detach().cpu().clone() if isinstance(v, torch.Tensor) else v)
+            for k, v in st.items()
+        }
+    return {"state": out_state, "param_groups": [dict(g) for g in raw["param_groups"]]}
+
+
+def _load_opt_state_to_device(
+    optimizer: torch.optim.Optimizer,
+    saved: dict[str, Any] | None,
+    device: torch.device,
+) -> None:
+    """Restore a CPU-cloned optimizer state_dict onto ``device``."""
+    if saved is None:
+        return
+    to_load_state: dict[Any, Any] = {}
+    for pid, st in saved["state"].items():
+        to_load_state[pid] = {
+            k: (v.to(device=device).clone() if isinstance(v, torch.Tensor) else v)
+            for k, v in st.items()
+        }
+    optimizer.load_state_dict({"state": to_load_state, "param_groups": [dict(g) for g in saved["param_groups"]]})
+
+
+def _save_prequential_checkpoint(path: Path | str | None, payload: dict[str, Any]) -> None:
+    """Atomically save a chunk/rung checkpoint on rank 0 (tmp -> os.replace) with DDP barrier."""
+    if path is None:
+        return
+    is_dist = dist.is_available() and dist.is_initialized()
+    rank = dist.get_rank() if is_dist else 0
+    if rank == 0:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp")
+        torch.save(payload, tmp)
+        os.replace(tmp, p)
+    if is_dist:
+        dist.barrier()
+
+
+def _load_prequential_checkpoint(path: Path | str | None, *, expected_tag: str) -> dict[str, Any] | None:
+    """Load an existing chunk/rung checkpoint on rank 0 and DDP-broadcast to all ranks."""
+    if path is None:
+        return None
+    is_dist = dist.is_available() and dist.is_initialized()
+    rank = dist.get_rank() if is_dist else 0
+    box: list[dict[str, Any] | None] = [None]
+    if rank == 0:
+        p = Path(path)
+        if p.is_file():
+            ckpt = torch.load(p, map_location="cpu", weights_only=False)
+            if isinstance(ckpt, dict) and ckpt.get("checkpoint_tag") == expected_tag:
+                box[0] = ckpt
+    if is_dist:
+        dist.broadcast_object_list(box, src=0)
+    return box[0]
 
 
 def _resolve_mode_3d(mode_3d: str) -> tuple[str, str, bool]:
@@ -558,7 +618,7 @@ def _train_steps_on_subset(
             eff_eval_every = int(eval_every)
     else:
         eff_eval_every = 0
-    plateau_step_span = max(600 if sub_tokens >= 250_000.0 else eff_eval_every, 4 * steps_per_epoch)
+    plateau_step_span = max(max(1, eff_eval_every), 4 * steps_per_epoch)
 
     epoch_idx = 0
     batches_epoch: list[np.ndarray] = []
@@ -573,6 +633,7 @@ def _train_steps_on_subset(
     best_cal_per_set: list[float] | None = None
     best_se_3set = 0.0
     best_state: dict[str, torch.Tensor] | None = None
+    best_opt_state: dict[str, Any] | None = None
     best_per_seq: list[np.ndarray] | None = None
     prev_eval_score: float | None = None
     last_plateau_check_step: int | None = None
@@ -581,6 +642,11 @@ def _train_steps_on_subset(
     raw_model = model.module if hasattr(model, "module") else model
     init_state: dict[str, torch.Tensor] | None = (
         {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()}
+        if (track_best_cal and res_corpora is not None and len(res_corpora) > 0)
+        else None
+    )
+    init_opt_state: dict[str, Any] | None = (
+        _clone_opt_state_cpu(optimizer)
         if (track_best_cal and res_corpora is not None and len(res_corpora) > 0)
         else None
     )
@@ -655,7 +721,7 @@ def _train_steps_on_subset(
                 batch = prepare_closed_loop_batch(
                     toks, lens, canon, ca_coords=ca, coord_mask=cm, struct_3di=s3di, generator=gen
                 )
-                weight = micro_batch_loss_weight(batch, total_step_denom, world)
+                weight = micro_batch_loss_weight(batch, total_step_denom, world, lengths_np=corpus.lengths[c_idx])
                 with _ddp_sync_ctx(model, is_last):
                     with ac_ctx:
                         logits = model(
@@ -727,6 +793,7 @@ def _train_steps_on_subset(
                 best_se_3set = float(ev["loss_bits_per_res_se_3set"])
                 best_per_seq = ev.get("per_sequence_bits_per_res_list")
                 best_state = {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()}
+                best_opt_state = _clone_opt_state_cpu(optimizer)
 
             if step >= max(1, warmup_steps):
                 if track_best_cal:
@@ -759,7 +826,8 @@ def _train_steps_on_subset(
                     prev_eval_score = score_cur
                     last_plateau_check_step = step
                 elif (step - last_plateau_check_step) >= plateau_step_span:
-                    if prev_eval_score is not None and (prev_eval_score - score_cur) < plateau_tol:
+                    elapsed_epochs = max(1.0, float(step - last_plateau_check_step) / float(max(1, steps_per_epoch)))
+                    if prev_eval_score is not None and ((prev_eval_score - score_cur) / elapsed_epochs) < plateau_tol:
                         consec_plateau += 1
                     else:
                         consec_plateau = 0
@@ -777,6 +845,7 @@ def _train_steps_on_subset(
 
     if track_best_cal and res_corpora is not None and len(res_corpora) > 0 and best_state is None and init_state is not None:
         raw_model.load_state_dict(init_state)
+        _load_opt_state_to_device(optimizer, init_opt_state, device)
         if is_dist:
             for p in raw_model.parameters():
                 dist.broadcast(p.data, src=0)
@@ -804,6 +873,7 @@ def _train_steps_on_subset(
         best_se_3set = float(ev_init["loss_bits_per_res_se_3set"])
         best_per_seq = ev_init.get("per_sequence_bits_per_res_list")
         best_state = init_state
+        best_opt_state = init_opt_state
 
     return {
         "steps_run": steps_run,
@@ -815,6 +885,7 @@ def _train_steps_on_subset(
         "best_cal_per_set": best_cal_per_set,
         "best_se_3set": best_se_3set,
         "best_state": best_state,
+        "best_opt_state": best_opt_state,
         "best_per_seq": best_per_seq,
     }
 
@@ -831,6 +902,18 @@ def _integrate_trapezoidal_bits(
     if hasattr(np, "trapezoid"):
         return float(np.trapezoid(excess, u))
     return float(np.trapz(excess, u))
+
+
+def _integrate_trapezoidal_gated_bits(
+    u: np.ndarray,
+    y_diff: np.ndarray,
+    gate: np.ndarray,
+) -> float:
+    """Integrate (gate * y_diff) over u via trapezoid rule so K_global + K_cluster == K_reuse exactly."""
+    integrand = np.where(gate, y_diff, 0.0)
+    if hasattr(np, "trapezoid"):
+        return float(np.trapezoid(integrand, u))
+    return float(np.trapz(integrand, u))
 
 
 DEFAULT_EPS_RES_CUTOFF: float = 0.001
@@ -949,8 +1032,33 @@ def run_block_step_ladder(
     )
     per_seq_0_set0 = np.asarray(ev0["per_sequence_bits_per_res_list"][0], dtype=np.float64)
     final_raw_model: ProportionalTransformer | None = None
+    start_rung = 0
 
-    for r_i, u_target in enumerate(rung_toks):
+    ckpt_bsl = _load_prequential_checkpoint(cfg.checkpoint_path, expected_tag="block_step_ladder")
+    if (
+        ckpt_bsl is not None
+        and list(ckpt_bsl.get("rung_toks", [])) == list(rung_toks)
+        and int(ckpt_bsl.get("d_total", -1)) == int(d_total)
+    ):
+        start_rung = int(ckpt_bsl.get("next_rung_idx", 0))
+        rung_records = list(ckpt_bsl["rung_records"])
+        per_seq_matrix_set0 = [np.asarray(a, dtype=np.float64) for a in ckpt_bsl["per_seq_matrix_set0"]]
+        u_points = list(ckpt_bsl["u_points"])
+        l_points = list(ckpt_bsl["l_points"])
+        l_cal_points = list(ckpt_bsl["l_cal_points"])
+        l_points_per_set = [list(x) for x in ckpt_bsl["l_points_per_set"]]
+        l_cal_points_per_set = [list(x) for x in ckpt_bsl["l_cal_points_per_set"]]
+        lf_cal_points_per_set = [list(x) for x in ckpt_bsl["lf_cal_points_per_set"]]
+        dh_cl_points_per_set = [list(x) for x in ckpt_bsl["dh_cl_points_per_set"]]
+        if ckpt_bsl.get("final_model_state") is not None and start_rung >= len(rung_toks):
+            final_raw_model, _ = _make_probe_model(cfg, dev)
+            final_raw_model.load_state_dict(ckpt_bsl["final_model_state"])
+            if dist.is_available() and dist.is_initialized():
+                for p in final_raw_model.parameters():
+                    dist.broadcast(p.data, src=0)
+
+    for r_i in range(start_rung, len(rung_toks)):
+        u_target = rung_toks[r_i]
         n_pref = int(np.searchsorted(cum_toks, u_target, side="right"))
         n_pref = max(1, min(stream.n_sequences, n_pref))
         u_actual = int(cum_toks[n_pref - 1])
@@ -1086,6 +1194,29 @@ def run_block_step_ladder(
             rung_rec["L_F_cal_bits_per_res_per_set"] = list(ev_f_rung["L_cal_per_set"])
             rung_rec["delta_h_cluster_cal"] = float(ev_f_rung["L_cal"]) - l_cal_sel
         rung_records.append(rung_rec)
+        _save_prequential_checkpoint(
+            cfg.checkpoint_path,
+            {
+                "checkpoint_tag": "block_step_ladder",
+                "d_total": int(d_total),
+                "rung_toks": list(rung_toks),
+                "next_rung_idx": r_i + 1,
+                "rung_records": rung_records,
+                "per_seq_matrix_set0": per_seq_matrix_set0,
+                "u_points": u_points,
+                "l_points": l_points,
+                "l_cal_points": l_cal_points,
+                "l_points_per_set": l_points_per_set,
+                "l_cal_points_per_set": l_cal_points_per_set,
+                "lf_cal_points_per_set": lf_cal_points_per_set,
+                "dh_cl_points_per_set": dh_cl_points_per_set,
+                "final_model_state": (
+                    {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()}
+                    if r_i == len(rung_toks) - 1
+                    else None
+                ),
+            },
+        )
 
     u_arr = np.asarray(u_points, dtype=np.float64)
     l_arr = np.asarray(l_points, dtype=np.float64)
@@ -1167,40 +1298,24 @@ def run_block_step_ladder(
         out["delta_h_global_cal"] = H_0 - float(ev_f["L_cal"])
         out["delta_h_cluster_cal"] = float(ev_f["L_cal"]) - l_d_cal
 
-        # Separated K_global and K_cluster integrated along the prefix ladder (eps_res=0.0 and 0.001)
-        kg_per = [
-            _integrate_trapezoidal_bits(
-                u_arr, np.asarray(lf_cal_points_per_set[s_i], dtype=np.float64), float(lf_cal_points_per_set[s_i][-1])
-            )
-            for s_i in range(n_f_sets)
-        ]
-        kg_r001_per = [
-            _integrate_trapezoidal_bits(
-                u_arr,
-                np.asarray(lf_cal_points_per_set[s_i], dtype=np.float64),
-                float(lf_cal_points_per_set[s_i][-1]),
-                eps_res=DEFAULT_EPS_RES_CUTOFF,
-            )
-            for s_i in range(n_f_sets)
-        ]
+        # Single-trajectory algebraic closure: K_global + K_cluster == K_reuse via shared gate w_s(u) = 1[L_H(u) - L_H(D) > 0]
         n_pair_sets = min(n_f_sets, n_res_sets)
-        kc_per = [
-            _integrate_trapezoidal_bits(
-                u_arr,
-                -np.asarray(dh_cl_points_per_set[s_i], dtype=np.float64),
-                -float(dh_cl_points_per_set[s_i][-1]),
-            )
-            for s_i in range(n_pair_sets)
-        ]
-        kc_r001_per = [
-            _integrate_trapezoidal_bits(
-                u_arr,
-                -np.asarray(dh_cl_points_per_set[s_i], dtype=np.float64),
-                -float(dh_cl_points_per_set[s_i][-1]),
-                eps_res=DEFAULT_EPS_RES_CUTOFF,
-            )
-            for s_i in range(n_pair_sets)
-        ]
+        kg_per: list[float] = []
+        kc_per: list[float] = []
+        kg_r001_per: list[float] = []
+        kc_r001_per: list[float] = []
+        for s_i in range(n_pair_sets):
+            lh_arr_s = np.asarray(l_cal_points_per_set[s_i], dtype=np.float64)
+            lf_arr_s = np.asarray(lf_cal_points_per_set[s_i], dtype=np.float64)
+            lh_diff_s = lh_arr_s - float(lh_arr_s[-1])
+            lf_diff_s = lf_arr_s - float(lf_arr_s[-1])
+            cl_diff_s = lh_diff_s - lf_diff_s  # == dh_cluster(D) - dh_cluster(u) identically
+            gate_0 = lh_diff_s > 0.0
+            gate_r001 = lh_diff_s > DEFAULT_EPS_RES_CUTOFF
+            kg_per.append(_integrate_trapezoidal_gated_bits(u_arr, lf_diff_s, gate_0))
+            kc_per.append(_integrate_trapezoidal_gated_bits(u_arr, cl_diff_s, gate_0))
+            kg_r001_per.append(_integrate_trapezoidal_gated_bits(u_arr, lf_diff_s, gate_r001))
+            kc_r001_per.append(_integrate_trapezoidal_gated_bits(u_arr, cl_diff_s, gate_r001))
         kg_mean, kg_se = _mean_and_se(kg_per)
         kg_r001_mean, kg_r001_se = _mean_and_se(kg_r001_per)
         kc_mean, kc_se = _mean_and_se(kc_per)
@@ -1305,8 +1420,35 @@ def run_disjoint_mask_7pass(
     cum_tokens = 0
     step_cursor = 0
     cur_tau_star = 1.0
-    prev_res_l_cal_per_set: list[float] = [H_0] * len(res_sets)
-    if f_sets is not None:
+    start_chunk = 0
+
+    ckpt_7p = _load_prequential_checkpoint(cfg.checkpoint_path, expected_tag="disjoint_mask_7pass")
+    if (
+        ckpt_7p is not None
+        and int(ckpt_7p.get("n_chunks_total", -1)) == len(chunks)
+        and int(ckpt_7p.get("d_stream_total", -1)) == int(d_stream_total)
+    ):
+        raw_model.load_state_dict(ckpt_7p["model_state"])
+        if dist.is_available() and dist.is_initialized():
+            for p in raw_model.parameters():
+                dist.broadcast(p.data, src=0)
+        _load_opt_state_to_device(opt, ckpt_7p.get("optimizer_state"), dev)
+        start_chunk = int(ckpt_7p.get("next_chunk_idx", 0))
+        cum_tokens = int(ckpt_7p["cum_tokens"])
+        step_cursor = int(ckpt_7p["step_cursor"])
+        cur_tau_star = float(ckpt_7p["cur_tau_star"])
+        prev_res_l_cal_per_set = list(ckpt_7p["prev_res_l_cal_per_set"])
+        chunk_records = list(ckpt_7p["chunk_records"])
+        chunk_per_seq = [
+            (np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64))
+            for a, b in ckpt_7p["chunk_per_seq"]
+        ]
+        chunk_token_spans = list(ckpt_7p["chunk_token_spans"])
+        u_mid_points = list(ckpt_7p["u_mid_points"])
+        l_chunk_points = list(ckpt_7p["l_chunk_points"])
+        lf_chunk_cal_per_set = [list(x) for x in ckpt_7p["lf_chunk_cal_per_set"]]
+        lh_chunk_cal_per_set = [list(x) for x in ckpt_7p["lh_chunk_cal_per_set"]]
+    else:
         ev_res_init = evaluate_holdout_sets_nll(
             wrapped,
             res_sets,
@@ -1321,7 +1463,8 @@ def run_disjoint_mask_7pass(
         )
         prev_res_l_cal_per_set = list(ev_res_init["L_cal_per_set"])
 
-    for k, c_idx in enumerate(chunks):
+    for k in range(start_chunk, len(chunks)):
+        c_idx = chunks[k]
         c_sub = stream.subset(c_idx)
         d_sub = (
             build_deranged_3d_indices(c_sub.lengths, c_sub.cluster_ids, seed=cfg.seed + 300 + k)
@@ -1359,9 +1502,9 @@ def run_disjoint_mask_7pass(
             if f_sets is not None
             else None
         )
+        lh_chunk_cal_per_set.append(list(prev_res_l_cal_per_set))
         if ev_fk is not None:
             lf_chunk_cal_per_set.append(list(ev_fk["L_cal_per_set"]))
-            lh_chunk_cal_per_set.append(list(prev_res_l_cal_per_set))
         c_toks = int(c_sub.total_tokens)
         l_ck = float(ev_c["loss_bits_per_res"])
         u_left = float(cum_tokens)
@@ -1385,6 +1528,7 @@ def run_disjoint_mask_7pass(
         )
 
         pre_replay_state = {key: val.detach().cpu().clone() for key, val in raw_model.state_dict().items()}
+        pre_replay_opt_state = _clone_opt_state_cpu(opt)
         tr = _train_steps_on_subset(
             wrapped,
             opt,
@@ -1408,12 +1552,14 @@ def run_disjoint_mask_7pass(
         )
         if tr["best_state"] is not None:
             raw_model.load_state_dict(tr["best_state"])
+            _load_opt_state_to_device(opt, tr.get("best_opt_state"), dev)
             cur_tau_star = float(tr["best_tau_star"])
             if tr["best_cal_per_set"] is not None:
                 prev_res_l_cal_per_set = list(tr["best_cal_per_set"])
             used_best_cal = True
         else:
             raw_model.load_state_dict(pre_replay_state)
+            _load_opt_state_to_device(opt, pre_replay_opt_state, dev)
             used_best_cal = False
         if dist.is_available() and dist.is_initialized():
             for p in raw_model.parameters():
@@ -1428,6 +1574,7 @@ def run_disjoint_mask_7pass(
                 flush=True,
             )
         step_cursor += int(tr["steps_run"])
+        lh_k_mean = float(np.mean(lh_chunk_cal_per_set[-1]))
         chunk_rec: dict[str, Any] = {
             "chunk_index": k,
             "u_start_tokens": int(round(u_left)),
@@ -1437,17 +1584,40 @@ def run_disjoint_mask_7pass(
             "replay_steps": int(tr["steps_run"]),
             "chunk_eval_tau": chunk_eval_tau,
             "L_chunk_bits_per_res": l_ck,
+            "L_H_cal_bits_per_res": lh_k_mean,
+            "L_H_cal_bits_per_res_per_set": list(lh_chunk_cal_per_set[-1]),
             "replay_best_L_res": float(tr["best_loss"]) if used_best_cal else None,
             "replay_best_L_cal": float(tr["best_cal_loss"]) if used_best_cal else None,
             "replay_best_delta_cal": float(tr["best_delta_cal"]) if used_best_cal else None,
             "replay_best_tau_star": float(tr["best_tau_star"]) if used_best_cal else None,
         }
         if ev_fk is not None:
-            lh_k_mean = float(np.mean(lh_chunk_cal_per_set[-1]))
             chunk_rec["L_F_cal_bits_per_res"] = float(ev_fk["L_cal"])
-            chunk_rec["L_H_cal_bits_per_res"] = lh_k_mean
+            chunk_rec["L_F_cal_bits_per_res_per_set"] = list(ev_fk["L_cal_per_set"])
             chunk_rec["delta_h_cluster_cal"] = float(ev_fk["L_cal"]) - lh_k_mean
         chunk_records.append(chunk_rec)
+        _save_prequential_checkpoint(
+            cfg.checkpoint_path,
+            {
+                "checkpoint_tag": "disjoint_mask_7pass",
+                "n_chunks_total": len(chunks),
+                "d_stream_total": int(d_stream_total),
+                "next_chunk_idx": k + 1,
+                "model_state": {mk: mv.detach().cpu().clone() for mk, mv in raw_model.state_dict().items()},
+                "optimizer_state": _clone_opt_state_cpu(opt),
+                "cum_tokens": int(cum_tokens),
+                "step_cursor": int(step_cursor),
+                "cur_tau_star": float(cur_tau_star),
+                "prev_res_l_cal_per_set": list(prev_res_l_cal_per_set),
+                "chunk_records": chunk_records,
+                "chunk_per_seq": chunk_per_seq,
+                "chunk_token_spans": chunk_token_spans,
+                "u_mid_points": u_mid_points,
+                "l_chunk_points": l_chunk_points,
+                "lf_chunk_cal_per_set": lf_chunk_cal_per_set,
+                "lh_chunk_cal_per_set": lh_chunk_cal_per_set,
+            },
+        )
 
     ev_final_raw = evaluate_holdout_sets_nll(
         wrapped,
@@ -1487,11 +1657,23 @@ def run_disjoint_mask_7pass(
 
     spans_arr = np.asarray(chunk_token_spans, dtype=np.float64)
     l_ck_arr = np.asarray(l_chunk_points, dtype=np.float64)
-    k_per_set = [
+    lh_mat = np.asarray(lh_chunk_cal_per_set, dtype=np.float64)  # [n_chunks, n_res_sets]
+    lh_fin_per = list(ev_final_raw["L_cal_per_set"])
+
+    # Primary K_reuse on calibrated reserved-set trajectory so K_reuse == K_global + K_cluster closes algebraically
+    k_per_set: list[float] = []
+    for s_i in range(len(res_sets)):
+        lh_diff_s = lh_mat[:, s_i] - float(lh_fin_per[s_i])
+        w_s = lh_diff_s > 0.0
+        k_per_set.append(float(np.sum(spans_arr * np.where(w_s, lh_diff_s, 0.0))))
+    k_reuse_bits, k_se_3set = _mean_and_se(k_per_set)
+
+    # Diagnostic raw stream-chunk excess integral (sum_k Delta_u_k * max(0, L_chunk_k - L_D))
+    k_stream_per_set = [
         float(np.sum(spans_arr * np.maximum(0.0, l_ck_arr - float(l_ds))))
         for l_ds in l_d_per_set
     ]
-    k_reuse_bits, k_se_3set = _mean_and_se(k_per_set)
+    k_stream_bits, k_stream_se_3set = _mean_and_se(k_stream_per_set)
 
     u_mid_grid = np.asarray([0.0] + u_mid_points + [float(d_total)], dtype=np.float64)
     k_mid_trap_per_set = [
@@ -1547,6 +1729,9 @@ def run_disjoint_mask_7pass(
         "K_reuse_se_3set": k_se_3set,
         "K_reuse_se": float(np.std(boot_vals, ddof=1)) if cfg.n_bootstrap > 1 else 0.0,
         "K_reuse_bits_per_res": float(k_reuse_bits) / float(max(1, d_total)),
+        "K_reuse_stream_chunks": float(k_stream_bits),
+        "K_reuse_stream_chunks_per_set": k_stream_per_set,
+        "K_reuse_stream_chunks_se_3set": float(k_stream_se_3set),
         "K_reuse_midpoint_trapezoid": float(k_mid_trap),
         "chunks": chunk_records,
     }
@@ -1571,29 +1756,26 @@ def run_disjoint_mask_7pass(
         out["delta_h_global_cal"] = H_0 - float(ev_f["L_cal"])
         out["delta_h_cluster_cal"] = float(ev_f["L_cal"]) - float(ev_final_raw["L_cal"])
 
-        # Separated K_global and K_cluster summed over exact chunk token spans (eps_res=0.0 and 0.001)
+        # Single-trajectory algebraic closure: K_global + K_cluster == K_reuse via shared gate w_s(u_k) = 1[L_H(u_k) - L_H(D) > 0]
         n_f_sets_7 = len(f_sets)
         n_pair_7 = min(n_f_sets_7, len(res_sets))
         lf_fin_per = list(ev_f["L_cal_per_set"])
-        lh_fin_per = list(ev_final_raw["L_cal_per_set"])
         lf_mat = np.asarray(lf_chunk_cal_per_set, dtype=np.float64)  # [n_chunks, n_f_sets]
-        lh_mat = np.asarray(lh_chunk_cal_per_set, dtype=np.float64)  # [n_chunks, n_res_sets]
 
-        kg_per_7 = [
-            float(np.sum(spans_arr * np.maximum(0.0, lf_mat[:, s_i] - float(lf_fin_per[s_i]))))
-            for s_i in range(n_f_sets_7)
-        ]
-        kg_r001_per_7 = [
-            float(np.sum(spans_arr * np.maximum(0.0, lf_mat[:, s_i] - float(lf_fin_per[s_i]) - DEFAULT_EPS_RES_CUTOFF)))
-            for s_i in range(n_f_sets_7)
-        ]
-        kc_per_7 = []
-        kc_r001_per_7 = []
+        kg_per_7: list[float] = []
+        kc_per_7: list[float] = []
+        kg_r001_per_7: list[float] = []
+        kc_r001_per_7: list[float] = []
         for s_i in range(n_pair_7):
-            dh_k = lf_mat[:, s_i] - lh_mat[:, s_i]
-            dh_d = float(lf_fin_per[s_i]) - float(lh_fin_per[s_i])
-            kc_per_7.append(float(np.sum(spans_arr * np.maximum(0.0, dh_d - dh_k))))
-            kc_r001_per_7.append(float(np.sum(spans_arr * np.maximum(0.0, (dh_d - dh_k) - DEFAULT_EPS_RES_CUTOFF))))
+            lh_diff_s = lh_mat[:, s_i] - float(lh_fin_per[s_i])
+            lf_diff_s = lf_mat[:, s_i] - float(lf_fin_per[s_i])
+            cl_diff_s = lh_diff_s - lf_diff_s  # == dh_cluster(D) - dh_cluster(u_k) identically
+            w_0 = lh_diff_s > 0.0
+            w_r001 = lh_diff_s > DEFAULT_EPS_RES_CUTOFF
+            kg_per_7.append(float(np.sum(spans_arr * np.where(w_0, lf_diff_s, 0.0))))
+            kc_per_7.append(float(np.sum(spans_arr * np.where(w_0, cl_diff_s, 0.0))))
+            kg_r001_per_7.append(float(np.sum(spans_arr * np.where(w_r001, lf_diff_s, 0.0))))
+            kc_r001_per_7.append(float(np.sum(spans_arr * np.where(w_r001, cl_diff_s, 0.0))))
 
         kg_m7, kg_se7 = _mean_and_se(kg_per_7)
         kg_r001_m7, kg_r001_se7 = _mean_and_se(kg_r001_per_7)
@@ -1682,8 +1864,8 @@ def run_single_pass_online(
 
         total_b_toks = int(stream.lengths[b_indices].sum())
         total_b_denom = expected_loss_tokens_for_lengths(stream.lengths[b_indices], canon)
-        local_loss_bpr_num = 0.0
-        local_denom = 0.0
+        local_loss_bpr_num = torch.zeros((), dtype=torch.float64, device=dev)
+        local_denom = torch.zeros((), dtype=torch.float64, device=dev)
         if my_idx.size > 0:
             mb = max(1, min(int(cfg.micro_batch_seqs), default_micro_batch_seqs(cfg.n_layers)))
             mb_chunks = [my_idx[s : s + mb] for s in range(0, my_idx.size, mb)]
@@ -1693,8 +1875,8 @@ def run_single_pass_online(
                 cseq = stream.collate_cond_seq(c_idx, device=dev)
                 gen.manual_seed(cfg.seed + 2027 * (s_idx + 1) + 17 * rank + c_i)
                 batch = prepare_closed_loop_batch(toks, lens, canon, ca_coords=ca, coord_mask=cm, struct_3di=s3di, generator=gen)
-                w = micro_batch_loss_weight(batch, total_b_denom, world)
-                c_denom = float(batch.loss_mask.sum().item()) if canon == "mlm_15" else float(lens.sum().item())
+                w = micro_batch_loss_weight(batch, total_b_denom, world, lengths_np=stream.lengths[c_idx])
+                c_denom_t = batch.loss_mask.sum(dtype=torch.float64) if canon == "mlm_15" else lens.sum(dtype=torch.float64)
                 with _ddp_sync_ctx(wrapped, is_last):
                     with ac_ctx:
                         logits = wrapped(
@@ -1707,8 +1889,8 @@ def run_single_pass_online(
                         )
                         loss_nats = compute_closed_loop_loss(logits, batch)
                     (loss_nats * w).backward()
-                local_loss_bpr_num += (float(loss_nats.item()) / LN2) * c_denom
-                local_denom += c_denom
+                local_loss_bpr_num = local_loss_bpr_num + (loss_nats.detach().to(torch.float64) / LN2) * c_denom_t
+                local_denom = local_denom + c_denom_t
         else:
             toks, lens, ca, cm, s3di = stream.collate_batch_with_3di(b_indices[:1], device=dev, donor_indices_3d=donor_stream)
             cseq = stream.collate_cond_seq(b_indices[:1], device=dev)
@@ -1725,12 +1907,10 @@ def run_single_pass_online(
                 loss_nats = compute_closed_loop_loss(logits, batch) * 0.0
             loss_nats.backward()
 
+        t_red = torch.stack([local_loss_bpr_num, local_denom])
         if is_dist:
-            t_red = torch.tensor([local_loss_bpr_num, float(local_denom)], dtype=torch.float64, device=dev)
             dist.all_reduce(t_red, op=dist.ReduceOp.SUM)
-            step_bpr = float(t_red[0].item()) / max(1.0, float(t_red[1].item()))
-        else:
-            step_bpr = local_loss_bpr_num / max(1.0, float(local_denom))
+        step_bpr = float(t_red[0].item()) / max(1.0, float(t_red[1].item()))
 
         step_losses.append(step_bpr)
         step_tokens.append(total_b_toks)
@@ -1918,9 +2098,11 @@ def _train_prefix_with_val_guard(
     step_fn: Any,
     eval_fn: Any,
     overfit_tol: float,
+    fixed_batches: list[np.ndarray] | None = None,
 ) -> tuple[int, float | None]:
-    """DDP-safe prefix replay loop with 50% cosine cooldown, 4-epoch plateau check, and best-checkpoint restore."""
+    """DDP-safe prefix replay loop with 50% cosine cooldown, 4-epoch plateau check, and model+optimizer best restore."""
     is_dist = dist.is_available() and dist.is_initialized()
+    dev = next(raw_model.parameters()).device
     sub_lens = stream.lengths[train_idx]
     sub_tokens = float(sub_lens.sum())
     steps_per_ep = max(1, int(math.ceil(sub_tokens / float(max(1, eff_batch)))))
@@ -1928,10 +2110,10 @@ def _train_prefix_with_val_guard(
         max(2, min(int(eff_eval), 2 * steps_per_ep)) if (use_val_guard and int(eff_eval) > 0 and steps_per_ep < int(eff_eval))
         else (int(eff_eval) if use_val_guard else 0)
     )
-    plateau_step_span = max(600 if sub_tokens >= 250_000.0 else max(1, eff_eval_every), 4 * steps_per_ep)
-    warmup_st = min(20, max(2, target_steps // 5))
+    plateau_step_span = max(max(1, eff_eval_every), 4 * steps_per_ep)
+    end_step = len(fixed_batches) if fixed_batches is not None else int(target_steps)
+    warmup_st = min(20, max(2, end_step // 5))
     cd_frac = max(0.0, min(0.8, float(cfg.cooldown_fraction))) if use_val_guard else 0.0
-    end_step = int(target_steps)
     active_cd_start: int | None = (
         max(warmup_st + 1, int(round((1.0 - cd_frac) * float(end_step))))
         if (cd_frac > 0.0 and end_step >= 20)
@@ -1943,15 +2125,17 @@ def _train_prefix_with_val_guard(
     pre_state: dict[str, torch.Tensor] | None = (
         {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()} if use_val_guard else None
     )
+    pre_opt_state: dict[str, Any] | None = _clone_opt_state_cpu(opt) if use_val_guard else None
     best_val: float = float("inf")
     best_state: dict[str, torch.Tensor] | None = None
+    best_opt_state: dict[str, Any] | None = None
     prev_val: float | None = None
     last_plat_step: int | None = None
     consec_plat = 0
 
     b_cursor = 0
     ep_i = 0
-    batches_ep: list[np.ndarray] = []
+    batches_ep: list[np.ndarray] = list(fixed_batches) if fixed_batches is not None else []
     wrapped.train()
     st = 0
     while st < end_step:
@@ -1989,6 +2173,7 @@ def _train_prefix_with_val_guard(
             if val_loss < best_val:
                 best_val = val_loss
                 best_state = {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()}
+                best_opt_state = _clone_opt_state_cpu(opt)
             in_cd_now = in_plateau_cd or (active_cd_start is not None and st >= active_cd_start)
             if in_cd_now and best_val < float("inf") and (val_loss - best_val) > float(overfit_tol):
                 break
@@ -1997,29 +2182,33 @@ def _train_prefix_with_val_guard(
                     prev_val = val_loss
                     last_plat_step = st
                 elif (st - last_plat_step) >= plateau_step_span:
-                    if prev_val is not None and (prev_val - val_loss) < float(cfg.chunk_plateau_tol):
+                    elapsed_epochs = max(1.0, float(st - last_plat_step) / float(max(1, steps_per_ep)))
+                    if prev_val is not None and ((prev_val - val_loss) / elapsed_epochs) < float(cfg.chunk_plateau_tol):
                         consec_plat += 1
                     else:
                         consec_plat = 0
                     prev_val = val_loss
                     last_plat_step = st
                     if consec_plat >= max(1, int(cfg.plateau_consecutive)):
-                        if cd_frac > 0.0 and st < target_steps:
+                        if cd_frac > 0.0 and st < end_step:
                             burst = max(eff_eval_every, int(round(cd_frac * float(st))))
                             active_cd_start = st
-                            end_step = min(int(target_steps), st + burst)
+                            end_step = min(end_step, st + burst)
                             active_cd_len = max(1, end_step - active_cd_start)
                             in_plateau_cd = True
                         else:
                             break
 
     if use_val_guard:
-        restore = best_state if best_state is not None else pre_state
-        if restore is not None:
-            raw_model.load_state_dict(restore)
-            if is_dist:
-                for p in raw_model.parameters():
-                    dist.broadcast(p.data, src=0)
+        if best_state is not None:
+            raw_model.load_state_dict(best_state)
+            _load_opt_state_to_device(opt, best_opt_state, dev)
+        elif pre_state is not None:
+            raw_model.load_state_dict(pre_state)
+            _load_opt_state_to_device(opt, pre_opt_state, dev)
+        if is_dist and (best_state is not None or pre_state is not None):
+            for p in raw_model.parameters():
+                dist.broadcast(p.data, src=0)
     return st, (best_val if best_val < float("inf") else None)
 
 
@@ -2062,7 +2251,7 @@ def run_joint_seq_3di_prequential(
     gen = torch.Generator(device=dev)
 
     def _joint_step_fn(step_idx: np.ndarray, cur_step: int) -> None:
-        total_step_seqs = float(max(1, step_idx.size))
+        total_step_denom = expected_loss_tokens_for_lengths(stream.lengths[step_idx], canon)
         my_idx = step_idx[rank::world]
         if my_idx.size > 0:
             mb_chunks = [my_idx[s : s + mb] for s in range(0, my_idx.size, mb)]
@@ -2070,10 +2259,13 @@ def run_joint_seq_3di_prequential(
                 is_last = c_i == (len(mb_chunks) - 1)
                 toks, lens, _, _, s3di = stream.collate_batch_with_3di(mb_i, device=dev)
                 assert s3di is not None
-                gen.manual_seed(cfg.seed + 1009 * cur_step + 37 * rank + c_i)
+                # Synchronous dual-head masking: identical seed masks the exact same residue positions in S and 3Di
+                mb_seed = cfg.seed + 1009 * cur_step + 37 * rank + c_i
+                gen.manual_seed(mb_seed)
                 b_s = prepare_closed_loop_batch(toks, lens, canon, generator=gen)
+                gen.manual_seed(mb_seed)
                 b_x = prepare_closed_loop_batch(s3di, lens, canon, generator=gen)
-                w = float(world) * float(mb_i.size) / total_step_seqs
+                w = micro_batch_loss_weight(b_s, total_step_denom, world, lengths_np=stream.lengths[mb_i])
                 with _ddp_sync_ctx(wrapped, is_last):
                     with ac_ctx:
                         lg_s, lg_x = wrapped(
@@ -2087,8 +2279,11 @@ def run_joint_seq_3di_prequential(
         else:
             toks, lens, _, _, s3di = stream.collate_batch_with_3di(step_idx[:1], device=dev)
             assert s3di is not None
-            b_s = prepare_closed_loop_batch(toks, lens, canon)
-            b_x = prepare_closed_loop_batch(s3di, lens, canon)
+            fb_seed = cfg.seed + 1009 * cur_step + 37 * rank
+            gen.manual_seed(fb_seed)
+            b_s = prepare_closed_loop_batch(toks, lens, canon, generator=gen)
+            gen.manual_seed(fb_seed)
+            b_x = prepare_closed_loop_batch(s3di, lens, canon, generator=gen)
             with ac_ctx:
                 lg_s, lg_x = wrapped(
                     b_s.input_ids,
@@ -2111,8 +2306,30 @@ def run_joint_seq_3di_prequential(
     chunk_records: list[dict[str, Any]] = []
     cum_tokens = 0
     step_cursor = 0
+    start_chunk = 0
+    ckpt_tag = f"joint_seq_3di:{estimator}"
 
-    for k, c_idx in enumerate(chunks):
+    ckpt_j = _load_prequential_checkpoint(cfg.checkpoint_path, expected_tag=ckpt_tag)
+    if (
+        ckpt_j is not None
+        and int(ckpt_j.get("n_chunks_total", -1)) == len(chunks)
+        and int(ckpt_j.get("d_total", -1)) == int(d_total)
+    ):
+        raw_model.load_state_dict(ckpt_j["model_state"])
+        if is_dist:
+            for p in raw_model.parameters():
+                dist.broadcast(p.data, src=0)
+        _load_opt_state_to_device(opt, ckpt_j.get("optimizer_state"), dev)
+        start_chunk = int(ckpt_j.get("next_chunk_idx", 0))
+        chunk_spans = list(ckpt_j["chunk_spans"])
+        l_seq_ck = list(ckpt_j["l_seq_ck"])
+        l_3di_ck = list(ckpt_j["l_3di_ck"])
+        chunk_records = list(ckpt_j["chunk_records"])
+        cum_tokens = int(ckpt_j["cum_tokens"])
+        step_cursor = int(ckpt_j["step_cursor"])
+
+    for k in range(start_chunk, len(chunks)):
+        c_idx = chunks[k]
         c_sub = stream.subset(c_idx)
         ev_c = _eval_joint_seq_3di_sets(
             wrapped, [c_sub], objective=canon, batch_size=eff_ev_bs, precision=cfg.precision, eval_seed=cfg.seed + 900 + k, device=dev
@@ -2127,8 +2344,13 @@ def run_joint_seq_3di_prequential(
         prefix_idx = np.arange(0, int(edges[k + 1]), dtype=np.int64)
         eff_batch = min(base_batch_tokens, max(256, cum_tokens // 4 if cum_tokens >= 1024 else cum_tokens))
         is_final = k == (len(chunks) - 1)
+        fixed_b: list[np.ndarray] | None = None
         if estimator == "single_pass_online":
-            target_steps = max(1, int(math.ceil(float(c_toks) / float(max(1, eff_batch)))))
+            loc_b = build_token_budgeted_batches(
+                stream.lengths[c_idx], target_tokens=eff_batch, seed=cfg.seed + 101 + step_cursor, epoch=0
+            )
+            fixed_b = [c_idx[b] for b in loc_b]
+            target_steps = len(fixed_b)
             eff_eval, eff_min = 0, 0
             train_idx = c_idx
             use_guard = False
@@ -2157,6 +2379,7 @@ def run_joint_seq_3di_prequential(
             step_fn=_joint_step_fn,
             eval_fn=_joint_val_fn,
             overfit_tol=2.0 * float(cfg.cal_overfit_tol),
+            fixed_batches=fixed_b,
         )
         step_cursor += steps_run
         chunk_records.append(
@@ -2171,6 +2394,23 @@ def run_joint_seq_3di_prequential(
                 "L_struct_3di_chunk": float(ev_c["L_struct_3di"]),
                 "L_total_chunk": float(ev_c["L_total"]),
             }
+        )
+        _save_prequential_checkpoint(
+            cfg.checkpoint_path,
+            {
+                "checkpoint_tag": ckpt_tag,
+                "n_chunks_total": len(chunks),
+                "d_total": int(d_total),
+                "next_chunk_idx": k + 1,
+                "model_state": {mk: mv.detach().cpu().clone() for mk, mv in raw_model.state_dict().items()},
+                "optimizer_state": _clone_opt_state_cpu(opt),
+                "chunk_spans": chunk_spans,
+                "l_seq_ck": l_seq_ck,
+                "l_3di_ck": l_3di_ck,
+                "chunk_records": chunk_records,
+                "cum_tokens": int(cum_tokens),
+                "step_cursor": int(step_cursor),
+            },
         )
 
     ev_end = _eval_joint_seq_3di_sets(
@@ -2290,6 +2530,10 @@ def run_subordinate_prequential(
     res_targets = [extract_corpus_subordinate_targets(r, t_mode) for r in res_sets]
     valid_vals = stream_vals[stream_valid]
     sigma0_sq = float(np.var(valid_vals)) if valid_vals.size > 1 else 0.05
+    seq_valid_counts = np.array(
+        [int(stream_valid[int(stream.offsets[i]) : int(stream.offsets[i + 1])].sum()) for i in range(stream.n_sequences)],
+        dtype=np.int64,
+    )
 
     d_total = int(stream.total_tokens)
     base_batch_tokens = _resolve_batch_tokens(d_total, cfg.batch_tokens)
@@ -2343,7 +2587,7 @@ def run_subordinate_prequential(
         return se_sum / max(1.0, cnt_sum)
 
     def _cont_step_fn(step_idx: np.ndarray, _cur_step: int) -> None:
-        total_step_seqs = float(max(1, step_idx.size))
+        total_step_valid = float(max(1, int(seq_valid_counts[step_idx].sum())))
         my_idx = step_idx[rank::world]
         if my_idx.size > 0:
             mb_chunks = [my_idx[s : s + mb] for s in range(0, my_idx.size, mb)]
@@ -2354,7 +2598,8 @@ def run_subordinate_prequential(
                 valid = pos < len_t.unsqueeze(1)
                 inp = torch.where(valid, SPECIAL_TOKEN_ID, PAD_TOKEN_ID)
                 cseq_in = tok_t if cond_seq else None
-                w = float(world) * float(mb_i.size) / total_step_seqs
+                mb_valid = float(int(seq_valid_counts[mb_i].sum()))
+                w = float(world) * mb_valid / total_step_valid
                 with _ddp_sync_ctx(wrapped_b, is_last):
                     with ac_ctx:
                         pred = wrapped_b(inp, valid, cond_seq_ids=cseq_in, return_continuous=True).squeeze(-1)
@@ -2376,81 +2621,158 @@ def run_subordinate_prequential(
         mses = [_eval_mse(raw_b, r_c, r_v, r_m) for r_c, (r_v, r_m) in zip(res_sets, res_targets)]
         return float(np.mean(mses))
 
+    ckpt_tag_sub = f"subordinate:{t_mode}:{estimator}"
+    ckpt_sub = _load_prequential_checkpoint(cfg.checkpoint_path, expected_tag=ckpt_tag_sub)
+    valid_ckpt = (
+        ckpt_sub is not None
+        and int(ckpt_sub.get("n_chunks_total", -1)) == len(chunks)
+        and int(ckpt_sub.get("d_total", -1)) == int(d_total)
+        and list(ckpt_sub.get("eps_list", [])) == list(eps_list)
+    )
+
     chunk_spans: list[float] = []
     mse_chunks: list[float] = []
     cum_tokens = 0
     step_cursor = 0
-    for k, c_idx in enumerate(chunks):
-        c_sub = stream.subset(c_idx)
-        c_v, c_m = extract_corpus_subordinate_targets(c_sub, t_mode)
-        mse_chunks.append(_eval_mse(raw_b, c_sub, c_v, c_m))
-        c_toks = int(c_sub.total_tokens)
-        cum_tokens += c_toks
-        chunk_spans.append(float(c_toks))
-
-        train_idx = c_idx if estimator == "single_pass_online" else np.arange(0, int(edges[k + 1]), dtype=np.int64)
-        eff_batch = min(base_batch_tokens, max(256, cum_tokens // 4 if cum_tokens >= 1024 else cum_tokens))
-        is_final = k == (len(chunks) - 1)
-        if estimator == "single_pass_online":
-            target_steps = max(1, int(math.ceil(float(c_toks) / float(max(1, eff_batch)))))
-            eff_eval, eff_min, use_guard = 0, 0, False
-        else:
-            target_steps, eff_eval, eff_min = _compute_chunk_step_budget(
-                cum_tokens, c_toks, eff_batch, is_final_chunk=is_final, cfg=cfg
-            )
-            use_guard = True
-
-        steps_run, _ = _train_prefix_with_val_guard(
-            wrapped=wrapped_b,
-            raw_model=raw_b,
-            opt=opt_b,
-            stream=stream,
-            train_idx=train_idx,
-            target_steps=target_steps,
-            eff_batch=eff_batch,
-            eff_eval=eff_eval,
-            eff_min=eff_min,
-            step_cursor=step_cursor,
-            cfg=cfg,
-            eff_adamw_lr=eff_adamw_lr,
-            eff_muon_lr=eff_muon_lr,
-            use_val_guard=use_guard,
-            step_fn=_cont_step_fn,
-            eval_fn=_cont_val_fn,
-            overfit_tol=max(0.005, 0.25 * sigma0_sq),
-        )
-        step_cursor += steps_run
-
-    mse_res_per_set = [_eval_mse(raw_b, r_c, r_v, r_m) for r_c, (r_v, r_m) in zip(res_sets, res_targets)]
-    mse_res_mean, mse_res_se = _mean_and_se(mse_res_per_set)
-    spans_arr = np.asarray(chunk_spans, dtype=np.float64)
-
+    start_b_chunk = 0
+    method_b_done = False
     method_b_by_eps: dict[str, Any] = {}
-    for eps in eps_list:
-        h0_b = gaussian_tolerance_h0_bits(sigma0_sq, eps, dim=1)
-        l_ck_b = np.asarray([gaussian_tolerance_nll_bits(m, eps, dim=1) for m in mse_chunks], dtype=np.float64)
-        l_res_per = [gaussian_tolerance_nll_bits(m, eps, dim=1) for m in mse_res_per_set]
-        k_per = [float(np.sum(spans_arr * np.maximum(0.0, l_ck_b - float(ld)))) for ld in l_res_per]
-        k_m, k_se = _mean_and_se(k_per)
-        ld_m, ld_se = _mean_and_se(l_res_per)
-        method_b_by_eps[f"{eps:g}"] = {
-            "eps": eps,
-            "H_0_eps": h0_b,
-            "L_D_eps": ld_m,
-            "L_D_eps_per_set": l_res_per,
-            "L_D_eps_se_3set": ld_se,
-            "K_reuse": k_m,
-            "K_reuse_per_set": k_per,
-            "K_reuse_se_3set": k_se,
-            "K_reuse_bits_per_res": k_m / float(max(1, cum_tokens)),
-            "mse_chunks": mse_chunks,
-            "mse_reserved_mean": mse_res_mean,
-            "mse_reserved_se_3set": mse_res_se,
-        }
+    method_a_by_eps: dict[str, Any] = {}
+    if valid_ckpt and ckpt_sub is not None:
+        method_b_done = bool(ckpt_sub.get("method_b_done", False))
+        chunk_spans = list(ckpt_sub.get("chunk_spans", []))
+        mse_chunks = list(ckpt_sub.get("mse_chunks", []))
+        cum_tokens = int(ckpt_sub.get("cum_tokens", 0))
+        step_cursor = int(ckpt_sub.get("step_cursor", 0))
+        start_b_chunk = int(ckpt_sub.get("method_b_next_chunk", 0))
+        method_b_by_eps = dict(ckpt_sub.get("method_b_by_eps", {}))
+        method_a_by_eps = dict(ckpt_sub.get("method_a_by_eps", {}))
+        if not method_b_done and ckpt_sub.get("method_b_model_state") is not None:
+            raw_b.load_state_dict(ckpt_sub["method_b_model_state"])
+            if is_dist:
+                for p in raw_b.parameters():
+                    dist.broadcast(p.data, src=0)
+            _load_opt_state_to_device(opt_b, ckpt_sub.get("method_b_opt_state"), dev)
+
+    if not method_b_done:
+        for k in range(start_b_chunk, len(chunks)):
+            c_idx = chunks[k]
+            c_sub = stream.subset(c_idx)
+            c_v, c_m = extract_corpus_subordinate_targets(c_sub, t_mode)
+            mse_chunks.append(_eval_mse(raw_b, c_sub, c_v, c_m))
+            c_toks = int(c_sub.total_tokens)
+            cum_tokens += c_toks
+            chunk_spans.append(float(c_toks))
+
+            train_idx = c_idx if estimator == "single_pass_online" else np.arange(0, int(edges[k + 1]), dtype=np.int64)
+            eff_batch = min(base_batch_tokens, max(256, cum_tokens // 4 if cum_tokens >= 1024 else cum_tokens))
+            is_final = k == (len(chunks) - 1)
+            fixed_b_sub: list[np.ndarray] | None = None
+            if estimator == "single_pass_online":
+                loc_b = build_token_budgeted_batches(
+                    stream.lengths[c_idx], target_tokens=eff_batch, seed=cfg.seed + 101 + step_cursor, epoch=0
+                )
+                fixed_b_sub = [c_idx[b] for b in loc_b]
+                target_steps = len(fixed_b_sub)
+                eff_eval, eff_min, use_guard = 0, 0, False
+            else:
+                target_steps, eff_eval, eff_min = _compute_chunk_step_budget(
+                    cum_tokens, c_toks, eff_batch, is_final_chunk=is_final, cfg=cfg
+                )
+                use_guard = True
+
+            steps_run, _ = _train_prefix_with_val_guard(
+                wrapped=wrapped_b,
+                raw_model=raw_b,
+                opt=opt_b,
+                stream=stream,
+                train_idx=train_idx,
+                target_steps=target_steps,
+                eff_batch=eff_batch,
+                eff_eval=eff_eval,
+                eff_min=eff_min,
+                step_cursor=step_cursor,
+                cfg=cfg,
+                eff_adamw_lr=eff_adamw_lr,
+                eff_muon_lr=eff_muon_lr,
+                use_val_guard=use_guard,
+                step_fn=_cont_step_fn,
+                eval_fn=_cont_val_fn,
+                overfit_tol=max(0.005, 0.25 * sigma0_sq),
+                fixed_batches=fixed_b_sub,
+            )
+            step_cursor += steps_run
+            _save_prequential_checkpoint(
+                cfg.checkpoint_path,
+                {
+                    "checkpoint_tag": ckpt_tag_sub,
+                    "n_chunks_total": len(chunks),
+                    "d_total": int(d_total),
+                    "eps_list": list(eps_list),
+                    "method_b_done": False,
+                    "method_b_next_chunk": k + 1,
+                    "method_b_model_state": {mk: mv.detach().cpu().clone() for mk, mv in raw_b.state_dict().items()},
+                    "method_b_opt_state": _clone_opt_state_cpu(opt_b),
+                    "chunk_spans": chunk_spans,
+                    "mse_chunks": mse_chunks,
+                    "cum_tokens": int(cum_tokens),
+                    "step_cursor": int(step_cursor),
+                    "method_b_by_eps": method_b_by_eps,
+                    "method_a_by_eps": method_a_by_eps,
+                },
+            )
+
+        mse_res_per_set = [_eval_mse(raw_b, r_c, r_v, r_m) for r_c, (r_v, r_m) in zip(res_sets, res_targets)]
+        mse_res_mean, mse_res_se = _mean_and_se(mse_res_per_set)
+        spans_arr = np.asarray(chunk_spans, dtype=np.float64)
+
+        for eps in eps_list:
+            h0_b = gaussian_tolerance_h0_bits(sigma0_sq, eps, dim=1)
+            l_ck_b = np.asarray([gaussian_tolerance_nll_bits(m, eps, dim=1) for m in mse_chunks], dtype=np.float64)
+            l_res_per = [gaussian_tolerance_nll_bits(m, eps, dim=1) for m in mse_res_per_set]
+            k_per = [float(np.sum(spans_arr * np.maximum(0.0, l_ck_b - float(ld)))) for ld in l_res_per]
+            k_m, k_se = _mean_and_se(k_per)
+            ld_m, ld_se = _mean_and_se(l_res_per)
+            method_b_by_eps[f"{eps:g}"] = {
+                "eps": eps,
+                "H_0_eps": h0_b,
+                "L_D_eps": ld_m,
+                "L_D_eps_per_set": l_res_per,
+                "L_D_eps_se_3set": ld_se,
+                "K_reuse": k_m,
+                "K_reuse_per_set": k_per,
+                "K_reuse_se_3set": k_se,
+                "K_reuse_bits_per_res": k_m / float(max(1, cum_tokens)),
+                "mse_chunks": mse_chunks,
+                "mse_reserved_mean": mse_res_mean,
+                "mse_reserved_se_3set": mse_res_se,
+            }
+        method_b_done = True
+        _save_prequential_checkpoint(
+            cfg.checkpoint_path,
+            {
+                "checkpoint_tag": ckpt_tag_sub,
+                "n_chunks_total": len(chunks),
+                "d_total": int(d_total),
+                "eps_list": list(eps_list),
+                "method_b_done": True,
+                "method_b_next_chunk": len(chunks),
+                "chunk_spans": chunk_spans,
+                "mse_chunks": mse_chunks,
+                "cum_tokens": int(cum_tokens),
+                "step_cursor": int(step_cursor),
+                "method_b_by_eps": method_b_by_eps,
+                "method_a_by_eps": method_a_by_eps,
+            },
+        )
+    else:
+        spans_arr = np.asarray(chunk_spans, dtype=np.float64)
 
     # --- Method A: Exact discrete 2*eps-bin cross-entropy in bits for every eps ---
-    method_a_by_eps: dict[str, Any] = {}
     for eps in eps_list:
+        eps_key = f"{eps:g}"
+        if eps_key in method_a_by_eps:
+            continue
         s_bins, n_bins = discretize_continuous_target_2eps(stream_vals, eps, vmin=0.0, vmax=1.0)
         r_bins_list = [discretize_continuous_target_2eps(rv, eps, vmin=0.0, vmax=1.0)[0] for rv, _ in res_targets]
         h0_unif = math.log2(float(n_bins))
@@ -2506,7 +2828,7 @@ def run_subordinate_prequential(
             return bits_sum / max(1.0, cnt_sum)
 
         def _disc_step_fn(step_idx: np.ndarray, _cur_step: int) -> None:
-            total_step_seqs = float(max(1, step_idx.size))
+            total_step_valid = float(max(1, int(seq_valid_counts[step_idx].sum())))
             my_idx = step_idx[rank::world]
             if my_idx.size > 0:
                 mb_chunks = [my_idx[s : s + mb] for s in range(0, my_idx.size, mb)]
@@ -2526,7 +2848,8 @@ def run_subordinate_prequential(
                     valid = pos < len_t.unsqueeze(1)
                     inp = torch.where(valid, SPECIAL_TOKEN_ID, PAD_TOKEN_ID)
                     cseq_in = tok_t if cond_seq else None
-                    w = float(world) * float(mb_i.size) / total_step_seqs
+                    mb_valid = float(int(seq_valid_counts[mb_i].sum()))
+                    w = float(world) * mb_valid / total_step_valid
                     with _ddp_sync_ctx(wrapped_a, is_last):
                         with ac_ctx:
                             logits = wrapped_a(inp, valid, cond_seq_ids=cseq_in)
@@ -2551,7 +2874,25 @@ def run_subordinate_prequential(
         l_disc_ck: list[float] = []
         cum_a = 0
         st_cur_a = 0
-        for k, c_idx in enumerate(chunks):
+        start_a_chunk = 0
+        if (
+            valid_ckpt
+            and ckpt_sub is not None
+            and ckpt_sub.get("method_a_active_eps_key") == eps_key
+            and ckpt_sub.get("method_a_model_state") is not None
+        ):
+            raw_a.load_state_dict(ckpt_sub["method_a_model_state"])
+            if is_dist:
+                for p in raw_a.parameters():
+                    dist.broadcast(p.data, src=0)
+            _load_opt_state_to_device(opt_a, ckpt_sub.get("method_a_opt_state"), dev)
+            l_disc_ck = list(ckpt_sub.get("method_a_l_disc_ck", []))
+            cum_a = int(ckpt_sub.get("method_a_cum_a", 0))
+            st_cur_a = int(ckpt_sub.get("method_a_st_cur_a", 0))
+            start_a_chunk = int(ckpt_sub.get("method_a_next_chunk", 0))
+
+        for k in range(start_a_chunk, len(chunks)):
+            c_idx = chunks[k]
             c_sub = stream.subset(c_idx)
             c_v, c_m = extract_corpus_subordinate_targets(c_sub, t_mode)
             c_b, _ = discretize_continuous_target_2eps(c_v, eps, vmin=0.0, vmax=1.0)
@@ -2561,8 +2902,13 @@ def run_subordinate_prequential(
             train_idx = c_idx if estimator == "single_pass_online" else np.arange(0, int(edges[k + 1]), dtype=np.int64)
             eff_batch = min(base_batch_tokens, max(256, cum_a // 4 if cum_a >= 1024 else cum_a))
             is_final = k == (len(chunks) - 1)
+            fixed_a_sub: list[np.ndarray] | None = None
             if estimator == "single_pass_online":
-                target_steps = max(1, int(math.ceil(float(c_toks) / float(max(1, eff_batch)))))
+                loc_b = build_token_budgeted_batches(
+                    stream.lengths[c_idx], target_tokens=eff_batch, seed=cfg.seed + 101 + st_cur_a, epoch=0
+                )
+                fixed_a_sub = [c_idx[b] for b in loc_b]
+                target_steps = len(fixed_a_sub)
                 eff_eval, eff_min, use_guard = 0, 0, False
             else:
                 target_steps, eff_eval, eff_min = _compute_chunk_step_budget(
@@ -2588,15 +2934,40 @@ def run_subordinate_prequential(
                 step_fn=_disc_step_fn,
                 eval_fn=_disc_val_fn,
                 overfit_tol=float(cfg.cal_overfit_tol),
+                fixed_batches=fixed_a_sub,
             )
             st_cur_a += steps_run_a
+            _save_prequential_checkpoint(
+                cfg.checkpoint_path,
+                {
+                    "checkpoint_tag": ckpt_tag_sub,
+                    "n_chunks_total": len(chunks),
+                    "d_total": int(d_total),
+                    "eps_list": list(eps_list),
+                    "method_b_done": True,
+                    "method_b_next_chunk": len(chunks),
+                    "chunk_spans": chunk_spans,
+                    "mse_chunks": mse_chunks,
+                    "cum_tokens": int(cum_tokens),
+                    "step_cursor": int(step_cursor),
+                    "method_b_by_eps": method_b_by_eps,
+                    "method_a_by_eps": method_a_by_eps,
+                    "method_a_active_eps_key": eps_key,
+                    "method_a_next_chunk": k + 1,
+                    "method_a_model_state": {mk: mv.detach().cpu().clone() for mk, mv in raw_a.state_dict().items()},
+                    "method_a_opt_state": _clone_opt_state_cpu(opt_a),
+                    "method_a_l_disc_ck": l_disc_ck,
+                    "method_a_cum_a": int(cum_a),
+                    "method_a_st_cur_a": int(st_cur_a),
+                },
+            )
 
         ld_disc_per = [_eval_disc_ce(raw_a, r_c, r_b, r_m) for r_c, r_b, (_, r_m) in zip(res_sets, r_bins_list, res_targets)]
         l_ck_arr = np.asarray(l_disc_ck, dtype=np.float64)
         k_per_a = [float(np.sum(spans_arr * np.maximum(0.0, l_ck_arr - float(ld)))) for ld in ld_disc_per]
         k_ma, k_sea = _mean_and_se(k_per_a)
         ld_ma, ld_sea = _mean_and_se(ld_disc_per)
-        method_a_by_eps[f"{eps:g}"] = {
+        method_a_by_eps[eps_key] = {
             "eps": eps,
             "n_bins": n_bins,
             "H_0_uniform": h0_unif,
@@ -2610,6 +2981,24 @@ def run_subordinate_prequential(
             "K_reuse_bits_per_res": k_ma / float(max(1, cum_tokens)),
             "L_chunks": l_disc_ck,
         }
+        _save_prequential_checkpoint(
+            cfg.checkpoint_path,
+            {
+                "checkpoint_tag": ckpt_tag_sub,
+                "n_chunks_total": len(chunks),
+                "d_total": int(d_total),
+                "eps_list": list(eps_list),
+                "method_b_done": True,
+                "method_b_next_chunk": len(chunks),
+                "chunk_spans": chunk_spans,
+                "mse_chunks": mse_chunks,
+                "cum_tokens": int(cum_tokens),
+                "step_cursor": int(step_cursor),
+                "method_b_by_eps": method_b_by_eps,
+                "method_a_by_eps": method_a_by_eps,
+                "method_a_active_eps_key": None,
+            },
+        )
 
     primary_key = f"{eps_list[0]:g}"
     prim_b = method_b_by_eps[primary_key]

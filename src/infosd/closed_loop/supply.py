@@ -668,7 +668,15 @@ def run_supply_calibration(
             ):
                 doubling_abs_gain = c_cur - c_half
                 doubling_rel_gain = doubling_abs_gain / max(c_cur, 1e-6)
-                if doubling_rel_gain <= float(cfg.plateau_rel_tol) and doubling_abs_gain <= float(cfg.plateau_abs_tol_bpp):
+                mono_ok = (
+                    c_cur >= c_half - 0.5 * float(cfg.plateau_abs_tol_bpp)
+                    and c_cur >= (float(prev_check_c) if prev_check_c is not None else 0.0) - 0.5 * float(cfg.plateau_abs_tol_bpp)
+                )
+                if (
+                    mono_ok
+                    and abs(doubling_rel_gain) <= float(cfg.plateau_rel_tol)
+                    and abs(doubling_abs_gain) <= float(cfg.plateau_abs_tol_bpp)
+                ):
                     consecutive_low_gain += 1
                 else:
                     consecutive_low_gain = 0
@@ -694,23 +702,23 @@ def run_supply_calibration(
         _eval_and_record(epoch, "final")
 
     final_rec = trajectory[-1]
+    final_c = float(final_rec["c"])
     late_loss_slope = 0.0
     late_c_rel_gain = 0.0
+    c_half_final = _lookup_c_at_half_epoch(trajectory[:-1], int(final_rec["epoch"]))
     if len(trajectory) >= 3:
         prev_rec = trajectory[-2]
         dep = max(1, int(final_rec["epoch"]) - int(prev_rec["epoch"]))
         late_loss_slope = (float(final_rec["L_T"]) - float(prev_rec["L_T"])) / float(dep)
-        c_half_final = _lookup_c_at_half_epoch(trajectory[:-1], int(final_rec["epoch"]))
         ref_c = c_half_final if c_half_final is not None else float(prev_rec["c"])
-        late_c_rel_gain = (float(final_rec["c"]) - ref_c) / max(abs(float(final_rec["c"])), 1e-6)
+        late_c_rel_gain = (final_c - ref_c) / max(abs(final_c), 1e-6)
     converged_plateau = bool(
-        early_plateau_triggered
-        or (
-            len(trajectory) >= 3
-            and float(final_rec["c"]) >= float(cfg.min_c_for_plateau)
-            and abs(late_c_rel_gain) <= max(0.02, float(cfg.plateau_rel_tol))
-        )
+        c_half_final is not None
+        and final_c >= float(cfg.min_c_for_plateau)
+        and final_c >= c_half_final - float(cfg.plateau_abs_tol_bpp)
+        and abs(late_c_rel_gain) <= float(cfg.plateau_rel_tol)
     )
+    capacity_status = "converged_plateau" if converged_plateau else "budget_limited"
 
     matched_c = extract_budget_matched_c(
         trajectory,
@@ -749,7 +757,7 @@ def run_supply_calibration(
         "L_T": float(final_rec["L_T"]),
         "L_T_per_set": final_rec["L_T_per_set"],
         "L_T_se_3set": float(final_rec["L_T_se_3set"]),
-        "c_inf": float(final_rec["c"]),
+        "c_inf": final_c,
         "c_inf_per_set": final_rec["c_per_set"],
         "c_inf_se_3set": float(final_rec["c_se_3set"]),
         "c_inf_core": float(final_rec["c_core"]),
@@ -766,5 +774,6 @@ def run_supply_calibration(
         "late_c_rel_gain": late_c_rel_gain,
         "early_plateau_triggered": early_plateau_triggered,
         "converged_plateau": converged_plateau,
+        "capacity_status": capacity_status,
         "trajectory": trajectory,
     })

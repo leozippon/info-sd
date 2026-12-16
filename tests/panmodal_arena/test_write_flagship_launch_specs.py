@@ -139,3 +139,29 @@ def test_neither_spec_boots_an_ingestion_sidecar() -> None:
     flagship, control = specs()
     assert flagship["ingest_sidecar"] is False
     assert control["ingest_sidecar"] is False
+
+
+def test_flagship_launch_spec_48_rank_batch_divisibility() -> None:
+    """Flagship 6-node (48-rank) launch spec global_batch_items must divide cleanly across 48 & 64 ranks; 4480 fails fast."""
+    from src.infosd.panmodal_arena.flagship import (
+        validate_flagship_launch_batch_divisibility,
+        validate_flagship_launch_spec,
+    )
+
+    info = validate_flagship_launch_spec(gen.TEMPLATE, gpus_per_node=8)
+    assert info["expected_world_size"] == 48
+    assert info["global_batch_items"] == 4608
+    assert info["items_per_rank"] == 96
+    # 4608 also stripes evenly across 8-rank control (1 node) and 64-rank (8 nodes)
+    validate_flagship_launch_batch_divisibility(8, 4608)
+    validate_flagship_launch_batch_divisibility(64, 4608)
+
+    # Legacy 4480 must fail fast on 48 ranks (4480 % 48 == 16 != 0)
+    with pytest.raises(ValueError, match="does not divide evenly across expected_world_size=48"):
+        validate_flagship_launch_batch_divisibility(48, 4480)
+    bad_spec = json.loads(gen.TEMPLATE.read_text(encoding="utf-8"))
+    args = list(bad_spec["trainer_args"])
+    args[args.index("--global-batch-items") + 1] = "4480"
+    bad_spec["trainer_args"] = args
+    with pytest.raises(ValueError, match="does not divide evenly"):
+        validate_flagship_launch_spec(bad_spec, gpus_per_node=8)

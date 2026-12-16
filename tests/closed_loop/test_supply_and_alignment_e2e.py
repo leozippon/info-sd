@@ -512,3 +512,96 @@ def test_supply_fixed_steps_smooth_lr_plateau_and_heterogeneous_heads() -> None:
     assert res_cont["c_inf_backbone"] >= 0.0
     assert res_cont["early_plateau_triggered"] is False
     assert res_cont["converged_plateau"] is False
+    assert res_cont["capacity_status"] == "budget_limited"
+
+
+def test_broken_stick_e_gen_eta_star_and_calibrated_alignment_fields(tmp_path: Path) -> None:
+    """Verify broken-stick linear-plateau regression for E_gen and eta* knees plus calibrated H fields in alignment."""
+    from scripts.closed_loop.analyze_closed_loop import fit_broken_stick_linear_plateau
+
+    # Exact synthetic broken-stick curve: y = 0.2 + 0.5 * min(x, 1.5)
+    xs = np.linspace(-1.0, 4.0, 21)
+    ys = 0.2 + 0.5 * np.minimum(xs, 1.5)
+    fit = fit_broken_stick_linear_plateau(xs, ys)
+    assert fit["x_star"] == pytest.approx(1.5, abs=0.05)
+    assert fit["slope"] == pytest.approx(0.5, abs=0.02)
+    assert fit["plateau"] == pytest.approx(0.95, abs=0.02)
+    assert fit["r2"] > 0.999
+
+    # Verify summarize_and_plot emits broken-stick E_gen and eta_star_fits per group
+    align_dir = tmp_path / "align"
+    align_dir.mkdir()
+    eta_vals = [0.05, 0.15, 0.4, 1.0, 2.5, 6.0]
+    for idx, eta_v in enumerate(eta_vals):
+        peak_dh = 1.5 + 0.4 * min(math.log(eta_v), math.log(1.0))
+        eps = [0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+        ckpts = []
+        for ep in eps:
+            dh_g = 0.0 if ep == 0.0 else (0.1 + 0.15 * min(math.log(ep), math.log(4.0)))
+            ckpts.append(
+                {
+                    "epoch": ep,
+                    "delta_h_reuse": peak_dh * (0.0 if ep == 0.0 else min(1.0, ep / 4.0)),
+                    "delta_h_global_cal": dh_g,
+                    "delta_h_cluster": 0.1,
+                    "delta_h_instance": 0.0 if ep < 16.0 else 0.12,
+                    "delta_cal": 0.01,
+                    "L_H": 3.0,
+                    "L_F": 3.2,
+                    "L_T": 2.9,
+                }
+            )
+        (align_dir / f"m64_mlm15_L{idx + 1}.json").write_text(
+            json.dumps(
+                {
+                    "experiment": "supply_demand_alignment_dynamics",
+                    "group_name": "m64_mlm15",
+                    "objective": "mlm_15",
+                    "struct_mode": "none",
+                    "n_layers": idx + 1,
+                    "P": int(100_000 * eta_v),
+                    "K_reuse": 100_000.0,
+                    "c_inf": 1.0,
+                    "P_star": 100_000.0,
+                    "P_star_c_inf": 100_000.0,
+                    "eta": eta_v,
+                    "eta_c_inf": eta_v,
+                    "checkpoints": ckpts,
+                }
+            ),
+            encoding="utf-8",
+        )
+    summary = summarize_and_plot(
+        demand_dir=tmp_path / "dem",
+        supply_dir=tmp_path / "sup",
+        alignment_dir=align_dir,
+        figures_dir=tmp_path / "figs",
+        tables_dir=tmp_path / "tabs",
+    )
+    assert "eta_star_fits" in summary and "m64_mlm15" in summary["eta_star_fits"]
+    assert summary["eta_star_fits"]["m64_mlm15"]["c_inf"]["eta_star"] == pytest.approx(1.0, rel=0.15)
+    assert summary["alignment_rows"][0]["E_gen"] == pytest.approx(4.0, rel=0.20)
+    assert summary["alignment_rows"][0]["E_gen_fit_r2"] > 0.99
+
+    # Verify _evaluate_three_tier_metrics emits calibrated H fields
+    train_c = _make_toy_3d_corpus(4, 3, seq_len=24, seed=7)
+    res_al = run_alignment_experiment(
+        AlignmentRunConfig(
+            group_name="m64_ar",
+            n_layers=1,
+            precision="fp32",
+            target_tokens_per_step=256,
+            micro_batch_seqs=8,
+            eval_batch_size=8,
+            total_epochs=1,
+            checkpoint_epochs=(0.0, 1.0),
+            skip_probes=True,
+        ),
+        train_corpus=train_c,
+        h_corpus=[train_c],
+        f_corpus=[train_c],
+        device="cpu",
+    )
+    ck0 = res_al["checkpoints"][0]
+    for fld in ("delta_cal_H", "tau_star_H", "delta_h_reuse_cal", "delta_h_cluster_cal", "delta_h_instance_cal"):
+        assert fld in ck0 and math.isfinite(float(ck0[fld]))

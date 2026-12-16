@@ -215,11 +215,31 @@ class ProportionalConfig:
 
     @property
     def exact_embedding_params(self) -> int:
-        return (INPUT_VOCAB_SIZE + int(self.output_vocab_size)) * self.d_model
+        d = self.d_model
+        p = (INPUT_VOCAB_SIZE + int(self.output_vocab_size)) * d
+        if self.dual_head_3di:
+            p += (INPUT_VOCAB_SIZE + VOCAB_AA) * d
+        if int(self.continuous_out_dim) > 0:
+            p += int(self.continuous_out_dim) * (d + 1)
+        return int(p)
+
+    @property
+    def exact_struct_params(self) -> int:
+        d = self.d_model
+        p = 0
+        if self.struct_mode == "se3_jitter":
+            in_dim = 36
+            proj_p = (in_dim * max(8, d // 4) + max(8, d // 4) * d) if d < 64 else (in_dim * d)
+            p += in_dim + proj_p + 2 * d
+        elif self.struct_mode == "discrete_3di":
+            p += (STRUCT_3DI_VOCAB + 2) * d
+        if self.cond_seq:
+            p += (INPUT_VOCAB_SIZE + 2) * d
+        return int(p)
 
     @property
     def exact_total_params(self) -> int:
-        return self.exact_core_params + self.exact_embedding_params
+        return self.exact_core_params + self.exact_embedding_params + self.exact_struct_params
 
 
 class RMSNorm(nn.Module):

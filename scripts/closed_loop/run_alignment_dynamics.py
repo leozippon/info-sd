@@ -96,17 +96,24 @@ def compute_all_preregistered_p_star(
             if k_m64 is None and int(seq_doc.get("D_tokens", 0)) >= 15_000_000 and seq_doc.get("K_reuse") is not None:
                 k_m64 = float(seq_doc["K_reuse"])
             continue
-        # Direct 16M-token alignment corpus prequential receipt (never match n=1 or n=64 sub-corpora)
+        # Direct 16M-token alignment corpus prequential receipt (never match n=1/n=64, non-seq, or deranged controls)
         d_toks = int(doc.get("D_tokens", 0))
         if d_toks >= 15_000_000 and "K_reuse" in doc:
-            n_cl = int(doc.get("M_clusters", 0))
+            target_mode = str(doc.get("target_mode", "seq")).strip().lower()
+            if target_mode != "seq":
+                continue
+            mode_3d_val = str(doc.get("mode_3d", "seq_only")).strip().lower()
+            cond_mode_val = str(doc.get("condition_mode") or ("none" if mode_3d_val == "seq_only" else mode_3d_val)).strip().lower()
             stem_l = p.stem.lower()
+            if "deranged" in mode_3d_val or "deranged" in cond_mode_val or "deranged" in stem_l:
+                continue
+            n_cl = int(doc.get("M_clusters", 0))
             s_mode = str(doc.get("struct_mode", "none"))
-            if (n_cl == 64 or "m64" in stem_l) and s_mode == struct_mode:
+            if (n_cl == 64 or "m64" in stem_l) and s_mode == struct_mode and cond_mode_val == struct_mode:
                 k_m64_cond = float(doc["K_reuse"])
-            elif (n_cl == 64 or "m64" in stem_l) and s_mode == "none":
+            elif (n_cl == 64 or "m64" in stem_l) and s_mode == "none" and cond_mode_val in ("none", "seq_only"):
                 k_m64 = float(doc["K_reuse"])
-            elif (n_cl == 1024 or "m1024" in stem_l) and s_mode == "none":
+            elif (n_cl == 1024 or "m1024" in stem_l) and s_mode == "none" and cond_mode_val in ("none", "seq_only"):
                 k_m1024 = float(doc["K_reuse"])
 
     c_by_obj: dict[str, list[float]] = {"ar": [], "mlm_15": [], "oa_uniform": []}
@@ -246,6 +253,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--supply-dir", type=Path, default=Path("results/supply_measurement"))
     parser.add_argument("--p-star-json", type=Path, default=None)
     parser.add_argument("--compute-p-star-only", action="store_true")
+    parser.add_argument("--overwrite-p-star", action="store_true")
     parser.add_argument("--group", choices=list(ALIGNMENT_GROUPS.keys()), default="m64_mlm15")
     parser.add_argument("--struct-mode", choices=["none", "discrete_3di", "se3_jitter"], default=None)
     parser.add_argument("--se3-dropout-prob", type=float, default=0.0)
@@ -270,6 +278,11 @@ def main(argv: list[str] | None = None) -> int:
     dev, is_dist, rank = init_closed_loop_distributed(timeout_minutes=30)
     try:
         if args.compute_p_star_only:
+            if args.output_json.exists() and not bool(args.overwrite_p_star):
+                raise FileExistsError(
+                    f"Refusing to overwrite frozen pre-registered P* receipt {args.output_json}; "
+                    f"pass --overwrite-p-star explicitly to regenerate."
+                )
             p_doc = compute_all_preregistered_p_star(
                 args.demand_dir,
                 args.supply_dir,

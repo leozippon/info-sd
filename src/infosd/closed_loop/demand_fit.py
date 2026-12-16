@@ -363,10 +363,10 @@ def compute_conditional_demand_reduction(
     cond_k_reuse_bits: float,
     deranged_k_reuse_bits: float | None = None,
 ) -> dict[str, Any]:
-    """Compute Eq. (7) conditional demand reduction Delta K_cond = [K_reuse(Y) - K_reuse(Y | X)]_+ in bits."""
+    """Compute signed Eq. (7) conditional demand reduction Delta K_cond = K_reuse(Y) - K_reuse(Y | X) in bits."""
     k_u = float(uncond_k_reuse_bits)
     k_c = float(cond_k_reuse_bits)
-    delta_k = max(0.0, k_u - k_c)
+    delta_k = k_u - k_c
     out: dict[str, Any] = {
         "K_reuse_uncond_bits": k_u,
         "K_reuse_cond_bits": k_c,
@@ -471,8 +471,10 @@ def evaluate_distribution_pruning(
     cluster_free_fit_params: dict[str, float],
     unpruned_d_tokens: float | None = None,
     unpruned_k_reuse_bits: float | None = None,
+    unpruned_matched_d_tokens: float | None = None,
+    unpruned_matched_k_reuse_bits: float | None = None,
 ) -> dict[str, Any]:
-    """Compare Eq. (5) clustered prediction vs Eq. (6) passive power-law prediction against pruned empirical K_reuse."""
+    """Compare Eq. (5) clustered vs Eq. (6) passive power-law vs matched-D unpruned control against pruned K_reuse."""
     eq5 = predict_corpus_k_reuse(
         pruned_cluster_counts,
         k_global=float(cluster_fit_params["K_global"]),
@@ -500,4 +502,11 @@ def evaluate_distribution_pruning(
         out["token_retention_ratio"] = float(d_pruned_tokens) / float(unpruned_d_tokens)
     if unpruned_k_reuse_bits is not None and float(unpruned_k_reuse_bits) > 0.0:
         out["demand_retention_ratio"] = k_obs / float(unpruned_k_reuse_bits)
+    if unpruned_matched_d_tokens is not None:
+        out["D_unpruned_matched_tokens"] = float(unpruned_matched_d_tokens)
+    if unpruned_matched_k_reuse_bits is not None:
+        k_um = float(unpruned_matched_k_reuse_bits)
+        out["K_reuse_unpruned_matched_bits"] = k_um
+        out["pruned_minus_unpruned_matched_bits"] = k_obs - k_um
+        out["pruned_over_unpruned_matched_ratio"] = k_obs / max(1e-12, k_um)
     return out

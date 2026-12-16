@@ -199,6 +199,86 @@ MILESTONE_ASYNC_EVAL_PLACEHOLDERS: tuple[str, ...] = (
 )
 
 
+def validate_flagship_launch_batch_divisibility(
+    expected_world_size: int,
+    global_batch_items: int,
+    *,
+    micro_batch_size: int = 1,
+    packed: bool = True,
+) -> None:
+    """Fail fast if `global_batch_items` does not stripe evenly across `expected_world_size` DDP ranks."""
+    ws = int(expected_world_size)
+    gbi = int(global_batch_items)
+    mb = max(1, int(micro_batch_size))
+    if ws < 1:
+        raise ValueError(f"expected_world_size must be >= 1, got {ws}")
+    if gbi < 1:
+        raise ValueError(f"global_batch_items must be >= 1, got {gbi}")
+    if gbi % ws != 0:
+        raise ValueError(
+            f"global_batch_items={gbi} does not divide evenly across expected_world_size={ws} ranks "
+            f"(remainder={gbi % ws})"
+        )
+    if not packed and (gbi % (ws * mb) != 0):
+        raise ValueError(
+            f"Unpacked global_batch_items={gbi} must be divisible by world_size*micro_batch_size={ws * mb}"
+        )
+
+
+def validate_flagship_launch_spec(
+    spec_or_path: Path | str | Mapping[str, Any],
+    *,
+    gpus_per_node: int = 8,
+) -> dict[str, int]:
+    """Statically validate a flagship launch spec JSON (`nnodes * gpus_per_node` vs `--global-batch-items`)."""
+    if isinstance(spec_or_path, (str, Path)):
+        spec = json.loads(Path(spec_or_path).read_text(encoding="utf-8"))
+    else:
+        spec = dict(spec_or_path)
+    nnodes = int(spec.get("nnodes", 1))
+    gpn = int(gpus_per_node)
+    expected_world_size = nnodes * gpn
+    trainer_args = [str(a) for a in (spec.get("trainer_args") or [])]
+
+    global_batch_items: int | None = None
+    micro_batch_size = 1
+    packed = False
+    i = 0
+    while i < len(trainer_args):
+        tok = trainer_args[i]
+        if tok == "--global-batch-items" and i + 1 < len(trainer_args):
+            global_batch_items = int(trainer_args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--global-batch-items="):
+            global_batch_items = int(tok.split("=", 1)[1])
+        elif tok == "--micro-batch-size" and i + 1 < len(trainer_args):
+            micro_batch_size = int(trainer_args[i + 1])
+            i += 2
+            continue
+        elif tok.startswith("--micro-batch-size="):
+            micro_batch_size = int(tok.split("=", 1)[1])
+        elif tok == "--use-sequence-packing":
+            packed = True
+        i += 1
+
+    if global_batch_items is None:
+        raise ValueError("Flagship launch spec trainer_args missing --global-batch-items")
+    validate_flagship_launch_batch_divisibility(
+        expected_world_size,
+        global_batch_items,
+        micro_batch_size=micro_batch_size,
+        packed=packed,
+    )
+    return {
+        "nnodes": nnodes,
+        "gpus_per_node": gpn,
+        "expected_world_size": expected_world_size,
+        "global_batch_items": global_batch_items,
+        "items_per_rank": global_batch_items // expected_world_size,
+    }
+
+
 def validate_milestone_async_eval_cmd(template: str) -> None:
     """Fail fast on a milestone hook template whose `{...}` fields are not exactly the known placeholders."""
     try:
@@ -1079,10 +1159,12 @@ def execute_flagship_run(
         if config.global_batch_items is not None:
             # An explicit item count fixes the data order whatever the world size, which must stripe it evenly;
             # the token target then only sets the learning-rate scale and the nominal step count
-            if int(config.global_batch_items) % ctx.world_size != 0:
-                raise ValueError(
-                    f"global_batch_items={config.global_batch_items} does not divide across {ctx.world_size} ranks"
-                )
+            validate_flagship_launch_batch_divisibility(
+                ctx.world_size,
+                int(config.global_batch_items),
+                micro_batch_size=int(config.micro_batch_size),
+                packed=bool(config.use_sequence_packing),
+            )
             eff_global_samples = int(config.global_batch_items)
         else:
             eff_global_samples = resolve_real_token_global_batch_size(

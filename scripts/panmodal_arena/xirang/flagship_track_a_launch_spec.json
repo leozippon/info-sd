@@ -30,7 +30,7 @@
     "--arch-family", "isd_champion_moe_attnres_se3", "--scale-tier", "1000m_iso_active",
     "--run-id", "flagship_track_a_zero_leakage",
     "--use-sequence-packing", "--pack-max-tokens", "2048", "--micro-batch-size", "4",
-    "--target-global-real-tokens", "1048576", "--global-batch-items", "4480",
+    "--target-global-real-tokens", "1048576", "--global-batch-items", "4608",
     "--struct-batch-ratio", "0.20",
     "--open-ended-wsd-plateau", "--total-tokens", "500000000000",
     "--warmup-tokens", "2400000000",

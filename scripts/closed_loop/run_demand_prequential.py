@@ -318,8 +318,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--chunk-min-steps", type=int, default=400)
     parser.add_argument("--chunk-max-steps", type=int, default=10000)
     parser.add_argument("--chunk-eval-every", type=int, default=200)
-    parser.add_argument("--final-replay-epochs", type=int, default=240)
-    parser.add_argument("--final-replay-max-steps", type=int, default=30000)
+    parser.add_argument("--final-replay-epochs", type=int, default=None)
+    parser.add_argument("--final-replay-max-steps", type=int, default=None)
     parser.add_argument(
         "--chunk-plateau-tol",
         "--plateau-tol",
@@ -331,6 +331,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--delta-cal-hard-cap", type=float, default=0.05)
     parser.add_argument("--cal-overfit-tol", type=float, default=0.015)
     parser.add_argument("--seed", type=int, default=20261213)
+    parser.add_argument("--checkpoint-path", type=Path, default=None)
     parser.add_argument("--sweep-m", type=int, nargs="*", default=None)
     parser.add_argument("--m-values", type=int, nargs="+", default=list(DEFAULT_M_VALUES))
     parser.add_argument("--fixed-n-per-cluster", type=int, default=64)
@@ -405,7 +406,19 @@ def main(argv: list[str] | None = None) -> int:
             cooldown_fraction=args.cooldown_fraction,
             plateau_consecutive=args.plateau_consecutive,
             seed=args.seed,
+            checkpoint_path=args.checkpoint_path,
         )
+        created_ckpts: list[Path] = []
+        if args.checkpoint_path is not None:
+            created_ckpts.append(args.checkpoint_path)
+
+        def _sub_cfg(tag: str, **overrides: Any) -> PrequentialConfig:
+            d = {**base_cfg.__dict__, **overrides}
+            if args.checkpoint_path is not None:
+                sub_p = args.checkpoint_path.with_name(f"{args.checkpoint_path.stem}_{tag}{args.checkpoint_path.suffix}")
+                d["checkpoint_path"] = sub_p
+                created_ckpts.append(sub_p)
+            return PrequentialConfig(**d)
 
         m_sweep_list: list[int] | None = None
         if args.sweep_m is not None:
@@ -425,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
             for m_key in modes:
                 mode_results[m_key] = _run_estimator(
                     corpus,
-                    PrequentialConfig(**{**base_cfg.__dict__, "mode_3d": m_key, "condition_mode": None}),
+                    _sub_cfg(f"cond_{m_key}", mode_3d=m_key, condition_mode=None),
                     args.estimator,
                     dev,
                     reserved_corpus=default_res,
@@ -474,7 +487,7 @@ def main(argv: list[str] | None = None) -> int:
                 sub = ClosedLoopCorpus.from_npz(rf)
                 r = _run_estimator(
                     sub,
-                    base_cfg,
+                    _sub_cfg(rf.stem),
                     args.estimator,
                     dev,
                     reserved_corpus=res_cf,
@@ -507,27 +520,73 @@ def main(argv: list[str] | None = None) -> int:
                 if (dp_dir / "pruning_cluster_counts.json").is_file()
                 else {}
             )
+            # Evaluate BOTH pruned and matched-unpruned controls on the EXACT same external full-distribution holdouts
+            ext_res_dp = default_res or _auto_try_holdout_sets(
+                [
+                    dp_dir.parent / "cath25m_full" / "reserved_25m_set0.npz",
+                    dp_dir.parent / "cath25m_full" / "reserved_25m.npz",
+                    dp_dir / "reserved_full_set0.npz",
+                ]
+            )
             runs_dp: list[dict[str, Any]] = []
+            runs_unpruned_matched: list[dict[str, Any]] = []
+            matched_by_cap: dict[int, dict[str, Any]] = {}
             for cap in caps:
-                sub = ClosedLoopCorpus.from_npz(dp_dir / f"train_pruned_ncap{int(cap)}.npz")
-                res_dp = default_res or _auto_try_holdout_sets(
-                    [dp_dir / f"reserved_pruned_ncap{int(cap)}_set0.npz", dp_dir / f"reserved_pruned_ncap{int(cap)}.npz"]
+                cap_i = int(cap)
+                sub = ClosedLoopCorpus.from_npz(dp_dir / f"train_pruned_ncap{cap_i}.npz")
+                res_dp = ext_res_dp or _auto_try_holdout_sets(
+                    [dp_dir / f"reserved_pruned_ncap{cap_i}_set0.npz", dp_dir / f"reserved_pruned_ncap{cap_i}.npz"]
                 )
                 r = _run_estimator(
                     sub,
-                    base_cfg,
+                    _sub_cfg(f"pruned_ncap{cap_i}"),
                     args.estimator,
                     dev,
                     reserved_corpus=res_dp,
                     f_holdout_corpus=default_f,
                     auto_tier_layers=bool(args.auto_tier_layers),
                 )
-                r["n_cap"] = int(cap)
+                r["n_cap"] = cap_i
+                r["subset_kind"] = "pruned"
+                r["external_full_distribution_holdout"] = bool(ext_res_dp is not None)
                 _, c_cnts = np.unique(sub.cluster_ids, return_counts=True)
                 r["cluster_counts_summary"] = {
                     "n_clusters": int(c_cnts.size),
                     "max_cluster_size": int(c_cnts.max()) if c_cnts.size else 0,
                 }
+
+                matched_npz = dp_dir / f"train_unpruned_matched_ncap{cap_i}.npz"
+                if matched_npz.is_file():
+                    sub_u = ClosedLoopCorpus.from_npz(matched_npz)
+                    r_u = _run_estimator(
+                        sub_u,
+                        _sub_cfg(f"unpruned_matched_ncap{cap_i}"),
+                        args.estimator,
+                        dev,
+                        reserved_corpus=res_dp,
+                        f_holdout_corpus=default_f,
+                        auto_tier_layers=bool(args.auto_tier_layers),
+                    )
+                    r_u["n_cap"] = cap_i
+                    r_u["subset_kind"] = "unpruned_matched"
+                    r_u["external_full_distribution_holdout"] = bool(ext_res_dp is not None)
+                    _, cu_cnts = np.unique(sub_u.cluster_ids, return_counts=True)
+                    r_u["cluster_counts_summary"] = {
+                        "n_clusters": int(cu_cnts.size),
+                        "max_cluster_size": int(cu_cnts.max()) if cu_cnts.size else 0,
+                    }
+                    r["unpruned_matched_control"] = {
+                        "D_tokens": int(r_u["D_tokens"]),
+                        "K_reuse": float(r_u["K_reuse"]),
+                        "K_reuse_se_3set": float(r_u.get("K_reuse_se_3set", 0.0)),
+                        "L_D": float(r_u["L_D"]),
+                        "L_D_cal": r_u.get("L_D_cal"),
+                        "L_F_cal": r_u.get("L_F_cal"),
+                        "K_global": r_u.get("K_global"),
+                        "K_cluster": r_u.get("K_cluster"),
+                    }
+                    runs_unpruned_matched.append(r_u)
+                    matched_by_cap[cap_i] = r_u
                 runs_dp.append(r)
 
             pruning_eval: list[dict[str, Any]] = []
@@ -557,14 +616,16 @@ def main(argv: list[str] | None = None) -> int:
                     "kappa_log_saturation": float(sfit["kappa_log_saturation"]),
                 }
                 for r in runs_dp:
-                    cap_k = str(int(r["n_cap"]))
+                    cap_i = int(r["n_cap"])
+                    cap_k = str(cap_i)
                     cap_counts_map = ((counts_doc.get("caps") or {}).get(cap_k) or {}).get("cluster_counts")
                     if cap_counts_map:
                         cnt_list = list(cap_counts_map.values())
                     else:
-                        sub_tmp = ClosedLoopCorpus.from_npz(dp_dir / f"train_pruned_ncap{int(r['n_cap'])}.npz")
+                        sub_tmp = ClosedLoopCorpus.from_npz(dp_dir / f"train_pruned_ncap{cap_i}.npz")
                         _, c_cnts = np.unique(sub_tmp.cluster_ids, return_counts=True)
                         cnt_list = c_cnts.tolist()
+                    r_um = matched_by_cap.get(cap_i)
                     ev_p = evaluate_distribution_pruning(
                         cnt_list,
                         float(r["D_tokens"]),
@@ -573,13 +634,17 @@ def main(argv: list[str] | None = None) -> int:
                         cluster_free_fit_params=cfit,
                         unpruned_d_tokens=float(u_doc["D_tokens"]) if u_doc is not None else None,
                         unpruned_k_reuse_bits=float(u_doc["K_reuse"]) if u_doc is not None else None,
+                        unpruned_matched_d_tokens=float(r_um["D_tokens"]) if r_um is not None else None,
+                        unpruned_matched_k_reuse_bits=float(r_um["K_reuse"]) if r_um is not None else None,
                     )
-                    ev_p["n_cap"] = int(r["n_cap"])
+                    ev_p["n_cap"] = cap_i
                     pruning_eval.append(ev_p)
             payload = {
                 "experiment": "demand_distribution_pruning",
                 **meta,
+                "external_full_distribution_holdout": bool(ext_res_dp is not None),
                 "runs": runs_dp,
+                "runs_unpruned_matched": runs_unpruned_matched,
                 "pruning_evaluation": pruning_eval,
             }
         elif m_sweep_list:
@@ -619,7 +684,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 r = _run_estimator(
                     sub,
-                    base_cfg,
+                    _sub_cfg(f"M{int(m_val)}"),
                     args.estimator,
                     dev,
                     reserved_corpus=res_c,
@@ -721,7 +786,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 r = _run_estimator(
                     sub,
-                    base_cfg,
+                    _sub_cfg(f"n{int(n_val)}"),
                     args.estimator,
                     dev,
                     reserved_corpus=res_c,
@@ -780,6 +845,11 @@ def main(argv: list[str] | None = None) -> int:
 
         if rank == 0:
             write_json_with_sha256(args.output_json, sanitize_json(payload))
+            for ck_p in created_ckpts:
+                if ck_p.exists():
+                    ck_p.unlink()
+        if is_dist:
+            dist.barrier()
     finally:
         if is_dist:
             dist.destroy_process_group()

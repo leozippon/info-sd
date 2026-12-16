@@ -211,6 +211,8 @@ def _evaluate_three_tier_metrics(
     l_t = float(ev_t["loss_bits_per_res"])
     l_h = float(ev_h["loss_bits_per_res"])
     l_h_cal = float(ev_h["L_cal"])
+    delta_cal_h = float(ev_h["delta_cal"])
+    tau_star_h = float(ev_h["tau_star"])
     l_f = float(ev_f["loss_bits_per_res"])
     l_f_cal = float(ev_f["L_cal"])
     delta_cal = float(ev_f["delta_cal"])
@@ -225,6 +227,9 @@ def _evaluate_three_tier_metrics(
         "L_H_cal": l_h_cal,
         "L_H_cal_per_set": list(ev_h["L_cal_per_set"]),
         "L_H_cal_se_3set": float(ev_h["L_cal_se_3set"]),
+        "tau_star_H": tau_star_h,
+        "delta_cal_H": delta_cal_h,
+        "delta_cal_H_per_set": list(ev_h["delta_cal_per_set"]),
         "L_F": l_f,
         "L_F_per_set": list(ev_f["loss_bits_per_res_per_set"]),
         "L_F_se_3set": float(ev_f["loss_bits_per_res_se_3set"]),
@@ -238,8 +243,11 @@ def _evaluate_three_tier_metrics(
         "delta_h_global": H_0 - l_f,
         "delta_h_global_cal": H_0 - l_f_cal,
         "delta_h_cluster": l_f_cal - l_h_cal,
+        "delta_h_cluster_cal": l_f_cal - l_h_cal,
         "delta_h_instance": max(0.0, l_h_cal - l_t),
+        "delta_h_instance_cal": max(0.0, l_h_cal - l_t),
         "delta_h_reuse": H_0 - l_h_cal,
+        "delta_h_reuse_cal": H_0 - l_h_cal,
     }
 
 
@@ -490,7 +498,7 @@ def run_alignment_experiment(
                     batch = prepare_closed_loop_batch(
                         toks, lens, objective, ca_coords=ca, coord_mask=cm, struct_3di=s3di, generator=gen
                     )
-                    w = micro_batch_loss_weight(batch, total_step_denom, world)
+                    w = micro_batch_loss_weight(batch, total_step_denom, world, lengths_np=train_corpus.lengths[c_idx])
                     with _ddp_sync_ctx(model, is_last):
                         with ac_ctx:
                             logits = model(

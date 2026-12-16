@@ -7,7 +7,7 @@ import json
 import math
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, Sequence
 
 import matplotlib
 matplotlib.use("Agg")
@@ -62,6 +62,67 @@ def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         w.writeheader()
         for r in rows:
             w.writerow(r)
+
+
+def fit_broken_stick_linear_plateau(
+    xs: Sequence[float] | np.ndarray,
+    ys: Sequence[float] | np.ndarray,
+    *,
+    n_grid: int = 200,
+) -> dict[str, float]:
+    """Fit non-decreasing broken-stick linear-plateau model y(x) = a + b * min(x, x_star) (b >= 0)."""
+    x = np.asarray(xs, dtype=np.float64)
+    y = np.asarray(ys, dtype=np.float64)
+    mask = np.isfinite(x) & np.isfinite(y)
+    x = x[mask]
+    y = y[mask]
+    if x.size < 3:
+        raise ValueError(f"fit_broken_stick_linear_plateau requires >= 3 finite points, got {x.size}")
+    order = np.argsort(x)
+    x = x[order]
+    y = y[order]
+    x_min, x_max = float(x[0]), float(x[-1])
+    if x_max <= x_min:
+        raise ValueError("fit_broken_stick_linear_plateau requires spread in xs")
+
+    # Candidate knots: dense interior grid union all unique observed x values
+    cands = np.unique(np.concatenate([np.linspace(x_min, x_max, max(16, int(n_grid))), x]))
+    y_mean = float(np.mean(y))
+    sst = float(np.sum((y - y_mean) ** 2))
+    best_sse = float("inf")
+    best_a = y_mean
+    best_b = 0.0
+    best_x_star = x_max
+
+    for x_k in cands:
+        z = np.minimum(x, float(x_k))
+        z_mean = float(np.mean(z))
+        dz = z - z_mean
+        szz = float(np.sum(dz * dz))
+        if szz > 1e-18:
+            b = max(0.0, float(np.sum(dz * (y - y_mean))) / szz)
+            a = y_mean - b * z_mean
+        else:
+            b = 0.0
+            a = y_mean
+        resid = y - (a + b * z)
+        sse = float(np.sum(resid * resid))
+        if sse < best_sse - 1e-15:
+            best_sse = sse
+            best_a = a
+            best_b = b
+            best_x_star = float(x_k)
+
+    r2 = 1.0 - (best_sse / sst) if sst > 1e-18 else 1.0
+    return {
+        "x_star": float(best_x_star),
+        "intercept": float(best_a),
+        "slope": float(best_b),
+        "plateau": float(best_a + best_b * best_x_star),
+        "r2": float(r2),
+        "sse": float(best_sse),
+        "n_points": int(x.size),
+    }
 
 
 def _find_e_crossing(epochs: np.ndarray, values: np.ndarray, threshold: float) -> float | None:
@@ -529,8 +590,19 @@ def summarize_and_plot(
             continue
         eps = np.array([c["epoch"] for c in ckpts], dtype=np.float64)
         dh_reuse = np.array([c["delta_h_reuse"] for c in ckpts], dtype=np.float64)
+        dh_glob_cal = np.array([float(c["delta_h_global_cal"]) for c in ckpts], dtype=np.float64)
         dh_inst = np.array([c["delta_h_instance"] for c in ckpts], dtype=np.float64)
-        e_gen = _find_e_crossing(eps, dh_reuse, 0.5 * float(np.max(dh_reuse)))
+        pos_ep = eps > 0.0
+        e_gen_fit_r2: float | None = None
+        if int(np.sum(pos_ep)) >= 3 and np.unique(eps[pos_ep]).size >= 3:
+            try:
+                eg_fit = fit_broken_stick_linear_plateau(np.log(eps[pos_ep]), dh_glob_cal[pos_ep])
+                e_gen: float | None = float(math.exp(eg_fit["x_star"])) if eg_fit["slope"] > 0.0 else None
+                e_gen_fit_r2 = float(eg_fit["r2"])
+            except ValueError:
+                e_gen = _find_e_crossing(eps, dh_glob_cal, 0.5 * float(np.max(dh_glob_cal)))
+        else:
+            e_gen = _find_e_crossing(eps, dh_glob_cal, 0.5 * float(np.max(dh_glob_cal)))
         e_mem = _find_e_crossing(eps, dh_inst, 0.05)
         w_win = (e_mem / e_gen) if (e_mem is not None and e_gen is not None and e_gen > 0) else None
         final = ckpts[-1]
@@ -597,6 +669,7 @@ def summarize_and_plot(
                 "final_delta_h_instance": float(final["delta_h_instance"]),
                 "final_delta_cal": float(final["delta_cal"]),
                 "E_gen": e_gen,
+                "E_gen_fit_r2": e_gen_fit_r2,
                 "E_mem": e_mem,
                 "W": w_win,
                 "converged_plateau": d.get("converged_plateau"),
@@ -604,6 +677,39 @@ def summarize_and_plot(
         )
     _write_csv(tables_dir / "alignment_dynamics_summary.csv", align_rows)
     summary["alignment_rows"] = align_rows
+
+    # Uniform broken-stick linear-plateau regression y(ln eta) = a + b * min(ln eta, ln eta*) per group
+    eta_star_fits: dict[str, dict[str, Any]] = {}
+    for g_name in sorted({str(r["group_name"]) for r in align_rows}):
+        sub_g = [r for r in align_rows if str(r["group_name"]) == g_name]
+        g_fit_entry: dict[str, Any] = {}
+        for eta_key, out_prefix in (("eta_c_inf", "c_inf"), ("eta_c_150", "c_150")):
+            pts = [
+                (float(r[eta_key]), float(r["peak_delta_h_reuse"]))
+                for r in sub_g
+                if r.get(eta_key) is not None and math.isfinite(float(r[eta_key])) and float(r[eta_key]) > 0.0
+            ]
+            if len(pts) >= 3 and len({p[0] for p in pts}) >= 3:
+                try:
+                    bs = fit_broken_stick_linear_plateau(
+                        [math.log(p[0]) for p in pts],
+                        [p[1] for p in pts],
+                    )
+                    g_fit_entry[out_prefix] = {
+                        "eta_star": float(math.exp(bs["x_star"])),
+                        "ln_eta_star": float(bs["x_star"]),
+                        "intercept": float(bs["intercept"]),
+                        "slope": float(bs["slope"]),
+                        "plateau": float(bs["plateau"]),
+                        "r2": float(bs["r2"]),
+                        "n_points": int(bs["n_points"]),
+                    }
+                except ValueError:
+                    pass
+        if g_fit_entry:
+            eta_star_fits[g_name] = g_fit_entry
+    if eta_star_fits:
+        summary["eta_star_fits"] = eta_star_fits
 
     if align_docs:
         fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.2))

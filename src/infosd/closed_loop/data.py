@@ -669,9 +669,17 @@ def expected_loss_tokens_for_lengths(lengths: np.ndarray | Sequence[int], object
     return float(arr.sum())
 
 
-def micro_batch_loss_weight(batch: ClosedLoopBatch, total_step_denom: float, world_size: int) -> float:
-    """Exact micro-batch multiplier so 1/world_size * sum_ranks sum_micro (loss * w) == full-step loss."""
-    if batch.objective == "mlm_15":
+def micro_batch_loss_weight(
+    batch: ClosedLoopBatch,
+    total_step_denom: float,
+    world_size: int,
+    *,
+    lengths_np: np.ndarray | Sequence[int] | None = None,
+) -> float:
+    """Exact micro-batch multiplier without GPU-CPU sync when lengths_np is provided."""
+    if lengths_np is not None:
+        num = expected_loss_tokens_for_lengths(lengths_np, batch.objective)
+    elif batch.objective == "mlm_15":
         num = float(batch.loss_mask.sum().item())
     else:
         num = float(batch.lengths.sum().item())
@@ -754,6 +762,95 @@ def golden_section_temperature_calibration(
     best_log_tau = 0.5 * (a + b)
     tau_star = math.exp(best_log_tau)
     l_cal = min(l_raw, _eval_tau(tau_star), H_0)
+    if l_cal >= l_raw:
+        tau_star = 1.0
+        l_cal = l_raw
+    delta_cal = max(0.0, l_raw - l_cal)
+    return {
+        "L_raw": float(l_raw),
+        "L_cal": float(l_cal),
+        "tau_star": float(tau_star),
+        "delta_cal": float(delta_cal),
+    }
+
+
+@torch.no_grad()
+def sharded_gpu_temperature_calibration(
+    logits_local: torch.Tensor,
+    targets_local: torch.Tensor,
+    weights_local: torch.Tensor | None = None,
+    *,
+    is_dist: bool | None = None,
+    device: torch.device | str | None = None,
+    log_tau_bounds: tuple[float, float] = (-6.0, 10.0),
+    chunk_size: int = 32_768,
+) -> dict[str, float]:
+    """Distributed 3-stage vectorized GPU temperature calibration without CPU all_gather or duplicate scans."""
+    eff_dist = (dist.is_available() and dist.is_initialized()) if is_dist is None else bool(is_dist)
+    dev = torch.device(device) if device is not None else logits_local.device
+    lg = logits_local.to(device=dev, dtype=torch.float32).reshape(-1, VOCAB_AA)
+    tgt = targets_local.to(device=dev, dtype=torch.long).reshape(-1)
+    n_loc = int(tgt.numel())
+    if weights_local is None:
+        wt = torch.ones((n_loc,), dtype=torch.float64, device=dev)
+    else:
+        wt = weights_local.to(device=dev, dtype=torch.float64).reshape(-1)
+
+    w_loc_sum = float(wt.sum().item()) if n_loc > 0 else 0.0
+    w_tot = _dist_all_reduce_sum_f64(w_loc_sum, dev) if eff_dist else w_loc_sum
+    if w_tot <= 0.0:
+        return {"L_raw": float("nan"), "L_cal": float("nan"), "tau_star": 1.0, "delta_cal": 0.0}
+
+    def _eval_grid(log_taus: torch.Tensor) -> torch.Tensor:
+        inv_ts = torch.exp(-log_taus.to(device=dev, dtype=torch.float32))  # [G]
+        n_g = int(inv_ts.numel())
+        acc = torch.zeros((n_g,), dtype=torch.float64, device=dev)
+        if n_loc > 0:
+            # Vectorized evaluation over chunks of tokens * G temperatures
+            t_chunk = max(256, min(int(chunk_size), 524_288 // max(1, n_g)))
+            for s in range(0, n_loc, t_chunk):
+                e = min(n_loc, s + t_chunk)
+                lg_c = lg[s:e]  # [M, V]
+                tg_c = tgt[s:e]  # [M]
+                wt_c = wt[s:e]  # [M]
+                true_lg = lg_c.gather(1, tg_c.unsqueeze(1)).squeeze(1)  # [M]
+                scaled = lg_c.unsqueeze(1) * inv_ts[None, :, None]  # [M, G, V]
+                lse = torch.logsumexp(scaled, dim=-1)  # [M, G]
+                ce = (lse - true_lg.unsqueeze(1) * inv_ts[None, :]).double()  # [M, G]
+                acc += (ce * wt_c.unsqueeze(1)).sum(dim=0)
+        if eff_dist:
+            dist.all_reduce(acc, op=dist.ReduceOp.SUM)
+        return acc / (w_tot * LN2)
+
+    # Stage 1: coarse 65-point sweep over [-6.0, 10.0] + exact tau=1.0 (log_tau=0.0)
+    lo, hi = float(log_tau_bounds[0]), float(log_tau_bounds[1])
+    grid1 = torch.linspace(lo, hi, 65, device=dev, dtype=torch.float64)
+    grid1_ext = torch.cat([grid1, torch.zeros(1, device=dev, dtype=torch.float64)], dim=0)
+    vals1_ext = _eval_grid(grid1_ext)
+    vals1 = vals1_ext[:-1]
+    l_raw = float(vals1_ext[-1].item())
+    best_i1 = int(torch.argmin(vals1).item())
+    step1 = (hi - lo) / 64.0
+    lo2 = max(lo, float(grid1[best_i1].item()) - 1.5 * step1)
+    hi2 = min(hi, float(grid1[best_i1].item()) + 1.5 * step1)
+
+    # Stage 2: medium 65-point sweep around Stage-1 minimum
+    grid2 = torch.linspace(lo2, hi2, 65, device=dev, dtype=torch.float64)
+    vals2 = _eval_grid(grid2)
+    best_i2 = int(torch.argmin(vals2).item())
+    step2 = (hi2 - lo2) / 64.0
+    lo3 = max(lo2, float(grid2[best_i2].item()) - 1.5 * step2)
+    hi3 = min(hi2, float(grid2[best_i2].item()) + 1.5 * step2)
+
+    # Stage 3: fine 33-point sweep (step < 0.001 in log_tau -> < 1e-6 bits/res error)
+    grid3 = torch.linspace(lo3, hi3, 33, device=dev, dtype=torch.float64)
+    vals3 = _eval_grid(grid3)
+    best_i3 = int(torch.argmin(vals3).item())
+    best_log_tau = float(grid3[best_i3].item())
+    best_val = float(vals3[best_i3].item())
+
+    tau_star = math.exp(best_log_tau)
+    l_cal = min(l_raw, best_val, H_0)
     if l_cal >= l_raw:
         tau_star = 1.0
         l_cal = l_raw
@@ -890,11 +987,12 @@ def evaluate_corpus_nll(
 
                 if eval_temperature_calibration and collected_cal < local_cal_cap:
                     m_flat = batch.loss_mask.reshape(-1)
-                    take = min(int(m_flat.sum().item()), local_cal_cap - collected_cal)
+                    lg_sel = lg_f.reshape(-1, VOCAB_AA)[m_flat]
+                    take = min(int(lg_sel.shape[0]), local_cal_cap - collected_cal)
                     if take > 0:
-                        cal_logits.append(lg_f.reshape(-1, VOCAB_AA)[m_flat][:take].cpu())
-                        cal_targets.append(batch.targets.reshape(-1)[m_flat][:take].cpu())
-                        cal_weights.append(torch.ones(take, dtype=torch.float32))
+                        cal_logits.append(lg_sel[:take].detach())
+                        cal_targets.append(batch.targets.reshape(-1)[m_flat][:take].detach())
+                        cal_weights.append(torch.ones(take, dtype=torch.float32, device=device))
                         collected_cal += take
 
             elif eval_mode == "7pass":
@@ -928,11 +1026,12 @@ def evaluate_corpus_nll(
                     seq_cnt_sum += l_mask.double().sum(dim=-1)
                     if eval_temperature_calibration and collected_cal < local_cal_cap:
                         m_flat = l_mask.reshape(-1)
-                        take = min(int(m_flat.sum().item()), local_cal_cap - collected_cal)
+                        lg_sel = lg_f.reshape(-1, VOCAB_AA)[m_flat]
+                        take = min(int(lg_sel.shape[0]), local_cal_cap - collected_cal)
                         if take > 0:
-                            cal_logits.append(lg_f.reshape(-1, VOCAB_AA)[m_flat][:take].cpu())
-                            cal_targets.append(toks.reshape(-1)[m_flat][:take].cpu())
-                            cal_weights.append(torch.ones(take, dtype=torch.float32))
+                            cal_logits.append(lg_sel[:take].detach())
+                            cal_targets.append(toks.reshape(-1)[m_flat][:take].detach())
+                            cal_weights.append(torch.ones(take, dtype=torch.float32, device=device))
                             collected_cal += take
 
                 per_seq_bits[idx_arr] = (seq_bits_sum / seq_cnt_sum.clamp(min=1.0)).cpu().numpy()
@@ -977,12 +1076,13 @@ def evaluate_corpus_nll(
 
                     if eval_temperature_calibration and collected_cal < local_cal_cap:
                         m_flat = l_mask.reshape(-1)
-                        take = min(int(m_flat.sum().item()), local_cal_cap - collected_cal)
+                        lg_sel = lg_f.reshape(-1, VOCAB_AA)[m_flat]
+                        take = min(int(lg_sel.shape[0]), local_cal_cap - collected_cal)
                         if take > 0:
                             pos_w = (valid_tok.float().sum(dim=-1) / k_eff.float()).unsqueeze(1).expand_as(l_mask)
-                            cal_logits.append(lg_f.reshape(-1, VOCAB_AA)[m_flat][:take].cpu())
-                            cal_targets.append(toks.reshape(-1)[m_flat][:take].cpu())
-                            cal_weights.append(pos_w.reshape(-1)[m_flat][:take].cpu())
+                            cal_logits.append(lg_sel[:take].detach())
+                            cal_targets.append(toks.reshape(-1)[m_flat][:take].detach())
+                            cal_weights.append(pos_w.reshape(-1)[m_flat][:take].detach())
                             collected_cal += take
 
                 seq_mean_b = seq_bits_accum / float(n_draws)
@@ -1013,40 +1113,28 @@ def evaluate_corpus_nll(
         res["per_sequence_bits_per_res"] = per_seq_bits
 
     if eval_temperature_calibration:
-        lg_local = torch.cat(cal_logits, dim=0) if cal_logits else torch.empty((0, VOCAB_AA), dtype=torch.float32)
-        tg_local = torch.cat(cal_targets, dim=0) if cal_targets else torch.empty((0,), dtype=torch.long)
-        wt_local = torch.cat(cal_weights, dim=0) if cal_weights else torch.empty((0,), dtype=torch.float32)
-
-        if is_dist:
-            n_loc = int(tg_local.numel())
-            n_t = torch.tensor([n_loc], dtype=torch.int64, device=device)
-            n_list = [torch.zeros(1, dtype=torch.int64, device=device) for _ in range(world)]
-            dist.all_gather(n_list, n_t)
-            counts = [int(x.item()) for x in n_list]
-            max_n = max(counts)
-            if max_n > 0:
-                lg_pad = torch.zeros((max_n, VOCAB_AA), dtype=torch.float32, device=device)
-                tg_pad = torch.zeros((max_n,), dtype=torch.int64, device=device)
-                wt_pad = torch.zeros((max_n,), dtype=torch.float32, device=device)
-                if n_loc > 0:
-                    lg_pad[:n_loc] = lg_local.to(device=device, dtype=torch.float32)
-                    tg_pad[:n_loc] = tg_local.to(device=device)
-                    wt_pad[:n_loc] = wt_local.to(device=device)
-                lg_g = [torch.empty_like(lg_pad) for _ in range(world)]
-                tg_g = [torch.empty_like(tg_pad) for _ in range(world)]
-                wt_g = [torch.empty_like(wt_pad) for _ in range(world)]
-                dist.all_gather(lg_g, lg_pad)
-                dist.all_gather(tg_g, tg_pad)
-                dist.all_gather(wt_g, wt_pad)
-                lg_all = torch.cat([lg_g[r][: counts[r]].float().cpu() for r in range(world) if counts[r] > 0], dim=0)
-                tg_all = torch.cat([tg_g[r][: counts[r]].cpu() for r in range(world) if counts[r] > 0], dim=0)
-                wt_all = torch.cat([wt_g[r][: counts[r]].cpu() for r in range(world) if counts[r] > 0], dim=0)
-            else:
-                lg_all, tg_all, wt_all = lg_local, tg_local, wt_local
-        else:
-            lg_all, tg_all, wt_all = lg_local, tg_local, wt_local
-
-        cal = golden_section_temperature_calibration(lg_all, tg_all, wt_all)
+        lg_local = (
+            torch.cat(cal_logits, dim=0)
+            if cal_logits
+            else torch.empty((0, VOCAB_AA), dtype=torch.float32, device=device)
+        )
+        tg_local = (
+            torch.cat(cal_targets, dim=0)
+            if cal_targets
+            else torch.empty((0,), dtype=torch.long, device=device)
+        )
+        wt_local = (
+            torch.cat(cal_weights, dim=0)
+            if cal_weights
+            else torch.empty((0,), dtype=torch.float32, device=device)
+        )
+        cal = sharded_gpu_temperature_calibration(
+            lg_local,
+            tg_local,
+            wt_local,
+            is_dist=is_dist,
+            device=device,
+        )
         res["L_cal"] = max(0.0, float(mean_bpr) - float(cal["delta_cal"]))
         res["tau_star"] = float(cal["tau_star"])
         res["delta_cal"] = float(cal["delta_cal"])
