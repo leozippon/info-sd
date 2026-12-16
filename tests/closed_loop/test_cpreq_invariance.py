@@ -343,11 +343,12 @@ def test_build_cpreq_invariance_suite_zero_leakage_jsd_and_nested_tiers(tmp_path
         seq_ids=np.asarray(sid_p, dtype=str),
     )
 
-    # Toy train_m1024_16m.npz covering 6 of the curated families (disjoint sequences from mother pool!)
-    m1024_fams = fams[:6]
+    # Toy train_m1024_16m.npz covering 6 mother-pool families + 2 Pfam families with ZERO external candidates (must be carved cleanly!)
+    m1024_fams = fams[:6] + ["PF:PF09901", "PF:PF09902"]
     mt, mz, mc, mm, mcid, msid = [], [], [], [], [], []
     for fi in range(len(m1024_fams)):
-        for j in range(6):
+        n_f = 18 if fi == 0 else 8
+        for j in range(n_f):
             t, z, c, m = _mk()
             mt.append(t); mz.append(z); mc.append(c); mm.append(m)
             mcid.append(fi); msid.append(f"m1024_{fi}_{j}")
@@ -367,7 +368,7 @@ def test_build_cpreq_invariance_suite_zero_leakage_jsd_and_nested_tiers(tmp_path
             "--output-dir", str(out_dir),
             "--uniform-tiers", "1200", "3600", "7200",
             "--uniform-holdout-seqs", "12",
-            "--m1024-holdout-seqs", "12",
+            "--m1024-holdout-seqs", "16",
             "--pruned-ncap", "8",
             "--pruned-target-tokens", "3600",
             "--pruned-holdout-seqs", "12",
@@ -394,10 +395,35 @@ def test_build_cpreq_invariance_suite_zero_leakage_jsd_and_nested_tiers(tmp_path
     for i in range(u_big.n_sequences):
         assert max_shared_kmers_against_index(u_big.get_tokens(i), uh_idx, k=5) < 5
 
-    # Verify natural_m1024 covers 6/6 clusters with low JSD & zero F/train overlap
-    assert man["natural_m1024"]["holdout_covered_clusters"] == 6
+    # Verify natural_m1024 covers 8/8 (100%) clusters including the 2 carved clusters, emits train_m1024_16m_clean.npz, and keeps TV/JSD tiny!
+    assert (suite / "natural_m1024" / "train_m1024_16m_clean.npz").is_file()
+    assert man["natural_m1024"]["holdout_covered_clusters"] == 8
     assert man["natural_m1024"]["holdout_cluster_coverage_ratio"] == pytest.approx(1.0)
+    assert man["natural_m1024"]["n_carved_clusters"] == 2
+    assert man["natural_m1024"]["train_vs_holdout_tv"] < 0.10
     assert man["natural_m1024"]["train_vs_holdout_jsd_bits"] < 0.05
+    for s_id in range(3):
+        mh = ClosedLoopCorpus.from_npz(suite / "natural_m1024" / f"holdout_H_m1024_set{s_id}.npz")
+        assert np.unique(mh.cluster_ids).size == 8
+
+    # Verify --only-m1024 fast rebuild updates natural_m1024 in place without touching natural_uniform
+    u_mtime_before = (suite / "natural_uniform" / "train_uniform_D1200.npz").stat().st_mtime_ns
+    ns_only = bp.parse_args(
+        [
+            "build-cpreq-invariance-suite",
+            "--only-m1024",
+            "--holdouts-dir", str(h_dir),
+            "--extra-curated-npz", str(pool_dir / "mother_*.npz"),
+            "--output-dir", str(out_dir),
+            "--m1024-holdout-seqs", "16",
+            "--seed", "42",
+        ]
+    )
+    ns_only.func(ns_only)
+    assert (suite / "natural_uniform" / "train_uniform_D1200.npz").stat().st_mtime_ns == u_mtime_before
+    man2 = json.loads((suite / "dataset_manifest.json").read_text(encoding="utf-8"))
+    assert man2["natural_m1024"]["holdout_covered_clusters"] == 8
+    assert "natural_uniform" in man2
 
     # Verify natural_pruned_ncap8 enforces max_cluster_size <= 8 and emits 3 holdout sets
     assert man["natural_pruned_ncap8"]["max_cluster_size"] <= 8
