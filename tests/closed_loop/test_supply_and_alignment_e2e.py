@@ -20,13 +20,15 @@ from src.infosd.closed_loop.alignment import (
     compute_theoretical_p_star,
     run_alignment_experiment,
 )
-from src.infosd.closed_loop.backbone import VOCAB_AA, resolve_calibrated_lrs
+from src.infosd.closed_loop.backbone import H_0, VOCAB_AA, resolve_calibrated_lrs
 from src.infosd.closed_loop.data import AA20, ClosedLoopCorpus
 from src.infosd.closed_loop.probes import evaluate_mutation_ranking_probes
 from src.infosd.closed_loop.supply import (
     SupplyCalibrationConfig,
     default_max_epochs_for_objective,
     default_peak_lr_for_d_model,
+    evaluate_supply_receipt,
+    require_comparable_supply_ladder,
     run_supply_calibration,
 )
 
@@ -79,13 +81,37 @@ def test_supply_calibration_mini_e2e(objective: str) -> None:
     assert len(res["trajectory"]) >= 2
 
 
+def _converged_supply_status(c_inf: float = 1.0) -> dict:
+    """Verified-supply stamp from a synthetic plateaued, high-headroom receipt (see test_supply_capacity_gates)."""
+    doc = {
+        "experiment": "supply_capacity_calibration",
+        "objective": "mlm_15",
+        "n_layers": 1,
+        "P": 1000,
+        "P_core": 1000,
+        "D": 10_000,
+        "H_0": 10.0 * c_inf,
+        "c_inf": c_inf,
+        "peak_lr": 3.0e-3,
+        "lr_scaling_mode": "smooth_width",
+        "trajectory": [{"epoch": 50, "c": c_inf}, {"epoch": 100, "c": c_inf}],
+    }
+    return require_comparable_supply_ladder(
+        [evaluate_supply_receipt(doc, source="supply_synthetic.json")], ladder="supply_c_test"
+    )
+
+
 def test_alignment_dynamics_and_analysis_e2e(tmp_path: Path) -> None:
     """Verify P*, 3-set alignment, 3Di vs SE3 full-time modes, integer probes, and semantic figures."""
     p_star = compute_theoretical_p_star(
-        k_reuse_bits=300_000.0, c_inf_bits_per_param=1.0, p_model=15_000.0
+        k_reuse_bits=300_000.0,
+        c_inf_bits_per_param=1.0,
+        supply_status=_converged_supply_status(1.0),
+        p_model=15_000.0,
     )
     assert p_star["P_star"] == pytest.approx(300_000.0)
     assert p_star["eta"] == pytest.approx(0.05)
+    assert p_star["c_inf_provisional"] is False
 
     train_c = _make_toy_3d_corpus(8, 4, seq_len=36, seed=1)
     hom_sets = [_make_toy_3d_corpus(8, 2, seq_len=36, seed=10 + i) for i in range(3)]
@@ -233,6 +259,9 @@ def test_calibrate_lr_grid_and_consumption(tmp_path: Path) -> None:
         precision="fp32",
         device="cpu",
         output_json=tbl_path,
+        # A 4-step sweep picks a noise-dominated multiplier per depth; the monotonicity rule itself
+        # is covered deterministically in test_supply_capacity_gates.
+        allow_non_monotone_lr_mult=True,
     )
     assert tbl_path.is_file()
     assert Path(str(tbl_path) + ".sha256").is_file()
@@ -260,6 +289,21 @@ def test_calibrate_lr_grid_and_consumption(tmp_path: Path) -> None:
     )
     assert sup_res["peak_lr"] == pytest.approx(picked["adamw_lr"])
     assert sup_res["muon_lr"] == pytest.approx(picked["muon_lr"])
+
+
+def test_lr_calibration_refuses_grid_without_a_stable_trial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "scripts.closed_loop.calibrate_lr_grid.evaluate_corpus_nll",
+        lambda *args, **kwargs: {"loss_bits_per_res": H_0, "delta_cal": 0.06},
+    )
+    output = tmp_path / "calibrated_lr_table.json"
+    corpus = _make_toy_3d_corpus(2, 2)
+    with pytest.raises(RuntimeError, match="No stable LR trial"):
+        calibrate_lr_grid(
+            layers=(1,), objectives=("ar",), train_corpus=corpus, val_corpus=corpus,
+            lr_mults=(1.0,), n_steps=1, precision="fp32", device="cpu", output_json=output,
+        )
+    assert not list(tmp_path.iterdir())
 
 
 def test_supply_defaults_and_milestone_mutation_probes() -> None:
@@ -323,7 +367,8 @@ def _ddp_uneven_worker(rank: int, world: int, port: int) -> None:
     import datetime
     import os
     import torch.distributed as dist
-    from src.infosd.closed_loop.prequential import PrequentialConfig, run_disjoint_mask_7pass
+    from src.infosd.closed_loop.backbone import ProportionalConfig, ProportionalTransformer
+    from src.infosd.closed_loop.data import evaluate_holdout_sets_nll
 
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
@@ -345,29 +390,18 @@ def _ddp_uneven_worker(rank: int, world: int, port: int) -> None:
         rng = np.random.Generator(np.random.PCG64(7))
         seqs = rng.integers(0, 20, size=(14, 32), dtype=np.uint8)
         corp = ClosedLoopCorpus.from_sequences(list(seqs), cluster_ids=[f"c_{i % 3}" for i in range(14)])
-        res_sets = [ClosedLoopCorpus.from_sequences(list(seqs[:3]), cluster_ids=["c_0", "c_1", "c_2"]) for _ in range(3)]
-        preq = run_disjoint_mask_7pass(
-            corp,
-            PrequentialConfig(
-                n_layers=1,
-                precision="fp32",
-                eval_batch_size=2,
-                n_chunks=2,
-                chunk_min_steps=2,
-                chunk_max_steps=3,
-                final_replay_max_steps=3,
-                n_bootstrap=4,
-            ),
-            reserved_corpus=res_sets,
-            device="cpu",
+        model = ProportionalTransformer(ProportionalConfig(n_layers=1, objective="mlm_15"))
+        evaluation = evaluate_holdout_sets_nll(
+            model, [corp], objective="mlm_15", eval_mode="7pass", batch_size=2,
+            precision="fp32", eval_temperature_calibration=True,
         )
-        assert preq["K_reuse"] >= 0.0
+        assert math.isfinite(evaluation["L_cal"])
     finally:
         dist.destroy_process_group()
 
 
 def test_ddp_uneven_eval_batches_no_deadlock() -> None:
-    """Verify multi-rank DDP supply and prequential evaluation never deadlocks on uneven batch counts."""
+    """Verify multi-rank DDP supply and 7-pass evaluation never deadlocks on uneven batch counts."""
     import socket
     import torch.multiprocessing as mp
 
@@ -527,6 +561,11 @@ def test_broken_stick_e_gen_eta_star_and_calibrated_alignment_fields(tmp_path: P
     assert fit["slope"] == pytest.approx(0.5, abs=0.02)
     assert fit["plateau"] == pytest.approx(0.95, abs=0.02)
     assert fit["r2"] > 0.999
+    assert fit["at_bound"] is False
+    for ys_at_bound in (xs, np.zeros_like(xs), -xs):
+        refused = fit_broken_stick_linear_plateau(xs, ys_at_bound)
+        assert refused["at_bound"] is True
+        assert refused["x_star"] is None
 
     # Verify summarize_and_plot emits broken-stick E_gen and eta_star_fits per group
     align_dir = tmp_path / "align"
@@ -541,7 +580,9 @@ def test_broken_stick_e_gen_eta_star_and_calibrated_alignment_fields(tmp_path: P
             ckpts.append(
                 {
                     "epoch": ep,
-                    "delta_h_reuse": peak_dh * (0.0 if ep == 0.0 else min(1.0, ep / 4.0)),
+                    "delta_h_reuse": -1.0,
+                    "delta_h_reuse_cal": peak_dh * (0.0 if ep == 0.0 else min(1.0, ep / 4.0)),
+                    "L_H_cal": H_0 - peak_dh * (0.0 if ep == 0.0 else min(1.0, ep / 4.0)),
                     "delta_h_global_cal": dh_g,
                     "delta_h_cluster": 0.1,
                     "delta_h_instance": 0.0 if ep < 16.0 else 0.12,
@@ -582,6 +623,7 @@ def test_broken_stick_e_gen_eta_star_and_calibrated_alignment_fields(tmp_path: P
     assert summary["eta_star_fits"]["m64_mlm15"]["c_inf"]["eta_star"] == pytest.approx(1.0, rel=0.15)
     assert summary["alignment_rows"][0]["E_gen"] == pytest.approx(4.0, rel=0.20)
     assert summary["alignment_rows"][0]["E_gen_fit_r2"] > 0.99
+    assert summary["alignment_rows"][0]["peak_delta_h_reuse"] > 0.0
 
     # Verify _evaluate_three_tier_metrics emits calibrated H fields
     train_c = _make_toy_3d_corpus(4, 3, seq_len=24, seed=7)

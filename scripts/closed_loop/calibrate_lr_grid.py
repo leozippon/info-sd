@@ -16,13 +16,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.infosd.core.io import write_json_with_sha256
-from src.infosd.core.optimizers import set_optimizer_lr
+from src.infosd.core.optimizers import build_infosd_optimizer, set_optimizer_lr
 from src.infosd.closed_loop.backbone import (
     H_0,
     VOCAB_AA,
     ProportionalConfig,
     ProportionalTransformer,
     canonicalize_objective,
+    check_ladder_lr_comparability,
     compute_width_scaled_lr,
 )
 from src.infosd.closed_loop.data import (
@@ -35,7 +36,8 @@ from src.infosd.closed_loop.data import (
     prepare_closed_loop_batch,
     sanitize_json,
 )
-from src.infosd.closed_loop.prequential import DELTA_CAL_GUARDRAIL, build_closed_loop_optimizer
+
+DELTA_CAL_GUARDRAIL = 0.05
 
 
 def _make_synthetic_calibration_corpora(
@@ -95,7 +97,7 @@ def calibrate_lr_single(
         m_cfg = ProportionalConfig(n_layers=int(n_layers), objective=canon, use_se3=False)
         torch.manual_seed(int(seed))
         model = ProportionalTransformer(m_cfg).to(device=dev)
-        opt = build_closed_loop_optimizer(
+        opt = build_infosd_optimizer(
             model,
             optimizer_name=optimizer_name,
             peak_lr=adamw_lr,
@@ -126,9 +128,6 @@ def calibrate_lr_single(
             cursor += 1
             lr_scale = min(1.0, float(step) / float(warmup))
             set_optimizer_lr(opt, adamw_lr * lr_scale, peak_lr=adamw_lr)
-            for g in opt.param_groups:
-                if g.get("use_muon", False):
-                    g["lr"] = muon_lr * lr_scale
 
             opt.zero_grad(set_to_none=True)
             total_step_toks = float(train_corpus.lengths[step_idx].sum())
@@ -174,7 +173,10 @@ def calibrate_lr_single(
             )
             l_val = float(ev["loss_bits_per_res"])
             d_cal = float(ev["delta_cal"])
-            stable = bool(math.isfinite(l_val) and l_val <= H_0 + 0.1 and d_cal <= float(delta_cal_limit))
+            stable = (
+                math.isfinite(l_val) and l_val <= H_0 + 0.1
+                and math.isfinite(d_cal) and d_cal <= float(delta_cal_limit)
+            )
             trial = {
                 "lr_mult": mult,
                 "adamw_lr": adamw_lr,
@@ -189,25 +191,19 @@ def calibrate_lr_single(
             best_trial = trial
 
     if best_trial is None:
-        # Fall back to finite trial nearest lr_mult=1.0
-        finite_trials = [t for t in trials if math.isfinite(float(t["final_loss_bpr"]))]
-        if finite_trials:
-            best_trial = min(finite_trials, key=lambda t: float(t["final_loss_bpr"]))
-        else:
-            adamw_lr, muon_lr = compute_width_scaled_lr(d_model, canon, lr_mult=1.0)
-            best_trial = {
-                "lr_mult": 1.0,
-                "adamw_lr": adamw_lr,
-                "muon_lr": muon_lr,
-                "final_loss_bpr": float("nan"),
-                "delta_cal": float("nan"),
-                "stable": False,
-            }
+        raise RuntimeError(
+            f"No stable LR trial for {canon} at L={n_layers} "
+            f"(required L <= H_0 + 0.1 and delta_cal <= {delta_cal_limit})"
+        )
 
     return {
         "n_layers": int(n_layers),
         "d_model": d_model,
         "objective": canon,
+        # Every row of this table is a rung of the LR ladder that later runs resolve against, so it
+        # records the same provenance a receipt does (see check_ladder_lr_comparability).
+        "lr_scaling_mode": "table",
+        "lr_mult_vs_width_law": float(best_trial["lr_mult"]),
         **best_trial,
         "trials": trials,
     }
@@ -230,8 +226,17 @@ def calibrate_lr_grid(
     seed: int = 20261213,
     device: torch.device | str = "cuda:0",
     output_json: Path | None = None,
+    allow_non_monotone_lr_mult: bool = False,
 ) -> dict[str, Any]:
-    """Calibrate LR multipliers over anchor layers and objectives, writing calibrated_lr_table.json."""
+    """Calibrate LR multipliers over anchor layers and objectives, writing calibrated_lr_table.json.
+
+    Each (objective, depth) multiplier is picked independently from a short-horizon sweep, so noise
+    alone can make the picked sequence rise with depth. A rising multiplier is a second,
+    undocumented depth dependence of the learning rate on top of the width law, and it makes every
+    ladder resolved against this table incomparable, so the table is refused rather than written.
+    allow_non_monotone_lr_mult writes it anyway for diagnosis and stamps lr_mult_rule
+    'unconstrained'; a ladder assembled from such rows is still refused downstream.
+    """
     if train_corpus is None or val_corpus is None:
         train_corpus, val_corpus = _make_synthetic_calibration_corpora(seed=seed)
 
@@ -276,6 +281,26 @@ def calibrate_lr_grid(
     for canon, l_int, res in all_results:
         entries[canon][str(l_int)] = res
 
+    violations: list[str] = []
+    for canon, rows in entries.items():
+        if not rows:
+            continue
+        try:
+            check_ladder_lr_comparability(
+                [{"source": f"{canon}:L{k}", **v} for k, v in rows.items()],
+                ladder=f"calibrated_lr_table:{canon}",
+                allow_monotone_multiplier=True,
+            )
+        except ValueError as exc:
+            violations.append(str(exc))
+    if violations and not allow_non_monotone_lr_mult:
+        raise ValueError(
+            "Refusing to write a calibrated LR table whose multipliers are not monotone in depth:\n  "
+            + "\n  ".join(violations)
+            + "\n  Widen --lr-mults or lengthen --n-steps so the pick is not noise-dominated, or pass "
+            "--allow-non-monotone-lr-mult to record the raw grid for diagnosis only."
+        )
+
     table = sanitize_json({
         "schema": "infosd_calibrated_lr_table",
         "optimizer": str(optimizer_name),
@@ -284,6 +309,8 @@ def calibrate_lr_grid(
         "n_steps": int(n_steps),
         "lr_mults": [float(m) for m in lr_mults],
         "anchor_layers": [int(l) for l in layers],
+        "lr_mult_rule": "unconstrained" if violations else "monotone_non_increasing",
+        "lr_mult_violations": violations,
         "entries": entries,
     })
     if output_json is not None and rank == 0:
@@ -304,6 +331,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--optimizer", choices=["muon", "adamw"], default="muon")
     parser.add_argument("--precision", choices=["bf16", "fp32"], default="bf16")
     parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument(
+        "--allow-non-monotone-lr-mult",
+        action="store_true",
+        help="Write the raw grid even when the picked multipliers rise with depth (diagnosis only).",
+    )
     parser.add_argument("--seed", type=int, default=20261213)
     parser.add_argument(
         "--output-json",
@@ -331,6 +363,7 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             device=dev,
             output_json=args.output_json,
+            allow_non_monotone_lr_mult=bool(args.allow_non_monotone_lr_mult),
         )
     finally:
         if is_dist:

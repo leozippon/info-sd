@@ -23,7 +23,8 @@ from src.infosd.distributed_eval import (
     run_multi_gpu_job_queue,
     stripe_canonical_batches,
 )
-from src.infosd.supply_demand.evaluation import compute_temperature_calibrated_bits
+from src.infosd.supply_demand.evaluation import compute_temperature_calibrated_bits, evaluate_three_tier_bits
+from src.infosd.supply_demand.objectives import PackedSequenceStore
 
 
 def _free_port() -> int:
@@ -152,6 +153,48 @@ def test_distributed_temperature_calibration_and_collectives_exact_equivalence(t
     assert res["bcast"] == {"leader": 77}
     assert res["red"] == [10.0, 2.0]
     assert [kv[0] for kv in res["gathered"]] == sorted(kv[0] for kv in res["gathered"])
+
+
+def test_three_tier_native_decomposition_uses_both_calibrated_splits() -> None:
+    class ConstantLogits(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.logits = torch.nn.Parameter(torch.tensor([8.0] + [0.0] * 19))
+
+        def forward(self, tokens, attention_mask, *, right_padded):
+            return self.logits.expand(*tokens.shape, -1)
+
+    def packed(tokens: list[int]) -> PackedSequenceStore:
+        return PackedSequenceStore(
+            np.asarray(tokens, dtype=np.uint8),
+            np.array([0, len(tokens)], dtype=np.int64),
+            np.array([len(tokens)], dtype=np.int32),
+        )
+
+    model = ConstantLogits()
+    stores = {
+        "train_sub_store": packed([1] * 10),
+        "unseen_homolog_store": packed([0] * 6 + [1] * 4),
+        "unseen_fold_store": packed([0] * 2 + [1] * 8),
+    }
+    result = evaluate_three_tier_bits(model, **stores, objective="ar", precision="fp32")
+    native = result["native"]
+    for split, tier in (("unseen_homolog", "H"), ("unseen_fold", "F")):
+        cal = result["splits_native"][split]["temperature_calibration"]
+        assert native[f"L_{tier}_cal"] == cal["calibrated_bits_per_tok"] < native[f"L_{tier}"]
+        assert native[f"tau_star_{tier}"] == cal["optimal_temperature"]
+        assert native[f"delta_cal_{tier}"] == cal["Delta_cal"] > 0.0
+    assert native["delta_h_global"] == pytest.approx(native["H_0"] - native["L_F_cal"])
+    assert native["delta_h_cluster"] == pytest.approx(native["L_F_cal"] - native["L_H_cal"])
+    assert native["delta_h_reuse"] == pytest.approx(native["H_0"] - native["L_H_cal"])
+    assert native["L_H_cal"] < native["L_T"]
+    assert native["delta_h_instance"] == 0.0
+
+    uncalibrated = evaluate_three_tier_bits(
+        model, **stores, objective="ar", precision="fp32", eval_temperature_calibration=False,
+    )["native"]
+    assert uncalibrated["delta_h_reuse"] is None
+    assert "L_H_cal" not in uncalibrated and "L_F_cal" not in uncalibrated
 
 
 def test_multi_gpu_job_queue_work_stealing_and_fail_fast(tmp_path: Path) -> None:

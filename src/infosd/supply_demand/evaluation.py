@@ -93,7 +93,7 @@ def compute_temperature_calibrated_bits(
     log_tau_bounds: tuple[float, float] = (-4.0, 6.0),
     n_iter: int = 32,
     chunk_size: int = 262_144,
-) -> dict[str, float]:
+) -> dict[str, float | bool | tuple[float, float]]:
     """Compute raw vs scalar-temperature-calibrated cross-entropy min_{T>0} H(theta, T) in bits/tok.
 
     Implements Eq. (3b):
@@ -772,7 +772,9 @@ def evaluate_three_tier_bits(
             n_draws=n_draws,
             eval_seed=eval_seed + idx * 101,
             mask_rate=mask_rate,
-            eval_temperature_calibration=(eval_temperature_calibration and name == "unseen_fold"),
+            eval_temperature_calibration=(
+                eval_temperature_calibration and name in ("unseen_homolog", "unseen_fold")
+            ),
             rank=rank,
             world_size=world_size,
         )
@@ -800,16 +802,53 @@ def evaluate_three_tier_bits(
                 world_size=world_size,
             )
 
-    native_eq4 = compute_three_tier_decomposition(
-        h_train=native_res["train"]["bits_per_res"],
-        h_unseen_homolog=native_res["unseen_homolog"]["bits_per_res"],
-        h_unseen_fold=native_res["unseen_fold"]["bits_per_res"],
+    l_t = float(native_res["train"]["bits_per_res"])
+    calibration_fields: dict[str, float] = {}
+    calibrated_reductions: dict[str, float | None] = dict.fromkeys(
+        ("delta_h_global", "delta_h_cluster", "delta_h_reuse", "delta_h_instance", "conservation_error")
     )
     temp_cal = native_res["unseen_fold"].get("temperature_calibration")
-    if isinstance(temp_cal, Mapping):
-        native_eq4["H_unseen_fold_cal"] = float(temp_cal["calibrated_bits_per_tok"])
-        native_eq4["Delta_cal"] = float(temp_cal["Delta_cal"])
-        native_eq4["optimal_temperature_unseen_fold"] = float(temp_cal["optimal_temperature"])
+    if eval_temperature_calibration:
+        for split, tier in (("unseen_homolog", "H"), ("unseen_fold", "F")):
+            cal = native_res[split].get("temperature_calibration")
+            if cal is None:
+                raise ValueError(f"Temperature calibration produced no result for {split}")
+            calibrated_loss = float(cal["calibrated_bits_per_tok"])
+            temperature = float(cal["optimal_temperature"])
+            delta_cal = float(cal["Delta_cal"])
+            if not all(math.isfinite(value) for value in (calibrated_loss, temperature, delta_cal)):
+                raise ValueError(f"Temperature calibration produced non-finite metrics for {split}")
+            calibration_fields.update({
+                f"L_{tier}_cal": calibrated_loss,
+                f"tau_star_{tier}": temperature,
+                f"delta_cal_{tier}": delta_cal,
+            })
+        l_h_cal = calibration_fields["L_H_cal"]
+        l_f_cal = calibration_fields["L_F_cal"]
+        calibration_fields.update({
+            "H_unseen_fold_cal": l_f_cal,
+            "Delta_cal": calibration_fields["delta_cal_F"],
+            "optimal_temperature_unseen_fold": calibration_fields["tau_star_F"],
+        })
+        instance_excess = l_h_cal - l_t
+        delta_h_instance = max(0.0, instance_excess)
+        calibrated_reductions.update({
+            "delta_h_global": LOG2_20 - l_f_cal,
+            "delta_h_cluster": l_f_cal - l_h_cal,
+            "delta_h_reuse": LOG2_20 - l_h_cal,
+            "delta_h_instance": delta_h_instance,
+            "conservation_error": delta_h_instance - instance_excess,
+        })
+
+    native_eq4 = {
+        "H_0": LOG2_20,
+        "L_T": l_t,
+        "L_H": float(native_res["unseen_homolog"]["bits_per_res"]),
+        "L_F": float(native_res["unseen_fold"]["bits_per_res"]),
+        "delta_h_total": LOG2_20 - l_t,
+        **calibrated_reductions,
+        **calibration_fields,
+    }
 
     native_eq4_seq_mean = compute_three_tier_decomposition(
         h_train=native_res["train"]["seq_mean_bits_per_res"],

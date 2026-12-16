@@ -5,6 +5,7 @@ import contextlib
 from dataclasses import dataclass
 import datetime
 import math
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.nn.parallel import DistributedDataParallel as DDP
 import torch.nn.functional as F
 
 from .backbone import (
@@ -714,20 +716,21 @@ def golden_section_temperature_calibration(
     log_tau_bounds: tuple[float, float] = (-6.0, 10.0),
     n_iter: int = 44,
     chunk_size: int = 262_144,
-) -> dict[str, float]:
+) -> dict[str, float | bool | tuple[float, float]]:
     """Solve convex Eq. (10): L_F = min_{tau>0} L_F(tau) + Delta_cal in bits/res."""
     n_tok = int(targets.numel())
-    if n_tok == 0:
-        return {"L_raw": float("nan"), "L_cal": float("nan"), "tau_star": 1.0, "delta_cal": 0.0}
-
     w = (
         torch.ones(n_tok, dtype=torch.float64, device=logits.device)
         if weights is None
         else weights.to(dtype=torch.float64, device=logits.device).reshape(-1)
     )
     w_sum = float(w.sum().item())
-    if w_sum <= 0.0:
-        return {"L_raw": float("nan"), "L_cal": float("nan"), "tau_star": 1.0, "delta_cal": 0.0}
+    if n_tok == 0 or w_sum <= 0.0:
+        return {
+            **dict.fromkeys(("L_raw", "L_cal", "tau_star", "delta_cal"), float("nan")),
+            "tau_at_bound": False,
+            "log_tau_bounds": log_tau_bounds,
+        }
 
     tgt = targets.reshape(-1).long()
     lg = logits.reshape(-1, VOCAB_AA)
@@ -771,6 +774,8 @@ def golden_section_temperature_calibration(
         "L_cal": float(l_cal),
         "tau_star": float(tau_star),
         "delta_cal": float(delta_cal),
+        "tau_at_bound": min(abs(best_log_tau - bound) for bound in log_tau_bounds) <= 1e-4,
+        "log_tau_bounds": log_tau_bounds,
     }
 
 
@@ -784,7 +789,7 @@ def sharded_gpu_temperature_calibration(
     device: torch.device | str | None = None,
     log_tau_bounds: tuple[float, float] = (-6.0, 10.0),
     chunk_size: int = 32_768,
-) -> dict[str, float]:
+) -> dict[str, float | bool | tuple[float, float]]:
     """Distributed 3-stage vectorized GPU temperature calibration without CPU all_gather or duplicate scans."""
     eff_dist = (dist.is_available() and dist.is_initialized()) if is_dist is None else bool(is_dist)
     dev = torch.device(device) if device is not None else logits_local.device
@@ -799,7 +804,11 @@ def sharded_gpu_temperature_calibration(
     w_loc_sum = float(wt.sum().item()) if n_loc > 0 else 0.0
     w_tot = _dist_all_reduce_sum_f64(w_loc_sum, dev) if eff_dist else w_loc_sum
     if w_tot <= 0.0:
-        return {"L_raw": float("nan"), "L_cal": float("nan"), "tau_star": 1.0, "delta_cal": 0.0}
+        return {
+            **dict.fromkeys(("L_raw", "L_cal", "tau_star", "delta_cal"), float("nan")),
+            "tau_at_bound": False,
+            "log_tau_bounds": log_tau_bounds,
+        }
 
     def _eval_grid(log_taus: torch.Tensor) -> torch.Tensor:
         inv_ts = torch.exp(-log_taus.to(device=dev, dtype=torch.float32))  # [G]
@@ -860,6 +869,8 @@ def sharded_gpu_temperature_calibration(
         "L_cal": float(l_cal),
         "tau_star": float(tau_star),
         "delta_cal": float(delta_cal),
+        "tau_at_bound": min(abs(best_log_tau - bound) for bound in log_tau_bounds) <= 1e-4,
+        "log_tau_bounds": log_tau_bounds,
     }
 
 
@@ -1135,9 +1146,11 @@ def evaluate_corpus_nll(
             is_dist=is_dist,
             device=device,
         )
-        res["L_cal"] = max(0.0, float(mean_bpr) - float(cal["delta_cal"]))
+        res["L_cal"] = max(float(mean_bpr) - float(cal["delta_cal"]), 0.0)
         res["tau_star"] = float(cal["tau_star"])
         res["delta_cal"] = float(cal["delta_cal"])
+        res["tau_at_bound"] = cal["tau_at_bound"]
+        res["log_tau_bounds"] = cal["log_tau_bounds"]
 
     return res
 
@@ -1433,7 +1446,16 @@ def evaluate_holdout_sets_nll(
         out["delta_cal_se_3set"] = d_cal_se
         out["tau_star"] = tau_mean
         out["tau_star_per_set"] = tau_list
+        out["tau_at_bound_per_set"] = [r["tau_at_bound"] for r in per_set_raw]
+        out["tau_at_bound"] = any(out["tau_at_bound_per_set"])
+        out["log_tau_bounds"] = per_set_raw[0]["log_tau_bounds"]
     return out
+
+
+def ddp_sync_context(model: nn.Module, is_last_micro_batch: bool):
+    if not is_last_micro_batch and isinstance(model, DDP):
+        return model.no_sync()
+    return nullcontext()
 
 
 def build_token_budgeted_batches(

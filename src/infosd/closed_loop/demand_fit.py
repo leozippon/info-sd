@@ -1,21 +1,133 @@
 """Eq. (5)-(7) demand scaling fits: clustered power-law, cluster-free power-law, s(n), pruning, and conditional reduction."""
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 from scipy.optimize import least_squares
+
+#: A parameter is treated as resting on an optimizer bound when its relative distance to that
+#: bound falls to or below this value. The bounded optimum is then identical for every data set
+#: whose unconstrained optimum lies at or beyond the bound, so the number carries no information.
+BOUND_REL_TOL = 1e-6
+
+
+class ProbeDepthMismatchError(ValueError):
+    """Raised when a demand growth-law fit would span rungs measured with different probe depths.
+
+    Varying the frozen-probe depth at fixed D moves the measured ``K_reuse`` by 3-15%, so an
+    exponent fitted across rungs of differing depth confounds the growth law with probe capacity.
+    """
+
+    def __init__(self, message: str, *, probe_depths: Sequence[int]) -> None:
+        super().__init__(message)
+        self.probe_depths = [int(x) for x in probe_depths]
+
+
+def _require_uniform_probe_depth(
+    probe_n_layers: Sequence[int] | None,
+    x_all: np.ndarray,
+    mask_fit: np.ndarray,
+    *,
+    order: np.ndarray,
+    x_name: str,
+    fit_name: str,
+) -> list[int] | None:
+    """Return the single probe depth of the fitted rungs, or raise when the fitted rungs disagree.
+
+    ``probe_n_layers`` is aligned with the caller's original (unsorted) input order; ``order`` is the
+    sort permutation already applied to ``x_all``. ``None`` means the values are not probe readouts
+    (analytic ground truth), which skips the check.
+    """
+    if probe_n_layers is None:
+        return None
+    depths_raw = np.asarray(probe_n_layers, dtype=np.float64)
+    if depths_raw.size != x_all.size:
+        raise ValueError(
+            f"probe_n_layers size {depths_raw.size} != {x_name} size {x_all.size} in {fit_name}"
+        )
+    depths_sorted = depths_raw[order]
+    depths_fit = depths_sorted[mask_fit]
+    if not np.all(np.isfinite(depths_fit)):
+        raise ValueError(f"probe_n_layers must be finite integers for every fitted rung in {fit_name}")
+    distinct = sorted({int(round(float(x))) for x in depths_fit})
+    if len(distinct) > 1:
+        pairs = ", ".join(
+            f"{x_name}={x:g}:L{int(round(float(depth)))}"
+            for x, depth in zip(x_all[mask_fit], depths_fit)
+        )
+        raise ProbeDepthMismatchError(
+            f"{fit_name} refuses a growth-law fit over rungs with differing probe depth "
+            f"(depths {distinct}; {pairs}). Varying the probe at fixed D moves K_reuse by 3-15%, so the "
+            f"fitted exponent would confound the growth law with probe capacity.",
+            probe_depths=distinct,
+        )
+    return distinct
+
+
+def _bound_report(
+    *,
+    optimizer_values: Sequence[float],
+    lower: Sequence[float],
+    upper: Sequence[float],
+    names: Sequence[str],
+    reported: Mapping[str, float],
+) -> dict[str, Any]:
+    """Report, per fitted parameter, whether the bounded optimum rests on one of its own bounds.
+
+    Distances are measured in the optimizer's own (internally rescaled) coordinates, where the bounds
+    were actually enforced, so the verdict is exact rather than a reconstruction.
+    """
+    diagnostics: dict[str, Any] = {}
+    pinned: list[str] = []
+    for name, x_s, lo, hi in zip(names, optimizer_values, lower, upper):
+        x_f = float(x_s)
+        entry: dict[str, Any] = {
+            "value": float(reported[name]),
+            "optimizer_value": x_f,
+            "lower_bound": float(lo) if np.isfinite(lo) else None,
+            "upper_bound": float(hi) if np.isfinite(hi) else None,
+            "at_lower_bound": False,
+            "at_upper_bound": False,
+            "rel_distance_to_lower": None,
+            "rel_distance_to_upper": None,
+        }
+        for bnd, dist_key, flag_key in (
+            (lo, "rel_distance_to_lower", "at_lower_bound"),
+            (hi, "rel_distance_to_upper", "at_upper_bound"),
+        ):
+            if not np.isfinite(bnd):
+                continue
+            scale = max(abs(float(bnd)), abs(x_f)) if bnd != 0.0 else 1.0
+            rel = abs(x_f - float(bnd)) / scale
+            entry[dist_key] = float(rel)
+            entry[flag_key] = bool(rel <= BOUND_REL_TOL)
+        if entry["at_lower_bound"] or entry["at_upper_bound"]:
+            pinned.append(str(name))
+        diagnostics[str(name)] = entry
+    return {
+        "at_bound": bool(pinned),
+        "at_bound_parameters": pinned,
+        "bound_diagnostics": diagnostics,
+    }
 
 
 def fit_inter_cluster_power_law(
     m_values: Sequence[int | float],
     k_reuse_bits: Sequence[float],
     *,
+    probe_n_layers: Sequence[int] | None,
     fit_min_m: int = 1,
     fit_max_m: int = 64,
     extrapolate_m: Sequence[int] = (128, 256, 512, 1024),
 ) -> dict[str, Any]:
-    """Fit Eq. (5): K_reuse(M) = K_global + A_n0 * M^alpha on fit_min_m <= M <= fit_max_m and extrapolate blindly."""
+    """Fit Eq. (5): K_reuse(M) = K_global + A_n0 * M^alpha on fit_min_m <= M <= fit_max_m and extrapolate blindly.
+
+    ``probe_n_layers`` gives the frozen-probe depth behind each ``k_reuse_bits`` entry, or ``None``
+    when the values are analytic ground truth rather than probe readouts; a fit spanning rungs of
+    differing depth is refused (``ProbeDepthMismatchError``). Parameters resting on an optimizer
+    bound are recorded in the diagnostics. A pinned fit returns empty estimates and predictions.
+    """
     m_all = np.asarray(m_values, dtype=np.float64)
     k_all = np.asarray(k_reuse_bits, dtype=np.float64)
     if m_all.size != k_all.size:
@@ -36,6 +148,14 @@ def fit_inter_cluster_power_law(
         raise ValueError(
             f"Need at least 3 M tiers in [{fit_min_m}, {fit_max_m}] to fit (K_global, A_n0, alpha), got {m_fit.size}"
         )
+    probe_depths = _require_uniform_probe_depth(
+        probe_n_layers,
+        m_all,
+        mask_fit,
+        order=order_all,
+        x_name="M",
+        fit_name="fit_inter_cluster_power_law",
+    )
 
     scale_k = max(1.0, float(np.max(k_fit)))
     k_scaled = k_fit / scale_k
@@ -66,6 +186,29 @@ def fit_inter_cluster_power_law(
     a_n0 = float(best_res.x[1]) * scale_k
     alpha = float(best_res.x[2])
 
+    report = _bound_report(
+        optimizer_values=[float(best_res.x[0]), float(best_res.x[1]), float(best_res.x[2])],
+        lower=[0.0, 0.0, 0.05],
+        upper=[ub_kg, np.inf, 1.0],
+        names=["K_global", "A_n0", "alpha"],
+        reported={"K_global": k_global, "A_n0": a_n0, "alpha": alpha},
+    )
+    metadata = {
+        **report,
+        "fit_m_values": [int(x) for x in m_fit],
+        "probe_n_layers_fitted": probe_depths,
+    }
+    if report["at_bound"]:
+        return {
+            **metadata,
+            "K_global": None,
+            "A_n0": None,
+            "alpha": None,
+            "fit_r2": None,
+            "predictions_all_m": {},
+            "blind_extrapolation": {},
+        }
+
     pred_fit = k_global + a_n0 * (m_fit ** alpha)
     ss_res = float(np.sum((k_fit - pred_fit) ** 2))
     ss_tot = float(np.sum((k_fit - np.mean(k_fit)) ** 2))
@@ -84,11 +227,11 @@ def fit_inter_cluster_power_law(
 
     all_pred = k_global + a_n0 * (m_all ** alpha)
     return {
+        **metadata,
         "K_global": k_global,
         "A_n0": a_n0,
         "alpha": alpha,
         "fit_r2": float(r2_fit),
-        "fit_m_values": [int(x) for x in m_fit],
         "predictions_all_m": {str(int(m)): float(p) for m, p in zip(m_all, all_pred)},
         "blind_extrapolation": extrap,
     }
@@ -98,11 +241,17 @@ def fit_separated_cluster_power_law(
     m_values: Sequence[int | float],
     k_cluster_bits: Sequence[float],
     *,
+    probe_n_layers: Sequence[int] | None,
     fit_min_m: int = 1,
     fit_max_m: int | None = None,
     extrapolate_m: Sequence[int] = (128, 256, 512, 1024),
 ) -> dict[str, Any]:
-    """Fit pure separated cluster power law K_cluster(M) = A_n0 * M^alpha directly (no continuous K_global offset)."""
+    """Fit pure separated cluster power law K_cluster(M) = A_n0 * M^alpha directly (no continuous K_global offset).
+
+    ``probe_n_layers`` and the bound-pinning contract match ``fit_inter_cluster_power_law``. Note that
+    ``alpha_loglog`` is an unbounded log-log OLS readout and therefore stays available as an estimate
+    even when the bounded ``alpha`` is refused.
+    """
     m_all = np.asarray(m_values, dtype=np.float64)
     k_all = np.asarray(k_cluster_bits, dtype=np.float64)
     if m_all.size != k_all.size:
@@ -124,6 +273,14 @@ def fit_separated_cluster_power_law(
     k_fit = k_all[mask_fit]
     if m_fit.size < 2:
         raise ValueError(f"Need at least 2 M tiers in [{fit_min_m}, {fit_max_m}] to fit A_n0 * M^alpha, got {m_fit.size}")
+    probe_depths = _require_uniform_probe_depth(
+        probe_n_layers,
+        m_all,
+        mask_fit,
+        order=order_all,
+        x_name="M",
+        fit_name="fit_separated_cluster_power_law",
+    )
 
     # Log-log OLS closed-form fit on strictly positive entries (for init and scale-invariant alpha readout)
     pos = k_fit > 0.0
@@ -157,6 +314,30 @@ def fit_separated_cluster_power_law(
     a_n0 = float(best_res.x[0]) * scale_k
     alpha = float(best_res.x[1])
 
+    report = _bound_report(
+        optimizer_values=[float(best_res.x[0]), float(best_res.x[1])],
+        lower=[0.0, 0.05],
+        upper=[np.inf, 1.05],
+        names=["A_n0", "alpha"],
+        reported={"A_n0": a_n0, "alpha": alpha},
+    )
+    metadata = {
+        **report,
+        "alpha_loglog": alpha_loglog_f,
+        "A_n0_loglog": a_loglog,
+        "fit_m_values": [int(x) for x in m_fit],
+        "probe_n_layers_fitted": probe_depths,
+    }
+    if report["at_bound"]:
+        return {
+            **metadata,
+            "A_n0": None,
+            "alpha": None,
+            "fit_r2": None,
+            "predictions_all_m": {},
+            "blind_extrapolation": {},
+        }
+
     pred_fit = a_n0 * (m_fit ** alpha)
     ss_res = float(np.sum((k_fit - pred_fit) ** 2))
     ss_tot = float(np.sum((k_fit - np.mean(k_fit)) ** 2))
@@ -175,12 +356,10 @@ def fit_separated_cluster_power_law(
 
     all_pred = a_n0 * (m_all ** alpha)
     return {
+        **metadata,
         "A_n0": a_n0,
         "alpha": alpha,
-        "alpha_loglog": alpha_loglog_f,
-        "A_n0_loglog": a_loglog,
         "fit_r2": float(r2_fit),
-        "fit_m_values": [int(x) for x in m_fit],
         "predictions_all_m": {str(int(m)): float(p) for m, p in zip(m_all, all_pred)},
         "blind_extrapolation": extrap,
     }
@@ -223,20 +402,40 @@ def _fit_clarke_barron_curve(
     assert best is not None
     a_asymp = float(best.x[0]) * scale_c
     kappa = float(best.x[1])
+    report = _bound_report(
+        optimizer_values=[float(best.x[0]), float(best.x[1])],
+        lower=[1e-9, 0.05],
+        upper=[np.inf, 100.0],
+        names=["A_asymptotic_bits_per_cluster", "kappa_log_saturation"],
+        reported={"A_asymptotic_bits_per_cluster": a_asymp, "kappa_log_saturation": kappa},
+    )
+    n1_idx = np.flatnonzero(n_arr == 1.0)
+    k_at_1 = float(k_clust[int(n1_idx[0])]) if n1_idx.size > 0 else None
+    if report["at_bound"]:
+        return {
+            **report,
+            "A_asymptotic_bits_per_cluster": None,
+            "kappa_log_saturation": None,
+            "fit_r2": None,
+            "s_at_n1": None,
+            "K_cluster_at_n1_bits": k_at_1,
+            "s_empirical": [None] * n_arr.size,
+            "s_fit": [None] * n_arr.size,
+        }
+
     a_eff = float(a_asymp ** (1.0 / float(alpha)))
 
     s_empirical = raw_prod / max(1e-18, a_eff)
     s_fit = np.where(log_n > 0.0, log_n / (log_n + kappa), 0.0)
 
-    n1_idx = np.flatnonzero(n_arr == 1.0)
     s_at_1 = float(s_empirical[int(n1_idx[0])]) if n1_idx.size > 0 else None
-    k_at_1 = float(k_clust[int(n1_idx[0])]) if n1_idx.size > 0 else None
 
     pred_k_clust = a_asymp * m_pow * np.power(s_fit, float(alpha))
     ss_res = float(np.sum((k_clust - pred_k_clust) ** 2))
     ss_tot = float(np.sum((k_clust - np.mean(k_clust)) ** 2))
     fit_r2 = 1.0 - ss_res / max(1e-18, ss_tot) if pos_mask.any() else 0.0
     return {
+        **report,
         "A_asymptotic_bits_per_cluster": a_asymp,
         "kappa_log_saturation": kappa,
         "fit_r2": float(fit_r2),
@@ -251,14 +450,24 @@ def solve_intra_cluster_saturation(
     n_values: Sequence[int],
     k_reuse_bits: Sequence[float],
     *,
+    probe_n_layers: Sequence[int] | None,
     fixed_m: int,
     k_global: float,
     alpha: float,
     k_cluster_direct_bits: Sequence[float] | None = None,
 ) -> dict[str, Any]:
-    """Solve s(n) across n={1..256} at fixed M on both [K_reuse - K_global]_+ and optional F-separated K_cluster(n)."""
+    """Solve s(n) across n={1..256} at fixed M on both [K_reuse - K_global]_+ and optional F-separated K_cluster(n).
+
+    ``probe_n_layers`` and the bound-pinning contract match ``fit_inter_cluster_power_law``.
+    """
     if int(fixed_m) < 1:
         raise ValueError(f"fixed_m must be >= 1, got {fixed_m}")
+    if alpha is None or k_global is None:
+        raise ValueError(
+            "solve_intra_cluster_saturation requires interior (K_global, alpha) estimates; received "
+            f"K_global={k_global!r}, alpha={alpha!r}. A None value means the upstream Eq. (5) fit "
+            "refused that parameter as bound-pinned - see its bound_diagnostics."
+        )
     if not (0.0 < float(alpha) <= 1.0):
         raise ValueError(f"alpha must be in (0.0, 1.0], got {alpha}")
     if float(k_global) < 0.0 or not np.isfinite(float(k_global)):
@@ -276,6 +485,14 @@ def solve_intra_cluster_saturation(
     order = np.argsort(n_arr, kind="mergesort")
     n_arr = n_arr[order]
     k_arr = k_arr[order]
+    probe_depths = _require_uniform_probe_depth(
+        probe_n_layers,
+        n_arr,
+        np.ones_like(n_arr, dtype=bool),
+        order=order,
+        x_name="n",
+        fit_name="solve_intra_cluster_saturation",
+    )
 
     k_clust = np.maximum(0.0, k_arr - float(k_global))
     fit_sub = _fit_clarke_barron_curve(n_arr, k_clust, fixed_m=int(fixed_m), alpha=float(alpha))
@@ -284,17 +501,21 @@ def solve_intra_cluster_saturation(
         "fixed_M": int(fixed_m),
         "K_global": float(k_global),
         "alpha": float(alpha),
+        "probe_n_layers_fitted": probe_depths,
         "A_asymptotic_bits_per_cluster": fit_sub["A_asymptotic_bits_per_cluster"],
         "kappa_log_saturation": fit_sub["kappa_log_saturation"],
         "fit_r2": fit_sub["fit_r2"],
+        "at_bound": fit_sub["at_bound"],
+        "at_bound_parameters": fit_sub["at_bound_parameters"],
+        "bound_diagnostics": fit_sub["bound_diagnostics"],
         "s_at_n1": fit_sub["s_at_n1"],
         "K_cluster_excess_at_n1_bits": fit_sub["K_cluster_at_n1_bits"],
         "by_n": [
             {
                 "n": int(n_v),
                 "K_reuse_obs_bits": float(k_v),
-                "s_n_empirical": float(s_e),
-                "s_n_clarke_barron_fit": float(s_f),
+                "s_n_empirical": float(s_e) if s_e is not None else None,
+                "s_n_clarke_barron_fit": float(s_f) if s_f is not None else None,
             }
             for n_v, k_v, s_e, s_f in zip(n_arr, k_arr, fit_sub["s_empirical"], fit_sub["s_fit"])
         ],
@@ -311,17 +532,21 @@ def solve_intra_cluster_saturation(
         out["direct_k_cluster_fit"] = {
             "fixed_M": int(fixed_m),
             "alpha": float(alpha),
+            "probe_n_layers_fitted": probe_depths,
             "A_asymptotic_bits_per_cluster": fit_dir["A_asymptotic_bits_per_cluster"],
             "kappa_log_saturation": fit_dir["kappa_log_saturation"],
             "fit_r2": fit_dir["fit_r2"],
+            "at_bound": fit_dir["at_bound"],
+            "at_bound_parameters": fit_dir["at_bound_parameters"],
+            "bound_diagnostics": fit_dir["bound_diagnostics"],
             "s_at_n1": fit_dir["s_at_n1"],
             "K_cluster_at_n1_bits": fit_dir["K_cluster_at_n1_bits"],
             "by_n": [
                 {
                     "n": int(n_v),
                     "K_cluster_obs_bits": float(kc_v),
-                    "s_n_empirical": float(s_e),
-                    "s_n_clarke_barron_fit": float(s_f),
+                    "s_n_empirical": float(s_e) if s_e is not None else None,
+                    "s_n_clarke_barron_fit": float(s_f) if s_f is not None else None,
                 }
                 for n_v, kc_v, s_e, s_f in zip(n_arr, kd_arr, fit_dir["s_empirical"], fit_dir["s_fit"])
             ],
@@ -342,6 +567,17 @@ def predict_corpus_k_reuse(
     counts = counts[counts >= 1.0]
     if counts.size == 0:
         raise ValueError("cluster_counts must contain at least one non-empty cluster")
+    missing = [
+        nm
+        for nm, vl in (("k_global", k_global), ("a_asymp", a_asymp), ("alpha", alpha), ("kappa", kappa))
+        if vl is None
+    ]
+    if missing:
+        raise ValueError(
+            f"predict_corpus_k_reuse received None for {missing}; a None Eq. (5) parameter means the "
+            "upstream fit refused it as bound-pinned (see its bound_diagnostics), so no corpus "
+            "prediction can be formed from it."
+        )
     if not (0.0 < float(alpha) <= 1.0) or float(kappa) <= 0.0 or float(a_asymp) < 0.0 or float(k_global) < 0.0:
         raise ValueError("Invalid Eq. (5) parameters for predict_corpus_k_reuse")
     log_n = np.log(counts)
@@ -363,15 +599,40 @@ def compute_conditional_demand_reduction(
     cond_k_reuse_bits: float,
     deranged_k_reuse_bits: float | None = None,
 ) -> dict[str, Any]:
-    """Compute signed Eq. (7) conditional demand reduction Delta K_cond = K_reuse(Y) - K_reuse(Y | X) in bits."""
+    """Compute Eq. (7) conditional demand reduction Delta K_cond = K_reuse(Y) - K_reuse(Y | X) in bits.
+
+    Conditioning cannot lengthen a description, so Eq. (7) requires K_reuse(Y | X) <= K_reuse(Y). When
+    the measured pair violates that, ``delta_K_cond`` and ``relative_reduction`` are refused (set to
+    ``None``) and ``chain_rule_violation`` records the pair, because the difference of two prequential
+    integrals each normalised to its own endpoint loss is not a conditional description length: a
+    model that learns more sits further above its own endpoint and so integrates to more bits, in
+    the opposite direction to the chain rule. The two measured values are kept verbatim.
+    """
     k_u = float(uncond_k_reuse_bits)
     k_c = float(cond_k_reuse_bits)
     delta_k = k_u - k_c
+    violated = bool(k_c > k_u * (1.0 + 1e-9) + 1e-9)
     out: dict[str, Any] = {
         "K_reuse_uncond_bits": k_u,
         "K_reuse_cond_bits": k_c,
-        "delta_K_cond": delta_k,
-        "relative_reduction": delta_k / max(1e-12, k_u),
+        "delta_K_cond": None if violated else delta_k,
+        "relative_reduction": None if violated else delta_k / max(1e-12, k_u),
+        "chain_rule_violation": (
+            {
+                "invariant": "K_reuse(Y | X) <= K_reuse(Y)",
+                "K_reuse_uncond_bits": k_u,
+                "K_reuse_cond_bits": k_c,
+                "excess_bits": k_c - k_u,
+                "excess_relative": (k_c - k_u) / max(1e-12, k_u),
+                "reason": (
+                    "Conditional prequential demand exceeds the unconditional one. Each integral is "
+                    "normalised to its own endpoint loss, so the two are not on a common code-length "
+                    "scale and their difference is not Delta K_cond."
+                ),
+            }
+            if violated
+            else None
+        ),
     }
     if deranged_k_reuse_bits is not None:
         k_d = float(deranged_k_reuse_bits)
@@ -384,10 +645,14 @@ def fit_cluster_free_power_law(
     d_values: Sequence[int | float],
     k_reuse_bits: Sequence[float],
     *,
+    probe_n_layers: Sequence[int] | None,
     fit_max_d: int | float | None = None,
     extrapolate_d: Sequence[int | float] = (25_000_000,),
 ) -> dict[str, Any]:
-    """Fit Eq. (6) passive-sampling power law: K_reuse(D) = K_global + B * D^beta (0 < beta <= 1)."""
+    """Fit Eq. (6) passive-sampling power law: K_reuse(D) = K_global + B * D^beta (0 < beta <= 1).
+
+    ``probe_n_layers`` and the bound-pinning contract match ``fit_inter_cluster_power_law``.
+    """
     d_all = np.asarray(d_values, dtype=np.float64)
     k_all = np.asarray(k_reuse_bits, dtype=np.float64)
     if d_all.size != k_all.size:
@@ -406,6 +671,14 @@ def fit_cluster_free_power_law(
     k_fit = k_all[mask_fit]
     if d_fit.size < 3:
         raise ValueError(f"Need at least 3 D tiers <= {fit_max_d} to fit Eq. (6) (K_global, B, beta), got {d_fit.size}")
+    probe_depths = _require_uniform_probe_depth(
+        probe_n_layers,
+        d_all,
+        mask_fit,
+        order=order,
+        x_name="D",
+        fit_name="fit_cluster_free_power_law",
+    )
 
     d_ref = float(d_fit[0])
     u_fit = d_fit / d_ref
@@ -433,6 +706,29 @@ def fit_cluster_free_power_law(
     beta = float(best_res.x[2])
     b_coeff = b_scaled / (d_ref ** beta)
 
+    report = _bound_report(
+        optimizer_values=[float(best_res.x[0]), float(best_res.x[1]), float(best_res.x[2])],
+        lower=[0.0, 0.0, 0.05],
+        upper=[ub_kg, np.inf, 1.0],
+        names=["K_global", "B", "beta"],
+        reported={"K_global": k_global, "B": b_coeff, "beta": beta},
+    )
+    metadata = {
+        **report,
+        "fit_d_values": [int(round(float(x))) for x in d_fit],
+        "probe_n_layers_fitted": probe_depths,
+    }
+    if report["at_bound"]:
+        return {
+            **metadata,
+            "K_global": None,
+            "B": None,
+            "beta": None,
+            "fit_r2": None,
+            "predictions_all_d": {},
+            "blind_extrapolation": {},
+        }
+
     pred_fit = k_global + b_coeff * (d_fit ** beta)
     ss_res = float(np.sum((k_fit - pred_fit) ** 2))
     ss_tot = float(np.sum((k_fit - np.mean(k_fit)) ** 2))
@@ -452,11 +748,11 @@ def fit_cluster_free_power_law(
 
     all_pred = k_global + b_coeff * (d_all ** beta)
     return {
+        **metadata,
         "K_global": k_global,
         "B": b_coeff,
         "beta": beta,
         "fit_r2": float(r2_fit),
-        "fit_d_values": [int(round(float(x))) for x in d_fit],
         "predictions_all_d": {str(int(round(float(d)))): float(p) for d, p in zip(d_all, all_pred)},
         "blind_extrapolation": extrap,
     }
@@ -483,6 +779,13 @@ def evaluate_distribution_pruning(
         kappa=float(cluster_fit_params["kappa_log_saturation"]),
     )
     k_eq5 = float(eq5["K_reuse"])
+    cf_missing = [nm for nm in ("K_global", "B", "beta") if cluster_free_fit_params.get(nm) is None]
+    if cf_missing:
+        raise ValueError(
+            f"evaluate_distribution_pruning received None for Eq. (6) parameters {cf_missing}; the "
+            "upstream cluster-free fit refused them as bound-pinned (see its bound_diagnostics), so "
+            "no Eq. (6) comparison baseline can be formed."
+        )
     k_eq6 = float(cluster_free_fit_params["K_global"]) + float(cluster_free_fit_params["B"]) * (
         float(d_pruned_tokens) ** float(cluster_free_fit_params["beta"])
     )

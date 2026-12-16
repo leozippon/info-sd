@@ -38,7 +38,12 @@ from src.infosd.closed_loop.data import (
     synthetic_slice_to_corpora,
 )
 from src.infosd.closed_loop.demand_fit import predict_corpus_k_reuse
-from src.infosd.closed_loop.supply import ALIGNMENT_MATCHED_STEPS, extract_budget_matched_c
+from src.infosd.closed_loop.supply import (
+    ALIGNMENT_MATCHED_STEPS,
+    evaluate_supply_receipt,
+    extract_budget_matched_c,
+    require_comparable_supply_ladder,
+)
 
 
 def _load_json_auto(path: Path | None) -> dict[str, Any] | None:
@@ -64,8 +69,16 @@ def compute_all_preregistered_p_star(
     *,
     bundle_dir: Path | None = None,
     struct_mode: str = "se3_jitter",
+    allow_provisional_c: bool = False,
 ) -> dict[str, Any]:
-    """Compute pre-registered Eq. (2) P* = K_reuse / c (and K_reuse(S | X) / c for conditioned groups)."""
+    """Compute pre-registered Eq. (2) P* = K_reuse / c (and K_reuse(S | X) / c for conditioned groups).
+
+    The mainline supply receipts of one objective form a c ladder, and the mean across its rungs is
+    only meaningful if every rung plateaued, satisfies the zero-rule precondition, and was trained
+    under one learning-rate rule. require_comparable_supply_ladder enforces that and refuses
+    otherwise; allow_provisional_c is the explicit opt-in that proceeds on a known-unconverged or
+    low-headroom c and stamps the P* receipt provisional.
+    """
     k_m64: float | None = None
     k_m64_cond: float | None = None
     delta_k_cond_fallback: float | None = None
@@ -130,6 +143,7 @@ def compute_all_preregistered_p_star(
     c_by_obj: dict[str, list[float]] = {"ar": [], "mlm_15": [], "oa_uniform": []}
     c150_by_obj: dict[str, list[float]] = {"ar": [], "mlm_15": [], "oa_uniform": []}
     cep150_by_obj: dict[str, list[float]] = {"ar": [], "mlm_15": [], "oa_uniform": []}
+    verdicts_by_obj: dict[str, list[dict[str, Any]]] = {"ar": [], "mlm_15": [], "oa_uniform": []}
     for p in sorted(supply_dir.glob("*.json")):
         if p.name.endswith(".sha256"):
             continue
@@ -143,6 +157,7 @@ def compute_all_preregistered_p_star(
             )
             obj = str(doc["objective"])
             if is_mainline and obj in c_by_obj:
+                verdicts_by_obj[obj].append(evaluate_supply_receipt(doc, source=p.name))
                 c_by_obj[obj].append(float(doc["c_inf"]))
                 mc = extract_budget_matched_c(doc)
                 if mc["c_eff_150ep"] is not None:
@@ -196,6 +211,8 @@ def compute_all_preregistered_p_star(
         missing.append("K_reuse(M=64, 16M)")
     if k_m1024 is None:
         missing.append("K_reuse(M=1024, 16M)")
+    if k_m64_cond is None:
+        missing.append(f"K_reuse(M=64, 16M | {struct_mode})")
     for obj, cv in c_inf_mean.items():
         if cv is None:
             missing.append(f"c_inf({obj})")
@@ -204,7 +221,16 @@ def compute_all_preregistered_p_star(
             f"Cannot pre-register P* across all 6 alignment groups; missing calibrated measurements: {missing}"
         )
 
-    eff_k_m64_cond = float(k_m64_cond) if k_m64_cond is not None else float(k_m64)  # type: ignore[arg-type]
+    supply_status_by_obj = {
+        obj: require_comparable_supply_ladder(
+            verdicts_by_obj[obj],
+            ladder=f"supply_c_{obj}",
+            allow_provisional_c=allow_provisional_c,
+        )
+        for obj in c_inf_mean
+    }
+
+    eff_k_m64_cond = float(k_m64_cond)  # type: ignore[arg-type]
     delta_k_cond = max(0.0, float(k_m64) - eff_k_m64_cond)  # type: ignore[arg-type]
 
     groups_out: dict[str, Any] = {}
@@ -220,6 +246,7 @@ def compute_all_preregistered_p_star(
         entry = compute_theoretical_p_star(
             k_reuse_bits=k_val,
             c_inf_bits_per_param=c_val,
+            supply_status=supply_status_by_obj[obj],
             c_eff_150ep_bits_per_param=c150_val,
             c_at_epoch_150_bits_per_param=cep150_val,
         )
@@ -241,6 +268,12 @@ def compute_all_preregistered_p_star(
     return {
         "alignment_matched_steps": ALIGNMENT_MATCHED_STEPS,
         "c_inf_by_objective": c_inf_mean,
+        "c_measured_quantity": (
+            "c_budget_limited_lower_bound"
+            if any(s["provisional"] for s in supply_status_by_obj.values())
+            else "c_inf_plateau_estimate"
+        ),
+        "supply_status_by_objective": supply_status_by_obj,
         "c_eff_150ep_by_objective": c_150_mean,
         "c_at_epoch_150_by_objective": c_ep150_mean,
         "K_reuse_m64": k_m64,
@@ -265,6 +298,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--p-star-json", type=Path, default=None)
     parser.add_argument("--compute-p-star-only", action="store_true")
     parser.add_argument("--overwrite-p-star", action="store_true")
+    parser.add_argument(
+        "--allow-provisional-c",
+        action="store_true",
+        help=(
+            "Explicit opt-in to size P*/eta against a known-unconverged or low-headroom per-parameter "
+            "capacity; stamps the P* receipt provisional. Cannot waive an unevaluable receipt, mixed "
+            "LR modes, or incomparable parameter accounting."
+        ),
+    )
     parser.add_argument("--group", choices=list(ALIGNMENT_GROUPS.keys()), default="m64_mlm15")
     parser.add_argument("--dataset-tag", type=str, default=None, help="Custom dataset/group tag overriding --group")
     parser.add_argument("--objective", choices=["mlm_15", "ar", "oa_uniform"], default=None)
@@ -313,6 +355,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.supply_dir,
                 bundle_dir=args.bundle_dir,
                 struct_mode=args.struct_mode or "se3_jitter",
+                allow_provisional_c=bool(args.allow_provisional_c),
             )
             if rank == 0:
                 write_json_with_sha256(args.output_json, sanitize_json(p_doc))

@@ -216,13 +216,15 @@ def test_width_scaled_lr_and_table_interpolation(tmp_path: Path) -> None:
     assert m_small >= m_mid >= m_big > 0.0
 
     tbl_path = tmp_path / "lr_table.json"
+    with pytest.raises(FileNotFoundError, match="Calibrated LR table"):
+        resolve_calibrated_lrs(4, "mlm_15", lr_table_path=tbl_path)
     tbl_path.write_text(
         json.dumps(
             {
                 "entries": {
                     "mlm_15": {
-                        "4": {"adamw_lr": 0.00225, "muon_lr": 0.03, "lr_mult": 1.5},
-                        "12": {"adamw_lr": 0.000866, "muon_lr": 0.015, "lr_mult": 1.0},
+                        "4": {"adamw_lr": 0.00225, "muon_lr": 0.03, "lr_mult": 1.5, "stable": True},
+                        "12": {"adamw_lr": 0.000866, "muon_lr": 0.015, "lr_mult": 1.0, "stable": True},
                     }
                 }
             }
@@ -234,6 +236,13 @@ def test_width_scaled_lr_and_table_interpolation(tmp_path: Path) -> None:
     a8, _ = resolve_calibrated_lrs(8, "mlm_15", lr_table_path=tbl_path)
     a8_base, _ = compute_width_scaled_lr(32 * 8, "mlm_15", lr_mult=1.0)
     assert a8 > a8_base  # interpolated multiplier in (1.0, 1.5)
+    table = json.loads(tbl_path.read_text(encoding="utf-8"))
+    table["entries"]["mlm_15"]["12"]["stable"] = False
+    tbl_path.write_text(json.dumps(table), encoding="utf-8")
+    for depth in (8, 12, 16):
+        with pytest.raises(ValueError, match="unstable"):
+            resolve_calibrated_lrs(depth, "mlm_15", lr_table_path=tbl_path)
+    assert resolve_calibrated_lrs(4, "mlm_15", lr_table_path=tbl_path) == (a4, m4)
 
 
 def test_muon_adamw_lr_ratio_invariance_and_multi_rank_gradient_equivalence() -> None:
@@ -246,14 +255,13 @@ def test_muon_adamw_lr_ratio_invariance_and_multi_rank_gradient_equivalence() ->
         micro_batch_loss_weight,
         prepare_closed_loop_batch,
     )
-    from src.infosd.closed_loop.prequential import build_closed_loop_optimizer
-    from src.infosd.core.optimizers import set_optimizer_lr
+    from src.infosd.core.optimizers import build_infosd_optimizer, set_optimizer_lr
 
     cfg = ProportionalConfig(n_layers=2, objective="mlm_15")
     model = ProportionalTransformer(cfg)
     adamw_peak, muon_peak = compute_width_scaled_lr(cfg.d_model, "mlm_15")
     expected_ratio = muon_peak / adamw_peak
-    opt = build_closed_loop_optimizer(
+    opt = build_infosd_optimizer(
         model, optimizer_name="muon", peak_lr=adamw_peak, muon_lr=muon_peak, weight_decay=0.01, device=torch.device("cpu")
     )
     for ep in (0.02, 0.1, 10.0, 125.0, 137.5, 149.0):

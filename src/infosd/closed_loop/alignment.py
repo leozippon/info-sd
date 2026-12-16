@@ -13,7 +13,7 @@ import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from ..core.io import write_json_with_sha256
-from ..core.optimizers import set_optimizer_lr
+from ..core.optimizers import build_infosd_optimizer, set_optimizer_lr
 from .backbone import (
     H_0,
     ProportionalConfig,
@@ -23,25 +23,27 @@ from .backbone import (
     count_proportional_parameters,
     default_micro_batch_seqs,
     resolve_calibrated_lrs,
+    width_law_lr_multiplier,
 )
 from .data import (
     ClosedLoopCorpus,
     _autocast_ctx,
     build_token_budgeted_batches,
     compute_closed_loop_loss,
+    ddp_sync_context,
     evaluate_holdout_sets_nll,
     expected_loss_tokens_for_lengths,
     micro_batch_loss_weight,
     prepare_closed_loop_batch,
     sanitize_json,
 )
-from .prequential import _ddp_sync_ctx, build_closed_loop_optimizer
 from .probes import (
     build_kmer_train_index,
     evaluate_geometric_linear_probes,
     evaluate_low_temp_generation,
     evaluate_mutation_ranking_probes,
 )
+from .supply import SUPPLY_STATUS_SCHEMA
 
 ALIGNMENT_GROUPS: dict[str, dict[str, Any]] = {
     "m64_ar": {"m_clusters": 64, "objective": "ar", "use_se3": False, "default_struct_mode": "none"},
@@ -135,11 +137,27 @@ def compute_theoretical_p_star(
     *,
     k_reuse_bits: float,
     c_inf_bits_per_param: float,
+    supply_status: Mapping[str, Any],
     p_model: float | None = None,
     c_eff_150ep_bits_per_param: float | None = None,
     c_at_epoch_150_bits_per_param: float | None = None,
 ) -> dict[str, Any]:
-    """Compute pre-registered closed-form Eq. (2) P* = K_reuse / c and eta = cP / K_reuse."""
+    """Compute pre-registered closed-form Eq. (2) P* = K_reuse / c and eta = cP / K_reuse.
+
+    ``supply_status`` must be the stamp returned by
+    :func:`~src.infosd.closed_loop.supply.require_comparable_supply_ladder` for the ladder the
+    ``c`` came from. That function refuses an unconverged or low-headroom measurement, so P* and
+    eta cannot be computed from a capacity that is only a budget-limited lower bound unless the
+    explicit provisional opt-in was taken; when it was, the stamp is carried into the output so the
+    downstream receipt records that it was sized against a provisional value.
+    """
+    if str(supply_status.get("schema", "")) != SUPPLY_STATUS_SCHEMA:
+        raise ValueError(
+            f"compute_theoretical_p_star requires a verified supply status stamped "
+            f"{SUPPLY_STATUS_SCHEMA!r} (from require_comparable_supply_ladder); got "
+            f"schema={supply_status.get('schema')!r}. P* and eta are sizing decisions and must not "
+            f"be computed from an unverified c."
+        )
     if float(c_inf_bits_per_param) <= 0.0:
         raise ValueError(f"c_inf must be positive, got {c_inf_bits_per_param}")
     k_dem = max(0.0, float(k_reuse_bits))
@@ -166,6 +184,9 @@ def compute_theoretical_p_star(
         "c_at_epoch_150": c_ep150,
         "c_150_status": c_150_status,
         "P_star_c_150": p_star_150,
+        "c_inf_status": str(supply_status["capacity_status"]),
+        "c_inf_provisional": bool(supply_status["provisional"]),
+        "supply_status": dict(supply_status),
     }
     if p_model is not None:
         p_f = float(p_model)
@@ -237,6 +258,13 @@ class AlignmentRunConfig:
     prefix_ladder_meta: dict[str, Any] | None = None
 
 
+def _require_homolog_calibration(l_h_cal: float | None, delta_cal_h: float | None) -> None:
+    if l_h_cal is None or delta_cal_h is None or not (
+        math.isfinite(l_h_cal) and math.isfinite(delta_cal_h)
+    ):
+        raise ValueError("Alignment checkpoints require finite L_H_cal and delta_cal_H")
+
+
 def _evaluate_three_tier_metrics(
     model: nn.Module,
     *,
@@ -287,6 +315,7 @@ def _evaluate_three_tier_metrics(
     )
     l_t = float(ev_t["loss_bits_per_res"])
     l_h = float(ev_h["loss_bits_per_res"])
+    _require_homolog_calibration(ev_h.get("L_cal"), ev_h.get("delta_cal"))
     l_h_cal = float(ev_h["L_cal"])
     delta_cal_h = float(ev_h["delta_cal"])
     tau_star_h = float(ev_h["tau_star"])
@@ -342,6 +371,17 @@ def run_alignment_experiment(
     device: torch.device | str = "cuda:0",
 ) -> dict[str, Any]:
     """Execute one supply-demand alignment run across checkpoints and synchronous probe checkpoints."""
+    # P* and eta reach this run's receipt and every downstream figure, so a pre-registered P* that
+    # was not produced through the verified-supply gate is refused before any compute is spent.
+    if p_star_info and p_star_info.get("c_inf") is not None:
+        status_doc = p_star_info.get("supply_status") or {}
+        if str(status_doc.get("schema", "")) != SUPPLY_STATUS_SCHEMA:
+            raise ValueError(
+                f"Pre-registered P* for group {cfg.group_name!r} carries c_inf="
+                f"{p_star_info.get('c_inf')} with no {SUPPLY_STATUS_SCHEMA!r} stamp; it predates the "
+                f"supply convergence gate and must be regenerated with --compute-p-star-only before "
+                f"it can size an alignment run."
+            )
     if cfg.group_name in ALIGNMENT_GROUPS:
         g_spec = ALIGNMENT_GROUPS[cfg.group_name]
         objective = canonicalize_objective(cfg.objective_override or g_spec["objective"])
@@ -392,6 +432,13 @@ def run_alignment_experiment(
         muon_lr_override=cfg.muon_lr,
         lr_mult=cfg.lr_mult,
     )
+    # Which depth-to-LR rule actually applied, so a ladder assembled from these receipts can be
+    # checked for comparability (check_ladder_lr_comparability) instead of assumed comparable.
+    eff_lr_scaling_mode = (
+        "table"
+        if cfg.lr_table_path is not None
+        else "smooth_width"
+    )
 
     m_cfg = ProportionalConfig(
         n_layers=cfg.n_layers,
@@ -420,7 +467,7 @@ def run_alignment_experiment(
     else:
         model = compiled_base
 
-    opt = build_closed_loop_optimizer(
+    opt = build_infosd_optimizer(
         model,
         optimizer_name=cfg.optimizer,
         peak_lr=eff_adamw_lr,
@@ -449,6 +496,8 @@ def run_alignment_experiment(
         start_epoch = int(ckpt["epoch"])
         global_step = int(ckpt["global_step"])
         checkpoints = list(ckpt["checkpoints"])
+        for checkpoint in checkpoints:
+            _require_homolog_calibration(checkpoint.get("L_H_cal"), checkpoint.get("delta_cal_H"))
         done_epoch_keys = {f"{float(c['epoch']):.4f}" for c in checkpoints}
 
     def _run_checkpoint_eval(ep_val: float) -> None:
@@ -577,7 +626,7 @@ def run_alignment_experiment(
             return False
         cur = checkpoints[-1]
         cur_lh = float(cur["L_H_cal"])
-        cur_dcal_h = float(cur.get("delta_cal_H", 0.0))
+        cur_dcal_h = float(cur["delta_cal_H"])
         prev_best = best_l_h_cal
         if cur_lh < best_l_h_cal:
             best_l_h_cal = cur_lh
@@ -637,7 +686,7 @@ def run_alignment_experiment(
                         toks, lens, objective, ca_coords=ca, coord_mask=cm, struct_3di=s3di, generator=gen
                     )
                     w = micro_batch_loss_weight(batch, total_step_denom, world, lengths_np=train_corpus.lengths[c_idx])
-                    with _ddp_sync_ctx(model, is_last):
+                    with ddp_sync_context(model, is_last):
                         with ac_ctx:
                             logits = model(
                                 batch.input_ids,
@@ -727,6 +776,8 @@ def run_alignment_experiment(
         "peak_lr": eff_adamw_lr,
         "muon_lr": eff_muon_lr,
         "lr_mult": float(cfg.lr_mult),
+        "lr_scaling_mode": eff_lr_scaling_mode,
+        "lr_mult_vs_width_law": width_law_lr_multiplier(eff_adamw_lr, int(cfg.n_layers), objective),
         "m_clusters": m_clusters_val,
         "n_layers": int(cfg.n_layers),
         "d_model": int(m_cfg.d_model),
@@ -740,6 +791,13 @@ def run_alignment_experiment(
         "n_holdout_sets_F": len(f_sets),
         "K_reuse": k_reuse_val,
         "c_inf": c_inf_val,
+        "c_inf_status": (p_star_info.get("c_inf_status") if c_inf_val is not None else None),
+        "c_inf_provisional": (
+            bool(p_star_info.get("c_inf_provisional")) if (c_inf_val is not None and p_star_info) else None
+        ),
+        "supply_status": (
+            dict(p_star_info["supply_status"]) if (c_inf_val is not None and p_star_info) else None
+        ),
         "P_star": p_star_val,
         "P_star_c_inf": p_star_val,
         "eta": eta_val,

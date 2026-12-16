@@ -54,3 +54,19 @@ def test_writer_emits_json_and_sha256sum_sidecar(tmp_path: Path) -> None:
     assert digest == hashlib.sha256(out.read_bytes()).hexdigest()
     assert out.with_name("receipt.json.sha256").read_text(encoding="utf-8") == f"{digest}  receipt.json\n"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["receipt.json", "receipt.json.sha256"]
+
+
+def test_corrupt_hash_matched_training_receipt_raises(tmp_path: Path) -> None:
+    from src.infosd.architectures.training import is_arch_run_completed
+    from src.infosd.supply_demand.training import is_run_completed
+
+    receipt = tmp_path / "run.json"
+    sidecar = tmp_path / "run.json.sha256"
+    receipt.write_bytes(b'{"status":')
+    for is_completed in (is_arch_run_completed, is_run_completed):
+        sidecar.write_text("mismatch  run.json\n", encoding="utf-8")
+        assert is_completed(tmp_path, "run") is False
+        digest = hashlib.sha256(receipt.read_bytes()).hexdigest()
+        sidecar.write_text(f"{digest}  run.json\n", encoding="utf-8")
+        with pytest.raises(json.JSONDecodeError):
+            is_completed(tmp_path, "run")

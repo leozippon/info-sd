@@ -13,7 +13,9 @@ Computes exact block-tree equilibrium marginals and exact analytical entropies i
      separately on unseen folds ``F`` (``L_F^{ideal}(u) -> K_global_true``) and unseen homologs ``H``
      (``delta_h_cluster^{ideal}(u) = L_F^{ideal}(u) - L_H^{ideal}(u) -> K_cluster_true``) with the same
      consistent resolution cutoff ``eps_res = 0.001 bits/res`` as empirical prequential evaluation (reporting
-     both resolution-truncated primary ``K_*_true_Mbit`` and untruncated ``K_*_untruncated_Mbit``).
+     both resolution-truncated primary ``K_*_true_Mbit`` and untruncated ``K_*_untruncated_Mbit``, and the
+     cumulative ``K_*_true_cumulative_bits`` at every ``u_ladder_tokens`` node so an estimator can be checked
+     against the analytic curve node for node rather than only at ``u = D``).
 """
 
 from __future__ import annotations
@@ -60,6 +62,11 @@ _GH_NODES = _GH_X * math.sqrt(2.0)
 _GH_WEIGHTS = _GH_W / math.sqrt(math.pi)
 
 
+def _optional_float(value: Any) -> float | None:
+    """Pass a fitted parameter through, keeping ``None`` when the fitter refused it as bound-pinned."""
+    return None if value is None else float(value)
+
+
 def _binary_entropy_bits(p: np.ndarray | float) -> np.ndarray:
     arr = np.clip(np.asarray(p, dtype=np.float64), 1e-15, 1.0 - 1e-15)
     return -(arr * np.log2(arr) + (1.0 - arr) * np.log2(1.0 - arr))
@@ -103,6 +110,21 @@ def _trapz(y: np.ndarray, x: np.ndarray) -> float:
     if hasattr(np, "trapezoid"):
         return float(np.trapezoid(y, x))
     return float(np.trapz(y, x))
+
+
+def _cumtrapz(y: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Cumulative trapezoid of ``y`` over ``x``, starting at 0 and ending at :func:`_trapz`.
+
+    The ladder integral ``K(u) = int_0^u (L(t) - L(D)) dt`` is the same quantity at every node
+    that ``_trapz`` returns at ``u = D``, so an estimator can be compared against the analytic
+    truth node for node rather than only at the endpoint.
+    """
+    y_a = np.asarray(y, dtype=np.float64)
+    x_a = np.asarray(x, dtype=np.float64)
+    out = np.zeros_like(x_a)
+    if x_a.size > 1:
+        out[1:] = np.cumsum(0.5 * (y_a[1:] + y_a[:-1]) * np.diff(x_a))
+    return out
 
 
 def _orthonormal_1body_nullspace(shape: tuple[int, ...]) -> np.ndarray:
@@ -1268,8 +1290,11 @@ def compute_synthetic_true_demand(
             k_cluster_motif_untrunc = _trapz(dh_motif_gap, u_ladder)
             k_reuse_untrunc = k_global_untrunc + k_cluster_untrunc
 
-            k_global_res = _trapz(np.maximum(0.0, lf_gap - eps_res), u_ladder)
-            k_cluster_res = _trapz(np.maximum(0.0, dh_gap - eps_res), u_ladder)
+            k_global_cum = _cumtrapz(np.maximum(0.0, lf_gap - eps_res), u_ladder)
+            k_cluster_cum = _cumtrapz(np.maximum(0.0, dh_gap - eps_res), u_ladder)
+            k_reuse_cum = k_global_cum + k_cluster_cum
+            k_global_res = float(k_global_cum[-1])
+            k_cluster_res = float(k_cluster_cum[-1])
             k_cluster_motif_res = _trapz(np.maximum(0.0, dh_motif_gap - eps_res), u_ladder)
             k_reuse_res = k_global_res + k_cluster_res
 
@@ -1286,6 +1311,11 @@ def compute_synthetic_true_demand(
                 "L_H_ideal_D": float(lh_ideal[-1]),
                 "delta_h_cluster_ideal_D": float(dh_cl_ideal[-1]),
                 # Primary resolution-floored ideal-predictor ground truth (eps_res = 0.001 bits/res)
+                # Cumulative resolution-floored ground truth K_*_true(u) along the same ladder
+                "u_ladder_tokens": [float(u) for u in u_ladder],
+                "K_global_true_cumulative_bits": [float(v) for v in k_global_cum],
+                "K_cluster_true_cumulative_bits": [float(v) for v in k_cluster_cum],
+                "K_reuse_true_cumulative_bits": [float(v) for v in k_reuse_cum],
                 "K_global_true_bits": k_global_res,
                 "K_cluster_true_bits": k_cluster_res,
                 "K_reuse_true_bits": k_reuse_res,
@@ -1346,31 +1376,51 @@ def compute_synthetic_true_demand(
             kr_res_vals = [grid_records[f"M{m}"][f"n{n_ref}"]["K_reuse_true_bits"] for m in fit_m_targets]
             ir_vals = [grid_records[f"M{m}"][f"n{n_ref}"]["I_reuse_true_bits"] for m in fit_m_targets]
 
-            fit_kc_res = fit_separated_cluster_power_law(fit_m_targets, kc_res_vals, extrapolate_m=())
-            fit_kc_untr = fit_separated_cluster_power_law(fit_m_targets, kc_untr_vals, extrapolate_m=())
-            fit_ic_motif = fit_separated_cluster_power_law(fit_m_targets, ic_motif_vals, extrapolate_m=())
-            fit_kc_motif = fit_separated_cluster_power_law(fit_m_targets, kc_motif_vals, extrapolate_m=())
+            # These are analytic ground-truth demands, not frozen-probe readouts, so there is no
+            # probe depth to keep uniform across the M ladder.
+            fit_kc_res = fit_separated_cluster_power_law(
+                fit_m_targets, kc_res_vals, probe_n_layers=None, extrapolate_m=()
+            )
+            fit_kc_untr = fit_separated_cluster_power_law(
+                fit_m_targets, kc_untr_vals, probe_n_layers=None, extrapolate_m=()
+            )
+            fit_ic_motif = fit_separated_cluster_power_law(
+                fit_m_targets, ic_motif_vals, probe_n_layers=None, extrapolate_m=()
+            )
+            fit_kc_motif = fit_separated_cluster_power_law(
+                fit_m_targets, kc_motif_vals, probe_n_layers=None, extrapolate_m=()
+            )
             row_fit: dict[str, Any] = {
                 "m_values": fit_m_targets,
                 "eps_res_cutoff": eps_res,
-                "alpha_true_fit": float(fit_kc_res["alpha"]),
+                # A None exponent means the bounded fit rested on a bound and was refused as an
+                # estimate; its bounded value is in the fit's own bound_diagnostics.
+                "alpha_true_fit": _optional_float(fit_kc_res["alpha"]),
                 "alpha_true_fit_loglog": float(fit_kc_res["alpha_loglog"]),
-                "alpha_true_fit_untruncated": float(fit_kc_untr["alpha"]),
-                "alpha_motif_only_fit": float(fit_ic_motif["alpha"]),
+                "alpha_true_fit_untruncated": _optional_float(fit_kc_untr["alpha"]),
+                "alpha_motif_only_fit": _optional_float(fit_ic_motif["alpha"]),
                 "alpha_motif_only_loglog": float(fit_ic_motif["alpha_loglog"]),
-                "alpha_motif_only_k_fit": float(fit_kc_motif["alpha"]),
-                "A_n0_cluster_fit_bits": float(fit_kc_res["A_n0"]),
+                "alpha_motif_only_k_fit": _optional_float(fit_kc_motif["alpha"]),
+                "A_n0_cluster_fit_bits": _optional_float(fit_kc_res["A_n0"]),
+                "at_bound_parameters": {
+                    "K_cluster_true": fit_kc_res["at_bound_parameters"],
+                    "K_cluster_untruncated": fit_kc_untr["at_bound_parameters"],
+                    "I_cluster_motif_only": fit_ic_motif["at_bound_parameters"],
+                    "K_cluster_motif_only": fit_kc_motif["at_bound_parameters"],
+                },
             }
             if len(fit_m_targets) >= 3:
                 fit_kr = fit_inter_cluster_power_law(
-                    fit_m_targets, kr_res_vals, fit_max_m=max(fit_m_targets), extrapolate_m=()
+                    fit_m_targets, kr_res_vals, probe_n_layers=None, fit_max_m=max(fit_m_targets), extrapolate_m=()
                 )
                 fit_ir = fit_inter_cluster_power_law(
-                    fit_m_targets, ir_vals, fit_max_m=max(fit_m_targets), extrapolate_m=()
+                    fit_m_targets, ir_vals, probe_n_layers=None, fit_max_m=max(fit_m_targets), extrapolate_m=()
                 )
-                row_fit["alpha_true_fit_K_reuse"] = float(fit_kr["alpha"])
-                row_fit["alpha_true_fit_I_reuse"] = float(fit_ir["alpha"])
-                row_fit["K_global_joint_fit_bits"] = float(fit_kr["K_global"])
+                row_fit["alpha_true_fit_K_reuse"] = _optional_float(fit_kr["alpha"])
+                row_fit["alpha_true_fit_I_reuse"] = _optional_float(fit_ir["alpha"])
+                row_fit["K_global_joint_fit_bits"] = _optional_float(fit_kr["K_global"])
+                row_fit["at_bound_parameters"]["K_reuse_true_joint"] = fit_kr["at_bound_parameters"]
+                row_fit["at_bound_parameters"]["I_reuse_true_joint"] = fit_ir["at_bound_parameters"]
             power_law_fits[f"n{n_ref}"] = row_fit
 
     # Compute exact analytical 7-pass MLM-15% conditional Bayes entropy vs joint AR entropy on equilibrium draws

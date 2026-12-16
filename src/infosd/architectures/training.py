@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import signal
 import time
 from pathlib import Path
@@ -15,13 +16,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from ..core.optimizers import (
-    DEFAULT_MUON_LR,
-    DEFAULT_MUON_MOMENTUM,
-    DEFAULT_MUON_NS_STEPS,
-    MuonWithAdamW,
-    set_optimizer_lr,
-)
+from ..core.optimizers import DEFAULT_MUON_LR, build_infosd_optimizer, set_optimizer_lr
 from ..synthetic_pool.dataset import generate_iid_aa_dataset
 from ..supply_demand.corpus import NaturalBundle, sha256_file
 from ..supply_demand.objectives import (
@@ -52,32 +47,13 @@ from .evaluation import (
     evaluate_synthetic_pool,
     load_synthetic_pool_slice,
 )
-from .spec import INPUT_VOCAB_SIZE, LN2, OPTIMIZERS, VOCAB_AA, ArchitectureRunSpec, objective_display_name
+from .spec import INPUT_VOCAB_SIZE, LN2, VOCAB_AA, ArchitectureRunSpec, objective_display_name
 from ..core.io import assert_no_forbidden_infra_strings, write_json_with_sha256
 
 ARCH_RUN_RECEIPT_SCHEMA = "architecture_suite_run"
 ARCH_CHECKPOINT_SCHEMA = "architecture_suite_ckpt"
 
 logger = logging.getLogger(__name__)
-
-
-def is_excluded_from_muon_arch(param_name: str, param: torch.Tensor) -> bool:
-    """Return True if parameter should be optimized by AdamW rather than Newton-Schulz Muon."""
-    if param.ndim != 2:
-        return True
-    lname = param_name.lower()
-    excluded_substrings = (
-        "tok_emb",
-        "lm_head",
-        "embed",
-        "w_router",
-        "router",
-        "mhc_",
-        "loop_step",
-        "loop_gate",
-        "attnres_",
-    )
-    return any(tok in lname for tok in excluded_substrings)
 
 
 def build_architecture_optimizer(
@@ -90,109 +66,19 @@ def build_architecture_optimizer(
     muon_lr: float = DEFAULT_MUON_LR,
     muon_lr_scale: float | None = None,
 ) -> tuple[torch.optim.Optimizer, dict[str, int]]:
-    """Build hybrid `Muon + AdamW` or `AdamW` optimizer.
-
-    - Dense 2D hidden matrices (attention QKV/O/Gate, SwiGLU FFN, MoE expert SwiGLU): ``Muon``
-      (Newton-Schulz 5) when ``optimizer_name == 'muon'``.
-    - Token/readout embeddings (``tok_emb``, ``lm_head``): ``AdamW`` with ``weight_decay``.
-    - 1D norms/gains, ``mHC`` Birkhoff logits, ``Looped`` step weights/gates, ``Value Residual``
-      mixing weights, and ``MoE`` router weights: ``AdamW`` with ``weight_decay = 0.0``.
-    """
-    opt_key = str(optimizer_name).strip().lower()
-    if opt_key not in OPTIMIZERS:
-        raise ValueError(f"Unsupported optimizer {optimizer_name!r}; expected {OPTIMIZERS}")
-
-    muon_params: list[nn.Parameter] = []
-    adamw_decay_params: list[nn.Parameter] = []
-    adamw_no_decay_params: list[nn.Parameter] = []
-
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
-            continue
-        lname = name.lower()
-        if opt_key == "muon" and not is_excluded_from_muon_arch(name, param):
-            muon_params.append(param)
-        elif param.ndim >= 2 and not any(
-            tok in lname
-            for tok in ("mhc_", "loop_step", "loop_gate", "w_router", "router", "attnres_")
-        ):
-            adamw_decay_params.append(param)
-        else:
-            adamw_no_decay_params.append(param)
-
-    split_summary = {
-        "n_params_muon": int(sum(p.numel() for p in muon_params)),
-        "n_params_adamw_decay": int(sum(p.numel() for p in adamw_decay_params)),
-        "n_params_adamw_no_decay": int(sum(p.numel() for p in adamw_no_decay_params)),
-    }
-
-    if opt_key == "adamw":
-        groups: list[dict[str, Any]] = []
-        if adamw_decay_params:
-            groups.append(
-                {"params": adamw_decay_params, "weight_decay": float(weight_decay), "peak_lr": float(peak_lr)}
-            )
-        if adamw_no_decay_params:
-            groups.append(
-                {"params": adamw_no_decay_params, "weight_decay": 0.0, "peak_lr": float(peak_lr)}
-            )
-        return (
-            torch.optim.AdamW(
-                groups,
-                lr=float(peak_lr),
-                betas=(0.9, 0.95),
-                eps=1e-8,
-                fused=(device.type == "cuda"),
-            ),
-            split_summary,
-        )
-
-    eff_muon_lr = (
-        float(peak_lr) * float(muon_lr_scale)
-        if muon_lr_scale is not None
-        else float(muon_lr)
+    """Build the InfoSD optimizer and record how many parameters each group owns."""
+    opt = build_infosd_optimizer(
+        model,
+        optimizer_name=optimizer_name,
+        peak_lr=peak_lr,
+        weight_decay=weight_decay,
+        device=device,
+        muon_lr=muon_lr,
+        muon_lr_scale=muon_lr_scale,
     )
-    groups = []
-    if muon_params:
-        groups.append(
-            {
-                "params": muon_params,
-                "use_muon": True,
-                "lr": eff_muon_lr,
-                "peak_lr": eff_muon_lr,
-                "momentum": DEFAULT_MUON_MOMENTUM,
-                "nesterov": True,
-                "ns_steps": DEFAULT_MUON_NS_STEPS,
-                "weight_decay": float(weight_decay),
-            }
-        )
-    if adamw_decay_params:
-        groups.append(
-            {
-                "params": adamw_decay_params,
-                "use_muon": False,
-                "lr": float(peak_lr),
-                "peak_lr": float(peak_lr),
-                "weight_decay": float(weight_decay),
-            }
-        )
-    if adamw_no_decay_params:
-        groups.append(
-            {
-                "params": adamw_no_decay_params,
-                "use_muon": False,
-                "lr": float(peak_lr),
-                "peak_lr": float(peak_lr),
-                "weight_decay": 0.0,
-            }
-        )
-
-    opt = MuonWithAdamW(
-        groups,
-        lr=float(peak_lr),
-        muon_lr=eff_muon_lr,
-        weight_decay=float(weight_decay),
-    )
+    split_summary = dict.fromkeys(("n_params_muon", "n_params_adamw_decay", "n_params_adamw_no_decay"), 0)
+    for group in opt.param_groups:
+        split_summary[f"n_params_{group['name']}"] = sum(p.numel() for p in group["params"])
     return opt, split_summary
 
 
@@ -205,15 +91,10 @@ def is_arch_run_completed(runs_dir: Path, run_id: str) -> bool:
     parts = sha_path.read_text(encoding="utf-8").strip().split()
     if not parts or parts[0] != sha256_file(json_path):
         return False
-    try:
-        doc = json.loads(json_path.read_text(encoding="utf-8"))
-    except Exception:
-        return False
-    return (
-        isinstance(doc, dict)
-        and doc.get("schema") == ARCH_RUN_RECEIPT_SCHEMA
-        and doc.get("status") == "complete"
-    )
+    doc = json.loads(json_path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"Expected an architecture run receipt object in {json_path}")
+    return doc.get("schema") == ARCH_RUN_RECEIPT_SCHEMA and doc.get("status") == "complete"
 
 
 def _fixed_sequences_to_store(seqs: np.ndarray) -> PackedSequenceStore:
@@ -260,18 +141,24 @@ def execute_architecture_run(
 
     if run_spec.pool_type == "pure_random":
         n_seq = run_spec.resolved_pure_random_n_sequences()
-        try:
-            from src.infosd.synthetic_pool import PureRandomPoolStore  # type: ignore[import-not-found]
+        if run_spec.n_sequences_override is None:
+            from ..synthetic_pool import PureRandomPoolStore
 
-            pr_ds = PureRandomPoolStore().get_dataset(
-                scale_id=run_spec.architecture.scale_id,
-                capacity_ratio=run_spec.capacity_ratio,
-                mode="single",
-            )
-            if run_spec.n_sequences_override is None and hasattr(pr_ds, "sequences"):
-                pure_random_seqs = np.ascontiguousarray(pr_ds.sequences, dtype=np.uint8)
-        except Exception:
-            pure_random_seqs = None
+            store = PureRandomPoolStore()
+            if store.pool_dir.exists() or os.environ.get("PLM_FROZEN_POOLS_ROOT"):
+                sequence_path = store.pool_dir / "seq_s.npy"
+                if not sequence_path.is_file():
+                    raise FileNotFoundError(f"Missing sequences in pure-random pool: {sequence_path}")
+                dataset = store.get_dataset(
+                    scale_id=run_spec.architecture.scale_id,
+                    capacity_ratio=run_spec.capacity_ratio,
+                    mode="single",
+                )
+                first = dataset.get_row_numpy(0)["seq"]
+                pure_random_seqs = np.empty((len(dataset), first.size), dtype=np.uint8)
+                pure_random_seqs[0] = first
+                for idx in range(1, len(dataset)):
+                    pure_random_seqs[idx] = dataset.get_row_numpy(idx)["seq"]
         if pure_random_seqs is None:
             pure_random_seqs = generate_iid_aa_dataset(
                 n_seq,
@@ -801,6 +688,5 @@ __all__ = [
     "build_architecture_optimizer",
     "execute_architecture_run",
     "is_arch_run_completed",
-    "is_excluded_from_muon_arch",
     "setup_distributed",
 ]

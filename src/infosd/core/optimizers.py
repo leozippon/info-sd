@@ -13,6 +13,18 @@ DEFAULT_MUON_MOMENTUM: float = 0.95
 DEFAULT_MUON_NS_STEPS: int = 5
 
 
+def compute_width_scaled_lr(d_model: int, *, lr_mult: float = 1.0) -> tuple[float, float]:
+    """Return AdamW and Muon peak learning rates anchored at width 128."""
+    if d_model < 1:
+        raise ValueError(f"d_model must be >= 1, got {d_model}")
+    if lr_mult <= 0.0 or not math.isfinite(lr_mult):
+        raise ValueError(f"lr_mult must be finite and positive, got {lr_mult}")
+    width_ratio = 128.0 / d_model
+    adamw_lr = min(3.0e-3, max(4.0e-4, 1.5e-3 * math.sqrt(width_ratio)))
+    muon_lr = min(0.03, max(0.008, DEFAULT_MUON_LR * width_ratio ** 0.25))
+    return lr_mult * adamw_lr, lr_mult * muon_lr
+
+
 def zeropower_via_newtonschulz5(
     grad: torch.Tensor,
     *,
@@ -23,47 +35,50 @@ def zeropower_via_newtonschulz5(
 
     Operates in bfloat16 on CUDA for throughput and float32 on CPU for numerical fidelity.
     """
-    if grad.ndim != 2:
-        raise ValueError(f"Newton-Schulz orthogonalization requires a 2D tensor, got {grad.ndim}D")
+    if grad.ndim not in (2, 3):
+        raise ValueError(f"Newton-Schulz orthogonalization requires a 2D or 3D tensor, got {grad.ndim}D")
     a, b, c = 3.4445, -4.7750, 2.0315
     orig_dtype = grad.dtype
     x = grad.bfloat16() if grad.is_cuda else grad.float()
-    transposed = False
-    if x.size(0) > x.size(1):
-        x = x.T
-        transposed = True
-    x = x / (x.norm() + float(eps))
+    transposed = x.size(-2) > x.size(-1)
+    if transposed:
+        x = x.mT
+    x = x / (x.norm(dim=(-2, -1), keepdim=True) + float(eps))
     for _ in range(int(steps)):
-        a_mat = x @ x.T
+        a_mat = x @ x.mT
         b_mat = b * a_mat + c * (a_mat @ a_mat)
         x = a * x + b_mat @ x
     if transposed:
-        x = x.T
+        x = x.mT
     return x.to(dtype=orig_dtype)
 
 
-def _is_excluded_from_muon(param_name: str, param: torch.Tensor) -> bool:
-    """Exclude 1D tensors, token/structure embeddings, and output readout heads from Muon."""
-    if param.ndim != 2:
-        return True
-    lname = param_name.lower()
-    excluded_tokens = (
-        "tok_emb",
-        "aa_emb",
-        "embed",
-        "lm_head",
-        "struct_3di_emb",
-        "struct_3di_head",
-        "pair_dist_emb",
-        "contact_head",
-        "geom_proj",
-        "se3_",
+def _uses_no_weight_decay(name: str, param: torch.Tensor, owner: nn.Module) -> bool:
+    name = name.lower()
+    parts = name.split(".")
+    leaf = parts[-1]
+    return (
+        param.ndim < 2
+        or leaf in {"bias", "a_log", "d", "dt_bias"}
+        or any(part in {"router", "w_router"} for part in parts)
+        or any(token in name for token in ("mhc_", "loop_step", "loop_gate", "attnres_"))
+        or (isinstance(owner, nn.Conv1d) and owner.groups == owner.in_channels)
     )
-    return any(tok in lname for tok in excluded_tokens)
+
+
+def _is_embedding_or_readout(name: str, owner: nn.Module) -> bool:
+    return isinstance(owner, nn.Embedding) or any(
+        token in name.lower()
+        for token in (
+            "tok_emb", "aa_emb", "embed", "lm_head", "readout", "_head", "head.",
+            "struct_3di", "pair_dist_emb", "geom_proj", "se3_", "nbr_attn", "cond_seq", "joint_3di",
+            "cond_proj", "condition_proj", "conditioning",
+        )
+    )
 
 
 class MuonWithAdamW(torch.optim.Optimizer):
-    """Hybrid optimizer applying Newton-Schulz 5 Muon to hidden 2D matrices and AdamW to the rest."""
+    """Hybrid optimizer applying Newton-Schulz 5 Muon to hidden matrices and stacked expert matrices and AdamW to the rest."""
 
     def __init__(
         self,
@@ -122,8 +137,8 @@ class MuonWithAdamW(torch.optim.Optimizer):
                     buf.mul_(momentum).add_(g)
                     update = g.add(buf, alpha=momentum) if nesterov else buf
                     orth = zeropower_via_newtonschulz5(update, steps=ns_steps)
-                    d_out, d_in = int(p.shape[0]), int(p.shape[1])
-                    aspect_scale = math.sqrt(max(1.0, float(d_out) / float(max(1, d_in))))
+                    d_out, d_in = p.shape[-2:]
+                    aspect_scale = math.sqrt(max(1.0, d_out / d_in))
                     if wd != 0.0:
                         p.mul_(1.0 - lr * wd)
                     p.add_(orth, alpha=-lr * aspect_scale)
@@ -136,10 +151,16 @@ class MuonWithAdamW(torch.optim.Optimizer):
                         raise RuntimeError("MuonWithAdamW does not support sparse gradients")
                     state = self.state[p]
                     if len(state) == 0:
-                        state["step"] = 0
+                        state["step"] = torch.zeros((), dtype=torch.float32, device=p.device)
                         state["exp_avg"] = torch.zeros_like(p)
                         state["exp_avg_sq"] = torch.zeros_like(p)
-                    state["step"] += 1
+                    step = state["step"]
+                    if not isinstance(step, torch.Tensor):
+                        # Older checkpoints stored a Python integer.
+                        step = state["step"] = torch.tensor(step, dtype=torch.float32, device=p.device)
+                    elif step.device != p.device or step.dtype != torch.float32 or step.ndim != 0:
+                        step = state["step"] = step.to(device=p.device, dtype=torch.float32).reshape(())
+                    step.add_(1)
                 if params:
                     states = [self.state[p] for p in params]
                     torch._fused_adamw_(
@@ -148,7 +169,7 @@ class MuonWithAdamW(torch.optim.Optimizer):
                         [s["exp_avg"] for s in states],
                         [s["exp_avg_sq"] for s in states],
                         [],
-                        [torch.tensor(float(s["step"]), device=p.device) for s, p in zip(states, params)],
+                        [s["step"] for s in states],
                         lr=lr,
                         beta1=float(beta1),
                         beta2=float(beta2),
@@ -161,99 +182,76 @@ class MuonWithAdamW(torch.optim.Optimizer):
         return loss
 
 
-def build_named_optimizer(
+def build_infosd_optimizer(
     model: nn.Module,
     *,
     optimizer_name: str = "adamw",
-    peak_lr: float,
-    weight_decay: float,
+    peak_lr: float | None = None,
+    weight_decay: float = 0.01,
     device: torch.device,
-    muon_lr: float = DEFAULT_MUON_LR,
+    muon_lr: float | None = None,
+    d_model: int | None = None,
+    lr_mult: float = 1.0,
     muon_lr_scale: float | None = None,
     muon_momentum: float = DEFAULT_MUON_MOMENTUM,
     muon_nesterov: bool = True,
     muon_ns_steps: int = DEFAULT_MUON_NS_STEPS,
 ) -> torch.optim.Optimizer:
-    """Create either fused AdamW or hybrid Muon + AdamW optimizer."""
+    """Create fused AdamW or hybrid Muon + AdamW, with width-based defaults when given d_model."""
     opt_key = str(optimizer_name).strip().lower()
     if opt_key not in OPTIMIZERS:
         raise ValueError(f"Unsupported optimizer {optimizer_name!r}; expected {OPTIMIZERS}")
 
-    if opt_key == "adamw":
-        decay_params: list[nn.Parameter] = []
-        no_decay_params: list[nn.Parameter] = []
-        for param in model.parameters():
-            if not param.requires_grad:
-                continue
-            if param.ndim >= 2:
-                decay_params.append(param)
-            else:
-                no_decay_params.append(param)
-        param_groups = [
-            {"params": decay_params, "weight_decay": float(weight_decay), "peak_lr": float(peak_lr)},
-            {"params": no_decay_params, "weight_decay": 0.0, "peak_lr": float(peak_lr)},
-        ]
-        use_fused = device.type == "cuda"
-        return torch.optim.AdamW(
-            param_groups,
-            lr=float(peak_lr),
-            betas=(0.9, 0.95),
-            eps=1e-8,
-            fused=use_fused,
-        )
-
-    eff_muon_lr = (
-        float(peak_lr) * float(muon_lr_scale)
-        if muon_lr_scale is not None
-        else float(muon_lr)
-    )
-    muon_params: list[nn.Parameter] = []
-    adamw_decay_params: list[nn.Parameter] = []
-    adamw_no_decay_params: list[nn.Parameter] = []
-
+    if d_model is not None:
+        adamw_width_lr, muon_width_lr = compute_width_scaled_lr(d_model, lr_mult=lr_mult)
+        if peak_lr is None:
+            peak_lr = adamw_width_lr
+        if muon_lr is None:
+            muon_lr = muon_width_lr
+    if peak_lr is None:
+        raise ValueError("Provide peak_lr or d_model to resolve the AdamW learning rate")
+    if muon_lr is None:
+        muon_lr = DEFAULT_MUON_LR
+    eff_muon_lr = float(peak_lr) * float(muon_lr_scale) if muon_lr_scale is not None else float(muon_lr)
+    params_by_group: dict[str, list[nn.Parameter]] = {
+        "muon": [],
+        "adamw_decay": [],
+        "adamw_no_decay": [],
+    }
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if not _is_excluded_from_muon(name, param):
-            muon_params.append(param)
-        elif param.ndim >= 2:
-            adamw_decay_params.append(param)
+        module_path, _, _ = name.rpartition(".")
+        owner = model.get_submodule(module_path)
+        if _uses_no_weight_decay(name, param, owner):
+            group_name = "adamw_no_decay"
+        elif (
+            opt_key == "muon"
+            and param.ndim in (2, 3)
+            and not isinstance(owner, nn.Conv1d)
+            and not _is_embedding_or_readout(name, owner)
+        ):
+            group_name = "muon"
         else:
-            adamw_no_decay_params.append(param)
+            group_name = "adamw_decay"
+        params_by_group[group_name].append(param)
 
     groups: list[dict[str, Any]] = []
-    if muon_params:
-        groups.append(
-            {
-                "params": muon_params,
-                "use_muon": True,
-                "lr": eff_muon_lr,
-                "peak_lr": eff_muon_lr,
-                "momentum": float(muon_momentum),
-                "nesterov": bool(muon_nesterov),
-                "ns_steps": int(muon_ns_steps),
-                "weight_decay": float(weight_decay),
-            }
-        )
-    if adamw_decay_params:
-        groups.append(
-            {
-                "params": adamw_decay_params,
-                "use_muon": False,
-                "lr": float(peak_lr),
-                "peak_lr": float(peak_lr),
-                "weight_decay": float(weight_decay),
-            }
-        )
-    if adamw_no_decay_params:
-        groups.append(
-            {
-                "params": adamw_no_decay_params,
-                "use_muon": False,
-                "lr": float(peak_lr),
-                "peak_lr": float(peak_lr),
-                "weight_decay": 0.0,
-            }
+    for name, params in params_by_group.items():
+        if params:
+            use_muon = name == "muon"
+            lr = eff_muon_lr if use_muon else float(peak_lr)
+            groups.append({
+                "params": params,
+                "name": name,
+                "use_muon": use_muon,
+                "lr": lr,
+                "peak_lr": lr,
+                "weight_decay": 0.0 if name == "adamw_no_decay" else float(weight_decay),
+            })
+    if opt_key == "adamw":
+        return torch.optim.AdamW(
+            groups, lr=float(peak_lr), betas=(0.9, 0.95), eps=1e-8, fused=device.type == "cuda"
         )
     return MuonWithAdamW(
         groups,

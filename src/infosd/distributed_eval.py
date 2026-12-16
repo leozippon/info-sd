@@ -310,7 +310,7 @@ def compute_distributed_temperature_calibrated_bits(
     chunk_size: int = 262_144,
     device: torch.device | None = None,
     is_distributed: bool | None = None,
-) -> dict[str, float]:
+) -> dict[str, float | bool | tuple[float, float]]:
     """Distributed exact golden-section scalar temperature calibration (Eq. 3b).
 
     Keeps token logits local on each rank and reduces only two ``float64`` scalars per
@@ -353,6 +353,8 @@ def compute_distributed_temperature_calibrated_bits(
             "optimal_temperature": float("nan"),
             "calibration_excess_bits": float("nan"),
             "Delta_cal": float("nan"),
+            "tau_at_bound": False,
+            "log_tau_bounds": log_tau_bounds,
         }
     if not use_weights or global_w_sum <= 0.0:
         use_weights = False
@@ -405,6 +407,8 @@ def compute_distributed_temperature_calibrated_bits(
         "optimal_temperature": float(opt_tau),
         "calibration_excess_bits": delta_cal,
         "Delta_cal": delta_cal,
+        "tau_at_bound": min(abs(best_log_tau - bound) for bound in log_tau_bounds) <= 1e-4,
+        "log_tau_bounds": log_tau_bounds,
     }
 
 

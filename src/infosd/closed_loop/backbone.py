@@ -5,12 +5,14 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as activation_checkpoint
+
+from ..core.optimizers import compute_width_scaled_lr as _compute_width_scaled_lr
 
 VOCAB_AA: int = 20
 SPECIAL_TOKEN_ID: int = 20  # <BOS> for AR, <MASK> for MLM/MDM
@@ -81,14 +83,7 @@ def compute_width_scaled_lr(
 ) -> tuple[float, float]:
     """Compute width-scaled (adamw_peak_lr, muon_peak_lr) anchored at d_ref=128."""
     _ = canonicalize_objective(objective)
-    if int(d_model) < 1:
-        raise ValueError(f"d_model must be >= 1, got {d_model}")
-    if float(lr_mult) <= 0.0 or not math.isfinite(float(lr_mult)):
-        raise ValueError(f"lr_mult must be finite and positive, got {lr_mult}")
-    d = float(d_model)
-    adamw_lr = float(lr_mult) * min(3.0e-3, max(4.0e-4, 1.5e-3 * math.sqrt(128.0 / d)))
-    muon_lr = float(lr_mult) * min(0.03, max(0.008, 0.02 * ((128.0 / d) ** 0.25)))
-    return float(adamw_lr), float(muon_lr)
+    return _compute_width_scaled_lr(d_model, lr_mult=lr_mult)
 
 
 def resolve_calibrated_lrs(
@@ -109,32 +104,31 @@ def resolve_calibrated_lrs(
     d_model = 32 * int(n_layers)
     adamw_lr, muon_lr = compute_width_scaled_lr(d_model, canon, lr_mult=1.0)
 
-    if lr_table_path is not None and Path(lr_table_path).is_file():
-        doc = json.loads(Path(lr_table_path).read_text(encoding="utf-8"))
+    if lr_table_path is not None:
+        path = Path(lr_table_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Calibrated LR table is missing: {path}")
+        doc = json.loads(path.read_text(encoding="utf-8"))
         entries = (doc.get("entries") or {}).get(canon) or {}
+        if not entries:
+            raise ValueError(f"Calibrated LR table has no entries for {canon}")
         if str(int(n_layers)) in entries:
             row = entries[str(int(n_layers))]
+            if not bool(row.get("stable", False)):
+                raise ValueError(f"Calibrated LR table row for {canon} at L={n_layers} is unstable")
             adamw_lr = float(row["adamw_lr"])
             muon_lr = float(row["muon_lr"])
-        elif entries:
-            # Log-linearly interpolate multiplier over d_model from calibrated anchor tiers
-            pts = sorted((int(k), float(v.get("lr_mult", 1.0))) for k, v in entries.items())
-            if pts:
-                ls = [math.log(32.0 * float(k)) for k, _ in pts]
-                ms = [m for _, m in pts]
-                x = math.log(float(d_model))
-                if x <= ls[0]:
-                    mult = ms[0]
-                elif x >= ls[-1]:
-                    mult = ms[-1]
-                else:
-                    mult = ms[-1]
-                    for i in range(len(ls) - 1):
-                        if ls[i] <= x <= ls[i + 1]:
-                            t = (x - ls[i]) / max(1e-9, ls[i + 1] - ls[i])
-                            mult = ms[i] + t * (ms[i + 1] - ms[i])
-                            break
-                adamw_lr, muon_lr = compute_width_scaled_lr(d_model, canon, lr_mult=mult)
+        else:
+            depths = sorted(map(int, entries))
+            lower = max((depth for depth in depths if depth < n_layers), default=depths[0])
+            upper = min((depth for depth in depths if depth > n_layers), default=depths[-1])
+            anchors = [entries[str(depth)] for depth in (lower, upper)]
+            if not all(bool(row.get("stable", False)) for row in anchors):
+                raise ValueError(f"Calibrated LR table uses an unstable anchor for {canon} at L={n_layers}")
+            lo_mult, hi_mult = (float(row["lr_mult"]) for row in anchors)
+            fraction = math.log(n_layers / lower) / math.log(upper / lower) if lower != upper else 0.0
+            mult = lo_mult + fraction * (hi_mult - lo_mult)
+            adamw_lr, muon_lr = compute_width_scaled_lr(d_model, canon, lr_mult=mult)
 
     adamw_lr = float(adamw_lr) * float(lr_mult)
     muon_lr = float(muon_lr) * float(lr_mult)
@@ -143,6 +137,89 @@ def resolve_calibrated_lrs(
     if muon_lr_override is not None:
         muon_lr = float(muon_lr_override)
     return float(adamw_lr), float(muon_lr)
+
+
+def width_law_lr_multiplier(peak_lr: float, n_layers: int, objective: str = "mlm_15") -> float:
+    """Return a realized AdamW peak LR as a multiplier of the width law at depth n_layers.
+
+    compute_width_scaled_lr is the only documented depth dependence of the learning rate in this
+    repository. Any residual multiplier (a calibrated-table row, an explicit --peak-lr, or an
+    lr_mult) is an undocumented second depth dependence, and because the measured per-parameter
+    capacity moves strongly with LR, two rungs that differ in this multiplier are not comparable.
+    Every receipt that participates in a ladder therefore records this number.
+    """
+    base, _ = compute_width_scaled_lr(32 * int(n_layers), objective, lr_mult=1.0)
+    lr = float(peak_lr)
+    if lr <= 0.0 or not math.isfinite(lr):
+        raise ValueError(f"peak_lr must be finite and positive, got {peak_lr}")
+    return lr / float(base)
+
+
+LADDER_LR_MULT_TOL: float = 1e-6
+
+
+def check_ladder_lr_comparability(
+    rungs: Sequence[Mapping[str, Any]],
+    *,
+    ladder: str,
+    allow_monotone_multiplier: bool = False,
+) -> dict[str, Any]:
+    """Refuse a ladder whose rungs were not trained under one LR mode and one documented multiplier rule.
+
+    Every rung must carry 'source', 'n_layers', 'lr_scaling_mode' and 'lr_mult_vs_width_law'; a rung
+    that predates those fields cannot be certified and is refused rather than assumed comparable.
+    The multiplier rule is 'constant' (the default, required whenever the rungs' readouts are
+    compared against each other, such as a c ladder) or, with allow_monotone_multiplier, monotone
+    non-increasing in depth, which is the only depth-dependent rule this repository documents: LR
+    headroom above the width law never grows with width.
+    """
+    if not rungs:
+        raise ValueError(f"LR comparability check for ladder {ladder!r} needs at least one rung, got none")
+    rows: list[tuple[int, str, float, str]] = []
+    for r in rungs:
+        src = str(r.get("source", "<unnamed>"))
+        missing = [k for k in ("n_layers", "lr_scaling_mode", "lr_mult_vs_width_law") if r.get(k) is None]
+        if missing:
+            raise ValueError(
+                f"Ladder {ladder!r} rung {src!r} is missing LR provenance {missing}; "
+                f"it cannot be certified comparable (receipts written before these fields existed must be remeasured)"
+            )
+        rows.append((int(r["n_layers"]), str(r["lr_scaling_mode"]), float(r["lr_mult_vs_width_law"]), src))
+    rows.sort()
+
+    modes = {m for _, m, _, _ in rows}
+    if len(modes) > 1:
+        detail = ", ".join(f"L{n}:{m}({s})" for n, m, _, s in rows)
+        raise ValueError(
+            f"Ladder {ladder!r} mixes LR scaling modes {sorted(modes)} across rungs [{detail}]; "
+            f"rungs of one ladder must share a single lr_scaling_mode"
+        )
+    mults = [mu for _, _, mu, _ in rows]
+    if allow_monotone_multiplier:
+        for i in range(len(rows) - 1):
+            if mults[i + 1] > mults[i] + LADDER_LR_MULT_TOL:
+                raise ValueError(
+                    f"Ladder {ladder!r} LR multiplier rises with depth: "
+                    f"L{rows[i][0]}={mults[i]:.4g} ({rows[i][3]}) -> L{rows[i + 1][0]}={mults[i + 1]:.4g} "
+                    f"({rows[i + 1][3]}); the documented rule is monotone non-increasing in depth"
+                )
+        rule = "monotone_non_increasing"
+    else:
+        if max(mults) - min(mults) > LADDER_LR_MULT_TOL:
+            detail = ", ".join(f"L{n}:{mu:.4g}({s})" for n, _, mu, s in rows)
+            raise ValueError(
+                f"Ladder {ladder!r} LR multipliers relative to the width law are not constant across rungs "
+                f"[{detail}]; a ladder whose readouts are compared against each other must hold the "
+                f"multiplier fixed so the only depth dependence is the width law"
+            )
+        rule = "constant"
+    return {
+        "ladder": str(ladder),
+        "n_rungs": len(rows),
+        "lr_scaling_mode": sorted(modes)[0],
+        "lr_multiplier_rule": rule,
+        "lr_mult_vs_width_law_by_L": {str(n): mu for n, _, mu, _ in rows},
+    }
 
 
 @dataclass(frozen=True)
@@ -914,6 +991,11 @@ def count_proportional_parameters(model: ProportionalTransformer) -> dict[str, A
         else 0
     )
     struct_p = se3 + s3di + cseq
+    out_head = int(model.lm_head.weight.numel())
+    if model.joint_3di_head is not None:
+        out_head += int(model.joint_3di_head.weight.numel())
+    if model.cont_head is not None:
+        out_head += sum(int(p.numel()) for p in model.cont_head.parameters())
     total = sum(int(p.numel()) for p in model.parameters())
     trainable = sum(int(p.numel()) for p in model.parameters() if p.requires_grad)
     core = total - emb - struct_p
@@ -926,6 +1008,8 @@ def count_proportional_parameters(model: ProportionalTransformer) -> dict[str, A
         "n_params_core": int(core),
         "n_params_backbone": int(core),
         "n_params_embedding": int(emb),
+        "n_params_output_head": int(out_head),
+        "n_params_frozen": int(total - trainable),
         "n_params_se3": int(se3),
         "n_params_struct_3di": int(s3di),
         "n_params_cond_seq": int(cseq),

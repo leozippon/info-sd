@@ -24,7 +24,7 @@ import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from ..core.io import write_json_with_sha256
-from ..core.optimizers import build_named_optimizer, set_optimizer_lr
+from ..core.optimizers import build_infosd_optimizer, set_optimizer_lr
 from .corpus import NaturalBundle, sha256_file
 from .evaluation import (
     evaluate_megascale_ddg,
@@ -214,7 +214,7 @@ def build_optimizer(
     muon_lr_scale: float | None = None,
 ) -> torch.optim.Optimizer:
     """Create fused AdamW or hybrid Muon (Newton-Schulz 5) + AdamW optimizer."""
-    return build_named_optimizer(
+    return build_infosd_optimizer(
         model,
         optimizer_name=optimizer_name,
         peak_lr=peak_lr,
@@ -254,15 +254,10 @@ def is_run_completed(runs_dir: Path, run_id: str) -> bool:
     parts = sha_path.read_text(encoding="utf-8").strip().split()
     if not parts or parts[0] != sha256_file(json_path):
         return False
-    try:
-        doc = json.loads(json_path.read_text(encoding="utf-8"))
-    except Exception:
-        return False
-    return (
-        isinstance(doc, dict)
-        and doc.get("schema") == RUN_RECEIPT_SCHEMA
-        and doc.get("status") == "complete"
-    )
+    doc = json.loads(json_path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"Expected a natural run receipt object in {json_path}")
+    return doc.get("schema") == RUN_RECEIPT_SCHEMA and doc.get("status") == "complete"
 
 
 @dataclass
@@ -310,13 +305,9 @@ class SharedLeaseManager:
     def _is_stale(self, path: Path, now: float) -> bool:
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
-            updated = float(doc.get("heartbeat_epoch_sec", 0.0))
-            return (now - updated) > self.stale_after_sec
-        except Exception:
-            try:
-                return (now - path.stat().st_mtime) > self.stale_after_sec
-            except FileNotFoundError:
-                return False
+        except FileNotFoundError:
+            return False
+        return (now - float(doc["heartbeat_epoch_sec"])) > self.stale_after_sec
 
     @staticmethod
     def _write_exclusive_lease_file(path: Path, payload: dict[str, Any]) -> None:

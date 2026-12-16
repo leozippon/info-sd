@@ -218,3 +218,46 @@ def test_mlm15_bayes_entropy_leakage_audit_stat_baselines_and_paired_sx(tmp_path
     assert c16_4["K_reuse_X_given_S_true_bits"] <= c16_4["K_reuse_X_true_bits"] + 1e-6
     assert c16_4["chain_rule_abs_error_bits"] < 1e-6
 
+
+
+def test_cumulative_true_demand_ladder_matches_endpoint_scalars() -> None:
+    """Verify K_*_true(u) is emitted on the ladder, starts at 0, never decreases, and ends on the scalars."""
+    ham = build_synthetic_hamiltonian(
+        HamiltonianConfig(master_seed=515, motif_sharing_alpha=0.7),
+        n_families=16,
+        n_seen_families=16,
+        device="cpu",
+    )
+    td = compute_synthetic_true_demand(
+        ham,
+        m_grid=(16,),
+        n_grid=(8,),
+        n_ladder_points=16,
+        device="cpu",
+        batch_size=16,
+    )
+    cell = td["grid"]["M16"]["n8"]
+
+    u = np.asarray(cell["u_ladder_tokens"], dtype=np.float64)
+    k_g = np.asarray(cell["K_global_true_cumulative_bits"], dtype=np.float64)
+    k_c = np.asarray(cell["K_cluster_true_cumulative_bits"], dtype=np.float64)
+    k_r = np.asarray(cell["K_reuse_true_cumulative_bits"], dtype=np.float64)
+
+    assert u.size == k_g.size == k_c.size == k_r.size >= 9
+    assert u[0] == 0.0 and u[-1] == pytest.approx(float(cell["D_tokens"]))
+    assert np.all(np.diff(u) > 0.0)
+
+    # The integrand is a clipped excess, so every cumulative starts at 0 and never decreases
+    for arr in (k_g, k_c, k_r):
+        assert arr[0] == 0.0
+        assert np.all(np.diff(arr) >= -1e-9)
+
+    # K_reuse(u) = K_global(u) + K_cluster(u) at every node, and each endpoint is the reported scalar
+    assert np.allclose(k_r, k_g + k_c, rtol=0.0, atol=1e-9)
+    assert float(k_g[-1]) == pytest.approx(cell["K_global_true_bits"], rel=1e-12, abs=1e-9)
+    assert float(k_c[-1]) == pytest.approx(cell["K_cluster_true_bits"], rel=1e-12, abs=1e-9)
+    assert float(k_r[-1]) == pytest.approx(cell["K_reuse_true_bits"], rel=1e-12, abs=1e-9)
+
+    # Each cumulative stays inside the untruncated endpoint budget it floors
+    assert float(k_g[-1]) <= cell["K_global_untruncated_bits"] + 1e-6
+    assert float(k_c[-1]) <= cell["K_cluster_untruncated_bits"] + 1e-6

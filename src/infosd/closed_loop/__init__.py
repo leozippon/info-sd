@@ -19,10 +19,12 @@ from .backbone import (
     RMSNorm,
     SE3GeometryEncoder,
     canonicalize_struct_mode,
+    check_ladder_lr_comparability,
     compute_width_scaled_lr,
     count_proportional_parameters,
     default_micro_batch_seqs,
     resolve_calibrated_lrs,
+    width_law_lr_multiplier,
 )
 
 __all__ = [
@@ -43,8 +45,10 @@ __all__ = [
     "STRUCT_MODES",
     "VOCAB_AA",
     "canonicalize_struct_mode",
+    "check_ladder_lr_comparability",
     "compute_width_scaled_lr",
     "count_proportional_parameters",
     "default_micro_batch_seqs",
     "resolve_calibrated_lrs",
+    "width_law_lr_multiplier",
 ]

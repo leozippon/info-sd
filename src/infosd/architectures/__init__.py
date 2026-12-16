@@ -78,7 +78,6 @@ from .training import (
     build_architecture_optimizer,
     execute_architecture_run,
     is_arch_run_completed,
-    is_excluded_from_muon_arch,
     setup_distributed,
 )
 
@@ -146,7 +145,6 @@ __all__ = [
     "execute_architecture_run",
     "extract_architecture_layer_taps",
     "is_arch_run_completed",
-    "is_excluded_from_muon_arch",
     "load_synthetic_pool_slice",
     "objective_display_name",
     "score_synthetic_ddg_zeroshot",

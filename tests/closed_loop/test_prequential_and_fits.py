@@ -1,4 +1,4 @@
-"""Unit tests for 7-pass disjoint masking, Eq. (10) calibration, derangement, prequential, and demand fits."""
+"""Unit tests for 7-pass disjoint masking, Eq. (10) calibration, derangement, and demand scaling fits."""
 from __future__ import annotations
 
 import math
@@ -26,12 +26,6 @@ from src.infosd.closed_loop.demand_fit import (
     fit_cluster_free_power_law,
     fit_inter_cluster_power_law,
     solve_intra_cluster_saturation,
-)
-from src.infosd.closed_loop.prequential import (
-    PrequentialConfig,
-    run_block_step_ladder,
-    run_disjoint_mask_7pass,
-    run_single_pass_online,
 )
 
 
@@ -76,54 +70,25 @@ def test_deranged_3d_zero_fixed_points() -> None:
     assert np.all(lengths[donor] == lengths)
 
 
-def test_prequential_estimators_mini_e2e() -> None:
-    """Run block_step_ladder, disjoint_mask_7pass, and single_pass_online on a tiny structured corpus."""
-    rng = np.random.Generator(np.random.PCG64(2026))
-    n_clusters, n_per = 6, 8
-    seqs, cids, fids, cas = [], [], [], []
-    for c in range(n_clusters):
-        motif = rng.integers(0, VOCAB_AA, size=24, dtype=np.uint8)
-        ca_base = rng.standard_normal((24, 3)).astype(np.float32) * 3.0
-        for _ in range(n_per):
-            s = motif.copy()
-            flip = rng.random(24) < 0.15
-            s[flip] = rng.integers(0, VOCAB_AA, size=int(flip.sum()), dtype=np.uint8)
-            seqs.append(s)
-            cids.append(f"c_{c}")
-            fids.append(f"f_{c}")
-            cas.append(ca_base)
-    corpus = ClosedLoopCorpus.from_sequences(seqs, cluster_ids=cids, fold_ids=fids, ca_coords_list=cas)
+@pytest.mark.parametrize("target", [0, 1])
+def test_temperature_solvers_report_bounds(target: int) -> None:
+    from src.infosd.closed_loop.data import sharded_gpu_temperature_calibration
+    from src.infosd.distributed_eval import compute_distributed_temperature_calibrated_bits
 
-    cfg = PrequentialConfig(
-        n_layers=1,
-        objective="mlm_15",
-        mode_3d="real_3d",
-        precision="fp32",
-        batch_tokens=128,
-        micro_batch_seqs=8,
-        eval_batch_size=16,
-        n_rungs=3,
-        min_rung_tokens=128,
-        rung_epochs=2,
-        rung_min_steps=4,
-        rung_max_steps=8,
-        rung_eval_every=4,
-        n_chunks=4,
-        chunk_min_steps=2,
-        chunk_max_steps=4,
-        final_replay_epochs=2,
-        final_replay_max_steps=4,
-        chunk_eval_every=2,
-        n_bootstrap=10,
-        seed=42,
-    )
-    res_block = run_block_step_ladder(corpus, cfg, device="cpu")
-    res_7p = run_disjoint_mask_7pass(corpus, cfg, device="cpu")
-    res_1p = run_single_pass_online(corpus, cfg, device="cpu")
-
-    assert res_block["K_reuse"] >= 0.0 and res_block["K_reuse_se"] >= 0.0
-    assert res_7p["K_reuse"] >= 0.0 and len(res_7p["chunks"]) == 4
-    assert res_1p["K_reuse"] >= 0.0
+    logits = torch.zeros((16, VOCAB_AA))
+    logits[:, 0] = 1.0
+    targets = torch.full((16,), target)
+    bounds = (-1.0, 1.0)
+    expected_tau = math.exp(bounds[target])
+    for solver, key in (
+        (golden_section_temperature_calibration, "tau_star"),
+        (sharded_gpu_temperature_calibration, "tau_star"),
+        (compute_distributed_temperature_calibrated_bits, "optimal_temperature"),
+    ):
+        calibrated = solver(logits, targets, log_tau_bounds=bounds)
+        assert calibrated["tau_at_bound"] is True
+        assert calibrated["log_tau_bounds"] == bounds
+        assert calibrated[key] == pytest.approx(expected_tau, rel=1e-4)
 
 
 def test_demand_fits_extrapolation_and_saturation() -> None:
@@ -131,7 +96,10 @@ def test_demand_fits_extrapolation_and_saturation() -> None:
     k_g_true, a_n0_true, alpha_true = 1.2e6, 0.35e6, 0.68
     m_vals = [16, 32, 64, 128, 256, 512]
     k_vals = [k_g_true + a_n0_true * (m ** alpha_true) for m in m_vals]
-    fit = fit_inter_cluster_power_law(m_vals, k_vals, fit_max_m=64, extrapolate_m=(128, 256, 512))
+    fit = fit_inter_cluster_power_law(
+        m_vals, k_vals, probe_n_layers=[13] * len(m_vals), fit_max_m=64, extrapolate_m=(128, 256, 512)
+    )
+    assert fit["at_bound"] is False and fit["at_bound_parameters"] == []
     assert fit["alpha"] == pytest.approx(alpha_true, abs=1e-4)
     assert fit["K_global"] == pytest.approx(k_g_true, rel=1e-4)
     assert abs(fit["blind_extrapolation"]["512"]["relative_error"]) < 1e-4
@@ -143,7 +111,10 @@ def test_demand_fits_extrapolation_and_saturation() -> None:
         k_g_true + a_true * (m_fix ** alpha_true) * ((math.log(n) / (math.log(n) + kappa_true)) ** alpha_true if n > 1 else 0.0)
         for n in n_vals
     ]
-    sat = solve_intra_cluster_saturation(n_vals, k_sat, fixed_m=m_fix, k_global=k_g_true, alpha=alpha_true)
+    sat = solve_intra_cluster_saturation(
+        n_vals, k_sat, probe_n_layers=[13] * len(n_vals), fixed_m=m_fix, k_global=k_g_true, alpha=alpha_true
+    )
+    assert sat["at_bound"] is False
     assert sat["s_at_n1"] == pytest.approx(0.0, abs=1e-8)
     assert sat["A_asymptotic_bits_per_cluster"] == pytest.approx(a_true, rel=1e-3)
     assert sat["kappa_log_saturation"] == pytest.approx(kappa_true, rel=1e-3)
@@ -156,7 +127,10 @@ def test_demand_fits_extrapolation_and_saturation() -> None:
     b_true, beta_true = 420.0, 0.62
     d_vals = [500_000, 1_000_000, 2_000_000, 4_000_000, 8_000_000, 25_000_000]
     k_cf = [k_g_true + b_true * (d ** beta_true) for d in d_vals]
-    cf_fit = fit_cluster_free_power_law(d_vals, k_cf, fit_max_d=8_000_000, extrapolate_d=(25_000_000,))
+    cf_fit = fit_cluster_free_power_law(
+        d_vals, k_cf, probe_n_layers=[13] * len(d_vals), fit_max_d=8_000_000, extrapolate_d=(25_000_000,)
+    )
+    assert cf_fit["at_bound"] is False and cf_fit["at_bound_parameters"] == []
     assert cf_fit["beta"] == pytest.approx(beta_true, abs=1e-3)
     assert abs(cf_fit["blind_extrapolation"]["25000000"]["relative_error"]) < 1e-3
 
@@ -206,150 +180,7 @@ def test_dataset_bundle_npz_schema_load(tmp_path: Path) -> None:
     assert corpus.has_3d and corpus.ca_coords_flat.shape == (15, 3)
 
 
-def test_external_reserved_and_small_corpus_rungs() -> None:
-    """Explicit reserved_corpus uses 100% of train D, and tiny ~13k corpora get multi-rung resolution."""
-    rng = np.random.Generator(np.random.PCG64(314))
-    seqs = [rng.integers(0, VOCAB_AA, size=64, dtype=np.uint8) for _ in range(64)]  # 4,096 tokens
-    res_seqs = [rng.integers(0, VOCAB_AA, size=64, dtype=np.uint8) for _ in range(16)]
-    train_c = ClosedLoopCorpus.from_sequences(seqs, cluster_ids=[f"c_{i}" for i in range(64)])
-    res_c = ClosedLoopCorpus.from_sequences(res_seqs, cluster_ids=[f"r_{i}" for i in range(16)])
-
-    cfg = PrequentialConfig(
-        n_layers=1,
-        objective="mlm_15",
-        precision="fp32",
-        micro_batch_seqs=16,
-        eval_batch_size=16,
-        n_rungs=5,
-        min_rung_tokens=16_384,  # intentionally larger than total 4,096 -> must clamp!
-        rung_epochs=2,
-        rung_min_steps=2,
-        rung_max_steps=4,
-        rung_eval_every=2,
-        n_chunks=4,
-        chunk_min_steps=2,
-        chunk_max_steps=2,
-        final_replay_max_steps=2,
-        chunk_eval_every=2,
-        n_bootstrap=5,
-        seed=7,
-    )
-    res_b = run_block_step_ladder(train_c, cfg, reserved_corpus=res_c, device="cpu")
-    assert res_b["D_tokens"] == 4096
-    assert res_b["external_reserved"] is True
-    assert len(res_b["rungs"]) >= 4
-
-    res_7 = run_disjoint_mask_7pass(train_c, cfg, reserved_corpus=res_c, device="cpu")
-    assert res_7["D_tokens"] == 4096
-    assert res_7["external_reserved"] is True
-
-
-def test_synthetic_sweep_m_cli_e2e(tmp_path: Path) -> None:
-    """Verify run_demand_prequential CLI with --corpus-kind synthetic --sweep-m."""
-    import json
-    from scripts.closed_loop.run_demand_prequential import main as demand_main
-    from src.infosd.synthetic_pool import HamiltonianConfig, build_and_freeze_synthetic_gt_100m
-
-    syn_dir = tmp_path / "syn_pool"
-    build_and_freeze_synthetic_gt_100m(
-        syn_dir,
-        ham_config=HamiltonianConfig(master_seed=111, motif_sharing_alpha=0.7),
-        n_seen_families=64,
-        n_unseen_families=64,
-        seqs_per_seen_family=4,
-        seqs_per_unseen_family=2,
-        device="cpu",
-    )
-    out_json = tmp_path / "syn_sweep.json"
-    rc = demand_main(
-        [
-            "--corpus-path",
-            str(syn_dir),
-            "--corpus-kind",
-            "synthetic",
-            "--estimator",
-            "disjoint_mask_7pass",
-            "--n-layers",
-            "1",
-            "--precision",
-            "fp32",
-            "--n-chunks",
-            "2",
-            "--chunk-min-steps",
-            "2",
-            "--chunk-max-steps",
-            "2",
-            "--final-replay-max-steps",
-            "2",
-            "--sweep-m",
-            "16",
-            "32",
-            "64",
-            "--fixed-n-per-cluster",
-            "2",
-            "--output-json",
-            str(out_json),
-        ]
-    )
-    assert rc == 0
-    doc = json.loads(out_json.read_text(encoding="utf-8"))
-    assert doc["corpus_kind"] == "synthetic"
-    assert doc["alpha"] == pytest.approx(0.7)
-    assert "delta_h_global_star" in doc and "delta_h_reuse_star" in doc
-    assert len(doc["runs"]) == 3
-    assert doc["power_law_fit"] is not None
-    assert doc["runs"][0]["external_reserved"] is True
-    assert doc["runs"][0]["n_holdout_sets"] == 3
-    assert len(doc["runs"][0]["L_D_per_set"]) == 3
-    assert len(doc["runs"][0]["K_reuse_per_set"]) == 3
-    assert "L_F" in doc["runs"][0] and "delta_h_global" in doc["runs"][0]
-    assert len(doc["runs"][0]["L_F_per_set"]) == 3
-
-    # Verify synthetic 3D conditioning (se3_jitter) loads scaffold coordinates cleanly without crash
-    out_3d = tmp_path / "syn_3d_out.json"
-    assert (
-        demand_main(
-            [
-                "--corpus-path", str(syn_dir),
-                "--corpus-kind", "synthetic",
-                "--mode-3d", "se3_jitter",
-                "--n-layers", "1",
-                "--precision", "fp32",
-                "--n-chunks", "2",
-                "--chunk-min-steps", "2",
-                "--chunk-max-steps", "2",
-                "--final-replay-max-steps", "2",
-                "--synthetic-m", "16",
-                "--fixed-n-per-cluster", "2",
-                "--output-json", str(out_3d),
-            ]
-        )
-        == 0
-    )
-
-    # Verify --sweep-n fails fast without --inter-fit-json or explicit (--k-global-fixed, --alpha-fixed)
-    with pytest.raises(ValueError, match="--inter-fit-json"):
-        demand_main(
-            [
-                "--corpus-path", str(syn_dir),
-                "--corpus-kind", "synthetic",
-                "--n-layers", "1",
-                "--precision", "fp32",
-                "--n-chunks", "2",
-                "--chunk-min-steps", "2",
-                "--chunk-max-steps", "2",
-                "--final-replay-max-steps", "2",
-                "--sweep-n", "1", "2", "4",
-                "--fixed-m", "16",
-                "--output-json", str(tmp_path / "bad_n.json"),
-            ]
-        )
-
-
-def test_three_disjoint_holdout_sets_and_5mode_conditional_contrast(tmp_path: Path) -> None:
-    """Verify auto-discovery + comma-separated multi-holdout loading and 5-mode conditional demand contrast."""
-    import json
-    from scripts.closed_loop.run_demand_prequential import main as demand_main
+def test_three_disjoint_holdout_sets_and_struct_3di_requirement(tmp_path: Path) -> None:
     from src.infosd.closed_loop.backbone import ProportionalConfig, ProportionalTransformer
     from src.infosd.closed_loop.data import evaluate_holdout_sets_nll, load_holdout_sets
 
@@ -380,13 +211,9 @@ def test_three_disjoint_holdout_sets_and_5mode_conditional_contrast(tmp_path: Pa
     assert ev3["loss_bits_per_res"] == pytest.approx(sum(ev3["loss_bits_per_res_per_set"]) / 3.0)
     assert ev3["loss_bits_per_res_se_3set"] >= 0.0
 
-    # 5-mode conditional demand contrast via run_demand_prequential.py with real struct_3di_flat in .npz
-    cdir = tmp_path / "cond_contrast"
-    cdir.mkdir()
     rng = np.random.Generator(np.random.PCG64(900))
     n_seq, seq_len = 24, 16
     toks = rng.integers(0, VOCAB_AA, size=(n_seq, seq_len), dtype=np.uint8)
-    s3di_true = rng.integers(0, VOCAB_AA, size=(n_seq, seq_len), dtype=np.uint8)
     cas = rng.standard_normal((n_seq, seq_len, 3)).astype(np.float32) * 3.0
 
     # Natural corpus lacking struct_3di_flat MUST fail fast rather than silently quantizing CA!
@@ -394,60 +221,11 @@ def test_three_disjoint_holdout_sets_and_5mode_conditional_contrast(tmp_path: Pa
     with pytest.raises(ValueError, match="struct_3di_flat"):
         no_3di_c.ensure_struct_3di()
 
-    train_npz = cdir / "train_3d.npz"
-    np.savez(
-        train_npz,
-        tokens_flat=toks.reshape(-1),
-        struct_3di_flat=s3di_true.reshape(-1),
-        offsets=np.arange(0, (n_seq + 1) * seq_len, seq_len, dtype=np.int64),
-        lengths=np.full(n_seq, seq_len, dtype=np.int32),
-        cluster_ids=np.array([f"c_{i % 6}" for i in range(n_seq)]),
-        ca_coords_flat=cas.reshape(-1, 3),
-        coord_mask_flat=np.ones(n_seq * seq_len, dtype=np.bool_),
-    )
-    loaded_3d = ClosedLoopCorpus.from_npz(train_npz)
-    assert loaded_3d.has_3di
-    assert np.array_equal(loaded_3d.ensure_struct_3di().struct_3di_flat, s3di_true.reshape(-1))
-    out_c = tmp_path / "conditional_5mode.json"
-    rc = demand_main(
-        [
-            "--corpus-path",
-            str(train_npz),
-            "--corpus-kind",
-            "natural",
-            "--estimator",
-            "disjoint_mask_7pass",
-            "--n-layers",
-            "1",
-            "--precision",
-            "fp32",
-            "--n-chunks",
-            "2",
-            "--chunk-min-steps",
-            "2",
-            "--chunk-max-steps",
-            "2",
-            "--final-replay-max-steps",
-            "2",
-            "--conditional-contrast",
-            "--output-json",
-            str(out_c),
-        ]
-    )
-    assert rc == 0
-    doc = json.loads(out_c.read_text(encoding="utf-8"))
-    assert doc["experiment"] == "demand_conditional_reduction"
-    for k in ("seq_only", "discrete_3di", "deranged_3di", "se3_jitter", "deranged_se3"):
-        assert k in doc
-    assert doc["conditional_demand_summary"]["recommended_struct_mode"] in ("discrete_3di", "se3_jitter")
-    assert "discrete_3di" in doc["conditional_demand_summary"]["by_mode"]
-    assert "se3_jitter" in doc["conditional_demand_summary"]["by_mode"]
-
 
 def test_preregistered_p_star_from_receipts(tmp_path: Path) -> None:
     """Verify Eq. (5) + Eq. (3) P* pre-registration and fail-fast on missing supply calibration."""
     import json
-    from scripts.closed_loop.run_alignment_dynamics import compute_all_preregistered_p_star
+    from scripts.closed_loop.run_alignment_dynamics import compute_all_preregistered_p_star, main as align_main
 
     dem_dir = tmp_path / "dem"
     sup_dir = tmp_path / "sup"
@@ -485,24 +263,40 @@ def test_preregistered_p_star_from_receipts(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="missing calibrated measurements"):
         compute_all_preregistered_p_star(dem_dir, sup_dir, bundle_dir=tmp_path / "bundle")
 
-    for obj, c_val, traj in (
-        ("ar", 3.2, [{"epoch": 0, "c": 0.0}, {"epoch": 150, "c": 1.4}, {"epoch": 800, "c": 3.2}]),
-        ("mlm_15", 0.72, [{"epoch": 0, "c": 0.0}, {"epoch": 150, "c": 0.01}, {"epoch": 1500, "c": 0.45}, {"epoch": 5000, "c": 0.72}]),
-        ("oa_uniform", 0.27, [{"epoch": 0, "c": 0.0}, {"epoch": 150, "c": 0.0}, {"epoch": 1500, "c": 0.0}, {"epoch": 20000, "c": 0.27}]),
+    for obj, c_val, trajectory in (
+        ("ar", 3.2, [(0, 0.0), (150, 1.4), (400, 3.2), (800, 3.2)]),
+        ("mlm_15", 0.72, [(0, 0.0), (150, 0.01), (1500, 0.45), (2500, 0.72), (5000, 0.72)]),
+        ("oa_uniform", 0.27, [(0, 0.0), (150, 0.0), (1500, 0.0), (10000, 0.27), (20000, 0.27)]),
     ):
         (sup_dir / f"c_{obj}.json").write_text(
             json.dumps(
                 {
                     "experiment": "supply_capacity_calibration",
                     "objective": obj,
+                    "n_layers": 1,
+                    "P": 1000,
+                    "P_core": 1000,
+                    "D_H0_over_P": 10.0 * c_val,
+                    "lr_scaling_mode": "smooth_width",
+                    "lr_mult_vs_width_law": 1.0,
                     "c_inf": c_val,
                     "steps_per_epoch": 25,
                     "converged_plateau": True,
-                    "trajectory": traj,
+                    "trajectory": [{"epoch": epoch, "c": c} for epoch, c in trajectory],
                 }
             ),
             encoding="utf-8",
         )
+    (dem_dir / "deranged_se3.json").write_text(
+        json.dumps({
+            "M_clusters": 64, "D_tokens": 16_000_000, "target_mode": "seq",
+            "struct_mode": "se3_jitter", "condition_mode": "deranged_se3", "K_reuse": 1.0,
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"K_reuse\(M=64, 16M \| se3_jitter\)"):
+        compute_all_preregistered_p_star(dem_dir, sup_dir, bundle_dir=tmp_path / "bundle")
+
     (dem_dir / "cond_m64.json").write_text(
         json.dumps({
             "experiment": "demand_conditional_reduction",
@@ -532,25 +326,26 @@ def test_preregistered_p_star_from_receipts(tmp_path: Path) -> None:
     assert g_mdm["P_star_c_150"] is None
     assert g_mdm["eta_c_150_by_L"]["8"] == pytest.approx(0.0)
 
+    frozen = tmp_path / "preregistered_p_star.json"
+    frozen.write_text(json.dumps({"frozen": True}), encoding="utf-8")
+    args = [
+        "--compute-p-star-only", "--demand-dir", str(dem_dir), "--supply-dir", str(sup_dir),
+        "--bundle-dir", str(tmp_path / "bundle"), "--output-json", str(frozen),
+    ]
+    with pytest.raises(FileExistsError, match="--overwrite-p-star"):
+        align_main(args)
+    assert align_main([*args, "--overwrite-p-star"]) == 0
+    assert json.loads(frozen.read_text(encoding="utf-8"))["groups"] == p_doc["groups"]
 
-def test_chunk_span_integration_per_chunk_cal_and_m1024_config(tmp_path: Path) -> None:
-    """Verify exact chunk-span integration, per-chunk Delta_cal fallback, weight_decay=0.0, and M=1024 tiers."""
+
+def test_alignment_defaults_and_inter_cluster_packed_round_trip(tmp_path: Path) -> None:
     import json
     from scripts.closed_loop.build_curated_datasets import INTER_M_LADDER, _unpack_existing_npz, emit_packed_npz
-    from scripts.closed_loop.run_demand_prequential import DEFAULT_M_VALUES
     from src.infosd.closed_loop.alignment import AlignmentRunConfig
-    from src.infosd.closed_loop.prequential import PrequentialConfig, run_disjoint_mask_7pass
-
     repo_root = Path(__file__).resolve().parents[2]
     al_cfg_json = json.loads((repo_root / "configs/closed_loop/alignment_dynamics.json").read_text(encoding="utf-8"))
-    dem_cfg_json = json.loads((repo_root / "configs/closed_loop/demand_measurement.json").read_text(encoding="utf-8"))
     assert al_cfg_json["weight_decay"] == 0.0
     assert AlignmentRunConfig(group_name="m64_mlm15", n_layers=1).weight_decay == 0.0
-    assert dem_cfg_json["inter_cluster_power_law"]["m_tiers"] == [16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
-    assert dem_cfg_json["inter_cluster_power_law"]["fit_min_m"] == 64
-    assert dem_cfg_json["inter_cluster_power_law"]["fit_max_m"] == 512
-    assert dem_cfg_json["inter_cluster_power_law"]["blind_extrapolate_m"] == [1024, 2048, 4096]
-    assert list(DEFAULT_M_VALUES) == [16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
     assert list(INTER_M_LADDER) == [16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
 
     # Verify _unpack_existing_npz round-trips packed .npz cleanly for emit-inter-m1024 prefix nesting
@@ -576,59 +371,10 @@ def test_chunk_span_integration_per_chunk_cal_and_m1024_config(tmp_path: Path) -
     assert all(np.array_equal(a, b) for a, b in zip(unp["tokens_list"], toks_l))
     assert all(np.array_equal(a, b) for a, b in zip(unp["z1_list"], z1_l))
 
-    # Verify run_disjoint_mask_7pass primary K_reuse matches nodal-trapezoid reserved-set quadrature,
-    # K_reuse_left_riemann matches left-endpoint sum, and K_reuse_stream_chunks matches raw chunk-span sum.
-    from src.infosd.closed_loop.prequential import recompute_7pass_nodal_trapezoid_from_receipt
 
-    seqs = [rng.integers(0, VOCAB_AA, size=16, dtype=np.uint8) for _ in range(24)]
-    corp = ClosedLoopCorpus.from_sequences(seqs, cluster_ids=[f"c_{i % 4}" for i in range(24)])
-    res = run_disjoint_mask_7pass(
-        corp,
-        PrequentialConfig(
-            n_layers=1,
-            precision="fp32",
-            n_chunks=3,
-            min_first_chunk_tokens=64,
-            chunk_min_steps=2,
-            chunk_max_steps=2,
-            final_replay_max_steps=2,
-            n_bootstrap=16,
-        ),
-        device="cpu",
-    )
-    spans = np.array([c["chunk_tokens"] for c in res["chunks"]], dtype=np.float64)
-    l_cks = np.array([c["L_chunk_bits_per_res"] for c in res["chunks"]], dtype=np.float64)
-    expected_stream_per_set = [
-        float(np.sum(spans * np.maximum(0.0, l_cks - float(l_ds))))
-        for l_ds in res["L_D_per_set"]
-    ]
-    lh_mat = np.array([c["L_H_cal_bits_per_res_per_set"] for c in res["chunks"]], dtype=np.float64)
-    expected_left_per_set = [
-        float(np.sum(spans * np.maximum(0.0, lh_mat[:, s_i] - float(l_ds))))
-        for s_i, l_ds in enumerate(res["L_D_cal_per_set"])
-    ]
-    recomp = recompute_7pass_nodal_trapezoid_from_receipt(res)
-    assert int(spans.sum()) == res["D_tokens"]
-    assert res["K_reuse_per_set"] == pytest.approx(recomp["K_reuse_trapz_per_set"], abs=1e-12)
-    assert res["K_reuse"] == pytest.approx(recomp["K_reuse_trapz"], abs=1e-12)
-    assert res["K_reuse_left_riemann_per_set"] == pytest.approx(expected_left_per_set, abs=1e-9)
-    assert res["K_reuse_left_riemann"] == pytest.approx(sum(expected_left_per_set) / len(expected_left_per_set), abs=1e-9)
-    assert res["K_reuse_stream_chunks_per_set"] == pytest.approx(expected_stream_per_set, abs=1e-9)
-    assert res["K_reuse_stream_chunks"] == pytest.approx(sum(expected_stream_per_set) / len(expected_stream_per_set), abs=1e-9)
-    assert "K_reuse_midpoint_trapezoid" in res
-    assert all(
-        c["replay_best_delta_cal"] is None or c["replay_best_delta_cal"] <= 0.05
-        for c in res["chunks"]
-    )
-
-
-def test_calibrated_temperature_eval_and_prequential_large_probe_overrides(tmp_path: Path) -> None:
-    """Verify temperature-scaled eval matches L_cal, prefix-calibrated 7pass/bsl mode, and CLI overrides."""
-    import json
-    from scripts.closed_loop.run_demand_prequential import main as demand_cli_main
+def test_calibrated_temperature_matches_7pass_eval() -> None:
     from src.infosd.closed_loop.backbone import ProportionalConfig, ProportionalTransformer
     from src.infosd.closed_loop.data import evaluate_corpus_nll
-    from src.infosd.closed_loop.prequential import PrequentialConfig, run_block_step_ladder, run_disjoint_mask_7pass
 
     rng = np.random.Generator(np.random.PCG64(909))
     seqs = [rng.integers(0, VOCAB_AA, size=20, dtype=np.uint8) for _ in range(24)]
@@ -654,183 +400,20 @@ def test_calibrated_temperature_eval_and_prequential_large_probe_overrides(tmp_p
     )
     assert ev_at_tau["loss_bits_per_res"] == pytest.approx(ev_raw["L_cal"], abs=1e-4)
 
-    # 2) Verify calibrated prequential scoring (delta_cal_limit=0.25) & cooldown in 7pass + bsl
-    cfg = PrequentialConfig(
-        n_layers=1,
-        precision="fp32",
-        delta_cal_limit=0.25,
-        n_rungs=2,
-        rung_epochs=2,
-        rung_min_steps=2,
-        rung_max_steps=4,
-        rung_eval_every=2,
-        n_chunks=3,
-        min_first_chunk_tokens=64,
-        chunk_new_epochs=2,
-        chunk_prefix_epochs=2,
-        chunk_min_steps=2,
-        chunk_max_steps=4,
-        final_replay_epochs=2,
-        final_replay_max_steps=4,
-        chunk_eval_every=2,
-        chunk_plateau_tol=0.0005,
-        n_bootstrap=8,
-    )
-    r7 = run_disjoint_mask_7pass(corp, cfg, f_holdout_corpus=[corp, corp, corp], device="cpu")
-    rb = run_block_step_ladder(corp, cfg, f_holdout_corpus=[corp, corp, corp], device="cpu")
-    assert "L_D_raw" in r7 and "tau_star_final" in r7
-    assert all(
-        "chunk_eval_tau" in c and "replay_best_L_cal" in c and "L_F_cal_bits_per_res" in c and "delta_h_cluster_cal" in c
-        for c in r7["chunks"]
-    )
-    assert all(
-        "L_F_cal_bits_per_res" in rg and "delta_h_cluster_cal" in rg
-        for rg in rb["rungs"]
-    )
-    for res_obj in (r7, rb):
-        assert res_obj["eps_res_cutoff"] == pytest.approx(0.001)
-        assert res_obj["K_reuse"] >= 0.0
-        assert res_obj["K_reuse_decomposed"] == pytest.approx(res_obj["K_global"] + res_obj["K_cluster"], abs=1e-9)
-        assert abs(res_obj["K_global"] + res_obj["K_cluster"] - res_obj["K_reuse"]) < 1e-9
-        assert res_obj["K_reuse_decomposed_res001"] == pytest.approx(res_obj["K_global_res001"] + res_obj["K_cluster_res001"], abs=1e-9)
-    assert rb["L_D"] == pytest.approx(rb["L_D_cal"])
-    assert rb["K_reuse"] == pytest.approx(rb["K_reuse_cal"])
-    assert "K_reuse_cal" in rb and "L_D_cal" in rb
+
+def test_separated_cluster_power_law_exact_recovery() -> None:
 
     # Verify fit_separated_cluster_power_law exact recovery of A * M^alpha
     from src.infosd.closed_loop.demand_fit import fit_separated_cluster_power_law
 
     m_s = [16, 32, 64, 128, 256, 512]
     k_cl_s = [4.2e4 * (m ** 0.7) for m in m_s]
-    sfit = fit_separated_cluster_power_law(m_s, k_cl_s, fit_max_m=128, extrapolate_m=(256, 512))
+    sfit = fit_separated_cluster_power_law(
+        m_s, k_cl_s, probe_n_layers=[13] * len(m_s), fit_max_m=128, extrapolate_m=(256, 512)
+    )
     assert sfit["alpha"] == pytest.approx(0.7, abs=1e-4)
     assert sfit["alpha_loglog"] == pytest.approx(0.7, abs=1e-4)
     assert abs(sfit["blind_extrapolation"]["512"]["relative_error"]) < 1e-4
-
-    # 3) Verify CLI accepts all new large-probe override flags cleanly
-    out_json = tmp_path / "cli_overrides.json"
-    rc = demand_cli_main(
-        [
-            "--corpus-kind",
-            "random",
-            "--random-tokens",
-            "16384",
-            "--estimator",
-            "disjoint_mask_7pass",
-            "--n-layers",
-            "1",
-            "--precision",
-            "fp32",
-            "--n-chunks",
-            "2",
-            "--n-rungs",
-            "2",
-            "--rung-epochs",
-            "2",
-            "--rung-min-steps",
-            "2",
-            "--rung-max-steps",
-            "4",
-            "--chunk-new-epochs",
-            "2",
-            "--chunk-prefix-epochs",
-            "2",
-            "--chunk-min-steps",
-            "2",
-            "--chunk-max-steps",
-            "2",
-            "--final-replay-epochs",
-            "2",
-            "--final-replay-max-steps",
-            "2",
-            "--chunk-plateau-tol",
-            "0.0005",
-            "--delta-cal-limit",
-            "0.25",
-            "--lr-mult",
-            "1.0",
-            "--output-json",
-            str(out_json),
-        ]
-    )
-    assert rc == 0 and out_json.is_file()
-    doc = json.loads(out_json.read_text(encoding="utf-8"))
-    assert "tau_star_final" in doc and "K_reuse" in doc
-
-
-def test_small_subset_step0_cal_anchor_and_recommend_probe_layers() -> None:
-    """Verify step=0 calibrated anchor prevents best_state=None / delta_cal > limit on tiny subsets."""
-    from src.infosd.closed_loop.prequential import (
-        PrequentialConfig,
-        _make_probe_model,
-        _train_steps_on_subset,
-        build_closed_loop_optimizer,
-        recommend_probe_layers,
-    )
-
-    assert recommend_probe_layers(400_000) == 8
-    assert recommend_probe_layers(1_570_000) == 10
-    assert recommend_probe_layers(3_150_000) == 13
-    assert recommend_probe_layers(6_290_000) == 16
-    assert PrequentialConfig().weight_decay == pytest.approx(0.0)
-    assert PrequentialConfig().rung_epochs == 300
-    assert PrequentialConfig().rung_min_steps == 800
-    assert PrequentialConfig().rung_max_steps == 30_000
-    assert PrequentialConfig().chunk_new_epochs == 80
-    assert PrequentialConfig().chunk_prefix_epochs == 40
-    assert PrequentialConfig().chunk_min_steps == 400
-    assert PrequentialConfig().chunk_max_steps == 10_000
-    assert PrequentialConfig().final_replay_epochs is None
-    assert PrequentialConfig().final_replay_max_steps is None
-    assert PrequentialConfig().chunk_plateau_tol == pytest.approx(0.0004)
-    assert PrequentialConfig().cooldown_fraction == pytest.approx(0.50)
-    assert PrequentialConfig().plateau_consecutive == 3
-    assert PrequentialConfig().rung_eval_every == 200
-    assert PrequentialConfig().chunk_eval_every == 200
-    assert PrequentialConfig().delta_cal_limit == pytest.approx(0.05)
-    assert PrequentialConfig().delta_cal_hard_cap == pytest.approx(0.05)
-    assert PrequentialConfig().cal_overfit_tol == pytest.approx(0.015)
-
-    rng = np.random.Generator(np.random.PCG64(123))
-    seqs = [rng.integers(0, VOCAB_AA, size=32, dtype=np.uint8) for _ in range(16)]
-    corp = ClosedLoopCorpus.from_sequences(seqs, cluster_ids=[f"c_{i % 2}" for i in range(16)])
-    res_corp = ClosedLoopCorpus.from_sequences(
-        [rng.integers(0, VOCAB_AA, size=32, dtype=np.uint8) for _ in range(8)],
-        cluster_ids=[f"c_{i % 2}" for i in range(8)],
-    )
-    # Deliberately huge LR so step >= 1 overfits & explodes delta_cal > hard cap immediately
-    cfg = PrequentialConfig(
-        n_layers=1,
-        objective="mlm_15",
-        precision="fp32",
-        peak_lr=5.0,
-        muon_lr=5.0,
-        delta_cal_limit=0.05,
-        delta_cal_hard_cap=0.05,
-        seed=7,
-    )
-    dev = torch.device("cpu")
-    raw_model, wrapped = _make_probe_model(cfg, dev)
-    opt = build_closed_loop_optimizer(wrapped, optimizer_name="muon", peak_lr=5.0, muon_lr=5.0, weight_decay=0.0, device=dev)
-    tr = _train_steps_on_subset(
-        wrapped,
-        opt,
-        corp,
-        np.arange(corp.n_sequences, dtype=np.int64),
-        n_steps=6,
-        batch_tokens=65536,
-        cfg=cfg,
-        device=dev,
-        donor_3d=None,
-        warmup_steps=1,
-        res_corpora=[res_corp],
-        eval_every=2,
-        min_steps=2,
-        track_best_cal=True,
-    )
-    assert tr["best_state"] is not None
-    assert tr["best_delta_cal"] <= cfg.delta_cal_limit
-    assert tr["best_per_seq"] is not None
 
 
 def test_fit_min_m_64_to_512_blind_extrapolation_to_4096_and_slice_helper() -> None:
@@ -851,7 +434,7 @@ def test_fit_min_m_64_to_512_blind_extrapolation_to_4096_and_slice_helper() -> N
     ]
 
     fit_r = fit_inter_cluster_power_law(
-        m_all, k_reuse, fit_min_m=64, fit_max_m=512, extrapolate_m=(1024, 2048, 4096)
+        m_all, k_reuse, probe_n_layers=[13] * len(m_all), fit_min_m=64, fit_max_m=512, extrapolate_m=(1024, 2048, 4096)
     )
     assert fit_r["fit_m_values"] == [64, 128, 256, 512]
     assert fit_r["alpha"] == pytest.approx(alpha_true, abs=1e-4)
@@ -860,7 +443,7 @@ def test_fit_min_m_64_to_512_blind_extrapolation_to_4096_and_slice_helper() -> N
         assert abs(fit_r["blind_extrapolation"][m_ex]["relative_error"]) < 1e-4
 
     fit_c = fit_separated_cluster_power_law(
-        m_all, k_clust, fit_min_m=64, fit_max_m=512, extrapolate_m=(1024, 2048, 4096)
+        m_all, k_clust, probe_n_layers=[13] * len(m_all), fit_min_m=64, fit_max_m=512, extrapolate_m=(1024, 2048, 4096)
     )
     assert fit_c["fit_m_values"] == [64, 128, 256, 512]
     assert fit_c["alpha"] == pytest.approx(alpha_true, abs=1e-4)
@@ -896,90 +479,10 @@ def test_fit_min_m_64_to_512_blind_extrapolation_to_4096_and_slice_helper() -> N
     assert sl["cluster_ids"] == [0, 0, 1, 1] and sl["seq_ids"] == ["s0", "s1", "s4", "s5"]
 
 
-def test_precision_upgrade_plateau_guard_intra_extended_direct_sat_and_syn_comparison(tmp_path: Path) -> None:
-    """Verify 4-epoch plateau guard, new CLI flags, emit-intra-extended, direct K_cluster s(n), and 6.1a comparison."""
+def test_intra_cluster_saturation_and_synthetic_comparison(tmp_path: Path) -> None:
     import json
     from scripts.closed_loop.analyze_closed_loop import build_synthetic_positive_control_comparison
     from scripts.closed_loop.build_curated_datasets import _order_nested_length_matched, build_parser
-    from scripts.closed_loop.run_demand_prequential import main as demand_cli_main
-    from src.infosd.closed_loop.prequential import (
-        PrequentialConfig,
-        _make_probe_model,
-        _train_steps_on_subset,
-        build_closed_loop_optimizer,
-    )
-
-    # 1) 4-epoch plateau guard: steps_per_epoch=4, eval_every=2 -> plateau_step_span = 16 steps
-    #    min_steps=4 initializes at step 4; 3 consecutive plateaus fire at steps 20, 36, 52 (not step 10!).
-    rng = np.random.Generator(np.random.PCG64(42))
-    seqs = [rng.integers(0, VOCAB_AA, size=16, dtype=np.uint8) for _ in range(16)]  # 256 tokens
-    corp = ClosedLoopCorpus.from_sequences(seqs, cluster_ids=[f"c_{i % 2}" for i in range(16)])
-    res_corp = ClosedLoopCorpus.from_sequences(seqs[:4], cluster_ids=["c_0", "c_1", "c_0", "c_1"])
-    cfg_pg = PrequentialConfig(
-        n_layers=1,
-        objective="mlm_15",
-        precision="fp32",
-        peak_lr=1e-6,
-        muon_lr=1e-6,
-        weight_decay=0.0,
-        delta_cal_limit=10.0,
-        seed=11,
-    )
-    dev = torch.device("cpu")
-    _, wrapped = _make_probe_model(cfg_pg, dev)
-    opt = build_closed_loop_optimizer(wrapped, optimizer_name="muon", peak_lr=1e-6, muon_lr=1e-6, weight_decay=0.0, device=dev)
-    tr = _train_steps_on_subset(
-        wrapped,
-        opt,
-        corp,
-        np.arange(corp.n_sequences, dtype=np.int64),
-        n_steps=64,
-        batch_tokens=64,  # 256 / 64 = 4 steps/epoch
-        cfg=cfg_pg,
-        device=dev,
-        donor_3d=None,
-        warmup_steps=1,
-        res_corpora=[res_corp],
-        eval_every=2,
-        plateau_tol=1e6,
-        min_steps=4,
-        track_best_cal=True,
-        cooldown_fraction=0.0,
-        plateau_consecutive=3,
-    )
-    assert tr["steps_run"] == 52
-
-    # 2) CLI flags --weight-decay, --cooldown-fraction, --plateau-tol accepted cleanly
-    out_cli = tmp_path / "cli_prec.json"
-    rc = demand_cli_main(
-        [
-            "--corpus-kind", "random",
-            "--random-tokens", "16384",
-            "--estimator", "disjoint_mask_7pass",
-            "--n-layers", "1",
-            "--precision", "fp32",
-            "--weight-decay", "0.0",
-            "--cooldown-fraction", "0.50",
-            "--plateau-tol", "0.0004",
-            "--delta-cal-hard-cap", "0.35",
-            "--cal-overfit-tol", "0.015",
-            "--rung-eval-every", "200",
-            "--lr-mult", "0.85",
-            "--n-chunks", "2",
-            "--chunk-new-epochs", "2",
-            "--chunk-prefix-epochs", "2",
-            "--chunk-min-steps", "2",
-            "--chunk-max-steps", "2",
-            "--final-replay-epochs", "2",
-            "--final-replay-max-steps", "2",
-            "--rung-epochs", "2",
-            "--rung-min-steps", "2",
-            "--rung-max-steps", "2",
-            "--output-json", str(out_cli),
-        ]
-    )
-    assert rc == 0 and out_cli.is_file()
-
     # 3) emit-intra-extended CLI registration & nested length-matched prefix ordering
     parser = build_parser()
     ns = parser.parse_args(
@@ -1017,6 +520,7 @@ def test_precision_upgrade_plateau_guard_intra_extended_direct_sat_and_syn_compa
     sat = solve_intra_cluster_saturation(
         n_vals,
         k_reuse_obs,
+        probe_n_layers=[13] * len(n_vals),
         fixed_m=m_fix,
         k_global=k_g_true,
         alpha=alpha_true,
@@ -1082,161 +586,14 @@ def test_precision_upgrade_plateau_guard_intra_extended_direct_sat_and_syn_compa
     assert cmp_doc["n_paired_runs"] == 3
     assert (syn_dir / "synthetic_positive_control_comparison.json").is_file()
     assert (syn_dir / "synthetic_positive_control_comparison.json.sha256").is_file()
+    assert cmp_doc["K_reuse_quadrature_conventions"] == ["nodal_trapezoid"]
+    assert cmp_doc["demand_receipts_refused"] == []
     series = cmp_doc["by_alpha_series"]["alpha_0.70_n96_mlm_15_block_step_ladder"]
     assert series["ground_truth_summary"]["alpha_true_fit"] == pytest.approx(0.73)
     assert series["ground_truth_summary"]["alpha_motif_only_k_fit"] == pytest.approx(0.69)
+    assert series["K_reuse_quadrature_convention"] == "nodal_trapezoid"
     assert series["empirical_fits"]["cluster_power_law_fit"]["alpha"] == pytest.approx(0.72, abs=0.05)
-
-
-def test_uniform_rung_chunk_step_budgets_and_strict_delta_cal_guardrail() -> None:
-    """Verify medium/large rungs & chunks receive uniform high step ceilings and strict best_delta_cal <= 0.05."""
-    from src.infosd.closed_loop.prequential import (
-        PrequentialConfig,
-        _compute_chunk_step_budget,
-        _compute_rung_step_budget,
-        _make_probe_model,
-        _train_steps_on_subset,
-        build_closed_loop_optimizer,
-    )
-
-    cfg = PrequentialConfig()
-    # Medium/large rungs (u >= 250k) all get uniform rung_max_steps = 30_000 and min_steps = 4_000
-    for u_tok in (250_000, 710_000, 2_560_000, 9_260_000, 33_550_000):
-        s_est, m_st = _compute_rung_step_budget(u_tok, 65_536, cfg)
-        assert s_est == cfg.rung_max_steps == 30_000
-        assert m_st == 4_000
-    # Small rungs (< 250k) get >= 4_000 steps (clamped by rung_max_steps) and min_steps <= 600
-    s_small, m_small = _compute_rung_step_budget(50_000, 16_384, cfg)
-    assert s_small >= 4_000 and m_small == 600
-
-    # Symmetric prefix & endpoint replay budget: is_final_chunk=False and is_final_chunk=True produce identical step budgets by default
-    t_nf_med, ev_nf_med, min_nf_med = _compute_chunk_step_budget(500_000, 200_000, 32_768, is_final_chunk=False, cfg=cfg)
-    t_fin_med, ev_fin_med, min_fin_med = _compute_chunk_step_budget(500_000, 200_000, 32_768, is_final_chunk=True, cfg=cfg)
-    assert (t_nf_med, ev_nf_med, min_nf_med) == (t_fin_med, ev_fin_med, min_fin_med)
-    t_nf_lg, ev_nf_lg, min_nf_lg = _compute_chunk_step_budget(8_000_000, 2_000_000, 65_536, is_final_chunk=False, cfg=cfg)
-    t_fin_lg, ev_fin_lg, min_fin_lg = _compute_chunk_step_budget(8_000_000, 2_000_000, 65_536, is_final_chunk=True, cfg=cfg)
-    assert (t_nf_lg, ev_nf_lg, min_nf_lg) == (t_fin_lg, ev_fin_lg, min_fin_lg)
-    assert t_nf_lg <= cfg.chunk_max_steps == 10_000
-
-    # Strict delta_cal <= 0.05 guardrail with smooth cooldown entry (never accepts best_state with d_cal > 0.05)
-    rng = np.random.Generator(np.random.PCG64(707))
-    seqs = [rng.integers(0, VOCAB_AA, size=32, dtype=np.uint8) for _ in range(16)]
-    corp = ClosedLoopCorpus.from_sequences(seqs, cluster_ids=[f"c_{i % 2}" for i in range(16)])
-    res_corp = ClosedLoopCorpus.from_sequences(
-        [rng.integers(0, VOCAB_AA, size=32, dtype=np.uint8) for _ in range(8)],
-        cluster_ids=[f"c_{i % 2}" for i in range(8)],
-    )
-    cfg_hot = PrequentialConfig(
-        n_layers=1,
-        objective="mlm_15",
-        precision="fp32",
-        peak_lr=5.0,
-        muon_lr=5.0,
-        seed=19,
-    )
-    dev = torch.device("cpu")
-    _, wrapped = _make_probe_model(cfg_hot, dev)
-    opt = build_closed_loop_optimizer(wrapped, optimizer_name="muon", peak_lr=5.0, muon_lr=5.0, weight_decay=0.0, device=dev)
-    tr = _train_steps_on_subset(
-        wrapped,
-        opt,
-        corp,
-        np.arange(corp.n_sequences, dtype=np.int64),
-        n_steps=12,
-        batch_tokens=65536,
-        cfg=cfg_hot,
-        device=dev,
-        donor_3d=None,
-        warmup_steps=1,
-        res_corpora=[res_corp],
-        eval_every=2,
-        min_steps=2,
-        track_best_cal=True,
-        cooldown_fraction=0.50,
-    )
-    assert tr["best_state"] is not None
-    assert tr["best_delta_cal"] <= 0.05
-    # Verify cooldown entry actually ran >= 4 steps (step 2 triggers cooldown, step 4 breaks on d_cal > 0.10)
-    assert tr["steps_run"] >= 4
-
-
-def test_multitarget_conditional_dynamic_derange_and_subordinate_modes() -> None:
-    """Verify dynamic_step derangement, struct_3di (none/seq), joint_seq_3di, and subordinate burial/ca_dist_profile Method A+B."""
-    rng = np.random.Generator(np.random.PCG64(2027))
-    n_seq, seq_len = 24, 16
-    toks = [rng.integers(0, VOCAB_AA, size=seq_len, dtype=np.uint8) for _ in range(n_seq)]
-    s3dis = [rng.integers(0, VOCAB_AA, size=seq_len, dtype=np.uint8) for _ in range(n_seq)]
-    cas = [rng.standard_normal((seq_len, 3)).astype(np.float32) * 4.0 for _ in range(n_seq)]
-    corpus = ClosedLoopCorpus.from_sequences(
-        toks,
-        cluster_ids=[f"c_{i % 6}" for i in range(n_seq)],
-        fold_ids=[f"f_{i % 6}" for i in range(n_seq)],
-        ca_coords_list=cas,
-        struct_3di_list=s3dis,
-    )
-    common = dict(
-        n_layers=1,
-        objective="mlm_15",
-        precision="fp32",
-        batch_tokens=128,
-        micro_batch_seqs=8,
-        eval_batch_size=8,
-        n_chunks=2,
-        chunk_min_steps=2,
-        chunk_max_steps=2,
-        final_replay_max_steps=2,
-        chunk_eval_every=2,
-        n_bootstrap=4,
-        seed=13,
-    )
-
-    # 1) dynamic_step deranged_3di
-    r_dyn = run_disjoint_mask_7pass(
-        corpus,
-        PrequentialConfig(**common, mode_3d="deranged_3di", deranged_mode="dynamic_step"),
-        device="cpu",
-    )
-    assert r_dyn["deranged_mode"] == "dynamic_step"
-    assert r_dyn["K_reuse"] >= 0.0
-
-    # 2) struct_3di conditioned on seq (and unconditional)
-    r_3di_seq = run_disjoint_mask_7pass(
-        corpus,
-        PrequentialConfig(**common, target_mode="struct_3di", condition_mode="seq"),
-        device="cpu",
-    )
-    assert r_3di_seq["target_mode"] == "struct_3di"
-    assert r_3di_seq["condition_mode"] == "seq"
-    assert 0.0 < r_3di_seq["H_0_empirical"] <= H_0 + 1e-6
-
-    # 3) joint_seq_3di dual parallel heads
-    r_joint = run_disjoint_mask_7pass(
-        corpus,
-        PrequentialConfig(**common, target_mode="joint_seq_3di", condition_mode="none"),
-        device="cpu",
-    )
-    assert r_joint["target_mode"] == "joint_seq_3di"
-    assert r_joint["K_reuse"] == pytest.approx(r_joint["K_reuse_seq"] + r_joint["K_reuse_struct_3di"], abs=1e-6)
-    assert r_joint["L_D"] == pytest.approx(r_joint["L_D_seq"] + r_joint["L_D_struct_3di"], abs=1e-6)
-
-    # 4) subordinate burial & ca_dist_profile reporting Method A (discrete 2*eps) + Method B (Gaussian NLL)
-    for t_sub in ("burial", "ca_dist_profile"):
-        r_sub = run_disjoint_mask_7pass(
-            corpus,
-            PrequentialConfig(
-                **common,
-                target_mode=t_sub,
-                condition_mode="seq",
-                tolerance_eps=(0.1, 0.25),
-            ),
-            device="cpu",
-        )
-        assert r_sub["target_mode"] == t_sub
-        assert set(r_sub["method_a_discrete_by_eps"].keys()) == {"0.1", "0.25"}
-        assert set(r_sub["method_b_gaussian_by_eps"].keys()) == {"0.1", "0.25"}
-        # Tighter tolerance eps=0.1 yields strictly higher prior entropy H_{0,eps} than eps=0.25
-        assert r_sub["method_b_gaussian_by_eps"]["0.1"]["H_0_eps"] > r_sub["method_b_gaussian_by_eps"]["0.25"]["H_0_eps"]
-        assert r_sub["method_a_discrete_by_eps"]["0.1"]["n_bins"] > r_sub["method_a_discrete_by_eps"]["0.25"]["n_bins"]
+    assert series["empirical_fits"]["cluster_power_law_fit"]["at_bound"] is False
 
 
 def test_pure_python_natural_extrapolation_suite_e2e(tmp_path: Path) -> None:
@@ -1421,27 +778,13 @@ def test_sharded_temperature_calibration_parity_single_and_ddp() -> None:
     mp.spawn(_ddp_sharded_cal_worker, args=(2, port, ref["L_cal"], ref["tau_star"]), nprocs=2, join=True)
 
 
-def test_audit_invariants_pruned_control_opt_restore_sync_mask_params_and_guards(tmp_path: Path) -> None:
-    """Verify matched-unpruned control, optimizer momentum restore, sync joint masking, exact_total_params, signed delta_K_cond, deranged exclusion & P* overwrite guard."""
-    import json
-    from scripts.closed_loop.build_curated_datasets import build_parser, emit_packed_npz
-    from scripts.closed_loop.run_alignment_dynamics import compute_all_preregistered_p_star, main as align_main
-    from scripts.closed_loop.run_demand_prequential import main as demand_main
+def test_parameter_counts_chain_rule_and_synchronous_masking() -> None:
     from src.infosd.closed_loop.backbone import (
         ProportionalConfig,
         ProportionalTransformer,
         count_proportional_parameters,
     )
     from src.infosd.closed_loop.data import prepare_closed_loop_batch
-    from src.infosd.closed_loop.prequential import (
-        PrequentialConfig,
-        _clone_opt_state_cpu,
-        _load_opt_state_to_device,
-        _make_probe_model,
-        _train_steps_on_subset,
-        build_closed_loop_optimizer,
-    )
-
     # 1) ProportionalConfig.exact_total_params matches count_proportional_parameters across all modes
     for mode_kw in (
         {"n_layers": 2, "struct_mode": "none"},
@@ -1457,49 +800,14 @@ def test_audit_invariants_pruned_control_opt_restore_sync_mask_params_and_guards
         counted = count_proportional_parameters(m)["n_params_total"]
         assert mc.exact_total_params == counted, f"Mismatch for {mode_kw}: {mc.exact_total_params} vs {counted}"
 
-    # 2) Signed delta_K_cond preserves negative values when k_c > k_u (no max(0, .) clamping)
+    # 2) k_c > k_u violates the chain rule, so Eq. (7) refuses to report a signed reduction: a
+    #    conditional description length cannot exceed the unconditional one, and the observed excess
+    #    means the two integrals are not on a common code-length scale.
     neg_cond = compute_conditional_demand_reduction(10.0e6, 11.5e6, 10.2e6)
-    assert neg_cond["delta_K_cond"] == pytest.approx(-1.5e6, abs=1e-6)
-    assert neg_cond["relative_reduction"] == pytest.approx(-0.15, abs=1e-6)
-
-    # 3) Optimizer state snapshot/restore matches best checkpoint, not post-overfit momentum
-    rng = np.random.Generator(np.random.PCG64(5150))
-    seqs = [rng.integers(0, VOCAB_AA, size=24, dtype=np.uint8) for _ in range(16)]
-    corp = ClosedLoopCorpus.from_sequences(seqs, cluster_ids=[f"c_{i % 2}" for i in range(16)])
-    res_c = ClosedLoopCorpus.from_sequences(seqs[:6], cluster_ids=[f"c_{i % 2}" for i in range(6)])
-    cfg_opt = PrequentialConfig(n_layers=1, precision="fp32", peak_lr=0.5, muon_lr=0.5, seed=9)
-    dev = torch.device("cpu")
-    raw_m, wrapped_m = _make_probe_model(cfg_opt, dev)
-    opt = build_closed_loop_optimizer(wrapped_m, optimizer_name="muon", peak_lr=0.5, muon_lr=0.5, weight_decay=0.0, device=dev)
-    tr = _train_steps_on_subset(
-        wrapped_m,
-        opt,
-        corp,
-        np.arange(corp.n_sequences, dtype=np.int64),
-        n_steps=6,
-        batch_tokens=65536,
-        cfg=cfg_opt,
-        device=dev,
-        donor_3d=None,
-        warmup_steps=1,
-        res_corpora=[res_c],
-        eval_every=2,
-        min_steps=2,
-        track_best_cal=True,
-    )
-    assert tr["best_opt_state"] is not None
-    # Mutate optimizer state to simulate post-overfit contamination, then restore best_opt_state
-    for st in opt.state.values():
-        for k, v in st.items():
-            if isinstance(v, torch.Tensor) and v.is_floating_point():
-                v.fill_(999.0)
-    _load_opt_state_to_device(opt, tr["best_opt_state"], dev)
-    reloaded = _clone_opt_state_cpu(opt)
-    for pid, st in tr["best_opt_state"]["state"].items():
-        for k, v in st.items():
-            if isinstance(v, torch.Tensor):
-                assert torch.allclose(reloaded["state"][pid][k], v)
-
+    assert neg_cond["delta_K_cond"] is None
+    assert neg_cond["relative_reduction"] is None
+    assert neg_cond["chain_rule_violation"]["K_reuse_cond_bits"] == pytest.approx(11.5e6)
+    assert neg_cond["chain_rule_violation"]["excess_bits"] == pytest.approx(1.5e6, abs=1e-6)
     # 4) Synchronous dual-head masking: identical seed yields identical loss_mask on valid tokens
     toks = torch.randint(0, VOCAB_AA, (4, 24))
     s3di = torch.randint(0, VOCAB_AA, (4, 24))
@@ -1512,79 +820,11 @@ def test_audit_invariants_pruned_control_opt_restore_sync_mask_params_and_guards
         b_x = prepare_closed_loop_batch(s3di, lens, obj, generator=g)
         assert torch.equal(b_s.loss_mask, b_x.loss_mask), f"Async mask for {obj}"
 
-    # 5) Deranged receipts excluded from P* resolution + frozen P* overwrite guard
-    dem_d = tmp_path / "dem_guard"
-    sup_d = tmp_path / "sup_guard"
-    bun_d = tmp_path / "bun_guard" / "supply_demand_alignment"
-    dem_d.mkdir()
-    sup_d.mkdir()
-    bun_d.mkdir(parents=True)
-    for m_cl, fn in ((64, "train_m64_16m.npz"), (1024, "train_m1024_16m.npz")):
-        tot = m_cl * 4
-        np.savez(
-            bun_d / fn,
-            tokens_flat=np.zeros(tot * 8, dtype=np.uint8),
-            offsets=np.arange(0, (tot + 1) * 8, 8, dtype=np.int64),
-            lengths=np.full(tot, 8, dtype=np.int32),
-            cluster_ids=np.repeat(np.arange(m_cl, dtype=np.int32), 4),
-            cluster_names=np.array([f"CATH:1.10.{k}" for k in range(m_cl)], dtype=str),
-        )
-    (dem_d / "inter.json").write_text(
-        json.dumps({"experiment": "demand_inter_cluster_power_law", "power_law_fit": {"K_global": 200_000.0, "alpha": 0.7}}),
-        encoding="utf-8",
-    )
-    (dem_d / "intra.json").write_text(
-        json.dumps({"experiment": "demand_intra_cluster_saturation", "saturation_fit": {"A_asymptotic_bits_per_cluster": 50_000.0, "kappa_log_saturation": 2.0}}),
-        encoding="utf-8",
-    )
-    for obj, c_v in (("ar", 3.0), ("mlm_15", 0.75), ("oa_uniform", 0.2)):
-        (sup_d / f"sup_{obj}.json").write_text(
-            json.dumps({"experiment": "supply_capacity_calibration", "objective": obj, "c_inf": c_v, "converged_plateau": True, "trajectory": [{"epoch": 0, "c": 0.0}, {"epoch": 1500, "c": c_v}]}),
-            encoding="utf-8",
-        )
-    # Plant a deranged receipt claiming se3_jitter struct_mode with huge fake K_reuse -> MUST be ignored!
-    (dem_d / "deranged_se3_fake.json").write_text(
-        json.dumps({"target_mode": "seq", "condition_mode": "deranged_se3", "mode_3d": "deranged_se3", "struct_mode": "se3_jitter", "K_reuse": 1.0, "D_tokens": 1_000_000}),
-        encoding="utf-8",
-    )
-    (dem_d / "seq_only.json").write_text(
-        json.dumps({"target_mode": "seq", "condition_mode": "none", "mode_3d": "seq_only", "struct_mode": "none", "K_reuse": 500_000.0, "D_tokens": 1_000_000}),
-        encoding="utf-8",
-    )
-    p_doc = compute_all_preregistered_p_star(dem_d, sup_d, bundle_dir=tmp_path / "bun_guard", struct_mode="se3_jitter")
-    # Without a genuine real se3_jitter receipt, delta_K_cond must remain 0.0 (deranged receipt ignored!)
-    assert p_doc["delta_K_cond"] == pytest.approx(0.0)
 
-    frozen_p = tmp_path / "preregistered_p_star.json"
-    frozen_p.write_text(json.dumps({"frozen": True}), encoding="utf-8")
-    with pytest.raises(FileExistsError, match="--overwrite-p-star"):
-        align_main(
-            [
-                "--compute-p-star-only",
-                "--demand-dir", str(dem_d),
-                "--supply-dir", str(sup_d),
-                "--bundle-dir", str(tmp_path / "bun_guard"),
-                "--p-star-json", str(frozen_p),
-                "--output-json", str(frozen_p),
-            ]
-        )
-    # Explicit --overwrite-p-star succeeds
-    assert (
-        align_main(
-            [
-                "--compute-p-star-only",
-                "--overwrite-p-star",
-                "--demand-dir", str(dem_d),
-                "--supply-dir", str(sup_d),
-                "--bundle-dir", str(tmp_path / "bun_guard"),
-                "--p-star-json", str(frozen_p),
-                "--output-json", str(frozen_p),
-            ]
-        )
-        == 0
-    )
+def test_matched_unpruned_control(tmp_path: Path) -> None:
+    from scripts.closed_loop.build_curated_datasets import build_parser, emit_packed_npz
 
-    # 6) emit-unpruned-matched-controls + --sweep-pruned-caps external holdout evaluation
+    rng = np.random.default_rng(5150)
     ds_root = tmp_path / "demand_scaling"
     c25_dir = ds_root / "cath25m_full"
     dp_dir = ds_root / "distribution_pruned"
@@ -1648,193 +888,13 @@ def test_audit_invariants_pruned_control_opt_restore_sync_mask_params_and_guards
     assert abs(matched_c.n_sequences - pruned_c.n_sequences) <= 1
     assert matched_c.total_tokens == pruned_c.total_tokens
 
-    out_dp = tmp_path / "dp_eval.json"
-    rc_dp = demand_main(
-        [
-            "--corpus-path", str(dp_dir),
-            "--corpus-kind", "natural",
-            "--estimator", "disjoint_mask_7pass",
-            "--n-layers", "1",
-            "--precision", "fp32",
-            "--n-chunks", "2",
-            "--chunk-min-steps", "2",
-            "--chunk-max-steps", "2",
-            "--sweep-pruned-caps", "4",
-            "--output-json", str(out_dp),
-        ]
-    )
-    assert rc_dp == 0
-    dp_doc = json.loads(out_dp.read_text(encoding="utf-8"))
-    assert dp_doc["external_full_distribution_holdout"] is True
-    assert len(dp_doc["runs"]) == 1 and len(dp_doc["runs_unpruned_matched"]) == 1
-    assert "unpruned_matched_control" in dp_doc["runs"][0]
-    assert dp_doc["runs"][0]["unpruned_matched_control"]["D_tokens"] == dp_doc["runs"][0]["D_tokens"]
 
 
-def test_prequential_chunk_checkpoint_resume_and_cli_cleanup(tmp_path: Path) -> None:
-    """Verify chunk/rung checkpoint interrupt & resume reproduces 7-pass and BSL cleanly and CLI deletes .pt."""
-    from scripts.closed_loop.run_demand_prequential import main as demand_main
-
-    rng = np.random.Generator(np.random.PCG64(7777))
-    seqs = [rng.integers(0, VOCAB_AA, size=20, dtype=np.uint8) for _ in range(24)]
-    corp = ClosedLoopCorpus.from_sequences(seqs, cluster_ids=[f"c_{i % 4}" for i in range(24)])
-    res_c = ClosedLoopCorpus.from_sequences(seqs[:6], cluster_ids=[f"c_{i % 4}" for i in range(6)])
-
-    base_kw = dict(
-        n_layers=1,
-        precision="fp32",
-        n_chunks=3,
-        min_first_chunk_tokens=64,
-        chunk_min_steps=2,
-        chunk_max_steps=2,
-        chunk_eval_every=2,
-        n_rungs=3,
-        rung_epochs=2,
-        rung_min_steps=2,
-        rung_max_steps=2,
-        rung_eval_every=2,
-        n_bootstrap=8,
-        seed=42,
-    )
-    # 7-pass: uninterrupted reference vs resume from chunk 1 checkpoint
-    ref_7p = run_disjoint_mask_7pass(corp, PrequentialConfig(**base_kw), reserved_corpus=res_c, device="cpu")
-    ckpt_7p = tmp_path / "ckpt_7p.pt"
-    _ = run_disjoint_mask_7pass(
-        corp, PrequentialConfig(**base_kw, checkpoint_path=ckpt_7p), reserved_corpus=res_c, device="cpu"
-    )
-    assert ckpt_7p.is_file()
-    # Roll checkpoint back to next_chunk_idx = 1 (simulating preemption after chunk 0!) and resume
-    saved = torch.load(ckpt_7p, map_location="cpu", weights_only=False)
-    saved["next_chunk_idx"] = 1
-    saved["chunk_records"] = saved["chunk_records"][:1]
-    saved["chunk_per_seq"] = saved["chunk_per_seq"][:1]
-    saved["chunk_token_spans"] = saved["chunk_token_spans"][:1]
-    saved["u_mid_points"] = saved["u_mid_points"][:1]
-    saved["l_chunk_points"] = saved["l_chunk_points"][:1]
-    saved["lh_chunk_cal_per_set"] = saved["lh_chunk_cal_per_set"][:1]
-    saved["cum_tokens"] = int(saved["chunk_records"][0]["cumulative_tokens"])
-    saved["step_cursor"] = int(saved["chunk_records"][0]["replay_steps"])
-    torch.save(saved, ckpt_7p)
-    resumed_7p = run_disjoint_mask_7pass(
-        corp, PrequentialConfig(**base_kw, checkpoint_path=ckpt_7p), reserved_corpus=res_c, device="cpu"
-    )
-    assert len(resumed_7p["chunks"]) == 3
-    assert resumed_7p["D_tokens"] == ref_7p["D_tokens"]
-    assert resumed_7p["K_reuse"] >= 0.0
-
-    # BSL: uninterrupted reference vs resume from rung 1 checkpoint
-    ref_bsl = run_block_step_ladder(corp, PrequentialConfig(**base_kw), reserved_corpus=res_c, device="cpu")
-    ckpt_bsl = tmp_path / "ckpt_bsl.pt"
-    _ = run_block_step_ladder(
-        corp, PrequentialConfig(**base_kw, checkpoint_path=ckpt_bsl), reserved_corpus=res_c, device="cpu"
-    )
-    assert ckpt_bsl.is_file()
-    saved_b = torch.load(ckpt_bsl, map_location="cpu", weights_only=False)
-    saved_b["next_rung_idx"] = 1
-    saved_b["rung_records"] = saved_b["rung_records"][:1]
-    saved_b["per_seq_matrix_set0"] = saved_b["per_seq_matrix_set0"][:1]
-    saved_b["u_points"] = saved_b["u_points"][:2]
-    saved_b["l_points"] = saved_b["l_points"][:2]
-    saved_b["l_cal_points"] = saved_b["l_cal_points"][:2]
-    saved_b["l_points_per_set"] = [x[:2] for x in saved_b["l_points_per_set"]]
-    saved_b["l_cal_points_per_set"] = [x[:2] for x in saved_b["l_cal_points_per_set"]]
-    torch.save(saved_b, ckpt_bsl)
-    resumed_bsl = run_block_step_ladder(
-        corp, PrequentialConfig(**base_kw, checkpoint_path=ckpt_bsl), reserved_corpus=res_c, device="cpu"
-    )
-    assert resumed_bsl["K_reuse"] == pytest.approx(ref_bsl["K_reuse"], abs=1e-5)
-
-    # CLI deletes --checkpoint-path once final JSON seals
-    cli_ckpt = tmp_path / "cli_demand.pt"
-    cli_out = tmp_path / "cli_demand.json"
-    rc = demand_main(
-        [
-            "--corpus-kind", "random",
-            "--random-tokens", "8192",
-            "--estimator", "disjoint_mask_7pass",
-            "--n-layers", "1",
-            "--precision", "fp32",
-            "--n-chunks", "2",
-            "--chunk-min-steps", "2",
-            "--chunk-max-steps", "2",
-            "--checkpoint-path", str(cli_ckpt),
-            "--output-json", str(cli_out),
-        ]
-    )
-    assert rc == 0 and cli_out.is_file()
-    assert not cli_ckpt.exists()
-
-
-def test_nodal_trapezoid_helper_joint_res_and_heavy_tail_pruning_control(tmp_path: Path) -> None:
-    """Verify nodal-trapezoid receipt helper (2x tail-bias fix + 1e-12 closure), joint res trajectory, and emit-heavy-tail-pruning-control."""
+def test_heavy_tail_pruning_control(tmp_path: Path) -> None:
     import json
-    from scripts.closed_loop.analyze_closed_loop import recompute_7pass_nodal_trapezoid_from_receipt
     from scripts.closed_loop.build_curated_datasets import build_parser, emit_packed_npz
 
-    # 1) Analytic single-triangle & geometric-grid test: left Riemann overcounts final triangle by exactly 2x vs nodal trapezoid
-    mock_receipt = {
-        "D_tokens": 1000,
-        "L_D_cal": 2.0,
-        "L_D_cal_per_set": [2.0, 2.0, 2.0],
-        "L_F_cal": 3.0,
-        "L_F_cal_per_set": [3.0, 3.0, 3.0],
-        "chunks": [
-            {
-                "chunk_tokens": 200,
-                "L_H_cal_bits_per_res": 4.0,
-                "L_H_cal_bits_per_res_per_set": [4.0, 4.0, 4.0],
-                "L_F_cal_bits_per_res": 4.0,
-                "L_F_cal_bits_per_res_per_set": [4.0, 4.0, 4.0],
-            },
-            {
-                "chunk_tokens": 800,
-                "L_H_cal_bits_per_res": 3.0,
-                "L_H_cal_bits_per_res_per_set": [3.0, 3.0, 3.0],
-                "L_F_cal_bits_per_res": 3.2,
-                "L_F_cal_bits_per_res_per_set": [3.2, 3.2, 3.2],
-            },
-        ],
-    }
-    # Left Riemann: 200*(4-2) + 800*(3-2) = 400 + 800 = 1200
-    # Nodal trapezoid on u=(0, 200, 1000), diff=(2, 1, 0): 0.5*200*(2+1) + 0.5*800*(1+0) = 300 + 400 = 700
-    # Global diff=(1.0, 0.2, 0.0): 0.5*200*(1.0+0.2) + 0.5*800*(0.2+0.0) = 120 + 80 = 200
-    # Cluster diff=(1.0, 0.8, 0.0): 0.5*200*(1.0+0.8) + 0.5*800*(0.8+0.0) = 180 + 320 = 500
-    rec = recompute_7pass_nodal_trapezoid_from_receipt(mock_receipt)
-    assert rec["K_reuse_left_riemann"] == pytest.approx(1200.0, abs=1e-12)
-    assert rec["K_reuse_trapz"] == pytest.approx(700.0, abs=1e-12)
-    assert rec["K_global_trapz"] == pytest.approx(200.0, abs=1e-12)
-    assert rec["K_cluster_trapz"] == pytest.approx(500.0, abs=1e-12)
-    assert rec["closure_error_bits"] < 1e-12
-
-    # 2) Joint dual-head records reserved-set nodal trajectory & stream-chunk diagnostic with exact closure
-    rng = np.random.Generator(np.random.PCG64(4242))
-    n_seq, seq_len = 24, 16
-    toks = [rng.integers(0, VOCAB_AA, size=seq_len, dtype=np.uint8) for _ in range(n_seq)]
-    s3dis = [rng.integers(0, VOCAB_AA, size=seq_len, dtype=np.uint8) for _ in range(n_seq)]
-    corp_j = ClosedLoopCorpus.from_sequences(
-        toks, cluster_ids=[f"c_{i % 6}" for i in range(n_seq)], struct_3di_list=s3dis
-    )
-    r_j = run_disjoint_mask_7pass(
-        corp_j,
-        PrequentialConfig(
-            n_layers=1,
-            precision="fp32",
-            target_mode="joint_seq_3di",
-            condition_mode="none",
-            n_chunks=3,
-            min_first_chunk_tokens=64,
-            chunk_min_steps=2,
-            chunk_max_steps=2,
-            chunk_eval_every=2,
-            seed=19,
-        ),
-        device="cpu",
-    )
-    assert all("L_seq_res" in c and "L_struct_3di_res" in c and "L_total_res" in c for c in r_j["chunks"])
-    assert abs(r_j["K_reuse_seq"] + r_j["K_reuse_struct_3di"] - r_j["K_reuse"]) < 1e-12
-    assert "K_reuse_stream_chunks" in r_j and "K_reuse_seq_stream_chunks" in r_j
-
-    # 3) emit-heavy-tail-pruning-control end-to-end: zero leakage, OMG==0, stratified reserved sets, matched-D control
+    rng = np.random.default_rng(716)
     h_dir = tmp_path / "holdouts"
     out_dir = tmp_path / "heavy_out"
     h_dir.mkdir()
@@ -1949,7 +1009,142 @@ def test_nodal_trapezoid_helper_joint_res_and_heavy_tail_pruning_control(tmp_pat
     assert all(not f.startswith("OMG:") and not f.startswith("CATH:9.99.99") for f in hdoc["cluster_counts_full"])
 
 
+def test_growth_law_fits_flag_bound_pinned_parameters() -> None:
+    """Verify Eq. (5)/(6) fits refuse to present a bound-pinned exponent as an estimate (R3).
+
+    Superlinear cluster growth and superlinear corpus growth both lie outside the theory's bounded
+    exponent set, so ``least_squares`` rests on the upper bound. Before this repair those fits
+    reported ``alpha = 1.0000`` / ``beta = 1.0000`` with no indication they were pinned.
+    """
+    from src.infosd.closed_loop.demand_fit import fit_separated_cluster_power_law
+
+    m_vals = [16, 32, 64, 128, 256, 512]
+    depths = [13] * len(m_vals)
+
+    # alpha pinned at its upper bound 1.0 and K_global at its lower bound 0 (data is pure M^1.6).
+    fit = fit_inter_cluster_power_law(
+        m_vals, [2.0e4 * (m ** 1.6) for m in m_vals], probe_n_layers=depths, fit_max_m=512, extrapolate_m=(1024,)
+    )
+    assert fit["at_bound"] is True
+    assert set(fit["at_bound_parameters"]) == {"K_global", "alpha"}
+    assert fit["alpha"] is None and fit["K_global"] is None
+    assert fit["A_n0"] is None and fit["fit_r2"] is None
+    assert fit["predictions_all_m"] == fit["blind_extrapolation"] == {}
+    assert fit["bound_diagnostics"]["alpha"]["at_upper_bound"] is True
+    assert fit["bound_diagnostics"]["alpha"]["value"] == pytest.approx(1.0, abs=1e-9)
+    assert fit["bound_diagnostics"]["K_global"]["at_lower_bound"] is True
+
+    # Separated-cluster alpha pinned at its 1.05 upper bound; the unbounded log-log readout stays.
+    sfit = fit_separated_cluster_power_law(
+        m_vals, [3.0e4 * (m ** 1.6) for m in m_vals], probe_n_layers=depths, extrapolate_m=(1024,)
+    )
+    assert sfit["at_bound"] is True and "alpha" in sfit["at_bound_parameters"]
+    assert sfit["alpha"] is None
+    assert sfit["A_n0"] is None and sfit["fit_r2"] is None
+    assert sfit["predictions_all_m"] == sfit["blind_extrapolation"] == {}
+    assert sfit["alpha_loglog"] == pytest.approx(1.6, abs=1e-6)
+
+    # beta pinned at its upper bound 1.0 (data is superlinear in D).
+    d_vals = [500_000, 1_000_000, 2_000_000, 4_000_000, 8_000_000]
+    cf = fit_cluster_free_power_law(
+        d_vals, [1.0e-3 * (d ** 1.4) for d in d_vals], probe_n_layers=depths[: len(d_vals)], extrapolate_d=(25_000_000,)
+    )
+    assert cf["at_bound"] is True and "beta" in cf["at_bound_parameters"]
+    assert cf["beta"] is None
+    assert cf["K_global"] is None and cf["B"] is None and cf["fit_r2"] is None
+    assert cf["predictions_all_d"] == cf["blind_extrapolation"] == {}
+    assert cf["bound_diagnostics"]["beta"]["rel_distance_to_upper"] == pytest.approx(0.0, abs=1e-9)
+
+    n_vals = [1, 2, 4, 16, 64, 256]
+    clusters = [10_000.0 * math.log(n) / (math.log(n) + 0.001) for n in n_vals]
+    saturation = solve_intra_cluster_saturation(
+        n_vals, [100.0 + k for k in clusters], probe_n_layers=None, fixed_m=16,
+        k_global=100.0, alpha=1.0, k_cluster_direct_bits=clusters,
+    )
+    for branch in (saturation, saturation["direct_k_cluster_fit"]):
+        assert branch["at_bound"] is True
+        assert branch["A_asymptotic_bits_per_cluster"] is None
+        assert branch["kappa_log_saturation"] is None
+        assert branch["s_at_n1"] is None
+        assert all(row["s_n_clarke_barron_fit"] is None and row["s_n_empirical"] is None for row in branch["by_n"])
+
+    # A bound-pinned Eq. (5) fit cannot be consumed as an Eq. (5) prediction.
+    from src.infosd.closed_loop.demand_fit import predict_corpus_k_reuse
+
+    with pytest.raises(ValueError, match="bound_diagnostics"):
+        predict_corpus_k_reuse(
+            [16] * 100, k_global=fit["K_global"], a_asymp=0.9e6, alpha=fit["alpha"], kappa=2.4
+        )
 
 
+def test_growth_law_fits_refuse_mixed_probe_depth() -> None:
+    """Verify a growth-law fit over rungs read at different probe depths is refused (R7).
+
+    Varying only the frozen probe depth at fixed D moves the reading by 3-15%, so a ladder that
+    deepens the probe as M grows confounds the exponent with probe capacity.
+    """
+    from src.infosd.closed_loop.demand_fit import ProbeDepthMismatchError, fit_separated_cluster_power_law
+
+    m_vals = [16, 32, 64, 128, 256, 512]
+    k_vals = [4.2e4 * (m ** 0.7) for m in m_vals]
+    laddered = [8, 10, 10, 13, 13, 20]
+
+    with pytest.raises(ProbeDepthMismatchError) as exc:
+        fit_inter_cluster_power_law(m_vals, k_vals, probe_n_layers=laddered, fit_max_m=512, extrapolate_m=())
+    assert exc.value.probe_depths == [8, 10, 13, 20]
+    assert "L8" in str(exc.value)
+
+    with pytest.raises(ProbeDepthMismatchError):
+        fit_separated_cluster_power_law(m_vals, k_vals, probe_n_layers=laddered, extrapolate_m=())
+
+    # Depths outside the fitted window do not contaminate the fit, so they must not trigger refusal.
+    ok = fit_inter_cluster_power_law(
+        m_vals, k_vals, probe_n_layers=[8, 8, 13, 13, 13, 13], fit_min_m=64, fit_max_m=512, extrapolate_m=()
+    )
+    assert ok["probe_n_layers_fitted"] == [13]
+
+    # None means "no frozen probe" (analytic ground truth), and must not be treated as a depth.
+    analytic = fit_inter_cluster_power_law(m_vals, k_vals, probe_n_layers=None, fit_max_m=512, extrapolate_m=())
+    assert analytic["probe_n_layers_fitted"] is None
 
 
+def test_closed_loop_analyzer_refuses_mixed_quadrature_and_names_each_reading() -> None:
+    """Verify the publication analyzer tags every K_reuse reading and refuses to mix quadratures (R6)."""
+    from scripts.closed_loop.analyze_closed_loop import (
+        _demand_reading,
+        _single_quadrature,
+        _stored_quadrature,
+    )
+
+    d_tok = 1_000_000
+    l_d = 2.5
+    trapz_receipt = {"estimator": "block_step_ladder", "K_reuse": 5.0e5}
+    reading, refusal = _demand_reading(trapz_receipt, "trapz")
+    assert refusal is None and reading is not None
+    assert reading["quadrature"] == "nodal_trapezoid"
+    assert reading["K_reuse"] == pytest.approx(5.0e5)
+
+    # Old stream-chunk receipts cannot be recomputed, so they are tagged as left-Riemann, not read as
+    # though they were trapezoids.
+    stream_receipt = {
+        "estimator": "disjoint_mask_7pass",
+        "D_tokens": d_tok,
+        "K_reuse": 9326.0,
+        "chunks": [{"chunk_tokens": d_tok, "L_chunk_bits_per_res": 4.3, "u_start_tokens": 0}],
+    }
+    assert _stored_quadrature(stream_receipt) == "stream_chunk_left_riemann"
+    s_reading, s_refusal = _demand_reading(stream_receipt, "stream")
+    assert s_refusal is None and s_reading is not None
+    assert s_reading["quadrature"] == "stream_chunk_left_riemann"
+
+    # A receipt whose convention cannot be named is refused outright.
+    unnamed, unnamed_refusal = _demand_reading(
+        {"estimator": "disjoint_mask_7pass", "D_tokens": d_tok, "K_reuse": 1.0}, "unnamed"
+    )
+    assert unnamed is None and unnamed_refusal is not None
+
+    assert _single_quadrature(
+        [{"quadrature": "nodal_trapezoid"}, {"quadrature": "nodal_trapezoid"}], "ok"
+    ) == "nodal_trapezoid"
+    with pytest.raises(ValueError, match="mixes K_reuse quadrature"):
+        _single_quadrature([reading, s_reading], "mixed series")

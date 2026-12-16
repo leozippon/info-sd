@@ -1,11 +1,38 @@
-"""Supply calibration runner: unsaturated V=20 random pool, WSD plateau detection, c_inf readout."""
+"""Supply calibration runner: unsaturated V=20 random pool, WSD plateau detection, per-parameter capacity readout.
+
+What this module measures
+-------------------------
+A run reports ``c = D [H_0 - L_T]_+ / P`` on a zero-rule uniform random pool. The canonical symbol
+``c_inf`` (Eq. 15) is the *asymptotic* ceiling of that quantity, and the measured value only
+estimates it when two conditions hold:
+
+1. the run has stopped gaining capacity over its last doubling of epochs
+   (``abs(late_c_rel_gain) <= plateau_rel_tol``), and
+2. the zero-rule precondition ``D H_0 >> c P`` holds, i.e. the pool is far from memorized.
+
+Otherwise the number is a **budget-limited lower bound** on ``c_inf``: more epochs, or a different
+learning rate, would move it. Receipts therefore always carry the realized epoch budget, the
+last-doubling gain, the tolerances that produced the verdict, and the LR multiplier relative to the
+width law, and ``measured_quantity`` names which of the two the value is. Stored verdict flags are
+never trusted on read: use :func:`evaluate_supply_receipt`, which re-derives the verdict from the
+receipt's own trajectory, and :func:`require_comparable_supply_ladder` before any sizing decision.
+
+Capacity denominator
+--------------------
+``c_inf`` keeps the canonical total-parameter denominator ``P``. Two companion readouts exist
+because ``P`` is not always the right denominator for a *memorization* measure: ``c_inf_core``
+excludes embeddings, output head and conditioning overhead, and ``c_inf_trainable`` excludes frozen
+parameters, which cannot hold any of the memorized bits and so inflate ``P`` without contributing
+capacity. For a frozen or large-vocabulary head, ``c_inf_trainable`` and ``c_inf_core`` are the
+readouts to compare across depth; ``head_dominated`` marks the receipts where this matters.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -14,7 +41,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from ..core.optimizers import set_optimizer_lr
+from ..core.optimizers import build_infosd_optimizer, set_optimizer_lr
 from .backbone import (
     H_0,
     LN2,
@@ -22,23 +49,25 @@ from .backbone import (
     ProportionalConfig,
     ProportionalTransformer,
     canonicalize_objective,
+    check_ladder_lr_comparability,
     compute_width_scaled_lr,
     count_proportional_parameters,
     default_micro_batch_seqs,
     resolve_calibrated_lrs,
+    width_law_lr_multiplier,
 )
 from .data import (
     ClosedLoopCorpus,
     _autocast_ctx,
     _mean_and_se,
     compute_closed_loop_loss,
+    ddp_sync_context,
     evaluate_holdout_sets_nll,
     gaussian_tolerance_h0_bits,
     gaussian_tolerance_nll_bits,
     prepare_closed_loop_batch,
     sanitize_json,
 )
-from .prequential import _ddp_sync_ctx, build_closed_loop_optimizer
 
 VALID_TARGET_HEADS: tuple[str, ...] = (
     "aa20",
@@ -48,6 +77,32 @@ VALID_TARGET_HEADS: tuple[str, ...] = (
     "cont_geom_eps",
 )
 VALID_LR_SCALING_MODES: tuple[str, ...] = ("smooth_width", "table")
+
+# Log-doubling plateau criterion. A run counts as plateaued only when c has stopped moving over its
+# last doubling of epochs, both relatively and absolutely, above a floor that excludes pre-takeoff
+# runs. Single source for the runner, for SupplyCalibrationConfig defaults, and for the reader-side
+# recomputation that re-derives the verdict of a receipt written under an older criterion.
+PLATEAU_REL_TOL: float = 0.015
+PLATEAU_ABS_TOL_BPP: float = 0.02
+MIN_C_FOR_PLATEAU: float = 0.05
+
+# Zero-rule precondition D H_0 >> c P of Eq. (15). The pool is sized so that D H_0 / P equals
+# target_bits_per_param exactly, so the headroom r = D H_0 / (c P) = target / c, and 1 / r is
+# exactly the fraction of the pool's entropy the model has already memorized. The bar below leaves
+# at least 7/8 of the pool unlearned, so the pool cannot be the binding constraint on [H_0 - L_T]_+
+# and the residual saturation bias on c stays near the 3-set standard error of the measurement.
+ZERO_RULE_HEADROOM_MIN: float = 8.0
+
+# Largest spread in non-core parameter fraction tolerated between rungs of one c ladder. Above this
+# a shrinking head fraction alone moves c across rungs by more than the measurement's own
+# late-doubling drift, so an accounting artifact would read as a capacity gain.
+LADDER_NON_CORE_FRACTION_SPREAD_MAX: float = 0.05
+
+# Output-head share of P above which the total-P readout of c is dominated by head accounting.
+HEAD_DOMINATED_FRACTION: float = 0.10
+
+SUPPLY_STATUS_SCHEMA: str = "infosd_supply_status"
+WAIVABLE_SUPPLY_CONDITIONS: tuple[str, ...] = ("converged_plateau", "zero_rule_headroom")
 
 
 def default_max_epochs_for_objective(objective: str) -> int:
@@ -89,10 +144,10 @@ class SupplyCalibrationConfig:
     micro_batch_seqs: int | None = None
     warmup_epochs: int = 4
     min_epochs_before_plateau: int = 40
-    min_c_for_plateau: float = 0.05
+    min_c_for_plateau: float = MIN_C_FOR_PLATEAU
     max_epochs: int | None = None
-    plateau_rel_tol: float = 0.015
-    plateau_abs_tol_bpp: float = 0.02
+    plateau_rel_tol: float = PLATEAU_REL_TOL
+    plateau_abs_tol_bpp: float = PLATEAU_ABS_TOL_BPP
     plateau_consecutive_checks: int = 2
     cooldown_fraction: float = 0.10
     use_compile: bool = False
@@ -145,6 +200,248 @@ def generate_unsaturated_random_pool(
 ALIGNMENT_MATCHED_STEPS: int = 37_500  # 150 epochs * 250 steps/epoch in alignment dynamics
 
 
+def _lookup_c_at_half_epoch(trajectory: Sequence[Mapping[str, Any]], epoch: int) -> float | None:
+    """Return recorded c(E/2) (interpolated across trajectory epochs) for strict log-doubling plateau check."""
+    if not trajectory or epoch < 2:
+        return None
+    half_ep = 0.5 * float(epoch)
+    pts = [(float(r["epoch"]), float(r["c"])) for r in trajectory if "epoch" in r and "c" in r]
+    if not pts or pts[0][0] > half_ep:
+        return None
+    eps = np.asarray([p[0] for p in pts], dtype=np.float64)
+    cs = np.asarray([p[1] for p in pts], dtype=np.float64)
+    return float(np.interp(half_ep, eps, cs))
+
+
+def evaluate_plateau(
+    trajectory: Sequence[Mapping[str, Any]],
+    *,
+    rel_tol: float = PLATEAU_REL_TOL,
+    abs_tol_bpp: float = PLATEAU_ABS_TOL_BPP,
+    min_c: float = MIN_C_FOR_PLATEAU,
+) -> dict[str, Any]:
+    """Derive the log-doubling plateau verdict from a capacity trajectory alone.
+
+    Shared by the runner and by the reader-side recomputation so one criterion produces every
+    verdict. A trajectory that does not span a full epoch doubling cannot be judged: that case is
+    reported as ``capacity_status='unevaluable'`` with ``converged_plateau=False``, never as
+    converged.
+    """
+    recs = [r for r in trajectory if "epoch" in r and "c" in r]
+    if not recs:
+        return {
+            "converged_plateau": False,
+            "capacity_status": "unevaluable",
+            "final_epoch": None,
+            "final_c": None,
+            "c_at_half_budget": None,
+            "late_c_rel_gain": None,
+            "plateau_rel_tol": float(rel_tol),
+            "plateau_abs_tol_bpp": float(abs_tol_bpp),
+            "min_c_for_plateau": float(min_c),
+            "unevaluable_reason": "trajectory holds no (epoch, c) points",
+        }
+    final = recs[-1]
+    final_ep = int(round(float(final["epoch"])))
+    final_c = float(final["c"])
+    c_half = _lookup_c_at_half_epoch(recs[:-1], final_ep)
+    out: dict[str, Any] = {
+        "final_epoch": final_ep,
+        "final_c": final_c,
+        "c_at_half_budget": c_half,
+        "plateau_rel_tol": float(rel_tol),
+        "plateau_abs_tol_bpp": float(abs_tol_bpp),
+        "min_c_for_plateau": float(min_c),
+    }
+    if c_half is None:
+        out.update({
+            "converged_plateau": False,
+            "capacity_status": "unevaluable",
+            "late_c_rel_gain": None,
+            "unevaluable_reason": f"trajectory does not reach E/2 = {0.5 * final_ep} below its final epoch {final_ep}",
+        })
+        return out
+    late_rel_gain = (final_c - c_half) / max(abs(final_c), 1e-6)
+    converged = bool(
+        final_c >= float(min_c)
+        and final_c >= c_half - float(abs_tol_bpp)
+        and abs(late_rel_gain) <= float(rel_tol)
+    )
+    out.update({
+        "late_c_rel_gain": float(late_rel_gain),
+        "converged_plateau": converged,
+        "capacity_status": "converged_plateau" if converged else "budget_limited",
+    })
+    return out
+
+
+def _receipt_plateau_tolerances(doc: Mapping[str, Any]) -> dict[str, float]:
+    """Resolve the plateau tolerances a receipt was judged under, falling back to the current criterion."""
+    return {
+        "rel_tol": float(doc["plateau_rel_tol"]) if doc.get("plateau_rel_tol") is not None else PLATEAU_REL_TOL,
+        "abs_tol_bpp": (
+            float(doc["plateau_abs_tol_bpp"]) if doc.get("plateau_abs_tol_bpp") is not None else PLATEAU_ABS_TOL_BPP
+        ),
+        "min_c": float(doc["min_c_for_plateau"]) if doc.get("min_c_for_plateau") is not None else MIN_C_FOR_PLATEAU,
+    }
+
+
+def evaluate_supply_receipt(doc: Mapping[str, Any], *, source: str) -> dict[str, Any]:
+    """Re-derive one supply receipt's convergence verdict and zero-rule headroom from its own record.
+
+    The stored ``converged_plateau`` / ``capacity_status`` flags are never trusted: receipts written
+    under an earlier criterion carry flags that contradict their own recorded ``late_c_rel_gain``.
+    ``stale_converged_flag`` marks that disagreement so it is visible rather than silently corrected.
+    """
+    if str(doc.get("experiment", "")) != "supply_capacity_calibration":
+        raise ValueError(
+            f"Supply receipt {source!r} has experiment={doc.get('experiment')!r}; "
+            f"expected 'supply_capacity_calibration'"
+        )
+    if doc.get("c_inf") is None:
+        raise ValueError(f"Supply receipt {source!r} has no c_inf and cannot be evaluated")
+    tols = _receipt_plateau_tolerances(doc)
+    verdict = evaluate_plateau(list(doc.get("trajectory") or []), **tols)
+    c_val = float(doc["c_inf"])
+
+    p_total = float(doc["P"]) if doc.get("P") is not None else None
+    if doc.get("D_H0_over_P") is not None:
+        d_h0_over_p: float | None = float(doc["D_H0_over_P"])
+    elif doc.get("D") is not None and doc.get("H_0") is not None and p_total:
+        d_h0_over_p = float(doc["D"]) * float(doc["H_0"]) / p_total
+    else:
+        d_h0_over_p = None
+    headroom = (d_h0_over_p / c_val) if (d_h0_over_p is not None and c_val > 0.0) else None
+
+    p_core = float(doc["P_core"]) if doc.get("P_core") is not None else None
+    non_core_fraction = (1.0 - p_core / p_total) if (p_core is not None and p_total) else None
+    p_trainable = float(doc["P_trainable"]) if doc.get("P_trainable") is not None else None
+    frozen_fraction = (1.0 - p_trainable / p_total) if (p_trainable is not None and p_total) else None
+
+    peak_lr = doc.get("peak_lr")
+    n_layers = doc.get("n_layers")
+    lr_mult_vs_law: float | None = doc.get("lr_mult_vs_width_law")
+    if lr_mult_vs_law is None and peak_lr is not None and n_layers is not None:
+        lr_mult_vs_law = width_law_lr_multiplier(float(peak_lr), int(n_layers), str(doc["objective"]))
+
+    stored_conv = doc.get("converged_plateau")
+    failed: list[str] = []
+    if verdict["capacity_status"] == "unevaluable":
+        failed.append("evaluable_trajectory")
+    elif not verdict["converged_plateau"]:
+        failed.append("converged_plateau")
+    if headroom is None:
+        failed.append("zero_rule_headroom_recoverable")
+    elif headroom < ZERO_RULE_HEADROOM_MIN:
+        failed.append("zero_rule_headroom")
+
+    return {
+        "source": str(source),
+        "objective": str(doc["objective"]),
+        "n_layers": int(n_layers) if n_layers is not None else None,
+        "target_head": str(doc.get("target_head", "aa20")),
+        "P": int(p_total) if p_total is not None else None,
+        "c_inf": c_val,
+        "c_inf_core": doc.get("c_inf_core"),
+        "c_inf_trainable": doc.get("c_inf_trainable"),
+        "max_epochs_budget": doc.get("max_epochs_budget"),
+        "lr_scaling_mode": doc.get("lr_scaling_mode"),
+        "lr_mult_vs_width_law": lr_mult_vs_law,
+        "zero_rule_headroom": headroom,
+        "zero_rule_headroom_required": ZERO_RULE_HEADROOM_MIN,
+        "non_core_fraction": non_core_fraction,
+        "frozen_fraction": frozen_fraction,
+        "stored_converged_plateau": stored_conv,
+        "stale_converged_flag": bool(stored_conv is not None and bool(stored_conv) != verdict["converged_plateau"]),
+        "failed_conditions": failed,
+        **verdict,
+    }
+
+
+def require_comparable_supply_ladder(
+    verdicts: Sequence[Mapping[str, Any]],
+    *,
+    ladder: str,
+    allow_provisional_c: bool = False,
+) -> dict[str, Any]:
+    """Refuse a supply ladder that cannot back a P* or eta sizing decision, and stamp the one that can.
+
+    Raises naming the receipt and the failed condition. ``allow_provisional_c`` is the explicit
+    opt-in for proceeding on a known-unconverged or low-headroom value: it waives only the
+    conditions in :data:`WAIVABLE_SUPPLY_CONDITIONS` and stamps the result ``provisional``, so the
+    downstream receipt records that it was sized against a value that is not ``c_inf``. It never
+    waives an unevaluable receipt, LR incomparability, or parameter-accounting incomparability,
+    because those make the ladder meaningless rather than merely preliminary.
+    """
+    if not verdicts:
+        raise ValueError(f"Supply ladder {ladder!r} has no receipts; refusing to size against a missing measurement")
+
+    hard_failures: list[str] = []
+    waived: list[str] = []
+    for v in verdicts:
+        for cond in v["failed_conditions"]:
+            detail = (
+                f"{v['source']} (L={v['n_layers']}, c={v['c_inf']:.4g}, "
+                f"late_c_rel_gain={v['late_c_rel_gain']}, headroom={v['zero_rule_headroom']}): {cond}"
+            )
+            if cond in WAIVABLE_SUPPLY_CONDITIONS and allow_provisional_c:
+                waived.append(detail)
+            else:
+                hard_failures.append(detail)
+    if hard_failures:
+        raise ValueError(
+            f"Supply ladder {ladder!r} is not usable for P* / eta; failed conditions:\n  "
+            + "\n  ".join(hard_failures)
+            + (
+                ""
+                if allow_provisional_c
+                else "\n  (pass the explicit provisional opt-in to proceed on a known-unconverged or "
+                "low-headroom c; it cannot waive an unevaluable receipt)"
+            )
+        )
+
+    lr_stamp = check_ladder_lr_comparability(list(verdicts), ladder=ladder)
+
+    fracs = [(v["non_core_fraction"], v["source"], v["n_layers"]) for v in verdicts]
+    if any(f is None for f, _, _ in fracs):
+        unknown = [s for f, s, _ in fracs if f is None]
+        raise ValueError(
+            f"Supply ladder {ladder!r} cannot verify parameter accounting: receipts {unknown} do not record P_core"
+        )
+    spread = max(f for f, _, _ in fracs) - min(f for f, _, _ in fracs)  # type: ignore[type-var]
+    if spread > LADDER_NON_CORE_FRACTION_SPREAD_MAX:
+        detail = ", ".join(f"L{n}:{f:.4f}({s})" for f, s, n in sorted(fracs, key=lambda x: x[2]))
+        raise ValueError(
+            f"Supply ladder {ladder!r} non-core parameter fraction spans {spread:.4f} across rungs [{detail}], "
+            f"above the {LADDER_NON_CORE_FRACTION_SPREAD_MAX:.2f} limit; a shrinking head fraction would read as a "
+            f"capacity gain. Compare c_inf_core instead of c_inf for these rungs."
+        )
+
+    provisional = bool(waived)
+    return {
+        "schema": SUPPLY_STATUS_SCHEMA,
+        "ladder": str(ladder),
+        "sources": [str(v["source"]) for v in verdicts],
+        "n_layers": [v["n_layers"] for v in verdicts],
+        "c_inf_by_source": {str(v["source"]): float(v["c_inf"]) for v in verdicts},
+        "capacity_status": "provisional_budget_limited" if provisional else "converged_plateau",
+        "provisional": provisional,
+        "waived_conditions": waived,
+        "late_c_rel_gain_max": max(
+            (abs(float(v["late_c_rel_gain"])) for v in verdicts if v["late_c_rel_gain"] is not None),
+            default=None,
+        ),
+        "zero_rule_headroom_min_observed": min(
+            (float(v["zero_rule_headroom"]) for v in verdicts if v["zero_rule_headroom"] is not None),
+            default=None,
+        ),
+        "zero_rule_headroom_min_required": ZERO_RULE_HEADROOM_MIN,
+        "stale_converged_flags": [str(v["source"]) for v in verdicts if v["stale_converged_flag"]],
+        "non_core_fraction_spread": float(spread),
+        **lr_stamp,
+    }
+
+
 def extract_budget_matched_c(
     doc_or_trajectory: Any,
     *,
@@ -153,13 +450,22 @@ def extract_budget_matched_c(
     target_steps: int = ALIGNMENT_MATCHED_STEPS,
     target_epoch: float = 150.0,
 ) -> dict[str, float | None]:
-    """Extract step-matched c_eff_150ep (37,500 steps) and epoch-matched c_at_epoch_150 from a supply receipt or trajectory."""
+    """Extract step-matched c_eff_150ep (37,500 steps) and epoch-matched c_at_epoch_150 from a supply receipt or trajectory.
+
+    When the budget target falls beyond the end of the trajectory the final value may only stand in
+    for it if the run plateaued. For a receipt both the verdict and the matched values are re-derived
+    from the stored trajectory rather than read from the stored fields, so a stale
+    ``converged_plateau=True`` cannot extrapolate a budget-matched capacity that was never measured;
+    the stored fields are used only when the receipt carries no trajectory to re-derive them from.
+    """
     if isinstance(doc_or_trajectory, dict):
         traj = list(doc_or_trajectory.get("trajectory") or [])
         steps_per_ep = max(1, int(doc_or_trajectory.get("steps_per_epoch", steps_per_epoch)))
-        conv = bool(doc_or_trajectory.get("converged_plateau", converged_plateau))
-        c_eff_saved = doc_or_trajectory.get("c_eff_150ep")
-        c_ep150_saved = doc_or_trajectory.get("c_at_epoch_150")
+        conv = bool(
+            evaluate_plateau(traj, **_receipt_plateau_tolerances(doc_or_trajectory))["converged_plateau"]
+        )
+        c_eff_saved = None if traj else doc_or_trajectory.get("c_eff_150ep")
+        c_ep150_saved = None if traj else doc_or_trajectory.get("c_at_epoch_150")
     else:
         traj = list(doc_or_trajectory or [])
         steps_per_ep = max(1, int(steps_per_epoch))
@@ -229,19 +535,6 @@ def _resolve_supply_lrs(cfg: SupplyCalibrationConfig, canon: str) -> tuple[float
         muon_lr_override=cfg.muon_lr,
         lr_mult=cfg.lr_mult,
     )
-
-
-def _lookup_c_at_half_epoch(trajectory: list[dict[str, Any]], epoch: int) -> float | None:
-    """Return recorded c(E/2) (interpolated across trajectory epochs) for strict log-doubling plateau check."""
-    if not trajectory or epoch < 2:
-        return None
-    half_ep = 0.5 * float(epoch)
-    pts = [(float(r["epoch"]), float(r["c"])) for r in trajectory if "epoch" in r and "c" in r]
-    if not pts or pts[0][0] > half_ep:
-        return None
-    eps = np.asarray([p[0] for p in pts], dtype=np.float64)
-    cs = np.asarray([p[1] for p in pts], dtype=np.float64)
-    return float(np.interp(half_ep, eps, cs))
 
 
 def run_supply_calibration(
@@ -333,7 +626,7 @@ def run_supply_calibration(
     else:
         model = base_model
 
-    opt = build_closed_loop_optimizer(
+    opt = build_infosd_optimizer(
         model,
         optimizer_name=cfg.optimizer,
         peak_lr=eff_peak_lr,
@@ -614,7 +907,7 @@ def run_supply_calibration(
                     gen.manual_seed(cfg.seed + 3001 * global_step + 19 * rank + c_i)
                     batch = prepare_closed_loop_batch(toks, lens, canon, generator=gen)
                     w = float(world) * float(mb_idx.size) / max(1.0, total_step_seqs)
-                    with _ddp_sync_ctx(model, is_last):
+                    with ddp_sync_context(model, is_last):
                         with ac_ctx:
                             if is_vq:
                                 assert vq_targets_all is not None
@@ -704,27 +997,37 @@ def run_supply_calibration(
     final_rec = trajectory[-1]
     final_c = float(final_rec["c"])
     late_loss_slope = 0.0
-    late_c_rel_gain = 0.0
-    c_half_final = _lookup_c_at_half_epoch(trajectory[:-1], int(final_rec["epoch"]))
     if len(trajectory) >= 3:
         prev_rec = trajectory[-2]
         dep = max(1, int(final_rec["epoch"]) - int(prev_rec["epoch"]))
         late_loss_slope = (float(final_rec["L_T"]) - float(prev_rec["L_T"])) / float(dep)
-        ref_c = c_half_final if c_half_final is not None else float(prev_rec["c"])
-        late_c_rel_gain = (final_c - ref_c) / max(abs(final_c), 1e-6)
-    converged_plateau = bool(
-        c_half_final is not None
-        and final_c >= float(cfg.min_c_for_plateau)
-        and final_c >= c_half_final - float(cfg.plateau_abs_tol_bpp)
-        and abs(late_c_rel_gain) <= float(cfg.plateau_rel_tol)
+    verdict = evaluate_plateau(
+        trajectory,
+        rel_tol=float(cfg.plateau_rel_tol),
+        abs_tol_bpp=float(cfg.plateau_abs_tol_bpp),
+        min_c=float(cfg.min_c_for_plateau),
     )
-    capacity_status = "converged_plateau" if converged_plateau else "budget_limited"
+    converged_plateau = bool(verdict["converged_plateau"])
+    capacity_status = str(verdict["capacity_status"])
 
     matched_c = extract_budget_matched_c(
         trajectory,
         steps_per_epoch=steps_per_ep,
         converged_plateau=converged_plateau,
     )
+    # c estimates the asymptotic ceiling c_inf only when the run plateaued *and* the zero-rule pool
+    # is far from memorized; otherwise it is a lower bound set by this run's epoch budget, learning
+    # rate and pool size.
+    zero_rule_headroom = (
+        float(d_tokens) * h0_head / float(p_total) / final_c if final_c > 0.0 else None
+    )
+    measured_quantity = (
+        "c_inf_plateau_estimate"
+        if (converged_plateau and zero_rule_headroom is not None and zero_rule_headroom >= ZERO_RULE_HEADROOM_MIN)
+        else "c_budget_limited_lower_bound"
+    )
+    non_core_fraction = 1.0 - float(p_core) / float(p_total)
+    head_fraction = float(p_info["n_params_output_head"]) / float(p_total)
 
     return sanitize_json({
         "experiment": "supply_capacity_calibration",
@@ -739,6 +1042,7 @@ def run_supply_calibration(
         "peak_lr": eff_peak_lr,
         "muon_lr": eff_muon_lr,
         "lr_mult": float(cfg.lr_mult),
+        "lr_mult_vs_width_law": width_law_lr_multiplier(eff_peak_lr, int(cfg.n_layers), canon),
         "fixed_steps_per_epoch": cfg.fixed_steps_per_epoch,
         "steps_per_epoch": int(steps_per_ep),
         "alignment_matched_steps": ALIGNMENT_MATCHED_STEPS,
@@ -749,11 +1053,24 @@ def run_supply_calibration(
         "P_core": p_core,
         "P_backbone": p_core,
         "P_trainable": p_trainable,
+        "P_output_head": int(p_info["n_params_output_head"]),
+        "P_frozen": int(p_info["n_params_frozen"]),
+        "non_core_fraction": non_core_fraction,
+        "head_fraction": head_fraction,
+        "frozen_fraction": float(p_info["n_params_frozen"]) / float(p_total),
+        # Frozen parameters cannot hold any of the memorized bits, so they inflate the canonical
+        # total-P denominator without contributing capacity; c_inf_trainable is the readout that
+        # excludes them, and head_dominated marks where the total-P reading is head accounting.
+        "capacity_denominator": "P_total",
+        "head_dominated": bool(head_fraction > HEAD_DOMINATED_FRACTION),
+        "head_dominated_fraction_threshold": HEAD_DOMINATED_FRACTION,
         "D": int(d_tokens),
         "n_sequences": int(n_seqs),
         "seq_len": int(cfg.seq_len),
         "H_0": h0_head,
         "D_H0_over_P": float(d_tokens) * h0_head / float(p_total),
+        "zero_rule_headroom": zero_rule_headroom,
+        "zero_rule_headroom_min_required": ZERO_RULE_HEADROOM_MIN,
         "L_T": float(final_rec["L_T"]),
         "L_T_per_set": final_rec["L_T_per_set"],
         "L_T_se_3set": float(final_rec["L_T_se_3set"]),
@@ -770,10 +1087,17 @@ def run_supply_calibration(
         "E_mem_0p05": e_mem_0p05,
         "cooldown_start_epoch": cooldown_start_epoch,
         "final_epoch": int(final_rec["epoch"]),
+        "final_global_step": int(final_rec["global_step"]),
         "late_loss_slope": late_loss_slope,
-        "late_c_rel_gain": late_c_rel_gain,
+        "late_c_rel_gain": verdict["late_c_rel_gain"],
+        "c_at_half_budget": verdict["c_at_half_budget"],
+        "plateau_rel_tol": float(cfg.plateau_rel_tol),
+        "plateau_abs_tol_bpp": float(cfg.plateau_abs_tol_bpp),
+        "plateau_consecutive_checks": int(cfg.plateau_consecutive_checks),
+        "min_c_for_plateau": float(cfg.min_c_for_plateau),
         "early_plateau_triggered": early_plateau_triggered,
         "converged_plateau": converged_plateau,
         "capacity_status": capacity_status,
+        "measured_quantity": measured_quantity,
         "trajectory": trajectory,
     })

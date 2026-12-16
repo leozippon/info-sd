@@ -737,13 +737,10 @@ def resolve_synthetic_pool_dir(pool_dir: Path | str | None = None) -> Path:
     if env_root:
         er = Path(env_root)
         candidates.append(er / "synthetic_gt_100m" if (er / "synthetic_gt_100m").exists() else er)
-    try:
-        from src.infosd.synthetic_pool import resolve_frozen_pools_root  # type: ignore[import-not-found]
+    from ..synthetic_pool import resolve_frozen_pools_root
 
-        sp_root = Path(resolve_frozen_pools_root())
-        candidates.append(sp_root / "synthetic_gt_100m" if (sp_root / "synthetic_gt_100m").exists() else sp_root)
-    except Exception:
-        pass
+    sp_root = resolve_frozen_pools_root()
+    candidates.append(sp_root / "synthetic_gt_100m" if (sp_root / "synthetic_gt_100m").exists() else sp_root)
     candidates.append(
         Path("/Data/lzp/plm-capability-boundaries/output/canonical/s1_0_frozen_pools/synthetic_gt_100m")
     )
@@ -1499,7 +1496,7 @@ def evaluate_synthetic_pool(
     p_total = max(1, param_counts["n_params_non_embedding_total"])
 
     l_f = float(nat.get("L_F", nat.get("H_unseen_fold")))
-    h_uf_cal = float(nat.get("L_F_cal", nat.get("H_unseen_fold_cal", l_f)))
+    h_uf_cal = nat.get("L_F_cal", nat.get("H_unseen_fold_cal"))
     out: dict[str, Any] = {
         "pool_type": "synthetic_gt",
         "d_tokens": int(pool_slice.d_tokens),
@@ -1509,12 +1506,12 @@ def evaluate_synthetic_pool(
         "three_tier_bits": three_tier,
         "H_unseen_fold": l_f,
         "H_unseen_fold_cal": h_uf_cal,
-        "Delta_cal": float(nat.get("Delta_cal", 0.0)),
-        "optimal_temperature": t_opt,
-        "delta_h_global": float(nat["delta_h_global"]),
-        "delta_h_global_cal": float(LOG2_20 - h_uf_cal),
-        "delta_h_cluster": float(nat["delta_h_cluster"]),
-        "delta_h_instance": float(nat["delta_h_instance"]),
+        "Delta_cal": nat.get("Delta_cal"),
+        "optimal_temperature": nat.get("optimal_temperature_unseen_fold"),
+        "delta_h_global": nat["delta_h_global"],
+        "delta_h_global_cal": LOG2_20 - h_uf_cal if h_uf_cal is not None else None,
+        "delta_h_cluster": nat["delta_h_cluster"],
+        "delta_h_instance": nat["delta_h_instance"],
         "absorbed_train_bits": float(absorbed_bits),
         "P_core": int(param_counts["n_params_core"]),
         "P_active_core": int(param_counts["n_params_active_core"]),
@@ -2777,7 +2774,7 @@ def evaluate_natural_pool(
         arch_model.freeze_attnres_eval_stats()
     nat = three_tier["native"]
     l_f = float(nat.get("L_F", nat.get("H_unseen_fold")))
-    h_uf_cal = float(nat.get("L_F_cal", nat.get("H_unseen_fold_cal", l_f)))
+    h_uf_cal = nat.get("L_F_cal", nat.get("H_unseen_fold_cal"))
 
     out: dict[str, Any] = {
         "pool_type": "natural",
@@ -2785,12 +2782,12 @@ def evaluate_natural_pool(
         "three_tier_bits": three_tier,
         "H_unseen_fold": l_f,
         "H_unseen_fold_cal": h_uf_cal,
-        "Delta_cal": float(nat.get("Delta_cal", 0.0)),
-        "optimal_temperature": float(nat.get("optimal_temperature_unseen_fold", 1.0)),
-        "delta_h_global": float(nat["delta_h_global"]),
-        "delta_h_global_cal": float(LOG2_20 - h_uf_cal),
-        "delta_h_cluster": float(nat["delta_h_cluster"]),
-        "delta_h_instance": float(nat["delta_h_instance"]),
+        "Delta_cal": nat.get("Delta_cal"),
+        "optimal_temperature": nat.get("optimal_temperature_unseen_fold"),
+        "delta_h_global": nat["delta_h_global"],
+        "delta_h_global_cal": LOG2_20 - h_uf_cal if h_uf_cal is not None else None,
+        "delta_h_cluster": nat["delta_h_cluster"],
+        "delta_h_instance": nat["delta_h_instance"],
         "P_core": int(param_counts["n_params_core"]),
         "P_active_core": int(param_counts["n_params_active_core"]),
         "P_sparse_moe": int(param_counts["n_params_sparse_moe"]),

@@ -7,7 +7,7 @@ import json
 import math
 from pathlib import Path
 import sys
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import matplotlib
 matplotlib.use("Agg")
@@ -21,8 +21,11 @@ if str(REPO_ROOT) not in sys.path:
 from src.infosd.core.io import write_json_with_sha256
 from src.infosd.closed_loop.alignment import PRE_TAKEOFF_C_FLOOR
 from src.infosd.closed_loop.data import sanitize_json
-from src.infosd.closed_loop.demand_fit import fit_inter_cluster_power_law, fit_separated_cluster_power_law
-from src.infosd.closed_loop.prequential import recompute_7pass_nodal_trapezoid_from_receipt
+from src.infosd.closed_loop.demand_fit import (
+    ProbeDepthMismatchError,
+    fit_inter_cluster_power_law,
+    fit_separated_cluster_power_law,
+)
 from src.infosd.closed_loop.supply import extract_budget_matched_c
 
 plt.rcParams.update(
@@ -41,15 +44,61 @@ plt.rcParams.update(
 def _load_dir_jsons(directory: Path) -> list[dict[str, Any]]:
     if not directory.exists():
         return []
-    docs: list[dict[str, Any]] = []
-    for p in sorted(directory.rglob("*.json")):
-        if p.name.endswith(".sha256"):
-            continue
-        try:
-            docs.append(json.loads(p.read_text(encoding="utf-8")))
-        except Exception:
-            continue
-    return docs
+    return [json.loads(path.read_text(encoding="utf-8")) for path in sorted(directory.rglob("*.json"))]
+
+
+def _stored_quadrature(rec: dict[str, Any]) -> str | None:
+    """Identify the quadrature used by the stored K_reuse value."""
+    if rec.get("estimator") == "block_step_ladder" or "K_reuse_stream_chunks" in rec:
+        return "nodal_trapezoid"
+    chunks = rec.get("chunks") or []
+    if chunks and "L_chunk_bits_per_res" in chunks[0]:
+        return "stream_chunk_left_riemann"
+    return None
+
+
+def _demand_reading(rec: dict[str, Any], label: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Read a receipt only when its stored demand has a known quadrature."""
+    quadrature = _stored_quadrature(rec)
+    stored = rec.get("K_reuse")
+    if quadrature is None or stored is None:
+        return None, {
+            "receipt": label,
+            "estimator": str(rec.get("estimator", "")),
+            "stored_K_reuse": stored,
+            "reason": "Missing demand estimate or unknown quadrature",
+        }
+    return {
+        "K_reuse": float(stored),
+        "K_global": rec.get("K_global"),
+        "K_cluster": rec.get("K_cluster"),
+        "K_reuse_se_3set": rec.get("K_reuse_se_3set"),
+        "quadrature": quadrature,
+    }, None
+
+
+def _single_quadrature(readings: Sequence[Mapping[str, Any]], label: str) -> str:
+    """Return the one quadrature shared by a fit's inputs, raising when they mix conventions.
+
+    A growth-law fit or a cross-dataset bar chart over readings on different quadratures compares
+    quantities that differ by 1.15-1.33x for reasons that have nothing to do with the quantity being
+    measured, so mixing is refused rather than labelled.
+    """
+    convs = sorted({str(r["quadrature"]) for r in readings})
+    if len(convs) != 1:
+        raise ValueError(
+            f"{label} mixes K_reuse quadrature conventions {convs}; a left-Riemann sum is 1.15-1.33x "
+            "the nodal trapezoid of the same trajectory, so the comparison would be meaningless."
+        )
+    return convs[0]
+
+
+def _fit_or_refusal(fit_fn: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Run a demand growth-law fit, recording a probe-depth refusal in place of a contaminated fit."""
+    try:
+        return fit_fn(*args, **kwargs)
+    except ProbeDepthMismatchError as exc:
+        return {"refused": "probe_depth_mismatch", "probe_depths": exc.probe_depths, "reason": str(exc)}
 
 
 def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -70,7 +119,7 @@ def fit_broken_stick_linear_plateau(
     ys: Sequence[float] | np.ndarray,
     *,
     n_grid: int = 200,
-) -> dict[str, float]:
+) -> dict[str, float | bool | None]:
     """Fit non-decreasing broken-stick linear-plateau model y(x) = a + b * min(x, x_star) (b >= 0)."""
     x = np.asarray(xs, dtype=np.float64)
     y = np.asarray(ys, dtype=np.float64)
@@ -115,11 +164,13 @@ def fit_broken_stick_linear_plateau(
             best_x_star = float(x_k)
 
     r2 = 1.0 - (best_sse / sst) if sst > 1e-18 else 1.0
+    at_bound = best_x_star in (x_min, x_max) or best_b <= 0.0
     return {
-        "x_star": float(best_x_star),
+        "at_bound": at_bound,
+        "x_star": None if at_bound else best_x_star,
         "intercept": float(best_a),
         "slope": float(best_b),
-        "plateau": float(best_a + best_b * best_x_star),
+        "plateau": None if at_bound else best_a + best_b * best_x_star,
         "r2": float(r2),
         "sse": float(best_sse),
         "n_points": int(x.size),
@@ -167,13 +218,11 @@ def build_synthetic_positive_control_comparison(demand_dir: Path) -> dict[str, A
         "synthetic_positive_control_comparison.json",
     }
     per_run: list[dict[str, Any]] = []
+    reading_refusals: list[dict[str, Any]] = []
     for p in sorted(syn_dir.rglob("*.json")):
         if p.name in skip_names or p.name.endswith(".sha256"):
             continue
-        try:
-            rec = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            continue
+        rec = json.loads(p.read_text(encoding="utf-8"))
         if rec.get("alpha") is None or rec.get("M_clusters") is None or rec.get("K_reuse") is None:
             continue
         al_key = round(float(rec["alpha"]), 4)
@@ -190,10 +239,19 @@ def build_synthetic_positive_control_comparison(demand_dir: Path) -> dict[str, A
         gt_ent = pinfo.get("ground_truth_entropies") or {}
         gt_cell = ((pinfo.get("true_demand") or {}).get("grid") or {}).get(f"M{m_val}", {}).get(f"n{n_val}") or {}
 
-        k_reuse_mbit = float(rec["K_reuse"]) / 1e6
-        k_global_mbit = (float(rec["K_global"]) / 1e6) if rec.get("K_global") is not None else None
-        k_cluster_mbit = (float(rec["K_cluster"]) / 1e6) if rec.get("K_cluster") is not None else None
-        k_cluster_r001_mbit = (float(rec["K_cluster_res001"]) / 1e6) if rec.get("K_cluster_res001") is not None else None
+        reading, refusal = _demand_reading(rec, str(p.relative_to(syn_dir)))
+        if reading is None:
+            assert refusal is not None
+            reading_refusals.append(refusal)
+            continue
+        k_reuse_mbit = float(reading["K_reuse"]) / 1e6
+        k_global_mbit = (float(reading["K_global"]) / 1e6) if reading.get("K_global") is not None else None
+        k_cluster_mbit = (float(reading["K_cluster"]) / 1e6) if reading.get("K_cluster") is not None else None
+        k_cluster_r001_mbit = (
+            (float(rec["K_cluster_res001"]) / 1e6)
+            if rec.get("K_cluster_res001") is not None
+            else None
+        )
         l_d_val = float(rec["L_D"]) if rec.get("L_D") is not None else None
         l_f_cal_val = float(rec["L_F_cal"]) if rec.get("L_F_cal") is not None else None
         l_f_star = float(gt_ent["L_F_star"]) if gt_ent.get("L_F_star") is not None else None
@@ -229,6 +287,7 @@ def build_synthetic_positive_control_comparison(demand_dir: Path) -> dict[str, A
                     "L_F": rec.get("L_F"),
                     "L_F_cal": l_f_cal_val,
                     "delta_cal_final": rec.get("delta_cal_final"),
+                    "K_reuse_quadrature": reading["quadrature"],
                     "K_reuse_Mbit": k_reuse_mbit,
                     "K_global_Mbit": k_global_mbit,
                     "K_cluster_Mbit": k_cluster_mbit,
@@ -284,17 +343,34 @@ def build_synthetic_positive_control_comparison(demand_dir: Path) -> dict[str, A
             "empirical_fits": {},
             "by_m": rows_s,
         }
+        probe_depths = [r["n_layers"] for r in rows_s]
+        series_entry["K_reuse_quadrature_convention"] = _single_quadrature(
+            [{"quadrature": r["empirical"]["K_reuse_quadrature"]} for r in rows_s], f"series {skey}"
+        )
         if len(ms) >= 3:
-            series_entry["empirical_fits"]["joint_k_reuse_fit"] = fit_inter_cluster_power_law(
-                ms, [float(r["empirical"]["K_reuse_Mbit"]) * 1e6 for r in rows_s], fit_max_m=max(ms), extrapolate_m=()
+            series_entry["empirical_fits"]["joint_k_reuse_fit"] = _fit_or_refusal(
+                fit_inter_cluster_power_law,
+                ms,
+                [float(r["empirical"]["K_reuse_Mbit"]) * 1e6 for r in rows_s],
+                probe_n_layers=probe_depths,
+                fit_max_m=max(ms),
+                extrapolate_m=(),
             )
         if len(ms) >= 2 and all(r["empirical"]["K_cluster_Mbit"] is not None for r in rows_s):
-            series_entry["empirical_fits"]["cluster_power_law_fit"] = fit_separated_cluster_power_law(
-                ms, [float(r["empirical"]["K_cluster_Mbit"]) * 1e6 for r in rows_s], extrapolate_m=()
+            series_entry["empirical_fits"]["cluster_power_law_fit"] = _fit_or_refusal(
+                fit_separated_cluster_power_law,
+                ms,
+                [float(r["empirical"]["K_cluster_Mbit"]) * 1e6 for r in rows_s],
+                probe_n_layers=probe_depths,
+                extrapolate_m=(),
             )
         if len(ms) >= 2 and all(r["empirical"]["K_cluster_res001_Mbit"] is not None for r in rows_s):
-            series_entry["empirical_fits"]["cluster_power_law_fit_res001"] = fit_separated_cluster_power_law(
-                ms, [float(r["empirical"]["K_cluster_res001_Mbit"]) * 1e6 for r in rows_s], extrapolate_m=()
+            series_entry["empirical_fits"]["cluster_power_law_fit_res001"] = _fit_or_refusal(
+                fit_separated_cluster_power_law,
+                ms,
+                [float(r["empirical"]["K_cluster_res001_Mbit"]) * 1e6 for r in rows_s],
+                probe_n_layers=probe_depths,
+                extrapolate_m=(),
             )
         by_alpha_series[skey] = series_entry
 
@@ -302,12 +378,22 @@ def build_synthetic_positive_control_comparison(demand_dir: Path) -> dict[str, A
         "experiment": "synthetic_positive_control_comparison",
         "ground_truth_sources": gt_sources,
         "n_paired_runs": len(per_run),
+        "K_reuse_quadrature_conventions": sorted({r["empirical"]["K_reuse_quadrature"] for r in per_run}),
+        "demand_receipts_refused": reading_refusals,
         "by_alpha_series": by_alpha_series,
         "per_run_comparisons": per_run,
     }
     out_path = syn_dir / "synthetic_positive_control_comparison.json"
     write_json_with_sha256(out_path, sanitize_json(comparison_doc))
     return comparison_doc
+
+
+def _calibrated_reuse(checkpoint: Mapping[str, Any]) -> float:
+    loss = checkpoint.get("L_H_cal")
+    reuse = checkpoint.get("delta_h_reuse_cal")
+    if loss is None or reuse is None or not (math.isfinite(float(loss)) and math.isfinite(float(reuse))):
+        raise ValueError(f"Alignment checkpoint at epoch {checkpoint.get('epoch')} requires L_H_cal and delta_h_reuse_cal")
+    return float(reuse)
 
 
 def summarize_and_plot(
@@ -352,80 +438,123 @@ def summarize_and_plot(
             "n_series": len(syn_cmp["by_alpha_series"]),
         }
 
-    # Fit separated A*M^alpha on K_cluster (and joint K_0 + A*M^alpha on K_reuse) for grouped synthetic M-ladders
+    # Fit separated A*M^alpha on K_cluster (and joint K_0 + A*M^alpha on K_reuse) for grouped synthetic
+    # M-ladders with a shared quadrature convention.
     syn_fits_by_alpha: dict[str, Any] = {}
+    syn_fit_refusals: list[dict[str, Any]] = []
     by_alpha_m: dict[str, list[dict[str, Any]]] = {}
     for d in syn_docs:
         if d.get("M_clusters") is not None and d.get("K_reuse") is not None and d.get("alpha") is not None:
+            reading, refusal = _demand_reading(
+                d, f"M{d['M_clusters']}_alpha{d['alpha']}_L{d.get('n_layers')}"
+            )
+            if reading is None:
+                assert refusal is not None
+                syn_fit_refusals.append(refusal)
+                continue
             key = f"alpha_{float(d['alpha']):.2f}_{d.get('estimator', 'est')}_L{d.get('n_layers', '')}"
-            by_alpha_m.setdefault(key, []).append(d)
+            by_alpha_m.setdefault(key, []).append({"doc": d, "reading": reading})
     for key, rows in by_alpha_m.items():
-        rows_s = sorted(rows, key=lambda x: int(x["M_clusters"]))
-        ms = [int(r["M_clusters"]) for r in rows_s]
+        rows_s = sorted(rows, key=lambda x: int(x["doc"]["M_clusters"]))
+        ms = [int(r["doc"]["M_clusters"]) for r in rows_s]
         if len(set(ms)) < 2:
             continue
-        entry: dict[str, Any] = {"m_values": ms}
+        depths = [r["doc"].get("n_layers") for r in rows_s]
+        try:
+            series_conv = _single_quadrature([r["reading"] for r in rows_s], f"synthetic series {key}")
+        except ValueError as exc:
+            syn_fit_refusals.append({"series": key, "reason": str(exc)})
+            continue
+        entry: dict[str, Any] = {
+            "m_values": ms,
+            "n_layers_by_m": {str(m): depth for m, depth in zip(ms, depths)},
+            "K_reuse_quadrature_convention": series_conv,
+        }
         if len(ms) >= 3:
-            entry["joint_k_reuse_fit"] = fit_inter_cluster_power_law(
-                ms, [float(r["K_reuse"]) for r in rows_s], fit_max_m=max(ms), extrapolate_m=()
+            entry["joint_k_reuse_fit"] = _fit_or_refusal(
+                fit_inter_cluster_power_law,
+                ms,
+                [float(r["reading"]["K_reuse"]) for r in rows_s],
+                probe_n_layers=depths,
+                fit_max_m=max(ms),
+                extrapolate_m=(),
             )
-        if all(r.get("K_cluster") is not None for r in rows_s):
-            entry["cluster_power_law_fit"] = fit_separated_cluster_power_law(
-                ms, [float(r["K_cluster"]) for r in rows_s], extrapolate_m=()
-            )
-        if all(r.get("K_cluster_res001") is not None for r in rows_s):
-            entry["cluster_power_law_fit_res001"] = fit_separated_cluster_power_law(
-                ms, [float(r["K_cluster_res001"]) for r in rows_s], extrapolate_m=()
+        if all(r["reading"].get("K_cluster") is not None for r in rows_s):
+            entry["cluster_power_law_fit"] = _fit_or_refusal(
+                fit_separated_cluster_power_law,
+                ms,
+                [float(r["reading"]["K_cluster"]) for r in rows_s],
+                probe_n_layers=depths,
+                extrapolate_m=(),
             )
         syn_fits_by_alpha[key] = entry
     if syn_fits_by_alpha:
         summary["synthetic_power_law_fits"] = syn_fits_by_alpha
+    if syn_fit_refusals:
+        summary["synthetic_demand_receipts_refused"] = syn_fit_refusals
 
     if inter_docs or sat_docs or syn_docs:
         fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.0))
         if inter_docs:
             doc = inter_docs[0]
-            runs = sorted(doc.get("runs", []), key=lambda x: x["M_clusters"])
-            ms = np.array([r["M_clusters"] for r in runs], dtype=np.float64)
-            ks = np.array([r["K_reuse"] for r in runs], dtype=np.float64) / 1e6
-            ses = np.array([float(r.get("K_reuse_se_3set") or 0.0) for r in runs], dtype=np.float64) / 1e6
-            ms_int = [int(r["M_clusters"]) for r in runs]
+            raw_runs = sorted(doc.get("runs", []), key=lambda x: x["M_clusters"])
+            runs: list[dict[str, Any]] = []
+            nat_refusals: list[dict[str, Any]] = []
+            for r in raw_runs:
+                reading, refusal = _demand_reading(r, f"natural_inter_cluster_M{r['M_clusters']}")
+                if reading is None:
+                    assert refusal is not None
+                    nat_refusals.append(refusal)
+                    continue
+                runs.append({"doc": r, "reading": reading})
+            ms = np.array([r["doc"]["M_clusters"] for r in runs], dtype=np.float64)
+            ks = np.array([r["reading"]["K_reuse"] for r in runs], dtype=np.float64) / 1e6
+            ses = np.array([float(r["reading"].get("K_reuse_se_3set") or 0.0) for r in runs], dtype=np.float64) / 1e6
+            ms_int = [int(r["doc"]["M_clusters"]) for r in runs]
+            nat_depths = [r["doc"].get("n_layers") for r in runs]
             has_hi_win = sum(1 for m in ms_int if 64 <= m <= 512) >= 3
             f_min, f_max = (64, 512) if has_hi_win else (1, 64)
             extrap_ms = tuple(m for m in (1024, 2048, 4096) if m in ms_int) or ((1024, 2048, 4096) if has_hi_win else (128, 256, 512, 1024))
 
-            nat_fits: dict[str, Any] = {}
-            fit = doc.get("power_law_fit") or {}
+            nat_conv = _single_quadrature([r["reading"] for r in runs], "natural inter-cluster ladder")
+            nat_fits: dict[str, Any] = {
+                "K_reuse_quadrature_convention": nat_conv,
+                "n_layers_by_m": {str(m): depth for m, depth in zip(ms_int, nat_depths)},
+                "demand_receipts_refused": nat_refusals,
+            }
+            fit: dict[str, Any] = {}
             if sum(1 for m in ms_int if f_min <= m <= f_max) >= 3:
-                fit = fit_inter_cluster_power_law(
+                fit = _fit_or_refusal(
+                    fit_inter_cluster_power_law,
                     ms_int,
-                    [float(r["K_reuse"]) for r in runs],
+                    [float(r["reading"]["K_reuse"]) for r in runs],
+                    probe_n_layers=nat_depths,
                     fit_min_m=f_min,
                     fit_max_m=f_max,
                     extrapolate_m=extrap_ms,
                 )
                 nat_fits["joint_k_reuse_fit"] = fit
-            if sum(1 for m in ms_int if f_min <= m <= f_max) >= 2 and all(r.get("K_cluster") is not None for r in runs):
-                nat_fits["cluster_power_law_fit"] = fit_separated_cluster_power_law(
+            if sum(1 for m in ms_int if f_min <= m <= f_max) >= 2 and all(
+                r["reading"].get("K_cluster") is not None for r in runs
+            ):
+                nat_fits["cluster_power_law_fit"] = _fit_or_refusal(
+                    fit_separated_cluster_power_law,
                     ms_int,
-                    [float(r["K_cluster"]) for r in runs],
+                    [float(r["reading"]["K_cluster"]) for r in runs],
+                    probe_n_layers=nat_depths,
                     fit_min_m=f_min,
                     fit_max_m=f_max,
                     extrapolate_m=extrap_ms,
                 )
-            if sum(1 for m in ms_int if f_min <= m <= f_max) >= 2 and all(r.get("K_cluster_res001") is not None for r in runs):
-                nat_fits["cluster_power_law_fit_res001"] = fit_separated_cluster_power_law(
-                    ms_int,
-                    [float(r["K_cluster_res001"]) for r in runs],
-                    fit_min_m=f_min,
-                    fit_max_m=f_max,
-                    extrapolate_m=extrap_ms,
-                )
-            if nat_fits:
-                summary["natural_inter_cluster_fits"] = nat_fits
+            summary["natural_inter_cluster_fits"] = nat_fits
 
             axes[0].errorbar(ms, ks, yerr=ses if np.any(ses > 0) else None, fmt="o", color="#1f77b4", label="Measured 7-pass")
-            if "K_global" in fit and "A_n0" in fit and "alpha" in fit:
+            curve_ok = (
+                not fit.get("refused")
+                and not fit.get("at_bound")
+                and all(fit.get(k) is not None for k in ("K_global", "A_n0", "alpha"))
+            )
+            if curve_ok:
                 m_grid = np.geomspace(max(1.0, ms.min()), max(ms.max(), 4096.0), 100)
                 k_grid = (fit["K_global"] + fit["A_n0"] * (m_grid ** fit["alpha"])) / 1e6
                 axes[0].plot(
@@ -435,10 +564,19 @@ def summarize_and_plot(
                     color="#d62728",
                     label=f"Fit M in [{f_min},{f_max}] (alpha={fit['alpha']:.2f})",
                 )
+            elif fit:
+                # A bound-pinned or probe-contaminated fit is not an estimate, so the curve is not
+                # drawn; the panel states the refusal instead of implying a measured exponent.
+                note = (
+                    f"fit refused: probe depths {fit['probe_depths']}"
+                    if fit.get("refused")
+                    else f"fit at bound: {', '.join(fit.get('at_bound_parameters', []))}"
+                )
+                axes[0].plot([], [], " ", label=note)
             axes[0].set_xscale("log")
             axes[0].set_yscale("log")
             axes[0].set_xlabel(r"Clusters $M$")
-            axes[0].set_ylabel(r"$K_{\mathrm{reuse}}$ (Mbit)")
+            axes[0].set_ylabel(rf"$K_{{\mathrm{{reuse}}}}$ (Mbit, {nat_conv})")
             axes[0].set_title("Inter-Cluster Power Law & Extrapolation")
             axes[0].legend()
         else:
@@ -471,10 +609,20 @@ def summarize_and_plot(
             axes[1].set_title("Intra-Cluster Saturation (pending)")
 
         if syn_docs:
-            xs = np.arange(len(syn_docs))
-            vals = [float(d.get("K_reuse_bits_per_res", 0.0)) for d in syn_docs]
-            axes[2].bar(xs, vals, color="#9467bd")
-            axes[2].set_ylabel(r"$K_{\mathrm{reuse}} / D$ (bits/res)")
+            # Bars are only comparable with each other on one quadrature, so the bars are grouped by
+            # the convention their receipts are on and the dominant group is the one plotted.
+            bars_by_conv: dict[str, list[float]] = {}
+            for d in syn_docs:
+                reading, _ = _demand_reading(d, "synthetic_control_bar")
+                if reading is None:
+                    continue
+                bars_by_conv.setdefault(str(reading["quadrature"]), []).append(
+                    float(reading["K_reuse"]) / float(max(1, int(d.get("D_tokens") or 1)))
+                )
+            bar_conv, syn_bars = max(bars_by_conv.items(), key=lambda kv: len(kv[1]), default=("none", []))
+            summary["synthetic_control_bar_quadratures"] = {k: len(v) for k, v in bars_by_conv.items()}
+            axes[2].bar(np.arange(len(syn_bars)), syn_bars, color="#9467bd")
+            axes[2].set_ylabel(rf"$K_{{\mathrm{{reuse}}}} / D$ (bits/res, {bar_conv})")
             axes[2].set_title("Synthetic & Null Controls")
         else:
             axes[2].set_title("Synthetic Controls (pending)")
@@ -571,8 +719,15 @@ def summarize_and_plot(
                 ]
                 colors = ["#1f77b4", "#2ca02c", "#7f7f7f"]
             axes[1].bar(labels, vals, color=colors)
-            axes[1].set_ylabel(r"$K_{\mathrm{reuse}}$ (Mbit)")
-            axes[1].set_title(rf"Conditional Demand Reduction $\Delta K_{{\mathrm{{cond}}}} = {csum.get('delta_K_cond', 0.0)/1e6:.2f}$ Mbit")
+            # These per-mode receipts carry no nodal L_H_cal trajectory, so they cannot be put on the
+            # nodal trapezoid; the panel compares modes measured the same way and says so.
+            axes[1].set_ylabel(r"$K_{\mathrm{reuse}}$ (Mbit, as stored)")
+            dkc = csum.get("delta_K_cond")
+            axes[1].set_title(
+                r"Conditional Demand Reduction $\Delta K_{\mathrm{cond}}$: chain rule violated"
+                if dkc is None
+                else rf"Conditional Demand Reduction $\Delta K_{{\mathrm{{cond}}}} = {dkc / 1e6:.2f}$ Mbit"
+            )
             axes[1].tick_params(axis="x", rotation=18)
         else:
             axes[1].set_title(r"Conditional Demand Reduction $\Delta K_{\mathrm{cond}}$ (pending)")
@@ -590,16 +745,19 @@ def summarize_and_plot(
         if not ckpts:
             continue
         eps = np.array([c["epoch"] for c in ckpts], dtype=np.float64)
-        dh_reuse = np.array([c["delta_h_reuse"] for c in ckpts], dtype=np.float64)
+        dh_reuse = np.array([_calibrated_reuse(c) for c in ckpts], dtype=np.float64)
         dh_glob_cal = np.array([float(c["delta_h_global_cal"]) for c in ckpts], dtype=np.float64)
         dh_inst = np.array([c["delta_h_instance"] for c in ckpts], dtype=np.float64)
         pos_ep = eps > 0.0
         e_gen_fit_r2: float | None = None
+        e_gen_at_bound: bool | None = None
         if int(np.sum(pos_ep)) >= 3 and np.unique(eps[pos_ep]).size >= 3:
             try:
                 eg_fit = fit_broken_stick_linear_plateau(np.log(eps[pos_ep]), dh_glob_cal[pos_ep])
-                e_gen: float | None = float(math.exp(eg_fit["x_star"])) if eg_fit["slope"] > 0.0 else None
+                knot = eg_fit["x_star"]
+                e_gen: float | None = math.exp(knot) if knot is not None else None
                 e_gen_fit_r2 = float(eg_fit["r2"])
+                e_gen_at_bound = bool(eg_fit["at_bound"])
             except ValueError:
                 e_gen = _find_e_crossing(eps, dh_glob_cal, 0.5 * float(np.max(dh_glob_cal)))
         else:
@@ -671,6 +829,7 @@ def summarize_and_plot(
                 "final_delta_cal": float(final["delta_cal"]),
                 "E_gen": e_gen,
                 "E_gen_fit_r2": e_gen_fit_r2,
+                "E_gen_at_bound": e_gen_at_bound,
                 "E_mem": e_mem,
                 "W": w_win,
                 "converged_plateau": d.get("converged_plateau"),
@@ -697,11 +856,12 @@ def summarize_and_plot(
                         [p[1] for p in pts],
                     )
                     g_fit_entry[out_prefix] = {
-                        "eta_star": float(math.exp(bs["x_star"])),
-                        "ln_eta_star": float(bs["x_star"]),
+                        "at_bound": bs["at_bound"],
+                        "eta_star": math.exp(bs["x_star"]) if bs["x_star"] is not None else None,
+                        "ln_eta_star": bs["x_star"],
                         "intercept": float(bs["intercept"]),
                         "slope": float(bs["slope"]),
-                        "plateau": float(bs["plateau"]),
+                        "plateau": bs["plateau"],
                         "r2": float(bs["r2"]),
                         "n_points": int(bs["n_points"]),
                     }
@@ -796,7 +956,7 @@ def summarize_and_plot(
                 cks = sorted(d["checkpoints"], key=lambda c: c["epoch"])
                 ep_x = [max(0.05, c["epoch"]) for c in cks]
                 eta_lbl = f", eta={d['eta']:.2f}" if d.get("eta") is not None else ""
-                ax.plot(ep_x, [c["delta_h_reuse"] for c in cks], "o-", label=f"L={d['n_layers']} ({d['P']/1e6:.2f}M{eta_lbl})")
+                ax.plot(ep_x, [_calibrated_reuse(c) for c in cks], "o-", label=f"L={d['n_layers']} ({d['P']/1e6:.2f}M{eta_lbl})")
             ax.set_xscale("log")
             ax.set_xlabel("Epoch $E$")
             ax.set_ylabel(r"$\Delta h_{\mathrm{reuse}}$ (bits/res)")
