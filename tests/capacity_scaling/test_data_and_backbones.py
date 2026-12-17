@@ -357,6 +357,7 @@ def test_dynamic_compile_across_batch_shapes(arch, rung, monkeypatch):
 
 
 def test_ladder_and_optimizer_routing():
+    previous_dense_dims = (0, 0, 0)
     with torch.device("meta"):
         for i, rung in enumerate(LADDER_RUNGS):
             totals = []
@@ -368,6 +369,15 @@ def test_ladder_and_optimizer_routing():
                 assert (counts["P_active"] < counts["P_total"]) == (arch == "sparse_moe")
                 if arch != "sparse_moe":
                     assert model.config.d_ff % 64 == 0
+                if arch == "dense_transformer":
+                    cfg = model.config
+                    assert cfg.head_dim >= (38 if rung == "r00" else 48)
+                    assert cfg.d_model % cfg.head_dim == 0
+                    if rung in ("r05", "r07", "r09"):
+                        assert cfg.head_dim == 64
+                    dims = (cfg.n_layers, cfg.d_model, cfg.d_ff)
+                    assert all(previous <= current for previous, current in zip(previous_dense_dims, dims))
+                    previous_dense_dims = dims
                 totals.append(counts["P_total"])
                 assert totals[-1] == pytest.approx(55000 * 2**i, rel=0.1)
             assert max(totals) / min(totals) < 1.15

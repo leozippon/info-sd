@@ -48,6 +48,8 @@ $$
 
 ## Clustered capacity scaling
 
+The dense Transformer ladder uses attention heads at least 48 dimensions wide from r01 through r12. Scaling analyses use the parameter count recorded in each run receipt, so earlier runs retain their measured parameter coordinates.
+
 The trainer caps per-rank microbatches at 32,768 tokens for r11 and 16,384 tokens for r12 and higher. Training accumulates microbatches toward the scheduled global token budget per optimizer step. Milestone evaluation uses the same per-rank microbatch budget.
 
 The [focused dense MLM study](../configs/capacity_scaling/p0_dense_2d_study.json) varies the family count $M$ and sequences per family $n$. It fits a separate clustered law for each planted synthetic exponent. The natural fit uses the new breadth and depth cohorts. The older $n=32$ sweep and depth series are references. Blind predictions use only the target cluster counts. When the target ladder yields a saturation estimate, the report gives the signed scale error $\ln(\hat P/P_{\mathrm{sat}})$. Regret compares calibrated homolog loss at the predicted scale, interpolated in log parameter count, with the best calibrated rung in bits/res. Predictions outside the measured ladder have no regret estimate.
