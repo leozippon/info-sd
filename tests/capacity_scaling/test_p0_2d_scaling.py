@@ -3,7 +3,6 @@
 import json
 import math
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -134,7 +133,7 @@ def test_manifest_coverage_priorities_and_reuse(tmp_path):
     cfg["data_root"] = str(tmp_path)
     manifest = build_manifest(cfg)
     tasks = manifest["tasks"]
-    assert len(grid_cells(cfg["synthetic"])) == 35
+    assert len(grid_cells(cfg["synthetic"])) == 36
     assert len(grid_cells(cfg["natural"])) == 39
     assert len({t["output_path"] for t in tasks}) == len(tasks)
     tiers = [manifest["tiers"][t["dataset"]] for t in tasks]
@@ -142,6 +141,20 @@ def test_manifest_coverage_priorities_and_reuse(tmp_path):
     synthetic = build_manifest(cfg, scope="synthetic")
     assert set(synthetic["tiers"].values()) == {1}
     assert synthetic["tasks"] == [t for t in tasks if t["dataset"].startswith("synthetic_")]
+    diagnostic = build_manifest(cfg, scope="synthetic_diag")
+    assert len(diagnostic["tasks"]) == 54
+    assert set(diagnostic["tiers"]) == {
+        f"synthetic_domain_alpha_{tag}_M{m}_n128" for tag in ("0p5", "1") for m in (16, 64, 256)
+    }
+    for task in diagnostic["tasks"]:
+        assert task in synthetic["tasks"] and task["rung"] <= "r08"
+        assert task["model"] == {"dropout": 0.1} and task["weight_decay"] == 0.05
+        assert task["schedule"]["cooldown_frac"] == 0.85
+        assert task["schedule"].get("s_min") == (2500 if "_M16_" in task["dataset"] else None)
+        assert "p0_2d_grid/synthetic_domain/" in task["train_path"]
+    natural = build_manifest(cfg, scope="natural")["tasks"]
+    assert natural == [t for t in tasks if t["role"] != "synthetic"]
+    assert all(not t["model"] and "schedule" not in t and "weight_decay" not in t for t in natural)
     for cell in study_cells(cfg):
         if cell["role"] == "synthetic":
             assert cell["H"] == cell["train"].parent / "holdout_H_set{split}.npz"
@@ -166,10 +179,10 @@ def test_manifest_coverage_priorities_and_reuse(tmp_path):
         group = [t for t in tasks if t["dataset"] == name]
         return group[0]["rung"], group[-1]["rung"], group[-1]["gpus_per_task"]
 
-    assert window("synthetic_alpha_0p5_M16_n512") == ("r00", "r08", 1)
-    assert window("synthetic_alpha_1_M256_n128") == ("r00", "r10", 1)
-    assert window("synthetic_alpha_0p7_M256_n256") == ("r01", "r11", 2)
-    assert window("synthetic_alpha_1_M4096_n96") == ("r02", "r12", 2)
+    assert window("synthetic_domain_alpha_0p5_M16_n512") == ("r00", "r08", 1)
+    assert window("synthetic_domain_alpha_1_M256_n128") == ("r00", "r10", 1)
+    assert window("synthetic_domain_alpha_0p7_M256_n256") == ("r01", "r11", 2)
+    assert window("synthetic_domain_alpha_1_M4096_n96") == ("r02", "r12", 2)
     assert window("n64_M512") == ("r02", "r12", 1)
     assert window("uniform_D2p0M") == ("r01", "r10", 1)
     assert window("pruned_ncap64") == ("r02", "r12", 1)
@@ -225,13 +238,7 @@ def test_natural_cohort_nested_paired_and_idempotent(tmp_path):
         stage.stage_cohort(tmp_path, train, h, train.sequences(), 8, cells)
 
 
-def test_family_order_and_disjoint_sampling(tmp_path):
-    ids = np.tile(np.arange(3), 4)
-    tokens = np.broadcast_to(np.arange(12, dtype=np.uint8)[:, None], (12, 256))
-    np.save(tmp_path / "train_family_id.npy", ids)
-    np.save(tmp_path / "train_sequences.npy", tokens)
-    assert stage._family_matrix(tmp_path, 3, 4)[1, :, 0].tolist() == [1, 4, 7, 10]
-
+def test_disjoint_sampling():
     class Solver:
         def sample_equilibrium_sequences(self, ids, *, seed, batch_size):
             return np.full((len(ids), 256), seed, dtype=np.uint8)
@@ -239,53 +246,6 @@ def test_family_order_and_disjoint_sampling(tmp_path):
     used = {bytes(256)}
     sampled = stage._fresh(Solver(), np.arange(2), used, 0)
     assert sampled[:, 0].tolist() == [1, 2]
-
-
-def test_truth_uses_only_wide_pool_summary_and_hamiltonian(tmp_path, monkeypatch):
-    config = {
-        "alphas": [0.7],
-        "synthetic": {"breadth": {"96": [64], "512": [64]}, "depth": {"64": [16]}},
-    }
-    tag = stage.alpha_tag(0.7)
-
-    def cell(m, n):
-        return dict(
-            M=m,
-            n=n,
-            D_tokens=m * n * 256,
-            K_global_true_bits=1,
-            K_cluster_true_bits=2,
-            K_reuse_true_bits=3,
-            L_H_star_exact=3,
-            eps_res_cutoff=0.001,
-        )
-
-    archived = {"n16": dict(cell(64, 16), K_reuse_true_bits=5), "n96": cell(64, 96)}
-    deep = {"n16": dict(cell(64, 16), K_reuse_true_bits=50), "n512": cell(64, 512)}
-    for source, points in (("synthetic_pools", archived), ("synthetic_pools_n512", deep)):
-        pools = {tag: dict(true_demand=dict(grid={"M64": points}))}
-        stage.write_json_with_sha256(tmp_path / f"{source}_ground_truth_summary.json", dict(pools=pools))
-    partial = stage.build_truth(None, config, tmp_path, "cpu")
-    assert partial["status"] == "partial"
-    assert partial["missing_cells"] == [dict(alpha=0.7, M=64, n=512)]
-    assert {r["n"]: r["K_reuse_true_bits"] for r in partial["cells"]} == {16: 5, 96: 3}
-    ham = object()
-
-    def from_npz(path):
-        assert path == tmp_path / "synthetic_pools" / f"synthetic_gt_{tag}" / "hamiltonian_params.npz"
-        return ham
-
-    def demand(params, *, m_grid, n_grid, device):
-        assert params is ham and device == "cpu"
-        assert (m_grid, n_grid) == ([64], [512])
-        return dict(grid={"M64": {"n512": dict(cell(64, 512), K_reuse_true_bits=7)}})
-
-    monkeypatch.setattr(stage.SyntheticHamiltonian, "from_npz", from_npz)
-    monkeypatch.setattr(stage, "compute_synthetic_true_demand", demand)
-    complete = stage.build_truth(tmp_path, config, tmp_path, "cpu")
-    assert complete["status"] == "complete" and complete["missing_cells"] == []
-    assert {r["n"]: r["K_reuse_true_bits"] for r in complete["cells"]} == {16: 5, 96: 3, 512: 7}
-    assert {r["source"] for r in complete["cells"]} == {"synthetic_pools"}
 
 
 def test_analysis_keeps_blind_losses_out_of_fit():
@@ -328,87 +288,40 @@ def test_analysis_keeps_blind_losses_out_of_fit():
     json.dumps(summary, allow_nan=False)
 
 
-def test_stage_synthetic_nests_wide_prefixes_and_unifies_holdouts(tmp_path, monkeypatch):
-    tag = stage.alpha_tag(0.7)
-    wide_dir = tmp_path / "synthetic_pools" / f"synthetic_gt_{tag}"
-    out = tmp_path / stage.GRID / "synthetic" / tag
-    rng = np.random.default_rng(0)
-    wide = rng.integers(0, 20, size=(513, 96, 256), dtype=np.uint8)
-    wh = {}
-    for i in range(3):
-        wh["H", i] = rng.integers(0, 20, size=(513, 256), dtype=np.uint8), np.arange(513)
-        wh["F", i] = rng.integers(0, 20, size=(2, 256), dtype=np.uint8), np.arange(513 + 2 * i, 515 + 2 * i)
-    ham = SimpleNamespace(config=SimpleNamespace(motif_sharing_alpha=0.7))
-    draw_counts = []
+def test_domain_staging_extends_diagnostic_without_replacing_prefixes(tmp_path):
+    from src.infosd.capacity_scaling.data import load_dataset_bundle
 
-    def family_matrix(folder, m, n):
-        assert (folder, m, n) == (wide_dir, 4096, 96)
-        return wide
-
-    def read_holdouts(folder, m):
-        assert (folder, m) == (wide_dir, len(wide))
-        return wh
-
-    def from_npz(path):
-        assert path == wide_dir / "hamiltonian_params.npz"
-        return ham
-
-    class Draws:
-        def __init__(self, params, *, device):
-            assert params is ham and device == "cpu"
-
-        def sample_equilibrium_sequences(self, ids, *, seed, batch_size):
-            draw_counts.append(np.bincount(ids, minlength=len(wide)))
-            rows = np.random.default_rng(seed).integers(0, 20, size=(len(ids), 256), dtype=np.uint8)
-            if len(ids) == 513 * 160:
-                rows[:3] = [wide[512, 95], wh["H", 2][0][-1], wh["F", 2][0][-1]]
-            return rows
-
-    monkeypatch.setattr(stage, "_family_matrix", family_matrix)
-    monkeypatch.setattr(stage, "_read_holdouts", read_holdouts)
-    monkeypatch.setattr(stage.SyntheticHamiltonian, "from_npz", from_npz)
-    monkeypatch.setattr(stage, "ExactBlockTreeSolver", Draws)
-    cells = [(513, 96), (513, 256), (512, 256), (512, 512), (64, 1), (64, 96), (64, 128), (64, 512)]
-    stage._write_fixed(out / "train_M512_n256.npz", wide[:1, :1], [0])
-    stage._write_fixed(out / "holdout_H_deep_set0.npz", *wh["H", 0])
-    stage.stage_synthetic(tmp_path, 0.7, cells, "cpu")
-
-    def train(m, n):
-        path = out / f"train_M{m}_n{n}.npz"
-        assert valid_receipt(path)
-        with np.load(path) as archive:
-            assert np.array_equal(archive["cluster_names"][archive["cluster_ids"]].astype(int), np.repeat(np.arange(m), n))
-            return archive["tokens_flat"].reshape(m, n, 256)
-
-    breadth = train(513, 256)
-    depth = train(512, 512)
-    assert np.array_equal(train(513, 96), wide)
-    assert np.array_equal(breadth[:, :96], wide)
-    assert np.array_equal(train(512, 256), breadth[:512])
-    assert np.array_equal(depth[:, :256], breadth[:512])
-    for n in (1, 96, 128, 512):
-        assert np.array_equal(train(64, n), depth[:64, :n])
-    assert [counts.sum() for counts in draw_counts] == [768] * 3 + [513 * 160, 3, 512 * 256]
-    assert np.all(draw_counts[-3] == 160) and np.all(draw_counts[-1][:512] == 256)
-    assert draw_counts[-1][512] == 0
-
-    train_rows = {row.tobytes() for matrix in (depth, breadth[512:]) for row in matrix.reshape(-1, 256)}
-    assert len(train_rows) == 512 * 512 + 256
-    assert len(list(out.glob("holdout_*.npz"))) == 6
-    assert not list(out.glob("holdout_H_deep*"))
-    for (tier, i), (original, _) in wh.items():
-        path = out / f"holdout_{tier}_set{i}.npz"
-        assert valid_receipt(path)
-        held = load_archive(path)
-        sequences = held.sequences()
-        assert sequences.isdisjoint(train_rows)
-        train_rows.update(sequences)
-        if tier == "H":
-            assert len(sequences) == 513 + 256 * 3
-            assert np.all(np.bincount(np.asarray(held.cluster_ids, dtype=int))[:256] == 4)
-        assert {row.tobytes() for row in original} <= sequences
-    stage.stage_synthetic(tmp_path, 0.7, cells, "cpu")
-    assert len(draw_counts) == 6
+    ham = stage.build_synthetic_hamiltonian(
+        stage.HamiltonianConfig.coherent_domains(0.5), n_families=56, n_seen_families=32
+    )
+    folder = tmp_path / stage.GRID / "synthetic_domain" / "alpha_0p5"
+    stage.stage_synthetic(tmp_path, ham, [(16, 128)], "cpu")
+    path = folder / "train_M16_n128.npz"
+    before = path.stat().st_mtime_ns
+    cells = [(16, 128), (32, 96), (16, 256), (16, 1)]
+    stage.stage_synthetic(tmp_path, ham, cells, "cpu")
+    assert path.stat().st_mtime_ns == before
+    assert valid_receipt(path)
+    bundle = load_dataset_bundle(
+        path, *[[folder / f"holdout_{tier}_set{i}.npz" for i in range(3)] for tier in ("H", "F")]
+    )
+    assert all(s.n_sequences == 64 for s in bundle.holdout_H)
+    assert all(s.n_sequences == 32 for s in bundle.holdout_F)
+    stage._disjoint([bundle.train, *bundle.holdout_H, *bundle.holdout_F])
+    assert len(set.union(*(set(s.cluster_ids) for s in bundle.holdout_F))) == 24
+    deep = load_archive(folder / "train_M16_n256.npz").tokens_flat.numpy().reshape(16, 256, 256)
+    wide = load_archive(folder / "train_M32_n96.npz").tokens_flat.numpy().reshape(32, 96, 256)
+    assert np.array_equal(deep[:, :128].flatten(), bundle.train.tokens_flat.numpy())
+    assert np.array_equal(deep[:, :96], wide[:16])
+    assert np.array_equal(deep[:, :1].flatten(), load_archive(folder / "train_M16_n1.npz").tokens_flat.numpy())
+    truth = stage.build_truth(ham, cells, "cpu")
+    changed = stage.build_synthetic_hamiltonian(
+        stage.HamiltonianConfig.coherent_domains(0.5, master_seed=7), n_families=56, n_seen_families=32
+    )
+    with pytest.raises(ValueError, match="Inconsistent domain archive"):
+        stage.stage_synthetic(tmp_path, changed, cells, "cpu")
+    assert len(truth) == len(cells) and all(r["source"] == "synthetic_domain" for r in truth)
+    assert all(1.5 < r["delta_h_reuse_star"] < 1.9 for r in truth)
 
 
 def test_staged_tokens_override_planning_size(tmp_path):

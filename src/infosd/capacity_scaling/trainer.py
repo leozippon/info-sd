@@ -41,12 +41,15 @@ def compute_adaptive_schedule(
     min_batch_tokens=2048,
     max_batch_tokens=65536,
     s_min=6000,
+    cooldown_frac: float = 0.2,
     s_max=None,
     max_epochs=80.0,
     n_milestones=32,
     random_objective=None,
     target_exposures=1500.0,
 ):
+    if not 0 < cooldown_frac <= 1:
+        raise ValueError("cooldown_frac must be in (0, 1]")
     d = total_train_tokens
     random_pool = random_objective is not None
     if s_max is None:
@@ -63,22 +66,25 @@ def compute_adaptive_schedule(
     steps = min(s_max, max(s_min, steps))
     first = min(steps, max(1, _warmup_steps(steps) // 4))
     milestones = sorted({0, steps, *np.geomspace(first, steps, n_milestones - 1).round().astype(int).tolist()})
-    return dict(
+    schedule = dict(
         B_tok=batch, lr_scale=max(0.35, math.sqrt(batch / 65536.0)), S_total=steps, milestones=milestones
     )
+    if cooldown_frac != 0.2:
+        schedule["cooldown_frac"] = cooldown_frac
+    return schedule
 
 
 def _warmup_steps(total):
     return max(1, round(0.05 * total))
 
 
-def wsd_multiplier(step, total, *, constant_after_warmup=False):
+def wsd_multiplier(step, total, *, constant_after_warmup=False, cooldown_frac: float = 0.2):
     warmup = _warmup_steps(total)
     if step <= warmup:
         return step / warmup
     if constant_after_warmup:
         return 1.0
-    return min(1.0, 0.1 + 0.9 * (total - step) / (0.2 * total))
+    return min(1.0, 0.1 + 0.9 * (total - step) / (cooldown_frac * total))
 
 
 def valid_receipt(path):
@@ -352,7 +358,9 @@ def run_capacity_scaling(task, *, device="cpu"):
         group = groups[state["cursor"]]
         local = group[rank::world]
         denominator = sum(plan.training_sites(task["objective"]) for plan in group)
-        multiplier = wsd_multiplier(step + 1, total, constant_after_warmup=random_pool)
+        multiplier = wsd_multiplier(
+            step + 1, total, constant_after_warmup=random_pool, cooldown_frac=schedule.get("cooldown_frac", 0.2)
+        )
         set_optimizer_lr(optimizer, peak * multiplier, peak_lr=peak)
         optimizer.zero_grad(set_to_none=True)
         for i, plan in enumerate(local):

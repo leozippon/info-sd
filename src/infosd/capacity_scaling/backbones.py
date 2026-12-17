@@ -86,6 +86,11 @@ class BackboneConfig:
     use_aux_coarse: bool = False
     aux_3di_weight: float = 1.0
     aux_coarse_weight: float = 1.0
+    dropout: float = 0.0
+
+    def __post_init__(self):
+        if not 0 <= self.dropout < 1 or (self.dropout and self.arch != "dense_transformer"):
+            raise ValueError("Residual dropout requires a dense transformer and 0 <= dropout < 1")
 
 
 def ladder_config(arch, rung, objective="mlm_15", **options):
@@ -177,6 +182,7 @@ class Attention(nn.Module):
         self.q_norm = nn.RMSNorm(h, eps=1e-5)
         self.k_norm = nn.RMSNorm(h, eps=1e-5)
         self.out_proj = nn.Linear(d, d, bias=False)
+        self.dropout = cfg.dropout
         self.causal = cfg.objective == "ar"
 
     def forward(self, x, valid, rope):
@@ -201,7 +207,8 @@ class Attention(nn.Module):
             with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
                 y = F.scaled_dot_product_attention(qr, kr, vt, attn_mask=attn_bias, is_causal=False)
         y = y * q_mask
-        return self.out_proj(y.transpose(1, 2).reshape(batch, length, d))
+        out = self.out_proj(y.transpose(1, 2).reshape(batch, length, d))
+        return F.dropout(out, self.dropout, self.training) if self.dropout else out
 
 
 class GatedConv(nn.Module):
@@ -231,6 +238,7 @@ class Block(nn.Module):
     def __init__(self, cfg, layer):
         super().__init__()
         d = cfg.d_model
+        self.dropout = cfg.dropout
         self.mix_norm = nn.RMSNorm(d, eps=1e-5)
         self.ff_norm = nn.RMSNorm(d, eps=1e-5)
         self.mixer = GatedConv(cfg, layer) if cfg.arch == "gated_conv" else Attention(cfg)
@@ -247,6 +255,8 @@ class Block(nn.Module):
             y, penalty = self.ff(self.ff_norm(x), valid_mask)
         else:
             y, penalty = self.ff(self.ff_norm(x)), 0.0
+        if self.dropout:
+            y = F.dropout(y, self.dropout, self.training)
         return (x + y) * mask_3d, penalty
 
 

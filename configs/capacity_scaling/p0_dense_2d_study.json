@@ -4,8 +4,19 @@
   "objective": "mlm_15",
   "alphas": [0.5, 0.7, 1.0],
   "synthetic": {
+    "mode": "coherent_domains",
+    "master_seed": 20261129,
+    "diagnostic": {"alphas": [0.5, 1.0], "M": [16, 64, 256], "n": 128, "max_rung": "r08"},
+    "training": {
+      "dropout": 0.1,
+      "weight_decay": 0.05,
+      "cooldown_frac": 0.85,
+      "small_token_limit": 2000000,
+      "small_s_min": 2500
+    },
     "breadth": {
       "96": [16, 32, 64, 128, 256, 512, 1024, 2048, 4096],
+      "128": [16, 64, 256],
       "256": [16, 32, 64, 128, 256, 512, 1024, 2048],
       "512": [16, 32, 64, 128, 256, 512]
     },

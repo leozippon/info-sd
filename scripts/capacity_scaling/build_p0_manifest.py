@@ -17,7 +17,8 @@ from src.infosd.core.io import write_json_with_sha256
 
 DEFAULT_CONFIG = ROOT / "configs/capacity_scaling/p0_dense_2d_study.json"
 CONTROLS = ROOT / "results/demand_measurement/synthetic_controls"
-TRUTH_NAME = "synthetic_p0_true_demand.json"
+TRUTH_NAME = "synthetic_domain_true_demand.json"
+SYNTHETIC_SOURCE = "synthetic_domain"
 GRID = Path("p0_2d_grid")
 
 
@@ -45,12 +46,28 @@ def natural_name(m, n):
     return f"n{n}_M{m}"
 
 
-def _synthetic_cells(config, tier):
-    for alpha in config["alphas"]:
+def synthetic_training(config, d):
+    spec = config["synthetic"]["training"]
+    schedule = dict(cooldown_frac=spec["cooldown_frac"])
+    if d < spec["small_token_limit"]:
+        schedule["s_min"] = spec["small_s_min"]
+    return dict(model=dict(dropout=spec["dropout"]), weight_decay=spec["weight_decay"], schedule=schedule)
+
+
+def _synthetic_cells(config, scope):
+    spec = config["synthetic"]
+    if spec["mode"] != "coherent_domains":
+        raise ValueError("P0 synthetic cells require coherent_domains")
+    diag = spec["diagnostic"]
+    diagnostic = scope == "synthetic_diag"
+    tier = 3 if scope == "all" else 1
+    for alpha in diag["alphas"] if diagnostic else config["alphas"]:
         tag = alpha_tag(alpha)
-        folder = GRID / "synthetic" / tag
-        for m, n in grid_cells(config["synthetic"]):
-            name = f"synthetic_{tag}_M{m}_n{n}"
+        folder = GRID / SYNTHETIC_SOURCE / tag
+        for m, n in grid_cells(spec):
+            if diagnostic and (m not in diag["M"] or n != diag["n"]):
+                continue
+            name = f"{SYNTHETIC_SOURCE}_{tag}_M{m}_n{n}"
             yield dict(
                 name=name,
                 alpha=alpha,
@@ -113,9 +130,9 @@ def _natural_cells(config):
 
 
 def study_cells(config, scope="all"):
-    if scope not in ("all", "natural", "synthetic"):
+    if scope not in ("all", "natural", "synthetic", "synthetic_diag"):
         raise ValueError(f"Unknown scope: {scope}")
-    if scope != "synthetic":
+    if scope in ("all", "natural"):
         blind = {}
         preignition = []
         for cell in _natural_cells(config):
@@ -131,7 +148,7 @@ def study_cells(config, scope="all"):
         yield from blind.values()
         yield from preignition
     if scope != "natural":
-        yield from _synthetic_cells(config, tier=1 if scope == "synthetic" else 3)
+        yield from _synthetic_cells(config, scope)
 
 
 def rung_window(cell, d, large):
@@ -165,6 +182,8 @@ def build_manifest(config, scope="all"):
             d = cell["M"] * cell["n"] * config["natural"]["planning_mean_length"]
             planned_tokens[cell["name"]] = d
         lo, hi = rung_window(cell, d, config["natural"]["large"])
+        if scope == "synthetic_diag":
+            hi = LADDER_RUNGS.index(config["synthetic"]["diagnostic"]["max_rung"])
         h, f = [[str(root / str(cell[key]).format(split=i)) for i in range(3)] for key in ("H", "F")]
         for rung in LADDER_RUNGS[lo : hi + 1]:
             task = make_task(
@@ -182,6 +201,8 @@ def build_manifest(config, scope="all"):
                 d,
                 2,
             )
+            if "alpha" in cell:
+                task.update(synthetic_training(config, d))
             if task["output_path"] in tasks:
                 raise ValueError(f"Duplicate output for {cell['name']}")
             tasks[task["output_path"]] = task
@@ -192,14 +213,15 @@ def build_manifest(config, scope="all"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--scope", choices=("all", "natural", "synthetic"), default="all")
+    parser.add_argument("--scope", choices=("all", "natural", "synthetic", "synthetic_diag"), default="all")
     parser.add_argument("--data-root", type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     config = load_config(args.config)
     if args.data_root:
         config["data_root"] = str(args.data_root)
-    output = args.output or Path(config["output_root"]) / "manifests/p0_dense_mlm.json"
+    stem = args.scope if args.scope.startswith("synthetic") else "p0_dense_mlm"
+    output = args.output or Path(config["output_root"]) / "manifests" / f"{stem}.json"
     manifest = build_manifest(config, args.scope)
     if manifest["planned_tokens"]:
         print("Offline token estimates in use. Rebuild on shared storage after staging for exact windows.")

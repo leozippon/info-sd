@@ -15,6 +15,8 @@ from scripts.capacity_scaling.build_p0_manifest import (
     CONTROLS,
     DEFAULT_CONFIG,
     TRUTH_NAME,
+    SYNTHETIC_SOURCE,
+    synthetic_training,
     load_config,
     study_cells,
 )
@@ -36,6 +38,8 @@ def load_truth(path):
     if not valid_receipt(path):
         raise ValueError(f"Missing or invalid demand receipt: {path}")
     rows = json.loads(path.read_text())["cells"]
+    if any(row["source"] != SYNTHETIC_SOURCE for row in rows):
+        raise ValueError("Expected coherent domain demand")
     truth = {(r["alpha"], r["M"], r["n"]): r for r in rows}
     if len(truth) != len(rows):
         raise ValueError("Duplicate analytical cells")
@@ -87,10 +91,12 @@ def analyze(receipts, truth, config, *, bootstrap_draws=400, min_rungs=8):
         first = rows[0]
         counts = first["cluster_counts"]
         d = first["D"]
+        options = synthetic_training(config, d) if "alpha" in cell else {}
         if any(
             r["cluster_counts"] != counts
             or r["D"] != d
-            or r["config"].get("model")
+            or any(r["config"].get(k) != value for k, value in options.items())
+            or (not options and r["config"].get("model"))
             or r["config"].get("is_random_pool")
             for r in rows
         ):

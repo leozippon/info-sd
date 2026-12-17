@@ -39,6 +39,9 @@ from .hamiltonian import (
     AA_TO_CLASS4_NP,
     AA_TO_CLASS5_NP,
     CONTACT_CUTOFF_ANGSTROM,
+    DOMAIN_LENGTH,
+    DOMAIN_CONTACTS,
+    N_DOMAINS,
     ExactBlockTreeSolver,
     H0_BITS,
     LN2,
@@ -555,6 +558,24 @@ def compute_exact_block_tree_marginals(
     p_edge = np.zeros((m_max, MAX_COUPLED_CONTACTS_PER_FAMILY, VOCAB_AA, VOCAB_AA), dtype=np.float64)
     l_f_star_fam = np.zeros(m_max, dtype=np.float64)
     l_h_star_fam = np.zeros(m_max, dtype=np.float64)
+
+    if ham.domain_pairs is not None:
+        for start in range(0, m_max, batch_size):
+            rows = slice(start, min(m_max, start + batch_size))
+            h = torch.as_tensor(ham.site_fields[rows], device=dev)
+            edges = torch.as_tensor(ham.contact_edges[rows], device=dev).long()
+            j = torch.as_tensor(ham.contact_couplings[rows], device=dev)
+            p, _ = solver.compute_exact_marginals_from_fields(h, edges, None, j)
+            p_site[rows] = p.cpu().numpy()
+            b = torch.arange(len(h), device=dev)[:, None]
+            left, right = edges.unbind(-1)
+            logits = -h[b, left, :, None] - h[b, right, None, :] - j
+            p_edge[rows] = logits.flatten(-2).softmax(-1).view_as(j).cpu().numpy()
+        losses = _domain_losses(ham)
+        l_f_star_fam.fill(losses["L_F_ar_star"])
+        l_h_star_fam.fill(losses["L_H_ar_star"])
+        return dict(m_tiers=sorted_m, p_site=p_site, p_edge=p_edge,
+                    l_f_star_fam=l_f_star_fam, l_h_star_fam=l_h_star_fam)
 
     sum_3mer = np.zeros((4, 8000), dtype=np.float64)
     sum_4mer = np.zeros((4, 625), dtype=np.float64)
@@ -1083,6 +1104,154 @@ def _eval_discrete_mi_and_logslope(disc: dict[str, Any], n_eff: float) -> tuple[
     return r_mi, r_sl, t_mi, t_sl
 
 
+def _channel(beta, k):
+    """Information per draw and pairwise Bhattacharyya affinity of a favored-symbol channel."""
+    q = 1 / (math.exp(beta) + k - 1)
+    p = 1 - (k - 1) * q
+    gain = math.log2(k) + p * math.log2(p) + (k - 1) * q * math.log2(q)
+    return gain, 2 * math.sqrt(p * q) + (k - 2) * q
+
+
+def _domain_losses(ham):
+    """Exact class and residue entropies. Only a visible partner helps a masked pair endpoint."""
+    global_gain, _ = _channel(ham.config.beta_hop1_pair, 5)
+    site_gain, _ = _channel(ham.config.beta_site_sparse, 4)
+    contact_gain, _ = _channel(ham.config.beta_contact, 5)
+    global_gain *= len(ham.domain_pairs) / SEQ_LEN
+    contact_gain *= ham.contact_edges.shape[1] / SEQ_LEN
+    # Probability the other endpoint belongs to a different disjoint evaluation pass.
+    sizes = np.bincount(np.arange(SEQ_LEN) % 7)
+    visible = float(sizes @ (SEQ_LEN - sizes)) / (SEQ_LEN * (SEQ_LEN - 1))
+    return dict(
+        L_F_ar_star=H0_BITS - global_gain,
+        L_H_ar_star=H0_BITS - global_gain - site_gain - contact_gain,
+        L_F_mlm15_star=H0_BITS - 2 * visible * global_gain,
+        L_H_mlm15_star=H0_BITS - 2 * visible * (global_gain + contact_gain) - site_gain,
+    )
+
+
+def domain_identification(solver, m, *, draws=16, visible=54):
+    """Compare actual visible likelihoods under all competing tables, with empirical priors."""
+    ham = solver.ham
+    rng = np.random.default_rng(ham.config.master_seed + 6101)
+    fids = rng.integers(m, size=draws)
+    seqs = solver.sample_equilibrium_sequences(fids, seed=ham.config.master_seed + 6102)
+    margins, posterior, table_counts = [], [], []
+    for d, ids in enumerate(ham.motif_table_ids[:m].T):
+        _, rows, inverse, counts = np.unique(ids, return_index=True, return_inverse=True, return_counts=True)
+        table_counts.append(len(rows))
+        if len(rows) < 2:
+            continue
+        positions = d * DOMAIN_LENGTH + np.arange(DOMAIN_LENGTH)
+        slots = slice(d * DOMAIN_CONTACTS, (d + 1) * DOMAIN_CONTACTS)
+        edges = ham.contact_edges[rows, slots]
+        i, j = edges.transpose(2, 0, 1)
+        for fid, seq in zip(fids, seqs):
+            obs = rng.choice(positions, visible, replace=False)
+            mask = np.zeros(SEQ_LEN, dtype=bool)
+            mask[obs] = True
+            # Universal terms cancel. A singly visible contact endpoint has
+            # uniform class marginal. All other normalizers are table-invariant.
+            logp = -ham.site_fields[rows[:, None], obs, seq[obs]].sum(axis=1)
+            interaction = ham.contact_couplings[
+                rows[:, None], np.arange(slots.start, slots.stop), seq[i], seq[j]
+            ]
+            both = mask[i] & mask[j]
+            norm = math.log((math.exp(ham.config.beta_contact) + 4) / 5)
+            logp -= ((interaction + norm) * both).sum(axis=1)
+            correct = inverse[fid]
+            margins.append((logp[correct] - np.delete(logp, correct).max()) / LN2)
+            weights = logp + np.log(counts)
+            posterior.append(1 / np.exp(weights - weights[correct]).sum())
+    # Given the visible classes, one independently drawn preferred residue
+    # agrees with probability 1/4. Conditional Renyi entropy bounds Shannon
+    # entropy, hence also any extra information supplied by the other domains.
+    _, affinity = _channel(ham.config.beta_site_sparse, 4)
+    remaining = math.log1p((max(table_counts) - 1) * (0.25 + 0.75 * affinity) ** visible) / LN2
+    losses = _domain_losses(ham)
+    cluster_gain = losses["L_F_mlm15_star"] - losses["L_H_mlm15_star"]
+    return dict(
+        visible=visible, comparisons=len(margins), min_margin_bits=float(min(margins)),
+        min_posterior=float(min(posterior)), mean_routing_bits_upper_bound=remaining,
+        routing_fraction_upper_bound=remaining / cluster_gain,
+    )
+
+
+def _discrete_curve(states, gain, draws):
+    """Repository discrete MI interpolation anchored at I(1) and H(prior)."""
+    rate = -math.log((2 ** (-gain) - 1 / states) / (1 - 1 / states))
+    return _discrete_bayes_mi_and_slope(draws * rate, math.log2(states))[0]
+
+
+def _domain_prequential(curve, multiplicities, n, cutoff):
+    """Integrate the piecewise constant per-draw excess, pooling each table's exposures."""
+    # A table with c families gets c observations per unit of depth.
+    mult, freq = np.unique(multiplicities, return_counts=True)
+    end = n * mult
+    if end.max() >= len(curve) and curve[-1] - curve[-2] > 1e-12:
+        raise ValueError("Unsaturated domain information curve")
+    u = np.unique(np.concatenate([np.arange(min(len(curve), k * n + 1)) / k for k in mult]))
+    info = sum(f * np.interp(u * k, np.arange(len(curve)), curve) for k, f in zip(mult, freq))
+    final = np.diff(curve, append=curve[-1])[np.minimum(end - 1, len(curve) - 1)] @ (mult * freq)
+    return float(np.maximum(0, np.diff(info) - (final + cutoff) * np.diff(u)).sum())
+
+
+def _domain_demand(ham, ms, ns, eps, device):
+    """Discrete ideal predictor plus independent conditional entropy bounds for saturation."""
+    cfg = ham.config
+    solver = ExactBlockTreeSolver(ham, device)
+    losses = _domain_losses(ham)
+    global_gain, ag = _channel(cfg.beta_hop1_pair, 5)
+    site_gain, ah = _channel(cfg.beta_site_sparse, 4)
+    contact_gain, aj = _channel(cfg.beta_contact, 5)
+    draws = np.arange(513, dtype=np.float64)
+    pairs = len(ham.domain_pairs)
+    sites = 5 * DOMAIN_LENGTH
+    grammar = pairs * _discrete_curve(5, global_gain, draws)
+    # Each of five equally likely classes has a four-way preferred residue.
+    # A contact chooses one of two edges and one of five class shifts.
+    fields = sites * _discrete_curve(4, site_gain / 5, draws)
+    contacts = DOMAIN_CONTACTS * _discrete_curve(10, contact_gain, draws)
+    cluster = fields + contacts
+    grid, identification = {}, {}
+    for m in ms:
+        counts = np.concatenate([np.unique(col, return_counts=True)[1] for col in ham.motif_table_ids[:m].T])
+        if len(counts) > N_DOMAINS:
+            identification[f"M{m}"] = domain_identification(solver, m)
+        grid[f"M{m}"] = cells = {}
+        for n in ns:
+            kg = _domain_prequential(grammar, [1], m * n, eps * SEQ_LEN)
+            kc = _domain_prequential(cluster, counts, n, eps * SEQ_LEN * m)
+            # For uniform finite hypotheses, H(theta | observations) <=
+            # log2(1 + sum_{other} affinity^n). Different contact locations
+            # compare a biased and a uniform edge twice, independently.
+            p = 1 / (1 + 4 * math.exp(-cfg.beta_contact))
+            cross = (math.sqrt(p / 5) + math.sqrt(4 * (1 - p) / 5)) ** 2
+            residual = sites * math.log2(1 + 3 * (0.8 + ah / 5) ** n)
+            residual += DOMAIN_CONTACTS * math.log2(1 + 4 * aj**n + 5 * cross**n)
+            cells[f"n{n}"] = dict(
+                M=m, n=n, D_tokens=m * n * SEQ_LEN, distinct_motif_tables=len(counts),
+                eps_res_cutoff=eps, K_global_true_bits=kg, K_cluster_true_bits=kc, K_reuse_true_bits=kg + kc,
+                global_saturation_lower_bound=1 - math.log2(1 + 4 * ag**(m * n)) / math.log2(5),
+                archetype_saturation_lower_bound=1 - residual / cluster[-1],
+                L_F_star_exact=losses["L_F_ar_star"], L_H_star_exact=losses["L_H_ar_star"],
+                L_H_mlm15_star=losses["L_H_mlm15_star"], L_F_mlm15_star=losses["L_F_mlm15_star"],
+            )
+    targets = [m for m in ms if 16 <= m <= 2048]
+    fits = {}
+    if len(targets) >= 2:
+        for n in ns:
+            k = [grid[f"M{m}"][f"n{n}"]["K_cluster_true_bits"] for m in targets]
+            if min(k) > 0:
+                fits[f"n{n}"] = dict(
+                    m_values=targets, alpha_true_fit_loglog=float(np.polyfit(np.log(targets), np.log(k), 1)[0])
+                )
+    return dict(
+        alpha=cfg.motif_sharing_alpha, m_grid=ms, n_grid=ns, eps_res_cutoff=eps,
+        exact_mlm15_vs_ar_bayes=losses, domain_identification=identification, grid=grid, power_law_fits=fits,
+    )
+
+
 def compute_synthetic_true_demand(
     ham: SyntheticHamiltonian,
     *,
@@ -1093,7 +1262,7 @@ def compute_synthetic_true_demand(
     device: torch.device | str = "cpu",
     batch_size: int = 128,
 ) -> dict[str, Any]:
-    """Compute exact Shannon MI and resolution-floored ideal-predictor ladder ground truth across (M, n)."""
+    """Evaluate model-specific ideal-predictor demand and Bayes losses across (M, n)."""
     dev = torch.device(device)
     m_avail = int(ham.scaffolds_xyz.shape[0])
     if ham.motif_table_ids is not None:
@@ -1103,6 +1272,9 @@ def compute_synthetic_true_demand(
     if not valid_m or not valid_n:
         raise ValueError(f"Empty valid grid: m_grid={valid_m}, n_grid={valid_n}")
     eps_res = max(0.0, float(eps_res_cutoff))
+
+    if ham.domain_pairs is not None:
+        return _domain_demand(ham, valid_m, valid_n, eps_res, dev)
 
     # 1) Precompute exact prior structures once (cached across alpha pools)
     factors_3mer = _build_3mer_woodbury_factors(ham.config.beta_3mer)
@@ -1579,7 +1751,6 @@ def run_synthetic_statistical_prequential_baselines(
     c5 = AA_TO_CLASS5_NP
     b4 = ham.blocks_4mer  # [16, 4]
     b5 = ham.blocks_5mer  # [16, 5]
-    chords = ham.multihop_chords  # [16, 4]
     active_edges_by_m: list[list[tuple[int, int]]] = []
     for m in range(m_cl):
         elist: list[tuple[int, int]] = []
@@ -1600,7 +1771,6 @@ def run_synthetic_statistical_prequential_baselines(
 
     def _score_known_prefix(sub_s: np.ndarray, sub_f: np.ndarray) -> tuple[float, float]:
         # Global 3-mer archetype plugin (Dirichlet alpha=0.1) + 4-mer/5-mer class-5 plugin
-        n_s = sub_s.shape[0]
         # Simple fast exact-support global model on 16x3mer (20^3) + 16x4mer (5^4) + 16x5mer (5^5)
         log2_p_f_eh = np.zeros(eh.shape[0], dtype=np.float64)
         log2_p_f_ef = np.zeros(ef.shape[0], dtype=np.float64)

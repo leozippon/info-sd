@@ -190,7 +190,8 @@ def test_full_split_coverage(tmp_path, objective):
     assert torch.equal(targets.sort().values, split.tokens_flat.long().sort().values)
 
 
-def test_adaptive_schedule_and_resume(tmp_path, monkeypatch):
+@pytest.mark.parametrize("synthetic", [False, True])
+def test_adaptive_schedule_and_resume(tmp_path, monkeypatch, synthetic):
     schedule = trainer.compute_adaptive_schedule(4096)
     assert (schedule["B_tok"], schedule["lr_scale"], schedule["S_total"]) == (2048, 0.35, 6000)
     assert schedule["milestones"][0] == 0 and schedule["milestones"][-1] == 6000
@@ -201,6 +202,9 @@ def test_adaptive_schedule_and_resume(tmp_path, monkeypatch):
     assert trainer.compute_adaptive_schedule(56_000_000)["S_total"] == 36000
     assert trainer.compute_adaptive_schedule(56_000_000, s_max=24000)["S_total"] == 24000
     task = _task(tmp_path)
+    if synthetic:
+        task.update(model=dict(dropout=0.1), weight_decay=0.05)
+        task["schedule"]["cooldown_frac"] = 0.85
     baseline = trainer.run_capacity_scaling(dict(task, output_path=str(tmp_path / "baseline.json")))
     save = trainer.save_checkpoint
 
@@ -215,6 +219,7 @@ def test_adaptive_schedule_and_resume(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="config"):
         trainer.run_capacity_scaling(dict(task, seed=7))
     result = trainer.run_capacity_scaling(task)
+    assert result["config"] == task
     assert result["trajectory"] == baseline["trajectory"]
     assert result["steps_completed"] == 3 and trainer.valid_receipt(task["output_path"])
     (tmp_path / "train.npz").unlink()
@@ -256,6 +261,21 @@ def test_random_pool_empirical_prefix_and_holdout(tmp_path, monkeypatch):
     assert result["L_H_random"] > 0 and math.isfinite(result["L_H_random"])
     checkpoint = torch.load(tmp_path / "tiny.pt", weights_only=False)
     assert all(g["lr"] == g["peak_lr"] for g in checkpoint["optimizer"]["param_groups"])
+
+
+def test_synthetic_cooldown_and_residual_dropout():
+    assert trainer.wsd_multiplier(80, 100) == 1
+    assert trainer.wsd_multiplier(80, 100, cooldown_frac=0.85) == pytest.approx(0.1 + 0.9 * 20 / 85)
+    with pytest.raises(ValueError, match="cooldown_frac"):
+        trainer.compute_adaptive_schedule(4096, cooldown_frac=0)
+    schedule = trainer.compute_adaptive_schedule(16 * 96 * 256, s_min=2500, cooldown_frac=0.85)
+    assert schedule["S_total"] == 3840 and schedule["cooldown_frac"] == 0.85
+    inputs = torch.randint(20, (2, 16))
+    plain = build_backbone("dense_transformer", "r00")
+    regularized = build_backbone("dense_transformer", "r00", dropout=0.1)
+    regularized.load_state_dict(plain.state_dict())
+    assert not torch.equal(regularized(inputs), regularized(inputs))
+    assert torch.equal(regularized.eval()(inputs), plain(inputs))
 
 
 def test_random_schedule_and_matched_plateau():
