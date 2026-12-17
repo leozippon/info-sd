@@ -307,7 +307,10 @@ class Batch:
 
 def make_batch(split, plan, objective, *, mask_pass=None):
     rows = plan.indices
-    pos = torch.arange(plan.width, device=split.device)
+    # Align the SDPA bias stride without charging alignment padding to the bucket.
+    width = ((plan.width + 7) // 8) * 8
+    has_pad = plan.tokens != width * len(rows)
+    pos = torch.arange(width, device=split.device)
     lengths = split.lengths[rows].long()
     valid = pos < lengths[:, None]
     flat = (split.offsets[rows, None] + pos).masked_fill(~valid, 0)
@@ -316,11 +319,9 @@ def make_batch(split, plan, objective, *, mask_pass=None):
     if struct is not None:
         struct = struct[flat].long().masked_fill(~valid, STRUCT_3DI_PAD_ID)
     indices = torch.arange(plan.tokens, device=split.device)
-    if plan.has_pad:
-        gaps = (plan.width - lengths).cumsum(0)
-        indices = indices + (gaps - (plan.width - lengths)).repeat_interleave(
-            lengths, output_size=plan.tokens
-        )
+    if has_pad:
+        gaps = (width - lengths).cumsum(0)
+        indices = indices + (gaps - (width - lengths)).repeat_interleave(lengths, output_size=plan.tokens)
     if objective == "ar":
         inputs = torch.nn.functional.pad(targets[:, :-1], (1, 0), value=SPECIAL_TOKEN_ID)
         inputs.masked_fill_(~valid, PAD_TOKEN_ID)
@@ -346,4 +347,4 @@ def make_batch(split, plan, objective, *, mask_pass=None):
         inputs.view(-1).index_fill_(0, selected, SPECIAL_TOKEN_ID)
     else:
         raise ValueError(f"Unknown objective {objective}")
-    return Batch(inputs, targets, valid, indices, selected, struct, plan.has_pad)
+    return Batch(inputs, targets, valid, indices, selected, struct, has_pad)

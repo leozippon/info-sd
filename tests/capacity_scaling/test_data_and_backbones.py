@@ -18,6 +18,7 @@ from src.infosd.capacity_scaling.data import (
     DISJOINT_PASSES,
     PAD_TOKEN_ID,
     SPECIAL_TOKEN_ID,
+    STRUCT_3DI_PAD_ID,
     SequenceSplit,
     coarse_targets,
     load_dataset_bundle,
@@ -85,6 +86,13 @@ def test_audited_archive_and_batches(tmp_path):
         mlm = make_batch(b.train, plan, "mlm_15")
         assert (mlm.input_ids == SPECIAL_TOKEN_ID).sum() == round(0.15 * plan.tokens)
         assert torch.equal(mlm.valid_indices, torch.where(mlm.valid_mask.flatten())[0])
+        for batch in (ar, mlm):
+            assert batch.input_ids.shape[1] == 16
+            assert batch.has_pad == (plan.tokens != batch.input_ids.numel())
+            assert (batch.input_ids[~batch.valid_mask] == PAD_TOKEN_ID).all()
+            assert (batch.struct_3di[~batch.valid_mask] == STRUCT_3DI_PAD_ID).all()
+            assert batch.valid_mask.flatten()[batch.loss_indices].all()
+        assert torch.equal(ar.loss_indices, mlm.valid_indices)
     assert coarse_targets(torch.arange(21)).tolist() == [i // 4 for i in range(20)] + [-100]
     with pytest.raises(ValueError, match="min_holdout"):
         load_dataset_bundle(train, h, f, min_holdout_sequences=4)
@@ -128,17 +136,21 @@ def _planned_batch(lengths=(257, 256, 257, 256)):
     return split, plan
 
 
-def test_hash_ranked_passes_cover_valid_positions_once():
-    split, plan = _planned_batch()
+@pytest.mark.parametrize("lengths", [(257, 256, 257, 256), (11, 11, 11), (19, 19)])
+def test_hash_ranked_passes_cover_valid_positions_once(lengths):
+    split, plan = _planned_batch(lengths)
     masks = []
     for i, count in enumerate(plan.pass_counts):
         batch = make_batch(split, plan, "mlm_15", mask_pass=i)
+        assert batch.input_ids.shape[1] % 8 == 0
         mask = batch.input_ids == SPECIAL_TOKEN_ID
         assert mask.sum() == len(batch.loss_indices) == count
+        assert torch.equal(mask.flatten().nonzero().flatten(), batch.loss_indices.sort().values)
         expected = (split.lengths[plan.indices] + DISJOINT_PASSES - 1 - i) // DISJOINT_PASSES
         assert torch.equal(mask.sum(1), expected)
-        assert not torch.equal(mask[0, :256], mask[1, :256])
-        assert not torch.equal(mask[:, :-7], mask[:, 7:])
+        if plan.width >= 256:
+            assert not torch.equal(mask[0, :256], mask[1, :256])
+            assert not torch.equal(mask[:, :-7], mask[:, 7:])
         masks.append(mask)
     assert torch.equal(torch.stack(masks).sum(0), batch.valid_mask.long())
     repeated = make_batch(split, plan, "mlm_15", mask_pass=0)
@@ -153,7 +165,7 @@ def test_mixed_length_batched_attention(arch, objective):
     split, plan = _planned_batch()
     model = build_backbone(arch, "r00", objective).eval()
     batch = make_batch(split, plan, objective)
-    assert batch.has_pad and plan.tokens > 0.98 * batch.input_ids.numel()
+    assert batch.has_pad and plan.tokens > 0.98 * len(plan.indices) * plan.width
     args = batch.model_args()
     args["loss_indices"] = None
     with patch.object(F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention) as sdpa:
@@ -161,10 +173,14 @@ def test_mixed_length_batched_attention(arch, objective):
     assert sdpa.call_count == len(model.layers)
     for call in sdpa.call_args_list:
         assert call.kwargs["is_causal"] == (objective == "ar")
+        for tensor in call.args:
+            assert tensor.transpose(1, 2)[~batch.valid_mask].count_nonzero() == 0
         if objective == "ar":
             assert call.kwargs["attn_mask"] is None
         else:
-            assert torch.equal(call.kwargs["attn_mask"], batch.valid_mask[:, None, None, :])
+            expected = (~batch.valid_mask[:, None, None, :]).to(call.args[0].dtype) * -1e4
+            torch.testing.assert_close(call.kwargs["attn_mask"], expected)
+    assert logits[~batch.valid_mask].count_nonzero() == 0
     for row, length in enumerate(split.lengths[plan.indices].tolist()):
         expected = model(batch.input_ids[row : row + 1, :length], has_pad=False)
         torch.testing.assert_close(logits[row, :length], expected[0], atol=2e-6, rtol=1e-5)
@@ -254,27 +270,83 @@ def test_sparse_moe_padding_has_zero_signal_and_gradient():
     assert dp[~mask].count_nonzero() == 0
 
 
-@pytest.mark.parametrize("arch", ARCH_NAMES)
-def test_dynamic_compile_across_batch_shapes(arch):
+@pytest.mark.parametrize(
+    "arch,rung",
+    [
+        ("dense_transformer", "r00"),
+        ("dense_transformer", "r01"),
+        ("sparse_moe", "r00"),
+        ("sparse_moe", "r01"),
+        ("gated_conv", "r00"),
+    ],
+)
+def test_dynamic_compile_across_batch_shapes(arch, rung):
+    torch.manual_seed(42)
+    model = build_backbone(arch, rung)
+    hidden = []
+    attention_outputs = []
+
+    # Inspect the live backend flags at each SDPA node in Dynamo's graph.
+    class CheckedGraph(torch.fx.Interpreter):
+        def call_function(self, target, args, kwargs):
+            if target is not F.scaled_dot_product_attention:
+                return super().call_function(target, args, kwargs)
+            assert not torch.backends.cuda.cudnn_sdp_enabled()
+            assert not torch.backends.cuda.flash_sdp_enabled()
+            assert torch.backends.cuda.mem_efficient_sdp_enabled()
+            assert torch.backends.cuda.math_sdp_enabled()
+            assert args[0].dtype == kwargs["attn_mask"].dtype == torch.bfloat16
+            output = super().call_function(target, args, kwargs)
+            output.retain_grad()
+            attention_outputs.append(output)
+            return output
+
+    def checked_backend(graph, example_inputs):
+        return CheckedGraph(graph).run
+
+    def capture_hidden(module, inputs, output):
+        if not hidden:
+            hidden.append(inputs[0])
+        hidden.append(output[0])
+
+    for layer in model.layers:
+        layer.register_forward_hook(capture_hidden)
+
     torch._dynamo.reset()
     try:
         with torch._dynamo.config.patch(fail_on_recompile_limit_hit=True):
-            model = build_backbone(arch, "r00")
-            network = torch.compile(model, backend="eager", dynamic=True)
+            network = torch.compile(model, backend=checked_backend, dynamic=True)
+            optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
             for step in range(12):
                 size, width = 2 + step % 5, 32 + step
                 lengths = [width] * size
                 lengths[-1] -= step % 2
                 split, plan = _planned_batch(lengths)
                 batch = make_batch(split, plan, "mlm_15")
-                assert batch.has_pad == bool(step % 2)
+                assert batch.input_ids.shape[1] % 8 == 0
+                assert batch.has_pad == (batch.input_ids.numel() != sum(lengths))
                 args = batch.model_args()
                 assert "has_pad" not in args and "valid_indices" not in args
                 network.zero_grad(set_to_none=True)
-                loss = network(batch.input_ids, targets=batch.targets, **args)
-                loss.backward()
+                hidden.clear()
+                attention_outputs.clear()
+                # Force a nonzero embedding at invalid sites to exercise the explicit mask.
+                ids = batch.input_ids.masked_fill(~batch.valid_mask, SPECIAL_TOKEN_ID)
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    loss = network(ids, targets=batch.targets, **args)
                 assert torch.isfinite(loss)
+                assert len(hidden) == len(model.layers) + 1
+                for state in hidden:
+                    state.retain_grad()
+                    assert state[~batch.valid_mask].count_nonzero() == 0
+                loss.backward()
+                assert len(attention_outputs) == (0 if arch == "gated_conv" else len(model.layers))
+                for output in attention_outputs:
+                    assert output.grad.transpose(1, 2)[~batch.valid_mask].count_nonzero() == 0
+                for state in hidden:
+                    assert state.grad[~batch.valid_mask].count_nonzero() == 0
                 assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+                optimizer.step()
     finally:
         torch._dynamo.reset()
 

@@ -8,6 +8,7 @@ import math
 import torch
 from torch import nn
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from .data import (
     INPUT_VOCAB_SIZE,
@@ -173,8 +174,8 @@ class Attention(nn.Module):
         d, h = cfg.d_model, cfg.head_dim
         self.h = h
         self.qkv = nn.Linear(d, 3 * d, bias=False)
-        self.q_norm = nn.RMSNorm(h)
-        self.k_norm = nn.RMSNorm(h)
+        self.q_norm = nn.RMSNorm(h, eps=1e-5)
+        self.k_norm = nn.RMSNorm(h, eps=1e-5)
         self.out_proj = nn.Linear(d, d, bias=False)
         self.causal = cfg.objective == "ar"
 
@@ -187,11 +188,19 @@ class Attention(nn.Module):
             a, b = t.transpose(1, 2).chunk(2, -1)
             return torch.cat((a * cos - b * sin, a * sin + b * cos), -1).to(v.dtype)
 
-        qr = rotate(self.q_norm(q))
-        kr = rotate(self.k_norm(k))
-        vt = v.transpose(1, 2)
-        mask = None if self.causal else valid[:, None, None, :]
-        y = F.scaled_dot_product_attention(qr, kr, vt, attn_mask=mask, is_causal=self.causal)
+        q_mask = valid[:, None, :, None]
+        qr = rotate(self.q_norm(q)) * q_mask
+        kr = rotate(self.k_norm(k)) * q_mask
+        vt = v.transpose(1, 2) * q_mask
+        if self.causal:
+            y = F.scaled_dot_product_attention(qr, kr, vt, attn_mask=None, is_causal=True)
+        else:
+            # Avoid non-finite mask values and cuDNN's unstable bf16 backward on Hopper.
+            attn_bias = torch.zeros((batch, 1, 1, length), dtype=qr.dtype, device=qr.device)
+            attn_bias = attn_bias.masked_fill(~valid[:, None, None, :], -1e4)
+            with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+                y = F.scaled_dot_product_attention(qr, kr, vt, attn_mask=attn_bias, is_causal=False)
+        y = y * q_mask
         return self.out_proj(y.transpose(1, 2).reshape(batch, length, d))
 
 
@@ -217,17 +226,20 @@ class Block(nn.Module):
     def __init__(self, cfg, layer):
         super().__init__()
         d = cfg.d_model
-        self.mix_norm = nn.RMSNorm(d)
-        self.ff_norm = nn.RMSNorm(d)
+        self.mix_norm = nn.RMSNorm(d, eps=1e-5)
+        self.ff_norm = nn.RMSNorm(d, eps=1e-5)
         self.mixer = GatedConv(cfg, layer) if cfg.arch == "gated_conv" else Attention(cfg)
         self.ff = SparseMoE(d) if cfg.arch == "sparse_moe" else SwiGLU(d, cfg.d_ff)
 
     def forward(self, x, valid_mask, rope):
-        x = x + self.mixer(self.mix_norm(x), valid_mask, rope)
+        mask_3d = valid_mask.unsqueeze(-1)
+        x = x * mask_3d
+        x = (x + self.mixer(self.mix_norm(x), valid_mask, rope)) * mask_3d
         if isinstance(self.ff, SparseMoE):
             y, penalty = self.ff(self.ff_norm(x), valid_mask)
-            return x + y, penalty
-        return x + self.ff(self.ff_norm(x)), 0.0
+        else:
+            y, penalty = self.ff(self.ff_norm(x)), 0.0
+        return (x + y) * mask_3d, penalty
 
 
 class Backbone(nn.Module):
@@ -239,7 +251,7 @@ class Backbone(nn.Module):
         if cfg.use_input_3di:
             self.struct_3di = nn.Embedding(STRUCT_3DI_VOCAB, d, padding_idx=STRUCT_3DI_PAD_ID)
         self.layers = nn.ModuleList(Block(cfg, i) for i in range(cfg.n_layers))
-        self.norm = nn.RMSNorm(d)
+        self.norm = nn.RMSNorm(d, eps=1e-5)
         self.lm_head = nn.Linear(d, VOCAB_SIZE, bias=False)
         if cfg.use_aux_coarse:
             self.coarse_head = nn.Linear(d, 5, bias=False)
@@ -267,6 +279,8 @@ class Backbone(nn.Module):
             if struct_3di is None:
                 raise ValueError("Missing 3Di conditioning")
             x = x + self.struct_3di(struct_3di)
+        mask_3d = valid_mask.unsqueeze(-1)
+        x = x * mask_3d
         rope = None
         if cfg.arch != "gated_conv":
             freq = 10000.0 ** (-torch.arange(0, cfg.head_dim, 2, device=x.device).float() / cfg.head_dim)
