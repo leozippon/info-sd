@@ -173,7 +173,18 @@ def test_saturation_refusals():
     result = estimate_saturation_scale(rising)
     assert result["status"] == "refused_unsaturated" and result["P_sat"] is None
     assert result["P_sat_lower_bound"] == rows[-1]["P_total"]
-    pinned = estimate_saturation_scale(_ladder(0.04, 0))
+    sharp_elbow = estimate_saturation_scale(_ladder(0.04, 0), bootstrap_draws=40)
+    assert sharp_elbow["status"] == "ok" and sharp_elbow["tau_s"] == pytest.approx(0.15)
+    assert sharp_elbow["P_sat"] == pytest.approx(3e6, rel=0.15)
+    wobbly = _ladder(0.5, 0.0005)
+    wobbly[-3]["L_H_cal"] += 0.06
+    wobbly[-1]["L_H_cal"] += 0.025
+    assert estimate_saturation_scale(wobbly, bootstrap_draws=40)["status"] == "ok"
+    steep_pinned = [
+        dict(r, L_H_cal=3.0 + 6.0 * 0.4 * math.log1p(math.exp((math.log(3e6) - math.log(r["P_total"])) / 0.4)))
+        for r in rows
+    ]
+    pinned = estimate_saturation_scale(steep_pinned)
     assert pinned["status"] == "refused_bound_pinned"
     assert all(pinned[k] is None for k in ("P_sat", "P_slope", "L_inf", "predictions", "P_sat_0.01"))
     rows[0]["n_layers"] = 3

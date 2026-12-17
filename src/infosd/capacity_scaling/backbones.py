@@ -222,6 +222,11 @@ class GatedConv(nn.Module):
         return self.out_proj(conv_u * F.silu(v))
 
 
+@torch._dynamo.disable
+def _eager_noncausal_attention_block(mix_norm, mixer, x, valid_mask, rope, mask_3d):
+    return (x + mixer(mix_norm(x), valid_mask, rope)) * mask_3d
+
+
 class Block(nn.Module):
     def __init__(self, cfg, layer):
         super().__init__()
@@ -234,7 +239,10 @@ class Block(nn.Module):
     def forward(self, x, valid_mask, rope):
         mask_3d = valid_mask.unsqueeze(-1)
         x = x * mask_3d
-        x = (x + self.mixer(self.mix_norm(x), valid_mask, rope)) * mask_3d
+        if isinstance(self.mixer, Attention) and not self.mixer.causal:
+            x = _eager_noncausal_attention_block(self.mix_norm, self.mixer, x, valid_mask, rope, mask_3d)
+        else:
+            x = (x + self.mixer(self.mix_norm(x), valid_mask, rope)) * mask_3d
         if isinstance(self.ff, SparseMoE):
             y, penalty = self.ff(self.ff_norm(x), valid_mask)
         else:

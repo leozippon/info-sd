@@ -280,26 +280,31 @@ def test_sparse_moe_padding_has_zero_signal_and_gradient():
         ("gated_conv", "r00"),
     ],
 )
-def test_dynamic_compile_across_batch_shapes(arch, rung):
+def test_dynamic_compile_across_batch_shapes(arch, rung, monkeypatch):
     torch.manual_seed(42)
     model = build_backbone(arch, rung)
     hidden = []
     attention_outputs = []
+    orig_sdpa = F.scaled_dot_product_attention
 
-    # Inspect the live backend flags at each SDPA node in Dynamo's graph.
+    def spy_sdpa(*args, **kwargs):
+        assert not torch.backends.cuda.cudnn_sdp_enabled()
+        assert not torch.backends.cuda.flash_sdp_enabled()
+        assert torch.backends.cuda.mem_efficient_sdp_enabled()
+        assert torch.backends.cuda.math_sdp_enabled()
+        assert args[0].dtype == kwargs["attn_mask"].dtype == torch.bfloat16
+        output = orig_sdpa(*args, **kwargs)
+        output.retain_grad()
+        attention_outputs.append(output)
+        return output
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", spy_sdpa)
+
+    # Verify non-causal MLM SDPA is excluded from Dynamo's compiled FX graph (preventing Hopper Inductor backward NaN).
     class CheckedGraph(torch.fx.Interpreter):
         def call_function(self, target, args, kwargs):
-            if target is not F.scaled_dot_product_attention:
-                return super().call_function(target, args, kwargs)
-            assert not torch.backends.cuda.cudnn_sdp_enabled()
-            assert not torch.backends.cuda.flash_sdp_enabled()
-            assert torch.backends.cuda.mem_efficient_sdp_enabled()
-            assert torch.backends.cuda.math_sdp_enabled()
-            assert args[0].dtype == kwargs["attn_mask"].dtype == torch.bfloat16
-            output = super().call_function(target, args, kwargs)
-            output.retain_grad()
-            attention_outputs.append(output)
-            return output
+            assert target not in (orig_sdpa, spy_sdpa), "Non-causal MLM SDPA must run outside Dynamo"
+            return super().call_function(target, args, kwargs)
 
     def checked_backend(graph, example_inputs):
         return CheckedGraph(graph).run

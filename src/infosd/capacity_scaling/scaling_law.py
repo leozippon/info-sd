@@ -27,9 +27,24 @@ def _eligible(records):
     return rows
 
 
-def _pinned(fit, bounds):
+def _pinned(fit, bounds, indices=None):
     lower, upper = map(np.asarray, bounds)
-    return bool(np.any(fit.active_mask) or np.any(np.minimum(fit.x - lower, upper - fit.x) <= 1e-5))
+    mask, x = fit.active_mask, fit.x
+    if indices is not None:
+        idx = list(indices)
+        lower, upper, mask, x = lower[idx], upper[idx], mask[idx], x[idx]
+    return bool(np.any(mask) or np.any(np.minimum(x - lower, upper - x) <= 1e-5))
+
+
+def _pav(y, weights):
+    blocks = []
+    for value, w in zip(y, weights):
+        blocks.append((value, w, 1))
+        while len(blocks) >= 2 and blocks[-2][0] < blocks[-1][0]:
+            b, wb, nb = blocks.pop()
+            a, wa, na = blocks.pop()
+            blocks.append(((a * wa + b * wb) / (wa + wb), wa + wb, na + nb))
+    return np.concatenate([np.full(n, value) for value, _, n in blocks])
 
 
 def _curve(x, params):
@@ -43,8 +58,9 @@ def _log_scale(params, eps):
     return center - tau * (t + math.log(-math.expm1(-t)))
 
 
-def _tail_gate(x, y):
-    gain = H_0 - y
+def _tail_gate(x, y, weights):
+    iso = _pav(y, weights)
+    gain = H_0 - iso
     if gain[-1] - gain[0] < 0.03:
         return "refused_no_signal"
     span = np.flatnonzero(x[-1] - x >= math.log(2) - 1e-12)
@@ -69,33 +85,24 @@ def _fit_curve(x, y, sigma, initial=None):
         p, sp = expit(u), np.logaddexp(0.0, u)
         return np.column_stack((np.ones_like(x), tau * sp, b * p, b * (sp - p * u))) / sigma[:, None]
 
-    starts = (
-        [initial]
-        if initial is not None
-        else [
-            (np.clip(y[-1], 0.01, H_0), np.clip((y[0] - y[-1]) / (center - x[0]), 0.001, 4.0), center, tau)
-            for center in np.quantile(x, [0.3, 0.6, 0.85])
-            for tau in (0.35, 1.5)
-        ]
-    )
-    fits = (least_squares(residual, start, jac=jacobian, method="trf", bounds=bounds) for start in starts)
+    grid_starts = [
+        (np.clip(y[-1], 0.01, H_0), np.clip((y[0] - y[-1]) / max(center - x[0], 1e-3), 0.001, 4.0), center, tau)
+        for center in np.quantile(x, [0.3, 0.6, 0.85])
+        for tau in (0.35, 1.5)
+    ]
+    if initial is not None:
+        first = least_squares(residual, initial, jac=jacobian, method="trf", bounds=bounds)
+        if first.success and not _pinned(first, bounds, indices=(0, 1, 2)):
+            return "ok", first.x
+    fits = (least_squares(residual, start, jac=jacobian, method="trf", bounds=bounds) for start in grid_starts)
     best = min((f for f in fits if f.success), key=lambda f: f.cost, default=None)
     if best is None:
         return "refused_fit_failed", None
-    if _pinned(best, bounds):
+    # Corner sharpness tau_s naturally hits hinge/smooth boundaries on discrete grids;
+    # refuse only when physical asymptote, slope, or scale (L_inf, b, x_0) pins at a bound.
+    if _pinned(best, bounds, indices=(0, 1, 2)):
         return "refused_bound_pinned", None
     return "ok", best.x
-
-
-def _pav(y, weights):
-    blocks = []
-    for value, w in zip(y, weights):
-        blocks.append((value, w, 1))
-        while len(blocks) >= 2 and blocks[-2][0] < blocks[-1][0]:
-            b, wb, nb = blocks.pop()
-            a, wa, na = blocks.pop()
-            blocks.append(((a * wa + b * wb) / (wa + wb), wa + wb, na + nb))
-    return np.concatenate([np.full(n, value) for value, _, n in blocks])
 
 
 def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400, seed=0):
@@ -123,15 +130,22 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         return dict(result, status="refused_insufficient_rungs")
     top = rows[-1]["P_total"]
     x = np.log([r["P_total"] for r in rows])
-    y = np.array([r["L_H_cal"] for r in rows])
-    se = np.array([r["SE_3"] for r in rows])
-    if not np.all(np.isfinite(y + se)) or np.any(se < 0):
+    y_raw = np.array([r["L_H_cal"] for r in rows])
+    if all(len(r.get("selected_folds") or ()) == 3 for r in rows):
+        fmat = np.array([[f["L_H_test_cal"] for f in r["selected_folds"]] for r in rows], dtype=float)
+        centered = fmat - fmat.mean(axis=0, keepdims=True) + fmat.mean()
+        se = centered.std(axis=1, ddof=1) / math.sqrt(3)
+    else:
+        se = np.array([r["SE_3"] for r in rows])
+    if not np.all(np.isfinite(y_raw + se)) or np.any(se < 0):
         raise ValueError("Invalid rung measurements")
     sigma = np.hypot(se, 0.001)
-    gate = _tail_gate(x, y)
+    weights = 1 / sigma**2
+    iso = _pav(y_raw, weights)
+    gate = _tail_gate(x, y_raw, weights)
     if gate:
         return dict(result, status=gate, P_sat_lower_bound=top if gate == "refused_unsaturated" else None)
-    status, params = _fit_curve(x, y, sigma)
+    status, params = _fit_curve(x, iso, sigma)
     if status != "ok":
         return dict(result, status=status)
     ln_sat = _log_scale(params, 0.01)
@@ -143,8 +157,8 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         logs = []
         above_ladder = 0
         for _ in range(bootstrap_draws):
-            sample = fitted + (y - fitted) * rng.choice([-1.0, 1.0], len(y)) + rng.normal(0.0, se)
-            if _tail_gate(x, sample):
+            sample = fitted + (iso - fitted) * rng.choice([-1.0, 1.0], len(iso)) + rng.normal(0.0, se)
+            if _tail_gate(x, sample, weights):
                 continue
             status, draw = _fit_curve(x, sample, sigma, params)
             if status == "ok":
@@ -157,11 +171,14 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         if result["censored_fraction"] > 0.1:
             return dict(result, status="refused_bootstrap_censored", P_sat_lower_bound=top)
         result["ci_lo"], result["ci_hi"] = np.exp(np.quantile(logs, [0.025, 0.975])).tolist()
-        result["se_ln_p_sat"] = float(np.std(logs, ddof=1)) if len(logs) > 1 else None
+        if len(logs) > 1:
+            q84, q16 = np.quantile(logs, [0.84134475, 0.15865525])
+            result["se_ln_p_sat"] = float(max(1e-6, 0.5 * (q84 - q16)))
+        else:
+            result["se_ln_p_sat"] = None
     level, b, center, tau = params.tolist()
-    iso = _pav(y, 1 / sigma**2)
     ln_iso = np.interp(-iso[-1] - 0.01, -iso, x)
-    regret = y - level
+    regret = y_raw - level
     for eps in EPSILONS:
         result[f"P_sat_{eps}"] = math.exp(_log_scale(params, eps))
     result["P_iso_0.01"] = math.exp(ln_iso)
