@@ -49,7 +49,8 @@ def test_saturation_and_regret(tmp_path):
     assert result["isotonic_consistent"] and result["se_ln_p_sat"] > 0
     bracket = evaluate_regret_bracket(rows, expected)
     assert [r["c"] for r in bracket] == [0.25, 0.5, 1.0, 2.0]
-    assert bracket[2]["regret"] == pytest.approx(0.01, abs=0.002)
+    interpolated = np.interp(math.log(expected), np.log(result["P_total"]), [r["L_H_cal"] for r in rows])
+    assert bracket[2]["regret"] == pytest.approx(interpolated - result["L_inf"])
     receipts = [
         dict(
             r,
@@ -165,6 +166,19 @@ def test_scan_waits_once_for_late_sidecar(tmp_path, monkeypatch):
     assert delays == [0.05]
 
 
+def test_saturation_after_precise_overcapacity_rebound():
+    rows = _ladder(noise=0)
+    rows[-3]["SE_3"] = 0.005
+    for row in rows[-2:]:
+        row["L_H_cal"] += 0.17
+    fit = estimate_saturation_scale(rows, bootstrap_draws=40)
+    expected = 3e6 * math.expm1(0.01 / (0.12 * 0.6)) ** (-0.6)
+    assert fit["status"] == "ok"
+    assert fit["P_sat"] == pytest.approx(expected, rel=0.1)
+    assert fit["L_inf"] == pytest.approx(3, abs=0.003)
+    assert fit["regret"][-1] > 0.16
+
+
 def test_saturation_refusals():
     rows = _ladder()
     flat = [dict(r, L_H_cal=math.log2(20)) for r in rows]
@@ -174,7 +188,7 @@ def test_saturation_refusals():
     assert result["status"] == "refused_unsaturated" and result["P_sat"] is None
     assert result["P_sat_lower_bound"] == rows[-1]["P_total"]
     sharp_elbow = estimate_saturation_scale(_ladder(0.04, 0), bootstrap_draws=40)
-    assert sharp_elbow["status"] == "ok" and sharp_elbow["tau_s"] == pytest.approx(0.15)
+    assert sharp_elbow["status"] == "ok" and sharp_elbow["tau_s"] == pytest.approx(0.10)
     assert sharp_elbow["P_sat"] == pytest.approx(3e6, rel=0.15)
     wobbly = _ladder(0.5, 0.0005)
     wobbly[-3]["L_H_cal"] += 0.06
@@ -259,6 +273,26 @@ def test_lease_replacement_and_completed_skip(tmp_path):
     assert run_queue(tasks, ["0"], dry_run=True, max_tasks=1) == [str(receipt)]
 
 
+def test_queue_waits_for_peer_receipt(tmp_path, monkeypatch):
+    path = tmp_path / "peer.json"
+    tasks = [dict(output_path=str(path))]
+    lease = acquire_lease(f"{path}.lease", 30)
+    delays = []
+
+    def complete(seconds):
+        delays.append(seconds)
+        write_json_with_sha256(path, {"complete": True})
+
+    monkeypatch.setattr(run_spot_queue.time, "sleep", complete)
+    try:
+        assert run_queue(tasks, ["0"]) == []
+        assert not delays
+        assert run_queue(tasks, ["0"], wait_for_peers=True, stale_lease_sec=30) == []
+        assert delays == [3.0]
+    finally:
+        lease.release()
+
+
 def _queue_worker(task, devices):
     if task["name"] == "failed":
         raise SystemExit(7)
@@ -269,6 +303,22 @@ def _queue_worker(task, devices):
     else:
         task["queued_started"].set()
     write_json_with_sha256(task["output_path"], {"complete": True})
+
+
+def test_queue_backfills_before_waiting_for_gpu_pair(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_spot_queue, "_worker", _queue_worker)
+    queued_started = mp.get_context("spawn").Event()
+    tasks = [
+        dict(
+            name=name,
+            output_path=str(tmp_path / f"{name}.json"),
+            queued_started=queued_started,
+            gpus_per_task=count,
+        )
+        for name, count in (("sibling", 1), ("pair", 2), ("queued", 1))
+    ]
+    launched = run_queue(tasks, ["0", "1"])
+    assert [Path(path).stem for path in launched] == ["sibling", "queued", "pair"]
 
 
 def test_queue_drains_siblings_and_remaining_tasks(tmp_path, monkeypatch, capsys):

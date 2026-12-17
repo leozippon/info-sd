@@ -50,7 +50,7 @@ def compute_adaptive_schedule(
     d = total_train_tokens
     random_pool = random_objective is not None
     if s_max is None:
-        s_max = 120000 if random_pool else 24000
+        s_max = 120000 if random_pool else (36000 if d >= 30_000_000 else 24000)
     if d <= 0 or not 0 < min_batch_tokens <= max_batch_tokens or not 0 < s_min <= s_max or n_milestones < 2:
         raise ValueError("Invalid schedule")
     batch_target = max(min_batch_tokens, d / (16 if random_pool else 32))

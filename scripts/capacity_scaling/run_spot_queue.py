@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+from itertools import islice
 import multiprocessing as mp
 from multiprocessing.connection import wait
 import os
@@ -101,13 +102,13 @@ def _worker(task, devices):
         elastic_launch(cfg, run_task)(task)
 
 
-def run_queue(tasks, gpus, *, stale_lease_sec=600.0, max_tasks=None, dry_run=False):
+def run_queue(tasks, gpus, *, stale_lease_sec=600.0, max_tasks=None, dry_run=False, wait_for_peers=False):
     free = list(map(str, gpus))
     if not free or len(set(free)) != len(free):
         raise ValueError("Expected distinct GPU indices")
     running = {}
     launched = []
-    failures = []
+    failures = set()
     ctx = mp.get_context("spawn")
 
     def finish():
@@ -116,27 +117,26 @@ def run_queue(tasks, gpus, *, stale_lease_sec=600.0, max_tasks=None, dry_run=Fal
             try:
                 process.join()
                 if process.exitcode != 0 or not valid_receipt(path):
-                    failures.append(dict(output_path=str(path), exitcode=process.exitcode))
+                    failures.add(path)
                     print(f"Task failed (exitcode={process.exitcode}): {path}", file=sys.stderr, flush=True)
             finally:
                 free.extend(devices)
                 lease.release()
 
-    try:
+    def pending():
+        active_paths = {path for _, _, _, path in running.values()}
         for task in tasks:
-            if max_tasks is not None and len(launched) >= max_tasks:
-                break
             path = task["output_path"]
             count = task.get("gpus_per_task", 1)
-            if count < 1:
-                raise ValueError("Invalid GPU request")
-            if valid_receipt(path) or count > len(gpus):
+            if not 1 <= count <= len(free) or path in active_paths or path in failures:
                 continue
-            if dry_run:
-                launched.append(path)
-                continue
-            while len(free) < count:
-                finish()
+            if not valid_receipt(path):
+                yield task
+
+    def launch_one():
+        for task in pending():
+            path = task["output_path"]
+            count = task.get("gpus_per_task", 1)
             lease = acquire_lease(str(path) + ".lease", stale_lease_sec)
             if lease is None:
                 continue
@@ -150,18 +150,32 @@ def run_queue(tasks, gpus, *, stale_lease_sec=600.0, max_tasks=None, dry_run=Fal
                 process.start()
                 running[process.sentinel] = process, devices, lease, path
                 launched.append(path)
+                return True
             except BaseException:
                 lease.release()
                 raise
-        while running:
-            finish()
+        return False
+
+    if dry_run:
+        return [task["output_path"] for task in islice(pending(), max_tasks)]
+
+    try:
+        while True:
+            if free and (max_tasks is None or len(launched) < max_tasks) and launch_one():
+                continue
+            if running:
+                finish()
+            elif wait_for_peers and max_tasks is None and not failures and any(pending()):
+                time.sleep(min(5.0, stale_lease_sec / 10))
+            else:
+                break
     finally:
         for process, _, lease, _ in running.values():
             process.terminate()
             process.join()
             lease.release()
     if failures:
-        paths = ", ".join(f["output_path"] for f in failures)
+        paths = ", ".join(sorted(map(str, failures)))
         raise RuntimeError(f"{len(failures)} failed tasks: {paths}")
     return launched
 
@@ -173,6 +187,7 @@ def main():
     parser.add_argument("--stale-lease-sec", type=float, default=600.0)
     parser.add_argument("--max-tasks", type=int)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--wait-for-peers", action="store_true")
     args = parser.parse_args()
 
     def terminate(*_):
@@ -186,6 +201,7 @@ def main():
             stale_lease_sec=args.stale_lease_sec,
             max_tasks=args.max_tasks,
             dry_run=args.dry_run,
+            wait_for_peers=args.wait_for_peers,
         )
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from None

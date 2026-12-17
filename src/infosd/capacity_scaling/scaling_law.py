@@ -37,6 +37,19 @@ def _pinned(fit, bounds, indices=None):
     return bool(np.any(mask) or np.any(np.minimum(x - lower, upper - x) <= 1e-5))
 
 
+def _suppress_overcapacity_rebound(y, sigma):
+    """Keep significant post-minimum rebounds from lifting the attainable loss."""
+    y_env, sigma_env = y.copy(), sigma.copy()
+    k_min = int(np.argmin(y))
+    y_min = float(y[k_min])
+    for j in range(k_min + 1, len(y)):
+        threshold = max(2.0 * math.hypot(sigma[k_min], sigma[j]), 0.008)
+        if y[j] > y_min + threshold:
+            y_env[j] = y_min
+            sigma_env[j] = max(sigma[j], sigma[k_min])
+    return y_env, sigma_env
+
+
 def _pav(y, weights):
     blocks = []
     for value, w in zip(y, weights):
@@ -76,22 +89,27 @@ def _tail_gate(x, y, weights):
         return "refused_unsaturated"
 
 
-def _fit_curve(x, y, sigma, initial=None):
-    bounds = ([0.0, 1e-6, x[0] - 4, 0.15], [H_0 + 1, 5.0, x[-1] + 4, 3.0])
+def _fit_curve(x, iso, sigma_env, initial=None):
+    plateau = float(iso[-1])
+    sigma_fit = np.hypot(sigma_env, 0.08 * np.maximum(0.0, iso - plateau))
+    bounds = (
+        [max(0.0, plateau - 0.025), 1e-5, x[0] - 3.0, 0.10],
+        [min(H_0 + 1.0, plateau + 0.025), 5.0, x[-1] + 3.0, 3.0],
+    )
 
     def residual(params):
-        return (_curve(x, params) - y) / sigma
+        return (_curve(x, params) - iso) / sigma_fit
 
     def jacobian(params):
         _, b, center, tau = params
         u = (center - x) / tau
         p, sp = expit(u), np.logaddexp(0.0, u)
-        return np.column_stack((np.ones_like(x), tau * sp, b * p, b * (sp - p * u))) / sigma[:, None]
+        return np.column_stack((np.ones_like(x), tau * sp, b * p, b * (sp - p * u))) / sigma_fit[:, None]
 
     grid_starts = [
         (
-            np.clip(y[-1], 0.01, H_0),
-            np.clip((y[0] - y[-1]) / max(center - x[0], 1e-3), 0.001, 4.0),
+            plateau,
+            np.clip((iso[0] - plateau) / max(center - x[0], 1e-3), 0.001, 4.0),
             center,
             tau,
         )
@@ -99,8 +117,9 @@ def _fit_curve(x, y, sigma, initial=None):
         for tau in (0.35, 1.5)
     ]
     if initial is not None:
+        initial = np.clip(initial, *bounds)
         first = least_squares(residual, initial, jac=jacobian, method="trf", bounds=bounds)
-        if first.success and not _pinned(first, bounds, indices=(0, 1, 2)):
+        if first.success and not _pinned(first, bounds, indices=(1, 2)):
             return "ok", first.x
     fits = (
         least_squares(residual, start, jac=jacobian, method="trf", bounds=bounds) for start in grid_starts
@@ -108,9 +127,8 @@ def _fit_curve(x, y, sigma, initial=None):
     best = min((f for f in fits if f.success), key=lambda f: f.cost, default=None)
     if best is None:
         return "refused_fit_failed", None
-    # Corner sharpness tau_s naturally hits hinge/smooth boundaries on discrete grids;
-    # refuse only when physical asymptote, slope, or scale (L_inf, b, x_0) pins at a bound.
-    if _pinned(best, bounds, indices=(0, 1, 2)):
+    # The plateau anchors the level and a sharp knee can legitimately pin tau.
+    if _pinned(best, bounds, indices=(1, 2)):
         return "refused_bound_pinned", None
     return "ok", best.x
 
@@ -153,9 +171,10 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
     if not np.all(np.isfinite(y_raw + se)) or np.any(se < 0):
         raise ValueError("Invalid rung measurements")
     sigma = np.hypot(se, 0.001)
-    weights = 1 / sigma**2
-    iso = _pav(y_raw, weights)
-    gate = _tail_gate(x, y_raw, weights)
+    y_env, sigma_env = _suppress_overcapacity_rebound(y_raw, sigma)
+    weights_env = 1.0 / sigma_env**2
+    iso = _pav(y_env, weights_env)
+    gate = _tail_gate(x, y_env, weights_env)
     if gate in ("refused_no_signal", "refused_unsaturated"):
         return dict(result, status=gate, P_sat_lower_bound=top if gate == "refused_unsaturated" else None)
     for eps in (0.01, 0.02):
@@ -165,7 +184,7 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
     if gate == "saturated_below_grid":
         result["P_iso_0.01"] = rows[0]["P_total"]
         return dict(result, status=gate, P_sat_upper_bound=rows[0]["P_total"])
-    status, params = _fit_curve(x, iso, sigma)
+    status, params = _fit_curve(x, iso, sigma_env)
     if status != "ok":
         return dict(result, status=status)
     ln_sat = _log_scale(params, 0.01)
@@ -177,12 +196,14 @@ def estimate_saturation_scale(rung_records, *, min_rungs=8, bootstrap_draws=400,
         logs = []
         above_ladder = 0
         for _ in range(bootstrap_draws):
-            sample = fitted + (iso - fitted) * rng.choice([-1.0, 1.0], len(iso)) + rng.normal(0.0, se)
-            draw_gate = _tail_gate(x, sample, weights)
+            sample = fitted + (y_env - fitted) * rng.choice([-1.0, 1.0], len(iso)) + rng.normal(0.0, sigma_env)
+            sample, draw_sigma = _suppress_overcapacity_rebound(sample, sigma_env)
+            draw_weights = 1.0 / draw_sigma**2
+            draw_gate = _tail_gate(x, sample, draw_weights)
             if draw_gate:
                 above_ladder += int(draw_gate == "refused_unsaturated")
                 continue
-            status, draw = _fit_curve(x, sample, sigma, params)
+            status, draw = _fit_curve(x, _pav(sample, draw_weights), draw_sigma, initial=params)
             if status == "ok":
                 value = _log_scale(draw, 0.01)
                 # Retain fitted values beyond the ladder in the uncertainty

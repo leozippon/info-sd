@@ -196,7 +196,10 @@ def test_adaptive_schedule_and_resume(tmp_path, monkeypatch):
     assert schedule["milestones"][0] == 0 and schedule["milestones"][-1] == 6000
     assert trainer.compute_adaptive_schedule(20000)["milestones"][1] == 75
     assert trainer.compute_adaptive_schedule(20000, s_min=20000)["milestones"][1] == 250
-    assert trainer.compute_adaptive_schedule(64_000_000)["S_total"] == 24000
+    assert trainer.compute_adaptive_schedule(29_999_999)["S_total"] == 24000
+    assert trainer.compute_adaptive_schedule(30_000_000)["S_total"] == 36000
+    assert trainer.compute_adaptive_schedule(56_000_000)["S_total"] == 36000
+    assert trainer.compute_adaptive_schedule(56_000_000, s_max=24000)["S_total"] == 24000
     task = _task(tmp_path)
     baseline = trainer.run_capacity_scaling(dict(task, output_path=str(tmp_path / "baseline.json")))
     save = trainer.save_checkpoint

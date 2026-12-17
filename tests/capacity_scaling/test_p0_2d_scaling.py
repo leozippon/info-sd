@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from scripts.capacity_scaling import build_p0_manifest
 from scripts.capacity_scaling import stage_p0_2d_datasets as stage
 from scripts.capacity_scaling.analyze_p0_2d_scaling import analyze
 from scripts.capacity_scaling.build_experiment_manifests import build_manifest as legacy_manifest
@@ -137,9 +138,10 @@ def test_manifest_coverage_priorities_and_reuse(tmp_path):
     assert len(grid_cells(cfg["natural"])) == 39
     assert len({t["output_path"] for t in tasks}) == len(tasks)
     tiers = [manifest["tiers"][t["dataset"]] for t in tasks]
-    assert tiers == sorted(tiers) and set(tiers) == {1, 2}
-    assert manifest["tiers"]["synthetic_alpha_1_M64_n512"] == 1
-    assert manifest["tiers"]["synthetic_alpha_1_M512_n512"] == 2
+    assert tiers == sorted(tiers) and set(tiers) == {1, 2, 3}
+    synthetic = build_manifest(cfg, scope="synthetic")
+    assert set(synthetic["tiers"].values()) == {1}
+    assert synthetic["tasks"] == [t for t in tasks if t["dataset"].startswith("synthetic_")]
     for cell in study_cells(cfg):
         if cell["role"] == "synthetic":
             assert cell["H"] == cell["train"].parent / "holdout_H_set{split}.npz"
@@ -172,6 +174,26 @@ def test_manifest_coverage_priorities_and_reuse(tmp_path):
     assert window("uniform_D2p0M") == ("r01", "r10", 1)
     assert window("pruned_ncap64") == ("r02", "r12", 1)
     assert window("m64_16m") == ("r02", "r12", 2)
+
+
+def test_natural_manifest_priority(tmp_path, monkeypatch):
+    output = tmp_path / "manifest.json"
+    monkeypatch.setattr(
+        "sys.argv",
+        ["build_p0_manifest.py", "--scope", "natural", "--output", str(output), "--data-root", str(tmp_path)],
+    )
+    build_p0_manifest.main()
+    manifest = json.loads(output.read_text())
+    names = list(dict.fromkeys(t["dataset"] for t in manifest["tasks"]))
+    depth = [n for n in names if n.startswith(("n", "intra_cluster_"))]
+    pre = [n for n in names if n.startswith("inter_cluster_M")]
+    blind = [n for n in names if n not in depth + pre]
+    assert names == depth + blind + pre
+    assert {"n1_M60", "n1_M150", "intra_cluster_n430", "intra_cluster_deep_n1024"} <= set(depth)
+    assert set(blind) == set(load_config()["natural"]["blind"]) | {
+        "pruned_ncap32", "unpruned_matched_ncap32", "uniform_D0p4M", "uniform_D2p0M"
+    }
+    assert pre and manifest["tiers"] == {name: 2 if name in pre else 1 for name in names}
 
 
 def test_natural_cohort_nested_paired_and_idempotent(tmp_path):
@@ -298,7 +320,10 @@ def test_analysis_keeps_blind_losses_out_of_fit():
     natural = summary["fits"]["natural"]
     assert natural["joint"]["alpha_hat"] == pytest.approx(0.7, abs=0.01)
     assert "cath25m_full" not in natural["joint"]["datasets"]
-    assert natural["blind"][0]["regret_bits_per_res"] >= 0
+    target = natural["blind"][0]
+    assert target["regret_bits_per_res"] >= 0
+    assert target["log_error"] == pytest.approx(math.log(target["P_hat"] / target["P_sat"]))
+    assert {"pruned_ncap32", "uniform_D2p0M"} <= {r["dataset"] for r in natural["blind"]}
     assert natural["blind"][1]["status"] == "missing_ladder"
     json.dumps(summary, allow_nan=False)
 

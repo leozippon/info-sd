@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -41,14 +42,17 @@ def load_truth(path):
     return truth
 
 
-def _blind(name, fit, records):
+def _blind(name, fit, records, measured):
     result = dict(dataset=name, P_hat=None, grid_min_L_H_cal=None, L_H_cal=None, regret_bits_per_res=None)
+    result.update(P_sat=measured, log_error=None)
     if not records:
         return dict(result, status="missing_ladder")
     p = predict_blind_p_sat(fit, records[0]["cluster_counts"])
     if p is None:
         return dict(result, status=fit["status"])
     result["P_hat"] = p
+    if measured is not None:
+        result["log_error"] = math.log(p / measured)
     rows = _eligible(records)
     if not rows:
         return dict(result, status="no_calibrated_rungs")
@@ -116,7 +120,12 @@ def analyze(receipts, truth, config, *, bootstrap_draws=400, min_rungs=8):
         intra[m] = fit_intra_cluster_slice_hill(
             [r for r in natural if r["M"] == m and (m not in (18, 64) or "cohort" not in r)]
         )
-    blind = [_blind(name, joint, ladders.get(name)) for name in config["natural"]["blind"]]
+    measured = {r["dataset"]: r["P_sat"] for r in saturation}
+    blind = [
+        _blind(name, joint, ladders.get(name), measured.get(name))
+        for name, cell in specs.items()
+        if "M" not in cell
+    ]
     synthetic = [r for r in accepted if "alpha" in r]
     fits, recovery = {}, []
     for alpha in config["alphas"]:

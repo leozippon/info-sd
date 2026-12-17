@@ -45,13 +45,12 @@ def natural_name(m, n):
     return f"n{n}_M{m}"
 
 
-def study_cells(config):
+def _synthetic_cells(config, tier):
     for alpha in config["alphas"]:
         tag = alpha_tag(alpha)
         folder = GRID / "synthetic" / tag
         for m, n in grid_cells(config["synthetic"]):
             name = f"synthetic_{tag}_M{m}_n{n}"
-            tier = 2 if n == 512 and str(m) not in config["synthetic"]["depth"] else 1
             yield dict(
                 name=name,
                 alpha=alpha,
@@ -64,6 +63,9 @@ def study_cells(config):
                 F=folder / "holdout_F_set{split}.npz",
                 D=m * n * 256,
             )
+
+
+def _natural_cells(config):
     natural = config["natural"]
     for (m, n), cohort in grid_cells(natural).items():
         name = natural_name(m, n)
@@ -100,7 +102,7 @@ def study_cells(config):
                 coordinates = dict(M=18 if "_deep_" in name else 64, n=int(name.split("_n")[-1]))
             yield dict(
                 name=name,
-                tier=1 if name in natural["blind"] else 2,
+                tier=2 if name.startswith("inter_cluster_M") else 1,
                 role=spec["role"],
                 train=train,
                 H=Path(h) if "/" in h else train.parent / h,
@@ -108,6 +110,28 @@ def study_cells(config):
                 D=natural["measured_tokens"].get(name, spec.get("D")),
                 **coordinates,
             )
+
+
+def study_cells(config, scope="all"):
+    if scope not in ("all", "natural", "synthetic"):
+        raise ValueError(f"Unknown scope: {scope}")
+    if scope != "synthetic":
+        blind = {}
+        preignition = []
+        for cell in _natural_cells(config):
+            if cell["tier"] == 2:
+                preignition.append(cell)
+            elif "M" in cell:
+                yield cell
+            else:
+                blind[cell["name"]] = cell
+        for name in config["natural"]["blind"]:
+            if name in blind:
+                yield blind.pop(name)
+        yield from blind.values()
+        yield from preignition
+    if scope != "natural":
+        yield from _synthetic_cells(config, tier=1 if scope == "synthetic" else 3)
 
 
 def rung_window(cell, d, large):
@@ -123,14 +147,14 @@ def rung_window(cell, d, large):
     return (1, 10) if d >= 1_500_000 else (0, 9)
 
 
-def build_manifest(config):
+def build_manifest(config, scope="all"):
     if (config["arch"], config["objective"]) != ("dense_transformer", "mlm_15"):
         raise ValueError("P0 requires dense_transformer and mlm_15")
     root = Path(config["data_root"])
     tasks = {}
     tiers = {}
     planned_tokens = {}
-    for cell in sorted(study_cells(config), key=lambda c: c["tier"]):
+    for cell in study_cells(config, scope):
         train = root / cell["train"]
         d = cell.get("D")
         if "alpha" not in cell and train.is_file():
@@ -168,6 +192,7 @@ def build_manifest(config):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--scope", choices=("all", "natural", "synthetic"), default="all")
     parser.add_argument("--data-root", type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
@@ -175,7 +200,7 @@ def main():
     if args.data_root:
         config["data_root"] = str(args.data_root)
     output = args.output or Path(config["output_root"]) / "manifests/p0_dense_mlm.json"
-    manifest = build_manifest(config)
+    manifest = build_manifest(config, args.scope)
     if manifest["planned_tokens"]:
         print("Offline token estimates in use. Rebuild on shared storage after staging for exact windows.")
     write_json_with_sha256(output, manifest)
