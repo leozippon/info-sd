@@ -41,6 +41,7 @@ def compute_adaptive_schedule(
     min_batch_tokens=2048,
     max_batch_tokens=65536,
     s_min=6000,
+    min_lr_scale=0.35,
     cooldown_frac: float = 0.2,
     s_max=None,
     max_epochs=80.0,
@@ -48,6 +49,8 @@ def compute_adaptive_schedule(
     random_objective=None,
     target_exposures=1500.0,
 ):
+    if not 0 < min_lr_scale <= 1:
+        raise ValueError("min_lr_scale must be in (0, 1]")
     if not 0 < cooldown_frac <= 1:
         raise ValueError("cooldown_frac must be in (0, 1]")
     d = total_train_tokens
@@ -67,7 +70,7 @@ def compute_adaptive_schedule(
     first = min(steps, max(1, _warmup_steps(steps) // 4))
     milestones = sorted({0, steps, *np.geomspace(first, steps, n_milestones - 1).round().astype(int).tolist()})
     schedule = dict(
-        B_tok=batch, lr_scale=max(0.35, math.sqrt(batch / 65536.0)), S_total=steps, milestones=milestones
+        B_tok=batch, lr_scale=max(min_lr_scale, math.sqrt(batch / 65536.0)), S_total=steps, milestones=milestones
     )
     if cooldown_frac != 0.2:
         schedule["cooldown_frac"] = cooldown_frac

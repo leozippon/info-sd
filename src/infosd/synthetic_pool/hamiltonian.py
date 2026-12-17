@@ -134,14 +134,15 @@ class HamiltonianConfig:
     beta_contact: float = 1.38
     motif_sharing_alpha: float = 1.0
     mode: str = "motif_sharing"
+    beta_anchor: float = 0.0
 
     @classmethod
-    def coherent_domains(cls, alpha: float, *, master_seed: int = 20261129):
+    def coherent_domains(cls, alpha: float, *, master_seed: int = 20261217):
         return cls(
             master_seed=master_seed, motif_sharing_alpha=alpha, mode="coherent_domains",
             beta_3mer=0, beta_4mer=0, beta_5mer=0, beta_hop3_target=0,
-            beta_hop1_pair=1.8, beta_site_sparse=3.2, site_sparse_prob=0.25,
-            beta_contact=2.2, beta_burial=0, beta_secondary=0,
+            beta_hop1_pair=1.6, beta_site_sparse=2.8, site_sparse_prob=0.30,
+            beta_anchor=6.5, beta_contact=2.4, beta_burial=0, beta_secondary=0,
         )
 
     def __post_init__(self) -> None:
@@ -182,10 +183,10 @@ class SyntheticHamiltonian:
     local_geom_mu: np.ndarray          # float32[4608, 256, 3] (centered burial, curvature, torsion)
     contacts_packed: np.ndarray        # uint8[4608, 256, 32] bit-packed C_{ij} (|i-j| >= 24)
     site_fields: np.ndarray            # float32[4608, 256, 20] h_i^{(m)}(a)
-    contact_edges: np.ndarray          # int16[4608, 20, 2] (-1, -1) if inactive
-    contact_block_ids: np.ndarray      # int16[4608, 20, 2] block index 0..47 for each endpoint
-    contact_rel_pos: np.ndarray        # int8[4608, 20, 2]  offset inside block
-    contact_couplings: np.ndarray      # float32[4608, 20, 20, 20] J_{ij}^{(m)}(a, b)
+    contact_edges: np.ndarray          # int16[M, K, 2] (-1, -1) if inactive
+    contact_block_ids: np.ndarray      # int16[M, K, 2] block index 0..47 for each endpoint
+    contact_rel_pos: np.ndarray        # int8[M, K, 2]  offset inside block
+    contact_couplings: np.ndarray      # [M, K, 20, 20] J_{ij}^{(m)}(a, b)
     log_z_families: np.ndarray         # float64[4608] exact analytical log Z^{(m)}
     motif_table_ids: np.ndarray | None = None  # [M_train, 48 blocks or 4 domains]
     domain_pairs: np.ndarray | None = None
@@ -231,6 +232,7 @@ class SyntheticHamiltonian:
                     self.config.site_sparse_prob,
                     self.config.beta_contact,
                     self.config.motif_sharing_alpha,
+                    self.config.beta_anchor,
                 ],
                 dtype=np.float64,
             ),
@@ -272,6 +274,8 @@ class SyntheticHamiltonian:
         arr = data["config_Seed_and_betas"]
         alpha = float(arr[11]) if len(arr) >= 12 else 1.0
         domain = "domain_pairs" in data
+        if domain and len(arr) < 13:
+            raise ValueError("Unanchored domain Hamiltonian. Regenerate the synthetic pool.")
         energy_dtype = np.float64 if domain else np.float32
         cfg = HamiltonianConfig(
             mode="coherent_domains" if domain else "motif_sharing",
@@ -287,6 +291,7 @@ class SyntheticHamiltonian:
             site_sparse_prob=float(arr[9]),
             beta_contact=float(arr[10]),
             motif_sharing_alpha=alpha,
+            beta_anchor=float(arr[12]) if len(arr) > 12 else 0.0,
         )
         motif_ids = (
             np.array(data["motif_table_ids"], dtype=np.int32)
@@ -816,7 +821,12 @@ def _build_family_hamiltonians(
 
 DOMAIN_LENGTH = 64
 N_DOMAINS = SEQ_LEN // DOMAIN_LENGTH
-DOMAIN_CONTACTS = MAX_COUPLED_CONTACTS_PER_FAMILY // N_DOMAINS
+DOMAIN_CONTACTS = 6
+DOMAIN_HEADERS = (np.arange(N_DOMAINS)[:, None] * DOMAIN_LENGTH + np.arange(2)).ravel()
+
+
+def domain_active_sites(cfg):
+    return round((DOMAIN_LENGTH - 2) * cfg.site_sparse_prob)
 
 
 def domain_assignments(m_train: int, alpha: float, seed: int) -> tuple[np.ndarray, np.ndarray]:
@@ -902,8 +912,8 @@ def _build_domains(cfg, n_families, n_seen):
     rng = np.random.default_rng(cfg.master_seed + 1)
     c5 = AA_TO_CLASS5_NP
     diff = (c5[None, :] - c5[:, None]) % 5
-    # Reserve 10 positions on each of two sheets for long-range contacts.
-    local = np.r_[10:32, 42:64].reshape(-1, 2)
+    # Reserve two headers and six disjoint choices of two cross-sheet edges.
+    local = np.r_[14:34, 46:64].reshape(-1, 2)
     pairs = (local[None] + DOMAIN_LENGTH * np.arange(N_DOMAINS)[:, None, None]).reshape(-1, 2)
     grammar = -cfg.beta_hop1_pair * (diff == rng.integers(5, size=(len(pairs), 1, 1)))
     members = np.stack([np.flatnonzero(c5 == k) for k in range(5)])
@@ -911,13 +921,13 @@ def _build_domains(cfg, n_families, n_seen):
     burial = np.empty((n_families, SEQ_LEN), dtype=np.float32)
     geom = np.empty_like(xyz)
     fields = np.zeros((n_families, SEQ_LEN, VOCAB_AA))
-    edges = np.empty((n_families, MAX_COUPLED_CONTACTS_PER_FAMILY, 2), dtype=np.int16)
+    edges = np.empty((n_families, N_DOMAINS * DOMAIN_CONTACTS, 2), dtype=np.int16)
     couplings = np.empty((*edges.shape[:2], VOCAB_AA, VOCAB_AA))
     packed = np.zeros((n_families, SEQ_LEN, SEQ_LEN // 8), dtype=np.uint8)
     for d, index in enumerate(all_ids.T):
         # Independent streams preserve table prefixes when the pool is extended.
-        structure, site, topology, contact = (
-            np.random.default_rng(child) for child in np.random.SeedSequence([cfg.master_seed, d, 101]).spawn(4)
+        structure, site, topology, contact, support = (
+            np.random.default_rng(child) for child in np.random.SeedSequence([cfg.master_seed, d, 101]).spawn(5)
         )
         start = d * DOMAIN_LENGTH
         sites = slice(start, start + DOMAIN_LENGTH)
@@ -931,11 +941,18 @@ def _build_domains(cfg, n_families, n_seen):
         favorite = site.integers(4, size=(size, DOMAIN_LENGTH, 5))
         aa = members[np.arange(5), favorite]
         np.put_along_axis(fields[:, sites], aa[index], -cfg.beta_site_sparse, axis=2)
-        left = 2 * np.arange(DOMAIN_CONTACTS) + topology.integers(2, size=(size, DOMAIN_CONTACTS))
+        # A fixed count keeps the partition function and Bayes loss identical.
+        order = support.random((size, DOMAIN_LENGTH - 2)).argsort(axis=1)
+        active = order.argsort(axis=1) < domain_active_sites(cfg)
+        fields[:, sites] *= np.pad(active, ((0, 0), (2, 0)))[index, :, None]
+        left = 2 + 2 * np.arange(DOMAIN_CONTACTS) + topology.integers(2, size=(size, DOMAIN_CONTACTS))
         right = left + 32
         edges[:, slots] = start + np.stack((left, right), axis=-1)[index]
-        shift = contact.integers(5, size=(size, DOMAIN_CONTACTS, 1, 1))
-        couplings[:, slots] = -cfg.beta_contact * (diff == shift[index])
+        # Centered permutation matrices span the 16-dimensional zero-sum
+        # space and preserve uniform class marginals at both endpoints.
+        permutations = contact.random((size, DOMAIN_CONTACTS, 5)).argsort(axis=-1)
+        table = -cfg.beta_contact * (np.eye(5)[permutations] - 0.2)
+        couplings[:, slots] = table[index][..., c5[:, None], c5[None, :]]
         dist_sq = np.square(scaffold).sum(axis=-1)
         distances = dist_sq[:, :, None] + dist_sq[:, None, :] - 2 * scaffold @ scaffold.transpose(0, 2, 1)
         sep = np.arange(DOMAIN_LENGTH)
@@ -972,6 +989,9 @@ class ExactBlockTreeSolver:
         self.c5_members = torch.tensor(c5_members, dtype=torch.long, device=self.device)
 
         if ham.domain_pairs is not None:
+            self.headers = torch.as_tensor(DOMAIN_HEADERS, device=self.device)
+            self.header_fields = torch.zeros((len(self.headers), VOCAB_AA), dtype=torch.float64, device=self.device)
+            self.header_fields.diagonal().fill_(-ham.config.beta_anchor)
             self.pairs = torch.as_tensor(ham.domain_pairs, device=self.device)
             self.e_hop1_pair = torch.as_tensor(ham.e_hop1_pair, device=self.device)
             return
@@ -1006,6 +1026,8 @@ class ExactBlockTreeSolver:
 
     def _domain_pairs(self, h, contact_block_ids, contact_couplings):
         """Eliminate independent two-site factors, including arbitrary pinned fields."""
+        h = h.clone()
+        h[:, self.headers] += self.header_fields
         batch = torch.arange(len(h), device=self.device)[:, None]
         log_site = torch.logsumexp(-h, dim=-1)
         p = torch.softmax(-h, dim=-1)
@@ -1038,7 +1060,9 @@ class ExactBlockTreeSolver:
             classes[batch, j] = self._sample_categorical_2d(-rows[:, :, representatives], gen)
         choices = self.c5_members[classes]
         pick = self._sample_categorical_2d(-h.gather(-1, choices), gen)
-        return choices.gather(-1, pick[..., None]).squeeze(-1).byte().cpu().numpy()
+        seq = choices.gather(-1, pick[..., None]).squeeze(-1)
+        seq[:, self.headers] = self._sample_categorical_2d(-self.header_fields.expand(len(h), -1, -1), gen)
+        return seq.byte().cpu().numpy()
 
     @torch.no_grad()
     def compute_log_z_from_fields(
@@ -1169,7 +1193,8 @@ class ExactBlockTreeSolver:
         if self.ham.domain_pairs is not None:
             i, j = self.pairs.unbind(-1)
             slots = torch.arange(len(i), device=self.device)
-            return self.e_hop1_pair[slots, seqs[:, i], seqs[:, j]].sum(-1)
+            anchors = self.header_fields.T.gather(0, seqs[:, self.headers]).sum(-1)
+            return anchors + self.e_hop1_pair[slots, seqs[:, i], seqs[:, j]].sum(-1)
         b_idx3 = torch.arange(N_BLOCKS_PER_ORDER, device=self.device)[None, :]
 
         # 3-mer
@@ -1219,7 +1244,7 @@ class ExactBlockTreeSolver:
         si = seqs.gather(dim=1, index=safe_edges[:, :, 0])  # [N, K]
         sj = seqs.gather(dim=1, index=safe_edges[:, :, 1])  # [N, K]
         n_arange = torch.arange(seqs.shape[0], device=self.device)[:, None]
-        k_arange = torch.arange(MAX_COUPLED_CONTACTS_PER_FAMILY, device=self.device)[None, :]
+        k_arange = torch.arange(self.ham.contact_edges.shape[1], device=self.device)[None, :]
         j_vals = coups[n_arange, k_arange, si, sj]
         e_contacts = torch.where(active, j_vals, torch.zeros_like(j_vals)).sum(dim=-1)
 
@@ -1250,7 +1275,7 @@ class ExactBlockTreeSolver:
         one_hot_flat = one_hot.reshape(n_seq, SEQ_LEN * VOCAB_AA)
 
         all_nll_nats = torch.empty((n_seq, n_fams), dtype=torch.float64, device=self.device)
-        k_arange = torch.arange(MAX_COUPLED_CONTACTS_PER_FAMILY, device=self.device)[None, :, None]
+        k_arange = torch.arange(self.ham.contact_edges.shape[1], device=self.device)[None, :, None]
 
         for start in range(f_lo, f_hi, fam_chunk_size):
             end = min(f_hi, start + fam_chunk_size)
@@ -1263,7 +1288,7 @@ class ExactBlockTreeSolver:
             )
             e_site_chunk = (one_hot_flat @ h_mat).to(torch.float64)  # [N, c_sz]
 
-            # Vectorized gather for up to 20 pairwise contacts per family
+            # Vectorized gather for pairwise contacts per family
             edges_c = torch.tensor(self.ham.contact_edges[start:end], dtype=torch.long, device=self.device)  # [c_sz, K, 2]
             coups_c = torch.tensor(
                 self.ham.contact_couplings[start:end], dtype=dtype, device=self.device
@@ -1271,8 +1296,8 @@ class ExactBlockTreeSolver:
             active_c = edges_c[:, :, 0] >= 0  # [c_sz, K]
             safe_e = edges_c.clamp(min=0)
             # seqs[:, safe_e[:, :, 0]] -> [N, c_sz, K] via flattened gather
-            si = seqs[:, safe_e[:, :, 0].reshape(-1)].reshape(n_seq, c_sz, MAX_COUPLED_CONTACTS_PER_FAMILY)
-            sj = seqs[:, safe_e[:, :, 1].reshape(-1)].reshape(n_seq, c_sz, MAX_COUPLED_CONTACTS_PER_FAMILY)
+            si = seqs[:, safe_e[:, :, 0].reshape(-1)].reshape(n_seq, c_sz, self.ham.contact_edges.shape[1])
+            sj = seqs[:, safe_e[:, :, 1].reshape(-1)].reshape(n_seq, c_sz, self.ham.contact_edges.shape[1])
             c_arange = torch.arange(c_sz, device=self.device)[:, None, None]
             # Transpose [N, c_sz, K] -> [c_sz, K, N] for direct indexing into coups_c [c_sz, K, 20, 20]
             si_t = si.permute(1, 2, 0)

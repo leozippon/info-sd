@@ -39,8 +39,8 @@ def _sealed(path):
     return path.is_file() and Path(f"{path}.sha256").is_file()
 
 
-def _write_archive(path, tokens, lengths, names):
-    if _sealed(path):
+def _write_archive(path, tokens, lengths, names, *, overwrite=False, **metadata):
+    if not overwrite and _sealed(path):
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     labels, ids = np.unique(names, return_inverse=True)
@@ -51,6 +51,7 @@ def _write_archive(path, tokens, lengths, names):
         offsets=np.r_[0, lengths.cumsum()],
         cluster_ids=ids.astype(np.int32),
         cluster_names=labels.astype(str),
+        **metadata,
     )
     Path(f"{path}.sha256").write_text(f"{sha256_file(path)}  {path.name}\n")
 
@@ -144,11 +145,7 @@ def _fresh(solver, ids, used, seed):
     raise RuntimeError("Failed to obtain disjoint equilibrium sequences")
 
 
-def _write_fixed(path, seqs, ids):
-    _write_archive(path, seqs.reshape(-1), np.full(len(ids), 256, dtype=np.int32), ids)
-
-
-def stage_synthetic(root, ham, cells, device):
+def stage_synthetic(root, ham, cells, device, *, overwrite=False):
     """Share equilibrium draws between diagnostic and full grids, including on restart."""
     out = root / GRID / SYNTHETIC_SOURCE / alpha_tag(ham.config.motif_sharing_alpha)
     paths = {(m, n): out / f"train_M{m}_n{n}.npz" for m, n in cells}
@@ -160,15 +157,18 @@ def stage_synthetic(root, ham, cells, device):
     folds = np.array_split(np.arange(seen, len(ham.site_fields)), 3)
 
     def publish(path, seqs, ids):
-        if _sealed(path):
+        if not overwrite and _sealed(path):
             if not valid_receipt(path):
                 raise ValueError(f"Invalid checksum for {path.name}")
             with np.load(path) as data:
                 names = data["cluster_names"][data["cluster_ids"]]
-                if not np.array_equal(data["tokens_flat"], seqs.reshape(-1)) or not np.array_equal(names, ids.astype(str)):
+                if (data.get("master_seed") != ham.config.master_seed
+                        or not np.array_equal(data["tokens_flat"], seqs.reshape(-1))
+                        or not np.array_equal(names, ids.astype(str))):
                     raise ValueError(f"Inconsistent domain archive {path.name}")
         else:
-            _write_fixed(path, seqs, ids)
+            _write_archive(path, seqs.reshape(-1), np.full(len(ids), 256, dtype=np.int32), ids,
+                           overwrite=overwrite, master_seed=ham.config.master_seed)
 
     for i, families in enumerate(folds):
         f_ids = np.repeat(families, 4)
@@ -178,7 +178,13 @@ def stage_synthetic(root, ham, cells, device):
 
     # Check the deterministic holdouts before trusting a completed grid.
     # A different seed or sampler must never silently reuse older draws.
-    if all(valid_receipt(path) for path in paths.values()):
+    def current(path):
+        if not valid_receipt(path):
+            return False
+        with np.load(path) as archive:
+            return archive.get("master_seed") == ham.config.master_seed
+
+    if not overwrite and all(current(path) for path in paths.values()):
         return
     # Each depth band uses a separate stream. Extending breadth preserves
     # its prefix, and the diagnostic need only draw its first 256 families.
@@ -208,12 +214,35 @@ def build_truth(ham, cells, device):
     return records
 
 
+def stage_domains(config, root, part, device, *, overwrite=False):
+    cells = grid_cells(config["synthetic"])
+    seen = max(m for m, n in cells)
+    selected = defaultdict(list)
+    if part != "truth":
+        scope = "synthetic_diag" if part == "synthetic_diag" else "synthetic"
+        for cell in study_cells(config, scope):
+            selected[cell["alpha"]].append((cell["M"], cell["n"]))
+    records = []
+    for alpha in config["alphas"]:
+        cfg = HamiltonianConfig.coherent_domains(alpha, master_seed=config["synthetic"]["master_seed"])
+        ham = build_synthetic_hamiltonian(cfg, n_families=seen + 3 * 128, n_seen_families=seen, device=device)
+        if selected[alpha]:
+            stage_synthetic(root, ham, selected[alpha], device, overwrite=overwrite)
+        records.extend(build_truth(ham, cells, device))
+        del ham
+    return dict(
+        status="complete", master_seed=config["synthetic"]["master_seed"],
+        demand_model="discrete_information_interpolation", missing_cells=[], cells=records,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--data-root", type=Path)
     parser.add_argument("--controls", type=Path, default=CONTROLS)
     parser.add_argument("--part", choices=("all", "natural", "synthetic", "synthetic_diag", "truth"), default="all")
+    parser.add_argument("--overwrite-synthetic", action="store_true")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
     config = load_config(args.config)
@@ -222,25 +251,7 @@ def main():
         stage_natural(root, config)
     if args.part == "natural":
         return
-    cells = grid_cells(config["synthetic"])
-    seen = max(m for m, n in cells)
-    selected = defaultdict(list)
-    if args.part != "truth":
-        scope = "synthetic_diag" if args.part == "synthetic_diag" else "synthetic"
-        for cell in study_cells(config, scope):
-            selected[cell["alpha"]].append((cell["M"], cell["n"]))
-    records = []
-    for alpha in config["alphas"]:
-        cfg = HamiltonianConfig.coherent_domains(alpha, master_seed=config["synthetic"]["master_seed"])
-        ham = build_synthetic_hamiltonian(cfg, n_families=seen + 3 * 128, n_seen_families=seen, device=args.device)
-        if selected[alpha]:
-            stage_synthetic(root, ham, selected[alpha], args.device)
-        records.extend(build_truth(ham, cells, args.device))
-        del ham
-    truth = dict(
-        status="complete", master_seed=config["synthetic"]["master_seed"],
-        demand_model="discrete_information_interpolation", missing_cells=[], cells=records,
-    )
+    truth = stage_domains(config, root, args.part, args.device, overwrite=args.overwrite_synthetic)
     write_json_with_sha256(root / GRID / SYNTHETIC_SOURCE / TRUTH_NAME, truth)
     write_json_with_sha256(args.controls / TRUTH_NAME, truth)
 

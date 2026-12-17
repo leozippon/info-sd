@@ -12,6 +12,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.capacity_scaling.analyze_capacity_scaling import load_receipts
 from scripts.capacity_scaling.build_p0_manifest import (
+    ANCHORED_RUNS,
     CONTROLS,
     DEFAULT_CONFIG,
     TRUTH_NAME,
@@ -22,6 +23,7 @@ from scripts.capacity_scaling.build_p0_manifest import (
 )
 from src.infosd.capacity_scaling.scaling_law import (
     _eligible,
+    compare_capacity_surfaces,
     estimate_saturation_scale,
     evaluate_regret_bracket,
     evaluate_synthetic_mdl_tracking,
@@ -34,10 +36,13 @@ from src.infosd.capacity_scaling.trainer import valid_receipt
 from src.infosd.core.io import write_json_with_sha256
 
 
-def load_truth(path):
+def load_truth(path, *, master_seed=None):
     if not valid_receipt(path):
         raise ValueError(f"Missing or invalid demand receipt: {path}")
-    rows = json.loads(path.read_text())["cells"]
+    doc = json.loads(path.read_text())
+    if master_seed is not None and doc["master_seed"] != master_seed:
+        raise ValueError("Synthetic demand seed mismatch. Restage the analytical table.")
+    rows = doc["cells"]
     if any(row["source"] != SYNTHETIC_SOURCE for row in rows):
         raise ValueError("Expected coherent domain demand")
     truth = {(r["alpha"], r["M"], r["n"]): r for r in rows}
@@ -86,12 +91,13 @@ def analyze(receipts, truth, config, *, bootstrap_draws=400, min_rungs=8):
         if name in specs:
             ladders[name].append(row)
     saturation, accepted = [], []
+    calibration, targets = [], []
     for name, rows in sorted(ladders.items()):
         cell = specs[name]
         first = rows[0]
         counts = first["cluster_counts"]
         d = first["D"]
-        options = synthetic_training(config, d) if "alpha" in cell else {}
+        options = synthetic_training(config) if "alpha" in cell else {}
         if any(
             r["cluster_counts"] != counts
             or r["D"] != d
@@ -103,28 +109,34 @@ def analyze(receipts, truth, config, *, bootstrap_draws=400, min_rungs=8):
             raise ValueError(f"Inconsistent ladder for {name}")
         if "M" in cell and (len(counts) != cell["M"] or set(counts) != {cell["n"]}):
             raise ValueError(f"Unexpected cluster counts for {name}")
-        if "alpha" in cell and d != cell["D"]:
+        if ("alpha" in cell or "mmseqs" in config) and d != cell["D"]:
             raise ValueError(f"Unexpected token count for {name}")
         est = estimate_saturation_scale(rows, bootstrap_draws=bootstrap_draws, min_rungs=min_rungs)
         coords = {k: cell[k] for k in ("M", "n", "alpha", "cohort") if k in cell}
         item = dict(dataset=name, D=d, **coords, **est)
         saturation.append(item)
+        if "alpha" not in cell and _eligible(rows):
+            group = targets if cell["role"] in ("blind", "passive") else calibration
+            group.append(dict(dataset=name, D=d, cluster_counts=counts, rungs=rows, P_sat=est["P_sat"]))
         if est["status"] == "ok" and est["se_ln_p_sat"] is not None and "M" in cell:
             accepted.append(dict(item, cluster_counts=counts))
 
+    surfaces = compare_capacity_surfaces(calibration, targets)
     natural = [r for r in accepted if "alpha" not in r]
     # Legacy ladders provide reference slices only. Calibration uses the paired
     # natural grid and never sees losses on a blind target.
     joint = _joint([r for r in natural if r.get("cohort", 0) >= 64])
     inter = {}
-    for n in [32, *map(int, config["natural"]["breadth"])]:
+    reference_depths = [] if "mmseqs" in config else [32]
+    for n in [*reference_depths, *map(int, config["natural"]["breadth"])]:
         inter[n] = fit_inter_cluster_slice_power_law(
             [r for r in natural if r.get("cohort") == n and r["n"] == n]
         )
     intra = {}
-    for m in (18, 64, *map(int, config["natural"]["depth"])):
+    reference_widths = [] if "mmseqs" in config else [18, 64]
+    for m in [*reference_widths, *map(int, config["natural"]["depth"])]:
         intra[m] = fit_intra_cluster_slice_hill(
-            [r for r in natural if r["M"] == m and (m not in (18, 64) or "cohort" not in r)]
+            [r for r in natural if r["M"] == m and (m not in reference_widths or "cohort" not in r)]
         )
     measured = {r["dataset"]: r["P_sat"] for r in saturation}
     blind = [
@@ -134,7 +146,7 @@ def analyze(receipts, truth, config, *, bootstrap_draws=400, min_rungs=8):
     ]
     synthetic = [r for r in accepted if "alpha" in r]
     fits, recovery = {}, []
-    for alpha in config["alphas"]:
+    for alpha in config.get("alphas", []):
         rows = [r for r in synthetic if r["alpha"] == alpha]
         by_n = {
             int(n): fit_inter_cluster_slice_power_law([r for r in rows if r["n"] == int(n)])
@@ -170,7 +182,7 @@ def analyze(receipts, truth, config, *, bootstrap_draws=400, min_rungs=8):
         missing_ladders=sorted(specs.keys() - ladders.keys()),
         saturation=saturation,
         fits=dict(
-            natural=dict(inter_cluster=inter, intra_cluster=intra, joint=joint, blind=blind), synthetic=fits
+            natural=dict(inter_cluster=inter, intra_cluster=intra, joint=joint, blind=blind, continuous=surfaces), synthetic=fits
         ),
         alpha_recovery=recovery,
         mdl_tracking=evaluate_synthetic_mdl_tracking(synthetic, truth),
@@ -179,7 +191,8 @@ def analyze(receipts, truth, config, *, bootstrap_draws=400, min_rungs=8):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--config", "--study", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--data-root", type=Path)
     parser.add_argument("--receipts", type=Path)
     parser.add_argument("--true-demand", type=Path, default=CONTROLS / TRUTH_NAME)
     parser.add_argument("--output", type=Path)
@@ -187,12 +200,14 @@ def main():
     parser.add_argument("--min-rungs", type=int, default=8)
     args = parser.parse_args()
     config = load_config(args.config)
+    if args.data_root:
+        config["data_root"] = str(args.data_root)
     root = args.receipts or Path(config["output_root"])
     paths = [
         path
         for cell in study_cells(config)
         for path in sorted(
-            (root / cell["name"] / config["arch"] / config["objective"]).glob("r[0-9][0-9].json")
+            ((root / ANCHORED_RUNS if "alpha" in cell else root) / cell["name"] / config["arch"] / config["objective"]).glob("r[0-9][0-9].json")
         )
     ]
     receipts = load_receipts(paths)
@@ -200,12 +215,15 @@ def main():
         if (row["dataset"], row["arch"], row["objective"], row["rung"]) != (*path.parts[-4:-1], path.stem):
             raise ValueError(f"Receipt identity mismatch: {path}")
     truth = {}
-    if args.true_demand.exists() or any(r["dataset"].startswith("synthetic_") for r in receipts):
-        truth = load_truth(args.true_demand)
+    if any(r["dataset"].startswith("synthetic_") for r in receipts):
+        truth = load_truth(args.true_demand, master_seed=config["synthetic"]["master_seed"])
     result = analyze(
         receipts, truth, config, bootstrap_draws=args.bootstrap_draws, min_rungs=args.min_rungs
     )
-    write_json_with_sha256(args.output or root / "p0_dense_2d_summary.json", result)
+    for form, fit in result["fits"]["natural"]["continuous"].items():
+        print(form, json.dumps(fit.get("metrics", fit["status"])))
+    name = "mmseqs_natural_summary.json" if "mmseqs" in config else "p0_dense_2d_summary.json"
+    write_json_with_sha256(args.output or root / name, result)
 
 
 if __name__ == "__main__":

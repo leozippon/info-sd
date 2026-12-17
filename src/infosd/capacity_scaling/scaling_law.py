@@ -89,9 +89,13 @@ def _tail_gate(x, y, weights):
         return "refused_unsaturated"
 
 
+def _curve_sigma(sigma, excess):
+    return np.hypot(sigma, 0.08 * np.maximum(0.0, excess))
+
+
 def _fit_curve(x, iso, sigma_env, initial=None):
     plateau = float(iso[-1])
-    sigma_fit = np.hypot(sigma_env, 0.08 * np.maximum(0.0, iso - plateau))
+    sigma_fit = _curve_sigma(sigma_env, iso - plateau)
     bounds = (
         [max(0.0, plateau - 0.025), 1e-5, x[0] - 3.0, 0.10],
         [min(H_0 + 1.0, plateau + 0.025), 5.0, x[-1] + 3.0, 3.0],
@@ -575,3 +579,191 @@ def evaluate_synthetic_mdl_tracking(rows, true_demand_by_cell):
         if triplets
         else None,
     )
+
+
+SURFACE_FORMS = ("token_1d", "clustered_hill", "unified_shared_clustered")
+
+
+def _surface_inputs(datasets):
+    d = np.asarray([item["D"] for item in datasets], float)
+    if np.any(~np.isfinite(d) | (d <= 0)):
+        raise ValueError("Expected positive token counts")
+    hist = [_histogram(item["cluster_counts"]) for item in datasets]
+    n = np.unique(np.concatenate([pair[0] for pair in hist]))
+    freq = np.zeros((len(d), len(n)))
+    for row, (depths, counts) in zip(freq, hist):
+        row[np.searchsorted(n, depths)] = counts
+    return d, n, freq
+
+
+def _surface_design(params, inputs):
+    """Return demand in parameter units and the blind gain design matrix."""
+    d, n, freq = inputs
+    demand = np.full_like(d, params["P_0"])
+    features = [np.ones_like(d)]
+    if "B" in params:
+        demand += params["B"] * d ** params["beta"]
+        features.append(np.log(d))
+    if "A" in params:
+        t = (n - 1) ** params["gamma"]
+        mass = freq @ (t / (t + (params["n_half"] - 1) ** params["gamma"]))
+        demand += params["A"] * mass ** params["alpha"]
+        # Distinguish breadth from average saturation at equal total mass.
+        features.extend((np.log1p(mass), mass / freq.sum(axis=1)))
+    return demand, np.column_stack(features)
+
+
+def _surface_rows(dataset):
+    rows = _eligible([{"calibration_status": "ok", "n_layers": 4, **r} for r in dataset["rungs"]])
+    if not rows:
+        raise ValueError("No calibrated rungs")
+    raw = np.array([r["L_H_cal"] for r in rows], float)
+    se = np.array([r.get("SE_3", r.get("SE")) for r in rows], float)
+    x = np.log([r["P_total"] for r in rows])
+    if not np.all(np.isfinite(raw + se + x)) or np.any(se < 0):
+        raise ValueError("Invalid surface measurements")
+    env, sigma = _suppress_overcapacity_rebound(raw, np.hypot(se, 0.001))
+    return rows, x, env, sigma
+
+
+def fit_continuous_capacity_surface(dataset_records, *, form="unified_shared_clustered"):
+    """Fit calibration ladders with free plateaus and with a shared ceiling model.
+
+    Each item has dataset, D, cluster_counts and rungs. Linear nuisance terms
+    are solved exactly at every nonlinear step by weighted least squares.
+    """
+    if form not in SURFACE_FORMS:
+        raise ValueError(f"Unknown capacity surface {form}")
+    datasets = list(dataset_records)
+    names = [item["dataset"] for item in datasets]
+    if any(len({item.get(key) for item in datasets}) > 1 for key in ("arch", "objective")):
+        raise ValueError("Fit one architecture and objective at a time")
+    if len(set(names)) != len(names) or any(item.get("role") in ("blind", "passive") for item in datasets):
+        raise ValueError("Expected distinct calibration datasets")
+    if len(names) < 3:
+        return dict(form=form, status="refused_insufficient_data")
+    inputs = _surface_inputs(datasets)
+    ladders = [_surface_rows(item) for item in datasets]
+    index = np.repeat(np.arange(len(names)), [len(r[0]) for r in ladders])
+    x, y, sigma = (np.concatenate(column) for column in list(zip(*ladders))[1:])
+    # Apply the ladder estimator's plateau tolerance only where the tail
+    # supports a plateau. Incomplete ladders still inform the curve shape.
+    collapse_sigma = sigma.copy()
+    floor = np.zeros(len(names))
+    upper_loss = np.full(len(names), H_0)
+    for j, (_, log_p, env, errors) in enumerate(ladders):
+        plateau = _pav(env, errors**-2)[-1]
+        collapse_sigma[index == j] = _curve_sigma(errors, env - plateau)
+        if len(env) >= 8 and _tail_gate(log_p, env, errors**-2) in (None, "saturated_below_grid"):
+            floor[j] = max(0, plateau - 0.025)
+            upper_loss[j] = min(H_0, plateau + 0.025)
+    # Optimize log coefficients to accommodate widely separated scales.
+    spec = {"P_0": (1e5, 1e-4, 1e10), "b": (0.08, 1e-5, 5), "tau": (0.5, 0.03, 4)}
+    if form != "clustered_hill":
+        spec.update(B=(50, 1e-10, 1e10), beta=(0.65, 0.02, 1))
+    if form != "token_1d":
+        spec.update(A=(3e4, 1e-5, 1e10), alpha=(0.8, 0.02, 1), n_half=(16, 1.01, 1e5), gamma=(1.2, 0.05, 8))
+    if len(x) - len(names) < len(spec):
+        return dict(form=form, status="refused_insufficient_data")
+    initial, lower, upper = np.log(list(spec.values())).T
+
+    def solve(theta, joint):
+        params = dict(zip(spec, np.exp(theta).tolist()))
+        k, design = _surface_design(params, inputs)
+        penalty = _curve(x, (0, params["b"], np.log(k)[index], params["tau"]))
+        errors = sigma if joint else collapse_sigma
+        w = errors**-2
+        weights = np.bincount(index, weights=w)
+        levels = np.bincount(index, weights=w * (y - penalty)) / weights
+        if joint:
+            scale = np.sqrt(weights)
+            coeff = np.linalg.lstsq(design * scale[:, None], (H_0 - levels) * scale, rcond=None)[0]
+            params["gain_coefficients"] = coeff.tolist()
+            levels = H_0 - design @ coeff
+        else:
+            levels = np.clip(levels, floor, upper_loss)
+        return (levels[index] + penalty - y) / errors, params, levels
+
+    def fit(starts, joint):
+        candidates = []
+        for start in starts:
+            result = least_squares(lambda z: solve(z, joint)[0], start, bounds=(lower, upper), max_nfev=1500)
+            if result.success:
+                candidates.append(result)
+            if result.cost < 1e-12:
+                break
+        if not candidates:
+            raise RuntimeError("Capacity surface optimization failed")
+        result = min(candidates, key=lambda r: r.cost)
+        residual, params, levels = solve(result.x, joint)
+        errors = sigma if joint else collapse_sigma
+        return result.x, dict(params=params, pinned=_pinned(result, (lower, upper)),
+                              rmse=float(np.mean((residual * errors)**2)**0.5)), levels
+
+    # A vanishing cluster term can trap the unified fit on the token-only
+    # solution. Also start in the deep, cluster-dominated regime.
+    starts = [initial]
+    if "A" in spec:
+        deep = dict(zip(spec, initial))
+        deep.update(A=math.log(2e5), n_half=math.log(256), gamma=math.log(2))
+        if "B" in spec:
+            deep["B"] = math.log(0.1)
+        starts.append(np.array(list(deep.values())))
+    theta, collapse, levels = fit(starts, False)
+    collapse["L_inf"] = dict(zip(names, levels.tolist()))
+    _, joint, _ = fit([theta, *starts], True)
+    return dict(status="ok", form=form, datasets=names, n_rungs=len(x), collapse=collapse, joint=joint)
+
+
+def predict_capacity_surface(fit, *, D, cluster_counts, P_total):
+    """Predict a saturation scale and blind gains without any target measurements."""
+    inputs = _surface_inputs([dict(D=D, cluster_counts=cluster_counts)])
+    params = fit["collapse"]["params"]
+    k = _surface_design(params, inputs)[0][0]
+    scale = math.exp(_log_scale((0, params["b"], math.log(k), params["tau"]), 0.01))
+    joint = fit["joint"]["params"]
+    demand, design = _surface_design(joint, inputs)
+    ceiling = (design @ joint["gain_coefficients"])[0]
+    p = np.asarray(P_total, float)
+    if np.any(~np.isfinite(p) | (p <= 0)):
+        raise ValueError("Expected positive parameter counts")
+    penalty = _curve(np.log(p), (0, joint["b"], math.log(demand[0]), joint["tau"]))
+    return dict(P_sat_pred=scale, delta_h_reuse_hat=(ceiling - penalty).tolist())
+
+
+def compare_capacity_surfaces(calibration, blind):
+    """Evaluate true blind ladders. Only raw observed losses enter regret."""
+    calibration, blind = list(calibration), list(blind)
+    if {r["dataset"] for r in calibration}.intersection(r["dataset"] for r in blind):
+        raise ValueError("Blind dataset in calibration")
+    results = {}
+    for form in SURFACE_FORMS:
+        fit = fit_continuous_capacity_surface(calibration, form=form)
+        results[form] = fit
+        if fit["status"] != "ok":
+            continue
+        targets, actual, predicted = [], [], []
+        for item in blind:
+            rows, _, env, _ = _surface_rows(item)
+            p = [r["P_total"] for r in rows]
+            pred = predict_capacity_surface(fit, D=item["D"], cluster_counts=item["cluster_counts"], P_total=p)
+            scale, observed = pred["P_sat_pred"], item["P_sat"]
+            best = min(r["L_H_cal"] for r in rows)
+            score = evaluate_regret_bracket(rows, scale, L_inf=best)[2]
+            targets.append(dict(dataset=item["dataset"], **pred, P_total=p, P_sat_obs=observed,
+                                regret_status="outside_grid" if score["regret"] is None else "ok",
+                                abs_log_error=abs(math.log(scale / observed)) if observed else None,
+                                regret_bits_per_res=score["regret"], L_H_obs=score["L_H_cal"],
+                                min_L_H_obs=best, delta_h_reuse_env=(H_0 - env).tolist()))
+            actual.extend(H_0 - env)
+            predicted.extend(pred["delta_h_reuse_hat"])
+        metrics = dict(blind_targets=len(targets), blind_rungs=len(actual), r2=None, rmse=None)
+        if actual:
+            mse = float(np.mean(np.square(np.subtract(actual, predicted))))
+            metrics.update(rmse=math.sqrt(mse), r2=float(1 - mse / np.var(actual)) if np.var(actual) else None)
+        for key in ("abs_log_error", "regret_bits_per_res"):
+            values = [t[key] for t in targets if t[key] is not None]
+            metrics["n_" + key] = len(values)
+            metrics["mean_" + key] = float(np.mean(values)) if values else None
+        fit.update(blind=targets, metrics=metrics)
+    return results

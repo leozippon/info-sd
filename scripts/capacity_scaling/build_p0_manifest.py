@@ -15,15 +15,20 @@ from scripts.capacity_scaling.build_experiment_manifests import make_task
 from src.infosd.capacity_scaling.backbones import LADDER_RUNGS
 from src.infosd.core.io import write_json_with_sha256
 
+MMSEQS_CONFIG = ROOT / "configs/capacity_scaling/mmseqs_natural_study.json"
+MMSEQS_AUDIT = "mmseqs_natural_audit_manifest.json"
 DEFAULT_CONFIG = ROOT / "configs/capacity_scaling/p0_dense_2d_study.json"
 CONTROLS = ROOT / "results/demand_measurement/synthetic_controls"
 TRUTH_NAME = "synthetic_domain_true_demand.json"
 SYNTHETIC_SOURCE = "synthetic_domain"
 GRID = Path("p0_2d_grid")
+ANCHORED_RUNS = "anchored"
 
 
 def load_config(path=DEFAULT_CONFIG):
     study = json.loads(path.read_text())
+    if "mmseqs" in study:
+        return study
     base = json.loads((path.parent / study["base_study"]).read_text())
     return {**base, **study}
 
@@ -46,12 +51,9 @@ def natural_name(m, n):
     return f"n{n}_M{m}"
 
 
-def synthetic_training(config, d):
-    spec = config["synthetic"]["training"]
-    schedule = dict(cooldown_frac=spec["cooldown_frac"])
-    if d < spec["small_token_limit"]:
-        schedule["s_min"] = spec["small_s_min"]
-    return dict(model=dict(dropout=spec["dropout"]), weight_decay=spec["weight_decay"], schedule=schedule)
+def synthetic_training(config):
+    schedule = config["synthetic"]["training"].copy()
+    return dict(model=dict(dropout=schedule.pop("dropout")), weight_decay=schedule.pop("weight_decay"), schedule=schedule)
 
 
 def _synthetic_cells(config, scope):
@@ -132,6 +134,20 @@ def _natural_cells(config):
 def study_cells(config, scope="all"):
     if scope not in ("all", "natural", "synthetic", "synthetic_diag"):
         raise ValueError(f"Unknown scope: {scope}")
+    if "mmseqs" in config:
+        if scope not in ("all", "natural"):
+            raise ValueError("MMseqs study has only natural ladders")
+        from src.infosd.capacity_scaling.trainer import valid_receipt
+        audit = Path(config["data_root"]) / MMSEQS_AUDIT
+        if not valid_receipt(audit):
+            raise ValueError("Stage the MMseqs study first or supply its sealed audit under --data-root")
+        for cell in json.loads(audit.read_text())["cells"]:
+            name = cell["name"]
+            if not name.startswith("mmseqs_"):
+                raise ValueError("Unexpected MMseqs dataset")
+            yield dict(**cell, tier=1, train=f"train_{name}.npz",
+                       H="holdout_H_" + cell["homologs"] + "_set{split}.npz", F="holdout_F_set{split}.npz")
+        return
     if scope in ("all", "natural"):
         blind = {}
         preignition = []
@@ -177,13 +193,18 @@ def build_manifest(config, scope="all"):
         if "alpha" not in cell and train.is_file():
             with np.load(train) as data:
                 d = int(data["lengths"].sum())
+                if "mmseqs" in config and d != cell["D"]:
+                    raise ValueError("Training token count differs from audit")
         elif d is None:
             # Offline planning only. The staged manifest reads exact lengths above.
             d = cell["M"] * cell["n"] * config["natural"]["planning_mean_length"]
             planned_tokens[cell["name"]] = d
         lo, hi = rung_window(cell, d, config["natural"]["large"])
-        if scope == "synthetic_diag":
-            hi = LADDER_RUNGS.index(config["synthetic"]["diagnostic"]["max_rung"])
+        if "alpha" in cell:
+            diag = config["synthetic"]["diagnostic"]
+            if cell["n"] == diag["n"] and cell["M"] in diag["M"]:
+                diagnostic_hi = LADDER_RUNGS.index(diag["max_rung"])
+                hi = diagnostic_hi if scope == "synthetic_diag" else max(hi, diagnostic_hi)
         h, f = [[str(root / str(cell[key]).format(split=i)) for i in range(3)] for key in ("H", "F")]
         for rung in LADDER_RUNGS[lo : hi + 1]:
             task = make_task(
@@ -202,17 +223,21 @@ def build_manifest(config, scope="all"):
                 2,
             )
             if "alpha" in cell:
-                task.update(synthetic_training(config, d))
+                task.update(synthetic_training(config))
+                # The queue resumes by path. Keep the old unanchored runs separate.
+                for key, base in (("output_path", "output_root"), ("checkpoint_path", "checkpoint_root")):
+                    directory = Path(config[base])
+                    task[key] = str(directory / ANCHORED_RUNS / Path(task[key]).relative_to(directory))
             if task["output_path"] in tasks:
                 raise ValueError(f"Duplicate output for {cell['name']}")
             tasks[task["output_path"]] = task
         tiers[cell["name"]] = cell["tier"]
-    return dict(wave="p0_dense_mlm", tiers=tiers, planned_tokens=planned_tokens, tasks=list(tasks.values()))
+    return dict(wave="mmseqs_natural_mlm" if "mmseqs" in config else "p0_dense_mlm", tiers=tiers, planned_tokens=planned_tokens, tasks=list(tasks.values()))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--config", "--study", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--scope", choices=("all", "natural", "synthetic", "synthetic_diag"), default="all")
     parser.add_argument("--data-root", type=Path)
     parser.add_argument("--output", type=Path)
@@ -221,6 +246,8 @@ def main():
     if args.data_root:
         config["data_root"] = str(args.data_root)
     stem = args.scope if args.scope.startswith("synthetic") else "p0_dense_mlm"
+    if "mmseqs" in config:
+        stem = "mmseqs_natural_mlm"
     output = args.output or Path(config["output_root"]) / "manifests" / f"{stem}.json"
     manifest = build_manifest(config, args.scope)
     if manifest["planned_tokens"]:

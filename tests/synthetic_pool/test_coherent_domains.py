@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from src.infosd.synthetic_pool.hamiltonian import (
+    AA_TO_CLASS5_NP, DOMAIN_HEADERS, DOMAIN_CONTACTS,
     ExactBlockTreeSolver,
     H0_BITS,
     HamiltonianConfig,
@@ -38,21 +39,23 @@ def test_domain_recovery(alpha):
         assert all(len(np.unique(t)) == math.floor(m**alpha) for t in ids[:m].T)
     result = compute_synthetic_true_demand(ham, m_grid=ms, n_grid=[96, 128])
     for test in result["domain_identification"].values():
-        assert test["min_margin_bits"] > 20 and test["min_posterior"] > 0.9999
-        assert test["routing_fraction_upper_bound"] < 0.02
+        assert test["min_family_margin_bits"] > 10 and test["min_family_posterior"] > 0.999
+        assert test["family_routing_bits_upper_bound"] < 0.02
     assert set(result["power_law_fits"]) == {"n96", "n128"}
     for fit in result["power_law_fits"].values():
         assert fit["m_values"] == ms[:-1]
         assert fit["alpha_true_fit_loglog"] == pytest.approx(alpha, abs=0.05)
     rows = [row for depths in result["grid"].values() for row in depths.values()]
     assert min(r["global_saturation_lower_bound"] for r in rows) >= 0.95
-    assert min(r["archetype_saturation_lower_bound"] for r in rows) >= 0.90
+    assert min(r["archetype_saturation_lower_bound"] for r in rows) > 0.995
+    assert min(r["contact_saturation_lower_bound"] for r in rows) > 0.995
+    assert max(r["K_reuse_true_bits"] for r in rows if r["M"] <= 2048) <= 3e6
     assert np.ptp([r["K_global_true_bits"] for r in rows]) < 1e-8
     assert min(r["K_global_true_bits"] for r in rows) >= 0.95 * len(ham.domain_pairs) * math.log2(5)
-    domain_bits = 64 * 5 * math.log2(4) + 5 * math.log2(10)
+    domain_bits = 19 * 5 * math.log2(4) + math.log2(math.comb(62, 19)) + 6 * math.log2(240)
     assert all(r["K_cluster_true_bits"] >= 0.9 * domain_bits * r["distinct_motif_tables"] for r in rows)
     assert np.ptp([r["L_F_mlm15_star"] for r in rows]) < 1e-12
-    assert all(1.5 < H0_BITS - r["L_H_mlm15_star"] < 1.9 for r in rows)
+    assert all(H0_BITS - r["L_H_mlm15_star"] == pytest.approx(0.83947, abs=1e-5) for r in rows)
     assert all(r["K_reuse_true_bits"] == r["K_global_true_bits"] + r["K_cluster_true_bits"] for r in rows)
 
 
@@ -66,13 +69,27 @@ def test_domain_ownership_and_exact_solver():
     assert (i // 64 == j // 64).all() and (j - i >= 16).all()
     assert maps[np.arange(len(i))[:, None], i, j].all()
     for d, col in enumerate(ham.motif_table_ids.T):
-        sites, slots = slice(64 * d, 64 * (d + 1)), slice(5 * d, 5 * (d + 1))
+        sites, slots = slice(64 * d, 64 * (d + 1)), slice(DOMAIN_CONTACTS * d, DOMAIN_CONTACTS * (d + 1))
         for arr in (ham.site_fields[:, sites], ham.scaffolds_xyz[:, sites], ham.burial[:, sites],
                     maps[:, sites], ham.contact_edges[:, slots], ham.contact_couplings[:, slots]):
             _, first, inv = np.unique(col, return_index=True, return_inverse=True)
             assert np.array_equal(arr[:len(col)], arr[first[inv]])
         assert not any(np.array_equal(x, y) for x in ham.site_fields[:32, sites] for y in ham.site_fields[32:, sites])
     solver = ExactBlockTreeSolver(ham)
+    assert not ham.site_fields[:, DOMAIN_HEADERS].any()
+    assert not np.isin(ham.contact_edges, DOMAIN_HEADERS).any()
+    assert not np.isin(ham.domain_pairs, DOMAIN_HEADERS).any()
+    assert (np.any(ham.site_fields, axis=-1).sum(1) == 4 * 19).all()
+    j_tables = ham.contact_couplings.reshape(-1, 20, 20)
+    reps = np.unique(AA_TO_CLASS5_NP, return_index=True)[1]
+    small = j_tables[:, reps[:, None], reps]
+    assert np.linalg.matrix_rank(small.reshape(-1, 25)) == 16
+    np.testing.assert_allclose(j_tables.sum(-1), 0, atol=1e-12)
+    np.testing.assert_array_equal(j_tables, small[:, AA_TO_CLASS5_NP[:, None], AA_TO_CLASS5_NP])
+    p, z = solver.compute_exact_marginals_from_fields(torch.zeros((1, 256, 20), dtype=torch.float64))
+    assert z.item() == pytest.approx(ham.log_z_univ)
+    assert (p[0, DOMAIN_HEADERS].argmax(-1) == torch.arange(8)).all()
+    assert (p[0, DOMAIN_HEADERS].max(-1).values > 0.97).all()
     ids = np.arange(40)
     seqs = solver.sample_equilibrium_sequences(ids, seed=13)
     observed = solver.compute_exact_mlm15_7pass_bayes_entropy(seqs, ids)

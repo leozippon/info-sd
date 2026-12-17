@@ -40,6 +40,8 @@ from .hamiltonian import (
     AA_TO_CLASS5_NP,
     CONTACT_CUTOFF_ANGSTROM,
     DOMAIN_LENGTH,
+    DOMAIN_HEADERS,
+    domain_active_sites,
     DOMAIN_CONTACTS,
     N_DOMAINS,
     ExactBlockTreeSolver,
@@ -555,7 +557,7 @@ def compute_exact_block_tree_marginals(
     m_max = sorted_m[-1]
 
     p_site = np.zeros((m_max, SEQ_LEN, VOCAB_AA), dtype=np.float64)
-    p_edge = np.zeros((m_max, MAX_COUPLED_CONTACTS_PER_FAMILY, VOCAB_AA, VOCAB_AA), dtype=np.float64)
+    p_edge = np.zeros((m_max, ham.contact_edges.shape[1], VOCAB_AA, VOCAB_AA), dtype=np.float64)
     l_f_star_fam = np.zeros(m_max, dtype=np.float64)
     l_h_star_fam = np.zeros(m_max, dtype=np.float64)
 
@@ -1117,16 +1119,18 @@ def _domain_losses(ham):
     global_gain, _ = _channel(ham.config.beta_hop1_pair, 5)
     site_gain, _ = _channel(ham.config.beta_site_sparse, 4)
     contact_gain, _ = _channel(ham.config.beta_contact, 5)
+    anchor_gain = len(DOMAIN_HEADERS) * _channel(ham.config.beta_anchor, VOCAB_AA)[0] / SEQ_LEN
+    site_gain *= domain_active_sites(ham.config) / DOMAIN_LENGTH
     global_gain *= len(ham.domain_pairs) / SEQ_LEN
     contact_gain *= ham.contact_edges.shape[1] / SEQ_LEN
     # Probability the other endpoint belongs to a different disjoint evaluation pass.
     sizes = np.bincount(np.arange(SEQ_LEN) % 7)
     visible = float(sizes @ (SEQ_LEN - sizes)) / (SEQ_LEN * (SEQ_LEN - 1))
     return dict(
-        L_F_ar_star=H0_BITS - global_gain,
-        L_H_ar_star=H0_BITS - global_gain - site_gain - contact_gain,
-        L_F_mlm15_star=H0_BITS - 2 * visible * global_gain,
-        L_H_mlm15_star=H0_BITS - 2 * visible * (global_gain + contact_gain) - site_gain,
+        L_F_ar_star=H0_BITS - anchor_gain - global_gain,
+        L_H_ar_star=H0_BITS - anchor_gain - global_gain - site_gain - contact_gain,
+        L_F_mlm15_star=H0_BITS - anchor_gain - 2 * visible * global_gain,
+        L_H_mlm15_star=H0_BITS - anchor_gain - 2 * visible * (global_gain + contact_gain) - site_gain,
     )
 
 
@@ -1137,6 +1141,7 @@ def domain_identification(solver, m, *, draws=16, visible=54):
     fids = rng.integers(m, size=draws)
     seqs = solver.sample_equilibrium_sequences(fids, seed=ham.config.master_seed + 6102)
     margins, posterior, table_counts = [], [], []
+    joint = np.zeros((draws, m))
     for d, ids in enumerate(ham.motif_table_ids[:m].T):
         _, rows, inverse, counts = np.unique(ids, return_index=True, return_inverse=True, return_counts=True)
         table_counts.append(len(rows))
@@ -1146,31 +1151,58 @@ def domain_identification(solver, m, *, draws=16, visible=54):
         slots = slice(d * DOMAIN_CONTACTS, (d + 1) * DOMAIN_CONTACTS)
         edges = ham.contact_edges[rows, slots]
         i, j = edges.transpose(2, 0, 1)
-        for fid, seq in zip(fids, seqs):
+        for sample, (fid, seq) in enumerate(zip(fids, seqs)):
             obs = rng.choice(positions, visible, replace=False)
             mask = np.zeros(SEQ_LEN, dtype=bool)
             mask[obs] = True
             # Universal terms cancel. A singly visible contact endpoint has
-            # uniform class marginal. All other normalizers are table-invariant.
+            # uniform class marginal. Normalize visible active sites only.
             logp = -ham.site_fields[rows[:, None], obs, seq[obs]].sum(axis=1)
+            active = ham.site_fields[rows[:, None], obs].min(-1) < 0
+            logp -= active.sum(1) * math.log((math.exp(ham.config.beta_site_sparse) + 3) / 4)
             interaction = ham.contact_couplings[
                 rows[:, None], np.arange(slots.start, slots.stop), seq[i], seq[j]
             ]
             both = mask[i] & mask[j]
             norm = math.log((math.exp(ham.config.beta_contact) + 4) / 5)
+            norm -= ham.config.beta_contact / 5
             logp -= ((interaction + norm) * both).sum(axis=1)
+            joint[sample] += logp[inverse]
             correct = inverse[fid]
             margins.append((logp[correct] - np.delete(logp, correct).max()) / LN2)
             weights = logp + np.log(counts)
             posterior.append(1 / np.exp(weights - weights[correct]).sum())
-    # Given the visible classes, one independently drawn preferred residue
-    # agrees with probability 1/4. Conditional Renyi entropy bounds Shannon
-    # entropy, hence also any extra information supplied by the other domains.
+    # Average over random supports. Maclaurin's inequality bounds the
+    # expected product on a visible subset by the mean affinity to its size.
+    active = domain_active_sites(ham.config)
+    available = DOMAIN_LENGTH - 2
     _, affinity = _channel(ham.config.beta_site_sparse, 4)
-    remaining = math.log1p((max(table_counts) - 1) * (0.25 + 0.75 * affinity) ** visible) / LN2
+    p = 1 / (1 + 3 * math.exp(-ham.config.beta_site_sparse))
+    mixed = (math.sqrt(p) + math.sqrt(3 * (1 - p))) / 2
+    average = 0.0
+    for overlap in range(active + 1):
+        probability = math.comb(active, overlap) * math.comb(available - active, active - overlap)
+        probability /= math.comb(available, active)
+        gap = overlap * 0.75 * (1 - affinity) + 2 * (active - overlap) * (1 - mixed)
+        average += probability * (1 - gap / DOMAIN_LENGTH) ** visible
+    remaining = math.log1p((max(table_counts) - 1) * average) / LN2
     losses = _domain_losses(ham)
     cluster_gain = losses["L_F_mlm15_star"] - losses["L_H_mlm15_star"]
+    # Full-context competitors share zero or more domain tables. Expand
+    # product_d [average + (1-average) * equal_d] by matching subsets.
+    ids = ham.motif_table_ids[:m]
+    competition = 0.0
+    for mask in range(1 << N_DOMAINS):
+        columns = [d for d in range(N_DOMAINS) if mask & (1 << d)]
+        freq = np.unique(ids[:, columns], axis=0, return_counts=True)[1] if columns else np.array([m])
+        k = len(columns)
+        competition += (freq @ (freq - 1)) / m * average**(N_DOMAINS - k) * (1 - average)**k
+    joint -= joint[np.arange(draws), fids, None]
+    family_posterior = 1 / np.exp(joint).sum(axis=1)
+    joint[np.arange(draws), fids] = -np.inf
     return dict(
+        min_family_margin_bits=float(-joint.max() / LN2), min_family_posterior=float(family_posterior.min()),
+        family_routing_bits_upper_bound=math.log1p(competition) / LN2,
         visible=visible, comparisons=len(margins), min_margin_bits=float(min(margins)),
         min_posterior=float(min(posterior)), mean_routing_bits_upper_bound=remaining,
         routing_fraction_upper_bound=remaining / cluster_gain,
@@ -1206,12 +1238,18 @@ def _domain_demand(ham, ms, ns, eps, device):
     contact_gain, aj = _channel(cfg.beta_contact, 5)
     draws = np.arange(513, dtype=np.float64)
     pairs = len(ham.domain_pairs)
-    sites = 5 * DOMAIN_LENGTH
+    anchor_gain, aa = _channel(cfg.beta_anchor, VOCAB_AA)
     grammar = pairs * _discrete_curve(5, global_gain, draws)
-    # Each of five equally likely classes has a four-way preferred residue.
-    # A contact chooses one of two edges and one of five class shifts.
-    fields = sites * _discrete_curve(4, site_gain / 5, draws)
-    contacts = DOMAIN_CONTACTS * _discrete_curve(10, contact_gain, draws)
+    grammar += len(DOMAIN_HEADERS) * _discrete_curve(VOCAB_AA, anchor_gain, draws)
+    # Divide the support entropy across preferences for the MI interpolation.
+    # Bound the support and preference uncertainties separately below.
+    active = domain_active_sites(cfg)
+    available = DOMAIN_LENGTH - 2
+    sites = 5 * active
+    mask_bits = math.log2(math.comb(available, active))
+    fields = sites * _discrete_curve(4 * 2 ** (mask_bits / sites), site_gain / 5, draws)
+    permutations = math.factorial(5)
+    contacts = DOMAIN_CONTACTS * _discrete_curve(2 * permutations, contact_gain, draws)
     cluster = fields + contacts
     grid, identification = {}, {}
     for m in ms:
@@ -1228,12 +1266,22 @@ def _domain_demand(ham, ms, ns, eps, device):
             p = 1 / (1 + 4 * math.exp(-cfg.beta_contact))
             cross = (math.sqrt(p / 5) + math.sqrt(4 * (1 - p) / 5)) ** 2
             residual = sites * math.log2(1 + 3 * (0.8 + ah / 5) ** n)
-            residual += DOMAIN_CONTACTS * math.log2(1 + 4 * aj**n + 5 * cross**n)
+            # A binary support decision compares uniform against a mixture
+            # of 4**5 preference patterns. Bound the mixture by subadditivity.
+            ps = 1 / (1 + 3 * math.exp(-cfg.beta_site_sparse))
+            mixed = (math.sqrt(ps) + math.sqrt(3 * (1 - ps))) / 2
+            residual += available * math.log2(1 + 32 * mixed**n)
+            # Distinct permutations disagree in at least two of five rows.
+            contact_residual = math.log2(1 + 119 * (0.6 + 0.4 * aj)**n + permutations * cross**n)
+            residual += DOMAIN_CONTACTS * contact_residual
+            global_residual = pairs * math.log2(1 + 4 * ag**(m * n))
+            global_residual += len(DOMAIN_HEADERS) * math.log2(1 + 19 * aa**(m * n))
             cells[f"n{n}"] = dict(
                 M=m, n=n, D_tokens=m * n * SEQ_LEN, distinct_motif_tables=len(counts),
                 eps_res_cutoff=eps, K_global_true_bits=kg, K_cluster_true_bits=kc, K_reuse_true_bits=kg + kc,
-                global_saturation_lower_bound=1 - math.log2(1 + 4 * ag**(m * n)) / math.log2(5),
-                archetype_saturation_lower_bound=1 - residual / cluster[-1],
+                global_saturation_lower_bound=max(0, 1 - global_residual / grammar[-1]),
+                contact_saturation_lower_bound=max(0, 1 - contact_residual / math.log2(2 * permutations)),
+                archetype_saturation_lower_bound=max(0, 1 - residual / cluster[-1]),
                 L_F_star_exact=losses["L_F_ar_star"], L_H_star_exact=losses["L_H_ar_star"],
                 L_H_mlm15_star=losses["L_H_mlm15_star"], L_F_mlm15_star=losses["L_F_mlm15_star"],
             )

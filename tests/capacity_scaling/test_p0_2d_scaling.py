@@ -14,7 +14,7 @@ from scripts.capacity_scaling.build_experiment_manifests import build_manifest a
 from scripts.capacity_scaling.build_p0_manifest import build_manifest, grid_cells, load_config, study_cells
 from src.infosd.capacity_scaling import scaling_law as law
 from src.infosd.capacity_scaling.data import H_0, load_archive
-from src.infosd.capacity_scaling.trainer import valid_receipt
+from src.infosd.capacity_scaling.trainer import valid_receipt, compute_adaptive_schedule
 
 
 def ladder(scale=1e6):
@@ -142,15 +142,20 @@ def test_manifest_coverage_priorities_and_reuse(tmp_path):
     assert set(synthetic["tiers"].values()) == {1}
     assert synthetic["tasks"] == [t for t in tasks if t["dataset"].startswith("synthetic_")]
     diagnostic = build_manifest(cfg, scope="synthetic_diag")
-    assert len(diagnostic["tasks"]) == 54
+    assert len(diagnostic["tasks"]) == 60
     assert set(diagnostic["tiers"]) == {
         f"synthetic_domain_alpha_{tag}_M{m}_n128" for tag in ("0p5", "1") for m in (16, 64, 256)
     }
     for task in diagnostic["tasks"]:
-        assert task in synthetic["tasks"] and task["rung"] <= "r08"
-        assert task["model"] == {"dropout": 0.1} and task["weight_decay"] == 0.05
-        assert task["schedule"]["cooldown_frac"] == 0.85
-        assert task["schedule"].get("s_min") == (2500 if "_M16_" in task["dataset"] else None)
+        assert task in synthetic["tasks"] and task["rung"] <= "r09"
+        assert task["model"] == {"dropout": 0.05} and task["weight_decay"] == 0.03
+        assert task["schedule"]["cooldown_frac"] == 0.35
+        m = int(task["dataset"].split("_M")[1].split("_")[0])
+        schedule = compute_adaptive_schedule(m * 128 * 256, **task["schedule"])
+        assert schedule["S_total"] == (17920 if m == 256 else 8000)
+        assert schedule["lr_scale"] == (0.85 if m == 16 else 1)
+        assert compute_adaptive_schedule(4096 * 96 * 256, **task["schedule"])["S_total"] == 32000
+        assert "/anchored/" in task["output_path"]
         assert "p0_2d_grid/synthetic_domain/" in task["train_path"]
     natural = build_manifest(cfg, scope="natural")["tasks"]
     assert natural == [t for t in tasks if t["role"] != "synthetic"]
@@ -288,7 +293,7 @@ def test_analysis_keeps_blind_losses_out_of_fit():
     json.dumps(summary, allow_nan=False)
 
 
-def test_domain_staging_extends_diagnostic_without_replacing_prefixes(tmp_path):
+def test_domain_staging_extends_diagnostic_without_replacing_prefixes(tmp_path, monkeypatch):
     from src.infosd.capacity_scaling.data import load_dataset_bundle
 
     ham = stage.build_synthetic_hamiltonian(
@@ -321,7 +326,20 @@ def test_domain_staging_extends_diagnostic_without_replacing_prefixes(tmp_path):
     with pytest.raises(ValueError, match="Inconsistent domain archive"):
         stage.stage_synthetic(tmp_path, changed, cells, "cpu")
     assert len(truth) == len(cells) and all(r["source"] == "synthetic_domain" for r in truth)
-    assert all(1.5 < r["delta_h_reuse_star"] < 1.9 for r in truth)
+    assert all(r["delta_h_reuse_star"] == pytest.approx(0.83947, abs=1e-5) for r in truth)
+    config = load_config()
+    config["alphas"] = [0.5]
+    config["synthetic"].update(master_seed=7, breadth={"128": [16], "96": [32], "256": [16], "1": [16]}, depth={})
+    monkeypatch.setattr(stage, "load_config", lambda path: config)
+    monkeypatch.setattr("sys.argv", ["stage_p0_2d_datasets.py", "--part", "synthetic", "--device", "cpu",
+                                    "--data-root", str(tmp_path), "--controls", str(tmp_path), "--overwrite-synthetic"])
+    stage.main()
+    assert json.loads((tmp_path / stage.TRUTH_NAME).read_text())["master_seed"] == 7
+    assert valid_receipt(path)
+    with np.load(path) as data:
+        assert data["master_seed"] == 7
+        assert not np.array_equal(data["tokens_flat"], bundle.train.tokens_flat.numpy())
+    stage.stage_domains(config, tmp_path, "synthetic", "cpu")
 
 
 def test_staged_tokens_override_planning_size(tmp_path):

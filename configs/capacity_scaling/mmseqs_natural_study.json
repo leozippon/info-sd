@@ -1,0 +1,29 @@
+{
+  "arch": "dense_transformer",
+  "objective": "mlm_15",
+  "data_root": "/mnt/c20250608/liuzipeng/infosd_datasets/mmseqs_natural",
+  "output_root": "results/capacity_scaling",
+  "checkpoint_root": "checkpoints/capacity_scaling",
+  "mmseqs": "/mnt/c20250608/liuzipeng/envs/plm/bin/mmseqs",
+  "foldseek": "/mnt/c20250608/liuzipeng/envs/plm/bin/foldseek",
+  "inputs": [
+    "/mnt/c20250608/liuzipeng/data/prospective_inputs/exp1_zero_leakage_uncapped_9200fams.npz",
+    "/mnt/c20250608/liuzipeng/data/p2_uniref50_240m_bundle/splits/train_uniref50_240m.npz",
+    "/mnt/c20250608/liuzipeng/data/prospective_inputs/exp3_megacorpus/struct3d_shards",
+    "/mnt/c20250608/liuzipeng/data/prospective_inputs/exp3_megacorpus/seq_shards",
+    "/mnt/c20250608/liuzipeng/data/prospective_inputs/structure_diversity_arms/shared_seq_shards"
+  ],
+  "seed": 20261217,
+  "fold_size": 1024,
+  "natural": {
+    "breadth": {
+      "64": [8, 16, 32, 64, 128, 256, 512, 1024],
+      "128": [8, 16, 32, 64, 128, 256, 512]
+    },
+    "depth": {
+      "64": [1, 4, 8, 16, 32, 64, 128, 256, 512],
+      "128": [1, 4, 8, 16, 32, 64, 128, 256]
+    },
+    "large": []
+  }
+}
