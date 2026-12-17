@@ -10,7 +10,7 @@ import torch
 from scripts.capacity_scaling import rescore_receipt_trajectories
 from src.infosd.capacity_scaling import trainer
 from src.infosd.capacity_scaling.backbones import build_backbone, count_backbone_parameters
-from src.infosd.capacity_scaling.data import H_0, load_archive
+from src.infosd.capacity_scaling.data import H_0, SequenceSplit, load_archive
 from src.infosd.capacity_scaling.evaluator import (
     cache_split_logits,
     cross_fit_logits,
@@ -226,6 +226,19 @@ def test_adaptive_schedule_and_resume(tmp_path, monkeypatch, synthetic):
     assert trainer.run_capacity_scaling(task) == result
 
 
+def test_microbatch_caps_preserve_global_update_budget():
+    budget = 65536
+    assert trainer._micro_batch_tokens(budget, 1, "r12") == 16384
+    assert trainer._micro_batch_tokens(budget, 1, "r11") == 32768
+    assert trainer._micro_batch_tokens(budget, 1, "r10") == budget
+
+    lengths = torch.full((512,), 256)
+    ids = np.arange(len(lengths))
+    split = SequenceSplit(torch.zeros(2 * budget, dtype=torch.uint8), torch.arange(513) * 256, lengths, ids, ids)
+    groups = trainer._updates(split, budget, 1, seed=0, max_micro_tokens=16384)
+    assert [[plan.tokens for plan in group] for group in groups] == [[16384] * 4] * 2
+
+
 def test_random_pool_empirical_prefix_and_holdout(tmp_path, monkeypatch):
     task = dict(_task(tmp_path), is_random_pool=True, objective="ar", compile=True)
     p = count_backbone_parameters(build_backbone(task["arch"], task["rung"], "ar"))["P_total"]
@@ -244,10 +257,10 @@ def test_random_pool_empirical_prefix_and_holdout(tmp_path, monkeypatch):
     monkeypatch.setattr(torch, "compile", lambda model: pytest.fail("Compiled a CPU model"))
     point = trainer._random_point
 
-    def check_folds(model, bundle, *args):
+    def check_folds(model, bundle, **kwargs):
         assert [s.n_sequences for s in bundle.train_eval_sets] == [2, 2, 2]
         assert sorted(int(i) for s in bundle.train_eval_sets for i in s.seq_ids) == list(range(6))
-        return point(model, bundle, *args)
+        return point(model, bundle, **kwargs)
 
     monkeypatch.setattr(trainer, "_random_point", check_folds)
     result = trainer.run_capacity_scaling(task)
@@ -298,8 +311,8 @@ def test_random_early_stop_waits_for_quarter_schedule(tmp_path, monkeypatch):
     task = dict(_task(tmp_path), is_random_pool=True, early_stop=True, holdout_H_paths=[])
     task["schedule"].update(s_min=24, s_max=24, n_milestones=32)
 
-    def stable(model, bundle, budget, step, density, entropy):
-        return dict(step=step, c_used=density * entropy / 20)
+    def stable(model, bundle, batch_tokens, step, density, H_0_emp):
+        return dict(step=step, c_used=density * H_0_emp / 20)
 
     monkeypatch.setattr(trainer, "_random_point", stable)
     result = trainer.run_capacity_scaling(task)

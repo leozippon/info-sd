@@ -156,9 +156,21 @@ def load_checkpoint(path, model, optimizer, config):
     return state["progress"]
 
 
-def _updates(split, budget, world, seed):
+def _micro_batch_tokens(budget: int, world: int, rung: str) -> int:
+    per_rank = max(1, budget // world)
+    if rung >= "r12":
+        return min(per_rank, 16384)
+    if rung == "r11":
+        return min(per_rank, 32768)
+    return per_rank
+
+
+def _updates(split, budget, world, seed, *, max_micro_tokens=None):
     """Accumulate compact microbatches into global optimizer steps."""
-    plans = plan_batches(split, max(1, budget // world), seed=seed)
+    per_rank = max(1, budget // world)
+    if max_micro_tokens is not None:
+        per_rank = min(per_rank, max_micro_tokens)
+    plans = plan_batches(split, per_rank, seed=seed)
     if len(plans) < world:
         raise ValueError("Fewer training microbatches than ranks")
     groups = []
@@ -217,11 +229,11 @@ def _require_3di(split, label):
         raise ValueError(f"Missing valid 3Di tokens in {label}")
 
 
-def _random_point(model, bundle, budget, step, density, H_0_emp):
+def _random_point(model, bundle, batch_tokens, step, density, H_0_emp):
     def mean_loss(splits):
         losses = []
         for split in splits:
-            logits, targets = cache_split_logits(model, split, model.config.objective, budget)
+            logits, targets = cache_split_logits(model, split, model.config.objective, batch_tokens)
             losses.append(float(torch.nn.functional.cross_entropy(logits, targets) / LN2))
         return float(np.mean(losses))
 
@@ -295,6 +307,7 @@ def run_capacity_scaling(task, *, device="cpu"):
         d, random_objective=task["objective"] if random_pool else None, **task.get("schedule", {})
     )
     budget, total = schedule["B_tok"], schedule["S_total"]
+    micro_budget = _micro_batch_tokens(budget, world, task["rung"])
     density = d / counts["P_total"]
     peak, muon_peak = compute_width_scaled_lr(model.config.d_model, lr_mult=schedule["lr_scale"])
     optimizer = build_infosd_optimizer(
@@ -332,13 +345,15 @@ def run_capacity_scaling(task, *, device="cpu"):
         step = state["step"]
         if step in schedule["milestones"] and (not trajectory or trajectory[-1]["step"] != step):
             if random_pool:
-                point = _random_point(model, bundle, budget, step, density, H_0_emp)
+                point = _random_point(
+                    model, bundle, batch_tokens=micro_budget, step=step, density=density, H_0_emp=H_0_emp
+                )
             else:
                 point = evaluate_milestone_three_tier(
                     model,
                     bundle,
                     step=step,
-                    batch_tokens=budget,
+                    batch_tokens=micro_budget,
                     log_tau_bounds=task.get("log_tau_bounds", LOG_TAU_BOUNDS),
                 )
             trajectory.append(point)
@@ -354,7 +369,7 @@ def run_capacity_scaling(task, *, device="cpu"):
         if done:
             break
         if groups is None:
-            groups = _updates(bundle.train, budget, world, seed + state["epoch"])
+            groups = _updates(bundle.train, budget, world, seed + state["epoch"], max_micro_tokens=micro_budget)
         group = groups[state["cursor"]]
         local = group[rank::world]
         denominator = sum(plan.training_sites(task["objective"]) for plan in group)
