@@ -402,7 +402,6 @@ class ArchitectureTransformer(nn.Module):
         self.use_attnres = bool(arch_spec.routing.attnres.enabled)
 
         n_layers = self.spec.n_layers
-        p_core_dense = self.spec.exact_non_embedding_params
 
         if arch_spec.looped.enabled:
             self.stem_layers, self.core_layers, self.readout_layers = (

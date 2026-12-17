@@ -11,6 +11,7 @@ from src.infosd.capacity_scaling.backbones import (
     ARCH_NAMES,
     LADDER_RUNGS,
     SparseMoE,
+    backbone_parameter_count,
     build_adaptive_rungs_in_bracket,
     ladder_config,
     resolve_adaptive_rung,
@@ -333,6 +334,7 @@ def test_dynamic_compile_across_batch_shapes(arch, rung):
 def test_ladder_and_optimizer_routing():
     assert len(LADDER_RUNGS) == 16
     previous = 0
+    previous_shape = (0, 0, 0)
     with torch.device("meta"):
         for i, rung in enumerate(LADDER_RUNGS):
             totals = []
@@ -343,13 +345,18 @@ def test_ladder_and_optimizer_routing():
                 assert 0 < counts["P_non_embedding"] < counts["P_total"]
                 assert (counts["P_active"] < counts["P_total"]) == (arch == "sparse_moe")
                 cfg = model.config
-                assert cfg.d_ff == 3 * cfg.d_model and cfg.d_model % cfg.head_dim == 0
+                shape = (cfg.n_layers, cfg.d_model, cfg.d_ff)
+                assert all(a <= b for a, b in zip(previous_shape, shape, strict=True))
+                assert cfg.d_model % cfg.head_dim == 0
                 if i >= 6:
                     assert cfg.d_model == cfg.n_layers * 32
+                    assert cfg.d_ff == 3 * cfg.d_model
                 totals.append(counts["P_total"])
+            previous_shape = shape
             assert previous < totals[0]
             previous = totals[0]
-            assert max(totals) / min(totals) < 1.10
+            limit = 1.12 if rung in ("p0497k", "p01p85m") else 1.10
+            assert max(totals) / min(totals) < limit
     for arch in ARCH_NAMES:
         model = build_backbone(arch, "p0056k")
         opt = build_infosd_optimizer(
@@ -373,15 +380,23 @@ def test_adaptive_lattice(arch):
     with torch.device("meta"):
         for cfg in configs:
             assert ladder_config(arch, cfg.rung) == cfg
-            assert 24 <= cfg.d_model / cfg.n_layers <= 40
-            assert cfg.d_ff % 64 == 0 and 2.67 <= cfg.d_ff / cfg.d_model <= 3.33
+            assert 20 <= cfg.d_model / cfg.n_layers <= 44
+            assert cfg.d_ff % 64 == 0 and 2.0 <= cfg.d_ff / cfg.d_model <= 3.34
             p = count_backbone_parameters(build_backbone(arch, cfg.rung))["P_total"]
             assert 4e6 < p < 15e6 and all(abs(p / q - 1) >= 0.12 for q in existing)
             assert resolve_adaptive_rung(arch, p) == cfg
             existing.append(p)
-    assert resolve_adaptive_rung(arch, 56000).rung == "d64_l1_ff192"
+    assert resolve_adaptive_rung(arch, 56000).rung == "p0056k"
     with pytest.raises(ValueError, match="rung"):
         ladder_config(arch, "d128_l2_ff384")
+
+    spine = [ladder_config(arch, rung) for rung in LADDER_RUNGS]
+    counts = [backbone_parameter_count(cfg) for cfg in spine]
+    refined = build_adaptive_rungs_in_bracket(arch, counts[0], counts[8], counts, max_new=10)
+    assert refined
+    for attr in ("n_layers", "d_model", "d_ff"):
+        values = [getattr(cfg, attr) for cfg in sorted(spine + refined, key=backbone_parameter_count)]
+        assert values == sorted(values)
 
 
 def test_unpadded_attention_and_rope_growth():

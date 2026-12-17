@@ -160,11 +160,6 @@ def build_arena_optimizer(
     raw = unwrap_arena_model(model)
     spec = raw.spec
     opt_key = str(optimizer_name).strip().lower()
-    if engram_weight_decay is None or float(engram_weight_decay) < 0.0:
-        eff_engram_wd = 0.0
-    else:
-        eff_engram_wd = float(engram_weight_decay)
-
     width_scale = min(1.0, math.sqrt(512.0 / float(max(1, spec.d_model))))
     eff_muon_lr = float(muon_lr) * width_scale
 

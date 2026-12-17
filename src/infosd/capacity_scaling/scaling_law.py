@@ -143,10 +143,10 @@ def _tail_gate(x, y, weights):
 
 
 def _fit_curve(x, y_env, sigma_env, initial=None):
-    plateau = float(y_env[-1])
+    plateau = float(np.min(y_env[-3:]))
     bounds = (
-        [max(0.0, plateau - 0.025), 1e-5, x[0] - 3.0, 0.10],
-        [min(H_0 + 1.0, plateau + 0.025), 5.0, x[-1] + 3.0, 3.0],
+        [max(0.0, plateau - 0.15), 1e-5, x[0] - 3.0, 0.02],
+        [min(H_0 + 0.5, float(y_env[-1]) + 0.15), 5.0, x[-1] + 3.0, 4.0],
     )
 
     def residual(params):
@@ -158,9 +158,16 @@ def _fit_curve(x, y_env, sigma_env, initial=None):
         p, sp = expit(u), np.logaddexp(0.0, u)
         return np.column_stack((np.ones_like(x), tau * sp, b * p, b * (sp - p * u))) / sigma_env[:, None]
 
+    def identified(fit):
+        # A sharp hinge can identify its level, slope and knee even when
+        # no observed rung resolves its transition width.
+        if fit.x[3] <= 0.10 and x[0] < fit.x[2] < x[-1]:
+            return np.linalg.matrix_rank(fit.jac[:, :3]) == 3
+        return np.linalg.matrix_rank(fit.jac) == 4
+
     grid_starts = [
         (
-            plateau,
+            np.clip(plateau, bounds[0][0], bounds[1][0]),
             np.clip((y_env[0] - plateau) / max(center - x[0], 1e-3), 0.001, 4.0),
             center,
             tau,
@@ -171,7 +178,7 @@ def _fit_curve(x, y_env, sigma_env, initial=None):
     if initial is not None:
         initial = np.clip(initial, *bounds)
         first = least_squares(residual, initial, jac=jacobian, method="trf", bounds=bounds)
-        if first.success and not _pinned(first, bounds) and np.linalg.matrix_rank(first.jac) == 4:
+        if first.success and not _pinned(first, bounds, indices=(1, 2)) and identified(first):
             return "ok", first.x
     fits = (
         least_squares(residual, start, jac=jacobian, method="trf", bounds=bounds) for start in grid_starts
@@ -179,9 +186,9 @@ def _fit_curve(x, y_env, sigma_env, initial=None):
     best = min((f for f in fits if f.success), key=lambda f: f.cost, default=None)
     if best is None:
         return "refused_fit_failed", None
-    if _pinned(best, bounds):
+    if _pinned(best, bounds, indices=(1, 2)):
         return "refused_bound_pinned", None
-    if np.linalg.matrix_rank(best.jac) < 4:
+    if not identified(best):
         return "refused_unidentified", None
     return "ok", best.x
 

@@ -20,7 +20,6 @@ from .backbone import (
     canonicalize_objective,
 )
 from .data import (
-    AA20,
     AA_TO_ID,
     ClosedLoopCorpus,
     _autocast_ctx,

@@ -1620,7 +1620,6 @@ def cmd_build_datasets(args: argparse.Namespace) -> None:
     extra_960 = inter_448 + tail_pool[:512]
     log(f"Selected Layer-B clean clusters: 64 core ({top64_clean_res:,} res) + 448 inter + 512 tail = 1,024")
     fams_1024 = core_fams + extra_960
-    fams_512 = core_fams + extra_960[:448]
 
     clean_pool_by_fam: dict[str, list[int]] = {}
     holdout_h_backup_by_fam: dict[str, list[int]] = {}
@@ -1695,7 +1694,6 @@ def cmd_build_datasets(args: argparse.Namespace) -> None:
         cum_rem_taken = 0
         for f in core_fams:
             base = base_by_fam[f]
-            b_res = int(lengths[base].sum())
             cum_rem_avail += rem_res_by_fam[f]
             cum_rem_target = round(rem_needed * (cum_rem_avail / float(tot_rem_avail)))
             need_add = max(0, cum_rem_target - cum_rem_taken)
@@ -4091,11 +4089,11 @@ def _expand_extra_npz_paths(specs: list[str] | None) -> list[Path]:
                 matched = sorted(fp for fp in p.rglob("*.npz") if fp.is_file())
             else:
                 matched = [p]
-        for mp in matched:
-            key = str(mp.resolve()) if mp.exists() else str(mp)
+        for match in matched:
+            key = str(match.resolve()) if match.exists() else str(match)
             if key not in seen:
                 seen.add(key)
-                out.append(mp)
+                out.append(match)
     return out
 
 
@@ -5098,7 +5096,6 @@ def cmd_emit_heavy_tail_pruning_control(args: argparse.Namespace) -> None:
 
     all_fams = sorted(head_fams + tail_fams)
     assert all(not f.startswith("OMG:") for f in all_fams)
-    fam_to_id = {f: idx for idx, f in enumerate(all_fams)}
 
     def _emit_records(out_p: Path, recs: list[dict[str, Any]]) -> dict[str, Any]:
         present_fams = sorted({r["fam"] for r in recs})

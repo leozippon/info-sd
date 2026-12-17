@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
+from itertools import chain
 import math
 import re
+from types import MappingProxyType
 
 import torch
 from torch import nn
@@ -21,26 +24,33 @@ from .data import (
 )
 
 ARCH_NAMES = ("dense_transformer", "sparse_moe", "gated_conv")
-# Labels round the dense Transformer count. Fits use measured counts.
+# Labels denote approximate dense Transformer counts. Fits use measured counts.
 _SPINE = {
-    "p0056k": (1, 64),
-    "p0110k": (2, 64),
-    "p0217k": (4, 64),
-    "p0432k": (2, 128),
-    "p0859k": (4, 128),
-    "p01p45m": (3, 192),
-    "p02p89m": (6, 192),
-    "p06p83m": (8, 256),
-    "p13p3m": (10, 320),
-    "p23p0m": (12, 384),
-    "p36p6m": (14, 448),
-    "p54p6m": (16, 512),
-    "p107m": (20, 640),
-    "p184m": (24, 768),
-    "p292m": (28, 896),
-    "p436m": (32, 1024),
+    "p0056k": (1, 64, 192),
+    "p0110k": (2, 64, 192),
+    "p0199k": (3, 64, 256),
+    "p0497k": (3, 128, 256),
+    "p0859k": (4, 128, 384),
+    "p01p85m": (5, 192, 384),
+    "p02p89m": (6, 192, 576),
+    "p06p83m": (8, 256, 768),
+    "p13p3m": (10, 320, 960),
+    "p23p0m": (12, 384, 1152),
+    "p36p6m": (14, 448, 1344),
+    "p54p6m": (16, 512, 1536),
+    "p107m": (20, 640, 1920),
+    "p184m": (24, 768, 2304),
+    "p292m": (28, 896, 2688),
+    "p436m": (32, 1024, 3072),
 }
 LADDER_RUNGS = tuple(_SPINE)
+_LEGACY_RUNGS = MappingProxyType({
+    "p0217k": (4, 64, 192),
+    "p0432k": (2, 128, 384),
+    "p01p45m": (3, 192, 576),
+    "d64_l1_ff192": (1, 64, 192),
+    "d64_l4_ff192": (4, 64, 192),
+})
 
 
 @dataclass(frozen=True)
@@ -70,15 +80,15 @@ class BackboneConfig:
 
 
 def _lattice_shape(d, layers, ff):
-    low, high = (16, 64) if d == 64 else (24, 40)
-    return (d >= 64 and d % 64 == ff % 64 == 0 and low * layers <= d <= high * layers
-            and 267 * d <= 100 * ff <= 333 * d)
+    return (d >= 64 and d % 64 == ff % 64 == 0 and 20 * layers <= d <= 44 * layers
+            and 200 * d <= 100 * ff <= 334 * d)
 
 
 def ladder_config(arch, rung, objective="mlm_15", **options):
     if rung in _SPINE:
-        layers, d = _SPINE[rung]
-        ff = 3 * d
+        layers, d, ff = _SPINE[rung]
+    elif rung in _LEGACY_RUNGS:
+        layers, d, ff = _LEGACY_RUNGS[rung]
     else:
         match = re.fullmatch(r"d([1-9][0-9]*)_l([1-9][0-9]*)_ff([1-9][0-9]*)", rung)
         if not match or not _lattice_shape(*map(int, match.groups())):
@@ -97,23 +107,43 @@ def backbone_parameter_count(cfg):
     return heads * d + cfg.n_layers * (mixer + d * (2 + 3 * cfg.d_ff + router))
 
 
-def _lattice(arch, upper, objective, options):
-    # Every mixer and FF together cost at least 11 d² per layer.
+def _shape(cfg):
+    return cfg.n_layers, cfg.d_model, cfg.d_ff
+
+
+def _follows(left, right):
+    return all(a <= b for a, b in zip(left, right, strict=True))
+
+
+def _spine_counts(arch, objective, options):
+    return [(backbone_parameter_count(cfg), cfg) for cfg in (
+        ladder_config(arch, rung, objective, **options) for rung in LADDER_RUNGS
+    )]
+
+
+def _lattice(arch, upper, objective, options, spine):
+    counts = [p for p, _ in spine]
+    shapes = [_shape(cfg) for _, cfg in spine]
+    # Every mixer and FF together cost at least 9 d² per layer.
     d = 64
-    while d == 64 or 11 * d**3 / 40 <= upper:
-        low, high = (16, 64) if d == 64 else (24, 40)
-        for layers in range(math.ceil(d / high), d // low + 1):
-            for ff in range(2 * d, 4 * d, 64):
-                if _lattice_shape(d, layers, ff):
-                    cfg = ladder_config(arch, f"d{d}_l{layers}_ff{ff}", objective, **options)
-                    yield backbone_parameter_count(cfg), cfg
+    while d == 64 or 9 * d**3 / 44 <= upper:
+        for layers in range(math.ceil(d / 44), d // 20 + 1):
+            for ff in range(2 * d, 334 * d // 100 + 1, 64):
+                cfg = ladder_config(arch, f"d{d}_l{layers}_ff{ff}", objective, **options)
+                p = backbone_parameter_count(cfg)
+                i = bisect_left(counts, p)
+                shape = _shape(cfg)
+                if ((i == 0 or _follows(shapes[i - 1], shape))
+                        and (i == len(spine) or _follows(shape, shapes[i]))):
+                    yield p, cfg
         d += 64
 
 
 def resolve_adaptive_rung(arch, target_p, objective="mlm_15", **options) -> BackboneConfig:
     if not 0 < target_p < math.inf:
         raise ValueError("Expected a finite positive parameter target")
-    candidates = _lattice(arch, 4 * target_p, objective, options)
+    spine = _spine_counts(arch, objective, options)
+    candidates = chain(_lattice(arch, 4 * target_p, objective, options, spine), spine)
     return min(candidates, key=lambda item: abs(math.log(item[0] / target_p)))[1]
 
 
@@ -122,7 +152,8 @@ def build_adaptive_rungs_in_bracket(arch, p_lo, p_hi, existing_ps, max_new=3):
         raise ValueError("Invalid turning bracket")
     # Split the largest remaining log gap first. Include new points in the exclusion zone.
     points = list(existing_ps)
-    candidates = [(p, cfg) for p, cfg in _lattice(arch, p_hi, "mlm_15", {}) if p_lo < p < p_hi]
+    spine = _spine_counts(arch, "mlm_15", {})
+    candidates = [(p, cfg) for p, cfg in _lattice(arch, p_hi, "mlm_15", {}, spine) if p_lo < p < p_hi]
     chosen = []
     for _ in range(max_new):
         candidates = [(p, cfg) for p, cfg in candidates if all(abs(p - q) >= 0.12 * q for q in points)]
@@ -135,9 +166,14 @@ def build_adaptive_rungs_in_bracket(arch, p_lo, p_hi, existing_ps, max_new=3):
             if inside:
                 p, cfg = min(inside, key=lambda item: abs(math.log(item[0] / math.sqrt(left * right))))
                 points.append(p)
-                chosen.append(cfg)
+                chosen.append((p, cfg))
+                shape = _shape(cfg)
+                candidates = [
+                    (q, other) for q, other in candidates
+                    if (_follows(_shape(other), shape) if q < p else _follows(shape, _shape(other)))
+                ]
                 break
-    return sorted(chosen, key=backbone_parameter_count)
+    return [cfg for _, cfg in sorted(chosen, key=lambda item: item[0])]
 
 
 class RMSNorm(nn.Module):

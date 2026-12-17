@@ -17,7 +17,6 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.infosd.architectures import (
     ArchitectureRunSpec,
-    SharedLeaseManager,
     build_architecture_spec,
     execute_architecture_run,
     is_arch_run_completed,

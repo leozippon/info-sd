@@ -1117,7 +1117,6 @@ def test_closed_loop_analyzer_refuses_mixed_quadrature_and_names_each_reading() 
     )
 
     d_tok = 1_000_000
-    l_d = 2.5
     trapz_receipt = {"estimator": "block_step_ladder", "K_reuse": 5.0e5}
     reading, refusal = _demand_reading(trapz_receipt, "trapz")
     assert refusal is None and reading is not None

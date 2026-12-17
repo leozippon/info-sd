@@ -86,6 +86,42 @@ def test_cluster_checkpoints_cascaded_mode(tmp_path, monkeypatch):
     monkeypatch.setattr(stage, "run", lambda *args: pytest.fail("completed clustering repeated"))
     assert stage.cluster({}, None, path, ids, 0.3, 3).tolist() == [0, 1, 1]
 
+@pytest.mark.parametrize(("identity", "method", "options"), [
+    (0.9, "easy-linclust", ()),
+    (0.5, "easy-cluster", ("-s", 5.7, "--cluster-mode", 0)),
+])
+def test_cluster_uses_identity_specific_method(tmp_path, monkeypatch, identity, method, options):
+    def fake_run(config, tool, command, source, prefix, scratch, *args):
+        assert (tool, command) == ("mmseqs", method)
+        assert args == ("--min-seq-id", identity, "-c", 0.8, "--cov-mode", 0, *options)
+        prefix.with_name("groups_cluster.tsv").write_text("s1\ts1\ns1\ts2\n")
+
+    monkeypatch.setattr(stage, "run", fake_run)
+    monkeypatch.setattr(stage, "fasta", lambda db, path, ids: path)
+    assert stage.cluster({}, None, tmp_path / "clusters.tsv", np.array([1, 2]), identity, 3).tolist() == [0, 1, 1]
+
+
+def test_records_scan_preserves_order_duplicates_and_fields():
+    ids = np.arange(1, 8500, 2)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE pool (id INTEGER PRIMARY KEY, tokens BLOB, ca BLOB)")
+        db.executemany("INSERT INTO pool VALUES (?, ?, ?)", (
+            (i, i.to_bytes(2, "little"), bytes([i % 256])) for i in range(1, 8500)
+        ))
+        statements = []
+        db.set_trace_callback(statements.append)
+        assert list(stage.records(db, [3, 1, 3])) == [(b"\x03\x00",), (b"\x01\x00",), (b"\x03\x00",)]
+        for order in (ids, np.r_[ids[::-1], ids[:2]]):
+            statements.clear()
+            assert list(stage.records(db, order, "tokens,ca")) == [
+                (int(i).to_bytes(2, "little"), bytes([int(i) % 256])) for i in order
+            ]
+            assert len(statements) == 1 and "ORDER BY id" in statements[0]
+        with pytest.raises(ValueError):
+            list(stage.records(db, np.r_[ids, 9000]))
+        with pytest.raises(ValueError, match="Missing pool"):
+            list(stage.records(db, np.r_[9000, ids]))
+
 
 def test_foldseek_resumes_first_batch(tmp_path, monkeypatch):
     calls = []
@@ -127,7 +163,8 @@ def test_structural_folds_span_quantiles_and_homolog_cap():
 
 def test_seeded_grid_preserves_geometry_and_nested_depth():
     cfg = load_config()
-    cfg["grid"].update(depth_widths=[2], depth={"coarse_anchor": [1, 4, 16], "fine_fill": [2, 3]})
+    cfg["grid"].update(depth_widths=[2], depth={"coarse_anchor": [1, 4, 16], "fine_fill": [2, 3]},
+                       breadth_depths=[2, 4], breadth={"coarse_anchor": [2, 10], "fine_fill": []})
     families = {k: np.arange(k * 10, k * 10 + 8) for k in range(10)}
     cells = [
         dict(name=f"cell_{n}", M=2, n=n, depth=["coarse_anchor"], breadth=[])
@@ -139,25 +176,27 @@ def test_seeded_grid_preserves_geometry_and_nested_depth():
     assert len(one[1]) == 8
     assert not np.array_equal(one[1], two[1])
     assert np.array_equal(one[0], next(iter(sampled_grid(cfg, cells, families, 0)))[1])
-    with pytest.raises(ValueError, match="eligible"):
-        list(sampled_grid(cfg, [dict(cells[1], M=15, breadth=["coarse_anchor"])], families, 0))
+    with pytest.raises(ValueError, match="full sweep"):
+        list(sampled_grid(cfg, cells, dict(list(families.items())[1:]), 0))
     with pytest.raises(ValueError, match="four eligible depth rungs"):
         list(sampled_grid(cfg, cells, {k: rows[:3] for k, rows in families.items()}, 0))
 
 
 def test_deeper_narrow_cohort_stays_paired_when_wide_cell_is_unreachable():
-    cfg = dict(seed=2, grid=dict(depth_widths=[2, 4], depth=dict(coarse_anchor=[1, 4, 8], fine_fill=[2, 3])))
+    cfg = dict(seed=2, grid=dict(depth_widths=[2, 4], depth=dict(coarse_anchor=[1, 4, 8], fine_fill=[2, 3]),
+                               breadth_depths=[4, 8], breadth=dict(coarse_anchor=[2, 4, 6], fine_fill=[])))
     families = {k: np.arange(10 * k, 10 * k + (8 if k < 2 else 4)) for k in range(6)}
     cells = [
-        dict(name=f"M{m}_n{n}", M=m, n=n, breadth=m == 6, depth=m != 6)
-        for m, n in ((2, 4), (2, 8), (4, 8), (6, 4))
+        dict(name=f"M{m}_n{n}", M=m, n=n, breadth=True, depth=m != 6)
+        for m, n in ((2, 4), (2, 8), (4, 8), (6, 4), (6, 8))
     ]
     excluded = {}
     draws = {cell["name"]: rows for cell, rows in
              sampled_grid(cfg, cells, families, 0, unstageable_cells=excluded)}
     assert set(draws["M2_n4"]) < set(draws["M2_n8"])
     assert len(draws["M6_n4"]) == 24
-    assert excluded == {"M4_n8": {"available_families": 2, "required": 4}}
+    assert excluded == {"M4_n8": {"available_families": 2, "required": 4},
+                        "M6_n8": {"available_families": 2, "required": 6}}
 
 
 def test_blind_residue_draws_are_exact_nested_and_use_whole_clusters():
@@ -208,7 +247,7 @@ def test_stage_writes_three_usable_seeded_grids(tmp_path, monkeypatch):
 
     def fake_run(config, tool, method, *args):
         calls.append((tool, method))
-        if method == "easy-cluster":
+        if method in ("easy-cluster", "easy-linclust"):
             fasta, prefix, _, _, identity, *_ = args
             ids = [stage.identifier(h) for h, _ in stage.fasta_records(fasta)]
             lines = [f"s{i if identity != 0.3 else ((i - 1) // 10) * 10 + 1}\ts{i}\n" for i in ids]

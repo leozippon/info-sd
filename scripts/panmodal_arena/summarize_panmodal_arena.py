@@ -606,7 +606,6 @@ def summarize_arena_receipts(
     # 6. Optional natural pan-modal subset summary (`M in {500, 1000, 2000}`)
     natural_subset_summary: dict[str, Any] = {}
     for arch_lbl, nat_recs in sorted(natural_by_arm_and_arch.items()):
-        by_m_rows: list[dict[str, Any]] = []
         arms_detail: dict[str, Any] = {}
         for nrec in sorted(nat_recs, key=lambda r: str((r.get("run_spec") or {}).get("natural_arm_id", ""))):
             arm_id = str((nrec.get("run_spec") or {}).get("natural_arm_id", ""))

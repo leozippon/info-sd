@@ -1,7 +1,6 @@
 """Unit tests for MegaScale schema validation, 3-layer decontamination shields, distributed rank-0 gather, and provenance stamping."""
 from __future__ import annotations
 
-import csv
 import gzip
 import io
 import json

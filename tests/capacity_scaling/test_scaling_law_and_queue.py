@@ -188,7 +188,8 @@ def test_saturation_refusals():
     assert result["status"] == "refused_unsaturated" and result["P_sat"] is None
     assert result["P_sat_lower_bound"] == rows[-1]["P_total"]
     sharp_elbow = estimate_saturation_scale(_ladder(0.04, 0), bootstrap_draws=40)
-    assert sharp_elbow["status"] == "refused_bound_pinned"
+    assert sharp_elbow["status"] == "ok"
+    assert sharp_elbow["P_sat"] == pytest.approx(3e6, rel=0.01)
     wobbly = _ladder(0.5, 0.0005)
     wobbly[-3]["L_H_cal"] += 0.06
     wobbly[-1]["L_H_cal"] += 0.025

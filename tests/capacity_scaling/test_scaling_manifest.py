@@ -11,7 +11,7 @@ from scripts.capacity_scaling.analyze_capacity_scaling import analyze, load_rece
 from scripts.capacity_scaling import build_scaling_manifest
 from scripts.capacity_scaling.build_scaling_manifest import build_manifest, receipt_path, rung_counts
 from scripts.capacity_scaling.run_capacity_scaling import read_manifest
-from src.infosd.capacity_scaling.backbones import LADDER_RUNGS, ladder_config
+from src.infosd.capacity_scaling.backbones import LADDER_RUNGS, backbone_parameter_count, ladder_config
 from src.infosd.capacity_scaling.study import (
     CONFIGS,
     INDEX,
@@ -39,7 +39,12 @@ def test_aligned_studies_and_rounding():
             ]
         assert len([c for c in cells if "ignition_gate" in c["waves"]]) == (12 if "alphas" in cfg else 0)
     counts = rung_counts(load_config())
-    assert counts["p0432k"] == 432256 and counts["p01p45m"] == 1447488
+    assert {rung: counts[rung] for rung in ("p0199k", "p0497k", "p01p85m")} == {
+        "p0199k": 200128, "p0497k": 498176, "p01p85m": 1854016,
+    }
+    for rung, p in {"p0217k": 216768, "p0432k": 432256, "p01p45m": 1447488}.items():
+        assert rung not in counts
+        assert backbone_parameter_count(ladder_config("dense_transformer", rung)) == p
     assert len(counts) == 16
 
 
@@ -172,21 +177,25 @@ def test_analysis_discovers_flat_and_seeded_receipts(tmp_path):
     assert blind not in result["fits"]["joint"].get("datasets", [])
 
 
-def test_unstageable_depth_is_reported_and_skipped(tmp_path):
+def test_unstageable_breadth_and_depth_are_reported_and_skipped(tmp_path):
     config, cells, inventory = staged_config(tmp_path)
-    missing, available = "mmseqs_natural_M256_n2048", "mmseqs_natural_M64_n512"
-    for name in (missing, available):
+    excluded = {
+        "mmseqs_natural_M256_n2048": {"available_families": 42, "required": 256},
+        "mmseqs_natural_M2048_n512": {"available_families": 450, "required": 2048},
+    }
+    available = "mmseqs_natural_M64_n512"
+    for name in (*excluded, available):
         publish_ladder(config, cells[name], inventory[name], [0])
-    del inventory[missing]
-    excluded = {missing: {"available_families": 42, "required": 256}}
+    for name in excluded:
+        del inventory[name]
     inventory["unstageable_cells"] = excluded
     write_json_with_sha256(Path(config["data_root"]) / INDEX, inventory)
     manifest = build_manifest(config, "coarse_anchor")
     assert manifest["unstageable_cells"] == excluded
-    assert all(task["dataset"] != missing for task in manifest["tasks"])
+    assert all(task["dataset"] not in excluded for task in manifest["tasks"])
     result = analyze(load_receipts([Path(config["output_root"])]), config=config, bootstrap_draws=10)
     assert result["unstageable_cells"] == excluded
-    assert missing not in result["missing_ladders"]
+    assert excluded.keys().isdisjoint(result["missing_ladders"])
     assert [row["dataset"] for row in result["saturation"]] == [available]
 
 

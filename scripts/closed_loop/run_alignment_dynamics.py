@@ -4,13 +4,11 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
-import os
 from pathlib import Path
 import sys
 from typing import Any
 
 import numpy as np
-import torch
 import torch.distributed as dist
 
 REPO_ROOT = Path(__file__).resolve().parents[2]

@@ -369,8 +369,33 @@ def pool_metadata(db):
 
 
 def records(db, ids, fields="tokens"):
-    for i in ids:
-        yield db.execute(f"SELECT {fields} FROM pool WHERE id=?", (int(i),)).fetchone()
+    if len(ids) <= 4096:
+        for i in ids:
+            row = db.execute(f"SELECT {fields} FROM pool WHERE id=?", (int(i),)).fetchone()
+            if row is None:
+                raise ValueError(f"Missing pool record {i}")
+            yield row
+        return
+
+    ids = np.asarray(ids, dtype=np.int64)
+    ordered = np.all(ids[:-1] < ids[1:])
+    first, last = (int(ids[0]), int(ids[-1])) if ordered else (int(ids.min()), int(ids.max()))
+    wanted = np.zeros(last - first + 1, dtype=bool)
+    wanted[ids - first] = True
+    rows = db.execute(f"SELECT id, {fields} FROM pool WHERE id BETWEEN ? AND ? ORDER BY id", (first, last))
+    selected = (row for row in rows if wanted[row[0] - first])
+    if ordered:
+        for i in ids:
+            row = next(selected, None)
+            if row is None or row[0] != i:
+                raise ValueError(f"Missing pool record {i}")
+            yield row[1:]
+    else:
+        by_id = {row[0]: row[1:] for row in selected}
+        if len(by_id) != np.count_nonzero(wanted):
+            raise ValueError("Missing pool records")
+        for i in ids:
+            yield by_id[i]
 
 
 def fasta(db, path, ids):
@@ -402,10 +427,13 @@ def cluster(config, db, path, ids, identity, size):
         raise ValueError(f"No sequences available for clustering at {identity}")
     if not path.exists():
         work = work_area(path)
-        sensitivity = config.get("cluster_sensitivity", 5.7) if identity == 0.3 else 7.5
-        run(config, "mmseqs", "easy-cluster", fasta(db, work / "pool.fa", ids), work / "groups",
-            work / "scratch", "--min-seq-id", identity, "-c", 0.8, "--cov-mode", 0,
-            "-s", sensitivity, "--cluster-mode", 0)
+        method = "easy-linclust" if identity == 0.9 else "easy-cluster"
+        options = ("--min-seq-id", identity, "-c", 0.8, "--cov-mode", 0)
+        if identity != 0.9:
+            sensitivity = config.get("cluster_sensitivity", 5.7) if identity == 0.3 else 5.7
+            options += ("-s", sensitivity, "--cluster-mode", 0)
+        run(config, "mmseqs", method, fasta(db, work / "pool.fa", ids), work / "groups",
+            work / "scratch", *options)
         with publish_path(path) as partial:
             (work / "groups_cluster.tsv").replace(partial)
         shutil.rmtree(work)

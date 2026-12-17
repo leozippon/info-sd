@@ -308,7 +308,7 @@ def calibrate_lr_grid(
         "weight_decay": float(weight_decay),
         "n_steps": int(n_steps),
         "lr_mults": [float(m) for m in lr_mults],
-        "anchor_layers": [int(l) for l in layers],
+        "anchor_layers": [int(layer) for layer in layers],
         "lr_mult_rule": "unconstrained" if violations else "monotone_non_increasing",
         "lr_mult_violations": violations,
         "entries": entries,

@@ -121,6 +121,10 @@ def sampled_grid(config, cells, families, seed_idx, *, unstageable_cells=None):
     grid = config["grid"]
     depths = sorted(set(grid["depth"]["coarse_anchor"] + grid["depth"]["fine_fill"]))
     sizes = np.sort(list(available.values()))
+    breadth_width = max(grid["breadth"]["coarse_anchor"] + grid["breadth"]["fine_fill"])
+    # The shallowest slice has the most eligible families.
+    if len(sizes) - sizes.searchsorted(min(grid["breadth_depths"])) < breadth_width:
+        raise ValueError(f"No breadth slice has {breadth_width} eligible families for the full sweep")
     counts = dict(zip(depths, len(sizes) - sizes.searchsorted(depths), strict=True))
     prefix, preserved = [], set()
     for width in sorted(grid["depth_widths"]):
@@ -140,11 +144,8 @@ def sampled_grid(config, cells, families, seed_idx, *, unstageable_cells=None):
             ]
         selected = choices[n][:m]
         if len(selected) < m:
-            if cell["depth"] and not cell["breadth"]:
-                unstageable_cells[cell["name"]] = {"available_families": len(selected), "required": m}
-                continue
-            raise ValueError(f"{cell['name']} needs {m} eligible families at depth {n}. "
-                             f"Found {len(selected)} families.")
+            unstageable_cells[cell["name"]] = {"available_families": len(selected), "required": m}
+            continue
         planned.append((cell, selected))
     for cell, selected in planned:
         n = cell["n"]
