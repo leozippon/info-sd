@@ -282,14 +282,20 @@ def test_manifest_waves_and_checksum(tmp_path):
     config = json.loads(DEFAULT_CONFIG.read_text())
     assert WAVES == ("primary_ar", "primary_mlm", "secondary", "full")
     manifests = {wave: build_manifest(config, wave, large_task_gpus=4) for wave in WAVES}
-    assert [len(manifests[wave]["tasks"]) for wave in WAVES] == [1101, 1101, 177, 2379]
+    assert [len(manifests[wave]["tasks"]) for wave in WAVES] == [1137, 1137, 177, 2451]
     full = manifests["full"]["tasks"]
     staged = [task for wave in WAVES[:-1] for task in manifests[wave]["tasks"]]
     assert len({t["output_path"] for t in full}) == len(full) == len(staged)
     assert {t["output_path"]: t for t in full} == {t["output_path"]: t for t in staged}
     assert all(t["compile"] and t["early_stop"] for t in full)
-    assert all(t["gpus_per_task"] == 1 for t in full if t["rung"] <= "r09")
-    assert any(t["gpus_per_task"] == 4 for t in full if t["dataset"] == "uniform_D56p0M")
+    assert all(t["gpus_per_task"] == 1 for t in full if t["rung"] <= "r10")
+    assert {t["dataset"] for t in full if t["gpus_per_task"] == 4} == {
+        "m64_16m",
+        "m1024_16m",
+        "cath25m_full",
+        "uniform_D16p0M",
+        "uniform_D56p0M",
+    }
     assert all(len(t["holdout_H_paths"]) == len(t["holdout_F_paths"]) == 3 for t in full)
     windows = {
         (0, 7): [
@@ -302,8 +308,8 @@ def test_manifest_waves_and_checksum(tmp_path):
             *(f"intra_cluster_deep_n{n}" for n in (16, 32, 64, 128, 256, 512, 1024)),
         ],
         (1, 9): ["inter_cluster_M128", "inter_cluster_M256", "intra_cluster_n256", "uniform_D2p0M"],
-        (2, 10): ["intra_cluster_n430", "m64_16m", "inter_cluster_M512"],
-        (3, 11): [
+        (2, 11): ["intra_cluster_n430", "m64_16m", "inter_cluster_M512"],
+        (3, 12): [
             "m1024_16m", "inter_cluster_M1024", "inter_cluster_M2048", "cath25m_full", "uniform_D16p0M",
             "pruned_ncap32", "pruned_ncap64", "unpruned_matched_ncap32", "unpruned_matched_ncap64",
         ],

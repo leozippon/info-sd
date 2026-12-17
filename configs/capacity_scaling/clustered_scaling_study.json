@@ -56,14 +56,14 @@
     },
     {
       "name": "m64_16m", "role": "blind", "D": 16000000,
-      "min_rung": "r02", "max_rung": "r10", "primary_mlm": true,
+      "min_rung": "r02", "max_rung": "r11", "primary_mlm": true,
       "secondary_min_rung": "r01", "secondary_max_rung": "r09",
       "train": "supply_demand_alignment/train_m64_16m.npz",
       "holdout_H": "holdout_H_set{split}.npz"
     },
     {
       "name": "m1024_16m", "role": "blind", "D": 16000000,
-      "min_rung": "r03", "max_rung": "r11", "primary_mlm": true,
+      "min_rung": "r03", "max_rung": "r12", "primary_mlm": true,
       "train": "cpreq_invariance/natural_m1024/train_m1024_16m_clean.npz",
       "holdout_H": "holdout_H_m1024_set{split}.npz"
     },
@@ -75,55 +75,55 @@
     },
     {
       "name": "intra_cluster_n430", "role": "blind",
-      "min_rung": "r02", "max_rung": "r10", "primary_mlm": true,
+      "min_rung": "r02", "max_rung": "r11", "primary_mlm": true,
       "train": "capacity_scaling/intra_cluster_M64_n430/train_n430.npz",
       "holdout_H": "holdout_H_set{split}.npz"
     },
     {
       "name": "inter_cluster_M512", "role": "blind",
-      "min_rung": "r02", "max_rung": "r10", "primary_mlm": true,
+      "min_rung": "r02", "max_rung": "r11", "primary_mlm": true,
       "train": "demand_scaling/inter_cluster_n32/train_M512.npz",
       "holdout_H": "reserved_M512_set{split}.npz"
     },
     {
       "name": "inter_cluster_M1024", "role": "blind",
-      "min_rung": "r03", "max_rung": "r11", "primary_mlm": true,
+      "min_rung": "r03", "max_rung": "r12", "primary_mlm": true,
       "train": "demand_scaling/inter_cluster_n32/train_M1024.npz",
       "holdout_H": "reserved_M1024_set{split}.npz"
     },
     {
       "name": "inter_cluster_M2048", "role": "blind",
-      "min_rung": "r03", "max_rung": "r11", "primary_mlm": true,
+      "min_rung": "r03", "max_rung": "r12", "primary_mlm": true,
       "train": "demand_scaling/inter_cluster_n32/train_M2048.npz",
       "holdout_H": "reserved_M2048_set{split}.npz"
     },
     {
       "name": "pruned_ncap32", "role": "blind",
-      "min_rung": "r03", "max_rung": "r11", "primary_mlm": true,
+      "min_rung": "r03", "max_rung": "r12", "primary_mlm": true,
       "train": "capacity_scaling/cath25m_pruned/train_25m_pruned_ncap32.npz",
       "holdout_H": "reserved_25m_seen_set{split}.npz"
     },
     {
       "name": "pruned_ncap64", "role": "blind",
-      "min_rung": "r03", "max_rung": "r11", "primary_mlm": true,
+      "min_rung": "r03", "max_rung": "r12", "primary_mlm": true,
       "train": "capacity_scaling/cath25m_pruned/train_25m_pruned_ncap64.npz",
       "holdout_H": "reserved_25m_seen_set{split}.npz"
     },
     {
       "name": "unpruned_matched_ncap32", "role": "blind",
-      "min_rung": "r03", "max_rung": "r11", "primary_mlm": true,
+      "min_rung": "r03", "max_rung": "r12", "primary_mlm": true,
       "train": "capacity_scaling/cath25m_pruned/train_25m_unpruned_matched_ncap32.npz",
       "holdout_H": "reserved_25m_unpruned_matched_ncap32_set{split}.npz"
     },
     {
       "name": "unpruned_matched_ncap64", "role": "blind",
-      "min_rung": "r03", "max_rung": "r11", "primary_mlm": true,
+      "min_rung": "r03", "max_rung": "r12", "primary_mlm": true,
       "train": "capacity_scaling/cath25m_pruned/train_25m_unpruned_matched_ncap64.npz",
       "holdout_H": "reserved_25m_unpruned_matched_ncap64_set{split}.npz"
     },
     {
       "name": "cath25m_full", "role": "blind", "D": 25000000,
-      "min_rung": "r03", "max_rung": "r11", "primary_mlm": true,
+      "min_rung": "r03", "max_rung": "r12", "primary_mlm": true,
       "train": "demand_scaling/cath25m_full/train_25m.npz",
       "holdout_H": "reserved_25m_set{split}.npz"
     },
@@ -143,7 +143,7 @@
     },
     {
       "name": "uniform_D16p0M", "role": "passive",
-      "min_rung": "r03", "max_rung": "r11", "primary_mlm": true,
+      "min_rung": "r03", "max_rung": "r12", "primary_mlm": true,
       "D": 16000000,
       "train": "cpreq_invariance/natural_uniform/train_uniform_D16p0M.npz",
       "holdout_H": "holdout_H_uniform_set{split}.npz"

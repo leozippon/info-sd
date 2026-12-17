@@ -69,7 +69,7 @@ def build_manifest(config, wave, *, large_task_gpus=None):
                         holdout_H_paths=homolog,
                         holdout_F_paths=folds,
                         is_random_pool=spec.get("is_random_pool", False),
-                        gpus_per_task=large if d >= 25000000 and rung >= "r10" else 1,
+                        gpus_per_task=large if d >= 15000000 and rung >= "r11" else 1,
                         output_path=str((Path(config["output_root"]) / stem).with_suffix(".json")),
                         checkpoint_path=str((Path(config["checkpoint_root"]) / stem).with_suffix(".pt")),
                     )
